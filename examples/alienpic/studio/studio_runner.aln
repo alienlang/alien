@@ -86,7 +86,7 @@
     (if (sh/file-p delta) nil
       (run "Compile AMDP Typed Alien-S leaf"
         (list "build/alien" "--alien-s" "--hidden" "--target" (host-alien-target) "-Os" "--verify-ir"
-              "--file" "ext/touch/core/am_reload_leaf_s.aln" "--out-obj" delta)))
+              "--file" "ext/touch/core/am_reload_leaf_s.als" "--out-obj" delta)))
     (if (sh/file-p rec) nil
       (run "Compile reconcile Typed Alien-S leaf"
         (list "build/alien" "--alien-s" "--hidden" "--target" (host-alien-target) "-O2" "--verify-ir"
@@ -99,7 +99,7 @@
     (if (sh/file-p codec) nil
       (run "Compile codec Typed Alien-S leaf"
         (list "build/alien" "--alien-s" "--hidden" "--target" (host-alien-target) "-Os" "--verify-ir"
-              "--file" "ext/touch/core/am_codec_leaf_s.aln" "--out-obj" codec)))
+              "--file" "ext/touch/core/am_codec_leaf_s.als" "--out-obj" codec)))
     (if (sh/file-p mock) nil
       (run "Compile mock UIKit Typed Alien-S leaf"
         (list "build/alien" "--alien-s" "--hidden" "--target" (host-alien-target) "-O2" "--verify-ir"

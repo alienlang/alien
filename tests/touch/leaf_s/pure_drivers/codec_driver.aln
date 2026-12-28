@@ -25,9 +25,11 @@
 (extern-c c-fuzz "am_probe_fuzz" ((g c-ptr) (gn i64) (packet c-ptr) (pn i64) (n i64) (i i64)) -> i64)
 (extern-c c-header "am_probe_header" ((b c-ptr) (n i64) (kind i64)) -> i64)
 
-;; am_codec.c and am_codec_leaf_s.aln.
+;; am_codec.c and am_codec_leaf_s.als.
 (extern-c c-event "am_codec_s_event"
-  ((w c-ptr) (wn i64) (r c-ptr) (rn i64) (profile i64) (text i64)) -> i64)
+  ((w c-ptr) (wn i64) (r c-ptr) (rn i64) (profile i64)) -> i64)
+(extern-c c-value "am_codec_s_value" ((s c-ptr) (n i64) (pos i64) (tag i64) (out c-ptr)) -> i64)
+(extern-c c-snapshot "am_codec_s_snapshot" ((s c-ptr) (n i64) (hash c-ptr)) -> i64)
 (extern-c c-scan "am_codec_s_scan" ((s c-ptr) (n i64) (limit i64) (mode i64)) -> i64)
 (extern-c c-payload "am_eff_native_validate_payload" ((s c-ptr) (n u32)) -> i32)
 (extern-c c-begin "am_pw_begin" ((w c-ptr) (buf c-ptr) (cap u32) (count-only bool)) -> void)
@@ -484,15 +486,63 @@
     (ffi-write-u16 (wire s) 22 3)
     (c-fill r 64 165)
     (c-fill blank 64 165)
-    (let* ((refused (and (fx= (c-event w 43 r 64 2 7) 65536) (fx= (c-event w 47 r 63 2 7) 65536) (fx= (c-event 0 47 r 64 2 7) 65536)
-                         (fx= (c-event w 47 0 64 2 7) 65536) (fx= (lowest-length w r) 65536) (fx= (c-same r 64 blank 64) 1)))
-           (cut (and (fx= (c-event w 46 r 64 2 7) 65536) (fx= (c-same (fx+ r 56) 8 (fx+ blank 56) 8) 1)))
-           (whole (and (fx= (c-event w 47 r 64 2 7) 3) (fx= (ffi-read-u32 r 56) 7)
-                       ;; The high half of a 64-bit pointer, or the padding after a 32-bit one.
-                       (fx= (ffi-read-u32 r 60) (if (fx= (pointer-bytes) 8) 0 2779096485))))
-           (aux (progn (ffi-write-u8 w 40 1) (fx= (c-event w 47 r 64 2 7) 65539)))
+    (let* ((refused (and (fx= (c-event w 43 r 64 2) -1) (fx= (c-event w 47 r 63 2) -1) (fx= (c-event 0 47 r 64 2) -1)
+                         (fx= (c-event w 47 0 64 2) -1) (fx= (lowest-length w r) -1) (fx= (c-same r 64 blank 64) 1)))
+           (cut (and (fx= (c-event w 46 r 64 2) -1) (fx= (c-same (fx+ r 56) 8 (fx+ blank 56) 8) 1)))
+           ;; The C caller owns the string pointer; the leaf leaves all eight bytes untouched.
+           (whole (and (fx= (c-event w 47 r 64 2) 3) (fx= (c-same (fx+ r 56) 8 (fx+ blank 56) 8) 1)))
+           (aux (progn (ffi-write-u8 w 40 1) (fx= (c-event w 47 r 64 2) 65539)))
            (mode (progn (ffi-write-u8 blank 0 97) (fx= (c-scan blank 1 1 3) 0))))
       (must (and refused cut whole aux mode)))))
+
+;; Compare both halves of a small signed result without boxing a wide integer on Wasm.
+(def- amst-word-is ((p i64) (offset i64) (want i64)) -> bool !ffi
+  (and (fx= (ffi-read-i32 p offset) want)
+       (fx= (ffi-read-i32 p (fx+ offset 4)) (if (fx< want 0) -1 0))))
+
+;; Failed AMST scans leave both result words intact, for generic and direct decoding alike.
+(def- amst-value-case ((b i64) (n i64) (tag i64) (out i64) (rc i64) (pos i64) (value i64)) -> bool !ffi
+  (ffi-write-i64 out 0 -7)
+  (ffi-write-i64 out 8 -8)
+  (and (fx= (c-value b n 0 tag out) rc) (amst-word-is out 0 pos) (amst-word-is out 8 value)))
+
+;; Both generic and direct array reads enforce the size ceiling and the room for children.
+(def- amst-array-case ((b i64) (out i64) (count i64) (room i64) (rc i64)) -> bool !ffi
+  (let ((n (fx+ 5 room)) (pos (if (fx< rc 0) -7 5)) (value (if (fx< rc 0) -8 count)))
+    (put32 b 1 count)
+    (and (amst-value-case b n -1 out rc pos value) (amst-value-case b n 4 out rc pos value))))
+
+;; UTF-8 word scans must stop at the string length even when later values share the span.
+(def- amst-strings ((b i64) (out i64)) -> bool !ffi
+  (c-fill b 15 0)
+  (ffi-write-u8 b 0 3)
+  (put32 b 1 8)
+  (ffi-write-u8 b 13 255)
+  (let ((whole (amst-value-case b 15 3 out 3 13 8)))
+    (ffi-write-u8 b 12 194)
+    (let ((cut (amst-value-case b 15 3 out -24 -7 -8)))
+      (put32 b 1 6)
+      (c-fill (fx+ b 5) 6 97)
+      (ffi-write-u8 b 12 0)
+      (and whole cut (amst-value-case b 14 3 out 3 11 6)))))
+
+;; Check AMST value limits, snapshot framing, and rejected writes to output pointers.
+(def- amst-boundaries ((b i64) (out i64)) -> i64 !ffi
+  (c-fill b 23 0)
+  (ffi-write-u8 b 0 4)
+  (let* ((arrays (and (amst-array-case b out 100001 0 -9) (amst-array-case b out 100000 0 -1)
+                      (amst-array-case b out 1 0 -1) (amst-array-case b out 1 1 4) (amst-array-case b out 0 0 4)))
+         (missing (amst-value-case 0 5 4 out -1 -7 -8))
+         (strings (amst-strings b out)))
+    (c-fill b 23 0)
+    (put32 b 0 1414745409)
+    (put32 b 4 1)
+    (ffi-write-i64 b 8 19)
+    (put32 b 16 3)
+    (let ((good (and (fx= (c-snapshot b 23 out) 3) (amst-word-is out 0 19))))
+      (ffi-write-u8 b 7 1)
+      (ffi-write-i64 out 0 7)
+      (must (and arrays missing strings good (fx= (c-snapshot b 23 out) -1) (amst-word-is out 0 7))))))
 
 ;; Writers and headers, in blocks that end where their buffers do.
 (def- run-writers () -> i64 !ffi
@@ -500,10 +550,11 @@
          (text (alloc 65535)) (long (alloc 65567)) (b (alloc 128)) (o (alloc 40)))
     (c-ramp text 65535)
     (let* ((r1 (writer-guards w small blank)) (r2 (if (fx= r1 0) (writer-payloads w 0 long text) r1))
-           (r3 (if (fx= r2 0) (writers w want got blank) r2)) (r4 (if (fx= r3 0) (headers w b o (fx+ want 512)) r3)))
+           (r3 (if (fx= r2 0) (writers w want got blank) r2)) (r4 (if (fx= r3 0) (headers w b o (fx+ want 512)) r3))
+           (r5 (if (fx= r4 0) (amst-boundaries b o) r4)))
       (release w) (release small) (release blank) (release want) (release got) (release text) (release long) (release b)
       (release o)
-      r4)))
+      r5)))
 
 ;; The decoder families, until one fails.
 (def- run-family ((s i64) (b i64) (k i64)) -> i64 (!ffi !io)

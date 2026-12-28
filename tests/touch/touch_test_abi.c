@@ -55,7 +55,6 @@ int32_t am_t_ct_memeq(const uint8_t *a, const uint8_t *b, uint64_t n) { return a
 int32_t am_t_utf8_valid(const uint8_t *p, uint64_t n) { return am_utf8_valid(p, (size_t)n) ? 1 : 0; }
 uint32_t am_t_utf8_cps(const uint8_t *p, uint64_t n) { return am_utf8_codepoints(p, (size_t)n); }
 void am_t_sha256(const uint8_t *d, uint64_t n, uint8_t out[32]) { am_sha256(d, (size_t)n, out); }
-void am_t_hmac_sha256(const uint8_t *k, uint64_t kn, const uint8_t *d, uint64_t dn, uint8_t out[32]) { am_hmac_sha256(k, (size_t)kn, d, (size_t)dn, out); }
 uint32_t am_t_lazy_max_rows(int32_t sc, int32_t ih) { return am_lazy_max_rows(sc, ih); }
 int64_t am_t_lazy_phys_surface(int32_t sc) { return am_lazy_phys_surface_q4(sc); }
 int32_t am_t_lazy_covered(int64_t sy, int64_t vh, int64_t ih, int64_t wb, int64_t sp, int64_t lb, int64_t ch) {
@@ -268,10 +267,8 @@ int32_t am_t_open_file(const char *path, int64_t *size) {
 int64_t *am_t_slots(void) { static int64_t slots[32]; return slots; }
 
 const AmSlabConfig *am_t_slab_preset(int32_t id) {
-    if (id == 0) return &AM_SLAB_WIDGET;
-    if (id == 1) return &AM_SLAB_COMPACT;
-    if (id == 2) return &AM_SLAB_FEED;
-    return &AM_SLAB_MAX;
+    return id == 0 ? &AM_SLAB_WIDGET : id == 1 ? &AM_SLAB_COMPACT :
+           id == 2 ? &AM_SLAB_FEED : &AM_SLAB_MAX;
 }
 
 int32_t am_t_arena_contains(const AmArena *ar, const void *p, uint64_t n) { return am_arena_contains(ar, p, (size_t)n) ? 1 : 0; }
@@ -306,7 +303,6 @@ AmTFn am_t_fn(const char *name) {
     AM_T_FN(am_ios_host_tape_replay_reload, i32, AmIosHost *, const u8 *, size_t, u32, AmTapeReplayReport *)
 #endif
 #endif
-    (void)name;
     return NULL;
 }
 
@@ -390,6 +386,9 @@ int32_t am_t_validate_native_svc_json(const char *svc, const uint8_t *json, uint
 #endif /* !AM_TEST_ONLY_ANIM && !AM_TEST_ONLY_PHASE0 */
 
 #ifdef AM_TEST_ONLY_PHASE0
+#ifndef ALIEN_TOUCH_RELEASE
+void am_t_hmac_sha256(const uint8_t *k, uint64_t kn, const uint8_t *d, uint64_t dn, uint8_t out[32]) { am_hmac_sha256(k, (size_t)kn, d, (size_t)dn, out); }
+#endif
 /* The frozen protocol constants. */
 C(AM_PROP_FOCUSED, 32) C(AM_OK, 0) C(AM_ERR_RELOAD_SEQ, -29) C(AM_I_MOB_MIN, -288230376151711744)
 C(AM_I_MOB_MAX, 288230376151711743) C(AM_MAGIC_AMBP, 1346522433) C(AM_MAGIC_AMEV, 1447382337) C(AM_MAGIC_AMEF, 1178946881)

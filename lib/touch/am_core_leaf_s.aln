@@ -213,24 +213,6 @@
       (ptr-put-u32! op_out 32 need) (ptr-put-i64! pos_io 0 (+ poff need))
       (return 0))))
 
-;; An AMSD expression has at most 63 sequence prefixes and one primitive or named reference.
-;; Return the next byte offset or AM_ERR_VERIFY. Every read follows a span check.
-(def am_core_s_sd_expr ((d (ptr u8)) (n usize) (start usize) (tc usize)) -> isize
-  (if (or (ptr-null? d) (u> n 65536) (u>= start n)) (return -22))
-  (let ((p i64 start))
-    (while (u< p n)
-      (let ((tag i64 (ptr-load-u8 d p)))
-        (set! p (+ p 1))
-        (if (!= (bit-and tag 254) 4)
-          (progn
-            (if (<= tag 3) (return p))
-            (if (and (= tag 8) (u>= (- n p) 2)
-                     (u< (bit-or (ptr-load-u8 d p) (shl (ptr-load-u8 d (+ p 1)) 8)) tc))
-              (return (+ p 2)))
-            (return -22))))
-      (if (= (- p start) 64) (break)))
-    (return -22)))
-
 ;; The C API of am_primitives.h. A C bool, enum or size_t argument crosses as usize, which is one register on every
 ;; target and i32 on Wasm32. Only the low 32 bits of an enum and the low byte of a bool are defined, so each entry masks
 ;; them. A returned bool is an isize that holds 0 or 1.

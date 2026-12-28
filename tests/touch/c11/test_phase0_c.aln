@@ -155,6 +155,28 @@
     (c-free buf) (c-free dig) (c-free b3) (c-free b2) (c-free b1) (c-free s-nul)
     0))
 
+;; Write the RFC 4231 repeated-byte key into its allocated buffer.
+(def- fill-rfc-key ((p int) (i i64)) -> i64 !ffi
+  (if (fx>= i 131) i (progn (ffi-write-u8 p i 170) (fill-rfc-key p (fx+ i 1)))))
+
+;; Check the two-block SHA-256 padding case and RFC 4231 test case 6 (hash a long HMAC key).
+(def- test-crypto-boundaries () -> i64 (!io !ffi)
+  (let* ((msg "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq")
+         (text "Test Using Larger Than Block-Size Key - Hash Key First")
+         (input (mk-str-buf msg)) (body (mk-str-buf text))
+         (key (xalloc 131)) (out (xalloc 32))
+         (sha (mk-bytes (list 36 141 106 97 210 6 56 184 229 192 38 147 12 62 96 57
+                              163 60 228 89 100 255 33 103 246 236 237 212 25 219 6 193)))
+         (mac (mk-bytes (list 96 228 49 89 30 224 182 127 13 138 38 170 203 245 183 127
+                              142 11 198 33 55 40 197 20 5 70 4 15 14 227 127 84))))
+    (fill-rfc-key key 0)
+    (p0-sha256 input (len msg) out)
+    (need! (fx= (p0-ct-memeq out sha 32) 1) "sha256 two-block padding")
+    (p0-hmac key 131 body (len text) out)
+    (need! (fx= (p0-ct-memeq out mac 32) 1) "hmac long key")
+    (c-free mac) (c-free sha) (c-free out) (c-free key) (c-free body) (c-free input)
+    0))
+
 ;; Check prop i32 valid ranges.
 (def- check-prop-ranges ((rs (list (vec i64)))) -> i64 (!io !ffi)
   (if (null rs)
@@ -226,6 +248,7 @@
       (progn
         (test-i-mob-and-amval)
         (test-utf8-crypto-lazy-wire)
+        (test-crypto-boundaries)
         (test-profiles-and-ui-v1)
         (print "[PASS] Phase 0 C11 contracts, I_MOB math, AmVal, UTF-8, SHA-256/HMAC, LazyList math, UI_V1 profiles")
         0))))

@@ -892,9 +892,9 @@
                        (funcall leaf "lib/touch/am_core_leaf_s.aln" "am_core")
                        (funcall leaf "lib/touch/am_core_aot_leaf_s.aln" "am_core_aot")
                        (funcall kernel "layout") (funcall kernel "reconcile")
-                       (funcall leaf "ext/touch/core/am_codec_leaf_s.aln" "am_codec"))
+                       (funcall leaf "ext/touch/core/am_codec_leaf_s.als" "am_codec"))
                  (if release nil (list (funcall leaf "lib/touch/am_core_reload_leaf_s.aln" "am_core_reload")
-                                       (funcall leaf "ext/touch/core/am_reload_leaf_s.aln" "am_reload")
+                                       (funcall leaf "ext/touch/core/am_reload_leaf_s.als" "am_reload")
                                        (funcall kernel "vm")))
                  (list (linux-full-link clang work-dir d c-file bin release nil))))))
 
@@ -935,8 +935,8 @@
          (_ (must-exec (linux-leaf-cmd tgt "lib/touch/am_core_leaf_s.aln" o1) "alien-s am_core_leaf_s linux"))
          (_ (must-exec (linux-leaf-cmd tgt "lib/touch/am_core_aot_leaf_s.aln" o2) "alien-s am_core_aot_leaf_s linux"))
          (_ (must-exec (linux-leaf-cmd tgt "lib/touch/am_core_reload_leaf_s.aln" o3) "alien-s am_core_reload_leaf_s linux"))
-         (_ (must-exec (linux-leaf-cmd tgt "ext/touch/core/am_codec_leaf_s.aln" codec) "alien-s am_codec_leaf_s linux"))
-         (_ (must-exec (linux-leaf-cmd tgt "ext/touch/core/am_reload_leaf_s.aln" o4) "alien-s AMDP leaf linux"))
+         (_ (must-exec (linux-leaf-cmd tgt "ext/touch/core/am_codec_leaf_s.als" codec) "alien-s am_codec_leaf_s linux"))
+         (_ (must-exec (linux-leaf-cmd tgt "ext/touch/core/am_reload_leaf_s.als" o4) "alien-s AMDP leaf linux"))
          (_ (must-exec (linux-leaf-cmd tgt "ext/touch/core/am_vm_leaf_s.aln" o5) "alien-s am_vm_leaf_s linux"))
          (dbg-srcs (core-app-dbg-srcs))
          (rel-srcs (core-app-aot-srcs)))
@@ -1688,7 +1688,7 @@
                        "-O2" "--verify-ir" "--file" "lib/touch/am_core_reload_leaf_s.aln" "--out-obj" rl-o)
                  "alien-s am_core_reload_leaf_s ios arm64")
       (must-exec (list "build/alien" "--alien-s" "--hidden" "--target" "aarch64-apple-ios" "--minos" "17.0"
-                       "-Os" "--verify-ir" "--file" "ext/touch/core/am_reload_leaf_s.aln" "--out-obj" delta-o)
+                       "-Os" "--verify-ir" "--file" "ext/touch/core/am_reload_leaf_s.als" "--out-obj" delta-o)
                  "alien-s AMDP leaf ios arm64")
       (must-exec (list "build/alien" "--alien-s" "--hidden" "--target" "aarch64-apple-ios" "--minos" "17.0"
                        "-O2" "--verify-ir" "--file" "ext/touch/core/am_anim_leaf_s.aln" "--out-obj" an-o)
@@ -1697,7 +1697,7 @@
       (must-exec (kernel-cmd "aarch64-apple-ios" "reconcile" rec-o) "alien-s am_reconcile_leaf_s ios arm64")
       (must-exec (kernel-cmd "aarch64-apple-ios" "vm" vm-o) "alien-s am_vm_leaf_s ios arm64")
       (must-exec (list "build/alien" "--alien-s" "--hidden" "--target" "aarch64-apple-ios" "--minos" "17.0"
-                       "-Os" "--verify-ir" "--file" "ext/touch/core/am_codec_leaf_s.aln" "--out-obj" codec-o)
+                       "-Os" "--verify-ir" "--file" "ext/touch/core/am_codec_leaf_s.als" "--out-obj" codec-o)
                  "alien-s am_codec_leaf_s ios arm64")
       (archive-objects (list "xcrun" "--sdk" "iphoneos" "ar") (cat work-dir "/libalien_uikit_dbg.a")
         d-dbg "c_" (len (core-ios-uikit-dbg-srcs))
@@ -1764,14 +1764,14 @@
          (rl-cmd (list "build/alien" "--alien-s" "--hidden" "--target" "aarch64-apple-ios" "--minos" "17.0"
                        "-O2" "--verify-ir" "--file" "lib/touch/am_core_reload_leaf_s.aln" "--out-obj" rl-o))
          (delta-cmd (list "build/alien" "--alien-s" "--hidden" "--target" "aarch64-apple-ios" "--minos" "17.0"
-                          "-Os" "--verify-ir" "--file" "ext/touch/core/am_reload_leaf_s.aln" "--out-obj" delta-o))
+                          "-Os" "--verify-ir" "--file" "ext/touch/core/am_reload_leaf_s.als" "--out-obj" delta-o))
          (an-cmd (list "build/alien" "--alien-s" "--hidden" "--target" "aarch64-apple-ios" "--minos" "17.0"
                        "-O2" "--verify-ir" "--file" "ext/touch/core/am_anim_leaf_s.aln" "--out-obj" an-o))
          (layout-cmd (kernel-cmd "aarch64-apple-ios" "layout" layout-o))
          (rec-cmd (kernel-cmd "aarch64-apple-ios" "reconcile" rec-o))
          (vm-cmd (kernel-cmd "aarch64-apple-ios" "vm" vm-o))
          (codec-cmd (list "build/alien" "--alien-s" "--hidden" "--target" "aarch64-apple-ios" "--minos" "17.0"
-                          "-Os" "--verify-ir" "--file" "ext/touch/core/am_codec_leaf_s.aln" "--out-obj" codec-o))
+                          "-Os" "--verify-ir" "--file" "ext/touch/core/am_codec_leaf_s.als" "--out-obj" codec-o))
          (rel-cmds (list leaf-cmd uk-cmd (ios-scalar-leaf "ext/touch/ios/am_uikit_node_index.als" node-o)
                          (ios-scalar-leaf "ext/touch/core/am_native_service.als" nsv-o)
                          core-cmd aot-cmd an-cmd layout-cmd rec-cmd codec-cmd))

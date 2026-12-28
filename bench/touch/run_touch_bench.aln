@@ -253,7 +253,7 @@
                     rc5))
              (rc7 (if (= (at rc6 0) 0)
                     (sh/exec-cmd (list alien "--alien-s" "--hidden" "--target" tgt "-Os" "--verify-ir"
-                                       "--file" "ext/touch/core/am_reload_leaf_s.aln" "--out-obj" delta) "")
+                                       "--file" "ext/touch/core/am_reload_leaf_s.als" "--out-obj" delta) "")
                     rc6))
              (rc8 (if (= (at rc7 0) 0)
                     (sh/exec-cmd (list alien "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir"
@@ -261,7 +261,7 @@
                     rc7))
              (rc9 (if (= (at rc8 0) 0)
                     (sh/exec-cmd (list alien "--alien-s" "--hidden" "--target" tgt "-Os" "--verify-ir"
-                                       "--file" "ext/touch/core/am_codec_leaf_s.aln" "--out-obj" codec) "")
+                                       "--file" "ext/touch/core/am_codec_leaf_s.als" "--out-obj" codec) "")
                     rc8))
              (rc10 (if (= (at rc9 0) 0)
                      (sh/exec-cmd (list alien "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir"

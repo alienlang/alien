@@ -194,19 +194,20 @@
 (def- dl-int ((s str) (i i64) (n i64) (acc i64)) -> i64
   (if (>= i n)
     acc
-    (let ((ch (str-slice-bytes s i (+ i 1))))
-      (cond
-        ((str-eq ch "0") (dl-int s (+ i 1) n (+ (* acc 10) 0)))
-        ((str-eq ch "1") (dl-int s (+ i 1) n (+ (* acc 10) 1)))
-        ((str-eq ch "2") (dl-int s (+ i 1) n (+ (* acc 10) 2)))
-        ((str-eq ch "3") (dl-int s (+ i 1) n (+ (* acc 10) 3)))
-        ((str-eq ch "4") (dl-int s (+ i 1) n (+ (* acc 10) 4)))
-        ((str-eq ch "5") (dl-int s (+ i 1) n (+ (* acc 10) 5)))
-        ((str-eq ch "6") (dl-int s (+ i 1) n (+ (* acc 10) 6)))
-        ((str-eq ch "7") (dl-int s (+ i 1) n (+ (* acc 10) 7)))
-        ((str-eq ch "8") (dl-int s (+ i 1) n (+ (* acc 10) 8)))
-        ((str-eq ch "9") (dl-int s (+ i 1) n (+ (* acc 10) 9)))
-        (t -1)))))
+    (let* ((ch (str-slice-bytes s i (+ i 1)))
+           (digit (cond
+             ((str-eq ch "0") 0)
+             ((str-eq ch "1") 1)
+             ((str-eq ch "2") 2)
+             ((str-eq ch "3") 3)
+             ((str-eq ch "4") 4)
+             ((str-eq ch "5") 5)
+             ((str-eq ch "6") 6)
+             ((str-eq ch "7") 7)
+             ((str-eq ch "8") 8)
+             ((str-eq ch "9") 9)
+             (t -1))))
+      (if (< digit 0) -1 (dl-int s (+ i 1) n (+ (* acc 10) digit))))))
 
 ;; Handle Wave 3 AM_EV_DEEP_LINK canonical routes (/photo/<id>, /profile/<uid>).
 (def- handle-deep-link ((s State) (route str)) -> State
@@ -220,6 +221,40 @@
          (if (and (>= uid 0) (< uid 12)) (open-prof s uid) s)))
       (t s))))
 
+;; Emit the same sync turn for a pull gesture or the refresh button.
+(def- refresh ((s State) (m (vec i64)))
+  (cons (sm s (vec-set m 2 1) (ix) (State-dr s) "Syncing HLC...")
+               (vec (make-effect 3 "light") (make-effect 1 "650") (sync-peer-eff (vec-get m 3)))))
+
+;; The seed likes every seventh photo; the override list inverts that default.
+(def- liked? ((lk (list i64)) (pid i64)) -> bool
+  (= (= (% pid 7) 0) (= (has-id lk pid) 0)))
+
+;; Keep tap and swipe likes identical apart from swipe feedback text.
+(def- toggle-like ((s State) (pid i64) (swipe bool))
+  (let* ((m (State-m s)) (nl (tog-id (State-lk s) pid 63 nil nil))
+         (on (liked? nl pid))
+         (dbe (db-eff (str-cat "like:" (str-cat (int->str pid) (if on ":1" ":0"))))))
+    (cons (make-State (if on (vec-set (vec-set m 4 pid) 5 255) m)
+                      nl (State-sv s) (State-rx s) (State-cp s) (State-ct s) (State-xf s) (State-dr s)
+                      (if swipe (if on "Swiped: Liked!" "Swiped: Unliked") "") (State-sq s))
+          (if on (vec (make-effect 3 "medium") (make-effect 1 "550") dbe)
+                 (vec (make-effect 3 "light") dbe)))))
+
+;; Reuse the bookmark mutation and database effect for the swipe and world-card paths.
+(def- toggle-save ((s State) (pid i64) (swipe bool))
+  (let* ((ns (tog-id (State-sv s) pid 63 nil nil))
+         (saved (= (has-id ns pid) 1))
+         (msg
+           (cond
+             (saved (if swipe "Swiped: Saved!" "Saved!"))
+             (swipe "Swiped: Unsaved")
+             (t "Unsaved"))))
+    (cons (make-State (State-m s) (State-lk s) ns (State-rx s) (State-cp s) (State-ct s) (State-xf s)
+                      (State-dr s) msg (State-sq s))
+          (vec (make-effect 3 "light")
+               (db-eff (str-cat "save:" (str-cat (int->str pid) (if saved ":1" ":0"))))))))
+
 (def update ((s State) (ev Event))
   (let* ((m (State-m s)) (lk (State-lk s)) (sv (State-sv s)) (rx (State-rx s))
          (cp (State-cp s)) (ct (State-ct s)) (xf (State-xf s))
@@ -231,25 +266,13 @@
       ((EvSwipe _ _ _ dir _ _ _ _)
        (cond
          ((and (= grp 5) (= dir 2))
-          (let* ((nl (tog-id lk pid 63 nil nil))
-                 (on (= (= (% pid 7) 0) (= (has-id nl pid) 0)))
-                 (dbe (db-eff (str-cat "like:" (str-cat (int->str pid) (if on ":1" ":0"))))))
-            (cons (make-State (if on (vec-set (vec-set m 4 pid) 5 255) m) nl sv rx cp ct xf (State-dr s)
-                              (if on "Swiped: Liked!" "Swiped: Unliked") (State-sq s))
-                  (if on (vec (make-effect 3 "medium") (make-effect 1 "550") dbe)
-                         (vec (make-effect 3 "light") dbe)))))
+          (toggle-like s pid t))
          ((and (= grp 5) (= dir 1))
-          (let* ((ns (tog-id sv pid 63 nil nil))
-                 (is-sv (= (has-id ns pid) 1)))
-            (cons (make-State m lk ns rx cp ct xf (State-dr s)
-                              (if is-sv "Swiped: Saved!" "Swiped: Unsaved") (State-sq s))
-                  (vec (make-effect 3 "light")
-                       (db-eff (str-cat "save:" (str-cat (int->str pid) (if is-sv ":1" ":0"))))))))
+          (toggle-save s pid t))
          ((and (= (vec-get m 8) 5) (= dir 4)) (cons (pop-nav s) nil))
          (t (cons (if (and (= dir 2) (or (>= sp 0) (>= pr 0))) (pop-nav s) s) nil))))
       ((EvRefresh _ _ _ _ _ _ _ _)
-       (cons (sm s (vec-set m 2 1) (ix) (State-dr s) "Syncing HLC...")
-             (vec (make-effect 3 "light") (make-effect 1 "650") (sync-peer-eff (vec-get m 3)))))
+       (refresh s m))
       ((EvDeepLink _ _ _ _ _ _ _ route)
        (cons (handle-deep-link s route) hap))
       ((EvInsets _ _ _ _ _ _ _ _)
@@ -276,12 +299,8 @@
                       (case code (0 "Done!") (-30 "Cancel") (-31 "Copy") (t "Err"))) nil))))
       (_
        (case grp
-         (1 (let* ((nl (tog-id lk pid 63 nil nil))
-                   (on (= (= (% pid 7) 0) (= (has-id nl pid) 0)))
-                   (dbe (db-eff (str-cat "like:" (str-cat (int->str pid) (if on ":1" ":0"))))))
-              (cons (make-State (if on (vec-set (vec-set m 4 pid) 5 255) m) nl sv rx cp ct xf (State-dr s) "" (State-sq s))
-                    (if on (vec (make-effect 3 "medium") (make-effect 1 "550") dbe) (vec (make-effect 3 "light") dbe)))))
-         (2 (let ((on (= (= (% pid 7) 0) (= (has-id lk pid) 0)))
+         (1 (toggle-like s pid nil))
+         (2 (let ((on (liked? lk pid))
                   (dbe (db-eff (str-cat "like:" (str-cat (int->str pid) ":1")))))
               (cons (make-State (vec-set (vec-set m 4 pid) 5 255)
                                 (if on lk (tog-id lk pid 63 nil nil)) sv rx cp ct xf (State-dr s) "" (State-sq s))
@@ -292,8 +311,7 @@
          (t
           (case hid
             (1 (cons (sm s (vec-set m 0 (- 1 (vec-get m 0))) xf (State-dr s) "") hap))
-            (2 (cons (sm s (vec-set m 2 1) (ix) (State-dr s) "Syncing HLC...")
-                     (vec (make-effect 3 "light") (make-effect 1 "650") (sync-peer-eff (vec-get m 3)))))
+            (2 (refresh s m))
             ((3 4 5 6 7 8 9) (cons (sm s (vec-set (vec-set m 1 (- hid 4)) 5 0) (ix) "" "") nil))
             (10 (cons (sm s (vec-set m 10 (- 1 (vec-get m 10))) xf (State-dr s) "") hap))
             (12 (cons (smq s (vec-set (vec-set m 12 0) 13 -1) "" "") hap))
@@ -307,12 +325,7 @@
                                 (str-cat (w-name (% sp 6)) (str-cat "\",\"url\":\"" (str-cat u "\"}"))))
                               (str-cat "native.clipboard\n{\"text\":\""
                                 (str-cat u (str-cat "?post=" (str-cat (int->str sp) "\"}"))))))))))
-            (23 (let* ((ns (tog-id sv sp 63 nil nil))
-                       (is-sv (= (has-id ns sp) 1)))
-                  (cons (make-State m lk ns rx cp ct xf (State-dr s)
-                                    (if is-sv "Saved!" "Unsaved") (State-sq s))
-                        (vec (make-effect 3 "light")
-                             (db-eff (str-cat "save:" (str-cat (int->str sp) (if is-sv ":1" ":0"))))))))
+            (23 (toggle-save s sp nil))
             ((24 25) (cons (sm s m (step-xf xf -1 ev (if (= hid 24) 0 2)) (State-dr s) (State-ts s)) nil))
             ((26 27)
              (let ((ns (if (and (= hid 26) (<= (vec-get xf 1) 320)) 640 256)))
@@ -341,9 +354,7 @@
             (80
              (let ((op (ev-arg0 ev)) (id (ev-arg1 ev)) (a2 (ev-arg2 ev)) (txt (ev-text ev)))
                (case op
-                 (1 (let ((need-tog (not (= (% id 7) 0))))
-                      (cons (make-State m (set-id lk id need-tog) sv rx cp ct xf (State-dr s) (State-ts s) (State-sq s)) nil)))
-                 (6 (let ((need-tog (= (% id 7) 0)))
+                 ((1 6) (let ((need-tog (= (= (% id 7) 0) (= op 6))))
                       (cons (make-State m (set-id lk id need-tog) sv rx cp ct xf (State-dr s) (State-ts s) (State-sq s)) nil)))
                  (2 (cons (make-State m lk (set-id sv id t) rx cp ct xf (State-dr s) (State-ts s) (State-sq s)) nil))
                  (3 (cons (make-State m lk sv (set-id rx (- -1 id) t) cp ct xf (State-dr s) (State-ts s) (State-sq s)) nil))
@@ -388,7 +399,7 @@
           (make-style sz sz 0 536870911 0 536870911 0 0 0 0 0 0 0 -1 1 0 1) nil))
 
 (def lk-btn ((k i64) (lk (list i64)) (pid i64) (pl (vec i64)))
-  (let* ((on (= (= (% pid 7) 0) (= (has-id lk pid) 0)))
+  (let* ((on (liked? lk pid))
          (cnt (int->str (likes-of lk pid))))
     (v-node 5 k (vec (make-prop 1 (if on -518174465 (vec-get pl 5)))
                      (make-prop 2 (if on -1 (vec-get pl 3)))
@@ -591,6 +602,15 @@
           (vs -1 160 1) nil))
       (vs -1 0 0) nil)))
 
+;; Build the search input once, whether or not match controls are shown.
+(def- search-field ((sq str) (card i64) (fg i64))
+  (v-node 6 1 (vec (make-prop 1 card) (make-prop 2 fg) (make-prop 3 208)
+                                           (make-prop 5 160) (make-prop 16 2) (make-prop 100 sq)
+                                           (make-prop 101 "Search worlds, creators, comments (BM25)...")
+                                           (make-prop 103 "Search photos"))
+                                  (vec (make-bind 4 11)) nil
+                                  (make-style -1 704 0 536870911 0 536870911 48 112 48 112 0 1 1 0 1 0 255) nil))
+
 (def view ((s State))
   (let* ((m (State-m s)) (dk (vec-get m 0)) (fw (vec-get m 1))
          (sp (vec-get m 6)) (pr (vec-get m 7)) (nm (vec-get m 8))
@@ -627,21 +647,12 @@
                       (chip fw pl 3) (chip fw pl 4) (chip fw pl 5))
                  (make-style -1 800 0 536870911 0 536870911 48 80 48 80 64 0 1 -1 1 0 255 chip-fl) nil)
                (v-node 2 8 (vec (make-prop 1 (vec-get pl 0)) (make-prop 104 "chrome:search_bar")) nil
-                 (if (and (> bm-n 0) (>= bm-pid 0))
-                   (vec (v-node 6 1 (vec (make-prop 1 (vec-get pl 2)) (make-prop 2 fg) (make-prop 3 208)
-                                         (make-prop 5 160) (make-prop 16 2) (make-prop 100 sq)
-                                         (make-prop 101 "Search worlds, creators, comments (BM25)...")
-                                         (make-prop 103 "Search photos"))
-                                (vec (make-bind 4 11)) nil
-                                (make-style -1 704 0 536870911 0 536870911 48 112 48 112 0 1 1 0 1 0 255) nil)
+                 (let ((search (search-field sq (vec-get pl 2) fg)))
+                   (if (and (> bm-n 0) (>= bm-pid 0))
+                   (vec search
                         (btn 2 9828095 -1 (str-cat "Top #" (int->str bm-pid)) (+ 400000 bm-pid))
                         (btn 3 (vec-get pl 5) fg "Clear" 12))
-                   (vec (v-node 6 1 (vec (make-prop 1 (vec-get pl 2)) (make-prop 2 fg) (make-prop 3 208)
-                                         (make-prop 5 160) (make-prop 16 2) (make-prop 100 sq)
-                                         (make-prop 101 "Search worlds, creators, comments (BM25)...")
-                                         (make-prop 103 "Search photos"))
-                                (vec (make-bind 4 11)) nil
-                                (make-style -1 704 0 536870911 0 536870911 48 112 48 112 0 1 1 0 1 0 255) nil)))
+                   (vec search)))
                  (make-style -1 768 0 536870911 0 536870911 32 112 32 112 64 0 1 -1 1 0 255 hdr-fl) nil)
                (v-node 2 7 (vec (make-prop 1 (vec-get pl 1)) (make-prop 104 "chrome:sticky_header")) nil
                  (vec (tx 1 mu 192 sticky-lbl))

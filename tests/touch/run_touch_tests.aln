@@ -77,6 +77,12 @@
                     (run "emit ui_v1_native_fixture.ambc"
                       (list eb "tests/touch/fixtures/ui_v1_native_fixture.aln" (cat dir "/ui_v1_native_fixture.ambc")))))))))))))
 
+;; Phase 0 links the same freestanding byte kernels as the full engine.
+(def- build-phase0-leaves ((opt str) (codec str) (reload str)) -> i64 (!io !exec)
+  (let ((base (list "build/alien" "--hidden" "--target" (dbm-host-alien-target) opt "--verify-ir" "--file")))
+    (+ (run "Phase 0 codec leaf compile" (append base (list "ext/touch/core/am_codec_leaf_s.als" "--out-obj" codec)))
+       (run "Phase 0 reload leaf compile" (append base (list "ext/touch/core/am_reload_leaf_s.als" "--out-obj" reload))))))
+
 ;; Execute the frozen Phase 0 Alien and C contract suites. The C11 contract
 ;; compile preflights `clang` via `find-clang` and transparently [SKIP]s
 ;; when it is missing, so the gate does not report a compilation FAIL on a
@@ -96,13 +102,16 @@
          (f3a (if (null clang-opt)
                 0
                 (build-aln-obj "Phase 0 C11 contracts" "tests/touch/c11/test_phase0_c.aln" "ffi,io" p0-o)))
+         (codec (cat dir "/phase0-codec.o"))
+         (reload (cat dir "/phase0-reload.o"))
+         (fc (if (or (null clang-opt) (not (= f3a 0))) 0 (build-phase0-leaves "-O2" codec reload)))
          (f3 (cond
                ((null clang-opt) (progn (print "[SKIP] Phase 0 C11 contracts: clang not found") 0))
-               ((not (= f3a 0)) 1)
+               ((not (= (+ f3a fc) 0)) 1)
                (t (run "Phase 0 C11 contract compile"
                     (list clang-opt "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2"
                           "-DAM_TEST_ONLY_PHASE0" "-Iext/touch/core"
-                          p0-o "tests/touch/touch_test_abi.c" "-o" c-bin)))))
+                          p0-o codec reload "tests/touch/touch_test_abi.c" "-o" c-bin)))))
          (f4 (cond
                ((null clang-opt) 0)
                ((= f3 0) (run "Phase 0 C11 contracts" (list c-bin)))
@@ -689,9 +698,9 @@
       "lib/touch/am_core_leaf_s.aln"
       "lib/touch/am_core_aot_leaf_s.aln"
       "lib/touch/am_core_reload_leaf_s.aln"
-      "ext/touch/core/am_reload_leaf_s.aln"
+      "ext/touch/core/am_reload_leaf_s.als"
       "ext/touch/core/am_anim_leaf_s.aln"
-      "ext/touch/core/am_codec_leaf_s.aln"
+      "ext/touch/core/am_codec_leaf_s.als"
       "ext/touch/core/am_layout_leaf_s.aln"
       "ext/touch/core/am_reconcile_leaf_s.aln"
       "ext/touch/core/am_vm_leaf_s.aln"
@@ -1023,6 +1032,8 @@
            (app (cat pre "leaf.o"))
            (p0-o (cat pre "phase0.o"))
            (p0-abi (cat pre "phase0-abi.o"))
+           (p0-codec (cat pre "phase0-codec.o"))
+           (p0-reload (cat pre "phase0-reload.o"))
            (p0-lib (cat pre "phase0.a"))
            (lib (cat pre "engine.a"))
            (p0-bin (cat pre "phase0"))
@@ -1035,13 +1046,13 @@
                  (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-Os" "-DAM_TEST_ONLY_PHASE0"
                        "-Iext/touch/core" "-c" "tests/touch/touch_test_abi.c" "-o" p0-abi)))
            (objs (size-objs cc srcs pre 0 0 nil))
-           (built (+ f1 f2 f3 (car objs))))
+           (built (+ f1 f2 f3 (build-phase0-leaves "-Os" p0-codec p0-reload) (car objs))))
       (if (> built 0)
         built
         (let* ((f4 (run "Archive the size build" (append (list "ar" "rcs" lib) (cdr objs))))
-               (f5 (run "Archive the Phase 0 bridge" (list "ar" "rcs" p0-lib p0-abi)))
+               (f5 (run "Archive the Phase 0 bridge" (list "ar" "rcs" p0-lib p0-abi p0-codec p0-reload)))
                (f6 (shared-names-missing
-                     (list "am_utf8_valid" "am_sha256_transform" "am_val_obj" "am_profile_event_admitted"
+                     (list "am_val_obj" "am_profile_event_admitted"
                            "am_profile_event_bindable" "am_prop_i32_default")
                      (at (sh/exec-cmd (list "nm" lib) "") 1) 0))
                (f7 (run "Link helper contracts into an app that owns the names"
@@ -1930,9 +1941,9 @@
                             (run "Compile am_core_aot_leaf_s.aln (AArch64)"
                               (list "build/alien" "--alien-s" "--hidden" "--target" "aarch64-linux" "-O2" "--verify-ir"
                                     "--file" "lib/touch/am_core_aot_leaf_s.aln" "--out-obj" al-o))
-                            (run "Compile am_codec_leaf_s.aln (AArch64)"
+                            (run "Compile am_codec_leaf_s.als (AArch64)"
                               (list "build/alien" "--alien-s" "--hidden" "--target" "aarch64-linux" "-Os" "--verify-ir"
-                                    "--file" "ext/touch/core/am_codec_leaf_s.aln" "--out-obj" codec-o))
+                                    "--file" "ext/touch/core/am_codec_leaf_s.als" "--out-obj" codec-o))
                             (run "Compile test_arm64_struct_vec_parity.aln driver (AArch64)"
                               (list "build/alien" "--target" "aarch64-linux" "--strict-types" "--caps" "ffi,io"
                                     "-O2" "--verify-ir"

@@ -23,7 +23,7 @@
         (vec "(put-u64! r 44 de)" "(put-u64! r 44 bc)")
         (vec "(bit-and bc 4294967295)" "(shr bc 32)")
         (vec "(< (- (len w) n) 44)" "(< (- (len w) n) 43)")
-        (vec "r 0 text)" "r 0 (+ text 1))")
+        (vec "(<= i (- n 8))" "(<= i (- (len s) 8))")
         (vec "(set! mask 0)" "(set! mask 2)")
         (vec "mask 0x86382" "mask 0x86302")
         (vec "mask 0x79808" "mask 0x79800")
@@ -171,7 +171,7 @@
                       "  probe_wide_record: (w, k) => (k === 13\n"
                       "    ? e.am_pw_list_window(w, 14, 15, 16, 17, 18, -19, low, -1n, high, 20, 21)\n"
                       "    : e.am_pw_scroll_to(w, 22, low, 23), 0),\n"
-                      "  probe_lowest_length: (w, r) => Number(e.am_codec_s_event(w, low, r, 64n, 2n, 7n)) };\n"
+                      "  probe_lowest_length: (w, r) => Number(e.am_codec_s_event(w, low, r, 64n, 2n)) };\n"
                       "e = new WebAssembly.Instance(m, { env }).exports;\n"
                       "process.exit(e.run());\n")))
         (leaf source obj "wasm32-none" "-Os" nil)
@@ -235,7 +235,7 @@
                      (cases (list (tuple str str))) (index i64)) -> i64 (!fs !fs-ro !exec)
   (if (null cases) 0
     (let* ((m (car cases)) (stem (cat dir "/mutant-" (str index)))
-           (m-src (cat stem ".aln")) (m-obj (cat stem ".o")))
+           (m-src (cat stem ".als")) (m-obj (cat stem ".o")))
       (write-file m-src (mutate src m))
       (leaf m-src m-obj target "-Os" nil)
       (link-run linker objs m-obj (cat stem ".bin") nil 42 (cat "mutant " (at m 0)))
@@ -287,6 +287,7 @@
         (exact 0 "Valgrind parity" (list vg "--quiet" "--error-exitcode=44" "--leak-check=full"
                                        "--errors-for-leak-kinds=all" bin)))
       (check-mutants target dir src linker objs cases 1)
+      (print "[PASS] AMST UTF-8 slice-length mutant: exact exit 42")
       (check-c-mutants cc os (read-file "ext/touch/core/am_codec.c") linker objs obj c-cases 1)
       (print (cat "[PASS] codec host -O2/-Os; " (str (len cases)) " Alien-S and "
                   (str (len c-cases)) " C exact-exit mutants"))
@@ -311,44 +312,18 @@
 
 ;; The exact hidden leaf set, in llvm-nm name order.
 (def- leaf-names () -> (list str)
-  (list "am_codec_s_event" "am_codec_s_scan"))
+  (list "am_codec_s_ctor" "am_codec_s_ctor_at" "am_codec_s_event" "am_codec_s_name" "am_codec_s_scan"
+        "am_codec_s_schema" "am_codec_s_sd_expr" "am_codec_s_sha256" "am_codec_s_snapshot" "am_codec_s_utf8" "am_codec_s_value"))
 
 ;; Prefix each name, matching Mach-O's leading underscore.
 (def- prefixed ((pre str) (names (list str))) -> (list str)
   (if (null names) nil (cons (cat pre (car names)) (prefixed pre (cdr names)))))
 
-;; The fields clang lists for the C record AmEvRec as "offset name", then "sizeof N". `inside` is set within its layout.
-(def- c-layout ((lines (list str)) (inside bool)) -> (list str)
-  (if (null lines) nil
-    (let* ((line (car lines)) (bar (s/index-of line " | ")) (off (if (< bar 0) "" (s/trim (sub line 0 bar))))
-           (what (if (< bar 0) "" (s/trim (sub line (+ bar 3) (len line))))) (size (s/index-of what "[sizeof=")))
-      (cond
-        ((not inside) (c-layout (cdr lines) (and (equal off "0") (equal what "AmEvRec"))))
-        ((= size 0) (list (cat "sizeof " (sub what 8 (s/index-of what ",")))))
-        (t (cons (cat off " " (last-word what)) (c-layout (cdr lines) t)))))))
-
-;; What follows the last space.
-(def- last-word ((text str)) -> str
-  (sub text (+ (s/last-index-of text " ") 1) (len text)))
-
-;; The same list from the layout macros of the emitted header.
-(def- header-layout ((lines (list str)) (size str)) -> (list str)
-  (if (null lines) (list size)
-    (let* ((words (s/split-str (car lines) " ")) (name (if (= (len words) 3) (nth 1 words) "")))
-      (cond ((equal name "amcodecevent_SIZEOF") (header-layout (cdr lines) (cat "sizeof " (nth 2 words))))
-            ((s/starts-with name "amcodecevent_OFF_")
-             (cons (cat (nth 2 words) " " (sub name 17 (len name))) (header-layout (cdr lines) size)))
-            (t (header-layout (cdr lines) size))))))
-
-;; am_codec.c must agree with each target's emitted header: -include type-checks its prototypes, and clang's own layout
-;; of the record it passes to the leaf must be the layout in the header.
-(def- header-check ((cc (list str)) (hdr str) (triple str)) -> str (!exec !fs !fs-ro)
-  (let* ((dump (exact 0 (cat "header vs am_codec.c " triple)
-                 (append cc (list (cat "--target=" triple) "-ffreestanding" "-std=c11" "-Wall" "-Wextra" "-Werror" "-fsyntax-only"
-                       "-Iext/touch/core" "-Xclang" "-fdump-record-layouts" "-include" hdr "ext/touch/core/am_codec.c"))))
-         (got (c-layout (s/split-lines dump) nil)) (want (header-layout (s/split-lines (read-file hdr)) "")))
-    (if (and (= (len want) 16) (equal got want)) ""
-      (error (cat "record layout " triple ": C has " (string-join got ", ") "; the header has " (string-join want ", "))))))
+;; Compile the C adapter's static offset assertions beside the generated prototypes on each target.
+(def- header-check ((cc (list str)) (hdr str) (triple str)) -> str (!exec !fs-ro)
+  (exact 0 (cat "header vs am_codec.c " triple)
+    (append cc (list (cat "--target=" triple) "-ffreestanding" "-std=c11" "-Wall" "-Wextra" "-Werror"
+                    "-fsyntax-only" "-Iext/touch/core" "-include" hdr "ext/touch/core/am_codec.c"))))
 
 ;; Count llvm-readobj --syms records naming a leaf and those marked hidden, as "found hidden".
 (def- visibility ((lines (list str)) (open bool) (found i64) (hidden i64)) -> str
@@ -401,14 +376,12 @@
          (und (s/trim (exact 0 (cat tag " llvm-nm -u") (list nm "-u" obj))))
          (vis (visibility (s/split-lines (exact 0 (cat tag " llvm-readobj") (list readobj "--syms" obj))) nil 0 0))
          (hdr-protos (protos (s/split-lines (read-file hdr))))
-         (c-src (s/split-lines (read-file "ext/touch/core/am_codec.c"))))
+         (n (str (len want))))
     (if (not (equal got want)) (error (cat tag ": defined globals differ from the expected leaves")) nil)
     (if (not (equal und "")) (error (cat tag ": undefined symbols: " und)) nil)
-    (if (not (equal vis "2 2")) (error (cat tag ": leaves not all hidden (found, hidden): " vis)) nil)
-    (if (not (= (len hdr-protos) (len (leaf-names))))
+    (if (not (equal vis (cat n " " n))) (error (cat tag ": leaves not all hidden (found, hidden): " vis)) nil)
+    (if (not (= (len hdr-protos) (len want)))
       (error (cat tag ": --emit-header prototype count: " (str (len hdr-protos)))) nil)
-    (if (not (equal hdr-protos (protos c-src)))
-      (error (cat tag ": --emit-header prototypes differ from am_codec.c")) nil)
     (header-check cc hdr (at sp 1))
     (if (s/starts-with tgt "aarch64") (reg-scan (cat tag " x18/x28 scan") objdump obj) 0)
     (if (equal tgt "wasm32-none")
@@ -442,7 +415,7 @@
       (progn
         (audit-profile dir source "-Os" cc (list nm readobj objdump))
         (audit-profile dir source "-O2" cc (list nm readobj objdump))
-        (print (cat "[PASS] codec 8-target ABI at -Os and -O2: 2 strong hidden leaves, 0 UND, "
+        (print (cat "[PASS] codec 8-target ABI at -Os and -O2: 11 strong hidden leaves, 0 UND, "
                     "header == am_codec.c, 0 x18/x28, wasm-fs"))
         0))))
 
@@ -459,7 +432,7 @@
            (print "[SKIP] codec leaf parity: Linux x86-64 or AArch64 required"))
           (t (sh/with-temp-dir "am-codec-leaf-s"
                (lambda ((dir str)) -> i64
-                 (let* ((source "ext/touch/core/am_codec_leaf_s.aln")
+                 (let* ((source "ext/touch/core/am_codec_leaf_s.als")
                         (abi (if (null clang)
                                (progn (print "[SKIP] codec 8-target ABI audit: clang not found") 1)
                                (abi-check clang dir source)))

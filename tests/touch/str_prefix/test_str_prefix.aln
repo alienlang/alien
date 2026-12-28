@@ -52,9 +52,9 @@
 ;; Typed Alien-S leaves of the core: (name source tier).
 (def- leaves () -> (list (vec str))
   (list (vec "core" "lib/touch/am_core_leaf_s.aln" "-O2") (vec "aot" "lib/touch/am_core_aot_leaf_s.aln" "-O2")
-        (vec "vm" "ext/touch/core/am_vm_leaf_s.aln" "-O2") (vec "codec" "ext/touch/core/am_codec_leaf_s.aln" "-Os")
+        (vec "vm" "ext/touch/core/am_vm_leaf_s.aln" "-O2") (vec "codec" "ext/touch/core/am_codec_leaf_s.als" "-Os")
         (vec "layout" "ext/touch/core/am_layout_leaf_s.aln" "-O2") (vec "reconcile" "ext/touch/core/am_reconcile_leaf_s.aln" "-O2")
-        (vec "reload" "lib/touch/am_core_reload_leaf_s.aln" "-O2") (vec "delta" "ext/touch/core/am_reload_leaf_s.aln" "-Os")))
+        (vec "reload" "lib/touch/am_core_reload_leaf_s.aln" "-O2") (vec "delta" "ext/touch/core/am_reload_leaf_s.als" "-Os")))
 (def- leaf-cmd ((tgt str) (tier str) (src str) (obj str)) -> (list str)
   (list "build/alien" "--alien-s" "--hidden" "--target" tgt tier "--verify-ir" "--file" src "--out-obj" obj))
 (def- leaf-cmds ((dir str) (tgt str) (ls (list (vec str)))) -> (list (list str))
@@ -213,7 +213,7 @@
       ((not (= (len args) 1)) (print-err "usage: test_str_prefix.aln SCRATCH_DIR") 2)
       ((or (null clang) (equal htgt "")) (print "[SKIP] test_str_prefix: clang on Linux not found") 0)
       (t
-       (let* ((dir (car args)) (lld (sh/sys-which "ld.lld")) (qemu (sh/find-qemu-aarch64))
+       (let* ((dir (car args)) (lld (sh/which "ld.lld")) (qemu (sh/find-qemu-aarch64))
               (fails (if (not (and (emit-app dir "text prefix" "(str-slice-floor text start end)")
                                        (emit-app (cat dir "/swapped") "prefix text" "(str-slice-floor text start end)")
                                        (emit-app (cat dir "/strict") "text prefix" "(str-slice-bytes text start end)"))) 1

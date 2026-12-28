@@ -60,7 +60,7 @@
 
   ;; Build -shared -fPIC .so in one core build mode (plus the anim, codec and layout leaves, and the VM verifier leaf
   ;; outside AOT-only) and verify 0 JUMP_SLOT & 0 exported hidden leaf symbols (see mentions-leaf-sym).
-  (def- check-one-so ((cc str) (re str) (root str) (wd str) (leaf-os (list str))
+  (def- check-one-so ((cc str) (re str) (nm str) (root str) (wd str) (leaf-os (list str))
                       (label str) (with-reload bool) (extra (list str))) -> i64 (!io !exec)
     (let* ((so (sh/path-join wd (cat "libam_core_" label ".so")))
            (anim-o (sh/path-join wd (cat "am_anim_leaf_s_so_" label ".o")))
@@ -81,7 +81,8 @@
                         (append extra cpaths leaf-os ext-os (list "-o" so))))
            (cr (if (fx= (at vr 0) 0) (sh/exec-cmd cmd "") vr))
            (rr (if (fx= (at cr 0) 0) (sh/exec-cmd (list re "-rW" so) "") (list 1 "" (at cr 2))))
-           (sr (if (fx= (at rr 0) 0) (sh/exec-cmd (list re "--dyn-syms" "-W" so) "") (list 1 "" (at rr 2)))))
+           (sr (if (fx= (at rr 0) 0) (sh/exec-cmd (list re "--dyn-syms" "-W" so) "") (list 1 "" (at rr 2))))
+           (ns (if (fx= (at sr 0) 0) (sh/exec-cmd (list nm "-a" so) "") sr)))
       (cond
         ((not (fx= (at cr 0) 0)) (progn (print-err (cat "[FAIL] shared .so " label " build:\n" (at cr 2))) -1))
         ((not (fx= (at rr 0) 0)) (progn (print-err (cat "[FAIL] readelf -rW " label ":\n" (at rr 2))) -1))
@@ -90,22 +91,26 @@
         ((not (fx= (at sr 0) 0)) (progn (print-err (cat "[FAIL] readelf --dyn-syms " label ":\n" (at sr 2))) -1))
         ((mentions-leaf-sym (at sr 1))
          (progn (print-err (cat "[FAIL] shared .so " label " exports hidden leaf symbols:\n" (at sr 1))) -1))
+        ((not (= (at ns 0) 0)) (print-err (cat "[FAIL] nm " label ":\n" (at ns 2))) -1)
+        ((not (equal with-reload (s/contains (at ns 1) "hmac")))
+         (print-err (cat "[FAIL] unexpected HMAC symbol isolation in " label)) -1)
         (t 0))))
 
   ;; Verify 0 JUMP_SLOT & 0 exported hidden leaves across DEV (reload), RELEASE, and AOT_ONLY (no reload) .so links.
   (def check-shared-visibility ((cc str) (root str) (wd str) (leaves (list str)) (rl-obj str) (delta-obj str))
     -> i64 (!io !exec !fs-ro)
-    (if-some (re (oa/find-tool "readelf"))
-      (let* ((r0 (check-one-so cc re root wd (cons rl-obj (cons delta-obj leaves)) "dev" t nil))
-             (r1 (if (fx= r0 0) (check-one-so cc re root wd leaves "rel" nil (list "-DALIEN_TOUCH_RELEASE")) -1))
-             (r2 (if (fx= r1 0) (check-one-so cc re root wd leaves "aot" nil
-                                 (list "-DALIEN_TOUCH_RELEASE" "-DALIEN_TOUCH_AOT_ONLY")) -1)))
-        (if (fx= r2 0)
-          (progn
-            (print "[OK] test_core_leaf_s (shared .so dev+rel+aot: 0 JUMP_SLOT, 0 exported leaf symbols)")
-            0)
-          -1))
-      (progn (print "[SKIP] test_core_leaf_s (shared .so visibility): readelf not found") 1)))
+    (let ((re (oa/find-tool "readelf")) (nm (oa/find-tool "nm")))
+      (if (or (null re) (null nm))
+        (progn (print "[SKIP] test_core_leaf_s (shared .so visibility): readelf or nm not found") 1)
+        (let* ((r0 (check-one-so cc re nm root wd (cons rl-obj (cons delta-obj leaves)) "dev" t nil))
+               (r1 (if (fx= r0 0) (check-one-so cc re nm root wd leaves "rel" nil (list "-DALIEN_TOUCH_RELEASE")) -1))
+               (r2 (if (fx= r1 0) (check-one-so cc re nm root wd leaves "aot" nil
+                                   (list "-DALIEN_TOUCH_RELEASE" "-DALIEN_TOUCH_AOT_ONLY")) -1)))
+          (if (fx= r2 0)
+            (progn
+              (print "[OK] test_core_leaf_s (shared .so dev+rel+aot: 0 leaf JUMP_SLOT/exports; nm: 0 release/AOT HMAC symbols)")
+              0)
+            -1)))))
 
   ;; Verify AOT-only release ELF dead-code isolation for the minimal i59-only ELF. The entry file runs the real
   ;; PulseFeed oracle ELF, because check-test-hygiene only sees test paths reachable from an entry definition.
@@ -153,7 +158,7 @@
              (progn (print-err (cat "[FAIL] AOT-only engine calls gesture leaves:\n" (at r-cc 1) (at r-cc 2))) -1))
             ((not (s/contains syms "am_core_s_i59_op"))
              (progn (print-err "[FAIL] AOT-only ELF missing expected am_core_s_i59_op") -1))
-            ((or (s/contains syms "am_core_s_reload_auth_op") (s/contains syms "am_reload_s_")
+            ((or (s/contains syms "am_reload_s_")
                  (s/contains syms "am_core_s_ambp_next_op")
                  (s/contains syms "am_core_s_wire_op") (s/contains syms "am_prim_")
                  (s/contains syms "am_codec_s_") (s/contains syms "am_layout_s_") (s/contains syms "am_rec_s_"))
@@ -194,7 +199,7 @@
                 (cat "#include \"am_core_leaf_s.h\"\n"
                      "int64_t probe_xcf_hdr(int64_t *out) {\n"
                      "  return am_core_s_i59_op(0, 8, 16, 0, out) + am_core_s_prop_i32_valid(1, 0)\n"
-                     "       + am_core_s_reload_auth_op(0, 0, 0, 0, out, 0);\n}\n")))
+                     "       + am_reload_s_skip_texpr(0, 0, 0);\n}\n")))
            (r (sh/exec-cmd (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-Wpedantic"
                                  "-fsyntax-only" (cat "-I" hdir) c-tu) "")))
       (if (fx= (at r 0) 0)

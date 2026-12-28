@@ -16,11 +16,11 @@ This source-only iOS 17 scaffold runs the full C11 host adapter with native UIKi
    - `ext/touch/ios/AMUIKitHost.{h,m}`, `am_ios_reconciler.{h,c}`, and `am_ios_leaf_s.h`
    - `am_ios_leaf_s.o`, `am_core_leaf_s.o`, `am_core_aot_leaf_s.o`, `am_anim_leaf_s.o` (from
      `ext/touch/core/am_anim_leaf_s.aln`, linked with `am_anim.c`), `am_codec_leaf_s.o` (from
-     `ext/touch/core/am_codec_leaf_s.aln`, linked with `am_codec.c`), `am_vm_leaf_s.o` (from
+     `ext/touch/core/am_codec_leaf_s.als`, linked with `am_codec.c`), `am_vm_leaf_s.o` (from
      `ext/touch/core/am_vm_leaf_s.aln`, linked with `am_vm.c` unless defining `ALIEN_TOUCH_AOT_ONLY`), and (for
      non-release dev builds that compile `am_reload.c`) `am_core_reload_leaf_s.o`, compiled from
      `lib/touch/{am_ios_leaf_s,am_core_leaf_s,am_core_aot_leaf_s,am_core_reload_leaf_s}.aln` and
-     `ext/touch/core/{am_anim_leaf_s,am_codec_leaf_s,am_vm_leaf_s}.aln` via
+     `ext/touch/core/{am_anim_leaf_s,am_vm_leaf_s}.aln` and `ext/touch/core/am_codec_leaf_s.als` via
      `build/alien --alien-s --hidden --target aarch64-apple-ios --minos 17.0 -O2 --verify-ir
      --file <leaf>.aln --out-obj /tmp/<leaf>.o` (use `--target aarch64-apple-ios-sim` for iOS Simulator)
    - Link `am_layout_leaf_s.o` whenever you compile `am_layout.c` or call `am_layout_v2.h`. Use the same target and
@@ -28,7 +28,7 @@ This source-only iOS 17 scaffold runs the full C11 host adapter with native UIKi
    - Link `am_reconcile_leaf_s.o` with `am_reconcile.c` and `am_ambp_stream.c`. Use the same integer flags with
      `--file ext/touch/core/am_reconcile_leaf_s.aln --out-obj /tmp/am_reconcile_leaf_s.o`.
    - `am_reload_leaf_s.o` for dev builds only. Use the same target with
-     `-Os --file ext/touch/core/am_reload_leaf_s.aln --out-obj /tmp/am_reload_leaf_s.o`.
+     `-Os --file ext/touch/core/am_reload_leaf_s.als --out-obj /tmp/am_reload_leaf_s.o`.
    - `am_uikit_leaf_s.o` for the UIKit host and SDK measurements. Use the same target and flags as above, adding
      `--allow-fp-simd` and using `--file ext/touch/ios/am_uikit_leaf_s.aln --out-obj /tmp/am_uikit_leaf_s.o`.
    - `am_uikit_node_index.o` and `am_native_service.o`, from `ext/touch/ios/am_uikit_node_index.als` and

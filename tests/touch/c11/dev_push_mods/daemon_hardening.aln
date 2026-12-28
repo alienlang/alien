@@ -10,7 +10,11 @@
 
   ;; Libc, POSIX and core FFI declarations this module calls.
   (extern-c c-sha256 "am_t_sha256" ((d c-ptr) (n u64) (out c-ptr)) -> void)
-  (extern-c c-hmac "am_t_hmac_sha256" ((k c-ptr) (kn u64) (d c-ptr) (dn u64) (out c-ptr)) -> void)
+
+  ;; Compute the test peer's authentication tags independently of the daemon.
+  (def- c-hmac ((k int) (kn i64) (d int) (dn i64) (out int)) -> i64 !ffi
+    (ffi-write-bytes out 32 (hmac-sha256 (ffi-read-str k kn) (ffi-read-str d dn)))
+    0)
   (extern-abi c-apply-delta "am_bc_apply_delta")
   (extern-c p-ns-now "am_t_posix_ns_now" () -> i64)
   (extern-c p-listen "am_t_posix_listen_loopback" ((out-port c-ptr)) -> i32)

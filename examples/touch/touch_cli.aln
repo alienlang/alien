@@ -483,7 +483,7 @@
                                     "--file" "lib/touch/am_core_reload_leaf_s.aln" "--out-obj" rl-o))
                          (run (list alien "--alien-s" "--hidden" "--target" "aarch64-linux-android"
                                     "--android-api" "29" "-Os" "--verify-ir"
-                                    "--file" "ext/touch/core/am_reload_leaf_s.aln" "--out-obj" delta-o))))))
+                                    "--file" "ext/touch/core/am_reload_leaf_s.als" "--out-obj" delta-o))))))
          (args
            (append (list cc "-shared" "-fPIC" "-mno-outline-atomics" "-Wl,-z,max-page-size=16384"
                          "-Wl,--no-undefined" "-ffunction-sections" "-fdata-sections"
@@ -1718,7 +1718,7 @@
         (vec "ext/touch/core/am_anim_leaf_s.aln" "am_anim_leaf_s" nil)
         (vec "ext/touch/core/am_layout_leaf_s.aln" "am_layout_leaf_s" nil)
         (vec "ext/touch/core/am_reconcile_leaf_s.aln" "am_reconcile_leaf_s" nil)
-        (vec "ext/touch/core/am_codec_leaf_s.aln" "am_codec_leaf_s" nil)))
+        (vec "ext/touch/core/am_codec_leaf_s.als" "am_codec_leaf_s" nil)))
 
 ;; Name the generated module after its target and point it at the headers beside it. The repository map in
 ;; ext/touch/ios/include does neither for this layout, so Xcode found no AlienTouchCore module at all.

@@ -34,7 +34,7 @@ This design reopens Option B of [`alien-u64-design.md`](alien-u64-design.md). Se
   [`rt_ops_plan_leaves.aln`](../../../ext/ml/kernels/rt_ops_plan_leaves.aln).
 - **ML formats:** UTF-8 validation and header-length parsing, from
   [`rt_safetensors_parse_leaves.aln`](../../../ext/ml/kernels/rt_cuda_mods/rt_safetensors_parse_leaves.aln).
-- **Mobile codec:** `am_codec_s_scan`, from [`am_codec_leaf_s.aln`](../../../ext/touch/core/am_codec_leaf_s.aln).
+- **Mobile codec:** `am_codec_s_scan`, from [`am_codec_leaf_s.als`](../../../ext/touch/core/am_codec_leaf_s.als).
 - **8-byte sum:** a one-loop micro-kernel. It is a stress case, not a gate kernel.
 - Each `.aln` twin was hand-ported to tail loops over `c-ptr` with an explicit bounds check on every access.
 - x86-64 twins matched Typed Alien-S on 300,000 byte-kernel and 20,000 planning inputs, at both `-O2` and `-Os`.

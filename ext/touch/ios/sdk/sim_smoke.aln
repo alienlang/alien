@@ -133,7 +133,7 @@
                              "--out-obj" vm-leaf-o))))
          (_ (checked (timed-command (Tools-timeout-bin ctx) "60"
                        (list alien "--alien-s" "--hidden" "--target" "aarch64-apple-ios-sim" "--minos" "17.0"
-                             "-Os" "--verify-ir" "--file" "ext/touch/core/am_codec_leaf_s.aln"
+                             "-Os" "--verify-ir" "--file" "ext/touch/core/am_codec_leaf_s.als"
                              "--out-obj" codec-leaf-o))))
          (_ (if release nil
               (checked (timed-command (Tools-timeout-bin ctx) "60"
@@ -142,7 +142,7 @@
          (_ (if release nil
               (checked (timed-command (Tools-timeout-bin ctx) "60"
                          (list alien "--alien-s" "--hidden" "--target" "aarch64-apple-ios-sim" "--minos" "17.0"
-                               "-Os" "--verify-ir" "--file" "ext/touch/core/am_reload_leaf_s.aln"
+                               "-Os" "--verify-ir" "--file" "ext/touch/core/am_reload_leaf_s.als"
                                "--out-obj" delta-o)))))
          (_ (checked (timed-command (Tools-timeout-bin ctx) "60"
                        (append (compiler-env ctx)

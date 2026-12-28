@@ -65,8 +65,8 @@
            (core (cat od "/core.o")) (src "ext/touch/core/am_layout.c")
            (args (list cc "-std=c11" "-O2" "-Iext/touch/core" "-pthread"))
            (leaves (core-leaves
-                     (list "ext/touch/core/am_anim_leaf_s.aln" "ext/touch/core/am_codec_leaf_s.aln"
-                           "ext/touch/core/am_reconcile_leaf_s.aln" "ext/touch/core/am_reload_leaf_s.aln"
+                     (list "ext/touch/core/am_anim_leaf_s.aln" "ext/touch/core/am_codec_leaf_s.als"
+                           "ext/touch/core/am_reconcile_leaf_s.aln" "ext/touch/core/am_reload_leaf_s.als"
                            "ext/touch/core/am_vm_leaf_s.aln" "lib/touch/am_core_leaf_s.aln"
                            "lib/touch/am_core_aot_leaf_s.aln" "lib/touch/am_core_reload_leaf_s.aln") target od)))
       (oa/need-absent (list drv))

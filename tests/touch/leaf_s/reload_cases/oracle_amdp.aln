@@ -2,15 +2,15 @@
 (module reload_cases.oracle_amdp
   (export layout-fields plan-fields oracle-head oracle-util oracle-amdp-ref oracle-amdp-gen oracle-amdp-run oracle-amdp-guards)
 
-  ;; Generate static ABI comparisons between the C mirror `ty` (fields under `pre`) and the generated layout `gen`.
-  (def- field-checks ((ty str) (pre str) (gen str) (fields (list str)) (parts (list str))) -> str
+  ;; Compare the wire leaf's flat base words with the generated plan layout.
+  (def- field-checks ((fields (list str)) (off i64) (parts (list str))) -> str
     (if (null fields) (string-join (reverse parts) "")
       (let* ((f (car fields))
-             (check (cat "_Static_assert(offsetof(" ty ", " pre f ") == " gen "_OFF_" f
+             (check (cat "_Static_assert(offsetof(amreloadplan, " f ") == " (str off)
                          ", \"layout offset: " f "\");\n"
-                         "_Static_assert(_Generic(((" ty " *)0)->" pre f
+                         "_Static_assert(_Generic(((amreloadplan *)0)->" f
                          ", uint32_t: 1, default: 0), \"layout field type: " f "\");\n")))
-        (field-checks ty pre gen (cdr fields) (cons check parts)))))
+        (field-checks (cdr fields) (+ off 4) (cons check parts)))))
 
   ;; Record fields in declaration order; every one is a u32.
   (def layout-fields () -> (list str)
@@ -25,7 +25,7 @@
   (def- plan-checks () -> str
     (cat "_Static_assert(sizeof(amreloadplan) == AM_RELOAD_PLAN_WORDS * sizeof(uint32_t), \"plan size\");\n"
          "_Static_assert(offsetof(amreloadplan, pos) == AM_RELOAD_PLAN_POS * sizeof(uint32_t), \"plan cursor\");\n"
-         (field-checks "amreloadplan" "" "amreloadbase" (layout-fields) nil)
+         (field-checks (layout-fields) 0 nil)
          "typedef struct { amreloadplan p; uint32_t off[1]; } AmdpTail;\n"))
 
   ;; Oracle driver includes, plus the static plan layout checks.
@@ -70,7 +70,7 @@
   (def oracle-amdp-ref () -> str
     (cat "/* Reference AMDP v1 applicator: the C code that am_reload_s_next and am_reload_s_emit replaced. */\n"
          "typedef struct { uint32_t nc, ns, pool, words, off[AM_BC_MAX_FNS]; } RefPlan;\n"
-         "static int ref_body(const uint8_t *b, const amreloadbase *l, const uint8_t *p, size_t n, RefPlan *pl) {\n"
+         "static int ref_body(const uint8_t *b, const amreloadplan *l, const uint8_t *p, size_t n, RefPlan *pl) {\n"
          "  pl->nc = am_rd_u32(p + 72);\n"
          "  pl->ns = am_rd_u32(p + 76);\n"
          "  pl->pool = l->str_pool_bytes;\n"
@@ -107,7 +107,7 @@
          "static int ref_apply(const uint8_t *b, size_t bn, uint8_t *p, size_t pn, uint8_t *out, size_t cap, size_t "
          "*on, int fix) {\n"
          "  static RefPlan pl;\n"
-         "  amreloadbase l;\n"
+         "  amreloadplan l;\n"
          "  uint8_t dg[32];\n"
          "  *on = 0;\n"
          "  if (pn < 84U || pn > AM_BC_MAX_BYTES || am_rd_u32(p) != AM_AMDP_MAGIC || am_rd_u32(p + 4) != 1U ||\n"

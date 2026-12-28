@@ -280,7 +280,7 @@
           (if (not (fx= (at r 0) 0)) (print-err (cat "[FAIL] layout leaf build:\n" (at r 2))) nil)))
       (if (sh/file-p codec) nil
         (let ((r (sh/exec-cmd (list alien "--alien-s" "--hidden" "--target" tgt "-Os" "--verify-ir"
-                                    "--file" (sh/path-join root "ext/touch/core/am_codec_leaf_s.aln")
+                                    "--file" (sh/path-join root "ext/touch/core/am_codec_leaf_s.als")
                                     "--out-obj" codec) "")))
           (if (not (fx= (at r 0) 0)) (error (cat "codec leaf build:\n" (at r 2))) nil)))
       (if (or (not with-reload) (sh/file-p ro)) nil
@@ -290,7 +290,7 @@
           (if (not (fx= (at r 0) 0)) (print-err (cat "[FAIL] core reload leaf build:\n" (at r 2))) nil)))
       (if (or (not with-reload) (sh/file-p delta)) nil
         (let ((r (sh/exec-cmd (list alien "--alien-s" "--hidden" "--target" tgt "-Os" "--verify-ir"
-                                    "--file" (sh/path-join root "ext/touch/core/am_reload_leaf_s.aln")
+                                    "--file" (sh/path-join root "ext/touch/core/am_reload_leaf_s.als")
                                     "--out-obj" delta) "")))
           (if (not (fx= (at r 0) 0)) (print-err (cat "[FAIL] AMDP leaf build:\n" (at r 2))) nil)))
       (if (or (not with-reload) (sh/file-p vo)) nil

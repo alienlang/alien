@@ -575,14 +575,14 @@
                                 "--verify-ir" "--file" "ext/touch/core/am_layout_leaf_s.aln" "--out-obj" lay-o) ""))
          (_ (require (at yf 2) (= (at yf 0) 0)))
          (df (sh/exec-cmd (list "build/alien" "--alien-s" "--hidden" "--target" htgt "-Os" "--verify-ir"
-                                "--file" "ext/touch/core/am_reload_leaf_s.aln" "--out-obj" delta-o) ""))
+                                "--file" "ext/touch/core/am_reload_leaf_s.als" "--out-obj" delta-o) ""))
          (_ (require (at df 2) (= (at df 0) 0)))
          (vf (sh/exec-cmd (list "build/alien" "--alien-s" "--hidden" "--target" htgt "-O2" "--verify-ir"
                                 "--file" "ext/touch/core/am_vm_leaf_s.aln" "--out-obj" vm-o) ""))
          (_ (require (at vf 2) (= (at vf 0) 0)))
          (codec-o (cat dir "/am_codec_leaf_s.o"))
          (cf (sh/exec-cmd (list "build/alien" "--alien-s" "--hidden" "--target" htgt "-Os" "--verify-ir"
-                                "--file" "ext/touch/core/am_codec_leaf_s.aln" "--out-obj" codec-o) ""))
+                                "--file" "ext/touch/core/am_codec_leaf_s.als" "--out-obj" codec-o) ""))
          (_ (require (at cf 2) (= (at cf 0) 0)))
          (_ (write-file driver (vm-driver)))
          (compile (sh/exec-cmd
@@ -622,8 +622,8 @@
                      (app-edits dir "examples/touch/pulse_feed.aln" "pulse" 4
                        "dc81d6854612bf0f466ab00a326092ddbd39959104659351e6512c152650f942"
                        "(make-State 10000)" "(make-State 9999)" "\"Pulse \"")
-                     (app-edits dir "examples/alienpic/alienpic.aln" "alienpic" 49
-                       "f8d93d60ed7e6a5814f2f3e36ee9bb2fe4b58b48886f5a57ae1adb399f8b3b23"
+                     (app-edits dir "examples/alienpic/alienpic.aln" "alienpic" 54
+                       "f08f2841230a76a983a0c8cd1111a0aef65c1b1052e84673b79db7a3a3163d36"
                        "(vec -1 256 0 0 256" "(vec -1 257 0 0 256" "\"Europa\""))))))
       (print "[PASS] Incremental compiler, AMDP wire, and scaling")
       (vm-tests dir pairs))))
