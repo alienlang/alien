@@ -1,0 +1,483 @@
+;;; CPU RecSys parity: tensor InfoNCE forward, landed binary64 InfoNCE and
+;;; ranking-loss forward/backward, tensor MMoE and one PLE extraction level,
+;;; and graph-level Top-K's pure CPU evaluator. No CUDA kernels, runtime
+;;; verbs, or serving daemon are run.
+;;; The scalar oracles re-derive the formulas independently from the
+;;; implementations under test (same libm exp/log, independent order/max logic),
+;;; using bounded inputs for the generic oracles, hand-ranked indices for
+;;; top-k, and exact log(2) checks at score 1000. Rational gate masses use
+;;; distinct one-hot inputs and non-zero gate biases as part of log(mass).
+;;; Discovered by tests/ml/run_ml_tests.aln in the rt_aln suite. To run directly:
+;;;   build/alien -O2 --lib-dir lib \
+;;;     --file tests/ml/rt_aln/engines/p3_recsys_infonce_mmoe_topk_test.aln --run main
+
+(import ml.cuda_listwise_rank_loss :as lw)
+(import ml.cuda_retrieval_infonce :as ic)
+(import ml.graph :as graph)
+(import ml.math_pure :as math)
+(import ml.ops :as ops)
+(import ml.recsys_models :as rm)
+(import ml.tensor :as ten)
+
+;; Fail at the first bad check and count each successful assertion.
+(def- check ((label str) (ok bool)) -> i64
+  (if ok 1 (error (cat "FAIL: " label))))
+
+;; An ordered delta interval rejects NaN and infinities, even with equal operands.
+(def- near ((got f64) (want f64) (tol f64)) -> bool
+  (let ((delta (f64- got want)))
+    (or (f64= delta 0.0) (and (f64< (f64- 0.0 tol) delta) (f64< delta tol)))))
+
+;; Report the mismatching element and both values for numerical failures.
+(def- close ((label str) (i i64) (got f64) (want f64) (tol f64)) -> i64
+  (check (cat label "[" (str i) "]: got " (str got) ", expected " (str want)) (near got want tol)))
+
+;; Make a NaN for the comparator control and padded score/label canaries.
+(def- qnan () -> f64 (f32-bits->f64 2143289344))
+
+;; Sum a short, possibly empty range without materializing an intermediate array.
+(def- sum-by ((f (fn (i64) f64)) (i i64) (n i64) (acc f64)) -> f64
+  (if (fx>= i n) acc (sum-by f (fx+ i 1) n (f64+ acc (funcall f i)))))
+
+;; Produce fixture data in increasing index order.
+(def- values-by ((f (fn (i64) f64)) (i i64) (acc (list f64))) -> (list f64)
+  (if (fx< i 0) acc (values-by f (fx- i 1) (cons (funcall f i) acc))))
+
+;; Make an n-by-n identity tensor, also used as a batch of one-hot row selectors.
+(def- eye ((n i64)) -> ten/Tensor
+  (ten/tensor-from-f64-list (list n n)
+    (values-by (lambda ((i i64)) (if (fx= (fx/ i n) (fxmod i n)) 1.0 0.0)) (fx- (fx* n n) 1) nil)))
+
+;; Copy list literals into the binary64 vectors consumed by the landed CPU losses.
+(def- fill-f64 ((xs (list f64)) (v !f64-vec) (i i64)) -> f64-vec
+  (if (null xs) v (fill-f64 (cdr xs) (f64-vec-set v i (car xs)) (fx+ i 1))))
+
+;; Convert scores or labels without changing their precision.
+(def- f64v ((xs (list f64))) -> f64-vec (fill-f64 xs (f64-vec-make (length xs) 0.0) 0))
+
+;; Compare all vector entries, including zeros in deliberately masked positions.
+(def- check-vec ((label str) (v f64-vec) (n i64) (want (fn (i64) f64)) (tol f64)) -> i64
+  (fx+ (check (cat label " length") (fx= (len v) n))
+       (check-vec-from label v want tol 0 n 0)))
+
+;; Walk the actual vector so no reduction can hide a nonfinite element.
+(def- check-vec-from ((label str) (v f64-vec) (want (fn (i64) f64)) (tol f64)
+                     (i i64) (n i64) (count i64)) -> i64
+  (if (fx>= i n) count
+    (check-vec-from label v want tol (fx+ i 1) n
+                    (fx+ count (close label i (at v i) (funcall want i) tol)))))
+
+;; Compare logit-derived InfoNCE probabilities by unshifted exponentiation.
+;; The generic fixture is bounded, so binary64 exp cannot overflow there.
+(def- ince-weight ((sim f64-vec) (logq f64-vec) (row i64) (col i64) (n i64) (tau f64) (correct bool)
+                   (shift-col i64) (shift f64)) -> f64
+  (let ((cos (at sim (fx+ (fx* row n) col))))
+    (math/exp (f64- (f64/ (if (fx= col shift-col) (f64+ cos shift) cos) tau)
+                     (if correct (at logq col) 0.0)))))
+
+;; Cross-entropy of the indexed positive versus all n in-batch items.
+(def- ince-row-loss ((sim f64-vec) (logq f64-vec) (row i64) (pos i64) (n i64) (tau f64) (correct bool)
+                     (col i64) (shift f64)) -> f64
+  (let* ((weight (lambda ((j i64)) (ince-weight sim logq row j n tau correct col shift)))
+         (z (sum-by weight 0 n 0.0)))
+    (f64- 0.0 (math/log (f64/ (funcall weight pos) z)))))
+
+;; Check the CPU entry's row losses and scaled dCos, including central differences
+;; of the independent binary64 mean objective with respect to each cosine score.
+(def- test-infonce-case ((sim f64-vec) (items ten/Tensor) (logq f64-vec) (tau f64) (correct bool)) -> i64
+  (let* ((pos (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-make 4 0) 1 1) 2 2) 3 3))
+         (r (ic/infonce-cpu-fp64-ref sim pos logq 4 4 (f64/ 1.0 tau) 0.25 (if correct 1 0)))
+         (loss (lambda ((row i64)) (ince-row-loss sim logq row row 4 tau correct -1 0.0)))
+         (bias (if correct (ten/tensor-from-f64-vec '(4) logq) nil))
+         (model (rm/infonce-in-batch-loss (eye 4) items tau bias))
+         (got (car (ops/tensor-to-list (ops/ml-eval-pure model))))
+         (grad (lambda ((i i64))
+                 (let* ((row (fx/ i 4)) (col (fxmod i 4))
+                        (w (lambda ((j i64)) (ince-weight sim logq row j 4 tau correct -1 0.0)))
+                        (p (f64/ (funcall w col) (sum-by w 0 4 0.0))))
+                   (f64/ (f64- p (if (fx= row col) 1.0 0.0)) (f64* 4.0 tau)))))
+         (fd (lambda ((i i64))
+               (let* ((row (fx/ i 4)) (col (fxmod i 4)) (h 1e-6)
+                      (plus (ince-row-loss sim logq row row 4 tau correct col h))
+                      (minus (ince-row-loss sim logq row row 4 tau correct col (f64- 0.0 h))))
+                 (f64/ (f64- plus minus) (f64* 8.0 h))))))
+    (fx+ (close "InfoNCE model mean" 0 got (f64* 0.25 (sum-by loss 0 4 0.0)) 1e-12)
+         (fx+ (check-vec "InfoNCE row loss" (car r) 4 loss 1e-12)
+              (fx+ (check-vec "InfoNCE gradient" (cdr r) 16 grad 1e-12)
+                   (check-vec "InfoNCE central FD" (cdr r) 16 fd 1e-8))))))
+
+;; CPU-only InfoNCE check for rectangular B x N shapes with explicit positives.
+(def- test-infonce-cpu ((sim f64-vec) (logq f64-vec) (pos-v i64-vec) (b i64) (n i64) (tau f64) (correct bool)) -> i64
+  (let* ((scale (f64/ 1.0 (f64 b)))
+         (r (ic/infonce-cpu-fp64-ref sim pos-v logq b n (f64/ 1.0 tau) scale (if correct 1 0)))
+         (loss (lambda ((row i64)) (ince-row-loss sim logq row (at pos-v row) n tau correct -1 0.0)))
+         (grad (lambda ((i i64))
+                 (let* ((row (fx/ i n)) (col (fxmod i n))
+                        (w (lambda ((j i64)) (ince-weight sim logq row j n tau correct -1 0.0)))
+                        (p (f64/ (funcall w col) (sum-by w 0 n 0.0))))
+                   (f64/ (f64- p (if (fx= col (at pos-v row)) 1.0 0.0)) (f64* (f64 b) tau)))))
+         (fd (lambda ((i i64))
+               (let* ((row (fx/ i n)) (col (fxmod i n)) (h 1e-6)
+                      (plus (ince-row-loss sim logq row (at pos-v row) n tau correct col h))
+                      (minus (ince-row-loss sim logq row (at pos-v row) n tau correct col (f64- 0.0 h))))
+                 (f64/ (f64- plus minus) (f64* (f64* 2.0 (f64 b)) h))))))
+    (fx+ (check-vec "InfoNCE CPU row loss" (car r) b loss 1e-12)
+         (fx+ (check-vec "InfoNCE CPU gradient" (cdr r) (fx* b n) grad 1e-12)
+              (check-vec "InfoNCE CPU central FD" (cdr r) (fx* b n) fd 1e-8)))))
+
+;; Rectangular B != N with non-diagonal positives, plus a B=1 single-row case.
+(def- test-infonce-rect () -> i64
+  (let* ((sim3 (f64v '(0.5 -0.25 1.0 -1.5 0.75 -0.5 0.25 0.5 -0.75 1.25 1.5 -1.0 0.0 0.5 -0.5)))
+         (logq3 (f64v '(-0.5 -1.0 -0.25 -1.5 -0.75)))
+         (pos3 (i64-vec-set (i64-vec-set (i64-vec-make 3 0) 1 4) 2 1))
+         (sim1 (f64v '(0.5 -0.5 1.0 -1.0)))
+         (logq1 (f64v '(-0.25 -0.75 -1.25 -0.5)))
+         (pos1 (i64-vec-set (i64-vec-make 1 0) 0 2)))
+    (fx+ (test-infonce-cpu sim3 logq3 pos3 3 5 0.5 t)
+         (fx+ (test-infonce-cpu sim3 logq3 pos3 3 5 0.25 nil)
+              (test-infonce-cpu sim1 logq1 pos1 1 4 0.5 nil)))))
+
+;; Equal scores at 1000.0 give exact log(2) only with max-subtraction protection.
+(def- test-infonce-extreme () -> i64
+  (let* ((sim (f64v '(1000.0 1000.0))) (logq (f64v '(0.0 0.0)))
+         (pos (i64-vec-set (i64-vec-make 1 0) 0 1))
+         (r (ic/infonce-cpu-fp64-ref sim pos logq 1 2 1.0 1.0 0))
+         (log2 (math/log 2.0)))
+    (fx+ (close "InfoNCE 1000 loss" 0 (at (car r) 0) log2 1e-12)
+         (fx+ (close "InfoNCE 1000 g0" 0 (at (cdr r) 0) 0.5 1e-12)
+              (close "InfoNCE 1000 g1" 1 (at (cdr r) 1) -0.5 1e-12)))))
+
+;; All query/item rows are already unit vectors. At tau=0.025 the first row
+;; contains both +40 and -40; another row has a tied maximum and one a hard negative.
+(def- test-infonce () -> i64
+  (let* ((items (ten/tensor-from-f64-list '(4 4)
+                  '(1.0 0.0 0.0 0.0 -1.0 0.0 0.0 0.0 0.5 0.5 0.5 0.5 0.5 -0.5 0.5 -0.5)))
+         (sim (f64v '(1.0 -1.0 0.5 0.5 0.0 0.0 0.5 -0.5 0.0 0.0 0.5 0.5 0.0 0.0 0.5 -0.5)))
+         (logq (f64v '(-0.25 -2.0 -1.5 -0.75))))
+    (fx+ (test-infonce-case sim items logq 0.5 t)
+         (fx+ (test-infonce-case sim items logq 0.025 nil)
+              (fx+ (test-infonce-rect) (test-infonce-extreme))))))
+
+;; Direct ListNet weighted CE on a single valid prefix. Labels are masses,
+;; not logits; the loss is unscaled while the dScores include training scale.
+(def- listnet-oracle ((s f64-vec) (y f64-vec) (base i64) (n i64) (col i64) (scale f64)) -> f64
+  (if (fx>= col n) 0.0
+    (let* ((weight (lambda ((j i64)) (math/exp (at s (fx+ base j)))))
+           (mass (lambda ((j i64)) (at y (fx+ base j))))
+           (z (sum-by weight 0 n 0.0)))
+      (if (fx< col 0)
+        (sum-by (lambda ((j i64)) (f64* (f64- 0.0 (funcall mass j)) (math/log (f64/ (funcall weight j) z)))) 0 n 0.0)
+        (f64* scale (f64- (f64* (sum-by mass 0 n 0.0) (f64/ (funcall weight col) z)) (funcall mass col)))))))
+
+;; Direct weighted logistic terms, once per unordered pair (i,j). The weight
+;; is the label gap (the landed LambdaRank variant has no delta-NDCG factor).
+(def- lambda-pair ((s f64-vec) (y f64-vec) (i i64) (j i64) (target i64) (sigma f64) (scale f64)) -> f64
+  (let* ((gap (f64- (at y i) (at y j))) (dir (if (f64< gap 0.0) -1.0 1.0))
+         (signed-sigma (f64* dir sigma)) (weight (f64* dir gap))
+         (odds (math/exp (f64* signed-sigma (f64- (at s j) (at s i))))))
+    (cond
+      ((fx< target 0) (f64* weight (math/log (f64+ 1.0 odds))))
+      ((or (fx= target i) (fx= target j))
+       (let ((d (f64* (f64* scale weight) (f64* signed-sigma (f64/ odds (f64+ odds 1.0))))))
+         (if (fx= target j) d (f64- 0.0 d))))
+      (t 0.0))))
+
+;; Enumerate each pair exactly once rather than accumulating per item as the kernel does.
+(def- lambda-oracle ((s f64-vec) (y f64-vec) (base i64) (n i64) (col i64) (sigma f64) (scale f64)) -> f64
+  (if (fx>= col n) 0.0
+    (let ((end (fx+ base n)) (target (if (fx< col 0) -1 (fx+ base col))))
+      (sum-by (lambda ((i i64))
+                (sum-by (lambda ((j i64)) (lambda-pair s y i j target sigma scale)) (fx+ i 1) end 0.0)) base end 0.0))))
+
+;; Assert padding is exactly zero, not just close, and check every active value.
+(def- check-ranking ((label str) (actual (pair f64-vec f64-vec)) (sizes i64-vec)
+                     (oracle (fn (i64 i64 i64) f64))) -> i64
+  (let ((b (len sizes)) (ds (cdr actual)))
+    (fx+ (check-vec (cat label " loss") (car actual) b
+                    (lambda ((r i64)) (funcall oracle (fx* r 5) (at sizes r) -1)) 1e-12)
+         (fx+ (check (cat label " gradient length") (fx= (len ds) (fx* b 5)))
+              (check-ranking-from label ds sizes oracle 0 (fx* b 5) 0)))))
+
+;; Use a literal zero tolerance for every index outside the valid prefix.
+(def- check-ranking-from ((label str) (ds f64-vec) (sizes i64-vec) (oracle (fn (i64 i64 i64) f64))
+                          (i i64) (end i64) (count i64)) -> i64
+  (if (fx>= i end) count
+    (let* ((r (fx/ i 5)) (col (fxmod i 5)) (n (at sizes r))
+           (checked (if (fx>= col n)
+                      (close (cat label " padded gradient") i (at ds i) 0.0 0.0)
+                      (close (cat label " gradient") i (at ds i) (funcall oracle (fx* r 5) n col) 1e-12))))
+      (check-ranking-from label ds sizes oracle (fx+ i 1) end (fx+ count checked)))))
+
+;; Full, empty, tied, singleton, and extreme slates share a stride of five.
+;; NaN padding in both inputs makes accidental reads visible to the assertions.
+(def- test-listwise () -> i64
+  (let* ((nan (qnan))
+         (s (f64v (list -0.5 2.0 2.0 -1.25 0.75 nan nan nan nan nan 1.0 1.0 -2.0 nan nan
+                        4.0 nan nan nan nan -40.0 40.0 nan nan nan)))
+         (y (f64v (list 3.0 1.0 0.0 1.0 2.5 nan nan nan nan nan 2.0 2.0 2.0 nan nan
+                        3.0 nan nan nan nan 1.0 0.0 nan nan nan)))
+         (sizes (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-make 5 0) 0 5) 2 3) 3 1) 4 2))
+         (scale 0.375) (sigma 1.25))
+    (fx+ (check-ranking "ListNet" (lw/listnet-ce-cpu-fp64-ref s y sizes 5 5 scale) sizes
+                        (lambda ((base i64) (n i64) (col i64)) (listnet-oracle s y base n col scale)))
+         (check-ranking "LambdaRank" (lw/lambdarank-cpu-fp64-ref s y sizes 5 5 sigma scale) sizes
+                        (lambda ((base i64) (n i64) (col i64)) (lambda-oracle s y base n col sigma scale))))))
+
+;; All-zero labels, equal scores with different labels, and +0.0 vs -0.0 share a stride of five.
+(def- test-listwise-l3 () -> i64
+  (let* ((nan (qnan)) (nz (f64* -1.0 0.0))
+         (s (f64v (list 1.0 2.0 3.0 nan nan 5.0 5.0 5.0 nan nan 0.0 nz nan nan nan)))
+         (y (f64v (list 0.0 0.0 0.0 nan nan 3.0 1.0 0.0 nan nan 1.0 0.0 nan nan nan)))
+         (sizes (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-make 3 0) 0 3) 1 3) 2 2)))
+    (fx+ (check-ranking "ListNet L3" (lw/listnet-ce-cpu-fp64-ref s y sizes 3 5 0.5) sizes
+                        (lambda ((base i64) (n i64) (col i64)) (listnet-oracle s y base n col 0.5)))
+         (check-ranking "LambdaRank L3" (lw/lambdarank-cpu-fp64-ref s y sizes 3 5 1.0 0.5) sizes
+                        (lambda ((base i64) (n i64) (col i64)) (lambda-oracle s y base n col 1.0 0.5))))))
+
+;; Equal scores at 1000.0 give exact log(2); a wide gap gives exact zero without overflow.
+(def- test-ranking-extreme () -> i64
+  (let* ((nan (qnan)) (log2 (math/log 2.0))
+         (s-eq (f64v (list 1000.0 1000.0 nan nan nan)))
+         (y-eq (f64v (list 1.0 0.0 nan nan nan)))
+         (sz (i64-vec-set (i64-vec-make 1 0) 0 2))
+         (ln (lw/listnet-ce-cpu-fp64-ref s-eq y-eq sz 1 5 1.0))
+         (lr (lw/lambdarank-cpu-fp64-ref s-eq y-eq sz 1 5 1.0 1.0))
+         (s-big (f64v (list 1000.0 -1000.0 nan nan nan)))
+         (lr-big (lw/lambdarank-cpu-fp64-ref s-big y-eq sz 1 5 1.0 1.0))
+         (ln-big (lw/listnet-ce-cpu-fp64-ref s-big y-eq sz 1 5 1.0))
+         (s-rev (f64v (list -1000.0 1000.0 nan nan nan)))
+         (lr-rev (lw/lambdarank-cpu-fp64-ref s-rev y-eq sz 1 5 1.0 1.0))
+         (ln-rev (lw/listnet-ce-cpu-fp64-ref s-rev y-eq sz 1 5 1.0)))
+    (fx+ (close "ListNet 1000 loss" 0 (at (car ln) 0) log2 1e-12)
+         (fx+ (close "ListNet 1000 g0" 0 (at (cdr ln) 0) -0.5 1e-12)
+              (fx+ (close "ListNet 1000 g1" 1 (at (cdr ln) 1) 0.5 1e-12)
+                   (fx+ (close "LambdaRank 1000 loss" 0 (at (car lr) 0) log2 1e-12)
+                        (fx+ (close "LambdaRank 1000 g0" 0 (at (cdr lr) 0) -0.5 1e-12)
+                             (fx+ (close "LambdaRank 1000 g1" 1 (at (cdr lr) 1) 0.5 1e-12)
+                                  (fx+ (close "LambdaRank wide loss" 0 (at (car lr-big) 0) 0.0 1e-12)
+                                       (fx+ (close "ListNet wide loss" 0 (at (car ln-big) 0) 0.0 1e-12)
+                                            (fx+ (close "LambdaRank wide g0" 0 (at (cdr lr-big) 0) 0.0 1e-12)
+                                                 (fx+ (close "ListNet rev loss" 0 (at (car ln-rev) 0) 2000.0 1e-9)
+                                                      (fx+ (close "LambdaRank rev loss" 0 (at (car lr-rev) 0) 2000.0 1e-9)
+                                                           (fx+ (close "ListNet rev g0" 0 (at (cdr ln-rev) 0) -1.0 1e-12)
+                                                                (close "LambdaRank rev g0" 0 (at (cdr lr-rev) 0) -1.0 1e-12)))))))))))))))
+
+;; Signed expert linear value before ReLU, spanning both signs with step 1/16.
+(def- expert-linear ((expert i64) (row i64) (d i64)) -> f64
+  (f64/ (f64 (fx- (fxmod (fx+ (fx* 11 expert) (fx+ (fx* 7 row) (fx* (fx+ expert 3) d))) 32) 16)) 16.0))
+
+;; ReLU-clipped expert activation used by the mixing oracle.
+(def- expert-on ((expert i64) (row i64) (d i64)) -> f64
+  (let ((v (expert-linear expert row d))) (if (f64< v 0.0) 0.0 v)))
+
+;; Each task/row has a distinct rotation of positive rational masses.
+(def- gate-mass ((gate i64) (row i64) (col i64)) -> f64
+  (f64 (fx+ 1 (fxmod (fx+ (fx* 3 gate) (fx+ (fx* 5 row) (fx* 7 col))) 13))))
+
+;; Non-zero gate bias, part of each gate's logits. Zero bias would let a dead bias arg pass.
+(def- gate-bias ((gate i64) (e i64)) -> f64
+  (f64/ (f64+ 1.0 (f64 (fxmod (fx+ (fx* 3 gate) (fx* 5 e)) 4))) 2.0))
+
+;; One-hot row selector for distinct task and shared inputs. Offsets 0,1,2,3 are all different.
+(def- sel-at ((off i64) (r i64)) -> i64 (fxmod (fx+ r off) 5))
+
+;; Build a distinct permuted one-hot input tensor for one PLE input slot.
+(def- make-input ((off i64)) -> ten/Tensor
+  (ten/tensor-from-f64-list '(5 5)
+    (values-by (lambda ((i i64)) (if (fx= (fxmod i 5) (sel-at off (fx/ i 5))) 1.0 0.0)) 24 nil)))
+
+;; Signed distinct tower diagonal scale. Negative entries make the linear tower sign observable.
+(def- tower-scale ((t i64) (d i64)) -> f64
+  (let ((m (fxmod (fx+ (fx* 11 t) (fx+ (fx* 5 d) (fx* 3 (fx* t d)))) 4)))
+    (cond ((fx= m 0) -1.0) ((fx= m 1) -0.5) ((fx= m 2) 1.0) (t 2.0))))
+
+;; Build a distinct diagonal tower weight for one MMoE task.
+(def- make-tower ((t i64)) -> ten/Tensor
+  (ten/tensor-from-f64-list '(17 17)
+    (values-by (lambda ((i i64))
+                 (let* ((d (fx/ i 17)) (k (fxmod i 17)))
+                   (if (fx= d k) (tower-scale t d) 0.0))) 288 nil)))
+
+;; The one-hot input selects a column of these linear weights for each row.
+(def- with-linear ((params (map str ten/Tensor)) (prefix str) (w ten/Tensor) (width i64)) -> (map str ten/Tensor)
+  (put (put params (cat prefix ".w") w) (cat prefix ".b") (ten/tensor-full (list width) 'f64 0.0)))
+
+;; Encode expert linear tables as one-layer ReLU experts (signed weights, clipped oracle).
+(def- with-expert ((params (map str ten/Tensor)) (prefix str) (expert i64)) -> (map str ten/Tensor)
+  (let ((w (values-by (lambda ((i i64)) (expert-linear expert (fxmod i 5) (fx/ i 5))) 84 nil)))
+    (with-linear params (cat prefix ".0") (ten/tensor-from-f64-list '(17 5) w) 17)))
+
+;; Use log(mass) as the gate logit by splitting it into weight plus non-zero bias.
+(def- with-gate ((params (map str ten/Tensor)) (prefix str) (gate i64) (e i64)) -> (map str ten/Tensor)
+  (let* ((b (values-by (lambda ((i i64)) (gate-bias gate i)) (fx- e 1) nil))
+         (w (values-by (lambda ((i i64))
+                         (f64- (math/log (gate-mass gate (fxmod i 5) (fx/ i 5)))
+                               (gate-bias gate (fx/ i 5)))) (fx- (fx* e 5) 1) nil)))
+    (put (put params (cat prefix ".w") (ten/tensor-from-f64-list (list e 5) w))
+         (cat prefix ".b") (ten/tensor-from-f64-list (list e) b))))
+
+;; Post-ReLU expert output for one input offset, batch row and feature.
+(def- exp-on ((exp i64) (off i64) (row i64) (d i64)) -> f64
+  (expert-on exp (sel-at off row) d))
+
+;; Oracle for a single mixed feature: sum mass * expert / sum mass, plus tower linear.
+;; Towers are one-layer MLPs with no final activation, experts keep their ReLU.
+(def- mix-oracle ((experts (list i64)) (offs (list i64)) (gate i64) (goff i64) (tower i64) (i i64)) -> f64
+  (let* ((row (fx/ i 17))
+         (d (fxmod i 17))
+         (n (length experts))
+         (mass (lambda ((j i64)) (gate-mass gate (sel-at goff row) j)))
+         (weighted (sum-by (lambda ((j i64))
+                             (f64* (funcall mass j) (exp-on (nth j experts) (nth j offs) row d))) 0 n 0.0))
+         (mixed (f64/ weighted (sum-by mass 0 n 0.0))))
+    (if (fx< tower 0) mixed (f64* (tower-scale tower d) mixed))))
+
+;; Compare every [B,D] cell without an aggregate error metric.
+(def- check-mix-from ((label str) (xs (list any)) (experts (list i64)) (offs (list i64)) (gate i64)
+                     (goff i64) (tower i64) (i i64) (count i64)) -> i64
+  (if (null xs) count
+    (check-mix-from label (cdr xs) experts offs gate goff tower (fx+ i 1)
+                    (fx+ count (close label i (car xs) (mix-oracle experts offs gate goff tower i) 1e-12)))))
+
+;; Pin the output layout in addition to the values of the routed tensor.
+(def- check-mix ((label str) (out ten/Tensor) (experts (list i64)) (offs (list i64)) (gate i64)
+                 (goff i64) (tower i64)) -> i64
+  (let ((xs (ops/tensor-to-list (ops/ml-eval-pure out))) (tag (cat label " gate " (str gate))))
+    (fx+ (check (cat tag " shape/dtype") (and (equal (ten/tensor-shape out) '(5 17)) (eq (ten/tensor-dtype out) 'f64)))
+         (fx+ (check (cat tag " element count") (fx= (length xs) 85))
+              (check-mix-from tag xs experts offs gate goff tower 0 0)))))
+
+;; MMoE experts are all shared; each task gets its own distinct signed diagonal tower.
+(def- mmoe-tasks ((params (map str ten/Tensor)) (task i64)) -> (map str ten/Tensor)
+  (if (fx= task 3) params
+    (let* ((g (with-gate params (cat "gate." (str task)) task 4))
+           (p (with-linear g (cat "tower." (str task) ".0") (make-tower task) 17)))
+      (mmoe-tasks p (fx+ task 1)))))
+
+;; Each PLE task routes its own private expert followed by the three shared ones.
+(def- ple-tasks ((params (map str ten/Tensor)) (task i64)) -> (map str ten/Tensor)
+  (if (fx= task 3) params
+    (let* ((prefix (cat "level.0.task." (str task)))
+           (expert (with-expert params (cat prefix ".expert.0") (fx+ task 3))))
+      (ple-tasks (with-gate expert (cat prefix ".gate") task 4) (fx+ task 1)))))
+
+;; Build shared expert tables under the model's canonical parameter keys.
+(def- shared-experts ((prefix str) (n i64) (params (map str ten/Tensor))) -> (map str ten/Tensor)
+  (if (fx= n 0) params
+    (let ((e (fx- n 1)))
+      (shared-experts prefix e (with-expert params (cat prefix (str e)) e)))))
+
+;; Compare all three task routes in order, with per-task offsets and distinct MMoE towers.
+(def- check-task-routes ((label str) (outs (list ten/Tensor)) (ple bool) (task i64) (count i64)) -> i64
+  (if (null outs) count
+    (let* ((experts (if ple (list (fx+ task 3) 0 1 2) '(0 1 2 3)))
+           (offs (if ple (list task 3 3 3) '(0 0 0 0)))
+           (goff (if ple task 0)) (tower (if ple -1 task)))
+      (check-task-routes label (cdr outs) ple (fx+ task 1)
+                         (fx+ count (check-mix label (car outs) experts offs task goff tower))))))
+
+;; Exercise E=4, T=3, B=5, D=17, plus the intermediate PLE shared gate over all six experts.
+;; Task inputs use distinct offsets 0,1,2 and shared input offset 3, never one shared tensor.
+(def- test-routing () -> i64
+  (let* ((x0 (make-input 0)) (x1 (make-input 1)) (x2 (make-input 2)) (xs (make-input 3))
+         (mmoe (mmoe-tasks (shared-experts "expert." 4 (map)) 0))
+         (mo (rm/mmoe-forward (rm/make-mmoecfg 5 4 '(17) 3 nil 17) mmoe x0))
+         (ple (with-gate (ple-tasks (shared-experts "level.0.shared.expert." 3 (map)) 0) "level.0.shared.gate" 3 6))
+         (pl (rm/ple-cgc-layer-fwd (rm/make-plecfg 5 3 2 3 1 '(17) nil 17) ple 0 (list x0 x1 x2) xs nil)))
+    (fx+ (check "MMoE task count" (fx= (length mo) 3))
+         (fx+ (check-task-routes "MMoE" mo nil 0 0)
+              (fx+ (check "PLE task count" (fx= (length (car pl)) 3))
+                   (fx+ (check-task-routes "PLE" (car pl) t 0 0)
+                        (let ((shared (cdr pl)))
+                          (if (null shared)
+                            (error "FAIL: PLE intermediate shared output is missing")
+                            (check-mix "PLE shared" shared '(3 4 5 0 1 2) '(0 1 2 3 3 3) 3 3 -1)))))))))
+
+;; Pin bit-exact f32 scores except for NaN payloads, which the evaluator
+;; does not promise to preserve. NaN is accepted only at expected NaN slots.
+(def- same-score ((got f64) (want f64)) -> bool
+  (if (not (f64= want want)) (not (f64= got got))
+    (fx= (f64->f32-bits got) (f64->f32-bits want))))
+
+;; Both rows have manually ranked zero-based indices. NaNs rank first,
+;; then numbers descending (including -Inf), with lower index first on ties.
+(def- check-topk-from ((vs (list any)) (ix (list any)) (scores (list f64)) (k i64) (i i64) (count i64)) -> i64
+  (if (null vs) count
+    (let* ((base (fx* (fx/ i k) 8)) (j (nth (fx+ base (fxmod i k)) '(1 3 6 5 4 0 7 2  2 5 7 1 3 6 0 4)))
+           (tag (cat "top-k k=" (str k) " offset=" (str i)))
+           (ci (check (cat tag " index: got " (str (car ix)) ", expected " (str j)) (fx= (car ix) j)))
+           (cv (check (cat tag " score") (same-score (car vs) (nth (fx+ base j) scores)))))
+      (check-topk-from (cdr vs) (cdr ix) scores k (fx+ i 1) (fx+ count (fx+ ci cv))))))
+
+;; Compare both the eager results and the lazy graph op's output shape.
+(def- test-topk-case ((x ten/Tensor) (scores (list f64)) (k i64)) -> i64
+  (let* ((shape (list 2 k)) (lazy (graph/op-topk x k)) (r (graph/topk-eval-pure x k))
+         (v (car r)) (ix (cdr r)) (vs (ops/tensor-to-list v)) (ids (ops/tensor-to-list ix)))
+    (fx+ (check "top-k lazy shape" (and (equal (ten/tensor-shape (car lazy)) shape) (equal (ten/tensor-shape (cdr lazy)) shape)))
+         (fx+ (check "top-k values shape/dtype" (and (equal (ten/tensor-shape v) shape) (eq (ten/tensor-dtype v) 'f32)))
+              (fx+ (check "top-k indices shape/dtype" (and (equal (ten/tensor-shape ix) shape) (eq (ten/tensor-dtype ix) 'i64)))
+                   (fx+ (check "top-k result lengths" (and (fx= (length vs) (fx* 2 k)) (fx= (length ids) (fx* 2 k))))
+                        (check-topk-from vs ids scores k 0 0)))))))
+
+;; Walk explicit tie expectations for one top-k call with k=2.
+(def- check-topk-ix-loop ((vs (list any)) (ids (list any)) (scores (list f64)) (want (list i64))
+                          (i i64) (count i64)) -> i64
+  (if (null vs) count
+    (let* ((j (car want)) (tag (cat "top-k tie i=" (str i)))
+           (ci (check (cat tag " index: got " (str (car ids)) ", expected " (str j)) (fx= (car ids) j)))
+           (score-idx (fx+ (fx* (fx/ i 2) 4) j))
+           (cv (check (cat tag " score") (same-score (car vs) (nth score-idx scores)))))
+      (check-topk-ix-loop (cdr vs) (cdr ids) scores (cdr want) (fx+ i 1) (fx+ count (fx+ ci cv))))))
+
+;; Three equal scores and three NaNs each keep their two lowest indices at k=2.
+(def- test-topk-tie () -> i64
+  (let* ((scores (list 5.0 5.0 5.0 1.0 (qnan) (qnan) (qnan) 2.0))
+         (x (ten/tensor-from-f32-list '(2 4) scores))
+         (r (graph/topk-eval-pure x 2))
+         (v (car r)) (ix (cdr r)) (vs (ops/tensor-to-list v)) (ids (ops/tensor-to-list ix)))
+    (fx+ (check "top-k tie shape" (and (equal (ten/tensor-shape v) '(2 2)) (equal (ten/tensor-shape ix) '(2 2))))
+         (fx+ (check "top-k tie length" (fx= (length ids) 4))
+              (check-topk-ix-loop vs ids scores '(0 1 0 1) 0 0)))))
+
+;; Edge returns for k=0, empty score lists, and k=-1 rejections.
+(def- test-topk-edges () -> i64 !try
+  (let* ((x (ten/tensor-from-f32-list '(2 4) '(5.0 5.0 5.0 1.0 1.0 2.0 3.0 4.0)))
+         (lazy0 (xa-try (lambda () (graph/op-topk x 0))))
+         (eager0 (xa-try (lambda () (graph/topk-eval-pure x 0))))
+         (xempty (ten/tensor-from-f32-list '(2 0) '()))
+         (eager-empty (xa-try (lambda () (graph/topk-eval-pure xempty 0))))
+         (xzero (ten/tensor-from-f32-list '(0 4) '()))
+         (eager-zero (xa-try (lambda () (graph/topk-eval-pure xzero 2))))
+         (lazy-neg (xa-try (lambda () (graph/op-topk x -1))))
+         (eager-neg (xa-try (lambda () (graph/topk-eval-pure x -1)))))
+    (fx+ (check "top-k k=0 lazy ok" (eq (at lazy0 0) 'ok))
+         (fx+ (check "top-k k=0 eager ok" (eq (at eager0 0) 'ok))
+              (fx+ (check "top-k empty ok" (eq (at eager-empty 0) 'ok))
+                   (fx+ (check "top-k zero-row ok" (eq (at eager-zero 0) 'ok))
+                        (fx+ (check "top-k lazy rejects k=-1" (and (eq (at lazy-neg 0) 'err) (equal (at lazy-neg 1) "op-topk: requires 0 <= k <= last_dim < 2^31")))
+                             (check "top-k eager rejects k=-1" (and (eq (at eager-neg 0) 'err) (equal (at eager-neg 1) "topk-eval-pure: requires 0 <= k <= last_dim < 2^31"))))))))))
+
+;; The second row forces NaN precedence and tests ties at negative infinity.
+(def- test-topk () -> i64 !try
+  (let* ((ninf (f64/ -1.0 0.0))
+         (scores (list -3.0 5.0 -8.0 5.0 -1.0 0.0 5.0 -3.0 ninf -2.0 (qnan) -2.0 ninf (qnan) -7.0 -0.0))
+         (x (ten/tensor-from-f32-list '(2 8) scores))
+         (lazy (xa-try (lambda () (graph/op-topk x 9))))
+         (eager (xa-try (lambda () (graph/topk-eval-pure x 9)))))
+    (fx+ (check "top-k lazy rejects k>N" (and (eq (at lazy 0) 'err) (equal (at lazy 1) "op-topk: requires 0 <= k <= last_dim < 2^31")))
+         (fx+ (check "top-k eager rejects k>N" (and (eq (at eager 0) 'err) (equal (at eager 1) "topk-eval-pure: requires 0 <= k <= last_dim < 2^31")))
+              (fx+ (test-topk-case x scores 1)
+                   (fx+ (test-topk-case x scores 3)
+                        (fx+ (test-topk-case x scores 8)
+                             (fx+ (test-topk-tie) (test-topk-edges)))))))))
+
+;; Run the gates after checking that near rejects a NaN on either side.
+(def main () -> i64 (!io !try)
+  (let* ((guard (check "near rejects NaN" (and (not (near (qnan) 0.0 1e-12)) (not (near 0.0 (qnan) 1e-12)))))
+         (info (test-infonce)) (ranking0 (test-listwise)) (ranking1 (test-listwise-l3))
+         (ranking2 (test-ranking-extreme)) (routing (test-routing)) (topk (test-topk))
+         (ranking (fx+ ranking0 (fx+ ranking1 ranking2)))
+         (total (fx+ guard (fx+ info (fx+ ranking (fx+ routing topk))))))
+    (print (cat "[PASS] RecSys parity: " (str total) " checks (InfoNCE " (str info) ", ranking " (str ranking)
+                ", routing " (str routing) ", top-k " (str topk) ", comparator " (str guard) ")"))
+    0))
