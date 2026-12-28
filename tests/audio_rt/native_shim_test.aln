@@ -18,22 +18,10 @@
 (import audio_rt.kernels_w1 :as kw1)
 (import audio_rt.emit_c11 :as c11)
 
-;; Compile a driver with the native test cases on its import path.
-(def- compile-driver-input ((root str) (tmp str) (src str) (input str) (out str)) -> (? str) (!io !exec)
-  (compile-driver-object root src input (sh/path-join tmp out)
-                         (list "--lib-dir" (sh/path-join root "tests/audio_rt/bridges"))))
-
 ;; Compile a checked-in driver with the shared leaf ABI modules available.
 (def- compile-driver-obj ((root str) (tmp str) (src str) (out str)) -> (? str) (!io !exec)
   (compile-driver-object root (sh/path-join root src) "" (sh/path-join tmp out)
                          (list "--lib-dir" (sh/path-join root "tests/audio_rt"))))
-
-;; Give each regression its own executable and link only its native dependencies.
-(def- compile-case ((root str) (tmp str) (name str)) -> (? str) (!io !exec)
-  (compile-driver-input root tmp "/dev/stdin"
-    (cat "(import native_shim_driver :as cases)\n"
-         "(def main () -> i64 (!ffi !io) (cases/" name "))\n")
-    (cat name ".o")))
 
 ;; Link the independent leaf checks to the same object the production shims use.
 (def- run-mobile-leaf-unit ((cc str) (root str) (tmp str) (shim-obj str)) -> i64 (!io !fs-ro !exec)
@@ -486,34 +474,34 @@
              (so (sh/path-join tmp "libaudio.so"))
              (bin (sh/path-join tmp "lazy_consumer"))
              (cxx-obj (sh/path-join tmp "lazy_oboe.o"))
-             (driver (compile-case root tmp "oboe-lazy"))
+             (driver (compile-driver-obj root tmp "tests/audio_rt/android/oboe_lazy_driver.aln" "oboe-lazy.o"))
              (inlines (compile-header-inlines clang root tmp "lazy" nil))
              (r-so (sh/exec-cmd (list clang "-std=c11" "-O2" "-shared" "-fPIC" "-Wl,-z,defs" "-Wall" "-Wextra" "-Werror" (cat "-I" inc) (cat "-I" tmp)
                                       (sh/path-join root "ext/audio_rt/native/adsp_gate.c")
                                       (sh/path-join root "ext/audio_rt/android/adsp_aaudio_core.c")
                                       leaf-obj shim-obj core-obj (sh/path-join tmp "adsp_native_core_leaf_s.o") "-pthread" "-lm" "-o" so)
                                 ""))
-             ;; Keep the actual C++ methods callable from Alien. Dead-strip the
-             ;; original fixture entry and its dependencies from this executable.
-             ;; Compile it as main first so C++ supplies the implicit return 0.
+             ;; Compile the fixture as C++ main to preserve its implicit return.
+             ;; Rename the symbol afterward so the linker can discard its section.
              (r-cxx (sh/exec-cmd (list clangxx "-std=c++17" "-O2" "-Wall" "-Wextra" "-Werror"
                                        "-fno-inline-functions" "-ffunction-sections" "-fdata-sections"
                                        "-Xclang" "-fdump-record-layouts"
                                        (cat "-I" inc) (cat "-I" tmp)
                                        "-c" (sh/path-join root "tests/audio_rt/native_oboe_test.cc") "-o" cxx-obj)
                                  ""))
+             (r-rename (if-some (objcopy (or (find-tool "llvm-objcopy") (find-tool "objcopy")))
+                         (if (fx= (at r-cxx 0) 0)
+                           (sh/exec-cmd (list objcopy "--redefine-sym" "main=oboe_parity_main" cxx-obj) "")
+                           r-cxx)
+                         (list 1 "" "objcopy not found")))
              (size (oboe-callback-size (at r-cxx 1)))
-             (objcopy (or (find-tool "llvm-objcopy") (find-tool "objcopy")))
-             (renamed (if (and objcopy (fx= (at r-cxx 0) 0))
-                         (sh/exec-cmd (list objcopy "--redefine-sym" "main=oboe_parity_main" cxx-obj) "")
-                         r-cxx))
-             (r-bin (if (and driver inlines (fx= (at r-so 0) 0) (fx= (at renamed 0) 0) (equal size "56"))
+             (r-bin (if (and driver inlines (fx= (at r-so 0) 0) (fx= (at r-rename 0) 0) (equal size "56"))
                       (sh/exec-cmd (list clangxx driver cxx-obj inlines oboe-obj
                                          (cat "-L" tmp) "-laudio" (cat "-Wl,-rpath," tmp) "-Wl,-z,lazy" "-Wl,--gc-sections" "-o" bin)
                                    "")
                       (list 1 "" (cat "could not prepare lazy ELF link (C++ callback size " size ")")))))
         (if (not (fx= (at r-bin 0) 0))
-          (progn (print-err (cat "[FAIL] lazy ELF compile:\n" (at r-so 2) (at renamed 2) (at r-bin 2))) 1)
+          (progn (print-err (cat "[FAIL] lazy ELF compile:\n" (at r-so 2) (at r-rename 2) (at r-bin 2))) 1)
           (fx+ (check-lazy-mode bin "0" "zero-frame closed gate")
                (fx+ (check-lazy-mode bin "c" "closed-gate zero-fill")
                     (check-lazy-mode bin "e" "render-error zero-fill"))))))))

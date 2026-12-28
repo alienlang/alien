@@ -5,9 +5,9 @@
 ;;; Guard words surround every object a leaf receives, and every case checks all of them.
 
 (import bridges.core_guard_words :only (arm-guards broken-guard guards-watch?))
+(import common.driver_common :only (memory-api park-miller seeded-u64! seeded-u64-match? write-fields! fields-match? def-indexed-cases with-scratch))
 
-(extern-c alloc "calloc" ((count u64) (size u64)) -> c-ptr)
-(extern-c release "free" ((p c-ptr)) -> void)
+(memory-api alloc release)
 (extern-c extra-n "guard_adsp_s_cac_extra_n" ((ctx c-ptr)) -> i64)
 (extern-c ctx-complete "guard_adsp_s_cac_ctx_complete" ((ctx c-ptr)) -> i64)
 (extern-c cb-unready "guard_adsp_s_cac_cb_unready" ((ctx c-ptr)) -> i64)
@@ -56,9 +56,6 @@
 ;; Pack two unsigned words the way the C shell does.
 (def- pack ((lo i64) (hi i64)) -> i64 (fxor lo (fxshl hi 32)))
 
-;; Advance the deterministic 31-bit Park-Miller generator.
-(def- next ((seed i64)) -> i64 (mod (* seed 48271) 2147483647))
-
 ;; Held callbacks kept their error or reported a busy context. A closed gate reported a valid
 ;; block as success and any other block with its own error.
 (def- old-reject ((act i64) (err i64)) -> i64
@@ -71,32 +68,17 @@
 ;; Set the gate's gap bit in the reference word.
 (def- with-gap ((word i64) (on bool)) -> i64 (if (and on (= (fxand word 4) 0)) (fx+ word 4) word))
 
-;; Seed every telemetry counter with a distinct value.
-(def- seed-stats ((st int) (i i64) (k i64)) -> i64 !ffi
-  (if (= k 12)
-    0
-    (progn (ffi-write-i64 st (fx* k 8) (fx+ 500 (fx+ (fx* k 31) (mod i 17)))) (seed-stats st i (fx+ k 1)))))
-
 ;; Compare all twelve counters, so an increment at the wrong offset can't hide.
-(def- stats-ok? ((st int) (i i64) (present bool) (err i64) (jump i64) (short i64) (n i64) (k i64)) -> bool !ffi
-  (or (= k 12)
-    (let ((add
-            (cond
-              ((not present) 0)
-              ((= k 1) 1)
-              ((and (= k 4) (= err -10874)) 1)
-              ((and (= k 5) (not (= err 0)) (not (= err -10874))) 1)
-              ((= k 6) short)
-              ((= k 7) jump)
-              ((= k 9) n)
-              (t 0))))
-      (and (= (ffi-read-i64 st (fx* k 8)) (fx+ 500 (fx+ (fx* k 31) (fx+ (mod i 17) add))))
-           (stats-ok? st i present err jump short n (fx+ k 1))))))
+(def- stats-ok? ((st int) (i i64) (present bool) (err i64) (jump i64) (short i64) (n i64)) -> bool !ffi
+  (seeded-u64-match? st 0 12 (fx+ 500 (mod i 17)) 31
+    (if present
+      (list 0 1 0 0 (if (= err -10874) 1 0) (if (and (not (= err 0)) (not (= err -10874))) 1 0) short jump 0 n)
+      nil)))
 
 ;; One callback case covers rejection, admission, completion and their telemetry. The action flags
 ;; pointer is sometimes missing, and then no word may change.
 (def- callback-case? ((ctx int) (st int) (flags int) (i i64)) -> bool !ffi
-  (seed-stats st i 0)
+  (seeded-u64! st 0 12 (fx+ 500 (mod i 17)) 31)
   (ffi-memset ctx 90 280)
   (let* ((act (fx+ 1 (mod i 4)))
          (err (at (vec 0 -50 -10874 77) (mod (fx/ i 4) 4)))
@@ -123,13 +105,11 @@
          (= (ffi-read-u32 flags 0)
             (cond ((= fp 0) flags0) ((= done 0) (fxor flags0 16)) (t (fxand flags0 4294967279))))
          (= (ffi-read-u32 ctx 4) 1515870810) (= (ffi-read-u32 ctx 248) 1515870810)
-         (stats-ok? st i present err jump short done 0))))
+         (stats-ok? st i present err jump short done))))
 
 ;; Run the callback cross product with rotating telemetry presence and starting values.
-(def- callbacks ((p int) (i i64)) -> bool (!ffi !io)
-  (or (= i 4096)
-      (and (passed? p (cat "callback " (str i)) (callback-case? (ctx-p p) (stats-p p) (flags-p p) i))
-           (callbacks p (fx+ i 1)))))
+(def-indexed-cases callbacks ((p int)) i 4096 nil
+  (passed? p (cat "callback " (str i)) (callback-case? (ctx-p p) (stats-p p) (flags-p p) i)))
 
 ;; Fill 32 audio slots and their descriptors. One slot may have no data pointer.
 (def- fill-buffers ((bufs int) (audio int) (missing i64) (c i64)) -> i64 !ffi
@@ -183,7 +163,7 @@
   (or (= i 1024)
       (and (passed? p (cat "buffers " (str i) " seed " (str seed))
                          (buffer-case? (ctx-p p) (bufs-p p) (audio-p p) i seed))
-           (buffers p (fx+ i 1) (next seed)))))
+           (buffers p (fx+ i 1) (park-miller seed)))))
 
 ;; Context sizing, allocation completeness, capture plans and chunk limits. A capture list is
 ;; usable without a validity bus, or when it exists and every audio input is valid.
@@ -203,12 +183,9 @@
          (ptrs (mod i 8))
          (cap (if (or (= has 0) (and (not (= list-p 0)) (= mask all))) 1 0))
          (plan (fxor (fx+ has (fx+ (fx* cap 2) (fx* gap 4))) (if (= cap 1) (fxshl mask 32) 0))))
-    (ffi-write-i32 ctx 0 word)
-    (ffi-write-i32 ctx 12 h) (ffi-write-i32 ctx 20 ci) (ffi-write-i32 ctx 28 has)
-    (ffi-write-i32 ctx 192 limit) (ffi-write-i32 ctx 224 extra)
-    (ffi-write-i64 ctx 200 (if (not (= (fxand ptrs 1) 0)) 11000 0))
-    (ffi-write-i64 ctx 208 (if (not (= (fxand ptrs 2) 0)) 12000 0))
-    (ffi-write-i64 ctx 216 (if (not (= (fxand ptrs 4) 0)) 13000 0))
+    (write-fields! ffi-write-i32 ctx (0 word) (12 h) (20 ci) (28 has) (192 limit) (224 extra))
+    (write-fields! ffi-write-i64 ctx (200 (if (not (= (fxand ptrs 1) 0)) 11000 0))
+      (208 (if (not (= (fxand ptrs 2) 0)) 12000 0)) (216 (if (not (= (fxand ptrs 4) 0)) 13000 0)))
     (and (= (extra-n ctx) (if (> extra 0) (* extra h) 1))
          (= (ctx-complete ctx) (if (= ptrs 7) 1 0))
          (= (audio-in ctx) in)
@@ -219,9 +196,8 @@
          (= (ffi-read-u32 ctx 276) 1515870810))))
 
 ;; Rotate every context dimension through its boundaries.
-(def- captures ((p int) (i i64)) -> bool (!ffi !io)
-  (or (= i 1024)
-      (and (passed? p (cat "capture " (str i)) (capture-case? (ctx-p p) i)) (captures p (fx+ i 1)))))
+(def-indexed-cases captures ((p int)) i 1024 nil
+  (passed? p (cat "capture " (str i)) (capture-case? (ctx-p p) i)))
 
 ;; Reset a manager to poisoned bytes with a valid ceiling and restart count.
 (def- reset-mgr ((mgr int) (i i64)) -> i64 !ffi
@@ -233,8 +209,7 @@
   (reset-mgr mgr i)
   (let* ((active (if (= (mod i 5) 0) 0 (fx+ 120000 i)))
          (bad (mod i 4)))
-    (ffi-write-i64 mgr 136 active) (ffi-write-i64 mgr 144 130000)
-    (ffi-write-i64 mgr 152 999) (ffi-write-i32 mgr 200 0)
+    (write-fields! ffi-write-i64 mgr (136 active) (144 130000) (152 999)) (ffi-write-i32 mgr 200 0)
     (let* ((began (teardown-begin mgr))
            (r0 (if (= began 1) (teardown-step mgr 0 (if (= bad 0) 5 0)) 0))
            (r1 (if (and (= began 1) (= r0 0)) (teardown-step mgr 1 (if (= bad 1) -7 0)) 0))
@@ -246,17 +221,15 @@
            (= r1 (if (and (= began 1) (= bad 1)) -11 0))
            (= r2 (if (and (= began 1) (= bad 2)) -12 0))
            (= r3 0)
-           (= (ffi-read-i64 mgr 136) 0)
-           (= (ffi-read-i64 mgr 144) (if (= began 1) 0 130000))
-           (= (ffi-read-i64 mgr 152) (cond ((= began 0) 999) (failed active) (t 0)))
+           (fields-match? = ffi-read-i64 mgr (136 0) (144 (if (= began 1) 0 130000))
+             (152 (cond ((= began 0) 999) (failed active) (t 0))))
            (= (ffi-read-u32 mgr 200) (if failed 1 0))
            (= (ffi-read-u32 mgr 204) 1515870810)))))
 
 ;; A failed allocation keeps stale slab dimensions. Publishing counts only real restarts.
 (def- slab-case? ((mgr int) (i i64)) -> bool !ffi
   (reset-mgr mgr i)
-  (ffi-write-i64 mgr 160 140000) (ffi-write-i32 mgr 168 123) (ffi-write-i32 mgr 172 128)
-  (ffi-write-i32 mgr 176 7) (ffi-write-i32 mgr 200 0)
+  (ffi-write-i64 mgr 160 140000) (write-fields! ffi-write-i32 mgr (168 123) (172 128) (176 7) (200 0))
   (let* ((mode (mod i 3))
          (had (mod i 2))
          (rc (cond ((= mode 0) (mgr-slab mgr 0 0 0))
@@ -264,14 +237,12 @@
                    (t (mgr-slab mgr 1 150000 (pack 456 256))))))
     (and (= rc (if (= mode 1) -4 0))
          (= (ffi-read-i64 mgr 160) (if (= mode 2) 150000 0))
-         (= (ffi-read-u32 mgr 168) (cond ((= mode 0) 0) ((= mode 1) 123) (t 456)))
-         (= (ffi-read-u32 mgr 172) (cond ((= mode 0) 0) ((= mode 1) 128) (t 256)))
-         (= (ffi-read-u32 mgr 176) (if (= mode 0) 0 7))
+         (fields-match? = ffi-read-u32 mgr (168 (cond ((= mode 0) 0) ((= mode 1) 123) (t 456)))
+           (172 (cond ((= mode 0) 0) ((= mode 1) 128) (t 256))) (176 (if (= mode 0) 0 7)))
          (= (mgr-setup 0 0) -2) (= (mgr-setup 1 0) -5) (= (mgr-setup 2 0) -6)
          (= (mgr-setup 3 0) -7) (= (mgr-setup (mod i 4) 1) 0)
          (= (mgr-publish mgr 160000 170000 had) 0)
-         (= (ffi-read-i64 mgr 136) 160000) (= (ffi-read-i64 mgr 144) 170000)
-         (= (ffi-read-i64 mgr 120) (fx+ 40 (fx+ (mod i 9) had))))))
+         (fields-match? = ffi-read-i64 mgr (136 160000) (144 170000) (120 (fx+ 40 (fx+ (mod i 9) had)))))))
 
 ;; Unit acceptance and cleanup. A failed stop never reaches the disposal step.
 (def- unit-case? ((mgr int) (i i64)) -> bool !ffi
@@ -314,12 +285,10 @@
            (= (ffi-read-u32 mgr 200) (if (or (= failed 1) (= ok 0)) 1 0))))))
 
 ;; Every manager case walks all four transition groups from a fresh image.
-(def- managers ((p int) (i i64)) -> bool (!ffi !io)
-  (or (= i 1024)
-      (let ((mgr (mgr-p p)))
-        (and (passed? p (cat "manager " (str i))
-                      (and (teardown-case? mgr i) (slab-case? mgr i) (unit-case? mgr i) (destroy-case? mgr i)))
-             (managers p (fx+ i 1))))))
+(def-indexed-cases managers ((p int)) i 1024 nil
+  (let ((mgr (mgr-p p)))
+    (passed? p (cat "manager " (str i))
+      (and (teardown-case? mgr i) (slab-case? mgr i) (unit-case? mgr i) (destroy-case? mgr i)))))
 
 ;; A missing manager fails closed at the two leaves that accept one.
 (def- missing? () -> bool !ffi
@@ -327,13 +296,10 @@
 
 ;; A planted production fault must hit the same assertions as a normal failure.
 (def main () -> i64 (!ffi !io)
-  (let ((p (alloc 1 3424)))
-    (if (= p 0)
-      (progn (print "[FAIL] coreaudio core leaf allocation") 1)
-      (let ((ok (progn
-                  (arm-guards p (spans))
-                  (and (passed? p "guard words notice every change" (guards-watch? p (spans)))
-                       (callbacks p 0) (buffers p 0 20261227) (captures p 0) (managers p 0)
-                       (passed? p "missing manager" (missing?))))))
-        (release p)
-        (if ok (progn (print "[OK] coreaudio core leaf parity: 7168 cases") 0) 1)))))
+  (with-scratch (p (alloc 1 3424)) release (progn (print "[FAIL] coreaudio core leaf allocation") 1)
+    (arm-guards p (spans))
+    (if (and (passed? p "guard words notice every change" (guards-watch? p (spans)))
+             (callbacks p 0) (buffers p 0 20261227) (captures p 0) (managers p 0)
+             (passed? p "missing manager" (missing?)))
+      (progn (print "[OK] coreaudio core leaf parity: 7168 cases") 0)
+      1)))

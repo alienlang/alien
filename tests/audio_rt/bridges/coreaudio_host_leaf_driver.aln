@@ -2,10 +2,9 @@
 ;;; C predicates that the leaves replaced, over the same numbered cases.
 
 (import bridges.leaf_abi :as abi)
+(import common.driver_common :only (memory-api fields-match? def-indexed-cases with-scratch))
 
-(extern-c alloc "calloc" ((count u64) (size u64)) -> c-ptr)
-(extern-c release "free" ((p c-ptr)) -> void)
-(extern-c compare "memcmp" ((a c-ptr) (b c-ptr) (size u64)) -> i32)
+(memory-api alloc release compare)
 (abi/leaf pcm-format "adsp_s_cah_pcm_format" ((dst c-ptr) (n i64) (rate i64) (channels i64)) -> i64)
 (abi/leaf format-ok "adsp_s_cah_format_ok" ((channels i64) (bits i64) (flags i64) (speakers i64)) -> i64)
 (abi/leaf readback "adsp_s_cah_readback"
@@ -36,22 +35,13 @@
   (ffi-memset dst 165 (guarded-bytes))
   (and (= (pcm-format dst (format-bytes) rate channels) 0)
        (f64= (ffi-read-f64 dst 0) (f64 rate))
-       (= (ffi-read-u32 dst 8) 1819304813)
-       (= (ffi-read-u32 dst 12) (+ 1 8 32))
-       (= (ffi-read-u32 dst 16) 4)
-       (= (ffi-read-u32 dst 20) 1)
-       (= (ffi-read-u32 dst 24) 4)
-       (= (ffi-read-u32 dst 28) channels)
-       (= (ffi-read-u32 dst 32) 32)
-       (= (ffi-read-u32 dst 36) 0)
+       (fields-match? = ffi-read-u32 dst (8 1819304813) (12 (+ 1 8 32)) (16 4) (20 1) (24 4)
+         (28 channels) (32 32) (36 0))
        (= (compare (+ dst (format-bytes)) (+ ref (format-bytes)) 8) 0)))
 
 ;; Cases 2 to 65 pair eight sample rates with eight channel counts, up to the u32 maximum.
-(def- requests ((dst int) (ref int) (values (vec i64)) (i i64)) -> bool (!ffi !io)
-  (cond ((= i 64) t)
-        ((agree (requested? dst ref (at values (fx/ i 8)) (at values (mod i 8))) "requested format" (+ i 2))
-         (requests dst ref values (+ i 1)))
-        (t nil)))
+(def-indexed-cases requests ((dst int) (ref int) (values (vec i64))) i 64 nil
+  (agree (requested? dst ref (at values (fx/ i 8)) (at values (mod i 8))) "requested format" (+ i 2)))
 
 ;; Test the packed (1) and non-interleaved (32) bits one at a time, unlike the leaf's mask.
 (def- effective? ((channels i64) (want i64) (bits i64) (low i64)) -> bool !ffi
@@ -60,12 +50,9 @@
        (if (or (not (= channels want)) (not (= bits 32)) (= (fxand flags 1) 0) (= (fxand flags 32) 0)) 0 1))))
 
 ;; Cases 66 to 5185 cross channels, wanted channels, widths 30 to 34 and all six low flag bits.
-(def- effectives ((i i64)) -> bool (!ffi !io)
-  (cond ((= i 5120) t)
-        ((agree (effective? (fx/ i 1280) (mod (fx/ i 320) 4) (+ 30 (mod (fx/ i 64) 5)) (mod i 64))
-                "effective format" (+ i 66))
-         (effectives (+ i 1)))
-        (t nil)))
+(def-indexed-cases effectives () i 5120 nil
+  (agree (effective? (fx/ i 1280) (mod (fx/ i 320) 4) (+ 30 (mod (fx/ i 64) 5)) (mod i 64))
+    "effective format" (+ i 66)))
 
 ;; Signed zero, the least subnormal, rounding ties, the u32 ceiling, infinities and NaN.
 (def- rate-values () -> (vec f64)
@@ -96,18 +83,14 @@
             (if (and valid (not (= frames-out 0)) (not (= shape 4))) frames 456)))))
 
 ;; Cases 5186 to 14210 cross 19 client rates, 19 device rates, 5 requests and 5 output shapes.
-(def- readbacks ((out int) (rates (vec f64)) (i i64)) -> bool (!ffi !io)
-  (if (= i 9025)
-    t
-    (let* ((c (fx/ i 475)) (d (mod (fx/ i 25) 19)) (k (mod (fx/ i 5) 5))
-           (status (if (= (mod (+ c d k) 2) 0) -1 0))
-           (requested (at (vec 0 1 48000 96000 4294967295) k))
-           (frames (at (vec 0 255 256 257 4294967295) k))
-           (limit (at (vec 0 256 256 256 4294967294) k)))
-      (if (agree (readback? out (at rates c) (at rates d) status requested frames limit (mod i 5))
-                 "readback" (+ i 5186))
-        (readbacks out rates (+ i 1))
-        nil))))
+(def-indexed-cases readbacks ((out int) (rates (vec f64))) i 9025 nil
+  (let* ((c (fx/ i 475)) (d (mod (fx/ i 25) 19)) (k (mod (fx/ i 5) 5))
+         (status (if (= (mod (+ c d k) 2) 0) -1 0))
+         (requested (at (vec 0 1 48000 96000 4294967295) k))
+         (frames (at (vec 0 255 256 257 4294967295) k))
+         (limit (at (vec 0 256 256 256 4294967294) k)))
+    (agree (readback? out (at rates c) (at rates d) status requested frames limit (mod i 5))
+               "readback" (+ i 5186))))
 
 ;; Creation needs all three pointers. Initialization needs only the ops table and its output.
 (def- admission? ((host int) (context int) (out int)) -> bool !ffi
@@ -125,41 +108,28 @@
             (cond ((= unit 0) 0) ((or (= host 0) (= mode 0)) 2) (t 1))))))
 
 ;; Cases 14211 to 14258 follow each pointer mask with modes 0, 1, -1, INT_MAX and INT_MIN.
-(def- lifecycles ((p int) (i i64)) -> bool (!ffi !io)
-  (if (= i 48)
-    t
-    (let* ((mask (fx/ i 6)) (step (mod i 6))
-           (host (if (= (fxand mask 1) 0) 0 p))
-           (context (if (= (fxand mask 2) 0) 0 p))
-           (out (if (= (fxand mask 4) 0) 0 p)))
-      (if (if (= step 0)
-            (agree (admission? host context out) "argument admission" (+ i 14211))
-            (agree (lifecycle? p host out (at (vec 0 1 -1 2147483647 -2147483648) (- step 1)))
-                   "lifecycle action" (+ i 14211)))
-        (lifecycles p (+ i 1))
-        nil))))
+(def-indexed-cases lifecycles ((p int)) i 48 nil
+  (let* ((mask (fx/ i 6)) (step (mod i 6))
+         (host (if (= (fxand mask 1) 0) 0 p))
+         (context (if (= (fxand mask 2) 0) 0 p))
+         (out (if (= (fxand mask 4) 0) 0 p)))
+    (if (= step 0)
+          (agree (admission? host context out) "argument admission" (+ i 14211))
+          (agree (lifecycle? p host out (at (vec 0 1 -1 2147483647 -2147483648) (- step 1)))
+                 "lifecycle action" (+ i 14211)))))
 
 ;; Cases 14259 to 14285 pair errors -12 to -4 with negative, zero and positive disposal status.
-(def- cleanups ((i i64)) -> bool (!ffi !io)
-  (if (= i 27)
-    t
-    (let ((error (- (fx/ i 3) 12)) (status (- (mod i 3) 1)))
-      (if (agree (= (cleanup-error status error) (if (= status 0) error -100)) "cleanup precedence" (+ i 14259))
-        (cleanups (+ i 1))
-        nil))))
+(def-indexed-cases cleanups () i 27 nil
+  (let ((error (- (fx/ i 3) 12)) (status (- (mod i 3) 1)))
+    (agree (= (cleanup-error status error) (if (= status 0) error -100)) "cleanup precedence" (+ i 14259))))
 
 ;; Exit 42 marks a semantic mismatch, so a crash or a runtime error can't pass for a kill.
 (def main () -> i64 (!ffi !io)
   (if (abi/negative-request?) (abi/check-negative)
-    (let ((p (alloc 1 128)))
-    (if (= p 0)
-      (progn (print "coreaudio host leaf allocation failed") 1)
-      (let* ((ref (+ p 64))
-             (ok (and (agree (short-format? p ref) "short format destination" 1)
-                      (requests p ref (vec 0 1 2 31 32 44100 48000 4294967295) 0)
-                      (effectives 0)
-                      (readbacks p (rate-values) 0)
-                      (lifecycles p 0)
-                      (cleanups 0))))
-        (release p)
-        (if ok (progn (print "14285 parity cases") 0) 42))))))
+    (with-scratch (p (alloc 1 128)) release (progn (print "coreaudio host leaf allocation failed") 1)
+      (let ((ref (+ p 64)))
+        (if (and (agree (short-format? p ref) "short format destination" 1)
+                 (requests p ref (vec 0 1 2 31 32 44100 48000 4294967295) 0)
+                 (effectives 0) (readbacks p (rate-values) 0) (lifecycles p 0) (cleanups 0))
+          (progn (print "14285 parity cases") 0)
+          42)))))

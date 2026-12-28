@@ -5,11 +5,10 @@
 ;;; offsets, and the AUv3 static-inline lifecycle thunks.
 
 (import bridges.leaf_abi :as abi)
+(import common.driver_common :only (memory-api pthread-api signed-u32 start-thread join-thread def-c-fixture))
 
-(extern-c c-calloc "calloc" ((n u64) (sz u64)) -> c-ptr)
-(extern-c c-free "free" ((p c-ptr)) -> void)
-(extern-c c-create "pthread_create" ((th c-ptr) (a c-ptr) (fn c-ptr) (arg c-ptr)) -> i32)
-(extern-c c-join "pthread_join" ((th u64) (r c-ptr)) -> i32)
+(memory-api c-calloc c-free)
+(pthread-api c-create c-join)
 (abi/leaf ab-ctx-get "ab_ctx_get" () -> i64)
 (abi/leaf ab-ctx-set "ab_ctx_set" ((p i64)) -> i64)
 (abi/leaf ab-ld32-acq "ab_ld32_acq" ((p c-ptr)) -> i64)
@@ -42,7 +41,7 @@
     (if (fx< i (ffi-read-u32 t 8)) (ffi-read-ptr (ffi-read-ptr t 0) (fx* i 8)) 0)))
 
 ;; Bind the size and get slots (offsets 8 and 16) of a clap_input_events_t.
-(def ps-ev-bind ((in int)) -> i64 !ffi
+(def-c-fixture ps-ev-bind "ps_ev_bind" ((in c-ptr)) void !ffi
   (ctx)
   (ffi-write-ptr in 8 (ffi-callback ev-size ((l c-ptr)) -> u32))
   (ffi-write-ptr in 16 (ffi-callback ev-get ((l c-ptr) (i u32)) -> c-ptr))
@@ -53,7 +52,7 @@
   (if (not (fx= (ab-ld32-acq (ctx)) 0)) -3 (c-w3-rp s e n)))
 
 ;; Set or clear the ring-push fault with a sequentially consistent store.
-(def ps-set-fail-rp ((on i64)) -> i64 !ffi
+(def-c-fixture ps-set-fail-rp "ps_set_fail_rp" ((on i32)) void !ffi
   (let ((c (ctx)))
     (if (not (= c 0)) (ab-st32-seq c (fxand on 4294967295)))
     0))
@@ -85,14 +84,14 @@
 
 ;; Read or write one spy word by index from 592, so the driver can arm a phase and
 ;; inspect exactly what the adapter submitted without sharing the context layout.
-(def ps-spy-get ((k i64)) -> i64 !ffi (ffi-read-u32 (ctx) (fx+ 592 (fx* k 4))))
-(def ps-spy-set ((k i64) (v i64)) -> i64 !ffi (ffi-write-i32 (ctx) (fx+ 592 (fx* k 4)) v) 0)
+(def-c-fixture ps-spy-get "ps_spy_get" ((k i32)) i32 !ffi (ffi-read-u32 (ctx) (fx+ 592 (fx* k 4))))
+(def-c-fixture ps-spy-set "ps_spy_set" ((k i32) (v i32)) void !ffi (ffi-write-i32 (ctx) (fx+ 592 (fx* k 4)) v) 0)
 
 ;; Kernel vtables: 0 is the biquad, 1 is the synth, 2 is the synth with the
 ;; fault-injecting ring push at slot 15, and 3 is the synth with the spy ring push.
 ;; Every call rebuilds all four from the header macros, so a caller can't mutate a
 ;; later test's table. The spy words sit past the tables and keep their values.
-(def ps-vt ((k i64)) -> int !ffi
+(def-c-fixture ps-vt "ps_vt" ((k i32)) c-ptr !ffi
   (let ((c (ctx)))
     (if (= c 0)
       0
@@ -140,21 +139,16 @@
 (def- wait-hit ((r int)) -> i64 !ffi
   (if (and (fx= (ab-ld32-acq (+ r 16)) 0) (fx= (ab-ld32-acq (+ r 24)) 0)) (wait-hit r) 0))
 
-;; Read a signed status from an atomic word.
-(def- race-status ((r int)) -> i64 !ffi
-  (let ((v (ab-ld32-seq (+ r 28))))
-    (if (fx>= v 2147483648) (fx- v 4294967296) v)))
-
 ;; Paused load-before-enter race. The audio pthread parks in the load hook while
 ;; main deactivates the plugin (slot 40), then main releases and joins it.
-(def ps-clap-pause-race ((p int) (pr int)) -> i64 !ffi
+(def-c-fixture ps-clap-pause-race "ps_clap_pause_race" ((p c-ptr) (pr c-ptr)) i32 !ffi
   (let ((r (c-calloc 1 40)))
     (if (= r 0)
       -1
       (progn
         (ffi-write-ptr r 0 p) (ffi-write-ptr r 8 pr) (ffi-write-i32 r 28 -1)
         (c-set-hook p (ffi-callback race-hook ((u c-ptr)) -> void) r)
-        (if (not (fx= (c-create (+ r 32) 0 (ffi-callback race-thread ((u c-ptr)) -> c-ptr) r) 0))
+        (if (not (fx= (start-thread c-create r 32 race-thread) 0))
           (progn (c-set-hook p 0 0) (c-free r) -1)
           (progn
             (wait-hit r)
@@ -162,18 +156,12 @@
                    (_ (if (not (fx= hit 0))
                         (abi/call (c-fn (c-ptr) -> void) (ffi-read-ptr p 40) p)))
                    (_r (ab-st32-rel (+ r 20) 1))
-                   (jrc (c-join (ffi-read-u64 r 32) 0))
+                   (jrc (join-thread c-join r 32))
                    (_h (c-set-hook p 0 0))
-                   (st (if (and (not (fx= hit 0)) (fx= jrc 0)) (race-status r) -1)))
+                   (st (if (and (not (fx= hit 0)) (fx= jrc 0)) (signed-u32 (ab-ld32-seq (+ r 28))) -1)))
               (c-free r)
               st)))))))
 
-(export-c "ps_ev_bind" ps-ev-bind ((in c-ptr)) -> void)
-(export-c "ps_set_fail_rp" ps-set-fail-rp ((on i32)) -> void)
-(export-c "ps_vt" ps-vt ((k i32)) -> c-ptr)
-(export-c "ps_spy_get" ps-spy-get ((k i32)) -> i32)
-(export-c "ps_spy_set" ps-spy-set ((k i32) (v i32)) -> void)
-(export-c "ps_clap_pause_race" ps-clap-pause-race ((p c-ptr) (pr c-ptr)) -> i32)
 (export-c "ps_atomic_vt" ps-atomic-vt () -> c-ptr)
 (export-c "ps_batch_config" ps-batch-config ((remaining i64) (max-batch i64) (reset-calls i64) (reset-total i64)) -> i64)
 (export-c "ps_batch_word" ps-batch-word ((slot i64)) -> i64)

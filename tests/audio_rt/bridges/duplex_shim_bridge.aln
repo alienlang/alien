@@ -4,63 +4,32 @@
 ;;; stay in audio_test_cb_s.aln, and cross-thread words go through the Typed
 ;;; Alien-S atomics. The W9 vtable calls the linked kernel through its C ABI.
 
-(extern-c c-calloc "calloc" ((n u64) (sz u64)) -> c-ptr)
-(extern-c c-free "free" ((p c-ptr)) -> void)
-(extern-c c-create "pthread_create" ((th c-ptr) (a c-ptr) (fn c-ptr) (arg c-ptr)) -> i32)
-(extern-c c-join "pthread_join" ((th u64) (r c-ptr)) -> i32)
+(import common.driver_common :only
+  (memory-api pthread-api mock-kernel-forwarders define-linked-vtable kernel-vtable! slot! start-thread
+   join-thread start-owned-thread stop-owned-thread atomic-context-api def-c-fixture kernel-callback
+   with-scratch))
+
+(memory-api c-calloc c-free)
+(pthread-api c-create c-join)
 (extern-c c-yield "sched_yield" () -> i32)
 (extern-c c-sinf "sinf" ((x f32)) -> f32)
-(extern-c ab-ctx-get "ab_ctx_get" () -> i64)
-(extern-c ab-ctx-set "ab_ctx_set" ((p i64)) -> i64)
-(extern-c ab-ld32-acq "ab_ld32_acq" ((p c-ptr)) -> i64)
-(extern-c ab-st32-rel "ab_st32_rel" ((p c-ptr) (v i64)) -> i64)
+(atomic-context-api)
 (extern-c ab-ld64-rlx "ab_ld64_rlx" ((p c-ptr)) -> i64)
 (extern-c c-dlopen "dlopen" ((path c-ptr) (mode i32)) -> c-ptr)
 (extern-c c-dlsym "dlsym" ((h c-ptr) (name c-str)) -> c-ptr)
 (extern-c c-dlclose "dlclose" ((h c-ptr)) -> i32)
 (extern-c c-fifo-push "adsp_fifo_push" ((f c-ptr) (src c-ptr) (n u32)) -> u32)
-(extern-c s-u32-0 "atcb_u32_0" () -> i64)
-(extern-c s-u32-1 "atcb_u32_1" () -> i64)
-(extern-c s-u32-2 "atcb_u32_2" () -> i64)
-(extern-c s-u32-3 "atcb_u32_3" () -> i64)
-(extern-c s-u32-64 "atcb_u32_64" () -> i64)
-(extern-c s-u32-128 "atcb_u32_128" () -> i64)
-(extern-c s-u32-16400 "atcb_u32_16400" () -> i64)
-(extern-c s-hash "atcb_hash_spy" () -> i64)
-(extern-c s-xrun "atcb_mock_aa_xrun" ((u c-ptr) (s c-ptr)) -> i64)
-(extern-c s-fr "atcb_mock_aa_fr" ((u c-ptr) (s c-ptr)) -> i64)
+(mock-kernel-forwarders
+  (w-16400 "atcb_u32_16400" () i64)
+  (w-hash "atcb_hash_spy" () i64 int)
+  (w-xrun "atcb_mock_aa_xrun" ((u c-ptr) (s c-ptr)) i64)
+  (w-fr "atcb_mock_aa_fr" ((u c-ptr) (s c-ptr)) i64 int)
+  (w-pi "atcb_pi" ((a c-ptr) (b c-ptr) (c c-ptr) (d i64)) i64)
+  (w-zero "atcb_zero_16400" ((a c-ptr) (r i64)) i64))
 (extern-c s-pair-close "atcb_mock_pair_close" ((u c-ptr) (s c-ptr)) -> i64)
-(extern-c s-ok4 "atcb_ok4" ((a c-ptr) (b i64) (c c-ptr) (d i64)) -> i64)
-(extern-c s-bs "atcb_bs" ((a c-ptr) (b i64) (c c-ptr) (d i64)) -> i64)
-(extern-c s-pi "atcb_pi" ((a c-ptr) (b c-ptr) (c c-ptr) (d i64)) -> i64)
-(extern-c s-ok1 "atcb_ok1" ((a c-ptr)) -> i64)
-(extern-c s-ok3 "atcb_ok3" ((a c-ptr) (b i64) (v f64)) -> i64)
-(extern-c s-rp "atcb_rp" ((a c-ptr) (b c-ptr) (n i64)) -> i64)
-(extern-c s-pos0 "atcb_pos_zero" ((a c-ptr) (p c-ptr)) -> i64)
-(extern-c s-zero "atcb_zero_16400" ((a c-ptr) (r i64)) -> i64)
 (extern-c s-spy "atcb_spy_proc" ((s c-ptr) (a c-ptr) (b c-ptr) (c c-ptr) (d c-ptr) (e c-ptr) (n i64)) -> i64)
 (extern-c s-read "atcb_mock_aa_read" ((m c-ptr) (m64 c-ptr) (s c-ptr) (d c-ptr) (n i64)) -> i64)
 
-;; Exact-signature wrappers over the Typed Alien-S leaves. The C ABI zero-extends
-;; every 32-bit argument here, so no leaf reads an undefined upper half.
-(def- w-0 () -> i64 !ffi (s-u32-0))
-(def- w-1 () -> i64 !ffi (s-u32-1))
-(def- w-2 () -> i64 !ffi (s-u32-2))
-(def- w-3 () -> i64 !ffi (s-u32-3))
-(def- w-64 () -> i64 !ffi (s-u32-64))
-(def- w-128 () -> i64 !ffi (s-u32-128))
-(def- w-16400 () -> i64 !ffi (s-u32-16400))
-(def- w-hash () -> int !ffi (s-hash))
-(def- w-xrun ((u int) (s int)) -> i64 !ffi (s-xrun u s))
-(def- w-fr ((u int) (s int)) -> int !ffi (s-fr u s))
-(def- w-ok4 ((s int) (b i64) (c int) (d i64)) -> i64 !ffi (s-ok4 s b c d))
-(def- w-bs ((s int) (b i64) (c int) (d i64)) -> i64 !ffi (s-bs s b c d))
-(def- w-pi ((s int) (a int) (b int) (n i64)) -> i64 !ffi (s-pi s a b n))
-(def- w-ok1 ((s int)) -> i64 !ffi (s-ok1 s))
-(def- w-ok3 ((s int) (id i64) (v f64)) -> i64 !ffi (s-ok3 s id v))
-(def- w-rp ((s int) (e int) (n i64)) -> i64 !ffi (s-rp s e n))
-(def- w-pos0 ((s int) (p int)) -> i64 !ffi (s-pos0 s p))
-(def- w-zero ((s int) (r i64)) -> i64 !ffi (s-zero s r))
 
 ;; Spy process. Channel arrays get unpacked only for a nonzero frame count.
 (def- spy-proc ((s int) (a int) (b int) (n i64)) -> i64 !ffi
@@ -114,94 +83,13 @@
       (ffi-write-i32 u 4 (fxand (fx+ seq nf) 4294967295))
       0)))
 
-;; Write one vtable slot.
-(def- slot ((v int) (i i64) (fn int)) -> i64 !ffi
-  (ffi-write-ptr v (fx* i 8) fn) 0)
-
-;; Build the spy vtable at v, in adsp_kernel_vtable field order.
+;; Build the spy vtable in adsp_kernel_vtable field order.
 (def- build-spy ((v int)) -> i64 !ffi
-  (slot v 0 (ffi-callback w-1 () -> u32))
-  (slot v 1 (ffi-callback w-hash () -> u64))
-  (slot v 2 (ffi-callback w-16400 () -> u32))
-  (slot v 3 (ffi-callback w-128 () -> u32))
-  (slot v 4 (ffi-callback w-128 () -> u32))
-  (slot v 5 (ffi-callback w-3 () -> u32))
-  (slot v 6 (ffi-callback w-2 () -> u32))
-  (slot v 7 (ffi-callback w-0 () -> u32))
-  (slot v 8 (ffi-callback w-64 () -> u32))
-  (slot v 9 (ffi-callback w-zero ((s c-ptr) (r u32)) -> i32))
-  (slot v 10 (ffi-callback w-ok3 ((s c-ptr) (id u32) (v f64)) -> i32))
-  (slot v 11 (ffi-callback w-ok4 ((s c-ptr) (b u32) (c c-ptr) (d u32)) -> i32))
-  (slot v 12 (ffi-callback w-bs ((s c-ptr) (b u32) (c c-ptr) (d u32)) -> i32))
-  (slot v 13 (ffi-callback w-ok1 ((s c-ptr)) -> i32))
-  (slot v 14 (ffi-callback w-pos0 ((s c-ptr) (p c-ptr)) -> i32))
-  (slot v 15 (ffi-callback w-rp ((s c-ptr) (e c-ptr) (n u32)) -> i32))
-  (slot v 16 (ffi-callback spy-proc ((s c-ptr) (a c-ptr) (b c-ptr) (n u32)) -> i32))
-  (slot v 17 (ffi-callback w-pi ((s c-ptr) (a c-ptr) (b c-ptr) (n u32)) -> i32))
-  0)
+  (kernel-vtable! v (w-1 w-hash w-16400 w-128 w-128 w-3 w-2 w-0 w-64)
+    (w-zero w-ok3 w-ok4 w-bs w-ok1 w-pos0 w-rp spy-proc w-pi)))
 
-;; Match the linked W9 kernel prototypes. The emitter marks the entries hidden,
-;; so bind them at link time through exact-signature Alien C-ABI thunks.
-(extern-c c-w9-abi-version "adsp_w9_aec_16k_abi_version" () -> u32)
-(extern-c c-w9-layout-hash "adsp_w9_aec_16k_layout_hash" () -> u64)
-(extern-c c-w9-slab-bytes "adsp_w9_aec_16k_slab_bytes" () -> u32)
-(extern-c c-w9-slab-align "adsp_w9_aec_16k_slab_align" () -> u32)
-(extern-c c-w9-max-frames "adsp_w9_aec_16k_max_frames" () -> u32)
-(extern-c c-w9-channels-in "adsp_w9_aec_16k_channels_in" () -> u32)
-(extern-c c-w9-channels-out "adsp_w9_aec_16k_channels_out" () -> u32)
-(extern-c c-w9-latency-frames "adsp_w9_aec_16k_latency_frames" () -> u32)
-(extern-c c-w9-ring-capacity "adsp_w9_aec_16k_ring_capacity" () -> u32)
-(extern-c c-w9-init "adsp_w9_aec_16k_init" ((s c-ptr) (rate u32)) -> i32)
-(extern-c c-w9-param-set "adsp_w9_aec_16k_param_set" ((s c-ptr) (id u32) (value f64)) -> i32)
-(extern-c c-w9-table-set "adsp_w9_aec_16k_table_set" ((s c-ptr) (id u32) (data c-ptr) (n u32)) -> i32)
-(extern-c c-w9-bank-set "adsp_w9_aec_16k_bank_set" ((s c-ptr) (id u32) (data c-ptr) (n u32)) -> i32)
-(extern-c c-w9-prefault "adsp_w9_aec_16k_prefault" ((s c-ptr)) -> i32)
-(extern-c c-w9-position "adsp_w9_aec_16k_position" ((s c-ptr) (pos c-ptr)) -> i32)
-(extern-c c-w9-ring-push-n "adsp_w9_aec_16k_ring_push_n" ((s c-ptr) (ev c-ptr) (n u32)) -> i32)
-(extern-c c-w9-process "adsp_w9_aec_16k_process" ((s c-ptr) (in c-ptr) (out c-ptr) (n u32)) -> i32)
-(extern-c c-w9-process-interleaved "adsp_w9_aec_16k_process_interleaved" ((s c-ptr) (in c-ptr) (out c-ptr) (n u32)) -> i32)
-
-;; W9 thunks forward every argument at its native width.
-(def- w9-abi-version () -> i64 !ffi (c-w9-abi-version))
-(def- w9-layout-hash () -> int !ffi (c-w9-layout-hash))
-(def- w9-slab-bytes () -> i64 !ffi (c-w9-slab-bytes))
-(def- w9-slab-align () -> i64 !ffi (c-w9-slab-align))
-(def- w9-max-frames () -> i64 !ffi (c-w9-max-frames))
-(def- w9-channels-in () -> i64 !ffi (c-w9-channels-in))
-(def- w9-channels-out () -> i64 !ffi (c-w9-channels-out))
-(def- w9-latency-frames () -> i64 !ffi (c-w9-latency-frames))
-(def- w9-ring-capacity () -> i64 !ffi (c-w9-ring-capacity))
-(def- w9-init ((s int) (rate i64)) -> i64 !ffi (c-w9-init s rate))
-(def- w9-param-set ((s int) (id i64) (value f64)) -> i64 !ffi (c-w9-param-set s id value))
-(def- w9-table-set ((s int) (id i64) (data int) (n i64)) -> i64 !ffi (c-w9-table-set s id data n))
-(def- w9-bank-set ((s int) (id i64) (data int) (n i64)) -> i64 !ffi (c-w9-bank-set s id data n))
-(def- w9-prefault ((s int)) -> i64 !ffi (c-w9-prefault s))
-(def- w9-position ((s int) (pos int)) -> i64 !ffi (c-w9-position s pos))
-(def- w9-ring-push-n ((s int) (ev int) (n i64)) -> i64 !ffi (c-w9-ring-push-n s ev n))
-(def- w9-process ((s int) (in int) (out int) (n i64)) -> i64 !ffi (c-w9-process s in out n))
-(def- w9-process-interleaved ((s int) (in int) (out int) (n i64)) -> i64 !ffi (c-w9-process-interleaved s in out n))
-
-;; Populate the W9 vtable in ADSP_KERNEL_VTABLE order.
-(def- build-w9 ((vt int)) -> i64 !ffi
-  (slot vt 0 (ffi-callback w9-abi-version () -> u32))
-  (slot vt 1 (ffi-callback w9-layout-hash () -> u64))
-  (slot vt 2 (ffi-callback w9-slab-bytes () -> u32))
-  (slot vt 3 (ffi-callback w9-slab-align () -> u32))
-  (slot vt 4 (ffi-callback w9-max-frames () -> u32))
-  (slot vt 5 (ffi-callback w9-channels-in () -> u32))
-  (slot vt 6 (ffi-callback w9-channels-out () -> u32))
-  (slot vt 7 (ffi-callback w9-latency-frames () -> u32))
-  (slot vt 8 (ffi-callback w9-ring-capacity () -> u32))
-  (slot vt 9 (ffi-callback w9-init ((s c-ptr) (rate u32)) -> i32))
-  (slot vt 10 (ffi-callback w9-param-set ((s c-ptr) (id u32) (value f64)) -> i32))
-  (slot vt 11 (ffi-callback w9-table-set ((s c-ptr) (id u32) (data c-ptr) (n u32)) -> i32))
-  (slot vt 12 (ffi-callback w9-bank-set ((s c-ptr) (id u32) (data c-ptr) (n u32)) -> i32))
-  (slot vt 13 (ffi-callback w9-prefault ((s c-ptr)) -> i32))
-  (slot vt 14 (ffi-callback w9-position ((s c-ptr) (pos c-ptr)) -> i32))
-  (slot vt 15 (ffi-callback w9-ring-push-n ((s c-ptr) (ev c-ptr) (n u32)) -> i32))
-  (slot vt 16 (ffi-callback w9-process ((s c-ptr) (in c-ptr) (out c-ptr) (n u32)) -> i32))
-  (slot vt 17 (ffi-callback w9-process-interleaved ((s c-ptr) (in c-ptr) (out c-ptr) (n u32)) -> i32))
-  0)
+;; Bind the hidden W9 kernel entries through exact-signature C-ABI thunks.
+(define-linked-vtable build-w9 "w9-c-" "adsp_w9_aec_16k")
 
 ;; Resolve both RT hooks and verify depth changes before any callbacks run.
 (def- bind-rt ((c int) (h int)) -> bool !ffi
@@ -210,9 +98,9 @@
         (inside (c-dlsym h "adsp_rt_in_callback")))
     (and (not (= enter 0)) (not (= leave 0)) (not (= inside 0))
          (progn
-           (slot c 36 enter)
-           (slot c 37 leave)
-           (slot c 38 inside)
+           (slot! c 36 enter)
+           (slot! c 37 leave)
+           (slot! c 38 inside)
            (call-c-fn (c-fn () -> void) enter)
            (let ((active (call-c-fn (c-fn () -> i32) inside)))
              (call-c-fn (c-fn () -> void) leave)
@@ -220,15 +108,11 @@
 
 ;; Resolve the preloaded interposer on the driver thread.
 (def- setup-rt ((c int)) -> bool !ffi
-  (let ((h (c-dlopen (ffi-null-ptr) 2))) ; RTLD_NOW
-    (if (= h 0)
-      nil
-      (let ((ok (bind-rt c h)))
-        (c-dlclose h)
-        ok))))
+  (with-scratch (h (c-dlopen (ffi-null-ptr) 2)) c-dlclose nil ; RTLD_NOW
+    (bind-rt c h)))
 
 ;; Build and publish the two vtables and optional interposer hooks on the driver thread.
-(def dup-setup ((interpose i64)) -> i64 !ffi
+(def-c-fixture dup-setup "dup_setup" ((interpose i32)) i32 !ffi
   (let ((c (c-calloc 1 312)))
     (if (and (not (= c 0)) (or (fx= interpose 0) (setup-rt c)))
       (progn
@@ -239,23 +123,23 @@
       (progn (c-free c) 0))))
 
 ;; The spy vtable, or the live W9 table when is-w9 is nonzero.
-(def dup-get-vt ((is-w9 i64)) -> int !ffi
+(def-c-fixture dup-get-vt "dup_get_vt" ((is-w9 i32)) c-ptr !ffi
   (+ (ab-ctx-get) (if (fx= is-w9 0) 0 144)))
 
 ;; Surround a native callback with the real interposer hooks in the preload leg.
-(def dup-rt-scope ((enter i64)) -> i64 !ffi
+(def-c-fixture dup-rt-scope "dup_rt_scope" ((enter i32)) void !ffi
   (let ((fn (ffi-read-ptr (ab-ctx-get) (if (fx= enter 0) 296 288))))
     (if (not (= fn 0)) (call-c-fn (c-fn () -> void) fn))
     0))
 
 ;; Report whether the interposer thinks a callback is active, or -1 without the preload.
 ;; The driver compares it around a callback, so legs without the preload need a value of their own.
-(def dup-rt-inside () -> i64 !ffi
+(def-c-fixture dup-rt-inside "dup_rt_inside" () i32 !ffi
   (let ((fn (ffi-read-ptr (ab-ctx-get) 304)))
     (if (= fn 0) -1 (call-c-fn (c-fn () -> i32) fn))))
 
 ;; Acquire load of the callback gate word at offset 0 of a duplex context.
-(def dup-gate-word ((c int)) -> i64 !ffi
+(def-c-fixture dup-gate-word "dup_gate_word" ((c c-ptr)) u32 !ffi
   (ab-ld32-acq c))
 
 ;; Packing fixture callbacks report hostile u32 channel counts verbatim.
@@ -268,32 +152,32 @@
 (def- pack-pull ((u int) (n i64) (ts int) (cp int) (cc i64)) -> i64 0)
 
 ;; Initialize the 128-byte, 64-frame kernel fixture and select one channel pair.
-(def dup-pack-vt ((v int) (k i64)) -> i64 !ffi
+(def-c-fixture dup-pack-vt "dup_pack_vt" ((v c-ptr) (k i32)) void !ffi
   (build-spy v)
-  (slot v 1 (ffi-callback pack-hash () -> u64))
-  (slot v 2 (ffi-callback w-128 () -> u32))
-  (slot v 4 (ffi-callback w-64 () -> u32))
-  (slot v 5 (cond ((fx= k 0) (ffi-callback pack-65539 () -> u32))
-                  ((fx= k 2) (ffi-callback pack-131075 () -> u32))
-                  (t (ffi-callback w-3 () -> u32))))
-  (slot v 6 (cond ((fx= k 1) (ffi-callback pack-65538 () -> u32))
-                  ((fx= k 2) (ffi-callback w-0 () -> u32))
-                  (t (ffi-callback w-2 () -> u32))))
-  (slot v 8 (ffi-callback w-0 () -> u32))
-  (slot v 9 (ffi-callback pack-init ((s c-ptr) (sr u32)) -> i32))
-  (slot v 16 (ffi-callback w-pi ((s c-ptr) (in c-ptr) (out c-ptr) (n u32)) -> i32))
-  (slot v 17 (ffi-callback w-pi ((s c-ptr) (in c-ptr) (out c-ptr) (n u32)) -> i32))
+  (slot! v 1 (kernel-callback 1 pack-hash))
+  (slot! v 2 (kernel-callback 2 w-128))
+  (slot! v 4 (kernel-callback 4 w-64))
+  (slot! v 5 (cond ((fx= k 0) (kernel-callback 5 pack-65539))
+                  ((fx= k 2) (kernel-callback 5 pack-131075))
+                  (t (kernel-callback 5 w-3))))
+  (slot! v 6 (cond ((fx= k 1) (kernel-callback 6 pack-65538))
+                  ((fx= k 2) (kernel-callback 6 w-0))
+                  (t (kernel-callback 6 w-2))))
+  (slot! v 8 (kernel-callback 8 w-0))
+  (slot! v 9 (kernel-callback 9 pack-init))
+  (slot! v 16 (kernel-callback 16 w-pi))
+  (slot! v 17 (kernel-callback 17 w-pi))
   0)
 
 ;; Mock function pointers for the packing fixture.
-(def dup-pack-fn ((k i64)) -> int !ffi
+(def-c-fixture dup-pack-fn "dup_pack_fn" ((k i32)) c-ptr !ffi
   (if (fx= k 0)
     (ffi-callback pack-read ((u c-ptr) (s c-ptr) (b c-ptr) (n i32)) -> i32)
     (ffi-callback pack-pull ((u c-ptr) (n u32) (ts c-ptr) (cp c-ptr) (cc u32)) -> i32)))
 
 ;; Mock function pointers: 0 capture pull, 1 AAudio read, 2 xrun count,
 ;; 3 frames read, and anything else the pair close.
-(def dup-fn ((k i64)) -> int !ffi
+(def-c-fixture dup-fn "dup_fn" ((k i32)) c-ptr !ffi
   (cond
     ((fx= k 0) (ffi-callback mock-ca-pull ((u c-ptr) (nf u32) (ts c-ptr) (cp c-ptr) (cc u32)) -> i32))
     ((fx= k 1) (ffi-callback mock-aa-read ((u c-ptr) (s c-ptr) (d c-ptr) (n i32)) -> i32))
@@ -324,28 +208,22 @@
   (fifo-loop a 0))
 
 ;; Start a producer that pushes total indexed frames into f.
-(def dup-fifo-start-prod ((f int) (total i64)) -> int !ffi
-  (let ((a (c-calloc 1 96)))
-    (if (= a 0)
-      0
-      (progn
-        (ffi-write-ptr a 0 f) (ffi-write-i32 a 8 total)
-        (if (fx= (c-create (+ a 16) 0 (ffi-callback fifo-producer ((u c-ptr)) -> c-ptr) a) 0)
-          a
-          (progn (c-free a) 0))))))
+(def-c-fixture dup-fifo-start-prod "dup_fifo_start_prod" ((f c-ptr) (total u32)) c-ptr !ffi
+  (start-owned-thread (a (c-calloc 1 96)) c-create c-free 16 fifo-producer
+    (ffi-write-ptr a 0 f) (ffi-write-i32 a 8 total)))
 
 ;; Optionally abort the producer, then join and free it.
-(def dup-fifo-join-prod ((h int) (abort-it i64)) -> i64 !ffi
+(def-c-fixture dup-fifo-join-prod "dup_fifo_join_prod" ((h c-ptr) (abort-it i32)) void !ffi
   (if (= h 0)
     0
     (progn
       (if (not (fx= abort-it 0)) (ab-st32-rel (+ h 12) 1))
-      (c-join (ffi-read-u64 h 16) 0)
+      (join-thread c-join h 16)
       (c-free h)
       0)))
 
 ;; Acquire load of teardown_req (offset 12) on a duplex context.
-(def dup-aa-teardown-req ((c int)) -> i64 !ffi
+(def-c-fixture dup-aa-teardown-req "dup_aa_teardown_req" ((c c-ptr)) u32 !ffi
   (ab-ld32-acq (+ c 12)))
 
 ;; Copy the twelve u64 counters at offsets 0..88 into out[0..12).
@@ -357,7 +235,7 @@
 
 ;; Read all 13 account counters with relaxed atomic loads. The header probe pins
 ;; every offset, including the i32 gap before capture_read_errors at 104.
-(def dup-aa-read-acct ((a int) (o int)) -> i64 !ffi
+(def-c-fixture dup-aa-read-acct "dup_aa_read_acct" ((a c-ptr) (o c-ptr)) void !ffi
   (acct-head a o 0)
   (ffi-write-u64 o 96 (ab-ld64-rlx (+ a 104)))
   0)
@@ -380,35 +258,12 @@
   (acct-loop r 0))
 
 ;; Start a thread that keeps reading nf account counters.
-(def dup-acct-reader-start ((a int) (nf i64)) -> int !ffi
+(def-c-fixture dup-acct-reader-start "dup_acct_reader_start" ((a c-ptr) (nf i32)) c-ptr !ffi
   (if (= a 0)
     0
-    (let ((r (c-calloc 1 128)))
-      (if (= r 0)
-        0
-        (progn
-          (ffi-write-ptr r 0 a) (ffi-write-i32 r 12 nf)
-          (if (fx= (c-create (+ r 16) 0 (ffi-callback acct-reader ((u c-ptr)) -> c-ptr) r) 0)
-            r
-            (progn (c-free r) 0)))))))
+    (start-owned-thread (r (c-calloc 1 128)) c-create c-free 16 acct-reader
+      (ffi-write-ptr r 0 a) (ffi-write-i32 r 12 nf))))
 
 ;; Stop, join, and free an account reader.
-(def dup-acct-reader-stop ((h int)) -> i64 !ffi
-  (if (= h 0)
-    0
-    (progn (ab-st32-rel (+ h 8) 1) (c-join (ffi-read-u64 h 16) 0) (c-free h) 0)))
-
-(export-c "dup_setup" dup-setup ((interpose i32)) -> i32)
-(export-c "dup_rt_scope" dup-rt-scope ((enter i32)) -> void)
-(export-c "dup_rt_inside" dup-rt-inside () -> i32)
-(export-c "dup_gate_word" dup-gate-word ((c c-ptr)) -> u32)
-(export-c "dup_pack_vt" dup-pack-vt ((v c-ptr) (k i32)) -> void)
-(export-c "dup_pack_fn" dup-pack-fn ((k i32)) -> c-ptr)
-(export-c "dup_get_vt" dup-get-vt ((is-w9 i32)) -> c-ptr)
-(export-c "dup_fn" dup-fn ((k i32)) -> c-ptr)
-(export-c "dup_fifo_start_prod" dup-fifo-start-prod ((f c-ptr) (total u32)) -> c-ptr)
-(export-c "dup_fifo_join_prod" dup-fifo-join-prod ((h c-ptr) (a i32)) -> void)
-(export-c "dup_aa_teardown_req" dup-aa-teardown-req ((c c-ptr)) -> u32)
-(export-c "dup_aa_read_acct" dup-aa-read-acct ((a c-ptr) (o c-ptr)) -> void)
-(export-c "dup_acct_reader_start" dup-acct-reader-start ((a c-ptr) (nf i32)) -> c-ptr)
-(export-c "dup_acct_reader_stop" dup-acct-reader-stop ((h c-ptr)) -> void)
+(def-c-fixture dup-acct-reader-stop "dup_acct_reader_stop" ((h c-ptr)) void !ffi
+  (stop-owned-thread c-join c-free ab-st32-rel h 8 16))

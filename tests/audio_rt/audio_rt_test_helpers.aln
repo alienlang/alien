@@ -3,7 +3,7 @@
 ;;; pure suites' --caps none --strict-types, and keeps the exact behavior of the local copies it replaced.
 
 (module audio_rt_test_helpers
-  (export first-fail rep-f hex32 hex64 mini-model u32-at has any-has fabs take-n c-io-prelude)
+  (export first-fail rep-f hex32 hex64 mini-model u32-at has any-has fabs take-n)
 
   ;; Return 0 when all checks pass, else the 1-based index of the first false result (counting from i).
   (def first-fail ((xs (list bool)) (i i64)) -> i64
@@ -51,16 +51,4 @@
 
   ;; Take the first `n` elements of list `xs` (reversed onto acc, then restored).
   (def take-n ((xs (list f64)) (n i64) (acc (list f64))) -> (list f64)
-    (if (or (fx<= n 0) (null xs)) (reverse acc) (take-n (cdr xs) (fx- n 1) (cons (car xs) acc))))
-
-  ;; C driver I/O prelude: raw AArch64 Linux write/exit syscalls and `puts0` when `a64-p`, else stdio `puts0`.
-  (def c-io-prelude ((a64-p bool)) -> str
-    (if a64-p
-      (cat
-        "static void raw_w(const char *p,uint64_t n){register long x0 __asm__(\"x0\")=1;"
-        "register long x1 __asm__(\"x1\")=(long)p;register long x2 __asm__(\"x2\")=(long)n;"
-        "register long x8 __asm__(\"x8\")=64;__asm__ volatile(\"svc #0\":\"+r\"(x0):\"r\"(x1),\"r\"(x2),\"r\"(x8):\"memory\");}\n"
-        "static void raw_x(int c){register long x0 __asm__(\"x0\")=c;register long x8 __asm__(\"x8\")=93;"
-        "__asm__ volatile(\"svc #0\"::\"r\"(x0),\"r\"(x8));__builtin_unreachable();}\n"
-        "static void puts0(const char *s){uint64_t n=0;while(s[n])n++;raw_w(s,n);}\n")
-      "#include <stdio.h>\nstatic void puts0(const char *s){fputs(s,stdout);}\n")))
+    (if (or (fx<= n 0) (null xs)) (reverse acc) (take-n (cdr xs) (fx- n 1) (cons (car xs) acc)))))

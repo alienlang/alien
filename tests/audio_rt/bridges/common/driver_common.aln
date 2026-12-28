@@ -1,0 +1,280 @@
+;;; Fixture helpers for the hosted audio bridge tests.
+(module common.driver_common
+  (export def-c-fixture memory-api pthread-api atomic-context-api aa-duplex-counters-api
+          mock-kernel-forwarders kernel-callback kernel-vtable! define-linked-vtable slot!
+          start-thread thread-handle join-thread start-owned-thread stop-owned-thread
+          with-scratch free-all! write-fields! fields-match? call-cases assert-cases def-indexed-cases
+          park-miller lcg32 fill-f32! finite-f32-bits? check-status report-case-failure
+          ca-buffer! ca-buffer-list! signed-u32 bytes-are? copy-u64-fields! seeded-u64! seeded-u64-match?)
+
+  ;; Bind libc's fixture memory operations with identical C widths in each object.
+  (defmacro memory-api (alloc release &rest compare)
+    `(progn
+       (extern-c ,alloc "calloc" ((count u64) (size u64)) -> c-ptr)
+       (extern-c ,release "free" ((p c-ptr)) -> void)
+       ,@(if (null compare) nil
+           (list `(extern-c ,(car compare) "memcmp" ((a c-ptr) (b c-ptr) (size u64)) -> i32)))))
+
+  ;; Release a nonnull fixture resource after the body returns.
+  (defmacro with-scratch (binding release on-failure &rest body)
+    (let ((p (car binding)))
+      `(let (,binding)
+         (if (= ,p 0) ,on-failure
+           (let ((result# (progn ,@body)))
+             (,release ,p)
+             result#)))))
+
+  ;; Release independent allocations in fixture teardown order.
+  (defmacro free-all! (release &rest ptrs)
+    (cons 'progn (map-forms (lambda (p) (list release p)) ptrs)))
+
+  ;; Write each offset/value pair in order at the width chosen by the fixture.
+  (defmacro write-fields! (write p &rest fields)
+    (cons 'progn (map-forms (lambda (field) (list write p (car field) (cadr field))) fields)))
+
+  ;; Check offsets in order, preserving the reader's signedness and short-circuiting.
+  (defmacro fields-match? (same read p &rest fields)
+    (cons 'and (map-forms (lambda (field)
+                (list same (list read p (car field)) (cadr field))) fields)))
+
+  ;; Run literal argument rows in order and retain the result of the last call.
+  (defmacro call-cases (fn prefix &rest rows)
+    (cons 'progn (map-forms (lambda (row) (cons fn (append prefix row))) rows)))
+
+  ;; Compare each call's output with the expected value at the head of its row.
+  (defmacro assert-cases (fn &rest rows)
+    (cons 'and (map-forms (lambda (row) (list '= (cons fn (cdr row)) (car row))) rows)))
+
+  ;; Bind the counter-mutating leaves shared by the parity and race drivers.
+  (defmacro aa-duplex-counters-api ()
+    '(progn
+       (extern-c read-result "adsp_s_aa_duplex_read_result"
+         ((ctx c-ptr) (len i64) (acct c-ptr) (alen i64) (got i64) (asked i64)) -> i64)
+       (extern-c complete "adsp_s_aa_duplex_complete"
+         ((acct c-ptr) (alen i64) (stats c-ptr) (slen i64) (frames i64) (done i64) (pushed i64)) -> i64)))
+
+  ;; Bind the context slot and acquire/release operations from the atomic test object.
+  (defmacro atomic-context-api ()
+    '(progn
+       (extern-c ab-ctx-get "ab_ctx_get" () -> i64)
+       (extern-c ab-ctx-set "ab_ctx_set" ((p i64)) -> i64)
+       (extern-c ab-ld32-acq "ab_ld32_acq" ((p c-ptr)) -> i64)
+       (extern-c ab-st32-rel "ab_st32_rel" ((p c-ptr) (v i64)) -> i64)))
+
+  ;; Define an indexed pass that stops on the first failing case.
+  ;; When description is nil the predicate reports its own diagnostic.
+  (defmacro def-indexed-cases (name args i end description predicate)
+    `(def- ,name (,@args (,i i64)) -> bool (!ffi !io)
+       (or (= ,i ,end)
+           (if ,predicate
+             (,name ,@(map-forms car args) (+ ,i 1))
+             ,(if (null description) nil `(report-case-failure ,description ,i))))))
+
+  ;; Use the same pthread handle and result ABI in each of the hosted bridges.
+  (defmacro pthread-api (create join)
+    `(progn
+       (extern-c ,create "pthread_create" ((thread c-ptr) (attr c-ptr) (fn c-ptr) (arg c-ptr)) -> i32)
+       (extern-c ,join "pthread_join" ((thread u64) (result c-ptr)) -> i32)))
+
+  ;; Map a macro-time list of signature fragments.
+  (def- map-forms (f xs)
+    (if (null xs) nil (cons (funcall f (car xs)) (map-forms f (cdr xs)))))
+
+  ;; Translate a scalar C signature into the corresponding hosted callback signature.
+  (def- hosted-type (type)
+    (cond ((or (eq type 'c-ptr) (eq type 'u64)) 'int)
+          ((or (eq type 'i32) (eq type 'u32)) 'i64)
+          (t type)))
+
+  ;; Define a hosted fixture and its C export from one ABI signature.
+  (defmacro def-c-fixture (name link args result effects &rest body)
+    `(progn
+       (def ,name ,(map-forms (lambda (arg) (list (car arg) (hosted-type (cadr arg)))) args)
+         -> ,(if (eq result 'void) 'i64 (hosted-type result)) ,effects ,@body)
+       (export-c ,link ,name ,args -> ,result)))
+
+  ;; Forward through a hosted thunk so ffi-callback extends i32/u32 at the C boundary.
+  (def- forwarder (wrapper target link args result hosted-result)
+    `((extern-c ,target ,link ,args -> ,result)
+      (def- ,wrapper ,(map-forms (lambda (arg) (list (car arg) (hosted-type (cadr arg)))) args)
+        -> ,hosted-result !ffi (,target ,@(map-forms (lambda (arg) (car arg)) args)))))
+
+  ;; Each entry names a callback, its linked symbol, its C parameters and its C result.
+  ;; An optional hosted result type preserves an existing wide return.
+  (defmacro forwarders (&rest entries)
+    (cons 'progn
+      (apply append
+        (map-forms (lambda (entry)
+               (let* ((name (car entry))
+                      (target (sym (cat (str name) "-c")))
+                      (result (nth 3 entry))
+                      (hosted (if (fx= (len entry) 5) (nth 4 entry) (hosted-type result))))
+                 (forwarder name target (nth 1 entry) (nth 2 entry) result hosted)))
+             entries))))
+
+  ;; The native and duplex spy kernels share these linked constant and no-op leaves.
+  (defmacro mock-kernel-forwarders (&rest entries)
+    `(forwarders
+      (w-0 "atcb_u32_0" () i64)
+      (w-1 "atcb_u32_1" () i64)
+      (w-2 "atcb_u32_2" () i64)
+      (w-3 "atcb_u32_3" () i64)
+      (w-64 "atcb_u32_64" () i64)
+      (w-128 "atcb_u32_128" () i64)
+      (w-ok4 "atcb_ok4" ((a c-ptr) (b i64) (c c-ptr) (d i64)) i64)
+      (w-bs "atcb_bs" ((a c-ptr) (b i64) (c c-ptr) (d i64)) i64)
+      (w-ok1 "atcb_ok1" ((a c-ptr)) i64)
+      (w-ok3 "atcb_ok3" ((a c-ptr) (b i64) (v f64)) i64)
+      (w-rp "atcb_rp" ((a c-ptr) (b c-ptr) (n i64)) i64)
+      (w-pos0 "atcb_pos_zero" ((a c-ptr) (p c-ptr)) i64)
+       ,@entries))
+
+  ;; Start a pthread over the fixture record, saving its handle at a fixed offset.
+  (defmacro start-thread (create p offset worker)
+    `(,create (+ ,p ,offset) 0 (ffi-callback ,worker ((user c-ptr)) -> c-ptr) ,p))
+
+  ;; Read the pthread handle from a fixture without narrowing the unsigned value.
+  (def thread-handle ((p int) (offset i64)) -> int !ffi
+    (ffi-read-u64 p offset))
+
+  ;; Join the thread whose handle is in the fixture record.
+  (defmacro join-thread (join p offset)
+    `(,join (thread-handle ,p ,offset) 0))
+
+  ;; Transfer the fixture allocation to the caller only when pthread_create succeeds.
+  (defmacro start-owned-thread (binding create release offset worker &rest setup)
+    (let ((p (car binding)))
+      `(let (,binding)
+         (if (= ,p 0) 0
+           (progn ,@setup
+             (if (fx= (start-thread ,create ,p ,offset ,worker) 0) ,p (progn (,release ,p) 0)))))))
+
+  ;; Signal, join and release a fixture when it owns one live thread.
+  (defmacro stop-owned-thread (join release signal p flag offset)
+    `(if (= ,p 0) 0
+       (progn (,signal (+ ,p ,flag) 1) (join-thread ,join ,p ,offset) (,release ,p) 0)))
+
+  ;; The C field order, names and signatures of adsp_kernel_vtable.
+  (def- kernel-slots ()
+    '((abi_version () u32)
+      (layout_hash () u64)
+      (slab_bytes () u32)
+      (slab_align () u32)
+      (max_frames () u32)
+      (channels_in () u32)
+      (channels_out () u32)
+      (latency_frames () u32)
+      (ring_capacity () u32)
+      (init ((slab c-ptr) (rate u32)) i32)
+      (param_set ((slab c-ptr) (id u32) (value f64)) i32)
+      (table_set ((slab c-ptr) (id u32) (data c-ptr) (count u32)) i32)
+      (bank_set ((slab c-ptr) (id u32) (data c-ptr) (count u32)) i32)
+      (prefault ((slab c-ptr)) i32)
+      (position ((slab c-ptr) (out c-ptr)) i32)
+      (ring_push_n ((slab c-ptr) (events c-ptr) (count u32)) i32)
+      (process ((slab c-ptr) (in c-ptr) (out c-ptr) (frames u32)) i32)
+      (process_interleaved ((slab c-ptr) (in c-ptr) (out c-ptr) (frames u32)) i32)))
+
+  ;; Store one pointer in the 64-bit vtable.
+  (def slot! ((v int) (i i64) (fn int)) -> i64 !ffi
+    (ffi-write-ptr v (fx* i 8) fn)
+    0)
+
+  ;; Build a callback using the C ABI of the slot it will occupy.
+  (defmacro kernel-callback (slot name)
+    (let ((spec (nth slot (kernel-slots))))
+      `(ffi-callback ,name ,(cadr spec) -> ,(nth 2 spec))))
+
+  ;; Emit one exact-signature callback for every fixture slot, in field order.
+  (def- vtable-stores (base slots callbacks i)
+    (cond ((and (null slots) (null callbacks)) nil)
+          ((or (null slots) (null callbacks)) (error "kernel-vtable!: expected eighteen callbacks"))
+          (t (let ((spec (car slots)))
+               (cons `(slot! ,base ,i (ffi-callback ,(car callbacks) ,(cadr spec) -> ,(nth 2 spec)))
+                     (vtable-stores base (cdr slots) (cdr callbacks) (+ i 1)))))))
+
+  ;; Populate a kernel vtable with a driver's own callbacks.
+  (defmacro kernel-vtable! (base metadata methods)
+    `(let ((v# ,base)) ,@(vtable-stores `v# (kernel-slots) (append metadata methods) 0) 0))
+
+  ;; Generate the linked C bindings, forwarding callbacks and builder for a real kernel.
+  (defmacro define-linked-vtable (builder prefix link-prefix)
+    (let* ((slots (kernel-slots))
+           (raw (map-forms (lambda (spec) (sym (cat prefix (str (car spec))))) slots))
+           (callbacks (map-forms (lambda (name) (sym (cat (str name) "-callback"))) raw))
+           (bindings (map-forms (lambda (spec)
+                            (let ((field (str (car spec))))
+                              (forwarder (sym (cat prefix field "-callback"))
+                                         (sym (cat prefix field))
+                                         (cat link-prefix "_" field)
+                                         (cadr spec) (nth 2 spec) (hosted-type (nth 2 spec)))))
+                          slots)))
+      `(progn
+         ,@(apply append bindings)
+         (def- ,builder ((v# int)) -> i64 !ffi
+           ,@(vtable-stores `v# slots callbacks 0)
+           0))))
+
+  ;; Advance the 31-bit Park-Miller sequence without fixed-width overflow.
+  (def park-miller ((seed i64)) -> i64 (mod (* seed 48271) 2147483647))
+
+  ;; Advance the modulo-2^32 linear congruential sequence.
+  (def lcg32 ((seed i64)) -> i64
+    (fxand (fx+ (fx* seed 1664525) 1013904223) 4294967295))
+
+  ;; Fill one f32 lane, stepping by its byte stride.
+  (def fill-f32! ((p int) (i i64) (n i64) (stride i64) (v f64)) -> i64 !ffi
+    (if (fx>= i n) 0
+      (progn (ffi-write-f32 p (fx* i stride) v) (fill-f32! p (fx+ i 1) n stride v))))
+
+  ;; Compare every byte in a half-open sentinel range.
+  (def bytes-are? ((p int) (i i64) (end i64) (value i64)) -> bool !ffi
+    (or (= i end) (and (= (ffi-read-u8 p i) value) (bytes-are? p (fx+ i 1) end value))))
+
+  ;; Copy selected u64 counters into a packed output, in the given order.
+  (def copy-u64-fields! ((src int) (dst int) (offsets (list i64))) -> i64 !ffi
+    (if (null offsets) 0
+      (progn (ffi-write-u64 dst 0 (ffi-read-u64 src (car offsets)))
+             (copy-u64-fields! src (+ dst 8) (cdr offsets)))))
+
+  ;; Seed telemetry counters with distinct values.
+  (def seeded-u64! ((p int) (i i64) (n i64) (base i64) (stride i64)) -> i64 !ffi
+    (if (= i n) 0
+      (progn (ffi-write-u64 p (fx* i 8) (fx+ base (fx* i stride)))
+             (seeded-u64! p (fx+ i 1) n base stride))))
+
+  ;; Check every counter against its starting value plus the expected increment.
+  (def seeded-u64-match? ((p int) (i i64) (n i64) (base i64) (stride i64) (inc (list i64))) -> bool !ffi
+    (or (= i n)
+        (and (= (ffi-read-u64 p (fx* i 8)) (fx+ base (fx+ (fx* i stride) (if (null inc) 0 (car inc)))))
+             (seeded-u64-match? p (fx+ i 1) n base stride (if (null inc) nil (cdr inc))))))
+
+  ;; Test the f32 exponent bits without interpreting the payload.
+  (def finite-f32-bits? ((bits i64)) -> bool
+    (not (fx= (fxand bits 2139095040) 2139095040)))
+
+  ;; Return the original failure count and send its diagnostic to stderr.
+  (def check-status ((ok bool) (prefix str) (label str)) -> i64 !io
+    (if ok 0 (progn (print-err (cat "[FAIL] " prefix label)) 1)))
+
+  ;; Report a failing indexed case on stdout and return false.
+  (def report-case-failure ((description str) (i i64)) -> bool !io
+    (print (cat "[FAIL] " description (str i)))
+    nil)
+
+  ;; Initialize one single-channel AudioBuffer descriptor.
+  (def ca-buffer! ((buffer int) (data int) (bytes i64)) -> i64 !ffi
+    (ffi-write-i32 buffer 0 1)
+    (ffi-write-i32 buffer 4 bytes)
+    (ffi-write-ptr buffer 8 data)
+    0)
+
+  ;; Store the descriptor count and first descriptor address.
+  (def ca-buffer-list! ((lst int) (buffers int) (count i64)) -> i64 !ffi
+    (ffi-write-i32 lst 0 count)
+    (ffi-write-ptr lst 8 buffers)
+    0)
+
+  ;; Interpret a zero-extended atomic word as a signed status.
+  (def signed-u32 ((v i64)) -> i64
+    (if (fx>= v 2147483648) (fx- v 4294967296) v)))

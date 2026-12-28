@@ -3,9 +3,12 @@
 ;;; Compiled with `build/alien --out-obj --strict-types --verify-ir -O2 --caps ffi,io` and linked
 ;;; with the Pure-Alien vtable and pthread bridge in tests/audio_rt/bridges/native_shim_bridge.aln.
 
-(extern-c c-calloc "calloc" ((nmemb u64) (sz u64)) -> c-ptr)
+(import common.driver_common :only
+  (memory-api check-status fill-f32! finite-f32-bits? with-scratch free-all! write-fields!
+   copy-u64-fields! ca-buffer! ca-buffer-list! fields-match?))
+
+(memory-api c-calloc c-free)
 (extern-c c-posix-memalign "posix_memalign" ((out c-ptr) (align u64) (sz u64)) -> i32)
-(extern-c c-free "free" ((p c-ptr)) -> void)
 (extern-c c-memcpy "memcpy" ((dst c-ptr) (src c-ptr) (n u64)) -> c-ptr)
 (extern-c c-nanosleep "nanosleep" ((req c-ptr) (rem c-ptr)) -> i32)
 (extern-c c-gm-proc "adsp_w1_gain_mix_process" ((s c-ptr) (ins c-ptr) (outs c-ptr) (nf u32)) -> i32)
@@ -153,10 +156,8 @@
   (if (or (= e 0) (= o7 0))
     0
     (progn
-      (ffi-write-u64 o7 0 (if (= (ffi-read-ptr e 168) 0) 0 1))
-      (ffi-write-u64 o7 8 (ffi-read-i32 e 232))
-      (ffi-write-u64 o7 16 (if (= (ffi-read-ptr e 184) 0) 0 1))
-      (ffi-write-u64 o7 24 (ffi-read-i32 e 16))
+      (write-fields! ffi-write-u64 o7 (0 (if (= (ffi-read-ptr e 168) 0) 0 1)) (8 (ffi-read-i32 e 232))
+        (16 (if (= (ffi-read-ptr e 184) 0) 0 1)) (24 (ffi-read-i32 e 16)))
       (b-cam-atomic e (+ o7 32))
       (ffi-write-u64 o7 48 (ffi-read-u64 e 152))
       0)))
@@ -184,28 +185,19 @@
   (if (or (= e 0) (= o9 0))
     0
     (let ((act (ffi-read-ptr e 272)))
-      (ffi-write-i64 o9 0 (ffi-read-i32 e 40))
-      (ffi-write-i64 o9 8 (ffi-read-i32 e 44))
-      (ffi-write-i64 o9 16 (ffi-read-i32 e 48))
-      (ffi-write-i64 o9 24 (ffi-read-i32 e 52))
-      (ffi-write-i64 o9 32 (ffi-read-i32 e 344))
-      (ffi-write-i64 o9 40 (if (= (ffi-read-ptr e 288) 0) 0 1))
-      (ffi-write-i64 o9 48 (ffi-read-i64 e 56))
-      (ffi-write-i64 o9 56 (if (= act 0) 0 (ffi-read-u32 act 196)))
-      (ffi-write-i64 o9 64 (b-prod-try (+ e 128)))
+      (write-fields! ffi-write-i64 o9 (0 (ffi-read-i32 e 40)) (8 (ffi-read-i32 e 44))
+        (16 (ffi-read-i32 e 48)) (24 (ffi-read-i32 e 52)) (32 (ffi-read-i32 e 344))
+        (40 (if (= (ffi-read-ptr e 288) 0) 0 1)) (48 (ffi-read-i64 e 56))
+        (56 (if (= act 0) 0 (ffi-read-u32 act 196))) (64 (b-prod-try (+ e 128))))
       0)))
 
 ;; Sleep `ms` milliseconds using POSIX nanosleep directly from Pure Alien.
 (def- b-sleep-ms ((ms i64)) -> i64 !ffi
-  (let ((ts (c-calloc 2 8)))
-    (if (= ts 0)
-      0
-      (progn
-        (ffi-write-i64 ts 0 (fx/ ms 1000))
-        (ffi-write-i64 ts 8 (fx* (fxmod ms 1000) 1000000))
-        (c-nanosleep ts (ffi-null-ptr))
-        (c-free ts)
-        0))))
+  (with-scratch (ts (c-calloc 2 8)) c-free 0
+    (ffi-write-i64 ts 0 (fx/ ms 1000))
+    (ffi-write-i64 ts 8 (fx* (fxmod ms 1000) 1000000))
+    (c-nanosleep ts (ffi-null-ptr))
+    0))
 
 ;; Pure-Alien ABI-locked struct sizes (pinned by _Static_assert in the runner header boundary).
 (def- b-sizeof ((w i64)) -> i64
@@ -217,20 +209,15 @@
   (if (fx>= off 384)
     0
     (let ((b (fx* off 4)))
-      (ffi-write-ptr ptrs 0 (+ i0 b)) (ffi-write-ptr ptrs 8 (+ i1 b))
-      (ffi-write-ptr ptrs 16 (+ i2 b)) (ffi-write-ptr ptrs 24 (+ i3 b))
-      (ffi-write-ptr ptrs 32 (+ r0 b)) (ffi-write-ptr ptrs 40 (+ r1 b))
+      (write-fields! ffi-write-ptr ptrs (0 (+ i0 b)) (8 (+ i1 b)) (16 (+ i2 b)) (24 (+ i3 b))
+        (32 (+ r0 b)) (40 (+ r1 b)))
       (let ((rc (c-gm-proc s ptrs (+ ptrs 32) 128)))
         (if (fx= rc 0) (b-ref-3x128-loop s i0 i1 i2 i3 r0 r1 ptrs (fx+ off 128)) rc)))))
 
 ;; Allocate pointer scratch and run 3x128 reference gain_mix pass.
 (def- b-ref-3x128 ((s int) (i0 int) (i1 int) (i2 int) (i3 int) (r0 int) (r1 int)) -> i64 !ffi
-  (let ((ptrs (c-calloc 6 8)))
-    (if (= ptrs 0) -1 (let ((rc (b-ref-3x128-loop s i0 i1 i2 i3 r0 r1 ptrs 0))) (c-free ptrs) rc))))
-
-;; CoreAudio gate helper (`gate` sits at offset 0 of `adsp_ca_ctx`).
-(def- b-ca-gate ((c int) (op i64)) -> i64 !ffi
-  (if (= c 0) -1 (b-gate-op c op)))
+  (with-scratch (ptrs (c-calloc 6 8)) c-free -1
+    (b-ref-3x128-loop s i0 i1 i2 i3 r0 r1 ptrs 0)))
 
 ;; AAudio gate helper (`gate` at offset 0, `teardown_req` at offset 12 of `adsp_aa_ctx`).
 (def- b-aa-gate ((c int) (op i64)) -> i64 !ffi
@@ -253,52 +240,35 @@
 
 ;; Read 4 u64 `adsp_shim_stats` counters (unready@8, ts_disc@56, chunk_err@48, restarts@80) into o4[0..3].
 (def- b-read-stats ((s int) (o4 int)) -> i64 !ffi
-  (ffi-write-u64 o4 0 (ffi-read-u64 s 8))
-  (ffi-write-u64 o4 8 (ffi-read-u64 s 56))
-  (ffi-write-u64 o4 16 (ffi-read-u64 s 48))
-  (ffi-write-u64 o4 24 (ffi-read-u64 s 80))
-  0)
+  (copy-u64-fields! s o4 (list 8 56 48 80)))
 
 ;; Invoke `adsp_ca_render_callback` packing buffers, buffer lists, and optional timestamp in Pure Alien.
 (def- b-ca-cb ((c int) (fl int) (hts i64) (ts f64) (tfl i64) (nf i64) (ic i64)
                (i0 int) (i1 int) (i2 int) (i3 int) (oc i64) (o0 int) (o1 int) (ob i64)) -> i64 !ffi
-  (let ((b (c-calloc 1 160)))
-    (if (= b 0)
-      -1
-      (let ((ib (fx* nf 4)))
-        ;; [0..64): ib[4], [64..80): ibl, [80..112): ob[2], [112..128): obl, [128..144): ts
-        (ffi-write-i32 b 0 1) (ffi-write-i32 b 4 ib) (ffi-write-ptr b 8 i0)
-        (ffi-write-i32 b 16 1) (ffi-write-i32 b 20 ib) (ffi-write-ptr b 24 i1)
-        (ffi-write-i32 b 32 1) (ffi-write-i32 b 36 ib) (ffi-write-ptr b 40 i2)
-        (ffi-write-i32 b 48 1) (ffi-write-i32 b 52 ib) (ffi-write-ptr b 56 i3)
-        (ffi-write-i32 b 64 ic) (ffi-write-ptr b 72 b)
-        (ffi-write-i32 b 80 1) (ffi-write-i32 b 84 ob) (ffi-write-ptr b 88 o0)
-        (ffi-write-i32 b 96 1) (ffi-write-i32 b 100 ob) (ffi-write-ptr b 104 o1)
-        (ffi-write-i32 b 112 oc) (ffi-write-ptr b 120 (+ b 80))
-        (ffi-write-f64 b 128 ts) (ffi-write-i32 b 136 tfl)
-        (let ((rc (c-ca-render c fl (if (not (fx= hts 0)) (+ b 128) (ffi-null-ptr)) nf
-                               (if (fx> ic 0) (+ b 64) (ffi-null-ptr)) (+ b 112))))
-          (c-free b)
-          rc)))))
+  (with-scratch (b (c-calloc 1 160)) c-free -1
+    (let ((ib (fx* nf 4)))
+      ;; [0..64): ib[4], [64..80): ibl, [80..112): ob[2], [112..128): obl, [128..144): ts
+      (ca-buffer! b i0 ib) (ca-buffer! (+ b 16) i1 ib)
+      (ca-buffer! (+ b 32) i2 ib) (ca-buffer! (+ b 48) i3 ib)
+      (ca-buffer-list! (+ b 64) b ic)
+      (ca-buffer! (+ b 80) o0 ob) (ca-buffer! (+ b 96) o1 ob)
+      (ca-buffer-list! (+ b 112) (+ b 80) oc)
+      (ffi-write-f64 b 128 ts) (ffi-write-i32 b 136 tfl)
+      (c-ca-render c fl (if (not (fx= hts 0)) (+ b 128) (ffi-null-ptr)) nf
+                   (if (fx> ic 0) (+ b 64) (ffi-null-ptr)) (+ b 112)))))
 
 ;; Invoke `adsp_ca_duplex_render_callback` directly from Pure Alien.
 (def- b-dup-ca-cb ((c int) (ts f64) (out int)) -> i64 !ffi
-  (let ((b (c-calloc 1 64)))
-    (if (= b 0)
-      -1
-      (progn
-        (ffi-write-i32 b 0 1) (ffi-write-i32 b 4 256) (ffi-write-ptr b 8 out)
-        (ffi-write-i32 b 16 1) (ffi-write-ptr b 24 b)
-        (ffi-write-f64 b 32 ts) (ffi-write-i32 b 40 1)
-        (let ((rc (c-ca-dup-render c (+ b 48) (+ b 32) 64 (+ b 16))))
-          (c-free b)
-          rc)))))
+  (with-scratch (b (c-calloc 1 64)) c-free -1
+    (ca-buffer! b out 256)
+    (ca-buffer-list! (+ b 16) b 1)
+    (ffi-write-f64 b 32 ts) (ffi-write-i32 b 40 1)
+    (c-ca-dup-render c (+ b 48) (+ b 32) 64 (+ b 16))))
 
 ;; Read CoreAudio duplex ts_baseline_valid@292, last_frame0_valid@296 (u32) and dstats ts_disc@24 into o3[0..2].
 (def- b-dup-ca-info ((c int) (ds int) (o3 int)) -> i64 !ffi
-  (ffi-write-u64 o3 0 (ffi-read-u32 c 292))
-  (ffi-write-u64 o3 8 (ffi-read-u32 c 296))
-  (ffi-write-u64 o3 16 (ffi-read-u64 ds 24))
+  (write-fields! ffi-write-u64 o3 (0 (ffi-read-u32 c 292)) (8 (ffi-read-u32 c 296))
+    (16 (ffi-read-u64 ds 24)))
   0)
 
 ;; `adsp_aa_duplex_account.discarded_resync_frames` (u64 @56).
@@ -356,32 +326,19 @@
 
 ;; Invoke `adsp_swap_rack_process` packing ins[4]/outs[2] in Pure Alien.
 (def- b-sr-proc ((r int) (i0 int) (i1 int) (o0 int) (o1 int) (nf i64) (ni i64)) -> i64 !ffi
-  (let ((p (c-calloc 6 8)))
-    (if (= p 0)
-      -1
-      (progn
-        (ffi-write-ptr p 0 i0) (ffi-write-ptr p 8 i1) (ffi-write-ptr p 16 i0) (ffi-write-ptr p 24 i1)
-        (ffi-write-ptr p 32 o0) (ffi-write-ptr p 40 o1)
-        (let ((rc (c-sr-process r (if (not (fx= ni 0)) (ffi-null-ptr) p) (+ p 32) nf)))
-          (c-free p)
-          rc)))))
+  (with-scratch (p (c-calloc 6 8)) c-free -1
+    (write-fields! ffi-write-ptr p (0 i0) (8 i1) (16 i0) (24 i1) (32 o0) (40 o1))
+    (c-sr-process r (if (not (fx= ni 0)) (ffi-null-ptr) p) (+ p 32) nf)))
 
 ;; Push one param event to `adsp_swap_rack_push_events` directly from Pure Alien.
 (def- b-sr-push1 ((r int) (v f64)) -> i64 !ffi
-  (let ((ev (c-calloc 1 24)))
-    (if (= ev 0)
-      -1
-      (progn
-        (ffi-write-i32 ev 0 1) (ffi-write-f64 ev 16 v)
-        (let ((rc (c-sr-push-evs r ev 1))) (c-free ev) rc)))))
+  (with-scratch (ev (c-calloc 1 24)) c-free -1
+    (ffi-write-i32 ev 0 1) (ffi-write-f64 ev 16 v)
+    (c-sr-push-evs r ev 1)))
 
 ;; Read 4 u64 swap-rack telemetry counters (completed@456, xfade_samples@472, swap_err@464, proc_err@488).
 (def- b-sr-stats ((r int) (o4 int)) -> i64 !ffi
-  (ffi-write-u64 o4 0 (ffi-read-u64 r 456))
-  (ffi-write-u64 o4 8 (ffi-read-u64 r 472))
-  (ffi-write-u64 o4 16 (ffi-read-u64 r 464))
-  (ffi-write-u64 o4 24 (ffi-read-u64 r 488))
-  0)
+  (copy-u64-fields! r o4 (list 456 472 464 488)))
 
 ;; Allocate 128-byte-aligned zeroed memory for structs carrying _Alignas(128).
 (def- zalloc128 ((sz int)) -> int !ffi
@@ -400,16 +357,10 @@
 (def- k-err-rate () -> i64 -6)
 
 (def- chk ((ok bool) (msg str)) -> i64 !io
-  (if ok 0 (progn (print-err (cat "[FAIL] native_shim_driver: " msg)) 1)))
+  (check-status ok "native_shim_driver: " msg))
 
 (def- f64-near ((a f64) (b f64) (eps f64)) -> bool
   (let ((d (f64- a b))) (and (f64> d (f64- 0.0 eps)) (f64< d eps))))
-
-(def- f32-finite-bits-p ((u i64)) -> bool
-  (not (fx= (fxand u 2139095040) 2139095040)))
-
-(def- fill-f32 ((p int) (i i64) (n i64) (v f64)) -> i64 !ffi
-  (if (fx>= i n) 0 (progn (ffi-write-f32 p (fx* i 4) v) (fill-f32 p (fx+ i 1) n v))))
 
 (def- fill-sig-384 ((i0 int) (i1 int) (i2 int) (i3 int) (f i64)) -> i64 !ffi
   (if (fx>= f 384)
@@ -431,21 +382,13 @@
       (ffi-write-f32 dst (fx+ o 12) (ffi-read-f32 i3 (fx* f 4)))
       (interleave-4 i0 i1 i2 i3 dst (fx+ f 1)))))
 
-(def- eq-f32-bits-2 ((a0 int) (a1 int) (r0 int) (r1 int) (f i64) (n i64)) -> bool !ffi
-  (cond
-    ((fx>= f n) t)
-    ((and (fx= (ffi-read-u32 a0 (fx* f 4)) (ffi-read-u32 r0 (fx* f 4)))
-          (fx= (ffi-read-u32 a1 (fx* f 4)) (ffi-read-u32 r1 (fx* f 4))))
-     (eq-f32-bits-2 a0 a1 r0 r1 (fx+ f 1) n))
-    (t nil)))
-
-(def- eq-ilv-bits-2 ((ilv int) (r0 int) (r1 int) (f i64) (n i64)) -> bool !ffi
-  (cond
-    ((fx>= f n) t)
-    ((and (fx= (ffi-read-u32 ilv (fx* f 8)) (ffi-read-u32 r0 (fx* f 4)))
-          (fx= (ffi-read-u32 ilv (fx+ (fx* f 8) 4)) (ffi-read-u32 r1 (fx* f 4))))
-     (eq-ilv-bits-2 ilv r0 r1 (fx+ f 1) n))
-    (t nil)))
+;; Compare both channels bit-for-bit for planar or interleaved samples.
+(def- same-stereo-bits? ((a0 int) (a1 int) (stride i64) (r0 int) (r1 int) (f i64) (n i64)) -> bool !ffi
+  (or (fx>= f n)
+      (let ((actual (fx* f stride)) (expected (fx* f 4)))
+        (and (fx= (ffi-read-u32 a0 actual) (ffi-read-u32 r0 expected))
+             (fx= (ffi-read-u32 a1 actual) (ffi-read-u32 r1 expected))
+             (same-stereo-bits? a0 a1 stride r0 r1 (fx+ f 1) n)))))
 
 ;; Test 1: Startup validation, ready-unset canaries, CLOSED gate, misaligned mData, 3-chunk bit-exact parity.
 (def- test-1-startup-and-parity () -> i64 (!io !ffi)
@@ -461,18 +404,18 @@
          (slab2 (b-slab-alloc 0 48000 ml2-p)) (ml2 (ffi-read-i32 ml2-p 0))
          (_ (c-stats-init st))
          (cctx (c-ca-create (b-vt 0) slab 48000 512 2 0 st))
-         (_ (fill-f32 ch0 0 384 7.5)) (_ (fill-f32 ch1 0 384 -3.25))
+         (_ (fill-f32! ch0 0 384 4 7.5)) (_ (fill-f32! ch1 0 384 4 -3.25))
          (_ (ffi-write-i32 fl-p 0 16))
          (rc-unr (if (= cctx 0) -99 (b-ca-cb cctx fl-p 0 0.0 0 16 0 nilp nilp nilp nilp 2 ch0 ch1 1536)))
          (_ (b-read-stats st s4))
          (e1 (chk (and (not (= slab 0)) (not (= cctx 0)) (fx= rc-unr -10863) (= (ffi-read-f32 ch0 0) 7.5)
                        (= (ffi-read-f32 ch1 60) -3.25) (= (ffi-read-u64 s4 0) 1)) "CA ready-unset untouched"))
          (actx (c-aa-create (b-vt 0) slab 48000 512 2 0 st))
-         (_ (fill-f32 inter 0 768 9.25))
+         (_ (fill-f32! inter 0 768 4 9.25))
          (aa-unr (if (= actx 0) -99 (c-aa-cb actx inter 16)))
          (e2 (chk (and (not (= actx 0)) (fx= aa-unr 1) (fx= (c-aa-td-req actx) 1)
                        (= (ffi-read-f32 inter 0) 9.25) (= (ffi-read-f32 inter 124) 9.25)) "AA ready-unset untouched"))
-         (_ (b-ca-gate cctx 0)) (_ (ffi-write-i32 fl-p 0 0))
+         (_ (b-gate-op cctx 0)) (_ (ffi-write-i32 fl-p 0 0))
          (rc-cl (b-ca-cb cctx fl-p 0 0.0 0 16 0 nilp nilp nilp nilp 2 ch0 ch1 1536))
          (_ (ffi-write-i32 pos-p 0 99))
          (rc-pos (b-slab-pos 0 slab pos-p))
@@ -482,29 +425,27 @@
          (_ (ffi-memset raw-u 90 128))
          (rc-mis (b-ca-cb cctx fl-p 0 0.0 0 16 0 nilp nilp nilp nilp 2 (ffi-ptr-add raw-u 1) ch1 64))
          (e4 (chk (and (fx= rc-mis -50) (fx= (ffi-read-u8 raw-u 1) 90)) "CA misaligned mData rejected"))
-         (op1 (b-ca-gate cctx 1)) (op2 (b-ca-gate cctx 1))
+         (op1 (b-gate-op cctx 1)) (op2 (b-gate-op cctx 1))
          (_ (fill-sig-384 in0 in1 in2 in3 0))
          (rf-ok (b-ref-3x128 slab2 in0 in1 in2 in3 ref0 ref1))
          (_ (ffi-write-i32 fl-p 0 16))
          (rc-3 (b-ca-cb cctx fl-p 1 100.0 1 384 4 in0 in1 in2 in3 2 ch0 ch1 1536))
          (e5 (chk (and (fx= op1 1) (fx= op2 0) (fx= rf-ok 0) (fx= rc-3 0)
                        (fx= (fxand (ffi-read-u32 fl-p 0) 16) 0) (fx= (b-ca-u32 cctx 0) 1)
-                       (eq-f32-bits-2 ch0 ch1 ref0 ref1 0 384)
+                       (same-stereo-bits? ch0 ch1 4 ref0 ref1 0 384)
                        (not (= (ffi-read-f32 ref0 0) 0.0)) (not (= (ffi-read-f32 ref0 1532) 0.0))) "CA 3-chunk bit-exact parity"))
          (_ (interleave-4 in0 in1 in2 in3 ilv-in 0))
          (si-rc (b-slab-init 0 slab 48000))
          (_ (b-aa-gate actx 0)) (_ (b-aa-gate actx 1))
          (aa-3 (c-aa-cb-ex actx ilv-in inter 384))
-         (e6 (chk (and (fx= si-rc 0) (fx= aa-3 0) (eq-ilv-bits-2 inter ref0 ref1 0 384)) "AA 3-chunk bit-exact parity"))
+         (e6 (chk (and (fx= si-rc 0) (fx= aa-3 0) (same-stereo-bits? inter (+ inter 4) 8 ref0 ref1 0 384)) "AA 3-chunk bit-exact parity"))
          (_ (b-aa-gate actx 2))
          (aa-z0 (c-aa-cb actx inter 0)) (aa-z1 (c-aa-cb actx inter 16))
          (e7 (chk (and (fx= aa-z0 0) (fx= aa-z1 0) (fx= (b-aa-u32 actx 0) 1)) "AA 0-frame preserved GAP"))
          (_ (c-ca-destroy cctx)) (_ (c-aa-destroy actx))
          (_ (b-slab-free 0 slab ml)) (_ (b-slab-free 0 slab2 ml2))
          (fails (fx+ (fx+ (fx+ e0 e1) (fx+ e2 e3)) (fx+ (fx+ e4 e5) (fx+ e6 e7)))))
-    (c-free ilv-in) (c-free ref1) (c-free ref0) (c-free in3) (c-free in2) (c-free in1) (c-free in0)
-    (c-free raw-u) (c-free inter) (c-free ch1) (c-free ch0) (c-free s4) (c-free st)
-    (c-free pos-p) (c-free fl-p) (c-free ml2-p) (c-free ml-p)
+    (free-all! c-free ilv-in ref1 ref0 in3 in2 in1 in0 raw-u inter ch1 ch0 s4 st pos-p fl-p ml2-p ml-p)
     fails))
 
 ;; Test 2: Capture-validity bus (H3) + CoreAudio send-channel extra_out_buf (M1) + AAudio planar bridge (M9).
@@ -516,13 +457,13 @@
          (slab (b-slab-alloc 2 48000 ml-p)) (ml (ffi-read-i32 ml-p 0))
          (_ (c-stats-init st))
          (cctx (c-ca-create (b-vt 2) slab 48000 256 1 1 st))
-         (_ (b-ca-gate cctx 0)) (_ (b-ca-gate cctx 1))
+         (_ (b-gate-op cctx 0)) (_ (b-gate-op cctx 1))
          (_ (b-set-ctrl 2 0))
          (r0 (b-ca-cb cctx fl-p 0 0.0 0 64 0 nilp nilp nilp nilp 1 out0 nilp 256))
          (e0 (chk (and (not (= cctx 0)) (fx= (b-ca-u32 cctx 1) 1) (fx= r0 0)
                        (fx= (b-get-ctrl 2) 64) (= (b-spy-at 0) 0.0) (= (b-spy-at 63) 0.0)
                        (= (b-ca-extra-at cctx 0) 77.0) (= (b-ca-extra-at cctx 63) 77.0)) "CA absent capture + extra_out"))
-         (_ (fill-f32 ci0 0 64 1.0)) (_ (b-set-ctrl 2 0))
+         (_ (fill-f32! ci0 0 64 4 1.0)) (_ (b-set-ctrl 2 0))
          (r1 (b-ca-cb cctx fl-p 0 0.0 0 64 3 ci0 ci1 ci2 nilp 1 out0 nilp 256))
          (e1 (chk (and (fx= r1 0) (= (b-spy-at 0) 0.0) (= (b-spy-at 1) 1.0) (= (b-spy-at 63) 1.0)
                        (= (ffi-read-f32 out0 0) 1.0) (= (ffi-read-f32 out0 4) 11.0)) "CA valid capture after absent"))
@@ -534,17 +475,14 @@
          (_ (b-set-ctrl 2 0))
          (r3 (c-aa-cb-ex actx nilp out0 64))
          (e3 (chk (and (fx= r3 0) (fx= (b-get-ctrl 2) 64) (= (b-spy-at 0) 0.0) (= (b-spy-at 63) 0.0)) "AA absent all 0.0"))
-         (_ (fill-aa-in-2 aa-in 0)) (_ (b-set-ctrl 2 0))
+         (_ (fill-f32! aa-in 0 64 12 2.0)) (_ (b-set-ctrl 2 0))
          (r4 (c-aa-cb-ex actx aa-in out0 64))
          (e4 (chk (and (fx= r4 0) (= (b-spy-at 0) 0.0) (= (b-spy-at 1) 1.0)
                        (= (ffi-read-f32 out0 0) 2.0) (= (ffi-read-f32 out0 4) 12.0)) "AA planar validity bridge"))
          (_ (c-ca-destroy cctx)) (_ (c-aa-destroy actx)) (_ (b-slab-free 2 slab ml))
          (fails (fx+ (fx+ e0 e1) (fx+ e2 (fx+ e3 e4)))))
-    (c-free aa-in) (c-free ci2) (c-free ci1) (c-free ci0) (c-free out0) (c-free st) (c-free fl-p) (c-free ml-p)
+    (free-all! c-free aa-in ci2 ci1 ci0 out0 st fl-p ml-p)
     fails))
-
-(def- fill-aa-in-2 ((p int) (i i64)) -> i64 !ffi
-  (if (fx>= i 64) 0 (progn (ffi-write-f32 p (fx* i 12) 2.0) (fill-aa-in-2 p (fx+ i 1)))))
 
 ;; Test 3: Oversized slices, bad buffers, 3-chunk mid-failure, zero-frame timestamp jump & NaN TS.
 (def- test-3-chunking-and-ts () -> i64 (!io !ffi)
@@ -554,11 +492,11 @@
          (slab (b-slab-alloc 3 48000 ml-p)) (ml (ffi-read-i32 ml-p 0))
          (_ (c-stats-init st))
          (cctx (c-ca-create (b-vt 3) slab 48000 512 2 0 st))
-         (_ (b-ca-gate cctx 0))
-         (_ (fill-f32 ch0 0 512 4.25)) (_ (fill-f32 ch1 0 512 -2.5))
+         (_ (b-gate-op cctx 0))
+         (_ (fill-f32! ch0 0 512 4 4.25)) (_ (fill-f32! ch1 0 512 4 -2.5))
          (r0 (b-ca-cb cctx fl-p 0 0.0 0 513 0 nilp nilp nilp nilp 2 ch0 ch1 2048))
          (e0 (chk (and (fx= r0 -10874) (= (ffi-read-f32 ch0 0) 4.25) (= (ffi-read-f32 ch1 0) -2.5)) "CA oversized CLOSED"))
-         (_ (b-ca-gate cctx 1)) (_ (b-set-ctrl 0 -1))
+         (_ (b-gate-op cctx 1)) (_ (b-set-ctrl 0 -1))
          (r1 (b-ca-cb cctx fl-p 1 0.0 1 128 0 nilp nilp nilp nilp 2 ch0 ch1 2048)) (g1 (b-ca-u32 cctx 0))
          (r2 (b-ca-cb cctx fl-p 1 128.0 1 128 0 nilp nilp nilp nilp 2 ch0 ch1 2048)) (g2 (b-ca-u32 cctx 0))
          (_ (b-read-stats st s4)) (disc0 (ffi-read-u64 s4 8))
@@ -575,7 +513,7 @@
          (r6 (b-ca-cb cctx fl-p 1 1112.0 1 128 0 nilp nilp nilp nilp 2 ch0 ch1 2048))
          (e2 (chk (and (fx= r5 -50) (= z5a 0.0) (= z5b 0.0) (fx= r6 0) (fx= (b-ca-u32 cctx 0) 1)) "CA bad buf + post-gap"))
          ;; 3-chunk mid-failure on chunk 2
-         (_ (fill-f32 ch0 0 384 9.0)) (_ (fill-f32 ch1 0 384 9.0))
+         (_ (fill-f32! ch0 0 384 4 9.0)) (_ (fill-f32! ch1 0 384 4 9.0))
          (_ (b-set-ctrl 1 0)) (_ (b-set-ctrl 0 1)) (_ (ffi-write-i32 fl-p 0 16))
          (r7 (b-ca-cb cctx fl-p 1 1240.0 1 384 0 nilp nilp nilp nilp 2 ch0 ch1 2048))
          (e3 (chk (and (fx= r7 0) (fx= (b-get-ctrl 1) 2) (fx= (fxand (ffi-read-u32 fl-p 0) 16) 0)
@@ -599,7 +537,7 @@
                        (fx= t4 0) (fx= gt4 0) (fx= t5 0) (fx= gt5 0)) "CA 0-frame jump + NaN TS"))
          ;; AAudio 3-chunk mid-failure + oversized before-open
          (actx (c-aa-create (b-vt 3) slab 48000 512 2 0 st))
-         (_ (b-aa-gate actx 0)) (_ (fill-f32 inter 0 1024 8.5))
+         (_ (b-aa-gate actx 0)) (_ (fill-f32! inter 0 1024 4 8.5))
          (a0 (c-aa-cb actx inter 513)) (i0v (ffi-read-f32 inter 0)) (td0 (c-aa-td-req actx))
          (_ (b-aa-gate actx 3)) (_ (b-aa-gate actx 1))
          (a1 (c-aa-cb actx inter 128)) (ga1 (b-aa-u32 actx 0))
@@ -614,7 +552,7 @@
          (e7 (chk (and (fx= a3 0) (fx= (b-aa-u32 actx 0) 1)) "AA post-fail gap"))
          (_ (c-ca-destroy cctx)) (_ (c-aa-destroy actx)) (_ (b-slab-free 3 slab ml))
          (fails (fx+ (fx+ (fx+ e0 e1) (fx+ e2 e3)) (fx+ (fx+ e4 e5) (fx+ e6 e7)))))
-    (c-free inter) (c-free ch1) (c-free ch0) (c-free s4) (c-free st) (c-free fl-p) (c-free ml-p)
+    (free-all! c-free inter ch1 ch0 s4 st fl-p ml-p)
     fails))
 
 ;; Test 4: Multi-threaded section 8.6 Gate Races (CoreAudio & AAudio held-gate overlap).
@@ -625,10 +563,10 @@
          (slab (b-slab-alloc 0 48000 ml-p)) (ml (ffi-read-i32 ml-p 0))
          (_ (c-stats-init st))
          (ctx (c-ca-create (b-vt 0) slab 48000 256 2 0 st))
-         (_ (b-ca-gate ctx 0)) (_ (b-ca-gate ctx 1))
+         (_ (b-gate-op ctx 0)) (_ (b-gate-op ctx 1))
          (w0 (b-ca-cb ctx fl-p 0 0.0 0 64 0 nilp nilp nilp nilp 2 a0 a1 256))
          (ph1 (b-pause-start 0 ctx a0 a1 64))
-         (_ (fill-f32 b0 0 64 5.5)) (_ (fill-f32 b1 0 64 -4.5))
+         (_ (fill-f32! b0 0 64 4 5.5)) (_ (fill-f32! b1 0 64 4 -4.5))
          (r-h1 (if (= ph1 0) -99 (b-ca-cb ctx fl-p 0 0.0 0 64 0 nilp nilp nilp nilp 2 b0 b1 256)))
          (s1-0 (ffi-read-f32 b0 0)) (s1-1 (ffi-read-f32 b1 252))
          (r-h2 (if (= ph1 0) -99 (b-ca-cb ctx fl-p 0 0.0 0 64 0 nilp nilp nilp nilp 2 b0 nilp 256)))
@@ -639,7 +577,7 @@
                        (fx= r-h2 -50) (= s2-0 5.5) (= s2-1 -4.5) (fx= r-post 0)
                        (fx= (b-ca-u32 ctx 0) 1)) "CA held-gate race + atomic GAP"))
          (actx (c-aa-create (b-vt 0) slab 48000 256 2 0 st))
-         (_ (b-aa-gate actx 0)) (_ (b-aa-gate actx 1)) (_ (fill-f32 bi 0 128 6.25))
+         (_ (b-aa-gate actx 0)) (_ (b-aa-gate actx 1)) (_ (fill-f32! bi 0 128 4 6.25))
          (aw0 (c-aa-cb actx ai 64))
          (ph2 (b-pause-start 1 actx ai nilp 64))
          (ar1 (if (= ph2 0) -99 (c-aa-cb actx bi 64)))
@@ -649,7 +587,7 @@
          (e1 (chk (and (fx= aw0 0) (not (= ph2 0)) (fx= ar1 1) (= (ffi-read-f32 bi 0) 6.25)
                        (fx= td1 1) (fx= ar2 0) (fx= (b-aa-u32 actx 0) 1)) "AA held-gate race + atomic GAP"))
          (_ (c-ca-destroy ctx)) (_ (c-aa-destroy actx)) (_ (b-slab-free 0 slab ml)))
-    (c-free bi) (c-free ai) (c-free b1) (c-free b0) (c-free a1) (c-free a0) (c-free st) (c-free fl-p) (c-free ml-p)
+    (free-all! c-free bi ai b1 b0 a1 a0 st fl-p ml-p)
     (fx+ e0 e1)))
 
 ;; Helper loop rendering k CoreAudio callbacks with 1-2ms sleep to let live producer push events.
@@ -703,7 +641,7 @@
                     (rc (chk (and (fx= r-m3 -8) (= (ffi-read-u64 o7 8) 1) (= (ffi-read-u64 o7 16) 1))
                              "M3 dispose failure quarantine")))
                (b-cam-destroy cam2 1) (b-cam-free cam2) rc))))
-    (c-free o1) (c-free o0) (c-free fl-p) (c-free o7)
+    (free-all! c-free o1 o0 fl-p o7)
     (fx+ e01 e2)))
 
 ;; Test 6: AAudio Manager (cap>H_max, alt max_frames=64, retired ctx no-op, STATE_CLOSED, timeout, sticky fails).
@@ -754,7 +692,7 @@
          (e5 (chk (and (fx= s3a 0) (fx= s3b -14) (= (ffi-read-i64 o9 32) 1) (= (ffi-read-i64 o9 40) 1)) "AA failed close sticky"))
          (_ (b-aam-destroy m3 1)) (_ (b-aam-free m3))
          (fails (fx+ (fx+ (fx+ e0 e1) (fx+ e2 e3)) (fx+ e4 e5))))
-    (c-free inter) (c-free o9)
+    (free-all! c-free inter o9)
     fails))
 
 ;; Test 7: Concurrent callback flood vs 12 CoreAudio restarts.
@@ -789,7 +727,7 @@
          (slab (b-slab-alloc 5 48000 ml-p)) (ml (ffi-read-i32 ml-p 0))
          (_ (c-stats-init st))
          (cctx (c-ca-create (b-vt 5) slab 48000 512 1 0 st))
-         (_ (b-ca-gate cctx 0)) (_ (b-ca-gate cctx 1)) (_ (b-set-ctrl 1 0))
+         (_ (b-gate-op cctx 0)) (_ (b-gate-op cctx 1)) (_ (b-set-ctrl 1 0))
          (r-ex (b-ca-cb cctx fl-p 0 0.0 0 384 0 nilp nilp nilp nilp 1 out0 nilp 1536))
          (e1 (chk (and (fx= r-ex 0) (fx= (b-get-ctrl 1) 3)
                        (= (b-ca-extra-at cctx 0) 10.0) (= (b-ca-extra-at cctx 127) 10.0)
@@ -807,12 +745,12 @@
                     (if (not (= a2 0)) (c-aa-destroy a2) nil)
                     (chk (fx= 1 0) "F9 dyn ctx create"))
              (progn
-               (b-ca-gate c2 0) (b-ca-gate c2 1) (b-aa-gate a2 0) (b-aa-gate a2 1)
-               (fill-f32 out0 0 64 5.0) (b-read-stats st s4)
+               (b-gate-op c2 0) (b-gate-op c2 1) (b-aa-gate a2 0) (b-aa-gate a2 1)
+               (fill-f32! out0 0 64 4 5.0) (b-read-stats st s4)
                (let* ((ce0 (ffi-read-u64 s4 16))
                       (r-c2 (b-ca-cb c2 fl-p 0 0.0 0 64 0 nilp nilp nilp nilp 1 out0 nilp 256))
                       (_ (b-read-stats st s4)) (ce1 (ffi-read-u64 s4 16)) (z-c2 (ffi-read-f32 out0 0))
-                      (_ (fill-f32 out0 0 64 5.0))
+                      (_ (fill-f32! out0 0 64 4 5.0))
                       (r-a2 (c-aa-cb a2 out0 64))
                       (_ (b-read-stats st s4)) (ce2 (ffi-read-u64 s4 16)) (z-a2 (ffi-read-f32 out0 0)))
                  (c-ca-destroy c2) (c-aa-destroy a2)
@@ -829,8 +767,7 @@
          ;; F7 + F8 AAudio OPEN abort, selector==NULL eff_rate, STOPPING UINT64_MAX->INT64_MAX, failed close
          (am (b-aam-new 1 44100 50000000 u64-max))
          (ra1 (b-aam-start am 48000 2)) (_ (b-aam-info am o9))
-         (e4 (chk (and (fx= ra1 -7) (= (ffi-read-i64 o9 8) 0) (= (ffi-read-i64 o9 24) 1)
-                       (= (ffi-read-i64 o9 32) 0) (= (ffi-read-i64 o9 40) 0)) "F7 AA OPEN abort"))
+         (e4 (chk (and (fx= ra1 -7) (fields-match? = ffi-read-i64 o9 (8 0) (24 1) (32 0) (40 0))) "F7 AA OPEN abort"))
          (ra2 (b-aam-start am 48000 0)) (_ (b-aam-info am o9))
          (e5 (chk (and (fx= ra2 0) (= (ffi-read-i64 o9 56) 44100)) "F7 AA selector==NULL eff_rate=44100"))
          (_ (b-aam-set am 2 9)) (_ (b-aam-set am 7 -1))
@@ -838,11 +775,10 @@
          (e6 (chk (and (fx= ra3 0) (= (ffi-read-i64 o9 8) 0) (= (ffi-read-i64 o9 48) i64-max)) "F8 AA STOPPING INT64_MAX"))
          (_ (b-aam-set am 0 1024)) (_ (b-aam-set am 5 -892))
          (ra4 (b-aam-start am 48000 0)) (_ (b-aam-info am o9))
-         (e7 (chk (and (fx= ra4 -6) (= (ffi-read-i64 o9 32) 1) (= (ffi-read-i64 o9 40) 1)
-                       (= (ffi-read-i64 o9 64) 0)) "F8 AA failed close quarantine"))
+         (e7 (chk (and (fx= ra4 -6) (fields-match? = ffi-read-i64 o9 (32 1) (40 1) (64 0))) "F8 AA failed close quarantine"))
          (_ (b-aam-destroy am 1)) (_ (b-aam-free am))
          (fails (fx+ (fx+ (fx+ e0 e1) (fx+ e2 e3)) (fx+ (fx+ e4 e5) (fx+ e6 e7)))))
-    (c-free o9) (c-free o7) (c-free out0) (c-free s4) (c-free st) (c-free fl-p) (c-free ml-p)
+    (free-all! c-free o9 o7 out0 s4 st fl-p ml-p)
     fails))
 
 ;; Test 9: H4 AAudio INVALID_STATE stop race (STOPPING -> wait+close; STOPPED -> close directly).
@@ -855,8 +791,7 @@
                        (= (ffi-read-i64 o9 8) 1) (= (ffi-read-i64 o9 16) 1) (= (ffi-read-i64 o9 24) 1)) "H4 INVALID_STATE->STOPPING"))
          (_ (b-aam-set m 6 10))
          (r3 (b-aam-stop m)) (_ (b-aam-info m o9))
-         (e1 (chk (and (fx= r3 0) (= (ffi-read-i64 o9 32) 0)
-                       (= (ffi-read-i64 o9 8) 2) (= (ffi-read-i64 o9 16) 1) (= (ffi-read-i64 o9 24) 2)) "H4 INVALID_STATE->STOPPED"))
+         (e1 (chk (and (fx= r3 0) (fields-match? = ffi-read-i64 o9 (32 0) (8 2) (16 1) (24 2))) "H4 INVALID_STATE->STOPPED"))
          (r4 (b-aam-start m 48000 0)) (_ (b-aam-info m o9))
          (e2 (chk (and (fx= r4 0) (= (ffi-read-i64 o9 32) 0)) "H4 manager usable after races"))
          (_ (b-aam-destroy m 0))
@@ -901,8 +836,7 @@
                        (fx= c4 0) (= (ffi-read-u64 o3 0) 1) (= (ffi-read-u64 o3 8) 1) (= (ffi-read-u64 o3 16) 0)) "CA NaN/Inf TS"))
          (_ (c-ca-dup-destroy ca))
          (fails (fx+ (fx+ e0 e1) (fx+ e2 (fx+ e3 e4)))))
-    (c-free fill) (c-free out-a) (c-free o3) (c-free ds) (c-free ca) (c-free acct) (c-free aa)
-    (c-free mi) (c-free bad-f) (c-free snd) (c-free far) (c-free cap) (c-free b3) (c-free b2) (c-free b1) (c-free slab)
+    (free-all! c-free fill out-a o3 ds ca acct aa mi bad-f snd far cap b3 b2 b1 slab)
     fails))
 
 ;; Loop 9 malformed FIFO terms across all 5 AA/CA slots (45 rejections).
@@ -949,8 +883,7 @@
          (e3 (chk (and (fx= i-ok 0) r1 r2 r3) "over-read marks gap without gate GAP"))
          (_ (c-aa-dup-destroy aa))
          (fails (fx+ (fx+ e0 e1) (fx+ e2 e3))))
-    (c-free ca) (c-free aa) (c-free mi) (c-free wrap-f) (c-free full-f) (c-free bf)
-    (c-free snd) (c-free far) (c-free cap) (c-free out) (c-free bx) (c-free b3) (c-free b2) (c-free b1) (c-free sl)
+    (free-all! c-free ca aa mi wrap-f full-f bf snd far cap out bx b3 b2 b1 sl)
     fails))
 
 ;; Verify 64-sample monotonic click-free crossfade (seq0: 1->3, seq1: -1->5) + exact post-fade tail [64..80).
@@ -959,7 +892,7 @@
     (f64< mstep 0.1)
     (let ((b0 (ffi-read-u32 s0 (fx* i 4))) (b1 (ffi-read-u32 s1 (fx* i 4)))
           (v0 (ffi-read-f32 s0 (fx* i 4))) (v1 (ffi-read-f32 s1 (fx* i 4))))
-      (if (and (f32-finite-bits-p b0) (f32-finite-bits-p b1)
+      (if (and (finite-f32-bits? b0) (finite-f32-bits? b1)
                (f64> v0 p0) (f64< v0 3.0) (f64> v1 p1) (f64< v1 5.0))
         (let ((d0 (f64- v0 p0)))
           (check-xfade-64 s0 s1 (fx+ i 1) v0 v1 (if (f64> d0 mstep) d0 mstep)))
@@ -978,7 +911,7 @@
   (let* ((rack (zalloc128 (b-sizeof 6))) (st4 (c-calloc 4 8))
          (in0 (c-calloc 128 4)) (in1 (c-calloc 128 4)) (out0 (c-calloc 128 4)) (out1 (c-calloc 128 4))
          (seq0 (c-calloc 80 4)) (seq1 (c-calloc 80 4))
-         (_ (fill-f32 in0 0 128 0.25)) (_ (fill-f32 in1 0 128 -0.25))
+         (_ (fill-f32! in0 0 128 4 0.25)) (_ (fill-f32! in1 0 128 4 -0.25))
          (e0 (chk (and (fx= (c-sr-init rack (b-vt 8) 48000 128) 0)
                        (fx= (c-sr-act-idx rack) 0) (fx= (c-sr-state rack) 0)) "swap init slot 0 IDLE"))
          (p0 (b-sr-proc rack in0 in1 out0 out1 32 0))
@@ -1009,7 +942,7 @@
          (e5 (chk (and (fx= (c-sr-free-sb rack) 0) (fx= (c-sr-commit-warm rack 0) (k-err-arg))
                        (fx= (c-sr-prepare rack (b-vt 9) 48000) 0) (fx= (c-sr-destroy rack) 0)) "swap free_standby + destroy"))
          (fails (fx+ (fx+ (fx+ e0 e1) (fx+ e2 e3)) (fx+ e4 e5))))
-    (c-free seq1) (c-free seq0) (c-free out1) (c-free out0) (c-free in1) (c-free in0) (c-free st4) (c-free rack)
+    (free-all! c-free seq1 seq0 out1 out0 in1 in0 st4 rack)
     fails))
 
 ;; Verify M2 in-place smoothstep crossfade over [0..16) and exact 3x tail [16..32).
@@ -1035,7 +968,7 @@
   (let* ((rack (zalloc128 (b-sizeof 6))) (st4 (c-calloc 4 8))
          (in0 (c-calloc 64 4)) (in1 (c-calloc 64 4)) (out0 (c-calloc 64 4)) (out1 (c-calloc 64 4))
          (ip0 (c-calloc 32 4)) (ip1 (c-calloc 32 4))
-         (_ (fill-f32 in0 0 64 0.5)) (_ (fill-f32 in1 0 64 -0.5))
+         (_ (fill-f32! in0 0 64 4 0.5)) (_ (fill-f32! in1 0 64 4 -0.5))
          (e0 (chk (and (fx= (c-sr-destroy (ffi-null-ptr)) (k-err-arg))
                        (fx= (c-sr-init rack (b-vt 8) 48000 64) 0)
                        (fx= (c-sr-act-lat rack) 17)
@@ -1065,7 +998,7 @@
                        (fx= b-idx 1) (fx= b-st 3) (= (ffi-read-u64 st4 16) 1) (fx= d2 0))
                   "H2b failing old promotes"))
          ;; M2: in-place aliasing ins==outs
-         (_ (fill-f32 ip0 0 32 2.0)) (_ (fill-f32 ip1 0 32 -2.0))
+         (_ (fill-f32! ip0 0 32 4 2.0)) (_ (fill-f32! ip1 0 32 4 -2.0))
          (im2 (c-sr-init rack (b-vt 12) 48000 64)) (pm2 (c-sr-prepare rack (b-vt 13) 48000))
          (cm2 (c-sr-commit rack 16)) (prm2 (b-sr-proc rack ip0 ip1 ip0 ip1 32 0))
          (d3 (c-sr-destroy rack))
@@ -1082,7 +1015,7 @@
                        (fx= cm1 0) (fx= p2 0) (fx= ha2 2) (fx= hb2 1)
                        (fx= prm1 0) (fx= sm1 2) (fx= p3 0) (fx= ha3 3) (fx= hb3 2) (fx= d4 0)) "M1 event fanout"))
          (fails (fx+ (fx+ (fx+ e0 e1) (fx+ e2 e3)) (fx+ e4 e5))))
-    (c-free ip1) (c-free ip0) (c-free out1) (c-free out0) (c-free in1) (c-free in0) (c-free st4) (c-free rack)
+    (free-all! c-free ip1 ip0 out1 out0 in1 in0 st4 rack)
     fails))
 
 ;; Test 14: Swap rack negative controls (NULL/bad vtables, mismatches, in-flight guards, NULL ins zero-fill).
@@ -1102,17 +1035,17 @@
          (e2 (chk (and (fx= (c-sr-prepare rack (b-vt 0) 48000) 0) (fx= (c-sr-commit rack 64) 0)
                        (fx= (c-sr-prepare rack (b-vt 0) 48000) (k-err-full)) (fx= (c-sr-prep-param rack 0 1.0) (k-err-full))
                        (fx= (c-sr-commit rack 0) (k-err-full)) (fx= (c-sr-free-sb rack) (k-err-full))) "swap PENDING guards"))
-         (_ (fill-f32 out0 0 64 9.0)) (_ (fill-f32 out1 0 64 -9.0))
+         (_ (fill-f32! out0 0 64 4 9.0)) (_ (fill-f32! out1 0 64 4 -9.0))
          (pr1 (b-sr-proc rack in0 in0 out0 out1 32 0))
          (e3 (chk (and (fx= pr1 0) (fx= (c-sr-prepare rack (b-vt 0) 48000) (k-err-full))
                        (fx= (c-sr-free-sb rack) (k-err-full))) "swap CROSSFADING guards"))
-         (_ (fill-f32 out0 0 64 4.0)) (_ (fill-f32 out1 0 64 4.0))
+         (_ (fill-f32! out0 0 64 4 4.0)) (_ (fill-f32! out1 0 64 4 4.0))
          (prn (b-sr-proc rack in0 in0 out0 out1 32 1))
          (e4 (chk (and (fx= prn (k-err-arg)) (= (ffi-read-f32 out0 0) 0.0) (= (ffi-read-f32 out1 124) 0.0)
                        (fx= (b-sr-proc rack in0 in0 out0 out1 128 0) (k-err-arg))) "swap NULL ins zero-fill + oversize"))
          (_ (c-sr-destroy rack))
          (fails (fx+ (fx+ e0 e1) (fx+ e2 (fx+ e3 e4)))))
-    (c-free out1) (c-free out0) (c-free in0) (c-free rack)
+    (free-all! c-free out1 out0 in0 rack)
     fails))
 
 ;; Deterministic worst-case O(n) BFPRT median-of-medians rank selection (groups of 5 + 3-way partition).
@@ -1211,7 +1144,7 @@
                (chk (fx< med 1000) "adsp_swap_rack_commit_warm median latency < 1000 ns")
                0))
          (_ (c-sr-destroy rack)))
-    (c-free o1) (c-free o0) (c-free in0) (c-free st4) (c-free rack)
+    (free-all! c-free o1 o0 in0 st4 rack)
     (fx+ (fx+ e0 e1) e2)))
 
 ;; Wait for poll_reclaim with 5s timeout.
@@ -1245,370 +1178,18 @@
          (e1 (chk (and (not (= sh 0)) ok-l (fx= rt-err 0)
                        (= (ffi-read-u64 st4 0) 500) (= (ffi-read-u64 st4 24) 0)) "500 concurrent swaps zero errors"))
          (_ (c-sr-destroy rack)))
-    (c-free st4) (c-free rack)
+    (free-all! c-free st4 rack)
     (fx+ e0 e1)))
 
-;; Entry point executing all 16 native_shim certification suites.
+;; Check positive infinity (0x7f800000) and the largest finite f32 (0x7f7fffff)
+;; before executing all 16 native shim certification suites.
 (def main () -> i64 (!io !ffi)
-  (let* ((f1 (fx+ (fx+ (test-1-startup-and-parity) (test-2-validity-bus))
-                  (fx+ (test-3-chunking-and-ts) (test-4-gate-concurrency))))
-         (f2 (fx+ (fx+ (test-5-ca-manager) (test-6-aa-manager))
-                  (fx+ (test-7-restart-stress) (test-8-hardening))))
-         (f3 (fx+ (fx+ (test-9-aa-inv-state-race) (test-10-duplex-hardening))
-                  (fx+ (test-11-duplex-pins) (test-12-swap-functional))))
-         (f4 (fx+ (fx+ (test-13-swap-audit) (test-14-swap-neg))
-                  (fx+ (test-15-swap-bench) (test-16-swap-tsan-stress))))
-         (tot (fx+ (fx+ f1 f2) (fx+ f3 f4))))
+  (let ((tot (+ (chk (not (finite-f32-bits? 2139095040)) "f32 infinity is not finite")
+                (chk (finite-f32-bits? 2139095039) "largest f32 is finite")
+                (test-1-startup-and-parity) (test-2-validity-bus) (test-3-chunking-and-ts) (test-4-gate-concurrency)
+                (test-5-ca-manager) (test-6-aa-manager) (test-7-restart-stress) (test-8-hardening)
+                (test-9-aa-inv-state-race) (test-10-duplex-hardening) (test-11-duplex-pins) (test-12-swap-functional)
+                (test-13-swap-audit) (test-14-swap-neg) (test-15-swap-bench) (test-16-swap-tsan-stress))))
     (if (fx= tot 0)
       (progn (print "[OK] native_shim_test: all CoreAudio, AAudio, validity-bus, swap-rack, and section 8.6 checks passed") 0)
       (progn (print-err (cat "[FAIL] native_shim_test: " (str tot) " failures")) 1))))
-
-;; Independently linked entry points for the three native regressions and host policy.
-(module native_shim_driver
-  (export host-policy fp-leaf-parity ca-absent-capture oboe-lazy)
-
-  (extern-c alloc "calloc" ((count u64) (size u64)) -> c-ptr)
-  (extern-c release "free" ((p c-ptr)) -> void)
-  (extern-c aligned-alloc "posix_memalign" ((out c-ptr) (alignment u64) (size u64)) -> i32)
-  (extern-c gate-init "adsp_gate_init" ((g c-ptr)) -> void)
-  (extern-c gate-open "adsp_gate_open" ((g c-ptr)) -> i32)
-  (extern-c gate-publish "adsp_gate_publish_ready" ((g c-ptr)) -> void)
-
-  (extern-c ts-step "adsp_s_sh_ca_ts_step"
-    ((last c-ptr) (frames c-ptr) (valid c-ptr) (sample-valid i64) (sample-time f64) (nf i64)) -> i64)
-
-  ;; Keep each xorshift step in the same unsigned 32-bit domain as the reference.
-  (def- ts-rand ((seed i64)) -> i64
-    (let* ((r1 (fxand (fxxor seed (fxshl seed 13)) 4294967295))
-           (r2 (fxxor r1 (fxshr r1 17))))
-      (fxand (fxxor r2 (fxshl r2 5)) 4294967295)))
-
-  ;; Exercise subnormals, overflow boundaries, signed zero, and nonfinite times.
-  (def- ts-special ((i i64)) -> f64
-    (cond ((fx= i 0) (bits->f64 9221120237041090560))
-          ((fx= i 1) (bits->f64 9218868437227405312))
-          ((fx= i 2) (bits->f64 18442240474082181120))
-          ((fx= i 3) 0.0)
-          ((fx= i 4) (bits->f64 9223372036854775808))
-          ((fx= i 5) (bits->f64 1))
-          ((fx= i 6) (bits->f64 9218868437227405311))
-          ((fx= i 7) 9007199254740992.0)
-          (t -512.0)))
-
-  ;; Preserve the pre-port reference predicate independently of the leaf.
-  (def- ts-finite ((x f64)) -> bool
-    (and (f64< (bits->f64 18442240474082181120) x) (f64< x (bits->f64 9218868437227405312))))
-
-  ;; Drive the real leaf and compare the decision and all three baseline fields.
-  (def- ts-parity-loop ((state int) (it i64) (seed i64) (last f64) (frames i64) (valid bool) (jumps i64)) -> i64 (!io !ffi)
-    (if (fx= it 200000)
-      (if (and (fx>= jumps 1000) (fx<= jumps 199000))
-        (progn (print (cat "ca_ts_step parity ok (200000 steps, " (str jumps) " jumps)")) 0)
-        (progn (print (cat "unexpected jump count: " (str jumps))) 7))
-      (let* ((r (ts-rand seed))
-             (rframes (ts-rand r))
-             (nf (if (fx= (fxand r 3) 0) rframes (fxmod rframes 4097)))
-             (flags (if (fx= (fxmod (fxshr r 2) 5) 0) 2 1))
-             (has (not (fx= (fxmod (fxshr r 13) 17) 0)))
-             (continuous (not (fx= (fxmod (fxshr r 5) 4) 0)))
-             (use-rand (and (not continuous) (not (fx= (fxmod (fxshr r 7) 3) 0))))
-             (next-seed (if use-rand (ts-rand rframes) rframes))
-             (next-time (f64+ last (f64 frames)))
-             (sample (cond (continuous next-time)
-                           (use-rand (f64* (f64 (if (fx>= next-seed 2147483648) (fx- next-seed 4294967296) next-seed)) 0.5))
-                           (t (ts-special (fxmod (fxshr r 9) 9)))))
-             (has-time (and has (fx= flags 1)))
-             (new-valid (and has-time (ts-finite sample)))
-             (new-last (if new-valid sample last))
-             (new-frames (if new-valid nf frames))
-             (expected (if (and new-valid valid (not (f64= sample next-time))) 1 0))
-             (got (ts-step state (+ state 8) (+ state 12) (if has-time 1 0) (if has-time sample 0.0) nf)))
-        (if (and (fx= expected got) (= (f64->bits new-last) (ffi-read-u64 state 0))
-                 (fx= new-frames (ffi-read-u32 state 8)) (fx= (if new-valid 1 0) (ffi-read-u32 state 12)))
-          (ts-parity-loop state (fx+ it 1) next-seed new-last new-frames new-valid (fx+ jumps expected))
-          (progn (print (cat "ts mismatch it=" (str it))) 6)))))
-
-  ;; Start with independent zero baselines and the original xorshift seed.
-  (def fp-leaf-parity () -> i64 (!io !ffi)
-    (let ((state (alloc 1 16)))
-      (if (= state 0) 2
-        (let ((rc (ts-parity-loop state 0 2654435769 0.0 0 nil 0)))
-          (release state)
-          rc))))
-
-  (extern-c ca-create "adsp_ca_ctx_create"
-    ((vtable c-ptr) (slab c-ptr) (rate u32) (hm u32) (spk u32) (val u32) (stats c-ptr)) -> c-ptr)
-  (extern-c ca-destroy "adsp_ca_ctx_destroy" ((ctx c-ptr)) -> void)
-  (extern-c ca-render "adsp_ca_render_callback"
-    ((ctx c-ptr) (flags c-ptr) (ts c-ptr) (frames u32) (in c-ptr) (out c-ptr)) -> i32)
-
-  ;; Metadata and lifecycle stubs for the capture probe's native test kernel.
-  (def- cap-one () -> i64 1)
-  (def- cap-hash () -> int 1)
-  (def- cap-128 () -> i64 128)
-  (def- cap-64 () -> i64 64)
-  (def- cap-32 () -> i64 32)
-  (def- cap-two () -> i64 2)
-  (def- cap-zero () -> i64 0)
-  (def- cap-init ((slab int) (rate i64)) -> i64 0)
-  (def- cap-param ((slab int) (id i64) (v f64)) -> i64 0)
-  (def- cap-prefault ((slab int)) -> i64 0)
-  (def- cap-position ((slab int) (out int)) -> i64 !ffi (ffi-write-i32 out 0 0) 0)
-  (def- cap-ring ((slab int) (events int) (count i64)) -> i64 0)
-  (def- cap-ilv ((slab int) (in int) (out int) (frames i64)) -> i64 0)
-  (def- cap-set-data ((slab int) (id i64) (data int) (count i64)) -> i64 0)
-
-  ;; Copy the lone validity input to output so each gap bit is observable.
-  (def- cap-copy ((slab int) (in int) (out int) (frames i64)) -> i64 !ffi
-    (ffi-memcpy (ffi-read-ptr out 0) (ffi-read-ptr in 0) (fx* frames 4))
-    0)
-
-  ;; Sum channels 0 and 31 so the high missing-channel bit affects output.
-  (def- cap-add-loop ((a int) (b int) (out int) (offset i64) (end i64)) -> i64 !ffi
-    (if (fx= offset end) 0
-      (progn
-        (ffi-write-f32 out offset (f64+ (ffi-read-f32 a offset) (ffi-read-f32 b offset)))
-        (cap-add-loop a b out (fx+ offset 4) end))))
-  (def- cap-add ((slab int) (in int) (out int) (frames i64)) -> i64 !ffi
-    (cap-add-loop (ffi-read-ptr in 0) (ffi-read-ptr in 248) (ffi-read-ptr out 0) 0 (fx* frames 4)))
-
-  ;; Build the same C-ABI test kernel, with real native core lifecycle/dispatch.
-  (def- cap-vtable ((v int)) -> i64 !ffi
-    (ffi-write-ptr v 0 (ffi-callback cap-one () -> u32))
-    (ffi-write-ptr v 8 (ffi-callback cap-hash () -> u64))
-    (ffi-write-ptr v 16 (ffi-callback cap-128 () -> u32))
-    (ffi-write-ptr v 24 (ffi-callback cap-128 () -> u32))
-    (ffi-write-ptr v 32 (ffi-callback cap-64 () -> u32))
-    (ffi-write-ptr v 40 (ffi-callback cap-one () -> u32))
-    (ffi-write-ptr v 48 (ffi-callback cap-one () -> u32))
-    (ffi-write-ptr v 56 (ffi-callback cap-zero () -> u32))
-    (ffi-write-ptr v 64 (ffi-callback cap-zero () -> u32))
-    (ffi-write-ptr v 72 (ffi-callback cap-init ((s c-ptr) (r u32)) -> i32))
-    (ffi-write-ptr v 80 (ffi-callback cap-param ((s c-ptr) (i u32) (f f64)) -> i32))
-    (ffi-write-ptr v 88 (ffi-callback cap-set-data ((s c-ptr) (i u32) (p c-ptr) (n u32)) -> i32))
-    (ffi-write-ptr v 96 (ffi-callback cap-set-data ((s c-ptr) (i u32) (p c-ptr) (n u32)) -> i32))
-    (ffi-write-ptr v 104 (ffi-callback cap-prefault ((s c-ptr)) -> i32))
-    (ffi-write-ptr v 112 (ffi-callback cap-position ((s c-ptr) (p c-ptr)) -> i32))
-    (ffi-write-ptr v 120 (ffi-callback cap-ring ((s c-ptr) (p c-ptr) (n u32)) -> i32))
-    (ffi-write-ptr v 128 (ffi-callback cap-copy ((s c-ptr) (i c-ptr) (o c-ptr) (n u32)) -> i32))
-    (ffi-write-ptr v 136 (ffi-callback cap-ilv ((s c-ptr) (i c-ptr) (o c-ptr) (n u32)) -> i32))
-    0)
-
-  ;; Initialize a one-channel AudioBuffer mirror and its list.
-  (def- cap-buffer ((buffer int) (data int) (bytes i64)) -> i64 !ffi
-    (ffi-write-i32 buffer 0 1)
-    (ffi-write-i32 buffer 4 bytes)
-    (ffi-write-ptr buffer 8 data)
-    0)
-  (def- cap-list ((lst int) (buffers int) (count i64)) -> i64 !ffi
-    (ffi-write-i32 lst 0 count)
-    (ffi-write-ptr lst 8 buffers)
-    0)
-
-  ;; Check all four outputs and the separate admission and gap diagnostics.
-  (def- cap-samples ((out int) (first f64) (rest f64)) -> bool !ffi
-    (and (f64= (ffi-read-f32 out 0) first)
-         (f64= (ffi-read-f32 out 4) rest)
-         (f64= (ffi-read-f32 out 8) rest)
-         (f64= (ffi-read-f32 out 12) rest)))
-  (def- cap-stats ((ctx int) (stats int) (admitted i64) (last-gap i64) (gaps i64)) -> bool !ffi
-    (and (= (ffi-read-u64 stats 0) admitted)
-         (fx= (ffi-read-u32 ctx 248) last-gap)
-         (= (ffi-read-u64 stats 64) gaps)))
-
-  ;; Preserve the four sequential callbacks, including GAP carry and recovery.
-  (def- cap-validity ((ctx int) (stats int) (out int) (outputs int) (inputs int) (flags int)) -> i64 !ffi
-    (cond
-      ((fx= (gate-open ctx) 0) 15)
-      ((not (fx= (ca-render ctx flags 0 4 0 outputs) 0)) 3)
-      ((not (cap-samples out 0.0 0.0)) 4)
-      ((not (cap-stats ctx stats 1 1 1)) 5)
-      ((not (fx= (ca-render ctx flags 0 4 inputs outputs) 0)) 6)
-      ((not (cap-samples out 0.0 0.0)) 7)
-      ((not (cap-stats ctx stats 2 1 2)) 8)
-      ((progn (cap-list inputs (+ inputs 16) 0)
-              (not (fx= (ca-render ctx flags 0 4 inputs outputs) 0))) 9)
-      ((not (cap-samples out 0.0 1.0)) 10)
-      ((not (cap-stats ctx stats 3 1 3)) 11)
-      ((not (fx= (ca-render ctx flags 0 4 inputs outputs) 0)) 12)
-      ((not (cap-samples out 1.0 1.0)) 13)
-      ((not (cap-stats ctx stats 4 0 3)) 14)
-      (t 0)))
-
-  ;; Fill a 32-channel buffer array with a null data pointer for channel 0.
-  (def- cap-fill32 ((buffers int) (samples int) (i i64)) -> i64 !ffi
-    (if (fx= i 32) 0
-      (let ((offset (fx* i 16)))
-        (cap-buffer (+ buffers offset) (if (fx= i 0) 0 (+ samples offset)) 16)
-        (cap-fill32 buffers samples (fx+ i 1)))))
-
-  ;; Verify split rendering across two chunks and exact preservation of bit 31.
-  (def- cap-render32 ((ctx int) (inputs int) (outputs int) (out int)) -> i64 !ffi
-    (gate-publish ctx)
-    (cond
-      ((or (not (fx= (ffi-read-u32 ctx 20) 32)) (not (fx= (ffi-read-u32 ctx 28) 0))) 16)
-      ((fx= (gate-open ctx) 0) 17)
-      ((not (fx= (ca-render ctx 0 0 4 inputs outputs) 0)) 18)
-      ((not (and (f64= (ffi-read-f32 out 0) 10.0) (f64= (ffi-read-f32 out 4) 11.0)
-                 (f64= (ffi-read-f32 out 8) 12.0) (f64= (ffi-read-f32 out 12) 13.0))) 19)
-      (t 0)))
-
-  ;; Run the 32-channel and unsigned sample-rate cases with a two-frame kernel.
-  (def- cap-check32 ((vtable int) (slab int) (scratch int) (outputs int) (out int)) -> i64 !ffi
-    (let* ((buffers (+ scratch 16))
-           (samples (+ scratch 528))
-           (last (+ samples 496)))
-      (ffi-write-ptr vtable 32 (ffi-callback cap-two () -> u32))
-      (ffi-write-ptr vtable 40 (ffi-callback cap-32 () -> u32))
-      (ffi-write-ptr vtable 128 (ffi-callback cap-add ((s c-ptr) (i c-ptr) (o c-ptr) (n u32)) -> i32))
-      (ffi-write-f32 samples 0 1.0) (ffi-write-f32 samples 4 2.0)
-      (ffi-write-f32 samples 8 3.0) (ffi-write-f32 samples 12 4.0)
-      (ffi-write-f32 last 0 10.0) (ffi-write-f32 last 4 11.0)
-      (ffi-write-f32 last 8 12.0) (ffi-write-f32 last 12 13.0)
-      (cap-fill32 buffers samples 0)
-      (cap-list scratch buffers 32)
-      (let ((ctx (ca-create vtable slab 48000 4 1 0 0)))
-        (if (= ctx 0) 16
-          (let ((result (cap-render32 ctx scratch outputs out)))
-            (ca-destroy ctx)
-            (if (not (fx= result 0)) result
-              (let ((high (ca-create vtable slab 2147483649 4 1 0 0)))
-                (if (= high 0) 20
-                  (let ((rate (ffi-read-u32 high 32)))
-                    (ca-destroy high)
-                    (if (fx= rate 2147483649) 0 20))))))))))
-
-  ;; Lay out vtable, stats, flags, output samples, output list and input scratch.
-  (def- cap-run ((mem int) (slab int)) -> i64 !ffi
-    (let* ((stats (+ mem 144)) (flags (+ mem 240)) (out (+ mem 248))
-           (outputs (+ mem 264)) (inputs (+ mem 296)))
-      (cap-vtable mem)
-      (cap-buffer (+ outputs 16) out 16)
-      (cap-list outputs (+ outputs 16) 1)
-      (cap-buffer (+ inputs 16) out 4)
-      (ffi-write-f32 out 0 9.0) (ffi-write-f32 out 4 9.0)
-      (ffi-write-f32 out 8 9.0) (ffi-write-f32 out 12 9.0)
-      (let ((ctx (ca-create mem slab 48000 64 1 1 stats)))
-        (if (= ctx 0) 2
-          (progn
-            (gate-publish ctx)
-            (let ((result (cap-validity ctx stats out outputs inputs flags)))
-              (ca-destroy ctx)
-              (if (fx= result 0) (cap-check32 mem slab inputs outputs out) result)))))))
-
-  ;; Allocate the original aligned, zero-filled slab and release all scratch.
-  (def ca-absent-capture () -> i64 !ffi
-    (let ((mem (alloc 1 1344)))
-      (if (= mem 0) 1
-        (let ((result (if (not (fx= (aligned-alloc mem 128 128) 0)) 1
-                        (let ((slab (ffi-read-ptr mem 0)))
-                          (ffi-memset slab 0 128)
-                          (let ((rc (cap-run mem slab)))
-                            (release slab)
-                            rc)))))
-          (release mem)
-          result))))
-
-  (extern-c oboe-ctor "_ZN4adsp22OboeComparatorCallbackC2EPFiPvPfjjES1_P9adsp_gateP15adsp_shim_statsjj"
-    ((self c-ptr) (render c-ptr) (user c-ptr) (gate c-ptr) (stats c-ptr) (max-frames u32) (channels u32)) -> void)
-  (extern-c oboe-dispatch "_ZN4adsp22OboeComparatorCallback8dispatchEPvi"
-    ((self c-ptr) (buf c-ptr) (frames i32)) -> i32)
-  (extern-c stats-init "adsp_shim_stats_init" ((stats c-ptr)) -> void)
-  (extern-c getenv "getenv" ((key c-str)) -> c-ptr)
-  (extern-c mark "write" ((fd i32) (marker c-str) (length u64)) -> i64)
-
-  ;; Fill distinguishable samples for the pre-dispatch and failing render paths.
-  (def- oboe-fill ((buf int) (n i64) (i i64) (start f64)) -> i64 !ffi
-    (if (fx= i n) 0
-      (progn
-        (ffi-write-f32 buf (fx* i 4) (f64+ start (f64 i)))
-        (oboe-fill buf n (fx+ i 1) start))))
-  (def- oboe-bad-render ((user int) (buf int) (ch i64) (frames i64)) -> i64 !ffi
-    (oboe-fill buf (fx* ch frames) 0 1.0)
-    1)
-  (def- oboe-silence ((buf int) (i i64)) -> bool !ffi
-    (or (fx= i 32)
-        (and (f64= (ffi-read-f32 buf (fx* i 4)) 0.0) (oboe-silence buf (fx+ i 1)))))
-
-  ;; Run the real constructor and the first dispatch between loader-trace markers.
-  (def- oboe-lazy-run ((mem int) (mode i64)) -> i64 !ffi
-    (let* ((zero-frames (fx= mode 48)) (render-error (fx= mode 101))
-           (gate (+ mem 56)) (stats (+ mem 72)) (buf (+ mem 168))
-           (render (ffi-callback oboe-bad-render ((u c-ptr) (b c-ptr) (c u32) (n u32)) -> i32)))
-      (gate-init gate)
-      (stats-init stats)
-      (gate-publish gate)
-      (if render-error (gate-open gate))
-      (oboe-fill buf 32 0 2.0)
-      (mark 2 "ADSP_LAZY_CTOR_BEGIN\n" 21)
-      (oboe-ctor mem render 0 gate stats 512 2)
-      (mark 2 "ADSP_LAZY_CTOR_END\n" 19)
-      (mark 2 "ADSP_LAZY_DISPATCH_BEGIN\n" 25)
-      (let ((rc (oboe-dispatch mem buf (if zero-frames 0 16))))
-        (mark 2 "ADSP_LAZY_DISPATCH_END\n" 23)
-        (cond
-          ((not (fx= rc 0)) 3)
-          ((and zero-frames (not (f64= (ffi-read-f32 buf 0) 2.0))) 4)
-          ((and (not zero-frames) (not (oboe-silence buf 0))) 5)
-          ((and render-error (not (and (= (ffi-read-u64 stats 48) 1) (fx= (ffi-read-u32 stats 92) 16)))) 6)
-          ((and (not render-error) (not (= (ffi-read-u64 stats 16) 1))) 7)
-          (t 0)))))
-
-  ;; Each fresh process selects exactly one dispatch shape for the binding audit.
-  (def oboe-lazy () -> i64 !ffi
-    (let ((mode (getenv "ADSP_SHIM_LAZY_MODE")))
-      (if (= mode 0) 2
-        (let ((mem (alloc 1 296)))
-          (if (= mem 0) 2
-            (let ((rc (oboe-lazy-run mem (ffi-read-u8 mode 0))))
-              (release mem)
-              rc))))))
-
-  (extern-c request "adsp_s_aa_host_request_ok" ((ctx i64) (r i64) (c i64) (h i64) (max-chans i64)) -> i64)
-  (extern-c buffer "adsp_s_aa_host_buffer_request" ((c i64) (b i64) (h i64)) -> i64)
-  (extern-c retry "adsp_s_aa_host_retry_shared" ((status i64) (info i64) (a i64) (r i64)) -> i64)
-  (extern-c dims "adsp_s_aa_duplex_dims" ((c i64) (f i64) (s i64) (d i64)) -> i64)
-  (extern-c format-ok "adsp_s_cah_format_ok" ((c i64) (b i64) (f i64) (e i64)) -> i64)
-  (extern-c readback "adsp_s_cah_readback" ((c f64) (d f64) (status i64) (r i64) (n i64) (h i64) (out c-ptr) (slice c-ptr)) -> i64)
-  (def- effective ((client f64) (device f64) (expected i64)) -> bool !ffi
-    (= (readback client device 0 expected 256 256 (ffi-null-ptr) (ffi-null-ptr)) (if (= expected -1) -10 0)))
-  (def- stream-ok ((client f64) (requested i64) (frames i64)) -> i64 !ffi
-    (readback client 0.0 0 requested frames 256 (ffi-null-ptr) (ffi-null-ptr)))
-  (def host-policy () -> i64 !ffi
-    (let ((nan (bits->f64 9221120237041090560))
-          (pinf (bits->f64 9218868437227405312))
-          (ninf (bits->f64 18442240474082181120)))
-    (cond
-      ((not (and (= (request 1 2147483647 32 2147483647 32) 1) (= (request 1 1 1 1 32) 1)
-                 (= (request 1 2147483648 2 256 32) 0) (= (request 1 0 2 256 32) 0)
-                 (= (request 1 48000 33 256 32) 0) (= (request 1 48000 0 256 32) 0)
-                 (= (request 1 48000 2 2147483648 32) 0) (= (request 1 48000 2 0 32) 0))) 1)
-      ((not (and (= (buffer 256 128 256) 256) (= (buffer 257 128 257) 256)
-                 (= (buffer 255 128 256) 255) (= (buffer 256 -1 256) 256)
-                 (= (buffer 256 0 256) 256) (= (buffer -1 128 256) -3)
-                 (= (buffer 257 128 256) -3) (= (buffer 0 128 256) -3))) 2)
-      ((not (and (= (retry -2 1 48000 48000) 1)
-                 (= (retry 0 1 44100 48000) 1) (= (retry 0 1 48000 44100) 1) (= (retry 0 1 48000 48000) 0))) 3)
-      ((not (and (= (dims 1 2 3 4) 67305985) (= (dims 256 2 3 4) -1)
-                 (= (dims 256 0 0 0) -1) (= (dims 0 256 0 0) -1)
-                 (= (dims 0 0 256 0) -1) (= (dims 0 0 0 256) -1)
-                 (= (dims 255 0 0 0) 255) (= (dims 0 255 0 0) 65280)
-                 (= (dims 0 0 255 0) 16711680) (= (dims 0 0 0 255) 4278190080)
-                 (= (dims 0 -1 0 0) -1)
-                 (= (dims 1 256 3 4) -1) (= (dims 1 2 256 4) -1) (= (dims 1 2 3 256) -1))) 4)
-      ((not (and (= (format-ok 2 32 41 2) 1) (= (format-ok 1 32 33 2) 0)
-                 (= (format-ok 3 32 33 2) 0) (= (format-ok 2 16 33 2) 0)
-                 (= (format-ok 2 64 33 2) 0) (= (format-ok 2 32 32 2) 0)
-                 (= (format-ok 2 32 1 2) 0))) 5)
-      ((not (and (effective 44100.0 47999.5 48000) (effective 48000.49 0.0 48000)
-                 (effective 48000.0 -1.0 48000) (effective 4294967295.0 0.0 4294967295)
-                 (effective nan 0.0 -1) (effective pinf 0.0 -1) (effective ninf 0.0 -1)
-                 (effective 48000.0 nan 48000) (effective 48000.0 pinf -1)
-                 (effective 48000.0 ninf 48000) (effective -0.4 0.0 -1)
-                 (effective -1.0 0.0 -1) (effective 4294967295.5 0.0 -1)
-                 (effective 48000.0 4294967296.0 -1) (effective 0.0 0.0 -1))) 6)
-      ((not (and (= (stream-ok 48000.0 48000 256) 0) (= (stream-ok 48000.0 48000 128) 0)
-                 (= (stream-ok 44100.0 48000 256) -12) (= (stream-ok 48000.0 44100 256) -12)
-                 (= (stream-ok 48000.0 48000 257) -12))) 7)
-      (t 0))))
-)

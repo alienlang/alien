@@ -2,8 +2,9 @@
 ;;; All SDK and engine callbacks use the public C ABI. The adapter is built unchanged.
 
 (import bridges.leaf_abi :as abi)
-(extern-c c-calloc "calloc" ((n u64) (size u64)) -> c-ptr)
-(extern-c c-free "free" ((p c-ptr)) -> void)
+(import common.driver_common :only (memory-api))
+
+(memory-api c-calloc c-free)
 (extern-c c-abort "abort" () -> void)
 (abi/leaf c-ops-init "adsp_aa_android_ops_init" ((ops c-ptr) (host c-ptr)) -> i32)
 (abi/leaf c-ops-destroy "adsp_aa_android_ops_destroy" ((host c-ptr)) -> void)
