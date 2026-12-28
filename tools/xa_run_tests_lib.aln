@@ -1371,7 +1371,17 @@
       "tests/media/webp_vp8_suite/mutants_hardening_mods/conformance_guards.aln"
       "tests/media/webp_vp8_suite/mutants_hardening_mods/fuzz_hardening.aln"
       "tests/stdlib/media/audio/flac_frames_mods/deep_blocksizes.aln"
-      "tests/stdlib/media/audio/flac_frames_mods/fixed_extremes.aln"))
+      "tests/stdlib/media/audio/flac_frames_mods/fixed_extremes.aln"
+      "tests/game/bench_g4/stdio_mods/output_cli.aln"
+      "tests/game/bench_g4/stdio_mods/output_reports.aln"
+      "tests/media/sdk_c_driver/context_mods/lifecycle.aln"
+      "tests/media/sdk_c_driver/context_mods/operations.aln"
+      "tests/stdlib/media/image_mods/conversions_pnm_colors.aln"
+      "tests/stdlib/media/image_mods/conversions_pnm_netpbm.aln"
+      "tests/stdlib/media/image_mods/conversions_pnm_tensor.aln"
+      "tests/stdlib/media/raster_hostile/regressions_mods/geometry.aln"
+      "tests/stdlib/media/raster_hostile/regressions_mods/scan_bounds.aln"
+      "tests/stdlib/media/raster_hostile/regressions_mods/ttf_flags.aln"))
 
 
   ;; Native auxiliary staged core modules and tests for formatter check.

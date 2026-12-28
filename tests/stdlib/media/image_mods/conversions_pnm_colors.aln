@@ -1,0 +1,58 @@
+;;; tests/stdlib/media/image_mods/conversions_pnm_colors.aln -- Bit-depth and colorspace conversions with byte-exact RGB and RGBA expectations.
+
+(module image_mods.conversions_pnm_colors
+  (export test-conversions test-rgbx-conversions)
+  (import image :as img)
+  (import image_mods.fixtures :only (ok-img make-rgb))
+
+  ;; Tests 8<->16 depth conversions and Gray/RGB/RGBA/CMYK colorspace conversions.
+  (def test-conversions () -> bool
+    (let* ((im (make-rgb 5 4))
+           (im16 (ok-img (img/image-to-16bit im) "to16"))
+           (im8 (ok-img (img/image-to-8bit im16) "to8"))
+           (gr (ok-img (img/image-to-gray im) "gray"))
+           (rgba (ok-img (img/image-to-rgba im) "rgba"))
+           (rgb2 (ok-img (img/image-to-rgb rgba) "rgb2"))
+           (gr-rgb (ok-img (img/image-to-rgb gr) "gr-rgb"))
+           (cmyk-b (u8-vec-from-list (list 50 100 150 40 0 0 0 0)))
+           (cmyk (ok-img (img/image-make-cs 2 1 4 8 'cmyk cmyk-b) "cmyk"))
+           (cmyk-rgb (ok-img (img/image-to-rgb cmyk) "cmyk-rgb"))
+           (ga-b (u8-vec-from-list (list 80 123)))
+           (ga (ok-img (img/image-make 1 1 2 8 ga-b) "ga"))
+           (ga-rgba (ok-img (img/image-to-rgba ga) "ga-rgba")))
+      (and (img/image-equal? im im8)
+           (fx= (img/image-depth im16) 16)
+           (fx= (img/image-sample-at im16 2 1 0) (fx* (img/image-sample-at im 2 1 0) 257))
+           (img/image-equal? im rgb2)
+           (fx= (img/image-sample-at rgba 0 0 3) 255)
+           (fx= (img/image-sample-at gr-rgb 2 1 0) (img/image-sample-at gr 2 1 0))
+           (fx= (img/image-sample-at gr-rgb 2 1 2) (img/image-sample-at gr 2 1 0))
+           (fx= (img/image-sample-at cmyk-rgb 0 0 0) 173)
+           (fx= (img/image-sample-at cmyk-rgb 0 0 1) 131)
+           (fx= (img/image-sample-at cmyk-rgb 0 0 2) 89)
+           (fx= (img/image-sample-at cmyk-rgb 1 0 0) 255)
+           (fx= (img/image-sample-at ga-rgba 0 0 0) 80)
+           (fx= (img/image-sample-at ga-rgba 0 0 3) 123))))
+
+  ;; True when a w x 1 image of raw bytes src converts to exactly rgb in RGB and to rgba in RGBA.
+  (def- converts-to? ((w i64) (ch i64) (depth i64) (cs sym) (src (list i64)) (rgb (list i64)) (rgba (list i64))) -> bool
+    (let ((im (ok-img (img/image-make-cs w 1 ch depth cs (u8-vec-from-list src)) "conv-src")))
+      (and (equal (img/image-bytes (ok-img (img/image-to-rgb im) "conv-rgb")) (u8-vec-from-list rgb))
+           (equal (img/image-bytes (ok-img (img/image-to-rgba im) "conv-rgba")) (u8-vec-from-list rgba)))))
+
+  ;; Tests every byte of the RGB and RGBA conversions, which share one row loop, for each colorspace and depth.
+  (def test-rgbx-conversions () -> bool
+    (and (converts-to? 2 1 8 'gray (list 7 200) (list 7 7 7 200 200 200) (list 7 7 7 255 200 200 200 255))
+         (converts-to? 2 2 8 'gray-alpha (list 7 9 200 3) (list 7 7 7 200 200 200) (list 7 7 7 9 200 200 200 3))
+         (converts-to? 2 3 8 'rgb (list 1 2 3 4 5 6) (list 1 2 3 4 5 6) (list 1 2 3 255 4 5 6 255))
+         (converts-to? 2 4 8 'rgba (list 1 2 3 4 5 6 7 8) (list 1 2 3 5 6 7) (list 1 2 3 4 5 6 7 8))
+         (converts-to? 2 4 8 'cmyk (list 50 100 150 40 0 255 0 0) (list 173 131 89 255 0 255) (list 173 131 89 255 255 0 255 255))
+         (converts-to? 1 1 16 'gray (list 7 8) (list 7 8 7 8 7 8) (list 7 8 7 8 7 8 255 255))
+         (converts-to? 1 2 16 'gray-alpha (list 7 8 9 10) (list 7 8 7 8 7 8) (list 7 8 7 8 7 8 9 10))
+         (converts-to? 2 3 16 'rgb (list 1 2 3 4 5 6 7 8 9 10 11 12) (list 1 2 3 4 5 6 7 8 9 10 11 12)
+                       (list 1 2 3 4 5 6 255 255 7 8 9 10 11 12 255 255))
+         (converts-to? 2 4 16 'rgba (list 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16) (list 1 2 3 4 5 6 9 10 11 12 13 14)
+                       (list 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16))
+         (converts-to? 1 4 16 'cmyk (list 50 50 100 100 150 150 40 40) (list 173 133 131 50 88 224) (list 173 133 131 50 88 224 255 255))))
+
+)
