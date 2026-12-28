@@ -1570,7 +1570,10 @@ $x12(call\"rt_acr_lib_precheck\")(progn(call-void\"rt_lib_lock_acquire\")($x48(s
   (if (null irs) (reverse acc) (xa-acr-coff-io-irs (cdr irs) m (cons (xa-acr-coff-io-ir (car irs) m nil) acc))))
 
 ;; Only length queries and bounds-checked copies from registered views can use the stock
-;; descriptor routines here. Calls that touch native descriptors go through the dirty pool.
+;; descriptor routines here. Calls that touch native descriptors go through the dirty pool. Reading the
+;; environment is not I/O: kernel32 copies it out of this process under its own lock, no handle is
+;; involved and nothing can wait on a disk, a pipe or a peer, so an actor may call it where it runs, as
+;; it already calls sys_argv and sys_random_bytes.
 (def- xa-acr-coff-stock-denied (s)
   (or (and (string-eq-at s 0 "fd_")
            (not (member s '("fd_mmap_len" "fd_mmap_read_u8" "fd_mmap_read_i64" "fd_mmap_read_i64_vec"
@@ -1580,7 +1583,8 @@ $x12(call\"rt_acr_lib_precheck\")(progn(call-void\"rt_lib_lock_acquire\")($x48(s
       (string-eq-at s 0 "shm_") (string-eq-at s 0 "node_") (string-eq-at s 0 "unix_")
       (string-eq-at s 0 "mmap_") (string-eq-at s 0 "ffi_") (string-eq-at s 0 "xa_jit_")
       (equal s "secret_slot_from_ffi") (equal s "bytes_write_file") (equal s "append_file")
-      (and (string-eq-at s 0 "sys_") (not (equal s "sys_argv")) (not (equal s "sys_random_bytes")))))
+      (and (string-eq-at s 0 "sys_") (not (equal s "sys_argv")) (not (equal s "sys_random_bytes"))
+           (not (equal s "sys_getenv")))))
 
 ;; Inspect resolved machine references, not source spellings: tails, closure labels and optional hooks
 ;; share the same policy, but a user function named like a builtin has its own mangled label.

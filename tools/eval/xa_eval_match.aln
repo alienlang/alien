@@ -1650,6 +1650,7 @@
 (xae-def-b-cap xae-b-sys-lstat "sys-lstat" !fs-ro sys-lstat str)
 (xae-def-b-cap xae-b-sys-readlink "sys-readlink" !fs-ro sys-readlink str)
 (xae-def-b-cap xae-b-sys-getcwd "sys-getcwd" !fs-ro sys-getcwd)
+(xae-def-b-cap xae-b-sys-getenv "sys-getenv" !exec sys-getenv str)
 (xae-def-b-cap xae-b-sys-mkdir "sys-mkdir" !fs sys-mkdir str)
 (xae-def-b-cap xae-b-sys-rename "sys-rename" !fs sys-rename str str)
 (xae-def-b-cap xae-b-sys-unlink "sys-unlink" !fs sys-unlink str)

@@ -543,7 +543,7 @@
                               (if (< wrc 0) (progn (call-void "rt_w1s_io_err") (ret (nil)))) (ret (true))))))))) '($__0 $__1) (xa-air-rt-w1s-sb-mem-chk 'msz '(progn (call-void "rt_sandbox_mem_err") (ret (nil)))) unmap-bm)
       (xa-air-rt-w1s-stat-builtin (list "rt_b_sys_stat" 0)))))
 
-;; Part 9 of the xa-air-rt-w1s-os-io-routines Alien-S routine bundle: 6 routines.
+;; Part 9 of the xa-air-rt-w1s-os-io-routines Alien-S routine bundle: 7 routines.
 (def- xa-air-rt-w1s-os-io-routines-part-09 ()
   (list
     (xa-air-rt-w1s-stat-builtin (list "rt_b_sys_lstat" 1))
@@ -574,6 +574,21 @@
            (portable (if (or (< rc 2) (!= (zext i64 (load i8 buf 0)) 47))
                (progn (call-void "rt_w1s_io_err") (ret (nil))))))
          (ret (call "rt_w1s_str_from_buf" buf_i (- rc 1)))))
+    ;; Read one environment variable directly from the operating system, where the runtime can. Windows has
+    ;; no envp and no /usr/bin/env, so it answers here; every other target answers -38 and lib/sh keeps
+    ;; reading /usr/bin/env -0, which is what makes an unset name (nil) tellable from no reader at all. A
+    ;; name that cannot occur -- empty, holding a NUL, or holding an `=` past its first byte, as `=C:` does
+    ;; not -- is nil on every target.
+    '(routine "rt_b_sys_getenv" ((name val)) -> (val) (call-void "rt_w1s_chk_cap" 16)
+       (if (!= (and (val->i64 name) 7) 2) (progn (call-void "rt_err_not_str") (ret (nil))))
+       (if (!= (call "rt_w1s_str_has_nul" name) 0) (ret (nil)))
+       (let* ((obj i64 (- (val->i64 name) 2)) (n i64 (load i64 (i64->ptr obj) 8)) (i i64 1))
+         (if (or (== n 0) (and (== n 1) (== (zext i64 (load i8 (i64->ptr (+ obj 16)) 0)) 61))) (ret (nil)))
+         (while (< i n)
+           (if (== (zext i64 (load i8 (i64->ptr (+ obj 16)) i)) 61) (ret (nil)))
+           (set! i (+ i 1)))
+         (impl (windows (tailcall "rt_win_getenv" (+ obj 16)))
+           (portable (ret (fix-word (shl -38 3)))))))
     '(routine "rt_b_write_stdout" ((s val)) -> (val) (call-void "rt_w1s_chk_cap" 1)
       (let ((ws i64 (val->i64 s))) (if (!= (and ws 7) 2) (progn (call-void "rt_err_not_str") (ret (nil))))
         (let* ((so i64 (- ws 2)) (slen i64 (load i64 (i64->ptr so) 8))

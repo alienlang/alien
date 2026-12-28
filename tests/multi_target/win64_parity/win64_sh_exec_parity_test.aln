@@ -14,6 +14,8 @@
 ;;; runs are on drive T:, which holds only the Windows programs, as a real Windows drive would. Some are on Z:, where a lookup
 ;;; that names /usr/bin/env fails in another way. At last T: gets programs named \usr\bin\env.exe, \bin\pwd.exe and so on, which
 ;;; anybody could put on a real drive. No call may start one. The calls that need a tool answer the same on all three.
+;;; Reading the environment is the exception in that transcript: sys-getenv asks Windows directly, so getenv and
+;;; getenv-many give the real values on every drive and still start no planted program.
 ;;; The control builds lib/sh without the fix. It must fail on both drives, and it must start the planted programs.
 ;;;
 ;;; Other suites cover the parts below this one. win64_console_argv_test.aln passes raw command lines to one child, and
@@ -84,12 +86,15 @@
     (let* ((b (car bs)) (dir (cat (root env (h/build-win b)) "/" (kids-name))))
       (if (and (sh/mkdir-p dir) (sh/hardlink (h/file-of env b ".exe") (cat dir "/" (run-name b) (if (h/build-win b) ".exe" "")))) (place env (cdr bs)) (h/label b)))))
 
-;; What the fix changed in lib/sh, as the text now and the text before. The control puts the old text back everywhere.
+;; What the fix changed in lib/sh, as the text now and the text before. The control puts the old text back everywhere,
+;; and it also takes away the direct environment reader, because with that reader in place getenv would never ask a
+;; tool at all and the control could no longer show that the old library starts the planted printenv.
 (def- changes () -> (list (pair str str))
   (list (cons "(list \"env\" " "(list \"/usr/bin/env\" ") (cons "(sh-wrap-argv \"env\" " "(sh-wrap-argv \"/usr/bin/env\" ")
         (cons "(if direct \"env\" \"/usr/bin/env\")" "\"/usr/bin/env\"") (cons "(list \"printenv\" name)" "(list \"/usr/bin/printenv\" name)")
         (cons "(list \"pwd\" \"-P\")" "(list \"/bin/pwd\" \"-P\")") (cons "(list \"time\" \"-q\"" "(list \"/usr/bin/time\" \"-q\"")
         (cons "((equal ex (list 127 \"\" \"sys-exec: cannot execute 'env' (bare names resolve only in System32; use .\\\\x or an absolute path)\\n\")) (vec t argv \"\"))" "")
+        (cons "(if (numberp v) nil (cons t v))" "nil")
         (no-proc) (own-name)))
 
 ;; A path such as /proc/self/cwd with slashes means the file of Linux to Wine, on every drive. Windows has none, and then lib/sh asks pwd.
@@ -249,7 +254,8 @@
          (not (equal (fault want (vec 0 half "")) "")) (not (equal (fault half (vec 0 half "")) ""))
          (start-crash? (funcall crash "40001000" "40001000")) (not (start-crash? (funcall crash "40001000" "40001008"))) (not (start-crash? "")))))
 
-;; What a parent prints on Windows for the calls that need POSIX tools, on every drive. Nothing may start.
+;; What a parent prints on Windows for the calls that need POSIX tools, on every drive. Nothing may start. The two
+;; environment calls sit among them on purpose: they need no tool now, so they answer with the real values.
 (def- limits-want () -> str
   (let ((env " = (127 \"\" \"sys-exec: cannot execute 'env' (bare names resolve only in System32; use .\\\\x or an absolute path)\\n\")\n"))
     (cat "exec-env" env "exec-in-dir" env "exec-in-dir, environment" env
@@ -257,7 +263,7 @@
          "exec-ulimit-v" env "exec-env, a bare name" env "run-parallel, environment" env "run-parallel, directory" env
          "run-parallel, limit = (127 \"\" \"run-parallel: timeout not found (refusing to run without a time limit)\")\n"
          "exec-timed-rss, pin = (4 \"out 4\\n\" \"err 4\\n\")\nexec-timed-rss, pin and memory = (5 \"out 5\\n\" \"err 5\\n\") not measured\n"
-         "getenv = nil\ngetenv-many = 0\nmktemp-dir = nil\nmktemp-file = nil\nsys-which = nil\nwhich = nil\nfind-timeout = nil\nfind-lean = nil\n"
+         "getenv = \"plain\"\ngetenv-many = 2\nmktemp-dir = nil\nmktemp-file = nil\nsys-which = nil\nwhich = nil\nfind-timeout = nil\nfind-lean = nil\n"
          "find-gnu-time = nil\nsafe-exe-p = nil\nrm-rf-allowed-p = nil\ncomplete\n")))
 
 ;; What a parent prints on a drive for the spellings of a program.

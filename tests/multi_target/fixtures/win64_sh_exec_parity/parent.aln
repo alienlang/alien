@@ -289,7 +289,7 @@
     (limited "exec-timed-rss, pin" (sh/exec-timed-rss nil 0 (list child "both" "4") ""))
     (let ((both (sh/exec-timed-rss "/usr/bin/time" 0 (list child "both" "5") "")))
       (noted "exec-timed-rss, pin and memory" (cat (seen both) (if (null (at both 4)) " not measured" " measured"))))
-    ;; Questions about the environment and about tools have no answer without them.
+    ;; The environment reads directly from Windows, with no tool and no child. Questions about tools have no answer without them.
     (noted "getenv" (format-sexp (sh/getenv "EXEC_PLAIN")))
     (noted "getenv-many" (str (map-len (sh/getenv-many (list "EXEC_PLAIN" "EXEC_UTF8")))))
     (noted "mktemp-dir" (format-sexp (sh/mktemp-dir "exec")))

@@ -566,7 +566,7 @@
        "E:ALIEN_W11_CRLF=8,0:one\r\ntwo\n"
        "E:ALIEN_W11_LONG=5000,0:" (s/repeat "x" 5000) "\n"))
 
-;; Windows hands the block over correctly. Alien has no way to read it, which the lib/sh checks below pin.
+;; Windows hands the block over correctly, and the lib/sh checks below read the same block through Alien.
 (def- win-env ((rig Rig)) -> (list i64) (!io !fs-ro !fs !exec)
   (let* ((r (launch rig "probe.exe" "p.exe env" (env-block) "file" nil))
          (dup (launch rig "probe.exe" "p.exe env"
@@ -632,8 +632,8 @@
   (cat "(\"héllo 世界\" \"héllo 世界\" \"\" nil \"привет\" \"C:\\\\P (x86)\" \"C:\\\\work\" nil nil nil nil nil "
        "\"fallback\" (\"привет\" \"C:\\\\work\" t nil 3))\n"))
 
-;; lib/sh on stock Windows. The working directory and the paths built on it work now. The environment does not,
-;; and neither does starting a child, because the runtime exposes neither.
+;; lib/sh on stock Windows. The working directory, the paths built on it and the environment all work, the
+;; last through sys-getenv, while starting a child still does not.
 (def- win-sh ((rig Rig)) -> (list i64) (!io !fs-ro !fs !exec)
   (let* ((p (launch rig "sh.exe" "p.exe paths" nil "file" nil))
          (q (launch-in rig "sh.exe" "p.exe paths" nil "file" nil "T:\\sub\\deep" 60000))
@@ -648,11 +648,8 @@
                  (and (fx= (at u 0) 0)
                       (equal (at u 1) (win-paths-want "\\\\srv\\share\\a" "\\\\srv\\share\\a\\" "\\\\srv\\share\\" "\\\\srv\\share\\" nil)))
                  (saw u))
-        (add-res (chk-known "windows stock lib/sh getenv reads the environment"
-                   (and (fx= (at e 0) 0) (equal (at e 1) (win-sh-env-want)))
-                   (and (fx= (at e 0) 1) (equal (at e 1) "")
-                        (equal (at e 2) "LispError: File I/O error\nBacktrace:\n  at sh/getenv\n  at xa-cli-main\n"))
-                   "runtime and lib: sh/getenv execs /usr/bin/env -0, and stock Windows sys-exec raises a file I/O error, so a Windows program cannot read any variable, PATH included. A runtime builtin over GetEnvironmentVariableW is the fix, because folding case or guessing in lib/ would be wrong on POSIX"
+        (add-res (chk "windows stock lib/sh getenv reads the environment"
+                   (and (fx= (at e 0) 0) (equal (at e 1) (win-sh-env-want)) (equal (at e 2) ""))
                    (saw e))
           (chk-known "windows stock sys-exec returns what a nested child printed, or refuses by name"
             (or (and (fx= (at x 0) 0) (equal (at x 1) "(0 \"hi\\r\\n\" \"\")\n"))
@@ -662,52 +659,22 @@
             "runtime: stock Windows compiles sys-exec and then raises a bare file I/O error, where ACR on Windows starts the child"
             (saw x)))))))
 
-;; What the fixture prints when every lookup came back empty, so that a variable that is set looks unset.
-(def- sh-env-lost () -> str
-  "(nil nil nil nil nil nil nil nil nil nil nil nil \"fallback\" (nil nil nil nil 0))\n")
-
-;; Grade one run of the fixture's env mode: right for every value of env-block, lost when the run ended well and
-;; found none of them, and wrong for anything else, such as a crash, a message or only some of the values.
-(def- grade-sh-env (r) -> sym
-  (cond
-    ((not (and (fx= (at r 0) 0) (equal (at r 2) ""))) 'wrong)
-    ((equal (at r 1) (win-sh-env-want)) 'right)
-    ((equal (at r 1) (sh-env-lost)) 'lost)
-    (t 'wrong)))
-
-;; Planted answers for that grade, since only a Windows run would show them. A known gap must excuse the one answer
-;; it describes, not a lookup that finds some variables, folds no case, drops an empty value or fails.
-(def- sh-env-rule () -> (list i64) !io
-  (let* ((want (win-sh-env-want)) (lost (sh-env-lost)) (first (format-sexp (cdr (car (env-block)))))
-         (grade (lambda ((rc i64) (out str) (err str)) -> sym (grade-sh-env (vec rc out err))))
-         (swap (lambda ((old str) (new str)) -> sym (funcall grade 0 (s/replace-all want old new) ""))))
-    (chk "a lost environment is told apart from a right, a partial and a failed lookup"
-      (and (eq (funcall grade 0 want "") 'right) (eq (funcall grade 0 lost "") 'lost)
-           (eq (funcall grade 1 want "") 'wrong) (eq (funcall grade 1 lost "") 'wrong)
-           (eq (funcall grade 0 want "x") 'wrong) (eq (funcall grade 0 lost "x") 'wrong)
-           (eq (funcall grade 0 "" "") 'wrong) (eq (funcall grade 0 (cat lost lost) "") 'wrong)
-           (eq (funcall swap (cat first " " first) (cat first " nil")) 'wrong)
-           (eq (funcall swap " \"\" nil" " nil nil") 'wrong)
-           (eq (funcall swap "\"fallback\"" "nil") 'wrong)
-           (eq (funcall swap "t nil 3" "nil nil 2") 'wrong))
-      "wrong grade")))
-
 ;; lib/sh in an ACR program on Windows. It has to compile, because sys-exec and sys-readlink work there. The two
-;; sys-exec checks explain the lookup: children do start, but Windows has no /usr/bin/env, and lib/sh takes that
-;; status of 127 for an unset variable. Drive T: matters, because Wine would find the host's own env through Z:.
+;; sys-exec checks keep the old trap visible: children do start, but Windows has no /usr/bin/env, so a lookup
+;; that went through a child would read that 127 as an unset variable. sys-getenv is what answers instead.
+;; Drive T: matters, because Wine would find the host's own env through Z:.
 (def- win-acr-sh ((rig Rig)) -> (list i64) (!io !fs-ro !fs !exec)
   (let* ((x (launch rig "sh-acr.exe" "p.exe exec C:\\windows\\system32\\cmd.exe /c \"echo hi\"" nil "file" nil))
          (n (launch rig "sh-acr.exe" "p.exe exec /usr/bin/env -0" nil "file" nil))
-         (e (launch rig "sh-acr.exe" "p.exe env" (env-block) "file" nil))
-         (grade (grade-sh-env e)))
+         (e (launch rig "sh-acr.exe" "p.exe env" (env-block) "file" nil)))
     (->> (chk "windows ACR sys-exec returns what a nested child printed"
            (and (fx= (at x 0) 0) (equal (at x 1) "(0 \"hi\\r\\n\" \"\")\n") (equal (at x 2) "")) (saw x))
       (add-res (chk "windows ACR sys-exec gives 127 for /usr/bin/env, which Windows does not have"
                  (and (fx= (at n 0) 0) (equal (at n 2) "")
                       (equal (at n 1) "(127 \"\" \"sys-exec: cannot execute '/usr/bin/env'\\n\")\n"))
                  (saw n)))
-      (add-res (chk-known "windows ACR lib/sh getenv reads the environment" (eq grade 'right) (eq grade 'lost)
-                 "runtime and lib: sh/getenv execs /usr/bin/env -0 and then printenv, Windows has neither, and lib/sh reads the 127 as an unset variable. Every name is nil and sh/getenv-or answers its fallback without an error. A runtime builtin over GetEnvironmentVariableW that ACR accepts too is the fix"
+      (add-res (chk "windows ACR lib/sh getenv reads the environment"
+                 (and (fx= (at e 0) 0) (equal (at e 1) (win-sh-env-want)) (equal (at e 2) ""))
                  (saw e))))))
 
 ;;; A real console -------------------------------------------------------------------------------------
@@ -813,7 +780,6 @@
          (baseline (at (run-linux (cat (rig-tmp rig) "/child-stockO2") (list "cli") "") 1))
          (linux (->> (linux-variant rig baseline (variants) (list 0 0 0 0))
                   (add-res (skip-rule))
-                  (add-res (sh-env-rule))
                   (add-res (linux-sh rig "stock"))
                   (add-res (linux-sh rig "acr"))))
          (_w (build-variants rig "child" child t (variants)))

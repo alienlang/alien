@@ -457,6 +457,15 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 - Win64 ACR descriptors now support positional reads and writes without moving the sequential file
   cursor, and read-only mappings retain their length and contents after the descriptor closes.
 - The ML mobile AArch64 GCC ISA audit uses GCC's freestanding headers when the cross-libc sysroot is missing.
+- **Windows programs can read their environment.** The new `sys-getenv` builtin calls
+  `GetEnvironmentVariableW` in stock and ACR alike, and `sh/getenv`, `sh/getenv-or` and `sh/getenv-many`
+  now go through it there instead of asking `/usr/bin/env`, which Windows doesn't have. An ACR program
+  therefore stops reading every name as unset, and a stock one stops raising. Case folds the way Windows
+  does, while UTF-8 names and values, an empty value, `=C:` and long values stay exact. On a non-Windows
+  target that supports `!exec`, `sys-getenv` answers `-38` for any name that could occur, so `lib/sh` keeps
+  its exact POSIX spelling through `/usr/bin/env -0`. A name that can't occur there, such as `""`, returns
+  `nil` rather than `-38`, as it does on Windows. Targets without `!exec` (Wasm32 and Wasm32-WASI, Android,
+  iOS) reject the call while compiling.
 - The OS media gate's decisions moved from C to Typed Alien-S (`ext/audio_rt/native/adsp_os_media_gate.c`:
   118 to 96 lines, and the public header didn't change). Gate steps chase the ring's stored permit pointer and
   own every argument check, authorization, frame cap, and mute around the caller callbacks, because Alien-S

@@ -1,6 +1,6 @@
 ;;; tests/multi_target/fixtures/win64_console_sh.aln -- lib/sh from inside a child process
-;;; Run by platforms/win64_console_argv_test.aln on Linux and Windows, stock and ACR. On Windows the env mode
-;;; cannot find a variable yet, because lib/sh asks /usr/bin/env, and only ACR can start a child for exec.
+;;; Run by platforms/win64_console_argv_test.aln on Linux and Windows, stock and ACR. The env mode reads the
+;;; environment everywhere, through sys-getenv on Windows, and only ACR can start a child for exec there.
 
 (import sh :as sh)
 

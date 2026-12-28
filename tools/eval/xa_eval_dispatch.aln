@@ -356,6 +356,7 @@
     (sys-lstat (values (xae-b-sys-lstat arg-vals genv) genv))
     (sys-readlink (values (xae-b-sys-readlink arg-vals genv) genv))
     (sys-getcwd (values (xae-b-sys-getcwd arg-vals genv) genv))
+    (sys-getenv (values (xae-b-sys-getenv arg-vals genv) genv))
     (sys-mkdir (values (xae-b-sys-mkdir arg-vals genv) genv))
     (sys-rename (values (xae-b-sys-rename arg-vals genv) genv))
     (sys-rename-noreplace (xae-arity2 arg-vals "sys-rename-noreplace")
@@ -430,7 +431,7 @@
      (xae-dispatch-strbuf bname arg-vals genv))
     ((read-file mmap-file write-file write-stdout append-file read-line bytes-write-file
       spawn make-pid send recv recv-timeout monitor node-listen node-connect
-      sys-stat sys-lstat sys-readlink sys-getcwd sys-mkdir sys-rename sys-rename-noreplace sys-rename-exchange sys-unlink sys-readdir sys-readdir-result sys-exec
+      sys-stat sys-lstat sys-readlink sys-getcwd sys-getenv sys-mkdir sys-rename sys-rename-noreplace sys-rename-exchange sys-unlink sys-readdir sys-readdir-result sys-exec
       fd-fstat fd-fstatat fd-fsync fd-readdir fd-mkdirat fd-renameat2 fd-openat fd-unlinkat fd-close
       proc-spawn proc-write proc-read-line proc-wait
       f64 f64->int int string-to-number f64->str f64sqrt f64-floor f64-ceil f64-trunc f32-round f64-fma f32-fma f16-bits->f32 f32->f16-bits
@@ -612,7 +613,7 @@
                  fxand fxor fxxor fxshl fxshr
                  spawn self pidp make-pid send recv recv-timeout monitor
                  node-listen node-connect xa-jit-call
-                 sys-argv sys-stat sys-lstat sys-readlink sys-getcwd sys-mkdir sys-rename sys-unlink
+                 sys-argv sys-stat sys-lstat sys-readlink sys-getcwd sys-getenv sys-mkdir sys-rename sys-unlink
                  sys-time-ns sys-wall-seconds sys-readdir sys-exec proc-spawn proc-write proc-read-line proc-wait
                  pmap pmap-vec pfold force futurep
                  bytes-skip-ws bytes-scan-atom bytes-find-byte bytes-find-non-ascii bytes-find-html-special bytes-i64-at
@@ -658,7 +659,7 @@
                  print print-err bytes-write-file
                  spawn self make-pid send recv recv-timeout monitor
                  node-listen node-connect xa-jit-call
-                 sys-argv sys-stat sys-lstat sys-readlink sys-getcwd sys-mkdir sys-rename sys-unlink
+                 sys-argv sys-stat sys-lstat sys-readlink sys-getcwd sys-getenv sys-mkdir sys-rename sys-unlink
                  sys-time-ns sys-wall-seconds sys-readdir sys-exec proc-spawn proc-write proc-read-line proc-wait xa-try
                  sys-fd-read-ptr sys-fd-read-exact-ptr sys-fd-write-ptr
                  sys-fd-read-bytes sys-fd-write-bytes))))

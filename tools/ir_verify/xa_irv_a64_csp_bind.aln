@@ -819,7 +819,7 @@
                       "rt_b_string_to_number" "rt_b_string_to_symbol" "rt_b_stringp" "rt_b_sub" "rt_b_substring" "rt_b_sym"
                       "rt_b_symbol_to_string" "rt_b_symbolp" "rt_b_sys_argv" "rt_b_sys_eaccess_x" "rt_b_sys_eaccess_x_status" "rt_b_sys_exec" "rt_b_sys_fd_read_bytes"
                       "rt_b_sys_fd_read_exact_ptr" "rt_b_sys_fd_read_ptr" "rt_b_sys_fd_write_bytes" "rt_b_sys_fd_write_ptr"
-                      "rt_b_sys_getcwd" "rt_b_sys_lstat" "rt_b_sys_mkdir" "rt_b_sys_random_bytes" "rt_b_sys_readdir" "rt_b_sys_readdir_result"
+                      "rt_b_sys_getcwd" "rt_b_sys_getenv" "rt_b_sys_lstat" "rt_b_sys_mkdir" "rt_b_sys_random_bytes" "rt_b_sys_readdir" "rt_b_sys_readdir_result"
                       "rt_b_sys_readlink" "rt_b_sys_rename" "rt_b_sys_rename_exchange" "rt_b_sys_rename_noreplace" "rt_b_sys_stat" "rt_b_sys_time_ns" "rt_b_sys_unlink"
                       "rt_b_sys_wall_seconds"
                       "rt_b_u64" "rt_b_u64_to_i64" "rt_b_u64_not" "rt_b_u64_bswap"

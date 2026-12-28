@@ -667,7 +667,7 @@
 
 ;; Builtin table partition (`sy*`): symbol conversions and Linux filesystem/process syscalls.
 (def- xa-builtin-info-sy (name)
-  (xa-bi-tbl name " sym:1 symbolp:1 symbol-to-string:1 sys-argv:0 sys-stat:1 sys-random-bytes:1 sys-lstat:1 sys-eaccess-x:1 sys-eaccess-x-status:1 sys-readlink:1 sys-getcwd:0 sys-mkdir:1 sys-rename:2 sys-rename-noreplace:2 sys-rename-exchange:2 sys-unlink:1 sys-time-ns:0 sys-wall-seconds:0 sys-readdir:1 sys-readdir-result:1 sys-exec:2 sys-fd-read-ptr:3 sys-fd-read-exact-ptr:3 sys-fd-write-ptr:3 sys-fd-read-bytes:2 sys-fd-write-bytes:4 "))
+  (xa-bi-tbl name " sym:1 symbolp:1 symbol-to-string:1 sys-argv:0 sys-stat:1 sys-random-bytes:1 sys-lstat:1 sys-eaccess-x:1 sys-eaccess-x-status:1 sys-readlink:1 sys-getcwd:0 sys-getenv:1 sys-mkdir:1 sys-rename:2 sys-rename-noreplace:2 sys-rename-exchange:2 sys-unlink:1 sys-time-ns:0 sys-wall-seconds:0 sys-readdir:1 sys-readdir-result:1 sys-exec:2 sys-fd-read-ptr:3 sys-fd-read-exact-ptr:3 sys-fd-write-ptr:3 sys-fd-read-bytes:2 sys-fd-write-bytes:4 "))
 
 ;; Builtin table partition (`sl*`): zero-copy string slice primitives.
 (def- xa-builtin-info-sl (name)

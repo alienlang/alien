@@ -1,0 +1,107 @@
+;;; tests/multi_target/fixtures/win64_acr_sh_getenv.aln -- the environment from inside a child process
+;;; Run by platforms/win64/win64_acr_sh_getenv_test.aln. Mode env prints what sys-getenv and lib/sh make of one
+;;; exact environment block, mode actor reads a long value from spawned actors, and mode linux shows that
+;;; the runtime has no reader there while lib/sh still answers through /usr/bin/env.
+
+(import sh :as sh)
+(import str :as s)
+
+;; UTF-8 test data as hex, so this source stays ASCII while the bytes under test do not.
+(def- utf8 ((hex str)) -> str (let ((v (s/hex-to-bytes hex))) (if (stringp v) v (error (cat "bad hex " hex)))))
+
+;; "hello" with accents and CJK, the main value of the block.
+(def- utf8-hello () -> str (utf8 "68c3a96c6c6f20e4b896e7958c"))
+
+;; Cyrillic value of the accented name.
+(def- utf8-privet () -> str (utf8 "d0bfd180d0b8d0b2d0b5d182"))
+
+;; Accented name, and the same name in upper case for case folding.
+(def- utf8-cle () -> str (utf8 "436cc3a9"))
+
+;; Upper-case form of the accented name.
+(def- utf8-cle-upper () -> str (utf8 "434cc389"))
+
+;; Two bytes of accent and one plain byte, repeated into the long value.
+(def- utf8-ex () -> str (utf8 "c3a978"))
+
+;; Value the suite puts in ALIEN_W94_LONG, built here again so a shortened or altered copy cannot pass.
+(def- long-want () -> str (cat (s/repeat (utf8-ex) 6000) (utf8-hello)))
+
+;; Length and exactness of one value, or nil, since printing a long value would bury the check.
+(def- shape ((v any) (want str)) -> any
+  (if (stringp v) (list (len v) (equal v want)) v))
+
+;; What sys-getenv and lib/sh see in the block the launcher passed.
+(def- report () -> any !exec
+  (list (sys-getenv "ALIEN_W94_A")
+        (sys-getenv "alien_w94_a")
+        (sys-getenv "ALIEN_W94_EMPTY")
+        (sys-getenv "ALIEN_W94_MISSING")
+        (sys-getenv (utf8-cle))
+        (sys-getenv (utf8-cle-upper))
+        (sys-getenv "ProgramFiles(x86)")
+        (sys-getenv "=C:")
+        (sys-getenv "A B")
+        (sys-getenv "-x")
+        (sys-getenv "ALIEN_W94_EQ")
+        (sys-getenv "ALIEN_W94_CRLF")
+        (sys-getenv "A=B")
+        (sys-getenv "=")
+        (sys-getenv "")
+        (sys-getenv (cat "A" (bytes-byte 0) "B"))
+        (sys-getenv (bytes-byte 255))
+        (funcall sys-getenv "ALIEN_W94_A")
+        (shape (sys-getenv (s/repeat "N" 600)) "long-name")
+        (shape (sys-getenv "ALIEN_W94_B1023") (s/repeat "x" 1023))
+        (shape (sys-getenv "ALIEN_W94_B1024") (s/repeat "x" 1024))
+        (shape (sys-getenv "ALIEN_W94_LONG") (long-want))
+        (sh/getenv "ALIEN_W94_A")
+        (sh/getenv "alien_w94_a")
+        (sh/getenv "ALIEN_W94_EMPTY")
+        (sh/getenv "ALIEN_W94_MISSING")
+        (sh/getenv (utf8-cle))
+        (sh/getenv "=C:")
+        (sh/getenv "-x")
+        (sh/getenv-or "ALIEN_W94_MISSING" "fallback")
+        (sh/getenv-or "ALIEN_W94_EMPTY" "fallback")
+        (shape (sh/getenv "ALIEN_W94_LONG") (long-want))
+        (let ((m (sh/getenv-many (list (utf8-cle) "=C:" "ALIEN_W94_EMPTY" "ALIEN_W94_MISSING" "A=B" "ALIEN_W94_LONG"))))
+          (list (get m (utf8-cle)) (get m "=C:") (has m "ALIEN_W94_EMPTY") (has m "ALIEN_W94_MISSING")
+                (shape (get m "ALIEN_W94_LONG") (long-want)) (len m)))
+        (len (sh/getenv-many (list "A=B" "")))
+        (len (sh/getenv-many nil))))
+
+;; One actor: read the long value again and again, with allocation between reads, and report the total.
+(def- reader ((parent pid) (left i64) (acc i64)) (!actors !exec)
+  (if (<= left 0)
+    (send parent acc)
+    (let ((v (sh/getenv "ALIEN_W94_LONG")))
+      (reader parent (- left 1) (+ acc (if (and (stringp v) (equal v (long-want))) (len v) -1000000))))))
+
+;; Spawn readers left to go, then collect that many answers.
+(def- spawn-readers ((me pid) (left i64)) -> any (!actors !exec)
+  (if (<= left 0) nil (progn (spawn reader (list me 40 0)) (spawn-readers me (- left 1)))))
+
+;; Collect left answers into a sorted-looking report: how many, and whether every one was exact.
+(def- collect ((left i64) (want i64) (ok bool)) -> any !actors
+  (if (<= left 0) (list ok want)
+    (let ((v (recv))) (collect (- left 1) want (and ok (equal v want))))))
+
+;; Entry point: env, actor, or linux.
+(def xa-cli-main () -> i64 (!io !exec !actors)
+  (let ((mode (car (cdr (sys-argv)))))
+    (cond
+      ((equal mode "actor")
+       (let ((me (self)))
+         (spawn-readers me 8)
+         (print (format-sexp (collect 8 (* 40 (len (long-want))) t))))
+       0)
+      ((equal mode "linux")
+       (print (format-sexp
+                (list (sys-getenv "ALIEN_W94_A") (sys-getenv "") (sys-getenv "A=B")
+                      (sh/getenv "ALIEN_W94_A") (sh/getenv "alien_w94_a") (sh/getenv "ALIEN_W94_EMPTY")
+                      (sh/getenv "ALIEN_W94_MISSING")
+                      (let ((m (sh/getenv-many (list "ALIEN_W94_A" "ALIEN_W94_EMPTY" "ALIEN_W94_MISSING"))))
+                        (list (get m "ALIEN_W94_A") (has m "ALIEN_W94_EMPTY") (len m))))))
+       0)
+      (t (print (format-sexp (report))) 0))))
