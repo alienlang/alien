@@ -9,9 +9,7 @@ import {
 
 export const ADSP_RACK_LATENCY = 512, ADSP_SWAP_FADE_FRAMES = 64;
 const SHADOW = 0, MIRROR = 1, HAS_SHADOW = 2, PROD = 3, CONS = 4, isInt = Number.isInteger, isArr = Array.isArray;
-const POS_NAME = [112, 111, 115, 105, 116, 105, 111, 110];
-
-let cursorModule, cursorHelperDisabled = false;
+let cursorModule, positionModule, cursorHelperDisabled = false;
 
 // Raised cosine with exact endpoints.
 export function buildSwapFadeTable() {
@@ -104,60 +102,13 @@ function buildStrictBankMap(banksA, banksB, nBanksA, nBanksB) {
   return out;
 }
 
-// Validate Wasm bytes for `position: () -> i32` when compiling raw `wasmBytes` without the Wasm helper.
-export function hasI32PositionExport(b) {
-  if (!(b instanceof Uint8Array) || !WebAssembly.validate(b)) return false;
-  let o = 8, lim = b.length, found = false;
-  const u = (sig) => {
-    let n = 0, s = 0, c;
-    do {
-      if (o >= lim) return -1;
-      c = b[o++];
-      if (s === 28 && (sig ? (c & 0xf0) && (c & 0xf0) !== 0x70 : c & 0xf0)) return -1;
-      n |= (c & 127) << s; s += 7;
-    } while (c & 128);
-    return n >>> 0;
-  };
-  const vt = () => { const t = o < lim ? b[o++] : -1; return (t === 0x63 || t === 0x64) && u(1) < 0 ? -1 : t; };
-  const skip = (m) => { let r = -1; for (let i = 0; i < m; i++) { const t = vt(); if (t < 0) return -2; if (!i) r = t; } return r; };
-  const types = [], fns = [];
-  while (o < b.length) {
-    const id = b[o++], len = u(), end = o + len;
-    if (len < 0 || end > b.length) return false;
-    lim = end;
-    if (id === 1 || id === 2 || id === 3 || id === 7) {
-      let n = u();
-      if (n < 0) return false;
-      while (n-- > 0) {
-        if (id === 1) {
-          if (o >= lim || b[o++] !== 0x60) return false; // 0x60 functypes only
-          const np = u(); if (np < 0 || skip(np) === -2) return false;
-          const nr = u(), r0 = nr < 0 ? -2 : skip(nr); if (r0 === -2) return false;
-          types.push(!np && nr === 1 && r0 === 0x7f);
-        } else if (id === 2) {
-          for (let i = 0; i < 2; i++) { const l = u(); if (l < 0 || (o += l) > lim) return false; }
-          if (o >= lim) return false;
-          const k = b[o++];
-          if (k === 0) { const t = u(); if (t < 0) return false; fns.push(t); }
-          else if (k === 1 || k === 2) { if ((k === 1 && vt() < 0) || o >= lim) return false; const f = b[o++]; if (u() < 0 || ((f & 1) && u() < 0)) return false; }
-          else if (k === 3) { if (vt() < 0 || ++o > lim) return false; }
-          else if (k === 4) { if (++o >= lim || u() < 0) return false; }
-          else return false;
-        } else if (id === 3) { const t = u(); if (t < 0) return false; fns.push(t); }
-        else {
-          const nl = u(), no = o; if (nl < 0 || (o += nl) >= lim) return false;
-          const k = b[o++], idx = u(); if (idx < 0) return false;
-          if (nl === 8 && POS_NAME.every((c, j) => b[no + j] === c)) {
-            if (k !== 0 || idx >= fns.length || !types[fns[idx]]) return false;
-            found = true;
-          }
-        }
-      }
-      if (o !== end) return false;
-    }
-    o = end; lim = b.length;
-  }
-  return found;
+// Link an already-instantiated Wasm export as `() -> i32`, without invoking it. Compile denial fails closed.
+export function hasI32PositionExport(p) {
+  try {
+    positionModule ??= new WebAssembly.Module(new Uint8Array([0,97,115,109,1,0,0,0,1,5,1,96,0,1,127,2,7,1,1,109,1,112,0,0]));
+    new WebAssembly.Instance(positionModule, { m: { p } });
+    return true;
+  } catch (_) { return false; }
 }
 
 function applyCompDelay(srcV, rings, wp0, delay, dstV, frames) {
@@ -290,8 +241,8 @@ export function createAdspProcessorClass(BaseClass, getSampleRate, getCurrentFra
         if (!ex.position.length) {
           cursors = isSab ? this._bindCursors(ex) : null;
           if (cursors) cursors.s(prodIdx, cursors.l(prodIdx), cursors.h.value);
-          // Check raw bytes when no helper is active (unshared or CSP-blocked); opaque wasmModule cannot reflect result types.
-          if (cursors || !raw || hasI32PositionExport(raw)) {
+          // Raw bytes compiled here; link their actual export when no cursor helper is active.
+          if (cursors || !raw || hasI32PositionExport(ex.position)) {
             const p = cursors ? cursors.p() : ex.position();
             valid = p === (p | 0);
           }
