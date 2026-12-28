@@ -1,0 +1,93 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
+;;; tests/multi_target/win64_parity/win64_lang_web_mods_parity_test.aln -- language
+;;; text, web admission and WebSocket codecs print the same bytes on Linux and Windows x64
+;;; Earlier suites already touch several of these libraries: win64_data_text_parity
+;;; covers FST search, regex and TOML, win64_http_wire_codec_parity covers the
+;;; already-landed WebSocket frame codec, and win64_formats_parsers_parity covers
+;;; CSP, Sec-URL and CIDR. What is new here is the remainder under the language,
+;;; web and WebSocket names: the sorted-key trie of lib/text/automata_trie,
+;;; strict UTF-8 of lib/unicode_mods/unicode_utf8, WHATWG CORS, CORP and SRI of
+;;; lib/browser/cors, and the RFC 6455 client codec plus symmetric 6-byte envelope
+;;; of lib/os/net_proto_mods/net_ws_codec. Those files do not live under
+;;; lib/lang_mods, lib/web_mods or lib/ws_mods, which do not exist in this tree,
+;;; so the header names the actual paths. Their wire and admission decisions get
+;;; the malformed inputs, exact limits and refusals a single round trip never
+;;; exercises. Each program checks its whole answer against values known from the
+;;; specification, so it can not pass by making the same mistake on both targets.
+;;; Exact edges named: CORS per-value 128 versus 129 and aggregate 8 times 128
+;;; versus 9 times 128, trie text 3 versus 4, bytes 3 versus 4, lanes 500 for
+;;; 99 versus 100, count 257 versus 258, WebSocket quota 7 versus 8 and 10
+;;; versus 11, length 5 with 126, spill 5 versus 6, head 16351 versus 16352.
+;;; Each refusal breaks one rule with the rest valid. Limits without an exact
+;;; pair are one-sided: UTF-8 max-bytes only prints its value, and invalid
+;;; limit fields each stand alone. Every fixture prints its group total and
+;;; fails when a group is dropped. Output on Linux at -O1 is then compared byte
+;;; for byte with Linux at -O2 and with stock Windows programs at -O1 and -O2.
+;;; UTF-8 coverage is dec, bad-len, cp-len, valid-to, count-cps, sanitize,
+;;; scalar?, cp2, cp3, ok3, prev-start, max-bytes, limit-error, w2?, w3? and w4?.
+;;; Not covered are push-cp, push-cp3, flush-prefix, quick?, ascii-step,
+;;; ascii-step7, ascii-skip, ascii-start, short-ascii-to, valid-count and w3x2?.
+;;; Not covered are also 1 MiB message, 256 fragments, 128 header lines, reason 123,
+;;; close 125, header value 4096 and repair 64 MiB.
+;;; automata_limits covers automata-limits, default limits, validity, the four accessors,
+;;; common-prefix, byte-compare and sort-offsets (insertion-sort path only; the radix path
+;;; and 3 field checks do not run).
+;;; Usage: build/alien-run --lib-dir lib --lib-dir tests/multi_target tests/multi_target/win64_parity/win64_lang_web_mods_parity_test.aln [--no-skip]
+;;; win64_parity_harness.aln finds the tools, builds, links, runs and compares, stops Wine and cleans up, also after a signal. Its
+;;; header has the variables, the exit codes and when a missing tool is a skip. The Linux programs always run, and the Windows
+;;; objects are always compiled and checked.
+
+(import mt_test_helpers :only (tally3-check))
+(import sh :as sh)
+(import win64_parity_harness :as h)
+
+;; Programs of this suite, slowest compile first.
+(def- programs () -> (list str)
+  (list "cors" "ws_codec" "trie" "utf8"))
+
+;; Directory of the programs.
+(def- fixtures () -> str "tests/multi_target/fixtures/win64_lang_web_mods_parity")
+
+;; Damaged copies that `h/tampered-ok` does not have: one more byte, a lost first
+;; line, and nothing at all.
+(def- damaged ((out str)) -> (list str)
+  (let ((nl (string-find out "\n" 0)))
+    (list (cat out "x") (if (fx< nl 0) "" (sub out (fx+ nl 1) (len out))) "")))
+
+;; True when the comparison refuses each of the texts.
+(def- refused? ((out str) (texts (list str))) -> bool
+  (or (null texts) (and (not (h/same-bytes? out (car texts))) (refused? out (cdr texts)))))
+
+;; Negative control: the comparison must refuse damaged copies of the output of each build.
+(def- check-damage ((st (list i64)) (env h/Env) (bs (list h/Build))) -> (list i64) (!io !fs-ro !try)
+  (if (null bs) st
+    (let* ((b (car bs)) (out (sh/read-file-or (h/file-of env b ".run.out") "")))
+      (check-damage (tally3-check st (cat (h/label b) " fails when its output is changed")
+                      (and (h/tampered-ok out) (refused? out (damaged out)))) env (cdr bs)))))
+
+;; The same control through `h/same?`, which prints the difference it found. The
+;; byte counts below are that report, so a comparison that quietly accepted a
+;; longer transcript would fail here even if `same-bytes?` still refused it.
+(def- check-damage-printing ((st (list i64)) (env h/Env) (bs (list h/Build))) -> (list i64) (!io !fs-ro !try)
+  (if (null bs) st
+    (let* ((b (car bs)) (out (sh/read-file-or (h/file-of env b ".run.out") "")))
+      (print (cat "    negative control, " (h/label b) " with one byte added:"))
+      (check-damage-printing
+        (tally3-check st (cat (h/label b) " longer transcript is refused with a report")
+          (and (fx>= (len out) 64) (not (h/same? out (cat out "x"))))) env (cdr bs)))))
+
+;; Compile everything, run the Linux programs, then link and run the Windows programs as far as the tools allow. When a tool is
+;; missing, the harness counts the skip.
+(def- suite ((env h/Env) (tools h/Tools)) -> (list i64) (!io !fs !fs-ro !exec !actors !try)
+  (let* ((names (programs)) (l1 (h/builds names "-O1" nil)) (l2 (h/builds names "-O2" nil)) (w1 (h/builds names "-O1" t)) (w2 (h/builds names "-O2" t))
+         (wins (append w1 w2)) (all (append w2 l2 w1 l1)) (st1 (h/check-compiled (list 0 0 0) env all (h/compile-all env (fixtures) all)))
+         (ref (h/references st1 env l1 (map)))
+         (st2 (check-damage-printing (check-damage (h/check-outputs (car ref) env l2 nil nil (cdr ref)) env (append l1 l2)) env l1)))
+    (if (not (equal (h/tools-no-linker tools) "")) st2
+      (let ((st3 (h/link-all st2 env wins tools)))
+        (if (not (equal (h/tools-no-runner tools) "")) st3
+          (check-damage (h/check-outputs st3 env wins (h/wine-vars env tools) (list (h/tools-runner tools)) (cdr ref)) env wins))))))
+
+;; Exit code as for every suite of the harness. Its commands have 520 seconds.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (h/suite-main "win64_lang_web_mods_parity" (cdr (sys-argv)) 520 suite))

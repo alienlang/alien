@@ -1,0 +1,108 @@
+;;; Strict UTF-8 decoding and repair for win64_lang_web_mods_parity_test.aln.
+;;; The valid vectors are Unicode 16.0 Table 3-7 by hand and the repair vectors
+;;; are the maximal-subpart rule of Unicode 16.0 Section 3.9, which Python
+;;; bytes.decode with replace follows: one U+FFFD per maximal subpart, never
+;;; per byte. Each refusal breaks one rule alone: F0 80 overlong, bad
+;;; continuation after C2, E2 82 and F0 9F 98, surrogate, past U+10FFFF.
+
+(import result :as res)
+(import unicode_utf8 :as u)
+(import lw_show :as w)
+
+;; Valid scalars with their dec values (cp * 8 + byte length).
+(def- scalars () -> str
+  (w/check "utf8 scalars"
+    (list (u/dec "a" 0 1) (u/dec (w/unhex "c280") 0 2) (u/dec (w/unhex "dfbf") 0 2)
+          (u/dec (w/unhex "e0a080") 0 3) (u/dec (w/unhex "efbfbd") 0 3)
+          (u/dec (w/unhex "f0908080") 0 4) (u/dec (w/unhex "f48fbfbf") 0 4)
+          (u/dec (w/unhex "c3a9") 0 2) (u/dec (w/unhex "e282ac") 0 3) (u/dec (w/unhex "f09f9880") 0 4)
+          (u/dec "ab" 1 2) (u/scalar? 0) (u/scalar? 1114111)
+          (u/scalar? 55295) (u/scalar? 57344) (u/scalar? 1114112) (u/scalar? 55296)
+          (u/scalar? 57343) (u/scalar? -1) (u/cp2 194 128) (u/cp3 224 160 128)
+          (u/cp3 239 191 189) (u/cp-len 0) (u/cp-len 127) (u/cp-len 128) (u/cp-len 2047)
+          (u/cp-len 2048) (u/cp-len 65535) (u/cp-len 65536) (u/cp-len 1114111))
+    (list 777 1026 16378 16387 524267 524292 8912892 1866 66915 1028100
+          785 t t t t nil nil nil nil 128 2048 65533 1 1 2 2 3 3 4 4)))
+
+;; First-byte edges of the three-byte gate: E0 needs A0..BF, ED needs 80..9F.
+(def- ok3s () -> str
+  (w/check "utf8 three-byte gate"
+    (list (u/ok3 224 159) (u/ok3 224 160) (u/ok3 237 159) (u/ok3 237 160)
+          (u/ok3 225 128) (u/ok3 225 191) (u/ok3 225 192))
+    (list nil t t nil t t nil)))
+
+;; Every ill-formed class decodes to -1 at its lead, including F0 80 overlong.
+(def- bad-decs () -> str
+  (w/check "utf8 refusals"
+    (list (u/dec (w/unhex "c080") 0 2) (u/dec (w/unhex "c1bf") 0 2)
+          (u/dec (w/unhex "e08080") 0 3) (u/dec (w/unhex "e09fbf") 0 3)
+          (u/dec (w/unhex "eda080") 0 3) (u/dec (w/unhex "edbfbf") 0 3)
+          (u/dec (w/unhex "f4908080") 0 4) (u/dec (w/unhex "f5808080") 0 4)
+          (u/dec (w/unhex "f0808080") 0 4) (u/dec (w/unhex "f08fbfbf") 0 4)
+          (u/dec (w/unhex "c220") 0 2) (u/dec (w/unhex "e28220") 0 3)
+          (u/dec (w/unhex "f09f9820") 0 4) (u/dec (w/unhex "80") 0 1)
+          (u/dec (w/unhex "c2") 0 1)
+          (u/dec (w/unhex "e282") 0 2) (u/dec (w/unhex "f09f98") 0 3)
+          (u/dec (w/unhex "ff") 0 1) (u/dec (w/unhex "61c3") 1 2)
+          (u/dec (w/unhex "61c3a9") 1 3) (u/dec (w/unhex "61e282") 1 3))
+    (list -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 1866 -1)))
+
+;; Prefix ends and counts with slices, 8-byte bad text and good after bad.
+(def- ranges () -> str
+  (w/check "utf8 ranges"
+    (list (u/valid-to "" 0 0) (u/valid-to "a" 0 1) (u/valid-to (w/unhex "c3a9") 0 2)
+          (u/valid-to (w/unhex "61c3") 0 2)
+          (u/valid-to (w/unhex "e282ac") 0 3) (u/valid-to (w/unhex "e282") 0 2)
+          (u/valid-to (w/unhex "80") 0 1) (u/valid-to (w/unhex "61e282") 0 3)
+          (u/valid-to (w/unhex "f09f9880") 0 4) (u/valid-to (w/unhex "f09f98") 0 3)
+          (u/count-cps "" 0 0 0) (u/count-cps "a" 0 1 0) (u/count-cps (w/unhex "c3a9") 0 2 0)
+          (u/count-cps (w/unhex "61e282acf09f9880") 0 8 0)
+          (u/valid-to (w/unhex "61c3a9") 1 3) (u/valid-to (w/unhex "61c3a9") 1 2)
+          (u/valid-to (w/unhex "61c3a9") 0 1) (u/valid-to (w/unhex "61c3a9") 0 2)
+          (u/count-cps (w/unhex "61c3a9") 1 3 0) (u/count-cps (w/unhex "61c3a9") 0 1 0)
+          (u/valid-to (w/unhex "616161616161616180") 0 9) (u/valid-to (w/unhex "616161616161616161") 0 9)
+          (u/valid-to (w/unhex "eda0806161616161") 0 8)
+          (u/count-cps (w/unhex "616161616161616180") 0 9 0) (u/count-cps (w/unhex "616161616161616161") 0 9 0)
+          (u/valid-to (w/unhex "8061") 1 2) (u/count-cps (w/unhex "8061") 1 2 0)
+          (u/dec (w/unhex "8061") 1 2) (u/dec (w/unhex "c08061") 2 4))
+    (list 0 1 2 1 3 0 0 1 4 0 0 1 1 3 3 1 1 1 1 1 8 9 0 8 9 2 1 777 777)))
+
+;; Maximal subparts with good text after bad, from Python replace.
+(def- repairs () -> str
+  (w/check "utf8 repair"
+    (list (u/sanitize "") (u/sanitize "a") (u/sanitize (w/unhex "c3a9"))
+          (u/sanitize (w/unhex "80")) (u/sanitize (w/unhex "c080")) (u/sanitize (w/unhex "e08080"))
+          (u/sanitize (w/unhex "eda080")) (u/sanitize (w/unhex "e282")) (u/sanitize (w/unhex "f09f98"))
+          (u/sanitize (w/unhex "f4908080")) (u/sanitize (w/unhex "ff")) (u/sanitize (w/unhex "61c3"))
+          (u/sanitize (w/unhex "8061")) (u/sanitize (w/unhex "616161616161616180")))
+    (list (res/Ok "") (res/Ok "a") (res/Ok (w/unhex "c3a9"))
+          (res/Ok (w/unhex "efbfbd")) (res/Ok (w/unhex "efbfbdefbfbd"))
+          (res/Ok (w/unhex "efbfbdefbfbdefbfbd")) (res/Ok (w/unhex "efbfbdefbfbdefbfbd"))
+          (res/Ok (w/unhex "efbfbd")) (res/Ok (w/unhex "efbfbd"))
+          (res/Ok (w/unhex "efbfbdefbfbdefbfbdefbfbd")) (res/Ok (w/unhex "efbfbd"))
+          (res/Ok (w/unhex "61efbfbd")) (res/Ok (w/unhex "efbfbd61"))
+          (res/Ok (w/unhex "6161616161616161efbfbd")))))
+
+;; Subpart lengths at each bad lead, and the state before a lead.
+(def- badlens () -> str
+  (w/check "utf8 subparts"
+    (list (u/bad-len (w/unhex "80") 0 1) (u/bad-len (w/unhex "c080") 0 2)
+          (u/bad-len (w/unhex "e08080") 0 3) (u/bad-len (w/unhex "eda080") 0 3)
+          (u/bad-len (w/unhex "e282") 0 2) (u/bad-len (w/unhex "f09f98") 0 3)
+          (u/bad-len (w/unhex "f4908080") 0 4) (u/bad-len (w/unhex "ff") 0 1)
+          (u/bad-len (w/unhex "f0808080") 0 4) (u/bad-len (w/unhex "c220") 0 2)
+          (u/bad-len (w/unhex "e28220") 0 3) (u/bad-len (w/unhex "f09f9820") 0 4)
+          (u/bad-len (w/unhex "c3a9") 0 2) (u/prev-start "ab" 1) (u/prev-start (w/unhex "61c3a9") 3)
+          (u/prev-start (w/unhex "61c3a9") 2) (u/max-bytes) (u/limit-error))
+    (list 1 1 1 1 2 3 1 1 1 1 2 3 2 0 1 1 67108864 "unicode: String length limit exceeded (limit 67108864 bytes)")))
+
+;; Word patterns only name the lead shape: overlong C0 still matches w2 while dec refuses it.
+(def- patterns () -> str
+  (w/check "utf8 word patterns"
+    (list (u/w2? 1633779906) (u/w2? 1633779904) (u/w2? 1633771873)
+          (u/w3? 1098948832) (u/w3? 1635819757) (u/w3? 1633771873)
+          (u/w4? 2155909360) (u/w4? 1633771873))
+    (list t t nil t t nil t nil)))
+
+(def xa-cli-main () -> i64 (!io !exec)
+  (w/finish (cat (scalars) (ok3s) (bad-decs) (ranges) (repairs) (badlens) (patterns)) 7))

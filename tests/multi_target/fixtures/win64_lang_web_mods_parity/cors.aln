@@ -1,0 +1,213 @@
+;;; WHATWG CORS, CORP and SRI gates for win64_lang_web_mods_parity_test.aln.
+;;; Safelist answers are WHATWG Fetch Section 3.2.2 by hand: GET, HEAD and POST
+;;; with no preflight, Accept, Accept-Language, Content-Language and Content-Type
+;;; with per-value length 128 versus 129 and the three Content-Type essences.
+;;; The aggregate cap is exactly 8 times 128 bytes versus 9 times 128 bytes.
+;;; The SRI tokens are Python hashlib vectors. Every refusal breaks one rule alone.
+
+(import result :as res)
+(import browser.cors :as c)
+(import browser.sec_url :as u)
+(import lw_show :as w)
+
+;; Origin of a URL under the dev policy.
+(def- orig ((s str)) -> u/Origin (u/safeurl-origin (w/must (u/sec-url-parse s (u/url-dev-policy)))))
+
+;; Request metadata.
+(def- req ((o str) (t str) (m str) (hs (list (pair str str))) (mo i64) (cr i64)) -> c/CorsReq
+  (c/make-corsreq (orig o) (orig t) m hs mo cr))
+
+;; Safelisted headers with byte, case, per-value length 128 and all three essences.
+(def- headers () -> str
+  (w/check "cors headers"
+    (list (c/cors-is-safelisted-header? "Accept" "text/html") (c/cors-is-safelisted-header? "ACCEPT" "text/html")
+          (c/cors-is-safelisted-header? "Accept" (cat "a" (bytes-byte 34) "b"))
+          (c/cors-is-safelisted-header? "Accept" "a b") (c/cors-is-safelisted-header? "Accept-Language" "en-US")
+          (c/cors-is-safelisted-header? "Accept-Language" "en_US") (c/cors-is-safelisted-header? "Content-Language" "en; q=0.8")
+          (c/cors-is-safelisted-header? "Content-Type" "text/plain; charset=utf-8")
+          (c/cors-is-safelisted-header? "Content-Type" "TEXT/PLAIN") (c/cors-is-safelisted-header? "Content-Type" "application/json")
+          (c/cors-is-safelisted-header? "Content-Type" "application/x-www-form-urlencoded; charset=utf-8")
+          (c/cors-is-safelisted-header? "Content-Type" "multipart/form-data; boundary=x")
+          (c/cors-is-safelisted-header? "Content-Type" "text/plain; charset=\"x\"")
+          (c/cors-is-safelisted-header? "Authorization" "Bearer x") (c/cors-is-safelisted-header? "X-Custom" "1")
+          (c/cors-is-safelisted-header? "Accept" (w/rep "a" 128)) (c/cors-is-safelisted-header? "Accept" (w/rep "a" 129))
+          (c/cors-is-safelisted-header? "Accept" (w/raw (list 97 10 98)))
+          (c/cors-is-safelisted-header? "Accept-Language" "en;") (c/cors-is-safelisted-header? "Accept-Language" "en@"))
+    (list t t nil t t nil t t t nil t t nil nil nil t nil nil t nil)))
+
+;; n Accept pairs with 128-char values, for the aggregate cap edge.
+(def- accepts-loop ((n i64) (acc (list (pair str str)))) -> (list (pair str str))
+  (if (fx<= n 0) acc (accepts-loop (fx- n 1) (cons (cons "Accept" (w/rep "a" 128)) acc))))
+
+;; Aggregate exactly 8 times 128 bytes versus 9 times 128 bytes, duplicates and order.
+(def- non-safe () -> str
+  (w/check "cors non-safelisted"
+    (list (c/cors-non-safelisted-headers nil)
+          (c/cors-non-safelisted-headers (list (cons "Authorization" "x") (cons "X-A" "1") (cons "authorization" "y")))
+          (c/cors-non-safelisted-headers (list (cons "Accept" "a") (cons "X-B" "2")))
+          (c/cors-non-safelisted-headers (accepts-loop 8 nil))
+          (c/cors-non-safelisted-headers (accepts-loop 9 nil)))
+    (list nil (list "authorization" "x-a") (list "x-b") nil (list "accept"))))
+
+;; Credential sending across the three modes.
+(def- creds () -> str
+  (let ((a (orig "https://app.example.com/")) (b (orig "https://app.example.com/")) (x (orig "https://api.example.com/")))
+    (w/check "cors credentials"
+      (list (c/cors-send-credentials? a b 0) (c/cors-send-credentials? a b 1) (c/cors-send-credentials? a x 1)
+            (c/cors-send-credentials? a x 2) (c/cors-send-credentials? (u/origin-opaque-new) x 2)
+            (c/cors-send-credentials? a x 99) (c/CORS-SAME-ORIGIN) (c/CORS-NO-CORS) (c/CORS-CORS)
+            (c/CRED-OMIT) (c/CRED-SAME-ORIGIN) (c/CRED-INCLUDE))
+      (list nil t nil t nil nil 0 1 2 0 1 2))))
+
+;; Request admission in every mode with GET, HEAD and POST safelisted methods.
+(def- requests () -> str
+  (w/check "cors requests"
+    (list (c/cors-check-request (req "https://app.example.com/" "https://app.example.com/" "GET" nil 0 0))
+          (c/cors-check-request (req "https://app.example.com/" "https://api.example.com/" "GET" nil 0 0))
+          (c/cors-check-request (req "https://app.example.com/" "https://api.example.com/" "GET" nil 1 0))
+          (c/cors-check-request (req "https://app.example.com/" "https://api.example.com/" "PUT" nil 1 0))
+          (c/cors-check-request (req "https://app.example.com/" "https://api.example.com/" "GET" nil 1 0))
+          (c/cors-check-request (req "https://app.example.com/" "https://api.example.com/" "GET" nil 2 0))
+          (c/cors-check-request (req "https://app.example.com/" "https://api.example.com/" "HEAD" nil 1 0))
+          (c/cors-check-request (req "https://app.example.com/" "https://api.example.com/" "POST" nil 1 0))
+          (c/cors-check-request (req "https://app.example.com/" "https://api.example.com/" "HEAD" nil 2 0))
+          (c/cors-check-request (req "https://app.example.com/" "https://api.example.com/" "POST" nil 2 0))
+          (c/cors-check-request (req "https://app.example.com/" "https://api.example.com/" "PUT"
+                                      (list (cons "X-Custom" "1") (cons "Authorization" "k")) 2 0))
+          (c/cors-check-request (req "https://app.example.com/" "https://api.example.com/" "G T" nil 2 0))
+          (c/cors-check-request (req "https://app.example.com/" "https://api.example.com/" "GET"
+                                      (list (cons (w/rep "a" 129) "x")) 2 0))
+          (c/cors-check-request (req "https://app.example.com/" "https://api.example.com/" "GET"
+                                      (list (cons (w/rep "a" 128) "x")) 2 0))
+          (c/cors-check-request (req "https://app.example.com/" "https://api.example.com/" "GET"
+                                      (list (cons "X-A" (w/raw (list 97 13 98)))) 2 0))
+          (c/cors-check-request (req "https://app.example.com/" "https://api.example.com/" "GET" nil 99 0))
+          (c/cors-check-request (req "https://app.example.com/" "https://api.example.com/" "GET" nil 2 99))
+          (c/cors-check-request (c/make-corsreq (u/origin-opaque-new) (orig "https://api.example.com/") "GET" nil 2 2)))
+    (list (c/CorsAllow) (c/CorsDeny "ERR_CORS_SAME_ORIGIN: cross-origin request blocked in same-origin mode")
+          (c/CorsAllow) (c/CorsDeny "ERR_CORS_NO_CORS: non-safelisted method or header forbidden in no-cors mode")
+          (c/CorsAllow) (c/CorsAllow) (c/CorsAllow) (c/CorsAllow) (c/CorsAllow) (c/CorsAllow)
+          (c/CorsNeedPreflight "PUT" (list "x-custom" "authorization"))
+          (c/CorsDeny "ERR_CORS_METHOD: invalid HTTP method token")
+          (c/CorsDeny "ERR_CORS_HEADER: control byte or CRLF in request header")
+          (c/CorsNeedPreflight "GET" (list (w/rep "a" 128)))
+          (c/CorsDeny "ERR_CORS_HEADER: control byte or CRLF in request header")
+          (c/CorsDeny "ERR_CORS_MODE: unknown CORS mode")
+          (c/CorsDeny "ERR_CORS_CREDS: unknown credentials mode")
+          (c/CorsDeny "ERR_CORS_OPAQUE_CREDS: opaque origin cannot make credentialed fetch"))))
+
+;; Cross-origin response admission with and without credentials.
+(def- responses () -> str
+  (let ((r (req "https://app.example.com/" "https://api.example.com/" "GET" nil 2 0))
+        (rc (req "https://app.example.com/" "https://api.example.com/" "GET" nil 2 2))
+        (op (c/make-corsreq (u/origin-opaque-new) (orig "https://api.example.com/") "GET" nil 2 0)))
+    (w/check "cors responses"
+      (list (c/cors-check-response r (map))
+            (c/cors-check-response r (map "access-control-allow-origin" "*"))
+            (c/cors-check-response r (map "access-control-allow-origin" "https://app.example.com"))
+            (c/cors-check-response r (map "access-control-allow-origin" "https://evil.com/"))
+            (c/cors-check-response rc (map "access-control-allow-origin" "*" "access-control-allow-credentials" "true"))
+            (c/cors-check-response rc (map "access-control-allow-origin" "https://app.example.com"))
+            (c/cors-check-response rc (map "access-control-allow-origin" "https://app.example.com" "access-control-allow-credentials" "true"))
+            (c/cors-check-response rc (map "access-control-allow-origin" "https://evil.com" "access-control-allow-credentials" "true"))
+            (c/cors-check-response op (map "access-control-allow-origin" "null"))
+            (c/cors-check-response (req "https://app.example.com/" "https://app.example.com/" "GET" nil 2 0) (map)))
+      (list (res/Err "ERR_CORS_ACAO: missing Access-Control-Allow-Origin header") (res/Ok t) (res/Ok t)
+            (res/Err "ERR_CORS_ORIGIN_MISMATCH: ACAO does not match request origin")
+            (res/Err "ERR_CORS_WILDCARD_CREDS: ACAO '*' forbidden with credentials")
+            (res/Err "ERR_CORS_ACAC: Access-Control-Allow-Credentials must be exact 'true'")
+            (res/Ok t) (res/Err "ERR_CORS_ORIGIN_MISMATCH: ACAO does not match request origin")
+            (res/Err "ERR_CORS_OPAQUE_NULL: non-wildcard ACAO cannot match opaque origin") (res/Ok t)))))
+
+;; Preflight status, method, single headers and star with two distinct headers.
+(def- preflights () -> str
+  (let ((r (req "https://app.example.com/" "https://api.example.com/" "PUT" (list (cons "X-Custom" "1")) 2 0))
+        (auth (req "https://app.example.com/" "https://api.example.com/" "PUT" (list (cons "Authorization" "k")) 2 0))
+        (two (req "https://app.example.com/" "https://api.example.com/" "PUT" (list (cons "X-A" "1") (cons "X-B" "2")) 2 0))
+        (base (map "access-control-allow-origin" "https://app.example.com" "access-control-allow-methods" "PUT"
+                   "access-control-allow-headers" "x-custom")))
+    (w/check "cors preflights"
+      (list (c/cors-check-preflight-response r 199 base) (c/cors-check-preflight-response r 200 base)
+            (c/cors-check-preflight-response r 299 base) (c/cors-check-preflight-response r 300 base)
+            (c/cors-check-preflight-response r 200 (map "access-control-allow-origin" "https://app.example.com"
+                                                       "access-control-allow-methods" "GET" "access-control-allow-headers" "x-custom"))
+            (c/cors-check-preflight-response r 200 (map "access-control-allow-origin" "https://app.example.com"
+                                                       "access-control-allow-methods" "*" "access-control-allow-headers" "x-custom"))
+            (c/cors-check-preflight-response auth 200 (map "access-control-allow-origin" "https://app.example.com"
+                                                         "access-control-allow-methods" "*" "access-control-allow-headers" "*"))
+            (c/cors-check-preflight-response r 200 (map "access-control-allow-origin" "https://app.example.com"
+                                                       "access-control-allow-methods" "PUT" "access-control-allow-headers" "x-other"))
+            (c/cors-check-preflight-response r 200 (map "access-control-allow-origin" "https://app.example.com"
+                                                       "access-control-allow-methods" "PU T" "access-control-allow-headers" "x-custom"))
+            (c/cors-check-preflight-response two 200 (map "access-control-allow-origin" "https://app.example.com"
+                                                         "access-control-allow-methods" "PUT" "access-control-allow-headers" "*"))
+            (c/cors-check-preflight-response two 200 (map "access-control-allow-origin" "https://app.example.com"
+                                                         "access-control-allow-methods" "PUT" "access-control-allow-headers" "x-a, x-b"))
+            (c/cors-check-preflight-response two 200 (map "access-control-allow-origin" "https://app.example.com"
+                                                         "access-control-allow-methods" "PUT" "access-control-allow-headers" "x-a")))
+      (list (res/Err "ERR_CORS_PREFLIGHT_STATUS: preflight response must be 2xx (redirects forbidden)") (res/Ok t)
+            (res/Ok t) (res/Err "ERR_CORS_PREFLIGHT_STATUS: preflight response must be 2xx (redirects forbidden)")
+            (res/Err "ERR_CORS_PREFLIGHT_METHOD: method not allowed by ACAM") (res/Ok t)
+            (res/Err "ERR_CORS_PREFLIGHT_HEADERS: request header not allowed by ACAH")
+            (res/Err "ERR_CORS_PREFLIGHT_HEADERS: request header not allowed by ACAH")
+            (res/Err "ERR_CORS_PREFLIGHT_METHOD: invalid method or ACAM header") (res/Ok t) (res/Ok t)
+            (res/Err "ERR_CORS_PREFLIGHT_HEADERS: request header not allowed by ACAH")))))
+
+;; Resource policy with distinct app versus cdn, trailing dot, port and scheme.
+(def- corps () -> str
+  (let* ((app (orig "https://app.example.com/")) (cdn (orig "https://cdn.example.com/"))
+        (dot (orig "https://app.example.com./")) (port (orig "https://app.example.com:8443/"))
+        (other (orig "https://other.example.com/")) (plain (orig "http://app.example.com/"))
+        (dot-direct (u/make-origin (u/origin-scheme-id app) (u/origin-scheme app) "app.example.com." (u/origin-port app) (u/origin-opaque app))))
+    (w/check "cors corp"
+      (list (c/corp-check-response app app (map))
+            (c/corp-check-response app other (map "cross-origin-resource-policy" "cross-origin"))
+            (c/corp-check-response app app (map "cross-origin-resource-policy" "same-origin"))
+            (c/corp-check-response app other (map "cross-origin-resource-policy" "same-origin"))
+            (c/corp-check-response app dot (map "cross-origin-resource-policy" "same-site"))
+            (c/corp-check-response app dot-direct (map "cross-origin-resource-policy" "same-site"))
+            (c/corp-check-response app dot-direct (map "cross-origin-resource-policy" "same-origin"))
+            (c/corp-check-response app port (map "cross-origin-resource-policy" "same-site"))
+            (c/corp-check-response app cdn (map "cross-origin-resource-policy" "same-site"))
+            (c/corp-check-response app cdn (map "cross-origin-resource-policy" "same-origin"))
+            (c/corp-check-response app plain (map "cross-origin-resource-policy" "same-site"))
+            (c/corp-check-response app other (map "cross-origin-resource-policy" "same-site"))
+            (c/corp-check-response app app (map "cross-origin-resource-policy" "Same-Origin"))
+            (c/corp-check-response app app (map "cross-origin-resource-policy" "weird"))
+            (c/corp-check-response app app (map "cross-origin-resource-policy" "same-origin" "Cross-Origin-Resource-Policy" "cross-origin")))
+      (list (res/Ok t) (res/Ok t) (res/Ok t)
+            (res/Err "ERR_CORP_SAME_ORIGIN: response blocked by Cross-Origin-Resource-Policy: same-origin")
+            (res/Ok t) (res/Ok t) (res/Err "ERR_CORP_SAME_ORIGIN: response blocked by Cross-Origin-Resource-Policy: same-origin") (res/Ok t)
+            (res/Err "ERR_CORP_SAME_SITE: response blocked by Cross-Origin-Resource-Policy: same-site")
+            (res/Err "ERR_CORP_SAME_ORIGIN: response blocked by Cross-Origin-Resource-Policy: same-origin")
+            (res/Err "ERR_CORP_SAME_SITE: response blocked by Cross-Origin-Resource-Policy: same-site")
+            (res/Err "ERR_CORP_SAME_SITE: response blocked by Cross-Origin-Resource-Policy: same-site")
+            (res/Ok t) (res/Err "ERR_CORP_INVALID: unrecognized Cross-Origin-Resource-Policy value weird")
+            (res/Err "ERR_CORP_INVALID: unrecognized Cross-Origin-Resource-Policy value \n")))))
+
+;; SRI digest tokens, last-byte mismatches, limits and downgrade refusal.
+(def- sris () -> str
+  (let ((tok (c/sri-sha256-b64 "abc")) (hx "sha256-ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"))
+    (w/check "cors sri"
+      (list (c/sri-sha256-b64 "") (c/sri-sha256-b64 "abc") tok
+            (c/sri-token-valid? tok) (c/sri-token-valid? hx)
+            (c/sri-token-valid? "sha256-ungWv48Bz+pBQUDeXa4iI7ADYaOWF3qctBD/YfIAFa1=")
+            (c/sri-token-valid? "sha256-abc") (c/sri-token-valid? "sha384-abc")
+            (c/sri-verify-bytes tok "abc") (c/sri-verify-bytes hx "abc")
+            (c/sri-verify-bytes "garbage" "abc") (c/sri-verify-bytes tok "abcd")
+            (c/sri-verify-bytes "sha256-ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ae" "abc")
+            (c/sri-verify-bytes "sha256-ungWv48Bz+pBQUDeXa4iI7ADYaOWF3qctBD/YfIAFa4=" "abc")
+            (c/sri-verify-bytes (cat "sha384-AAAAAAAAAAAAAAAA " tok) "abc")
+            (c/sri-verify-bytes (w/rep (cat tok " ") 16) "abc") (c/sri-verify-bytes (w/rep (cat tok " ") 17) "abc"))
+      (list "sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU="
+            "sha256-ungWv48Bz+pBQUDeXa4iI7ADYaOWF3qctBD/YfIAFa0="
+            "sha256-ungWv48Bz+pBQUDeXa4iI7ADYaOWF3qctBD/YfIAFa0=" t t nil nil nil (res/Ok t) (res/Ok t)
+            (res/Err "ERR_SRI_INVALID: no supported sha256 integrity token")
+            (res/Err "ERR_SRI_MISMATCH: subresource SHA-256 digest does not match integrity attribute")
+            (res/Err "ERR_SRI_MISMATCH: subresource SHA-256 digest does not match integrity attribute")
+            (res/Err "ERR_SRI_MISMATCH: subresource SHA-256 digest does not match integrity attribute")
+            (res/Err "ERR_SRI_STRONGER_UNSUPPORTED: stronger sha384/sha512 token present; refusing sha256 downgrade")
+            (res/Ok t) (res/Err "ERR_SRI_LIMIT: too many integrity tokens")))))
+
+(def xa-cli-main () -> i64 (!io !exec)
+  (w/finish (cat (headers) (non-safe) (creds) (requests) (responses) (preflights) (corps) (sris)) 8))

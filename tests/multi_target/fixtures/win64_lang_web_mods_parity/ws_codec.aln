@@ -1,0 +1,262 @@
+;;; RFC 6455 client codec and envelope for win64_lang_web_mods_parity_test.aln.
+;;; Frame bytes are RFC 6455 Section 5.7 by hand: masked client headers with
+;;; the 5.7 key, minimal server headers, and the 6-byte envelope. Each decoder
+;;; refusal breaks one rule alone: one masked bit, RSV1, RSV2 and RSV3 alone,
+;;; opcodes 11 and 15, control past 125, length 5 with 126, quota 7 versus 8
+;;; and 10 versus 11, UTF-8 reaching the decoder, FIN 0 middle continuation,
+;;; split feeds, data after close, lengths 126 and 127, spill 5 and 6.
+
+(import result :as res)
+(import os.net_ws_codec :as c)
+(import lw_show :as w)
+
+;; Mask key of RFC 6455 Section 5.7.
+(def- key () -> str (w/unhex "37fa213d"))
+
+;; One close event as a list.
+(def- close-list ((e c/WsEvent)) -> (list any)
+  (match e
+    ((c/WsEvCloseUnit u code rs b) (list 'unit (w/hex u) code rs b))
+    ((c/WsEvCloseTruncated s code) (list 'trunc s code))
+    (_ (list 'other))))
+
+;; Hex of every string in a list.
+(def- hexes ((xs (list str))) -> (list str)
+  (if (null xs) nil (cons (w/hex (car xs)) (hexes (cdr xs)))))
+
+;; One decode event as a list.
+(def- ev-list ((e c/WsEvent)) -> (list any)
+  (match e
+    ((c/WsEvAppChunks cs b) (list 'app (hexes cs) b))
+    ((c/WsEvPing p) (list 'ping (w/hex p)))
+    ((c/WsEvPong p) (list 'pong (w/hex p)))
+    ((c/WsEvCloseUnit u code rs b) (list 'unit (w/hex u) code rs b))
+    ((c/WsEvCloseTruncated s code) (list 'trunc s code))))
+
+;; Decode events of one step, as lists.
+(def- evs-loop ((es (list c/WsEvent))) -> (list any)
+  (if (null es) nil (cons (ev-list (car es)) (evs-loop (cdr es)))))
+
+;; Events and exact remaining quota of feeding bytes to a fresh decoder.
+(def- evs-r ((raw str) (quota i64)) -> (list any)
+  (match (c/os-net-ws-decoder-feed (c/os-net-ws-decoder-new quota) raw)
+    ((res/Err e) (list (list 'err e) -1))
+    ((res/Ok st) (list (evs-loop (c/wsdecodestep-events st)) (c/wsdecoder-remaining-quota (c/wsdecodestep-decoder st))))))
+
+;; Events and remaining quota of feeding two parts in order to one decoder.
+(def- evs-split ((a str) (b str) (quota i64)) -> (list any)
+  (match (c/os-net-ws-decoder-feed (c/os-net-ws-decoder-new quota) a)
+    ((res/Err e) (list (list 'err e) -1))
+    ((res/Ok s0)
+      (match (c/os-net-ws-decoder-feed (c/wsdecodestep-decoder s0) b)
+        ((res/Err e) (list (list 'err e) -1))
+        ((res/Ok s1) (list (evs-loop (c/wsdecodestep-events s1)) (c/wsdecoder-remaining-quota (c/wsdecodestep-decoder s1))))))))
+
+;; Error of feeding data after a close frame to the latched decoder.
+(def- after-close ((close str) (next str) (quota i64)) -> str
+  (match (c/os-net-ws-decoder-feed (c/os-net-ws-decoder-new quota) close)
+    ((res/Err e) e)
+    ((res/Ok s0) (w/err (c/os-net-ws-decoder-feed (c/wsdecodestep-decoder s0) next)))))
+
+;; Envelope fields of a raw envelope.
+(def- env-list ((raw str)) -> (list any)
+  (match (c/os-net-ws-decode-envelope raw)
+    ((res/Err e) (list 'err e))
+    ((res/Ok e) (list (c/wsenvelope-kind e) (c/wsenvelope-fin e) (w/hex (c/wsenvelope-payload e))))))
+
+;; Envelope fields of every chunk.
+(def- envs-loop ((cs (list str))) -> (list any)
+  (if (null cs) nil (cons (env-list (car cs)) (envs-loop (cdr cs)))))
+
+;; Chunk counts, cost and decoded fins of one chunked message.
+(def- chunk-list ((kind i64) (msg str) (q i64)) -> (list any)
+  (match (c/os-net-ws-chunk-message kind msg q)
+    ((res/Err e) (list 'err e))
+    ((res/Ok p) (let ((cs (car p))) (list (len cs) (cdr p) (envs-loop cs))))))
+
+;; Full field check of the 65531-byte split: headers, lengths, fins and payloads.
+(def- chunk-big () -> (list any)
+  (let ((p (w/must (c/os-net-ws-chunk-message 1 (w/rep "a" 65531) 65543))))
+    (let ((cs (car p)) (e0 (w/must (c/os-net-ws-decode-envelope (car (car p)))))
+          (e1 (w/must (c/os-net-ws-decode-envelope (car (cdr (car p)))))))
+      (list (len cs) (cdr p) (w/hex (sub (car cs) 0 6)) (len (c/wsenvelope-payload e0))
+            (c/wsenvelope-fin e0) (equal (c/wsenvelope-payload e0) (w/rep "a" 65530))
+            (w/hex (sub (car (cdr cs)) 0 6)) (len (c/wsenvelope-payload e1))
+            (c/wsenvelope-fin e1) (equal (c/wsenvelope-payload e1) "a")))))
+
+;; Protocol constants and the handshake GUID.
+(def- consts () -> str
+  (w/check "ws constants"
+    (list (c/WS-OP-CONT) (c/WS-OP-TEXT) (c/WS-OP-BIN) (c/WS-OP-CLOSE) (c/WS-OP-PING) (c/WS-OP-PONG)
+          (c/WS-ENV-HDR-LEN) (c/WS-ENV-KIND-TEXT) (c/WS-ENV-KIND-BIN) (c/WS-ENV-KIND-CLOSE)
+          (c/WS-ENV-FLAG-FIN) (c/WS-MAX-CTRL-BYTES) (c/WS-MAX-CHUNK-PAYLOAD) (c/WS-MAX-UNIT-BYTES)
+          (c/WS-MAX-MSG-BYTES) (c/WS-MAX-FRAGS) (c/WS-MAX-SPILL-BYTES) (c/WS-MAX-PONG-PER-SEC) (c/WS-GUID))
+    (list 0 1 2 8 9 10 6 1 2 8 1 125 65530 65536 1048576 256 65536 10
+          "258EAFA5-E914-47DA-95CA-C5AB0DC85B11")))
+
+;; Streaming UTF-8 across splits of valid text; invalid sequences in one feed.
+(def- utf8s () -> str
+  (let ((s0 (c/os-net-ws-utf8-init)))
+    (w/check "ws utf8"
+      (list (c/os-net-ws-utf8-done-p s0)
+            (match (c/os-net-ws-utf8-feed s0 "hello") ((res/Ok st) (c/os-net-ws-utf8-done-p st)) ((res/Err e) e))
+            (match (c/os-net-ws-utf8-feed s0 (w/unhex "c3")) ((res/Ok st) (c/os-net-ws-utf8-done-p st)) ((res/Err e) e))
+            (match (c/os-net-ws-utf8-feed (w/must (c/os-net-ws-utf8-feed s0 (w/unhex "c3"))) (w/unhex "a9"))
+              ((res/Ok st) (c/os-net-ws-utf8-done-p st)) ((res/Err e) e))
+            (w/err (c/os-net-ws-utf8-feed s0 (w/unhex "c080")))
+            (w/err (c/os-net-ws-utf8-feed s0 (w/unhex "eda080")))
+            (w/err (c/os-net-ws-utf8-feed s0 (w/unhex "f4908080")))
+            (w/err (c/os-net-ws-utf8-feed s0 (w/unhex "80")))
+            (w/err (c/os-net-ws-utf8-feed s0 (w/unhex "ff"))))
+      (list t t nil t "ERR_NET_PROTO" "ERR_NET_PROTO" "ERR_NET_PROTO" "ERR_NET_PROTO" "ERR_NET_PROTO"))))
+
+;; Close codes at the RFC 6455 Section 7.4 edges and payload shapes.
+(def- closes () -> str
+  (w/check "ws close codes"
+    (list (c/os-net-ws-close-code-valid-p 999) (c/os-net-ws-close-code-valid-p 1000)
+          (c/os-net-ws-close-code-valid-p 1004) (c/os-net-ws-close-code-valid-p 1005)
+          (c/os-net-ws-close-code-valid-p 1006) (c/os-net-ws-close-code-valid-p 1012)
+          (c/os-net-ws-close-code-valid-p 1015) (c/os-net-ws-close-code-valid-p 1016)
+          (c/os-net-ws-close-code-valid-p 2999) (c/os-net-ws-close-code-valid-p 3000)
+          (c/os-net-ws-close-code-valid-p 4999) (c/os-net-ws-close-code-valid-p 5000)
+          (c/os-net-ws-close-payload-valid-p "") (c/os-net-ws-close-payload-valid-p "x")
+          (c/os-net-ws-close-payload-valid-p (w/unhex "03e8627965")) (c/os-net-ws-close-payload-valid-p (w/unhex "03ed"))
+          (c/os-net-ws-close-payload-valid-p (w/unhex "03e8ff")) (c/os-net-ws-close-payload-valid-p (w/unhex "03e8c3")))
+    (list nil t nil nil nil t nil nil nil t t nil t nil t nil nil nil)))
+
+;; Envelope bytes, costs and the full 65531-byte split at quota edges.
+(def- envs () -> str
+  (w/check "ws envelope"
+    (list (w/err (c/os-net-ws-encode-envelope 99 t "hi")) (w/err (c/os-net-ws-encode-envelope 1 t (w/rep "a" 65531)))
+          (w/hex (w/must (c/os-net-ws-encode-envelope 1 t "hi"))) (w/hex (w/must (c/os-net-ws-encode-envelope 2 nil "abc")))
+          (w/hex (w/must (c/os-net-ws-encode-envelope 8 t "")))
+          (env-list (w/must (c/os-net-ws-encode-envelope 1 t "hi")))
+          (list (c/os-net-ws-encoded-msg-cost 0) (c/os-net-ws-encoded-msg-cost 1) (c/os-net-ws-encoded-msg-cost 65530)
+                (c/os-net-ws-encoded-msg-cost 65531) (c/os-net-ws-encoded-close-cost 0) (c/os-net-ws-encoded-close-cost 3))
+          (chunk-list 1 "" 6) (chunk-list 1 "hi" 8) (chunk-big))
+    (list "ERR_ARG" "ERR_SIZE" "0101020000006869" "020003000000616263" "080100000000"
+          (list 1 t "6869") (list 6 7 65536 65543 6 9) (list 1 6 (list (list 1 t "")))
+          (list 1 8 (list (list 1 t "6869")))
+          (list 2 65543 "0100faff0000" 65530 nil t "010101000000" 1 t t))))
+
+;; Envelope refusals reaching kind, flags and length guards, quota 7 and 8.
+(def- env-bad () -> str
+  (w/check "ws envelope refusals"
+    (list (w/err (c/os-net-ws-decode-envelope "x")) (env-list (w/unhex "63010100000061"))
+          (env-list (w/unhex "01060100000061")) (env-list (w/unhex "01010200000061"))
+          (chunk-list 99 "x" 100) (chunk-list 1 "hi" 8) (chunk-list 1 "hi" 7)
+          (close-list (c/os-net-ws-close-delivery-unit (w/unhex "03e8627965") 1000 "bye" 11))
+          (close-list (c/os-net-ws-close-delivery-unit (w/unhex "03e8627965") 1000 "bye" 10))
+          (close-list (c/os-net-ws-close-delivery-unit (w/rep "a" 65531) 1000 "bye" 70000)))
+    (list "ERR_ARG" (list 'err "ERR_ARG") (list 'err "ERR_ARG") (list 'err "ERR_ARG")
+          (list 'err "ERR_ARG") (list 1 8 (list (list 1 t "6869"))) (list 'err "ERR_LIMIT")
+          (list 'unit "08010500000003e8627965" 1000 "bye" 11)
+          (list 'trunc "ws_close_truncated" 1000) (list 'trunc "ws_close_truncated" 1000))))
+
+;; Masked client frames, FIN 0, lengths 125, 126, 127 and 65536 and single-rule refusals.
+(def- frames () -> str
+  (w/check "ws client frames"
+    (list (w/hex (w/must (c/os-net-ws-encode-client-frame t 1 (key) "Hello")))
+          (w/hex (w/must (c/os-net-ws-encode-client-frame t 2 (key) "abc")))
+          (w/hex (w/must (c/os-net-ws-encode-pong-frame (key) "Hi")))
+          (w/hex (w/must (c/os-net-ws-encode-close-frame (key) 1000 "bye")))
+          (w/hex (w/must (c/os-net-ws-encode-client-frame t 1 (key) (w/rep "a" 125)))) (w/hex (w/must (c/os-net-ws-encode-client-frame nil 1 (key) "Hello")))
+          (w/hex (w/must (c/os-net-ws-encode-client-frame t 1 (key) (w/rep "a" 126))))
+          (w/hex (w/must (c/os-net-ws-encode-client-frame t 1 (key) (w/rep "a" 127))))
+          (let ((f (w/must (c/os-net-ws-encode-client-frame t 1 (key) (w/rep "a" 65536)))))
+            (list (len f) (w/hex (sub f 0 10)) (w/hex (sub f 10 14)) (w/hex (sub f 14 18)) (w/hex (sub f (fx- (len f) 4) (len f)))))
+          (w/err (c/os-net-ws-encode-client-frame t 1 "key" "Hi")) (w/err (c/os-net-ws-encode-client-frame t 3 (key) "Hi"))
+          (w/err (c/os-net-ws-encode-client-frame t 11 (key) "Hi")) (w/err (c/os-net-ws-encode-client-frame t 15 (key) "Hi"))
+          (w/err (c/os-net-ws-encode-client-frame nil 9 (key) "Hi")) (w/err (c/os-net-ws-encode-client-frame t 9 (key) (w/rep "a" 126)))
+          (w/err (c/os-net-ws-encode-pong-frame (key) (w/rep "a" 126)))
+          (w/err (c/os-net-ws-encode-close-frame (key) 1005 "bye")) (w/err (c/os-net-ws-encode-close-frame (key) 1000 (w/unhex "ff"))))
+    (list "818537fa213d7f9f4d5158" "828337fa213d569842" "8a8237fa213d7f93" "888537fa213d3412434452"
+          (cat "81fd37fa213d" (w/rep "569b405c" 31) "56") "018537fa213d7f9f4d5158"
+          (cat "81fe007e37fa213d" (w/rep "569b405c" 31) "569b")
+          (cat "81fe007f37fa213d" (w/rep "569b405c" 31) "569b40")
+          (list 65550 "81ff0000000000010000" "37fa213d" "569b405c" "569b405c")
+          "ERR_ARG" "ERR_ARG" "ERR_ARG" "ERR_ARG" "ERR_ARG" "ERR_ARG" "ERR_ARG" "ERR_ARG" "ERR_ARG")))
+
+;; Server frames, fragmentation with FIN 0 middle, splits, 125, 126, 127, 65536 and header-only quotas.
+(def- decodes () -> str
+  (w/check "ws decoding"
+    (list (evs-r (w/unhex "810548656c6c6f") 100) (evs-r (w/unhex "8203616263") 100)
+          (evs-r (w/unhex "89024869") 100) (evs-r (w/unhex "8a02796f") 100)
+          (evs-r (w/unhex "880503e8627965") 100) (evs-r (cat (w/unhex "010348656c") (w/unhex "80026c6f")) 100)
+          (evs-r (w/unhex "8100") 100) (evs-r "" 100)
+          (evs-r (cat (w/unhex "010348656c") (w/unhex "00026f6c") (w/unhex "80026f6c")) 100)
+          (evs-split (w/unhex "8105") (w/unhex "48656c6c6f") 100)
+          (evs-r (cat (w/unhex "827d") (w/rep "a" 125)) 200)
+          (evs-r (cat (w/unhex "827e007e") (w/rep "a" 126)) 200)
+          (evs-r (cat (w/unhex "827e007f") (w/rep "a" 127)) 200)
+          (let ((step (w/must (c/os-net-ws-decoder-feed (c/os-net-ws-decoder-new 70000) (cat (w/unhex "827f0000000000010000") (w/rep "a" 65536))))))
+            (match (car (c/wsdecodestep-events step))
+              ((c/WsEvAppChunks cs b) (list (len (c/wsdecodestep-events step)) b (len cs) (c/wsdecoder-remaining-quota (c/wsdecodestep-decoder step)) (let ((e0 (w/must (c/os-net-ws-decode-envelope (car cs))))) (list (len (c/wsenvelope-payload e0)) (c/wsenvelope-fin e0) (equal (c/wsenvelope-payload e0) (w/rep "a" 65530)))) (let ((e1 (w/must (c/os-net-ws-decode-envelope (car (cdr cs)))))) (list (len (c/wsenvelope-payload e1)) (c/wsenvelope-fin e1) (equal (c/wsenvelope-payload e1) (w/rep "a" 6))))))
+              (_ (list 'other))))
+          (evs-r (w/unhex "8105") 10) (evs-r (w/unhex "8105") 11) (evs-r (w/unhex "810548656c6c6f") 11))
+    (list (list (list (list 'app (list "01010500000048656c6c6f") 11)) 89)
+          (list (list (list 'app (list "020103000000616263") 9)) 91)
+          (list (list (list 'ping "4869")) 100) (list (list (list 'pong "796f")) 100)
+          (list (list (list 'unit "08010500000003e8627965" 1000 "bye" 11)) 89)
+          (list (list (list 'app (list "01010500000048656c6c6f") 11)) 89)
+          (list (list (list 'app (list "010100000000") 6)) 94) (list nil 100)
+          (list (list (list 'app (list "01010700000048656c6f6c6f6c") 13)) 87)
+          (list (list (list 'app (list "01010500000048656c6c6f") 11)) 89)
+          (list (list (list 'app (list (cat "02017d000000" (w/rep "61" 125))) 131)) 69)
+          (list (list (list 'app (list (cat "02017e000000" (w/rep "61" 126))) 132)) 68)
+          (list (list (list 'app (list (cat "02017f000000" (w/rep "61" 127))) 133)) 67)
+          (list 1 65548 2 4452 (list 65530 nil t) (list 6 t t))
+          (list (list 'err "ERR_LIMIT") -1) (list nil 11)
+          (list (list (list 'app (list "01010500000048656c6c6f") 11)) 0))))
+
+;; One rule at a time for the incremental decoder.
+(def- decode-bad () -> str
+  (let ((d (c/os-net-ws-decoder-new 100)))
+    (w/check "ws decoding refusals"
+      (list (w/err (c/os-net-ws-decoder-feed d (w/unhex "8182616161612908")))
+            (w/err (c/os-net-ws-decoder-feed d (w/unhex "828082008100")))
+            (w/err (c/os-net-ws-decoder-feed d (w/unhex "818237fa213d7f93")))
+            (w/err (c/os-net-ws-decoder-feed d (w/unhex "c1024869")))
+            (w/err (c/os-net-ws-decoder-feed d (w/unhex "a1024869")))
+            (w/err (c/os-net-ws-decoder-feed d (w/unhex "91024869")))
+            (w/err (c/os-net-ws-decoder-feed d (w/unhex "83024869")))
+            (w/err (c/os-net-ws-decoder-feed d (w/unhex "8b024869")))
+            (w/err (c/os-net-ws-decoder-feed d (w/unhex "8f024869")))
+            (w/err (c/os-net-ws-decoder-feed d (w/unhex "09024869")))
+            (w/err (c/os-net-ws-decoder-feed d (w/unhex "897e007e")))
+            (w/err (c/os-net-ws-decoder-feed d (w/unhex "827e000548656c6c6f")))
+            (w/err (c/os-net-ws-decoder-feed d (w/unhex "827f000000000000000548656c6c6f")))
+            (w/err (c/os-net-ws-decoder-feed d (w/unhex "80026c6f")))
+            (w/err (c/os-net-ws-decoder-feed d (w/unhex "8103fffe61")))
+            (w/err (c/os-net-ws-decoder-feed d (w/unhex "8103c08061")))
+            (w/err (c/os-net-ws-decoder-feed (c/os-net-ws-decoder-new 10) (w/unhex "810548656c6c6f")))
+            (after-close (w/unhex "880503e8627965") (w/unhex "8100") 100)
+            (w/err (c/os-net-ws-decoder-feed (c/os-net-ws-decoder-new 100) (cat (w/unhex "880503e8627965") (w/unhex "8100"))))
+            (w/err (c/os-net-ws-decoder-feed d (w/unhex "880103ed"))))
+      (list "ERR_NET_PROTO" "ERR_NET_PROTO" "ERR_NET_PROTO" "ERR_NET_PROTO" "ERR_NET_PROTO"
+            "ERR_NET_PROTO" "ERR_NET_PROTO" "ERR_NET_PROTO" "ERR_NET_PROTO" "ERR_NET_PROTO"
+            "ERR_NET_PROTO" "ERR_NET_PROTO" "ERR_NET_PROTO" "ERR_NET_PROTO" "ERR_NET_PROTO"
+            "ERR_NET_PROTO" "ERR_LIMIT" "ERR_NET_PROTO" "ERR_NET_PROTO" "ERR_NET_PROTO"))))
+
+;; 101 heads with spill 5 and 6, spill 65536 and 65537, oversize heads and spill, and bad lines.
+(def- ups () -> str
+  (let ((head (cat "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n")))
+    (w/check "ws upgrade"
+      (list (w/err (c/os-net-ws-parse-101-response (cat "HTTP/1.1 101 " (w/rep "a" 16352) "\r\nUpgrade: websocket\r\n\r\n")))
+            (let ((r0 (w/must (c/os-net-ws-parse-101-response (cat "HTTP/1.1 101 " (w/rep "a" 16351) "\r\nUpgrade: websocket\r\n\r\n")))))
+              (c/wsupgrade101-status r0))
+            (w/err (c/os-net-ws-parse-101-response "HTTP/1.1 200 OK\r\n\r\n"))
+            (w/err (c/os-net-ws-parse-101-response (cat "HTTP/1.1 101\r\nBadLine\r\n\r\n")))
+            (w/err (c/os-net-ws-parse-101-response (cat "HTTP/1.1 101\r\nContent-Length: 1\r\n\r\n")))
+            (let ((r (w/must (c/os-net-ws-parse-101-response (cat head "spill")))))
+              (list (c/wsupgrade101-status r) (c/wsupgrade101-headers r) (c/wsupgrade101-spill r)))
+            (let ((r (w/must (c/os-net-ws-parse-101-response (cat head "spillx")))))
+              (list (c/wsupgrade101-status r) (c/wsupgrade101-spill r)))
+            (let ((r (w/must (c/os-net-ws-parse-101-response (cat head (w/rep "a" 65536))))))
+              (list (c/wsupgrade101-status r) (len (c/wsupgrade101-spill r))))
+            (w/err (c/os-net-ws-parse-101-response (cat head (w/rep "a" 65537)))))
+      (list "ERR_SIZE" 101 "ERR_NET_PROTO" "ERR_NET_PROTO" "ERR_NET_PROTO" (list 101 (list (cons "upgrade" "websocket") (cons "connection" "Upgrade")) "spill")
+            (list 101 "spillx") (list 101 65536) "ERR_SIZE"))))
+
+(def xa-cli-main () -> i64 (!io !exec)
+  (w/finish (cat (consts) (utf8s) (closes) (envs) (env-bad) (frames) (decodes) (decode-bad) (ups)) 9))
