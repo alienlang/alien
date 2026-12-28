@@ -28,7 +28,8 @@
   (struct PageOut (w f64) (h f64) (content str) (flate bool) (annots (list Annot)))
   (struct Annot (x1 f64) (y1 f64) (x2 f64) (y2 f64) (uri str) (page i64) (top f64))
   (struct Img (name str) (w i64) (h i64) (cs str) (bpc i64) (filter str) (data str) (smask str) (decode str))
-  (struct Mark (title str) (level i64) (page i64) (top f64))
+  ;; Short titles are retained as escaped PDF literals; long titles stay in their original encoding.
+  (struct Mark (title str) (literal bool) (level i64) (page i64) (top f64))
   (struct WCfg (compress bool) (level i64) (lim po/Limits) (widths (vec i64-vec)) (ml f64) (mr f64) (mt f64) (mb f64))
   (struct WDoc (info (list (pair str str))) (pages (list PageOut)) (pw f64) (ph f64) (annots (list Annot))
                (fonts (list i64)) (images (list Img)) (gstates (list (pair f64 f64))) (gs-map (map str i64))
@@ -146,9 +147,8 @@
       (emit-cold s w)))
   ;; Cold path of emit (error recorded, page not yet open, or output limit reached; isolated so add-page/fail never inflate emit).
   (def- emit-cold ((s str) (w Writer)) -> Writer
-    (if (not (ok? w)) w
-      (let ((w1 (if (writer-open w) w (add-page (wdoc-pw (writer-doc w)) (wdoc-ph (writer-doc w)) w))))
-        (if (not (ok? w1)) w1 (emit-open s w1)))))
+    (cond ((not (ok? w)) w) ((writer-open w) (fail "pdf: output exceeds limit" w))
+          (t (let ((d (writer-doc w))) (emit s (add-page (wdoc-pw d) (wdoc-ph d) w))))))
   ;; Appends raw content-stream text to the open page (0-frame fast path; cold add-page/fail isolated in emit-cold).
   (def emit ((s str) (w Writer)) -> Writer
     (if (and (writer-open w) (ok? w))
@@ -525,7 +525,10 @@
   ;; Draws an image by resource name scaled to (dw, dh) with its lower-left corner at (x, y); a name no image was added under records an error.
   (def draw-image ((name str) (x f64) (y f64) (dw f64) (dh f64) (w Writer)) -> Writer
     (if (not (image-known? name (wdoc-nimages (writer-doc w)))) (fail "pdf: unknown image name" w)
-      (emit (cat "q " (po/fmt-real dw) " 0 0 " (po/fmt-real dh) " " (po/fmt-real x) " " (po/fmt-real y) " cm " (po/escape-name name) " Do Q\n") w)))
+      (let* (((s0 !strbuf) (strbuf-push-u16! (strbuf-new 72) 8305))
+             ((s1 !strbuf) (strbuf-push-str! (po/fmt-real-sp! s0 dw) "0 0 "))
+             ((s2 !strbuf) (po/fmt-real-sp! (po/fmt-real-sp! (po/fmt-real-sp! s1 dh) x) y)))
+        (emit (strbuf-to-str (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! s2 "cm /") name) " Do Q\n")) w))))
   ;; True when an image of that resource name was added: images are named Im1 .. Im<k> in order, so the name must be "Im" and a canonical decimal in 1..k (no list walk per draw).
   (def- image-known? ((name str) (k i64)) -> bool
     (let ((n (len name)))
@@ -552,12 +555,16 @@
   (def bookmark ((title str) (level i64) (top f64) (w Writer)) -> Writer
     (let ((w1 (opened w)))
       (if (not (ok? w1)) w1
-        (let* ((room (fx- (fx- (out-cap w1) (writer-total w1)) 200))
-               (w2 (if (fx< room 0) (fail "pdf: output exceeds limit" w1) (reserve (fx+ (text-lit-len-cap title room) 200) w1))))
-          (if (ok? w2)
-            (let ((d (writer-doc w2)))
-              (writer-with-doc w2 (wdoc-with-marks d (cons (make-mark title (if (fx< level 0) 0 level) (fx- (writer-page-count w2) 1) top) (wdoc-marks d)))))
-            w2)))))
+        (let ((room (fx- (fx- (out-cap w1) (writer-total w1)) 200)))
+          (if (fx< room 0) (fail "pdf: output exceeds limit" w1)
+            ;; Cache only bounded literals. Large titles still get the allocation-free cap check.
+            (let* ((literal (fx<= (len title) 256))
+                   (stored (if literal (po/escape-literal (pe/encode-text-string title)) title))
+                   (w2 (reserve (fx+ (if literal (len stored) (text-lit-len-cap title room)) 200) w1)))
+              (if (not (ok? w2)) w2
+                (let* ((d (writer-doc w2))
+                       (m (make-mark stored literal (if (fx< level 0) 0 level) (fx- (writer-page-count w2) 1) top)))
+                  (writer-with-doc w2 (wdoc-with-marks d (cons m (wdoc-marks d))))))))))))
   ;; Assembly
   ;; One assembled PDF object: a single string or a zero-copy stream (head + raw data + "\nendstream\nendobj\n").
   (data ObjPart (OPStr (s str)) (OPStream (head str) (data str)))
@@ -671,7 +678,7 @@
                 (mark-objs lo pnums par tr root 0 nil))))))
   ;; Appends " /Tag <num> 0 R" into sb.
   (def- push-tag-ref! ((sb !strbuf) (tag str) (num i64)) -> !strbuf
-    (strbuf-push-str! (strbuf-push-i64! (strbuf-push-str! sb tag) num) " 0 R"))
+    (strbuf-push-u32! (strbuf-push-i64! (strbuf-push-str! sb tag) num) 1377841184))
   ;; One object per outline item, built in a single !strbuf (zero nested cat allocations).
   (def- mark-objs ((lo Layout) (pnums (vec i64)) (par (vec i64)) (tr OTree) (root i64) (i i64) (acc (list ObjPart))) -> (list ObjPart)
     (if (fx>= i (len par)) (reverse acc)
@@ -679,7 +686,8 @@
              (prev (at (otree-prev tr) i)) (next (at (otree-next tr) i)) (first (at (otree-first tr) i)) (last (at (otree-last tr) i))
              (pg (if (and (fx>= (mark-page m) 0) (fx< (mark-page m) (len pnums))) (mark-page m) 0))
              ((s0 !strbuf) (strbuf-push-str! (strbuf-push-i64! (strbuf-new 160) (fx+ r1 i)) " 0 obj\n<< /Title "))
-             ((s1 !strbuf) (po/escape-literal-into! s0 (pe/encode-text-string (mark-title m))))
+             ((s1 !strbuf) (if (mark-literal m) (strbuf-push-str! s0 (mark-title m))
+                             (po/escape-literal-into! s0 (pe/encode-text-string (mark-title m)))))
              ((s2 !strbuf) (push-tag-ref! s1 " /Parent " (if (fx< (at par i) 0) root (fx+ r1 (at par i)))))
              ((s3 !strbuf) (if (fx>= prev 0) (push-tag-ref! s2 " /Prev " (fx+ r1 prev)) s2))
              ((s4 !strbuf) (if (fx>= next 0) (push-tag-ref! s3 " /Next " (fx+ r1 next)) s3))
@@ -691,12 +699,12 @@
   ;; Appends "n 0 R" references for k consecutive annotation objects separated by spaces into sb.
   (def- push-annot-refs! ((sb !strbuf) (num i64) (k i64) (first bool)) -> !strbuf
     (if (fx<= k 0) sb
-      (push-annot-refs! (strbuf-push-str! (strbuf-push-i64! (if first sb (strbuf-push-byte! sb 32)) num) " 0 R") (fx+ num 1) (fx- k 1) nil)))
+      (push-annot-refs! (strbuf-push-u32! (strbuf-push-i64! (if first sb (strbuf-push-byte! sb 32)) num) 1377841184) (fx+ num 1) (fx- k 1) nil)))
   ;; Prepends the objects of one page (page dict, zero-copy content stream, annotations) in reverse order onto acc.
   (def- push-page-objs ((p PageOut) (num i64) (pnums (vec i64)) (acc (list ObjPart))) -> (list ObjPart)
     (let* ((anns (pageout-annots p)) (k (length anns))
            ((s0 !strbuf) (strbuf-push-str! (strbuf-push-i64! (strbuf-new 144) num) " 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 "))
-           ((s1 !strbuf) (strbuf-push-str! (strbuf-push-i64! (strbuf-push-str! (po/fmt-real-into! (po/fmt-real-sp! s0 (pageout-w p)) (pageout-h p)) "] /Resources 3 0 R /Contents ") (fx+ num 1)) " 0 R"))
+           ((s1 !strbuf) (strbuf-push-u32! (strbuf-push-i64! (strbuf-push-str! (po/fmt-real-into! (po/fmt-real-sp! s0 (pageout-w p)) (pageout-h p)) "] /Resources 3 0 R /Contents ") (fx+ num 1)) 1377841184))
            ((s2 !strbuf) (if (fx= k 0) s1 (strbuf-push-byte! (push-annot-refs! (strbuf-push-str! s1 " /Annots [") (fx+ num 2) k t) 93)))
            (pdict (OPStr (strbuf-to-str (strbuf-push-str! s2 " >>\nendobj\n"))))
            (pstm (stream-part (fx+ num 1) (if (pageout-flate p) "/Filter /FlateDecode " "") (pageout-content p)))
@@ -725,13 +733,12 @@
   (def- dec4-u32 ((v i64)) -> i64
     (let* ((h (fxshr (fx* v 5243) 19)) (l (fx- v (fx* h 100))) (d0 (fxshr (fx* h 205) 11)) (d1 (fx- h (fx* d0 10))) (d2 (fxshr (fx* l 205) 11)) (d3 (fx- l (fx* d2 10))))
       (fxor (fxor (fx+ 48 d0) (fxshl (fx+ 48 d1) 8)) (fxor (fxshl (fx+ 48 d2) 16) (fxshl (fx+ 48 d3) 24)))))
-  ;; Pushes one 10-digit zero-padded offset and " 00000 n\r\n" directly into sb (zero idiv for offsets < 10^8).
+  ;; The checked output cap keeps offsets below 10^8, so the first two digits are always zero.
   (def- push-xref-entry! ((sb !strbuf) (off i64)) -> !strbuf
-    (let* ((hi (if (fx< off 100000000) 0 (fx/ off 100000000))) (r1 (fx- off (fx* hi 100000000)))
-           (mid (fxshr (fx* r1 109951163) 40)) (lo (fx- r1 (fx* mid 10000))) (h0 (fxshr (fx* hi 205) 11)) (h1 (fx- hi (fx* h0 10)))
-           ((s1 !strbuf) (strbuf-push-u16! sb (fxor (fx+ 48 h0) (fxshl (fx+ 48 h1) 8))))
-           ((s2 !strbuf) (strbuf-push-u64! s1 (u64-or (dec4-u32 mid) (u64-shl (dec4-u32 lo) 32)))))
-      (strbuf-push-u16! (strbuf-push-u64! s2 (u64-or 808464416 (u64-shl 1847603248 32))) 2573)))
+    (let* ((mid (fxshr (fx* off 109951163) 40)) (lo (dec4-u32 (fx- off (fx* mid 10000))))
+           ((s1 !strbuf) (strbuf-push-u64! sb (u64-or (fxor 12336 (fxshl (dec4-u32 mid) 16)) (u64-shl (fxand lo 65535) 48))))
+           ((s2 !strbuf) (strbuf-push-u64! s1 (u64-or (fxshr lo 16) (u64-shl 52983525027872 16)))))
+      (strbuf-push-u32! s2 168652320)))
   ;; Streams xref entries directly from ObjParts in one pass (zero intermediate offset-list or reverse allocation).
   (def- push-xref-parts! ((objs (list ObjPart)) (pos i64) (sb !strbuf)) -> !strbuf
     (if (null objs) sb (push-xref-parts! (cdr objs) (fx+ pos (part-len (car objs))) (push-xref-entry! sb pos))))
@@ -740,8 +747,8 @@
     (let* (((s0 !strbuf) (strbuf-new (fx+ (fx* 20 size) 160)))
            ((s1 !strbuf) (strbuf-push-str! (strbuf-push-i64! (strbuf-push-str! s0 "xref\n0 ") size) "\n0000000000 65535 f\r\n"))
            ((s2 !strbuf) (push-xref-parts! objs hdr-len s1))
-           ((s3 !strbuf) (strbuf-push-str! (strbuf-push-i64! (strbuf-push-str! s2 "trailer\n<< /Size ") size) " /Root 1 0 R /Info 4 0 R /ID [<"))
-           ((s4 !strbuf) (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! s3 id) "> <") id) ">] >>\nstartxref\n")))
+           ((s3 !strbuf) (strbuf-push-str! (strbuf-push-i64! (strbuf-push-str! s2 "trailer\n<< /Size ") size) " /Root 1 0 R /Info 4 0 R /ID ["))
+           ((s4 !strbuf) (strbuf-push-str! (strbuf-push-str! (strbuf-push-byte! (strbuf-push-str! s3 id) 32) id) "] >>\nstartxref\n")))
       (strbuf-to-str (strbuf-push-str! (strbuf-push-i64! s4 xref-at) "\n%%EOF\n"))))
   ;; Appends string pieces of the first k ObjParts onto reversed acc (for the document ID digest).
   (def- first-part-strs ((xs (list ObjPart)) (k i64) (acc (list str))) -> (list str)
@@ -766,11 +773,11 @@
                  (header (cat "%PDF-1.7\n%" (bytes-byte 226) (bytes-byte 227) (bytes-byte 207) (bytes-byte 211) "\n"))
                  (body-len (parts-total-len objs (len header))))
             (if (fx> (fx+ body-len (fx+ (fx* 20 size) 256)) (out-cap w)) (r/Err "pdf: output exceeds limit")
-              (let ((id (sub (po/hex-encode (sha256 (bytes-concat (cons (str body-len) (first-part-strs objs 64 nil))))) 1 33)))
+              (let ((id (po/hex-encode (sub (sha256 (bytes-concat (cons (str body-len) (first-part-strs objs 64 nil)))) 0 16))))
                 (r/Ok (bytes-concat (flat-parts objs (tail objs (len header) size body-len id) (list header)))))))))))
   ;; Appends space-separated "n 0 R" page references into sb.
   (def- push-page-refs! ((sb !strbuf) (nums (vec i64)) (i i64)) -> !strbuf
-    (if (fx>= i (len nums)) sb (push-page-refs! (strbuf-push-str! (strbuf-push-i64! (if (fx= i 0) sb (strbuf-push-byte! sb 32)) (at nums i)) " 0 R") nums (fx+ i 1))))
+    (if (fx>= i (len nums)) sb (push-page-refs! (strbuf-push-u32! (strbuf-push-i64! (if (fx= i 0) sb (strbuf-push-byte! sb 32)) (at nums i)) 1377841184) nums (fx+ i 1))))
   ;; Font objects in first-use order.
   (def- font-objs ((fs (list i64)) (num i64) (acc (list ObjPart))) -> (list ObjPart)
     (if (null fs) (reverse acc) (font-objs (cdr fs) (fx+ num 1) (cons (OPStr (obj num (font-body (car fs)))) acc)))))
