@@ -1160,6 +1160,19 @@
       "tests/stdlib/media/webp_checked_mods/fixtures_builders.aln"
       "tests/stdlib/media/webp_checked_mods/fixtures_bytes.aln"
       "tests/stdlib/media/webp_checked_mods/fixtures_checks.aln"
+      "tests/game/native_host/apple_driver_mods/frame_model_commands.aln"
+      "tests/game/native_host/apple_driver_mods/frame_model_primitives.aln"
+      "tests/game/native_host/apple_driver_mods/frame_model_walk.aln"
+      "tests/media/sdk_c_driver/validation_mods/abi_layout.aln"
+      "tests/media/sdk_c_driver/validation_mods/args_decode.aln"
+      "tests/media/sdk_c_driver/validation_mods/overlap_encode.aln"
+      "tests/media/sdk_c_driver/validation_mods/profile_decode_only.aln"
+      "tests/media/w5_admission/decode_mods/admission_boundaries.aln"
+      "tests/media/w5_admission/decode_mods/admission_edges.aln"
+      "tests/media/w5_admission/decode_mods/admission_routes.aln"
+      "tests/stdlib/media/dsp/sos4_par64_mods/linear_scan.aln"
+      "tests/stdlib/media/dsp/sos4_par64_mods/quiet_gap.aln"
+      "tests/stdlib/media/dsp/sos4_par64_mods/serial_parity.aln"
     ))
 
   ;; Formatter manifest chunk 13 (kept well below the 150-LOC function cap).

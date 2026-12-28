@@ -1,0 +1,59 @@
+;;; tests/game/native_host/apple_driver_mods/frame_model_primitives.aln -- Vertex, triangle, quad, disc, line and band expecting.
+
+(module apple_driver_mods.frame_model_primitives
+  (export tri quad disc line bands)
+  (import nh_trace :as nt)
+  (import apple_driver_mods.support :only (Mem-verts Rgba View View-m View-w View-h Rgba-r Rgba-g Rgba-b
+          Rgba-a make-Rgba counts seen finite close same chan ndc-x ndc-y))
+
+  (extern-c c-cos "cos" ((x f64)) -> f64)
+  (extern-c c-sin "sin" ((x f64)) -> f64)
+
+  ;; Check one vertex of a stream.
+  (def- vertex ((v View) (s i64) (i i64) (c Rgba) (x f64) (y f64) (z f64)) -> i64 (!io !ffi)
+    (let ((p (ffi-ptr-add (Mem-verts (View-m v)) (fx* (fx+ (fx* s 49152) i) 28))) (at (list s i)))
+      (close "x" at p 0 (ndc-x v x) (f64/ 16000.0 (View-w v))) (close "y" at p 4 (ndc-y v y) (f64/ 16000.0 (View-h v))) (same "z" at p 8 z)
+      (same "red" at p 12 (Rgba-r c)) (same "green" at p 16 (Rgba-g c)) (same "blue" at p 20 (Rgba-b c))
+      (same "alpha" at p 24 (Rgba-a c))))
+
+  ;; Expect one triangle. Kind 0 is the backdrop, 1 normal geometry and 2 the glow.
+  (def tri ((v View) (kind i64) (z16 i64) (c Rgba) (x0 f64) (y0 f64) (x1 f64) (y1 f64) (x2 f64) (y2 f64)) -> i64 (!io !ffi)
+    (let* ((deep (and (fx= kind 1) (fx> z16 0) (f64> (Rgba-a c) 0.9849)))
+           (s (cond ((fx= kind 0) 0) ((fx= kind 2) 3) (deep 1) (t 2)))
+           (w (fx+ (counts) s)) (i (nt/nh-get w))
+           (z (if deep (f64+ (f64* (f64/ (f64 z16) 65535.0) 0.96) 0.02) 0.0)))
+      (if (and (f64> (Rgba-a c) 0.004) (fx<= (fx+ i 3) 49152)
+               (finite (f64+ (f64+ x0 y0) (f64+ (f64+ x1 y1) (f64+ x2 y2)))))
+        (progn
+          (vertex v s i c x0 y0 z) (vertex v s (fx+ i 1) c x1 y1 z) (vertex v s (fx+ i 2) c x2 y2 z)
+          (nt/nh-set! (seen) (fx+ (nt/nh-get (seen)) 3))
+          (nt/nh-set! w (fx+ i 3)))
+        0)))
+
+  ;; Expect a quad.
+  (def quad ((v View) (kind i64) (c Rgba) (x0 f64) (y0 f64) (x1 f64) (y1 f64) (x2 f64) (y2 f64) (x3 f64) (y3 f64)) -> i64
+    (!io !ffi)
+    (progn (tri v kind 0 c x0 y0 x1 y1 x2 y2) (tri v kind 0 c x0 y0 x2 y2 x3 y3)))
+
+  ;; Expect triangle k and the rest of a disc.
+  (def disc ((v View) (kind i64) (c Rgba) (x f64) (y f64) (r f64) (k i64) (segs i64)) -> i64 (!io !ffi)
+    (if (or (fx= k segs) (not (finite (f64+ (f64+ x y) r)))) 0
+      (let ((a (f64/ (f64* 6.283185307179586 (f64 k)) (f64 segs))) (b (f64/ (f64* 6.283185307179586 (f64 (fx+ k 1))) (f64 segs))))
+        (tri v kind 0 c x y (f64+ x (f64* (c-cos a) r)) (f64+ y (f64* (c-sin a) r)) (f64+ x (f64* (c-cos b) r)) (f64+ y (f64* (c-sin b) r)))
+        (disc v kind c x y r (fx+ k 1) segs))))
+
+  ;; Expect a line.
+  (def line ((v View) (kind i64) (c Rgba) (x0 f64) (y0 f64) (x1 f64) (y1 f64) (width f64)) -> i64 (!io !ffi)
+    (let* ((dx (f64- x1 x0)) (dy (f64- y1 y0)) (len (f64sqrt (f64+ (f64* dx dx) (f64* dy dy)))) (h (f64/ (f64* width 0.5) len)))
+      (if (or (not (finite (f64+ len width))) (f64< len 0.001)) 0
+        (let ((nx (f64* (f64- 0.0 dy) h)) (ny (f64* dx h)))
+          (quad v kind c (f64- x0 nx) (f64- y0 ny) (f64- x1 nx) (f64- y1 ny) (f64+ x1 nx) (f64+ y1 ny) (f64+ x0 nx) (f64+ y0 ny))))))
+
+  ;; Expect backdrop band k and the ones below it.
+  (def bands ((v View) (top i64) (bottom i64) (k i64)) -> i64 (!io !ffi)
+    (if (fx= k 8) 0
+      (let* ((mid (f64/ (f64+ (f64 k) 0.5) 8.0)) (y0 (f64* (f64/ (f64 k) 8.0) (View-h v))) (y1 (f64* (f64/ (f64 (fx+ k 1)) 8.0) (View-h v)))
+             (mix (lambda ((sh i64)) -> f64 (f64+ (f64* (chan top sh) (f64- 1.0 mid)) (f64* (chan bottom sh) mid)))))
+        (quad v 0 (make-Rgba (mix 24) (mix 16) (mix 8) 1.0) 0.0 y0 (View-w v) y0 (View-w v) y1 0.0 y1)
+        (bands v top bottom (fx+ k 1)))))
+)

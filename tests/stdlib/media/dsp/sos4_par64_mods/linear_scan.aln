@@ -1,0 +1,73 @@
+;;; tests/stdlib/media/dsp/sos4_par64_mods/linear_scan.aln -- Linear-scan quiet-gap guard, overflow recovery and boundary edges.
+
+(module dsp.sos4_par64_mods.linear_scan
+  (export test-sos4-par64-linear-scan)
+  (import num.dsp :as dsp)
+  (import num.dsp_filter :as df)
+  (import media_stdlib_helpers :only (assert!))
+  (import dsp.fixtures :only (okv max-diff mk-sos4 fill-range! set-p7-clicks! set-bend-clicks!))
+
+  ;; Verifies linear-scan 8-consecutive-sample quiet-gap guard against non-overlapping-window bypasses (P7, P1, P2),
+  ;; DF-I NaN/Inf overflow recovery, signed snorm states, and exact lo/hi/bend boundary edges.
+  (def test-sos4-par64-linear-scan ((sv1 dsp/Sos)) -> bool
+    (let* ((z8 (f64-vec-make 8 0.0))
+           (exact! (lambda ((s dsp/Sos) (x f64-vec) (msg str)) -> bool
+                     (let ((yp (okv (dsp/dsp-sos-filter s x) msg))
+                           (ys (okv (df/dsp-sos-filter-zi s x z8) msg)))
+                       (assert! (f64= (max-diff yp ys 0 (f64-vec-len yp) 0.0) 0.0) msg))))
+           ;; P7: exact V1 filter, 1e20 @2045, cancelled 1e16 clicks @off+2 and @off+17+8j hiding a 14-sample zero gap.
+           (xp7 (set-p7-clicks!
+                  (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-make 131072 0.0) 2045 1.0e20) 2048 1.0e16) 2049 -1.0e14)
+                  0))
+           ;; P1 (cancelled 2-click) & P2 (natural 2-click): identity sec 1..3 + sec 4 pole 0.01, clicks @257 and @272.
+           (sp1 (mk-sos4 (list 1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0
+                               1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0 1.0 -0.01 0.0)))
+           (xp1 (f64-vec-set
+                  (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-make 16384 0.0) 254 1.0e20) 257 1.0e16) 258 -1.0e14)
+                               272 1.0e16)
+                  273 -1.0e14))
+           (xp2 (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-make 16384 0.0) 254 1.0e20) 257 1.0e16) 272 1.0e16))
+           ;; DF-I NaN overflow (3x 1.7e308 @267..269) and pure +Inf overflow at hi-1=282 (2x 1.7e308 @281..282).
+           (snan (mk-sos4 (list 1.0 0.1 0.0 1.0 0.1 0.0 1.0 0.0 0.0 1.0 0.0 0.0
+                                1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0 1.0 -0.01 0.0)))
+           (xnan (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-make 16384 0.0) 267 1.7e308) 268 1.7e308) 269 1.7e308))
+           (sinf (mk-sos4 (list 1.0 0.1 0.0 1.0 0.1 0.0 1.0 0.0 0.0 1.0 0.0 0.0
+                                1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.01 0.0)))
+           (xinf (f64-vec-set (f64-vec-set (f64-vec-make 16384 0.0) 281 1.7e308) 282 1.7e308))
+           ;; Upper-bound hi=off+tlen+8 (pole 0.009989, 8 quiet @265..272) and lower-bound t0<8 lo=off (pole 0.0005, 8 quiet @255..262).
+           (shiw (mk-sos4 (list 1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0
+                                1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0 1.0 -0.009989 0.0)))
+           (xhiw (f64-vec-set
+                   (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-make 16384 0.0) 254 1.0e20) 256 1.0e15) 257 -9.989e12)
+                                264 1.0e15)
+                   265 -9.989e12))
+           (slo (mk-sos4 (list 1.0 0.0 0.0 1.0 -0.0005 0.0 1.0 0.0 0.0 1.0 0.0 0.0
+                               1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0)))
+           (xlo (fill-range! (f64-vec-set (f64-vec-make 16384 1.0e24) 254 1.0e30) 255 263 0.0))
+           ;; Negative-spike silent-block witnesses covering signed z1 snorm terms s0, s2, s4, s6.
+           (sn1 (mk-sos4 (list 1.0 0.0 0.0 1.0 -0.5 0.0 1.0 0.0 0.0 1.0 0.0 0.0
+                               1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0)))
+           (sn2 (mk-sos4 (list 1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0 1.0 -0.5 0.0
+                               1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0)))
+           (sn3 (mk-sos4 (list 1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0
+                               1.0 0.0 0.0 1.0 -0.5 0.0 1.0 0.0 0.0 1.0 0.0 0.0)))
+           (sn4 (mk-sos4 (list 1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0
+                               1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0 1.0 -0.5 0.0)))
+           (xneg (f64-vec-set (f64-vec-make 16384 0.0) 254 -1.0e20))
+           ;; Block-end quiet run [502..510) at bend=off+m=510 (pole 0.8492, tlen=m=255).
+           (sbm (mk-sos4 (list 1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0
+                               1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0 1.0 -0.8492 0.0)))
+           (xbm (set-bend-clicks! (fill-range! (f64-vec-set (f64-vec-make 16384 0.0) 254 1.0e20) 510 16384 1.0e18) 256 0 36)))
+      (and (funcall exact! sv1 xp7 "par64 P7 14-sample quiet-gap bypass exact parity")
+           (funcall exact! sp1 xp1 "par64 P1 cancelled 2-click quiet-gap exact parity")
+           (funcall exact! sp1 xp2 "par64 P2 natural 2-click quiet-gap exact parity")
+           (funcall exact! snan xnan "par64 DF-I NaN overflow falls back to finite serial")
+           (funcall exact! sinf xinf "par64 DF-I Inf overflow falls back to finite serial")
+           (funcall exact! shiw xhiw "par64 hi=off+tlen+8 boundary exact parity")
+           (funcall exact! slo xlo "par64 t0<8 lo=off boundary exact parity")
+           (funcall exact! sn1 xneg "par64 negative-spike silent block s0 exact parity")
+           (funcall exact! sn2 xneg "par64 negative-spike silent block s2 exact parity")
+           (funcall exact! sn3 xneg "par64 negative-spike silent block s4 exact parity")
+           (funcall exact! sn4 xneg "par64 negative-spike silent block s6 exact parity")
+           (funcall exact! sbm xbm "par64 bend=off+m quiet-tail exact parity"))))
+)

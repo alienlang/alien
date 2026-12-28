@@ -1,0 +1,62 @@
+;;; tests/game/native_host/apple_driver_mods/frame_model_walk.aln -- Display-list walk, frame record and model check.
+
+(module apple_driver_mods.frame_model_walk
+  (export check)
+  (import nh_trace :as nt)
+  (import apple_driver_mods.support :only (Mem Mem-dl Mem-fr Mem-verts View make-View View-m tris sound wrong
+          lists fget fset! miss same same-word chan))
+  (import apple_driver_mods.frame_model_primitives :only (bands))
+  (import apple_driver_mods.frame_model_commands :only (draw size-of))
+
+  (extern-c c-memset "memset" ((p c-ptr) (c i32) (n u64)) -> c-ptr)
+  (extern-c parse "ag_apple_parse" ((dl c-ptr) (n i64) (fr c-ptr) (m i64) (v c-ptr) (k i64)) -> i64)
+
+  ;; Walk the commands from off as the display list format says.
+  (def- walk ((v View) (off i64) (left i64) (end i64) (sky (? (pair i64 i64)))) -> i64 (!io !ffi)
+    (if (or (fx= left 0) (fx> (fx+ off 4) end)) 0
+      (let* ((p (ffi-ptr-add (Mem-dl (View-m v)) off)) (hdr (ffi-read-u32 p 0)) (n (size-of hdr)))
+        (if (or (fx= n 0) (fx> (fx+ off n) end)) 0
+          (progn
+            (if (fx= (fxand hdr 255) 1)
+              (let ((c (ffi-read-u32 p 4)))
+                (fset! 26 (chan c 24)) (fset! 27 (chan c 16)) (fset! 28 (chan c 8))
+                (if (null sky) 0 (bands v (car sky) (cdr sky) 0)))
+              (draw v p hdr))
+            (walk v (fx+ off n) (fx- left 1) end
+                  (if (fx= (fxand hdr 255) 12) (cons (ffi-read-u32 p 4) (ffi-read-u32 p 8)) sky)))))))
+
+  ;; Compare the frame record with the model. The light position counts only when a light is on.
+  (def- record ((fr int) (i i64)) -> i64 (!io !ffi)
+    (cond ((fx= i 9) 0)
+          ((and (fx< i 5) (f64= (fget 25) 0.0)) (record fr (fx+ i 1)))
+          (t (same "frame" (list i) fr (fx* i 4) (fget (fx+ 20 i))) (record fr (fx+ i 1)))))
+
+  ;; Set the f64 words from w on to zero.
+  (def- clear-model ((w i64)) -> i64 !ffi (if (fx> w 29) 0 (progn (fset! w 0.0) (clear-model (fx+ w 1)))))
+
+  ;; Set the context words from w to 15 to zero.
+  (def- clear-counts ((w i64)) -> i64 !ffi (if (fx> w 15) 0 (progn (nt/nh-set! w 0) (clear-counts (fx+ w 1)))))
+
+  ;; Viewport size as the header check gives it.
+  (def- side ((n i64)) -> f64 (if (or (fx< n 1) (fx> n 8192)) 1.0 (f64 n)))
+
+  ;; The passes without a light read 24 zero bytes from 88 on.
+  (def- dark ((fr int) (off i64)) -> i64 (!io !ffi)
+    (if (fx= off 112) 0 (progn (same-word "no light" (list off) fr off 0) (dark fr (fx+ off 4)))))
+
+  ;; Parse the n-byte list and compare the frame with the model.
+  (def check ((m Mem) (n i64)) -> bool (!io !ffi)
+    (let ((dl (Mem-dl m)) (fr (Mem-fr m)))
+      (c-memset fr 165 120)
+      (clear-counts 10) (clear-model 20) (fset! 26 0.03) (fset! 27 0.05) (fset! 28 0.12)
+      (nt/nh-bump! (lists))
+      (let ((rc (parse dl n fr 112 (Mem-verts m) 5505024)) (cmds (ffi-read-u32 dl 8)))
+        (if (fx= rc 0) 0 (miss "list" (list n) (f64 rc) 0.0))
+        (walk (make-View m (side (ffi-read-u32 dl 16)) (side (ffi-read-u32 dl 20))) 40 (if (fx> cmds 4096) 4096 cmds) (ffi-read-u32 dl 12) nil)
+        (record fr 0)
+        (same-word "backdrop count" nil fr 36 (nt/nh-get 10)) (same-word "depth count" nil fr 40 (nt/nh-get 11))
+        (same-word "alpha count" nil fr 44 (nt/nh-get 12)) (same-word "glow count" nil fr 48 (nt/nh-get 13))
+        (same-word "triangles" nil fr 52 (nt/nh-get (tris))) (same-word "sound" nil fr 56 (nt/nh-get (sound)))
+        (dark fr 88) (same-word "frame guard" nil fr 112 2779096485) (same-word "vertex guard" nil (Mem-verts m) 5505024 2779096485)
+        (fx= (nt/nh-get (wrong)) 0))))
+)

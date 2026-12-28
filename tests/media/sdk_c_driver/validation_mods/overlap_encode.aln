@@ -1,0 +1,45 @@
+;;; tests/media/sdk_c_driver/validation_mods/overlap_encode.aln -- Overlap rejection and encode slot validation.
+
+(module sdk_c_driver.validation_mods.overlap_encode
+  (export test-validation-overlap test-validation-encode)
+  (import sdk_c_driver.support :only (e-arg e-unsup pix-rgba fmt-png png-n chk zalloc free-all hex-buf
+          has-sub dup-buf fill mem-eq last-err u32@ u8! ptr! u64! ptr@ u64@ u32! img-new lim-new))
+
+  (extern-c amm-exif "amm_exif_orientation" ((in c-ptr) (n u64) (ori c-ptr)) -> i32)
+  (extern-c amm-decode "amm_decode" ((in c-ptr) (n u64) (lim c-ptr) (out c-ptr)) -> i32)
+  ;; Direct C-ABI call: quality is in 0..100, matching uint8_t on SysV x86-64 (stack slot) and AAPCS64 (w6).
+  (extern-c amm-encode "amm_encode"
+            ((px c-ptr) (n u64) (w u32) (h u32) (pf u32) (fmt u32) (q u32) (lim c-ptr) (ob c-ptr) (ol c-ptr)) -> i32)
+
+  ;; Overlap checks: exif out inside in; decode out/in, out/limits, and the partial-tail limits/out overlap.
+  (def test-validation-overlap ((png int)) -> i64 (!io !ffi)
+    (let* ((cp (dup-buf png (png-n))) (ai (u32! (img-new) 24 7)) (snap (dup-buf ai 48)) (al (img-new))
+           (lb (zalloc 128)) (def (lim-new)) (oval (u32! (img-new) 24 7)))
+      (chk (and (= (amm-exif cp (png-n) cp) (e-arg)) (mem-eq cp png (png-n))) "exif out inside in")
+      (chk (and (= (amm-decode ai 48 0 ai) (e-arg)) (mem-eq ai snap 48)) "decode out == in")
+      (chk (and (= (amm-decode png (png-n) al al) (e-arg)) (= (u32@ al 0) 48)) "decode out == limits")
+      (ffi-memcpy lb def 48)
+      (ffi-memcpy (ffi-ptr-add lb 8) oval 48)
+      (let ((lsnap (dup-buf lb 128)))
+        (chk (and (= (amm-decode png (png-n) lb (ffi-ptr-add lb 8)) (e-arg))
+                  (has-sub (last-err) "overlapping") (mem-eq lb lsnap 128)) "decode limits/out partial tail")
+        (free-all (list lsnap)))
+      (free-all (list cp ai snap al lb def oval))))
+
+  ;; Unsupported-format decode diagnostic plus encode output-slot overlap and single-NULL tests (both profiles).
+  (def test-validation-encode ((png int)) -> i64 (!io !ffi)
+    (let* ((img (img-new)) (garbage (hex-buf "0102030405060708" 8)) (sentinel (u8! (zalloc 1) 0 90))
+           (ob (ptr! (zalloc 8) 0 sentinel)) (ol (u64! (zalloc 8) 0 12345)) (px (zalloc 16))
+           (alias (ptr! (zalloc 8) 0 sentinel)) (alias-len (u64! (zalloc 8) 0 999))
+           (shared (u64! (zalloc 8) 0 305419896)))
+      (chk (and (= (amm-decode garbage 8 0 img) (e-unsup)) (fx> (len (last-err)) 0)) "decode garbage")
+      (fill px 119 16)
+      (chk (and (= (amm-encode px 16 2 2 (pix-rgba) (fmt-png) 75 0 ob 0) (e-arg)) (= (ptr@ ob 0) 0)) "encode NULL out_len")
+      (ptr! ob 0 sentinel)
+      (chk (and (= (amm-encode px 16 2 2 (pix-rgba) (fmt-png) 75 0 0 ol) (e-arg)) (= (u64@ ol 0) 0)) "encode NULL out_buf")
+      (chk (and (= (amm-encode alias 8 2 1 (pix-rgba) (fmt-png) 75 0 alias alias-len) (e-arg))
+                (= (ptr@ alias 0) sentinel) (= (u64@ alias-len 0) 999)) "encode out_buf inside pixels")
+      (chk (and (= (amm-encode px 16 2 2 (pix-rgba) (fmt-png) 75 0 shared shared) (e-arg))
+                (= (u64@ shared 0) 305419896)) "encode out_buf == out_len")
+      (free-all (list img garbage sentinel ob ol px alias alias-len shared))))
+)

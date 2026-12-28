@@ -1,0 +1,55 @@
+;;; tests/media/sdk_c_driver/validation_mods/args_decode.aln -- EXIF and decode argument and limit validation.
+
+(module sdk_c_driver.validation_mods.args_decode
+  (export test-validation-args test-validation-decode)
+  (import sdk_c_driver.support :only (e-ok e-arg e-limit pix-rgba png-n chk zalloc free-all has-sub last-err
+          u32@ u8@ u32! u8! img-data img-w img-h img-ch img-ori img-applied img-new lim-new lim-with m64p1 m256p1))
+
+  (extern-c amm-image-init "amm_image_init" ((img c-ptr)) -> void)
+  (extern-c amm-image-free "amm_image_free" ((img c-ptr)) -> void)
+  (extern-c amm-decode "amm_decode" ((in c-ptr) (n u64) (lim c-ptr) (out c-ptr)) -> i32)
+  (extern-c amm-exif "amm_exif_orientation" ((in c-ptr) (n u64) (ori c-ptr)) -> i32)
+
+  ;; One EXIF orientation row: ori starts at 7 and must be reset to 1 alongside the expected error code.
+  (def- exif-row ((in int) (n i64) (want i64) (tag str)) -> i64 (!io !ffi)
+    (let ((ori (u8! (zalloc 1) 0 7)))
+      (chk (and (= (amm-exif in n ori) want) (= (u8@ ori 0) 1)) (cat "exif " tag))
+      (free-all (list ori))))
+
+  ;; Default limits, EXIF validation caps (must not poison the worker), and decode argument/limit validation.
+  (def test-validation-args ((png int)) -> i64 (!io !ffi)
+    (let* ((def (lim-new)) (img (zalloc 48)) (short (u32! (zalloc 4) 0 4))
+           (bad (lim-with 32 0)) (small (lim-with 36 8)) (big-in (lim-with 36 134217728)))
+      (chk (and (= (u32@ def 0) 48) (= (u32@ def 32) 64) (= (u8@ def 44) 1)) "amm_limits_default")
+      (chk (= (amm-exif png (png-n) 0) (e-arg)) "exif NULL out")
+      (exif-row 0 10 (e-arg) "NULL in")
+      (exif-row png 0 (e-arg) "zero len")
+      (exif-row png (m64p1) (e-limit) "64 MiB + 1")
+      (exif-row png (m256p1) (e-arg) "256 MiB + 1")
+      (exif-row png (png-n) (e-ok) "png")
+      (chk (= (amm-decode png (png-n) 0 img) (e-arg)) "decode zero struct_size")
+      (amm-image-init img)
+      (chk (= (amm-decode png (png-n) short img) (e-arg)) "decode short limits")
+      (chk (= (amm-decode png (png-n) bad img) (e-arg)) "decode max_frames=0")
+      (chk (= (amm-decode png (png-n) small img) (e-limit)) "decode max_input_bytes=8")
+      (chk (and (has-sub (last-err) "max_input_bytes") (has-sub (last-err) (cat "need " (str (png-n)) " bytes, have 8)")))
+           "decode input limit reports required bytes and the configured cap")
+      (chk (= (amm-decode png (m64p1) big-in img) (e-limit)) "decode 64 MiB + 1")
+      (chk (has-sub (last-err) "need 67108865 bytes, have 67108864)") "decode input limit reports the hard ceiling")
+      (chk (= (amm-decode png (m256p1) big-in img) (e-arg)) "decode 256 MiB + 1")
+      (free-all (list def img short bad small big-in))))
+
+  ;; PNG decode, non-NULL out->data rejection, image_free reset, and VP8 WebP decode.
+  (def test-validation-decode ((png int) (vp8 int)) -> i64 (!io !ffi)
+    (let ((img (img-new)))
+      (chk (= (amm-decode png (png-n) 0 img) (e-ok)) "decode png")
+      (chk (and (not (= (img-data img) 0)) (= (img-w img) 1) (= (img-h img) 1) (= (img-ch img) 4)
+                (= (u32@ img 36) (pix-rgba)) (= (img-ori img) 1) (= (img-applied img) 0)) "decode png fields")
+      (let ((saved (img-data img)))
+        (chk (and (= (amm-decode png (png-n) 0 img) (e-arg)) (= (img-data img) saved)) "decode non-NULL out->data"))
+      (amm-image-free img)
+      (chk (and (= (img-data img) 0) (= (u32@ img 0) 48)) "image_free reset")
+      (chk (and (= (amm-decode vp8 90 0 img) (e-ok)) (= (img-w img) 3) (= (img-h img) 3) (= (img-ch img) 4)) "decode vp8")
+      (amm-image-free img)
+      (free-all (list img))))
+)

@@ -1,0 +1,89 @@
+;;; tests/media/w5_admission/decode_mods/admission_routes.aln -- Inflate and reconstruction routes, fragments and PNG admission entry.
+
+(module w5_admission.decode_mods.admission_routes
+  (export png-admission-routes test-png-admission)
+  (import result :as res)
+  (import media_frame :as mf)
+  (import media_decode :as md)
+  (import w5_admission.common :only (chk err-eq? mk-chunk png-sig mk-ihdr rep-str unhex mk-frag-png))
+  (import w5_admission.decode_mods.admission_boundaries :only (png-admission-boundaries))
+  (import w5_admission.decode_mods.admission_edges :only (png-admission-edges))
+
+  ;; Four inflate and reconstruction routes, interlace modes, fragments and the 1024-block PNG.
+  (def png-admission-routes ((ml-def md/MediaLimits) (fl-def mf/FrameLimits) (e4 (list str))) -> (list str)
+    (let* (
+           (z1x1 (unhex "78016360000000020001"))
+           ;; 6) All 4 (one-shot | chunked) x (contiguous | strip) routes x 2 interlace modes (0, 1)
+           ;;    plus fragmented multi-IDAT one-shot stream (2-byte IDAT fragments) & flat-to-strip (ct=3 1bpp 32768x32768 -> S=134MB? Use 20000x16000 1bpp -> S=40 MiB <= 64 MiB, out_bytes=320 MiB > 256 MiB!)
+           (frag-png (mk-frag-png 1 1 z1x1 2 0))
+           (png-1s-cont-p (cat (png-sig) (mk-chunk "IHDR" (mk-ihdr 64 64 8 6 0)) (mk-chunk "IDAT" "x") (mk-chunk "IEND" "")))
+           (png-1s-cont-a (cat (png-sig) (mk-chunk "IHDR" (mk-ihdr 64 64 8 6 1)) (mk-chunk "IDAT" "x") (mk-chunk "IEND" "")))
+           ;; One-shot inflate (S <= 64 MiB) + strip reconstruction (out_bytes > 256 MiB): ct=0 bd=1 20000x16000 -> S=40.016 MiB, out=320 MiB!
+           (png-1s-strip-p (cat (png-sig) (mk-chunk "IHDR" (mk-ihdr 20000 16000 1 0 0)) (mk-chunk "IDAT" "x") (mk-chunk "IEND" "")))
+           (png-1s-strip-a (cat (png-sig) (mk-chunk "IHDR" (mk-ihdr 20000 16000 1 0 1)) (mk-chunk "IDAT" "x") (mk-chunk "IEND" "")))
+           ;; Chunked inflate (S > 64 MiB) + contiguous reconstruction (out_bytes <= 256 MiB): ct=6 bd=8 5000x4000 -> S=80.004 MiB, out=80 MiB!
+           (png-ch-cont-p (cat (png-sig) (mk-chunk "IHDR" (mk-ihdr 5000 4000 8 6 0)) (mk-chunk "IDAT" "x") (mk-chunk "IEND" "")))
+           (png-ch-cont-a (cat (png-sig) (mk-chunk "IHDR" (mk-ihdr 5000 4000 8 6 1)) (mk-chunk "IDAT" "x") (mk-chunk "IEND" "")))
+           ;; Chunked inflate (S > 64 MiB) + strip reconstruction (out_bytes > 256 MiB): ct=6 bd=8 8192x8193 -> S=268.47 MiB, out=268.47 MiB!
+           (png-ch-strip-p (cat (png-sig) (mk-chunk "IHDR" (mk-ihdr 8192 8193 8 6 0)) (mk-chunk "IDAT" "x") (mk-chunk "IEND" "")))
+           (png-ch-strip-a (cat (png-sig) (mk-chunk "IHDR" (mk-ihdr 8192 8193 8 6 1)) (mk-chunk "IDAT" "x") (mk-chunk "IEND" "")))
+           (e5
+            (let* ((fok (match (md/png-admit-budget frag-png ml-def)
+                          ((res/Err _) nil)
+                          ((res/Ok fb)
+                           (let ((wb (md/pngbudget-working-bytes fb))
+                                 (wk (fx+ (md/pngbudget-work fb) 16)))
+                             (and (res/ok-p (md/decode-image frag-png (md/media-limits 4096 fl-def (mf/pipeline-limits wb wk))))
+                                  (res/err-p (md/decode-image frag-png (md/media-limits 4096 fl-def (mf/pipeline-limits (fx- wb 1) wk))))
+                                  (res/err-p (md/decode-image frag-png (md/media-limits 4096 fl-def (mf/pipeline-limits wb 1000)))))))))
+                   (r-ok (lambda ((p str))
+                           (match (md/png-admit-budget p ml-def)
+                             ((res/Err _) nil)
+                             ((res/Ok b)
+                              (let ((wb (md/pngbudget-working-bytes b))
+                                    (wk (md/pngbudget-work b)))
+                                (and (fx> wb 0) (fx> wk 0)
+                                     (res/ok-p (md/png-admit-budget p (md/media-limits 67108864 fl-def (mf/pipeline-limits wb wk))))
+                                     (res/err-p (md/png-admit-budget p (md/media-limits 67108864 fl-def (mf/pipeline-limits wb (fx- (md/pngbudget-preflight-work b) 1)))))))))))
+                   (s1 (match (md/png-admit-budget png-1s-strip-p ml-def) ((res/Ok b) (md/pngbudget-working-bytes b)) ((res/Err _) 0)))
+                   (s2 (match (md/png-admit-budget png-1s-strip-a ml-def) ((res/Ok b) (md/pngbudget-working-bytes b)) ((res/Err _) 0)))
+                   (s3 (match (md/png-admit-budget png-ch-strip-p ml-def) ((res/Ok b) (md/pngbudget-working-bytes b)) ((res/Err _) 0)))
+                   (s4 (match (md/png-admit-budget png-ch-strip-a ml-def) ((res/Ok b) (md/pngbudget-working-bytes b)) ((res/Err _) 0)))
+                   ;; Real 1,024-empty-dynamic-block valid PNG (512 x 23-byte 2-block pairs = 1,024 dynamic blocks + stored [0,0], 11,789-byte zlib stream!)
+                   (dyn2 (unhex "04c0810800000000207feb43001c880000000000f2b73e"))
+                   (z1024 (cat (unhex "7801") (rep-str dyn2 512 (strbuf-new 11776)) (unhex "010200fdff000000020001")))
+                   (png-1024 (cat (png-sig) (mk-chunk "IHDR" (mk-ihdr 1 1 8 0 0)) (mk-chunk "IDAT" z1024) (mk-chunk "IEND" "")))
+                   (w1024-ok (match (md/png-admit-budget png-1024 ml-def)
+                               ((res/Ok b)
+                                (let ((wb (md/pngbudget-working-bytes b))
+                                      (wk (fx+ (md/pngbudget-work b) 16))
+                                      ;; W_pf = 104 + 16 sniff; S = 2; 1,024 dynamic blocks at 24,576 and one stored block at 512
+                                      (lim (fx+ (fx+ 120 (fx+ (fx* 8 (len png-1024)) (fx+ (fx* 40 (len z1024)) (fx+ 52 16))))
+                                                (fx+ (fx* 1024 24576) 512))))
+                                  (and (fx>= (md/pngbudget-work b) (fx* 1024 23257)) (fx< lim wk)
+                                       (res/ok-p (md/decode-image png-1024 (md/media-limits 65536 fl-def (mf/pipeline-limits wb wk))))
+                                       (res/ok-p (md/decode-image png-1024 (md/media-limits 65536 fl-def (mf/pipeline-limits wb lim))))
+                                       (err-eq? (md/decode-image png-1024 (md/media-limits 65536 fl-def (mf/pipeline-limits wb (fx- lim 1))))
+                                                "png: work limit exceeded"))))
+                               ((res/Err _) nil))))
+              (chk (and fok w1024-ok
+                        (r-ok png-1s-cont-p) (r-ok png-1s-cont-a)
+                        (r-ok png-1s-strip-p) (r-ok png-1s-strip-a)
+                        (r-ok png-ch-cont-p) (r-ok png-ch-cont-a)
+                        (r-ok png-ch-strip-p) (r-ok png-ch-strip-a)
+                        (fx> s1 268435456) (fx> s2 s1) (fx> s3 268435456) (fx> s4 s3))
+                   "png-all-4-routes-2-interlace-frag-and-real-1024blk" e4))))
+      e5))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 1. PNG admission boundaries (bound - 1 rejected, bound accepted) & edge cases
+  ;; ---------------------------------------------------------------------------
+  ;; Tests PNG admission bounds, zero-length tRNS, missing/empty IDAT, hard caps, and strip budgets.
+  (def test-png-admission ((errs (list str))) -> (list str)
+    (let* ((ml-def (md/media-default-limits))
+           (fl-def (mf/frame-default-limits))
+           (e0 (png-admission-boundaries ml-def fl-def errs))
+           (e4 (png-admission-edges ml-def e0))
+           (e5 (png-admission-routes ml-def fl-def e4)))
+      e5))
+)

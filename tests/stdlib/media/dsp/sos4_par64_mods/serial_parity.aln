@@ -1,0 +1,63 @@
+;;; tests/stdlib/media/dsp/sos4_par64_mods/serial_parity.aln -- Serial parity, gain-weighted basis and continuous-tone checks.
+
+(module dsp.sos4_par64_mods.serial_parity
+  (export test-sos4-par64-boundaries)
+  (import num.dsp :as dsp)
+  (import num.dsp_filter :as df)
+  (import media_stdlib_helpers :only (assert!))
+  (import dsp.fixtures :only (near? okv oks tone max-diff mk-sos4))
+  (import dsp.sos4_par64_mods.quiet_gap :only (test-sos4-par64-quiet-gap))
+
+  ;; Verifies 64-block DF-I SOS fast path preserves exact serial TDF-II parity under compensating section gains,
+  ;; extreme gain scaling, and high-dynamic-range block-boundary transients.
+  (def test-sos4-par64-boundaries () -> bool
+    (let* ((z8 (f64-vec-make 8 0.0))
+           (x1 (f64-vec-make 16384 1.0))
+           (chk (lambda ((s dsp/Sos) (x f64-vec) (lo i64) (hi i64) (msg str)) -> bool
+                  (assert! (f64< (max-diff (okv (dsp/dsp-sos-filter s x) msg) (okv (df/dsp-sos-filter-zi s x z8) msg) lo hi 0.0) 1.0e-12) msg)))
+           ;; Compensating section gains across b0/b1/b2 & w0/w1/w2 pin scale-invariant gain-weighted basis norm.
+           (sg0 (mk-sos4 (list 1.0e-19 0.0 0.0 1.0 -0.5 0.25 1.0e19 0.0 0.0 1.0 0.0 0.0
+                               1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0)))
+           (sg1 (mk-sos4 (list 0.0 1.0 0.0 1.0 0.0 0.0 0.0 1.0e-19 0.0 1.0 0.0 0.0
+                               1.0e19 0.0 0.0 1.0 -0.5 0.25 1.0 0.0 0.0 1.0 -0.5 0.25)))
+           (sg2 (mk-sos4 (list 0.0 0.0 1.0 1.0 0.0 0.0 0.0 0.0 1.0e-19 1.0 0.0 0.0
+                               0.0 0.0 1.0e19 1.0 -0.5 0.25 0.0 0.0 1.0 1.0 -0.5 0.25)))
+           (sg3 (mk-sos4 (list 0.0 1.0 0.0 1.0 0.0 0.0 0.0 1.0e-10 0.0 1.0 0.0 0.0
+                               0.0 1.0e-10 0.0 1.0 0.0 0.0 1.0e20 0.0 0.0 1.0 -0.5 0.25)))
+           ;; All-attenuating cascade (w0=1e-30 < 1e-18) pins relative threshold thr=1e-18*ws.
+           (sg-att (mk-sos4 (list 1.0 0.0 0.0 1.0 -0.5 0.25 1.0e-10 0.0 0.0 1.0 0.0 0.0
+                                  1.0e-10 0.0 0.0 1.0 0.0 0.0 1.0e-10 0.0 0.0 1.0 0.0 0.0)))
+           ;; Overflowing (w1=Inf) and underflowing (w0=0) downstream gain products fall back cleanly to serial.
+           (sg-hi (mk-sos4 (list 1.0e-200 0.0 0.0 1.0 -0.5 0.25 1.0e-200 0.0 0.0 1.0 0.0 0.0
+                                 1.0e200 0.0 0.0 1.0 0.0 0.0 1.0e200 0.0 0.0 1.0 0.0 0.0)))
+           (sg-lo (mk-sos4 (list 1.0e200 0.0 0.0 1.0 -0.5 0.25 1.0e-250 0.0 0.0 1.0 0.0 0.0
+                                 1.0e-90 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0)))
+           ;; Fast-decay IIR (tlen=7 < 8) pins y-aft; medium-decay (tlen=61) pins y-bef before late spike.
+           (s-fast (mk-sos4 (list 1.0 0.0 0.0 1.0 -0.0005 0.0 1.0 0.0 0.0 1.0 0.0 0.0
+                                  1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0)))
+           (s-med (mk-sos4 (list 1.0 0.0 0.0 1.0 -0.5 0.0 1.0 0.0 0.0 1.0 0.0 0.0
+                                 1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0 1.0 0.0 0.0)))
+           (sb (oks (dsp/dsp-butter-sos 8 12000.0 48000.0 'lowpass) "b8"))
+           (x-sp (f64-vec-set (f64-vec-make 32768 1.0) 509 1.0e20))
+           (x-fast (f64-vec-set (f64-vec-make 16384 1.0) 254 1.0e30))
+           (x-bef (f64-vec-set (f64-vec-set (f64-vec-make 16384 0.0) 254 1.0e30) 316 1.0e30))
+           (x-imp (f64-vec-set (f64-vec-make 32768 0.0) 509 1.0))
+           (yip (okv (dsp/dsp-sos-filter sb x-imp) "ip"))
+           (yis (okv (df/dsp-sos-filter-zi sb x-imp z8) "is"))
+           (xlo (f64-vec-make 16384 1.0e100))
+           (ylop (okv (dsp/dsp-sos-filter sg-lo xlo) "glp"))
+           (ylos (okv (df/dsp-sos-filter-zi sg-lo xlo z8) "gls")))
+      (and (funcall chk sg0 x1 0 16384 "par64 gain-weighted w0 basis")
+           (funcall chk sg1 x1 0 16384 "par64 gain-weighted b1/w1 basis")
+           (funcall chk sg2 x1 0 16384 "par64 gain-weighted b2 basis")
+           (funcall chk sg3 x1 0 16384 "par64 gain-weighted sec3/w2 basis")
+           (funcall chk sg-att (f64-vec-make 16384 1.0e30) 0 16384 "par64 relative thr on low-gain cascade")
+           (funcall chk sg-hi x1 0 16384 "par64 extreme gain overflow fallback")
+           (assert! (f64< (max-diff ylop ylos 0 16384 0.0) 1.0e-50) "par64 extreme gain underflow fallback")
+           (funcall chk s-fast x-fast 255 275 "par64 short-tlen y-aft dynamic-range guard")
+           (funcall chk s-med x-bef 300 316 "par64 pre-truncation y-bef quiet gap before spike")
+           (funcall chk sb x-sp 700 760 "par64 high-dynamic-range boundary transient")
+           (assert! (near? (f64-vec-ref yip 739) (f64-vec-ref yis 739) 1.0e-34) "par64 silent tail preserves exact sign")
+           (funcall chk sb (tone 32768 1000.0 48000.0 1) 0 32768 "par64 continuous tone parity")
+           (test-sos4-par64-quiet-gap))))
+)

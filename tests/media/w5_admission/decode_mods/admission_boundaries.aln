@@ -1,0 +1,56 @@
+;;; tests/media/w5_admission/decode_mods/admission_boundaries.aln -- Tiny 4x4 PNG exact boundaries and work formula.
+
+(module w5_admission.decode_mods.admission_boundaries
+  (export png-admission-boundaries)
+  (import result :as res)
+  (import image :as img)
+  (import png :as png)
+  (import media_frame :as mf)
+  (import media_decode :as md)
+  (import w5_admission.common :only (chk err-eq?))
+
+  ;; Tiny 4x4 RGBA PNG exact-boundary and independent-work-formula checks.
+  (def png-admission-boundaries ((ml-def md/MediaLimits) (fl-def mf/FrameLimits) (errs (list str))) -> (list str)
+    (let* (
+           ;; 1) Tiny valid 4x4 RGBA PNG: exact bound - 1 rejected, bound accepted
+           (e0
+            (match (img/image-make 4 4 4 8 (u8-vec-make 64 123))
+              ((res/Err _) (chk nil "png-4x4-im" errs))
+              ((res/Ok im)
+               (match (png/png-encode im)
+                 ((res/Err _) (chk nil "png-4x4-enc" errs))
+                 ((res/Ok pdata)
+                  (match (md/png-admit-budget pdata ml-def)
+                    ((res/Err msg) (chk nil (cat "png-4x4-admit:" msg) errs))
+                    ((res/Ok bud)
+                     (let* ((wb (md/pngbudget-working-bytes bud))
+                            ;; Independent Addendum 5.2 work formula check for 4x4 RGBA PNG:
+                            ;; W_pf = 8 (sig) + 32 * 3 (IHDR, IDAT, IEND) = 104; S = 4 * (1 + 16) = 68; out_ch = 4
+                            ;; W_png = 104 + 49152 + 8*len(pdata) + 2560*tot_idat + 24*68 + 16*4*4*4
+                            (ind-wk (fx+ 104 (fx+ 49152 (fx+ (fx* 8 (len pdata))
+                                                             (fx+ (fx* 2560 (md/pngbudget-tot-idat bud))
+                                                                  (fx+ (fx* 24 68) (fx* 16 64)))))))
+                            ;; Note: decode-image adds 16 sniff work units to W_png!
+                            (wk (fx+ (md/pngbudget-work bud) 16))
+                            ;; decode-image needs only the base (40 per IDAT byte, 26 per scanline byte) and its one block, the first fixed one.
+                            (base (fx+ 120 (fx+ (fx* 8 (len pdata))
+                                                (fx+ (fx* 40 (md/pngbudget-tot-idat bud)) (fx+ (fx* 26 68) (fx* 16 64))))))
+                            (at-wk (lambda ((k i64)) -> md/MediaLimits (md/media-limits 67108864 fl-def (mf/pipeline-limits wb k))))
+                            (m-ok (md/media-limits 67108864 fl-def (mf/pipeline-limits wb wk)))
+                            (m-wb1 (md/media-limits 67108864 fl-def (mf/pipeline-limits (fx- wb 1) wk)))
+                            (m-in1 (md/media-limits (fx- (len pdata) 1) fl-def (mf/pipeline-limits wb wk)))
+                            (m-z0 (md/media-limits 67108864 fl-def (mf/pipeline-limits wb 0)))
+                            ;; Chunk preflight work limit: 16 sniff + 8 sig + 32 IHDR = 56; 55 aborts during preflight!
+                            (m-pf (md/media-limits 67108864 fl-def (mf/pipeline-limits wb 55))))
+                       (chk (and (fx= (md/pngbudget-work bud) ind-wk)
+                                 (res/ok-p (md/decode-image pdata m-ok))
+                                 (err-eq? (md/decode-image pdata m-wb1) "media: PNG working bytes exceed limit")
+                                 (res/ok-p (md/decode-image pdata (funcall at-wk (fx+ base 24576))))
+                                 (err-eq? (md/decode-image pdata (funcall at-wk (fx+ base 24575))) "png: work limit exceeded")
+                                 (err-eq? (md/decode-image pdata (funcall at-wk (fx- base 1))) "media: PNG work exceeds limit")
+                                 (err-eq? (md/decode-image pdata m-in1) "media: input exceeds limit")
+                                 (err-eq? (md/decode-image pdata m-z0) "media: work limit exceeded during admission")
+                                 (err-eq? (md/decode-image pdata m-pf) "media: work limit exceeded during admission"))
+                            "png-exact-boundaries-and-independent-formula" errs)))))))))
+           ) e0))
+)
