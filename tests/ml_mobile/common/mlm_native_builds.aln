@@ -6,7 +6,7 @@
   (import common.mlm_toolchain :as tc)
   (export build-direct-leaf build-whisper build-open-leaf-one view-obj validators-obj compile-validators ship-validators
           validator-parts validator-defs nolibc-objs leaf-obj counters-obj counters-path
-          audit-gap wasm-mem-objs fenv-obj layout-obj fs-member-names e10-member-names build-e10-leaves-pfx build-e10-leaves
+          audit-gap wasm-mem-objs fenv-obj layout-obj archive-symbols-ok fs-member-names e10-member-names build-e10-leaves-pfx build-e10-leaves
           e10-shipping-objs e10-prof-objs fp-link-a64 fp-link-wasm wt-obj runtime-leaves fs-core-objs
           text-native-objs open-native-objs build-metal-native-obj build-metal-e3-obj
           build-metal-apple-e3-obj build-fs-core-pair build-open-native-pair)
@@ -172,11 +172,33 @@
       ((or (equal tgt "wasm32") (equal tgt "wasm32-none")) "wasm32-none")
       (t "")))
 
-  ;; Return all fifteen freestanding Alien-S archive member names in build/ml_mobile/libampk.a.
+  ;; Only the native pool's two members carry cross-module Typed Alien-S signature companions.
+  (def- pool-signature-p ((stem str) (member-path str)) -> bool
+    (cond
+      ((equal stem "xa_leafsig_ampk_pool_host_975a923d94cd522e") (s/ends-with member-path ":ampk_pool.o"))
+      ((s/ends-with member-path ":pool.o")
+       (member stem '("xa_leafsig_ampk_pool_destroy_s_9fd382f40bb27037" "xa_leafsig_ampk_pool_init_s_31b62097997658e1"
+                      "xa_leafsig_ampk_pool_record_s_fe5485aedde84d87" "xa_leafsig_ampk_pool_run_s_19e4b272d77e949b"
+                      "xa_leafsig_ampk_pool_stack_s_e6bef49e2f2440f8" "xa_leafsig_ampk_pool_worker_s_881c02e06d6976a2")))
+      (t nil)))
+
+  ;; llvm-nm -Agj prefixes each definition with the archive and member path.
+  (def archive-symbols-ok ((lines (list str)) (apple bool)) -> bool
+    (if (null lines)
+      t
+      (let* ((line (car lines)) (sep (string-find line ": " 0)))
+        (and (fx> sep 0)
+             (let ((name (sub line (fx+ sep 2) (len line))))
+               (or (s/starts-with name (if apple "_ampk_" "ampk_"))
+                   (and (or (not apple) (s/starts-with name "_"))
+                        (pool-signature-p (sub name (if apple 1 0) (len name)) (sub line 0 sep)))))
+             (archive-symbols-ok (cdr lines) apple)))))
+
+  ;; Return the freestanding Alien-S archive member names in build/ml_mobile/libampk.a.
   (def fs-member-names () -> (list str)
     (append (list "open_native_fits.o" "open_native_proc.o" "metal_meta_native.o"
                   "metal_e3_native.o" "host_e3_native.o" "ampk_validate_plan_s.o" "ampk_run_s.o"
-                  "tok_native.o" "ampk_whisper_s.o" "xxh64_native.o")
+                  "tok_native.o" "ampk_whisper_s.o" "xxh64_native.o" "pool.o")
             (e10-member-names)))
 
   ;; Use the link list itself for both the member and binding audits.
@@ -186,17 +208,18 @@
   ;; A direct .als source has an empty quoted definition name.
   ;; Return Wave E10 (src qdef basename) specs for profile ("all", "shipping", "text", "scalar", "vision", "speech").
   (def- e10-specs-for ((prof str)) -> (list (list str))
-    (let ((sc (list "ext/ml_mobile/ampk_scalar_s.als" "" "ampk_scalar_s.o"))
+    (let ((cpu (list "ext/ml_mobile/runtime/ampk_cpu_tiers_s.als" "xa-mlm-cpu-tiers-src" "cpu-tiers.o"))
+          (sc (list "ext/ml_mobile/ampk_scalar_s.als" "" "ampk_scalar_s.o"))
           (sm (list "ext/ml_mobile/ampk_sample_s.als" "" "sample_e10_native.o"))
           (ma (list "ext/ml_mobile/ampk_math_e10_s.als" "" "math_e10_native.o"))
           (vi (list "ext/ml_mobile/leaves/ampk_vision_e10_s.als" "" "vision_e10_native.o"))
           (sp (list "ext/ml_mobile/ampk_ops_speech_s.als" "" "ampk_ops_speech_s.o")))
       (cond
-        ((equal prof "scalar") (list sc ma))
-        ((equal prof "text") (list sc ma sm))
-        ((equal prof "vision") (list sc ma sm vi))
-        ((equal prof "speech") (list sc ma sm sp))
-        (t (list sc ma sm vi sp)))))
+        ((equal prof "scalar") (list sc ma cpu))
+        ((equal prof "text") (list sc ma sm cpu))
+        ((equal prof "vision") (list sc ma sm vi cpu))
+        ((equal prof "speech") (list sc ma sm sp cpu))
+        (t (list sc ma sm vi sp cpu)))))
 
   ;; Compile one list of Wave E10 leaves into dir with filename prefix pfx; returns (rc-vec . objs).
   (def- build-e10-loop ((specs (list (list str))) (etgt str) (dir str) (pfx str) (acc (list str)))
@@ -237,13 +260,13 @@
   (def e10-shipping-objs ((dir str)) -> (list str)
     (e10-paths dir (e10-specs-for "shipping")))
 
-  ;; Shipping order: scalar, math, sample, vision, speech.
+  ;; Shipping order: scalar, math, sample, vision, speech, CPU dispatch.
   (def e10-prof-objs ((e10 (list str)) (prof str)) -> (list str)
     (cond
-      ((equal prof "kernels") (list (car e10) (nth 1 e10)))
-      ((equal prof "text") (list (car e10) (nth 1 e10) (nth 2 e10)))
-      ((equal prof "vision") (list (car e10) (nth 1 e10) (nth 2 e10) (nth 3 e10)))
-      ((equal prof "speech") (list (car e10) (nth 1 e10) (nth 2 e10) (nth 4 e10)))
+      ((equal prof "kernels") (list (car e10) (nth 1 e10) (nth 5 e10)))
+      ((equal prof "text") (list (car e10) (nth 1 e10) (nth 5 e10) (nth 2 e10)))
+      ((equal prof "vision") (list (car e10) (nth 1 e10) (nth 5 e10) (nth 2 e10) (nth 3 e10)))
+      ((equal prof "speech") (list (car e10) (nth 1 e10) (nth 5 e10) (nth 2 e10) (nth 4 e10)))
       (t e10)))
 
   ;; Match the AArch64 GNU/Linux Clang driver and size_report: one GNU symbol hash, not LLD's two tables.
@@ -295,7 +318,7 @@
 
   ;; Hosted integration tests link all the same native objects as the archive.
   (def open-native-objs ((dir str)) -> (list str)
-    (append (fs-core-objs dir) (list (cat dir "/ampk_ffi_state_s.o"))
+    (append (fs-core-objs dir) (list (cat dir "/ampk_ffi_state_s.o") (cat dir "/pool.o"))
       (e10-paths dir (e10-specs-for "all"))))
 
   ;; Compile freestanding Typed Alien-S metal_meta_native.o from src for target tgt into out.
@@ -326,11 +349,17 @@
            (r9 (if (fx= (at r8 0) 0) (build-wt "run" tgt (cat dir "/ampk_run_s.o")) r8)))
       (if (fx= (at r9 0) 0) (build-wt "whisper" tgt (cat dir "/ampk_whisper_s.o")) r9)))
 
-  ;; Compile seventeen freestanding objects (10 core integer + FFI state + 6 FP/SIMD) into dir for target tgt.
+  ;; Compile the freestanding runtime, dispatch and FP/SIMD objects into dir for target tgt.
   (def build-open-native-pair ((src str) (msrc str) (tgt str) (dir str)) -> (vec any) (!io !fs-ro !exec)
-    (let* ((core (build-fs-core-pair src msrc tgt dir))
-           (ffi (if (fx= (at core 0) 0)
+    (let* ((r (build-fs-core-pair src msrc tgt dir))
+           (ffi (if (fx= (at r 0) 0)
                     (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" "ext/ml_mobile/build_ffi_state.aln"
                                       tgt (cat dir "/ampk_ffi_state_s.o")) "")
-                    core)))
-      (if (fx= (at ffi 0) 0) (car (build-e10-leaves tgt "all" dir)) ffi))))
+                    r))
+           (pool (if (fx= (at ffi 0) 0)
+                   (let ((sp (open-leaf-spec tgt)))
+                     (sh/exec-cmd (append (list "build/alien-run" "--lib-dir" "lib" "ext/ml_mobile/runtime/build_pool.aln"
+                                                (if (equal (nth 1 sp) "elf64") (car sp) tgt) (cat dir "/pool.o"))
+                                          (if (equal (nth 1 sp) "macho64") (list "--minos" (nth 3 sp)) nil)) ""))
+                   ffi)))
+      (if (fx= (at pool 0) 0) (car (build-e10-leaves tgt "all" dir)) pool))))

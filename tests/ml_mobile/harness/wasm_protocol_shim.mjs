@@ -1,4 +1,4 @@
-// One live AmpkInstance per Alien driver. JSON lines carry calls and raw observations, never verdicts.
+// One AmpkInstance per Alien driver. JSON lines carry calls and raw results.
 import fs from 'node:fs';
 import path from 'node:path';
 import { createRequire } from 'node:module';
@@ -6,20 +6,20 @@ import { createInterface } from 'node:readline';
 
 const [loader, ...paths] = process.argv.slice(2);
 const api = createRequire(import.meta.url)(path.resolve(loader));
-const [simd128, relaxed, wasi, ...files] = paths.map(p => new Uint8Array(fs.readFileSync(p)));
+const [simd128, relaxed, wasi, ...files] = paths.map(p => fs.readFileSync(p));
 let rt;
 const view = () => rt._dv();
 const u32 = p => view().getUint32(p, true);
 const bytes = src => Array.isArray(src) ? Uint8Array.from(src) : files[src];
 
-// WASI preview1 host descriptors, including scripted stat responses and short preads.
+// WASI preview1 descriptors with scripted stat and short preads.
 const fds = new Map();
 const wasi_snapshot_preview1 = {
   fd_filestat_get(fd, p) {
     const f = fds.get(fd);
     if (!f) return 8;
     rt._u8().fill(0, p, p + 64);
-    view().setUint8(p + 16, 4);
+    view().setUint8(p + 16, f.type);
     view().setBigUint64(p + 32, BigInt(f.size = f.sizes.shift() ?? f.size ?? f.data.length), true);
     return 0;
   },
@@ -63,12 +63,13 @@ const host = {
   extent: b => api.parseInitialMemoryBytes(b ? Uint8Array.from(b) : simd128),
   sizes: () => files.map(f => f.length),
   async instantiate(kind, opts) {
-    const mods = kind === 'wasi' ? { simd128: wasi } : kind === 'both' ? { simd128, relaxed } : { simd128 };
+    const mods = { wasi: { simd128: wasi }, both: { simd128, relaxed }, simd: { simd128 } }[kind] ??
+      { simd128: fs.readFileSync(kind) };
     if (kind === 'wasi') opts.imports = { wasi_snapshot_preview1 };
     rt = await api.instantiate(mods, opts);
     return [rt._ctl, rt._stage, rt.tier];
   },
-  fd(fd, src, sizes, chunk = Infinity) { fds.set(fd, { data: bytes(src), sizes, chunk }); },
+  fd(fd, src, sizes, chunk = Infinity, type = 4) { fds.set(fd, { data: bytes(src), sizes, chunk, type }); },
   model(p) { rt._m = p; },
   store(p, v) { view().setUint32(p, v, true); },
   fill(p, n, v) { rt._u8().fill(v, p, p + n); },
@@ -76,11 +77,11 @@ const host = {
   words: (p, n) => Array.from({ length: n }, (_, i) => u32(p + i * 4)),
   stage(src, off, n) { rt._u8().set(bytes(src).subarray(off, off + n), rt._stage); },
   wasm: (name, ...args) => rt.e['ampk_' + name](...args),
+  grow: n => rt.e.memory.grow(n),
   budget: (src, n, size, opts) => rt.budgetPrefix(bytes(src).subarray(0, n), size, opts),
   async open(src, opts, flip) {
-    const data = bytes(src);
-    if (flip === undefined) return void await rt.open(data, opts);
-    const copy = data.slice();
+    if (flip === undefined) return void await rt.open(bytes(src), opts);
+    const copy = Buffer.from(bytes(src));
     copy[flip] ^= 255;
     await rt.open(copy, opts);
   },

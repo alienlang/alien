@@ -88,7 +88,7 @@
         ((and (fx>= n 2) (or (fx= (byte tok 0) 120) (fx= (byte tok 0) 119)) (digits-le-p tok 1 n 0 30)) t)
         ((s/contains
            (cat " sp wsp xzr wzr lr fp lsl lsr asr ror uxtb uxth uxtw uxtx sxtb sxth sxtw"
-                " sxtx eq ne cs hs cc lo mi pl vs vc hi ls ge lt gt le al nv ")
+                " sxtx eq ne cs hs cc lo mi pl vs vc hi ls ge lt gt le al nv ish ishld ishst ")
            (cat " " (cat tok " ")))
          t)
         (t (imm-atom-p tok nil)))))
@@ -190,6 +190,10 @@
   ;; returns (cons 0 0) if non-instruction header/blank, (cons addr nb) if clean scalar-int instruction (nb > 0),
   ;; or (cons -1 -1) if disallowed/FP/SIMD/SVE/elided/unparsed-data-row.
   (def- audit-disasm-line ((ln str) (is-x64 bool)) -> (pair i64 i64)
+    (audit-disasm-line-with ln is-x64 ""))
+
+  ;; The same check with more scalar mnemonics allowed: `extra` is a space-padded list.
+  (def- audit-disasm-line-with ((ln str) (is-x64 bool) (extra str)) -> (pair i64 i64)
     (if (equal (s/trim ln) "...")
       (cons -1 -1)
       (let ((colon (string-find ln ":" 0)))
@@ -215,23 +219,26 @@
                          (mnem (sub body 0 m-end)))
                     (cond
                       ((or (fx< av 0) (fx<= nb 0) (fx<= m-end 0)) (cons -1 -1))
-                      ((not (scalar-int-mnem-p mnem is-x64)) (cons -1 -1))
+                      ((not (or (scalar-int-mnem-p mnem is-x64) (s/contains extra (cat " " mnem " ")))) (cons -1 -1))
                       ((not (audit-ops-scan body m-end bn is-x64)) (cons -1 -1))
                       (t (cons av nb))))))))))))
 
   ;; Audit all llvm-objdump -d --disassemble-zeroes lines with exact contiguous executable-section coverage:
   ;; every byte in [0, want-sz) must be covered without gaps, overlaps, data dumps, or elided zero runs.
   (def disasm-audit-ok-p ((lines (list str)) (is-x64 bool) (exp-off i64) (want-sz i64)) -> bool
+    (disasm-audit-with lines is-x64 exp-off want-sz ""))
+
+  (def- disasm-audit-with ((lines (list str)) (is-x64 bool) (exp-off i64) (want-sz i64) (extra str)) -> bool
     (if (null lines)
       (and (fx> want-sz 0) (fx= exp-off want-sz))
-      (let* ((r (audit-disasm-line (car lines) is-x64))
+      (let* ((r (audit-disasm-line-with (car lines) is-x64 extra))
              (av (car r))
              (nb (cdr r)))
         (cond
           ((fx< nb 0) nil)
-          ((fx= nb 0) (disasm-audit-ok-p (cdr lines) is-x64 exp-off want-sz))
+          ((fx= nb 0) (disasm-audit-with (cdr lines) is-x64 exp-off want-sz extra))
           ((not (fx= av exp-off)) nil)
-          (t (disasm-audit-ok-p (cdr lines) is-x64 (fx+ exp-off nb) want-sz))))))
+          (t (disasm-audit-with (cdr lines) is-x64 (fx+ exp-off nb) want-sz extra))))))
 
   ;; True iff lines contains an entry whose trimmed text equals exact string want.
   (def- has-trimmed-line-p ((lines (list str)) (want str)) -> bool
@@ -481,6 +488,11 @@
          (fx= (cdr (audit-disasm-line "  40: f100a03f\tcmp\tx1, #0x28" nil)) 4)
          (fx= (cdr (audit-disasm-line "  44: 66 2e 0f 1f 84 00 00 00 00 00\tnopw\t%cs:(%rax,%rax)" t)) 10)
          (fx= (cdr (audit-disasm-line "  4e: 74 02\tje\t0x52 <ampk_open_admit+0x52>" t)) 2)
+         (fx= (cdr (audit-disasm-line-with "   0: 0f 28 c1\tmovaps\t%xmm1, %xmm0" t (pool-mnems t))) -1)
+         (fx= (cdr (audit-disasm-line-with "   0: f0\tlock" t (pool-mnems t))) 1)
+         (fx= (cdr (audit-disasm-line-with "   0: 9e670020\tfmov\td0, x1" nil (pool-mnems nil))) -1)
+         (fx= (cdr (audit-disasm-line-with "   0: 3dc00000\tldr\tq0, [x0]" nil (pool-mnems nil))) -1)
+         (fx= (cdr (audit-disasm-line-with "   0: c89ffc20\tstlr\tx0, [x1]" nil (pool-mnems nil))) 4)
          (not (disasm-audit-ok-p (list "/tmp/foo.o:\tfile format elf64-x86-64") t 0 4))
          (not (disasm-audit-ok-p (list "   0: 31 c0\txorl\t%eax, %eax" "   4: c3\tretq") t 0 5))
          (disasm-audit-ok-p (list "   0: 31 c0\txorl\t%eax, %eax" "   2: c3\tretq") t 0 3)))
@@ -710,10 +722,8 @@
                (host-o (cat dir "/ds_host_e3.o"))
                (ffi-o (cat dir "/ds_ffi_state.o"))
                (x64-o (cat dir "/ds_host_e3_x64.o"))
-               (p-c (cat dir "/ds_proc_drv.c"))
                (p-o (cat dir "/ds_proc_drv.o"))
                (p-dy (cat dir "/ds_proc.dylib"))
-               (h-c (cat dir "/ds_host_drv.c"))
                (h-o (cat dir "/ds_host_drv.o"))
                (h-dy (cat dir "/ds_host.dylib"))
                (b1 (native/build-open-leaf-one (sh/path-join (sh/dirname src) "ampk_open_proc_s.als") "" "aarch64-apple-darwin" proc-o))
@@ -730,27 +740,22 @@
                   (not (macho64-hdr-flags-eq-p (read-file host-o) nil 8192))
                   (not (macho64-hdr-flags-eq-p (read-file x64-o) t 0)))
             (progn (print-err "[FAIL] Mach-O -dead_strip: header flag mismatch on open_proc / host_e3") (cons 1 0))
-            (progn
-              (write-file p-c
-                (cat "#include <stdint.h>\n"
-                     "int64_t ampk_open_parse_meminfo(const uint8_t*, int64_t, void*, int64_t);\n"
-                     "int64_t entry(const uint8_t *p, void *o) { return ampk_open_parse_meminfo(p, 64, o, 24); }\n"))
-              (write-file h-c
-                (cat "#include <stdint.h>\n"
-                     "int64_t ampk_open_e4_validate_opts(const void*, int64_t, int64_t, int64_t);\n"
-                     "int64_t ampk_open_e4_mem_is_zero(const void*, int64_t);\n"
-                     "int64_t ampk_open_e4_slab_align(int64_t, int64_t, void*, int64_t);\n"
-                     "int64_t ampk_pool_e4_init_cfg(int64_t, int64_t, int64_t, int64_t);\n"
-                     "int64_t entry(void *p) {\n"
-                     "  return ampk_open_e4_validate_opts(p, 64, 7, 0)\n"
-                     "       + ampk_open_e4_mem_is_zero(p, 64)\n"
-                     "       + ampk_open_e4_slab_align(64, 65536, p, 24)\n"
-                     "       + ampk_pool_e4_init_cfg(64, 4, 65536, 8);\n}\n"))
-              (let* ((cf (list (str cc) "--target=arm64-apple-macos14" "-ffreestanding" "-Oz" "-c"))
-                     (lf (list (str lld) "-arch" "arm64" "-platform_version" "macos" "14.0" "14.0"
-                               "-dylib" "-dead_strip" "-exported_symbol" "_entry" "-o"))
-                     (cp1 (sh/exec-cmd (append cf (list p-c "-o" p-o)) ""))
-                     (cp2 (sh/exec-cmd (append cf (list h-c "-o" h-o)) ""))
+            (let* ((cf (list (str cc) "--target=arm64-apple-macos14" "-ffreestanding" "-Oz" "-x" "c" "-c" "-"))
+                   (lf (list (str lld) "-arch" "arm64" "-platform_version" "macos" "14.0" "14.0"
+                             "-dylib" "-dead_strip" "-exported_symbol" "_entry" "-o"))
+                   (cp1 (sh/exec-cmd (append cf (list "-o" p-o))
+                          (cat "#include <stdint.h>\n"
+                               "int64_t ampk_open_parse_meminfo(const uint8_t*, int64_t, void*, int64_t);\n"
+                               "int64_t entry(const uint8_t *p, void *o) { return ampk_open_parse_meminfo(p, 64, o, 24); }\n")))
+                   (cp2 (sh/exec-cmd (append cf (list "-o" h-o))
+                          (cat "#include <stdint.h>\n"
+                               "int64_t ampk_open_e4_validate_opts(const void*, int64_t, int64_t, int64_t);\n"
+                               "int64_t ampk_open_e4_mem_is_zero(const void*, int64_t);\n"
+                               "int64_t ampk_open_e4_slab_align(int64_t, int64_t, void*, int64_t);\n"
+                               "int64_t entry(void *p) {\n"
+                               "  return ampk_open_e4_validate_opts(p, 64, 7, 0)\n"
+                               "       + ampk_open_e4_mem_is_zero(p, 64)\n"
+                               "       + ampk_open_e4_slab_align(64, 65536, p, 24);\n}\n")))
                      (l1 (sh/exec-cmd (append lf (list p-dy p-o proc-o)) ""))
                      (l2 (sh/exec-cmd (append lf (list h-dy h-o host-o ffi-o)) ""))
                      (nm1r (if (fx= (at l1 0) 0) (sh/exec-cmd (list (str lnm) p-dy) "") (vec 1 "" "")))
@@ -783,7 +788,6 @@
                                 (s/contains nm2 "_ampk_open_e4_validate_opts")
                                 (s/contains nm2 "_ampk_open_e4_mem_is_zero")
                                 (s/contains nm2 "_ampk_open_e4_slab_align")
-                                (s/contains nm2 "_ampk_pool_e4_init_cfg")
                                 (not (s/contains nm2 "_ampk_ffi_slot_op"))
                                 (not (s/contains nm2 "_ampk_ffi_error_key"))
                                 (not (s/contains nm2 "_ampk_ffi_e3_hex_op"))
@@ -796,7 +800,128 @@
                   (cons 0 0)
                   (progn
                     (print-err "[FAIL] Mach-O -dead_strip: callee survival or dead-strip check failed")
-                    (cons 1 0))))))))))
+                    (cons 1 0)))))))))
+
+  ;; The pool has a C host import and its ABI witness. Every other relocation must be internal.
+  (def- pool-relocs-ok-p ((lines (list str)) (host str) (sig str) (apple bool) (x64 bool) (saw-host bool)) -> bool
+    (if (null lines)
+      saw-host
+      (let* ((line (s/trim (car lines))) (parts (s/split-ws line)))
+        (if (or (equal line "") (s/contains line "file format") (s/starts-with line "RELOCATION RECORDS")
+                (s/starts-with line "OFFSET"))
+          (pool-relocs-ok-p (cdr lines) host sig apple x64 saw-host)
+          (and (fx= (len parts) 3)
+               (let* ((op (nth 1 parts)) (sym (nth 2 parts))
+                      (host-call (cond
+                                   (apple (and (equal op "ARM64_RELOC_BRANCH26") (equal sym host)))
+                                   (x64 (and (equal op "R_X86_64_PLT32") (equal sym (cat host "-0x4"))))
+                                   (t (and (equal op "R_AARCH64_CALL26") (equal sym host))))))
+                 (and (or host-call
+                          (cond
+                            (apple (and (equal op "ARM64_RELOC_BRANCH26")
+                                        (or (equal sym sig) (s/starts-with sym "l_xa_")
+                                            (equal sym "_ampk_pool_stack_s"))))
+                            (x64 (and (equal op "R_X86_64_NONE") (equal sym sig)))
+                            (t (and (equal op "R_AARCH64_JUMP26") (equal sym sig)))))
+                      (pool-relocs-ok-p (cdr lines) host sig apple x64 (or saw-host host-call)))))))))
+
+  (def- pool-exports-ok-p ((lines (list str)) (apple bool)) -> bool
+    (if (null lines)
+      t
+      (let ((line (car lines)))
+        (and (or (equal (s/trim line) "")
+                 (s/contains line "file format") (equal line "SYMBOL TABLE:")
+                 (s/contains line (if apple "private external " " .hidden ")))
+             (pool-exports-ok-p (cdr lines) apple)))))
+
+  (def- elf-global-lines ((lines (list str))) -> (list str)
+    (cond
+      ((null lines) nil)
+      ((s/contains (car lines) " g ") (cons (car lines) (elf-global-lines (cdr lines))))
+      (t (elf-global-lines (cdr lines)))))
+
+  ;; The pool's atomics, fences, spin hint and bounds traps, beyond the scalar allowlist above.
+  (def- pool-mnems ((x64 bool)) -> str
+    (if x64
+      " lock xchgl xchgq xaddl xaddq cmpxchgl pause ud2 "
+      " brk cas clrex dmb ldadd ldaddal ldaddl ldar ldaxr ldxr stlr stlxr stxr "))
+
+  ;; The byte size of the one TEXT section that `llvm-objdump -h` lists, or -1.
+  (def- text-section-size ((lines (list str)) (size i64)) -> i64
+    (if (null lines) size
+      (let ((words (s/split-ws (car lines))))
+        (cond
+          ((not (and (fx= (len words) 5) (equal (nth 4 words) "TEXT"))) (text-section-size (cdr lines) size))
+          ((fx>= size 0) -1)
+          (t (text-section-size (cdr lines) (parse-hex-u64 (nth 2 words) 0 (len (nth 2 words)) 0)))))))
+
+  ;; Every byte of the pool's code must decode to an allowed scalar instruction, so floating-point
+  ;; and vector instructions fail, and so does anything unknown.
+  (def- audit-pool-scalar ((lod str) (obj str) (tgt str) (x64 bool)) -> i64 (!io !exec)
+    (let* ((dis (sh/exec-cmd (list lod "-h" "-d" "--disassemble-zeroes" obj) ""))
+           (lines (s/split-lines (at dis 1))) (size (text-section-size lines -1)))
+      (if (and (fx= (at dis 0) 0) (disasm-audit-with lines x64 0 size (pool-mnems x64)))
+        (progn (print (cat "[PASS] ampk_pool_s scalar code " tgt
+                           ": 0 floating-point or vector instructions in " (str size) " bytes")) 0)
+        (progn (print-err (cat "[FAIL] ampk_pool_s scalar code " tgt
+                               ": a floating-point, vector or unknown instruction")) 1))))
+
+  ;; Count decoded mnemonics, matching the first operand when specified.
+  (def- pool-insn-count ((lines (list str)) (ops (list str)) (operand str) (n i64)) -> i64
+    (if (null lines) n
+      (let* ((words (s/split-ws (car lines))) (addr (car words))
+             (last (if (null words) 0 (fx- (len addr) 1)))
+             (hit (and (fx> last 0) (s/ends-with addr ":") (hex-str-p addr 0 last)
+                       (member (cadr words) ops)
+                       (or (equal operand "") (equal (nth 2 words) operand)))))
+        (pool-insn-count (cdr lines) ops operand (if hit (fx+ n 1) n)))))
+
+  ;; Require the pool's atomic stores and the target-specific loads, barriers or spin hint.
+  (def- audit-pool-code ((lod str) (obj str) (tgt str) (x64 bool)) -> i64 (!io !exec)
+    (let* ((dis (sh/exec-cmd (list lod "-d" "--no-show-raw-insn" obj) ""))
+           (lines (s/split-lines (at dis 1)))
+           (stores (pool-insn-count lines (if x64 (list "xchg" "xchgl" "xchgq") (list "stlr")) "" 0))
+           (pauses (if x64 (pool-insn-count lines (list "pause") "" 0) 0))
+           (loads (if x64 0 (pool-insn-count lines (list "ldar") "" 0)))
+           (barriers (if x64 0 (pool-insn-count lines (list "dmb") "ish" 0)))
+           (found (if x64 (cat (str stores) " xchg, " (str pauses) " pause")
+                          (cat (str stores) " stlr, " (str loads) " ldar, " (str barriers) " dmb ish")))
+           (required (if x64 ">= 4 xchg, >= 1 pause" ">= 5 stlr, >= 9 ldar, >= 2 dmb ish")))
+      (cond
+        ((not (fx= (at dis 0) 0))
+         (print-err (cat "[FAIL] ampk_pool_s disassembly " tgt ": " (at dis 2))) 1)
+        ((if x64 (or (fx< stores 4) (fx< pauses 1))
+                 (or (fx< stores 5) (fx< loads 9) (fx< barriers 2)))
+         (print-err (cat "[FAIL] ampk_pool_s disassembly " tgt ": expected " required ", found " found)) 1)
+        (t (print (cat "[PASS] ampk_pool_s disassembly " tgt ": " found)) 0))))
+
+  (def- audit-pool-obj ((tgt str) (dir str) (lnm (? str)) (lod (? str))) -> (pair i64 i64) (!io !fs-ro !exec)
+    (let* ((obj (cat dir "/ampk_pool_s_" tgt ".o"))
+           (build (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" "ext/ml_mobile/runtime/build_pool.aln" tgt obj) "")))
+      (cond
+        ((not (fx= (at build 0) 0))
+         (print-err (cat "[FAIL] pool object build " tgt ": " (at build 2))) (cons 1 0))
+        ((or (null lnm) (null lod))
+         (print (cat "[SKIP] pool object symbols and relocations " tgt ": llvm-nm/llvm-objdump required")) (cons 0 1))
+        (t
+         (let* ((apple (s/contains tgt "-apple")) (x64 (s/starts-with tgt "x86-64"))
+                (prefix (if apple "_" ""))
+                (host (cat prefix "ampk_pool_host"))
+                (sig (cat prefix "xa_leafsig_ampk_pool_host_975a923d94cd522e"))
+                (und (sh/exec-cmd (list (str lnm) "-u" "-j" obj) ""))
+                (defs (sh/exec-cmd (if apple (list (str lnm) "-m" "-g" "--defined-only" obj)
+                                     (list (str lod) "--syms" obj)) ""))
+                (rel (sh/exec-cmd (list (str lod) "-r" obj) ""))
+                (names (s/split-ws (at und 1)))
+                (defined (if apple (s/split-lines (s/trim (at defs 1)))
+                           (elf-global-lines (s/split-lines (at defs 1))))))
+           (if (and (fx= (at und 0) 0) (fx= (at defs 0) 0) (fx= (at rel 0) 0)
+                    (fx= (len names) 2) (equal (nth 0 names) host) (equal (nth 1 names) sig)
+                    (fx= (len defined) 12) (pool-exports-ok-p defined apple)
+                    (pool-relocs-ok-p (s/split-lines (at rel 1)) host sig apple x64 nil))
+             (progn (print (cat "[PASS] ampk_pool_s object symbols and relocations " tgt))
+                    (cons (fx+ (audit-pool-code lod obj tgt x64) (audit-pool-scalar lod obj tgt x64)) 0))
+             (progn (print-err (cat "[FAIL] ampk_pool_s object symbols or relocations " tgt)) (cons 1 0))))))))
 
   ;; Recursive helper for audit-freestanding-targets: builds & audits all 6 Typed Alien-S objects per target.
   (def- audit-fs-loop ((src str) (msrc str) (tgts (list str)) (dir str) (lnm (? str)) (gnm (? str)) (lod (? str))
@@ -831,13 +956,13 @@
                              (fx+ (fx+ (check-macho-subsec msrc t0 o3 t)
                                        (check-macho-subsec "ext/ml_mobile/ampk_metal_e3_s.als" t0 o4 t))
                                   (fx+ (check-macho-subsec "ext/ml_mobile/metal/ampk_metal_apple_e3_s.als" t0 o5 t)
-                                       (check-macho-subsec "ext/ml_mobile/ampk_host_e3_s.als" t0 o6 t))))))
+                                       (check-macho-subsec "ext/ml_mobile/ampk_host_e3_s.als" t0 o6 t)))))
+                 (pool (audit-pool-obj t0 dir lnm lod)))
             (audit-fs-loop src msrc (cdr tgts) dir lnm gnm lod
-                           (fx+ f-acc (fx+ s-bad
-                                           (fx+ (fx+ (car c1) (car c2))
-                                                (fx+ (fx+ (car c3) (car c4)) (fx+ (car c5) (car c6))))))
-                           (fx+ sk-acc (fx+ (fx+ (cdr c1) (cdr c2))
-                                            (fx+ (fx+ (cdr c3) (cdr c4)) (fx+ (cdr c5) (cdr c6)))))))))))
+              (fx+ (fx+ f-acc (car pool)) (fx+ s-bad
+                (fx+ (fx+ (car c1) (car c2)) (fx+ (fx+ (car c3) (car c4)) (fx+ (car c5) (car c6))))))
+              (fx+ (fx+ sk-acc (cdr pool))
+                (fx+ (fx+ (cdr c1) (cdr c2)) (fx+ (fx+ (cdr c3) (cdr c4)) (fx+ (cdr c5) (cdr c6)))))))))))
 
   ;; Verify freestanding Typed Alien-S native objects (fits + proc + metal_meta) across tgts:
   ;; --strict-unpriv --verify-ir, 0 relocs, 0 UND, 0 OOB traps (ud2/brk rejected), 0 FP/SIMD/SVE

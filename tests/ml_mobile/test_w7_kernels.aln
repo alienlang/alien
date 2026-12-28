@@ -372,8 +372,7 @@
   (let* ((bin (cat dir (cat "/w7_x64_" tag)))
          (flags (tc/prod-flags))
          (c-srcs (cons (cat "-Wl," (string-join (lib-names) ","))
-                       (list "ext/ml_mobile/ampk_tiers.c"
-                               "ext/ml_mobile/ampk_cpu.c" "ext/ml_mobile/ampk_fenv.c")))
+                       (list "ext/ml_mobile/ampk_cpu.c" "ext/ml_mobile/ampk_fenv.c")))
          (e10r (tc/build-e10-leaves (tc/host-alien-target) "scalar" dir))
          (c (if (fx= (at (car e10r) 0) 0)
               (let ((tail (append (cdr e10r) (list h-obj lib-obj (tc/fenv-obj (input-of "fenv") (tc/host-alien-target) dir) "-lpthread" "-lm" "-o" bin))))
@@ -442,15 +441,13 @@
        (let* ((o-hx (tc/fenv-obj (input-of "fenv") "aarch64-linux" dir)) (o-al (cat dir "/a64_al.o"))
               (o-ne (cat dir "/a64_ne.o"))
               (o-dp (cat dir "/a64_dp.o")) (o-i8 (cat dir "/a64_i8.o"))
-              (o-ti (cat dir "/a64_ti.o")) (o-cp (cat dir "/a64_cp.o")) (o-fe (cat dir "/a64_fe.o"))
+              (o-cp (cat dir "/a64_cp.o")) (o-fe (cat dir "/a64_fe.o"))
               (cf (+ (compile-w7-aln "aarch64-linux" o-al)
                      (+ (cc-a64-obj cl "ext/ml_mobile/ampk_tier_neon.c" "-march=armv8-a" nil o-ne)
                         (+ (cc-a64-obj cl "ext/ml_mobile/ampk_tier_dotprod.c" "-march=armv8.2-a+dotprod" nil o-dp)
                            (cc-a64-obj cl "ext/ml_mobile/ampk_tier_i8mm.c" "-march=armv8.2-a+dotprod+i8mm" nil o-i8)))))
-              (cf2 (+ cf (+ (cc-a64-obj cl "ext/ml_mobile/ampk_tiers.c" "-march=armv8-a" nil o-ti)
-                            (+ (cc-a64-obj cl "ext/ml_mobile/ampk_cpu.c" "-march=armv8-a" nil o-cp)
-                               (cc-a64-obj cl "ext/ml_mobile/ampk_fenv.c" "-march=armv8-a" (list "-frounding-math")
-                                   o-fe))))))
+              (cf2 (+ cf (cc-a64-obj cl "ext/ml_mobile/ampk_cpu.c" "-march=armv8-a" nil o-cp)
+                     (cc-a64-obj cl "ext/ml_mobile/ampk_fenv.c" "-march=armv8-a" (list "-frounding-math") o-fe))))
          (if (fx> cf2 0)
            cf2
            (let* ((elf (cat dir "/w7_a64.elf"))
@@ -459,9 +456,9 @@
                                   (list (tc/leaf-obj (input-of "clock") "aarch64-linux" dir (list "--allow-syscall")))
                                   (cdr (tc/build-e10-leaves-pfx "aarch64-none" "scalar" dir "w7a64_"))))
                   (lk (sh/exec-cmd (append (list lld "-static") (lib-names) (list "-o" elf o-hx o-al o-ne o-dp
-                                                 o-i8 o-ti o-cp o-fe lib-obj) leaves) ""))
+                                                 o-i8 o-cp o-fe lib-obj) leaves) ""))
                   (lk-dp (sh/exec-cmd (append (list lld "-static") (lib-names) (list "-o" elf-dp o-hx o-al o-ne o-dp
-                                                    o-i8 o-ti o-cp o-fe dp-obj) leaves) "")))
+                                                    o-i8 o-cp o-fe dp-obj) leaves) "")))
              (if (or (not (fx= (at lk 0) 0)) (not (fx= (at lk-dp 0) 0)))
                (progn (print-err (cat "[FAIL] w7 aarch64 link: " (cat (at lk 2) (at lk-dp 2)))) 1)
                (let* ((r1 (sh/exec-cmd (list qemu "-cpu" "cortex-a53" elf "--tier" "scalar" "--pack" pack-file

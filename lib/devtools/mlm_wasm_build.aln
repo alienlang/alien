@@ -1,0 +1,17 @@
+;;; Shared build of the verified AMPK Wasm32 open protocol leaf.
+(module devtools.mlm_wasm_build
+  (import sh :as sh)
+  (export protocol-source compile-protocol protocol-obj)
+
+  (def protocol-source () -> str "ext/ml_mobile/runtime/ampk_wasm_s.als")
+
+  ;; Compile src to obj. Mutation tests pass a scratch source with the same flags and authority.
+  (def compile-protocol ((src str) (obj str)) -> (vec any) !exec
+    (sh/exec-cmd (list "build/alien" "--alien-s" "--target" "wasm32-none" "--hidden" "-O1" "--verify-ir"
+                       "--allow-static-mut" "--allow-wasm-grow" "--file" src "--out-obj" obj) ""))
+
+  ;; Build into dir and return the object path.
+  (def protocol-obj ((dir str)) -> str !exec
+    (let* ((obj (cat dir "/ampk_wasm_s.o"))
+           (r (compile-protocol (protocol-source) obj)))
+      (if (fx= (at r 0) 0) obj (error (cat "AMPK Wasm32 protocol build: " (at r 1) (at r 2)))))))

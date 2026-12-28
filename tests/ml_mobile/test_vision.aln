@@ -26,6 +26,7 @@
 
 (import sh :as sh)
 (import common.mlm_interpose :as ip)
+(import devtools.mlm_wasm_build :as mwb)
 (import test_vision_vectors :as vv)
 (import str :as s)
 (import ml_mobile.ampk_check :as ac)
@@ -659,7 +660,7 @@
 
 ;; Hosted runtime C sources (text + speech + vision).
 (def- hosted-c-srcs () -> (list str)
-  (list "ext/ml_mobile/ampk_tier_neon.c" "ext/ml_mobile/ampk_tiers.c"
+  (list "ext/ml_mobile/ampk_tier_neon.c"
       "ext/ml_mobile/ampk_cpu.c"
         "ext/ml_mobile/ampk_ops_text.c" "ext/ml_mobile/ampk_ops_full_attn.c" "ext/ml_mobile/ampk_ops_vision.c"
             "ext/ml_mobile/ampk_run.c"
@@ -1134,7 +1135,7 @@
                                           "--file" (input-of "a64-aln") "--out-obj" alno) "")
                        c2))
                 (srcs (list "ext/ml_mobile/ampk_tier_neon.c"
-                            "ext/ml_mobile/ampk_tiers.c" "ext/ml_mobile/ampk_cpu.c"
+                            "ext/ml_mobile/ampk_cpu.c"
                             "ext/ml_mobile/ampk_ops_text.c" "ext/ml_mobile/ampk_ops_full_attn.c"
                             "ext/ml_mobile/ampk_ops_vision.c"
                             "ext/ml_mobile/ampk_run.c" "ext/ml_mobile/ampk_tok.c"
@@ -1176,13 +1177,13 @@
            (c (sh/exec-cmd (cons cl (append (tc/base-flags) (append (list "--target=wasm32-unknown-unknown"
                "-ffreestanding"
                                   "-ffunction-sections" "-fdata-sections" "-msimd128")
-                                  (append (cdr (car us)) (list "-c" src "-o" o))))) "")))
+                                  (append (cdr (car us)) (list "-I" dir "-c" src "-o" o))))) "")))
       (if (fx= (at c 0) 0) (wasm-objs cl (cdr us) dir pfx (cons o acc)) (cons nil c)))))
 
 ;; C units shared by the Wasm text, vision and full profiles.
 (def- wasm-text-units ((defs (list str))) -> (list (pair str (list str)))
   (list (cons "ext/ml_mobile/ampk_tier_wasm.c" (list "-Os"))
-        (cons "ext/ml_mobile/ampk_tiers.c" (cons "-Oz" defs)) (cons "ext/ml_mobile/ampk_cpu.c" (cons "-Oz" defs))
+        (cons "ext/ml_mobile/ampk_cpu.c" (cons "-Oz" defs))
         (cons "ext/ml_mobile/ampk_ops_text.c" (list "-Oz"))
         (cons "ext/ml_mobile/ampk_run.c" (list "-Oz")) (cons "ext/ml_mobile/ampk_wasm.c" (list "-Oz"))
         (cons "ext/ml_mobile/ampk_fenv.c" (list "-O2")) (cons "ext/ml_mobile/ampk_tok.c" (list "-Oz"))))
@@ -1243,14 +1244,15 @@
 ;; Check full, text and vision Wasm profiles and weak/strong pruning. We group leaves with their feature objects;
 ;; size_report.aln appends the FP/SIMD leaves last, so these builds need not have identical hashes.
 (def- build-wasm ((cl str) (wld str) (dir str)) -> (pair (list str) i64) (!io !fs !fs-ro !exec)
-  (let* ((os (wasm-obj-sets cl dir))
+  (let* ((protocol (mwb/protocol-obj dir))
+         (os (wasm-obj-sets cl dir))
          (e10r (if (null os)
                  (cons (vec 1 "" "compile") nil)
                  (tc/build-e10-leaves-pfx "wasm32-none" "shipping" dir "viw32_"))))
     (if (or (null os) (not (fx= (at (car e10r) 0) 0)))
       (progn (print-err "[FAIL] vision wasm32 compile") (cons nil 1))
       (let* ((e10 (cdr e10r))
-             (leaves (tc/runtime-leaves (input-of "open-native") "wasm32-none" dir nil))
+             (leaves (cons protocol (tc/runtime-leaves (input-of "open-native") "wasm32-none" dir nil)))
              (e-t (tc/e10-prof-objs e10 "text"))
              (e-vi (list (nth 3 e10)))
              (bo (append leaves (append (at-l os 0) e-t))) (ro (append leaves (append (at-l os 1) e-t)))
@@ -1364,7 +1366,7 @@
 ;; Objects other than the simd128 tier table and CPU probe (replaced by their relaxed builds).
 (def- drop-tiers ((os (list str))) -> (list str)
   (cond ((null os) nil)
-        ((or (s/ends-with (car os) "ampk_tiers.c.o") (s/ends-with (car os) "ampk_cpu.c.o")) (drop-tiers (cdr os)))
+        ((s/ends-with (car os) "ampk_cpu.c.o") (drop-tiers (cdr os)))
         (t (cons (car os) (drop-tiers (cdr os))))))
 
 ;; Node/Bun driver: browser loader imageEmbed on the full simd128, standalone vision and relaxed modules (parity,

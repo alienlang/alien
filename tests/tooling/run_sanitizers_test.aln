@@ -50,7 +50,7 @@
 ;; The ml_mobile executor units plus the FP-environment bridge (docs/ALIEN-ML-MOBILE-DESIGN.md); the
 ;; FP wrapper ampk_fenv.c is compiled on its own with -frounding-math, as in production.
 (def- mlm-srcs ((wd str)) -> (list str)
-  (list "ext/ml_mobile/ampk_tier_neon.c" "ext/ml_mobile/ampk_tiers.c"
+  (list "ext/ml_mobile/ampk_tier_neon.c"
         "ext/ml_mobile/ampk_cpu.c" (sh/path-join wd "mlm_fenv_hostile.o")))
 
 ;; The hostile register writer is shared by all sanitizer tiers.
@@ -138,7 +138,7 @@
 (def- mlm-rt-common-srcs ((wd str)) -> (list str)
   (append (mlm-validator-srcs wd)
     (list "ext/ml_mobile/ampk_tier_neon.c"
-          "ext/ml_mobile/ampk_tiers.c" "ext/ml_mobile/ampk_cpu.c"
+          "ext/ml_mobile/ampk_cpu.c"
           "ext/ml_mobile/ampk_ops_text.c" "ext/ml_mobile/ampk_ops_full_attn.c"
           "ext/ml_mobile/ampk_ops_vision.c"
           "ext/ml_mobile/ampk_run.c" "ext/ml_mobile/ampk_tok.c" "ext/ml_mobile/ampk_pool.c" "ext/ml_mobile/ampk_open.c"
@@ -879,6 +879,8 @@
                                                      (sh/path-join wd "mlm_metal_e3_native.o")
                                                      (sh/path-join wd "mlm_host_e3_native.o")
                                                      (sh/path-join wd "mlm_ampk_ffi_state_s.o")
+                                                     (sh/path-join wd "mlm_cpu_tiers.o")
+                                                     (sh/path-join wd "mlm_pool.o")
                                                      (sh/path-join wd "mlm_tok_native.o")
                                                      (sh/path-join wd "mlm_ampk_whisper_s.o")
                                                      (sh/path-join wd "mlm_xxh64_native.o")
@@ -942,7 +944,8 @@
                    (cons (vec (cat (tier-name t0) " ml_mobile fenv_test build")
                               (append (tier-base t0) (append (mlm-flags) (append (mlm-isa "") (append (mlm-srcs wd)
                                   (mlm-fp-objs wd (list "scalar" "math"))
-                                        (list (sh/path-join wd "mlm_rt_fenv_test.o")
+                                        (list (sh/path-join wd "mlm_cpu_tiers.o")
+                                              (sh/path-join wd "mlm_rt_fenv_test.o")
                                   (art wd t0 "ampk_fenv.o")
                                   (art wd t0 "ampk_tier_dotprod.o")
                                   (art wd t0 "ampk_tier_i8mm.o")
@@ -1005,6 +1008,12 @@
                                                         (dbm-host-target)
                                                         (sh/path-join wd "mlm_ampk_ffi_state_s.o")) nil nil 300)
                                              (mlm-pool-probe-job wd)
+                                             (mlm-fs-leaf-spec wd "ml_mobile CPU tiers build"
+                                               "ext/ml_mobile/runtime/ampk_cpu_tiers_s.als" "xa-mlm-cpu-tiers-src" "mlm_cpu_tiers.o")
+                                             (vec "ml_mobile pool build"
+                                                  (list "build/alien-run" "--lib-dir" "lib" "ext/ml_mobile/runtime/build_pool.aln"
+                                                        (dbm-host-target) (sh/path-join wd "mlm_pool.o"))
+                                                  nil nil 300)
                                              (alien-s-leaf-job "ml_mobile rt_pool_callbacks.o build"
                                                "tests/ml_mobile/runtime/rt_pool_callbacks.aln"
                                                (sh/path-join wd "mlm_rt_pool_callbacks.o"))

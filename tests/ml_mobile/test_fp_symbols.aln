@@ -5,19 +5,22 @@
   (import str :as s)
   (import mlm_test_common :as tc)
 
-  ;; Ignore only blank lines and archive member headings in llvm-nm's name-only output.
-  (def- names-ok ((lines (list str)) (prefix str) (archive bool) (seen bool)) -> bool
+  ;; Standalone FP objects must define only AMPK-prefixed symbols.
+  (def- names-ok ((lines (list str)) (prefix str) (seen bool)) -> bool
     (if (null lines) seen
       (let ((name (s/trim (car lines))))
         (cond
-          ((or (equal name "") (and archive (s/ends-with name ".o:"))) (names-ok (cdr lines) prefix archive seen))
-          ((s/starts-with name prefix) (names-ok (cdr lines) prefix archive t))
+          ((equal name "") (names-ok (cdr lines) prefix seen))
+          ((s/starts-with name prefix) (names-ok (cdr lines) prefix t))
           (t nil)))))
 
   ;; Check all external definitions, including data and hidden symbols. A missing or empty object fails.
   (def- globals ((nm str) (path str) (apple bool) (archive bool)) -> bool (!io !exec)
-    (let* ((r (sh/exec-cmd (list nm "-g" "--defined-only" "--just-symbol-name" path) ""))
-           (ok (and (fx= (at r 0) 0) (names-ok (s/split-lines (at r 1)) (if apple "_ampk_" "ampk_") archive nil))))
+    (let* ((r (sh/exec-cmd (list nm (if archive "-Agj" "-gj") "--defined-only" path) ""))
+           (lines (s/split-lines (s/trim (at r 1))))
+           (ok (and (fx= (at r 0) 0)
+                    (if archive (and (pairp lines) (tc/archive-symbols-ok lines apple))
+                      (names-ok lines (if apple "_ampk_" "ampk_") nil)))))
       (if (not ok) (print-err (cat "[FAIL] external definitions: " path "\n" (at r 1) (at r 2))))
       ok))
 
@@ -177,7 +180,9 @@
            (ship (cat dir "/shipped")) (apple (equal (car (tc/host-os-arch)) "Darwin")))
       (cond
         ((null nm) (tc/skip "FP global bindings: llvm-nm not found"))
-        ((or (names-ok (list "ampk_ok" "samp_sift_down") "ampk_" t nil)
+        ((or (names-ok (list "ampk_ok" "samp_sift_down") "ampk_" nil)
+             (tc/archive-symbols-ok (list "libampk.a:pool.o: xa_leafsig_ampk_pool_host_975a923d94cd522e") nil)
+             (tc/archive-symbols-ok (list "libampk.a:pool.o: xa_leafsig_ampk_pool_unexpected") nil)
              (not (check-objs nm ship (tc/e10-member-names) apple))
              (not (globals nm (cat ship "/libampk.a") apple t)))
          (print-err "[FAIL] FP leaf or archive symbol bindings") 1)
@@ -188,6 +193,6 @@
          (print-err "[FAIL] FP freestanding audit on ELF x86-64, ELF AArch64, or Wasm32") 1)
         ((or (null ar) (null ld)) (tc/skip "Metal math link: llvm-ar or ld64.lld not found"))
         ((and (apple-check dir nm od ar ld "macos" "14.0") (apple-check dir nm od ar ld "ios" "15.0"))
-         (print (cat "[PASS] freestanding FP audit (5 targets x5 objs + libampk.a): 0 UND, allowlisted relocs,"
+         (print (cat "[PASS] freestanding FP audit (5 targets x6 objs + libampk.a): 0 UND, allowlisted relocs,"
                      " hidden ampk_ globals, Mach-O minos & Metal text/full links")) 0)
         (t (print-err "[FAIL] Metal FP object tags, bindings, relocs, or text/full math link") 1)))))

@@ -19,6 +19,7 @@
 # source-checks: ext/ml_mobile/ampk_open_proc_s.als fmt,size
 # source-checks: ext/ml_mobile/ampk_open_wasm_s.als fmt,size
 # source-checks: ext/ml_mobile/ampk_ops_speech_s.als fmt,size
+# source-checks: ext/ml_mobile/ampk_pool_s.als fmt,size
 # source-checks: ext/ml_mobile/ampk_run_s.als fmt,size
 # source-checks: ext/ml_mobile/ampk_sample_s.als fmt,size
 # source-checks: ext/ml_mobile/ampk_scalar_s.als fmt,size
@@ -27,6 +28,8 @@
 # source-checks: ext/ml_mobile/ampk_whisper_s.als fmt,size
 # source-checks: ext/ml_mobile/ampk_xxh64_e11_s.als fmt,size
 # source-checks: ext/ml_mobile/metal/ampk_metal_apple_e3_s.als fmt,size
+# source-checks: ext/ml_mobile/runtime/ampk_cpu_tiers_s.als fmt,size
+# source-checks: ext/ml_mobile/runtime/ampk_wasm_s.als fmt,size
 # source-checks: tests/ml_mobile/msl/msl_ftz.als fmt,size
 # source-checks: tests/ml_mobile/msl/msl_barrier.als fmt,size
 # source-checks: ext/ml_mobile/leaves/ampk_plan_leaf_s.als fmt,size
@@ -175,6 +178,8 @@ tests/ml_mobile/runtime/rt_runtime_alien.aln runtime,packer,fmt,size
 tests/ml_mobile/runtime/rt_runtime_state.aln runtime,fmt,size
 tests/ml_mobile/runtime/rt_hot_alloc.aln runtime,fmt,size
 tests/ml_mobile/runtime/rt_pool_callbacks.aln runtime,fmt,size
+tests/ml_mobile/runtime/rt_pool_host_probe.aln runtime,fmt,size
+tests/ml_mobile/runtime/rt_pool_waits.aln runtime,fmt,size
 tests/ml_mobile/common/mlm_interpose.aln builds,runtime,tokenizer,speech,vision,fmt,size
 # source-checks: tests/ml_mobile/runtime/alloc_interpose.als fmt,size
 tests/ml_mobile/runtime/alloc_interpose.als runtime,tokenizer,speech,vision

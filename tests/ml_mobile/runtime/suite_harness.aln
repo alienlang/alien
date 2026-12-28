@@ -12,7 +12,7 @@
           build-runtime-bins check-runtime-constants check-tail-mirror check-state-hot-negatives
           check-alien-rt-negatives run-evidence-check run-rt-ffi-checks count-failed-runs extract-sig
           run-expect-marker run-expect-pass run-sealed-fd run-gqa5-native run-a64-e2e run-cgroup-evidence
-          run-e2e-parity-matrix run-opt-level-parity)
+          run-e2e-parity-matrix run-opt-level-parity run-pool-host-probe)
 
   ;; The META section bytes of the package at path (section table slot of kind 1).
   (def- meta-bytes-of ((path str)) -> str !fs-ro
@@ -40,7 +40,7 @@
   ;; Runtime C sources for native builds.
   (def- runtime-c-units () -> (list str)
     (list "ext/ml_mobile/ampk_tier_neon.c"
-          "ext/ml_mobile/ampk_tiers.c" "ext/ml_mobile/ampk_cpu.c"
+          "ext/ml_mobile/ampk_cpu.c"
           "ext/ml_mobile/ampk_ops_text.c"
           "ext/ml_mobile/ampk_run.c" "ext/ml_mobile/ampk_tok.c" "ext/ml_mobile/ampk_pool.c" "ext/ml_mobile/ampk_open.c"
           "ext/ml_mobile/ampk_metal_meta.c"))
@@ -48,7 +48,7 @@
   ;; Freestanding C units for AArch64 static E2E build.
   (def- a64-c-units () -> (list str)
     (list "ext/ml_mobile/ampk_tier_neon.c"
-          "ext/ml_mobile/ampk_tiers.c" "ext/ml_mobile/ampk_cpu.c"
+          "ext/ml_mobile/ampk_cpu.c"
           "ext/ml_mobile/ampk_ops_text.c"
           "ext/ml_mobile/ampk_run.c" "ext/ml_mobile/ampk_tok.c"
           "ext/ml_mobile/ampk_metal_meta.c"))
@@ -690,6 +690,41 @@
     (state (pair bool str))
     (state-ub (pair bool str))
     (hot (pair bool str)))
+
+  ;; Link one wait variant of the probe and run it. `defs` selects the C half, and `pool` is the matching object.
+  (def- run-pool-variant ((cl str) (dir str) (tag str) (defs (list str)) (objs (list str)) (pool str)
+                          (marker str) (args (list str))) -> (pair bool str) (!io !fs-ro !exec)
+    (let* ((bin (cat dir "/pool-host-probe-" tag))
+           (link (list "-pthread" "-Wl,--wrap=ampk_pool_host"
+                       "-Wl,--defsym=__wrap_ampk_pool_host=mlm_wrap_pool_host"
+                       "-Wl,--defsym=mlm_real_pool_host=__real_ampk_pool_host"
+                       "-Wl,--defsym=xa_leafsig_mlm_real_pool_host_975a923d94cd522e=xa_leafsig_ampk_pool_host_975a923d94cd522e"
+                       "ext/ml_mobile/ampk_pool.c" "ext/ml_mobile/ampk_fenv.c" pool "-lm" "-o" bin))
+           (r (sh/exec-cmd (cons cl (append (tc/prod-flags) (append defs (append objs link)))) "")))
+      (if (fx= (at r 0) 0)
+        (run-expect-marker (cat "pool host probe " tag) marker (cons bin args))
+        (progn (print-err (cat "[FAIL] pool host probe " tag " link: " (at r 2))) (cons nil "")))))
+
+  ;; Wrap just the Alien-S pool's host import. The production C wrapper still issues the futex calls,
+  ;; and a second Linux build makes the condition-variable calls that other POSIX hosts use.
+  (def run-pool-host-probe ((cl str) (tgt str) (dir str) (waits str) (wrapper str)
+                             (callback str)) -> (pair bool str) (!io !fs !fs-ro !exec)
+    (let ((main (compile-alien-obj "pool waits" "ffi,io" waits (cat dir "/pool-waits.o") tgt)))
+      (if (equal main "")
+        (cons nil "")
+        (let* ((probe (tc/leaf-obj wrapper tgt dir
+                        (list "--allow-static-mut" "--allow-extern-leaf" "mlm_real_pool_host:6:gpr")))
+               (objs (list (cp/probe "pool" dir) main probe (tc/leaf-obj callback tgt dir nil) (cat dir "/host_e3_native.o")
+                           (cat dir "/open_native_proc.o")))
+               (posix-o (cat dir "/pool-posix.o"))
+               (b (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" "ext/ml_mobile/runtime/build_pool.aln" tgt posix-o
+                                     "--posix-condvar") ""))
+               (futex (run-pool-variant cl dir "futex" nil objs (cat dir "/pool.o") "[PASS] pool sysfs:" nil))
+               (posix (if (fx= (at b 0) 0)
+                        (run-pool-variant cl dir "posix" (list "-DAMPK_POOL_FORCE_POSIX_CONDVAR=1") objs posix-o
+                                          "[PASS] pool waits: POSIX condvar" (list "--posix-condvar"))
+                        (progn (print-err (cat "[FAIL] POSIX condvar pool object: " (at b 2))) (cons nil "")))))
+          (cons (and (car futex) (car posix)) (cat (cdr futex) "\n" (cdr posix)))))))
 
   ;; Build them all for `tgt`. A variant this host can't build has an empty path, and so has the allocation audit unless `audits`.
   (def build-runtime-bins ((open-native-src str) (metal-native-src str) (main-src str) (state-src str) (hot-src str)

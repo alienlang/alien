@@ -89,7 +89,10 @@
           "AMPK_OP_CROSS_KV 27 AMPK_OP_LSTM 29 AMPK_OP_IMAGE_NORM 30 AMPK_OP_PATCH_EMBED 31 AMPK_OP_CLS_PREPEND 32"
           "AMPK_OP_POOL 33 AMPK_OP_L2_NORM 34 AMPK_OPF_QUANT_A8_32 1 AMPK_OPF_BIAS 4 AMPK_OPF_CONV_PAD1 16"
           "AMPK_OPF_PAD_ZERO_R 16 AMPK_MTL_MAX_REDUCTION 1048576 AMPK_MTL_MAX_HEAD_DIM 256"
-          "AMPK_MTL_REJ_UNSUPPORTED_OP 8 AMPK_MTL_REJ_REDUCTION_LEN 10 AMPK_HWCAP_ASIMDDP 1048576 AMPK_HWCAP2_I8MM 8192"))
+          "AMPK_MTL_REJ_UNSUPPORTED_OP 8 AMPK_MTL_REJ_REDUCTION_LEN 10 AMPK_HWCAP_ASIMDDP 1048576 AMPK_HWCAP2_I8MM 8192 AMPK_STATE_EMPTY 0 AMPK_BACKEND_METAL_REQUIRED 3"
+          "AMPK_METAL_POLICY_STRICT_ONLY 1 AMPK_FILE_LIMIT_WASM32 4294967296 AMPK_WASM_MAX_READS 128"
+          "AMPK_WASM_STAGE_BYTES 8388608 AMPK_WASM_MAX_REQ_BYTES 67108864 AMPK_WASM_STAGE_STRUCT 1"
+          "AMPK_WASM_STAGE_GAP 2 AMPK_WASM_STAGE_OPTIONAL 3 AMPK_WASM_STAGE_WEIGHTS 4"))
 
   ;; Layouts with no pointer or size_t, equal on every target.
   (def- fixed-structs () -> (list (pair str str))
@@ -171,11 +174,26 @@
   (def- ilp32-structs () -> (list (pair str str))
     (list (cons "void *" "4") (cons "size_t" "4") (cons "ampk_err" "8 code 0 4 message 4 4")
           (cons "ampk_prefix_info" "576 meta 568 4")
-          (cons "ampk_open_opts" "56 weights 0 4 max_ctx 4 4 threads 8 4 margin_bytes 24 8 max_input 40 4")
+          (cons "ampk_open_opts"
+                (cat "56 weights 0 4 max_ctx 4 4 threads 8 4 backend 12 4 memory_ceiling 16 8 margin_bytes 24 8 "
+                     "max_input 40 4 force_tier 44 4 "
+                     "metal_profile_policy 48 4"))
+          (cons "ampk_budget_info" "88 total_bytes 0 8 wasm_retained_bytes 80 8")
+          (cons "ampk_wasm_read_req" "24 id 0 4 stage 4 4 offset 8 8 length 16 8")
+          (cons "ampk_wasm_reads" "3080 count 0 4 structural_count 4 4 reqs 8 3072")
+          (cons "ampk_layout"
+                (cat "296 r0_gpu_off 16 8 r1_off 24 8 r1_size 32 8 r2_off 40 8 r2_size 48 8 r3_off 56 8 r3_size 64 8 r4_off 72 8 r4_size 80 8 "
+                     "r5_off 88 8 r5_size 96 8 slab_size 104 8 meta_off 216 8 tensors_off 224 8 plan_off 232 8 "
+                     "memplan_off 240 8 wasm_ingress_off 256 8 wasm_ingress_size 264 8 eff_ctx 288 4"))
           (cons "ampk_model"
-                (cat "3656 has_tok 24 4 pi 104 576 pi.meta 672 4 tok 976 1128 tok.family 992 4 tok.trie 1056 4 "
+                (cat "3656 state 0 4 committed_pos 4 4 eff_ctx 8 4 eff_threads 12 4 weights_mode 16 4 has_tok 24 4 "
+                     "slab_base 32 4 slab_size 40 8 weights_base 48 4 weights_size 56 8 owned_bytes 80 8 "
+                     "budget_b 88 8 budget_b_cg 96 8 pi 104 576 pi.meta 672 4 lay 680 296 meta_sec 2104 4 "
+                     "tensors_sec 2108 4 plan_sec 2112 4 memplan_sec 2116 4 r2_static 2120 4 r3_kv 2124 4 "
+                     "r4_scratch 2128 4 r0_bounce 2132 4 tier 2304 4 wasm_ingress_ptr 3504 4 wasm_ingress_cap 3508 4 "
+                     "wasm_max_input 3512 4 wasm_ingress_valid 3516 4 tok 976 1128 tok.family 992 4 tok.trie 1056 4 "
                      "tok.trie_nodes 1060 4 tok.has_user_defined 1064 4 tok.vocab_idx 1068 4 tok.byte_tok 1076 1024 "
-                     "r2_static 2120 4 r3_kv 2124 4 role_ptr[0] 2136 4 role_ptr[12] 2184 4 role_size[0] 2192 8 "
+                     "role_ptr[0] 2136 4 role_ptr[12] 2184 4 role_size[0] 2192 8 "
                      "role_size[12] 2288 8 step_op_count 2328 4 vad_op_count 2344 4 enc_state 2356 4 wm 2360 1096 "
                      "wpg 3456 24 wpg_tent 3480 24"))))
 

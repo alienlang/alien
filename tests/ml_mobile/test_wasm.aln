@@ -5,6 +5,7 @@
 ;;; Usage: test_wasm.aln [--fast|--full] SCRATCH_DIR
 
 (import sh :as sh)
+(import devtools.mlm_wasm_build :as mwb)
 (import str :as s)
 (import ml_mobile.ampk_defs :as ad)
 (import ml_mobile.ref_numerics :as rn)
@@ -32,7 +33,7 @@
 ;; Shipping wasm32 text units in exact size_report.aln link order: (src . opt).
 (def- wasm-text-spec () -> (list (pair str str))
   (list (cons "ext/ml_mobile/ampk_tier_wasm.c" "-Os")
-        (cons "ext/ml_mobile/ampk_tiers.c" "-Oz") (cons "ext/ml_mobile/ampk_cpu.c" "-Oz")
+        (cons "ext/ml_mobile/ampk_cpu.c" "-Oz")
         (cons "ext/ml_mobile/ampk_ops_text.c" "-Oz")
         (cons "ext/ml_mobile/ampk_run.c" "-Oz") (cons "ext/ml_mobile/ampk_wasm.c" "-Oz")
         (cons "ext/ml_mobile/ampk_fenv.c" "-O2") (cons "ext/ml_mobile/ampk_tok.c" "-Oz")))
@@ -47,13 +48,13 @@
            (o (cat dir (cat "/" (cat tag (cat "_" (cat (sh/basename src) ".o"))))))
            (uext (cond
                    ((and relaxed (s/contains src "ampk_tier_wasm_relaxed")) (append extra (list "-mrelaxed-simd")))
-                   ((and relaxed (or (s/contains src "ampk_tiers") (s/contains src "ampk_cpu")))
+                   ((and relaxed (s/contains src "ampk_cpu"))
                     (append extra (list "-DAMPK_WASM_RELAXED_BUILD")))
                    ((s/contains src "ampk_wasi") (append extra (list "-DAMPK_WASI")))
                    (t extra)))
            (c (sh/exec-cmd (cons cl (append (tc/base-flags)
                                             (append (list "--target=wasm32-unknown-unknown" "-ffreestanding" opt)
-                                                    (append uext (list "-c" src "-o" o))))) "")))
+                                                    (append uext (list "-I" dir "-c" src "-o" o))))) "")))
       (if (fx= (at c 0) 0) (compile-spec cl (cdr us) extra relaxed dir tag (cons o acc)) (cons nil c)))))
 
 ;; Shipping browser/WASI wasm-ld exports.
@@ -166,13 +167,13 @@
            (o (cat dir (cat "/" (cat tag (cat "_" (cat (sh/basename src) ".o"))))))
            (uext (cond
                    ((and relaxed (s/contains src "ampk_tier_wasm_relaxed")) (append extra (list "-mrelaxed-simd")))
-                   ((and relaxed (or (s/contains src "ampk_tiers") (s/contains src "ampk_cpu")))
+                   ((and relaxed (s/contains src "ampk_cpu"))
                     (append extra (list "-DAMPK_WASM_RELAXED_BUILD")))
                    ((s/contains src "ampk_wasi") (append extra (list "-DAMPK_WASI")))
                    (t extra)))
            (c (sh/exec-cmd (cons cl (append (tc/prod-flags)
                                             (append (list "--target=wasm32-unknown-unknown" "-ffreestanding" opt)
-                                                    (append uext (list "-c" src "-o" o))))) "")))
+                                                    (append uext (list "-I" dir "-c" src "-o" o))))) "")))
       (if (fx= (at c 0) 0) (compile-units cl (cdr us) opt extra relaxed dir tag (cons o acc)) (cons nil c)))))
 
 ;; Verify shipping browser modules have strictly 0 imports and WASI declares only fd_filestat_get + fd_pread.
@@ -257,7 +258,7 @@
 ;; build/ml_mobile/libampk.a).
 (def- native-oracle-srcs () -> (list str)
   (list "ext/ml_mobile/ampk_tier_neon.c" "ext/ml_mobile/ampk_tier_dotprod.c"
-        "ext/ml_mobile/ampk_tier_i8mm.c" "ext/ml_mobile/ampk_tiers.c" "ext/ml_mobile/ampk_cpu.c"
+        "ext/ml_mobile/ampk_tier_i8mm.c" "ext/ml_mobile/ampk_cpu.c"
         "ext/ml_mobile/ampk_ops_text.c"
         "ext/ml_mobile/ampk_run.c" "ext/ml_mobile/ampk_tok.c" "ext/ml_mobile/ampk_pool.c" "ext/ml_mobile/ampk_open.c"
         "ext/ml_mobile/ampk_metal_meta.c" "ext/ml_mobile/ampk_fenv.c"))
@@ -300,7 +301,7 @@
 
 ;; Run Pure-Alien wasm_protocol_test.aln via thin wasm_protocol_shim.mjs under one JS engine (node or bun).
 (def- run-js-engine ((name str) (eng (? str)) (ws str) (wr str) (ww str) (lp str) (wh str) (vp str) (ep str))
-  -> i64 (!io !exec !try)
+  -> i64 (!io !fs !fs-ro !exec !try)
   (if (null eng)
     (tc/skip (cat "wasm protocol + E2E under " (cat name (cat ": " (cat name " not found")))))
     (let* ((res (wpt/run-wasm-protocol eng (input-of "driver") (input-of "loader") ws wr ww lp wh vp ep))
@@ -318,36 +319,55 @@
          (print-err (cat "[FAIL] wasm protocol + E2E under " (cat name (cat ": " msg))))
          1)))))
 
-;; Rebuild just the host adapter and reuse the exact production SIMD link for each protocol fault.
-(def- open-faults () -> (list (pair str str))
-  (list (cons "WASM_MODEL_BYTES, ampk_wasm_retained_bytes(), &lay, out"
-              "4294901760ull, ampk_wasm_retained_bytes(), &lay, out")
-        (cons "ampk_wasm_retained_bytes(), &lay, out" "0, &lay, out")
-        (cons "b.total_bytes > o->memory_ceiling" "b.total_bytes < o->memory_ceiling")
-        (cons "pi.count * sizeof(ampk_section)" "0")
-        (cons "sizeof(g_pending.dst)" "1023")
-        (cons "*out_reads = g_pending.reads;" "out_reads->count = 0;")
-        (cons "g_pending.dst[request]" "g_pending.slab_bytes")
-        (cons "meta_end > AMPK_PREFIX_BYTES &&" "meta_end == 0 &&")
-        (cons "*cursor += len;" "*cursor += len - 1;")
-        (cons "if (gen == g_pending.gen)" "if (gen != g_pending.gen)")))
+;; The C adapter and the Alien-S protocol leaf that a caller mutant rewrites.
+(def- adapter () -> str "ext/ml_mobile/ampk_wasm.c")
+
+;; Rebuild one source, as (path, from, to), and reuse the exact production SIMD link for each protocol fault.
+(def- open-faults () -> (list (vec str))
+  (let ((c (adapter)) (leaf (mwb/protocol-source)))
+    (list (vec c "(sizeof(ampk_model) + 63u) & ~63u" "4294901760ull")
+          (vec c "~63u, ampk_wasm_retained_bytes()" "~63u, 0")
+          (vec leaf "(u> total limit)" "(u< total limit)")
+          (vec c "p.pi.count * sizeof(ampk_section)" "0")
+          (vec c "ampk_wasm_s_plan + 3080, 1024" "ampk_wasm_s_plan + 3080, 1023")
+          (vec leaf "(call-leaf move-bytes reads 0 ampk_wasm_s_plan 0 3080)" "(call-leaf fill-bytes reads 0 0 4)")
+          (vec leaf "(load-u64 ampk_wasm_s_plan (+ 3080 (* 8 request)))" "(call-leaf get-64 slab 40)")
+          (vec c "meta_end <= AMPK_PREFIX_BYTES ?" "meta_end != 0 ?")
+          (vec leaf "(or (= n 0) (u> n (len stage))" "(or (= n 1) (u> n (len stage))")
+          (vec leaf "(if (= kind 2)\n      (if (= (call-leaf all-zero" "(if (= kind 3)\n      (if (= (call-leaf all-zero")
+          (vec leaf "(u> n (- size cursor))" "(u> n size)")
+          (vec leaf "(if (u> (call-leaf ampk_wasm_retained_bytes) (static-get ceiling))\n      (return"
+               "(if (u< (call-leaf ampk_wasm_retained_bytes) (static-get ceiling))\n      (return")
+          (vec leaf "(put-u64! cursors (* 8 request) (+ cursor n))"
+               "(put-u64! cursors (* 8 request) (+ cursor (- n 1)))")
+          (vec leaf "(if (= gen (static-get pending)) (static-set! pending 0))"
+               "(if (!= gen (static-get pending)) (static-set! pending 0))"))))
 
 ;; Keep the unmutated objects in their original order.
-(def- replace-host ((objs (list str)) (obj str)) -> (list str)
-  (cond ((null objs) (error "missing wasm host object"))
-        ((s/ends-with (car objs) "/s_ampk_wasm.c.o") (cons obj (cdr objs)))
-        (t (cons (car objs) (replace-host (cdr objs) obj)))))
+(def- replace-obj ((objs (list str)) (suffix str) (obj str)) -> (list str)
+  (cond ((null objs) (error (cat "missing wasm object " suffix)))
+        ((s/ends-with (car objs) suffix) (cons obj (cdr objs)))
+        (t (cons (car objs) (replace-obj (cdr objs) suffix obj)))))
 
-;; Link one ampk_wasm.c mutant into the production SIMD objects and run it in a child; a build error is returned as is.
+;; Link one mutant into the production SIMD objects and run it in a child; a build error is returned as is. The
+;; C mutations go directly to clang on stdin.
 (def- open-run ((cl str) (ld str) (dir str) (base (list str)) (objs (list str)) (args (list str)) (shim str)
-                (m (pair str str))) -> (vec any) (!io !fs !fs-ro !exec)
-  (let* ((src (cat dir "/fault.c")) (ws (cat dir "/fault.wasm"))
-         (text (tc/mutate-source (read-file "ext/ml_mobile/ampk_wasm.c") (car m) (cdr m)))
-         (_ (write-file src (or text (error (cat "wasm mutation drift: " (car m))))))
-         (fl (list "-ffunction-sections" "-fdata-sections" "-msimd128"))
-         (cs (compile-spec cl (list (cons src "-Oz")) fl nil dir "mut" nil))
-         (link (or (cdr cs) (sh/exec-cmd (cons ld (append base (append (list "-o" ws)
-                                                     (replace-host objs (car (car cs)))))) ""))))
+                (m (vec str))) -> (vec any) (!io !fs !fs-ro !exec)
+  (let* ((leaf (equal (at m 0) (mwb/protocol-source)))
+         (src (cat dir "/fault.als")) (ws (cat dir "/fault.wasm")) (o (cat dir "/fault_s.o"))
+         (text (or (tc/mutate-source (read-file (at m 0)) (at m 1) (at m 2))
+                   (error (cat "wasm mutation drift: " (at m 1)))))
+         (c (if leaf
+               (if (equal (at m 1) (at m 2))
+                 (mwb/compile-protocol (mwb/protocol-source) o)
+                 (progn (write-file src text) (mwb/compile-protocol src o)))
+               (sh/exec-cmd (cons cl (append (tc/base-flags)
+                 (list "--target=wasm32-unknown-unknown" "-ffreestanding" "-Oz" "-ffunction-sections"
+                       "-fdata-sections" "-msimd128" "-x" "c" "-c" "-" "-o" o))) text)))
+         (link (if (fx= (at c 0) 0)
+                   (sh/exec-cmd (cons ld (append base (append (list "-o" ws)
+                     (replace-obj objs (if leaf "/ampk_wasm_s.o" "/s_ampk_wasm.c.o") o)))) "")
+                   c)))
     (if (fx= (at link 0) 0) (sh/exec-cmd (append (list (car (sys-argv)) "--protocol" shim ws) args) "") link)))
 
 ;; A kill needs a clean engine and a protocol mismatch (child exit 1). Link errors, faults and traps never count.
@@ -356,12 +376,12 @@
 
 ;; Require every caller mutant to be killed under the real driver.
 (def- kill-open ((cl str) (ld str) (dir str) (base (list str)) (objs (list str)) (args (list str))
-                 (ms (list (pair str str)))) -> i64 (!io !fs !fs-ro !exec)
+                 (ms (list (vec str)))) -> i64 (!io !fs !fs-ro !exec)
   (if (null ms) (progn (print (cat "[PASS] wasm open: " (str (len (open-faults))) " caller mutants killed")) 0)
     (let* ((m (car ms)) (r (open-run cl ld dir base objs args (input-of "driver") m)))
       (if (open-killed-p r)
         (kill-open cl ld dir base objs args (cdr ms))
-        (progn (print-err (cat "[FAIL] wasm mutant not killed: " (car m) "\n" (at r 2) (at r 1))) 1)))))
+        (progn (print-err (cat "[FAIL] wasm mutant not killed: " (at m 1) "\n" (at r 2) (at r 1))) 1)))))
 
 ;; Byte-identical mutant under each engine, as (label, child exit, script; nil is the real driver). Only exit 1 kills.
 (def- gate-canaries () -> (list (vec any))
@@ -382,7 +402,7 @@
     (progn (print (cat "[PASS] wasm open: " (str (len (gate-canaries))) " kill-gate canaries")) 0)
     (let* ((c (car cs)) (want (at c 1)) (js (cat dir "/canary.cjs"))
            (_ (if (null (at c 2)) t (write-file js (at c 2))))
-           (same (cons "if (gen == g_pending.gen)" "if (gen == g_pending.gen)"))
+           (same (vec (mwb/protocol-source) "(def ampk_wasm_s_abort " "(def ampk_wasm_s_abort "))
            (r (open-run cl ld dir base objs args (if (null (at c 2)) (input-of "driver") js) same)))
       (if (and (fx= (at r 0) want) (equal (open-killed-p r) (fx= want 1))
                (equal (read-file (cat dir "/fault.wasm")) (read-file ws)))
@@ -402,7 +422,7 @@
       (progn (print-err "[FAIL] wasm artifacts missing required Wave 3 loader/timing markers") 1))))
 
 ;; One driver and module set in a child: exit 0 pass, 1 protocol mismatch, 3 engine or transport fault.
-(def- protocol-child ((a (list str))) -> i64 (!io !fs-ro !exec !try)
+(def- protocol-child ((a (list str))) -> i64 (!io !fs !fs-ro !exec !try)
   (let ((res (wpt/run-wasm-protocol (or (sh/which "node") "node") (nth 0 a) (input-of "loader") (nth 1 a)
                                     (nth 2 a) (nth 3 a) (nth 4 a) (nth 5 a) (nth 6 a) (nth 7 a))))
     (if (or (fx= (car res) 0) (fx= (car res) 2)) 0 (progn (print-err (cdr res)) (car res)))))
@@ -435,7 +455,8 @@
           (progn (print-err "[FAIL] wasm: artifact check failed") 1)
           (progn (print (cat "[PASS-WITH-SKIPS] wasm: " (cat (str (tc/skips-of tot))
               " skipped check(s) above are NOT verified"))) 0)))
-      (let* ((f-fl (list "-ffunction-sections" "-fdata-sections" "-msimd128"))
+      (let* ((protocol (mwb/protocol-obj dir))
+             (f-fl (list "-ffunction-sections" "-fdata-sections" "-msimd128"))
              (c-s (compile-spec cl (wasm-text-spec) f-fl nil dir "s" nil))
              (c-r (if (null (cdr c-s))
                     (compile-spec cl (cons (cons "ext/ml_mobile/ampk_tier_wasm_relaxed.c" "-Os") (wasm-text-spec)) f-fl
@@ -452,8 +473,8 @@
              (e10r (let ((ce (cdr c-w)))
                      (if (null ce) (tc/build-e10-leaves-pfx "wasm32-none" "text" dir "wasm_") (cons ce nil))))
              (e10w (cdr e10r))
-             (s-objs (append (car c-s) e10w))
-             (r-objs (append (car c-r) e10w))
+             (s-objs (append (car c-s) (cons protocol e10w)))
+             (r-objs (append (car c-r) (cons protocol e10w)))
              (ls (if (fx= (at (car e10r) 0) 0)
                    (sh/exec-cmd (cons ld (append lbase (append (wasm-exports) (append (list "-o" ws) s-objs)))) "")
                    (car e10r)))

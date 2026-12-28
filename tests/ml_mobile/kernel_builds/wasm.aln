@@ -2,6 +2,7 @@
 (module kernel_builds.wasm
   (export wasm-objs-tag wasm-speech-objs run-wasm wasm-kernel-exports wasm-simd-exports wasm-relaxed-exports wasm-text-exports wasm-speech-exports wasm-vision-exports wasm-exports)
 
+  (import devtools.mlm_wasm_build :as mwb)
   (import sh :as sh)
   (import str :as s)
   (import mlm_c_probes :as cp)
@@ -33,12 +34,11 @@
       (vec 0 "" "")
       (let* ((src (car (car us)))
              (cold (cond ((cold-unit-p src) (mk-flags "" "MLM_COLD_FLAGS"))
-                         ((and (pairp extra) (or (s/contains src "ampk_tiers")
-                             (s/contains src "ampk_cpu"))) (list "-Oz"))
+                         ((and (pairp extra) (s/contains src "ampk_cpu")) (list "-Oz"))
                          ((and (pairp extra) (s/contains src "ampk_tier_wasm")) (list "-Os")) (t nil)))
              (uext (cond
                      ((and relaxed (s/contains src "ampk_tier_wasm_relaxed")) (append extra (list "-mrelaxed-simd")))
-                     ((and relaxed (or (s/contains src "ampk_tiers") (s/contains src "ampk_cpu")))
+                     ((and relaxed (s/contains src "ampk_cpu"))
                       (append extra (list "-DAMPK_WASM_RELAXED_BUILD")))
                      (t extra)))
              (c (sh/exec-cmd (cons cl (append flags (append cold (append uext (list src "-o" (car objs)))))) "")))
@@ -101,10 +101,10 @@
         (progn (print "[PASS] wasm opcode audit canary: f32x4.relaxed_madd and padded LEB128 fd 85 82 00 caught") 0)
         (progn (print-err "[FAIL] wasm opcode audit canary did not flag relaxed_madd or padded LEB128") 1))))
 
-  ;; The relaxed objects with the CPU object replaced, in their original order.
+  ;; Substitute the Typed Alien-S dispatch object in the kernel leaf list.
   (def- replace-cpu ((objs (list str)) (obj str)) -> (list str)
     (cond ((null objs) (error "dispatch canary: no CPU object"))
-          ((s/ends-with (car objs) "ampk_cpu.c.o") (cons obj (cdr objs)))
+          ((s/ends-with (car objs) "cpu-tiers.o") (cons obj (cdr objs)))
           (t (cons (car objs) (replace-cpu (cdr objs) obj)))))
 
   ;; A relaxed module whose selector returns wasm_simd128, run with that same wrong expectation.
@@ -113,7 +113,8 @@
     (if (not (fx= (at l 0) 0))
       (progn (print-err (cat "[FAIL] dispatch double-fault canary compile: " (at l 2))) 1)
       (let ((r (sh/exec-cmd (list eng drv "--dual" dw aw "@symbols" "wasm_simd128") "")))
-        (if (and (fx= (at r 0) 1) (s/contains (at r 2) "[FAIL] dispatch:"))
+        (if (and (fx= (at r 0) 1) (s/contains (at r 2) "[FAIL] dispatch forced mask:")
+                 (s/contains (at r 2) "got wasm_simd128 want wasm_relaxed"))
           (progn (print "[PASS] dispatch double-fault canary: a relaxed artifact still faces the relaxed audit") 0)
           (progn (print-err (cat "[FAIL] dispatch double-fault canary survived (rc="
                                  (cat (str (at r 0)) (cat "): " (cat (at r 1) (at r 2)))))) 1)))))
@@ -145,10 +146,10 @@
         (let* ((base (append (base-flags) (list "--target=wasm32-unknown-unknown" "-ffreestanding" "-ffunction-sections"
             "-fdata-sections" "-O2" "-c")))
                (cmn (list "ext/ml_mobile/ampk_tier_wasm.c" "ext/ml_mobile/ampk_fenv.c"))
-               (s-us (append (map-pairs cmn) (list (cons "ext/ml_mobile/ampk_tiers.c" "") (cons "ext/ml_mobile/ampk_cpu.c"
+               (s-us (append (map-pairs cmn) (list (cons "ext/ml_mobile/ampk_cpu.c"
                    ""))))
                (r-us (append (map-pairs cmn) (list (cons "ext/ml_mobile/ampk_tier_wasm_relaxed.c" "")
-                                    (cons "ext/ml_mobile/ampk_tiers.c" "") (cons "ext/ml_mobile/ampk_cpu.c" ""))))
+                                    (cons "ext/ml_mobile/ampk_cpu.c" ""))))
                (mem (tc/wasm-mem-objs mem-src region-src dir))
                (typed (cp/probe "typed" dir))
                (s-ob (wasm-objs-tag s-us dir "ts")) (r-ob (wasm-objs-tag r-us dir "tr"))
@@ -176,18 +177,19 @@
                      (sh/exec-cmd (cons ld (append lexp (append (list "-o" dw-s typed-o) mem sc-w32 s-ob))) "") ca))
                (l2 (if (fx= (at l1 0) 0)
                      (sh/exec-cmd (cons ld (append lexp (append (list "-o" dw-r typed-o) mem sc-w32 r-ob))) "") l1))
-               (mut-src (cat dir "/dispatch-cpu-mutant.c")) (mut-obj (cat dir "/dispatch-cpu-mutant.o"))
-               (mut-text (tc/mutate-source (read-file "ext/ml_mobile/ampk_cpu.c")
-                                           "#define AMPK_DEF_TIER ampk_tier_wasm_relaxed"
-                                           "#define AMPK_DEF_TIER ampk_tier_wasm"))
+               (mut-src (cat dir "/dispatch-cpu-mutant.als")) (mut-obj (cat dir "/dispatch-cpu-mutant.o"))
+               (mut-text (tc/mutate-source (read-file "ext/ml_mobile/runtime/ampk_cpu_tiers_s.als")
+                                           "(return (- count 1))"
+                                           "(return (if (= count 3) 1 (- count 1)))"))
                (_mw (write-file mut-src (or mut-text (error "dispatch canary: the selector source drifted"))))
                (cm (if (fx= (at l2 0) 0)
-                     (sh/exec-cmd (cons cl (append base (list "-Oz" "-msimd128" "-DAMPK_WASM_RELAXED_BUILD"
-                                                              mut-src "-o" mut-obj))) "") l2))
+                     (sh/exec-cmd (list "build/alien" "--alien-s" "--target" "wasm32-none" "--hidden" "-Os"
+                                        "--verify-ir" "--file" mut-src "--quoted-def" "xa-mlm-cpu-tiers-src"
+                                        "--out-obj" mut-obj) "") l2))
                (dw-m (cat dir "/dispatch-rel-mutant.wasm"))
                (l3 (if (fx= (at cm 0) 0)
-                     (sh/exec-cmd (cons ld (append lexp (append (list "-o" dw-m typed-o) mem sc-w32
-                                                                (replace-cpu r-ob mut-obj)))) "") cm)))
+                     (sh/exec-cmd (cons ld (append lexp (append (list "-o" dw-m typed-o) mem
+                                                                (replace-cpu sc-w32 mut-obj) r-ob))) "") cm)))
           (fx+ (if (null nd) 0 (run-wasm-disp-eng nd driver aw l1 dw-s l2 dw-r l3 dw-m))
                (if (null bn) 0 (run-wasm-disp-eng bn driver aw l1 dw-s l2 dw-r l3 dw-m)))))))
 
@@ -221,9 +223,9 @@
     (let ((cl (tc/find-wasm-clang dir)))
       (if (null cl)
         (skip "wasm32 build: no clang that targets wasm32 (set WASM_CC)")
-        (let* ((flags (append (base-flags) (list "--target=wasm32-unknown-unknown" "-ffreestanding" "-O2" "-c")))
+        (let* ((flags (append (base-flags) (list "--target=wasm32-unknown-unknown" "-ffreestanding" "-O2" "-I" dir "-c")))
                (objs (wasm-objs (units) dir))
-               (leaves (tc/runtime-leaves open-src "wasm32-none" dir nil))
+               (leaves (cons (mwb/protocol-obj dir) (tc/runtime-leaves open-src "wasm32-none" dir nil)))
                (sobjs (wasm-objs-tag (units) dir "s")) (robjs (wasm-objs-tag (units) dir "r"))
                (c0 (wasm-compile-var cl flags nil nil (units) objs))
                (c1 (if (fx= (at c0 0) 0) (wasm-compile-var cl flags (list "-msimd128") nil (units) sobjs) c0))
@@ -342,5 +344,5 @@
                    (f-op (fx+ (fx+ (wasm-opcode-canary cl dir) (audit-scalar-tier ld dir w0 objs e10w))
                               (fx+ (audit-wasm-opcodes ws t nil "SIMD128") (audit-wasm-opcodes wr t t "Relaxed-SIMD"))))
                    (f-obj (if (fx< (wasm-object-simd (append sobjs robjs) 0) 0) 1 0))
-                   (f-tr (run-wasm-tier-tests cl ld dir (list (car e10w)) region-src mem-src dispatch-src driver)))
+                   (f-tr (run-wasm-tier-tests cl ld dir (list (car e10w) (nth 1 e10w) (nth 5 e10w)) region-src mem-src dispatch-src driver)))
               (fx+ f-op (fx+ f-obj f-tr)))))))))

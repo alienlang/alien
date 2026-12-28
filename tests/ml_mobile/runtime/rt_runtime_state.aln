@@ -83,15 +83,11 @@
   ((opts c-ptr) (olen i64) (flags i64) (ios i64)) -> i64)
 (extern-c c-e4-mem-zero "ampk_open_e4_mem_is_zero" ((buf c-ptr) (blen i64)) -> i64)
 (extern-c c-e4-slab-align "ampk_open_e4_slab_align" ((raw i64) (sz i64) (out c-ptr) (olen i64)) -> i64)
-(extern-c c-e4-pool-cfg "ampk_pool_e4_init_cfg"
-  ((mem i64) (et i64) (sb i64) (ac i64)) -> i64)
 (extern-c c-e4-samp-bits "ampk_ffi_e4_sampling_bits" ((in c-ptr) (ilen i64) (out c-ptr) (olen i64)) -> i64)
 (extern-c c-e5-tok-slice "ampk_ffi_e5_tok_slice"
   ((buf c-ptr) (blen i64) (a i64) (b i64) (c i64) (mode i64)) -> i64)
 (extern-c c-e6-scan-line "ampk_open_e6_scan_line"
   ((rb c-ptr) (rn i64) (ln c-ptr) (lcap i64) (st c-ptr) (slen i64)) -> i64)
-(extern-c c-e7-spin-exp "ampk_pool_e7_spin_expired"
-  ((spins i64) (fast i64) (bud i64) (now i64) (t0 c-ptr) (tlen i64)) -> i64)
 (extern-c c-e7-cg-parent "ampk_open_e7_cg_parent"
   ((dir c-ptr) (dcap i64) (cur i64) (dlen i64)) -> i64)
 (extern-c c-e8-prep-sizing "ampk_open_e8_prep_sizing"
@@ -1167,8 +1163,8 @@
           (fc/xfree slots) k4)))))
 
 ;; Direct Wave E4 leaf tests for host_e3_native.o (validate_opts, mem_is_zero, slab_align,
-;; pool_init_cfg, and sampling_bits f32->f64 packing).
-(def- check-e4-open-pool-ffi () -> bool (!io !ffi)
+;; and sampling_bits f32->f64 packing).
+(def- check-e4-open-ffi () -> bool (!io !ffi)
   (let* ((io (fc/xalloc 64)) (opts (fc/xalloc 64)) (out (fc/xalloc 64)))
     (if (or (= io 0) (= opts 0) (= out 0))
       (progn (fc/xfree out) (fc/xfree opts) (fc/xfree io) (e3-check-step nil "e4 alloc failed"))
@@ -1184,7 +1180,7 @@
                          (fx= (c-e4-val-opts opts 64 7 0) 4)))
                (_ (ffi-write-u64 opts 16 1024))
                (k3 (e3-check-step (and vo3 (fx= (c-e4-val-opts opts 64 7 0) 0)) "e4 validate_opts"))
-               ;; 2) mem_is_zero + slab_align + pool_init_cfg (incl. huge stack_b >= 2^63 passthrough).
+               ;; 2) mem_is_zero and slab_align.
                (_ (ffi-memset opts 0 64))
                (mz1 (and (fx= (c-e4-mem-zero opts 0) 1) (fx= (c-e4-mem-zero opts 64) 1)))
                (_ (ffi-write-u8 opts 63 1))
@@ -1195,14 +1191,7 @@
                          (fx= (c-e4-slab-align 131072 131072 out 24) 1)
                          (= (ffi-read-u64 out 0) 131072) (= (ffi-read-u64 out 8) 0)
                          (= (ffi-read-u64 out 16) 65536)))
-               (pc1 (and sa1 (= (c-e4-pool-cfg 64 4 65536 8) 1073741824002048)
-                         (fx= (c-e4-pool-cfg 64 8 65536 4) 32)
-                         (= (c-e4-pool-cfg 64 4 -1 8) 1073741824002048)
-                         (fx= (c-e4-pool-cfg 0 4 65536 8) 0)
-                         (fx= (c-e4-pool-cfg 72 4 65536 8) 0)
-                         (fx= (c-e4-pool-cfg 64 65 65536 8) 0)
-                         (fx= (c-e4-pool-cfg 64 4 65535 8) 0)))
-               (k4 (and k3 (e3-check-step pc1 "e4 mem_zero/slab_align/pool_cfg")))
+               (k4 (and k3 (e3-check-step sa1 "e4 mem_zero/slab_align")))
                ;; 3) sampling_bits: IEEE-754 f32->f64 edge cases (-0.0, 1.0, 2^-149, +Inf, +0.0, max-sub, sNaN, -Inf).
                (_ (ffi-write-i32 io 0 2147483648)) (_ (ffi-write-i32 io 4 40))
                (_ (ffi-write-i32 io 8 1065353216)) (_ (ffi-write-i32 io 12 1))
@@ -1293,34 +1282,20 @@
              (ok (e3-check-step s3 "e6 scan_line")))
         (fc/xfree st) (fc/xfree ln) (fc/xfree rb2) (fc/xfree rb1) ok))))
 
-;; Direct Wave E7 host leaf tests: ampk_pool_e7_spin_expired and ampk_open_e7_cg_parent.
+;; Direct tests for the cgroup ancestor walk.
 (def- check-e7-host-leaves () -> bool (!io !ffi)
-  (let* ((t0 (fc/xalloc 16)) (dir (fc/xalloc-cstr "/sys/fs/cgroup/a/b")))
-    (if (or (= t0 0) (= dir 0))
-      (progn (fc/xfree dir) (fc/xfree t0) (e3-check-step nil "e7 host alloc failed"))
-      (let* ((_ (ffi-memset t0 165 16))
-             (sp0 (and (fx= (c-e7-spin-exp 0 2048 250000 0 t0 7) 1) (all-byte-p t0 16 165 0)))
-             (_ (ffi-write-u64 t0 0 0))
-             (sp1 (and sp0 (fx= (c-e7-spin-exp 2047 2048 250000 0 t0 8) 0)
-                       (fx= (c-e7-spin-exp 32 32 0 0 t0 8) 1)
-                       (fx= (c-e7-spin-exp 2097152 2048 250000 0 t0 8) 1)
-                       (fx= (c-e7-spin-exp 2049 2048 250000 0 t0 8) 0)
-                       (fx= (c-e7-spin-exp 2048 2048 250000 0 t0 8) 2)
-                       (fx= (c-e7-spin-exp 2048 2048 250000 1000000 t0 8) 0)
-                       (= (ffi-read-u64 t0 0) 1000000)
-                       (fx= (c-e7-spin-exp 3072 2048 250000 999999 t0 8) 1)
-                       (fx= (c-e7-spin-exp 3072 2048 250000 1249999 t0 8) 0)
-                       (fx= (c-e7-spin-exp 3072 2048 250000 1250000 t0 8) 1)
-                       (all-byte-p (+ t0 8) 8 165 0)))
-             (cg (and sp1 (fx= (c-e7-cg-parent dir 18 18 14) 16)
+  (let ((dir (fc/xalloc-cstr "/sys/fs/cgroup/a/b")))
+    (if (= dir 0)
+      (e3-check-step nil "e7 host alloc failed")
+      (let* ((cg (and (fx= (c-e7-cg-parent dir 18 18 14) 16)
                       (fx= (c-e7-cg-parent dir 18 16 14) 14)
                       (fx= (c-e7-cg-parent dir 18 14 14) -1)
                       (fx= (c-e7-cg-parent dir 18 19 14) -1)
                       (fx= (c-e7-cg-parent dir 18 5 -1) -1)
                       (fx= (c-e7-cg-parent dir 2 2 1) 1)
                       (fx= (c-e7-cg-parent dir 2 1 1) -1)))
-             (ok (e3-check-step cg "e7 spin_expired/cg_parent")))
-        (fc/xfree dir) (fc/xfree t0) ok))))
+             (ok (e3-check-step cg "e7 cg_parent")))
+        (fc/xfree dir) ok))))
 
 ;; Direct Wave E8 host leaf tests: ampk_open_e8_prep_sizing and ampk_ffi_e8_media_arg.
 (def- check-e8-host-leaves () -> bool (!io !ffi)
@@ -1443,7 +1418,7 @@
                              (fx= (c-e11-pool-plan 10 3 0 2) 0)
                              (fx= (c-e11-pool-plan 10 3 0 -1) 0))
                         "e11 pool plan")))
-               (ok-all (and ok-plan (check-e3-slot-and-err) (check-e4-open-pool-ffi)
+               (ok-all (and ok-plan (check-e3-slot-and-err) (check-e4-open-ffi)
                             (check-e5-host-leaves) (check-e6-host-leaves) (check-e7-host-leaves)
                             (check-e8-host-leaves))))
           (fc/xfree sfx) (fc/xfree hx2) (fc/xfree hx1) (fc/xfree mask)

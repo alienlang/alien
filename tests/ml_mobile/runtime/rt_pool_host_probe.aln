@@ -1,0 +1,128 @@
+;;; Linux pool test interposer. Use real futexes or condition variables, and clocks, with a synthetic CPU topology.
+;;; Only the test link wraps the production host import. All leaves are safe on pthreads.
+
+(extern-leaf mlm_real_pool_host ((base i64) (op i64) (a i64) (b i64) (c i64) (d i64)) -> i64)
+
+(static-i64 probe-ptr 0)
+
+;; Install the buffer before the first worker starts.
+(def mlm_pool_probe_init ((p i64)) -> i64
+  (static-set! probe-ptr p)
+  (return 0))
+
+(const-bytes sysfs-prefix "/sys/devices/system/cpu/cpu")
+(const-bytes cpuinfo "/cpufreq/cpuinfo_max_freq")
+(const-bytes scaling "/cpufreq/scaling_max_freq")
+;; These counters live for the duration of the pool probe.
+(def- state () -> (values (ptr u32 mut) i64)
+  (return (values (static-get probe-ptr) 0)))
+
+;; Slots 0..5 count paths, pins, work waits, work wakes, completion waits, and
+;; completion wakes. Futex wakes use the kernel's return value. A condition variable reports none, so
+;; those modes count the waits that return. Slots 6 and 7 hold the mode and the dispatch
+;; completion-wait snapshot.
+(def mlm_pool_probe_read ((slot i64)) -> i64
+  (let-mv ((stats (ptr u32 mut)) (unused i64)) (call-leaf state)
+    (return (atomic-load-u32 stats slot :acquire))))
+
+;; Configure six CPUs (2..7) or, in mode 3, a single CPU for oversubscription. Modes 5 and 6 are
+;; the same two layouts for the condition-variable pool.
+(def mlm_pool_probe_reset ((mode i64)) -> i64
+  (let-mv ((stats (ptr u32 mut)) (unused i64)) (call-leaf state)
+    (let ((i i64 0))
+      (while (< i 6)
+        (ptr-put-u32! stats i 0)
+        (set! i (+ i 1))))
+    (ptr-put-u32! stats 6 mode))
+  (return 0))
+
+;; Snapshot completion waits so the slow worker can wait for this job's coordinator.
+(def mlm_pool_probe_arm () -> i64
+  (let-mv ((stats (ptr u32 mut)) (unused i64)) (call-leaf state)
+    (atomic-store-u32! stats 7 (atomic-load-u32 stats 4 :acquire) :release))
+  (return 0))
+
+;; Recover byte pointers supplied by the host ABI for sysfs buffers and CPU masks.
+(def- ptr ((addr i64)) -> (values (ptr u8 mut) i64) (return (values addr 0)))
+
+(def- frequency ((addr i64)) -> (values (ptr u64 mut) i64) (return (values addr 0)))
+
+;; Match an exact part of the path, including any suffix's final 'q'.
+(def- match ((path (ptr u8)) (off i64) (expected (slice u8))) -> i64
+  (let ((i i64 0))
+    (while (< i (len expected))
+      (if (!= (ptr-load-u8 path (+ off i)) (at expected i)) (return 0))
+      (set! i (+ i 1))))
+  (return 1))
+
+;; Supply all six CPU samples for cpuinfo, then scaling only for the uniform-cpuinfo case.
+(def- sysfs ((stats (ptr u32 mut)) (addr i64) (out i64) (mode i64)) -> i64
+  (let* ((n i64 (atomic-load-u32 stats 0 :acquire))
+         (cpu i64 (+ 2 (urem n 6)))
+         (prefix i64 (len sysfs-prefix))
+         (off i64 (+ prefix 1)))
+    (if (or (>= n (if (= mode 1) 6 12)) (= mode 3)) (return 0))
+    (let-mv ((path (ptr u8 mut)) (unused i64)) (call-leaf ptr addr)
+      (if (or (= (call-leaf match path 0 sysfs-prefix) 0)
+              (!= (ptr-load-u8 path prefix) (+ 48 cpu))
+              (= (if (< n 6) (call-leaf match path off cpuinfo) (call-leaf match path off scaling)) 0)
+              (!= (ptr-load-u8 path (+ off 25)) 0))
+        (return 0)))
+    (let-mv ((value (ptr u64 mut)) (unused i64)) (call-leaf frequency out)
+      (ptr-put-u64! value 0 (if (and (>= cpu 4) (or (= mode 1) (>= n 6))) 2 1)))
+    (atomic-xadd-u32! stats 0 1 :release)
+    (return 1)))
+
+;; The simulated big-core placement must target exactly CPUs 4..7.
+(def- affinity ((stats (ptr u32 mut)) (addr i64) (set i64) (mode i64)) -> i64
+  (let-mv ((mask (ptr u8 mut)) (unused i64)) (call-leaf ptr addr)
+    (if (= set 0)
+      (progn
+        (ptr-put-u8! mask 0 (if (= mode 3) 4 252))
+        (let ((i i64 1))
+          (while (< i 128)
+            (ptr-put-u8! mask i 0)
+            (set! i (+ i 1)))))
+      (progn
+        (if (!= (ptr-load-u8 mask 0) 240) (return -1))
+        (let ((i i64 1))
+          (while (< i 128)
+            (if (!= (ptr-load-u8 mask i) 0) (return -1))
+            (set! i (+ i 1))))
+        (atomic-xadd-u32! stats 1 1 :release))))
+  (return 0))
+
+;; Hold a worker's in-flight task until the coordinator starts to park, then another 2 ms.
+;; If the completion wait disappears, fail the task instead of spinning indefinitely.
+(def- delay-worker ((stats (ptr u32 mut))) -> i64
+  (let ((deadline i64 (+ (call-leaf mlm_real_pool_host 0 9 0 0 0 0) 1000000000))
+        (before i64 (atomic-load-u32 stats 7 :acquire)))
+    (while (= (atomic-load-u32 stats 4 :acquire) before)
+      (if (>= (call-leaf mlm_real_pool_host 0 9 0 0 0 0) deadline) (return 3))))
+  (let ((deadline i64 (+ (call-leaf mlm_real_pool_host 0 9 0 0 0 0) 2000000)))
+    (while (< (call-leaf mlm_real_pool_host 0 9 0 0 0 0) deadline) (progn)))
+  (return 0))
+
+;; Forward all scheduling operations and record when sleepers actually wake.
+(def mlm_wrap_pool_host ((base i64) (op i64) (a i64) (b i64) (c i64) (d i64)) -> i64
+  (let-mv ((stats (ptr u32 mut)) (unused i64)) (call-leaf state)
+    (let ((mode i64 (ptr-load-u32 stats 6)))
+    ;; The condition-variable pool asks for a CPU count and passes no mask.
+    (if (and (= op 18) (>= mode 5)) (return (if (= mode 6) 1 6)))
+    (if (= op 18) (return (call-leaf affinity stats a 0 mode)))
+    (if (= op 19) (return (call-leaf affinity stats a 1 mode)))
+    (if (= op 20) (return (call-leaf sysfs stats a c mode)))
+    (if (= op 16) (atomic-xadd-u32! stats (if (= a 64) 2 4) 1 :release))
+    (if (and (= op 6) (= c 1) (>= mode 3))
+      (if (!= (call-leaf delay-worker stats) 0) (return 3)))
+    ;; The waiter still holds the mutex after its predicate check. Delay before
+    ;; pthread_cond_wait so an unlocked broadcast or completion signal can be lost.
+    (if (and (= op 16) (>= mode 5))
+      (let ((deadline i64 (+ (call-leaf mlm_real_pool_host 0 9 0 0 0 0) 6000000)))
+        (while (< (call-leaf mlm_real_pool_host 0 9 0 0 0 0) deadline) (progn))))
+    (let ((rc i64 (call-leaf mlm_real_pool_host base op a b c d)))
+      (if (and (= op 17) (> rc 0))
+        (atomic-xadd-u32! stats (if (= a 64) 3 5) rc :release))
+      (if (and (= op 16) (= rc 0) (>= mode 5))
+        (atomic-xadd-u32! stats (if (= a 64) 3 5) 1 :release))
+      (return rc)))))

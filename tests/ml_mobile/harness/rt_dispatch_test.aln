@@ -5,6 +5,61 @@
 (import rt_io :only (x-buf-alloc x-buf-free x-read-file x-file-free))
 (import rt_out :only (x-puts))
 
+(extern-c x-hwcap "ampk_cpu_from_hwcap_s" ((h1 u64) (h2 u64)) -> u64)
+(extern-c x-find "ampk_find_tier_s" ((name c-str) (table u64) (count u64) (width u64)) -> c-ptr)
+(extern-c x-support "ampk_tier_supported_s" ((tier u64) (features u64) (table u64) (count u64) (width u64)) -> u64)
+(extern-c x-select "ampk_select_tier_s" ((features u64) (table u64) (count u64) (width u64)) -> c-ptr)
+
+;; Write one name's bytes into its zeroed slot.
+(def- write-name ((p int) (name str) (j i64)) -> i64 !ffi
+  (if (fx= j (len name)) 0
+    (progn (ffi-write-u8 p j (byte name j)) (write-name p name (fx+ j 1)))))
+
+;; Each synthetic entry only needs the name field, and each name fits in eight zeroed bytes.
+(def- install-tiers ((p int) (names (vec str)) (i i64)) -> i64 !ffi
+  (if (fx= i 4) 0
+    (let* ((offset (fx* i 8)) (tier (ffi-ptr-add p (fx+ 32 offset))) (name-p (ffi-ptr-add p (fx+ 64 offset))))
+      (ffi-write-ptr p offset tier)
+      (ffi-write-ptr tier 0 name-p)
+      (write-name name-p (at names i) 0)
+      (install-tiers p names (fx+ i 1)))))
+
+;; True when exactly tiers 0..best are supported.
+(def- support-ok-p ((p int) (features int) (best i64) (i i64)) -> bool !ffi
+  (or (fx= i 4)
+      (and (= (x-support (ffi-read-ptr p (fx* i 8)) features p 4 8) (if (fx<= i best) 1 0))
+           (support-ok-p p features best (fx+ i 1)))))
+
+;; Verify hardware bit packing, canonical pointer selection and every support verdict on the host.
+(def- check-a64-rows ((p int) (mask i64)) -> i64 (!io !ffi)
+  (if (fx= mask 4) 0
+    (let* ((dp (fxand mask 1)) (i8 (fxshr mask 1))
+           (features (x-hwcap (fx* dp 1048576) (fx* i8 8192)))
+           (best (at (vec 1 2 1 3) mask)))
+      (if (and (= features (+ dp (* i8 4294967296)))
+               (= (x-select features p 4 8) (ffi-read-ptr p (fx* best 8)))
+               (support-ok-p p features best 0))
+        (check-a64-rows p (fx+ mask 1))
+        (progn (x-puts 2 (bytes-concat (list "[FAIL] synthetic AArch64 tier selection, feature mask "
+                                             (str mask) "\n"))) 1)))))
+
+;; True when each name finds its own registry entry.
+(def- find-ok-p ((p int) (names (vec str)) (i i64)) -> bool !ffi
+  (or (fx= i 4)
+      (and (= (x-find (at names i) p 4 8) (ffi-read-ptr p (fx* i 8))) (find-ok-p p names (fx+ i 1)))))
+
+;; This registry is independent of the tier objects and instructions available on the host.
+(def- check-a64-policy () -> i64 (!io !ffi)
+  (let ((p (x-buf-alloc 96)) (names (vec "scalar" "neon" "dotprod" "i8mm")))
+    (if (= p 0) (progn (x-puts 2 "[FAIL] synthetic AArch64 tier registry allocation\n") 1)
+      (let* ((_ (install-tiers p names 0))
+             (found (and (find-ok-p p names 0) (= (x-find "missing" p 4 8) 0)))
+             (_msg (if found 0 (x-puts 2 "[FAIL] synthetic AArch64 tier registry lookup\n")))
+             (bad (fx+ (if found 0 1) (check-a64-rows p 0))))
+        (x-buf-free p 96)
+        (if (fx= bad 0) (x-puts 1 "[PASS] synthetic AArch64 selection table: scalar, neon, dotprod, i8mm\n") 0)
+        bad))))
+
 ;; ampk_cpu_features is two unsigned ints. SysV x86-64 and AAPCS64 pass and return the 8 bytes in one register, dotprod low.
 (extern-c c-detect "ampk_cpu_detect" () -> u64)
 (extern-c c-from-hwcap "ampk_cpu_from_hwcap" ((hwcap u64) (hwcap2 u64)) -> u64)
@@ -34,8 +89,10 @@
 ;; symbol table of this very executable.
 (def xa-cli-main () -> i64 (!io !fs !ffi)
   (let* ((argv (sys-argv)) (n (len argv)) (feats (fx= n 5)))
-    (if (or (fx= n 3) feats)
+    (cond
+      ((not (fx= (check-a64-policy) 0)) 1)
+      ((or (fx= n 3) feats)
       (dc/run-dispatch-test x-buf-alloc x-buf-free 8 (detect-mask) select-mask supported-mask
                             (file-text (at argv 1)) (at argv 2) feats
-                            (if (and feats (equal (at argv 3) "1")) 1 0) (if (and feats (equal (at argv 4) "1")) 1 0))
-      (progn (x-puts 2 "usage: dispatch_test SYMBOLS EXPECTED_TIER [DOTPROD I8MM]\n") 2))))
+                            (if (and feats (equal (at argv 3) "1")) 1 0) (if (and feats (equal (at argv 4) "1")) 1 0)))
+      (t (progn (x-puts 2 "usage: dispatch_test SYMBOLS EXPECTED_TIER [DOTPROD I8MM]\n") 2)))))

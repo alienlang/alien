@@ -31,6 +31,38 @@
     (let ((got (call h args)))
       (chk (equal got want) (cat (str args) " returned " (str got) ", expected " (str want)))))
 
+  ;; The text of a zero-terminated byte vector.
+  (def- c-text ((v (vec i64)) (i i64) (acc (list str))) -> str
+    (cond ((fx= i (len v)) (broken "unterminated diagnostic"))
+          ((fx= (at v i) 0) (bytes-concat (reverse acc)))
+          (t (c-text v (fx+ i 1) (cons (bytes-byte (at v i)) acc)))))
+
+  ;; Require the exact code and message of the ampk_err at ep. Every message fits in 96 bytes.
+  (def- expect-err ((h i64) (ep i64) (code i64) (msg str)) -> bool !exec
+    (let* ((e (call h (vec "words" ep 2))) (got (c-text (call h (vec "read" (at e 1) 96)) 0 nil)))
+      (chk (and (fx= (at e 0) code) (equal got msg))
+           (cat "error " (str (at e 0)) " '" got "', expected " (str code) " '" msg "'"))))
+
+  ;; True when every byte is zero.
+  (def- zeros-p ((v (vec i64)) (i i64)) -> bool
+    (or (fx= i (len v)) (and (fx= (at v i) 0) (zeros-p v (fx+ i 1)))))
+
+  ;; Decode the ULEB128 at p as (value . next offset), and encode one.
+  (def- uleb-at ((b str) (p i64) (shift i64) (v i64)) -> (pair i64 i64)
+    (let* ((c (byte b p)) (v (fx+ v (fxshl (fxand c 127) shift))))
+      (if (fx= (fxand c 128) 0) (cons v (fx+ p 1)) (uleb-at b (fx+ p 1) (fx+ shift 7) v))))
+  (def- uleb ((v i64)) -> str
+    (if (fx< v 128) (bytes-byte v) (cat (bytes-byte (fxor (fxand v 127) 128)) (uleb (fxshr v 7)))))
+
+  ;; Give the only defined memory a maximum of `pages`. The instance still runs its real memory.grow.
+  (def- cap-memory ((b str) (p i64) (pages i64)) -> str
+    (let* ((size (uleb-at b (fx+ p 1) 0 0)) (body (cdr size)) (end (fx+ body (car size))))
+      (if (not (fx= (byte b p) 5)) (cap-memory b end pages)
+        (let* ((min (uleb-at b (fx+ body 2) 0 0))
+               (limits (bytes-concat (list (bytes-byte 1) (bytes-byte 1) (uleb (car min)) (uleb pages)))))
+          (chk (and (fx= (byte b body) 1) (fx<= (byte b (fx+ body 1)) 1) (fx<= (car min) pages)) "memory section")
+          (bytes-concat (list (sub b 0 p) (bytes-byte 5) (uleb (len limits)) limits (sub b end (len b))))))))
+
   ;; Exercise both hostile mock pointers and all JS number range checks.
   (def- pointer-guards ((h i64)) -> bool !exec
     (call h (vec "mock" -2147483648 4 131070 8))
@@ -101,7 +133,6 @@
       (begin rt p n 1)
       (expect h (vec "_writeOpts" (options)) b)
       (begin rt end 1151 2)
-      (begin rt end 4294967296 2)
       (expect h (vec "wasm" "metal_active_profile" 0) 0)
       (expect h (vec "_writeOpts" bad) b)
       (begin rt p n 1)
@@ -129,6 +160,106 @@
 
   ;; Snapshot one read request, rejecting truncated or out-of-file 64-bit ranges before staging.
   (struct Request (id i64) (kind i64) (off i64) (n i64))
+
+  ;; Try each output independently so a different overlap check cannot mask a missing guard.
+  (def- output-guards ((rt Session) (g i64) (base i64)) -> bool !exec
+    (let* ((h (Session-h rt)) (b (Session-ctl rt)) (p (Session-stage rt))
+           (n (map "i64" (Session-size rt))) (rp (fx+ b 512)) (gp (fx+ b 224)) (ep (fx+ b 64))
+           (msg "output buffers overlap runtime slab or each other"))
+      (call h (vec "wasm" "wasm_open_abort" g))
+      (call h (vec "stage" 0 0 1152))
+      (expect h (vec "wasm" "wasm_open_begin" p 1152 n b rp (fx- rp 2) ep) 1)
+      (expect-err h ep 1 msg)
+      (expect h (vec "wasm" "wasm_open_begin" p 1152 n b rp (fx+ rp 3076) ep) 1)
+      (expect-err h ep 1 msg)
+      (expect h (vec "wasm" "wasm_open_begin" p 1152 n b rp (fx- base 2) ep) 1)
+      (expect-err h ep 1 msg)
+      (expect h (vec "wasm" "wasm_open_begin" p 1152 n b base gp ep) 1)
+      (expect-err h ep 1 msg)
+      (expect h (vec "wasm" "wasm_open_begin" p 1152 n b rp base ep) 1)
+      (expect-err h ep 1 msg)
+      (expect h (vec "wasm" "wasm_open_begin" p 1152 n b rp gp base) 1)
+      (expect-err h base 1 msg)
+      (begin rt p 4294967296 2)
+      (expect-err h ep 2 "invalid wasm32 package size")
+      (let ((fresh (generation rt)))
+        (expect h (vec "wasm" "wasm_open_finish" fresh n base ep) 1)
+        (expect-err h ep 1 "out pointer overlaps runtime slab")
+        (call h (vec "wasm" "wasm_open_abort" fresh)))
+      t))
+
+  ;; Only the live model's pointer can close it, even when the supplied pointer is null.
+  (def- close-guards ((rt Session) (base i64)) -> bool !exec
+    (let ((h (Session-h rt)) (ep (fx+ (Session-ctl rt) 64)))
+      (call h (vec "stage" 0 0 1152))
+      (call h (vec "wasm" "close" 0))
+      (begin rt (Session-stage rt) (Session-size rt) 1)
+      (expect-err h ep 1 "another model is open or an open is pending")
+      (call h (vec "wasm" "close" (fx+ base 64)))
+      (begin rt (Session-stage rt) (Session-size rt) 1)
+      (expect-err h ep 1 "another model is open or an open is pending")))
+
+  ;; Poison retained model, structure and bulk bytes using pinned Wasm32 ABI offsets.
+  (def- retained-zeroing ((rt Session)) -> bool !exec
+    (let* ((h (Session-h rt)) (base (call h (vec "initialExtent"))) (b (Session-ctl rt))
+           (_ (call h (vec "open" 0 (options))))
+           (r2 (call h (vec "u32" (fx+ base 2120)))) (n2 (call h (vec "u32" (fx+ base 728))))
+           (r4 (call h (vec "u32" (fx+ base 2128)))) (n4 (call h (vec "u32" (fx+ base 760))))
+           (ingress-valid (fx+ base 3516))
+           (tail (fx+ (call h (vec "u32" (fx+ base 2104))) 512))
+           (structure (fx+ base (fx+ (call h (vec "u32" (fx+ base 704)))
+                                     (call h (vec "u32" (fx+ base 712))))))
+           (mem (call h (vec "memoryBytes"))))
+      (chk (and (fx>= tail base) (fx< tail structure) (fx<= structure r2))
+           "fixture must have retained bytes after META and before R2")
+      (chk (and (fx> n2 0) (fx> n4 0) (fx>= r2 base) (fx>= r4 (fx+ r2 n2))
+                (fx<= (fx+ r4 n4) mem)) "fixture must have nonempty R2 and R4")
+      (close-guards rt base)
+      (call h (vec "fill" r2 n2 165))
+      (call h (vec "fill" r4 n4 90))
+      (call h (vec "close"))
+      (call h (vec "store" ingress-valid 165))
+      (call h (vec "fill" tail (fx- structure tail) 90))
+      (expect h (vec "u32" r2) 2779096485)
+      (expect h (vec "u32" r4) 1515870810)
+      (let ((g (generation rt)) (p (fx+ b 512)))
+        (expect h (vec "u32" ingress-valid) 0)
+        (chk (zeros-p (call h (vec "read" tail (fx- structure tail))) 0) "structure stage did not zero the retained structure after META")
+        (output-guards rt g base)
+        (let* ((fresh (generation rt)) (counts (call h (vec "words" p 2)))
+               (qs (requests rt (fx+ p 8) (at counts 0) nil)))
+          (expect h (vec "u32" r2) 2779096485)
+          (expect h (vec "u32" r4) 1515870810)
+          (chk (fx= (structures rt fresh qs 0) (at counts 1)) "retained slab structural count")
+          (chk (zeros-p (call h (vec "read" r2 n2)) 0) "bulk stage did not zero retained R2")
+          (chk (zeros-p (call h (vec "read" r4 n4)) 0) "bulk stage did not zero retained R4")
+          (expect h (vec "memoryBytes") mem)
+          (call h (vec "wasm" "wasm_open_abort" fresh))))
+      t))
+
+  ;; Instantiate ws with its memory capped at `bytes`.
+  (def- capped ((h i64) (ws str) (opts (map str any)) (bytes i64)) -> any (!exec !fs !fs-ro)
+    (let ((path (cat ws ".capped")))
+      (write-file path (cap-memory (read-file ws) 8 (fx/ bytes 65536)))
+      (call h (vec "instantiate" path opts))))
+
+  ;; Limit the actual Wasm memory to the initial or structural extent, below the loader ceiling.
+  (def- growth-guards ((rt Session) (ws str)) -> bool (!exec !fs !fs-ro)
+    (let* ((h (Session-h rt)) (init (call h (vec "memoryBytes")))
+           (_ (expect h (vec "_writeOpts" (options)) (Session-ctl rt)))
+           (g (generation rt)) (structure (call h (vec "memoryBytes")))
+           (budget (call h (vec "budget" 0 1152 (Session-size rt) (options))))
+           (opts (put (options) "forceModule" "simd128")))
+      (chk (and (fx> structure init) (fx> (get budget "totalBytes") structure)) "fixture needs both growth stages")
+      (call h (vec "wasm" "wasm_open_abort" g))
+      (capped h ws opts init)
+      (chk (equal (invoke h (vec "open" 0 (options)) 3) "AMPK error 3: WebAssembly memory.grow failed in structure stage")
+           "wrong structure growth failure diagnostic")
+      (expect h (vec "memoryBytes") init)
+      (capped h ws opts structure)
+      (chk (equal (invoke h (vec "open" 0 (options)) 3) "AMPK error 3: WebAssembly memory.grow failed in bulk stage")
+           "wrong bulk growth failure diagnostic")
+      (expect h (vec "memoryBytes") structure)))
 
   ;; Decode the 24-byte little-endian Wasm request ABI in Alien.
   (def- requests ((rt Session) (p i64) (left i64) (acc (list Request))) -> (list Request) !exec
@@ -199,8 +330,13 @@
       (send rt g id 1 1 1)
       (send rt g id 0 0 1)
       (send rt g id 0 (fx+ (Request-n q) 1) 1)
+      (send rt g id 4294967295 1 1)
       (send rt g id 0 8388609 1)
       (send rt g 999 0 1 1)
+      ;; Consume one byte to distinguish the total length from the remaining length.
+      (call h (vec "stage" 0 (Request-off q) 1))
+      (send rt g id 0 1 0)
+      (send rt g id 1 (Request-n q) 1)
       (incomplete rt g)
       (send rt g id 0 1 1)
       (let ((g2 (generation rt)))
@@ -208,6 +344,7 @@
         (call h (vec "wasm" "wasm_open_abort" g2))
         (send rt g2 id 0 1 1)
         (let ((g3 (generation rt)))
+          (call h (vec "wasm" "wasm_open_abort" g2))
           (send rt g2 id 0 1 1)
           (chk (fx= (structures rt g3 qs 0) scnt) "structural read count")
           (incomplete rt g3)))
@@ -223,6 +360,34 @@
       (invoke h (vec "reader" 0 (options) (fx- n 1)) 2)
       (invoke h (vec "reader" 0 (options) (fx+ n 1)) 2)
       t))
+
+  ;; Finish the non-structural requests of a small fixture after the bulk stage has reserved the slab.
+  (def- bulk-reads ((rt Session) (g i64) (qs (list Request))) -> bool !exec
+    (if (null qs) t
+      (let ((q (car qs)))
+        (if (not (fx= (Request-kind q) 1))
+          (progn
+            (chk (fx<= (Request-n q) 8388608) "oversized bulk fixture")
+            (call (Session-h rt) (vec "stage" 0 (Request-off q) (Request-n q)))
+            (send rt g (Request-id q) 0 (Request-n q) 0))
+          nil)
+        (bulk-reads rt g (cdr qs)))))
+
+  ;; If the host grows after structural validation, finish must still enforce the exact ceiling.
+  (def- finish-ceiling ((rt Session)) -> bool !exec
+    (let* ((h (Session-h rt)) (n (Session-size rt)) (b (Session-ctl rt))
+           (budget (call h (vec "budget" 0 1152 n (options)))) (ceiling (get budget "totalBytes")))
+      (expect h (vec "_writeOpts" (map "memoryCeiling" ceiling)) b)
+      (let* ((g (generation rt)) (p (fx+ b 512)) (count (call h (vec "words" p 2)))
+             (qs (requests rt (fx+ p 8) (at count 0) nil))
+             (finish (vec "wasm" "wasm_open_finish" g (map "i64" n) (fx+ b 228) (fx+ b 64))))
+        (chk (fx= (structures rt g qs 0) (at count 1)) "ceiling structural count")
+        (bulk-reads rt g qs)
+        (expect h (vec "memoryBytes") ceiling)
+        (call h (vec "grow" 1))
+        (expect h finish 3)
+        (expect h (vec "u32" (fx+ b 228)) 0)
+        (expect h finish 1))))
 
   ;; Emit one big-endian hex half of the native oracle's word-wise FNV-1a digest.
   (def- hex32 ((v i64)) -> str
@@ -258,6 +423,8 @@
       (policies rt)
       (reject-meta-tail rt)
       (transitions rt))
+    (finish-ceiling (start h "both" tier (at sizes 0)))
+    (start h "both" tier (at sizes 0))
     (let* ((bud (call h (vec "budget" 0 1152 (at sizes 0) (options))))
            (vis (call h (vec "budget" 1 1152 (at sizes 1) (options))))
            (total (get bud "totalBytes")) (init (get bud "wasmInitialExtent")))
@@ -314,6 +481,9 @@
   (def- wasi ((h i64) (n i64) (want str)) -> bool !exec
     (let* ((rt (start h "wasi" "simd128" n)) (b (Session-ctl rt)) (mp (fx+ b 228)) (ep (fx+ b 64)))
       (expect h (vec "_writeOpts" (options)) b)
+      (call h (vec "fd" 11 0 (vec n) 4096 3))
+      (expect h (vec "wasm" "wasi_open_fd" 11 b mp ep) 2)
+      (expect-err h ep 2 "invalid WASI package file")
       (call h (vec "fd" 2 0 (vec n (fx+ n 1))))
       (expect h (vec "wasm" "wasi_open_fd" 2 b mp ep) 2)
       (call h (vec "fd" 3 0 (vec) 4096))
@@ -341,9 +511,12 @@
         t)))
 
   ;; Compare actual decoded tokens across all supported tiers and report unavailable relaxed SIMD explicitly.
-  (def- exercise ((h i64) (want str)) -> (pair i64 str) !exec
+  (def- exercise ((h i64) (ws str) (want str)) -> (pair i64 str) (!exec !fs !fs-ro)
     (pointer-guards h)
-    (let* ((tier (features h)) (sizes (call h (vec "sizes"))) (simd (browser h "simd128" sizes want))
+    (let* ((tier (features h)) (sizes (call h (vec "sizes")))
+           (_grow (growth-guards (start h "simd" "simd128" (at sizes 0)) ws))
+           (_retained (retained-zeroing (start h "simd" "simd128" (at sizes 0))))
+           (simd (browser h "simd128" sizes want))
            (has-rel (equal tier "relaxed"))
            (rel (if has-rel (browser h "relaxed" sizes want) "skipped (engine lacks relaxed SIMD)")))
       (chk (or (not has-rel) (equal rel simd)) "relaxed != simd128 E2E mismatch")
@@ -354,9 +527,9 @@
   ;; Always reap the engine. Its exit status outranks any assertion: tag 1 is a mismatch from a clean engine,
   ;; tag 3 an abnormal exit, EOF, malformed reply or transport error.
   (def run-wasm-protocol ((eng str) (shim str) (loader str) (ws str) (wr str) (ww str)
-                          (lp str) (want str) (vp str) (ep str)) -> (pair i64 str) (!exec !try)
+                          (lp str) (want str) (vp str) (ep str)) -> (pair i64 str) (!exec !fs !fs-ro !try)
     (let* ((h (proc-spawn (list eng shim loader ws wr ww lp vp ep)))
-           (tr (xa-try (lambda () (exercise h want)))) (rc (proc-wait h))
+           (tr (xa-try (lambda () (exercise h ws want)))) (rc (proc-wait h))
            (why (if (eq (at tr 0) 'ok) "" (str (at tr 1)))))
       (cond ((not (fx= rc 0)) (cons 3 (cat "[ERROR] wasm_engine: exit " (str rc) " " why)))
             ((eq (at tr 0) 'ok) (at tr 1))
