@@ -340,7 +340,7 @@
 
 ;; Verify MIR-Mob runtime scalar, VNode, and AM_EFF_NATIVE wire-byte parity against standard lib/touch_kit/*.aln.
 (def- test-std-vs-mob-parity () -> i64 (!io !fs !fs-ro !exec !try)
-  (let ((clang (sh/sys-which "clang")))
+  (let ((clang (nh/find-clang)))
     (if (null clang)
       (progn (print "[SKIP] C11 std vs MIR-Mob runtime parity: clang not found") 0)
       (sh/with-temp-dir "tk-parity"

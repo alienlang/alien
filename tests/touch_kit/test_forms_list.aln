@@ -336,7 +336,7 @@
 
 ;; Validate real forms.aln + tk_forms.aln generated touch_kit.picker JSON against ext/touch_kit/web/touch_kit_web.mjs.
 (def- test-picker-web-interop-and-mob-list () -> i64 (!io !fs !fs-ro !exec !try)
-  (let ((clang (sh/sys-which "clang"))
+  (let ((clang (nh/find-clang))
         (node (sh/sys-which "node")))
     (cond
       ((null clang) (progn (print "[SKIP] tk_list negative-count + forms/tk_forms picker Web interop: clang not found") 0))

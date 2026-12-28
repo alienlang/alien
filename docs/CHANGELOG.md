@@ -6,6 +6,11 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- TouchKit C11 parity tests find Clang on `PATH` or use an explicit `CLANG` path. The flat-JSON harness is now
+  Clang-only; the prior `gcc` fallback was dropped. Invalid overrides fail instead of skipping. The Alien drivers
+  link the production iOS parsers without generating C source files, pin all four parser signatures and compare
+  the native-service leaf's emitted header with the handwritten declarations. Numeric macro values and both
+  flat-JSON array dimensions are checked independently of integer suffix spelling.
 - Fix stale `opt_notes_test` `-O2` leaf-loop provenance expectation: dead integer-specialized twin `sum-n__fx` is pruned (`854f5b33b1`), so `sum-n` inlining now reports `"into":["main"]`.
 - **`alien --file X --run f` keeps finished executables between runs (Linux):** a second run of an unchanged program skips the
   compiler. A web test that takes 1.5 s to build starts in about 11 ms, and a one-line program in 4 ms instead of 11 ms.

@@ -5,9 +5,9 @@
 (extern-c c-free "free" ((p c-ptr)) -> void)
 (extern-c c-memset "memset" ((p c-ptr) (c i32) (n u64)) -> c-ptr)
 (extern-c c-exit "exit" ((code i32)) -> void)
-(extern-c c-flat "t_tk_flat" ((s c-ptr) (n u64) (k c-ptr) (nk u64) (o c-ptr)) -> i32)
-(extern-c c-vault "t_tk_vault" ((s c-ptr) (n u64) (o c-ptr) (op c-ptr)) -> i32)
-(extern-c c-notify "t_tk_notify" ((s c-ptr) (n u64) (o c-ptr) (d c-ptr)) -> i32)
+(extern-c c-flat "am_tk_parse_flat_json" ((s c-ptr) (n i64) (k c-ptr) (nk u64) (o c-ptr)) -> i32)
+(extern-c c-vault "am_tk_parse_vault_req" ((s c-ptr) (n u64) (o c-ptr) (op c-ptr)) -> i32)
+(extern-c c-notify "am_tk_parse_notify_req" ((s c-ptr) (n u64) (o c-ptr) (d c-ptr)) -> i32)
 
 ;; Fail immediately with the original check ID on mismatch.
 (def- chk! ((ok bool) (id i64)) -> i64 (!io !ffi)
@@ -35,7 +35,7 @@
 (def- poison ((fj int) (outp int)) -> i64 !ffi
   (c-memset fj 165 8272) (if (not (= outp 0)) (c-memset outp 165 4) 0) 0)
 
-;; Invoke t_tk_flat / t_tk_vault / t_tk_notify with 0xA5 poisoning and exact-size input copy.
+;; Invoke the production parsers with 0xA5 poisoning and an exact-size copy of the input.
 (def- call-f ((s str) (ks int) (fj int)) -> i64 (!io !ffi)
   (let* ((p (dup-str s 0)) (_ (poison fj 0)) (rc (c-flat p (len s) ks 3 fj))) (c-free p) rc))
 (def- call-v ((s str) (fj int) (opp int)) -> i64 (!io !ffi)

@@ -549,7 +549,7 @@
 
 ;; Compile and run the Pure-Alien native-service leaf + am_vm -23 + AM_SLAB_FEED stress driver.
 (def- test-c11-runtime-and-stress () -> i64 (!io !fs !fs-ro !exec !try)
-  (let ((clang (sh/sys-which "clang")))
+  (let ((clang (nh/find-clang)))
     (if (null clang)
       (progn (print "[SKIP] C11 native-service leaf / am_vm -23 / AM_SLAB_FEED stress: clang not found") 0)
       (sh/with-temp-dir "tk-dev-c11"
@@ -589,9 +589,9 @@
                           (s/contains hdr "am_tk_parse_vault_req")
                           (s/contains hdr "tkJsonDict"))
                      "AMTouchKitAdapter.h delegates flat-JSON to native-service leaf"))
-         (cc (or (sh/sys-which "clang") (sh/sys-which "gcc"))))
+         (cc (nh/find-clang)))
     (if (null cc)
-      (progn (print "[SKIP] C11 AMTouchKitAdapter flat-JSON harness: no C compiler found") f-hdr)
+      (progn (print "[SKIP] C11 AMTouchKitAdapter flat-JSON harness: clang not found") f-hdr)
       (fx+ f-hdr
            (sh/with-temp-dir "tk-ios-flat-json"
              (lambda ((dir str)) -> i64

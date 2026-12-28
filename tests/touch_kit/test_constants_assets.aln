@@ -10,6 +10,7 @@
 (import touch_kit.icons :as ic)
 (import touch_kit.media :as md)
 (import touch_kit.theme :as th)
+(import tk_parser_obj :as parser)
 
 ;; Assert condition ok holds, printing a diagnostic failure line on mismatch.
 (def- chk ((ok bool) (msg str)) -> i64 !io
@@ -455,7 +456,7 @@
 
 ;; Entrypoint executing all protocol, icon, chrome, slider, and WCAG checks.
 (def xa-cli-main () -> i64 (!io !fs-ro)
-  (let ((fails (fx+ (test-protocol-constants)
+  (let ((fails (fx+ (fx+ (test-protocol-constants) (chk (parser/check-metadata) "Clang metadata integer and delimiter parsing"))
                     (fx+ (test-icons-cross-check)
                          (fx+ (test-chrome-roles)
                               (fx+ (test-slider-snap)
