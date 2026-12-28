@@ -7,11 +7,49 @@
   (import audio_rt.sched :as sc)
   (import audio_rt.x64_dec :as xdec)
   (import audio_rt.x64_obj_dec :as xod)
-  (export need count-vaddss-elf mk-f32-vals mk-tbl-out-prog)
+  (export need emitted-bytes need-emitted-size count-vaddss-elf
+          frame16-kernel single-step-program mono-program store-reload-program tbl-frame-program mk-tbl-out-prog
+          denan-dag)
 
   ;; Raise the suite's standard diagnostic on an assertion failure.
   (def need ((ok bool) (msg str)) -> i64
     (if ok 0 (error (cat "opt_p21_test FAIL: " msg))))
+
+  ;; Unwrap a successful emitter result, retaining the original error and its case-specific prefix.
+  (def emitted-bytes ((out (res/Result str str)) (err-prefix str)) -> str
+    (match out
+      ((res/Ok bs) bs)
+      ((res/Err msg) (error (cat err-prefix msg)))))
+
+  ;; Require successful emission and a payload strictly larger than the case's byte threshold.
+  (def need-emitted-size ((out (res/Result str str)) (min-bytes i64) (msg str) (err-prefix str)) -> i64
+    (need (fx> (len (emitted-bytes out err-prefix)) min-bytes) msg))
+
+  ;; Small emitter fixture with 16 maximum frames, a 48 kHz rate, and fixed layout limits.
+  (def frame16-kernel ((nm str) (ci i64) (co i64) (fused bool) (budget i64) (regions (list ir/Region)) (steps (list ir/Step))) -> ir/Kernel
+    (ir/make-kernel nm 16 ci co (list 48000) 4 4 4 fused budget regions steps))
+
+  ;; Wire the given inputs to the only step and route its output 0 to the program output.
+  (def single-step-program ((k ir/Kernel) (latency i64) (params (list sc/ParamSpec)) (inputs (list sc/Wire)) (consts (list sc/ConstInit))) -> sc/Program
+    (sc/program-build k latency params nil nil nil (list inputs) (list (sc/WireOut 0 0)) nil consts nil))
+
+  ;; Single-step program with one external input and no parameters or constants.
+  (def mono-program ((k ir/Kernel) (latency i64)) -> sc/Program
+    (single-step-program k latency nil (list (sc/WireIn 0)) nil))
+
+  ;; Store v in an eight-element f32 state region and reload the same slot as the output.
+  (def store-reload-program ((nm str) (v ir/Expr)) -> sc/Program
+    (let* ((f32 (ir/TF32))
+           (region (ir/make-region "st" (ir/EF32) 8 16 (ir/KState) "n"))
+           (step (ir/make-step "n" (ir/SKFrame) 1 1
+                   (list (ir/SStore f32 "st" (ir/IConst 0) v) (ir/SOut 0 (ir/XLoad f32 "st" (ir/IConst 0)))))))
+      (mono-program (frame16-kernel nm 1 1 t 500000 (list region) (list step)) 0)))
+
+  ;; Reuse each prior expression in all three places to make a depth-d scalar or vector denan DAG.
+  (def denan-dag ((d i64) (ty ir/Ty) (e ir/Expr)) -> ir/Expr
+    (if (fx<= d 0) e
+      (let ((zero (if (equal ty (ir/TF32)) (ir/XF32 0) (ir/XSplat ty (ir/XF32 0)))))
+        (denan-dag (fx- d 1) ty (ir/XSelect ty (ir/XFCmp (ir/FEq) ty e e) e zero)))))
 
   ;; Count `vaddss` (`OP-VFP`, `subop = 88`, `width = 4`) instructions in `[off, lim)` of `.text`.
   (def- count-vaddss-span ((text str) (off i64) (lim i64) (acc i64)) -> i64
@@ -39,13 +77,17 @@
       ((res/Ok obj) (count-vaddss-syms (xod/decobj-text obj) (xod/decobj-text-idx obj) (xod/decobj-syms obj) 0))))
 
   ;; Build `n` constant `ev/Val` f32 items for minimal `ConstInit`.
-  (def mk-f32-vals ((n i64) (acc (list ev/Val))) -> (list ev/Val)
+  (def- mk-f32-vals ((n i64) (acc (list ev/Val))) -> (list ev/Val)
     (if (fx<= n 0) acc (mk-f32-vals (fx- n 1) (cons (ev/VF 1.0) acc))))
 
-  ;; Build a single-output frame program with `tbl` KConst region and output expression `out-e`.
+  ;; Build a frame program with a 16-element `tbl` constant and the given inputs and statements.
+  (def tbl-frame-program ((nm str) (fused bool) (budget i64) (inputs (list sc/Wire)) (ss (list ir/Stmt))) -> sc/Program
+    (let* ((ci (len inputs))
+           (r-tbl (ir/make-region "tbl" (ir/EF32) 16 16 (ir/KConst) ""))
+           (st (ir/make-step "n" (ir/SKFrame) ci 1 ss))
+           (k (frame16-kernel nm ci 1 fused budget (list r-tbl) (list st))))
+      (single-step-program k 0 nil inputs (list (sc/make-constinit "tbl" (mk-f32-vals 16 nil))))))
+
+  ;; Use the standard mono input and work budget for expression pins with a constant table.
   (def mk-tbl-out-prog ((nm str) (fused bool) (ss (list ir/Stmt))) -> sc/Program
-    (let* ((r-tbl (ir/make-region "tbl" (ir/EF32) 16 16 (ir/KConst) ""))
-           (st (ir/make-step "n" (ir/SKFrame) 1 1 ss))
-           (k (ir/make-kernel nm 16 1 1 (list 48000) 4 4 4 fused 500000 (list r-tbl) (list st))))
-      (sc/program-build k 0 nil nil nil nil (list (list (sc/WireIn 0))) (list (sc/WireOut 0 0)) nil
-                        (list (sc/make-constinit "tbl" (mk-f32-vals 16 nil))) nil))))
+    (tbl-frame-program nm fused 500000 (list (sc/WireIn 0)) ss)))

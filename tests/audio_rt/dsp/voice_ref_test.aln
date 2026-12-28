@@ -14,7 +14,7 @@
 (import audio_rt.nodes_reverb :as nrv)
 (import audio_rt.nodes_ns_bands :as nb)
 (import audio_rt.nodes_aec :as aec)
-(import audio_rt_ref_helpers :only (poke poke-ints noise-list f64v region start run-block out-chan near-abs))
+(import audio_rt_ref_helpers :only (poke poke-ints noise-list f64v region start run-block out-chan near-abs setp at0))
 (import audio_rt_test_helpers :only (first-fail rep-f fabs))
 
 ;; Numbers i..i+n-1 of x.
@@ -39,14 +39,14 @@
   (if (fx>= i 4096) t
     (let ((j (fxmod i 128)))
       (if (null o)
-        (let ((r (run-block p (if (fx= i 2560) (setp p st 5 (list 1.0)) st) (list (part xl i 128) (part xr i 128)) 128))) (reverb-ok p (sc/schedout-state r) m xl xr cs as spread i (cons (out-chan r 0) (out-chan r 1))))
+        (let ((r (run-block p (if (fx= i 2560) (setp p st (list (cons 5 1.0))) st) (list (part xl i 128) (part xr i 128)) 128))) (reverb-ok p (sc/schedout-state r) m xl xr cs as spread i (cons (out-chan r 0) (out-chan r 1))))
         (let* ((l (f64-vec-ref xl i)) (r (f64-vec-ref xr i)) (still (fx>= i 2560)) (in (if still 0.0 (f64* 0.015 (f64+ l r)))) (a (side m 0 i cs as in still)) (b (side (cdr a) 1 i (later cs spread) (later as spread) in still)))
           (and (near-abs (f64-vec-ref (car o) j) (f64+ (f64* 1.2 (car a)) (f64+ (f64* 0.3 (car b)) (f64* 0.5 l))) 0.00001) (near-abs (f64-vec-ref (cdr o) j) (f64+ (f64* 1.2 (car b)) (f64+ (f64* 0.3 (car a)) (f64* 0.5 r))) 0.00001)
                (reverb-ok p st (cdr b) xl xr cs as spread (fx+ i 1) (if (fx= j 127) nil o))))))))
-(def- setp ((p sc/Program) (st sc/SchedState) (i i64) (vs (list f64))) -> sc/SchedState (if (null vs) st (setp p (cdr (sc/sched-param-set p st i (car vs))) (fx+ i 1) (cdr vs))))
 (def- reverb ((rate i64) (cs (list i64)) (as (list i64)) (spread i64)) -> bool
   (let ((p (nrv/w5-freeverb-program-rate rate t)) (l (noise-list 4096 0.8 6 nil)))
-    (reverb-ok p (setp p (start p rate) 0 (list 0.8 0.3 0.5 0.25 0.6)) (map) (f64v (car l)) (f64v (car (noise-list 4096 0.8 (cdr l) nil))) cs as spread 0 nil)))
+    (reverb-ok p (setp p (start p rate) (list (cons 0 0.8) (cons 1 0.3) (cons 2 0.5) (cons 3 0.25) (cons 4 0.6)))
+      (map) (f64v (car l)) (f64v (car (noise-list 4096 0.8 (cdr l) nil))) cs as spread 0 nil)))
 (def- t-reverb () -> bool
   (and (reverb 44100 (list 1116 1188 1277 1356 1422 1491 1557 1617) (list 556 441 341 225) 23) (reverb 48000 (list 1214 1293 1389 1475 1547 1622 1694 1759) (list 605 480 371 244) 25)))
 
@@ -70,7 +70,6 @@
 ;; Tap n of the prototype filter: filter n mod 12, whose taps are 12 apart. Filters 3 and 9 meet a zero of every cosine and are not stored.
 (def- tap ((c f64-vec) (n i64)) -> f64 (let ((q (fxmod n 12))) (if (fx= (fxmod q 6) 3) 0.0 (f64-vec-ref c (fx+ (fx* 4 (fx- q (cond ((fx< q 3) 0) ((fx< q 9) 1) (t 2)))) (fx/ n 12))))))
 (def- wave ((n i64) (b i64)) -> f64 (f64* 2.0 (mp/cos (f64/ (f64* (f64* 6.283185307179586 (f64 n)) (f64 (fx+ (fx* 2 b) 1))) 12.0))))
-(def- at0 ((x f64-vec) (i i64)) -> f64 (if (fx< i 0) 0.0 (f64-vec-ref x i)))
 ;; Sample i of band b, and frame i of the sum of the bands, over whole signals.
 (def- split ((c f64-vec) (x f64-vec) (b i64) (i i64) (n i64) (acc f64)) -> f64 (if (fx= n 48) acc (split c x b i (fx+ n 1) (f64+ acc (f64* (f64* (tap c n) (wave n b)) (at0 x (fx- (fx+ (fx* 3 i) 2) n)))))))
 (def- join ((c f64-vec) (bs (list f64-vec)) (i i64) (n i64) (acc f64)) -> f64

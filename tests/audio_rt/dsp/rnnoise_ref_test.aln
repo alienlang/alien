@@ -12,7 +12,7 @@
 (import audio_rt.sched :as sc)
 (import audio_rt.nodes_rnnoise :as nrn)
 (import audio_rt.nodes_rnnoise_weights :as rnw)
-(import audio_rt_ref_helpers :only (lcg f64v region start out-chan))
+(import audio_rt_ref_helpers :only (lcg lcg-unit f64v region start out-chan))
 (import audio_rt_test_helpers :only (first-fail fabs))
 
 ;; ---- 1. Tables ----
@@ -105,12 +105,16 @@
 (def- voice ((k i64) (i i64) (s i64) (acc (list f64))) -> (list f64)
   (if (fx>= i 480) (reverse acc)
     (let* ((s1 (lcg s)) (w (f64* 0.02094395102393195 (f64 (fx+ (fx* k 480) i)))) (a (f64+ 0.02 (f64* 0.05 (f64 (fxmod (fx* k 3) 5))))))
-      (voice k (fx+ i 1) s1 (cons (f64+ (f64* 0.02 (f64- (f64/ (f64 (fxshr s1 8)) 4194304.0) 1.0)) (f64* a (f64+ (mp/sin w) (f64+ (f64* 0.5 (mp/sin (f64* 2.0 w))) (f64* 0.4 (mp/sin (f64* 7.0 w))))))) acc)))))
+      (voice k (fx+ i 1) s1 (cons (f64+ (f64* 0.02 (lcg-unit s1)) (f64* a (f64+ (mp/sin w) (f64+ (f64* 0.5 (mp/sin (f64* 2.0 w))) (f64* 0.4 (mp/sin (f64* 7.0 w))))))) acc)))))
+
+;; Generate and process the same seeded 480-frame block in the table and network checks.
+(def- voice-block ((prog sc/Program) (st sc/SchedState) (k i64)) -> sc/SchedOut
+  (sc/sched-process prog st (list (voice k 0 (fx+ 3 k) nil)) 480))
 ;; Runs n blocks. The trace of a block comes out during the next one, and its state is the one after it ran.
 (def- run ((prog sc/Program) (st sc/SchedState) (w f64-vec) (k i64) (n i64) (m Mem) (gf f64-vec) (seen i64)) -> bool
   (if (fx>= k n)
     (fx>= seen (fx- n 2))
-    (let* ((o (sc/sched-process prog st (list (voice k 0 (fx+ 3 k) nil)) 480))
+    (let* ((o (voice-block prog st k))
            (tr (out-chan o 1))
            (st1 (sc/schedout-state o)))
       (if (or (fx= k 0) (f64= (f64-vec-ref tr 87) 1.0))
@@ -119,7 +123,7 @@
           (and (bins-ok gf tr (edges) 0 0) (run prog st1 w (fx+ k 1) n m1 (region st1 "rn_gf") (fx+ seen 1)))
           nil)))))
 ;; State after the first block.
-(def- warm ((prog sc/Program)) -> sc/SchedState (sc/schedout-state (sc/sched-process prog (start prog 48000) (list (voice 0 0 3 nil)) 480)))
+(def- warm ((prog sc/Program)) -> sc/SchedState (sc/schedout-state (voice-block prog (start prog 48000) 0)))
 (def- t-run ((fused bool) (n i64)) -> bool
   (let ((prog (nrn/rnnoise-trace-program fused))) (run prog (start prog 48000) (region (warm prog) "rn_w") 0 n (blank-mem) (f64-vec-make 484 0.0) 0)))
 

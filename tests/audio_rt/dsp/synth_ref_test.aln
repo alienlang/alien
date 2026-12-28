@@ -55,10 +55,16 @@
 (def- gates ((k i64) (v i64)) -> (list (pair i64 f64)) (if (fx= v 8) nil (cons (cons (fx+ 8 v) (if (plays v k) 1.0 0.0)) (gates k (fx+ v 1)))))
 (def- pitches ((v i64)) -> (list (pair i64 f64)) (if (fx= v 8) nil (cons (cons v (f64/ (f64 (speed v)) 1024.0)) (pitches (fx+ v 1)))))
 (def- silent ((n i64)) -> (list (pair f64 i64)) (if (fx= n 0) nil (cons (cons 0.0 0) (silent (fx- n 1)))))
+
+;; Play four stereo blocks with the common pitches and gates, then each synth's own parameters.
+(def- voice-outputs ((p sc/Program) (st sc/SchedState) (params (fn (i64) (list (pair i64 f64))))) -> f64-vec
+  (let ((ps (lambda ((k i64)) -> (list (pair i64 f64)) (append (pitches 0) (append (gates k 0) (funcall params k))))))
+    (played p st ps nil 0 4 (f64-vec-make 1024 0.0))))
+
 (def- wave ((p sc/Program) (up bool)) -> bool
   (let* ((tb (car (noise-list 2048 0.9 40 nil)))
-         (ps (lambda ((k i64)) -> (list (pair i64 f64)) (append (pitches 0) (append (gates k 0) (list (cons 16 (target up k)) (cons 17 0.0625) (cons 18 0.0078125) (cons 19 0.625) (cons 20 0.015625) (cons 21 0.7)))))))
-    (wave-ok up (played p (cdr (sc/sched-table-set p (start p 48000) 0 tb)) ps nil 0 4 (f64-vec-make 1024 0.0)) (f64v tb) 512 0 0.0 (silent 8))))
+         (ps (lambda ((k i64)) -> (list (pair i64 f64)) (list (cons 16 (target up k)) (cons 17 0.0625) (cons 18 0.0078125) (cons 19 0.625) (cons 20 0.015625) (cons 21 0.7)))))
+    (wave-ok up (voice-outputs p (cdr (sc/sched-table-set p (start p 48000) 0 tb)) ps) (f64v tb) 512 0 0.0 (silent 8))))
 (def- t-wave () -> bool (and (wave (syn/wt-synth-program t) t) (wave (syn/wt-synth-program nil) nil)))
 
 ;; ---- 2. FM ----
@@ -96,8 +102,9 @@
   (if (fx= o 4) nil (let ((b (fx+ 19 (fx* 6 o)))) (append (list (cons b (f64/ (f64 (ratio4 o)) 4.0)) (cons (fx+ b 1) (level o)) (cons (fx+ b 2) (rise o)) (cons (fx+ b 3) (fall o)) (cons (fx+ b 4) (held o)) (cons (fx+ b 5) (fade o))) (op-params (fx+ o 1))))))
 ;; Feedback knob fb, which the program holds within 0.85.
 (def- fm ((alg i64) (fb f64) (beta f64)) -> bool
-  (let* ((p (syn/fm4-synth-program (fx= (fxand alg 1) 0))) (z (silent 8)) (ps (lambda ((k i64)) -> (list (pair i64 f64)) (append (pitches 0) (append (gates k 0) (append (list (cons 16 (f64 alg)) (cons 17 fb) (cons 18 1.2)) (op-params 0)))))))
-    (fm-ok (played p (start p 48000) ps nil 0 4 (f64-vec-make 1024 0.0)) alg beta 512 0 z z z z (rep-f 8 0.0 nil))))
+  (let* ((p (syn/fm4-synth-program (fx= (fxand alg 1) 0))) (z (silent 8))
+         (ps (lambda ((k i64)) -> (list (pair i64 f64)) (append (list (cons 16 (f64 alg)) (cons 17 fb) (cons 18 1.2)) (op-params 0)))))
+    (fm-ok (voice-outputs p (start p 48000) ps) alg beta 512 0 z z z z (rep-f 8 0.0 nil))))
 (def- t-fm () -> bool (and (fm 0 0.7 0.7) (fm 1 -0.4 -0.4) (fm 2 0.85 0.85) (fm 3 -0.85 -0.85)))
 
 ;; ---- 3. Grains ----
