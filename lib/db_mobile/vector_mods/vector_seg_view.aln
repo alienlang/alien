@@ -37,15 +37,11 @@
     f64-finite-p f64-abs neg-zero-p cosine-unit-p)
 
   (import result :as res)
+  (import macros :only (let-result))
+  (import common_util :only (imax imin))
   (import db.types :as dbt)
   (import db_mobile.codec :as cd)
-
-  ;; Forward the error payload (the success type can change across a step), evaluate expr once
-  ;; and keep body in tail position.
-  (defmacro with-ok (name expr body)
-    `(match ,expr
-       ((res/Err e#) (res/Err e#))
-       ((res/Ok ,name) ,body)))
+  (import db_mobile.search_util :as su)
 
   ;; Persistent HNSW snapshot magic bytes (`ADMH` v1).
   (def ADMH-MAGIC () -> str "ADMH")
@@ -132,12 +128,6 @@
   ;; ---------------------------------------------------------------------------
   ;; Pure Integer, Float & Binary Helpers
   ;; ---------------------------------------------------------------------------
-
-  ;; Return the larger of two i64 values.
-  (def- imax ((a i64) (b i64)) -> i64 (if (fx> a b) a b))
-
-  ;; Return the smaller of two i64 values.
-  (def- imin ((a i64) (b i64)) -> i64 (if (fx< a b) a b))
 
   ;; Round n up to a multiple of 4.
   (def- align4 ((n i64)) -> i64 (fxand (fx+ n 3) -4))
@@ -401,7 +391,7 @@
                (want-crc (ext-bytes-u32-at raw body-len)))
           (if (not (fx= got-crc want-crc))
             (res/Err (VSEG-ERR-BAD-SEG))
-            (with-ok hdr (parse-header-ext raw)
+            (let-result ((hdr (parse-header-ext raw)))
               (if (fx= (vsegheader-n-nodes hdr) 0)
                 (open-empty-view raw hdr nbytes host-mapped import-id)
                 (open-nonempty-view raw hdr nbytes host-mapped certify-lanes import-id))))))))
@@ -592,6 +582,11 @@
              (c (if (f64= r 0.0) 0.0 r)))
         (demote-f64-row vraw (fx+ j 1) dim (f64+ n2 (f64* c c)) o2))))
 
+  ;; Copy one bounded binary32 row from the snapshot to a packed vector.
+  (def- read-f32-row ((raw ext-bytes) (u i64) (dim i64)) -> f32-vec
+    (let ((rbytes (fxshl dim 2)))
+      (bytes-to-f32-vec (ext-bytes-to-str raw (fx+ (ADMH-HDR-BYTES) (fx* u rbytes)) rbytes) 0 dim)))
+
   ;; Internal unchecked canonical row decode + validation (caller proved `0 <= u < n_nodes`).
   (def- read-row-checked-unchecked ((view VectorSegView) (u i64)) -> (res/Result f32-vec i64)
     (let* ((raw (vectorsegview-raw view))
@@ -609,8 +604,7 @@
               (if (and is-cos (not (vectorsegview-lanes-certified view)) (not (cosine-unit-p dim (cdr pr))))
                 (res/Err (VSEG-ERR-BAD-SEG))
                 (res/Ok (car pr))))))
-        (let* ((rbytes (fx* dim 4))
-               (fv (bytes-to-f32-vec (ext-bytes-to-str raw (fx+ (ADMH-HDR-BYTES) (fx* u rbytes)) rbytes) 0 dim)))
+        (let ((fv (read-f32-row raw u dim)))
           (cond
             ((vectorsegview-lanes-certified view) (res/Ok fv))
             ((not (check-f32-vec-lanes fv 0 dim)) (res/Err (VSEG-ERR-BAD-SEG)))
@@ -707,13 +701,18 @@
                                 (f64+ dot (f64* (f32-vec-ref a i) bi))
                                 (f64+ n2a (f64* bi bi)) n2b))))))
 
+  ;; Inline the metric dispatch for rows whose query and vector dimensions are checked.
+  (defmacro scalar-row-dist (metric-code dim a b)
+    `(cond
+      ((fx= ,metric-code (VSEG-METRIC-L2)) (l2-dist-loop ,a ,b 0 ,dim 0.0))
+      ((fx= ,metric-code (VSEG-METRIC-IP)) (canon-zero (f64- 0.0 (dot-dist-loop ,a ,b 0 ,dim 0.0))))
+      (t (canon-zero (f64- 1.0 (dot-dist-loop ,a ,b 0 ,dim 0.0))))))
+
   ;; Deterministic left-to-right scalar distance kernel matching `vc/vec-scalar-dist` bit-for-bit.
   (def vseg-scalar-dist ((metric-code i64) (dim i64) (a f32-vec) (b f32-vec)) -> f64
-    (cond
-      ((or (fx< dim 0) (fx> dim (f32-vec-len a)) (fx> dim (f32-vec-len b))) 0.0)
-      ((fx= metric-code (VSEG-METRIC-L2)) (l2-dist-loop a b 0 dim 0.0))
-      ((fx= metric-code (VSEG-METRIC-IP)) (canon-zero (f64- 0.0 (dot-dist-loop a b 0 dim 0.0))))
-      (t (canon-zero (f64- 1.0 (dot-dist-loop a b 0 dim 0.0))))))
+    (if (or (fx< dim 0) (fx> dim (f32-vec-len a)) (fx> dim (f32-vec-len b)))
+      0.0
+      (scalar-row-dist metric-code dim a b)))
 
   ;; Exact power-of-two scale factors `2^-832` and `2^+832` for zero-allocation `i61` bit-exact `f64` return across `with-arena`.
   (def- F64-ARENA-SCALE-DN () -> f64 3.491753744649773e-251)
@@ -724,23 +723,15 @@
     (let* ((hdr (vectorsegview-hdr view))
            (dim (vsegheader-dim hdr))
            (mc (vsegheader-metric-code hdr)))
-      (cond
-        ((and (fx= (vsegheader-flags hdr) (ADMH-FLAG-F32)) (vectorsegview-lanes-certified view))
-         (let* ((rbytes (fxshl dim 2))
-                (fv (bytes-to-f32-vec
-                      (ext-bytes-to-str (vectorsegview-raw view) (fx+ (ADMH-HDR-BYTES) (fx* u rbytes)) rbytes)
-                      0 dim)))
-           (vseg-scalar-dist mc dim qv fv)))
-        ((and (fx= (vsegheader-flags hdr) (ADMH-FLAG-F32)) (fx= mc (VSEG-METRIC-COSINE)))
-         (let* ((rbytes (fxshl dim 2))
-                (fv (bytes-to-f32-vec
-                      (ext-bytes-to-str (vectorsegview-raw view) (fx+ (ADMH-HDR-BYTES) (fx* u rbytes)) rbytes)
-                      0 dim)))
-           (checked-cosine-loop qv fv 0 dim 0.0 0.0 0.0)))
-        (t
-         (match (read-row-checked-unchecked view u)
-           ((res/Err _) (VSEG-INVALID-SCORE))
-           ((res/Ok fv) (vseg-scalar-dist mc dim qv fv)))))))
+      (if (and (fx= (vsegheader-flags hdr) (ADMH-FLAG-F32))
+               (or (vectorsegview-lanes-certified view) (fx= mc (VSEG-METRIC-COSINE))))
+        (let ((fv (read-f32-row (vectorsegview-raw view) u dim)))
+          (if (vectorsegview-lanes-certified view)
+            (scalar-row-dist mc dim qv fv)
+            (checked-cosine-loop qv fv 0 dim 0.0 0.0 0.0)))
+        (match (read-row-checked-unchecked view u)
+          ((res/Err _) (VSEG-INVALID-SCORE))
+          ((res/Ok fv) (scalar-row-dist mc dim qv fv))))))
 
   ;; Wave P2-1b zero-copy SIMD f32 beam distance: dispatched STRICTLY when `lanes-certified == true && flags == 0 && exact == false`.
   (def- score-node-p21b ((view VectorSegView) (qv f32-vec) (u i64)) -> f64
@@ -821,37 +812,24 @@
            (hdr (vectorsegview-hdr view))
            (n (vsegheader-n-nodes hdr))
            (mp (vsegheader-m-param hdr))
-           (goff (vsegheader-graph-off hdr)))
-      (if (fx= layer 0)
-        (let* ((opos (vectorsegview-l0-off-pos view))
-               (npos (vectorsegview-l0-nbr-pos view))
-               (e0 (vectorsegview-e0 view))
-               (o0 (ext-bytes-u32-at raw (fx+ opos (fxshl u 2))))
-               (o1 (ext-bytes-u32-at raw (fx+ opos (fxshl (fx+ u 1) 2))))
-               (deg (fx- o1 o0)))
-          (if (or (fx< o0 0) (fx< deg 0) (fx> o1 e0) (fx> deg (fx* 2 mp)))
-            (values nil "" 0)
-            (let* ((nbytes (fxshl deg 2))
-                   (nstr (if (fx> deg 0) (ext-bytes-to-str raw (fx+ npos (fxshl o0 2)) nbytes) "")))
-              (if (or (vectorsegview-lanes-certified view)
-                      (check-csr-slice-str raw goff nstr 0 nbytes u n 0))
-                (values t nstr nbytes)
-                (values nil "" 0)))))
-        (let* ((blk (fx+ (i32-vec-ref (vectorsegview-up-base view) u) (fx- layer 1)))
-               (opos (vectorsegview-up-off-pos view))
-               (npos (vectorsegview-up-nbr-pos view))
-               (eu (vectorsegview-eu view))
-               (o0 (ext-bytes-u32-at raw (fx+ opos (fxshl blk 2))))
-               (o1 (ext-bytes-u32-at raw (fx+ opos (fxshl (fx+ blk 1) 2))))
-               (deg (fx- o1 o0)))
-          (if (or (fx< o0 0) (fx< deg 0) (fx> o1 eu) (fx> deg mp))
-            (values nil "" 0)
-            (let* ((nbytes (fxshl deg 2))
-                   (nstr (if (fx> deg 0) (ext-bytes-to-str raw (fx+ npos (fxshl o0 2)) nbytes) "")))
-              (if (or (vectorsegview-lanes-certified view)
-                      (check-csr-slice-str raw goff nstr 0 nbytes u n layer))
-                (values t nstr nbytes)
-                (values nil "" 0))))))))
+           (goff (vsegheader-graph-off hdr))
+           (base (fx= layer 0))
+           (blk (if base u (fx+ (i32-vec-ref (vectorsegview-up-base view) u) (fx- layer 1))))
+           (opos (if base (vectorsegview-l0-off-pos view) (vectorsegview-up-off-pos view)))
+           (npos (if base (vectorsegview-l0-nbr-pos view) (vectorsegview-up-nbr-pos view)))
+           (edges (if base (vectorsegview-e0 view) (vectorsegview-eu view)))
+           (max-deg (if base (fx* 2 mp) mp))
+           (o0 (ext-bytes-u32-at raw (fx+ opos (fxshl blk 2))))
+           (o1 (ext-bytes-u32-at raw (fx+ opos (fxshl (fx+ blk 1) 2))))
+           (deg (fx- o1 o0)))
+      (if (or (fx< o0 0) (fx< deg 0) (fx> o1 edges) (fx> deg max-deg))
+        (values nil "" 0)
+        (let* ((nbytes (fxshl deg 2))
+               (nstr (if (fx> deg 0) (ext-bytes-to-str raw (fx+ npos (fxshl o0 2)) nbytes) "")))
+          (if (or (vectorsegview-lanes-certified view)
+                  (check-csr-slice-str raw goff nstr 0 nbytes u n layer))
+            (values t nstr nbytes)
+            (values nil "" 0))))))
 
   ;; Validate layer-0 CSR neighbors `l0-nbr[p..end)` for node `u` in O(deg) using stamp array `seen` (sentinel `seen[n]`).
   (def- certify-l0-nbrs-fast ((l0-nbr str) (p i64) (end i64) (u i64) (n i64) (seen !i32-vec)) -> !i32-vec
@@ -994,37 +972,7 @@
       ((fx> (car a) (car b)) 1)
       (t 0)))
 
-  ;; Prepend rev in reverse onto tail for `(pk . dist)` lists (tail-rec).
-  (def- rev-app-hits ((rev (list (pair i64 f64))) (tail (list (pair i64 f64)))) -> (list (pair i64 f64))
-    (if (null rev) tail (rev-app-hits (cdr rev) (cons (car rev) tail))))
-
-  ;; Merge two sorted `(pk . dist)` runs (tail-rec).
-  (def- merge-hits ((a (list (pair i64 f64))) (b (list (pair i64 f64)))
-                    (acc (list (pair i64 f64)))) -> (list (pair i64 f64))
-    (cond
-      ((null a) (rev-app-hits acc b))
-      ((null b) (rev-app-hits acc a))
-      ((fx<= (cmp-hit (car a) (car b)) 0) (merge-hits (cdr a) b (cons (car a) acc)))
-      (t (merge-hits a (cdr b) (cons (car b) acc)))))
-
-  ;; Wrap each hit into a singleton sorted run (tail-rec).
-  (def- hits-to-runs ((xs (list (pair i64 f64))) (acc (list (list (pair i64 f64)))))
-      -> (list (list (pair i64 f64)))
-    (if (null xs) (reverse acc) (hits-to-runs (cdr xs) (cons (list (car xs)) acc))))
-
-  ;; Merge adjacent pairs of hit runs (tail-rec).
-  (def- merge-hit-pairs ((runs (list (list (pair i64 f64)))) (acc (list (list (pair i64 f64)))))
-      -> (list (list (pair i64 f64)))
-    (cond
-      ((null runs) (reverse acc))
-      ((null (cdr runs)) (reverse (cons (car runs) acc)))
-      (t (merge-hit-pairs (cdr (cdr runs)) (cons (merge-hits (car runs) (car (cdr runs)) nil) acc)))))
-
-  ;; Bottom-up O(n log n) merge sort for `(pk . dist)` hits (tail-rec).
-  (def- sort-hits-runs ((runs (list (list (pair i64 f64))))) -> (list (pair i64 f64))
-    (cond ((null runs) nil) ((null (cdr runs)) (car runs)) (t (sort-hits-runs (merge-hit-pairs runs nil)))))
-
-  ;; Take leading k hits (tail-rec).
+  ;; Take the requested sorted prefix.
   (def- take-hits ((xs (list (pair i64 f64))) (k i64) (acc (list (pair i64 f64)))) -> (list (pair i64 f64))
     (if (or (null xs) (fx<= k 0)) (reverse acc) (take-hits (cdr xs) (fx- k 1) (cons (car xs) acc))))
 
@@ -1163,7 +1111,7 @@
   (def- maxheap-rescore-exact ((view VectorSegView) (qv f32-vec) (rvec f64-vec) (rsz i64) (k i64))
       -> (res/Result (list (pair i64 f64)) i64)
     (let* ((mc (vsegheader-metric-code (vectorsegview-hdr view)))
-           (sorted (sort-hits-runs (hits-to-runs (maxheap-to-ord-list rvec 0 rsz nil) nil)))
+           (sorted (su/merge-sort-by (maxheap-to-ord-list rvec 0 rsz nil) cmp-hit))
            (dk (nth-approx-d sorted k 0.0))
            (cutoff (cond
                      ((fx= mc (VSEG-METRIC-IP)) 1.0e308)
@@ -1176,6 +1124,12 @@
   ;; Upper-Layer Greedy Descent & Layer-0 Beam Search (Wave P2-1a + Wave P2-1b)
   ;; ---------------------------------------------------------------------------
 
+  ;; Greedy descent only breaks a tie after finding a strict improvement on this layer.
+  (defmacro greedy-better-p (view v d best-u best-d improved)
+    `(or (f64< ,d ,best-d)
+         (and ,improved (f64= ,d ,best-d)
+              (fx< (read-node-pk-unchecked ,view ,v) (read-node-pk-unchecked ,view ,best-u)))))
+
   ;; Scan one upper-layer adjacency slice `nstr[k..end)` (byte offsets) for neighbor improving `best-d` (Wave P2-1a).
   (def- greedy-nbr-loop ((view VectorSegView) (qv f32-vec) (nstr str) (k i64) (end i64)
                          (best-u i64) (best-d f64) (improved bool)) -> (res/Result (pair (pair i64 f64) bool) i64)
@@ -1185,9 +1139,7 @@
              (dv (score-node-unboxed view qv v)))
         (cond
           ((f64< dv -1.0e300) (res/Err (VSEG-ERR-BAD-SEG)))
-          ((or (f64< dv best-d)
-               (and improved (f64= dv best-d)
-                    (fx< (read-node-pk-unchecked view v) (read-node-pk-unchecked view best-u))))
+          ((greedy-better-p view v dv best-u best-d improved)
            (greedy-nbr-loop view qv nstr (fx+ k 4) end v dv t))
           (t
            (greedy-nbr-loop view qv nstr (fx+ k 4) end best-u best-d improved))))))
@@ -1200,7 +1152,7 @@
       (bind (ok nstr nbytes) (get-checked-csr-slice view cur layer)
         (if (not ok)
           (res/Err (VSEG-ERR-BAD-SEG))
-          (with-ok res0 (greedy-nbr-loop view qv nstr 0 nbytes cur cur-d nil)
+          (let-result ((res0 (greedy-nbr-loop view qv nstr 0 nbytes cur cur-d nil)))
             (let ((pr (car res0)) (imp (cdr res0)))
               (if imp
                 (upper-greedy-loop view qv (car pr) (cdr pr) layer)
@@ -1213,9 +1165,7 @@
       (values best-u best-d improved)
       (let* ((v (ext-bytes-u32-at raw pos))
              (dv (score-node-p21b view qv v)))
-        (if (or (f64< dv best-d)
-                (and improved (f64= dv best-d)
-                     (fx< (read-node-pk-unchecked view v) (read-node-pk-unchecked view best-u))))
+        (if (greedy-better-p view v dv best-u best-d improved)
           (greedy-nbr-loop-p21b view qv raw (fx+ pos 4) end v dv t)
           (greedy-nbr-loop-p21b view qv raw (fx+ pos 4) end best-u best-d improved)))))
 
@@ -1340,52 +1290,57 @@
   (def- beam-step-p21b ((view VectorSegView) (ov-bm u8-vec) (mbm (? u8-vec)) (qv f32-vec) (cfg &i64-vec)
                         (vis !u8-vec) (cand !f64-vec) (rvec !f64-vec) (cr i64) (exp2 i64)
                         (pos i64) (end i64) (saved i64)) -> (res/Result (list (pair i64 f64)) i64)
-    (let ((csz (fxand cr 16777215)) (rsz (fxshr cr 24)) (ef (i64-vec-ref cfg 5)))
-      (cond
-        ((fx< pos end)
-         (let* ((raw (vectorsegview-raw view))
-                (v (ext-bytes-u32-at raw pos))
-                (next-p (fx+ pos 4)))
-           (if (not (fx= (fxand (u8-vec-ref vis (fxshr v 3)) (fxshl 1 (fxand v 7))) 0))
-             (beam-step-p21b view ov-bm mbm qv cfg vis cand rvec cr exp2 next-p end saved)
-             (let* (((v1 !u8-vec) (vis-set! vis v))
-                    (dim (i64-vec-ref cfg 0)) (mc (i64-vec-ref cfg 1))
-                    (off (fx+ 80 (fx* v (i64-vec-ref cfg 6))))
-                    (dv (cond
-                          ((fx= mc 1) (f64- 1.0 (ext-bytes-f32-dot-at raw off qv dim)))
-                          ((fx= mc 0) (ext-bytes-f32-l2-at raw off qv dim))
-                          (t (f64- 0.0 (ext-bytes-f32-dot-at raw off qv dim)))))
-                    (fl (i64-vec-ref cfg 7))
-                    (matched (if (not (fx= (fxand fl 1) 0)) t (ord-matches-p view ov-bm mbm nil v)))
-                    (keep (or (fx< rsz ef) (not (f64> dv (f64-vec-ref rvec 0)))))
-                    ((c1 !f64-vec) (if keep (minheap-push view cand csz dv v) cand))
-                    (csz1 (if keep (fx+ csz 1) csz))
-                    ((r1 !f64-vec) (if (and keep matched) (maxheap-insert view rvec rsz ef dv v) rvec))
-                    (rsz1 (if (and keep matched (fx< rsz ef)) (fx+ rsz 1) rsz))
-                    (cr1 (fxor csz1 (fxshl rsz1 24))))
-               (if (and (fx= saved 0) (not matched) (not (fx= (fxand fl 2) 0)) (fx> exp2 0))
-                 (let* ((opos (i64-vec-ref cfg 2)) (npos (i64-vec-ref cfg 3))
-                        (o0 (ext-bytes-u32-at raw (fx+ opos (fxshl v 2))))
-                        (o1 (ext-bytes-u32-at raw (fx+ opos (fxshl (fx+ v 1) 2)))))
-                   (if (fx< o0 o1)
-                     (beam-step-p21b view ov-bm mbm qv cfg v1 c1 r1 cr1 (fx- exp2 1)
-                                     (fx+ npos (fxshl o0 2)) (fx+ npos (fxshl o1 2))
-                                     (fxor next-p (fxshl end 31)))
-                     (beam-step-p21b view ov-bm mbm qv cfg v1 c1 r1 cr1 (fx- exp2 1) next-p end 0)))
-                 (beam-step-p21b view ov-bm mbm qv cfg v1 c1 r1 cr1 exp2 next-p end saved))))))
-        ((not (fx= saved 0))
-         (beam-step-p21b view ov-bm mbm qv cfg vis cand rvec cr exp2 (fxand saved 2147483647) (fxshr saved 31) 0))
-        ((or (fx<= csz 0) (and (fx>= rsz ef) (f64> (f64-vec-ref cand 0) (f64-vec-ref rvec 0))))
-         (maxheap-rescore-exact view qv rvec rsz (i64-vec-ref cfg 4)))
-        (t
-         (let* ((u (f64->int (f64-vec-ref cand 1)))
-                ((c1 !f64-vec) (minheap-pop view cand csz))
-                (raw (vectorsegview-raw view))
-                (opos (i64-vec-ref cfg 2)) (npos (i64-vec-ref cfg 3))
-                (o0 (ext-bytes-u32-at raw (fx+ opos (fxshl u 2))))
-                (o1 (ext-bytes-u32-at raw (fx+ opos (fxshl (fx+ u 1) 2)))))
-           (beam-step-p21b view ov-bm mbm qv cfg vis c1 rvec (fxor (fx- csz 1) (fxshl rsz 24)) exp2
-                           (fx+ npos (fxshl o0 2)) (fx+ npos (fxshl o1 2)) 0))))))
+    (cond
+      ((fx< pos end)
+       (let* ((raw (vectorsegview-raw view))
+              (v (ext-bytes-u32-at raw pos))
+              (next-p (fx+ pos 4))
+              (byte-index (fxshr v 3))
+              (mask (fxshl 1 (fxand v 7)))
+              (seen (u8-vec-ref vis byte-index)))
+         (if (not (fx= (fxand seen mask) 0))
+           (beam-step-p21b view ov-bm mbm qv cfg vis cand rvec cr exp2 next-p end saved)
+           (let* (((v1 !u8-vec) (u8-vec-set vis byte-index (fxor seen mask)))
+                  (csz (fxand cr 16777215)) (rsz (fxshr cr 24)) (ef (i64-vec-ref cfg 5))
+                  (dim (i64-vec-ref cfg 0)) (mc (i64-vec-ref cfg 1))
+                  (off (fx+ 80 (fx* v (i64-vec-ref cfg 6))))
+                  (dv (cond
+                        ((fx= mc 1) (f64- 1.0 (ext-bytes-f32-dot-at raw off qv dim)))
+                        ((fx= mc 0) (ext-bytes-f32-l2-at raw off qv dim))
+                        (t (f64- 0.0 (ext-bytes-f32-dot-at raw off qv dim)))))
+                  (fl (i64-vec-ref cfg 7))
+                  (matched (if (not (fx= (fxand fl 1) 0)) t (ord-matches-p view ov-bm mbm nil v)))
+                  (keep (or (fx< rsz ef) (not (f64> dv (f64-vec-ref rvec 0)))))
+                  ((c1 !f64-vec) (if keep (minheap-push view cand csz dv v) cand))
+                  (csz1 (if keep (fx+ csz 1) csz))
+                  ((r1 !f64-vec) (if (and keep matched) (maxheap-insert view rvec rsz ef dv v) rvec))
+                  (rsz1 (if (and keep matched (fx< rsz ef)) (fx+ rsz 1) rsz))
+                  (cr1 (fxor csz1 (fxshl rsz1 24))))
+             (if (and (fx= saved 0) (not matched) (not (fx= (fxand fl 2) 0)) (fx> exp2 0))
+               (let* ((opos (i64-vec-ref cfg 2)) (npos (i64-vec-ref cfg 3))
+                      (o0 (ext-bytes-u32-at raw (fx+ opos (fxshl v 2))))
+                      (o1 (ext-bytes-u32-at raw (fx+ opos (fxshl (fx+ v 1) 2)))))
+                 (if (fx< o0 o1)
+                   (beam-step-p21b view ov-bm mbm qv cfg v1 c1 r1 cr1 (fx- exp2 1)
+                                   (fx+ npos (fxshl o0 2)) (fx+ npos (fxshl o1 2))
+                                   (fxor next-p (fxshl end 31)))
+                   (beam-step-p21b view ov-bm mbm qv cfg v1 c1 r1 cr1 (fx- exp2 1) next-p end 0)))
+               (beam-step-p21b view ov-bm mbm qv cfg v1 c1 r1 cr1 exp2 next-p end saved))))))
+      ((not (fx= saved 0))
+       (beam-step-p21b view ov-bm mbm qv cfg vis cand rvec cr exp2 (fxand saved 2147483647) (fxshr saved 31) 0))
+      (t
+       (let ((csz (fxand cr 16777215)) (rsz (fxshr cr 24)))
+         (if (or (fx<= csz 0)
+                 (and (fx>= rsz (i64-vec-ref cfg 5)) (f64> (f64-vec-ref cand 0) (f64-vec-ref rvec 0))))
+           (maxheap-rescore-exact view qv rvec rsz (i64-vec-ref cfg 4))
+           (let* ((u (f64->int (f64-vec-ref cand 1)))
+                  ((c1 !f64-vec) (minheap-pop view cand csz))
+                  (raw (vectorsegview-raw view))
+                  (opos (i64-vec-ref cfg 2)) (npos (i64-vec-ref cfg 3))
+                  (o0 (ext-bytes-u32-at raw (fx+ opos (fxshl u 2))))
+                  (o1 (ext-bytes-u32-at raw (fx+ opos (fxshl (fx+ u 1) 2)))))
+             (beam-step-p21b view ov-bm mbm qv cfg vis c1 rvec (fxor (fx- csz 1) (fxshl rsz 24)) exp2
+                             (fx+ npos (fxshl o0 2)) (fx+ npos (fxshl o1 2)) 0)))))))
 
   ;; Execute upper-layer descent + layer-0 beam search (dispatches Wave P2-1b strictly when `lanes-certified && f32`).
   (def- run-beam-search ((view VectorSegView) (ov-bm u8-vec) (mbm (? u8-vec)) (all-live bool)
@@ -1433,8 +1388,8 @@
                                      (f64-vec-set (f64-vec-set r0 0 sd) 1 (f64 (fx+ su 0)))
                                      (fxor 1 (fxshl 1 24)) h2b 0 0 0)
                      (beam-step-p21b view ov-bm mbm qv cfg vis0 c0 r0 1 h2b 0 0 0))))))))
-        (with-ok ep-d (vseg-score-node view qv ep)
-          (with-ok start-pr (upper-greedy-loop view qv ep ep-d (vsegheader-max-level hdr))
+        (let-result ((ep-d (vseg-score-node view qv ep)))
+          (let-result ((start-pr (upper-greedy-loop view qv ep ep-d (vsegheader-max-level hdr))))
             (let* ((su (car start-pr))
                    (sd (cdr start-pr))
                    ((vis0 !u8-vec) (vis-set! (u8-vec-make (fxshr (fx+ n 7) 3) 0) su))
@@ -1455,6 +1410,12 @@
           (let* ((no (fxshl nsz 1)) (nd (f64-vec-ref hp no)) (nu (f64-vec-ref hp (fx+ no 1))))
             (topk-drain! view (heap-sift-down view t (f64-vec-set (f64-vec-set hp 0 nd) 1 nu) 0 nsz) nsz acc1))))))
 
+  ;; Avoid calling the heap insertion routine for a score strictly worse than its full heap root.
+  (defmacro push-exact-hit (view heap size k score ordinal)
+    `(if (and (fx>= ,size ,k) (f64> ,score (f64-vec-ref ,heap 0)))
+       ,heap
+       (maxheap-insert ,view ,heap ,size ,k ,score ,ordinal)))
+
   ;; Scan live ordinals in O(N log k) time and O(k) space; the shared heap reads PKs only for ties.
   (def- scan-exact-topk ((view VectorSegView) (ov-bm u8-vec) (mbm (? u8-vec)) (all-live bool) (qv f32-vec)
                          (u i64) (n i64) (k i64) (hp !f64-vec) (sz i64)) -> (res/Result (list (pair i64 f64)) i64)
@@ -1465,7 +1426,7 @@
            (if (f64< d -1.0e300)
              (res/Err (VSEG-ERR-BAD-SEG))
              (scan-exact-topk view ov-bm mbm all-live qv (fx+ u 1) n k
-                              (maxheap-insert view hp sz k d u) (imin k (fx+ sz 1))))))))
+                              (push-exact-hit view hp sz k d u) (imin k (fx+ sz 1))))))))
 
   ;; Bounded O(|ords| log k) exact scan over pre-resolved sparse allowlist ordinals (zero corpus scan, 100% static `!`).
   (def- scan-ords-topk ((view VectorSegView) (qv f32-vec) (ords (list i64)) (k i64) (hp !f64-vec) (sz i64))
@@ -1474,7 +1435,7 @@
       (let* ((u (car ords)) (d (score-node-unboxed view qv u)))
         (if (f64< d -1.0e300)
           (res/Err (VSEG-ERR-BAD-SEG))
-          (scan-ords-topk view qv (cdr ords) k (maxheap-insert view hp sz k d u) (imin k (fx+ sz 1)))))))
+          (scan-ords-topk view qv (cdr ords) k (push-exact-hit view hp sz k d u) (imin k (fx+ sz 1)))))))
 
   ;; Collect unique live ordinals for sparse `allowed` keys in O(|allowed| log N) without allocating an O(N) bitmap.
   (def- collect-allowed-ords ((view VectorSegView) (ov-bm u8-vec) (ks (list i64))
@@ -1532,22 +1493,24 @@
   ;; Run exact bounded top-k scan either over sparse `sords` or full corpus `0..n-1`.
   (def- run-exact-topk ((view VectorSegView) (ov-bm u8-vec) (mbm (? u8-vec)) (sords (? (list i64)))
                         (all-live bool) (qv f32-vec) (n i64) (k i64)) -> (res/Result (list (pair i64 f64)) i64)
-    (if (not (null sords))
-      (let ((hk (imin k (len sords)))) (scan-ords-topk view qv sords hk (f64-vec-make (fxshl hk 1) 0.0) 0))
-      (let ((hk (imin k n))) (scan-exact-topk view ov-bm mbm all-live qv 0 n hk (f64-vec-make (fxshl hk 1) 0.0) 0))))
+    (let* ((hk (imin k (if (null sords) n (len sords))))
+           ((hp !f64-vec) (f64-vec-make (fxshl hk 1) 0.0)))
+      (if (null sords)
+        (scan-exact-topk view ov-bm mbm all-live qv 0 n hk hp 0)
+        (scan-ords-topk view qv sords hk hp 0))))
 
   ;; Execute filtered graph search (`plan` 2 = ACORN, `plan` 3 = adaptive beam) with exact fallback.
   (def- run-filtered-graph ((view VectorSegView) (ov-bm u8-vec) (mbm (? u8-vec)) (sords (? (list i64)))
                             (all-live bool) (qv f32-vec) (n i64) (n-live-eff i64) (matched i64)
                             (k i64) (ef i64) (plan i64) (has-filter bool) (ov-count i64)) -> (res/Result (list (pair i64 f64)) i64)
     (if (fx= plan 2)
-      (with-ok hs2 (run-beam-search view ov-bm mbm all-live qv k ef t)
-        (if (fx>= (len hs2) (imin k matched)) (res/Ok (take-hits (sort-hits-runs (hits-to-runs hs2 nil)) k nil))
+      (let-result ((hs2 (run-beam-search view ov-bm mbm all-live qv k ef t)))
+        (if (fx>= (len hs2) (imin k matched)) (res/Ok (take-hits (su/merge-sort-by hs2 cmp-hit) k nil))
           (run-exact-topk view ov-bm mbm sords all-live qv n k)))
       (let* ((sel-pct (fx/ (fx* matched 100) n-live-eff))
              (ef-sc (if (and (not has-filter) (fx= ov-count 0)) ef (imin n (imax ef (fx/ (fx* ef 130) (imax 31 sel-pct)))))))
-        (with-ok hs3 (run-beam-search view ov-bm mbm all-live qv k ef-sc nil)
-          (if (fx>= (len hs3) (imin k matched)) (res/Ok (take-hits (sort-hits-runs (hits-to-runs hs3 nil)) k nil))
+        (let-result ((hs3 (run-beam-search view ov-bm mbm all-live qv k ef-sc nil)))
+          (if (fx>= (len hs3) (imin k matched)) (res/Ok (take-hits (su/merge-sort-by hs3 cmp-hit) k nil))
             (run-filtered-graph view ov-bm mbm sords all-live qv n n-live-eff matched k ef 2 has-filter ov-count))))))
 
   ;; Search `VectorSegView` for top-k nearest live vectors with bounded exact scan or 3-regime filtered HNSW traversal.
@@ -1563,9 +1526,9 @@
                 (ef (imin (imax k ef-search) n)))
            (cond
              ((and (not exact) all-live)
-              (with-ok hs (run-beam-search view ov-bm nil t qv k ef nil)
+              (let-result ((hs (run-beam-search view ov-bm nil t qv k ef nil)))
                 (if (fx>= (len hs) (imin k n))
-                  (res/Ok (take-hits (sort-hits-runs (hits-to-runs hs nil)) k nil))
+                  (res/Ok (take-hits (su/merge-sort-by hs cmp-hit) k nil))
                   (run-exact-topk view ov-bm nil nil t qv n k))))
              ((null allowed)
               (let ((plan (if exact 1 (select-filter-plan n-live-eff n-live-eff k ef))))
@@ -1597,7 +1560,7 @@
       ((fx>= u n) (res/Ok (reverse acc)))
       ((ord-deleted-unchecked view ov-bm u) (collect-live-loop view ov-bm (fx+ u 1) n acc))
       (t
-       (with-ok fv (read-row-checked-unchecked view u)
+       (let-result ((fv (read-row-checked-unchecked view u)))
          (let ((pk (read-node-pk-unchecked view u))
                (tok (read-token-unchecked view u)))
            (collect-live-loop view ov-bm (fx+ u 1) n (cons (cons pk (cons tok fv)) acc)))))))
