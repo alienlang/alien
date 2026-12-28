@@ -2,6 +2,7 @@
 ;;; Compile & run: build/alien --caps none --strict-types --lib-dir lib -O2 --file tests/stdlib/formats/yaml_test.aln --run main
 
 (import data.yaml :as y)
+(import data.yaml_lex :as lex)
 (import json :as j)
 (import result :as res)
 (import formats_test_helpers :as th)
@@ -619,6 +620,53 @@
               (_ nil)))
            ((res/Err _) nil)))))
 
+;; Calls the shipped lexical scanner directly: no post-copy node budget can make these checks pass.
+;; The operation suffix distinguishes a pre-append escape/fold rejection from a later span rejection.
+(def- decoded-reject? ((prefix str) (tail str) (op str)) -> bool
+  (let ((src (cat "\"" prefix tail "\"")))
+    (bind (err txt _p _ls) (lex/scan-dquote src 0 0 (len src) t nil -1)
+      (and (equal err (cat "yaml: decoded quoted scalar exceeds 64 MiB max-bytes" op)) (equal txt "")))))
+
+;; Checks exact decoded length and trailing bytes through the public parser with its hard ceiling clamped.
+(def- decoded-exact? ((prefix str) (tail str) (ending str) (o y/YamlOpts)) -> bool
+  (match (y/yaml-parse-opts (cat "\"" prefix tail "\"") o)
+    ((res/Ok (y/YStr txt))
+     (and (fx= (len txt) (lex/max-text-bytes))
+          (equal (sub txt (fx- (len txt) (len ending)) (len txt)) ending)))
+    (else nil)))
+
+;; Pins rejection at the simple escape itself, not at a later stop after its decoded byte already exceeded the cap.
+(def- decoded-simple-escape-reject? ((prefix str)) -> bool
+  (let ((src (cat "\"" prefix "abcd\\t\"")))
+    (bind (err txt p _ls) (lex/scan-dquote src 0 0 (len src) t nil -1)
+      (and (equal err "yaml: decoded quoted scalar exceeds 64 MiB max-bytes") (equal txt "") (fx= p (fx+ (len prefix) 5))))))
+
+;; Uses only 32 expanding escapes then one long span, so exact-byte cap tests stay linear and fast.
+(def- decoded-hard-cap? ((o y/YamlOpts)) -> bool
+  (let ((prefix (cat (th/rep "\\L" 32) (th/rep "a" (fx- (lex/max-text-bytes) 100)))))
+    (and (decoded-exact? prefix "abcd" "abcd" o)
+         (decoded-reject? prefix "abcde" "")
+         (decoded-exact? prefix "ab\\u0080" (cat "ab" (th/hex-bytes "c280")) o)
+         (decoded-reject? prefix "abc\\u0080" " (escape)")
+         (decoded-reject? prefix "abc\\N" " (escape)")
+         (decoded-exact? prefix "a\\L" (cat "a" (th/hex-bytes "e280a8")) o)
+         (decoded-reject? prefix "ab\\L" " (escape)")
+         (decoded-reject? prefix "ab\\u0800" " (escape)")
+         (decoded-exact? prefix "\\U00010000" (th/hex-bytes "f0908080") o)
+         (decoded-reject? prefix "a\\U00010000" " (escape)")
+         (decoded-reject? prefix "a\\uD800\\uDC00" " (escape)")
+         (decoded-exact? prefix "abc\\n" "abc\n" o)
+         (decoded-reject? prefix "abcd\\n" "")
+         (decoded-simple-escape-reject? prefix)
+         (decoded-exact? prefix "abc   \t\n  " "abc " o)
+         (decoded-reject? prefix "abcd\n  " " (fold)")
+         (decoded-reject? prefix "abc\n\n\n  " " (fold)")
+         (decoded-reject? prefix "ab\n\n\n\n  " " (fold)")
+         (decoded-exact? prefix "abcd\\\n  " "abcd" o)
+         (decoded-exact? prefix "abc\\\n\n  " "abc\n" o)
+         (decoded-reject? prefix "abcd\\\n\n  " " (escape)")
+         (decoded-reject? prefix "abc\\\n\n\n  " " (escape)"))))
+
 ;; Exercises real 64 MiB parse, emit, and H2 error-truncation ceilings without raising LispError.
 (def main-caps () -> str
   (let* ((o64 (y/yamlopts-with-max-bytes (y/yaml-default-opts) 4611686018427387904))
@@ -632,6 +680,9 @@
          (big-dup-key (th/rep "a" 67108850))
          (big-dup-map (y/YMap (list (cons big-dup-key (y/YInt 1)) (cons big-dup-key (y/YInt 2))))))
     (cond
+      ((not (decoded-hard-cap? o64)) "FAIL: decoded-hard-cap-boundaries")
+      ;; Numeric escapes can expand a valid <64 MiB input beyond the runtime string ceiling.
+      ((not (decoded-reject? (th/rep "\\L" 22369621) "ab" "")) "FAIL: decoded-64m-cap")
       ((not (check-32m-key-cap big-half o64)) "FAIL: parse-32m-key-cap")
       ((not (err-has? (y/yaml-emit (y/YStr big-over)) "max-bytes")) "FAIL: emit-64m-over")
       ((not (err-has? (y/yaml-emit (y/YStr big-quotes)) "max-bytes")) "FAIL: emit-64m-quote-expand")
@@ -1410,10 +1461,166 @@
          ((res/Ok vs) (equal vs (list (y/YStr "x") (y/YStr "y") (y/YStr "z")))) (_ nil))
        (ok-yval? (y/yaml-parse "x\n  ---\n...\n") (y/YStr "x ---"))))
 
+;; Checks malformed quotes and escapes in root, block-value, and flow-value positions.
+(def- hostile-quotes? ((xs (list str))) -> bool
+  (or (null xs)
+      (let ((q (car xs)))
+        (and (err-has? (y/yaml-parse q) "yaml:")
+             (err-has? (y/yaml-parse (cat "k: " q)) "yaml:")
+             (err-has? (y/yaml-parse (cat "[" q "]")) "yaml:")
+             (hostile-quotes? (cdr xs))))))
+
+;; Validates every forbidden ASCII byte even inside a long scanner window and a comment.
+(def- hostile-controls? ((b i64)) -> bool
+  (if (fx> b 127) t
+    (and (if (or (and (fx>= b 32) (fx< b 127)) (fx= b 9) (fx= b 10) (fx= b 13)) t
+             (let ((bad (bytes-byte b)))
+               (and (err-has? (y/yaml-parse (cat "k: abcdefghijklmnop" bad "z\n")) "control")
+                    (err-has? (y/yaml-parse (cat "# abcdefghijklmnop" bad "\n")) "control"))))
+         (hostile-controls? (fx+ b 1)))))
+
+;; Rejects overlong, truncated, surrogate, out-of-range, and orphan-continuation UTF-8 sequences.
+(def- hostile-utf8? ((hexes (list str))) -> bool
+  (or (null hexes)
+      (let ((bad (th/hex-bytes (car hexes))))
+        (and (err-has? (y/yaml-parse (cat "k: \"abcdefghijklmnop" bad "\"\n")) "UTF-8")
+             (err-has? (y/yaml-parse (cat "# " bad)) "UTF-8")
+             (hostile-utf8? (cdr hexes))))))
+
+;; Checks integer overflow and finite-float overflow across both parsers, tags, and collection values/keys.
+(def- hostile-numbers? ((xs (list str)) (needle str)) -> bool
+  (or (null xs)
+      (let ((s (car xs)))
+        (and (err-has? (y/yaml-parse s) needle)
+             (err-has? (y/yaml-parse (cat "k: " s "\n")) needle)
+             (err-has? (y/yaml-parse (cat "[" s "]")) needle)
+             (err-has? (y/yaml-parse (cat "{" s ": x}")) needle)
+             (err-has? (y/yaml-parse (cat "!!" (if (equal needle "61-bit") "int" "float") " '" s "'")) needle)
+             (hostile-numbers? (cdr xs) needle)))))
+
+;; Repeats each alias item around a redefinition, so a cache keyed by its text would replay the old value.
+(def- alias-replay? ((items (list str))) -> bool
+  (or (null items)
+      (let ((run (th/rep (car items) 6)))
+        (and (agree? (cat "- &x 7\n" run "- a: foo\n  b: &x 9\n" run) (y/yaml-default-opts))
+             (alias-replay? (cdr items))))))
+
+;; Keeps flow and block mappings intact when inner anchor reuse completes before their final entry, with duplicates allowed.
+(def- reused-anchor-mappings () -> bool
+  (let* ((o (y/yamlopts-with-reject-duplicate-keys (y/yaml-default-opts) nil))
+         (pqrs (y/YMap (list (cons "p" (y/YInt 1)) (cons "q" (y/YInt 2)) (cons "r" (y/YInt 3)) (cons "s" (y/YInt 4)))))
+         (block "a: &x\n  p: 1\n  q: 2\n  r: &x 3\n  s: 4\nb: *x\n")
+         (wide (strbuf-to-str (mk-wide-yaml-map 0 20 (strbuf-new 512)))))
+    (and (ok-yval? (y/yaml-parse-opts "&a {k0: 41, k1: &a 42}" o)
+                   (y/YMap (list (cons "k0" (y/YInt 41)) (cons "k1" (y/YInt 42)))))
+         (ok-yval? (y/yaml-parse-opts block o) (y/YMap (list (cons "a" pqrs) (cons "b" (y/YInt 3)))))
+         (ok-yval? (y/yaml-parse-opts "&a {k0: 41, k1: &a 42, k2: *a, k0: 43}" o)
+                   (y/YMap (list (cons "k0" (y/YInt 43)) (cons "k1" (y/YInt 42)) (cons "k2" (y/YInt 42)))))
+         (ok-yval? (y/yaml-parse-opts "&a {k0: &a 42, k1: 43, k2: *a}" o)
+                   (y/YMap (list (cons "k0" (y/YInt 42)) (cons "k1" (y/YInt 43)) (cons "k2" (y/YInt 42)))))
+         (ok-yval? (y/yaml-parse-opts "a: &x\n  p: 1\n  q: 2\n  r: &x 3\n  s: *x\n  p: 4\nb: *x\n" o)
+                   (y/YMap (list (cons "a" (y/YMap (list (cons "p" (y/YInt 4)) (cons "q" (y/YInt 2))
+                                                        (cons "r" (y/YInt 3)) (cons "s" (y/YInt 3))))) (cons "b" (y/YInt 3)))))
+         ;; Completing a different nested anchor must not restore an older incomplete flag for x.
+         (ok-yval? (y/yaml-parse-opts "a: &x {p: 1, q: &y {r: &x 3}, s: *x}\nb: *x\n" o)
+                   (y/YMap (list (cons "a" (y/YMap (list (cons "p" (y/YInt 1))
+                                                        (cons "q" (y/YMap (list (cons "r" (y/YInt 3))))) (cons "s" (y/YInt 3)))))
+                                 (cons "b" (y/YInt 3)))))
+         (ok-yval? (y/yaml-parse-opts "[&a [&a [&a 42, *a], *a], *a]" o)
+                   (y/YSeq (list (y/YSeq (list (y/YSeq (list (y/YInt 42) (y/YInt 42))) (y/YInt 42))) (y/YInt 42))))
+         ;; Track the HAMT promotion across reuse too, and preserve the newest scalar binding afterward.
+         (match (y/yaml-parse-opts (cat "&x\n" wide "key_5: &x 42\nlast: *x\n") o)
+           ((res/Ok (y/YMap kvs)) (and (fx= (len kvs) 21)
+                                     (equal (cdr (car kvs)) (y/YInt 0))
+                                     (match (y/yaml-get (y/YMap kvs) "key_5") ((res/Some (y/YInt 42)) t) (_ nil))
+                                     (match (y/yaml-get (y/YMap kvs) "last") ((res/Some (y/YInt 42)) t) (_ nil)))) (_ nil))
+         (err-has? (y/yaml-parse-opts "&a {p: 1, q: 2, r: &a {self: *a}, s: 4}" o) "circular alias")
+         (err-has? (y/yaml-parse-opts "a: &x\n  p: 1\n  q: 2\n  r: &x\n    self: *x\n  s: 4\n" o) "circular alias"))))
+
+;; Pins nested anchor reuse to declaration order, not completion order, while cycles remain forbidden.
+(def- hostile-anchor-boundaries () -> bool
+  (let* ((doc "a: &x {b: &x 1, c: *x}\nd: *x\n")
+         (want (y/YMap (list (cons "a" (y/YMap (list (cons "b" (y/YInt 1)) (cons "c" (y/YInt 1)))))
+                            (cons "d" (y/YInt 1)))))
+         (od (y/yaml-default-opts))
+         (two "a: &x [1, 2]\nb: *x\n"))
+    (and (reused-anchor-mappings)
+         (ok-yval? (y/yaml-parse doc) want)
+         (ok-yval? (y/yaml-parse (cat "%YAML 1.2\n---\n" doc)) want)
+         (ok-yval? (y/yaml-parse "a: &x {k: &x 1}\nb: *x\n")
+                   (y/YMap (list (cons "a" (y/YMap (list (cons "k" (y/YInt 1))))) (cons "b" (y/YInt 1)))))
+         (alias-replay? (list "- a: *x\n  b: foo\n" "- a: foo\n  b: *x\n" "- a: foo\n  b:\n    p: bar\n    q: *x\n"
+                              "- a: foo\n  b:\n    - p: bar\n      q: *x\n    - p: baz\n      q: *x\n"))
+         (ok-yval? (y/yaml-parse "[&x [&x 1, *x], *x]")
+                   (y/YSeq (list (y/YSeq (list (y/YInt 1) (y/YInt 1))) (y/YInt 1))))
+         (ok-yval? (y/yaml-parse "a: &x 1\nb: &x {c: &x [2], d: *x}\ne: *x\n")
+                   (y/YMap (list (cons "a" (y/YInt 1))
+                                 (cons "b" (y/YMap (list (cons "c" (y/YSeq (list (y/YInt 2))))
+                                                        (cons "d" (y/YSeq (list (y/YInt 2)))))))
+                                 (cons "e" (y/YSeq (list (y/YInt 2)))))))
+         (err-has? (y/yaml-parse "a: &x 1\nb: &x [*x]\n") "circular alias")
+         (err-has? (y/yaml-parse "[&x [&y [*x]]]") "circular alias")
+         (err-has? (y/yaml-parse "[*later, &later 1]") "undefined alias")
+         (res/ok-p (y/yaml-parse-opts two (y/yamlopts-with-max-expanded-nodes od 7)))
+         (err-has? (y/yaml-parse-opts two (y/yamlopts-with-max-expanded-nodes od 6)) "max-expanded-nodes")
+         (res/ok-p (y/yaml-parse-opts doc (y/yamlopts-with-max-anchors od 2)))
+         (err-has? (y/yaml-parse-opts doc (y/yamlopts-with-max-anchors od 1)) "anchor limit"))))
+
+;; Exact f64 equality catches a 16-digit Clinger mantissa, including the signed classifier path.
+;; Blanks inside a scalar cannot terminate a numeric prefix; trailing blanks can.
+(def- decimal-and-fold-boundaries () -> bool
+  (and (ok-yval? (y/yaml-parse "a: 1.25\tx") (y/YMap (list (cons "a" (y/YStr "1.25\tx")))))
+       (ok-yval? (y/yaml-parse "9.007199254740995") (y/YFloat (f64 "9.007199254740995")))
+       (ok-yval? (y/yaml-parse "+9.747227633568673") (y/YFloat (f64 "+9.747227633568673")))
+       (ok-yval? (y/yaml-parse "a: 9.007199254740995\nb: +9.747227633568673\n")
+                 (y/YMap (list (cons "a" (y/YFloat (f64 "9.007199254740995")))
+                               (cons "b" (y/YFloat (f64 "+9.747227633568673"))))))
+       (ok-yval? (y/yaml-parse "a: 1.25 x\nb: +2.5\tword\nc: 1.25 \t\n")
+                 (y/YMap (list (cons "a" (y/YStr "1.25 x")) (cons "b" (y/YStr "+2.5\tword"))
+                               (cons "c" (y/YFloat 1.25)))))
+       (ok-yval? (y/yaml-parse "\"abc   \t\n  xyz\"") (y/YStr "abc xyz"))
+       (ok-yval? (y/yaml-parse "'abc   \t\n  xyz'") (y/YStr "abc xyz"))
+       (ok-yval? (y/yaml-parse "\"abc \t\\\n  xyz\"") (y/YStr "abc \txyz"))))
+
+;; Pins large hostile nesting, malformed tokens, Unicode validation, and numeric boundaries without timing assumptions.
+(def- hostile-input-tests () -> bool
+  (let* ((od (y/yaml-default-opts)) (o128 (y/yamlopts-with-max-depth od 128))
+         (deep (cat (th/rep "[" 10000) "1" (th/rep "]" 10000)))
+         (deep-map (cat (th/rep "{a: " 10000) "1" (th/rep "}" 10000)))
+         (n128 (cat (th/rep "[" 128) "1" (th/rep "]" 128))))
+    (and (err-has? (y/yaml-parse deep) "nesting depth")
+         (err-has? (y/yaml-parse-opts deep o128) "nesting depth")
+         (err-has? (y/yaml-parse deep-map) "nesting depth")
+         (err-has? (y/yaml-parse (th/rep "{" 10000)) "nesting depth")
+         (err-has? (y/yaml-parse (cat (th/rep "- " 10000) "1\n")) "nesting depth")
+         (err-has? (y/yaml-parse (mk-deep-yaml-map 300 0 (strbuf-new 1024))) "nesting depth")
+         (res/ok-p (y/yaml-parse-opts n128 o128))
+         (err-has? (y/yaml-parse-opts n128 (y/yamlopts-with-max-depth od 127)) "nesting depth")
+         (hostile-quotes? (list "\"open" "'open" "\"tail\\" "\"\\q\"" "\"\\x0\"" "\"\\xGG\""
+                               "\"\\u000\"" "\"\\uD800\"" "\"\\uDC00\"" "\"\\U00110000\"" "\"\\U0000D800\""))
+         (hostile-controls? 0)
+         (hostile-utf8? (list "80" "bf" "c0af" "c1bf" "c2" "e0" "e080af" "eda080" "efbf"
+                             "f0" "f0808080" "f4908080" "f5808080" "ff"))
+         (hostile-numbers? (list "1152921504606846976" "-1152921504606846977" "+1152921504606846976"
+                                "9223372036854775807" "-9223372036854775808" "0x1000000000000000"
+                                "0o100000000000000000000" (th/rep "9" 20000)) "61-bit")
+         (hostile-numbers? (list "1e400" "-1e400" "+1e400" "1.0e400" ".1e401"
+                                "1e999999999999999999999999999999999999999") "overflows")
+         (ok-yval? (y/yaml-parse "[0.0, -0.0, 1., .5, 0.123456789012345, 1e-400, -1e-400]")
+                   (y/YSeq (list (y/YFloat 0.0) (y/YFloat -0.0) (y/YFloat 1.0) (y/YFloat 0.5)
+                                 (y/YFloat (f64 "0.123456789012345")) (y/YFloat 0.0) (y/YFloat -0.0))))
+         (ok-yval? (y/yaml-parse "[.inf, -.Inf, .NaN, NaN, Inf]")
+                   (y/YSeq (list (y/YFloat (f64 "inf")) (y/YFloat (f64 "-inf")) (y/YFloat (f64 "nan"))
+                                 (y/YStr "NaN") (y/YStr "Inf"))))
+         (err-has? (y/yaml-parse (cat (strbuf-to-str (mk-wide-yaml-map 0 100 (strbuf-new 1024))) "last: 1e400\n")) "overflows")
+         (hostile-anchor-boundaries))))
+
 ;; Runs every conformance group and returns ALL_TESTS_PASSED or the first failing section name.
 (def main () -> str
   (let ((dag40 (mk-yaml-dag 40 (y/YInt 1))))
     (cond
+      ((not (decimal-and-fold-boundaries)) "FAIL: decimal-and-fold-boundaries")
+      ((not (hostile-input-tests)) "FAIL: hostile-input")
       ((not (core-schema-tests)) "FAIL: core-schema")
       ((not (block-collection-tests)) "FAIL: block-collections")
       ((not (flow-and-json-compat-tests)) "FAIL: flow-and-json-compat")

@@ -4,7 +4,7 @@
   (export block-stop check-line-end comment-start-at? consume-nl digit-byte? doc-marker-at? dq-stop dquote-ascii-escape
           end-or-ws-or-flow? end-or-ws? err-snippet fast-plain-start? fast-plain-str-byte? flow-ind-byte? has-bom?
           hex-pair hex-val hspace-byte? line-has-block-map-colon?
-          make-pctx pctx-src pctx-len pctx-opts pctx-no-cr pctx-tag-handles pctx-with-tag-handles PCtx
+          max-text-bytes make-pctx pctx-src pctx-len pctx-opts pctx-no-cr pctx-tag-handles pctx-with-tag-handles PCtx
           make-panc panc-count panc-anchors panc-active PAnc
           make-ystate ystate-pos ystate-ls ystate-rn ystate-en ystate-eb ystate-anc YState
           nl-byte? oct-byte? parse-directives-loop parse-props-loop plain-body? plain-forbidden-first? plain-stop push-json-str!
@@ -17,6 +17,9 @@
   ;; ---------------------------------------------------------------------------
   ;; Low-level character, UTF-8, and YAML 1.2 printable validation helpers
   ;; ---------------------------------------------------------------------------
+
+  ;; The runtime string ceiling also bounds decoded scalar and expanded tag text.
+  (defmacro max-text-bytes () 67108864)
 
   ;; Returns t when byte b is an ASCII line-break character (LF or CR).
   (def- nl-byte? ((b i64)) -> bool
@@ -208,11 +211,11 @@
     (no-cr bool)
     (tag-handles (map str str)))
 
-  ;; Anchor store and active-cycle set (updated only when &anchor definitions occur).
+  ;; Anchor store, and the number of open nodes per name: negative once the latest declaration of that name is complete.
   (struct (PAnc a)
     (count i64)
     (anchors (map str a))
-    (active (map str bool)))
+    (active (map str i64)))
 
   ;; Compact cursor and node/byte budgets threaded across node boundaries only.
   (struct (YState a)
@@ -417,7 +420,7 @@
     (cond
       ((has handles h)
        (let ((pfx (get handles h)))
-         (if (fx> (fx+ (fx+ (len pfx) (fx- (len tg) suffix-start)) 3) 67108864)
+         (if (fx> (fx+ (fx+ (len pfx) (fx- (len tg) suffix-start)) 3) (max-text-bytes))
            (values "yaml: expanded tag exceeds 64 MiB" "")
            (values "" (cat "!<" pfx (sub tg suffix-start (len tg)) ">")))))
       (named? (values (cat "yaml: undefined tag handle: " (err-snippet h)) ""))
@@ -630,21 +633,41 @@
   ;; Appends the clean span s[p..j) before a stop.
   (defmacro push-span! (sb s p j) `(if (fx> ,j ,p) (strbuf-push-slice! ,sb ,s ,p ,j) ,sb))
 
+  ;; Tests whether appending extra bytes to sb would pass the text ceiling. Only \L and \P decode to more bytes than they
+  ;; take, 3 from 2, so a source of at most two thirds of the ceiling needs no count.
+  (defmacro quoted-over? (n sb extra)
+    `(and (fx> ,n (fx/ (fx* (max-text-bytes) 2) 3)) (fx> (fx+ (strbuf-len ,sb) ,extra) (max-text-bytes))))
+
+  ;; Counts the bytes that s[p..j) and a simple escape at stop j append, without blanks before a break. Single-quoted text
+  ;; always decodes to fewer bytes than its source, so a doubled apostrophe needs no count.
+  (def- span-bytes ((s str) (p i64) (j i64) (n i64)) -> i64
+    (let ((b (if (fx< j n) (byte s j) 0)))
+      (cond ((nl-byte? b) (fx- (trim-hspace-bwd s p j) p))
+            ((and (fx= b 92) (fx< (fx+ j 1) n) (fx>= (dquote-ascii-escape (byte s (fx+ j 1))) 0)) (fx- (fx+ j 1) p))
+            (t (fx- j p)))))
+
+  ;; Counts the bytes that push-dquote-esc! appends for payload cp.
+  (def- esc-bytes ((cp i64)) -> i64
+    (cond ((fx< cp 0) (fx- -1 cp)) ((fx< cp 128) 1) ((fx< cp 2048) 2) ((fx< cp 65536) 3) (t 4)))
+
   ;; Scans the rest of a quoted scalar with quote byte q into sb, decoding escapes, doubled apostrophes, and line folds.
   ;; s[p..] is not yet appended. The next stop is at or after i = p, or is known to be j when i = -1 - j.
   (def- scan-quoted-sb ((sb !strbuf) (s str) (p i64) (i i64) (ls i64) (n i64) (min-indent i64) (q i64)) -> (values str str i64 i64)
     (let* ((j (if (fx< i 0) (fx- -1 i) (quote-stop s i n q))) (b (if (fx< j n) (byte s j) 0)) (j1 (fx+ j 1)))
       (cond
-        ;; Look past tabs for up to 256 bytes, then return to the faster scan for long text.
+        ;; Look past tabs for up to 256 bytes, then return to the faster scan for long text. Check the size only at the next
+        ;; stop, because a line break there drops these tabs.
         ((fx= b 9) (scan-quoted-sb sb s p (skip-tabbed s j1 (if (fx< (fx+ j 256) n) (fx+ j 256) n)) ls n min-indent q))
+        ((quoted-over? n sb (span-bytes s p j n))
+         (values "yaml: decoded quoted scalar exceeds 64 MiB max-bytes" "" j ls))
         ((fx= b 92)
          (let (((sb1 !strbuf) (push-span! sb s p j)) (ascii (if (fx< j1 n) (dquote-ascii-escape (byte s j1)) -1)))
            (if (fx>= ascii 0)
              (scan-quoted-sb (strbuf-push-byte! sb1 ascii) s (fx+ j 2) (fx+ j 2) ls n min-indent q)
              (bind (err cp np nls) (decode-dquote-esc s j1 ls n min-indent)
-               (if (fx> (len err) 0)
-                 (values err "" np nls)
-                 (scan-quoted-sb (push-dquote-esc! sb1 cp) s np np nls n min-indent q))))))
+               (cond ((fx> (len err) 0) (values err "" np nls))
+                     ((quoted-over? n sb1 (esc-bytes cp)) (values "yaml: decoded quoted scalar exceeds 64 MiB max-bytes (escape)" "" np nls))
+                     (t (scan-quoted-sb (push-dquote-esc! sb1 cp) s np np nls n min-indent q)))))))
         ((and (fx= b 39) (fx< j1 n) (fx= (byte s j1) 39))
          (scan-quoted-sb (strbuf-push-slice! sb s p j1) s (fx+ j 2) (fx+ j 2) ls n min-indent q))
         ((fx= b q) (values "" (strbuf-to-str (push-span! sb s p j)) j1 ls))
@@ -655,9 +678,10 @@
          (let* ((tr (trim-hspace-bwd s p j))
                 ((sb1 !strbuf) (push-span! sb s p tr)))
            (bind (err breaks np nls) (scan-quoted-breaks s j n 0 min-indent)
-             (if (fx> (len err) 0)
-               (values err "" np nls)
-               (scan-quoted-sb (push-fold! sb1 breaks) s np np nls n min-indent q))))))))
+             (cond ((fx> (len err) 0) (values err "" np nls))
+                   ((quoted-over? n sb1 (if (fx= breaks 1) 1 (fx- breaks 1)))
+                    (values "yaml: decoded quoted scalar exceeds 64 MiB max-bytes (fold)" "" np nls))
+                   (t (scan-quoted-sb (push-fold! sb1 breaks) s np np nls n min-indent q)))))))))
 
   ;; Appends the folded form of a run of line breaks: one break becomes a space, and k breaks become k-1 newlines.
   (def- push-fold! ((sb !strbuf) (breaks i64)) -> !strbuf
