@@ -336,7 +336,9 @@ static int open_fd_or_path(int in_fd, const char *path, int is_path, const ampk_
 }
 int ampk_open_reader(const ampk_reader *r, const ampk_open_opts *o, ampk_model **u, ampk_err *e) { return open_core(r, -1, o, u, e); }
 int ampk_open_fd(int fd, const ampk_open_opts *o, ampk_model **u, ampk_err *e) { return open_fd_or_path(fd, NULL, 0, o, u, e); }
-int ampk_open_path(const char *p, const ampk_open_opts *o, ampk_model **u, ampk_err *e) { return open_fd_or_path(-1, p, 1, o, u, e); } void ampk_close(ampk_model *m) { if (m) close_model_internal(m); }
+int ampk_open_path(const char *p, const ampk_open_opts *o, ampk_model **u, ampk_err *e) { return open_fd_or_path(-1, p, 1, o, u, e); }
+int ampk_open_path_raw(const char *p, const ampk_open_opts *o, ampk_model **u, ampk_err *e) { return open_fd_or_path(-1, p, 1, o, u, e); }
+void ampk_close(ampk_model *m) { if (m) close_model_internal(m); }
 #elif !defined(__wasm__)
 void ampk_test_set_avail_hook(ampk_avail_hook_fn f, void *c) { (void)f; (void)c; } void ampk_test_set_cgroup_hook(ampk_avail_hook_fn f, void *c) { (void)f; (void)c; }
 uint32_t ampk_test_model_stack_bytes(const ampk_model *m) { (void)m; return 0u; } void ampk_test_ledger_totals(uint64_t *a, uint64_t *b) { if (a) *a = 0u; if (b) *b = 0u; }

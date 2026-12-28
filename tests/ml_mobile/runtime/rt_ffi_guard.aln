@@ -1,0 +1,386 @@
+;;; tests/ml_mobile/runtime/rt_ffi_guard.aln -- Handle release and actor checks for lib/ml_mobile/rt_native.aln.
+;;; PKG: an Alien argument error leaves the handle usable and closeable, and a spawned
+;;; actor prefills with the same logits as the main thread. --kill PKG (--acr only): killing an actor in the middle of
+;;; a call releases its handle and native allocations. --vision PKG: a spawned actor embeds a hex image like the main thread.
+;;; test_runtime.aln runs the first mode on both runtimes and the second under --acr; test_vision.aln runs the third.
+
+(import acr_supervisor :as sup)
+(import ml_mobile.rt :as rt)
+(import ml_mobile.rt_native :as native)
+
+(extern-c c-calloc "calloc" ((count u64) (size u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
+(extern-c c-blocks "mlm_ip_ffi_blocks" () -> i64)
+(extern-c c-wrapped "ampk_wb_has_interpose" () -> i64)
+(extern-c c-sem-init "sem_init" ((sem c-ptr) (shared i32) (value u32)) -> i32)
+(extern-c c-sem-wait "sem_wait" ((sem c-ptr)) -> i32)
+(extern-c c-sem-post "sem_post" ((sem c-ptr)) -> i32)
+(extern-c c-sem-destroy "sem_destroy" ((sem c-ptr)) -> i32)
+(extern-c c-ledger "ampk_test_ledger_totals" ((reserved c-ptr) (cgroup c-ptr)) -> void)
+
+;; Open pkg with two threads and a small prompt in place.
+(def- open-ready ((pkg str)) -> i64 !ffi
+  (let ((h (rt/rt-open pkg 0 0 2 268435456 t)))
+    (if (and (fx> h 0) (fx= (rt/rt-prefill h (list 3 20 37)) 0)) h -1)))
+
+;; True when the handle still resets, prefills, appends and reads logits, and then closes. A held slot fails all of them.
+(def- usable-then-closed-p ((h i64)) -> bool !ffi
+  (let* ((r (rt/rt-reset h 0)) (p (rt/rt-prefill h (list 3 20))) (a (rt/rt-append h 5)) (l (rt/rt-logit-bits h 0))
+         (c (rt/rt-close h)))
+    (and (fx= r 0) (fx= p 0) (fx= a 0) (fx>= l 0) (fx= c 0) (fx= (rt/rt-close h) -1))))
+
+;; Requests that are invalid only at a C conversion, by index into `send-hostile`. The last three trap in the FFI converters.
+;; Verify that each error preserves access to the model.
+(def- hostile-names () -> (list str)
+  (list "append above int32" "append below int32" "reset" "sample top-k" "decode seed-lo"
+        "decode seed-hi" "sample-bits temp" "sample-bits top-k" "sample-bits top-p" "decode-bits min-p"
+        "decode-bits penalty" "decode-bits seed-lo" "decode-bits seed-hi" "token-len" "token-byte"
+        "logit index" "tokenize flags" "tokenize address" "prefill address"))
+
+;; Index of the first request in `hostile-names` that raises.
+(def- first-raising () -> i64 16)
+
+;; Issue hostile request i on h.
+(def- send-hostile ((h i64) (i i64)) -> i64 !ffi
+  (let ((one 1065353216) (big 4294967296) (low -2147483649))
+    (case i
+      (0 (native/append-token h 2147483648))
+      (1 (native/append-token h low))
+      (2 (native/reset h big))
+      (3 (native/sample h 0.0 big 1.0 0.0 1.0 0 0))
+      (4 (native/decode h 0.0 0 1.0 0.0 1.0 low 0))
+      (5 (native/decode h 0.0 0 1.0 0.0 1.0 0 big))
+      (6 (native/sample-bits h big 1 one 0 one 0 0))
+      (7 (native/sample-bits h 0 big one 0 one 0 0))
+      (8 (native/sample-bits h 0 1 low 0 one 0 0))
+      (9 (native/decode-bits h 0 1 one big one 0 0))
+      (10 (native/decode-bits h 0 1 one 0 big 0 0))
+      (11 (native/decode-bits h 0 1 one 0 one big 0))
+      (12 (native/decode-bits h 0 1 one 0 one 0 low))
+      (13 (native/token-len h big))
+      (14 (native/token-byte h low 0))
+      (15 (native/logit-bits h big))
+      (16 (native/tokenize-text h "hi" -1))
+      (17 (native/tokenize-utf8 h -8 2 0))
+      (18 (native/prefill-hex h -8 2))
+      (else -2))))
+
+;; Send each request to a fresh handle and count those with the wrong outcome or a handle left held.
+(def- check-hostile ((pkg str) (names (list str)) (i i64) (bad i64)) -> i64 (!io !ffi !try)
+  (if (null names)
+    bad
+    (let* ((h (open-ready pkg)) (r (xa-try (lambda () (send-hostile h i)))) (raised (equal (at r 0) 'err))
+           (outcome-ok (if (fx>= i (first-raising)) raised
+                         (and (not raised) (equal (at r 1) -1) (fx= (native/last-err) 1))))
+           (free-ok (usable-then-closed-p h)))
+      (if (and (fx> h 0) outcome-ok free-ok)
+        (check-hostile pkg (cdr names) (fx+ i 1) bad)
+        (progn
+          (print-err (cat "[FAIL] ffi guard " (car names) ": outcome=" (str r) (if free-ok "" ", handle still held")))
+          (check-hostile pkg (cdr names) (fx+ i 1) (fx+ bad 1)))))))
+
+;; Deterministic prompt of n byte tokens.
+(def- prompt ((i i64) (n i64) (acc (list i64))) -> (list i64)
+  (if (fx>= i n) (reverse acc) (prompt (fx+ i 1) n (cons (fxand (fx+ (fx* i 17) 3) 255) acc))))
+
+;; Comma-separated logit words i .. v - 1.
+(def- logit-words ((h i64) (i i64) (v i64) (acc (list str))) -> str !ffi
+  (if (fx>= i v) (string-join (reverse acc) ",") (logit-words h (fx+ i 1) v (cons (str (rt/rt-logit-bits h i)) acc))))
+
+;; Reject one bad prompt, then prefill 68 tokens (more than one chunk): "ok" and all logits, or the failing status.
+(def- prefill-signature ((pkg str)) -> str !ffi
+  (let* ((h (rt/rt-open pkg 0 0 2 268435456 t)) (bad (rt/rt-prefill h (list 3 999999)))
+         (rc (rt/rt-prefill h (prompt 0 68 nil))) (e (rt/rt-last-error)) (v (rt/rt-vocab h))
+         (words (logit-words h 0 v nil)) (c (rt/rt-close h)))
+    (if (and (fx= bad -1) (fx= rc 0) (fx> v 0) (fx= c 0))
+      (cat "ok " words)
+      (cat "bad=" (str bad) " prefill=" (str rc) " (" (cdr e) ") vocab=" (str v) " close=" (str c)))))
+
+;; Embed a 2 x 2 hex image: "ok" and the embedding words, or the failing status.
+(def- embed-signature ((pkg str)) -> str !ffi
+  (let* ((h (rt/rt-open pkg 0 0 2 536870912 t)) (hex "001122000055aa00cc00ee00") (n (len hex))
+         (buf (c-calloc 1 (fx+ n 1))) (_w (ffi-write-bytes buf n hex))
+         (dim (native/image-embed-hex h buf 2 2)) (_f (c-free buf))
+         (words (embed-words h 0 dim nil)) (c (rt/rt-close h)))
+    (if (and (fx> dim 0) (fx= c 0)) (cat "ok " words) (cat "embed=" (str dim) " close=" (str c)))))
+
+;; Comma-separated embedding words i .. n - 1.
+(def- embed-words ((h i64) (i i64) (n i64) (acc (list str))) -> str !ffi
+  (if (fx>= i n) (string-join (reverse acc) ",") (embed-words h (fx+ i 1) n (cons (str (native/embed-bits h i)) acc))))
+
+;; Actor body: send the signature of pkg to parent.
+(def- signature-actor ((parent (pid str)) (pkg str) (vision bool)) -> i64 (!ffi !actors)
+  (progn (send parent (if vision (embed-signature pkg) (prefill-signature pkg))) 0))
+
+;; First 80 bytes of a signature, for a failure message.
+(def- brief ((s str)) -> str (if (fx> (len s) 80) (sub s 0 80) s))
+
+;; Require the spawned actor and the main thread to compute the same successful signature.
+(def- check-actor ((pkg str) (vision bool)) -> i64 (!io !ffi !actors)
+  (let* ((want (if vision (embed-signature pkg) (prefill-signature pkg)))
+         (_p (spawn signature-actor (list (self) pkg vision)))
+         (got (recv-timeout 60000))
+         (label (if vision "image-embed-hex" "rt-prefill")))
+    (if (and (equal (sub want 0 3) "ok ") (equal got (cons 'ok want)))
+      0
+      (progn (print-err (cat "[FAIL] ffi guard " label " from a spawned actor: main=" (brief want)
+                             " actor=" (brief (str got))))
+             1))))
+
+;; Exercise the public entry point or the native hex adapter on its actual model kind.
+(def- call-kernel ((h i64) (op i64) (n i64) (hex int) (pcm str)) -> i64 !ffi
+  (case op
+    (0 (if (fx= (fxmod n 60) 0)
+         (progn (rt/rt-reset h 0) (rt/rt-prefill h (list 3 20 37)))
+         0)
+       (rt/rt-decode-bits h 0 1 1065353216 0 1065353216 1 0))
+    (1 (rt/rt-logit-bits h 0) 0)
+    (2 (if (car (rt/rt-tokenize h "hello there" nil)) 0 -1))
+    (3 (rt/rt-reset h 0) (rt/rt-prefill h (list 3 20 37 54)))
+    (4 (car (rt/rt-image-embed h "abcdefghijkl" 2 2)))
+    (5 (native/image-embed-hex h hex 2 2))
+    (6 (native/audio-encode-hex h pcm 512))
+    (else (native/vad-step-hex h pcm))))
+
+;; Repeat a borrowed-handle operation until cancellation.
+(def- spin ((h i64) (op i64) (n i64) (hex int) (pcm str)) -> i64 !ffi
+  (call-kernel h op n hex pcm)
+  (spin h op (fx+ n 1) hex pcm))
+
+;; Remain alive until killed. For open, transfer the returned handle to the parent at once.
+(def- spin-actor ((parent (pid i64)) (pkg str) (h i64) (op i64) (hex int) (pcm str)) -> i64 (!ffi !actors)
+  (send parent 1)
+  (if (fx= op 8)
+    (progn (send parent (rt/rt-open pkg 0 0 2 536870912 t)) (recv) 0)
+    (spin h op 0 hex pcm)))
+
+;; Consume the optional open result before accepting the monitor notification.
+(def- await-down ((p (pid i64)) (open-result i64) (allow-open bool)) -> (pair sym i64) !actors
+  (let ((r (recv-timeout 60000)))
+    (match r
+      ((cons 'ok (list 'down actor reason)) :when (equal actor p) (cons reason open-result))
+      ((cons 'ok v) :when (and allow-open (numberp v)) (await-down p v nil))
+      (_ (cons 'unexpected open-result)))))
+
+;; Test one kill after 0 to 4 ms. Return 1 when the actor transferred a real model, or -1 on failure.
+(def- kill-once ((pkg str) (h i64) (op i64) (hex int) (pcm str) (delay i64)) -> i64 (!ffi !actors)
+  (let* ((p (spawn spin-actor (list (self) pkg h op hex pcm))) (_m (monitor p))
+         (ready (recv-timeout 60000))
+         (_run (if (fx> delay 0) (recv-timeout delay) nil))
+         (_kill (sup/exit-actor p 'kill))
+         (down (await-down p (if (numberp (cdr _run)) (cdr _run) 0) (fx= op 8)))
+         (opened (cdr down))
+         (rc (if (fx> opened 0) (rt/rt-close opened) opened)))
+    (if (and (equal ready (cons 'ok 1)) (equal (car down) 'error) (fx= rc 0))
+      (if (fx> opened 0) 1 0)
+      -1)))
+
+;; Count successful open handoffs, or fail on any missed cancellation or uncloseable handle.
+(def- kill-series ((pkg str) (h i64) (op i64) (hex int) (pcm str) (n i64) (opens i64)) -> i64 (!ffi !actors)
+  (if (fx= n 0) opens
+    (let ((result (kill-once pkg h op hex pcm (fxmod n 5))))
+      (if (fx< result 0) -1 (kill-series pkg h op hex pcm (fx- n 1) (fx+ opens result))))))
+
+;; Spend one scheduler reduction per step. The foreign call keeps the optimizer from removing the loop.
+(def- burn ((n i64)) -> i64 !ffi
+  (if (fx<= n 0) 0 (progn (c-wrapped) (burn (fx- n 1)))))
+
+;; Spend steps reductions, then hold the worker thread in sem_wait until the kill is pending. A pending kill takes
+;; effect at the poll that ends the time slice, so steps alone selects the poll of rt-open that observes it.
+(def- open-kill-actor ((parent (pid i64)) (pkg str) (gate int) (steps i64)) -> i64 (!ffi !actors)
+  (burn steps)
+  (send parent 1)
+  (send parent (if (fx= (c-sem-wait gate) 0) (rt/rt-open pkg 0 0 2 536870912 t) -1))
+  (recv)
+  0)
+
+;; Kill one open at the poll selected by steps. Return 1 when the actor transferred a model, or -1 on failure.
+(def- open-kill-once ((pkg str) (gate int) (steps i64)) -> i64 (!ffi !actors)
+  (let* ((p (spawn open-kill-actor (list (self) pkg gate steps))) (_m (monitor p))
+         (ready (recv-timeout 60000))
+         (_kill (sup/exit-actor p 'kill))
+         (posted (c-sem-post gate))
+         (down (await-down p 0 t)) (opened (cdr down))
+         (rc (if (fx> opened 0) (rt/rt-close opened) opened)))
+    (if (and (equal ready (cons 'ok 1)) (fx= posted 0) (equal (car down) 'error) (fx= rc 0))
+      (if (fx> opened 0) 1 0)
+      -1)))
+
+;; Count the opens that returned before the kill, or fail on the first bad outcome.
+(def- open-kill-series ((pkg str) (gate int) (steps i64) (opens i64)) -> i64 (!ffi !actors)
+  (if (fx= steps 0) opens
+    (let ((result (open-kill-once pkg gate (fx- steps 1))))
+      (if (fx< result 0) -1 (open-kill-series pkg gate (fx- steps 1) (fx+ opens result))))))
+
+;; One default ACR time slice (ALIEN_ACR_BUDGET), so the sweep meets every poll of rt-open wherever the slice began.
+(def- open-kill-steps () -> i64 2000)
+
+;; Sweep the kill across a whole time slice. Return the kills that landed inside rt-open, or -1 when an actor
+;; failed, no kill landed inside, or none of the opens returned.
+(def- open-kill-sweep ((pkg str)) -> i64 (!io !ffi !actors)
+  (let* ((gate (c-calloc 1 64)) (ready (if (= gate 0) -1 (c-sem-init gate 0 0)))
+         (opens (if (fx= ready 0) (open-kill-series pkg gate (open-kill-steps) 0) -1))
+         (_d (if (fx= ready 0) (c-sem-destroy gate) 0)) (_f (c-free gate))
+         (inside (fx- (open-kill-steps) opens)))
+    (if (and (fx> opens 0) (fx> inside 0)) inside
+      (progn (print-err (cat "[FAIL] ffi guard open sweep: " (str opens) " of " (str (open-kill-steps)) " opens returned"))
+             -1))))
+
+;; Every live opened model owns a positive reservation, even when the actor loses its handle.
+(def- reserved-bytes () -> i64 !ffi
+  (let ((out (c-calloc 1 8)))
+    (if (= out 0) -1
+      (progn
+        (c-ledger out 0)
+        (let ((bytes (ffi-read-i64-fx out 0)))
+          (c-free out)
+          bytes)))))
+
+;; Vary real stack headroom by keeping one non-tail frame per unit of depth.
+(def- stack-probe ((parent (pid i64)) (pkg str) (h i64) (op i64) (hex int) (pcm str) (depth i64)) -> i64 (!ffi !actors)
+  (cond
+    ((fx> depth 0)
+     (fx+ depth (stack-probe parent pkg h op hex pcm (fx- depth 1))))
+    ((fx= op 8) (progn (send parent (rt/rt-open pkg 0 0 2 536870912 t)) 0))
+    (t (call-kernel h op 0 hex pcm))))
+
+;; Wait for the monitor before running a stack probe, including probes that finish immediately.
+(def- stack-actor ((parent (pid i64)) (pkg str) (h i64) (op i64) (hex int) (pcm str) (depth i64))
+  -> i64 (!ffi !actors)
+  (recv)
+  (stack-probe parent pkg h op hex pcm depth))
+
+;; Return 0 for normal, 1 for stack overflow, and -1 on any harness or resource failure.
+(def- stack-once ((pkg str) (h i64) (op i64) (hex int) (pcm str) (depth i64)) -> i64 (!ffi !actors)
+  (let* ((blocks (c-blocks)) (reserved (reserved-bytes))
+         (p (spawn stack-actor (list (self) pkg h op hex pcm depth)))
+         (_m (monitor p)) (_start (send p 1))
+         (down (await-down p 0 (fx= op 8))) (opened (cdr down))
+         (rc (if (fx> opened 0) (rt/rt-close opened) opened)))
+    (if (and (fx= rc 0) (fx= blocks (c-blocks)) (fx>= reserved 0) (fx= reserved (reserved-bytes)))
+      (case (car down) (normal 0) (error 1) (else -1))
+      -1)))
+
+;; Locate the first overflowing depth for this operation on the current runtime.
+(def- stack-limit ((pkg str) (h i64) (op i64) (hex int) (pcm str) (lo i64) (hi i64)) -> i64 (!ffi !actors)
+  (if (fx<= (fx- hi lo) 1) hi
+    (let* ((mid (fx/ (fx+ lo hi) 2)) (result (stack-once pkg h op hex pcm mid)))
+      (case result
+        (0 (stack-limit pkg h op hex pcm mid hi))
+        (1 (stack-limit pkg h op hex pcm lo mid))
+        (else -1)))))
+
+;; Probe each depth on both sides of the stack limit and count resource or monitor failures.
+(def- stack-series ((pkg str) (h i64) (op i64) (hex int) (pcm str) (lo i64) (hi i64) (bad i64))
+  -> i64 (!ffi !actors)
+  (if (fx> lo hi) bad
+    (stack-series pkg h op hex pcm (fx+ lo 1) hi
+                  (fx+ bad (if (fx< (stack-once pkg h op hex pcm lo) 0) 1 0)))))
+
+;; Verify that a borrowed handle still accepts a call and can be closed after all actor exits.
+(def- check-kill-op ((pkg str) (op i64) (hex int) (pcm str)) -> (pair i64 i64) (!io !ffi !actors)
+  (let* ((h (if (fx= op 8) 0 (rt/rt-open pkg 0 0 2 536870912 t)))
+         (initial (if (fx= op 8) 0 (call-kernel h op 0 hex pcm)))
+         (opens (kill-series pkg h op hex pcm 18 0))
+         (limit (stack-limit pkg h op hex pcm 0 200000))
+         (bad-stack (if (or (fx< limit 9) (fx>= limit 200000)) 1
+                      (stack-series pkg h op hex pcm (fx- limit 8) (fx+ limit 8) 0)))
+         (after (if (fx= op 8) 0 (call-kernel h op 0 hex pcm)))
+         (closed (if (fx= op 8) 0 (rt/rt-close h)))
+         (held (if (fx= closed -1) 1 0)))
+    (if (or (fx< h 0) (fx< initial 0) (fx< after 0) (not (fx= closed 0))
+            (fx< opens 0) (and (fx= op 8) (fx= opens 0)) (not (fx= bad-stack 0)))
+      (progn
+        (print-err (cat "[FAIL] ffi guard op=" (str op) " initial=" (str initial)
+                        " open handoffs=" (str opens) " stack=" (str bad-stack) " limit=" (str limit)
+                        " after=" (str after) " close=" (str closed)))
+        (cons 1 held))
+      (cons 0 0))))
+
+;; Map each operation to the real model kind and collect failures.
+(def- check-kill-ops ((pkgs (list str)) (op i64) (hex int) (pcm str) (bad i64) (held i64))
+  -> (pair i64 i64) (!io !ffi !actors)
+  (if (null pkgs) (cons bad held)
+    (let ((r (check-kill-op (car pkgs) op hex pcm)))
+      (check-kill-ops (cdr pkgs) (fx+ op 1) hex pcm (fx+ bad (car r)) (fx+ held (cdr r))))))
+
+;; Generate an exact window of zero samples by doubling the hex string nine times.
+(def- double-text ((text str) (n i64)) -> str
+  (if (fx= n 0) text (double-text (cat text text) (fx- n 1))))
+
+;; Audit live blocks and models after 162 timed kills, the 2,000-step open kill sweep and 153 near-limit stack
+;; probes, plus depth calibration.
+(def- run-kill ((pkg str) (vision str) (audio str) (vad str)) -> i64 (!io !ffi !actors)
+  (let* ((input "001122000055aa00cc00ee00") (hex (if (fx= (c-wrapped) 0) 0 (c-calloc 1 (fx+ 1 (len input)))))
+         (pcm (double-text "00000000" 9)))
+    (if (= hex 0) 1
+      (progn
+        (ffi-write-bytes hex (len input) input)
+        (let ((r (check-kill-ops (list pkg pkg pkg pkg vision vision audio vad pkg) 0 hex pcm 0 0)) (inside (open-kill-sweep pkg)))
+          (c-free hex)
+          (let* ((blocks (c-blocks)) (reserved (reserved-bytes))
+                 (ok (and (fx= (car r) 0) (fx> inside 0) (fx= blocks 0) (fx= reserved 0))))
+            (print (cat (if ok "[PASS]" "[FAIL]") " ffi guard kill: 162 kills, " (str (open-kill-steps)) " open-slice kills ("
+                        (str inside) " inside rt-open), 153 stack probes, "
+                        (str blocks) " leaked blocks, " (str (cdr r)) " held handles, "
+                        (if (fx= reserved 0) "0 leaked models (admission ledger empty)"
+                          (cat "nonempty model ledger: " (str reserved) " bytes"))))
+            (if ok 0 1)))))))
+
+;; Default mode: hostile requests, then the actor prefill.
+(def- run-text ((pkg str)) -> i64 (!io !ffi !try !actors)
+  (let* ((names (hostile-names)) (bad (check-hostile pkg names 0 0)) (actor (check-actor pkg nil)))
+    (if (fx= (fx+ bad actor) 0)
+      (progn (print (cat "[PASS] ffi guard: " (str (len names))
+                         " hostile requests left the handle usable, spawned-actor rt-prefill matches the main thread"))
+             0)
+      1)))
+
+;; A negative ceiling traps at the unsigned native write, and bad flags trap before copying text.
+(def- check-bad-text ((pkg str)) -> bool (!ffi !try)
+  (let* ((h (open-ready pkg))
+         (bad-open (xa-try (lambda () (native/open-text pkg 0 0 1 -1 1))))
+         (bad-token (xa-try (lambda () (native/tokenize-text h "a native byte buffer!!" -1))))
+         (bad-prefill (native/prefill-text h "x" 1))
+         (closed (usable-then-closed-p h)))
+    (and (fx> h 0) (equal (at bad-open 0) (quote err)) (equal (at bad-token 0) (quote err))
+         (fx= bad-prefill -1) closed)))
+
+;; Invalid hex reaches the allocated PCM and image marshalling paths for real model kinds.
+(def- check-bad-media ((vision str) (audio str) (vad str)) -> bool !ffi
+  (let* ((vh (rt/rt-open vision 0 0 1 536870912 t))
+         (ah (rt/rt-open audio 0 0 1 536870912 t))
+         (dh (rt/rt-open vad 0 0 1 536870912 t))
+         (buf (c-calloc 1 2)))
+    (unwind-protect
+      (progn
+        (ffi-write-bytes buf 1 "x")
+        (let* ((image (native/image-embed-hex vh buf 2 2))
+               (pcm (native/audio-encode-hex ah "x" 1))
+               (prob (native/vad-step-hex dh "x"))
+               (vc (rt/rt-close vh)) (ac (rt/rt-close ah)) (dc (rt/rt-close dh)))
+          (and (fx> vh 0) (fx> ah 0) (fx> dh 0)
+               (fx= image -1) (fx= pcm -1) (fx= prob -1) (fx= vc 0) (fx= ac 0) (fx= dc 0))))
+      (c-free buf))))
+
+;; Require each malformed call to reject the input. External leak tools check the native allocations.
+(def- run-bad-args ((pkg str) (vision str) (audio str) (vad str)) -> i64 (!io !ffi !try)
+  (let ((text-ok (check-bad-text pkg)) (media-ok (check-bad-media vision audio vad)))
+    (if (and text-ok media-ok)
+      (progn (print "[PASS] FFI bad arguments: open-path, tokenize-text, prefill, image-embed-hex, audio-encode, vad-step") 0)
+      (progn (print-err (cat "[FAIL] FFI bad arguments: text=" (str text-ok) " media=" (str media-ok))) 1))))
+
+;; Dispatch on the optional mode flag.
+(def xa-cli-main () -> i64 (!io !ffi !try !actors)
+  (let* ((argv (sys-argv)) (n (len argv)))
+    (cond
+      ((and (fx= n 6) (equal (at argv 1) "--bad-args"))
+       (run-bad-args (at argv 2) (at argv 3) (at argv 4) (at argv 5)))
+      ((fx= n 2) (run-text (at argv 1)))
+      ((and (fx= n 6) (equal (at argv 1) "--kill"))
+       (run-kill (at argv 2) (at argv 3) (at argv 4) (at argv 5)))
+      ((and (fx= n 3) (equal (at argv 1) "--vision"))
+       (if (fx= (check-actor (at argv 2) t) 0)
+         (progn (print "[PASS] ffi guard vision: spawned-actor image-embed-hex matches the main thread") 0)
+         1))
+      (t (print-err "usage: rt_ffi_guard [--vision] PKG or (--kill|--bad-args) TEXT VISION AUDIO VAD") 2))))

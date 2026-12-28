@@ -12,14 +12,12 @@
 ;;; runtime negatives), tests/ml_mobile/test_packer_rt.aln (text), tests/ml_mobile/test_speech.aln (speech),
 ;;; tests/ml_mobile/test_vision.aln (vision), and tests/tooling/run_sanitizers_test.aln (UBSan-trap runtime negatives).
 
+(import ml_mobile.rt_native :as native)
 (import ml_mobile.ref_numerics :as rn)
 (import ml_mobile.rt :as rt)
 
 (extern-c c-calloc "calloc" ((nmemb u64) (sz u64)) -> c-ptr)
 (extern-c c-free "free" ((p c-ptr)) -> void)
-(extern-c c-img-hex "ampk_ffi_image_embed_hex" ((h i32) (hex c-ptr) (w i32) (ht i32)) -> i32)
-(extern-c c-img-raw "ampk_ffi_image_embed_raw" ((h i32) (rgb c-ptr) (n i64) (w i32) (ht i32)) -> i32)
-(extern-c c-emb-bits "ampk_ffi_embed_bits" ((h i32) (idx i32)) -> i64)
 
 ;; Hex digit for 0..15.
 (def- hx ((n i64)) -> str (sub "0123456789abcdef" n (fx+ n 1)))
@@ -459,14 +457,14 @@
 ;; Invoke ampk_ffi_image_embed_hex with a nullable string (`nil` passes C NULL) and free the temp buffer.
 (def- call-img-hex ((h i64) (hex (? str)) (w i64) (ht i64)) -> i64 !ffi
   (if (null hex)
-    (c-img-hex h (ffi-null-ptr) w ht)
+    (native/image-embed-hex h (ffi-null-ptr) w ht)
     (let* ((n (len hex))
            (buf (c-calloc 1 (fx+ n 1))))
       (if (ffi-ptr-null? buf)
         -3
         (let* ((_wb (ffi-write-bytes buf n hex))
                (_wn (ffi-write-u8 buf n 0))
-               (rc (c-img-hex h buf w ht))
+               (rc (native/image-embed-hex h buf w ht))
                (_f (c-free buf)))
           rc)))))
 
@@ -480,14 +478,14 @@
 (def- collect-embed-bits ((h i64) (i i64) (dim i64) (acc (list i64))) -> (? (list i64)) !ffi
   (if (fx>= i dim)
     (reverse acc)
-    (let ((b (c-emb-bits h i)))
+    (let ((b (native/embed-bits h i)))
       (if (fx< b 0) nil (collect-embed-bits h (fx+ i 1) dim (cons b acc))))))
 
 ;; True iff handle `h` still holds every embedding word in `want` bit for bit.
 (def- embed-bits-eq-p ((h i64) (want (list i64)) (i i64)) -> bool !ffi
   (cond
     ((null want) t)
-    ((fx= (c-emb-bits h i) (car want))
+    ((fx= (native/embed-bits h i) (car want))
      (embed-bits-eq-p h (cdr want) (fx+ i 1)))
     (t nil)))
 
@@ -513,7 +511,7 @@
     t
     (let* ((c (car cases))
            (ptr (if (rawcase-use-buf c) buf (ffi-null-ptr)))
-           (rc (c-img-raw h ptr (rawcase-n c) (rawcase-w c) (rawcase-ht c))))
+           (rc (native/image-embed-raw h ptr (rawcase-n c) (rawcase-w c) (rawcase-ht c))))
       (if (and (fx= rc -1) (embed-bits-eq-p h want 0))
         (check-bad-raw-cases h buf want (cdr cases) (fx+ idx 1))
         (progn (print-err (cat "[FAIL] vision-ffi raw ARG case " (str idx) ": rc=" (str rc) " or previous embedding changed")) nil)))))
@@ -534,7 +532,7 @@
           (let* ((_wb (write-u8-list buf (list 0 17 34 0 0 85 170 0 204 0 238 0) 0))
                  (dim-h (call-img-hex hv "001122000055aa00cc00ee00" 2 2))
                  (emb-h (if (fx> dim-h 0) (collect-embed-bits hv 0 dim-h nil) nil))
-                 (dim-r (c-img-raw hv buf 12 2 2))
+                 (dim-r (native/image-embed-raw hv buf 12 2 2))
                  (raw-hex-ok (and (fx> dim-h 0) (fx= dim-r dim-h) (not (null emb-h)) (embed-bits-eq-p hv emb-h 0)))
                  (dim1 (if raw-hex-ok (call-img-hex hv "112233" 1 1) -1))
                  (base-emb (if (fx> dim1 0) (collect-embed-bits hv 0 dim1 nil) nil))
@@ -552,9 +550,9 @@
                  (u1 (call-img-hex ho "112233" 1 1))
                  (u2 (call-img-hex ho "112233" 0 1))
                  (u3 (call-img-hex ho nil 0 0))
-                 (ur1 (c-img-raw ho buf 12 2 2))
-                 (ur2 (c-img-raw ho (ffi-null-ptr) 0 0 0))
-                 (ub (c-emb-bits ho 0))
+                 (ur1 (native/image-embed-raw ho buf 12 2 2))
+                 (ur2 (native/image-embed-raw ho (ffi-null-ptr) 0 0 0))
+                 (ub (native/embed-bits ho 0))
                  (kind-ok (and (fx= u1 -4) (fx= u2 -4) (fx= u3 -4) (fx= ur1 -4) (fx= ur2 -4) (fx= ub -1)))
                  (_fb (c-free buf))
                  (cv (rt/rt-close hv))

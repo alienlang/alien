@@ -1,10 +1,10 @@
-;;; lib/ml_mobile_host_native.aln -- Wave E3/E4/E5 Freestanding Typed Alien-S leaves for ampk_ffi.c,
+;;; lib/ml_mobile_host_native.aln -- Wave E3/E4/E5 Freestanding Typed Alien-S leaves for ml_mobile.rt,
 ;;; ampk_pool.c, and ampk_open.c. Compiled via ext/ml/kernels/build_fs_leaf_obj.aln with
 ;;; --strict-unpriv --verify-ir --visibility hidden into host_e3_native.o: 0 call-leaf frames,
 ;;; 0 OOB traps, 0 relocs, 0 UND, 0 data/rodata/bss, 0 FP/SIMD/SVE across all 7 native targets.
 ;;; Every struct size, field offset, and constant is pinned by _Static_assert in ext/ml_mobile/.
 
-;; FFI leaves: compact unified hex codec and ABA-safe handle table (f32->f64 lives in ampk_ffi_e4_sampling_bits).
+;; FFI leaves: compact unified hex codec (f32->f64 lives in ampk_ffi_e4_sampling_bits).
 (def- xa-mlm-host-e3-ffi ()
   '(;; Compact unified hex validator & decoder (stops immediately at NUL/bad char; 0 OOB traps):
     ;; mode 0 = check exact n=arg hex chars + trailing NUL (0=ok, 1=bad_char, 2=len_mismatch),
@@ -50,45 +50,7 @@
                       (put-u32! dst dp (bit-and u 4294967295)))
                     (set! dp (+ dp 4))))
                 (set! hp (+ hp 1)))
-              (return 0))))))
-
-    ;; Handle ops under the caller lock: mode 0 allocates (handle, or 0 when full); acquire (1) and close (2) return
-    ;; the model pointer, or 1=invalid/2=stale/3=busy. No pointer is below 4, so tagged addresses stay valid.
-    (def ampk_ffi_e3_slot_op ((slots (slice u8 mut)) (arg i64) (mode i64)) -> i64
-      (if (= mode 0)
-        (let ((i i64 0) (off i64 0))
-          (if (= arg 0) (return 0))
-          (while (and (<= (+ off 24) (len slots)) (< off 1048576))
-            (if (and (>= off 0) (<= off 1048576) (<= (+ off 24) (len slots)))
-              (if (and (= (load-u64 slots off) 0) (= (load-u32 slots (+ off 12)) 0)
-                       (= (load-u32 slots (+ off 16)) 0))
-                (let ((g i64 (load-u32 slots (+ off 8))))
-                  (if (= g 0) (set! g 1))
-                  (put-u32! slots (+ off 8) (bit-and g 4294967295))
-                  (put-u64! slots off arg)
-                  (return (bit-or (shl g 7) (+ i 1))))))
-            (set! i (+ i 1))
-            (set! off (+ off 24)))
-          (return 0)))
-      (if (<= arg 0) (return 1))
-      (let ((slot i64 (- (bit-and arg 127) 1)) (gen i64 (shr arg 7)))
-        (if (or (< slot 0) (= gen 0)) (return 1))
-        (let ((off i64 (* slot 24)))
-          (if (and (>= off 0) (<= off 1048576) (<= (+ off 24) (len slots)))
-            (let ((m i64 (load-u64 slots off))
-                  (sg i64 (load-u32 slots (+ off 8)))
-                  (busy i64 (load-u32 slots (+ off 12))))
-              (if (or (= m 0) (!= sg gen)) (return 2))
-              (if (!= busy 0) (return 3))
-              (if (= mode 2)
-                (progn
-                  (put-u64! slots off 0)
-                  (if (>= sg 16777215)
-                    (put-u32! slots (+ off 16) 1)
-                    (put-u32! slots (+ off 8) (bit-and (+ sg 1) 4294967295))))
-                (put-u32! slots (+ off 12) 1))
-              (return m)))
-          (return 1))))))
+              (return 0))))))))
 
 ;; Pool leaves: sysfs path formatter, cpu_set_t collector, and deterministic worst-case O(n)
 ;; 64-bit MSB bitwise radix big-core tier selector.

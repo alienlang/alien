@@ -53,6 +53,7 @@
         (cons "nolibc" (list "tests/ml_mobile/harness/nolibc_start.c"))
         (cons "loader" (list "ext/ml_mobile/ampk_wasm_loader.js"))
         (cons "rt-e2e" (list "tests/ml_mobile/runtime/rt_ffi_e2e.aln"))
+        (cons "rt-guard" (list "tests/ml_mobile/runtime/rt_ffi_guard.aln"))
         (cons "rt-mod" (list "lib/ml_mobile/rt.aln"))
         (cons "hf-siglip" (list "tests/ml_mobile/vision_data/vision_hf_siglip_base_patch16_224.json"))
         (cons "hf-clip" (list "tests/ml_mobile/vision_data/vision_hf_clip_vit_base_patch32_pr15.json"))
@@ -665,7 +666,7 @@
         "ext/ml_mobile/ampk_validate.c" "ext/ml_mobile/ampk_plan.c" "ext/ml_mobile/ampk_plan_ops.c"
             "ext/ml_mobile/ampk_run.c"
         "ext/ml_mobile/ampk_tok.c" "ext/ml_mobile/ampk_pool.c" "ext/ml_mobile/ampk_open.c"
-        "ext/ml_mobile/ampk_ffi.c" "ext/ml_mobile/ampk_metal_meta.c" "ext/ml_mobile/ampk_whisper.c"))
+        "ext/ml_mobile/ampk_metal_meta.c" "ext/ml_mobile/ampk_whisper.c"))
 
 ;; Linux --wrap flags of the zero-allocation hot-interval interposer.
 (def- wrap-ld-flags () -> (list str)
@@ -1566,6 +1567,20 @@
              (report-js-lines name (cdr ls) acc)))
         (t (report-js-lines name (cdr ls) acc))))
 
+;; Under --acr, embed a hex image from a spawned actor against the built archive: 0, 1 on failure, or a skip mark.
+(def- run-actor-image ((cc str) (tgt str) (dir str) (lib str)) -> i64 (!io !fs-ro !exec)
+  (if (not (or (equal tgt "x86-64-linux") (equal tgt "aarch64-linux")))
+    (tc/skip "vision ffi guard --acr: this host target has no --acr object output")
+    (let* ((obj (cat dir "/rt_ffi_guard_acr.o")) (bin (cat dir "/rt_ffi_guard_acr"))
+           (a (sh/exec-cmd (list "build/alien" "--acr" "--lib-dir" "lib" "--strict-types" "--target" tgt
+                                 "--file" (input-of "rt-guard") "--out-obj" obj) ""))
+           (l (if (fx= (at a 0) 0)
+                (sh/exec-cmd (cons cc (append (list obj lib (tc/counters-obj (input-of "counters") tgt dir)) (append (tc/host-link-libs) (list "-o" bin)))) "") a)))
+      (if (not (fx= (at l 0) 0))
+        (progn (print-err (cat "[FAIL] vision ffi guard --acr build: " (at l 1) (at l 2))) 1)
+        (let ((r (run-pass "vision ffi guard --acr" (list bin "--vision" (fx dir "clip_q8l1")))))
+          (if (car r) (progn (print (cdr r)) 0) 1))))))
+
 ;; Build libampk.a and link pure-Alien rt_ffi_e2e via `cc`, then drive --vision and --vision-ffi: failures plus skip
 ;; marks.
 (def- run-ffi ((cc str) (dir str) (clip-xa str)) -> i64 (!io !fs-ro !exec)
@@ -1594,7 +1609,7 @@
                (progn
                  (print (cdr rf))
                  (print (cat "[PASS] vision alien ffi e2e: rt-image-embed matches C (" (cat (s/trim (at rr 1)) ")")))
-                 0)))))))))
+                 (run-actor-image cc tgt dir (cat arch "/libampk.a")))))))))))
 
 ;; ---- File-backed packing (ml_mobile.gguf_pack_io pack-safetensors-vision-file) ----
 

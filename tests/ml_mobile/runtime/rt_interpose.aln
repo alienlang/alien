@@ -6,6 +6,7 @@
 (static-i64 linked 0 :atomic)
 (static-i64 armed 0 :atomic)
 (static-i64 alloc-events 0 :atomic)
+(static-i64 ffi-blocks 0 :atomic)
 (static-i64 map-events 0 :atomic)
 (static-i64 thread-events 0 :atomic)
 
@@ -34,14 +35,20 @@
       (static-atomic-store! armed 1)))
   (return 0))
 
-;; Count one call: kind 0 allocates or frees, 1 changes a mapping, 2 creates a thread.
+;; Kinds 3 and 4 balance successful malloc/calloc and non-null free in the FFI guard.
+;; The trampoline arguments use malloc. Kinds 0, 1 and 2 count other allocator, mapping and thread calls.
 (def mlm_ip_event ((kind i64)) -> i64
+  (cond ((= kind 3) (static-atomic-xadd! ffi-blocks 1))
+        ((= kind 4) (static-atomic-xadd! ffi-blocks -1)))
   (if (= (static-atomic-load armed :relaxed) 0) (return 0))
   (cond
-    ((= kind 0) (static-atomic-xadd! alloc-events 1))
     ((= kind 1) (static-atomic-xadd! map-events 1))
-    (else (static-atomic-xadd! thread-events 1)))
+    ((= kind 2) (static-atomic-xadd! thread-events 1))
+    (else (static-atomic-xadd! alloc-events 1)))
   (return 0))
+
+;; Live malloc/calloc blocks in the FFI guard, which uses these two allocators and free.
+(def mlm_ip_ffi_blocks () -> i64 (return (static-atomic-load ffi-blocks)))
 
 ;; Store v through an optional out pointer.
 (def- store ((p (ptr u64 mut)) (v i64)) -> i64

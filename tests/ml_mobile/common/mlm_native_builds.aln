@@ -220,7 +220,8 @@
 
   ;; Hosted integration tests link all the same native objects as the archive.
   (def open-native-objs ((dir str)) -> (list str)
-    (append (fs-core-objs dir) (e10-paths dir (e10-specs-for "all"))))
+    (append (fs-core-objs dir) (list (cat dir "/ampk_ffi_state_s.o"))
+      (e10-paths dir (e10-specs-for "all"))))
 
   ;; Compile freestanding Typed Alien-S metal_meta_native.o from src for target tgt into out.
   (def build-metal-native-obj ((src str) (tgt str) (out str)) -> (vec any) (!io !fs-ro !exec)
@@ -255,7 +256,11 @@
            (r9 (if (fx= (at r8 0) 0) (build-wt "run" tgt (cat dir "/ampk_run_s.o")) r8)))
       (if (fx= (at r9 0) 0) (build-wt "whisper" tgt (cat dir "/whisper_native.o")) r9)))
 
-  ;; Compile sixteen freestanding objects (11 core + 5 FP/SIMD) into dir for target tgt.
+  ;; Compile the core, FFI state, and FP/SIMD leaves used by the hosted runtime.
   (def build-open-native-pair ((src str) (msrc str) (tgt str) (dir str)) -> (vec any) (!io !fs-ro !exec)
-    (let ((r (build-fs-core-pair src msrc tgt dir)))
-      (if (fx= (at r 0) 0) (car (build-e10-leaves tgt "all" dir)) r))))
+    (let* ((core (build-fs-core-pair src msrc tgt dir))
+           (ffi (if (fx= (at core 0) 0)
+                    (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" "ext/ml_mobile/build_ffi_state.aln"
+                                      tgt (cat dir "/ampk_ffi_state_s.o")) "")
+                    core)))
+      (if (fx= (at ffi 0) 0) (car (build-e10-leaves tgt "all" dir)) ffi))))

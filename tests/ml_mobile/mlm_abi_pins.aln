@@ -31,7 +31,7 @@
   ;; Status codes, defined by both ampk.h and ampk_numerics.h.
   (def- status-consts () -> (list str)
     (list "AMPK_OK 0 AMPK_ERR_ARG 1 AMPK_ERR_FORMAT 2 AMPK_ERR_MEMORY 3 AMPK_ERR_UNSUPPORTED 4 AMPK_ERR_NONFINITE 5"
-          "AMPK_ERR_RANGE 6"))
+          "AMPK_ERR_RANGE 6 AMPK_ERR_MAP 7 AMPK_ERR_BACKEND 8 AMPK_ERR_MASKED 9"))
 
   ;; Kernel block sizes and PLAN geometry.
   (def- format-consts () -> (list str)
@@ -132,13 +132,14 @@
                      "slab_size 40 8 weights_base 48 8 weights_size 56 8 pi 104 576 pi.sec 120 512 "
                      "pi.sec[0].offset 128 8 pi.sec[0].size 136 8 pi.idx[2] 640 4 "
                      "pi.idx[4] 648 4 pi.meta 672 8 lay 680 296 lay.r3_size 744 8 lay.r5_off 768 8 "
-                     "lay.per_thread_scratch 792 8 tok 976 1136 tok.family 992 4 tok.trie 1056 8 tok.trie_nodes 1064 4 "
+                     "lay.per_thread_scratch 792 8 lay.vis_ws_size 960 8 tok 976 1136 tok.family 992 4 tok.trie 1056 8 tok.trie_nodes 1064 4 "
                      "tok.has_user_defined 1068 4 tok.vocab_idx 1072 8 tok.byte_tok 1084 1024 meta_sec 2112 8 "
                      "tensors_sec 2120 8 plan_sec 2128 8 memplan_sec 2136 8 r2_static 2144 8 r3_kv 2152 8 "
                      "r4_scratch 2160 8 role_ptr 2176 112 role_ptr[0] 2176 8 role_ptr[12] 2272 8 role_size 2288 112 "
                      "role_size[0] 2288 8 role_size[12] 2384 8 tier 2400 8 audio_first_op 2448 4 "
                      "audio_op_count 2452 4 vad_first_op 2456 4 vad_op_count 2460 4 image_first_op 2464 4 "
-                     "image_op_count 2468 4 enc_state 2472 4 wm 2476 1096 wpg.valid 3592 4 step_first_op 2440 4 step_op_count 2444 4 metal_stats.fallback_reason 3680 4"))))
+                     "image_op_count 2468 4 enc_state 2472 4 wm 2476 1096 wpg.valid 3592 4 step_first_op 2440 4 step_op_count 2444 4 ffi_tok_count 3644 4 ffi_emb_dim 3648 4 "
+                     "metal_stats.fallback_reason 3680 4"))))
 
   ;; Metal qualification, plan-demand and test-override layouts of the 64-bit hosts.
   (def- metal-structs () -> (list (pair str str))

@@ -42,7 +42,7 @@
           "ext/ml_mobile/ampk_ops_text.c" "ext/ml_mobile/ampk_validate.c"
           "ext/ml_mobile/ampk_plan.c" "ext/ml_mobile/ampk_plan_ops.c"
           "ext/ml_mobile/ampk_run.c" "ext/ml_mobile/ampk_tok.c" "ext/ml_mobile/ampk_pool.c" "ext/ml_mobile/ampk_open.c"
-          "ext/ml_mobile/ampk_ffi.c" "ext/ml_mobile/ampk_metal_meta.c"))
+          "ext/ml_mobile/ampk_metal_meta.c"))
 
   ;; Freestanding C units for AArch64 static E2E build.
   (def- a64-c-units () -> (list str)
@@ -192,10 +192,10 @@
           (progn (print-err (cat "[FAIL] runtime object compile " (cat (car srcs) (cat ": " (at c 2))))) nil)))))
 
   ;; Compile and link one pure-Alien native binary against precompiled runtime objects; returns binary path or "".
-  (def- build-one-alien-bin ((label str) (cc str) (tgt str) (caps str) (src str) (obj str) (bin str)
+  (def- build-one-alien-bin ((label str) (cc str) (tgt str) (mode (list str)) (src str) (obj str) (bin str)
                              (objs (list str)) (aux (list str))) -> str (!io !fs-ro !exec)
-    (let* ((a (sh/exec-cmd (list "build/alien" "--lib-dir" "lib" "--strict-types" "--caps" caps
-                                 "--target" tgt "--file" src "--out-obj" obj) ""))
+    (let* ((a (sh/exec-cmd (append (cons "build/alien" mode) (list "--lib-dir" "lib" "--strict-types"
+                                   "--target" tgt "--file" src "--out-obj" obj)) ""))
            (l (if (fx= (at a 0) 0)
                 (sh/exec-cmd (cons cc (append (cons obj (append objs aux)) (append (tc/host-link-libs) (list "-o" bin))))
                     "")
@@ -229,9 +229,62 @@
                      (check-neg-cmd "rt_kernel_unit bad arity" 2 "usage: rt_kernel_unit"
                                     (list ubin "--layout1" "extra")))))))
 
+  ;; Generate real media packages and link the measured guard against the production kernel archive.
+  (def- run-ffi-kill ((cc str) (tgt str) (dir str) (src str) (interpose str) (counts str)
+                     (fixtures (list str))) -> i64 (!io !fs-ro !exec)
+    (let* ((vision (cat dir "/guard-vision")) (speech (cat dir "/guard-speech"))
+           (archive (cat dir "/guard-lib"))
+           (v (run-expect-marker "guard vision fixtures" "[PASS] vision fixtures written"
+                (list "build/alien-run" "--lib-dir" "lib" (car fixtures) "--emit" vision)))
+           (s (run-expect-marker "guard speech fixtures" "[PASS] speech fixtures written"
+                (list "build/alien-run" "--lib-dir" "lib" (cadr fixtures) "--emit" speech)))
+           (m (sh/exec-cmd (list "make" (cat "CC=" cc) (cat "MLM_BUILD=" archive) "ml-mobile-runtime") "")))
+      (cond
+        ((not (fx= (at m 0) 0)) (print-err (cat "[FAIL] ffi guard archive: " (at m 1) (at m 2))) 1)
+        ((not (and (car v) (car s))) 1)
+        (else
+         (let* ((wrap (list interpose counts "-Wl,--wrap=malloc,--wrap=calloc,--wrap=realloc,--wrap=free"
+                           "-Wl,--wrap=posix_memalign,--wrap=mmap,--wrap=munmap,--wrap=mprotect,--wrap=pthread_create"))
+                (bin (build-one-alien-bin "rt_ffi_guard --acr" cc tgt (list "--acr") src
+                       (cat dir "/rt_ffi_guard_acr.o") (cat dir "/rt_ffi_guard_acr")
+                       (list (cat archive "/libampk.a")) wrap))
+                (pkg (cat dir "/synth_llama.ampk")))
+           (if (equal bin "") 1
+             (let ((normal (run-expect-marker "ffi guard --acr" "[PASS] ffi guard:" (list bin pkg)))
+                   (kills (run-expect-marker "ffi guard --acr kill" "[PASS] ffi guard kill:"
+                            (list bin "--kill" pkg (cat vision "/vis_sig_f16.ampk")
+                                  (cat speech "/whisper_en_f16kv.ampk") (cat speech "/vad_biased.ampk")))))
+               (if (car normal) (print (cat (cdr normal) " (--acr)")) nil)
+               (if (car kills) (print (cdr kills)) nil)
+               (count-failed-runs (list normal kills) 0))))))))
+
+  ;; Build both marshaling paths as shared-runtime exports on the native object target.
+  (def- check-ffi-shared ((src str) (tgt str) (dir str)) -> i64 (!io !fs-ro !exec)
+    (let ((r (sh/exec-cmd (list "build/alien" "--lib-dir" "lib" "--strict-types" "--caps" "ffi"
+                               "--target" tgt "--lib" "--lib-shared-rt" "--file" src
+                               "--out-obj" (cat dir "/rt_ffi_shared.o")) "")))
+      (if (fx= (at r 0) 0)
+        (progn (print "[PASS] ffi guard shared runtime: prefill and hex image exports") 0)
+        (progn (print-err (cat "[FAIL] ffi guard shared runtime: " (at r 1) (at r 2))) 1))))
+
+  ;; Exercise classic actor parity, then run Linux ACR cancellation and stack-overflow cases.
+  (def- run-ffi-guard ((cc str) (tgt str) (dir str) (src str) (interpose str) (counters str)
+                      (fixtures (list str)) (objs (list str)) (aux (list str))) -> i64 (!io !fs-ro !exec)
+    (let* ((counts (tc/counters-obj counters tgt dir))
+           (bin (build-one-alien-bin "rt_ffi_guard" cc tgt (list "--caps" "ffi,io,try,actors") src
+                  (cat dir "/rt_ffi_guard.o") (cat dir "/rt_ffi_guard") objs (cons counts aux)))
+           (r (if (equal bin "") (cons nil "")
+                (run-expect-marker "ffi guard" "[PASS] ffi guard:" (list bin (cat dir "/synth_llama.ampk"))))))
+      (if (car r) (print (cdr r)) nil)
+      (fx+ (if (car r) 0 1)
+           (if (or (equal tgt "x86-64-linux") (equal tgt "aarch64-linux"))
+             (run-ffi-kill cc tgt dir src interpose counts fixtures)
+             (tc/skip "ffi guard --acr: this host target has no --acr object output")))))
+
   ;; Build and run pure-Alien --w2-oracles, --runtime-negatives, --sample, --layout1, and --l2-pad independently;
   ;; returns failure count + skip marks.
-  (def run-rt-ffi-checks ((rt-mod str) (e2e-src str) (unit-src str) (cc str) (dir str) (nv i64)
+  (def run-rt-ffi-checks ((rt-mod str) (e2e-src str) (unit-src str) (guard-src str) (shared-src str)
+                           (interpose-src str) (counters-src str) (fixtures (list str)) (cc str) (dir str) (nv i64)
                            (q4e-p str) (q6e-p str) (p0-p str) (p2-p str)
                            (btok-p str) (btail-p str) (novf-p str) (govf-p str) (bwkey-p str)
                            (samp-p str)) -> i64 (!io !fs !fs-ro !exec)
@@ -248,9 +301,9 @@
                    dir "/afenv_clang_o2.o")))))
           (if (or (null objs) (fx= (len rt-mod) 0))
             (progn (print-err "[FAIL] runtime shared C object build failed") 1)
-            (let* ((fbin (build-one-alien-bin "rt_ffi_e2e" cc tgt "ffi,io" e2e-src
+            (let* ((fbin (build-one-alien-bin "rt_ffi_e2e" cc tgt (list "--caps" "ffi,io") e2e-src
                                               (cat dir "/rt_ffi_e2e.o") (cat dir "/rt_ffi_rt") objs aux))
-                   (ubin (build-one-alien-bin "rt_kernel_unit" cc tgt "ffi,io,fs-ro" unit-src
+                   (ubin (build-one-alien-bin "rt_kernel_unit" cc tgt (list "--caps" "ffi,io,fs-ro") unit-src
                                               (cat dir "/rt_kernel_unit.o") (cat dir "/rt_unit_bin") objs aux))
                    (f1
                      (if (equal fbin "")
@@ -279,7 +332,9 @@
                          (if (car rl1) (print (cdr rl1)) nil)
                          (if (car rl2) (print (cdr rl2)) nil)
                          (fx+ (count-failed-runs (list rs rl1 rl2) 0) fneg)))))
-              (fx+ f1 f2)))))))
+              (fx+ (fx+ f1 f2)
+                   (fx+ (check-ffi-shared shared-src tgt dir)
+                        (run-ffi-guard cc tgt dir guard-src interpose-src counters-src fixtures objs aux)))))))))
 
   ;; Count nil `car` entries in a list of `(ok . out)` check results.
   (def count-failed-runs ((rs (list (pair bool str))) (acc i64)) -> i64

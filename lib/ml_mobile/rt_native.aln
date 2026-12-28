@@ -1,0 +1,474 @@
+;;; Hosted AMPK marshaling. The native slot table owns exclusion and generations.
+;;; LP64 offsets below are pinned by ampk_rt_internal.h. No model pointer escapes this module.
+
+(module ml_mobile.rt_native
+  (export open-text close prefill-hex prefill-text append-token sample decode sample-bits decode-bits
+          reset vocab logit-bits token-len token-byte tokenize-utf8 tokenize-text tok-out
+          audio-encode-hex vad-step-hex vad-reset image-embed-hex image-embed-raw image-embed-text embed-bits
+          set-arg-err last-err last-err-len last-err-byte)
+
+  (extern-c native-c-slot "ampk_ffi_slot_op" ((arg c-ptr) (mode i64)) -> c-ptr)
+  (extern-c native-c-release "ampk_ffi_slot_release" ((slot i64)) -> i64)
+  (extern-c native-c-check-input "ampk_ffi_check_input" ((p c-ptr) (flags u32)) -> i64)
+  (extern-c native-c-keys "ampk_ffi_error_keys_state" () -> i64)
+  (extern-c native-c-key "ampk_ffi_error_key" ((which i64)) -> u64)
+  (extern-c native-c-claim-keys "ampk_ffi_claim_error_keys" () -> i64)
+  (extern-c native-c-publish-keys "ampk_ffi_publish_error_keys" ((keys c-ptr) (n u64) (ready i64)) -> i64)
+  (extern-c native-c-key-create "pthread_key_create" ((out c-ptr) (dtor c-ptr)) -> i32)
+  (extern-c native-c-key-delete "pthread_key_delete" ((key u64)) -> i32)
+  (extern-c native-c-get "pthread_getspecific" ((key u64)) -> c-ptr)
+  (extern-c native-c-set "pthread_setspecific" ((key u64) (value c-ptr)) -> i32)
+  (extern-c native-c-strnlen "strnlen" ((s c-ptr) (max-len u64)) -> u64)
+  (extern-c native-c-calloc "calloc" ((count u64) (size u64)) -> c-ptr)
+  (extern-c native-c-free "free" ((p c-ptr)) -> void)
+
+  (extern-c native-c-open "ampk_open_path_raw" ((path c-ptr) (opts c-ptr) (model c-ptr) (err c-ptr)) -> i32)
+  (extern-c native-c-close "ampk_close" ((model c-ptr)) -> void)
+  (extern-c native-c-prefill "ampk_prefill" ((model c-ptr) (tokens c-ptr) (n i32) (err c-ptr)) -> i32)
+  (extern-c native-c-append "ampk_append" ((model c-ptr) (tok i32) (err c-ptr)) -> i32)
+  (extern-c native-c-reset "ampk_reset" ((model c-ptr) (keep i32) (err c-ptr)) -> i32)
+  (extern-c native-c-vad-reset "ampk_vad_reset" ((model c-ptr) (err c-ptr)) -> i32)
+  (extern-c native-c-sample "ampk_sample" ((model c-ptr) (sampling c-ptr) (out c-ptr) (err c-ptr)) -> i32)
+  (extern-c native-c-decode "ampk_decode" ((model c-ptr) (sampling c-ptr) (out c-ptr) (err c-ptr)) -> i32)
+  (extern-c native-c-logits "ampk_logits" ((model c-ptr) (vocab c-ptr)) -> c-ptr)
+  (extern-c native-c-token "ampk_token_bytes" ((model c-ptr) (tok i32) (out c-ptr) (n c-ptr)) -> i32)
+  (extern-c native-c-tokenize "ampk_tokenize" ((model c-ptr) (text c-ptr) (n u64) (flags u32)
+              (out c-ptr) (cap i32) (count c-ptr) (err c-ptr)) -> i32)
+  (extern-c native-c-audio "ampk_audio_encode" ((model c-ptr) (pcm c-ptr) (n i32) (err c-ptr)) -> i32)
+  (extern-c native-c-vad "ampk_vad_step" ((model c-ptr) (pcm c-ptr) (out c-ptr) (err c-ptr)) -> i32)
+  (extern-c native-c-image "ampk_image_embed" ((model c-ptr) (rgb c-ptr) (n u64) (w i32) (h i32) (stride i32)
+              (out c-ptr) (dim c-ptr) (err c-ptr)) -> i32)
+
+  (extern-c native-c-hex "ampk_ffi_e3_hex_op" ((hex c-ptr) (size i64) (out c-ptr) (cap i64) (n i64) (mode i64)) -> i64)
+  (extern-c native-c-sampling "ampk_ffi_e4_sampling_bits" ((in c-ptr) (n i64) (out c-ptr) (cap i64)) -> i64)
+  (extern-c native-c-slice "ampk_ffi_e5_tok_slice" ((p c-ptr) (n i64) (idx i64) (aux i64) (rc i64) (mode i64)) -> i64)
+  (extern-c native-c-media "ampk_ffi_e8_media_arg" ((op i64) (kind i64) (has-role i64) (has-in i64) (a i64) (b i64)) -> i64)
+
+  ;; These little-endian LP64 hosts write either 32 bits (Linux) or 64 bits (Darwin).
+  ;; calloc zeroes the entire cells. Publish both words before any thread uses them.
+  (def- create-keys () -> i64 !ffi
+    (let ((out (native-c-calloc 1 16)))
+      (if (= out 0) 0
+        (let* ((state (native-c-claim-keys))
+               (result
+                 (if (not (fx= state 0)) state
+                   (let ((ready
+                           (if (fx= (native-c-key-create out 0) 0)
+                             (if (fx= (native-c-key-create (ffi-ptr-add out 8) 0) 0)
+                               1
+                               (progn (native-c-key-delete (ffi-read-u64 out 0)) 0))
+                             0)))
+                     (native-c-publish-keys out 16 ready)
+                     (fx* 2 ready)))))
+          (native-c-free out)
+          result))))
+
+  ;; State 2 means both immutable key cells are visible to this thread.
+  (def- ensure-keys () -> i64 !ffi
+    (let ((state (native-c-keys)))
+      (cond ((fx= state 2) state)
+            ((fx= state 1) (ensure-keys))
+            (t (let ((created (create-keys))) (if (fx= created 1) (ensure-keys) created))))))
+
+  ;; Indexes refer to immutable strings, so recording a literal needs no string copy.
+  (def- diagnostic ((id i64)) -> str
+    (case id
+      (1 "argument out of range") (2 "invalid handle") (3 "closed or stale handle")
+      (4 "cannot close handle while call is in flight") (5 "handle busy in concurrent call")
+      (6 "FFI handle table full") (7 "invalid prefill arguments") (8 "invalid hex token in prefill")
+      (9 "prefill hex length mismatch") (10 "logits unavailable or index out of range")
+      (11 "embedding index out of range") (12 "tokenize output index out of range")
+      (13 "invalid token id or missing tokenizer") (14 "token byte index out of range")
+      (15 "invalid tokenize text length") (16 "bounce buffer unavailable")
+      (17 "invalid hex sample in vad_step") (18 "invalid hex sample in audio_encode")
+      (19 "vad_step hex length mismatch") (20 "audio_encode hex length mismatch")
+      (21 "model lacks VAD_STEP program") (22 "model lacks Whisper AUDIO_ENCODE program")
+      (23 "null VAD PCM hex") (24 "invalid PCM input or sample count")
+      (25 "model lacks vision IMAGE_ENCODE program") (26 "invalid image size or null hex")
+      (27 "invalid image size, null buffer, or length mismatch") (28 "image hex length mismatch")
+      (29 "invalid or short hex image") (30 "FFI scratch allocation failed")
+      (31 "invalid path or output pointer") (else "")))
+
+  ;; Set the diagnostic on this thread and return the public negative status.
+  (def- fail ((rc i64) (id i64) (msg int)) -> i64 !ffi
+    (let ((keys (ensure-keys))
+          (n (if (fx= id 0) (if (= msg 0) 0 (native-c-strnlen msg 256)) (len (diagnostic id)))))
+      (if (fx= keys 2)
+        (let ((info (native-c-key 1)))
+          (if (or (= msg 0) (fx= (native-c-set (native-c-key 0) msg) 0))
+            (native-c-set info (fx+ rc (fx+ (fxshl n 8) (fxshl id 17))))
+            (native-c-set info rc))) 0)
+      (fx- 0 rc)))
+
+  ;; Clear the last error without creating keys or allocating on a successful operation.
+  (def- clear-error () -> i64 !ffi
+    (let ((keys (native-c-keys)))
+      (if (and (fx= keys 2) (not (= (native-c-get (native-c-key 1)) 0)))
+        (native-c-set (native-c-key 1) 0) 0)
+      0))
+
+  ;; Fetch this thread's diagnostic metadata, with zero meaning no recorded error.
+  (def- error-info ((keys i64)) -> i64 !ffi
+    (if (fx= keys 2) (native-c-get (native-c-key 1)) 0))
+
+  ;; Reject an argument disallowed by the public Alien API.
+  (def set-arg-err () -> i64 !ffi (fail 1 1 0))
+
+  ;; Return the current AMPK error code.
+  (def last-err () -> i64 !ffi (fxand (error-info (native-c-keys)) 255))
+
+  ;; Return the cached byte count, capped at 256.
+  (def last-err-len () -> i64 !ffi (fxand (fxshr (error-info (native-c-keys)) 8) 511))
+
+  ;; Return one byte of a diagnostic, or -1 when outside its cached extent.
+  (def last-err-byte ((i i64)) -> i64 !ffi
+    (let* ((keys (native-c-keys)) (info (error-info keys)) (n (fxand (fxshr info 8) 511)) (id (fxshr info 17)))
+      (cond ((or (fx< i 0) (fx>= i n)) -1)
+            ((fx= id 0) (ffi-read-u8 (native-c-get (native-c-key 0)) i))
+            (t (byte (diagnostic id) i)))))
+
+  ;; Acquire an idle handle and clear its error record, or preserve the table's three distinct rejection reasons.
+  ;; The slot owns a 104-byte native context:
+  ;; model pointer at 0, sampling at 8, error at 56, bit inputs at 72, scalar output at 100.
+  (def- lookup ((h i64) (mode i64)) -> int !ffi
+    (let ((scratch (if (fx<= h 0) 1 (native-c-slot h mode))))
+      (cond ((= scratch 1) (fail 1 2 0))
+            ((= scratch 2) (fail 1 3 0))
+            ((= scratch 3) (fail 1 (if (fx= mode 2) 4 5) 0))
+            (t (ffi-write-i32 scratch 56 0) (ffi-write-ptr scratch 64 0) scratch))))
+
+  ;; Record a finished call for this thread. The caller has released the handle, or a guard will.
+  (def- settle ((rc i64) (msg int) (value i64)) -> i64 !ffi
+    (if (fx= rc 0) (progn (clear-error) value) (fail rc 0 msg)))
+
+  ;; True when `x` converts to a C int32_t. Checked before acquire, because the conversion traps.
+  (def- i32-ok ((x i64)) -> bool (and (fx>= x -2147483648) (fx<= x 2147483647)))
+
+  ;; True when `x` fits in one 32-bit word, signed or unsigned.
+  (def- word-ok ((x i64)) -> bool (and (fx>= x -2147483648) (fx<= x 4294967295)))
+
+  ;; Release a slot with one foreign call. As a function it would poll for preemption while the slot is held.
+  (defmacro release (handle) `(native-c-release (fx- (fxand ,handle 127) 1)))
+
+  ;; An Alien error, a stack overflow or an actor kill can only start at a function entry, a loop header, a failed
+  ;; conversion or an allocation. Keep body to straight-line foreign calls and scratch accesses on
+  ;; arguments checked beforehand, ending in finish or reject with zero heap cost.
+  (defmacro with-slot (handle scratch body)
+    `(let ((,scratch (lookup ,handle 1))) (if (= ,scratch -1) -1 ,body)))
+
+  ;; Release the slot, then record the outcome that the arguments read from scratch.
+  (defmacro finish (handle rc msg value)
+    `(let* ((fin-rc ,rc) (fin-msg ,msg) (fin-value ,value))
+       (release ,handle)
+       (settle fin-rc fin-msg fin-value)))
+
+  ;; Release the slot, then record why the request was rejected.
+  (defmacro reject (handle rc diagnostic-id)
+    `(let ((rej-rc ,rc)) (release ,handle) (fail rej-rc ,diagnostic-id 0)))
+
+  ;; Release native resources before entering settle or fail, which can poll or overflow.
+  (defmacro finish-buffer (handle buf rc msg value)
+    `(let* ((done-rc ,rc) (done-msg ,msg) (done-value ,value))
+       (native-c-free ,buf)
+       (release ,handle)
+       (settle done-rc done-msg done-value)))
+
+  ;; Discard the buffer on a marshaling error before recording the diagnostic.
+  (defmacro reject-buffer (handle buf rc diagnostic-id)
+    `(progn (native-c-free ,buf) (reject ,handle ,rc ,diagnostic-id)))
+
+  ;; Validate and acquire first. The body owns the slot and buffer and ends with finish-buffer or reject-buffer.
+  (defmacro with-slot-buffer (handle scratch buf size body)
+    `(with-slot ,handle ,scratch
+       (let ((,buf (native-c-calloc 1 ,size)))
+         (if (= ,buf 0) (reject ,handle 3 30) ,body))))
+
+  ;; Open, then publish the model to a slot or close it in the same frame.
+  (def- open-path ((path str) (weights i64) (ctx i64) (threads i64) (ceiling int) (no-avail i64)) -> i64 !ffi
+    (native-c-check-input ceiling 0)
+    (if (not (and (word-ok weights) (word-ok ctx) (word-ok threads) (word-ok no-avail))) (set-arg-err)
+      (let ((n (len path)))
+        (ensure-keys)
+        (clear-error)
+        (let ((args (native-c-calloc 1 (fx+ 89 n))))
+          (if (= args 0) (fail 3 30 0)
+            (let ((scratch (native-c-calloc 1 104)))
+              (if (= scratch 0)
+                (progn (native-c-free args) (fail 3 30 0))
+                (let ((out (ffi-ptr-add args 64)) (err (ffi-ptr-add args 72)) (path-buf (ffi-ptr-add args 88)))
+                  (if (fx> n 0) (ffi-write-bytes path-buf n path) 0)
+                  (ffi-write-i32 args 0 weights)
+                  (ffi-write-i32 args 4 ctx)
+                  (ffi-write-i32 args 8 threads)
+                  (ffi-write-u64 args 16 ceiling)
+                  (ffi-write-i32 args 32 no-avail)
+                  (let* ((rc (native-c-open path-buf args out err))
+                         (msg (ffi-read-ptr err 8))
+                         (model (ffi-read-ptr out 0))
+                         (h (if (fx= rc 0)
+                              (progn (ffi-write-ptr scratch 0 model) (native-c-slot scratch 0))
+                              0)))
+                    (native-c-free args)
+                    (if (= h 0)
+                      (progn
+                        (if (not (= model 0)) (native-c-close model) nil)
+                        (native-c-free scratch)
+                        (if (fx= rc 0) (fail 3 6 0) (fail rc 0 msg)))
+                      h))))))))))
+
+  ;; Reject missing paths and embedded NUL before copying into a C string.
+  (def open-text ((path (? str)) (weights i64) (ctx i64) (threads i64) (ceiling int) (no-avail i64)) -> i64 !ffi
+    (if (or (null path) (fx>= (bytes-find-byte path 0 0) 0))
+      (fail 1 31 0)
+      (open-path path weights ctx threads ceiling no-avail)))
+
+  ;; Invalidate the handle under the table lock before freeing its model and scratch.
+  (def close ((h i64)) -> i64 !ffi
+    (let ((scratch (lookup h 2)))
+      (if (= scratch -1) -1
+        (progn (native-c-close (ffi-read-ptr scratch 0)) (native-c-free scratch) (clear-error)))))
+
+  ;; Decode the whole prompt and call the kernel with a single temporary allocation.
+  ;; For Alien text, put the NUL-terminated copy after the aligned token array.
+  (def- prefill-common ((h i64) (hex int) (text (? str)) (n i64)) -> i64 !ffi
+    (if (or (and (= hex 0) (null text)) (fx<= n 0) (fx> n 131072)) (fail 1 7 0)
+      (let* ((nbytes (if (null text) 0 (len text))) (token-bytes (fx* 4 n))
+             (alloc-bytes (if (null text) token-bytes (fx+ token-bytes (fx+ nbytes 1)))))
+        (native-c-check-input hex 0)
+        (with-slot-buffer h scratch toks alloc-bytes
+          (let ((buf (if (null text) hex (ffi-ptr-add toks token-bytes))))
+            (if (and (not (null text)) (fx> nbytes 0)) (ffi-write-bytes buf nbytes text) 0)
+            (let ((status (native-c-hex buf (fx+ (fx* 8 n) 1) toks token-bytes n 1)))
+              (if (fx= status 0)
+                (let* ((m (ffi-read-ptr scratch 0)) (err (ffi-ptr-add scratch 56))
+                       (rc (native-c-prefill m toks n err)))
+                  (finish-buffer h toks rc (ffi-read-ptr err 8) 0))
+                (reject-buffer h toks 1 (if (fx= status 2) 9 8)))))))))
+
+  ;; Decode a caller-owned NUL-terminated prompt.
+  (def prefill-hex ((h i64) (hex int) (n i64)) -> i64 !ffi (prefill-common h hex nil n))
+
+  ;; Decode an Alien hex string without borrowing a pointer into the Alien heap.
+  (def prefill-text ((h i64) (hex str) (n i64)) -> i64 !ffi (prefill-common h 0 hex n))
+
+  ;; Share the allocation-free append, reset and VAD reset lifetime.
+  (def- simple-op ((h i64) (op i64) (arg i64)) -> i64 !ffi
+    (if (not (i32-ok arg)) (set-arg-err)
+      (with-slot h scratch
+        (let* ((m (ffi-read-ptr scratch 0)) (err (ffi-ptr-add scratch 56))
+               (rc (case op (0 (native-c-append m arg err)) (1 (native-c-reset m arg err)) (else (native-c-vad-reset m err)))))
+          (finish h rc (ffi-read-ptr err 8) 0)))))
+
+  ;; Append one token to the acquired model.
+  (def append-token ((h i64) (tok i64)) -> i64 !ffi (simple-op h 0 tok))
+  ;; Reset text state to the requested position.
+  (def reset ((h i64) (keep i64)) -> i64 !ffi (simple-op h 1 keep))
+  ;; Reset recurrent VAD state.
+  (def vad-reset ((h i64)) -> i64 !ffi (simple-op h 2 0))
+
+  ;; Write IEEE-754 doubles without converting their values.
+  (def- sampling-f64 ((h i64) (temp f64) (k i64) (p f64) (min-p f64) (rp f64)
+                      (lo i64) (hi i64) (advance bool)) -> i64 !ffi
+    (if (not (and (word-ok k) (word-ok lo) (word-ok hi))) (set-arg-err)
+      (with-slot h scratch
+        (let ((sampling (ffi-ptr-add scratch 8)))
+          (ffi-write-f64 sampling 0 temp)
+          (ffi-write-i32 sampling 8 k)
+          (ffi-write-f64 sampling 16 p)
+          (ffi-write-f64 sampling 24 min-p)
+          (ffi-write-f64 sampling 32 rp)
+          (ffi-write-i32 sampling 40 lo)
+          (ffi-write-i32 sampling 44 hi)
+          (let* ((m (ffi-read-ptr scratch 0)) (out (ffi-ptr-add scratch 100)) (err (ffi-ptr-add scratch 56))
+                 (rc (if advance (native-c-decode m sampling out err) (native-c-sample m sampling out err))))
+            (finish h rc (ffi-read-ptr err 8) (if (fx= rc 0) (ffi-read-i32 out 0) -1)))))))
+
+  ;; Use integer-only conversion to leave signaling NaNs out of the FP environment.
+  (def- sampling-bits ((h i64) (temp i64) (k i64) (p i64) (min-p i64) (rp i64)
+                       (lo i64) (hi i64) (advance bool)) -> i64 !ffi
+    (if (not (and (word-ok temp) (word-ok k) (word-ok p) (word-ok min-p) (word-ok rp) (word-ok lo) (word-ok hi)))
+      (set-arg-err)
+      (with-slot h scratch
+        (let ((bits (ffi-ptr-add scratch 72)) (sampling (ffi-ptr-add scratch 8)))
+          (ffi-write-i32 bits 0 temp)
+          (ffi-write-i32 bits 4 k)
+          (ffi-write-i32 bits 8 p)
+          (ffi-write-i32 bits 12 min-p)
+          (ffi-write-i32 bits 16 rp)
+          (ffi-write-i32 bits 20 lo)
+          (ffi-write-i32 bits 24 hi)
+          (native-c-sampling bits 28 sampling 48)
+          (let* ((m (ffi-read-ptr scratch 0)) (out (ffi-ptr-add scratch 100)) (err (ffi-ptr-add scratch 56))
+                 (rc (if advance (native-c-decode m sampling out err) (native-c-sample m sampling out err))))
+            (finish h rc (ffi-read-ptr err 8) (if (fx= rc 0) (ffi-read-i32 out 0) -1)))))))
+
+  ;; Sample without advancing, using floating-point parameters.
+  (def sample ((h i64) (temp f64) (k i64) (p f64) (min-p f64) (rp f64) (lo i64) (hi i64)) -> i64 !ffi
+    (sampling-f64 h temp k p min-p rp lo hi nil))
+  ;; Sample and advance using floating-point parameters.
+  (def decode ((h i64) (temp f64) (k i64) (p f64) (min-p f64) (rp f64) (lo i64) (hi i64)) -> i64 !ffi
+    (sampling-f64 h temp k p min-p rp lo hi t))
+  ;; Sample without advancing, using unsigned binary32 words.
+  (def sample-bits ((h i64) (temp i64) (k i64) (p i64) (min-p i64) (rp i64) (lo i64) (hi i64)) -> i64 !ffi
+    (sampling-bits h temp k p min-p rp lo hi nil))
+  ;; Sample and advance using unsigned binary32 words.
+  (def decode-bits ((h i64) (temp i64) (k i64) (p i64) (min-p i64) (rp i64) (lo i64) (hi i64)) -> i64 !ffi
+    (sampling-bits h temp k p min-p rp lo hi t))
+
+  ;; Read vocabulary through ampk_logits, which may return no active logits.
+  (def vocab ((h i64)) -> i64 !ffi
+    (let ((n (with-slot h scratch
+               (let ((out (ffi-ptr-add scratch 100)))
+                 (ffi-write-i32 out 0 0)
+                 (native-c-logits (ffi-read-ptr scratch 0) out)
+                 (finish h 0 0 (ffi-read-i32 out 0))))))
+      (if (fx< n 0) 0 n)))
+
+  ;; Read one word from a borrowed kernel result while the handle remains busy.
+  (defmacro read-word (handle p i n diagnostic-id)
+    `(let* ((words ,p) (extent ,n)
+            (value (native-c-slice words (if (and (not (= words 0)) (fx> extent 0)) (fx* 4 extent) 0) ,i extent 0 1)))
+       (if (fx< value 0) (reject ,handle 1 ,diagnostic-id) (finish ,handle 0 0 value))))
+
+  ;; Return one logit as unsigned binary32 bits.
+  (def logit-bits ((h i64) (i i64)) -> i64 !ffi
+    (with-slot h scratch
+      (let ((out (ffi-ptr-add scratch 100)))
+        (ffi-write-i32 out 0 0)
+        (let ((p (native-c-logits (ffi-read-ptr scratch 0) out))) (read-word h p i (ffi-read-i32 out 0) 10)))))
+
+  ;; Return one embedding component as unsigned binary32 bits.
+  (def embed-bits ((h i64) (i i64)) -> i64 !ffi
+    (with-slot h scratch
+      (let ((m (ffi-read-ptr scratch 0))) (read-word h (ffi-read-ptr m 2216) i (ffi-read-i32 m 3648) 11))))
+
+  ;; Return one tokenizer output ID from the bounce buffer.
+  (def tok-out ((h i64) (i i64)) -> i64 !ffi
+    (with-slot h scratch
+      (let ((m (ffi-read-ptr scratch 0))) (read-word h (ffi-read-ptr m 2168) i (ffi-read-i32 m 3644) 12))))
+
+  ;; Read a token extent or one byte from the tokenizer without retaining the borrowed pointer.
+  (def- token-query ((h i64) (tok i64) (i i64) (byte-mode i64)) -> i64 !ffi
+    (if (not (i32-ok tok)) (set-arg-err)
+      (with-slot h scratch
+        (let* ((out (ffi-ptr-add scratch 8)) (n (ffi-ptr-add scratch 16)))
+          (ffi-write-ptr out 0 0)
+          (let* ((rc (native-c-token (ffi-read-ptr scratch 0) tok out n)) (p (ffi-read-ptr out 0))
+                 (extent (if (and (fx= rc 0) (not (= p 0))) (ffi-read-i64-fx n 0) 0))
+                 (value (native-c-slice p extent i byte-mode rc 0)))
+            (if (fx< value 0)
+              (reject h (if (fx= rc 0) 1 rc) (if (fx= byte-mode 0) 13 14))
+              (finish h 0 0 value)))))))
+
+  ;; Return the native byte count, or the negative tokenizer status.
+  (def token-len ((h i64) (tok i64)) -> i64 !ffi (token-query h tok 0 0))
+  ;; Return one unsigned byte at the requested offset.
+  (def token-byte ((h i64) (tok i64) (i i64)) -> i64 !ffi (token-query h tok i 1))
+
+  ;; Reuse the model's bounce buffer. Allocate a copy only for Alien text.
+  (def- tokenize-common ((h i64) (text int) (n i64) (flags i64) (str-in (? str))) -> i64 !ffi
+    (native-c-check-input text flags)
+    (with-slot h scratch
+      (let* ((m (ffi-read-ptr scratch 0)) (out (ffi-read-ptr m 2168)))
+        (cond
+          ((or (fx< n 0) (and (fx> n 0) (= text 0) (null str-in)))
+           (ffi-write-i32 m 3644 0) (reject h 1 15))
+          ((= out 0) (ffi-write-i32 m 3644 0) (reject h 8 16))
+          (else
+           (let ((buf (if (null str-in) text (native-c-calloc 1 (fx+ n 1)))))
+             (if (and (not (null str-in)) (= buf 0)) (reject h 3 30)
+               (progn
+                 (if (and (not (null str-in)) (fx> n 0)) (ffi-write-bytes buf n str-in) 0)
+                 (let* ((count (ffi-ptr-add scratch 100)) (err (ffi-ptr-add scratch 56))
+                        (rc (native-c-tokenize m buf n flags out 16384 count err))
+                        (value (if (fx= rc 0) (ffi-read-i32 count 0) 0))
+                        (msg (ffi-read-ptr err 8)))
+                   (ffi-write-i32 m 3644 value)
+                   (if (null str-in) nil (native-c-free buf))
+                   (finish h rc msg value))))))))))
+
+  ;; Tokenize a caller-owned UTF-8 buffer.
+  (def tokenize-utf8 ((h i64) (text int) (n i64) (flags i64)) -> i64 !ffi
+    (tokenize-common h text n flags nil))
+
+  ;; Tokenize an Alien string from a transient native copy.
+  (def tokenize-text ((h i64) (text str) (flags i64)) -> i64 !ffi
+    (tokenize-common h 0 (len text) flags text))
+
+  ;; Keep the NUL-terminated hex and the optional aligned VAD scratch in one allocation.
+  (def- pcm-text ((h i64) (hex str) (n i64) (vad bool)) -> i64 !ffi
+    (let ((nbytes (len hex)) (prefix (if vad 2048 0)))
+      (with-slot h scratch
+        (let* ((m (ffi-read-ptr scratch 0))
+               (meta (ffi-read-ptr m 672)) (pcm (ffi-read-ptr m 2192))
+               (status (native-c-media (if vad 1 0) (ffi-read-u32 meta 0) (if (= pcm 0) 0 1)
+                         1 n (ffi-read-u32 meta 92))))
+          (cond
+            ((fx= status 1) (reject h 4 (if vad 21 22)))
+            ((not (fx= status 0)) (reject h 1 (if vad 23 24)))
+            (t
+             (let ((buf (native-c-calloc 1 (fx+ prefix (fx+ nbytes 1)))))
+               (if (= buf 0) (reject h 3 30)
+                 (let ((text (ffi-ptr-add buf prefix)) (out (if vad buf pcm)))
+                   (if (fx> nbytes 0) (ffi-write-bytes text nbytes hex) 0)
+                   (case (native-c-hex text (fx+ (fx* 8 n) 1) out (fx* 4 n) n 1)
+                     (0 (let* ((err (ffi-ptr-add scratch 56)) (prob (ffi-ptr-add scratch 100))
+                               (rc (if vad (native-c-vad m out prob err) (native-c-audio m out n err))))
+                          (finish-buffer h buf rc (ffi-read-ptr err 8)
+                                         (if (and vad (fx= rc 0)) (ffi-read-u32 prob 0) 0))))
+                     (2 (reject-buffer h buf 1 (if vad 19 20)))
+                     (else (reject-buffer h buf 1 (if vad 17 18)))))))))))))
+
+  ;; Feed PCM to the Whisper encoder.
+  (def audio-encode-hex ((h i64) (hex str) (n i64)) -> i64 !ffi (pcm-text h hex n nil))
+  ;; Feed a fixed 512-sample VAD window.
+  (def vad-step-hex ((h i64) (hex str)) -> i64 !ffi (pcm-text h hex 512 t))
+
+  ;; Admit and embed RGB8 in one slot acquisition. Source is native RGB (0), Alien RGB (1), or native hex (2).
+  (def- image-common ((h i64) (data int) (length i64) (text (? str)) (w i64) (height i64) (source i64)) -> i64 !ffi
+    (native-c-check-input data 0)
+    (with-slot h scratch
+      (let* ((m (ffi-read-ptr scratch 0))
+             (meta (ffi-read-ptr m 672))
+             (ready (and (not (fx= (ffi-read-u32 m 2468) 0))
+                         (not (= (ffi-read-ptr m 2200) 0)) (not (= (ffi-read-ptr m 2216) 0))
+                         (not (fx= (ffi-read-i64-fx m 960) 0))))
+             (has-in (if (and (= data 0) (null text)) 0 1))
+             (status (native-c-media 2 (ffi-read-u32 meta 0) (if ready 1 0) has-in w height))
+             (hex (fx= source 2)) (owned (not (fx= source 0))))
+        (cond
+          ((fx= status 1) (reject h 4 25))
+          ((not (fx= status 0)) (reject h 1 (if hex 26 27)))
+          (else
+           (let* ((n (fx* 3 (fx* w height))) (chars (fx* n 2))
+                  (check (if hex (native-c-hex data (fx+ chars 1) 0 0 chars 0) 0)))
+             (cond
+               ((not (fx= check 0)) (reject h 1 (if (fx= check 2) 28 29)))
+               ((and (not hex) (not (fx= length n))) (reject h 1 27))
+               (else
+                (let ((rgb (if owned (native-c-calloc 1 n) data)))
+                  (cond
+                    ((= rgb 0) (reject h 3 30))
+                    ((and hex (not (fx= (native-c-hex data chars rgb n n 3) 1)))
+                     (reject-buffer h rgb 1 29))
+                    (else
+                     (if (null text) 0 (ffi-write-bytes rgb n text))
+                     (let* ((out (ffi-ptr-add scratch 8)) (dim (ffi-ptr-add scratch 100)) (err (ffi-ptr-add scratch 56))
+                            (rc (native-c-image m rgb n w height (fx* w 3) out dim err))
+                            (value (if (fx= rc 0) (ffi-read-i32 dim 0) 0))
+                            (msg (ffi-read-ptr err 8)))
+                       (ffi-write-i32 m 3648 value)
+                       (if owned (native-c-free rgb) nil)
+                       (finish h rc msg value)))))))))))))
+
+  ;; Decode the full RGB8 buffer in memory, up to 50,331,648 bytes at 4096 x 4096.
+  (def image-embed-hex ((h i64) (hex int) (w i64) (height i64)) -> i64 !ffi
+    (image-common h hex 0 nil w height 2))
+
+  ;; Copy tightly packed Alien RGB8 and free its native copy before returning.
+  (def image-embed-text ((h i64) (rgb str) (w i64) (height i64)) -> i64 !ffi
+    (image-common h 0 (len rgb) rgb w height 1))
+
+  ;; Validate and embed a tightly packed native RGB buffer.
+  (def image-embed-raw ((h i64) (rgb int) (n i64) (w i64) (height i64)) -> i64 !ffi
+    (image-common h rgb n nil w height 0)))

@@ -237,11 +237,8 @@
               (list "ampk_validate_prefix ampk_validate_tensors ampk_validate_plan ampk_validate_plan_full"
                     " ampk_plan_work_bytes ampk_per_thread_scratch ampk_compute_layout ampk_init_roles"
                     " ampk_validate_tokenizer ampk_prefill ampk_append ampk_sample ampk_decode ampk_reset"
-                    " ampk_logits ampk_token_bytes ampk_tokenize ampk_verify_hash ampk_ffi_open ampk_ffi_close"
-                    " ampk_ffi_prefill_hex ampk_ffi_append ampk_ffi_sample ampk_ffi_decode ampk_ffi_sample_bits"
-                    " ampk_ffi_decode_bits ampk_ffi_reset ampk_ffi_vocab ampk_ffi_logit_bits ampk_ffi_token_len"
-                    " ampk_ffi_token_byte ampk_ffi_tokenize_utf8 ampk_ffi_tok_out ampk_ffi_set_arg_err"
-                    " ampk_ffi_last_err ampk_ffi_last_err_len ampk_ffi_last_err_byte ampk_fenv_call"
+                    " ampk_logits ampk_token_bytes ampk_tokenize ampk_verify_hash"
+                    " ampk_fenv_call"
                     " ampk_fenv_enter ampk_fenv_leave ampk_fenv_read"))))))
 
   ;; The wasm-ld exports of the speech profile: the text set plus Wave 5 speech and Whisper.
