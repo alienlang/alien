@@ -1993,13 +1993,15 @@
   (let ((pforms (xa-mod-localize-gen-privs (xa-prep-forms-opts uforms need-embed (at opts 6)) pm)))
     (xa-air-prep-head-scan pforms (xa-air-shake-mk-info mod-info0 (at opts 5) pforms) opts mod0 std-roots has-user-std)))
 
-;; Head stage 4: scan `pforms` into a checked module, then run the OTel stage and the shake.
+;; Head stage 4: scan `pforms` into a checked module, then run the OTel stage and the shake. A Windows ACR build seals its hook
+;; stubs in between, so nothing that infers or optimizes ever sees their portable bodies.
 (def- xa-air-prep-head-scan (pforms mod-info opts mod0 std-roots has-user-std) (!jit !try)
   (let ((shk (at opts 0)))
     (xa-air-prep-head-shake
-      (xa-otel-frontend-stage
-        (xa-check-unique-mod (xa-check-fn-caps-mod (xa-rstl-lower-cmod (xa-scan-top-loop-pre pforms mod0)) (null shk)))
-        nil nil)
+      (xa-acr-seal-source
+        (xa-otel-frontend-stage
+          (xa-check-unique-mod (xa-check-fn-caps-mod (xa-rstl-lower-cmod (xa-scan-top-loop-pre pforms mod0)) (null shk)))
+          nil nil))
       mod-info opts std-roots has-user-std)))
 
 ;; Head stage 5: shake `mod1o`, check or defer the dropped user functions, check caps, and build the `-O2` table.

@@ -1,0 +1,80 @@
+;;; tests/multi_target/fixtures/win64_acr_dead_hooks/dead.aln -- every ACR runtime hook and dirty I/O call, called only in dead code
+;;; Each helper below is named in xa-cli-main, so it survives the source-level shake, but no call of it can run. The optimizer proves that
+;;; in different passes: a false comparison of constants, a type test of a constant, a branch on a known local, and code after an error.
+;;; A Windows build once refused such a program, because the runtime hook of a removed helper had no call left to rewrite.
+;;; Usage: compile with alien --acr; the suite win64_parity/win64_acr_dead_hooks_parity_test.aln runs it on both targets.
+
+(import acr_ets :as ets)
+(import acr_linear :as lin)
+(import acr_net :as net)
+(import acr_otp :only (acr-otp-self-check))
+(import acr_ref :as ref)
+(import acr_supervisor :as sup)
+
+;; The reported program: a datagram receive that the program reaches only through a false branch.
+(def- receive ((fd i64)) -> any !io (net/acr-udp-recv-from fd 128 20))
+
+(def- udp ((fd i64) (host str)) -> any !io
+  (list (net/acr-udp-bind host 0) (net/acr-udp-bind-opt host 0) (net/acr-udp-send-to fd host 9 "x" 10) (net/acr-udp-recv-from-opt fd 64 10)
+        (net/udp-recv-batch fd 64 4 10) (net/udp-send-batch fd host 9 (list "a" "b") 10) (net/acr-udp-set-gro fd t)
+        (net/acr-udp-send-gso fd host 9 "abcd" 2 10) (net/acr-udp-recv-gro fd 64 10) (net/acr-udp-close fd)))
+
+(def- tcp ((fd i64) (host str)) -> any !io
+  (list (net/acr-tcp-listen 0) (net/acr-tcp-listen-reuseport-opt 0) (net/acr-tcp6-listen 0) (net/acr-tcp6-listen-reuseport-opt 0)
+        (net/acr-tcp-accept-opt fd 10) (net/acr-tcp-connect-opt host 9 10) (net/acr-tcp6-connect-opt "::1" 9 10) (net/acr-tcp-read-opt fd 16 10)
+        (net/acr-tcp-write-opt fd "data" 10) (net/acr-tcp-peer-addr fd) (net/acr-tcp-owner-cas fd 0 0 1) (net/acr-tcp-close fd)))
+
+(def- transfer ((fd i64) (path str)) -> any (!io !fs-ro)
+  (list (net/acr-net-sendfile fd path 0 10 10) (net/acr-net-sendfile-with-head fd "head" path 0 10 10)
+        (net/acr-net-sendfile-status fd "head" path 0 10 10)))
+
+;; Signals have no Windows routine. A live call of them is refused, but a dead one must not be.
+(def- names-and-signals ((name str)) -> any (!io !fs-ro !try)
+  (list (net/acr-dns-resolve name 10) (net/acr-monotonic-ns) (net/acr-signal-arm) (net/acr-signal-wait 10)))
+
+(def- supervision ((p pid)) -> any (!io !actors !try)
+  (list (sup/spawn-link (lambda () 1)) (sup/link p) (sup/unlink p) (sup/trap-exit t) (sup/exit-actor p 'kill) (ref/acr-make-ref)
+        (acr-otp-self-check)))
+
+;; The stubs of these calls are generic functions.
+(def- tables ((key str)) -> any (!io !actors)
+  (let ((table (ets/ets-new 2))) (list (ets/ets-put table key "value") (ets/ets-get table key))))
+
+(def- mailbox ((p pid)) -> any !actors
+  (progn (send p 1) (list (recv) (recv-timeout 5) (monitor p) (len (lin/recv-i64-vec 5)) (len (lin/recv-f64-vec 5)))))
+
+(def- files ((p str) (q str)) -> any !fs
+  (list (read-file p) (write-file p "x") (append-file p "y") (bytes-write-file "z" p 420) (sys-stat p) (sys-lstat p) (sys-mkdir q) (sys-rename p q)
+        (sys-rename-noreplace p q) (sys-readlink p) (sys-readdir q) (sys-readdir-result q) (sys-getcwd) (sys-unlink q)))
+
+(def- descriptors ((p str)) -> any (!io !fs)
+  (let ((fd (fd-open p 0 0)))
+    (list (fd-size fd) (fd-pread fd 4 0) (fd-pwrite fd "abcd" 0) (fd-fsync fd) (fd-fdatasync fd) (sys-fd-read-bytes fd 4)
+          (sys-fd-write-bytes fd "abcd" 0 4) (fd-close fd))))
+
+(def- processes ((program str)) -> any (!io !exec)
+  (let ((h (proc-spawn (list program))))
+    (list (sys-exec (list program) "") (proc-write h "x") (proc-read-line h) (proc-wait h) (read-line))))
+
+;; The suite replaces this line by a chain of functions that is long enough for the parallel front half of the compiler.
+(def- padding ((x i64)) -> i64 (fx+ x 1))
+
+;; Whether the dead branch ran, which nothing may change.
+(def- branches ((me pid)) -> (list any) (!io !fs !exec !actors !try)
+  (list (if (fx= 0 1) (receive 42) 'a)
+        (if (stringp 42) (udp 42 "127.0.0.1") 'b)
+        (let ((n 42)) (if (fx< n 0) (tcp n "127.0.0.1") 'c))
+        (if (equal "yes" "no") (transfer 42 "absent") 'd)
+        (if nil (names-and-signals "localhost") 'e)
+        (if (null (list 1)) (supervision me) 'f)
+        (cond ((fx> 1 2) (mailbox me)) ((fx> 2 3) (tables "key")) (t 'g))
+        (if (fx= 0 1) (files "p" "q") 'h)
+        (if (stringp 42) (descriptors "p") 'i)
+        (at (xa-try (lambda () (progn (error "stop") (processes "absent")))) 1)))
+
+(def xa-cli-main () -> i64 (!io !fs !exec !actors !try)
+  (print (branches (self)))
+  (print "padding" (padding 1))
+  (print "No runtime call above was allowed to run, and none has to be linked.")
+  (print "complete")
+  0)

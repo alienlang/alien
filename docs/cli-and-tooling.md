@@ -1817,7 +1817,8 @@ The unified driver ([`tools/xa_cli.aln`](../tools/xa_cli.aln)) wraps compilation
 - **`--fmt-check`:** Check if `--file` needs formatting (implies `--fmt`; exits non-zero on diff).
 - **`--expand-macros`, `--macroexpand`:** Expand pure `defmacro` forms in `--file` via native sandbox (stdout or `--out <path>`).
 - **`--no-macro-cache`:** Bypass both tiers of the [macro expansion cache](#macro-expansion-cache).
-- **`--emit-air`:** Emit verified AIR-H IR for `--file` (stdout or `--out <path>`).
+- **`--emit-air`:** Emit verified AIR-H IR for `--file` (stdout or `--out <path>`). With `--acr --target win64`, emit the module
+  that such a build optimizes, in which each ACR runtime hook already is its runtime call.
 - **`--emit-air-l`:** Emit verified AIR-L IR for `--file` (stdout or `--out <path>`).
 - **`--setup-git-diff <alien-h\|py\|js\|ts\|rust\|go\|erl>`:** Configure Git `diff.alien.textconv` + `.gitattributes` atomically for `*.aln` and `*.als`.
 

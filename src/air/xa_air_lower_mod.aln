@@ -2581,7 +2581,9 @@
         (defs (nth 1 sd)))
     (if (or (not (null (xa-cmod-trace-fn cmod))) (xa-cmod-no-typecheck-p cmod))
       (list fn-sigs (xa-vlin-sv-strip-defs defs cmod))
-      (let* ((locals (xa-cmod-xcmlocals cmod)) (exports (xa-air-l-cw-export-set (xa-cmod-xcmexports cmod) (map)))
+      ;; An ACR hook stub counts as exported: its callers and its runtime routine keep the boxed convention and all guards.
+      (let* ((locals (xa-cmod-xcmlocals cmod))
+             (exports (xa-acr-hook-stubs defs cmod (xa-air-l-cw-export-set (xa-cmod-xcmexports cmod) (map))))
              (cands0 (xa-air-l-cw-cands defs locals exports tfn (map)))
              (dset (if (xa-air-l-dual-on-p cmod) (xa-air-l-dual-cands defs locals exports fn-sigs cmod tfn cands0 (map)) (map)))
              (cands (xa-air-l-dual-merge (map-keys dset) dset cands0)))

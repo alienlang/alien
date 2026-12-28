@@ -897,9 +897,19 @@
       (equal k "pgo-profile")
       (equal k "json") (equal k "assemble")))
 
+;; True for --emit-air of a Windows x64 --acr build, which prints the module that --out-obj would optimize.
+(def xac-acr-emit-air-p ((opts xac-Opts)) -> bool
+  (if (and (get opts "emit-air") (get opts "acr") (xac-windows-target-p opts)) t nil))
+
+;; Whitelist option keys permitted alongside --emit-air of a Windows x64 --acr build: those that the build itself takes.
+(def- xac-acr-emit-air-allowed-key-p ((k str)) -> bool
+  (or (equal k "acr") (equal k "runtime-set") (equal k "target") (equal k "target-set")
+      (and (xac-emit-air-allowed-key-p k)
+           (not (or (equal k "caps") (equal k "no-shake") (equal k "opt-size") (equal k "otel"))))))
+
 ;; Find the first active CLI option key incompatible with --emit-air / --emit-air-l.
 (def xac-emit-air-bad-key ((ks xac-StrList) (opts xac-Opts)) -> any
-  (xac-find-bad-opt-key ks opts xac-emit-air-allowed-key-p))
+  (xac-find-bad-opt-key ks opts (if (xac-acr-emit-air-p opts) xac-acr-emit-air-allowed-key-p xac-emit-air-allowed-key-p)))
 
 ;; Reject mutually exclusive or unsupported flag combinations with --emit-air / --emit-air-l.
 (def xac-emit-air-conflict-err ((opts xac-Opts)) -> any
@@ -961,7 +971,8 @@
                  (if (not (null perr))
                    (progn (xac-cleanup-bundle bpair) (xac-err-opts opts stage perr 1 t0))
                    (let* ((entry (cond ((and is-l (not (null pgo-p))) "xa-pgo-emit-air-l-text")
-                                       (is-l "xa-emit-air-l-text") (t "xa-emit-air-text")))
+                                       (is-l "xa-emit-air-l-text") ((xac-acr-emit-air-p opts) "xa-acr-win64-emit-air-text")
+                                       (t "xa-emit-air-text")))
                           (cmd0 (list compiler "--call" entry
                                       "--aln-file-arg" work-path
                                       "--args" (xac-emit-air-args-str opts)

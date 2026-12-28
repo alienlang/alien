@@ -1,0 +1,118 @@
+;;; tests/multi_target/fixtures/win64_acr_dead_hooks/live.aln -- the calls of dead.aln, alive, beside dead calls of the same hooks
+;;; Every call here must reach its runtime routine, and removing the dead twin must not take the live one with it.
+;;; Usage: compile with alien --acr; the suite win64_parity/win64_acr_dead_hooks_parity_test.aln runs it on both targets.
+
+(import acr_linear :as lin)
+(import acr_net :as net)
+(import acr_ref :as ref)
+(import acr_supervisor :as sup)
+
+;; Stop at the first wrong result.
+(def- check ((label str) (ok bool)) -> bool !io (if ok (progn (print "ok" label) t) (error (cat "FAIL " label))))
+
+;; A call in a branch that is never taken, beside the live calls below.
+(defmacro dead (call) `(if (fx= 0 1) ,call nil))
+
+(def- opened ((b (? (pair i64 i64)))) -> (pair i64 i64) (if (null b) (error "FAIL cannot open a socket") b))
+
+;; A connected socket.
+(def- connected ((fd (? i64))) -> i64 (if (null fd) (error "FAIL cannot connect") fd))
+
+(def- payloads ((ds (list (pair str (pair str (list i64)))))) -> (list str)
+  (if (null ds) nil (cons (car (car ds)) (payloads (cdr ds)))))
+
+;; Receive batches until want datagrams are there.
+(def- gather ((fd i64) (want i64) (acc (list str))) -> (list str) !io
+  (if (fx<= want 0) acc
+    (let ((ds (net/udp-recv-batch fd 64 8 5000)))
+      (if (null ds) acc (gather fd (fx- want (len ds)) (append acc (payloads ds)))))))
+
+(def- udp () -> bool !io
+  (let* ((a (opened (net/acr-udp-bind-opt "127.0.0.1" 0))) (b (opened (net/acr-udp-bind-opt "127.0.0.1" 0))) (fa (car a)) (fb (car b)))
+    (dead (net/acr-udp-recv-from fa 128 20))
+    (dead (net/udp-recv-batch fa 64 4 20))
+    (check "udp receive waits" (null (net/acr-udp-recv-from-opt fb 64 20)))
+    (check "udp send" (equal (net/acr-udp-send-to-opt fa "127.0.0.1" (cdr b) "hello" 1000) 5))
+    (check "udp receive" (equal (net/acr-udp-recv-from-opt fb 64 5000) (list "hello" "127.0.0.1" (cdr a))))
+    (check "udp send batch" (fx= (net/udp-send-batch fa "127.0.0.1" (cdr b) (list "a" "" "ccc") 1000) 3))
+    (check "udp receive batch" (equal (gather fb 3 nil) (list "a" "" "ccc")))
+    ;; Only some systems have the offloads, so their results are not compared.
+    (net/acr-udp-set-gro fb t)
+    (net/acr-udp-send-gso fa "127.0.0.1" 0 "abcd" 2 0)
+    (check "udp send one" (equal (net/acr-udp-send-to-opt fa "127.0.0.1" (cdr b) "whole" 1000) 5))
+    (check "udp receive gro" (equal (payloads (net/acr-udp-recv-gro fb 64 5000)) (list "whole")))
+    (net/acr-udp-close fa)
+    (net/acr-udp-close fb)
+    (check "udp closed" (null (net/acr-udp-send-to-opt fa "127.0.0.1" (cdr b) "x" 0)))))
+
+;; Read exactly n bytes, or fewer at the end of the stream.
+(def- take ((fd i64) (n i64) (acc str)) -> str !io
+  (if (fx<= n 0) acc
+    (let ((r (net/acr-tcp-read-opt fd n 5000))) (if (or (null r) (equal r "")) acc (take fd (fx- n (len r)) (cat acc r))))))
+
+(def- tcp ((path str)) -> bool (!io !fs)
+  (let* ((r (opened (net/acr-tcp-listen-reuseport-opt 0))) (l (opened (net/acr-tcp-listen-opt 0))) (c (connected (net/acr-tcp-connect-opt "127.0.0.1" (cdr l) 5000)))
+         (s (connected (net/acr-tcp-accept-opt (car l) 5000))))
+    (check "tcp close unused" (net/acr-tcp-close (car r)))
+    (check "tcp owner of a bad handle" (not (net/acr-tcp-owner-cas -5 0 0 1)))
+    (dead (net/acr-net-sendfile c path 0 4 20))
+    (dead (net/acr-tcp-read-opt c 4 20))
+    (check "tcp write" (equal (net/acr-tcp-write-opt c "ping" 1000) 4))
+    (check "tcp read" (equal (take s 4 "") "ping"))
+    (check "tcp peer" (equal (sub (or (net/acr-tcp-peer-addr s) "none") 0 9) "127.0.0.1"))
+    (write-file path "0123456789")
+    (check "tcp sendfile" (equal (net/acr-net-sendfile-with-head s "head:" path 2 6 5000) 11))
+    (check "tcp sendfile bytes" (equal (take c 11 "") "head:234567"))
+    (check "tcp close" (and (net/acr-tcp-close s) (equal (take c 1 "") "")))
+    (net/acr-tcp-close c)
+    (net/acr-tcp-close (car l))
+    (check "tcp closed" (null (net/acr-tcp-write-opt c "x" 0)))))
+
+(def- files ((p str) (q str)) -> bool (!io !fs)
+  (progn
+    (dead (read-file q))
+    (dead (sys-rename-noreplace p q))
+    (check "write" (progn (write-file p "one") (append-file p "two") (equal (read-file p) "onetwo")))
+    (check "bytes write" (progn (bytes-write-file "abcdef" p 420) (equal (read-file p) "abcdef")))
+    (check "stat" (and (pairp (sys-stat p)) (pairp (sys-lstat p)) (null (sys-stat q))))
+    (check "rename" (progn (sys-rename p q) (and (null (sys-stat p)) (fx= (sys-rename-noreplace q p) 0))))
+    (check "directory" (progn (sys-mkdir q) (null (sys-readdir-result q))))
+    (let ((fd (fd-open p 0 0)))
+      (dead (fd-pwrite fd "zz" 0))
+      (check "descriptor" (and (fx= (fd-size fd) 6) (equal (fd-pread fd 3 2) "cde") (fx= (u8-vec-ref (sys-fd-read-bytes fd 2) 1) 98)))
+      (fd-close fd))
+    (sys-unlink p)
+    (check "unlink" (null (sys-stat p)))))
+
+;; Answer one request, then crash with the supervisor link in place.
+(def- worker ((parent pid)) -> any !actors
+  (let ((_m (recv))) (send parent (list 'served)) (error "crash")))
+
+(def- actors ((me pid)) -> bool (!io !actors)
+  (progn
+    (dead (sup/exit-actor me 'kill))
+    (dead (lin/recv-f64-vec 5))
+    (sup/trap-exit t)
+    (let ((w (sup/spawn-link (lambda () -> any (worker me)))))
+      (send w 'go)
+      (check "served" (equal (recv-timeout 5000) (cons 'ok (list 'served))))
+      (check "linked exit" (let ((m (recv-timeout 5000))) (and (pairp m) (pairp (cdr m)) (equal (car (cdr m)) 'exit) (equal (nth 1 (cdr m)) w)))))
+    (let ((w (spawn worker (list me))))
+      (check "link and unlink" (and (sup/link w) (sup/unlink w)))
+      (monitor w)
+      (sup/exit-actor w 'kill)
+      (check "monitored exit" (let ((m (recv-timeout 5000))) (and (pairp m) (pairp (cdr m)) (equal (car (cdr m)) 'down)))))
+    (send me (i64-vec-from-list (list 1 2 3)))
+    (check "packed message" (equal (i64-vec-ref (lin/recv-i64-vec 5000) 2) 3))
+    (check "references differ" (not (equal (ref/acr-make-ref) (ref/acr-make-ref))))
+    (check "clock runs" (fx<= (net/acr-monotonic-ns) (net/acr-monotonic-ns)))))
+
+;; The arguments name a file and a directory that do not exist yet.
+(def xa-cli-main () -> i64 (!io !fs !actors)
+  (let ((av (cli-args)))
+    (udp)
+    (tcp (nth 0 av))
+    (files (nth 0 av) (nth 1 av))
+    (actors (self))
+    (print "complete")
+    0))

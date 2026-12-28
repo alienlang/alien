@@ -21,7 +21,7 @@
 ;; `__acr_rt_epoll_wait_fd` stay ordinary functions. The capability is the one the trusted stubs declare
 ;; (lib/acr_supervisor.aln: !actors, lib/acr_net.aln: !io, or the list ("io" "fs-ro") for the file transfer hook,
 ;; which opens paths) and the arity is the rt_acr_* routine's. Every routine here takes and returns tagged vals only.
-(def- xa-acr-p-hook-info (nm)
+(def xa-acr-p-hook-info (nm)
   (if (not (stringp nm))
     nil
     (let ((b (xa-acr-p-base-name nm)))
@@ -37,6 +37,11 @@
                    (ck (at tbl ci))
                    (cap (cond ((fx= ck 97) "actors") ((fx= ck 105) "io") (t (list "io" "fs-ro")))))
               (list (cat "rt_acr_" suf) cap (fx- (at tbl (fx+ ci 1)) 48)))))))))
+
+;; True when rt is exactly the name of the runtime routine of a hook stub. Each one returns a single tagged val.
+(def xa-acr-p-hook-rt-p (rt)
+  (and (stringp rt) (string-eq-at rt 0 "rt_acr_")
+       (let ((hk (xa-acr-p-hook-info (cat "__acr_rt_" (sub rt 7 (len rt)))))) (and (not (null hk)) (equal (car hk) rt)))))
 
 ;; Map a direct call/tailcall target to the hook triple of a stub that xa-acr-p-fn-name-set approved, or nil
 ;; for an ordinary function (user-fns maps ordinary functions to t and approved stubs to their triple).
@@ -245,23 +250,257 @@
     ((equal (str (car attrs)) "var-results") t)
     (t (xa-acr-p-var-results-p (cdr attrs)))))
 
-;; Fail closed unless hook stub fn (hook triple hk) declares hk's capability, takes exactly hk's arity of
-;; `val` parameters and returns one `val`. The stock effect checker then has required that capability of
-;; every direct caller, and a wrong-arity or unboxed f64 stub can no longer hand the rt_acr_* routine an
-;; unset or wrong-class argument register (or read its result from the wrong register class).
-(def- xa-acr-p-check-hook-stub (fn hk)
+;; Why hook stub fn (hook triple hk) cannot stand for its rt_acr_* routine, or nil when it can: it must declare hk's
+;; capability, take exactly hk's arity of `val` parameters and return one `val`. The stock effect checker then has
+;; required that capability of every direct caller, and a wrong-arity or unboxed f64 stub can no longer hand the
+;; rt_acr_* routine an unset or wrong-class argument register (or read its result from the wrong register class).
+(def- xa-acr-p-hook-stub-bad (fn hk)
   (let ((nm (xa-air-fn-name fn)) (params (xa-air-fn-params fn)))
     (cond
       ((not (xa-acr-p-fn-declares-cap-p fn (nth 1 hk)))
-       (error (xa-cat4 "acr-pass: hook stub " nm " must declare !" (xa-acr-p-hook-cap-str (nth 1 hk)))))
+       (xa-cat4 "acr-pass: hook stub " nm " must declare !" (xa-acr-p-hook-cap-str (nth 1 hk))))
       ((not (fx= (xa-list-len params) (nth 2 hk)))
-       (error (cat "acr-pass: hook stub " nm " takes " (str (xa-list-len params)) " parameter(s), expected "
-                (str (nth 2 hk)))))
+       (cat "acr-pass: hook stub " nm " takes " (str (xa-list-len params)) " parameter(s), expected "
+         (str (nth 2 hk))))
       ((not (xa-acr-p-all-val-params-p params))
-       (error (xa-cat3 "acr-pass: hook stub " nm " must take only val parameters (no raw i64/f64 representation)")))
+       (xa-cat3 "acr-pass: hook stub " nm " must take only val parameters (no raw i64/f64 representation)"))
       ((or (not (xa-acr-p-val-rets-p (xa-air-fn-rets fn))) (xa-acr-p-var-results-p (xa-air-fn-attrs fn)))
-       (error (xa-cat3 "acr-pass: hook stub " nm " must return a single val (no raw i64/f64 representation)")))
-      (t t))))
+       (xa-cat3 "acr-pass: hook stub " nm " must return a single val (no raw i64/f64 representation)"))
+      (t nil))))
+
+;; Fail closed on a hook stub that xa-acr-p-hook-stub-bad rejects.
+(def- xa-acr-p-check-hook-stub (fn hk)
+  (let ((bad (xa-acr-p-hook-stub-bad fn hk))) (if (null bad) t (error bad))))
+
+;; Operands naming the parameters params, in order.
+(def- xa-acr-p-param-ops (params acc)
+  (if (null params) (reverse acc)
+    (xa-acr-p-param-ops (cdr params) (cons (list 'var (xa-air-v-param-name (car params))) acc))))
+
+;; Append the names of the variable operands ops to acc.
+(def- xa-acr-p-ops-name (ops acc)
+  (if (null ops) acc (xa-acr-p-ops-name (cdr ops) (cat acc "_" (str (xa-air-v-op-arg1 (car ops)))))))
+
+;; Sealing hook stubs, in Windows ACR builds only (xa-cmod-acr-hooks-p). The body of a stub is a placeholder for programs
+;; without the ACR runtime, and any fact taken from it is a lie here. It goes away in two steps. xa-acr-seal-source checks the
+;; stubs and drops the bodies as soon as the expanded program is scanned: before types are inferred, before -O2 rewrites the
+;; source and before calls are lowered, so no analysis ever sees one. xa-acr-p-seal-hooks then puts the runtime call into the
+;; AIR function, before any AIR pass runs. In between, the body is a receive, which has a result of unknown type and effects.
+
+;; True when definition nm is a hook stub that module cmod replaces by its runtime routine.
+(def xa-acr-hook-stub-p (nm cmod) (and (xa-cmod-acr-hooks-p cmod) (not (null (xa-acr-p-hook-info nm)))))
+
+;; Add the names of the replaced hook stubs among the lowering definitions defs to set acc.
+(def xa-acr-hook-stubs (defs cmod acc)
+  (if (or (null defs) (not (xa-cmod-acr-hooks-p cmod))) acc
+    (let ((nm (nth 0 (car defs)))) (xa-acr-hook-stubs (cdr defs) cmod (if (xa-acr-hook-stub-p nm cmod) (xa-sb-put nm t acc) acc)))))
+
+;; Definition records of names for the return count analysis: a declared count is final, and only a body can be counted.
+(def- xa-acr-src-retcnt-defs (names funs declared acc)
+  (if (null names) acc
+    (let* ((nm (car names)) (rec (xa-sb-get-val nm funs)) (dn (xa-sb-get-val nm declared)) (body (nth 3 rec)))
+      (xa-acr-src-retcnt-defs (cdr names) funs declared
+        (cons (list nm nil (cond (dn dn) ((null body) -1) (t 1)) 0 body nil nil nil (or (not (null dn)) (null body))
+                (xa-be-leaf-sp-ty-list (nth 2 rec) nil))
+          acc)))))
+
+;; Names of the definitions in funs that the expressions of stk mention. A local variable of the same name counts too, which only costs time.
+(def- xa-acr-src-callees (stk funs acc)
+  (if (null stk) (map-keys acc)
+    (let* ((x (car stk)) (nm (if (and (symbolp x) (not (null x))) (symbol-to-string x) nil)))
+      (cond ((pairp x) (xa-acr-src-callees (cons (car x) (cons (cdr x) (cdr stk))) funs acc))
+        ((and nm (xa-sb-has-p nm funs)) (xa-acr-src-callees (cdr stk) funs (put acc nm t)))
+        (t (xa-acr-src-callees (cdr stk) funs acc))))))
+
+;; Map callers with nm added to the callers of each of callees.
+(def- xa-acr-src-add-caller (callees nm callers)
+  (if (null callees) callers
+    (xa-acr-src-add-caller (cdr callees) nm (put callers (car callees) (cons nm (get callers (car callees)))))))
+
+;; Depth-first walk over the definitions that stk reaches: (order . callers) with the names, callers first, and the callers of each. The
+;; stack holds a name to enter, or a list of a name to leave, which has all its callees but those of a cycle in order already.
+(def- xa-acr-src-calls (stk funs seen order callers)
+  (cond ((null stk) (cons order callers))
+    ((pairp (car stk)) (xa-acr-src-calls (cdr stk) funs seen (cons (car (car stk)) order) callers))
+    ((has seen (car stk)) (xa-acr-src-calls (cdr stk) funs seen order callers))
+    (t (let* ((nm (car stk)) (callees (xa-acr-src-callees (nth 3 (xa-sb-get-val nm funs)) funs (map))))
+         (xa-acr-src-calls (xa-rev-prepend callees (cons (list nm) (cdr stk))) funs (put seen nm t) order
+           (xa-acr-src-add-caller callees nm callers))))))
+
+;; Append to queue the names that are not in set queued yet: (queue . queued), the queue newest first.
+(def- xa-acr-src-enqueue (names queue queued)
+  (cond ((null names) (cons queue queued)) ((has queued (car names)) (xa-acr-src-enqueue (cdr names) queue queued))
+    (t (xa-acr-src-enqueue (cdr names) (cons (car names) queue) (put queued (car names) t)))))
+
+;; Settle the counts of the definitions in names, then of those in later, newest first. Set queued holds both. Only a changed count
+;; puts the callers into the queue again, so a program costs time in proportion to its size, whatever the order of its definitions.
+(def- xa-acr-src-settle (names later queued recs callers counts)
+  (cond ((and (null names) (null later)) counts)
+    ((null names) (xa-acr-src-settle (reverse later) nil queued recs callers counts))
+    (t (let* ((nm (car names)) (d (get recs nm)) (rc (xa-sb-get-val nm counts)) (q (del queued nm))
+              (rc1 (if (or (nth 8 d) (fx< rc 0)) rc (xa-air-l-infer-fn-retcnt (nth 4 d) (nth 9 d) counts))))
+         (if (fx= rc rc1) (xa-acr-src-settle (cdr names) later q recs callers counts)
+           (let ((lq (xa-acr-src-enqueue (get callers nm) later q)))
+             (xa-acr-src-settle (cdr names) (car lq) (cdr lq) recs callers (xa-sb-put nm rc1 counts))))))))
+
+;; Definition records defs by name.
+(def- xa-acr-src-by-name (defs acc) (if (null defs) acc (xa-acr-src-by-name (cdr defs) (put acc (nth 0 (car defs)) (car defs)))))
+
+;; Number of values that each of the definitions stubs of module mod and all that they reach return, or -1 when only the call can tell. A
+;; stub returns what the function returns that it ends with, so this has to run while every body is still there.
+(def- xa-acr-src-retcnts (mod stubs)
+  (let* ((funs (xa-cmod-xcmfuns mod)) (oc (xa-acr-src-calls stubs funs (map) nil (map)))
+         (defs (xa-acr-src-retcnt-defs (car oc) funs (xa-nth-safe 5 (xa-cmod-cflags mod)) nil)) (names (reverse (car oc))))
+    (xa-acr-src-settle names nil (cdr (xa-acr-src-enqueue names nil (map))) (xa-acr-src-by-name defs (map)) (cdr oc)
+      (xa-air-l-fnsigs-to-retmap-defs defs (map)))))
+
+;; True when type code c is a float, also under the name of a newtype, which is not erased yet here, or of a chain of them. A generic
+;; newtype for a float is not seen here. Nothing goes wrong at run time then: the declared result goes away as for any other stub, so each
+;; caller tests what the routine returns.
+(def- xa-acr-src-f64-p (c stypes) (equal (if (xa-nt-code-p c) (xa-nte-name-code (xa-nt-code-name c) stypes) c) "f64"))
+
+;; Why source definition nm of module mod cannot stand for the runtime routine of hook triple hk, or nil when it can. counts holds the
+;; number of results of each definition. No routine returns a float, and a result that is updated in place has to be fresh, which only
+;; the packed receives promise. A parameter may be a float: it is passed boxed.
+(def- xa-acr-src-stub-bad (nm hk mod counts)
+  (let* ((funs (xa-cmod-xcmfuns mod)) (np (xa-list-len (nth 2 (xa-sb-get-val nm funs)))) (ce (xa-sb-get-val nm (xa-cmod-fncaps mod)))
+         (tt (xa-cmod-typtbl mod))
+         (uq (xa-uq-utbl-get nm (xa-cmod-utbl mod)))
+         (own (if (and (pairp uq) (pairp (cdr uq))) (cdr (cdr uq)) nil)))
+    (cond
+      ((not (xa-air-cap-allowed-p (xa-acr-p-hook-cap-mask (nth 1 hk)) (xa-acr-p-hook-cap-mask (if (pairp ce) (car ce) nil))))
+       (xa-cat4 "acr-pass: hook stub " nm " must declare !" (xa-acr-p-hook-cap-str (nth 1 hk))))
+      ((not (fx= np (nth 2 hk)))
+       (cat "acr-pass: hook stub " nm " takes " (str np) " parameter(s), expected " (str (nth 2 hk))))
+      ((and tt (xa-sb-get-val (cat " ?rest:" nm) (car (cdr tt))))
+       (xa-cat3 "acr-pass: hook stub " nm " must not take a variable number of arguments"))
+      ((or (not (equal (xa-sb-get-val nm counts) 1)) (and tt (xa-acr-src-f64-p (cdr (xa-sb-get-val nm (car tt))) (car (cdr tt)))))
+       (xa-cat3 "acr-pass: hook stub " nm " must return a single val (no raw i64/f64 representation)"))
+      ((not (or (null own) (and (equal own "i64-vec") (equal (car hk) "rt_acr_recv_i64_vec"))
+                (and (equal own "f64-vec") (equal (car hk) "rt_acr_recv_f64_vec"))))
+       (xa-cat3 "acr-pass: hook stub " nm " must not return a unique value"))
+      (t nil))))
+
+;; The names whose stub can stand for its routine, in order. A malformed stub is refused when it is in set live. Otherwise it stays an
+;; ordinary function, which nothing that runs can call.
+(def- xa-acr-src-check (names live mod counts acc)
+  (if (null names) (reverse acc)
+    (let* ((nm (car names)) (bad (xa-acr-src-stub-bad nm (xa-acr-p-hook-info nm) mod counts)))
+      (if (and bad (has live nm)) (error bad)
+        (xa-acr-src-check (cdr names) live mod counts (if (null bad) (cons nm acc) acc))))))
+
+;; Split names into those of hook stubs and the others: (stubs . others), each in order.
+(def- xa-acr-src-hooks (names hs os)
+  (cond ((null names) (cons (reverse hs) (reverse os)))
+    ((null (xa-acr-p-hook-info (car names))) (xa-acr-src-hooks (cdr names) hs (cons (car names) os)))
+    (t (xa-acr-src-hooks (cdr names) (cons (car names) hs) os))))
+
+;; Function records funs with the bodies of names replaced by a receive.
+(def- xa-acr-src-drop-bodies (names funs)
+  (if (null names) funs
+    (let ((rec (xa-sb-get-val (car names) funs)))
+      (xa-acr-src-drop-bodies (cdr names) (xa-sb-put (car names) (list (nth 0 rec) (nth 1 rec) (nth 2 rec) '((__xa_b_recv))) funs)))))
+
+;; Types table tt with the declared results of names unknown. A program can declare any result, but the runtime routine returns
+;; what it returns, so each caller has to test it. The parameter types stay, and so do the static checks of the declaration. A module
+;; with generic definitions keeps the types as written in a second table. --strict-types has checked the stub as written and skips the
+;; new one like a generated function, since it has no result type.
+(def- xa-acr-src-drop-results (names tt)
+  (if (or (null names) (null tt)) tt
+    (let* ((nm (car names)) (ft (car tt)) (st (car (cdr tt))) (ty (xa-sb-get-val nm ft)) (gk (cat " ?gfn:" nm))
+           (raw (if (null st) nil (xa-sb-get-val gk st))))
+      (xa-acr-src-drop-results (cdr names)
+        (list (if (pairp ty) (xa-sb-put nm (cons (car ty) 0) ft) ft)
+          (if (pairp raw) (xa-sb-put (cat " ?genfn:" nm) t (xa-sb-put gk (cons (car raw) nil) st)) st))))))
+
+;; Set of the functions, hook stubs among them, that the program of sealed module mod could call before anything was optimized.
+(def xa-acr-live-hooks (mod) (let ((m (xa-sb-get-val " ?acr_hooks" (xa-cmod-utbl mod)))) (if (null m) (map) m)))
+
+;; True when function name nm is the one that lowering would give to a part of a stub in set sealed.
+(def- xa-acr-p-split-name-p (nm sealed) (let ((o (xa-air-lam-owner nm))) (and (stringp o) (has sealed o))))
+
+;; Add the names that only look like parts of a stub in set sealed, because the program itself defines them, to set acc.
+(def- xa-acr-src-split-names (names sealed acc)
+  (if (null names) acc
+    (xa-acr-src-split-names (cdr names) sealed (if (xa-acr-p-split-name-p (car names) sealed) (put acc (car names) t) acc))))
+
+;; Function attribute that makes xa-obj-tag-fns seal the stubs of sealed module mod: (win64-acr sealed . own), with the set of the stubs
+;; whose bodies are gone and that of the program's own names that look like parts of one. Take it when unused functions are gone.
+(def xa-acr-seal-attr (mod)
+  (let* ((m (xa-sb-get-val " ?acr_sealed" (xa-cmod-utbl mod))) (sealed (if (null m) (map) m)))
+    (cons 'win64-acr (cons sealed (xa-acr-src-split-names (xa-cmod-xcmfunord mod) sealed (map))))))
+(def xa-acr-seal-attr-p (attr) (and (pairp attr) (eq (car attr) 'win64-acr)))
+
+;; Add names to set acc.
+(def- xa-acr-src-name-set (names acc) (if (null names) acc (xa-acr-src-name-set (cdr names) (put acc (car names) t))))
+
+;; Seal the hook stubs of the scanned module mod of a Windows ACR build, and return any other module unchanged. A malformed stub
+;; is refused when the program can reach it from its entry or a top-level form, even if an optimizer would find the call dead.
+;; The bodies get the static checks of unreachable functions before they go.
+(def xa-acr-seal-source (mod) !try
+  (if (not (xa-cmod-acr-hooks-p mod)) mod
+    (let ((split (xa-acr-src-hooks (xa-cmod-xcmfunord mod) nil nil)))
+      (if (null (car split)) mod (xa-acr-seal-stubs mod (car split) (cdr split))))))
+
+;; xa-acr-seal-source for the hook stubs names of module mod, whose other functions are others.
+(def- xa-acr-seal-stubs (mod names others) !try
+  (let* ((_bodies (xa-air-check-dropped-user-fns-u mod (xa-cmod-upd mod :funord others) nil))
+         (funs (xa-cmod-xcmfuns mod)) (entry (if (has funs "xa-cli-main") "xa-cli-main" "main"))
+         (live (xa-air-shake-seed2-u (list entry) nil (xa-cmod-xcmtops mod) (xa-acr-src-drop-bodies names funs) (map) nil 0))
+         (good (xa-acr-src-check names live mod (xa-acr-src-retcnts mod names) nil))
+         (m1 (xa-cmod-upd mod :funs (xa-acr-src-drop-bodies good funs)))
+         (m2 (xa-cmod-set-typtbl m1 (xa-acr-src-drop-results good (xa-cmod-typtbl mod)))))
+    (xa-cmod-set-utbl m2 (xa-sb-put " ?acr_sealed" (xa-acr-src-name-set good (map)) (xa-sb-put " ?acr_hooks" live (xa-cmod-utbl m2))))))
+
+;; Replace the body of every stub in set sealed among the AIR-H functions fns by the runtime call it stands for. Run before any AIR
+;; optimization, so a hook call that later disappears was unreachable. xa-acr-seal-source has refused every malformed stub that
+;; the program can reach; one that it cannot reach is an ordinary function, and so are the parts of it. A sealed stub must still be one
+;; boxed function here: if lowering split it, calls would go to a function that has no routine of its own. The names in set own are
+;; functions of the program.
+(def xa-acr-p-seal-hooks (fns sealed own acc)
+  (if (null fns) (reverse acc)
+    (let* ((fn (car fns)) (nm (xa-air-fn-name fn)) (hk (if (has sealed nm) (xa-acr-p-hook-info nm) nil))
+           (_split (if (and (xa-acr-p-split-name-p nm sealed) (not (has own nm))) (error (cat "acr-pass: hook stub was split before sealing: " nm)) t)))
+      (xa-acr-p-seal-hooks (cdr fns) sealed own
+        (cons (if (or (null hk) (xa-acr-p-hook-stub-bad fn hk)) fn (xa-acr-p-seal-hook fn hk)) acc)))))
+
+;; AIR-H function fn with one block that calls the runtime routine of hook triple hk on the parameters. The result name
+;; is longer than every parameter name, so it is new.
+(def- xa-acr-p-seal-hook (fn hk)
+  (let* ((params (xa-air-fn-params fn)) (args (xa-acr-p-param-ops params nil)) (r (xa-acr-p-ops-name args "hook_ret"))
+         (call (xa-air-mk-inst (list (list r "val")) "call.rt" (cons (list 'imm-sym (nth 0 hk)) args) nil nil
+                 (xa-acr-p-hook-attrs nil hk)))
+         (blks (vec (xa-air-mk-blk 0 "entry" params (vec call) (xa-air-mkt1 "ret" (list 'var r) nil nil) nil))))
+    (xa-air-opt-rebuild-fn
+      (xa-air-mk-fn (xa-air-fn-name fn) params (xa-air-fn-rets fn) (xa-air-v-op-eff (xa-air-op-info "call.rt"))
+        (xa-air-fn-caps fn) blks nil nil nil (xa-air-fn-attrs fn))
+      blks)))
+
+;; True when the operands ops are exactly the parameters params, in order.
+(def- xa-acr-p-ops-params-p (ops params)
+  (if (or (null ops) (null params)) (and (null ops) (null params))
+    (and (xa-acr-p-op-names-p (car ops) (xa-air-v-param-name (car params))) (xa-acr-p-ops-params-p (cdr ops) (cdr params)))))
+
+;; True when operand op is the variable nm.
+(def- xa-acr-p-op-names-p (op nm) (and (eq (xa-air-v-op-tag op) 'var) (equal (str (xa-air-v-op-arg1 op)) (str nm))))
+
+;; True when the operands args name routine rt and then the parameters params, in order.
+(def- xa-acr-p-rt-args-p (args rt params)
+  (and (pairp args) (equal (xa-air-v-callee-name args) rt) (xa-acr-p-ops-params-p (cdr args) params)))
+
+;; True when fn is still exactly the runtime call of hook triple hk that xa-acr-p-seal-hooks gave it, on its own parameters in
+;; order: as a call whose result it returns, or as the tail call that the optimizer makes of them.
+(def- xa-acr-p-sealed-hook-p (fn hk)
+  (let* ((bs (xa-air-fn-blocks fn)) (b (if (fx= (xa-air-v-nblks bs) 1) (xa-air-v-blk-at bs 0) nil)) (ps (xa-air-fn-params fn))
+         (term (if (null b) nil (xa-air-blk-term b))) (top (if (null term) "" (str (xa-air-term-op term))))
+         (targs (if (null term) nil (xa-air-term-args term))) (n (if (null b) -1 (xa-air-v-ninsts (xa-air-blk-insts b))))
+         (ins (if (fx= n 1) (xa-air-v-inst-at (xa-air-blk-insts b) 0) nil)) (dsts (if (null ins) nil (xa-air-inst-dsts ins))))
+    (cond
+      ((fx= n 0) (and (equal top "tailcall.rt") (xa-acr-p-rt-args-p targs (nth 0 hk) ps)))
+      ((null ins) nil)
+      (t (and (equal top "ret") (equal (str (xa-air-inst-op ins)) "call.rt") (xa-acr-p-rt-args-p (xa-air-inst-args ins) (nth 0 hk) ps)
+              (pairp dsts) (null (cdr dsts)) (pairp targs) (null (cdr targs))
+              (xa-acr-p-op-names-p (car targs) (xa-air-v-param-name (car dsts))))))))
 
 ;; Build a membership map of all user-defined AIR-L function names in lmod. A function whose base name is a
 ;; supervision/TCP/UDP hook stub maps to its (rt_acr_* routine, capability, arity[, denied-cap]) tuple once

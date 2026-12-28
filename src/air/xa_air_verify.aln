@@ -2185,7 +2185,8 @@
   (and (stringp k)
        (xa-air-v-tok-in-p k "|any|fix|f64|string|symbol|pair|list|vec|map|closure|slice|pid|i64-vec|f64-vec|f32-vec|i32-vec|u8-vec|number|bigint|future|raw-f64-struct|raw-i64-struct|ext-bytes|mut-bytes|")))
 
-;; Verifies that a `tailcall.rt` target with `(attr ret-guard ...)` returns tagged `val` results.
+;; Verifies that a `tailcall.rt` target with `(attr ret-guard ...)` returns tagged `val` results, as every routine behind an ACR
+;; hook stub does.
 (def- xa-air-v-rt-returns-val-p (cname fn-map)
   (let ((callee (if (null cname) nil (xa-sb-get-val cname fn-map))))
     (cond
@@ -2193,7 +2194,7 @@
       ((not (stringp cname)) nil)
       ((or (equal cname "rt_call_clo") (equal cname "rt_call_clo_vec")) t)
       ((and (fx>= (len cname) 5) (equal (sub cname 0 5) "rt_b_")) t)
-      (t nil))))
+      (t (xa-acr-p-hook-rt-p cname)))))
 
 ;; Checks a tail call's `(attr ret-guard K)`: `rt_tail_guard` checks and returns one tagged value, so K must be a known
 ;; guard kind and the caller must return exactly one `val` (not var-results).

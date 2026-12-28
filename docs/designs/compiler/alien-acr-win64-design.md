@@ -155,6 +155,26 @@ only the stock and actor object entries. Both ends keep this contract:
   range over this closed set of address-taken functions and builtin closures.
   Reject any live forbidden target, not unused helpers in `acr_net`. No
   untracked code pointers or foreign producers are allowed.
+- Seal every hook stub in the preemptive Windows build, and only there. As soon
+  as the expanded program is scanned, `xa-acr-seal-source` replaces the portable
+  bodies by a receive, whose result and effects are unknown. That is before type
+  inference, the `-O2` source optimizer and call lowering, so none of them can
+  inline a body, split its function or take a fact from it. The declared result
+  type of a stub goes too: a routine returns what it returns, and the callers
+  test it. The parameters stay boxed, whatever their types.
+  `xa-acr-p-seal-hooks` then puts the runtime call into each stub before AIR
+  optimization, so a hook without a call left was called in dead code only, and
+  the program is accepted.
+- Refuse a malformed stub (wrong capability, number of parameters or results, or
+  a float result) that the entry or a top-level form reaches in the scanned
+  program, at `-O1` and `-O2` alike and also in dead code. The functions that the
+  optimizer leaves behind cannot tell. Count the results of a stub and of all
+  functions that it reaches before any body goes, since a stub returns what its
+  last call returns, and look through newtypes. Update only the callers of a
+  function whose count changed, so the time stays in proportion to the program.
+  A malformed stub that is not reached stays an ordinary function, which the
+  object leaves out.
+  `alien --emit-air --acr --target win64` prints the sealed module.
 - Select portable forms and Windows replacements before
   `xa-acr-prepare-manifest-td`. The [optional runtime driver](../../../src/acr/xa_acr_driver.aln)
   checks more than live code. Reconcile passive references, signatures, data,

@@ -1467,18 +1467,14 @@ $x12(call\"rt_acr_lib_precheck\")(progn(call-void\"rt_lib_lock_acquire\")($x48(s
       (error (cat "Win64 entry must take zero arguments: " name))
       name)))
 
-;; An inlined hook can silently execute the stub body instead of reaching the ACR pass. Only if a hook
-;; disappeared, check the original expanded call graph once, excluding unrelated library helpers.
-(def- xa-acr-coff-check-dropped (fns kept mod entry reachable)
+;; Refuse the program if a hook stub that it could call before optimization (one in set live) has no call left and does not hold its
+;; runtime call either. A sealed stub (xa-acr-p-seal-hooks) without a call was only called from dead code, but another body
+;; may have been inlined and would silently run. That is a compiler bug, since every live stub is sealed.
+(def- xa-acr-coff-check-dropped (fns kept live)
   (if (null fns) t
-    (let* ((fn (car fns)) (nm (xa-air-fn-name fn)) (hk (if (xa-acr-has kept nm) nil (xa-acr-p-hook-info nm)))
-           (live (if (and hk (null reachable))
-                   (xa-air-shake-seed2-u (if entry (list entry) nil) nil (xa-cmod-xcmtops mod)
-                     (xa-cmod-xcmfuns mod) (map) nil 0)
-                   reachable)))
-      (if (and hk (xa-acr-has live nm))
-        (let ((_stub (xa-acr-p-check-hook-stub fn hk))) (error (cat "acr-coff: hook eliminated before rewrite: " nm)))
-        (xa-acr-coff-check-dropped (cdr fns) kept mod entry live)))))
+    (let* ((fn (car fns)) (nm (xa-air-fn-name fn)) (hk (if (and (xa-acr-has live nm) (not (xa-acr-has kept nm))) (xa-acr-p-hook-info nm) nil)))
+      (if (or (null hk) (xa-acr-p-sealed-hook-p fn hk)) (xa-acr-coff-check-dropped (cdr fns) kept live)
+        (error (cat "acr-coff: hook eliminated before rewrite: " nm))))))
 
 ;; The generic pass retains the pre-rewrite fdatasync closure. Only the private Windows
 ;; route currently supplies its replacement independently of the Unix closure inventory.
@@ -1491,14 +1487,15 @@ $x12(call\"rt_acr_lib_precheck\")(progn(call-void\"rt_lib_lock_acquire\")($x48(s
 ;; The shared AIR walker follows both code and closure labels; drop the corresponding dead lambda records too.
 (def- xa-acr-coff-user (s1)
   (let* ((labels (nth 1 s1)) (mod (nth 2 s1)) (lmod (nth 4 s1)) (ffi (xa-cmod-ffi mod))
-         (entry (xa-acr-coff-entry mod labels))
+         (_entry (xa-acr-coff-entry mod labels))
          (_mode (if (or (xa-cmod-otel-p mod) (xa-cmod-sandbox-p mod) (xa-ffi-has-foreign-entry-p mod)
                         (and (pairp ffi) (pairp (car ffi))) (xa-ffi-cmod-ind-used-p mod))
                   (error "acr-coff: unsupported instrumentation or foreign interface") t))
+         (_sealed (if (xa-cmod-acr-hooks-p mod) t (error "acr-coff: hook stubs were not sealed")))
          (live (xa-be-wasm-shake-user-lmod lmod mod (car s1) (put labels '__on-p nil) nil nil))
          (fns (xa-air-mod-funcs live))
          (kept (xa-obj-kept-flbls fns labels (map)))
-         (_stubs (xa-acr-coff-check-dropped (xa-air-mod-funcs lmod) (xa-air-fn-name-set fns (map)) mod entry nil))
+         (_stubs (xa-acr-coff-check-dropped (xa-air-mod-funcs lmod) (xa-air-fn-name-set fns (map)) (xa-acr-live-hooks mod)))
          (m1 (xa-air-filter-shaken-funord mod (xa-air-mod-funcs lmod) fns))
          (m2 (xa-cmod-upd m1 :data (xa-filter-xcmdata-live (xa-cmod-xcmdata m1) kept)))
          (refs (xa-air-rt-collect-bclo-refs live m2))
@@ -1946,6 +1943,18 @@ $x12(call\"rt_acr_lib_precheck\")(progn(call-void\"rt_lib_lock_acquire\")($x48(s
 (def- xa-acr-compile-win64-obj (forms td o2-p nursery-bytes fp-contract on-p man switch-ir) (!jit !io !try)
   (let ((r (xa-acr-win64-units forms td o2-p nursery-bytes fp-contract on-p man switch-ir)))
     (xa-acr-coff-finish td (car r) (cadr r) (xa-acr-coff-imports) on-p (nth 2 r))))
+
+;; AIR-H module of a Windows ACR build as text (alien --emit-air --acr --target win64): what stage 1 hands to the optimizer, with
+;; the hook stubs sealed. The options are those of xa-emit-air-text, but such a build takes no capability set, and it always
+;; drops unreachable functions.
+(def xa-acr-win64-emit-air-text (forms caps-str _shk o2) (!jit !io !try)
+  (let* ((_opts (if (and (equal caps-str "all") (or (null o2) (eq o2 t))) t (error "acr-coff: invalid object options")))
+         (mt (xa-mt-opts-with-acr-hooks (xa-mt-opts-mk (xa-tgt-lookup "x86-64-pc-windows-msvc") t nil "" nil nil)))
+         (mod (xa-cmod-with-acr-preempt (xa-xao-cmod-fp-contract
+                (xa-air-prep-cmod-core-otel forms "all" t nil t o2 nil nil t (xa-air-cli-tc-mode) nil nil mt nil))))
+         (lr (xa-air-l-lower-mod-cmod-opts mod (xa-air-pick-top-fn (xa-cmod-xcmfuns mod) 0) (list "module" t nil)))
+         (hmod (if (xa-air-err-p lr) (error (cdr lr)) (xa-obj-add-fn-attr-mod (cdr lr) (xa-acr-seal-attr mod)))) (vr (xa-air-verify-mod hmod)))
+    (if (null (car vr)) (error (xa-air-drv-join-errs (nth 1 vr) "")) (xa-air-print-mod hmod))))
 
 ;; Compile up to the verified code units. Returns ((units data tables module) user-result user-functions).
 (def- xa-acr-win64-units (forms td o2-p nursery-bytes fp-contract on-p man switch-ir) (!jit !io !try)

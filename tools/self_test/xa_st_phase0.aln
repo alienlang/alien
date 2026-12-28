@@ -2854,7 +2854,7 @@
         "xa-acr-compile-a64-elf-rt-qos-packed" "xa-acr-compile-a64-elf-o2-rt-qos-packed"
         "xa-acr-compile-a64-elf-coop-rt-qos-packed" "xa-acr-compile-a64-elf-opts"
         "xa-expand-program-source" "xa-expand-program-source-cacheable" "xa-expand-program"
-        "xa-expand-module-private-macros-source" "xa-emit-air-text" "xa-emit-air-l-text"
+        "xa-expand-module-private-macros-source" "xa-emit-air-text" "xa-emit-air-l-text" "xa-acr-win64-emit-air-text"
         "xa-unix-daemon-serve-air"
         "xa-xao-macro-prelude-srcs" "xa-xao-unit-prelude-slice"
         "xa-xao-expand-unit" "xa-xao-expand-unit-xme"
