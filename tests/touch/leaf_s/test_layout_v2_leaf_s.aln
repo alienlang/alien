@@ -8,6 +8,7 @@
 
 (import sh :as sh)
 (import str :as s)
+(import valgrind_support :as vgs)
 (import leaf_obj_audit :as oa)
 (import layout_cases.support :only (need-run subdir build-output))
 (import layout_cases.support :as ls)
@@ -244,7 +245,7 @@
 ;; One optimization level natively: parity, sanitizer allocation tracking and Valgrind over Alien code.
 (def- native-opt ((od str) (cc str) (target str) (opt str) (objs (list str))) -> i64 (!io !fs !fs-ro !exec)
   (let* ((leaf (cat od "/leaf.o")) (hdr (cat od "/leaf.h")) (bin (cat od "/native")) (san (cat od "/san"))
-         (vg (oa/find-tool "valgrind")))
+         (vg (sh/which "valgrind")))
     (h/leaf (ls/source) target opt leaf hdr nil)
     (check-leaf-header-protos hdr (cat "layout_v2 emit-header " target " " opt))
     (build-output (append (list cc) objs (list leaf)) bin)
@@ -255,8 +256,9 @@
     (print (cat "[PASS] layout_v2 leaf native " opt ": goldens, host guards and 32,000 parity rounds"))
     (print (cat "[PASS] layout_v2 leaf " opt " ASan/LSan allocation tracking (Alien code checked by Valgrind)"))
     (if vg
-      (progn (need-run (list vg "--quiet" "--leak-check=full" "--show-leak-kinds=all" "--errors-for-leak-kinds=all"
-                             "--error-exitcode=97" (cat "--log-file=" od "/valgrind.log") bin) 0)
+      (progn (need-run (vgs/valgrind-argv vg od
+                         (list "--quiet" "--leak-check=full" "--show-leak-kinds=all" "--errors-for-leak-kinds=all"
+                               "--error-exitcode=97" (cat "--log-file=" od "/valgrind.log") bin)) 0)
              (print (cat "[PASS] layout_v2 leaf Valgrind " opt ": 0 errors, 0 leaks")) 0)
       (skip (cat "leaf Valgrind " opt ": valgrind not found")))))
 

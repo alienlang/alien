@@ -11,6 +11,7 @@
 
 (import sh :as sh)
 (import str :as s)
+(import valgrind_support :as vgs)
 (import crypto :as digest)
 (import android_sdk.object_audit :as audit)
 (import android_sdk.native_faults :as faults)
@@ -1004,19 +1005,14 @@
      (expect (and (= (at r 0) 0) (equal (at r 1) "") (equal (at r 2) ""))
              (cat name " stopped with rc=" (str (at r 0)) "\n" (at r 2)))))
 
-;; Memcheck is opt-in through PATH. Do not rediscover it in HOME or through relative PATH entries.
-(def- find-memcheck ((dirs (list str))) -> (? str) (!fs-ro !exec)
-  (if (null dirs) nil
-    (let* ((dir (car dirs)) (path (sh/path-join dir "valgrind")))
-      (if (and (s/starts-with dir "/") (sh/safe-exe-p path)) path (find-memcheck (cdr dirs))))))
-
 ;; Run the sampled corpus under Memcheck, then exhaust the 32-bit rounding domain natively.
 (def- full-cases ((dir str) (src str) (a64 bool) (exe str)) -> (vec i64) (!io !fs !fs-ro !exec)
-  (let* ((vg (find-memcheck (s/split-str (or (sh/getenv "PATH") "") ":")))
+  (let* ((vg (sh/which "valgrind"))
          (mem (if (null vg) (progn (print "[SKIP] Android SDK Memcheck: valgrind not found") 0)
                 (let ((bad (check-case-exit
-                             (sh/exec-timeout 120 (list (cons "DEBUGINFOD_URLS" ""))
-                               (list (str vg) "-q" "--error-exitcode=97" "--leak-check=full" exe) "") "Memcheck")))
+                             (sh/exec-timeout 120 nil
+                               (vgs/valgrind-argv (str vg) dir
+                                 (list "-q" "--error-exitcode=97" "--leak-check=full" exe)) "") "Memcheck")))
                   (if (= bad 0) (print "[OK] Android SDK Memcheck: 0 errors, 0 leaks") nil)
                   bad)))
          (full-exe (build-cases dir src a64 t))
