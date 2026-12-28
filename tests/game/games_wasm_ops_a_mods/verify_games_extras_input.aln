@@ -1,0 +1,28 @@
+;;; tests/game/games_wasm_ops_a_mods/verify_games_extras_input.aln -- Extreme touch and parameter input checks for verify_game.
+
+(module games_wasm_ops_a_mods.verify_games_extras_input
+  (export big-touch-step set-param-max-step)
+  (import game_bridge :as b)
+
+  ;; Send a touch far outside the view and record commands, recoveries and tick.
+  (def big-touch-step () -> (vec any)
+    (b/s-if (b/rp (list "c" "bigTouch"))
+      (list
+        (b/s-call "fb" (list "h1" "stepAndRender") (list (b/jmap (list
+          (cons "keysDown" 0) (cons "keysPressed" 0) (cons "vw" (b/r "vw")) (cons "vh" (b/r "vh"))
+          (cons "touches" (b/jlist (list (b/jmap (list (cons "id" 1) (cons "phase" 0) (cons "coalesced" (b/jf))
+                                                       (cons "x" 1.0e30) (cons "y" -1.0e30)))))))) 16667))
+        (b/s-set "res" "bigTouchCmds" (b/jcond (b/r "fb") (b/ropt (list "fb" "cmdCount")) 0))
+        (b/s-set "res" "bigTouchRec" (b/rp (list "h1" "totalRecoveries")))
+        (b/s-set "res" "bigTouchTick" (b/jcond (b/r "fb") (b/ropt (list "fb" "tick")) -1)))))
+
+  ;; Set slot 0 to its contract maximum and record the mutator generation of the next frame.
+  (def set-param-max-step () -> (vec any)
+    (b/s-if (b/rp (list "c" "setParamMax"))
+      (list
+        (b/s-call "sp" (list "h1" "setParam") (list 0 (b/rp (list "h1" "contract" "slots" 0 "max"))))
+        (b/s-set "res" "setParamOk" (b/r "sp"))
+        (b/s-call "fm" (list "h1" "stepAndRender") (list (b/jmap (list
+          (cons "keysDown" 0) (cons "keysPressed" 0) (cons "ptrX" 180) (cons "ptrY" 420)
+          (cons "ptrFlags" 0) (cons "vw" (b/r "vw")) (cons "vh" (b/r "vh")) (cons "touches" (b/jvec)))) 16667))
+        (b/s-set "res" "paramMutGen" (b/jcond (b/r "fm") (b/ropt (list "fm" "mutatorGen")) -1))))))

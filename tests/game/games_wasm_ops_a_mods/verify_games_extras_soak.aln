@@ -1,0 +1,19 @@
+;;; tests/game/games_wasm_ops_a_mods/verify_games_extras_soak.aln -- 600-tick telemetry, snapshot and restore check for verify_game.
+
+(module games_wasm_ops_a_mods.verify_games_extras_soak
+  (export soak-600-step)
+  (import game_bridge :as b)
+
+  ;; Step 600 ticks, then record telemetry, snapshot length and the restore result.
+  (def soak-600-step () -> (vec any)
+    (b/s-if (b/rp (list "c" "aether600"))
+      (list
+        (b/s-call "ag" (list "gh" "encodeAgin") (list (b/jmap (list (cons "vw" (b/r "vw")) (cons "vh" (b/r "vh"))))))
+        (b/s-for "t" 0 600 (list (b/s-call0 (list "h1" "stepAndRender") (list (b/r "ag") 16667))))
+        (b/s-call "t6" (list "h1" "readTelemetry") nil)
+        (b/s-call "t6a" (list "Array" "from") (list (b/jor (list (b/r "t6") (b/jvec)))))
+        (b/s-set "res" "tel600" (b/jslice (b/r "t6a") 0 8))
+        (b/s-call "s6" (list "h1" "snapshot") nil)
+        (b/s-set "res" "snap600Len" (b/jcond (b/r "s6") (b/ropt (list "s6" "byteLength")) 0))
+        (b/s-call "r6" (list "h1" "restore") (list (b/r "s6")))
+        (b/s-set "res" "restore600Rc" (b/r "r6"))))))

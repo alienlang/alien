@@ -1,0 +1,43 @@
+;;; tests/game/e2e_mods/html_vm_init_harness_clock.aln -- Deterministic timers and animation frames for HTML VM tests.
+
+(module e2e_mods.html_vm_init_harness_clock
+  (export clock-steps)
+  (import game_bridge :as b)
+
+  ;; Define flush, advance and frame, which drain microtasks, due timers and queued frames.
+  (def clock-steps () -> (list any)
+    (list
+      (b/s-let "flush" (b/jafn nil
+        (list (b/s-for "fi" 0 20
+                (list (b/s-defer "df")
+                      (b/s-call0 "setImmediate" (list (b/rp (list "df" "resolve"))))
+                      (b/s-await "" (b/rp (list "df" "promise"))))))
+        (b/jundef)))
+      (b/s-let "advance" (b/jafn (list "ms")
+        (list
+          (b/s-let "end" (b/jadd (b/r "now") (b/r "ms")))
+          (b/s-let "cont" (b/jt))
+          (b/s-while (b/r "cont")
+            (list
+              (b/s-let "nxId" (b/jn)) (b/s-let "nxT" (b/jn))
+              (b/s-each "ent" (b/jentries (b/r "timers"))
+                (list
+                  (b/s-let "k" (b/rp (list "ent" 0))) (b/s-let "t" (b/rp (list "ent" 1)))
+                  (b/s-if (b/jand (list (b/jle (b/rp (list "t" "at")) (b/r "end"))
+                                        (b/jor (list (b/jisnull (b/r "nxT"))
+                                                     (b/jlt (b/rp (list "t" "at")) (b/ropt (list "nxT" "at")))))))
+                    (list (b/s-mut "nxId" (b/r "k")) (b/s-mut "nxT" (b/r "t"))))))
+              (b/s-if2 (b/jisnull (b/r "nxT"))
+                (list (b/s-mut "cont" (b/jf)))
+                (list (b/s-mut "now" (b/rp (list "nxT" "at")))
+                      (b/s-call0 (list "timers" "delete") (list (b/r "nxId")))
+                      (b/s-start "_" (list "nxT" "f") nil)
+                      (b/s-call0 "flush" nil)))))
+          (b/s-mut "now" (b/r "end"))
+          (b/s-call0 "flush" nil))
+        (b/jundef)))
+      (b/s-let "frame" (b/jafn nil
+        (list (b/s-call "fs2" (list "rafs" "splice") (list 0))
+              (b/s-each "fn" (b/r "fs2") (list (b/s-call0 "fn" (list (b/r "now")))))
+              (b/s-call0 "flush" nil))
+        (b/jundef))))))

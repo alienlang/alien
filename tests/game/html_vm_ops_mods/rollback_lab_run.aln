@@ -1,0 +1,32 @@
+;;; tests/game/html_vm_ops_mods/rollback_lab_run.aln -- Temp directory setup and result check for the rollback-lab run.
+
+(module html_vm_ops_mods.rollback_lab_run
+  (export run-rollback-lab)
+  (import game_bridge :as b)
+  (import sjson :as j)
+  (import sh :as sh)
+  (import html_vm_ops_mods.page_script :only (chk extract-module-script))
+  (import html_vm_ops_mods.rollback_lab_host :only (fake-host-source))
+  (import html_vm_ops_mods.rollback_lab_browser :only (fake-browser-steps))
+  (import html_vm_ops_mods.rollback_lab_steps :only (lab-state-steps reset-race-steps restore-globals-steps))
+
+  ;; Run rollback-lab/index.html rAF tick loop Reset-during-inflight-tick scenario in isolated temp dir.
+  (def run-rollback-lab ((node-bin str)) -> bool (!fs !fs-ro !exec !try)
+    (sh/with-temp-dir "w9-lab"
+      (lambda ((tmp str)) -> bool
+        (sh/mkdir-p (cat tmp "/assets"))
+        (sh/mkdir-p (cat tmp "/rollback-lab"))
+        (write-file (cat tmp "/assets/game_rollback_net.mjs")
+          (read-file "build/games-site/assets/game_rollback_net.mjs"))
+        (write-file (cat tmp "/assets/alien_game_host.mjs") (fake-host-source))
+        (let* ((rb-html (read-file "build/games-site/rollback-lab/index.html"))
+               (rb-script (extract-module-script rb-html "rollback-lab"))
+               (page-path (cat tmp "/rollback-lab/page.mjs"))
+               (_ (write-file page-path rb-script))
+               (keys (b/slist-vec (list "document" "window" "location" "requestAnimationFrame" "fetch" "RTCPeerConnection")))
+               (steps (append (lab-state-steps keys)
+                 (list (b/s-try-blk (append (fake-browser-steps) (reset-race-steps page-path)) "" nil (restore-globals-steps keys)))))
+               (r (b/run-steps node-bin steps "rollback-lab-vm")))
+          (chk (and (j/jget-bool r "ok1" nil) (j/jget-bool r "ok2" nil) (j/jget-bool r "ok3" nil))
+               "rollback-lab rAF loop survives Reset during in-flight macrotask")
+          t)))))

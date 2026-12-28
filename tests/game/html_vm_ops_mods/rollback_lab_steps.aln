@@ -1,0 +1,52 @@
+;;; tests/game/html_vm_ops_mods/rollback_lab_steps.aln -- State, reset race and cleanup steps for the rollback-lab run.
+
+(module html_vm_ops_mods.rollback_lab_steps
+  (export lab-state-steps reset-race-steps restore-globals-steps)
+  (import game_bridge :as b)
+
+  ;; Save the globals named by keys and publish the shared state with its event trigger.
+  (def lab-state-steps ((keys (vec any))) -> (list any)
+    (list
+      (b/s-let "saved" (b/jmap nil))
+      (b/s-each "k" keys (list (b/s-set "saved" (b/r "k") (b/rp (list "global" (b/r "k"))))))
+      (b/s-new "hMap" "Map" nil)
+      (b/s-let "st" (b/jmap (list
+        (cons "steps" 0) (cons "boots" 0) (cons "slow" (b/jf)) (cons "stop" (b/jf))
+        (cons "h" (b/r "hMap"))
+        (cons "fire" (b/jfn (list "id" "t")
+          (list (b/s-call "fs" (list "hMap" "get") (list (b/jcat (list (b/r "id") ":" (b/r "t")))))
+                (b/s-each "f" (b/jor (list (b/r "fs") (b/jvec))) (list (b/s-call0 "f" (list (b/jmap nil))))))
+          (b/jundef))))))
+      (b/s-set "global" "__w9lab" (b/r "st"))))
+
+  ;; Load the page, wait for 20 ticks, reset it during a slow tick, then wait for 20 more.
+  (def reset-race-steps ((page-path str)) -> (list any)
+    (list
+      (b/s-let "until" (b/jafn (list "pred" "ms")
+        (list (b/s-let "t0" (b/jnow)) (b/s-let "ok" (b/jf)) (b/s-let "done" (b/jf))
+              (b/s-while (b/jnot (b/r "done"))
+                (list (b/s-call "v" "pred" nil)
+                      (b/s-if2 (b/r "v")
+                        (list (b/s-mut "ok" (b/jt)) (b/s-mut "done" (b/jt)))
+                        (list (b/s-if2 (b/jgt (b/jsub (b/jnow) (b/r "t0")) (b/r "ms"))
+                                (list (b/s-mut "done" (b/jt)))
+                                (list (b/s-sleep 5))))))))
+        (b/r "ok")))
+      (b/s-imp "pg" page-path)
+      (b/s-call "ok1" "until" (list (b/jfn nil nil (b/jge (b/rp (list "st" "steps")) 20)) 10000))
+      (b/s-let "b0" (b/rp (list "st" "boots")))
+      (b/s-set "st" "slow" (b/jt))
+      (b/s-call "ok2" "until" (list (b/jfn nil nil (b/jge (b/rp (list "st" "boots")) (b/jadd (b/r "b0") 2))) 10000))
+      (b/s-let "s1" (b/rp (list "st" "steps")))
+      (b/s-call "ok3" "until" (list (b/jfn nil nil (b/jge (b/rp (list "st" "steps")) (b/jadd (b/r "s1") 20))) 10000))
+      (b/s-outs (list (cons "ok1" (b/r "ok1")) (cons "ok2" (b/r "ok2")) (cons "ok3" (b/r "ok3"))))))
+
+  ;; Stop the frame loop and put the saved globals back.
+  (def restore-globals-steps ((keys (vec any))) -> (list any)
+    (list
+      (b/s-set "st" "stop" (b/jt)) (b/s-sleep 50)
+      (b/s-each "k" keys
+        (list (b/s-if2 (b/jeq (b/jtypeof (b/rp (list "saved" (b/r "k")))) "undefined")
+                (list (b/s-del "global" (b/r "k")))
+                (list (b/s-set "global" (b/r "k") (b/rp (list "saved" (b/r "k"))))))))
+      (b/s-del "global" "__w9lab"))))

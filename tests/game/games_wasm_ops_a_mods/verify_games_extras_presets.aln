@@ -1,0 +1,40 @@
+;;; tests/game/games_wasm_ops_a_mods/verify_games_extras_presets.aln -- Preset compile, run and mutator checks for verify_game.
+
+(module games_wasm_ops_a_mods.verify_games_extras_presets
+  (export preset-check-step)
+  (import game_bridge :as b)
+
+  ;; Compile every preset, then run each one or only the last and record its mutator generation.
+  (def preset-check-step () -> (vec any)
+    (b/s-if (b/jand (list (b/rp (list "c" "presets")) (b/jlen (b/rp (list "c" "presets")))))
+      (list
+        (b/s-call "livec" "getLivec" (list (b/rp (list "c" "livec"))))
+        (b/s-let "pok" (b/jvec))
+        (b/s-for "pi" 0 (b/jlen (b/rp (list "c" "presets")))
+          (list
+            (b/s-call "cr" (list "livec" "compileSource") (list (b/rp (list "c" "presets" (b/r "pi")))))
+            (b/s-let "ok" (b/sbool (b/rp (list "cr" "ok"))))
+            (b/s-if (b/jand (list (b/r "ok") (b/rp (list "c" "runEachPreset"))))
+              (list
+                (b/s-call "rtel" (list "h1" "readTelemetry") nil)
+                (b/s-call "rr" (list "livec" "runActive") (list (b/r "rtel") (b/rp (list "h1" "params")) (b/jadd (b/rp (list "c" "mutGen")) (b/r "pi"))))
+                (b/s-let "fm" (b/jn))
+                (b/s-if (b/rp (list "rr" "ok"))
+                  (list (b/s-call "fm" (list "h1" "stepAndRender") (list (b/jmap (list
+                          (cons "keysDown" 0) (cons "keysPressed" 0) (cons "ptrX" 180) (cons "ptrY" 320)
+                          (cons "ptrFlags" 0) (cons "vw" (b/r "vw")) (cons "vh" (b/r "vh")) (cons "touches" (b/jvec))))
+                          16667 (b/rp (list "rr" "agov"))))))
+                (b/s-mut "ok" (b/sbool (b/jand (list (b/rp (list "rr" "ok")) (b/r "fm") (b/jeq (b/ropt (list "fm" "mutatorGen")) (b/jadd (b/rp (list "c" "mutGen")) (b/r "pi")))))))))
+            (b/s-push "pok" (b/r "ok"))))
+        (b/s-set "res" "presetOk" (b/r "pok"))
+        (b/s-if (b/jnot (b/rp (list "c" "runEachPreset")))
+          (list
+            (b/s-call "rtel" (list "h1" "readTelemetry") nil)
+            (b/s-call "rr" (list "livec" "runActive") (list (b/r "rtel") (b/rp (list "h1" "params")) (b/rp (list "c" "mutGen"))))
+            (b/s-let "fm" (b/jn))
+            (b/s-if (b/rp (list "rr" "ok"))
+              (list (b/s-call "fm" (list "h1" "stepAndRender") (list (b/jmap (list
+                      (cons "keysDown" 0) (cons "keysPressed" 0) (cons "vw" (b/r "vw")) (cons "vh" (b/r "vh"))))
+                      16667 (b/rp (list "rr" "agov"))))))
+            (b/s-set "res" "mutGen" (b/jcond (b/r "fm") (b/ropt (list "fm" "mutatorGen")) -1))
+            (b/s-set "res" "mutTick" (b/jcond (b/r "fm") (b/ropt (list "fm" "tick")) -1))))))))
