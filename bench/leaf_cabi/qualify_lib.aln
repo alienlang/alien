@@ -544,7 +544,8 @@
   ;; ---- metadata SECTION contract (Section 6.3; Sol R1 B3) ----
   ;; The section holding the payload must be exactly the read-only, never-loaded metadata section the writers emit: ELF
   ;; `.note.alien.leaf` SHT_NOTE with flags 0 (no SHF_ALLOC), address 0, alignment 4, link / info / entsize 0; COFF
-  ;; `.alienlf` the LAST section with Characteristics exactly 0x42300840 (initialized data, LNK_REMOVE, ALIGN_4BYTES,
+  ;; `.alienlf` the last or second-last section (last on a program object, second-last before the `--lib`
+  ;; `.drectve`) with Characteristics exactly 0x42300840 (initialized data, LNK_REMOVE, ALIGN_4BYTES,
   ;; discardable, read), no relocations or line numbers, virtual size / address 0; Mach-O `__ALIEN,__leaf` with flags
   ;; exactly S_REGULAR | S_ATTR_DEBUG (0x02000000), alignment 2^2, no relocations, reserved fields 0. On every format
   ;; the text section is ordinal 1 (the records' text_sec_idx), the section lies inside the file, no symbol other than
@@ -592,11 +593,14 @@
       ((fx= (q-u b (fx+ (fx+ symoff (fx* 24 (q-u b (fx+ (fx+ off (fx* 24 i)) 12) 4))) 6) 2) ni) t)
       (t (q-elf-relt-loop b off n symoff ni (fx+ i 1)))))
   (def q-coff-meta-sec-bad (o)
-    (let* ((b (q-o-bytes o)) (ex (q-o-extra o)) (secs (vec-ref ex 0)) (mi (q-sec-idx secs ".alienlf" 0)) (h (if (fx< mi 0) nil (nth mi secs))))
+    (let* ((b (q-o-bytes o)) (ex (q-o-extra o)) (secs (vec-ref ex 0)) (n (len secs))
+           (mi (q-sec-idx secs ".alienlf" 0)) (h (if (fx< mi 0) nil (nth mi secs)))
+           (di (q-sec-idx secs ".drectve" 0)) (dh (if (fx< di 0) nil (nth di secs)))
+           (trailing-bad (q-coff-trailing-bad secs n mi di)))
       (cond
         ((null h) "no .alienlf section")
         ((not (fx= (q-sec-idx secs ".text" 0) 0)) ".text is not section 1")
-        ((not (fx= mi (fx- (len secs) 1))) ".alienlf is not the last section")
+        (trailing-bad trailing-bad)
         ((not (fx= (vec-ref h 1) 1110444096)) ".alienlf Characteristics != 0x42300840")
         ((not (and (fx= (vec-ref h 4) 0) (fx= (vec-ref h 5) 0) (fx= (vec-ref h 9) 0) (fx= (vec-ref h 10) 0))) ".alienlf has relocations or line numbers")
         ((not (and (fx= (vec-ref h 7) 0) (fx= (vec-ref h 8) 0))) ".alienlf virtual size / address != 0")
@@ -604,7 +608,49 @@
         ((q-coff-meta-syms-bad (q-o-syms o) (vec-ref h 6) (vec-ref h 3) 0)
          "a symbol other than the exact STATIC section symbol (Type 0, one section-definition auxiliary record) is defined in .alienlf")
         ((q-coff-rel-targets-p b secs (q-o-syms o) (vec-ref h 6)) "a relocation targets .alienlf")
+        ((not (null dh)) (q-coff-drectve-bad b o dh))
         (t nil))))
+  ;; Trailing-section rule for the COFF metadata section: `.alienlf` is the last section or second-last
+  ;; before the `--lib` directive section `.drectve`. `.drectve` is the only allowed trailing section after
+  ;; `.alienlf`; any other trailing section is rejected, as are a second `.alienlf` or `.drectve`.
+  (def q-coff-trailing-bad (secs n mi di)
+    (cond
+      ((fx> (q-sec-count secs ".alienlf" 0) 1) "more than one .alienlf section")
+      ((fx> (q-sec-count secs ".drectve" 0) 1) "more than one .drectve section")
+      ((fx< di 0) (if (fx= mi (fx- n 1)) nil ".alienlf is not the last section"))
+      ((not (fx= di (fx- n 1))) ".drectve is not the last section")
+      ((not (fx= mi (fx- n 2))) ".alienlf is neither the last section nor second-last before .drectve")
+      (t nil)))
+  ;; Directive-section contract of the `--lib` `.drectve` that may follow `.alienlf`: the writer's
+  ;; IMAGE_SCN_LNK_INFO | IMAGE_SCN_LNK_REMOVE | ALIGN_1BYTES Characteristics (0x100a00), no relocations or line
+  ;; numbers, no virtual fields, a nonempty payload inside the file, and exactly one exact STATIC section symbol
+  ;; with no relocation targeting it.
+  (def q-coff-drectve-bad (b o dh)
+    (cond
+      ((not (fx= (vec-ref dh 1) 1051136)) ".drectve Characteristics != 0x100a00 (LNK_INFO | LNK_REMOVE | ALIGN_1BYTES)")
+      ((not (and (fx= (vec-ref dh 4) 0) (fx= (vec-ref dh 5) 0) (fx= (vec-ref dh 9) 0) (fx= (vec-ref dh 10) 0))) ".drectve has relocations or line numbers")
+      ((not (and (fx= (vec-ref dh 7) 0) (fx= (vec-ref dh 8) 0))) ".drectve virtual size / address != 0")
+      ((not (fx> (vec-ref dh 3) 0)) ".drectve holds no directives")
+      ((fx> (fx+ (vec-ref dh 2) (vec-ref dh 3)) (len b)) ".drectve past the end of the file")
+      ((q-coff-drectve-syms-bad (q-o-syms o) (vec-ref dh 6) (vec-ref dh 3) 0)
+       "a symbol other than the exact STATIC section symbol (Type 0, one section-definition auxiliary record) is defined in .drectve")
+      ((q-coff-rel-targets-p b (vec-ref (q-o-extra o) 0) (q-o-syms o) (vec-ref dh 6)) "a relocation targets .drectve")
+      (t nil)))
+  ;; True unless exactly one symbol has section number k and it is the exact `.drectve` section symbol the writer
+  ;; emits: Name `.drectve`, Value 0, SectionNumber k, Type 0, StorageClass IMAGE_SYM_CLASS_STATIC (3),
+  ;; NumberOfAuxSymbols 1, and that auxiliary record a section definition with Length == SizeOfRawData sz,
+  ;; NumberOfRelocations 0, NumberOfLinenumbers 0, CheckSum 0, Number k and zero Selection / padding bytes.
+  (def q-coff-drectve-syms-bad (ys k sz n)
+    (cond
+      ((null ys) (not (fx= n 1)))
+      ((not (fx= (q-s-ndesc (car ys)) k)) (q-coff-drectve-syms-bad (cdr ys) k sz n))
+      ((q-coff-drectve-secsym-exact-p (car ys) k sz) (q-coff-drectve-syms-bad (cdr ys) k sz (fx+ n 1)))
+      (t t)))
+  (def q-coff-drectve-secsym-exact-p (y k sz)
+    (let ((a (q-s-aux y)))
+      (and (equal (q-s-name y) ".drectve") (fx= (q-s-off y) 0) (fx= (q-s-ndesc y) k) (fx= (q-s-rtype y) 0) (fx= (q-s-ntype y) 3)
+           (fx= (q-s-naux y) 1) (not (null a)) (fx= (len a) 18) (fx= (q-u a 0 4) sz) (fx= (q-u a 4 2) 0) (fx= (q-u a 6 2) 0)
+           (fx= (q-u a 8 4) 0) (fx= (q-u a 12 2) k) (fx= (q-u a 14 4) 0))))
   ;; True unless exactly one symbol has section number k and it is the exact `.alienlf` section symbol the writer emits
   ;; (Sol R2-M2), judged on the RAW primary and auxiliary records: Name `.alienlf`, Value 0, SectionNumber k, Type 0 (never
   ;; 0x20, a function), StorageClass IMAGE_SYM_CLASS_STATIC (3), NumberOfAuxSymbols 1, and that auxiliary record a section
