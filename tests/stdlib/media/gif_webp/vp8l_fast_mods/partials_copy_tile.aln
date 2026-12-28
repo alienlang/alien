@@ -1,0 +1,68 @@
+;;; tests/stdlib/media/gif_webp/vp8l_fast_mods/partials_copy_tile.aln -- Non-overlapping cb==0 copy-match bits, R5 empty-tile x/y guards, and M2H runner.
+
+(module gif_webp.vp8l_fast_mods.partials_copy_tile
+  (export vp8l-m2h-anim-and-fast-regressions)
+  (import result :as res)
+  (import image :as img)
+  (import webp_pixels :as wp)
+  (import webp_lossless :as webp)
+  (import webp :as wa)
+  (import gif_webp.common :only (all-calls? bits! put-bits put-vp8l-hdr! revb set-u32s!
+            u32s-ok? vp8l-wrap when-ok when-oks))
+  (import gif_webp.vp8l_fast_mods.blend :only (m2h-check-anim-blend))
+  (import gif_webp.vp8l_fast_mods.partials_anim :only (m2h-check-partial-pal-and-sg
+            m2h-check-partial-key-dispose1))
+
+  ;; Writes k repeats of a (word, nbits) bit pattern into affine !u8-vec out starting at bit offset p.
+  (def- m2h-put-rep! ((out !u8-vec) (p i64) (word i64) (nb i64) (k i64)) -> !u8-vec
+    (if (fx<= k 0) out (m2h-put-rep! (put-bits out p word nb) (fx+ p nb) word nb (fx- k 1))))
+
+  ;; Writes lengths 1..10 (40 bits total) for symbols 0..9 under the 4-bit canonical code-length tree.
+  (def- m2h-put-lens10! ((out !u8-vec) (p i64) (k i64)) -> !u8-vec
+    (if (fx> k 10) out (m2h-put-lens10! (put-bits out p (revb k 4 0) 4) (fx+ p 4) (fx+ k 1))))
+
+  ;; Writes 64 row-0 literals with green = i mod 10 (340 bits total: 6*55 + 10) into affine !u8-vec.
+  (def- m2h-put-row0! ((out !u8-vec) (p i64) (i i64)) -> !u8-vec
+    (if (fx>= i 64) out
+      (let* ((g (fxmod i 10)) (nb (fx+ g 1)))
+        (m2h-put-row0! (put-bits out p (fx- (fxshl 1 g) 1) nb) (fx+ p nb) (fx+ i 1)))))
+
+  ;; Verifies Opus LOW (d): 64x64 cb==0 VP8L with 11-bit length codes hitting r5-sec-one-u8! -> copy-match-u8! (dist>=mlen & dist==1).
+  (def- m2h-check-sec-copy-match-cb0 () -> bool
+    (let* (;; transforms=0, cache=0, meta=0, Green normal=0, num_cl-4=12 -> 8b at p=40; 16 cl entries (len=4 -> 48b) + use_max=0 + lens 1..10.
+           ((r0 !u8-vec) (m2h-put-rep! (put-bits (put-vp8l-hdr! 2048 64 64 0) 40 (fxshl 12 4) 8) 48 4 3 16))
+           ((r1 !u8-vec) (m2h-put-lens10! (put-bits r0 96 0 1) 97 1))
+           (c11 (revb 11 4 0))
+           ;; 249 zeros (138+111), sym259=11, sym260=0, sym261=11, 18 zeros, R=100, B=150, A=255, D=(0,1) -> p=227.
+           ((s5 !u8-vec) (bits! r1 137 (15 4) (127 7) (15 4) (100 7) (c11 4) (0 4) (c11 4) (15 4) (7 7)
+                                (:sing 100) (:sing 150) (:sing 255) (19 12)))
+           ;; Row 0: 64 lits (p=567); i=64: mlen=8,dist=64; i=72: mlen=4,dist=1 (RLE); i=76..4095: 502*(8,64) + 1*(4,64).
+           ((s7 !u8-vec) (bits! (m2h-put-row0! s5 227 0) 567 (4095 13) ((fxor 1023 (fxshl 1 11)) 12)))
+           (wb (vp8l-wrap (put-bits (m2h-put-rep! s7 592 4095 13 502) 7118 1023 12) 7130)))
+      (when-oks ((im1 (wa/webp-decode wb)) (im2 (webp/webp-lossless-decode wb)))
+        (let ((b (img/image-bytes im1)))
+          (and (img/image-equal? im1 im2)
+               (fx= (u8-vec-ref b 0) 100) (fx= (u8-vec-ref b 1) 0) (fx= (u8-vec-ref b 2) 150) (fx= (u8-vec-ref b 3) 255)
+               (fx= (u8-vec-ref b (fx+ (fxshl 64 2) 1)) 0) (fx= (u8-vec-ref b (fx+ (fxshl 71 2) 1)) 7)
+               (fx= (u8-vec-ref b (fx+ (fxshl 72 2) 1)) 7) (fx= (u8-vec-ref b (fx+ (fxshl 75 2) 1)) 7)
+               (fx= (u8-vec-ref b (fx+ (fxshl 76 2) 1)) 2) (fx= (u8-vec-ref b (fx+ (fxshl 83 2) 1)) 9)
+               (fx= (u8-vec-u32-at b (fxshl 4095 2)) (u8-vec-u32-at b (fxshl 4031 2))))))))
+
+  ;; Verifies R5 flt=17 Lr5w_tile_sel initializes tile_start_ptr before the i>=n exit so x/y stay exact (no uninit stack read).
+  (def- m2h-check-r5-empty-tile-xy () -> bool
+    (let* ((want-st (if (wp/vp8l-r5-hw-ok?) 1 0))
+           ((vt1 u8-vec) (set-u32s! (u8-vec-make 20616 0) (120 1) (124 136)))
+           ;; Case 1: i=n=0, w=1, x=0, y=0; Case 2: i=n=10, w=4, x=2, y=2 (consistent with i = y*w + x on x86-64 & AArch64).
+           ((af !u8-vec) (u8-vec-png-unfilter-row 17 0 (u8-vec-set-u32 (u8-vec-make 80 0) 48 1) 0 "0123456789abcdef" 16 vt1 136 0))
+           ((b2 !u8-vec) (set-u32s! (u8-vec-make 120 0) (48 10) (56 2) (64 2) (72 10) (88 4)))
+           ((bf !u8-vec) (u8-vec-png-unfilter-row 17 0 b2 40 "0123456789abcdef" 16 vt1 136 0)))
+      (u32s-ok? (af 16 0) (af 20 0) (af 24 0) (af 28 0) (af 72 want-st) (af 76 0)
+                (bf 56 2) (bf 60 0) (bf 64 2) (bf 68 0) (bf 112 want-st) (bf 116 0))))
+
+  ;; Verifies Wave M2H animated blend parity (narrow/wide/partial), partial 64x64 palette/subtract-green unpack,
+  ;; partial key dispose=1 hand-over + clear, non-overlapping cb==0 copy-match-u8!, and R5 flt=17 i==n x/y preservation.
+  (def vp8l-m2h-anim-and-fast-regressions () -> bool
+    (and (all-calls? m2h-check-anim-blend (132 35 0 0 132 35) (140 80 4 4 128 64) (260 20 0 0 260 20))
+         (m2h-check-partial-pal-and-sg) (m2h-check-partial-key-dispose1)
+         (m2h-check-sec-copy-match-cb0) (m2h-check-r5-empty-tile-xy)))
+)

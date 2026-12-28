@@ -1484,7 +1484,17 @@
       "tests/media/wasm_parity/probes_mods/codecs_png_webp.aln"
       "tests/media/wasm_parity/probes_mods/codecs_table.aln"
       "tests/media/wasm_parity/probes_mods/codecs_w11.aln"
-      "tests/media/wasm_parity/probes_mods/codecs_w12.aln"))
+      "tests/media/wasm_parity/probes_mods/codecs_w12.aln"
+      "tests/game/e2e_mods/ops_b_rollback_bundles.aln"
+      "tests/game/e2e_mods/ops_b_rollback_conv.aln"
+      "tests/game/e2e_mods/ops_b_rollback_fuzz.aln"
+      "tests/media/png_rows_mods/damage_chunks.aln"
+      "tests/media/png_rows_mods/damage_late.aln"
+      "tests/media/png_rows_mods/damage_mutants.aln"
+      "tests/stdlib/media/gif_webp/vp8l_fast_mods/partials_anim.aln"
+      "tests/stdlib/media/gif_webp/vp8l_fast_mods/partials_copy_tile.aln"
+      "tests/stdlib/media/gif_webp/vp8l_fast_mods/preset0_fixtures.aln"
+      "tests/stdlib/media/gif_webp/vp8l_fast_mods/preset0_guards.aln"))
 
 
   ;; Native auxiliary staged core modules and tests for formatter check.

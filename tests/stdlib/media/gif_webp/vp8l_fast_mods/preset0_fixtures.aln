@@ -1,0 +1,71 @@
+;;; tests/stdlib/media/gif_webp/vp8l_fast_mods/preset0_fixtures.aln -- Preset-0 RGBA/ESC/palette fixtures, round-trip helper, and alpha bit-31 hash check.
+
+(module gif_webp.vp8l_fast_mods.preset0_fixtures
+  (export mk-m2g-alpha-rgba! mk-m2g-esc-flood! mk-m2g-pal180! m2g-rt-ok? check-m2g-alpha-hash-bit31)
+  (import result :as res)
+  (import image :as img)
+  (import image_codec :as c)
+  (import webp_lossless :as webp)
+  (import gif_webp.common :only (mk-img rgb32 rgba32 when-ok when-oks))
+
+  ;; Builds a 160x128 RGBA image with opaque core, zero-alpha border, and feathered alpha edge (exercises constant+varying tiles).
+  (def mk-m2g-alpha-rgba! ((w i64) (h i64) (i i64) (n i64) (s i64) (out !u8-vec)) -> u8-vec
+    (if (fx>= i n) out
+      (let* ((s1 (fxand (fx+ (fx* s 69069) 1) 4294967295))
+             (x (fxmod i w)) (y (fx/ i w))
+             (r (fxand (fx+ (fx* x 2) (fxand (fxshr s1 20) 31)) 255))
+             (g (fxand (fx+ (fx* y 3) (fxand (fxshr s1 12) 31)) 255))
+             (b (fxand (fx+ x (fx+ y (fxand (fxshr s1 8) 15))) 255))
+             (a (cond ((or (fx< x 32) (fx< y 32)) 0) ((and (fx>= x 48) (fx>= y 48)) 255)
+                      (t (fxand (fx+ (fx* x 7) (fx* y 5)) 255)))))
+        (mk-m2g-alpha-rgba! w h (fx+ i 1) n s1 (u8-vec-set-u32 out (fxshl i 2) (rgba32 r g b a))))))
+
+  ;; Builds a 128x130 adversarial image where alternating pixels trigger ESC=-2147483648 residuals and odd pixels are noisy.
+  (def mk-m2g-esc-flood! ((w i64) (i i64) (n i64) (s i64) (out !u8-vec)) -> u8-vec
+    (if (fx>= i n) out
+      (let* ((s1 (fxand (fx+ (fx* s 1103515245) 12345) 4294967295))
+             (px (if (fx= (fxand (fxmod i w) 1) 0)
+                   (fxshl 128 24)
+                   (rgba32 (fxand (fxshr s1 16) 255) (fxand (fxshr s1 8) 255) (fxand s1 255) 0))))
+        (mk-m2g-esc-flood! w (fx+ i 1) n s1 (u8-vec-set-u32 out (fxshl i 2) px)))))
+
+  ;; Builds a 160x128 180-color palette image with long horizontal runs (exercises pal-scan-go! run cache and bundle-pal-1!).
+  (def mk-m2g-pal180! ((i i64) (n i64) (out !u8-vec)) -> u8-vec
+    (if (fx>= i n) out
+      (let ((ci (fxmod (fxshr i 4) 180)))
+        (mk-m2g-pal180! (fx+ i 1) n
+          (u8-vec-set-u32 out (fxshl i 2)
+            (rgb32 (fxand (fx* ci 37) 255) (fxand (fx+ (fx* ci 73) 11) 255) (fxand (fx+ (fx* ci 19) 53) 255)))))))
+
+  ;; Compares two RGBA8 u8-vecs pixel-by-pixel, requiring alpha==0 pixels in src to decode as [0,0,0,0].
+  (def- rgba-eq-nonexact? ((dec u8-vec) (src u8-vec) (o i64) (end i64)) -> bool
+    (if (fx>= o end) t
+      (let* ((sp (u8-vec-u32-at src o)) (want (if (fx= (fxand sp 4278190080) 0) 0 sp)))
+        (and (fx= (u8-vec-u32-at dec o) want) (rgba-eq-nonexact? dec src (fx+ o 4) end)))))
+
+  ;; Encodes im at preset 0 and checks decoded RGBA round-trip (zeroing RGB where alpha==0 when exact is nil).
+  (def m2g-rt-ok? ((im img/Image) (pal bool) (exact bool)) -> bool
+    (when-oks ((wp (webp/webp-lossless-encode-with-opts im (webp/webp-encode-opts 0 pal exact 0 0) (c/codec-default-limits)))
+               (dec (webp/webp-lossless-decode wp)))
+      (if exact
+        (img/image-equal? dec im)
+        (let ((db (img/image-bytes dec)) (sb (img/image-bytes im)))
+          (and (fx= (img/image-width dec) (img/image-width im))
+               (fx= (img/image-height dec) (img/image-height im))
+               (fx= (img/image-channels dec) 4) (fx= (u8-vec-len db) (u8-vec-len sb))
+               (rgba-eq-nonexact? db sb 0 (u8-vec-len sb)))))))
+
+  ;; Fills a 5x3300 RGBA8 image with alpha rows alternating 0 and 128 and RGB depending only on x (MEDIUM-1 bit-31 hash test).
+  (def- mk-m2g-alt-alpha5! ((i i64) (n i64) (out !u8-vec)) -> u8-vec
+    (if (fx>= i n) out
+      (let* ((x (fxmod i 5)) (a (if (fx= (fxand (fx/ i 5) 1) 0) 0 128))
+             (px (rgba32 (fxand (fx* x 53) 255) (fxand (fx* x 97) 255) (fxand (fx* x 131) 255) a)))
+        (mk-m2g-alt-alpha5! (fx+ i 1) n (u8-vec-set-u32 out (fxshl i 2) px)))))
+
+  ;; Verifies alpha LZ77 folds bit 31 into hash & tag so ESC=-2147483648 does not collide with 0 (<= 160 B, exact round-trip).
+  (def check-m2g-alpha-hash-bit31 () -> bool
+    (let ((im (mk-img 5 3300 (mk-m2g-alt-alpha5! 0 16500 (u8-vec-make 66000 0)))))
+      (when-ok (wp (webp/webp-lossless-encode-with-opts im (webp/webp-encode-opts 0 nil t 0 0) (c/codec-default-limits)))
+        (and (fx<= (len wp) 160) (when-ok (dec (webp/webp-lossless-decode wp)) (img/image-equal? dec im))))))
+
+)

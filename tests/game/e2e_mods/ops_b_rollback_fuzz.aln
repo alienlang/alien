@@ -1,0 +1,73 @@
+;;; tests/game/e2e_mods/ops_b_rollback_fuzz.aln -- Rollback edge cases and 100,000-iteration SimulatedNetworkLink fuzzer.
+
+(module e2e_mods.ops_b_rollback_fuzz
+  (import game_bridge :as b)
+  (import e2e_mods.ops_b_rollback_conv :only (rollback-conv-steps))
+  (export rollback-steps)
+
+  ;; Rollback convergence (3 games) + edge cases + 100,000-iteration SimulatedNetworkLink fuzzer.
+  (def rollback-steps () -> (list any)
+    (append (rollback-conv-steps)
+      (list
+        ;; Edge cases
+        (b/s-call "bad" (list "rb" "sanitizeInput") (list (b/jmap (list (cons "ptrX" (b/jnan)) (cons "ptrY" (b/jinf 1)) (cons "keysDown" -1) (cons "ptrFlags" "bad")))))
+        (b/s-let "fb" 0)
+        (b/s-new "fAb" "ArrayBuffer" (list 4096))
+        (b/s-let "fH" (b/jmap (list
+          (cons "ex" (b/jmap (list (cons "memory" (b/jmap (list (cons "buffer" (b/r "fAb"))))) (cons "ag_step" (b/jfn nil nil -2)))))
+          (cons "slabs" (b/jmap (list (cons "ensure" (b/jfn nil nil (b/jmap (list (cons "ptr" 64) (cons "cap" 256))))))))
+          (cons "snapshot" (b/jfn nil nil (b/u8 64))) (cons "restore" (b/jfn nil nil 0))
+          (cons "stepAndRender" (b/jafn nil (list (b/s-sleep 2) (b/s-inc "fb" 1)) (b/jmap (list (cons "tick" (b/r "fb")))))))))
+        (b/s-new "sE" (list "rb" "AlienRollbackSession") (list (b/r "fH") 0))
+        (b/s-call0 (list "sE" "captureBootSnapshot") nil)
+        (b/s-start "sp1" (list "sE" "stepLocal") (list (b/jmap (list (cons "keysDown" 1)))))
+        (b/s-start "sp2" (list "sE" "stepLocal") (list (b/jmap (list (cons "keysDown" 2)))))
+        (b/s-all "" (list (b/r "sp1") (b/r "sp2")))
+        (b/s-let "curTickAfterStep" (b/rp (list "sE" "currentTick")))
+        (b/s-call0 (list "sE" "receiveRemoteBundle") (list (b/jlist (list (b/jmap (list (cons "tick" 8) (cons "input" (b/jmap (list (cons "keysDown" 8) (cons "ptrX" 220) (cons "ptrY" 410))))))))))
+        (b/s-call0 (list "sE" "receiveRemoteBundle") (list (b/jlist (list (b/jmap (list (cons "tick" 0) (cons "input" (b/jmap (list (cons "keysDown" 4) (cons "ptrX" 100) (cons "ptrY" 300))))))))))
+        ;; 100,000-iteration randomized SimulatedNetworkLink + rbSlot + rbTargetClamped fuzzer (synchronous $fn loop)
+        (b/s-let "runFuzz" (b/jfn nil
+          (list
+            (b/s-let "rng" 322420958) (b/s-let "deliv" 0) (b/s-let "fuzzOk" (b/jt))
+            (b/s-new "lnk" (list "rb" "SimulatedNetworkLink") (list (b/jmap (list (cons "seed" 42) (cons "latencyTicks" 4) (cons "jitterTicks" 2) (cons "lossPct" 18)))))
+            (b/s-for "t" 0 100000
+              (list
+                (b/s-mut "rng" (b/jushr (b/jbitxor (b/r "rng") (b/jushr (b/jshl (b/r "rng") 13) 0)) 0))
+                (b/s-mut "rng" (b/jushr (b/jbitxor (b/r "rng") (b/jushr (b/r "rng") 17)) 0))
+                (b/s-mut "rng" (b/jushr (b/jbitxor (b/r "rng") (b/jushr (b/jshl (b/r "rng") 5) 0)) 0))
+                (b/s-let "r1" (b/r "rng"))
+                (b/s-mut "rng" (b/jushr (b/jbitxor (b/r "rng") (b/jushr (b/jshl (b/r "rng") 13) 0)) 0))
+                (b/s-mut "rng" (b/jushr (b/jbitxor (b/r "rng") (b/jushr (b/r "rng") 17)) 0))
+                (b/s-mut "rng" (b/jushr (b/jbitxor (b/r "rng") (b/jushr (b/jshl (b/r "rng") 5) 0)) 0))
+                (b/s-let "r2" (b/r "rng"))
+                (b/s-call "inp" (list "rb" "sanitizeInput") (list (b/jmap (list
+                  (cons "keysDown" (b/jbitand (b/r "r1") 31)) (cons "keysPressed" (b/jbitand (b/jushr (b/r "r1") 5) 16))
+                  (cons "ptrX" (b/jmod (b/r "r1") 360)) (cons "ptrY" (b/jmod (b/r "r2") 640)) (cons "ptrFlags" (b/jbitand (b/r "r2") 1))))))
+                (b/s-call0 (list "lnk" "send") (list (b/r "t") (b/r "inp") (b/r "t")))
+                (b/s-call "sl" (list "rb" "rbSlot") (list (b/r "t")))
+                (b/s-let "lo" (b/jcond (b/jgt (b/r "t") 12) (b/jsub (b/r "t") 12) 0))
+                (b/s-let "rq0" (b/jsub (b/r "t") (b/jmod (b/r "r2") 20)))
+                (b/s-call "tg" (list "rb" "rbTargetClamped") (list (b/r "lo") (b/r "t") (b/jcond (b/jgt (b/r "rq0") 0) (b/r "rq0") 0)))
+                (b/s-if (b/jor (list (b/jlt (b/r "sl") 0) (b/jge (b/r "sl") 16) (b/jlt (b/r "tg") (b/r "lo")) (b/jgt (b/r "tg") (b/r "t"))))
+                  (list (b/s-mut "fuzzOk" (b/jf))))
+                (b/s-call "bs" (list "lnk" "deliver") (list (b/r "t")))
+                (b/s-each "b" (b/r "bs")
+                  (list
+                    (b/s-call "isA" (list "Array" "isArray") (list (b/r "b")))
+                    (b/s-if (b/jor (list (b/jnot (b/r "isA")) (b/jgt (b/jlen (b/r "b")) 16)
+                                         (b/jsome (b/r "b") "p" (b/jgt (b/rp (list "p" "tick")) (b/r "t")))))
+                      (list (b/s-mut "fuzzOk" (b/jf))))
+                    (b/s-inc "deliv" 1))))))
+          (b/jmap (list (cons "ok" (b/r "fuzzOk")) (cons "deliv" (b/r "deliv"))))))
+        (b/s-call "fz" "runFuzz" nil)
+        (b/s-out "rb" (b/jmap (list
+          (cons "conv" (b/r "conv"))
+          (cons "edge" (b/jmap (list
+            (cons "sanOk" (b/jand (list (b/jeq (b/rp (list "bad" "ptrX")) 180) (b/jeq (b/rp (list "bad" "ptrY")) 480)
+                                        (b/jeq (b/rp (list "bad" "keysDown")) 4294967295))))
+            (cons "curTick" (b/r "curTickAfterStep")) (cons "lastRem" (b/rp (list "sE" "lastKnownRemote" "keysDown")))
+            (cons "hiRem" (b/rp (list "sE" "highestRemoteTick"))) (cons "fb" (b/r "fb")))))
+          (cons "fuzz" (b/r "fz"))))))))
+
+)
