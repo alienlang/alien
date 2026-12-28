@@ -176,6 +176,27 @@
       (t (let ((r (sh/exec-cmd (list nm "-u" obj) "")))
            (if (and (fx= (at r 0) 0) (equal (s/trim (at r 1)) "")) 0 -1))))))
 
+;; Run a flat command table in order, stopping at the first failure without
+;; evaluating later commands. Rows are syntax, not runtime lists, so later
+;; compilation flags and paths stay lazy.
+(defmacro command-steps (&rest rows)
+  (let ((go (lambda (loop rs acc)
+              (cond ((null rs) `(let* ,(reverse acc) ,(car (car acc))))
+                    ((not (and (pairp rs) (pairp (car rs)) (pairp (cdr (car rs)))
+                               (null (cddr (car rs))) (symbolp (car (car rs)))))
+                     (error "command-steps: expected (status-name command)"))
+                    (t (let* ((row (car rs)) (name (car row)) (cmd (cadr row))
+                              (step (if (null acc) cmd
+                                      `(if (fx= (at ,(car (car acc)) 0) 0)
+                                         ,cmd
+                                         ,(car (car acc))))))
+                         (loop loop (cdr rs) (cons (list name step) acc))))))))
+    (if (null rows) (error "command-steps: empty table") (go go rows nil))))
+
+;; Print both streams of a failed build with the original prefix.
+(def- build-failure ((prefix str) (r (tuple i64 str str))) -> i64 !io
+  (print-err (cat prefix (at r 1) (at r 2))) -1)
+
 ;; Compile and verify module `stem` for each ELF64 target spec `(tgt extra e_machine)`; returns -1 on fail, else skips.
 (def- run-target-specs ((alien str) (src str) (stem str) (wd str) (hdr str) (nm (? str))
                         (xs (list (vec any))) (emit-h bool) (skips i64)) -> i64 (!io !fs-ro !exec)
@@ -586,43 +607,41 @@
          ;; Mirror build_android_so.aln: per-function sections everywhere and --gc-sections at the link, so the
          ;; live JVM run below proves the linker did not drop anything the JNI surface reaches.
          (cf (list cc "-std=c11" "-O2" "-fPIC" "-Wall" "-Wextra" "-Werror" "-Wpedantic"
-                   "-fvisibility=hidden" "-ffunction-sections" "-fdata-sections" (cat "-I" core-dir)))
-         (r1 (sh/exec-cmd (list alien "--target" htgt "--strict-types" "--strict-c-abi" "-O2" "--lib"
-                                "--function-sections" "--lib-dir" lib-dir "--lib-dir" (bridge/bridge-dir root)
-                                "--file" unit "--out-obj" eng-o) ""))
-         (r2 (if (fx= (at r1 0) 0)
-               (sh/exec-cmd (list alien "--hidden" "--target" htgt "-O2" "--allow-static-mut" "--allow-crc32"
-                                  "--file" (sh/path-join core-dir "adm_codec_s.als") "--out-obj" hc-o) "") r1))
-         (r3 (if (fx= (at r2 0) 0)
-               (sh/exec-cmd (list alien "--alien-s" "--hidden" "--target" htgt "-O2"
-                                  "--file" (sh/path-join root "lib/db_mobile/adm_core_leaf_s.aln")
-                                  "--out-obj" cl-o) "") r2))
-         (r4 (if (fx= (at r3 0) 0)
-               (sh/exec-cmd (list alien "--alien-s" "--hidden" "--target" htgt "-O2"
-                                  "--file" (sh/path-join root "lib/db_mobile/adm_store_leaf_s.aln")
-                                  "--out-obj" sl-o) "") r3))
-         (r4b (if (fx= (at r4 0) 0)
-                (sh/exec-cmd (list alien "--alien-s" "--hidden" "--target" htgt "-O2"
-                                   "--file" (sh/path-join core-dir "adm_store_posix_leaf_s.aln")
-                                   "--out-obj" pl-o) "") r4))
-         (r4c (if (fx= (at r4b 0) 0)
-                (sh/exec-cmd (list alien "--alien-s" "--hidden" "--target" htgt "-O2"
-                                   "--file" (sh/path-join core-dir "adm_core_s.aln")
-                                   "--out-obj" cs-o) "") r4b))
-         (r5 (if (fx= (at r4c 0) 0)
-               (sh/exec-cmd (append cf (list "-c" (sh/path-join core-dir "adm_store_posix.c") "-o" sp-o)) "") r4c))
-         (r6 (if (fx= (at r5 0) 0)
-               (sh/exec-cmd (append cf (list "-c" (sh/path-join core-dir "adm_core.c") "-o" co-o)) "") r5))
-         (r7 (if (fx= (at r6 0) 0)
-               (sh/exec-cmd (bridge/state-argv root htgt st-o) "") r6))
-         ;; Link WITHOUT --version-script to prove that --hidden objects hide all adm_jni_s_*!
-         ;; -z defs refuses any C core symbol that adm_jni.aln calls but adm_core.c does not define.
-         (r8 (if (fx= (at r7 0) 0)
-               (sh/exec-cmd (list cc "-shared" "-fPIC" "-Wl,-z,defs" "-Wl,-z,nodelete" "-Wl,--gc-sections" "-o" so eng-o hc-o cl-o sl-o pl-o cs-o jleaf-o
-                                  shleaf-o sp-o co-o st-o "-lm" "-pthread") "")
-               r7)))
+                   "-fvisibility=hidden" "-ffunction-sections" "-fdata-sections"
+                   (cat "-I" core-dir)))
+         (r8 (command-steps
+               (r1 (sh/exec-cmd (list alien "--target" htgt "--strict-types" "--strict-c-abi" "-O2"
+                                      "--lib" "--function-sections" "--lib-dir" lib-dir
+                                      "--lib-dir" (bridge/bridge-dir root)
+                                      "--file" unit "--out-obj" eng-o) ""))
+               (r2 (sh/exec-cmd (list alien "--hidden" "--target" htgt "-O2" "--allow-static-mut"
+                                      "--allow-crc32" "--file"
+                                      (sh/path-join core-dir "adm_codec_s.als") "--out-obj" hc-o)
+                                ""))
+               (r3 (sh/exec-cmd (list alien "--alien-s" "--hidden" "--target" htgt "-O2" "--file"
+                                      (sh/path-join root "lib/db_mobile/adm_core_leaf_s.aln")
+                                      "--out-obj" cl-o) ""))
+               (r4 (sh/exec-cmd (list alien "--alien-s" "--hidden" "--target" htgt "-O2" "--file"
+                                      (sh/path-join root "lib/db_mobile/adm_store_leaf_s.aln")
+                                      "--out-obj" sl-o) ""))
+               (r4b (sh/exec-cmd (list alien "--alien-s" "--hidden" "--target" htgt "-O2" "--file"
+                                       (sh/path-join core-dir "adm_store_posix_leaf_s.aln")
+                                       "--out-obj" pl-o) ""))
+               (r4c (sh/exec-cmd (list alien "--alien-s" "--hidden" "--target" htgt "-O2" "--file"
+                                       (sh/path-join core-dir "adm_core_s.aln") "--out-obj" cs-o)
+                                 ""))
+               (r5 (sh/exec-cmd (append cf (list "-c" (sh/path-join core-dir "adm_store_posix.c")
+                                                 "-o" sp-o)) ""))
+               (r6 (sh/exec-cmd (append cf (list "-c" (sh/path-join core-dir "adm_core.c")
+                                                 "-o" co-o)) ""))
+               (r7 (sh/exec-cmd (bridge/state-argv root htgt st-o) ""))
+               ;; Link WITHOUT --version-script to prove --hidden objects hide all adm_jni_s_*.
+               ;; -z defs refuses any C core symbol that adm_jni.aln calls but adm_core.c omits.
+               (r8 (sh/exec-cmd (list cc "-shared" "-fPIC" "-Wl,-z,defs" "-Wl,-z,nodelete"
+                                      "-Wl,--gc-sections" "-o" so eng-o hc-o cl-o sl-o pl-o cs-o
+                                      jleaf-o shleaf-o sp-o co-o st-o "-lm" "-pthread") "")))))
     (if (not (fx= (at r8 0) 0))
-      (progn (print-err (cat "[FAIL] real libaliendb_mobile.so build:\n" (at r8 1) (at r8 2))) -1)
+      (build-failure "[FAIL] real libaliendb_mobile.so build:\n" r8)
       (let ((re (find-tool "readelf")))
         (if (null re)
           (progn (print "[SKIP] jni_leaf_s_test (.so visibility): readelf not found") 1)
@@ -772,14 +791,15 @@
            (obj (sh/path-join wd "jvm_driver.o"))
            (bin (sh/path-join wd "jvm_driver"))
            (req (sh/path-join wd "create.admq"))
-           (r (sh/exec-cmd (list (get ctx "alien") "--target" (get ctx "htgt")
-                                 "--strict-c-abi" "-O2" "--lib-dir" (sh/path-join root "lib")
-                                 "--file" (sh/path-join root "tests/db_mobile/host/jni_leaf_jvm_driver.aln")
-                                 "--out-obj" obj) ""))
-           (link (if (fx= (at r 0) 0)
-                   (sh/exec-cmd (list (get ctx "cc") obj "-o" bin "-L" server "-ljvm" "-lm" "-pthread"
-                                      "-Xlinker" "-rpath" "-Xlinker" server) "")
-                   r)))
+           (link (command-steps
+                   (r (sh/exec-cmd
+                        (list (get ctx "alien") "--target" (get ctx "htgt") "--strict-c-abi" "-O2"
+                              "--lib-dir" (sh/path-join root "lib") "--file"
+                              (sh/path-join root "tests/db_mobile/host/jni_leaf_jvm_driver.aln")
+                              "--out-obj" obj) ""))
+                   (link (sh/exec-cmd
+                           (list (get ctx "cc") obj "-o" bin "-L" server "-ljvm" "-lm"
+                                 "-pthread" "-Xlinker" "-rpath" "-Xlinker" server) "")))))
       (cond ((not (fx= (at link 0) 0)) (print-err (cat "[FAIL] JVM FFI build:\n" (at link 1) (at link 2))) -1)
             ((not (write-native-class root wd)) -1)
             (t (write-file req (jf/build-create-admq))
@@ -848,11 +868,13 @@
 ;; Compile the two host leaves and their headers. This is setup rather than a leg, so it prints nothing
 ;; unless it fails, and the audit itself stays in shard 0.
 (def- setup-host-leaves ((ctx (map str str))) -> i64 (!io !exec)
-  (let* ((a (setup-host-leaf (get ctx "alien") (get ctx "src") "adm_jni_leaf_s" (get ctx "wd") (get ctx "hdr") (get ctx "htgt")))
-         (b (if (fx= (at a 0) 0)
-              (setup-host-leaf (get ctx "alien") (get ctx "src2") "adm_jni_shell_leaf_s" (get ctx "wd") (get ctx "hdr2") (get ctx "htgt")) a)))
+  (let* ((b (command-steps
+              (a (setup-host-leaf (get ctx "alien") (get ctx "src") "adm_jni_leaf_s"
+                                  (get ctx "wd") (get ctx "hdr") (get ctx "htgt")))
+              (b (setup-host-leaf (get ctx "alien") (get ctx "src2") "adm_jni_shell_leaf_s"
+                                  (get ctx "wd") (get ctx "hdr2") (get ctx "htgt"))))))
     (if (fx= (at b 0) 0) 0
-      (progn (print-err (cat "[FAIL] jni_leaf_s_test host leaf setup:\n" (at b 1) (at b 2))) -1))))
+      (build-failure "[FAIL] jni_leaf_s_test host leaf setup:\n" b))))
 
 ;; One item's result: code, whether it was skipped outright, skip count, new state and unit output.
 (def- item-result ((code i64) (skipped bool) (skips i64) (state (map str i64)) (unit-out str)) -> (vec any)
@@ -867,25 +889,29 @@
 ;; Compile the Alien FFI driver once. The clean run and every mutant relink it.
 (def- ensure-unit-o ((ctx (map str str)) (state (map str i64))) -> (pair i64 (map str i64))
     (!io !exec)
-  (if (fx= (get-or state "unit-o" 0) 1)
-    (cons 0 state)
-    (let ((r (sh/exec-cmd (list (get ctx "alien") "--target" (get ctx "htgt") "--strict-c-abi" "-O2"
-                                "--file" (get ctx "unit-src") "--out-obj" (get ctx "unit-o")) "")))
-      (if (fx= (at r 0) 0)
-        (cons 0 (put state "unit-o" 1))
-        (progn (print-err (cat "[FAIL] unit O2:\n" (at r 1) (at r 2))) (cons -1 state))))))
+  (cached-build "unit-o"
+    (sh/exec-cmd (list (get ctx "alien") "--target" (get ctx "htgt") "--strict-c-abi" "-O2"
+                       "--file" (get ctx "unit-src") "--out-obj" (get ctx "unit-o")) "")
+    "[FAIL] unit O2:\n"))
+
+;; One successful build sets only its own ready bit; failure keeps the input state and both streams.
+(defmacro cached-build (key command prefix)
+  `(let ((k# ,key))
+     (if (fx= (get-or state k# 0) 1) (cons 0 state)
+       (let ((r# ,command))
+         (if (fx= (at r# 0) 0) (cons 0 (put state k# 1))
+           (progn (build-failure ,prefix r#) (cons -1 state)))))))
 
 ;; Link the clean unit driver once, for the unit and Valgrind legs.
 (def- ensure-unit-bin ((ctx (map str str)) (state (map str i64))) -> (pair i64 (map str i64))
     (!io !fs !exec)
   (let ((ready (ensure-unit-o ctx state)))
-    (cond ((fx< (car ready) 0) ready)
-          ((fx= (get-or (cdr ready) "unit-bin" 0) 1) ready)
-          (t (let ((r (sh/exec-cmd (list (get ctx "cc") (get ctx "unit-o") (get ctx "obj") (get ctx "obj2") "-lm"
-                                         "-o" (get ctx "unit-bin")) "")))
-               (if (fx= (at r 0) 0)
-                 (cons 0 (put (cdr ready) "unit-bin" 1))
-                 (progn (print-err (cat "[FAIL] unit O2:\n" (at r 1) (at r 2))) (cons -1 (cdr ready)))))))))
+    (if (fx< (car ready) 0) ready
+      (let ((state (cdr ready)))
+        (cached-build "unit-bin"
+          (sh/exec-cmd (list (get ctx "cc") (get ctx "unit-o") (get ctx "obj")
+                             (get ctx "obj2") "-lm" "-o" (get ctx "unit-bin")) "")
+          "[FAIL] unit O2:\n")))))
 
 ;; Audit both leaves on all four targets.
 (def- run-targets-leg ((ctx (map str str)) (state (map str i64)) (unit-out str)) -> (vec any)
@@ -910,15 +936,12 @@
 (def- run-c99-leg ((ctx (map str str)) (state (map str i64)) (unit-out str)) -> (vec any) (!io !exec)
   (let* ((cc (get ctx "cc"))
          (flags (list cc "-Wall" "-Wextra" "-Werror" "-Wpedantic" "-fsyntax-only" "-x" "c"))
-         (one (sh/exec-cmd (append flags (list "-std=c99" (get ctx "hdr"))) ""))
-         (two (if (fx= (at one 0) 0)
-                (sh/exec-cmd (append flags (list "-std=c99" (get ctx "hdr2"))) "")
-                one))
-         (r (if (fx= (at two 0) 0)
-              (sh/exec-cmd
-                (append flags (list "-std=c11" (get ctx "inc-core") "-include" (get ctx "abi-hdr")
-                                    "-include" (get ctx "hdr") (get ctx "hdr2"))) "")
-              two)))
+         (r (command-steps
+              (one (sh/exec-cmd (append flags (list "-std=c99" (get ctx "hdr"))) ""))
+              (two (sh/exec-cmd (append flags (list "-std=c99" (get ctx "hdr2"))) ""))
+              (r (sh/exec-cmd (append flags (list "-std=c11" (get ctx "inc-core") "-include"
+                                                  (get ctx "abi-hdr") "-include" (get ctx "hdr")
+                                                  (get ctx "hdr2"))) "")))))
     (if (fx= (at r 0) 0)
       (progn
         (print "[OK] jni_leaf_s_test (C99 headers and C11 ABI parity)")
