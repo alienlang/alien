@@ -1,34 +1,18 @@
 ;;; Internal to yaml. SIMD/SWAR cursor and lexical scanners for YAML streams, properties, and scalar styles.
 
 (module data.yaml_lex
-  (export ascii-plain-body? check-line-end comment-start-at? consume-nl digit-byte? doc-marker-at? dquote-ascii-escape end-or-ws-or-flow?
-          end-or-ws? err-snippet fast-plain-start? fast-plain-str-byte? flow-ind-byte? has-bom? hex-val hspace-byte? line-has-block-map-colon?
+  (export block-stop check-line-end comment-start-at? consume-nl digit-byte? doc-marker-at? dq-stop dquote-ascii-escape
+          end-or-ws-or-flow? end-or-ws? err-snippet fast-plain-start? fast-plain-str-byte? flow-ind-byte? has-bom?
+          hex-pair hex-val hspace-byte? line-has-block-map-colon?
           make-pctx pctx-src pctx-len pctx-opts pctx-no-cr pctx-tag-handles pctx-with-tag-handles PCtx
           make-panc panc-count panc-anchors panc-active PAnc
           make-ystate ystate-pos ystate-ls ystate-rn ystate-en ystate-eb ystate-anc YState
-          nl-byte? oct-byte? parse-directives-loop parse-props-loop push-json-str!
+          nl-byte? oct-byte? parse-directives-loop parse-props-loop plain-body? plain-forbidden-first? plain-stop push-json-str!
           scan-anchor-end scan-block-scalar scan-digits scan-dquote scan-plain-block scan-plain-flow
-          scan-plain-line scan-squote skip-blanks-and-comments skip-flow-ws skip-hspace-idx skip-spaces-idx
-          validate-source-checked)
+          scan-plain-line scan-plain-line-loop scan-quoted scan-squote skip-blanks-and-comments skip-flow-ws skip-hspace-idx skip-spaces-idx
+          sq-stop validate-source-checked yaml-esc-kind yq-stop)
   (import json_scan :as jscan)
   (import internal_util :as _iu)
-
-  ;; Generates a 256-byte RO-data table marking bytes that require special handling in a plain scalar line:
-  ;; block mode marks LF(10), CR(13), SP(32), TAB(9), '#'(35), ':'(58); flow mode also marks , [ ] { }.
-  (defmacro make-plain-lut (in-flow?)
-    (let ((go (lambda (self i acc)
-                (if (= i 256)
-                  (bytes-concat (reverse acc))
-                  (let ((sp (or (= i 10) (= i 13) (= i 32) (= i 9) (= i 35) (= i 58)
-                                (and in-flow? (or (= i 44) (= i 91) (= i 93) (= i 123) (= i 125))))))
-                    (self self (+ i 1) (cons (bytes-byte (if sp 1 0)) acc)))))))
-      (go go 0 nil)))
-
-  ;; Static 256-byte plain-scalar scan table for block context.
-  (def- plain-block-lut () -> str (make-plain-lut nil))
-
-  ;; Static 256-byte plain-scalar scan table for flow context.
-  (def- plain-flow-lut () -> str (make-plain-lut t))
 
   ;; ---------------------------------------------------------------------------
   ;; Low-level character, UTF-8, and YAML 1.2 printable validation helpers
@@ -97,6 +81,57 @@
   (defmacro swar8-hit (m)
     `(fxshr (i64-ctz ,m) 3))
 
+  ;; Marks each lane equal to ASCII byte c in bit 7. Only the lowest marked lane is exact: a borrow can mark a later lane.
+  (defmacro swar8-is (w c) `(u64- (u64-xor ,w (swar8-u64 ,c)) (swar8-u64 1)))
+
+  ;; Marks bytes below 32 plus one byte c in 32..63 with one subtraction: the xor maps c to 32 and keeps each half in place.
+  (defmacro swar8-ctl-or (w c) `(u64- (u64-xor ,w (swar8-u64 ,(- c 32))) (swar8-u64 33)))
+
+  ;; Packs the final 0..7 bytes s[i..n) into a zero-padded little-endian word. The padding stops every scanner at n.
+  ;; Building short strings by self-call keeps this cold path out of line, so the scan loops stay frameless.
+  (def- tail-word ((s str) (i i64) (n i64)) -> i64
+    (cond ((fx>= i n) 0)
+          ((fx>= n 7) (fxshr (bytes-u56-at s (fx- n 7)) (fxshl (fx- (fx+ i 7) n) 3)))
+          (t (fxor (byte s i) (fxshl (tail-word s (fx+ i 1) n) 8)))))
+  ;; Loads the next 8-byte scan window of s[i..n), zero-padded at the end.
+  (defmacro scan-word (s i n) `(if (fx<= (fx+ ,i 8) ,n) (bytes-u64-at ,s ,i) (u64-or (tail-word ,s ,i ,n) 0)))
+
+  ;; Reduces a marks word to the high bits of ASCII lanes. Marks must cover every byte below 32 so padding stops the scan.
+  (defmacro ascii-hits (w marks) `(u64-and (u64-and ,marks (u64-not ,w)) (swar8-u64 128)))
+
+  ;; Marks control bytes other than tab. No borrow leaves a lane. A tab right after a non-ASCII byte may still be marked.
+  (defmacro swar8-ctl-not-tab (w)
+    `(u64-and (u64-not (u64- (u64-or ,w (swar8-u64 128)) (swar8-u64 32))) (u64+ (u64-xor ,w (swar8-u64 9)) (swar8-u64 127))))
+
+  ;; Moves a scan of s[i..n) that met a tab past tabs and other content, so text full of tabs costs one step per word.
+  ;; Lands at n or at the first line break, '"', '#', '&', apostrophe, backslash, or ':'. That covers the stops of
+  ;; block-stop, dq-stop, and sq-stop, and callers resume those there. The marks for 34, 35, and 38 come from folding them
+  ;; onto an apostrophe.
+  (def- skip-tabbed ((s str) (i i64) (n i64)) -> i64
+    (let* ((w (scan-word s i n))
+           (m (ascii-hits w (u64-or (swar8-ctl-not-tab w)
+                                    (u64-or (swar8-is (u64-or w (swar8-u64 5)) 39) (u64-or (swar8-is w 92) (swar8-is w 58)))))))
+      (if (u64= m 0) (skip-tabbed s (fx+ i 8) n) (fx+ i (swar8-hit m)))))
+
+  ;; Returns the first control byte, '#', or ':' in s[i..n), or n.
+  (def- block-stop ((s str) (i i64) (n i64)) -> i64
+    (let* ((w (scan-word s i n))
+           (m (ascii-hits w (u64-or (swar8-ctl-or w 35) (swar8-is w 58)))))
+      (if (u64= m 0) (block-stop s (fx+ i 8) n) (fx+ i (swar8-hit m)))))
+
+  ;; Marks ':', ',', and the brackets of w. Case folding maps '[' and ']' onto '{' and '}'.
+  (defmacro flow-marks (w)
+    `(let ((br (u64-or ,w (swar8-u64 32))))
+       (u64-or (u64-or (swar8-is ,w 58) (swar8-is ,w 44)) (u64-or (swar8-is br 123) (swar8-is br 125)))))
+
+  ;; Returns the first line break or ':' in s[i..n), a '#' that follows a byte of at most 32, or in flow context
+  ;; a flow indicator, or n. Tabs are content. Requires a nonempty valid UTF-8 source.
+  (def- plain-stop ((s str) (i i64) (n i64) (in-flow? bool)) -> i64
+    (let* ((w (scan-word s i n))
+           (hash (u64-and (swar8-is w 35) (u64- (u64-or (u64-shl w 8) (byte s (if (fx> i 0) (fx- i 1) 0))) (swar8-u64 33))))
+           (m (ascii-hits w (u64-or (u64-or (swar8-ctl-not-tab w) hash) (if in-flow? (flow-marks w) (swar8-is w 58))))))
+      (if (u64= m 0) (plain-stop s (fx+ i 8) n in-flow?) (fx+ i (swar8-hit m)))))
+
   ;; Borrow-free 5-op 8-byte u64 check (unmasked): bit 7 of lane k is set iff byte k is NOT in [32..126] U {10}.
   ;; Uses y = w ^ 0x0a: ((y + 0x7f) ^ (y + 0x60)) sets bit 7 iff y in [1..31] (i.e. b in [0..31]\{10}), eliminating NOT+AND.
   (defmacro yaml-bad-raw (w)
@@ -106,52 +141,48 @@
          (u64-or (u64-or yb--w (u64+ yb--w ,c01))
                  (u64-xor (u64+ yb--y ,c7f) (u64+ yb--y ,c60))))))
 
-  ;; 16-byte leaf 5-op SWAR ASCII+LF fast-scanner (exact 16B hit locator).
-  (def- validate-clean-lf-swar ((s str) (i i64) (n i64)) -> i64 (validate-clean-lf-16 s i n))
-  ;; 16-byte tail & hit-locator companion for validate-clean-lf-swar.
-  (def- validate-clean-lf-16 ((s str) (i i64) (n i64)) -> i64
-    (cond
-      ((fx<= (fx+ i 16) n)
-       (let ((acc (u64-or (yaml-bad-raw (bytes-u64-at s i)) (yaml-bad-raw (bytes-u64-at s (fx+ i 8))))))
-         (if (u64= (u64-and acc 9259542123273814144) 0) (validate-clean-lf-16 s (fx+ i 16) n) i)))
-      ((fx< i n) i)
-      (t -1)))
+  ;; Skips 16-byte windows of printable ASCII and LF, returning the start of the first other window or short tail, or n.
+  (def- validate-clean-lf-swar ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx<= (fx+ i 16) n)
+             (u64= (u64-and (u64-or (yaml-bad-raw (bytes-u64-at s i)) (yaml-bad-raw (bytes-u64-at s (fx+ i 8)))) (swar8-u64 128)) 0))
+      (validate-clean-lf-swar s (fx+ i 16) n)
+      i))
 
-  ;; Single-pass YAML 1.2 validator tracking CR presence: 16B leaf fast scan first, scalar fallback on rare tab/CR/UTF-8.
+  ;; Single-pass YAML 1.2 validator tracking CR presence: clean windows first, then the bytes of the window that is not.
   (def- validate-swar ((s str) (i i64) (n i64) (no-cr? bool)) -> (values str bool)
-    (let ((hit (validate-clean-lf-swar s i n)))
-      (if (fx< hit 0)
+    (let ((j (validate-clean-lf-swar s i n)))
+      (if (fx>= j n)
         (values "" no-cr?)
-        (bind (err ni nc2) (validate-step s hit (if (fx<= (fx+ hit 16) n) (fx+ hit 16) n) n no-cr?)
+        (bind (err ni nc2) (validate-run s j (fx+ j 16) n no-cr?)
           (if (fx> (len err) 0) (values err nil) (validate-swar s ni n nc2))))))
 
-  ;; Scalar validation over [i, lim) for tabs, line breaks, and non-ASCII UTF-8 / C1 / non-character rules.
-  (def- validate-step ((s str) (i i64) (lim i64) (n i64) (no-cr? bool)) -> (values str i64 bool)
-    (cond
-      ((fx>= i n) (values "" n no-cr?))
-      ((fx>= i lim) (values "" i no-cr?))
-      (t
-       (let ((b (byte s i)))
-         (cond
-           ((or (and (fx>= b 32) (fx<= b 126)) (fx= b 9) (fx= b 10))
-            (validate-step s (fx+ i 1) lim n no-cr?))
-           ((fx= b 13)
-            (validate-step s (fx+ i 1) lim n nil))
-           ((fx< b 128) (values "yaml: forbidden control character in input" i nil))
-           (t
-            (let ((ulen (jscan/utf8-len s i n)))
-              (cond
-                ((fx= ulen 0) (values "yaml: invalid UTF-8 byte sequence in input" i nil))
-                ((and (fx= ulen 2) (fx= b 194)
-                      (let ((b1 (byte s (fx+ i 1))))
-                        (and (fx>= b1 128) (fx<= b1 159) (not (fx= b1 133)))))
-                 (values "yaml: forbidden C1 control character in input" i nil))
-                ((and (fx= ulen 3) (fx= b 239) (fx= (byte s (fx+ i 1)) 191)
-                      (let ((b2 (byte s (fx+ i 2)))) (or (fx= b2 190) (fx= b2 191))))
-                 (values "yaml: forbidden non-character U+FFFE/U+FFFF in input" i nil))
-                (t (validate-step s (fx+ i ulen) lim n no-cr?))))))))))
+  ;; Tests the low 6 bytes of w for two 3-byte UTF-8 scalars whose lead bytes need no further check. E0, E2, ED, and EF
+  ;; leads do: they start overlong forms, U+2028, surrogates, and U+FEFF or non-characters.
+  (def- plain-pair? ((w i64)) -> bool
+    (and (fx= (fxand w 211934905417968) 141291010687200)
+         (fx= (fxand (fxshr 40965 (fxand w 15)) 1) 0) (fx= (fxand (fxshr 40965 (fxand (fxshr w 24) 15)) 1) 0)))
 
-  ;; Validates UTF-8 and YAML 1.2 section 5.1 printable characters in one fused 16B u64 SWAR pass, returning (values err no-cr?).
+  ;; Validates bytes from i up to n, or to the first ASCII byte at or after lim.
+  (def- validate-run ((s str) (i i64) (lim i64) (n i64) (no-cr? bool)) -> (values str i64 bool)
+    (let ((b (if (fx< i n) (byte s i) 32)))
+      (cond
+        ((or (and (fx>= b 32) (fx< b 127)) (fx= b 9) (fx= b 10) (fx= b 13))
+         (if (or (fx>= i lim) (fx>= i n)) (values "" i no-cr?) (validate-run s (fx+ i 1) lim n (and no-cr? (not (fx= b 13))))))
+        ((fx< b 128) (values "yaml: forbidden control character in input" i nil))
+        ((and (fx<= (fx+ i 7) n) (plain-pair? (bytes-u56-at s i))) (validate-run s (fx+ i 6) lim n no-cr?))
+        (t
+         (let ((ulen (jscan/utf8-len s i n)))
+           (cond
+             ((fx= ulen 0) (values "yaml: invalid UTF-8 byte sequence in input" i nil))
+             ((and (fx= ulen 2) (fx= b 194)
+                   (let ((b1 (byte s (fx+ i 1))))
+                     (and (fx<= b1 159) (not (fx= b1 133)))))
+              (values "yaml: forbidden C1 control character in input" i nil))
+             ((and (fx= ulen 3) (fx= b 239) (fx= (byte s (fx+ i 1)) 191) (fx>= (byte s (fx+ i 2)) 190))
+              (values "yaml: forbidden non-character U+FFFE/U+FFFF in input" i nil))
+             (t (validate-run s (fx+ i ulen) lim n no-cr?))))))))
+
+  ;; Validates UTF-8 and YAML 1.2 section 5.1 printable characters in one fused u64 SWAR pass, returning (values err no-cr?).
   (def- validate-source-checked ((s str) (start i64) (n i64)) -> (values str bool)
     (validate-swar s start n t))
 
@@ -222,8 +253,8 @@
 
   ;; Advances i to the next LF, CR, or EOF using SIMD bytes-find-byte-in.
   (def- skip-to-eol-idx ((s str) (i i64) (n i64) (no-cr bool)) -> i64
-    (let ((nl (find-nl-in s i n no-cr)))
-      (if (fx< nl 0) n nl)))
+    (let* ((nl (bytes-find-byte-in s i n 10)) (hi (if (fx< nl 0) n nl)) (cr (if no-cr -1 (bytes-find-byte-in s i hi 13))))
+      (if (fx>= cr 0) cr hi)))
 
   ;; Returns t when byte at idx is EOF, space, tab, LF, or CR.
   (def- end-or-ws? ((s str) (idx i64) (n i64)) -> bool
@@ -472,9 +503,9 @@
       hi))
 
   ;; Skips one or more line breaks inside a multiline quoted scalar, returning (values err breaks next-p next-ls).
-  (def- scan-quoted-breaks ((s str) (p i64) (n i64) (no-cr bool) (breaks i64) (in-flow? bool) (min-indent i64))
-    -> (values str i64 i64 i64)
-    (let ((p0 (consume-nl s p n no-cr)))
+  ;; Content must be indented by more than min-indent; flow callers pass -1, which accepts any column.
+  (def- scan-quoted-breaks ((s str) (p i64) (n i64) (breaks i64) (min-indent i64)) -> (values str i64 i64 i64)
+    (let ((p0 (consume-nl s p n nil)))
       (cond
         ((fx>= p0 n) (values "yaml: unterminated quoted string" 0 p0 p0))
         ((or (doc-marker-at? s p0 n 45) (doc-marker-at? s p0 n 46))
@@ -485,22 +516,31 @@
            (cond
              ((fx>= p1 n) (values "yaml: unterminated quoted string" 0 p0 p0))
              ((nl-byte? (byte s p1))
-              (scan-quoted-breaks s p1 n no-cr (fx+ breaks 1) in-flow? min-indent))
-             ((and (not in-flow?) (fx< (fx- sp p0) (fx+ min-indent 1)))
+              (scan-quoted-breaks s p1 n (fx+ breaks 1) min-indent))
+             ((fx<= (fx- sp p0) min-indent)
               (if (and (fx< sp n) (fx= (byte s sp) 9))
                 (values "yaml: tab character not allowed in indentation" 0 p0 p0)
                 (values "yaml: insufficient indentation in multiline quoted string" 0 p0 p0)))
              (t (values "" (fx+ breaks 1) p1 p0))))))))
 
-  ;; Finds next '"', '\', LF, or CR inside a double-quoted string using SIMD bytes-find-json-special.
-  (def- find-dquote-stop ((s str) (i i64) (n i64)) -> i64
-    (let ((j (bytes-find-json-special s i n)))
-      (if (fx>= j n)
-        n
-        (let ((b (byte s j)))
-          (if (or (fx= b 34) (fx= b 92) (fx= b 10) (fx= b 13))
-            j
-            (find-dquote-stop s (fx+ j 1) n))))))
+  ;; Returns the first '"', backslash, or control byte in s[i..n), or n. After k clean words it tries the hardware
+  ;; scan, which is faster on long ASCII but also stops at UTF-8 bytes; the first such byte switches back.
+  (def- dq-stop ((s str) (i i64) (n i64) (k i64)) -> i64
+    (let* ((w (scan-word s i n)) (m (ascii-hits w (u64-or (swar8-ctl-or w 34) (swar8-is w 92)))))
+      (cond
+        ((not (u64= m 0)) (fx+ i (swar8-hit m)))
+        ((not (fx= k 1)) (dq-stop s (fx+ i 8) n (fx- k 1)))
+        (t (let ((j (bytes-find-json-special s (fx+ i 8) n)))
+             (if (and (fx< j n) (fx>= (byte s j) 128)) (dq-stop s j n 0) j))))))
+
+  ;; Returns the first apostrophe or control byte in s[i..n), or n.
+  (def- sq-stop ((s str) (i i64) (n i64)) -> i64
+    (let* ((w (scan-word s i n)) (m (ascii-hits w (swar8-ctl-or w 39))))
+      (if (u64= m 0) (sq-stop s (fx+ i 8) n) (fx+ i (swar8-hit m)))))
+
+  ;; Returns the next byte in s[i..n) that may end or transform a scalar with quote byte q, or n.
+  (def- quote-stop ((s str) (i i64) (n i64) (q i64)) -> i64
+    (if (fx= q 34) (dq-stop s i n 8) (sq-stop s i n)))
 
   ;; Generates a byte table for single-byte YAML escapes, reserving zero for a miss.
   (defmacro make-dquote-escape-lut ()
@@ -519,19 +559,17 @@
       (fx- (byte (make-dquote-escape-lut) (fx- b 9)) 1)
       -1))
 
-  ;; Decodes one double-quoted escape starting after '\' at p1, returning (values err cp next-p next-ls):
+  ;; Decodes one line-break, numeric, or multi-byte escape starting after '\' at p1, returning (values err cp next-p next-ls):
   ;; cp >= 0 pushes UTF-8 code point, cp = -1 pushes nothing, cp <= -2 pushes (- -1 cp) newlines.
-  (def- decode-dquote-esc ((s str) (p1 i64) (ls i64) (n i64) (no-cr bool) (in-flow? bool) (min-indent i64))
+  (def- decode-dquote-esc ((s str) (p1 i64) (ls i64) (n i64) (min-indent i64))
     -> (values str i64 i64 i64)
     (if (fx>= p1 n)
       (values "yaml: unterminated escape in double-quoted string" -1 p1 ls)
       (let* ((e (byte s p1))
-             (p2 (fx+ p1 1))
-             (ascii (dquote-ascii-escape e)))
+             (p2 (fx+ p1 1)))
         (cond
-          ((fx>= ascii 0) (values "" ascii p2 ls))
           ((or (fx= e 10) (fx= e 13))
-           (let ((lp (consume-nl s p1 n no-cr)))
+           (let ((lp (consume-nl s p1 n nil)))
              (cond
                ((fx>= lp n) (values "yaml: unterminated double-quoted string" -1 lp lp))
                ((or (doc-marker-at? s lp n 45) (doc-marker-at? s lp n 46))
@@ -541,11 +579,11 @@
                        (p3 (skip-hspace-idx s sp n)))
                   (cond
                     ((and (fx< p3 n) (nl-byte? (byte s p3)))
-                     (bind (err breaks np nls) (scan-quoted-breaks s p3 n no-cr 1 in-flow? min-indent)
+                     (bind (err breaks np nls) (scan-quoted-breaks s p3 n 1 min-indent)
                        (if (fx> (len err) 0)
                          (values err -1 np nls)
                          (values "" (fx- 0 breaks) np nls))))
-                    ((and (not in-flow?) (fx< p3 n) (fx< (fx- sp lp) (fx+ min-indent 1)))
+                    ((and (fx< p3 n) (fx<= (fx- sp lp) min-indent))
                      (if (and (fx< sp n) (fx= (byte s sp) 9))
                        (values "yaml: tab character not allowed in indentation" -1 lp lp)
                        (values "yaml: insufficient indentation in multiline double-quoted string" -1 lp lp)))
@@ -589,114 +627,59 @@
       ((fx= cp -1) sb)
       (t (push-repeat-byte! sb 10 (fx- -1 cp)))))
 
-  ;; Continues scanning an escaped or multiline double-quoted string into sb in bulk SIMD spans (self-tail-recursive).
-  (def- scan-dquote-sb ((s str) (p i64) (ls i64) (n i64) (no-cr bool) (in-flow? bool) (min-indent i64) (sb !strbuf))
-    -> (values str str i64 i64)
-    (let ((j (find-dquote-stop s p n)))
-      (if (fx>= j n)
-        (values "yaml: unterminated double-quoted string" "" n ls)
-        (let ((b (byte s j)))
-          (cond
-            ((fx= b 34)
-             (values "" (strbuf-to-str (if (fx> j p) (strbuf-push-slice! sb s p j) sb)) (fx+ j 1) ls))
-            ((fx= b 92)
-             (let (((sb1 !strbuf) (if (fx> j p) (strbuf-push-slice! sb s p j) sb)))
-               (bind (err cp np nls) (decode-dquote-esc s (fx+ j 1) ls n no-cr in-flow? min-indent)
-                 (if (fx> (len err) 0)
-                   (values err "" np nls)
-                   (scan-dquote-sb s np nls n no-cr in-flow? min-indent (push-dquote-esc! sb1 cp))))))
-            (t
-             ;; Line break: drop unescaped trailing horizontal whitespace in s[p..j) before folding.
-             (let* ((tr (trim-hspace-bwd s p j))
-                    ((sb1 !strbuf) (if (fx> tr p) (strbuf-push-slice! sb s p tr) sb)))
-               (bind (err breaks np nls) (scan-quoted-breaks s j n no-cr 0 in-flow? min-indent)
-                 (if (fx> (len err) 0)
-                   (values err "" np nls)
-                   (let (((sb2 !strbuf) (if (fx= breaks 1) (strbuf-push-byte! sb1 32)
-                                          (push-repeat-byte! sb1 10 (fx- breaks 1)))))
-                     (scan-dquote-sb s np nls n no-cr in-flow? min-indent sb2)))))))))))
+  ;; Appends the clean span s[p..j) before a stop.
+  (defmacro push-span! (sb s p j) `(if (fx> ,j ,p) (strbuf-push-slice! ,sb ,s ,p ,j) ,sb))
 
-  ;; Parses a double-quoted YAML 1.2 string starting at its opening '"'; zero-strbuf fast path when unescaped single-line.
-  (def- scan-dquote ((s str) (p i64) (ls i64) (n i64) (no-cr bool) (in-flow? bool) (min-indent i64))
-    -> (values str str i64 i64)
-    (let* ((start (fx+ p 1))
-           (j (find-dquote-stop s start n)))
-      (if (fx>= j n)
-        (values "yaml: unterminated double-quoted string" "" n ls)
-        (let ((b (byte s j)))
-          (cond
-            ((fx= b 34) (values "" (sub s start j) (fx+ j 1) ls))
-            ((fx= b 92)
-             (let (((sb0 !strbuf) (strbuf-push-slice! (strbuf-new (fx+ (fx- j start) 32)) s start j)))
-               (bind (err cp np nls) (decode-dquote-esc s (fx+ j 1) ls n no-cr in-flow? min-indent)
-                 (if (fx> (len err) 0)
-                   (values err "" np nls)
-                   (scan-dquote-sb s np nls n no-cr in-flow? min-indent (push-dquote-esc! sb0 cp))))))
-            (t
-             (let* ((tr (trim-hspace-bwd s start j))
-                    ((sb0 !strbuf) (strbuf-push-slice! (strbuf-new (fx+ (fx- tr start) 64)) s start tr)))
-               (bind (err breaks np nls) (scan-quoted-breaks s j n no-cr 0 in-flow? min-indent)
-                 (if (fx> (len err) 0)
-                   (values err "" np nls)
-                   (let (((sb1 !strbuf) (if (fx= breaks 1) (strbuf-push-byte! sb0 32)
-                                          (push-repeat-byte! sb0 10 (fx- breaks 1)))))
-                     (scan-dquote-sb s np nls n no-cr in-flow? min-indent sb1)))))))))))
-
-  ;; Finds the earliest line break in s[i..lim), returning -1 if none.
-  (def- find-nl-in ((s str) (i i64) (lim i64) (no-cr bool)) -> i64
-    (let ((nl (bytes-find-byte-in s i lim 10)))
-      (if no-cr
-        nl
-        (let* ((hi (if (fx< nl 0) lim nl))
-               (cr (bytes-find-byte-in s i hi 13)))
-          (if (fx>= cr 0) cr nl)))))
-
-  ;; Continues scanning an escaped or multiline single-quoted string into sb, caching qpos for O(N) time.
-  (def- scan-squote-sb ((s str) (p i64) (ls i64) (n i64) (no-cr bool) (in-flow? bool) (min-indent i64)
-                        (qpos i64) (sb !strbuf)) -> (values str str i64 i64)
-    (let* ((qp (if (and (fx>= qpos 0) (fx< qpos p)) (bytes-find-byte-in s p n 39) qpos))
-           (lim (if (fx< qp 0) n qp))
-           (brk (find-nl-in s p lim no-cr)))
+  ;; Scans the rest of a quoted scalar with quote byte q into sb, decoding escapes, doubled apostrophes, and line folds.
+  ;; s[p..] is not yet appended. The next stop is at or after i = p, or is known to be j when i = -1 - j.
+  (def- scan-quoted-sb ((sb !strbuf) (s str) (p i64) (i i64) (ls i64) (n i64) (min-indent i64) (q i64)) -> (values str str i64 i64)
+    (let* ((j (if (fx< i 0) (fx- -1 i) (quote-stop s i n q))) (b (if (fx< j n) (byte s j) 0)) (j1 (fx+ j 1)))
       (cond
-        ((fx>= brk 0)
-         (let* ((tr (trim-hspace-bwd s p brk))
-                ((sb1 !strbuf) (if (fx> tr p) (strbuf-push-slice! sb s p tr) sb)))
-           (bind (err breaks np nls) (scan-quoted-breaks s brk n no-cr 0 in-flow? min-indent)
+        ;; Look past tabs for up to 256 bytes, then return to the faster scan for long text.
+        ((fx= b 9) (scan-quoted-sb sb s p (skip-tabbed s j1 (if (fx< (fx+ j 256) n) (fx+ j 256) n)) ls n min-indent q))
+        ((fx= b 92)
+         (let (((sb1 !strbuf) (push-span! sb s p j)) (ascii (if (fx< j1 n) (dquote-ascii-escape (byte s j1)) -1)))
+           (if (fx>= ascii 0)
+             (scan-quoted-sb (strbuf-push-byte! sb1 ascii) s (fx+ j 2) (fx+ j 2) ls n min-indent q)
+             (bind (err cp np nls) (decode-dquote-esc s j1 ls n min-indent)
+               (if (fx> (len err) 0)
+                 (values err "" np nls)
+                 (scan-quoted-sb (push-dquote-esc! sb1 cp) s np np nls n min-indent q))))))
+        ((and (fx= b 39) (fx< j1 n) (fx= (byte s j1) 39))
+         (scan-quoted-sb (strbuf-push-slice! sb s p j1) s (fx+ j 2) (fx+ j 2) ls n min-indent q))
+        ((fx= b q) (values "" (strbuf-to-str (push-span! sb s p j)) j1 ls))
+        ((fx= b 0)
+         (values (if (fx= q 34) "yaml: unterminated double-quoted string" "yaml: unterminated single-quoted string") "" n ls))
+        (t
+         ;; Line break: drop unescaped trailing horizontal whitespace in s[p..j) before folding.
+         (let* ((tr (trim-hspace-bwd s p j))
+                ((sb1 !strbuf) (push-span! sb s p tr)))
+           (bind (err breaks np nls) (scan-quoted-breaks s j n 0 min-indent)
              (if (fx> (len err) 0)
                (values err "" np nls)
-               (let (((sb2 !strbuf) (if (fx= breaks 1) (strbuf-push-byte! sb1 32)
-                                      (push-repeat-byte! sb1 10 (fx- breaks 1)))))
-                 (scan-squote-sb s np nls n no-cr in-flow? min-indent qp sb2))))))
-        ((fx< qp 0) (values "yaml: unterminated single-quoted string" "" n ls))
-        ((and (fx< (fx+ qp 1) n) (fx= (byte s (fx+ qp 1)) 39))
-         (let* (((sb1 !strbuf) (strbuf-push-slice! sb s p (fx+ qp 1)))
-                (nxt (fx+ qp 2)))
-           (scan-squote-sb s nxt ls n no-cr in-flow? min-indent (bytes-find-byte-in s nxt n 39) sb1)))
-        (t (values "" (strbuf-to-str (if (fx> qp p) (strbuf-push-slice! sb s p qp) sb)) (fx+ qp 1) ls)))))
+               (scan-quoted-sb (push-fold! sb1 breaks) s np np nls n min-indent q))))))))
 
-  ;; Parses a single-quoted YAML 1.2 string starting at its opening '\''; zero-strbuf fast path when unescaped single-line.
-  (def- scan-squote ((s str) (p i64) (ls i64) (n i64) (no-cr bool) (in-flow? bool) (min-indent i64))
+  ;; Appends the folded form of a run of line breaks: one break becomes a space, and k breaks become k-1 newlines.
+  (def- push-fold! ((sb !strbuf) (breaks i64)) -> !strbuf
+    (if (fx= breaks 1) (strbuf-push-byte! sb 32) (push-repeat-byte! sb 10 (fx- breaks 1))))
+
+  ;; Parses the quoted scalar that opens at s[p] with byte q, returning (values err text next-p next-ls). j0 is its first
+  ;; stop, or -1 when not yet known. An unescaped single-line scalar is one substring. The others decode into a buffer.
+  (def- scan-quoted ((s str) (p i64) (ls i64) (n i64) (min-indent i64) (q i64) (j0 i64)) -> (values str str i64 i64)
+    (let* ((start (fx+ p 1)) (j (if (fx< j0 0) (quote-stop s start n q) j0)))
+      (if (and (fx< j n) (fx= (byte s j) q) (or (fx= q 34) (fx>= (fx+ j 1) n) (not (fx= (byte s (fx+ j 1)) 39))))
+        (values "" (sub s start j) (fx+ j 1) ls)
+        (scan-quoted-sb (strbuf-new (if (fx< j n) (fx+ (fx- j start) 64) 0)) s start (fx- -1 j) ls n min-indent q))))
+
+  ;; Parses a double-quoted YAML 1.2 string starting at its opening '"'.
+  (def- scan-dquote ((s str) (p i64) (ls i64) (n i64) (_no-cr bool) (in-flow? bool) (min-indent i64))
     -> (values str str i64 i64)
-    (let* ((start (fx+ p 1))
-           (qp (bytes-find-byte-in s start n 39))
-           (lim (if (fx< qp 0) n qp))
-           (brk (find-nl-in s start lim no-cr)))
-      (cond
-        ((fx>= brk 0)
-         (let* ((tr (trim-hspace-bwd s start brk))
-                ((sb0 !strbuf) (strbuf-push-slice! (strbuf-new (fx+ (fx- tr start) 64)) s start tr)))
-           (bind (err breaks np nls) (scan-quoted-breaks s brk n no-cr 0 in-flow? min-indent)
-             (if (fx> (len err) 0)
-               (values err "" np nls)
-               (let (((sb1 !strbuf) (if (fx= breaks 1) (strbuf-push-byte! sb0 32)
-                                      (push-repeat-byte! sb0 10 (fx- breaks 1)))))
-                 (scan-squote-sb s np nls n no-cr in-flow? min-indent qp sb1))))))
-        ((fx< qp 0) (values "yaml: unterminated single-quoted string" "" n ls))
-        ((and (fx< (fx+ qp 1) n) (fx= (byte s (fx+ qp 1)) 39))
-         (let* (((sb0 !strbuf) (strbuf-push-slice! (strbuf-new (fx+ (fx- qp start) 64)) s start (fx+ qp 1)))
-                (nxt (fx+ qp 2)))
-           (scan-squote-sb s nxt ls n no-cr in-flow? min-indent (bytes-find-byte-in s nxt n 39) sb0)))
-        (t (values "" (sub s start qp) (fx+ qp 1) ls)))))
+    (scan-quoted s p ls n (if in-flow? -1 min-indent) 34 -1))
+
+  ;; Parses a single-quoted YAML 1.2 string starting at its opening '\''.
+  (def- scan-squote ((s str) (p i64) (ls i64) (n i64) (_no-cr bool) (in-flow? bool) (min-indent i64))
+    -> (values str str i64 i64)
+    (scan-quoted s p ls n (if in-flow? -1 min-indent) 39 -1))
 
   ;; ---------------------------------------------------------------------------
   ;; Block scalar scanner (| literal and > folded with -/clip/+ chomping and |N)
@@ -765,32 +748,25 @@
              (t (push-repeat-byte! sb 10 (fx+ pend 1))))))
       (strbuf-push-slice! sb1 s a b)))
 
-  ;; Applies strip (1), clip (0), or keep (2) chomping to streamed block scalar text.
-  (def- finish-block-text ((sb !strbuf) (pend i64) (kind i64) (cbrk? bool) (lbrk? bool) (nlines i64) (chomp i64))
-    -> str
-    (cond
-      ((fx= kind 0)
-       (if (fx= chomp 2)
-         (strbuf-to-str (push-repeat-byte! sb 10 (if (and (fx> nlines 0) (not lbrk?)) (fx- pend 1) pend)))
-         (strbuf-to-str sb)))
-      ((fx= chomp 1) (strbuf-to-str sb))
-      ((fx= chomp 2)
-       (let ((trail (if (and (fx> pend 0) (not lbrk?)) (fx- pend 1) pend)))
-         (strbuf-to-str (push-repeat-byte! sb 10 (if cbrk? (fx+ 1 trail) 0)))))
-      (t (strbuf-to-str (if cbrk? (strbuf-push-byte! sb 10) sb)))))
+  ;; Applies strip (1), clip (0), or keep (2) chomping to streamed block scalar text. pend counts the blank lines after the
+  ;; last content line, or all lines when there is no content (kind 0).
+  (def- finish-block-text ((sb !strbuf) (pend i64) (kind i64) (cbrk? bool) (lbrk? bool) (chomp i64)) -> str
+    (strbuf-to-str
+      (if (or (fx= chomp 1) (and (fx> kind 0) (not cbrk?))) sb
+        (push-repeat-byte! sb 10 (fx+ (if (fx= kind 0) 0 1) (cond ((fx= chomp 0) 0) ((and (fx> pend 0) (not lbrk?)) (fx- pend 1)) (t pend)))))))
 
   ;; Immutable config for stream-block-lines (keeps loop compact with zero %gs spills across 20k+ block lines).
   (struct BlkCfg (s str) (n i64) (no-cr bool) (pind i64) (cind i64) (folded? bool) (chomp i64))
 
   ;; Streams every line of a literal or folded block scalar straight into sb in one index-only pass (O(1) extra mem).
-  ;; Packs flags (kind:2 | cbrk?:1 | lbrk?:1) into fl -> 7 total params (zero %gs spills!).
-  (def- stream-block-lines ((cfg BlkCfg) (p i64) (ls i64) (sb !strbuf) (pend i64) (fl i64) (nlines i64))
+  ;; Packs flags (kind:2 | cbrk?:1 | lbrk?:1) into fl -> 6 total params (zero %gs spills!).
+  (def- stream-block-lines ((cfg BlkCfg) (p i64) (ls i64) (sb !strbuf) (pend i64) (fl i64))
       -> (values str str i64 i64)
     (let ((s (blkcfg-s cfg)) (n (blkcfg-n cfg)) (no-cr (blkcfg-no-cr cfg))
           (cind (blkcfg-cind cfg)) (folded? (blkcfg-folded? cfg)) (chomp (blkcfg-chomp cfg))
           (kind (fxand fl 3)) (cbrk? (not (fx= (fxand fl 4) 0))) (lbrk? (not (fx= (fxand fl 8) 0))))
       (if (or (fx>= p n) (doc-marker-at? s p n 45) (doc-marker-at? s p n 46))
-        (values "" (finish-block-text sb pend kind cbrk? lbrk? nlines chomp) p ls)
+        (values "" (finish-block-text sb pend kind cbrk? lbrk? chomp) p ls)
         (let* ((sp (skip-spaces-idx s p n))
                (indent (fx- sp p))
                (eol (skip-to-eol-idx s sp n no-cr))
@@ -802,20 +778,20 @@
             ((fx= sp eol)
              (if (and (fx>= cind 0) (fx> indent cind))
                (stream-block-lines cfg np nls (push-block-line! sb s (fx+ p cind) eol folded? pend kind t)
-                                   0 (fxor 2 brk-bits) (fx+ nlines 1))
+                                   0 (fxor 2 brk-bits))
                (stream-block-lines cfg np nls sb (fx+ pend 1)
-                                   (fxor kind (fxor (if cbrk? 4 0) (if has-brk 8 0))) (fx+ nlines 1))))
+                                   (fxor kind (fxor (if cbrk? 4 0) (if has-brk 8 0))))))
             ((fx< cind 0)
-             (values "" (finish-block-text sb pend kind cbrk? lbrk? nlines chomp) p p))
+             (values "" (finish-block-text sb pend kind cbrk? lbrk? chomp) p p))
             ((fx< indent cind)
              (if (and (fx= (byte s sp) 9) (fx> indent (blkcfg-pind cfg)))
                (values "yaml: tab character not allowed in block scalar indentation" "" p p)
-               (values "" (finish-block-text sb pend kind cbrk? lbrk? nlines chomp) p p)))
+               (values "" (finish-block-text sb pend kind cbrk? lbrk? chomp) p p)))
             (t
              (let* ((cstart (fx+ p cind))
                     (more? (and (fx< cstart eol) (hspace-byte? (byte s cstart)))))
                (stream-block-lines cfg np nls (push-block-line! sb s cstart eol folded? pend kind more?)
-                                   0 (fxor (if more? 2 1) brk-bits) (fx+ nlines 1)))))))))
+                                   0 (fxor (if more? 2 1) brk-bits)))))))))
 
   ;; Parses a literal (|) or folded (>) block scalar starting at its indicator character.
   (def- scan-block-scalar ((s str) (p i64) (ls i64) (n i64) (no-cr bool) (parent-indent i64))
@@ -834,31 +810,7 @@
                (if (fx> (len derr) 0)
                  (values derr "" p1 p1)
                  (stream-block-lines (make-blkcfg s n no-cr parent-indent cind folded? chomp)
-                                     p1 p1 (strbuf-new 320) 0 0 0)))))))))
-
-  ;; Unified inline block-mapping scalar scanner handling plain, double-quoted, single-quoted, and |/> block scalars
-  ;; directly without trampoline frames: returns (values kind err txt next-p next-ls) where
-  ;; kind 0=not-scalar/fallback, 1=quoted-str (at EOL), 2=block-scalar (already at next line start), 3=plain-scalar (at EOL).
-  (def scan-map-val-fast ((s str) (p1 i64) (ls i64) (n i64) (no-cr bool) (map-indent i64) (b1 i64))
-      -> (values i64 str str i64 i64)
-    (cond
-      ((or (fx< b1 0) (fx= b1 10) (fx= b1 13) (fx= b1 35) (fx= b1 38) (fx= b1 33) (fx= b1 42)
-           (fx= b1 91) (fx= b1 123) (fx= b1 45) (fx= b1 63))
-       (values 0 "" "" p1 ls))
-      ((or (fx= b1 34) (fx= b1 39))
-       (bind (serr txt p2 ls2)
-             (if (fx= b1 34) (scan-dquote s p1 ls n no-cr nil map-indent) (scan-squote s p1 ls n no-cr nil map-indent))
-         (if (fx> (len serr) 0) (values 1 serr "" p2 ls2)
-           (bind (eerr p3) (if (and (fx< p2 n) (fx= (byte s p2) 10)) (values "" p2) (check-line-end s p2 ls2 n no-cr))
-             (values 1 eerr txt p3 ls2)))))
-      ((or (fx= b1 124) (fx= b1 62))
-       (bind (serr txt p2 ls2) (scan-block-scalar s p1 ls n no-cr map-indent)
-         (values 2 serr txt p2 ls2)))
-      (t
-       (bind (serr txt p2 ls2) (scan-plain-block s p1 ls n no-cr map-indent)
-         (if (fx> (len serr) 0) (values 3 serr "" p2 ls2)
-           (bind (eerr p3) (if (and (fx< p2 n) (fx= (byte s p2) 10)) (values "" p2) (check-line-end s p2 ls2 n no-cr))
-             (values 3 eerr txt p3 ls2)))))))
+                                     p1 p1 (strbuf-new 320) 0 0)))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Plain scalar scanners
@@ -872,70 +824,18 @@
          (if in-flow? (end-or-ws-or-flow? s (fx+ p 1) n) (end-or-ws? s (fx+ p 1) n)))
         (t (and (fx> b 32) (not (fast-plain-start? b)))))))
 
-  ;; The earliest matching ASCII lane is exact. A borrow can only mark a later
-  ;; lane after that match. The final mask discards all lanes with bit 7 set.
-  (defmacro plain-stop-mask (w in-flow?)
-    (let ((one 72340172838076673))
-      `(let* ((word ,w)
-              (hash (u64- (u64-xor word ,(* one 35)) ,one))
-              (colon (u64- (u64-xor word ,(* one 58)) ,one))
-              (block (u64-or (u64- word ,(* one 33)) (u64-or hash colon)))
-              (stops ,(if in-flow?
-                         `(let* ((brackets (u64-or word ,(* one 32)))
-                                 (left (u64- (u64-xor brackets ,(* one 123)) ,one))
-                                 (right (u64- (u64-xor brackets ,(* one 125)) ,one))
-                                 (comma (u64- (u64-xor word ,(* one 44)) ,one)))
-                            (u64-or block (u64-or comma (u64-or left right))))
-                         'block)))
-         (u64-and (u64-and stops (u64-not word)) ,(* one 128)))))
-
-  ;; Scans 8-byte windows for whitespace, '#' and ':' in a block plain scalar.
-  (def- scan-plain-block-swar7 ((s str) (i i64) (n i64) (lut str)) -> i64
-    (if (fx<= (fx+ i 8) n)
-      (let ((m (plain-stop-mask (bytes-u64-at s i) nil)))
-        (if (u64= m 0)
-          (scan-plain-block-swar7 s (fx+ i 8) n lut)
-          (fx+ i (swar8-hit m))))
-      (scan-plain-run1 s i n lut)))
-
-  ;; Also stops on flow collection punctuation.
-  (def- scan-plain-flow-swar7 ((s str) (i i64) (n i64) (lut str)) -> i64
-    (if (fx<= (fx+ i 8) n)
-      (let ((m (plain-stop-mask (bytes-u64-at s i) t)))
-        (if (u64= m 0)
-          (scan-plain-flow-swar7 s (fx+ i 8) n lut)
-          (fx+ i (swar8-hit m))))
-      (scan-plain-run1 s i n lut)))
-
-  ;; Scalar tail for plain-scalar run scanners (fewer than eight bytes remaining).
-  (def- scan-plain-run1 ((s str) (i i64) (n i64) (lut str)) -> i64
-    (if (and (fx< i n) (fx= (byte lut (byte s i)) 0))
-      (scan-plain-run1 s (fx+ i 1) n lut)
-      i))
-
-  ;; Skips plain spans between bytes that may end the scalar.
-  (def- scan-plain-line-loop ((s str) (p i64) (n i64) (in-flow? bool) (lut str) (last-nonws i64) (prev-ws? bool)) -> (values i64 i64 bool)
-    (let* ((q (if in-flow? (scan-plain-flow-swar7 s p n lut) (scan-plain-block-swar7 s p n lut)))
-           (lnw (if (fx> q p) q last-nonws))
-           (pws (if (fx> q p) nil prev-ws?)))
-      (if (fx>= q n)
-        (values lnw n nil)
-        (let ((b (byte s q)))
-          (cond
-            ((or (fx= b 10) (fx= b 13)) (values lnw q nil))
-            ((fx= b 35)
-             (if pws (values lnw q nil) (scan-plain-line-loop s (fx+ q 1) n in-flow? lut (fx+ q 1) nil)))
-            ((fx= b 58)
-             (if (if in-flow? (end-or-ws-or-flow? s (fx+ q 1) n) (end-or-ws? s (fx+ q 1) n))
-               (values lnw q t)
-               (scan-plain-line-loop s (fx+ q 1) n in-flow? lut (fx+ q 1) nil)))
-            ((or (fx= b 32) (fx= b 9))
-             (scan-plain-line-loop s (skip-hspace-idx s (fx+ q 1) n) n in-flow? lut lnw t))
-            (t (values lnw q nil)))))))
+  ;; Walks the stops of one plain scalar line that starts at p, passing over those that do not end the scalar. q is the
+  ;; first stop of block-stop or plain-stop. Returns (values trimmed-end raw-end hit-colon?).
+  (def- scan-plain-line-loop ((s str) (p i64) (q i64) (n i64) (in-flow? bool)) -> (values i64 i64 bool)
+    (let* ((b (if (fx< q n) (byte s q) 10)) (q1 (fx+ q 1))
+           (colon? (and (fx= b 58) (or (end-or-ws? s q1 n) (and in-flow? (flow-ind-byte? (byte s q1)))))))
+      (if (or colon? (nl-byte? b) (and (fx= b 35) (fx> q p) (hspace-byte? (byte s (fx- q 1)))) (and in-flow? (flow-ind-byte? b)))
+        (values (trim-hspace-bwd s p q) q colon?)
+        (scan-plain-line-loop s p (plain-stop s q1 n in-flow?) n in-flow?))))
 
   ;; Scans one line of a plain scalar, returning (values trimmed-end raw-end hit-colon?).
   (def- scan-plain-line ((s str) (p i64) (n i64) (in-flow? bool)) -> (values i64 i64 bool)
-    (scan-plain-line-loop s p n in-flow? (if in-flow? (plain-flow-lut) (plain-block-lut)) p nil))
+    (scan-plain-line-loop s p (if in-flow? (plain-stop s p n t) (block-stop s p n)) n in-flow?))
 
   ;; Looks ahead across blank lines for the next block-plain continuation line above min-indent.
   ;; Returns (values err-or-empty breaks next-p next-ls) with breaks = 0 when the plain scalar ends.
@@ -978,8 +878,7 @@
            (bind (t-end r-end hit-col?) (scan-plain-line s p1 n nil)
              (if hit-col?
                (values "yaml: mapping value ':' not allowed in multiline plain scalar" "" r-end ls1)
-               (let* (((sb1 !strbuf) (if (fx= breaks 1) (strbuf-push-byte! sb 32)
-                                       (push-repeat-byte! sb 10 (fx- breaks 1))))
+               (let* (((sb1 !strbuf) (push-fold! sb breaks))
                       ((sb2 !strbuf) (strbuf-push-slice! sb1 s p1 t-end)))
                  (if (and (fx< r-end n) (fx= (byte s r-end) 35))
                    (values "" (strbuf-to-str sb2) (skip-to-eol-idx s r-end n no-cr) ls1)
@@ -1009,22 +908,7 @@
            (values "" (sub s p t-end) r-end ls))
           ((and no-cr (quick-no-cont? s (fx+ r-end 1) n min-indent))
            (values "" (sub s p t-end) r-end ls))
-          (t
-           (bind (err breaks p2 ls2) (peek-plain-block-cont s r-end n no-cr min-indent 0)
-             (cond
-               ((fx> (len err) 0) (values err "" p2 ls2))
-               ((fx= breaks 0) (values "" (sub s p t-end) r-end ls))
-               (t
-                (let (((sb0 !strbuf) (strbuf-push-slice! (strbuf-new (fx+ (fx- t-end p) 32)) s p t-end)))
-                  (bind (t2 r2 hc2) (scan-plain-line s p2 n nil)
-                    (if hc2
-                      (values "yaml: mapping value ':' not allowed in multiline plain scalar" "" r2 ls2)
-                      (let* (((sb1 !strbuf) (if (fx= breaks 1) (strbuf-push-byte! sb0 32)
-                                              (push-repeat-byte! sb0 10 (fx- breaks 1))))
-                             ((sb2 !strbuf) (strbuf-push-slice! sb1 s p2 t2)))
-                        (if (and (fx< r2 n) (fx= (byte s r2) 35))
-                          (values "" (strbuf-to-str sb2) (skip-to-eol-idx s r2 n no-cr) ls2)
-                          (scan-plain-block-cont s r2 ls2 n no-cr min-indent sb2))))))))))))))
+          (t (scan-plain-block-cont s r-end ls n no-cr min-indent (strbuf-push-slice! (strbuf-new (fx+ (fx- t-end p) 32)) s p t-end)))))))
 
   ;; Peeks ahead across line breaks for flow-context plain scalar continuation lines.
   (def- peek-plain-flow-cont ((s str) (p i64) (n i64) (no-cr bool) (breaks i64)) -> (values str i64 i64 i64)
@@ -1052,8 +936,7 @@
           ((fx= breaks 0) (values "" (strbuf-to-str sb) p ls))
           (t
            (bind (t-end r-end _hc) (scan-plain-line s p1 n t)
-             (let* (((sb1 !strbuf) (if (fx= breaks 1) (strbuf-push-byte! sb 32)
-                                     (push-repeat-byte! sb 10 (fx- breaks 1))))
+             (let* (((sb1 !strbuf) (push-fold! sb breaks))
                     ((sb2 !strbuf) (strbuf-push-slice! sb1 s p1 t-end)))
                (scan-plain-flow-cont s r-end ls1 n no-cr sb2))))))))
 
@@ -1064,43 +947,21 @@
       (bind (t-end r-end _hc) (scan-plain-line s p n t)
         (if (or (fx>= r-end n) (not (nl-byte? (byte s r-end))))
           (values "" (sub s p t-end) r-end ls)
-          (bind (err breaks p2 ls2) (peek-plain-flow-cont s r-end n no-cr 0)
-            (cond
-              ((fx> (len err) 0) (values err "" p2 ls2))
-              ((fx= breaks 0) (values "" (sub s p t-end) r-end ls))
-              (t
-               (let (((sb0 !strbuf) (strbuf-push-slice! (strbuf-new (fx+ (fx- t-end p) 32)) s p t-end)))
-                 (bind (t2 r2 _hc2) (scan-plain-line s p2 n t)
-                   (let* (((sb1 !strbuf) (if (fx= breaks 1) (strbuf-push-byte! sb0 32)
-                                           (push-repeat-byte! sb0 10 (fx- breaks 1))))
-                          ((sb2 !strbuf) (strbuf-push-slice! sb1 s p2 t2)))
-                     (scan-plain-flow-cont s r2 ls2 n no-cr sb2)))))))))))
+          (scan-plain-flow-cont s r-end ls n no-cr (strbuf-push-slice! (strbuf-new (fx+ (fx- t-end p) 32)) s p t-end))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Single-line lookahead for block mapping implicit keys
   ;; ---------------------------------------------------------------------------
 
-  ;; Scans a single-line double-quoted string for mapping-key lookahead, returning end index or -1.
-  (def- scan-dquote-oneline ((s str) (i i64) (n i64)) -> i64
-    (let ((j (find-dquote-stop s i n)))
-      (if (fx>= j n)
-        -1
-        (let ((b (byte s j)))
-          (cond
-            ((fx= b 34) (fx+ j 1))
-            ((fx= b 92) (if (and (fx< (fx+ j 1) n) (not (nl-byte? (byte s (fx+ j 1)))))
-                          (scan-dquote-oneline s (fx+ j 2) n) -1))
-            (t -1))))))
-
-  ;; Scans a single-line single-quoted string for mapping-key lookahead, returning end index or -1.
-  (def- scan-squote-oneline ((s str) (i i64) (n i64)) -> i64
-    (let ((q (bytes-find-byte-in s i n 39)))
+  ;; Scans a single-line string with quote byte q for mapping-key lookahead, returning its end index or -1.
+  (def- scan-quote-oneline ((s str) (i i64) (n i64) (q i64)) -> i64
+    (let* ((j (quote-stop s i n q)) (j1 (fx+ j 1)) (b (if (fx< j n) (byte s j) 10)))
       (cond
-        ((fx< q 0) -1)
-        ((fx>= (find-nl-in s i q nil) 0) -1)
-        ((and (fx< (fx+ q 1) n) (fx= (byte s (fx+ q 1)) 39))
-         (scan-squote-oneline s (fx+ q 2) n))
-        (t (fx+ q 1)))))
+        ((nl-byte? b) -1)
+        ((fx= b 9) (scan-quote-oneline s j1 n q))
+        ((fx= b 92) (if (and (fx< j1 n) (not (nl-byte? (byte s j1)))) (scan-quote-oneline s (fx+ j 2) n q) -1))
+        ((and (fx= q 39) (fx< j1 n) (fx= (byte s j1) 39)) (scan-quote-oneline s (fx+ j 2) n q))
+        (t j1))))
 
   ;; True when flow lookahead state prev is at a YAML 1.2 flow node start (0: direct, 1: after whitespace).
   (def- flow-quote-start? ((prev i64)) -> bool
@@ -1136,11 +997,8 @@
          (cond
            ((nl-byte? b) -1)
            ((and (fx= b 35) (or (fx= prev 1) (fx= prev 32) (fx= prev -2))) -1)
-           ((and (fx= b 34) (flow-quote-start? prev))
-            (let ((e (scan-dquote-oneline s (fx+ i 1) n)))
-              (if (fx< e 0) -1 (scan-flow-oneline s e n depth -1))))
-           ((and (fx= b 39) (flow-quote-start? prev))
-            (let ((e (scan-squote-oneline s (fx+ i 1) n)))
+           ((and (or (fx= b 34) (fx= b 39)) (flow-quote-start? prev))
+            (let ((e (scan-quote-oneline s (fx+ i 1) n b)))
               (if (fx< e 0) -1 (scan-flow-oneline s e n depth -1))))
            ((and (not (fx= prev 5)) (or (fx= b 91) (fx= b 123)))
             (scan-flow-oneline s (fx+ i 1) n (fx+ depth 1) 0))
@@ -1172,20 +1030,8 @@
             ((or (nl-byte? b) (fx= b 35) (fx= b 124) (fx= b 62)) nil)
             ((and (fx= b 58) (end-or-ws? s (fx+ p1 1) n)) t)
             ((and (or (fx= b 45) (fx= b 63)) (end-or-ws? s (fx+ p1 1) n)) nil)
-            ((fx= b 34)
-             (let ((e (scan-dquote-oneline s (fx+ p1 1) n)))
-               (if (fx< e 0)
-                 nil
-                 (let ((c (skip-hspace-idx s e n)))
-                   (and (fx< c n) (fx= (byte s c) 58) (end-or-ws? s (fx+ c 1) n))))))
-            ((fx= b 39)
-             (let ((e (scan-squote-oneline s (fx+ p1 1) n)))
-               (if (fx< e 0)
-                 nil
-                 (let ((c (skip-hspace-idx s e n)))
-                   (and (fx< c n) (fx= (byte s c) 58) (end-or-ws? s (fx+ c 1) n))))))
-            ((or (fx= b 91) (fx= b 123))
-             (let ((e (scan-flow-oneline s p1 n 0 0)))
+            ((or (fx= b 34) (fx= b 39) (fx= b 91) (fx= b 123))
+             (let ((e (if (fx< b 91) (scan-quote-oneline s (fx+ p1 1) n b) (scan-flow-oneline s p1 n 0 0))))
                (if (fx< e 0)
                  nil
                  (let ((c (skip-hspace-idx s e n)))
@@ -1252,11 +1098,8 @@
 
   ;; Returns t when h is a YAML 1.2 tag handle: "!", "!!", or "!" ns-word-char+ "!".
   (def- valid-tag-handle? ((h str)) -> bool
-    (let ((n (len h)))
-      (cond
-        ((or (fx= n 0) (not (fx= (byte h 0) 33)) (not (fx= (byte h (fx- n 1)) 33))) nil)
-        ((fx<= n 2) t)
-        (t (fx= (named-handle-end h 1 n) (fx- n 1))))))
+    (let ((e (fx- (len h) 1)))
+      (and (fx>= e 0) (fx= (byte h 0) 33) (fx= (byte h e) 33) (or (fx< e 2) (fx= (named-handle-end h 1 (fx+ e 1)) e)))))
 
   ;; Parses "%TAG <handle> <prefix>" (YAML 1.2 section 6.8.2) into (values err-or-empty handle prefix).
   (def- parse-tag-directive ((line str)) -> (values str str str)
@@ -1265,51 +1108,101 @@
            (he (scan-nonws-idx line p0 n))
            (p1 (skip-hspace-idx line he n))
            (pe (scan-nonws-idx line p1 n))
-           (tail (skip-hspace-idx line pe n)))
+           (tail (skip-hspace-idx line pe n))
+           (h (sub line p0 he)))
       (cond
-        ((or (fx= p0 4) (fx= he p0) (fx= p1 he) (fx= pe p1))
-         (values "yaml: invalid %TAG directive syntax" "" ""))
-        ((not (valid-tag-handle? (sub line p0 he)))
-         (values "yaml: invalid %TAG directive handle" "" ""))
+        ((or (fx= p0 4) (fx= pe p1)) (values "yaml: invalid %TAG directive syntax" "" ""))
+        ((not (valid-tag-handle? h)) (values "yaml: invalid %TAG directive handle" "" ""))
         ((not (or (fx= tail n) (and (fx> tail pe) (fx= (byte line tail) 35))))
          (values "yaml: invalid %TAG directive syntax" "" ""))
-        (t (values "" (sub line p0 he) (sub line p1 pe))))))
+        (t (values "" h (sub line p1 pe))))))
 
-  ;; Scans s[i..n) checking pure printable ASCII bytes safe for unquoted YAML 1.2 plain scalars.
-  (def ascii-plain-body? ((s str) (i i64) (n i64)) -> bool
-    (if (fx>= i n) t
-      (let ((b (byte s i)))
-        (cond
-          ((or (fx< b 32) (fx>= b 127) (fx= b 44) (fx= b 91) (fx= b 93) (fx= b 123) (fx= b 125)) nil)
-          ((and (fx= b 58) (or (fx= (fx+ i 1) n) (hspace-byte? (byte s (fx+ i 1))))) nil)
-          ((and (fx= b 35) (or (fx= i 0) (hspace-byte? (byte s (fx- i 1))))) nil)
-          (t (ascii-plain-body? s (fx+ i 1) n))))))
+  ;; Returns t when s[i..n) is valid UTF-8 that a YAML 1.2 plain scalar can hold unquoted: no control byte, flow indicator,
+  ;; mapping ':', comment '#', C1 control, no-break space, line or paragraph separator, BOM, or non-character.
+  ;; A ':' stops the scan only before a byte of at most 32 or at the end of a word, and '#' only after such a byte.
+  (def- plain-body? ((s str) (i i64) (n i64)) -> bool
+    (let* ((w (scan-word s i n)) (br (u64-or w (swar8-u64 32)))
+           (colon (u64-and (u64-not (u64+ (u64-xor w (swar8-u64 58)) (swar8-u64 127))) (u64- (u64-shr w 8) (swar8-u64 33))))
+           (hash (u64-and (swar8-is w 35) (u64- (u64-or (u64-shl w 8) (byte s (if (fx> i 0) (fx- i 1) 0))) (swar8-u64 33))))
+           (m (u64-and (u64-or (u64-or (u64-or w (u64+ w (swar8-u64 1))) (u64-or (u64- w (swar8-u64 32)) (u64-or colon hash)))
+                               (u64-or (swar8-is w 44) (u64-or (swar8-is br 123) (swar8-is br 125))))
+                       (swar8-u64 128))))
+      (if (u64= m 0) (plain-body? s (fx+ i 8) n)
+        (let* ((j (fx+ i (swar8-hit m))) (b (if (fx< j n) (byte s j) 0)))
+          (cond
+            ((fx>= j n) t)
+            ((fx= b 58) (if (end-or-ws? s (fx+ j 1) n) nil (plain-body? s (fx+ j 1) n)))
+            ((fx= b 35) (if (or (fx= j 0) (hspace-byte? (byte s (fx- j 1)))) nil (plain-body? s (fx+ j 1) n)))
+            ((fx< b 128) nil)
+            ((and (fx<= (fx+ j 7) n) (plain-pair? (bytes-u56-at s j))) (plain-body? s (fx+ j 6) n))
+            (t (let ((ulen (jscan/utf8-len s j n)))
+                 (if (or (fx= ulen 0) (not (fx= (yaml-esc-kind s j b) -1))) nil (plain-body? s (fx+ j ulen) n)))))))))
 
-  ;; Returns uppercase ASCII hex digit for nibble v in 0..15.
-  (def- hex-up ((v i64)) -> i64 (if (fx< v 10) (fx+ 48 v) (fx+ 55 v)))
+  ;; Classifies the double-quoted form of the valid scalar at s[j] with lead byte b: the letter of a two-byte escape,
+  ;; -1 for no escape, -2 for \xHH, or -3 for \uXXXX.
+  (def- yaml-esc-kind ((s str) (j i64) (b i64)) -> i64
+    (cond
+      ((fx< b 32) (let ((e (byte "0xxxxxxabtnvfrxxxxxxxxxxxxxexxxx" b))) (if (fx= e 120) -2 e)))
+      ((or (fx= b 34) (fx= b 92)) b)
+      ((fx= b 127) -2)
+      ((fx= b 194) (let ((b1 (byte s (fx+ j 1)))) (cond ((fx= b1 133) 78) ((fx= b1 160) 95) ((fx< b1 160) -2) (t -1))))
+      ((or (fx= b 226) (fx= b 239))
+       (let ((w (bytes-u16-at s (fx+ j 1))))
+         (cond
+           ((fx= b 226) (cond ((fx= w 43136) 76) ((fx= w 43392) 80) (t -1)))
+           ((or (fx= w 49083) (fx= w 48831) (fx= w 49087)) -3)
+           (t -1))))
+      (t -1)))
 
-  ;; Escapes JSON string bytes s[i..n) directly into sb with remaining budget rem (assumes opening '"' written).
-  (def- push-json-esc! ((s str) (i i64) (n i64) (sb !strbuf) (rem i64)) -> !strbuf
-    (if (fx>= i n) (if (fx< rem 1) (strbuf-clear! sb) (strbuf-push-byte! sb 34))
-      (let* ((j (bytes-find-json-special s i n)) (span (fx- j i)))
-        (if (fx> span rem) (strbuf-clear! sb)
-          (let* (((s1 !strbuf) (if (fx> span 0) (strbuf-push-slice! sb s i j) sb)) (rem1 (fx- rem span)))
-            (if (fx>= j n) (if (fx< rem1 1) (strbuf-clear! s1) (strbuf-push-byte! s1 34))
-              (let ((b (byte s j)))
-                (cond
-                  ((fx>= b 128)
-                   (let ((ul (jscan/utf8-len s j n)))
-                     (cond ((fx= ul 0) (strbuf-push-byte! (strbuf-clear! s1) 1)) ((fx> ul rem1) (strbuf-clear! s1))
-                           (t (push-json-esc! s (fx+ j ul) n (strbuf-push-slice! s1 s j (fx+ j ul)) (fx- rem1 ul))))))
-                  ((or (fx= b 34) (fx= b 92) (fx= b 8) (fx= b 12) (fx= b 10) (fx= b 13) (fx= b 9))
-                   (if (fx< rem1 2) (strbuf-clear! s1)
-                     (let ((e (cond ((fx= b 34) "\\\"") ((fx= b 92) "\\\\") ((fx= b 10) "\\n") ((fx= b 13) "\\r")
-                                    ((fx= b 9) "\\t") ((fx= b 8) "\\b") (t "\\f"))))
-                       (push-json-esc! s (fx+ j 1) n (strbuf-push-str! s1 e) (fx- rem1 2)))))
-                  ((fx< rem1 6) (strbuf-clear! s1))
-                  (t (let* (((s2 !strbuf) (strbuf-push-str! s1 "\\u00"))
-                            ((s3 !strbuf) (strbuf-push-byte! s2 (hex-up (fxand (fxshr b 4) 15)))))
-                       (push-json-esc! s (fx+ j 1) n (strbuf-push-byte! s3 (hex-up (fxand b 15))) (fx- rem1 6))))))))))))
+  ;; Marks each lane equal to byte c in 128..255. As with swar8-is, only the lowest marked lane is exact.
+  (defmacro swar8-hi-is (w c) `(let ((hx (u64-xor ,w (swar8-u64 ,c)))) (u64-and (u64- hx (swar8-u64 1)) (u64-not hx))))
+
+  ;; Returns the first byte of valid UTF-8 s[i..n) that a double-quoted scalar may have to escape, or n: a control, '"',
+  ;; backslash, DEL, or a C2, E2, or EF lead. After k clean windows it tries the hardware scan like dq-stop, in 4 KiB
+  ;; chunks because DEL needs a second pass: repeating both to the end for every DEL would be quadratic.
+  (def- yq-stop ((s str) (i i64) (n i64) (k i64)) -> i64
+    (let* ((w (scan-word s i n))
+           (m (u64-and (u64-or (u64-and (u64-or (swar8-ctl-or w 34) (u64-or (swar8-is w 92) (u64+ w (swar8-u64 1)))) (u64-not w))
+                               (u64-or (swar8-hi-is w 194) (u64-or (swar8-hi-is w 226) (swar8-hi-is w 239))))
+                       (swar8-u64 128))))
+      (cond
+        ((not (u64= m 0)) (fx+ i (swar8-hit m)))
+        ((not (fx= k 1)) (yq-stop s (fx+ i 8) n (fx- k 1)))
+        (t (let* ((lim (if (fx< (fx+ i 4096) n) (fx+ i 4096) n))
+                  (j (bytes-find-json-special s (fx+ i 8) lim)) (d (bytes-find-byte-in s (fx+ i 8) j 127)))
+             (cond ((fx>= d 0) d) ((fx>= j lim) (if (fx>= lim n) n (yq-stop s lim n 1)))
+                   ((fx>= (byte s j) 128) (yq-stop s j n 0)) (t j)))))))
+
+  ;; Returns the two uppercase hex digits of byte b as a little-endian 16-bit store.
+  (def- hex-pair ((b i64)) -> i64
+    (let ((hi (fxshr b 4)) (lo (fxand b 15)))
+      (fxor (fx+ hi (if (fx< hi 10) 48 55)) (fxshl (fx+ lo (if (fx< lo 10) 48 55)) 8))))
+
+  ;; Escapes JSON string bytes into sb after its opening quote within a budget of rem bytes. s[p..i) is checked but not
+  ;; yet appended, so valid UTF-8 joins the ASCII around it in one copy. Returns sb cleared on overflow, or with the
+  ;; single byte 1 on invalid UTF-8.
+  (def- push-json-esc! ((s str) (p i64) (i i64) (n i64) (sb !strbuf) (rem i64)) -> !strbuf
+    (let* ((j (bytes-find-json-special s i n)) (rem1 (fx- rem (fx- j p))) (b (if (fx< j n) (byte s j) 34)))
+      (cond
+        ((fx< rem1 0) (strbuf-clear! sb))
+        ((fx>= b 128)
+         ;; A second scalar right after the first joins this step, which halves the scans over non-ASCII runs.
+         (let* ((ul (jscan/utf8-len s j n)) (nx (fx+ j ul))
+                (ul2 (if (and (fx< nx n) (fx>= (byte s nx) 128)) (jscan/utf8-len s nx n) 0)))
+           (if (fx= ul 0) (strbuf-push-byte! (strbuf-clear! sb) 1) (push-json-esc! s p (fx+ nx ul2) n sb rem))))
+        (t
+         (let (((s1 !strbuf) (push-span! sb s p j)))
+           (cond
+             ((fx>= j n) (if (fx< rem1 1) (strbuf-clear! s1) (strbuf-push-byte! s1 34)))
+             ((or (fx>= b 32) (and (fx>= b 8) (fx<= b 13) (not (fx= b 11))))
+              (if (fx< rem1 2) (strbuf-clear! s1)
+                (let ((e (cond ((fx= b 34) "\\\"") ((fx= b 92) "\\\\") ((fx= b 10) "\\n") ((fx= b 13) "\\r")
+                               ((fx= b 9) "\\t") ((fx= b 8) "\\b") (t "\\f"))))
+                  (push-json-esc! s (fx+ j 1) (fx+ j 1) n (strbuf-push-str! s1 e) (fx- rem1 2)))))
+             ((fx< rem1 6) (strbuf-clear! s1))
+             ;; Only control bytes below 32 get here, so the high digit is 0 or 1.
+             (t (let ((lo (fxand b 15)) ((s2 !strbuf) (strbuf-push-byte! (strbuf-push-str! s1 "\\u00") (fx+ 48 (fxshr b 4)))))
+                  (push-json-esc! s (fx+ j 1) (fx+ j 1) n (strbuf-push-byte! s2 (fx+ lo (if (fx< lo 10) 48 55))) (fx- rem1 6))))))))))
 
   ;; Emits a JSON string directly into sb (single SIMD scan fast path for clean ASCII; valid output always >= 2 bytes).
   (def push-json-str! ((s str) (sb !strbuf) (max-b i64)) -> !strbuf
@@ -1317,5 +1210,4 @@
       (cond
         ((fx= j n) (if (fx> (fx+ n 2) rem) (strbuf-clear! sb) (strbuf-push-byte! (strbuf-push-str! (strbuf-push-byte! sb 34) s) 34)))
         ((fx> (fx+ j 2) rem) (strbuf-clear! sb))
-        (t (push-json-esc! s j n (if (fx> j 0) (strbuf-push-slice! (strbuf-push-byte! sb 34) s 0 j) (strbuf-push-byte! sb 34))
-                           (fx- rem (fx+ j 1))))))))
+        (t (push-json-esc! s 0 j n (strbuf-push-byte! sb 34) (fx- rem 1)))))))
