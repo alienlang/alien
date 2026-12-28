@@ -2,7 +2,8 @@
 (module dsp.spectral_oracle_test
   (export check-spectral run-native run-c11 run-wasm native-host find-c11 pack-frame pack-block
           sched-start sched-block xorshift32 noise-frame f32-word f32-sample
-          Hosts hosts-native hosts-cc hosts-qemu hosts-node hosts-bun hosts backend-verdicts all-verdicts)
+          Hosts hosts-native hosts-cc hosts-qemu hosts-node hosts-bun hosts backend-verdicts all-verdicts
+          suite-jobs run-tasks parity-flags c11-object prebuild-c11)
   (import result :as res)
   (import sh :as sh)
   (import str :as s)
@@ -22,6 +23,57 @@
   (import audio_rt.x64_obj_elf :as xe)
   (import audio_rt_test_helpers :only (u32-at))
   (import audio_rt_host_helpers :only (find-qemu repo-root))
+  ;; The number in 1..n that `v` spells, or 0 for any other text.
+  (def- width-of ((v str) (n i64)) -> i64
+    (if (or (fx= n 0) (equal v (str n))) n (width-of v (fx- n 1))))
+  ;; Parallel width of one suite: AUDIO_RT_SUB_JOBS in 1..16, else at most 2 when the package runner runs this suite beside
+  ;; others (ALIEN_AUDIO_RT_JOBS above 1), else at most 4. This is the rule of c11_oracle_test and bench_wasm_runner_test.
+  (def suite-jobs () -> i64 (!fs-ro !exec)
+    (let* ((forced (width-of (or (sh/getenv "AUDIO_RT_SUB_JOBS") "") 16))
+           (cap (if (fx> (width-of (or (sh/getenv "ALIEN_AUDIO_RT_JOBS") "") 16) 1) 2 4)) (cores (sh/nproc)))
+      (cond ((fx> forced 0) forced) ((fx< cores 1) 1) ((fx< cores cap) cores) (t cap))))
+  ;; A thread's share of the tasks: its total cost, and each task under its position in the submitted list.
+  (struct (Lane a) (cost i64) (tasks (list (pair i64 (fn () a !pure)))))
+  ;; Insert `x` by cost, so the least loaded lane stays first.
+  (def- (place-lane a) ((x (Lane a)) (lanes (list (Lane a)))) -> (list (Lane a))
+    (if (or (null lanes) (fx<= (lane-cost x) (lane-cost (car lanes)))) (cons x lanes)
+      (cons (car lanes) (place-lane x (cdr lanes)))))
+  ;; One single-task lane per task, cheapest first.
+  (def- (by-cost a) ((tasks (list (pair i64 (fn () a !pure)))) (i i64) (acc (list (Lane a)))) -> (list (Lane a))
+    (if (null tasks) acc
+      (by-cost (cdr tasks) (fx+ i 1) (place-lane (make-lane (car (car tasks)) (list (cons i (cdr (car tasks))))) acc))))
+  ;; Give each task, costliest first, to the least loaded lane.
+  (def- (fill-lanes a) ((singles (list (Lane a))) (lanes (list (Lane a)))) -> (list (Lane a))
+    (if (null singles) lanes
+      (let ((x (car singles)) (lane (car lanes)))
+        (fill-lanes (cdr singles)
+                    (place-lane (make-lane (fx+ (lane-cost lane) (lane-cost x)) (cons (car (lane-tasks x)) (lane-tasks lane)))
+                                (cdr lanes))))))
+  ;; `n` empty lanes.
+  (def- (empty-lanes a) ((n i64)) -> (list (Lane a))
+    (if (fx<= n 0) nil (cons (make-lane 0 nil) (empty-lanes (fx- n 1)))))
+  ;; Run one lane's tasks in turn on the calling thread.
+  (def- (run-lane a) ((tasks (list (pair i64 (fn () a !pure))))) -> (list (pair i64 a))
+    (if (null tasks) nil (cons (cons (car (car tasks)) (funcall (cdr (car tasks)))) (run-lane (cdr tasks)))))
+  ;; Start every lane on its own worker thread.
+  (def- (start-lanes a) ((lanes (list (Lane a)))) -> (list (future (list (pair i64 a))))
+    (if (null lanes) nil
+      (let ((tasks (lane-tasks (car lanes)))) (cons (future (run-lane tasks)) (start-lanes (cdr lanes))))))
+  ;; Wait for every lane and file its results by position.
+  (def- (join-lanes a) ((futs (list (future (list (pair i64 a))))) (rs (list (pair i64 a))) (out (map i64 a))) -> (map i64 a)
+    (cond ((pairp rs) (join-lanes futs (cdr rs) (put out (car (car rs)) (cdr (car rs)))))
+          ((null futs) out)
+          (t (join-lanes (cdr futs) (force (car futs)) out))))
+  ;; The results at positions i..n-1.
+  (def- (in-order a) ((out (map i64 a)) (i i64) (n i64)) -> (list a)
+    (if (fx>= i n) nil (cons (get out i) (in-order out (fx+ i 1) n))))
+  ;; Evaluate `(relative-cost . thunk)` tasks on at most `width` threads and return every value in submission order.
+  ;; The calling thread takes the costliest lane, as its larger nursery collects less often than a pool worker's. The
+  ;; thunks are pure, so the values are those of a serial run, and an error still stops the suite.
+  (def (run-tasks a) ((width i64) (tasks (list (pair i64 (fn () a !pure))))) -> (list a)
+    (let* ((lanes (reverse (fill-lanes (reverse (by-cost tasks 0 nil)) (empty-lanes (if (fx< width 1) 1 width)))))
+           (futs (start-lanes (cdr lanes))))
+      (in-order (join-lanes futs (run-lane (lane-tasks (car lanes))) (map)) 0 (len tasks))))
   ;; Use the same unsigned 32-bit generator in the native and Wasm fixtures.
   (def xorshift32 ((seed i64)) -> i64
     (let* ((a (fxand (fxxor seed (fxshl seed 13)) 4294967295))
@@ -164,14 +216,44 @@
       (bytes-ok (xe/emit-x64-elf64-disp (strbuf-to-str sb) "" 16 0
                   (list (xe/make-objsym "dsp_entry" (xe/SEC-TEXT) 0 7 t)) (list "dsp_driver")
                   (list (xe/make-objreloc 1 "dsp_driver" (xe/R-X86-64-PLT32) -4))))))
-  ;; Compile the production C11 output to use the same freestanding x86-64 driver as the ELF emitter.
-  (def- compile-c11 ((cc str) (p sc/Program) (obj str)) -> i64 !exec
-    (let ((r (sh/exec-cmd
-               (append (list cc "-x" "c" "-" "-c" "-std=c11" "-O2" "-ffreestanding" "-fno-stack-protector"
-                             "-fno-fast-math" "-ffp-contract=off" "-fno-math-errno" "-o" obj)
-                       (if (ir/kernel-fused (sc/program-kernel p)) (list "-mfma") nil))
-               (bytes-ok (c11/emit-c11 p)))))
-      (if (fx= (at r 0) 0) 0 (error (cat "DSP oracle C11 compile failed:\n" (at r 2))))))
+  ;; Flags of the C11 parity legs, whose objects link with the freestanding x86-64 driver like the ELF emitter's.
+  (def parity-flags () -> (list str)
+    (list "-std=c11" "-O2" "-ffreestanding" "-fno-stack-protector" "-fno-fast-math" "-ffp-contract=off" "-fno-math-errno"))
+  ;; Write the production C11 output of `p` into `dir` and return `(object . compile command)`. The object is named by the
+  ;; hash of the compiler, flags and source, so an object that exists was built from exactly these inputs.
+  (def- c11-build ((dir str) (cc str) (flags (list str)) (p sc/Program)) -> (pair str (list str)) !fs
+    (let* ((source (bytes-ok (c11/emit-c11 p)))
+           (cmd (append (list cc) flags (if (ir/kernel-fused (sc/program-kernel p)) (list "-mfma") nil)))
+           (stem (sh/path-join dir (cat "c11-" (cr/sha256-hex (cat (format-sexp cmd) source))))) (src (cat stem ".c")) (obj (cat stem ".o")))
+      (write-file src source)
+      (cons obj (append cmd (list "-x" "c" "-c" src "-o" obj)))))
+  ;; Fail with the compiler's diagnostics on a nonzero exit.
+  (def- c11-ok ((rc i64) (diag str)) -> i64
+    (if (fx= rc 0) 0 (error (cat "DSP oracle C11 compile failed:\n" diag))))
+  ;; Object of the emitted C11 of `p`, compiled unless this suite already built it in `dir`.
+  (def c11-object ((dir str) (cc str) (flags (list str)) (p sc/Program)) -> str (!fs !fs-ro !exec)
+    (let* ((job (c11-build dir cc flags p)) (obj (car job)))
+      (if (sh/file-p obj) nil
+        (let ((r (sh/exec-cmd (cdr job) ""))) (c11-ok (at r 0) (at r 2))))
+      obj))
+  ;; A pooled C11 compile and its outcome, as handed to sh/run-parallel.
+  (type C11Job (tuple str (list str) (? (list (pair str str))) (? str) (? i64)))
+  (type C11Result (tuple str i64 str str i64))
+  ;; Pool specs for the distinct C11 objects of `ps`.
+  (def- c11-specs ((dir str) (cc str) (flags (list str)) (ps (list sc/Program)) (seen (list str)) (acc (list C11Job))) -> (list C11Job) !fs
+    (if (null ps) (reverse acc)
+      (let ((job (c11-build dir cc flags (car ps))))
+        (if (null (member (car job) seen))
+          (c11-specs dir cc flags (cdr ps) (cons (car job) seen) (cons (vec (car job) (cdr job) nil nil nil) acc))
+          (c11-specs dir cc flags (cdr ps) seen acc)))))
+  ;; Check every pooled compile, stopping at the first failure in submission order.
+  (def- check-c11 ((rs (list C11Result))) -> i64
+    (if (null rs) 0 (progn (c11-ok (at (car rs) 1) (at (car rs) 3)) (check-c11 (cdr rs)))))
+  ;; Compile the C11 kernels of `ps` in one bounded pool, so `c11-object` finds them built. Without a compiler `cc` it does nothing.
+  (def prebuild-c11 ((dir str) (cc (? str)) (flags (list str)) (ps (list sc/Program))) -> i64 (!io !fs !fs-ro !exec !actors !try)
+    (if (null cc) 0
+      (let* ((specs (c11-specs dir cc flags ps nil nil)) ((rs (list C11Result)) (sh/run-parallel (suite-jobs) specs)))
+        (if (fx= (len rs) (len specs)) (check-c11 rs) (error "DSP oracle C11 pool lost a result")))))
   ;; Execute the emitted kernel through the checked block transport on either Linux ABI.
   (def- run-native-backend ((dir str) (qemu (? str)) (cc (? str)) (p sc/Program) (sr i64) (n i64)
                            (blocks i64) (input str) (param (? f64)) (slab-cap i64)) -> str (!fs !fs-ro !exec)
@@ -191,8 +273,8 @@
                             (a64-signatures sigs 0 (strbuf-new 16) nil)) "dsp_driver")))
           (write-file bin (bytes-ok elf))
           (checked-exec (list "chmod" "+x" bin)))
-        (let ((kernel (sh/path-join dir "kernel.o")) (entry (sh/path-join dir "entry.o")))
-          (if (null cc) (write-file kernel (bytes-ok (ex/emit-x64-elf p))) (compile-c11 cc p kernel))
+        (let ((kernel (if (null cc) (sh/path-join dir "kernel.o") (c11-object dir cc (parity-flags) p))) (entry (sh/path-join dir "entry.o")))
+          (if (null cc) (write-file kernel (bytes-ok (ex/emit-x64-elf p))) nil)
           (write-file entry (x64-entry))
           (checked-exec
             (append (list (or (sh/which "ld") (error "DSP oracle ld not found")) "-static" "-e" "dsp_entry" "-o" bin)
