@@ -5,6 +5,9 @@
 (import macros :only (let-result))
 (import db.types :as dbt)
 (import db_mobile.vector :as vc)
+(import db.vector :as dv)
+(import db_mobile.vector_seg :as vseg)
+(import db_mobile.vector_seg_view :as vsv)
 
 ;; Bind successful results in order, failing the current check on the first error.
 (defmacro with-ok (bindings body)
@@ -67,12 +70,19 @@
 (def- put-initial ((vs vc/VecSidecar) (pk i64) (v (vec f64))) -> (res/Result vc/VecSidecar vc/VecErr)
   (vc/vec-put vs pk v (vc/make-vectoken pk 1)))
 
+;; Apply the fixture's checked row step in order across an inclusive range.
+(def- insert-rows ((i i64) (n i64) (vs vc/VecSidecar)
+                   (step (fn (vc/VecSidecar i64) (res/Result vc/VecSidecar vc/VecErr))))
+    -> (res/Result vc/VecSidecar vc/VecErr)
+  (if (fx> i n) (res/Ok vs)
+    (let-result (res/Ok res/Err) ((next (step vs i)))
+      (insert-rows (fx+ i 1) n next step))))
+
 ;; Insert a generated vector for each PK in the inclusive range.
 (def- insert-range ((i i64) (n i64) (vs vc/VecSidecar) (row (fn (i64) (vec f64))))
     -> (res/Result vc/VecSidecar vc/VecErr)
-  (if (fx> i n) (res/Ok vs)
-    (let-result (res/Ok res/Err) ((next (put-initial vs i (row i))))
-      (insert-range (fx+ i 1) n next row))))
+  (insert-rows i n vs
+    (lambda ((s vc/VecSidecar) (j i64)) -> (res/Result vc/VecSidecar vc/VecErr) (put-initial s j (row j)))))
 
 ;; Generate the 4D fixture used in both delta and promoted-sidecar tests.
 (def- range-vec ((i i64)) -> (vec f64)
@@ -503,10 +513,13 @@
                 (lambda ((row CapCase)) -> bool (check-wasm32-full-cap row ballast)))
               (fx> (force-gc-churn 2000 0) 0) (ballast-intact-p ballast)))))
 
+;; Advance the deterministic 30- or 31-bit LCG used by the corpus fixtures.
+(def- lcg-next ((seed i64) (mask i64)) -> i64 (fxand (fx+ (fx* seed 1103515245) 12345) mask))
+
 ;; The L2 and Cosine corpora retain their original 31-bit and 30-bit LCG sequences.
 (def- random-lanes ((seed i64) (i i64) (dim i64) (mask i64) (v (!vec f64))) -> (pair (vec f64) i64)
   (if (fx= i dim) (cons v seed)
-    (let* ((next (fxand (fx+ (fx* seed 1103515245) 12345) mask))
+    (let* ((next (lcg-next seed mask))
            (x (if (fx= dim 4) (f64 (fx- (fxmod next 2000) 1000))
                 (f64- (f64/ (f64 (fxmod next 2001)) 1000.0) 1.0))))
       (random-lanes next (fx+ i 1) dim mask (vec-set v i x)))))
@@ -589,7 +602,337 @@
                (match (vc/vec-search-mv-reals empty raw qpos 4 5 16 t)
                  ((res/Err (vc/VecBadArg)) t) (_ nil))))))))
 
-;; Return 0 when all groups pass, else 1-based failing group index.
+;; Lane j of generated vector i. Shape 0 is random, 1 has small integers (equal scores), 2 lies within 1e-7 of one
+;; point (scores that f32 arithmetic cannot order), 3 improves with i, and 4 is shape 2 with lanes 10^4 times larger.
+(def- gen-lane ((shape i64) (i i64) (j i64) (st i64)) -> f64
+  (let ((u (f64- (f64/ (f64 (fxmod (fxshr st 9) 2001)) 1000.0) 1.0))
+        (c (f64+ 1.0 (f64* 0.25 (f64 (fxmod j 7))))))
+    (cond
+      ((fx= shape 0) u)
+      ((fx= shape 1) (f64 (fx- (fxmod (fxshr st 9) 3) 1)))
+      ((fx= shape 2) (f64+ c (f64* u 1.0e-7)))
+      ((fx= shape 3) (f64* c (f64+ 1.0 (f64/ 9.0 (f64 (fx+ i 1))))))
+      (t (f64* 10000.0 (f64+ c (f64* u 1.0e-7)))))))
+
+;; Generated vector i of a shape.
+(def- gen-vec ((shape i64) (i i64) (j i64) (dim i64) (st i64) (out (!vec f64))) -> (vec f64)
+  (if (fx>= j dim)
+    out
+    (gen-vec shape i (fx+ j 1) dim (lcg-next st 1073741823) (vec-set out j (gen-lane shape i j st)))))
+
+;; Vector i of a shape from its own seed.
+(def- shape-vec ((shape i64) (i i64) (dim i64)) -> (vec f64)
+  (gen-vec shape i 0 dim (lcg-next (lcg-next (fx+ (fx* i 7919) 31) 1073741823) 1073741823) (vec-make dim 0.0)))
+
+;; PK of generated vector i; the corpus includes negative keys in reverse insertion order.
+(def- shape-pk ((i i64)) -> i64 (fx- 1000 (fx* i 7)))
+
+;; The small-integer corpus has a few all-zero rows at dimension 3, which are invalid for cosine only.
+(def- zero-row-p ((row (vec f64)) (i i64)) -> bool
+  (or (fx= i (vec-len row)) (and (f64= (vec-ref row i) 0.0) (zero-row-p row (fx+ i 1)))))
+
+;; Insert the corpus using the shared loader; skip only the expected all-zero cosine rows.
+(def- put-shape ((shape i64) (i i64) (n i64) (dim i64) (vs vc/VecSidecar)) -> (res/Result vc/VecSidecar vc/VecErr)
+  (insert-rows i (fx- n 1) vs
+    (lambda ((s vc/VecSidecar) (j i64)) -> (res/Result vc/VecSidecar vc/VecErr)
+      (let ((row (shape-vec shape j dim)))
+        (match (vc/vec-put s (shape-pk j) row (vc/make-vectoken j 1))
+          ((res/Err (vc/VecDegenerate))
+           (if (and (match (vc/vec-sidecar-metric s) ((vc/MetricCosine) t) (_ nil)) (zero-row-p row 0))
+             (res/Ok s) (res/Err (vc/VecDegenerate))))
+          (ret ret))))))
+
+;; Plain one-lane-at-a-time reference for `vec-scalar-dist`.
+(def- ref-dist ((metric i64) (a f32-vec) (b f32-vec) (i i64) (dim i64) (acc f64)) -> f64
+  (if (fx>= i dim)
+    (let ((d (cond ((fx= metric 0) acc) ((fx= metric 1) (f64- 0.0 acc)) (t (f64- 1.0 acc)))))
+      (if (f64= d 0.0) 0.0 d))
+    (let* ((x (f32-vec-ref a i)) (y (f32-vec-ref b i)) (e (f64- x y)))
+      (ref-dist metric a b (fx+ i 1) dim (f64+ acc (if (fx= metric 0) (f64* e e) (f64* x y)))))))
+
+;; True iff (s, pk) ranks strictly before (s2, pk2).
+(def- ranks-before-p ((s f64) (pk i64) (s2 f64) (pk2 i64)) -> bool
+  (or (f64< s s2) (and (f64= s s2) (fx< pk pk2))))
+
+;; Hits are live, allowed, strictly ordered after (ps, ppk) and carry the bits of the reference score.
+(def- hits-ordered-p ((hs (list vc/VecHit)) (vs vc/VecSidecar) (metric i64) (q f32-vec) (dim i64)
+                      (fm (? (map i64 bool))) (ps f64) (ppk i64)) -> bool
+  (if (null hs)
+    t
+    (let* ((s (vc/vechit-score (car hs))) (pk (vc/vechit-pk (car hs))) (v (get-vec-ok vs pk)))
+      (and (not (null v)) (or (null fm) (has fm pk)) (ranks-before-p ps ppk s pk)
+           (= (f64->bits s) (f64->bits (ref-dist metric q v 0 dim 0.0)))
+           (hits-ordered-p (cdr hs) vs metric q dim fm s pk)))))
+
+;; Number of live, allowed vectors i..n-1 that rank before or equal (s, pk).
+(def- count-ranked ((i i64) (n i64) (vs vc/VecSidecar) (metric i64) (q f32-vec) (dim i64) (fm (? (map i64 bool)))
+                    (s f64) (pk i64) (acc i64)) -> i64
+  (if (fx>= i n)
+    acc
+    (let* ((p (shape-pk i)) (v (get-vec-ok vs p))
+           (in (and (not (null v)) (or (null fm) (has fm p))
+                    (not (ranks-before-p s pk (ref-dist metric q v 0 dim 0.0) p)))))
+      (count-ranked (fx+ i 1) n vs metric q dim fm s pk (if in (fx+ acc 1) acc)))))
+
+;; Last hit of a non-empty list.
+(def- last-hit ((hs (list vc/VecHit))) -> vc/VecHit (if (null (cdr hs)) (car hs) (last-hit (cdr hs))))
+
+;; Exact search returns exactly the first min(k, matches) vectors of the reference order.
+(def- exact-topk-p ((vs vc/VecSidecar) (metric i64) (m vc/VecMetric) (dim i64) (n i64) (k i64) (raw (vec f64))
+                    (fm (? (map i64 bool)))) -> bool
+  (match (vc/vec-validate-and-canon m dim raw)
+    ((res/Err _) nil)
+    ((res/Ok q)
+     (match (vc/vec-search vs raw k 64 t fm)
+       ((res/Err _) nil)
+       ((res/Ok hs)
+        (let ((total (count-ranked 0 n vs metric q dim fm 1.0e300 0 0)) (cnt (len hs)))
+          (and (fx= cnt (if (fx< k total) k total))
+               (hits-ordered-p hs vs metric q dim fm -1.0e300 0)
+               (or (fx= cnt 0)
+                   (let ((l (last-hit hs)))
+                     (fx= (count-ranked 0 n vs metric q dim fm (vc/vechit-score l) (vc/vechit-pk l) 0) cnt))))))))))
+
+;; Open the single shard as mapped, without silently substituting heap storage on failure.
+(def- as-mapped ((vs vc/VecSidecar) (m vc/VecMetric) (dim i64)) -> (res/Result vc/VecSidecar vc/VecErr)
+  (match (vseg/admv-encode-shard 1 1 m dim (car (vc/vec-sidecar-shards vs)) (vc/vec-sidecar-tokens vs))
+    ((res/Err _) (res/Err (vc/VecBadSegment)))
+    ((res/Ok raw)
+     (match (vsv/admh-open-view-ext (ext-bytes-from-str raw) nil t "")
+       ((res/Err _) (res/Err (vc/VecBadSegment)))
+       ((res/Ok vw) (vc/vec-sidecar-from-mapped-view vw 1073741824))))))
+
+;; Graph search for a deleted vector (or a degenerate one, which is no query) returns k live hits in reference order.
+(def- ann-live-p ((vs vc/VecSidecar) (metric i64) (m vc/VecMetric) (dim i64) (k i64) (raw (vec f64))) -> bool
+  (match (vc/vec-validate-and-canon m dim raw)
+    ((res/Err e) (fx= (vc/vec-err-code e) 4))
+    ((res/Ok q)
+     (match (vc/vec-search vs raw k 64 nil nil)
+       ((res/Err _) nil)
+       ((res/Ok hs) (and (fx= (len hs) k) (hits-ordered-p hs vs metric q dim nil -1.0e300 0)))))))
+
+;; Check k values around the pool sizes on a delta, on a shard, and on a heap or mapped shard plus a delta, with
+;; deletions and a filter. Heap and mapped shards must also encode to the same segment.
+(def- topk-shape-ok-p ((shape i64) (metric i64) (m vc/VecMetric) (dim i64)) -> bool
+  (let ((n 210))
+    (with-ok ((empty (vc/vec-sidecar-new m dim 1073741824)) (d (put-shape shape 0 n dim empty)))
+      (let* ((sh (vc/vec-promote-delta d))
+             (gone (vc/vec-delete (vc/vec-delete sh 1000) 300))
+             (q (shape-vec shape 500 dim))
+             (fm (put (put (put (put (put (map) 993 t) 986 t) 300 t) 5 t) 160 t)))
+        (with-ok ((mx (put-shape shape 10 70 dim gone)) (mapped (as-mapped sh m dim))
+                  (mp0 (put-shape shape 10 70 dim mapped)))
+          (let ((mp (vc/vec-delete (vc/vec-delete mp0 1000) 300)))
+            (and (all-cases-p (list 1 9 60 1000000000000000000)
+                   (lambda ((k i64)) -> bool (exact-topk-p d metric m dim n k q nil)))
+                 (exact-topk-p (vc/vec-delete (vc/vec-delete d 300) 1000) metric m dim n 60 q nil)
+                 (all-cases-p (list 1 9 104 105)
+                   (lambda ((k i64)) -> bool (exact-topk-p sh metric m dim n k q nil)))
+                 (exact-topk-p mx metric m dim n 9 q nil) (exact-topk-p mx metric m dim n 9 q fm)
+                 (exact-topk-p mx metric m dim n 209 q nil)
+                 (ann-live-p gone metric m dim 5 (shape-vec shape 0 dim)) (ann-live-p gone metric m dim 5 (shape-vec shape 100 dim))
+                 (vc/vec-sidecar-has-mapped-p mp)
+                 (with-ok ((raw (vc/vec-seg-encode-checked mp))) (equal raw (vc/vec-seg-encode mx)))
+                 (exact-topk-p mp metric m dim n 9 q nil) (exact-topk-p mp metric m dim n 9 q fm)
+                 (exact-topk-p mp metric m dim n 65 q nil))))))))
+
+;; All shapes and metrics for one dimension.
+(def- topk-dim-ok-p ((dim i64) (shape i64)) -> bool
+  (or (fx> shape 4)
+      (and (topk-shape-ok-p shape 0 (vc/MetricL2) dim) (topk-shape-ok-p shape 1 (vc/MetricIP) dim)
+           (topk-shape-ok-p shape 2 (vc/MetricCosine) dim) (topk-dim-ok-p dim (fx+ shape 1)))))
+
+;; Canonical but unnormalized vectors 0..i-1 of shape 4, before acc.
+(def- raw-rows ((i i64) (dim i64) (acc (list f32-vec))) -> (list f32-vec)
+  (if (fx<= i 0)
+    acc
+    (match (vc/vec-validate-and-canon (vc/MetricIP) dim (shape-vec 4 (fx- i 1) dim))
+      ((res/Err _) nil)
+      ((res/Ok v) (raw-rows (fx- i 1) dim (cons v acc))))))
+
+;; `put-shape` PKs of vectors 0..i-1, before acc.
+(def- raw-pks ((i i64) (acc (list i64))) -> (list i64)
+  (if (fx<= i 0) acc (raw-pks (fx- i 1) (cons (shape-pk (fx- i 1)) acc))))
+
+;; A prebuilt cosine shard may hold rows that are not unit vectors, and exact search still ranks them exactly.
+(def- unnormalized-shard-ok-p ((dim i64) (n i64)) -> bool
+  (let ((sh (vc/vec-shard-make 1 (dv/hnsw-build-batch (dv/VecDistIP) dim 16 100 (apply vec (raw-rows n dim nil)))
+                               (apply vec (raw-pks n nil)) (map) n)))
+    (match (vc/vec-sidecar-from-shards (vc/MetricCosine) dim 1073741824 (list sh) (map))
+      ((res/Err _) nil)
+      ((res/Ok vs) (exact-topk-p vs 2 (vc/MetricCosine) dim n 9 (shape-vec 2 500 dim) nil)))))
+
+;; Graph search returns k hits for each k from `k` to 120.
+(def- ann-counts-ok-p ((vs vc/VecSidecar) (dim i64) (k i64) (v (vec f64))) -> bool
+  (or (fx> k 120) (and (ann-live-p vs 0 (vc/MetricL2) dim k v) (ann-counts-ok-p vs dim (fx+ k 1) v))))
+
+;; Among many equal vectors the graph search alone can reach fewer than k, and then the bitmap search must fill in.
+(def- equal-vectors-ok-p ((dim i64) (n i64)) -> bool
+  (let ((v (shape-vec 0 1 dim)))
+    (with-ok ((vs (vc/vec-sidecar-new (vc/MetricL2) dim 1073741824))
+              (d (insert-range 0 (fx- n 1) vs (lambda ((_ i64)) -> (vec f64) v))))
+      (ann-counts-ok-p (vc/vec-promote-delta d) dim 1 v))))
+
+;; Two decoys fill the k=1 pool before the winning row arrives. Check its PK and exact score against the reference.
+(def- topk-margin-ok-p ((metric i64) (m vc/VecMetric) (q (vec f64)) (decoy (vec f64)) (best (vec f64))) -> bool
+  (let ((dim (vec-len q)))
+    (with-ok ((s0 (vc/vec-sidecar-new m dim 1073741824))
+              (s1 (put-initial s0 1000 decoy))
+              (s2 (put-initial s1 993 decoy))
+              (s3 (put-initial s2 986 best)))
+      (exact-topk-p s3 metric m dim 3 1 q nil))))
+
+;; Set the first 16 lanes large so the remaining products round near half an f32 step.
+(def- margin-head ((i i64) (out (!vec f64))) -> (vec f64)
+  (if (fx>= i 16) out (margin-head (fx+ i 1) (vec-set out i 1.00005))))
+
+;; L2 dot cancellation can overestimate the best row's distance past a reduced relative margin.
+(def- topk-relative-margin-ok-p () -> bool
+  (let ((q (margin-head 0 (vec-make 4096 0.00024414135)))
+        (best (margin-head 0 (vec-make 4096 -0.00024414135))))
+    (topk-margin-ok-p 0 (vc/MetricL2) q (vec-set best 16 (f64- (vec-ref best 16) 0.005)) best)))
+
+;; Subnormal products need an absolute error floor even when the row norms are tiny.
+(def- topk-absolute-margin-ok-p () -> bool
+  (let* ((q (vec-make 64 8.78e-23))
+         (decoy (vec-set (vec-make 64 -8.78e-23) 0 8.78e-23)))
+    (topk-margin-ok-p 0 (vc/MetricL2) q decoy (vec-set decoy 1 8.78e-23))))
+
+;; IP still needs the query norm in the error bound when the rows are much smaller than the query.
+(def- topk-query-norm-margin-ok-p () -> bool
+  (let ((q (vec-make 200 1000000.75)) (best (vec-make 200 -1.0)))
+    (topk-margin-ok-p 1 (vc/MetricIP) q (vec-set best 0 -1.0000001192092896) best)))
+
+;; Group 9: Identify each margin regression separately, then compare exact and ANN ranking with the oracle.
+(def- exact-topk-status () -> i64
+  (cond
+    ((not (topk-relative-margin-ok-p)) 91)
+    ((not (topk-absolute-margin-ok-p)) 92)
+    ((not (topk-query-norm-margin-ok-p)) 93)
+    ((and (all-cases-p (list 3 63 64 77 200) (lambda ((dim i64)) -> bool (topk-dim-ok-p dim 0)))
+          (unnormalized-shard-ok-p 200 210) (equal-vectors-ok-p 16 700)) 0)
+    (t 9)))
+
+;; Tagged MvReal bytes of `v`, with a wrong tag at lane `bad`.
+(def- mv-bytes ((v (vec f64)) (i i64) (bad i64) (sb !strbuf)) -> str
+  (if (fx>= i (vec-len v))
+    (strbuf-to-str sb)
+    (mv-bytes v (fx+ i 1) bad (strbuf-push-f64! (strbuf-push-byte! sb (if (fx= i bad) 5 4)) (vec-ref v i)))))
+
+;; Build tagged MvReal bytes without a bad tag.
+(def- mv-query ((v (vec f64))) -> str (mv-bytes v 0 -1 (strbuf-new (fx* (vec-len v) 9))))
+
+;; Put and both searches agree that lane j = x is bad.
+(def- lane-rejected-p ((vs vc/VecSidecar) (base (vec f64)) (j i64) (x f64)) -> bool
+  (let ((v (vec-set base j x)))
+    (and (code-is-p (put-initial vs 1 v) 3) (code-is-p (vc/vec-search vs v 1 1 t nil) 3)
+         (code-is-p (vc/vec-search-mv-reals vs (mv-query v) 0 (vec-len v) 1 1 t) 3))))
+
+;; Every bad value is rejected at every lane, including a wrong MvReal tag.
+(def- bad-lanes-ok-p ((vs vc/VecSidecar) (base (vec f64)) (j i64) (bad (list f64))) -> bool
+  (or (fx>= j (vec-len base))
+      (and (all-cases-p bad (lambda ((x f64)) -> bool (lane-rejected-p vs base j x)))
+           (code-is-p (vc/vec-search-mv-reals vs (mv-bytes base 0 j (strbuf-new 64)) 0 (vec-len base) 1 1 t) 3)
+           (bad-lanes-ok-p vs base (fx+ j 1) bad))))
+
+;; Lane x is stored in slot j as the binary32 bits `want`, and MvReal search canonicalizes the same way.
+(def- lane-stored-p ((vs vc/VecSidecar) (base (vec f64)) (j i64) (x f64) (want i64)) -> bool
+  (let ((v (vec-set base j x)))
+    (match (put-initial vs 1 v)
+      ((res/Err _) nil)
+      ((res/Ok s1)
+       (let ((got (get-vec-ok s1 1)))
+         (and (not (null got)) (fx= (f64->f32-bits (f32-vec-ref got j)) want)
+              (match (vc/vec-search-mv-reals s1 (mv-query v) 0 (vec-len v) 1 1 t)
+                ((res/Ok hs) (and (fx= (len hs) 1) (= (f64->bits (vc/vechit-score (car hs))) 0)))
+                ((res/Err _) nil))))))))
+
+;; Check the public f32 validator and decode the same lane word in the second ADMV entry with a fresh CRC.
+(def- seg-lane-p ((raw str) (dim i64) (j i64) (w i64) (bad bool)) -> bool
+  (let* ((off (fx+ (fx+ 60 (fx* dim 4)) (fx* j 4)))
+         (patched (with-crc (sub (bytes-patch-u32 raw off w) 0 (fx- (len raw) 4))))
+         (v (f32-vec-set (f32-vec-make dim 1.0) j (f32-bits->f64 w))))
+    (and (code-is-p (vc/vec-validate-canon-f32 (vc/MetricL2) dim v) (if bad 3 0))
+         (if bad
+           (code-is-p (vc/vec-seg-decode patched) 6)
+           (with-ok ((d (vc/vec-seg-decode patched)))
+             (let ((rows (cdr (cdr d))))
+               (and (fx= (len rows) 2)
+                    (fx= (f64->f32-bits (f32-vec-ref (cdr (cdr (car (cdr rows)))) j)) w))))))))
+
+;; Test accepted and rejected words at each lane of the second ADMV entry.
+(def- seg-lanes-ok-p ((raw str) (dim i64) (j i64) (ws (list (pair i64 bool)))) -> bool
+  (or (fx>= j dim)
+      (and (all-cases-p ws (lambda ((row (pair i64 bool))) -> bool (seg-lane-p raw dim j (car row) (cdr row))))
+           (seg-lanes-ok-p raw dim (fx+ j 1) ws))))
+
+;; Group 10: Lane bounds, -0.0 and binary32 underflow for raw, MvReal and ADMV inputs.
+(def- g-lane-canonicalization () -> bool
+  (let ((base (vec 1.0 -2.0 3.0 -4.0 5.0 -6.0))
+        (bad (list (f64/ 0.0 0.0) (f64/ 1.0 0.0) (f64/ -1.0 0.0) 1073741824.0000002 -1073741824.0000002 1.0e300)))
+    (with-ok ((vs (sidecar (vc/MetricL2) 6)))
+      (and (bad-lanes-ok-p vs base 0 bad)
+           (all-cases-p (list (cons 0 (cons -0.0 0)) (cons 5 (cons -7.0e-46 0)) (cons 3 (cons 7.0e-46 0))
+                              (cons 5 (cons -7.1e-46 2147483649)) (cons 2 (cons -1.0e-300 0))
+                              (cons 1 (cons 1073741824.0 1317011456)) (cons 4 (cons -1073741824.0 3464495104)))
+             (lambda ((row (pair i64 (pair f64 i64)))) -> bool
+               (lane-stored-p vs base (car row) (car (cdr row)) (cdr (cdr row)))))
+           (with-ok ((s1 (put-initial vs 1 base)) (s2 (vc/vec-put s1 2 base (vc/make-vectoken 2 -2))))
+             (seg-lanes-ok-p (vc/vec-seg-encode s2) 6 0
+               (list (cons 2147483648 t) (cons 2143289344 t) (cons 2139095040 t) (cons 4286578688 t)
+                     (cons 1317011457 t) (cons 3464495105 t) (cons 1317011456 nil)
+                     (cons 3464495104 nil) (cons 2147483649 nil) (cons 0 nil))))))))
+
+;; Reference RRF share of pk in one list: 1/(rrf-k + rank) with rank its position among the distinct PKs of the first
+;; 100 entries, or 0.0.
+(def- ref-rrf ((pks (list i64)) (pos i64) (rank i64) (rrf-k f64) (seen (map i64 bool)) (pk i64)) -> f64
+  (cond
+    ((or (null pks) (fx> pos 100)) 0.0)
+    ((has seen (car pks)) (ref-rrf (cdr pks) (fx+ pos 1) rank rrf-k seen pk))
+    ((fx= (car pks) pk) (f64/ 1.0 (f64+ rrf-k (f64 rank))))
+    (t (ref-rrf (cdr pks) (fx+ pos 1) (fx+ rank 1) rrf-k (put seen (car pks) t) pk))))
+
+;; Count PKs p..hi that rank before or equal (s, pk) by descending reference score (all with a score when s is 0).
+(def- rrf-count ((p i64) (hi i64) (a (list i64)) (b (list i64)) (rrf-k f64) (s f64) (pk i64) (acc i64)) -> i64
+  (if (fx> p hi)
+    acc
+    (let ((r (f64+ (ref-rrf a 1 1 rrf-k (map) p) (ref-rrf b 1 1 rrf-k (map) p))))
+      (rrf-count (fx+ p 1) hi a b rrf-k s pk
+                 (if (and (f64> r 0.0) (or (f64> r s) (and (f64= r s) (fx<= p pk)))) (fx+ acc 1) acc)))))
+
+;; Hits carry reference scores in strictly descending (score, then ascending PK) order.
+(def- rrf-ordered-p ((hs (list vc/VecHit)) (a (list i64)) (b (list i64)) (rrf-k f64) (ps f64) (ppk i64)) -> bool
+  (if (null hs)
+    t
+    (let* ((s (vc/vechit-score (car hs))) (pk (vc/vechit-pk (car hs)))
+           (r (f64+ (ref-rrf a 1 1 rrf-k (map) pk) (ref-rrf b 1 1 rrf-k (map) pk))))
+      (and (= (f64->bits s) (f64->bits r)) (or (f64< s ps) (and (f64= s ps) (fx> pk ppk)))
+           (rrf-ordered-p (cdr hs) a b rrf-k s pk)))))
+
+;; n generated PKs in 0..m-1, with repeats.
+(def- gen-pks ((i i64) (n i64) (m i64) (st i64) (acc (list i64))) -> (list i64)
+  (if (fx>= i n) acc (gen-pks (fx+ i 1) n m (lcg-next st 1073741823) (cons (fxmod (fxshr st 9) m) acc))))
+
+;; Hybrid ranking matches the reference for k and the generated lists.
+(def- rrf-ok-p ((na i64) (nb i64) (m i64) (k i64) (rrf-k f64)) -> bool
+  (let ((a (gen-pks 0 na m 77 nil)) (b (gen-pks 0 nb m 1234567 nil)))
+    (match (vc/vec-hybrid-rrf a b k rrf-k)
+      ((res/Err _) nil)
+      ((res/Ok hs)
+       (let ((total (rrf-count 0 m a b rrf-k 0.0 -1 0)) (cnt (len hs)))
+         (and (fx= cnt (if (fx< k total) k total)) (rrf-ordered-p hs a b rrf-k 1.0e300 0)
+              (or (fx= cnt 0)
+                  (let ((l (last-hit hs)))
+                    (fx= (rrf-count 0 m a b rrf-k (vc/vechit-score l) (vc/vechit-pk l) 0) cnt)))))))))
+
+;; Group 11: Compare RRF with a direct reference for repeats, empty inputs and the 100-position cap.
+(def- g-rrf-reference () -> bool
+  (and (rrf-ok-p 60 60 40 10 60.0) (rrf-ok-p 60 60 40 100 0.0)
+       (rrf-ok-p 130 125 300 7 60.0) (rrf-ok-p 130 125 300 500 1.0)
+       (rrf-ok-p 0 0 5 3 60.0) (rrf-ok-p 0 9 5 3 60.0) (rrf-ok-p 9 0 5 1 60.0)
+       (rrf-ok-p 30 30 20 5 1.7976931348623157e308)))
+
+;; Return 0, the failing group, or an exact-filter diagnostic from group 9.
 (def main () -> i64
   (cond
     ((not (g-domain-kernel-and-cap)) 1)
@@ -600,4 +943,8 @@
     ((not (g-max-dim-partial-promote)) 6)
     ((not (g-huge-ef-k-and-edges)) 7)
     ((not (g-unfiltered-allow-all-parity)) 8)
-    (t 0)))
+    (t (let ((rank (exact-topk-status)))
+         (cond ((not (fx= rank 0)) rank)
+               ((not (g-lane-canonicalization)) 10)
+               ((not (g-rrf-reference)) 11)
+               (t 0))))))
