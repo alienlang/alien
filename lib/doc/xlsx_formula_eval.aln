@@ -103,7 +103,8 @@
        (let* ((cell (at cells i)) (cc (t/xlsxcell-col cell)) (rr (t/xlsxcell-row cell)))
          (if (or (fx> cc c2) (fx< rr r1) (fx> rr r2) (fx< cc c1))
            (scan-agg ctx sidx cells (lk/range-skip cells is-row rr cc r1 c1 r2 c2) is-row r1 c1 r2 c2 mode acc cnt vrem)
-           (let ((v (if (null (t/xlsxcell-formula cell)) (t/xlsxcell-val cell) (lk/cell-live-val ctx sidx cell)))
+           (let ((v (cond ((null (t/xlsxcell-formula cell)) (t/xlsxcell-val cell))
+                          (is-row (lk/cell-live-val ctx sidx cell)) (t (lk/col-cell-live-val ctx sidx cell i))))
                  (nxt (fx+ i 1)) (nv (fx- vrem 1)))
              (cond
                ((fx< mode 3)

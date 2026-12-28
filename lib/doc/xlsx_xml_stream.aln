@@ -624,8 +624,10 @@
       (let* ((v0 (fx+ i 3)) (lt (next-tag s v0 n)))
         (if (and (fx>= lt v0) (fx<= 8 (fx- n lt)) (u64= (u64-and (bytes-u64-at s lt) 281474976710655) close)
                  (fx<= (fx- lt v0) cap) (fx= (scan-plain-text s v0 lt nil) lt))
-          (bind (nxt _cerr) (match-close-tag s (fx+ lt 4) n cs ce)
-            (if (fx>= nxt 0) (values nxt v0 lt) (values -1 0 0)))
+          (if (and (fx= (fx- ce cs) 1) (fx= (byte s (fx+ lt 6)) (byte s cs)) (fx= (byte s (fx+ lt 7)) 62))
+            (values (fx+ lt 8) v0 lt)
+            (bind (nxt _cerr) (match-close-tag s (fx+ lt 4) n cs ce)
+              (if (fx>= nxt 0) (values nxt v0 lt) (values -1 0 0))))
           (values -1 0 0)))))
 
   ;; Read an <si> or <is> container, concatenating direct <t> and rich-text <r><t> while skipping other children such as
@@ -831,44 +833,156 @@
   (def- scan-f-digits ((s str) (i i64) (n i64)) -> i64
     (if (and (fx< i n) (_cu/digit? (byte s i))) (scan-f-digits s (fx+ i 1) n) i))
 
+  ;; Scan and decode row digits once, saturating invalid rows so long tokens cannot overflow the accumulator.
+  (def- scan-shared-row ((s str) (i i64) (n i64) (row i64)) -> (values i64 i64)
+    (let ((d (fx- (peek s i n) 48)))
+      (if (and (fx>= d 0) (fx<= d 9))
+        (scan-shared-row s (fx+ i 1) n (if (fx> row 1048576) 1048577 (fx+ (fx* row 10) d)))
+        (values i row))))
+
   ;; Scan end of the run at s[i .. n) of ASCII letters, or of identifier characters when ident is set.
   (def- scan-f-end ((s str) (i i64) (n i64) (ident bool)) -> i64
     (if (and (fx< i n) (let ((b (byte s i))) (if ident (formula-ident-byte? b) (_cu/ascii-alpha? b))))
       (scan-f-end s (fx+ i 1) n ident) i))
 
-  ;; Push translated cell reference (or #REF! if shifted out of Excel bounds) into out with 0-alloc 1-letter cols.
+  ;; Find the non-whitespace byte preceding a token, for range and sheet context.
+  (def- prev-formula-byte ((s str) (i i64)) -> i64
+    (if (fx< i 0) -1
+      (let ((b (byte s i))) (if (_cu/ws? b) (prev-formula-byte s (fx- i 1)) b))))
+
+  ;; Skip a structured reference as one token; nested brackets must not expose table column names as A1 references.
+  (def- scan-formula-table ((s str) (i i64) (n i64) (depth i64)) -> i64
+    (if (fx>= i n) n
+      (let ((b (byte s i)))
+        (cond
+          ((fx= b 39) (scan-formula-table s (fx+ i 2) n depth))
+          ((fx= b 91) (scan-formula-table s (fx+ i 1) n (fx+ depth 1)))
+          ((fx= b 93) (if (fx= depth 1) (fx+ i 1) (scan-formula-table s (fx+ i 1) n (fx- depth 1))))
+          (t (scan-formula-table s (fx+ i 1) n depth))))))
+
+  ;; A sheet token is an identifier or a single-quoted name with doubled apostrophes.
+  (def- scan-sheet-token ((s str) (i i64) (n i64)) -> i64
+    (if (fx= (peek s i n) 39) (scan-formula-quoted s (fx+ i 1) n 39) (scan-f-end s i n t)))
+
+  ;; Return the first byte after Sheet1:Sheet2!, or -1. Even A1-like sheet names must survive unchanged.
+  (def- sheet-span-end ((s str) (i i64) (tok i64) (n i64)) -> i64
+    (let ((colon (skip-ws s tok n)))
+      (if (and (fx= (peek s colon n) 58) (not (fx= (byte s i) 36))
+               (let ((prev (prev-formula-byte s (fx- i 1)))) (not (or (fx= prev 33) (fx= prev 58)))))
+        (let* ((j (skip-ws s (fx+ colon 1) n)) (end (scan-sheet-token s j n)) (bang (skip-ws s end n)))
+          (if (and (fx> end j) (fx= (peek s bang n) 33)) (fx+ bang 1) -1))
+        -1)))
+
+  ;; Parse a whole-column endpoint, returning its end, column start and optional sheet token end.
+  (def- whole-col-endpoint ((s str) (i i64) (tok i64) (n i64)) -> (values i64 i64 i64)
+    (let* ((bang (skip-ws s tok n)) (prefix (if (fx= (peek s bang n) 33) (fx+ bang 1) i))
+           (c0 (skip-ws s prefix n)) (cs (if (fx= (peek s c0 n) 36) (fx+ c0 1) c0))
+           (ce (scan-f-end s cs n nil)) (col (t/xlsx-name-to-col-slice s cs ce)))
+      (if (and (fx>= col 1) (not (formula-ident-byte? (peek s ce n)))) (values ce c0 (if (fx> prefix i) tok i))
+        (values -1 0 i))))
+
+  ;; Compare sheet names without requiring the same optional quotes or whitespace around '!'.
+  (def- same-sheet-token? ((s str) (i i64) (a i64) (j i64) (b i64)) -> bool
+    (let ((qa (if (fx= (byte s i) 39) 1 0)) (qb (if (fx= (byte s j) 39) 1 0)))
+      (t/xlsx-ci-equal? (sub s (fx+ i qa) (fx- a qa)) (sub s (fx+ j qb) (fx- b qb)))))
+
+  ;; Recognize both ends together, excluding 3D sheets, cell/name pairs and mismatched sheet qualifiers.
+  (def- whole-col-range ((s str) (i i64) (tok i64) (n i64)) -> (values i64 i64 i64 i64)
+    (bind (a ac ap) (whole-col-endpoint s i tok n)
+      (let ((colon (if (fx< a 0) n (skip-ws s a n))))
+        (if (or (not (fx= (peek s colon n) 58))
+                (let ((prev (prev-formula-byte s (fx- i 1)))) (or (fx= prev 58) (and (fx= prev 33) (fx= ap i)))))
+          (values -1 0 0 0)
+          (let ((j (skip-ws s (fx+ colon 1) n)))
+            (bind (b bc bp) (whole-col-endpoint s j (scan-sheet-token s j n) n)
+              (let ((next (if (fx< b 0) 33 (peek s (skip-ws s b n) n))))
+                (if (and (fx>= b 0) (not (or (fx= next 33) (fx= next 58) (fx= next 91) (fx= (peek s b n) 40)))
+                         (or (fx= bp j) (and (fx> ap i) (same-sheet-token? s i ap j bp))))
+                  (values b ac a bc) (values -1 0 0 0)))))))))
+
+  ;; Push a translated cell or whole-column endpoint (row = 0), or #REF! outside Excel bounds.
   (def- push-shifted-ref ((out !strbuf) (abs-c bool) (col i64) (abs-r bool) (row i64) (dr i64) (dc i64)) -> !strbuf
     (let ((nc (if abs-c col (fx+ col dc))) (nr (if abs-r row (fx+ row dr))))
-      (if (or (fx< nc 1) (fx> nc 16384) (fx< nr 1) (fx> nr 1048576))
+      (if (or (fx< nc 1) (fx> nc 16384) (and (fx> row 0) (or (fx< nr 1) (fx> nr 1048576))))
         (strbuf-push-str! out "#REF!")
         (let* (((o1 !strbuf) (if abs-c (strbuf-push-byte! out 36) out))
                ((o2 !strbuf) (if (fx<= nc 26) (strbuf-push-byte! o1 (fx+ 64 nc)) (strbuf-push-str! o1 (t/xlsx-col-to-name nc))))
                ((o3 !strbuf) (if abs-r (strbuf-push-byte! o2 36) o2)))
-          (strbuf-push-i64! o3 nr)))))
+          (if (fx= row 0) o3 (strbuf-push-i64! o3 nr))))))
 
-  ;; Translate relative A1 references inside formula s[i .. n) by (dr, dc) using bulk slice copies from seg.
+  ;; Decode ordinary A1 row digits once, retaining bounds and leading-zero checks; route complex tokens separately.
   (def- translate-shared-loop ((s str) (i i64) (seg i64) (n i64) (dr i64) (dc i64) (prev-id bool) (out !strbuf)) -> str
     (if (fx>= i n)
       (if (fx= seg 0) s (strbuf-to-str (strbuf-push-slice! out s seg n)))
       (let ((b (byte s i)))
         (cond
-          ((or (fx= b 34) (fx= b 39))
+          ((and (not prev-id) (_cu/ascii-alpha? b))
+           (let ((word-end (scan-f-end s i n nil)))
+             (if (fx= (peek s word-end n) 40) (translate-shared-loop s word-end seg n dr dc t out)
+               (bind (end row) (scan-shared-row s word-end n 0)
+                 (let ((col (t/xlsx-name-to-col-slice s i word-end)))
+                   (if (or (fx< col 1) (fx< row 1) (fx> row 1048576) (fx= (peek s word-end n) 48))
+                     (translate-shared-token s i seg n dr dc prev-id out)
+               (let* ((after (peek s end n)) (next (peek s (skip-ws s end n) n)))
+                 (if (or (formula-ident-byte? after) (fx= next 33) (fx= next 40))
+                   (translate-shared-token s i seg n dr dc prev-id out)
+                   (let ((sheet-end (if (fx= next 58) (sheet-span-end s i end n) -1)))
+                     (if (fx>= sheet-end 0) (translate-shared-loop s sheet-end seg n dr dc nil out)
+                       (let (((o1 !strbuf) (if (fx> i seg) (strbuf-push-slice! out s seg i) out)))
+                         (translate-shared-loop s end end n dr dc nil (push-shifted-ref o1 nil col nil row dr dc)))))))))))))
+          ((and (not prev-id) (fx= b 36)) (translate-shared-token s i seg n dr dc prev-id out))
+          ((and (not prev-id) (formula-ident-byte? b))
+           (let* ((tok (scan-f-end s i n t)) (next (peek s (skip-ws s tok n) n)))
+             (if (or (fx= next 58) (fx= next 33)) (translate-shared-token s i seg n dr dc prev-id out)
+               (translate-shared-loop s tok seg n dr dc t out))))
+          ((or (fx= b 34) (fx= b 39) (fx= b 35) (fx= b 91)) (translate-shared-token s i seg n dr dc prev-id out))
+          (t (translate-shared-loop s (fx+ i 1) seg n dr dc (formula-ident-byte? b) out))))))
+
+  ;; Route anchored, quoted, qualified, named and whole-column tokens without prescanning unrelated bytes.
+  (def- translate-shared-token ((s str) (i i64) (seg i64) (n i64) (dr i64) (dc i64) (prev-id bool) (out !strbuf)) -> str
+    (if (fx>= i n)
+      (if (fx= seg 0) s (strbuf-to-str (strbuf-push-slice! out s seg n)))
+      (let ((b (byte s i)))
+        (cond
+          ((fx= b 91) (translate-shared-loop s (scan-formula-table s (fx+ i 1) n 1) seg n dr dc nil out))
+          ((or (fx= b 34) (and prev-id (fx= b 39)))
            (translate-shared-loop s (scan-formula-quoted s (fx+ i 1) n b) seg n dr dc nil out))
-          ((fx= b 35)
-           (translate-shared-loop s (scan-f-end s (fx+ i 1) n t) seg n dr dc nil out))
-          ((and (not prev-id) (or (fx= b 36) (_cu/ascii-alpha? b)))
-           (let* ((abs-c (fx= b 36)) (c0 (if abs-c (fx+ i 1) i)) (c1 (scan-f-end s c0 n nil))
-                  (abs-r (and (fx< c1 n) (fx= (byte s c1) 36))) (r0 (if abs-r (fx+ c1 1) c1))
-                  (r1 (scan-f-digits s r0 n)) (after (peek s r1 n))
-                  (blocked (or (fx= after 40) (fx= after 33) (formula-ident-byte? after))))
-             (if (and (not blocked) (fx> c1 c0) (fx> r1 r0) (not (fx= (byte s r0) 48)))
-               (let ((col (t/xlsx-name-to-col-slice s c0 c1)))
-                 (bind (row rok) (t/xlsx-parse-i64-slice s r0 r1)
-                   (if (and (fx>= col 1) rok (fx>= row 1) (fx<= row 1048576))
-                     (let (((o1 !strbuf) (if (fx> i seg) (strbuf-push-slice! out s seg i) out)))
-                       (translate-shared-loop s r1 r1 n dr dc nil (push-shifted-ref o1 abs-c col abs-r row dr dc)))
-                     (translate-shared-loop s (scan-f-end s r1 n t) seg n dr dc t out))))
-               (translate-shared-loop s (scan-f-end s r1 n t) seg n dr dc t out))))
+          ((fx= b 35) (translate-shared-loop s (scan-f-end s (fx+ i 1) n t) seg n dr dc nil out))
+          ((and (not prev-id) (or (fx= b 39) (formula-ident-byte? b)))
+           (let* ((quoted (fx= b 39)) (abs-c (fx= b 36)) (c0 (if abs-c (fx+ i 1) i))
+                  (c1 (if quoted (scan-formula-quoted s (fx+ i 1) n 39) (scan-f-end s c0 n nil)))
+                  (abs-r (and (not quoted) (fx= (peek s c1 n) 36))) (r0 (if abs-r (fx+ c1 1) c1)))
+             (bind (r1 row) (if quoted (values c1 0) (scan-shared-row s r0 n 0))
+               (let* ((after (peek s r1 n))
+                      (tok (if (and (not quoted) (formula-ident-byte? after)) (scan-f-end s r1 n t) r1))
+                      (next (peek s (skip-ws s tok n) n))
+                      (sheet-end (if (and (fx= next 58) (not abs-r)) (sheet-span-end s i tok n) -1)))
+             (bind (end ac ae bc)
+                 (if (and (fx< sheet-end 0) (not (fx= dc 0)) (or (fx= next 58) (fx= next 33)))
+                   (whole-col-range s i tok n) (values -1 0 0 0))
+               (cond
+                 ((fx>= sheet-end 0) (translate-shared-loop s sheet-end seg n dr dc nil out))
+                 ((fx>= end 0)
+                  (let* ((aa (fx= (byte s ac) 36)) (ba (fx= (byte s bc) 36))
+                         ((o1 !strbuf) (strbuf-push-slice! out s seg ac))
+                         ((o2 !strbuf) (push-shifted-ref o1 aa (t/xlsx-name-to-col-slice s (if aa (fx+ ac 1) ac) ae) nil 0 dr dc))
+                         ((o3 !strbuf) (strbuf-push-slice! o2 s ae bc)))
+                    (translate-shared-loop s end end n dr dc nil
+                      (push-shifted-ref o3 ba (t/xlsx-name-to-col-slice s (if ba (fx+ bc 1) bc) end) nil 0 dr dc))))
+                 (t
+                  ;; A direct '(' always marks a call, even after '!'; spaced LOG10 may be an intersection.
+                  (let ((fun (or (fx= after 40)
+                                 (and (fx= next 40) (fx= (fx- r1 i) 5)
+                                      (t/xlsx-ci-equal? (sub s i r1) "LOG10")
+                                      (let ((prev (prev-formula-byte s (fx- i 1)))) (not (or (fx= prev 58) (fx= prev 33))))))))
+                    (if (and (not quoted) (not fun) (not (fx= next 33)) (fx= tok r1)
+                             (fx> c1 c0) (fx> r1 r0) (not (fx= (byte s r0) 48)))
+                      (let ((col (t/xlsx-name-to-col-slice s c0 c1)))
+                        (if (and (fx>= col 1) (fx<= row 1048576))
+                          (let (((o1 !strbuf) (if (fx> i seg) (strbuf-push-slice! out s seg i) out)))
+                            (translate-shared-loop s r1 r1 n dr dc nil (push-shifted-ref o1 abs-c col abs-r row dr dc)))
+                          (translate-shared-loop s tok seg n dr dc t out)))
+                      (translate-shared-loop s tok seg n dr dc (not quoted) out))))))))))
           (t (translate-shared-loop s (fx+ i 1) seg n dr dc (formula-ident-byte? b) out))))))
 
   ;; Translate a shared master formula by relative (dr, dc) offset, preserving strings, sheets, and $ anchors.
@@ -879,6 +993,17 @@
   ;; Accumulate children of one <c> element (<v>, <f>, <is>) until </c>.
   (struct CellBody (has-v bool) (v-str str) (has-is bool) (is-txt str) (formula (? str)) (f-shared bool) (f-si i64) (next i64))
 
+  ;; Decode the canonical shared-formula attributes without tracking; unusual or invalid tags retain the general path.
+  (def- read-formula-tag ((s str) (i i64) (n i64)) -> (values i64 str bool i64 i64)
+    (let* ((start (if (string-eq-at s i " t=\"shared\" si=\"") (fx+ i 16) n)) (end (scan-f-digits s start n)))
+      (bind (si ok) (t/xlsx-parse-i64-slice s start end)
+        (let* ((p (if (and ok (fx>= si 0) (fx= (peek s end n) 34)) (fx+ end 1) n)) (b (peek s p n)))
+          (cond
+            ((fx= b 62) (values (fx+ p 1) "" nil 1 si))
+            ((and (fx= b 47) (fx= (peek s (fx+ p 1) n) 62)) (values (fx+ p 2) "" t 1 si))
+            (t (bind (nxt err sc ish fsi _r _u _ref) (read-tag-attrs s i n 2 0 -1 0 0 nil nil)
+                 (values nxt err sc ish fsi))))))))
+
   ;; Scan children of <c> element until </c>; returns (values err cb) where err="" on success.
   (def- read-cell-body ((s str) (i i64) (n i64) (ts i64) (te i64) (cap i64)
                         (has-v bool) (v-str str) (has-is bool) (is-txt str)
@@ -888,7 +1013,7 @@
         ((fx< k 0) (values err nil))
         ((fx= k 0) (values "" (make-cellbody has-v v-str has-is is-txt form f-sh f-si cs)))
         ((or (fx= k 102) (local-eq? s cs ce "f"))
-         (bind (fnxt ferr fsc ish0 fsi _r _u _ref) (read-tag-attrs s ce n 2 0 -1 0 0 nil nil)
+         (bind (fnxt ferr fsc ish0 fsi) (read-formula-tag s ce n)
            (if (fx< fnxt 0) (values ferr nil)
              (bind (lnxt lerr ftxt) (if fsc (values fnxt "" "") (read-leaf-text s fnxt n cs ce cap))
                (if (fx< lnxt 0) (values lerr nil)
@@ -942,7 +1067,8 @@
                         (if (fx> ccol (sheetacc-max-c acc)) ccol (sheetacc-max-c acc))
                         (fx- (sheetacc-rem acc) 1) (sheetacc-prev-row acc) sh2 frem2))))))
 
-  ;; Parse one <row> element's <c> children and fold non-empty/formula cells into acc; next < 0 on error.
+  ;; Parse <c> children and fold non-empty/formula cells; both row and reference parsers already reject rows < 1.
+  ;; Enforce the caller's upper row limit and every column limit here; next < 0 on error.
   (def- read-row-cells ((s str) (i i64) (n i64) (ts i64) (te i64) (cur-row i64) (prev-col i64)
                         (sst (vec str)) (styles (vec t/XlsxStyle)) (date1904 bool) (lim t/XlsxLimits) (acc SheetAcc))
       -> (values i64 str SheetAcc)
@@ -956,7 +1082,7 @@
         (t (bind (cnxt cerr crow ccol ct-sc csty) (read-cell-tag s ce n cur-row (fx+ prev-col 1))
              (cond
                ((fx< cnxt 0) (values -1 cerr acc))
-               ((or (fx< crow 1) (fx> crow (t/xlsxlimits-max-rows lim))) (values -1 "xlsx: cell row exceeds max-rows" acc))
+               ((and (not (fx= crow cur-row)) (fx> crow (t/xlsxlimits-max-rows lim))) (values -1 "xlsx: cell row exceeds max-rows" acc))
                ((or (fx< ccol 1) (fx> ccol (t/xlsxlimits-max-cols lim))) (values -1 "xlsx: cell column exceeds max-cols" acc))
                ((fx= (fxand ct-sc 1) 1) (read-row-cells s cnxt n ts te cur-row ccol sst styles date1904 lim acc))
                (t (let ((max-b (t/xlsxlimits-max-xml-bytes lim)) (ctype (fxshr ct-sc 1)))
@@ -976,6 +1102,17 @@
                         (if (not (fx= (len perr) 0)) (values -1 perr acc)
                           (read-row-cells s nxt n ts te cur-row ccol sst styles date1904 lim nacc))))))))))))
 
+  ;; Read canonical ' r="N">' rows without attribute tracking; every other spelling keeps the general diagnostics.
+  (def- read-row-tag ((s str) (i i64) (n i64)) -> (values i64 str bool i64)
+    (bind (end row) (if (fx= (peek-u32 s i n) (u32-lit " r=\"")) (scan-shared-row s (fx+ i 4) n 0) (values n 0))
+      (let* ((p (if (and (fx>= row 1) (fx<= row 1048576) (fx<= (fx- end (fx+ i 4)) 17) (fx= (peek s end n) 34)) (fx+ end 1) n))
+             (b (peek s p n)))
+        (cond
+          ((fx= b 62) (values (fx+ p 1) "" nil row))
+          ((and (fx= b 47) (fx= (peek s (fx+ p 1) n) 62)) (values (fx+ p 2) "" t row))
+          (t (bind (nxt err sc num _q _r _u _ref) (read-tag-attrs s i n 1 0 0 0 0 nil nil)
+               (values nxt err sc num)))))))
+
   ;; Stream all <row> elements inside <sheetData> until </sheetData>; next < 0 on error.
   (def- read-sheet-data ((s str) (i i64) (n i64) (ts i64) (te i64)
                          (sst (vec str)) (styles (vec t/XlsxStyle)) (date1904 bool) (lim t/XlsxLimits) (acc SheetAcc))
@@ -987,12 +1124,12 @@
         ((not (local-eq? s cs ce "row"))
          (bind (nxt uerr) (skip-unknown-child s cs ce n 3)
            (if (fx< nxt 0) (values -1 uerr acc) (read-sheet-data s nxt n ts te sst styles date1904 lim acc))))
-        (t (bind (ra-nxt rerr ra-sc ra-num _q _r _u _ref) (read-tag-attrs s ce n 1 0 0 0 0 nil nil)
+        (t (bind (ra-nxt rerr ra-sc ra-num) (read-row-tag s ce n)
              (if (fx< ra-nxt 0) (values -1 rerr acc)
                (let* ((rnum (if (fx> ra-num 0) ra-num (fx+ (sheetacc-prev-row acc) 1)))
                       (acc1 (sheetacc-with-prev-row acc rnum)))
                  (cond
-                   ((or (fx< rnum 1) (fx> rnum (t/xlsxlimits-max-rows lim))) (values -1 "xlsx: row index exceeds max-rows" acc))
+                   ((fx> rnum (t/xlsxlimits-max-rows lim)) (values -1 "xlsx: row index exceeds max-rows" acc))
                    (ra-sc (read-sheet-data s ra-nxt n ts te sst styles date1904 lim acc1))
                    (t (bind (cnxt cerr acc2) (read-row-cells s ra-nxt n cs ce rnum 0 sst styles date1904 lim acc1)
                         (if (fx< cnxt 0) (values -1 cerr acc)

@@ -155,7 +155,7 @@
   ;; Validate an Excel worksheet name (1..31 UTF-8 chars, valid UTF-8, no forbidden chars or edge apostrophe).
   (def- valid-sheet-name? ((name str)) -> bool
     (let ((n (len name)))
-      (if (or (fx= n 0) (fx= (byte name 0) 39) (fx= (byte name (fx- n 1)) 39))
+      (if (or (fx= n 0) (fx> n 124) (fx= (byte name 0) 39) (fx= (byte name (fx- n 1)) 39))
         nil
         (let ((cps (sheet-name-check-loop name 0 n 0)))
           (and (fx>= cps 1) (fx<= cps 31))))))
@@ -171,7 +171,7 @@
     -> (values (vec t/XlsxSheet) (? str))
     (if (null xs)
       (values (apply vec (reverse acc)) (if (null acc) "xlsx: workbook must contain at least one sheet" nil))
-      (let* ((sh (car xs)) (nm (t/xlsxsheet-name sh)) (lo (t/xlsx-ascii-lower nm)))
+      (let* ((sh (car xs)) (nm (t/xlsxsheet-name sh)) (lo (if (fx<= (len nm) 124) (t/xlsx-ascii-lower nm) "")))
         (cond
           ((not (valid-sheet-name? nm)) (values (vec) (bad-sheet-name-msg nm)))
           ((has seen lo) (values (vec) (cat "xlsx: duplicate worksheet name: " nm)))
@@ -661,13 +661,14 @@
           (emit-merges-loop merges
             (strbuf-push-str! (strbuf-new 1024) (cat "</sheetData><mergeCells count=\"" (str (len merges)) "\">")) chunks)))))
 
-  ;; Error text of the first invalid sheet name, or nil (guards against workbooks constructed via raw make-xlsxworkbook).
-  (def- check-wb-sheet-names ((sheets (vec t/XlsxSheet)) (i i64) (n i64)) -> (? str)
+  ;; Raw workbook constructors must not bypass name validity or case-insensitive uniqueness on write.
+  (def- check-wb-sheet-names ((sheets (vec t/XlsxSheet)) (i i64) (n i64) (seen (map str bool))) -> (? str)
     (if (fx>= i n) nil
       (let ((nm (t/xlsxsheet-name (at sheets i))))
-        (if (valid-sheet-name? nm)
-          (check-wb-sheet-names sheets (fx+ i 1) n)
-          (bad-sheet-name-msg nm)))))
+        (if (not (valid-sheet-name? nm)) (bad-sheet-name-msg nm)
+          (let ((lo (t/xlsx-ascii-lower nm)))
+            (if (has seen lo) (cat "xlsx: duplicate worksheet name: " nm)
+              (check-wb-sheet-names sheets (fx+ i 1) n (put seen lo t))))))))
 
   ;; Validate and emit ArchiveEntry records for every worksheet in tab order, returning them and an error text or nil.
   (def- build-sheet-entries ((sheets (vec t/XlsxSheet)) (i i64) (n i64) (col-cache (vec str))
@@ -688,7 +689,7 @@
   (def- write-package ((wb t/XlsxWorkbook) (opts XlsxWriteOpts)) -> (values str (? str))
     (let* ((sheets (t/xlsxworkbook-sheets wb))
            (nsheets (len sheets))
-           (name-err (if (fx= nsheets 0) "xlsx: workbook has no sheets to write" (check-wb-sheet-names sheets 0 nsheets)))
+           (name-err (if (fx= nsheets 0) "xlsx: workbook has no sheets to write" (check-wb-sheet-names sheets 0 nsheets (map))))
            (lvl0 (xlsxwriteopts-compression-level opts))
            (lvl (cond ((fx< lvl0 0) 0) ((fx> lvl0 9) 9) (t lvl0)))
            ((sst0 (map str i64)) (map))
