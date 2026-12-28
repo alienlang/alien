@@ -205,6 +205,7 @@
         (core (cat dir "/am_core_leaf_s.o")) (aot (cat dir "/am_core_aot_leaf_s.o"))
         (reload (cat dir "/am_core_reload_leaf_s.o")) (layout (cat dir "/am_layout_leaf_s.o"))
         (delta (cat dir "/am_reload_leaf_s.o")) (rec (cat dir "/am_reconcile_leaf_s.o"))
+        (host (cat dir "/am_reload_s.o")) (auth (cat dir "/am_reload_auth_s.o"))
         (vm (cat dir "/am_vm_leaf_s.o")) (codec (cat dir "/am_codec_leaf_s.o"))
         (runtime (cat dir "/am_runtime_leaf_s.o")) (stream (cat dir "/am_ambp_stream.o"))
         (rt (cat dir "/am_rt_leaf_s.o"))
@@ -221,6 +222,12 @@
     (time-cmd-us (list "build/alien" "--alien-s" "--hidden" "--target" "x86-64-linux" "-Os" "--verify-ir"
                        "--file" "ext/touch/core/am_reload_leaf_s.als" "--out-obj" delta)
                  (cat label " am_reload_leaf_s"))
+    (time-cmd-us (layout-build/args "." (list "build/alien" "--alien-s" "--hidden" "--target" "x86-64-linux" "-O2" "--verify-ir"
+                       "--file" "ext/touch/core/am_reload_s.als" "--out-obj" host))
+                 (cat label " am_reload_s"))
+    (time-cmd-us (layout-build/args "." (list "build/alien" "--alien-s" "--hidden" "--target" "x86-64-linux" "-O2" "--verify-ir"
+                       "--file" "ext/touch/core/am_reload_auth_s.als" "--out-obj" auth))
+                 (cat label " am_reload_auth_s"))
     (time-cmd-us (append base (list "--file" "ext/touch/core/am_reconcile_leaf_s.als" "--out-obj" rec))
                  (cat label " am_reconcile_leaf_s"))
     (time-cmd-us (append base (list "--file" "ext/touch/core/am_vm_leaf_s.als" "--out-obj" vm))
@@ -241,11 +248,11 @@
                        "--file" "ext/touch/core/am_ambp_stream.als" "--out-obj" stream)
                  (cat label " am_ambp_stream"))
     ;; The app-only driver drops the last object to supply its own main.
-    (list core aot reload layout rec delta vm codec rt runtime stream oracle)))
+    (list core aot reload layout rec delta host auth vm codec rt runtime stream oracle)))
 
 ;; Core C11 sources for oracle compilation.
 (def- core-srcs () -> (list str)
-  (list "ext/touch/core/am_reload.c" "ext/touch/core/am_runtime.c"))
+  (list "ext/touch/core/am_runtime.c"))
 
 ;; Format (p50 p95 iqr) JSON object for one engine.
 (def- fmt-stat-json ((st (list i64))) -> str

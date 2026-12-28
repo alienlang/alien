@@ -55,11 +55,21 @@
                (sh/exec-cmd (list "./build/alien" "--alien-s" "--hidden" "--target" tgt "-Os" "--verify-ir"
                                   "--file" "ext/touch/core/am_reload_leaf_s.als" "--out-obj" delta-o) "")
                rf2))
+         (reload-o (cat out ".reload.o"))
+         (hf (if (= (at df 0) 0)
+               (sh/exec-cmd (layout-build/args "." (list "./build/alien" "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir"
+                                  "--file" "ext/touch/core/am_reload_s.als" "--out-obj" reload-o)) "")
+               df))
+         (auth-o (cat out ".reload_auth.o"))
+         (uf (if (= (at hf 0) 0)
+               (sh/exec-cmd (layout-build/args "." (list "./build/alien" "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir"
+                                  "--file" "ext/touch/core/am_reload_auth_s.als" "--out-obj" auth-o)) "")
+               hf))
          (vm-o (cat out ".vm_leaf.o"))
-         (vf (if (= (at df 0) 0)
+         (vf (if (= (at uf 0) 0)
                (sh/exec-cmd (list "./build/alien" "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir"
                                   "--file" "ext/touch/core/am_vm_leaf_s.als" "--out-obj" vm-o) "")
-               df))
+               uf))
          (codec-o (cat out "_codec_leaf_s.o"))
          (rt-o (cat out "_rt_abi.o"))
          (cf (if (= (at vf 0) 0)
@@ -79,7 +89,8 @@
       rf
       (sh/exec-cmd (append (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2"
                                  "-DAM_TEST_WITH_POSIX" "-Iext/touch/core")
-                           (list obj "tests/touch/touch_test_abi.c" core-o aot-o rl-o lay-o rec-o delta-o codec-o rt-o runtime-o vm-o)
+                           (list obj "tests/touch/touch_test_abi.c" core-o aot-o rl-o lay-o rec-o delta-o reload-o
+                                 auth-o codec-o rt-o runtime-o vm-o)
                            (core-sources) (list "-o" out)) ""))))
 
 ;; The web dev client's keyed AMDV v2 path end to end against the reference peer's push hub. The driver relays

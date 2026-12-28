@@ -1,5 +1,6 @@
 ;;; Native, whole-tree and cross-target layout checks with immutable separately compiled cases.
 (module layout_cases.legs
+  (import touch.layout_build :as layout-build)
   (import sh :as sh)
   (import valgrind_support :as vgs)
   (import str :as s)
@@ -57,7 +58,7 @@
 
   ;; The rest of the C core, whose sources the tree cases link unchanged.
   (def- core-srcs () -> (list str)
-    (list "tests/touch/touch_test_abi.c" "ext/touch/core/am_reload.c"
+    (list "tests/touch/touch_test_abi.c"
           "ext/touch/core/am_runtime.c"))
 
   ;; Build the other leaves of the C core.
@@ -66,6 +67,16 @@
       (let ((obj (cat dir "/" (sh/basename (car srcs)) ".o")))
         (compile-leaf (car srcs) target "-Os" obj (cat obj ".h"))
         (cons obj (core-leaves (cdr srcs) target dir)))))
+
+  ;; Build the dev-only reload objects that call the C runtime, which touch_test_abi.c names.
+  (def- reload-hosts ((stems (list str)) (target str) (dir str)) -> (list str) (!io !exec !fs-ro)
+    (if (null stems) nil
+      (let ((obj (cat dir "/" (car stems) ".o")))
+        (oa/need-absent (list obj))
+        (need-run (layout-build/args "." (list "build/alien" "--alien-s" "--hidden" "--target" target "-O2" "--verify-ir"
+                        "--file" (cat "ext/touch/core/" (car stems) ".als") "--out-obj" obj)) 0)
+        (need-written (list obj))
+        (cons obj (reload-hosts (cdr stems) target dir)))))
 
   ;; Link the tree cases with the C core and one layout leaf object and demand the exit status.
   (def- tree-run ((cc-args (list str)) (objs (list str)) (bin str) (want i64)) -> bool (!io !exec !fs-ro)
@@ -103,11 +114,11 @@
            (os (cat od "/os.o")) (o2 (cat od "/o2.o")) (core (cat od "/core.o"))
            (args (list cc "-std=c11" "-O2" "-Iext/touch/core" "-pthread"))
            (san (append args (list "-g" "-fsanitize=address,undefined" "-fno-sanitize-recover=all")))
-           (leaves (core-leaves
+           (leaves (append (reload-hosts (list "am_reload_s" "am_reload_auth_s") target od) (core-leaves
                      (list "ext/touch/core/am_ambp_stream.als" "ext/touch/core/am_anim_abi.als" "ext/touch/core/am_codec_leaf_s.als"
                            "ext/touch/core/am_reconcile_leaf_s.als" "ext/touch/core/am_reload_leaf_s.als"
                            "ext/touch/core/am_vm_leaf_s.als" "ext/touch/core/am_rt_leaf_s.als" "ext/touch/core/am_runtime_leaf_s.als" "lib/touch/am_core_leaf_s.aln"
-                           "lib/touch/am_core_aot_leaf_s.aln" "lib/touch/am_core_reload_leaf_s.aln") target od)))
+                           "lib/touch/am_core_aot_leaf_s.aln" "lib/touch/am_core_reload_leaf_s.aln") target od))))
       (compile-leaf (source) target "-Os" os (cat od "/os.h"))
       (compile-leaf (source) target "-O2" o2 (cat od "/o2.h"))
       (tree-run san (append (core-srcs) (cons drv (cons os leaves))) (cat od "/san") 0)

@@ -17,10 +17,10 @@ This Android `View` SDK host drives both `counter.aln` (`AlienCounterActivity`) 
   (when `ALIEN_TOUCH_AOT_ONLY` is `OFF`) `ext/touch/core/am_vm_leaf_s.als` via `ALIEN_COMPILER` by default. Every core link
   needs the layout, reconciliation, value runtime, runtime and AMBS stream objects (`--alien-s --hidden --verify-ir` for
   the target ABI, with `-Os` for the value runtime and the stream and `-O2` for the other three). The codec is compiled at
-  `-Os`, which is faster for it, through `ext/touch/core/compile_layout.aln`, which joins it to `am_layouts.als` and needs
-  `ALIEN_RUNNER`.
-  Dev builds with `am_reload.c` also compile `lib/touch/am_core_reload_leaf_s.aln` and
-  `ext/touch/core/am_reload_leaf_s.als`. For Android Studio / Gradle
+  `-Os`, which is faster for it. It and the reload are compiled through `ext/touch/core/compile_layout.aln`, which joins
+  them to `am_layouts.als` and needs `ALIEN_RUNNER`.
+  Dev builds also compile `lib/touch/am_core_reload_leaf_s.aln`, `ext/touch/core/am_reload_leaf_s.als` and
+  `ext/touch/core/am_reload_s.als` (with `--allow-extern-c`, because it calls the C runtime). For Android Studio / Gradle
   builds without a host compiler, precompile objects for the target ABI and pass
   `-DALIEN_TOUCH_JNI_LEAF_OBJ=/path/to/am_jni_leaf_s.o`, `-DALIEN_TOUCH_SDK_LEAF_OBJ=/path/to/am_sdk_leaf_s.o`,
   `-DALIEN_TOUCH_CORE_LEAF_OBJ=/path/to/am_core_leaf_s.o`,
@@ -33,8 +33,9 @@ This Android `View` SDK host drives both `counter.aln` (`AlienCounterActivity`) 
   `-DALIEN_TOUCH_RUNTIME_LEAF_OBJ=/path/to/am_runtime_leaf_s.o`, and
   `-DALIEN_TOUCH_AMBS_STREAM_OBJ=/path/to/am_ambp_stream.o` (plus
   `-DALIEN_TOUCH_VM_LEAF_OBJ=/path/to/am_vm_leaf_s.o` when `ALIEN_TOUCH_AOT_ONLY` is `OFF`, and
-  `-DALIEN_TOUCH_CORE_RELOAD_LEAF_OBJ=/path/to/am_core_reload_leaf_s.o` and
-  `-DALIEN_TOUCH_RELOAD_LEAF_OBJ=/path/to/am_reload_leaf_s.o` for non-release dev builds).
+  `-DALIEN_TOUCH_CORE_RELOAD_LEAF_OBJ=/path/to/am_core_reload_leaf_s.o`,
+  `-DALIEN_TOUCH_RELOAD_LEAF_OBJ=/path/to/am_reload_leaf_s.o` and
+  `-DALIEN_TOUCH_RELOAD_OBJ=/path/to/am_reload_s.o` for non-release dev builds).
 - JNI: compile `am_touch_jni_bridge.aln` with `--lib --strict-types --strict-c-abi`; it calls both Typed Alien-S leaves.
   For prebuilt-only builds also compile the Android host leaf with `--allow-static-mut` for the JNI class cache and
   pass `-DALIEN_TOUCH_HOST_LEAF_OBJ=/path/to/am_android_leaf_s.o` and

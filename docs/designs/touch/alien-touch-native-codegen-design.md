@@ -90,7 +90,7 @@ Alongside AlienTouch's four compiled `MIR-Mob` backends (`AMBC v1`, C11 AOT, ARM
 - **Three exact metering schedules (`NCG-37`):** (1) `am_amst_encode` / `am_state_conforms` charge `w.nodes`; (2) `am_amst_decode_direct` charges only value allocations (`mk_str`/`cons`/`vec`/`mk_struct`); (3) `am_amst_decode_amstval` charges only `AmstVal` wrapper allocations.
 - **Atomic `migrateFromSnapshot(bytes)` (`NCG-18`):** Checks `codeEpoch` /`nextViewEpoch < AM_ROLLOVER_LIMIT` and `revision < UInt64.max`, runs inside one `(500_000, 1_000_000)` budget: validate header/SHA-256 -> direct decode or `amstval` + `migrate` (else `AM_ERR_SCHEMA_MISMATCH = -10` ) -> `view` + `lay_fill` + `rec_check_dups`. Any trap rolls back completely; commit advances `viewEpoch`, `codeEpoch` and `revision`, and it
   closes every open pending async effect. The commit keeps `nextEffectId` running, though, exactly as the
-  C11 reload in `ext/touch/core/am_reload.c` keeps `staged_next_effect_id`. State survives a migration and
+  Reload in `ext/touch/core/am_reload_s.als` keeps `staged_next_effect_id`. State survives a migration and
   can name an earlier timer or request, so reusing an id could let the app match an answer to the wrong
   call. Answers from before the migration stay dropped, because the pending set is empty and `codeEpoch`
   moved on. The in-place `resetStore` follows the same rule, just as `AM_RELOAD_FLAG_FORCE_RESET` does on

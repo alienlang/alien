@@ -60,6 +60,8 @@
         (vec "ext/touch/core/am_runtime_leaf_s.als" "am_runtime_leaf_s" (list "--hidden" "-O2"))
         (vec "lib/touch/am_core_reload_leaf_s.aln" "am_core_reload_leaf_s" (list "--hidden" "-O2"))
         (vec "ext/touch/core/am_reload_leaf_s.als" "am_reload_leaf_s" (list "--hidden" "-Os"))
+        (vec "ext/touch/core/am_reload_s.als" "am_reload_s" (list "--hidden" "-O2"))
+        (vec "ext/touch/core/am_reload_auth_s.als" "am_reload_auth_s" (list "--hidden" "-O2"))
         (vec "ext/touch/core/am_vm_leaf_s.als" "am_vm_leaf_s" (list "--hidden" "-O2"))
         (vec "ext/touch/android/am_android_leaf_s.aln" "am_android_leaf_s" (list "--hidden" "--allow-static-mut" "-O2"))))
 
@@ -70,8 +72,7 @@
       (cons (leaf! root (cat root "/" (at x 0)) (at x 2) (cat wd "/" (at x 1) "_host.o"))
             (build-core root wd (cdr xs))))))
 
-;; Mirror the Android SDK CMake project: release links drop the dev-only reload leaves, AOT-only also am_reload.c and
-;; the VM leaf.
+;; Mirror the Android SDK CMake project: release links drop the dev-only reload objects, AOT-only also the VM leaf.
 (def- drop-suffix ((ps (list str)) (suffix str)) -> (list str)
   (cond ((null ps) nil)
         ((s/ends-with (car ps) suffix) (drop-suffix (cdr ps) suffix))
@@ -92,13 +93,13 @@
 (def- check-one-so ((cc str) (re str) (root str) (wd str) (obj str) (leaves (list str)) (label str) (kind i64)
                     (extra (list str))) -> i64 (!io !exec)
   (let* ((so (cat wd "/libam_jni_" label ".so"))
-         (rel (if (= kind 0) leaves (drop-suffix leaves "_reload_leaf_s_host.o")))
-         (srcs (core-srcs root (list "am_reload" "am_runtime"))))
+         (rel (if (= kind 0) leaves
+                (drop-suffix (drop-suffix (drop-suffix leaves "_reload_leaf_s_host.o") "/am_reload_s_host.o") "/am_reload_auth_s_host.o")))
+         (srcs (core-srcs root (list "am_runtime"))))
     (run (append (list cc "-std=c11" "-O2" "-shared" "-fPIC" "-Wall" "-Wextra" "-Werror" "-pthread" "-Wl,-z,nodelete"
                        "-DALIEN_TOUCH_ANDROID_SHIM" (cat "-I" root "/ext/touch/android") (cat "-I" root "/ext/touch/core")
                        "-o" so obj (cat root "/ext/touch/android/am_jni_bridge.c"))
-                 (append extra (append (if (= kind 2) (drop-suffix srcs "/am_reload.c") srcs)
-                                       (if (= kind 2) (drop-suffix rel "/am_vm_leaf_s_host.o") rel)))) 0)
+                 (append extra (append srcs (if (= kind 2) (drop-suffix rel "/am_vm_leaf_s_host.o") rel)))) 0)
     (absent re (list "-rW") so "am_jni_s_")
     (absent re (list "--dyn-syms" "-W") so "am_jni_s_")
     (if (= kind 0) 0 (absent re (list "-sW") so "am_reload_s_"))))

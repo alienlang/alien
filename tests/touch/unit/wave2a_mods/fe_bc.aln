@@ -9,6 +9,11 @@
   (import wave2a_mods.plf)
   (export test-fe-bc)
 
+  ;; Compile a dev-only reload object that calls the C runtime.
+  (def- reload-obj ((tgt str) (stem str) (obj str)) -> (list any) !exec
+    (sys-exec (layout-build/args "." (list "build/alien" "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir"
+                                           "--file" (cat "ext/touch/core/" stem ".als") "--out-obj" obj)) ""))
+
   ;; Compile the Pure-Alien VM driver and Typed Alien-S leaves, then run.
   (def- run-vm-driver ((dir str)) -> i64 (!io !exec)
     (let* ((drv-o (cat dir "/wave2a_vm_driver.o"))
@@ -50,18 +55,21 @@
                                    "--file" "ext/touch/core/am_runtime_leaf_s.als" "--out-obj" runtime-o) ""))
            (rt-res (sys-exec (list "build/alien" "--alien-s" "--hidden" "--target" tgt "-Os" "--verify-ir"
                                    "--file" "ext/touch/core/am_rt_leaf_s.als" "--out-obj" rt-o) ""))
+           (host-o (cat dir "/am_reload_s.o"))
+           (auth-o (cat dir "/am_reload_auth_s.o"))
+           (hf-res (reload-obj tgt "am_reload_s" host-o))
+           (uf-res (reload-obj tgt "am_reload_auth_s" auth-o))
            (f1 (check "vm-driver-obj-compile" (= (car drv-res) 0)))
            (f2 (check "vm-driver-core-leaf-compile"
                       (and (= (car lf-res) 0) (= (car af-res) 0) (= (car rf-res) 0)
                            (= (car yf-res) 0) (= (car df-res) 0) (= (car rec) 0) (= (car cf-res) 0)
-                           (= (car tf-res) 0))))
+                           (= (car tf-res) 0) (= (car hf-res) 0) (= (car uf-res) 0))))
            (f3 (check "vm-driver-leaf-compile" (and (= (car vf-res) 0) (= (car rt-res) 0))))
            (cc-res (if (= (+ f1 f2 f3) 0)
                      (sys-exec (list (find-cc) "-std=c11" "-Wall" "-Wextra" "-Werror" "-Iext/touch/core"
                                      drv-o "tests/touch/touch_test_abi.c"
-                                     "ext/touch/core/am_reload.c"
                                      "ext/touch/core/am_runtime.c"
-                                     core-o aot-o rl-o lay-o rec-o delta-o codec-o rt-o runtime-o vm-o
+                                     core-o aot-o rl-o lay-o rec-o delta-o host-o auth-o codec-o rt-o runtime-o vm-o
                                      "-lm" "-lpthread" "-o" bin-path) "")
                      (list 1 "" "skip")))
            (f4 (check "vm-driver-link" (= (car cc-res) 0)))

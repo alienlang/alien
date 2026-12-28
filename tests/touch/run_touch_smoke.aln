@@ -15,8 +15,7 @@
 
 ;; Explicit source list avoids linking any incidental files added under core/.
 (def- core-srcs () -> (list str)
-  (list "ext/touch/core/am_reload.c"
-        "ext/touch/core/am_runtime.c"))
+  (list "ext/touch/core/am_runtime.c"))
 
 ;; Echo each stage's diagnostic; carry the first failure back to the caller.
 (def- run ((argv (list str))) -> i64 (!io !exec)
@@ -79,11 +78,13 @@
          (rec-o (cat dir "/am_reconcile_leaf_s.o"))
          (stream-o (cat dir "/am_ambp_stream.o"))
          (delta-o (cat dir "/am_reload_leaf_s.o"))
+         (reload-o (cat dir "/am_reload_s.o"))
+         (auth-o (cat dir "/am_reload_auth_s.o"))
          (vm-o (cat dir "/am_vm_leaf_s.o"))
          (codec-o (cat dir "/am_codec_leaf_s.o"))
          (rt-o (cat dir "/am_rt_leaf_s.o"))
          (runtime-o (cat dir "/am_runtime_leaf_s.o"))
-         (leaves (list core-o aot-o rl-o lay-o rec-o stream-o delta-o vm-o codec-o rt-o runtime-o))
+         (leaves (list core-o aot-o rl-o lay-o rec-o stream-o delta-o reload-o auth-o vm-o codec-o rt-o runtime-o))
          (rc (run-stages
                (list (list "./build/alien-run" "--lib-dir" "lib" "tests/touch/c11/touch_abi_check.aln" "--facts" cc)
                      (leaf-build "lib/touch/am_core_leaf_s.aln" core-o)
@@ -93,6 +94,8 @@
                      (leaf-build "ext/touch/core/am_reconcile_leaf_s.als" rec-o)
                      (leaf-build "ext/touch/core/am_ambp_stream.als" stream-o)
                      (leaf-build "ext/touch/core/am_reload_leaf_s.als" delta-o)
+                     (leaf-build "ext/touch/core/am_reload_s.als" reload-o)
+                     (leaf-build "ext/touch/core/am_reload_auth_s.als" auth-o)
                      (leaf-build "ext/touch/core/am_vm_leaf_s.als" vm-o)
                      (leaf-build "ext/touch/core/am_codec_leaf_s.als" codec-o)
                      (leaf-build "ext/touch/core/am_rt_leaf_s.als" rt-o)

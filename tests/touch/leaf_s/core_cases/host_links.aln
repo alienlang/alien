@@ -64,9 +64,10 @@
 
   ;; Command compiling the hidden host leaf `ext/touch/core/<file>` into `obj`.
   (def host-leaf-cmd ((root str) (file str) (obj str)) -> (list str) !exec
-    (layout-build/args root (append (list (sh/path-join root "build/alien") "--alien-s" "--hidden" "--target" (host-target) (layout-build/opt-flag file) "--verify-ir"
-                  "--file" (sh/path-join root (cat "ext/touch/core/" file)) "--out-obj" obj)
-            (if (equal file "am_anim_abi.als") (list "--allow-fp-simd") nil))))
+    (layout-build/args root
+      (append (list (sh/path-join root "build/alien") "--alien-s" "--hidden" "--target" (host-target) (layout-build/opt-flag file) "--verify-ir"
+                    "--file" (sh/path-join root (cat "ext/touch/core/" file)) "--out-obj" obj)
+              (if (equal file "am_anim_abi.als") (list "--allow-fp-simd") nil))))
 
   ;; True iff `txt` names any hidden leaf symbol: core, runtime, anim, layout, AMDP reload, reconcile, codec, value runtime or VM.
   ;; The reconcile leaf exports am_rec_s_*; am_reconcile_s_ also guards a rename to the file stem.
@@ -88,9 +89,9 @@
            (ar (sh/exec-cmd (host-leaf-cmd root "am_anim_abi.als" anim-o) ""))
            (vr (if (and with-vm (fx= (at ar 0) 0)) (sh/exec-cmd (host-leaf-cmd root "am_vm_leaf_s.als" vm-o) "") ar))
            (ext-os (if with-vm (list anim-o vm-o) (list anim-o)))
-           (core (append (list "ext/touch/core/am_runtime.c")
-                         (if with-reload (list "ext/touch/core/am_reload.c") nil)))
-           (cpaths (join-paths root core))
+           (core (list "ext/touch/core/am_runtime.c"))
+           (cpaths (append (join-paths root core)
+                           (if with-reload (join-paths wd (list "am_reload_s.o" "am_reload_auth_s.o")) nil)))
            (cmd (append (list cc "-std=c11" "-O2" "-shared" "-fPIC" "-fvisibility=hidden"
                               "-Wall" "-Wextra" "-Werror"
                               (cat "-I" (sh/path-join root "ext/touch/core")))

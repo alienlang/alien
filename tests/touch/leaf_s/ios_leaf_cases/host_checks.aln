@@ -13,10 +13,11 @@
   (import ios_leaf_cases.mutants :only (pending-mutant))
   (export run-host-checks)
 
-  ;; Release links never carry the two dev-only reload leaves.
+  ;; Release links never carry a dev-only reload object.
   (def- drop-reload-leaf ((ps (list str))) -> (list str)
     (cond ((null ps) nil)
-          ((or (s/ends-with (car ps) "/am_reload_leaf_s_host.o") (s/ends-with (car ps) "/am_core_reload_leaf_s_host.o"))
+          ((or (s/ends-with (car ps) "_reload_leaf_s_host.o") (s/ends-with (car ps) "/am_reload_s_host.o")
+               (s/ends-with (car ps) "/am_reload_auth_s_host.o"))
            (drop-reload-leaf (cdr ps)))
           (t (cons (car ps) (drop-reload-leaf (cdr ps))))))
 
@@ -28,8 +29,7 @@
            (dev (equal label "dev"))
            (leaves (ensure-core-leaves root wd (not aot-only)))
            (core-os (if dev leaves (drop-reload-leaf leaves)))
-           (core (append (list "ext/touch/core/am_runtime.c")
-                         (if aot-only nil (list "ext/touch/core/am_reload.c"))))
+           (core (list "ext/touch/core/am_runtime.c"))
            (cpaths (prefix-paths root core))
            (cmd (append (list cc "-std=c11" "-O2" "-shared" "-fPIC" "-fvisibility=hidden"
                               "-Wall" "-Wextra" "-Werror"

@@ -1640,11 +1640,11 @@
 ;; 6. Headless Authenticated Reload Host (`host PORT AMBC KEY`)
 ;; ---------------------------------------------------------------------------
 
-;; Compute client-to-host reload MAC with full unsigned 64-bit seq (exact match with am_reload.c).
+;; Compute client-to-host reload MAC with full unsigned 64-bit seq (exact match with am_reload_auth_s.als).
 (def- host-client-mac-u64 ((key str) (nh str) (nc str) (seq U64) (ambc str)) -> str
   (hmac-sha256 key (bytes-concat (list "AM-RELOAD-C2H-V1" nh nc (wr-u64 seq) (wr-u32 (len ambc)) (sha256 ambc)))))
 
-;; Compute host-to-client reload MAC with full unsigned 64-bit seq (exact match with am_reload.c).
+;; Compute host-to-client reload MAC with full unsigned 64-bit seq (exact match with am_reload_auth_s.als).
 (def- host-reply-mac-u64 ((key str) (nh str) (nc str) (seq U64) (status i64)) -> str
   (hmac-sha256 key (bytes-concat (list "AM-RELOAD-H2C-V1" nh nc (wr-u64 seq) (wr-i32 status)))))
 

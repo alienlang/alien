@@ -101,16 +101,12 @@
       (if (null objs) (vec -1 (if (null bad) "no core" (at bad 1)))
         (run-values wd cc (list "-O2") (cons drv (cons abi objs)) (sh/path-join wd "values_old_bin")))))
 
-  ;; The first n objects of a core, and the ones after them.
-  (def- first-n ((n i64) (xs (list str))) -> (list str) (if (or (= n 0) (null xs)) nil (cons (car xs) (first-n (- n 1) (cdr xs)))))
-  (def- after-n ((n i64) (xs (list str))) -> (list str) (if (or (= n 0) (null xs)) xs (after-n (- n 1) (cdr xs))))
-
   ;; Every run and mutant; returns the skip count or -1. `sanitizer` is what san_probe found. build-core returns the
-  ;; objects of the two C files, am_runtime.c last, then the VM leaf, the runtime leaf and the others.
+  ;; objects of am_runtime.c, then the VM leaf, the runtime leaf and the others.
   (def check-values ((root str) (wd str) (cc str) (htgt str) (sanitizer (pair sym str))) -> i64
     (!io !fs !fs-ro !exec !actors !try)
     (let* ((all (build-core root root (sh/path-join wd "values_new") (list cc "-O2") htgt))
-           (objs (first-n 2 all)) (leaves (after-n 2 all)) (has-san (eq (car sanitizer) 'ok)) (san-cc (if has-san (cdr sanitizer) cc))
+           (leaves (if (null all) nil (cdr all))) (has-san (eq (car sanitizer) 'ok)) (san-cc (if has-san (cdr sanitizer) cc))
            (san (append (list "-O1" "-g") (sp/sanitizer-flags 'asan-ubsan)))
            (drv (sh/path-join wd "values.o")) (abi (sh/path-join wd "values_abi.o"))
            (core (sh/path-join root "ext/touch/core")) (rt (sh/path-join core "am_runtime.c"))
@@ -120,7 +116,7 @@
                               "--lib-dir" (sh/path-join root "tests/touch/c11") "--strict-types" "--caps" "ffi,io" "-O2"
                               "--file" (sh/path-join root "tests/touch/leaf_s/helpers/vm_value_cases.aln") "--out-obj" drv)
                         (cons cc (append cflags (list "-O2" "-c" (sh/path-join root "tests/touch/touch_test_abi.c") "-o" abi))))))
-           (base (cons drv (cons abi (first-n 1 objs)))) (plain (append (after-n 1 objs) base))
+           (base (list drv abi)) (plain (if (null all) base (cons (car all) base)))
            (r1 (if (null bad) (run-values wd cc (list "-O2") (append plain leaves) (sh/path-join wd "values")) (vec -1 (at bad 1))))
            (r2 (if (and (= (at r1 0) 0) has-san)
                  (run-values wd san-cc (append san cflags) (cons rt (append base leaves)) (sh/path-join wd "values_san")) r1))
@@ -134,7 +130,7 @@
            (r4 (if (or (oa/not= (at r3 0) 0) (null old)) r3 (run-old root old wd cc htgt drv)))
            (rt-mutants (append (value-mutants) (append (lookup-mutants) (append (style-mutants) (append (vnode-mutants) (data-mutants)))))))
       (cond
-        ((not (= (len objs) 2)) -1)
+        ((null all) -1)
         ((oa/not= (at r1 0) 0) (fail (cat "value cases exit " (str (at r1 0)) ": " (at r1 1))))
         ((oa/not= (at r2 0) 0) (fail (cat "value cases under ASan+UBSan exit " (str (at r2 0)) ": " (at r2 1))))
         ((oa/not= (at r3 0) 0) (fail (cat "value cases under Valgrind exit " (str (at r3 0)) ": " (at r3 1))))

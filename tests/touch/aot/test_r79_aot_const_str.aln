@@ -29,8 +29,13 @@
 
 ;; Core C11 sources linked into the probe.
 (def- core-srcs () -> (list str)
-  (list "ext/touch/core/am_reload.c"
-        "ext/touch/core/am_runtime.c"))
+  (list "ext/touch/core/am_runtime.c"))
+
+;; Compile a dev-only reload object that calls the C runtime.
+(def- build-reload-host ((stem str) (obj str)) -> i64 (!io !exec)
+  (run (cat stem " compile")
+    (layout-build/args "." (list "build/alien" "--alien-s" "--hidden" "--target" (host-alien-target) "-O2" "--verify-ir"
+          "--file" (cat "ext/touch/core/" stem ".als") "--out-obj" obj))))
 
 ;; Fixture: 20,000-iteration self-tail loop referencing a 64-byte string literal
 ;; (>1.44 MB if copied per evaluation vs AM_SLAB_WIDGET's 256 KiB frame arena)
@@ -101,6 +106,8 @@
                        (lay-o (cat dir "/am_layout_leaf_s.o"))
                        (rec-o (cat dir "/am_reconcile_leaf_s.o"))
                        (delta-o (cat dir "/am_reload_leaf_s.o"))
+                       (reload-o (cat dir "/am_reload_s.o"))
+                       (auth-o (cat dir "/am_reload_auth_s.o"))
                        (codec-o (cat dir "/am_codec_leaf_s.o"))
                        (rt-o (cat dir "/am_rt_leaf_s.o"))
                        (runtime-o (cat dir "/am_runtime_leaf_s.o"))
@@ -143,11 +150,12 @@
                                    "--out-obj" rt-o)))
                        (srcs (append (list obj "tests/touch/touch_test_abi.c" c-path)
                                      (list core-o aot-o rl-o lay-o rec-o codec-o rt-o runtime-o vm-o) (core-srcs)))
-                       (f1 (if (= (+ f0 fd fc frt) 0)
+                       (fr (+ (build-reload-host "am_reload_s" reload-o) (build-reload-host "am_reload_auth_s" auth-o)))
+                       (f1 (if (= (+ f0 fd fr fc frt) 0)
                              (run "R79 const-str intern UBSan-trap compile"
                                (append (append cc (ch/ubsan-trap-flags) (list "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2"
                                              "-DAM_TEST_VTABLES=V(r79_str_loop)" "-Iext/touch/core"))
-                                       (append srcs (list delta-o "-o" ubsan-bin))))
+                                       (append srcs (list delta-o reload-o auth-o "-o" ubsan-bin))))
                              1))
                        (f2 (if (= f1 0) (run "R79 const-str intern UBSan-trap run" (list ubsan-bin dir)) 1))
                        (f3 (if (= (+ f0 fc frt) 0)

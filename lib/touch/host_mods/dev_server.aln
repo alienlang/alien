@@ -1,5 +1,5 @@
 ;;; lib/touch/dev_server.aln -- Dev-only mutual HMAC-SHA256 hot-reload
-;;; client/host protocol matching ext/touch/core/am_reload.c byte-for-byte.
+;;; client/host protocol matching ext/touch/core/am_reload_auth_s.als byte-for-byte.
 ;;;
 ;;; Wire format (client -> host, after the host sent nonce_h[16]):
 ;;;   nonce_c[16] reload_seq:u64 ambc_len:u32 client_mac[32] ambc[ambc_len]
@@ -26,7 +26,7 @@
           reload-parse-request reload-pack-web-frame reload-web-rev-json)
 
   ;; ---------------------------------------------------------------------------
-  ;; Protocol constants mirroring am_reload.c byte-for-byte
+  ;; Protocol constants mirroring am_reload_auth_s.als byte-for-byte
   ;; ---------------------------------------------------------------------------
 
   ;; Random key length in bytes shared between host and client (HMAC key).
@@ -164,7 +164,7 @@
   ;; MAC computation and packet builders / parsers
   ;; ---------------------------------------------------------------------------
 
-  ;; Compute the client-to-host HMAC over the exact message format in am_reload.c:
+  ;; Compute the client-to-host HMAC over the exact message format in am_reload_auth_s.als:
   ;; HMAC(key, "AM-RELOAD-C2H-V1" || nonce_h || nonce_c || seq:u64_le
   ;;           || ambc_len:u32_le || sha256(ambc))
   (def reload-compute-client-mac ((key str) (nonce-h str) (nonce-c str)
@@ -179,7 +179,7 @@
                         ambc-hash))))
       (reload-hmac-sha256 key msg)))
 
-  ;; Compute the host-to-client HMAC over the exact message format in am_reload.c:
+  ;; Compute the host-to-client HMAC over the exact message format in am_reload_auth_s.als:
   ;; HMAC(key, "AM-RELOAD-H2C-V1" || nonce_h || nonce_c || seq:u64_le
   ;;           || status:i32_le)
   (def reload-compute-host-mac ((key str) (nonce-h str) (nonce-c str)

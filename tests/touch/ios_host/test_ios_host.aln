@@ -42,10 +42,10 @@
 (def- leaves () -> (list str)
   (list "ext/touch/ios/am_uikit_node_index.als" "ext/touch/core/am_native_service.als" "lib/touch/am_ios_leaf_s.aln" "lib/touch/am_core_leaf_s.aln"
     "lib/touch/am_core_aot_leaf_s.aln" "lib/touch/am_core_reload_leaf_s.aln" "ext/touch/core/am_layout_leaf_s.als"
-    "ext/touch/core/am_reconcile_leaf_s.als" "ext/touch/core/am_codec_leaf_s.als" "ext/touch/core/am_reload_leaf_s.als" "ext/touch/core/am_vm_leaf_s.als"
+    "ext/touch/core/am_reconcile_leaf_s.als" "ext/touch/core/am_codec_leaf_s.als" "ext/touch/core/am_reload_leaf_s.als" "ext/touch/core/am_reload_s.als" "ext/touch/core/am_reload_auth_s.als" "ext/touch/core/am_vm_leaf_s.als"
     "ext/touch/core/am_runtime_leaf_s.als" "ext/touch/core/am_rt_leaf_s.als" "ext/touch/core/am_ambp_stream.als"))
 (def- engine () -> (list str)
-  (list "ext/touch/core/am_reload.c" "ext/touch/core/am_runtime.c"))
+  (list "ext/touch/core/am_runtime.c"))
 
 ;; One object of each kind, by its output path. The double replaces the C function that takes an event of a hosted view.
 (def- leaf ((tmp str) (flags (list str)) (file str)) -> str !exec

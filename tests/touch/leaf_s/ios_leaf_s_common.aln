@@ -111,6 +111,8 @@
               (if with-reload
                 (list (vec "am_core_reload_leaf_s" "lib/touch/am_core_reload_leaf_s.aln" (list "-O2"))
                       (vec "am_reload_leaf_s" "ext/touch/core/am_reload_leaf_s.als" (list "-Os"))
+                      (vec "am_reload_s" "ext/touch/core/am_reload_s.als" (list "-O2"))
+                      (vec "am_reload_auth_s" "ext/touch/core/am_reload_auth_s.als" (list "-O2"))
                       (vec "am_vm_leaf_s" "ext/touch/core/am_vm_leaf_s.als" (list "-O2"))) nil))))
 
   ;; touch.ios_mock as a host object, with its header am_ios_mock.h beside it, built once into `wd`. The path comes back
@@ -139,8 +141,7 @@
 
   ;; The am_app_* runtime sources that the iOS host needs.
   (def mock-host-srcs () -> (list str)
-    (list "ext/touch/core/am_reload.c"
-          "ext/touch/core/am_runtime.c"))
+    (list "ext/touch/core/am_runtime.c"))
 
   ;; Prefix every relative path in `ps` with `root`.
   (def prefix-paths ((root str) (ps (list str))) -> (list str)

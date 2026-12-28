@@ -624,6 +624,10 @@
     (delta-refused! (car m) (cdr m) 0 84 -1 "delta null patch")
     (delta-refused! (car m) (cdr m) junk 84 -1 "delta without its magic")
     (ec/eq! (c-apply-delta (car m) (cdr m) junk 84 0 4096 ol) -1 "delta null output")
+    ;; 4096 is no address to read from: the other arguments are checked before the base is read.
+    (ec/eq! (c-apply-delta 4096 80 0 84 out 4096 ol) -1 "delta null patch before the base")
+    (ec/eq! (c-apply-delta 4096 80 junk 84 0 4096 ol) -1 "delta null output before the base")
+    (ec/eq! (c-apply-delta 4096 80 junk 4194305 out 4096 ol) -1 "delta patch size before the base")
     (ec/eq! (fc/rd-u64 ol 0) 0 "delta null output clears the length")
     (ec/eq! (c-apply-delta (car m) (cdr m) junk 84 out 4096 0) -1 "delta garbage without an output length")
     (let ((least (delta-of 84)) (cap (delta-of 4194304)) (over (delta-of 4194305)))

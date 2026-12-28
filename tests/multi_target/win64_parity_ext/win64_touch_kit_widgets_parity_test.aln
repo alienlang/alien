@@ -10,7 +10,7 @@
 ;;; of that logic. Each fragment is wrapped at test time from the live lib file into a scratch fixture
 ;;; directory (module header plus folded primitive import plus explicit export list) and compiled against
 ;;; the host doubles in mob_prims.aln, which model exactly the observable data those calls build
-;;; (17-field Style in MIR-Mob (lib/touch/aot_direct_native.aln:580-600 and ext/touch/core/am_vm.c:383-396) order, kind 9 lazy list, (pair i64 str) Props). Editing lib/touch_kit/mob
+;;; (17-field Style in MIR-Mob (lib/touch/aot_direct_native.aln:580-600 and am_rt_mk_vnode in ext/touch/core/am_rt_leaf_s.als) order, kind 9 lazy list, (pair i64 str) Props). Editing lib/touch_kit/mob
 ;;; therefore changes what the test runs, with no checked copy in tests/.
 ;;; Two textual readings of the fragment dialect are materialised in mob_prims.aln, both MIR-Mob
 ;;; identities rather than behaviour changes:

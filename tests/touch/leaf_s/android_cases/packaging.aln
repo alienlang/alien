@@ -914,7 +914,8 @@
                ;; All prebuilt files but the value runtime, which also has to be built if only it is missing.
                (but-rt (append (list cm "-S" (sh/path-join root "ext/touch/android/sdk") bridge)
                              (append objs (list (prebuilt-arg pd "ALIEN_TOUCH_ANIM_ABI_OBJ" "am_anim_abi.o")
-                                                (prebuilt-arg pd "ALIEN_TOUCH_HOST_LEAF_OBJ" "am_android_leaf_s.o")))))
+                                                (prebuilt-arg pd "ALIEN_TOUCH_HOST_LEAF_OBJ" "am_android_leaf_s.o")
+                                                (prebuilt-arg pd "ALIEN_TOUCH_RELOAD_OBJ" "am_reload_s.o")))))
                (no-alien (cat "-DALIEN_COMPILER=" (sh/path-join wd "missing/alien")))
                (rt-dir (sh/path-join wd "cmake-rt"))
                (rt-no (sh/exec-cmd (append but-rt (list "-B" (sh/path-join wd "cmake-rt-no") no-alien)) ""))
@@ -922,9 +923,11 @@
                (rt-made (if (not (= (at rt-conf 0) 0)) rt-conf
                           ;; The top Makefile has no rule for the object of a custom command.
                           (sh/exec-cmd (list "make" "-C" rt-dir "-f" "CMakeFiles/alien_touch_jni.dir/build.make" "VERBOSE=1" "am_rt_leaf_s.o") "")))
-               (base (append (list cm "-S" (sh/path-join root "ext/touch/android/sdk") no-alien rt)
+               (base (append (list cm "-S" (sh/path-join root "ext/touch/android/sdk") no-alien rt
+                                   (cat "-DALIEN_RUNNER=" (sh/path-join wd "missing/alien-run")))
                              (append objs (list (prebuilt-arg pd "ALIEN_TOUCH_ANIM_ABI_OBJ" "am_anim_abi.o")
-                                                (prebuilt-arg pd "ALIEN_TOUCH_HOST_LEAF_OBJ" "am_android_leaf_s.o")))))
+                                                (prebuilt-arg pd "ALIEN_TOUCH_HOST_LEAF_OBJ" "am_android_leaf_s.o")
+                                                (prebuilt-arg pd "ALIEN_TOUCH_RELOAD_OBJ" "am_reload_s.o")))))
                (stream (prebuilt-arg pd "ALIEN_TOUCH_AMBS_STREAM_OBJ" "am_ambp_stream.o"))
                (full (append base (list stream bridge)))
                (ok (sh/exec-cmd (append full (list "-B" (sh/path-join wd "cmake-ok"))) ""))

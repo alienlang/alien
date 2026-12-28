@@ -34,7 +34,7 @@ This source-only iOS 17 scaffold runs the full UIKit host, written in Typed Alie
 
      `AMUIKitHost.m` decides: without `ALIEN_TOUCH_RELEASE` and `ALIEN_TOUCH_AOT_ONLY` it is a debug build. If the link then fails on
      `_am_uikit_host_dev`, add the object, or define `ALIEN_TOUCH_RELEASE` for an app to ship.
-   - `am_ios_host.o`, which implements `am_ios_reconciler.h`, and for dev builds that compile `am_reload.c` also
+   - `am_ios_host.o`, which implements `am_ios_reconciler.h`, and for dev builds also
      `am_ios_host_dev.o`. Compile each with
      `build/alien --alien-s --allow-extern-c --target aarch64-apple-ios --minos 17.0 -Os --verify-ir
      --file ext/touch/ios/<name>.als --out-obj /tmp/<name>.o`. Do not add `--hidden`: these are public C-ABI symbols.
@@ -44,7 +44,7 @@ This source-only iOS 17 scaffold runs the full UIKit host, written in Typed Alie
      `ext/touch/core/am_codec_leaf_s.als`), `am_rt_leaf_s.o` (the value runtime, from
      `ext/touch/core/am_rt_leaf_s.als`), `am_vm_leaf_s.o` (the bytecode VM, from `ext/touch/core/am_vm_leaf_s.als`, unless
      defining `ALIEN_TOUCH_AOT_ONLY`), and (for
-     non-release dev builds that compile `am_reload.c`) `am_core_reload_leaf_s.o`, compiled from
+     non-release dev builds) `am_core_reload_leaf_s.o`, compiled from
      `lib/touch/{am_ios_leaf_s,am_core_leaf_s,am_core_aot_leaf_s,am_core_reload_leaf_s}.aln` and
      `ext/touch/core/{am_codec_leaf_s,am_rt_leaf_s,am_vm_leaf_s}.als` via
      `build/alien --alien-s --hidden --target aarch64-apple-ios --minos 17.0 -O2 --verify-ir
@@ -60,6 +60,11 @@ This source-only iOS 17 scaffold runs the full UIKit host, written in Typed Alie
      `--file ext/touch/core/am_runtime_leaf_s.als --out-obj /tmp/am_runtime_leaf_s.o`.
    - `am_reload_leaf_s.o` for dev builds only. Use the same target with
      `-Os --file ext/touch/core/am_reload_leaf_s.als --out-obj /tmp/am_reload_leaf_s.o`.
+   - `am_reload_s.o` and `am_reload_auth_s.o` for dev builds only. They use the layouts in `am_layouts.als` and call
+     the C runtime, so put `build/alien-run --lib-dir lib ext/touch/core/compile_layout.aln ext/touch/core/am_layouts.als`
+     in front of the command above and add
+     `--allow-extern-c --file ext/touch/core/am_reload_s.als --out-obj /tmp/am_reload_s.o`. Do the same for
+     `am_reload_auth_s`.
    - `am_uikit_leaf_s.o` for the UIKit host and SDK measurements. Use the same target and flags as above, adding
      `--allow-fp-simd` and using `--file ext/touch/ios/am_uikit_leaf_s.aln --out-obj /tmp/am_uikit_leaf_s.o`.
    - `am_uikit_node_index.o` and `am_native_service.o`, from `ext/touch/ios/am_uikit_node_index.als` and

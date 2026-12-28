@@ -29,7 +29,6 @@
            (cases (build-output (list alien "--alien-s" "--target" htgt "-Os" "--verify-ir" "--file"
                                       (cat root "/tests/touch/leaf_s/codec_cases.als")) "--out-obj" (cat wd "/codec_cases.o")))
            (srcs (join-paths root (list "tests/touch/touch_test_abi.c"
-                                        "ext/touch/core/am_reload.c"
                                         "ext/touch/core/am_runtime.c")))
            (args (append (list "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" (cat "-I" root "/ext/touch/core"))
                          srcs objects (list driver cases "-pthread")))
@@ -67,6 +66,7 @@
           (let* ((obj (lambda ((stem str)) -> str (cat wd "/" stem "_" htgt ".o")))
                  (rl (obj "am_core_reload_leaf_s"))
                  (vm (obj "am_vm_leaf_s")) (delta (obj "am_reload_leaf_s")) (codec (obj "am_codec_leaf_s"))
+                 (reload (cat wd "/am_reload_s.o")) (auth (cat wd "/am_reload_auth_s.o"))
                  (runtime (obj "am_runtime_leaf_s"))
                  (rt (obj "am_rt_leaf_s"))
                  (leaves (list (obj "am_core_leaf_s") (obj "am_core_aot_leaf_s") (layout-obj wd) (rec-obj wd) (stream-obj wd) codec rt runtime)))
@@ -76,13 +76,15 @@
             (need-run (host-leaf-cmd root "am_reload_leaf_s.als" delta))
             (need-run (host-leaf-cmd root "am_rt_leaf_s.als" rt))
             (need-run (host-leaf-cmd root "am_runtime_leaf_s.als" runtime))
-            (if (not (and (oa/outputs-written (list vm codec delta rt runtime)) (= (build-layout-leaf root wd htgt) 0)
+            (need-run (host-leaf-cmd root "am_reload_s.als" reload))
+            (need-run (host-leaf-cmd root "am_reload_auth_s.als" auth))
+            (if (not (and (oa/outputs-written (list vm codec delta rt runtime reload auth)) (= (build-layout-leaf root wd htgt) 0)
                           (= (check-standalone-xcf-hdr cc root wd hdr aot-hdr rl-hdr) 0)))
               -1
               (let* ((so (check-shared-visibility cc root wd leaves rl delta))
                      (iso (if (>= so 0) (check-aot-only-isolation cc root wd leaves rl) -1))
                      (wasm (if (>= iso 0) (check-aot-wasm-gestures root wd) -1)))
-                (if (< wasm 0) -1 (+ so iso wasm (host-unit root wd htgt cc (append leaves (list rl vm delta))))))))
+                (if (< wasm 0) -1 (+ so iso wasm (host-unit root wd htgt cc (append leaves (list rl vm delta reload auth))))))))
           (progn (print "[SKIP] test_core_leaf_s (host C11 checks): no clang/gcc found") 1)))))
 
   ;; Compile one C boundary with GCC array-bound and string-overread diagnostics as errors.
@@ -93,12 +95,12 @@
       (if (fx= (at r 0) 0) t
         (progn (print-err (cat "[FAIL] GCC bounds " stem " " opt ":\n" (at r 2))) nil))))
 
-  ;; The reload adapter must compile cleanly at every profile.
+  ;; The C caller of the digest, schema and byte leaves must compile cleanly at every profile.
   (def check-gcc-overread ((gcc (? str)) (root str) (wd str) (opts (list str))) -> i64 (!io !exec)
     (cond
-      ((null gcc) (progn (print "[SKIP] test_core_leaf_s (GCC reload bounds): gcc not found") 1))
-      ((null opts) (progn (print "[OK] test_core_leaf_s (GCC reload bounds: -O1/-O2/-Os/-O3 -Werror)") 0))
-      ((gcc-overread-source gcc root wd (car opts) "am_reload")
+      ((null gcc) (progn (print "[SKIP] test_core_leaf_s (GCC runtime bounds): gcc not found") 1))
+      ((null opts) (progn (print "[OK] test_core_leaf_s (GCC runtime bounds: -O1/-O2/-Os/-O3 -Werror)") 0))
+      ((gcc-overread-source gcc root wd (car opts) "am_runtime")
        (check-gcc-overread gcc root wd (cdr opts)))
       (t -1)))
 

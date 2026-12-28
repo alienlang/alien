@@ -68,7 +68,7 @@ During development, AlienTouch compiles your `.aln` screen into **verified `AMBC
 
 No. **Release builds strip the VM and every reload symbol completely at compile time:**
 
-- Compiling for production with `--release --aot-only` (`-DALIEN_TOUCH_RELEASE -DALIEN_TOUCH_AOT_ONLY`) excludes `am_vm_leaf_s.als`, [`am_reload.c`](../ext/touch/core/am_reload.c), `am_app_hot_reload`, dev tape code, and JNI `nativeHotReload` completely.
+- Compiling for production with `--release --aot-only` (`-DALIEN_TOUCH_RELEASE -DALIEN_TOUCH_AOT_ONLY`) excludes `am_vm_leaf_s.als`, [`am_reload_s.als`](../ext/touch/core/am_reload_s.als), `am_app_hot_reload`, dev tape code, and JNI `nativeHotReload` completely.
 - Your application logic compiles ahead of time into static **ARM64 Mach-O (iOS)** or **ARM64 ELF `.so` (Android)** machine code linked straight into the app binary, carrying **0% VM execution overhead** and **0 dynamic code loading paths**, designed to align with Apple App Store Guideline 2.5.2 and Google Play's dynamic-code policies (no interpreter or downloaded executable code in release builds).
 - A release symbol audit (`zero_vm_symbols_audit: PASS`) verifies that zero VM, reload, or dev-tape symbols exist in stripped release binaries:
   - **Android ARM64 release `.so` (`-Os --gc-sections`, 16 KiB page aligned):** **`87.6 KiB`** (`89,752 B`) core runtime (`24.4%` smaller than the **`115.9 KiB`** / `118,648 B` VM-enabled release `.so`), and **`167.3 KiB`** (`171,344 B`) including the full 42-function `AlienPic` app.

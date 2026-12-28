@@ -141,7 +141,23 @@
         (fc/require! (fx= (c-tape-rec tp2 (fc/ev-buf ev) (fc/ev-len ev)) 0) "s7 rec64")
         (fill-tape-64 tp2 ev (fx+ i 1)))))
 
+  ;; The byte limit is independent of the turn limit. Exact capacity fits; the next byte must not publish a record.
+  (def- check-tape-byte-cap () -> i64 (!io !ffi)
+    (let* ((tape (fc/xalloc (c-tape-sizeof))) (cap (c-tape-get tape 5)) (bytes (fc/c-calloc 1 (+ cap 1))))
+      (fc/require! (not (= bytes 0)) "tape payload allocation")
+      (c-tape-init tape)
+      (fc/check-eq! (c-tape-rec tape bytes (+ cap 1)) -1 "tape record larger than the byte buffer")
+      (fc/check-eq! (c-tape-get tape 3) 0 "oversized record leaves the tape empty")
+      (fc/check-eq! (c-tape-rec tape bytes cap) 0 "tape record exactly fills the byte buffer")
+      (fc/check-eq! (c-tape-rec tape bytes 1) -9 "one more byte cannot fit in the tape")
+      (fc/check-eq! (c-tape-get tape 3) 1 "no partial record published after overflow")
+      (fc/check-eq! (abi-field "AmDevTape" "ev_off[0]" tape) 0 "overflow leaves the first record offset alone")
+      (fc/check-eq! (abi-field "AmDevTape" "ev_len[0]" tape) cap "overflow leaves the first record size alone")
+      (fc/xfree bytes) (fc/xfree tape)
+      0))
+
   (def test-suite-7 () -> i64 (!io !ffi)
+    (check-tape-byte-cap)
     (let* ((base (dm/build-counter-mod 1 0)) (tgt (dm/build-counter-mod 2 0)) (trapm (dm/build-counter-mod 3 0))
            (tsz (c-tape-sizeof)) (tape (fc/c-calloc 1 tsz)) (tp2 (fc/c-calloc 1 tsz))
            (ev (fc/ev-new 256)) (pe (fc/xalloc 72)) (me (fc/xalloc 32)) (rep (fc/xalloc 24))

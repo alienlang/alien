@@ -79,11 +79,14 @@
                     (run "emit ui_v1_native_fixture.ambc"
                       (list eb "tests/touch/fixtures/ui_v1_native_fixture.aln" (cat dir "/ui_v1_native_fixture.ambc")))))))))))))
 
-;; Phase 0 links the same freestanding byte kernels as the full engine.
-(def- build-phase0-leaves ((opt str) (codec str) (reload str)) -> i64 (!io !exec)
+;; Phase 0 links the same freestanding byte kernels as the full engine. The HMAC ones come with the reload handshake,
+;; whose call into the runtime a stub takes.
+(def- build-phase0-leaves ((opt str) (codec str) (auth str) (stub str)) -> i64 (!io !exec)
   (let ((base (list "build/alien" "--hidden" "--target" (dbm-host-alien-target) opt "--verify-ir" "--file")))
     (+ (run "Phase 0 codec leaf compile" (layout-build/args "." (append base (list "ext/touch/core/am_codec_leaf_s.als" "--out-obj" codec))))
-       (run "Phase 0 reload leaf compile" (append base (list "ext/touch/core/am_reload_leaf_s.als" "--out-obj" reload))))))
+       (run "Phase 0 reload stub compile" (append base (list "tests/touch/c11/reload/reload_stub.als" "--out-obj" stub)))
+       (run "Phase 0 reload handshake compile"
+         (layout-build/args "." (append base (list "ext/touch/core/am_reload_auth_s.als" "--out-obj" auth)))))))
 
 ;; Execute the frozen Phase 0 Alien and C contract suites. The C11 contract
 ;; compile preflights `clang` via `find-clang` and transparently [SKIP]s
@@ -105,15 +108,16 @@
                 0
                 (build-aln-obj "Phase 0 C11 contracts" "tests/touch/c11/test_phase0_c.aln" "ffi,io" p0-o)))
          (codec (cat dir "/phase0-codec.o"))
-         (reload (cat dir "/phase0-reload.o"))
-         (fc (if (or (null clang-opt) (not (= f3a 0))) 0 (build-phase0-leaves "-O2" codec reload)))
+         (auth (cat dir "/phase0-auth.o"))
+         (stub (cat dir "/phase0-stub.o"))
+         (fc (if (or (null clang-opt) (not (= f3a 0))) 0 (build-phase0-leaves "-O2" codec auth stub)))
          (f3 (cond
                ((null clang-opt) (progn (print "[SKIP] Phase 0 C11 contracts: clang not found") 0))
                ((not (= (+ f3a fc) 0)) 1)
                (t (run "Phase 0 C11 contract compile"
                     (list clang-opt "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2"
                           "-DAM_TEST_ONLY_PHASE0" "-Iext/touch/core"
-                          p0-o codec reload "tests/touch/touch_test_abi.c" "-o" c-bin)))))
+                          p0-o codec auth stub "tests/touch/touch_test_abi.c" "-o" c-bin)))))
          (f4 (cond
                ((null clang-opt) 0)
                ((= f3 0) (run "Phase 0 C11 contracts" (list c-bin)))
@@ -756,6 +760,8 @@
       "lib/touch/am_core_aot_leaf_s.aln"
       "lib/touch/am_core_reload_leaf_s.aln"
       "ext/touch/core/am_reload_leaf_s.als"
+      "ext/touch/core/am_reload_s.als"
+      "ext/touch/core/am_reload_auth_s.als"
       "ext/touch/core/am_anim_abi.als"
       "ext/touch/core/am_codec_leaf_s.als"
       "ext/touch/core/am_layouts.als"
@@ -1126,6 +1132,8 @@
       "tests/touch/c11/wave1c/test_amdp_tape_c.aln"
       "tests/touch/c11/test_ambp_stream_c.aln"
       "tests/touch/c11/app_symbols.als"
+      "tests/touch/c11/reload/hash_count.als"
+      "tests/touch/c11/reload/reload_stub.als"
       "tests/touch/c11/test_counter_ios_mock.aln"
       "tests/touch/c11/test_counter_smoke.aln"
       "tests/touch/c11/test_inc_frames_c.aln"
@@ -1272,7 +1280,8 @@
            (p0-o (cat pre "phase0.o"))
            (p0-abi (cat pre "phase0-abi.o"))
            (p0-codec (cat pre "phase0-codec.o"))
-           (p0-reload (cat pre "phase0-reload.o"))
+           (p0-auth (cat pre "phase0-auth.o"))
+           (p0-stub (cat pre "phase0-stub.o"))
            (p0-lib (cat pre "phase0.a"))
            (lib (cat pre "engine.a"))
            (p0-bin (cat pre "phase0"))
@@ -1285,11 +1294,11 @@
                  (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-Os" "-DAM_TEST_ONLY_PHASE0"
                        "-Iext/touch/core" "-c" "tests/touch/touch_test_abi.c" "-o" p0-abi)))
            (objs (size-objs cc srcs pre 0 0 nil))
-           (built (+ f1 f2 f3 (build-phase0-leaves "-Os" p0-codec p0-reload) (car objs))))
+           (built (+ f1 f2 f3 (build-phase0-leaves "-Os" p0-codec p0-auth p0-stub) (car objs))))
       (if (> built 0)
         built
         (let* ((f4 (run "Archive the size build" (append (list "ar" "rcs" lib) (cdr objs))))
-               (f5 (run "Archive the Phase 0 bridge" (list "ar" "rcs" p0-lib p0-abi p0-codec p0-reload)))
+               (f5 (run "Archive the Phase 0 bridge" (list "ar" "rcs" p0-lib p0-abi p0-codec p0-auth p0-stub)))
                (f6 (shared-names-missing
                      (list "am_val_obj" "am_profile_event_admitted"
                            "am_profile_event_bindable" "am_prop_i32_default")
@@ -1620,32 +1629,46 @@
              (f8 (if (= f7 0) (run "Wave 3 iOS host release run" (list irel counter-fx)) 1)))
         (+ f1 (+ f2 (+ f3 (+ f4 (+ f5 (+ f6 (+ f7 f8)))))))))))
 
-;; Count SHA-256 input bytes at the original C call sites, in this test build only.
-(def- counted-reload-src ((dir str) (path str)) -> str (!fs !fs-ro)
-  (let* ((reload (equal path "ext/touch/core/am_reload.c"))
-         (out (cat dir (if reload "/counted_am_reload.c" "/counted_am_runtime.c")))
-         (include "#include \"am_runtime.h\"\n")
-         (counter (if reload
-                    (cat "size_t hash_bytes;\nsize_t am_test_hash_count(void) { return hash_bytes; }\n"
-                         "const uint8_t *am_test_active_code(const AmApp *a) { return a->code[a->code_active].bc; }\n")
-                    "extern size_t hash_bytes;\n")))
-    (write-file out
-      (s/replace-all (read-file path) include
-        (cat include counter "#define am_sha256(p,n,h) (hash_bytes += (n), am_sha256(p,n,h))\n")))
+;; Count the VM image hashes of am_runtime.c, not the other C units' calls (e.g. a schema hash in the codec).
+(def- counted-runtime-obj ((dir str) (clang str)) -> str (!io !exec)
+  (let ((out (cat dir "/counted_am_runtime.o")))
+    (run "Counted runtime compile"
+      (list clang "-std=c11" "-Wall" "-Wextra" "-Werror" "-O1" "-g" "-fsanitize=undefined" "-fsanitize-trap=undefined"
+            "-Dam_codec_s_sha256=am_test_sha256" "-c" "ext/touch/core/am_runtime.c" "-o" out))
     out))
 
-;; Substitute the counted translation units while retaining the normal link inputs.
-(def- counted-reload-link ((dir str) (paths (list str))) -> (list str) (!fs !fs-ro)
-  (if (null paths) nil
-    (let* ((path (car paths))
-           (src (if (or (equal path "ext/touch/core/am_reload.c") (equal path "ext/touch/core/am_runtime.c"))
-                  (counted-reload-src dir path) path)))
-      (cons src (counted-reload-link dir (cdr paths))))))
+;; Rename the hash call for this test object, as we did for am_runtime.c.
+(def- counted-reload-obj ((dir str)) -> str (!io !exec !fs !fs-ro)
+  (let* ((src (cat dir "/counted_am_reload_s.als")) (out (cat dir "/counted_am_reload_s.o"))
+         (_ (write-file src (s/replace-all (read-file "ext/touch/core/am_reload_s.als") "\"am_codec_s_sha256\"" "\"am_test_sha256\""))))
+    (progn
+      (run "Counted reload compile"
+        (layout-build/with-layouts "." (list "build/alien" "--alien-s" "--hidden" "--target" (dbm-host-alien-target)
+          "-O2" "--allow-extern-c" "--verify-ir" "--file" src "--out-obj" out)))
+      out)))
+
+;; Build the byte counter and the test-only active slot accessor without generating C.
+(def- hash-count-obj ((dir str)) -> str (!io !exec)
+  (let ((out (cat dir "/hash_count.o")))
+    (progn
+      (run "Hash counter compile"
+        (layout-build/with-layouts "." (list "build/alien" "--alien-s" "--hidden" "--target" (dbm-host-alien-target)
+          "-O2" "--allow-extern-c" "--allow-static-mut" "--verify-ir" "--file" "tests/touch/c11/reload/hash_count.als" "--out-obj" out)))
+      out)))
+
+;; Substitute the counted runtime and reload objects while retaining the normal link inputs.
+(def- counted-reload-link ((dir str) (clang str) (paths (list str))) -> (list str) (!io !exec !fs !fs-ro)
+  (if (null paths) (list (hash-count-obj dir))
+    (let ((path (car paths)))
+      (cons (cond ((equal path "ext/touch/core/am_runtime.c") (counted-runtime-obj dir clang))
+                  ((s/ends-with path "/am_reload_s.o") (counted-reload-obj dir))
+                  (t path))
+            (counted-reload-link dir clang (cdr paths))))))
 
 ;; Differential hot-reload fuzz gate: verifies rollback safety on failed
 ;; verification/traps, schema-change init() reset fallback, Valgrind 0 leaks
 ;; across repeated Light/Dark/schema reloads, and zero reload symbols under
-;; -DALIEN_TOUCH_RELEASE (both unstripped am_reload.o and linked binary).
+;; -DALIEN_TOUCH_RELEASE.
 (def- diff-reload-suite ((dir str)) -> i64 (!io !exec !fs !fs-ro)
   (let ((clang-opt (find-clang)))
     (if (null clang-opt)
@@ -1654,21 +1677,13 @@
              (drf-o (cat dir "/diff_reload_fuzz.o"))
              (drr-o (cat dir "/diff_reload_rel.o"))
              (f1a (build-aln-obj "Differential hot-reload fuzz" "tests/touch/c11/test_diff_reload_fuzz.aln" "ffi,io,try" drf-o))
-             (core (counted-reload-link dir (core-link dir)))
+             (core (counted-reload-link dir clang-opt (core-link dir)))
              (srcs (cons drf-o (cons "tests/touch/touch_test_abi.c" (append core adapter))))
              (f1 (if (= f1a 0)
                    (ubsan-valgrind clang-opt "Differential hot-reload fuzz"
                      (cat dir "/diff-reload-ubsan") srcs (list "-DAM_TEST_WITH_IOS") nil)
                    1))
              (rel (cat dir "/diff-reload-release"))
-             (rel-obj (cat dir "/am_reload_release.o"))
-             (f2 (run "Differential hot-reload release am_reload.o compile"
-                   (list clang-opt "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2"
-                         "-DALIEN_TOUCH_RELEASE" "-Iext/touch/core"
-                         "-c" "ext/touch/core/am_reload.c" "-o" rel-obj)))
-             (f3 (if (= f2 0)
-                   (audit-no-reload "Differential hot-reload release am_reload.o 0 symbols" rel-obj nil)
-                   1))
              (f4a (build-aln-obj "Differential hot-reload release" "tests/touch/c11/test_diff_reload_release.aln" "ffi,io" drr-o))
              (rel-srcs (cons drr-o (cons "tests/touch/touch_test_abi.c" (append (core-rel-link dir) (release-srcs adapter)))))
              (f4 (if (= f4a 0)
@@ -1681,7 +1696,7 @@
              (f6 (if (= f4 0)
                    (audit-no-reload "Differential hot-reload release binary 0 symbols" rel nil)
                    1)))
-        (+ f1 (+ f2 (+ f3 (+ f4 (+ f5 f6)))))))))
+        (+ f1 (+ f4 (+ f5 f6)))))))
 
 ;; Forward successful children's skip lines using the same prefix as collect-skips-lines.
 (def- surface-regress-skips ((lines (list str)) (skipped bool)) -> bool !io
@@ -2011,7 +2026,7 @@
                         "-DALIEN_TOUCH_RELEASE" "-DALIEN_TOUCH_AOT_ONLY" "-DAM_TEST_WITH_IOS"
                         "-Iext/touch/core" "-Iext/touch/ios"))
              ;; Links am_rt_leaf_s.als without am_vm_leaf_s.als (0 VM verifier/interpreter)
-             ;; and deliberately omits am_reload.c to certify zero-VM AOT-only linking!
+             ;; and deliberately omits the reload objects to certify zero-VM AOT-only linking!
              (core-ios (append (list "ext/touch/core/am_runtime.c")
                                (append (core-leaf-objs dir) (release-srcs (ios-adapter dir)))))
              (srcs (append core-ios (list ambs-o "tests/touch/touch_test_abi.c")))

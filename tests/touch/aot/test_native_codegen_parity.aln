@@ -303,7 +303,7 @@
     (let* ((v1-amst (extract-turn0-amst (cat work-dir "/edge_migrate_v1/c11.atob")))
            (v2-amst (extract-turn0-amst (cat work-dir "/edge_migrate_seed/c11.atob")))
            ;; Every tap opens a timer, so the ids in the trace pin the counter a
-           ;; migration must carry across, just as am_reload.c carries it. The
+           ;; migration must carry across, just as am_reload_s.als carries it. The
            ;; timer open at each migration answers late afterwards: in a normal
            ;; turn under its old epoch and under the new one, and once in
            ;; quarantine, where the engine refuses it outright. A corrupt

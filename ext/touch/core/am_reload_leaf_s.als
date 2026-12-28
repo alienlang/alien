@@ -1,11 +1,5 @@
-;;; Allocation-free development reload policy. Only wire bytes, scalar fields
-;;; and caller-owned work arrays cross this boundary. C owns the runtime objects,
-;;; the calls across the SHA-256 leaf boundary, and turn effects.
-;;;
-;;; The client sends nonce_c[16], seq:u64, body_len:u32, HMAC[32], then AMBC.
-;;; Its MAC covers the client prefix below plus SHA-256(AMBC). The reply MAC
-;;; covers the host prefix with a signed status in place of body_len. The C
-;;; adapter consumes the challenge before checking either the body or the MAC.
+;;; Allocation-free development reload policy. Only wire bytes, scalar fields and caller-owned work arrays cross this
+;;; boundary. am_reload_s.als owns the runtime objects, the calls across the SHA-256 leaf boundary, and turn effects.
 ;;;
 ;;; AMDP v1 is little-endian (lib/touch/inc_compile.aln writes it):
 ;;;   [0..3] magic 0x50444D41 "AMDP"   [4..5] version 1        [6..7] flags 0
@@ -66,7 +60,7 @@
     (return 0)))
 
 ;; Index replacement functions and compute the final word count. The base table and
-;; its count come from am_reload_s_base. The C caller supplies a zeroed offset table.
+;; its count come from am_reload_s_base. The caller supplies a zeroed offset table.
 (def am_reload_s_patch_words ((patch (slice u8)) (pos i64) (fns (slice u8)) (count i64)
                              (base_words i64) (offsets (ptr u32 mut))) -> i64
   (let ((end i64 (len patch)) (p i64 pos) (words i64 base_words))
@@ -132,63 +126,6 @@
       (set! hash (shl hash 4))
       (set! i (+ i 1)))
     (return i)))
-
-;; Return the advertised AMBC size. The socket preflight admits a bare header;
-;; request verification also requires the exact body length and reads its sequence.
-(def am_reload_s_request ((req (slice u8)) (exact i64) (seq (ptr u64 mut))) -> i64
-  (if (or (slice-null? req) (< (len req) 60)) (return -1))
-  (let ((body i64 (load-u32 req 24)))
-    (if (u> (- body 80) 4194224) (return -1))
-    (if (!= exact 0)
-      (progn
-        (if (!= (len req) (+ 60 body)) (return -1))
-        (ptr-put-u64! seq 0 (load-u64 req 16))))
-    (return body)))
-
-;; Apply the RFC 2104 inner or outer pad in place. The second pass changes
-;; the inner pad into the outer one using their XOR, 0x6a.
-(def am_reload_s_hmac_pad ((pad (slice u8 mut)) (outer i64)) -> i64
-  (slice-sub key pad 0 64)
-  (let ((i i64 0) (mask i64 (if (= outer 0) 0x3636363636363636 0x6a6a6a6a6a6a6a6a)))
-    (while (< i 64)
-      (put-u64! key i (bit-xor (load-u64 key i) mask))
-      (set! i (+ i 8))))
-  (return 0))
-
-;; Erase all keyed state, including the SHA schedule and final block.
-(def am_reload_s_hmac_wipe ((pad (slice u8 mut)) (inner (slice u8 mut)) (work (slice u8 mut))
-                            (tail (slice u8 mut))) -> i64
-  (secure-wipe! inner)
-  (secure-wipe! pad)
-  (secure-wipe! tail)
-  (secure-wipe! work)
-  (return 0))
-
-;; Write the common HMAC input prefix in wire order. The client appends SHA-256(AMBC).
-(def am_reload_s_mac_prefix ((msg (slice u8 mut)) (host (slice u8)) (client (slice u8))
-                             (seq i64) (word i64) (reply i64)) -> i64
-  (slice-sub prefix msg 0 60)
-  ;; Two little-endian ASCII words, with no terminating NUL.
-  (put-u64! prefix 0 4706063996240612673)
-  (put-u64! prefix 8 (if (= reply 0) 3555078743959743812 3555078722485235012))
-  (slice-memcpy! prefix 16 host 0 16)
-  (slice-memcpy! prefix 32 client 0 16)
-  (put-u64! prefix 48 seq)
-  (put-u32! prefix 56 (bit-and word 4294967295))
-  (return 0))
-
-;; Compare all 32 digest bytes before exposing a sequence error. Only a valid,
-;; strictly newer unsigned sequence updates the caller's last-sequence field.
-(def am_reload_s_auth ((req (slice u8)) (mac (slice u8)) (seq i64) (last (ptr u64 mut))) -> i64
-  (if (or (slice-null? req) (slice-null? mac) (< (len req) 60) (< (len mac) 32)) (return -1))
-  (let ((diff i64 0) (i i64 0))
-    (while (< i 32)
-      (set! diff (bit-or diff (bit-xor (at req (+ 28 i)) (at mac i))))
-      (set! i (+ i 1)))
-    (if (!= diff 0) (return -28)))
-  (if (u<= seq (ptr-load-u64 last 0)) (return -29))
-  (ptr-put-u64! last 0 seq)
-  (return 0))
 
 ;; The decoded batch supplies an event-kind bitset and the two raw kinds.
 ;; An absent batch uses bytes=0. A required INSETS pair shares a sequence and time.

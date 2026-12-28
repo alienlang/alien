@@ -1,10 +1,10 @@
 ;;; AlienTouch dev-only hot-reload Typed Alien-S leaf (`lib/touch/am_core_reload_leaf_s.aln`): the
 ;;; AMDP patch walk and rebuilt-AMBC writer, and the AMSD descriptor walks of State migration.
 ;;; Freestanding zero-GC C-ABI (`--alien-s --hidden`, 0 UND, STV_HIDDEN / N_PEXT).
-;;; Linked ONLY into non-release builds that compile `ext/touch/core/am_reload.c`;
+;;; Linked ONLY into non-release builds, with `ext/touch/core/am_reload_s.als`;
 ;;; omitted completely from `-DALIEN_TOUCH_RELEASE` / `-DALIEN_TOUCH_AOT_ONLY` links.
 
-;; AMDP plan shared with am_reload.c: the eleven words am_reload_s_base fills, then the patch cursor and totals. C
+;; AMDP plan shared with am_reload_s.als: the eleven words am_reload_s_base fills, then the patch cursor and totals. C
 ;; appends the per-function patch offset table (0 = keep the base function) right after the last word.
 (struct-layout AmReloadPlan
   (const_count u32)
@@ -236,7 +236,7 @@
           (set! round (- round 1)))))
     (return 0)))
 
-;; Migration block at the start of `st`. am_reload.c fills the first nine words: the frame arena's address and used
+;; Migration block at the start of `st`. am_reload_s.als fills the first nine words: the frame arena's address and used
 ;; bytes, the work budget, the kept and defaulted counts, the old AMST value (replaced by the result), its default, the
 ;; root type offset and the type count. `flat` is the last default block that can be copied, or -1, `old` the arena use
 ;; before migration, and `ctor_key` the last default constructor, for type `ctor_type`.
@@ -256,7 +256,7 @@
   (ctor_key i64))
 
 ;; One open container; the frame of depth 1..64 starts at depth * (sizeof RlFrame) in `st`. Both structs have 13 words,
-;; like the array in am_reload.c. `i` and `n` are the current and total bytes of its child values at `vals`, 8 a child.
+;; like the array in am_reload_s.als. `i` and `n` are the current and total bytes of its child values at `vals`, 8 a child.
 ;; `src` is its old elements or name pairs (`pn` of them, in hash table `ht` or -1), `defs` its default fields or -1,
 ;; `old` the current child's old value slot or -1, and `next` the pair to try first or -1. `kind` is the AMSD tag, plus
 ;; 8 for a default being built. `wait` is 1 while the current child's default is built.

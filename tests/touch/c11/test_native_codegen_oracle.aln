@@ -577,7 +577,7 @@
              (w-u8 t (abi-off "AmTurn" "want_full_reset") 1)
              (w-u8 t (abi-off "AmTurn" "is_reload") 1)
              ;; Open effects close, but the counter am_turn_begin staged runs on,
-             ;; as it does in am_reload.c: State may name an earlier effect.
+             ;; as it does in am_reload_s.als: State may name an earlier effect.
              (w-u32 t (abi-off "AmTurn" "pending_async_count") 0)
              (fc/c-am-ctx-setup app (app-ctx app) slot)
              (let* ((ost (out-nil))

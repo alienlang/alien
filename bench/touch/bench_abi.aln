@@ -490,6 +490,8 @@
         (vec "am_reconcile_leaf_s" "ext/touch/core/am_reconcile_leaf_s.als" "-O2")
         (vec "am_reload_leaf_s" "ext/touch/core/am_reload_leaf_s.als" "-Os")
         (vec "am_runtime_leaf_s" "ext/touch/core/am_runtime_leaf_s.als" "-O2")
+        (vec "am_reload_s" "ext/touch/core/am_reload_s.als" "-O2")
+        (vec "am_reload_auth_s" "ext/touch/core/am_reload_auth_s.als" "-O2")
         (vec "am_vm_leaf_s" "ext/touch/core/am_vm_leaf_s.als" "-O2")
         (vec "am_codec_leaf_s" "ext/touch/core/am_codec_leaf_s.als" "-Os")
         (vec "am_ambp_stream" "ext/touch/core/am_ambp_stream.als" "-Os")
@@ -876,7 +878,7 @@
 
 ;; Core C sources for linking app hosts and engine drivers.
 (def- babi-core-c () -> (list str)
-  (list "ext/touch/core/am_reload.c" "ext/touch/core/am_runtime.c"))
+  (list "ext/touch/core/am_runtime.c"))
 
 ;; Build and verify app_first_frame and app_turns (AOT + VM fallback) end-to-end plus Valgrind 0xb4.
 (def- babi-test-app-e2e ((cc str) (tgt str) (dir str) (core-leaves (list str)) (w5-c str) (w5-ambc str) (vg (? str)))
@@ -1002,11 +1004,11 @@
            (+ f-neg f-cross f-hdr-neg f-chk)
            (let* ((f-anim (babi-test-anim-e2e cc tgt dir vg))
                   (all-leaves (babi-build-leaves dir tgt (babi-leaf-specs) nil))
-                  (core-leaves (babi-take all-leaves 11 nil))
+                  (core-leaves (babi-take all-leaves 13 nil))
                   (w5-c (cat dir "/w5.c"))
                   (w5-ambc (cat dir "/w5.ambc"))
                   (w1-ambc (cat dir "/w1.ambc"))
-                  (w-ok (and (fx= (len all-leaves) 13)
+                  (w-ok (and (fx= (len all-leaves) (len (babi-leaf-specs)))
                              (babi-run-ok? (list "build/alien-run" "--no-cache" "--lib-dir" "lib"
                                                  "examples/touch/emit_aot.aln"
                                                  "bench/touch/workloads/w5_chat60.aln" w5-c "app")

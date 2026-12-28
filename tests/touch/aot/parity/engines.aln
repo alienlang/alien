@@ -112,8 +112,7 @@
 
   ;; Core C11 runtime source files linked into every oracle binary.
   (def oracle-core-srcs () -> (list str)
-    (list "ext/touch/core/am_reload.c"
-          "ext/touch/core/am_runtime.c"))
+    (list "ext/touch/core/am_runtime.c"))
 
   ;; Typed Alien-S leaf specs compiled once per target triple.
   (def- leaf-obj-specs () -> (list (vec str))
@@ -123,13 +122,15 @@
           (vec "am_layout_leaf_s" "ext/touch/core/am_layout_leaf_s.als" "-O2")
           (vec "am_reconcile_leaf_s" "ext/touch/core/am_reconcile_leaf_s.als" "-O2")
           (vec "am_reload_leaf_s" "ext/touch/core/am_reload_leaf_s.als" "-Os")
+          (vec "am_reload_s" "ext/touch/core/am_reload_s.als" "-O2")
+          (vec "am_reload_auth_s" "ext/touch/core/am_reload_auth_s.als" "-O2")
           (vec "am_vm_leaf_s" "ext/touch/core/am_vm_leaf_s.als" "-O2")
           (vec "am_codec_leaf_s" "ext/touch/core/am_codec_leaf_s.als" "-Os")
           (vec "am_rt_leaf_s" "ext/touch/core/am_rt_leaf_s.als" "-Os")
           (vec "am_runtime_leaf_s" "ext/touch/core/am_runtime_leaf_s.als" "-O2")
           (vec "am_ambp_stream" "ext/touch/core/am_ambp_stream.als" "-Os")))
 
-  ;; Build (jobs . out-paths) for compiling all 10 Typed Alien-S leaf objects for `tgt`.
+  ;; Build (jobs . out-paths) for compiling all 13 Typed Alien-S leaf objects for `tgt`.
   (def- leaf-compile-jobs ((dir str) (tgt str) (specs (list (vec str)))
                            (jobs (list SubJob)) (outs (list str))) -> (pair (list SubJob) (list str))
     (if (null specs)
@@ -142,7 +143,7 @@
                         "--file" (at sp 1) "--out-obj" out)))))
         (leaf-compile-jobs dir tgt (cdr specs) (cons j jobs) (cons out outs)))))
 
-  ;; Build (jobs . out-paths) for compiling the 3 invariant C11 runtime translation units once per target.
+  ;; Build (jobs . out-paths) for compiling the 2 invariant C11 runtime translation units once per target.
   (def- core-c-compile-jobs ((dir str) (tag str) (cc-base (list str)) (srcs (list str)) (idx i64)
                              (jobs (list SubJob)) (outs (list str))) -> (pair (list SubJob) (list str))
     (if (null srcs)
@@ -153,7 +154,7 @@
                   (append cc-base (list "-c" src "-o" out)))))
         (core-c-compile-jobs dir tag cc-base (cdr srcs) (fx+ idx 1) (cons j jobs) (cons out outs)))))
 
-  ;; Compile all 16 shared host oracle objects in one parallel pool, link oracle_ambc, and return (oracle_ambc . host-aot-objs).
+  ;; Compile all 17 shared host oracle objects in one parallel pool, link oracle_ambc, and return (oracle_ambc . host-aot-objs).
   (def build-host-oracles ((dir str)) -> (pair str (list str)) (!io !fs-ro !exec !actors !try)
     (let* ((tgt (core-host-target))
            (leaves (leaf-compile-jobs dir tgt (leaf-obj-specs) nil nil))
@@ -176,7 +177,7 @@
                       "compile AMBC oracle")))
       (cons oracle-ambc (cons oracle-o (cons abi-aot-o common-tail)))))
 
-  ;; Compile all 15 shared aarch64-linux oracle objects in one parallel pool when ARM64 AOT parity is active.
+  ;; Compile all 16 shared aarch64-linux oracle objects in one parallel pool when ARM64 AOT parity is active.
   (def build-arm64-aot-objs ((dir str) (acc str)) -> (list str) (!io !fs-ro !exec !actors !try)
     (let* ((tgt "aarch64-linux")
            (leaves (leaf-compile-jobs dir tgt (leaf-obj-specs) nil nil))

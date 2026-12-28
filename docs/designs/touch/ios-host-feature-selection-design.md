@@ -564,7 +564,7 @@ errors in the host and reconciler. Flags can differ between translation units, s
 a trimmed host can meet a core that still has the virtual machine in it.
 `am_app_load_bytecode` therefore refuses dynamic code with `AM_ERR_CAP_DENIED`
 whenever the bound mask is trimmed, and the common reload dispatch in
-`am_reload.c` refuses it for plain, diff, authenticated, live and tape replay
+`am_reload_s.als` refuses it for plain, diff, authenticated, live and tape replay
 alike. The check doesn't depend on `ALIEN_TOUCH_AOT_ONLY` reaching the core.
 
 ### Raw patches and AMBS chunks
@@ -688,7 +688,7 @@ the full host. The reload methods, error HUD and
 gesture tape already compile out under AOT-only, which means an AOT-only Debug
 build can't load dynamic code either and may trim with the same selection as
 Release. That's where mismatches should surface. Its source list drops
-`am_reload.c` and the reload and VM leaves, since reload compiles out only under
+`am_reload_s.als`, `am_reload_auth_s.als` and the reload and VM leaves, since reload compiles out only under
 Release and otherwise needs the VM loader that AOT-only builds omit.
 
 The CLI default stays `all`. Flipping new packages to `auto` waits until the config
