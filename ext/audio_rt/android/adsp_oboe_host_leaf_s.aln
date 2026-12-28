@@ -1,5 +1,5 @@
-;;; Callback policy and telemetry for adsp_oboe_host.hpp. The C++ adapter owns SDK calls, the gate
-;;; atomics and render dispatch. Counters keep the relaxed order they had there.
+;;; Callback policy, relaxed telemetry, and stop/teardown signaling for adsp_oboe_host.hpp.
+;;; The C++ adapter owns SDK calls, gate atomics, and render dispatch.
 
 ;; Named view of the C struct. The adapter pins every field used here with static_assert.
 (struct-layout adsp_shim_stats
@@ -21,24 +21,28 @@
 ;; or 3=not ready. Low plan bits are stop=1, exit=2, mark-gap=4 and render=8. The bits above
 ;; them carry the number of samples to silence.
 (def adsp_s_oboe_admit ((st (slice u8 mut)) (gate i64) (validation i64) (frames i64) (chans i64) (gap i64)) -> i64
-  (call-leaf count st
-    (cond
-      ((= gate 0) (offsetof adsp_shim_stats callbacks_admitted))
-      ((= gate 1) (offsetof adsp_shim_stats callbacks_rejected_held))
-      ((= gate 2) (offsetof adsp_shim_stats callbacks_rejected_closed))
-      (t (offsetof adsp_shim_stats callbacks_rejected_unready)))
-    1)
+  (if (>= (len st) (sizeof adsp_shim_stats))
+    (atomic-xadd-u64! st
+      (cond
+        ((= gate 0) (offsetof adsp_shim_stats callbacks_admitted))
+        ((= gate 1) (offsetof adsp_shim_stats callbacks_rejected_held))
+        ((= gate 2) (offsetof adsp_shim_stats callbacks_rejected_closed))
+        (t (offsetof adsp_shim_stats callbacks_rejected_unready)))
+      1 :relaxed))
   (if (= gate 3) (return 1))
   (if (!= validation 0)
     (progn
-      (call-leaf count st
-        (if (= validation 1) (offsetof adsp_shim_stats callbacks_oversized) (offsetof adsp_shim_stats callbacks_bad_buffers))
-        1)
+      (if (>= (len st) (sizeof adsp_shim_stats))
+        (atomic-xadd-u64! st
+          (if (= validation 1) (offsetof adsp_shim_stats callbacks_oversized) (offsetof adsp_shim_stats callbacks_bad_buffers))
+          1 :relaxed))
       (return (if (= gate 0) 7 1))))
   (if (= gate 1) (return 1))
   (if (= gate 2) (return (shl (* frames chans) 4)))
   (if (= frames 0) (return (if (= gap 0) 2 6)))
-  (if (!= gap 0) (call-leaf count st (offsetof adsp_shim_stats gap_frames_marked) 1))
+  (if (!= gap 0)
+    (if (>= (len st) (sizeof adsp_shim_stats))
+      (atomic-xadd-u64! st (offsetof adsp_shim_stats gap_frames_marked) 1 :relaxed)))
   (return 10))
 
 ;; Record a render and plan its exit. A failure silences the whole admitted span and leaves a GAP.
@@ -47,6 +51,16 @@
     (progn (call-leaf count st (offsetof adsp_shim_stats frames_rendered) frames) (return 2)))
   (call-leaf count st (offsetof adsp_shim_stats chunk_errors) 1)
   (return (+ 6 (shl (* frames chans) 4))))
+
+;; Latch teardown after dispatch leaves the RT scope, or directly from the Oboe error callback.
+(def adsp_s_oboe_finish ((request (ptr u32 mut)) (plan i64)) -> i64
+  (let ((stop i64 (bit-and plan 1)))
+    (if (!= stop 0) (atomic-store-rel-u32! request 0 1))
+    (return stop)))
+
+;; Read the latched request on the control thread.
+(def adsp_s_oboe_teardown_requested ((request (ptr u32))) -> i64
+  (return (if (= (atomic-load-acq-u32 request 0) 0) 0 1)))
 
 ;; A quiesced gate is required before touching the stream. A missing stream needs no SDK call.
 (def adsp_s_oboe_close_begin ((quiesced i64) (has_stream i64)) -> i64

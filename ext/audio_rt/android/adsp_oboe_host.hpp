@@ -35,7 +35,7 @@ class OboeComparatorCallback
 
   int teardown_requested() const {
     if (alien_ctx_) return adsp_aa_ctx_teardown_requested(alien_ctx_);
-    return __atomic_load_n(&cpp_teardown_req_, __ATOMIC_ACQUIRE) != 0u;
+    return static_cast<int>(adsp_s_oboe_teardown_requested(&cpp_teardown_req_));
   }
 
   int32_t dispatch(void *d, int32_t n) { return dispatch_with_input(nullptr, d, n); }
@@ -43,10 +43,9 @@ class OboeComparatorCallback
   int32_t dispatch_with_input(const float *in_inter_opt, void *audio_data, int32_t num_frames) {
     if (alien_ctx_) return adsp_aa_data_callback_ex(alien_ctx_, in_inter_opt, audio_data, num_frames);
     ADSP_RT_SCOPE_ENTER();
-    const bool stop = !cpp_gate_ || cpp_run(audio_data, num_frames);
+    const auto plan = cpp_gate_ ? cpp_run(audio_data, num_frames) : ADSP_AA_STOP;
     ADSP_RT_SCOPE_LEAVE();
-    if (stop) cpp_request_teardown();
-    return stop ? ADSP_AA_STOP : ADSP_AA_CONTINUE;
+    return static_cast<int32_t>(adsp_s_oboe_finish(&cpp_teardown_req_, plan));
   }
 
 #ifdef ADSP_HAS_OBOE
@@ -57,7 +56,7 @@ class OboeComparatorCallback
 
   void onErrorBeforeClose(oboe::AudioStream *, oboe::Result error) override {
     if (alien_ctx_) adsp_aa_error_callback(alien_ctx_, static_cast<int32_t>(error));
-    else cpp_request_teardown();
+    else (void)adsp_s_oboe_finish(&cpp_teardown_req_, ADSP_AA_STOP);
   }
 #endif
 
@@ -71,8 +70,8 @@ class OboeComparatorCallback
     ADSP_RT_SCOPE_ENTER(); ADSP_RT_SCOPE_LEAVE();
   }
 
-  /* Gate decision and plan bits of adsp_s_oboe_admit and adsp_s_oboe_render_done. */
-  enum { NotReady = 3, Stop = 1, Exit = 2, MarkGap = 4, Render = 8, SampleShift = 4 };
+  /* Gate state and plan bits. */
+  enum { NotReady = 3, Exit = 2, MarkGap = 4, Render = 8, SampleShift = 4 };
   /* The leaf's layout, from its generated header, must match the C struct field by field. */
 #define ADSP_OBOE_PIN(field) (offsetof(struct adsp_shim_stats, field) == adsp_shim_stats_OFF_##field)
   static_assert(sizeof(struct adsp_shim_stats) == adsp_shim_stats_SIZEOF && ADSP_OBOE_PIN(callbacks_admitted) &&
@@ -83,10 +82,10 @@ class OboeComparatorCallback
                 ADSP_OBOE_PIN(min_callback_frames) && ADSP_OBOE_PIN(max_callback_frames),
                 "adsp_oboe_host_leaf_s.aln layout mismatch");
 #undef ADSP_OBOE_PIN
-  static_assert(ADSP_AA_MAX_CHANS == 32u && ADSP_OK == 0 && ADSP_GATE_ADMITTED == 0 && ADSP_GATE_HELD == 1 && ADSP_GATE_CLOSED == 2);
+  static_assert(ADSP_AA_MAX_CHANS == 32u && ADSP_OK == 0 && ADSP_AA_CONTINUE == 0 && ADSP_AA_STOP == 1 &&
+                ADSP_GATE_ADMITTED == 0 && ADSP_GATE_HELD == 1 && ADSP_GATE_CLOSED == 2);
 
-  /* Run one comparator callback and return whether the stream must stop. */
-  bool cpp_run(void *audio_data, int32_t num_frames) {
+  int64_t cpp_run(void *audio_data, int32_t num_frames) {
     int gate = NotReady, ve = 0, gap = 0;
     if (adsp_gate_is_ready(cpp_gate_)) {
       ve = adsp_aa_validate_cb(num_frames, cpp_h_max_, audio_data);
@@ -104,10 +103,8 @@ class OboeComparatorCallback
     if (auto samples = plan >> SampleShift) adsp_aa_zero_u32(static_cast<uint32_t *>(audio_data), 0, samples);
     if (plan & MarkGap) adsp_gate_mark_gap(cpp_gate_);
     if (plan & Exit) adsp_gate_exit(cpp_gate_);
-    return plan & Stop;
+    return plan;
   }
-
-  void cpp_request_teardown() { __atomic_store_n(&cpp_teardown_req_, 1u, __ATOMIC_RELEASE); }
 
   struct adsp_aa_ctx *alien_ctx_ = nullptr;
   CppRenderFn cpp_fn_ = nullptr;
