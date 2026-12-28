@@ -1,0 +1,81 @@
+;;; lib/data/protobuf_mods/pb_model.aln -- Raw 64-bit, wire, and IEEE-754 kernels for protobuf.
+;;;
+;;; Internal leaf sub-module imported by `data.protobuf`. Holds the stateless
+;;; kernels that only touch raw (hi i64) (lo i64) halves and unboxed
+;;; `(values ...)` multi-returns (varint and IEEE-754 codecs), primitives,
+;;; wire tags, and UTF-8. It never names a PbU64, PbOpts, PbMsg, or
+;;; PbVal record: those stay defined in the facade so caller `match` heads,
+;;; printed struct tags, and compiler-generated `*-p` predicates are native to
+;;; `data.protobuf`, and the facade converts raw halves at its wrapper
+;;; boundary. Exact `def-` to `def` cross-shard promotions for facade use:
+;;; none. Every exported helper here is a `def` written for this shard.
+
+(module data.protobuf_mods.pb_model
+  (export pb-max-field-number pb-hard-max-bytes pb-hard-max-depth pb-hard-max-fields
+          zigzag32-encode zigzag32-decode
+          varint-size-hilo encode-varint-hilo decode-varint-hilo pb-encode-tag
+          pb-valid-utf8? pb-f32-bits pb-f32-from-bits f64-bits-hilo f64-from-bits-hilo
+          pb-kind-name)
+
+  (import result :as res)
+  (import data.protobuf_wire)
+  (import data.protobuf_num)
+  (import data.protobuf_fast)
+
+  ;; Largest valid field number (2^29 - 1).
+  (def pb-max-field-number () -> i64 536870911)
+  ;; Hard ceiling of max-bytes and of every encoder output: the 64 MiB runtime string limit.
+  (def pb-hard-max-bytes () -> i64 67108864)
+  ;; Hard ceiling of max-depth: 100 nested messages, as in the reference C++ parser.
+  (def pb-hard-max-depth () -> i64 100)
+  ;; Hard ceiling of max-fields: records plus packed elements decoded in one message tree.
+  (def pb-hard-max-fields () -> i64 500000)
+
+  ;; ZigZag32 of the low 32 bits of any exact integer read as an int32 (non-integers give 0).
+  (def (zigzag32-encode a) ((n a)) -> i64 (zz32 (lo32-of n)))
+  ;; Inverse ZigZag32 of the low 32 bits of any exact integer, as a signed int32 (non-integers give 0).
+  (def (zigzag32-decode a) ((u a)) -> i64 (unzz32 (lo32-of u)))
+
+  ;; Varint length of a 64-bit value split as (hi . lo) (1..10).
+  (def varint-size-hilo ((hi i64) (lo i64)) -> i64
+    (vsize64 hi lo))
+  ;; Canonical varint bytes of a 64-bit value split as (hi . lo).
+  (def encode-varint-hilo ((hi i64) (lo i64)) -> str
+    (strbuf-to-str (put-v64 (strbuf-new 10) hi lo)))
+  ;; Decodes the varint at pos into (values hi lo next-pos); next-pos is negative
+  ;; on error (-100 for an out-of-range offset, otherwise a code-msg code).
+  (def (decode-varint-hilo a) ((s str) (pos a)) -> (values i64 i64 i64)
+    (if (or (not (numberp pos)) (< (int pos) 0) (> (int pos) (len s)))
+      (values 0 0 -100)
+      (rd-varint s (int pos) (len s))))
+  ;; Encodes a tag for a field number in 1..536870911 and a wire type in {0, 1, 2, 5} (any other value is an Err).
+  (def (pb-encode-tag a b) ((num a) (wt b)) -> (res/Result str str)
+    (cond
+      ((or (not (numberp num)) (< (int num) 1) (> (int num) 536870911)) (res/Err "protobuf: field number out of range"))
+      ((or (not (numberp wt)) (not (member (int wt) (list 0 1 2 5)))) (res/Err "protobuf: invalid wire type"))
+      (t (res/Ok (strbuf-to-str (put-v32 (strbuf-new 5) (fxor (fxshl (int num) 3) (int wt))))))))
+
+  ;; True when s is well-formed UTF-8 (RFC 3629 sequences, no overlongs or surrogates).
+  (def pb-valid-utf8? ((s str)) -> bool
+    (utf8-ok? s 0 (len s)))
+  ;; IEEE-754 binary64 bits of x split as (values hi lo); every NaN becomes the canonical quiet NaN.
+  (def f64-bits-hilo ((x f64)) -> (values i64 i64)
+    (f64-limbs x))
+  ;; Exact f64 of IEEE-754 binary64 bits split as (hi . lo) (NaN payloads collapse to the native quiet NaN).
+  (def f64-from-bits-hilo ((hi i64) (lo i64)) -> f64 (limbs-f64 hi lo))
+  ;; Exact f64 of the IEEE-754 binary32 bits in the low 32 bits of any exact integer (non-integers give 0.0;
+  ;; NaN payloads collapse to canonical quiet NaN 0x7ff8000000000000).
+  (def (pb-f32-from-bits a) ((b a)) -> f64
+    (if (numberp b)
+      (let ((v (f32-bits->f64 b)))
+        (if (f64= v v) v (bits->f64 9221120237041090560)))
+      0.0))
+  ;; IEEE-754 binary32 bits of x rounded to nearest-even; NaN becomes the canonical quiet NaN 0x7fc00000.
+  (def pb-f32-bits ((x f64)) -> i64
+    (if (f64= x x) (f64->f32-bits x) 2143289344))
+
+  ;; --- Field kinds (descriptor.proto TYPE_* numbers) ---
+  ;; Proto type name of a kind number ("message" and "enum" for 11 and 14, "unknown" for anything else).
+  (def (pb-kind-name a) ((k a)) -> str
+    (if (and (numberp k) (> (int k) 0) (< (int k) 19)) (kind-name (int k)) "unknown"))
+)
