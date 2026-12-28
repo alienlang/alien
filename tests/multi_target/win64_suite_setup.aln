@@ -1,0 +1,59 @@
+;;; Compatibility helpers for parity suites with custom build and run commands.
+
+(module win64_suite_setup
+  (import mt_test_helpers :only (rd-u32 rd-u64))
+  (import win64_parity_harness :as h)
+  (import sh :as sh)
+  (import str :as s)
+  (import toolchain.win64_suite_launch :as launch)
+  (export with-tool-env link framed exact?)
+
+  ;; Normalize legacy settings, but keep WIN64_RUN verbatim: only the empty string is unset in the harness.
+  ;; The caller checks legacy names not understood by the harness before supplying aliases here.
+  (def- tool-env ((aliases (list (pair str str))) (private bool)) -> h/Vars !exec
+    (let* ((names (list "ALIEN_WINE" "WINE" "WINESERVER" "WIN64_LINK" "LLD_LINK" "WIN64_LIBS" "WIN64_IMPORT_LIBS" "WINEPREFIX"))
+           (values (sh/getenv-many names)))
+      (settings names values aliases private)))
+
+  ;; At most one assignment per variable; a legacy alias is used only if the canonical setting is blank.
+  (def- settings ((names (list str)) (values (map str str)) (aliases (list (pair str str))) (private bool)) -> h/Vars
+    (if (null names) nil
+      (let* ((name (car names)) (v (get-or values name "")) (alias (assoc name aliases)) (rest (settings (cdr names) values aliases private)))
+        (cond ((and private (equal name "WINEPREFIX") (not (equal v ""))) (cons (cons name nil) rest))
+          ((and alias (equal (s/trim v) "")) (cons (cons name (cdr alias)) rest))
+          ((and (not (equal v "")) (equal (s/trim v) "")) (cons (cons name nil) rest))
+          (t rest)))))
+
+  ;; Only a compatibility invocation needs a new process environment. Use the same runner and the checkout the suite uses.
+  (def with-tool-env ((aliases (list (pair str str))) (private bool) (repo str) (script str) (args (list str))
+                      (body (fn () i64 (!io !fs !fs-ro !exec !actors !try)))) -> i64 (!io !fs !fs-ro !exec !actors !try)
+    (let ((vars (tool-env aliases private)))
+      (if (null vars) (funcall body) (launch/rerun repo script args vars))))
+
+  ;; SizeOfStackReserve is 72 bytes into the validated PE32+ optional header (itself 24 bytes after the PE signature).
+  (def- stack-reserve ((image str)) -> i64
+    (rd-u64 image (fx+ (rd-u32 image 60) 96)))
+
+  ;; Link objects and archives without sending lld-link flags to WIN64_LINK. A wrapper can translate WIN64_STACK_RESERVE
+  ;; (bytes) to its linker's option, e.g. -Wl,--stack,$WIN64_STACK_RESERVE for GCC, or already reserve that amount itself.
+  ;; With stack=0, leave the linker's default alone. Check the resulting PE for either route when a reserve is requested.
+  (def link ((env h/Env) (tools h/Tools) (obj str) (exe str) (extras (list str)) (stack i64)) -> h/Run (!fs-ro !exec !try)
+    (let* ((libs (h/tools-libs tools)) (wrapper (null libs)) (fresh (null (sys-lstat exe)))
+           (options (if (or wrapper (fx= stack 0)) nil (list (cat "/stack:" (str stack)))))
+           (vars (if (and wrapper (fx> stack 0)) (list (cons "WIN64_STACK_RESERVE" (str stack))) nil))
+           (argv (if wrapper (append (list obj exe) extras) (append options (list (cat "/out:" exe) obj) extras libs)))
+           (r (h/run-file env vars 60 (cat exe ".ld") (append (h/tools-linker tools) argv))))
+      (if (not (fx= (at r 0) 0)) r
+        (let* ((image (sh/read-file-or exe ""))
+               (why (cond ((not (and fresh (h/amd64-exe? image))) "linker did not write a new AMD64 executable with only the permitted Windows DLLs")
+                      ((and (fx> stack 0) (not (fx= (stack-reserve image) stack)))
+                       (cat "unexpected PE stack reserve: got " (str (stack-reserve image)) ", expected " (str stack) " bytes"))
+                      (t ""))))
+          (if (equal why "") r (vec 1 (at r 1) (cat (at r 2) why "\n")))))))
+
+  ;; Frame short or binary output without normalizing any byte. The harness needs a complete transcript for its negative control.
+  (def framed ((bytes str)) -> str
+    (cat bytes "\nwin64 parity: end of exact byte transcript (no normalization)\ncomplete\n"))
+
+  ;; Equality of arbitrary byte strings through the same comparator that the tampering control exercises.
+  (def exact? ((want str) (got str)) -> bool !io (h/same? (framed want) (framed got))))

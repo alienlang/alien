@@ -14,7 +14,8 @@
 ;;; [<option>...]`), or LLD_LINK (else lld-link on PATH) with WIN64_IMPORT_LIBS (space-separated files), WIN64_LIBS (their
 ;;; directory) or those of MinGW. TMPDIR is the parent of the scratch directory; its path may have no line feed. ALIEN_MT_JOBS
 ;;; says how many suites run at once: the more there are, the fewer compilers each one runs. Paths may be relative. An empty
-;;; variable is unset. One that names nothing usable is an error, never a skip and never a reason to use another tool.
+;;; variable is unset. WIN64_RUN is not trimmed: whitespace alone is an invalid program name, not an unset variable.
+;;; A variable that names nothing usable is an error, never a skip and never a reason to use another tool.
 ;;; Exit code: 0 when nothing failed, 1 after a failure, 2 for an unknown argument. With --no-skip, ALIEN_REQUIRE_WINE or CI=1,
 ;;; and with ALIEN_NO_SKIP unless CI is "true", a missing Windows tool and any other skip give 1 too. Hosted Linux CI sets both
 ;;; for every suite and has no Wine. Where a missing tool is no error, the harness counts a skip for it if the body did not, so a
@@ -32,7 +33,7 @@
           absolute find-tools wrong-names missing skips-fatal? strict? refuse run-file run-files wine-vars
           job-count compilers compile-all check-run check-compiled amd64-coff? amd64-exe? first-diff around same-bytes? same?
           tampered-ok tampering-refused? output references check-outputs link-all supervisor-script take-over parent-pid start-supervisor
-          stop-wine-via-supervisor stop-wine supervised finish suite-main)
+          stop-wine-via-supervisor stop-wine supervised finish suite-main suite-main-in)
   (export Guard make-guard guard-dir guard-prefix guard-mark guard-vars env-i tmpdir-fault own-server guard-script guarded guarded-main)
 
   ;; Exit code, output and errors of a command.
@@ -625,14 +626,20 @@
 
   ;; `in-scratch` with a new scratch directory that a supervisor makes and removes; without /proc, this process does. The suite
   ;; removes it too, so that it is gone when the suite ends. Wine gets a prefix only when all tools are there.
-  (def supervised ((caller str) (name str) (budget i64) (tools Tools) (body (fn (Env) (list i64) (!io !fs !fs-ro !exec !actors !try)))) -> (list i64) (!io !fs !fs-ro !exec !actors !try)
-    (let* ((until (fx+ (sys-wall-seconds) budget)) (given (absolute (sh/getenv-or "WINEPREFIX" ""))) (tmp (first-set (list "TMPDIR"))) (parent (absolute (if (equal tmp "") "/tmp" tmp)))
+  (def- supervised-in ((caller str) (name str) (budget i64) (tools Tools) (scratch-parent (? str)) (body (fn (Env) (list i64) (!io !fs !fs-ro !exec !actors !try)))) -> (list i64) (!io !fs !fs-ro !exec !actors !try)
+    (let* ((until (fx+ (sys-wall-seconds) budget)) (given (absolute (sh/getenv-or "WINEPREFIX" "")))
+           (parent (absolute (or scratch-parent (sh/getenv-or "TMPDIR" "/tmp"))))
+           (parent (if (equal parent "") "/tmp" parent))
            (ready (equal (missing tools) "")) (own (and ready (equal given "")))
            (at-dir (lambda ((dir str)) -> Env (make-env caller dir (cond (own (cat dir "-wine")) (ready given) (t "")) own until))))
       (if (equal caller "") (sh/with-temp-dir-in parent (cat "alien-" name) (lambda ((dir str)) -> (list i64) (in-scratch (at-dir dir) tools body)))
         (let* ((dir (start-supervisor caller (cat parent "/alien-" name ".XXXXXX") own (tools-server tools))) (st (in-scratch (at-dir dir) tools body)))
           (sh/rm-rf dir)
           st))))
+
+  ;; Run below TMPDIR, or /tmp when it is unset.
+  (def supervised ((caller str) (name str) (budget i64) (tools Tools) (body (fn (Env) (list i64) (!io !fs !fs-ro !exec !actors !try)))) -> (list i64) (!io !fs !fs-ro !exec !actors !try)
+    (supervised-in caller name budget tools nil body))
 
   ;; ---- Supervisor for a suite that starts its commands itself ----
 
@@ -868,9 +875,13 @@
         ((fx= (nth 2 st) 0) (tally3-skip st (if (equal (tools-no-linker tools) "") "running under Wine" "linking and running Windows programs") lacks))
         (t (print (cat "  [NOTE] no Windows program ran: " lacks " not found")) st))))
 
+  ;; Run below a specific scratch parent when a suite cannot use TMPDIR. Preflight still validates the caller's settings.
+  (def suite-main-in ((name str) (args (list str)) (budget i64) (scratch-parent (? str)) (body (fn (Env Tools) (list i64) (!io !fs !fs-ro !exec !actors !try)))) -> i64 (!io !fs !fs-ro !exec !actors !try)
+    (let* ((caller (parent-pid)) (tools (find-tools)) (strict (strict? args)) (code (refuse name args caller tools strict)))
+      (if (fx>= code 0) code
+        (finish name strict (with-skip (supervised-in caller name budget tools scratch-parent (lambda ((env Env)) -> (list i64) (funcall body env tools))) tools)))))
+
   ;; Exit code of the suite `name`_test.aln with the given arguments. Its commands have budget seconds, which must be less than
   ;; the 600 that run-mt-ci.aln gives each suite, to leave time to stop Wine.
   (def suite-main ((name str) (args (list str)) (budget i64) (body (fn (Env Tools) (list i64) (!io !fs !fs-ro !exec !actors !try)))) -> i64 (!io !fs !fs-ro !exec !actors !try)
-    (let* ((caller (parent-pid)) (tools (find-tools)) (strict (strict? args)) (code (refuse name args caller tools strict)))
-      (if (fx>= code 0) code
-        (finish name strict (with-skip (supervised caller name budget tools (lambda ((env Env)) -> (list i64) (funcall body env tools))) tools))))))
+    (suite-main-in name args budget nil body)))

@@ -447,7 +447,7 @@
                             "cat >bin/sockets <<'EOF'\n#!/usr/bin/env perl\nmy ($n, $end) = splice @ARGV, 0, 2; socketpair(my $r, my $w, 1, 1, 0) or die; my $p = fork // die;\n"
                             "if ($p) { close $r; open STDOUT, '>&', $w or die; $n < 2 or open STDERR, '>&', $w or die; exec @ARGV; die }\n"
                             "close $w; while (sysread $r, my $text, 4096) { syswrite STDOUT, $text } open my $f, '>', $end or die;\nEOF\n"
-                            "chmod 700 bin/* solo/* slow/* order/* build/alien")
+                            "chmod 700 bin/* solo/* slow/* order/* build/*")
                        "sh" (site env)) "") 0)))
 
 ;; Variables that select the stand-ins by relative paths, with this server.
@@ -811,6 +811,125 @@
            (nest (lambda ((st (list i64)) (name str) (sig str) (rc i64)) -> (list i64) (check-guard-end st env name sig rc vars nil (list "guard-nest") ""))))
       (nest (nest st6 "SIGTERM for the outer of two supervisors" "guard-TERM" 143) "SIGKILL for the outer of two supervisors" "guard-KILL" 1))))
 
+;; ---- Compatibility launcher ----
+
+;; A small script for cold starts and for killing just one process. The hold command and its worker ignore TERM.
+(def- launch-fixture () -> str
+  (cat "(import sh :as sh)\n(import win64_parity_harness :as h)\n(import win64_suite_setup :as setup)\n(import toolchain.win64_suite_launch :as launch)\n"
+       "(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)\n"
+       "  (let ((args (cdr (sys-argv))))\n"
+       "    (if (member (car args) (list \"hold\" \"leave\"))\n"
+       "      (launch/forward (list \"/bin/sh\" \"-c\" \"trap '' TERM; env -i sleep 60 & echo $$ $! >\\\"$1\\\"; [ $2 = leave ] || wait\" \"sh\" (nth 1 args) (car args)) nil)\n"
+       "      (setup/with-tool-env nil t \".\" (sh/getenv-or \"ALIEN_SCRIPT_PATH\" \"\") args (lambda () -> i64\n"
+       "        (cond ((equal args (list \"cold\" \"two words\")) (if (equal (sh/getenv-or \"WINEPREFIX\" \"\") \"\") (progn (print \"cold ok\") 0) 1))\n"
+       "              ((null (h/wrong-names)) (print (h/tools-runner (h/find-tools))) 0)\n"
+       "              (t (print (car (h/wrong-names))) 1)))))))\n"))
+
+;; Start from one empty cache, simultaneously, and check every child's status and exact output.
+(def- cold-script () -> str
+  (cat "dir=$1; shift; export ALIEN_SCRIPT_CACHE=$dir/cold-cache; mkdir -m 700 \"$ALIEN_SCRIPT_CACHE\" || exit 1\n"
+       "i=0 pids=; while [ $i -lt 20 ]; do \"$@\" cold 'two words' >\"$dir/cold-$i.out\" 2>\"$dir/cold-$i.err\" & pids=\"$pids $!\"; i=$((i+1)); done\n"
+       "i=0 pass=0; for p in $pids; do\n"
+       "  if wait \"$p\" && [ \"$(cat \"$dir/cold-$i.out\")\" = 'cold ok' ] && [ ! -s \"$dir/cold-$i.err\" ]; then pass=$((pass+1));\n"
+       "  else cat \"$dir/cold-$i.out\" \"$dir/cold-$i.err\"; fi; i=$((i+1)); done\n"
+       "echo \"$pass/20 cold starts passed\"; [ $pass -eq 20 ]"))
+
+;; The ready file identifies the private group and a TERM-resistant worker. Check that both were live there before killing
+;; only alien-run (or letting the group leader exit), and that no live process remains in their group within five seconds.
+(def- launch-cancel-script () -> str
+  (cat "ready=$1 mode=$2; shift 2; \"$@\" \"$mode\" \"$ready\" & launcher=$!\n"
+       "n=0; until [ -s \"$ready\" ]; do kill -0 \"$launcher\" && [ $n -lt 250 ] || exit 1; sleep 0.02; n=$((n+1)); done\n"
+       "read -r group worker <\"$ready\"; [ \"$group\" != \"$launcher\" ] || exit 2\n"
+       "live() { grep -qsE \"[)] [^ZXx] [0-9]+ $group $group [^)]*\\$\" \"$@\"; }\n"
+       "if [ \"$mode\" = hold ]; then\n"
+       "  live \"/proc/$group/stat\" && live \"/proc/$worker/stat\" || exit 3; kill -s KILL \"$launcher\"; want=137\n"
+       "else want=0; fi\n"
+       "wait \"$launcher\"; [ $? -eq $want ] || exit 4\n"
+       "n=0; while live /proc/[0-9]*/stat; do [ $n -lt 100 ] || { echo \"group $group is still live\"; exit 5; }; sleep 0.05; n=$((n+1)); done"))
+
+;; Exercise compatibility re-entry with the harness runner policy and both exits that require group cleanup.
+(def- check-launch ((st (list i64)) (env h/Env)) -> (list i64) (!io !fs !fs-ro !exec !try)
+  (let* ((dir (h/env-dir env)) (script (cat dir "/compat.aln"))
+         (cmd (list "build/alien-run" "--lib-dir" "lib" "--lib-dir" "tests/multi_target" script))
+         (vars (list (cons "WINEPREFIX" (cat dir "/unused-prefix")) (cons "ALIEN_WINE" (cat (site env) "/bin/wine"))))
+         (_w (write-file script (launch-fixture)))
+         (cold (h/run-file env (child-vars env vars) 90 (cat dir "/cold") (append (list "/bin/sh" "-c" (cold-script) "sh" dir) cmd)))
+         (probe (lambda ((run str) (tag str)) -> h/Run
+                  (h/run-file env (child-vars env (cons (cons "WIN64_RUN" run) vars)) 30 (cat dir "/" tag) (append cmd (list "probe")))))
+         (empty (probe "" "empty-runner")) (blank (probe "  \t" "blank-runner"))
+         (cancel (lambda ((mode str)) -> h/Run
+                   (let ((base (cat dir "/launch-" mode)))
+                     (h/run-file env (child-vars env nil) 30 base (append (list "/bin/sh" "-c" (launch-cancel-script) "sh" (cat base ".ready") mode) cmd)))))
+         (st1 (h/check-run st "20/20 concurrent cold starts forward arguments and status" cold))
+         (st2 (tally3-check st1 "empty WIN64_RUN falls back, but whitespace is rejected after re-entry"
+                (and (fx= (at empty 0) 0) (equal (s/trim (at empty 1)) (cdr (nth 1 vars)))
+                     (fx= (at blank 0) 1) (s/contains (at blank 1) "WIN64_RUN names ")))))
+    (h/check-run (h/check-run st2 "SIGKILL to just alien-run stops the forwarded group" (cancel "hold"))
+      "the forwarded leader exiting stops its remaining group" (cancel "leave"))))
+
+;; The public suite paths below the multi-target root, in closed re-entry table order.
+(def- reentry-suites () -> (list (pair str str))
+  (list (cons "native-host" "platforms/win64_native_host_test.aln") (cons "cache" "toolchain/win64_cache_pkg_test.aln")
+    (cons "fallocate" "win64_parity/win64_fallocate_keep_size_test.aln")))
+
+;; Install real tools outside the checkout and plant decoys for PATH, ALIEN_RUN and either checkout's build directory.
+;; The alternate native suite needs both of its own library roots and emits a distinct usage line on re-entry only.
+(def- reentry-site ((env h/Env) (repo str)) -> bool (!fs !fs-ro !exec !try)
+  (let* ((dir (h/env-dir env)) (here (site env)) (checkout (cat dir "/checkout")) (other (cat dir "/other"))
+         (mt (cat other "/tests/multi_target")) (markers "#!/bin/sh\nprintf '%s\\n' \"$0\" >>\"$REENTRY_DECOY_LOG\"\nexit 97\n"))
+    (sh/mkdir-p (cat mt "/platforms"))
+    (sh/mkdir-p (cat other "/lib"))
+    (write-file (cat other "/lib/reentry_lib.aln") "(module reentry_lib (export label) (def label () -> str \"alternate \"))\n")
+    (write-file (cat mt "/reentry_mt.aln") "(module reentry_mt (export label) (def label () -> str \"checkout\"))\n")
+    (write-file (cat mt "/" (cdr (car (reentry-suites))))
+      (cat "(import reentry_lib :as lib)\n(import reentry_mt :as mt)\n"
+           "(def xa-cli-main () -> i64 (!io !exec)\n"
+           "  (if (and (equal (cdr (sys-argv)) (list \"--bogus\"))\n"
+           "           (fx= (at (sys-exec (list \"/bin/sh\" \"-c\" \"[ -z \\\"${WINEPREFIX+x}\\\" ]\") \"\") 0) 0))\n"
+           "    (progn (print-err (cat \"usage: win64_native_host_test.aln [--no-skip] from \" (lib/label) (mt/label))) 2) 1))\n"))
+    (fx= (at (sh/exec-cmd (list "/bin/sh" "-ec"
+                    (cat "d=$1 r=$2 site=$3; mkdir -p \"$d/install/bin\" \"$d/checkout/build\" \"$d/checkout/tests\" \"$d/other/build\"\n"
+                         "for n in alien-run alien alien-compiler; do cp \"$r/build/$n\" \"$d/install/bin/$n\"; done\n"
+                         "cp -R --reflink=auto \"$r/lib\" \"$d/checkout/lib\"; cp -R --reflink=auto \"$r/tests/multi_target\" \"$d/checkout/tests/\"\n"
+                         "for b in \"$d/checkout/build\" \"$d/other/build\" \"$site/build\"; do printf %s \"$4\" >\"$b/alien-run\"; chmod 700 \"$b/alien-run\"; done\n")
+                    "sh" dir repo here markers) "") 0) 0)))
+
+;; Every row starts with WINEPREFIX and must reach the intended suite's usage without ever running a decoy.
+(def- reentry-row ((st (list i64)) (env h/Env) (name str) (cwd str) (repo (? str)) (installed bool) (cmd (list str)) (usage str)) -> (list i64) (!io !fs-ro !exec !try)
+  (let* ((dir (h/env-dir env)) (base (cat dir "/reentry-" (s/replace-all (s/replace-all name "/" "-") " " "-"))) (log (cat base ".decoy"))
+         (decoys (cat dir "/other/build")) (path (cat (if installed (cat dir "/install/bin:") "") decoys ":" (sh/getenv-or "PATH" "/usr/bin:/bin")))
+         (vars (list (cons "WINEPREFIX" (cat dir "/unused-prefix")) (cons "ALIEN_REPO" repo) (cons "PATH" path)
+                 (cons "ALIEN_RUN" (cat decoys "/alien-run")) (cons "REENTRY_DECOY_LOG" log)))
+         (r (h/run-file env (child-vars env vars) 60 base (append (list "env" "-C" cwd) cmd)))
+         (ok (and (fx= (at r 0) 2) (s/contains (at r 2) usage) (null (sys-lstat log)))))
+    (if ok nil (print (cat "    rc=" (str (at r 0)) " decoy=" (sh/read-file-or log "none\n") (at r 1) (at r 2))))
+    (tally3-check st (cat "re-entry " name " (exit 2, no decoy)") ok)))
+
+;; The three suites share the first four rows. The cache entry deliberately starts with only its original lib argument.
+(def- reentry-suite ((st (list i64)) (env h/Env) (repo str) (suite (pair str str))) -> (list i64) (!io !fs-ro !exec !try)
+  (let* ((name (car suite)) (file (cat "tests/multi_target/" (cdr suite))) (dir (h/env-dir env)) (checkout (cat dir "/checkout")) (other (cat dir "/other"))
+         (cmd (list "build/alien-run" "--lib-dir" "lib")) (cmd (if (equal name "cache") cmd (append cmd (list "--lib-dir" "tests/multi_target"))))
+         (cmd (append cmd (list file "--bogus"))) (usage (cat "usage: " (sh/basename file) " [--no-skip]"))
+         (s1 (reentry-row st env (cat name " 1 checkout build") repo nil nil cmd usage))
+         (s2 (reentry-row s1 env (cat name " 2 installed PATH shebang") checkout nil t (list file "--bogus") usage))
+         (s3 (if (equal name "native-host")
+               (reentry-row s2 env (cat name " 3 alternate ALIEN_REPO") checkout other nil (cons (cat repo "/" (car cmd)) (cdr cmd))
+                 (cat usage " from alternate checkout"))
+               (reentry-row s2 env (cat name " 3 ignores alternate ALIEN_REPO") repo other nil cmd usage))))
+    (reentry-row s3 env (cat name " 4 empty ALIEN_REPO") repo "" nil cmd usage)))
+
+;; Native-host alone supports launching outside the selected checkout, even when the working directory has a decoy.
+(def- check-reentry ((st (list i64)) (env h/Env)) -> (list i64) (!io !fs !fs-ro !exec !try)
+  (let* ((repo (or (sh/cwd) "")) (suites (reentry-suites))
+         (ready (reentry-site env repo)) (s0 (tally3-check st "re-entry fixtures are ready" ready)))
+    (if (not ready) s0
+      (let* ((s1 (reentry-suite (reentry-suite (reentry-suite s0 env repo (car suites)) env repo (nth 1 suites)) env repo (nth 2 suites)))
+             (cmd (list (cat repo "/build/alien-run") "--lib-dir" (cat repo "/lib") "--lib-dir" (cat repo "/tests/multi_target")
+                    (cat repo "/tests/multi_target/" (cdr (car suites))) "--bogus"))
+             (usage "usage: win64_native_host_test.aln [--no-skip]")
+             (s2 (reentry-row s1 env "native-host 5 from /tmp with ALIEN_REPO" "/tmp" repo nil cmd usage)))
+        (reentry-row s2 env "native-host 6 from decoy checkout with ALIEN_REPO" (site env) repo nil cmd usage)))))
+
 ;; ---- Real programs ----
 
 ;; Check that `check-outputs` fails for each output that a runner has damaged, and says where, also behind a build that passes.
@@ -893,7 +1012,7 @@
          (st5 (tally3-check st4 "only CI=true keeps a missing Windows tool a skip under ALIEN_NO_SKIP" (policy-ok (policy-rows))))
          (st6 (tally3-check st5 "more suites beside each other mean fewer compilers in each" (jobs-ok (jobs-rows))))
          (st7 (tally3-check st6 "the stand-ins can be made" (fx= (make-site env) 0))))
-    (check-programs (check-guards (check-supervisor (check-tools (check-messages (check-commands st7 env) env) env) env) env) env tools)))
+    (check-programs (check-guards (check-supervisor (check-tools (check-messages (check-commands (check-launch (check-reentry st7 env) env) env) env) env) env) env) env tools)))
 
 ;; Exit code as for every suite of the harness, or that of a copy.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
