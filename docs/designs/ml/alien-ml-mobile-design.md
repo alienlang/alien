@@ -34,6 +34,7 @@ Sections 0-14, then [Appendix A. Byte Layouts](#appendix-a-byte-layouts), [Appen
 
 - **Packer (`lib/ml_mobile/`, `--caps none` core):** streams checkpoints, repacks weights to target layout, emits `PLAN` + `MEMPLAN`, runs the pure checker before writing `.ampk`.
 - **Executor (`ext/ml_mobile/`, C11 + freestanding Typed Alien-S leaves):** validates untrusted `.ampk`, admits and zero-fills one slab, runs a static thread pool; public API in `ext/ml_mobile/ampk.h`. **Bindings** `lib/ml_mobile/rt.aln`: `!ffi` `extern-c` wrappers over small integer handles.
+- **Hosted FFI:** `lib/ml_mobile/rt_native.aln` marshals inputs and releases temporary native buffers in the same frame before any Alien function call. The hex image adapter decodes a full RGB8 buffer, up to 50,331,648 bytes at 4096 x 4096. `ext/ml_mobile/ampk_ffi_state_s.als` owns the generation-checked handle table and publishes the two process-lifetime POSIX TLS keys used for per-thread diagnostics. The little-endian LP64 binding stores each key in a separate zero-initialized eight-byte cell. Linux fills the low 32 bits and Darwin fills all 64 bits. Append, sample and decode reuse per-handle native scratch and perform no heap allocations on the hot path.
 - **References (`lib/ml_mobile/ref_*.aln`, `--caps none`):** bit-exact executable specification of Sections 5 and 7.7.
 
 ## 4. The AMPK v1 Package Format
@@ -72,7 +73,7 @@ All CPU tiers match `lib/ml_mobile/ref_*.aln` bit-for-bit on successful calls.
 
 ## 7. The Executor
 
-- **Sources:** C11/ObjC units in `ext/ml_mobile/`: `ampk.h`, `ampk_{fenv,open,ffi,run,pool,sample,tok,whisper,audio,image,wasm,wasi}.c`, `ampk_tier_{scalar,neon,dotprod,i8mm,wasm,wasm_relaxed}.c`, `ampk_{metal,apple}.m`; internal headers in `ext/ml_mobile/include/`.
+- **Sources:** C11/ObjC units in `ext/ml_mobile/`: `ampk.h`, `ampk_{fenv,open,run,pool,sample,tok,whisper,audio,image,wasm,wasi}.c`, `ampk_tier_{scalar,neon,dotprod,i8mm,wasm,wasm_relaxed}.c`, `ampk_{metal,apple}.m`; internal headers in `ext/ml_mobile/include/`.
   - 12 hidden zero-libc / zero-external-dependency Typed Alien-S integer objects (zero undefined symbols; zero
     relocations on native ELF, with permitted internal branch/function-index relocations on Mach-O and Wasm32):
     - 8 built via `ext/ml/kernels/build_fs_leaf_obj.aln` (`--strict-unpriv --verify-ir`):

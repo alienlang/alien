@@ -19,7 +19,7 @@
           (cons "ext/ml_mobile/ampk_plan_ops.c" "") (cons "ext/ml_mobile/ampk_run.c" "")
           (cons "ext/ml_mobile/ampk_tok.c" "")
           (cons "ext/ml_mobile/ampk_pool.c" "") (cons "ext/ml_mobile/ampk_open.c" "")
-          (cons "ext/ml_mobile/ampk_ffi.c" "") (cons "ext/ml_mobile/ampk_wasm.c" "")
+          (cons "ext/ml_mobile/ampk_wasm.c" "")
           (cons "ext/ml_mobile/ampk_wasi.c" "") (cons "ext/ml_mobile/ampk_metal_meta.c" "")
           (cons "ext/ml_mobile/ampk_whisper.c" "") (cons "ext/ml_mobile/ampk_fenv.c" "")))
 
@@ -107,7 +107,7 @@
           (hot (mk-flags "" "MLM_UNITS"))
           (mk (read-file "Makefile"))
           (want (list "ampk_tiers" "ampk_cpu" "ampk_validate" "ampk_plan" "ampk_plan_ops" "ampk_run"
-              "ampk_tok" "ampk_pool" "ampk_open" "ampk_ffi" "ampk_wasm" "ampk_wasi" "ampk_metal_meta"
+              "ampk_tok" "ampk_pool" "ampk_open" "ampk_wasm" "ampk_wasi" "ampk_metal_meta"
               "ampk_whisper"))
           (rule
               (cat "COLD_F=\"$(MLM_COLD_FLAGS)\"; echo 'int x;' | $(CC) -x c $$COLD_F -c - -o"

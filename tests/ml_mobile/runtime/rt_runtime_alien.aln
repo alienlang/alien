@@ -5,6 +5,7 @@
 ;;; Compiled natively with --strict-types --caps ffi,io,fs,actors and linked against ext/ml_mobile/*.o
 ;;; or libampk.a by test_runtime.aln, test_packer_rt.aln, and tests/tooling/run_sanitizers_test.aln.
 
+(import ml_mobile.rt_native :as native)
 (import rt_ffi_common :as fc)
 
 (extern-c c-fopen "fopen" ((path c-str) (mode c-str)) -> c-ptr)
@@ -27,22 +28,6 @@
 (extern-c c-model-stack-bytes "ampk_test_model_stack_bytes" ((m c-ptr)) -> u32)
 (extern-c c-fenv-read "ampk_fenv_read" ((ctrl c-ptr) (stat c-ptr)) -> void)
 
-(extern-c c-ffi-open "ampk_ffi_open"
-  ((path c-ptr) (wmode u32) (max-ctx u32) (threads u32) (ceil u64) (no-avail u32)) -> i32)
-(extern-c c-ffi-close "ampk_ffi_close" ((h i32)) -> i32)
-(extern-c c-ffi-prefill-hex "ampk_ffi_prefill_hex" ((h i32) (hex c-ptr) (cnt i32)) -> i32)
-(extern-c c-ffi-append "ampk_ffi_append" ((h i32) (tok i32)) -> i32)
-(extern-c c-ffi-sample-bits "ampk_ffi_sample_bits"
-  ((h i32) (tb u32) (top-k i32) (tpb u32) (mpb u32) (rpb u32) (slo u32) (shi u32)) -> i32)
-(extern-c c-ffi-decode-bits "ampk_ffi_decode_bits"
-  ((h i32) (tb u32) (top-k i32) (tpb u32) (mpb u32) (rpb u32) (slo u32) (shi u32)) -> i32)
-(extern-c c-ffi-reset "ampk_ffi_reset" ((h i32) (keep-pos i32)) -> i32)
-(extern-c c-ffi-vocab "ampk_ffi_vocab" ((h i32)) -> i32)
-(extern-c c-ffi-logit-bits "ampk_ffi_logit_bits" ((h i32) (idx i32)) -> i64)
-(extern-c c-ffi-token-len "ampk_ffi_token_len" ((h i32) (tok i32)) -> i32)
-(extern-c c-ffi-token-byte "ampk_ffi_token_byte" ((h i32) (tok i32) (idx i32)) -> i32)
-(extern-c c-ffi-last-err "ampk_ffi_last_err" () -> i32)
-(extern-c c-ffi-last-err-len "ampk_ffi_last_err_len" () -> i32)
 
 ;; Worker stack touch floor (mirrors AMPK_STACK_TOUCH_BYTES in ext/ml_mobile/include/ampk_rt_internal.h, checked by test_runtime.aln).
 (def- ampk-stack-touch-bytes () -> i64 16384)
@@ -421,10 +406,10 @@
     (fc/xfree sbuf)
     rc))
 
-;; Concurrently race ampk_ffi_close on hr; returns 1 when close succeeded (rc=0) or 0 when stop ping arrived first.
+;; Concurrently race native/close on hr; returns 1 when close succeeded (rc=0) or 0 when stop ping arrived first.
 (def- ffi-race-closer-loop ((hr i64)) -> i64 (!ffi !actors)
   (cond
-    ((fx= (c-ffi-close hr) 0) 1)
+    ((fx= (native/close hr) 0) 1)
     ((not (null (recv-timeout 0))) 0)
     (t (ffi-race-closer-loop hr))))
 
@@ -441,27 +426,18 @@
   (send parent (c-pthread-self))
   (ffi-race-worker-loop parent))
 
-;; Run up to 4 ampk_ffi_append calls while worker races ampk_ffi_close on hr.
+;; Run up to 4 native/append-token calls while worker races ampk_ffi_close on hr.
 (def- run-ffi-appends ((hr i64) (k i64)) -> i64 (!ffi)
-  (if (or (fx>= k 4) (fx< (c-ffi-append hr (fx+ k 1)) 0))
+  (if (or (fx>= k 4) (fx< (native/append-token hr (fx+ k 1)) 0))
     0
     (run-ffi-appends hr (fx+ k 1))))
 
-;; Open via ampk_ffi_open using an exact-size NUL-terminated libc buffer for pkg.
-(def- ffi-open-str ((pkg str) (wmode i64) (max-ctx i64) (threads i64) (ceil i64) (no-avail i64)) -> i64 (!ffi)
-  (let ((p (fc/xalloc-cstr pkg)))
-    (if (= p 0)
-      -3
-      (let ((h (c-ffi-open p wmode max-ctx threads ceil no-avail)))
-        (fc/xfree p)
-        h))))
-
-;; Call ampk_ffi_prefill_hex with an exact-size NUL-terminated libc buffer so ASan/Valgrind guard short/bad hex strings.
+;; Call native/prefill-hex with an exact-size NUL-terminated libc buffer so ASan/Valgrind guard short/bad hex strings.
 (def- ffi-prefill-hex-str ((h i64) (hex str) (cnt i64)) -> i64 (!ffi)
   (let ((p (fc/xalloc-cstr hex)))
     (if (= p 0)
       -3
-      (let ((rc (c-ffi-prefill-hex h p cnt)))
+      (let ((rc (native/prefill-hex h p cnt)))
         (fc/xfree p)
         rc))))
 
@@ -469,7 +445,7 @@
 (def- run-ffi-race-loop ((pkg str) (r i64) (w (pid i64))) -> i64 (!io !ffi !actors)
   (if (fx>= r 24)
     0
-    (let ((hr (ffi-open-str pkg 0 0 1 268435456 1)))
+    (let ((hr (native/open-text pkg 0 0 1 268435456 1)))
       (if (fx<= hr 0)
         (progn (print-err (cat "[FAIL] ffi race open " (cat (str r) (cat " failed (" (cat (str hr) ")"))))) 1)
         (progn
@@ -479,11 +455,11 @@
           (let ((ack (recv-timeout 30000)))
             (cond
               ((null ack)
-               (c-ffi-close hr)
+               (native/close hr)
                (print-err (cat "[FAIL] ffi race worker timed out on round " (str r)))
                1)
               ((= (cdr ack) 1) (run-ffi-race-loop pkg (fx+ r 1) w))
-              ((not (fx= (c-ffi-close hr) 0))
+              ((not (fx= (native/close hr) 0))
                (print-err (cat "[FAIL] ffi race cleanup close failed on round " (str r)))
                1)
               (t (run-ffi-race-loop pkg (fx+ r 1) w)))))))))
@@ -507,7 +483,7 @@
            (progn (print-err "[FAIL] ffi race worker shutdown timed out") 1))
           (t 0))))))
 
-;; Verify sNaN in ampk_ffi_sample_bits(0, ...) does not mutate host MXCSR/FPCR.
+;; Verify sNaN in native/sample-bits with handle 0 does not mutate host MXCSR/FPCR.
 (def- check-ffi-snan-fenv () -> bool (!io !ffi)
   (let* ((fc0 (fc/xalloc 8))
          (fs0 (fc/xalloc 8))
@@ -518,7 +494,7 @@
              nil
              (progn
                (c-fenv-read fc0 fs0)
-               (let ((rc (c-ffi-sample-bits 0 2139095041 0 1065353216 0 1065353216 1 0)))
+               (let ((rc (native/sample-bits 0 2139095041 0 1065353216 0 1065353216 1 0)))
                  (c-fenv-read fc1 fs1)
                  (cond
                    ((fx>= rc 0) (progn (print-err "[FAIL] ffi sNaN handle 0 accepted") nil))
@@ -534,40 +510,40 @@
 
 ;; Verify FFI prefill atomicity, token lookup, sample==decode (rp=1.1f = 0x3f8ccccd), and ABA generation bump on pkg.
 (def- check-ffi-handle-aba ((pkg str)) -> bool (!io !ffi)
-  (let ((h1 (ffi-open-str pkg 0 0 2 268435456 1)))
+  (let ((h1 (native/open-text pkg 0 0 2 268435456 1)))
     (cond
       ((fx<= h1 0) (progn (print-err (cat "[FAIL] ffi open1 failed (" (cat (str h1) ")"))) nil))
       ((or (fx>= (ffi-prefill-hex-str h1 "000000037fffffff" 2) 0)
            (fx>= (ffi-prefill-hex-str h1 "0000" 1) 0)
            (fx>= (ffi-prefill-hex-str h1 "00000003deadbeef00" 2) 0)
-           (not (fx= (c-ffi-vocab h1) 0)))
-       (progn (c-ffi-close h1) (print-err "[FAIL] ffi atomic prefill committed partial state") nil))
+           (not (fx= (native/vocab h1) 0)))
+       (progn (native/close h1) (print-err "[FAIL] ffi atomic prefill committed partial state") nil))
       ((or (not (fx= (ffi-prefill-hex-str h1 "0000000300000007" 2) 0))
-           (fx<= (c-ffi-vocab h1) 0)
-           (fx< (c-ffi-logit-bits h1 0) 0))
-       (progn (c-ffi-close h1) (print-err "[FAIL] ffi good prefill failed") nil))
-      ((or (fx<= (c-ffi-token-len h1 3) 0)
-           (fx< (c-ffi-token-byte h1 3 0) 0)
-           (fx>= (c-ffi-token-len h1 -1) 0))
-       (progn (c-ffi-close h1) (print-err "[FAIL] ffi token lookup check failed") nil))
-      ((fx= (c-ffi-last-err) 0)
-       (progn (c-ffi-close h1) (print-err "[FAIL] ffi token_len(-1) did not record error") nil))
-      (t (let ((st (c-ffi-sample-bits h1 1061997773 40 1063675494 1028443341 1066192077 1 0))
-               (dt (c-ffi-decode-bits h1 1061997773 40 1063675494 1028443341 1066192077 1 0)))
+           (fx<= (native/vocab h1) 0)
+           (fx< (native/logit-bits h1 0) 0))
+       (progn (native/close h1) (print-err "[FAIL] ffi good prefill failed") nil))
+      ((or (fx<= (native/token-len h1 3) 0)
+           (fx< (native/token-byte h1 3 0) 0)
+           (fx>= (native/token-len h1 -1) 0))
+       (progn (native/close h1) (print-err "[FAIL] ffi token lookup check failed") nil))
+      ((fx= (native/last-err) 0)
+       (progn (native/close h1) (print-err "[FAIL] ffi token_len(-1) did not record error") nil))
+      (t (let ((st (native/sample-bits h1 1061997773 40 1063675494 1028443341 1066192077 1 0))
+               (dt (native/decode-bits h1 1061997773 40 1063675494 1028443341 1066192077 1 0)))
            (cond
-             ((or (fx< st 0) (not (fx= dt st)) (not (fx= (c-ffi-last-err) 0)))
-              (progn (c-ffi-close h1) (print-err "[FAIL] ffi sample_bits/decode_bits mismatch") nil))
-             ((not (fx= (c-ffi-close h1) 0))
+             ((or (fx< st 0) (not (fx= dt st)) (not (fx= (native/last-err) 0)))
+              (progn (native/close h1) (print-err "[FAIL] ffi sample_bits/decode_bits mismatch") nil))
+             ((not (fx= (native/close h1) 0))
               (progn (print-err "[FAIL] ffi close h1 failed") nil))
-             (t (let ((h2 (ffi-open-str pkg 0 0 2 268435456 1)))
+             (t (let ((h2 (native/open-text pkg 0 0 2 268435456 1)))
                   (cond
                     ((or (fx<= h2 0) (fx= h2 h1))
-                     (progn (if (fx> h2 0) (c-ffi-close h2) 0)
+                     (progn (if (fx> h2 0) (native/close h2) 0)
                             (print-err "[FAIL] ffi ABA generation did not advance") nil))
-                    ((or (fx>= (c-ffi-append h1 1) 0) (fx>= (c-ffi-close h1) 0) (fx>= (c-ffi-reset h1 0) 0))
-                     (progn (c-ffi-close h2) (print-err "[FAIL] ffi stale ABA handle succeeded on h2") nil))
-                    (t (let* ((r-ap (c-ffi-append h2 1))
-                              (r-cl (c-ffi-close h2)))
+                    ((or (fx>= (native/append-token h1 1) 0) (fx>= (native/close h1) 0) (fx>= (native/reset h1 0) 0))
+                     (progn (native/close h2) (print-err "[FAIL] ffi stale ABA handle succeeded on h2") nil))
+                    (t (let* ((r-ap (native/append-token h2 1))
+                              (r-cl (native/close h2)))
                          (if (and (fx= r-ap 0) (fx= r-cl 0))
                            t
                            (progn (print-err "[FAIL] ffi h2 damaged by stale h1") nil)))))))))))))
@@ -575,11 +551,11 @@
 ;; --ffi mode: verify NULL/0 handle guards, sNaN FP-env invariance, ABA generation, and 24-round close/append race.
 (def- run-ffi ((pkg str)) -> i64 (!io !ffi !actors)
   (cond
-    ((or (fx>= (c-ffi-open (ffi-null-ptr) 0 0 1 0 1) 0)
-         (fx= (c-ffi-last-err) 0)
-         (fx<= (c-ffi-last-err-len) 0))
+    ((or (fx>= (native/open-text nil 0 0 1 0 1) 0)
+         (fx= (native/last-err) 0)
+         (fx<= (native/last-err-len) 0))
      (progn (print-err "[FAIL] ffi NULL path did not set error") 1))
-    ((or (fx>= (c-ffi-append 0 1) 0) (fx>= (c-ffi-close 0) 0) (fx>= (c-ffi-logit-bits 0 0) 0))
+    ((or (fx>= (native/append-token 0 1) 0) (fx>= (native/close 0) 0) (fx>= (native/logit-bits 0 0) 0))
      (progn (print-err "[FAIL] ffi handle 0 accepted") 1))
     ((not (check-ffi-snan-fenv)) 1)
     ((not (check-ffi-handle-aba pkg)) 1)

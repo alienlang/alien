@@ -9,8 +9,10 @@
 ;;; and aarch64-apple-darwin, linked against ext/ml_mobile/*.o + runtime_harness.c by
 ;;; test_runtime.aln and tests/tooling/run_sanitizers_test.aln.
 
+(import ml_mobile.rt_native :as native)
 (import rt_ffi_common :as fc)
 
+(extern-c c-open-path "ampk_open_path" ((path c-str) (opts c-ptr) (out c-ptr) (err c-ptr)) -> i32)
 (extern-c c-getpid "getpid" () -> i32)
 (extern-c c-fopen "fopen" ((path c-str) (mode c-str)) -> c-ptr)
 (extern-c c-fwrite "fwrite" ((buf c-ptr) (sz u64) (nmemb u64) (fp c-ptr)) -> u64)
@@ -20,7 +22,6 @@
 
 (extern-c c-verify-hash "ampk_verify_hash" ((rd c-ptr) (err c-ptr)) -> i32)
 (extern-c c-budget "ampk_budget" ((rd c-ptr) (opts c-ptr) (bi c-ptr) (err c-ptr)) -> i32)
-(extern-c c-open-path "ampk_open_path" ((path c-str) (opts c-ptr) (out c-ptr) (err c-ptr)) -> i32)
 (extern-c c-open-reader "ampk_open_reader" ((rd c-ptr) (opts c-ptr) (out c-ptr) (err c-ptr)) -> i32)
 (extern-c c-prefill "ampk_prefill" ((m c-ptr) (toks c-ptr) (n i32) (err c-ptr)) -> i32)
 (extern-c c-append "ampk_append" ((m c-ptr) (tok i32) (err c-ptr)) -> i32)
@@ -72,10 +73,6 @@
   ((hex c-ptr) (hlen i64) (dst c-ptr) (dlen i64) (arg i64) (mode i64)) -> i64)
 (extern-c c-e3-slot-op "ampk_ffi_e3_slot_op"
   ((slots c-ptr) (slen i64) (arg i64) (mode i64)) -> u64)
-(extern-c c-ffi-set-arg-err "ampk_ffi_set_arg_err" () -> i32)
-(extern-c c-ffi-last-err "ampk_ffi_last_err" () -> i32)
-(extern-c c-ffi-last-err-len "ampk_ffi_last_err_len" () -> i32)
-(extern-c c-ffi-last-err-byte "ampk_ffi_last_err_byte" ((idx i32)) -> i32)
 (extern-c c-e3-fmt-sysfs "ampk_pool_e3_fmt_sysfs"
   ((out c-ptr) (cap i64) (sfx c-ptr) (slen i64) (cpu i64)) -> i64)
 (extern-c c-e3-collect-cpus "ampk_pool_e3_collect_cpus"
@@ -1113,7 +1110,7 @@
         (print-err msg)
         nil))))
 
-;; Direct Wave E3 leaf tests for host_e3_native.o (f32->f64 bits, hex_op modes 0..3, slot_op ABA/GEN_MAX,
+;; Direct Wave E3 host and FFI state leaf tests (f32->f64 bits, hex_op modes 0..3, slot_op ABA/GEN_MAX,
 ;; O(1) cached FFI error queries, sysfs fmt, cpu_set_t collector, and O(n) MSB-radix big-core tier selector
 ;; incl. UINT64_MAX/0 skipping, ties, 1+4+4, and n=128).
 (def- fill-128-tiers ((cpus int) (freqs int) (i i64)) -> i64 (!ffi)
@@ -1159,13 +1156,13 @@
                                                (fx= (c-e3-slot-op slots 48 12288 0) 130))
                                           "slot GEN_MAX retire")))
                ;; O(1) cached FFI error queries.
-               (erc (c-ffi-set-arg-err))
-               (k4 (and k3 (e3-check-step (and (fx= erc -1) (fx= (c-ffi-last-err) 1)
-                                               (fx= (c-ffi-last-err-len) 21)
-                                               (fx= (c-ffi-last-err-byte 0) 97)
-                                               (fx= (c-ffi-last-err-byte 20) 101)
-                                               (fx= (c-ffi-last-err-byte 21) -1)
-                                               (fx= (c-ffi-last-err-byte -1) -1))
+               (erc (native/set-arg-err))
+               (k4 (and k3 (e3-check-step (and (fx= erc -1) (fx= (native/last-err) 1)
+                                               (fx= (native/last-err-len) 21)
+                                               (fx= (native/last-err-byte 0) 97)
+                                               (fx= (native/last-err-byte 20) 101)
+                                               (fx= (native/last-err-byte 21) -1)
+                                               (fx= (native/last-err-byte -1) -1))
                                           "O(1) ffi_last_err cache"))))
           (fc/xfree slots) k4)))))
 

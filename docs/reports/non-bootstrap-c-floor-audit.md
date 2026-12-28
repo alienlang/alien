@@ -195,7 +195,7 @@ Description: Module-level mutable .bss/.data static state, registries, global ca
      269 LOC | ML & GPU | ext_ml_mobile_ch_js    | ext/ml_mobile/ampk_wasm.c | signals=[bss/data_static(5)]
      259 LOC | ML & GPU | ext_ml_hopper          | ext/ml/hopper/h100_cu_driver.c | signals=[extern_fn/call_indirect,bss/data_static(4),syscall/os/threading,cuda_driver_ffi]
      236 LOC | Mobile   | tests_mobile_c         | tests/db_mobile/c_core/c_core_seal_whitebox_shim.c | signals=[extern_fn/call_indirect,bss/data_static(16)]
-     224 LOC | ML & GPU | ext_ml_mobile_ch_js    | ext/ml_mobile/ampk_ffi.c | signals=[bss/data_static(4)]
+     224 LOC | ML & GPU | ext_ml_mobile_ch_js    | AMPK hosted FFI (since retired) | signals=[bss/data_static(4)]
      201 LOC | ML & GPU | tests_ml_c_cpp         | tests/ml_mobile/w7_bridge.c | signals=[extern_fn/call_indirect,bss/data_static(3),cross_mod_typed_s_link,arch_boot_asm_mmio]
      200 LOC | ML & GPU | tests_ml_c_cpp         | tests/ml/fixtures/m12_bh6_cuda_flash_xform_test.c | signals=[extern_fn/call_indirect,bss/data_static(5),syscall/os/threading,cuda_driver_ffi]
      175 LOC | ML & GPU | tests_ml_c_cpp         | tests/ml_mobile/harness/kernels_bridge.c | signals=[bss/data_static(16)]

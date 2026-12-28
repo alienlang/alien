@@ -1421,8 +1421,11 @@ floating-point/SIMD `--allow-fp-simd` leaves), three packer I/O modules (`!fs,!f
   [Android bridge](../examples/ml_mobile/android/ampk_jni.c), not into `libampk.a`),
   [`ml_mobile.metal_native`](ml_mobile/metal_native.aln) (`metal_meta_native.o`),
   [`ml_mobile_host_native`](ml_mobile_mods/ml_mobile_host_native.aln) (`host_e3_native.o`: pure-integer f32->f64 widening & sampling
-  packing, unified hex codec, handle-table ABA, admission-ledger/options/slab-align/pool-init helpers, sysfs path
+  packing, unified hex codec, admission-ledger/options/slab-align/pool-init helpers, sysfs path
   formatting, `cpu_set_t` extraction, and O(n) big-core tier selection),
+  [`ml_mobile.rt_native`](ml_mobile/rt_native.aln) (hosted argument marshaling and temporary buffer lifetimes,
+  with the generation-checked handle table and diagnostic key publication in
+  [`ampk_ffi_state_s.als`](../ext/ml_mobile/ampk_ffi_state_s.als)),
   [`ml_mobile_xxh64_native`](ml_mobile_mods/ml_mobile_xxh64_native.aln) (`xxh64_native.o`: streaming package and KV hashes),
   [`ml_mobile_tok_native`](ml_mobile_mods/ml_mobile_tok_native.aln) (`tok_native.o`: tokenizer validation, trie and BPE),
   [`ml_mobile_whisper_native`](ml_mobile_mods/ml_mobile_whisper_native.aln) (`whisper_native.o`: META, grammar and timestamp masks),

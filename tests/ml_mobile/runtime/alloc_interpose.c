@@ -1,5 +1,3 @@
-/* Link-time --wrap entries for the allocation audits. Each reports to the Alien counters in rt_interpose.aln and
- * forwards to the C library, whose __real_ names Typed Alien-S cannot declare. */
 #define _DEFAULT_SOURCE
 #include <pthread.h>
 #include <stdint.h>
@@ -16,13 +14,14 @@ __attribute__((constructor)) static void link_counters(void) { mlm_ip_link(); }
 #define WRAP(ret, name, params) ret __real_##name params; ret __wrap_##name params; ret __wrap_##name params
 #define COUNTED(kind, ret, name, params, args) \
     WRAP(ret, name, params) { mlm_ip_event(kind); return __real_##name args; }
-
-COUNTED(0, void *, malloc, (size_t n), (n))
-COUNTED(0, void *, calloc, (size_t nm, size_t sz), (nm, sz))
+#define ALLOC(name, params, args) \
+    WRAP(void *, name, params) { void *p = __real_##name args; mlm_ip_event(p ? 3 : 0); return p; }
+ALLOC(malloc, (size_t n), (n))
+ALLOC(calloc, (size_t nm, size_t sz), (nm, sz))
 COUNTED(0, void *, realloc, (void *p, size_t n), (p, n))
 COUNTED(0, int, posix_memalign, (void **out, size_t align, size_t sz), (out, align, sz))
 COUNTED(1, int, mprotect, (void *addr, size_t len, int prot), (addr, len, prot))
-WRAP(void, free, (void *p)) { mlm_ip_event(0); __real_free(p); }
+WRAP(void, free, (void *p)) { mlm_ip_event(p ? 4 : 0); __real_free(p); }
 
 WRAP(void *, mmap, (void *addr, size_t len, int prot, int flags, int fd, off_t off)) {
     mlm_ip_event(1);

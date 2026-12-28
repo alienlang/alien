@@ -5,6 +5,7 @@
 ;;; ext/ml_mobile/*.o + tests/ml_mobile/runtime/alloc_interpose.c (-Wl,--wrap=...)
 ;;; by test_runtime.aln.
 
+(import ml_mobile.rt :as rt)
 (import rt_ffi_common :as fc)
 (import rt_ip_control :only (ip-fault))
 
@@ -16,6 +17,9 @@
 (extern-c c-token-bytes "ampk_token_bytes" ((m c-ptr) (tok i32) (out-p c-ptr) (out-n c-ptr)) -> i32)
 (extern-c c-reset "ampk_reset" ((m c-ptr) (keep-pos i32) (err c-ptr)) -> i32)
 
+(extern-c c-uname "uname" ((out c-ptr)) -> i32)
+(extern-c c-getcontext "getcontext" ((out c-ptr)) -> i32)
+(extern-c c-arch-prctl "syscall" ((nr i64) (op i64) (out c-ptr)) -> i64)
 (extern-c c-ip-arm "ampk_interpose_arm" ((on i32)) -> void)
 (extern-c c-ip-total "ampk_interpose_total" ((out-a c-ptr) (out-m c-ptr) (out-t c-ptr)) -> u64)
 (extern-c c-ip-open-track "ampk_interpose_open_track" ((on i32)) -> void)
@@ -221,6 +225,71 @@
     (fc/xfree bi-copy)
     rc))
 
+;; Run n append, sample-bits and decode-bits rounds, resetting before the 64-token context fills.
+(def- alien-hot-rounds ((h i64) (n i64)) -> bool !ffi
+  (cond ((fx<= n 0) t)
+        ((and (or (not (fx= (fxmod n 30) 0)) (fx= (rt/rt-reset h 0) 0))
+              (fx= (rt/rt-append h 3) 0)
+              (fx>= (rt/rt-sample-bits h 0 1 1065353216 0 1065353216 4294967295 4294967295) 0)
+              (fx>= (rt/rt-decode-bits h 0 1 1065353216 0 1065353216 4294967295 4294967295) 0))
+         (alien-hot-rounds h (fx- n 1)))
+        (t nil)))
+
+;; Linux utsname stores machine after four 65-byte fields. Return the heap ABI for supported native targets.
+(def- heap-abi ((buf int)) -> i64 !ffi
+  (cond
+    ((not (fx= (c-uname buf) 0)) 0)
+    ((equal (ffi-read-cstr (ffi-ptr-add buf 260) 65) "aarch64") 2)
+    ((equal (ffi-read-cstr (ffi-ptr-add buf 260) 65) "x86_64") 1)
+    (t 0)))
+
+;; glibc ucontext_t saves x86-64 r12 at 72 and AArch64 x27/x28 at 400/408.
+;; The standalone x86-64 trampoline pins the thread context in GS; AArch64 pins it in x28.
+;; Read the nursery start and cumulative GC counters at the native AIR thread-context offsets.
+(def- heap-counters ((abi i64) (ctx int) (out int)) -> bool !ffi
+  (if (or (fx= abi 0) (not (fx= (c-getcontext ctx) 0))
+          (and (fx= abi 1) (not (fx= (c-arch-prctl 158 4100 out) 0))))
+    nil
+    (let* ((tc (if (fx= abi 1) (ffi-read-ptr out 0) (ffi-read-ptr ctx 408)))
+           (hp (ffi-read-u64 ctx (if (fx= abi 1) 72 400))))
+      (if (= tc 0)
+        nil
+        (let ((start (ffi-read-u64 tc 16)))
+          (if (or (= start 0) (< hp start))
+            nil
+            (progn
+              (ffi-write-u64 out 0 (+ (ffi-read-u64 tc 160) (- hp start)))
+              (ffi-write-u64 out 8 (+ (ffi-read-u64 tc 144) (ffi-read-u64 tc 152)))
+              t)))))))
+
+;; Snapshot Alien allocations, collections and native interposition around the same hot interval.
+(def- check-alien-hot ((pkg str)) -> i64 (!io !ffi)
+  (let* ((h (rt/rt-open pkg 0 64 4 268435456 t))
+         (before (fc/xalloc 16)) (after (fc/xalloc 16)) (ctx (fc/xalloc 8192))
+         (abi (if (= ctx 0) 0 (heap-abi ctx)))
+         (ready (and (fx> h 0) (not (= before 0)) (not (= after 0)) (not (fx= abi 0)))))
+    (let ((ok (if ready
+                (progn
+                  (c-ip-arm 1)
+                  (let ((round-ok (and (heap-counters abi ctx before) (alien-hot-rounds h 1000)
+                                       (heap-counters abi ctx after))))
+                    (c-ip-arm 0)
+                    round-ok))
+                nil))
+          (events (if ready (c-ip-total 0 0 0) -1)))
+      (let ((bytes (if ready (- (ffi-read-u64 after 0) (ffi-read-u64 before 0)) -1))
+            (collections (if ready (- (ffi-read-u64 after 8) (ffi-read-u64 before 8)) -1))
+            (closed (if (fx> h 0) (rt/rt-close h) -1)))
+        (fc/xfree before)
+        (fc/xfree after)
+        (fc/xfree ctx)
+        (if (and ok (= bytes 0) (= collections 0) (= events 0) (fx= closed 0))
+          (progn (print "[PASS] 1,000 Alien FFI hot rounds: 0 heap bytes, 0 GC collections, 0 native events") 0)
+          (progn
+            (print-err (cat "[FAIL] Alien FFI hot interval: bytes=" (str bytes) " collections=" (str collections)
+                           " native events=" (str events)))
+            1))))))
+
 ;; Print CLI usage and return exit status 2.
 (def- usage () -> i64 (!io)
   (print-err "usage: rt_hot_alloc --hot-alloc PKG")
@@ -231,5 +300,6 @@
   (let* ((argv (sys-argv))
          (n (len argv)))
     (if (and (fx= n 3) (equal (at argv 1) "--hot-alloc"))
-      (run-hot-alloc (at argv 2))
+      (let* ((pkg (at argv 2)) (status (run-hot-alloc pkg)))
+        (if (fx= status 0) (check-alien-hot pkg) status))
       (usage))))

@@ -695,7 +695,7 @@
   ;; Link-time regression for Mach-O MH_SUBSECTIONS_VIA_SYMBOLS with ld64.lld -dead_strip:
   ;; (1) open_native_proc.o (cross-atom bl to _ampk_open_parse_u64) MUST keep flags=0, retain callee,
   ;;     and keep the `bl` inside _ampk_open_parse_meminfo pointing at _ampk_open_parse_u64's exact address;
-  ;; (2) host_e3_native.o (atom-safe AArch64) MUST set flags=0x2000 and dead-strip all 7 unused FFI/sysfs leaves;
+  ;; (2) host_e3_native.o (atom-safe AArch64) MUST set flags=0x2000 and dead-strip the unused FFI/sysfs leaves;
   ;; (3) host_e3_native.o (x86-64 Mach-O) MUST be valid x86-64 MH_OBJECT with flags=0.
   ;; Returns (fails . skips).
   (def- fs-macho-dead-strip-check ((src str) (dir str) (lnm (? str)) (lod (? str)))
@@ -708,6 +708,7 @@
           (cons 0 1))
         (let* ((proc-o (cat dir "/ds_open_proc.o"))
                (host-o (cat dir "/ds_host_e3.o"))
+               (ffi-o (cat dir "/ds_ffi_state.o"))
                (x64-o (cat dir "/ds_host_e3_x64.o"))
                (p-c (cat dir "/ds_proc_drv.c"))
                (p-o (cat dir "/ds_proc_drv.o"))
@@ -721,8 +722,10 @@
                (b3 (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
                                       "--src" "lib/ml_mobile_mods/ml_mobile_host_native.aln" "--quoted-def" "xa-mlm-host-e3-src"
                                       "--target" "x86-64-none" "--format" "macho64" "--visibility" "hidden"
-                                      "--platform" "iossim" "--minos" "15.0" "--out" x64-o) "")))
-          (if (or (not (fx= (at b1 0) 0)) (not (fx= (at b2 0) 0)) (not (fx= (at b3 0) 0))
+                                      "--platform" "iossim" "--minos" "15.0" "--out" x64-o) ""))
+               (b4 (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" "ext/ml_mobile/build_ffi_state.aln"
+                                      "aarch64-apple-none" ffi-o "--minos" "14.0") "")))
+          (if (or (not (fx= (at b1 0) 0)) (not (fx= (at b2 0) 0)) (not (fx= (at b3 0) 0)) (not (fx= (at b4 0) 0))
                   (not (macho64-hdr-flags-eq-p (read-file proc-o) nil 0))
                   (not (macho64-hdr-flags-eq-p (read-file host-o) nil 8192))
                   (not (macho64-hdr-flags-eq-p (read-file x64-o) t 0)))
@@ -749,10 +752,11 @@
                      (cp1 (sh/exec-cmd (append cf (list p-c "-o" p-o)) ""))
                      (cp2 (sh/exec-cmd (append cf (list h-c "-o" h-o)) ""))
                      (l1 (sh/exec-cmd (append lf (list p-dy p-o proc-o)) ""))
-                     (l2 (sh/exec-cmd (append lf (list h-dy h-o host-o)) ""))
+                     (l2 (sh/exec-cmd (append lf (list h-dy h-o host-o ffi-o)) ""))
                      (nm1r (if (fx= (at l1 0) 0) (sh/exec-cmd (list (str lnm) p-dy) "") (vec 1 "" "")))
                      (od1r (if (fx= (at l1 0) 0) (sh/exec-cmd (list (str lod) "-d" p-dy) "") (vec 1 "" "")))
                      (nmh0r (if (fx= (at l2 0) 0) (sh/exec-cmd (list (str lnm) host-o) "") (vec 1 "" "")))
+                     (nffir (sh/exec-cmd (list (str lnm) ffi-o) ""))
                      (nm2r (if (fx= (at l2 0) 0) (sh/exec-cmd (list (str lnm) h-dy) "") (vec 1 "" "")))
                      (nm1 (at nm1r 1))
                      (od1 (at od1r 1))
@@ -767,9 +771,9 @@
                                 (s/contains nm1 "_ampk_open_parse_u64")
                                 (disasm-caller-bl-hits-p (s/split-lines od1) "<_ampk_open_parse_meminfo>:"
                                                          u64-tgt nil)))
-                     (h-in-ok (and (fx= (at nmh0r 0) 0)
+                     (h-in-ok (and (fx= (at nffir 0) 0) (s/contains (at nffir 1) "_ampk_ffi_slot_op")
+                                   (fx= (at nmh0r 0) 0)
                                    (s/contains nmh0 "_ampk_ffi_e3_hex_op")
-                                   (s/contains nmh0 "_ampk_ffi_e3_slot_op")
                                    (s/contains nmh0 "_ampk_ffi_e4_sampling_bits")
                                    (s/contains nmh0 "_ampk_ffi_e5_tok_slice")
                                    (s/contains nmh0 "_ampk_pool_e3_fmt_sysfs")
@@ -780,8 +784,9 @@
                                 (s/contains nm2 "_ampk_open_e4_mem_is_zero")
                                 (s/contains nm2 "_ampk_open_e4_slab_align")
                                 (s/contains nm2 "_ampk_pool_e4_init_cfg")
+                                (not (s/contains nm2 "_ampk_ffi_slot_op"))
+                                (not (s/contains nm2 "_ampk_ffi_error_key"))
                                 (not (s/contains nm2 "_ampk_ffi_e3_hex_op"))
-                                (not (s/contains nm2 "_ampk_ffi_e3_slot_op"))
                                 (not (s/contains nm2 "_ampk_ffi_e4_sampling_bits"))
                                 (not (s/contains nm2 "_ampk_ffi_e5_tok_slice"))
                                 (not (s/contains nm2 "_ampk_pool_e3_fmt_sysfs"))

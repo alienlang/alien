@@ -402,7 +402,7 @@
                     "examples/alienpic/studio/studio_ml_abi_emit.aln" shim-c))))
     (if (= e1 0)
       (run "Compile Pure-Alien studio_ml_host.aln (--strict-types)"
-        (list "build/alien" "--target" (host-alien-target) "--strict-types" "-O2"
+        (list "build/alien" "--lib-dir" "lib" "--target" (host-alien-target) "--strict-types" "-O2"
               "--file" "examples/alienpic/studio/studio_ml_host.aln" "--out-obj" host-o))
       e1)))
 
@@ -513,7 +513,7 @@
              (bin (cat dir "/studio-ml-host"))
              (op-f (cat dir "/mlm_open_native_fits.o")) (op-p (cat dir "/mlm_open_native_proc.o"))
              (op-m (cat dir "/mlm_metal_meta_native.o")) (op-m3 (cat dir "/mlm_metal_e3_native.o"))
-             (op-h3 (cat dir "/mlm_host_e3_native.o")) (view (cat dir "/ampk_view_s.o"))
+             (op-h3 (cat dir "/mlm_host_e3_native.o")) (ffi-state (cat dir "/ampk_ffi_state_s.o")) (view (cat dir "/ampk_view_s.o"))
              (ops (cat dir "/ampk_plan_s.o")) (packed (cat dir "/ampk_scalar_s.o"))
              (e10-ma (cat dir "/mlm_e10_math.o"))
              (e10-sm (cat dir "/mlm_e10_sample.o")) (tok (cat dir "/tok_native.o"))
@@ -539,6 +539,8 @@
                                   (list "sample.o" "ext/ml_mobile/ampk_sample_s.als" "" e10-sm))))
                        (+ (build-mlm-run-leaves (host-e10-target) state)
                           (build-studio-ml-host-objs (cat dir "/studio_ml_abi_shim.c") (cat dir "/studio_ml_host.o")))))
+             (ffi-rc (run "Build ml_mobile FFI state"
+                       (list "build/alien-run" "--lib-dir" "lib" "ext/ml_mobile/build_ffi_state.aln" (host-e10-target) ffi-state)))
              (srcs (append (touch-core-srcs)
                            (append (ios-adapter dir)
                                    (list "ext/ml_mobile/ampk_validate.c" "ext/ml_mobile/ampk_plan.c"
@@ -547,17 +549,17 @@
                                          "ext/ml_mobile/ampk_cpu.c" "ext/ml_mobile/ampk_open.c"
                                          "ext/ml_mobile/ampk_run.c" "ext/ml_mobile/ampk_ops_text.c"
                                          "ext/ml_mobile/ampk_tok.c"
-                                         "ext/ml_mobile/ampk_pool.c" "ext/ml_mobile/ampk_ffi.c"
-                                         "ext/ml_mobile/ampk_metal_meta.c" op-f op-p op-m op-m3 op-h3 view ops tok xxh state
+                                         "ext/ml_mobile/ampk_pool.c"
+                                         "ext/ml_mobile/ampk_metal_meta.c" op-f op-p op-m op-m3 op-h3 ffi-state view ops tok xxh state
                                          packed e10-ma e10-sm
                                          aud-c lim-c bq-c dfb-c agc2-c
                                          (cat dir "/studio_ml_abi_shim.c") (cat dir "/studio_ml_host.o")))))
              (cpp (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2"
                         "-Iext/touch/core" "-Iext/touch/ios" "-Iext/ml_mobile" "-Iext/ml_mobile/include" "-Iext/audio_rt"))
-             (cmp (if (= op-rc 0)
+             (cmp (if (= (+ op-rc ffi-rc) 0)
                     (run "Compile AlienPic Studio v9 + ext/ml_mobile 3-family BPE + audio_rt W2/W3 C11 host"
                       (append cpp (append srcs (list "-lpthread" "-lm" "-o" bin))))
-                    op-rc))
+                    (+ op-rc ffi-rc)))
              (r (if (= (+ a-ok (+ emit cmp)) 0)
                   (run "AlienPic Studio v11 + ext/ml_mobile 3-family BPE + audio_rt C11 E2E (incl. AGC2 48 kHz)"
                        (list "env" (cat "STUDIO_DFB_HEX_OUT=" dfb-c11-hex)

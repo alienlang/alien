@@ -32,6 +32,9 @@
         (cons "interpose" (list "tests/ml_mobile/runtime/alloc_interpose.c"))
         (cons "counters" (list "tests/ml_mobile/runtime/rt_interpose.aln"))
         (cons "rt-e2e" (list "tests/ml_mobile/runtime/rt_ffi_e2e.aln"))
+        (cons "rt-guard" (list "tests/ml_mobile/runtime/rt_ffi_guard.aln"))
+        (cons "guard-fixtures" (list "tests/ml_mobile/test_vision.aln" "tests/ml_mobile/test_speech.aln"))
+        (cons "rt-shared" (list "tests/ml_mobile/runtime/rt_ffi_shared.aln"))
         (cons "rt-unit" (list "tests/ml_mobile/runtime/rt_kernel_unit.aln"))
         (cons "rt-al" (list "tests/ml_mobile/runtime/rt_runtime_alien.aln"))
         (cons "rt-st" (list "tests/ml_mobile/runtime/rt_runtime_state.aln"))
@@ -89,7 +92,9 @@
              (sbin (cdr (rtbins-state b))) (subin (cdr (rtbins-state-ub b))) (hbin (cdr (rtbins-hot b)))
              (has-al (not (equal abin "")))
              (has-hot (and is-linux (not (equal hbin ""))))
-             (fw2 (run-rt-ffi-checks (input-of "rt-mod") (input-of "rt-e2e") (input-of "rt-unit") cl dir nv
+             (fw2 (run-rt-ffi-checks (input-of "rt-mod") (input-of "rt-e2e") (input-of "rt-unit")
+                                     (input-of "rt-guard") (input-of "rt-shared") (input-of "interpose") (input-of "counters")
+                                     (inputs-of "guard-fixtures") cl dir nv
                                      q4e-p q6e-p p0-p p2-p btok-p btail-p novf-p govf-p bwkey-p samp-p))
              (r-st (if has-al (run-expect-marker "state machine" "[PASS] state machine:" (list sbin "--state"
                  llama-p nan-p)) (cons t "")))

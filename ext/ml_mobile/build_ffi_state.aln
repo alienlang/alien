@@ -1,0 +1,19 @@
+#!/usr/bin/env alien-run
+;;; Build the hosted AMPK slot table with the target's supported spin hint.
+
+(import sh :as sh)
+
+;; Linux x86-64 and x86-64-none share the ELF64 SysV ABI. The pause intrinsic requires the latter.
+(def xa-cli-main () -> i64 (!io !exec)
+  (let* ((args (cdr (sys-argv)))
+         (target (car args))
+         (pause (or (equal target "x86-64-linux") (equal target "x86-64-none")))
+         (flags (if pause (list "--allow-priv-isa") nil))
+         (defs (if pause "xa-mlm-ffi-pause,xa-mlm-ffi-state" "xa-mlm-ffi-poll,xa-mlm-ffi-state"))
+         (r (sh/exec-cmd
+              (append (list "build/alien" "--alien-s" "--hidden" "-O2" "--verify-ir" "--allow-static-mut"
+                            "--file" "ext/ml_mobile/ampk_ffi_state_s.als" "--quoted-def" defs
+                            "--target" (if pause "x86-64-none" target) "--out-obj" (cadr args))
+                      (append flags (cddr args))) "")))
+    (if (not (fx= (at r 0) 0)) (print-err (cat (at r 1) (at r 2))) nil)
+    (at r 0)))

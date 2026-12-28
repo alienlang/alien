@@ -1,0 +1,10 @@
+;;; Hosted FFI exports used to check --lib-shared-rt lowering.
+
+(import ml_mobile.rt :as rt)
+(import ml_mobile.rt_native :as native)
+
+;; Pack a small prompt through the public FFI entry point.
+(def- shared-prefill ((h i64)) -> i64 !ffi (rt/rt-prefill h (list 3 20 37)))
+
+(export-c "ampk_test_prefill" shared-prefill ((h i64)) -> i64)
+(export-c "ampk_test_image" native/image-embed-hex ((h i64) (hex c-ptr) (w i64) (height i64)) -> i64)

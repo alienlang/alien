@@ -125,7 +125,7 @@
           "ext/ml_mobile/ampk_tiers.c" "ext/ml_mobile/ampk_cpu.c"
           "ext/ml_mobile/ampk_ops_text.c" "ext/ml_mobile/ampk_ops_full_attn.c"
           "ext/ml_mobile/ampk_ops_vision.c"
-          "ext/ml_mobile/ampk_run.c" "ext/ml_mobile/ampk_tok.c" "ext/ml_mobile/ampk_pool.c" "ext/ml_mobile/ampk_open.c" "ext/ml_mobile/ampk_ffi.c"
+          "ext/ml_mobile/ampk_run.c" "ext/ml_mobile/ampk_tok.c" "ext/ml_mobile/ampk_pool.c" "ext/ml_mobile/ampk_open.c"
           "ext/ml_mobile/ampk_metal_meta.c" "ext/ml_mobile/ampk_whisper.c")))
 
 ;; The ml_mobile rt_runtime_state C sources (includes the pool-audit callback table and its Typed Alien-S leaves).
@@ -194,9 +194,10 @@
 (def- mlm-fp-jobs ((wd str) (host str) (names (list str))) -> (list any) (!exec !fs-ro)
   (if (null names) nil
     (let* ((name (car names)) (speech (equal name "speech"))
-           (src (if speech (list "ext/ml_mobile/ampk_ops_speech_s.als")
-                  (list (mp/locate "." (cat "lib/ml_mobile_" name "_native.aln"))
-                        "--quoted-def" (cat "xa-mlm-" name "-e10-src"))))
+           (sample (equal name "sample"))
+           (src (cond (speech "ext/ml_mobile/ampk_ops_speech_s.als")
+                      (sample "ext/ml_mobile/ampk_sample_s.als")
+                      (t (mp/locate "." (cat "lib/ml_mobile_" name "_native.aln")))))
            (target (cond ((equal host "aarch64-apple-darwin") (list host "--minos" "14.0"))
                          ((equal host "aarch64-linux") (list "aarch64-none")) (t (list "x86-64-none"))))
            (out (sh/path-join wd (cat "mlm_fp_" name ".o")))
@@ -205,9 +206,8 @@
                     (append (list "build/alien-run" "--lib-dir" "lib" "ext/ml_mobile/build_scalar.aln"
                                   (car target) out) (cdr target)))
                    (t (append (list "build/alien" "--alien-s" "--allow-fp-simd" "--hidden" "-Os" "--verify-ir"
-                                    "--file" (if (equal name "sample") "ext/ml_mobile/ampk_sample_s.als" src)
-                                    "--out-obj" out "--target") target
-                              (if (or (equal name "sample") (equal name "speech")) nil (list "--quoted-def" qdef))))))
+                                    "--file" src "--out-obj" out "--target") target
+                              (if (or sample speech) nil (list "--quoted-def" (cat "xa-mlm-" name "-e10-src")))))))
            (job (vec (cat "ml_mobile " name " FP/SIMD build") args nil nil 300)))
       (cons job (mlm-fp-jobs wd host (cdr names))))))
 
@@ -223,6 +223,7 @@
 ;; The pure-Alien ml_mobile tests/ml_mobile/<stem>.aln harness objects as (stem flags caps), in build order.
 (def- mlm-rt-rows () -> (list (list any))
   (list (list "runtime/rt_ffi_e2e" (list "--strict-types") "ffi,io")
+        (list "runtime/rt_ffi_guard" (list "-O2" "--strict-types") "ffi,io,try,actors")
         (list "runtime/rt_kernel_unit" (list "--strict-types") "ffi,io,fs-ro")
         (list "runtime/rt_runtime_alien" (list "--strict-types") "ffi,io,fs,actors")
         (list "runtime/rt_runtime_state" (list "--strict-types") "ffi,io,fs")
@@ -338,6 +339,12 @@
 (def- mlm-check ((t0 Tier) (what str) (argv (list str)) (want str)) -> Check
   (make-check (vec (cat (tier-name t0) " ml_mobile " what) argv (san-env) nil 120) want))
 
+;; Run all six bad-argument paths against their actual model kinds.
+(def- mlm-bad-ffi-args ((wd str) (t0 Tier)) -> (list str) !exec
+  (list (art wd t0 "ampk_rt_ffi_guard") "--bad-args"
+        (cat wd "/mlm-runtime/synth_llama.ampk") (cat wd "/mlm-vision/vis_sig_f16.ampk")
+        (cat wd "/mlm-speech/whisper_en_f16kv.ampk") (cat wd "/mlm-speech/vad_biased.ampk")))
+
 ;; The run checks of one tier's pure-Alien speech harness (diff-ops + Whisper/VAD E2E & state).
 (def- mlm-speech-checks ((wd str) (t0 Tier)) -> (list Check)
   (let ((se (art wd t0 "ampk_rt_speech_e2e"))
@@ -410,6 +417,7 @@
                              (cat rdir "/bad_tail.ampk") (cat rdir "/norm_ovf.ampk") (cat rdir "/gelu_ovf.ampk")
                              (cat rdir "/bad_tail_wkey.ampk"))
                        "[PASS] runtime negatives")
+            (mlm-check t0 "rt_ffi_guard (bad arguments)" (mlm-bad-ffi-args wd t0) "[PASS] FFI bad arguments:")
             (mlm-check t0 "rt_runtime_state (admission)"
                        (list (art wd t0 "ampk_rt_runtime_state") "--admission" (cat rdir "/synth_llama.ampk"))
                        "[PASS] admission")
@@ -759,6 +767,8 @@
           (vg-check-kinds vg "definite,indirect,possible" "ml_mobile rt_runtime_alien (ffi)" 300
               "[PASS] ffi handle-table"
                           (list (art wd trap "ampk_rt_runtime_alien") "--ffi" (cat wd "/mlm-runtime/synth_llama.ampk")))
+          (vg-check-kinds vg "all" "ml_mobile FFI bad arguments" 300
+                          "[PASS] FFI bad arguments:" (mlm-bad-ffi-args wd trap))
           (vg-check-kinds vg "definite,indirect,possible" "ml_mobile rt_runtime_state (state)" 300
               "[PASS] state machine"
                           (list (art wd trap "ampk_rt_runtime_state") "--state" (cat wd "/mlm-runtime/synth_llama.ampk")
@@ -842,6 +852,7 @@
                                                      (sh/path-join wd "mlm_metal_meta_native.o")
                                                      (sh/path-join wd "mlm_metal_e3_native.o")
                                                      (sh/path-join wd "mlm_host_e3_native.o")
+                                                     (sh/path-join wd "mlm_ampk_ffi_state_s.o")
                                                      (sh/path-join wd "mlm_tok_native.o")
                                                      (sh/path-join wd "mlm_whisper_native.o")
                                                      (sh/path-join wd "mlm_xxh64_native.o")
@@ -885,6 +896,8 @@
                                   (list (sh/path-join wd "mlm_rt_tok_harness.o") "-pthread" "-lm" "-o" (art wd t0
                                   "ampk_tok_harness"))))))
                               nil nil 300)
+                   (cons (mlm-native-link-job wd t0 "rt_ffi_guard" (list "-DAMPK_SPEECH_STRONG=1"
+                       "-DAMPK_VISION_STRONG=1") (cons (sh/path-join wd "mlm_rt_interpose.o") (mlm-rt-common-srcs wd)))
                    (cons (mlm-native-link-job wd t0 "rt_ffi_e2e" (list "-DAMPK_SPEECH_STRONG=1"
                        "-DAMPK_VISION_STRONG=1") (mlm-rt-common-srcs wd))
                    (cons (vec (cat (tier-name t0) " ml_mobile rt_kernel_unit build")
@@ -910,7 +923,7 @@
                                   "-pthread" "-lm" "-o" (art wd t0 "ampk_fenv_test"))))))
                               nil nil 300)
                          (cons (touch-str-pool-link-spec wd t0)
-                               (link-specs wd t0 (touch-harnesses) nil))))))))))))))
+                               (link-specs wd t0 (touch-harnesses) nil)))))))))))))))
                   (t (run-checks wd t0))))))))
 
 ;; Job specs of a check list, in order.
@@ -960,6 +973,10 @@
                                                        "mlm_whisper_native.o")
                                (mlm-rt-specs wd (mlm-rt-rows)
                                (append (list (mlm-counters-job wd)
+                                             (vec "ml_mobile FFI handle state build"
+                                                  (list "build/alien-run" "--lib-dir" "lib" "ext/ml_mobile/build_ffi_state.aln"
+                                                        (dbm-host-target)
+                                                        (sh/path-join wd "mlm_ampk_ffi_state_s.o")) nil nil 300)
                                              (alien-s-leaf-job "ml_mobile rt_pool_callbacks.o build"
                                                "tests/ml_mobile/runtime/rt_pool_callbacks.aln"
                                                (sh/path-join wd "mlm_rt_pool_callbacks.o"))

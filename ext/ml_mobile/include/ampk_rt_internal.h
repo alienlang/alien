@@ -14,6 +14,9 @@
 #include "ampk_speech_abi.h"
 #include "ampk_validate.h"
 #include "ampk_vision_abi.h"
+/* Raw-path FFI binding can coexist with callers declaring ampk_open_path as c-str. */
+AMPK_INTERNAL int ampk_open_path_raw(const char *path, const ampk_open_opts *opts, ampk_model **out, ampk_err *err);
+
 enum { AMPK_STATE_EMPTY = 0, AMPK_STATE_READY = 1, AMPK_STATE_NO_LOGITS = 2, AMPK_STATE_POISONED = 3 };
 #if defined(__GNUC__) || defined(__clang__)
 #define AMPK_ALWAYS_INLINE static inline __attribute__((always_inline))
@@ -65,6 +68,33 @@ struct ampk_model {
     int (*metal_exec_step)(struct ampk_model *m, uint32_t pos, uint32_t n, int run_terminal);
     int (*metal_sample_argmax)(struct ampk_model *m, int32_t *out_token);
 };
+#if !defined(__cplusplus) && UINTPTR_MAX == UINT64_MAX
+/* LP64 layout consumed by lib/ml_mobile/rt_native.aln. */
+#define AMPK_FFI_OFF(T, F, N) _Static_assert(offsetof(T, F) == (N), "AMPK FFI offset: " #F)
+AMPK_FFI_OFF(ampk_open_opts, weights, 0); AMPK_FFI_OFF(ampk_open_opts, max_ctx, 4);
+AMPK_FFI_OFF(ampk_open_opts, threads, 8); AMPK_FFI_OFF(ampk_open_opts, memory_ceiling, 16);
+AMPK_FFI_OFF(ampk_open_opts, disable_avail_check, 32);
+_Static_assert(sizeof(ampk_open_opts) == 64 && sizeof(ampk_err) == 16 && sizeof(ampk_sampling) == 48,
+               "AMPK FFI structure sizes");
+AMPK_FFI_OFF(ampk_err, message, 8);
+AMPK_FFI_OFF(ampk_sampling, temperature, 0); AMPK_FFI_OFF(ampk_sampling, top_k, 8);
+AMPK_FFI_OFF(ampk_sampling, top_p, 16); AMPK_FFI_OFF(ampk_sampling, min_p, 24);
+AMPK_FFI_OFF(ampk_sampling, repetition_penalty, 32); AMPK_FFI_OFF(ampk_sampling, seed, 40);
+AMPK_FFI_OFF(ampk_model, pi.meta, 672); AMPK_FFI_OFF(ampk_model, lay.vis_ws_size, 960);
+AMPK_FFI_OFF(ampk_model, r0_bounce, 2168); AMPK_FFI_OFF(ampk_model, role_ptr[AMPK_ROLE_PCM_IN], 2192);
+AMPK_FFI_OFF(ampk_model, role_ptr[AMPK_ROLE_RGB_IN], 2200);
+AMPK_FFI_OFF(ampk_model, role_ptr[AMPK_ROLE_EMBEDDING_OUT], 2216);
+AMPK_FFI_OFF(ampk_model, image_op_count, 2468);
+AMPK_FFI_OFF(ampk_model, ffi_tok_count, 3644); AMPK_FFI_OFF(ampk_model, ffi_emb_dim, 3648);
+_Static_assert(sizeof(((ampk_model *)0)->lay.vis_ws_size) == 8 &&
+               sizeof(((ampk_model *)0)->ffi_tok_count) == 4 && sizeof(((ampk_model *)0)->ffi_emb_dim) == 4,
+               "AMPK FFI field widths");
+_Static_assert(AMPK_ERR_ARG == 1 && AMPK_ERR_MEMORY == 3 && AMPK_ERR_UNSUPPORTED == 4 && AMPK_ERR_BACKEND == 8,
+               "AMPK FFI status codes");
+_Static_assert(AMPK_BOUNCE_BYTES == 65536 && AMPK_VIS_MAX_EDGE == 4096 && AMPK_M_MODEL_KIND == 0 &&
+               AMPK_M_AUDIO_WINDOW == 92 && AMPK_META_PREFIX_BYTES >= 96, "AMPK FFI constants");
+#undef AMPK_FFI_OFF
+#endif
 typedef struct { uint64_t v[4], total; uint32_t memsize; uint8_t mem[32]; } ampk_xxh64_state;
 AMPK_INTERNAL void ampk_xxh64_init(ampk_xxh64_state *s);
 AMPK_INTERNAL void ampk_xxh64_update(ampk_xxh64_state *s, const uint8_t *data, size_t len);

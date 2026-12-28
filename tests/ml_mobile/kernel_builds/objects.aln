@@ -110,9 +110,9 @@
           (nonblank (cdr ls))
           (cons t1 (nonblank (cdr ls)))))))
 
-  ;; The object names the archive must hold, one per C unit plus freestanding Typed Alien-S leaves, sorted.
+  ;; The archive holds the shared leaves, the hosted FFI state, and one member per C unit.
   (def- expected-members () -> (list str)
-    (s/sort-strings (append (tc/fs-member-names) (member-names (units)))))
+    (s/sort-strings (append (tc/fs-member-names) (list "ampk_ffi_state_s.o") (member-names (units)))))
 
   ;; Each unit's object name (ampk_x.c -> ampk_x.o).
   (def- member-names ((us (list (pair str str)))) -> (list str)

@@ -39,7 +39,7 @@
 
   ;; Hosted POSIX units reserved via core-unlanded-reserve (25,500 B; excluded from freestanding AArch64 .so links).
   (def- hosted-unit-p ((path str)) -> bool
-    (or (s/contains path "ampk_open") (s/contains path "ampk_pool") (s/contains path "ampk_ffi")))
+    (or (s/contains path "ampk_open") (s/contains path "ampk_pool")))
 
   ;; Landed units belonging to core + sampler/tokenizer + Metal metadata (charged to core, never text kernels).
   (def- core-unit-p ((path str)) -> bool

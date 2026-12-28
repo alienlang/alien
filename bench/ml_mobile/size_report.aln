@@ -2,7 +2,7 @@
 ;;; bench/ml_mobile/size_report.aln -- Section 7.11 component & shipping profile footprint report
 ;;; (docs/ALIEN-ML-MOBILE-DESIGN.md, Section 7.11 and Section 12).
 ;;; Measures per-component stripped binary bytes on Linux AArch64 (via ld.lld) and wasm32 (via wasm-ld),
-;;; hosted -Os object sizes of ampk_open.c + ampk_pool.c + ampk_ffi.c, real Apple -dead_strip
+;;; hosted -Os object sizes of ampk_open.c + ampk_pool.c, real Apple -dead_strip
 ;;; (size -m section sum + otool -l __LINKEDIT growth with ampk_apple.m) when running on macOS, and
 ;;; real Android NDK aarch64-linux-android35 stripped libampk.so (with ampk_jni.c and 16 KiB LOAD
 ;;; alignment) when ANDROID_NDK_HOME / ANDROID_NDK is set. Missing optional toolchains print [SKIP].
@@ -35,7 +35,7 @@
   (list "-std=c11" "-O2" "-ffp-contract=off" "-fno-fast-math" "-fno-lto" "-Wall" "-Wextra" "-Werror" (mlm-include-flag)
         (mlm-internal-flag)))
 
-;; Freestanding AArch64 component specs (ampk_open/pool/ffi hosted paths are measured separately via hosted -Os).
+;; Freestanding AArch64 component specs (ampk_open/pool hosted paths are measured separately via hosted -Os).
 (def- a64-components () -> (list (pair str (list (list str))))
   (list
     (cons "text-kernels"
@@ -335,24 +335,29 @@
     (let ((extra (fx- (len (read-file obj)) (len (read-file core)))))
       (if (fx> extra 0) extra (error "missing hosted META tail reserve")))))
 
-;; Measure hosted -Os `.text+.data` of ampk_open.c + ampk_pool.c + ampk_ffi.c (POSIX units without
+;; Reserve the unstripped hosted AArch64 handle/TLS object outside the freestanding profiles.
+(def- hosted-ffi-bytes ((dir str)) -> i64 (!fs-ro !exec)
+  (let* ((obj (cat dir "/ampk_ffi_state_s.o"))
+         (r (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" "ext/ml_mobile/build_ffi_state.aln" "aarch64-none" obj) "")))
+    (if (fx= (at r 0) 0) (len (read-file obj)) (error (cat "hosted FFI state: " (at r 2))))))
+
+;; Measure hosted -Os `.text+.data` of ampk_open.c + ampk_pool.c (POSIX units without
 ;; freestanding AArch64 sysroot); freestanding open_native.aln is linked directly into AArch64 .so profiles.
-(def- measure-hosted-open-pool-ffi ((cl str) (dir str)) -> (pair bool i64) (!io !fs-ro !exec)
-  (let* ((o1 (cat dir "/open_h.o")) (o2 (cat dir "/pool_h.o")) (o3 (cat dir "/ffi_h.o"))
+(def- measure-hosted-open-pool ((cl str) (dir str)) -> (pair bool i64) (!io !fs-ro !exec)
+  (let* ((o1 (cat dir "/open_h.o")) (o2 (cat dir "/pool_h.o"))
          (c1 (sh/exec-cmd (cons cl (append (base-flags) (list "-Os" "-c" "ext/ml_mobile/ampk_open.c" "-o" o1))) ""))
-         (c2 (sh/exec-cmd (cons cl (append (base-flags) (list "-Os" "-c" "ext/ml_mobile/ampk_pool.c" "-o" o2))) ""))
-         (c3 (sh/exec-cmd (cons cl (append (base-flags) (list "-Os" "-c" "ext/ml_mobile/ampk_ffi.c" "-o" o3))) "")))
-    (if (not (and (fx= (at c1 0) 0) (fx= (at c2 0) 0) (fx= (at c3 0) 0)))
-      (progn (print-err "[FAIL] size_report hosted open+pool+ffi compile") (cons nil -1))
+         (c2 (sh/exec-cmd (cons cl (append (base-flags) (list "-Os" "-c" "ext/ml_mobile/ampk_pool.c" "-o" o2))) "")))
+    (if (not (and (fx= (at c1 0) 0) (fx= (at c2 0) 0)))
+      (progn (print-err "[FAIL] size_report hosted open+pool compile") (cons nil -1))
       (let ((sz-bin (sh/sys-which "size")))
         (if (null sz-bin)
-          (progn (print "[SKIP] size_report hosted open+pool+ffi: 'size' tool not found (using 20000 B floor)")
+          (progn (print "[SKIP] size_report hosted open+pool: 'size' tool not found (using 20000 B floor)")
                  (cons t 0))
-          (let* ((r (sh/exec-cmd (list sz-bin o1 o2 o3) ""))
+          (let* ((r (sh/exec-cmd (list sz-bin o1 o2) ""))
                  (tot (if (fx= (at r 0) 0) (parse-size-sum (s/split-lines (at r 1)) 0 0) -1)))
             (if (fx<= tot 0)
               (progn (print-err "[FAIL] size_report failed to parse 'size' output") (cons nil -1))
-              (progn (print (cat "[INFO] hosted open+pool+ffi (-Os .text+.data): " (cat (str tot) " bytes")))
+              (progn (print (cat "[INFO] hosted open+pool (-Os .text+.data): " (cat (str tot) " bytes")))
                      (cons t tot)))))))))
 
 ;; Compile wasm32 freestanding objects with SIMD128 and optional relaxed-SIMD isolation.
@@ -587,7 +592,7 @@
     (car xs)) acc))))
 
 ;; Run the AArch64 report across text (zero speech or vision bytes), speech (landed speech + Whisper) and full (+ landed
-;; vision), every profile measured with only the hosted open/pool/FFI and glue reservations added.
+;; vision), every profile measured with only the hosted open/pool and glue reservations added.
 (def- run-a64-report ((cl str) (lld (? str)) (dir str)) -> (pair i64 i64) (!io !fs !fs-ro !exec)
   (cond
     ((null lld) (print "[SKIP] size_report linux-aarch64: ld.lld not found (set LLD)") (cons 0 1))
@@ -616,12 +621,12 @@
                     ((not (fx= (at cp 0) 0)) (error (cat "AArch64 tokenizer piece: " (at cp 2))))
                     (op-ok (report-a64-comps cl lld all-comps core-leaves piece wt e10 dir 0))
                     (t 1)))
-              (hm (measure-hosted-open-pool-ffi cl dir))
+              (hm (measure-hosted-open-pool cl dir))
               (f2 (if (car hm) 0 1))
               (sk-sz (if (and (car hm) (fx= (cdr hm) 0)) 1 0))
               (hosted-cal (fx/ (fx* (cdr hm) 125) 100))
               (tail-bytes (if op-ok (hosted-tail-bytes dir (nth 5 op-objs)) 0))
-              (hosted-res (fx+ tail-bytes (if (fx> hosted-cal 22000) hosted-cal 22000)))
+              (hosted-res (fx+ (hosted-ffi-bytes dir) (fx+ tail-bytes (if (fx> hosted-cal 22000) hosted-cal 22000))))
               (op-so-sz (if op-ok (link-a64-so lld sp-objs (cat dir "/a64_fs_native.so")) -1))
               (_ (if (fx> op-so-sz 0)
                    (print (cat "[INFO] component linux-aarch64 fs-native "
@@ -650,7 +655,7 @@
               (landed-vision (if (or (null vision-objs) (not op-ok)) -1
                                (link-a64-so lld (append op-objs (append (e10-prof-objs e10 "vision") vision-objs))
                                             (cat dir "/all_vision.so"))))
-              ;; Honest reserves: measured hosted POSIX open+pool+ffi + glue (4K); open_native, speech, Whisper and
+              ;; Honest reserves: measured hosted POSIX open+pool + glue (4K); open_native, speech, Whisper and
               ;; vision are landed and measured.
               (text-tot (fx+ landed-text (fx+ hosted-res 4000)))
               (speech-tot (fx+ landed-speech (fx+ hosted-res 4000)))
