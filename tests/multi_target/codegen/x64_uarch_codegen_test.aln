@@ -1021,10 +1021,11 @@
                      " (2 3 5 -16) (2 15 5 -32) (1 4 5) (19 5) (21)"
                      " (0 \".Lp2\") (4 14 1) (4 0 1) (4 1 0) (4 2 0) (4 6 0) (9 \"rt_prim_oob_val\") (75)"
                      " (2 3 5 -16) (2 14 5 -24) (2 15 5 -32) (1 4 5) (19 5) (21))"))
-         (in-v5 (cat "((0 \"xfn_r5_v5_ft\")" pro pad20
+         ;; `rt_err_zz` is unknown to the verifier, so it may collect: the root registers it could hold stay in counted GC slots.
+         (in-v5 (cat "((0 \"xfn_r5_v5_ft\") (18 5) (1 5 4) (20 3) (18 3) (18 14) (18 15) (12 4 32)" pad20
                      " (28 7 7) (5 \"e\" \".Lv5\") (4 0 1) (4 1 0) (4 2 0) (4 6 0) (9 \"rt_err_zz\") (75)"
                      " (2 3 5 -16) (2 15 5 -32) (1 4 5) (19 5) (21)"
-                     " (0 \".Lv5\") (4 14 1) (4 0 1) (4 1 0) (4 2 0) (4 6 0) (9 \"rt_err_zz\") (75)"
+                     " (0 \".Lv5\") (4 14 8) (4 0 1) (4 1 0) (4 2 0) (4 6 0) (9 \"rt_err_zz\") (75)"
                      " (2 3 5 -16) (2 14 5 -24) (2 15 5 -32) (1 4 5) (19 5) (21))"))
          (in-exa (cat "((0 \"xfn_r5_ext_xjta\") (18 5) (1 5 4) (20 0) (12 4 56)" pad30
                       " (28 7 7) (5 \"e\" \".La\") (1 4 5) (19 5) (7 \"xjta_ext\")"
@@ -1079,7 +1080,7 @@
                              "(\"xfn_r5_fl4\" 0 0 t " d7 ") (\"xfn_r5_fl5_ok\" 0 0 t " d8 ") "
                              "(\"xfn_r4_adv_xjta\" 0 0 t " d9 ") (\"xfn_r4_adv_xjtd\" 0 0 t " d10 ") "
                              "(\"xfn_r4_adv_xjta_rbp\" 0 0 t " d11 ") (\"xfn_r5_mid_xjta\" 0 0 t " d12 ") "
-                             "(\"xfn_r4_adv_oob_val_ft\" 0 0 t " d13 ") (\"xfn_r5_v5_ft\" 0 0 t " d14 ")))\n")))
+                             "(\"xfn_r4_adv_oob_val_ft\" 0 0 t " d13 ") (\"xfn_r5_v5_ft\" 3 0 t " d14 ")))\n")))
              (_w1 (write-file mp-pre (mk-dump in-q8 in-q8ok in-q6d in-fl1 in-fl2 in-fl3 in-fl4 in-fl5 in-xa in-xd in-xr in-xm in-ob in-v5)))
              (_w2 (write-file mp-post (mk-dump o-q8 o-q8ok o-q6d o-fl1 o-fl2 o-fl3 o-fl4 o-fl5 o-xa o-xd o-xr o-xm o-ob o-v5)))
              (iv1 (sh/exec-cmd (list irv "--strict-unpriv" "--air-file" mp-pre) ""))

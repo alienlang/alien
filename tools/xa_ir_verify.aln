@@ -1813,7 +1813,7 @@
                   (rt1e (if (mapp (get cfg "allow-extern-leaf")) (xav-rt-with-ext-leaves rt1t (get cfg "allow-extern-leaf")) rt1t))
                   (rt1f (xav-rt-with-p3-br rt1e (get cfg "allow-bounded-recursion") (get cfg "max-stack-bytes") (get cfg "max-stack-set")))
                   (rt1c (if (stringp (get cfg "target-val"))
-                          (xav-rt-with-a64-target rt1f (get cfg "target-val") (get cfg "minos"))
+                          (xav-rt-with-cli-target (xav-rt-with-a64-target rt1f (get cfg "target-val") (get cfg "minos")) (get cfg "target-val"))
                           rt1f))
                   (rt2 (if (get cfg "legacy-dump") (xav-a64-csp-legacy-tbls rt1c) rt1c))
                   (rt-tbls (if (get cfg "strict-binding") (xav-a64-csp-strict-tbls rt2) rt2))
@@ -2986,7 +2986,7 @@
 ;; Verify R1-R4 GC-root value-kind invariants across all AArch64 MIR functions using precomputed `(ap, rp, cf)`.
 (def xav-a64-gc-r14-verify-mod-fix ((mir-fns list) lmod (cfgm map) (strict-noalloc xai-str-set) (ap map) (rp xai-str-int-map) (cf xai-str-int-map)) -> (values bool str)
   (let ((ln (xav-a64-gc-local-nogc mir-fns cfgm strict-noalloc))
-        (lf (xav-t2-a64-reentrant-c-into-lf mir-fns lmod (xav-t2-a64-rmv-raw-into-lf mir-fns lmod (xav-a64-gc-add-fixvecs mir-fns lmod rp)))))
+        (lf (xav-t2-a64-rmv-raw-into-lf mir-fns lmod (xav-a64-gc-add-fixvecs mir-fns lmod rp))))
     (xav-a64-gc-verify-mod-loop mir-fns cfgm strict-noalloc ln lf ap cf)))
 
 ;; Verify R1-R4 GC-root value-kind invariants across all AArch64 MIR functions in `mir-fns`.

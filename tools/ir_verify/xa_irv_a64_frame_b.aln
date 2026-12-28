@@ -1772,25 +1772,28 @@
            (has strict-noalloc tgt)
            (has local-nogc tgt))))
 
-;; Scan instructions `i..n-1` of one AArch64 function for GC-capable call targets: returns `(values gc-p callees)`.
-(def- xav-a64-gc-scan-nogc ((imap vec) (i i64) (n i64) (known xai-str-set) (sn xai-str-set) (gc bool) (cs list))
+;; Direct and conditional transfer target of AArch64 `ins` (`nil` for any other instruction).
+(def xav-a64-xfer-lbl ((ins list)) -> any
+  (case (car ins) ((b bl) (xav-i1 ins)) ((bcond cbz cbnz) (xav-i2 ins)) ((tbz tbnz) (xav-i3 ins)) (else nil)))
+
+;; Scan instructions `i..n-1` of one AArch64 function (label blocks `l2b`, jump tables `jt`) for what may collect: returns
+;; `(values gc-p callees)`. Collecting are an indirect call or jump other than a jump-table dispatch, any transfer (`bl`,
+;; `b` or a conditional branch) to a routine not known to be harmless, and a catch handler: a trap under it allocates and
+;; comes back. A tail jump through rt_tail_guard goes to the function whose address the block put in `x10`.
+(def- xav-a64-gc-scan-nogc ((imap vec) (i i64) (n i64) (l2b xai-str-int-map) (jt list) (known xai-str-set) (sn xai-str-set) (cs list))
   -> (values bool list)
-  (if (or gc (fx>= i n))
-    (values gc cs)
-    (let* ((ins (at imap i)) (op (car ins)))
+  (if (fx>= i n)
+    (values nil cs)
+    (let* ((ins (at imap i)) (op (car ins)) (tgt0 (xav-a64-xfer-lbl ins))
+           (tgt (or (and (equal tgt0 "rt_tail_guard") (xav-a64-blk-reg-src imap (fx- i 1) 10 16 t)) tgt0)))
       (cond
-        ((eq op 'blr) (values t cs))
-        ((eq op 'bl)
-         (let ((tgt (xav-i1 ins)))
-           (cond
-             ((not (stringp tgt)) (values t cs))
-             ((or (xav-a64-trap-lbl-p tgt) (has sn tgt) (and (has sn "__xa_tsan_on") (xav-tsan-sym-p tgt)))
-              (xav-a64-gc-scan-nogc imap (fx+ i 1) n known sn gc cs))
-             ((has known tgt) (xav-a64-gc-scan-nogc imap (fx+ i 1) n known sn gc (cons tgt cs)))
-             (t (values t cs)))))
-        ((and (eq op 'b) (stringp (xav-i1 ins)) (has known (xav-i1 ins)))
-         (xav-a64-gc-scan-nogc imap (fx+ i 1) n known sn gc (cons (xav-i1 ins) cs)))
-        (t (xav-a64-gc-scan-nogc imap (fx+ i 1) n known sn gc cs))))))
+        ((or (eq op 'blr) (xav-xc-catch-ins-p nil ins l2b) (and (eq op 'br) (not (xav-xc-jtbl-p nil imap i (xav-i1 ins) jt l2b))))
+         (values t cs))
+        ((or (null tgt) (and (not (eq op 'bl)) (has l2b (xav-lbl-key tgt)))) (xav-a64-gc-scan-nogc imap (fx+ i 1) n l2b jt known sn cs))
+        ((not (stringp tgt)) (values t cs))
+        ((xav-a64-gc-nogc-call-p tgt sn (map)) (xav-a64-gc-scan-nogc imap (fx+ i 1) n l2b jt known sn cs))
+        ((has known tgt) (xav-a64-gc-scan-nogc imap (fx+ i 1) n l2b jt known sn (cons tgt cs)))
+        (t (values t cs))))))
 
 ;; Collect known function name set from AArch64 `mir-fns`.
 (def xav-a64-gc-known-set ((fents list) (acc xai-str-set)) -> xai-str-set
@@ -1812,8 +1815,9 @@
       (if (equal nm "")
         (xav-a64-gc-seed-nogc (cdr fents) cfgm known sn wl rev)
         (let* ((c (get-or cfgm nm nil))
-               (imap (if (pairp c) (nth 0 c) (apply vec (nth 4 fe)))))
-          (bind (gc cs) (xav-a64-gc-scan-nogc imap 0 (vec-len imap) known sn nil nil)
+               (imap (if (pairp c) (nth 0 c) (apply vec (nth 4 fe))))
+               (l2b (if (pairp c) (nth 3 c) (nth 1 (xav-a64-index-loop (nth 4 fe) 0 0 0 nil nil (map) (map))))))
+          (bind (gc cs) (xav-a64-gc-scan-nogc imap 0 (vec-len imap) l2b (xav-xc-jtbls fe) known sn nil)
             (xav-a64-gc-seed-nogc (cdr fents) cfgm known sn
               (if gc (cons nm wl) wl) (xav-a64-gc-rev-add cs nm rev))))))))
 
@@ -1988,8 +1992,6 @@
          (bad-sl (if (and is-gc (fx> hn 0)) (xav-a64-gc-bad-slot -16 gc-lo sl) 0))
          (bad-rr (if is-gc (xav-a64-gc-bad-rootreg 19 rr) -1))
          (bad-cs (if is-gc (xav-a64-gc-bad-csroot 19 cd csl gc-lo) -1))
-         (xc-p (and is-gc (not (fx= (fxand (get-or lf fn-name 0) 72057594037927936) 0))))
-         (bad-xc (if xc-p (xav-a64-gc-bad-csroot 19 15 csl gc-lo) -1))
          (tname (if (stringp tgt) tgt "<indirect>")))
     (cond
       ((fx>= (xav-a64-gc-val-arg-bad-reg tgt st) 0)
@@ -2007,9 +2009,6 @@
        (values nil st (cat fn-name "@" (str idx) ": R1 violation: raw unboxed value in callee-saved GC root reg x" (str bad-rr) " at call " tname)))
       ((fx>= bad-cs 0)
        (values nil st (cat fn-name "@" (str idx) ": R4 violation: modified callee-saved GC root reg x" (str bad-cs) " not saved in counted GC slot at call " tname)))
-      ((fx>= bad-xc 0)
-       (values nil st (cat fn-name "@" (str idx) ": R4 violation: C re-entry function leaves callee-saved GC root reg x" (str bad-xc)
-                           " unsaved in a counted GC slot at call " tname)))
       (t
        (let* ((is-alloc (and (stringp tgt) (or (equal tgt "rt_alloc") (equal tgt "rt_alloc_slow"))))
               (is-f64 (and (stringp tgt) (xav-str-ends-with-p tgt "$f64")))
