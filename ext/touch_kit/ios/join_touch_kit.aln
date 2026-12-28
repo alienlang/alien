@@ -1,5 +1,6 @@
 #!/usr/bin/env alien-run
-;;; Build one freestanding TouchKit object alongside the Objective-C host.
+;;; Build one freestanding TouchKit object. It has its own copy of the few definitions of the UIKit host that it uses, so an app can link it
+;;; even where the host is in a framework that hides them.
 
 (import sh :as sh)
 
@@ -9,14 +10,19 @@
         (cat d "/touch_kit_timers.als") (cat d "/touch_kit_services.als") (cat d "/touch_kit_controls.als")
         (cat d "/touch_kit_controller.als") (cat d "/touch_kit_attach.als")))
 
+;; What the Kit shares with the host.
+(def- shared () -> (list str)
+  (list "context" "msg" "super" "c_super" "c_sel" "c_class" "c_class_of" "c_superclass" "c_alloc_pair" "c_register_pair" "c_add_method" "c_protocol" "c_adopt" "c_sync_enter" "c_sync_exit" "c_instance" "c_indexed" "c_retain" "c_release" "c_autorelease" "c_store" "c_init_weak" "c_store_weak" "c_load_weak" "c_destroy_weak" "c_mark" "c_marked" "c_pool_push" "c_pool_pop" "block" "c_block_copy" "c_block_retain" "c_block_release" "c_async_f" "c_after_f" "c_time" "c_calloc" "c_realloc" "c_free" "c_memcpy" "c_string" "c_log" "e_app" "e_code_epoch" "e_view_epoch" "e_frame_seq" "e_send_dismiss" "e_send_native" "e_send_result" "e_drain_link" "e_step_raw" "e_read_effects" "e_ack_effects" "l_nsv_parse" "send" "send-1" "send-2" "send-3" "send-f4" "sendf32" "send-f32" "to-words" "to-host" "to-context" "load-word" "call-word" "add-methods" "send-super" "log-text-format" "log-line" "context-data" "context-hold" "word-at" "word-put" "owned-at" "owned-put" "context-word" "context-put" "context-object" "context-keep" "owed-end" "flag-get" "sharewords" "to-share-words" "share-late" "context-end-name" "context-base-name" "on-context-dealloc" "later" "on-main" "main-or-later" "blockhelpers" "on-block-keep" "on-block-drop" "to-block-helpers" "to-block" "block-descriptor-fill" "block-new" "block-context" "effect-empty" "doneblock" "to-done" "effect-done" "effect-reply" "share-mark-name" "share-waits" "share-note" "share-open" "share-close" "on-share-late" "on-effect-shared"))
+
 (def- read-sources ((paths (list str))) -> (list str) !fs-ro
   (if (null paths) nil (cons (cat (read-file (car paths)) "\n") (read-sources (cdr paths)))))
 
 ;; Paths are relative to the repository root, or redirected to a test copy for a planted fault.
 (def- join-files ((out str) (extra (list str))) -> i64 (!exec !fs !fs-ro !try)
-  (let ((kd (sh/getenv-or "TOUCH_KIT_DIR" "ext/touch_kit/ios")))
-    (sh/write-atomic out (bytes-concat (read-sources (append (kit kd) extra))) 420)
-    0))
+  (let* ((kd (sh/getenv-or "TOUCH_KIT_DIR" "ext/touch_kit/ios")) (runner (if (sh/file-p "build/alien-run") "build/alien-run" "alien-run"))
+         (r (sh/exec-cmd (cons runner (append (list "--lib-dir" "lib" "ext/touch/ios/host/join_host.aln" "pick" out) (shared))) "")))
+    (if (= (at r 0) 0) (progn (sh/write-atomic out (cat (read-file out) (bytes-concat (read-sources (append (kit kd) extra)))) 420) 0)
+      (error (cat "TouchKit: " (at r 1) (at r 2))))))
 
 ;; The object has no dependency on the Alien runtime or on the ported UIKit host. It is not --hidden, as its one exported function must be
 ;; visible to an app that finds the Kit in a dynamic framework.
