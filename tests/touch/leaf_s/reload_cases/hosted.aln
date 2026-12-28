@@ -1,0 +1,159 @@
+;;; Hosted, instrumented and Valgrind legs of the reload suite, plus the AArch64 QEMU replay.
+(module reload_cases.hosted
+  (import sh :as sh)
+  (import str :as s)
+  (import leaf_obj_audit :as oa)
+  (import reload_cases.support :only (checked need-written subdir opt-dir link-probe mutant-objs build-leaf))
+  (import reload_cases.fixtures :only (corpus caller mutant-inputs limit-rows value-rows boundary-rows))
+  (import reload_cases.oracle_migration :only (oracle-source))
+  (import reload_cases.mutation_legs :only (replay-leaf replay-digest faulty migrate-test mutation-test oracle-mutation-test))
+  (import reload_cases.audit :only (header-body abi-gate))
+  (export hosted)
+
+  ;; Freestanding C-ABI caller over the same corpus, linked with a read-only incbin fixture.
+  (def- bare-caller () -> str
+    (cat "#include \"am_runtime.h\"\n"
+         "extern const uint8_t cases[], cases_end[];\n"
+         "extern const uint8_t mig[], mig_end[];\n"
+         "int64_t reload_replay(const uint8_t *data, int64_t n, uint8_t *h, int64_t cap, uint8_t *st, int64_t st_len,\n"
+         "                      uint32_t *types, const uint8_t *none, int64_t none_len);\n"
+         "static int run(void) {\n"
+         "  const uint8_t *p = cases;\n"
+         "  static uint8_t out[256];\n"
+         "  unsigned i = 0;\n"
+         "  while (p < cases_end) {\n"
+         "    ++i;\n"
+         "    uint32_t nb = am_rd_u32(p), np = am_rd_u32(p + 4), cap = am_rd_u32(p + 8);\n"
+         "    int32_t expected = am_rd_i32(p + 12);\n"
+         "    p += 16;\n"
+         "    am_memset(out, 0xa5, sizeof(out));\n"
+         "    size_t n = 999;\n"
+         "    int rc = am_bc_apply_delta(p, nb, p + nb, np, out, cap, &n);\n"
+         "    if (rc != expected || (rc != 0 && n != 0) || n > cap) return (int)i;\n"
+         "    for (size_t j = cap; j < sizeof(out); ++j) if (out[j] != 0xa5) return 254;\n"
+         "    p += nb + np;\n"
+         "  }\n"
+         "  static uint8_t h[262144], st[6760] __attribute__((aligned(8)));\n"
+         "  static uint32_t types[64];\n"
+         "  int64_t x = reload_replay(mig, mig_end - mig, h, sizeof(h), st, sizeof(st), types, NULL, -1);\n"
+         "  return x == REPLAY_DIGEST ? 0 : 200;\n"
+         "}\n"
+         "void _start(void) {\n"
+         "  register long x0 __asm__(\"x0\") = run();\n"
+         "  register long x8 __asm__(\"x8\") = 93;\n"
+         "  __asm__ volatile(\"svc #0\" : : \"r\"(x0), \"r\"(x8) : \"memory\");\n"
+         "  __builtin_unreachable();\n"
+         "}\n"))
+
+  ;; Link the bare caller to the core leaf with replay fault `i` and return its exit status: 200 for a wrong digest.
+  (def- a64-exit ((dir str) (cc str) (lld str) (qemu str) (inputs (list str)) (i i64)) -> i64 (!io !exec !fs !fs-ro)
+    (let* ((stem (cat dir "/core" (str (+ i 1)))) (core (replay-leaf (faulty i) "aarch64-linux" "-Os" stem))
+           (bin (cat stem ".bin")))
+      (oa/need-absent (list bin))
+      (checked (append (list cc "--target=aarch64-linux-gnu" (cat "--ld-path=" lld) "-nostdlib" "-static" "-ffreestanding"
+                             "-fno-builtin" "-std=c11" "-O2" "-Wall" "-Wextra" "-Wpedantic" "-Werror" "-Wl,--gc-sections"
+                             "-ffunction-sections" "-fdata-sections" "-Iext/touch/core"
+                             (cat "-DREPLAY_DIGEST=(" (replay-digest) "LL)"))
+                       inputs (list core "-o" bin)))
+      (need-written (list bin))
+      (at (sh/exec-cmd (list qemu bin) "") 0)))
+
+  ;; Run the same fixed results and the recorded migrations against the statically linked AArch64 ELF without a sysroot.
+  (def- qemu-test ((dir str) (cc str) (mig str)) -> i64 (!io !exec !fs !fs-ro)
+    (let ((qemu (sh/find-qemu-aarch64)) (lld (oa/find-tool "ld.lld")))
+      (if (and qemu lld)
+        (let* ((src (cat dir "/bare.c")) (asm-file (cat dir "/cases.S")) (data (cat dir "/fixed"))
+               (inputs (list src asm-file "ext/touch/core/am_reload.c" (build-leaf nil "aarch64-linux" "-Os" dir))))
+          (write-file data (corpus nil))
+          (write-file src (bare-caller))
+          (write-file asm-file (cat ".section .rodata\n.globl cases,cases_end\ncases:\n.incbin \"" data
+                                    "\"\ncases_end:\n.balign 8\n.globl mig,mig_end\nmig:\n.incbin \"" mig
+                                    "\"\nmig_end:\n.section .note.GNU-stack,\"\",@progbits\n"))
+          (let ((got (list (a64-exit dir cc lld qemu inputs -1) (a64-exit dir cc lld qemu inputs 0)
+                           (a64-exit dir cc lld qemu inputs 1))))
+            (if (not (equal got (list 0 200 200)))
+              (error (cat "AArch64 exits, intact and with two replay faults: " (str got) ", want (0 200 200)")) nil))
+          (print "[PASS] AMDP AArch64 QEMU: fixed corpus and output bounds")
+          (print "[PASS] State migration AArch64 replay: 400 cases give the pinned digest, 2 planted faults do not")
+          0)
+        (progn (print "[SKIP] AMDP and State migration AArch64 QEMU: qemu-aarch64 or ld.lld not found") 0))))
+
+  ;; Direct-mode boundary rows (checked before any hash) on one built probe, optionally under Valgrind.
+  (def- direct-rows ((bin str) (rows str) (vg (? str))) -> str (!io !exec)
+    (checked (append (if vg (list vg "--leak-check=full" "--errors-for-leak-kinds=all" "--error-exitcode=99") nil)
+                     (list bin rows "direct"))))
+
+  ;; Compile the oracle with `cc` and run it for `rounds` under an optional checker.
+  (def- oracle-run ((cc str) (flags (list str)) (od str) (tag str) (rounds str) (seed str) (vg (list str)))
+    -> i64 (!io !exec !fs-ro)
+    (let ((bin (cat od "/oracle-" tag)))
+      (link-probe cc flags (cat od "/oracle.c") "ext/touch/core/am_reload.c"
+                  (list (cat od "/am_reload_leaf_s.o") (cat od "/am_core_reload_leaf_s.o")) bin)
+      (if (not (equal (checked (append vg (list bin rounds seed))) (cat "ok " rounds "\n")))
+        (error (cat "reload oracle printed no verdict: " tag)) nil)
+      0))
+
+  ;; Differential legs over the leaves already built in `od` (-Os) and `od2` (-O2).
+  (def- oracle-legs ((od str) (od2 str) (cc str) (san-cc str)) -> i64 (!io !exec !fs !fs-ro)
+    (write-file (cat od "/oracle.c") (oracle-source))
+    (write-file (cat od2 "/oracle.c") (oracle-source))
+    (oracle-run cc nil od "os" "8000" "1" nil)
+    (oracle-run cc nil od2 "o2" "8000" "2" nil)
+    (print "[PASS] reload oracle: AMDP cursor and writer, AMSD walkers and default heights match C11 at -Os and -O2")
+    (oracle-run san-cc (list "-fsanitize=address,undefined" "-fno-sanitize-recover=all") od "san" "2000" "3" nil)
+    (print "[PASS] reload oracle ASan+UBSan (instrumented C boundary)")
+    (if-some (gcc (oa/find-tool "gcc"))
+      (progn (oracle-run gcc nil od "gcc" "2000" "4" nil)
+             (print "[PASS] reload oracle GCC -Wall -Wextra -Wpedantic -Werror"))
+      (print "[SKIP] reload oracle GCC: gcc not found"))
+    (if-some (vg (oa/find-tool "valgrind"))
+      (progn (oracle-run cc nil od "vg" "150" "5"
+                         (list vg "-q" "--leak-check=full" "--errors-for-leak-kinds=definite,indirect,possible"
+                               "--error-exitcode=99"))
+             (print "[PASS] reload oracle Valgrind: zero errors and leaks"))
+      (print "[SKIP] reload oracle Valgrind: valgrind not found"))
+    0)
+
+  ;; Check hosted, instrumented C and Valgrind paths sequentially on one isolated corpus.
+  (def hosted ((dir str) (cc str) (san-cc str) (target str) (parent str)) -> i64 (!io !exec !fs !fs-ro)
+    (let* ((od (opt-dir dir "-Os")) (src (cat od "/caller.c")) (obj (build-leaf nil target "-Os" od))
+           (leaves (list obj (build-leaf t target "-Os" od)))
+           (data (cat od "/cases")) (bin (cat od "/probe")) (rows (cat od "/mutant-cases"))
+           (reload "ext/touch/core/am_reload.c") (compare (not (equal parent "")))
+           (_ (write-file src (caller))) (_ (write-file data (corpus compare)))
+           (_ (write-file rows (cat (mutant-inputs) (limit-rows) (value-rows) (boundary-rows))))
+           (_ (link-probe cc nil src reload leaves bin))
+           (got (checked (list bin data))))
+      (direct-rows bin rows nil)
+      (if compare
+        (let ((ref (cat od "/parent")))
+          (link-probe cc (list "-DPROBE_PARENT" "-include" (cat od "/am_reload_leaf_s.h")) src parent leaves ref)
+          (if (equal got (checked (list ref data))) (print "[PASS] AMDP parent differential and byte-flip fuzz")
+            (error "AMDP parent status/output mismatch")))
+        (print "[SKIP] AMDP parent differential: no ALIEN_TOUCH_RELOAD_BASE source supplied"))
+      (let ((san (cat od "/san")))
+        (link-probe san-cc (list "-fsanitize=address,undefined" "-fno-sanitize-recover=all") src reload leaves san)
+        (checked (list san data))
+        (direct-rows san rows nil)
+        (print "[PASS] AMDP ASan+UBSan (instrumented C boundary): corpus and 47 boundary rows"))
+      (if-some (vg (oa/find-tool "valgrind"))
+        (progn (checked (list vg "--leak-check=full" "--errors-for-leak-kinds=all" "--error-exitcode=99" bin data))
+               (direct-rows bin rows vg)
+               (print "[PASS] AMDP Valgrind: zero errors and leaks"))
+        (print "[SKIP] AMDP Valgrind: valgrind not found"))
+      (let* ((od2 (opt-dir dir "-O2")) (src2 (cat od2 "/caller.c")) (o2 (build-leaf nil target "-O2" od2))
+             (o2-bin (cat od2 "/probe")) (o2-leaves (list o2 (build-leaf t target "-O2" od2))))
+        (write-file src2 (caller))
+        (link-probe cc nil src2 reload o2-leaves o2-bin)
+        (if (not (equal got (checked (list o2-bin data)))) (error "AMDP -Os/-O2 output mismatch") nil)
+        (direct-rows o2-bin rows nil))
+      (print "[PASS] AMDP -Os/-O2 statuses, truncations, output bounds, limit boundaries and generated host header")
+      (oracle-legs od (opt-dir dir "-O2") cc san-cc)
+      (migrate-test (subdir dir "migrate") cc target (cat dir "/migrations"))
+      (qemu-test (subdir dir "qemu") cc (cat dir "/migrations"))
+      (abi-gate nil (subdir dir "abi") cc (header-body (s/split-lines (read-file (cat od "/am_reload_leaf_s.h"))) nil))
+      (abi-gate t (subdir dir "abi-core") cc
+                (header-body (s/split-lines (read-file (cat od "/am_core_reload_leaf_s.h"))) nil))
+      (mutant-objs od cc (list src (cat od "/oracle.c") reload))
+      (mutation-test od cc target)
+      (oracle-mutation-test od cc target))))

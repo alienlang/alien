@@ -1,0 +1,235 @@
+;;; Bounded AMBC/AMDP wire corpus, the C-ABI caller, and the limit and boundary rows of the reload suite.
+(module reload_cases.fixtures
+  (import str :as s)
+  (export corpus caller mutant-inputs limit-rows value-rows boundary-rows)
+
+  ;; Each record carries two wire buffers, the output cap, and the expected status.
+  (def- row ((base str) (patch str) (cap i64) (rc i64)) -> str
+    (cat (bytes-u32 (len base)) (bytes-u32 (len patch)) (bytes-u32 cap)
+         (bytes-u32 (fxand rc 4294967295)) base patch))
+
+  ;; Encode a u16 in the same little-endian order as a wire u32.
+  (def- bytes-u16 ((n i64)) -> str (sub (bytes-u32 n) 0 2))
+
+  ;; Write a changed scalar without modifying the rest of the fixture.
+  (def- poke ((b str) (p i64) (v str)) -> str
+    (cat (sub b 0 p) v (sub b (+ p (len v)) (len b))))
+
+  ;; Build an AMBC header with two functions, both deliberately using opaque code words.
+  (def- header ((size i64) (nc i64) (ns i64) (nw i64)) -> str
+    (cat "AMBC" (bytes-u32 1) (bytes-u32 size) (bytes-u32 3) (bytes-u64 7123)
+         (bytes-u32 nc) (bytes-u32 ns) (bytes-u16 2)
+         (bytes-u16 0) (bytes-u16 1) (bytes-u16 1) (bytes-u16 65535) (bytes-u16 65535) (bytes-u32 nw)))
+
+  ;; Append a matching wire digest to a base or target.
+  (def- sign ((b str)) -> str (cat b (sha256 b)))
+
+  ;; Construct the AMDP header with the original and rebuilt AMBC digests.
+  (def- delta-head ((b str) (target str) (nc i64) (ns i64) (nf i64)) -> str
+    (cat "AMDP" (bytes-u32 1) (sub b (- (len b) 32) (len b))
+         (sub target (- (len target) 32) (len target)) (bytes-u32 nc) (bytes-u32 ns) (bytes-u32 nf)))
+
+  ;; Exercise every proper truncation of a valid patch.
+  (def- truncations ((b str) (p str) (n i64) (acc !strbuf)) -> str
+    (if (= n (len p)) (strbuf-to-str acc)
+      (truncations b p (+ n 1) (strbuf-push-str! acc (row b (sub p 0 n) 256 -1)))))
+
+  ;; Convert table-driven one-site edits into exact-status test rows.
+  (def- edits ((b str) (p str) (cases (list (tuple i64 str i64))) (acc !strbuf)) -> str
+    (if (null cases) (strbuf-to-str acc)
+      (let ((e (car cases)))
+        (edits b p (cdr cases) (strbuf-push-str! acc (row b (poke p (at e 0) (at e 1)) 256 (at e 2)))))))
+
+  ;; Change base header and layout fields independently of the patch.
+  (def- base-edits ((b str) (p str) (cases (list (tuple i64 str))) (acc !strbuf)) -> str
+    (if (null cases) (strbuf-to-str acc)
+      (let ((e (car cases)))
+        (base-edits b p (cdr cases) (strbuf-push-str! acc (row (poke b (at e 0) (at e 1)) p 256 -22))))))
+
+  ;; Byte flips have no fixed expected status; use them only when comparing two implementations.
+  (def- flips ((b str) (p str) (i i64) (acc !strbuf)) -> str
+    (if (= i (len p)) (strbuf-to-str acc)
+      (let ((v (bytes-u16 (fxor (byte p i) 255))))
+        (flips b p (+ i 1) (strbuf-push-str! acc (row b (poke p i (sub v 0 1)) 256 1))))))
+
+  ;; Combine valid wire data, malformed fields, truncations, and overflow-focused variants.
+  (def corpus ((diff bool)) -> str
+    (let* ((f0 (cat (bytes-u32 0) (bytes-u32 1) (bytes-u32 0)))
+           (f1 (cat (bytes-u32 1) (bytes-u32 2) (bytes-u32 0)))
+           (z (bytes-u32 0)) (w0 (bytes-u32 11)) (w1 (bytes-u32 22))
+           (b (sign (cat (header 120 0 0 2) z f0 f1 w0 w1 z)))
+           (k (cat (bytes-u32 2) (bytes-u64 0)))
+           (string-wire (cat (bytes-u32 1) "x"))
+           (replace-fn (cat (bytes-u32 1) (bytes-u32 0) (bytes-u32 1) w0))
+           (target (sign (cat (header 144 1 1 2) k (bytes-u32 1) z (bytes-u32 1)
+                              (poke z 0 "x") f0 f1 w0 w0 z)))
+           (p (cat (delta-head b target 1 1 1) k string-wire replace-fn))
+           (bad-base (list (vec 0 "BAD!") (vec 4 (bytes-u32 2)) (vec 8 (bytes-u32 119))
+                           (vec 24 (bytes-u32 65537)) (vec 28 (bytes-u32 4294967295))
+                           (vec 32 (bytes-u16 0)) (vec 32 (bytes-u16 4097))
+                           (vec 44 z) (vec 44 (bytes-u32 524289)) (vec 48 (bytes-u32 2097153))
+                           (vec 52 (bytes-u32 1)) (vec 56 (bytes-u32 3)) (vec 84 (bytes-u32 1))))
+           (bad-patch (list (vec 0 "BAD!" -1) (vec 4 (bytes-u32 2) -1) (vec 6 (bytes-u16 1) -1)
+                            (vec 8 "!" -22) (vec 40 "!" -22) (vec 72 (bytes-u32 4294967295) -1)
+                            (vec 76 (bytes-u32 65537) -1) (vec 80 (bytes-u16 3) -1)
+                            (vec 82 (bytes-u16 1) -1) (vec 84 (bytes-u32 256) -1)
+                            (vec 88 (bytes-u64 -1) -1) (vec 96 (bytes-u32 65536) -1)
+                            (vec 100 (sub (bytes-u16 255) 0 1) -24) (vec 101 (bytes-u16 2) -1)
+                            (vec 103 (bytes-u16 17) -1) (vec 103 (bytes-u16 1) -1)
+                            (vec 105 (bytes-u16 65) -1) (vec 107 (bytes-u16 1) -1)
+                            (vec 109 z -1) (vec 109 (bytes-u32 4294967295) -1))))
+      (cat (row b p 256 0) (row b (delta-head b b 0 0 0) 256 0)
+           (row b p 143 -7) (row b (cat p "x") 256 -1)
+           (row b (cat (delta-head b target 1 1 2) k string-wire replace-fn replace-fn) 256 -1)
+           (row (sub b 0 79) p 256 -22)
+           (base-edits b p bad-base (strbuf-new 4096))
+           (edits b p bad-patch (strbuf-new 4096)) (truncations b p 0 (strbuf-new 32768))
+           (if diff (flips b p 0 (strbuf-new 32768)) ""))))
+
+  ;; C-ABI caller: keep input buffers exactly sized, check statuses, and record the output including sentinels.
+  (def caller () -> str
+    (cat "#include <signal.h>\n#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n"
+         "#include \"am_runtime.h\"\n"
+         "static char trap_msg[48];\n"
+         "static unsigned trap_case;\n"
+         "static void trapped(int sig) { (void)sig; fputs(trap_msg, stderr); _Exit((int)trap_case); }\n"
+         "#ifndef PROBE_PARENT\n"
+         "#include \"am_reload_leaf_s.h\"\n"
+         "static int direct(const uint8_t *b, uint32_t nb, const uint8_t *p, uint32_t np, uint32_t mode) {\n"
+         "  amreloadbase layout;\n"
+         "  static uint32_t offsets[4096];\n"
+         "  memset(offsets, 0, sizeof(offsets));\n"
+         "  if (mode == 0) return (int)am_reload_s_base(b, nb, (uint32_t *)(void *)&layout);\n"
+         "  if (mode == 1) return (int)am_reload_s_consts(p, np, 1);\n"
+         "  if (mode < 200) return (int)am_reload_s_patch_words(p, np, 4, b + 52, 24, mode - 2, 2, offsets);\n"
+         "  if (am_reload_s_base(b, nb, (uint32_t *)(void *)&layout) != 0) return 249;\n"
+         "  return (int)am_reload_s_patch_words(p, np, 4, b + layout.fn_table_off, (int64_t)layout.fn_count * 12,\n"
+         "                                      mode - 200, layout.span_words, offsets);\n"
+         "}\n"
+         "#endif\n"
+         "int main(int argc, char **argv) {\n"
+         "  if (argc != 2 && argc != 3) return 250;\n"
+         "  FILE *f = fopen(argv[1], \"rb\");\n"
+         "  if (!f) return 251;\n"
+         "  uint8_t hdr[16], out[256];\n"
+         "  unsigned i = 0;\n"
+         "  signal(SIGILL, trapped);\n"
+         "  signal(SIGTRAP, trapped);\n"
+         "  while (fread(hdr, sizeof(hdr), 1, f) == 1) {\n"
+         "    trap_case = ++i;\n"
+         "    snprintf(trap_msg, sizeof(trap_msg), \"case %u: got trap\\n\", i);\n"
+         "    uint32_t nb = am_rd_u32(hdr), np = am_rd_u32(hdr + 4), cap = am_rd_u32(hdr + 8);\n"
+         "    int32_t expected = am_rd_i32(hdr + 12);\n"
+         "    uint8_t *base = malloc(nb ? nb : 1), *patch = malloc(np ? np : 1);\n"
+         "    if (!base || !patch || cap > sizeof(out)) return 252;\n"
+         "    if (fread(base, 1, nb, f) != nb || fread(patch, 1, np, f) != np) return 253;\n"
+         "    memset(out, 0xa5, sizeof(out));\n"
+         "    size_t n = 999;\n"
+         "    int rc;\n"
+         "#ifdef PROBE_PARENT\n"
+         "    rc = am_bc_apply_delta(base, nb, patch, np, out, cap, &n);\n"
+         "#else\n"
+         "    if (argc == 3) rc = direct(base, nb, patch, np, cap);\n"
+         "    else rc = am_bc_apply_delta(base, nb, patch, np, out, cap, &n);\n"
+         "#endif\n"
+         "    free(patch);\n"
+         "    free(base);\n"
+         "    if ((argc == 3 || expected != 1) && rc != expected) {\n"
+         "      fprintf(stderr, \"case %u: got %d, expected %d\\n\", i, rc, expected);\n"
+         "      return (int)i;\n"
+         "    }\n"
+         "    if (argc == 3) continue;\n"
+         "    if ((rc != 0 && n != 0) || n > cap) return 254;\n"
+         "    for (size_t j = cap; j < sizeof(out); ++j) if (out[j] != 0xa5) return 254;\n"
+         "    printf(\"%d %zu \", rc, n);\n"
+         "    for (size_t j = 0; j < sizeof(out); ++j) printf(\"%02x\", (unsigned)out[j]);\n"
+         "    putchar('\\n');\n"
+         "  }\n"
+         "  if (ferror(f) || !i || fclose(f)) return 255;\n"
+         "  return 0;\n"
+         "}\n"))
+
+  ;; Directly check validation statuses before hashes or downstream guards can mask a missed check.
+  (def mutant-inputs () -> str
+    (let* ((z (bytes-u32 0)) (one (bytes-u32 1)) (two (bytes-u32 2))
+           (f0 (cat z one z)) (f1 (cat one two z))
+           (b (sign (cat (header 120 0 0 2) z f0 f1 one two z)))
+           (fn1 (cat one z one two)) (p (cat z fn1)))
+      (cat (row b "" 0 0)
+           (row (poke b 8 (bytes-u32 119)) "" 0 -22)
+           (row (poke b 52 one) "" 0 -22)
+           (row (poke b 84 one) "" 0 -22)
+           (row b p 3 2)
+           (row b (poke p 6 (cat (bytes-u16 17) (bytes-u16 17))) 3 -1)
+           (row b (poke p 8 (bytes-u16 65)) 3 -1)
+           (row b (poke p 6 (bytes-u16 1)) 3 -1)
+           (row b (sub (poke p 12 z) 0 16) 3 -1)
+           (row b (cat p fn1) 4 -1)
+           (row b (cat p "x") 3 -1)
+           (row b (cat one (bytes-u64 288230376151711743)) 1 0)
+           (row b (cat one (bytes-u64 288230376151711744)) 1 -1)
+           (row b (cat two (bytes-u64 0)) 1 0)
+           (row b (cat two (bytes-u64 1)) 1 -1)
+           (row b (cat (bytes-u32 3) (bytes-u64 2)) 1 0)
+           (row b (cat (bytes-u32 3) (bytes-u64 3)) 1 -1)
+           (row b (cat (bytes-u32 258) (bytes-u64 0)) 1 -1)
+           (row b (cat z one z two one two) 3 3))))
+
+  ;; `n` zero bytes.
+  (def- zeros ((n i64)) -> str (s/repeat (sub (bytes-u32 0) 0 1) n))
+
+  ;; One function-table entry spanning code words [start, stop).
+  (def- span ((start i64) (stop i64)) -> str (cat (bytes-u32 start) (bytes-u32 stop) (bytes-u32 0)))
+
+  ;; A base whose section sizes all agree with its header, so only the leaf's own limits can reject it.
+  (def- shaped ((nc i64) (ns i64) (nf i64) (nw i64) (pool i64) (dlen i64) (spans str)) -> str
+    (let* ((pad (fxand (+ pool 3) -4))
+           (size (+ 48 (* nc 12) 4 (* ns 8) pad (len spans) (* nw 4) 4 dlen 32)))
+      (cat "AMBC" (bytes-u32 1) (bytes-u32 size) (bytes-u32 3) (bytes-u64 7123) (bytes-u32 nc) (bytes-u32 ns)
+           (bytes-u16 nf) (bytes-u16 0) (bytes-u16 1) (bytes-u16 1) (bytes-u16 65535) (bytes-u16 65535)
+           (bytes-u32 nw) (zeros (* nc 12)) (bytes-u32 pool) (zeros (+ (* ns 8) pad)) spans (zeros (* nw 4))
+           (bytes-u32 dlen) (zeros (+ dlen 32)))))
+
+  ;; Rows 20..36: section limits at the cap and one past it, the padded pool, an overlong span and the size cap.
+  (def limit-rows () -> str
+    (let* ((one (s/repeat (span 0 1) 1)) (two (s/repeat (span 0 1) 2))
+           (base (lambda ((b str) (rc i64)) -> str (row b "" 0 rc))))
+      (cat (base (shaped 0 0 4096 1 0 0 (s/repeat (span 0 1) 4096)) 0)
+           (base (shaped 0 0 4097 1 0 0 (s/repeat (span 0 1) 4097)) -22)
+           (base (shaped 0 0 0 1 0 0 "") -22)
+           (base (shaped 0 0 0 0 0 0 "") -22)
+           (base (shaped 65536 0 1 1 0 0 one) 0)
+           (base (shaped 65537 0 1 1 0 0 one) -22)
+           (base (shaped 0 65536 1 1 0 0 one) 0)
+           (base (shaped 0 65537 1 1 0 0 one) -22)
+           (base (shaped 0 0 2 524288 0 0 (cat (span 0 524287) (span 524287 524288))) 0)
+           (base (shaped 0 0 2 524289 0 0 two) -22)
+           (base (shaped 0 0 2 2 2097152 0 two) 0)
+           (base (shaped 0 0 2 2 2097153 0 two) -22)
+           (base (shaped 0 0 2 2 5 0 two) 0)
+           (base (shaped 0 0 2 2 0 0 (cat (span 0 1) (span 0 3))) -22)
+           (base (shaped 0 0 2 2 0 (- 4194304 120) two) 0)
+           (base (shaped 0 0 2 2 0 (- 4194305 120) two) -22)
+           (base (shaped 0 0 1 0 0 0 one) -22))))
+
+  ;; Rows 37..44: the final word limit, the arity/locals limits and the constant tag and i59 edges.
+  (def value-rows () -> str
+    (let* ((z (bytes-u32 0)) (one (bytes-u32 1)) (two (bytes-u32 2))
+           (big (shaped 0 0 2 524288 0 0 (cat (span 0 524287) (span 524287 524288))))
+           (small (shaped 0 0 2 2 0 0 (cat (span 0 1) (span 1 2))))
+           (const (lambda ((tag i64) (v i64) (rc i64)) -> str (row small (cat (bytes-u32 tag) (bytes-u64 v)) 1 rc))))
+      (cat (row big (cat z one z one two) 201 524288)
+           (row big (cat z one z two one two) 201 -1)
+           (row small (cat z (bytes-u16 0) (bytes-u16 16) (bytes-u32 64) one two) 3 2)
+           (const 3 -1 -1)
+           (const 257 0 -1)
+           (const 259 0 -1)
+           (const 1 -288230376151711744 0)
+           (const 1 -288230376151711745 -1))))
+
+  ;; Rows 45..47: a 47 B base and a 120 B base claiming 65536 constants must be rejected before any load past
+  ;; the end, so dropping either guard traps on that exact row; then the empty base.
+  (def boundary-rows () -> str
+    (cat (row (sub (header 47 0 0 2) 0 47) "" 0 -22)
+         (row (cat (header 120 65536 0 1) (zeros 72)) "" 0 -22)
+         (row "" "" 0 -22))))

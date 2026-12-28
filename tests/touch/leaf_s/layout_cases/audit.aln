@@ -1,0 +1,85 @@
+;;; Object-level gates for the layout leaf: target audit, Wasm32 shadow stack and the hidden-symbol link.
+(module layout_cases.audit
+  (import str :as s)
+  (import leaf_obj_audit :as oa)
+  (import layout_cases.support :only (source need-run opt-dir compile-leaf build-output leaves))
+  (export audits)
+
+  ;; Compile job for the shared 8-target audit at level `opt`.
+  (def- job ((opt str)) -> (tuple str str (tuple str (list str)) (list str))
+    (vec (source) "am_layout_leaf_s"
+         (vec "am_layout_s_" (leaves))
+         (list opt)))
+
+  ;; Count unique target triples, so a repeated spec cannot stand in for a missing one.
+  (def- distinct-targets ((specs (list (tuple str (list str) i64 i64))) (seen (list str))) -> i64
+    (cond ((null specs) (len seen))
+          ((member (at (car specs) 0) seen) (distinct-targets (cdr specs) seen))
+          (t (distinct-targets (cdr specs) (cons (at (car specs) 0) seen)))))
+
+  ;; Header line of the leaf that am_layout_s_lines calls.
+  (def- place-lines-proto () -> str
+    (cat "int64_t am_layout_s_place_lines(int64_t align, int64_t wrap, int64_t avail, int64_t gap, int64_t *buf, "
+         "int64_t n);"))
+
+  ;; Audit the exact leaf set, prototypes and reserved AArch64 registers at both levels.
+  (def- audit-opt ((dir str) (opt str)) -> i64 (!io !exec !fs !fs-ro)
+    (let* ((od (opt-dir dir opt))
+           (specs (oa/target-specs))
+           (bad (oa/run-targets "build/alien" (job opt) od specs 0))
+           (c (oa/c-protos "am_layout_s_" "ext/touch/core/am_layout.c"))
+           ;; The second leaf is internal. Only this test's C calls it, so am_layout.c does not declare it.
+           (want (append (cons (car c) (cons (place-lines-proto) (cdr c)))
+                         (oa/c-protos "am_layout_s_" "ext/touch/core/am_layout_v2.c"))))
+      (if (> bad 0) (error (cat "layout leaf object audit failed at " opt)))
+      (if (not (and (= (len specs) 8) (= (distinct-targets specs nil) 8)))
+        (error "layout leaf audit needs 8 distinct targets"))
+      (if (or (null want) (not (= (len want) 15)) (not (= (len want) (len (leaves)))))
+        (error "am_layout.c and am_layout_v2.c leaf prototype count drift"))
+      (let ((drift (oa/header-drift (job opt) od specs want)))
+        (if (not (null drift)) (error (cat "--emit-header drift at " opt " on " (at drift 0)))))
+      (if (not (= (oa/check-a64-regs od "am_layout_leaf_s") 0))
+        (error (cat "layout leaf AArch64 reserved-register audit did not pass at " opt)))
+      (print (cat "[PASS] layout leaf 8-target audit " opt ": 0 UND, 15 hidden leaves, --emit-header == C"))
+      0))
+
+  ;; The verifier must accept the Wasm32 object with no shadow stack at all.
+  (def- audit-wasm-stack ((dir str) (opt str)) -> i64 (!io !exec !fs !fs-ro)
+    (let* ((od (opt-dir dir opt))
+           (obj (cat od "/stack.o")))
+      (compile-leaf (source) "wasm32-none" opt obj (cat od "/stack.h"))
+      (need-run (list "build/alien-ir-verify" "--target" "wasm32-none" "--strict-unpriv" "--max-stack-bytes" "0"
+                      "--verify-wasm-fs" obj) 0)
+      (print (cat "[PASS] layout leaf Wasm32 verifier " opt ": --strict-unpriv --max-stack-bytes 0 --verify-wasm-fs"))
+      0))
+
+  ;; Every hidden kernel must survive the shared link.
+  (def- need-symbols ((table str) (names (list str))) -> bool
+    (cond ((null names) t)
+          ((not (s/contains table (cat " " (car names) "\n"))) (error (cat ".so lost the layout leaf " (car names))))
+          (t (need-symbols table (cdr names)))))
+
+  ;; A real shared link of both C boundaries + leaf must neither export nor relocate (PLT/GOT) the private kernels.
+  (def- audit-so ((dir str) (cc str)) -> i64 (!io !exec !fs-ro)
+    (let ((re (oa/find-tool "readelf")) (obj (cat dir "/so-leaf.o")) (so (cat dir "/liblayout.so")))
+      (if (not re)
+        (progn (print "[SKIP] layout leaf .so audit: readelf not found") 0)
+        (progn
+          (compile-leaf (source) "x86-64-linux" "-O2" obj (cat dir "/so.h"))
+          (build-output (list cc "-std=c11" "-O2" "-shared" "-fPIC" "-fvisibility=hidden" "-Iext/touch/core"
+                              "ext/touch/core/am_layout.c" "ext/touch/core/am_layout_v2.c" obj) so)
+          (need-symbols (need-run (list re "-sW" so) 0) (leaves))
+          (if (or (s/contains (need-run (list re "-rW" so) 0) "am_layout_s_")
+                  (s/contains (need-run (list re "--dyn-syms" "-W" so) 0) "am_layout_s_"))
+            (error ".so exports or relocates am_layout_s_*"))
+          (print "[PASS] layout leaf .so: 0 exported and 0 JUMP_SLOT/GLOB_DAT am_layout_s_*")
+          0))))
+
+  ;; Object-level gates that do not execute the leaf.
+  (def audits ((dir str) (cc str) (target str)) -> i64 (!io !exec !fs !fs-ro)
+    (audit-opt dir "-O2")
+    (audit-opt dir "-Os")
+    (audit-wasm-stack dir "-O2")
+    (audit-wasm-stack dir "-Os")
+    (if (equal target "x86-64-linux") (audit-so dir cc)
+      (progn (print "[SKIP] layout leaf .so audit: x86-64 Linux host required") 0))))
