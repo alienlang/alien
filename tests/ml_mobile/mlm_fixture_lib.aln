@@ -27,7 +27,7 @@
           build-hosted run-native run-ubsan run-asan run-aarch64 run-wasm run-archive
           companions mutant-obj run-mutants)
 
-  ;; PLAN and MEMPLAN validation rule names and ids (ext/ml_mobile/include/ampk_plan.h).
+  ;; PLAN and MEMPLAN validation rule names and ids.
   (def plan-rule-ids () -> (list (pair str i64))
     (list (cons "PLAN_HEADER" 80) (cons "PROGRAM" 81) (cons "PROGRAM_COVER" 82) (cons "PROGRAM_SET" 83)
           (cons "VIEW" 84) (cons "VIEW_TARGET" 85) (cons "VIEW_ROWS" 86) (cons "VIEW_BYTES" 87) (cons "OP_RECORD" 88)

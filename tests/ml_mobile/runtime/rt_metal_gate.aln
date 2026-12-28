@@ -636,7 +636,10 @@
   (cond
     ((not (open-cases)) "open")
     ((not (layout-cases)) "layout")
-    ((not (str-cases)) "string match") ((not (init-dirty-cases)) "init dirty narrow") ((not (gate-count-limit)) "op count") ((not (gate-cases 40000 1)) "plan gate")
+    ((not (str-cases)) "string match")
+    ((not (gate-count-limit)) "op count")
+    ((not (gate-cases 40000 1)) "plan gate")
+    ((not (init-dirty-cases)) "init dirty narrow")
     ((not (ledger-cases)) "ledger") ((not (qual-cases 20000 1)) "table") (t "")))
 
 ;; A mutant is killed only by this explicit report, never by a crash.

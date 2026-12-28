@@ -9,7 +9,7 @@
   (profile u32) (fam u32) (p7 u64)
   (idaz u8) (tiny u8) (cdaz u8) (dsgn u8) (fsgn u8) (fp0 u8) (fp1 u8) (fp2 u8)
   (e0 u64) (e1 u64) (e2 u64) (e3 u64) (e4 u64) (e5 u64))
-;; ext/ml_mobile/include/ampk_metal_abi.h ampk_mtl_op_args (144 B).
+;; ext/ml_mobile/include/ampk_metal.h ampk_mtl_op_args (144 B).
 (struct-layout M3OpArgs
   (status_off u64) (in0_off u64) (in1_off u64) (out_off u64)
   (wq_off u64) (ws_off u64) (aux_off u64) (kv_base_off u64)

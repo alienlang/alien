@@ -150,7 +150,7 @@
 (def- k-err-nonfinite () -> i64 5)
 ;; AMPK_WEIGHTS_COPY from ext/ml_mobile/ampk.h (pinned in test_speech_host.aln & mlm_abi_pins.aln).
 (def- k-weights-copy () -> i64 0)
-;; AMPK_ENC_NONE from ext/ml_mobile/include/ampk_speech_abi.h (pinned in test_speech_host.aln & mlm_abi_pins.aln).
+;; AMPK_ENC_NONE from ext/ml_mobile/include/ampk_rt_internal.h (pinned in test_speech_host.aln & mlm_abi_pins.aln).
 (def- k-enc-none () -> i64 0)
 
 ;; Hexadecimal digit character for nibble 0..15.

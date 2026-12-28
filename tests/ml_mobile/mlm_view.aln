@@ -26,11 +26,11 @@
                           "uint64_t out, int64_t cap, int64_t family, int64_t ranges, uint64_t address_max);")))
       (if (and (s/contains header piece) (s/contains tok piece)
                (s/contains header tok-args) (s/contains tok tok-args)
-               (s/contains header tail) (s/contains (read-file "ext/ml_mobile/include/ampk_meta_tail.h") tail)
+               (s/contains header tail) (s/contains (read-file "ext/ml_mobile/include/ampk_rt_internal.h") tail)
                (has-all header (public-abi))) obj
         (error (cat "validator ABI drift: " target)))))
 
-  ;; Counterparts of the prototypes in ampk_validate.h and ampk_plan.h.
+  ;; The public validator prototypes as the leaves emit them.
   (def- public-abi () -> (list str)
     (let ((secs "(const uint8_t *plan, uint64_t plan_len, const uint8_t *m, uint64_t m_len, const uint8_t *ts, uint64_t ts_len, "))
       (list (cat "ptrdiff_t ampk_validate_prefix(const uint8_t *p, uint64_t observed, ptrdiff_t wasm32, uint8_t *out, "
@@ -54,7 +54,7 @@
           "ampk_view_plan" "ampk_view_prefix" "ampk_view_scratch" "ampk_view_tail" "ampk_view_tensors"
           "ampk_view_tokenize_args"))
 
-  ;; The seven entry points of ampk_validate.h and ampk_plan.h, sorted. Shared libraries export these and no other leaf.
+  ;; The seven public validator entry points, sorted. Shared libraries export these and no other leaf.
   (def- publics () -> (list str)
     (list "ampk_per_thread_scratch" "ampk_plan_work_bytes" "ampk_validate_plan" "ampk_validate_plan_full"
           "ampk_validate_plan_ops" "ampk_validate_prefix" "ampk_validate_tensors"))

@@ -40,16 +40,13 @@
 
 ;;; ---- Constants, kind sets and hand-computed Appendix A.6 role sizes ----
 
-;; PLAN and MEMPLAN constants shared with ext/ml_mobile/include/ampk_plan.h.
+;; PLAN and MEMPLAN constants shared with ext/ml_mobile/include/ampk_rt_internal.h.
 (def- shared-constants () -> (list (pair str i64))
-  (list (cons "AMPK_OP_MAX" 34) (cons "AMPK_ROLE_MAX" 13) (cons "AMPK_BUF_ALIGN_MIN" 6) (cons "AMPK_BUF_ALIGN_MAX" 14)
-        (cons "AMPK_TOKENIZER_INPUT_CAP" 65536) (cons "AMPK_TOKENIZER_SCRATCH_PER_BYTE" 24)
-        (cons "AMPK_ROLE_TOKENIZER_SCRATCH" 12) (cons "AMPK_PROG_IMAGE_ENCODE" 4)
-        (cons "AMPK_BUF_MAX_OPS_PER_PROG" 256) (cons "AMPK_INIT_RECENT_WRITES" 16)))
+  (list (cons "AMPK_TOKENIZER_INPUT_CAP" 65536) (cons "AMPK_ROLE_TOKENIZER_SCRATCH" 12) (cons "AMPK_PROG_IMAGE_ENCODE" 4)))
 
-;; Every plan constant and rule id must match ext/ml_mobile/include/ampk_plan.h; returns failures.
+;; Every live C plan constant must match ext/ml_mobile/include/ampk_rt_internal.h; returns failures.
 (def- check-constants () -> i64 (!io !fs-ro)
-  (tc/check-header-constants "plan" (read-file "ext/ml_mobile/include/ampk_plan.h") (shared-constants) (fx/plan-rule-ids)))
+  (tc/check-header-constants "plan" (read-file "ext/ml_mobile/include/ampk_rt_internal.h") (shared-constants) nil))
 
 ;; The plan checker's program and role sets must equal Appendix A.6's literal sets; returns failures.
 (def- check-kind-sets () -> i64 !io

@@ -332,14 +332,12 @@
     ((equal (s/trim (car lines)) needle) t)
     (t (has-exact-line-loop (cdr lines) needle))))
 
-;; Verify pinned Metal C-header constants match BOTH ext/ml_mobile headers (exact integer tokens via
-;; tc/check-header-constants) AND tests/ml_mobile/runtime/rt_metal_host_abi.aln definitions.
+;; Check exact tokens in the public and internal C headers and in the Alien host ABI definitions.
 (def- check-metal-header-constants () -> i64 (!io !fs-ro)
   (let* ((h-mtl (read-file "ext/ml_mobile/include/ampk_metal.h"))
-         (h-abi (read-file "ext/ml_mobile/include/ampk_metal_abi.h"))
          (h-pub (read-file "ext/ml_mobile/ampk.h"))
          (aln-abi (read-file (input-of "rt-metal-abi")))
-         (c-hdr (cat h-pub (cat "\n" (cat h-mtl (cat "\n" h-abi)))))
+         (c-hdr (cat h-pub "\n" h-mtl))
          (c-consts
            (list (cons "AMPK_OK" 0) (cons "AMPK_ERR_ARG" 1) (cons "AMPK_ERR_FORMAT" 2)
                  (cons "AMPK_ERR_MEMORY" 3) (cons "AMPK_ERR_UNSUPPORTED" 4) (cons "AMPK_ERR_BACKEND" 8)

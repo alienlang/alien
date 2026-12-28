@@ -5,7 +5,6 @@
 #if !defined(__wasm__)
 enum { RUN_BUDGET, RUN_READER, RUN_FD, RUN_PATH };
 #if AMPK_HAS_HEADER(<pthread.h>) && AMPK_HAS_HEADER(<sys/mman.h>)
-#include "ampk_meta_tail.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -96,9 +95,8 @@ _Static_assert(P(ampk_model, eff_ctx, 8u, 4u) && P(ampk_model, eff_threads, 12u,
     P(ampk_model, metal_obj_created, 3668u, 4u) && P(ampk_model, metal_stats.active, 3672u, 4u) &&
     P(ampk_model, metal_stats.profile, 3676u, 4u) && P(ampk_model, metal_stats.object_created, 3684u, 4u) &&
     P(ampk_model, metal_stats.residual_bytes, 3688u, 8u), "ampk_open_s model fields");
-_Static_assert(AMPK_M_MODEL_KIND == 0u && AMPK_M_STATIC_REGION == 8u && AMPK_M_LAYERS == 36u &&
-    AMPK_M_KV_HEADS == 56u && AMPK_M_HEAD_DIM == 60u && AMPK_M_T_MAX == 68u && AMPK_M_KV_FORMAT == 76u &&
-    AMPK_M_MERGES == 164u && AMPK_M_SPECIAL_BYTES == 168u && offsetof(open_run, prefix) + AMPK_META_OFFSET == 896u,
+_Static_assert(AMPK_M_MODEL_KIND == 0u && AMPK_M_KV_HEADS == 56u && AMPK_M_HEAD_DIM == 60u &&
+    AMPK_M_KV_FORMAT == 76u && AMPK_M_MERGES == 164u && offsetof(open_run, prefix) + AMPK_META_OFFSET == 896u,
     "ampk_open_s and ampk_open_layout_s META fields");
 _Static_assert(sizeof(ampk_sampling) == 48u && P(ampk_sampling, temperature, 0u, 8u) && P(ampk_sampling, top_k, 8u, 4u) &&
     P(ampk_sampling, top_p, 16u, 8u) && P(ampk_sampling, min_p, 24u, 8u) &&

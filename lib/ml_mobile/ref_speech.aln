@@ -1,7 +1,7 @@
 ;;; lib/ml_mobile/ref_speech.aln -- Normative pure-Alien bit-exact reference for AMPK speech and VAD ops
 ;;; (docs/ALIEN-ML-MOBILE-DESIGN.md, Sections 5.2, 5.5, 5.6, 6.1, 7.2, 9.2 and 9.3).
 ;;;
-;;; Pure (--caps none --strict-types). Mirrors ext/ml_mobile/include/ampk_math.h, ext/ml_mobile/include/ampk_speech_abi.h
+;;; Pure (--caps none --strict-types). Mirrors ext/ml_mobile/include/ampk_math.h, ext/ml_mobile/include/ampk_rt_internal.h
 ;;; and ext/ml_mobile/ampk_ops_text.c bit for bit using single-rounded IEEE-754 binary32 operations.
 (module ml_mobile.ref_speech
   (import ml.math_pure :as mp)
@@ -19,11 +19,11 @@
           ref-reflect-pad ref-stft-power ref-mel-log ref-conv1d ref-magnitude
           ref-relu ref-sigmoid ref-concat ref-copy ref-lstm
           ref-full-attn ref-cross-kv ref-cross-attn ref-logit-rules ref-whisper-grammar-check)
-  ;; Parsed Whisper special-token inventory and greedy logit-rule defaults (ampk_speech_abi.h).
+  ;; Parsed Whisper special-token inventory and greedy logit-rule defaults (ampk_rt_internal.h).
   (struct WhisperMeta (vocab i64) (multilingual bool) (eot i64) (sot i64) (prev i64) (nots i64) (blank i64) (first-ts i64) (transcribe i64) (translate i64) (has-solm bool) (solm i64) (suppress-blank bool) (suppress-nst bool) (max-init-ts-ticks i64) (langs (list i64)) (suppress (list i64)))
   ;; Result of Whisper Section 7.2 prompt-grammar automaton over TOKEN_HISTORY.
   (struct GrammarState (ok bool) (state i64) (header-complete bool) (sampled-start i64) (no-timestamps bool))
-  ;; Bit-exact binary32 elementary functions (ampk_math.h & ampk_speech_abi.h).
+  ;; Bit-exact binary32 elementary functions (ampk_math.h & ampk_rt_internal.h).
   (def- finite32-p ((f f64)) -> bool (num/f64-finite-p f))
   (def- qnan32 () -> f64 (rn/f32-from-bits 2143289344))
   (def- pinf32 () -> f64 (rn/f32-from-bits 2139095040))
@@ -471,7 +471,7 @@
                                  (let* (((b2 !f32-vec) (mel-p2-scale b1 0 tot floor-v)) (sb (f32-vec-sum b2)))
                                    (if (not (f64= (f64- sb sb) 0.0)) (cons (rn/err-nonfinite) nil) (mel-p2-f32v b2 (fx- nf 1) nm nil))))))))))))))))
 
-  ;; ---- CONV1D (AMPK_OP_CONV1D, ampk_speech_abi.h) ---- Zero-alloc 4-channel 8-wide AVX2 CONV1D loop reusing 32-slot !f32-vec da (0 ULP).
+  ;; ---- CONV1D (AMPK_OP_CONV1D, ampk_rt_internal.h) ---- Zero-alloc 4-channel 8-wide AVX2 CONV1D loop reusing 32-slot !f32-vec da (0 ULP).
   (def- conv-go ((xv f32-vec) (wv f32-vec) (bv (? f32-vec)) (c-in i64) (c-out i64) (plen i64) (stride i64)
                  (t-i i64) (co i64) (da !f32-vec) (row (list f64)) (acc (list (list f64)))) -> (pair i64 (list (list f64)))
     (cond ((fx< t-i 0) (cons (rn/err-ok) acc)) ((fx< co 0) (conv-go xv wv bv c-in c-out plen stride (fx- t-i 1) (fx- c-out 1) da nil (cons row acc)))
@@ -501,7 +501,7 @@
                 (t (conv-go xv wv (if (null bias) nil (rn/list->f32v-at bias 0 c-out (f32-vec-make c-out 0.0)))
                             c-in c-out plen stride (fx/ (fx- pl k-w) stride) (fx- c-out 1) (f32-vec-make 32 0.0) nil nil)))))))
 
-  ;; ---- LSTM cell step (AMPK_OP_LSTM, ampk_speech_abi.h) ---- L1d 4-row streaming pack + 8-wide AVX2 dot8-4row-into! (0 wv alloc, 0 ULP).
+  ;; ---- LSTM cell step (AMPK_OP_LSTM, ampk_rt_internal.h) ---- L1d 4-row streaming pack + 8-wide AVX2 dot8-4row-into! (0 wv alloc, 0 ULP).
   ;; Cold row-length checker preserving exact err-arg > err-nonfinite precedence on hostile inputs.
   (def- w-lens-ok? ((rows (list (list f64))) (ulen i64)) -> bool
     (or (null rows) (and (fx= (len (car rows)) ulen) (w-lens-ok? (cdr rows) ulen))))

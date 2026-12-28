@@ -381,7 +381,7 @@
 
 ;; The host compiler supplies tokens only; the Alien parser checks every expression.
 (def- instrument-host-shader ((cxx str) (kpath str) (dst str) (canary str)) -> i64 (!io !fs !exec !try)
-  (let* ((pp (sh/exec-cmd (list cxx "-E" "-P" "-x" "c++" "-DAMPK_METAL_ABI_H"
+  (let* ((pp (sh/exec-cmd (list cxx "-E" "-P" "-x" "c++"
                                 "-Ddevice=" "-Dthread=" "-Dconstant=" "-Dkernel=" kpath) "")))
     (cond
       ((not (fx= (at pp 0) 0))

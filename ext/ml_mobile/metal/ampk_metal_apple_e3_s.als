@@ -13,7 +13,7 @@
 (struct-layout M3OpenStats
   (active u32) (profile u32) (reason u32) (obj_c u32) (residual u64) (pad0 u64)
   (g0 u64) (g1 u64) (g2 u64) (g3 u64) (o0 u64) (o1 u64) (o2 u64) (o3 u64) (allowance u64))
-;; ext/ml_mobile/include/ampk_metal_abi.h ampk_mtl_op_args (144 B).
+;; ext/ml_mobile/include/ampk_metal.h ampk_mtl_op_args (144 B).
 (struct-layout M3OpArgs
   (status_off u64) (in0_off u64) (in1_off u64) (out_off u64)
   (wq_off u64) (ws_off u64) (aux_off u64) (kv_base_off u64)

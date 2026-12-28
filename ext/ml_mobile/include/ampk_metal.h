@@ -1,12 +1,42 @@
-/* AMPK Metal backend internal interface: Section 7.4 envelope, Section 8.4 qualification table,
- * Step 4/9/10 eligibility, lifecycle hooks, and host test hooks. */
+/* Internal C ABI of the Metal runtime, including the GPU records mirrored in the shader. */
 #ifndef AMPK_METAL_H
 #define AMPK_METAL_H
 #include <stddef.h>
 #include <stdint.h>
 #include "ampk.h"
-#include "ampk_metal_abi.h"
-#include "ampk_internal.h"
+#include "ampk_math.h"
+#ifdef __cplusplus
+#define AMPK_EXTERN_C extern "C"
+#else
+#define AMPK_EXTERN_C
+#endif
+
+#define AMPK_MTL_F_CHECK_FINITE 0x00010000u
+#define AMPK_MTL_MAX_REDUCTION (1u << 20)
+#define AMPK_MTL_MAX_HEAD_DIM 256u
+#define AMPK_MTL_PIPELINE_COUNT 12u
+enum { AMPK_MTL_BUF_WSPAN = 1, AMPK_MTL_BUF_AUXSPAN = 2, AMPK_MTL_BUF_ARGS = 3 };
+enum {
+    AMPK_MTL_PIPE_EMBED = 0, AMPK_MTL_PIPE_NORM = 1, AMPK_MTL_PIPE_HEAD_RMSNORM = 2, AMPK_MTL_PIPE_QUANT_A8 = 3,
+    AMPK_MTL_PIPE_MATMUL_DECODE = 4, AMPK_MTL_PIPE_MATMUL_PREFILL = 5, AMPK_MTL_PIPE_ELEM = 6, AMPK_MTL_PIPE_ROPE = 7,
+    AMPK_MTL_PIPE_KV_WRITE = 8, AMPK_MTL_PIPE_ATTN = 9, AMPK_MTL_PIPE_ARGMAX = 10
+};
+/* 64-byte control block in Region 0 of slab (buffer 0); status set via atomic CAS from 0. */
+typedef struct { uint32_t status, argmax_idx; float argmax_val; uint32_t reserved[13]; } ampk_mtl_gpu_ctrl;
+/* 144-byte POD op argument block passed at buffer(3) for every STEP kernel and argmax. */
+typedef struct {
+    uint64_t status_off, in0_off, in1_off, out_off, wq_off, ws_off, aux_off, kv_base_off, kv_side_stride, kv_head_stride;
+    uint32_t in0_stride, in1_stride, out_stride, op, flags, n_rows, pos, dim0, dim1, dim2, dt, layout, kv_row_bytes;
+    float f0; uint32_t pad0, pad1;
+} ampk_mtl_op_args;
+/* 32-byte POD probe argument block passed to ampk_k_probe_math at buffer(3). */
+typedef struct { uint32_t mode, count, base, fault_tg, fault_lane, fault_code, pad0, pad1; } ampk_mtl_probe_args;
+#if defined(__cplusplus)
+static_assert(sizeof(ampk_mtl_gpu_ctrl) == 64u && sizeof(ampk_mtl_op_args) == 144u && sizeof(ampk_mtl_probe_args) == 32u, "ampk_mtl POD ABI sizes");
+#else
+_Static_assert(sizeof(ampk_mtl_gpu_ctrl) == 64u && sizeof(ampk_mtl_op_args) == 144u && sizeof(ampk_mtl_probe_args) == 32u, "ampk_mtl POD ABI sizes");
+#endif
+
 /* Runtime shader qualification pins. The emulator checks the actual embedded bytes. */
 #define AMPK_METAL_MSL_XXH64 0xfe531c1c59f8b074ULL
 #define AMPK_METAL_MSL_LEN 19986u
@@ -24,12 +54,8 @@ enum {
 #define AMPK_MTL_COMPILE_TAG "safe-precise-nocontract"
 enum { AMPK_FTZ_TINY_BEFORE_ROUNDING = 0, AMPK_FTZ_TINY_AFTER_ROUNDING_IEEE = 1, AMPK_FTZ_TINY_AFTER_ROUNDING_IN_FORMAT = 2 };
 enum { AMPK_FTZ_SIGN_NA = 0, AMPK_FTZ_SIGN_SIGNED = 1, AMPK_FTZ_SIGN_PLUS_ZERO = 2 };
-enum {
-    AMPK_MTL_FAMILY_NONE = 0, AMPK_MTL_FAMILY_APPLE1 = 1001, AMPK_MTL_FAMILY_APPLE2 = 1002, AMPK_MTL_FAMILY_APPLE3 = 1003,
-    AMPK_MTL_FAMILY_APPLE4 = 1004, AMPK_MTL_FAMILY_APPLE5 = 1005, AMPK_MTL_FAMILY_APPLE6 = 1006, AMPK_MTL_FAMILY_APPLE7 = 1007,
-    AMPK_MTL_FAMILY_APPLE8 = 1008, AMPK_MTL_FAMILY_APPLE9 = 1009, AMPK_MTL_FAMILY_APPLE10 = 1010
-};
-enum { AMPK_MTL_CMD_ERR_NONE = 0, AMPK_MTL_CMD_ERR_STEP = 1, AMPK_MTL_CMD_ERR_SAMPLE = 2, AMPK_MTL_CMD_ERR_BOTH = 3 };
+enum { AMPK_MTL_FAMILY_APPLE1 = 1001, AMPK_MTL_FAMILY_APPLE8 = 1008, AMPK_MTL_FAMILY_APPLE9 = 1009 };
+enum { AMPK_MTL_CMD_ERR_NONE = 0, AMPK_MTL_CMD_ERR_STEP = 1, AMPK_MTL_CMD_ERR_SAMPLE = 2 };
 typedef struct { uint8_t input_daz, tininess_rule, compare_daz, daz_sign, ftz_sign, pad[3]; } ampk_metal_ftz_params;
 typedef struct { uint32_t max_P, max_dispatches, max_bindings_per_cmd, max_grid_x; uint64_t max_scratch_bytes; uint32_t max_spans; uint64_t max_wrapped_bytes; uint32_t max_pipelines, max_vocab; } ampk_metal_envelope;
 typedef struct { uint32_t P, dispatches, bindings_per_cmd, max_grid_x; uint64_t scratch_bytes; uint32_t spans; uint64_t wrapped_bytes; uint32_t pipelines, vocab; } ampk_metal_plan_demand;
@@ -41,7 +67,6 @@ typedef void (*ampk_metal_create_cb_fn)(void *ctx); typedef int (*ampk_metal_foo
 M_I const ampk_metal_qual_entry *ampk_metal_qual_table(size_t *out_count);
 M_I int ampk_metal_qual_entry_valid(const ampk_metal_qual_entry *e);
 M_I int ampk_metal_test_get_live_device_mock(uint32_t *out_fam, const char **out_name);
-M_I int ampk_metal_prefix_eligible(const ampk_prefix_info *pi, uint32_t wmode, int is_ios_on_mac, const ampk_budget_info *cpu_bi, const ampk_open_opts *opts, ampk_metal_qual_entry *out_qe, ampk_budget_info *out_metal_bi, uint32_t *out_reason);
 M_I int ampk_metal_plan_eligible(const ampk_model *m, const ampk_metal_envelope *env, ampk_metal_plan_demand *out_demand, uint32_t *out_reason);
 M_I int ampk_metal_open_stats_get(const ampk_model *m, ampk_metal_open_stats *out);
 M_I void ampk_metal_open_lock(void); M_I void ampk_metal_open_unlock(void); M_I void ampk_metal_test_notify_create(void);

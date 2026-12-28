@@ -1,5 +1,5 @@
 ;;; Hosted AMPK marshaling. The native slot table owns exclusion and generations.
-;;; LP64 offsets below are pinned by ampk_rt_internal.h. No model pointer escapes this module.
+;;; LP64 offsets below are pinned by tests/ml_mobile/mlm_abi_pins.aln. No model pointer escapes this module.
 
 (module ml_mobile.rt_native
   (export open-text close prefill-hex prefill-text append-token sample decode sample-bits decode-bits

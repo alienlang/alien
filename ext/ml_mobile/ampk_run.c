@@ -1,8 +1,5 @@
 /* AMPK callback, FP environment and error bridge for the model state machines in ampk_run_s.als. */
 #include "ampk_rt_internal.h"
-#if defined(AMPK_SPEECH_STRONG)
-#include "ampk_speech_abi.h"
-#endif
 #if defined(__clang__)
 #define RUN_MINSIZE __attribute__((minsize))
 #else

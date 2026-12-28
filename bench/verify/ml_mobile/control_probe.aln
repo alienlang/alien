@@ -76,7 +76,7 @@
       (if (or (!= (call-leaf replay_rules m 2 16 2) 0)
               (!= (at pairing_typed 3) 0) (!= (call-leaf mask16 mask 0) 7)) (return 27))
       (return 0))
-    ;; Bind the LP64 model fields checked by ampk_rt_internal.h.
+    ;; Bind the LP64 model fields checked by mlm_abi_pins.aln.
     (def- bind_logit_roles ((hist (ptr u32)) (mask (ptr u8)) (page i64)) -> i64
       (let-mv ((ptrs (ptr u64 mut)) (z i64)) (call-leaf wh_p64 page)
         (ptr-put-u64! ptrs 84 (+ page 6208))

@@ -90,7 +90,7 @@ All CPU tiers match `lib/ml_mobile/ref_*.aln` bit-for-bit on successful calls.
         and stats. `ampk_run.c` keeps the open and hook mutexes, the test hooks and the host probe.
       - `metal_e3_native.o` from `ampk_metal_e3_s.als` and `host_e3_native.o` from `open/ampk_host_s.als`.
       - `ampk_validate_plan_s.o`, one module joined from three sources. `ext/ml_mobile/ampk_validate_plan_s.als` holds
-        the C entry points of `ampk_validate.h` and `ampk_plan.h` (`ampk_validate_{prefix,tensors,plan,plan_ops,plan_full}`,
+        the C entry points of the validators (`ampk_validate_{prefix,tensors,plan,plan_ops,plan_full}`,
         `ampk_per_thread_scratch`, `ampk_plan_work_bytes`). Its `@fs-public` lines keep those seven visible in shared
         libraries, and the plan suite checks the dynamic symbols. The operation pass checks the PLAN, MEMPLAN and
         workspace extents once, before the first op. `plan_record`, `plan_state` and `plan_tensor` check each ID that they

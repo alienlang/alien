@@ -1,14 +1,14 @@
-;;; Public C ABI of the AMPK validators declared in ampk_validate.h and ampk_plan.h.
+;;; Public C ABI of the AMPK validators. ampk_rt_internal.h declares the ones that C calls.
 ;;; Compiled as one module with ampk_view_s.aln and ampk_plan_s.aln, whose leaves do every check, so that all targets
 ;;; including wasm32-none call them directly. A C `int` is isize here, which --emit-header prints as ptrdiff_t: a full
 ;;; register on LP64, whose low half C reads, and 32 bits on wasm32. `size_t` is usize.
 
-;; The entry points of the two headers stay visible in shared libraries. Every other leaf in the module is hidden.
+;; These seven entry points stay visible in shared libraries. Every other leaf in the module is hidden.
 ;; @fs-public: ampk_validate_prefix ampk_validate_tensors ampk_validate_plan ampk_validate_plan_ops
 ;; @fs-public: ampk_validate_plan_full ampk_per_thread_scratch ampk_plan_work_bytes
 
 ;; Offsets of ampk_prefix_info, equal on LP64 and Wasm32: file_size 0, count 8, sec[16] 16, idx[7] 528,
-;; unknown_optional 560, meta 568, size 576. ampk_internal.h asserts them and the ampk_diag layout. The leaves index the
+;; unknown_optional 560, meta 568, size 576. mlm_abi_pins.aln checks them and the ampk_diag layout. The leaves index the
 ;; struct by word, so idx starts at u32 word 132 and meta is u32 words 142 and 143.
 (def xa-mlm-abi-src ()
   '(
