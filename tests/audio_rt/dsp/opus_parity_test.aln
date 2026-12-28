@@ -6,9 +6,10 @@
 ;;;      and overflow guards) byte-for-byte identical vs `libopus` 1.5.2 `ec_enc`/`ec_dec`.
 ;;;   2. Bidirectional CELT (24/64/128 kbps) + SILK (16/24 kbps) + Hybrid (48 kbps) interop vs `libopus` 1.5.2.
 ;;;   3. Official RFC 6716/8251 conformance vectors (`testvector01..12`) verified with `opus_compare` (`Q >= 0`).
-;;;   4. 20,000-packet Ogg + Opus differential security fuzzer against `libopus` 1.5.2.
-;;;   5. 0-ULP bit-exactness oracle on audited `opus_dsp_kernels` (C11 fused, direct x86-64 AVX2 ELF fused,
-;;;      and Wasm32 SIMD128 unfused via `node`).
+;;;   4. 20,000 mutated Opus packets and Ogg containers through the Alien decoder (no crash, no non-finite output).
+;;;   5. 0-ULP bit-exactness oracle on audited `opus_dsp_kernels` (C11 fused and direct x86-64 AVX2 ELF fused
+;;;      through `opus_kernel_driver.aln`, and Wasm32 SIMD128 unfused through `wasm_oracle_check.aln`).
+;;; Suites 1-3 need the staged libopus and print `[SKIP]` without it. Suites 4 and 5 always run.
 (import result :as res)
 (import sh :as sh)
 (import str :as s)
@@ -24,7 +25,8 @@
 (import audio_rt.opus_dsp_kernels :as dk)
 (import audio_rt.emit_c11 :as ec)
 (import audio_rt.emit_x64 :as ex64)
-(import audio_rt.emit_wasm :as ew)
+(import audio_rt_host_helpers :only (repo-root))
+(import wasm_oracle_check :only (ses-init ses-proc ses-check scenario build-case-json run-cases))
 
 ;; Deterministic xorshift32 PRNG step (unsigned 32-bit).
 (def- prng-next ((x i64)) -> i64
@@ -45,13 +47,6 @@
                   (t (f64* (f64 (fxor m 8388608)) (f64-vec-ref tab (fx+ e 925))))))
            (v (if (fx< u 2147483648) mag (f64- 0.0 mag))))
       (read-f32-vec raw off n tab (fx+ i 1) (f64-vec-set dst i v)))))
-
-;; Compute SNR in dB between `ref[0..n)` and `got[0..n)`.
-(def- snr-db-loop ((a f64-vec) (b f64-vec) (i i64) (n i64) (sp f64) (ep f64)) -> f64
-  (if (fx>= i n)
-    (f64* 10.0 (f64/ (mp/log (f64/ (f64+ sp 1e-18) (f64+ ep 1e-18))) 2.302585092994046))
-    (let* ((av (f64-vec-ref a i)) (bv (f64-vec-ref b i)) (d (f64- av bv)))
-      (snr-db-loop a b (fx+ i 1) n (f64+ sp (f64* av av)) (f64+ ep (f64* d d))))))
 
 ;; ===========================================================================
 ;; Suite 1: 10,000 Randomized Range-Coder Round-Trips Byte-for-Byte vs libopus
@@ -568,91 +563,117 @@
 ;; Suite 5: 0-ULP Bit-Exactness Oracle on Audited `opus_dsp_kernels`
 ;; ===========================================================================
 
-;; Build C11 + direct x64 ELF 0-ULP oracle harness comparing `sched` hex words against compiled native binaries.
-(def- write-u32-list ((xs (list f64)) (sb !strbuf)) -> !strbuf
-  (if (null xs) sb (write-u32-list (cdr xs) (strbuf-push-u32! sb (fe/f32-bits (car xs))))))
+;; Append each f32 in `xs` to `sb` as raw little-endian binary32 bits.
+(def- push-f32s! ((xs (list f64)) (sb !strbuf)) -> !strbuf
+  (if (null xs) sb (push-f32s! (cdr xs) (strbuf-push-u32! sb (fe/f32-bits (car xs))))))
 
-;; Build deterministic input sample list of length `n` for DSP kernel oracle.
-(def- dsp-in-list ((i i64) (n i64) (phase f64) (acc (list f64))) -> (list f64)
-  (if (fx>= i n)
-    (reverse acc)
-    (let ((v (fe/f32-round (f64* 0.5 (mp/sin (f64+ phase (f64* 0.073 (f64 i))))))))
-      (dsp-in-list (fx+ i 1) n phase (cons v acc)))))
+;; Raw planar bytes of two channel lists, `b` following `a`.
+(def- pack2 ((a (list f64)) (b (list f64))) -> str
+  (strbuf-to-str (push-f32s! b (push-f32s! a (strbuf-new 8192)))))
 
-;; Generate hostile special-value input list (`-0.0`, `NaN`, `+Inf`, `-Inf`, subnormal `1e-40`, large values, sinusoid).
-(def- dsp-special-in-list ((i i64) (n i64) (phase f64) (acc (list f64))) -> (list f64)
+;; Build a deterministic `n`-sample sinusoid, or with `special` one laced with hostile values
+;; (`-0.0`, `NaN`, `+Inf`, `-Inf`, subnormal `1e-40`, and a large value).
+(def- dsp-in-list ((special bool) (i i64) (n i64) (phase f64) (acc (list f64))) -> (list f64)
   (if (fx>= i n)
     (reverse acc)
     (let ((v (cond
-               ((fx= i 0) (fe/f32-of-bits 2147483648))
-               ((fx= i 3) (f64/ 0.0 0.0))
-               ((fx= i 7) (f64/ 1.0 0.0))
-               ((fx= i 11) (f64/ -1.0 0.0))
-               ((fx= i 15) (fe/f32-round 1e-40))
-               ((fx= i 19) (fe/f32-round 1e10))
+               ((and special (fx= i 0)) (fe/f32-of-bits 2147483648))
+               ((and special (fx= i 3)) (f64/ 0.0 0.0))
+               ((and special (fx= i 7)) (f64/ 1.0 0.0))
+               ((and special (fx= i 11)) (f64/ -1.0 0.0))
+               ((and special (fx= i 15)) (fe/f32-round 1e-40))
+               ((and special (fx= i 19)) (fe/f32-round 1e10))
                (t (fe/f32-round (f64* 0.5 (mp/sin (f64+ phase (f64* 0.073 (f64 i))))))))))
-      (dsp-special-in-list (fx+ i 1) n phase (cons v acc)))))
+      (dsp-in-list special (fx+ i 1) n phase (cons v acc)))))
 
-;; Run 0-ULP check on one DSP kernel `pf` with explicit inputs `(in0, in1)` across C11, x86-64 AVX2 ELF, and `sched`.
-(def- check-dsp-0ulp-in ((work str) (tag str) (pf sc/Program) (n-in-ch i64) (blk i64)
-                         (in0 (list f64)) (in1 (list f64))) -> i64 (!io !fs !fs-ro !exec)
-  (let* ((nm (ir/kernel-name (sc/program-kernel pf)))
-         (s0 (cdr (sc/sched-init pf (sc/sched-empty pf) 48000)))
-         (ins (if (fx= n-in-ch 2) (list in0 in1) (list in0)))
-         (o1 (sc/sched-process pf s0 ins blk))
-         (o2 (sc/sched-process pf (sc/schedout-state o1) ins blk))
-         (ref-out (car (sc/schedout-outs o2)))
-         (c-src-p (sh/path-join work (cat nm "_" tag ".c")))
-         (elf-p (sh/path-join work (cat nm "_" tag "_x64.o")))
-         (drv-p (sh/path-join work (cat nm "_" tag "_drv.c")))
-         (in-p (sh/path-join work (cat nm "_" tag "_in.bin")))
-         (ref-p (sh/path-join work (cat nm "_" tag "_ref.bin")))
-         (bin-c11 (sh/path-join work (cat nm "_" tag "_c11")))
-         (bin-x64 (sh/path-join work (cat nm "_" tag "_x64"))))
-    (match (ec/emit-c11 pf)
-      ((res/Err e) (progn (print-err e) 1))
-      ((res/Ok c11-src)
-       (match (ex64/emit-x64-elf pf)
-         ((res/Err e) (progn (print-err e) 1))
-         ((res/Ok elf-bs)
-          (let* ((drv (cat
-                        "#include <stdio.h>\n#include <stdint.h>\n#include <stdlib.h>\n#include <string.h>\n"
-                        "uint32_t " nm "_slab_bytes(void); uint32_t " nm "_slab_align(void);\n"
-                        "int32_t " nm "_init(void*,uint32_t);\n"
-                        "int32_t " nm "_process(void*,const float*const*,float*const*,uint32_t);\n"
-                        "int main(int argc,char**argv){\n"
-                        "  void*slab=NULL; size_t sz=" nm "_slab_bytes(), al=" nm "_slab_align(); if(al<64)al=64;\n"
-                        "  size_t r=((sz+al-1)/al)*al; if(posix_memalign(&slab,al,r)) return 2; memset(slab,0,r);\n"
-                        "  if(" nm "_init(slab,48000)!=0) return 3;\n"
-                        "  uint32_t blk=" (str blk) ", ch=" (str n-in-ch) ";\n"
-                        "  float *i0=calloc(blk,4), *i1=calloc(blk,4), *out=calloc(blk,4), *ref=calloc(blk,4);\n"
-                        "  FILE *fi=fopen(argv[1],\"rb\"), *fr=fopen(argv[2],\"rb\");\n"
-                        "  if(fread(i0,4,blk,fi)!=blk) return 4; if(ch==2&&fread(i1,4,blk,fi)!=blk) return 4;\n"
-                        "  if(fread(ref,4,blk,fr)!=blk) return 5; fclose(fi); fclose(fr);\n"
-                        "  const float *ins[2]={i0,i1}; float *outs[1]={out};\n"
-                        "  if(" nm "_process(slab,ins,outs,blk)!=0) return 6;\n"
-                        "  if(" nm "_process(slab,ins,outs,blk)!=0) return 7;\n"
-                        "  int bad=0; for(uint32_t k=0;k<blk;k++){uint32_t a,b; memcpy(&a,&out[k],4); memcpy(&b,&ref[k],4); if(a!=b) bad++;}\n"
-                        "  free(slab); free(i0); free(i1); free(out); free(ref);\n"
-                        "  return bad==0?0:10;\n}\n"))
-                 ((sb-in !strbuf) (write-u32-list in0 (strbuf-new (fx* blk 8))))
-                 ((sb-in2 !strbuf) (if (fx= n-in-ch 2) (write-u32-list in1 sb-in) sb-in)))
-            (write-file c-src-p c11-src)
-            (write-file elf-p elf-bs)
-            (write-file drv-p drv)
-            (write-file in-p (strbuf-to-str sb-in2))
-            (write-file ref-p (strbuf-to-str (write-u32-list ref-out (strbuf-new (fx* blk 4)))))
-            (let* ((c1 (sh/exec-cmd (list "gcc" "-O2" "-mfma" "-mavx2" "-ffp-contract=off" drv-p c-src-p "-lm" "-o" bin-c11) ""))
-                   (c2 (sh/exec-cmd (list "gcc" "-O2" drv-p elf-p "-lm" "-o" bin-x64) ""))
-                   (r1 (if (fx= (at c1 0) 0) (sh/exec-cmd (list bin-c11 in-p ref-p) "") (list 1 "" (at c1 2))))
-                   (r2 (if (fx= (at c2 0) 0) (sh/exec-cmd (list bin-x64 in-p ref-p) "") (list 1 "" (at c2 2)))))
-              (if (and (fx= (at r1 0) 0) (fx= (at r2 0) 0))
-                (progn (print (cat "  [0-ULP PASS] " nm " (" tag ": sched == C11 fused == direct x86-64 AVX2 ELF)")) 0)
-                (progn (print-err (cat "  [0-ULP FAIL] " nm " (" tag ") c11=" (str (at r1 0)) " x64=" (str (at r2 0)) " " (at c1 2) (at c2 2))) 1))))))))))
+;; One table row: a kernel plus the channel count and block length it must accept. Rows spell both out instead of
+;; reading them from the kernel, so a kernel whose limits shrink is rejected rather than tested on shorter blocks.
+(struct DspCase (prog sc/Program) (chans i64) (frames i64))
 
-;; Run 0-ULP check on one DSP kernel `pf` using sinusoidal inputs across C11 (`fused`), direct x86-64 ELF, and `sched`.
-(def- check-dsp-0ulp ((work str) (pf sc/Program) (n-in-ch i64) (blk i64)) -> i64 (!io !fs !fs-ro !exec)
-  (check-dsp-0ulp-in work "sin" pf n-in-ch blk (dsp-in-list 0 blk 0.1 nil) (dsp-in-list 0 blk 0.7 nil)))
+;; The `pitch_xcorr` row for `p`, shared with the planted-fault check.
+(def- xcorr-case ((p sc/Program)) -> DspCase (make-dspcase p 2 256))
+
+;; One full block of input for each channel of `c`.
+(def- case-ins ((c DspCase) (special bool)) -> (list (list f64))
+  (let* ((n (dspcase-frames c)) (c0 (dsp-in-list special 0 n 0.1 nil)))
+    (if (fx= (dspcase-chans c) 2) (list c0 (dsp-in-list special 0 n 0.7 nil)) (list c0))))
+
+;; Both output blocks `audio_rt.sched` produces for `ins` twice in a row, or its first non-zero process status.
+(def- sched-ref ((p sc/Program) (ins (list (list f64))) (blk i64)) -> (res/Result str str)
+  (let* ((s0 (cdr (sc/sched-init p (sc/sched-empty p) 48000)))
+         (o1 (sc/sched-process p s0 ins blk))
+         (o2 (sc/sched-process p (sc/schedout-state o1) ins blk))
+         (rc (if (fx= (sc/schedout-status o1) 0) (sc/schedout-status o2) (sc/schedout-status o1))))
+    (if (fx= rc 0)
+      (res/Ok (pack2 (car (sc/schedout-outs o1)) (car (sc/schedout-outs o2))))
+      (res/Err (cat "rc " (str rc))))))
+
+;; Return an emitter's bytes, or stop with its diagnostic.
+(def- emitted ((r (res/Result str str))) -> str (match r ((res/Ok bs) bs) ((res/Err e) (error e))))
+
+;; Link `opus_kernel_driver.aln` with one emitted kernel, aliasing the driver's fixed `adsp_k_*` names to the
+;; kernel's own symbols, and run it. Returns "" when both output blocks match `ref` bit for bit.
+(def- native-diff ((stem str) (nm str) (blk i64) (ch i64) (ref str) (cc-args (list str))) -> str (!fs !fs-ro !exec)
+  (let* ((bin (cat stem ".elf")) (out (cat stem ".out"))
+         (alias (lambda ((f str)) -> str (cat "-Wl,--defsym=adsp_k_" f "=" nm "_" f)))
+         (_ (write-file out ""))
+         (lr (sh/exec-cmd (append (list "gcc" "-O2") cc-args
+                                  (list (alias "slab_bytes") (alias "slab_align") (alias "init") (alias "process")
+                                        "-lm" "-o" bin)) ""))
+         (rr (if (fx= (at lr 0) 0) (sh/exec-cmd (list bin (str ch) (str blk) (cat stem ".in") out) "") lr)))
+    (cond
+      ((not (fx= (at rr 0) 0)) (cat "exit " (str (at rr 0)) " " (at rr 1) (at rr 2)))
+      ((equal (read-file out) ref) "")
+      (t "output bits differ"))))
+
+;; Compare `sched` with the C11 and direct x86-64 AVX2 ELF builds of one fused case. Returns "" when all three
+;; accept both blocks and agree bit for bit, else what each one reported.
+(def- native-verdict ((work str) (drv str) (c DspCase) (tag str)) -> str (!fs !fs-ro !exec)
+  (let* ((p (dspcase-prog c)) (nm (ir/kernel-name (sc/program-kernel p))) (blk (dspcase-frames c)) (ch (dspcase-chans c))
+         (ins (case-ins c (equal tag "spec")))
+         (r (sched-ref p ins blk))
+         (ref (match r ((res/Ok bs) bs) ((res/Err _) "")))
+         (e0 (match r ((res/Ok _) "") ((res/Err e) e)))
+         (c11 (sh/path-join work (cat nm "_" tag "_c11"))) (x64 (sh/path-join work (cat nm "_" tag "_x64")))
+         (raw (if (fx= ch 2) (pack2 (car ins) (car (cdr ins))) (pack2 (car ins) nil))))
+    (write-file (cat c11 ".c") (emitted (ec/emit-c11 p)))
+    (write-file (cat x64 ".o") (emitted (ex64/emit-x64-elf p)))
+    (write-file (cat c11 ".in") raw)
+    (write-file (cat x64 ".in") raw)
+    (let ((e1 (native-diff c11 nm blk ch ref (list "-mfma" "-mavx2" "-ffp-contract=off" drv (cat c11 ".c"))))
+          (e2 (native-diff x64 nm blk ch ref (list drv (cat x64 ".o")))))
+      (if (and (equal e0 "") (equal e1 "") (equal e2 "")) ""
+        (cat "sched=[" e0 "] c11=[" e1 "] x64=[" e2 "]")))))
+
+;; Total cases of `cs` that fail `native-verdict`, printing one line for each.
+(def- check-natives ((work str) (drv str) (cs (list DspCase)) (tag str) (fails i64)) -> i64 (!io !fs !fs-ro !exec)
+  (if (null cs) fails
+    (let ((nm (ir/kernel-name (sc/program-kernel (dspcase-prog (car cs))))) (v (native-verdict work drv (car cs) tag)))
+      (if (equal v "")
+        (print (cat "  [0-ULP PASS] " nm " (" tag ": sched == C11 fused == direct x86-64 AVX2 ELF)"))
+        (print-err (cat "  [0-ULP FAIL] " nm " (" tag ") " v)))
+      (check-natives work drv (cdr cs) tag (if (equal v "") fails (fx+ fails 1))))))
+
+;; The regions a kernel declares itself, without the `_adsp_*` ones `program-build` adds.
+(def- own-regions ((rs (list ir/Region)) (acc (list ir/Region))) -> (list ir/Region)
+  (cond ((null rs) (reverse acc))
+        ((s/starts-with (ir/region-name (car rs)) "_adsp_") (own-regions (cdr rs) acc))
+        (t (own-regions (cdr rs) (cons (car rs) acc)))))
+
+;; Planted fault: `pitch_xcorr` with its block limit cut from 256 to 64 frames and its `SKBlock 256` step unchanged.
+(def- shrunk-xcorr ((fused bool)) -> sc/Program
+  (let* ((p (dk/adsp-opus-pitch-xcorr fused)) (k (sc/program-kernel p)))
+    (sc/program-build
+      (ir/make-kernel (ir/kernel-name k) 64 (ir/kernel-chans-in k) (ir/kernel-chans-out k) (ir/kernel-rates k)
+                      (ir/kernel-ring-log2 k) (ir/kernel-budget-e k) (ir/kernel-group-g k) fused (ir/kernel-ceiling k)
+                      (own-regions (ir/kernel-regions k) nil) (ir/kernel-steps k))
+      (sc/program-latency p) nil nil nil nil (sc/program-step-wires p) (sc/program-out-wires p) nil nil nil)))
+
+;; Report one planted-fault check: `got` must contain the rejection `want`.
+(def- check-planted ((path str) (got str) (want str)) -> i64 !io
+  (if (s/contains got want)
+    (progn (print (cat "  [PLANTED FAULT CAUGHT] pitch_xcorr limit 256 -> 64, " path ": " want)) 0)
+    (progn (print-err (cat "  [PLANTED FAULT MISSED] pitch_xcorr limit 256 -> 64, " path ": got [" got "] want [" want "]")) 1)))
 
 ;; Build two-`SKFrame`-step kernel testing that a phase-outer xcorr `SFor` in step 0 preserves sibling step 1's promoted `KState` reg.
 (def- build-sibling-locpool-prog () -> sc/Program
@@ -693,103 +714,101 @@
     (sc/program-build kern 64 nil nil nil nil (list (list (sc/WireIn 0)) (list (sc/WireOut 0 0)))
                       (list (sc/WireOut 1 0)) nil nil nil)))
 
-;; Run Wasm32 SIMD128 (`unfused`) 0-ULP check under `node` (`[SKIP]` if `node` not found).
-(def- check-wasm-0ulp ((work str) (pu sc/Program) (n-in-ch i64) (blk i64)) -> i64 (!io !fs !fs-ro !exec)
-  (let ((node (or (sh/which "node") "")))
-    (if (equal node "")
-      (progn (print "[SKIP] Wasm32 0-ULP check: node not found") 0)
-      (let* ((nm (ir/kernel-name (sc/program-kernel pu)))
-             (s0 (cdr (sc/sched-init pu (sc/sched-empty pu) 48000)))
-             (in0 (dsp-in-list 0 blk 0.1 nil))
-             (in1 (dsp-in-list 0 blk 0.7 nil))
-             (ins (if (fx= n-in-ch 2) (list in0 in1) (list in0)))
-             (o1 (sc/sched-process pu s0 ins blk))
-             (o2 (sc/sched-process pu (sc/schedout-state o1) ins blk))
-             (ref-out (car (sc/schedout-outs o2)))
-             (wp (sh/path-join work (cat nm ".wasm")))
-             (ip (sh/path-join work (cat nm "_win.bin")))
-             (rp (sh/path-join work (cat nm "_wref.bin")))
-             (js (sh/path-join work (cat nm "_wdrv.mjs"))))
-        (match (ew/emit-wasm pu nil)
-          ((res/Err e) (progn (print-err e) 1))
-          ((res/Ok wbs)
-           (let* (((sb-in !strbuf) (write-u32-list in0 (strbuf-new (fx* blk 8))))
-                  ((sb-in2 !strbuf) (if (fx= n-in-ch 2) (write-u32-list in1 sb-in) sb-in))
-                  (js-src (cat
-                            "import fs from 'fs';\n"
-                            "const wb=fs.readFileSync(process.argv[2]);\n"
-                            "const inb=fs.readFileSync(process.argv[3]);\n"
-                            "const refb=fs.readFileSync(process.argv[4]);\n"
-                            "const {instance}=await WebAssembly.instantiate(wb,{});\n"
-                            "const ex=instance.exports; const mem=ex.memory;\n"
-                            "const blk=" (str blk) ", ch=" (str n-in-ch) ";\n"
-                            "const u32=new Uint32Array(mem.buffer);\n"
-                            "const inU32=new Uint32Array(inb.buffer,inb.byteOffset,inb.byteLength/4);\n"
-                            "const refU32=new Uint32Array(refb.buffer,refb.byteOffset,refb.byteLength/4);\n"
-                            "if(ex.init(48000)!==0) process.exit(3);\n"
-                            "const i0=ex.io_in_offset(0)>>2; const i1=ch===2?(ex.io_in_offset(1)>>2):0; const out=ex.io_out_offset(0)>>2;\n"
-                            "for(let k=0;k<blk;k++){u32[i0+k]=inU32[k]; if(ch===2) u32[i1+k]=inU32[blk+k];}\n"
-                            "if(ex.process(blk)!==0) process.exit(4);\n"
-                            "for(let k=0;k<blk;k++){u32[i0+k]=inU32[k]; if(ch===2) u32[i1+k]=inU32[blk+k];}\n"
-                            "if(ex.process(blk)!==0) process.exit(5);\n"
-                            "let bad=0; for(let k=0;k<blk;k++) if(u32[out+k]!==refU32[k]) bad++;\n"
-                            "process.exit(bad===0?0:10);\n")))
-             (write-file wp wbs)
-             (write-file ip (strbuf-to-str sb-in2))
-             (write-file rp (strbuf-to-str (write-u32-list ref-out (strbuf-new (fx* blk 4)))))
-             (write-file js js-src)
-             (let ((r (sh/exec-cmd (list node js wp ip rp) "")))
-               (if (fx= (at r 0) 0)
-                 (progn (print (cat "  [0-ULP PASS] " nm " (sched unfused == direct Wasm32 SIMD128)")) 0)
-                 (progn (print-err (cat "  [0-ULP FAIL] " nm " wasm rc=" (str (at r 0)) " " (at r 2))) 1))))))))))
+;; True on a Linux x86-64 host that can link and run AVX2/FMA code.
+(def- native-host-p () -> bool (!fs-ro !exec)
+  (and (equal (s/trim (at (sh/exec-cmd (list "uname" "-sm") "") 1)) "Linux x86_64")
+       (not (null (sh/which "gcc")))
+       (let ((cpu (read-file "/proc/cpuinfo"))) (and (s/contains cpu " avx2 ") (s/contains cpu " fma ")))))
 
-;; Execute Suite 5 across all 8 CELT MDCT/IMDCT sizes, `pitch_xcorr`, `silk_resamp`, special-value inputs,
-;; Wasm32 unfused parity, and the sibling-`SKFrame` `LocPool` preservation regression.
-(def- run-suite-5-dsp-0ulp ((work str)) -> i64 (!io !fs !fs-ro !exec)
-  (let* ((f-nat
-           (fx+ (fx+ (fx+ (check-dsp-0ulp work (dk/adsp-opus-celt-imdct-120 t) 1 120)
-                          (check-dsp-0ulp work (dk/adsp-opus-celt-mdct-120 t) 1 120))
-                     (fx+ (check-dsp-0ulp work (dk/adsp-opus-celt-imdct-240 t) 1 240)
-                          (check-dsp-0ulp work (dk/adsp-opus-celt-mdct-240 t) 1 240)))
-                (fx+ (fx+ (check-dsp-0ulp work (dk/adsp-opus-celt-imdct-480 t) 1 480)
-                          (check-dsp-0ulp work (dk/adsp-opus-celt-mdct-480 t) 1 480))
-                     (fx+ (check-dsp-0ulp work (dk/adsp-opus-celt-imdct-960 t) 1 960)
-                          (check-dsp-0ulp work (dk/adsp-opus-celt-mdct-960 t) 1 960)))))
-         (f-sp
-           (fx+ (fx+ (check-dsp-0ulp work (dk/adsp-opus-pitch-xcorr t) 2 256)
-                     (check-dsp-0ulp work (dk/adsp-opus-silk-resamp-16-to-48k t) 1 480))
-                (fx+ (check-dsp-0ulp-in work "spec" (dk/adsp-opus-celt-imdct-960 t) 1 960
-                                        (dsp-special-in-list 0 960 0.1 nil) nil)
-                     (fx+ (check-dsp-0ulp-in work "spec" (dk/adsp-opus-celt-mdct-960 t) 1 960
-                                             (dsp-special-in-list 0 960 0.1 nil) nil)
-                          (fx+ (check-dsp-0ulp-in work "spec" (dk/adsp-opus-pitch-xcorr t) 2 256
-                                                  (dsp-special-in-list 0 256 0.1 nil)
-                                                  (dsp-special-in-list 0 256 0.7 nil))
-                               (check-dsp-0ulp work (build-sibling-locpool-prog) 1 64))))))
-         (f-wasm
-           (fx+ (fx+ (check-wasm-0ulp work (dk/adsp-opus-celt-imdct-120 nil) 1 120)
-                     (check-wasm-0ulp work (dk/adsp-opus-celt-imdct-480 nil) 1 480))
-                (fx+ (fx+ (check-wasm-0ulp work (dk/adsp-opus-celt-mdct-240 nil) 1 240)
-                          (check-wasm-0ulp work (dk/adsp-opus-celt-mdct-960 nil) 1 960))
-                     (fx+ (check-wasm-0ulp work (dk/adsp-opus-pitch-xcorr nil) 2 256)
-                          (check-wasm-0ulp work (dk/adsp-opus-silk-resamp-16-to-48k nil) 1 480))))))
-    (fx+ f-nat (fx+ f-sp f-wasm))))
+;; Compile the host driver once, then check all 8 CELT MDCT/IMDCT sizes, `pitch_xcorr`, `silk_resamp`,
+;; the sibling-`SKFrame` `LocPool` preservation regression, and special-value inputs on both native backends.
+(def- run-native-0ulp ((root str) (work str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((drv (sh/path-join work "opus_kernel_driver.o"))
+         (r (sh/exec-cmd (list (sh/path-join root "build/alien") "-O2" "--strict-types" "--verify-ir"
+                               "--caps" "ffi,io,fs,fs-ro" "--lib-dir" (sh/path-join root "lib")
+                               "--file" (sh/path-join root "tests/audio_rt/dsp/opus_kernel_driver.aln")
+                               "--out-obj" drv) ""))
+         (i960 (make-dspcase (dk/adsp-opus-celt-imdct-960 t) 1 960))
+         (m960 (make-dspcase (dk/adsp-opus-celt-mdct-960 t) 1 960))
+         (xc (xcorr-case (dk/adsp-opus-pitch-xcorr t))))
+    (if (not (fx= (at r 0) 0))
+      (progn (print-err (cat "[FAIL] Suite 5 driver: " (at r 1) (at r 2))) 1)
+      (->> (check-natives work drv
+             (list (make-dspcase (dk/adsp-opus-celt-imdct-120 t) 1 120) (make-dspcase (dk/adsp-opus-celt-mdct-120 t) 1 120)
+                   (make-dspcase (dk/adsp-opus-celt-imdct-240 t) 1 240) (make-dspcase (dk/adsp-opus-celt-mdct-240 t) 1 240)
+                   (make-dspcase (dk/adsp-opus-celt-imdct-480 t) 1 480) (make-dspcase (dk/adsp-opus-celt-mdct-480 t) 1 480)
+                   i960 m960 xc (make-dspcase (dk/adsp-opus-silk-resamp-16-to-48k t) 1 480)
+                   (make-dspcase (build-sibling-locpool-prog) 1 64))
+             "sin" 0)
+           (check-natives work drv (list i960 m960 xc) "spec")
+           (fx+ (check-planted "native" (native-verdict work drv (xcorr-case (shrunk-xcorr t)) "planted")
+                               "sched=[rc -2] c11=[exit 6 ] x64=[exit 6 ]"))))))
+
+;; Two accepted sinusoid blocks of `c`, then the header and every persistent region.
+(def- two-blocks ((c DspCase)) -> str
+  (let ((p (dspcase-prog c)) (n (dspcase-frames c)) (ins (case-ins c nil)))
+    (scenario "two_blocks" (->> (ses-init p) (ses-proc p ins n) (ses-proc p ins n) (ses-check p)))))
+
+;; One Wasm oracle case per kernel.
+(def- wasm-cases ((work str) (cs (list DspCase)) (acc (list str))) -> (list str) !fs
+  (if (null cs) (reverse acc)
+    (let ((p (dspcase-prog (car cs))))
+      (wasm-cases work (cdr cs)
+        (cons (build-case-json work (ir/kernel-name (sc/program-kernel p)) p (list (two-blocks (car cs)))) acc)))))
+
+;; The error `f` stops with, or "" when it returns.
+(def- error-of ((f (fn () i64 (!io !fs !fs-ro !exec)))) -> str (!io !fs !fs-ro !exec !try)
+  (let ((r (xa-try f))) (if (eq (at r 0) 'ok) "" (str (at r 1)))))
+
+;; The planted fault must fail while recording the Wasm reference, and again when the shrunk module itself is run
+;; against the steps recorded from the real kernel. The second half needs `node` or `bun`.
+(def- check-planted-wasm ((root str) (work str)) -> i64 (!io !fs !fs-ro !exec !try)
+  (let ((bad (shrunk-xcorr nil)))
+    (fx+ (check-planted "wasm reference" (error-of (lambda () -> i64 (len (two-blocks (xcorr-case bad)))))
+                        "oracle ref returned rc=-2")
+         (if (and (null (sh/which "node")) (null (sh/which "bun"))) 0
+           (check-planted "wasm module"
+             (error-of (lambda () -> i64
+                         (run-cases "opus_parity_test" root work 2
+                           (list (build-case-json work "planted" bad
+                                   (list (two-blocks (xcorr-case (dk/adsp-opus-pitch-xcorr nil)))))))))
+             "two_blocks#1(process): rc: got=-2 want=0")))))
+
+;; Execute Suite 5: fused kernels on both native backends, and unfused shared + unshared Wasm32 SIMD128 modules
+;; through the same host shim and verifier as `wasm_oracle_test.aln`. The Wasm files live under a directory whose
+;; name needs JSON escaping, so the spec must encode their paths.
+(def- run-suite-5-dsp-0ulp ((work str)) -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((root (repo-root))
+         (wdir (sh/path-join work "wasm\"quoted\\dir"))
+         (native (if (native-host-p)
+                   (run-native-0ulp root work)
+                   (progn (print "[SKIP] opus_parity_test: native 0-ULP checks need Linux x86-64 with AVX2/FMA and gcc") 0))))
+    (if (sh/mkdir-p wdir) nil (error (cat "cannot create " wdir)))
+    (->> (run-cases "opus_parity_test" root wdir 12
+           (wasm-cases wdir
+             (list (make-dspcase (dk/adsp-opus-celt-imdct-120 nil) 1 120) (make-dspcase (dk/adsp-opus-celt-imdct-480 nil) 1 480)
+                   (make-dspcase (dk/adsp-opus-celt-mdct-240 nil) 1 240) (make-dspcase (dk/adsp-opus-celt-mdct-960 nil) 1 960)
+                   (xcorr-case (dk/adsp-opus-pitch-xcorr nil)) (make-dspcase (dk/adsp-opus-silk-resamp-16-to-48k nil) 1 480))
+             nil))
+         (fx+ (check-planted-wasm root wdir))
+         (fx+ native))))
 
 ;; Resolve non-empty environment variable or return `fallback`.
 (def- env-or ((name str) (fallback str)) -> str !exec
   (let ((v (sh/getenv-or name "")))
     (if (equal v "") fallback v)))
 
-;; Run all 5 Opus parity suites using isolated temporary workspace `work`.
-(def- run-opus-parity ((opus-src str) (opus-build str) (vec-dir str) (work str)) -> i64 (!io !fs !fs-ro !exec)
-  (let* ((f1 (run-suite-1-rc opus-src opus-build work))
-         (f2 (run-suite-2-interop opus-src opus-build work))
-         (f3 (run-suite-3-vectors opus-build vec-dir work))
+;; Run suites 4 and 5, plus the three comparator suites when a libopus build is staged (`have-ref`).
+(def- run-opus-parity ((have-ref bool) (opus-src str) (opus-build str) (vec-dir str) (work str))
+    -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((f1 (if have-ref (run-suite-1-rc opus-src opus-build work) 0))
+         (f2 (if have-ref (run-suite-2-interop opus-src opus-build work) 0))
+         (f3 (if have-ref (run-suite-3-vectors opus-build vec-dir work) 0))
          (f4 (run-suite-4-fuzz))
          (f5 (run-suite-5-dsp-0ulp work))
          (tot (fx+ (fx+ f1 f2) (fx+ (fx+ f3 f4) f5))))
     (print (cat "=== opus_parity_test summary: fails=" (str tot)
-                " (s1_rc=" (str f1) " s2_interop=" (str f2) " s3_rfc8251=" (str f3)
+                (if have-ref (cat " (s1_rc=" (str f1) " s2_interop=" (str f2) " s3_rfc8251=" (str f3)) " (s1..s3=skipped")
                 " s4_fuzz20k=" (str f4) " s5_0ulp=" (str f5) ") ==="))
     (if (fx= tot 0) 0 1)))
 
@@ -803,10 +822,8 @@
          (opus-src (env-or "ALIEN_OPUS_SRC" (sh/path-join stage "opus-1.5.2")))
          (opus-build (env-or "ALIEN_OPUS_BUILD" (sh/path-join opus-src "build")))
          (vec-dir (env-or "ALIEN_OPUS_VECTORS" (sh/path-join stage "opus_newvectors")))
-         (liba (sh/path-join opus-build "libopus.a")))
-    (if (not (sh/file-p liba))
-      (progn
-        (print "[SKIP] opus_parity_test: staged libopus 1.5.2 not found (set ALIEN_OPUS_STAGE_DIR or ALIEN_OPUS_SRC/BUILD/VECTORS, or run bench/audio_rt/fetch_opus.aln)")
-        0)
-      (sh/with-temp-dir "adsp_opus_parity"
-        (lambda ((work str)) -> i64 (run-opus-parity opus-src opus-build vec-dir work))))))
+         (have-ref (sh/file-p (sh/path-join opus-build "libopus.a"))))
+    (if have-ref nil
+      (print "[SKIP] opus_parity_test suites 1-3: staged libopus 1.5.2 not found (set ALIEN_OPUS_STAGE_DIR or ALIEN_OPUS_SRC/BUILD/VECTORS, or run bench/audio_rt/fetch_opus.aln)"))
+    (sh/with-temp-dir "adsp_opus_parity"
+      (lambda ((work str)) -> i64 (run-opus-parity have-ref opus-src opus-build vec-dir work)))))

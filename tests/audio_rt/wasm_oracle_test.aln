@@ -4,185 +4,48 @@
 ;;; Prints 0 on pass and preserves [SKIP] lines if node or bun is absent on the host.
 ;;; Compares bit-for-bit every output sample and every persistent slab region word (including `_adsp_sched`,
 ;;; `_adsp_stats`, header words, and `position()`) between `audio_rt.sched` and direct-emitted wasm32 binaries
-;;; (both unshared and shared variants) under V8 (Node) and JavaScriptCore (Bun) across 28 audited modules:
+;;; (both unshared and shared variants) under V8 (Node) and JavaScriptCore (Bun) across 36 audited modules:
 ;;; all four Wave 1 kernels (including W1 dual-instance crossfade retirement & pending coalescing), multi-node
 ;;; core chain, whole/partial banks, ops torture, W3 64-voice synth, W6 lookahead comp+lim, crossfaded biquad
 ;;; inside a feedback delay loop, cross-coupled stereo fractional ping-pong delay, LICM hygiene (`licm_hyg`),
 ;;; and the 2-step differential soundness torture kernel (`r1_sound`).
 
-(import result :as res)
 (import sh :as sh)
-(import str :as s)
 (import audio_rt.ir :as ir)
-(import audio_rt.layout :as lay)
 (import audio_rt.f32_exact :as fe)
 (import audio_rt.eval :as ev)
 (import audio_rt.sched :as sc)
 (import audio_rt.graph :as gr)
-(import audio_rt.lower :as lw)
 (import audio_rt.kernels_w1 :as kw1)
 (import audio_rt.kernels_w2 :as kw2)
-(import audio_rt.wasm_layout :as wl)
-(import audio_rt.emit_wasm :as ew)
-(import wasm_oracle_check :as woc)
+(import wasm_oracle_check :only
+  (Ses ses-raw ses-with-state ses-reinit ses-init ses-param ses-table ses-bank ses-push ses-proc ses-check
+   ses-split step-param step-table step-bank step-push step-inject scenario whole-and-split build-case-json run-cases))
 (import audio_rt_lower_helpers :only (must-lower))
 (import audio_rt_host_helpers :only (repo-root))
 (import audio_rt_oracle_programs :only (r1-sound-program xf-safe-program))
 
-;; Format an exact unsigned integer in lowercase hex of width `digits`.
-(def- hex-n ((v int) (digits i64) (acc str)) -> str
-  (if (fx<= digits 0) acc
-    (let* ((d (mod v 16))
-           (di (if (fixnump d) d 0))
-           (ch (sub "0123456789abcdef" di (fx+ di 1))))
-      (hex-n (/ v 16) (fx- digits 1) (cat ch acc)))))
+;; One single parameter event: set parameter `id` to `v` at frame `when`.
+(def- ev-param ((id i64) (when i64) (v f64)) -> sc/Event
+  (sc/make-event (sc/EV-PARAM) (sc/EV-FLAG-SINGLE) id when 0 v))
 
-;; Format an f32 (as f64) as 8 lowercase hex digits.
-(def- hex-f32-val ((x f64)) -> str (hex-n (fe/f32-bits x) 8 ""))
+;; A bank group at frame `when`: a head counting the whole group, then each section's `(first-index . coeffs)` in order.
+(def- bank-group ((when i64) (secs (list (pair i64 (list f64))))) -> (list sc/Event)
+  (let ((ms (bank-members when secs nil)))
+    (cons (sc/make-event (sc/EV-BANK) (sc/EV-FLAG-HEAD) 0 when (fx+ 1 (len ms)) 0.0) ms)))
 
-;; Format an f64 as 16 lowercase hex digits.
-(def- hex-f64-val ((x f64)) -> str (hex-n (fe/f64-bits-u x) 16 ""))
-
-;; Format a slab element value `v` according to `el`, canonicalizing floats per section 5.7.
-(def- hex-elem ((el ir/Elem) (v ev/Val)) -> str
-  (match el
-    ((ir/EF32) (hex-n (fe/f32-bits (fe/canon32 (match v ((ev/VF x) x) (_ 0.0)))) 8 ""))
-    ((ir/EF64) (hex-n (fe/f64-bits-u (fe/canon64 (match v ((ev/VF x) x) (_ 0.0)))) 16 ""))
-    ((ir/EI32) (hex-n (mod (match v ((ev/VI i) i) (_ 0)) 4294967296) 8 ""))
-    ((ir/EI64) (hex-n (mod (match v ((ev/VI i) i) (_ 0)) 18446744073709551616) 16 ""))
-    ((ir/EI16) (hex-n (mod (match v ((ev/VI i) i) (_ 0)) 65536) 4 ""))))
-
-;; JSON element-type tag for `el`.
-(def- elem-tag ((el ir/Elem)) -> str
-  (match el ((ir/EF32) "f32") ((ir/EF64) "f64") ((ir/EI32) "i32") ((ir/EI64) "i64") ((ir/EI16) "i16")))
-
-;; Join string list `xs` with separator `sep`.
-(def- join-sep ((xs (list str)) (sep str) (first bool) (acc str)) -> str
-  (if (null xs) acc (join-sep (cdr xs) sep nil (cat acc (if first "" sep) (car xs)))))
-
-;; Format list of strings as a JSON string array `["a","b",...]`.
-(def- json-str-arr ((xs (list str))) -> str
-  (cat "[" (join-sep (map-quote xs nil) "," t "") "]"))
-
-;; Quote each string in `xs` for JSON (inputs are safe ASCII/hex).
-(def- map-quote ((xs (list str)) (acc (list str))) -> (list str)
-  (if (null xs) (reverse acc) (map-quote (cdr xs) (cons (cat "\"" (car xs) "\"") acc))))
-
-;; Format list of i64 as a JSON integer array `[1,2,...]`.
-(def- json-int-arr ((xs (list i64))) -> str
-  (cat "[" (join-sep (map-str xs nil) "," t "") "]"))
-
-;; Convert list of i64 to strings.
-(def- map-str ((xs (list i64)) (acc (list str))) -> (list str)
-  (if (null xs) (reverse acc) (map-str (cdr xs) (cons (str (car xs)) acc))))
-
-;; Format a list of f64 as a JSON array of 8-char f32 hex strings.
-(def- json-f32-arr ((xs (list f64))) -> str (json-str-arr (map-f32-hex xs nil)))
-
-;; Map f64 list to 8-char f32 hex strings.
-(def- map-f32-hex ((xs (list f64)) (acc (list str))) -> (list str)
-  (if (null xs) (reverse acc) (map-f32-hex (cdr xs) (cons (hex-f32-val (car xs)) acc))))
-
-;; Format a list of f64 as a JSON array of 16-char f64 hex strings.
-(def- json-f64-arr ((xs (list f64))) -> str (json-str-arr (map-f64-hex xs nil)))
-
-;; Map f64 list to 16-char f64 hex strings.
-(def- map-f64-hex ((xs (list f64)) (acc (list str))) -> (list str)
-  (if (null xs) (reverse acc) (map-f64-hex (cdr xs) (cons (hex-f64-val (car xs)) acc))))
-
-;; Format planar channel arrays `(list (list f64))` as JSON array of hex-f32 arrays.
-(def- json-planar ((chs (list (list f64)))) -> str
-  (cat "[" (join-sep (map-planar chs nil) "," t "") "]"))
-
-;; Map channel lists to JSON arrays.
-(def- map-planar ((chs (list (list f64))) (acc (list str))) -> (list str)
-  (if (null chs) (reverse acc) (map-planar (cdr chs) (cons (json-f32-arr (car chs)) acc))))
-
-;; Encode `v` (already reduced to the field width) as `bytes` little-endian bytes in hex.
-(def- le-hex ((v int) (bytes i64) (acc str)) -> str
-  (if (fx<= bytes 0) acc (le-hex (/ v 256) (fx- bytes 1) (cat acc (hex-n (mod v 256) 2 "")))))
-
-;; Encode one `sc/Event` as its exact 24-byte little-endian ring record, in hex.
-;; The host shim only copies these bytes into Wasm memory, so the record layout lives here.
-(def- json-event ((e sc/Event)) -> str
-  (cat "\"" (le-hex (mod (sc/event-kind e) 65536) 2 "")
-       (le-hex (mod (sc/event-flags e) 65536) 2 "")
-       (le-hex (mod (sc/event-target e) 4294967296) 4 "")
-       (le-hex (mod (sc/event-when e) 4294967296) 4 "")
-       (le-hex (mod (sc/event-group e) 4294967296) 4 "")
-       (le-hex (fe/f64-bits-u (sc/event-value e)) 8 "") "\""))
-
-;; Byte width of one slab element `el`.
-(def- elem-size ((el ir/Elem)) -> i64
-  (match el ((ir/EF32) 4) ((ir/EF64) 8) ((ir/EI32) 4) ((ir/EI64) 8) ((ir/EI16) 2)))
-
-;; Format list of `sc/Event` as JSON array.
-(def- json-events ((es (list sc/Event)) (acc (list str))) -> str
-  (if (null es) (cat "[" (join-sep (reverse acc) "," t "") "]")
-    (json-events (cdr es) (cons (json-event (car es)) acc))))
-
-;; Extract hex strings for elements `i .. n - 1` of slab region `rn`.
-(def- slab-region-hex ((sl ev/Slab) (rn str) (el ir/Elem) (n i64) (i i64) (acc (list str))) -> (list str)
-  (if (fx>= i n) (reverse acc)
-    (let ((v (ev/slab-get sl rn)))
-      (slab-region-hex sl rn el n (fx+ i 1)
-                       (cons (if (null v) "00000000" (hex-elem el (vec-ref v i))) acc)))))
-
-;; Extract hex strings for the 5 i64 `_adsp_stats` counters from `sc/SchedState`.
-(def- stats-hex ((st sc/SchedState) (i i64) (acc (list str))) -> (list str)
-  (if (fx>= i (sc/STAT-COUNT)) (reverse acc)
-    (let ((v (at (sc/schedstate-stats st) i)))
-      (stats-hex st (fx+ i 1) (cons (hex-n (mod v 18446744073709551616) 16 "") acc)))))
-
-;; True when region kind `rk` is a persistent region compared per section 5.7 (including `_adsp_sched`).
-(def- persistent-kind-p ((rk ir/RKind)) -> bool
-  (match rk
-    ((ir/KState) t) ((ir/KParam) t) ((ir/KTable) t) ((ir/KBank) t) ((ir/KStage) t)
-    (_ nil)))
-
-;; Build JSON `check_regions` step verifying EVERY persistent region (including `_adsp_sched`) plus `_adsp_stats`.
-(def- step-check-regions ((p sc/Program) (wml wl/WasmMemLayout) (st sc/SchedState)) -> str
-  (let* ((regs (collect-persistent-json p wml (sc/schedstate-slab st) (ir/kernel-regions (sc/program-kernel p)) nil))
-         (st-reg (cat "{\"name\":\"_adsp_stats\",\"addr\":" (str (wl/wasm-region-addr p wml (sc/program-stats p)))
-                      ",\"elem\":\"i64\",\"bytes\":" (str (fx* (sc/STAT-COUNT) 8))
-                      ",\"want_hex\":" (json-str-arr (stats-hex st 0 nil)) "}"))
-         (all (append regs (list st-reg))))
-    (cat "{\"op\":\"check_regions\",\"regions\":[" (join-sep all "," t "") "]}")))
-
-;; Walk kernel regions collecting all persistent slab regions (including `_adsp_sched` cursors/counters/bank roles).
-(def- collect-persistent-json ((p sc/Program) (wml wl/WasmMemLayout) (sl ev/Slab) (rs (list ir/Region))
-                               (acc (list str))) -> (list str)
-  (if (null rs) (reverse acc)
-    (let* ((r (car rs))
-           (rn (ir/region-name r))
-           (rk (ir/region-kind r)))
-      (if (persistent-kind-p rk)
-        (let* ((el (ir/region-elem r))
-               (hs (slab-region-hex sl rn el (ir/region-count r) 0 nil))
-               (obj (cat "{\"name\":\"" rn "\",\"addr\":" (str (wl/wasm-region-addr p wml rn))
-                         ",\"elem\":\"" (elem-tag el) "\",\"bytes\":"
-                         (str (fx* (ir/region-count r) (elem-size el)))
-                         ",\"want_hex\":" (json-str-arr hs) "}")))
-          (collect-persistent-json p wml sl (cdr rs) (cons obj acc)))
-        (collect-persistent-json p wml sl (cdr rs) acc)))))
-
-;; Build JSON `check_hdr` step verifying header words AND `position()` export match `st`.
-(def- step-check-hdr ((st sc/SchedState)) -> str
-  (cat "{\"op\":\"check_hdr\",\"prod\":" (str (sc/schedstate-prod st))
-       ",\"cons\":" (str (sc/schedstate-cons st))
-       ",\"pos\":" (str (sc/schedstate-pos st)) "}"))
-
-;; Slice elements `[start, start + count)` from list `xs`.
-(def- slice-list ((xs (list f64)) (start i64) (count i64) (i i64) (acc (list f64))) -> (list f64)
+;; The coefficient member events of `secs`.
+(def- bank-members ((when i64) (secs (list (pair i64 (list f64)))) (acc (list sc/Event))) -> (list sc/Event)
   (cond
-    ((or (null xs) (fx>= i (fx+ start count))) (reverse acc))
-    ((fx< i start) (slice-list (cdr xs) start count (fx+ i 1) acc))
-    (t (slice-list (cdr xs) start count (fx+ i 1) (cons (car xs) acc)))))
+    ((null secs) (reverse acc))
+    ((null (cdr (car secs))) (bank-members when (cdr secs) acc))
+    (t (let ((i (car (car secs))) (vs (cdr (car secs))))
+         (bank-members when (cons (cons (fx+ i 1) (cdr vs)) (cdr secs))
+                       (cons (sc/make-event (sc/EV-BANK-COEF) (sc/EV-FLAG-MEMBER) i when 0 (car vs)) acc))))))
 
-;; Slice planar inputs `[ch][start .. start + count)`.
-(def- slice-planar ((chs (list (list f64))) (start i64) (count i64) (acc (list (list f64)))) -> (list (list f64))
-  (if (null chs) (reverse acc)
-    (slice-planar (cdr chs) start count (cons (slice-list (car chs) start count 0 nil) acc))))
+;; A bank group that updates the one section starting at coefficient `i`.
+(def- bank-sec ((when i64) (i i64) (vs (list f64))) -> (list sc/Event)
+  (bank-group when (list (cons i vs))))
 
 ;; Build deterministic adversarial input channel of length `n` starting at seed `s0`.
 (def- adv-signal ((n i64) (s0 i64) (i i64) (acc (list f64))) -> (list f64)
@@ -213,34 +76,6 @@
     (let* ((k (fxmod (fx+ i s0) 8))
            (v (case k (0 0.5) (1 -0.25) (2 0.75) (3 -0.5) (4 0.125) (5 -0.375) (6 0.25) (else -0.125))))
       (clean-signal n s0 (fx+ i 1) (cons v acc)))))
-
-;; Emit JSON `process` step running `sc/sched-process` and recording exact expected outputs.
-(def- run-proc-step ((p sc/Program) (st sc/SchedState) (ins (list (list f64))) (frames i64))
-    -> (pair sc/SchedState str)
-  (let* ((out (sc/sched-process p st ins frames))
-         (st2 (sc/schedout-state out))
-         (rc (sc/schedout-status out))
-         (outs (sc/schedout-outs out))
-         (js (cat "{\"op\":\"process\",\"frames\":" (str frames)
-                  ",\"inputs_hex\":" (json-planar ins)
-                  ",\"want_rc\":" (str rc)
-                  (if (fx= rc 0) (cat ",\"want_outs_hex\":" (json-planar outs)) "")
-                  "}")))
-    (cons st2 js)))
-
-;; Run a chunked sequence of `process` calls checking header, `position()`, AND persistent state after EVERY chunk.
-(def- run-split-chunks ((p sc/Program) (wml wl/WasmMemLayout) (st sc/SchedState) (ins (list (list f64)))
-                        (chunks (list i64)) (off i64) (acc (list str))) -> (pair sc/SchedState (list str))
-  (if (null chunks)
-    (cons st (reverse acc))
-    (let* ((c (car chunks))
-           (sub-in (slice-planar ins off c nil))
-           (pr (run-proc-step p st sub-in c))
-           (st2 (car pr)))
-      (run-split-chunks p wml st2 ins (cdr chunks) (fx+ off c)
-                        (cons (step-check-regions p wml st2)
-                              (cons (step-check-hdr st2)
-                                    (cons (cdr pr) acc)))))))
 
 ;; Build a 5-node unfused core-chain graph (NPan, NDcBlock, scalar NSvf BP/HP, NDelayInt, NSmooth, NMix).
 (def- core-chain-program () -> sc/Program
@@ -495,140 +330,59 @@
                                                      (ev/VI -500) (ev/VI 600) (ev/VI -700) (ev/VI 32767))))))
     (sc/program-build k 0 params tables banks delays sws ows resets consts nil)))
 
-;; Build list of `io_in` or `io_out` byte offsets for `0 .. n - 1`.
-(def- io-offs ((p sc/Program) (wml wl/WasmMemLayout) (is-in bool) (i i64) (n i64) (acc (list i64))) -> (list i64)
-  (if (fx>= i n) (reverse acc)
-    (io-offs p wml is-in (fx+ i 1) n
-             (cons (if is-in (wl/wasm-io-in-addr p wml i) (wl/wasm-io-out-addr p wml i)) acc))))
-
-;; Extract list of offset values from `(id . off)` pairs.
-(def- snd-offs ((xs (list (pair i64 i64))) (acc (list i64))) -> (list i64)
-  (if (null xs) (reverse acc) (snd-offs (cdr xs) (cons (cdr (car xs)) acc))))
-
-;; Emit unshared + shared `.wasm` files for `p` in `tdir`, returning JSON case object with `scenarios`.
-(def- build-case-json ((tdir str) (name str) (p sc/Program) (scenarios (list str))) -> str (!fs)
-  (let* ((wml (wl/wasm-layout-of p))
-         (k (sc/program-kernel p))
-         (l (sc/program-layout p))
-         (pu (sh/path-join tdir (cat name "_unshared.wasm")))
-         (ps (sh/path-join tdir (cat name "_shared.wasm")))
-         (bu (match (ew/emit-wasm p nil) ((res/Ok bs) bs) ((res/Err m) (error m))))
-         (bs (match (ew/emit-wasm p t) ((res/Ok bs) bs) ((res/Err m) (error m))))
-         (_u (write-file pu bu))
-         (_s (write-file ps bs)))
-    (cat "{\"name\":\"" name "\""
-         ",\"wasm_unshared\":\"" pu "\""
-         ",\"wasm_shared\":\"" ps "\""
-         ",\"pages\":" (str (wl/wasmmemlayout-pages wml))
-         ",\"layout_hash\":\"" (str (lay/layout-hash l)) "\""
-         ",\"slab_offset\":" (str (wl/wasmmemlayout-slab-base wml))
-         ",\"slab_bytes\":" (str (lay/layout-slab-bytes l))
-         ",\"max_frames\":" (str (ir/kernel-max-frames k))
-         ",\"channels_in\":" (str (ir/kernel-chans-in k))
-         ",\"channels_out\":" (str (ir/kernel-chans-out k))
-         ",\"latency_frames\":" (str (sc/program-latency p))
-         ",\"ring_capacity\":" (str (fxshl 1 (ir/kernel-ring-log2 k)))
-         ",\"mailbox_offset\":" (str (wl/wasmmemlayout-mailbox-off wml))
-         ",\"ring_offset\":" (str (wl/wasm-region-addr p wml (sc/program-ring p)))
-         ",\"io_in_offsets\":" (json-int-arr (io-offs p wml t 0 (ir/kernel-chans-in k) nil))
-         ",\"io_out_offsets\":" (json-int-arr (io-offs p wml nil 0 (ir/kernel-chans-out k) nil))
-         ",\"table_stage_offsets\":" (json-int-arr (snd-offs (wl/wasmmemlayout-table-stages wml) nil))
-         ",\"bank_stage_offsets\":" (json-int-arr (snd-offs (wl/wasmmemlayout-bank-stages wml) nil))
-         ",\"scenarios\":[" (join-sep scenarios "," t "") "]}")))
-
-;; Wrap steps list as one JSON scenario object.
-(def- mk-scenario ((name str) (steps (list str))) -> str
-  (cat "{\"name\":\"" name "\",\"steps\":[" (join-sep steps "," t "") "]}"))
-
-;; Assert a `(pair status SchedState)` succeeded with `ADSP-OK` and return the new state.
-(def- ok-st ((pr (pair i64 sc/SchedState)) (what str)) -> sc/SchedState
-  (if (fx= (car pr) 0) (cdr pr) (error (cat "oracle ref " what " returned rc=" (str (car pr))))))
-
-;; Initialize a fresh reference SchedState for `p` at `rate`.
-(def- ref-init ((p sc/Program) (rate i64)) -> sc/SchedState
-  (ok-st (sc/sched-init p (sc/sched-empty p) rate) "init"))
-
 ;; Scenario 1 (`gain_mix`): events, groups, param NaN/Inf/-0, negative args, wraparound near 2^32, re-init, split vs unsplit.
 (def- gain-mix-scenarios ((p sc/Program)) -> (list str)
-  (let* ((wml (wl/wasm-layout-of p))
-         (ins (list (adv-signal 16 0 0 nil) (adv-signal 16 3 0 nil)
+  (let* ((ins (list (adv-signal 16 0 0 nil) (adv-signal 16 3 0 nil)
                     (adv-signal 16 7 0 nil) (adv-signal 16 11 0 nil)))
-         (st0 (ref-init p 48000))
-         (st0a (ok-st (sc/sched-param-set p st0 0 (fe/nan-c)) "gm nan"))
-         (st0b (ok-st (sc/sched-param-set p st0a 1 (fe/f64-of-bits-u 9218868437227405312)) "gm +inf"))
-         (st0c (ok-st (sc/sched-param-set p st0b 0 (fe/f64-of-bits-u 18442240474082181120)) "gm -inf"))
-         (st0d (ok-st (sc/sched-param-set p st0c 1 -0.0) "gm -0"))
-         (ev1 (list (sc/make-event (sc/EV-PARAM) (sc/EV-FLAG-SINGLE) 0 4 0 0.5)
+         (ins8 (list (adv-signal 8 0 0 nil) (adv-signal 8 3 0 nil) (adv-signal 8 7 0 nil) (adv-signal 8 11 0 nil)))
+         (ins4 (list (adv-signal 4 0 0 nil) (adv-signal 4 3 0 nil) (adv-signal 4 7 0 nil) (adv-signal 4 11 0 nil)))
+         (ev1 (list (ev-param 0 4 0.5)
                     (sc/make-event (sc/EV-PARAM-GROUP) (sc/EV-FLAG-HEAD) 0 10 3 0.0)
                     (sc/make-event (sc/EV-PARAM) (sc/EV-FLAG-MEMBER) 0 10 0 1.25)
                     (sc/make-event (sc/EV-PARAM) (sc/EV-FLAG-MEMBER) 1 10 0 -0.75)))
-         (st1 (ok-st (sc/sched-ring-push-n p st0d ev1) "gm push"))
-         (p1 (run-proc-step p st1 ins 16))
-         (st2 (car p1))
+         (ran (->> (ses-init p)
+                   (ses-raw (step-param 99 1.0 -2))
+                   (ses-param p 0 (fe/nan-c))
+                   (ses-param p 1 (fe/f64-of-bits-u 9218868437227405312))
+                   (ses-param p 0 (fe/f64-of-bits-u 18442240474082181120))
+                   (ses-param p 1 -0.0)
+                   (ses-raw (step-push 0 nil -2))
+                   (ses-raw (step-push -1 nil -2))
+                   (ses-raw (step-push 1 (list (ev-param 99 0 1.0)) -4))
+                   (ses-push p ev1)
+                   (ses-proc p ins 16)
+                   (ses-raw "{\"op\":\"process\",\"frames\":0,\"inputs_hex\":[],\"want_rc\":0}")))
          ;; Oversized frames & negative frames (-1 as u32) both return -2 and bump STAT_REJECTED_CALLS!
-         (st3 (sc/schedout-state (sc/sched-process p st2 ins 9999)))
+         (st3 (sc/schedout-state (sc/sched-process p (car ran) ins 9999)))
          (st4 (sc/schedout-state (sc/sched-process p st3 ins 9999)))
-         ;; Re-init after process must reset slab cleanly while keeping constant metadata intact.
-         (st-re (ref-init p 48000))
-         (p-re (run-proc-step p st-re (slice-planar ins 0 4 nil) 4))
-         (bad-ev (list (sc/make-event (sc/EV-PARAM) (sc/EV-FLAG-SINGLE) 99 0 0 1.0)))
-         (sc-unsplit
-           (mk-scenario "unsplit_events_negatives_and_reinit"
-             (list
-               "{\"op\":\"init\",\"rate\":48000,\"want_rc\":0}"
-               (cat "{\"op\":\"param_set\",\"id\":99,\"val_hex\":\"" (hex-f64-val 1.0) "\",\"want_rc\":-2}")
-               (cat "{\"op\":\"param_set\",\"id\":0,\"val_hex\":\"" (hex-f64-val (fe/nan-c)) "\",\"want_rc\":0}")
-               (cat "{\"op\":\"param_set\",\"id\":1,\"val_hex\":\"7ff0000000000000\",\"want_rc\":0}")
-               (cat "{\"op\":\"param_set\",\"id\":0,\"val_hex\":\"fff0000000000000\",\"want_rc\":0}")
-               (cat "{\"op\":\"param_set\",\"id\":1,\"val_hex\":\"8000000000000000\",\"want_rc\":0}")
-               "{\"op\":\"ring_push_n\",\"n\":0,\"events\":[],\"want_rc\":-2}"
-               "{\"op\":\"ring_push_n\",\"n\":-1,\"events\":[],\"want_rc\":-2}"
-               (cat "{\"op\":\"ring_push_n\",\"n\":1,\"events\":" (json-events bad-ev nil) ",\"want_rc\":-4}")
-               (cat "{\"op\":\"ring_push_n\",\"n\":4,\"events\":" (json-events ev1 nil) ",\"want_rc\":0}")
-               (cdr p1)
-               "{\"op\":\"process\",\"frames\":0,\"inputs_hex\":[],\"want_rc\":0}"
-               "{\"op\":\"process\",\"frames\":9999,\"inputs_hex\":[],\"want_rc\":-2}"
-               "{\"op\":\"process\",\"frames\":-1,\"inputs_hex\":[],\"want_rc\":-2}"
-               (step-check-hdr st4)
-               (step-check-regions p wml st4)
-               "{\"op\":\"init\",\"rate\":48000,\"want_rc\":0}"
-               (cdr p-re)
-               (step-check-hdr (car p-re))
-               (step-check-regions p wml (car p-re)))))
-         ;; Split (1 + 5 + 7 + 3 = 16) verifying header, position(), and regions after EVERY chunk!
-         (s0 (ref-init p 48000))
-         (s1 (ok-st (sc/sched-ring-push-n p s0 ev1) "gm split push"))
-         (sp (run-split-chunks p wml s1 ins (list 1 5 7 3) 0 nil))
-         (sc-split
-           (mk-scenario "split_1_5_7_3"
-             (append
-               (list "{\"op\":\"init\",\"rate\":48000,\"want_rc\":0}"
-                     (cat "{\"op\":\"ring_push_n\",\"n\":4,\"events\":" (json-events ev1 nil) ",\"want_rc\":0}"))
-               (cdr sp))))
          ;; 2^32 wraparound + bit-31-set position() check + late event + malformed raw ring slot!
-         (w0 (ref-init p 48000))
-         (w1 (sc/schedstate-with-pos (sc/schedstate-with-cons (sc/schedstate-with-prod w0 4294967293) 4294967293) 4294967293))
+         (w0 (ses-init p))
+         (w1 (sc/schedstate-with-pos (sc/schedstate-with-cons (sc/schedstate-with-prod (car w0) 4294967293) 4294967293) 4294967293))
+         (slot (fxand 4294967293 63))
          (malf-ev (sc/make-event 99 (sc/EV-FLAG-SINGLE) 0 4294967294 0 0.0))
          (w2 (sc/schedstate-with-prod
-               (sc/schedstate-with-ring w1 (vec-set (sc/schedstate-ring w1) (fxand 4294967293 63) malf-ev))
-               4294967294))
-         (wevs (list (sc/make-event (sc/EV-PARAM) (sc/EV-FLAG-SINGLE) 0 4294967290 0 0.25)
-                     (sc/make-event (sc/EV-PARAM) (sc/EV-FLAG-SINGLE) 1 2 0 1.5)))
-         (w3 (ok-st (sc/sched-ring-push-n p w2 wevs) "gm wrap push"))
-         (wp (run-proc-step p w3 (slice-planar ins 0 8 nil) 8))
-         (sc-wrap
-           (mk-scenario "wrap_2p32_late_and_malf"
-             (list
-               "{\"op\":\"init\",\"rate\":48000,\"want_rc\":0}"
-               "{\"op\":\"seed_hdr\",\"prod\":4294967293,\"cons\":4294967293,\"pos\":4294967293}"
-               "{\"op\":\"check_pos\",\"want_pos\":4294967293}"
-               (cat "{\"op\":\"inject_ring_raw\",\"slot\":" (str (fxand 4294967293 63))
-                    ",\"new_prod\":4294967294,\"event\":" (json-event malf-ev) "}")
-               (cat "{\"op\":\"ring_push_n\",\"n\":2,\"events\":" (json-events wevs nil) ",\"want_rc\":0}")
-               (cdr wp)
-               (step-check-hdr (car wp))
-               (step-check-regions p wml (car wp))))))
-    (list sc-unsplit sc-split sc-wrap)))
+               (sc/schedstate-with-ring w1 (vec-set (sc/schedstate-ring w1) slot malf-ev))
+               4294967294)))
+    (list
+      ;; Re-init after process must reset slab cleanly while keeping constant metadata intact.
+      (scenario "unsplit_events_negatives_and_reinit"
+        (->> ran
+             (ses-raw "{\"op\":\"process\",\"frames\":9999,\"inputs_hex\":[],\"want_rc\":-2}")
+             (ses-raw "{\"op\":\"process\",\"frames\":-1,\"inputs_hex\":[],\"want_rc\":-2}")
+             (ses-with-state st4)
+             (ses-check p) (ses-reinit p) (ses-proc p ins4 4) (ses-check p)))
+      ;; Split (1 + 5 + 7 + 3 = 16) verifying header, position(), and regions after EVERY chunk!
+      (scenario "split_1_5_7_3" (->> (ses-init p) (ses-push p ev1) (ses-split p ins (list 1 5 7 3) 0)))
+      (scenario "wrap_2p32_late_and_malf"
+        (->> w0
+             (ses-raw "{\"op\":\"seed_hdr\",\"prod\":4294967293,\"cons\":4294967293,\"pos\":4294967293}")
+             (ses-raw "{\"op\":\"check_pos\",\"want_pos\":4294967293}")
+             (ses-raw (step-inject slot 4294967294 malf-ev))
+             (ses-with-state w2)
+             (ses-push p (list (ev-param 0 4294967290 0.25) (ev-param 1 2 1.5)))
+             (ses-proc p ins8 8) (ses-check p)))
+      (scenario "ring_full_rejection"
+        (ses-raw (step-push 1 (fill-ring-evs 1 0 nil) -3) (fill-ring p 8 (fill-ring-evs 8 0 nil) (ses-init p)))))))
 
 ;; Build 40-coeff biquad bank values by repeating one 5-coeff section 8 times.
 (def- rep5x8 ((sec (list f64)) (n i64) (acc (list f64))) -> (list f64)
@@ -637,244 +391,85 @@
 ;; Scenario 2 (`biquad8` W1, G=8): bank_commit (valid + unstable + NaN), partial section group,
 ;; rejected unstable group, malformed split-section (-4), oversized batch > G (-2), and split.
 (def- biquad8-scenarios ((p sc/Program)) -> (list str)
-  (let* ((wml (wl/wasm-layout-of p))
-         (ins (list (clean-signal 16 0 0 nil) (clean-signal 16 4 0 nil)))
+  (let* ((ins (list (clean-signal 16 0 0 nil) (clean-signal 16 4 0 nil)))
          (good-bank (rep5x8 (list 0.5 0.25 0.125 -0.4 0.2) 8 nil))
          (bad-bank (rep5x8 (list 1.0 0.0 0.0 -1.5 0.9999) 8 nil))
-         (nan-bank (cons (fe/nan-c) (cdr good-bank)))
-         (st0 (ref-init p 48000))
-         (st1 (ok-st (sc/sched-bank-set p st0 0 good-bank) "bq bank_set"))
-         (bg-good (list (sc/make-event (sc/EV-BANK) (sc/EV-FLAG-HEAD) 0 4 6 0.0)
-                        (sc/make-event (sc/EV-BANK-COEF) (sc/EV-FLAG-MEMBER) 0 4 0 0.75)
-                        (sc/make-event (sc/EV-BANK-COEF) (sc/EV-FLAG-MEMBER) 1 4 0 0.1)
-                        (sc/make-event (sc/EV-BANK-COEF) (sc/EV-FLAG-MEMBER) 2 4 0 0.05)
-                        (sc/make-event (sc/EV-BANK-COEF) (sc/EV-FLAG-MEMBER) 3 4 0 -0.25)
-                        (sc/make-event (sc/EV-BANK-COEF) (sc/EV-FLAG-MEMBER) 4 4 0 0.1)))
-         (bg-unstab (list (sc/make-event (sc/EV-BANK) (sc/EV-FLAG-HEAD) 0 9 6 0.0)
-                          (sc/make-event (sc/EV-BANK-COEF) (sc/EV-FLAG-MEMBER) 5 9 0 1.0)
-                          (sc/make-event (sc/EV-BANK-COEF) (sc/EV-FLAG-MEMBER) 6 9 0 0.0)
-                          (sc/make-event (sc/EV-BANK-COEF) (sc/EV-FLAG-MEMBER) 7 9 0 0.0)
-                          (sc/make-event (sc/EV-BANK-COEF) (sc/EV-FLAG-MEMBER) 8 9 0 0.0)
-                          (sc/make-event (sc/EV-BANK-COEF) (sc/EV-FLAG-MEMBER) 9 9 0 1.5)))
-         (bg-split (list (sc/make-event (sc/EV-BANK) (sc/EV-FLAG-HEAD) 0 2 4 0.0)
-                         (sc/make-event (sc/EV-BANK-COEF) (sc/EV-FLAG-MEMBER) 0 2 0 1.0)
-                         (sc/make-event (sc/EV-BANK-COEF) (sc/EV-FLAG-MEMBER) 1 2 0 0.0)
-                         (sc/make-event (sc/EV-BANK-COEF) (sc/EV-FLAG-MEMBER) 2 2 0 0.0)))
-         (st2 (ok-st (sc/sched-ring-push-n p st1 bg-good) "bq push1"))
-         (st3 (ok-st (sc/sched-ring-push-n p st2 bg-unstab) "bq push2"))
-         (pr (run-proc-step p st3 ins 16))
-         (sc1 (mk-scenario "bank_commit_groups_and_negatives"
-                (list
-                  "{\"op\":\"init\",\"rate\":48000,\"want_rc\":0}"
-                  (cat "{\"op\":\"bank_commit\",\"bid\":0,\"n\":39,\"vals_hex\":" (json-f64-arr good-bank) ",\"want_rc\":-2}")
-                  (cat "{\"op\":\"bank_commit\",\"bid\":0,\"n\":40,\"vals_hex\":" (json-f64-arr bad-bank) ",\"want_rc\":-5}")
-                  (cat "{\"op\":\"bank_commit\",\"bid\":0,\"n\":40,\"vals_hex\":" (json-f64-arr nan-bank) ",\"want_rc\":-5}")
-                  (cat "{\"op\":\"bank_commit\",\"bid\":0,\"n\":40,\"vals_hex\":" (json-f64-arr good-bank) ",\"want_rc\":0}")
-                  (cat "{\"op\":\"ring_push_n\",\"n\":9,\"events\":[],\"want_rc\":-2}")
-                  (cat "{\"op\":\"ring_push_n\",\"n\":4,\"events\":" (json-events bg-split nil) ",\"want_rc\":-4}")
-                  (cat "{\"op\":\"ring_push_n\",\"n\":6,\"events\":" (json-events bg-good nil) ",\"want_rc\":0}")
-                  (cat "{\"op\":\"ring_push_n\",\"n\":6,\"events\":" (json-events bg-unstab nil) ",\"want_rc\":0}")
-                  (cdr pr)
-                  (step-check-hdr (car pr))
-                  (step-check-regions p wml (car pr)))))
-         (sp (run-split-chunks p wml st3 ins (list 3 5 8) 0 nil))
-         (sc2 (mk-scenario "split_3_5_8"
-                (append
-                  (list "{\"op\":\"init\",\"rate\":48000,\"want_rc\":0}"
-                        (cat "{\"op\":\"bank_commit\",\"bid\":0,\"n\":40,\"vals_hex\":" (json-f64-arr good-bank) ",\"want_rc\":0}")
-                        (cat "{\"op\":\"ring_push_n\",\"n\":6,\"events\":" (json-events bg-good nil) ",\"want_rc\":0}")
-                        (cat "{\"op\":\"ring_push_n\",\"n\":6,\"events\":" (json-events bg-unstab nil) ",\"want_rc\":0}"))
-                  (cdr sp))))
+         (bg-good (bank-sec 4 0 (list 0.75 0.1 0.05 -0.25 0.1)))
+         (bg-unstab (bank-sec 9 5 (list 1.0 0.0 0.0 0.0 1.5)))
+         (st1 (ses-bank p good-bank (ses-init p)))
          ;; Full 140-frame crossfade warm-up + 2-group pending coalescing + BOTH retirements + exact-boundary split
          ;; `[68, 60, 12]` + group stamped AT exact retirement frame 68 + mid-fade `bank_commit` cancellation!
          (ins128 (list (clean-signal 128 0 0 nil) (clean-signal 128 3 0 nil)))
          (ins12 (list (clean-signal 12 2 0 nil) (clean-signal 12 7 0 nil)))
-         (bg-pnd1 (list (sc/make-event (sc/EV-BANK) (sc/EV-FLAG-HEAD) 0 12 6 0.0)
-                        (sc/make-event (sc/EV-BANK-COEF) (sc/EV-FLAG-MEMBER) 5 12 0 0.4)
-                        (sc/make-event (sc/EV-BANK-COEF) (sc/EV-FLAG-MEMBER) 6 12 0 0.0)
-                        (sc/make-event (sc/EV-BANK-COEF) (sc/EV-FLAG-MEMBER) 7 12 0 0.0)
-                        (sc/make-event (sc/EV-BANK-COEF) (sc/EV-FLAG-MEMBER) 8 12 0 -0.3)
-                        (sc/make-event (sc/EV-BANK-COEF) (sc/EV-FLAG-MEMBER) 9 12 0 0.1)))
-         (bg-pnd2 (list (sc/make-event (sc/EV-BANK) (sc/EV-FLAG-HEAD) 0 20 6 0.0)
-                        (sc/make-event (sc/EV-BANK-COEF) (sc/EV-FLAG-MEMBER) 10 20 0 0.6)
-                        (sc/make-event (sc/EV-BANK-COEF) (sc/EV-FLAG-MEMBER) 11 20 0 0.0)
-                        (sc/make-event (sc/EV-BANK-COEF) (sc/EV-FLAG-MEMBER) 12 20 0 0.0)
-                        (sc/make-event (sc/EV-BANK-COEF) (sc/EV-FLAG-MEMBER) 13 20 0 -0.2)
-                        (sc/make-event (sc/EV-BANK-COEF) (sc/EV-FLAG-MEMBER) 14 20 0 0.05)))
-         (bg-at68 (list (sc/make-event (sc/EV-BANK) (sc/EV-FLAG-HEAD) 0 68 6 0.0)
-                        (sc/make-event (sc/EV-BANK-COEF) (sc/EV-FLAG-MEMBER) 0 68 0 0.5)
-                        (sc/make-event (sc/EV-BANK-COEF) (sc/EV-FLAG-MEMBER) 1 68 0 0.0)
-                        (sc/make-event (sc/EV-BANK-COEF) (sc/EV-FLAG-MEMBER) 2 68 0 0.0)
-                        (sc/make-event (sc/EV-BANK-COEF) (sc/EV-FLAG-MEMBER) 3 68 0 -0.1)
-                        (sc/make-event (sc/EV-BANK-COEF) (sc/EV-FLAG-MEMBER) 4 68 0 0.0)))
-         ;; Push bg-good (f4 -> retires at 68), bg-pnd1 (f12) & bg-pnd2 (f20) (coalesce -> fade #2 68..131, retires at 132!).
-         (st-xf0 (ok-st (sc/sched-ring-push-n p
-                          (ok-st (sc/sched-ring-push-n p (ok-st (sc/sched-ring-push-n p st1 bg-good) "xf p1") bg-pnd1) "xf p2")
-                          bg-pnd2) "xf p3"))
-         (pr-xf1 (run-proc-step p st-xf0 ins128 128))
-         ;; Run 12 more frames so fade #2 retires cleanly at frame 132.
-         (pr-xf2 (run-proc-step p (car pr-xf1) ins12 12))
-         ;; Exact-retirement-boundary split `[68, 60]` + `[12]` (ending first call right at frame 68 retirement!)
-         (sp-xf1 (run-split-chunks p wml st-xf0 ins128 (list 68 60) 0 nil))
-         (sp-xf2 (run-proc-step p (car sp-xf1) ins12 12))
-         ;; Also verify mid-fade `bank_commit` cancels active fade + pending and resets all state & BankRt!
-         (st-mid0 (ok-st (sc/sched-ring-push-n p (ok-st (sc/sched-ring-push-n p st1 bg-good) "mid p1") bg-pnd1) "mid p2"))
-         (pr-mid (run-proc-step p st-mid0 (list (clean-signal 32 0 0 nil) (clean-signal 32 3 0 nil)) 32))
-         (st-can (ok-st (sc/sched-bank-set p (car pr-mid) 0 good-bank) "bq cancel"))
-         (pr-can (run-proc-step p st-can (list (clean-signal 8 0 0 nil) (clean-signal 8 3 0 nil)) 8))
-         (sc3 (mk-scenario "xfade_coalesce_retire_140"
-                (list "{\"op\":\"init\",\"rate\":48000,\"want_rc\":0}"
-                      (cat "{\"op\":\"bank_commit\",\"bid\":0,\"n\":40,\"vals_hex\":" (json-f64-arr good-bank) ",\"want_rc\":0}")
-                      (cat "{\"op\":\"ring_push_n\",\"n\":6,\"events\":" (json-events bg-good nil) ",\"want_rc\":0}")
-                      (cat "{\"op\":\"ring_push_n\",\"n\":6,\"events\":" (json-events bg-pnd1 nil) ",\"want_rc\":0}")
-                      (cat "{\"op\":\"ring_push_n\",\"n\":6,\"events\":" (json-events bg-pnd2 nil) ",\"want_rc\":0}")
-                      (cdr pr-xf1)
-                      (cdr pr-xf2)
-                      (step-check-hdr (car pr-xf2))
-                      (step-check-regions p wml (car pr-xf2)))))
-         (sc4 (mk-scenario "xfade_exact_retire_split_68_60_12"
-                (append
-                  (list "{\"op\":\"init\",\"rate\":48000,\"want_rc\":0}"
-                        (cat "{\"op\":\"bank_commit\",\"bid\":0,\"n\":40,\"vals_hex\":" (json-f64-arr good-bank) ",\"want_rc\":0}")
-                        (cat "{\"op\":\"ring_push_n\",\"n\":6,\"events\":" (json-events bg-good nil) ",\"want_rc\":0}")
-                        (cat "{\"op\":\"ring_push_n\",\"n\":6,\"events\":" (json-events bg-pnd1 nil) ",\"want_rc\":0}")
-                        (cat "{\"op\":\"ring_push_n\",\"n\":6,\"events\":" (json-events bg-pnd2 nil) ",\"want_rc\":0}"))
-                  (append (cdr sp-xf1) (list (cdr sp-xf2) (step-check-hdr (car sp-xf2)) (step-check-regions p wml (car sp-xf2)))))))
-         (sc5 (mk-scenario "xfade_mid_fade_bank_commit_cancel"
-                (list "{\"op\":\"init\",\"rate\":48000,\"want_rc\":0}"
-                      (cat "{\"op\":\"bank_commit\",\"bid\":0,\"n\":40,\"vals_hex\":" (json-f64-arr good-bank) ",\"want_rc\":0}")
-                      (cat "{\"op\":\"ring_push_n\",\"n\":6,\"events\":" (json-events bg-good nil) ",\"want_rc\":0}")
-                      (cat "{\"op\":\"ring_push_n\",\"n\":6,\"events\":" (json-events bg-pnd1 nil) ",\"want_rc\":0}")
-                      (cdr pr-mid)
-                      (cat "{\"op\":\"bank_commit\",\"bid\":0,\"n\":40,\"vals_hex\":" (json-f64-arr good-bank) ",\"want_rc\":0}")
-                      (cdr pr-can)
-                      (step-check-hdr (car pr-can))
-                      (step-check-regions p wml (car pr-can)))))
-         ;; Stamp bg-at68 AT exact retirement boundary frame 68 and split `[68, 60]`!
-         (st-b68 (ok-st (sc/sched-ring-push-n p (ok-st (sc/sched-ring-push-n p st1 bg-good) "b68 p1") bg-at68) "b68 p2"))
-         (sp-b68 (run-split-chunks p wml st-b68 ins128 (list 68 60) 0 nil))
-         (sc6 (mk-scenario "xfade_event_at_exact_retire_68"
-                (append
-                  (list "{\"op\":\"init\",\"rate\":48000,\"want_rc\":0}"
-                        (cat "{\"op\":\"bank_commit\",\"bid\":0,\"n\":40,\"vals_hex\":" (json-f64-arr good-bank) ",\"want_rc\":0}")
-                        (cat "{\"op\":\"ring_push_n\",\"n\":6,\"events\":" (json-events bg-good nil) ",\"want_rc\":0}")
-                        (cat "{\"op\":\"ring_push_n\",\"n\":6,\"events\":" (json-events bg-at68 nil) ",\"want_rc\":0}"))
-                  (cdr sp-b68)))))
-    (list sc1 sc2 sc3 sc4 sc5 sc6)))
+         (bg-pnd1 (bank-sec 12 5 (list 0.4 0.0 0.0 -0.3 0.1)))
+         ;; Push bg-good (f4 -> retires at 68), then f12 & f20 (coalesce -> fade #2 68..131, retires at 132!).
+         (st-xf0 (->> st1 (ses-push p bg-good) (ses-push p bg-pnd1)
+                      (ses-push p (bank-sec 20 10 (list 0.6 0.0 0.0 -0.2 0.05))))))
+    (list
+      (scenario "bank_commit_groups_and_negatives"
+        (->> (ses-init p)
+             (ses-raw (step-bank 39 good-bank -2))
+             (ses-raw (step-bank 40 bad-bank -5))
+             (ses-raw (step-bank 40 (cons (fe/nan-c) (cdr good-bank)) -5))
+             (ses-bank p good-bank)
+             (ses-raw (step-push 9 nil -2))
+             (ses-raw (step-push 4 (bank-sec 2 0 (list 1.0 0.0 0.0)) -4))
+             (ses-push p bg-good) (ses-push p bg-unstab) (ses-proc p ins 16) (ses-check p)))
+      (scenario "split_3_5_8"
+        (->> st1 (ses-push p bg-good) (ses-push p bg-unstab) (ses-split p ins (list 3 5 8) 0)))
+      ;; Run 12 more frames so fade #2 retires cleanly at frame 132.
+      (scenario "xfade_coalesce_retire_140" (->> st-xf0 (ses-proc p ins128 128) (ses-proc p ins12 12) (ses-check p)))
+      ;; Exact-retirement-boundary split `[68, 60]` + `[12]` (ending first call right at frame 68 retirement!)
+      (scenario "xfade_exact_retire_split_68_60_12"
+        (->> st-xf0 (ses-split p ins128 (list 68 60) 0) (ses-proc p ins12 12) (ses-check p)))
+      ;; Also verify mid-fade `bank_commit` cancels active fade + pending and resets all state & BankRt!
+      (scenario "xfade_mid_fade_bank_commit_cancel"
+        (->> st1 (ses-push p bg-good) (ses-push p bg-pnd1)
+             (ses-proc p (list (clean-signal 32 0 0 nil) (clean-signal 32 3 0 nil)) 32)
+             (ses-bank p good-bank)
+             (ses-proc p (list (clean-signal 8 0 0 nil) (clean-signal 8 3 0 nil)) 8) (ses-check p)))
+      ;; Stamp a group AT exact retirement boundary frame 68 and split `[68, 60]`!
+      (scenario "xfade_event_at_exact_retire_68"
+        (->> st1 (ses-push p bg-good) (ses-push p (bank-sec 68 0 (list 0.5 0.0 0.0 -0.1 0.0)))
+             (ses-split p ins128 (list 68 60) 0))))))
 
 ;; Scenario 3 (`svf16` W2, 4 x f32x4 SIMD128): adversarial inputs + param events + split vs unsplit.
 (def- svf16-scenarios ((p sc/Program)) -> (list str)
-  (let* ((wml (wl/wasm-layout-of p))
-         (ins (list (adv-signal 16 1 0 nil)))
-         (st0 (ref-init p 48000))
-         (ev (list (sc/make-event (sc/EV-PARAM) (sc/EV-FLAG-SINGLE) 0 6 0 0.4)
-                   (sc/make-event (sc/EV-PARAM) (sc/EV-FLAG-SINGLE) 1 11 0 0.6)))
-         (st1 (ok-st (sc/sched-ring-push-n p st0 ev) "svf push"))
-         (pr (run-proc-step p st1 ins 16))
-         (sp (run-split-chunks p wml st1 ins (list 3 5 8) 0 nil)))
-    (list
-      (mk-scenario "unsplit_simd128"
-        (list "{\"op\":\"init\",\"rate\":48000,\"want_rc\":0}"
-              (cat "{\"op\":\"ring_push_n\",\"n\":2,\"events\":" (json-events ev nil) ",\"want_rc\":0}")
-              (cdr pr)
-              (step-check-hdr (car pr))
-              (step-check-regions p wml (car pr))))
-      (mk-scenario "split_3_5_8_simd128"
-        (append (list "{\"op\":\"init\",\"rate\":48000,\"want_rc\":0}"
-                      (cat "{\"op\":\"ring_push_n\",\"n\":2,\"events\":" (json-events ev nil) ",\"want_rc\":0}"))
-                (cdr sp))))))
+  (whole-and-split p "unsplit_simd128" "split_3_5_8_simd128" (list (adv-signal 16 1 0 nil)) (list 3 5 8)
+    (ses-push p (list (ev-param 0 6 0.4) (ev-param 1 11 0.6)) (ses-init p))))
 
 ;; Scenario 4 (`delay`): adversarial inputs + fractional delay sweep + split vs unsplit.
 (def- delay-scenarios ((p sc/Program)) -> (list str)
-  (let* ((wml (wl/wasm-layout-of p))
-         (ins (list (adv-signal 20 2 0 nil) (adv-signal 20 5 0 nil)))
-         (st0 (ref-init p 48000))
-         (st1 (ok-st (sc/sched-param-set p st0 0 3.25) "delay p0"))
-         (st2 (ok-st (sc/sched-param-set p st1 1 0.45) "delay p1"))
-         (pr (run-proc-step p st2 ins 20))
-         (sp (run-split-chunks p wml st2 ins (list 2 7 5 6) 0 nil)))
-    (list
-      (mk-scenario "unsplit_delay"
-        (list "{\"op\":\"init\",\"rate\":48000,\"want_rc\":0}"
-              (cat "{\"op\":\"param_set\",\"id\":0,\"val_hex\":\"" (hex-f64-val 3.25) "\",\"want_rc\":0}")
-              (cat "{\"op\":\"param_set\",\"id\":1,\"val_hex\":\"" (hex-f64-val 0.45) "\",\"want_rc\":0}")
-              (cdr pr)
-              (step-check-hdr (car pr))
-              (step-check-regions p wml (car pr))))
-      (mk-scenario "split_2_7_5_6_delay"
-        (append (list "{\"op\":\"init\",\"rate\":48000,\"want_rc\":0}"
-                      (cat "{\"op\":\"param_set\",\"id\":0,\"val_hex\":\"" (hex-f64-val 3.25) "\",\"want_rc\":0}")
-                      (cat "{\"op\":\"param_set\",\"id\":1,\"val_hex\":\"" (hex-f64-val 0.45) "\",\"want_rc\":0}"))
-                (cdr sp))))))
+  (whole-and-split p "unsplit_delay" "split_2_7_5_6_delay"
+    (list (adv-signal 20 2 0 nil) (adv-signal 20 5 0 nil)) (list 2 7 5 6)
+    (->> (ses-init p) (ses-param p 0 3.25) (ses-param p 1 0.45))))
 
 ;; Scenario 5 (`core_chain`): all 5 remaining Wave 1 core nodes, split vs unsplit.
 (def- core-chain-scenarios ((p sc/Program)) -> (list str)
-  (let* ((wml (wl/wasm-layout-of p))
-         (ins (list (adv-signal 16 0 0 nil)))
-         (st0 (ref-init p 48000))
-         (pr (run-proc-step p st0 ins 16))
-         (sp (run-split-chunks p wml st0 ins (list 1 6 9) 0 nil)))
-    (list
-      (mk-scenario "unsplit_core_chain"
-        (list "{\"op\":\"init\",\"rate\":48000,\"want_rc\":0}"
-              (cdr pr)
-              (step-check-hdr (car pr))
-              (step-check-regions p wml (car pr))))
-      (mk-scenario "split_1_6_9_core_chain"
-        (append (list "{\"op\":\"init\",\"rate\":48000,\"want_rc\":0}") (cdr sp))))))
+  (whole-and-split p "unsplit_core_chain" "split_1_6_9_core_chain" (list (adv-signal 16 0 0 nil)) (list 1 6 9)
+    (ses-init p)))
 
 ;; Scenario 6 (`adsp_ops_u`): every IR opcode, table_commit + mirror, reversed log_to_phys bank_commit & group,
 ;; block(4) + control(3) steps crossing split boundaries!
 (def- ops-u-scenarios ((p sc/Program)) -> (list str)
-  (let* ((wml (wl/wasm-layout-of p))
-         (ins (list (adv-signal 16 0 0 nil) (adv-signal 16 5 0 nil)))
+  (let* ((ins (list (adv-signal 16 0 0 nil) (adv-signal 16 5 0 nil)))
          (tb-vals (list 1.5 -0.5 0.25 2.0))
-         (bk-vals (list 0.8 0.2 0.1 -0.3 0.15))
-         (st0 (ref-init p 48000))
-         (st1 (ok-st (sc/sched-table-set p st0 0 tb-vals) "ops table_set"))
-         (st2 (ok-st (sc/sched-bank-set p st1 0 bk-vals) "ops bank_set"))
-         (st3 (ok-st (sc/sched-param-set p st2 2 -0.375) "ops p2"))
-         (bg (list (sc/make-event (sc/EV-BANK) (sc/EV-FLAG-HEAD) 0 7 6 0.0)
-                   (sc/make-event (sc/EV-BANK-COEF) (sc/EV-FLAG-MEMBER) 0 7 0 0.6)
-                   (sc/make-event (sc/EV-BANK-COEF) (sc/EV-FLAG-MEMBER) 1 7 0 -0.1)
-                   (sc/make-event (sc/EV-BANK-COEF) (sc/EV-FLAG-MEMBER) 2 7 0 0.05)
-                   (sc/make-event (sc/EV-BANK-COEF) (sc/EV-FLAG-MEMBER) 3 7 0 0.2)
-                   (sc/make-event (sc/EV-BANK-COEF) (sc/EV-FLAG-MEMBER) 4 7 0 -0.1)))
-         (st4 (ok-st (sc/sched-ring-push-n p st3 bg) "ops bg push"))
-         (pr (run-proc-step p st4 ins 16))
-         (sp (run-split-chunks p wml st4 ins (list 1 2 5 3 5) 0 nil)))
+         (setup (lambda ((s Ses)) -> Ses
+                  (->> s (ses-table p tb-vals) (ses-bank p (list 0.8 0.2 0.1 -0.3 0.15)) (ses-param p 2 -0.375)
+                       (ses-push p (bank-sec 7 0 (list 0.6 -0.1 0.05 0.2 -0.1)))))))
     (list
-      (mk-scenario "unsplit_all_ops"
-        (list "{\"op\":\"init\",\"rate\":48000,\"want_rc\":0}"
-              (cat "{\"op\":\"table_commit\",\"tid\":0,\"n\":3,\"vals_hex\":" (json-f32-arr tb-vals) ",\"want_rc\":-2}")
-              (cat "{\"op\":\"table_commit\",\"tid\":0,\"n\":4,\"vals_hex\":" (json-f32-arr tb-vals) ",\"want_rc\":0}")
-              (cat "{\"op\":\"bank_commit\",\"bid\":0,\"n\":5,\"vals_hex\":" (json-f64-arr bk-vals) ",\"want_rc\":0}")
-              (cat "{\"op\":\"param_set\",\"id\":2,\"val_hex\":\"" (hex-f64-val -0.375) "\",\"want_rc\":0}")
-              (cat "{\"op\":\"ring_push_n\",\"n\":6,\"events\":" (json-events bg nil) ",\"want_rc\":0}")
-              (cdr pr)
-              (step-check-hdr (car pr))
-              (step-check-regions p wml (car pr))))
-      (mk-scenario "split_1_2_5_3_5_all_ops"
-        (append
-          (list "{\"op\":\"init\",\"rate\":48000,\"want_rc\":0}"
-                (cat "{\"op\":\"table_commit\",\"tid\":0,\"n\":4,\"vals_hex\":" (json-f32-arr tb-vals) ",\"want_rc\":0}")
-                (cat "{\"op\":\"bank_commit\",\"bid\":0,\"n\":5,\"vals_hex\":" (json-f64-arr bk-vals) ",\"want_rc\":0}")
-                (cat "{\"op\":\"param_set\",\"id\":2,\"val_hex\":\"" (hex-f64-val -0.375) "\",\"want_rc\":0}")
-                (cat "{\"op\":\"ring_push_n\",\"n\":6,\"events\":" (json-events bg nil) ",\"want_rc\":0}"))
-          (cdr sp))))))
+      (scenario "unsplit_all_ops"
+        (->> (funcall setup (ses-raw (step-table 3 tb-vals -2) (ses-init p))) (ses-proc p ins 16) (ses-check p)))
+      (scenario "split_1_2_5_3_5_all_ops"
+        (ses-split p ins (list 1 2 5 3 5) 0 (funcall setup (ses-init p)))))))
 
 ;; Build `n` single parameter events to fill a ring to capacity.
 (def- fill-ring-evs ((n i64) (i i64) (acc (list sc/Event))) -> (list sc/Event)
-  (if (fx>= i n) (reverse acc)
-    (fill-ring-evs n (fx+ i 1) (cons (sc/make-event (sc/EV-PARAM) (sc/EV-FLAG-SINGLE) 0 0 0 1.0) acc))))
+  (if (fx>= i n) (reverse acc) (fill-ring-evs n (fx+ i 1) (cons (ev-param 0 0 1.0) acc))))
 
-;; Build `k` JSON `ring_push_n` steps pushing `chunk` events each (returning 0) to fill the ring.
-(def- fill-ring-steps ((k i64) (chunk (list sc/Event)) (acc (list str))) -> (list str)
-  (if (fx<= k 0) (reverse acc)
-    (fill-ring-steps (fx- k 1) chunk
-                     (cons (cat "{\"op\":\"ring_push_n\",\"n\":" (str (len chunk)) ",\"events\":"
-                                (json-events chunk nil) ",\"want_rc\":0}")
-                           acc))))
+;; Push `chunk` `k` times, each accepted, to fill the ring.
+(def- fill-ring ((p sc/Program) (k i64) (chunk (list sc/Event)) (s Ses)) -> Ses
+  (if (fx<= k 0) s (fill-ring p (fx- k 1) chunk (ses-push p chunk s))))
 
 ;; Build a whole-bank-only (`partial-p = nil`) unfused 2-section biquad kernel (10 coeffs, G = 12).
 (def- whole-bank-program () -> sc/Program
@@ -900,36 +495,12 @@
 
 ;; Scenario 7 (`whole_bank_u`): verifies whole-bank-only rejects partial 1-section group (-4) and accepts full 10-coeff group.
 (def- whole-bank-scenarios ((p sc/Program)) -> (list str)
-  (let* ((wml (wl/wasm-layout-of p))
-         (ins (list (clean-signal 8 0 0 nil)))
-         (bg-part (list (sc/make-event (sc/EV-BANK) (sc/EV-FLAG-HEAD) 0 2 6 0.0)
-                        (sc/make-event (sc/EV-BANK-COEF) (sc/EV-FLAG-MEMBER) 0 2 0 0.25)
-                        (sc/make-event (sc/EV-BANK-COEF) (sc/EV-FLAG-MEMBER) 1 2 0 0.0)
-                        (sc/make-event (sc/EV-BANK-COEF) (sc/EV-FLAG-MEMBER) 2 2 0 0.0)
-                        (sc/make-event (sc/EV-BANK-COEF) (sc/EV-FLAG-MEMBER) 3 2 0 0.0)
-                        (sc/make-event (sc/EV-BANK-COEF) (sc/EV-FLAG-MEMBER) 4 2 0 0.0)))
-         (bg-full (list (sc/make-event (sc/EV-BANK) (sc/EV-FLAG-HEAD) 0 3 11 0.0)
-                        (sc/make-event (sc/EV-BANK-COEF) (sc/EV-FLAG-MEMBER) 0 3 0 0.25)
-                        (sc/make-event (sc/EV-BANK-COEF) (sc/EV-FLAG-MEMBER) 1 3 0 0.0)
-                        (sc/make-event (sc/EV-BANK-COEF) (sc/EV-FLAG-MEMBER) 2 3 0 0.0)
-                        (sc/make-event (sc/EV-BANK-COEF) (sc/EV-FLAG-MEMBER) 3 3 0 -0.2)
-                        (sc/make-event (sc/EV-BANK-COEF) (sc/EV-FLAG-MEMBER) 4 3 0 0.1)
-                        (sc/make-event (sc/EV-BANK-COEF) (sc/EV-FLAG-MEMBER) 5 3 0 0.75)
-                        (sc/make-event (sc/EV-BANK-COEF) (sc/EV-FLAG-MEMBER) 6 3 0 0.0)
-                        (sc/make-event (sc/EV-BANK-COEF) (sc/EV-FLAG-MEMBER) 7 3 0 0.0)
-                        (sc/make-event (sc/EV-BANK-COEF) (sc/EV-FLAG-MEMBER) 8 3 0 0.1)
-                        (sc/make-event (sc/EV-BANK-COEF) (sc/EV-FLAG-MEMBER) 9 3 0 0.05)))
-         (st0 (ref-init p 48000))
-         (st1 (ok-st (sc/sched-ring-push-n p st0 bg-full) "wb full push"))
-         (pr (run-proc-step p st1 ins 8)))
-    (list
-      (mk-scenario "whole_bank_only_policy"
-        (list "{\"op\":\"init\",\"rate\":48000,\"want_rc\":0}"
-              (cat "{\"op\":\"ring_push_n\",\"n\":6,\"events\":" (json-events bg-part nil) ",\"want_rc\":-4}")
-              (cat "{\"op\":\"ring_push_n\",\"n\":11,\"events\":" (json-events bg-full nil) ",\"want_rc\":0}")
-              (cdr pr)
-              (step-check-hdr (car pr))
-              (step-check-regions p wml (car pr)))))))
+  (list
+    (scenario "whole_bank_only_policy"
+      (->> (ses-init p)
+           (ses-raw (step-push 6 (bank-sec 2 0 (list 0.25 0.0 0.0 0.0 0.0)) -4))
+           (ses-push p (bank-sec 3 0 (list 0.25 0.0 0.0 -0.2 0.1 0.75 0.0 0.0 0.1 0.05)))
+           (ses-proc p (list (clean-signal 8 0 0 nil)) 8) (ses-check p)))))
 
 ;; Build a 3-section partial bank kernel (15 coeffs, G = 16) testing multi-section partial groups
 ;; (advancing `prev_end`) plus repeated-section and decreasing-section rejections (-4).
@@ -955,97 +526,26 @@
 
 ;; Scenario 8 (`partial_multi_u`): 2-section partial bank group + repeated/decreasing section malformed rejections.
 (def- partial-multi-scenarios ((p sc/Program)) -> (list str)
-  (let* ((wml (wl/wasm-layout-of p))
-         (ins (list (clean-signal 8 0 0 nil)))
-         (bg-multi (list (sc/make-event (sc/EV-BANK) (sc/EV-FLAG-HEAD) 0 3 11 0.0)
-                         (sc/make-event (sc/EV-BANK-COEF) (sc/EV-FLAG-MEMBER) 0 3 0 0.75)
-                         (sc/make-event (sc/EV-BANK-COEF) (sc/EV-FLAG-MEMBER) 1 3 0 0.1)
-                         (sc/make-event (sc/EV-BANK-COEF) (sc/EV-FLAG-MEMBER) 2 3 0 0.05)
-                         (sc/make-event (sc/EV-BANK-COEF) (sc/EV-FLAG-MEMBER) 3 3 0 -0.25)
-                         (sc/make-event (sc/EV-BANK-COEF) (sc/EV-FLAG-MEMBER) 4 3 0 0.1)
-                         (sc/make-event (sc/EV-BANK-COEF) (sc/EV-FLAG-MEMBER) 10 3 0 0.6)
-                         (sc/make-event (sc/EV-BANK-COEF) (sc/EV-FLAG-MEMBER) 11 3 0 0.05)
-                         (sc/make-event (sc/EV-BANK-COEF) (sc/EV-FLAG-MEMBER) 12 3 0 0.02)
-                         (sc/make-event (sc/EV-BANK-COEF) (sc/EV-FLAG-MEMBER) 13 3 0 -0.2)
-                         (sc/make-event (sc/EV-BANK-COEF) (sc/EV-FLAG-MEMBER) 14 3 0 0.08)))
-         (bg-dup (list (sc/make-event (sc/EV-BANK) (sc/EV-FLAG-HEAD) 0 2 11 0.0)
-                       (sc/make-event (sc/EV-BANK-COEF) (sc/EV-FLAG-MEMBER) 0 2 0 1.0)
-                       (sc/make-event (sc/EV-BANK-COEF) (sc/EV-FLAG-MEMBER) 1 2 0 0.0)
-                       (sc/make-event (sc/EV-BANK-COEF) (sc/EV-FLAG-MEMBER) 2 2 0 0.0)
-                       (sc/make-event (sc/EV-BANK-COEF) (sc/EV-FLAG-MEMBER) 3 2 0 0.0)
-                       (sc/make-event (sc/EV-BANK-COEF) (sc/EV-FLAG-MEMBER) 4 2 0 0.0)
-                       (sc/make-event (sc/EV-BANK-COEF) (sc/EV-FLAG-MEMBER) 0 2 0 1.0)
-                       (sc/make-event (sc/EV-BANK-COEF) (sc/EV-FLAG-MEMBER) 1 2 0 0.0)
-                       (sc/make-event (sc/EV-BANK-COEF) (sc/EV-FLAG-MEMBER) 2 2 0 0.0)
-                       (sc/make-event (sc/EV-BANK-COEF) (sc/EV-FLAG-MEMBER) 3 2 0 0.0)
-                       (sc/make-event (sc/EV-BANK-COEF) (sc/EV-FLAG-MEMBER) 4 2 0 0.0)))
-         (bg-dec (list (sc/make-event (sc/EV-BANK) (sc/EV-FLAG-HEAD) 0 2 11 0.0)
-                       (sc/make-event (sc/EV-BANK-COEF) (sc/EV-FLAG-MEMBER) 5 2 0 1.0)
-                       (sc/make-event (sc/EV-BANK-COEF) (sc/EV-FLAG-MEMBER) 6 2 0 0.0)
-                       (sc/make-event (sc/EV-BANK-COEF) (sc/EV-FLAG-MEMBER) 7 2 0 0.0)
-                       (sc/make-event (sc/EV-BANK-COEF) (sc/EV-FLAG-MEMBER) 8 2 0 0.0)
-                       (sc/make-event (sc/EV-BANK-COEF) (sc/EV-FLAG-MEMBER) 9 2 0 0.0)
-                       (sc/make-event (sc/EV-BANK-COEF) (sc/EV-FLAG-MEMBER) 0 2 0 1.0)
-                       (sc/make-event (sc/EV-BANK-COEF) (sc/EV-FLAG-MEMBER) 1 2 0 0.0)
-                       (sc/make-event (sc/EV-BANK-COEF) (sc/EV-FLAG-MEMBER) 2 2 0 0.0)
-                       (sc/make-event (sc/EV-BANK-COEF) (sc/EV-FLAG-MEMBER) 3 2 0 0.0)
-                       (sc/make-event (sc/EV-BANK-COEF) (sc/EV-FLAG-MEMBER) 4 2 0 0.0)))
-         (st0 (ref-init p 48000))
-         (st1 (ok-st (sc/sched-ring-push-n p st0 bg-multi) "pm push"))
-         (pr (run-proc-step p st1 ins 8)))
+  (let ((unit (list 1.0 0.0 0.0 0.0 0.0)))
     (list
-      (mk-scenario "partial_multi_and_order_negatives"
-        (list "{\"op\":\"init\",\"rate\":48000,\"want_rc\":0}"
-              (cat "{\"op\":\"ring_push_n\",\"n\":11,\"events\":" (json-events bg-dup nil) ",\"want_rc\":-4}")
-              (cat "{\"op\":\"ring_push_n\",\"n\":11,\"events\":" (json-events bg-dec nil) ",\"want_rc\":-4}")
-              (cat "{\"op\":\"ring_push_n\",\"n\":11,\"events\":" (json-events bg-multi nil) ",\"want_rc\":0}")
-              (cdr pr)
-              (step-check-hdr (car pr))
-              (step-check-regions p wml (car pr)))))))
+      (scenario "partial_multi_and_order_negatives"
+        (->> (ses-init p)
+             (ses-raw (step-push 11 (bank-group 2 (list (cons 0 unit) (cons 0 unit))) -4))
+             (ses-raw (step-push 11 (bank-group 2 (list (cons 5 unit) (cons 0 unit))) -4))
+             (ses-push p (bank-group 3 (list (cons 0 (list 0.75 0.1 0.05 -0.25 0.1))
+                                             (cons 10 (list 0.6 0.05 0.02 -0.2 0.08)))))
+             (ses-proc p (list (clean-signal 8 0 0 nil)) 8) (ses-check p))))))
 
 ;; Scenario 9 (`synth64` W3, 64-voice independently addressable SIMD128 synth): per-voice gate & pitch automation + split vs unsplit.
 (def- synth64-scenarios ((p sc/Program)) -> (list str)
-  (let* ((wml (wl/wasm-layout-of p))
-         (ev (list (sc/make-event (sc/EV-PARAM) (sc/EV-FLAG-SINGLE) 128 4 0 0.4)
-                   (sc/make-event (sc/EV-PARAM) (sc/EV-FLAG-SINGLE) 64 7 0 0.0)
-                   (sc/make-event (sc/EV-PARAM) (sc/EV-FLAG-SINGLE) 1 10 0 0.02)))
-         (st0 (ref-init p 48000))
-         (st1 (ok-st (sc/sched-ring-push-n p st0 ev) "w3 push"))
-         (pr (run-proc-step p st1 nil 16))
-         (sp (run-split-chunks p wml st1 nil (list 3 5 8) 0 nil)))
-    (list
-      (mk-scenario "unsplit_w3_synth64"
-        (list "{\"op\":\"init\",\"rate\":48000,\"want_rc\":0}"
-              (cat "{\"op\":\"ring_push_n\",\"n\":3,\"events\":" (json-events ev nil) ",\"want_rc\":0}")
-              (cdr pr)
-              (step-check-hdr (car pr))
-              (step-check-regions p wml (car pr))))
-      (mk-scenario "split_3_5_8_w3_synth64"
-        (append (list "{\"op\":\"init\",\"rate\":48000,\"want_rc\":0}"
-                      (cat "{\"op\":\"ring_push_n\",\"n\":3,\"events\":" (json-events ev nil) ",\"want_rc\":0}"))
-                (cdr sp))))))
+  (whole-and-split p "unsplit_w3_synth64" "split_3_5_8_w3_synth64" nil (list 3 5 8)
+    (ses-push p (list (ev-param 128 4 0.4) (ev-param 64 7 0.0) (ev-param 1 10 0.02)) (ses-init p))))
 
 ;; Scenario 10 (`comp_lim` W6, stereo lookahead compressor + limiter, latency=32): adversarial NaN/Inf + split vs unsplit.
 (def- comp-lim-scenarios ((p sc/Program)) -> (list str)
-  (let* ((wml (wl/wasm-layout-of p))
-         (ins (list (adv-signal 48 0 0 nil) (adv-signal 48 6 0 nil)))
-         (ev (list (sc/make-event (sc/EV-PARAM) (sc/EV-FLAG-SINGLE) 0 8 0 0.2)
-                   (sc/make-event (sc/EV-PARAM) (sc/EV-FLAG-SINGLE) 5 20 0 0.85)))
-         (st0 (ref-init p 48000))
-         (st1 (ok-st (sc/sched-ring-push-n p st0 ev) "w6 push"))
-         (pr (run-proc-step p st1 ins 48))
-         (sp (run-split-chunks p wml st1 ins (list 7 17 24) 0 nil)))
-    (list
-      (mk-scenario "unsplit_w6_comp_lim"
-        (list "{\"op\":\"init\",\"rate\":48000,\"want_rc\":0}"
-              (cat "{\"op\":\"ring_push_n\",\"n\":2,\"events\":" (json-events ev nil) ",\"want_rc\":0}")
-              (cdr pr)
-              (step-check-hdr (car pr))
-              (step-check-regions p wml (car pr))))
-      (mk-scenario "split_7_17_24_w6_comp_lim"
-        (append (list "{\"op\":\"init\",\"rate\":48000,\"want_rc\":0}"
-                      (cat "{\"op\":\"ring_push_n\",\"n\":2,\"events\":" (json-events ev nil) ",\"want_rc\":0}"))
-                (cdr sp))))))
+  (whole-and-split p "unsplit_w6_comp_lim" "split_7_17_24_w6_comp_lim"
+    (list (adv-signal 48 0 0 nil) (adv-signal 48 6 0 nil)) (list 7 17 24)
+    (ses-push p (list (ev-param 0 8 0.2) (ev-param 5 20 0.85)) (ses-init p))))
 
 ;; Scenario 11 (`xf_fb_loop`): crossfaded biquad inside a graph-level `NDelayInt` feedback delay loop.
 (def- xf-fb-loop-program () -> sc/Program
@@ -1061,37 +561,10 @@
 
 ;; Scenarios for `xf_fb_loop`: live crossfade + pending coalescing inside a delayed feedback cycle, split vs unsplit.
 (def- xf-fb-scenarios ((p sc/Program)) -> (list str)
-  (let* ((wml (wl/wasm-layout-of p))
-         (ins (list (clean-signal 32 1 0 nil)))
-         (ev1 (list (sc/make-event (sc/EV-BANK) (sc/EV-FLAG-HEAD) 0 4 6 0.0)
-                    (sc/make-event (sc/EV-BANK-COEF) (sc/EV-FLAG-MEMBER) 0 4 0 0.7)
-                    (sc/make-event (sc/EV-BANK-COEF) (sc/EV-FLAG-MEMBER) 1 4 0 0.05)
-                    (sc/make-event (sc/EV-BANK-COEF) (sc/EV-FLAG-MEMBER) 2 4 0 0.0)
-                    (sc/make-event (sc/EV-BANK-COEF) (sc/EV-FLAG-MEMBER) 3 4 0 -0.2)
-                    (sc/make-event (sc/EV-BANK-COEF) (sc/EV-FLAG-MEMBER) 4 4 0 0.05)))
-         (ev2 (list (sc/make-event (sc/EV-BANK) (sc/EV-FLAG-HEAD) 0 7 6 0.0)
-                    (sc/make-event (sc/EV-BANK-COEF) (sc/EV-FLAG-MEMBER) 0 7 0 0.35)
-                    (sc/make-event (sc/EV-BANK-COEF) (sc/EV-FLAG-MEMBER) 1 7 0 0.0)
-                    (sc/make-event (sc/EV-BANK-COEF) (sc/EV-FLAG-MEMBER) 2 7 0 0.0)
-                    (sc/make-event (sc/EV-BANK-COEF) (sc/EV-FLAG-MEMBER) 3 7 0 -0.1)
-                    (sc/make-event (sc/EV-BANK-COEF) (sc/EV-FLAG-MEMBER) 4 7 0 0.0)))
-         (st0 (ref-init p 48000))
-         (st1 (ok-st (sc/sched-ring-push-n p (ok-st (sc/sched-ring-push-n p st0 ev1) "xfb1") ev2) "xfb2"))
-         (pr (run-proc-step p st1 ins 32))
-         (sp (run-split-chunks p wml st1 ins (list 6 9 7 10) 0 nil)))
-    (list
-      (mk-scenario "unsplit_xf_fb_loop"
-        (list "{\"op\":\"init\",\"rate\":48000,\"want_rc\":0}"
-              (cat "{\"op\":\"ring_push_n\",\"n\":6,\"events\":" (json-events ev1 nil) ",\"want_rc\":0}")
-              (cat "{\"op\":\"ring_push_n\",\"n\":6,\"events\":" (json-events ev2 nil) ",\"want_rc\":0}")
-              (cdr pr)
-              (step-check-hdr (car pr))
-              (step-check-regions p wml (car pr))))
-      (mk-scenario "split_6_9_7_10_xf_fb_loop"
-        (append (list "{\"op\":\"init\",\"rate\":48000,\"want_rc\":0}"
-                      (cat "{\"op\":\"ring_push_n\",\"n\":6,\"events\":" (json-events ev1 nil) ",\"want_rc\":0}")
-                      (cat "{\"op\":\"ring_push_n\",\"n\":6,\"events\":" (json-events ev2 nil) ",\"want_rc\":0}"))
-                (cdr sp))))))
+  (whole-and-split p "unsplit_xf_fb_loop" "split_6_9_7_10_xf_fb_loop" (list (clean-signal 32 1 0 nil)) (list 6 9 7 10)
+    (->> (ses-init p)
+         (ses-push p (bank-sec 4 0 (list 0.7 0.05 0.0 -0.2 0.05)))
+         (ses-push p (bank-sec 7 0 (list 0.35 0.0 0.0 -0.1 0.0))))))
 
 ;; Scenario 12 (`ping_pong`): cross-coupled stereo fractional feedback delay loop.
 (def- ping-pong-program () -> sc/Program
@@ -1111,25 +584,9 @@
 
 ;; Scenarios for `ping_pong`: live delay-time modulation inside a cross-coupled fractional feedback loop.
 (def- ping-pong-scenarios ((p sc/Program)) -> (list str)
-  (let* ((wml (wl/wasm-layout-of p))
-         (ins (list (clean-signal 24 0 0 nil) (clean-signal 24 5 0 nil)))
-         (ev (list (sc/make-event (sc/EV-PARAM) (sc/EV-FLAG-SINGLE) 0 7 0 4.25)
-                   (sc/make-event (sc/EV-PARAM) (sc/EV-FLAG-SINGLE) 3 13 0 0.4)))
-         (st0 (ref-init p 48000))
-         (st1 (ok-st (sc/sched-ring-push-n p st0 ev) "pp push"))
-         (pr (run-proc-step p st1 ins 24))
-         (sp (run-split-chunks p wml st1 ins (list 5 8 11) 0 nil)))
-    (list
-      (mk-scenario "unsplit_ping_pong"
-        (list "{\"op\":\"init\",\"rate\":48000,\"want_rc\":0}"
-              (cat "{\"op\":\"ring_push_n\",\"n\":2,\"events\":" (json-events ev nil) ",\"want_rc\":0}")
-              (cdr pr)
-              (step-check-hdr (car pr))
-              (step-check-regions p wml (car pr))))
-      (mk-scenario "split_5_8_11_ping_pong"
-        (append (list "{\"op\":\"init\",\"rate\":48000,\"want_rc\":0}"
-                      (cat "{\"op\":\"ring_push_n\",\"n\":2,\"events\":" (json-events ev nil) ",\"want_rc\":0}"))
-                (cdr sp))))))
+  (whole-and-split p "unsplit_ping_pong" "split_5_8_11_ping_pong"
+    (list (clean-signal 24 0 0 nil) (clean-signal 24 5 0 nil)) (list 5 8 11)
+    (ses-push p (list (ev-param 0 7 4.25) (ev-param 3 13 0.4)) (ses-init p))))
 
 ;; LICM & hygienic unrolling regression program (`adsp_licm_hyg`): exercises:
 ;;   - genuine fresh-prefix collision (`%l_0` already present at top level -> `fresh-prefix` bumps to `%l__`),
@@ -1168,53 +625,27 @@
 
 ;; Scenarios for `adsp_licm_hyg` with mid-block parameter update verifying unrolled LICM re-hoists per segment.
 (def- licm-hyg-scenarios ((p sc/Program)) -> (list str)
-  (let* ((wml (wl/wasm-layout-of p))
-         (ins (list (clean-signal 16 2 0 nil)))
-         (ev (list (sc/make-event (sc/EV-PARAM) (sc/EV-FLAG-SINGLE) 1 6 0 1.25)))
-         (st0 (ref-init p 48000))
-         (st1 (ok-st (sc/sched-ring-push-n p st0 ev) "licm push"))
-         (pr (run-proc-step p st1 ins 16)))
-    (list
-      (mk-scenario "licm_hyg_unroll_seg"
-        (list "{\"op\":\"init\",\"rate\":48000,\"want_rc\":0}"
-              (cat "{\"op\":\"ring_push_n\",\"n\":1,\"events\":" (json-events ev nil) ",\"want_rc\":0}")
-              (cdr pr)
-              (step-check-hdr (car pr))
-              (step-check-regions p wml (car pr)))))))
+  (list (scenario "licm_hyg_unroll_seg"
+          (->> (ses-init p) (ses-push p (list (ev-param 1 6 1.25)))
+               (ses-proc p (list (clean-signal 16 2 0 nil)) 16) (ses-check p)))))
 
 ;; Scenario for `r1_sound`: two 6-frame calls (12 frames total, wrapping cap=8 delay rings & checking `_adsp_sched`)
 ;; across hostile `[qNaN, -0.0, +0.0, -Inf, +Inf, 0.5]` and `[-0.5, subnormal, +1.0, -1.0, 0.25, -0.25]`.
 (def- r1-sound-scenarios ((p sc/Program)) -> (list str)
-  (let* ((wml (wl/wasm-layout-of p))
-         (in1 (list (list (fe/f32-of-bits 2143289344) (fe/f32-of-bits 2147483648) 0.0
-                          (fe/f32-of-bits 4286578688) (fe/f32-of-bits 2139095040) 0.5)))
-         (in2 (list (list -0.5 (fe/f32-of-bits 1) 1.0 -1.0 0.25 -0.25)))
-         (st0 (ref-init p 48000))
-         (pr1 (run-proc-step p st0 in1 6))
-         (pr2 (run-proc-step p (car pr1) in2 6)))
-    (list
-      (mk-scenario "r1_sound_hostile"
-        (list "{\"op\":\"init\",\"rate\":48000,\"want_rc\":0}"
-              (cdr pr1)
-              (cdr pr2)
-              (step-check-hdr (car pr2))
-              (step-check-regions p wml (car pr2)))))))
+  (two-blocks p "r1_sound_hostile"
+    (list (fe/f32-of-bits 2143289344) (fe/f32-of-bits 2147483648) 0.0
+          (fe/f32-of-bits 4286578688) (fe/f32-of-bits 2139095040) 0.5)
+    (list -0.5 (fe/f32-of-bits 1) 1.0 -1.0 0.25 -0.25)))
+
+;; One scenario that processes the mono blocks `b1` and `b2` in a row and then checks all persistent state.
+(def- two-blocks ((p sc/Program) (name str) (b1 (list f64)) (b2 (list f64))) -> (list str)
+  (list (scenario name (->> (ses-init p) (ses-proc p (list b1) (len b1)) (ses-proc p (list b2) (len b2)) (ses-check p)))))
 
 ;; Scenario for `adsp_xf_safe`: trigger bank swap A(2^-100)->B(0.0) at frame 2 (`fade_len=2`), verify frames 0..5.
 (def- xf-safe-scenarios ((p sc/Program)) -> (list str)
-  (let* ((wml (wl/wasm-layout-of p))
-         (ev (list (sc/make-event (sc/EV-BANK) (sc/EV-FLAG-HEAD) 0 2 2 0.0)
-                   (sc/make-event (sc/EV-BANK-COEF) (sc/EV-FLAG-MEMBER) 0 2 0 0.0)))
-         (st0 (ref-init p 48000))
-         (st1 (ok-st (sc/sched-ring-push-n p st0 ev) "xf_safe push"))
-         (pr (run-proc-step p st1 (list (list 0.0 0.0 0.0 0.0 0.0 0.0)) 6)))
-    (list
-      (mk-scenario "xf_safe_flush_2_neg101"
-        (list "{\"op\":\"init\",\"rate\":48000,\"want_rc\":0}"
-              (cat "{\"op\":\"ring_push_n\",\"n\":2,\"events\":" (json-events ev nil) ",\"want_rc\":0}")
-              (cdr pr)
-              (step-check-hdr (car pr))
-              (step-check-regions p wml (car pr)))))))
+  (list (scenario "xf_safe_flush_2_neg101"
+          (->> (ses-init p) (ses-push p (bank-sec 2 0 (list 0.0)))
+               (ses-proc p (list (list 0.0 0.0 0.0 0.0 0.0 0.0)) 6) (ses-check p)))))
 
 ;; Ring-drain unguarded NaN regression (`adsp_rd_nan_u`): `SKBlock 4` writes non-canonical qNaN `0x7fc01234`
 ;; into unguarded `KState` `rd_buf[0]`, and `SKFrame` drains `rd_buf[ri]` to `out 0`; Wasm must emit `0x7fc00000`.
@@ -1244,16 +675,7 @@
 
 ;; Scenario for `adsp_rd_nan_u`: 2 blocks (8 frames) so block 0 writes `0x7fc01234` and block 1 drains canonical `0x7fc00000`.
 (def- rd-nan-u-scenarios ((p sc/Program)) -> (list str)
-  (let* ((wml (wl/wasm-layout-of p))
-         (st0 (ref-init p 48000))
-         (pr1 (run-proc-step p st0 (list (list 0.25 0.5 0.75 1.0)) 4))
-         (pr2 (run-proc-step p (car pr1) (list (list -0.25 -0.5 -0.75 -1.0)) 4)))
-    (list
-      (mk-scenario "rd_nan_canonical"
-        (list "{\"op\":\"init\",\"rate\":48000,\"want_rc\":0}"
-              (cdr pr1) (cdr pr2)
-              (step-check-hdr (car pr2))
-              (step-check-regions p wml (car pr2)))))))
+  (two-blocks p "rd_nan_canonical" (list 0.25 0.5 0.75 1.0) (list -0.25 -0.5 -0.75 -1.0)))
 
 ;; Ring-drain cursor-dependent `out 1` regression (`adsp_rd_cur_o1`): `out 1` tests `rd_cur[0] == 0`,
 ;; so frames 0..3 must emit `[1.0, 0.0, 0.0, 0.0]` rather than splatting `[1.0, 1.0, 1.0, 1.0]`.
@@ -1285,16 +707,7 @@
 
 ;; Scenario for `adsp_rd_cur_o1`: 2 blocks (8 frames) checking `out 1` = `[1, 0, 0, 0]` per block.
 (def- rd-cur-o1-scenarios ((p sc/Program)) -> (list str)
-  (let* ((wml (wl/wasm-layout-of p))
-         (st0 (ref-init p 48000))
-         (pr1 (run-proc-step p st0 (list (list 0.1 0.2 0.3 0.4)) 4))
-         (pr2 (run-proc-step p (car pr1) (list (list 0.5 0.6 0.7 0.8)) 4)))
-    (list
-      (mk-scenario "rd_cur_out1_pulse"
-        (list "{\"op\":\"init\",\"rate\":48000,\"want_rc\":0}"
-              (cdr pr1) (cdr pr2)
-              (step-check-hdr (car pr2))
-              (step-check-regions p wml (car pr2)))))))
+  (two-blocks p "rd_cur_out1_pulse" (list 0.1 0.2 0.3 0.4) (list 0.5 0.6 0.7 0.8)))
 
 ;; Multi-port `SKFrame` `const-out0` regression (`adsp_const_o2`): step 1 has `n-out = 2` (writing `SOut 0` & `SOut 1`),
 ;; while only port 0 is wired to program `out 0`; Wasm must compile without crashing and match reference bit-exact.
@@ -1317,77 +730,34 @@
 
 ;; Scenario for `adsp_const_o2`: 2 blocks (8 frames), first sets flag=1, second drains `1.0`.
 (def- const-o2-scenarios ((p sc/Program)) -> (list str)
-  (let* ((wml (wl/wasm-layout-of p))
-         (st0 (ref-init p 48000))
-         (pr1 (run-proc-step p st0 (list (list 0.25 0.0 0.0 0.0)) 4))
-         (pr2 (run-proc-step p (car pr1) (list (list -0.25 0.0 0.0 0.0)) 4)))
-    (list
-      (mk-scenario "const_o2_unused_port1"
-        (list "{\"op\":\"init\",\"rate\":48000,\"want_rc\":0}"
-              (cdr pr1) (cdr pr2)
-              (step-check-hdr (car pr2))
-              (step-check-regions p wml (car pr2)))))))
+  (two-blocks p "const_o2_unused_port1" (list 0.25 0.0 0.0 0.0) (list -0.25 0.0 0.0 0.0)))
 
-;; Run Pure-Alien `wasm_oracle_check` via thin `wasm_oracle_shim.mjs` under engine `eng-name` (looked up via `sh/which`),
-;; printing `[SKIP]` when absent and verifying all `want-mods` modules bit-exact in Pure Alien.
-(def- run-engine ((root str) (spec-path str) (eng-name str) (want-mods i64)) -> i64 (!io !fs-ro !exec)
-  (if-some (bin (sh/which eng-name))
-    (if (equal bin "")
-      (progn (print (cat "[SKIP] wasm_oracle_test: " eng-name " not found on PATH")) 0)
-      (woc/run-wasm-oracle root bin eng-name spec-path want-mods))
-    (progn (print (cat "[SKIP] wasm_oracle_test: " eng-name " not found on PATH")) 0)))
+;; Write one case: `p` emitted as shared and unshared Wasm plus the scenarios `f` builds for it.
+(def- case-of ((tdir str) (name str) (p sc/Program) (f (fn (sc/Program) (list str)))) -> str !fs
+  (build-case-json tdir name p (funcall f p)))
 
 ;; Run all oracle verification inside temporary directory `tdir`.
 (def- run-in-tmp ((root str) (tdir str)) -> i64 (!io !fs !fs-ro !exec)
-  (let* ((gm (must-lower (kw1/w1-gain-mix-graph nil)))
-         (bq (must-lower (kw1/w1-biquad8-graph nil)))
-         (sv (must-lower (kw1/w2-svf16-graph nil)))
-         (dl (must-lower (kw1/w1-delay-graph nil)))
-         (cc (core-chain-program))
-         (op (ops-unfused-program))
-         (wb (whole-bank-program))
-         (pm (partial-multi-program))
-         (w3 (kw2/w3-synth64 nil))
-         (w6 (kw2/w6-comp-lim nil))
-         (xfb (xf-fb-loop-program))
-         (pp (ping-pong-program))
-         (lh (licm-hyg-program))
-         (r1s (r1-sound-program nil))
-         (xfs (xf-safe-program nil))
-         (rdn (rd-nan-u-program))
-         (rdc (rd-cur-o1-program))
-         (co2 (const-o2-program))
-         (chunk8 (fill-ring-evs 8 0 nil))
-         (sc-full
-           (mk-scenario "ring_full_rejection"
-             (append
-               (cons "{\"op\":\"init\",\"rate\":48000,\"want_rc\":0}"
-                     (fill-ring-steps 8 chunk8 nil))
-               (list (cat "{\"op\":\"ring_push_n\",\"n\":1,\"events\":"
-                          (json-events (fill-ring-evs 1 0 nil) nil) ",\"want_rc\":-3}")))))
-         (c1 (build-case-json tdir "gain_mix" gm (append (gain-mix-scenarios gm) (list sc-full))))
-         (c2 (build-case-json tdir "biquad8" bq (biquad8-scenarios bq)))
-         (c3 (build-case-json tdir "svf16" sv (svf16-scenarios sv)))
-         (c4 (build-case-json tdir "delay" dl (delay-scenarios dl)))
-         (c5 (build-case-json tdir "core_chain" cc (core-chain-scenarios cc)))
-         (c6 (build-case-json tdir "ops_u" op (ops-u-scenarios op)))
-         (c7 (build-case-json tdir "whole_bank_u" wb (whole-bank-scenarios wb)))
-         (c8 (build-case-json tdir "partial_multi_u" pm (partial-multi-scenarios pm)))
-         (c9 (build-case-json tdir "synth64" w3 (synth64-scenarios w3)))
-         (c10 (build-case-json tdir "comp_lim" w6 (comp-lim-scenarios w6)))
-         (c11 (build-case-json tdir "xf_fb_loop" xfb (xf-fb-scenarios xfb)))
-         (c12 (build-case-json tdir "ping_pong" pp (ping-pong-scenarios pp)))
-         (c13 (build-case-json tdir "licm_hyg" lh (licm-hyg-scenarios lh)))
-         (c14 (build-case-json tdir "r1_sound" r1s (r1-sound-scenarios r1s)))
-         (c15 (build-case-json tdir "xf_safe" xfs (xf-safe-scenarios xfs)))
-         (c16 (build-case-json tdir "rd_nan_u" rdn (rd-nan-u-scenarios rdn)))
-         (c17 (build-case-json tdir "rd_cur_o1" rdc (rd-cur-o1-scenarios rdc)))
-         (c18 (build-case-json tdir "const_o2" co2 (const-o2-scenarios co2)))
-         (spec-path (sh/path-join tdir "oracle_spec.json"))
-         (_w (write-file spec-path (cat "{\"cases\":[" (join-sep (list c1 c2 c3 c4 c5 c6 c7 c8 c9 c10 c11 c12 c13 c14 c15 c16 c17 c18) "," t "") "]}\n")))
-         (_n (run-engine root spec-path "node" 36))
-         (_b (run-engine root spec-path "bun" 36)))
-    0))
+  (run-cases "wasm_oracle_test" root tdir 36
+    (list
+      (case-of tdir "gain_mix" (must-lower (kw1/w1-gain-mix-graph nil)) gain-mix-scenarios)
+      (case-of tdir "biquad8" (must-lower (kw1/w1-biquad8-graph nil)) biquad8-scenarios)
+      (case-of tdir "svf16" (must-lower (kw1/w2-svf16-graph nil)) svf16-scenarios)
+      (case-of tdir "delay" (must-lower (kw1/w1-delay-graph nil)) delay-scenarios)
+      (case-of tdir "core_chain" (core-chain-program) core-chain-scenarios)
+      (case-of tdir "ops_u" (ops-unfused-program) ops-u-scenarios)
+      (case-of tdir "whole_bank_u" (whole-bank-program) whole-bank-scenarios)
+      (case-of tdir "partial_multi_u" (partial-multi-program) partial-multi-scenarios)
+      (case-of tdir "synth64" (kw2/w3-synth64 nil) synth64-scenarios)
+      (case-of tdir "comp_lim" (kw2/w6-comp-lim nil) comp-lim-scenarios)
+      (case-of tdir "xf_fb_loop" (xf-fb-loop-program) xf-fb-scenarios)
+      (case-of tdir "ping_pong" (ping-pong-program) ping-pong-scenarios)
+      (case-of tdir "licm_hyg" (licm-hyg-program) licm-hyg-scenarios)
+      (case-of tdir "r1_sound" (r1-sound-program nil) r1-sound-scenarios)
+      (case-of tdir "xf_safe" (xf-safe-program nil) xf-safe-scenarios)
+      (case-of tdir "rd_nan_u" (rd-nan-u-program) rd-nan-u-scenarios)
+      (case-of tdir "rd_cur_o1" (rd-cur-o1-program) rd-cur-o1-scenarios)
+      (case-of tdir "const_o2" (const-o2-program) const-o2-scenarios))))
 
 ;; Main test entry: generate all 36 wasm32 modules + golden JSON oracle vectors and verify in V8 (Node) and JSC (Bun).
 (def main () -> i64 (!io !fs !fs-ro !exec !try)

@@ -9,35 +9,15 @@
 (import sh :as sh)
 (import sjson :as j)
 (import str :as s)
+(import audio_rt_host_helpers :only (find-root-at))
+(import web_worklet_checks :only (jtrue num-p to-f64 near-p))
 
 ;; Raise a descriptive error when ok is false.
 (def- chk ((ok bool) (msg str)) -> bool
   (if ok t (error (cat "[FAIL] [BROWSER] " msg))))
 
-;; True when JSON map m has key with strict JSON boolean true.
-(def- jtrue ((m (map str any)) (k str)) -> bool
-  (and (has m k) (eq (get m k) '__sjson_true)))
-
-;; Convert a JSON number (int or f64) to f64.
-(def- to-f64 ((x any)) -> f64 (if (f64p x) x (f64 (int x))))
-
-;; Inclusive f64 <= failing closed on NaN.
-(def- f64le ((a f64) (b f64)) -> bool (or (f64< a b) (f64= a b)))
-
 ;; Absolute difference between two f64 numbers.
 (def- f64-abs ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
-
-;; Walk upward from dir looking for ext/audio_rt/web/adsp_main.mjs.
-(def- find-root-up ((dir (? str))) -> str !fs-ro
-  (cond
-    ((or (null dir) (equal dir "")) ".")
-    ((sh/file-p (sh/path-join dir "ext/audio_rt/web/adsp_main.mjs")) dir)
-    (t (let ((p (sh/dirname dir))) (if (or (equal p dir) (equal p "")) "." (find-root-up p))))))
-
-;; Locate repo root from ALIEN_AUDIO_RT_ROOT or walking upward via find-root-up.
-(def- find-root ((dir (? str))) -> str (!fs-ro !exec)
-  (let ((env-r (sh/getenv "ALIEN_AUDIO_RT_ROOT")))
-    (if (and (not (null env-r)) (not (equal env-r ""))) env-r (find-root-up dir))))
 
 ;; Build the browser OfflineAudioContext AudioWorklet certification HTML page with __ADSP_MODE__ placeholder.
 (def- cert-html-template () -> str
@@ -127,11 +107,11 @@
     (let* ((want (eq-oracle-band (car freqs) (car gains)))
            (off (fx* sct 5)))
       (chk (eq (at adm sct) '__sjson_true) (cat "studio EQ band " (str sct) " not admissible (" fv ")"))
-      (chk (and (f64le (f64-abs (f64- (to-f64 (at bank off)) (at want 0))) 1.0e-6)
-                (f64le (f64-abs (f64- (to-f64 (at bank (fx+ off 1))) (at want 1))) 1.0e-6)
-                (f64le (f64-abs (f64- (to-f64 (at bank (fx+ off 2))) (at want 2))) 1.0e-6)
-                (f64le (f64-abs (f64- (to-f64 (at bank (fx+ off 3))) (at want 3))) 1.0e-6)
-                (f64le (f64-abs (f64- (to-f64 (at bank (fx+ off 4))) (at want 4))) 1.0e-6))
+      (chk (and (near-p (at bank off) (at want 0) 1.0e-6)
+                (near-p (at bank (fx+ off 1)) (at want 1) 1.0e-6)
+                (near-p (at bank (fx+ off 2)) (at want 2) 1.0e-6)
+                (near-p (at bank (fx+ off 3)) (at want 3) 1.0e-6)
+                (near-p (at bank (fx+ off 4)) (at want 4) 1.0e-6))
            (cat "studio EQ band " (str sct) " coeff mismatch (" fv ")"))
       (verify-eq-bands fv bank adm (cdr freqs) (cdr gains) (fx+ sct 1)))))
 
@@ -186,7 +166,7 @@
 (def- f64-vecs-eq-p ((a (vec any)) (b (vec any)) (i i64)) -> bool
   (and (fx= (len a) (len b))
        (or (fx>= i (len a))
-           (and (or (fixnump (at a i)) (f64p (at a i))) (or (fixnump (at b i)) (f64p (at b i)))
+           (and (num-p (at a i)) (num-p (at b i))
                 (f64= (to-f64 (at a i)) (to-f64 (at b i)))
                 (f64-vecs-eq-p a b (fx+ i 1))))))
 
@@ -196,7 +176,7 @@
        (or (fx>= i 4)
            (let ((t1 (at xs i)))
              (and (fx= (int (at t1 0)) i) (fx= (len (at t1 1)) 1056)
-                  (or (fixnump (at (at t1 1) 0)) (f64p (at (at t1 1) 0)))
+                  (num-p (at (at t1 1) 0))
                   (conv-tbls-p xs (fx+ i 1)))))))
 
 ;; True when the bundle options carry the same four tables, sample for sample.
@@ -222,13 +202,12 @@
            (cat "invalid gain_mix_64 fixture (" fv ")")))
     (chk (equal (j/jget-str v "picked" "") fv) (cat "detectVariant mismatch for " fv))
     (chk (jtrue v "gmHasIn") (cat "gain_mix missing inputGains[0] (" fv ")"))
-    (chk (and (f64le (f64-abs (f64- (to-f64 (at gmo 0)) 0.25)) 1.0e-4)
-              (f64le (f64-abs (f64- (to-f64 (at gmo 1)) 0.125)) 1.0e-4))
+    (chk (and (near-p (at gmo 0) 0.25 1.0e-4) (near-p (at gmo 1) 0.125 1.0e-4))
          (cat "gain_mix setupParams scaling failed (" fv ")"))
     (chk (fx= (int (get v "brc")) 0) (cat "studio sendBankUpdate failed (" fv ")"))
-    (chk (f64le flat-diff 1.0e-6) (cat "studio EQ boot not flat (" fv ")"))
+    (chk (near-p flat-diff 0.0 1.0e-6) (cat "studio EQ boot not flat (" fv ")"))
     (verify-eq-bands fv eq-bank (get v "eqAdm") freqs gains 0)
-    (chk (and (fx= (int (get v "eqRc")) 0) (f64le eq-diff 1.0e-4))
+    (chk (and (fx= (int (get v "eqRc")) 0) (near-p eq-diff 0.0 1.0e-4))
          (cat "studio EQ sendBankUpdate mismatch (" fv ")"))
     (chk (fx= (int (get v "prc")) 0) (cat "studio sendParamEvents failed (" fv ")"))
     (chk (and (f64= (to-f64 (get v "pkBoot")) 0.0) (f64> (to-f64 (get v "pkNote")) 1.0e-3))
@@ -253,13 +232,9 @@
   (list "index.html" "studio.css" "studio_app.mjs" "studio_worker.mjs"
         "adsp_main.mjs" "adsp_processor.mjs" "adsp_ring.mjs"))
 
-;; True when string `x` is in list `xs`.
-(def- str-in-p ((x str) (xs (list str))) -> bool
-  (cond ((null xs) nil) ((equal x (car xs)) t) (t (str-in-p x (cdr xs)))))
-
 ;; True when every element of `a` is in `b`.
 (def- str-subset-p ((a (list str)) (b (list str))) -> bool
-  (cond ((null a) t) ((str-in-p (car a) b) (str-subset-p (cdr a) b)) (t nil)))
+  (cond ((null a) t) ((not (null (member (car a) b))) (str-subset-p (cdr a) b)) (t nil)))
 
 ;; True when lists `a` and `b` represent the exact same set of unique strings.
 (def- str-set-eq-p ((a (list str)) (b (list str))) -> bool
@@ -296,6 +271,14 @@
     (let* ((k (car ks)) (e (get tbl k)))
       (collect-entry-shas tbl (cdr ks) (put-unique-sha acc k (j/jget-str e "sha256" ""))))))
 
+;; Every artifact digest that a decoded `studio_manifest.json` pins, as a validated unique `filename -> sha256` map.
+(def- manifest-shas ((man (map str any))) -> (map str str)
+  (let ((mods (get man "modules")) (wmods (get man "worker_modules")) (assets (get man "assets")))
+    (->> (map)
+         (collect-mod-shas mods (map-keys mods))
+         (collect-entry-shas wmods (map-keys wmods))
+         (collect-entry-shas assets (map-keys assets)))))
+
 ;; Verify every fetched Studio HTTP entry returned HTTP 200, valid Wasm magic, and exact non-empty 64-hex SHA-256.
 (def- verify-studio-fetches ((plan (list (pair str bool))) (chks (vec any)) (shas (map str str)) (i i64)) -> bool
   (if (null plan)
@@ -330,9 +313,7 @@
          (mkeys (map-keys mods))
          (wkeys (map-keys wmods))
          (akeys (map-keys assets))
-         (s0 (collect-mod-shas mods mkeys (map)))
-         (s1 (collect-entry-shas wmods wkeys s0))
-         (_s2 (collect-entry-shas assets akeys s1))
+         (_s (manifest-shas man))
          (m-items (collect-mod-fetches mods mkeys nil))
          (w-items (collect-named-fetches wkeys t nil))
          (a-items (collect-named-fetches akeys nil nil))
@@ -386,15 +367,7 @@
            (mdec (j/decode (j/jget-str st "manifestText" "")))
            (_md (chk (and (jtrue st "manifestOk") (eq (car mdec) 'ok)) "Studio HTTP studio_manifest.json decode failed"))
            (hman (cdr mdec))
-           (hmods (get hman "modules"))
-           (hwmods (get hman "worker_modules"))
-           (hassets (get hman "assets"))
-           (hmkeys (map-keys hmods))
-           (hwkeys (map-keys hwmods))
-           (hakeys (map-keys hassets))
-           (shas0 (collect-mod-shas hmods hmkeys (map)))
-           (shas1 (collect-entry-shas hwmods hwkeys shas0))
-           (shas (collect-entry-shas hassets hakeys shas1)))
+           (shas (manifest-shas hman)))
       (chk (jtrue st "htmlOk") "Studio index.html HTTP check failed")
       (chk (and (s/contains html "Content-Security-Policy") (not (s/contains html "frame-ancestors")))
            "Studio index.html CSP self-check failed")
@@ -402,9 +375,9 @@
                 (equal (j/jget-str st "isoCoep" "") "require-corp"))
            "Studio isolated server COOP/COEP header check failed")
       (chk (and (fx= mod-cnt 19) (fx= wrk-cnt 3)
-                (str-set-eq-p hmkeys (req-studio-mods))
-                (str-set-eq-p hwkeys (req-studio-workers))
-                (str-set-eq-p hakeys (req-studio-assets)))
+                (str-set-eq-p (map-keys (get hman "modules")) (req-studio-mods))
+                (str-set-eq-p (map-keys (get hman "worker_modules")) (req-studio-workers))
+                (str-set-eq-p (map-keys (get hman "assets")) (req-studio-assets)))
            "Studio HTTP manifest must match exact 19 DSP modules + 3 utility Wasm + 7 static assets")
       (chk (fx= (len (get st "checks")) (len splan)) "Studio fetch check count mismatch")
       (verify-studio-fetches splan (get st "checks") shas 0)
@@ -446,6 +419,7 @@
                     (if (has r "pageErrors") (j/encode (get r "pageErrors")) "")))
           (print (cat "[OK] [BROWSER:" eng ":" mode "] " (str (len chks)) " checks PASSED; RTF=" (j/encode (get r "rtf"))))))
       (verify-browser-results rs (fx+ i 1)))))
+
 ;; Probe host Chrome/Chromium binary via env vars and PATH.
 (def- find-chrome () -> str (!fs-ro !exec)
   (let* ((c1 (or (sh/getenv "CHROME_BIN") ""))
@@ -488,7 +462,7 @@
          (req-br (if (at opts 2) t nil))
          (br (str (at opts 3)))
          (sc (if (at opts 4) t nil))
-         (root (find-root (sh/cwd)))
+         (root (find-root-at (sh/cwd) "ext/audio_rt/web/adsp_main.mjs"))
          (node (or (sh/which "node") "")))
     (cond
       ((and (equal sp "") (equal sd ""))

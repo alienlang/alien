@@ -5,26 +5,27 @@
   (import sh :as sh)
   (import sjson :as j)
   (import str :as s)
-  (export run-functional-checks)
+  (export run-functional-checks jtrue num-p to-f64 near-p)
 
   ;; Raise a descriptive error when ok is false.
   (def- chk ((ok bool) (msg str)) -> bool
     (if ok t (error (cat "[FAIL] web_worklet: " msg))))
 
   ;; True when JSON map m has key with strict JSON boolean true.
-  (def- jtrue ((m (map str any)) (k str)) -> bool
+  (def jtrue ((m (map str any)) (k str)) -> bool
     (and (has m k) (eq (get m k) '__sjson_true)))
 
   ;; Convert a JSON number (int or f64) to f64.
-  (def- to-f64 ((x any)) -> f64 (if (f64p x) x (f64 (int x))))
+  (def to-f64 ((x any)) -> f64 (if (f64p x) x (f64 (int x))))
 
-  ;; Inclusive f64 <= failing closed on NaN.
-  (def- f64le ((a f64) (b f64)) -> bool (or (f64< a b) (f64= a b)))
+  ;; True for a finite JSON number. The host writes a missing, NaN or infinite value as JSON null, and a
+  ;; string or boolean keeps its own type, so all of those fail here as `typeof` plus `isFinite` would.
+  (def num-p ((x any)) -> bool (or (fixnump x) (and (f64p x) (f64= (f64- x x) 0.0))))
 
-  ;; True when floating-point value got is within tolerance tol of want.
-  (def- near-p ((got any) (want f64) (tol f64)) -> bool
-    (let ((d (f64- (to-f64 got) want)))
-      (f64le (if (f64< d 0.0) (f64- 0.0 d) d) tol)))
+  ;; True when JSON number got is within tolerance tol of want, failing closed on NaN.
+  (def near-p ((got any) (want f64) (tol f64)) -> bool
+    (let* ((d (f64- (to-f64 got) want)) (a (if (f64< d 0.0) (f64- 0.0 d) d)))
+      (or (f64< a tol) (f64= a tol))))
 
   ;; Strict JSON true, so a truthy non-boolean from the host never passes.
   (def- true-p ((x any)) -> bool (eq x '__sjson_true))
@@ -43,7 +44,7 @@
   (def- peak ((xs (vec any)) (i i64) (acc f64)) -> f64
     (if (fx>= i (len xs)) acc
       (let ((x (at xs i)))
-        (if (or (fixnump x) (f64p x))
+        (if (num-p x)
           (let* ((v (to-f64 x)) (a (if (f64< v 0.0) (f64- 0.0 v) v)))
             (peak xs (fx+ i 1) (if (f64> a acc) a acc)))
           -1.0))))
