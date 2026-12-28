@@ -761,13 +761,15 @@
          (file (if dev "alien_touch_vm_dev.wasm" "alien_touch_vm.wasm"))
          (wasm (cat tmp "/" file)))
     (check-bound-sources core (bound-sources))
+    ;; Data starts 80 bytes above the stack: the witnesses include the address of a constant table, and that is how much
+    ;; the decay animation's tables, which this bridge leaves out, took up in front of it.
     (let ((objects (append (web-leaves alien web tmp) (compile-files aux-src aux-flags tmp nil)
                            (vm-leaves alien core tmp) (core-leaves alien core tmp)
                            (compile-files core-src core-flags tmp nil)
                            (if dev (reload-leaves alien core tmp) nil))))
       (command (append (list ld "--no-entry" "--gc-sections" "--stack-first" "-z" "stack-size=262144"
                             "--strip-debug" "--compress-relocations" "--merge-data-segments"
-                            "--lto-O3" "-o" wasm) objects)))
+                            "--lto-O3" "--global-base=262224" "-o" wasm) objects)))
   (check-bound-sources core (bound-sources))
   (let* ((audited (read-file wasm))
          (stack (audit audited dev))
@@ -827,7 +829,7 @@
       ;; Remove padded LEB slots from the mixed C/Alien-S AOT module.
       (command (append (list ld "--no-entry" "--gc-sections" "--stack-first" "-z" "stack-size=262144"
                              "--strip-debug" "--compress-relocations" "--merge-data-segments" "--lto-O3"
-                             "-mllvm" "-inline-threshold=-10" (cat "--Map=" tmp "/aot_core.map") "-o" wasm)
+                             "-mllvm" "-inline-threshold=-40" (cat "--Map=" tmp "/aot_core.map") "-o" wasm)
                        (append (prefix-names "--export=am_rt_" (without "mk_effect" (rt-names (rt-exports)))) objects))))
     (check-aot-link-map (cat tmp "/aot_core.map"))
     (check-aot-exports (read-file wasm))

@@ -9,43 +9,29 @@
 /* Transitive two-space GC                                                   */
 /* ========================================================================= */
 
-#define GC_MAX_SRC 5U
-
 typedef struct {
-    const AmArena *a;
-    uint32_t      *fwd;
-    uint32_t       words;    /* 2: (nursery, old) forwarding pair; 1: old only */
-    bool           is_code;
-    bool           is_old;
-} GcSrc;
-
-typedef struct {
-    AmApp    *app;
     AmArena  *nur;           /* destination nursery (reset) */
     AmArena  *old;           /* destination old space */
     size_t    old_base;      /* first destination byte inside old */
     bool      major;
-    GcSrc     src[GC_MAX_SRC];
-    uint32_t  nsrc;
     AmExecCtx vctx;          /* provenance validation over source spaces */
+    uint32_t *fwd[AM_CTX_MAX_SPACES]; /* the forwarding table of each source space */
     int       err;
 } Gc;
 
-static void gc_add_src(Gc *g, const AmArena *a, uint32_t *fwd, uint32_t words, bool is_code,
-                       bool is_old, bool clear) {
-    GcSrc *s = &g->src[g->nsrc++];
-    s->a = a;
-    s->fwd = fwd;
-    s->words = words;
-    s->is_code = is_code;
-    s->is_old = is_old;
-    if (clear) am_memset(fwd, 0, (a->used / 8U) * (size_t)words * sizeof(uint32_t));
-    g->vctx.spaces[g->vctx.nspaces++] = a;
+static bool gc_is_old(const AmArena *a) { return a->arena_id == AM_ARENA_OLD_0 || a->arena_id == AM_ARENA_OLD_1; }
+
+/* A source word has a (nursery, old) pair of forwarding words, or one in the old space, unused in a minor step. */
+static void gc_add_src(Gc *g, const AmArena *a, uint32_t *fwd) {
+    uint32_t i = g->vctx.nspaces++;
+    g->vctx.spaces[i] = a;
+    g->fwd[i] = fwd;
+    size_t words = gc_is_old(a) ? (g->major ? 1U : 0U) : 2U;
+    am_memset(fwd, 0, a->used / 8U * words * sizeof(uint32_t));
 }
 
 static void gc_setup(Gc *g, AmApp *app, bool major) {
     am_memset(g, 0, sizeof(*g));
-    g->app = app;
     g->major = major;
     g->nur = &app->nursery[1U - app->state_active];
     am_arena_reset(g->nur);
@@ -58,19 +44,17 @@ static void gc_setup(Gc *g, AmApp *app, bool major) {
         g->old = old_src;
         g->old_base = old_src->used;
     }
-    g->vctx.app = app;
-    g->vctx.arena = NULL;
-    gc_add_src(g, &app->frame, app->fwd_frame, 2U, false, false, true);
-    gc_add_src(g, &app->nursery[app->state_active], app->fwd_nursery, 2U, false, false, true);
-    gc_add_src(g, &app->code[0].str_arena, app->fwd_code[0], 2U, true, false, true);
+    gc_add_src(g, &app->frame, app->fwd_frame);
+    gc_add_src(g, &app->nursery[app->state_active], app->fwd_nursery);
+    gc_add_src(g, &app->code[0].str_arena, app->fwd_code[0]);
 #ifndef AM_RT_AOT_ONLY
     /* Under ALIEN_TOUCH_AOT_ONLY / AM_WASM_AOT_ONLY slot 1 is never loaded and
      * its str_arena is zero-sized with NULL fwd_code[1]; skip the empty source. */
     if (app->fwd_code[1] != NULL) {
-        gc_add_src(g, &app->code[1].str_arena, app->fwd_code[1], 2U, true, false, true);
+        gc_add_src(g, &app->code[1].str_arena, app->fwd_code[1]);
     }
 #endif
-    gc_add_src(g, old_src, app->fwd_old, 1U, false, true, major);
+    gc_add_src(g, old_src, app->fwd_old);
 }
 
 static AmObjHdr *gc_copy(Gc *g, AmArena *dst, const AmObjHdr *h, uint16_t flags) {
@@ -94,45 +78,26 @@ static AmVal gc_fwd_val(const AmArena *dst, uint32_t word, AmValTag tag) {
 static AmVal gc_evac(Gc *g, AmVal v, bool force_old) {
     if (g->err != 0 || !am_val_is_ptr(v)) return v;
     AmValTag tag = am_val_tag(v);
-    if (tag == AM_TAG_VNODE) {
-        g->err = AM_ERR_INVALID;
-        return AM_NIL;
-    }
-    AmObjHdr *h = am_val_obj(&g->vctx, v, tag);
+    AmObjHdr *h = tag == AM_TAG_VNODE ? NULL : am_val_obj(&g->vctx, v, tag);
     if (h == NULL) {
         g->err = AM_ERR_INVALID;
         return AM_NIL;
     }
-    GcSrc *s = NULL;
-    for (uint32_t i = 0; i < g->nsrc; ++i) {
-        if (am_arena_contains(g->src[i].a, h, 8U)) {
-            s = &g->src[i];
-            break;
-        }
-    }
-    if (s == NULL) {
-        g->err = AM_ERR_INVALID;
-        return AM_NIL;
-    }
-    size_t off = (size_t)((const uint8_t *)h - s->a->base);
+    uint32_t i = 0; /* am_val_obj has found h in one of the spaces */
+    while (!am_arena_contains(g->vctx.spaces[i], h, 8U)) ++i;
+    const AmArena *s = g->vctx.spaces[i];
+    bool is_old = gc_is_old(s), is_code = s->arena_id == AM_ARENA_CODE;
+    size_t off = (size_t)((const uint8_t *)h - s->base);
     size_t idx = off / 8U;
-    if (s->is_old) {
-        if (!g->major) {
-            /* committed old-gen objects stay put; never reference speculative copies */
-            if (off >= g->old_base) g->err = AM_ERR_INVALID;
-            return v;
-        }
-        uint32_t *slot = &s->fwd[idx];
-        if (*slot != 0U) return gc_fwd_val(g->old, *slot, tag);
-        AmObjHdr *c = gc_copy(g, g->old, h, (uint16_t)((h->flags & AM_OBJ_FLAG_FROZEN) | AM_OBJ_AGE_MASK));
-        if (c == NULL) return AM_NIL;
-        *slot = (uint32_t)(((const uint8_t *)c - g->old->base) / 8U) + 1U;
-        return am_val_make_ptr(c, tag);
+    if (is_old && !g->major) {
+        /* committed old-gen objects stay put; never reference speculative copies */
+        if (off >= g->old_base) g->err = AM_ERR_INVALID;
+        return v;
     }
     uint16_t age = am_obj_age(h);
-    bool frozen = !s->is_code && (h->flags & AM_OBJ_FLAG_FROZEN) != 0U;
-    bool to_old = force_old || frozen || (!s->is_code && age >= AM_OBJ_PROMOTE_AGE);
-    uint32_t *slot = &s->fwd[idx * 2U + (to_old ? 1U : 0U)];
+    bool frozen = !is_code && (h->flags & AM_OBJ_FLAG_FROZEN) != 0U;
+    bool to_old = is_old || force_old || frozen || (!is_code && age >= AM_OBJ_PROMOTE_AGE);
+    uint32_t *slot = &g->fwd[i][is_old ? idx : idx * 2U + (to_old ? 1U : 0U)];
     AmArena *dst = to_old ? g->old : g->nur;
     if (*slot != 0U) return gc_fwd_val(dst, *slot, tag);
     uint16_t fl = to_old
@@ -144,29 +109,12 @@ static AmVal gc_evac(Gc *g, AmVal v, bool force_old) {
     return am_val_make_ptr(c, tag);
 }
 
+/* A pair is laid out as a vector of two, and a struct as one whose first word is its tag and field count. */
 static void gc_scan(Gc *g, AmObjHdr *h, bool in_old) {
-    switch (h->kind_tag) {
-        case AM_TAG_PAIR: {
-            AmPairObj *p = (AmPairObj *)h;
-            p->car = gc_evac(g, p->car, in_old);
-            p->cdr = gc_evac(g, p->cdr, in_old);
-            break;
-        }
-        case AM_TAG_VEC: {
-            AmVal *e = am_vec_elems(h);
-            uint32_t n = am_vec_count(h);
-            for (uint32_t i = 0; i < n && g->err == 0; ++i) e[i] = gc_evac(g, e[i], in_old);
-            break;
-        }
-        case AM_TAG_STRUCT: {
-            AmStructObj *s = (AmStructObj *)h;
-            AmVal *f = am_struct_fields(s);
-            for (uint32_t i = 0; i < s->field_count && g->err == 0; ++i) f[i] = gc_evac(g, f[i], in_old);
-            break;
-        }
-        default:
-            break;
-    }
+    AmVal *e = am_vec_elems(h);
+    uint32_t n = h->kind_tag == AM_TAG_STR ? 0U : am_vec_count(h);
+    if (h->kind_tag == AM_TAG_STRUCT) { ++e; --n; }
+    for (uint32_t i = 0; i < n && g->err == 0; ++i) e[i] = gc_evac(g, e[i], in_old);
 }
 
 static int gc_run(AmApp *app, AmVal root, bool major, AmVal *out) {
@@ -175,17 +123,15 @@ static int gc_run(AmApp *app, AmVal root, bool major, AmVal *out) {
     app->gc_runs += 1U;
     AmVal r = gc_evac(&g, root, false);
     size_t ns = 0, os = g.old_base;
-    while (g.err == 0 && (ns < g.nur->used || os < g.old->used)) {
-        while (g.err == 0 && ns < g.nur->used) {
-            AmObjHdr *h = (AmObjHdr *)(void *)(g.nur->base + ns);
-            ns += am_obj_total_bytes(h);
-            gc_scan(&g, h, false);
-        }
-        while (g.err == 0 && os < g.old->used) {
-            AmObjHdr *h = (AmObjHdr *)(void *)(g.old->base + os);
-            os += am_obj_total_bytes(h);
-            gc_scan(&g, h, true);
-        }
+    /* The nursery drains first. Scanning the old space only copies into the old space. */
+    while (g.err == 0) {
+        bool in_old = ns >= g.nur->used;
+        const AmArena *a = in_old ? g.old : g.nur;
+        size_t *at = in_old ? &os : &ns;
+        if (*at >= a->used) break;
+        AmObjHdr *h = (AmObjHdr *)(void *)(a->base + *at);
+        *at += am_obj_total_bytes(h);
+        gc_scan(&g, h, in_old);
     }
     if (g.err != 0) return g.err;
     *out = r;
