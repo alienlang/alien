@@ -197,14 +197,14 @@
       -> !strbuf
     (push-u64x2! (push-u16! (push-u16! (push-u32! sb st-name) (fxor st-info (fxshl st-other 8))) st-shndx) st-val st-sz))
 
-  ;; Serialize all ordered symbols into `.symtab`: exported entries are STB_GLOBAL + STV_HIDDEN (2), the rest are local.
-  (def- emit-syms! ((sb !strbuf) (ordered (list ObjSym)) (offs (map str i64))) -> !strbuf
+  ;; Serialize all ordered symbols into `.symtab` with running string-table offsets.
+  (def- emit-syms! ((sb !strbuf) (ordered (list ObjSym)) (off i64)) -> !strbuf
     (if (null ordered) sb
-      (let* ((s (car ordered)) (no (or (map-get offs (objsym-name s)) 0))
+      (let* ((s (car ordered)) (nm (objsym-name s))
              (text (fx= (objsym-sec s) (SEC-TEXT))) (glb (objsym-exported s)))
-        (emit-syms! (push-sym! sb no (fxor (if glb 16 0) (if text 2 1)) (if glb 2 0) (if text 1 2)
+        (emit-syms! (push-sym! sb off (fxor (if glb 16 0) (if text 2 1)) (if glb 2 0) (if text 1 2)
                                (objsym-offset s) (objsym-size s))
-                    (cdr ordered) offs))))
+                    (cdr ordered) (fx+ off (fx+ (len nm) 1))))))
 
   ;; Serialize all `Elf64_Rela` entries (24 bytes each).
   (def- emit-relas! ((sb !strbuf) (rels (list ObjReloc)) (idxs (map str i64))) -> !strbuf
@@ -264,13 +264,14 @@
                ((str1 !strbuf) (if has-mx (push-cstr! str0 "$x") str0))
                (md-off (strbuf-len str1))
                ((str2 !strbuf) (if has-md (push-cstr! str1 "$d") str1))
+               (str-off (strbuf-len str2))
                (st-res (build-object-strtab nil ordered (fx+ 1 n-map) str2 (map) (map)))
                (strtab (car st-res))
                ;; Build `.symtab`: null symbol + AAELF64 mapping symbols + locals + globals.
                ((st0 !strbuf) (push-sym! (strbuf-new (fx* 24 (fx+ (fx+ 1 n-map) (len ordered)))) 0 0 0 0 0 0))
                ((st1 !strbuf) (if has-mx (push-sym! st0 1 0 0 1 0 0) st0))
                ((st2 !strbuf) (if has-md (push-sym! st1 md-off 0 0 2 0 0) st1))
-               (symtab (strbuf-to-str (emit-syms! st2 ordered (car (cdr st-res)))))
+               (symtab (strbuf-to-str (emit-syms! st2 ordered str-off)))
                (relatab (strbuf-to-str (emit-relas! (strbuf-new (fx* 24 (len rels))) rels (cdr (cdr st-res)))))
                (shstrtab (make-shstrtab))
                (off-rodata (align-up (fx+ 64 (len text)) rodata-align))

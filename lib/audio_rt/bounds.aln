@@ -53,6 +53,12 @@
           ((equal (varinfo-name (car env)) n) (car env))
           (t (lookup (cdr env) n))))
 
+  ;; The (index . VarInfo) of the first n in env, or nil (index keys the affine terms).
+  (def- lookup-id ((env (list VarInfo)) (n str) (idx i64)) -> (? (pair i64 VarInfo))
+    (cond ((null env) nil)
+          ((equal (varinfo-name (car env)) n) (cons idx (car env)))
+          (t (lookup-id (cdr env) n (fx+ idx 1)))))
+
   ;; True when trips is a valid trip count: 1 to 2^31 - 1.
   (def- trips-ok-p ((trips i64)) -> bool (and (fx>= trips 1) (fx<= trips (INT32-MAX))))
 
@@ -68,8 +74,8 @@
        (if (and (in32-p lo) (in32-p hi) (fx<= lo hi)) (modular-error env a)
          (cat "clamp bounds " (str lo) " " (str hi) " are not 32-bit values with lo <= hi")))))
 
-  ;; One term of an affine form: a key ("v:<name>" for a loop counter, or "m:<n>" for the n-th modular node), its coefficient, and the range of the value it multiplies.
-  (struct Term (key str) (coeff int) (lo int) (hi int))
+  ;; One term of an affine form: a key (variable index for a loop counter, -1-n for the n-th modular node), its coefficient, and the range of the value it multiplies.
+  (struct Term (key i64) (coeff int) (lo int) (hi int))
 
   ;; An affine form: a constant plus terms with distinct keys and nonzero coefficients.
   (struct Aff (c int) (terms (list Term)))
@@ -95,7 +101,7 @@
   ;; Add term x into ts, combining it with a term of the same key and dropping a zero coefficient.
   (def- add-term ((ts (list Term)) (x Term)) -> (list Term)
     (cond ((null ts) (if (= (term-coeff x) 0) nil (list x)))
-          ((equal (term-key (car ts)) (term-key x))
+          ((fx= (term-key (car ts)) (term-key x))
            (let ((cc (+ (term-coeff (car ts)) (term-coeff x))))
              (if (= cc 0) (cdr ts) (cons (make-term (term-key x) cc (term-lo x) (term-hi x)) (cdr ts)))))
           (t (cons (car ts) (add-term (cdr ts) x)))))
@@ -121,12 +127,12 @@
     (match e
       ((ir/IConst c) (if (in32-p c) (res/Ok (make-affr (make-aff c nil) n)) (res/Err (cat "constant " (str c) " is not a 32-bit value"))))
       ((ir/IVar v)
-       (let ((vi (lookup env v)))
-         (cond ((null vi) (res/Err (cat "unknown index variable '" v "'")))
-               ((varinfo-data-p vi) (res/Err (cat "data integer '" v "' is used outside mask or clamp_s")))
-               ((not (trips-ok-p (varinfo-trips vi))) (res/Err (cat "loop counter '" v "' has an invalid trip count")))
-               ((fx= (varinfo-trips vi) 1) (res/Ok (make-affr (make-aff 0 nil) n)))
-               (t (res/Ok (make-affr (make-aff 0 (list (make-term (cat "v:" v) 1 0 (fx- (varinfo-trips vi) 1)))) n))))))
+       (let ((hit (lookup-id env v 0)))
+         (cond ((null hit) (res/Err (cat "unknown index variable '" v "'")))
+               ((varinfo-data-p (cdr hit)) (res/Err (cat "data integer '" v "' is used outside mask or clamp_s")))
+               ((not (trips-ok-p (varinfo-trips (cdr hit)))) (res/Err (cat "loop counter '" v "' has an invalid trip count")))
+               ((fx= (varinfo-trips (cdr hit)) 1) (res/Ok (make-affr (make-aff 0 nil) n)))
+               (t (res/Ok (make-affr (make-aff 0 (list (make-term (car hit) 1 0 (fx- (varinfo-trips (cdr hit)) 1)))) n))))))
       ((ir/IAdd a b)
        (match (affine env a n)
          ((res/Err m) (res/Err m))
@@ -145,7 +151,7 @@
   (def- modular-node ((env (list VarInfo)) (e ir/IExpr) (lo i64) (hi i64) (n i64)) -> (res/Result AffR str)
     (let ((err (modular-error env e)))
       (if (equal err "")
-        (res/Ok (make-affr (make-aff 0 (list (make-term (cat "m:" (str n)) 1 lo hi))) (fx+ n 1)))
+        (res/Ok (make-affr (make-aff 0 (list (make-term (fx- -1 n) 1 lo hi))) (fx+ n 1)))
         (res/Err err))))
 
   ;; The narrowed fixnum of an exact integer known to be a 32-bit value.
@@ -194,13 +200,14 @@
       (if (null r)
         (list (cat ctx ": unknown region '" rname "'"))
         (let ((count (ir/region-count r))
-              (eb (ir/elem-bytes (ir/region-elem r))))
+              (eb (ir/elem-bytes (ir/region-elem r)))
+              (se (straddle-error idx w)))
           (cond
             ((not (elem-ok-p ty (ir/region-elem r)))
              (list (cat ctx ": a " (ir/ty-name ty) " access to " (ir/elem-name (ir/region-elem r)) " region '" rname "'")))
             ((fx> w count) (list (cat ctx ": a " (str w) "-lane access to " (str count) "-element region '" rname "'")))
-            ((not (equal (straddle-error idx w) ""))
-             (list (cat ctx ": vector access to '" rname "': " (straddle-error idx w))))
+            ((not (equal se ""))
+             (list (cat ctx ": vector access to '" rname "': " se)))
             (t (match (iexpr-range env idx)
                  ((res/Err m) (list (cat ctx ": index into '" rname "': " m)))
                  ((res/Ok rg)
