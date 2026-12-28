@@ -2160,10 +2160,10 @@
          (enc (if tsan-p (append enc0 (list (xa-fs-tsan-collect-exts prepped is-x64 t))) enc0)))
     (list prepped has-oob (nth 1 lay-res) enc (nth 0 lay-res) (nth 2 lay-res) ext-set-enc)))
 
-;; Public wrappers over `xa-fs-compile-backend` and `xa-fs-opt-lmod` for `src/comp/xa_fs_s3_p3.aln`.
+;; Public wrappers over `xa-fs-compile-backend` and `xa-fs-opt-lmod-raw` for `src/comp/xa_fs_s3_p3.aln`.
 (def xa-fs-compile-backend-pub (lmod leaves priv-m cfg ro-pack ext-leaves ext-set)
   (xa-fs-compile-backend lmod leaves priv-m cfg ro-pack ext-leaves ext-set))
-(def xa-fs-opt-lmod-pub (m0 o2-p opt-size is-x64 is-wasm) (xa-fs-opt-lmod m0 o2-p opt-size is-x64 is-wasm))
+(def xa-fs-opt-lmod-pub (m0 o2-p opt-size is-x64 is-wasm) (xa-s3-v256-post-if is-x64 (xa-fs-opt-lmod-raw m0 o2-p opt-size is-x64 is-wasm)))
 
 ;; Assemble all requested output `(path . bytes)` pairs before any file is written.
 (def- xa-fs-build-outputs (cfg structs leaves lfuncs prepped has-oob lay enc ro-pack flat-ir total-sz ext-leaves ext-set sctx)
@@ -2540,17 +2540,17 @@
 
 ;; Run freestanding AIR-L optimization (`-O2` attaches `loop-opt` + `no-loop-vec` and deduplicates/hoists imm64 constants;
 ;; `-Os` also stamps `opt-size` on module and function attrs so size-expanding passes and loop pads stay off). Loop versioning
-;; runs last and cleans up after itself: `xa-air-opt-l-mod` must not see its slow loops again.
-(def- xa-fs-opt-lmod (m00 o2-p opt-size is-x64 is-wasm)
+;; runs last and cleans up after itself: `xa-air-opt-l-mod` must not see its slow loops again. The result has no `vzeroupper` yet.
+(def- xa-fs-opt-lmod-raw (m00 o2-p opt-size is-x64 is-wasm)
   (let* ((m0 (if is-x64 (xa-s3-v256-pre-mod m00) m00)) (ma0 (xa-air-mod-attrs m0))
          (ma1 (if (and opt-size (not (xa-air-v-has-attr-p ma0 "opt-size"))) (cons "opt-size" ma0) ma0))
          (m1 (if o2-p (xa-air-mk-mod (xa-air-mod-name m0) (xa-air-mod-data m0) (xa-fs-tag-o2-fns (xa-air-mod-funcs m0) opt-size nil) ma1) m0))
          (opt (xa-air-opt-l-mod m1))
          (lmod0 (if (xa-air-err-p opt) (error (cat "freestanding AIR-L opt failed: " (str (cdr opt)))) (cdr opt)))
          (lmod1 (if (and o2-p (not opt-size)) (car (xa-fs-s3-licm-mod lmod0)) lmod0)))
-    (xa-s3-v256-post-if is-x64 (if (and o2-p (not is-wasm))
+    (if (and o2-p (not is-wasm))
       (xa-air-mk-mod (xa-air-mod-name lmod1) (xa-air-mod-data lmod1) (xa-fs-hoist-imm64-fns (xa-air-mod-funcs lmod1) is-x64 nil) (xa-air-mod-attrs lmod1))
-      lmod1))))
+      lmod1)))
 
 ;; Assemble requested `wasm32-none` outputs (`--out-obj`, optional `--emit-header`, optional `--emit-symmap`).
 (def- xa-fs-build-wasm-outputs (cfg structs leaves wr)
@@ -2607,12 +2607,12 @@
          (routines (xa-s3-v512-add-probe (car exp-r) pmode)) (cg-info (cdr exp-r))
          (m0 (xa-fs-s3-mark-fpu-xfer-mod (xa-air-rt-lower-mod "freestanding" routines (if is-wasm td isa))))
          (_brv (if allow-br (xa-fs-p3-verify-airl-scc-depth m0 cg-info) t))
-         (lmod0 (xa-fs-opt-lmod m0 o2-p opt-size is-x64 is-wasm))
+         (lmodr (xa-fs-opt-lmod-raw m0 o2-p opt-size is-x64 is-wasm)) (lmod0 (xa-s3-v256-post-if is-x64 lmodr))
          (vr (xa-air-verify-mod-driver-opts lmod0 t nil (cdr hw)))
          (_vchk (if (car vr) t (error (cat "freestanding AIR verify failed: " (xa-air-drv-join-errs (nth 1 vr) "")))))
          (priv-m (xa-fs-audit-lmod lmod0 isa (xa-fs-tsan-seed-set (xa-fs-add-ext-leaf-set ext-leaves (xa-air-sroa-defs-dsts leaves (map))) (vec-ref cfg 42)) (nth 3 ro-pack)
                    (xa-fs-s3-hw-isr-set leaves (map)) allow-priv allow-fp hw (vec-ref cfg 31) (xa-tgt-apple-p td)))
-         (cr (xa-fs-p3-compile-with-inline lmod0 leaves priv-m cfg (if is-wasm (xa-fs-s3-wasm-ro-raw ro-raw sctx) ro-raw) ro-pack
+         (cr (xa-fs-p3-compile-with-inline lmodr lmod0 leaves priv-m cfg (if is-wasm (xa-fs-s3-wasm-ro-raw ro-raw sctx) ro-raw) ro-pack
                is-wasm o2-p opt-size allow-fp trap-mode trap-sym (xa-fs-p3-collect-leaf-addrs forms) (if is-wasm (xa-fs-s3-wasm-hb-src-p sctx) nil)
                ext-leaves ext-set))
          (lmod (nth 0 cr)) (leaves-f (nth 1 cr)) (cres (nth 2 cr))

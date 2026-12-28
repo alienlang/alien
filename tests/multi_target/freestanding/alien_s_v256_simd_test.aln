@@ -10,6 +10,7 @@
 ;;;      f32 and f64 values live than there are registers, and the startup probe beside bounded recursion or under a `v512` leaf.
 ;;;   6. Fail-closed compiler errors, and MIR mutations (guard, flag word, its address, vzeroupper on a live vector, calls and
 ;;;      conditional jumps, op 276 spelling) the verifier must reject.
+;;;   7. Contract leaves that `-Os` inlines into a loop: exact lanes at -O1, -O2 and -Os, and unguarded calls refused at each.
 
 (import sh :as sh)
 (import str :as s)
@@ -666,6 +667,88 @@
     (run-fail "verifier rejects: dump without --allow-fp-simd" "requires --allow-fp-simd" (list irv "--target" "x86-64-linux" "--strict-unpriv" "--air-file" m))
     (run-mir-rows irv d (read-file m) (append (mir-rows) (append (flow-rows) (append (slot-rows) (append (flag-rows) (spell-rows))))))))
 
+;; ---- 7. Contract leaves inlined into loops ----
+
+;; Modules `(name source output)`: `-Os` inlines the contract leaf `wide` into the loop of `f`, next to its `vzeroupper` and constant.
+;; `large` has the same constant in the loop, `kept` a vector that lives across calls which aren't inlined, `v512` 512-bit vectors.
+(def- loop-mods () -> (list any)
+  (let* ((hd "((d (ptr u8 mut)) (x (ptr u8)) (") (init "(def p_init ((off i64)) -> i64 (cpu-features-init! off) (return (cpu-probe-avx2-fma)))\n")
+         (wide (cat init "(def- wide " hd "i i64)) -> i64 (attrs avx2-fma)\n"
+                 "  (v256-storeu-i256 d i (v256-add-i32 (v256-loadu-i256 x i) (v256-set1-i32 42)))\n  (return 0))\n"))
+         (far (cat "(def- far " hd "i i64)) -> i64 (attrs avx2-fma)\n  (if (> i 4096) (return 1))\n"
+                (cat-n 4 (lambda ((j i64)) -> str
+                  (cat "  (v256-storeu-i256 d (+ i " (str (fx+ 256 (fx* 32 j))) ") (v256-add-i32 (v256-loadu-i256 x i) (v256-set1-i32 " (str j) ")))\n"))) "  (return 0))\n"))
+         (f (lambda ((has str) (body str)) -> str (cat "(def f " hd "n i64)) -> i64\n  (let ((i i64 0) (s i64 0))\n    (if (" has ")\n      " body ")\n    (return s)))\n"))))
+    (list
+      (list "small" (cat wide (funcall f "cpu-has-avx2-fma" "(progn (while (< i n) (call-leaf wide d x i) (set! i (+ i 32))))")) (cat (lanes 52 16) (lanes 0 0)))
+      (list "large"
+        (cat wide far (funcall f "cpu-has-avx2-fma"
+          "(progn (set! s (call-leaf far d x 0))\n        (while (< i n) (call-leaf wide d x i)
+          (v256-storeu-i256 d (+ i 64) (v256-add-i32 (v256-loadu-i256 d i) (v256-set1-i32 42))) (set! i (+ i 32)))
+        (set! s (+ s (call-leaf far d x 32))))")) (cat (lanes 52 16) (lanes 94 16)))
+      (list "kept"
+        (cat wide far (funcall f "cpu-has-avx2-fma"
+          "(let ((k i32x8 (v256-loadu-i256 x 0)))\n        (while (< i n) (call-leaf wide d x i) (set! s (+ s (call-leaf far d x i))) (set! i (+ i 32)))
+        (set! s (+ s (call-leaf far d x 32))) (v256-storeu-i256 d 64 (v256-add-i32 k (v256-set1-i32 42))))")) (cat (lanes 52 16) (lanes 52 8)))
+      (list "v512"
+        (cat init "(def- wide " hd "i i64)) -> i64 (attrs avx512)\n  (v512-storeu-i512! d i (v512-add-i32 (v512-loadu-i512 x i) (v512-set1-i32 42)))\n  (return 0))\n"
+          (funcall f "cpu-has-avx512" "(progn (set! s 1) (while (< i n) (call-leaf wide d x i) (set! i (+ i 64))))")) (cat (lanes 52 16) (lanes 0 0))))))
+
+;; C driver of every module: the nonzero lanes that `f` stored, 16 to a row, or `skip` without the CPU feature.
+(def- loop-c () -> str
+  (string-join
+    '("#include <stdint.h>" "#include <stdio.h>" "int64_t p_init(int64_t), f(uint8_t *, const uint8_t *, int64_t);" "int main(void) {"
+      "  static int32_t x[128], d[256];" "  for (int i = 0; i < 128; i++) x[i] = 10 + 10 * i;" "  const int64_t avx2 = p_init(0);"
+      "  f((uint8_t *)d, (uint8_t *)x, 64);" "  if (!avx2 || !d[0]) return puts(\"skip\") < 0;"
+      "  for (int i = 0; i < 32; i++) {" "    if (d[i]) printf(\" %d\", d[i]);" "    if (i % 16 == 15) puts(\"\");" "  }" "  return 0;" "}") "\n"))
+
+;; Lanes `from`, `from + 10`, ... of an output row.
+(def- lanes ((from i64) (n i64)) -> str (cat (cat-n n (lambda ((i i64)) -> str (cat " " (str (fx+ from (fx* 10 i)))))) "\n"))
+
+;; Module whose contract leaf copies 128 bits and has no wide operation; `guard` is the CPU check in front of its call, or "".
+(def- narrow-src ((feat str) (guard str)) -> str
+  (cat "(def ini ((off i64)) -> i64 (cpu-features-init! off) (return 0))\n"
+    "(def- cp ((d (ptr u8 mut)) (x (ptr u8))) -> i64 (attrs " feat ") (put-v128! d 0 (load-v128 x 0)) (return 0))\n"
+    "(def f ((d (ptr u8 mut)) (x (ptr u8))) -> i64 " (if (equal guard "") "" (cat "(if (not " guard ") (return 1)) ")) "(return (call-leaf cp d x)))\n"))
+
+;; Arguments that compile and verify `src` at level `opt`.
+(def- loop-argv ((alien str) (irv str) (opt str) (src str) (out str)) -> (list str)
+  (list alien "--target" "x86-64-linux" opt "--allow-fp-simd" "--allow-static-mut" "--file" src "--out-obj" out
+        "--verify-ir" "--ir-verify-bin" irv))
+
+;; Rows `(feature check unguarded-call-error)` of the narrow contract leaves.
+(def- narrow-rows () -> (list any)
+  '(("avx2-fma" "(cpu-has-avx2-fma)" "call-leaf to (attrs avx2-fma) leaf cp outside") ("avx512" "(cpu-has-avx512)" "needs AVX-512 but no CPU check proves it")))
+
+;; Each narrow leaf must be refused without its check at `opt`, and accepted behind it.
+(def- run-narrow ((alien str) (irv str) (d str) (opt str) (rows (list any))) -> bool (!io !fs !exec)
+  (if (null rows) t
+    (let* ((r (car rows)) (feat (nth 0 r)) (p (cat d "/narrow.als")) (argv (loop-argv alien irv opt p (cat d "/narrow.o"))))
+      (write-file p (narrow-src feat ""))
+      (run-fail (cat "rejects " opt ": unguarded call to a 128-bit (attrs " feat ") leaf") (nth 2 r) argv)
+      (write-file p (narrow-src feat (nth 1 r)))
+      (run-ok (cat "accepts " opt ": guarded call to a 128-bit (attrs " feat ") leaf") argv)
+      (run-narrow alien irv d opt (cdr rows)))))
+
+;; Compile, verify and run the modules `ms` at `opt`, comparing every lane. AVX-512 may be missing (`skip`).
+(def- run-loops ((alien str) (irv str) (cc str) (d str) (opt str) (ms (list any))) -> bool (!io !fs !exec)
+  (if (null ms) t
+    (let* ((m (car ms)) (lbl (cat "inlined loop " (nth 0 m) " " opt)) (base (cat d "/loop" opt)) (src (cat d "/loop.als")) (o (cat base ".o")))
+      (write-file src (nth 1 m))
+      (run-ok (cat lbl ": compile + verify-ir") (loop-argv alien irv opt src o))
+      (if (equal cc "") nil
+        (progn
+          (run-ok (cat lbl ": link") (list cc "-std=gnu11" "-O1" (cat d "/loop.c") o "-o" base))
+          (let ((out (run-ok (cat lbl ": run") (list base))))
+            (cond ((equal out "skip\n") (print (cat "[SKIP] " lbl ": missing CPU feature")))
+                  ((equal out (nth 2 m)) (ck (cat lbl ": exact lanes") t))
+                  (t (error (cat "[FAIL] " lbl ": wrong lanes\n" out)))))))
+      (run-loops alien irv cc d opt (cdr ms)))))
+
+;; Run section 7 at level `opt`.
+(def- run-inlined ((alien str) (irv str) (cc str) (d str) (opt str)) -> bool (!io !fs !exec)
+  (progn (run-loops alien irv cc d opt (loop-mods)) (run-narrow alien irv d opt (narrow-rows))))
+
 ;; Run the whole suite.
 (def xa-cli-main () -> i64 (!io !fs !exec !try)
   (let ((alien (env-file-or "ALIEN_CLI_BIN" "./build/alien")) (irv (env-file-or "ALIEN_IR_VERIFY_BIN" "./build/alien-ir-verify"))
@@ -690,6 +773,8 @@
                (m1 (build-run alien irv cc d "mix" "-O1")) (m2 (build-run alien irv cc d "mix" "-O2")) (m3 (build-run alien irv cc d "mix" "-Os")))
           (if (and (not (equal cc "")) (not (and r1 r2 r3 k1 k2 k3 p1 p2 p3 t1 t2 t3 m1 m2 m3))) (print "[SKIP] AVX2 path: this CPU lacks AVX2, FMA or F16C") nil))
         (check-vzu d)
+        (write-file (cat d "/loop.c") (loop-c))
+        (run-inlined alien irv cc d "-O1") (run-inlined alien irv cc d "-O2") (run-inlined alien irv cc d "-Os")
         (run-probe-mods alien irv d (probe-mods))
         (write-file (cat d "/image.als") (cl-src))
         (run-ok "contract leaf in an ELF image"

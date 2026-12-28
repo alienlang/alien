@@ -1088,7 +1088,8 @@ Both freestanding bare-metal compilation and direct mechanized Lean 4 extraction
     - **Loads and stores:** `(v256-loadu-{f32,f64,i256} p i)` and `(v256-storeu-{f32,f64,i256} p i v)` check all 32 bytes.
       The `f32`/`f64` forms take a `(slice|ptr f32|f64)` indexed by element, and every form takes `u8` indexed by byte; the
       `i256` forms take any element type.
-    - **Constants:** `v256-set1-{f32,f64,i64,i32,i16,i8}`, `v256-setzero-{f32,f64,i256}`. Constant splats move out of loops.
+    - **Constants:** `v256-set1-{f32,f64,i64,i32,i16,i8}`, `v256-setzero-{f32,f64,i256}`. Constant splats move out of loops
+      that make no calls.
     - **Float:** `v256-{add,sub,mul,min,max,and,or,xor,andnot}-{f32,f64}`, `v256-fmadd-{f32,f64}` (`a * b + c`, rounded
       once), `v256-movemask-{f32,f64}`. `min` and `max` return the second operand on NaN and on zeros of either sign.
     - **Integer:** `v256-{add,sub}-{i32,i64}`, `v256-mullo-i32`, `v256-{min,max}-{i32,i16}`, `v256-cmpgt-{i64,i32,i16}`,
