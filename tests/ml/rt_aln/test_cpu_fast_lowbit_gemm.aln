@@ -1,0 +1,509 @@
+;;; Standalone suite for cpu.fast_lowbit_gemm: parity with the reference verbs, then a single-thread timing report.
+;;; build/alien -O2 --lib-dir lib --lib-dir ext/ml/rt_aln --file tests/ml/rt_aln/test_cpu_fast_lowbit_gemm.aln \
+;;;   --link-exe <test-bin> --link-lib dl --link-lib pthread --link-lib m
+;;; Timings are printed, never asserted: the host is shared and the process is not pinned.
+
+(import cpu.fast_lowbit_gemm :as fast)
+(import cpu.rt_iface :as rt)
+(import cpu.simd_kernels :as sk)
+(import cpu.bf16 :as bf)
+(import cpu.fp8 :as fp8)
+(import cpu.quant_extra :as qx)
+(import str :as s)
+
+;; Stops the executable on the first mismatch.
+(def- check ((ok bool) (label str)) -> i64
+  (if ok 0 (error (cat "fast low-bit GEMM test failed: " label))))
+
+;; Unwraps a runtime result, keeping its error code in the failure text.
+(def- need ((r (pair sym any)) (label str)) -> any
+  (if (eq (car r) 'ok) (cdr r)
+    (error (cat label ": " (rt/rterr-code (cdr r)) " " (rt/rterr-msg (cdr r))))))
+
+;; Allocates a zeroed host tensor.
+(def- tensor ((st rt/RtState) (dt i64) (shape (list i64))) -> rt/TensorSlot !ffi
+  (need (rt/rt-tensor-alloc! st dt shape nil) "allocate"))
+
+;; Handle text for verb arguments.
+(def- h ((x rt/TensorSlot)) -> str (str (rt/tensorslot-handle x)))
+;; Host pointer of a tensor.
+(def- p ((x rt/TensorSlot)) -> i64 (rt/tensorslot-host-ptr x))
+
+;; Dispatches a verb that returns one tensor and checks the result's dtype and shape.
+(def- call ((reg rt/VerbRegistry) (st rt/RtState) (verb str) (args (list str)) (dt i64) (shape (list i64))) -> rt/TensorSlot (!ffi !dyn)
+  (let ((x (need (rt/rt-tensor-get st (need (rt/verb-dispatch reg st verb args) verb)) verb)))
+    (check (and (fx= (rt/tensorslot-dtype x) dt) (equal (rt/tensorslot-shape x) shape)) (cat verb " metadata"))
+    x))
+
+;; ---- Inputs ----
+
+;; Deterministic 20-bit pseudo-random value for element i of a stream.
+(def- rnd ((i i64) (seed i64)) -> i64
+  (let* ((x (fxand (fx+ (fx* i 1103515245) (fx* (fx+ seed 1) 40503)) 2147483647))
+         (y (fxand (fx* (fxxor x (fxshr x 13)) 1664525) 2147483647)))
+    (fxshr (fxxor y (fxshr y 15)) 11)))
+
+;; Half-integers in [-3.5, 3.5]: every sum in this suite is exact in f32.
+(def- half-int ((r i64)) -> f64 (f64* 0.5 (f64 (fx- (fxmod r 15) 7))))
+
+;; Byte operands: every finite E4M3FN code, exact half-integers, all int8 values, or only -128.
+(def- byte-at ((kind sym) (r i64)) -> i64
+  (let ((b (fxand r 255)))
+    (cond
+      ((eq kind 'half) (fp8/encode-e4m3 (half-int r)))
+      ((eq kind 'min) 128)
+      ((and (eq kind 'e4m3) (fx= (fxand b 127) 127)) (fx- b 1))
+      (t b))))
+
+;; bf16 operands: exact half-integers, or random signs and mantissas over 2^-8..2^7 with some zeros and subnormals.
+(def- bf16-at ((kind sym) (r i64)) -> i64
+  (cond
+    ((eq kind 'half) (fxshr (f64->f32-bits (half-int r)) 16))
+    ((fx= (fxmod r 17) 0) (fxand (fxshr r 4) 32895))
+    (t (fx+ (fxshl (fxand r 1) 15) (fx+ (fxshl (fx+ 119 (fxand (fxshr r 8) 15)) 7) (fxand (fxshr r 1) 127))))))
+
+;; Fills a u8 or bf16 operand.
+(def- fill! ((x rt/TensorSlot) (kind sym) (seed i64) (i i64)) -> rt/TensorSlot !ffi
+  (if (fx= i (rt/tensorslot-numel x)) x
+    (let ((r (rnd i seed)))
+      (if (fx= (rt/tensorslot-dtype x) (rt/DT-U8))
+        (ffi-write-u8 (p x) i (byte-at kind r))
+        (ffi-write-u16 (p x) (fx* i 2) (bf16-at kind r)))
+      (fill! x kind seed (fx+ i 1)))))
+
+;; Fills positive f32 scales: powers of two, or values that use the whole mantissa.
+(def- fill-scale! ((x rt/TensorSlot) (dyadic bool) (seed i64) (i i64)) -> rt/TensorSlot !ffi
+  (if (fx= i (rt/tensorslot-numel x)) x
+    (let ((r (rnd i seed)))
+      (ffi-write-f32 (p x) (fx* i 4)
+        (if dyadic (f64/ (f64 (fxshl 1 (fxand r 7))) 16.0) (f64/ (f64 (fx+ r 1)) 700001.0)))
+      (fill-scale! x dyadic seed (fx+ i 1)))))
+
+;; Copies an operand with every sign bit cleared.
+(def- abs-copy ((src rt/TensorSlot) (dst rt/TensorSlot) (i i64)) -> rt/TensorSlot !ffi
+  (if (fx= i (rt/tensorslot-numel src)) dst
+    (progn
+      (if (fx= (rt/tensorslot-dtype src) (rt/DT-U8))
+        (ffi-write-u8 (p dst) i (fxand (ffi-read-u8 (p src) i) 127))
+        (ffi-write-u16 (p dst) (fx* i 2) (fxand (ffi-read-u16 (p src) (fx* i 2)) 32767)))
+      (abs-copy src dst (fx+ i 1)))))
+
+;; Allocates and runs abs-copy.
+(def- abs-of ((st rt/RtState) (x rt/TensorSlot)) -> rt/TensorSlot !ffi
+  (abs-copy x (tensor st (rt/tensorslot-dtype x) (rt/tensorslot-shape x)) 0))
+
+;; ---- Comparisons ----
+
+;; f32 element i.
+(def- f32-at ((x rt/TensorSlot) (i i64)) -> f64 !ffi (ffi-read-f32 (p x) (fx* i 4)))
+
+;; Requires identical f32 bits, or NaN on both sides.
+(def- same! ((got rt/TensorSlot) (want rt/TensorSlot) (label str) (i i64)) -> i64 !ffi
+  (if (fx= i (rt/tensorslot-numel want)) 0
+    (let ((g (f32-at got i)) (w (f32-at want i)))
+      (if (or (fx= (ffi-read-u32 (p got) (fx* i 4)) (ffi-read-u32 (p want) (fx* i 4)))
+              (and (not (f64= g g)) (not (f64= w w))))
+        (same! got want label (fx+ i 1))
+        (error (cat label " cell " (str i) ": got " (f64->str g) ", want " (f64->str w)))))))
+
+;; Requires equality or |got - want| < rel * mag + own * |want|, where mag is the product of the absolute operands.
+(def- close! ((got rt/TensorSlot) (want rt/TensorSlot) (mag rt/TensorSlot) (rel f64) (own f64) (label str) (i i64)) -> i64 !ffi
+  (if (fx= i (rt/tensorslot-numel want)) 0
+    (let* ((g (f32-at got i)) (w (f32-at want i)) (d (f64- g w))
+           (tol (f64+ (f64* rel (f32-at mag i)) (f64* own (if (f64< w 0.0) (f64- 0.0 w) w)))))
+      (if (or (f64= d 0.0) (and (f64> d (f64- 0.0 tol)) (f64< d tol)))
+        (close! got want mag rel own label (fx+ i 1))
+        (error (cat label " cell " (str i) ": got " (f64->str g) ", want " (f64->str w) ", tol " (f64->str tol)))))))
+
+;; ---- Independent model of the depth-slab contract ----
+
+;; Reads one operand element as f64.
+(def- load ((x rt/TensorSlot) (i i64)) -> f64 !ffi
+  (if (fx= (rt/tensorslot-dtype x) (rt/DT-U8))
+    (fp8/decode-e4m3 (ffi-read-u8 (p x) i))
+    (f32-bits->f64 (fxshl (ffi-read-u16 (p x) (fx* i 2)) 16))))
+
+;; One cell with a single scale: an f64 sum per 1024 of depth, folded into a running f32.
+(def- model-cell ((a rt/TensorSlot) (b rt/TensorSlot) (ai i64) (as i64) (bi i64) (bs i64) (q i64) (k i64) (alpha f64) (sum f64) (c f64)) -> f64 !ffi
+  (cond
+    ((or (fx= q k) (and (fx> q 0) (fx= (fxand q 1023) 0) (not (f64= sum 0.0))))
+     (let ((c2 (f32-round (f64+ (f64* alpha sum) c))))
+       (if (fx= q k) c2 (model-cell a b ai as bi bs q k alpha 0.0 c2))))
+    (t (model-cell a b ai as bi bs (fx+ q 1) k alpha
+                   (f64+ sum (f64* (load a (fx+ ai (fx* q as))) (load b (fx+ bi (fx* q bs))))) c))))
+
+;; Fills w[m,n] from model-cell.
+(def- model! ((w rt/TensorSlot) (a rt/TensorSlot) (b rt/TensorSlot) (ta bool) (tb bool) (n i64) (k i64) (alpha f64) (i i64)) -> rt/TensorSlot !ffi
+  (if (fx= i (rt/tensorslot-numel w)) w
+    (let ((r (fx/ i n)) (c (fxmod i n)) (m (car (rt/tensorslot-shape w))))
+      (ffi-write-f32 (p w) (fx* i 4)
+        (model-cell a b (if ta r (fx* r k)) (if ta m 1) (if tb (fx* c k) c) (if tb 1 n) 0 k alpha 0.0 0.0))
+      (model! w a b ta tb n k alpha (fx+ i 1)))))
+
+;; ---- Parity ----
+
+;; Shapes (m n k): units, odd sizes, both sides of the 128 and 256 block edges, and depths around 128 and 1024.
+(def- ALL-SHAPES () -> (list (list i64))
+  '((1 1 1) (3 5 7) (1 9 128) (17 33 129) (130 3 257) (2 131 40) (257 259 33) (256 4 256) (3 2 1024) (4 5 1025) (5 3 2051) (257 3 1025) (3 258 1025)))
+
+;; The four transpose layouts.
+(def- ALL-LAYOUTS () -> (list str) (list "NN" "NT" "TN" "TT"))
+
+;; True when operand j (0 = A, 1 = B) of a layout is transposed.
+(def- trans? ((layout str) (j i64)) -> bool (fx= (byte layout j) 84))
+
+;; Runs f over every shape and layout.
+(def- each-case ((shapes (list (list i64))) (layouts (list str)) (f (fn (i64 i64 i64 str) i64 (!ffi !dyn)))) -> i64 (!ffi !dyn)
+  (cond
+    ((null shapes) 0)
+    ((null layouts) (each-case (cdr shapes) (ALL-LAYOUTS) f))
+    (t (let ((d (car shapes)))
+         (f (car d) (cadr d) (nth 2 d) (car layouts))
+         (each-case shapes (cdr layouts) f)))))
+
+;; Case label for failures.
+(def- where ((verb str) (m i64) (n i64) (k i64) (layout str) (kind any)) -> str
+  (cat verb " " (str m) "x" (str n) "x" (str k) ":" layout ":" (str kind)))
+
+;; Physical shape of an operand given its logical one.
+(def- stored ((flip bool) (r i64) (c i64)) -> (list i64) (if flip (list c r) (list r c)))
+
+;; bf16 reference result widened to f32.
+(def- bf16-ref ((reg rt/VerbRegistry) (st rt/RtState) (args (list str)) (shape (list i64))) -> rt/TensorSlot (!ffi !dyn)
+  (call reg st "CPU_BF16_CAST_TO_F32" (list (h (call reg st "CPU_BF16_GEMM" args (rt/DT-BF16) shape))) (rt/DT-F32) shape))
+
+;; Exact inputs must narrow to the reference bits. Random inputs must match the slab model bit for bit, and the
+;; reference within its own rounding: one f32 step per depth step plus the bf16 narrowing.
+(def- bf16-case ((reg rt/VerbRegistry) (st rt/RtState) (m i64) (n i64) (k i64) (layout str)) -> i64 (!ffi !dyn)
+  (let* ((ta (trans? layout 0)) (tb (trans? layout 1)) (shape (list m n)) (dt (rt/DT-BF16)) (f32 (rt/DT-F32))
+         (flags (list (if ta "1" "0") (if tb "1" "0")))
+         (a (tensor st dt (stored ta m k))) (b (tensor st dt (stored tb k n)))
+         (args (append (list (h a) (h b)) flags)))
+    (fill! a 'half 1 0)
+    (fill! b 'half 2 0)
+    (let* ((got (call reg st "CPU_BF16_GEMM_FAST" args f32 shape))
+           (cut (call reg st "CPU_BF16_CAST_FROM_F32" (list (h got)) dt shape)))
+      (same! (call reg st "CPU_BF16_CAST_TO_F32" (list (h cut)) f32 shape) (bf16-ref reg st args shape)
+             (where "BF16" m n k layout 'half) 0))
+    (fill! a 'random 3 0)
+    (fill! b 'random 4 0)
+    (let ((got (call reg st "CPU_BF16_GEMM_FAST" args f32 shape)) (at (where "BF16" m n k layout 'random)))
+      (same! got (model! (tensor st f32 shape) a b ta tb n k 1.0 0) (cat at " model") 0)
+      (close! got (bf16-ref reg st args shape)
+              (bf16-ref reg st (append (list (h (abs-of st a)) (h (abs-of st b))) flags) shape)
+              (f64* (f64 (fx+ k 4)) 0.00000006) 0.004 at 0))))
+
+;; One FP8 operand and scale combination against FP8_GEMM_CPU. Scalar scales up to K = 1024 and exact inputs must
+;; match bit for bit; otherwise the slab roundings stay below 2^-22 of the absolute product.
+(def- fp8-scales ((reg rt/VerbRegistry) (st rt/RtState) (a rt/TensorSlot) (b rt/TensorSlot) (m i64) (n i64) (k i64)
+                  (layout str) (kind sym) (ab bool) (bb bool)) -> i64 (!ffi !dyn)
+  (let* ((blocks (fx/ (fx+ k 127) 128)) (f32 (rt/DT-F32)) (shape (list m n)) (exact (eq kind 'half))
+         (sa (fill-scale! (tensor st f32 (if ab (list m blocks) (list))) exact 5 0))
+         (sb (fill-scale! (tensor st f32 (if bb (list n blocks) (list 1))) exact 6 0))
+         (tail (list (h sa) (h sb) (str m) (str n) (str k) layout))
+         (args (append (list (h a) (h b)) tail))
+         (at (cat (where "FP8" m n k layout kind) (if ab ":a-blocks" "") (if bb ":b-blocks" "")))
+         (got (call reg st "FP8_GEMM_CPU_FAST" args f32 shape)) (want (call reg st "FP8_GEMM_CPU" args f32 shape)))
+    (if (not (or ab bb))
+      (same! got (model! (tensor st f32 shape) a b (trans? layout 0) (trans? layout 1) n k
+                         (f64* (f32-at sa 0) (f32-at sb 0)) 0) (cat at " model") 0) 0)
+    (if (or exact (and (fx<= k 1024) (not ab) (not bb)))
+      (same! got want at 0)
+      (close! got want (call reg st "FP8_GEMM_CPU" (append (list (h (abs-of st a)) (h (abs-of st b))) tail) f32 shape)
+              0.0000002384185791015625 0.0 at 0))))
+
+;; All scale combinations for one shape and layout, over exact and arbitrary finite codes.
+(def- fp8-case ((reg rt/VerbRegistry) (st rt/RtState) (m i64) (n i64) (k i64) (layout str)) -> i64 (!ffi !dyn)
+  (let* ((a (tensor st (rt/DT-U8) (stored (trans? layout 0) m k))) (b (tensor st (rt/DT-U8) (stored (trans? layout 1) k n)))
+        (go (lambda (kind)
+              (progn
+                (fill! a kind 7 0)
+                (fill! b kind 8 0)
+                (fp8-scales reg st a b m n k layout kind nil nil)
+                (fp8-scales reg st a b m n k layout kind t nil)
+                (fp8-scales reg st a b m n k layout kind nil t)
+                (fp8-scales reg st a b m n k layout kind t t)))))
+    (go 'half)
+    (go 'e4m3)))
+
+;; W8A8 has one layout and must match its reference bit for bit for every input.
+(def- w8a8-case ((reg rt/VerbRegistry) (st rt/RtState) (m i64) (n i64) (k i64) (kind sym)) -> i64 (!ffi !dyn)
+  (let* ((f32 (rt/DT-F32)) (a (fill! (tensor st (rt/DT-U8) (list m k)) kind 9 0)) (w (fill! (tensor st (rt/DT-U8) (list n k)) kind 10 0))
+         (sa (fill-scale! (tensor st f32 (list m)) nil 11 0)) (sw (fill-scale! (tensor st f32 (list n)) nil 12 0))
+         (y0 (tensor st f32 (list m n))) (y1 (tensor st f32 (list m n))) (dims (list (str m) (str n) (str k)))
+         (ins (list (h a) (h w) (h sa) (h sw))))
+    ;; Zero scales are legal and also show up as whole zero rows.
+    (if (fx> m 1) (ffi-write-f32 (p sa) 4 0.0) 0)
+    (sk/simd-fill-f32 (p y1) -7.0 (fx* m n))
+    (need (rt/verb-dispatch reg st "QUANT_W8A8_GEMM" (append ins (cons (h y0) dims))) "W8A8 reference")
+    (need (rt/verb-dispatch reg st "QUANT_W8A8_GEMM_FAST" (append ins (cons (h y1) dims))) "W8A8 fast")
+    (same! y1 y0 (where "W8A8" m n k "NT" kind) 0)))
+
+;; Runs w8a8-case over random int8 operands of every shape.
+(def- w8a8-cases ((reg rt/VerbRegistry) (st rt/RtState) (shapes (list (list i64)))) -> i64 (!ffi !dyn)
+  (if (null shapes) 0
+    (let ((d (car shapes)))
+      (w8a8-case reg st (car d) (cadr d) (nth 2 d) 'int8)
+      (w8a8-cases reg st (cdr shapes)))))
+
+;; ---- Edges ----
+
+;; K = 0 stores zeros in every layout, and empty outputs keep their shape.
+(def- empty-cases ((reg rt/VerbRegistry) (st rt/RtState) (layouts (list str))) -> i64 (!ffi !dyn)
+  (if (null layouts) 0
+    (let ((ta (trans? (car layouts) 0)) (tb (trans? (car layouts) 1)) (dt (rt/DT-BF16)))
+      (let ((go (lambda (m n k)
+              (let* ((a (tensor st dt (stored ta m k))) (b (tensor st dt (stored tb k n)))
+                     (out (call reg st "CPU_BF16_GEMM_FAST" (list (h a) (h b) (if ta "1" "0") (if tb "1" "0")) (rt/DT-F32) (list m n))))
+                (same! out (tensor st (rt/DT-F32) (list m n)) "empty product" 0)))))
+        (go 3 5 0)
+        (go 0 5 4)
+        (go 3 0 4)
+        (go 0 0 0))
+      (empty-cases reg st (cdr layouts)))))
+
+;; NaN and infinity reach exactly the cells they reach in the reference verbs.
+(def- special-cases ((reg rt/VerbRegistry) (st rt/RtState)) -> i64 (!ffi !dyn)
+  (let* ((a (fill! (tensor st (rt/DT-BF16) (list 6 9)) 'half 13 0)) (b (fill! (tensor st (rt/DT-BF16) (list 9 7)) 'half 14 0))
+         (args (list (h a) (h b))) (shape (list 6 7)))
+    (ffi-write-u16 (p a) (fx* 2 10) 32704)
+    (ffi-write-u16 (p a) (fx* 2 30) 32640)
+    (ffi-write-u16 (p b) (fx* 2 25) 65408)
+    (same! (call reg st "CPU_BF16_GEMM_FAST" args (rt/DT-F32) shape) (bf16-ref reg st args shape) "BF16 specials" 0))
+  (let* ((a (fill! (tensor st (rt/DT-U8) (list 6 9)) 'half 15 0)) (b (fill! (tensor st (rt/DT-U8) (list 9 7)) 'half 16 0))
+         (one (tensor st (rt/DT-F32) (list))) (shape (list 6 7)) (args (list (h a) (h b) (h one) (h one) "6" "7" "9")))
+    (ffi-write-f32 (p one) 0 1.0)
+    (ffi-write-u8 (p a) 10 127)
+    (ffi-write-u8 (p b) 25 255)
+    (same! (call reg st "FP8_GEMM_CPU_FAST" args (rt/DT-F32) shape) (call reg st "FP8_GEMM_CPU" args (rt/DT-F32) shape) "FP8 specials" 0)))
+
+;; Requires elements [i, e) of a guarded buffer to still hold the fill value.
+(def- untouched! ((x rt/TensorSlot) (i i64) (e i64) (label str)) -> i64 !ffi
+  (if (fx>= i e) 0
+    (progn
+      (check (f64= (f32-at x i) -77.0) (cat label " wrote outside its output at " (str i)))
+      (untouched! x (fx+ i 1) e label))))
+
+;; Calls each exported kernel on an output framed by 16 guard elements. With K = 0 the output, dirty from the guard
+;; fill, must become zero.
+(def- guard-case ((st rt/RtState) (m i64) (n i64) (k i64)) -> i64 (!ffi !dyn)
+  (let* ((mn (fx* m n)) (f32 (rt/DT-F32)) (u8 (rt/DT-U8)) (buf (tensor st f32 (list (fx+ mn 32)))) (c (fx+ (p buf) 64))
+         (a (fill! (tensor st u8 (list m k)) 'half 17 0)) (b (fill! (tensor st u8 (list n k)) 'half 18 0))
+         (x (fill! (tensor st (rt/DT-BF16) (list m k)) 'half 17 0)) (y (fill! (tensor st (rt/DT-BF16) (list k n)) 'half 18 0))
+         (sa (fill-scale! (tensor st f32 (list m)) t 1 0)) (sb (fill-scale! (tensor st f32 (list n)) t 2 0))
+         (go (lambda (label (run (fn () any (!ffi !dyn))))
+               (progn
+                 (sk/simd-fill-f32 (p buf) -77.0 (fx+ mn 32))
+                 (need (run) label)
+                 (untouched! buf 0 16 label)
+                 (untouched! buf (fx+ mn 16) (fx+ mn 32) label)
+                 (if (fx= k 0) (check (f64= (sk/simd-dot-f32 c c mn) 0.0) (cat label " K = 0")) 0)))))
+    (go "fast-bf16-gemm!" (lambda () (fast/fast-bf16-gemm! st nil nil m n k (p x) (p y) c)))
+    (go "fast-fp8-e4m3-gemm!" (lambda () (fast/fast-fp8-e4m3-gemm! st nil t m n k (p a) (p b) (p sa) 0 (p sb) 0 c)))
+    (go "fast-fp8-e4m3-gemm! blocks" (lambda () (fast/fast-fp8-e4m3-gemm! st nil t m n k (p a) (p b) (p sa) 1 (p sb) 1 c)))
+    (go "fast-w8a8-gemm!" (lambda () (fast/fast-w8a8-gemm! st m n k (p a) (p b) (p sa) (p sb) c)))))
+
+;; Runs the fast verb and its reference on the same bad call and requires the same error code from both.
+(def- same-error ((reg rt/VerbRegistry) (st rt/RtState) (verb str) (args (list str)) (code str)) -> i64 (!ffi !dyn)
+  (let ((r0 (rt/verb-dispatch reg st verb args)) (r1 (rt/verb-dispatch reg st (cat verb "_FAST") args)))
+    (check (and (eq (car r0) 'err) (equal (rt/rterr-code (cdr r0)) code)) (cat verb " reference expected " code))
+    (check (and (eq (car r1) 'err) (equal (rt/rterr-code (cdr r1)) code)) (cat verb "_FAST expected " code))))
+
+;; Malformed calls fail like the reference verbs and allocate nothing.
+(def- error-cases ((reg rt/VerbRegistry) (st rt/RtState)) -> i64 (!ffi !dyn)
+  (let* ((f32 (rt/DT-F32)) (u8 (rt/DT-U8)) (x (tensor st (rt/DT-BF16) (list 2 3))) (v (tensor st (rt/DT-BF16) (list 3)))
+         (q (tensor st u8 (list 2 2))) (one (fill-scale! (tensor st f32 (list)) t 1 0)) (zero (tensor st f32 (list)))
+         (sv (tensor st f32 (list 2))) (neg (tensor st f32 (list 2))) (y (tensor st f32 (list 2 2)))
+         (bf "CPU_BF16_GEMM") (fp "FP8_GEMM_CPU") (w8 "QUANT_W8A8_GEMM") (d2 (list "2" "2" "2"))
+         (fpq (list (h q) (h q) (h one) (h one)))
+         (wargs (lambda (s1 s2 out dims) (append (list (h q) (h q) (h s1) (h s2) (h out)) dims)))
+         (next (fx+ 1 (rt/tensorslot-handle y))))
+    (ffi-write-f32 (p neg) 0 -1.0)
+    (same-error reg st bf (list (h x)) "ERR_INVALID_ARG")
+    (same-error reg st bf (list (h x) (h x) "1") "ERR_INVALID_ARG")
+    (same-error reg st bf (list (h x) (h x) "0" "2") "ERR_INVALID_ARG")
+    (same-error reg st bf (list (h x) "999999") "ERR_NOT_FOUND")
+    (same-error reg st bf (list (h q) (h x)) "ERR_DTYPE")
+    (same-error reg st bf (list (h x) (h v)) "ERR_SHAPE")
+    (same-error reg st bf (list (h x) (h x)) "ERR_SHAPE")
+    (same-error reg st fp fpq "ERR_INVALID_ARG")
+    (same-error reg st fp (append fpq (list "2" "2" "0")) "ERR_INVALID_ARG")
+    (same-error reg st fp (append fpq (list "2" "2" "2" "XY")) "ERR_INVALID_ARG")
+    (same-error reg st fp (append fpq (list "2" "2" "2" "NN" "i32")) "ERR_DTYPE")
+    (same-error reg st fp (append fpq (list "2" "3" "2")) "ERR_SHAPE")
+    (same-error reg st fp (append (list (h x) (h q) (h one) (h one)) d2) "ERR_DTYPE")
+    (same-error reg st fp (append (list (h q) (h q) (h zero) (h one)) d2) "ERR_INVALID_ARG")
+    (same-error reg st fp (append (list (h q) (h q) (h one) (h sv)) d2) "ERR_SHAPE")
+    (same-error reg st fp (append (list (h q) (h q) (h q) (h one)) d2) "ERR_DTYPE")
+    (same-error reg st w8 (wargs sv sv y (list "2" "2")) "ERR_INVALID_ARG")
+    (same-error reg st w8 (wargs sv sv y (list "2" "2" "0")) "ERR_SHAPE")
+    (same-error reg st w8 (wargs sv sv y (list "2" "2" "131072")) "ERR_INVALID_ARG")
+    (same-error reg st w8 (wargs sv sv y (list "2" "2" "3")) "ERR_SHAPE")
+    (same-error reg st w8 (wargs sv sv sv d2) "ERR_SHAPE")
+    (same-error reg st w8 (wargs neg sv y d2) "ERR_INVALID_ARG")
+    ;; The fast FP8 verb has no bf16 output, unlike its reference.
+    (let ((r (rt/verb-dispatch reg st "FP8_GEMM_CPU_FAST" (append fpq (list "2" "2" "2" "NN" "bf16")))))
+      (check (and (eq (car r) 'err) (equal (rt/rterr-code (cdr r)) "ERR_DTYPE")) "fast FP8 rejects bf16 output"))
+    (check (fx= (rt/tensorslot-handle (tensor st u8 (list))) next) "failed calls allocate nothing")))
+
+;; Requires ERR_INVALID_ARG from each call and an output frame that still holds the fill value.
+(def- refuse-all ((buf rt/TensorSlot) (calls (list (pair str (fn () any (!ffi !dyn)))))) -> i64 (!ffi !dyn)
+  (if (null calls) 0
+    (let ((label (car (car calls))) (r ((cdr (car calls)))))
+      (check (and (eq (car r) 'err) (equal (rt/rterr-code (cdr r)) "ERR_INVALID_ARG")) (cat label " expected ERR_INVALID_ARG"))
+      (untouched! buf 0 (rt/tensorslot-numel buf) label)
+      (refuse-all buf (cdr calls)))))
+
+;; Negative dimensions, bad block counts and sizes that wrap around 2^61, straight into the exported kernels. These
+;; used to return ok with the output unwritten. The addresses are real but tiny.
+(def- bounds-cases ((st rt/RtState)) -> i64 (!ffi !dyn)
+  (let* ((buf (tensor st (rt/DT-F32) (list 32))) (in (p (tensor st (rt/DT-F32) (list 32)))) (c (p buf)) (top 1152921504606846975)
+         (bf (lambda (label m n k) (cons (cat "bf16 " label) (lambda () (fast/fast-bf16-gemm! st nil nil m n k in in c)))))
+         (fp (lambda (label m n k na nb)
+               (cons (cat "fp8 " label) (lambda () (fast/fast-fp8-e4m3-gemm! st nil nil m n k in in in na in nb c)))))
+         (w8 (lambda (label m n k) (cons (cat "w8a8 " label) (lambda () (fast/fast-w8a8-gemm! st m n k in in in in c)))))
+         (each-kernel (lambda (label m n k) (refuse-all buf (list (bf label m n k) (fp label m n k 0 0) (w8 label m n k))))))
+    (sk/simd-fill-f32 c -77.0 32)
+    (each-kernel "m = -5" -5 1 1)
+    (each-kernel "n = -5" 1 -5 1)
+    (each-kernel "k = -1" 1 1 -1)
+    (each-kernel "m = -5, n = 0" -5 0 1)
+    (each-kernel "m = 0, n = -5" 0 -5 1)
+    (each-kernel "m = 0, k = -1" 0 1 -1)
+    (each-kernel "m = -2, n = -2, k = 0" -2 -2 0)
+    (each-kernel "m = 2^59, k = 0" (fxshl 1 59) 1 0)
+    (each-kernel "n = 2^59, k = 0" 1 (fxshl 1 59) 0)
+    (each-kernel "m = 2^60 - 1, k = 0" top 1 0)
+    (each-kernel "m n = 2^60, k = 0" (fxshl 1 30) (fxshl 1 30) 0)
+    (each-kernel "m = 2^59" (fxshl 1 59) 1 1)
+    (each-kernel "k = 2^60 - 1" 1 1 top)
+    (each-kernel "m k = 2^62" 8 1 (fxshl 1 59))
+    (each-kernel "only m k too large" 8 1 (fxshl 1 54))
+    (each-kernel "only n k too large" 1 8 (fxshl 1 54))
+    (refuse-all buf
+      (list (fp "a-blocks = -1" 1 1 1 -1 0) (fp "b-blocks = -1" 1 1 1 0 -1) (fp "a-blocks = -1, k = 0" 1 1 0 -1 0)
+            (fp "b-blocks = -1, m = 0" 0 1 1 0 -1) (fp "one a-block for k = 129" 1 1 129 1 0)
+            (fp "two b-blocks for k = 257" 1 1 257 0 2) (fp "2^59 a-blocks" 2 1 1 (fxshl 1 59) 0)
+            (fp "2^59 b-blocks" 1 2 1 0 (fxshl 1 59))))
+    ;; Huge dimensions of an empty output describe no memory and stay legal.
+    (need (fast/fast-bf16-gemm! st nil nil top 0 top in in c) "bf16 empty output")
+    (need (fast/fast-fp8-e4m3-gemm! st nil nil 0 top 0 in in in 0 in 0 c) "fp8 empty output")
+    (need (fast/fast-w8a8-gemm! st top 0 0 in in in in c) "w8a8 empty output")
+    (untouched! buf 0 32 "empty outputs")))
+
+;; ---- Timing ----
+
+;; Times one call in ns.
+(def- time-ns ((f (fn () any (!ffi !dyn)))) -> i64 (!io !ffi !dyn)
+  (let ((t0 (sys-time-ns))) (f) (fx- (sys-time-ns) t0)))
+
+;; Collects interleaved (reference fast) samples, so drift on a shared host hits both sides.
+(def- pairs ((i i64) (f (fn () any (!ffi !dyn))) (g (fn () any (!ffi !dyn))) (xs (list i64)) (ys (list i64))) -> (list (list i64)) (!io !ffi !dyn)
+  (if (fx= i 0) (list (s/sort-i64s xs) (s/sort-i64s ys))
+    (let* ((x (time-ns f)) (y (time-ns g)))
+      (pairs (fx- i 1) f g (cons x xs) (cons y ys)))))
+
+;; Two-decimal rendering of a nonnegative value.
+(def- dec2 ((x f64)) -> str
+  (let ((v (f64->int (f64+ (f64* x 100.0) 0.5))))
+    (cat (str (fx/ v 100)) "." (s/pad-left (str (fxmod v 100)) 2 "0"))))
+
+;; Prints median rates and the speedup for one verb pair after two unrecorded calls of each side.
+(def- report ((label str) (n i64) (f (fn () any (!ffi !dyn))) (g (fn () any (!ffi !dyn)))) -> i64 (!io !ffi !dyn)
+  (pairs 2 f g nil nil)
+  (let* ((r (pairs 11 f g nil nil)) (x (f64 (nth 5 (car r)))) (y (f64 (nth 5 (cadr r)))) (ops (f64* 2.0 (f64 (fx* n (fx* n n))))))
+    (print (cat "[BENCH] " label " " (str n) "x" (str n) "x" (str n) ": reference " (dec2 (f64/ ops x)) " -> fast " (dec2 (f64/ ops y))
+                " Gop/s, speedup " (dec2 (f64/ x y)) "x (min/min " (dec2 (f64/ (f64 (car (car r))) (f64 (car (cadr r))))) "x)"))
+    0))
+
+;; Calls a verb that returns a fresh tensor and frees the tensor again.
+(def- call-free ((reg rt/VerbRegistry) (st rt/RtState) (verb str) (args (list str))) -> any (!ffi !dyn)
+  (rt/rt-tensor-free! st (need (rt/verb-dispatch reg st verb args) verb)))
+
+;; Compares every verb pair at one square size, plus the f32 kernel on operands that are already f32.
+(def- bench ((reg rt/VerbRegistry) (n i64)) -> i64 (!io !ffi !dyn)
+  (let* ((st (rt/rt-state-new 1)) (sq (list n n)) (f32 (rt/DT-F32)) (d (str n)) (dims (list d d d)) (blocks (fx/ (fx+ n 127) 128))
+         (x (fill! (tensor st (rt/DT-BF16) sq) 'random 1 0)) (y (fill! (tensor st (rt/DT-BF16) sq) 'random 2 0))
+         (a (fill! (tensor st (rt/DT-U8) sq) 'e4m3 3 0)) (b (fill! (tensor st (rt/DT-U8) sq) 'e4m3 4 0)) (out (tensor st f32 sq))
+         (one (fill-scale! (tensor st f32 (list)) nil 1 0)) (sb (fill-scale! (tensor st f32 (list n blocks)) nil 1 0)) (sv (fill-scale! (tensor st f32 (list n)) nil 1 0))
+         (xf (call reg st "CPU_BF16_CAST_TO_F32" (list (h x)) f32 sq)) (yf (call reg st "CPU_BF16_CAST_TO_F32" (list (h y)) f32 sq))
+         (bargs (list (h x) (h y) "0" "1")) (fargs (append (list (h a) (h b) (h one) (h one)) (append dims (list "NT"))))
+         (gargs (append (list (h a) (h b) (h sb) (h sb)) (append dims (list "NT")))) (wargs (append (list (h a) (h b) (h sv) (h sv) (h out)) dims))
+         (kernel (lambda () (sk/simd-gemm-f32 nil t n n n 1.0 (p xf) n (p yf) n 0.0 (p out) n))))
+    (report "BF16 NT" n (lambda () (call-free reg st "CPU_BF16_GEMM" bargs)) (lambda () (call-free reg st "CPU_BF16_GEMM_FAST" bargs)))
+    (report "FP8 NT scalar scales" n (lambda () (call-free reg st "FP8_GEMM_CPU" fargs)) (lambda () (call-free reg st "FP8_GEMM_CPU_FAST" fargs)))
+    (report "FP8 NT block-128 scales" n (lambda () (call-free reg st "FP8_GEMM_CPU" gargs)) (lambda () (call-free reg st "FP8_GEMM_CPU_FAST" gargs)))
+    (report "W8A8" n (lambda () (rt/verb-dispatch reg st "QUANT_W8A8_GEMM" wargs)) (lambda () (rt/verb-dispatch reg st "QUANT_W8A8_GEMM_FAST" wargs)))
+    (report "BF16 NT vs f32 kernel alone (ceiling)" n (lambda () (call-free reg st "CPU_BF16_GEMM" bargs))
+      (lambda () (sk/simd-gemm-f32 nil t n n n 1.0 (p xf) n (p yf) n 0.0 (p out) n)))
+    (rt/rt-state-destroy! st)))
+
+;; Direct calls whose byte sizes wrap a 61-bit i64 fail before touching memory: every pointer here is null.
+(def- huge-cases ((st rt/RtState)) -> i64 (!ffi !dyn)
+  (let* ((p59 576460752303423488) (p58 288230376151711744) (top 1152921504606846975)
+         (bad (lambda ((label str) (r (pair sym any)))
+                (check (and (eq (car r) 'err) (equal (rt/rterr-code (cdr r)) "ERR_INVALID_ARG")) (cat label " expected ERR_INVALID_ARG"))))
+         (all (lambda ((label str) (m i64) (n i64) (k i64))
+                (progn
+                  (bad (cat "bf16 " label) (fast/fast-bf16-gemm! st nil nil m n k 0 0 0))
+                  (bad (cat "fp8 " label) (fast/fast-fp8-e4m3-gemm! st nil nil m n k 0 0 0 0 0 0 0))
+                  (bad (cat "w8a8 " label) (fast/fast-w8a8-gemm! st m n k 0 0 0 0 0))))))
+    ;; With K = 0 the kernels only clear the output, whose size here wraps to 0 or below.
+    (all "output wraps, no depth" p58 4 0)
+    (all "largest output, no depth" top top 0)
+    (all "output wraps" p59 2 1)
+    (all "operand a wraps" 4 1 p59)
+    (all "operand b wraps" 1 4 p59)
+    (bad "fp8 scale grid a" (fast/fast-fp8-e4m3-gemm! st nil nil 4 1 1 0 0 0 p59 0 0 0))
+    (bad "fp8 scale grid b" (fast/fast-fp8-e4m3-gemm! st nil nil 1 4 1 0 0 0 0 0 p59 0))))
+
+;; Every verb of the registry must refuse a poisoned session, even a call with no arguments.
+(def- all-poisoned ((reg rt/VerbRegistry) (st rt/RtState) (names (list str)) (want str)) -> i64 (!ffi !dyn)
+  (if (null names) 0
+    (let ((r (rt/verb-dispatch reg st (car names) nil)))
+      (check (equal want (if (eq (car r) 'ok) "ok" (rt/rterr-code (cdr r))))
+        (cat (car names) " on a poisoned session"))
+      (all-poisoned reg st (cdr names) want))))
+
+;; Poison a session and try every verb.
+(def- test-poisoned ((reg rt/VerbRegistry)) -> i64 (!ffi !dyn)
+  (let ((st (rt/rt-state-new 1)))
+    (ffi-write-i64 (rt/rtstate-raw st) 32 4)
+    (all-poisoned reg st (rt/verb-names reg) "ERR_SESSION_POISONED")
+    (rt/rt-state-destroy! st)))
+
+;; Runs one group on its own state; within a group every call shares, and so re-dirties, one workspace.
+(def- group ((label str) (f (fn (rt/RtState) any (!ffi !dyn)))) -> i64 (!io !ffi !dyn)
+  (let ((st (rt/rt-state-new 1)))
+    (f st)
+    (rt/rt-state-destroy! st)
+    (print (cat "[PASS] " label))
+    0))
+
+;; Parity first, timings last.
+(def main () -> i64 (!io !ffi !dyn)
+  (let ((reg (fast/register-fast-lowbit-gemm-verbs!
+               (qx/register-quant-extra-verbs! (fp8/register-fp8-verbs! (bf/register-bf16-verbs! (rt/verb-registry-new)))))))
+    (group "BF16: 13 shapes x 4 layouts, exact and random operands"
+      (lambda (st) (each-case (ALL-SHAPES) (ALL-LAYOUTS) (lambda (m n k layout) (bf16-case reg st m n k layout)))))
+    (group "FP8 E4M3: 13 shapes x 4 layouts x 4 scale layouts, exact and random operands"
+      (lambda (st) (each-case (ALL-SHAPES) (ALL-LAYOUTS) (lambda (m n k layout) (fp8-case reg st m n k layout)))))
+    (group "W8A8: 13 shapes and the all -128 extremes, bit-identical"
+      (lambda (st)
+        (progn
+          (w8a8-cases reg st (ALL-SHAPES))
+          (w8a8-case reg st 2 3 1024 'min)
+          (w8a8-case reg st 1 2 131071 'min)
+          (w8a8-case reg st 1 2 131071 'int8))))
+    (group "K = 0, empty outputs, NaN and infinity"
+      (lambda (st) (progn (empty-cases reg st (ALL-LAYOUTS)) (special-cases reg st))))
+    (group "output bounds of the exported kernels"
+      (lambda (st) (progn (guard-case st 5 7 9) (guard-case st 257 259 65) (guard-case st 5 7 0))))
+    (group "negative and overflowing dimensions are refused before any write" (lambda (st) (bounds-cases st)))
+    (group "error codes match the reference verbs" (lambda (st) (error-cases reg st)))
+    (group "sizes beyond the address range" (lambda (st) (huge-cases st)))
+    (group "poisoned sessions" (lambda (_st) (test-poisoned reg)))
+    (print "[BENCH] one thread, unpinned shared host, medians of 11 interleaved calls")
+    (bench reg 128)
+    (bench reg 256))
+  0)

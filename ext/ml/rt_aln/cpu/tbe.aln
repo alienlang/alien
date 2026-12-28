@@ -1,0 +1,936 @@
+;;; ext/ml/rt_aln/cpu/tbe.aln -- Table-batched embedding (TBE) verbs for the Pure-Alien CPU runtime
+;;;
+;;; T tables share one flat weight tensor [R, D]. CSR layout of a batch of B bags per table:
+;;;   row_offsets[T+1]  first global row of each table (row_offsets[0] = 0)
+;;;   bag_offsets[T*B+1] index range of bag (t, b) at position t*B + b
+;;;   indices[]          rows local to their table
+;;; Verbs and their positional arguments ("CSR" = row_offsets indices bag_offsets psw|none B T):
+;;;   TBE_VALIDATE_CSR    CSR                                        -> (total-rows . active-indices)
+;;;   TBE_FWD             weights CSR D mode                         -> pooled [B, T, D] f32
+;;;   TBE_BWD_ADAGRAD     weights row_acc dout CSR D lr eps wd mode in_place -> (weights . row_acc)
+;;;   TBE_BWD_ADAGRAD_SR  ... in_place sr_mode sr_seed sr_step       -> (weights . row_acc)
+;;;   TBE_QUANT_PACK      weights rows D format                      -> (codes . params)
+;;;   TBE_QUANT_FWD       codes params CSR D format mode             -> pooled [B, T, D] f32
+;;; mode is 0 (sum) or 1 (mean). sr_seed and sr_step are any u64. format is 8, 4 or fp8 (also e4m3, e4m3fn):
+;;; the integer formats store one f32 (scale, bias) pair per row, E4M3FN stores one f32 scale and no bias. Every
+;;; arithmetic step rounds to binary32 with no fused multiply-add, so results are independent of the host ISA.
+
+(module cpu.tbe
+  (import cpu.rt_iface :as rt)
+  (import cpu.fp8 :as fp8)
+  (import common_util :as cu)
+  (import str :as s)
+  (import ml.philox :as ph)
+  (export register-tbe-verbs! f32->bf16-bits f32->bf16-sr f32->f16-sr)
+
+  ;; Typed view of an i32 or i64 index tensor.
+  (struct IndexView
+    (ptr i64)
+    (wide bool))
+
+  ;; A batch whose offsets and indices have all been bounds-checked. psw is 0 when unweighted.
+  (struct Csr
+    (rows IndexView)
+    (indices IndexView)
+    (bags IndexView)
+    (psw i64)
+    (batch i64)
+    (tables i64)
+    (total-rows i64)
+    (active i64))
+
+  ;; Where pooled rows come from: kind is f32, bf16, f16, int8, int4 or fp8. params holds f32 (scale, bias) pairs
+  ;; for the integer kinds and one f32 scale per row for fp8.
+  (struct RowSource
+    (kind sym)
+    (data i64)
+    (params i64)
+    (stride i64)
+    (dim i64))
+
+  ;; One row-wise Adagrad step: table format, bag mode, and scalars already narrowed to binary32.
+  ;; key is the Philox key of a stochastic-rounding step, or nil to round to nearest even.
+  (struct Update
+    (kind sym)
+    (dim i64)
+    (mean bool)
+    (lr f64)
+    (eps f64)
+    (wd f64)
+    (inv-dim f64)
+    (key (? (pair i64 i64))))
+
+  ;; Workspace of the backward pass: open-addressing heads (0 = empty, else slot + 1),
+  ;; the global row of each slot, and one f32 gradient row per slot.
+  (struct Dedup
+    (heads i64)
+    (mask i64)
+    (rows i64)
+    (grads i64))
+
+  ;; ---- Results and sizes ----
+
+  ;; Binds the payload of each contract result in turn and returns the first error unchanged.
+  (defmacro let-ok (bindings &rest body)
+    (if (null bindings)
+      `(progn ,@body)
+      `(let ((r# ,(nth 1 (car bindings))))
+         (if (eq (car r#) 'err)
+           r#
+           (let ((,(car (car bindings)) (cdr r#)))
+             (let-ok ,(cdr bindings) ,@body))))))
+
+  ;; Turns a failed precondition into a contract error, for use as a let-ok step.
+  (def- expect ((ok bool) (code str) (msg str)) -> (pair sym any)
+    (if ok (rt/ok-val 0) (rt/err-val code msg)))
+
+  ;; Multiplies two non-negative sizes, or returns -1 when either is negative or the product leaves 2^59.
+  (def- size* ((a i64) (b i64)) -> i64
+    (cond
+      ((or (fx< a 0) (fx< b 0)) -1)
+      ((fx= b 0) 0)
+      ((fx> a (fx/ 576460752303423488 b)) -1)
+      (t (fx* a b))))
+
+  ;; True when a tensor of have elements covers a size computed by size*.
+  (def- covers? ((have i64) (need i64)) -> bool
+    (and (fx>= need 0) (fx>= have need)))
+
+  ;; True when x is at most the largest binary32 value; false for NaN, on which the generic <= traps.
+  (def- in-f32-range? ((x f64)) -> bool
+    (or (f64< x 3.4028234663852886e38) (f64= x 3.4028234663852886e38)))
+
+  ;; ---- Index tensors and CSR validation ----
+
+  ;; Reads index i, mapping any i64 outside [0, 2^59) to -1 so hostile values fail range checks instead of trapping.
+  (def- index-ref ((v IndexView) (i i64)) -> i64 !ffi
+    (let ((p (indexview-ptr v)))
+      (if (indexview-wide v)
+        (let ((hi (ffi-read-i32 p (fx+ (fxshl i 3) 4))))
+          (if (or (fx< hi 0) (fx>= hi 134217728))
+            -1
+            (fx+ (fxshl hi 32) (ffi-read-u32 p (fxshl i 3)))))
+        (ffi-read-i32 p (fxshl i 2)))))
+
+  ;; True when v[i..n] never decreases below prev nor exceeds hi.
+  (def- monotonic? ((v IndexView) (i i64) (n i64) (prev i64) (hi i64)) -> bool !ffi
+    (if (fx> i n)
+      t
+      (let ((x (index-ref v i)))
+        (and (fx<= prev x) (fx<= x hi) (monotonic? v (fx+ i 1) n x hi)))))
+
+  ;; True when v[i..end) all lie in [0, limit).
+  (def- all-below? ((v IndexView) (i i64) (end i64) (limit i64)) -> bool !ffi
+    (if (fx>= i end)
+      t
+      (let ((x (index-ref v i)))
+        (and (fx>= x 0) (fx< x limit) (all-below? v (fx+ i 1) end limit)))))
+
+  ;; True when the indices of tables t.. each stay inside their own table.
+  (def- indices-in-tables? ((c Csr) (t-idx i64)) -> bool !ffi
+    (if (fx>= t-idx (csr-tables c))
+      t
+      (let ((rows (csr-rows c))
+            (b (csr-batch c)))
+        (and (all-below? (csr-indices c)
+                         (index-ref (csr-bags c) (fx* t-idx b))
+                         (index-ref (csr-bags c) (fx* (fx+ t-idx 1) b))
+                         (fx- (index-ref rows (fx+ t-idx 1)) (index-ref rows t-idx)))
+             (indices-in-tables? c (fx+ t-idx 1))))))
+
+  ;; True for the two dtypes an index or offset tensor may have.
+  (def- index-dtype? ((s rt/TensorSlot)) -> bool
+    (or (fx= (rt/tensorslot-dtype s) (rt/DT-I32)) (fx= (rt/tensorslot-dtype s) (rt/DT-I64))))
+
+  ;; Views a validated index slot.
+  (def- index-view ((s rt/TensorSlot)) -> IndexView
+    (make-indexview (rt/tensorslot-host-ptr s) (fx= (rt/tensorslot-dtype s) (rt/DT-I64))))
+
+  ;; True when psw is absent or an f32 tensor with a weight for every index.
+  (def- psw-ok? ((psw (? rt/TensorSlot)) (n i64)) -> bool
+    (or (null psw)
+        (and (fx= (rt/tensorslot-dtype psw) (rt/DT-F32)) (fx>= (rt/tensorslot-numel psw) n))))
+
+  ;; Checks shapes, then offsets, then every index, so later loops can read without bounds checks.
+  (def- validate-csr ((ro rt/TensorSlot) (ix rt/TensorSlot) (bo rt/TensorSlot) (psw (? rt/TensorSlot))
+                      (b i64) (t-cnt i64)) -> (pair sym any) !ffi
+    (let* ((n (rt/tensorslot-numel ix))
+           (tb (size* t-cnt b))
+           (rows (index-view ro))
+           (bags (index-view bo)))
+      (let-ok ((_ (expect (and (index-dtype? ro) (index-dtype? ix) (index-dtype? bo))
+                          "ERR_INVALID_ARG" "TBE index/offset tensors must be i64 or i32"))
+               (_ (expect (psw-ok? psw n) "ERR_INVALID_ARG"
+                          "TBE per_sample_weights must be f32 with numel >= indices.numel"))
+               (_ (expect (and (fx>= b 0) (fx>= t-cnt 0) (fx>= tb 0))
+                          "ERR_INVALID_ARG" "TBE invalid B/T dimensions"))
+               (_ (expect (fx> (rt/tensorslot-numel ro) t-cnt)
+                          "ERR_RANGE" "TBE table_row_offsets shorter than T+1"))
+               (_ (expect (fx> (rt/tensorslot-numel bo) tb)
+                          "ERR_RANGE" "TBE bag_offsets shorter than T*B+1"))
+               (_ (expect (fx= (index-ref rows 0) 0)
+                          "ERR_RANGE" "TBE table_row_offsets[0] must be 0"))
+               (_ (expect (monotonic? rows 1 t-cnt 0 576460752303423487)
+                          "ERR_RANGE" "TBE table_row_offsets not monotonic"))
+               (_ (expect (monotonic? bags 0 0 0 n)
+                          "ERR_RANGE" "TBE bag_offsets[0] out of range"))
+               (_ (expect (monotonic? bags 1 tb (index-ref bags 0) n)
+                          "ERR_RANGE" "TBE bag_offsets non-monotonic or out of range")))
+        (let ((c (make-csr rows (index-view ix) bags
+                           (if (null psw) 0 (rt/tensorslot-host-ptr psw))
+                           b t-cnt
+                           (index-ref rows t-cnt)
+                           (fx- (index-ref bags tb) (index-ref bags 0)))))
+          (if (indices-in-tables? c 0)
+            (rt/ok-val c)
+            (rt/err-val "ERR_RANGE" "TBE index out of table bounds"))))))
+
+  ;; ---- Half-precision rounding ----
+
+  ;; Rounds to the nearest bfloat16 bits, ties to even. NaNs arrive quiet and truncate.
+  (def f32->bf16-bits ((x f64)) -> i64
+    (let ((u (f64->f32-bits x)))
+      (if (fx> (fxand u 2147483647) 2139095040)
+        (fxshr u 16)
+        (fxshr (fx+ u (fx+ 32767 (fxand (fxshr u 16) 1))) 16))))
+
+  ;; Rounds to one of the two neighboring bfloat16 values, up with probability equal to the lost fraction.
+  (def f32->bf16-sr ((x f64) (rnd i64)) -> i64
+    (let* ((u (f64->f32-bits x))
+           (mag (fxand u 2147483647)))
+      (cond
+        ((fx> mag 2139095040) 32704)
+        ((fx= mag 2139095040) (fxshr u 16))
+        (t (fxshr (fx+ u (fxand rnd 65535)) 16)))))
+
+  ;; Rounds binary32 magnitude bits below 2^-14 onto the binary16 subnormal grid of step 2^-24.
+  ;; The significand is a count of 2^-sh grid steps; its fraction is compared with 24 random bits.
+  (def- subnormal-f16-sr ((mag i64) (rnd i64)) -> i64
+    (let* ((ex (fxshr mag 23))
+           (frac (fxand mag 8388607))
+           (sig (if (fx= ex 0) frac (fxor frac 8388608)))
+           (sh (if (fx> ex 78) (fx- 126 ex) 48))
+           (q (fxshr sig sh))
+           (lost (fx- sig (fxshl q sh)))
+           (r24 (fxshr (fxand rnd 4294967295) 8)))
+      (if (if (fx<= sh 24)
+            (fx> (fxshl lost (fx- 24 sh)) r24)
+            (fx> lost (fxshl r24 (fx- sh 24))))
+        (fx+ q 1)
+        q)))
+
+  ;; Rounds to one of the two neighboring binary16 values, up with probability equal to the lost fraction.
+  (def f32->f16-sr ((x f64) (rnd i64)) -> i64
+    (let* ((u (f64->f32-bits x))
+           (sign (fxand (fxshr u 16) 32768))
+           (mag (fxand u 2147483647)))
+      (cond
+        ((fx> mag 2139095040) 32256)
+        ((fx= mag 0) sign)
+        ((fx< mag 947912704) (fxor sign (subnormal-f16-sr mag rnd)))
+        (t
+         (let ((bits (fx- (fxshr (fx+ mag (fxand rnd 8191)) 13) 114688)))
+           (fxor sign (if (fx> bits 31744) 31744 bits)))))))
+
+  ;; ---- Weight elements ----
+
+  ;; Names the pooling kind of a float weight dtype, or nil when TBE cannot train or pool it.
+  (def- weight-kind ((dt i64)) -> (? sym)
+    (cond
+      ((fx= dt (rt/DT-F32)) 'f32)
+      ((fx= dt (rt/DT-BF16)) 'bf16)
+      ((fx= dt (rt/DT-F16)) 'f16)
+      (t nil)))
+
+  ;; Bytes of one row of a float table.
+  (def- row-bytes ((kind sym) (dim i64)) -> i64
+    (if (eq kind 'f32) (fxshl dim 2) (fxshl dim 1)))
+
+  ;; Reads element i of an f32 array.
+  (def- f32-ref ((p i64) (i i64)) -> f64 !ffi
+    (ffi-read-f32 p (fxshl i 2)))
+
+  ;; Rounds x to binary32 and stores it as element i of an f32 array.
+  (def- f32-set! ((p i64) (i i64) (x f64)) -> any !ffi
+    (ffi-write-f32 p (fxshl i 2) x))
+
+  ;; Decodes column d of a bfloat16 row.
+  (def- bf16-ref ((row i64) (d i64)) -> f64 !ffi
+    (f32-bits->f64 (fxshl (ffi-read-u16 row (fxshl d 1)) 16)))
+
+  ;; Decodes column d of a binary16 row.
+  (def- f16-ref ((row i64) (d i64)) -> f64 !ffi
+    (f16-bits->f32 (ffi-read-u16 row (fxshl d 1))))
+
+  ;; Decodes column d of a float row of any kind.
+  (def- weight-ref ((kind sym) (row i64) (d i64)) -> f64 !ffi
+    (cond
+      ((eq kind 'f32) (f32-ref row d))
+      ((eq kind 'bf16) (bf16-ref row d))
+      (t (f16-ref row d))))
+
+  ;; Stores column d with round-to-nearest-even.
+  (def- weight-set! ((kind sym) (row i64) (d i64) (x f64)) -> any !ffi
+    (cond
+      ((eq kind 'f32) (f32-set! row d x))
+      ((eq kind 'bf16) (ffi-write-u16 row (fxshl d 1) (f32->bf16-bits x)))
+      (t (ffi-write-u16 row (fxshl d 1) (f32->f16-bits x)))))
+
+  ;; ---- Bag pooling ----
+
+  ;; Defines a loop adding w * row to an f32 row, specialized to the storage format that load decodes.
+  (defmacro def-add-loop (name load)
+    `(def- ,name ((dst i64) (row i64) (w f64) (d i64) (dim i64)) -> i64 !ffi
+       (if (fx>= d dim)
+         0
+         (progn
+           (f32-set! dst d (f64+ (f32-ref dst d) (f32-round (f64* (,load row d) w))))
+           (,name dst row w (fx+ d 1) dim)))))
+
+  (def-add-loop add-f32! f32-ref)
+  (def-add-loop add-bf16! bf16-ref)
+  (def-add-loop add-f16! f16-ref)
+
+  ;; Reads code d of a packed row; INT4 keeps even columns in the low nibble.
+  (def- code-ref ((nibbles bool) (row i64) (d i64)) -> i64 !ffi
+    (cond
+      ((not nibbles) (ffi-read-u8 row d))
+      ((fx= (fxand d 1) 0) (fxand (ffi-read-u8 row (fxshr d 1)) 15))
+      (t (fxshr (ffi-read-u8 row (fxshr d 1)) 4))))
+
+  ;; Adds w * (code * scale + bias) to an f32 row. A wide row skips the rounding of code * scale,
+  ;; which would overflow binary32 even though the biased value is finite.
+  (def- add-codes! ((dst i64) (row i64) (nibbles bool) (wide bool) (scale f64) (bias f64) (w f64)
+                    (d i64) (dim i64)) -> i64 !ffi
+    (if (fx>= d dim)
+      0
+      (let* ((prod (f64* (f64 (code-ref nibbles row d)) scale))
+             (x (f32-round (f64+ (if wide prod (f32-round prod)) bias))))
+        (f32-set! dst d
+                       (f64+ (f32-ref dst d) (f32-round (f64* x w))))
+        (add-codes! dst row nibbles wide scale bias w (fx+ d 1) dim))))
+
+  ;; Adds a quantized row, choosing the wide form when the largest code product is not a finite binary32.
+  (def- add-quant-row! ((src RowSource) (row i64) (dst i64) (w f64)) -> i64 !ffi
+    (let* ((nibbles (eq (rowsource-kind src) 'int4))
+           (scale (f32-ref (rowsource-params src) (fxshl row 1)))
+           (bias (f32-ref (rowsource-params src) (fx+ (fxshl row 1) 1)))
+           (top (f64* (if nibbles 15.0 255.0) scale))
+           (wide (not (and (in-f32-range? top) (in-f32-range? (f64- 0.0 top))))))
+      (add-codes! dst (fx+ (rowsource-data src) (fx* row (rowsource-stride src)))
+                  nibbles wide scale bias w 0 (rowsource-dim src))))
+
+  ;; Adds w * (scale * value) to an f32 row, decoding E4M3FN bytes.
+  (def- add-fp8! ((dst i64) (row i64) (scale f64) (w f64) (d i64) (dim i64)) -> i64 !ffi
+    (if (fx>= d dim)
+      0
+      (let ((x (f32-round (f64* (fp8/decode-e4m3 (ffi-read-u8 row d)) scale))))
+        (f32-set! dst d (f64+ (f32-ref dst d) (f32-round (f64* x w))))
+        (add-fp8! dst row scale w (fx+ d 1) dim))))
+
+  ;; Adds w times one global row of any source to an f32 row.
+  (def- add-row! ((src RowSource) (row i64) (dst i64) (w f64)) -> i64 !ffi
+    (let ((kind (rowsource-kind src))
+          (dim (rowsource-dim src))
+          (p (fx+ (rowsource-data src) (fx* row (rowsource-stride src)))))
+      (cond
+        ((eq kind 'f32) (add-f32! dst p w 0 dim))
+        ((eq kind 'bf16) (add-bf16! dst p w 0 dim))
+        ((eq kind 'f16) (add-f16! dst p w 0 dim))
+        ((eq kind 'fp8) (add-fp8! dst p (f32-ref (rowsource-params src) row) w 0 dim))
+        (t (add-quant-row! src row dst w)))))
+
+  ;; Weight of index position k: its per-sample weight, or 1.
+  (def- sample-weight ((c Csr) (k i64)) -> f64 !ffi
+    (if (fx= (csr-psw c) 0) 1.0 (f32-ref (csr-psw c) k)))
+
+  ;; Factor that turns the sum of an n-index bag into its result.
+  (def- bag-factor ((mean bool) (n i64)) -> f64
+    (if mean (f32-round (f64/ 1.0 (f32-round (f64 n)))) 1.0))
+
+  ;; Adds the rows of index positions k..end in order.
+  (def- add-bag! ((src RowSource) (c Csr) (base i64) (k i64) (end i64) (dst i64)) -> i64 !ffi
+    (if (fx>= k end)
+      0
+      (progn
+        (add-row! src (fx+ base (index-ref (csr-indices c) k)) dst (sample-weight c k))
+        (add-bag! src c base (fx+ k 1) end dst))))
+
+  ;; Multiplies an f32 row by s in place.
+  (def- scale-row! ((dst i64) (s f64) (d i64) (dim i64)) -> i64 !ffi
+    (if (fx>= d dim)
+      0
+      (progn
+        (f32-set! dst d (f64* (f32-ref dst d) s))
+        (scale-row! dst s (fx+ d 1) dim))))
+
+  ;; Byte offset of the (b, t) row in a [B, T, D] f32 tensor, for bag position tb = t*B + b.
+  (def- bag-row-offset ((c Csr) (tb i64) (dim i64)) -> i64
+    (let ((b (csr-batch c)))
+      (fxshl (fx* (fx+ (fx* (fxmod tb b) (csr-tables c)) (fx/ tb b)) dim) 2)))
+
+  ;; Pools bags tb..end into zero-filled out, so an empty bag is already a zero row.
+  (def- pool-bags! ((src RowSource) (c Csr) (mean bool) (out i64) (tb i64) (end i64)) -> i64 !ffi
+    (if (fx>= tb end)
+      0
+      (let* ((s0 (index-ref (csr-bags c) tb))
+             (s1 (index-ref (csr-bags c) (fx+ tb 1)))
+             (dim (rowsource-dim src))
+             (dst (fx+ out (bag-row-offset c tb dim)))
+             (factor (bag-factor mean (fx- s1 s0))))
+        (if (fx< s0 s1)
+          (add-bag! src c (index-ref (csr-rows c) (fx/ tb (csr-batch c))) s0 s1 dst)
+          0)
+        (if (and (fx< s0 s1) (not (f64= factor 1.0)))
+          (scale-row! dst factor 0 dim)
+          0)
+        (pool-bags! src c mean out (fx+ tb 1) end))))
+
+  ;; Allocates the zero-filled [B, T, D] result, pools every bag into it and returns its handle.
+  (def- pool-into-new! ((st rt/RtState) (src RowSource) (c Csr) (mean bool)) -> (pair sym any) !ffi
+    (let-ok ((out (rt/rt-tensor-alloc! st (rt/DT-F32)
+                                       (list (csr-batch c) (csr-tables c) (rowsource-dim src)) nil)))
+      (pool-bags! src c mean (rt/tensorslot-host-ptr out) 0
+                  (if (fx= (csr-active c) 0) 0 (fx* (csr-batch c) (csr-tables c))))
+      (rt/ok-val (rt/tensorslot-handle out))))
+
+  ;; ---- Backward: gradient deduplication ----
+
+  ;; Finds the slot of a global row, claiming slot n for a row seen for the first time.
+  (def- find-slot! ((dd Dedup) (row i64) (h i64) (n i64)) -> i64 !ffi
+    (let* ((at (fxshl (fxand h (dedup-mask dd)) 3))
+           (head (ffi-read-i64-fx (dedup-heads dd) at)))
+      (cond
+        ((fx= head 0)
+         (ffi-write-i64 (dedup-heads dd) at (fx+ n 1))
+         (ffi-write-i64 (dedup-rows dd) (fxshl n 3) row)
+         n)
+        ((fx= (ffi-read-i64-fx (dedup-rows dd) (fxshl (fx- head 1) 3)) row) (fx- head 1))
+        (t (find-slot! dd row (fx+ h 1) n)))))
+
+  ;; Spreads a row number over the hash table with a multiplicative hash.
+  (def- hash-row ((row i64)) -> i64
+    (fxshr (fxand (fx* row 668265263) 1152921504606846975) 20))
+
+  ;; Adds the bag gradient at g to the row of each index position k..end and returns the slot count.
+  (def- scatter-bag! ((dd Dedup) (c Csr) (base i64) (k i64) (end i64) (g i64) (factor f64)
+                      (dim i64) (n i64)) -> i64 !ffi
+    (if (fx>= k end)
+      n
+      (let* ((row (fx+ base (index-ref (csr-indices c) k)))
+             (slot (find-slot! dd row (hash-row row) n))
+             (dst (fx+ (dedup-grads dd) (fxshl (fx* slot dim) 2))))
+        (if (fx= slot n) (rt/rt-memset dst 0 (fxshl dim 2)) 0)
+        (add-f32! dst g (f32-round (f64* (sample-weight c k) factor)) 0 dim)
+        (scatter-bag! dd c base (fx+ k 1) end g factor dim (if (fx= slot n) (fx+ n 1) n)))))
+
+  ;; Scatters bags tb..end in ascending order and returns the number of distinct rows touched.
+  (def- scatter-bags! ((dd Dedup) (c Csr) (mean bool) (dout i64) (dim i64) (tb i64) (end i64) (n i64)) -> i64 !ffi
+    (if (fx>= tb end)
+      n
+      (let ((s0 (index-ref (csr-bags c) tb))
+            (s1 (index-ref (csr-bags c) (fx+ tb 1))))
+        (scatter-bags! dd c mean dout dim (fx+ tb 1) end
+                       (if (fx< s0 s1)
+                         (scatter-bag! dd c (index-ref (csr-rows c) (fx/ tb (csr-batch c))) s0 s1
+                                       (fx+ dout (bag-row-offset c tb dim))
+                                       (bag-factor mean (fx- s1 s0)) dim n)
+                         n)))))
+
+  ;; Smallest power of two >= need, starting from cap.
+  (def- pow2-from ((cap i64) (need i64)) -> i64
+    (if (fx>= cap need) cap (pow2-from (fxshl cap 1) need)))
+
+  ;; Carves the dedup tables for at most max-slots distinct rows out of the session workspace.
+  (def- dedup-new! ((st rt/RtState) (max-slots i64) (dim i64)) -> (pair sym any) !ffi
+    (let ((grad-bytes (size* (size* max-slots dim) 4)))
+      (if (or (fx< grad-bytes 0) (fx> max-slots 536870912))
+        (rt/err-val "ERR_OOM" "TBE_BWD_ADAGRAD scratch size overflow")
+        (let* ((cap (pow2-from 16 (fxshl max-slots 1)))
+               (head-bytes (fxshl cap 3))
+               (row-list-bytes (fxshl max-slots 3)))
+          (let-ok ((ws (rt/rt-host-ws! st (fx+ (fx+ head-bytes row-list-bytes) grad-bytes))))
+            (rt/rt-memset ws 0 head-bytes)
+            (rt/ok-val (make-dedup ws (fx- cap 1) (fx+ ws head-bytes)
+                                   (fx+ (fx+ ws head-bytes) row-list-bytes))))))))
+
+  ;; ---- Backward: row-wise Adagrad ----
+
+  ;; Adds wd * w to the gradient row in place.
+  (def- decay-grad! ((kind sym) (w i64) (g i64) (wd f64) (d i64) (dim i64)) -> i64 !ffi
+    (if (fx>= d dim)
+      0
+      (progn
+        (f32-set! g d
+                       (f64+ (f32-ref g d) (f32-round (f64* wd (weight-ref kind w d)))))
+        (decay-grad! kind w g wd (fx+ d 1) dim))))
+
+  ;; Sums squares of columns d, d+step, ... below end onto acc.
+  (def- sum-squares ((g i64) (d i64) (end i64) (step i64) (acc f64)) -> f64 !ffi
+    (if (fx>= d end)
+      acc
+      (let ((x (f32-ref g d)))
+        (sum-squares g (fx+ d step) end step (f32-round (f64+ acc (f32-round (f64* x x))))))))
+
+  ;; Adds the partial sums of lanes lane..15 of a 16-lane reduction over columns [0, end).
+  (def- sum-lanes ((g i64) (lane i64) (end i64) (acc f64)) -> f64 !ffi
+    (if (fx>= lane 16)
+      acc
+      (sum-lanes g (fx+ lane 1) end (f32-round (f64+ acc (sum-squares g lane end 16 0.0))))))
+
+  ;; Squared norm of a gradient row in the runtime's fixed order: 16 lanes, then the tail columns.
+  (def- squared-norm ((g i64) (dim i64)) -> f64 !ffi
+    (let ((body (fx- dim (fxand dim 15))))
+      (sum-squares g body dim 1 (sum-lanes g 0 body 0.0))))
+
+  ;; True when any gradient column is non-zero (NaN counts), even if its square underflowed.
+  (def- any-nonzero? ((g i64) (d i64) (dim i64)) -> bool !ffi
+    (cond
+      ((fx>= d dim) nil)
+      ((f64= (f32-ref g d) 0.0) (any-nonzero? g (fx+ d 1) dim))
+      (t t)))
+
+  ;; Moves a weight against its gradient; divides per element when lr / denom is not usable as a step.
+  (def- stepped ((w f64) (g f64) (lr f64) (denom f64) (step f64) (exact bool)) -> f64
+    (f32-round (f64- w (if exact
+                         (f32-round (f64* lr (f32-round (f64/ g denom))))
+                         (f32-round (f64* g step))))))
+
+  ;; Philox words for columns d..d+3 of a global row; tag separates the two 16-bit formats.
+  (def- row-noise ((kind sym) (row i64) (d i64) (key (pair i64 i64))) -> (list i64)
+    (ph/philox-4x32-10 (list (fxshr d 2) (fxand row 4294967295) (fxshr row 32)
+                             (if (eq kind 'f16) 1397900849 1397899846))
+                       key))
+
+  ;; Updates columns d.. of one row, rounding to nearest, or stochastically when key is present.
+  ;; noise holds the unused words of the current four-column Philox block.
+  (def- update-columns! ((kind sym) (w i64) (g i64) (lr f64) (denom f64) (step f64) (exact bool)
+                         (row i64) (key (? (pair i64 i64))) (noise (list i64)) (d i64) (dim i64)) -> i64 !ffi
+    (if (fx>= d dim)
+      0
+      (let ((x (stepped (weight-ref kind w d) (f32-ref g d) lr denom step exact)))
+        (if (null key)
+          (progn
+            (weight-set! kind w d x)
+            (update-columns! kind w g lr denom step exact row key noise (fx+ d 1) dim))
+          (let ((words (if (null noise) (row-noise kind row d key) noise)))
+            (ffi-write-u16 w (fxshl d 1)
+                           (if (eq kind 'f16) (f32->f16-sr x (car words)) (f32->bf16-sr x (car words))))
+            (update-columns! kind w g lr denom step exact row key (cdr words) (fx+ d 1) dim))))))
+
+  ;; Applies one Adagrad step to a global row. A row with an all-zero effective gradient is left alone.
+  (def- adagrad-row! ((u Update) (w i64) (acc i64) (g i64) (row i64)) -> i64 !ffi
+    (let ((kind (update-kind u))
+          (dim (update-dim u))
+          (decays (not (f64= (update-wd u) 0.0))))
+      (if decays (decay-grad! kind w g (update-wd u) 0 dim) 0)
+      (let* ((sq (squared-norm g dim))
+             (old (f32-ref acc row))
+             (new (if (f64= sq 0.0) old (f32-round (f64+ old (f32-round (f64* sq (update-inv-dim u))))))))
+        (f32-set! acc row new)
+        (if (or decays (not (f64= sq 0.0)) (any-nonzero? g 0 dim))
+          (let* ((lr (update-lr u))
+                 (denom (f32-round (f64+ (f32-round (f64sqrt new)) (update-eps u))))
+                 (step (f32-round (f64/ lr denom)))
+                 (finite (f64= (f64- step step) 0.0))
+                 (exact (or (not finite) (and (f64= step 0.0) (not (f64= lr 0.0))))))
+            (update-columns! kind w g lr denom step exact row (update-key u) nil 0 dim))
+          0))))
+
+  ;; Updates the rows of slots i..n, which are distinct, from their accumulated gradients.
+  (def- update-rows! ((dd Dedup) (u Update) (weights i64) (acc i64) (i i64) (n i64)) -> i64 !ffi
+    (if (fx>= i n)
+      0
+      (let ((row (ffi-read-i64-fx (dedup-rows dd) (fxshl i 3)))
+            (dim (update-dim u)))
+        (adagrad-row! u (fx+ weights (fx* row (row-bytes (update-kind u) dim))) acc
+                      (fx+ (dedup-grads dd) (fxshl (fx* i dim) 2)) row)
+        (update-rows! dd u weights acc (fx+ i 1) n))))
+
+  ;; Runs both passes. All gradients are read before any row is written, so psw may alias the state.
+  (def- backward! ((st rt/RtState) (c Csr) (u Update) (w rt/TensorSlot) (acc rt/TensorSlot)
+                   (dout rt/TensorSlot)) -> (pair sym any) !ffi
+    (let ((active (csr-active c))
+          (total (csr-total-rows c))
+          (result (rt/ok-val (cons (rt/tensorslot-handle w) (rt/tensorslot-handle acc)))))
+      (if (fx= active 0)
+        result
+        (let-ok ((dd (dedup-new! st (if (fx< active total) active total) (update-dim u))))
+          (let ((n (scatter-bags! dd c (update-mean u) (rt/tensorslot-host-ptr dout) (update-dim u) 0
+                                  (fx* (csr-batch c) (csr-tables c)) 0)))
+            (update-rows! dd u (rt/tensorslot-host-ptr w) (rt/tensorslot-host-ptr acc) 0 n)
+            result)))))
+
+  ;; ---- Row-wise affine quantization ----
+
+  ;; True when the n f32 values from i on are all finite.
+  (def- all-finite? ((p i64) (i i64) (n i64)) -> bool !ffi
+    (if (fx>= i n)
+      t
+      (let ((x (f32-ref p i)))
+        (and (f64= (f64- x x) 0.0) (all-finite? p (fx+ i 1) n)))))
+
+  ;; Smallest and largest value of columns d.. ; the first of two equal zeros wins.
+  (def- row-range ((row i64) (d i64) (dim i64) (mn f64) (mx f64)) -> (values f64 f64) !ffi
+    (if (fx>= d dim)
+      (values mn mx)
+      (let ((x (f32-ref row d)))
+        (row-range row (fx+ d 1) dim (if (f64< x mn) x mn) (if (f64> x mx) x mx)))))
+
+  ;; Steps a positive binary32 scale down until the top code decodes to a finite value.
+  (def- finite-scale ((scale f64) (qmax f64) (mn f64)) -> f64
+    (let* ((prod (f64* scale qmax))
+           (top (if (f64> prod 3.4028234663852886e38) prod (f32-round prod))))
+      (if (or (f64= scale 0.0) (f64< (f64+ top mn) 3.4028235677973366e38))
+        scale
+        (finite-scale (f32-bits->f64 (fx- (f64->f32-bits scale) 1)) qmax mn))))
+
+  ;; Nearest code to x, rounding halves up and clamping to [0, qmax].
+  (def- quant-code ((x f64) (mn f64) (scale f64) (qmax f64)) -> i64
+    (let ((q (f64-floor (f64+ (f64/ (f64- x mn) scale) 0.5))))
+      (cond
+        ((not (f64> q 0.0)) 0)
+        ((f64< q qmax) (f64->int q))
+        (t (f64->int qmax)))))
+
+  ;; Writes the codes of columns d.. into a zero-filled packed row.
+  (def- pack-codes! ((dst i64) (row i64) (nibbles bool) (mn f64) (scale f64) (d i64) (dim i64)) -> i64 !ffi
+    (if (fx>= d dim)
+      0
+      (let ((q (quant-code (f32-ref row d) mn scale (if nibbles 15.0 255.0))))
+        (cond
+          ((not nibbles) (ffi-write-u8 dst d q))
+          ((fx= (fxand d 1) 0) (ffi-write-u8 dst (fxshr d 1) q))
+          (t (ffi-write-u8 dst (fxshr d 1) (fxor (ffi-read-u8 dst (fxshr d 1)) (fxshl q 4)))))
+        (pack-codes! dst row nibbles mn scale (fx+ d 1) dim))))
+
+  ;; Quantizes rows r.. against their own minimum and range; codes use the unrounded f64 scale.
+  (def- pack-rows! ((weights i64) (codes i64) (params i64) (nibbles bool) (stride i64) (dim i64)
+                    (r i64) (rows i64)) -> i64 !ffi
+    (if (fx>= r rows)
+      0
+      (let* ((row (fx+ weights (fxshl (fx* r dim) 2)))
+             (x0 (f32-ref row 0))
+             (qmax (if nibbles 15.0 255.0)))
+        (bind ((mn f64) (mx f64)) (row-range row 1 dim x0 x0)
+          (let* ((scale (f64/ (f64- mx mn) qmax))
+                 (stored (finite-scale (f32-round scale) qmax mn)))
+            (f32-set! params (fxshl r 1) stored)
+            (f32-set! params (fx+ (fxshl r 1) 1) mn)
+            (if (f64= stored 0.0)
+              0
+              (pack-codes! (fx+ codes (fx* r stride)) row nibbles mn scale 0 dim))))
+        (pack-rows! weights codes params nibbles stride dim (fx+ r 1) rows))))
+
+  ;; ---- Row-wise E4M3FN quantization ----
+
+  ;; Largest finite magnitude of columns d.. ; NaN and infinity do not affect the scale.
+  (def- finite-amax ((row i64) (d i64) (dim i64) (best f64)) -> f64 !ffi
+    (if (fx>= d dim)
+      best
+      (let* ((x (f32-ref row d))
+             (mag (if (f64< x 0.0) (f64- 0.0 x) x)))
+        (finite-amax row (fx+ d 1) dim (if (and (in-f32-range? mag) (f64> mag best)) mag best)))))
+
+  ;; Smallest binary32 scale that maps amax to 448, the largest code; 1 for a zero row, and never 0.
+  (def- fp8-scale ((amax f64)) -> f64
+    (if (f64= amax 0.0)
+      1.0
+      (let ((bits (f64->f32-bits (f64/ amax 448.0))))
+        (f32-bits->f64 (if (fx= bits 0) 1 bits)))))
+
+  ;; Encodes columns d.. as the nearest code of x / scale, ties to even. Infinities saturate and NaN stays NaN.
+  ;; The quotient of two binary32 values is never close enough to a tie for its own rounding to matter.
+  (def- encode-fp8-row! ((dst i64) (row i64) (scale f64) (d i64) (dim i64)) -> i64 !ffi
+    (if (fx>= d dim)
+      0
+      (progn
+        (ffi-write-u8 dst d (fp8/encode-e4m3 (f64/ (f32-ref row d) scale)))
+        (encode-fp8-row! dst row scale (fx+ d 1) dim))))
+
+  ;; Quantizes rows r.. against their own largest finite magnitude.
+  (def- pack-fp8-rows! ((weights i64) (codes i64) (params i64) (dim i64) (r i64) (rows i64)) -> i64 !ffi
+    (if (fx>= r rows)
+      0
+      (let* ((row (fx+ weights (fxshl (fx* r dim) 2)))
+             (scale (fp8-scale (finite-amax row 0 dim 0.0))))
+        (f32-set! params r scale)
+        (encode-fp8-row! (fx+ codes (fx* r dim)) row scale 0 dim)
+        (pack-fp8-rows! weights codes params dim (fx+ r 1) rows))))
+
+  ;; ---- Packed layouts ----
+
+  ;; Bytes of a packed row: one per column pair for INT4, else one per column.
+  (def- quant-stride ((format sym) (dim i64)) -> i64
+    (if (eq format 'int4) (fx+ (fxshr dim 1) (fxand dim 1)) dim))
+
+  ;; f32 params of a packed row.
+  (def- params-per-row ((format sym)) -> i64
+    (if (eq format 'fp8) 1 2))
+
+  ;; ---- Verb arguments ----
+
+  ;; Rejects a call with the wrong number of arguments.
+  (def- expect-arity ((verb str) (args (list str)) (n i64)) -> (pair sym any)
+    (expect (fx= (length args) n) "ERR_PARSE" (cat verb " expects " (str n) " args")))
+
+  ;; Reads an optional tensor argument, with nil for the token none.
+  (def- arg-tensor-opt ((st rt/RtState) (args (list str)) (idx i64) (name str)) -> (pair sym any) !ffi
+    (let-ok ((tok (rt/arg-str args idx name)))
+      (if (equal tok "none") (rt/ok-val nil) (rt/arg-tensor st args idx name))))
+
+  ;; Reads an integer flag that must be 0 or 1 as a bool.
+  (def- arg-flag ((args (list str)) (idx i64) (name str)) -> (pair sym any)
+    (let-ok ((v (rt/arg-i64 args idx name)))
+      (if (or (fx= v 0) (fx= v 1))
+        (rt/ok-val (fx= v 1))
+        (rt/err-val "ERR_INVALID_ARG" (cat name " must be 0 or 1")))))
+
+  ;; Reads a packed format: 8, 4, or one of the names of E4M3FN.
+  (def- arg-format ((args (list str)) (idx i64) (verb str)) -> (pair sym any)
+    (let-ok ((tok (rt/arg-str args idx "format")))
+      (cond
+        ((or (equal tok "fp8") (equal tok "e4m3") (equal tok "e4m3fn")) (rt/ok-val 'fp8))
+        ((equal tok "8") (rt/ok-val 'int8))
+        ((equal tok "4") (rt/ok-val 'int4))
+        (t (rt/err-val "ERR_INVALID_ARG" (cat verb " format must be 4, 8, or fp8"))))))
+
+  ;; Narrows a masked 32-bit half of a u64 to a fixnum.
+  (def- half32 ((v int)) -> i64 (if (fixnump v) v 0))
+
+  ;; Reads any u64 as its (low . high) 32-bit halves, since an i64 holds only 61 bits.
+  (def- arg-u64-halves ((args (list str)) (idx i64) (name str)) -> (pair sym any)
+    (let-ok ((tok (rt/arg-str args idx name)))
+      (let ((v (s/parse-int-strict tok)))
+        (if (or (null v) (< v 0) (> v 18446744073709551615))
+          (rt/err-val "ERR_INVALID_ARG" (cat name " must be a u64"))
+          (rt/ok-val (cons (half32 (u64-and v 4294967295)) (half32 (u64-shr v 32))))))))
+
+  ;; Philox key of one step: ph/rng-split of the seed by the step, whose tag words it repeats, over all 64 bits.
+  (def- step-key ((seed (pair i64 i64)) (step (pair i64 i64))) -> (pair i64 i64)
+    (let ((words (ph/philox-4x32-10 (list (car step) (cdr step) 1397771348 1262836016) seed)))
+      (cons (car words) (cadr words))))
+
+  ;; Folds hex digits i..end into an integer, or returns -1 on any other character.
+  (def- hex-word ((s str) (i i64) (end i64) (acc i64)) -> i64
+    (if (fx>= i end)
+      acc
+      (let ((c (byte s i)))
+        (if (or (and (fx>= c 48) (fx<= c 57)) (and (fx>= c 65) (fx<= c 70)) (and (fx>= c 97) (fx<= c 102)))
+          (hex-word s (fx+ i 1) end (fx+ (fxshl acc 4) (cu/hexdig c)))
+          -1))))
+
+  ;; Reads a non-negative scalar no larger than the binary32 maximum: a decimal, or 0x and the 16 hex
+  ;; digits of its f64 bits as wire clients send it. rt/arg-f64 would misread the bits as an integer.
+  (def- arg-scalar ((args (list str)) (idx i64) (name str)) -> (pair sym any)
+    (let-ok ((s (rt/arg-str args idx name)))
+      (let* ((bits? (and (fx= (len s) 18) (equal (sub s 0 2) "0x")))
+             (hi (if bits? (hex-word s 2 10 0) -1))
+             (lo (if bits? (hex-word s 10 18 0) -1))
+             (v (cond
+                  ((and (fx>= hi 0) (fx>= lo 0)) (bits->f64 (+ (* hi 4294967296) lo)))
+                  ((cu/valid-f64-str-p s 0 (len s) nil nil nil nil t) (f64 s))
+                  (t -1.0))))
+        (if (and (in-f32-range? v) (not (f64< v 0.0)))
+          (rt/ok-val v)
+          (rt/err-val "ERR_INVALID_ARG" (cat name " must be a finite non-negative f32 scalar"))))))
+
+  ;; Reads and validates the six CSR arguments starting at idx.
+  (def- arg-csr ((st rt/RtState) (args (list str)) (idx i64)) -> (pair sym any) !ffi
+    (let-ok ((ro (rt/arg-tensor st args idx "row_offsets"))
+             (ix (rt/arg-tensor st args (fx+ idx 1) "indices"))
+             (bo (rt/arg-tensor st args (fx+ idx 2) "bag_offsets"))
+             (psw (arg-tensor-opt st args (fx+ idx 3) "per_sample_weights"))
+             (b (rt/arg-i64 args (fx+ idx 4) "batch"))
+             (t-cnt (rt/arg-i64 args (fx+ idx 5) "tables")))
+      (validate-csr ro ix bo psw b t-cnt)))
+
+  ;; Rejects every TBE verb on a CUDA session, whose tensors have no host storage.
+  (def- expect-cpu ((st rt/RtState) (verb str)) -> (pair sym any) !ffi
+    (expect (not (rt/rt-is-cuda st)) "ERR_INVALID_ARG" (cat "CPU " verb " not supported on CUDA backend")))
+
+  ;; ---- Verb handlers ----
+
+  ;; Checks a batch without running it, so a trainer can reject bad input before queueing work.
+  (def- tbe-validate-csr ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (let-ok ((_ (expect-arity "TBE_VALIDATE_CSR" args 6))
+             (_ (expect-cpu st "TBE_VALIDATE_CSR"))
+             (c (arg-csr st args 0)))
+      (rt/ok-val (cons (csr-total-rows c) (csr-active c)))))
+
+  ;; Pools float tables.
+  (def- tbe-fwd ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (let-ok ((_ (expect-arity "TBE_FWD" args 9))
+             (_ (expect-cpu st "TBE_FWD"))
+             (w (rt/arg-tensor st args 0 "weights"))
+             (dim (rt/arg-i64 args 7 "dim"))
+             (mean (arg-flag args 8 "mode"))
+             (kind (rt/ok-val (weight-kind (rt/tensorslot-dtype w))))
+             (_ (expect (and (fx>= dim 0) (not (null kind))) "ERR_INVALID_ARG" "invalid TBE_FWD args"))
+             (c (arg-csr st args 1))
+             (_ (expect (and (covers? (rt/tensorslot-numel w) (size* (csr-total-rows c) dim))
+                             (fx>= (size* (fx* (csr-batch c) (csr-tables c)) dim) 0))
+                        "ERR_RANGE" "TBE_FWD weights/output shape overflow or underflow")))
+      (pool-into-new! st
+                      (make-rowsource kind (rt/tensorslot-host-ptr w) 0 (row-bytes kind dim) dim)
+                      c mean)))
+
+  ;; Pools INT8, INT4 or FP8 tables packed by TBE_QUANT_PACK.
+  (def- tbe-quant-fwd ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (let-ok ((_ (expect-arity "TBE_QUANT_FWD" args 11))
+             (_ (expect-cpu st "TBE_QUANT_FWD"))
+             (q (rt/arg-tensor st args 0 "codes"))
+             (p (rt/arg-tensor st args 1 "params"))
+             (dim (rt/arg-i64 args 8 "dim"))
+             (format (arg-format args 9 "TBE_QUANT_FWD"))
+             (mean (arg-flag args 10 "mode"))
+             (_ (expect (and (fx= (rt/tensorslot-dtype q) (rt/DT-U8)) (fx= (rt/tensorslot-dtype p) (rt/DT-F32))
+                             (fx> dim 0))
+                        "ERR_INVALID_ARG" "invalid TBE_QUANT_FWD args"))
+             (_ (expect (or (not (eq format 'fp8))
+                            (fx= (size* (rt/tensorslot-numel p) dim) (rt/tensorslot-numel q)))
+                        "ERR_RANGE" "FP8 TBE expects W[R,D] and scale[R]"))
+             (c (arg-csr st args 2))
+             (stride (rt/ok-val (quant-stride format dim)))
+             (_ (expect (and (covers? (rt/tensorslot-numel q) (size* (csr-total-rows c) stride))
+                             (covers? (rt/tensorslot-numel p) (size* (csr-total-rows c) (params-per-row format)))
+                             (fx>= (size* (fx* (csr-batch c) (csr-tables c)) dim) 0))
+                        "ERR_RANGE" "TBE_QUANT_FWD buffer size mismatch")))
+      (pool-into-new! st
+                      (make-rowsource format (rt/tensorslot-host-ptr q) (rt/tensorslot-host-ptr p) stride dim)
+                      c mean)))
+
+  ;; Packs an f32 table into u8 codes [rows, stride] and f32 params: (scale, bias) [rows, 2], or for fp8 the scale
+  ;; [rows]. Only the integer formats refuse NaN and infinity.
+  (def- tbe-quant-pack ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (let-ok ((_ (expect-arity "TBE_QUANT_PACK" args 4))
+             (_ (expect-cpu st "TBE_QUANT_PACK"))
+             (w (rt/arg-tensor st args 0 "weights"))
+             (rows (rt/arg-i64 args 1 "rows"))
+             (dim (rt/arg-i64 args 2 "dim"))
+             (format (arg-format args 3 "TBE_QUANT_PACK"))
+             (_ (expect (and (fx= (rt/tensorslot-dtype w) (rt/DT-F32)) (fx>= rows 0) (fx> dim 0))
+                        "ERR_INVALID_ARG" "invalid TBE_QUANT_PACK args"))
+             (_ (expect (covers? (rt/tensorslot-numel w) (size* rows dim))
+                        "ERR_RANGE" "TBE_QUANT_PACK shape overflow or weights too small"))
+             (_ (expect (or (eq format 'fp8) (all-finite? (rt/tensorslot-host-ptr w) 0 (fx* rows dim)))
+                        "ERR_INVALID_ARG" "TBE_QUANT_PACK non-finite weight"))
+             (q (rt/rt-tensor-alloc! st (rt/DT-U8) (list rows (quant-stride format dim)) nil)))
+      (let ((pr (rt/rt-tensor-alloc! st (rt/DT-F32) (if (eq format 'fp8) (list rows) (list rows 2)) nil)))
+        (if (eq (car pr) 'err)
+          (progn
+            (rt/rt-tensor-free! st (rt/tensorslot-handle q))
+            pr)
+          (let* ((p (cdr pr)) (wp (rt/tensorslot-host-ptr w)) (qp (rt/tensorslot-host-ptr q))
+                 (pp (rt/tensorslot-host-ptr p)))
+            (if (eq format 'fp8)
+              (pack-fp8-rows! wp qp pp dim 0 rows)
+              (pack-rows! wp qp pp (eq format 'int4) (quant-stride format dim) dim 0 rows))
+            (rt/ok-val (cons (rt/tensorslot-handle q) (rt/tensorslot-handle p))))))))
+
+  ;; True when two tensors are the same handle or share any byte.
+  (def- overlap? ((a rt/TensorSlot) (b rt/TensorSlot)) -> bool
+    (let ((pa (rt/tensorslot-host-ptr a))
+          (pb (rt/tensorslot-host-ptr b)))
+      (or (fx= (rt/tensorslot-handle a) (rt/tensorslot-handle b))
+          (and (fx< pa (fx+ pb (rt/tensorslot-nbytes b)))
+               (fx< pb (fx+ pa (rt/tensorslot-nbytes a)))))))
+
+  ;; True when a updates cleanly in place: it shares no byte with any tensor of xs.
+  (def- disjoint-from-all? ((a rt/TensorSlot) (xs (list rt/TensorSlot))) -> bool
+    (cond
+      ((null xs) t)
+      ((overlap? a (car xs)) nil)
+      (t (disjoint-from-all? a (cdr xs)))))
+
+  ;; Copies a tensor into a fresh handle.
+  (def- clone-tensor! ((st rt/RtState) (s rt/TensorSlot)) -> (pair sym any) !ffi
+    (let-ok ((dup (rt/rt-tensor-alloc! st (rt/tensorslot-dtype s) (rt/tensorslot-shape s) nil)))
+      (rt/rt-memcpy (rt/tensorslot-host-ptr dup) (rt/tensorslot-host-ptr s) (rt/tensorslot-nbytes s))
+      (rt/ok-val dup)))
+
+  ;; Runs the update on copies of the state and frees them again if it fails.
+  (def- backward-on-copies! ((st rt/RtState) (c Csr) (u Update) (w rt/TensorSlot) (acc rt/TensorSlot)
+                             (dout rt/TensorSlot)) -> (pair sym any) !ffi
+    (let-ok ((w2 (clone-tensor! st w)))
+      (let* ((ar (clone-tensor! st acc))
+             (r (if (eq (car ar) 'err) ar (backward! st c u w2 (cdr ar) dout))))
+        (if (eq (car r) 'err)
+          (progn
+            (rt/rt-tensor-free! st (rt/tensorslot-handle w2))
+            (if (eq (car ar) 'ok) (rt/rt-tensor-free! st (rt/tensorslot-handle (cdr ar))) 0)
+            r)
+          r))))
+
+  ;; Shared body of both backward verbs. key is nil for round-to-nearest-even.
+  (def- run-backward ((st rt/RtState) (args (list str)) (verb str) (key (? (pair i64 i64)))) -> (pair sym any) !ffi
+    (let-ok ((_ (expect-cpu st verb))
+             (w (rt/arg-tensor st args 0 "weights"))
+             (acc (rt/arg-tensor st args 1 "row_acc"))
+             (dout (rt/arg-tensor st args 2 "dout"))
+             (dim (rt/arg-i64 args 9 "dim"))
+             (lr (arg-scalar args 10 "lr"))
+             (eps (arg-scalar args 11 "eps"))
+             (wd (arg-scalar args 12 "weight_decay"))
+             (mean (arg-flag args 13 "mode"))
+             (in-place (arg-flag args 14 "in_place"))
+             (kind (rt/ok-val (weight-kind (rt/tensorslot-dtype w))))
+             (_ (expect (and (not (null kind)) (fx> dim 0)
+                             (fx= (rt/tensorslot-dtype acc) (rt/DT-F32)) (fx= (rt/tensorslot-dtype dout) (rt/DT-F32)))
+                        "ERR_INVALID_ARG" "invalid TBE_BWD_ADAGRAD args"))
+             (_ (expect (f64> (f32-round eps) 0.0)
+                        "ERR_INVALID_ARG" "TBE_BWD_ADAGRAD eps must be positive in f32"))
+             (c (arg-csr st args 3))
+             (ro (rt/arg-tensor st args 3 "row_offsets"))
+             (ix (rt/arg-tensor st args 4 "indices"))
+             (bo (rt/arg-tensor st args 5 "bag_offsets"))
+             (_ (expect (or (not in-place)
+                            (and (disjoint-from-all? w (list acc dout ro ix bo))
+                                 (disjoint-from-all? acc (list dout ro ix bo))))
+                        "ERR_INVALID_ARG" "TBE_BWD_ADAGRAD in_place handles must not alias"))
+             (_ (expect (and (covers? (rt/tensorslot-numel w) (size* (csr-total-rows c) dim))
+                             (covers? (rt/tensorslot-numel acc) (csr-total-rows c))
+                             (covers? (rt/tensorslot-numel dout)
+                                      (size* (fx* (csr-batch c) (csr-tables c)) dim)))
+                        "ERR_RANGE" "TBE_BWD_ADAGRAD tensor size mismatch")))
+      (let ((u (make-update kind dim mean (f32-round lr) (f32-round eps) (f32-round wd)
+                            (f32-round (f64/ 1.0 (f32-round (f64 dim))))
+                            (if (eq kind 'f32) nil key))))
+        (if in-place
+          (backward! st c u w acc dout)
+          (backward-on-copies! st c u w acc dout)))))
+
+  ;; Sparse Adagrad step with round-to-nearest-even storage.
+  (def- tbe-bwd-adagrad ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (let-ok ((_ (expect-arity "TBE_BWD_ADAGRAD" args 15)))
+      (run-backward st args "TBE_BWD_ADAGRAD" nil)))
+
+  ;; Sparse Adagrad step whose 16-bit weights may round stochastically. The noise depends only on
+  ;; (seed, step, row, column), so a step replays exactly.
+  (def- tbe-bwd-adagrad-sr ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (let-ok ((_ (expect-arity "TBE_BWD_ADAGRAD_SR" args 18))
+             (stochastic (arg-flag args 15 "sr_mode"))
+             (seed (arg-u64-halves args 16 "sr_seed"))
+             (step (arg-u64-halves args 17 "sr_step")))
+      (run-backward st args "TBE_BWD_ADAGRAD_SR"
+                    (if stochastic (step-key seed step) nil))))
+
+  ;; Handlers share one shape: the runtime state and the verb's arguments, giving an ok or err pair.
+  (type Handler (fn (rt/RtState (list str)) (pair sym any) !ffi))
+
+  ;; Registers a verb that refuses a poisoned session before it reads any argument.
+  (def- verb! ((reg rt/VerbRegistry) (name str) (h Handler)) -> rt/VerbRegistry (!ffi !dyn)
+    (rt/verb-register! reg name
+      (lambda ((st rt/RtState) (args (list str))) -> (pair sym any)
+        (if (rt/rt-poisoned? st)
+          (rt/err-val "ERR_SESSION_POISONED" "runtime state is poisoned")
+          (h st args)))))
+
+  ;; Adds every TBE verb to a registry.
+  (def register-tbe-verbs! ((reg rt/VerbRegistry)) -> rt/VerbRegistry (!ffi !dyn)
+    (let* ((r1 (verb! reg "TBE_VALIDATE_CSR" tbe-validate-csr))
+           (r2 (verb! r1 "TBE_FWD" tbe-fwd))
+           (r3 (verb! r2 "TBE_BWD_ADAGRAD" tbe-bwd-adagrad))
+           (r4 (verb! r3 "TBE_BWD_ADAGRAD_SR" tbe-bwd-adagrad-sr))
+           (r5 (verb! r4 "TBE_QUANT_PACK" tbe-quant-pack)))
+      (verb! r5 "TBE_QUANT_FWD" tbe-quant-fwd))))

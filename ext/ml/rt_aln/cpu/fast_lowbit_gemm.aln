@@ -1,0 +1,431 @@
+;;; ext/ml/rt_aln/cpu/fast_lowbit_gemm.aln -- Low-bit GEMM over the f32 SIMD kernel
+;;;
+;;; The reference verbs decode both operands inside the innermost depth loop. Here each cache-sized panel is widened
+;;; to f32 once, in the runtime's reusable workspace, and sk/simd-gemm-f32 does the arithmetic.
+;;;
+;;;   CPU_BF16_GEMM_FAST a b [trans-a trans-b] -> f32[M,N]
+;;;     Arguments as CPU_BF16_GEMM, but the result is not narrowed to bf16. K = 0 gives zeros.
+;;;   FP8_GEMM_CPU_FAST a b scale-a scale-b m n k [NN|NT|TN|TT [f32]] -> f32[M,N]
+;;;     Arguments and scale layouts as FP8_GEMM_CPU (E4M3FN, scalar or block-128). The bf16 output is not offered.
+;;;   QUANT_W8A8_GEMM_FAST a w sa sw y M N K -> 0
+;;;     Arguments as QUANT_W8A8_GEMM; writes the caller's f32 y[M,N].
+;;;
+;;; Numerics: the kernel sums in f64 and rounds once per depth slab.
+;;;   - W8A8 matches its reference bit for bit: a slab of 1024 products is at most 2^24, so it is exact in f32, and
+;;;     slabs are added in f64.
+;;;   - BF16 and scalar-scaled FP8 round once for K <= 1024, then once more per further 1024. The BF16 reference
+;;;     rounds every product and sum to f32, so it can differ in the last bits and can overflow earlier.
+;;;   - Block-scaled FP8 rounds each 128-deep partial to f32 before scaling it, as the scales change per block. The
+;;;     result is exact while the partials fit 24 bits.
+;;; NaN and infinity propagate; NaN payloads are not specified.
+;;;
+;;; The exported kernels take raw addresses. A negative dimension, or operands that could not exist in memory, give
+;;; ERR_INVALID_ARG before anything is read, written or allocated.
+
+(module cpu.fast_lowbit_gemm
+  (export fast-bf16-gemm! fast-fp8-e4m3-gemm! fast-w8a8-gemm! lowbit-gemm-check register-fast-lowbit-gemm-verbs!)
+  (import cpu.rt_iface :as rt)
+  (import cpu.simd_kernels :as sk)
+  (import cpu.fp8 :as fp8)
+  (import macros :as m)
+
+  ;; ---- Blocking and workspace ----
+
+  ;; Row and column block edge: two kernel blocks, so one unpacked element serves up to 256 multiply-adds.
+  (def- EDGE () -> i64 256)
+  ;; Depth slab. 1024 int8 products sum to at most 2^24, the largest range in which f32 holds every integer.
+  (def- DEPTH () -> i64 1024)
+  ;; Depth covered by one FP8 block scale.
+  (def- FP8-BLOCK () -> i64 128)
+  ;; Workspace header: a 256-entry f64 decode table, then a constant 1.0 that stands in for an absent scale.
+  (def- UNIT-OFF () -> i64 2048)
+  (def- HEAD-BYTES () -> i64 2112)
+
+  ;; Smaller of two extents.
+  (def- fxmin2 ((a i64) (b i64)) -> i64 (if (fx< a b) a b))
+
+  ;; A contiguous row-major operand. ld is its stored row length; k-unit says that depth runs along a stored row. lut
+  ;; is the decode table of a byte format, or 0 for bf16.
+  (struct Operand (ptr i64) (ld i64) (k-unit bool) (lut i64))
+
+  ;; Scale of outer index o in depth block b: the f32 at ptr[o * ostep + b * bstep]. Zero steps make it constant.
+  (struct Scale (ptr i64) (ostep i64) (bstep i64))
+
+  ;; One GEMM call: dimensions, output, and the workspace panels for A, B, the f32 tile and the f64 accumulators.
+  (struct Job
+    (a Operand) (b Operand) (m i64) (n i64) (k i64) (kc i64) (c i64)
+    (ap i64) (bp i64) (tp i64) (acc i64))
+
+  ;; Lays the panels out in the runtime workspace. tiled adds the tile and accumulators of the slab-scaled path. The
+  ;; block edges bound the size, so it cannot overflow.
+  (def- make-plan ((ws i64) (a Operand) (b Operand) (m i64) (n i64) (k i64) (kc i64) (c i64) (tiled bool)) -> Job
+    (let* ((mc (fxmin2 m (EDGE))) (nc (fxmin2 n (EDGE))) (d (fxmin2 k kc))
+           (acc (fx+ ws (HEAD-BYTES)))
+           (ap (fx+ acc (if tiled (fx* (fx* mc nc) 8) 0)))
+           (bp (fx+ ap (fx* (fx* mc d) 4))))
+      (make-job a b m n k kc c ap bp (fx+ bp (fx* (fx* nc d) 4)) acc)))
+
+  ;; Bytes make-plan needs.
+  (def- plan-bytes ((m i64) (n i64) (k i64) (kc i64) (tiled bool)) -> i64
+    (let ((mc (fxmin2 m (EDGE))) (nc (fxmin2 n (EDGE))) (d (fxmin2 k kc)))
+      (fx+ (HEAD-BYTES) (fx+ (fx* (fx* (fx+ mc nc) d) 4) (if tiled (fx* (fx* mc nc) 12) 0)))))
+
+  ;; ---- Panel unpacking ----
+
+  ;; Decodes byte i + k through the table. A constant lane k keeps the address checks out of the loop below.
+  (def- decode! ((dst i64) (src i64) (lut i64) (i i64) (k i64)) -> i64 !ffi
+    (progn (ffi-write-f32 dst (fx+ (fx* i 4) (fx* k 4)) (ffi-read-f64 lut (fx* (ffi-read-u8 src (fx+ i k)) 8))) 0))
+
+  ;; Decodes bytes [i, e) in groups of eight; e is a multiple of eight.
+  ;; @opt-hot
+  (def- lut-run8 ((dst i64) (src i64) (lut i64) (i i64) (e i64)) -> i64 !ffi
+    (if (fx>= i e) 0
+      (progn
+        (decode! dst src lut i 0) (decode! dst src lut i 1)
+        (decode! dst src lut i 2) (decode! dst src lut i 3)
+        (decode! dst src lut i 4) (decode! dst src lut i 5)
+        (decode! dst src lut i 6) (decode! dst src lut i 7)
+        (lut-run8 dst src lut (fx+ i 8) e))))
+
+  ;; Decodes the bytes [i, n) that do not fill a group.
+  (def- lut-tail ((dst i64) (src i64) (lut i64) (i i64) (n i64)) -> i64 !ffi
+    (if (fx>= i n) 0
+      (progn
+        (decode! dst src lut i 0)
+        (lut-tail dst src lut (fx+ i 1) n))))
+
+  ;; Widens stored rows [r, re) of x, w elements from column col, into consecutive rows at dst.
+  (def- unpack-rows ((x Operand) (dst i64) (r i64) (re i64) (col i64) (w i64)) -> i64 !ffi
+    (if (fx>= r re) 0
+      (let ((i (fx+ (fx* r (operand-ld x)) col)) (lut (operand-lut x)) (e (fxand w -8)))
+        (if (fx= lut 0)
+          (sk/simd-bf16-to-f32 dst (fx+ (operand-ptr x) (fx* i 2)) w)
+          (let ((src (fx+ (operand-ptr x) i)))
+            (lut-run8 dst src lut 0 e)
+            (lut-tail dst src lut e w)))
+        (unpack-rows x (fx+ dst (fx* w 4)) (fx+ r 1) re col w))))
+
+  ;; Unpacks outer indices [o, o + oc) by depth [p, p + pc). The panel keeps the operand's storage order, so every run
+  ;; is contiguous and the kernel's transpose flags carry over.
+  (def- unpack-panel ((x Operand) (dst i64) (o i64) (oc i64) (p i64) (pc i64)) -> i64 !ffi
+    (if (operand-k-unit x)
+      (unpack-rows x dst o (fx+ o oc) p pc)
+      (unpack-rows x dst p (fx+ p pc) o oc)))
+
+  ;; c = alpha * A * B + beta * c on the unpacked panels. Returns the kernel status.
+  (def- panel-gemm ((g Job) (mc i64) (nc i64) (pc i64) (alpha f64) (beta f64) (c i64) (ldc i64)) -> i64 !ffi
+    (let ((au (operand-k-unit (job-a g))) (bu (operand-k-unit (job-b g))))
+      (sk/simd-gemm-f32 (not au) bu mc nc pc alpha (job-ap g) (if au pc mc) (job-bp g) (if bu pc nc) beta c ldc)))
+
+  ;; ---- One scale for the whole product: accumulate straight into the output ----
+
+  ;; Row blocks [ic, m) against the column panel already unpacked for (jc, pc).
+  (def- direct-rows ((g Job) (alpha f64) (jc i64) (nc i64) (pc i64) (d i64) (ic i64)) -> i64 !ffi
+    (if (fx>= ic (job-m g)) 0
+      (let ((mc (fxmin2 (fx- (job-m g) ic) (EDGE))) (n (job-n g)))
+        (unpack-panel (job-a g) (job-ap g) ic mc pc d)
+        (let ((rc (panel-gemm g mc nc d alpha (if (fx= pc 0) 0.0 1.0) (fx+ (job-c g) (fx* (fx+ (fx* ic n) jc) 4)) n)))
+          (if (fx< rc 0) rc (direct-rows g alpha jc nc pc d (fx+ ic mc)))))))
+
+  ;; Column blocks from jc on, each over depth slabs from pc on. A column panel is unpacked once for all rows.
+  (def- direct-gemm ((g Job) (alpha f64) (jc i64) (pc i64)) -> i64 !ffi
+    (cond
+      ((fx>= jc (job-n g)) 0)
+      ((fx>= pc (job-k g)) (direct-gemm g alpha (fx+ jc (EDGE)) 0))
+      (t
+       (let ((nc (fxmin2 (fx- (job-n g) jc) (EDGE))) (d (fxmin2 (fx- (job-k g) pc) (job-kc g))))
+         (unpack-panel (job-b g) (job-bp g) jc nc pc d)
+         (let ((rc (direct-rows g alpha jc nc pc d 0)))
+           (if (fx< rc 0) rc (direct-gemm g alpha jc (fx+ pc d))))))))
+
+  ;; ---- Scales that vary by row, column or slab: accumulate slabs in f64 ----
+
+  ;; Reads the scale of outer index o in depth block b.
+  (def- scale-at ((s Scale) (o i64) (b i64)) -> f64 !ffi
+    (ffi-read-f32 (scale-ptr s) (fx* (fx+ (fx* o (scale-ostep s)) (fx* b (scale-bstep s))) 4)))
+
+  ;; Adds one tile row, weighted by ra and the column scales sb, to the accumulators.
+  ;; @opt-hot
+  (def- add-row ((acc i64) (tile i64) (ra f64) (sb i64) (step i64) (j i64) (nc i64)) -> i64 !ffi
+    (if (fx>= j nc) 0
+      (let ((w (f64* ra (ffi-read-f32 sb (fx* (fx* j step) 4)))))
+        (ffi-write-f64 acc (fx* j 8) (f64+ (ffi-read-f64 acc (fx* j 8)) (f64* (ffi-read-f32 tile (fx* j 4)) w)))
+        (add-row acc tile ra sb step (fx+ j 1) nc))))
+
+  ;; Adds the finished slab tile of depth block b, rows [i, mc), to the accumulators.
+  (def- add-tile ((g Job) (sa Scale) (sb Scale) (ic i64) (jc i64) (b i64) (i i64) (mc i64) (nc i64)) -> i64 !ffi
+    (if (fx>= i mc) 0
+      (let ((col (fx+ (scale-ptr sb) (fx* (fx+ (fx* jc (scale-ostep sb)) (fx* b (scale-bstep sb))) 4))) (r (fx* i nc)))
+        (add-row (fx+ (job-acc g) (fx* r 8)) (fx+ (job-tp g) (fx* r 4)) (scale-at sa (fx+ ic i) b)
+                 col (scale-ostep sb) 0 nc)
+        (add-tile g sa sb ic jc b (fx+ i 1) mc nc))))
+
+  ;; Stores one accumulator row as (sum * ra) * sb[j], rounded once to f32.
+  ;; @opt-hot
+  (def- store-row ((c i64) (acc i64) (ra f64) (sb i64) (step i64) (j i64) (nc i64)) -> i64 !ffi
+    (if (fx>= j nc) 0
+      (progn
+        (ffi-write-f32 c (fx* j 4) (f64* (f64* (ffi-read-f64 acc (fx* j 8)) ra) (ffi-read-f32 sb (fx* (fx* j step) 4))))
+        (store-row c acc ra sb step (fx+ j 1) nc))))
+
+  ;; Stores rows [i, mc) of the block at (ic, jc).
+  (def- store-tile ((g Job) (sa Scale) (sb Scale) (ic i64) (jc i64) (i i64) (mc i64) (nc i64)) -> i64 !ffi
+    (if (fx>= i mc) 0
+      (progn
+        (store-row (fx+ (job-c g) (fx* (fx+ (fx* (fx+ ic i) (job-n g)) jc) 4)) (fx+ (job-acc g) (fx* (fx* i nc) 8))
+                   (scale-at sa (fx+ ic i) 0) (fx+ (scale-ptr sb) (fx* (fx* jc (scale-ostep sb)) 4)) (scale-ostep sb) 0 nc)
+        (store-tile g sa sb ic jc (fx+ i 1) mc nc))))
+
+  ;; Sums the depth slabs [pc, k) of the block at (ic, jc). With a single slab the column panel outlives the block, so
+  ;; only the first row block unpacks it.
+  (def- tiled-depth ((g Job) (sa Scale) (sb Scale) (ic i64) (mc i64) (jc i64) (nc i64) (pc i64)) -> i64 !ffi
+    (if (fx>= pc (job-k g)) 0
+      (let ((d (fxmin2 (fx- (job-k g) pc) (job-kc g))))
+        (unpack-panel (job-a g) (job-ap g) ic mc pc d)
+        (if (and (fx> ic 0) (fx= d (job-k g))) 0 (unpack-panel (job-b g) (job-bp g) jc nc pc d))
+        (let ((rc (panel-gemm g mc nc d 1.0 0.0 (job-tp g) nc)))
+          (if (fx< rc 0) rc
+            (progn
+              (add-tile g sa sb ic jc (fx/ pc (job-kc g)) 0 mc nc)
+              (tiled-depth g sa sb ic mc jc nc (fx+ pc d))))))))
+
+  ;; Blocks from (ic, jc) on, row blocks first. sa and sb weight each slab; ra and rb scale the finished sum.
+  (def- tiled-gemm ((g Job) (sa Scale) (sb Scale) (ra Scale) (rb Scale) (ic i64) (jc i64)) -> i64 !ffi
+    (cond
+      ((fx>= jc (job-n g)) 0)
+      ((fx>= ic (job-m g)) (tiled-gemm g sa sb ra rb 0 (fx+ jc (EDGE))))
+      (t
+       (let ((mc (fxmin2 (fx- (job-m g) ic) (EDGE))) (nc (fxmin2 (fx- (job-n g) jc) (EDGE))))
+         (rt/rt-memset (job-acc g) 0 (fx* (fx* mc nc) 8))
+         (let ((rc (tiled-depth g sa sb ic mc jc nc 0)))
+           (if (fx< rc 0) rc
+             (progn
+               (store-tile g ra rb ic jc 0 mc nc)
+               (tiled-gemm g sa sb ra rb (fx+ ic mc) jc))))))))
+
+  ;; Rescales one output row in place: c[j] = (c[j] * ra) * sb[j], rounded once to f32.
+  ;; @opt-hot
+  (def- scale-row ((c i64) (ra f64) (sb i64) (j i64) (n i64)) -> i64 !ffi
+    (if (fx>= j n) 0
+      (progn
+        (ffi-write-f32 c (fx* j 4) (f64* (f64* (ffi-read-f32 c (fx* j 4)) ra) (ffi-read-f32 sb (fx* j 4))))
+        (scale-row c ra sb (fx+ j 1) n))))
+
+  ;; Rescales rows [i, m) of c[m,n] by the row scales sa and the column scales sb.
+  (def- scale-rows ((c i64) (sa i64) (sb i64) (i i64) (m i64) (n i64)) -> i64 !ffi
+    (if (fx>= i m) 0
+      (progn
+        (scale-row (fx+ c (fx* (fx* i n) 4)) (ffi-read-f32 sa (fx* i 4)) sb 0 n)
+        (scale-rows c sa sb (fx+ i 1) m n))))
+
+  ;; ---- Kernels over raw host pointers ----
+
+  ;; Fills the decode table for E4M3FN, or for int8 when fp8 is false, and the constant 1.0.
+  (def- fill-head ((ws i64) (e4m3 bool) (i i64)) -> i64 !ffi
+    (if (fx= i 256)
+      (progn (ffi-write-f32 ws (UNIT-OFF) 1.0) 0)
+      (progn
+        (ffi-write-f64 ws (fx* i 8) (if e4m3 (fp8/decode-e4m3 i) (f64 (fx- (fxxor i 128) 128))))
+        (fill-head ws e4m3 (fx+ i 1)))))
+
+  ;; Turns a kernel status into a runtime result.
+  (def- kernel-result ((rc i64)) -> (pair sym any)
+    (cond
+      ((fx= rc 0) (rt/ok-val 0))
+      ((fx= rc (sk/KERR-OOM)) (rt/err-val "ERR_OOM" "GEMM kernel workspace allocation failed"))
+      (t (rt/err-val "ERR_INVALID_ARG" "GEMM kernel rejected the panel dimensions"))))
+
+  ;; Largest byte extent of one operand or workspace: 2^56, the end of the widest 64-bit user address space. Item
+  ;; counts, byte offsets and addresses stay exact below it.
+  (def- MAX-BYTES () -> i64 72057594037927936)
+
+  ;; True when the product of nonnegative dims is a possible extent in bytes. shape-numel divides before it
+  ;; multiplies and returns -1 for a product that does not fit an i64.
+  (def- bytes-fit? ((dims (list i64))) -> bool
+    (let ((b (rt/shape-numel dims))) (and (fx>= b 0) (fx<= b (MAX-BYTES)))))
+
+  ;; True when a block count is 0, for one scale, or gives every row a scale for each 128 of depth k. A negative
+  ;; count never does.
+  (def- blocks-cover? ((blocks i64) (k i64)) -> bool
+    (or (fx= blocks 0) (fx> blocks (fxshr (fx- k 1) 7))))
+
+  ;; Checks the sizes of a low-bit product before any address is used: signs, block counts, then the extents of the
+  ;; f32 output, of the operands with `size` bytes per element, and of the block scales. An empty output touches none.
+  (def lowbit-gemm-check ((m i64) (n i64) (k i64) (size i64) (sa-blocks i64) (sb-blocks i64)) -> (pair sym any)
+    (cond
+      ((or (fx< m 0) (fx< n 0) (fx< k 0)) (rt/err-val "ERR_INVALID_ARG" "negative low-bit GEMM dimension"))
+      ((not (and (blocks-cover? sa-blocks k) (blocks-cover? sb-blocks k)))
+       (rt/err-val "ERR_INVALID_ARG" "scale block count does not cover the GEMM depth"))
+      ((or (fx= m 0) (fx= n 0)) (rt/ok-val 0))
+      ((not (and (bytes-fit? (list m n 4)) (bytes-fit? (list m k size)) (bytes-fit? (list n k size))
+                 (bytes-fit? (list m sa-blocks 4)) (bytes-fit? (list n sb-blocks 4))))
+       (rt/err-val "ERR_INVALID_ARG" "low-bit GEMM dimensions are too large"))
+      (t (rt/ok-val 0))))
+
+  ;; True for a product without terms; kernels then only define the output.
+  (def- no-terms? ((m i64) (n i64) (k i64)) -> bool
+    (or (fx<= m 0) (fx<= n 0) (fx<= k 0)))
+
+  ;; f32 c[m,n] = op(a) * op(b) over contiguous row-major bf16 operands, op(a) m x k and op(b) k x n. K = 0 stores zeros.
+  (def fast-bf16-gemm! ((st rt/RtState) (ta bool) (tb bool) (m i64) (n i64) (k i64) (a i64) (b i64) (c i64)) -> (pair sym any) !ffi
+    (m/let-ok ((_dims (lowbit-gemm-check m n k 2 0 0)))
+      (if (no-terms? m n k)
+        (rt/ok-val (rt/rt-memset c 0 (fx* (fx* m n) 4)))
+        (m/let-ok ((ws (rt/rt-host-ws! st (plan-bytes m n k (DEPTH) nil))))
+          (let ((x (make-operand a (if ta m k) (not ta) 0)) (y (make-operand b (if tb k n) tb 0)))
+            (kernel-result (direct-gemm (make-plan ws x y m n k (DEPTH) c nil) 1.0 0 0)))))))
+
+  ;; f32 c[m,n] = op(a) * op(b) over E4M3FN bytes with positive f32 scales. A block count of 0 means sa (sb) points to
+  ;; one scale; otherwise it holds that many per logical row of op(a) (column of op(b)), one per 128 of depth, and a
+  ;; count that does not cover k is an error.
+  (def fast-fp8-e4m3-gemm! ((st rt/RtState) (ta bool) (tb bool) (m i64) (n i64) (k i64) (a i64) (b i64)
+                            (sa i64) (sa-blocks i64) (sb i64) (sb-blocks i64) (c i64)) -> (pair sym any) !ffi
+    (m/let-ok ((_dims (lowbit-gemm-check m n k 1 sa-blocks sb-blocks)))
+      (if (no-terms? m n k)
+        (rt/ok-val (rt/rt-memset c 0 (fx* (fx* m n) 4)))
+        (let* ((tiled (or (fx> sa-blocks 0) (fx> sb-blocks 0))) (kc (if tiled (FP8-BLOCK) (DEPTH))))
+          (m/let-ok ((ws (rt/rt-host-ws! st (plan-bytes m n k kc tiled))))
+            (fill-head ws t 0)
+            (let* ((x (make-operand a (if ta m k) (not ta) ws)) (y (make-operand b (if tb k n) tb ws))
+                   (g (make-plan ws x y m n k kc c tiled)) (one (make-scale (fx+ ws (UNIT-OFF)) 0 0)))
+              (kernel-result
+                (if tiled
+                  (tiled-gemm g (make-scale sa sa-blocks (if (fx> sa-blocks 0) 1 0))
+                              (make-scale sb sb-blocks (if (fx> sb-blocks 0) 1 0)) one one 0 0)
+                  (direct-gemm g (f64* (ffi-read-f32 sa 0) (ffi-read-f32 sb 0)) 0 0)))))))))
+
+  ;; f32 y[i,j] = (a[i,:] . w[j,:]) * sa[i] * sw[j] over signed bytes a[m,k] and w[n,k]. The dot product is exact for
+  ;; every k the verb accepts: one slab already fits f32 and is rescaled in place, more are summed in f64.
+  (def fast-w8a8-gemm! ((st rt/RtState) (m i64) (n i64) (k i64) (a i64) (w i64) (sa i64) (sw i64) (y i64)) -> (pair sym any) !ffi
+    (m/let-ok ((_dims (lowbit-gemm-check m n k 1 0 0)))
+      (if (no-terms? m n k)
+        (rt/ok-val (rt/rt-memset y 0 (fx* (fx* m n) 4)))
+        (let ((tiled (fx> k (DEPTH))))
+          (m/let-ok ((ws (rt/rt-host-ws! st (plan-bytes m n k (DEPTH) tiled))))
+            (fill-head ws nil 0)
+            (let ((g (make-plan ws (make-operand a k t ws) (make-operand w k t ws) m n k (DEPTH) y tiled))
+                  (one (make-scale (fx+ ws (UNIT-OFF)) 0 0)))
+              (if tiled
+                (kernel-result (tiled-gemm g one one (make-scale sa 1 0) (make-scale sw 1 0) 0 0))
+                (m/let-ok ((_dots (kernel-result (direct-gemm g 1.0 0 0))))
+                  (rt/ok-val (scale-rows y sa sw 0 m n))))))))))
+
+  ;; ---- Verb arguments ----
+
+  ;; Builds the usual argument error.
+  (def- invalid ((msg str)) -> (pair sym any) (rt/err-val "ERR_INVALID_ARG" msg))
+
+  ;; Refuses an unusable runtime or a wrong argument count before any tensor is resolved.
+  (def- check-call ((st rt/RtState) (arity-ok bool)) -> (pair sym any) !ffi
+    (cond
+      ((rt/rt-poisoned? st) (rt/err-val "ERR_SESSION_POISONED" "runtime state is poisoned"))
+      ((rt/rt-is-cuda st) (rt/err-val "ERR_NO_CUDA" "fast low-bit GEMM requires a CPU runtime"))
+      ((not arity-ok) (invalid "wrong number of fast low-bit GEMM arguments"))
+      (t (rt/ok-val 0))))
+
+  ;; Resolves argument i to a host tensor of the given dtype.
+  (def- host-tensor ((st rt/RtState) (args (list str)) (i i64) (name str) (dt i64)) -> (pair sym any) !ffi
+    (m/let-ok ((x (rt/arg-tensor st args i name)))
+      (cond
+        ((rt/tensorslot-is-cuda x) (rt/err-val "ERR_NO_CUDA" (cat name " must be a host tensor")))
+        ((fx= (rt/tensorslot-host-ptr x) 0) (invalid (cat name " has no host storage")))
+        ((not (fx= (rt/tensorslot-dtype x) dt))
+         (rt/err-val "ERR_DTYPE" (cat name " must have dtype " (rt/dtype-to-str dt))))
+        (t (rt/ok-val x)))))
+
+  ;; Resolves argument i to the data pointer of a tensor with an exact shape.
+  (def- shaped-ptr ((st rt/RtState) (args (list str)) (i i64) (name str) (dt i64) (shape (list i64))) -> (pair sym any) !ffi
+    (m/let-ok ((x (host-tensor st args i name dt)))
+      (if (equal (rt/tensorslot-shape x) shape)
+        (rt/ok-val (rt/tensorslot-host-ptr x))
+        (rt/err-val "ERR_SHAPE" (cat "wrong shape for " name)))))
+
+  ;; Optional 0 or 1 argument; absent means 0.
+  (def- flag-at ((args (list str)) (i i64) (name str)) -> (pair sym any)
+    (if (fx>= i (length args)) (rt/ok-val nil)
+      (m/let-ok ((v (rt/arg-i64 args i name)))
+        (if (or (fx= v 0) (fx= v 1)) (rt/ok-val (fx= v 1)) (invalid (cat name " must be 0 or 1"))))))
+
+  ;; True when f32 scales [i, n) are finite and positive, or zero where zero-ok is set.
+  (def- scales-ok? ((p i64) (i i64) (n i64) (zero-ok bool)) -> bool !ffi
+    (or (fx>= i n)
+        (let ((s (ffi-read-f32 p (fx* i 4))))
+          (and (or (f64> s 0.0) (and zero-ok (f64= s 0.0))) (f64= (f64- s s) 0.0) (scales-ok? p (fx+ i 1) n zero-ok)))))
+
+  ;; Hands out a freshly allocated output, or frees it when the kernel failed.
+  (def- finish ((st rt/RtState) (out rt/TensorSlot) (res (pair sym any))) -> (pair sym any) !ffi
+    (if (eq (car res) 'ok)
+      (rt/ok-val (rt/tensorslot-handle out))
+      (progn (rt/rt-tensor-free! st (rt/tensorslot-handle out)) res)))
+
+  ;; CPU_BF16_GEMM_FAST: dimensions come from the operand shapes and the transpose flags.
+  (def- h-bf16 ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (m/let-ok ((_call (check-call st (or (fx= (length args) 2) (fx= (length args) 4))))
+               (a (host-tensor st args 0 "a" (rt/DT-BF16))) (b (host-tensor st args 1 "b" (rt/DT-BF16)))
+               (ta (flag-at args 2 "trans-a")) (tb (flag-at args 3 "trans-b")))
+      (let ((as (rt/tensorslot-shape a)) (bs (rt/tensorslot-shape b)))
+        (if (not (and (fx= (length as) 2) (fx= (length bs) 2)))
+          (rt/err-val "ERR_SHAPE" "GEMM requires rank-2 operands")
+          (let ((rows (if ta (cadr as) (car as))) (k (if ta (car as) (cadr as)))
+                (bk (if tb (cadr bs) (car bs))) (n (if tb (car bs) (cadr bs))))
+            (if (not (fx= k bk))
+              (rt/err-val "ERR_SHAPE" "GEMM reduction dimensions differ")
+              (m/let-ok ((out (rt/rt-tensor-alloc! st (rt/DT-F32) (list rows n) nil)))
+                (finish st out (fast-bf16-gemm! st ta tb rows n k (rt/tensorslot-host-ptr a)
+                                                (rt/tensorslot-host-ptr b) (rt/tensorslot-host-ptr out))))))))))
+
+  ;; Validates an FP8 scale tensor and returns its block count per outer index, 0 for a scalar.
+  (def- fp8-scale-blocks ((s rt/TensorSlot) (outer i64) (k i64)) -> (pair sym any) !ffi
+    (let* ((shape (rt/tensorslot-shape s)) (blocks (fx+ (fxshr (fx- k 1) 7) 1))
+           (scalar (or (null shape) (equal shape (list 1)))))
+      (cond
+        ((not (or scalar (equal shape (list outer blocks)))) (rt/err-val "ERR_SHAPE" "invalid FP8 scale shape"))
+        ((not (scales-ok? (rt/tensorslot-host-ptr s) 0 (rt/tensorslot-numel s) nil))
+         (invalid "FP8 scales must be finite and positive"))
+        (t (rt/ok-val (if scalar 0 blocks))))))
+
+  ;; Validates the operands of an FP8 product whose dimensions and layout are known, then runs it.
+  (def- run-fp8 ((st rt/RtState) (args (list str)) (rows i64) (n i64) (k i64) (ta bool) (tb bool)) -> (pair sym any) !ffi
+    (m/let-ok ((a (shaped-ptr st args 0 "a" (rt/DT-U8) (if ta (list k rows) (list rows k))))
+               (b (shaped-ptr st args 1 "b" (rt/DT-U8) (if tb (list n k) (list k n))))
+               (sa (host-tensor st args 2 "scale-a" (rt/DT-F32))) (sb (host-tensor st args 3 "scale-b" (rt/DT-F32)))
+               (na (fp8-scale-blocks sa rows k)) (nb (fp8-scale-blocks sb n k))
+               (out (rt/rt-tensor-alloc! st (rt/DT-F32) (list rows n) nil)))
+      (finish st out (fast-fp8-e4m3-gemm! st ta tb rows n k a b (rt/tensorslot-host-ptr sa) na
+                                          (rt/tensorslot-host-ptr sb) nb (rt/tensorslot-host-ptr out)))))
+
+  ;; FP8_GEMM_CPU_FAST: dimensions, then the optional layout and output dtype.
+  (def- h-fp8 ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (let ((argc (length args)))
+      (m/let-ok ((_call (check-call st (and (fx>= argc 7) (fx<= argc 9))))
+                 (rows (rt/arg-i64 args 4 "m")) (n (rt/arg-i64 args 5 "n")) (k (rt/arg-i64 args 6 "k")))
+        (let ((layout (if (fx>= argc 8) (nth 7 args) "NN")))
+          (cond
+            ((no-terms? rows n k) (invalid "FP8 GEMM dimensions must be positive"))
+            ((not (or (equal layout "NN") (equal layout "NT") (equal layout "TN") (equal layout "TT")))
+             (invalid "FP8 GEMM layout must be NN, NT, TN, or TT"))
+            ((and (fx= argc 9) (not (fx= (rt/dtype-from-str (nth 8 args)) (rt/DT-F32))))
+             (rt/err-val "ERR_DTYPE" "fast FP8 GEMM output must be F32"))
+            (t (run-fp8 st args rows n k (fx= (byte layout 0) 84) (fx= (byte layout 1) 84))))))))
+
+  ;; QUANT_W8A8_GEMM_FAST: validates every operand before writing y.
+  (def- h-w8a8 ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (m/let-ok ((_call (check-call st (fx= (length args) 8)))
+               (rows (rt/arg-i64 args 5 "M")) (n (rt/arg-i64 args 6 "N")) (k (rt/arg-i64 args 7 "K"))
+               (_dims (if (no-terms? rows n k) (rt/err-val "ERR_SHAPE" "W8A8 dimensions must be positive") (rt/ok-val 0)))
+               (_bound (if (fx<= k 131071) (rt/ok-val 0) (invalid "W8A8 K exceeds signed i32 accumulation bound")))
+               (a (shaped-ptr st args 0 "a" (rt/DT-U8) (list rows k)))
+               (w (shaped-ptr st args 1 "w" (rt/DT-U8) (list n k)))
+               (sa (shaped-ptr st args 2 "sa" (rt/DT-F32) (list rows)))
+               (sw (shaped-ptr st args 3 "sw" (rt/DT-F32) (list n)))
+               (y (shaped-ptr st args 4 "y" (rt/DT-F32) (list rows n))))
+      (cond
+        ((member y (list a w sa sw)) (invalid "quantization output aliases another operand"))
+        ((not (and (scales-ok? sa 0 rows t) (scales-ok? sw 0 n t))) (invalid "invalid W8A8 scale"))
+        (t (fast-w8a8-gemm! st rows n k a w sa sw y)))))
+
+  ;; Adds the three verbs next to their reference versions; the registry is persistent, so use the returned value.
+  (def register-fast-lowbit-gemm-verbs! ((reg rt/VerbRegistry)) -> rt/VerbRegistry (!ffi !dyn)
+    (let* ((reg (rt/verb-register! reg "CPU_BF16_GEMM_FAST" h-bf16))
+           (reg (rt/verb-register! reg "FP8_GEMM_CPU_FAST" h-fp8)))
+      (rt/verb-register! reg "QUANT_W8A8_GEMM_FAST" h-w8a8))))

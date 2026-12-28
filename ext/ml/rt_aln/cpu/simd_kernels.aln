@@ -1,0 +1,687 @@
+;;; ext/ml/rt_aln/cpu/simd_kernels.aln -- Narrow numeric kernel boundary of the Pure-Alien CPU runtime
+;;;
+;;; Every hot numeric inner loop of ext/ml/rt_aln lives behind this module, so a wider tier (v256 / v512) can
+;;; replace a loop body here without touching a caller. The current tier is portable -O2 Alien.
+;;;
+;;; Calling convention:
+;;;   - Buffers are raw host addresses (i64); n counts elements. No alignment is required.
+;;;   - Destination first, then sources, then lengths (as rt-memcpy). GEMM and GEMV use the CBLAS order instead.
+;;;   - n <= 0 touches no memory. Kernels never read or write past the n elements they were given.
+;;;   - Writers return 0. GEMM and GEMV return KERR-ARG (-1) for bad dimensions and KERR-OOM (-2) for a failed
+;;;     workspace allocation, in both cases before writing any output.
+;;;   - dst may equal a source for elementwise kernels. Partial overlap is not supported.
+;;;
+;;; Numerics: f32 inputs widen exactly to f64, arithmetic runs in f64, and each stored f32 is rounded once unless a
+;;; kernel says otherwise. Products of two f32 values are exact in f64, so the fused steps of simd-dot-f32,
+;;; simd-gemm-f32 and simd-gemv-f32 return the same bits on every target.
+
+(module cpu.simd_kernels
+  (export simd-isa-caps KERR-ARG KERR-OOM
+          simd-dot-f32 simd-dot-f64 simd-axpy-f32 simd-axpy-f64 simd-scale-f32 simd-fill-f32
+          simd-gemm-f32 simd-gemv-f32
+          simd-bf16-to-f32 simd-f32-to-bf16-rne simd-f16-to-f32 simd-f32-to-f16-rne
+          simd-rmsnorm-f32 simd-layernorm-f32 simd-softmax-f32
+          simd-silu-f32 simd-swiglu-f32 simd-gelu-f32 simd-rope-f32 simd-transpose-2d-f32
+          simd-q8-0-dot-f32 simd-q4-0-dot-f32 simd-q4-g32-dot-f32)
+
+  (extern-c c-malloc "malloc" ((n u64)) -> c-ptr)
+  (extern-c c-free "free" ((p c-ptr)) -> void)
+
+  ;; Names the active kernel tier; a wider tier changes only this string and the loop bodies below.
+  (def simd-isa-caps () -> str "portable-o2")
+  ;; Status for dimensions or strides that do not describe a valid operand.
+  (def KERR-ARG () -> i64 -1)
+  ;; Status for a failed workspace allocation.
+  (def KERR-OOM () -> i64 -2)
+
+  ;; ---- Element access and loop generators ----
+
+  ;; The accessors take an element as base index i plus a constant lane k: the compiler proves the whole address
+  ;; range once before a loop only for offsets of the form i * size + constant.
+
+  ;; Reads f32 element i + k of p, widened to f64.
+  (def- f32@ ((p i64) (i i64) (k i64)) -> f64 !ffi (ffi-read-f32 p (fx+ (fx* i 4) (fx* k 4))))
+  ;; Writes v to f32 element i + k of p, rounded to nearest even.
+  (def- f32! ((p i64) (i i64) (k i64) (v f64)) -> i64 !ffi (progn (ffi-write-f32 p (fx+ (fx* i 4) (fx* k 4)) v) 0))
+  ;; Reads f64 element i + k of p.
+  (def- f64@ ((p i64) (i i64) (k i64)) -> f64 !ffi (ffi-read-f64 p (fx+ (fx* i 8) (fx* k 8))))
+  ;; Writes v to f64 element i + k of p.
+  (def- f64! ((p i64) (i i64) (k i64) (v f64)) -> i64 !ffi (progn (ffi-write-f64 p (fx+ (fx* i 8) (fx* k 8)) v) 0))
+  ;; Reads unsigned 16-bit element i + k of p.
+  (def- u16@ ((p i64) (i i64) (k i64)) -> i64 !ffi (ffi-read-u16 p (fx+ (fx* i 2) (fx* k 2))))
+  ;; Writes v in [0, 65535] to 16-bit element i + k of p.
+  (def- u16! ((p i64) (i i64) (k i64) (v i64)) -> i64 !ffi (progn (ffi-write-u16 p (fx+ (fx* i 2) (fx* k 2)) v) 0))
+  ;; Reads signed 32-bit element i + k of p.
+  (def- i32@ ((p i64) (i i64) (k i64)) -> i64 !ffi (ffi-read-i32 p (fx+ (fx* i 4) (fx* k 4))))
+  ;; Writes v to signed 32-bit element i + k of p.
+  (def- i32! ((p i64) (i i64) (k i64) (v i64)) -> i64 !ffi (progn (ffi-write-i32 p (fx+ (fx* i 4) (fx* k 4)) v) 0))
+  ;; Smaller of two i64 values.
+  (def- fxmin2 ((a i64) (b i64)) -> i64 (if (fx< a b) a b))
+  ;; Narrows a masked u64 to i64 (the mask keeps it in fixnum range).
+  (defmacro u64->fx (v) `(let ((v# ,v)) (if (fixnump v#) v# 0)))
+
+  ;; Defines (name params.. n) -> 0, which runs body once per element: w lanes per iteration, then a scalar tail.
+  ;; body names its element as index i plus lane k; k is replaced by a constant.
+  (defmacro def-map (name w params body)
+    (let* ((names (lambda (self ps) (if (null ps) nil (cons (car (car ps)) (self self (cdr ps))))))
+           (args (names names params))
+           (tail (sym (cat (str name) "-tail")))
+           (wide (sym (cat (str name) "-wide")))
+           (at-lane (lambda (self (e any) (l any))
+                      (cond ((eq e 'k) l)
+                            ((pairp e) (cons (self self (car e) l) (self self (cdr e) l)))
+                            (t e))))
+           (lanes (lambda (self l) (if (fx>= l w) nil (cons (at-lane at-lane body l) (self self (fx+ l 1)))))))
+      `(progn
+         (def- ,tail (,@params (i i64) (n i64)) -> i64 !ffi
+           (if (fx>= i n) 0 (progn ,(at-lane at-lane body 0) (,tail ,@args (fx+ i 1) n))))
+         (def- ,wide (,@params (i i64) (e i64)) -> i64 !ffi
+           (if (fx>= i e) 0 (progn ,@(lanes lanes 0) (,wide ,@args (fx+ i ,w) e))))
+         (def- ,name (,@params (n i64)) -> i64 !ffi
+           (if (fx<= n 0) 0
+             (let ((e (fxand n ,(fx- 0 w))))
+               (progn (,wide ,@args 0 e) (,tail ,@args e n))))))))
+
+  ;; Defines (name params.. n) -> f64, the sum over n elements of a * b with fused steps: eight interleaved
+  ;; accumulators reduced as ((0+1)+(2+3))+((4+5)+(6+7)), then the remaining terms in order. a and b name their
+  ;; element as in def-map.
+  (defmacro def-fold (name params a b)
+    (let* ((names (lambda (self ps) (if (null ps) nil (cons (car (car ps)) (self self (cdr ps))))))
+           (args (names names params))
+           (tail (sym (cat (str name) "-tail")))
+           (wide (sym (cat (str name) "-wide")))
+           (at-lane (lambda (self (e any) (l any))
+                      (cond ((eq e 'k) l)
+                            ((pairp e) (cons (self self (car e) l) (self self (cdr e) l)))
+                            (t e))))
+           (step (lambda (l acc) `(f64-fma ,(at-lane at-lane a l) ,(at-lane at-lane b l) ,acc))))
+      `(progn
+         (def- ,tail (,@params (i i64) (n i64) (s f64)) -> f64 !ffi
+           (if (fx>= i n) s (,tail ,@args (fx+ i 1) n ,(step 0 's))))
+         (def- ,wide (,@params (i i64) (e i64) (s0 f64) (s1 f64) (s2 f64) (s3 f64)
+                      (s4 f64) (s5 f64) (s6 f64) (s7 f64)) -> f64 !ffi
+           (if (fx>= i e)
+             (f64+ (f64+ (f64+ s0 s1) (f64+ s2 s3)) (f64+ (f64+ s4 s5) (f64+ s6 s7)))
+             (,wide ,@args (fx+ i 8) e
+                    ,(step 0 's0) ,(step 1 's1) ,(step 2 's2) ,(step 3 's3)
+                    ,(step 4 's4) ,(step 5 's5) ,(step 6 's6) ,(step 7 's7))))
+         (def- ,name (,@params (n i64)) -> f64 !ffi
+           (if (fx<= n 0) 0.0
+             (let ((e (fxand n -8)))
+               (,tail ,@args e n (,wide ,@args 0 e 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0))))))))
+
+  ;; ---- Level-1 kernels ----
+
+  ;; f32 dot product loop, shared by GEMV and RMSNorm.
+  (def-fold dot-f32 ((x i64) (y i64)) (f32@ x i k) (f32@ y i k))
+  ;; Dot product of two f32 vectors, accumulated in f64 and returned unrounded.
+  (def simd-dot-f32 ((x i64) (y i64) (n i64)) -> f64 !ffi
+    (dot-f32 x y n))
+
+  ;; Continues an f64 dot product in spans below the 2^28-element limit of ffi-f64-dot-ptr.
+  (def- dot-f64-spans ((x i64) (y i64) (n i64) (acc f64)) -> f64 !ffi
+    (if (fx<= n 268435456)
+      (f64+ acc (ffi-f64-dot-ptr x y n))
+      (dot-f64-spans (fx+ x 2147483648) (fx+ y 2147483648) (fx- n 268435456)
+                     (f64+ acc (ffi-f64-dot-ptr x y 268435456)))))
+  ;; Dot product of two f64 vectors through the native vector dot. Lane order follows the host, so the last bits
+  ;; can differ between CPUs with and without fused multiply-add.
+  (def simd-dot-f64 ((x i64) (y i64) (n i64)) -> f64 !ffi
+    (if (fx<= n 0) 0.0 (dot-f64-spans x y n 0.0)))
+
+  ;; Fused f32 multiply-add loop.
+  (def-map axpy-f32 8 ((y i64) (a f64) (x i64)) (f32! y i k (f64-fma a (f32@ x i k) (f32@ y i k))))
+  ;; y[i] = a * x[i] + y[i] over f32 vectors.
+  (def simd-axpy-f32 ((y i64) (a f64) (x i64) (n i64)) -> i64 !ffi
+    (axpy-f32 y a x n))
+
+  ;; Fused f64 multiply-add loop.
+  (def-map axpy-f64 8 ((y i64) (a f64) (x i64)) (f64! y i k (f64-fma a (f64@ x i k) (f64@ y i k))))
+  ;; y[i] = a * x[i] + y[i] over f64 vectors with one fused rounding.
+  (def simd-axpy-f64 ((y i64) (a f64) (x i64) (n i64)) -> i64 !ffi
+    (axpy-f64 y a x n))
+
+  ;; f32 scaling loop, shared by BLAS beta scaling and the normalizations.
+  (def-map scale-f32 8 ((dst i64) (a f64) (x i64)) (f32! dst i k (f64* a (f32@ x i k))))
+  ;; dst[i] = a * x[i] over f32 vectors.
+  (def simd-scale-f32 ((dst i64) (a f64) (x i64) (n i64)) -> i64 !ffi
+    (scale-f32 dst a x n))
+
+  ;; f32 fill loop.
+  (def-map fill-f32 8 ((dst i64) (v f64)) (f32! dst i k v))
+  ;; dst[i] = v rounded to f32.
+  (def simd-fill-f32 ((dst i64) (v f64) (n i64)) -> i64 !ffi
+    (fill-f32 dst v n))
+
+  ;; ---- GEMM and GEMV ----
+
+  ;; Cache block edge shared by rows, columns and depth: each packed f64 panel and the accumulator tile is 128 KiB.
+  (def- GEMM-BLOCK () -> i64 128)
+
+  ;; One GEMM call. Element (i, p) of op(A) is a[i*ars + p*acs], element (p, j) of op(B) is b[p*brs + j*bcs].
+  ;; ap, bp and tp are the packed operands and the f64 accumulator tiles.
+  (struct Gemm
+    (m i64) (n i64) (k i64) (alpha f64) (beta f64)
+    (a i64) (ars i64) (acs i64) (b i64) (brs i64) (bcs i64) (c i64) (ldc i64)
+    (ap i64) (bp i64) (tp i64))
+
+  ;; Rounds a count up to whole four-lane panels.
+  (def- panel-lanes ((n i64)) -> i64 (fxand (fx+ n 3) -4))
+
+  ;; Packs k depth steps, ss elements apart, of the four source lanes at s0..s3 into an f64 panel.
+  (def- pack-panel4 ((d i64) (s0 i64) (s1 i64) (s2 i64) (s3 i64) (ss i64) (q i64) (p i64) (k i64)) -> i64 !ffi
+    (if (fx>= p k) 0
+      (progn
+        (f64! d (fx* p 4) 0 (f32@ s0 q 0))
+        (f64! d (fx* p 4) 1 (f32@ s1 q 0))
+        (f64! d (fx* p 4) 2 (f32@ s2 q 0))
+        (f64! d (fx* p 4) 3 (f32@ s3 q 0))
+        (pack-panel4 d s0 s1 s2 s3 ss (fx+ q ss) (fx+ p 1) k))))
+
+  ;; Packs one lane of a partial panel, or zero padding when live is false.
+  (def- pack-lane ((d i64) (s i64) (ss i64) (live bool) (p i64) (k i64)) -> i64 !ffi
+    (if (fx>= p k) 0
+      (progn
+        (f64! d (fx* p 4) 0 (if live (f32@ s (fx* p ss) 0) 0.0))
+        (pack-lane d s ss live (fx+ p 1) k))))
+
+  ;; Packs lanes [j, n) into consecutive four-lane panels, zero padding the last one.
+  (def- pack-panels ((d i64) (s i64) (ls i64) (ss i64) (k i64) (j i64) (n i64)) -> i64 !ffi
+    (if (fx>= j n) 0
+      (let ((dp (fx+ d (fx* (fx* j k) 8))) (sp (fx+ s (fx* (fx* j ls) 4))) (left (fx- n j)))
+        (if (fx>= left 4)
+          (pack-panel4 dp sp (fx+ sp (fx* ls 4)) (fx+ sp (fx* ls 8)) (fx+ sp (fx* ls 12)) ss 0 0 k)
+          (progn
+            (pack-lane dp sp ss t 0 k)
+            (pack-lane (fx+ dp 8) (fx+ sp (fx* ls 4)) ss (fx> left 1) 0 k)
+            (pack-lane (fx+ dp 16) (fx+ sp (fx* ls 8)) ss (fx> left 2) 0 k)
+            (pack-lane (fx+ dp 24) sp ss nil 0 k)))
+        (pack-panels d s ls ss k (fx+ j 4) n))))
+
+  ;; Half of the 4x4 register block: adds the depth-k product of a four-row panel and two columns of a four-column
+  ;; panel to the accumulators at c. Eight accumulators plus operands fit sixteen vector registers without spills.
+  ;; @opt-hot
+  (def- gemm-micro-4x2 ((a i64) (b i64) (c i64) (o i64) (e i64)
+                        (c00 f64) (c01 f64) (c10 f64) (c11 f64) (c20 f64) (c21 f64) (c30 f64) (c31 f64)) -> i64 !ffi
+    (if (fx>= o e)
+      (progn
+        (f64! c 0 0 c00) (f64! c 0 1 c01) (f64! c 0 4 c10) (f64! c 0 5 c11)
+        (f64! c 0 8 c20) (f64! c 0 9 c21) (f64! c 0 12 c30) (f64! c 0 13 c31)
+        0)
+      (let* ((b0 (ffi-read-f64 b o)) (b1 (ffi-read-f64 b (fx+ o 8)))
+             (a0 (ffi-read-f64 a o)) (a1 (ffi-read-f64 a (fx+ o 8)))
+             (a2 (ffi-read-f64 a (fx+ o 16))) (a3 (ffi-read-f64 a (fx+ o 24))))
+        (gemm-micro-4x2 a b c (fx+ o 32) e
+                        (f64-fma a0 b0 c00) (f64-fma a0 b1 c01) (f64-fma a1 b0 c10) (f64-fma a1 b1 c11)
+                        (f64-fma a2 b0 c20) (f64-fma a2 b1 c21) (f64-fma a3 b0 c30) (f64-fma a3 b1 c31)))))
+
+  ;; Starts one half block from the accumulators already at c.
+  (defmacro micro-half (a b c e)
+    `(gemm-micro-4x2 ,a ,b ,c 0 ,e
+                     (f64@ ,c 0 0) (f64@ ,c 0 1) (f64@ ,c 0 4) (f64@ ,c 0 5)
+                     (f64@ ,c 0 8) (f64@ ,c 0 9) (f64@ ,c 0 12) (f64@ ,c 0 13)))
+
+  ;; Runs the 4x4 register block over the row panels of one column panel; tiles are 128 bytes apart.
+  (def- gemm-tiles ((ap i64) (bp i64) (tp i64) (kc i64) (i i64) (mc i64)) -> i64 !ffi
+    (if (fx>= i mc) 0
+      (let ((a (fx+ ap (fx* (fx* i kc) 8))) (c (fx+ tp (fx* i 32))) (e (fx* kc 32)))
+        (micro-half a bp c e)
+        (micro-half a (fx+ bp 16) (fx+ c 16) e)
+        (gemm-tiles ap bp tp kc (fx+ i 4) mc))))
+
+  ;; Runs every column panel of one packed block; mp is the padded row count of the accumulator tiles.
+  (def- gemm-panels ((ap i64) (bp i64) (tp i64) (kc i64) (mc i64) (mp i64) (j i64) (nc i64)) -> i64 !ffi
+    (if (fx>= j nc) 0
+      (progn
+        (gemm-tiles ap (fx+ bp (fx* (fx* j kc) 8)) (fx+ tp (fx* (fx* j mp) 8)) kc 0 mc)
+        (gemm-panels ap bp tp kc mc mp (fx+ j 4) nc))))
+
+  ;; Accumulates op(A) * op(B) over the whole depth for the block at (ic, jc) into the f64 tiles.
+  (def- gemm-depth ((g Gemm) (ic i64) (mc i64) (jc i64) (nc i64) (pc i64)) -> i64 !ffi
+    (let ((left (fx- (gemm-k g) pc)))
+      (if (fx<= left 0) 0
+        (let ((kc (fxmin2 left (GEMM-BLOCK))) (ars (gemm-ars g)) (acs (gemm-acs g)) (brs (gemm-brs g)) (bcs (gemm-bcs g)))
+          (pack-panels (gemm-ap g) (fx+ (gemm-a g) (fx* (fx+ (fx* ic ars) (fx* pc acs)) 4)) ars acs kc 0 mc)
+          (pack-panels (gemm-bp g) (fx+ (gemm-b g) (fx* (fx+ (fx* pc brs) (fx* jc bcs)) 4)) bcs brs kc 0 nc)
+          (gemm-panels (gemm-ap g) (gemm-bp g) (gemm-tp g) kc mc (panel-lanes mc) 0 nc)
+          (gemm-depth g ic mc jc nc (fx+ pc kc))))))
+
+  ;; Writes one accumulator row back as c[j] = alpha * tile + beta * c[j], never reading c when beta is zero. s walks
+  ;; the row inside its tile; consecutive column tiles are ts elements apart.
+  (def- gemm-store-row ((c i64) (s i64) (ts i64) (alpha f64) (beta f64) (j i64) (n i64)) -> i64 !ffi
+    (if (fx>= j n) 0
+      (let ((v (f64* alpha (f64@ s (fx+ (fx* (fxshr j 2) ts) (fxand j 3)) 0))))
+        (f32! c j 0 (if (f64= beta 0.0) v (f64-fma beta (f32@ c j 0) v)))
+        (gemm-store-row c s ts alpha beta (fx+ j 1) n))))
+
+  ;; Writes rows [i, mc) of the finished block at c.
+  (def- gemm-store ((g Gemm) (c i64) (i i64) (mc i64) (nc i64)) -> i64 !ffi
+    (if (fx>= i mc) 0
+      (progn
+        (gemm-store-row (fx+ c (fx* (fx* i (gemm-ldc g)) 4))
+                        (fx+ (gemm-tp g) (fx* (fx+ (fx* (fxshr i 2) 16) (fx* (fxand i 3) 4)) 8))
+                        (fx* (panel-lanes mc) 4) (gemm-alpha g) (gemm-beta g) 0 nc)
+        (gemm-store g c (fx+ i 1) mc nc))))
+
+  ;; Computes the column blocks [jc, n) of the row block at ic.
+  (def- gemm-cols ((g Gemm) (ic i64) (mc i64) (jc i64)) -> i64 !ffi
+    (let ((left (fx- (gemm-n g) jc)))
+      (if (fx<= left 0) 0
+        (let ((nc (fxmin2 left (GEMM-BLOCK))))
+          (ffi-memset (gemm-tp g) 0 (fx* (fx* (panel-lanes mc) (panel-lanes nc)) 8))
+          (gemm-depth g ic mc jc nc 0)
+          (gemm-store g (fx+ (gemm-c g) (fx* (fx+ (fx* ic (gemm-ldc g)) jc) 4)) 0 mc nc)
+          (gemm-cols g ic mc (fx+ jc nc))))))
+
+  ;; Computes the row blocks [ic, m).
+  (def- gemm-rows ((g Gemm) (ic i64)) -> i64 !ffi
+    (let ((left (fx- (gemm-m g) ic)))
+      (if (fx<= left 0) 0
+        (let ((mc (fxmin2 left (GEMM-BLOCK))))
+          (gemm-cols g ic mc 0)
+          (gemm-rows g (fx+ ic mc))))))
+
+  ;; c = beta * c for one output row: zero fill (without reading c) at beta 0 and no write at beta 1.
+  (def- scale-output ((c i64) (n i64) (beta f64)) -> i64 !ffi
+    (cond
+      ((f64= beta 1.0) 0)
+      ((f64= beta 0.0) (fill-f32 c 0.0 n))
+      (t (scale-f32 c beta c n))))
+
+  ;; Applies scale-output to rows [i, m) of a matrix.
+  (def- scale-output-rows ((c i64) (ldc i64) (i i64) (m i64) (n i64) (beta f64)) -> i64 !ffi
+    (if (fx>= i m) 0
+      (progn
+        (scale-output (fx+ c (fx* (fx* i ldc) 4)) n beta)
+        (scale-output-rows c ldc (fx+ i 1) m n beta))))
+
+  ;; Row-major C = alpha * op(A) * op(B) + beta * C with op(A) m x k, op(B) k x n and strides lda, ldb, ldc in
+  ;; elements. Each sum runs over k in order in f64 and is rounded once into C, so the result does not depend on
+  ;; cache blocking or on how a caller splits rows and columns across threads.
+  (def simd-gemm-f32 ((trans-a bool) (trans-b bool) (m i64) (n i64) (k i64) (alpha f64)
+                      (a i64) (lda i64) (b i64) (ldb i64) (beta f64) (c i64) (ldc i64)) -> i64 !ffi
+    (cond
+      ((or (fx< m 0) (fx< n 0) (fx< k 0) (fx< ldc n)
+           (fx< lda (if trans-a m k)) (fx< ldb (if trans-b k n))) (KERR-ARG))
+      ((or (fx= m 0) (fx= n 0)) 0)
+      ((or (fx= k 0) (f64= alpha 0.0)) (scale-output-rows c ldc 0 m n beta))
+      (t
+       (let* ((mp (panel-lanes (fxmin2 m (GEMM-BLOCK)))) (np (panel-lanes (fxmin2 n (GEMM-BLOCK))))
+              (kc (fxmin2 k (GEMM-BLOCK)))
+              (a-bytes (fx* (fx* mp kc) 8)) (b-bytes (fx* (fx* np kc) 8))
+              (ws (c-malloc (fx+ (fx+ a-bytes b-bytes) (fx* (fx* mp np) 8)))))
+         (if (= ws 0) (KERR-OOM)
+           (progn
+             (gemm-rows (make-gemm m n k alpha beta
+                                   a (if trans-a 1 lda) (if trans-a lda 1)
+                                   b (if trans-b 1 ldb) (if trans-b ldb 1)
+                                   c ldc ws (fx+ ws a-bytes) (fx+ ws (fx+ a-bytes b-bytes))) 0)
+             (c-free ws)
+             0))))))
+
+  ;; y[i] = alpha * s + beta * y[i], never reading y when beta is zero.
+  (def- blend! ((y i64) (i i64) (alpha f64) (s f64) (beta f64)) -> i64 !ffi
+    (let ((v (f64* alpha s)))
+      (f32! y i 0 (if (f64= beta 0.0) v (f64-fma beta (f32@ y i 0) v)))))
+
+  ;; Untransposed GEMV rows [i, m): one row dot product per output.
+  (def- gemv-rows ((n i64) (alpha f64) (a i64) (lda i64) (x i64) (beta f64) (y i64) (i i64) (m i64)) -> i64 !ffi
+    (if (fx>= i m) 0
+      (progn
+        (blend! y i alpha (dot-f32 (fx+ a (fx* (fx* i lda) 4)) x n) beta)
+        (gemv-rows n alpha a lda x beta y (fx+ i 1) m))))
+
+  ;; Eight adjacent column sums of A against x for transposed GEMV, blended into y once all m rows are in.
+  (def- gemv-cols8 ((alpha f64) (a i64) (lda i64) (x i64) (beta f64) (y i64) (i i64) (m i64)
+                    (s0 f64) (s1 f64) (s2 f64) (s3 f64) (s4 f64) (s5 f64) (s6 f64) (s7 f64)) -> i64 !ffi
+    (if (fx>= i m)
+      (progn
+        (blend! y 0 alpha s0 beta) (blend! y 1 alpha s1 beta) (blend! y 2 alpha s2 beta) (blend! y 3 alpha s3 beta)
+        (blend! y 4 alpha s4 beta) (blend! y 5 alpha s5 beta) (blend! y 6 alpha s6 beta) (blend! y 7 alpha s7 beta)
+        0)
+      (let ((v (f32@ x i 0)) (r (fx* i lda)))
+        (gemv-cols8 alpha a lda x beta y (fx+ i 1) m
+                    (f64-fma v (f32@ a r 0) s0) (f64-fma v (f32@ a r 1) s1)
+                    (f64-fma v (f32@ a r 2) s2) (f64-fma v (f32@ a r 3) s3)
+                    (f64-fma v (f32@ a r 4) s4) (f64-fma v (f32@ a r 5) s5)
+                    (f64-fma v (f32@ a r 6) s6) (f64-fma v (f32@ a r 7) s7)))))
+
+  ;; Dot product of one column of A (stride lda) with x.
+  (def-fold dot-col-f32 ((a i64) (lda i64) (x i64)) (f32@ a (fx* (fx+ i k) lda) 0) (f32@ x i k))
+
+  ;; Transposed GEMV outputs [j, n): blocks of eight columns, then single columns.
+  (def- gemv-cols ((m i64) (alpha f64) (a i64) (lda i64) (x i64) (beta f64) (y i64) (j i64) (n i64)) -> i64 !ffi
+    (cond
+      ((fx>= j n) 0)
+      ((fx>= (fx- n j) 8)
+       (progn
+         (gemv-cols8 alpha (fx+ a (fx* j 4)) lda x beta (fx+ y (fx* j 4)) 0 m 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0)
+         (gemv-cols m alpha a lda x beta y (fx+ j 8) n)))
+      (t
+       (progn
+         (blend! y j alpha (dot-col-f32 (fx+ a (fx* j 4)) lda x m) beta)
+         (gemv-cols m alpha a lda x beta y (fx+ j 1) n)))))
+
+  ;; Row-major y = alpha * op(A) * x + beta * y with A stored m x n. y has m elements, or n when trans is set. Each
+  ;; output is summed in f64 and rounded once.
+  (def simd-gemv-f32 ((trans bool) (m i64) (n i64) (alpha f64) (a i64) (lda i64) (x i64) (beta f64) (y i64)) -> i64 !ffi
+    (let ((ny (if trans n m)) (nx (if trans m n)))
+      (cond
+        ((or (fx< m 0) (fx< n 0) (fx< lda n)) (KERR-ARG))
+        ((or (fx= nx 0) (f64= alpha 0.0)) (scale-output y ny beta))
+        (trans (gemv-cols m alpha a lda x beta y 0 n))
+        (t (gemv-rows n alpha a lda x beta y 0 m)))))
+
+  ;; ---- Half-precision conversions ----
+
+  ;; Reads the bit pattern of f32 element i + k as an unsigned value.
+  (def- f32-bits@ ((p i64) (i i64) (k i64)) -> i64 !ffi (fxand (i32@ p i k) 4294967295))
+
+  ;; Rounds f32 bits to bf16 bits: nearest even on the low 16 bits, NaN quieted with its sign and top payload kept.
+  (def- bf16-rne ((u i64)) -> i64
+    (let ((h (fxshr u 16)))
+      (if (fx> (fxand u 2147483647) 2139095040)
+        (fxor h 64)
+        (fxshr (fx+ u (fx+ 32767 (fxand h 1))) 16))))
+
+  ;; Rounds f32 bits to f16 bits. Below 2^-14, adding 2^28 in f64 leaves the value in units of 2^-24 (rounded to
+  ;; nearest even) in the low mantissa bits. Normal values rebias the exponent and round the low 13 bits, whose carry
+  ;; also produces infinity from 65520 up.
+  (def- f16-rne ((u i64)) -> i64
+    (let ((m (fxand u 2147483647)) (s (fxand (fxshr u 16) 32768)))
+      (cond
+        ((fx< m 947912704) (fxor s (u64->fx (u64-and (f64->bits (f64+ (f32-bits->f64 m) 268435456.0)) 2047))))
+        ((fx< m 1199570944)
+         (let ((r (fx- m 939524096)))
+           (fxor s (fxshr (fx+ r (fx+ 4095 (fxand (fxshr r 13) 1))) 13))))
+        ((fx> m 2139095040) (fxor s (fxor 32256 (fxand (fxshr m 13) 1023))))
+        (t (fxor s 31744)))))
+
+  ;; Shifts sign-extended bf16 bits into the high half of an f32.
+  (def-map bf16-to-f32 8 ((dst i64) (src i64))
+    (i32! dst i k (fx* (fx- (fxxor (u16@ src i k) 32768) 32768) 65536)))
+  ;; Widens bf16 to f32 exactly, bit for bit (NaN payloads included).
+  (def simd-bf16-to-f32 ((dst i64) (src i64) (n i64)) -> i64 !ffi
+    (bf16-to-f32 dst src n))
+
+  ;; bf16 narrowing loop.
+  (def-map f32-to-bf16 4 ((dst i64) (src i64)) (u16! dst i k (bf16-rne (f32-bits@ src i k))))
+  ;; Narrows f32 to bf16, rounding to nearest even. Subnormals are kept and overflow gives infinity.
+  (def simd-f32-to-bf16-rne ((dst i64) (src i64) (n i64)) -> i64 !ffi
+    (f32-to-bf16 dst src n))
+
+  ;; f16 widening loop.
+  (def-map f16-to-f32 8 ((dst i64) (src i64)) (f32! dst i k (f16-bits->f32 (u16@ src i k))))
+  ;; Widens f16 to f32 exactly, subnormals included. Signaling NaNs come back quiet.
+  (def simd-f16-to-f32 ((dst i64) (src i64) (n i64)) -> i64 !ffi
+    (f16-to-f32 dst src n))
+
+  ;; f16 narrowing loop.
+  (def-map f32-to-f16 2 ((dst i64) (src i64)) (u16! dst i k (f16-rne (f32-bits@ src i k))))
+  ;; Narrows f32 to f16, rounding to nearest even with gradual underflow. NaNs are quieted, keeping sign and payload.
+  (def simd-f32-to-f16-rne ((dst i64) (src i64) (n i64)) -> i64 !ffi
+    (f32-to-f16 dst src n))
+
+  ;; ---- Normalization ----
+
+  ;; dst = x * a * w.
+  (def-map scale2-f32 4 ((dst i64) (a f64) (x i64) (w i64)) (f32! dst i k (f64* (f64* (f32@ x i k) a) (f32@ w i k))))
+  ;; One RMSNorm row: dst[i] = x[i] / sqrt(mean(x^2) + eps) * w[i]. w = 0 means no weight.
+  (def simd-rmsnorm-f32 ((dst i64) (x i64) (w i64) (n i64) (eps f64)) -> i64 !ffi
+    (if (fx<= n 0) 0
+      (let ((inv (f64/ 1.0 (f64sqrt (f64+ (f64/ (dot-f32 x x n) (f64 n)) eps)))))
+        (if (= w 0) (scale-f32 dst inv x n) (scale2-f32 dst inv x w n)))))
+
+  ;; Sum of x.
+  (def-fold sum-f32 ((x i64)) 1.0 (f32@ x i k))
+  ;; Sum of (x - mu)^2.
+  (def-fold sum-sq-centered ((x i64) (mu f64)) (f64- (f32@ x i k) mu) (f64- (f32@ x i k) mu))
+  ;; dst = (x - mu) * r.
+  (def-map center-scale 4 ((dst i64) (x i64) (mu f64) (r f64)) (f32! dst i k (f64* (f64- (f32@ x i k) mu) r)))
+  ;; dst = (x - mu) * r * w.
+  (def-map center-scale-w 4 ((dst i64) (x i64) (mu f64) (r f64) (w i64))
+    (f32! dst i k (f64* (f64* (f64- (f32@ x i k) mu) r) (f32@ w i k))))
+  ;; dst = (x - mu) * r + b.
+  (def-map center-scale-b 4 ((dst i64) (x i64) (mu f64) (r f64) (b i64))
+    (f32! dst i k (f64+ (f64* (f64- (f32@ x i k) mu) r) (f32@ b i k))))
+  ;; dst = (x - mu) * r * w + b.
+  (def-map center-scale-wb 4 ((dst i64) (x i64) (mu f64) (r f64) (w i64) (b i64))
+    (f32! dst i k (f64+ (f64* (f64* (f64- (f32@ x i k) mu) r) (f32@ w i k)) (f32@ b i k))))
+  ;; One LayerNorm row: dst[i] = (x[i] - mean) / sqrt(variance + eps) * w[i] + b[i], with the population variance.
+  ;; w = 0 and b = 0 drop the weight and the bias.
+  (def simd-layernorm-f32 ((dst i64) (x i64) (w i64) (b i64) (n i64) (eps f64)) -> i64 !ffi
+    (if (fx<= n 0) 0
+      (let* ((mu (f64/ (sum-f32 x n) (f64 n)))
+             (r (f64/ 1.0 (f64sqrt (f64+ (f64/ (sum-sq-centered x mu n) (f64 n)) eps)))))
+        (cond
+          ((and (= w 0) (= b 0)) (center-scale dst x mu r n))
+          ((= b 0) (center-scale-w dst x mu r w n))
+          ((= w 0) (center-scale-b dst x mu r b n))
+          (t (center-scale-wb dst x mu r w b n))))))
+
+  ;; ---- Exponential kernels ----
+
+  ;; Evaluates ascending coefficients at x by Estrin's scheme with fused steps.
+  (defmacro estrin (x &rest cs)
+    (let* ((pairs (lambda (self v xs)
+                    (cond ((null xs) nil)
+                          ((null (cdr xs)) xs)
+                          (t (cons `(f64-fma ,v ,(car (cdr xs)) ,(car xs)) (self self v (cdr (cdr xs))))))))
+           (level (lambda (self v d xs)
+                    (if (null (cdr xs)) (car xs)
+                      (let ((nv (sym (cat "estrin-x" (str d)))) (ys (pairs pairs v xs)))
+                        (if (null (cdr ys)) (car ys) `(let ((,nv (f64* ,v ,v))) ,(self self nv (fx+ d 1) ys))))))))
+      `(let ((estrin-x0 ,x)) ,(level level 'estrin-x0 1 cs))))
+
+  ;; The kernels below expand their arithmetic as macros: one element is already a long run of independent operations,
+  ;; so unrolling by hand gains nothing, while a call per element would.
+
+  ;; e^x for x in [-708, 709] with relative error below 2^-46: x = k ln2 + r, |r| <= ln2 / 2, a degree-11 polynomial
+  ;; in r and an exact 2^k scale. NaN stays NaN. There is no table, so it vectorizes lane by lane.
+  (defmacro exp-core (x)
+    `(let* ((x# ,x)
+            (t# (f64+ (f64* x# 1.4426950408889634) 6755399441055744.0))
+            (k# (f64- t# 6755399441055744.0))
+            (r# (f64- (f64- x# (f64* k# 0.6931471803691238)) (f64* k# 1.9082149292705877e-10))))
+       (f64* (bits->f64 (u64-shl (u64+ (f64->bits t#) 1023) 52))
+             (estrin r# 1.0 1.0 0.5 0.16666666666666666 0.041666666666666664 0.008333333333333333
+                     0.001388888888888889 0.0001984126984126984 2.48015873015873e-5 2.7557319223985893e-6
+                     2.755731922398589e-7 2.505210838544172e-8))))
+
+  ;; x raised to at least lo. NaN passes through.
+  (defmacro floor-at (x lo) `(let ((v# ,x)) (if (f64< v# ,lo) ,lo v#)))
+
+  ;; Largest element of x[i..n) and m, ignoring NaN.
+  (def- max-f32 ((x i64) (i i64) (n i64) (m f64)) -> f64 !ffi
+    (if (fx>= i n) m
+      (let ((v (f32@ x i 0)))
+        (max-f32 x (fx+ i 1) n (if (f64> v m) v m)))))
+
+  ;; Stores e^(x[i] - top) for i in [i, n) and returns the f64 sum of the unrounded values.
+  (def- softmax-exp ((dst i64) (x i64) (top f64) (i i64) (n i64) (sum f64)) -> f64 !ffi
+    (if (fx>= i n) sum
+      (let ((e (exp-core (floor-at (f64- (f32@ x i 0) top) -708.0))))
+        (f32! dst i 0 e)
+        (softmax-exp dst x top (fx+ i 1) n (f64+ sum e)))))
+
+  ;; One softmax row. Exponentials are stored as f32 and then normalized in place, so an output carries two roundings.
+  ;; A row holding NaN or +inf, or only -inf, becomes all NaN; -inf in any other row gives exactly 0.
+  (def simd-softmax-f32 ((dst i64) (x i64) (n i64)) -> i64 !ffi
+    (if (fx<= n 0) 0
+      (let ((sum (softmax-exp dst x (max-f32 x 0 n (f64/ -1.0 0.0)) 0 n 0.0)))
+        (scale-f32 dst (f64/ 1.0 sum) dst n))))
+
+  ;; x * sigmoid(x) = x / (1 + e^-x) in f64. Inputs below -708 act as -708, which rounds to -0.0 in f32, so -inf gives
+  ;; -0.0.
+  (defmacro silu-core (x)
+    `(let ((z# (floor-at ,x -708.0)))
+       (f64/ z# (f64+ 1.0 (exp-core (floor-at (f64- 0.0 z#) -708.0))))))
+
+  ;; dst[i] = silu(x[i]) for i in [i, n).
+  (def- silu-loop ((dst i64) (x i64) (i i64) (n i64)) -> i64 !ffi
+    (if (fx>= i n) 0
+      (progn
+        (f32! dst i 0 (silu-core (f32@ x i 0)))
+        (silu-loop dst x (fx+ i 1) n))))
+  ;; dst[i] = x[i] / (1 + e^-x[i]).
+  (def simd-silu-f32 ((dst i64) (x i64) (n i64)) -> i64 !ffi
+    (silu-loop dst x 0 n))
+
+  ;; dst[i] = silu(gate[i]) * up[i] for i in [i, n).
+  (def- swiglu-loop ((dst i64) (gate i64) (up i64) (i i64) (n i64)) -> i64 !ffi
+    (if (fx>= i n) 0
+      (progn
+        (f32! dst i 0 (f64* (silu-core (f32@ gate i 0)) (f32@ up i 0)))
+        (swiglu-loop dst gate up (fx+ i 1) n))))
+  ;; dst[i] = silu(gate[i]) * up[i], rounded once.
+  (def simd-swiglu-f32 ((dst i64) (gate i64) (up i64) (n i64)) -> i64 !ffi
+    (swiglu-loop dst gate up 0 n))
+
+  ;; Exact (erf) GELU in f64: max(x, 0) - a * Q(a) with a = |x| and Q the normal upper tail, which has no
+  ;; cancellation on either side. Q(a) = e^(-a^2/2) * P(u), u = (a - 4.75) / (a + 4.75), with P a degree-15 Chebyshev
+  ;; fit of relative error 2^-44 for a <= 14.5. Past 14.5 a * Q(a) is below half the least f32 subnormal, so x and a are
+  ;; clamped there. The sign of x never decides a branch.
+  (defmacro gelu-core (x)
+    `(let* ((x# (floor-at ,x -14.5))
+            (m# (bits->f64 (u64-and (f64->bits x#) 9223372036854775807)))
+            (a# (if (f64< m# 14.5) m# 14.5))
+            (u# (f64/ (f64- a# 4.75) (f64+ a# 4.75)))
+            (q# (f64* (exp-core (f64* -0.5 (f64* a# a#)))
+                      (estrin u# 0.08067539917255157 -0.1494742761522679 0.11848975582154637 -0.07960503883881477
+                              0.044453673397191 -0.019867284972691645 0.006532049241522726 -0.0011930903946086593
+                              -0.00013094443693064195 0.0001508048889811993 -2.420405869265447e-05
+                              -1.1983620390493728e-05 4.9389652497290185e-06 1.0274627748693893e-06
+                              -7.206152432434636e-07 -2.1088579745763422e-07))))
+       (f64- (f64* 0.5 (f64+ x# m#)) (f64* a# q#))))
+
+  ;; dst[i] = gelu(x[i]) for i in [i, n).
+  (def- gelu-loop ((dst i64) (x i64) (i i64) (n i64)) -> i64 !ffi
+    (if (fx>= i n) 0
+      (progn
+        (f32! dst i 0 (gelu-core (f32@ x i 0)))
+        (gelu-loop dst x (fx+ i 1) n))))
+  ;; dst[i] = x[i] * Phi(x[i]), the exact erf form of GELU (not the tanh approximation).
+  (def simd-gelu-f32 ((dst i64) (x i64) (n i64)) -> i64 !ffi
+    (gelu-loop dst x 0 n))
+
+  ;; ---- Rotary embedding and transpose ----
+
+  ;; Plane rotation of the halves x0 and x1 into d0 and d1.
+  (def-map rope-f32 4 ((d0 i64) (d1 i64) (x0 i64) (x1 i64) (co i64) (si i64))
+    (let ((p (f32@ x0 i k)) (q (f32@ x1 i k)) (c (f32@ co i k)) (s (f32@ si i k)))
+      (f32! d0 i k (f64- (f64* p c) (f64* q s)))
+      (f32! d1 i k (f64+ (f64* p s) (f64* q c)))))
+  ;; Rotates one head of d elements (d even, half-split layout): the pair (x[i], x[d/2 + i]) turns by the angle whose
+  ;; f32 cosine and sine are co[i] and si[i], i < d/2. An odd d is rejected with KERR-ARG.
+  (def simd-rope-f32 ((dst i64) (x i64) (co i64) (si i64) (d i64)) -> i64 !ffi
+    (if (fx= (fxand d 1) 1) (KERR-ARG)
+      (let ((h (fxshr d 1)))
+        (rope-f32 dst (fx+ dst (fx* h 4)) x (fx+ x (fx* h 4)) co si h))))
+
+  ;; Moves columns [c, ce) of four source rows into four adjacent lanes of consecutive output rows.
+  (def- transpose-rows4 ((d i64) (s0 i64) (s1 i64) (s2 i64) (s3 i64) (rows i64) (c i64) (ce i64)) -> i64 !ffi
+    (if (fx>= c ce) 0
+      (let ((o (fx* c rows)))
+        (i32! d o 0 (i32@ s0 c 0))
+        (i32! d o 1 (i32@ s1 c 0))
+        (i32! d o 2 (i32@ s2 c 0))
+        (i32! d o 3 (i32@ s3 c 0))
+        (transpose-rows4 d s0 s1 s2 s3 rows (fx+ c 1) ce))))
+  ;; Moves columns [c, ce) of one source row into one lane of consecutive output rows.
+  (def- transpose-row ((d i64) (s i64) (rows i64) (c i64) (ce i64)) -> i64 !ffi
+    (if (fx>= c ce) 0
+      (progn
+        (i32! d (fx* c rows) 0 (i32@ s c 0))
+        (transpose-row d s rows (fx+ c 1) ce))))
+  ;; Transposes rows [r, rows) of the column tile [c, ce).
+  (def- transpose-tile ((dst i64) (src i64) (rows i64) (cols i64) (r i64) (c i64) (ce i64)) -> i64 !ffi
+    (let ((d (fx+ dst (fx* r 4))) (s (fx+ src (fx* (fx* r cols) 4))) (w (fx* cols 4)))
+      (cond
+        ((fx>= r rows) 0)
+        ((fx>= (fx- rows r) 4)
+         (progn
+           (transpose-rows4 d s (fx+ s w) (fx+ s (fx* w 2)) (fx+ s (fx* w 3)) rows c ce)
+           (transpose-tile dst src rows cols (fx+ r 4) c ce)))
+        (t
+         (progn
+           (transpose-row d s rows c ce)
+           (transpose-tile dst src rows cols (fx+ r 1) c ce))))))
+  ;; Transposes in tiles of 64 columns, so the output lines being filled stay in the first-level cache.
+  (def- transpose-tiles ((dst i64) (src i64) (rows i64) (cols i64) (c i64)) -> i64 !ffi
+    (if (fx>= c cols) 0
+      (progn
+        (transpose-tile dst src rows cols 0 c (fxmin2 cols (fx+ c 64)))
+        (transpose-tiles dst src rows cols (fx+ c 64)))))
+  ;; Writes the cols x rows transpose of the row-major rows x cols matrix src, bit for bit. dst must not overlap src.
+  (def simd-transpose-2d-f32 ((dst i64) (src i64) (rows i64) (cols i64)) -> i64 !ffi
+    (if (fx<= rows 0) 0 (transpose-tiles dst src rows cols 0)))
+
+  ;; ---- Block-quantized dot products ----
+
+  ;; Weight k of Q8_0 block b: int8 at byte 2 + k of a 34-byte block.
+  (def- q8-0-weight ((q i64) (b i64) (k i64)) -> f64 !ffi
+    (f64 (fx- (fxxor (ffi-read-u8 q (fx+ (fx* b 34) (fx+ k 2))) 128) 128)))
+  ;; Weight k of Q4_0 block b: weights 0-15 in the low nibbles and 16-31 in the high nibbles of an 18-byte block.
+  (def- q4-0-weight ((q i64) (b i64) (k i64)) -> f64 !ffi
+    (if (fx< k 16)
+      (f64 (fx- (fxand (ffi-read-u8 q (fx+ (fx* b 18) (fx+ k 2))) 15) 8))
+      (f64 (fx- (fxshr (ffi-read-u8 q (fx+ (fx* b 18) (fx- k 14))) 4) 8))))
+  ;; Weight k of Q4_G32 group b: even k in the low nibble and odd k in the high nibble of byte k / 2.
+  (def- q4-g32-weight ((q i64) (b i64) (k i64)) -> f64 !ffi
+    (if (fx= (fxand k 1) 0)
+      (f64 (fx- (fxand (ffi-read-u8 q (fx+ (fx* b 16) (fxshr k 1))) 15) 8))
+      (f64 (fx- (fxshr (ffi-read-u8 q (fx+ (fx* b 16) (fxshr k 1))) 4) 8))))
+  ;; f16 scale that starts Q8_0 block b.
+  (def- q8-0-scale ((q i64) (b i64)) -> f64 !ffi (f16-bits->f32 (ffi-read-u16 q (fx* b 34))))
+  ;; f16 scale that starts Q4_0 block b.
+  (def- q4-0-scale ((q i64) (b i64)) -> f64 !ffi (f16-bits->f32 (ffi-read-u16 q (fx* b 18))))
+  ;; f32 scale of Q4_G32 group b, kept apart from the weights.
+  (def- q4-g32-scale ((scales i64) (b i64)) -> f64 !ffi (ffi-read-f32 scales (fx* b 4)))
+  ;; Element k of the b-th run of 32 f32 values.
+  (def- x32@ ((x i64) (b i64) (k i64)) -> f64 !ffi (ffi-read-f32 x (fx+ (fx* b 128) (fx* k 4))))
+
+  ;; Defines (name q scales x n) -> f64 = sum over blocks of scale * (weights . x). Each full block runs 32 constant
+  ;; lanes in eight interleaved sums, so address checks happen once per call. A partial last block uses its leading
+  ;; weights in order.
+  (defmacro def-quant-dot (name scale weight)
+    (let* ((partial (sym (cat (str name) "-partial")))
+           (blocks (sym (cat (str name) "-blocks")))
+           (term (lambda (k) `(,weight q b ,k)))
+           (sum4 (lambda (k)
+                   `(f64-fma ,(term (fx+ k 24)) (x32@ x b ,(fx+ k 24))
+                             (f64-fma ,(term (fx+ k 16)) (x32@ x b ,(fx+ k 16))
+                                      (f64-fma ,(term (fx+ k 8)) (x32@ x b ,(fx+ k 8))
+                                               (f64* ,(term k) (x32@ x b ,k))))))))
+      `(progn
+         (def- ,partial ((q i64) (x i64) (b i64) (k i64) (n i64) (s f64)) -> f64 !ffi
+           (if (fx>= k n) s
+             (,partial q x b (fx+ k 1) n (f64-fma ,(term 'k) (x32@ x b k) s))))
+         (def- ,blocks ((q i64) (scales i64) (x i64) (b i64) (e i64) (acc f64)) -> f64 !ffi
+           (if (fx>= b e) acc
+             (let* ((s0 (f64+ ,(sum4 0) ,(sum4 1))) (s1 (f64+ ,(sum4 2) ,(sum4 3)))
+                    (s2 (f64+ ,(sum4 4) ,(sum4 5))) (s3 (f64+ ,(sum4 6) ,(sum4 7))))
+               (,blocks q scales x (fx+ b 1) e
+                        (f64-fma (,scale scales b) (f64+ (f64+ s0 s1) (f64+ s2 s3)) acc)))))
+         (def- ,name ((q i64) (scales i64) (x i64) (n i64)) -> f64 !ffi
+           (if (fx<= n 0) 0.0
+             (let* ((e (fxshr n 5)) (left (fxand n 31)) (acc (,blocks q scales x 0 e 0.0)))
+               (if (fx= left 0) acc
+                 (f64-fma (,scale scales e) (,partial q x e 0 left 0.0) acc))))))))
+
+  ;; Block loops of the three weight formats.
+  (def-quant-dot q8-0-dot q8-0-scale q8-0-weight)
+  (def-quant-dot q4-0-dot q4-0-scale q4-0-weight)
+  (def-quant-dot q4-g32-dot q4-g32-scale q4-g32-weight)
+
+  ;; Dot product of a GGML Q8_0 row (34-byte blocks: f16 scale, 32 int8 weights) with n f32 values. If n is not a
+  ;; multiple of 32, only the leading weights of the last block are used.
+  (def simd-q8-0-dot-f32 ((q i64) (x i64) (n i64)) -> f64 !ffi
+    (q8-0-dot q q x n))
+  ;; Dot product of a GGML Q4_0 row (18-byte blocks: f16 scale, 16 bytes of weights biased by 8) with n f32 values. A
+  ;; partial last block works as in simd-q8-0-dot-f32.
+  (def simd-q4-0-dot-f32 ((q i64) (x i64) (n i64)) -> f64 !ffi
+    (q4-0-dot q q x n))
+  ;; Dot product of a groupwise Q4_G32 row with n f32 values: 16 weight bytes per 32-element group at q, biased by 8,
+  ;; and one f32 scale per group at scales.
+  (def simd-q4-g32-dot-f32 ((q i64) (scales i64) (x i64) (n i64)) -> f64 !ffi
+    (q4-g32-dot q scales x n)))

@@ -1,0 +1,527 @@
+;;; tests/ml/rt_aln/test_cpu_simd_boundary.aln -- Unit and edge-case tests of cpu.simd_kernels
+;;;
+;;; Every buffer ends exactly at an inaccessible page, so one element read or written past the end faults. References
+;;; are plain in-order f64 loops, exhaustive encodings, or ml.math_pure. Prints one line per group and exits 1 on any
+;;; mismatch.
+
+(import cpu.simd_kernels :as sk)
+(import ml.math_pure :as mp)
+
+(extern-c c-mmap "mmap" ((addr u64) (n u64) (prot i32) (flags i32) (fd i32) (off i64)) -> c-ptr)
+(extern-c c-mprotect "mprotect" ((addr c-ptr) (n u64) (prot i32)) -> i32)
+
+;; ---- Buffers and comparisons ----
+
+;; Maps a zeroed buffer of n bytes whose end touches a PROT_NONE page.
+(def- buf ((n i64)) -> i64 !ffi
+  (let* ((body (fx* (fx+ (fx/ (fx+ n 4095) 4096) 1) 4096))
+         (p (c-mmap 0 (fx+ body 4096) 3 34 -1 0)))
+    (cond
+      ((fx<= p 0) (error "mmap failed"))
+      ((fx= (c-mprotect (fx+ p body) 4096 0) 0) (fx- (fx+ p body) n))
+      (t (error "mprotect failed")))))
+
+;; Reads f32 element i of p.
+(def- rf ((p i64) (i i64)) -> f64 !ffi (ffi-read-f32 p (fx* i 4)))
+;; Writes f32 element i of p.
+(def- wf ((p i64) (i i64) (v f64)) -> i64 !ffi (progn (ffi-write-f32 p (fx* i 4) v) 0))
+;; Reads the unsigned bits of 32-bit element i of p.
+(def- rb ((p i64) (i i64)) -> i64 !ffi (fxand (ffi-read-i32 p (fx* i 4)) 4294967295))
+;; Writes unsigned 32-bit pattern v to element i of p.
+(def- wb ((p i64) (i i64) (v i64)) -> i64 !ffi
+  (progn (ffi-write-i32 p (fx* i 4) (if (fx> v 2147483647) (fx- v 4294967296) v)) 0))
+;; Reads 16-bit element i of p.
+(def- rh ((p i64) (i i64)) -> i64 !ffi (ffi-read-u16 p (fx* i 2)))
+;; Bits of v rounded to f32.
+(def- bits ((v f64)) -> i64 (f64->f32-bits v))
+;; True when v is NaN.
+(def- nan? ((v f64)) -> bool (not (f64= v v)))
+;; Quiet NaN and the infinities.
+(def- qnan () -> f64 (f32-bits->f64 2143289344))
+(def- inf () -> f64 (f32-bits->f64 2139095040))
+(def- -inf () -> f64 (f32-bits->f64 4286578688))
+;; Absolute value.
+(def- fabs ((v f64)) -> f64 (if (f64< v 0.0) (f64- 0.0 v) v))
+
+;; Position of an f32 on the ordered integer line, so adjacent values differ by one and both zeros coincide.
+(def- ordered ((b i64)) -> i64 (if (fx> b 2147483647) (fx- 2147483648 b) b))
+;; Distance in f32 units in the last place between stored element i of p and v; NaN only matches NaN.
+(def- ulps ((p i64) (i i64) (v f64)) -> i64 !ffi
+  (let ((a (rf p i)))
+    (if (or (nan? a) (nan? v)) (if (and (nan? a) (nan? v)) 0 1000000000)
+      (let ((d (fx- (ordered (rb p i)) (ordered (bits v))))) (if (fx< d 0) (fx- 0 d) d)))))
+
+;; 0 when ok, else 1 after printing the label.
+(def- chk ((label str) (ok bool)) -> i64 !io
+  (if ok 0 (progn (print (cat "FAIL " label)) 1)))
+;; Checks an f64 result against an expected value within an absolute tolerance.
+(def- near ((label str) (got f64) (want f64) (tol f64)) -> i64 !io
+  (if (or (f64= got want) (not (f64> (fabs (f64- got want)) tol))) (if (nan? got) (chk (cat label " NaN") nil) 0)
+    (progn (print (list "got" got "want" want)) (chk label nil))))
+;; Sums f over a list of integers.
+(def- sum-over ((f (fn (i64) i64 (!io !ffi !dyn))) (xs (list i64)) (acc i64)) -> i64 (!io !ffi !dyn)
+  (if (null xs) acc (sum-over f (cdr xs) (fx+ acc (f (car xs))))))
+;; Vector lengths around every unroll width.
+(def- lengths () -> (list i64) '(0 1 2 3 4 5 7 8 9 15 16 17 31 32 33 63 64 65 100 129))
+
+;; Next state of a 31-bit linear congruential generator.
+(def- lcg ((s i64)) -> i64 (fxand (fx+ (fx* s 1103515245) 12345) 2147483647))
+;; Fills n f32 with full-mantissa values in [-4, 4).
+(def- fill-rand ((p i64) (i i64) (n i64) (s i64)) -> i64 !ffi
+  (if (fx>= i n) p (progn (wf p i (f64/ (f64 (fx- s 1073741824)) 268435456.0)) (fill-rand p (fx+ i 1) n (lcg s)))))
+;; Fills n f32 with integers in [-64, 63], whose products and sums are exact.
+(def- fill-int ((p i64) (i i64) (n i64) (s i64)) -> i64 !ffi
+  (if (fx>= i n) p (progn (wf p i (f64 (fx- (fxand (fxshr s 12) 127) 64))) (fill-int p (fx+ i 1) n (lcg s)))))
+;; Fills n raw 32-bit patterns.
+(def- fill-bits ((p i64) (i i64) (n i64) (s i64)) -> i64 !ffi
+  (if (fx>= i n) p (progn (wb p i (fxand (fx* s 2654435761) 4294967295)) (fill-bits p (fx+ i 1) n (lcg s)))))
+;; Fills n bytes.
+(def- fill-bytes ((p i64) (i i64) (n i64) (s i64)) -> i64 !ffi
+  (if (fx>= i n) p (progn (ffi-write-u8 p i (fxand (fxshr s 13) 255)) (fill-bytes p (fx+ i 1) n (lcg s)))))
+;; Fresh random and integer f32 buffers.
+(def- rand-buf ((n i64) (seed i64)) -> i64 !ffi (fill-rand (buf (fx* n 4)) 0 n (lcg seed)))
+(def- int-buf ((n i64) (seed i64)) -> i64 !ffi (fill-int (buf (fx* n 4)) 0 n (lcg seed)))
+;; Fresh f64 copy of n f32 elements.
+(def- widen ((d i64) (s i64) (i i64) (n i64)) -> i64 !ffi
+  (if (fx>= i n) d (progn (ffi-write-f64 d (fx* i 8) (rf s i)) (widen d s (fx+ i 1) n))))
+;; Fresh f32 buffer holding the elements of a list.
+(def- list-buf ((xs (list f64))) -> i64 !ffi
+  (let ((p (buf (fx* (length xs) 4)))) (progn (store-list p 0 xs) p)))
+(def- store-list ((p i64) (i i64) (xs (list f64))) -> i64 !ffi
+  (if (null xs) 0 (progn (wf p i (car xs)) (store-list p (fx+ i 1) (cdr xs)))))
+
+;; Counts elements where f(i) is false, printing the first.
+(def- bad ((label str) (f (fn (i64) bool (!ffi !dyn))) (i i64) (n i64)) -> i64 (!io !ffi !dyn)
+  (cond ((fx>= i n) 0)
+        ((f i) (bad label f (fx+ i 1) n))
+        (t (progn (print (list "FAIL" label "at" i)) 1))))
+
+;; ---- Level 1 ----
+
+;; In-order f64 dot product.
+(def- ref-dot ((x i64) (y i64) (i i64) (n i64) (s f64)) -> f64 !ffi
+  (if (fx>= i n) s (ref-dot x y (fx+ i 1) n (f64+ s (f64* (rf x i) (rf y i))))))
+
+;; Dot, axpy, scale and fill at one length.
+(def- level1 ((n i64)) -> i64 (!io !ffi !dyn)
+  (let* ((x (int-buf n 3)) (y (int-buf n 5)) (u (rand-buf n 7)) (v (rand-buf n 9)) (y0 (rand-buf n 9)) (u0 (rand-buf n 7))
+         (want (ref-dot x y 0 n 0.0)) (wide (ref-dot u v 0 n 0.0))
+         (xd (widen (buf (fx* n 8)) x 0 n)) (yd (widen (buf (fx* n 8)) y 0 n)) (ud (widen (buf (fx* n 8)) u 0 n))
+         (d (buf (fx* n 4))) (at-n (cat " n=" (str n))))
+    (fx+ (fx+ (fx+ (chk (cat "dot-f32 exact" at-n) (f64= (sk/simd-dot-f32 x y n) want))
+                   (near (cat "dot-f32 random" at-n) (sk/simd-dot-f32 u v n) wide 0.000000000001))
+              (fx+ (chk (cat "dot-f64 exact" at-n) (f64= (sk/simd-dot-f64 xd yd n) want))
+                   (progn (sk/simd-axpy-f32 v 0.1 u n)
+                          (bad "axpy-f32" (lambda (i) (fx= (rb v i) (bits (f64-fma 0.1 (rf u i) (rf y0 i))))) 0 n))))
+         (fx+ (fx+ (progn (sk/simd-axpy-f64 yd 0.1 ud n)
+                          (bad "axpy-f64" (lambda (i) (f64= (ffi-read-f64 yd (fx* i 8)) (f64-fma 0.1 (rf u i) (rf y i)))) 0 n))
+                   (progn (sk/simd-scale-f32 d -0.3 u n)
+                          (bad "scale-f32" (lambda (i) (fx= (rb d i) (bits (f64* -0.3 (rf u i))))) 0 n)))
+              (fx+ (progn (sk/simd-scale-f32 u 2.5 u n)
+                          (bad "scale-f32 in place" (lambda (i) (fx= (rb u i) (bits (f64* 2.5 (rf u0 i))))) 0 n))
+                   (progn (sk/simd-fill-f32 d 0.1 n)
+                          (bad "fill-f32" (lambda (i) (fx= (rb d i) 1036831949)) 0 n)))))))
+
+;; ---- GEMM and GEMV ----
+
+;; In-order f64 sum of op(A)[i, p] * op(B)[p, j].
+(def- ref-sum ((ta bool) (tb bool) (a i64) (lda i64) (b i64) (ldb i64) (i i64) (j i64) (p i64) (k i64) (s f64)) -> f64 !ffi
+  (if (fx>= p k) s
+    (ref-sum ta tb a lda b ldb i j (fx+ p 1) k
+             (f64+ s (f64* (rf a (if ta (fx+ (fx* p lda) i) (fx+ (fx* i lda) p)))
+                           (rf b (if tb (fx+ (fx* j ldb) p) (fx+ (fx* p ldb) j))))))))
+
+;; One GEMM against the reference, bit for bit, with padded strides whose padding must stay untouched.
+(def- gemm-case ((ta bool) (tb bool) (m i64) (n i64) (k i64) (alpha f64) (beta f64)) -> i64 (!io !ffi !dyn)
+  (let* ((lda (fx+ (if ta m k) 3)) (ldb (fx+ (if tb k n) 2)) (ldc (fx+ n 5))
+         (a (rand-buf (fx* (if ta k m) lda) (fx+ m 11))) (b (rand-buf (fx* (if tb n k) ldb) (fx+ n 13)))
+         (c (rand-buf (fx* m ldc) 17)) (c0 (rand-buf (fx* m ldc) 17))
+         (rc (sk/simd-gemm-f32 ta tb m n k alpha a lda b ldb beta c ldc)))
+    (fx+ (chk "gemm status" (fx= rc 0))
+         (bad (cat "gemm " (str (list ta tb m n k alpha beta)))
+              (lambda (q)
+                (let ((i (fx/ q ldc)) (j (mod q ldc)))
+                  (if (fx>= j n) (fx= (rb c q) (rb c0 q))
+                    (let ((v (f64* alpha (ref-sum ta tb a lda b ldb i j 0 k 0.0))))
+                      (fx= (rb c q) (bits (if (f64= beta 0.0) v (f64-fma beta (rf c0 q) v))))))))
+              0 (fx* m ldc)))))
+
+;; All four transpose modes and three scalings of one shape.
+(def- gemm-shape ((m i64) (n i64) (k i64)) -> i64 (!io !ffi !dyn)
+  (let ((modes (lambda (alpha beta)
+                 (fx+ (fx+ (gemm-case nil nil m n k alpha beta) (gemm-case t nil m n k alpha beta))
+                      (fx+ (gemm-case nil t m n k alpha beta) (gemm-case t t m n k alpha beta))))))
+    (fx+ (modes 1.0 0.0) (fx+ (modes 0.5 1.0) (modes -1.25 0.3)))))
+
+;; Special scalars, non-finite data, empty shapes, bad arguments and independence from row splitting.
+(def- gemm-edges () -> i64 (!io !ffi !dyn)
+  (let* ((nans (list-buf (list (qnan) (qnan) (qnan) (qnan)))) (ones (list-buf '(1.0 2.0 3.0 4.0)))
+         (c (list-buf (list (qnan) (qnan) (qnan) (qnan)))) (z (list-buf '(5.0 6.0 7.0 8.0)))
+         (a (rand-buf 390 21)) (b (rand-buf 91 23)) (whole (buf 840)) (parts (buf 840)))
+    (sk/simd-gemm-f32 nil nil 2 2 2 1.0 ones 2 ones 2 0.0 c 2)
+    (let* ((r1 (chk "beta 0 ignores NaN output" (and (f64= (rf c 0) 7.0) (f64= (rf c 1) 10.0) (f64= (rf c 2) 15.0) (f64= (rf c 3) 22.0))))
+           (r2 (progn (sk/simd-gemm-f32 nil nil 2 2 2 0.0 nans 2 nans 2 2.0 z 2)
+                      (chk "alpha 0 ignores NaN inputs" (and (f64= (rf z 0) 10.0) (f64= (rf z 3) 16.0)))))
+           (r3 (progn (wf z 0 (qnan)) (wf z 3 (inf))
+                      (sk/simd-gemm-f32 nil nil 2 2 0 1.0 nans 2 nans 2 0.0 z 2)
+                      (wf c 0 (qnan))
+                      (sk/simd-gemv-f32 nil 1 2 0.0 nans 2 nans 0.0 c)
+                      (chk "k 0 or alpha 0 with beta 0 clears" (and (fx= (rb z 0) 0) (fx= (rb z 3) 0) (fx= (rb c 0) 0)))))
+           (r4 (progn (sk/simd-gemm-f32 nil nil 1 2 2 1.0 nans 2 ones 2 0.0 z 2)
+                      (chk "NaN input propagates" (and (nan? (rf z 0)) (nan? (rf z 1)) (fx= (rb z 2) 0)))))
+           (r5 (chk "bad arguments"
+                    (and (fx= (sk/simd-gemm-f32 nil nil -1 2 2 1.0 0 2 0 2 0.0 0 2) (sk/KERR-ARG))
+                         (fx= (sk/simd-gemm-f32 nil nil 2 2 3 1.0 0 2 0 2 0.0 0 2) -1)
+                         (fx= (sk/simd-gemm-f32 nil t 2 2 3 1.0 0 3 0 2 0.0 0 2) -1)
+                         (fx= (sk/simd-gemm-f32 nil nil 2 2 2 1.0 0 2 0 2 0.0 0 1) -1)
+                         (fx= (sk/simd-gemv-f32 nil 2 3 1.0 0 2 0 0.0 0) -1))))
+           (r6 (chk "empty output" (and (fx= (sk/simd-gemm-f32 nil nil 0 4 4 1.0 0 4 0 4 0.0 0 4) 0)
+                                        (fx= (sk/simd-gemm-f32 nil nil 4 0 4 1.0 0 4 0 4 0.0 0 4) 0)))))
+      (sk/simd-gemm-f32 nil nil 30 7 13 1.0 a 13 b 7 0.0 whole 7)
+      (sk/simd-gemm-f32 nil nil 11 7 13 1.0 a 13 b 7 0.0 parts 7)
+      (sk/simd-gemm-f32 nil nil 19 7 13 1.0 (fx+ a 572) 13 b 7 0.0 (fx+ parts 308) 7)
+      (fx+ (fx+ (fx+ r1 r2) (fx+ r3 r4))
+           (fx+ (fx+ r5 r6) (bad "gemm row split" (lambda (i) (fx= (rb whole i) (rb parts i))) 0 210))))))
+
+;; One GEMV in one mode: exact on integer data, within one ulp on random data.
+(def- gemv-case ((tr bool) (m i64) (n i64) (beta f64)) -> i64 (!io !ffi !dyn)
+  (let* ((lda (fx+ n 2)) (nx (if tr m n)) (ny (if tr n m))
+         (run (lambda (label a x exact)
+                (let ((y (rand-buf ny 31)) (y0 (rand-buf ny 31)))
+                  (sk/simd-gemv-f32 tr m n 1.5 a lda x beta y)
+                  (bad (cat label (str (list tr m n beta)))
+                       (lambda (j)
+                         (let ((v (f64* 1.5 (ref-sum tr nil a lda x 1 j 0 0 nx 0.0))))
+                           (fx<= (ulps y j (if (f64= beta 0.0) v (f64-fma beta (rf y0 j) v))) (if exact 0 1))))
+                       0 ny)))))
+    (fx+ (run "gemv int " (int-buf (fx* m lda) 33) (int-buf nx 35) t)
+         (run "gemv random " (rand-buf (fx* m lda) 33) (rand-buf nx 35) nil))))
+
+;; Every GEMV mode and beta of one shape.
+(def- gemv-shape ((m i64) (n i64)) -> i64 (!io !ffi !dyn)
+  (fx+ (fx+ (gemv-case nil m n 0.0) (gemv-case t m n 0.0)) (fx+ (gemv-case nil m n -0.5) (gemv-case t m n -0.5))))
+
+;; ---- Half precision ----
+
+;; Expected increment of encoding i when rounding a value below (0), at (1) or above (2) the tie to i + 1.
+(def- step-up ((side i64) (i i64)) -> i64 (cond ((fx= side 0) 0) ((fx= side 1) (fxand i 1)) (t 1)))
+
+;; Magnitude bits of a 16-bit encoding.
+(def- mag ((i i64)) -> i64 (fxand i 32767))
+
+;; bf16: every encoding widens to its shifted bits and narrows back; every tie and its neighbours round correctly.
+(def- bf16-test () -> i64 (!io !ffi !dyn)
+  (let* ((n 65536) (h (buf (fx* n 2))) (w (buf (fx* n 4))) (back (buf (fx* n 2)))
+         (seq (lambda (self i) (if (fx>= i n) 0 (progn (ffi-write-u16 h (fx* i 2) i) (self self (fx+ i 1))))))
+         (put (lambda (self low i) (if (fx>= i n) 0 (progn (wb w i (fx+ (fx* i 65536) low)) (self self low (fx+ i 1))))))
+         (round (lambda (label low side)
+                  (put put low 0)
+                  (sk/simd-f32-to-bf16-rne back w n)
+                  (bad label (lambda (i) (or (fx>= (mag i) 32640) (fx= (rh back i) (fx+ i (step-up side i))))) 0 n))))
+    (seq seq 0)
+    (sk/simd-bf16-to-f32 w h n)
+    (sk/simd-f32-to-bf16-rne back w n)
+    (let ((r1 (bad "bf16 widen" (lambda (i) (fx= (rb w i) (fx* i 65536))) 0 n))
+          (r2 (bad "bf16 round trip"
+                   (lambda (i) (fx= (rh back i) (if (fx> (mag i) 32640) (fxor i 64) i))) 0 n)))
+      (fx+ (fx+ r1 r2)
+           (fx+ (round "bf16 below tie" 32767 0)
+                (fx+ (round "bf16 tie to even" 32768 1)
+                     (round "bf16 above tie" 32769 2)))))))
+
+;; 2^e by repeated scaling.
+(def- pow2 ((e i64) (acc f64)) -> f64
+  (cond ((fx= e 0) acc) ((fx> e 0) (pow2 (fx- e 1) (f64* acc 2.0))) (t (pow2 (fx+ e 1) (f64* acc 0.5)))))
+;; Value of the non-negative f16 encoding h, reading 0x7c00 as 65536 (the next step after the largest finite value).
+(def- f16-value ((h i64)) -> f64
+  (let ((e (fxshr h 10)) (m (fxand h 1023)))
+    (if (fx= e 0) (f64* (f64 m) (pow2 -24 1.0)) (f64* (f64 (fx+ m 1024)) (pow2 (fx- e 25) 1.0)))))
+
+;; f16: every encoding widens exactly and narrows back; every tie and its neighbours round correctly for both signs.
+(def- f16-test () -> i64 (!io !ffi !dyn)
+  (let* ((n 65536) (h (buf (fx* n 2))) (w (buf (fx* n 4))) (back (buf (fx* n 2)))
+         (seq (lambda (self i) (if (fx>= i n) 0 (progn (ffi-write-u16 h (fx* i 2) i) (self self (fx+ i 1))))))
+         (put (lambda (self off i)
+                (if (fx>= i n) 0
+                  (let* ((u (fxand i 32767)) (g (if (fx< u 31744) u 0))
+                         (b (fx+ (bits (f64* 0.5 (f64+ (f16-value g) (f16-value (fx+ g 1))))) off)))
+                    (progn (wb w i (if (fx> i 32767) (fx+ b 2147483648) b)) (self self off (fx+ i 1)))))))
+         (round (lambda (label off side)
+                  (put put off 0)
+                  (sk/simd-f32-to-f16-rne back w n)
+                  (bad label (lambda (i) (or (fx>= (mag i) 31744) (fx= (rh back i) (fx+ i (step-up side i))))) 0 n))))
+    (seq seq 0)
+    (sk/simd-f16-to-f32 w h n)
+    (sk/simd-f32-to-f16-rne back w n)
+    (let ((r1 (bad "f16 widen"
+                   (lambda (i)
+                     (let* ((u (mag i)) (sign (if (fx> i 32767) 2147483648 0)))
+                       (cond ((fx< u 31744) (fx= (rb w i) (fx+ sign (bits (f16-value u)))))
+                             ((fx= u 31744) (fx= (rb w i) (fx+ sign 2139095040)))
+                             (t (nan? (rf w i))))))
+                   0 n))
+          (r2 (bad "f16 round trip" (lambda (i) (fx= (rh back i) (if (fx> (mag i) 31744) (fxor i 512) i))) 0 n)))
+      (fx+ (fx+ r1 r2)
+           (fx+ (round "f16 below tie" -1 0)
+                (fx+ (round "f16 tie to even" 0 1)
+                     (round "f16 above tie" 1 2)))))))
+
+;; Checks a narrowing of raw f32 patterns against (bits . expected) pairs.
+(def- narrow-table ((label str) (f16 bool) (rows (list (pair i64 i64))) (acc i64)) -> i64 (!io !ffi)
+  (if (null rows) acc
+    (let ((s (buf 4)) (d (buf 2)))
+      (wb s 0 (car (car rows)))
+      (if f16 (sk/simd-f32-to-f16-rne d s 1) (sk/simd-f32-to-bf16-rne d s 1))
+      (narrow-table label f16 (cdr rows)
+                    (fx+ acc (chk (cat label " " (str (list (car (car rows)) (rh d 0)))) (fx= (rh d 0) (cdr (car rows)))))))))
+
+;; Overflow, infinity, NaN sign and payload, and f32 subnormal inputs.
+(def- narrow-edges () -> i64 (!io !ffi)
+  (fx+ (narrow-table "f32->bf16" nil
+                     '((2139095039 . 32640) (2139095040 . 32640) (4286578688 . 65408) (2139095041 . 32704)
+                       (4290772993 . 65472) (1 . 0) (32768 . 0) (32769 . 1) (98304 . 2) (2147483648 . 32768)) 0)
+       (narrow-table "f32->f16" t
+                     '((1199566847 . 31743) (1199566848 . 31744) (1199570944 . 31744) (2139095039 . 31744)
+                       (2139095040 . 31744) (4286578688 . 64512) (2139095041 . 32256) (4294967295 . 65535)
+                       (1 . 0) (2147483649 . 32768) (855638016 . 0) (855638017 . 1) (947908608 . 1024)) 0)))
+
+;; Odd conversion lengths against the exhaustive full-width results.
+(def- convert-lengths ((n i64)) -> i64 (!io !ffi !dyn)
+  (let* ((x (rand-buf n 41)) (one (buf 2)) (b (buf (fx* n 2))) (h (buf (fx* n 2))) (wbf (buf (fx* n 4))) (wh (buf (fx* n 4))))
+    (sk/simd-f32-to-bf16-rne b x n) (sk/simd-f32-to-f16-rne h x n)
+    (sk/simd-bf16-to-f32 wbf b n) (sk/simd-f16-to-f32 wh h n)
+    (bad "conversion lengths"
+         (lambda (i)
+           (and (progn (sk/simd-f32-to-bf16-rne one (fx+ x (fx* i 4)) 1) (fx= (rh one 0) (rh b i)))
+                (progn (sk/simd-f32-to-f16-rne one (fx+ x (fx* i 4)) 1) (fx= (rh one 0) (rh h i)))
+                (fx= (rb wbf i) (fx* (rh b i) 65536))
+                (f64= (rf wh i) (f16-bits->f32 (rh h i)))))
+         0 n)))
+
+;; ---- Normalization and activations ----
+
+;; In-order f64 sum of (x[i] - mu)^e for e = 1 or 2.
+(def- ref-moment ((x i64) (mu f64) (sq bool) (i i64) (n i64) (s f64)) -> f64 !ffi
+  (if (fx>= i n) s
+    (let ((d (f64- (rf x i) mu))) (ref-moment x mu sq (fx+ i 1) n (f64+ s (if sq (f64* d d) d))))))
+
+;; RMSNorm with and without weight, and LayerNorm with every weight and bias combination, at one length.
+(def- norms ((n i64)) -> i64 (!io !ffi !dyn)
+  (let* ((x (rand-buf n 43)) (w (rand-buf n 45)) (b (rand-buf n 47)) (d (buf (fx* n 4))) (eps 0.00001) (cnt (f64 n))
+         (inv (f64/ 1.0 (f64sqrt (f64+ (f64/ (ref-moment x 0.0 t 0 n 0.0) cnt) eps))))
+         (mu (f64/ (ref-moment x 0.0 nil 0 n 0.0) cnt))
+         (r (f64/ 1.0 (f64sqrt (f64+ (f64/ (ref-moment x mu t 0 n 0.0) cnt) eps))))
+         (rms (lambda (wp)
+                (sk/simd-rmsnorm-f32 d x wp n eps)
+                (bad (cat "rmsnorm n=" (str n))
+                     (lambda (i) (fx<= (ulps d i (f64* (f64* (rf x i) inv) (if (fx= wp 0) 1.0 (rf w i)))) 1)) 0 n)))
+         (ln (lambda (wp bp)
+               (sk/simd-layernorm-f32 d x wp bp n eps)
+               (bad (cat "layernorm n=" (str n))
+                    (lambda (i)
+                      (let ((v (f64+ (f64* (f64* (f64- (rf x i) mu) r) (if (fx= wp 0) 1.0 (rf w i)))
+                                     (if (fx= bp 0) 0.0 (rf b i)))))
+                        (or (fx<= (ulps d i v) 1) (f64< (fabs (f64- (rf d i) v)) 0.0000000000001))))
+                    0 n))))
+    (fx+ (fx+ (rms 0) (rms w)) (fx+ (fx+ (ln 0 0) (ln w 0)) (fx+ (ln 0 b) (ln w b))))))
+
+;; Hand-computed normalization rows.
+(def- norm-golden () -> i64 (!io !ffi)
+  (let ((x (list-buf '(1.0 -7.0 5.0 5.0))) (d (buf 16)) (w (list-buf '(1.0 2.0 0.5 -1.0))) (b (list-buf '(10.0 0.0 0.0 1.0))))
+    (sk/simd-rmsnorm-f32 d x w 4 0.0)
+    (let ((r1 (chk "rmsnorm golden" (and (f64= (rf d 0) 0.20000000298023224) (f64= (rf d 1) -2.799999952316284)
+                                         (f64= (rf d 2) 0.5) (f64= (rf d 3) -1.0)))))
+      (wf x 0 2.0) (wf x 1 4.0) (wf x 2 4.0) (wf x 3 6.0)
+      (sk/simd-layernorm-f32 d x w b 4 2.0)
+      (fx+ r1 (chk "layernorm golden" (and (f64= (rf d 0) 9.0) (f64= (rf d 1) 0.0) (f64= (rf d 2) 0.0) (f64= (rf d 3) 0.0)))))))
+
+;; Sum of e^(x[i] - top).
+(def- ref-exp-sum ((x i64) (top f64) (i i64) (n i64) (s f64)) -> f64 !ffi
+  (if (fx>= i n) s (ref-exp-sum x top (fx+ i 1) n (f64+ s (mp/exp (f64- (rf x i) top))))))
+;; Largest element.
+(def- ref-max ((x i64) (i i64) (n i64) (m f64)) -> f64 !ffi
+  (if (fx>= i n) m (ref-max x (fx+ i 1) n (if (f64> (rf x i) m) (rf x i) m))))
+
+;; Softmax out of place and in place at one length.
+(def- softmax-len ((n i64)) -> i64 (!io !ffi !dyn)
+  (let* ((x (rand-buf n 51)) (d (buf (fx* n 4))) (top (ref-max x 0 n (-inf))) (s (ref-exp-sum x top 0 n 0.0)))
+    (sk/simd-softmax-f32 d x n)
+    (let ((r (bad (cat "softmax n=" (str n)) (lambda (i) (fx<= (ulps d i (f64/ (mp/exp (f64- (rf x i) top)) s)) 1)) 0 n)))
+      (sk/simd-softmax-f32 x x n)
+      (fx+ r (bad "softmax in place" (lambda (i) (fx= (rb x i) (rb d i))) 0 n)))))
+
+;; Softmax of a list, compared with expected values (NaN matches NaN).
+(def- softmax-row ((label str) (xs (list f64)) (want (list f64))) -> i64 (!io !ffi !dyn)
+  (let* ((n (length xs)) (x (list-buf xs)) (d (buf (fx* n 4))))
+    (sk/simd-softmax-f32 d x n)
+    (bad label (lambda (i) (fx= (ulps d i (nth i want)) 0)) 0 n)))
+
+;; Large offsets, masked entries and non-finite rows.
+(def- softmax-edges () -> i64 (!io !ffi !dyn)
+  (let ((q (qnan)))
+    (fx+ (fx+ (softmax-row "softmax offset" '(1e30 1e30) '(0.5 0.5))
+              (softmax-row "softmax spread" '(-3e38 3e38 -200.0) '(0.0 1.0 0.0)))
+         (fx+ (fx+ (softmax-row "softmax mask" (list 2.0 (-inf) 2.0) '(0.5 0.0 0.5))
+                   (softmax-row "softmax all -inf" (list (-inf) (-inf)) (list q q)))
+              (fx+ (softmax-row "softmax +inf" (list 1.0 (inf)) (list q q))
+                   (softmax-row "softmax NaN" (list q 1.0 2.0) (list q q q)))))))
+
+;; Checks one activation on a list against expected values, bit for bit in f32 (NaN matches NaN).
+(def- act-row ((label str) (gelu bool) (xs (list f64)) (want (list f64))) -> i64 (!io !ffi !dyn)
+  (let* ((n (length xs)) (x (list-buf xs)) (d (buf (fx* n 4))))
+    (if gelu (sk/simd-gelu-f32 d x n) (sk/simd-silu-f32 d x n))
+    (bad label (lambda (i) (fx= (ulps d i (nth i want)) 0)) 0 n)))
+
+;; Golden values computed outside Alien, tails and special values.
+(def- act-golden () -> i64 (!io !ffi !dyn)
+  (fx+ (act-row "silu golden" nil
+                (list 0.0 1.0 -1.0 -5.0 0.5 -20.0 -100.0 1000.0 3e38 -3e38 (inf) (-inf) (qnan))
+                (list 0.0 0.7310585786300049 -0.2689414213699951 -0.033464254621424274 0.3112296656009273
+                      -4.122307236380407e-8 -3.720075976020836e-42 1000.0 3e38 0.0 (inf) 0.0 (qnan)))
+       (act-row "gelu golden" t
+                (list 0.0 1.0 -1.0 -3.0 0.5 -10.0 -13.0 3.0 20.0 3e38 -3e38 (inf) (-inf) (qnan))
+                (list 0.0 0.8413447460685429 -0.15865525393145707 -0.00404969409489031 0.3457312306370065
+                      -7.619853024160593e-23 -7.952313719414897e-38 2.99595030590511 20.0 3e38 0.0 (inf) 0.0 (qnan)))))
+
+;; Fills a dense ramp from lo with the given step.
+(def- ramp ((p i64) (i i64) (n i64) (lo f64) (step f64)) -> i64 !ffi
+  (if (fx>= i n) p (progn (wf p i (f64+ lo (f64* step (f64 i)))) (ramp p (fx+ i 1) n lo step))))
+
+;; Sweeps silu, swiglu and gelu over [-110, 110) and [-16, 16) against ml.math_pure. Both sides
+;; carry far more than f32 precision, so the rounded results are equal.
+(def- act-sweep ((lo f64) (step f64) (n i64)) -> i64 (!io !ffi !dyn)
+  (let ((x (ramp (buf (fx* n 4)) 0 n lo step)) (u (rand-buf n 53)) (d (buf (fx* n 4))) (g (buf (fx* n 4))) (s (buf (fx* n 4))))
+    (sk/simd-silu-f32 d x n) (sk/simd-gelu-f32 g x n) (sk/simd-swiglu-f32 s x u n)
+    (bad "activation sweep"
+         (lambda (i)
+           (let ((v (rf x i)))
+             (and (fx= (ulps d i (mp/silu v)) 0) (fx= (ulps g i (mp/gelu-exact v)) 0)
+                  (fx= (ulps s i (f64* (mp/silu v) (rf u i))) 0))))
+         0 n)))
+
+;; The same comparison at one short length.
+(def- act-lengths ((n i64)) -> i64 (!io !ffi !dyn)
+  (let ((x (rand-buf n 55)) (u (rand-buf n 57)) (d (buf (fx* n 4))) (g (buf (fx* n 4))) (s (buf (fx* n 4))))
+    (sk/simd-silu-f32 d x n) (sk/simd-gelu-f32 g x n) (sk/simd-swiglu-f32 s x u n)
+    (bad "activation lengths"
+         (lambda (i) (and (fx= (ulps d i (mp/silu (rf x i))) 0) (fx= (ulps g i (mp/gelu-exact (rf x i))) 0)
+                          (fx= (ulps s i (f64* (mp/silu (rf x i)) (rf u i))) 0)))
+         0 n)))
+
+;; ---- RoPE and transpose ----
+
+;; Rotates d = 2h elements, out of place then in place, against the f64 formula bit for bit.
+(def- rope-len ((h i64)) -> i64 (!io !ffi !dyn)
+  (let* ((n (fx* h 2)) (x (rand-buf n 61)) (c (rand-buf h 63)) (s (rand-buf h 65)) (d (buf (fx* n 4))))
+    (sk/simd-rope-f32 d x c s n)
+    (let ((r (bad "rope" (lambda (i)
+                           (let ((p (rf x i)) (q (rf x (fx+ h i))))
+                             (and (fx= (rb d i) (bits (f64- (f64* p (rf c i)) (f64* q (rf s i)))))
+                                  (fx= (rb d (fx+ h i)) (bits (f64+ (f64* p (rf s i)) (f64* q (rf c i))))))))
+                  0 h)))
+      (sk/simd-rope-f32 x x c s n)
+      (fx+ r (bad "rope in place" (lambda (i) (fx= (rb x i) (rb d i))) 0 n)))))
+
+;; A quarter turn, the identity, and rejection of an odd size.
+(def- rope-golden () -> i64 (!io !ffi)
+  (let ((x (list-buf '(1.0 2.0 3.0 4.0))) (c (list-buf '(0.0 1.0))) (s (list-buf '(1.0 0.0))) (d (buf 16)))
+    (sk/simd-rope-f32 d x c s 4)
+    (fx+ (chk "rope quarter turn" (and (f64= (rf d 0) -3.0) (f64= (rf d 1) 2.0) (f64= (rf d 2) 1.0) (f64= (rf d 3) 4.0)))
+         (chk "rope odd size" (fx= (sk/simd-rope-f32 d x c s 3) -1)))))
+
+;; Transposes raw bit patterns (NaN payloads included) of one shape.
+(def- transpose-case ((r i64) (c i64)) -> i64 (!io !ffi !dyn)
+  (let* ((n (fx* r c)) (x (fill-bits (buf (fx* n 4)) 0 n 67)) (d (buf (fx* n 4))))
+    (sk/simd-transpose-2d-f32 d x r c)
+    (bad (cat "transpose " (str (list r c)))
+         (lambda (i) (fx= (rb x i) (rb d (fx+ (fx* (mod i c) r) (fx/ i c))))) 0 n)))
+
+;; ---- Block-quantized dots ----
+
+;; f16 bits of the scale of block b: 2^-(1 + b mod 4), exact in binary.
+(def- scale-bits ((b i64)) -> i64 (fx- 14336 (fx* (fxand b 3) 1024)))
+;; Value of scale-bits.
+(def- scale-of ((b i64)) -> f64 (pow2 (fx- -1 (fxand b 3)) 1.0))
+;; Stamps the f16 scales of consecutive blocks of the given size.
+(def- stamp ((q i64) (size i64) (b i64) (e i64)) -> i64 !ffi
+  (if (fx>= b e) q (progn (ffi-write-u16 q (fx* b size) (scale-bits b)) (stamp q size (fx+ b 1) e))))
+;; Stores the scales as f32.
+(def- stamp-f32 ((p i64) (b i64) (e i64)) -> i64 !ffi
+  (if (fx>= b e) p (progn (wf p b (scale-of b)) (stamp-f32 p (fx+ b 1) e))))
+
+;; Dequantized weight i of a row. fmt is 0 for Q8_0, 1 for Q4_0 and 2 for Q4_G32.
+(def- weight ((fmt i64) (q i64) (i i64)) -> f64 !ffi
+  (let* ((b (fx/ i 32)) (k (mod i 32)))
+    (f64* (scale-of b)
+          (f64 (cond
+                 ((fx= fmt 0) (let ((v (ffi-read-u8 q (fx+ (fx+ (fx* b 34) 2) k)))) (if (fx> v 127) (fx- v 256) v)))
+                 ((fx= fmt 1) (let ((v (ffi-read-u8 q (fx+ (fx+ (fx* b 18) 2) (mod k 16))))) (fx- (if (fx< k 16) (mod v 16) (fx/ v 16)) 8)))
+                 (t (let ((v (ffi-read-u8 q (fx/ i 2)))) (fx- (if (fx= (mod i 2) 0) (mod v 16) (fx/ v 16)) 8))))))))
+;; In-order sum of weight * x.
+(def- ref-quant ((fmt i64) (q i64) (x i64) (i i64) (n i64) (s f64)) -> f64 !ffi
+  (if (fx>= i n) s (ref-quant fmt q x (fx+ i 1) n (f64+ s (f64* (weight fmt q i) (rf x i))))))
+;; Runs the kernel of one format.
+(def- quant-dot ((fmt i64) (q i64) (scales i64) (x i64) (n i64)) -> f64 !ffi
+  (cond ((fx= fmt 0) (sk/simd-q8-0-dot-f32 q x n))
+        ((fx= fmt 1) (sk/simd-q4-0-dot-f32 q x n))
+        (t (sk/simd-q4-g32-dot-f32 q scales x n))))
+;; Sets x to the unit vector e_i.
+(def- unit ((x i64) (n i64) (i i64)) -> i64 !ffi (progn (sk/simd-fill-f32 x 0.0 n) (wf x i 1.0)))
+
+;; One format at one length: exact on integer inputs, close on random ones, and weight by weight on unit vectors.
+(def- quant-len ((fmt i64) (n i64)) -> i64 (!io !ffi !dyn)
+  (let* ((blocks (fx/ (fx+ n 31) 32)) (size (cond ((fx= fmt 0) 34) ((fx= fmt 1) 18) (t 16)))
+         (bytes (fx* blocks size)) (raw (fill-bytes (buf bytes) 0 bytes 71))
+         (q (if (fx= fmt 2) raw (stamp raw size 0 blocks))) (scales (stamp-f32 (buf (fx* blocks 4)) 0 blocks))
+         (x (int-buf n 73)) (u (rand-buf n 75)) (e (buf (fx* n 4))) (tag (str (list fmt n))))
+    (fx+ (fx+ (chk (cat "quant exact " tag) (f64= (quant-dot fmt q scales x n) (ref-quant fmt q x 0 n 0.0)))
+              (near (cat "quant random " tag) (quant-dot fmt q scales u n) (ref-quant fmt q u 0 n 0.0) 0.0000000001))
+         (bad (cat "quant layout " tag) (lambda (i) (progn (unit e n i) (f64= (quant-dot fmt q scales e n) (weight fmt q i)))) 0 n))))
+
+;; Extreme weights: int8 -128 and 127, and nibbles 0 and 15.
+(def- quant-extremes () -> i64 (!io !ffi)
+  (let ((q8 (buf 34)) (q4 (buf 18)) (g (buf 16)) (one (list-buf '(2.0))) (x (buf 128)))
+    (sk/simd-fill-f32 x 1.0 32)
+    (ffi-memset q8 128 34) (ffi-write-u16 q8 0 15360)
+    (ffi-memset q4 240 18) (ffi-write-u16 q4 0 48128)
+    (ffi-memset g 15 16)
+    (fx+ (chk "q8 all -128" (f64= (sk/simd-q8-0-dot-f32 q8 x 32) -4096.0))
+         (fx+ (chk "q4 lo 0 hi 15, scale -1" (f64= (sk/simd-q4-0-dot-f32 q4 x 32) 16.0))
+              (chk "q4_g32 lo 15 hi 0, scale 2" (f64= (sk/simd-q4-g32-dot-f32 g one x 32) -32.0))))))
+
+;; ---- Runner ----
+
+;; Prints one group result and passes its failure count on.
+(def- group ((name str) (fails i64)) -> i64 !io
+  (progn (print (cat (if (fx= fails 0) "PASS " "FAIL ") name)) fails))
+
+;; Runs every group; the exit status is 0 only when none failed.
+(def main () -> i64 (!io !ffi !dyn)
+  (let* ((lens (lengths))
+         (a (group "isa caps" (chk "caps" (equal (sk/simd-isa-caps) "portable-o2"))))
+         (b (group "dot axpy scale fill" (sum-over level1 lens 0)))
+         (c (group "gemm shapes, 4 transpose modes"
+                   (fx+ (fx+ (fx+ (gemm-shape 1 1 1) (gemm-shape 3 5 7)) (fx+ (gemm-shape 4 4 4) (gemm-shape 5 3 17)))
+                        (fx+ (fx+ (gemm-shape 8 8 1) (gemm-shape 17 65 3))
+                             (fx+ (gemm-shape 131 9 130) (gemm-shape 6 133 257))))))
+         (d (group "gemm edges" (gemm-edges)))
+         (e (group "gemv" (fx+ (fx+ (gemv-shape 1 1) (gemv-shape 3 17)) (fx+ (gemv-shape 17 3) (gemv-shape 65 40)))))
+         (f (group "bf16 exhaustive" (bf16-test)))
+         (g (group "f16 exhaustive" (f16-test)))
+         (h (group "narrowing edges" (fx+ (narrow-edges) (sum-over convert-lengths lens 0))))
+         (i (group "rmsnorm layernorm" (fx+ (norm-golden) (sum-over norms (cdr lens) 0))))
+         (j (group "softmax" (fx+ (softmax-edges) (sum-over softmax-len lens 0))))
+         (k (group "silu swiglu gelu"
+                   (fx+ (fx+ (act-golden) (sum-over act-lengths lens 0))
+                        (fx+ (act-sweep -110.0 0.0137 16000) (act-sweep -16.0 0.0021 16000)))))
+         (l (group "rope" (fx+ (rope-golden) (sum-over rope-len lens 0))))
+         (m (group "transpose"
+                   (fx+ (fx+ (transpose-case 1 1) (transpose-case 1 17)) (fx+ (fx+ (transpose-case 17 1) (transpose-case 5 7))
+                        (fx+ (transpose-case 64 64) (transpose-case 67 131))))))
+         (n (group "q8_0 q4_0 q4_g32"
+                   (fx+ (quant-extremes)
+                        (fx+ (sum-over (lambda (z) (quant-len 0 z)) lens 0)
+                             (fx+ (sum-over (lambda (z) (quant-len 1 z)) lens 0) (sum-over (lambda (z) (quant-len 2 z)) lens 0))))))
+         (bad-count (fx+ (fx+ (fx+ (fx+ a b) (fx+ c d)) (fx+ (fx+ e f) (fx+ g h))) (fx+ (fx+ (fx+ i j) (fx+ k l)) (fx+ m n)))))
+    (print (if (fx= bad-count 0) "test_cpu_simd_boundary: ALL PASS" (cat "test_cpu_simd_boundary: FAILURES " (str bad-count))))
+    (if (fx= bad-count 0) 0 1)))

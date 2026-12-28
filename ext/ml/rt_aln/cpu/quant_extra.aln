@@ -1,0 +1,549 @@
+;;; CPU reference quantization. Arguments are positional: tensor handles first, then dimensions.
+;;; All tensors are caller-owned, contiguous row-major host tensors with exact shapes.
+;;; Success is (ok . 0). Outputs may not alias any input or other output.
+;;;
+;;; QUANT_MXFP4_ENCODE  w q s N K       QUANT_NVFP4_ENCODE  w q s s2 N K
+;;; QUANT_MXFP4_DECODE  q s w N K       QUANT_NVFP4_DECODE  q s s2 w N K
+;;; QUANT_MXFP4_GEMM    x q s y M N K   QUANT_NVFP4_GEMM    x q s s2 y M N K
+;;;   w=f32[N,K], q=u8[N,K/2], s=u8[N,K/B], B=32 (MX) or 16 (NV), s2=f32[1].
+;;;   MX rounds the scale up to a power of two. NV uses a positive f32 macro-scale
+;;;   and nonnegative E4M3FN block scales. Both round E2M1 to nearest, ties to even.
+;;; QUANT_INT4_PACK   u q N K G         QUANT_INT4_UNPACK q u N K G
+;;; QUANT_INT4_GEMM   x q z s y M N K G
+;;;   u=u8[N,K] with codes 0..15, q=u8[N,K/2], z=u8[N,K/G], s=f32[N,K/G].
+;;;   G=32, 64 or 128; both FP4 and INT4 use the low nibble for the even column.
+;;;   INT4 uses normalized AWQ/GPTQ weights: (q-z)*s. Importers undo any checkpoint
+;;;   swizzle, permutation or stored-zero bias before calling these verbs.
+;;; QUANT_W8A8_GEMM     a w sa sw y M N K
+;;;   a=u8[M,K], w=u8[N,K] (both signed two's-complement bytes), sa=f32[M], sw=f32[N].
+;;;   K<=131071 guarantees that every signed i32 dot product fits, even for -128.
+;;; QUANT_SPARSE24_PRUNE    w p N K
+;;; QUANT_SPARSE24_COMPRESS w c meta N K
+;;; QUANT_SPARSE24_GEMM     x c meta y M N K
+;;;   w,p=f32[N,K], c=f32[N,K/2], meta=u8[N,ceil(K/8)], K divisible by 4.
+;;;   Each nibble holds two 2-bit indices in increasing order (first index in bits 0..1).
+;;;   The even group is in the low nibble; an unused high nibble must be zero.
+;;;   This is CPU row-major metadata, not the CUDA warp layout.
+;;; All GEMMs compute x[M,K] * weight[N,K]^T into f32 y[M,N]. Floating dots
+;;; accumulate in f64 in K order; FP4 and INT4 use weights rounded to f32 first.
+
+(module cpu.quant_extra
+  (import cpu.rt_iface :as rt)
+  (import macros :as m)
+  (export register-quant-extra-verbs!)
+
+  ;; Return a wire argument error without changing any output buffer.
+  (def- invalid ((msg str)) -> (pair sym any)
+    (rt/err-val "ERR_INVALID_ARG" msg))
+
+  ;; Reject missing and trailing arguments before resolving slots.
+  (def- arity ((args (list str)) (n i64)) -> (pair sym any)
+    (if (fx= (length args) n) (rt/ok-val 0) (invalid "wrong number of quantization arguments")))
+
+  ;; Check the handle, residency, dtype and exact extent before pointer access.
+  (def- tensor ((st rt/RtState) (args (list str)) (i i64) (name str) (dt i64) (shape (list i64))) -> (pair sym any) !ffi
+    (m/let-ok ((slot (rt/arg-tensor st args i name)))
+      (cond
+        ((or (rt/tensorslot-is-cuda slot) (fx= (rt/tensorslot-host-ptr slot) 0))
+         (invalid (cat name " must be a host tensor")))
+        ((not (fx= (rt/tensorslot-dtype slot) dt)) (rt/err-val "ERR_DTYPE" (cat "wrong dtype for " name)))
+        ((not (equal (rt/tensorslot-shape slot) shape)) (rt/err-val "ERR_SHAPE" (cat "wrong shape for " name)))
+        (t (rt/ok-val (rt/tensorslot-host-ptr slot))))))
+
+  ;; For this contract, host slots own distinct allocations; only repeated pointers alias.
+  (def- distinct-outputs ((outs (list i64)) (ins (list i64))) -> (pair sym any)
+    (cond
+      ((null outs) (rt/ok-val 0))
+      ((member (car outs) ins)
+       (invalid "quantization output aliases another operand"))
+      (t (distinct-outputs (cdr outs) (cons (car outs) ins)))))
+
+  ;; Check matrix dimensions and ensure the packed blocks cannot cross a row boundary.
+  (def- dims ((rows i64) (k i64) (block i64)) -> (pair sym any)
+    (if (and (fx> rows 0) (fx> k 0) (fx= (fxmod k block) 0))
+      (rt/ok-val 0)
+      (rt/err-val "ERR_SHAPE" "expected positive dimensions and K divisible by block size")))
+
+  ;; Resolve the supported group widths before using one as a divisor.
+  (def- group-size ((args (list str)) (i i64)) -> (pair sym any)
+    (m/let-ok ((g (rt/arg-i64 args i "G")))
+      (if (or (fx= g 32) (fx= g 64) (fx= g 128)) (rt/ok-val g) (invalid "G must be 32, 64 or 128"))))
+
+  ;; Access f32 tensors in logical element units.
+  (def- load-f32 ((ptr i64) (i i64)) -> f64 !ffi (ffi-read-f32 ptr (fx* i 4)))
+  ;; Round once at the output element boundary.
+  (def- store-f32! ((ptr i64) (i i64) (x f64)) -> i64 !ffi (ffi-write-f32 ptr (fx* i 4) x) 0)
+  ;; Match the precision of materialized f32 weights in reference GEMMs.
+  (def- round-f32 ((x f64)) -> f64 (f32-bits->f64 (f64->f32-bits x)))
+  ;; Preserve the IEEE sign bit when selecting or decoding a signed zero.
+  (def- abs-f64 ((x f64)) -> f64 (bits->f64 (u64-and (f64->bits x) 9223372036854775807)))
+  ;; Infinities and NaNs are not valid quantizer or scale inputs.
+  (def- finite? ((x f64)) -> bool (f64= (f64- x x) 0.0))
+
+  ;; Return -1 for any nonfinite input; otherwise return max absolute value.
+  (def- amax ((ptr i64) (i i64) (end i64) (best f64)) -> f64 !ffi
+    (if (fx= i end)
+      best
+      (let ((x (abs-f64 (load-f32 ptr i))))
+        (if (finite? x)
+          (amax ptr (fx+ i 1) end (if (f64> x best) x best))
+          -1.0))))
+
+  ;; Validate raw u4 codes, E8M0 bytes or positive E4M3FN bytes in one pass.
+  (def- bytes-at-most? ((ptr i64) (i i64) (end i64) (max-byte i64)) -> bool !ffi
+    (or (fx= i end)
+        (and (fx<= (ffi-read-u8 ptr i) max-byte) (bytes-at-most? ptr (fx+ i 1) end max-byte))))
+
+  ;; Affine and INT8 scales may be zero, but never negative or nonfinite.
+  (def- scales-valid? ((ptr i64) (i i64) (end i64)) -> bool !ffi
+    (or (fx= i end)
+        (let ((x (load-f32 ptr i)))
+          (and (finite? x) (not (f64< x 0.0)) (scales-valid? ptr (fx+ i 1) end)))))
+
+  ;; Read an even-position low nibble or an odd-position high nibble.
+  (def- nibble ((ptr i64) (i i64)) -> i64 !ffi
+    (fxand 15 (fxshr (ffi-read-u8 ptr (fxshr i 1)) (fxshl (fxand i 1) 2))))
+
+  ;; Both low-bit codecs store the even code in the low four bits.
+  (def- join-nibbles ((lo i64) (hi i64)) -> i64
+    (requires (and (<= 0 lo) (< lo 16) (<= 0 hi) (< hi 16)))
+    (ensures (= result (+ lo (* 16 hi))))
+    (fxor lo (fxshl hi 4)))
+
+  ;; E2M1 magnitudes, in code order, with the sign bit applied even to zero.
+  (def- e2m1 ((code i64)) -> f64
+    (let* ((mag (fxand code 7))
+           (x (cond ((fx= mag 0) 0.0) ((fx= mag 1) 0.5) ((fx= mag 2) 1.0) ((fx= mag 3) 1.5)
+                    ((fx= mag 4) 2.0) ((fx= mag 5) 3.0) ((fx= mag 6) 4.0) (t 6.0))))
+      (bits->f64 (u64-or (f64->bits x) (if (fx= (fxand code 8) 0) 0 9223372036854775808)))))
+
+  ;; Saturate and round to the closest E2M1 code, ties to an even low bit.
+  (def- e2m1-code ((x f64) (scale f64)) -> i64
+    (let* ((ax (abs-f64 x))
+           (mag (cond
+                  ((or (f64= scale 0.0) (not (f64> ax (f64* 0.25 scale)))) 0)
+                  ((f64< ax (f64* 0.75 scale)) 1)
+                  ((not (f64> ax (f64* 1.25 scale))) 2)
+                  ((f64< ax (f64* 1.75 scale)) 3)
+                  ((not (f64> ax (f64* 2.5 scale))) 4)
+                  ((f64< ax (f64* 3.5 scale)) 5)
+                  ((not (f64> ax (f64* 5.0 scale))) 6)
+                  (t 7))))
+      (fx+ mag (if (u64= (u64-shr (f64->bits x) 63) 1) 8 0))))
+
+  ;; All scale powers, including UE8M0 code zero, are normal f64 numbers.
+  (def- pow2 ((exponent i64)) -> f64
+    (bits->f64 (u64-shl (fx+ exponent 1023) 52)))
+
+  ;; Select the smallest UE8M0 scale covering amax/6, clamped to the finite range.
+  (def- mx-scale-code ((peak f64)) -> i64
+    (if (f64= peak 0.0)
+      0
+      (let* ((exponent (u64->i64 (u64-shr (f64->bits peak) 52)))
+             (base (if (fixnump exponent) (fx- exponent 1025) 0))
+             (code (fx+ (if (f64> peak (f64* 6.0 (pow2 base))) (fx+ base 1) base) 127)))
+        (cond
+          ((fx< code 0) 0)
+          ((fx> code 254) 254)
+          (t code)))))
+
+  ;; E4M3FN positive finite codes: zero, subnormals, normals, then 448 at code 126.
+  (def- e4m3 ((code i64)) -> f64
+    (let ((e (fxshr code 3)) (m (fxand code 7)))
+      (if (fx= e 0) (f64* (f64 m) 0.001953125) (f64* (f64 (fx+ 8 m)) (pow2 (fx- e 10))))))
+
+  ;; Binary search the monotonic scale midpoints in at most seven comparisons.
+  (def- e4m3-code ((peak f64) (denom f64) (lo i64) (hi i64)) -> i64
+    (requires (and (<= 0 lo) (<= lo hi) (<= hi 126)))
+    (ensures (and (<= lo result) (<= result hi)))
+    (decreases (- hi lo))
+    (if (fx= lo hi)
+      lo
+      (let* ((mid (fxshr (fx+ lo hi) 1))
+             (cut (f64* denom (f64* 0.5 (f64+ (e4m3 mid) (e4m3 (fx+ mid 1)))))))
+        (if (or (f64< peak cut) (and (f64= peak cut) (fx= (fxand mid 1) 0)))
+          (e4m3-code peak denom lo mid)
+          (e4m3-code peak denom (fx+ mid 1) hi)))))
+
+  ;; NVFP4 uses a tensor-wide f32 scale based on the largest E4M3FN*E2M1 product.
+  (def- nv-macro-scale ((peak f64)) -> f64
+    (if (f64= peak 0.0)
+      1.0
+      (let ((s2 (round-f32 (f64/ peak 2688.0))))
+        (if (f64= s2 0.0) (f32-bits->f64 1) s2))))
+
+  ;; Interpret a validated block scale byte; MX has no tensor-wide scale.
+  (def- fp4-scale ((block i64) (code i64) (s2 f64)) -> f64
+    (if (fx= block 32) (pow2 (fx- code 127)) (f64* (e4m3 code) s2)))
+
+  ;; Write two E2M1 values at a time, with the first column in the low nibble.
+  (def- fp4-pack-block! ((w i64) (q i64) (i i64) (end i64) (scale f64)) -> i64 !ffi
+    (if (fx= i end)
+      0
+      (let ((lo (e2m1-code (load-f32 w i) scale)) (hi (e2m1-code (load-f32 w (fx+ i 1)) scale)))
+        (ffi-write-u8 q (fxshr i 1) (join-nibbles lo hi))
+        (fp4-pack-block! w q (fx+ i 2) end scale))))
+
+  ;; Choose one scale per full block and encode that block without scratch storage.
+  (def- fp4-encode! ((w i64) (q i64) (s i64) (block i64) (s2 f64) (bi i64) (nb i64)) -> i64 !ffi
+    (if (fx= bi nb)
+      0
+      (let* ((i (fx* bi block)) (end (fx+ i block)) (peak (amax w i end 0.0))
+             (code (if (fx= block 32) (mx-scale-code peak) (e4m3-code peak (f64* 6.0 s2) 0 126))))
+        (ffi-write-u8 s bi code)
+        (fp4-pack-block! w q i end (fp4-scale block code s2))
+        (fp4-encode! w q s block s2 (fx+ bi 1) nb))))
+
+  ;; Decode each E2M1 block using one scale lookup and a single f32 rounding.
+  (def- fp4-unpack-block! ((q i64) (w i64) (i i64) (end i64) (scale f64)) -> i64 !ffi
+    (if (fx= i end)
+      0
+      (progn
+        (store-f32! w i (f64* scale (e2m1 (nibble q i))))
+        (fp4-unpack-block! q w (fx+ i 1) end scale))))
+
+  ;; Decode all row-aligned blocks into the caller's output.
+  (def- fp4-decode! ((q i64) (s i64) (w i64) (block i64) (s2 f64) (bi i64) (nb i64)) -> i64 !ffi
+    (if (fx= bi nb)
+      0
+      (let ((i (fx* bi block)))
+        (fp4-unpack-block! q w i (fx+ i block) (fp4-scale block (ffi-read-u8 s bi) s2))
+        (fp4-decode! q s w block s2 (fx+ bi 1) nb))))
+
+  ;; Read the NV tensor-wide scale, requiring a positive finite f32.
+  (def- read-s2 ((ptr i64)) -> (pair sym any) !ffi
+    (let ((s2 (if (fx= ptr 0) 1.0 (load-f32 ptr 0))))
+      (if (and (finite? s2) (f64> s2 0.0)) (rt/ok-val s2) (invalid "invalid NVFP4 macro-scale"))))
+
+  ;; Reject reserved or negative block scales before decoding or writing a result.
+  (def- check-fp4-scales ((s i64) (nb i64) (block i64)) -> (pair sym any) !ffi
+    (if (bytes-at-most? s 0 nb (if (fx= block 32) 254 126)) (rt/ok-val 0) (invalid "invalid FP4 block scale")))
+
+  ;; Encode either FP4 format; the additional NVFP4 slot holds its f32 macro-scale.
+  (def- encode-fp4-verb ((st rt/RtState) (args (list str)) (block i64)) -> (pair sym any) !ffi
+    (let* ((nv (fx= block 16)) (di (if nv 4 3)))
+      (m/let-ok ((_argc (arity args (fx+ di 2)))
+                 (n (rt/arg-i64 args di "N")) (k (rt/arg-i64 args (fx+ di 1) "K")) (_dims (dims n k block))
+                 (w (tensor st args 0 "w" (rt/DT-F32) (list n k)))
+                 (q (tensor st args 1 "q" (rt/DT-U8) (list n (fx/ k 2))))
+                 (s (tensor st args 2 "s" (rt/DT-U8) (list n (fx/ k block))))
+                 (s2p (if nv (tensor st args 3 "s2" (rt/DT-F32) (list 1)) (rt/ok-val 0)))
+                 (_alias (distinct-outputs (if nv (list q s s2p) (list q s)) (list w))))
+        (let ((peak (amax w 0 (fx* n k) 0.0)))
+          (if (f64< peak 0.0)
+            (invalid "FP4 input must be finite")
+            (let ((s2 (if nv (nv-macro-scale peak) 1.0)))
+              (if nv (store-f32! s2p 0 s2) 0)
+              (rt/ok-val (fp4-encode! w q s block s2 0 (fx* n (fx/ k block))))))))))
+
+  ;; Decode either FP4 format after validation of every source scale.
+  (def- decode-fp4-verb ((st rt/RtState) (args (list str)) (block i64)) -> (pair sym any) !ffi
+    (let* ((nv (fx= block 16)) (out (if nv 3 2)) (di (fx+ out 1)))
+      (m/let-ok ((_argc (arity args (fx+ di 2)))
+                 (n (rt/arg-i64 args di "N")) (k (rt/arg-i64 args (fx+ di 1) "K")) (_dims (dims n k block))
+                 (q (tensor st args 0 "q" (rt/DT-U8) (list n (fx/ k 2))))
+                 (s (tensor st args 1 "s" (rt/DT-U8) (list n (fx/ k block))))
+                 (s2p (if nv (tensor st args 2 "s2" (rt/DT-F32) (list 1)) (rt/ok-val 0)))
+                 (w (tensor st args out "w" (rt/DT-F32) (list n k)))
+                 (_alias (distinct-outputs (list w) (list q s s2p)))
+                 (s2 (read-s2 s2p))
+                 (_sc (check-fp4-scales s (fx* n (fx/ k block)) block)))
+        (rt/ok-val (fp4-decode! q s w block s2 0 (fx* n (fx/ k block)))))))
+
+  ;; Accumulate one FP4 block in column order against the f32-dequantized weights.
+  (def- fp4-dot-block ((x i64) (q i64) (ai i64) (wi i64) (end i64) (sc f64) (acc f64)) -> f64 !ffi
+    (if (fx= wi end)
+      acc
+      (let ((w (round-f32 (f64* sc (e2m1 (nibble q wi))))))
+        (fp4-dot-block x q (fx+ ai 1) (fx+ wi 1) end sc (f64+ acc (f64* (load-f32 x ai) w))))))
+
+  ;; Reuse each decoded scale across a complete FP4 dot-product block.
+  (def- fp4-dot ((x i64) (q i64) (s i64) (ai i64) (wi i64) (end i64) (block i64) (s2 f64) (acc f64)) -> f64 !ffi
+    (if (fx= wi end)
+      acc
+      (let* ((sc (fp4-scale block (ffi-read-u8 s (fx/ wi block)) s2))
+             (sum (fp4-dot-block x q ai wi (fx+ wi block) sc acc)))
+        (fp4-dot x q s (fx+ ai block) (fx+ wi block) end block s2 sum))))
+
+  ;; Traverse all output elements once, without allocating an expanded weight matrix.
+  (def- fp4-gemm! ((x i64) (q i64) (s i64) (y i64) (n i64) (k i64) (block i64) (s2 f64) (i i64) (end i64)) -> i64 !ffi
+    (if (fx= i end)
+      0
+      (let* ((ai (fx* (fx/ i n) k)) (wi (fx* (fxmod i n) k))
+             (dot (fp4-dot x q s ai wi (fx+ wi k) block s2 0.0)))
+        (store-f32! y i dot)
+        (fp4-gemm! x q s y n k block s2 (fx+ i 1) end))))
+
+  ;; Resolve the input, weight, scales and destination for a reference FP4 GEMM.
+  (def- gemm-fp4-verb ((st rt/RtState) (args (list str)) (block i64)) -> (pair sym any) !ffi
+    (let* ((nv (fx= block 16)) (out (if nv 4 3)) (di (fx+ out 1)))
+      (m/let-ok ((_argc (arity args (fx+ di 3)))
+                 (mrows (rt/arg-i64 args di "M")) (n (rt/arg-i64 args (fx+ di 1) "N"))
+                 (k (rt/arg-i64 args (fx+ di 2) "K")) (_x-dims (dims mrows k block)) (_w-dims (dims n k block))
+                 (x (tensor st args 0 "x" (rt/DT-F32) (list mrows k)))
+                 (q (tensor st args 1 "q" (rt/DT-U8) (list n (fx/ k 2))))
+                 (s (tensor st args 2 "s" (rt/DT-U8) (list n (fx/ k block))))
+                 (s2p (if nv (tensor st args 3 "s2" (rt/DT-F32) (list 1)) (rt/ok-val 0)))
+                 (y (tensor st args out "y" (rt/DT-F32) (list mrows n)))
+                 (_alias (distinct-outputs (list y) (list x q s s2p)))
+                 (s2 (read-s2 s2p))
+                 (_sc (check-fp4-scales s (fx* n (fx/ k block)) block)))
+        (rt/ok-val (fp4-gemm! x q s y n k block s2 0 (fx* mrows n))))))
+
+  ;; Bind the MXFP4 block-32 encoder to its frozen handler signature.
+  (def- mxfp4-encode ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi (encode-fp4-verb st args 32))
+  ;; Bind the MXFP4 block-32 decoder.
+  (def- mxfp4-decode ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi (decode-fp4-verb st args 32))
+  ;; Bind the MXFP4 block-32 GEMM.
+  (def- mxfp4-gemm ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi (gemm-fp4-verb st args 32))
+  ;; Bind the NVFP4 block-16 encoder.
+  (def- nvfp4-encode ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi (encode-fp4-verb st args 16))
+  ;; Bind the NVFP4 block-16 decoder.
+  (def- nvfp4-decode ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi (decode-fp4-verb st args 16))
+  ;; Bind the NVFP4 block-16 GEMM.
+  (def- nvfp4-gemm ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi (gemm-fp4-verb st args 16))
+
+  ;; Pack or unpack one pair of u4 weights at a time, with stable nibble order.
+  (def- int4-copy! ((u i64) (q i64) (i i64) (end i64) (pack bool)) -> i64 !ffi
+    (if (fx= i end)
+      0
+      (progn
+        (if pack
+          (ffi-write-u8 q (fxshr i 1) (join-nibbles (ffi-read-u8 u i) (ffi-read-u8 u (fx+ i 1))))
+          (let ((b (ffi-read-u8 q (fxshr i 1))))
+            (ffi-write-u8 u i (fxand b 15))
+            (ffi-write-u8 u (fx+ i 1) (fxshr b 4))))
+        (int4-copy! u q (fx+ i 2) end pack))))
+
+  ;; Normalize the dense and packed arguments and share both directions' checks.
+  (def- int4-codec ((st rt/RtState) (args (list str)) (pack bool)) -> (pair sym any) !ffi
+    (m/let-ok ((_argc (arity args 5)) (n (rt/arg-i64 args 2 "N")) (k (rt/arg-i64 args 3 "K"))
+               (g (group-size args 4)) (_dims (dims n k g))
+               (u (tensor st args (if pack 0 1) "u" (rt/DT-U8) (list n k)))
+               (q (tensor st args (if pack 1 0) "q" (rt/DT-U8) (list n (fx/ k 2))))
+               (_alias (distinct-outputs (list q) (list u))))
+      (if (and pack (not (bytes-at-most? u 0 (fx* n k) 15)))
+        (invalid "INT4 weights must be u4 codes")
+        (rt/ok-val (int4-copy! u q 0 (fx* n k) pack)))))
+
+  ;; Bind the dense-u4 to packed-u4 direction.
+  (def- int4-pack ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi (int4-codec st args t))
+  ;; Bind the packed-u4 to dense-u4 direction.
+  (def- int4-unpack ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi (int4-codec st args nil))
+
+  ;; Dequantize one group with its own zero-point and scale, rounding weights to f32.
+  (def- int4-dot-group ((x i64) (q i64) (ai i64) (wi i64) (end i64) (zp i64) (sc f64) (acc f64)) -> f64 !ffi
+    (if (fx= wi end)
+      acc
+      (let ((w (round-f32 (f64* (f64 (fx- (nibble q wi) zp)) sc))))
+        (int4-dot-group x q (fx+ ai 1) (fx+ wi 1) end zp sc (f64+ acc (f64* (load-f32 x ai) w))))))
+
+  ;; Load group parameters in weight-row order instead of using an activation scale.
+  (def- int4-dot ((x i64) (q i64) (z i64) (s i64) (ai i64) (wi i64) (end i64) (g i64) (acc f64)) -> f64 !ffi
+    (if (fx= wi end)
+      acc
+      (let* ((gi (fx/ wi g)) (zp (ffi-read-u8 z gi)) (sc (load-f32 s gi))
+             (sum (int4-dot-group x q ai wi (fx+ wi g) zp sc acc)))
+        (int4-dot x q z s (fx+ ai g) (fx+ wi g) end g sum))))
+
+  ;; Traverse the INT4 output without allocating dense weights.
+  (def- int4-gemm! ((x i64) (q i64) (z i64) (s i64) (y i64) (n i64) (k i64) (g i64) (i i64) (end i64)) -> i64 !ffi
+    (if (fx= i end)
+      0
+      (let* ((ai (fx* (fx/ i n) k)) (wi (fx* (fxmod i n) k)) (dot (int4-dot x q z s ai wi (fx+ wi k) g 0.0)))
+        (store-f32! y i dot)
+        (int4-gemm! x q z s y n k g (fx+ i 1) end))))
+
+  ;; Check normalized groupwise INT4 operands before computing any output.
+  (def- int4-gemm ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (m/let-ok ((_argc (arity args 9)) (mrows (rt/arg-i64 args 5 "M")) (n (rt/arg-i64 args 6 "N"))
+               (k (rt/arg-i64 args 7 "K")) (g (group-size args 8)) (_x-dims (dims mrows k g)) (_w-dims (dims n k g))
+               (x (tensor st args 0 "x" (rt/DT-F32) (list mrows k)))
+               (q (tensor st args 1 "q" (rt/DT-U8) (list n (fx/ k 2))))
+               (z (tensor st args 2 "z" (rt/DT-U8) (list n (fx/ k g))))
+               (s (tensor st args 3 "s" (rt/DT-F32) (list n (fx/ k g))))
+               (y (tensor st args 4 "y" (rt/DT-F32) (list mrows n)))
+               (_alias (distinct-outputs (list y) (list x q z s))))
+      (let ((ng (fx* n (fx/ k g))))
+        (cond
+          ((not (bytes-at-most? z 0 ng 15)) (invalid "INT4 zero-points must be u4 codes"))
+          ((not (scales-valid? s 0 ng)) (invalid "invalid INT4 scale"))
+          (t (rt/ok-val (int4-gemm! x q z s y n k g 0 (fx* mrows n))))))))
+
+  ;; Interpret the frozen adapter's u8 storage as signed INT8.
+  (def- i8-at ((ptr i64) (i i64)) -> i64 !ffi
+    (let ((b (ffi-read-u8 ptr i))) (if (fx< b 128) b (fx- b 256))))
+
+  ;; Keep every product and sum exact before any conversion to floating-point.
+  (def- i8-dot ((a i64) (w i64) (ai i64) (wi i64) (end i64) (acc i64)) -> i64 !ffi
+    (if (fx= wi end)
+      acc
+      (i8-dot a w (fx+ ai 1) (fx+ wi 1) end (fx+ acc (fx* (i8-at a ai) (i8-at w wi))))))
+
+  ;; Apply the activation row scale and the weight output-channel scale after the dot.
+  (def- w8a8-gemm! ((a i64) (w i64) (sa i64) (sw i64) (y i64) (n i64) (k i64) (i i64) (end i64)) -> i64 !ffi
+    (if (fx= i end)
+      0
+      (let* ((row (fx/ i n)) (col (fxmod i n)) (wi (fx* col k))
+             (dot (i8-dot a w (fx* row k) wi (fx+ wi k) 0)))
+        (store-f32! y i (f64* (f64* (f64 dot) (load-f32 sa row)) (load-f32 sw col)))
+        (w8a8-gemm! a w sa sw y n k (fx+ i 1) end))))
+
+  ;; Bound K so each accumulation, including the -128 times -128 case, fits signed i32.
+  (def- w8a8-gemm ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (m/let-ok ((_argc (arity args 8)) (mrows (rt/arg-i64 args 5 "M")) (n (rt/arg-i64 args 6 "N"))
+               (k (rt/arg-i64 args 7 "K")) (_x-dims (dims mrows k 1)) (_w-dims (dims n k 1))
+               (_bound (if (fx<= k 131071) (rt/ok-val 0) (invalid "W8A8 K exceeds signed i32 accumulation bound")))
+               (a (tensor st args 0 "a" (rt/DT-U8) (list mrows k)))
+               (w (tensor st args 1 "w" (rt/DT-U8) (list n k)))
+               (sa (tensor st args 2 "sa" (rt/DT-F32) (list mrows)))
+               (sw (tensor st args 3 "sw" (rt/DT-F32) (list n)))
+               (y (tensor st args 4 "y" (rt/DT-F32) (list mrows n)))
+               (_alias (distinct-outputs (list y) (list a w sa sw))))
+      (if (and (scales-valid? sa 0 mrows) (scales-valid? sw 0 n))
+        (rt/ok-val (w8a8-gemm! a w sa sw y n k 0 (fx* mrows n)))
+        (invalid "invalid W8A8 scale"))))
+
+  ;; Find the largest of four magnitudes, skipping one index if requested.
+  ;; Strict comparison gives earlier columns priority on equal magnitudes.
+  (def- sparse-max ((w i64) (base i64) (skip i64) (i i64) (best i64) (peak f64)) -> i64 !ffi
+    (cond
+      ((fx= i 4) best)
+      ((fx= i skip) (sparse-max w base skip (fx+ i 1) best peak))
+      (t (let ((a (abs-f64 (load-f32 w (fx+ base i)))))
+           (if (f64> a peak)
+             (sparse-max w base skip (fx+ i 1) i a)
+             (sparse-max w base skip (fx+ i 1) best peak))))))
+
+  ;; Select the two largest magnitudes and pack their ordered column indices in a nibble.
+  (def- sparse-pair ((w i64) (i i64)) -> i64 !ffi
+    (let* ((a (sparse-max w i -1 0 0 -1.0)) (b (sparse-max w i a 0 0 -1.0)))
+      (if (fx< a b) (fxor a (fxshl b 2)) (fxor b (fxshl a 2)))))
+
+  ;; Write a dense pruned group with zero in both discarded positions.
+  (def- sparse-prune-group! ((w i64) (p i64) (base i64) (j i64) (lo i64) (hi i64)) -> i64 !ffi
+    (if (fx= j 4)
+      0
+      (let ((i (fx+ base j)))
+        (store-f32! p i (if (or (fx= j lo) (fx= j hi)) (load-f32 w i) 0.0))
+        (sparse-prune-group! w p base (fx+ j 1) lo hi))))
+
+  ;; Scan the weights once, pruning each group independently.
+  (def- sparse-prune! ((w i64) (p i64) (i i64) (end i64)) -> i64 !ffi
+    (if (fx= i end)
+      0
+      (let ((pair (sparse-pair w i)))
+        (sparse-prune-group! w p i 0 (fxand pair 3) (fxshr pair 2))
+        (sparse-prune! w p (fx+ i 4) end))))
+
+  ;; Store a group's two survivors in their original column order and return its metadata.
+  (def- sparse-store-pair! ((w i64) (c i64) (i i64)) -> i64 !ffi
+    (let ((pair (sparse-pair w i)) (ci (fxshr i 1)))
+      (store-f32! c ci (load-f32 w (fx+ i (fxand pair 3))))
+      (store-f32! c (fx+ ci 1) (load-f32 w (fx+ i (fxshr pair 2))))
+      pair))
+
+  ;; Pack two groups per metadata byte, explicitly zeroing any row-end padding nibble.
+  (def- sparse-compress! ((w i64) (c i64) (meta i64) (k i64) (stride i64) (mi i64) (end i64)) -> i64 !ffi
+    (if (fx= mi end)
+      0
+      (let* ((col (fx* (fxmod mi stride) 8)) (i (fx+ (fx* (fx/ mi stride) k) col))
+             (lo (sparse-store-pair! w c i))
+             (hi (if (fx< (fx+ col 4) k) (sparse-store-pair! w c (fx+ i 4)) 0)))
+        (ffi-write-u8 meta mi (join-nibbles lo hi))
+        (sparse-compress! w c meta k stride (fx+ mi 1) end))))
+
+  ;; Round up the number of groups per row to full metadata bytes.
+  (def- meta-stride ((k i64)) -> i64 (fxshr (fx+ (fxshr k 2) 1) 1))
+
+  ;; Validate and prune a dense matrix along K.
+  (def- sparse-prune ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (m/let-ok ((_argc (arity args 4)) (n (rt/arg-i64 args 2 "N")) (k (rt/arg-i64 args 3 "K")) (_dims (dims n k 4))
+               (w (tensor st args 0 "w" (rt/DT-F32) (list n k)))
+               (p (tensor st args 1 "p" (rt/DT-F32) (list n k)))
+               (_alias (distinct-outputs (list p) (list w))))
+      (if (f64< (amax w 0 (fx* n k) 0.0) 0.0) (invalid "sparse weights must be finite")
+        (rt/ok-val (sparse-prune! w p 0 (fx* n k))))))
+
+  ;; Compress directly from dense or previously pruned weights, retaining two positions per group.
+  (def- sparse-compress ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (m/let-ok ((_argc (arity args 5)) (n (rt/arg-i64 args 3 "N")) (k (rt/arg-i64 args 4 "K")) (_dims (dims n k 4))
+               (w (tensor st args 0 "w" (rt/DT-F32) (list n k)))
+               (c (tensor st args 1 "c" (rt/DT-F32) (list n (fx/ k 2))))
+               (meta (tensor st args 2 "meta" (rt/DT-U8) (list n (meta-stride k))))
+               (_alias (distinct-outputs (list c meta) (list w))))
+      (if (f64< (amax w 0 (fx* n k) 0.0) 0.0) (invalid "sparse weights must be finite")
+        (rt/ok-val (sparse-compress! w c meta k (meta-stride k) 0 (fx* n (meta-stride k)))))))
+
+  ;; A metadata nibble is canonical only when both indices are strictly ordered.
+  (def- sparse-index-pair? ((p i64)) -> bool (fx< (fxand p 3) (fxshr p 2)))
+
+  ;; Check every nibble, including zero padding on odd group counts.
+  (def- sparse-meta-valid? ((meta i64) (stride i64) (odd bool) (i i64) (end i64)) -> bool !ffi
+    (or (fx= i end)
+        (let* ((b (ffi-read-u8 meta i)) (hi (fxshr b 4)))
+          (and (sparse-index-pair? (fxand b 15))
+               (if (and odd (fx= (fxmod (fx+ i 1) stride) 0)) (fx= hi 0) (sparse-index-pair? hi))
+               (sparse-meta-valid? meta stride odd (fx+ i 1) end)))))
+
+  ;; Accumulate two products per group in original column order.
+  (def- sparse-dot ((x i64) (c i64) (meta i64) (ai i64) (ci i64) (mi i64) (g i64) (ng i64) (acc f64)) -> f64 !ffi
+    (if (fx= g ng)
+      acc
+      (let* ((pair (nibble meta (fx+ mi g))) (a0 (load-f32 x (fx+ ai (fxand pair 3))))
+             (a1 (load-f32 x (fx+ ai (fxshr pair 2))))
+             (sum (f64+ (f64+ acc (f64* a0 (load-f32 c ci))) (f64* a1 (load-f32 c (fx+ ci 1))))))
+        (sparse-dot x c meta (fx+ ai 4) (fx+ ci 2) mi (fx+ g 1) ng sum))))
+
+  ;; Use row-local metadata offsets so padding never becomes a fourth column group.
+  (def- sparse-gemm! ((x i64) (c i64) (meta i64) (y i64) (n i64) (k i64) (i i64) (end i64)) -> i64 !ffi
+    (if (fx= i end)
+      0
+      (let* ((col (fxmod i n)) (ai (fx* (fx/ i n) k)) (ci (fx* col (fx/ k 2)))
+             (dot (sparse-dot x c meta ai ci (fx* col (fx* (meta-stride k) 2)) 0 (fx/ k 4) 0.0)))
+        (store-f32! y i dot)
+        (sparse-gemm! x c meta y n k (fx+ i 1) end))))
+
+  ;; Validate sparse inputs; finite activations make omitted zero products safe to skip.
+  (def- sparse-gemm ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (m/let-ok ((_argc (arity args 7)) (mrows (rt/arg-i64 args 4 "M")) (n (rt/arg-i64 args 5 "N"))
+               (k (rt/arg-i64 args 6 "K")) (_x-dims (dims mrows k 4)) (_w-dims (dims n k 4))
+               (x (tensor st args 0 "x" (rt/DT-F32) (list mrows k)))
+               (c (tensor st args 1 "c" (rt/DT-F32) (list n (fx/ k 2))))
+               (meta (tensor st args 2 "meta" (rt/DT-U8) (list n (meta-stride k))))
+               (y (tensor st args 3 "y" (rt/DT-F32) (list mrows n)))
+               (_alias (distinct-outputs (list y) (list x c meta))))
+      (let ((stride (meta-stride k)))
+        (cond
+          ((not (sparse-meta-valid? meta stride (fx= (fxmod k 8) 4) 0 (fx* n stride)))
+           (invalid "invalid 2:4 metadata"))
+          ((or (f64< (amax x 0 (fx* mrows k) 0.0) 0.0) (f64< (amax c 0 (fx* n (fx/ k 2)) 0.0) 0.0))
+           (invalid "sparse GEMM inputs must be finite"))
+          (t (rt/ok-val (sparse-gemm! x c meta y n k 0 (fx* mrows n))))))))
+
+  ;; Handlers share one shape: the runtime state and the verb's arguments, giving an ok or err pair.
+  (type Handler (fn (rt/RtState (list str)) (pair sym any) !ffi))
+
+  ;; Registers a verb that refuses a poisoned session before it reads any argument.
+  (def- verb! ((reg rt/VerbRegistry) (name str) (h Handler)) -> rt/VerbRegistry (!ffi !dyn)
+    (rt/verb-register! reg name
+      (lambda ((st rt/RtState) (args (list str))) -> (pair sym any)
+        (if (rt/rt-poisoned? st)
+          (rt/err-val "ERR_SESSION_POISONED" "runtime state is poisoned")
+          (h st args)))))
+
+  ;; Register exact names only; the registry is functional, so return the updated value.
+  (def register-quant-extra-verbs! ((reg rt/VerbRegistry)) -> rt/VerbRegistry (!ffi !dyn)
+    (let* ((reg (verb! reg "QUANT_MXFP4_ENCODE" mxfp4-encode))
+           (reg (verb! reg "QUANT_MXFP4_DECODE" mxfp4-decode))
+           (reg (verb! reg "QUANT_MXFP4_GEMM" mxfp4-gemm))
+           (reg (verb! reg "QUANT_NVFP4_ENCODE" nvfp4-encode))
+           (reg (verb! reg "QUANT_NVFP4_DECODE" nvfp4-decode))
+           (reg (verb! reg "QUANT_NVFP4_GEMM" nvfp4-gemm))
+           (reg (verb! reg "QUANT_INT4_PACK" int4-pack))
+           (reg (verb! reg "QUANT_INT4_UNPACK" int4-unpack))
+           (reg (verb! reg "QUANT_INT4_GEMM" int4-gemm))
+           (reg (verb! reg "QUANT_W8A8_GEMM" w8a8-gemm))
+           (reg (verb! reg "QUANT_SPARSE24_PRUNE" sparse-prune))
+           (reg (verb! reg "QUANT_SPARSE24_COMPRESS" sparse-compress)))
+      (verb! reg "QUANT_SPARSE24_GEMM" sparse-gemm))))
