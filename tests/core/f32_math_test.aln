@@ -3,8 +3,11 @@
 ;;; Pure (--caps none --strict-types): verifies all 12 Lean-extracted Ziv filter primitives, all 20
 ;;; correctly-rounded binary32 functions (normals, subnormals, +/-0, +/-Inf, NaN, boundaries,
 ;;; Payne-Hanek huge trig inputs, all 16 expm1f / powf fast-path + exact-tie / log1pf / hypotf
-;;; audit counterexamples, 34 hunted TMD points, and MPFR 4.1.0 golden 64-bit checksums over
+;;; audit counterexamples, 41 hunted TMD points, and MPFR 4.1.0 golden 64-bit checksums over
 ;;; 10,240 sweep evaluations), plus !f32-vec batch parity and special/empty/mismatched-length cases.
+;;; The runner also calls trig-table-main with lib/f32_math.aln itself (--file-arg), which keeps this
+;;; suite pure while checking the private sin/cos coefficient table word for word against the
+;;; polynomials that tanf uses.
 
 (import f32_math :as m)
 
@@ -325,7 +328,8 @@
        (check-bits "acosf(-1+ulp)" (m/acosf (bits->f64 13830554455117922304)) 4614255878822952960)
        (check-bits "atanf(6.29e7f)" (m/atanf (bits->f64 4723711104948109312)) 4609753056584663040)))
 
-;; Verify 34 hunted hard-to-round Table-Maker's Dilemma inputs across all 17 unary functions (0-ULP exact).
+;; Verify 41 hunted hard-to-round inputs across all 17 unary functions (0-ULP exact). The last seven
+;; pin sin/cos table bits that sweeps miss and each small-argument slow-path square at a midpoint.
 (def- test-tmd-points () -> bool
   (and (check-bits "tmd-expf-1" (m/expf (bits->f64 13859229908422623232)) 4038350048105332736)
        (check-bits "tmd-expf-2" (m/expf (bits->f64 13859214997369913344)) 4039939692810993664)
@@ -360,7 +364,14 @@
        (check-bits "tmd-cbrtf-1" (m/cbrtf (bits->f64 13875328497041276928)) 13845180285492133888)
        (check-bits "tmd-cbrtf-2" (m/cbrtf (bits->f64 13875309371015036928)) 13845176186482720768)
        (check-bits "tmd-erff-1" (m/erff (bits->f64 13839379858070700032)) 13830554455654793216)
-       (check-bits "tmd-erff-2" (m/erff (bits->f64 13839379843575185408)) 13830554455654793216)))
+       (check-bits "tmd-erff-2" (m/erff (bits->f64 13839379843575185408)) 13830554455654793216)
+       (check-bits "tmd-sin-tab-e8-3f3e6bfd" (m/sinf (bits->f64 4604875092038516736)) 4604274131087654912)
+       (check-bits "tmd-cos-tab-e7-3f11cf42" (m/cosf (bits->f64 4603305438795005952)) 4605760484514201600)
+       (check-bits "tmd-cos-tab-45a609c0" (m/cosf (bits->f64 4662563960497635328)) 13827915196103917568)
+       (check-bits "tmd-sin-tab-e6-3f005386" (m/sinf (bits->f64 4602690298546487296)) 4602328324071489536)
+       (check-bits "tmd-sin-slow-sq-39e89760" (m/sinf (bits->f64 4556819202790391808)) 4556819202790391808)
+       (check-bits "tmd-cos-slow-sq-397ffff1" (m/cosf (bits->f64 4553139215218507776)) 4607182418800017408)
+       (check-bits "tmd-tan-slow-sq-39b89b95" (m/tanf (bits->f64 4555130931140100096)) 4555130931140100096)))
 
 ;; Fill a deterministic f32-vec over [lo, lo + span] for golden and batch-vs-scalar parity checks.
 (def- fill-sweep ((dst !f32-vec) (i i64) (n i64) (seed i64) (lo f64) (span f64)) -> f32-vec
@@ -556,6 +567,137 @@
        (check-bits "powf(-1,2^53)" (m/powf -1.0 9007199254740992.0) 4607182418800017408)
        (check-bits "powf(-1,2^60)" (m/powf -1.0 1152921504606846976.0) 4607182418800017408)
        (check-bits "powf(-0,-1e300)" (m/powf -0.0 -1e300) 9218868437227405312)))
+
+;; Collect the numeric leaves of a parsed form in reverse source order, as exact 64-bit words. Table
+;; words may be written as f64 coefficients or integer bits, so both spellings give the packed word.
+(def- (form-word-bits a) ((bx a) (acc (list int))) -> (list int)
+  (let ((x (if (vecp bx) (vec-ref bx 0) nil)))
+    (cond
+      ((pairp x) (form-word-bits (vec (cdr x)) (form-word-bits (vec (car x)) acc)))
+      ((f64p x) (cons (f64->bits x) acc))
+      ((numberp x) (cons x acc))
+      (t acc))))
+
+;; True iff a parsed top-level form defines name with def, def- or defmacro. Symbols must match
+;; exactly, so a string that merely prints like one won't count as the definition.
+(def- (defines? a) ((bx a) (name str)) -> bool
+  (let ((f (if (vecp bx) (vec-ref bx 0) nil)))
+    (and (pairp f) (pairp (cdr f)) (or (equal (car f) 'def) (equal (car f) 'def-) (equal (car f) 'defmacro))
+         (equal (nth 1 f) (sym name)))))
+
+;; How many top-level forms define name, so a later redefinition can't hide behind the first.
+(def- (def-count a) ((bx a) (name str)) -> i64
+  (let ((forms (if (vecp bx) (vec-ref bx 0) nil)))
+    (cond
+      ((null forms) 0)
+      ((pairp forms) (fx+ (if (defines? (vec (car forms)) name) 1 0) (def-count (vec (cdr forms)) name)))
+      (t (error "trig table: malformed module body")))))
+
+;; True iff a parsed form is the defmacro called name.
+(def- (macro-named? a) ((bx a) (name str)) -> bool
+  (let ((f (if (vecp bx) (vec-ref bx 0) nil)))
+    (and (pairp f) (equal (car f) 'defmacro) (defines? bx name))))
+
+;; Fail unless name is defined exactly once. Counting first means the form checked below is the
+;; one the compiler will use, not an earlier decoy that something else then replaces.
+(def- (sole-def? a) ((bx a) (name str)) -> bool
+  (let ((n (def-count bx name)))
+    (if (fx= n 1) t (error (cat "trig table: " name " defined " (str n) " times")))))
+
+;; Numeric leaves of the first defmacro called name, failing if there isn't one.
+(def- (macro-words-go a) ((bx a) (name str)) -> (list int)
+  (let ((forms (if (vecp bx) (vec-ref bx 0) nil)))
+    (cond
+      ((null forms) (error (cat "trig table: no defmacro " name)))
+      ((pairp forms)
+       (if (macro-named? (vec (car forms)) name)
+         (reverse (form-word-bits (vec (car forms)) nil))
+         (macro-words-go (vec (cdr forms)) name)))
+      (t (error "trig table: malformed module body")))))
+
+;; Exact words of the sole defmacro called name, in source order.
+(def- (macro-words a) ((bx a) (name str)) -> (list int)
+  (if (sole-def? bx name) (macro-words-go bx name) nil))
+
+;; True iff a parsed list holds exactly n f64 literals and nothing after them.
+(def- (f64-literals? a) ((bx a) (n i64)) -> bool
+  (let ((xs (if (vecp bx) (vec-ref bx 0) nil)))
+    (if (fx= n 0) (null xs) (and (pairp xs) (f64p (car xs)) (f64-literals? (vec (cdr xs)) (fx- n 1))))))
+
+;; True iff the table macro is exactly a quasi-quoted pack-words call on ten f64 literals. The
+;; words alone don't prove much, because a helper could keep all ten and flip a bit while packing.
+(def- (pack-table-form? a) ((bx a)) -> bool
+  (let ((f (if (vecp bx) (vec-ref bx 0) nil)))
+    (and (pairp f) (fx= (len f) 4) (equal (car f) 'defmacro) (equal (nth 1 f) 'sincos-coeff-tab) (null (nth 2 f))
+         (let ((q (nth 3 f)))
+           (and (pairp q) (fx= (len q) 2) (equal (car q) 'quasiquote)
+                (let ((p (nth 1 q))) (and (pairp p) (equal (car p) 'pack-words) (f64-literals? (vec (cdr p)) 10))))))))
+
+;; True iff pack-words still packs each f64's bits little-endian, in order, with nothing else done
+;; to them. The table isn't exported, so the test can't read the compiled bytes back. Pinning this
+;; parsed form is what covers the transformation instead, and any change here should update it.
+(def- (pack-words-exact? a) ((bx a)) -> bool
+  (equal (if (vecp bx) (vec-ref bx 0) nil)
+         (car (parse-lisp (cat "(defmacro pack-words (&rest ws) (let ((go (lambda (self xs acc) "
+                               "(if (null xs) (bytes-concat (reverse acc)) (self self (cdr xs) "
+                               "(cons (bytes-u64 (if (f64p (car xs)) (f64->bits (car xs)) (car xs))) acc)))))) "
+                               "(go go ws nil)))")))))
+
+;; Apply the form check for name to its first defmacro, failing if there isn't one.
+(def- (macro-ok-go a) ((bx a) (name str)) -> bool
+  (let ((forms (if (vecp bx) (vec-ref bx 0) nil)))
+    (cond
+      ((null forms) (error (cat "trig table: no defmacro " name)))
+      ((pairp forms)
+       (if (macro-named? (vec (car forms)) name)
+         (if (equal name "pack-words") (pack-words-exact? (vec (car forms))) (pack-table-form? (vec (car forms))))
+         (macro-ok-go (vec (cdr forms)) name)))
+      (t (error "trig table: malformed module body")))))
+
+;; True iff the sole definition of name passes its form check.
+(def- (macro-ok? a) ((bx a) (name str)) -> bool
+  (and (sole-def? bx name) (macro-ok-go bx name)))
+
+;; True iff no top-level form defines any of names, which would shadow a packing primitive.
+(def- (none-defined? a) ((bx a) (names (list str))) -> bool
+  (or (null names) (and (fx= (def-count bx (car names)) 0) (none-defined? bx (cdr names)))))
+
+;; Interleave two equally long coefficient lists by degree, the table's layout.
+(def- interleave-words ((a (list int)) (b (list int))) -> (list int)
+  (if (null a) nil (cons (car a) (cons (car b) (interleave-words (cdr a) (cdr b))))))
+
+;; Check all ten sincos-coeff-tab words directly against sin-poly and cos-poly, plus their exact bits.
+;; Input pins can't see a low table bit that no sampled rounding depends on, so the runner hands this
+;; pure suite lib/f32_math.aln through --file-arg and the check parses the real private macros. The
+;; exact literals also catch the table and both polynomials drifting together. cos-poly carries 1.0
+;; and 0.5 ahead of its five table coefficients, so its word count is seven rather than five. The
+;; macro must also keep its strict pack-words shape, because matching numbers that then pass through
+;; a bit-flipping helper would leave a wrong table in the compiled program.
+(def trig-table-main ((src str)) -> str
+  (let* ((forms (parse-lisp src))
+         (body (if (and (pairp forms) (null (cdr forms)) (pairp (car forms)) (equal (car (car forms)) 'module))
+                 (cdr (cdr (car forms)))
+                 (error "trig table: source isn't one module")))
+         (tab (macro-words (vec body) "sincos-coeff-tab"))
+         (sin (macro-words (vec body) "sin-poly"))
+         (cos-all (macro-words (vec body) "cos-poly"))
+         (cos (if (fx= (len cos-all) 7) (cdr (cdr cos-all)) nil))
+         (want (list 13818544856648470853 4586165620538910834 4575957461382270311 13787419979201909773
+                     13774824196325786694 4537941354637507850 4523616900130590088 13732176138540940420
+                     13716454264992204733 4477014333045549117)))
+    (cond
+      ((not (macro-ok? (vec body) "sincos-coeff-tab"))
+       (error "trig table: sincos-coeff-tab isn't exactly `(pack-words <10 f64 literals>)"))
+      ((not (macro-ok? (vec body) "pack-words"))
+       (error "trig table: pack-words no longer packs each word's bits unchanged"))
+      ((not (none-defined? (vec body) (list "bytes-concat" "bytes-u64" "f64->bits" "f64p" "reverse" "cons" "car" "cdr" "null")))
+       (error "trig table: a packing primitive is shadowed"))
+      ((not (and (fx= (len tab) 10) (fx= (len sin) 5) (fx= (len cos) 5)))
+       (error (cat "trig table: word counts " (str (len tab)) "/" (str (len sin)) "/" (str (len cos-all)))))
+      ((not (equal tab (interleave-words sin cos)))
+       (error (cat "trig table: table words differ from sin-poly/cos-poly: " (str tab))))
+      ((not (equal tab want)) (error (cat "trig table: table words aren't the exact minimax bits: " (str tab))))
+      (t "F32_MATH_TABLE_OK 10/10 ALL_TESTS_PASSED"))))
 
 ;; Run full pure test suite and return deterministic MPFR-verified status marker for -O1 == -O2 == GC64K parity.
 (def main () -> str

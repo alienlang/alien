@@ -151,10 +151,9 @@
             (,r (f64- (f64- (f64- ,x (f64* kd# 1.570796251296997)) (f64* kd# 7.549789415861596e-8))
                       (f64* kd# 5.390302858158119e-15))))
        ,body))
-  ;; 4-quadrant branchless (w_sin, w_cos) weights for sin reconstruction (64 B = 1 cache line).
-  (defmacro quad-tab () `(pack-words 1.0 0.0 0.0 1.0 -1.0 0.0 0.0 -1.0))
-  ;; 4-quadrant branchless (w_sin, w_cos) weights for cos reconstruction (64 B = 1 cache line, zero abs/add).
-  (defmacro cos-quad-tab () `(pack-words 0.0 1.0 -1.0 0.0 0.0 -1.0 1.0 0.0))
+  ;; Sin and cos minimax coefficients on |r| <= pi/4, interleaved by degree (80 B). These are
+  ;; the sin-poly and cos-poly coefficients below, which tanf still needs together.
+  (defmacro sincos-coeff-tab () `(pack-words -0.1666666666666378 0.041666666666359556 0.00833333333105797 -0.0013888888841517872 -0.00019841266905776446 2.4801563468121664e-5 2.7555988725503593e-6 -2.7552257615688077e-7 -2.480548981509796e-8 2.0430960223106527e-9))
   ;; True iff |x| < threshold whose f64 high-32 bits equal lim32 (false on NaN/Inf; zero movabs/ucomisd).
   (defmacro abs-hi32< (x lim32)
     `(u64< (u64-and (u64-shr (f64->bits ,x) 32) 2147483647) ,lim32))
@@ -462,7 +461,7 @@
         ((f64= x 0.0) (f64+ x x))
         ((f64< x 0.0) (f64-neg (sinf-slow ax)))
         ((f64< ax 0.7853981633974483)
-         (dd-let ((r2h r2l (dd-mul ax 0.0 ax 0.0)) (vh vl (dd-sin-r2 r2h r2l ax 0.0))) (round-dd-f32 vh vl)))
+         (dd-let ((r2h r2l (dd-two-prod ax ax)) (vh vl (dd-sin-r2 r2h r2l ax 0.0))) (round-dd-f32 vh vl)))
         (t (bind ((rh f64) (rl f64) (q i64)) (ph-reduce-pos ax)
              (dd-let ((r2h r2l (dd-mul rh rl rh rl))
                       (vh vl (if (fx= (fxand q 1) 0) (dd-sin-r2 r2h r2l rh rl) (dd-cos-r2 r2h r2l))))
@@ -475,21 +474,35 @@
         ((f64= x 0.0) (f64-fresh 1.0))
         ((f64< x 0.0) (cosf-slow ax))
         ((f64< ax 0.7853981633974483)
-         (dd-let ((r2h r2l (dd-mul ax 0.0 ax 0.0)) (vh vl (dd-cos-r2 r2h r2l))) (round-dd-f32 vh vl)))
+         (dd-let ((r2h r2l (dd-two-prod ax ax)) (vh vl (dd-cos-r2 r2h r2l))) (round-dd-f32 vh vl)))
         (t (bind ((rh f64) (rl f64) (q i64)) (ph-reduce-pos ax)
              (let ((q2 (fxand (fx+ q 1) 3)))
                (dd-let ((r2h r2l (dd-mul rh rl rh rl))
                         (vh vl (if (fx= (fxand q2 1) 0) (dd-sin-r2 r2h r2l rh rl) (dd-cos-r2 r2h r2l))))
                  (round-dd-sgn vh vl (fx>= q2 2)))))))))
-  ;; Shared branchless sin/cos reconstruction on |r| <= pi/4 (deg-11/12 Estrin, err=512).
-  (defmacro sincos-blend (r q tab)
-    `(let* ((rv# ,r) (tab# ,tab) (off# (fxshl ,q 4))
-            (sv# (sin-poly rv#)) (cv# (cos-poly rv#)))
-       (f64+ (f64* sv# (bytes-f64-at tab# off#)) (f64* cv# (bytes-f64-at tab# (fx+ off# 8))))))
-  ;; Branchless inline fast sinf core for |x| < 32768 (zero quadrant branch misses).
-  (defmacro sinf-fast (x) `(cw-pio2 ,x q# r# (sincos-blend r# q# (quad-tab))))
-  ;; Branchless inline fast cosf core for |x| < 32768 (zero quadrant branch misses, zero abs/add).
-  (defmacro cosf-fast (x) `(cw-pio2 ,x q# r# (sincos-blend r# q# (cos-quad-tab))))
+  ;; Branchless sin/cos reconstruction on |r| <= pi/4, evaluating only the quadrant polynomial.
+  ;; The selected polynomial keeps the exact f64 operation sequence of sin-poly or cos-poly. Its
+  ;; 0/1 weights and the final +/-1 reproduce the old two-polynomial blend bit for bit on every
+  ;; nonzero result, and an exact zero still fails the Ziv exponent check and takes the exact
+  ;; fallback. A branch on the quadrant would be smaller still, but it mispredicts on streaming
+  ;; inputs whose quadrants do not repeat, so the choice stays branchless. The five checked table
+  ;; loads do slow scalar Wasm32 at -O1 and -Os, where bounds-check elimination doesn't remove them.
+  ;; The coefficient-differences version did win there, reaching 1.22x-1.28x of the base on scalar
+  ;; Wasm32 at -O1 and -Os against the table's 0.76x-0.80x, but it lost in more builds than it won,
+  ;; down to 0.84x of the base on Wasm32 -O2 cosf, so the table is kept. A two-load hybrid still
+  ;; didn't reach parity on Wasm32 -O1.
+  (defmacro sincos-one (r q)
+    `(let* ((rv# ,r) (tab# (sincos-coeff-tab)) (sg# (fx- 1 (fxand ,q 2)))
+            (off# (fxshl (fxand ,q 1) 3))
+            (r2# (f64* rv# rv#)) (r4# (f64* r2# r2#))
+            (wc# (f64 (fxand ,q 1))) (ws# (f64- 1.0 wc#))
+            (p# (estrin r2# (bytes-f64-at tab# off#) (bytes-f64-at tab# (fx+ off# 16)) (bytes-f64-at tab# (fx+ off# 32)) (bytes-f64-at tab# (fx+ off# 48)) (bytes-f64-at tab# (fx+ off# 64)))))
+       (f64* (f64 sg#) (f64+ (f64+ (f64* ws# rv#) (f64* wc# (f64- 1.0 (f64* 0.5 r2#))))
+                             (f64* (f64+ (f64* ws# (f64* rv# r2#)) (f64* wc# r4#)) p#)))))
+  ;; Branchless inline fast sinf core for |x| < 32768 (one polynomial, zero quadrant branch misses).
+  (defmacro sinf-fast (x) `(cw-pio2 ,x q# r# (sincos-one r# q#)))
+  ;; Branchless inline fast cosf core for |x| < 32768 (one polynomial at the next quadrant).
+  (defmacro cosf-fast (x) `(cw-pio2 ,x q# r# (let ((q2# (fxand (fx+ q# 1) 3))) (sincos-one r# q2#))))
   ;; Correctly-rounded binary32 sin(x) (0-ULP exact RNE).
   (def sinf ((x f64)) -> f64
     (if (abs-hi32< x 1088421888) (ziv-ret (sinf-fast x) 512 (sinf-slow x)) (sinf-slow x)))
@@ -503,7 +516,7 @@
       ((f64= x 0.0) (f64+ x x))
       ((f64< (f64-abs x) 0.7853981633974483)
        (let ((ax (f64-abs x)))
-         (dd-let ((r2h r2l (dd-mul ax 0.0 ax 0.0)) (sh sl (dd-sin-r2 r2h r2l ax 0.0))
+         (dd-let ((r2h r2l (dd-two-prod ax ax)) (sh sl (dd-sin-r2 r2h r2l ax 0.0))
                   (ch cl (dd-cos-r2 r2h r2l)) (qh ql (dd-div sh sl ch cl)))
            (round-dd-sgn qh ql (f64< x 0.0)))))
       (t (bind ((rh f64) (rl f64) (q i64)) (ph-reduce-pos (f64-abs x))
