@@ -33,6 +33,8 @@
         (cons "pool-probe" (list "tests/ml_mobile/runtime/rt_pool_host_probe.aln"))
         (cons "pool-waits" (list "tests/ml_mobile/runtime/rt_pool_waits.aln"))
         (cons "pool-cb" (list "tests/ml_mobile/runtime/rt_pool_callbacks.aln"))
+        (cons "open-apple" (list "tests/ml_mobile/runtime/rt_open_apple.aln"))
+        (cons "apple-services" (list "tests/ml_mobile/runtime/apple_services.als"))
         (cons "interpose" (list "tests/ml_mobile/runtime/alloc_interpose.als"))
         (cons "counters" (list "tests/ml_mobile/runtime/rt_interpose.aln"))
         (cons "rt-e2e" (list "tests/ml_mobile/runtime/rt_ffi_e2e.aln"))
@@ -137,6 +139,10 @@
                                             (input-of "pool-cb"))
                        (cons t "")))
              (_pw (if (and has-al is-linux (car r-pw)) (print (cdr r-pw)) nil))
+             (r-ios (if (and has-al is-linux)
+                        (run-open-apple cl tgt dir (input-of "open-apple") (input-of "apple-services") llama-p)
+                        (cons t "")))
+             (_pi (if (and has-al is-linux (car r-ios)) (print (cdr r-ios)) nil))
              (_p3 (if (and has-al (car r-st)) (print (cdr r-st)) nil))
              (_p4 (if (and has-al (car r-adm)) (print (cdr r-adm)) nil))
              (_p5 (if (and has-hot (car r-hot)) (print (cdr r-hot)) nil))
@@ -184,7 +190,7 @@
              (base-fails
                (fx+ (fx+ (car rg5) (fx+ f-aneg (fx+ f-touch (tc/fails-of f-ev))))
                     (count-failed-runs
-                      (list r-st r-st-ub r-adm r-adm-ub r-hot r-sealed r-pa r-pa-ub r-pw r-ea r-eb r-ek) 0)))
+                      (list r-st r-st-ub r-adm r-adm-ub r-hot r-sealed r-pa r-pa-ub r-pw r-ios r-ea r-eb r-ek) 0)))
              (tot-f (fx+ (fx+ base-fails (fx+ f-tail (tc/fails-of (fx+ fxh ftag))))
                          (fx+ (tc/fails-of fw2) (fx+ fe (fx+ fopt (fx+ (tc/fails-of fa64) (tc/fails-of fcg)))))))
              (tot-s (fx+ (fx+ (tc/skips-of (fx+ fw2 (fx+ fxh ftag))) (fx+ (tc/skips-of f-al-skip) (tc/skips-of f-ev)))

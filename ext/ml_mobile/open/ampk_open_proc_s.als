@@ -208,18 +208,20 @@
       (set! cur (- cur 1)))
     (return (if (> cur dlen) (- cur 1) cur))))
 
-;; The headroom record of ampk_open.c: a request (operation words a to d and got) and private state, then 4 KiB buffers:
+;; The headroom record of ampk_open_host_s.als: a request (operation words a to d and got) and private state, then 4 KiB buffers:
 ;; file chunks@192, mount root@4288, membership or meminfo text@8384, a mountinfo line@12480 and the path@16576, and 16
-;; bytes of parser state@20672. C passes the text buffers again as text8k, and the path and parser state as tail.
+;; bytes of parser state@20672. The caller passes the text buffers again as text8k, and the path and parser state as tail.
 (struct-layout Probe
   (pc u64) (a u64) (b u64) (c u64) (d u64) (got u64) (more u64) (more_len u64) (fd i64) (at u64) (len u64) (ok u64)
   (out u64) (cur u64) (next u64) (rel u64) (n u64) (dlen u64) (best u64) (max u64))
 
-;; Open the path at cur of the path buffer, whose last component is three words of text.
+;; Open the path at cur of the path buffer, whose last component is three words of text. Finish without a result when
+;; cur leaves no room for them.
 (def- open_name ((p (slice u8 mut)) (w0 i64) (w1 i64) (w2 i64)) -> i64
   (if (< (len p) 20688) (return 0))
   (slice-sub path p 16576 4096)
   (let ((cur i64 (field-get Probe cur p 0)))
+    (field-put! Probe a p 0 0)
     (if (or (< cur 0) (> cur 4072)) (return 0))
     (put-u64! path cur w0)
     (put-u64! path (+ cur 8) w1)
@@ -227,15 +229,16 @@
   (field-put! Probe a p 0 (+ (slice-addr p) 16576))
   (return 1))
 
-;; Open meminfo (0), cgroup (1) or mountinfo (2) of /proc, or memory.max (3) or memory.current (4) of a cgroup.
+;; Open meminfo (0), cgroup (1) or mountinfo (2) of /proc, or memory.max (3) or memory.current (4) of a cgroup. The words
+;; start as "/proc/se".
 (def- open_file ((p (slice u8 mut)) (name i64)) -> i64
-  (return
+  (let ((w0 i64 7310238724270485551) (w1 i64 0) (w2 i64 0))
     (cond
-      ((= name 0) (call-leaf open_name p 7308549874410221615 478459881837 0))
-      ((= name 1) (call-leaf open_name p 7310238724270485551 8462108013223700076 112))
-      ((= name 2) (call-leaf open_name p 7310238724270485551 8389772277271455340 1868983913))
-      ((= name 3) (call-leaf open_name p 3348833620828974383 7889261 0))
-      (else (call-leaf open_name p 3348833620828974383 32772479289292131 0)))))
+      ((= name 0) (set! w0 7308549874410221615) (set! w1 478459881837))
+      ((= name 1) (set! w1 8462108013223700076) (set! w2 112))
+      ((= name 2) (set! w1 8389772277271455340) (set! w2 1868983913))
+      (else (set! w0 3348833620828974383) (set! w1 (if (= name 3) 7889261 32772479289292131))))
+    (return (call-leaf open_name p w0 w1 w2))))
 
 ;; Read up to n bytes of the open file to offset at.
 (def- read_file ((p (slice u8 mut)) (at i64) (n i64)) -> i64
@@ -269,7 +272,7 @@
   (return (call-leaf open_file p name)))
 
 ;; Advance the probe; r is the last result. pc 0 starts host available memory and 1 starts cgroup v2 headroom. Returns
-;; an operation of ampk_open.c: 0=done, 1=open the path at a, 2=close a, 4=read b bytes to a.
+;; an operation of ampk_open_host_s.als: 0=done, 1=open the path at a, 2=close a, 4=read b bytes to a.
 (def ampk_open_probe ((p (slice u8 mut)) (text8k (slice u8 mut)) (tail (slice u8 mut)) (r i64)) -> i64
   (if (or (< (len p) 20688) (< (len text8k) 8192) (< (len tail) 4112)) (return 0))
   (slice-sub text text8k 0 8192)

@@ -19,6 +19,11 @@
 # source-checks: ext/ml_mobile/ampk_open_layout_s.als fmt,size
 # source-checks: ext/ml_mobile/open/ampk_open_proc_s.als fmt,size
 # source-checks: ext/ml_mobile/open/ampk_open_s.als fmt,size
+# source-checks: ext/ml_mobile/open/ampk_open_api_s.als fmt,size
+# source-checks: ext/ml_mobile/open/ampk_open_host_s.als fmt,size
+# source-checks: ext/ml_mobile/open/ampk_open_linux_s.als fmt,size
+# source-checks: ext/ml_mobile/open/ampk_open_macos_s.als fmt,size
+# source-checks: ext/ml_mobile/open/ampk_open_ios_s.als fmt,size
 # source-checks: ext/ml_mobile/ampk_open_wasm_s.als fmt,size
 # source-checks: ext/ml_mobile/ampk_ops_speech_s.als fmt,size
 # source-checks: ext/ml_mobile/ampk_ops_vision_s.als fmt,size
@@ -209,6 +214,9 @@ tests/ml_mobile/runtime/rt_pool_host_probe.aln runtime,fmt,size
 tests/ml_mobile/runtime/rt_pool_waits.aln runtime,fmt,size
 tests/ml_mobile/common/mlm_interpose.aln builds,runtime,tokenizer,speech,vision,fmt,size
 tests/ml_mobile/common/mlm_parallel.aln runtime,speech,vision,fmt,size
+# source-checks: tests/ml_mobile/runtime/apple_services.als fmt,size
+tests/ml_mobile/runtime/apple_services.als runtime
+tests/ml_mobile/runtime/rt_open_apple.aln runtime,fmt,size
 # source-checks: tests/ml_mobile/runtime/alloc_interpose.als fmt,size
 tests/ml_mobile/runtime/alloc_interpose.als runtime,tokenizer,speech,vision
 tests/ml_mobile/runtime/rt_interpose.aln runtime,tokenizer,speech,vision,fmt,size

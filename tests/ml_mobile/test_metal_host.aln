@@ -280,8 +280,7 @@
   (list "ext/ml_mobile/ampk_tier_neon.c"
         "ext/ml_mobile/ampk_cpu.c"
         "ext/ml_mobile/ampk_ops_text.c"
-        "ext/ml_mobile/ampk_run.c" "ext/ml_mobile/ampk_tok.c" "ext/ml_mobile/ampk_pool.c"
-        "ext/ml_mobile/ampk_open.c"))
+        "ext/ml_mobile/ampk_run.c" "ext/ml_mobile/ampk_tok.c" "ext/ml_mobile/ampk_pool.c"))
 
 ;; Compile a list of C source files into per-tier .o files linked into rt_metal_host.
 (def- compile-c-objs ((cc str) (flags (list str)) (srcs (list str)) (dir str) (tag str) (acc (list str)))

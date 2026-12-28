@@ -1,10 +1,12 @@
-/* OS and C callback ABI for the Typed Alien-S worker pool. */
+/* OS and C callback ABI for the Typed Alien-S worker pool and native open. */
 #define _GNU_SOURCE 1
 #include "ampk_rt_internal.h"
 #if !defined(__wasm__) && (defined(AMPK_AUDIT_POSIX_SHIM) || __has_include(<pthread.h>))
 #if defined(AMPK_AUDIT_POSIX_SHIM)
 typedef uint64_t pthread_t;
 typedef struct { uint64_t opaque[8]; } pthread_attr_t, pthread_mutex_t, pthread_cond_t;
+extern int ampk_audit_errno(void);
+#define errno ampk_audit_errno()
 int pthread_attr_init(pthread_attr_t *), pthread_attr_destroy(pthread_attr_t *), pthread_attr_setstacksize(pthread_attr_t *, size_t),
     pthread_create(pthread_t *, const pthread_attr_t *, void *(*)(void *), void *), pthread_join(pthread_t, void **);
 struct timespec { long tv_sec, tv_nsec; };
@@ -14,8 +16,6 @@ typedef struct { uint64_t bits[16]; } cpu_set_t;
 enum { SYS_futex = 98, FUTEX_WAIT_PRIVATE = 128, FUTEX_WAKE_PRIVATE = 129, O_CLOEXEC = 02000000, CLOCK_MONOTONIC = 1, EINTR = 4 };
 int open(const char *, int, ...), close(int), sched_getaffinity(int, size_t, cpu_set_t *), sched_setaffinity(int, size_t, const cpu_set_t *);
 long syscall(long, ...), read(int, void *, size_t);
-extern int ampk_audit_errno(void);
-#define errno ampk_audit_errno()
 #else
 enum { QOS_CLASS_USER_INTERACTIVE = 0x21, CLOCK_MONOTONIC = 6, _SC_NPROCESSORS_ONLN = 58 };
 int pthread_mutex_init(pthread_mutex_t *, const void *), pthread_mutex_destroy(pthread_mutex_t *), pthread_mutex_lock(pthread_mutex_t *), pthread_mutex_unlock(pthread_mutex_t *),
@@ -24,11 +24,11 @@ int pthread_mutex_init(pthread_mutex_t *, const void *), pthread_mutex_destroy(p
 long sysconf(int);
 #endif
 #else
+#include <errno.h>
 #include <pthread.h>
 #include <time.h>
 #include <unistd.h>
 #if defined(__linux__)
-#include <errno.h>
 #include <fcntl.h>
 #include <linux/futex.h>
 #include <sched.h>
@@ -104,7 +104,7 @@ static void *worker(void *arg) {
     return NULL;
 }
 
-/* ABI witness for the six i64 arguments and i64 return declared by extern-leaf. */
+/* ABI witnesses for the six i64 arguments and i64 return declared by extern-leaf. */
 #if defined(__APPLE__)
 #define POOL_ASM_PREFIX "_"
 #else
@@ -112,6 +112,21 @@ static void *worker(void *arg) {
 #endif
 __attribute__((visibility("hidden"))) const char ampk_pool_host_abi
     __asm__(POOL_ASM_PREFIX "xa_leafsig_ampk_pool_host_975a923d94cd522e") = 0;
+__attribute__((visibility("hidden"))) const char ampk_open_run_abi
+    __asm__(POOL_ASM_PREFIX "xa_leafsig_ampk_open_run_975a923d94cd522e") = 0;
+
+/* Alien-S cannot call through a pointer. ampk_open_step names each call in its record s: a callee, then its ten words from
+ * s[2]. Every argument is one word of the platform ABI, whatever its type in the prototype of the callee. A variadic callee
+ * (open and fcntl) on x86-64 also reads in %al how many vector registers hold arguments. This call has none and leaves %al
+ * undefined, so at worst the callee saves registers that it never reads. */
+typedef int64_t call_fn(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t);
+AMPK_INTERNAL int64_t ampk_open_step(int64_t *, int64_t, int64_t, int64_t);
+AMPK_INTERNAL __attribute__((no_sanitize("undefined"))) int64_t ampk_open_run(int64_t a, int64_t b, int64_t c, int64_t d, int64_t kind, int64_t first) {
+    int64_t s[2948] = {kind, first, a, b, c, d}, rc = 0;
+    while (ampk_open_step(s, sizeof(s), rc, errno))
+        rc = ((call_fn *)(uintptr_t)s[0])(s[2], s[3], s[4], s[5], s[6], s[7], s[8], s[9], s[10], s[11]);
+    return s[0];
+}
 
 AMPK_INTERNAL int64_t ampk_pool_host(int64_t base, int64_t op, int64_t a, int64_t b, int64_t c, int64_t d) {
     if (op == 6) return ((ampk_par_task_fn)(uintptr_t)a)((void *)(uintptr_t)b, c, (uint32_t)d, (uint64_t)d >> 32);

@@ -1435,7 +1435,9 @@ Typed Alien-S `.als` files under `ext/ml_mobile/`:
   [`ml_mobile.open_native`](../ext/ml_mobile/open/ampk_open_layout_s.als) (freestanding Typed Alien-S `--strict-unpriv` six-region
   slab layout, native and Wasm memory budgets, program indexing and staged Wasm read planning. Native builds
   link the shared leaves, admission ledger and Linux `/proc` parsers into `libampk.a` as `open_native_fits.o`
-  and `open_native_proc.o`. [`ampk_open_s.als`](../ext/ml_mobile/open/ampk_open_s.als) drives native opens),
+<<<<<<< HEAD
+  and `open_native_proc.o`. [`ampk_open_s.als`](../ext/ml_mobile/open/ampk_open_s.als) drives native opens, and
+  [`ampk_open_host_s.als`](../ext/ml_mobile/open/ampk_open_host_s.als) names their calls for the C loop),
   [`ml_mobile.jni_native`](../ext/ml_mobile/ampk_jni_s.als) (ABA-safe handles, direct buffer checks, binary64
   sampling validation and the action sequence of every native call. Link hidden `jni_native.o` and the bridge's
   [diagnostics leaf](../examples/ml_mobile/android/ampk_jni_s.als) with the

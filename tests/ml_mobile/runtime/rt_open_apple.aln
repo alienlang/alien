@@ -1,0 +1,64 @@
+;;; Native opens on iOS, run on Linux: ampk_open_ios_s.als against the scripted services of apple_services.als. An open
+;;; that is admitted ends at the slab, which those services do not map.
+
+(import rt_ffi_common :as fc)
+
+(extern-c c-open-reader "ampk_open_reader" ((rd c-ptr) (opts c-ptr) (out c-ptr) (err c-ptr)) -> i32)
+(extern-c c-open-path "ampk_open_path" ((path c-ptr) (opts c-ptr) (out c-ptr) (err c-ptr)) -> i32)
+(extern-c c-open-fd "ampk_open_fd" ((fd i64) (opts c-ptr) (out c-ptr) (err c-ptr)) -> i32)
+(extern-c c-ledger-totals "ampk_test_ledger_totals" ((out-res c-ptr) (out-cg c-ptr)) -> void)
+(extern-c c-set "mlm_apple_set" ((mac i64) (n i64) (rc i64)) -> i64)
+(extern-c c-file "mlm_apple_file" ((fd i64) (n i64)) -> i64)
+(extern-c c-locks "mlm_apple_locks" () -> i64)
+(extern-c c-logged "mlm_apple_logged" () -> i64)
+(extern-c c-word "mlm_apple_word" ((i i64)) -> i64)
+
+;; The words that the services logged from word i on, five for each call.
+(def- log-from ((i i64)) -> (list int) !ffi
+  (if (or (fx>= i 40) (fx>= i (c-logged))) nil (cons (c-word i) (log-from (fx+ i 1)))))
+
+;; Open reader (by 0), path (by 1) or descriptor (by 2) src with these services and options. True when the open fails
+;; with exactly this code and message and calls the logged services with exactly these words.
+(def- open-is ((by i64) (src int) (opts int) (out int) (mac i64) (n i64) (rc i64) (no-check i64) (code i64) (msg str)
+               (want (list int))) -> bool (!io !ffi)
+  (c-set mac n rc)
+  (fc/write-open-opts opts 0 1 268435456 no-check)
+  (let* ((err (ffi-ptr-add out 32))
+         (got (cond ((fx= by 0) (c-open-reader src opts out err)) ((fx= by 1) (c-open-path src opts out err))
+                    (t (c-open-fd src opts out err))))
+         (log (log-from 0)))
+    (if (and (fx= got code) (fx= (ffi-read-i32 err 0) code) (= (ffi-read-ptr out 0) 0) (equal (fc/err-msg err) msg)
+             (fx= (c-logged) (len want)) (equal log want)) t
+      (progn (print-err (cat "[FAIL] open on iOS: by=" (str by) " mac=" (str mac) " bytes=" (str n) " rc=" (str got) " "
+                             (fc/err-msg err) ", calls " (str log) ", want " (str want)))
+             nil))))
+
+;; Every admission outcome of a physical device and of an iOS app on a Mac, then opens of a path and a descriptor, with
+;; balanced locks and an empty ledger.
+(def xa-cli-main () -> i64 (!io !fs !ffi)
+  (let* ((path (at (sys-argv) 1)) (pkg (fc/slurp-file path)) (rd (fc/xalloc 32)) (sc (fc/xalloc 32)) (opts (fc/xalloc 64))
+         (out (fc/xalloc 64)) (_ (fc/init-mem-reader sc rd (car pkg) (cdr pkg))) (big 1099511627776) (path-p (fc/xalloc-cstr path))
+         (slab "failed to map static slab") (low "insufficient host available memory")
+         ;; Mach: the host port, HOST_VM_INFO64 and HOST_VM_INFO64_COUNT of the first release. The slab: PROT_READ |
+         ;; PROT_WRITE, MAP_PRIVATE | MAP_ANON, no descriptor and offset 0.
+         (mach (list 5 4660 4 38 0)) (slab-map (list 4 3 4098 -1 0)) (fd (fc/open-ro path)) (fd2 (fc/open-ro path))
+         ;; open takes O_CLOEXEC | O_NONBLOCK, which F_SETFL (4) clears, and F_DUPFD_CLOEXEC is 67. The services return fd
+         ;; and fd2, which are open, so that Linux can read them. The descriptor 7 of the caller need not be.
+         (opened (list 1 path-p 16777220 0 0 2 fd 4 0 0 3 fd 0 0 0))
+         (copied (list 2 7 67 0 0 3 fd2 0 0 0))
+         (ok (and (> fd 0) (> fd2 0)
+                  (open-is 0 rd opts out 0 big 0 1 1 "available-memory check cannot be disabled on physical iOS" nil)
+                  (open-is 0 rd opts out 0 1000000 0 0 3 low nil)
+                  (open-is 0 rd opts out 0 big 5 0 3 slab slab-map)
+                  (open-is 0 rd opts out 1 big 0 1 3 slab slab-map)
+                  (open-is 0 rd opts out 1 1000000 0 0 3 low mach)
+                  (open-is 0 rd opts out 1 big 0 0 3 slab (append mach slab-map))
+                  (open-is 0 rd opts out 1 big 5 0 3 "unable to query host available memory" mach)
+                  (progn (c-file fd (cdr pkg)) t)
+                  (open-is 1 path-p opts out 1 big 0 0 3 slab (append opened mach slab-map))
+                  (progn (c-file fd2 (cdr pkg)) t)
+                  (open-is 2 7 opts out 0 big 0 0 3 slab (append copied slab-map))))
+         (_ (c-ledger-totals out (ffi-ptr-add out 8))))
+    (if (and ok (> (c-locks) 0) (= (ffi-read-u64 out 0) 0) (= (ffi-read-u64 out 8) 0))
+      (progn (print "[PASS] open on iOS: process allowance, Mach statistics, path, descriptor, refusals and balanced locks") 0)
+      (progn (print-err "[FAIL] open on iOS: outcome, locks or ledger") 1))))

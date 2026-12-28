@@ -41,7 +41,7 @@
                 (wt-ids (list str)) (wt-outs (list str)) (piece-id str) (piece-out str)
                 (tail-id str) (tail-out str) (ffi-id str) (ffi-out str)
                 (enc-id str) (enc-out str) (enc-nm-id str) (nm-bin (? str))
-                (open-h-id str) (open-h-out str) (pool-h-id str) (pool-h-out str)
+                (open-h-id str) (open-h-outs (list str)) (pool-h-id str) (pool-h-out str)
                 (pool-hs-id str) (pool-hs-out str) (size-c-id str) (size-a-id str) (sz-bin (? str))
                 (fs-so-id str) (fs-so-out str) (comps (list CompPlan)) (profs (list ProfPlan)))
 
@@ -333,7 +333,7 @@
   (list "-std=c11" "-O2" "-ffp-contract=off" "-fno-fast-math" "-fno-lto" "-Wall" "-Wextra" "-Werror"
         (mlm-include-flag) (mlm-internal-flag)))
 
-;; Freestanding AArch64 component specs (ampk_open/pool hosted paths are measured separately via hosted -Os).
+;; Freestanding AArch64 component specs (hosted open and pool paths are measured separately via hosted -Os).
 (def- a64-components () -> (list (pair str (list (list str))))
   (list
     (cons "text-kernels"
@@ -456,6 +456,13 @@
 (def- pool-cmd ((tgt str) (out str) (flags (list str))) -> (list str)
   (append (list "build/alien-run" "--lib-dir" "lib" "ext/ml_mobile/runtime/build_pool.aln" tgt out) flags))
 
+;; Plan the job that builds the native open API, its calls and the operating system services of a target.
+(def- plan-open-host ((tgt str) (dir str) (id str) (flags (list str))) -> (pair SrJob (list str)) (!fs)
+  (let* ((jdir (mk-job-dir dir id))
+         (outs (list (cat jdir "/open_api.o") (cat jdir "/open_host.o") (cat jdir "/open_os.o"))))
+    (cons (make-job id (append (list "build/alien-run" "--lib-dir" "lib" "ext/ml_mobile/open/build_open_host.aln" tgt)
+                               outs flags)) outs)))
+
 ;; Detect host target triple and minos flags for the hosted pool Alien-S measurement.
 (def- host-pool-target () -> (pair str (list str)) (!exec)
   (let* ((os (s/trim (at (sh/exec-cmd (list "uname" "-s") "") 1)))
@@ -510,12 +517,10 @@
          (enc-job (make-job "a64_enc"
                             (native-compile-cmd cl "a64" nil (list "ext/ml_mobile/ampk_run.c" "-Oz" "-march=armv8-a")
                                                 nil nil t enc-out)))
-         (open-h-out (cat (mk-job-dir adir "a64_open_h") "/open_h.o"))
+         (open-h (plan-open-host "aarch64-none" adir "a64_open_h" nil))
          (pool-h-out (cat (mk-job-dir adir "a64_pool_h") "/pool_h.o"))
          (pool-hs-out (cat (mk-job-dir adir "a64_pool_hs") "/pool_h_s.o"))
          (hpt (host-pool-target))
-         (open-h-job (make-job "a64_open_h"
-                               (cons cl (append (base-flags) (list "-Os" "-c" "ext/ml_mobile/ampk_open.c" "-o" open-h-out)))))
          (pool-h-job (make-job "a64_pool_h"
                                (cons cl (append (base-flags) (list "-Os" "-c" "ext/ml_mobile/ampk_pool.c" "-o" pool-h-out)))))
          (pool-hs-job (make-job "a64_pool_hs" (pool-cmd (car hpt) pool-hs-out (cdr hpt))))
@@ -530,10 +535,10 @@
          (plan (make-a64plan adir (at fs 1) (at fs 2) (at e10 1) (at e10 2) (at wt 1) (at wt 2)
                              "a64_piece" piece-out "a64_tail" tail-out "a64_ffi" ffi-out
                              "a64_enc" enc-out "a64_enc_nm" (sh/sys-which "nm")
-                             "a64_open_h" open-h-out "a64_pool_h" pool-h-out "a64_pool_hs" pool-hs-out
+                             "a64_open_h" (cdr open-h) "a64_pool_h" pool-h-out "a64_pool_hs" pool-hs-out
                              "a64_size_c" "a64_size_a" (sh/sys-which "size") "a64_fs_so" fs-so-out
                              (cdr cp-pair) (cdr pp-pair)))
-         (extra (list piece-job tail-job ffi-job enc-job open-h-job pool-h-job pool-hs-job))
+         (extra (list piece-job tail-job ffi-job enc-job (car open-h) pool-h-job pool-hs-job))
          (jobs (append (at fs 0) (at e10 0) (at wt 0) extra (car cp-pair) (car pp-pair))))
     (cons jobs plan)))
 
@@ -569,10 +574,9 @@
                    (fx= (at (res-lookup cm (a64plan-pool-h-id plan)) 1) 0)
                    (fx= (at (res-lookup cm (a64plan-pool-hs-id plan)) 1) 0))
               (list (make-job (a64plan-size-c-id plan)
-                              (list sb (a64plan-open-h-out plan) (a64plan-pool-h-out plan)
-                                    (a64plan-pool-hs-out plan)))
+                              (list sb (a64plan-pool-h-out plan) (a64plan-pool-hs-out plan)))
                     (make-job (a64plan-size-a-id plan)
-                              (list sb (nth 6 landed) (nth 1 landed)))))
+                              (append (list sb (nth 6 landed) (nth 1 landed)) (a64plan-open-h-outs plan)))))
              (t nil)))
          (fs-so-job (if op-ok
                       (list (make-job (a64plan-fs-so-id plan) (a64-so-cmd lld sp-objs (a64plan-fs-so-out plan))))
@@ -894,6 +898,16 @@
                   (fs-leaf-cmd (car sp) (cadr sp) "aarch64-none" fmt plat minos obj))))
       (plan-fs-native-jobs fmt plat minos dir pfx hosted (cdr specs) (fx+ idx 1)
                            (cons (make-job id cmd) jobs) (cons id ids) (cons obj outs)))))
+
+;; Plan the hosted leaves of an Apple or Android runtime and its native open API.
+(def- plan-hosted-jobs ((fmt str) (plat str) (minos str) (dir str) (pfx str) (vsrc str))
+  -> (tuple (list SrJob) (list str) (list str)) (!fs)
+  (let* ((fs (plan-fs-native-jobs fmt plat minos dir pfx t (fs-native-specs fmt t vsrc) 0 nil nil nil))
+         (id (cat pfx "_open_host"))
+         (oh (cond ((equal fmt "elf64") (plan-open-host "aarch64-none" dir id nil))
+                   (t (plan-open-host (if (equal plat "ios") "aarch64-apple-ios" "aarch64-apple-darwin")
+                                      dir id (list "--minos" minos))))))
+    (vec (cons (car oh) (at fs 0)) (cons id (at fs 1)) (append (at fs 2) (cdr oh)))))
 
 ;; Plan isolated jobs for E10 scalar/math/sample/vision/speech/tiers/text/full-attn leaves.
 (def- plan-e10-jobs ((tgt str) (dir str) (pfx str) (specs (list (list str))) (idx i64)
@@ -1253,7 +1267,6 @@
         (list "ext/ml_mobile/ampk_fenv.c" "-Oz" "-march=armv8-a")
         (list "ext/ml_mobile/ampk_ops_text.c" "-O2" "-march=armv8-a")
         (list "ext/ml_mobile/ampk_run.c" "-Oz" "-march=armv8-a")
-        (list "ext/ml_mobile/ampk_open.c" "-Oz" "-march=armv8-a")
         (list "ext/ml_mobile/ampk_pool.c" "-Oz" "-march=armv8-a")
         (list "ext/ml_mobile/ampk_tok.c" "-Oz" "-march=armv8-a")))
 
@@ -1442,8 +1455,7 @@
          (fu (plan-native-units cl "apple" (cat tag "f") sdk-flags (shipping-c-units) t t t tdir 0 nil nil))
          (vu (plan-native-units cl "apple" (cat tag "v") sdk-flags (shipping-c-units) nil nil t tdir 0 nil nil))
          (vsrc (validator-src tdir))
-         (fs (plan-fs-native-jobs "macho64" op-plat op-min tdir tag t
-                                  (fs-native-specs "macho64" t vsrc) 0 nil nil nil))
+         (fs (plan-hosted-jobs "macho64" op-plat op-min tdir tag vsrc))
          (wt (plan-wt-jobs tdir tag (if (equal tag "ios") "aarch64-apple-ios" "aarch64-apple-none") op-min (wt-names) nil nil nil))
          (mtl-nat-out (cat (mk-job-dir tdir (cat tag "_mtl_nat")) "/ampk_metal_s.o"))
          (mtl-nat-r (shader/build-object apple-tgt op-min (cat tdir "/shader.metal") mtl-nat-out))
@@ -1622,8 +1634,7 @@
          (fu (plan-native-units acc-cc "android" "andf" nil (shipping-c-units) nil t t adir 0 nil nil))
          (vu (plan-native-units acc-cc "android" "andv" nil (shipping-c-units) nil nil t adir 0 nil nil))
          (vsrc (validator-src adir))
-         (fs (plan-fs-native-jobs "elf64" "macos" "14.0" adir "and" t
-                                  (fs-native-specs "elf64" t vsrc) 0 nil nil nil))
+         (fs (plan-hosted-jobs "elf64" "macos" "14.0" adir "and" vsrc))
          (jni-nat-out (cat (mk-job-dir adir "and_jni_nat") "/jni_native.o"))
          (jni-nat-job (make-job "and_jni_nat"
                                 (fs-leaf-cmd "ext/ml_mobile/ampk_jni_s.als" "" "aarch64-none"

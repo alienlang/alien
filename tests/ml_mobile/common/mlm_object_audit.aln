@@ -1051,16 +1051,36 @@
           (check-fs-obj "ext/ml_mobile/metal/ampk_metal_helpers.als" tgt obj lnm gnm lod)
           (progn (print-err (cat "[FAIL] freestanding build metal helpers " tgt ": " (at r 2))) (cons 1 0))))))
 
+  ;; The operating system functions that the native open may import on a target. Only a physical iOS device has the process
+  ;; allowance and can run on a Mac, and no other Apple link has these two functions.
+  (def- open-imports ((tgt str)) -> (list str)
+    (if (not (s/contains tgt "-apple-")) (list "pthread_mutex_lock" "pthread_mutex_unlock" "sysconf")
+      (append (if (equal tgt "aarch64-apple-ios") (list "_ampk_apple_is_ios_on_mac") nil)
+              (list "_host_page_size" "_host_statistics64" "_mach_host_self")
+              (if (equal tgt "aarch64-apple-ios") (list "_os_proc_available_memory") nil)
+              (list "_os_unfair_lock_lock" "_os_unfair_lock_unlock"))))
+
+  ;; Build the native open API, its calls and the services of tgt, and check what the services import.
+  (def- audit-open-host ((tgt str) (dir str) (lnm (? str))) -> (pair i64 i64) (!io !exec)
+    (let* ((os (cat dir "/open_os_" tgt ".o"))
+           (r (native/build-open-host tgt (list (cat dir "/open_api_" tgt ".o") (cat dir "/open_host_" tgt ".o") os)))
+           (u (if (and lnm (fx= (at r 0) 0)) (sh/exec-cmd (list lnm "-u" "-j" os) "") r)))
+      (cond
+        ((not (fx= (at u 0) 0)) (print-err (cat "[FAIL] native open services " tgt ": " (at u 2))) (cons 1 0))
+        ((null lnm) (cons 0 1))
+        ((equal (s/sort-strings (s/split-ws (at u 1))) (open-imports tgt)) (cons 0 0))
+        (t (print-err (cat "[FAIL] native open services " tgt " import " (at u 1))) (cons 1 0)))))
+
   ;; Audit every object on every target; returns (fails . skips).
   (def- audit-fs-loop ((objs (list (list str))) (vectors str) (tgts (list str)) (dir str) (lnm (? str)) (gnm (? str)) (lod (? str))
                        (acc (pair i64 i64))) -> (pair i64 i64) (!io !fs !fs-ro !exec)
     (if (null tgts) acc
       (let* ((res (audit-objs objs (car tgts) dir lnm gnm lod acc))
              (metal (audit-metal-tgt vectors (car tgts) dir lnm gnm lod))
-             (pool (audit-pool-obj (car tgts) dir lnm lod)))
+             (pool (audit-pool-obj (car tgts) dir lnm lod)) (open (audit-open-host (car tgts) dir lnm)))
         (audit-fs-loop objs vectors (cdr tgts) dir lnm gnm lod
-          (cons (fx+ (car res) (fx+ (car metal) (car pool)))
-                (fx+ (cdr res) (fx+ (cdr metal) (cdr pool))))))))
+          (cons (fx+ (fx+ (car res) (car open)) (fx+ (car metal) (car pool)))
+                (fx+ (fx+ (cdr res) (cdr open)) (fx+ (cdr metal) (cdr pool))))))))
 
   ;; Verify the freestanding Typed Alien-S native objects of audit-objects across tgts:
   ;; --strict-unpriv --verify-ir, 0 relocs, 0 UND, 0 OOB traps (ud2/brk rejected), 0 FP/SIMD/SVE

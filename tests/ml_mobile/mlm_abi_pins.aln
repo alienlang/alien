@@ -7,14 +7,16 @@
 (module mlm_abi_pins
   (import str :as s)
   (import ml_mobile.ampk_defs :as ad)
-  (export Probe make-probe probe-target probe-lang probe-order probe-jni probe-text row-count)
+  (export Probe make-probe probe-target probe-lang probe-order probe-jni probe-text row-count step-probe-text)
 
   ;; One compiled probe. target is "host", "a64" or "wasm32" and lang "c" or "c++". Two headers define the status codes
   ;; and the first one included wins, so order names it: "ampk.h" states every row, "ampk_numerics.h" the status rows.
+  ;; The order "os" states the values and functions of the operating system that target names, "Linux", "Darwin" or "iOS".
   ;; jni adds the rows that need jni.h.
   (struct Probe (target str) (lang str) (order str) (jni bool))
 
-  ;; A constant's value; a type's size; a field's offset and width; fields, and functions, that share an exact C type; upper bounds on a type's size and alignment; a
+  ;; A constant's value; a type's size; a field's offset and width; fields, and functions, that share an exact C type; the
+  ;; type of a call, for a function whose attributes GCC counts as part of its type; upper bounds on a type's size and alignment; a
   ;; nonzero constant; the byte order; the width of uintptr_t; and a section's largest size, its header plus
   ;; (entry bytes . entry count term) for each table.
   (data Row
@@ -23,6 +25,7 @@
     (Field (ty str) (path str) (off i64) (width i64))
     (FieldTypes (ty str) (fields (list str)) (field-ty str))
     (FnTypes (fns (list str)) (fn-ty str))
+    (CallType (call str) (ty str))
     (MaxSize (ty str) (bytes i64))
     (MaxAlign (ty str) (bytes i64))
     (Nonzero (name str))
@@ -158,7 +161,7 @@
           (cons "ampk_ten_ref" "32 dt 0 4 layout 4 4 d0 8 4 rows 12 4 q 16 8 s 24 8")
           (cons "ampk_model"
                 (cat "3792 state 0 4 committed_pos 4 4 eff_ctx 8 4 eff_threads 12 4 weights_mode 16 4 ledger_slot 20 4 "
-                     "has_tok 24 4 slab_base 32 8 slab_size 40 8 weights_base 48 8 weights_size 56 8 "
+                     "has_tok 24 4 max_stack_used 28 4 slab_base 32 8 slab_size 40 8 weights_base 48 8 weights_size 56 8 "
                      "weights_map_base 64 8 weights_map_size 72 8 owned_bytes 80 8 budget_b 88 8 budget_b_cg 96 8 "
                      "pi 104 576 pi.sec 120 512 "
                      "pi.sec[0].offset 128 8 pi.sec[0].size 136 8 pi.idx[2] 640 4 "
@@ -169,12 +172,13 @@
                      "tensors_sec 2120 8 plan_sec 2128 8 memplan_sec 2136 8 r2_static 2144 8 r3_kv 2152 8 "
                      "r4_scratch 2160 8 r0_bounce 2168 8 role_ptr 2176 112 role_ptr[0] 2176 8 role_ptr[2] 2192 8 "
                      "role_ptr[3] 2200 8 role_ptr[5] 2216 8 role_ptr[8] 2240 8 role_ptr[12] 2272 8 role_size 2288 112 "
-                     "role_size[0] 2288 8 role_size[12] 2384 8 tier 2400 8 pool 2408 8 par_run 2416 8 "
+                     "role_size[0] 2288 8 role_size[12] 2384 8 tier 2400 8 pool 2408 8 par_run 2416 8 par_run_dyn 2424 8 record_sp 2432 8 "
                      "step_first_op 2440 4 step_op_count 2444 4 audio_first_op 2448 4 "
                      "audio_op_count 2452 4 vad_first_op 2456 4 vad_op_count 2460 4 image_first_op 2464 4 "
                      "image_op_count 2468 4 enc_state 2472 4 wm 2476 1096 wpg.valid 3592 4 wpg_tent 3596 24 ffi_tok_count 3644 4 ffi_emb_dim 3648 4 "
                      "lay.r0_gpu_off 696 8 lay.r4_size 760 8 role_ptr[4] 2208 8 role_size[4] 2320 8 "
-                     "metal_ctx 3656 8 metal_active 3664 4 metal_obj_created 3668 4 metal_stats 3672 104 metal_stats.fallback_reason 3680 4"))))
+                     "metal_ctx 3656 8 metal_active 3664 4 metal_obj_created 3668 4 metal_stats 3672 104 metal_stats.fallback_reason 3680 4 "
+                     "metal_exec_step 3776 8 metal_sample_argmax 3784 8"))))
 
   ;; Pipelines, limits and rejection reasons that ampk_metal_meta_s.als and ampk_metal_helpers.als spell as numbers.
   (def- metal-consts () -> (list str)
@@ -320,6 +324,102 @@
           (FnTypes (list "ampk_metal_active_profile") "uint32_t (*)(const ampk_model *)")
           (FnTypes (list "ampk_close") "void (*)(ampk_model *)")))
 
+  ;; The four step functions of the native open, in ampk_open_{s,proc_s,layout_s}.als.
+  (def- step-rows () -> (list Row)
+    (list (FnTypes (list "ampk_open_next") "int64_t (*)(uint8_t *, int64_t, const uint8_t *, int64_t, uint8_t *, int64_t, int64_t)")
+          (FnTypes (list "ampk_open_probe") "int64_t (*)(uint8_t *, int64_t, uint8_t *, int64_t, uint8_t *, int64_t, int64_t)")
+          (FnTypes (list "ampk_open_admit")
+                   "int64_t (*)(uint8_t *, int64_t, const uint8_t *, int64_t, const uint8_t *, int64_t, int64_t, int64_t, int64_t)")
+          (FnTypes (list "ampk_open_ledger_set") "int64_t (*)(uint8_t *, int64_t, int64_t, int64_t, int64_t, int64_t)")))
+
+  ;; Exact types of the functions that ampk_open_host_s.als names for calls as plain words, and of those that
+  ;; ampk_open_api_s.als defines with plain words. Nothing else would notice a change. adapter-rows has the other two
+  ;; public ones.
+  (def- open-rows () -> (list Row)
+    (list (FnTypes (list "ampk_open_reader")
+                   "int (*)(const ampk_reader *, const ampk_open_opts *, ampk_model **, ampk_err *)")
+          (FnTypes (list "ampk_open_fd") "int (*)(int, const ampk_open_opts *, ampk_model **, ampk_err *)")
+          (FnTypes (list "ampk_open_path_raw") "int (*)(const char *, const ampk_open_opts *, ampk_model **, ampk_err *)")
+          (FnTypes (list "ampk_budget") "int (*)(const ampk_reader *, const ampk_open_opts *, ampk_budget_info *, ampk_err *)")
+          (FnTypes (list "ampk_test_set_avail_hook" "ampk_test_set_cgroup_hook")
+                   "void (*)(uint64_t (*)(void *, int *), void *)")
+          (FnTypes (list "ampk_test_ledger_totals") "void (*)(uint64_t *, uint64_t *)")
+          (FnTypes (list "ampk_test_model_stack_bytes") "uint32_t (*)(const ampk_model *)")
+          (FnTypes (list "ampk_apple_is_ios_on_mac") "int (*)(void)")
+          (FnTypes (list "ampk_validate_prefix") "int (*)(const uint8_t *, uint64_t, int, ampk_prefix_info *, ampk_diag *)")
+          (FnTypes (list "ampk_compute_layout")
+                   (cat "int (*)(const ampk_prefix_info *, const ampk_open_opts *, uint64_t, uint64_t, ampk_layout *, "
+                        "ampk_budget_info *, ampk_err *)"))
+          (FnTypes (list "ampk_view_tail") "int64_t (*)(const uint8_t *, int64_t, int64_t, int64_t)")
+          (FnTypes (list "ampk_validate_tensors") "int (*)(const uint8_t *, uint64_t, const ampk_prefix_info *, ampk_diag *)")
+          (FnTypes (list "ampk_validate_plan_full")
+                   (cat "int (*)(const uint8_t *, uint64_t, const uint8_t *, uint64_t, const uint8_t *, uint64_t, "
+                        "const ampk_prefix_info *, void *, size_t, ampk_diag *)"))
+          (FnTypes (list "ampk_validate_tokenizer")
+                   (cat "int (*)(const ampk_prefix_info *, const uint8_t *, uint64_t, uint8_t *, uint64_t, uint8_t *, uint64_t, "
+                        "ampk_tok_info *, ampk_err *)"))
+          (FnTypes (list "ampk_tok_build_vocab_idx") "void (*)(ampk_tok_info *, uint8_t *, uint64_t)")
+          (FnTypes (list "ampk_whisper_parse_meta") "int (*)(ampk_model *, const uint8_t *, uint64_t, ampk_err *)")
+          (FnTypes (list "ampk_init_roles") "int (*)(ampk_model *, ampk_err *)")
+          (FnTypes (list "ampk_find_tier") "const ampk_tier *(*)(const char *)")
+          (FnTypes (list "ampk_pool_struct_bytes") "size_t (*)(uint32_t)")
+          (FnTypes (list "ampk_pool_init") "int (*)(void *, uint32_t, size_t, int, uint32_t *)")
+          (FnTypes (list "ampk_pool_run" "ampk_pool_run_dyn") "int (*)(void *, uint32_t, ampk_par_task_fn, void *)")
+          (FnTypes (list "ampk_pool_record_sp") "void (*)(void *, uint32_t, uintptr_t)")
+          (FnTypes (list "ampk_pool_destroy") "void (*)(void *)")
+          (FnTypes (list "ampk_metal_prefix_eligible")
+                   (cat "int (*)(const ampk_prefix_info *, uint32_t, int, const ampk_budget_info *, const ampk_open_opts *, "
+                        "ampk_metal_qual_entry *, ampk_budget_info *, uint32_t *)"))
+          (FnTypes (list "ampk_metal_fill_stats")
+                   "void (*)(ampk_metal_open_stats *, uint32_t, uint32_t, uint32_t, uint64_t, const ampk_metal_qual_entry *)")
+          (FnTypes (list "ampk_metal_init") "int (*)(ampk_model *, const ampk_metal_qual_entry *, int *, ampk_err *)")
+          (FnTypes (list "ampk_metal_exec_step") "int (*)(ampk_model *, uint32_t, uint32_t, int)")
+          (FnTypes (list "ampk_metal_sample_argmax") "int (*)(ampk_model *, int32_t *)")
+          (FnTypes (list "ampk_metal_close") "void (*)(ampk_model *)")
+          (FieldTypes "ampk_reader" (list "read_at") "int (*)(void *, uint64_t, uint8_t *, size_t, size_t *)")
+          (FieldTypes "ampk_reader" (list "read_seq") "int (*)(void *, uint8_t *, size_t, size_t *)")
+          (FieldTypes "ampk_reader" (list "size") "int (*)(void *, uint64_t *)")))
+
+  ;; Exact types of the C library functions that the native open calls with ten words, in basic types: a typedef such as
+  ;; off_t could change under the call. off is off_t, and errno-fn the function behind errno.
+  (def- libc-rows ((off str) (errno-fn str)) -> (list Row)
+    (list (FnTypes (list "open") "int (*)(const char *, int, ...)") (FnTypes (list "fcntl") "int (*)(int, int, ...)")
+          (FnTypes (list "close") "int (*)(int)") (FnTypes (list "fstat") "int (*)(int, struct stat *)")
+          (FnTypes (list "read") "long (*)(int, void *, unsigned long)")
+          (FnTypes (list "pread") (cat "long (*)(int, void *, unsigned long, " off ")"))
+          (FnTypes (list "mmap") (cat "void *(*)(void *, unsigned long, int, int, int, " off ")"))
+          (FnTypes (list "munmap") "int (*)(void *, unsigned long)")
+          (FnTypes (list "memset") "void *(*)(void *, int, unsigned long)") (CallType (cat errno-fn "()") "int *")))
+
+  ;; The functions of ampk_open_linux_s.als, or of the two Apple siblings. Only iOS has the process allowance.
+  (def- service-rows ((os str)) -> (list Row)
+    (if (equal os "Linux")
+      (list (FnTypes (list "pthread_mutex_lock" "pthread_mutex_unlock") "int (*)(pthread_mutex_t *)")
+            (FnTypes (list "sysconf") "long (*)(int)"))
+      (append
+        (list (FnTypes (list "os_unfair_lock_lock" "os_unfair_lock_unlock") "void (*)(os_unfair_lock *)")
+              (FnTypes (list "mach_host_self") "unsigned int (*)(void)")
+              (FnTypes (list "host_page_size") "int (*)(unsigned int, unsigned long *)")
+              (FnTypes (list "host_statistics64") "int (*)(unsigned int, int, int *, unsigned int *)"))
+        (if (equal os "iOS") (list (FnTypes (list "os_proc_available_memory") "unsigned long (*)(void)")) nil))))
+
+  ;; The operating system values in ampk_open_linux_s.als, its Apple siblings and ampk_open_host_s.als. The two Linux
+  ;; layouts of struct stat differ in size, by which ampk_open_file_size tells them apart.
+  (def- os-rows ((os str)) -> (list Row)
+    (append
+      (const-rows (s/split-ws "EINTR 4 F_SETFL 4 PROT_READ 1 PROT_WRITE 2 MAP_PRIVATE 2") nil)
+      (if (equal os "Linux") (libc-rows "long" "__errno_location") (libc-rows "long long" "__error"))
+      (service-rows os)
+      (if (not (equal os "Linux"))
+        (list (Const "(O_RDONLY | O_CLOEXEC | O_NONBLOCK)" 16777220) (Const "F_DUPFD_CLOEXEC" 67) (Const "(MAP_PRIVATE | MAP_ANON)" 4098)
+              (Field "struct stat" "st_mode" 4 2) (Field "struct stat" "st_size" 96 8) (MaxSize "struct stat" 160)
+              (MaxSize "os_unfair_lock" 64) (Const "HOST_VM_INFO64" 4) (Const "(HOST_VM_INFO64_COUNT >= 38)" 1)
+              (Field "vm_statistics64_data_t" "free_count" 0 4) (Field "vm_statistics64_data_t" "inactive_count" 8 4))
+        (list (Const "(O_RDONLY | O_CLOEXEC | O_NONBLOCK)" 526336) (Const "F_DUPFD_CLOEXEC" 1030) (Const "(MAP_PRIVATE | MAP_ANONYMOUS)" 34)
+              (Const "_SC_THREAD_STACK_MIN" 75) (MaxSize "pthread_mutex_t" 64) (MaxAlign "pthread_mutex_t" 16)
+              (Field "struct stat" "st_size" 48 8) (Const "(sizeof(struct stat) == 144 || sizeof(struct stat) == 128)" 1)
+              (Const "(offsetof(struct stat, st_mode) - (sizeof(struct stat) == 144 ? 8 : 0))" 16)))))
+
   ;; Exact types of functions with a float, a size_t or a struct among their arguments and results that Alien imports,
   ;; spelling them by register class, or that a probe of mlm_c_probes.aln calls for it. The static META tail and section validators are C only.
   (def- fn-rows ((lang str)) -> (list Row)
@@ -382,15 +482,18 @@
   ;; Every row of a probe. "host" and "a64" are LP64 and "wasm32" is ILP32.
   (def- rows ((p Probe)) -> (list Row)
     (let ((wasm (equal (probe-target p) "wasm32")) (status (const-rows (s/split-ws (string-join (status-consts) " ")) nil)))
-      (if (equal (probe-order p) "ampk_numerics.h") status
+      (cond
+        ((equal (probe-order p) "ampk_numerics.h") status)
+        ((equal (probe-order p) "os") (os-rows (probe-target p)))
+        (t
         (let* ((consts (const-rows (s/split-ws (string-join (append (format-consts) (append (metal-consts) (runtime-consts))) " "))
-                                   (append (if (equal (probe-target p) "host") (posix-rows) nil) (append (wire-rows) (append (type-rows) (append (adapter-rows) (append (fn-rows (probe-lang p)) (append (bound-rows) status))))))))
+                                   (append (if (equal (probe-target p) "host") (posix-rows) nil) (append (wire-rows) (append (type-rows) (append (open-rows) (step-rows) (adapter-rows) (append (fn-rows (probe-lang p)) (append (bound-rows) status))))))))
                (common (struct-rows (append (if (equal (probe-lang p) "c") (attn-structs) nil) (fixed-structs))
                                     (tier-rows (s/split-ws (tier-slots)) 0 (if wasm 4 8)
                                                (cons (PointerBits (if wasm 32 64)) (cons (Size "uintptr_t" (if wasm 4 8)) consts)))))
                (wide (if wasm (struct-rows (ilp32-structs) common)
                        (struct-rows (lp64-structs) (struct-rows (metal-structs) common)))))
-          (if (probe-jni p) (struct-rows (jni-structs) (cons (Const "FE_INVALID" 1) wide)) wide)))))
+          (if (probe-jni p) (struct-rows (jni-structs) (cons (Const "FE_INVALID" 1) wide)) wide))))))
 
   ;; How many rows a probe states.
   (def row-count ((p Probe)) -> i64 (len (rows p)))
@@ -418,6 +521,7 @@
        (cat "offsetof(" ty ", " path ") == " (str off) " && sizeof(((" ty " *)0)->" path ") == " (str w)))
       ((FieldTypes ty fields field-ty) (type-terms (cat "((" ty " *)0)->") fields field-ty lang))
       ((FnTypes fns fn-ty) (type-terms "&" fns fn-ty lang))
+      ((CallType call ty) (type-terms "" (list call) ty lang))
       ((MaxSize ty n) (cat "sizeof(" ty ") <= " (str n)))
       ((MaxAlign ty n) (cat (if (equal lang "c++") "alignof(" "_Alignof(") ty ") <= " (str n)))
       ((Nonzero name) (cat name " != 0"))
@@ -438,10 +542,16 @@
     (if (null hs) nil (cons (cat "#include <" (car hs) ">\n") (includes (cdr hs)))))
 
   ;; Include the runtime header directly in C++ and verify the leaf declaration has C linkage. fa_geom is private to
-  ;; ampk_run.c, which is C only, so the C probes include that file as well.
+  ;; ampk_run.c, which is C only, so the C probes include that file as well. Without an Apple compiler target
+  ;; ampk_apple.m is C too, and the a64 probe compares its definitions with the header.
   (def- headers ((p Probe)) -> (list str)
-    (if (equal (probe-order p) "ampk_numerics.h")
-      (includes (list "ampk_numerics.h"))
+    (cond
+      ((equal (probe-order p) "ampk_numerics.h") (includes (list "ampk_numerics.h")))
+      ((equal (probe-order p) "os")
+       (includes (append (list "errno.h" "fcntl.h" "pthread.h" "string.h" "sys/mman.h" "sys/stat.h" "unistd.h")
+                         (if (equal (probe-target p) "Linux") nil (list "mach/mach.h" "os/lock.h"))
+                         (if (equal (probe-target p) "iOS") (list "os/proc.h") nil))))
+      (t
       (let ((hs (includes (list "ampk.h" "ampk_kernels.h" "ampk_numerics.h" "ampk_math.h" "ampk_fenv.h"
                                 "ampk_metal.h")))
             (rt (includes (list "ampk_rt_internal.h"))))
@@ -449,7 +559,13 @@
           (append (cons "extern \"C\" {\n" hs) (list "}\n") rt
                   (list "extern \"C\" int64_t ampk_full_attn_rows(AMPK_RO, AMPK_RO, AMPK_RO, AMPK_RW, AMPK_RO, AMPK_RW, AMPK_RW, int64_t, int64_t, float);\n"))
           (append hs rt
-                  (list "#define AMPK_SPEECH_STRONG 1\n#include \"ampk_run.c\"\n"))))))
+                  (list "#define AMPK_SPEECH_STRONG 1\n#include \"ampk_run.c\"\n")
+                  (if (equal (probe-target p) "a64") (list "#include \"ampk_apple.m\"\n") nil)))))))
+
+  ;; The step functions against the prototypes that the compiler wrote to these headers from their Alien-S definitions.
+  (def step-probe-text ((abis (list str))) -> str
+    (if (null abis) (bytes-concat (render (step-rows) "c" nil nil))
+      (cat "#include \"" (car abis) "\"\n" (step-probe-text (cdr abis)))))
 
   ;; The source text of a probe.
   (def probe-text ((p Probe) (negate bool)) -> str

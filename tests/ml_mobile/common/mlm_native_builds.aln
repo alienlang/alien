@@ -11,7 +11,7 @@
           audit-gap wasm-mem-objs wasm-fp-obj fenv-obj layout-obj archive-symbols-ok fs-member-names e10-member-names build-e10-leaves-pfx build-e10-leaves
           e10-shipping-objs e10-prof-objs fp-link-a64 fp-link-wasm wt-obj runtime-leaves fs-core-objs
           text-native-objs open-native-objs metal-objs build-metal-native-obj build-metal-e3-obj
-          build-metal-test-helpers build-fs-core-pair build-open-native-pair run-defs with-run-obj)
+          build-metal-test-helpers build-fs-core-pair build-open-host build-open-native-pair run-defs with-run-obj)
 
   ;; Map an Alien target triple to (fs-target fmt plat minos) for build_fs_leaf_obj.aln, or nil if unsupported.
   (def- open-leaf-spec ((tgt str)) -> (list str)
@@ -182,14 +182,27 @@
       ((or (equal tgt "wasm32") (equal tgt "wasm32-none")) "wasm32-none")
       (t "")))
 
-  ;; Only the native pool's two members carry cross-module Typed Alien-S signature companions.
+  ;; Only the members that call each other or ampk_pool.c carry cross-module Typed Alien-S signature companions.
   (def- pool-signature-p ((stem str) (member-path str)) -> bool
     (cond
-      ((equal stem "xa_leafsig_ampk_pool_host_975a923d94cd522e") (s/ends-with member-path ":ampk_pool.o"))
+      ((or (equal stem "xa_leafsig_ampk_pool_host_975a923d94cd522e") (equal stem "xa_leafsig_ampk_open_run_975a923d94cd522e"))
+       (s/ends-with member-path ":ampk_pool.o"))
       ((s/ends-with member-path ":pool.o")
        (member stem '("xa_leafsig_ampk_pool_destroy_s_9fd382f40bb27037" "xa_leafsig_ampk_pool_init_s_31b62097997658e1"
                       "xa_leafsig_ampk_pool_record_s_fe5485aedde84d87" "xa_leafsig_ampk_pool_run_s_19e4b272d77e949b"
                       "xa_leafsig_ampk_pool_stack_s_e6bef49e2f2440f8" "xa_leafsig_ampk_pool_worker_s_881c02e06d6976a2")))
+      ((s/ends-with member-path ":ampk_open_os_s.o")
+       (member stem '("xa_leafsig_ampk_open_os_4d2ec1294ab9e941" "xa_leafsig_ampk_open_file_size_e6bef49e2f2440f8")))
+      ((s/ends-with member-path ":ampk_open_host_s.o") (member stem '("xa_leafsig_ampk_open_step_fe5485aedde84d87" "xa_leafsig_ampk_open_path_raw_aeaab8f9a13e30e6")))
+      ((s/ends-with member-path ":ampk_open_api_s.o")
+       (member stem '("xa_dsig_ampk_open_ledger_7a291a68ef147241" "xa_dsig_ampk_open_hooks_54732a411052e29b"
+                      "xa_dsig_ampk_open_mutex_1eb705f43a2a5d25" "xa_dsig_ampk_open_defaults_1eb705f43a2a5d25"
+                      "xa_leafsig_ampk_budget_aeaab8f9a13e30e6" "xa_leafsig_ampk_open_reader_aeaab8f9a13e30e6"
+                      "xa_leafsig_ampk_open_fd_aeaab8f9a13e30e6" "xa_leafsig_ampk_open_path_aeaab8f9a13e30e6"
+                      "xa_leafsig_ampk_close_4d2ec1294ab9e941"
+                      "xa_leafsig_ampk_test_set_avail_hook_718953e6255f8ae1" "xa_leafsig_ampk_test_set_cgroup_hook_718953e6255f8ae1"
+                      "xa_leafsig_ampk_test_ledger_totals_718953e6255f8ae1"
+                      "xa_leafsig_ampk_test_model_stack_bytes_4d2ec1294ab9e941")))
       (t nil)))
 
   ;; llvm-nm -Agj prefixes each definition with the archive and member path.
@@ -208,6 +221,7 @@
   (def fs-member-names () -> (list str)
     (append (list "open_native_fits.o" "open_native_proc.o" "metal_meta_native.o"
                   "metal_e3_native.o" "host_e3_native.o" "ampk_validate_plan_s.o" "ampk_run_s.o" "ampk_open_s.o"
+                  "ampk_open_api_s.o" "ampk_open_host_s.o" "ampk_open_os_s.o"
                   "tok_native.o" "ampk_whisper_s.o" "xxh64_native.o" "pool.o")
             (e10-member-names)))
 
@@ -370,6 +384,7 @@
   ;; Hosted integration tests link all the same native objects as the archive.
   (def open-native-objs ((dir str)) -> (list str)
     (append (fs-core-objs dir) (list (cat dir "/ampk_ffi_state_s.o") (cat dir "/pool.o"))
+      (open-host-objs dir)
       (e10-paths dir (append (e10-specs-for "all") (fenv-specs "x86-64-none")))))
 
   ;; Compile freestanding Typed Alien-S metal_meta_native.o from src for target tgt into out.
@@ -411,6 +426,16 @@
            (r9 (if (fx= (at r8 0) 0) (build-wt "run" tgt (cat dir "/ampk_run_s.o")) r8)))
       (if (fx= (at r9 0) 0) (build-wt "whisper" tgt (cat dir "/ampk_whisper_s.o")) r9)))
 
+  ;; The native open API, its calls and the operating system services, which only hosted links need.
+  (def- open-host-objs ((dir str)) -> (list str)
+    (list (cat dir "/ampk_open_api_s.o") (cat dir "/ampk_open_host_s.o") (cat dir "/ampk_open_os_s.o")))
+
+  ;; Compile those three objects for tgt into objs.
+  (def build-open-host ((tgt str) (objs (list str))) -> (vec any) !exec
+    (let ((sp (open-leaf-spec tgt)))
+      (sh/exec-cmd (append (list "build/alien-run" "--lib-dir" "lib" "ext/ml_mobile/open/build_open_host.aln" tgt)
+                           (append objs (if (equal (nth 1 sp) "macho64") (list "--minos" (nth 3 sp)) nil))) "")))
+
   ;; Compile the freestanding runtime, dispatch and FP/SIMD objects into dir for target tgt.
   (def build-open-native-pair ((src str) (msrc str) (tgt str) (dir str)) -> (vec any) (!io !fs-ro !exec)
     (let* ((r (build-fs-core-pair src msrc tgt dir))
@@ -418,10 +443,11 @@
                     (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" "ext/ml_mobile/build_ffi_state.aln"
                                       tgt (cat dir "/ampk_ffi_state_s.o")) "")
                     r))
-           (pool (if (fx= (at ffi 0) 0)
+           (host (if (fx= (at ffi 0) 0) (build-open-host tgt (open-host-objs dir)) ffi))
+           (pool (if (fx= (at host 0) 0)
                    (let ((sp (open-leaf-spec tgt)))
                      (sh/exec-cmd (append (list "build/alien-run" "--lib-dir" "lib" "ext/ml_mobile/runtime/build_pool.aln"
                                                 (if (equal (nth 1 sp) "elf64") (car sp) tgt) (cat dir "/pool.o"))
                                           (if (equal (nth 1 sp) "macho64") (list "--minos" (nth 3 sp)) nil)) ""))
-                   ffi)))
+                   host)))
       (if (fx= (at pool 0) 0) (car (build-e10-leaves tgt "all" dir)) pool))))

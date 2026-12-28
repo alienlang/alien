@@ -184,6 +184,8 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
   with `-DAMPK_SPEECH_STRONG=1 -DAMPK_VISION_STRONG=1` on the cold units, plus freestanding Typed Alien-S
   `open_native_fits.o` and `open_native_proc.o` ([`ext/ml_mobile/open/ampk_open_layout_s.als`](../ext/ml_mobile/open/ampk_open_layout_s.als)),
   `ampk_open_s.o` ([`ext/ml_mobile/open/ampk_open_s.als`](../ext/ml_mobile/open/ampk_open_s.als), the native open sequence),
+  `ampk_open_{api,host,os}_s.o` ([`build_open_host.aln`](../ext/ml_mobile/open/build_open_host.aln), the native open API, its calls
+  and operating system services),
   `metal_meta_native.o` ([`ext/ml_mobile/ampk_metal_meta_s.als`](../ext/ml_mobile/ampk_metal_meta_s.als)), `metal_e3_native.o`
   ([`ext/ml_mobile/ampk_metal_e3_s.als`](../ext/ml_mobile/ampk_metal_e3_s.als)), `host_e3_native.o`
   ([`ext/ml_mobile/open/ampk_host_s.als`](../ext/ml_mobile/open/ampk_host_s.als)), `ampk_validate_plan_s.o`

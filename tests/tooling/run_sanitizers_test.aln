@@ -141,7 +141,7 @@
     (list "ext/ml_mobile/ampk_tier_neon.c"
           "ext/ml_mobile/ampk_cpu.c"
           "ext/ml_mobile/ampk_ops_text.c"
-          "ext/ml_mobile/ampk_run.c" "ext/ml_mobile/ampk_tok.c" "ext/ml_mobile/ampk_pool.c" "ext/ml_mobile/ampk_open.c")))
+          "ext/ml_mobile/ampk_run.c" "ext/ml_mobile/ampk_tok.c" "ext/ml_mobile/ampk_pool.c")))
 
 ;; The ml_mobile rt_runtime_state inputs, with the pool-audit callbacks and the C entries that give them a checked type.
 (def- mlm-rt-state-srcs ((wd str)) -> (list str)
@@ -888,6 +888,9 @@
                                                (list (sh/path-join wd "mlm_open_native_fits.o")
                                                      (sh/path-join wd "mlm_open_native_proc.o")
                                                      (sh/path-join wd "mlm_ampk_open_s.o")
+                                                     (sh/path-join wd "mlm_ampk_open_api_s.o")
+                                                     (sh/path-join wd "mlm_ampk_open_host_s.o")
+                                                     (sh/path-join wd "mlm_ampk_open_os_s.o")
                                                      (sh/path-join wd "mlm_metal_meta_native.o")
                                                      (sh/path-join wd "mlm_metal_e3_native.o")
                                                      (sh/path-join wd "mlm_host_e3_native.o")
@@ -1019,6 +1022,12 @@
                                              (mlm-pool-probe-job wd)
                                              (mlm-fs-leaf-spec wd "ml_mobile CPU tiers build"
                                                "ext/ml_mobile/runtime/ampk_cpu_tiers_s.als" "xa-mlm-cpu-tiers-src" "mlm_cpu_tiers.o")
+                                             (vec "ml_mobile native open API build"
+                                                  (list "build/alien-run" "--lib-dir" "lib" "ext/ml_mobile/open/build_open_host.aln"
+                                                        (dbm-host-target) (sh/path-join wd "mlm_ampk_open_api_s.o")
+                                                        (sh/path-join wd "mlm_ampk_open_host_s.o")
+                                                        (sh/path-join wd "mlm_ampk_open_os_s.o"))
+                                                  nil nil 300)
                                              (vec "ml_mobile pool build"
                                                   (list "build/alien-run" "--lib-dir" "lib" "ext/ml_mobile/runtime/build_pool.aln"
                                                         (dbm-host-target) (sh/path-join wd "mlm_pool.o"))

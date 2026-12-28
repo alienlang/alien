@@ -1,0 +1,29 @@
+#!/usr/bin/env alien-run
+;;; Build the native open API, its calls and the operating system services they use:
+;;; TARGET API.o HOST.o OS.o [compiler flags]
+
+(import sh :as sh)
+(import str :as s)
+
+;; The services of a target. Bare targets share the ELF ABI of Linux.
+(def- os-source ((target str)) -> str
+  (cond ((equal target "aarch64-apple-ios") "ampk_open_ios_s.als")
+        ((s/contains target "-apple-") "ampk_open_macos_s.als")
+        ((or (s/contains target "-linux") (s/ends-with target "-none")) "ampk_open_linux_s.als")
+        (t (error (cat "build_open_host: unsupported target " target)))))
+
+;; Compile one source. The compiler cannot verify the IR of a module that takes C addresses, so the decisions stay in
+;; the verified ampk_open_s.als and ampk_open_proc_s.als.
+(def- build ((name str) (target str) (out str) (flags (list str))) -> i64 (!io !exec)
+  (let ((r (sh/exec-cmd (append (list "build/alien" "--alien-s" "-Os" "--allow-extern-c" "--target" target
+                                      "--file" (cat "ext/ml_mobile/open/" name) "--out-obj" out) flags) "")))
+    (if (not (fx= (at r 0) 0)) (print-err (cat (at r 1) (at r 2))))
+    (at r 0)))
+
+;; Only the API keeps its default visibility. The objects carry the signatures that the others import.
+(def xa-cli-main () -> i64 (!io !exec)
+  (let* ((args (cdr (sys-argv))) (target (car args)) (outs (cdr args)) (flags (cdr (cddr outs)))
+         (api (append (list "--allow-static-mut" "--emit-leaf-sigs") flags)) (hidden (cons "--hidden" api))
+         (rc (build "ampk_open_api_s.als" target (car outs) api))
+         (rc2 (if (fx= rc 0) (build "ampk_open_host_s.als" target (cadr outs) hidden) rc)))
+    (if (fx= rc2 0) (build (os-source target) target (nth 2 outs) hidden) rc2)))

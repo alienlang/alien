@@ -1,15 +1,15 @@
-;;; Sequence hosted AMPK budgets, opens and closes. ampk_open.c makes the OS calls and C callbacks that the steps ask for.
+;;; Sequence hosted AMPK budgets, opens and closes. ampk_open_host_s.als makes the calls that the steps ask for.
 
 ;; Validate ampk_open_opts (LP64 64 B: backend@12, memory_ceiling@16, disable_avail@32, policy@56).
 ;; flags: bit0=policy, bit1=backend, bit2=disable_avail_check.
 ;; Fails closed (-1) on short slice; otherwise 0=OK, 1=backend, 2=policy, 3=ios, 4=ceil.
-(def ampk_open_e4_validate_opts ((opts (slice u8)) (flags i64) (is-phys-ios i64)) -> i64
+(def ampk_open_e4_validate_opts ((opts (slice u8)) (flags i64) (is_phys_ios i64)) -> i64
   (if (< (len opts) 64) (return -1))
   (if (and (!= (bit-and flags 2) 0) (> (load-u32 opts 12) 3)) (return 1))
   (if (and (!= (bit-and flags 1) 0) (> (load-u32 opts 56) 1)) (return 2))
   (if (and (!= (bit-and flags 4) 0) (!= (load-u32 opts 32) 0))
     (progn
-      (if (!= is-phys-ios 0) (return 3))
+      (if (!= is_phys_ios 0) (return 3))
       (if (= (load-u64 opts 16) 0) (return 4))))
   (return 0))
 
@@ -25,40 +25,40 @@
     (return 1)))
 
 ;; Compute 64 KiB aligned static slab bounds: out24 = { aligned@0, lead@8, trail@16 }.
-(def ampk_open_e4_slab_align ((raw-p i64) (slab-sz i64) (out24 (slice u8 mut))) -> i64
+(def ampk_open_e4_slab_align ((raw_p i64) (slab_sz i64) (out24 (slice u8 mut))) -> i64
   (if (< (len out24) 24) (return 0))
-  (let ((al i64 (bit-and (+ raw-p 65535) -65536)))
-    (let ((lead i64 (- al raw-p)) (trail i64 (- (+ raw-p (+ slab-sz 65536)) (+ al slab-sz))))
+  (let ((al i64 (bit-and (+ raw_p 65535) -65536)))
+    (let ((lead i64 (- al raw_p)) (trail i64 (- (+ raw_p (+ slab_sz 65536)) (+ al slab_sz))))
       (put-u64! out24 0 al) (put-u64! out24 8 lead) (put-u64! out24 16 trail)
       (return 1))))
 
 ;; Compute 64 KiB-aligned stack_b (io16@0) and 64 B-aligned r0_struct (io16@8) with 0 divisions.
 ;; Reads mt=io16@0, rt=io16@8; clamps eff=(rt==0||rt>mt)?mt:rt; fails closed (0) on short io16 or u64 wrap.
-(def ampk_open_e8_prep_sizing ((pmin i64) (base-stack i64) (m-sz i64) (pool-sz i64)
+(def ampk_open_e8_prep_sizing ((pmin i64) (base_stack i64) (m_sz i64) (pool_sz i64)
                                (io16 (slice u8 mut))) -> i64
   (if (< (len io16) 16) (return 0))
-  (let ((smin i64 (if (u< base-stack pmin) pmin base-stack))
+  (let ((smin i64 (if (u< base_stack pmin) pmin base_stack))
         (mt i64 (load-u64 io16 0))
         (rt i64 (load-u64 io16 8)))
-    (if (or (u< -65536 smin) (u< -64 m-sz) (u< -64 pool-sz)) (return 0))
+    (if (or (u< -65536 smin) (u< -64 m_sz) (u< -64 pool_sz)) (return 0))
     (let ((stack-b i64 (bit-and (+ smin 65535) -65536))
           (eff i64 (if (or (= rt 0) (u< mt rt)) mt rt))
-          (m-al i64 (bit-and (+ m-sz 63) -64))
-          (p-al i64 (bit-and (+ pool-sz 63) -64)))
+          (m-al i64 (bit-and (+ m_sz 63) -64))
+          (p-al i64 (bit-and (+ pool_sz 63) -64)))
       (let ((r0 i64 (+ m-al (if (u< 1 eff) p-al 0))))
         (if (u< r0 m-al) (return 0))
         (put-u64! io16 0 stack-b)
         (put-u64! io16 8 r0)
         (return 1)))))
 
-;; The record of one budget, open or close in ampk_open.c. It starts with a request: the operation words a to d, then
-;; got, a second result. Then come the mapped slab, which C passes back as m, the inputs from C and private state.
+;; The record of one budget, open or close. It starts with a request: the operation words a to d, then
+;; got, a second result. Then come the mapped slab, which the caller passes back as m, its inputs and private state.
 ;; ampk_prefix is at 256, ampk_prefix_info at 1408 with sections at 1424, ampk_layout at 1984, the CPU and Metal
 ;; ampk_budget_info at 2280 and 2368 and the Metal qualification entry at 2456.
 ;; kind: 0=budget, 1=reader, 2=fd, 3=path. src is the reader, the descriptor or the path.
 (struct-layout Run
   (pc u64) (a u64) (b u64) (c u64) (d u64) (got u64) (slab u64) (slab_len u64)
-  (kind u64) (src i64) (out u64) (ios u64) (stack_min i64) (model_size u64) (pool_size u64)
+  (kind u64) (src i64) (out u64) (ios u64) (stack_min i64) (pool_size u64)
   (fd i64) (fsize u64) (stack u64) (r0 u64) (slot u64) (tier u64) (backend u64) (weights u64) (metal u64) (tried u64)
   (reason u64) (pos u64) (end u64) (plan u64) (dst u64) (sec u64) (err u64))
 (struct-layout Section (kind u32) (flags u32) (offset u64) (size u64) (align u32))
@@ -79,7 +79,7 @@
 (struct-layout Views
   (meta u64) (tensors u64) (plan u64) (memplan u64) (r2 u64) (r3 u64) (r4 u64) (bounce u64))
 
-;; Operations of ampk_open.c, with their words and their result rc:
+;; Operations of ampk_open_host_s.als, with their words and their result rc:
 ;;   0 finish with error a            1 open path a, or duplicate b    2 close a
 ;;   3 size of regular file a, or -1  4 read b bytes of c at d to a    5 the same from reader c, leaving got
 ;;   6 size of reader a, to b         7 map a bytes of b at c, or 0    8 unmap b bytes at a
@@ -177,17 +177,17 @@
     (return (+ meta 512))))
 
 ;; The steps below take the run record s and the result rc of the last operation, and return
-;;   an operation of ampk_open.c, which runs it and resumes at the next pc,
+;;   an operation of ampk_open_host_s.als, which runs it and resumes at the next pc,
 ;;   32 + code + 256 * message to stop with an error (message 0 keeps the callee's),
 ;;   -1 to continue at pc with rc 0, or
 ;;   minus a read plan: next pc + 64 * mode + 256 * message. The cursor moves to end, mode 0 storing at dst,
 ;;   mode 1 requiring zero bytes and mode 2 discarding them, and then continues at the next pc.
 
-;; Steps 0 to 8: arguments, sizes, layout and Metal eligibility. o holds the live options and at is the address of s.
-(def- open_prepare ((s (slice u8 mut)) (o (slice u8)) (at i64) (pc i64) (rc i64)) -> i64
+;; Steps 0 to 8: arguments, sizes, layout and Metal eligibility. o holds the live options.
+(def- open_prepare ((s (slice u8 mut)) (o (slice u8)) (pc i64) (rc i64)) -> i64
   (if (or (< (len s) 2456) (< (len o) 64)) (return 0))
   (let ((kind i64 (field-get Run kind s 0)) (ios i64 (field-get Run ios s 0)) (src i64 (field-get Run src s 0))
-        (backend i64 (field-get Run backend s 0)))
+        (backend i64 (field-get Run backend s 0)) (at i64 (slice-addr s)))
     (cond
       ;; Paths and descriptors check the Metal policy first and the other options once open.
       ((= pc 0)
@@ -243,9 +243,8 @@
        (field-put! Run stack s 0 (load-u32 s 1068))
        (field-put! Run r0 s 0 (load-u32 o 8))
        (slice-sub io s (offsetof Run stack) 16)
-       (let* ((min i64 (field-get Run stack_min s 0)) (msz i64 (field-get Run model_size s 0))
-              (psz i64 (field-get Run pool_size s 0)))
-         (if (= (call-leaf ampk_open_e8_prep_sizing (if (> min 0) min 0) 65536 msz psz io) 0) (return (+ 35 (shl 19 8)))))
+       (let* ((min i64 (field-get Run stack_min s 0)) (psz i64 (field-get Run pool_size s 0)))
+         (if (= (call-leaf ampk_open_e8_prep_sizing (if (> min 0) min 0) 65536 3792 psz io) 0) (return (+ 35 (shl 19 8)))))
        (field-put! Run a s 0 (+ at 1408))
        (field-put! Run b s 0 (field-get Run r0 s 0))
        (field-put! Run c s 0 (field-get Run stack s 0))
@@ -258,11 +257,12 @@
          (while (and (>= i 2280) (<= i 2360))
            (put-u64! s (+ i 88) (load-u64 s i))
            (set! i (+ i 8))))
-       ;; A budget honors options changed by the reader's callbacks.
+       ;; A budget honors options changed by the reader's callbacks, so check the backend again.
        (if (= kind 0)
          (progn
            (field-put! Run weights s 0 (load-u32 o 0))
            (set! backend (load-u32 o 12))
+           (if (> backend 3) (return (+ 33 (shl 5 8))))
            (field-put! Run backend s 0 backend)))
        (field-put! Run got s 0 0)
        (if (= backend 1) (return -1))
@@ -282,9 +282,9 @@
        (return 16)))))
 
 ;; Steps 9 to 16: admission under the ledger lock, then the slab.
-(def- open_admit ((s (slice u8 mut)) (o (slice u8)) (at i64) (pc i64) (rc i64)) -> i64
+(def- open_admit ((s (slice u8 mut)) (o (slice u8)) (pc i64) (rc i64)) -> i64
   (if (or (< (len s) 2456) (< (len o) 64)) (return 0))
-  (let ((metal i64 (field-get Run metal s 0)) (total i64 (field-get Layout slab_size s 1984)))
+  (let ((metal i64 (field-get Run metal s 0)) (total i64 (field-get Layout slab_size s 1984)) (at i64 (slice-addr s)))
     (cond
       ;; Unless disabled, check host available memory and then, where it exists, cgroup headroom. pos and end take both,
       ;; and sec the checks for ampk_open_admit: -1 when the host query failed.
@@ -354,12 +354,12 @@
 
 ;; Steps 20 to 32: fill the model m, read the sections in file order, and start the pool and Metal.
 ;; WEIGHTS follow validation of all structure. Their section index@1948 is negative when absent.
-(def- open_load ((s (slice u8 mut)) (m (slice u8 mut)) (at i64) (pc i64) (rc i64)) -> i64
+(def- open_load ((s (slice u8 mut)) (m (slice u8 mut)) (pc i64) (rc i64)) -> i64
   (if (or (< (len s) 2456) (< (len m) 3792)) (return 0))
   (let* ((slab i64 (field-get Run slab s 0)) (pos i64 (field-get Run pos s 0)) (sec i64 (field-get Run sec s 0))
          (weights i64 (load-u32 s 1948)) (e i64 (+ 1424 (shl (bit-and sec 15) 5))) (fd i64 (field-get Run fd s 0))
          (start i64 (field-get Section offset s e)) (size i64 (field-get Section size s e))
-         (fsize i64 (field-get Run fsize s 0)) (r1 i64 (+ slab (field-get Layout r1 s 1984))))
+         (fsize i64 (field-get Run fsize s 0)) (r1 i64 (+ slab (field-get Layout r1 s 1984))) (at i64 (slice-addr s)))
     (cond
       ((= pc 20)
        (let ((tail i64 (call-leaf init_model s m)))
@@ -435,7 +435,8 @@
       ((= pc 30)
        (if (and (>= fd 0) (!= rc fsize)) (return (+ 34 (shl 44 8))))
        (if (<= (field-get Layout eff_threads s 1984) 1) (return -1))
-       (let ((pool i64 (+ slab (bit-and (+ (field-get Run model_size s 0) 63) -64))))
+       ;; The pool follows the 3792-byte model on the next cache line.
+       (let ((pool i64 (+ slab 3840)))
          (put-u64! m 2408 pool)
          (field-put! Run a s 0 pool))
        (field-put! Run b s 0 (field-get Run stack s 0))
@@ -555,12 +556,12 @@
 (def ampk_open_next ((s (slice u8 mut)) (o (slice u8)) (m (slice u8 mut)) (rc i64)) -> i64
   (if (< (len s) 256) (return 0))
   (while (= 1 1)
-    (let ((pc i64 (field-get Run pc s 0)) (r i64 0) (at i64 (slice-addr s)))
+    (let ((pc i64 (field-get Run pc s 0)) (r i64 0))
       (field-put! Run pc s 0 (+ pc 1))
       (cond
-        ((< pc 9) (set! r (call-leaf open_prepare s o at pc rc)))
-        ((< pc 20) (set! r (call-leaf open_admit s o at pc rc)))
-        ((< pc 40) (set! r (call-leaf open_load s m at pc rc)))
+        ((< pc 9) (set! r (call-leaf open_prepare s o pc rc)))
+        ((< pc 20) (set! r (call-leaf open_admit s o pc rc)))
+        ((< pc 40) (set! r (call-leaf open_load s m pc rc)))
         ((< pc 50) (set! r (call-leaf open_finish s m pc)))
         (else (set! r (call-leaf open_read s m pc rc))))
       (if (>= r 32)
