@@ -1,0 +1,22 @@
+;;; Write the shader bytes exported by the generated production storage header.
+
+(extern-c x-source "ampk_metal_msl_source" () -> c-ptr)
+(extern-c x-length "ampk_metal_msl_len" () -> u64)
+(extern-c x-open "fopen" ((path c-str) (mode c-str)) -> c-ptr)
+(extern-c x-write "fwrite" ((src c-ptr) (sz u64) (n u64) (file c-ptr)) -> u64)
+(extern-c x-close "fclose" ((file c-ptr)) -> i32)
+
+;; Bound the native read before writing the verbatim shader to the scratch file.
+(def xa-cli-main () -> i64 (!io !ffi)
+  (let ((args (cdr (sys-argv)))
+        (n (x-length)))
+    (if (or (null args) (<= n 0) (> n 20000))
+      1
+      (let ((file (x-open (car args) "wb")))
+        (if (= file 0)
+          1
+          (let ((written (x-write (x-source) 1 n file))
+                (closed (x-close file)))
+            (if (and (= written n) (fx= closed 0))
+              (progn (print (str n)) 0)
+              1)))))))

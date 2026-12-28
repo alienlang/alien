@@ -1,18 +1,65 @@
 ;;; tests/ml_mobile/msl/rt_msl_mxcsr_smoke.aln -- Pure-Alien hardware-MXCSR MSL smoke test
 ;;; (docs/ALIEN-ML-MOBILE-METAL-FTZ-ADDENDUM.md, Section 6.3).
-;;; Drives the minimal -frounding-math -fno-lto (+ -mfma) C++17 bridge in msl_mxcsr_bridge.cpp,
-;;; running verbatim MSL kernels on worker threads pinned to MXCSR = 0x9FC0 (FTZ+DAZ) and
-;;; 0x9F80 (FTZ only) and verifying raw uint32_t bit outputs under strict host MXCSR (0x1F80).
+;;; Runs verbatim MSL compiled with -frounding-math -fno-lto (+ -mfma when available).
+;;; The mode runs on an isolated native actor thread. Shader lanes inherit its MXCSR.
 
 (import rt_msl_common :as mc)
 
-(extern-c x-mx-set "mx_set_csr" ((v u32)) -> void)
-(extern-c x-mx-get "mx_get_csr" () -> u32)
-(extern-c x-mx-probe "mx_probe_math" ((mxcsr u32) (ctrl c-ptr) (in-u c-ptr) (out-u c-ptr) (pa c-ptr) (gx u32) (tx u32)) -> void)
-(extern-c x-mx-op "mx_dispatch_op" ((mxcsr u32) (kind u32) (slab c-ptr) (wb c-ptr) (aux c-ptr) (a c-ptr)
+(extern-c x-fenv-enter "ampk_fenv_enter" ((saved c-ptr)) -> void)
+(extern-c x-fenv-leave "ampk_fenv_leave" ((saved c-ptr)) -> void)
+(extern-c x-fenv-read "ampk_fenv_read" ((ctrl c-ptr) (status c-ptr)) -> void)
+(extern-c x-emu-probe "emu_probe_math" ((ctrl c-ptr) (in-u c-ptr) (out-u c-ptr) (pa c-ptr) (gx u32) (tx u32)) -> void)
+(extern-c x-emu-op "emu_dispatch_op" ((kind u32) (slab c-ptr) (wb c-ptr) (aux c-ptr) (a c-ptr)
                                      (gx u32) (gy u32) (tx u32)) -> void)
-(extern-c x-mx-sweep "mx_div_sqrt_worker" ((mxcsr u32) (di c-ptr) (do c-ptr) (nd u32) (si c-ptr) (so c-ptr) (ns u32)) -> void)
-(extern-c x-mx-div "mx_divergences" () -> u32)
+(extern-c x-emu-div "emu_f32_div" ((a u32) (b u32)) -> u32)
+(extern-c x-emu-sqrt "emu_f32_sqrt" ((a u32)) -> u32)
+(extern-c x-divergences "emu_divergences" () -> u32)
+
+;; Change only this worker thread's MXCSR during a shader call and restore the saved environment.
+(def- with-mxcsr ((mxcsr i64) (work (fn () i64 !ffi))) -> i64 !ffi
+  (let ((saved (mc/c-calloc 16))
+        (mode (mc/c-calloc 16)))
+    (x-fenv-enter saved)
+    (ffi-write-u64 mode 0 mxcsr)
+    (x-fenv-leave mode)
+    (let ((rc (work)))
+      (x-fenv-leave saved)
+      (mc/c-free mode)
+      (mc/c-free saved)
+      rc)))
+
+;; Shader lanes start with the pthread creator's MXCSR.
+(def- x-mx-probe ((mxcsr i64) (ctrl int) (in-u int) (out-u int) (pa int) (gx i64) (tx i64)) -> i64 !ffi
+  (with-mxcsr mxcsr (lambda () (x-emu-probe ctrl in-u out-u pa gx tx) 0)))
+
+;; Keep the mode installed until the dispatch has joined all its shader lanes.
+(def- x-mx-op ((mxcsr i64) (kind i64) (slab int) (wb int) (aux int) (a int) (gx i64) (gy i64) (tx i64))
+  -> i64 !ffi
+  (with-mxcsr mxcsr (lambda () (x-emu-op kind slab wb aux a gx gy tx) 0)))
+
+;; Sweep the same scalar shader entry points as strict emulation under the worker's active MXCSR.
+(def- sweep-div ((di int) (out int) (i i64) (n i64)) -> i64 !ffi
+  (if (fx>= i n)
+    0
+    (let ((offset (fx* i 8)))
+      (ffi-write-i32 out (fx* i 4) (x-emu-div (ffi-read-u32 di offset) (ffi-read-u32 di (fx+ offset 4))))
+      (sweep-div di out (fx+ i 1) n))))
+
+;; Evaluate every square-root operand on the same mode-pinned worker.
+(def- sweep-sqrt ((si int) (out int) (i i64) (n i64)) -> i64 !ffi
+  (if (fx>= i n)
+    0
+    (let ((offset (fx* i 4)))
+      (ffi-write-i32 out offset (x-emu-sqrt (ffi-read-u32 si offset)))
+      (sweep-sqrt si out (fx+ i 1) n))))
+
+;; Verify the non-status part of MXCSR before using the strict binary32 reference.
+(def- strict-mxcsr-p () -> bool !ffi
+  (let ((env (mc/c-calloc 16)))
+    (x-fenv-read env (ffi-ptr-add env 8))
+    (let ((ok (fx= (fxand (ffi-read-u32 env 0) 65472) 8064)))
+      (mc/c-free env)
+      ok)))
 
 ;; Populate 50,000 div operand pairs (indices 2..ndiv-1) using deterministic xorshift32.
 (def- fill-div-in ((di int) (i i64) (ndiv i64) (rng i64)) -> i64 !ffi
@@ -83,8 +130,8 @@
     (ffi-write-i32 di 12 1065353217)
     (let* ((r1 (fill-div-in di 2 ndiv rng0))
            (_ (fill-sq-in si 0 nsqrt r1))
-           (_ (x-mx-sweep mxcsr di do ndiv si so nsqrt))
-           (rc (if (not (fx= (fxand (x-mx-get) 65472) 8064))
+           (_ (with-mxcsr mxcsr (lambda () (sweep-div di do 0 ndiv) (sweep-sqrt si so 0 nsqrt))))
+           (rc (if (not (strict-mxcsr-p))
                  (progn (print-err "[FAIL] host MXCSR mutated") 1)
                  (let ((fd (chk-div-out mxcsr di do 0 ndiv)))
                    (if (fx= fd 0) (chk-sq-out mxcsr si so 0 nsqrt) fd)))))
@@ -230,13 +277,38 @@
       (let ((f1 (check-hw-kernels mxcsr expect-daz)))
         (if (not (fx= f1 0)) f1 (run-hw-div-sqrt-sweep mxcsr))))))
 
+;; Run all mode checks off the host test thread and report their result.
+(def- mode-worker ((host (pid i64)) (mxcsr i64) (expect-daz bool)) -> i64 (!io !ffi !actors)
+  (let ((saved (mc/c-calloc 16)))
+    (x-fenv-enter saved)
+    (let ((rc (run-hw-mode mxcsr expect-daz)))
+      (x-fenv-leave saved)
+      (mc/c-free saved)
+      (send host rc)
+      rc)))
+
+;; Fail closed if the worker exits without reporting or if the host mode changed.
+(def- check-mode ((host (pid i64)) (mxcsr i64) (expect-daz bool)) -> i64 (!io !ffi !actors)
+  (let* ((_worker (spawn mode-worker (list host mxcsr expect-daz)))
+         (result (recv-timeout 60000)))
+    (cond
+      ((null result) (print-err "[FAIL] hw mxcsr worker did not report") 1)
+      ((not (strict-mxcsr-p)) (print-err "[FAIL] host MXCSR mutated") 1)
+      (t (cdr result)))))
+
 ;; Entrypoint: verify hardware MXCSR 0x9FC0 (FTZ+DAZ) and 0x9F80 (FTZ-only) modes on x86-64.
-(def xa-cli-main () -> i64 (!io !ffi)
-  (x-mx-set 8064)
-  (cond
-    ((not (fx= (run-hw-mode 40896 t) 0)) 1)
-    ((not (fx= (run-hw-mode 40832 nil) 0)) 1)
-    ((not (fx= (x-mx-div) 0)) (print-err "[FAIL] hw mxcsr barrier divergence") 1)
-    (t
-     (print "AMPK_MSL_MXCSR_SMOKE_PASSED (hw MXCSR 0x9FC0 FTZ+DAZ & 0x9F80 FTZ-only: 5-tuple+float_rt+div50k+sqrt131k+elem+head_rmsnorm+argmax+fused_kv)")
-     0)))
+(def xa-cli-main () -> i64 (!io !ffi !actors)
+  (let ((saved (mc/c-calloc 16))
+        (host (self)))
+    (x-fenv-enter saved)
+    (let ((rc
+           (cond
+             ((not (fx= (check-mode host 40896 t) 0)) 1)
+             ((not (fx= (check-mode host 40832 nil) 0)) 1)
+             ((not (fx= (x-divergences) 0)) (print-err "[FAIL] hw mxcsr barrier divergence") 1)
+             (t
+              (print "AMPK_MSL_MXCSR_SMOKE_PASSED (hw MXCSR 0x9FC0 FTZ+DAZ & 0x9F80 FTZ-only: 5-tuple+float_rt+div50k+sqrt131k+elem+head_rmsnorm+argmax+fused_kv)")
+              0))))
+      (x-fenv-leave saved)
+      (mc/c-free saved)
+      rc)))
