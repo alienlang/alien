@@ -374,7 +374,7 @@
     (if (fx>= i n) (ea-tup3 (i32-vec-from-list (reverse rm-rev)) gmap gdict pfx)
       (let ((st (pvec-ref dict i)))
         (if (map-has gmap st)
-          (dict-remap-loop dict (fx+ i 1) n (cons (map-get-or gmap st 0) rm-rev) gmap gdict pfx)
+          (dict-remap-loop dict (fx+ i 1) n (cons (or (map-get gmap st) 0) rm-rev) gmap gdict pfx)
           (let ((gid (pvec-len gdict)))
             (dict-remap-loop dict (fx+ i 1) n (cons gid rm-rev) (map-put gmap st gid) (pvec-push gdict st) pfx))))))
 
@@ -1824,11 +1824,13 @@
                    (t (res/Err (s/DwErrOverflow "Dec64 SUM exceeds symmetric domain"))))))
               (_ (res/Ok (s/DwValNull))))))))))
 
-  ;; Build canonical string key for group columns (NULL == NULL; F32 & F64 normalized identically to canonical F64!).
+  ;; Encode the same length-prefixed group key, skipping the field list when it has at most one entry.
   (def- row-group-key ((row (pvec s/DwVal)) (gcs (pvec i64)) (i i64) (n i64) (acc (list str))) -> str
-    (if (fx>= i n) (bytes-concat (reverse acc))
-      (let ((vs (distinct-val-key (pvec-ref row (pvec-ref gcs i)))))
-        (row-group-key row gcs (fx+ i 1) n (cons (cat (bytes-u32 (len vs)) vs) acc)))))
+    (if (fx>= i n)
+      (if (null acc) "" (bytes-concat (reverse acc)))
+      (let* ((vs (distinct-val-key (pvec-ref row (pvec-ref gcs i))))
+             (field (cat (bytes-u32 (len vs)) vs)))
+        (if (fx= n 1) field (row-group-key row gcs (fx+ i 1) n (cons field acc))))))
 
   ;; Update all aggregate accumulators [ai..na) for one row.
   (def- update-row-aggs ((row (pvec s/DwVal)) (aggs (pvec p/DwAggSpec)) (states (pvec GenAggState))
@@ -1849,10 +1851,13 @@
                        (gmap (map str (pair (pvec s/DwVal) (pvec GenAggState)))))
                        -> (res/Result (map str (pair (pvec s/DwVal) (pvec GenAggState))) s/DwErr)
     (if (null rows) (res/Ok gmap)
-      (let* ((row (car rows)) (gk (row-group-key row gcs 0 (pvec-len gcs) nil))
-             (entry (if (map-has gmap gk) (map-get-or gmap gk (cons (pvec-empty) (pvec-empty)))
-                      (cons (extract-group-vals row gcs 0 (pvec-len gcs) (pvec-empty))
-                            (init-gen-aggs aggs 0 (pvec-len aggs) (pvec-empty))))))
+      (let* ((row (car rows)) (ng (pvec-len gcs))
+             (gk (row-group-key row gcs 0 ng nil))
+             (old (map-get gmap gk))
+             (entry (if (null old)
+                      (cons (extract-group-vals row gcs 0 ng (pvec-empty))
+                            (init-gen-aggs aggs 0 (pvec-len aggs) (pvec-empty)))
+                      old)))
         (match (update-row-aggs row aggs (cdr entry) 0 (pvec-len aggs))
           ((res/Err e) (res/Err e))
           ((res/Ok st2) (agg-rows-loop (cdr rows) gcs aggs (map-put gmap gk (cons (car entry) st2))))))))
@@ -1874,7 +1879,7 @@
                           (aggs (pvec p/DwAggSpec)) (acc (list (pvec s/DwVal))))
                           -> (res/Result (list (pvec s/DwVal)) s/DwErr)
     (if (null ks) (res/Ok (reverse acc))
-      (let ((entry (map-get-or gmap (car ks) (cons (pvec-empty) (pvec-empty)))))
+      (let ((entry (map-get gmap (car ks))))
         (match (finalize-group-row aggs (cdr entry) 0 (pvec-len aggs) (car entry))
           ((res/Err e) (res/Err e))
           ((res/Ok r) (emit-groups-loop (cdr ks) gmap aggs (cons r acc)))))))

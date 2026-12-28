@@ -1763,15 +1763,104 @@
        (iceberg-duplicate-keys) (iceberg-manifest-table) (iceberg-metadata-table) (iceberg-root-scalars)
        (iceberg-bulk-roundtrip) (iceberg-gc-plan)))
 
+;; Check bitmap word boundaries, empty words and padding against the indexed scan.
+(def- null-bitmap-scan-pins () -> bool
+  (let* ((sc (mk-1col-schema "bits" "c" (s/DwI64) t))
+         (bm (i64-vec-from-list (list 36028797018963969 0 72057594037927935)))
+         (ch (c/make-dwchunk 113 (pvec-push (pvec-empty) (c/ChunkI64 (i64-vec-make 113 7) bm))))
+         (expr (p/ExprCol 0))
+         (valid (th/ok-or-err (es/dw-filter-chunk-all sc ch (p/PredIsNotNull expr))))
+         (nulls (th/ok-or-err (es/dw-filter-chunk-all sc ch (p/PredIsNull expr))))
+         (ref-nulls (th/ok-or-err (es/dw-filter-chunk-sel sc ch (p/PredIsNull expr) (c/dw-sel-all 113)))))
+    (and (th/ensure (fx= (c/dwselvec-len valid) 3) "valid bitmap count")
+         (th/ensure (equal (c/dwselvec-idx valid) (i32-vec-set (i32-vec-set (i32-vec-make 113 0) 1 55) 2 112))
+                    "valid bitmap order and padding")
+         (th/ensure (and (fx= (c/dwselvec-len nulls) 110) (equal (c/dwselvec-idx nulls) (c/dwselvec-idx ref-nulls)))
+                    "null bitmap order and empty word"))))
+
+;; Exercise residual emission, hit tracking, candidate filtering and error propagation.
+(def- residual-join-pins () -> bool
+  (let* ((ks (s/dw-pvec-from-list (list 0)))
+         (cfg (s/dw-default-config))
+         (one (s/DwValI64 1))
+         (two (s/DwValI64 2))
+         (left (th/row-list (list (list one) (list two))))
+         (right (th/row-list (list (list one one))))
+         (run (th/row-list (list (list one one) (list one two))))
+         (join (lambda ((kind p/DwJoinKind) (rs (list (pvec s/DwVal))) (pred p/DwPred))
+                 -> (res/Result (list (pvec s/DwVal)) s/DwErr)
+                 (ej/dw-exec-hash-join-rows kind cfg left rs 2 ks ks pred)))
+         (pick (p/PredCmp (p/CmpEq) (p/ExprCol 2) (p/ExprLit one)))
+         (bad (p/PredIsNull (p/ExprCol 3))))
+    (and (th/ensure (th/ok-len-p (funcall join (p/JoinInner) right (p/PredTrue)) 1) "true residual inner count")
+         (th/ensure (th/ok-len-p (funcall join (p/JoinLeft) right (p/PredTrue)) 2) "true residual left count")
+         (th/ensure (th/ok-len-p (funcall join (p/JoinSemi) right (p/PredTrue)) 1) "true residual semi count")
+         (th/ensure (th/ok-len-p (funcall join (p/JoinAnti) right (p/PredTrue)) 1) "true residual anti count")
+         (th/ensure (equal (th/rows-str (th/ok-or-err (funcall join (p/JoinInner) run pick)) "") "[1,1,1]")
+                    "inner residual keeps only its matching candidate")
+         (th/ensure (equal (th/rows-str (th/ok-or-err (funcall join (p/JoinLeft) run pick)) "") "[1,1,1][2,NULL,NULL]")
+                    "left residual keeps its matching candidate and pads the unmatched row")
+         (th/ensure (equal (th/rows-str (th/ok-or-err (funcall join (p/JoinSemi) run pick)) "") "[1]")
+                    "semi residual keeps its matching left key")
+         (th/ensure (equal (th/rows-str (th/ok-or-err (funcall join (p/JoinAnti) run pick)) "") "[2]")
+                    "anti residual keeps its unmatched left key")
+         (th/ensure (match (funcall join (p/JoinSemi) run bad)
+                      ((res/Err (s/DwErrInvalidArg msg)) (equal msg "column index out of bounds"))
+                      (_ nil))
+                    "semi join propagates the residual evaluation error"))))
+
+;; Count only the low 56 bits in each validity word.
+(def- validity-count-pin () -> bool
+  (th/ensure (fx= (c/dw-valid-count (i64-vec-from-list (list 72057594037927939 36028797018963968)) 112) 3)
+             "validity count masks bits above the 56-bit word"))
+
+;; An absent bitmap keeps every row and returns an incoming selection intact.
+(def- absent-bitmap-scan-pins () -> bool
+  (let* ((sc (mk-1col-schema "bits" "c" (s/DwI64) t))
+         (ch (c/make-dwchunk 3 (pvec-push (pvec-empty) (c/ChunkI64 (i64-vec-make 3 7) nil))))
+         (pred (p/PredIsNotNull (p/ExprCol 0)))
+         (sel (c/make-dwselvec (i32-vec-from-list (list 0 2)) 2))
+         (neg (c/make-dwselvec (i32-vec-make 0 0) -1)))
+    (and (th/ensure (equal (th/ok-or-err (es/dw-filter-chunk-all sc ch pred)) (c/dw-sel-all 3))
+                    "IS NOT NULL without a bitmap keeps all chunk rows")
+         (th/ensure (equal (th/ok-or-err (es/dw-filter-chunk-sel sc ch pred sel)) sel)
+                    "IS NOT NULL without a bitmap keeps all selected rows")
+         (th/ensure (equal (th/ok-or-err (es/dw-filter-chunk-sel sc ch pred neg)) neg)
+                    "IS NOT NULL without a bitmap preserves a negative-length selection"))))
+
+;; Group on column 1, merging equal cross-scale decimals and keeping distinct keys apart.
+(def- single-column-group-pin () -> bool
+  (let* ((one (s/DwValI64 1))
+         (rows (th/row-list (list (list one (s/DwValDec64 15 1))
+                                 (list one (s/DwValDec64 150 2))
+                                 (list one (s/DwValDec64 25 1)))))
+         (keys (s/dw-pvec-from-list (list 1)))
+         (aggs (pvec-push (pvec-empty) (aql/aql-count-star "n")))
+         (got (th/rows-str (th/ok-or-err (ea/dw-exec-agg-general rows keys aggs)) "")))
+    (th/ensure (or (equal got "[15e-1,2][25e-1,1]") (equal got "[25e-1,1][15e-1,2]"))
+               (cat "single-column group keys and counts: " got))))
+
+;; An existence join still evaluates the entire matching run after an early hit.
+(def- residual-semi-budget-pin () -> bool
+  (let* ((key (s/dw-pvec-from-list (list 0)))
+         (row (s/dw-pvec-from-list (list (s/DwValI64 1))))
+         (cfg (s/make-dwexecconfig 65536 65536 1 100 0 t nil 1))
+         (out (ej/dw-exec-hash-join-rows (p/JoinSemi) cfg (list row) (list row row) 1 key key (p/PredTrue))))
+    (th/ensure (match out
+                 ((res/Err (s/DwErrStepLimit msg)) (equal msg "HashJoin candidate-pair step limit exceeded"))
+                 (_ nil))
+               "residual semi join meters all candidates")))
+
 (def main () -> str
-  (if (and (binder) (string-literals) (joins) (numeric-compare) (zones) (arithmetic) (iceberg-schema-id) (csv-parsing-guards)
+  (if (and (absent-bitmap-scan-pins) (validity-count-pin) (single-column-group-pin) (residual-join-pins) (residual-semi-budget-pin)
+           (binder) (string-literals) (joins) (numeric-compare) (zones) (arithmetic) (iceberg-schema-id) (csv-parsing-guards)
            (cd-and-agg-fast-paths) (r615-agg-strdict-regress) (r615-ext-semi-join-regress)
            (r739-db-dw-audit-regress) (r790-dw-oob-wasm-regress) (r850-dw-plan-render-stack-regress)
            (r1103-dw-codec-and-schema-regress) (csv-dec64-bytes-roundtrip-ok)
            (dec64-canon-key-parity-ok) (dec64-canon-matrix-ok) (iceberg-bf-escapes-ok) (iceberg-codec-pins)
            (mixed-numeric-hash-join-parity) (exact-int-join-keys)
            (asof-fallback-and-scale-pins) (mixed-right-scale-and-negzero-pins)
-           (join-mutant-pins) (asof-4op-tie-pins) (multi-col-mixed-and-q6-i64-pins)
+           (join-mutant-pins) (null-bitmap-scan-pins) (asof-4op-tie-pins) (multi-col-mixed-and-q6-i64-pins)
            (q4-full-range 1) (q4-full-range 16) (q4-i32-wrap-ok))
     "DW_R54_OK ALL_TESTS_PASSED"
     "FAIL dw r54"))

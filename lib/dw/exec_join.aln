@@ -795,15 +795,15 @@
           (cond
             ((fx< km1 0) (values rmap saw-null -1))
             ((null ks) (build-right-map (cdr rrows) rks nk fmask km1 kmodes rmap t))
-            (t (let ((prev (map-get-or rmap ks nil)))
+            (t (let ((prev (map-get rmap ks)))
                  (build-right-map (cdr rrows) rks nk fmask km1 kmodes (map-put rmap ks (cons rr prev)) saw-null))))))))
 
   ;; Probe candidate right-row run against one left row lr, verifying exact dw-val-eq keys when check-eq is true,
   ;; evaluating residual_on and metering steps. Return the error, output, hit flag and step count
-  ;; directly so a successful probe needs neither a result wrapper nor a tuple.
+  ;; directly. Existence joins still evaluate every residual for errors and step limits.
   (def- probe-run-loop ((lr (pvec s/DwVal)) (run (list (pvec s/DwVal)))
                         (lks (pvec i64)) (rks (pvec i64)) (nk i64) (check-eq bool) (resid (? p/DwPred))
-                        (steps i64) (max-steps i64) (matched bool) (out (list (pvec s/DwVal))))
+                        (steps i64) (max-steps i64) (matched bool) (emit bool) (out (list (pvec s/DwVal))))
                         -> (values (? s/DwErr) (list (pvec s/DwVal)) bool i64)
     (cond
       ((null run) (values nil out matched steps))
@@ -811,16 +811,16 @@
       (t
        (let ((rr (car run)))
          (if (and check-eq (not (join-keys-eq-p lr rr lks rks 0 nk)))
-           (probe-run-loop lr (cdr run) lks rks nk check-eq resid (fx+ steps 1) max-steps matched out)
+           (probe-run-loop lr (cdr run) lks rks nk check-eq resid (fx+ steps 1) max-steps matched emit out)
            (let ((comb (concat-rows-loop rr 0 (pvec-len rr) lr)))
              (if (null resid)
-               (probe-run-loop lr (cdr run) lks rks nk check-eq resid (fx+ steps 1) max-steps t (cons comb out))
+               (probe-run-loop lr (cdr run) lks rks nk check-eq resid (fx+ steps 1) max-steps t emit (cons comb out))
                (match (es/dw-eval-pred-row resid comb)
                  ((res/Err e) (values e nil nil steps))
                  ((res/Ok t3)
                   (if (es/dw-tri-true-p t3)
-                    (probe-run-loop lr (cdr run) lks rks nk check-eq resid (fx+ steps 1) max-steps t (cons comb out))
-                    (probe-run-loop lr (cdr run) lks rks nk check-eq resid (fx+ steps 1) max-steps matched out)))))))))))
+                    (probe-run-loop lr (cdr run) lks rks nk check-eq resid (fx+ steps 1) max-steps t emit (if emit (cons comb out) out))
+                    (probe-run-loop lr (cdr run) lks rks nk check-eq resid (fx+ steps 1) max-steps matched emit out)))))))))))
 
   ;; Row-wise 3VL composite key comparison for SQL NOT IN (returns nil ONLY if definitely FALSE:
   ;; at least one key column has two non-NULL unequal values; returns t if match OR unknown!).
@@ -876,20 +876,20 @@
                 (values (join-key-str lr lks kmodes nk) 0 check-eq))
           (if (fx< km1 0)
             nil
-            (let ((run (if (null ks) nil (map-get-or rmap ks nil))))
+            (let ((run (if (null ks) nil (map-get rmap ks))))
               (bind (err out hit next)
                     (match kind
                       (p/JoinInner
                        (if (null run) (values nil acc nil (fx+ steps 1))
-                         (probe-run-loop lr (if (null (cdr run)) run (reverse run)) lks rks nk row-eq resid steps max-steps nil acc)))
-                      (p/JoinLeft (probe-run-loop lr (reverse run) lks rks nk row-eq resid steps max-steps nil acc))
+                         (probe-run-loop lr (if (null (cdr run)) run (reverse run)) lks rks nk row-eq resid steps max-steps nil t acc)))
+                      (p/JoinLeft (probe-run-loop lr (reverse run) lks rks nk row-eq resid steps max-steps nil t acc))
                       (_
                        (cond
                          ;; Exact 3VL SQL NOT IN for nk <= 1 (composite nk > 1 handled directly via probe-composite-notin).
                          ((and (or rhs-empty rhs-has-null (null ks)) (match kind (p/JoinNullAwareAnti t) (_ nil)))
                           (values nil nil (not rhs-empty) (fx+ steps 1)))
                          ((null resid) (run-match lr run lks rks nk row-eq steps max-steps))
-                         (t (probe-run-loop lr (reverse run) lks rks nk row-eq resid steps max-steps nil nil)))))
+                         (t (probe-run-loop lr (reverse run) lks rks nk row-eq resid steps max-steps nil nil nil)))))
                 (if err (res/Err err)
                   (probe-left-loop kind (cdr lrows) lks rks nk fmask req-mask km1 kmodes check-eq rmap rhs-empty rhs-has-null r-ncols resid
                                    next max-steps
@@ -1134,7 +1134,7 @@
                (group-asof (cdr rows) ks nk ts-c sort-c (fx+ seq 1) fmask km1 kmodes keep m (if keep (cons row unmatch) unmatch)))
               (t (let ((item (make-asofitem sv tv seq row)))
                    (group-asof (cdr rows) ks nk ts-c sort-c (fx+ seq 1) fmask km1 kmodes keep
-                               (map-put m k (cons item (map-get-or m k nil))) unmatch)))))))))
+                               (map-put m k (cons item (map-get m k))) unmatch)))))))))
 
   ;; Advance availability pointer inserting all right items with avail_ts <= cutoff_ts into AVL tree.
   (def- sweep-insert-avail ((rs (list AsofItem)) (cutoff i64) (tree AsofAvl)) -> (values (list AsofItem) AsofAvl)
@@ -1180,7 +1180,7 @@
       (let* ((it (car ls))
              (ek (join-key-str (asofitem-row it) leq zmodes nk))
              (k (if (null ek) "" ek)))
-        (split-asof-left-exact (cdr ls) leq zmodes nk (map-put m k (cons it (map-get-or m k nil)))))))
+        (split-asof-left-exact (cdr ls) leq zmodes nk (map-put m k (cons it (map-get m k)))))))
 
   ;; Sweep one float-mode bucket sub-partitioned by exact left key to preserve exact dw-val-eq semantics.
   (def- asof-exact-sub-loop ((ekeys (list str)) (sub-lmap (map str (list AsofItem))) (rs-raw (list AsofItem))
@@ -1189,7 +1189,7 @@
                              (r-ncols i64) (has-avail bool) (acc (list (pvec s/DwVal)))) -> (list (pvec s/DwVal))
     (if (null ekeys)
       acc
-      (let* ((sub-ls (sort-asof-items (map-get-or sub-lmap (car ekeys) nil)))
+      (let* ((sub-ls (sort-asof-items (map-get sub-lmap (car ekeys))))
              (sub-rs-raw (if (null sub-ls) nil
                            (filter-asof-right-eq (asofitem-row (car sub-ls)) rs-raw leq req nk nil)))
              (sub-rs (if has-avail (sort-asof-items sub-rs-raw) sub-rs-raw))
@@ -1204,8 +1204,8 @@
     (if (null lkeys)
       acc
       (let* ((k (car lkeys))
-             (ls-raw (map-get-or lmap k nil))
-             (rs-raw (map-get-or rmap k nil))
+             (ls-raw (map-get lmap k))
+             (rs-raw (map-get rmap k))
              (acc2 (if any-float
                      (let ((sub-lmap (split-asof-left-exact ls-raw leq zmodes nk (make-map))))
                        (asof-exact-sub-loop (map-keys sub-lmap) sub-lmap rs-raw leq req nk

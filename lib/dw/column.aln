@@ -100,23 +100,12 @@
            (nw (if ok (fxor w bit) (fxand w (fxxor 72057594037927935 bit)))))
       (i64-vec-set bm wi nw)))
 
-  ;; Count set bits in a 56-bit unsigned integer via SWAR bit-counting.
-  ;; @opt-hot
-  (def- popcnt56 ((x i64)) -> i64
-    (let* ((a (fx- x (fxand (fxshr x 1) 24019198012642645)))
-           (b (fx+ (fxand a 14411518807585587) (fxand (fxshr a 2) 14411518807585587)))
-           (c (fxand (fx+ b (fxshr b 4)) 4238682002231055))
-           (d (fx+ c (fxshr c 8)))
-           (e (fx+ d (fxshr d 16)))
-           (f (fx+ e (fxshr e 32))))
-      (fxand f 63)))
-
   ;; Sum set bits over words [wi..nw) of validity bitmap bm.
   ;; @opt-hot
   (def- valid-count-loop ((bm i64-vec) (wi i64) (nw i64) (acc i64)) -> i64
     (if (fx>= wi nw)
       acc
-      (valid-count-loop bm (fx+ wi 1) nw (fx+ acc (popcnt56 (i64-vec-ref bm wi))))))
+      (valid-count-loop bm (fx+ wi 1) nw (fx+ acc (i64-popcnt (fxand (i64-vec-ref bm wi) 72057594037927935))))))
 
   ;; Count total valid (non-null) rows among n rows in optional bitmap bm.
   (def dw-valid-count ((bm (? i64-vec)) (n i64)) -> i64
@@ -273,7 +262,7 @@
       (t
        (let ((st (pvec-ref ss i)))
          (if (map-has seen st)
-           (let ((cid (map-get-or seen st 0)))
+           (let ((cid (or (map-get seen st) 0)))
              (build-str-dict-loop ss valid (fx+ i 1) n (i32-vec-set codes i cid) dict seen))
            (let ((cid (pvec-len dict)))
              (build-str-dict-loop ss valid (fx+ i 1) n
@@ -1080,7 +1069,7 @@
           (if (and nullable (s/dw-val-null-p v))
             (fill-i32 rows c nullable start (fx+ i 1) sd out (clear-null bm i n))
             (let ((x (if (null sd) (match v ((s/DwValI32 y) y) ((s/DwValI64 y) y) (_ 0))
-                       (map-get-or (cdr sd) (val->str v) 0))))
+                       (or (map-get (cdr sd) (val->str v)) 0))))
               (fill-i32 rows c nullable start (fx+ i 1) sd (put-i32 out i x) bm)))))))
 
   ;; Single-loop f64 chunk filler with lazy NULL bitmap.
