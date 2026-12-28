@@ -14,7 +14,7 @@
 ;;;      site-tagged guard that reports `alloc_len > 256` through the traced `xa-t2s0-hit`: dense selftests at Stage-0
 ;;;      sizes, real `-O1` / `-O2` compiles byte-identical to native with exact oracles, and the Stage-0-sim self-compile
 ;;;      of `build/xa_compiler_all.aln` byte-identical to `build/alien-compiler`. Lane B modules must report zero sites;
-;;;      pre-existing RA / x86-64 / object-writer sites must EQUAL the exact pinned sets (24 workload, 36 self-compile).
+;;;      pre-existing RA / x86-64 / object-writer sites must EQUAL the exact pinned sets (25 workload, 32 self-compile).
 ;;;   6. Stage-0 VM hook scoping (only the exact compiler stub is rebound, also under `--gc-stress`) and `--self-test`.
 ;;;   7. A genuine large EH CFG (`catch-return` over a 150-arm dispatch: > 260 AIR-L blocks with an `h.catch.enter`
 ;;;      transfer and a `"handler"` root at `-O1` and `-O2`) and tri-target `-O1 == -O2 == -O2 --gc-size 65536` parity
@@ -346,7 +346,9 @@
 
 ;; Exact pinned set (32 sites) of pre-existing constructors (outside the Lane B scope) that the Stage-0-sim self-compile
 ;; of `build/xa_compiler_all.aln` takes above 256: 24 workload sites (all of `s0-allow-w` but `xa-air-r24-try-disp#0`)
-;; plus 8 self-compile-only RA / static-quote / object-writer sites. The observed hit set must EQUAL it.
+;; plus 8 self-compile-only RA / static-quote / object-writer sites. The observed hit set must EQUAL it. Extra
+;; `xa-air-v-p1-run` / `xa-air-ra-cc-roots#1` / `#2` hits mean that the compiler's own macro wave left the direct host
+;; evaluator (its `__xam_*` walker then runs through the sandbox JIT): fix that fallback, do not pin the sites.
 (def- s0-allow-s () -> (list str)
   (list "xa_air_ra.aln:xa-air-ra-loop-depths#0" "xa_air_ra.aln:xa-air-ra-loop-depths#1"
         "xa_air_ra_alloc.aln:xa-air-ra-ls-run#0" "xa_air_ra_alloc.aln:xa-air-ra-raw-pressure-maxp#0"
