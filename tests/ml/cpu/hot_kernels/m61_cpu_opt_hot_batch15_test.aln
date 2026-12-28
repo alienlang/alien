@@ -2,11 +2,13 @@
 (import devtools.mod_path :as mp)
 (import sh :as sh)
 (import sjson :as j)
+(import str :as s)
 (import ml.air_ptx :as ap)
 (import ml.cuda_fused_ce_retrieval :as fc)
 (import ml.cuda_listwise_attn :as lw)
 (import ml.cuda_mmoe_fused :as mm)
 (import ml.cuda_optim :as op)
+(import ml.cuda_recsys_sm90a :as sm)
 (import ml.cuda_recsys_sm90a_pipe :as pp)
 (import ml.dyn_emb :as dy)
 (import ml.exec_wire :as ew)
@@ -14,6 +16,41 @@
 
 ;; Identify the failed invariant even in a multi-mode package run.
 (def- check ((label str) (ok bool)) -> bool (if ok t (error (cat "M61: " label))))
+
+;; Hash metadata as one S-expression line followed by the raw PTX bytes.
+(def- kernel-hash ((metadata list) (ptx str)) -> str
+  (sha256 (cat (format-sexp metadata) "\n" ptx)))
+
+;; Appends one fixed-width SHA-256 per kernel in catalog order.
+(def- (kernel-hashes a) ((digest (fn (a) str)) (ks (list a)) (out !strbuf)) -> !strbuf
+  (if (null ks) out
+    (kernel-hashes digest (cdr ks) (strbuf-push-str! out (funcall digest (car ks))))))
+
+;; For an intentional change, rerun this test and verify the named catalog before copying its printed SHA-256.
+(def- (check-ptx a) ((label str) (digest (fn (a) str)) (ks (list a)) (expected str)) -> bool
+  (let ((actual (s/bytes-to-hex (sha256 (strbuf-to-str (kernel-hashes digest ks (strbuf-new (fx* 32 (length ks)))))))))
+    (check (cat label " metadata+PTX SHA-256=" actual) (equal actual expected))))
+
+;; Standalone modules have no catalog metadata.
+(def- standalone-hash ((ptx str)) -> str (kernel-hash nil ptx))
+
+;; Include the entry name and launch thread count from each fused CE spec.
+(def- fcer-hash ((k fc/FcerKernel)) -> str
+  (kernel-hash (list (fc/fcerkernel-name k) (fc/fcerkernel-threads k)) (fc/fcerkernel-ptx k)))
+
+;; Include the entry name and launch thread count from each listwise spec.
+(def- listwise-hash ((k lw/ListwiseAttnKSpec)) -> str
+  (kernel-hash (list (lw/listwiseattnkspec-name k) (lw/listwiseattnkspec-threads k)) (lw/listwiseattnkspec-ptx k)))
+
+;; Include the entry name and launch thread count from each MMoE spec.
+(def- mmoe-hash ((k mm/MmoeKSpec)) -> str
+  (kernel-hash (list (mm/mmoekspec-name k) (mm/mmoekspec-threads k)) (mm/mmoekspec-ptx k)))
+
+;; Include the entry name, launch block size, dynamic shared memory and target.
+(def- pipe-hash ((k sm/RecsysSm90aKSpec)) -> str
+  (kernel-hash (list (sm/recsyssm90akspec-name k) (sm/recsyssm90akspec-block k)
+                     (sm/recsyssm90akspec-dyn-smem k) (sm/recsyssm90akspec-target k))
+               (sm/recsyssm90akspec-ptx k)))
 
 ;; Errors must keep their exact public message, not merely fail.
 (def- fails ((label str) (f (fn () any !try)) (msg str)) -> bool !try
@@ -76,7 +113,8 @@
                   (put! flags 1 (+ m 1))
                   (put! out 3 (cast f64 (+ n (len x)))))) 32 'sm_90)))
     (check "air ptx" (and (eq (car r) 'ok) (fx> (string-find (cdr (cdr r)) ".target sm_90" 0) 0)
-                          (fx> (string-find (cdr (cdr r)) ".visible .entry e(" 0) 0))))
+                          (fx> (string-find (cdr (cdr r)) ".visible .entry e(" 0) 0)))
+    (check-ptx "air" standalone-hash (list (cdr (cdr r))) "b87d7f3da31b5c9c20a40ca677fc3c01df283f488a9a0b79af346ab83dfd0eb2"))
   (check "air errors"
     (equal (list
       (ap/air-routine->gir '(routine b ((n i64) (y (slice f32 mut))) (let ((v f32 (at y 0))) (par-for (i 0 n) (put! y i v)))) 32)
@@ -135,10 +173,14 @@
              ("logits" "targets" "bias" "logq") ("loss" "loss_tok" "lse" "d_logits" "dbias")
              ("x" "w" "targets") ("x" "w" "targets" "bias" "logq") ("loss" "loss_tok" "lse" "dx" "dw")
              ("loss" "loss_tok" "lse" "dx" "dw" "dbias"))))
-  (let* ((k (fkids (fc/fcer-all-kernels-for "sm_80") 1 (map)))
+  (let* ((sm80 (fc/fcer-all-kernels-for "sm_80"))
+         (sm90 (fc/fcer-all-kernels-for "sm_90"))
+         (k (fkids sm80 1 (map)))
          (refs (map "x" "h:1" "w" "h:2" "targets" "h:3" "bias" "h:4" "logq" "h:5" "logits" "h:6"))
          (p (fc/fcer-train-plan-build (fcfg 20 nil nil) refs k)))
-    (check "fcer chunks" (and (fx= (length (fc/fcer-all-kernels-for "sm_90")) 17)
+    (check-ptx "fcer sm_80" fcer-hash sm80 "0913ff17c663096c5969d608e92b1763203355552152d3047891041fa43340b4")
+    (check-ptx "fcer sm_90" fcer-hash sm90 "8ff268d460e99f92c914d3e2862326ab50a170b2d1df33eb1e5c16a7c2e24fab")
+    (check "fcer chunks" (and (fx= (length sm90) 17)
                               (equal (fc/fcerplan-out-names p) '("loss" "loss_tok" "lse" "dx" "dw"))
                               (equal (nth 7 (fc/fcerplan-lines p))
                                      "KERNEL_LAUNCH 1 1 1 1 256 1 1 0 6 r:i32:h:3 w:f32:r:0 s:u32:20 s:u32:128 s:i32:-100 s:u32:32")
@@ -154,7 +196,10 @@
          (k (map (lw/listwiseattnkspec-name (car ks)) 1 (lw/listwiseattnkspec-name (cadr ks)) 2
                  (lw/listwiseattnkspec-name (car (cddr ks))) 3))
          (refs (map "q" "h:1" "k" "h:2" "v" "h:3" "mask" "h:4" "o" "h:5" "do" "h:6" "lse" "h:7"))
-         (p (lw/lw-attn-fwd-plan-build c k refs)))
+         (p (lw/lw-attn-fwd-plan-build c k refs))
+         (fwd (lw/lw-attn-fwd-ptx-for "sm_90" 'f32 'i32 128))
+         (dkv (lw/lw-attn-bwd-dkv-ptx 'f32 'f32 96))
+         (all (lw/lw-attn-all-kernels-for "sm_80")))
     (check "lw keys" (equal (list (lw/lw-attn-fwd-input-keys c0) (lw/lw-attn-fwd-input-keys c)
                                   (lw/lw-attn-train-input-keys c0) (lw/lw-attn-train-input-keys c)
                                   (lw/lw-attn-bwd-input-keys c))
@@ -165,15 +210,18 @@
                             '(("ALLOC f32 8192" "ALLOC f32 128"
                                "KERNEL_LAUNCH 1 4 2 1 128 1 1 0 12 r:f32:h:1 r:f32:h:2 r:f32:h:3 r:f32:h:4 w:f32:r:0 w:f32:r:1 s:u32:4 s:u32:2 s:u32:16 s:u32:32 s:u32:0 s:f32:0x3e000000")
                               (0 1) 1)))
-    (check "lw ptx" (and (fx= (len (lw/lw-attn-fwd-ptx-for "sm_90" 'f32 'i32 128)) 86679)
-                         (fx= (len (lw/lw-attn-bwd-dkv-ptx 'f32 'f32 96)) 29625)
-                         (fx= (length (lw/lw-attn-all-kernels-for "sm_80")) 108)))
+    (check "lw ptx" (and (fx= (len fwd) 86679) (fx= (len dkv) 29625) (fx= (length all) 108)))
+    (check-ptx "lw train" listwise-hash ks "20226a4e0efba330c0203ec878a2efeed4a05633ab5ec87ae870d6bb852e284a")
+    (check-ptx "lw sm_80" listwise-hash all "cf65830b6c155dc4d0f7f587303b00b81c7ab9935fb1eeec34f1cbd5e4827f31")
+    (check-ptx "lw standalone" standalone-hash (list fwd dkv) "cd01a436033ea95ddfb2ec57b295c51d2c0b6defdf61602f822507c1e33d2346")
     (fails "lw dim" (lambda () (lw/lw-attn-fwd-ptx-for "sm_80" 'f32 'none 33))
            "f32-fwd-ptx-for: unsupported head dim 33")))
 
 ;; MMoE parameter specs are exact for every fused optional combination.
 (def- mmoe () -> bool !try
-  (let ((c (mm/make-mmoecfg 'bf16 t 64 128 64 32 16 4 3)) (c0 (mm/make-mmoecfg 'bf16 nil 64 128 64 32 16 4 3)))
+  (let* ((c (mm/make-mmoecfg 'bf16 t 64 128 64 32 16 4 3)) (c0 (mm/make-mmoecfg 'bf16 nil 64 128 64 32 16 4 3))
+         (ks (mm/mtml-fused-kernels c))
+         (bias (mm/mmoe-bias-act-3d-ptx 'f32 t 'f32)))
     (check "mmoe params"
       (equal (list (mm/mmoe-gate-combine-fwd-params nil) (mm/mmoe-gate-combine-fwd-params t)
                    (mm/mmoe-gate-combine-bwd-dE-params nil nil) (mm/mmoe-gate-combine-bwd-dE-params t t)
@@ -191,8 +239,10 @@
                ((r . "dy") (r . "y") (w . "d_pre") (w . "d_bias") (u32 . "nb") (u32 . "nc"))
                ((r . "x") (r . "bias") (w . "out") (u32 . "nt") (u32 . "nb") (u32 . "nc")))))
     (check "mmoe keys" (and (fx= (length (mm/mtml-input-keys c0)) 13) (fx= (length (mm/mtml-input-keys c)) 14)
-                            (equal (cadr (mm/mtml-input-keys c)) "a.y") (fx= (length (mm/mtml-fused-kernels c)) 8)
-                            (fx= (length (mm/mmoe-bias-act-3d-ptx 'f32 t 'f32)) 164)))
+                            (equal (cadr (mm/mtml-input-keys c)) "a.y") (fx= (length ks) 8)
+                            (fx= (length bias) 164)))
+    (check-ptx "mmoe fused" mmoe-hash ks "e7adf495f5f800008de5d8cf9689c78206fae5a0a450b42b7534c248cc048753")
+    (check-ptx "mmoe bias" standalone-hash (list (mm/mmoe-ptx-module (list bias))) "fca9b0700fffefdce982878e0e281b01acc1c193a7d9acdc91681e19439bb73b")
     (fails "mmoe dt" (lambda () (mm/mmoe-bias-act-3d-ptx 'f64 t 'f32))
            "mmoe-bias-act-3d-ptx: unsupported dtype f64")))
 
@@ -222,16 +272,18 @@
 
 ;; One pipeline run decides its whole range, including tight and impossible waits.
 (def- pipe () -> bool !try
-  (check "pipe"
-    (equal (list (pp/wgmma-pipe-verify-per-warp 0 0 1) (pp/wgmma-pipe-verify-per-warp 1 -1 1)
-                 (pp/wgmma-pipe-verify-per-warp 1 0 0) (pp/wgmma-pipe-verify-per-warp 1 0 100)
-                 (pp/wgmma-pipe-verify-per-warp 1 1 2) (pp/wgmma-pipe-verify-per-warp 2 1 100)
-                 (pp/wgmma-pipe-verify-per-warp 2 2 3) (pp/wgmma-pipe-verify-per-warp 4 2 64)
-                 (pp/wgmma-pipe-verify-per-warp 4 3 100) (pp/wgmma-pipe-verify-per-warp 4 4 5)
-                 (pp/wgmma-pipe4-verify-state-machine 64) (pp/wgmma-ws-mbarrier-verify-state-machine 16)
-                 (pp/wgmma-sw128-verify-bijection) (pp/wgmma-sw128-verify-bank-conflicts)
-                 (len (pp/dcn-sm90a-ws-fwd-ptx 'bf16)) (length (pp/recsys-sm90a-pipe-all-kernels)))
-           '(nil nil nil nil nil nil nil t nil nil t t t t 35696 15)))
+  (let ((ks (pp/recsys-sm90a-pipe-all-kernels)) (ws (pp/dcn-sm90a-ws-fwd-ptx 'bf16)))
+    (check "pipe"
+      (equal (list (pp/wgmma-pipe-verify-per-warp 0 0 1) (pp/wgmma-pipe-verify-per-warp 1 -1 1)
+                   (pp/wgmma-pipe-verify-per-warp 1 0 0) (pp/wgmma-pipe-verify-per-warp 1 0 100)
+                   (pp/wgmma-pipe-verify-per-warp 1 1 2) (pp/wgmma-pipe-verify-per-warp 2 1 100)
+                   (pp/wgmma-pipe-verify-per-warp 2 2 3) (pp/wgmma-pipe-verify-per-warp 4 2 64)
+                   (pp/wgmma-pipe-verify-per-warp 4 3 100) (pp/wgmma-pipe-verify-per-warp 4 4 5)
+                   (pp/wgmma-pipe4-verify-state-machine 64) (pp/wgmma-ws-mbarrier-verify-state-machine 16)
+                   (pp/wgmma-sw128-verify-bijection) (pp/wgmma-sw128-verify-bank-conflicts)
+                   (len ws) (length ks))
+             '(nil nil nil nil nil nil nil t nil nil t t t t 35696 15)))
+    (check-ptx "pipe sm_90a" pipe-hash ks "9b1ec85cd3c852cd795be4498247d23e02913873d21f24910b3d3f8d23487682"))
   (fails "pipe prec" (lambda () (pp/dcn-sm90a-ws-fwd-ptx 'f32))
          "ml.cuda_recsys_sm90a_pipe: unsupported precision: f32"))
 
