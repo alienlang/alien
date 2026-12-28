@@ -83,7 +83,8 @@
       !exec)
     (if (not (fx= (at c 0) 0))
       (progn (print-err (cat "[FAIL] compile " (cat label (cat ": " (at c 2))))) 1)
-      (let* ((r (sh/exec-cmd (append pre (cons (car vec-path) post)) ""))
+      (let* ((full (append pre (cons (car vec-path) post)))
+             (r (if (tc/wasm-harness-argv-p full) (tc/wasm-exec full) (sh/exec-cmd full "")))
              (ok (and (fx= (at r 0) 0) (s/contains (at r 1) (cdr vec-path))
                       (not (s/contains (at r 1) "[FAIL]")) (not (s/contains (at r 2) "[FAIL]")))))
         (if ok
@@ -166,7 +167,8 @@
     (if (null cases)
       0
       (let* ((it (car cases))
-             (r (sh/exec-cmd (append prefix (cons (car (cdr it)) tail)) ""))
+             (full (append prefix (cons (car (cdr it)) tail)))
+             (r (if (tc/wasm-harness-argv-p full) (tc/wasm-exec full) (sh/exec-cmd full "")))
              (ok (and (fx= (at r 0) 2) (equal (at r 2) (cdr (cdr it))))))
         (if (not ok)
           (print-err (cat "[FAIL] " (cat tag (cat " rejected/accepted wrong on "
@@ -194,8 +196,10 @@
 
   ;; Run both files of write-nan-records through one harness (argv prefix, then the file, then tail); 0 on success.
   (def run-nan-records ((prefix (list str)) (tail (list str)) (tag str) (dir str)) -> i64 (!io !exec)
-    (let ((r (sh/exec-cmd (append prefix (cons (cat dir "/nan-right.bin") tail)) ""))
-          (w (sh/exec-cmd (append prefix (cons (cat dir "/nan-wrong.bin") tail)) "")))
+    (let* ((right (append prefix (cons (cat dir "/nan-right.bin") tail)))
+           (wrong (append prefix (cons (cat dir "/nan-wrong.bin") tail)))
+           (r (if (tc/wasm-harness-argv-p right) (tc/wasm-exec right) (sh/exec-cmd right "")))
+           (w (if (tc/wasm-harness-argv-p wrong) (tc/wasm-exec wrong) (sh/exec-cmd wrong ""))))
       (if (and (fx= (at r 0) 0) (s/contains (at r 1) "[PASS] 4 kernel records bit-exact") (equal (at r 2) "")
                (fx= (at w 0) 1)
                (s/contains (at w 2) (cat "[FAIL] H2F record 1: got 7f802000 want 7fc02000\n"

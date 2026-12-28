@@ -4,7 +4,7 @@
   (import sh :as sh)
   (import str :as s)
   (export inputs-from input-from skip-mark fails-of skips-of skip strip-index first-diff at-list
-          compare-verdicts canary-run mutate-source mutant-outcome memory-cap check-header-constants
+          compare-verdicts compare-verdicts-r canary-run mutate-source mutant-outcome memory-cap check-header-constants
           job-limit env-job-limit parse-suite-args worker-job run-workers finish-worker worker-counts tally-workers add-counts)
 
   ;; Match the pool limit before narrowing a user value, which may be a BigInt.
@@ -179,12 +179,11 @@
   ;; Element i of a string list.
   (def at-list ((xs (list str)) (i i64)) -> str (if (fx= i 0) (car xs) (at-list (cdr xs) (fx- i 1))))
 
-  ;; Run a built validator harness over fixtures and compare its verdict lines with Alien's; returns failures.
-  (def compare-verdicts ((suite str) (label str) (c (vec any)) (argv (list str)) (want (list str))) -> i64 (!io !exec)
+  ;; Judge a harness result (rc stdout stderr) against the expected verdict lines; returns failures.
+  (def compare-verdicts-r ((suite str) (label str) (c (vec any)) (r (vec any)) (want (list str))) -> i64 (!io)
     (if (not (fx= (at c 0) 0))
       (progn (print-err (cat "[FAIL] " (cat suite (cat " " (cat label (cat " build: " (at c 2))))))) 1)
-      (let* ((r (sh/exec-cmd argv ""))
-             (got (strip-index (s/split-lines (at r 1)) nil))
+      (let* ((got (strip-index (s/split-lines (at r 1)) nil))
              (diff (first-diff got want 0)))
         (cond
           ((not (fx= (at r 0) 0))
@@ -199,6 +198,10 @@
            1)
           (t (print (cat "[PASS] " (cat suite (cat " checkers agree " (cat label (cat ": " (cat (str (len want))
               " fixtures, same verdict, rule and location"))))))) 0)))))
+
+  ;; Run argv through the host and compare its verdict lines with Alien's; returns failures.
+  (def compare-verdicts ((suite str) (label str) (c (vec any)) (argv (list str)) (want (list str))) -> i64 (!io !exec)
+    (compare-verdicts-r suite label c (sh/exec-cmd argv "") want))
 
   ;; One guard-page canary: the harness runs in dir with core dumps disabled and must die with SIGSEGV (139) or
   ;; SIGBUS (135 or 138); returns failures.

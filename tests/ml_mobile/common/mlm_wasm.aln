@@ -6,8 +6,8 @@
   (import wasm_bin :as wb)
   (import sjson :as j)
   (import common.mlm_toolchain :as tc)
-  (export wasm-compile-objs wasm-relaxed-p wasm-replay skip-u32s rd-valtype2 skip-locals skip-memarg
-          skip-fc-imm skip-fd-imm skip-core-imm wasm-opcode-counts wasm-mem-grow-count)
+  (export wasm-compile-objs wasm-relaxed-p wasm-replay wasm-exec wasm-harness-argv-p skip-u32s rd-valtype2
+          skip-locals skip-memarg skip-fc-imm skip-fd-imm skip-core-imm wasm-opcode-counts wasm-mem-grow-count)
 
   ;; Compile each C source for wasm32-unknown-unknown into dir using prefix for object names; returns
   ;; (objects . first failing result or nil).
@@ -109,12 +109,215 @@
            (fx= (at (replay-verdict (vec 100 (vec (vec 0 0 100 "done\n" ""))) 2 nil "") 0) 1)
            (fx= (at (replay-verdict (vec 100 (vec (vec 0 0))) 1 nil "") 0) 1))))
 
+  ;; True when argv drives the session harness (its driver path ends in wasm_harness.js).
+  (def wasm-harness-argv-p ((argv (list str))) -> bool
+    (and (fx>= (len argv) 2) (s/ends-with (cadr argv) "wasm_harness.js")))
+
+  ;; The i-th argv element, or nil when absent.
+  (def- argv-at ((argv (list str)) (i i64)) -> (? str)
+    (if (fx< i (len argv)) (nth i argv) nil))
+
+  ;; n copies of the ["run", arg] request line, newest first in acc.
+  (def- session-stdin ((arg str) (n i64) (acc (list str))) -> str
+    (if (fx<= n 0) (bytes-concat (reverse acc))
+      (session-stdin arg (fx- n 1) (cons (cat (j/encode (vec "run" arg)) "\n") acc))))
+
+  ;; Decoded session lines in order, or nil when the host output is not JSON lines.
+  (def- session-decs ((lines (list str)) (acc (list any))) -> (? (list any))
+    (if (null lines) (reverse acc)
+      (let ((line (car lines)))
+        (if (equal (s/trim line) "")
+          (session-decs (cdr lines) acc)
+          (let ((dec (j/decode line)))
+            (if (eq (car dec) (quote ok))
+              (session-decs (cdr lines) (cons (cdr dec) acc))
+              nil))))))
+
+  ;; True when a decoded session line is a trap marker: ["trap", stdout, stderr, message].
+  (def- session-trap-p ((d any)) -> bool
+    (and (vecp d) (fx= (len d) 4) (equal (at d 0) "trap")
+         (stringp (at d 1)) (stringp (at d 2)) (stringp (at d 3))))
+
+  ;; True when a decoded session line is a six-field session record.
+  (def- session-record-p ((d any)) -> bool
+    (and (vecp d) (fx= (len d) 6) (fixnump (at d 0)) (fixnump (at d 1)) (fixnump (at d 2))
+         (stringp (at d 3)) (stringp (at d 4)) (stringp (at d 5))))
+
+  ;; True when every decoded session line is one of the two host shapes.
+  (def- session-lines-ok-p ((decs (list any))) -> bool
+    (or (null decs)
+        (and (or (session-record-p (car decs)) (session-trap-p (car decs)))
+             (session-lines-ok-p (cdr decs)))))
+
+  ;; True when any decoded session line is a trap marker.
+  (def- session-has-trap-p ((decs (list any))) -> bool
+    (or (and (pairp decs) (session-trap-p (car decs)))
+        (and (pairp decs) (session-has-trap-p (cdr decs)))))
+
+  ;; The trap evidence lines for finished records plus the trapping call, matching the old host format.
+  (def- replay-trap-err ((size i64) (records (list any)) (call i64) (tout str) (terr str) (msg str)) -> str
+    (bytes-concat (list "replay call " (str call) " stdout:\n" tout "replay call " (str call) " stderr:\n" terr "\n"
+      "replay finished records: " (j/encode (vec size (if (null records) (vec) (apply vec records)))) "\n"
+      "[FAIL] wasm replay call " (str call) " trapped: " msg "\n")))
+
+  ;; Scan replay session lines into finished 5-field records plus the trapping call (0 when clean).
+  (def- session-replay-scan ((decs (list any)) (i i64) (acc (list any))) -> (vec any)
+    (if (null decs)
+      (vec (reverse acc) 0 "" "" "")
+      (let ((d (car decs)))
+        (if (session-trap-p d)
+          (vec (reverse acc) (fx+ i 1) (at d 1) (at d 2) (at d 3))
+          (let* ((le (at d 5)) (rc (at d 0)) (rec (vec rc (at d 1) (at d 2) (at d 3) (at d 4))))
+            (cond
+              ((not (equal le "")) (vec (reverse acc) (fx+ i 1) (at d 3) (at d 4)
+                                        (cat "Alien recorded an uncaught error: " le)))
+              ((not (fx= rc 0)) (vec (reverse (cons rec acc)) 0 "" "" ""))
+              (t (session-replay-scan (cdr decs) (fx+ i 1) (cons rec acc)))))))))
+
+  ;; Turn replay session lines into the [size, records] JSON exec result. Alien judges them in wasm-replay.
+  ;; Everything the host wrote to stderr stays on stderr, trap or clean, so callers see any [FAIL] line.
+  (def- session-replay-out ((size i64) (host-err str) (decs (list any))) -> (vec any)
+    (let* ((scan (session-replay-scan decs 0 nil)) (recs (at scan 0)))
+      (if (fx= (at scan 1) 0)
+        (vec 0 (j/encode (vec size (if (null recs) (vec) (apply vec recs)))) host-err)
+        (vec 1 "" (cat host-err (replay-trap-err size recs (at scan 1) (at scan 2) (at scan 3) (at scan 4)))))))
+
+  ;; Unpack the single dual session line so verdict comparisons see the same bytes as the old host.
+  ;; A trap keeps the stdout written before it; extra records are a host failure, not a silent drop.
+  ;; Host stderr leads the record stderr so callers see any [FAIL] line the host wrote.
+  (def- session-dual-out ((decs (list any)) (host-err str)) -> (vec any)
+    (cond
+      ((null decs) (vec 1 "" (cat host-err "[FAIL] wasm dual: the host returned no records\n")))
+      ((not (null (cdr decs))) (vec 1 "" (cat host-err "[FAIL] wasm dual: the host returned extra records\n")))
+      (t (let ((d (car decs)))
+           (if (session-trap-p d)
+             (vec 1 (at d 1) (cat host-err (cat (at d 2) "[FAIL] wasm dual trapped: " (at d 3) "\n")))
+             (let* ((rc (at d 0)) (le (at d 5))
+                    (rc2 (if (equal le "") rc 1))
+                    (err (if (equal le "") (at d 4) (cat (at d 4) "[FAIL] wasm harness: Alien recorded an uncaught error: " le "\n"))))
+               (vec rc2 (at d 3) (cat host-err err))))))))
+
+  ;; Turn a completed host session into the exec-cmd shape. A host usage error (2) passes through
+  ;; verbatim; any other unexpected host exit (crash, signal) fails even when valid JSON was printed.
+  ;; Exit 1 is never a pass: the judge still sees a trap marker's records, but exit 1 with only good
+  ;; records fails here instead of passing silently. A non-zero exit with no records also passes through
+  ;; verbatim instead of gaining noise.
+  (def- session-final ((rc i64) (out str) (err str) (replay bool) (size i64)) -> (vec any)
+    (let ((decs (session-decs (s/split-lines out) nil)))
+      (cond
+        ((fx= rc 2) (vec 2 out err))
+        ((and (not (fx= rc 0)) (not (fx= rc 1)))
+         (vec rc "" (cat err (cat "[FAIL] wasm harness: host exited " (cat (str rc) "\n")))))
+        ((null decs)
+         (if (fx= rc 0) (vec 1 "" (cat err "[FAIL] wasm harness: the host output is not JSON\n"))
+             (vec rc out err)))
+        ((not (session-lines-ok-p decs))
+         (vec 1 "" (cat err "[FAIL] wasm harness: a host record has the wrong shape\n")))
+        ((and (fx= rc 1) (not (session-has-trap-p decs)))
+         (vec 1 "" (cat err "[FAIL] wasm harness: host exited 1 after valid records\n")))
+        (replay (session-replay-out size err decs))
+        (t (session-dual-out decs err)))))
+
+  ;; Synthetic session traffic proves requests, records and trap detection before a real instance is trusted.
+  (def- session-canary-ok-p () -> bool
+    (let* ((stdin (session-stdin "wasm_simd128" 3 nil))
+           (decs (session-decs (s/split-lines stdin) nil))
+           (trap (session-decs (list "[\"trap\",\"o\",\"e\",\"m\"]") nil))
+           (scan (session-replay-scan (list (vec 0 0 100 "done\n" "" "") (vec 0 0 100 "done\n" "" "")) 0 nil))
+           (good "[0,0,100,\"done\\n\",\"\",\"\"]")
+           (usage (session-final 2 "not json" "usage\n" nil 0)))
+      (and
+        (wasm-harness-argv-p (list "node" "drv/wasm_harness.js" "--dual" "c" "a" "in"))
+        (not (wasm-harness-argv-p (list "node" "drv/other.js" "--dual" "c" "a" "in")))
+        (not (null decs))
+        (fx= (len decs) 3)
+        (equal (at (car decs) 0) "run")
+        (equal (at (car decs) 1) "wasm_simd128")
+        (not (null trap))
+        (session-trap-p (car trap))
+        (fx= (at scan 1) 0)
+        (fx= (len (at scan 0)) 2)
+        (fx= (at (session-replay-scan (list (vec 0 0 100 "done\n" "" "err")) 0 nil) 1) 1)
+        ;; Trap markers and records need their full shapes; partial or bare values are neither.
+        (not (session-trap-p (vec "trap")))
+        (not (session-trap-p (vec "trap" "o")))
+        (not (session-lines-ok-p (list (vec 0))))
+        (not (session-lines-ok-p (list 123)))
+        (session-lines-ok-p (list (vec 0 0 100 "done\n" "" "")))
+        (session-lines-ok-p trap)
+        ;; A crashing host fails after printing a valid record, for dual and replay alike.
+        (not (fx= (at (session-final 139 good "" nil 0) 0) 0))
+        (not (fx= (at (session-final 139 good "" t 0) 0) 0))
+        ;; Exit 1 with only good records is never a pass, for dual and replay alike.
+        ;; Exit 1 with a trap still fails through the record judge.
+        (not (fx= (at (session-final 1 good "" nil 0) 0) 0))
+        (not (fx= (at (session-final 1 good "" t 0) 0) 0))
+        (not (fx= (at (session-final 1 "[\"trap\",\"o\",\"e\",\"m\"]" "" nil 0) 0) 0))
+        (not (fx= (at (session-final 1 "[\"trap\",\"o\",\"e\",\"m\"]" "" t 0) 0) 0))
+        ;; Host stderr is preserved in every mode so callers see any [FAIL] line.
+        (s/contains (at (session-final 0 good "[FAIL] host stderr\n" nil 0) 2) "[FAIL] host stderr")
+        (s/contains (at (session-final 0 good "[FAIL] host stderr\n" t 0) 2) "[FAIL] host stderr")
+        (s/contains (at (session-dual-out trap "[FAIL] host stderr\n") 2) "[FAIL] host stderr")
+        (s/contains (at (session-final 1 good "[FAIL] host stderr\n" nil 0) 2) "[FAIL] host stderr")
+        ;; A host usage exit passes through verbatim, never clobbered or decorated.
+        (fx= (at usage 0) 2)
+        (equal (at usage 1) "not json")
+        (equal (at usage 2) "usage\n")
+        ;; A finished host that prints no JSON fails, as does one with a misshapen record.
+        (not (fx= (at (session-final 0 "garbage" "" nil 0) 0) 0))
+        (not (fx= (at (session-final 0 "[0]" "" nil 0) 0) 0))
+        ;; Dual keeps output written before a trap and rejects extra records.
+        (equal (at (session-dual-out trap "") 1) "o")
+        (not (fx= (at (session-dual-out (list (vec 0 0 100 "done\n" "" "") (vec 0 0 100 "done\n" "" "")) "") 0) 0)))))
+
+  ;; A bounded unsigned decimal, or 0 when malformed or over 18 digits: parse-uint goes BigInt
+  ;; past 18 digits, and fixnum operators would raise on the result instead of judging it.
+  (def- uint-fix ((s (? str))) -> i64
+    (let ((n (s/parse-uint (or s ""))))
+      (if (and n (fixnump n)) n 0)))
+
+  ;; Run one old-style harness argv (eng driver --dual/--replay ...) through the session driver and return
+  ;; the exec-cmd shape (rc stdout stderr): dual records are unpacked, replay returns JSON for wasm-replay.
+  ;; Argument bounds formerly in the host now stand here alone; bad argv is a usage failure without running the host.
+  (def wasm-exec ((argv (list str))) -> (vec any) (!fs-ro !exec)
+    (if (not (session-canary-ok-p))
+      (vec 1 "" "[FAIL] wasm session canary failed\n")
+      (let* ((mode (argv-at argv 2))
+             (replay (equal mode "--replay"))
+             (dual (equal mode "--dual")))
+        (cond
+          ((equal mode "--validate")
+           (if (fx= (len argv) 4) (sh/exec-cmd argv "")
+               (vec 2 "" "[FAIL] wasm usage: wasm_harness.js --validate C\n")))
+          ((not (or replay dual)) (vec 2 "" "[FAIL] wasm usage: wasm_harness.js --dual|--replay C ALN IN [ARG|COUNT [MAX [- [ARG]]]]\n"))
+          (t
+           (let* ((cstr (argv-at argv 6))
+                  (mstr (argv-at argv 7))
+                  (exp (argv-at argv 8))
+                  (arg (if replay (or (argv-at argv 9) "") (or cstr "")))
+                  (count (if replay (uint-fix cstr) 1))
+                  (max (if (or (null mstr) (equal mstr "-")) 4096 (uint-fix mstr)))
+                  (argc (len argv))
+                  ;; Count is capped at 1024 so a huge count cannot build that many request lines.
+                  ;; Max stays below the largest page count max*65536 cannot overflow on.
+                  (bad (or (and dual (or (fx< argc 6) (fx> argc 7)))
+                           (and replay (or (fx< argc 7) (fx> argc 10)))
+                           (fx< count 1) (fx> count 1024) (fx< max 2048) (fx> max 140737488355327)
+                           (fx> (len arg) 255)
+                           (and replay (not (null exp)) (not (equal exp "-"))))))
+             (if bad
+               (vec 2 "" "[FAIL] wasm usage: wasm_harness.js --dual|--replay C ALN IN [ARG|COUNT [MAX [- [ARG]]]]\n")
+               (let* ((init (if replay max 2048))
+                      (sargv (list (nth 0 argv) (nth 1 argv) (nth 3 argv) (nth 4 argv) (nth 5 argv) (str init) (str max)))
+                      (r (sh/exec-cmd sargv (session-stdin arg count nil))))
+                 (session-final (at r 0) (at r 1) (at r 2) replay (fx* max 65536))))))))))
+
   ;; Run one --replay host command and judge its records here. The host exit stays apart from the
   ;; calls: a trap, usage error or overlap comes back exactly as the host reported it.
   (def wasm-replay ((argv (list str)) (n i64) (exp str)) -> (vec any) (!fs-ro !exec)
     (if (not (replay-canary-ok-p))
       (vec 1 "" "[FAIL] wasm replay: the verdict canary did not fail\n")
-      (let ((r (sh/exec-cmd argv "")))
+      (let ((r (wasm-exec argv)))
         (if (not (fx= (at r 0) 0))
           r
           (let ((dec (j/decode (at r 1))))
