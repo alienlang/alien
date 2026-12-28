@@ -1301,6 +1301,150 @@
 (def xac-str-list-contains-p ((xs xac-StrList) (needle str)) -> bool
   (xac-list-contains-p xs needle))
 
+;; Drop one trailing CR.
+(def xac-str-chomp-cr ((s str)) -> str
+  (let ((m (len s))) (if (and (fx> m 0) (fx= (at s (fx- m 1)) 13)) (sub s 0 (fx- m 1)) s)))
+
+;; Drop leading spaces and tabs from index `i`.
+(def xac-str-dedent ((s str) (i i64)) -> str
+  (if (and (fx< i (len s)) (or (fx= (at s i) 32) (fx= (at s i) 9))) (xac-str-dedent s (fx+ i 1)) (sub s i (len s))))
+
+;; True when `ls` is exactly `want` and then only empty lines. The last `want` line (the driver trailer) is optional,
+;; and only the quoted symbol and its `<...>` referrer may be indented. With `want` nil every line must be empty.
+(def- xac-on-ld-exact-p ((ls xac-StrList) (want xac-StrList)) -> bool
+  (if (null ls) (or (null want) (null (cdr want)))
+    (let* ((s (xac-str-chomp-cr (car ls))) (w (if (pairp want) (car want) "")) (c (if (equal w "") 0 (at w 0))))
+      (cond ((equal (if (or (fx= c 34) (fx= c 60)) (xac-str-dedent s 0) s) w) (xac-on-ld-exact-p (cdr ls) (if (pairp want) (cdr want) nil)))
+            ((and (equal s "") (or (null want) (null (cdr want)))) (xac-on-ld-exact-p (cdr ls) nil))
+            (t nil)))))
+
+;; True when `ls` is, to its end, ld-prime's no-input report that only `_main` is undefined, for one arch of `archs`.
+(def- xac-on-ld-main-p ((ls xac-StrList) (archs xac-StrList)) -> bool
+  (and (pairp archs)
+       (or (xac-on-ld-exact-p ls (list (cat "Undefined symbols for architecture " (car archs) ":") "\"_main\", referenced from:"
+             "<initial-undefines>" (cat "ld: symbol(s) not found for architecture " (car archs))
+             "clang: error: linker command failed with exit code 1 (use -v to see invocation)"))
+           (xac-on-ld-main-p ls (cdr archs)))))
+
+;; End of the version number (digits with single dots between them) at index `i` of `s`, or -1; `dig` is true after a digit.
+(def- xac-on-ld-ver-end ((s str) (i i64) (dig bool)) -> i64
+  (let ((c (if (fx< i (len s)) (at s i) 0)))
+    (cond ((and (fx>= c 48) (fx<= c 57)) (xac-on-ld-ver-end s (fx+ i 1) t))
+          ((and dig (fx= c 46)) (xac-on-ld-ver-end s (fx+ i 1) nil))
+          (dig i)
+          (t -1))))
+
+;; True when `s` from `i` is the form `p` from `j`: `%` is a version number, `9` a digit, `_` a digit or space, `?` a letter,
+;; and any other byte is itself.
+(def- xac-on-ld-form-p ((s str) (i i64) (p str) (j i64)) -> bool
+  (if (fx>= j (len p)) (fx= i (len s))
+    (let* ((w (at p j)) (c (if (fx< i (len s)) (at s i) 0)) (digit (and (fx>= c 48) (fx<= c 57))))
+      (if (fx= w 37)
+        (let ((e (xac-on-ld-ver-end s i nil))) (and (fx>= e 0) (xac-on-ld-form-p s e p (fx+ j 1))))
+        (and (cond ((fx= w 57) digit)
+                   ((fx= w 95) (or digit (fx= c 32)))
+                   ((fx= w 63) (or (and (fx>= c 65) (fx<= c 90)) (and (fx>= c 97) (fx<= c 122))))
+                   (t (fx= c w)))
+             (xac-on-ld-form-p s (fx+ i 1) p (fx+ j 1)))))))
+
+;; True when the whole line `s` has one of the forms `ps`.
+(def- xac-on-ld-forms-p ((s str) (ps xac-StrList)) -> bool
+  (and (pairp ps) (or (xac-on-ld-form-p s 0 (car ps) 0) (xac-on-ld-forms-p s (cdr ps)))))
+
+;; End of the arch name (`a-z`, `0-9`, `_` and `.`) at index `i` of `s`.
+(def- xac-on-ld-arch-end ((s str) (i i64)) -> i64
+  (let ((c (if (fx< i (len s)) (at s i) 0)))
+    (if (or (and (fx>= c 97) (fx<= c 122)) (and (fx>= c 48) (fx<= c 57)) (fx= c 95) (fx= c 46)) (xac-on-ld-arch-end s (fx+ i 1)) i)))
+
+;; True when `s` from `i` holds only arch names with one space after each; the last space is optional.
+(def- xac-on-ld-archs-p ((s str) (i i64)) -> bool
+  (or (fx>= i (len s))
+      (and (or (string-eq-at s i "arm") (string-eq-at s i "x86_64") (string-eq-at s i "i386") (string-eq-at s i "ppc"))
+           (let ((e (xac-on-ld-arch-end s i)))
+             (and (or (fx= e (len s)) (fx= (at s e) 32)) (xac-on-ld-archs-p s (fx+ e 1)))))))
+
+;; True when `s` is the label `p` and then at least one arch name.
+(def- xac-on-ld-arch-line-p ((s str) (p str)) -> bool
+  (and (xac-starts-with-p s p) (fx> (len s) (len p)) (xac-on-ld-archs-p s (len p))))
+
+;; True for the build lines that Apple ld64 and ld-prime print under `-v` between the banner and the search paths.
+(def- xac-on-ld-build-line-p ((s str)) -> bool
+  (or (xac-on-ld-forms-p s
+        (list "BUILD 99:99:99 ??? _9 9999"
+              "LTO support using: LLVM version % (static support for %, runtime is %)"
+              "LTO support using: LLVM version %, (clang-%) (static support for %, runtime is %)"
+              "TAPI support using: Apple TAPI version % (tapi-%)"))
+      (xac-on-ld-arch-line-p s "configured to support archs: ")
+      (xac-on-ld-arch-line-p s "will use ld-classic for: ")))
+
+;; True when some line of `ls` has the form of a line from an undefined-symbol report. An absolute path never has it.
+(def- xac-on-ld-undef-p ((ls xac-StrList)) -> bool
+  (and (pairp ls)
+       (let ((s (xac-str-dedent (xac-str-chomp-cr (car ls)) 0)))
+         (or (xac-starts-with-p s "Undefined symbols") (xac-starts-with-p s "symbol(s) not found") (equal s "<initial-undefines>")
+             (and (xac-starts-with-p s "\"") (xac-str-ends-with-p s ", referenced from:"))
+             (xac-on-ld-undef-p (cdr ls))))))
+
+;; Check the lines after the banner: build lines, search paths under their header, then the `_main` report to the end.
+;; Nil when all is as expected, else `(reason . line)` for the first line that is not.
+(def- xac-on-ld-head-bad ((ls xac-StrList) (search bool)) -> any
+  (if (null ls) (cons "the output ends without the undefined `_main` report" "")
+    (let ((s (xac-str-chomp-cr (car ls))))
+      (cond
+        ((xac-starts-with-p s "Undefined symbols")
+         (if (xac-on-ld-main-p ls (list "arm64" "x86_64" "arm64e")) nil
+           (cons "the undefined-symbol report is not only about `_main` for one known arch, or more output follows it" s)))
+        ((or (equal s "Library search paths:") (equal s "Framework search paths:")) (xac-on-ld-head-bad (cdr ls) t))
+        ((and search (xac-starts-with-p s "\t/")) (xac-on-ld-head-bad (cdr ls) t))
+        ((xac-on-ld-build-line-p s) (xac-on-ld-head-bad (cdr ls) nil))
+        (t (cons "only build lines and search paths of Apple ld may come before the undefined `_main` report" s))))))
+
+;; Check a stream with an undefined-symbol report: it must start with an Apple ld banner that has a version number.
+;; Nil when it is ld-prime's no-input output, else `(reason . line)`.
+(def- xac-on-ld-main-bad ((ls xac-StrList)) -> any
+  (let ((s (if (pairp ls) (xac-str-chomp-cr (car ls)) "")))
+    (if (xac-on-ld-forms-p s
+          (list "@(#)PROGRAM:ld  PROJECT:ld64-%" "@(#)PROGRAM:ld PROJECT:ld64-%" "@(#)PROGRAM:ld  PROJECT:dyld-%"
+                "@(#)PROGRAM:ld PROJECT:dyld-%" "@(#)PROGRAM:ld  PROJECT:ld-%" "@(#)PROGRAM:ld PROJECT:ld-%"))
+      (xac-on-ld-head-bad (cdr ls) nil)
+      (cons "the output must start with an Apple ld banner that has a version number" s))))
+
+;; True when `s` starts with any needle in `ns` (`pfx`), or contains any of them otherwise.
+(def xac-on-ld-any-p ((s str) (ns xac-StrList) (pfx bool)) -> bool
+  (and (pairp ns) (or (if pfx (xac-starts-with-p s (car ns)) (fx>= (string-find s (car ns) 0) 0)) (xac-on-ld-any-p s (cdr ns) pfx))))
+
+;; Scan one stream for exit 1 as `(first-refused-line count diagnostic-after-banner quiet)`; search tabs stay under their header.
+(def- xac-on-ld-scan ((ls xac-StrList) (b bool) (search bool) (bad any) (n i64) (d bool) (q bool)) -> any
+  (if (null ls) (list bad n d q)
+    (let* ((s (xac-str-chomp-cr (car ls)))
+           (tab (and (fx> (len s) 0) (fx= (at s 0) 9))) (diag (equal s "ld: no object files specified"))
+           (trailer (xac-str-list-contains-p (list "clang: error: linker command failed with exit code 1" "collect2: error: ld returned 1 exit status"
+                                                   "clang: error: linker command failed with exit code 1 (use -v to see invocation)") s))
+           (tail (or (equal s "") (xac-starts-with-p s "ld: warning:") trailer)))
+      (xac-on-ld-scan (cdr ls) (or b (xac-on-ld-any-p s (list "@(#)PROGRAM:ld  PROJECT:ld64-" "@(#)PROGRAM:ld PROJECT:ld64-"
+        "@(#)PROGRAM:ld  PROJECT:dyld-" "@(#)PROGRAM:ld PROJECT:dyld-" "@(#)PROGRAM:ld  PROJECT:ld-" "@(#)PROGRAM:ld PROJECT:ld-") t))
+        (cond ((or (equal s "Library search paths:") (equal s "Framework search paths:")) t) (tab search) (t nil))
+        (cond (bad bad)
+              ((and (or (fx= n 0) tail)
+                    (or (and search (xac-starts-with-p s "\t/"))
+                        (and (or diag (fx< (string-find s "ld:" 0) 0) (xac-starts-with-p s "ld: warning:"))
+                             (or (fx< (string-find s "error:" 0) 0) trailer)
+                             (or (and search tab) (not (xac-on-ld-any-p s (list "mold" "LLD" "GNU ld" "GNU gold" "ld.lld" "ld64.lld") nil)))))) nil)
+              (t s))
+        (if diag (fx+ n 1) n) (or d (and b diag)) (and q tail)))))
+
+;; Nil when the stdout lines `lo` and stderr lines `le` are ld-prime's no-input exit 1, else `(reason . line)`. Either one stream holds the `_main` report and the other is
+;; empty, or one stream holds the no-object diagnostic and the other only quiet lines.
+(def xac-on-ld-no-input-bad ((lo xac-StrList) (le xac-StrList)) -> any
+  (let ((uo (xac-on-ld-undef-p lo)))
+    (if (or uo (xac-on-ld-undef-p le))
+      (or (xac-on-ld-main-bad (if uo lo le))
+          (if (xac-on-ld-exact-p (if uo le lo) nil) nil (cons "the undefined `_main` report must be the only output, but the other stream has some" "")))
+      (let* ((a (xac-on-ld-scan lo nil nil nil 0 nil t)) (b (xac-on-ld-scan le nil nil nil 0 nil t)) (bad (or (car a) (car b))))
+        (cond (bad (cons "unexpected output line" bad))
+              ((and (fx= (fx+ (nth 1 a) (nth 1 b)) 1) (or (and (nth 2 a) (nth 3 b)) (and (nth 2 b) (nth 3 a)))) nil)
+              (t (cons "expected an Apple ld banner and then one `ld: no object files specified` line on the same stream" "")))))))
+
 ;; Check whether string s ends with suffix suf.
 (def xac-str-ends-with-p ((s str) (suf str)) -> bool
   (let ((slen (len s))
