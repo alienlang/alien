@@ -210,49 +210,54 @@
              (val (f64+ (f64* h acc) (f64-vec-ref yold i))))
         (dense-loop k0 k2 k3 k4 k5 k6 yold h x x2 x3 x4 (f64-vec-set out i val) (fx+ i 1) n))))
 
-  ;; Non-acyclic AVX2/FMA3 dense interpolant for n >= 4 using in-place !f64-vec accumulators (5 allocations instead of 26!).
-  (def- dense-eval-axpy ((k0 f64-vec) (k2 f64-vec) (k3 f64-vec) (k4 f64-vec) (k5 f64-vec) (k6 f64-vec)
-                         (yold f64-vec) (h f64) (x f64) (x2 f64) (x3 f64) (x4 f64) (n i64) (tag str)) -> f64-vec
+  ;; Non-acyclic AVX2/FMA3 dense interpolant at x from one step's coefficient vectors q0..q3 (2 allocations per lane).
+  (def- dense-eval-axpy ((q0 f64-vec) (q1 f64-vec) (q2 f64-vec) (q3 f64-vec)
+                         (yold f64-vec) (h f64) (x f64) (x2 f64) (x3 f64) (x4 f64) (tag str)) -> f64-vec
     (if (fx< (len tag) 0)
-      (dense-eval-axpy k0 k2 k3 k4 k5 k6 yold h x x2 x3 x4 n tag)
-      (let* (((q0 !f64-vec) (f64-vec-axpy 1.0 k0 (f64-vec-make n 0.0)))
-             ((q1 !f64-vec) (f64-vec-axpy 1.3824689317781436 k6
-                   (f64-vec-axpy -1.3744241142186024 k5
-                     (f64-vec-axpy 2.5548038301849423 k4
-                       (f64-vec-axpy -3.7324019615885042 k3
-                         (f64-vec-axpy 4.023133379230305 k2
-                           (f64-vec-axpy -2.8535800653862835 k0 (f64-vec-make n 0.0))))))))
-             ((q2 !f64-vec) (f64-vec-axpy -3.764937863556287 k6
-                   (f64-vec-axpy 3.272657752246729 k5
-                     (f64-vec-axpy -6.399112377351017 k4
-                       (f64-vec-axpy 10.068970589843675 k3
-                         (f64-vec-axpy -6.249321565289 k2
-                           (f64-vec-axpy 3.0717434641059005 k0 (f64-vec-make n 0.0))))))))
-             ((q3 !f64-vec) (f64-vec-axpy 2.382468931778144 k6
-                   (f64-vec-axpy -1.7672812570757455 k5
-                     (f64-vec-axpy 3.5219323679207912 k4
-                       (f64-vec-axpy -5.685526961588504 k3
-                         (f64-vec-axpy 2.675424484351598 k2
-                           (f64-vec-axpy -1.1270175653862835 k0 (f64-vec-make n 0.0))))))))
-             ((acc !f64-vec) (f64-vec-axpy x4 q3 (f64-vec-axpy x3 q2 (f64-vec-axpy x2 q1 (f64-vec-scale q0 x))))))
+      (dense-eval-axpy q0 q1 q2 q3 yold h x x2 x3 x4 tag)
+      (let (((acc !f64-vec) (f64-vec-axpy x4 q3 (f64-vec-axpy x3 q2 (f64-vec-axpy x2 q1 (f64-vec-scale q0 x))))))
         (f64-vec-axpy h acc yold))))
 
-  ;; Emits dense output rows and times for every t-eval lane from ti at or before tnew (direction dir).
+  ;; Emits dense output rows and times for every t-eval lane from ti at or before tnew (direction dir); for n >= 4 the
+  ;; step's Shampine coefficient vectors q0..q3 (right-nested axpy order) are built once at the first interior lane
+  ;; (qok) and shared by later lanes.
   (def- emit-teval ((te f64-vec) (te-len i64) (ti i64) (told f64) (tnew f64) (dir f64)
                     (k0 f64-vec) (k2 f64-vec) (k3 f64-vec) (k4 f64-vec) (k5 f64-vec) (k6 f64-vec)
-                    (yold f64-vec) (ynew f64-vec) (n i64) (rows (list f64-vec)) (ts (list f64)) (nrows i64)) -> Out
-    (if (or (fx>= ti te-len) (f64> (f64* dir (f64- (f64-vec-ref te ti) tnew)) 0.0))
-      (vec ti nrows rows ts)
-      (let* ((tv (f64-vec-ref te ti))
-             (h (f64- tnew told))
-             (row (if (f64= tv tnew)
-                    ynew
-                    (let* ((x (f64/ (f64- tv told) h)) (x2 (f64* x x)) (x3 (f64* x2 x)) (x4 (f64* x3 x)))
-                      (if (fx< n 4)
-                        (mv-let (dr _d) (dense-loop k0 k2 k3 k4 k5 k6 yold h x x2 x3 x4 (f64-vec-make n 0.0) 0 n) dr)
-                        (dense-eval-axpy k0 k2 k3 k4 k5 k6 yold h x x2 x3 x4 n ""))))))
-        (emit-teval te te-len (fx+ ti 1) told tnew dir k0 k2 k3 k4 k5 k6 yold ynew n
-                    (cons row rows) (cons tv ts) (fx+ nrows 1)))))
+                    (yold f64-vec) (ynew f64-vec) (n i64) (rows (list f64-vec)) (ts (list f64)) (nrows i64)
+                    (q0 f64-vec) (q1 f64-vec) (q2 f64-vec) (q3 f64-vec) (qok bool)) -> Out
+    (let ((tv (if (fx< ti te-len) (f64-vec-ref te ti) 0.0)))
+      (cond
+        ((or (fx>= ti te-len) (f64> (f64* dir (f64- tv tnew)) 0.0))
+         (vec ti nrows rows ts))
+        ((and (not qok) (fx>= n 4) (not (f64= tv tnew)))
+         (emit-teval te te-len ti told tnew dir k0 k2 k3 k4 k5 k6 yold ynew n rows ts nrows
+                     (f64-vec-axpy 1.0 k0 (f64-vec-make n 0.0))
+                     (f64-vec-axpy 1.3824689317781436 k6
+                       (f64-vec-axpy -1.3744241142186024 k5
+                         (f64-vec-axpy 2.5548038301849423 k4
+                           (f64-vec-axpy -3.7324019615885042 k3
+                             (f64-vec-axpy 4.023133379230305 k2 (f64-vec-axpy -2.8535800653862835 k0 (f64-vec-make n 0.0)))))))
+                     (f64-vec-axpy -3.764937863556287 k6
+                       (f64-vec-axpy 3.272657752246729 k5
+                         (f64-vec-axpy -6.399112377351017 k4
+                           (f64-vec-axpy 10.068970589843675 k3
+                             (f64-vec-axpy -6.249321565289 k2 (f64-vec-axpy 3.0717434641059005 k0 (f64-vec-make n 0.0)))))))
+                     (f64-vec-axpy 2.382468931778144 k6
+                       (f64-vec-axpy -1.7672812570757455 k5
+                         (f64-vec-axpy 3.5219323679207912 k4
+                           (f64-vec-axpy -5.685526961588504 k3
+                             (f64-vec-axpy 2.675424484351598 k2 (f64-vec-axpy -1.1270175653862835 k0 (f64-vec-make n 0.0)))))))
+                     t))
+        (t
+         (let* ((h (f64- tnew told))
+                (row (if (f64= tv tnew)
+                       ynew
+                       (let* ((x (f64/ (f64- tv told) h)) (x2 (f64* x x)) (x3 (f64* x2 x)) (x4 (f64* x3 x)))
+                         (if (fx< n 4)
+                           (mv-let (dr _d) (dense-loop k0 k2 k3 k4 k5 k6 yold h x x2 x3 x4 (f64-vec-make n 0.0) 0 n) dr)
+                           (dense-eval-axpy q0 q1 q2 q3 yold h x x2 x3 x4 ""))))))
+           (emit-teval te te-len (fx+ ti 1) told tnew dir k0 k2 k3 k4 k5 k6 yold ynew n
+                       (cons row rows) (cons tv ts) (fx+ nrows 1) q0 q1 q2 q3 qok))))))
 
   ;; Non-acyclic step growth factor after an accepted step (scipy when beta = 0, DOPRI5 PI otherwise).
   (def- accept-factor ((err f64) (errold f64) (beta f64) (tag str)) -> f64
@@ -301,7 +306,7 @@
              (if (fx> (fx* nr1 n) (oc/ode-max-out))
                (cons 4 out)
                (cons 0 (vec ti nr1 (cons y1 rows) (cons (f64- tn 0.0) ts)))))
-           (let* ((em (emit-teval te te-len ti tc tn (f64-vec-ref cfg 1) k0 k2 k3 k4 k5 k6 y y1 n rows ts nrows))
+           (let* ((em (emit-teval te te-len ti tc tn (f64-vec-ref cfg 1) k0 k2 k3 k4 k5 k6 y y1 n rows ts nrows k0 k0 k0 k0 nil))
                   (nr1 (at em 1)))
              (cond
                ((not (rows-finite-p (at em 2) (fx- nr1 nrows))) (cons 1 out))

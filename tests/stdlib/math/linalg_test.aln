@@ -347,6 +347,43 @@
     (assert-err (la/sym-eig asym) "sym-eig asymmetric")
     (assert-err (la/sym-eig (gen-mat 3 4 502)) "sym-eig rectangular")))
 
+;; Counts singular values strictly above tol (the mat-rank-tol rule) for the SVD oracle.
+(def- count-above ((s f64-vec) (tol f64) (i i64) (acc i64)) -> i64
+  (if (fx>= i (f64-vec-len s)) acc (count-above s tol (fx+ i 1) (if (f64> (f64-vec-ref s i) tol) (fx+ acc 1) acc))))
+
+;; Checks mat-rank, mat-rank-tol and mat-cond of a against the full svd's singular values bit for bit (exact under
+;; the power-of-two prescaling for normal-range data); mat-rank and mat-cond take the singular-values-only SVD path,
+;; while mat-rank-tol itself calls the full svd.
+(def- rank-cond-matches-svd ((a la/Matrix) (label str)) -> bool
+  (let* ((s (la/svdresult-s (ok-svd (la/svd a) label)))
+         (k (f64-vec-len s))
+         (mx (if (fx> (la/matrix-rows a) (la/matrix-cols a)) (la/matrix-rows a) (la/matrix-cols a)))
+         (rank (if (fx= k 0) 0 (count-above s (f64* (f64* (f64 mx) (la/mat-eps)) (f64-vec-ref s 0)) 0 0)))
+         (smin (f64-vec-ref s (fx- k 1)))
+         (cond-v (if (f64= smin 0.0) (f64/ 1.0 0.0) (f64/ (f64-vec-ref s 0) smin))))
+    (and (assert-true (fx= (ok-i (la/mat-rank a) label) rank) (cat "rank oracle " label))
+         (assert-true (fx= (ok-i (la/mat-rank-tol a 0.25) label) (count-above s 0.25 0 0)) (cat "rank-tol oracle " label))
+         (assert-true (f64= (ok-f (la/mat-cond a) label) cond-v) (cat "cond oracle " label)))))
+
+;; Rank and condition number equal their full-SVD values on square, tall (m > 2n QR route), wide, rank-deficient
+;; and degenerate shapes.
+(def- test-rank-cond-svd-oracle () -> bool
+  (let ((lowrank (lambda ((m i64) (n i64) (r i64) (seed i64)) -> la/Matrix
+                   (ok-m (la/mat-mul (gen-mat m r seed) (gen-mat r n (fx+ seed 1))) "lowrank"))))
+    (and (rank-cond-matches-svd (gen-mat 6 6 11) "6x6")
+         (rank-cond-matches-svd (gen-mat 40 7 12) "40x7 tall QR")
+         (rank-cond-matches-svd (gen-mat 9 7 13) "9x7 tall")
+         (rank-cond-matches-svd (gen-mat 7 40 14) "7x40 wide")
+         (rank-cond-matches-svd (gen-mat 5 9 15) "5x9 wide")
+         (rank-cond-matches-svd (funcall lowrank 30 12 4 16) "30x12 rank 4")
+         (rank-cond-matches-svd (funcall lowrank 10 25 3 18) "10x25 rank 3")
+         (rank-cond-matches-svd (gen-mat 1 1 20) "1x1")
+         (rank-cond-matches-svd (gen-mat 5 1 21) "5x1")
+         (rank-cond-matches-svd (gen-mat 1 6 22) "1x6")
+         (rank-cond-matches-svd (ok-m (la/mat-zeros 4 3) "zeros") "4x3 zeros")
+         (assert-true (fx= (ok-i (la/mat-rank (ok-m (la/mat-zeros 0 3) "0x3")) "rank 0x3") 0) "rank 0x3 == 0")
+         (assert-true (fx= (ok-i (la/mat-rank (ok-m (la/mat-zeros 3 0) "3x0")) "rank 3x0") 0) "rank 3x0 == 0"))))
+
 ;; Verifies thin SVD, mat-rank, and mat-cond across square, tall, wide, Hilbert, rank-deficient, and zero matrices.
 (def- test-svd-rank-cond () -> bool
   (let* ((check-svd
@@ -1486,6 +1523,7 @@
     (test-sym-eig-graded-and-subnormal)
     (test-steqr-direct-guards-and-overflow)
     (test-svd-rank-cond)
+    (test-rank-cond-svd-oracle)
     (test-hostile)
     (test-review-regressions)
     (test-qr-mixed-columns)

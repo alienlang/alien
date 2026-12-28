@@ -2,7 +2,7 @@
 ;;;
 ;;; Pure (`--strict-types --caps none`). The cases exercise sparse solvers, ODE integration, interpolation,
 ;;; and quadrature, including extreme floating-point inputs and fail-closed validation.
-;;; `main` returns "SCICOMP_REGRESS_OK checks=106 ALL_TESTS_PASSED" or the names of the failing checks; every check
+;;; `main` returns "SCICOMP_REGRESS_OK checks=112 ALL_TESTS_PASSED" or the names of the failing checks; every check
 ;;; is also callable on its own with `--call`.
 
 (import result :as res)
@@ -3582,6 +3582,129 @@
               (error "cubic grid failed"))))
     (check-ok (v (ind/interp-grid-at g (f64s 2.0 1.5 3.0) (i64s 0 1 0))) (near v 18.0 1.0e-12))))
 
+;; Folds the IEEE-754 bit patterns of v[i..) into a 64-bit FNV-style digest, so any one-bit change shows.
+(def- vec-bits-digest ((v &f64-vec) (i i64) (h int)) -> int
+  (if (fx>= i (f64-vec-len v))
+    h
+    (vec-bits-digest v (fx+ i 1) (u64* (u64-xor h (f64->bits (f64-vec-ref v i))) (u64 1099511628211)))))
+
+;; Coupled ring y'[i] = -0.5 y[i] + 0.7 y[i + 1 mod n] + 0.01 t, so every lane of the dense output differs.
+(def- ring-rhs-loop ((tt f64) (y &f64-vec) (out !f64-vec) (i i64) (n i64)) -> f64-vec
+  (if (fx>= i n)
+    out
+    (let ((nx (f64-vec-ref y (if (fx= (fx+ i 1) n) 0 (fx+ i 1)))))
+      (ring-rhs-loop tt y (f64-vec-set out i (f64+ (f64+ (f64* -0.5 (f64-vec-ref y i)) (f64* 0.7 nx)) (f64* 0.01 tt)))
+                     (fx+ i 1) n))))
+
+;; Ring right-hand side for the dense-output pins.
+(def- ring-rhs ((tt f64) (y f64-vec)) -> f64-vec
+  (ring-rhs-loop tt y (f64-vec-make (f64-vec-len y) 0.0) 0 (f64-vec-len y)))
+
+;; m evenly spaced output times from a to b inclusive.
+(def- even-grid ((out !f64-vec) (a f64) (b f64) (i i64) (m i64)) -> f64-vec
+  (if (fx>= i m)
+    out
+    (even-grid (f64-vec-set out i (f64+ a (f64* (f64- b a) (f64/ (f64 i) (f64 (fx- m 1)))))) a b (fx+ i 1) m)))
+
+;; Digest of an RK45 ring solve's output times, rows and evaluation count (Err maps to 0).
+(def- ring-dense-digest ((n i64) (t0 f64) (t1 f64) (te f64-vec)) -> int
+  (match (ode/ode-rk45 ring-rhs t0 t1 (even-grid (f64-vec-make n 0.0) 1.0 -1.0 0 n) te (ode/ode-opts 1.0e-7 1.0e-9))
+    ((res/Ok r) (vec-bits-digest (ode/oderesult-y r) 0
+                  (vec-bits-digest (ode/oderesult-t r) 0 (u64 (fx+ (ode/oderesult-nfev r) (fx* 7 (ode/oderesult-status r)))))))
+    ((res/Err _) (u64 0))))
+
+;; Pins RK45 dense output for n >= 4, where a step's Shampine coefficient vectors are shared by all of its t-eval
+;; lanes: dense forward and backward grids, a t1-only grid (no interior lane) and duplicate interior lanes.
+(def reg-ode-rk45-dense-shared-q () -> bool
+  (and (u64= (ring-dense-digest 4 0.0 10.0 (even-grid (f64-vec-make 200 0.0) 0.0 10.0 0 200)) (u64 7657248713171209779))
+       (u64= (ring-dense-digest 9 10.0 0.0 (even-grid (f64-vec-make 150 0.0) 10.0 0.0 0 150)) (u64 7263280806002786816))
+       (u64= (ring-dense-digest 5 0.0 10.0 (f64s 10.0)) (u64 1199207320398390277))
+       (u64= (ring-dense-digest 6 0.0 3.0 (f64s 0.5 1.25 1.25 1.25 2.0 3.0)) (u64 7401494168499143319))
+       (u64= (ring-dense-digest 3 0.0 10.0 (even-grid (f64-vec-make 50 0.0) 0.0 10.0 0 50)) (u64 16186791189426449917))))
+
+;; Independent 1-norm oracle: per-column |d| sums over the dense rows in ascending order, then their maximum.
+(def- dense-norm-one ((d &f64-vec) (rows i64) (cols i64) (j i64) (best f64)) -> f64
+  (if (fx>= j cols)
+    best
+    (let ((cs (dense-col-abs d cols j 0 rows 0.0)))
+      (dense-norm-one d rows cols (fx+ j 1) (if (f64> cs best) cs best)))))
+
+;; Sums |d[i, j]| for rows [i, rows) of column j in ascending row order.
+(def- dense-col-abs ((d &f64-vec) (cols i64) (j i64) (i i64) (rows i64) (acc f64)) -> f64
+  (if (fx>= i rows)
+    acc
+    (let ((x (f64-vec-ref d (fx+ (fx* i cols) j))))
+      (dense-col-abs d cols j (fx+ i 1) rows (if (f64= x 0.0) acc (f64+ acc (if (f64< x 0.0) (f64- 0.0 x) x)))))))
+
+;; True iff csr-norm 'one of the dense rows x cols buffer d equals the dense column-sum oracle bit for bit.
+(def- norm-one-matches? ((rows i64) (cols i64) (d f64-vec)) -> bool
+  (check-ok (a (sp/csr-from-dense rows cols d))
+    (check-ok (v (sp/csr-norm a 'one))
+      (u64= (f64->bits v) (f64->bits (dense-norm-one d rows cols 0 0.0))))))
+
+;; Pins csr-norm 'one (column sums in ascending row order) on signed, sparse, degenerate and overflowing inputs.
+(def reg-sparse-norm-one-columns () -> bool
+  (and (norm-one-matches? 4 3 (f64s -1.5 0.0 2.25 0.75 -3.0 0.0 0.0 0.5 -0.125 4.0 0.0 1.0e-300))
+       (norm-one-matches? 1 6 (f64s 0.0 -2.0 0.0 7.5 -0.0 1.0))
+       (norm-one-matches? 6 1 (f64s 0.1 -0.2 0.3 0.0 -0.4 0.5))
+       (norm-one-matches? 3 0 (f64-vec-make 0 0.0))
+       (norm-one-matches? 2 2 (f64-vec-make 4 0.0))
+       (check-ok (a (sp/csr-from-dense 2 2 (f64s 1.0e308 1.0 -1.0e308 2.0)))
+         (match (sp/csr-norm a 'one) ((res/Ok _) nil) ((res/Err e) (equal e "sparse: norm overflow"))))))
+
+;; Unwraps an Ok fixture or yields the zero digest.
+(defmacro check-ok-or-zero (binding body)
+  `(match ,(cadr binding) ((res/Ok ,(car binding)) ,body) ((res/Err _) (u64 0))))
+
+;; Digest of a BiCGSTAB solve's x, iteration count and status on an n x n nonsymmetric tridiagonal-plus-corner system.
+(def- bicg-digest ((n i64) (diag f64) (pre sym) (maxit i64)) -> int
+  (let* ((d (bicg-dense (f64-vec-make (fx* n n) 0.0) 0 n diag)))
+    (check-ok-or-zero (a (sp/csr-from-dense n n d))
+      (match (sp/sparse-bicgstab a (even-grid (f64-vec-make n 0.0) 1.0 2.0 0 n) (f64-vec-make n 0.0) pre
+                                 (sp/solve-opts 1.0e-10 0.0 maxit 20))
+        ((res/Ok r) (vec-bits-digest (sp/solveresult-x r) 0
+                      (u64 (fx+ (fx* 4 (sp/solveresult-iterations r)) (sp/solveresult-status r)))))
+        ((res/Err _) (u64 1))))))
+
+;; Fills a nonsymmetric matrix: diag on the diagonal, -1 below, 0.4 above, 0.3 in the top-right corner.
+(def- bicg-dense ((d !f64-vec) (k i64) (n i64) (diag f64)) -> f64-vec
+  (if (fx>= k (fx* n n))
+    d
+    (let* ((i (fx/ k n)) (j (fxmod k n))
+           (v (cond ((fx= i j) diag) ((fx= j (fx- i 1)) -1.0) ((fx= j (fx+ i 1)) 0.4)
+                    ((and (fx= i 0) (fx= j (fx- n 1))) 0.3) (t 0.0))))
+      (bicg-dense (f64-vec-set d k v) (fx+ k 1) n diag))))
+
+;; Pins BiCGSTAB (whose residual norm is carried between iterations) for each preconditioner, a maxiter stop and
+;; an indefinite system.
+(def reg-sparse-bicgstab-pins () -> bool
+  (and (u64= (bicg-digest 30 3.0 'none 200) (u64 13778029153391723886))
+       (u64= (bicg-digest 30 3.0 'jacobi 200) (u64 11258901197414284618))
+       (u64= (bicg-digest 30 3.0 'sgs 200) (u64 7324256966350855737))
+       (u64= (bicg-digest 40 2.0 'jacobi 3) (u64 5354857210047719452))
+       (u64= (bicg-digest 25 0.1 'none 300) (u64 1703482043063171035))))
+
+;; Pins csr-norm 'one's column accumulation order: [2^53, 1, 1] summed in ascending row order rounds to exactly
+;; 2^53 (bits ...696), while the reversed order would give 2^53 + 2 (bits ...697).
+(def reg-sparse-norm-one-row-order () -> bool
+  (check-ok (a (sp/csr-from-dense 3 1 (f64s 9007199254740992.0 1.0 1.0)))
+    (check-ok (v (sp/csr-norm a 'one)) (u64= (f64->bits v) (u64 4845873199050653696)))))
+
+;; A 1 x 2,000,000 matrix with one entry keeps csr-norm 'one's memory O(nnz + cols) in 4-byte CSC lanes (it must
+;; return 7.0 even under ALIEN_MAX_HEAP=12582912, where an 8-byte-per-column sum vector runs out of heap).
+(def reg-sparse-norm-one-wide () -> bool
+  (check-ok (a (sp/csr-from-coo 1 2000000 (i64s 0) (i64s 1999999) (f64s 7.0)))
+    (check-ok (v (sp/csr-norm a 'one)) (f64= v 7.0))))
+
+;; BiCGSTAB must test breakdown against the residual norm of the current iterate: on A = [[1, 2^-80], [2^-30, 1]],
+;; b = [1, 0] with rtol 1e-38 it converges (status 0) after 2 iterations, whereas a stale norm reports breakdown
+;; (status 2) after 1.
+(def reg-sparse-bicgstab-carried-norm () -> bool
+  (let ((e80 (f64/ 1.0 1208925819614629174706176.0)) (e30 (f64/ 1.0 1073741824.0)))
+    (check-ok (a (sp/csr-from-dense 2 2 (f64s 1.0 e80 e30 1.0)))
+      (check-ok (r (sp/sparse-bicgstab a (f64s 1.0 0.0) (f64-vec-make 2 0.0) 'none (sp/solve-opts 1.0e-38 0.0 100 20)))
+        (and (fx= (sp/solveresult-status r) 0) (fx= (sp/solveresult-iterations r) 2))))))
+
 ;; Runs the scicomp adversarial regression checks and returns the summary status string.
 (def main () -> str
   (let ((fails (tally-regressions
@@ -3605,7 +3728,9 @@
                 quad-extreme-error-floor quad-subnormal-underflow-zero quad-dblmax-tree-boundary
                 near-rel-nan-guard quad-mixed-cancel-scale spmv-grid2d-par8-edge spmv-grid2d-r2-guards ode-rk45-large-system spop-tampered-grid ode-rk45-coupled-retry
                 sparse-scale-boundary sparse-precond-subnormal ode-rk45-vec-stage-nonfinite
-                spline-binary-midpoint grid-batch-extent bicubic-batch-parity grid-strided-line)))
+                spline-binary-midpoint grid-batch-extent bicubic-batch-parity grid-strided-line ode-rk45-dense-shared-q
+                sparse-norm-one-columns sparse-bicgstab-pins sparse-norm-one-row-order sparse-norm-one-wide
+                sparse-bicgstab-carried-norm)))
     (if (null fails)
-      "SCICOMP_REGRESS_OK checks=106 ALL_TESTS_PASSED"
+      "SCICOMP_REGRESS_OK checks=112 ALL_TESTS_PASSED"
       (cat "SCICOMP_REGRESS_FAIL " (str (reverse fails))))))
