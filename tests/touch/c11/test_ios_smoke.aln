@@ -2,8 +2,8 @@
 ;;; iOS adapter (ext/touch/ios/am_ios_reconciler.c) and mock UIKit runtime
 ;;; (ext/touch/ios/AMUIKitMockRuntime.c). Retires ext/touch/ios/test_ios_smoke.c.
 
-;; Offsets, sizes, constants and signatures come from touch_abi.aln. ios_smoke_abi_emit.aln asserts every row that
-;; this test uses in the C it emits, which the runner builds in the same compiler invocation as the engine.
+;; The shared test ABI checks the offsets, sizes, constants and signatures from touch_abi.aln
+;; against the same headers and build flags as the engine.
 (import touch_abi :only (abi-off abi-size abi-const abi-field abi-set abi-get abi-word call-member extern-abi arg-u32 arg-i32 no-member))
 
 ;; ---- Libc allocators & memory ----
@@ -59,11 +59,10 @@
            (ch i64) (orig i64) (rest i64) (sg u32) (js u32)) -> void)
 (extern-c c-pw-scroll-to "am_pw_scroll_to" ((w c-ptr) (id u32) (tgt i64) (js u32)) -> void)
 
-;; ---- Emitted C (ios_smoke_abi_emit.aln): AMUIKitOps by value, preset addresses, foreign pthread ----
-(extern-c r-mock-ops "ios_smoke_mock_ops" ((o c-ptr)) -> void)
-(extern-c c-slab-preset "ios_smoke_slab_preset" ((id i32)) -> c-ptr)
-(extern-c c-wrong-thread-tap "ios_smoke_wrong_thread_tap"
-          ((h c-ptr) (nid u32) (hid u32) (ep u32) (ts u32)) -> i32)
+;; ---- Shared C ABI: AMUIKitOps by value, preset addresses, and foreign pthread entry ----
+(extern-c r-mock-ops "am_t_mock_ops" ((o c-ptr)) -> void)
+(extern-c c-slab-preset "am_t_slab_preset" ((id i32)) -> c-ptr)
+(extern-c c-wrong-thread-tap "am_t_offthread_tap" ((h c-ptr)) -> i32)
 
 ;; ---- Small error-string and C-buffer helpers ----
 
@@ -90,7 +89,7 @@
     (if (and (not (= p 0)) (fx> n 0)) (ffi-write-bytes p n s) nil)
     p))
 
-;; ---- Table accessors and direct calls that the emitted C used to forward ----
+;; ---- Table accessors and direct calls ----
 
 ;; A value cut to the narrow integer of a C signature, as the cast in the old C forwarder cut it. A value that is
 ;; not a uint32_t is an error, as it was when the forwarder took one.
@@ -724,7 +723,7 @@
           (progn (xfree w) (xfree p) "guard host")
           (let* ((n0 (make-full-patch w p t nil))
                  (r0 (if (fx>= n0 0) (apply-patch h p n0 1) (cons -7 0)))
-                 (trc (if (and (fx>= n0 0) (fx= (car r0) 0)) (c-wrong-thread-tap h 1 1 1 0) -999))
+                 (trc (if (and (fx>= n0 0) (fx= (car r0) 0)) (c-wrong-thread-tap h) -999))
                  (old-gen (c-host-env-gen h))
                  (before (c-mock-u32 m 1))
                  (irc (c-host-inv-env h))
@@ -1082,8 +1081,8 @@
 
 ;; Verify COMPACT counter tier, FEED pulse tier, and UI_V1 lifecycle tier.
 (def- test-slab-tiers-live ((m int) (counter-path str) (pulse-path str)) -> str (!io !fs !fs-ro !ffi)
-  (let* ((compact (c-slab-preset 0))
-         (feed (c-slab-preset 1))
+  (let* ((compact (c-slab-preset 1))
+         (feed (c-slab-preset 2))
          (hc (boot-ambc m counter-path 0 compact)))
     (if (= hc 0)
       "compact boot"
@@ -1129,7 +1128,7 @@
     (if (= bad 0)
       "bad slab alloc"
       (progn
-        (c-memcpy bad (c-slab-preset 0) ssz)
+        (c-memcpy bad (c-slab-preset 1) ssz)
         (c-slab-set-snap bad 4097)
         (let ((ops (mock-ops)))
           (if (= ops 0)

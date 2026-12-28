@@ -115,17 +115,11 @@
       (progn (print "[SKIP] iOS mock-host suite: clang not found") 0)
       (ios-suite-with-clang dir assets clang-opt))))
 
-;; Emit ios_smoke_abi.c and compile Pure-Alien tests/touch/c11/test_ios_smoke.aln into dir; returns (rc . srcs).
-(def- ios-smoke-prepare ((dir str)) -> (pair i64 (list str)) (!io !exec !fs-ro)
-  (let* ((shim-c (cat dir "/ios_smoke_abi.c"))
-         (obj (cat dir "/test_ios_smoke.o"))
-         (e1 (run "Emit iOS smoke C-ABI boundary forwarder"
-               (list "build/alien-run" "--no-cache" "--lib-dir" "lib"
-                     "tests/touch/c11/ios_smoke_abi_emit.aln" shim-c)))
-         (e2 (if (= e1 0)
-               (build-aln-obj "iOS smoke" "tests/touch/c11/test_ios_smoke.aln" "ffi,io,fs,fs-ro" obj)
-               1)))
-    (cons (+ e1 e2) (list obj shim-c))))
+;; Compile the Alien smoke tests and use the shared tracked ABI bridge in every native build.
+(def- ios-smoke-prepare ((dir str)) -> (pair i64 (list str)) (!io !exec)
+  (let* ((obj (cat dir "/test_ios_smoke.o"))
+         (rc (build-aln-obj "iOS smoke" "tests/touch/c11/test_ios_smoke.aln" "ffi,io,fs,fs-ro" obj)))
+    (cons rc (list "-DAM_TEST_WITH_IOS" "-DAM_TEST_WITH_PTHREAD" obj "tests/touch/touch_test_abi.c"))))
 
 ;; Core iOS suite body (dev + release mocks + ASan + cross) using resolved clang.
 (def- ios-suite-with-clang ((dir str) (assets str) (clang str))
@@ -658,7 +652,6 @@
       "tests/touch/leaf_s/ios_uikit_leaf_s_fixtures_b.aln"
       "tests/touch/leaf_s/ios_uikit_parity_refs.aln"
       "tests/touch/leaf_s/ios_uikit_leaf_s_fixtures_c.aln" "tests/touch/leaf_s/ios_uikit_leaf_s_fixtures_d.aln"
-      "tests/touch/c11/ios_smoke_abi_emit.aln"
       "tests/touch/c11/test_ios_smoke.aln"
       "tests/touch/leaf_s/test_jni_leaf_s.aln"
       "tests/touch/leaf_s/test_android_sdk_leaf_s.aln"

@@ -2,17 +2,13 @@
 ;;;
 ;;; The tests read and write AmApp, AmExecCtx, AmMockUIKit and other engine structs directly, and call C functions through
 ;;; their real signatures. The offsets, sizes, constants and signatures that they need for this come from this table, through
-;;; the macros below. ../touch_test_abi.c asserts the same rows against the headers with the compiler and flags that build it,
-;;; and ios_smoke_abi_emit.aln asserts the rows of the iOS smoke test in the C that it emits for that test, because the smoke
-;;; test links no touch_test_abi.c and the emitted C is built in the same compiler invocation as the engine it links with.
-;;; touch_abi_check.aln compares the table with both texts and builds the assertions in every mode that uses them.
+;;; the macros below. ../touch_test_abi.c asserts the same rows against the headers with the compiler and flags that build it.
+;;; touch_abi_check.aln compares the table with the active assertions and compiles them in each supported mode.
 ;;;
 ;;; Types: u8 u16 i16 u32 i32 u64 i64 size f64 bool void, "Name" for a C type of that name, (enum "Name"), (* T),
 ;;; (*c T) for a pointer to const T, and (fn ret arg ...) for a function pointer.
 ;;; A condition says which builds have the thing: nil (all), dev (not release), vm (not AOT-only) or both (dev and vm). A row
 ;;; for the Phase 0 build, which has only the inline helpers and frozen constants, says phase0, or all if others have it too.
-;;; A row that only the iOS smoke test needs, and that only its emitted C asserts, says smoke, as a condition or at the end
-;;; of a member. Its programs are dev and release builds, so a smoke row is in both.
 
 (module touch_abi
   (export abi-table abi-off abi-size abi-const abi-field abi-set abi-get abi-word abi-put call-abi call-member extern-abi
@@ -90,7 +86,7 @@
       ("AmVarListWindow" nil 40 ("window_origin_y_q4" 8 i64) ("content_h_q4" 16 i64) ("clamped_scroll_q4" 32 i64))
       ("AmAppStats" nil 32 ("frame_arena_peak" 8 u32))
       ("AmPatchEnvelope" nil 72
-       ("pending_token" 0 u64) ("measure_env_gen" 12 u32 smoke) ("patch_bytes" 16 (*c u8)) ("patch_len" 24 u32))
+       ("pending_token" 0 u64) ("measure_env_gen" 12 u32) ("patch_bytes" 16 (*c u8)) ("patch_len" 24 u32))
       ("AmVNodeObj" nil 152
        ("lazy_max_overscan" 42 u16) ("scroll_target_y_q4" 48 i64) ("style" 64 "AmLayoutStyle")
        ("props" 128 (* "AmPropEntry"))
@@ -143,29 +139,29 @@
     '(("AmMockUIKit" nil 1911104
        ("views[0]" 0 "AmMockView") ("next_slot" 1902596 u32) ("live_count" 1902600 u32) ("root_id" 1902604 u32)
        ("mutation_calls" 1902608 u32) ("reset_calls" 1902612 u32) ("measure_calls" 1902616 u32)
-       ("last_insert_order" 1902620 u32 smoke) ("last_frame_order" 1902624 u32 smoke) ("present_order" 1902628 u32 smoke)
+       ("last_insert_order" 1902620 u32) ("last_frame_order" 1902624 u32) ("present_order" 1902628 u32)
        ("presentation[0].screen_id" 1902632 u32) ("presentation[0].root_node_id" 1902636 u32)
-       ("presentation[0].pres_kind" 1902640 u8) ("presentation[0].title_utf8" 1902648 (*c u8) smoke)
+       ("presentation[0].pres_kind" 1902640 u8) ("presentation[0].title_utf8" 1902648 (*c u8))
        ("presentation[0].title_len" 1902656 u16) ("presentation_depth" 1911080 u8)
        ("fail_on_mutation_n" 1911084 u32) ("destroy_host_on_next_set_frame" 1911088 bool)
        ("host_for_reentrant_destroy" 1911096 (* "AmIosHost")))
       ("AmMockView" nil 3696
        ("alive" 0 bool) ("node_id" 4 u32) ("kind" 8 (enum "AmViewKind")) ("parent_id" 12 u32) ("children[0]" 16 u32)
        ("child_count" 1040 u32) ("x_q4" 1044 i32) ("y_q4" 1048 i32) ("w_q4" 1052 i32) ("h_q4" 1056 i32)
-       ("props[0]" 1060 i32) ("bg_rgba" 1192 i32 smoke) ("fg_rgba" 1196 i32 smoke) ("font_size_q4" 1200 i32 smoke)
+       ("props[0]" 1060 i32) ("bg_rgba" 1192 i32) ("fg_rgba" 1196 i32) ("font_size_q4" 1200 i32)
        ("enabled" 1204 i32) ("text[0]" 1208 u8) ("placeholder[0]" 2232 u8) ("text_len" 3256 u16)
        ("placeholder_len" 3258 u16) ("native_kind[0]" 3260 u8) ("native_kind_len" 3326 u16) ("native_config[0]" 3328 u8)
        ("native_config_len" 3456 u16) ("handlers[0]" 3460 u32) ("handler_epoch[0]" 3536 u32) ("tap_handler_id" 3612 u32)
        ("tap_view_epoch" 3616 u32) ("list_id" 3620 u32) ("total" 3624 u32) ("first" 3628 u32) ("end" 3632 u32)
-       ("scroll_gen" 3636 u32) ("jump_seq" 3640 u32) ("bind_incarnation" 3648 u64) ("item_h_q4" 3656 i32 smoke)
-       ("content_h_q4" 3664 i64 smoke) ("logical_base_y_q4" 3672 i64) ("window_origin_y_q4" 3680 i64 smoke)
+       ("scroll_gen" 3636 u32) ("jump_seq" 3640 u32) ("bind_incarnation" 3648 u64) ("item_h_q4" 3656 i32)
+       ("content_h_q4" 3664 i64) ("logical_base_y_q4" 3672 i64) ("window_origin_y_q4" 3680 i64)
        ("scroll_y_q4" 3688 i64))
       ("AmIosPresentation" nil 32)
       ("AmNativeServiceArgs" nil 10016
        ("has_title" 0 bool) ("has_text" 1 bool) ("has_url" 2 bool) ("text[0]" 136 u8) ("text_len" 7944 size))
       ("AMUIKitOps" nil 136
        ("reset_all" 0 (fn i32 (* void))) ("create_view" 8 (fn i32 (* void) u32 (enum "AmViewKind")))
-       ("set_frame" 56 (fn i32 (* void) u32 i32 i32 i32 i32)) ("set_prop_i32" 64 (fn i32 (* void) u32 u16 i32) smoke)
+       ("set_frame" 56 (fn i32 (* void) u32 i32 i32 i32 i32)) ("set_prop_i32" 64 (fn i32 (* void) u32 u16 i32))
        ("set_prop_str" 72 (fn i32 (* void) u32 u16 (*c u8) u16))
        ("unset_prop" 80 (fn i32 (* void) u32 u16))
        ("measure_text" 96 (fn i32 (* void) u16 u16 i32 i32 u16 (*c u8) u16 (* i32) (* i32))))
@@ -189,7 +185,7 @@
   (def- const-rows () -> (list any)
     '(("AM_ERR_INVALID" nil -1) ("AM_ERR_BUSY" nil -21) ("AM_IOS_MAX_PRESENT_DEPTH" nil 8) ("AM_MOCK_MAX_VIEWS" nil 512)
       ("AM_MOCK_MAX_CHILDREN" nil 256) ("AM_EV_KIND_MAX_UI" nil 18) ("AM_PROP_FOCUSED" all 32) ("sizeof(void *)" nil 8)
-      ("sizeof(bool)" smoke 1)
+      ("sizeof(bool)" nil 1)
       ("AM_STATUS_MEASURE_PENDING" nil 1) ("AM_STATUS_PATCH_PENDING" nil 2) ("AM_ERR_OVERFLOW" nil -2)
       ("AM_ERR_SHIFT" nil -4) ("AM_ERR_FUEL" nil -5) ("AM_ERR_STACK" nil -6) ("AM_ERR_OOM" nil -7)
       ("AM_ERR_SCHEMA_MISMATCH" nil -10) ("AM_ERR_NO_ROW_RENDERER" nil -12) ("AM_ERR_EPOCH_EXHAUSTED" nil -18)
@@ -246,10 +242,10 @@
       ("am_app_hot_reload_authenticated" dev i32 (* "AmApp") (* "AmReloadAuth") (*c u8) size (*c u8) size
        (* "AmPatchEnvelope") (* "AmMeasureEnvelope") (* u8))
       ("am_ios_host_create" nil (* "AmIosHost") u32 (*c "AMUIKitOps") (* void))
-      ("am_ios_host_create_with_config" smoke (* "AmIosHost") u32 (*c "AMUIKitOps") (* void) (*c "AmSlabConfig"))
+      ("am_ios_host_create_with_config" nil (* "AmIosHost") u32 (*c "AMUIKitOps") (* void) (*c "AmSlabConfig"))
       ("am_ios_host_create_with_config_profile" nil (* "AmIosHost") u32 u32 (*c "AMUIKitOps") (* void) (*c "AmSlabConfig"))
-      ("am_ios_host_apply_patch" smoke i32 (* "AmIosHost") (*c "AmPatchEnvelope") (* bool))
-      ("am_ios_host_get_scroll_state" smoke i32 (*c "AmIosHost") u32 (* u64) (* u32) (* u32) (* i64) (* bool))
+      ("am_ios_host_apply_patch" nil i32 (* "AmIosHost") (*c "AmPatchEnvelope") (* bool))
+      ("am_ios_host_get_scroll_state" nil i32 (*c "AmIosHost") u32 (* u64) (* u32) (* u32) (* i64) (* bool))
       ("am_ios_host_send_text_change" nil i32 (* "AmIosHost") u32 u32 u32 u32 (*c u8) u16 u32)
       ("am_ios_host_send_text_submit" nil i32 (* "AmIosHost") u32 u32 u32 u32 (*c u8) u16 u32)
       ("am_ios_host_send_pan" nil i32 (* "AmIosHost") u32 u32 u32 i32 i32 i16 i16 u32 u32)

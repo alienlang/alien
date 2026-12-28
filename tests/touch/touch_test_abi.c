@@ -1,13 +1,5 @@
-/*
- * tests/touch/touch_test_abi.c -- C side of the Pure-Alien touch test suites.
- * The suites read and write engine structs and call exported functions
- * directly, by the offsets and signatures in c11/touch_abi.aln. What is here
- * needs a C compiler: static inline helpers, structs passed by value, thread
- * entry points, addresses of C data, build flags and libc macros. The static
- * assertions hold every offset, size, constant and signature of that table
- * against the headers, with the compiler and flags that build this file.
- * c11/touch_abi_check.aln compares their text with the table.
- */
+/* Shared C ABI boundary for the Alien Touch tests. c11/touch_abi_check.aln
+ * compares these compiler assertions against the table in c11/touch_abi.aln. */
 #ifdef AM_TEST_WITH_POSIX
 #define _GNU_SOURCE
 #else
@@ -25,14 +17,23 @@
 
 typedef uint8_t u8; typedef uint16_t u16; typedef uint32_t u32; typedef uint64_t u64;
 typedef int16_t i16; typedef int32_t i32; typedef int64_t i64;
-/* S: size of a type. M: offset and type of a member. FN: signature. C: constant. */
+/* Report active rows without compiling them when the Alien checker asks for facts. */
+#ifdef AM_TEST_ABI_FACTS
+#define S(...) "S " #__VA_ARGS__
+#define M(...) "M " #__VA_ARGS__
+#define FN(...) "FN " #__VA_ARGS__
+#define C(...) "C " #__VA_ARGS__
+#define AM_T_FN(...) "FN " #__VA_ARGS__
+#else
 #define S(t, n) _Static_assert(sizeof(t) == (n), "sizeof " #t);
 #define M(t, m, o, ...) _Static_assert(offsetof(t, m) == (o) && _Generic(((t *)0)->m, __VA_ARGS__: 1, default: 0), #t "." #m);
+#define FN(f, r, ...) _Static_assert(_Generic(&f, r (*)(__VA_ARGS__): 1, default: 0), #f);
+#define C(e, v) _Static_assert((e) == (v), #e);
+#define AM_T_FN(f, ...) FN(f, __VA_ARGS__) if (strcmp(name, #f) == 0) return (AmTFn)f;
+#endif
 /* AmApp fields other than bool, which is a macro itself, and the u32 fields of AmSlabConfig. */
 #define A(m, o, ...) M(AmApp, m, o, __VA_ARGS__)
 #define K(m, o) M(AmSlabConfig, m, o, u32)
-#define FN(f, r, ...) _Static_assert(_Generic(&f, r (*)(__VA_ARGS__): 1, default: 0), #f);
-#define C(e, v) _Static_assert((e) == (v), #e);
 
 #ifndef AM_TEST_ONLY_ANIM
 #include "am_aot_rt.h"
@@ -64,7 +65,6 @@ int32_t am_t_lazy_covered(int64_t sy, int64_t vh, int64_t ih, int64_t wb, int64_
 /* am_t_fn returns the C function of that name: a static inline helper, or an
  * entry point that some builds leave out. NULL where this build has none. */
 typedef void (*AmTFn)(void);
-#define AM_T_FN(f, ...) FN(f, __VA_ARGS__) if (strcmp(name, #f) == 0) return (AmTFn)f;
 #endif
 
 #if !defined(AM_TEST_ONLY_ANIM) && !defined(AM_TEST_ONLY_PHASE0)
@@ -75,6 +75,7 @@ typedef void (*AmTFn)(void);
 #include "am_primitives.h"
 #ifdef AM_TEST_WITH_PTHREAD
 #include <pthread.h>
+#include <stdlib.h>
 #endif
 #ifdef AM_TEST_WITH_IOS
 #include "am_ios_reconciler.h"
@@ -134,19 +135,18 @@ K(frame_arena_bytes, 0) K(state_nursery_bytes, 4) K(old_gen_bytes, 8) K(layout_s
 K(patch_buf_bytes, 16) K(effect_buf_bytes, 20) K(tree_snapshot_bytes, 24) K(mmq_buf_bytes, 28) K(mcache_slots, 32)
 K(mcache_max_entries, 36) K(mcache_pool_bytes, 40) K(reload_amst_bytes, 44) K(bc_max_bytes, 48) K(bc_max_consts, 52)
 K(bc_max_strs, 56) K(code_str_arena_bytes, 60) K(bc_verify_scratch_bytes, 64)
-M(AmVNodeObj, lazy_max_overscan, 42, u16)
-M(AmVNodeObj, scroll_target_y_q4, 48, i64) M(AmVNodeObj, style, 64, AmLayoutStyle) M(AmVNodeObj, props, 128, AmPropEntry *)
-A(turn, 195520, AmTurn) M(AmVNodeObj, kind, 8, u8) M(AmVNodeObj, prop_count, 9, u8)
-M(AmVNodeObj, bind_count, 10, u8) M(AmVNodeObj, flags, 11, u8) M(AmVNodeObj, child_count, 12, u32)
-M(AmVNodeObj, key, 16, i64) M(AmVNodeObj, field_id, 24, u32) M(AmVNodeObj, list_id, 28, u32)
-M(AmVNodeObj, lazy_total_items, 32, u32) M(AmVNodeObj, lazy_item_h_q4, 36, i32) M(AmVNodeObj, lazy_base_overscan, 40, u16)
-M(AmVNodeObj, scroll_jump_seq, 56, u32) M(AmVNodeObj, binds, 136, AmBindEntry *) M(AmVNodeObj, children, 144, u64 *)
-M(AmLayoutStyle, w_q4, 0, i32) M(AmLayoutStyle, h_q4, 4, i32) M(AmLayoutStyle, min_w_q4, 8, i32)
-M(AmLayoutStyle, max_w_q4, 12, i32) M(AmLayoutStyle, min_h_q4, 16, i32) M(AmLayoutStyle, max_h_q4, 20, i32)
-M(AmLayoutStyle, pad_top_q4, 24, i32) M(AmLayoutStyle, pad_right_q4, 28, i32) M(AmLayoutStyle, pad_bot_q4, 32, i32)
-M(AmLayoutStyle, pad_left_q4, 36, i32) M(AmLayoutStyle, gap_q4, 40, i32) M(AmLayoutStyle, flex_grow, 44, i32)
-M(AmLayoutStyle, flex_shrink, 48, i32) M(AmLayoutStyle, flex_basis_q4, 52, i32) M(AmLayoutStyle, align_items, 56, u8)
-M(AmLayoutStyle, justify, 57, u8) M(AmLayoutStyle, align_self, 58, u8) M(AmLayoutStyle, layout_flags, 59, u8)
+A(turn, 195520, AmTurn)
+#define VN(m, o, ...) M(AmVNodeObj, m, o, __VA_ARGS__)
+VN(kind, 8, u8) VN(prop_count, 9, u8) VN(bind_count, 10, u8) VN(flags, 11, u8) VN(child_count, 12, u32)
+VN(key, 16, i64) VN(field_id, 24, u32) VN(list_id, 28, u32) VN(lazy_total_items, 32, u32) VN(lazy_item_h_q4, 36, i32)
+VN(lazy_base_overscan, 40, u16) VN(lazy_max_overscan, 42, u16) VN(scroll_target_y_q4, 48, i64) VN(scroll_jump_seq, 56, u32)
+VN(style, 64, AmLayoutStyle) VN(props, 128, AmPropEntry *) VN(binds, 136, AmBindEntry *) VN(children, 144, u64 *)
+#define STYLE(m, o) M(AmLayoutStyle, m, o, i32)
+STYLE(w_q4, 0) STYLE(h_q4, 4) STYLE(min_w_q4, 8) STYLE(max_w_q4, 12) STYLE(min_h_q4, 16) STYLE(max_h_q4, 20)
+STYLE(pad_top_q4, 24) STYLE(pad_right_q4, 28) STYLE(pad_bot_q4, 32) STYLE(pad_left_q4, 36) STYLE(gap_q4, 40)
+STYLE(flex_grow, 44) STYLE(flex_shrink, 48) STYLE(flex_basis_q4, 52)
+M(AmLayoutStyle, align_items, 56, u8) M(AmLayoutStyle, justify, 57, u8)
+M(AmLayoutStyle, align_self, 58, u8) M(AmLayoutStyle, layout_flags, 59, u8)
 M(AmBindEntry, ev_kind, 0, u8) M(AmBindEntry, handler_id, 4, u32) S(AmTurn, 2264) S(AmCodeSlot, 176)
 S(AmPropEntry, 16) S(AmTNode, 144) S(AmTreeHdr, 64) S(AmTPresent, 16) S(AmPatchEnvelope, 72)
 S(AmMeasureEnvelope, 32) S(AmAotVTable, 72) S(AmStructObj, 16) S(AmPairObj, 24)
@@ -187,13 +187,13 @@ M(AmAotVTable, schema_desc_len, 24, u32) M(AmAotVTable, fn_view, 48, i32 (*)(AmE
 M(AmAotVTable, fn_render_row, 56, i32 (*)(AmExecCtx *, u64, i64, i64, u64 *))
 S(AmPw, 24) M(AmPw, buf, 0, u8 *) M(AmPw, cap, 8, u32) M(AmPw, len, 12, u32) M(AmPw, ops, 16, u32)
 M(AmPw, count_only, 20, bool) M(AmPw, overflow, 21, bool)
-M(AmPatchEnvelope, patch_bytes, 16, const u8 *) M(AmPatchEnvelope, patch_len, 24, u32)
+M(AmPatchEnvelope, measure_env_gen, 12, u32) M(AmPatchEnvelope, patch_bytes, 16, const u8 *) M(AmPatchEnvelope, patch_len, 24, u32)
 S(AmEvRec, 64) M(AmEvRec, kind, 0, u8) M(AmTNode, key, 0, i64) A(turn.vp.safe_top, 195572, i32)
 A(turn.vp.keyboard_bot, 195592, i32) FN(am_reconcile_recovery, i32, AmApp *)
 FN(am_rt_struct_pred, u64, AmExecCtx *, u64, u32, i32 *)
 FN(am_insets_admit, i32, AmApp *, const AmEvRec *, const AmEvRec *)
 S(AmTurnState, 4) S(AmViewKind, 4) M(AmEfWriter, count, 16, u32) M(AmCodeSlot, bc, 48, u8 *) M(AmCodeSlot, consts, 128, u64 *)
-C(AM_ERR_INVALID, -1) C(AM_ERR_BUSY, -21) C(AM_EV_KIND_MAX_UI, 18) C(AM_PROP_FOCUSED, 32) C(sizeof(void *), 8)
+C(AM_ERR_INVALID, -1) C(AM_ERR_BUSY, -21) C(AM_EV_KIND_MAX_UI, 18) C(AM_PROP_FOCUSED, 32) C(sizeof(void *), 8) C(sizeof(bool), 1)
 FN(am_amev_write_header, i32, u8 *, size_t, u16, u32, u32, u32) FN(am_amef_add, i32, AmEfWriter *, u32, u8, const u8 *, u32)
 FN(am_ammq_write_header, i32, u8 *, u16, u64, u32, u32) FN(am_ammr_write_header, i32, u8 *, size_t, u16, u64, u32, u32)
 FN(am_pw_finish, void, AmPw *, u16, u32, u32) FN(am_pw_create, void, AmPw *, u32, u8)
@@ -213,35 +213,40 @@ M(AmDevTape, ev_off[0], 196632, u32) M(AmDevTape, ev_len[0], 196888, u32) M(AmDe
 C(sizeof(((AmDevTape *)0)->ckpt_amst), 65536) C(sizeof(((AmDevTape *)0)->ev_buf), 65536)
 #endif
 #ifdef AM_TEST_WITH_IOS
+#define MOCK(m, o, ...) M(AmMockUIKit, m, o, __VA_ARGS__)
+#define VIEW(m, o, ...) M(AmMockView, m, o, __VA_ARGS__)
 S(AmMockUIKit, 1911104) S(AmMockView, 3696) S(AmIosPresentation, 32) S(AmNativeServiceArgs, 10016) S(AMUIKitOps, 136)
-M(AmMockUIKit, views[0], 0, AmMockView) M(AmMockUIKit, next_slot, 1902596, u32) M(AmMockUIKit, live_count, 1902600, u32)
-M(AmMockUIKit, root_id, 1902604, u32) M(AmMockUIKit, mutation_calls, 1902608, u32) M(AmMockUIKit, reset_calls, 1902612, u32)
-M(AmMockUIKit, measure_calls, 1902616, u32) M(AmMockUIKit, presentation[0].screen_id, 1902632, u32)
-M(AmMockUIKit, presentation[0].root_node_id, 1902636, u32) M(AmMockUIKit, presentation[0].pres_kind, 1902640, u8)
-M(AmMockUIKit, presentation[0].title_len, 1902656, u16) M(AmMockUIKit, presentation_depth, 1911080, u8)
-M(AmMockUIKit, fail_on_mutation_n, 1911084, u32) M(AmMockUIKit, destroy_host_on_next_set_frame, 1911088, bool)
-M(AmMockUIKit, host_for_reentrant_destroy, 1911096, AmIosHost *) M(AmMockView, alive, 0, bool) M(AmMockView, node_id, 4, u32)
-M(AmMockView, kind, 8, AmViewKind) M(AmMockView, parent_id, 12, u32) M(AmMockView, children[0], 16, u32)
-M(AmMockView, child_count, 1040, u32) M(AmMockView, x_q4, 1044, i32) M(AmMockView, y_q4, 1048, i32)
-M(AmMockView, w_q4, 1052, i32) M(AmMockView, h_q4, 1056, i32) M(AmMockView, props[0], 1060, i32)
-M(AmMockView, enabled, 1204, i32) M(AmMockView, text[0], 1208, u8) M(AmMockView, placeholder[0], 2232, u8)
-M(AmMockView, text_len, 3256, u16) M(AmMockView, placeholder_len, 3258, u16) M(AmMockView, native_kind[0], 3260, u8)
-M(AmMockView, native_kind_len, 3326, u16) M(AmMockView, native_config[0], 3328, u8)
-M(AmMockView, native_config_len, 3456, u16) M(AmMockView, handlers[0], 3460, u32) M(AmMockView, handler_epoch[0], 3536, u32)
-M(AmMockView, tap_handler_id, 3612, u32) M(AmMockView, tap_view_epoch, 3616, u32) M(AmMockView, list_id, 3620, u32)
-M(AmMockView, total, 3624, u32) M(AmMockView, first, 3628, u32) M(AmMockView, end, 3632, u32)
-M(AmMockView, scroll_gen, 3636, u32) M(AmMockView, jump_seq, 3640, u32) M(AmMockView, bind_incarnation, 3648, u64)
-M(AmMockView, logical_base_y_q4, 3672, i64) M(AmMockView, scroll_y_q4, 3688, i64) M(AmNativeServiceArgs, has_title, 0, bool)
+MOCK(views[0], 0, AmMockView) MOCK(next_slot, 1902596, u32) MOCK(live_count, 1902600, u32) MOCK(root_id, 1902604, u32)
+MOCK(mutation_calls, 1902608, u32) MOCK(reset_calls, 1902612, u32) MOCK(measure_calls, 1902616, u32)
+MOCK(last_insert_order, 1902620, u32) MOCK(last_frame_order, 1902624, u32) MOCK(present_order, 1902628, u32)
+MOCK(presentation[0].screen_id, 1902632, u32) MOCK(presentation[0].root_node_id, 1902636, u32)
+MOCK(presentation[0].pres_kind, 1902640, u8) MOCK(presentation[0].title_utf8, 1902648, const u8 *)
+MOCK(presentation[0].title_len, 1902656, u16) MOCK(presentation_depth, 1911080, u8) MOCK(fail_on_mutation_n, 1911084, u32)
+M(AmMockUIKit, destroy_host_on_next_set_frame, 1911088, bool) MOCK(host_for_reentrant_destroy, 1911096, AmIosHost *)
+M(AmMockView, alive, 0, bool) VIEW(node_id, 4, u32) VIEW(kind, 8, AmViewKind) VIEW(parent_id, 12, u32) VIEW(children[0], 16, u32)
+VIEW(child_count, 1040, u32) VIEW(x_q4, 1044, i32) VIEW(y_q4, 1048, i32) VIEW(w_q4, 1052, i32) VIEW(h_q4, 1056, i32)
+VIEW(props[0], 1060, i32) VIEW(bg_rgba, 1192, i32) VIEW(fg_rgba, 1196, i32) VIEW(font_size_q4, 1200, i32)
+VIEW(enabled, 1204, i32) VIEW(text[0], 1208, u8) VIEW(placeholder[0], 2232, u8)
+VIEW(text_len, 3256, u16) VIEW(placeholder_len, 3258, u16) VIEW(native_kind[0], 3260, u8) VIEW(native_kind_len, 3326, u16)
+VIEW(native_config[0], 3328, u8) VIEW(native_config_len, 3456, u16) VIEW(handlers[0], 3460, u32) VIEW(handler_epoch[0], 3536, u32)
+VIEW(tap_handler_id, 3612, u32) VIEW(tap_view_epoch, 3616, u32) VIEW(list_id, 3620, u32) VIEW(total, 3624, u32)
+VIEW(first, 3628, u32) VIEW(end, 3632, u32) VIEW(scroll_gen, 3636, u32) VIEW(jump_seq, 3640, u32) VIEW(bind_incarnation, 3648, u64)
+VIEW(item_h_q4, 3656, i32) VIEW(content_h_q4, 3664, i64) VIEW(logical_base_y_q4, 3672, i64)
+VIEW(window_origin_y_q4, 3680, i64) VIEW(scroll_y_q4, 3688, i64) M(AmNativeServiceArgs, has_title, 0, bool)
 M(AmNativeServiceArgs, has_text, 1, bool) M(AmNativeServiceArgs, has_url, 2, bool) M(AmNativeServiceArgs, text[0], 136, u8)
 M(AmNativeServiceArgs, text_len, 7944, size_t) M(AMUIKitOps, reset_all, 0, i32 (*)(void *))
 M(AMUIKitOps, create_view, 8, i32 (*)(void *, u32, AmViewKind))
 M(AMUIKitOps, set_frame, 56, i32 (*)(void *, u32, i32, i32, i32, i32))
+M(AMUIKitOps, set_prop_i32, 64, i32 (*)(void *, u32, u16, i32))
 M(AMUIKitOps, set_prop_str, 72, i32 (*)(void *, u32, u16, const u8 *, u16))
 M(AMUIKitOps, unset_prop, 80, i32 (*)(void *, u32, u16))
 M(AMUIKitOps, measure_text, 96, i32 (*)(void *, u16, u16, i32, i32, u16, const u8 *, u16, i32 *, i32 *))
 C(AM_IOS_MAX_PRESENT_DEPTH, 8) C(AM_MOCK_MAX_VIEWS, 512) C(AM_MOCK_MAX_CHILDREN, 256)
 FN(am_ios_host_create, AmIosHost *, u32, const AMUIKitOps *, void *)
+FN(am_ios_host_create_with_config, AmIosHost *, u32, const AMUIKitOps *, void *, const AmSlabConfig *)
 FN(am_ios_host_create_with_config_profile, AmIosHost *, u32, u32, const AMUIKitOps *, void *, const AmSlabConfig *)
+FN(am_ios_host_apply_patch, i32, AmIosHost *, const AmPatchEnvelope *, bool *)
+FN(am_ios_host_get_scroll_state, i32, const AmIosHost *, u32, u64 *, u32 *, u32 *, i64 *, bool *)
 FN(am_ios_host_send_text_change, i32, AmIosHost *, u32, u32, u32, u32, const u8 *, u16, u32)
 FN(am_ios_host_send_text_submit, i32, AmIosHost *, u32, u32, u32, u32, const u8 *, u16, u32)
 FN(am_ios_host_send_pan, i32, AmIosHost *, u32, u32, u32, i32, i32, i16, i16, u32, u32)
@@ -318,6 +323,13 @@ const AmAotVTable *am_t_vtable(int32_t idx) {
 #endif
 
 #ifdef AM_TEST_WITH_PTHREAD
+/* Callers lend stack storage until join. Never return if the worker might still use it. */
+static bool am_t_thread(void *(*entry)(void *), void *arg) {
+    pthread_t th;
+    if (pthread_create(&th, NULL, entry, arg) != 0) return false;
+    if (pthread_join(th, NULL) != 0) abort();
+    return true;
+}
 typedef struct { AmApp *app; const uint8_t *ev; size_t len; int32_t rcs[3]; } AmTThr;
 static void *am_t_thr_entry(void *p) {
     AmTThr *t = (AmTThr *)p; AmPatchEnvelope pe; AmMeasureEnvelope me;
@@ -327,36 +339,25 @@ static void *am_t_thr_entry(void *p) {
 }
 int32_t am_t_offthread_probe(AmApp *app, const uint8_t *ev, uint64_t len, int32_t out_rcs[3]) {
     AmTThr t = {app, ev, (size_t)len, {0}};
-    pthread_t th; if (pthread_create(&th, NULL, am_t_thr_entry, &t) != 0) return -1;
-    if (pthread_join(th, NULL) != 0) return -2;
+    if (!am_t_thread(am_t_thr_entry, &t)) return -1;
     memcpy(out_rcs, t.rcs, sizeof(t.rcs));
     return 0;
 }
 #endif
 
+/* A null vtable selects bytecode mode. */
 #ifdef AM_COUNTER_AOT
 extern const AmAotVTable counter_vtable;
-#endif
-const AmAotVTable *am_t_counter_vtable(void) {
-#ifdef AM_COUNTER_AOT
-    return &counter_vtable;
+const AmAotVTable *am_t_counter_vtable(void) { return &counter_vtable; }
 #else
-    return NULL;
+const AmAotVTable *am_t_counter_vtable(void) { return NULL; }
 #endif
-}
-
 #ifdef AM_ORACLE_MODE_AOT
 extern const AmAotVTable app_vtable;
-#endif
-/* The native-codegen oracle runs the AOT module when a build links one and
- * bytecode otherwise, so NULL here is what selects bytecode mode. */
-const AmAotVTable *am_t_oracle_vtable(void) {
-#ifdef AM_ORACLE_MODE_AOT
-    return &app_vtable;
+const AmAotVTable *am_t_oracle_vtable(void) { return &app_vtable; }
 #else
-    return NULL;
+const AmAotVTable *am_t_oracle_vtable(void) { return NULL; }
 #endif
-}
 
 #ifdef AM_TEST_WITH_IOS
 void am_t_mock_ops(AMUIKitOps *out) { *out = am_mock_uikit_ops(); }
@@ -364,29 +365,21 @@ AmIosHost *am_t_ios_host_create(uint32_t mask, AmMockUIKit *m) {
     AMUIKitOps ops = am_mock_uikit_ops(); return am_ios_host_create(mask, &ops, m);
 }
 #ifdef AM_TEST_WITH_PTHREAD
-typedef struct {
-    const AmIosHost *host;
-    int64_t scroll_y;
-    int64_t viewport_h;
-    uint32_t overscan;
-    int32_t rc;
-    AmVarListWindow win;
-} AmTVlThr;
-static void *am_t_vl_thr_entry(void *p) {
-    AmTVlThr *t = (AmTVlThr *)p;
-    t->rc = am_ios_host_varlist_window(t->host, t->scroll_y, t->viewport_h, t->overscan, &t->win);
-    return NULL;
+typedef struct { AmIosHost *host; int32_t rc; } AmTTap;
+static void *am_t_tap_entry(void *arg) {
+    AmTTap *t = arg; t->rc = am_ios_host_send_tap(t->host, 1U, 1U, 1U, 0U); return NULL;
 }
-int32_t am_t_offthread_varlist_win(const AmIosHost *h, int64_t scroll_y, int64_t viewport_h,
-                                   uint32_t overscan, AmVarListWindow *io_win, int32_t *out_rc) {
-    AmTVlThr t; memset(&t, 0, sizeof(t));
-    t.host = h; t.scroll_y = scroll_y; t.viewport_h = viewport_h; t.overscan = overscan;
-    if (io_win) t.win = *io_win;
-    pthread_t th; if (pthread_create(&th, NULL, am_t_vl_thr_entry, &t) != 0) return -1;
-    if (pthread_join(th, NULL) != 0) return -2;
-    if (io_win) *io_win = t.win;
-    if (out_rc) *out_rc = t.rc;
-    return 0;
+int32_t am_t_offthread_tap(AmIosHost *host) {
+    AmTTap t = {host, 0};
+    return am_t_thread(am_t_tap_entry, &t) ? t.rc : -999;
+}
+typedef struct { const AmIosHost *host; i64 y, height; u32 overscan; AmVarListWindow *win; i32 rc; } AmTVlThr;
+static void *am_t_vl_thr_entry(void *arg) {
+    AmTVlThr *t = arg; t->rc = am_ios_host_varlist_window(t->host, t->y, t->height, t->overscan, t->win); return NULL;
+}
+int32_t am_t_offthread_varlist_win(const AmIosHost *h, i64 y, i64 height, u32 overscan, AmVarListWindow *win) {
+    AmTVlThr t = {h, y, height, overscan, win, 0};
+    return am_t_thread(am_t_vl_thr_entry, &t) ? t.rc : -999;
 }
 #endif
 int32_t am_t_https_url_valid(const uint8_t *s, uint64_t n) { return am_https_url_valid(s, (size_t)n) ? 1 : 0; }
