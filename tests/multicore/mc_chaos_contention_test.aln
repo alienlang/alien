@@ -305,26 +305,32 @@
     (verify-rows st 0 total n)))
 
 ;; Commit a good block and a stray one, crash, then flip one payload bit of the stray block. Its
-;; header stays whole, so only the CRC can reject it.
+;; header stays whole, so only the CRC can reject it. The pool must hold the whole tree: evicting a
+;; dirty page logs the finished stray put in a block of its own, which recovery rightly replays.
 (def- damage ((st !i64-vec) (wal str) (total i64) (n i64)) -> bool (!fs !fs-ro !try)
   (let* (((a !i64-vec) (pg/pager-commit (pg/pager-put st 0 (expected 0 n))))
-         (good (ph/file-size wal))
+         (good (ph/file-size wal)) (blocks (i64-vec-ref a (pg/pager-ix-flushes)))
          ((b !i64-vec) (pg/pager-commit (stray a total)))
+         (whole (and (fx= (i64-vec-ref b (pg/pager-ix-evicts)) 0)
+                     (fx= (i64-vec-ref b (pg/pager-ix-flushes)) (fx+ blocks 1))))
          (rc (pg/pager-crash-close b)) (at-byte (fx- (ph/file-size wal) 8))
          (old (ph/file-peek wal at-byte 1)))
     (check (and (fx= rc 0) (fx> good 32) (fx> at-byte (fx+ good 32)) (fx= (len old) 1))
       "stray block")
+    (check whole "stray pair split by an eviction")
     (check (fx= (ph/file-poke wal at-byte (bytes-byte (fxxor (byte old 0) 1))) 1) "damage WAL")))
 
 ;; Crash twice: first before flushing the final pair, leaving a torn 11-byte block header, then
-;; after a block whose payload is damaged. A last reopen starts from the checkpoint alone.
+;; after a block whose payload is damaged. Replay runs in a 16-frame pool, which may be smaller than
+;; the tree; only the damaged pair needs the 64-frame pool. The last reopen starts from the checkpoint.
 (def- recover ((st !i64-vec) (dir str) (n i64)) -> bool (!fs !fs-ro !try)
   (let* ((total (fx+ 8 (fx* n 100))) (wal (cat dir "/pager.wal"))
          (db (cat dir "/pager.db")) (size (ph/file-size wal))
          (rc (pg/pager-crash-close (stray st total))))
     (check (and (fx= rc 0) (fx> size 32) (fx= (ph/file-size wal) size)) "crash boundary")
     (check (fx= (ph/file-poke wal size (ph/file-peek wal 0 11)) 11) "tear WAL")
-    (damage (reopen dir 16 total n) wal total n)
+    (check (fx= (pg/pager-crash-close (reopen dir 16 total n)) 0) "replay close")
+    (damage (reopen dir 64 total n) wal total n)
     (let* ((closed (pg/pager-close (reopen dir 16 total n)))
            (bytes (ph/file-size db)) (pages (fx/ bytes 4096)))
       (check (and (fx= closed 0) (fx= (ph/file-size wal) 0)) "checkpoint")

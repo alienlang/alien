@@ -9,6 +9,9 @@
 ;;; 4. Eviction + split + redistribution torture in an 8-frame (32 KiB) pool: 5,000 keys, 7 rounds of puts and
 ;;;    deletes with checkpoints, each ending in a crash with an uncommitted tail; after every recovery every key
 ;;;    matches the model and the surviving tail is a prefix of the lost operations.
+;;;    A committed pair of puts whose last WAL block is damaged is undone whole while its records share one block,
+;;;    but an eviction between the puts logs the first one in its own block: recovery then keeps that put alone,
+;;;    never the second.
 ;;; 5. Repeated updates of the same keys across commits and a crash; full-table delete and re-insert (emptied leaves
 ;;;    are reused) with an on-disk APG1 audit (CRC, sorted keys, zeroed free slots); an empty database reopened after
 ;;;    a clean and a crash close.
@@ -551,6 +554,48 @@
     (and (chk (cat "torture-8-frame-rounds-recover (evicts=" (str (cdr res)) ")") (and (car res) (fx> (cdr res) 10000)))
          (chk "torture-final-state-matches-model" (and (fx= m 0) (fx= rows (model-rows 0 6 0)) (fx= rc 0) cap-ok)))))
 
+;; Put keys k..n-1 in ascending order with value 7, so all 15 leaves are full (3,780 = 15 * 252).
+(def- put-asc ((st !i64-vec) (k i64) (n i64)) -> !i64-vec (!fs !fs-ro !try)
+  (if (fx>= k n) st (put-asc (pg/pager-put st k 7) (fx+ k 1) n)))
+
+;; 15 full leaves and their root fill a 16-frame pool exactly, and key n splits the last leaf. Commit key 0 = 9
+;; (different from the base value 7 so recovery must replay the good block), then overwrite key 0 = -1, insert
+;; key n = -1, commit and crash, then damage the last WAL block (and damage page 2 of pager.db when blocks > 1 so
+;; the evicted page cannot mask a skipped WAL replay). Require the pair to span the given number of blocks, key 0
+;; to recover as want, key n to be absent and the row count to be exact.
+(def- stray-pair-case ((work str) (cap i64) (blocks i64) (want i64)) -> bool (!fs !fs-ro !try)
+  (let* ((dir (cat work "/pair" (str cap)))
+         (db (cat dir "/pager.db"))
+         (wal (cat dir "/pager.wal"))
+         (n 3780)
+         (rc (pg/pager-close (put-asc (pg/pager-open dir 64 0) 0 n)))
+         ((s0 !i64-vec) (count-present (pg/pager-open dir cap 1) 0 n 0))
+         (warm (i64-vec-ref s0 (pg/pager-ix-scan-n)))
+         ((s1 !i64-vec) (pg/pager-commit (pg/pager-put s0 0 9)))
+         (f0 (i64-vec-ref s1 (pg/pager-ix-flushes)))
+         (ev0 (i64-vec-ref s1 (pg/pager-ix-evicts)))
+         ((s2 !i64-vec) (pg/pager-commit (pg/pager-put (pg/pager-put s1 0 -1) n -1)))
+         (spans (fx- (i64-vec-ref s2 (pg/pager-ix-flushes)) f0))
+         (evicted (fx> (fx- (i64-vec-ref s2 (pg/pager-ix-evicts)) ev0) 0))
+         (e2 (pg/pager-crash-close s2))
+         (fl (file-flip wal (fx- (file-size wal) 8) 1))
+         (fl-db (if (fx> blocks 1) (file-flip db 8192 1) 1))
+         ((q0 !i64-vec) (pg/pager-get (pg/pager-open dir cap 1) 0))
+         (v0 (i64-vec-ref q0 (pg/pager-ix-val)))
+         ((q1 !i64-vec) (count-present q0 0 (fx+ n 1) 0))
+         (cnt (i64-vec-ref q1 (pg/pager-ix-scan-n)))
+         ((q2 !i64-vec) (pg/pager-get q1 n))
+         (tail (i64-vec-ref q2 (pg/pager-ix-found)))
+         (rows (i64-vec-ref q2 (pg/pager-ix-rows)))
+         (e3 (pg/pager-crash-close q2)))
+    (and (fx= rc 0) (fx= warm n) (fx= e2 0) (fx= fl 1) (fx= fl-db 1) (fx= e3 0) (fx= spans blocks) (equal evicted (fx> blocks 1))
+         (fx= v0 want) (fx= tail 0) (fx= cnt n) (fx= rows n))))
+
+;; The same committed pair whose last WAL block is damaged, in a pool that holds the tree and in one that must evict between the two puts.
+(def- stray-pair-suite ((work str)) -> bool (!io !fs !fs-ro !try)
+  (and (chk "committed-pair-in-one-block-is-undone-whole" (stray-pair-case work 64 1 9))
+       (chk "committed-pair-split-by-eviction-keeps-a-prefix" (stray-pair-case work 16 2 -1))))
+
 ;; ---------------------------------------------------------------------------
 ;; 5. Duplicate updates, delete-all + re-insert, empty database
 ;; ---------------------------------------------------------------------------
@@ -717,6 +762,7 @@
          (b (in-storage-scratch "flip" bitflip-suite))
          (c (in-storage-scratch "wal" wal-suite))
          (d (in-storage-scratch "torture" torture-suite))
+         (m (in-storage-scratch "pair" stray-pair-suite))
          (e (in-storage-scratch "dup" dup-suite))
          (f (in-storage-scratch "reins" reinsert-suite))
          (g (in-storage-scratch "empty" empty-suite))
@@ -725,7 +771,7 @@
          (j (in-storage-scratch "forged" forged-suite))
          (k (in-storage-scratch "harden" hardening-suite))
          (l (in-storage-scratch "layout" layout-suite)))
-    (if (and a b c d e f g h i j k l)
+    (if (and a b c d e f g h i j k l m)
       (let ((_ (say "[PASS] pager_chaos_test: torn pages, bit flips, WAL damage, 8-frame torture, meta fallback, flock, forgeries")))
         0)
       (error "pager_chaos_test failed"))))
