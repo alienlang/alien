@@ -18,24 +18,31 @@
 
   ;; Applies the stable logistic transform without exponentiating a large positive value.
   (def- sigmoid ((x f64)) -> f64
-    (let* ((e (math/exp (f64- 0.0 (n/abs x)))) (small (f64/ e (f64+ 1.0 e))))
+    (let* ((e (math/exp (f64- 0.0 (n/fmag x)))) (small (f64/ e (f64+ 1.0 e))))
       (if (f64> x 0.0) (f64- 1.0 small) small)))
 
   ;; Uses a compensated log(1+exp(x)) calculation where plain subtraction would lose tiny tails.
   (def- softplus ((x f64)) -> f64
-    (let* ((u (math/exp (f64- 0.0 (n/abs x)))) (a (f64+ 1.0 u))
+    (let* ((u (math/exp (f64- 0.0 (n/fmag x)))) (a (f64+ 1.0 u))
            (tail (if (f64= a 1.0) u (f64* (math/log a) (f64/ u (f64- a 1.0))))))
-      (f64+ (n/max-f 0.0 x) tail)))
+      (f64+ (n/fmax 0.0 x) tail)))
 
-  ;; Computes the training loss for a single response on its natural raw-score scale.
-  (def- loss ((raw f64) (y f64) (binary bool)) -> f64
-    (if binary (softplus (if (f64= y 1.0) (f64- 0.0 raw) raw))
-      (let ((d (f64- raw y))) (f64* d d))))
-
-  ;; Sums initial loss before the first tree is considered.
-  (def- baseline-loss ((y f64-vec) (bias f64) (binary bool) (i i64) (size i64) (sum f64)) -> f64
+  ;; Sums initial squared error before the first tree is considered.
+  (def- baseline-reg ((y f64-vec) (bias f64) (i i64) (size i64) (sum f64)) -> f64
     (if (fx= i size) sum
-      (baseline-loss y bias binary (fx+ i 1) size (f64+ sum (loss bias (f64-vec-ref y i) binary)))))
+      (let ((d (f64- bias (f64-vec-ref y i))))
+        (baseline-reg y bias (fx+ i 1) size (f64+ sum (f64* d d))))))
+
+  ;; Sums initial log loss in row order. The bias is fixed and labels are exactly 0 or 1, so the
+  ;; whole scan has only two possible terms and does not need an exp and a log per row.
+  (def- baseline-bin ((y f64-vec) (l0 f64) (l1 f64) (i i64) (size i64) (sum f64)) -> f64
+    (if (fx= i size) sum
+      (baseline-bin y l0 l1 (fx+ i 1) size (f64+ sum (if (f64= (f64-vec-ref y i) 1.0) l1 l0)))))
+
+  ;; Sums initial loss before the first tree is considered, in the original row order either way.
+  (def- baseline-loss ((y f64-vec) (bias f64) (binary bool) (size i64)) -> f64
+    (if binary (baseline-bin y (softplus bias) (softplus (f64- 0.0 bias)) 0 size 0.0)
+      (baseline-reg y bias 0 size 0.0)))
 
   ;; Builds an identity row-index vector once for reuse across every tree in the ensemble (param 0 enables __pwf).
   (def- make-root-ids ((v !i32-vec) (i i64) (size i64)) -> i32-vec
@@ -50,7 +57,7 @@
   (def- grad-bin ((v !f64-vec) (y f64-vec) (raw &f64-vec) (i i64) (size i64)) -> f64-vec
     (if (fx= i size) v
       (let* ((p (f64-vec-ref raw i)) (t0 (f64-vec-ref y i))
-             (tail (sigmoid (f64- 0.0 (n/abs p))))
+             (e (math/exp (f64- 0.0 (n/fmag p)))) (tail (f64/ e (f64+ 1.0 e)))
              (g (cond ((f64= t0 1.0) (if (f64> p 0.0) (f64- 0.0 tail) (f64- tail 1.0)))
                   ((f64> p 0.0) (f64- 1.0 tail))
                   (t tail)))
@@ -178,7 +185,7 @@
   (def- y-mean-loop ((xs f64-vec) (i i64) (size i64) (mu f64)) -> f64
     (if (fx>= i size) mu
       (let* ((x (f64-vec-ref xs i)) (k (f64 (fx+ i 1))) (d (f64- x mu))
-             (next (if (n/finite? d) (f64+ mu (f64/ d k))
+             (next (if (n/fin d) (f64+ mu (f64/ d k))
                      (f64+ (f64* mu (f64- 1.0 (f64/ 1.0 k))) (f64/ x k)))))
         (y-mean-loop xs (fx+ i 1) size next))))
 
@@ -204,7 +211,7 @@
          (let* ((p (if binary (n/max-f 1e-12 (n/min-f (f64- 1.0 1e-12) mu)) mu))
                 (bias (if binary (math/log (f64/ p (f64- 1.0 p))) p))
                 ((raw !f64-vec) (f64-vec-make size bias))
-                (loss0 (f64/ (baseline-loss y bias binary 0 size 0.0) (f64 size))))
+                (loss0 (f64/ (baseline-loss y bias binary size) (f64 size))))
            (if (n/finite? loss0)
              (if binary
                (let ((rids (make-root-ids (i32-vec-make size 0) 0 size)))
@@ -416,7 +423,7 @@
          (let* ((p (if binary (n/max-f 1e-12 (n/min-f (f64- 1.0 1e-12) mu)) mu))
                 (bias (if binary (math/log (f64/ p (f64- 1.0 p))) p))
                 ((raw !f64-vec) (f64-vec-make size bias))
-                (loss0 (f64/ (baseline-loss y bias binary 0 size 0.0) (f64 size))))
+                (loss0 (f64/ (baseline-loss y bias binary size) (f64 size))))
            (if (n/finite? loss0)
              (let ((bs (bins/bin-matrix-par x size dim)))
                (if binary
@@ -506,15 +513,11 @@
               (t (score-trees-off (f64-vec-make m bias) (gbdt-trees model) x (fx* r0 dim) m dim)))))
       (if prob (probabilities raw 0 m) raw)))
 
-  ;; Copies flat f64-vec strip src[0..m) into dst[off..off+m).
-  (def- copy-pred-strip ((dst !f64-vec) (src &f64-vec) (off i64) (i i64) (m i64)) -> !f64-vec
-    (if (fx>= i m) dst (copy-pred-strip (f64-vec-set dst (fx+ off i) (f64-vec-ref src i)) src off (fx+ i 1) m)))
-
   ;; Concatenates worker flat f64-vec prediction strips into out[0..size).
   (def- concat-pred-strips ((dst !f64-vec) (parts (vec f64-vec)) (w i64) (nc i64) (off i64)) -> f64-vec
     (if (fx>= w nc) dst
       (let* ((ch (vec-ref parts w)) (m (f64-vec-len ch)))
-        (concat-pred-strips (copy-pred-strip dst ch off 0 m) parts (fx+ w 1) nc (fx+ off m)))))
+        (concat-pred-strips (copy-f64-at dst ch 0 m off) parts (fx+ w 1) nc (fx+ off m)))))
 
   ;; Parallel pmap-vec batch GBDT prediction driver (100% bit-exact with predict).
   (def- predict-par ((model GBDT) (x f64-vec) (size i64) (prob bool)) -> (res/Result f64-vec str)

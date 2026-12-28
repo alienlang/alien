@@ -15,20 +15,8 @@
 
   ;; Extracts one strided feature column into a contiguous buffer (param 0 enables __pwf).
   (def- extract-col ((v !f64-vec) (x f64-vec) (src i64) (stride i64) (i i64) (rows i64)) -> f64-vec
-    (cond
-      ((fx<= (fx+ i 4) rows)
-       (let* ((s1 (fx+ src stride)) (s2 (fx+ s1 stride)) (s3 (fx+ s2 stride))
-              ((w0 !f64-vec) (f64-vec-set v i (f64-vec-ref x src)))
-              ((w1 !f64-vec) (f64-vec-set w0 (fx+ i 1) (f64-vec-ref x s1)))
-              ((w2 !f64-vec) (f64-vec-set w1 (fx+ i 2) (f64-vec-ref x s2)))
-              ((w3 !f64-vec) (f64-vec-set w2 (fx+ i 3) (f64-vec-ref x s3))))
-         (extract-col w3 x (fx+ s3 stride) stride (fx+ i 4) rows)))
-      ((fx= i rows) v)
-      (t (extract-col (f64-vec-set v i (f64-vec-ref x src)) x (fx+ src stride) stride (fx+ i 1) rows))))
-
-  ;; Copies a contiguous column into the reusable quantile selection workspace (param 0 enables __pwf).
-  (def- copy-f64 ((dst !f64-vec) (src f64-vec) (i i64) (n0 i64)) -> !f64-vec
-    (if (fx= i n0) dst (copy-f64 (f64-vec-set dst i (f64-vec-ref src i)) src (fx+ i 1) n0)))
+    (if (fx= i rows) v
+      (extract-col (f64-vec-set v i (f64-vec-ref x src)) x (fx+ src stride) stride (fx+ i 1) rows)))
 
   ;; Inserts one value into a sorted prefix for small subranges and median-of-five groups.
   (def- ins-f64 ((v !f64-vec) (lo i64) (i i64)) -> !f64-vec
@@ -136,11 +124,6 @@
   (def- collect-cuts ((loc !f64-vec) (xs f64-vec) (rows i64) (j i64)) -> f64-vec
     (if (fx= j 256) loc
       (collect-cuts (f64-vec-set loc (fx- j 1) (f64-vec-ref xs (qrank j rows))) xs rows (fx+ j 1))))
-
-  ;; Copies the 255 local cuts into the flat threshold matrix (param 0 enables __pwf).
-  (def- store-cuts ((all !f64-vec) (src f64-vec) (i i64) (off i64)) -> !f64-vec
-    (if (fx= i 255) all
-      (store-cuts (f64-vec-set all (fx+ off i) (f64-vec-ref src i)) src (fx+ i 1) off)))
 
   ;; Maps a value to a coarse bucket in ascending order, with NaN following the encoder's bin-zero rule.
   (defmacro cut-bucket (x base scale)
@@ -296,7 +279,7 @@
                      ((off !i32-vec) (bucket-prefix (i32-vec-make 256 0) cnt 0 0))
                      ((qs !f64-vec) (bucket-scatter (f64-vec-make (fx+ rows 1) 0.0) off col 0 rows xmin scale)))
                 (refine-buckets qs cnt 0 0 1 rows)))
-             (t (part-quantiles (copy-f64 (f64-vec-make (fx+ rows 1) 0.0) col 0 rows) 0 rows 1 255 rows (fx* 16 rows))))))))
+             (t (part-quantiles (copy-back (f64-vec-make (fx+ rows 1) 0.0) col 0 0 rows) 0 rows 1 255 rows (fx* 16 rows))))))))
 
   ;; Extracts, quantiles, and encodes each feature into cuts and feature-major bin IDs.
   (def- bin-columns ((x f64-vec) (rows i64) (dim i64) (j i64) (cuts !f64-vec) (ids !u8-vec)) -> Bins
@@ -304,7 +287,7 @@
       (let* ((col (extract-col (f64-vec-make rows 0.0) x j dim 0 rows))
              (qs (select-quantiles col rows))
              (cs (collect-cuts (f64-vec-make 255 0.0) qs rows 1))
-             ((cuts1 !f64-vec) (store-cuts cuts cs 0 (fx* j 255)))
+             ((cuts1 !f64-vec) (copy-back cuts cs (fx* j 255) 0 255))
              ((ids1 !u8-vec) (encode-column ids col cs 0 1 rows (fx* j rows))))
         (bin-columns x rows dim (fx+ j 1) cuts1 ids1))))
 
@@ -406,10 +389,10 @@
                             (rs (refine-buckets qs cnt 0 0 1 rows)))
                        (collect-cuts (f64-vec-make 255 0.0) rs rows 1)))
                     (t (let* ((col (extract-col (f64-vec-make rows 0.0) x j dim 0 rows))
-                              (rs (part-quantiles (copy-f64 (f64-vec-make (fx+ rows 1) 0.0) col 0 rows) 0 rows 1 255 rows (fx* 16 rows))))
+                              (rs (part-quantiles (copy-back (f64-vec-make (fx+ rows 1) 0.0) col 0 0 rows) 0 rows 1 255 rows (fx* 16 rows))))
                          (collect-cuts (f64-vec-make 255 0.0) rs rows 1)))))
               (rel (fx- j j0))
-              ((cuts1 !f64-vec) (store-cuts cuts cs 0 (fx* rel 255)))
+              ((cuts1 !f64-vec) (copy-back cuts cs (fx* rel 255) 0 255))
               ((ids1 !u8-vec) (encode-column ids x cs j dim rows (fx* rel rows))))
          (bin-col-chunk x rows dim j0 (fx+ j 1) j1 cuts1 ids1)))
       (t
@@ -417,13 +400,9 @@
               (qs (select-quantiles col rows))
               (cs (collect-cuts (f64-vec-make 255 0.0) qs rows 1))
               (rel (fx- j j0))
-              ((cuts1 !f64-vec) (store-cuts cuts cs 0 (fx* rel 255)))
+              ((cuts1 !f64-vec) (copy-back cuts cs (fx* rel 255) 0 255))
               ((ids1 !u8-vec) (encode-column ids col cs 0 1 rows (fx* rel rows))))
          (bin-col-chunk x rows dim j0 (fx+ j 1) j1 cuts1 ids1)))))
-
-  ;; Copies src[0..m) into dst[off..off+m) for f64-vec slices.
-  (def- copy-f64-at ((dst !f64-vec) (src &f64-vec) (off i64) (i i64) (m i64)) -> !f64-vec
-    (if (fx>= i m) dst (copy-f64-at (f64-vec-set dst (fx+ off i) (f64-vec-ref src i)) src off (fx+ i 1) m)))
 
   ;; Copies src[0..m) into dst[off..off+m) for u8-vec slices.
   (def- copy-u8-at ((dst !u8-vec) (src &u8-vec) (off i64) (i i64) (m i64)) -> !u8-vec
@@ -460,7 +439,7 @@
     (if (fx>= w nw) (bin-cols-waves cuts cols x rows dim jend wave-w)
       (let* ((p (vec-ref parts w)) (cc (car p)) (ci (cdr p))
              (cm (f64-vec-len cc)) (im (u8-vec-len ci)))
-        (copy-bin-wave (copy-f64-at cuts cc coff 0 cm) (copy-u8-at cols ci ioff 0 im)
+        (copy-bin-wave (copy-back cuts cc coff 0 cm) (copy-u8-at cols ci ioff 0 im)
           parts (fx+ w 1) nw (fx+ coff cm) (fx+ ioff im) x rows dim jend wave-w))))
 
   ;; Runs parallel column binning in bounded waves with >= 4 tasks per wave so pmap-vec never collapses to serial.

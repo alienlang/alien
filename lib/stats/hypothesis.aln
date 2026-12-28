@@ -247,19 +247,19 @@
   ;; Accumulates U_A and the tie correction over the sorted pool, whose first i observations belong to A.
   (def- u-test ((pool f64-vec) (ord i32-vec) (pos i64) (tot i64) (i i64) (prior-b i64) (u f64) (tie f64))
     -> (res/Result Test str)
-    (cond
-      ((fx>= pos tot) (u-outcome u tie i (fx- tot i)))
-      ;; A value nobody ties with adds the B count before it, or nothing, and no tie correction.
-      ((or (fx= (fx+ pos 1) tot)
-           (not (f64= (f64-vec-ref pool (i32-vec-ref ord (fx+ pos 1))) (f64-vec-ref pool (i32-vec-ref ord pos)))))
-       (if (fx< (i32-vec-ref ord pos) i)
-         (u-test pool ord (fx+ pos 1) tot i prior-b (f64+ u (f64 prior-b)) tie)
-         (u-test pool ord (fx+ pos 1) tot i (fx+ prior-b 1) u tie)))
-      (t (let ((z (f64-vec-ref pool (i32-vec-ref ord pos))))
-           (bind (next a) (tie-run-idx pool ord pos tot z i 0)
-             (let* ((k (fx- next pos)) (b (fx- k a)) (v (f64 k))
-                    (extra (f64* (f64 a) (f64+ (f64 prior-b) (f64* 0.5 (f64 b))))))
-               (u-test pool ord next tot i (fx+ prior-b b) (f64+ u extra) (f64+ tie (f64* v (f64- (f64* v v) 1.0))))))))))
+    (if (fx>= pos tot) (u-outcome u tie i (fx- tot i))
+      (let* ((id (i32-vec-ref ord pos)) (z (f64-vec-ref pool id)))
+        (cond
+          ;; A value nobody ties with adds the B count before it, or nothing, and no tie correction.
+          ((or (fx= (fx+ pos 1) tot) (not (f64= (f64-vec-ref pool (i32-vec-ref ord (fx+ pos 1))) z)))
+           (if (fx< id i)
+             (u-test pool ord (fx+ pos 1) tot i prior-b (f64+ u (f64 prior-b)) tie)
+             (u-test pool ord (fx+ pos 1) tot i (fx+ prior-b 1) u tie)))
+          (t (bind (next a) (tie-run-idx pool ord pos tot z i 0)
+               (let* ((k (fx- next pos)) (b (fx- k a)) (v (f64 k))
+                      (extra (f64* (f64 a) (f64+ (f64 prior-b) (f64* 0.5 (f64 b))))))
+                 (u-test pool ord next tot i (fx+ prior-b b) (f64+ u extra)
+                   (f64+ tie (f64* v (f64- (f64* v v) 1.0)))))))))))
 
   ;; Tests equality of the two distributions. Uses an exact null for small untied samples,
   ;; otherwise a continuity-corrected normal approximation with midrank tie correction.

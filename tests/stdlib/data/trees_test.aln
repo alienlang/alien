@@ -69,6 +69,50 @@
   (let* ((rows 271) (x (random-matrix (fx* rows dim) 13573)) (tree (unwrap (tml/kdtree-build x rows dim))))
     (parity tree x rows dim 0 17491)))
 
+;; Scans every row for the lexicographically smallest (brute distance, ID) pair, brute-top-1 style.
+(def- brute-top1 ((x f64-vec) (q f64-vec) (dim i64) (rows i64) (i i64) (bd f64) (bid i64)) -> (tuple f64 i64)
+  (if (fx= i rows) (vec bd bid)
+    (let* ((d (brute-ds x q (fx* i dim) 0 dim 0.0))
+           (better (or (f64< d bd) (and (f64= d bd) (fx< i bid)))))
+      (brute-top1 x q dim rows (fx+ i 1) (if better d bd) (if better i bid)))))
+
+;; Requires the tree single k-NN to equal the brute-force top 1 exactly, distance bits included.
+(def- check-knn1 ((tree tml/KDTree) (x f64-vec) (q f64-vec) (dim i64) (rows i64)) -> bool
+  (let* ((p (unwrap (tml/kdtree-knn tree q 1))) (best (brute-top1 x q dim rows 0 (f64/ 1.0 0.0) rows)))
+    (and (fx= (i32-vec-ref (tml/neighbors-indices p) 0) (at best 1))
+         (f64= (f64-vec-ref (tml/neighbors-distance2 p) 0) (at best 0)))))
+
+;; Counts brute-force rows with squared distance at most r2, the ordinary (non-tiny) radius rule.
+(def- brute-radius-count ((x f64-vec) (q f64-vec) (dim i64) (rows i64) (i i64) (r2 f64) (n i64)) -> i64
+  (if (fx= i rows) n
+    (brute-radius-count x q dim rows (fx+ i 1) r2
+      (if (not (f64> (brute-ds x q (fx* i dim) 0 dim 0.0) r2)) (fx+ n 1) n))))
+
+;; Marks every brute-force member of the ordinary radius seen[member]=1.
+(def- mark-members ((x f64-vec) (q f64-vec) (dim i64) (rows i64) (i i64) (r2 f64) (seen !i32-vec)) -> !i32-vec
+  (if (fx= i rows) seen
+    (mark-members x q dim rows (fx+ i 1) r2
+      (if (not (f64> (brute-ds x q (fx* i dim) 0 dim 0.0) r2))
+        (i32-vec-set seen i 1) seen))))
+
+;; Requires an ordinary-radius result to hold exactly the brute-force set, no duplicates, and
+;; exact stored distances per ID (which is where a skipped staging lane shows up).
+(def- check-radius ((tree tml/KDTree) (x f64-vec) (q f64-vec) (dim i64) (rows i64) (r f64)) -> bool
+  (let* ((nb (unwrap (tml/kdtree-radius tree q r))) (ids (tml/neighbors-indices nb))
+         (ds (tml/neighbors-distance2 nb)) (r2 (f64* r r)))
+    (and (fx= (i32-vec-len ids) (brute-radius-count x q dim rows 0 r2 0))
+         (radius-fits? x q dim ids ds (mark-members x q dim rows 0 r2 (i32-vec-make rows 0)) 0))))
+
+;; Checks each radius hit is a distinct brute-force member with its exact distance.
+;; Result length already equals the brute count, so distinct members give the exact set.
+(def- radius-fits? ((x f64-vec) (q f64-vec) (dim i64) (ids i32-vec) (ds f64-vec) (seen !i32-vec)
+                      (j i64)) -> bool
+  (if (fx>= j (i32-vec-len ids)) t
+    (let ((id (i32-vec-ref ids j)))
+      (and (fx>= id 0) (fx< id (i32-vec-len seen)) (fx= (i32-vec-ref seen id) 1)
+           (f64= (f64-vec-ref ds j) (brute-ds x q (fx* id dim) 0 dim 0.0))
+           (radius-fits? x q dim ids ds (i32-vec-set seen id 2) (fx+ j 1))))))
+
 ;; Verifies deterministic rank tie breaking and empty/closed-radius behavior.
 (def- kd-edges () -> bool
   (let* ((x (f64-vec-from-list (list 0.0 1.0 0.0 -1.0 1.0 0.0 0.0 1.0)))
@@ -991,9 +1035,232 @@
          (fx= 255 (u8-vec-ref (tbins/bins-ids b) 3))
          (guided-bins-match? x b 0))))
 
+;; Copies one row-major row into a fresh vector (for exact-hit queries).
+(def- copy-row ((x f64-vec) (off i64) (j i64) (dim i64) (v !f64-vec)) -> f64-vec
+  (if (fx= j dim) v (copy-row x off (fx+ j 1) dim (f64-vec-set v j (f64-vec-ref x (fx+ off j))))))
+
+;; Copies one row over another without mutating the source (for duplicate-row fixtures).
+(def- dup-row! ((x f64-vec) (dst i64) (src i64) (j i64) (dim i64)) -> f64-vec
+  (if (fx= j dim) x (dup-row! (f64-vec-set x (fx+ dst j) (f64-vec-ref x (fx+ src j))) dst src (fx+ j 1) dim)))
+
+;; Returns a fresh immutable 96-row matrix whose row 90 duplicates row 5 in 1-D.
+(def- dup-matrix () -> f64-vec
+  (dup-row! (randomize (n/fresh-f64 96) 0 96 8106) 90 5 0 1))
+
+;; Marks each distinct full k-NN ID, requiring rows distinct hits in range.
+(def- knn-marked? ((ids i32-vec) (seen !i32-vec) (j i64)) -> bool
+  (if (fx>= j (i32-vec-len ids)) t
+    (let ((id (i32-vec-ref ids j)))
+      (and (fx>= id 0) (fx< id (i32-vec-len seen)) (fx= (i32-vec-ref seen id) 0)
+           (knn-marked? ids (i32-vec-set seen id 1) (fx+ j 1))))))
+
+;; Requires a full k-NN (k = rows) to return every ID exactly once with exact distances.
+;; Distinct-marked hits plus length equality give a true permutation.
+(def- knn-full-ok? ((tree tml/KDTree) (x f64-vec) (q f64-vec) (dim i64) (rows i64) (j i64) (prev f64)) -> bool
+  (let* ((full (unwrap (tml/kdtree-knn tree q rows))) (ids (tml/neighbors-indices full))
+         (ds (tml/neighbors-distance2 full)))
+    (and (fx= (i32-vec-len ids) rows) (knn-marked? ids (i32-vec-make rows 0) 0)
+         (knn-full-rows? x q dim ids ds 0 prev))))
+
+;; Checks full k-NN distances against brute force and ascending order row by row.
+(def- knn-full-rows? ((x f64-vec) (q f64-vec) (dim i64) (ids i32-vec) (ds f64-vec) (j i64) (prev f64)) -> bool
+  (if (fx>= j (i32-vec-len ids)) t
+    (let ((id (i32-vec-ref ids j)) (d (f64-vec-ref ds j)))
+      (and (fx>= id 0) (fx< id (fx/ (f64-vec-len x) dim)) (not (f64< d prev))
+           (f64= d (brute-ds x q (fx* id dim) 0 dim 0.0))
+           (knn-full-rows? x q dim ids ds (fx+ j 1) d)))))
+
+;; Counts radius hits for the hand-built tiny-radius fixtures below.
+(def- radius-n ((tree tml/KDTree) (q f64-vec) (r f64)) -> i64
+  (i32-vec-len (tml/neighbors-indices (unwrap (tml/kdtree-radius tree q r)))))
+
+;; Pins single k-NN, duplicate rows, tiny-radius guards, staged 16-D/17-D boundaries, and
+;; degenerate trees against brute force. Every expected count below names the exact winner,
+;; so dropping a lane, a stage, or a guard flips a count (and a stored distance) loudly.
+(def- kd-boundary? () -> bool
+  (let* ((x1 (random-matrix 96 1101)) (x2 (random-matrix 192 2202)) (x3 (random-matrix 288 3303))
+         (x16 (random-matrix 1536 4104)) (x17 (random-matrix 1632 5105))
+         (t1 (unwrap (tml/kdtree-build x1 96 1))) (t2 (unwrap (tml/kdtree-build x2 96 2)))
+         (t3 (unwrap (tml/kdtree-build x3 96 3))) (t16 (unwrap (tml/kdtree-build x16 96 16)))
+         (t17 (unwrap (tml/kdtree-build x17 96 17)))
+         (q1 (random-matrix 1 7101)) (q2 (random-matrix 2 7202)) (q3 (random-matrix 3 7303))
+         (q16 (random-matrix 16 7404)) (q17 (random-matrix 17 7505))
+         (e1 (copy-row x1 5 0 1 (f64-vec-make 1 0.0)))
+         (e2 (copy-row x2 10 0 2 (f64-vec-make 2 0.0)))
+         (e3 (copy-row x3 15 0 3 (f64-vec-make 3 0.0)))
+         (e16 (copy-row x16 80 0 16 (f64-vec-make 16 0.0)))
+         (e17 (copy-row x17 85 0 17 (f64-vec-make 17 0.0)))
+         (xdup (dup-matrix)) (dq (copy-row xdup 5 0 1 (f64-vec-make 1 0.0)))
+         (dtree (unwrap (tml/kdtree-build xdup 96 1))))
+    (and (check-knn1 t1 x1 q1 1 96) (check-knn1 t1 x1 e1 1 96)
+         (check-knn1 t2 x2 q2 2 96) (check-knn1 t2 x2 e2 2 96)
+         (check-knn1 t3 x3 q3 3 96) (check-knn1 t3 x3 e3 3 96)
+         (check-knn1 t16 x16 q16 16 96) (check-knn1 t16 x16 e16 16 96)
+         (check-knn1 t17 x17 q17 17 96) (check-knn1 t17 x17 e17 17 96)
+         (check-radius t1 x1 q1 1 96 0.7) (check-radius t2 x2 q2 2 96 1.5)
+         (check-radius t3 x3 q3 3 96 1.5) (check-radius t16 x16 q16 16 96 2.5)
+         (check-radius t17 x17 q17 17 96 2.5) (kd-tiny-radius?)
+         (kd-stage-16?) (kd-duplicates?) (kd-degenerate?)
+         (check-knn1 dtree xdup dq 1 96))))
+
+;; Pins the tiny-radius guard on hand-built 1-D data straddling the 1e-150 threshold.
+;; One side of the threshold uses the normalized sum (whose zero-to-r2 rounding would drop
+;; hits), the other uses the exact squared distance. Moving the threshold or the normalized
+;; test flips at least one count below.
+(def- kd-tiny-radius? () -> bool
+  (let* ((x (f64-vec-from-list (list 0.0 3e-151 6e-151 1e-165 -1e-165 2e-149)))
+         (tree (unwrap (tml/kdtree-build x 6 1))) (q (f64-vec-make 1 0.0))
+         (y (f64-vec-from-list (list 0.0 5e-321 -5e-321 2e-320)))
+         (sub (unwrap (tml/kdtree-build y 4 1)))
+         (z (f64-vec-from-list (list 0.0 1e-16 3e-16)))
+         (eps-tree (unwrap (tml/kdtree-build z 3 1)))
+         (w (f64-vec-from-list (list 0.0 0.0 4.5e-151 4.5e-151 3e-151 0.0)))
+         (tree2 (unwrap (tml/kdtree-build w 3 2))) (q2 (f64-vec-make 2 0.0)))
+    (and (fx= (radius-n tree q 5e-151) 4) (fx= (radius-n tree q 1e-149) 5) (fx= (radius-n tree2 q2 5e-151) 2)
+         (fx= (radius-n tree q 0.0) 1) (fx= (radius-n sub q 1e-320) 3)
+         (fx= (radius-n eps-tree q 2.220446049250313e-16) 2)
+         (check-radius tree x q 1 6 1e-149) (check-radius eps-tree z q 1 3 2.220446049250313e-16)
+         (kd-tiny-16?) (kd-tiny-radius-guard-17?))))
+
+;; Pins the 16-D stage boundary on 16-D data: eight lanes in each stage plus one trailing
+;; lane at 17-D, each at exact boundary radii. Skipping a stage changes a count below.
+(def- kd-stage-16? () -> bool
+  (let* ((x (f64-vec-from-list
+                (list 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0
+                      0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 1.0 1.0 1.0 1.0 1.0 1.0 1.0 1.0
+                      1.0 1.0 1.0 1.0 1.0 1.0 1.0 1.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0
+                      1.0 1.0 1.0 1.0 1.0 1.0 1.0 1.0 1.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0
+                      0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 2.0)))
+         (tree (unwrap (tml/kdtree-build x 5 16))) (q (f64-vec-make 16 0.0))
+         (w (f64-vec-from-list
+                (list 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0
+                      0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 5.0)))
+         (tree17 (unwrap (tml/kdtree-build w 2 17))) (q17 (f64-vec-make 17 0.0)))
+    (and (fx= (radius-n tree q 3.0) 5) (fx= (radius-n tree q 2.0) 2)
+         (check-radius tree x q 16 5 3.0) (check-radius tree x q 16 5 2.0)
+         (fx= (radius-n tree17 q17 3.0) 1) (fx= (radius-n tree17 q17 5.0) 2)
+         (check-radius tree17 w q17 17 2 5.0))))
+
+;; Pins the tiny-radius guard on the staged path: one 17-D row with 1.61e-162 in lanes
+;; 0, 1, 2, 16, queried at zero with radius 3.3e-162. The normalized test hits, and the
+;; stored distance is the exact 4-subnormal-unit sum; a staged distance (radius-dist
+;; without the r < 1e-150 guard) stops after 8 lanes at 3 units, so removing the guard
+;; flips the stored distance below.
+(def- kd-tiny-radius-guard-17? () -> bool
+  (let* ((x (f64-vec-from-list
+                (list 1.61e-162 1.61e-162 1.61e-162 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 1.61e-162)))
+         (tree (unwrap (tml/kdtree-build x 1 17))) (q (f64-vec-make 17 0.0))
+         (nb (unwrap (tml/kdtree-radius tree q 3.3e-162))))
+    (and (fx= (i32-vec-len (tml/neighbors-indices nb)) 1)
+         (f64= (f64-vec-ref (tml/neighbors-distance2 nb) 0) (brute-ds x q 0 0 17 0.0)))))
+
+;; Pins tiny-radius membership in 16-D data, where every lane divides by r.
+(def- kd-tiny-16? () -> bool
+  (let* ((x (f64-vec-from-list
+                (list 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0
+                      0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 3e-151
+                      6e-151 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0)))
+         (tree (unwrap (tml/kdtree-build x 3 16))) (q (f64-vec-make 16 0.0)))
+    (fx= (radius-n tree q 5e-151) 2)))
+
+;; Pins duplicate-point ordering, exact-zero radii, and a full k-NN permutation.
+(def- kd-duplicates? () -> bool
+  (let* (((v !f64-vec) (f64-vec-make 123 0.0)) (x (f64-vec-set v 120 1.0))
+         (tree (unwrap (tml/kdtree-build x 41 3))) (q (f64-vec-make 3 0.0))
+         (near (unwrap (tml/kdtree-knn tree q 5))) (ids (tml/neighbors-indices near))
+         (far (unwrap (tml/kdtree-knn tree q 1))))
+    (and (fx= (i32-vec-ref ids 0) 0) (fx= (i32-vec-ref ids 1) 1) (fx= (i32-vec-ref ids 2) 2)
+         (fx= (i32-vec-ref ids 3) 3) (fx= (i32-vec-ref ids 4) 4)
+         (f64= (f64-vec-ref (tml/neighbors-distance2 near) 4) 0.0)
+         (fx= (radius-n tree q 0.0) 40) (fx= (radius-n tree q 0.5) 40)
+         (fx= (radius-n tree q 1.0) 41) (knn-full-ok? tree x q 3 41 0 0.0)
+         (fx= (i32-vec-ref (tml/neighbors-indices far) 0) 0)
+         (f64= (f64-vec-ref (tml/neighbors-distance2 far) 0) 0.0))))
+
+;; Pins degenerate trees: empty builds reject, one point answers k-NN and radius exactly,
+;; and empty batches stay empty.
+(def- kd-degenerate? () -> bool
+  (let* ((empty (f64-vec-make 0 0.0)) (one (f64-vec-from-list (list 3.0 4.0)))
+         (tree (unwrap (tml/kdtree-build one 1 2))) (q (f64-vec-from-list (list 3.0 4.0)))
+         (near (unwrap (tml/kdtree-knn tree q 1)))
+         (batch (unwrap (tml/kdtree-knn-batch tree empty 0 1))))
+    (and (res/err-p (tml/kdtree-build empty 0 2)) (res/err-p (tml/kdtree-knn tree q 2))
+         (fx= (i32-vec-ref (tml/neighbors-indices near) 0) 0)
+         (f64= (f64-vec-ref (tml/neighbors-distance2 near) 0) 0.0)
+         (fx= (radius-n tree q 0.0) 1) (fx= (radius-n tree (f64-vec-from-list (list 4.0 4.0)) 0.5) 0)
+         (fx= (len batch) 0))))
+
+;; Pins the radius cutoff against >= mutants. A partial sum equal to r*r is not a hit: a later
+;; non-zero lane must still push the full distance past the radius. The first fixture hits the
+;; first staged boundary (lanes 0..7 sum to exactly 9 = 3*3) with lane 8 = 1; the second hits
+;; the second boundary (lanes 0..15 sum to exactly 9) with lane 16 = 1. Either mutation (partial
+;; >= instead of > after the first or second stage) turns the missed lane into a phantom hit.
+(def- kd-radius-cutoff-tight? () -> bool
+  (let* ((x (f64-vec-from-list
+                (list 2.0 2.0 0.5 0.5 0.5 0.5 0.0 0.0 1.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0)))
+         (tree (unwrap (tml/kdtree-build x 1 16)))
+         (q (f64-vec-make 16 0.0))
+         (w (f64-vec-from-list
+                (list 2.0 2.0 0.5 0.5 0.0 0.0 0.0 0.0 0.5 0.5 0.0 0.0 0.0 0.0 0.0 0.0 1.0)))
+         (tree17 (unwrap (tml/kdtree-build w 1 17))) (q17 (f64-vec-make 17 0.0)))
+    (and (fx= (i32-vec-len (tml/neighbors-indices (unwrap (tml/kdtree-radius tree q 3.0)))) 0)
+         (fx= (i32-vec-len (tml/neighbors-indices (unwrap (tml/kdtree-radius tree17 q17 3.0)))) 0))))
+
+;; Builds rows whose nearest distance ties between every pair: lanes 0..2 are 1 and the last
+;; lanes are 0, for every row, in a 16-D tree.
+(def- tie-rows ((v !f64-vec) (dim i64) (rows i64) (i i64)) -> !f64-vec
+  (if (fx= i rows) v
+    (let ((o (fx* i dim)))
+      (tie-rows (f64-vec-set (f64-vec-set (f64-vec-set v (fx+ o 0) 1.0) (fx+ o 1) 1.0) (fx+ o 2) 1.0)
+        dim rows (fx+ i 1)))))
+
+;; Pins the k-NN tie-break against >= mutants. Two rows at the exact same distance with zeros
+;; in the last lanes must keep the smaller row number. A partial sum equal to the cutoff is not
+;; a rejection: it must fall through to the exact distance and the (distance, ID) tie-break at
+;; either staged check. Mutating either staged test from > to >= excludes the smaller row once
+;; a larger row fills the heap first. Mutating only the first or only the second staged test
+;; independently flips the 512-equal-rows answer below.
+(def- kd-knn-cutoff-tie? () -> bool
+  (let* ((rows 512) (dim 16)
+         ((v !f64-vec) (f64-vec-make (fx* rows dim) 0.0))
+         (x (tie-rows v dim rows 0)) (tree (unwrap (tml/kdtree-build x rows dim)))
+         (q (f64-vec-make dim 0.0)) (nb (unwrap (tml/kdtree-knn tree q 1))))
+    (fx= (i32-vec-ref (tml/neighbors-indices nb) 0) 0)))
+
+;; Builds a one-row tree of zeros with 1.0 only in the last lane and requires radius 0.5 around
+;; the origin to miss it (squared distance 1.0 against 0.25), for every dimension from `dim` to
+;; `end`. A distance sum that stops at lane L reads 0.0 in dimension L + 1 and reports a phantom
+;; hit; stopping at lane 31, for example, fails at 32 and 33 dimensions.
+(def- kd-radius-last-lane? ((dim i64) (end i64)) -> bool
+  (if (fx> dim end) t
+    (let* ((x (f64-vec-set (f64-vec-make dim 0.0) (fx- dim 1) 1.0)) (tree (unwrap (tml/kdtree-build x 1 dim)))
+           (q (f64-vec-make dim 0.0)))
+      (and (fx= (radius-n tree q 0.5) 0) (fx= (radius-n tree q 1.0) 1) (kd-radius-last-lane? (fx+ dim 1) end)))))
+
+;; Requires k = 1 around the origin to pick row 0 (0.5 in lane 0, squared distance 0.25) over
+;; row 1 (1.0 in the last lane only, squared distance 1.0), for every dimension from `dim` to
+;; `end`. A sum that stops before the last lane reads row 1 as 0.0 and returns it instead.
+(def- kd-knn-last-lane? ((dim i64) (end i64)) -> bool
+  (if (fx> dim end) t
+    (let* ((x (f64-vec-set (f64-vec-set (f64-vec-make (fxshl dim 1) 0.0) 0 0.5) (fx- (fxshl dim 1) 1) 1.0))
+           (tree (unwrap (tml/kdtree-build x 2 dim))) (nb (unwrap (tml/kdtree-knn tree (f64-vec-make dim 0.0) 1))))
+      (and (fx= (i32-vec-ref (tml/neighbors-indices nb) 0) 0)
+           (f64= (f64-vec-ref (tml/neighbors-distance2 nb) 0) 0.25) (kd-knn-last-lane? (fx+ dim 1) end)))))
+
+;; Pins the binary baseline loss. With labels [1,0,0,0] and constant features the first loss is
+;; the exact mean of (softplus(bias), softplus(-bias), softplus(-bias), softplus(-bias)) in row
+;; order. Swapping or reordering the two loss terms (for example answering with l0 where l1
+;; belongs) changes the lower bits below.
+(def- gbdt-bin-loss-bits? () -> bool
+  (let* ((x (f64-vec-from-list (list 1.0 1.0 1.0 1.0 1.0 1.0 1.0 1.0 1.0 1.0 1.0 1.0)))
+         (y (f64-vec-from-list (list 1.0 0.0 0.0 0.0)))
+         (o (thist/make-gbdtoptions 1 4 16 1 1.0 0.0 0.0))
+         (fit (unwrap (tml/gbdt-fit-bin x y 4 3 o))))
+    (equal (f64->bits (f64-vec-ref (tml/gbdt-train-loss fit) 0)) 4603240284240801614)))
+
 ;; Runs exact search, clustering, regression, classification, and validation checks.
 (def main () -> str
-  (cond ((not (and (kd-case 3) (kd-case 8) (kd-case 12) (kd-case 16) (kd-case 17) (kd-edges))) (error "KD tree"))
+  (cond ((not (and (kd-case 3) (kd-case 8) (kd-case 12) (kd-case 16) (kd-case 17) (kd-edges) (kd-boundary?))) (error "KD tree"))
     ((not (and (kmeans) (kmeans-large-k?) (kmeans-deep-lloyd-ok?))) (error "k-means++"))
     ((not (gbdt nil)) (error "GBDT regression"))
     ((not (gbdt t)) (error "GBDT classification")) ((not (rejects)) (error "invalid inputs"))
@@ -1016,4 +1283,9 @@
     ((not (par-kd-waves-ok?)) (error "parallel kd wave & sparse-to-dense suite"))
     ((not (par-bins-signed-zero-400k?)) (error "parallel 400k signed-zero constant-col bins"))
     ((not (par-gbdt-km-waves-ok?)) (error "parallel gbdt/bin/kmeans wave suite"))
+    ((not (kd-radius-cutoff-tight?)) (error "KD radius cutoff equality"))
+    ((not (kd-knn-cutoff-tie?)) (error "KD k-NN cutoff tie-break"))
+    ((not (kd-radius-last-lane? 2 65)) (error "KD radius last-lane distance"))
+    ((not (kd-knn-last-lane? 2 65)) (error "KD k-NN last-lane distance"))
+    ((not (gbdt-bin-loss-bits?)) (error "binary GBDT baseline loss bits"))
     (t "ALL_TESTS_PASSED")))

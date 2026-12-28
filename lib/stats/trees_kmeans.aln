@@ -125,11 +125,6 @@
         (t (soa-dist-dims! (soa-dist-add1! t0 xt (fx+ (fx* j rows) lo) 0 n0 (f64-vec-ref cs (fx+ coff j)))
              xt cs coff rows dim lo n0 (fx+ j 1))))))
 
-  ;; Step-0 L1D copy of tile tmp[0..n0) into d1[lo..lo+n0) (0 branches, ZMM-vectorized!).
-  (def- seed-copy-d1! ((d1 !f64-vec) (tmp &f64-vec) (lo i64) (i i64) (n0 i64)) -> !f64-vec
-    (if (fx>= i n0) d1
-      (seed-copy-d1! (f64-vec-set d1 (fx+ lo i) (f64-vec-ref tmp i)) tmp lo (fx+ i 1) n0)))
-
   ;; Step>=1 exact sids update: sids[lo+i] = step wherever tmp[i] < d1[lo+i] (smallest index wins ties!).
   (def- seed-merge-sids! ((sids !i32-vec) (d1 &f64-vec) (tmp &f64-vec) (lo i64) (i i64) (n0 i64) (step i64)) -> !i32-vec
     (cond
@@ -166,7 +161,7 @@
       (let* ((n0 (if (fx< (fx+ lo 2048) rows) 2048 (fx- rows lo)))
              ((t1 !f64-vec) (soa-dist-dims! tmp xt cs coff rows dim lo n0 0)))
         (if (fx= step 0)
-          (seed-soa-tiles x xt rows dim k cs (seed-copy-d1! d1 t1 lo 0 n0) d2 t1 sids
+          (seed-soa-tiles x xt rows dim k cs (copy-slice d1 t1 lo 0 0 n0) d2 t1 sids
             coff (fx+ lo n0) seed step)
           (let* (((s1 !i32-vec) (seed-merge-sids! sids d1 t1 lo 0 n0 step))
                  ((b2 !f64-vec) (seed-merge-d2-zmm! d2 d1 t1 lo 0 n0))
@@ -200,18 +195,15 @@
         (t
          (let* (((t1 !f64-vec) (flat-dist-all! tmp x cs1 coff rows dim 0))
                 ((s1 !i32-vec) (if (fx= step 0) sids (seed-merge-sids! sids d1 t1 0 0 rows step)))
-                ((b1 !f64-vec) (if (fx= step 0) (seed-copy-d1! d1 t1 0 0 rows) (seed-merge-d1-zmm! d1 t1 0 0 rows)))
+                ((b1 !f64-vec) (if (fx= step 0) (copy-slice d1 t1 0 0 0 rows) (seed-merge-d1-zmm! d1 t1 0 0 rows)))
                 (total (f64-vec-sum b1)) (rng (random-next seed)) (nstep (fx+ step 1))
                 (nid (if (f64> total 0.0)
                        (weighted-seed b1 rows 0 (f64* total (f64/ (f64 rng) 2147483647.0)) 0)
                        (fxmod nstep rows))))
            (seed-centers x xt rows dim k cs1 b1 d2 t1 s1 nid rng nstep))))))
 
-  ;; Copies an i32-vec into a fresh linear buffer for lazy in-place mutation (param 0 enables __pwf).
-  (def- clone-i32 ((dst !i32-vec) (src i32-vec) (i i64) (n0 i64)) -> !i32-vec
-    (if (fx= i n0) dst (clone-i32 (i32-vec-set dst i (i32-vec-ref src i)) src (fx+ i 1) n0)))
-
-  ;; Stores pairwise squared separations and each center's half nearest-other Euclidean distance.
+  ;; Stores pairwise squared separations and each center's half nearest-other Euclidean distance. Only the
+  ;; upper triangle runs a distance, since a reversed pair negates every difference and squares it unchanged.
   (def- fill-sep ((sep !f64-vec) (shalf !f64-vec) (cs f64-vec) (dim i64) (k i64) (i i64) (j i64)
                   (near f64)) -> (pair f64-vec f64-vec)
     (cond ((fx= i k) (cons sep shalf))
@@ -220,7 +212,8 @@
              ((h !f64-vec) (f64-vec-set shalf i (if (n/finite? near) (f64* 0.5 (f64sqrt near)) near))))
          (fill-sep s h cs dim k (fx+ i 1) 0 (f64/ 1.0 0.0))))
       ((fx= i j) (fill-sep sep shalf cs dim k i (fx+ j 1) near))
-      (t (let* ((d (dist2-flat cs (fx* i dim) cs (fx* j dim) 0 dim 0.0))
+      (t (let* ((d (if (fx< j i) (f64-vec-ref sep (fx+ (fx* j (fx+ k 1)) i))
+                     (dist2-flat cs (fx* i dim) cs (fx* j dim) 0 dim 0.0)))
                 (next (if (f64< d near) d near)))
            (fill-sep (f64-vec-set sep (fx+ (fx* i (fx+ k 1)) j) d) shalf cs dim k i (fx+ j 1) next)))))
 
@@ -396,7 +389,7 @@
                     (hamerly-lloyd bl1 mids mode x xt cs hs dim k (fx+ i 1) size ids cxt starts left done early rw))
                    (rw
                     (hamerly-lloyd bl1 (i32-vec-set mids i nid) 3 x xt cs hs dim k (fx+ i 1) size ids cxt starts left done early t))
-                   (t (let (((nmids !i32-vec) (clone-i32 (i32-vec-make size 0) ids 0 size)))
+                   (t (let (((nmids !i32-vec) (copy-ids (i32-vec-make size 0) ids 0 0 size)))
                         (hamerly-lloyd bl1 (i32-vec-set nmids i nid) 3 x xt cs hs dim k (fx+ i 1) size
                           ids cxt starts left done early t))))))))))))
 
@@ -557,7 +550,7 @@
              (starts (if have prev-starts
                        (prefix-starts (i32-vec-make (fx+ k 1) 0) (count-clusters (i32-vec-make k 0) ids 0 rows) 0 k 0)))
              (cxt (if have prev-cxt
-                    (let ((ord (scatter-rows (i32-vec-make rows 0) (clone-i32 (i32-vec-make k 0) starts 0 k) ids 0 rows)))
+                    (let ((ord (scatter-rows (i32-vec-make rows 0) (copy-ids (i32-vec-make k 0) starts 0 0 k) ids 0 rows)))
                       (build-cxt (f64-vec-make (f64-vec-len xt) 0.0) xt ord rows dim 0))))
              ;; Cached rows imply the current centers already use this exact reduction.
              (ncs (if have old-cs
@@ -745,7 +738,7 @@
           (seed-centers-par x xt rows dim k cs d1 d2 sids nid rng nstep)))
       (let* ((lo (fx/ (fx* w rows) nc)) (t1 (vec-ref parts w)) (n0 (f64-vec-len t1)))
         (if (fx= step 0)
-          (seed-merge-chunks parts (fx+ w 1) nc rows step (seed-copy-d1! d1 t1 lo 0 n0) d2 sids
+          (seed-merge-chunks parts (fx+ w 1) nc rows step (copy-slice d1 t1 lo 0 0 n0) d2 sids
             x xt dim k cs seed)
           (let* (((s1 !i32-vec) (seed-merge-sids! sids d1 t1 lo 0 n0 step))
                  ((b2 !f64-vec) (seed-merge-d2-zmm! d2 d1 t1 lo 0 n0))
@@ -876,7 +869,7 @@
                  ((and have-st (fx= (i32-vec-len prev-ord) rows)) prev-ord)
                  (have-cxt prev-ord)
                  (t
-                  (scatter-rows (i32-vec-make rows 0) (clone-i32 (i32-vec-make k 0) starts 0 k) ids 0 rows))))
+                  (scatter-rows (i32-vec-make rows 0) (copy-ids (i32-vec-make k 0) starts 0 0 k) ids 0 rows))))
              (cxt (if have-cxt prev-cxt (build-cxt-par xt ord rows dim)))
              (ncs (if have-cxt old-cs
                     (let* ((nc (if (fx< dim 16) dim 16))
