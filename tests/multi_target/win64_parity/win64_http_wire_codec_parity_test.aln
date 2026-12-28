@@ -1,11 +1,11 @@
 #!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
-;;; tests/multi_target/platforms/win64_http_wire_codec_parity_test.aln -- HTTP codecs on Linux and Windows x64
+;;; tests/multi_target/win64_parity/win64_http_wire_codec_parity_test.aln -- HTTP codecs on Linux and Windows x64
 ;;; The programs in fixtures/win64_http_wire_codec_parity read and write HTTP/1.1 messages, HPACK, HTTP/2 frames, QPACK,
 ;;; HTTP/3 frames, multipart forms, cookies, routes, static files, redirects, rate limits, server-sent events and WebSocket
 ;;; frames, whole, cut and damaged. Each checks answers known from the RFCs and prints every result. Linux at -O1 is the
 ;;; reference. Linux at -O2 and stock Windows programs at -O1 and -O2 must print the same bytes.
 ;;; Two controls show that the comparison can fail: outputs changed by hand, and a built program changed by one letter.
-;;; Usage: build/alien-run --lib-dir lib --lib-dir tests/multi_target tests/multi_target/platforms/win64_http_wire_codec_parity_test.aln [--no-skip]
+;;; Usage: build/alien-run --lib-dir lib --lib-dir tests/multi_target tests/multi_target/win64_parity/win64_http_wire_codec_parity_test.aln [--no-skip]
 ;;; Compiling for both targets, the check of each Windows object and the Linux programs always run. Without a linker or
 ;;; Wine only the Windows programs are skipped.
 ;;; Env:

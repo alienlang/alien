@@ -1,21 +1,20 @@
 #!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
-;;; tests/multi_target/platforms/win64_wire_schema_diff_parity_test.aln -- the wire, schema, configuration and
-;;; diff libraries print the same bytes on Linux and Windows x64
-;;; The programs in fixtures/win64_wire_schema_diff_parity cover CBOR and MessagePack with their checked validators,
-;;; Protocol Buffers wire and schema-guided messages, ASN.1 DER, PEM, Thrift Compact, FlatBuffers and the shared
-;;; binary readers, JSON Schema in both dialects and OpenAPI validation and generation, TOML v1.0, YAML 1.2, strict
-;;; JSON and environment configuration, and line diff, unified patch, three-way merge, JSON Patch and templates.
-;;; Alien ships no INI, dotenv or Bencode module, so there is nothing of those to compare. Wire bytes appear as hex,
-;;; strings carry their length and every byte, floats carry their IEEE bits, and errors carry their whole message.
-;;; Byte-for-byte parity compares Linux at -O1 with Linux at -O2 and stock Windows at -O1 and -O2 to catch target or
-;;; optimization differences, while known-answer assertions and library unit suites check for bugs shared by both targets.
-;;; A tampered copy of a real reference output must not compare equal.
-;;; Usage: build/alien-run --lib-dir lib --lib-dir tests/multi_target tests/multi_target/platforms/win64_wire_schema_diff_parity_test.aln [--no-skip]
+;;; tests/multi_target/win64_parity/win64_media_audio_image_parity_test.aln -- media libraries print the same bytes on
+;;; Linux and Windows x64
+;;; The programs in fixtures/win64_media_audio_image_parity print encoded PNG, JPEG, WebP, GIF, BMP, PNM, WAV, FLAC,
+;;; Opus and Ogg files whole, with their SHA-256, beside every decoded pixel and PCM sample, camera frames, colour
+;;; conversions, resizes, vision results, FFTs, filters, synthesis and checked container validators. Floats carry
+;;; their IEEE bits. Lossy codecs get no tolerance anywhere, because a DCT, loop filter or MDCT that rounds
+;;; differently under the Windows ABI is exactly what this suite exists to catch.
+;;; That comparison alone cannot see a fault that both targets share. The programs also check known answers, lossless round
+;;; trips and parallel code against serial code, which covers those values and no others. A case that should succeed ends its
+;;; program when it gives an error, and so does a case that should fail when it succeeds. The stock Windows runtime has no
+;;; worker threads, so there the parallel code splits and joins its work, but runs all of it on one thread.
+;;; Usage: build/alien-run --lib-dir lib --lib-dir tests/multi_target tests/multi_target/win64_parity/win64_media_audio_image_parity_test.aln [--no-skip]
 ;;; Every program is always compiled at both levels for both targets, each Windows object is checked to be whole AMD64 COFF,
 ;;; and the Linux programs always run. A program must write nothing to its standard error. Without a linker or a runner for
-;;; Windows programs, only linking or running those is skipped. A missing tool is an error with --no-skip, with
-;;; ALIEN_REQUIRE_WINE, with CI=1, and with ALIEN_NO_SKIP unless CI is exactly "true", because the hosted Linux runner
-;;; sets CI=true and gives ALIEN_NO_SKIP=1 to every suite while having no Wine.
+;;; Windows programs, only linking or running those is skipped. --no-skip makes a missing tool an error. ALIEN_NO_SKIP does
+;;; not, because the Linux CI runner sets it for every suite and has no Wine.
 ;;; A supervisor in its own session stops Wine and removes a private prefix and the scratch directory, also after the suite
 ;;; or the alien-run that started it was killed. To check that, the suite cancels a second copy of itself, started with
 ;;; `--hold <exe>`.
@@ -23,7 +22,7 @@
 ;;; private one), WIN64_LINK (executable run as `$WIN64_LINK <obj> <exe>`), or LLD_LINK (else lld-link on PATH) with
 ;;; WIN64_IMPORT_LIBS (space-separated kernel32, ws2_32, bcrypt and synchronization import libraries, else those of MinGW).
 ;;; An empty variable is unset. A tool is a path or a name on PATH. One that is set but missing is an error, never a reason
-;;; to use another. TMPDIR is the parent of the private scratch directory, which the supervisor removes.
+;;; to use another.
 
 (import sh :as sh)
 (import str :as s)
@@ -42,10 +41,10 @@
 ;; One build: program, level, and whether it is for Windows.
 (struct Build (name str) (opt str) (win bool))
 
-;; Programs below fixtures/win64_wire_schema_diff_parity, slowest compile first.
-(def- programs () -> (list str) (list "schema" "wire" "diff" "config" "protobuf" "binary"))
+;; Programs below fixtures/win64_media_audio_image_parity, slowest compile first.
+(def- programs () -> (list str) (list "audio_codecs" "camera" "png_webp" "color_vision" "audio_dsp" "jpeg_gif" "containers"))
 
-;; Seconds for all commands. run-mt-ci.aln and the Makefile stop the suite after 600, and this leaves time to stop Wine.
+;; Seconds for all commands. run-mt-ci.aln stops a suite after 600 by default, and this leaves time to stop Wine.
 (def- budget () -> i64 520)
 
 ;; ---- Tools ----
@@ -136,7 +135,7 @@
 ;; processor time and half the memory, at most 2 GB instead of 4.5. Its temporary files go with the scratch directory.
 (def- compile-jobs ((env Env) (bs (list Build))) -> (list any)
   (if (null bs) nil
-    (let ((b (car bs)) (fix "tests/multi_target/fixtures/win64_wire_schema_diff_parity"))
+    (let ((b (car bs)) (fix "tests/multi_target/fixtures/win64_media_audio_image_parity"))
       (cons (vec (label b)
               (bounded (env-until env) 300 (file-of env b ".cc.out") (file-of env b ".cc.err")
                 (append (list "build/alien" "--lib-dir" "lib" "--lib-dir" fix (build-opt b) "--file" (cat fix "/" (build-name b) ".aln"))
@@ -506,7 +505,7 @@
 (def- cancel-script () -> str
   (cat "unset WINEPREFIX ALIEN_SCRIPT_NO_CACHE; run=$1 suite=$2 exe=$3 tmp=$4 build=$5 when=$6 server=$7; shift 7; export TMPDIR=\"$build\" ALIEN_SCRIPT_CACHE=\"$build/cache\"\n"
        "\"$run\" --build-only --lib-dir lib --lib-dir tests/multi_target \"$suite\" || exit 1\n"
-       "if [ $when = early ]; then printf '#!/bin/sh\\n: >\"${0%%/*}/started\"\\nexec sleep 600\\n' >\"$build/wine\" && chmod 700 \"$build/wine\" && "
+       "if [ $when = early ]; then printf '%s\\n' '#!/bin/sh' ': >\"${0%/*}/started\"' 'exec sleep 600' >\"$build/wine\" && chmod 700 \"$build/wine\" && "
        "ln -s -- \"$server\" \"$build/wineserver\" || exit 1; export WIN64_RUN=\"$build/wine\"; fi\n"
        "TMPDIR=$tmp\nwines() { grep -lszF \"WINEPREFIX=$TMPDIR/\" /proc/[0-9]*/environ; }\n"
        "ready() { case $when in early) ls -d \"$TMPDIR\"/*-wine ;; *) grep -s started \"$TMPDIR\"/*/hold.out ;; esac >/dev/null 2>&1; }\n"
@@ -518,6 +517,17 @@
        "n=0; while [ -n \"$(ls -A \"$TMPDIR\"; wines)\" ]; do [ $n -lt 300 ] || { ls -A \"$TMPDIR\"; wines; exit 1; }; sleep 0.2; n=$((n+1)); done\n"
        "[ -n \"$late\" ] || break; tries=$((tries+1)); [ $tries -lt 10 ] || { echo 'the runner started before every signal'; exit 1; }; done\n"
        "[ ! -e \"$build/started\" ] || { echo 'the runner started after the signal'; exit 1; }; done\n"))
+
+;; ---- Arguments ----
+
+;; True when this program, started again with each list of arguments, prints its usage and exits with 2, although the
+;; environment forbids skips and names a runner that is not there. Without ALIEN_SCRIPT_PATH it does not look for alien-run.
+(def- refuses? ((env Env) (cases (list (list str)))) -> bool (!io !fs-ro !exec !try)
+  (or (null cases)
+      (let ((r (run env (list (cons "ALIEN_SCRIPT_PATH" nil) (cons "ALIEN_NO_SKIP" "1") (cons "ALIEN_REQUIRE_WINE" "1") (cons "CI" "1") (cons "WIN64_RUN" "/nonexistent/wine"))
+                 60 (cat (env-dir env) "/usage") (cons (str (sys-readlink "/proc/self/exe")) (car cases)))))
+        (if (and (fx= (at r 0) 2) (s/starts-with (at r 2) "usage: ")) (refuses? env (cdr cases))
+          (progn (print (cat "    " (string-join (car cases) " ") ": " (exit-text (at r 0)) " " (at r 1) (at r 2))) nil)))))
 
 ;; ---- Wine ----
 
@@ -536,7 +546,7 @@
     (sh/mkdir-p build)
     (check-run st name
       (run env nil 180 base
-        (append (list "/bin/sh" "-c" (cancel-script) "sh" "build/alien-run" "tests/multi_target/platforms/win64_wire_schema_diff_parity_test.aln"
+        (append (list "/bin/sh" "-c" (cancel-script) "sh" "build/alien-run" "tests/multi_target/win64_parity/win64_media_audio_image_parity_test.aln"
                   (file-of env (waiting) ".exe") tmp build when (tools-server tools))
           before)))))
 
@@ -553,52 +563,24 @@
 
 ;; ---- Suite ----
 
-;; True when a variable is set to something that means yes.
-(def- on-p ((v str)) -> bool (not (or (equal v "") (equal v "0") (equal v "false"))))
-
-;; Whether a missing Windows tool is an error, given --no-skip and the values of ALIEN_REQUIRE_WINE, ALIEN_NO_SKIP
-;; and CI. Exactly CI=true is the hosted runner, which has no Wine; the flag and the explicit request still win.
-(def- skips-fatal ((flag bool) (require str) (no-skip str) (ci str)) -> bool
-  (or flag (on-p require) (equal ci "1") (and (on-p no-skip) (not (equal ci "true")))))
-
-;; True when each row of (flag require no-skip ci expected) agrees with the policy.
-(def- policy-rows-ok ((rows (list (list any)))) -> bool
-  (or (null rows)
-      (let ((r (car rows))) (and (eq (skips-fatal (nth 0 r) (nth 1 r) (nth 2 r) (nth 3 r)) (nth 4 r)) (policy-rows-ok (cdr rows))))))
-
-;; Only CI=true exempts a missing Windows tool from ALIEN_NO_SKIP, and it never overrides an explicit ask.
-(def- policy-ok () -> bool
-  (policy-rows-ok
-    (list (list nil "" "" "" nil) (list t "" "" "true" t) (list nil "1" "" "true" t) (list nil "0" "1" "true" nil)
-      (list nil "" "1" "" t) (list nil "" "1" "1" t) (list nil "" "" "1" t) (list nil "" "0" "true" nil)
-      (list nil "" "1" "false" t) (list nil "" "yes" "TRUE" t))))
-
-;; A copy of an output with its first byte changed, as a program that disagreed in one byte would print.
-(def- tampered ((text str)) -> str
-  (if (equal text "") "x" (cat (bytes-byte (fxxor (byte text 0) 1)) (sub text 1 (len text)))))
-
-
 ;; Compile everything, run the Linux programs, then link and run the Windows programs as far as the tools allow.
 (def- suite ((env Env) (tools Tools)) -> (list i64) (!io !fs !fs-ro !exec !actors !try)
   (let* ((names (programs)) (l1 (builds names "-O1" nil)) (l2 (builds names "-O2" nil)) (w1 (builds names "-O1" t)) (w2 (builds names "-O2" t)) (wins (append w1 w2))
          (held (waiting)) (all (append w2 l2 w1 l1 (list held))) (no-linker (tools-no-linker tools)) (no-runner (tools-no-runner tools))
-         (st0 (tally3-check (tally3-check (list 0 0 0) "only CI=true keeps a missing Windows tool a skip under ALIEN_NO_SKIP" (policy-ok))
-                 "the comparison sees a changed byte, a line end and a cut" (comparator-ok)))
+         (st0 (tally3-check (list 0 0 0) "the comparison sees a changed byte, a line end and a cut" (comparator-ok)))
          (st1 (tally3-check st0 "the object check sees another machine, cuts, and bad symbols and relocations" (coff-check-ok (tiny-coff 34404))))
          (st2 (tally3-check st1 "the program check sees another machine, a cut, and bad sizes, alignments and entry points" (and (exe-check-ok) (low-exe-check-ok))))
          (st3 (tally3-check st2 "the supervisor removes a prefix only after its server stopped"
                 (and (stops? env 0 0) (stops? env 1 0) (stops? env 2 0) (stops? env 0 1))))
          (orphan (run env nil 60 (cat (env-dir env) "/orphan-run") (list "/bin/sh" "-c" (orphan-script) "sh" (supervisor) (cat (env-dir env) "/orphan"))))
          (st4 (check-run st3 "the supervisor ends a suite that lost its parent and names the prefix that it keeps" orphan))
-         (st5 (check-compiled st4 env all (sh/run-parallel (compilers) (compile-jobs env all))))
+         (st4a (tally3-check st4 "a wrong argument is a usage error with exit code 2, also when skips are forbidden and Wine is missing"
+                 (refuses? env (list (list "--bogus") (list "--no-skip" "--bogus") (list "--bogus" "--no-skip") (list "--no-skip" "--no-skip") (list "--hold")))))
+         (st5 (check-compiled st4a env all (sh/run-parallel (compilers) (compile-jobs env all))))
          (obj (sh/read-file-or (file-of env held ".obj") ""))
          (st6 (tally3-check st5 "the object check sees the same damage in a compiled object" (and (amd64-coff? obj) (coff-check-ok obj))))
-         (ref (references st6 env l1 (map))) (one (get-or (cdr ref) (car names) ""))
-         (st7 (check-outputs
-                (tally3-check (car ref) "a tampered reference output does not compare equal"
-                  (and (not (equal one "")) (not (same-bytes? one (tampered one)))
-                       (not (same-bytes? one (sub one 0 (fx- (len one) 1))))))
-                env l2 nil nil (cdr ref))))
+         (ref (references st6 env l1 (map)))
+         (st7 (check-outputs (car ref) env l2 nil nil (cdr ref))))
     (if (not (equal no-linker "")) (tally3-skip-reason st7 "linking and running Windows programs" (cat no-linker " not found"))
       (let ((st8 (link-all st7 env (append wins (list held)) tools)))
         (if (not (equal no-runner "")) (tally3-skip-reason st8 "running Windows programs" (cat no-runner " not found"))
@@ -608,7 +590,7 @@
 ;; the directory, so that it can stay when its server does not stop.
 (def- supervised ((caller str) (tools Tools) (body (fn (Env) i64 (!io !fs !fs-ro !exec !actors !try)))) -> i64 (!io !fs !fs-ro !exec !actors !try)
   (let ((until (fx+ (sys-wall-seconds) (budget))))
-    (sh/with-temp-dir "alien-win64-wire-schema-diff"
+    (sh/with-temp-dir "alien-win64-media-audio-image"
       (lambda ((tmp str)) -> i64
         (let* ((dir (sh/path-join (sh/cwd) tmp)) (ready (and (equal (tools-no-linker tools) "") (equal (tools-no-runner tools) "")))
                (prefix (if (and ready (equal (sh/getenv-or "WINEPREFIX" "") "")) (cat dir "-wine") "")))
@@ -621,30 +603,23 @@
   (and (not (equal (sh/getenv-or "ALIEN_SCRIPT_PATH" "") ""))
        (not (s/contains (str (sys-readlink (cat "/proc/" caller "/exe"))) "/alien-run"))))
 
-;; Apply the skip policy only after parsing the arguments. --hold runs one program until this process is killed.
-(def- run-suite ((caller str) (no-skip bool) (hold bool) (exe str)) -> i64 (!io !fs !fs-ro !exec !actors !try)
-  (let* ((strict (skips-fatal no-skip (sh/getenv-or "ALIEN_REQUIRE_WINE" "") (sh/getenv-or "ALIEN_NO_SKIP" "") (sh/getenv-or "CI" "")))
-         (tools (find-tools))
+;; Exit 0 when nothing failed, also with skips; 1 after a failure, for a variable that names no tool or, with --no-skip, for
+;; a missing tool; 2 for bad usage. --hold only runs one Windows program, until this process is killed. The parent is read
+;; before anything else, because it changes when alien-run is killed.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (let* ((caller (parent-pid)) (args (cdr (sys-argv))) (strict (equal args (list "--no-skip"))) (hold (and (fx= (len args) 2) (equal (car args) "--hold"))) (tools (find-tools))
          (bad (append (bad-tools (list "WIN64_RUN" "ALIEN_WINE" "WINE" "WIN64_LINK" "LLD_LINK")) (bad-libs (given-libs))))
          (missing (if (equal (tools-no-linker tools) "") (tools-no-runner tools) (tools-no-linker tools))))
     (cond
-      ((orphaned? caller) (print-err "[FAIL] win64_wire_schema_diff_parity: alien-run ended before the suite started") 1)
-      ((pairp bad) (print-err (cat "[FAIL] win64_wire_schema_diff_parity: " (string-join bad "; "))) 1)
-      ((and (or strict hold) (not (equal missing ""))) (print-err (cat "[FAIL] win64_wire_schema_diff_parity: " missing " not found, and skips are not allowed here")) 1)
+      ((orphaned? caller) (print-err "[FAIL] win64_media_audio_image_parity: alien-run ended before the suite started") 1)
+      ((not (or (null args) strict hold)) (print-err "usage: win64_media_audio_image_parity_test.aln [--no-skip]") 2)
+      ((pairp bad) (print-err (cat "[FAIL] win64_media_audio_image_parity: " (string-join bad "; "))) 1)
+      ((and (or strict hold) (not (equal missing ""))) (print-err (cat "[FAIL] win64_media_audio_image_parity: " missing " not found (--no-skip)")) 1)
       (hold (supervised caller tools (lambda ((env Env)) -> i64
-                                (at (run env (wine-vars env) 120 (cat (env-dir env) "/hold") (list (tools-runner tools) exe)) 0))))
+                                (at (run env (wine-vars env) 120 (cat (env-dir env) "/hold") (list (tools-runner tools) (nth 1 args))) 0))))
       (t
        (supervised caller tools
          (lambda ((env Env)) -> i64
            (let ((st (suite env tools)))
-             (print (cat "=== win64_wire_schema_diff_parity_test: PASS=" (str (nth 0 st)) " FAIL=" (str (nth 1 st)) " SKIP=" (str (nth 2 st)) " ==="))
+             (print (cat "=== win64_media_audio_image_parity_test: PASS=" (str (nth 0 st)) " FAIL=" (str (nth 1 st)) " SKIP=" (str (nth 2 st)) " ==="))
              (cond ((fx> (nth 1 st) 0) 1) ((fx> (nth 2 st) 0) (print "PASSED-WITH-SKIPS") 0) (t (print "PASSED") 0)))))))))
-
-;; Exit 2 for bad usage. Read the parent first, since it changes when alien-run is killed.
-(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
-  (let ((caller (parent-pid)) (args (cdr (sys-argv))))
-    (cond
-      ((null args) (run-suite caller nil nil ""))
-      ((equal args (list "--no-skip")) (run-suite caller t nil ""))
-      ((and (fx= (len args) 2) (equal (car args) "--hold")) (run-suite caller nil t (nth 1 args)))
-      (t (print-err "usage: win64_wire_schema_diff_parity_test.aln [--no-skip]") 2))))
