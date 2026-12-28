@@ -232,22 +232,51 @@
            (parse-harness-lines (cdr lines) parity (put rows (nth 1 cols) row))))
         (t (parse-harness-lines (cdr lines) parity rows))))))
 
-;; Link and run one interleaved timing harness (Alien-S vs C arm vs optional Rust arm).
-(def- run-harness ((label str) (cc str) (root str) (dir str) (alien-o str) (c-o (? str))
-                   (rs-o (? str)) (rs-stub (? str)) (taskset (? str)) (rounds i64)) -> (map str any) !exec
+;; Pin only when the child observes the requested singleton affinity mask.
+(def- verified-taskset () -> (? str) (!fs-ro !exec)
+  (let* ((taskset (sh/which "taskset"))
+         (r (if (stringp taskset)
+              (sh/exec-cmd (list taskset "-c" "0" "awk" "/^Cpus_allowed_list:/ {print $2}" "/proc/self/status") "")
+              nil)))
+    (if (and (stringp taskset) r (fx= (at r 0) 0) (equal (s/trim (at r 1)) "0"))
+      taskset
+      nil)))
+
+;; Align sample loops equally across arms and specialize their external symbol prefixes.
+(def- build-loop ((alien str) (irv str) (dir str) (src str) (prefix str)) -> str (!fs !exec)
+  (let* ((path (sh/path-join dir (cat prefix "bench_loop.als")))
+         (obj (sh/path-join dir (cat prefix "bench_loop.o")))
+         (allowed (cat prefix "cmp_bytes:4," prefix "eq_bytes:4," prefix "find_byte:4,"
+                       prefix "scan_dec_exp:3," prefix "crc32c_sw:2")))
+    (write-file path (s/replace-all src "\"as_" (cat "\"" prefix)))
+    (exec-ok (cat "compile native sample loops for " prefix)
+      (list alien "--target" "x86-64-linux" "-O2" "--file" path "--out-obj" obj
+            "--sym-prefix" prefix "--leaf-align" "64" "--allow-syscall" "--verify-ir" "--ir-verify-bin" irv
+            "--allow-extern-leaf" allowed))
+    obj))
+
+;; The C and Rust objects implement the same C ABI as the generated Alien-S header.
+;; Give the foreign arms the corresponding link signatures without introducing a wrapper call.
+(def- foreign-signatures ((lines (list str)) (rust bool) (acc (list str))) -> (list str)
+  (if (null lines) acc
+    (let* ((cols (s/split-ws (car lines))) (sym (if (fx= (len cols) 8) (nth 7 cols) ""))
+           (prefix "xa_leafsig_as_"))
+      (if (and (s/starts-with sym prefix) (equal (nth 5 cols) "HIDDEN") (not (equal (nth 6 cols) "UND")))
+        (let* ((tail (sub sym (len prefix) (len sym)))
+               (c (cat "-Wl,--defsym=xa_leafsig_c_" tail "=" sym))
+               (rs (cat "-Wl,--defsym=xa_leafsig_rs_" tail "=" sym)))
+          (foreign-signatures (cdr lines) rust (if rust (cons rs (cons c acc)) (cons c acc))))
+        (foreign-signatures (cdr lines) rust acc)))))
+
+;; Link the controller, typed sample loops, and unchanged kernel objects.
+(def- run-harness ((label str) (cc str) (dir str) (host-objs (list str)) (alien-o str) (c-o str)
+                   (rust-objs (list str)) (aliases (list str)) (taskset (? str)) (rounds i64)) -> (map str any) !exec
   (let* ((exe (sh/path-join dir (cat "harness_" label)))
-         (h-c (sh/path-join root "bench/alien_s/harness.c"))
-         (have-c (if (stringp c-o) "-DHAVE_C=1" "-DHAVE_C=0"))
-         (have-rs (if (stringp rs-o) "-DHAVE_RUST=1" "-DHAVE_RUST=0"))
-         (extra-c (if (stringp c-o) (list c-o) nil))
-         (extra-rs (if (and (stringp rs-o) (stringp rs-stub)) (list rs-o rs-stub) nil))
-         (link-argv (append (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror"
-                                  "-I" dir "-DALIEN_HEADER=\"alien_o2.h\"" have-c have-rs h-c alien-o)
-                            extra-c extra-rs (list "-o" exe)))
+         (link-argv (append (list cc "-Wl,--export-dynamic") host-objs (list alien-o c-o)
+                            rust-objs aliases (list "-ldl" "-lm" "-pthread" "-o" exe)))
          (_ (exec-ok (cat "link harness " label) link-argv))
-         (run-argv (if (stringp taskset)
-                     (list taskset "-c" "0" exe "--rounds" (str rounds))
-                     (list exe "--rounds" (str rounds))))
+         (run-argv (append (if (stringp taskset) (list taskset "-c" "0") nil)
+                           (list exe "--rounds" (str rounds)) (if (null rust-objs) nil (list "--rust"))))
          (out (exec-ok (cat "run harness " label) run-argv))
          (parsed (parse-harness-lines (s/split-lines out) nil (make-map))))
     (if (not (car parsed))
@@ -351,12 +380,24 @@
       (print (cat "  " nm ": Alien-S=" as-s " ns, GCC=" g-s " ns, Clang=" cl-s " ns, Rust=" rs-s " ns"))
       (print-summary-loop (cdr names) lat))))
 
+;; Rename the C definitions to the exported names so the compiler checks each generated prototype.
+(def- header-defines ((names (list str))) -> (list str)
+  (if (null names) nil
+    (cons (cat "-Dc_" (car names) "=as_" (car names)) (header-defines (cdr names)))))
+
+;; Check both the header syntax and agreement with the unchanged C reference definitions.
+(def- check-header ((cc str) (header str) (c-src str)) -> str !exec
+  (exec-ok "check generated Alien-S C header against c_ref.c"
+    (append (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-fsyntax-only" "-include" header)
+            (header-defines (leaf-names)) (list c-src))))
+
 ;; Compile `c_ref.c` with an optional C compiler (`gcc` or `clang`) and inspect its `.text` footprint.
 (def- compile-c-arm ((label str) (tool-name str) (cc (? str)) (readelf str)
-                     (c-src str) (out-o str)) -> (pair (? str) (? (map str any))) (!io !exec)
+                     (c-src str) (header str) (out-o str)) -> (pair (? str) (? (map str any))) (!io !exec)
   (if (not (stringp cc))
     (progn (print (cat "[SKIP] " label " baseline: " tool-name " not found")) (cons nil nil))
     (progn
+      (check-header cc header c-src)
       (exec-ok (cat "compile c_ref.c (" label ")")
         (list cc "-O3" "-fno-builtin" "-ffreestanding" "-c" c-src "-o" out-o))
       (cons out-o (inspect-obj readelf out-o "c_")))))
@@ -371,11 +412,12 @@
               "--crate-type=lib" "--emit=obj" rs-src "-o" out-o))
       (cons out-o (inspect-obj readelf out-o "rs_")))))
 
-;; Run one C-arm interleaved timing harness when both compiler and compiled C object are present.
-(def- maybe-run-harness ((label str) (cc (? str)) (root str) (dir str) (alien-o str) (c-o (? str))
-                         (rs-o (? str)) (rs-stub (? str)) (taskset (? str)) (rounds i64)) -> (? (map str any)) !exec
+;; Run one C-arm interleaved timing harness when its compiled baseline is available.
+(def- maybe-run-harness ((label str) (cc (? str)) (dir str) (host-objs (list str)) (alien-o str) (c-o (? str))
+                         (rust-objs (list str)) (aliases (list str)) (taskset (? str)) (rounds i64))
+    -> (? (map str any)) !exec
   (if (and (stringp cc) (stringp c-o))
-    (run-harness label cc root dir alien-o c-o rs-o rs-stub taskset rounds)
+    (run-harness label cc dir host-objs alien-o c-o rust-objs aliases taskset rounds)
     nil))
 
 ;; Print compiled `.text` section and leaf-sum totals for Alien-S and each available baseline.
@@ -409,10 +451,11 @@
          (clang (sh/which "clang"))
          (rustc (sh/which "rustc"))
          (readelf-opt (sh/which "readelf"))
-         (taskset (sh/which "taskset"))
+         (taskset (verified-taskset))
+         (host-o (sh/path-join dir "harness.o"))
          (x64-o (sh/path-join dir "alien_o2.o"))
-         (x64-h (sh/path-join dir "alien_o2.h"))
          (x64-sym (sh/path-join dir "alien_o2.json"))
+         (x64-h (sh/path-join dir "alien_o2.h"))
          (a64-o (sh/path-join dir "alien_a64_o2.o"))
          (a64-sym (sh/path-join dir "alien_a64_o2.json")))
     (if (not (and (sh/exec-p alien) (sh/exec-p irv)))
@@ -423,7 +466,7 @@
       (let* ((readelf readelf-opt)
              (_ (exec-ok "compile Alien-S x86-64-none -O2"
                   (list alien "--target" "x86-64-none" "-O2" "--file" leaves-src
-                        "--out-obj" x64-o "--emit-header" x64-h "--emit-symmap" x64-sym
+                        "--out-obj" x64-o "--emit-header" x64-h "--emit-symmap" x64-sym "--emit-leaf-sigs"
                         "--sym-prefix" "as_" "--leaf-align" "16" "--verify-ir" "--ir-verify-bin" irv)))
              (_ (exec-ok "compile Alien-S aarch64-none -O2"
                   (list alien "--target" "aarch64-none" "-O2" "--file" leaves-src
@@ -431,8 +474,8 @@
                         "--sym-prefix" "as_" "--leaf-align" "16" "--verify-ir" "--ir-verify-bin" irv)))
              (sz-as-x64 (symmap-to-size-record x64-sym))
              (sz-as-a64 (symmap-to-size-record a64-sym))
-             (gcc-arm (compile-c-arm "GCC -O3" "gcc" gcc readelf c-src (sh/path-join dir "c_gcc.o")))
-             (clang-arm (compile-c-arm "Clang -O3" "clang" clang readelf c-src (sh/path-join dir "c_clang.o")))
+             (gcc-arm (compile-c-arm "GCC -O3" "gcc" gcc readelf c-src x64-h (sh/path-join dir "c_gcc.o")))
+             (clang-arm (compile-c-arm "Clang -O3" "clang" clang readelf c-src x64-h (sh/path-join dir "c_clang.o")))
              (rs-arm (compile-rust-arm rustc readelf rs-src (sh/path-join dir "rs.o")))
              (gcc-o (car gcc-arm))
              (sz-gcc (cdr gcc-arm))
@@ -442,12 +485,28 @@
              (sz-rs (cdr rs-arm))
              (link-cc (if (stringp gcc) gcc clang))
              (rs-unds (if (mapp sz-rs) (vec-to-list (get sz-rs "undefined_symbols")) nil))
-             (rs-stub (if (and (stringp rs-o) (stringp link-cc))
-                        (build-rust-stub link-cc root dir rs-unds)
-                        nil))
+             (loop-src (if (stringp link-cc) (read-file (sh/path-join root "bench/alien_s/bench_loop.als")) ""))
+             (rust-objs (if (and (stringp rs-o) (stringp link-cc))
+                          (list (build-loop alien irv dir loop-src "rs_") rs-o
+                                (build-rust-stub link-cc root dir rs-unds))
+                          nil))
+             (host-objs (if (stringp link-cc)
+                          (progn
+                            (exec-ok "compile Alien-S benchmark controller"
+                              (list alien "--target" "x86-64-linux" "-O2" "--lib-dir" (sh/path-join root "lib")
+                                    "--file" (sh/path-join root "bench/alien_s/harness.aln") "--out-obj" host-o))
+                            (list host-o (build-loop alien irv dir loop-src "as_") (build-loop alien irv dir loop-src "c_")))
+                          nil))
+             (aliases (if (stringp link-cc)
+                        (foreign-signatures
+                          (s/split-lines (exec-ok "read Alien-S leaf signatures" (list readelf "-sW" x64-o)))
+                          (not (null rust-objs)) nil)
+                        (let ((cc (sh/which "cc")))
+                          (if (stringp cc) (check-header cc x64-h c-src) (print "[SKIP] C header check: cc not found"))
+                          nil)))
              (fp-audits (run-footprint-audits root dir))
-             (gcc-rows (maybe-run-harness "gcc" link-cc root dir x64-o gcc-o rs-o rs-stub taskset rounds))
-             (clang-rows (maybe-run-harness "clang" link-cc root dir x64-o clang-o rs-o rs-stub taskset rounds))
+             (gcc-rows (maybe-run-harness "gcc" link-cc dir host-objs x64-o gcc-o rust-objs aliases taskset rounds))
+             (clang-rows (maybe-run-harness "clang" link-cc dir host-objs x64-o clang-o rust-objs aliases taskset rounds))
              (sizes-0 (map "alien_s_x86_64_o2" sz-as-x64 "alien_s_aarch64_o2" sz-as-a64))
              (sizes-1 (if (mapp sz-gcc) (put sizes-0 "gcc_o3" sz-gcc) sizes-0))
              (sizes-2 (if (mapp sz-clang) (put sizes-1 "clang_o3" sz-clang) sizes-1))
