@@ -1,0 +1,50 @@
+;;; tests/media/png_rows_mods/damage_chunks.aln -- tRNS, palette padding, split IDAT header, and 65k-chunk budget checks.
+
+(module png_rows_mods.damage_chunks
+  (import deflate :as defl)
+  (import png_geom :as pg)
+  (import media_frame :as mf)
+  (import media_decode_core :as mdc)
+  (import png_rows_mods.support :only (check err-text each chunk png-of raw-of fill-str rep plte
+            full rows same budget))
+  (import png_rows_mods.damage_mutants :only (same-outcome))
+  (export test-details test-many-chunks)
+
+  ;; tRNS and palette details, chunk order, and where the zlib header is cut: both paths agree on every one.
+  (def test-details () -> i64 (!io)
+    (let* ((key (lambda ((vs (list i64))) -> str (chunk "tRNS" (bytes-concat (map-u16 vs)))))
+           (g8 (raw-of 60 40 8 0 0 nil 3)) (c8 (raw-of 60 40 8 2 0 nil 1)) (g16 (raw-of 60 40 16 0 0 nil 1)) (g2 (raw-of 61 40 2 0 0 nil 255))
+           (one (lambda ((ct i64) (bd i64) (w i64) (pre (list str)) (raw str)) -> str (png-of w 40 bd ct pre (defl/zlib-compress raw) 100 nil)))
+           (z (defl/zlib-compress g8)) (n (len z)) (txt (chunk "tEXt" "k")))
+      ;; An 8-bit key with a high byte: what the full decode makes of it.
+      (each '(1 257 65281 256 511) (lambda ((v i64)) -> i64 (progn (same-outcome (funcall one 0 8 60 (list (funcall key (list v))) g8) (cat "gray key " (str v)))
+        (same-outcome (funcall one 2 8 60 (list (funcall key (list 1 1 v))) c8) (cat "rgb key " (str v)))
+        (same-outcome (funcall one 0 16 60 (list (funcall key (list v))) g16) (cat "gray16 key " (str v)))
+        (same-outcome (funcall one 0 2 61 (list (funcall key (list v))) g2) (cat "gray2 key " (str v))))))
+      (same-outcome (funcall one 3 8 60 (list (plte 4) (chunk "tRNS" "")) g8) "empty tRNS of a palette")
+      (same-outcome (funcall one 0 8 60 (list (chunk "tRNS" "")) g8) "empty tRNS of gray")
+      (same-outcome (funcall one 2 8 60 (list (chunk "tRNS" "")) c8) "empty tRNS of rgb")
+      ;; 61 pixels leave padding bits in the last byte of a row; indexes there are not pixels.
+      (each '(1 2 4) (lambda ((bd i64)) -> i64
+        (let* ((rb (pg/raw-row-bytes 61 3 bd)) (row (cat (fill-str rb 0) (bytes-byte (fx- (fxshl 1 (fx- 8 (fxmod (fx* 61 bd) 8))) 1)))) (p (funcall one 3 bd 61 (list (plte 1)) (rep row 40 nil))))
+          (check (fx= (same-outcome p (cat "padding bits, depth " (str bd))) 1) (cat "padding bits decode, depth " (str bd))))))
+      ;; Image data in two runs, no image data, only empty chunks, and the zlib header in two chunks or alone.
+      (let ((mk (lambda ((cs (list str))) -> str (png-of 60 40 8 0 cs "" 0 nil))) (a (chunk "IDAT" (sub z 0 50))) (b (chunk "IDAT" (sub z 50 n))) (e (chunk "IDAT" "")))
+        (check (fx= (same-outcome (funcall mk (list a txt b)) "two runs of IDAT") 0) "two runs of IDAT are an error")
+        (check (equal (err-text (rows (funcall mk (list e e)) 5 5 1)) "png: empty IDAT stream") "only empty IDAT chunks")
+        (same-outcome (funcall mk (list e e)) "only empty IDAT chunks, both") (same-outcome (funcall mk nil) "no IDAT")
+        (each (list (list (chunk "IDAT" (sub z 0 1)) (chunk "IDAT" (sub z 1 n))) (list (chunk "IDAT" (sub z 0 2)) (chunk "IDAT" (sub z 2 n))) (list e (chunk "IDAT" (sub z 0 1)) e (chunk "IDAT" (sub z 1 n))))
+          (lambda ((cs (list str))) -> i64
+            (check (fx= (same-outcome (funcall mk cs) "cut zlib header") 1) "a cut zlib header decodes without a work limit"))))))
+
+  ;; Big-endian 16-bit values.
+  (def- map-u16 ((vs (list i64))) -> (list str)
+    (if (null vs) nil (cons (cat (bytes-byte (fxshr (car vs) 8)) (bytes-byte (fxand (car vs) 255))) (map-u16 (cdr vs)))))
+
+  ;; More than 65,536 IDAT chunks: the estimate counts each, and the picture decodes within it.
+  (def test-many-chunks () -> i64 (!io)
+    (let* ((raw (raw-of 340 300 8 0 0 nil 255)) (z (defl/zlib-compress raw)) (n (len z)) (p (png-of 340 300 8 0 nil z 1 nil)) (b (budget p)))
+      (check (fx> n 66000) (cat "more than 65,536 chunks: " (str n)))
+      (check (fx= (mdc/pngbudget-rows-bytes b) (fx+ (fx+ (fx* 168 n) 1024) (fx+ 589824 (fx* 6 (mf/cap-align 341))))) "memory of many chunks")
+      (same p (full p "many chunks") 50 50 1 "many chunks")))
+)

@@ -1,0 +1,52 @@
+;;; tests/media/png_rows_mods/damage_mutants.aln -- Damaged, truncated, and bit-flipped PNG stream parity checks.
+
+(module png_rows_mods.damage_mutants
+  (import result :as res)
+  (import deflate :as defl)
+  (import media_decode_core :as mdc)
+  (import media_mutant_helpers :as mh)
+  (import png_rows_mods.support :only (check err-text each png-of raw-of fill-str plte stored wide-ml rows same))
+  (export same-outcome test-damage)
+
+
+  ;; ---------------------------------------------------------------------------
+  ;; Damaged files
+  ;; ---------------------------------------------------------------------------
+
+  ;; The outcome of both paths must be the same: equal pixels or equal error texts.
+  (def same-outcome ((p str) (tag str)) -> i64 (!io)
+    (let ((a (mdc/decode-image-raster-limits-only p (wide-ml))) (b (rows p 5 5 1)))
+      (match a
+        ((res/Ok f) (progn (same p f 5 5 1 tag) 1))
+        ((res/Err e) (progn (check (equal e (err-text b)) (cat tag ": full \"" e "\" rows \"" (err-text b) "\"")) 0)))))
+
+  ;; Flips bits and compares both paths; returns how many files still decode. packed flips them in stream z (every CRC-32 stays
+  ;; right), otherwise in the scanlines z before they are compressed, which reaches the filter and palette errors.
+  (def- mutants ((k i64) (packed bool) (z str) (w i64) (h i64) (ct i64) (pre (list str)) (s i64) (good i64) (tag str)) -> i64 (!io)
+    (if (fx<= k 0) good
+      (let* ((s1 (mh/lcg s)) (m0 (mh/flip-bits z (fx+ 1 (fxmod k 3)) 0 (if (fx= (fxmod k 2) 0) (len z) 60) s1))
+             (m (if packed m0 (defl/zlib-compress-level m0 1))))
+        (mutants (fx- k 1) packed z w h ct pre (mh/lcg s1)
+                 (fx+ good (same-outcome (png-of w h 8 ct pre m (if (fx= (fxmod k 5) 0) 11 0) nil) (cat tag " mutant " (str k)))) tag))))
+
+  ;; One 61-pixel wide RGB image of h rows from stream z on both paths.
+  (def- one-damaged ((z str) (h i64) (tag str)) -> i64 (!io)
+    (same-outcome (png-of 61 h 8 2 nil z 0 nil) tag))
+
+  ;; Truncated and extended streams, wrong row counts, bad filter types and checksums, and random bit flips.
+  (def test-damage () -> i64 (!io)
+    (let* ((w 61) (h 47) (raw (raw-of w h 8 2 0 nil 255)) (z (defl/zlib-compress raw)) (n (len z))
+           (bad-ft (cat (sub raw 0 (fx* 20 184)) (bytes-byte 5) (sub raw (fx+ 1 (fx* 20 184)) (len raw)))))
+      (each '(1 2 3 4 5 9 100 2000) (lambda ((cut i64)) -> i64 (progn (one-damaged (sub z 0 (fx- n cut)) h (cat "cut by " (str cut))))))
+      (one-damaged (sub z 0 1) h "one byte") (one-damaged (cat z "x") h "one byte more") (one-damaged z (fx+ h 1) "one row missing") (one-damaged z (fx- h 1) "one row more")
+      (one-damaged (mh/set-byte z (fx- n 1) (fxxor 1 (byte z (fx- n 1)))) h "bad checksum") (one-damaged (defl/zlib-compress bad-ft) h "filter type 5")
+      (check (equal (err-text (rows (png-of w h 8 2 nil (defl/zlib-compress bad-ft) 0 nil) 5 5 1)) "png: invalid scanline filter type") "filter type error")
+      (mutants 400 t z w h 2 nil 7 0 "rgb8")
+      (mutants 200 t (stored raw 500 (cat (bytes-byte 120) (bytes-byte 1))) w h 2 nil 9 0 "stored")
+      (let* ((ok1 (mutants 200 nil raw w h 2 nil 13 0 "rgb8 rows")) (pal (raw-of 97 33 8 3 0 nil 127)) (pre (list (plte 128)))
+             (ok2 (mutants 200 nil (bytes-concat (list (fill-str 1 0) (sub pal 1 98) (fill-str (fx* 32 98) 0))) 97 33 3 pre 17 0 "palette rows")))
+        (check (and (fx> ok1 20) (fx< ok1 200)) (cat "rgb8 rows that decode " (str ok1)))
+        (check (and (fx> ok2 20) (fx< ok2 200)) (cat "palette rows that decode " (str ok2))))
+      0))
+
+)

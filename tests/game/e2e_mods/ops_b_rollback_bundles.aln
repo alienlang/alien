@@ -1,0 +1,42 @@
+;;; tests/game/e2e_mods/ops_b_rollback_bundles.aln -- Matching and out-of-order rollback bundle boundary steps.
+
+(module e2e_mods.ops_b_rollback_bundles
+  (import game_bridge :as b)
+  (export rollback-bundle-steps)
+
+  ;; Build a tick/input packet for the rollback bundle parity cases.
+  (def- packet ((delta i64) (input any)) -> any
+    (b/jmap (list (cons "tick" (b/jadd (b/r "base") delta)) (cons "input" input))))
+
+  ;; Check matching and out-of-order bundles on both sides of the signed Wasm tick boundary and across it.
+  (def rollback-bundle-steps () -> (list any)
+    (let ((empty (b/jmap nil))
+          (correction (b/jmap (list (cons "keysDown" 4294967295) (cons "keysPressed" 2147483648)
+                                   (cons "ptrX" -2000000) (cons "ptrY" 2000000) (cons "ptrFlags" 17)))))
+      (list
+        (b/s-let "bundleResults" (b/jvec))
+        (b/s-each "base" (b/jlist (list 0 2147483646 2147483648 4294967288))
+          (list
+            (b/s-let "seen" (b/jvec))
+            (b/s-let "restoreAt" -1)
+            (b/s-let "h" (b/jmap (list
+              (cons "snapshot" (b/jfn nil nil (b/u8 (b/jlist (list (b/jlen (b/r "seen")))))))
+              (cons "restore" (b/jfn (list "snap") (list (b/s-mut "restoreAt" (b/rp (list "snap" 0)))) 0))
+              (cons "stepAndRender" (b/jfn (list "in") (list (b/s-push "seen" (b/r "in"))) (b/jn))))))
+            (b/s-new "q" (list "rb" "AlienRollbackSession") (list (b/r "h")))
+            (b/s-set "q" "currentTick" (b/r "base"))
+            (b/s-set "q" "confirmedTick" (b/r "base"))
+            (b/s-set "q" "_pruneCursor" (b/jcond (b/jlt (b/r "base") 16) 0 (b/jsub (b/r "base") 16)))
+            (b/s-for "i" 0 4 (list (b/s-call0 (list "q" "stepLocal") (list empty))))
+            (b/s-call "matched" (list "q" "receiveRemoteBundle") (list (b/jlist (list (packet 0 empty)))))
+            (b/s-let "afterMatch" (b/rp (list "q" "confirmedTick")))
+            (b/s-call "corrected" (list "q" "receiveRemoteBundle")
+              (list (b/jlist (list (packet 3 (b/jmap (list (cons "keysDown" 8)))) (packet 1 correction) (b/jn)))))
+            (b/s-let "afterCorrect" (b/rp (list "q" "confirmedTick")))
+            (b/s-let "merged" (b/rp (list "seen" 4)))
+            (b/s-push "bundleResults" (b/jlist (list (b/r "matched") (b/jsub (b/r "afterMatch") (b/r "base"))
+              (b/r "corrected") (b/r "restoreAt") (b/jsub (b/r "afterCorrect") (b/r "base"))
+              (b/rp (list "merged" "keysDown")) (b/rp (list "merged" "keysPressed"))
+              (b/rp (list "merged" "ptrX")) (b/rp (list "merged" "ptrY")) (b/rp (list "merged" "ptrFlags")))))))
+        (b/s-out "bundles" (b/r "bundleResults")))))
+)

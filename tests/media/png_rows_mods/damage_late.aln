@@ -1,0 +1,87 @@
+;;; tests/media/png_rows_mods/damage_late.aln -- Late inflate, symbol, and checksum error checks under PNG row budgets.
+
+(module png_rows_mods.damage_late
+  (import result :as res)
+  (import deflate :as defl)
+  (import png_zlib :as pz)
+  (import png_rows :as pr)
+  (import media_decode_core :as mdc)
+  (import media_mutant_helpers :as mh)
+  (import png_rows_mods.support :only (check err-text each png-of raw-of fill-str stored wide-ml wide-il least))
+  (export test-late-errors)
+
+  ;; Errors behind the last row are found where they are, for the work of the good file: nothing is decoded or paid twice. pay is
+  ;; what the block with the error may cost more.
+  (def- late-error ((z str) (h i64) (k i64) (tag str)) -> i64 (!io)
+    (let* ((p (png-of 517 h 8 2 nil z 4096 nil)) (want (err-text (mdc/decode-image-raster-limits-only p (wide-ml)))))
+      (check (not (equal want "")) (cat tag " is an error"))
+      (check (equal (err-text (pr/png-rows-thumb p (wide-il) 64 37 1 k)) want) (cat tag ": want \"" want "\" got \"" (err-text (pr/png-rows-thumb p (wide-il) 64 37 1 k)) "\""))))
+
+  ;; Damages the last sixth of z k times: each file gives the text of the full decode for the work of the good one and four more
+  ;; blocks, which a second pass would exceed.
+  (def- late-mutants ((k i64) (z str) (work i64) (s i64) (bad i64)) -> i64 (!io)
+    (if (fx<= k 0) (check (fx> bad 100) (cat "late mutants that fail " (str bad)))
+      (let* ((s1 (mh/lcg s)) (n (len z)) (p (png-of 517 301 8 2 nil (mh/flip-bits z (fx+ 1 (fxmod k 2)) (fx- n (fx/ n 6)) n s1) 4096 nil))
+             (want (err-text (mdc/decode-image-raster-limits-only p (wide-ml)))) (got (err-text (pr/png-rows-thumb p (wide-il) 64 37 1 work))))
+        (check (equal got want) (cat "late mutant " (str k) ": want \"" want "\" got \"" got "\""))
+        (late-mutants (fx- k 1) z work (mh/lcg s1) (if (equal want "") bad (fx+ bad 1))))))
+
+  ;; Bits (first one lowest) packed into bytes.
+  (def- pack-bits ((bs (list i64)) (cur i64) (k i64) (acc (list str))) -> str
+    (cond ((null bs) (bytes-concat (reverse (cons (bytes-byte cur) acc))))
+          ((fx= k 7) (pack-bits (cdr bs) 0 0 (cons (bytes-byte (fxor cur (fxshl (car bs) 7))) acc)))
+          (t (pack-bits (cdr bs) (fxor cur (fxshl (car bs) k)) (fx+ k 1) acc))))
+
+  ;; A fixed block of zero literals up to m bytes of a 600 x 500 gray picture and then the codes bs, which are an error: the row
+  ;; decoder says so for the work of what comes before. Every literal leaves the next code at bit 3 of a byte.
+  (def- symbol-error ((m i64) (bs (list i64)) (want str)) -> i64 (!io)
+    (let ((p (png-of 600 500 8 0 nil (cat (bytes-byte 120) (bytes-byte 156) (bytes-byte 99) (fill-str (fx- m 1) 96) (pack-bits (cons 0 (cons 0 (cons 0 bs))) 0 0 nil) "abcdefgh") 0 nil)))
+      (check (equal (err-text (mdc/decode-image-raster-limits-only p (wide-ml))) want) (cat "symbol error, full: " want))
+      (check (equal (err-text (pr/png-rows-thumb p (wide-il) 64 37 1 (fx+ m 5120))) want)
+             (cat "symbol error: want " want " got " (err-text (pr/png-rows-thumb p (wide-il) 64 37 1 (fx+ m 5120)))))))
+
+  ;; A rare first byte has a code of more than 10 bits: the standard decoder reads it with the tables of the fast one's block.
+  (def- test-long-code () -> i64 (!io)
+    (let* ((v (skewed (u8-vec-make 60000 0) 1 77)) (z (defl/zlib-compress (bytes-from-tvec (u8-vec-set v 0 255) 0 60000))) (n (len z)))
+      (bind ((p i64) (b i64) (c i64)) (pz/r5-refill z n 2 0 0)
+        (bind ((p1 i64) (b1 i64) (c1 i64) (sh pz/StreamHuff)) (pz/r5-open-huff z n p b c (pz/no-huff 0 1000000) 0)
+          (let* ((k (fxand c1 7)) (at (lambda ((mx i64)) -> str (pz/zlib-error-at z (list (cons 0 n)) (fx- n (fx- p1 (fxshr c1 3))) (fxand b1 (fx- (fxshl 1 k) 1)) k mx 0 1 2 sh))))
+            (check (equal (funcall at 60000) "") (cat "long first code: " (funcall at 60000)))
+            (check (equal (funcall at 0) "deflate: output exceeds limit") (cat "long first code without room: " (funcall at 0))))))))
+
+  ;; Bytes whose values halve in frequency, so that rare ones get long codes.
+  (def- skewed ((v !u8-vec) (i i64) (x i64)) -> u8-vec
+    (if (fx>= i (u8-vec-len v)) v
+      (let ((x1 (mh/lcg x))) (skewed (u8-vec-set v i (low-ones (fxshr x1 12) 0)) (fx+ i 1) x1))))
+
+  ;; Number of ones at the low end of x.
+  (def- low-ones ((x i64) (k i64)) -> i64 (if (fx= (fxand x 1) 0) k (low-ones (fxshr x 1) (fx+ k 1))))
+
+  ;; Late errors under real budgets, for one long stream of dynamic blocks and for a stored one.
+  (def test-late-errors () -> i64 (!io)
+    (let* ((w 517) (h 301) (raw (raw-of w h 8 2 0 nil 255)) (hd (cat (bytes-byte 120) (bytes-byte 156))))
+      (each (list (defl/zlib-compress raw) (stored raw 65535 hd))
+        (lambda ((z str)) -> i64
+          (let* ((n (len z)) (good (png-of w h 8 2 nil z 4096 nil)) (body (sub z 0 (fx- n 4)))
+                 (k (least (lambda ((m i64)) -> bool (res/ok-p (pr/png-rows-thumb good (wide-il) 64 37 1 m))) 0 100000000)))
+            (check (fx< k (fx* 2 (len raw))) "one pass costs less than two")
+            (late-error (cat body "abcd") h k "bad checksum")
+            (late-error (cat z "x") h k "one byte more")
+            (late-error (cat z z) h k "a second stream behind the first")
+            (late-error body h k "no checksum")
+            (late-error (sub z 0 (fx- n 2)) h k "half a checksum")
+            (late-error z (fx+ h 1) k "one row missing")
+            (late-error z (fx- h 1) k "one row more")
+            ;; A block that cannot be opened costs its price, a quarter of what the full decode charges.
+            (late-error (sub z 0 (fx/ n 2)) h k "half the stream"))))
+      (test-long-code)
+      (symbol-error 300000 '(1 1 0 0 0 1 1 0) "png: deflate: invalid literal/length code")
+      (symbol-error 300000 '(0 0 0 0 0 0 1 1 1 1 1 0) "png: deflate: invalid distance code")
+      (symbol-error 300400 '(1 1 0 0 0 1 0 1 0 0 0 0 0) "png: deflate: output exceeds limit")
+      (let* ((z (defl/zlib-compress raw)) (good (png-of w h 8 2 nil z 4096 nil)))
+        (late-mutants 150 z (fx+ 60000 (least (lambda ((m i64)) -> bool (res/ok-p (pr/png-rows-thumb good (wide-il) 64 37 1 m))) 0 100000000)) 23 0))
+      ;; 2,300 x 1,900 RGB with 20 million units, twice of which the old way would have needed.
+      (let* ((z (defl/zlib-compress-level (raw-of 2300 1900 8 2 1 nil 63) 1)) (p (png-of 2300 1900 8 2 nil (cat (sub z 0 (fx- (len z) 4)) "abcd") 8192 nil)))
+        (check (equal (err-text (pr/png-rows-thumb p (wide-il) 256 211 1 60000000)) "png: zlib: adler-32 mismatch") "bad checksum of a large picture"))))
+
+)
