@@ -1,0 +1,865 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir ext/ml/rt_aln/engines
+;;; tests/ml/rt_aln/engines/engine_ext_multi_test.aln -- EXT_MULTI dispatcher against a strict recording handler.
+;;;
+;;; The mock records every token list it receives, so the tests compare exact sequences and exact call counts
+;;; rather than replies alone. That is what catches a dispatcher which runs one operation too many, drops the
+;;; header tokens, or lets a refused verb reach a handler. The scripted verbs cover the chain outcomes the C
+;;; dispatcher distinguishes: handled, unowned, failed, failed with no code, poisoned on success and on
+;;; failure, a mapped handle, a nested batch, a handler that tampers with the depth or the poison it was given,
+;;; and an error hook that poisons, clears poison or aborts a capture. The verb policy is compared with the leaf
+;;; that the C dispatcher calls, by evaluating the source of that leaf.
+;;;
+;;; Run from the repository root:
+;;;   build/alien-run --lib-dir lib --lib-dir ext/ml/rt_aln/engines tests/ml/rt_aln/engines/engine_ext_multi_test.aln
+
+(import engine_ext_multi :as e)
+(import str :as s)
+
+;; ---- checks ----
+
+;; Fails the test with msg unless ok holds.
+(def- chk ((msg str) (ok any)) -> bool (if ok t (error (cat "engine_ext_multi_test FAIL: " msg))))
+;; Fails unless got equals want.
+(def- same ((msg str) (got any) (want any)) -> bool
+  (if (equal got want)
+    t
+    (error (cat "engine_ext_multi_test FAIL: " msg ": got " (format-sexp got) " want " (format-sexp want)))))
+;; True when every check in xs held; the checks themselves fail the test, so this only threads them.
+(def- all-chk ((xs (list bool))) -> bool (if (null xs) t (and (car xs) (all-chk (cdr xs)))))
+
+;; ---- mock handler ----
+
+;; Handler state: dispatched token lists (newest first) and their count, mapped-handle questions, error hooks,
+;; asynchronous joins and whether they succeed, the call index to fail (-1 for none), what a nested batch
+;; answered, whether a CUDA Graph capture is open, and what the error hook does to the poison: 0 keeps it, 1 sets
+;; it, 2 clears it.
+(struct Mock
+  (calls (list (list str))) (ncalls i64) (nmmap i64) (errors i64) (joins i64) (join-ok bool) (fail-at i64)
+  (nested str) (capture bool) (hook i64))
+;; A handler that has seen nothing and joins cleanly.
+(def- mock-new () -> Mock (make-mock nil 0 0 0 0 t -1 "" nil 0))
+;; A live daemon session over a fresh handler.
+(def- sess () -> (e/ExtMultiSession Mock) (e/ext-multi-session (mock-new) nil))
+;; A live session over a handler tuned by f.
+(def- sess-of ((m Mock)) -> (e/ExtMultiSession Mock) (e/ext-multi-session m nil))
+;; The handler state a session carries.
+(def- world ((x (e/ExtMultiSession Mock))) -> Mock (e/extmultisession-world x))
+;; The session with handler state m.
+(def- with-mock ((x (e/ExtMultiSession Mock)) (m Mock)) -> (e/ExtMultiSession Mock)
+  (e/extmultisession-with-world x m))
+
+;; One daemon request under request id 7.
+(def- run ((x (e/ExtMultiSession Mock)) (rest str)) -> (pair e/ExtMultiReply (e/ExtMultiSession Mock))
+  (e/ext-multi-daemon x "V1" "7" rest))
+;; One in-process batch of exactly cmds.
+(def- ffi ((x (e/ExtMultiSession Mock)) (cmds str)) -> (pair e/ExtMultiFfiReply (e/ExtMultiSession Mock))
+  (e/ext-multi-ffi x cmds (len cmds)))
+
+;; Checks a daemon reply field by field.
+(def- want ((name str) (r (pair e/ExtMultiReply (e/ExtMultiSession Mock))) (ok bool) (count i64) (code str) (msg str))
+    -> bool
+  (all-chk (list (same (cat name " ok") (e/extmultireply-ok (car r)) ok)
+                 (same (cat name " count") (e/extmultireply-count (car r)) count)
+                 (same (cat name " code") (e/extmultireply-code (car r)) code)
+                 (same (cat name " msg") (e/extmultireply-msg (car r)) msg))))
+;; Checks an in-process reply field by field.
+(def- want-ffi ((name str) (r (pair e/ExtMultiFfiReply (e/ExtMultiSession Mock))) (status i64) (count i64) (err str))
+    -> bool
+  (all-chk (list (same (cat name " status") (e/extmultiffireply-status (car r)) status)
+                 (same (cat name " count") (e/extmultiffireply-count (car r)) count)
+                 (same (cat name " err") (e/extmultiffireply-err (car r)) err))))
+;; Checks how much work the handler saw, and that the depth came back.
+(def- saw ((name str) (x (e/ExtMultiSession Mock)) (calls i64) (mmap i64) (errors i64)) -> bool
+  (all-chk (list (same (cat name " calls") (mock-ncalls (world x)) calls)
+                 (same (cat name " mmap questions") (mock-nmmap (world x)) mmap)
+                 (same (cat name " error hooks") (mock-errors (world x)) errors)
+                 (same (cat name " depth") (e/extmultisession-depth x) 0))))
+;; Dispatched token lists in the order the handler saw them.
+(def- seen ((x (e/ExtMultiSession Mock))) -> (list (list str)) (reverse (mock-calls (world x))))
+
+;; A string holding the single byte b.
+(def- byte-str ((b i64)) -> str (strbuf-to-str (strbuf-push-byte! (strbuf-new 1) b)))
+;; n copies of op joined the way lib/ml clients join them.
+(def- ops ((op str) (n i64)) -> str (cat (s/repeat (cat op " ; ") (fx- n 1)) op))
+;; A message whose byte 180, the last one that a reply keeps, is the first byte of a two-byte UTF-8 character.
+(def- split-msg () -> str (cat (s/repeat "m" 179) (byte-str 195) (byte-str 169) "tail"))
+;; One operation with n tokens, verb included.
+(def- tokens ((n i64)) -> str (cat "OKOP" (s/repeat " a" (fx- n 1))))
+
+;; The recorded answer of a nested daemon batch, then success for the operation that tried it.
+(def- nested-daemon ((x (e/ExtMultiSession Mock))) -> (pair e/ExtMultiSub (e/ExtMultiSession Mock))
+  (let* ((r (e/ext-multi-daemon x "V1" "99" "OKOP 1")) (y (cdr r)))
+    (cons (e/ext-multi-sub-ok "outer")
+          (with-mock y (mock-with-nested (world y)
+                                         (cat (e/extmultireply-code (car r)) "|" (e/extmultireply-msg (car r))
+                                              "|count=" (str (e/extmultireply-count (car r)))
+                                              "|depth=" (str (e/extmultisession-depth y))))))))
+;; The recorded answer of a nested in-process batch.
+(def- nested-ffi ((x (e/ExtMultiSession Mock))) -> (pair e/ExtMultiSub (e/ExtMultiSession Mock))
+  (let* ((r (ffi x "OKOP 1")) (y (cdr r)))
+    (cons (e/ext-multi-sub-ok "outer")
+          (with-mock y (mock-with-nested (world y)
+                                         (cat (str (e/extmultiffireply-status (car r))) "|"
+                                              (e/extmultiffireply-err (car r))
+                                              "|depth=" (str (e/extmultisession-depth y))))))))
+
+;; The mock as the dispatcher's handler. It is pure.
+(impl (e/ExtMultiHandler Mock)
+  ;; MMAPOP names a mapped handle and nothing else does. UNPOISON poisons the session here.
+  (def ext-multi-uses-mmap ((_world Mock) (x (e/ExtMultiSession Mock)) (verb str) (toks (list str)))
+      -> (pair bool (e/ExtMultiSession Mock))
+    (let ((y (with-mock x (mock-with-nmmap (world x) (fx+ (mock-nmmap (world x)) 1)))))
+      (cons (equal verb "MMAPOP") (if (equal verb "UNPOISON") (e/extmultisession-with-poisoned y t) y))))
+  ;; Records the call, then answers by verb.
+  (def ext-multi-dispatch ((_world Mock) (x (e/ExtMultiSession Mock)) (verb str) (toks (list str)))
+      -> (pair e/ExtMultiSub (e/ExtMultiSession Mock))
+    (let* ((m (world x))
+           (at (mock-ncalls m))
+           (y (with-mock x (mock-with-ncalls (mock-with-calls m (cons toks (mock-calls m))) (fx+ at 1)))))
+      (cond
+        ((fx= at (mock-fail-at m)) (cons (e/ext-multi-sub-err "ERR_CUDA" "boom") y))
+        ((equal verb "NOPE") (cons (e/make-extmultisub 0 "ERR_CUDA" "ignored" "junk") y))
+        ((equal verb "FAILOP") (cons (e/ext-multi-sub-err "ERR_CUDA" "boom") y))
+        ((equal verb "EMPTYERR") (cons (e/ext-multi-sub-err "" "") y))
+        ((equal verb "CODEONLY") (cons (e/ext-multi-sub-err "ERR_OOM" "") y))
+        ((or (equal verb "BIGERR") (equal verb (s/repeat "B" 64))) (cons (e/ext-multi-sub-err (s/repeat "C" 100) (s/repeat "m" 300)) y))
+        ((equal verb "SPLITERR") (cons (e/ext-multi-sub-err "ERR_CUDA" (split-msg)) y))
+        ((equal verb "NULERR")
+         (cons (e/ext-multi-sub-err (cat "ERR_OOM" (byte-str 0) "X") (cat "short" (byte-str 0) "\nlost")) y))
+        ((equal verb "NULFIRST") (cons (e/ext-multi-sub-err (cat (byte-str 0) "X") (cat (byte-str 0) "Y")) y))
+        ((equal verb "LINES")
+         (cons (e/ext-multi-sub-err "ERR\nCUDA" (cat "a" (byte-str 13) "\nb\tc" (byte-str 127) "d")) y))
+        ((equal verb "CAPTURE") (cons (e/ext-multi-sub-ok "") (with-mock y (mock-with-capture (world y) t))))
+        ((equal verb "UNPOISON") (cons (e/ext-multi-sub-ok "") (e/extmultisession-with-poisoned y nil)))
+        ((equal verb "CODEERR") (cons (e/ext-multi-sub-err (nth 3 toks) "why") y))
+        ((equal verb "DR2") (cons (e/make-extmultisub 2 "ERR_CUDA" "ignored" "p") y))
+        ((equal verb "DRNEG") (cons (e/make-extmultisub -3 "ERR_CAPTURE" "no" "") y))
+        ((equal verb "POISONOP") (cons (e/ext-multi-sub-ok "p") (e/extmultisession-with-poisoned y t)))
+        ((equal verb "POISONFAIL")
+         (cons (e/ext-multi-sub-err "ERR_CUDA" "synchronization failed") (e/extmultisession-with-poisoned y t)))
+        ((equal verb "TAMPER")
+         (cons (e/ext-multi-sub-ok "p")
+               (e/extmultisession-with-inproc (e/extmultisession-with-depth y 0) t)))
+        ((equal verb "NESTED") (nested-daemon y))
+        ((equal verb "NESTEDFFI") (nested-ffi y))
+        ((equal verb "PAYLOAD") (cons (e/ext-multi-sub-ok (s/repeat "x" 65535)) y))
+        (t (cons (e/ext-multi-sub-ok "p") y)))))
+  ;; Counts the join and answers as scripted.
+  (def ext-multi-join-async ((_world Mock) (x (e/ExtMultiSession Mock))) -> (pair bool (e/ExtMultiSession Mock))
+    (cons (mock-join-ok (world x)) (with-mock x (mock-with-joins (world x) (fx+ (mock-joins (world x)) 1)))))
+  ;; Counts the call, aborts an open capture and does to the poison what the script says.
+  (def ext-multi-on-error ((_world Mock) (x (e/ExtMultiSession Mock))) -> (pair bool (e/ExtMultiSession Mock))
+    (let* ((m (world x))
+           (y (with-mock x (mock-with-capture (mock-with-errors m (fx+ (mock-errors m) 1)) nil))))
+      (cons (mock-capture m)
+            (case (mock-hook m)
+              (1 (e/extmultisession-with-poisoned y t))
+              (2 (e/extmultisession-with-poisoned y nil))
+              (else y))))))
+
+;; A second handler whose dispatch really prints, which is what proves the effect parameter is the handler's.
+(struct IoMock (n i64))
+(impl (e/ExtMultiHandler IoMock !io)
+  (def ext-multi-uses-mmap ((_world IoMock) (x (e/ExtMultiSession IoMock)) (verb str) (toks (list str)))
+      -> (pair bool (e/ExtMultiSession IoMock)) !io
+    (cons nil x))
+  (def ext-multi-dispatch ((_world IoMock) (x (e/ExtMultiSession IoMock)) (verb str) (toks (list str)))
+      -> (pair e/ExtMultiSub (e/ExtMultiSession IoMock)) !io
+    (progn
+      (print (cat "  io handler saw " verb))
+      (cons (e/ext-multi-sub-ok "")
+            (e/extmultisession-with-world x (make-iomock (fx+ (iomock-n (e/extmultisession-world x)) 1))))))
+  (def ext-multi-join-async ((_world IoMock) (x (e/ExtMultiSession IoMock))) -> (pair bool (e/ExtMultiSession IoMock)) !io (cons t x))
+  (def ext-multi-on-error ((_world IoMock) (x (e/ExtMultiSession IoMock))) -> (pair bool (e/ExtMultiSession IoMock)) !io (cons nil x)))
+
+;; A third handler, whose every operation fails with the code and the message it holds.
+(struct TextMock (code str) (msg str))
+(impl (e/ExtMultiHandler TextMock)
+  (def ext-multi-uses-mmap ((_world TextMock) (x (e/ExtMultiSession TextMock)) (verb str) (toks (list str)))
+      -> (pair bool (e/ExtMultiSession TextMock))
+    (cons nil x))
+  (def ext-multi-dispatch ((world TextMock) (x (e/ExtMultiSession TextMock)) (verb str) (toks (list str)))
+      -> (pair e/ExtMultiSub (e/ExtMultiSession TextMock))
+    (cons (e/ext-multi-sub-err (textmock-code world) (textmock-msg world)) x))
+  (def ext-multi-join-async ((_world TextMock) (x (e/ExtMultiSession TextMock))) -> (pair bool (e/ExtMultiSession TextMock)) (cons t x))
+  (def ext-multi-on-error ((_world TextMock) (x (e/ExtMultiSession TextMock))) -> (pair bool (e/ExtMultiSession TextMock)) (cons nil x)))
+;; The daemon reply to one operation that fails with code and msg.
+(def- text-reply ((code str) (msg str)) -> e/ExtMultiReply
+  (car (e/ext-multi-daemon (e/ext-multi-session (make-textmock code msg) nil) "V1" "7" "OKOP")))
+
+;; ---- framing and tokens ----
+
+;; Real client shapes, exact token sequences, and payloads that go nowhere.
+(def- test-framing () -> bool
+  (let* ((a (run (sess) "HSTU_ATTN_FWD 11 12 13 14 15 8 64 0.125 0.5 1"))
+         (b (run (sess) "LT_GEMM ep 1 2 3 64 4096 4096 0 1 0 0 ; SHM_DMA_AR_ASYNC 4 0 8192 0 ; EVENT_RECORD 5 0"))
+         (c (run (sess) "OKOP 1;OKOP\t h:9  -1.5\t0x3ff0000000000000 p:2 f32 1e-3 ;;"))
+         (d (run (sess) (cat "OKOP " (byte-str 195) (byte-str 169))))
+         (p (run (sess) "PAYLOAD ; PAYLOAD ; OKOP"))
+         (x (run (sess) "DR2")))
+    (all-chk
+      (list (want "one verb" a t 1 "" "")
+            (same "one verb tokens" (seen (cdr a))
+                  (list (list "V1" "7" "HSTU_ATTN_FWD" "11" "12" "13" "14" "15" "8" "64" "0.125" "0.5" "1")))
+            (saw "one verb" (cdr a) 1 1 0)
+            (want "tp4 batch" b t 3 "" "")
+            (same "tp4 batch tokens" (seen (cdr b))
+                  (list (list "V1" "7" "LT_GEMM" "ep" "1" "2" "3" "64" "4096" "4096" "0" "1" "0" "0")
+                        (list "V1" "7" "SHM_DMA_AR_ASYNC" "4" "0" "8192" "0")
+                        (list "V1" "7" "EVENT_RECORD" "5" "0")))
+            (want "tight separators" c t 2 "" "")
+            (same "tight separators tokens" (seen (cdr c))
+                  (list (list "V1" "7" "OKOP" "1")
+                        (list "V1" "7" "OKOP" "h:9" "-1.5" "0x3ff0000000000000" "p:2" "f32" "1e-3")))
+            (want "high bytes" d t 1 "" "")
+            (same "high bytes kept" (len (nth 3 (car (seen (cdr d))))) 2)
+            (want "big payloads discarded" p t 3 "" "")
+            (saw "big payloads" (cdr p) 3 3 0)
+            (want "dr above one" x t 1 "" "")))))
+
+;; Empty segments do not count, wherever they sit.
+(def- test-empty () -> bool
+  (let* ((a (run (sess) ""))
+         (b (run (sess) "   \t  "))
+         (c (run (sess) ";;;"))
+         (d (run (sess) " ; \t;OKOP 1; ;OKOP 2;\t\t"))
+         (f (run (sess) "OKOP;")))
+    (all-chk (list (want "empty" a t 0 "" "") (saw "empty" (cdr a) 0 0 0)
+                   (want "whitespace" b t 0 "" "")
+                   (want "only separators" c t 0 "" "") (saw "only separators" (cdr c) 0 0 0)
+                   (want "gaps around ops" d t 2 "" "")
+                   (same "gaps keep order" (seen (cdr d))
+                         (list (list "V1" "7" "OKOP" "1") (list "V1" "7" "OKOP" "2")))
+                   (want "trailing separator" f t 1 "" "")))))
+
+;; ---- limits ----
+
+;; 254 tokens run and 255 do not, and the refusal names the operation it stopped at.
+(def- test-tokens () -> bool
+  (let* ((a (run (sess) (tokens 254)))
+         (b (run (sess) (tokens 255)))
+         (c (run (sess) (cat "OKOP 1 ; OKOP 2 ; " (tokens 255) " ; OKOP 3")))
+         (d (run (sess) (cat " ; ; " (tokens 255)))))
+    (all-chk (list (want "254 tokens" a t 1 "" "")
+                   (same "254 tokens plus header" (len (car (seen (cdr a)))) 256)
+                   (same "254th token" (nth 255 (car (seen (cdr a)))) "a")
+                   (want "255 tokens" b nil 0 "ERR_PARSE" "EXT_MULTI op 0: too many tokens (max 254)")
+                   (saw "255 tokens" (cdr b) 0 0 1)
+                   (want "255 tokens later" c nil 0 "ERR_PARSE" "EXT_MULTI op 2: too many tokens (max 254)")
+                   (saw "255 tokens later" (cdr c) 2 2 1)
+                   (want "gaps do not shift the index" d nil 0 "ERR_PARSE"
+                         "EXT_MULTI op 0: too many tokens (max 254)")))))
+
+;; 4096 operations run, 4097 do not, and the limits keep their C order.
+(def- test-ops () -> bool
+  (let* ((a (run (sess) (ops "OKOP 1 2" 4096)))
+         (b (run (sess) (ops "OKOP 1 2" 4097)))
+         (c (run (sess) (cat (ops "OKOP" 4096) " ; ; \t;")))
+         (d (run (sess) (cat (ops "OKOP" 4096) " ; bad-verb!")))
+         (f (run (sess) (cat (ops "OKOP" 4096) " ; " (tokens 255))))
+         (g (run (sess) (cat (ops "OKOP" 4095) " ; POISONOP ; OKOP"))))
+    (all-chk (list (want "4096 ops" a t 4096 "" "") (saw "4096 ops" (cdr a) 4096 4096 0)
+                   (want "4097 ops" b nil 0 "ERR_INVALID_ARG"
+                         "EXT_MULTI op 4096: batch limit exceeded (max 4096)")
+                   (saw "4097 ops" (cdr b) 4096 4096 1)
+                   (want "gaps after the limit" c t 4096 "" "")
+                   (want "limit beats a malformed verb" d nil 0 "ERR_INVALID_ARG"
+                         "EXT_MULTI op 4096: batch limit exceeded (max 4096)")
+                   (saw "limit beats a malformed verb" (cdr d) 4096 4096 1)
+                   (want "tokens beat the limit" f nil 0 "ERR_PARSE"
+                         "EXT_MULTI op 4096: too many tokens (max 254)")
+                   (want "limit beats poison" g nil 0 "ERR_SESSION_POISONED"
+                         "EXT_MULTI op 4096: batch limit exceeded (max 4096)")
+                   (same "limits" (list (e/ext-multi-max-ops) (e/ext-multi-max-tokens)
+                                         (e/ext-multi-max-verb-bytes) (e/ext-multi-max-line-bytes))
+                         (list 4096 254 64 16777216))))))
+
+;; ---- verb policy ----
+
+;; Every refused verb answers the same way and never reaches the handler.
+(def- refused ((verb str)) -> bool
+  (let ((r (run (sess) (cat "OKOP 1 ; " verb " 5 x ; OKOP 2"))))
+    (all-chk (list (want verb r nil 0 "ERR_PARSE" (cat "EXT_MULTI op 1 (" verb "): verb not allowed in EXT_MULTI"))
+                   (saw verb (cdr r) 1 1 1)))))
+;; Checks each verb in xs.
+(def- refused-all ((xs (list str))) -> bool
+  (if (null xs) t (and (refused (car xs)) (refused-all (cdr xs)))))
+
+;; The disallowed families and names, plus the near misses that must still run.
+(def- test-policy () -> bool
+  (let* ((near (run (sess) (cat "SHM ; CGRAP ; PROF ; PLAN ; PLAN_RUNNER ; SHUTDOW ; BATCH ; CGRAPH ; "
+                                "DIST_GRAPH ; EXT_MULT ; SHM_DMA_AR_ASYNC1X ; ABC")))
+         (dma (run (sess) "SHM_DMA_AR_ASYNC 1 ; SHM_DMA_AG_ASYNC 1 ; SHM_DMA_RS_ASYNC 1"))
+         (bad-dma (run (sess) "SHM_DMA_AR_ASYNC1")))
+    (all-chk
+      (list (refused-all (list "CGRAPH_BEGIN" "CGRAPH_RUN" "DIST_GRAPH_RUN" "PROF_START" "SHM_INIT" "SHM_UPLOAD"
+                               "SHM_DMA_AR" "EXT_MULTI" "UPLOAD_MULTI" "DOWNLOAD_MULTI" "BATCH_INLINE" "BATCH_RUN"
+                               "PLAN_RUN" "PLAN_PROFILE" "PLAN_CREATE" "PLAN_CREATE_INLINE" "SHUTDOWN"))
+            (want "near misses" near nil 0 "ERR_PARSE"
+                  "EXT_MULTI op 10 (SHM_DMA_AR_ASYNC1X): verb not allowed in EXT_MULTI")
+            (saw "near misses" (cdr near) 10 10 1)
+            (want "dma trio on a daemon" dma t 3 "" "")
+            (want "dma with a suffix" bad-dma nil 0 "ERR_PARSE"
+                  "EXT_MULTI op 0 (SHM_DMA_AR_ASYNC1): verb not allowed in EXT_MULTI")
+            (chk "short verbs allowed" (not (e/ext-multi-disallowed "SHM")))
+            (chk "empty allowed by policy" (not (e/ext-multi-disallowed "")))))))
+
+;; Little-endian integer of the n bytes of v from i on.
+(def- load-le ((v str) (i i64) (n i64)) -> int
+  (if (fx= n 0) 0 (+ (byte v i) (* 256 (load-le v (fx+ i 1) (fx- n 1))))))
+;; Value of a leaf expression over the verb v, with (name . value) pairs for the locals; a condition is t or nil.
+;; Only the forms that the policy leaf uses are known, and any other one ends the test.
+(def- leaf-expr ((x any) (v str) (env (list (pair any int)))) -> any
+  (cond
+    ((integerp x) x)
+    ((symbolp x) (leaf-local x env))
+    ((not (pairp x)) (error "engine_ext_multi_test FAIL: leaf atom"))
+    (t (let* ((op (car x)) (as (cdr x))
+              (num (lambda ((i i64)) -> int (let ((r (leaf-expr (nth i as) v env))) (if (integerp r) r -1))))
+              (ld (lambda ((n i64)) -> int
+                    (let ((i (nth 1 as)))
+                      (if (and (fixnump i) (fx>= i 0) (fx<= (fx+ i n) (len v)))
+                        (load-le v i n)
+                        (error "engine_ext_multi_test FAIL: leaf load"))))))
+         (case op
+           (len (len v))
+           (call-leaf (if (eq (car as) 'w7r_bad_sl) 0 (error "engine_ext_multi_test FAIL: leaf call")))
+           (at (funcall ld 1))
+           (load-u16 (funcall ld 2))
+           (load-u32 (funcall ld 4))
+           (load-u64 (funcall ld 8))
+           (= (= (funcall num 0) (funcall num 1)))
+           (!= (not (= (funcall num 0) (funcall num 1))))
+           (< (< (funcall num 0) (funcall num 1)))
+           (>= (>= (funcall num 0) (funcall num 1)))
+           (and (leaf-every as v env))
+           (or (leaf-some as v env))
+           (else (error (cat "engine_ext_multi_test FAIL: leaf form " (format-sexp op)))))))))
+;; Value of local x.
+(def- leaf-local ((x any) (env (list (pair any int)))) -> int
+  (cond ((null env) (error "engine_ext_multi_test FAIL: leaf local")) ((eq (car (car env)) x) (cdr (car env)))
+        (t (leaf-local x (cdr env)))))
+;; True when every condition holds.
+(def- leaf-every ((xs (list any)) (v str) (env (list (pair any int)))) -> bool
+  (or (null xs) (and (leaf-expr (car xs) v env) (leaf-every (cdr xs) v env))))
+;; True when one condition holds.
+(def- leaf-some ((xs (list any)) (v str) (env (list (pair any int)))) -> bool
+  (and (not (null xs)) (or (leaf-expr (car xs) v env) (leaf-some (cdr xs) v env))))
+;; What the leaf statements return, or -2 when they end without a return.
+(def- leaf-run ((xs (list any)) (v str) (env (list (pair any int)))) -> int
+  (if (null xs)
+    -2
+    (let* ((x (car xs)) (op (car x))
+           (r (case op
+                (return (leaf-int (nth 1 x) v env))
+                (if (if (leaf-expr (nth 1 x) v env) (leaf-run (cdr (cdr x)) v env) -2))
+                (progn (leaf-run (cdr x) v env))
+                (let (leaf-run (cdr (cdr x)) v
+                               (cons (cons (car (car (nth 1 x))) (leaf-int (nth 2 (car (nth 1 x))) v env)) env)))
+                (else (error (cat "engine_ext_multi_test FAIL: leaf statement " (format-sexp op)))))))
+      (if (= r -2) (leaf-run (cdr xs) v env) r))))
+;; Integer value of a leaf expression.
+(def- leaf-int ((x any) (v str) (env (list (pair any int)))) -> int
+  (let ((r (leaf-expr x v env))) (if (integerp r) r (error "engine_ext_multi_test FAIL: leaf value"))))
+;; The definition of name in forms.
+(def- form-of ((fs (list any)) (name sym)) -> (list any)
+  (cond ((null fs) (error (cat "engine_ext_multi_test FAIL: no definition of " (format-sexp name))))
+        ((eq (nth 1 (car fs)) name) (car fs))
+        (t (form-of (cdr fs) name))))
+;; Statements of the policy leaf that the C dispatcher calls: its body behind the result type.
+(def- policy-leaf () -> (list any) !fs-ro
+  (let ((src (form-of (parse-lisp (read-file "ext/ml/kernels/rt_daemon_leaves_rpc.aln")) 'xa-w7r-policy-src)))
+    (cdr (cdr (cdr (cdr (cdr (form-of (nth 1 (nth 3 src)) 'w7rt_ext_multi_disallowed))))))))
+;; Fails unless the policy and the C leaf agree on v. Returns 1 for a verb that both refuse.
+(def- parity ((body (list any)) (v str)) -> i64
+  (let ((c (leaf-run body v nil)))
+    (progn (same (cat "C policy of \"" v "\"") (e/ext-multi-disallowed v) (= c 1))
+           (chk "C policy value" (or (= c 0) (= c 1)))
+           (if (= c 1) 1 0))))
+;; The same for v cut at i, and with another letter at i, for i up to its length. Returns the number refused.
+(def- parity-near ((body (list any)) (v str) (i i64) (n i64)) -> i64
+  (if (fx> i (len v))
+    n
+    (parity-near body v (fx+ i 1)
+                 (fx+ n (fx+ (parity body (sub v 0 i))
+                             (parity body (cat (sub v 0 i) "Q" (sub v (if (fx< i (len v)) (fx+ i 1) i) (len v)))))))))
+;; The same for each verb in vs, itself and followed by more letters.
+(def- parity-all ((body (list any)) (vs (list str)) (n i64)) -> i64
+  (if (null vs)
+    n
+    (parity-all body (cdr vs)
+                (fx+ n (fx+ (parity body (cat (car vs) "_X")) (parity-near body (car vs) 0 0))))))
+;; The verb policy is the one of the C dispatcher, on every verb of its list and on about 500 verbs near them.
+(def- test-c-policy () -> bool !fs-ro
+  (let* ((body (policy-leaf))
+         (names (list "EXT_MULTI" "UPLOAD_MULTI" "DOWNLOAD_MULTI" "BATCH_INLINE" "BATCH_RUN" "PLAN_RUN" "PLAN_PROFILE"
+                      "PLAN_CREATE" "PLAN_CREATE_INLINE" "SHUTDOWN" "SHM_INIT" "CGRAPH_BEGIN" "DIST_GRAPH_RUN"
+                      "PROF_START"))
+         (free (list "SHM_DMA_AR_ASYNC" "SHM_DMA_AG_ASYNC" "SHM_DMA_RS_ASYNC" "LT_GEMM" "EVENT_RECORD" "PING")))
+    (all-chk (list (same "verbs that C refuses" (each-refused body names) (len names))
+                   (same "verbs that C runs" (each-refused body free) 0)
+                   (same "verbs near them" (parity-all body (append names free) 0) 135)))))
+;; Number of the verbs in vs that both policies refuse.
+(def- each-refused ((body (list any)) (vs (list str))) -> i64
+  (if (null vs) 0 (fx+ (parity body (car vs)) (each-refused body (cdr vs)))))
+
+;; Malformed and overlong verbs, and the boundaries of rt_verb_token_ok.
+(def- test-verbs () -> bool
+  (let* ((a (run (sess) (cat (s/repeat "A" 64) " 1")))
+         (b (run (sess) (cat (s/repeat "A" 65) " 1")))
+         (c (run (sess) "A ; Z9_2 ; LT_GEMM2"))
+         (d (run (sess) "L3_ 1"))
+         (f (run (sess) "okop 1"))
+         (g (run (sess) "9OP 1"))
+         (h (run (sess) "OK-OP 1"))
+         (i (run (sess) "_OP 1"))
+         (j (run (sess) "OKOP 1 ; OK_OP! 2 ; OKOP 3")))
+    (all-chk (list (want "64-byte verb" a t 1 "" "")
+                   (want "65-byte verb" b nil 0 "ERR_PARSE"
+                         (cat "EXT_MULTI op 0 (" (s/repeat "A" 32) "): malformed or overlong verb"))
+                   (saw "65-byte verb" (cdr b) 0 0 1)
+                   (want "short and digit verbs" c t 3 "" "")
+                   (want "bare prefix" d nil 0 "ERR_PARSE" "EXT_MULTI op 0 (L3_): malformed or overlong verb")
+                   (want "lowercase" f nil 0 "ERR_PARSE" "EXT_MULTI op 0 (okop): malformed or overlong verb")
+                   (want "digit first" g nil 0 "ERR_PARSE" "EXT_MULTI op 0 (9OP): malformed or overlong verb")
+                   (want "dash" h nil 0 "ERR_PARSE" "EXT_MULTI op 0 (OK-OP): malformed or overlong verb")
+                   (want "underscore first" i nil 0 "ERR_PARSE" "EXT_MULTI op 0 (_OP): malformed or overlong verb")
+                   (want "punctuation later" j nil 0 "ERR_PARSE"
+                         "EXT_MULTI op 1 (OK_OP!): malformed or overlong verb")
+                   (saw "punctuation later" (cdr j) 1 1 1)
+                   (chk "verb ok empty" (not (e/ext-multi-verb-ok "")))
+                   (chk "verb ok high byte" (not (e/ext-multi-verb-ok (cat "A" (byte-str 200)))))))))
+
+;; ---- failures, poison and nesting ----
+
+;; The first failure ends the batch, with the exact C error and nothing after it dispatched.
+(def- test-failures () -> bool
+  (let* ((a (run (sess-of (mock-with-fail-at (mock-new) 3)) "OKOP 0 ; OKOP 1 ; OKOP 2 ; OKOP 3 ; OKOP 4 ; OKOP 5"))
+         (b (run (sess) "NOPE 1 ; OKOP"))
+         (c (run (sess) "EMPTYERR"))
+         (d (run (sess) "CODEONLY"))
+         (f (run (sess) "BIGERR"))
+         (g (run (sess-of (mock-with-fail-at (mock-new) 0)) (cat (s/repeat "F" 40) " 1")))
+         (h (run (sess) "MMAPOP 9 ; OKOP"))
+         (i (run (sess) "DRNEG")))
+    (all-chk (list (want "kth op fails" a nil 0 "ERR_CUDA" "EXT_MULTI op 3 (OKOP): boom")
+                   (saw "kth op fails" (cdr a) 4 4 1)
+                   (same "nothing after k" (seen (cdr a))
+                         (list (list "V1" "7" "OKOP" "0") (list "V1" "7" "OKOP" "1")
+                               (list "V1" "7" "OKOP" "2") (list "V1" "7" "OKOP" "3")))
+                   (want "unowned verb" b nil 0 "ERR_PARSE" "EXT_MULTI op 0 (NOPE): not an extension verb")
+                   (saw "unowned verb" (cdr b) 1 1 1)
+                   (want "no code no message" c nil 0 "ERR_INTERNAL"
+                         "EXT_MULTI op 0 (EMPTYERR): extension op failed")
+                   (want "code without message" d nil 0 "ERR_OOM" "EXT_MULTI op 0 (CODEONLY): extension op failed")
+                   (want "long code and message" f nil 0 (s/repeat "C" 63)
+                         (cat "EXT_MULTI op 0 (BIGERR): " (s/repeat "m" 180)))
+                   (want "long verb in error" g nil 0 "ERR_CUDA"
+                         (cat "EXT_MULTI op 0 (" (s/repeat "F" 32) "): boom"))
+                   (want "mapped handle" h nil 0 "ERR_INVALID_ARG"
+                         "EXT_MULTI op 0 (MMAPOP): mmap-backed TBE handle is only supported by TBE ops and DOWNLOAD")
+                   (saw "mapped handle" (cdr h) 0 1 1)
+                   (want "negative dr" i nil 0 "ERR_CAPTURE" "EXT_MULTI op 0 (DRNEG): no")))))
+
+;; Poison before the batch, during it, and on its last operation.
+(def- test-poison () -> bool
+  (let* ((pre (run (e/extmultisession-with-poisoned (sess) t) "OKOP 1 ; OKOP 2"))
+         (pre-empty (run (e/extmultisession-with-poisoned (sess) t) ""))
+         (pre-bad (run (e/extmultisession-with-poisoned (sess) t) "bad-verb! ; ;"))
+         (mid (run (sess) "OKOP 1 ; POISONOP ; OKOP 2 ; OKOP 3"))
+         (mid-bad (run (sess) "POISONOP ; bad-verb!"))
+         (mid-tokens (run (sess) (cat "POISONOP ; " (tokens 255))))
+         (last (run (sess) "OKOP 1 ; POISONOP"))
+         (failed (run (sess) "OKOP 1 ; POISONFAIL ; OKOP 2"))
+         (after (run (cdr mid) "OKOP 9")))
+    (all-chk (list (want "poisoned session" pre nil 0 "ERR_SESSION_POISONED" "session is poisoned")
+                   (saw "poisoned session" (cdr pre) 0 0 1)
+                   (want "poisoned empty batch" pre-empty nil 0 "ERR_SESSION_POISONED" "session is poisoned")
+                   (want "poison before parsing" pre-bad nil 0 "ERR_SESSION_POISONED" "session is poisoned")
+                   (want "poison mid-batch" mid nil 0 "ERR_SESSION_POISONED"
+                         "EXT_MULTI op 2 (OKOP): session is poisoned")
+                   (saw "poison mid-batch" (cdr mid) 2 2 1)
+                   (want "malformed beats poison" mid-bad nil 0 "ERR_SESSION_POISONED"
+                         "EXT_MULTI op 1 (bad-verb!): malformed or overlong verb")
+                   (want "tokens after poison" mid-tokens nil 0 "ERR_SESSION_POISONED"
+                         "EXT_MULTI op 1: too many tokens (max 254)")
+                   (want "poisoned success is an error" last nil 0 "ERR_SESSION_POISONED"
+                         "CUDA stream synchronization failed; session poisoned")
+                   (saw "poisoned success" (cdr last) 2 2 1)
+                   (want "poisoned failure" failed nil 0 "ERR_SESSION_POISONED"
+                         "EXT_MULTI op 1 (POISONFAIL): synchronization failed")
+                   (saw "poisoned failure" (cdr failed) 2 2 1)
+                   (want "poison sticks" after nil 0 "ERR_SESSION_POISONED" "session is poisoned")
+                   (saw "poison sticks" (cdr after) 2 2 2)))))
+
+;; Fails unless session x is poisoned and both entries refuse one more operation without running it.
+(def- refuses ((name str) (x (e/ExtMultiSession Mock))) -> bool
+  (let* ((n (mock-ncalls (world x))) (d (run x "OKOP 1")) (f (ffi x "OKOP 1")))
+    (all-chk (list (chk (cat name " poisoned") (e/extmultisession-poisoned x))
+                   (want (cat name " daemon") d nil 0 "ERR_SESSION_POISONED" "session is poisoned")
+                   (want-ffi (cat name " ffi") f -10 0 "ERR_SESSION_POISONED session is poisoned")
+                   (same (cat name " calls") (list (mock-ncalls (world (cdr d))) (mock-ncalls (world (cdr f))))
+                         (list n n))))))
+;; A session whose error hook does h to the poison (see Mock).
+(def- hooked ((h i64)) -> (e/ExtMultiSession Mock) (sess-of (mock-with-hook (mock-new) h)))
+
+;; Poison only ever goes on: a failed join and an error hook set it, and no handler method can clear it.
+(def- test-monotonic () -> bool
+  (let* ((join (ffi (sess-of (mock-with-join-ok (mock-with-hook (mock-new) 2) nil)) "OKOP"))
+         (set-d (run (hooked 1) "FAILOP"))
+         (set-f (ffi (hooked 1) "FAILOP"))
+         (pre-d (run (e/extmultisession-with-poisoned (hooked 2) t) "OKOP"))
+         (pre-f (ffi (e/extmultisession-with-poisoned (hooked 2) t) "OKOP"))
+         (mid-d (run (hooked 2) "POISONOP"))
+         (mid-f (ffi (hooked 2) "POISONFAIL"))
+         (op-d (run (sess) "UNPOISON"))
+         (op-f (ffi (sess) "UNPOISON ; OKOP"))
+         (clean (run (hooked 2) "FAILOP")))
+    (all-chk (list (want-ffi "failed join" join -10 0 "ERR_SESSION_POISONED async plan join failed before ext_multi")
+                   (refuses "after a failed join" (cdr join))
+                   (want "poison from the hook" set-d nil 0 "ERR_SESSION_POISONED" "EXT_MULTI op 0 (FAILOP): boom")
+                   (refuses "after a poisoning hook" (cdr set-d))
+                   (want-ffi "poison from the ffi hook" set-f -11 0 "ERR_CUDA EXT_MULTI op 0 (FAILOP): boom")
+                   (refuses "after a poisoning ffi hook" (cdr set-f))
+                   (want "hook clears old poison" pre-d nil 0 "ERR_SESSION_POISONED" "session is poisoned")
+                   (refuses "old poison" (cdr pre-d))
+                   (refuses "old poison in process" (cdr pre-f))
+                   (want "hook clears new poison" mid-d nil 0 "ERR_SESSION_POISONED"
+                         "CUDA stream synchronization failed; session poisoned")
+                   (refuses "new poison" (cdr mid-d))
+                   (refuses "new poison in process" (cdr mid-f))
+                   (want "dispatch clears poison" op-d nil 0 "ERR_SESSION_POISONED"
+                         "CUDA stream synchronization failed; session poisoned")
+                   (refuses "poison before a dispatch" (cdr op-d))
+                   (want-ffi "dispatch clears poison in process" op-f -10 0
+                             "ERR_SESSION_POISONED EXT_MULTI op 1 (OKOP): session is poisoned")
+                   (want "clean session" clean nil 0 "ERR_CUDA" "EXT_MULTI op 0 (FAILOP): boom")
+                   (chk "clean session stays clean" (not (e/extmultisession-poisoned (cdr clean))))))))
+
+;; The daemon reply tells when the error aborted a capture, once; the in-process text does not, as in C.
+(def- test-capture () -> bool
+  (let* ((a (run (sess) "CAPTURE ; FAILOP"))
+         (again (run (cdr a) "FAILOP"))
+         (nul (run (sess-of (mock-with-capture (mock-new) t)) (cat "OKOP" (byte-str 0))))
+         (open (run (sess) "CAPTURE"))
+         (dead (run (e/extmultisession-with-poisoned (sess-of (mock-with-capture (mock-new) t)) t) "OKOP"))
+         (long (run (sess) "CAPTURE ; BIGERR"))
+         (f (ffi (sess) "CAPTURE ; FAILOP")))
+    (all-chk (list (want "aborted capture" a nil 0 "ERR_CUDA"
+                         "EXT_MULTI op 1 (FAILOP): boom (CUDA Graph capture aborted)")
+                   (want "no capture left" again nil 0 "ERR_CUDA" "EXT_MULTI op 0 (FAILOP): boom")
+                   (want "capture and framing" nul nil 0 "ERR_PARSE"
+                         "NUL byte not allowed (CUDA Graph capture aborted)")
+                   (want "capture stays open" open t 1 "" "")
+                   (chk "success aborts nothing" (mock-capture (world (cdr open))))
+                   (want "capture and poison" dead nil 0 "ERR_SESSION_POISONED"
+                         "session is poisoned (CUDA Graph capture aborted)")
+                   (want "suffix behind a long message" long nil 0 (s/repeat "C" 63)
+                         (cat "EXT_MULTI op 1 (BIGERR): " (s/repeat "m" 180) " (CUDA Graph capture aborted)"))
+                   (want-ffi "aborted capture in process" f -11 0 "ERR_CUDA EXT_MULTI op 1 (FAILOP): boom")
+                   (chk "capture ended in process" (not (mock-capture (world (cdr f)))))))))
+
+;; Error text of a handler: C reads it up to the first NUL and cuts it by bytes, and the socket line has no control
+;; byte. The longest in-process text, 298 bytes, still fits the 511 bytes of the C error buffer.
+(def- test-error-text () -> bool
+  (let* ((split (cat (s/repeat "m" 179) (byte-str 195)))
+         (raw (cat "a" (byte-str 13) "\nb\tc" (byte-str 127) "d"))
+         (long (ffi (sess) (cat (ops "OKOP" 4095) " ; " (s/repeat "B" 64))))
+         (text (cat (s/repeat "C" 63) " EXT_MULTI op 4095 (" (s/repeat "B" 32) "): " (s/repeat "m" 180))))
+    (all-chk (list (want "text up to a NUL" (run (sess) "NULERR") nil 0 "ERR_OOM"
+                         "EXT_MULTI op 0 (NULERR): short")
+                   (want-ffi "ffi text up to a NUL" (ffi (sess) "NULERR") -6 0
+                             "ERR_OOM EXT_MULTI op 0 (NULERR): short")
+                   (want "empty up to a NUL" (run (sess) "NULFIRST") nil 0 "ERR_INTERNAL"
+                         "EXT_MULTI op 0 (NULFIRST): extension op failed")
+                   (want "one line" (run (sess) "LINES") nil 0 "ERR?CUDA" "EXT_MULTI op 0 (LINES): a??b?c?d")
+                   (want-ffi "ffi text is no line" (ffi (sess) "LINES") -5 0
+                             (cat "ERR\nCUDA EXT_MULTI op 0 (LINES): " raw))
+                   (want "cut inside a character" (run (sess) "SPLITERR") nil 0 "ERR_CUDA"
+                         (cat "EXT_MULTI op 0 (SPLITERR): " split))
+                   (want-ffi "ffi cut inside a character" (ffi (sess) "SPLITERR") -11 0
+                             (cat "ERR_CUDA EXT_MULTI op 0 (SPLITERR): " split))
+                   (want-ffi "longest ffi text" long -5 0 text)
+                   (same "longest ffi length" (len text) 298)))))
+
+;; Checks a code and a message of n bytes each with a NUL at byte i: ncode and nmsg bytes of them are left.
+(def- nul-case ((n i64) (i i64) (ncode i64) (nmsg i64)) -> bool
+  (let* ((fill (lambda ((c str)) -> str (cat (s/repeat c i) (byte-str 0) (s/repeat "x" (fx- (fx- n i) 1)))))
+         (r (text-reply (funcall fill "C") (funcall fill "m")))
+         (name (cat "NUL at " (str i))))
+    (all-chk (list (same (cat name " code") (e/extmultireply-code r) (s/repeat "C" ncode))
+                   (same (cat name " msg") (e/extmultireply-msg r)
+                         (cat "EXT_MULTI op 0 (OKOP): " (s/repeat "m" nmsg)))))))
+;; A NUL within the first 63 bytes of a code or 180 of a message ends it; a later one is never seen.
+(def- test-nul-cap () -> bool
+  (all-chk (list (nul-case 300 1 1 1) (nul-case 300 62 62 62) (nul-case 300 63 63 63) (nul-case 300 64 63 64)
+                 (nul-case 300 179 63 179) (nul-case 300 180 63 180) (nul-case 300 181 63 180)
+                 (nul-case 300 299 63 180) (nul-case 63 62 62 62) (nul-case 180 179 63 179))))
+
+;; Every way out of the in-process entry gives the caller's in-process flag back.
+(def- test-inproc () -> bool
+  (let* ((flag (lambda ((x (e/ExtMultiSession Mock)) (cmds str)) -> bool (e/extmultisession-inproc (cdr (ffi x cmds)))))
+         (own (e/extmultisession-with-inproc (sess) t))
+         (ok (ffi (sess) "OKOP 1")))
+    (all-chk (list (chk "after a batch" (not (funcall flag (sess) "OKOP")))
+                   (chk "after a failure" (not (funcall flag (sess) "SHM_INIT")))
+                   (chk "after a refused line" (not (funcall flag (sess) "OKOP\n1")))
+                   (chk "after a failed join"
+                        (not (funcall flag (sess-of (mock-with-join-ok (mock-new) nil)) "OKOP")))
+                   (chk "after poison" (not (funcall flag (e/extmultisession-with-poisoned (sess) t) "OKOP")))
+                   (chk "in-process session" (and (funcall flag own "OKOP") (funcall flag own "FAILOP")))
+                   (want "daemon batch after an ffi batch" (run (cdr ok) "SHM_DMA_AR_ASYNC 1") t 1 "" "")))))
+
+;; Nesting through a handler, a handler that tampers with its session, and depth on every path.
+(def- test-nesting () -> bool
+  (let* ((a (run (sess) "OKOP 1 ; NESTED ; OKOP 2"))
+         (b (run (sess) "NESTEDFFI"))
+         (c (run (sess) "TAMPER ; NESTED ; SHM_DMA_AR_ASYNC 1"))
+         (d (run (e/extmultisession-with-depth (sess) 2) "OKOP 1"))
+         (f (run (sess) "NESTED ; FAILOP"))
+         (g (run (cdr f) "OKOP 1")))
+    (all-chk (list (want "outer batch runs" a t 3 "" "")
+                   (same "nested daemon refused" (mock-nested (world (cdr a)))
+                         "ERR_PARSE|EXT_MULTI: nested EXT_MULTI not allowed|count=0|depth=1")
+                   (saw "nested daemon" (cdr a) 3 3 1)
+                   (same "nested ffi refused" (mock-nested (world (cdr b)))
+                         "-5|ERR_PARSE EXT_MULTI: nested EXT_MULTI not allowed|depth=1")
+                   (same "nested ffi joined first" (mock-joins (world (cdr b))) 1)
+                   (want "tampered session" c t 3 "" "")
+                   (same "depth pinned after tamper" (mock-nested (world (cdr c)))
+                         "ERR_PARSE|EXT_MULTI: nested EXT_MULTI not allowed|count=0|depth=1")
+                   (chk "in-process flag pinned" (not (e/extmultisession-inproc (cdr c))))
+                   (want "already nested" d nil 0 "ERR_PARSE" "EXT_MULTI: nested EXT_MULTI not allowed")
+                   (same "caller depth kept" (e/extmultisession-depth (cdr d)) 2)
+                   (same "nested saw no handler" (mock-ncalls (world (cdr d))) 0)
+                   (want "failure after nesting" f nil 0 "ERR_CUDA" "EXT_MULTI op 1 (FAILOP): boom")
+                   (saw "failure after nesting" (cdr f) 2 2 2)
+                   (want "session usable again" g t 1 "" "")))))
+
+;; ---- control bytes ----
+
+;; One control byte inside an argument, on both entries; the tab is the only one allowed.
+(def- control-byte ((b i64)) -> bool
+  (let* ((x (cat "OKOP a" (byte-str b) "b ; OKOP 2"))
+         (d (run (sess) x))
+         (f (ffi (sess) x)))
+    (if (fx= b 9)
+      (all-chk (list (want "tab" d t 2 "" "")
+                     (same "tab splits tokens" (car (seen (cdr d))) (list "V1" "7" "OKOP" "a" "b"))
+                     (want-ffi "tab ffi" f 0 2 "")))
+      (all-chk (list (want (cat "byte " (str b)) d nil 0 "ERR_PARSE"
+                           (cond ((fx= b 0) "NUL byte not allowed")
+                                 ((fx= b 13) "CR not allowed")
+                                 (t "control byte not allowed in EXT_MULTI")))
+                     (saw (cat "byte " (str b)) (cdr d) 0 0 1)
+                     (want-ffi (cat "byte ffi " (str b)) f -1 0
+                               "ERR_PARSE control byte not allowed in EXT_MULTI")
+                     (same (cat "byte ffi calls " (str b)) (mock-ncalls (world (cdr f))) 0)
+                     (same (cat "byte ffi joins " (str b)) (mock-joins (world (cdr f))) 0))))))
+;; Bytes b through 31, then DEL.
+(def- control-from ((b i64)) -> bool
+  (cond ((fx> b 31) (control-byte 127)) ((control-byte b) (control-from (fx+ b 1))) (t nil)))
+
+;; Every control byte, plus framing precedence and a header that carries one.
+(def- test-controls () -> bool
+  (let* ((both (run (sess) (cat "OKOP a" (byte-str 13) "b" (byte-str 0) "c")))
+         (cr (run (sess) (cat "OKOP a" (byte-str 1) "b" (byte-str 13))))
+         (hdr (e/ext-multi-daemon (sess) "V1" (cat "7" (byte-str 0)) "OKOP"))
+         (poisoned (run (e/extmultisession-with-poisoned (sess) t) (cat "OKOP" (byte-str 0)))))
+    (all-chk (list (control-from 0)
+                   (want "nul wins over cr" both nil 0 "ERR_PARSE" "NUL byte not allowed")
+                   (want "cr wins over the rest" cr nil 0 "ERR_PARSE" "CR not allowed")
+                   (want "control in header" hdr nil 0 "ERR_PARSE" "NUL byte not allowed")
+                   (saw "control in header" (cdr hdr) 0 0 1)
+                   (want "framing before poison" poisoned nil 0 "ERR_SESSION_POISONED" "NUL byte not allowed")))))
+
+;; ---- registration ----
+
+;; One owner per verb, and a collision leaves the first owner in place.
+(def- test-registry () -> bool
+  (let* ((r0 (e/ext-multi-registry-new))
+         (r1 (e/ext-multi-register-ext-multi r0))
+         (r2 (e/ext-multi-register (or r1 r0) "LT_GEMM" "cuda")))
+    (all-chk (list (chk "empty registry" (null (e/ext-multi-owner r0 "EXT_MULTI")))
+                   (chk "ext_multi registers" (not (null r1)))
+                   (same "ext_multi owner" (e/ext-multi-owner (or r1 r0) "EXT_MULTI") "engine_ext_multi")
+                   (chk "second registration refused" (null (e/ext-multi-register-ext-multi (or r1 r0))))
+                   (chk "collision refused" (null (e/ext-multi-register (or r1 r0) "EXT_MULTI" "wire")))
+                   (chk "other verb registers" (not (null r2)))
+                   (same "first owner keeps it" (e/ext-multi-owner (or r2 r0) "EXT_MULTI") "engine_ext_multi")
+                   (same "other owner" (e/ext-multi-owner (or r2 r0) "LT_GEMM") "cuda")
+                   (chk "malformed verb refused" (null (e/ext-multi-register r0 "ext_multi" "wire")))
+                   (chk "overlong verb refused" (null (e/ext-multi-register r0 (s/repeat "A" 65) "wire")))
+                   (chk "empty verb refused" (null (e/ext-multi-register r0 "" "wire")))
+                   (chk "empty owner refused" (null (e/ext-multi-register r0 "EXT_MULTI" "")))
+                   (chk "unknown verb" (null (e/ext-multi-owner (or r2 r0) "NOPE")))))))
+
+;; ---- in-process entry ----
+
+;; One error code through a failing operation, compared with its RT_FFI_E_* status and last error.
+(def- code-case ((code str) (status i64)) -> bool
+  (let ((r (ffi (sess) (cat "OKOP 1 ; CODEERR " code " ; OKOP 2"))))
+    (all-chk (list (want-ffi code r status 0 (cat code " EXT_MULTI op 1 (CODEERR): why"))
+                   (same (cat code " direct") (e/ext-multi-code-status code) status)
+                   (saw code (cdr r) 2 2 1)
+                   (same (cat code " joins") (mock-joins (world (cdr r))) 1)))))
+;; Checks each (code . status) pair.
+(def- code-cases ((xs (list (pair str i64)))) -> bool
+  (if (null xs) t (and (code-case (car (car xs)) (cdr (car xs))) (code-cases (cdr xs)))))
+
+;; The whole RT_FFI_E_* mapping, including the codes that fall through to RPC.
+(def- test-ffi-codes () -> bool
+  (let* ((empty (ffi (sess) "EMPTYERR"))
+         (parse (ffi (sess) "NOPE"))
+         (limit (ffi (sess) (ops "OKOP" 4097)))
+         (poisoned (ffi (sess) "POISONFAIL")))
+    (all-chk (list (code-cases (list (cons "ERR_INVALID_ARG" -1) (cons "ERR_OOM" -6) (cons "ERR_STALE_HANDLE" -7)
+                                     (cons "ERR_UNSUPPORTED" -9) (cons "ERR_CAPTURE" -9) (cons "ERR_CUDA" -11)
+                                     (cons "ERR_PARSE" -5) (cons "ERR_INTERNAL" -5) (cons "ERR_NO_CUDA" -5)
+                                     (cons "BAD_ARGS" -5) (cons "ERR_TOO_LARGE" -5) (cons "ERR_SESSION_POISONED" -10)))
+                   (same "empty code maps to rpc" (e/ext-multi-code-status "") -5)
+                   (want-ffi "empty sub error" empty -5 0 "ERR_INTERNAL EXT_MULTI op 0 (EMPTYERR): extension op failed")
+                   (want-ffi "unowned" parse -5 0 "ERR_PARSE EXT_MULTI op 0 (NOPE): not an extension verb")
+                   (want-ffi "batch limit" limit -1 0
+                             "ERR_INVALID_ARG EXT_MULTI op 4096: batch limit exceeded (max 4096)")
+                   (saw "batch limit" (cdr limit) 4096 4096 1)
+                   (want-ffi "poisoned failure" poisoned -10 0
+                             "ERR_SESSION_POISONED EXT_MULTI op 0 (POISONFAIL): synchronization failed")))))
+
+;; Entry order: missing batch, closed session, poison, line limit, control bytes, join, batch.
+(def- test-ffi-entry () -> bool
+  (let* ((null5 (e/ext-multi-ffi (sess) nil 5))
+         (null0 (e/ext-multi-ffi (sess) nil 0))
+         (nullneg (e/ext-multi-ffi (sess) nil -1))
+         (dead (ffi (e/extmultisession-with-closed (sess) 1) "OKOP"))
+         (shut (ffi (e/extmultisession-with-closed (sess) 2) "OKOP"))
+         (poison (e/ext-multi-ffi (e/extmultisession-with-poisoned (sess) t) "OKOP" 16777217))
+         (big (e/ext-multi-ffi (sess) "OKOP" 16777217))
+         (neg (e/ext-multi-ffi (sess) "OKOP" -1))
+         (edge (e/ext-multi-ffi (sess) "OKOP" 16777216))
+         (past (e/ext-multi-ffi (sess) "OKOP" 5))
+         (cut (e/ext-multi-ffi (sess) "OKOP 1 ; FAILOP" 6))
+         (lf (ffi (sess) "OKOP 1\n"))
+         (lflf (ffi (sess) "OKOP 1\n\n"))
+         (mid-lf (ffi (sess) "OKOP\n1"))
+         (only-lf (ffi (sess) "\n"))
+         (join (ffi (sess-of (mock-with-join-ok (mock-new) nil)) "OKOP"))
+         (ok (ffi (sess) "OKOP 1 ; OKOP 2"))
+         (shm (ffi (sess) "SHM_DMA_AR_ASYNC 1"))
+         (shm2 (ffi (sess) "SHM_INIT"))
+         (shm3 (run (e/extmultisession-with-inproc (sess) t) "SHM_DMA_AR_ASYNC 1"))
+         (poisonok (ffi (sess) "OKOP ; POISONOP"))
+         (maxline (ffi (sess) (s/repeat " " 16777216))))
+    (all-chk
+      (list (want-ffi "null with length" null5 -1 -1 "ERR_INVALID_ARG NULL cmds with nonzero length")
+            (saw "null with length" (cdr null5) 0 0 0)
+            (want-ffi "null empty" null0 0 0 "")
+            (same "null empty joined" (mock-joins (world (cdr null0))) 1)
+            (want-ffi "null negative" nullneg -1 -1 "ERR_INVALID_ARG NULL cmds with nonzero length")
+            (want-ffi "not live" dead -3 -1 "ERR_CLOSED not a live in-process runtime")
+            (saw "not live" (cdr dead) 0 0 0)
+            (want-ffi "shut down" shut -3 -1 "ERR_CLOSED session was shut down")
+            (want-ffi "poison before size" poison -10 0 "ERR_SESSION_POISONED session is poisoned")
+            (saw "poison before size" (cdr poison) 0 0 1)
+            (want-ffi "over the line limit" big -1 0 "ERR_PARSE EXT_MULTI exceeds max line bytes")
+            (want-ffi "negative length" neg -1 0 "ERR_PARSE EXT_MULTI exceeds max line bytes")
+            (want-ffi "at the line limit" edge -1 0 "ERR_INVALID_ARG cmds_len exceeds cmds")
+            (want-ffi "length past batch" past -1 0 "ERR_INVALID_ARG cmds_len exceeds cmds")
+            (want-ffi "length cuts the batch" cut 0 1 "")
+            (same "cut tokens" (seen (cdr cut)) (list (list "V1" "1" "OKOP" "1")))
+            (want-ffi "one trailing newline" lf 0 1 "")
+            (want-ffi "two trailing newlines" lflf -1 0 "ERR_PARSE control byte not allowed in EXT_MULTI")
+            (want-ffi "newline inside" mid-lf -1 0 "ERR_PARSE control byte not allowed in EXT_MULTI")
+            (want-ffi "only a newline" only-lf 0 0 "")
+            (want-ffi "join failed" join -10 0 "ERR_SESSION_POISONED async plan join failed before ext_multi")
+            (saw "join failed" (cdr join) 0 0 1)
+            (same "join counted" (mock-joins (world (cdr join))) 1)
+            (want-ffi "ffi batch" ok 0 2 "")
+            (same "ffi header tokens" (seen (cdr ok))
+                  (list (list "V1" "1" "OKOP" "1") (list "V1" "1" "OKOP" "2")))
+            (saw "ffi batch" (cdr ok) 2 2 0)
+            (want-ffi "shm in process" shm -9 0
+                      "ERR_UNSUPPORTED EXT_MULTI op 0 (SHM_DMA_AR_ASYNC): SHM transport verbs are not available in-process")
+            (saw "shm in process" (cdr shm) 0 0 1)
+            (want-ffi "shm init in process" shm2 -9 0
+                      "ERR_UNSUPPORTED EXT_MULTI op 0 (SHM_INIT): SHM transport verbs are not available in-process")
+            (want "in-process daemon session" shm3 nil 0 "ERR_UNSUPPORTED"
+                  "EXT_MULTI op 0 (SHM_DMA_AR_ASYNC): SHM transport verbs are not available in-process")
+            (want-ffi "poisoned ffi success" poisonok 0 2 "")
+            (chk "poisoned ffi session" (e/extmultisession-poisoned (cdr poisonok)))
+            (saw "poisoned ffi success" (cdr poisonok) 2 2 0)
+            (want-ffi "a full line of spaces" maxline 0 0 "")))))
+
+;; ---- timing ----
+
+;; Nanoseconds for reps batches of n operations, after the batch itself is built.
+(def- time-batch ((n i64) (reps i64)) -> i64 !io
+  (let* ((x (ops "OKOP 1 2 3 4" n)) (t0 (sys-time-ns)) (done (time-reps x reps 0)))
+    (if (fx= done (fx* n reps)) (fx- (sys-time-ns) t0) -1)))
+;; Runs x reps times and adds up the counts, so the work cannot be dropped.
+(def- time-reps ((x str) (reps i64) (acc i64)) -> i64
+  (if (fx<= reps 0) acc (time-reps x (fx- reps 1) (fx+ acc (e/extmultireply-count (car (run (sess) x)))))))
+
+;; A 4096-operation batch, and linear scaling against a batch an eighth its size. The bound is generous,
+;; because a shared host is noisy, but quadratic reply growth would land far past it.
+(def- test-timing () -> i64 !io
+  (let* ((_w (time-batch 512 2))
+         (small (time-batch 512 16))
+         (big (time-batch 4096 16)))
+    (print (cat "  512 ops: " (str (fx/ small 16000)) " us/batch, 4096 ops: " (str (fx/ big 16000))
+                " us/batch, ratio x" (str (fx/ (fx* big 10) (if (fx> small 0) small 1))) "/10 for 8x the ops"))
+    (chk "timed batches ran" (and (fx> small 0) (fx> big 0)))
+    (chk "4096 ops stay linear" (fx< big (fx* small 24)))
+    (chk "4096 ops are fast" (fx< (fx/ big 16) 500000000))
+    0))
+
+;; Fewest nanoseconds of reps failures with code and msg, or -1 when a reply has the wrong length.
+(def- time-text ((code str) (msg str) (reps i64) (best i64)) -> i64 !io
+  (if (fx<= reps 0)
+    best
+    (let* ((t0 (sys-time-ns)) (r (text-reply code msg)) (ns (fx- (sys-time-ns) t0)))
+      (if (and (fx= (len (e/extmultireply-code r)) 63) (fx= (len (e/extmultireply-msg r)) 203))
+        (time-text code msg (fx- reps 1) (if (fx< ns best) ns best))
+        -1))))
+;; An 8 MiB code or message without a NUL costs no scan of the whole text, which would take milliseconds. The
+;; fastest of 20 runs counts, so a busy host does not fail the test.
+(def- test-text-timing () -> i64 !io
+  (let* ((code (s/repeat "C" 64)) (msg (s/repeat "m" 181)) (big (s/repeat "x" 8388608))
+         (small (time-text code msg 20 1000000000))
+         (big-code (time-text big msg 20 1000000000))
+         (big-msg (time-text code big 20 1000000000)))
+    (print (cat "  error text: short " (str small) " ns, 8 MiB code " (str big-code) " ns, 8 MiB message "
+                (str big-msg) " ns"))
+    (chk "timed error texts" (and (fx>= small 0) (fx>= big-code 0) (fx>= big-msg 0)))
+    (chk "8 MiB code is not scanned" (fx< big-code 1000000))
+    (chk "8 MiB message is not scanned" (fx< big-msg 1000000))
+    0))
+
+;; Runs every check.
+(def xa-cli-main () -> i64 (!io !fs-ro)
+  (progn
+    (test-framing)
+    (test-empty)
+    (test-tokens)
+    (test-ops)
+    (test-policy)
+    (test-c-policy)
+    (test-verbs)
+    (test-failures)
+    (test-poison)
+    (test-monotonic)
+    (test-capture)
+    (test-error-text)
+    (test-nul-cap)
+    (test-inproc)
+    (test-nesting)
+    (test-controls)
+    (test-registry)
+    (test-ffi-codes)
+    (test-ffi-entry)
+    (let ((r (e/ext-multi-daemon (e/ext-multi-session (make-iomock 0) nil) "V1" "3" "OKOP 1 ; OKOP 2")))
+      (chk "io handler ran both" (fx= (iomock-n (e/extmultisession-world (cdr r))) 2)))
+    (test-timing)
+    (test-text-timing)
+    (print "engine_ext_multi_test: PASS")
+    0))
