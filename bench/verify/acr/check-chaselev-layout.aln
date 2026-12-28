@@ -1,762 +1,469 @@
 #!/usr/bin/env alien-run
-;;; bench/verify/acr/check-chaselev-layout.aln -- Compare the scheduler TC layout proved in ChaseLevDequeSafety.lean
-;;; with the live ACR runtime source. Pins every Lean offset, capacity/mask, region end and magazine count against
-;;; src/acr, matches every Chase-Lev/inbox/nursery/repoll/Win64 access site by exact role without displacement-range
-;;; pre-filtering (O(N) parse-context string-aware paren table rejecting scalar, compound, and reader-prefixed displacements),
-;;; and verifies 43 planted faults (mutated before normalization, with explicit site-diagnostic assertions).
-;;; Usage: build/alien-run --lib-dir lib bench/verify/acr/check-chaselev-layout.aln (from the repository root)
+;;; bench/verify/acr/check-chaselev-layout.aln -- Compare every use of the scheduler context fields that
+;;; ChaseLevDequeSafety.lean lays out with the reviewed table chaselev_layout.txt.
+;;;
+;;; The check reads what the compiler makes of the runtime, not its source text: chaselev_layout_print.aln, compiled with the
+;;; compiler's own modules, prints every routine of Linux, Android, macOS and Windows after macros and lowering. For each
+;;; address the check follows the values back to where the context comes from. A row of the table is
+;;;   TARGETS ROUTINE FIELD KIND BASE xCOUNT
+;;; FIELD is the Lean offset (`ClSplit`, or `WinLedger+112`), KIND is load, load-acq, store, store-rel, an atomic operation, or
+;;; `to F` for an address passed on. BASE is `tc` for the running thread's own context, `arg:w` for a parameter, `[arg:w+48]`
+;;; for the word at w+48, `?` if unknown. `[&clMask]x8` after it is an index and its scale.
+;;; A `calls` row gives the parameter that decides whose context the callee uses, and the locks that are held on every path to the
+;;; call. Callees without parameters are listed too: nothing in the call tells whose context they use. A routine that calls one
+;;; named _locked also has rows for how often it takes, waits for and frees each lock.
+;;; A change of the runtime that alters a row fails here with the difference. If it is right, review it and write the table anew:
+;;;   build/alien-run --lib-dir lib bench/verify/acr/check-chaselev-layout.aln --update   (from the repository root)
+;;;
+;;; Not seen:
+;;; - whether a row is right: that is the review;
+;;; - the order of two accesses, and what happens to a value after its first comparison;
+;;; - a condition on the base: rt_acr_deliver_msg uses a worker picked by index only where it is the running one;
+;;; - a lock that a variable says is held, as in rt_acr_worker_entry: its row then names no lock;
+;;; - a field reached with a variable index from an address before the window, as in tc+8*i;
+;;; - a field whose address the runtime stores in memory and loads again, or computes with other than + - * << >> & | ^;
+;;; - code that the compiler emits into user functions, and assembly beyond the literal numbers in it.
 
 (import str :as s)
+(import sh :as sh)
+(import testkit :as tk)
 
-;; Primary Lean offset anchors: constant name, runtime file, and normalized production form split around the offset.
-(def- anchors () -> (list (vec str))
-  (list (vec "offClTop" "xa_acr_compile.aln" "(cas i64 (i64->ptr (+ cl_ts " ")) 0 cl_tt (+ cl_tt 1))")
-        (vec "offClStolen" "xa_acr_compile.aln" "(xchg i64 (i64->ptr (+ $t " ")) 0 0)")
-        (vec "offClSplit" "xa_acr_compile.aln" "(store-rel i64 (i64->ptr (+ cl_ts " ")) 0 cl_sp)")
-        (vec "offClBuf" "xa_acr_compile.aln" "(storex i64 (i64->ptr (+ cl_ps " ")) (and cl_pb 255) 8 0 $a)")
-        (vec "offNurMag" "xa_acr_links.aln" "rt_acr_mag_slot\\\" (+ " " (shl b 4))")
-        (vec "offInboxHead" "xa_acr_links.aln" "(xchg i64 (i64->ptr (+ v_stc " ")) 0 0)")
-        (vec "offInboxLd" "xa_acr_links.aln" "(xchg i64 (i64->ptr (+ tc " ")) 0 0)")
-        (vec "offClBot" "xa_acr_compile.aln" "(cl_b0 i64 (load i64 (i64->ptr (+ cl_bs " ")) 0))")
-        (vec "offClCtop" "xa_acr_compile.aln" "(store i64 (i64->ptr (+ cl_ps " ")) 0 cl_pt)")
-        (vec "offClSkipEp" "xa_acr_compile.aln" "(store i64 (i64->ptr (+ stc " ")) 0 1)")
-        (vec "offWinLedger" "xa_acr_runtime_core.aln" "(let ((own i64 (+ tc " ")) (off i64 112))")))
+;; First and last byte offset of interest: the old-generation magazines up to the last word of the context.
+(def- win-lo () -> i64 127792)
+(def- win-hi () -> i64 131064)
+(def- in-win-p (c) (and (>= c (win-lo)) (<= c (win-hi))))
+;; Size of a context, and the routines that allocate one.
+(def- size-routines () '(rt_acr_ensure_sched rt_acr_win_alloc_tc))
 
-;; Extract the RHS string of `def <name> : Nat := <rhs>` in Lean text, or "".
-(def- lean-def-rhs ((lean str) (name str)) -> str
-  (let* ((pfx (cat "\ndef " name " : Nat := "))
-         (i (string-find lean pfx 0)))
-    (if (fx< i 0)
-      ""
-      (let* ((b (fx+ i (len pfx)))
-             (e (string-find lean "\n" b)))
-        (s/trim (sub lean b (if (fx< e 0) (len lean) e)))))))
+;; ---- Values: a list of (origin offset index), all that an SSA value can be ----
 
-;; Value of `def <name> : Nat := <n>` in Lean text, or -1.
-(def- lean-nat ((lean str) (name str)) -> i64
-  (let ((v (s/parse-uint (lean-def-rhs lean name))))
-    (if (null v) -1 v)))
-
-;; Parse `def offNurMagEnd : Nat := offNurMag + <n> * 16` and return <n>, or -1 if malformed.
-(def- lean-nur-slots ((lean str)) -> i64
-  (let* ((rhs (lean-def-rhs lean "offNurMagEnd"))
-         (pfx "offNurMag + ")
-         (sfx " * 16"))
-    (if (and (s/starts-with rhs pfx) (s/ends-with rhs sfx))
-      (let ((v (s/parse-uint (sub rhs (len pfx) (fx- (len rhs) (len sfx))))))
-        (if (null v) -1 v))
-      -1)))
-
-;; True for an ASCII decimal digit byte.
-(def- digit-byte-p ((c i64)) -> bool (and (fx>= c 48) (fx<= c 57)))
-
-;; True for a byte that continues an identifier or number.
-(def- word-byte-p ((c i64)) -> bool
-  (or (digit-byte-p c) (and (fx>= c 65) (fx<= c 90)) (and (fx>= c 97) (fx<= c 122)) (fx= c 95) (fx= c 45)))
-
-;; End of the word that starts at i.
-(def- word-end ((ln str) (i i64) (n i64)) -> i64
-  (if (and (fx< i n) (word-byte-p (byte ln i))) (word-end ln (fx+ i 1) n) i))
-
-;; True for a Lisp reader prefix byte (comma, at-sign, quote, backtick) that can precede a displacement expression.
-(def- reader-pfx-p ((c i64)) -> bool
-  (or (fx= c 44) (fx= c 64) (fx= c 39) (fx= c 96)))
-
-;; Skip forward over leading reader prefix bytes starting at i.
-(def- skip-reader-pfx ((s str) (i i64) (n i64)) -> i64
-  (if (and (fx< i n) (reader-pfx-p (byte s i))) (skip-reader-pfx s (fx+ i 1) n) i))
-
-;; Skip backward over leading reader prefix bytes ending at i.
-(def- skip-reader-pfx-back ((s str) (i i64)) -> i64
-  (if (and (fx> i 0) (reader-pfx-p (byte s (fx- i 1)))) (skip-reader-pfx-back s (fx- i 1)) i))
-
-;; Find the closing unescaped '"' of a top-level Alien string starting at index i (right after opening '"').
-(def- find-str-end ((s str) (i i64) (n i64)) -> i64
+;; Entries of v with origin r.
+(def- origin-count (v r n) (if (null v) n (origin-count (cdr v) r (if (equal (car (car v)) r) (fx+ n 1) n))))
+;; Number of different origins in v.
+(def- origins (v seen) (if (null v) (len seen) (origins (cdr v) (if (member (car (car v)) seen) seen (cons (car (car v)) seen)))))
+;; Add the entries of new to old. An origin keeps five offsets; more, as in a loop, become "any index from 0". Nothing is
+;; ever removed, so that repeated joins end.
+(def- join (old new)
+  (if (null new) old
+    (let* ((e (car new)) (n (origin-count old (car e) 0))
+           (e2 (cond ((member e old) e)
+                     ((and (fx= n 0) (fx>= (origins old nil) 8)) (list "?" 0 "[*]"))
+                     ((fx>= n 5) (list (car e) 0 "[*]"))
+                     (t e))))
+      (join (if (member e2 old) old (append old (list e2))) (cdr new)))))
+;; Text of an entry.
+(def- show (e)
+  (let ((c (cadr e))) (cat (cond ((equal (car e) "") (str c)) ((equal c 0) (car e)) (t (cat (car e) "+" (str c)))) (nth 2 e))))
+;; Texts of a value, sorted.
+(def- shows (v acc) (if (null v) (s/join-nonempty (s/sort-strings acc) "|") (shows (cdr v) (cons (show (car v)) acc))))
+;; True for a value of plain constants.
+(def- consts-p (v) (cond ((null v) t) ((and (equal (car (car v)) "") (equal (nth 2 (car v)) "")) (consts-p (cdr v))) (t nil)))
+;; Sum or difference of two entries.
+(def- add-entry (a b sg)
+  (let* ((ra (car a)) (rb (car b)) (c (+ (cadr a) (* sg (cadr b)))) (ia (nth 2 a)) (ib (nth 2 b)) (any (lambda (i) (if (equal i "") "[*]" i))))
+    (cond
+      ((equal rb "") (list ra c (if (equal ia "") ib ia)))
+      ((< sg 0) (list ra c "[*]"))
+      ((equal rb "index") (list ra c (any ib)))
+      ((equal ra "") (list rb c (if (equal ia "") ib ia)))
+      ((equal ra "index") (list rb c (any ia)))
+      (t (list "?" c "[*]")))))
+;; Combine each entry of a with each entry of b.
+(def- pairs-with (f a bs b acc)
+  (cond ((null a) acc) ((null b) (pairs-with f (cdr a) bs bs acc)) (t (pairs-with f a bs (cdr b) (join acc (list (f (car a) (car b))))))))
+(def- add-vals (a b sg) (pairs-with (lambda (x y) (add-entry x y sg)) a b b nil))
+;; Constant folding; a result that no offset can come from is 0.
+(def- fold-op (op x y)
   (cond
-    ((fx>= i n) n)
-    ((and (fx= (byte s i) 92) (fx< (fx+ i 1) n)) (find-str-end s (fx+ i 2) n))
-    ((fx= (byte s i) 34) i)
-    (t (find-str-end s (fx+ i 1) n))))
+    ((or (> x 1099511627776) (> y 1099511627776) (< x 0) (< y 0)) 0)
+    ((eq op 'l.mul) (* x y))
+    ((eq op 'l.and) (fxand x y))
+    ((eq op 'l.or) (fxor x y))
+    ((eq op 'l.xor) (fxxor x y))
+    ((> y 20) 0)
+    ((eq op 'l.shl) (fxshl x y))
+    (t (fxshr x y))))
 
-;; True when s[i..n) starts with exact literal prefix pfx in O(|pfx|) without allocating.
-(def- match-at-loop ((s str) (i i64) (n i64) (pfx str) (k i64) (pn i64)) -> bool
-  (cond
-    ((fx>= k pn) t)
-    ((or (fx>= i n) (not (fx= (byte s i) (byte pfx k)))) nil)
-    (t (match-at-loop s (fx+ i 1) n pfx (fx+ k 1) pn))))
+;; ---- One routine ----
 
-;; True when s[i..n) starts with exact literal prefix pfx followed by a non-word delimiter (space, '"', '(', etc.).
-(def- form-head-at-p ((s str) (i i64) (n i64) (pfx str) (pn i64)) -> bool
-  (and (match-at-loop s i n pfx 0 pn)
-       (let ((j (fx+ i pn)))
-         (or (fx>= j n) (not (word-byte-p (byte s j)))))))
-
-;; True when s[i..n) opens an embedded-IR parse form `(xa-std-parse-lisp` or `(xa-air-rt-tmpl-p` with any Lisp delimiter.
-(def- ir-parse-form-at-p ((s str) (i i64) (n i64)) -> bool
-  (or (form-head-at-p s i n "(xa-std-parse-lisp" 18)
-      (form-head-at-p s i n "(xa-air-rt-tmpl-p" 17)))
-
-;; Single O(N) parse-context string-aware pass building pmatch[open] = close + 1 and rmatch[close] = open.
-;; Mode: 0 = normal Alien code (ir-depth > 0 iff inside an IR parse form),
-;;       2 = inside an embedded IR string, 3 = inside a `\"...\"` inner string of embedded IR.
-(def- fill-paren-maps ((s str) (i i64) (n i64) (mode i64) (ir-depth i64) (stk (list i64)) (pm !i64-vec)
-                        (rm !i64-vec)) -> (pair i64-vec i64-vec)
-  (if (fx>= i n)
-    (cons pm rm)
-    (let ((c (byte s i)))
-      (cond
-        ((fx= mode 3)
+(def- imm-p (x) (and (pairp x) (eq (car x) 'i)))
+;; Value of an operand.
+(def- val-of (x vals)
+  (cond ((imm-p x) (list (list "" (cadr x) ""))) ((symbolp x) (get-or vals x nil)) ((and (pairp x) (eq (car x) 'sym)) (list (list (cat "&" (str (cadr x))) 0 "")))
+        (t nil)))
+;; Name of a constant that Lean names, else its digits.
+(def- const-name (c lean) (let ((n (get lean c))) (if (null n) (str c) n)))
+;; Bound of an index x that is compared with a constant, or that a routine returned.
+(def- index-of (x v env)
+  (let ((b (if (symbolp x) (get (at env 1) x) nil)) (r (if (null v) "" (car (car v)))))
+    (cond ((and (pairp v) (equal r "index")) (nth 2 (car v))) ((not (null b)) (cat "[<" (str b) "]")) ((s/ends-with r "()") (cat "[" r "]")) (t "[*]"))))
+;; Origin text of the word at entry e. Deeper than two loads, only the last is told.
+(def- word-at (e) (list (cat "[" (if (fx>= (len (s/split-char (car e) "[")) 3) (show (cons ".." (cdr e))) (show e)) "]") 0 ""))
+(def- words-at (v acc) (if (null v) acc (words-at (cdr v) (join acc (list (word-at (car v)))))))
+(def- load-p (op) (member op '(l.load l.load.acq)))
+(def- moves () '(l.i64.to.ptr l.ptr.to.i64 l.val.bits l.val.from.i64 l.bitcast))
+(def- folds () '(l.shl l.mul l.and l.or l.xor l.shr l.sar))
+;; Value of result k of instruction d. env is #(lean-names compare-bounds).
+(def- eval-inst (d k vals env)
+  (let* ((op (car d)) (a (cdr d)) (x (if (pairp a) (car a) nil)) (y (if (and (pairp a) (pairp (cdr a))) (cadr a) nil)))
+    (cond
+      ((member op (moves)) (val-of (car (reverse a)) vals))
+      ((member op '(l.add l.ptr.add)) (add-vals (val-of x vals) (val-of y vals) 1))
+      ((eq op 'l.sub) (add-vals (val-of x vals) (val-of y vals) -1))
+      ((member op (folds))
+       (let ((vx (val-of x vals)) (vy (val-of y vals)))
          (cond
-           ((and (fx= c 92) (fx< (fx+ i 1) n) (fx= (byte s (fx+ i 1)) 34))
-            (fill-paren-maps s (fx+ i 2) n 2 ir-depth stk pm rm))
-           ((and (fx= c 92) (fx< (fx+ i 1) n))
-            (fill-paren-maps s (fx+ i 2) n 3 ir-depth stk pm rm))
-           ((fx= c 34) (fill-paren-maps s (fx+ i 1) n 0 ir-depth stk pm rm))
-           (t (fill-paren-maps s (fx+ i 1) n 3 ir-depth stk pm rm))))
-        ((and (fx= mode 2) (fx= c 92) (fx< (fx+ i 1) n))
-         (if (fx= (byte s (fx+ i 1)) 34)
-           (fill-paren-maps s (fx+ i 2) n 3 ir-depth stk pm rm)
-           (fill-paren-maps s (fx+ i 2) n 2 ir-depth stk pm rm)))
-        ((and (fx= mode 2) (fx= c 34))
-         (fill-paren-maps s (fx+ i 1) n 0 ir-depth stk pm rm))
-        ((and (fx= mode 0) (fx= c 34))
-         (if (fx> ir-depth 0)
-           (fill-paren-maps s (fx+ i 1) n 2 ir-depth stk pm rm)
-           (let ((en (find-str-end s (fx+ i 1) n)))
-             (fill-paren-maps s (if (fx< en n) (fx+ en 1) n) n 0 0 stk pm rm))))
-        ((fx= c 40)
-         (let ((nd (cond
-                     ((not (fx= mode 0)) ir-depth)
-                     ((fx> ir-depth 0) (fx+ ir-depth 1))
-                     ((ir-parse-form-at-p s i n) 1)
-                     (t 0))))
-           (fill-paren-maps s (fx+ i 1) n mode nd (cons i stk) pm rm)))
-        ((fx= c 41)
-         (let ((nd (if (and (fx= mode 0) (fx> ir-depth 0)) (fx- ir-depth 1) ir-depth)))
-           (if (null stk)
-             (fill-paren-maps s (fx+ i 1) n mode nd stk pm rm)
-             (let ((op (car stk)))
-               (fill-paren-maps s (fx+ i 1) n mode nd (cdr stk)
-                 (i64-vec-set pm op (fx+ i 1)) (i64-vec-set rm i op))))))
-        (t (fill-paren-maps s (fx+ i 1) n mode ir-depth stk pm rm))))))
+           ((or (null vx) (null vy)) nil)
+           ((and (consts-p vx) (consts-p vy) (null (get (at env 1) x))) (pairs-with (lambda (p q) (list "" (fold-op op (cadr p) (cadr q)) "")) vx vy vy nil))
+           ((and (eq op 'l.and) (imm-p y)) (list (list "index" 0 (cat "[&" (const-name (cadr y) (at env 0)) "]"))))
+           ((and (member op '(l.shl l.mul)) (imm-p y))
+            (list (list "index" 0 (cat (index-of x vx env) "x" (str (fold-op op 1 (cadr y)))))))
+           (t (list (list "index" 0 "[*]"))))))
+      ((load-p op) (words-at (add-vals (val-of y vals) (val-of (nth 2 a) vals) 1) nil))
+      ((eq op 'l.select) (let ((r (reverse a))) (join (val-of (cadr r) vals) (val-of (car r) vals))))
+      ((eq op 'l.tc.load) (let ((f (cadr y))) (list (list (if (eq f 'base) "tc" (cat "tc." (str f))) 0 ""))))
+      ((eq op 'l.sym.addr) (list (list (cat "&" (str (cadr x))) 0 "")))
+      ((eq op 'call) (list (list (cat (str (cadr x)) "()" (if (fx= k 0) "" (cat "#" (str k)))) 0 "")))
+      (t (list (list (str op) 0 ""))))))
 
-;; Allocate and populate (pmatch . rmatch) tables for normalized code in O(N) time.
-(def- build-paren-maps ((s str)) -> (pair i64-vec i64-vec)
-  (let* ((n (len s))
-         ((pm !i64-vec) (i64-vec-make n -1))
-         ((rm !i64-vec) (i64-vec-make n -1)))
-    (fill-paren-maps s 0 n 0 0 nil pm rm)))
+(def- block-p (b) (and (pairp b) (eq (car b) 'block)))
+(def- blocks-of (fs acc) (if (null fs) (reverse acc) (blocks-of (cdr fs) (if (block-p (car fs)) (cons (car fs) acc) acc))))
+(def- insts-of (b) (cdr (cdr (cdr b))))
+;; The operation of a line, without its results.
+(def- op-of (x) (if (eq (car x) '=) (nth 2 x) x))
+;; Names in a parameter or result list.
+(def- names-of (ps acc) (if (null ps) (reverse acc) (names-of (cdr ps) (cons (car (car ps)) acc))))
+;; Successors `(LABEL ARG...)` in the operands xs of a branch; blk maps a label to its parameters.
+(def- succs (xs blk acc)
+  (cond ((null xs) acc)
+        ((and (symbolp (car xs)) (has blk (car xs))) (succs (cdr xs) blk (cons (list (car xs)) acc)))
+        ((and (pairp (car xs)) (has blk (car (car xs)))) (succs (cdr xs) blk (cons (car xs) acc)))
+        (t (succs (cdr xs) blk acc))))
+(def- line-succs (x blk) (cond ((eq (car x) 'jump) (list (cdr x))) ((eq (car x) '=) nil) (t (succs (cdr x) blk nil))))
+;; Equations (NAME INSTRUCTION K), or (NAME ARGUMENT) at a jump.
+(def- jump-eqs (ps args acc) (if (or (null ps) (null args)) acc (jump-eqs (cdr ps) (cdr args) (cons (list (car ps) (car args)) acc))))
+(def- succ-eqs (ss blk acc) (if (null ss) acc (succ-eqs (cdr ss) blk (jump-eqs (get blk (car (car ss))) (cdr (car ss)) acc))))
+(def- result-eqs (rs d k acc) (if (null rs) acc (result-eqs (cdr rs) d (fx+ k 1) (cons (list (car (car rs)) d k) acc))))
+(def- line-eqs (xs blk acc)
+  (if (null xs) acc
+    (let* ((x (car xs)) (r (cadr x)))
+      (line-eqs (cdr xs) blk (if (eq (car x) '=) (result-eqs (if (pairp (car r)) r (list r)) (nth 2 x) 0 acc) (succ-eqs (line-succs x blk) blk acc))))))
+(def- all-eqs (bs blk acc) (if (null bs) (reverse acc) (all-eqs (cdr bs) blk (line-eqs (insts-of (car bs)) blk acc))))
+;; One round over the equations, and rounds until no value grows.
+(def- one-round (eqs vals env grew)
+  (if (null eqs) (cons vals grew)
+    (let* ((q (car eqs)) (old (get-or vals (car q) nil)) (new (join old (if (null (cdr (cdr q))) (val-of (cadr q) vals) (eval-inst (cadr q) (nth 2 q) vals env)))))
+      (if (fx= (len old) (len new)) (one-round (cdr eqs) vals env grew) (one-round (cdr eqs) (put vals (car q) new) env t)))))
+(def- solve (eqs vals env) (let ((r (one-round eqs vals env nil))) (if (cdr r) (solve eqs (car r) env) (car r))))
+;; Constants above 1 that a name is compared with.
+(def- compares () '(l.sub l.eq l.ne l.lt l.le l.gt l.ge l.ult l.ule l.ugt l.uge))
+(def- bounds (xs m)
+  (if (null xs) m
+    (let ((d (op-of (car xs))))
+      (bounds (cdr xs) (if (and (member (car d) '(l.lt l.ge)) (symbolp (cadr d)) (imm-p (nth 2 d)) (> (cadr (nth 2 d)) 1)) (put m (cadr d) (cadr (nth 2 d))) m)))))
+(def- all-lines (bs acc) (if (null bs) acc (all-lines (cdr bs) (append (insts-of (car bs)) acc))))
+(def- param-vals (ps bps m) (if (or (null ps) (null bps)) m (param-vals (cdr ps) (cdr bps) (put m (car bps) (list (list (cat "arg:" (str (car ps))) 0 ""))))))
+(def- blk-map (bs m) (if (null bs) m (blk-map (cdr bs) (put m (cadr (car bs)) (names-of (nth 2 (car bs)) nil)))))
+;; Solve routine f: #(name parameters blocks labels values lean-names env).
+(def- solve-fn (f lean)
+  (let* ((bs (blocks-of f nil)) (blk (blk-map bs (map))) (ps (names-of (nth 2 f) nil)) (env (vec lean (bounds (all-lines bs nil) (map)))))
+    (vec (cadr f) ps bs blk (solve (all-eqs bs blk nil) (param-vals ps (get blk (cadr (car bs))) (map)) env) lean env)))
 
-;; Walk backwards across contiguous word bytes or a balanced S-expression (with optional reader prefix) ending at i.
-(def- skip-expr-back ((s str) (i i64) (rm i64-vec) (plo i64)) -> i64
-  (cond
-    ((fx<= i 0) 0)
-    ((fx= (byte s (fx- i 1)) 41)
-     (let* ((abs-cl (fx+ plo (fx- i 1)))
-            (abs-op (if (and (fx>= abs-cl 0) (fx< abs-cl (i64-vec-len rm))) (i64-vec-ref rm abs-cl) -1))
-            (rel-op (if (and (fx>= abs-op plo) (fx< abs-op abs-cl)) (fx- abs-op plo) 0)))
-       (skip-reader-pfx-back s rel-op)))
-    ((word-byte-p (byte s (fx- i 1)))
-     (skip-reader-pfx-back s (skip-word-back s (fx- i 1))))
-    (t i)))
+;; ---- Rows of a routine: a map from (offset kind base) to a count ----
 
-;; Walk backwards across contiguous word bytes ending at i.
-(def- skip-word-back ((s str) (i i64)) -> i64
-  (if (and (fx> i 0) (word-byte-p (byte s (fx- i 1)))) (skip-word-back s (fx- i 1)) i))
-
-;; True when pre ends with `<pfx><expr><mid>` for any scalar token, compound S-expression, or reader-prefixed `<expr>`.
-(def- ends-after-num ((pre str) (pfx str) (mid str) (rm i64-vec) (plo i64)) -> bool
-  (if (not (s/ends-with pre mid))
-    nil
-    (let* ((en (fx- (len pre) (len mid)))
-           (bg (skip-expr-back pre en rm plo)))
-      (and (fx< bg en) (s/ends-with (sub pre 0 bg) pfx)))))
-
-;; Strip `;` comment lines and trailing ` ;;` comments, accumulating code lines in reverse.
-(def- strip-comments-rev ((lines (list str)) (acc (list str))) -> (list str)
-  (if (null lines)
-    acc
-    (let* ((ln (car lines))
-           (c (string-find ln " ;;" 0))
-           (code (cond ((s/starts-with (s/trim ln) ";") "") ((fx< c 0) ln) (t (sub ln 0 c)))))
-      (strip-comments-rev (cdr lines) (if (fx= (len code) 0) acc (cons code acc))))))
-
-;; Normalize Alien/Alien-S source text: strip comments and canonicalize parenthesis spacing (keeping reader prefixes attached).
-(def- normalize-code ((txt str)) -> str
-  (let* ((raw (s/join-nonempty (reverse (strip-comments-rev (s/split-lines txt) nil)) " "))
-         (sp (s/replace-all (s/replace-all raw "(" " ( ") ")" " ) "))
-         (one (s/join-nonempty (s/split-ws sp) " "))
-         (tight (s/replace-all (s/replace-all one "( " "(") " )" ")"))
-         (r1 (s/replace-all (s/replace-all tight ", (" ",(") "@ (" "@("))
-         (r2 (s/replace-all (s/replace-all r1 "' (" "'(") "` (" "`(")))
-    r2))
-
-;; Read the .aln files of src/acr into a name -> normalized-code map.
-(def- read-sources ((names (list str)) (m (map str str))) -> (map str str) !fs-ro
-  (cond
-    ((null names) m)
-    ((not (s/ends-with (car names) ".aln")) (read-sources (cdr names) m))
-    (t (read-sources (cdr names) (put m (car names) (normalize-code (read-file (cat "src/acr/" (car names)))))))))
-
-;; True when string s ends with any suffix in ps.
-(def- ends-any ((s str) (ps (list str))) -> bool
-  (cond ((null ps) nil) ((s/ends-with s (car ps)) t) (t (ends-any s (cdr ps)))))
-
-;; True when string s starts with any prefix in ps.
-(def- starts-any ((s str) (ps (list str))) -> bool
-  (cond ((null ps) nil) ((s/starts-with s (car ps)) t) (t (starts-any s (cdr ps)))))
-
-;; True when pre sits directly on a dedicated Chase-Lev/inbox base pointer.
-(def- cl-dedicated-base-p ((pre str)) -> bool
-  (ends-any pre (list "(+ cl_ls " "(+ cl_ds " "(+ cl_es " "(+ cl_ps " "(+ cl_bs "
-                      "(+ cl_ts " "(+ $s " "(+ v_stc " "(+ w_stc " "(+ ,stc_sym ")))
-
-;; True when site context (pre, suf) is an exact CL_TOP access (independent of displacement value).
-(def- site-cl-top-p ((pre str) (suf str) (rm i64-vec) (plo i64)) -> bool
-  (or (ends-any pre (list "(cas i64 (i64->ptr (+ cl_bs " "(cas i64 (i64->ptr (+ cl_ts " "(cas i64 (i64->ptr (+ $s "
-                          "(cl_dt i64 (load-acq i64 (i64->ptr (+ cl_ds "
-                          "(cl_et i64 (load-acq i64 (i64->ptr (+ cl_es "
-                          "(set! cl_pt (load-acq i64 (i64->ptr (+ cl_ps "
-                          "(cl_t i64 (load-acq i64 (i64->ptr (+ cl_bs "
-                          "(cl_tt i64 (load-acq i64 (i64->ptr (+ cl_ts "
-                          "(cl_t i64 (load-acq i64 (i64->ptr (+ $t "
-                          "(cl_st i64 (load-acq i64 (i64->ptr (+ $s "
-                          "(set! cl_t (load-acq i64 (i64->ptr (+ tc "
-                          "(<= cl_sp (load-acq i64 (i64->ptr (+ cl_ts "))
-      (and (s/ends-with pre "(< (load-acq i64 (i64->ptr (+ stc ")
-           (s/starts-with suf ")) 0) (load-acq i64 (i64->ptr (+ stc "))
-      (ends-after-num pre "(load-acq i64 (i64->ptr (+ cl_ls " ")) 0) (load-acq i64 (i64->ptr (+ cl_ls " rm plo)
-      (ends-after-num pre "(load-acq i64 (i64->ptr (+ v_stc " ")) 0) (load-acq i64 (i64->ptr (+ v_stc " rm plo)
-      (ends-after-num pre "(<= (load-acq i64 (i64->ptr (+ stc " ")) 0) (load-acq i64 (i64->ptr (+ stc " rm plo)
-      (ends-after-num pre "(<= (load-acq i64 (i64->ptr (+ stc_io " ")) 0) (load-acq i64 (i64->ptr (+ stc_io " rm plo)
-      (ends-after-num pre "(> (load i64 (i64->ptr (+ tc " ")) 0) (load-acq i64 (i64->ptr (+ tc " rm plo)
-      (ends-after-num pre "(> (@l (+ tc " ") 0) (@la (+ tc " rm plo)
-      (and (s/ends-with pre "(>= (@la tc ") (s/starts-with suf ") (@l tc "))))
-
-;; True when site context (pre, suf) is an exact CL_SPLIT access (independent of displacement value).
-(def- site-cl-split-p ((pre str) (suf str) (rm i64-vec) (plo i64)) -> bool
-  (or (ends-any pre (list "(store-rel i64 (i64->ptr (+ cl_ps " "(store-rel i64 (i64->ptr (+ cl_bs "
-                          "(store-rel i64 (i64->ptr (+ cl_ts " "(store-rel i64 (i64->ptr (+ $t "
-                          "(cl_sp i64 (load i64 (i64->ptr (+ cl_ps "
-                          "(cl_s0 i64 (load i64 (i64->ptr (+ cl_bs "
-                          "(cl_sp i64 (load i64 (i64->ptr (+ cl_ts "
-                          "(cl_ss i64 (load-acq i64 (i64->ptr (+ $s "
-                          "(> cl_eb (load i64 (i64->ptr (+ cl_es "
-                          "(> cl_pb (@l (+ tc "))
-      (and (s/ends-with pre "(store-rel i64 (i64->ptr (+ tc ") (s/starts-with suf ")) 0 nb)"))
-      (and (s/ends-with pre "(@sr (+ tc ") (s/starts-with suf ") 0 cl_pb)"))
-      (ends-after-num pre "(< (load-acq i64 (i64->ptr (+ stc " ")) 0) (load-acq i64 (i64->ptr (+ stc " rm plo)
-      (and (s/ends-with pre "(store i64 (i64->ptr (+ cl_bs ") (s/starts-with suf ")) 0 cl_ns) (fence)"))
-      (and (s/ends-with pre "(- (load-acq i64 (i64->ptr (+ cl_ls ")
-           (s/starts-with suf ")) 0) (load-acq i64 (i64->ptr (+ cl_ls "))
-      (and (s/ends-with pre "(- (load-acq i64 (i64->ptr (+ v_stc ")
-           (s/starts-with suf ")) 0) (load-acq i64 (i64->ptr (+ v_stc "))
-      (ends-after-num pre "(>= (@la tc " ") (@l tc " rm plo)))
-
-;; True when site context (pre, suf) is an exact CL_BOT access (independent of displacement value).
-(def- site-cl-bot-p ((pre str) (suf str) (rm i64-vec) (plo i64)) -> bool
-  (or (ends-any pre (list "(cl_db i64 (load i64 (i64->ptr (+ cl_ds "
-                          "(cl_eb i64 (load i64 (i64->ptr (+ cl_es "
-                          "(cl_pb i64 (load i64 (i64->ptr (+ cl_ps "
-                          "(cl_b0 i64 (load i64 (i64->ptr (+ cl_bs "
-                          "(cl_tb i64 (load i64 (i64->ptr (+ cl_ts "
-                          "(cl_b i64 (load i64 (i64->ptr (+ $t "
-                          "(cl_b i64 (load i64 (i64->ptr (+ tc "
-                          "(cl_pb i64 (@l (+ tc "))
-      (and (s/ends-with pre "(store i64 (i64->ptr (+ cl_ps ") (s/starts-with suf ")) 0 cl_nb)"))
-      (and (s/ends-with pre "(store i64 (i64->ptr (+ cl_bs ") (starts-any suf (list ")) 0 cl_b)" ")) 0 cl_p)")))
-      (and (ends-after-num pre "(store-rel i64 (i64->ptr (+ cl_bs " ")) 0 (+ cl_t 1)) (store i64 (i64->ptr (+ cl_bs " rm plo)
-           (s/starts-with suf ")) 0 (+ cl_t 1)) (store i64 (i64->ptr (+ cl_bs "))
-      (and (ends-after-num pre "(store-rel i64 (i64->ptr (+ cl_bs " ")) 0 cl_t) (store i64 (i64->ptr (+ cl_bs " rm plo)
-           (s/starts-with suf ")) 0 cl_t)"))
-      (and (s/ends-with pre "(store i64 (i64->ptr (+ $t ") (starts-any suf (list ")) 0 cl_nb)" ")) 0 cl_nb2)")))
-      (and (s/ends-with pre "(store i64 (i64->ptr (+ tc ") (s/starts-with suf ")) 0 nb)"))
-      (and (ends-any pre (list "(<= (load i64 (i64->ptr (+ stc " "(> (load i64 (i64->ptr (+ stc "))
-           (s/starts-with suf ")) 0) (load i64 (i64->ptr (+ stc "))
-      (and (s/ends-with pre "(<= (load i64 (i64->ptr (+ tc ") (s/starts-with suf ")) 0) (load i64 (i64->ptr (+ tc "))
-      (and (s/ends-with pre "(<= (load-acq i64 (i64->ptr (+ stc ") (s/starts-with suf ")) 0) (load-acq i64 (i64->ptr (+ stc "))
-      (and (s/ends-with pre "(<= (load-acq i64 (i64->ptr (+ stc_io ")
-           (s/starts-with suf ")) 0) (load-acq i64 (i64->ptr (+ stc_io "))
-      (and (s/ends-with pre "(> (load i64 (i64->ptr (+ tc ") (s/starts-with suf ")) 0) (load-acq i64 (i64->ptr (+ tc "))
-      (and (s/ends-with pre "(> ($x6 (+ stc ") (s/starts-with suf ") 0) ($x6 (+ stc "))
-      (and (s/ends-with pre "(> (@l (+ tc ") (starts-any suf (list ") 0) (@l (+ tc " ") 0) (@la (+ tc ")))))
-
-;; True when site context (pre, suf) is an exact CL_CTOP access (independent of displacement value).
-(def- site-cl-ctop-p ((pre str) (suf str) (rm i64-vec) (plo i64)) -> bool
-  (or (ends-any pre (list "(cl_dc i64 (load i64 (i64->ptr (+ cl_ds "
-                          "(cl_ec i64 (load i64 (i64->ptr (+ cl_es "
-                          "(cl_pt i64 (load i64 (i64->ptr (+ cl_ps "
-                          "(cl_t i64 (load i64 (i64->ptr (+ tc "
-                          "(> cl_s0 (load i64 (i64->ptr (+ cl_bs "
-                          "(- cl_s0 (load i64 (i64->ptr (+ cl_bs "
-                          "(> cl_tb (load i64 (i64->ptr (+ cl_ts "))
-      (ends-after-num pre "(<= (load i64 (i64->ptr (+ stc " ")) 0) (load i64 (i64->ptr (+ stc " rm plo)
-      (ends-after-num pre "(> (load i64 (i64->ptr (+ stc " ")) 0) (load i64 (i64->ptr (+ stc " rm plo)
-      (ends-after-num pre "(<= (load i64 (i64->ptr (+ tc " ")) 0) (load i64 (i64->ptr (+ tc " rm plo)
-      (ends-after-num pre "(> ($x6 (+ stc " ") 0) ($x6 (+ stc " rm plo)
-      (ends-after-num pre "(> (@l (+ tc " ") 0) (@l (+ tc " rm plo)
-      (and (s/ends-with pre "(store i64 (i64->ptr (+ cl_ds ") (s/starts-with suf ")) 0 cl_dt)"))
-      (and (s/ends-with pre "(store i64 (i64->ptr (+ cl_es ") (s/starts-with suf ")) 0 cl_et)"))
-      (and (s/ends-with pre "(store i64 (i64->ptr (+ cl_ps ") (s/starts-with suf ")) 0 cl_pt)"))
-      (and (s/ends-with pre "(store i64 (i64->ptr (+ cl_bs ") (s/starts-with suf ")) 0 cl_t)")
-           (not (ends-after-num pre "(store-rel i64 (i64->ptr (+ cl_bs " ")) 0 cl_t) (store i64 (i64->ptr (+ cl_bs " rm plo)))
-      (and (ends-after-num pre "(store i64 (i64->ptr (+ cl_bs " ")) 0 (+ cl_t 1)) (store i64 (i64->ptr (+ cl_bs " rm plo)
-           (s/starts-with suf ")) 0 (+ cl_t 1))"))
-      (and (s/ends-with pre "(store i64 (i64->ptr (+ cl_ts ") (starts-any suf (list ")) 0 cl_tt)" ")) 0 (+ cl_tt 1))")))
-      (and (ends-any pre (list "(store i64 (i64->ptr (+ $t " "(store i64 (i64->ptr (+ tc "))
-           (s/starts-with suf ")) 0 cl_t)"))))
-
-;; Classify a reactor repoll budget/counter site, or "".
-(def- site-repoll-key ((file str) (pre str) (suf str)) -> str
-  (cond
-    ((not (or (equal file "xa_acr_reactor_core.aln") (equal file "xa_acr_reactor_uring.aln")))
-     "")
-    ((or (and (s/ends-with pre "bud ($x6 (+ stc ") (s/starts-with suf ") 0)"))
-         (and (s/ends-with pre "($x45 (+ stc ") (starts-any suf (list ") 0 (if (< bud 3)" ") 0 0) (ret 0)")))
-         (and (s/ends-with pre "(!= own 0) (== ($x6 (+ stc ") (s/starts-with suf ") 0) 0))"))
-         (and (s/ends-with pre ") 0) 0)) ($x45 (+ stc ") (s/starts-with suf ") 0 2)"))
-         (and (s/ends-with pre "(>= n 2)) ($x45 (+ stc ") (s/starts-with suf ") 0 1)"))) "offPollBud")
-    ((or (and (s/ends-with pre "(pc (+ ($x6 (+ stc ") (s/starts-with suf ") 0) 1))"))
-         (and (s/ends-with pre "($x45 (+ stc ") (s/starts-with suf ") 0 pc)"))) "offPollCnt")
-    ((or (and (s/ends-with pre "(pc_d (+ ($x6 (+ stc ") (s/starts-with suf ") 0) 1))"))
-         (and (s/ends-with pre "($x45 (+ stc ") (s/starts-with suf ") 0 pc_d)"))) "offPollDef")
-    (t "")))
-
-;; Classify a non-CL-index site (buffer, nursery, Win64 ledger, stolen, inbox, skip_ep, repoll), or "".
-(def- site-other-key ((file str) (pre str) (suf str) (mask-s str)) -> str
-  (cond
-    ((and (or (s/contains pre "(storex i64 (i64->ptr (+ ") (s/contains pre "(loadx i64 (i64->ptr (+ "))
-          (s/starts-with suf ")) (and ")
-          (s/contains suf (cat " " mask-s ") 8 0"))) "offClBuf")
-    ((or (and (equal file "xa_acr_links.aln") (s/ends-with pre "(+ ")
-              (starts-any suf (list " (shl b 4))" " (shl bm 4))")))
-         (and (equal file "xa_acr_compile.aln")
-              (s/ends-with pre "(while (< b 4) ($x8 (mslot (+ tc (+ ")
-              (s/starts-with suf " (shl b 4)))"))) "offNurMag")
-    ((or (and (equal file "xa_acr_runtime_core.aln")
-              (or (ends-any pre (list "(own i64 (+ tc " "(own i64 (+ (tc-load base) " "(own i64 (+ dst " "(@l (+ dst "))
-                  (and (s/ends-with pre "(if (== (@l (+ tc ") (s/starts-with suf ") 0) tc) (call-void \"rt_acr_win_gc_run\")"))))
-         (and (equal file "xa_acr_driver.aln")
-              (s/ends-with pre "(if (== (load i64 (i64->ptr tc) ")
-              (s/starts-with suf ") tc) (ret))")))
-     "offWinLedger")
-    ((ends-any pre (list "(xadd i64 (i64->ptr (+ $s " "(xadd i64 (i64->ptr (+ v_stc " "(xadd i64 (i64->ptr (+ w_stc "
-                         "(xchg i64 (i64->ptr (+ $t " "(cl_so i64 (if (!= (load-acq i64 (i64->ptr (+ $t "))
-     "offClStolen")
-    ((and (equal file "xa_acr_links.aln")
-          (or (and (s/ends-with pre "(xadd i64 (i64->ptr (+ ,stc_sym ") (s/starts-with suf ")) 0 ,ld_sym)"))
-              (and (s/ends-with pre "(if (!= (load-acq i64 (i64->ptr (+ tc ")
-                   (s/starts-with suf ")) 0) 0) (let ((ld i64 (xchg"))
-              (and (s/ends-with pre "(let ((ld i64 (xchg i64 (i64->ptr (+ tc ") (s/starts-with suf ")) 0 0)))"))))
-     "offInboxLd")
-    ((or (ends-any pre (list "(hp i64 (+ ,stc_sym " "(hp i64 (+ tc "
-                             "(xchg i64 (i64->ptr (+ v_stc " "(local_inb i64 (@la (+ tc "))
-         (and (ends-any pre (list "(== (load-acq i64 (i64->ptr (+ cl_bs " "(== (load-acq i64 (i64->ptr (+ cl_ts "
-                                  "(== (load-acq i64 (i64->ptr (+ $t " "(== (load-acq i64 (i64->ptr (+ stc "
-                                  "(== (load-acq i64 (i64->ptr (+ stc_io " "(!= (load-acq i64 (i64->ptr (+ tc "
-                                  "(!= (load-acq i64 (i64->ptr (+ stc_q " "(!= (load-acq i64 (i64->ptr (+ stc "
-                                  "(!= (load-acq i64 (i64->ptr (+ v_stc " "(== (@la (+ tc " "(!= (@la (+ tc "))
-              (starts-any suf (list ")) 0) 0)" ") 0) 0)")))
-         (and (equal file "xa_acr_runtime_sched.aln")
-              (s/ends-with pre "(== (@la tc ")
-              (s/starts-with suf ") 0)) 0 1))))"))) "offInboxHead")
-    ((or (and (s/ends-with pre "(store i64 (i64->ptr (+ stc ") (s/starts-with suf ")) 0 1)"))
-         (s/ends-with pre "(skip_ep i64 (@l (+ tc ")
-         (and (s/ends-with pre "(if (!= skip_ep 0) (@s (+ tc ") (s/starts-with suf ") 0 0)"))) "offClSkipEp")
-    (t (site-repoll-key file pre suf))))
-
-;; Classify any access site by symbol/role alone (without consulting the literal displacement v), returning key or "".
-(def- site-expected-key ((file str) (pre str) (suf str) (mask-s str) (rm i64-vec) (plo i64)) -> str
-  (cond
-    ((site-cl-top-p pre suf rm plo) "offClTop")
-    ((site-cl-split-p pre suf rm plo) "offClSplit")
-    ((site-cl-bot-p pre suf rm plo) "offClBot")
-    ((site-cl-ctop-p pre suf rm plo) "offClCtop")
-    (t (site-other-key file pre suf mask-s))))
-
-;; True when token [i..e) sits inside an address/offset expression `(+ ... <expr>)` or `(+ <expr> (shl ...)`.
-(def- offset-site-cand-p ((code str) (i i64) (e i64) (n i64)) -> bool
-  (and (fx> i 0)
-       (fx= (byte code (fx- i 1)) 32)
-       (fx> e i)
-       (fx< e n)
-       (or (fx= (byte code e) 41)
-           (and (fx<= (fx+ e 6) n) (equal (sub code e (fx+ e 6)) " (shl ")))))
-
-;; True when every byte in code[i..e) is an ASCII decimal digit.
-(def- all-digits-p ((code str) (i i64) (e i64)) -> bool
-  (cond ((fx>= i e) t) ((digit-byte-p (byte code i)) (all-digits-p code (fx+ i 1) e)) (t nil)))
-
-;; Format a bounded O(1) diagnostic excerpt for code[i..e) (never called on passing candidates).
-(def- bounded-tok ((code str) (i i64) (e i64)) -> str
-  (if (fx<= (fx- e i) 48) (sub code i e) (cat (sub code i (fx+ i 45)) "...")))
-
-;; Format a bounded O(1) surrounding snippet around code[i..e) (never called on passing candidates).
-(def- bounded-snip ((code str) (i i64) (e i64) (n i64)) -> str
-  (let* ((lo (if (fx> i 28) (fx- i 28) 0))
-         (hi0 (if (fx< (fx+ e 24) n) (fx+ e 24) n))
-         (hi (if (fx> (fx- hi0 lo) 96) (fx+ lo 96) hi0)))
-    (sub code lo hi)))
-
-;; Check one candidate displacement slice code[i..e) (scalar, compound, or reader-prefixed) against role rules in O(1).
-(def- check-site-cand ((file str) (code str) (i i64) (e i64) (n i64) (is-num bool) (v i64) (in-win bool)
-                       (mask-s str) (cfg (map str i64)) (rm i64-vec) (used (map i64 bool))
-                       (errs (list str))) -> (pair (map i64 bool) (list str))
-  (let* ((plo (if (fx> i 128) (fx- i 128) 0))
-         (shi (if (fx< (fx+ e 96) n) (fx+ e 96) n))
-         (pre (sub code plo i))
-         (suf (sub code e shi))
-         (role (site-expected-key file pre suf mask-s rm plo))
-         (exp (if (fx> (len role) 0) (get-or cfg role -1) -1))
-         (used2 (if in-win (put used v t) used))
-         (errs2
-           (cond
-             ((and (fx> (len role) 0) is-num (fx= v exp)) errs)
-             ((fx> (len role) 0)
-              (cons (cat "site offset mismatch for " role " (expected " (str exp) ", got " (bounded-tok code i e)
-                         ") in src/acr/" file ": `" (bounded-snip code i e n) "`") errs))
-             (in-win
-              (cons (cat "role mismatch for " (bounded-tok code i e) " in src/acr/" file ": `"
-                         (bounded-snip code i e n) "`") errs))
-             ((or (cl-dedicated-base-p pre)
-                  (and (s/ends-with pre "(+ $t ") (not (and is-num (fx= v 127576)))))
-              (cons (cat "unclassified Chase-Lev base offset " (bounded-tok code i e) " in src/acr/" file ": `"
-                         (bounded-snip code i e n) "`") errs))
-             (t errs))))
-    (cons used2 errs2)))
-
-;; End of a non-scalar displacement expression (compound `(...)` or reader-prefixed `,x` / `,(...)`) at i in O(1).
-(def- compound-expr-end ((code str) (i i64) (n i64) (pm i64-vec)) -> i64
-  (let ((j (skip-reader-pfx code i n)))
+(def- bump (m k) (put m k (fx+ 1 (get-or m k 0))))
+;; Count the entries of v inside the window.
+(def- count-uses (v kind m)
+  (if (null v) m
+    (let* ((e (car v)) (i (nth 2 e)) (b (if (equal (car e) "") "number" (car e))))
+      (count-uses (cdr v) kind (if (in-win-p (cadr e)) (bump m (list (cadr e) kind (if (equal i "") b (cat b " " i)))) m)))))
+;; Count the operands xs that hold an address in the window, or a context size.
+(def- count-args (xs kind vals size-p m)
+  (if (null xs) m
+    (let ((v (val-of (car xs) vals)))
+      (count-args (cdr xs) kind vals size-p
+        (if (and size-p (equal v '(("" 131072 "")))) (bump m (list 131072 kind "")) (count-uses v kind m))))))
+;; Window offsets inside the origin texts of v, such as 130432 in `[tc+130432]`.
+(def- loaded-from (v acc)
+  (if (null v) acc
+    (let* ((r (car (car v))) (p (s/last-index-of r "+")) (n (if (and (fx> p 0) (s/ends-with r "]")) (s/parse-uint (sub r (fx+ p 1) (fx- (len r) 1))) nil)))
+      (loaded-from (cdr v) (if (and (not (null n)) (in-win-p n) (not (member n acc))) (cons n acc) acc)))))
+(def- count-fields (cs kind other m) (if (null cs) m (count-fields (cdr cs) kind other (bump m (list (car cs) kind other)))))
+;; A field that was read and is then compared with, or reduced by, something else: the empty, full and owner checks.
+(def- count-compare (op x y f m)
+  (let* ((vals (at f 4)) (vx (val-of x vals)) (vy (val-of y vals)) (fx (loaded-from vx nil)) (fy (loaded-from vy nil))
+         (tell (lambda (o v) (if (imm-p o) (const-name (cadr o) (at f 5)) (shows v nil)))))
+    (cond ((pairp fx) (count-fields fx (short op) (tell y vy) m)) ((pairp fy) (count-fields fy (cat (short op) " from") (tell x vx) m)) (t m))))
+(def- atomics () '(l.xchg l.xadd l.cas l.xor.at l.or.at l.and.at))
+(def- plain-kinds () '((l.load "load") (l.load.acq "load-acq") (l.store "store") (l.store.rel "store-rel") (l.loadx "load") (l.storex "store")))
+;; Operation name without its `l.`.
+(def- short (op) (sub (str op) 2 (len (str op))))
+;; Memory order at the end of line x, as " sc".
+(def- order-of (x) (let ((o (car (reverse x)))) (if (and (pairp o) (eq (car o) 'ord)) (cat " " (str (cadr o))) "")))
+;; Address of a memory operation `(OP TYPE POINTER OFFSET ...)`.
+(def- address (d vals) (add-vals (val-of (nth 2 d) vals) (val-of (nth 3 d) vals) 1))
+(def- drop (n xs) (if (or (fx= n 0) (null xs)) xs (drop (fx- n 1) (cdr xs))))
+;; Rows of line x of the solved routine f.
+(def- count-line (x f m)
+  (let* ((d (op-of x)) (op (car d)) (vals (at f 4)) (size-p (member (at f 0) (size-routines))) (pk (assoc op (plain-kinds))))
     (cond
-      ((fx>= j n) -1)
-      ((fx= (byte code j) 40) (i64-vec-ref pm j))
-      ((and (fx> j i) (word-byte-p (byte code j))) (word-end code j n))
-      (t -1))))
+      ((member op '(l.loadx l.storex))
+       ;; `(OP TYPE POINTER INDEX SCALE OFFSET ...)`. The index can be a constant, as in tc+16000*8.
+       (count-args (drop 6 d) "store of" vals nil
+         (count-uses (add-vals (add-vals (val-of (nth 2 d) vals) (eval-inst (list 'l.mul (nth 3 d) (nth 4 d)) 0 vals (at f 6)) 1) (val-of (nth 5 d) vals) 1) (cadr pk) m)))
+      ((pairp pk) (count-args (drop 4 d) "store of" vals nil (count-uses (address d vals) (cadr pk) m)))
+      ((member op (atomics)) (count-args (drop 4 d) "store of" vals nil (count-uses (address d vals) (cat (short op) (order-of x)) m)))
+      ((member op (compares)) (count-compare op (cadr d) (nth 2 d) f m))
+      ((eq op 'l.fence) (bump m (list 0 (cat "fence" (order-of x)) "")))
+      ((member op '(call tailcall)) (count-args (drop 2 d) (cat "to " (str (cadr (cadr d)))) vals size-p m))
+      ((or (member op '(l.add l.ptr.add br jump attrs)) (member op (moves)) (member op (folds))) m)
+      (t (count-args (cdr d) (str op) vals size-p m)))))
+(def- count-lines (xs f m) (if (null xs) m (count-lines (cdr xs) f (count-line (car xs) f m))))
 
-;; Single O(N) scan of normalized code for scalar, compound, and reader-prefixed displacements plus [lo..hi] integers.
-(def- scan-code ((file str) (code str) (i i64) (n i64) (lo i64) (hi i64) (mask-s str) (cfg (map str i64))
-                 (pm i64-vec) (rm i64-vec) (used (map i64 bool))
-                 (errs (list str))) -> (pair (map i64 bool) (list str))
-  (if (fx>= i n)
-    (cons used errs)
-    (let ((c (byte code i)))
-      (cond
-        ((or (fx= c 40) (reader-pfx-p c))
-         (let ((e (if (and (fx> i 0) (fx= (byte code (fx- i 1)) 32)) (compound-expr-end code i n pm) -1)))
-           (if (offset-site-cand-p code i e n)
-             (let ((res (check-site-cand file code i e n nil -2 nil mask-s cfg rm used errs)))
-               (scan-code file code (fx+ i 1) n lo hi mask-s cfg pm rm (car res) (cdr res)))
-             (scan-code file code (fx+ i 1) n lo hi mask-s cfg pm rm used errs))))
-        ((not (word-byte-p c)) (scan-code file code (fx+ i 1) n lo hi mask-s cfg pm rm used errs))
-        (t
-         (let* ((e (word-end code i n))
-                (is-num (and (fx< i e) (all-digits-p code i e)))
-                (v
-                  (cond
-                    ((not is-num) -2)
-                    ((fx<= (fx- e i) 15) (s/parse-uint (sub code i e)))
-                    (t -2)))
-                (in-win (and is-num (fx>= v lo) (fx<= v hi))))
-           (if (not (or in-win (offset-site-cand-p code i e n)))
-             (scan-code file code e n lo hi mask-s cfg pm rm used errs)
-             (let ((res (check-site-cand file code i e n is-num v in-win mask-s cfg rm used errs)))
-               (scan-code file code e n lo hi mask-s cfg pm rm (car res) (cdr res))))))))))
+;; ---- Locks held at a call ----
 
-;; Scan all source files in names.
-(def- scan-all ((names (list str)) (src (map str str)) (lo i64) (hi i64) (mask-s str) (cfg (map str i64))
-                (used (map i64 bool)) (errs (list str))) -> (pair (map i64 bool) (list str))
-  (if (null names)
-    (cons used errs)
-    (let* ((f (car names))
-           (code (get-or src f ""))
-           (pmrm (build-paren-maps code))
-           (res (scan-code f code 0 (len code) lo hi mask-s cfg (car pmrm) (cdr pmrm) used errs)))
-      (scan-all (cdr names) src lo hi mask-s cfg (car res) (cdr res)))))
-
-;; Build a map of all Lean layout constants used by layout and role checks.
-(def- parse-lean-cfg ((lean str)) -> (map str i64)
-  (let ((sk (lean-nat lean "offClSkipEp")))
-    (put (put (put (put (put (put (put (put (put (put (put (put (put (put (put (put (put (put (put (put (map)
-      "clCap" (lean-nat lean "clCap"))
-      "clMask" (lean-nat lean "clMask"))
-      "schedTcSize" (lean-nat lean "schedTcSize"))
-      "oldMagEnd" (lean-nat lean "oldMagEnd"))
-      "offClTop" (lean-nat lean "offClTop"))
-      "offClStolen" (lean-nat lean "offClStolen"))
-      "offClSplit" (lean-nat lean "offClSplit"))
-      "offClBuf" (lean-nat lean "offClBuf"))
-      "offNurMag" (lean-nat lean "offNurMag"))
-      "nurSlots" (lean-nur-slots lean))
-      "offInboxHead" (lean-nat lean "offInboxHead"))
-      "offInboxLd" (lean-nat lean "offInboxLd"))
-      "offClBot" (lean-nat lean "offClBot"))
-      "offClCtop" (lean-nat lean "offClCtop"))
-      "offClSkipEp" sk)
-      "offPollBud" (fx+ sk 8))
-      "offPollCnt" (fx+ sk 16))
-      "offPollDef" (fx+ sk 24))
-      "offPollEnd" (lean-nat lean "offPollEnd"))
-      "offWinLedger" (lean-nat lean "offWinLedger"))))
-
-;; Check primary anchor forms against normalized source.
-(def- anchor-errors ((as (list (vec str))) (cfg (map str i64)) (src (map str str)) (errs (list str))) -> (list str)
-  (if (null as)
-    errs
-    (let* ((a (car as))
-           (form (cat (at a 2) (str (get-or cfg (at a 0) -1)) (at a 3))))
-      (anchor-errors (cdr as) cfg src
-        (if (fx>= (string-find (get-or src (at a 1) "") form 0) 0)
-          errs
-          (cons (cat (at a 0) ": no `" form "` in src/acr/" (at a 1)) errs))))))
-
-;; Check that substring sub appears in src/acr/file; prepend msg to errs if missing.
-(def- req-form ((src (map str str)) (file str) (sub-s str) (msg str) (errs (list str))) -> (list str)
-  (if (fx>= (string-find (get-or src file "") sub-s 0) 0) errs (cons (cat msg ": no `" sub-s "` in src/acr/" file) errs)))
-
-;; Pin capacity, mask, region ends, magazine slot count, oldMagEnd, and schedTcSize against src/acr.
-(def- region-errors ((lean str) (cfg (map str i64)) (src (map str str)) (errs (list str))) -> (list str)
-  (let* ((cap (get-or cfg "clCap" -1))
-         (mask (get-or cfg "clMask" -1))
-         (tcsz (get-or cfg "schedTcSize" -1))
-         (old-end (get-or cfg "oldMagEnd" -1))
-         (top (get-or cfg "offClTop" -1))
-         (nur (get-or cfg "offNurMag" -1))
-         (nslots (get-or cfg "nurSlots" -1))
-         (buf-end-rhs (lean-def-rhs lean "offClBufEnd"))
-         (e1 (if (equal buf-end-rhs "offClBuf + clCap * 8") errs
-               (cons (cat "offClBufEnd mismatch: `" buf-end-rhs "`") errs)))
-         (e2 (if (and (fx> old-end 0) (fx= old-end top) (fx>= old-end (fx+ 127792 (fx* 6 16)))) e1
-               (cons (cat "oldMagEnd mismatch: " (str old-end) " vs offClTop " (str top)) e1)))
-         (e3 (if (fx> nslots 0) e2 (cons "offNurMagEnd must be `offNurMag + <n> * 16`" e2)))
-         (e4 (req-form src "xa_acr_compile.aln" (cat "(< (- cl_pb cl_pt) " (str cap) ")") "clCap"
-               (req-form src "xa_acr_compile.aln" (cat "(>= (- cl_pb cl_pt) " (str cap) ")") "clCap"
-                 (req-form src "xa_acr_compile.aln" (cat "(- " (str cap) " (- cl_b cl_t))") "clCap" e3))))
-         (e5 (req-form src "xa_acr_compile.aln" (cat "(and cl_pb " (str mask) ")") "clMask"
-               (req-form src "xa_acr_compile.aln" (cat "(and cl_b " (str mask) ")") "clMask"
-                 (req-form src "xa_acr_compile.aln" (cat "(and cl_tt " (str mask) ")") "clMask"
-                   (req-form src "xa_acr_compile.aln" (cat "(and cl_st " (str mask) ")") "clMask" e4)))))
-         (e6 (req-form src "xa_acr_compile.aln"
-               (cat "(while (< b " (str nslots) ") ($x8 (mslot (+ tc (+ " (str nur) " (shl b 4)))") "offNurMagEnd"
-               (req-form src "xa_acr_links.aln" (cat "(while (< b " (str nslots) ") ($x9 (bt ") "offNurMagEnd"
-                 (req-form src "xa_acr_links.aln" (cat "(while (< bm " (str nslots) ") ($x15 ") "offNurMagEnd"
-                   (req-form src "xa_acr_links.aln" (cat "(== sz 262144) " (str (fx- nslots 1)) ") (ret -1)") "offNurMagEnd" e5)))))
-         (e7 (req-form src "xa_acr_runtime_core.aln" (cat "(call \"rt_pal_mmap_anon_raw\" " (str tcsz) ")") "schedTcSize"
-               (req-form src "xa_acr_runtime_sched.aln" (cat "(sys mmap 0 " (str tcsz) " 3 34 -1 0)") "schedTcSize"
-                 (req-form src "xa_acr_compile.aln" "(while (< b 6) ($x8 (mslot (+ tc (+ 127792 (shl b 4)))" "oldMagEnd" e6)))))
-    e7))
-
-;; Offsets that Lean declares in anchors.
-(def- declared-offsets ((as (list (vec str))) (cfg (map str i64)) (m (map i64 bool))) -> (map i64 bool)
-  (if (null as) m (declared-offsets (cdr as) cfg (put m (get-or cfg (at (car as) 0) -1) t))))
-
-;; Add each 8-byte slot from i up to end.
-(def- add-slots ((i i64) (end i64) (m (map i64 bool))) -> (map i64 bool)
-  (if (fx>= i end) m (add-slots (fx+ i 8) end (put m i t))))
-
-;; Report the offsets in ks that are not in m.
-(def- missing ((ks (list i64)) (m (map i64 bool)) (what str) (errs (list str))) -> (list str)
-  (if (null ks) errs (missing (cdr ks) m what (if (has m (car ks)) errs (cons (cat what (str (car ks))) errs)))))
-
-;; All differences between the Lean layout and the runtime source, including unfiltered role checks and region ends.
-(def- layout-errors ((lean str) (src (map str str))) -> (list str)
-  (let* ((cfg (parse-lean-cfg lean))
-         (lo (get-or cfg "offClTop" -1))
-         (hi (get-or cfg "offWinLedger" -1))
-         (mask-s (str (get-or cfg "clMask" -1)))
-         (want (add-slots (fx+ (get-or cfg "offClSkipEp" -1) 8) (get-or cfg "offPollEnd" -1)
-                 (declared-offsets (anchors) cfg (map))))
-         (scanned (scan-all (map-keys src) src lo hi mask-s cfg (map) nil))
-         (used (car scanned))
-         (role-errs (cdr scanned)))
-    (missing (map-keys used) want "runtime offset not in the Lean layout: "
-      (missing (map-keys want) used "Lean offset not used by the runtime: "
-        (region-errors lean cfg src (anchor-errors (anchors) cfg src role-errs))))))
-
-;; Check one planted fault mutation; return 1 if it went unnoticed, else 0.
-(def- fault-missed ((lean str) (src (map str str))) -> i64
-  (if (null (layout-errors lean src)) 1 0))
-
-;; Count missed planted faults for moving each anchored Lean offset by +8 bytes.
-(def- missed-offset-faults ((as (list (vec str))) (lean str) (src (map str str)) (n i64)) -> i64
-  (if (null as)
-    n
-    (let* ((name (at (car as) 0))
-           (v (lean-nat lean name))
-           (d (cat "def " name " : Nat := "))
-           (bad (s/replace-all lean (cat d (str v)) (cat d (str (fx+ v 8))))))
-      (missed-offset-faults (cdr as) lean src (fx+ n (fault-missed bad src))))))
-
-;; Sum missed faults across a list of (lean, src) mutation pairs.
-(def- count-missed-pairs ((ps (list (pair str (map str str)))) (n i64)) -> i64
-  (if (null ps) n (count-missed-pairs (cdr ps) (fx+ n (fault-missed (car (car ps)) (cdr (car ps)))))))
-
-;; Planted Lean-side region-bound and capacity/mask mutations (7 faults).
-(def- lean-extra-faults ((lean str) (src (map str str))) -> (list (pair str (map str str)))
-  (list
-    (cons (s/replace-all lean "def offNurMagEnd : Nat := offNurMag + 4 * 16"
-                              "def offNurMagEnd : Nat := offNurMag + 8 * 16") src)
-    (cons (s/replace-all lean "def offClBufEnd : Nat := offClBuf + clCap * 8"
-                              "def offClBufEnd : Nat := offClBuf + clCap * 16") src)
-    (cons (s/replace-all lean "def clCap : Nat := 256" "def clCap : Nat := 512") src)
-    (cons (s/replace-all lean "def clMask : Nat := 255" "def clMask : Nat := 511") src)
-    (cons (s/replace-all lean "def offPollEnd : Nat := 130480" "def offPollEnd : Nat := 130488") src)
-    (cons (s/replace-all lean "def oldMagEnd : Nat := 127936" "def oldMagEnd : Nat := 127944") src)
-    (cons (s/replace-all lean "def schedTcSize : Nat := 131072" "def schedTcSize : Nat := 65536") src)))
-
-;; Mutate normalized source text and re-run normalize-code so planted faults exercise the exact on-disk normalization pipeline.
-(def- norm-mut ((src (map str str)) (file str) (old-s str) (new-s str)) -> (map str str)
-  (put src file (normalize-code (s/replace-all (get-or src file "") old-s new-s))))
-
-;; Planted source-side field-role swaps, out-of-window, compound, reader-prefixed, and quoted-paren mutations (18 faults).
-(def- src-extra-faults ((lean str) (src (map str str))) -> (list (pair str (map str str)))
-  (list
-    ;; GPT R2 M1 regression: cl_b0 load swapped from CL_BOT (130432) to CL_CTOP (130440).
-    (cons lean (norm-mut src "xa_acr_compile.aln"
-                 "(cl_b0 i64 (load i64 (i64->ptr (+ cl_bs 130432)) 0))"
-                 "(cl_b0 i64 (load i64 (i64->ptr (+ cl_bs 130440)) 0))"))
-    ;; Non-anchor CL_BOT->CL_CTOP swap (cl_db).
-    (cons lean (norm-mut src "xa_acr_compile.aln"
-                 "(cl_db i64 (load i64 (i64->ptr (+ cl_ds 130432)) 0))"
-                 "(cl_db i64 (load i64 (i64->ptr (+ cl_ds 130440)) 0))"))
-    ;; Swap CL_SPLIT and CL_TOP in xa-acr-cl-len-set-form.
-    (cons lean (norm-mut src "xa_acr_compile.aln"
-                 "(- (load-acq i64 (i64->ptr (+ cl_ls 128000)) 0) (load-acq i64 (i64->ptr (+ cl_ls 127936)) 0))"
-                 "(- (load-acq i64 (i64->ptr (+ cl_ls 127936)) 0) (load-acq i64 (i64->ptr (+ cl_ls 128000)) 0))"))
-    ;; Swap CL_BOT and CL_CTOP in park-wait-io empty check.
-    (cons lean (norm-mut src "xa_acr_compile.aln"
-                 "(<= (load i64 (i64->ptr (+ stc 130432)) 0) (load i64 (i64->ptr (+ stc 130440)) 0))"
-                 "(<= (load i64 (i64->ptr (+ stc 130440)) 0) (load i64 (i64->ptr (+ stc 130432)) 0))"))
-    ;; Stale CL_BOT offset (128064) injected in a source file.
-    (cons lean (put src "stale.aln" (normalize-code "(load i64 (i64->ptr (+ tc 128064)) 0)")))
-    ;; GPT R3 M1 regression: cl_eb mutated below [offClTop..offWinLedger] (130432 -> 123032).
-    (cons lean (norm-mut src "xa_acr_compile.aln"
-                 "(cl_eb i64 (load i64 (i64->ptr (+ cl_es 130432)) 0))"
-                 "(cl_eb i64 (load i64 (i64->ptr (+ cl_es 123032)) 0))"))
-    ;; GPT R3 M1 regression: cl_tb mutated above [offClTop..offWinLedger] (130432 -> 130824).
-    (cons lean (norm-mut src "xa_acr_compile.aln"
-                 "(cl_tb i64 (load i64 (i64->ptr (+ cl_ts 130432)) 0))"
-                 "(cl_tb i64 (load i64 (i64->ptr (+ cl_ts 130824)) 0))"))
-    ;; Out-of-window short displacement on inbox head (130304 -> 64).
-    (cons lean (norm-mut src "xa_acr_runtime_sched.aln"
-                 "(local_inb i64 (@la (+ tc 130304) 0))"
-                 "(local_inb i64 (@la (+ tc 64) 0))"))
-    ;; Out-of-window displacement on CL_SPLIT store (128000 -> 131000).
-    (cons lean (norm-mut src "xa_acr_compile.aln"
-                 "(store-rel i64 (i64->ptr (+ cl_ps 128000)) 0 cl_nb)"
-                 "(store-rel i64 (i64->ptr (+ cl_ps 131000)) 0 cl_nb)"))
-    ;; Both offsets of a pair comparison moved below [offClTop..offWinLedger] simultaneously.
-    (cons lean (norm-mut src "xa_acr_compile.aln"
-                 "(<= (load i64 (i64->ptr (+ stc 130432)) 0) (load i64 (i64->ptr (+ stc 130440)) 0))"
-                 "(<= (load i64 (i64->ptr (+ stc 123032)) 0) (load i64 (i64->ptr (+ stc 123040)) 0))"))
-    ;; Out-of-window displacement on reactor repoll budget (130456 -> 123056).
-    (cons lean (norm-mut src "xa_acr_reactor_core.aln"
-                 "bud ($x6 (+ stc 130456) 0)"
-                 "bud ($x6 (+ stc 123056) 0)"))
-    ;; Negative / non-numeric displacement on cl_eb (130432 -> -130432).
-    (cons lean (norm-mut src "xa_acr_compile.aln"
-                 "(cl_eb i64 (load i64 (i64->ptr (+ cl_es 130432)) 0))"
-                 "(cl_eb i64 (load i64 (i64->ptr (+ cl_es -130432)) 0))"))
-    ;; GPT R4 M1 regression: compound S-expression displacement on cl_ec (130440 -> (+ 32 32)).
-    (cons lean (norm-mut src "xa_acr_compile.aln"
-                 "(cl_ec i64 (load i64 (i64->ptr (+ cl_es 130440)) 0))"
-                 "(cl_ec i64 (load i64 (i64->ptr (+ cl_es (+ 32 32))) 0))"))
-    ;; Compound S-expression displacement on a paired comparison (130432 -> (+ 64 64)).
-    (cons lean (norm-mut src "xa_acr_compile.aln"
-                 "(<= (load i64 (i64->ptr (+ stc 130432)) 0) (load i64 (i64->ptr (+ stc 130440)) 0))"
-                 "(<= (load i64 (i64->ptr (+ stc (+ 64 64))) 0) (load i64 (i64->ptr (+ stc 130440)) 0))"))
-    ;; GPT R5/R6 M1 regression (re-normalized): quasiquote-spliced compound displacement (+ stc ,(+ 64 64)).
-    (cons lean (norm-mut src "xa_acr_compile.aln"
-                 "(<= (load i64 (i64->ptr (+ stc 130432)) 0) (load i64 (i64->ptr (+ stc 130440)) 0))"
-                 "(<= (load i64 (i64->ptr (+ stc 130432)) 0) (load i64 (i64->ptr (+ stc ,(+ 64 64))) 0))"))
-    ;; GPT R6 M1 regression (re-normalized): unquote-splicing displacement (+ stc ,@(+ 64 64)).
-    (cons lean (norm-mut src "xa_acr_compile.aln"
-                 "(<= (load i64 (i64->ptr (+ stc 130432)) 0) (load i64 (i64->ptr (+ stc 130440)) 0))"
-                 "(<= (load i64 (i64->ptr (+ stc 130432)) 0) (load i64 (i64->ptr (+ stc ,@(+ 64 64))) 0))"))
-    ;; GPT R6 M3 regression (re-normalized): compound displacement containing a quoted ')' literal (call "f)").
-    (cons lean (norm-mut src "xa_acr_compile.aln"
-                 "(<= (load i64 (i64->ptr (+ stc 130432)) 0) (load i64 (i64->ptr (+ stc 130440)) 0))"
-                 "(<= (load i64 (i64->ptr (+ stc 130432)) 0) (load i64 (i64->ptr (+ stc (call \"f)\"))) 0))"))
-    ;; Opus R5 L1 regression (re-normalized): compound displacement with escaped quotes & paren inside embedded IR string.
-    (cons lean (norm-mut src "xa_acr_links.aln"
-                 "(xchg i64 (i64->ptr (+ v_stc 130304)) 0 0)"
-                 "(xchg i64 (i64->ptr (+ v_stc (call \\\"f)\\\"))) 0 0)"))))
-
-;; True when any error string in errs contains substring needle.
-(def- errs-contain-p ((errs (list str)) (needle str)) -> bool
-  (cond ((null errs) nil) ((s/contains (car errs) needle) t) (t (errs-contain-p (cdr errs) needle))))
-
-;; Check one planted fault mutation requiring a specific site diagnostic substring; return 1 if missed, else 0.
-(def- site-fault-missed ((lean str) (src (map str str)) (needle str)) -> i64
-  (if (errs-contain-p (layout-errors lean src) needle) 0 1))
-
-;; Sum missed site-diagnostic faults across a list of ((lean . src) . expected-substring) cases.
-(def- count-missed-site ((ps (list (pair (pair str (map str str)) str))) (n i64)) -> i64
-  (if (null ps)
-    n
-    (let ((it (car ps)))
-      (count-missed-site (cdr ps) (fx+ n (site-fault-missed (car (car it)) (cdr (car it)) (cdr it)))))))
-
-;; Non-anchor site-diagnostic regressions asserting exact role mismatch diagnostics (7 faults).
-(def- site-diag-faults ((lean str) (src (map str str))) -> (list (pair (pair str (map str str)) str))
-  (list
-    ;; GPT R7 M1 regression (non-anchor): ordinary Alien string containing both ')' and '\"' inside spliced expr.
-    (cons (cons lean (norm-mut src "xa_acr_compile.aln"
-                       "(<= (load i64 (i64->ptr (+ stc 130432)) 0) (load i64 (i64->ptr (+ stc 130440)) 0))"
-                       "(<= (load i64 (i64->ptr (+ stc 130432)) 0) (load i64 (i64->ptr (+ stc ,(if (equal \"f)\\\"g\" \"f)\\\"g\") 64 128))) 0))"))
-          "site offset mismatch for offClCtop")
-    ;; Non-anchor embedded-IR regression: compound displacement containing escaped quotes & ')' inside parse-lisp IR.
-    (cons (cons lean (norm-mut src "xa_acr_reactor_core.aln"
-                       "bud ($x6 (+ stc 130456) 0)"
-                       "bud ($x6 (+ stc (call \\\"f)\\\")) 0)"))
-          "site offset mismatch for offPollBud")
-    ;; GPT R8 M1 regression: compact `(xa-std-parse-lisp"..."` with no space before opening '"' + wrong offPollBud.
-    (cons (cons lean (norm-mut (norm-mut src "xa_acr_reactor_uring.aln" "(xa-std-parse-lisp \"" "(xa-std-parse-lisp\"")
-                       "xa_acr_reactor_uring.aln"
-                       "bud ($x6 (+ stc 130456) 0)"
-                       "bud ($x6 (+ stc (+ 32 32)) 0)"))
-          "site offset mismatch for offPollBud")
-    ;; Win64 park-push direct-displacement CL_TOP / CL_SPLIT / INBOX_HEAD & driver ledger regressions (4 faults).
-    (cons (cons lean (norm-mut src "xa_acr_runtime_sched.aln"
-                       "(>= (@la tc 127936) (@l tc 128000))"
-                       "(>= (@la tc 64) (@l tc 128000))"))
-          "site offset mismatch for offClTop")
-    (cons (cons lean (norm-mut src "xa_acr_runtime_sched.aln"
-                       "(>= (@la tc 127936) (@l tc 128000))"
-                       "(>= (@la tc 127936) (@l tc 64))"))
-          "site offset mismatch for offClSplit")
-    (cons (cons lean (norm-mut src "xa_acr_runtime_sched.aln"
-                       "(== (@la tc 130304) 0)) 0 1))))"
-                       "(== (@la tc 64) 0)) 0 1))))"))
-          "site offset mismatch for offInboxHead")
-    (cons (cons lean (norm-mut src "xa_acr_driver.aln"
-                       "(if (== (load i64 (i64->ptr tc) 130816) tc) (ret))"
-                       "(if (== (load i64 (i64->ptr tc) 130824) tc) (ret))"))
-          "site offset mismatch for offWinLedger")))
-
-;; Print errors, one per line.
-(def- print-errors ((errs (list str))) -> i64 !io
-  (if (null errs) 1 (progn (print-err (cat "[FAIL] chaselev-layout: " (car errs))) (print-errors (cdr errs)))))
-
-;; Compare the layouts, verify every access site without range pre-filtering, and check all 43 planted faults.
-(def xa-cli-main () -> i64 (!io !fs-ro)
-  (let* ((lean (read-file "bench/verify/acr/ChaseLevDequeSafety.lean"))
-         (src (read-sources (sys-readdir "src/acr") (map)))
-         (errs (layout-errors lean src))
-         (l-faults (lean-extra-faults lean src))
-         (s-faults (src-extra-faults lean src))
-         (d-faults (site-diag-faults lean src))
-         (n-faults (fx+ (len (anchors)) (fx+ (len l-faults) (fx+ (len s-faults) (len d-faults)))))
-         (missed (if (null errs)
-                   (fx+ (missed-offset-faults (anchors) lean src 0)
-                        (fx+ (count-missed-pairs l-faults 0)
-                             (fx+ (count-missed-pairs s-faults 0) (count-missed-site d-faults 0))))
-                   0)))
+;; The one word that value v names, as text, or nil if it can be several.
+(def- one-word (v) (if (and (fx= (len v) 1) (not (equal (car (car v)) "?")) (equal (nth 2 (car v)) "")) (show (car v)) nil))
+(def- without (xs v) (if (null v) xs (without (drop-str xs (show (car v)) nil) (cdr v))))
+(def- drop-str (xs x acc) (if (null xs) (reverse acc) (drop-str (cdr xs) x (if (equal (car xs) x) acc (cons (car xs) acc)))))
+;; Locks after the arguments xs went to a routine that is not known to leave them alone.
+(def- after-args (xs vals held) (if (null xs) held (after-args (cdr xs) vals (without held (val-of (car xs) vals)))))
+(def- take-lock (w held) (if (or (null w) (member w held)) held (cons w held)))
+;; Locks held after line x: an exchange of 1 into a word that was 0 and rt_spin_lock take it, each store to it frees it, and so may each
+;; routine that gets its address, unless its name ends in _locked. A store of 0 to an unknown address frees them all.
+(def- held-after (x vals held)
+  (let* ((d (op-of x)) (op (car d)))
     (cond
-      ((not (equal errs nil)) (print-errors errs))
-      ((not (fx= missed 0)) (print-errors (list (cat (str missed) " planted layout fault(s) not caught"))))
-      (t (progn
-           (print (cat "[PASS] chaselev-layout: " (str (len (anchors)))
-                       " Lean offsets + 7 region bounds match src/acr with unfiltered site-role checks, "
-                       (str n-faults) "/" (str n-faults) " planted faults caught"))
-           0)))))
+      ((and (eq op 'l.xchg) (equal (nth 4 d) '(i 1))) (take-lock (one-word (address d vals)) held))
+      ((member op '(l.store l.store.rel l.xchg)) (let ((v (address d vals))) (if (and (equal (car (car v)) "?") (equal (nth 4 d) '(i 0))) nil (without held v))))
+      ((member op '(call tailcall))
+       (let ((g (str (cadr (cadr d)))))
+         (cond ((equal g "rt_spin_lock") (take-lock (one-word (val-of (nth 2 d) vals)) held)) ((s/ends-with g "_locked") held) (t (after-args (drop 2 d) vals held)))))
+      (t held))))
+(def- both (a b acc) (if (null a) acc (both (cdr a) b (if (member (car a) b) (cons (car a) acc) acc))))
+(def- held-end (xs vals held) (if (null xs) held (held-end (cdr xs) vals (held-after (car xs) vals held))))
+;; Instructions by the name of their first result.
+(def- defs-of (xs m)
+  (if (null xs) m (let ((x (car xs))) (defs-of (cdr xs) (if (and (eq (car x) '=) (symbolp (car (cadr x)))) (put m (car (cadr x)) (nth 2 x)) m)))))
+;; The exchange of 1 whose result the branch x tests against 0, as (address-value busy-label), or nil. The word was free only
+;; if the exchange gave 0, so the lock is not held at the busy label.
+(def- busy-edge (x defs vals)
+  (let* ((c (if (and (eq (car x) 'br) (symbolp (cadr x))) (get defs (cadr x)) nil)) (e (if (and (pairp c) (member (car c) '(l.eq l.ne)) (equal (nth 2 c) '(i 0)) (symbolp (cadr c))) (get defs (cadr c)) nil)))
+    (if (and (pairp e) (eq (car e) 'l.xchg) (equal (nth 4 e) '(i 1)))
+      (let ((to (if (eq (car c) 'l.ne) (nth 2 x) (nth 3 x)))) (list (address e vals) (if (pairp to) (car to) to)))
+      nil)))
+;; Give each successor in ss the locks held; a block keeps what holds on every way in. Returns (in . changed-labels).
+(def- flow-to (ss held busy in work)
+  (if (null ss) (cons in work)
+    (let* ((l (car (car ss))) (old (get in l)) (h (if (and (pairp busy) (eq l (cadr busy))) (without held (car busy)) held)) (new (if (has in l) (both old h nil) h)))
+      (if (and (has in l) (fx= (len old) (len new))) (flow-to (cdr ss) held busy in work) (flow-to (cdr ss) held busy (put in l new) (cons l work))))))
+(def- exits (xs blk acc) (if (null xs) acc (exits (cdr xs) blk (append (line-succs (car xs) blk) acc))))
+(def- body-map (bs m) (if (null bs) m (body-map (cdr bs) (put m (cadr (car bs)) (insts-of (car bs))))))
+(def- flow (work bodies defs f in)
+  (if (null work) in
+    (let* ((xs (get bodies (car work))) (busy (busy-edge (car (reverse xs)) defs (at f 4)))
+           (r (flow-to (exits xs (at f 3) nil) (held-end xs (at f 4) (get in (car work))) busy in (cdr work))))
+      (flow (cdr r) bodies defs f (car r)))))
+
+;; How often the lines xs take, wait for and free a lock; locks holds the names of the words that they take.
+(def- lock-rows (xs vals locks m)
+  (if (null xs) m
+    (let* ((d (op-of (car xs))) (op (car d)) (call-p (and (eq op 'call) (member (cadr d) '((sym rt_spin_lock) (sym rt_spin_unlock)))))
+           (at-p (member op '(l.xchg l.store l.store.rel))) (w (shows (cond (call-p (val-of (nth 2 d) vals)) (at-p (address d vals)) (t nil)) nil)))
+      (lock-rows (cdr xs) vals locks
+        (cond (call-p (bump m (list 0 (if (equal (cadr d) '(sym rt_spin_lock)) "waits for" "frees") w)))
+              ((not (and at-p (has locks w))) m)
+              (t (bump m (list 0 (if (and (eq op 'l.xchg) (equal (nth 4 d) '(i 1))) "takes" "frees") w))))))))
+(def- lock-words (xs vals m)
+  (if (null xs) m
+    (let ((d (op-of (car xs)))) (lock-words (cdr xs) vals (if (and (eq (car d) 'l.xchg) (equal (nth 4 d) '(i 1))) (put m (shows (address d vals) nil) t) m)))))
+(def- calls-locked-p (ks) (cond ((null ks) nil) ((and (s/starts-with (cadr (car ks)) "calls ") (s/ends-with (cadr (car ks)) "_locked")) t) (t (calls-locked-p (cdr ks)))))
+
+;; ---- Calls of routines that use the context of a parameter ----
+
+;; Arguments of the parameters in ps that needs names, as " w=arg:w".
+(def- needed-args (ps args needs vals acc)
+  (if (or (null ps) (null args)) acc
+    (needed-args (cdr ps) (cdr args) needs vals (if (member (str (car ps)) needs) (cat acc " " (str (car ps)) "=" (shows (val-of (car args) vals) nil)) acc))))
+;; Add the `calls` rows of the lines xs; uses maps a routine to (parameters needed-names).
+(def- call-rows (xs f uses held m)
+  (if (null xs) m
+    (let* ((x (car xs)) (d (op-of x)) (g (if (member (car d) '(call tailcall l.sym.addr)) (cadr (cadr d)) nil)) (u (if (null g) nil (get uses g))))
+      (call-rows (cdr xs) f uses (held-after x (at f 4) held)
+        (cond ((null u) m)
+              ((eq (car d) 'l.sym.addr) (bump m (list 0 (cat "address of " (str g)) "")))
+              (t (bump m (list 0 (cat "calls " (str g)) (s/trim (cat (needed-args (car u) (drop 2 d) (cadr u) (at f 4) "")
+                                                                  (if (null held) "" (cat " holding " (s/join-nonempty (s/sort-strings held) " ")))))))))))))
+(def- block-calls (bs in f uses m) (if (null bs) m (block-calls (cdr bs) in f uses (call-rows (insts-of (car bs)) f uses (get in (cadr (car bs))) m))))
+
+;; ---- Lean offsets ----
+
+;; Definitions `def NAME : Nat := VALUE` of the Lean file as (name . value).
+(def- lean-defs (lines acc)
+  (if (null lines) (reverse acc)
+    (let* ((ln (car lines)) (c (string-find ln " : Nat := " 0)))
+      (lean-defs (cdr lines) (if (and (s/starts-with ln "def ") (fx> c 0)) (cons (cons (sub ln 4 c) (sub ln (fx+ c 10) (len ln))) acc) acc)))))
+;; Offsets `offX` as (offset . X), without the ends of regions.
+(def- lean-fields (ds acc)
+  (if (null ds) acc
+    (let* ((n (car (car ds))) (v (s/parse-uint (cdr (car ds)))))
+      (lean-fields (cdr ds) (if (and (s/starts-with n "off") (not (s/ends-with n "End")) (not (null v))) (cons (cons v (sub n 3 (len n))) acc) acc)))))
+;; Map from the size, capacity and mask to their Lean names.
+(def- lean-sizes (ds m)
+  (if (null ds) m (lean-sizes (cdr ds) (if (member (car (car ds)) '("clCap" "clMask" "schedTcSize")) (put m (s/parse-uint (cdr (car ds))) (car (car ds))) m))))
+;; Name of offset c: the last field that starts at or before it, and the distance.
+(def- best-field (fs c b) (if (null fs) b (best-field (cdr fs) c (if (and (<= (car (car fs)) c) (> (car (car fs)) (car b))) (car fs) b))))
+(def- field-name (c fields)
+  (cond ((equal c 0) "") ((equal c 131072) "schedTcSize")
+        (t (let ((b (best-field fields c (cons (win-lo) "OldMag")))) (if (equal (car b) c) (cdr b) (cat (cdr b) "+" (str (- c (car b)))))))))
+
+;; ---- The table ----
+
+;; Targets of a set of rows, in short.
+(def- unix () '("android-a64" "android-x64" "darwin-a64" "linux-a64" "linux-x64"))
+(def- drop-all (xs ys) (if (null ys) xs (drop-all (drop-str xs (car ys) nil) (cdr ys))))
+(def- tell-targets (ts)
+  (let ((rest (drop-all ts (unix))))
+    (cond ((not (fx= (len ts) (fx+ 5 (len rest)))) (s/join-nonempty (s/sort-strings ts) ",")) ((null rest) "unix") (t "all"))))
+;; Add the rows m of routine name on target tag to the table: row text -> count text -> targets.
+(def- merge-rows (ks m name tag fields tab)
+  (if (null ks) tab
+    (let* ((k (car ks)) (row (s/join-nonempty (list name (field-name (car k) fields) (cadr k) (nth 2 k)) " ")) (n (str (get m k))) (old (get-or tab row (map))))
+      (merge-rows (cdr ks) m name tag fields (put tab row (put old n (cons tag (get-or old n nil))))))))
+;; Names after `arg:` in text b.
+(def- name-end (b i) (if (and (fx< i (len b)) (not (member (byte b i) '(43 93 91 124 32)))) (name-end b (fx+ i 1)) i))
+(def- arg-names (b from acc)
+  (let ((i (string-find b "arg:" from)))
+    (if (fx< i 0) acc (let ((e (name-end b (fx+ i 4)))) (arg-names b e (cons (sub b (fx+ i 4) e) acc))))))
+(def- row-args (ks acc) (if (null ks) acc (row-args (cdr ks) (append (arg-names (nth 2 (car ks)) 0 nil) acc))))
+;; Mark in uses the routines whose result is an index, as in `[rt_acr_nur_bucket()]x16`.
+(def- mark-buckets (ks uses)
+  (if (null ks) uses
+    (let* ((b (nth 2 (car ks))) (e (string-find b "()]x" 0)) (i (s/last-index-of (sub b 0 (if (fx< e 0) 0 e)) "[")))
+      (mark-buckets (cdr ks) (if (fx< i 0) uses (put uses (cat "result of " (sub b (fx+ i 1) e)) t))))))
+;; Values that the lines xs return.
+(def- results (xs vals acc)
+  (if (null xs) (s/join-nonempty (s/uniq-sorted (s/sort-strings acc)) "|")
+    (let ((d (op-of (car xs)))) (results (cdr xs) vals (if (and (eq (car d) 'ret) (pairp (cdr d))) (cons (shows (val-of (cadr d) vals) nil) acc) acc)))))
+(def- only-fences-p (ks) (cond ((null ks) t) ((equal (car (car ks)) 0) (only-fences-p (cdr ks))) (t nil)))
+;; First pass over the routines fs: their rows, and which parameters decide whose context they use. Returns (table . uses).
+(def- first-pass (fs tag lean tab uses)
+  (cond
+    ((null fs) (cons tab uses))
+    ((not (eq (car (car fs)) 'func)) (first-pass (cdr fs) tag lean tab uses))
+    (t
+     (let* ((f (solve-fn (car fs) (cdr lean))) (m (count-lines (all-lines (at f 2) nil) f (map))) (ks (map-keys m)) (args (row-args ks nil)))
+       (if (only-fences-p ks) (first-pass (cdr fs) tag lean tab uses)
+         (first-pass (cdr fs) tag lean (merge-rows ks m (str (at f 0)) tag (car lean) tab) (mark-buckets ks (if (and (null args) (pairp (at f 1))) uses (put uses (at f 0) (list (at f 1) args))))))))))
+;; True if form x names a routine of uses.
+(def- mentions-p (x uses) (cond ((pairp x) (or (mentions-p (car x) uses) (mentions-p (cdr x) uses))) ((and (symbolp x) (not (null x))) (has uses x)) (t nil)))
+;; Second pass: the calls of those routines.
+(def- second-pass (fs tag lean uses tab)
+  (cond
+    ((null fs) tab)
+    ((or (not (eq (car (car fs)) 'func)) (not (or (has uses (cat "result of " (str (cadr (car fs))))) (mentions-p (cdr (cdr (car fs))) uses)))) (second-pass (cdr fs) tag lean uses tab))
+    (t (let* ((f (solve-fn (car fs) (cdr lean))) (bs (at f 2)) (l0 (cadr (car bs))) (ls (all-lines bs nil)) (m1 (block-calls bs (flow (list l0) (body-map bs (map)) (defs-of ls (map)) f (put (map) l0 nil)) f uses (map)))
+              (m0 (if (calls-locked-p (map-keys m1)) (lock-rows ls (at f 4) (lock-words ls (at f 4) (map)) m1) m1))
+              (m (if (has uses (cat "result of " (str (at f 0)))) (bump m0 (list 0 "returns" (results ls (at f 4) nil))) m0)))
+         (second-pass (cdr fs) tag lean uses (merge-rows (map-keys m) m (str (at f 0)) tag (car lean) tab))))))
+;; Numbers of the assembly that can be, or be the low half of, a window offset.
+(def- count-asm (ns m)
+  (if (null ns) m (count-asm (cdr ns) (if (or (in-win-p (car ns)) (in-win-p (+ 65536 (car ns)))) (bump m (list 0 (str (car ns)) "")) m))))
+;; Add target (TAG (asm N...) FUNC...) to the table.
+(def- add-target (tg lean tab)
+  (let* ((tag (str (car tg))) (fs (cdr tg)) (am (if (eq (car (car fs)) 'asm) (count-asm (cdr (car fs)) (map)) (map))) (r (first-pass fs tag lean tab (map))))
+    (second-pass fs tag lean (cdr r) (merge-rows (map-keys am) am "(assembly)" tag (car lean) (car r)))))
+(def- add-targets (ts lean tab) (if (null ts) tab (add-targets (cdr ts) lean (add-target (car ts) lean tab))))
+;; Lines of a table, sorted.
+(def- count-texts (ns row cm acc) (if (null ns) acc (count-texts (cdr ns) row cm (cons (cat row " x" (car ns) " " (tell-targets (get cm (car ns)))) acc))))
+(def- table-texts (rows tab acc) (if (null rows) (s/sort-strings acc) (table-texts (cdr rows) tab (count-texts (map-keys (get tab (car rows))) (car rows) (get tab (car rows)) acc))))
+(def- table-lines (ts lean) (let ((tab (add-targets ts lean (map)))) (table-texts (map-keys tab) tab nil)))
+(def- lean-lines (ds acc) (if (null ds) (reverse acc) (lean-lines (cdr ds) (cons (cat "lean " (car (car ds)) " := " (cdr (car ds))) acc))))
+
+(def- lines-map (xs m) (if (null xs) m (lines-map (cdr xs) (put m (car xs) t))))
+;; Lines of xs that are not in m, with a mark.
+(def- extra (xs m mark acc) (cond ((null xs) (reverse acc)) ((has m (car xs)) (extra (cdr xs) m mark acc)) (t (extra (cdr xs) m mark (cons (cat mark (car xs)) acc)))))
+(def- differences (old new) (append (extra old (lines-map new (map)) "- " nil) (extra new (lines-map old (map)) "+ " nil)))
+
+;; Compile the printer with the modules of the compiler, run it and read the targets.
+(def- print-runtime () (!io !fs !exec !try)
+  (let ((asm (tk/check-assembled ".")))
+    (if (not (car asm)) (error (cdr asm))
+      (sh/with-temp-dir "chaselev-layout"
+        (lambda (dir)
+          (let* ((src (cat dir "/print.aln")) (bin (cat dir "/print"))
+                 (_w (write-file src (cat (read-file "build/xa_compiler_all.aln") (read-file "bench/verify/acr/chaselev_layout_print.aln"))))
+                 (c (tk/compile-aln "build/alien-compiler" "x86-64" nil src bin)))
+            (if (not (fx= (at c 0) 0)) (error (cat "cannot build the printer: " (at c 1) (at c 2)))
+              (let ((r (sh/exec-cmd (list bin) ""))) (if (fx= (at r 0) 0) (parse-lisp (at r 1)) (error (cat "the printer failed: " (at r 2))))))))))))
+
+(def- table-path () -> str "bench/verify/acr/chaselev_layout.txt")
+(def- table-head () -> str ";; Every use of the scheduler context fields in the ACR runtime. How to read and change it: check-chaselev-layout.aln\n")
+;; Table lines of a file, without comments.
+(def- read-table (lines acc)
+  (cond ((null lines) (reverse acc)) ((or (equal (car lines) "") (s/starts-with (car lines) ";")) (read-table (cdr lines) acc)) (t (read-table (cdr lines) (cons (car lines) acc)))))
+
+;; ---- Planted faults ----
+
+;; A fault `(ROUTINE OLD NEW ROW)` edits the printed text of a routine, or adds the routine NEW if OLD is empty. ROW is a part of
+;; the difference that has to appear, `=` if the edit keeps the meaning, so that no row may change.
+(def- faults ()
+  '(("rt_acr_win_push_own_locked" "l.load.acq (type i64) ip_6" "l.load (type i64) ip_6" "+ rt_acr_win_push_own_locked ClTop load [arg:w+48]")
+    ("rt_acr_win_push_own_locked" "ip_8 (i 128000)" "ip_8 (i 128008)" "+ rt_acr_win_push_own_locked ClSplit+8 load [arg:w+48]")
+    ("rt_acr_win_push_own_locked" "ip_8 (i 128000)" "ip_8 (i 64)" "- rt_acr_win_push_own_locked ClSplit load [arg:w+48]")
+    ("rt_acr_win_push_own_locked" "(= (ip_1 ptr) (l.i64.to.ptr w))" "(= (ip_1 ptr) (l.i64.to.ptr act))" "+ rt_acr_win_push_own_locked ClSplit load [arg:act+48]")
+    ("rt_acr_win_push_own_locked" "l.ge la_7 ld_9" "l.gt la_7 ld_9" "+ rt_acr_win_push_own_locked ClTop gt [[arg:w+48]+128000]")
+    ("rt_acr_win_push_own_locked" "(= (ip_8 ptr) (l.i64.to.ptr ld_2))" "(= (z0 i64) (l.mul (i 16000) (i 8))) (= (z1 i64) (l.add ld_2 z0)) (= (z2 ptr) (l.i64.to.ptr z1)) (= (z3 i64) (l.load (type i64) z2 (i 0))) (= (ip_8 ptr) (l.i64.to.ptr ld_2))"
+     "+ rt_acr_win_push_own_locked ClSplit load [arg:w+48] x2")
+    ("rt_acr_win_push_own_locked" "(= (ip_8 ptr) (l.i64.to.ptr ld_2))" "(= (z0 i64) (l.sub ld_2 (i -8))) (= (z1 i64) (l.sub z0 (i 8))) (= (ip_8 ptr) (l.i64.to.ptr z1))" "=")
+    ("rt_acr_win_commit_park" "rt_acr_win_push_own_locked) w act" "rt_acr_win_push_own_locked) act w" "+ rt_acr_win_commit_park calls rt_acr_win_push_own_locked w=arg:act holding")
+    ("rt_acr_win_commit_park" "(l.xchg (type i64) ip_4 (i 0) (i 1))" "(l.load (type i64) ip_4 (i 0))" "+ rt_acr_win_commit_park calls rt_acr_win_push_own_locked w=arg:w holding arg:act+64 x1")
+    ("rt_acr_win_commit_park" "(call (sym rt_spin_lock) w)" "(call (sym rt_spin_lock) act)" "+ rt_acr_win_commit_park calls rt_acr_win_push_own_locked w=arg:w holding arg:act+64 x1")
+    ("rt_acr_win_commit_park" "(= (cr_73 i64) (call" "(l.store.rel (type i64) ip_4 (i 0) (i 0) (ord rel)) (= (cr_73 i64) (call" "+ rt_acr_win_commit_park calls rt_acr_win_push_own_locked w=arg:w holding arg:act+64 x1")
+    ("rt_acr_win_commit_park" "(ret))" "(l.store.rel (type i64) ip_4 (i 0) (i 0) (ord rel)) (ret))" "+ rt_acr_win_commit_park frees arg:w x2")
+    ("rt_acr_inbox_drain" "(l.xchg (type i64) ip_4 (i 0) (i 0)) (ord sc)" "(l.load (type i64) ip_4 (i 0))" "+ rt_acr_inbox_drain InboxHead load arg:tc")
+    ("rt_acr_inbox_drain" "(i 256)" "(i 512)" "+ rt_acr_inbox_drain ClBot sub from 512")
+    ("rt_acr_inbox_drain" "(i 255)" "(i 511)" "+ rt_acr_inbox_drain ClBuf store arg:tc [&511]x8")
+    ("rt_acr_inbox_drain" "(l.fence (ord sc))" "(l.fence (ord rel))" "+ rt_acr_inbox_drain fence rel")
+    ("rt_acr_win_alloc_tc" "(i 131072)" "(i 65536)" "- rt_acr_win_alloc_tc schedTcSize")
+    ("rt_win_bt_save" "(l.tc.load (type i64) (sym base))" "(l.sym.addr (sym acr_workers_ptr))" "+ rt_win_bt_save WinLedger load &acr_workers_ptr")
+    ("rt_x" "" "(func rt_x ((tc i64)) -> (i64) (block entry ((tc i64)) (= (p ptr) (l.i64.to.ptr tc)) (= (v i64) (l.load (type i64) p (i 128000))) (ret v)))" "+ rt_x ClSplit load arg:tc")
+    ("rt_x" "" "(func rt_x ((tc i64)) -> (i64) (block entry ((tc i64)) (= (p ptr) (l.i64.to.ptr tc)) (= (v i64) (l.loadx (type i64) p (i 16000) (i 8) (i 0))) (ret v)))" "+ rt_x ClSplit load arg:tc")
+    ("rt_x" "" "(func rt_x () -> () (block entry () (call (sym rt_win_bt_save)) (ret)))" "+ rt_x calls rt_win_bt_save")
+    ("rt_x" "" "(func rt_x ((w i64)) -> (i64) (block entry ((w i64)) (= (v i64) (l.sym.addr (sym rt_acr_win_push_own_locked))) (ret v)))" "+ rt_x address of rt_acr_win_push_own_locked")
+    ("rt_win_bt_save" "" "(func rt_win_bt_save () -> () (block entry () (= (a i64) (l.sym.addr (sym acr_workers_ptr))) (= (p ptr) (l.i64.to.ptr a)) (= (v i64) (l.load (type i64) p (i 130816))) (ret)))"
+     "+ rt_win_bt_save WinLedger load &acr_workers_ptr")))
+
+(def- func-named-p (f names) (and (eq (car f) 'func) (member (str (cadr f)) names)))
+(def- only-named (fs names acc) (if (null fs) (reverse acc) (only-named (cdr fs) names (if (func-named-p (car fs) names) (cons (car fs) acc) acc))))
+(def- fault-names (fs acc) (if (null fs) acc (fault-names (cdr fs) (cons (car (car fs)) acc))))
+(def- edit-named (fs name old new acc)
+  (if (null fs) (reverse acc)
+    (edit-named (cdr fs) name old new (cons (if (func-named-p (car fs) (list name)) (car (parse-lisp (s/replace-all (format-sexp (car fs)) old new))) (car fs)) acc))))
+(def- any-starts-p (xs p) (cond ((null xs) nil) ((s/starts-with (car xs) p) t) (t (any-starts-p (cdr xs) p))))
+;; Faults that the routines fs do not show, as lines.
+(def- missed (fl fs lean base acc)
+  (if (null fl) (reverse acc)
+    (let* ((f (car fl)) (old (cadr f)) (new (nth 2 f)) (want (nth 3 f))
+           (fs2 (if (equal old "") (append fs (parse-lisp new)) (edit-named fs (car f) old new nil)))
+           (ds (differences base (table-lines (list (cons 'windows fs2)) lean)))
+           (ok (cond ((equal fs fs2) nil) ((equal want "=") (null ds)) (t (any-starts-p ds want)))))
+      (missed (cdr fl) fs lean base (if ok acc (cons (cat "planted fault not noticed in " (car f) ": " (if (equal old "") new old)) acc))))))
+(def- find-target (ts name) (cond ((null ts) nil) ((eq (car (car ts)) name) (cdr (car ts))) (t (find-target (cdr ts) name))))
+
+(def- print-lines (xs) !io (if (null xs) 0 (progn (print (car xs)) (print-lines (cdr xs)))))
+(def- fail (what xs) !io (progn (print (cat "[FAIL] chaselev-layout: " what)) (print-lines xs) 1))
+
+;; Compare the runtime with the table, then check that the comparison notices each planted fault. `--update` writes the table.
+(def xa-cli-main () (!io !fs !exec !try)
+  (let* ((ds (lean-defs (s/split-lines (read-file "bench/verify/acr/ChaseLevDequeSafety.lean")) nil)) (lean (cons (lean-fields ds nil) (lean-sizes ds (map))))
+         (ts (print-runtime)) (now (append (lean-lines ds nil) (table-lines ts lean))))
+    (if (member "--update" (sys-argv))
+      (progn (write-file (table-path) (cat (table-head) (s/join-nonempty now "\n") "\n")) (print (cat "wrote " (str (len now)) " rows to " (table-path))) 0)
+      (let ((diff (differences (read-table (s/split-lines (read-file (table-path))) nil) now)))
+        (if (pairp diff)
+          (fail (cat "the runtime (+) differs from the reviewed table (-) " (table-path) ". If this is right, review it and run the check with --update.") diff)
+          (let* ((fs (only-named (find-target ts 'windows) (fault-names (faults) nil) nil)) (bad (missed (faults) fs lean (table-lines (list (cons 'windows fs)) lean) nil)))
+            (if (pairp bad) (fail "the check itself is broken." bad)
+              (progn (print (cat "[PASS] chaselev-layout: " (str (len now)) " rows for " (str (len ts)) " targets match the table, "
+                                 (str (len (faults))) "/" (str (len (faults))) " planted edits judged right")) 0))))))))
