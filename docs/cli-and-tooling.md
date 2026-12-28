@@ -1441,9 +1441,19 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
   `--changed-from <rev>` and repeatable `--files` / `--files-file` targeting (enforced automatically by
   `check_pre_push.aln` with zero overhead on unrelated commits), and opt-in `--verify-affected-lean` (or
   `ALIEN_PRE_PUSH_VERIFY_LEAN=1`) to run Lean kernel proof checks on affected domains when `lean` is
-  installed locally (synced CI template with parallel `lean-verify` job lives in
-  [`tools/ci/multi-target.yml`](../tools/ci/multi-target.yml) for maintainer promotion into
-  `.github/workflows/multi-target.yml`). In `--trusted-mode`, pass a prepared snapshot with `--root`
+  installed locally (code-changing PRs, `v*` release tags, and `main` pushes run `lean-provenance-gate` --
+  SHA-256-pinned in `bench/verify/rv_provenance.aln`: PRs compare against `pull_request.base.sha`, while
+  non-PR runs check every maximal green post-split ancestor across the full git DAG via `jobs?filter=all`,
+  inspecting cancelled runs whose gate passed, skipping single-attempt `skipped` runs with 0 `/jobs` calls,
+  and capping lookups at 200 failed / 400 non-skipped / 650 docs-only skipped / 700 total lookups, or within the <= 50-commit
+  bootstrap window each parent of the earliest introduction commit, never failing open to `BEFORE`;
+  recover gaps by deleting redundant docs-only/cancelled/failed runs via `gh run delete` (do not delete the first Commit 2 workflow run on `main`) (re-running a docs-only run does not help) or re-running an existing
+  `Multi-Target CI` run with `gh run rerun` on a good intermediate `main` commit -- in
+  [`tools/ci/multi-target.yml`](../tools/ci/multi-target.yml) / `.github/workflows/multi-target.yml`,
+  while the full 30-shard `lean-verify` workflow with `max-parallel: 6` and full `build/` warm == cold Stage-0
+  provenance lives in [`tools/ci/lean-verify.yml`](../tools/ci/lean-verify.yml) /
+  `.github/workflows/lean-verify.yml`, and both are gated fail-closed on the exact release SHA by
+  [`.github/workflows/release.yml`](../.github/workflows/release.yml)). In `--trusted-mode`, pass a prepared snapshot with `--root`
   and target paths with `--files` or `--files-file`. The standalone Git selectors `--staged` and
   `--changed-from` exit 2 in trusted mode.
 - **Lean 4 provenance & `.pins` verification

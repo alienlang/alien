@@ -19,6 +19,13 @@ Maintainers control tags and workflow write access. Accept only canonical numeri
 2. Serialize releases. Verify draft downloads against the complete local manifest before making a release public. Never overwrite public assets. On retry verify tag, release identity, exact inventory and downloaded bytes against the published manifest, not a fresh macOS build. Feed only those verified downloads to downstream jobs.
 3. Never move a stable channel backward, even on initial publication or manual dispatch. Compare numeric versions under serialization, skip older versions, and reconcile equal versions without replacing published packages. Prereleases never update latest, npm, Homebrew or Pages. Missing credentials skip only the relevant channel.
 
+### Dual-Workflow Exact-SHA Release Gate
+
+`release.yml` (`resolve` job, least-privilege `contents: read` + `actions: read`) fails closed unless the most recent completed eligible (`push`, `schedule`, or `workflow_dispatch` inside `alienlang/alien`, never a `pull_request` or fork run) runs of BOTH `multi-target.yml` (requiring green `ci-summary`, `core-and-mt`, and `lean-provenance-gate`, rejecting docs-only runs) and `lean-verify.yml` (requiring green `lean-summary` and all 30/30 Lean shards) succeeded on the exact release commit SHA.
+
+- **Releasing a commit without complete runs yet:** Pushing a `v*` tag automatically triggers both `multi-target.yml` and `lean-verify.yml` on that exact tag ref without cancelling any in-progress `main` run (or a maintainer may manually `workflow_dispatch` both workflows on that exact ref/tag). Wait for both workflows to finish green on the exact SHA, then dispatch or re-run `release.yml` **on the tag ref itself** (for example `gh workflow run release.yml --ref vX.Y.Z -f tag=vX.Y.Z -f prerelease=false`), NOT on `main` (`publish-npm` requires `refs/tags/v*` and is skipped when `release.yml` is dispatched from `main`).
+- **Pre-split tags:** GitHub Actions evaluates `release.yml` from the tagged commit when triggered by tag push, so historical commits predating the split are not gated by this workflow unless protected by a repository tag ruleset.
+
 ## Distribution Boundaries
 
 - Use Pure Alien to stage packages and render `alienlang/homebrew-tap`'s `Formula/alien.rb` from the verified stable manifest. Select exact URLs and hashes per OS and CPU, reject unsupported platforms, install into `libexec` and expose the commands.

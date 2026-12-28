@@ -739,6 +739,134 @@
         '(0 1 1 1 1 1 1 1 1 1 1 1 1 1 1))
       (windows-job-problems minutes script skippable))))
 
+;; Locate the dual-workflow exact-SHA CI gate step in `release.yml`'s `resolve` job.
+(def- release-ci-gate-step ((steps (list any))) -> (vec any)
+  (cond ((null steps) (vec "" t))
+    ((equal (match (text-field (car steps) "name") ((res/Some text) text) (_ ""))
+       "Verify exact-SHA Multi-Target CI and Lean Verification passed")
+     (vec (match (text-field (car steps) "run") ((res/Some text) text) (_ ""))
+       (or (has-key-p (car steps) "if") (has-key-p (car steps) "continue-on-error"))))
+    (t (release-ci-gate-step (cdr steps)))))
+
+;; Extract one job's `name:` field from parsed workflow YAML, or "".
+(def- wf-job-name ((wf any) (job str)) -> str
+  (match (y/yaml-get-path wf (list "jobs" job "name")) ((res/Some (y/YStr v)) v) (_ "")))
+
+;; Parse `resolve` permissions, job wiring, and CI gate step from `release.yml`, returning `#(wiring-ok script skippable)`.
+(def- release-ci-gate-info ((rel str)) -> (vec any)
+  (match (y/yaml-parse rel)
+    ((res/Ok workflow)
+     (let ((acts (match (y/yaml-get-path workflow (list "jobs" "resolve" "permissions" "actions")) ((res/Some (y/YStr v)) v) (_ "")))
+           (cnts (match (y/yaml-get-path workflow (list "jobs" "resolve" "permissions" "contents")) ((res/Some (y/YStr v)) v) (_ "")))
+           (res-coe (match (y/yaml-get-path workflow (list "jobs" "resolve")) ((res/Some j) (has-key-p j "continue-on-error")) (_ t)))
+           (boot-need (match (y/yaml-get-path workflow (list "jobs" "bootstrap" "needs")) ((res/Some (y/YStr v)) (equal v "resolve")) (_ nil)))
+           (step (match (y/yaml-get-path workflow (list "jobs" "resolve" "steps")) ((res/Some (y/YSeq ss)) (release-ci-gate-step ss)) (_ (vec "" t)))))
+       (vec (and (equal acts "read") (equal cnts "read") (not res-coe) boot-need) (at step 0) (at step 1))))
+    (_ (vec nil "" t))))
+
+;; Stand-in `gh` binary that strictly rejects `--slurp` combined with `--jq`/`--template` and serves fixture JSON.
+(def- gh-mock-shim () -> str
+  (cat "#!/bin/sh\nset -eu\nslurp=0\njqf=0\nurl=''\n"
+       "for a in \"$@\"; do\n"
+       "  case \"$a\" in\n"
+       "    --slurp) slurp=1 ;;\n"
+       "    --jq|--jq=*|-q|--template|--template=*|-t) jqf=1 ;;\n"
+       "    repos/*) url=\"$a\" ;;\n"
+       "  esac\ndone\n"
+       "if [ \"$slurp\" -eq 1 ] && [ \"$jqf\" -eq 1 ]; then\n"
+       "  echo 'mock-gh: cannot combine --slurp with --jq or --template' >&2\n  exit 1\nfi\n"
+       "case \"$url\" in\n"
+       "  *workflows/multi-target.yml/runs*) cat \"$MOCK_GH_DIR/mt-runs.json\" ;;\n"
+       "  *workflows/lean-verify.yml/runs*) cat \"$MOCK_GH_DIR/lv-runs.json\" ;;\n"
+       "  *actions/runs/*/jobs*)\n"
+       "    rid=\"${url#*actions/runs/}\"; rid=\"${rid%%/jobs*}\"\n"
+       "    cat \"$MOCK_GH_DIR/jobs-${rid}.json\" ;;\n"
+       "  *) echo \"mock-gh: unexpected endpoint: $url\" >&2; exit 1 ;;\nesac\n"))
+
+;; Build JSON job array entries for Lean shards `i`..`n-1` with conclusion `success`.
+(def- lean-shard-jobs-loop ((i i64) (n i64) (acc (list str))) -> str
+  (if (>= i n) (string-join (reverse acc) ",")
+    (lean-shard-jobs-loop (+ i 1) n
+      (cons (cat "{\"name\":\"Linux x86-64 Lean 4.36.0 verification (shard " (str i) "/30)\",\"conclusion\":\"success\"}") acc))))
+
+;; Run extracted `release.yml` CI gate script against fixture JSON files in `tmp/ghfix`; return exit code.
+(def- run-gate-case ((tmp str) (script-p str) (mt-r str) (lv-r str) (mt-j str) (lv-j str)) -> i64 (!fs !exec !try)
+  (let* ((fdir (cat tmp "/ghfix"))
+         (_ (must "rm -rf \"$1\" && mkdir -p \"$1\"" (list fdir)))
+         (_ (sh/write-atomic (cat fdir "/mt-runs.json") mt-r 420))
+         (_ (sh/write-atomic (cat fdir "/lv-runs.json") lv-r 420))
+         (_ (sh/write-atomic (cat fdir "/jobs-101.json") mt-j 420))
+         (_ (sh/write-atomic (cat fdir "/jobs-202.json") lv-j 420))
+         (env (list (cons "PATH" (cat tmp "/ghmock:/usr/bin:/bin")) (cons "GH_REPO" "alienlang/alien")
+                    (cons "GH_TOKEN" "mock-tok") (cons "TARGET_SHA" "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+                    (cons "MOCK_GH_DIR" fdir)))
+         (r (sh/exec-in-dir tmp env (list "bash" script-p) "")))
+    (at r 0)))
+
+;; Verify `release.yml` dual-workflow exact-SHA gate statically (cross-checked against live workflow job names) and live against mock `gh`.
+(def- check-release-ci-gate ((repo str) (tmp str)) -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((info (release-ci-gate-info (read-file (cat repo "/.github/workflows/release.yml"))))
+         (mt-ok (match (y/yaml-parse (read-file (cat repo "/.github/workflows/multi-target.yml"))) ((res/Ok w) w) (_ nil)))
+         (lv-ok (match (y/yaml-parse (read-file (cat repo "/.github/workflows/lean-verify.yml"))) ((res/Ok w) w) (_ nil)))
+         (script (at info 1))
+         (mt-sum (if mt-ok (wf-job-name mt-ok "ci-summary") ""))
+         (mt-core (if mt-ok (wf-job-name mt-ok "core-and-mt") ""))
+         (mt-pg (if mt-ok (wf-job-name mt-ok "lean-provenance-gate") ""))
+         (lv-sum (if lv-ok (wf-job-name lv-ok "lean-summary") ""))
+         (lv-sh (if lv-ok (wf-job-name lv-ok "lean-verify") ""))
+         (names-ok (and (> (len mt-sum) 0) (> (len mt-core) 0) (> (len mt-pg) 0) (> (len lv-sum) 0)
+                        (equal lv-sh "Linux x86-64 Lean 4.36.0 verification (shard ${{ matrix.shard }}/30)")
+                        (s/contains script mt-sum) (s/contains script mt-core) (s/contains script mt-pg)
+                        (s/contains script lv-sum) (s/contains script "Linux x86-64 Lean 4.36.0 verification (shard \\(.)/30)")))
+         (pin-ok (and (at info 0) (> (len script) 0) (not (at info 2))
+                      (not (and (s/contains script "--slurp") (s/contains script "--jq")))
+                      (s/contains script "status=completed") (s/contains script "head_sha=${TARGET_SHA}")
+                      (s/contains script "multi-target.yml") (s/contains script "lean-verify.yml") names-ok))
+         (f0 (check "release.yml CI gate: resolve perms/wiring, bootstrap needs resolve, status/sha query, exact workflow job names" pin-ok info)))
+    (if (null (sh/which "jq"))
+      (progn (print "[SKIP] release.yml CI gate mock-gh: jq not found") f0)
+      (let* ((_ (must "mkdir -p \"$1/ghmock\"" (list tmp)))
+             (gh-p (cat tmp "/ghmock/gh")) (sc-p (cat tmp "/release-ci-gate.sh"))
+             (_ (put-exe gh-p (gh-mock-shim))) (_ (sh/write-atomic sc-p script 420))
+             (mk-run (lambda ((id str) (num str) (ev str) (conc str) (hrepo str)) -> str
+                       (cat "{\"id\":" id ",\"run_number\":" num ",\"created_at\":\"2026-12-27T10:00:00Z\","
+                            "\"head_sha\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"event\":\"" ev "\","
+                            "\"conclusion\":\"" conc "\",\"repository\":{\"full_name\":\"alienlang/alien\"},"
+                            "\"head_repository\":{\"full_name\":\"" hrepo "\"}}")))
+             (mt-ok-r (cat "[{\"workflow_runs\":[" (mk-run "101" "10" "push" "success" "alienlang/alien") "]}]"))
+             (lv-ok-r (cat "[{\"workflow_runs\":[" (mk-run "202" "20" "workflow_dispatch" "success" "alienlang/alien") "]}]"))
+             (mt-ok-j (cat "[{\"jobs\":[{\"name\":\"Multi-Target CI Summary & Warm == Cold Provenance Gate\",\"conclusion\":\"success\"},"
+                           "{\"name\":\"Linux x86-64 core gates, parallel multi-target suites & NEON/SDOT\",\"conclusion\":\"success\"},"
+                           "{\"name\":\"Lean Provenance Ratchet & Extraction Gate\",\"conclusion\":\"success\"}]}]"))
+             (mt-doc-j (cat "[{\"jobs\":[{\"name\":\"Multi-Target CI Summary & Warm == Cold Provenance Gate\",\"conclusion\":\"success\"},"
+                            "{\"name\":\"Linux x86-64 core gates, parallel multi-target suites & NEON/SDOT\",\"conclusion\":\"skipped\"},"
+                            "{\"name\":\"Lean Provenance Ratchet & Extraction Gate\",\"conclusion\":\"skipped\"}]}]"))
+             (lv-30-j (cat "[{\"jobs\":[{\"name\":\"Lean 4.36.0 Verification Summary (30/30 shards)\",\"conclusion\":\"success\"},"
+                           (lean-shard-jobs-loop 0 15 nil) "]},{\"jobs\":[" (lean-shard-jobs-loop 15 30 nil) "]}]"))
+             (lv-29-j (cat "[{\"jobs\":[{\"name\":\"Lean 4.36.0 Verification Summary (30/30 shards)\",\"conclusion\":\"success\"},"
+                           (lean-shard-jobs-loop 0 29 nil) "]}]"))
+             (mt-red-r (cat "[{\"workflow_runs\":[" (mk-run "101" "10" "push" "success" "alienlang/alien") ","
+                            (mk-run "102" "11" "push" "failure" "alienlang/alien") "]}]"))
+             (mt-pr-r (cat "[{\"workflow_runs\":[" (mk-run "101" "10" "pull_request" "success" "alienlang/alien") "]}]"))
+             (mt-fk-r (cat "[{\"workflow_runs\":[" (mk-run "101" "10" "push" "success" "fork/alien") "]}]"))
+             (slurp-r (sh/exec-cmd (list gh-p "api" "--paginate" "--slurp" "repos/x" "--jq" ".") "")))
+        (+ f0
+           (check "release.yml CI gate case 1: valid green push + dispatch with 30/30 shards passes"
+             (= (run-gate-case tmp sc-p mt-ok-r lv-ok-r mt-ok-j lv-30-j) 0) "expected rc=0")
+           (check "release.yml CI gate case 2: missing workflow run fails closed"
+             (not (= (run-gate-case tmp sc-p mt-ok-r "[{\"workflow_runs\":[]}]" mt-ok-j lv-30-j) 0)) "expected nonzero")
+           (check "release.yml CI gate case 3: newer red run beats older green run on same SHA"
+             (not (= (run-gate-case tmp sc-p mt-red-r lv-ok-r mt-ok-j lv-30-j) 0)) "expected nonzero")
+           (check "release.yml CI gate case 4: only 29/30 Lean shards green fails closed"
+             (not (= (run-gate-case tmp sc-p mt-ok-r lv-ok-r mt-ok-j lv-29-j) 0)) "expected nonzero")
+           (check "release.yml CI gate case 5: green pull_request and fork runs fail closed"
+             (and (not (= (run-gate-case tmp sc-p mt-pr-r lv-ok-r mt-ok-j lv-30-j) 0))
+                  (not (= (run-gate-case tmp sc-p mt-fk-r lv-ok-r mt-ok-j lv-30-j) 0))) "expected nonzero")
+           (check "release.yml CI gate case 6: docs-only run (core-and-mt skipped) fails closed"
+             (not (= (run-gate-case tmp sc-p mt-ok-r lv-ok-r mt-doc-j lv-30-j) 0)) "expected nonzero")
+           (check "release.yml CI gate case 7: mock-gh rejects --slurp combined with --jq"
+             (not (= (at slurp-r 0) 0)) slurp-r))))))
+
 ;; Checks the Windows release state of the checkout, then the checks themselves.
 (def- check-windows-state (repo tmp) (!io !fs !fs-ro !exec !try)
   (let* ((ps1 (read-file (cat repo "/install.ps1"))) (sh-text (read-file (cat repo "/install.sh")))
@@ -753,7 +881,7 @@
          (found (windows-problems ps1 sh-text (read-file (cat repo "/.github/workflows/release.yml")) accepts)))
     (+ (check "Windows release state is consistent" (null found) (list found accepts))
       (if runs (check "Windows release state: an unused stager function does not count" (equal (stager-accepts repo tmp unused) accepts) accepts) 0)
-      (check-operands) (check-windows-mutants ps1 sh-text) (check-windows-job repo))))
+      (check-operands) (check-windows-mutants ps1 sh-text) (check-windows-job repo) (check-release-ci-gate repo tmp))))
 
 ;; Optional programs that are missing here, each of which made a check above print [SKIP].
 (def- missing-tools ((names (list str))) -> (list str) (!fs-ro !exec)
