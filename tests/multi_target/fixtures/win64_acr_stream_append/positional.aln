@@ -1,0 +1,107 @@
+;;; tests/multi_target/fixtures/win64_acr_stream_append/positional.aln -- disk appends beside
+;;; positional I/O, run unchanged by ACR on Linux and on Win64. Both runs must print the same
+;;; lines, because the interesting answer is the one Linux gives: fd-pwrite on a descriptor
+;;; opened with the append bit lands at the end of the file, whatever offset it was handed,
+;;; and it never overwrites the bytes at that offset. On Win64 the dirty-I/O open has to record
+;;; the access of the HANDLE it kept after reopening it for appends, since positional I/O
+;;; reopens that HANDLE with the recorded mask and looks for the append bit in it. Recording
+;;; the ordinary access the open asked for first would write at offset zero here.
+;;;
+;;; The cases interleave positional writes with sequential ones and with another writer, read
+;;; back through a read-write append descriptor, and map that descriptor, so a cached
+;;; secondary HANDLE that lost the bit would show up as well as a missing one. The flag matrix
+;;; at the end then runs every access mode and flag set the open accepts, on a missing file and
+;;; on one that exists. Linux and Win64 have to agree on every row that means something; the
+;;; harness pins the rest, where Win64 answers -22 and Linux still does something.
+
+;; Require got to equal want, naming both when they differ.
+(def- same ((label str) (got any) (want any)) -> bool !io
+  (if (equal got want) (progn (print (cat "ok " label " " (format-sexp got))) t)
+    (error (cat "FAIL " label ": got " (format-sexp got) ", want " (format-sexp want)))))
+
+;; Write a whole string through a descriptor; returns the byte count.
+(def- put ((fd i64) (text str)) -> i64 (!io !fs)
+  (sys-fd-write-bytes fd text 0 (len text)))
+
+;; Text of a byte vector.
+(def- vec-text ((v u8-vec) (i i64) (acc (list str))) -> str
+  (if (fx>= i (u8-vec-len v)) (bytes-concat (reverse acc))
+    (vec-text v (fx+ i 1) (cons (bytes-byte (u8-vec-ref v i)) acc))))
+
+;; One bounded read through a descriptor, as text.
+(def- take ((fd i64) (n i64)) -> str (!io !fs)
+  (vec-text (sys-fd-read-bytes fd n) 0 nil))
+
+;; Write-only append: a positional write at zero, another writer, then the positional write
+;; that reuses whatever handle the first one left behind.
+(def- check-write-only () -> bool (!io !fs)
+  (write-file "pos" "0123456789")
+  (let ((fd (fd-open "pos" 33 0)))
+    (same "append descriptor opened" (fx>= fd 0) t)
+    (same "fd-pwrite on an append descriptor appends"
+      (list (fd-pwrite fd "XX" 0) (read-file "pos")) (list 2 "0123456789XX"))
+    (append-file "pos" "oo")
+    (same "a second positional write still appends"
+      (list (fd-pwrite fd "YY" 0) (fd-pwrite fd "Z" 100) (put fd "WW") (fd-size fd) (fd-fsync fd)
+            (fd-close fd) (read-file "pos"))
+      (list 2 1 2 19 0 0 "0123456789XXooYYZWW"))))
+
+;; Read-write append: positional reads keep the sequential cursor where it was, positional
+;; and sequential writes both land at the end, and the descriptor still maps.
+(def- check-read-write () -> bool (!io !fs !try)
+  (write-file "posrw" "0123456789")
+  (let ((fd (fd-open "posrw" 34 0)))
+    (same "read-write append descriptor opened" (fx>= fd 0) t)
+    (same "fd-pread on an append descriptor"
+      (list (fd-pread fd 4 2) (fd-pread fd 4 9) (fd-pread fd 4 10)) (list "2345" "9" ""))
+    (same "fd-pwrite on a read-write append descriptor appends"
+      (list (fd-pwrite fd "XX" 0) (take fd 4) (put fd "YY") (fd-pread fd 4 10) (fd-size fd))
+      (list 2 "0123" 2 "XXYY" 14))
+    (let* ((view (fd-mmap-ro fd 14 0))
+           (seen (list (fx> view 0) (fd-mmap-len view)
+                       (bytes-from-tvec (fd-mmap-read-u8 view 0 14) 0 14) (fd-munmap view))))
+      (same "an append descriptor maps" seen (list t 14 "0123456789XXYY" 0)))
+    (same "read-write append close" (list (fd-close fd) (read-file "posrw"))
+      (list 0 "0123456789XXYY"))))
+
+;; A truncated append starts empty and its positional writes append from there, and a plain
+;; descriptor beside it still writes at the offset it was given.
+(def- check-truncated () -> bool (!io !fs)
+  (write-file "poscut" "0123456789")
+  (let ((fd (fd-open "poscut" 49 0)))
+    (same "a truncated append appends positionally"
+      (list (fd-size fd) (fd-pwrite fd "ab" 0) (fd-pwrite fd "cd" 0) (fd-close fd) (read-file "poscut"))
+      (list 0 2 2 0 "abcd")))
+  (let ((fd (fd-open "poscut" 2 0)))
+    (same "a plain descriptor still writes at its offset"
+      (list (fd-pwrite fd "Z" 1) (fd-pread fd 4 0) (take fd 2) (fd-close fd) (read-file "poscut"))
+      (list 1 "aZcd" "aZ" 0 "aZcd"))))
+
+
+;; One matrix row: a fresh file or none, the open, one byte written where the descriptor
+;; allows it, and whatever the file holds afterwards.
+(def- matrix-row ((exists i64) (flags i64)) -> bool (!io !fs !fs-ro !try)
+  (if (sys-stat "matrix") (sys-unlink "matrix") t)
+  (if (fx= exists 1) (write-file "matrix" "0123456789") t)
+  (let* ((fd (fd-open "matrix" flags 420))
+         (w (if (fx>= fd 0)
+              (let ((r (xa-try (lambda () (put fd "X"))))) (if (eq (at r 0) 'err) 'err (at r 1)))
+              0))
+         (cl (if (fx>= fd 0) (fd-close fd) 0)))
+    (print (list 'matrix exists flags (if (fx>= fd 0) t fd) w cl
+                 (if (sys-stat "matrix") (read-file "matrix") 'missing)))
+    t))
+
+;; Every flag set from 0 to 63, which is four access modes beside create, exclusive,
+;; truncation and append.
+(def- matrix-rows ((exists i64) (flags i64)) -> bool (!io !fs !fs-ro !try)
+  (or (fx>= flags 64) (progn (matrix-row exists flags) (matrix-rows exists (fx+ flags 1)))))
+
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !try)
+  (check-write-only)
+  (check-read-write)
+  (check-truncated)
+  (matrix-rows 0 0)
+  (matrix-rows 1 0)
+  (print "PASS append positional")
+  0)

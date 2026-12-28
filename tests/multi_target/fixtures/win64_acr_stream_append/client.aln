@@ -1,0 +1,344 @@
+;;; tests/multi_target/fixtures/win64_acr_stream_append/client.aln -- the ACR half of
+;;; win64_acr_stream_append_test.aln, compiled with --acr and run in the directory the stock
+;;; server filled with links. Streams first, because a pipe that is still serving is the only
+;;; proof that FILE_APPEND_DATA did not take it, then the disk appends that must not move:
+;;; eight actors appending at once, another writer between the open and the write, a truncated
+;;; append, a rotated log, creation, and the refusals. Only a write-only append may keep a
+;;; stream, so each plain or readable open gets a pipe of its own to be refused on, and a
+;;; positional call on a pipe descriptor must refuse without writing. A full descriptor table
+;;; comes before all of that, because the pipe it refuses has to still be there afterwards.
+;;; Without links (`skip`) only the disk checks run, and the ones that need a link stand down
+;;; with them.
+
+(import str :as s)
+
+;; Require got to equal want, naming both when they differ.
+(def- same ((label str) (got any) (want any)) -> bool !io
+  (if (equal got want) (progn (print (cat "ok " label)) t)
+    (error (cat "FAIL " label ": got " (format-sexp got) ", want " (format-sexp want)))))
+
+;; Write a whole string through a descriptor; returns the byte count.
+(def- put ((fd i64) (text str)) -> i64 (!io !fs)
+  (sys-fd-write-bytes fd text 0 (len text)))
+
+;; Text of a byte vector.
+(def- vec-text ((v u8-vec) (i i64) (acc (list str))) -> str
+  (if (fx>= i (u8-vec-len v)) (bytes-concat (reverse acc))
+    (vec-text v (fx+ i 1) (cons (bytes-byte (u8-vec-ref v i)) acc))))
+
+;; One bounded read through a descriptor, as text.
+(def- take ((fd i64) (n i64)) -> str (!io !fs)
+  (vec-text (sys-fd-read-bytes fd n) 0 nil))
+
+;; Wait, at 10 ms a step, for the server to make a file.
+(def- wait-file ((name str) (n i64)) -> bool (!fs-ro !actors)
+  (cond ((sys-stat name) t)
+        ((fx<= n 0) nil)
+        (t (recv-timeout 10) (wait-file name (fx- n 1)))))
+
+
+;;; A full descriptor table -----------------------------------------------------------------------
+
+;; Open held n times, keeping every descriptor that came back.
+(def- fill-table ((n i64) (fds (list i64))) -> (list i64) (!io !fs)
+  (if (fx<= n 0) fds
+    (let ((fd (fd-open "held" 0 0)))
+      (fill-table (fx- n 1) (if (fx>= fd 0) (cons fd fds) fds)))))
+
+;; Close every descriptor in a list, counting the closes that worked.
+(def- release-table ((fds (list i64)) (n i64)) -> i64 (!io !fs)
+  (if (null fds) n
+    (release-table (cdr fds) (if (fx= (fd-close (car fds)) 0) (fx+ n 1) n))))
+
+;; Open a missing name n times, keeping the first answer that wasn't -2.
+(def- missing-loop ((n i64) (bad i64)) -> i64 (!io !fs)
+  (if (fx<= n 0) bad
+    (let ((fd (fd-open "fullmissing" 33 0)))
+      (missing-loop (fx- n 1) (if (or (fx= bad 0) (fx= fd -2)) (if (fx= fd -2) bad fd) bad)))))
+
+;; Every one of the 4096 slots taken. The open reserves a slot before CreateFileW sees the
+;; path, so -24 costs nothing: a truncated append keeps its file, a plain truncation does
+;; too, an exclusive create makes no file, and the pipe below still has its only instance
+;; when the stream checks reach it. One slot freed afterwards also has to survive a run of
+;; failures, which is what proves a failure gives its reservation back.
+(def- check-full-table ((links bool)) -> bool (!io !fs !fs-ro)
+  (write-file "held" "x")
+  (write-file "victim" "ORIGINAL")
+  (let ((fds (fill-table 4096 nil)))
+    (same "the table holds 4096 descriptors" (len fds) 4096)
+    (same "a full table touches no path"
+      (list (fd-open "victim" 49 0) (fd-open "victim" 17 0) (fd-open "victim" 0 0)
+            (fd-open "fullnew" 45 420) (fd-open "fullmissing" 33 0)
+            (if links (fd-open "p33" 33 0) -24)
+            (read-file "victim") (sys-stat "fullnew"))
+      (list -24 -24 -24 -24 -24 -24 "ORIGINAL" nil))
+    (same "one slot closes" (fd-close (car fds)) 0)
+    (same "failures give the slot back" (missing-loop 32 0) 0)
+    (let ((fd (fd-open "victim" 33 0)))
+      (same "the freed slot opens again" (list (fx>= fd 0) (fd-close fd)) (list t 0)))
+    (same "every descriptor closes" (release-table (cdr fds) 0) 4095))
+  (let ((fd (fd-open "victim" 49 0)))
+    (same "the truncated append works once there's room"
+      (list (fx>= fd 0) (put fd "new") (fd-close fd) (read-file "victim") (sys-stat "fullnew"))
+      (list t 3 0 "new" nil))))
+
+;;; Streams ----------------------------------------------------------------------------------------
+
+;; Open one fresh single-instance pipe with flags and write twice. The server reads both writes.
+(def- pipe-case ((label str) (path str) (flags i64)) -> bool (!io !fs)
+  (let* ((fd (fd-open path flags 420))
+         (w1 (if (fx>= fd 0) (put fd "ABC") -999))
+         (w2 (if (fx>= fd 0) (put fd "de") -999))
+         (cl (if (fx>= fd 0) (fd-close fd) -999)))
+    (same label (list (fx>= fd 0) w1 w2 cl) (list t 3 2 0))))
+
+;; The same for a mailslot, whose writes queue as messages.
+(def- ms-case ((label str) (path str) (flags i64) (twice bool)) -> bool (!io !fs)
+  (let* ((fd (fd-open path flags 420))
+         (w1 (if (fx>= fd 0) (put fd "ABC") -999))
+         (w2 (if (and twice (fx>= fd 0)) (put fd "de") 0))
+         (cl (if (fx>= fd 0) (fd-close fd) -999)))
+    (same label (list (fx>= fd 0) w1 (if twice w2 2) cl) (list t 3 2 0))))
+
+;; A pipe descriptor has no offset, no view and no length. Every positional call refuses,
+;; the descriptor still appends afterwards, and the server sees only the appends.
+(def- check-pipe-positional () -> bool (!io !fs !try)
+  (let* ((fd (fd-open "ppos" 33 0)) (view (fd-mmap-ro fd 1 0)) (ring (uring-open 8)))
+    (same "positional calls refuse a pipe"
+      (list (fx>= fd 0) (fd-pwrite fd "XX" 0) (at (xa-try (lambda () (fd-pread fd 4 0))) 0)
+            view (fd-mmap-len view) (fd-size fd) (fd-fsync fd) (fd-fdatasync fd)
+            (at (xa-try (lambda () (take fd 4))) 0) (fd-pwrite fd "" 0) (fd-pread fd 0 0)
+            (uring-ring-pwrite-sync ring fd (vec "XX") (vec 0) 1)
+            (uring-ring-pwrite-sync ring fd (vec "") (vec 0) 0) (uring-close ring)
+            (fd-fallocate-keep-size fd 0 4096)
+            (put fd "ABC") (put fd "de") (fd-close fd))
+      (list t -29 'err -22 -22 0 -22 -22 'err 0 "" -29 -29 0 -29 3 2 0))))
+
+;; Pipes, mailslots and NUL, each behind a link. The path policy still refuses their own names,
+;; which the first check keeps: what changed is what an open does with the HANDLE it got. The
+;; refusals matter as much as the appends. A descriptor that could read a pipe could block a
+;; dirty worker without bound, and read-file would have to guess at a length, so only a
+;; write-only append keeps a stream and everything else keeps the -22 it always had.
+(def- check-streams () -> bool (!io !fs !fs-ro !actors !try)
+  (same "device and namespace names stay refused"
+    (list (fd-open "NUL" 33 0) (fd-open "\\\\.\\pipe\\alien-acr-append" 33 0)) (list -22 -22))
+  (same "plain and readable pipe opens stay refused"
+    (list (fd-open "p1" 1 0) (fd-open "pread" 0 0) (fd-open "prw" 2 0) (fd-open "prwapp" 34 0)
+          (fd-open "proapp" 32 0) (at (xa-try (lambda () (read-file "preadfile"))) 0)
+          (at (xa-try (lambda () (write-file "pwrite" "W!"))) 0))
+    (list -22 -22 -22 -22 -22 'err 'err))
+  (pipe-case "pipe append" "p33" 33)
+  (pipe-case "pipe create append" "p37" 37)
+  (pipe-case "pipe append truncate" "p49" 49)
+  (pipe-case "pipe create append truncate" "p53" 53)
+  (let ((fd (fd-open "pmsg" 33 0)))
+    (same "message pipe append"
+      (list (fx>= fd 0) (put fd "one") (put fd "two") (fd-close fd)) (list t 3 3 0)))
+  (check-pipe-positional)
+  (let ((fd (fd-open "pbroken" 33 0)))
+    (write-file "broken-open" "x")
+    (same "a broken pipe fails its write and still closes"
+      (list (fx>= fd 0) (wait-file "broken-go" 3000)
+            (at (xa-try (lambda () (put fd "ABC"))) 0) (fd-close fd))
+      (list t t 'err 0)))
+  (same "a refused nonblocking append leaves the pipe alone" (fd-open "plarge" 161 0) -38)
+  (let ((fd (fd-open "plarge" 33 0)))
+    (same "pipe append empty and large writes"
+      (list (put fd "") (put fd (s/repeat "x" 8000)) (fd-close fd)) (list 0 8000 0)))
+  ;; Exclusive creation acts on the link itself, so the pipe behind it never becomes a new file.
+  (same "an exclusive create still refuses a pipe link" (fd-open "pexcl" 45 420) -17)
+  ;; The server then opens this pipe for reading itself and reads its own bytes, which is the
+  ;; proof that the refusal never connected to the only instance and left it broken.
+  (same "an append to a pipe that only its server writes is refused" (fd-open "pwonly" 33 0) -13)
+  (write-file "pwonly-done" "x")
+  (same "append-file to a pipe" (append-file "papp" "XYZ") t)
+  (same "a plain mailslot write stays refused" (fd-open "m1" 1 0) -22)
+  (ms-case "mailslot append" "m33" 33 t)
+  (ms-case "mailslot create append" "m37" 37 nil)
+  (ms-case "mailslot append truncate" "m49" 49 nil)
+  (ms-case "mailslot create append truncate" "m53" 53 nil)
+  (let ((fd (fd-open "nullink" 33 0)))
+    (same "NUL append" (list (fx>= fd 0) (fd-pwrite fd "XX" 0) (fd-size fd) (fd-fallocate-keep-size fd 0 4096)
+            (put fd "ABC") (fd-close fd))
+      (list t -29 0 -29 3 0)))
+  (let ((fd (fd-open "nullink" 49 0)))
+    (same "NUL append truncate" (list (fx>= fd 0) (put fd "ABC") (fd-close fd)) (list t 3 0)))
+  (same "plain and readable NUL opens stay refused"
+    (list (fd-open "nullink" 1 0) (fd-open "nullink" 0 0) (fd-open "nullink" 34 0)
+          (at (xa-try (lambda () (read-file "nullink"))) 0)
+          (at (xa-try (lambda () (write-file "nullink" "W!"))) 0))
+    (list -22 -22 -22 'err 'err)))
+
+;;; Concurrent appends -----------------------------------------------------------------------------
+
+;; One 32-byte record, distinct for every actor and round, so a lost or interleaved write shows.
+(def- record ((id i64) (seq i64)) -> str
+  (cat "A"
+    (str id)
+    "-"
+    (cond
+      ((fx< seq 10) "00")
+      ((fx< seq 100) "0")
+      (t ""))
+    (str seq)
+    "-"
+    (s/repeat (bytes-byte (fx+ 97 id)) 24)
+    "\n"))
+
+;; Append this actor's records through the shared descriptor.
+(def- append-records ((fd i64) (id i64) (seq i64) (n i64)) -> bool (!io !fs)
+  (or (fx>= seq n)
+      (progn
+        (if (fx= (put fd (record id seq)) 32) t (error (cat "short append " (str id) " " (str seq))))
+        (append-records fd id (fx+ seq 1) n))))
+
+;; Wait for every other actor, then append through the shared descriptor at the same time.
+(def- appender ((parent pid) (fd i64) (id i64)) (!io !fs !actors)
+  (send parent (list 'ready id))
+  (recv)
+  (append-records fd id 0 100)
+  (send parent (list 'done id 0)))
+
+;; Spawn n appenders on one descriptor, keeping their pids.
+(def- spawn-appenders ((me pid) (fd i64) (i i64) (n i64) (acc (list pid))) -> (list pid) (!io !fs !actors)
+  (if (fx>= i n) (reverse acc)
+    (spawn-appenders me fd (fx+ i 1) n (cons (spawn appender (list me fd i)) acc))))
+
+;; Release every appender at once.
+(def- go-all ((ps (list pid))) -> bool !actors
+  (if (null ps) t (progn (send (car ps) 'go) (go-all (cdr ps)))))
+
+;; One message of a kind per actor, as a mask of the actors that sent it.
+(def- await-all ((kind sym) (left i64) (mask i64)) -> i64 (!io !actors)
+  (if (fx<= left 0) mask
+    (let ((r (recv-timeout 60000)))
+      (if (pairp r) t (error (cat "appender " (str kind) " timed out")))
+      (let ((m (cdr r)))
+        (if (and (eq (nth 0 m) kind) (or (eq kind 'ready) (fx= (nth 2 m) 0))) t
+          (error (cat "appender report " (format-sexp m))))
+        (await-all kind (fx- left 1) (fxor mask (fxshl 1 (nth 1 m))))))))
+
+;; Every record of actors below n, rounds below rounds, exactly where a whole record belongs
+;; after the 32-byte head.
+(def- check-records ((text str) (id i64) (seq i64) (n i64) (rounds i64)) -> bool
+  (cond ((fx>= id n) t)
+        ((fx>= seq rounds) (check-records text (fx+ id 1) 0 n rounds))
+        (t (let ((at (string-find text (record id seq) 32)))
+             (and (fx>= at 32) (fx= (fxmod at 32) 0) (check-records text id (fx+ seq 1) n rounds))))))
+
+;; Eight actors appending a hundred records apiece through one O_APPEND descriptor at the same
+;; time. The pool keeps one request per descriptor runnable, so every record lands whole at
+;; the end. Wine itself races separate FILE_APPEND_DATA handles in one process -- the old
+;; direct append open loses records that way too -- so separate descriptors get the
+;; interleaved check below instead of a flaky claim about Wine.
+(def- check-concurrent ((me pid)) -> bool (!io !fs !actors)
+  (write-file "conc" (cat "start" (s/repeat "." 26) "\n"))
+  (let* ((fd (fd-open "conc" 33 0)) (ps (spawn-appenders me fd 0 8 nil)))
+    (same "concurrent append descriptor" (fx>= fd 0) t)
+    (same "every appender ready" (await-all 'ready 8 0) 255)
+    (go-all ps)
+    (same "every appender finished" (await-all 'done 8 0) 255)
+    (same "concurrent append close" (fd-close fd) 0))
+  (let ((text (read-file "conc")))
+    (same "concurrent appends keep every record whole"
+      (list (len text) (sub text 0 5) (check-records text 0 0 8 100)) (list 25632 "start" t))))
+
+;; One round through each open descriptor in turn, then one append-file record behind them.
+(def- interleave-round ((fds (list i64)) (id i64) (seq i64)) -> bool (!io !fs)
+  (if (null fds) (append-file "multi" (record id seq))
+    (progn
+      (if (fx= (put (car fds) (record id seq)) 32) t (error (cat "short interleaved append " (str id))))
+      (interleave-round (cdr fds) (fx+ id 1) seq))))
+
+;; Rounds of interleaved appends.
+(def- interleave ((fds (list i64)) (seq i64) (rounds i64)) -> bool (!io !fs)
+  (or (fx>= seq rounds) (progn (interleave-round fds 0 seq) (interleave fds (fx+ seq 1) rounds))))
+
+;; Close every descriptor in a list, as the list of their answers.
+(def- close-all ((fds (list i64))) -> (list i64) (!io !fs)
+  (if (null fds) nil (cons (fd-close (car fds)) (close-all (cdr fds)))))
+
+;; Four append descriptors held at once, written in turn with another writer between rounds.
+;; A descriptor that kept its own offset, rather than append access, overwrites records here.
+(def- check-interleaved () -> bool (!io !fs)
+  (write-file "multi" (cat "start" (s/repeat "." 26) "\n"))
+  (let ((fds (list (fd-open "multi" 33 0) (fd-open "multi" 33 0)
+                   (fd-open "multi" 34 0) (fd-open "multi" 37 420))))
+    (same "separate append descriptors opened" (list (fx>= (nth 0 fds) 0) (fx>= (nth 1 fds) 0) (fx>= (nth 2 fds) 0) (fx>= (nth 3 fds) 0)) (list t t t t))
+    (interleave fds 0 25)
+    (same "separate append descriptors closed" (close-all fds) (list 0 0 0 0)))
+  (let ((text (read-file "multi")))
+    (same "separate append descriptors keep every record whole"
+      (list (len text) (sub text 0 5) (check-records text 0 0 5 25)) (list 4032 "start" t))))
+
+;;; Disk files -------------------------------------------------------------------------------------
+
+;; The disk appends a stream must not cost, including the truncated one ACR used to refuse
+;; with -38 and the read-only file the server made.
+(def- check-disk ((me pid) (links bool)) -> bool (!io !fs !fs-ro !actors !try)
+  (check-concurrent me)
+  (check-interleaved)
+  (write-file "log" "0123456789")
+  (let ((fd (fd-open "log" 33 0)))
+    (append-file "log" "oo")
+    (same "a disk append lands after another writer"
+      (list (put fd "XX") (fd-close fd) (read-file "log")) (list 2 0 "0123456789ooXX")))
+  (let ((fd (fd-open "log" 34 0)))
+    (same "a read-write disk append reads from the start"
+      (list (take fd 4) (put fd "YY") (take fd 4) (fd-fsync fd) (fd-close fd) (read-file "log"))
+      (list "0123" 2 "" 0 0 "0123456789ooXXYY")))
+  (let* ((fd (fd-open "log" 49 0))
+         (first (list (car (sys-stat "log")) (put fd "ab"))))
+    (append-file "log" "oo")
+    (same "a truncated disk append empties first and still appends"
+      (append first (list (put fd "cd") (fd-close fd) (read-file "log")))
+      (list 0 2 2 0 "aboocd")))
+  (write-file "cut" "hello")
+  (let ((fd (fd-open "cut" 54 420)))
+    (same "a creating read-write append with truncation starts at zero"
+      (list (car (sys-stat "cut")) (put fd "AB") (fd-fsync fd) (fd-close fd) (read-file "cut"))
+      (list 0 2 0 0 "AB")))
+  (let ((fd (fd-open "fresh" 37 420)))
+    (same "a creating disk append makes the file"
+      (list (put fd "n") (fd-close fd) (read-file "fresh")) (list 1 0 "n")))
+  (let ((fd (fd-open "exclnew" 45 420)))
+    (same "an exclusive disk append makes the file"
+      (list (fx>= fd 0) (put fd "e") (fd-close fd) (read-file "exclnew")) (list t 1 0 "e")))
+  (let ((fd (fd-open "exclcut" 61 420)))
+    (same "an exclusive truncated append makes the file"
+      (list (fx>= fd 0) (put fd "e") (fd-close fd) (read-file "exclcut")) (list t 1 0 "e")))
+  (let* ((one (fd-open "race" 37 420))
+         (moved (sys-rename "race" "race.1"))
+         (two (fd-open "race.1" 34 0)))
+    (same "appenders of a rotated log keep every byte and leave no file at its old name"
+      (list (fx>= one 0) moved (put one "A") (put two "B") (put two "C") (put one "D")
+            (fd-close one) (fd-close two) (read-file "race.1") (sys-stat "race"))
+      (list t t 1 1 1 1 0 0 "ABCD" nil)))
+  (sys-mkdir "dir1")
+  (same "append refusals keep their errors"
+    (list (fd-open "fresh" 45 420) (fd-open "dir1" 33 0) (fd-open "ro" 33 0) (fd-open "ro" 34 0)
+          (fd-open "ro" 49 0) (fd-open "none" 33 0) (fd-open "none" 49 0) (fd-open "log" 35 0)
+          (fd-open "log" 16 0) (fd-open "log/child" 33 0) (sys-stat "none") (read-file "ro") (read-file "log"))
+    (list -17 -13 -13 -13 -13 -2 -2 -22 -22 -20 nil "r" "aboocd"))
+  (let ((fd (fd-open "log" 32 0)))
+    (same "a read-only append does not write"
+      (list (fx>= fd 0) (take fd 4) (at (xa-try (lambda () (put fd "x"))) 0) (fd-close fd) (read-file "log"))
+      (list t "aboo" 'err 0 "aboocd")))
+  (if (not links) t
+    (progn
+      (write-file "disk-target" "0123")
+      (let ((fd (fd-open "disklink" 33 0)))
+        (append-file "disk-target" "oo")
+        (same "a disk append through a link lands after another writer"
+          (list (put fd "XX") (fd-close fd) (read-file "disk-target")) (list 2 0 "0123ooXX")))
+      (same "an exclusive create on a dangling link"
+        (list (fd-open "danglink" 45 420) (sys-stat "nowhere")) (list -17 nil)))))
+
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !actors !try)
+  (let ((links (not (sys-stat "skip"))))
+    (check-full-table links)
+    (if links (check-streams) (print "SKIP stream links: this user may not create symbolic links"))
+    (check-disk (self) links)
+    (write-file "done" "x")
+    (print "PASS stream append client")
+    0))

@@ -6,8 +6,11 @@
 ;;;
 ;;; `--inject <name>` as the first two arguments rewrites the verified code units after lowering, then encodes them with
 ;;; the production COFF writer. Only call targets change: every fault enters through the instructions that ship.
+;;; append-faults is the one exception to the timing, not to the rule. Its stand-ins are ordinary Alien routines, so the
+;;; manifest retargets the runtime calls to them before lowering and the compiler gives them the runtime ABI; the
+;;; routines they stand in for still ship, and only those call targets change.
 ;;; To add a fault, list it here and give it a clause in xa-wai-units. One that needs other runtime source also selects its
-;;; manifest in xa-acr-win64-inject-build.
+;;; manifest in xa-wai-compile.
 ;;;   shadow    software shadow stack per TC. Each routine must return, by its own ret, to the caller that called it
 ;;;   sentinel  distinct GPR, XMM, MXCSR and x87 control values around each fiber switch, plus the TIB stack bounds
 ;;;   spurious  half of all address waits return at once, the rest after at most 2 ms
@@ -20,6 +23,7 @@
 ;;;   convert   the second ConvertThreadToFiberEx fails, once
 ;;;   clock     QueryPerformanceFrequency fails
 ;;;   udp-batch batch storage fails once, and recvfrom reports WSAENETRESET for each !NET datagram
+;;;   append-faults six Win32 calls of the runtime answer by file name, and count the handles still open
 ;;;   shadow-control, sentinel-control   the same detectors on a runtime that abandons a frame, or that restores the wrong
 ;;;             MXCSR after a switch. They must stop the process, or a clean run of the others proves nothing
 ;;; Detector exits: 196 abandoned or altered return address, 201 GPR, 202 FP control, 203 XMM, 204 TIB, 205 refused release.
@@ -223,6 +227,241 @@
                     (t (vec-set u 2 (cons (car (at u 2)) (cons '(9 "wai_abandon") (cdr (at u 2)))))))
           acc)))))
 
+;;; Append faults. Wine cannot make the cases the stream-append suite needs on its own, so six Win32 calls of the
+;;; runtime answer by the name of the file instead, and forward to kernel32 otherwise:
+;;;   only, onlyrw  ordinary writing is denied (5), as an append-only ACL denies it
+;;;   err32, err33  ordinary writing meets a sharing or lock violation
+;;;   h1, exclreopen a synchronous ReOpenFile is denied (5), as it is once a file became read-only
+;;;   syncpos       the overlapped ReOpenFile behind positional I/O is denied
+;;;   cutfail       SetEndOfFile fails with a full disk (112)
+;;;   gft           GetFileType fails on a disk file whose seek still works
+;;;   gftseek       GetFileType fails, and the seek fails too, though not for want of a pointer
+;;;   newgft        GetFileType fails once, on the file an exclusive create just made
+;;;   leak          nothing fails, so a hundred appends count every handle they should have closed
+;;;   onlyreopen    ordinary writing and the append-only reopen are both denied (5)
+;;; The newgft case also brings live competition in at the one moment a path can't arrange. As soon as the
+;;; exclusive create succeeds, the stand-in tries to open the new file for reading without sharing deletion,
+;;; keeping that handle if Windows ever grants it, and it holds a reader that does share deletion besides. A
+;;; cleanup that reopened for DELETE would meet a sharing violation from the first reader, while the second
+;;; proves that deleting through the creating handle works with the file still open elsewhere. Both readers
+;;; close when the runtime closes the handle that made the file, which is after the cleanup.
+;;; The handles of every tracked name stay counted until they close, and a ninth is refused with error 8. A loop of
+;;; opens therefore cannot finish if one of them keeps a handle it should have closed. One lock covers the table and
+;;; the call it tracks, because a handle the system handed out again must never meet its old entry. The suite that
+;;; uses this opens only disk files, so no call under that lock can wait on a pipe.
+;;; State: lock, whether newgft has failed, 256 entries of (handle, name, access), then the two competing
+;;; readers at 6160 and 6168. Names mostly keep the order above, with leak before the two exclusive names and
+;;; onlyreopen last, so the numbers the routines already use didn't move.
+
+;; The stand-ins, as routines of the manifest rather than assembly: the compiler then checks them like any other.
+;; The readers newgft competes with, so the stand-ins stay under the line cap.
+(def- xa-wai-append-competition-routines ()
+  '(
+    ;; Open the readers newgft competes with. Share 3 doesn't share deletion, so a creator that
+    ;; holds DELETE makes Windows refuse it, and that refusal is the case under test rather than a
+    ;; broken setup. The share-7 reader has to work, though, or the run proves nothing. The caller
+    ;; holds the lock and restores its own last error afterwards.
+    (routine "wai_append_compete" ((p i64)) -> () (attrs noguard)
+      (let* ((s ptr (i64->ptr (sym-addr "wai_append_state")))
+             (a i64 (call-ext-raw "CreateFileW" 0 p 2147483648 3 0 3 128 0))
+             (b i64 (call-ext-raw "CreateFileW" 0 p 2147483648 7 0 3 128 0)))
+        (if (== b -1) (call-ext-raw-void "ExitProcess" 0 41))
+        (store i64 s 6160 (if (== a -1) 0 a))
+        (store i64 s 6168 b))
+      (ret))
+    ;; Close those readers once the creating handle itself has closed.
+    (routine "wai_append_release" () -> () (attrs noguard)
+      (let ((s ptr (i64->ptr (sym-addr "wai_append_state"))))
+        (if (!= (load i64 s 6160) 0) (call-ext-raw-void "CloseHandle" 0 (load i64 s 6160)))
+        (if (!= (load i64 s 6168) 0) (call-ext-raw-void "CloseHandle" 0 (load i64 s 6168)))
+        (store i64 s 6160 0)
+        (store i64 s 6168 0))
+      (ret))))
+
+(def- xa-wai-append-routines ()
+  (xa-append-fast '((data "wai_append_names" "raw" "only\nonlyrw\nerr32\nerr33\nh1\nsyncpos\ncutfail\ngft\ngftseek\nleak\nexclreopen\nnewgft\nonlyreopen\n")
+    (routine "wai_append_entry" ((i i64)) -> (i64) (attrs noguard)
+      (ret (+ (sym-addr "wai_append_state") (+ 16 (* i 24)))))
+    (routine "wai_append_id" ((p i64)) -> (i64) (attrs noguard)
+      (if (== p 0) (ret -1))
+      (let ((base i64 p) (q i64 p) (at i64 (val->i64 (data "wai_append_names"))) (id i64 0))
+        (while (!= (zext i64 (load i16 (i64->ptr q) 0)) 0)
+          (let ((c i64 (zext i64 (load i16 (i64->ptr q) 0))))
+            (if (or (== c 92) (== c 47)) (set! base (+ q 2))))
+          (set! q (+ q 2)))
+        (while (< id 13)
+          (let ((i i64 0))
+            (while (and (!= (zext i64 (load i8 (i64->ptr (+ at i)) 0)) 10)
+                        (== (zext i64 (load i16 (i64->ptr (+ base (* i 2))) 0))
+                            (zext i64 (load i8 (i64->ptr (+ at i)) 0))))
+              (set! i (+ i 1)))
+            (if (and (== (zext i64 (load i8 (i64->ptr (+ at i)) 0)) 10)
+                     (== (zext i64 (load i16 (i64->ptr (+ base (* i 2))) 0)) 0))
+              (ret id))
+            (while (!= (zext i64 (load i8 (i64->ptr at) 0)) 10) (set! at (+ at 1)))
+            (set! at (+ at 1))
+            (set! id (+ id 1))))
+        (ret -1)))
+    (routine "wai_append_count" ((id i64)) -> (i64) (attrs noguard)
+      (let ((i i64 0) (n i64 0))
+        (while (< i 256)
+          (let ((e ptr (i64->ptr (call "wai_append_entry" i))))
+            (if (and (!= (load i64 e 0) 0) (== (load i64 e 8) id)) (set! n (+ n 1))))
+          (set! i (+ i 1)))
+        (ret n)))
+    (routine "wai_append_track" ((h i64) (id i64) (access i64)) -> () (attrs noguard)
+      (if (or (== h 0) (== h -1) (< id 0)) (ret))
+      (let ((i i64 0))
+        (while (< i 256)
+          (let ((e ptr (i64->ptr (call "wai_append_entry" i))))
+            (if (== (load i64 e 0) 0)
+              (progn (store i64 e 0 h) (store i64 e 8 id) (store i64 e 16 access) (ret))))
+          (set! i (+ i 1))))
+      (call-ext-raw-void "ExitProcess" 0 4)
+      (ret))
+    (routine "wai_append_find" ((h i64)) -> (i64) (attrs noguard)
+      (let ((i i64 0))
+        (while (< i 256)
+          (if (and (!= h 0) (== (load i64 (i64->ptr (call "wai_append_entry" i)) 0) h)) (ret i))
+          (set! i (+ i 1)))
+        (ret -1)))
+    ;; The name and access of a tracked handle, or -1 and 0. The caller holds the lock.
+    (routine "wai_append_seen" ((h i64) (out i64)) -> (i64) (attrs noguard)
+      (let ((at i64 (call "wai_append_find" h)))
+        (store i64 (i64->ptr out) 0 0)
+        (if (< at 0) (ret -1))
+        (let ((e ptr (i64->ptr (call "wai_append_entry" at))))
+          (store i64 (i64->ptr out) 0 (load i64 e 16))
+          (ret (load i64 e 8)))))
+    ;; Its own lock, so that no stand-in can reach a safepoint the import it replaces could not.
+    (routine "wai_append_lock" () -> () (attrs noguard)
+      (let ((lk i64 (sym-addr "wai_append_state")))
+        (while (!= (xchg i64 (i64->ptr lk) 0 1) 0)
+          (let ((n i64 0))
+            (while (and (!= (load-acq i64 (i64->ptr lk) 0) 0) (< n 64)) (spin-hint) (set! n (+ n 1)))
+            (if (== n 64) (call-ext-raw-void "SwitchToThread" 0)))))
+      (ret))
+    ;; Answer with `rc` and error `e`, which the caller read before anything else could move it.
+    (routine "wai_append_done" ((rc i64) (e i64)) -> (i64) (attrs noguard)
+      (store-rel i64 (i64->ptr (sym-addr "wai_append_state")) 0 0)
+      (call-ext-raw-void "SetLastError" 0 e)
+      (ret rc)))
+    (xa-append-fast (xa-wai-append-competition-routines)
+      '(
+    (routine "wai_append_create" ((p i64) (access i64) (share i64) (sa i64) (disp i64) (flags i64) (t i64)) -> (i64)
+      (attrs noguard)
+      (call-void "wai_append_lock")
+      (let* ((id i64 (call "wai_append_id" p)) (e i64 0) (h i64 -1)
+             (writing b1 (!= (and access 1073741824) 0)))
+        (if (and (>= id 0) (>= (call "wai_append_count" id) 8)) (set! e 8)
+          (if (and writing (or (== id 0) (== id 1) (== id 12))) (set! e 5)
+            (if (and writing (== id 2)) (set! e 32)
+              (if (and writing (== id 3)) (set! e 33)))))
+        (if (== e 0)
+          (progn
+            (set! h (call-ext-raw "CreateFileW" 0 p access share sa disp flags t))
+            (set! e (zext i64 (trunc i32 (call-ext-raw "GetLastError" 0))))
+            (call-void "wai_append_track" h id access)
+            (if (and (== id 11) (== disp 1) (!= h -1)
+                     (== (load i64 (i64->ptr (sym-addr "wai_append_state")) 8) 0))
+              (call-void "wai_append_compete" p))))
+        (tailcall "wai_append_done" h e)))
+    (routine "wai_append_reopen" ((h i64) (access i64) (share i64) (flags i64)) -> (i64)
+      (attrs noguard)
+      (call-void "wai_append_lock")
+      (let* ((was i64 (ptr->i64 (alloca 8))) (id i64 (call "wai_append_seen" h was)) (e i64 0) (r i64 -1))
+        (if (and (>= id 0) (>= (call "wai_append_count" id) 8)) (set! e 8)
+          (if (and (or (== id 4) (== id 10) (== id 12)) (== flags 0)) (set! e 5)
+            (if (and (== id 5) (!= (and flags 1073741824) 0)) (set! e 5))))
+        (if (== e 0)
+          (progn
+            (set! r (call-ext-raw "ReOpenFile" 0 h access share flags))
+            (set! e (zext i64 (trunc i32 (call-ext-raw "GetLastError" 0))))
+            (call-void "wai_append_track" r id access)))
+        (tailcall "wai_append_done" r e)))
+    (routine "wai_append_close" ((h i64)) -> (i64) (attrs noguard)
+      (call-void "wai_append_lock")
+      (let* ((was i64 (ptr->i64 (alloca 8))) (id i64 (call "wai_append_seen" h was))
+             (ok i64 (call-ext-raw "CloseHandle" 0 h))
+             (e i64 (zext i64 (trunc i32 (call-ext-raw "GetLastError" 0)))))
+        (if (!= (trunc i32 ok) 0)
+          (progn
+            (let ((at i64 (call "wai_append_find" h)))
+              (if (>= at 0) (store i64 (i64->ptr (call "wai_append_entry" at)) 0 0)))
+            (if (== id 11) (call-void "wai_append_release"))))
+        (tailcall "wai_append_done" ok e)))
+    (routine "wai_append_close_void" ((h i64)) -> () (attrs noguard)
+      (call "wai_append_close" h) (ret))
+    (routine "wai_append_type" ((h i64)) -> (i64) (attrs noguard)
+      (call-void "wai_append_lock")
+      (let* ((access i64 (ptr->i64 (alloca 8))) (id i64 (call "wai_append_seen" h access))
+             (s ptr (i64->ptr (sym-addr "wai_append_state"))))
+        (if (or (and (or (== id 7) (== id 8)) (!= (and (load i64 (i64->ptr access) 0) 1073741824) 0))
+                (and (== id 11) (== (load i64 s 8) 0)))
+          (progn (if (== id 11) (store i64 s 8 1)) (tailcall "wai_append_done" 0 5)))
+        (let* ((r i64 (call-ext-raw "GetFileType" 0 h))
+               (e i64 (zext i64 (trunc i32 (call-ext-raw "GetLastError" 0)))))
+          (tailcall "wai_append_done" r e))))
+    (routine "wai_append_seek" ((h i64) (d i64) (out i64) (m i64)) -> (i64) (attrs noguard)
+      (call-void "wai_append_lock")
+      (let* ((access i64 (ptr->i64 (alloca 8))) (id i64 (call "wai_append_seen" h access)))
+        (if (and (== id 8) (!= (and (load i64 (i64->ptr access) 0) 1073741824) 0))
+          (tailcall "wai_append_done" 0 6))
+        (let* ((r i64 (call-ext-raw "SetFilePointerEx" 0 h d out m))
+               (e i64 (zext i64 (trunc i32 (call-ext-raw "GetLastError" 0)))))
+          (tailcall "wai_append_done" r e))))
+    (routine "wai_append_cut" ((h i64)) -> (i64) (attrs noguard)
+      (call-void "wai_append_lock")
+      (let* ((access i64 (ptr->i64 (alloca 8))) (id i64 (call "wai_append_seen" h access)))
+        (if (== id 6) (tailcall "wai_append_done" 0 112))
+        (let* ((r i64 (call-ext-raw "SetEndOfFile" 0 h))
+               (e i64 (zext i64 (trunc i32 (call-ext-raw "GetLastError" 0)))))
+          (tailcall "wai_append_done" r e))))))))
+
+;; The stand-in for one Win32 name, or nil. A void CloseHandle needs its own, since the signatures differ.
+(def- xa-wai-append-target (kw name)
+  (cond ((and (eq kw 'call-ext-raw-void) (equal name "CloseHandle")) "wai_append_close_void")
+        ((not (eq kw 'call-ext-raw)) nil)
+        ((equal name "CreateFileW") "wai_append_create")
+        ((equal name "ReOpenFile") "wai_append_reopen")
+        ((equal name "CloseHandle") "wai_append_close")
+        ((equal name "GetFileType") "wai_append_type")
+        ((equal name "SetFilePointerEx") "wai_append_seek")
+        ((equal name "SetEndOfFile") "wai_append_cut")
+        (t nil)))
+
+;; Retarget the six calls in one form. `(call-ext-raw NAME 0 args)` loses the 0 that only an import needs, and every
+;; other node keeps its shape, dotted pairs included.
+(def- xa-wai-append-rewrite (x)
+  (if (not (pairp x)) x
+    (let ((to (and (pairp (cdr x)) (stringp (cadr x)) (xa-wai-append-target (car x) (cadr x)))))
+      (if to
+        (cons (if (eq (car x) 'call-ext-raw-void) 'call-void 'call)
+          (cons to (xa-wai-append-rewrite (cddr (cdr x)))))
+        (cons (xa-wai-append-rewrite (car x)) (xa-wai-append-rewrite (cdr x)))))))
+
+;; Retarget a form list, keeping its order.
+(def- xa-wai-append-forms (fs acc)
+  (if (null fs) (reverse acc) (xa-wai-append-forms (cdr fs) (cons (xa-wai-append-rewrite (car fs)) acc))))
+
+;; Zero quads for the state, as data IR.
+(def- xa-wai-append-zeros (n acc) (if (fx<= n 0) acc (xa-wai-append-zeros (fx- n 1) (cons '(46 0) acc))))
+
+;; The full manifest with the six calls retargeted and the stand-ins beside them. Rewriting has to change something:
+;; a renamed call would otherwise leave a suite testing Wine alone and still passing.
+(def- xa-wai-append-manifest (man)
+  (let* ((forms (xa-wai-append-forms (nth 1 man) nil))
+         (sigs (xa-acr-parse-sigs
+                 (cat "wai_append_entry:i:i wai_append_id:i:i wai_append_count:i:i wai_append_track:iii: "
+                   "wai_append_find:i:i wai_append_seen:ii:i wai_append_lock:: wai_append_done:ii:i "
+                   "wai_append_compete:i: wai_append_release:: wai_append_create:iiiiiii:i wai_append_reopen:iiii:i wai_append_close:i:i "
+                   "wai_append_close_void:i: wai_append_type:i:i wai_append_seek:iiii:i wai_append_cut:i:i"))))
+    (if (equal forms (nth 1 man)) (error "win64-acr-build: append-faults retargeted nothing"))
+    (xa-acr-mk-manifest (nth 0 man) (xa-append-fast forms (xa-wai-append-routines))
+      (xa-append-fast (nth 2 man) sigs) (nth 3 man) (nth 4 man) (nth 5 man)
+      (xa-append-fast (nth 6 man) (cons '(50) (cons '(0 "wai_append_state") (xa-wai-append-zeros 772 nil))))
+      (cons "wai_append_state" (nth 7 man)) (nth 8 man))))
+
 ;; Returns the rewritten units, with the stubs of `name` as one more unit.
 (def- xa-wai-units (us name)
   (let ((add (lambda (xs ir) (xa-append-fast xs (list (vec "wai" 'flat (xa-norm-insts (reverse ir))))))))
@@ -247,13 +486,15 @@
        (add (xa-wai-rules us '(("recvfrom" "wai_batch_recv" "rt_acr_win_udp_drain")
                              ("rt_pal_mmap_anon_raw" "wai_batch_alloc" "rt_acr_udp_recv_batch")))
             (xa-wai-batch-reset (xa-wai-fail "wai_batch_alloc" "rt_pal_mmap_anon_raw" 0 nil nil))))
+      ((equal name "append-faults") us)
       (t (error (cat "win64-acr-build: unknown injection " name))))))
 
 ;; Compile one source with manifest `man` like xa-acr-compile-win64-obj, with an injection between verification and
 ;; encoding.
 (def- xa-wai-compile (forms o2 man name) (!jit !io !try)
   (let* ((td (xa-tgt-lookup "win64"))
-         (r (xa-acr-win64-units forms td o2 65536 "off" nil man (xa-acr-win-fiber-ir)))
+         (r (xa-acr-win64-units forms td o2 65536 "off" nil
+              (if (equal name "append-faults") (xa-wai-append-manifest man) man) (xa-acr-win-fiber-ir)))
          (lk (car r))
          (imports (xa-acr-coff-imports)))
     (xa-acr-coff-finish td

@@ -1157,8 +1157,9 @@ let ((held i64 (load i64 (i64->ptr s) 448))) (if (and (!= held 0) (< (load i64 (
 ;;; bit 19, sockets use odd generations. No scan, generation wrap or socket
 ;;; fallback. Keep the process table until all dirty workers and potential users have joined.
 
-;; Allocate the close obligation before offering a provisional open. Only the submitter can
-;; release-publish its id. On abandonment the same reservation guarantees a slow-lane close.
+;; Allocate the close obligation before offering a provisional open, which the open now does
+;; before it opens a path. Only the submitter can release-publish its id. On abandonment the
+;; same reservation guarantees a slow-lane close.
 (def- xa-acr-win-dio-files ()
   (xa-std-parse-lisp
 "(routine \"rt_acr_win_dio_table\" () -> (i64) (attrs noguard) (let* ((sp ptr (i64->ptr (sym-addr
@@ -1509,6 +1510,12 @@ r) (call-void \"rt_acr_win_dio_complete\" r rc))))))"))
 
 ;; GetLastError must be captured before any other Win32 call or fiber switch. An unexpected
 ;; zero cannot turn a failed BOOL into success. Preserve an earlier failure across close.
+;; disk answers 1 for a disk file, 0 for a stream and -errno when it cannot tell. GetFileType
+;; (32768, FILE_TYPE_REMOTE, is a flag beside the type) answers 0 both for a device without a
+;; type and when it fails, so clear LastError first and fail on an error: the HANDLE may be a
+;; disk file, and a stream writer would overwrite that from offset zero. The one exception
+;; cannot be a disk file. A seek by nothing from FILE_CURRENT is an invalid function (error 1)
+;; only without a file pointer, and Wine fails GetFileType on every mailslot.
 (def- xa-acr-win-dio-native ()
   (xa-std-parse-lisp
 "(routine \"rt_acr_win_dio_errno\" () -> (i64) (attrs noguard) (let ((e i64 (zext i64 (trunc i32
@@ -1517,13 +1524,16 @@ r) (call-void \"rt_acr_win_dio_complete\" r rc))))))"))
 (== (zext i64 (trunc i32 ok)) 0) (tailcall \"rt_acr_win_dio_errno\")) (ret 0)) (routine
 \"rt_acr_win_dio_close\" ((h i64) (rc i64)) -> (i64) (attrs noguard) (let ((err i64 (call
 \"rt_acr_win_dio_bool\" (call-ext-raw \"CloseHandle\" 0 h)))) (ret (if (!= rc 0) rc err)))) (routine
-\"rt_acr_win_dio_disk\" ((h i64)) -> (i64) (attrs noguard) (if (!= (zext i64 (trunc i32 (call-ext-raw
-\"GetFileType\" 0 h))) 1) (ret -22)) (ret 0)) (routine \"rt_acr_win_dio_metadata\" ((r i64) (path i64)
-(op i64)) -> (i64) (attrs noguard) (let* ((bi i64 (ptr->i64 (alloca 48))) (rc i64 (call
-\"rt_win_stat_wide\" path (if (== op 10) 1 0) bi))) (if (!= rc 0) (ret rc)) (let* ((b ptr (i64->ptr bi))
-(p ptr (i64->ptr r)) (mode i64 (zext i64 (load i32 b 0))) (ty i64 (and mode 61440))) (if (or (== ty 4096)
-(== ty 8192)) (ret -22)) (store i64 p 64 mode) (store i64 p 72 (load i64 b 8)) (store i64 p 80 (load i64
-b 16)) (ret 0))))"))
+\"rt_acr_win_dio_disk\" ((h i64)) -> (i64) (attrs noguard) (call-ext-raw-void \"SetLastError\" 0 0) (let
+((ty i64 (and (zext i64 (trunc i32 (call-ext-raw \"GetFileType\" 0 h))) 32767))) (if (!= ty 0) (ret (if
+(== ty 1) 1 0))) (if (== (zext i64 (trunc i32 (call-ext-raw \"GetLastError\" 0))) 0) (ret 0)) (let ((err
+i64 (call \"rt_acr_win_dio_errno\"))) (if (!= (zext i64 (trunc i32 (call-ext-raw \"SetFilePointerEx\" 0 h
+0 0 1))) 0) (ret err)) (ret (if (== (zext i64 (trunc i32 (call-ext-raw \"GetLastError\" 0))) 1) 0 err)))))
+(routine \"rt_acr_win_dio_metadata\" ((r i64) (path i64) (op i64)) -> (i64) (attrs noguard) (let* ((bi i64
+(ptr->i64 (alloca 48))) (rc i64 (call \"rt_win_stat_wide\" path (if (== op 10) 1 0) bi))) (if (!= rc 0)
+(ret rc)) (let* ((b ptr (i64->ptr bi)) (p ptr (i64->ptr r)) (mode i64 (zext i64 (load i32 b 0))) (ty i64
+(and mode 61440))) (if (or (== ty 4096) (== ty 8192)) (ret -22)) (store i64 p 64 mode) (store i64 p 72
+(load i64 b 8)) (store i64 p 80 (load i64 b 16)) (ret 0))))"))
 
 ;; A bounded read-bytes does one read; read-file loops through positive short results. Every
 ;; byte and DWORD count is worker-owned. No native call can retain the parked wrapper's scratch.
@@ -1549,30 +1559,197 @@ off) cnt (ptr->i64 nw) 0))) 0) (tailcall \"rt_acr_win_dio_errno\")) (let ((sent 
 dup) 0 0 2))) 0) (tailcall \"rt_acr_win_dio_errno\")) (let ((out i64 (load i64 dup 0))) (tailcall
 \"rt_acr_win_dio_close\" out (call \"rt_acr_win_dio_std_write\" out buf n)))))"))
 
-;; OPEN_ALWAYS or OPEN_EXISTING first, then truncate a checked disk handle. FILE_APPEND_DATA
-;; without FILE_WRITE_DATA gives kernel append semantics. Never emulate append with a seek.
+;; Append is a disk property, so classify the HANDLE rather than the path. The path policy
+;; keeps its local names, but a link among them can lead to a named pipe, a mailslot, NUL or a
+;; console, and FILE_APPEND_DATA opens a pipe and then denies every write, because the bit
+;; means FILE_CREATE_PIPE_INSTANCE there. The scope stays narrow on purpose. An open that
+;; could meet a stream asks for ordinary access first, no open truncates by disposition, and
+;; only a write-only append (mode 1 with the append bit, which is also append-file) may
+;; keep a stream. A plain open, a
+;; read-only append, a read-write append, read-file and write-file all refuse a stream with
+;; -22, exactly as the disk check they replace did, so no ACR descriptor can block a dirty
+;; worker in a pipe read and no read has to tell a broken pipe from the end of a file.
+;; A stream ignores truncation, as a FIFO does on Linux, and an exclusive create still acts
+;; on a link in the last component itself and refuses a device rather than reporting a new file. Opening the path
+;; again would be no way to learn any of this, since the first open takes the only pipe
+;; instance and closing it leaves that instance busy until the server disconnects it.
+;; An fd-open reserves its slot and its preallocated close before CreateFileW sees the
+;; path, and a failure withdraws that unpublished reservation. A full table therefore answers
+;; -24 without truncating a file, creating one, or connecting to the only instance of a pipe,
+;; which is also the order Linux gives an exhausted descriptor table. The price is that -24
+;; and -12 now come before a missing or denied path.
+;; A disk file that may append is reopened first and cut afterwards, unless an exclusive
+;; create made it: that handle is brand-new, so the create itself asks for append access and
+;; no reopen can strand an empty file behind a failure. Otherwise ReOpenFile trades the file
+;; in hand for FILE_APPEND_DATA with SYNCHRONIZE (1048580, plus GENERIC_READ read-write),
+;; with no FILE_WRITE_DATA, whose appends the kernel makes atomic on a local disk, and it
+;; keeps a log that was renamed meanwhile instead of making an empty file at its old name.
+;; SetEndOfFile then cuts through the first HANDLE, which still stands at offset zero and
+;; still may write, before that HANDLE closes. A file made read-only between the two calls
+;; therefore fails the open with its contents intact, where cutting first would have
+;; destroyed them. Every exclusive create asks for DELETE (65536) in that same CreateFileW,
+;; so a failure after it -- an unknown type, say -- deletes the file through the handle in
+;; hand, never through its name and never through a second open. Reopening for DELETE would
+;; come too late, since another program that opened the new file meanwhile without
+;; FILE_SHARE_DELETE makes that reopen fail with a sharing violation and a retry then meets
+;; the empty file. With DELETE held from the start, Windows refuses such an opener itself,
+;; and an opener that does share deletion cannot stop the disposition. A swapped name cannot
+;; redirect the delete either. The price is real, though: permissions that let the caller make
+;; a file but not delete it now refuse an exclusive create, and while the descriptor lives
+;; other programs can open the file only if they share deletion. The disposition call itself
+;; stays best effort, so a file system that refuses it can still leave the empty file. That
+;; cleanup is exclusive to CREATE_NEW. An append that creates a file without the exclusive
+;; flag (flags 37 and 53, which is also append-file) can leave an empty file when the reopen
+;; for append access is denied. No write here ever seeks, so nothing can
+;; overwrite what another writer appended. The descriptor records the access of the HANDLE
+;; it keeps, append bit included, because positional I/O reopens that HANDLE with the
+;; recorded mask and tests the bit.
+;; Permissions may grant appending without writing, as they often do on a log file, and that
+;; denial is the one refusal worth a second open. append_only runs only on Win32 error 5,
+;; read from GetLastError while the path is still whole, since rt_win_path_errno cuts a path
+;; down to a parent on error 3 and sharing violations also map to -13. It does not ask the
+;; path for append access. A server-only pipe denies GENERIC_WRITE with error 5 too, and
+;; FILE_APPEND_DATA would connect to its only instance and leave it broken, and even an
+;; access-0 open that follows the link connects. An access-0 handle of the reparse point
+;; itself (FILE_FLAG_OPEN_REPARSE_POINT with FILE_FLAG_BACKUP_SEMANTICS, 35651584) connects
+;; to nothing, so append_only keeps only a disk file that is neither a reparse point nor a
+;; directory and reopens that handle rather than the path. An append-only file behind a link
+;; in the last component therefore keeps its -13, which is the price of not taking a pipe the
+;; caller was refused in that case. The flag covers only the last component, though.
+;; Through an intermediate directory link to the pipe namespace the last name is the pipe
+;; itself, so the access-0 probe can still connect to a refused pipe and use up its only
+;; instance. The disk check this replaced had the same exposure.
 (def- xa-acr-win-dio-open ()
-  (xa-std-parse-lisp
-"(routine \"rt_acr_win_dio_open\" ((r i64) (path i64) (op i64) (flags i64)) -> (i64) (attrs noguard) (if
-(!= op 26) (set! flags (if (== op 1) 0 (if (== op 3) 37 21)))) (if (!= (and flags -64) 0) (ret -38))
-(let* ((mode i64 (and flags 3)) (truncating b1 (!= (and flags 16) 0)) (append_p b1 (and (!= mode 0) (!=
-(and flags 32) 0))) (disp i64 (if (== (and flags 4) 0) 3 (if (== (and flags 8) 0) 4 1))) (access i64 (or
-(if (== mode 1) 0 2147483648) (if (== mode 0) 0 (if append_p 1048580 1073741824))))) (if (or (== mode 3)
-(and (== mode 0) truncating)) (ret -22)) (if (and truncating append_p) (ret -38)) (let ((h i64
-(call-ext-raw \"CreateFileW\" 0 path access 7 0 disp (if (== disp 1) 2097280 128) 0))) (if (== h -1)
-(tailcall \"rt_win_path_errno\" path)) (let ((rc i64 (call \"rt_acr_win_dio_disk\" h))) (if (and (== rc
-0) truncating) (set! rc (call \"rt_acr_win_dio_bool\" (call-ext-raw \"SetEndOfFile\" 0 h)))) (if (== rc
-0) (if (== op 26) (progn (set! rc (call \"rt_acr_win_dio_offer\" r h access)) (if (== rc 0) (ret 0))) (if (== op
-1) (set! rc (call \"rt_acr_win_dio_read\" r h 0 1)) (set! rc (call \"rt_acr_win_dio_write\" h (load i64
-(i64->ptr r) 32) (load i64 (i64->ptr r) 40)))))) (tailcall \"rt_acr_win_dio_close\" h rc))))) (routine
-\"rt_acr_win_dio_fd\" ((r i64) (op i64)) -> (i64) (attrs noguard) (let* ((p ptr (i64->ptr r)) (slot i64
-(load i64 p 136)) (n i64 (load i64 p 40)) (fd i64 (load i64 p 48))) (if (and (== op 29) (or (== fd 1) (==
-fd 2))) (tailcall \"rt_acr_win_dio_std\" fd (load i64 p 32) n)) (if (and (== op 24) (u<= fd 2)) (tailcall
-\"rt_pal_sys_fsync\" fd)) (if (== op 36) (tailcall \"rt_acr_win_dio_allocate\" slot fd n)) (if (== slot 0) (ret -9)) (let ((h i64 (load i64 (i64->ptr slot) 8))) (if (==
-op 27) (tailcall \"rt_acr_win_dio_close_file\" r h)) (if (== op 24) (tailcall \"rt_win_flush\" h)) (if (== op
-28) (tailcall \"rt_acr_win_dio_read\" r h n 0)) (if (== op 29) (tailcall \"rt_acr_win_dio_write\" h (load i64 p 32)
-n)) (if (== op 37) (tailcall \"rt_acr_win_dio_ring_write\" r slot h))
-(tailcall \"rt_acr_win_dio_positioned\" r h op))))"))
+  '((routine "rt_acr_win_dio_append_only" ((path i64) (app i64)) -> (i64)
+      (attrs noguard)
+      (let ((h i64 (call-ext-raw "CreateFileW" 0 path 0 7 0 3 35651584 0)) (ip ptr (alloca 56)))
+        (if (== h -1) (ret -13))
+        (if (or (== (trunc i32 (call-ext-raw "GetFileInformationByHandle" 0 h (ptr->i64 ip))) 0)
+                (!= (and (zext i64 (load i32 ip 0)) 1040) 0)
+                (!= (call "rt_acr_win_dio_disk" h) 1))
+          (tailcall "rt_acr_win_dio_close" h -13))
+        (let ((rw i64 (call-ext-raw "ReOpenFile" 0 h app 7 0)))
+          (if (== rw -1) (tailcall "rt_acr_win_dio_close" h (call "rt_acr_win_dio_errno")))
+          (let ((rc i64 (call "rt_acr_win_dio_close" h 0)))
+            (if (!= rc 0) (tailcall "rt_acr_win_dio_close" rw rc))
+            (ret rw)))))
+    ;; Give back a reservation whose id was never published, so its next id still stands.
+    ;; The close request goes with it, and the request keeps neither slot nor id, because a
+    ;; completion that saw either would read a failure as an open file.
+    (routine "rt_acr_win_dio_withdraw" ((r i64)) -> ()
+      (attrs noguard)
+      (let ((s i64 (sym-addr "acr_win_dio")) (slot i64 (load i64 (i64->ptr r) 136)) (close_r i64 0))
+        (call-void "rt_spin_lock" s)
+        (set! close_r (load i64 (i64->ptr slot) 16))
+        (store i64 (i64->ptr slot) 8 0)
+        (store i64 (i64->ptr slot) 16 0)
+        (store i64 (i64->ptr slot) 56 (load i64 (i64->ptr s) 32))
+        (store i64 (i64->ptr s) 32 slot)
+        (store i64 (i64->ptr r) 136 0)
+        (store i64 (i64->ptr r) 56 0)
+        (call-void "rt_spin_unlock" s)
+        (call-void "rt_acr_win_dio_drop" close_r)
+        (ret)))
+    ;; Delete a file an exclusive create just made, through the HANDLE that made it. The
+    ;; create asked for DELETE, so no second open stands between here and the disposition for
+    ;; another program's sharing mode to refuse. FileDispositionInfoEx (21, flags 19) frees
+    ;; the name at once and may ignore a read-only attribute; older systems only have class 4.
+    ;; Best effort throughout, since the failure that brought us here is the answer either
+    ;; way, and the caller still closes the handle.
+    (routine "rt_acr_win_dio_delete_created" ((h i64)) -> ()
+      (attrs noguard)
+      (let ((ip i64 (ptr->i64 (alloca 8))))
+        (store i32 (i64->ptr ip) 0 (trunc i32 19))
+        (if (== (trunc i32 (call-ext-raw "SetFileInformationByHandle" 0 h 21 ip 4)) 0)
+          (let ((e i64 (call "rt_acr_win_dio_errno")))
+            (if (or (== e -22) (== e -5))
+              (progn
+                (store i32 (i64->ptr ip) 0 (trunc i32 1))
+                (call-ext-raw "SetFileInformationByHandle" 0 h 4 ip 1)))))
+        (ret)))
+    (routine "rt_acr_win_dio_open" ((r i64) (path i64) (op i64) (flags i64)) -> (i64)
+      (attrs noguard)
+      (if (!= op 26) (set! flags (if (== op 1) 0 (if (== op 3) 37 21))))
+      (if (!= (and flags -64) 0) (ret -38))
+      (let* ((mode i64 (and flags 3)) (truncating b1 (!= (and flags 16) 0))
+             (append_p b1 (and (!= mode 0) (!= (and flags 32) 0)))
+             (disp i64 (if (== (and flags 4) 0) 3 (if (== (and flags 8) 0) 4 1)))
+             (cut b1 (and truncating (!= disp 1)))
+             (access i64 (or (if (== mode 1) 0 2147483648) (if (== mode 0) 0 1073741824)))
+             (app i64 (or (if (== mode 2) 2147483648 0) 1048580))
+             ;; CREATE_NEW doesn't follow a link in the last component, so an append may ask
+             ;; for appends now, and every exclusive create asks for DELETE (65536) with it.
+             ;; An intermediate link isn't covered, which is why the handle still gets
+             ;; classified below before anything keeps it.
+             (first i64 (or (if (and append_p (== disp 1)) app access)
+                            (if (== disp 1) 65536 0)))
+             (attrs i64 (if (== disp 1) 2097280 128)) (granted i64 first) (only i64 0) (rc i64 0)
+             (created i64 0) (h i64 0))
+        (if (or (== mode 3) (and (== mode 0) truncating)) (ret -22))
+        ;; The slot and its close come first, before CreateFileW does. The reservation holds no
+        ;; HANDLE yet and its id stays unpublished, so nobody else can reach the slot.
+        (if (== op 26)
+          (progn (set! rc (call "rt_acr_win_dio_offer" r 0 0)) (if (!= rc 0) (ret rc))))
+        (set! h (call-ext-raw "CreateFileW" 0 path first 7 0 disp attrs 0))
+        (if (== h -1)
+          (progn
+            (set! h 0)
+            (let ((e i64 (zext i64 (trunc i32 (call-ext-raw "GetLastError" 0)))))
+              (if (and (== e 5) append_p (not cut) (!= disp 1))
+                (progn
+                  (set! h (call "rt_acr_win_dio_append_only" path app))
+                  (if (and (< h 0) (> h -4096)) (progn (set! rc h) (set! h 0))
+                    (progn (set! only 1) (set! granted app))))
+                (progn (call-ext-raw-void "SetLastError" 0 e) (set! rc (call "rt_win_path_errno" path))))))
+          (if (== disp 1) (set! created 1)))
+        (if (and (== rc 0) (== only 0))
+          (let ((d i64 (call "rt_acr_win_dio_disk" h)))
+            (if (< d 0) (set! rc d)
+              (if (== d 0) (if (not (and append_p (== mode 1) (!= disp 1))) (set! rc -22))
+                (if (and append_p (!= disp 1))
+                  (let ((rw i64 (call-ext-raw "ReOpenFile" 0 h app 7 0)))
+                    (if (== rw -1) (set! rc (call "rt_acr_win_dio_errno"))
+                      (progn
+                        (if cut (set! rc (call "rt_acr_win_dio_bool" (call-ext-raw "SetEndOfFile" 0 h))))
+                        (set! rc (call "rt_acr_win_dio_close" h rc))
+                        (set! h rw)
+                        (set! granted app))))
+                  (if cut (set! rc (call "rt_acr_win_dio_bool" (call-ext-raw "SetEndOfFile" 0 h)))))))))
+        (if (== rc 0)
+          (if (== op 26)
+            (let ((slot i64 (load i64 (i64->ptr r) 136)))
+              (store i64 (i64->ptr (load i64 (i64->ptr slot) 16)) 176 granted)
+              (store i64 (i64->ptr slot) 8 h)
+              (ret 0))
+            (if (== op 1) (set! rc (call "rt_acr_win_dio_read" r h 0 1))
+              (set! rc (call "rt_acr_win_dio_write" h (load i64 (i64->ptr r) 32)
+                            (load i64 (i64->ptr r) 40))))))
+        (if (!= h 0)
+          (progn
+            (if (and (!= rc 0) (!= created 0)) (call-void "rt_acr_win_dio_delete_created" h))
+            (set! rc (call "rt_acr_win_dio_close" h rc))))
+        (if (== op 26) (call-void "rt_acr_win_dio_withdraw" r))
+        (ret rc)))
+    (routine "rt_acr_win_dio_fd" ((r i64) (op i64)) -> (i64)
+      (attrs noguard)
+      (let* ((p ptr (i64->ptr r)) (slot i64 (load i64 p 136)) (n i64 (load i64 p 40))
+             (fd i64 (load i64 p 48)))
+        (if (and (== op 29) (or (== fd 1) (== fd 2))) (tailcall "rt_acr_win_dio_std" fd (load i64 p 32) n))
+        (if (and (== op 24) (u<= fd 2)) (tailcall "rt_pal_sys_fsync" fd))
+        (if (== op 36) (tailcall "rt_acr_win_dio_allocate" slot fd n))
+        (if (== slot 0) (ret -9))
+        (let ((h i64 (load i64 (i64->ptr slot) 8)))
+          (if (== op 27) (tailcall "rt_acr_win_dio_close_file" r h))
+          ;; A pipe has no buffers of its own to flush, and stock answers -22 for one.
+          (if (== op 24)
+            (let ((d i64 (call "rt_acr_win_dio_disk" h)))
+              (if (< d 0) (ret d))
+              (if (== d 0) (ret -22))
+              (tailcall "rt_win_flush" h)))
+          (if (== op 28) (tailcall "rt_acr_win_dio_read" r h n 0))
+          (if (== op 29) (tailcall "rt_acr_win_dio_write" h (load i64 p 32) n))
+          (if (== op 37) (tailcall "rt_acr_win_dio_ring_write" r slot h))
+          (tailcall "rt_acr_win_dio_positioned" r h op))))))
 
 ;; ReOpenFile gives each descriptor a separate overlapped HANDLE without re-resolving its path.
 ;; Some file systems refuse reopening a delete-pending file. The descriptor FIFO then keeps the
@@ -1675,8 +1852,19 @@ n)) (if (== op 37) (tailcall \"rt_acr_win_dio_ring_write\" r slot h))
       (if (== op 33)
         (if (!= (call "rt_acr_win_dio_unmap" res) 0) (call "rt_acr_win_wait_fatal"))
         (if (!= (call "rt_acr_win_dio_has_buf" op) 0) (call-void "rt_acr_win_dio_free" res))))
+    ;; A stream descriptor has no offset, no view and no length of its own. Positional
+    ;; transfers answer -29 and a map -22, as Linux and stock Win64 do for a pipe, while
+    ;; fd-size answers the 0 their stat gives rather than the bytes Wine has buffered. The
+    ;; type comes from the HANDLE each time, so nothing has to be remembered beside it, and
+    ;; a handle whose type cannot be learned is refused rather than guessed. fd-mmap-len
+    ;; needs no case of its own, because a refused map publishes no view to measure.
     (routine "rt_acr_win_dio_positioned" ((r i64) (h i64) (op i64)) -> (i64)
       (attrs noguard)
+      (let ((d i64 (call "rt_acr_win_dio_disk" h)))
+        (if (< d 0) (ret d))
+        (if (== d 0)
+          (if (== op 34) (progn (store i64 (i64->ptr r) 64 0) (ret 0))
+            (ret (if (== op 33) -22 -29)))))
       (if (== op 33) (tailcall "rt_acr_win_dio_map" r h))
       (if (== op 34) (tailcall "rt_acr_win_dio_file_size" h (+ r 64)))
       (let* ((p ptr (i64->ptr r)) (n i64 (load i64 p 40)) (off i64 (load i64 p 176))
@@ -1777,7 +1965,7 @@ r)) (path i64 (load i64 p 24)) (off i64 (load i64 p 192)) (cnt i64 (load i64 p 2
 i64 (i64->ptr r) 24 x) (call-void \"rt_acr_win_dio_free\" path))) (let ((h i64 (call-ext-raw
 \"CreateFileW\" 0 x 2147483648 7 0 3 128 0)) (rc i64 0)) (if (== h -1) (tailcall \"rt_win_path_errno\" x))
 (store i64 (i64->ptr r) 48 h) (if (== (load-acq i64 (i64->ptr r) 104) 0) (ret -125)) (set! rc (call
-\"rt_acr_win_dio_disk\" h)) (if (== rc 0) (set! rc (call
+\"rt_acr_win_dio_disk\" h)) (if (== rc 1) (set! rc 0) (if (== rc 0) (set! rc -22))) (if (== rc 0) (set! rc (call
 \"rt_win_stat_handle\" h 0 st))) (if (!= rc 0) (ret rc)) (let ((mode i64 (zext i64 (load i32 (i64->ptr st)
 0))) (size i64 (load i64 (i64->ptr st) 8))) (if (or (!= (and mode 61440) 32768) (< size 0) (>= size
 1152921504606846976) (> off size) (and (>= cnt 0) (> cnt (- size off)))) (ret -22)) (store i64 (i64->ptr
@@ -1958,6 +2146,11 @@ rc 0) (set! rc (call \"rt_acr_win_dio_xread\" r))) (if (== rc 0)
       (if (== slot 0)
         (ret (if (or (== (call "rt_win_fd_kind" fd) 2) (!= (call "rt_acr_win_net_live" fd) 0)) -19 -9)))
       (let* ((p ptr (i64->ptr slot)) (flags i64 (load i64 p 56)) (h i64 (load i64 p 8)))
+        ;; A reservation needs a disk file, and the append path below would reopen a pipe
+        ;; for writing. A stream answers -29, as a standard pipe does.
+        (let ((d i64 (call "rt_acr_win_dio_disk" h)))
+          (if (< d 0) (ret d))
+          (if (== d 0) (ret -29)))
         (if (== (and flags 3) 0) (ret -9))
         (let* ((append_only i64 (and flags 32))
                (e i64 (call "rt_acr_win_dio_alloc_file" h end append_only)))

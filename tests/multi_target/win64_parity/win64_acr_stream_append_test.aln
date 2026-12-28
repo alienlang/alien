@@ -1,0 +1,218 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
+;;; tests/multi_target/win64_parity/win64_acr_stream_append_test.aln -- ACR appends to streams on Win64
+;;; The ACR dirty-I/O open used to ask CreateFileW for FILE_APPEND_DATA and then refuse every
+;;; HANDLE that wasn't a disk file, so a link to a named pipe, a mailslot or NUL opened nothing,
+;;; and it refused a disk append with truncation outright. Now an fd-open reserves its slot
+;;; before CreateFileW sees the path, the open classifies the HANDLE it got, and only a
+;;; write-only append may keep a stream. A disk file is reopened for kernel appends first and
+;;; cut afterwards, so a reopen that fails keeps the file, and an exclusive create asks for
+;;; append access itself rather than leaving an empty file behind a failure.
+;;; This suite runs that live at -O1 and -O2, in three parts.
+;;;   - A stock server serves single-instance pipes and mailslots behind links, which rules out
+;;;     opening a pipe path twice, while the ACR client appends to them, meets every refusal a
+;;;     plain or readable open still gets, appends one log from eight actors at once, and repeats
+;;;     the disk appends that must not move. It fills the descriptor table first, because a pipe
+;;;     a full table refuses has to still be serving afterwards. The server reads back every byte, and it opens the
+;;;     server-only pipe the client was refused to prove the refusal consumed nothing.
+;;;   - One positional program runs unchanged under ACR on Linux and on Win64. fd-pwrite on an
+;;;     append descriptor appends on both, and the 128-row flag matrix at its end has to agree
+;;;     row for row wherever the flags mean something.
+;;;   - The test-only builder stands in for six Win32 calls, which reaches what Wine cannot make
+;;;     on its own: an append-only ACL, a reopen that fails before a truncation, a disk file whose
+;;;     type cannot be learned, an exclusive create that fails after it made the file while
+;;;     competing readers hold it, and handle leaks on each of those paths.
+;;; Device and namespace names themselves stay refused by the path policy, so the streams arrive
+;;; the way a program can really reach them.
+;;; Usage: build/alien-run --lib-dir lib --lib-dir tests/multi_target tests/multi_target/win64_parity/win64_acr_stream_append_test.aln [--no-skip]
+;;; Env: WIN64_LINK (executable run as `$WIN64_LINK <obj> <exe> [<obj>]`), WIN64_RUN (Windows program runner,
+;;; else `wine` on PATH), WINEPREFIX, TMPDIR (parent of the private scratch
+;;; directory). Without a linker or a runner the live checks skip, and the compiles and their imports still
+;;; run. --no-skip turns a skip into a failure, and so does ALIEN_NO_SKIP=1 except with CI=true: hosted
+;;; runners have neither tool, and their workflow exports ALIEN_NO_SKIP=1 for every suite.
+
+(import sh :as sh)
+(import str :as s)
+(import mt_test_helpers :only (exec-argv exec-sh sh-single-quote env-or which-or-empty tally3-check tally3-skip-reason no-skip-strict-mode-p))
+
+;; Directory of the programs.
+(def- fixtures () -> str "tests/multi_target/fixtures/win64_acr_stream_append")
+
+;; Win32 calls the ACR client must import. Without them a stream can't be told from a disk file,
+;; a disk file can't get append access after its type is known, and an append-only file can't be
+;; told from a link without following it.
+(def- win32-calls () -> (list str)
+  (list "CreateFileW" "GetFileType" "SetLastError" "SetFilePointerEx" "SetEndOfFile" "ReOpenFile"
+        "GetFileInformationByHandle" "SetFileInformationByHandle"))
+
+;; Names from calls that object text o doesn't mention.
+(def- missing-calls ((o str) (calls (list str)) (acc (list str))) -> (list str)
+  (if (null calls) acc
+    (missing-calls o (cdr calls)
+      (if (s/contains o (cat (car calls) (bytes-byte 0))) acc (cons (car calls) acc)))))
+
+;; Whether a check that could not run fails the suite. Only --no-skip on the command line does on a hosted runner.
+(def- skips-fail-p () -> bool (!io !exec)
+  (or (not (null (member "--no-skip" (sys-argv))))
+      (and (no-skip-strict-mode-p) (not (equal (env-or "CI" "") "true")))))
+
+;; Report a check that could not run: a visible skip, or a failure when skips aren't allowed.
+(def- missing ((st (list i64)) (name str) (why str)) -> (list i64) (!io !exec)
+  (if (skips-fail-p) (tally3-check st (cat name ": " why) nil) (tally3-skip-reason st name why)))
+
+;; Run a command and say whether it worked, printing its errors when it didn't.
+(def- worked ((r (list any))) -> bool !io
+  (if (fx= (nth 0 r) 0) t (progn (print (cat "    " (nth 1 r) (nth 2 r))) nil)))
+
+;; Compile one fixture at opt for Win64. The server stays stock, because only stock may call Win32.
+(def- compile-one ((dir str) (opt str) (name str) (acr bool)) -> bool (!io !exec)
+  (worked (exec-argv (append (list "./build/alien" "--lib-dir" "lib" opt)
+                             (if acr (list "--acr") nil)
+                             (list "--target" "x86-64-pc-windows-msvc" "--file" (cat (fixtures) "/" name ".aln")
+                                   "--out-obj" (cat dir "/" name opt ".obj"))))))
+
+;; Link the client and the server and run them against each other in an empty directory. The server
+;; starts first and makes `ready`; `done` goes in after the client whatever happened, so a client
+;; that failed early can't leave the server waiting for it.
+(def- run-pair ((dir str) (opt str) (link str) (run str)) -> (list any) (!io !exec)
+  (let* ((srv (cat dir "/server" opt ".exe")) (cli (cat dir "/client" opt ".exe")) (d (cat dir "/w" opt))
+         (a (exec-argv (list link (cat dir "/server" opt ".obj") srv)))
+         (b (exec-argv (list link (cat dir "/client" opt ".obj") cli))))
+    (if (not (and (fx= (nth 0 a) 0) (fx= (nth 0 b) 0)))
+      (list 1 "" (cat (nth 2 a) (nth 2 b)))
+      (exec-sh
+        (cat "mkdir -p " (sh-single-quote d) " && cd " (sh-single-quote d) " || exit 125; "
+             "timeout 240 " (sh-single-quote run) " " (sh-single-quote srv) " >server.out 2>server.err & p=$!; "
+             "i=0; while [ ! -f ready ] && [ $i -lt 600 ]; do sleep 0.1; i=$((i+1)); done; "
+             "timeout 180 " (sh-single-quote run) " " (sh-single-quote cli) " >client.out 2>client.err; rc=$?; "
+             "printf x > done; wait $p; src=$?; cat client.out server.out; cat client.err server.err >&2; "
+             "[ $rc -eq 0 ] && [ $src -eq 0 ]")))))
+
+;; Run one program in a fresh directory below dir, after the shell commands in setup, which may
+;; be empty. Returns the command result with carriage returns taken out of its output.
+(def- run-alone ((dir str) (tag str) (cmd str) (setup str)) -> (list any) (!io !exec)
+  (let* ((d (cat dir "/" tag))
+         (r (exec-sh (cat "mkdir -p " (sh-single-quote d) " && cd " (sh-single-quote d) " || exit 125; "
+                          setup "timeout 180 " cmd))))
+    (list (nth 0 r) (s/replace-all (nth 1 r) "\r" "") (nth 2 r))))
+
+;; Whether a flag set means nothing Win64 will do: access mode 3, or truncation without write
+;; access. Linux still opens, creates or truncates for those, so they can't be compared.
+(def- matrix-invalid-p ((flags i64)) -> bool
+  (or (fx= (fxand flags 3) 3) (and (fx= (fxand flags 3) 0) (not (fx= (fxand flags 16) 0)))))
+
+;; Compare the two positional outputs line for line, counting matrix rows. Every line has to
+;; match, except a matrix row whose flags mean nothing: Win64 must answer -22 there and leave
+;; the file exactly as it found it, whatever Linux did.
+(def- positional-agrees ((linux (list str)) (win (list str)) (rows i64)) -> i64
+  (cond
+    ((and (null linux) (null win)) rows)
+    ((or (null linux) (null win)) -1)
+    (t
+     (let ((toks (s/split-ws (car win))))
+       (cond
+         ((and (pairp toks) (equal (car toks) "(matrix"))
+          (let* ((exists (int (nth 1 toks))) (flags (int (nth 2 toks)))
+                 (ok (if (matrix-invalid-p flags)
+                       (equal (car win)
+                         (cat "(matrix " (str exists) " " (str flags) " -22 0 0 "
+                              (if (fx= exists 1) "\"0123456789\")" "missing)")))
+                       (equal (car linux) (car win)))))
+            (if ok (positional-agrees (cdr linux) (cdr win) (fx+ rows 1)) -1)))
+         ((equal (car linux) (car win))
+          (positional-agrees (cdr linux) (cdr win) rows))
+         (t -1))))))
+
+;; The positional program on Linux and on Win64, whose outputs must agree as above.
+(def- check-positional ((st (list i64)) (dir str) (opt str) (link str) (run str)) -> (list i64) (!io !exec)
+  (let* ((name (cat "Win64 " opt " append positional and 128-row flag matrix equal Linux"))
+         (bin (cat dir "/positional-linux" opt)) (exe (cat dir "/positional" opt ".exe"))
+         (built (worked (exec-argv (list "./build/alien" "--lib-dir" "lib" opt "--acr"
+                                         "--file" (cat (fixtures) "/positional.aln") "--bin" bin))))
+         (linked (and built (worked (exec-argv (list link (cat dir "/positional" opt ".obj") exe))))))
+    (if (not linked) (tally3-check st name nil)
+      (let* ((want (run-alone dir (cat "pl" opt) (sh-single-quote bin) ""))
+             (got (run-alone dir (cat "pw" opt) (cat (sh-single-quote run) " " (sh-single-quote exe)) ""))
+             (ok (and (fx= (nth 0 want) 0) (fx= (nth 0 got) 0)
+                      (fx= (positional-agrees (s/split-lines (nth 1 want)) (s/split-lines (nth 1 got)) 0) 128)
+                      (s/contains (nth 1 got) "PASS append positional\n"))))
+        (if ok nil (print (cat "    Linux: " (nth 1 want) (nth 2 want) "    Win64: " (nth 1 got) (nth 2 got))))
+        (tally3-check st name ok)))))
+
+;; The test-only builder, built once from the compiler this suite runs beside. It retargets six
+;; Win32 calls of the runtime to Alien routines that answer by file name, so the faults enter
+;; through the code that ships and no C stands between them. Returns its path, or "".
+(def- build-injector ((dir str)) -> str (!io !exec)
+  (let* ((all (cat dir "/win64_acr_build_all.aln")) (bin (cat dir "/win64-acr-build"))
+         (joined (worked (exec-sh (cat "cat build/xa_compiler_all.aln tests/acr/win64/win64_acr_build.aln > "
+                                       (sh-single-quote all)))))
+         (built (and joined (worked (exec-argv (list "./build/alien-compiler" "--call" "xa-compile-air-m4b-elf-packed"
+                                                     "--aln-file-arg" all "--out-elf" bin))))))
+    (if built bin "")))
+
+;; Compile the fault program with those calls retargeted, at opt.
+(def- compile-faults ((dir str) (opt str) (builder str)) -> bool (!io !exec)
+  (if (equal builder "") (compile-one dir opt "faults" t)
+    (worked (exec-argv (list builder "--call" "xa-acr-win64-inject-build" "--" "--inject" "append-faults"
+                             "--file" (cat (fixtures) "/faults.aln")
+                             "--out-obj" (cat dir "/faults" opt ".obj") opt)))))
+
+;; Link the fault program and run it over files the runner made, since a name the stand-in
+;; denies ordinary writing to could not be written from inside the program either. The
+;; exclusive names stay missing, which is the point of them.
+(def- check-faults ((st (list i64)) (dir str) (opt str) (link str) (run str) (builder str)) -> (list i64) (!io !fs !exec)
+  (let ((name (cat "Win64 " opt " append faults and handle leaks"))
+        (exe (cat dir "/faults" opt ".exe")))
+    (cond
+      ((equal builder "") (tally3-check st name nil))
+      ((not (worked (exec-argv (list link (cat dir "/faults" opt ".obj") exe))))
+       (tally3-check st name nil))
+      (t
+       (let* ((setup (cat "printf 0123 > only; printf 0123 > onlyrw; printf 0123 > onlyreopen; printf 0123 > err32; printf 0123 > err33; "
+                          "printf ORIGINAL > h1; printf ORIGINAL > gft; printf ORIGINAL > gftseek; "
+                          "printf ORIGINAL > cutfail; printf 0123 > syncpos; printf 0123 > leak; "))
+              (r (run-alone dir (cat "f" opt) (cat (sh-single-quote run) " " (sh-single-quote exe)) setup))
+              (ok (and (fx= (nth 0 r) 0) (s/contains (nth 1 r) "PASS append faults\n"))))
+         (if ok nil (print (cat "    " (nth 1 r) (nth 2 r))))
+         (tally3-check st name ok))))))
+
+;; Compile the programs at opt, check the client's imports, then run the three live parts.
+(def- check-opt ((st (list i64)) (dir str) (opt str) (link str) (run str) (builder str)) -> (list i64) (!io !fs !fs-ro !exec)
+  (let* ((built (and (compile-one dir opt "server" nil) (compile-one dir opt "client" t)
+                     (compile-one dir opt "positional" t) (compile-faults dir opt builder)))
+         (left (if built (missing-calls (read-file (cat dir "/client" opt ".obj")) (win32-calls) nil) nil))
+         (st1 (tally3-check st (cat "Win64 " opt " ACR clients and stock server compile") built))
+         (st2 (tally3-check st1 (cat "Win64 " opt " ACR imports each append call, missing " (str left))
+                (and built (null left))))
+         (name (cat "Win64 " opt " ACR pipe, mailslot, NUL and disk appends")))
+    (cond
+      ((not built) st2)
+      ((equal link "") (missing (missing (missing st2 name "WIN64_LINK not found")
+                                          (cat "Win64 " opt " append positional and 128-row flag matrix equal Linux") "WIN64_LINK not found")
+                                 (cat "Win64 " opt " append faults and handle leaks") "WIN64_LINK not found"))
+      ((equal run "") (missing (missing (missing st2 name "wine not found")
+                                         (cat "Win64 " opt " append positional and 128-row flag matrix equal Linux") "wine not found")
+                                (cat "Win64 " opt " append faults and handle leaks") "wine not found"))
+      (t
+       (let* ((r (run-pair dir opt link run))
+              (out (s/replace-all (nth 1 r) "\r" ""))
+              (ok (and (fx= (nth 0 r) 0)
+                       (s/contains out "PASS stream append client\n")
+                       (s/contains out "PASS stream append server\n"))))
+         (if ok nil (print (cat "    " out (nth 2 r))))
+         (let* ((st3 (tally3-check st2 name ok))
+                (st4 (if (s/contains out "SKIP stream links")
+                       (missing st3 (cat "Win64 " opt " ACR streams behind links") "no right to create symbolic links")
+                       st3)))
+           (check-faults (check-positional st4 dir opt link run) dir opt link run builder)))))))
+
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (sh/with-temp-dir "alien-win64-acr-stream-append"
+    (lambda ((dir str))
+      (let* ((link (env-or "WIN64_LINK" "")) (run (env-or "WIN64_RUN" (which-or-empty "wine")))
+             ;; Only a live run needs the builder, and it needs one of them.
+             (builder (if (or (equal link "") (equal run "")) "" (build-injector dir)))
+             (st (check-opt (check-opt (list 0 0 0) dir "-O1" link run builder) dir "-O2" link run builder)))
+        (print (cat "=== win64_acr_stream_append_test: PASS=" (str (nth 0 st)) " FAIL=" (str (nth 1 st))
+                    " SKIP=" (str (nth 2 st)) " "
+                    (cond ((fx> (nth 1 st) 0) "FAILED") ((fx> (nth 2 st) 0) "PASSED-WITH-SKIPS") (t "PASSED")) " ==="))
+        (if (fx= (nth 1 st) 0) 0 1)))))
