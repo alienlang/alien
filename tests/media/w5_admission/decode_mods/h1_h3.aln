@@ -1,0 +1,159 @@
+;;; tests/media/w5_admission/decode_mods/h1_h3.aln -- H1 fail-closed, EXIF orientation, media_image and H3 thumbnail budgets.
+
+(module w5_admission.decode_mods.h1_h3
+  (import result :as res)
+  (import image :as img)
+  (import png :as png)
+  (import bmp :as bmp)
+  (import gif :as gif)
+  (import webp_lossless :as webp)
+  (import media_frame :as mf)
+  (import media_resize :as mres)
+  (import media_image :as mi)
+  (import media_decode :as md)
+  (import w5_admission.common :only (chk err-eq? mk-chunk png-sig mk-ihdr rep-str unhex ind-cap-align
+            mk-exif6-jpeg mk-cmyk-jpeg mk-frag-png))
+  (export test-h1-and-h3)
+
+  ;; ---------------------------------------------------------------------------
+  ;; 3. H1 fail-closed / raster-limits-only / EXIF orientation 6 / H3 thumbnail
+  ;; ---------------------------------------------------------------------------
+  ;; Tests H1 decode-image fail-closed, EXIF ori=6 (4000x3000), media_image, and H3 thumbnail combined budgets.
+  (def test-h1-and-h3 ((errs (list str))) -> (list str)
+    (let* ((ml-def (md/media-default-limits))
+           (fl-def (mf/frame-default-limits))
+           ;; Build tiny valid BMP, GIF, VP8L, and JPEG inputs
+           (bmp-ok (match (img/image-make 2 2 4 8 (u8-vec-make 16 150))
+                     ((res/Ok im) (match (bmp/bmp-encode im) ((res/Ok s) s) ((res/Err _) "")))
+                     ((res/Err _) "")))
+           (gif-ok (match (img/image-make 2 2 4 8 (u8-vec-make 16 150))
+                     ((res/Ok im) (match (gif/gif-encode im) ((res/Ok s) s) ((res/Err _) "")))
+                     ((res/Err _) "")))
+           (vp8l-ok (match (img/image-make 2 2 4 8 (u8-vec-make 16 150))
+                      ((res/Ok im) (match (webp/webp-lossless-encode im) ((res/Ok s) s) ((res/Err _) "")))
+                      ((res/Err _) "")))
+           (jpg-3x4 (mk-exif6-jpeg 3000 4000))
+           (jpg-4x3 (mk-exif6-jpeg 4000 3000))
+           ;; 1) H1 decode-image fails closed with "media: unsupported-budget" on JPEG, VP8L, GIF, BMP
+           (e0 (chk (and (err-eq? (md/decode-image jpg-3x4 ml-def) "media: unsupported-budget")
+                         (err-eq? (md/decode-image vp8l-ok ml-def) "media: unsupported-budget")
+                         (err-eq? (md/decode-image gif-ok ml-def) "media: unsupported-budget")
+                         (err-eq? (md/decode-image bmp-ok ml-def) "media: unsupported-budget"))
+                    "h1-fail-closed-unsupported-budget" errs))
+           ;; 2) H1 decode-image-raster-limits-only: JPEG EXIF orientation 6 with 4000x3000 caps!
+           ;;    Stored 3000x4000 ori=6 -> rotates to 4000x3000 -> ACCEPTED!
+           ;;    Stored 4000x3000 ori=6 -> rotates to 3000x4000 -> REJECTED!
+           (ml-4x3 (md/media-limits 67108864 (mf/frame-limits 4000 3000 12000000 36000000) (mf/pipeline-default-limits)))
+           (e1
+            (match (md/decode-image-raster-limits-only jpg-3x4 ml-4x3)
+              ((res/Err msg) (chk nil (cat "exif6-3000x4000-accept:" msg) e0))
+              ((res/Ok frot)
+               (chk (and (fx= (mf/frame-width frot) 4000)
+                         (fx= (mf/frame-height frot) 3000)
+                         (res/err-p (md/decode-image-raster-limits-only jpg-4x3 ml-4x3)))
+                    "exif6-4000x3000-policy" e0))))
+           ;; 2b) Chunked 8192x10000 CMYK JPEG (327.68 MiB > 256 MiB) rejected BEFORE normalization
+           (jpg-cmyk-big (mk-cmyk-jpeg 8192 10000))
+           (ml-cmyk (md/media-limits 67108864 (mf/frame-limits 16384 16384 100000000 400000000) (mf/pipeline-default-limits)))
+           (e1b (chk (err-eq? (md/decode-image-raster-limits-only jpg-cmyk-big ml-cmyk)
+                              "media: decoded raster exceeds 256 MiB frame limit")
+                     "h1-chunked-8192x10000-cmyk-jpeg-reject" e1))
+           ;; 3) raster-limits-only decodes BMP, GIF, VP8L cleanly & enforces BMP CodecLimits + lossy WebP rejection
+           (lossy-webp2 (cat "RIFF" (bytes-byte 20) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0)
+                             "WEBP" "VP8 " (bytes-byte 8) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) "abcdefgh"))
+           (e2a (chk (res/ok-p (md/decode-image-raster-limits-only bmp-ok ml-def)) "h1-ro-bmp" e1b))
+           (e2b (chk (res/ok-p (md/decode-image-raster-limits-only gif-ok ml-def)) "h1-ro-gif" e2a))
+           (e2c (chk (res/ok-p (md/decode-image-raster-limits-only vp8l-ok ml-def)) "h1-ro-webp" e2b))
+           (e2d (chk (res/err-p (md/decode-image-raster-limits-only bmp-ok
+                                  (md/media-limits 67108864 (mf/frame-limits 1 1 1 4) (mf/pipeline-default-limits))))
+                     "h1-ro-bmp-lim" e2c))
+           (e2 (chk (match (md/decode-image-raster-limits-only lossy-webp2 ml-def)
+                      ((res/Err m) (string-eq-at m 0 "webp:"))
+                      ((res/Ok _) nil))
+                    "h1-ro-lossy-webp" e2d))
+           ;; 4) media_image: BGRA8 swizzle to RGBA8 + rgba8-premul & YUV rejected by frame-to-image
+           (bgra-buf (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-make 4 0) 0 10) 1 20) 2 30) 3 255))
+           (e3
+            (match (mf/frame-make-packed 1 1 'bgra8 bgra-buf fl-def)
+              ((res/Err _) (chk nil "mi-bgra-mk" e2))
+              ((res/Ok fbg)
+               (match (mi/frame-to-image fbg fl-def)
+                 ((res/Err _) (chk nil "mi-bgra-conv" e2))
+                 ((res/Ok im)
+                  (let ((b (img/image-bytes im)))
+                    (chk (and (fx= (u8-vec-ref b 0) 30) (fx= (u8-vec-ref b 1) 20)
+                              (fx= (u8-vec-ref b 2) 10) (fx= (u8-vec-ref b 3) 255))
+                         "mi-bgra-swizzle" e2)))))))
+           ;; 5) H3 thumbnail: 8x5 -> 4x4 = 4x3; no-upscale 8x5 -> 16x16 = 8x5;
+           ;;    separate combined-work and combined-memory rejections where each phase fits alone!
+           (e4
+            (match (img/image-make 8 5 4 8 (u8-vec-make (fx* 8 (fx* 5 4)) 200))
+              ((res/Err _) (chk nil "thumb-src-im" e3))
+              ((res/Ok im85)
+               (match (png/png-encode im85)
+                 ((res/Err _) (chk nil "thumb-src-enc" e3))
+                 ((res/Ok p85)
+                  (match (md/png-admit-budget p85 ml-def)
+                    ((res/Err _) (chk nil "thumb-bud" e3))
+                    ((res/Ok pbud)
+                     (match (mres/resize-admit 8 5 4 3 4 (mres/ResizeArea) 1 nil fl-def
+                                               (mf/pipeline-default-limits) 100000000)
+                       ((res/Err _) (chk nil "thumb-rbud" e3))
+                       ((res/Ok rbud)
+                        (let* ((w-png (fx+ (md/pngbudget-work pbud) 16))
+                               (w-rsz (mres/resizebudget-work rbud))
+                               (w-tot (fx+ w-png w-rsz))
+                               (b-png (md/pngbudget-working-bytes pbud))
+                               (b-rsz (mres/resizebudget-working-bytes rbud))
+                               (b-comb (fx+ (mf/cap-align 160) (fx+ 1024 b-rsz)))
+                               (b-tot (if (fx> b-png b-comb) b-png b-comb))
+                               ;; Combined work rejection where each phase fits alone (w-tot - 1 >= max(w-png, w-rsz))
+                               (ml-wk-fail (md/media-limits 67108864 fl-def (mf/pipeline-limits (fx+ b-tot 65536) (fx- w-tot 1))))
+                               (ml-ok (md/media-limits 67108864 fl-def (mf/pipeline-limits b-tot w-tot)))
+                               (ml-wb-fail (md/media-limits 67108864 fl-def (mf/pipeline-limits (fx- b-tot 1) w-tot)))
+                               (r-43 (md/thumbnail p85 4 4 ml-ok))
+                               (r-noup (md/thumbnail p85 16 16 ml-def)))
+                          (chk (and (match r-43
+                                      ((res/Ok f) (and (fx= (mf/frame-width f) 4) (fx= (mf/frame-height f) 3)))
+                                      ((res/Err _) nil))
+                                    (match r-noup
+                                      ((res/Ok f) (and (fx= (mf/frame-width f) 8) (fx= (mf/frame-height f) 5)))
+                                      ((res/Err _) nil))
+                                    (err-eq? (md/thumbnail p85 4 4 ml-wk-fail) "media: thumbnail work exceeds limit")
+                                    (err-eq? (md/thumbnail p85 4 4 ml-wb-fail) "media: thumbnail working bytes exceed limit")
+                                    (err-eq? (md/thumbnail p85 0 4 ml-def) "media: invalid thumbnail target dimensions")
+                                    (err-eq? (md/thumbnail jpg-3x4 4 4 ml-def) "media: unsupported-budget")
+                                    ;; Verify wasm32-default-limits caps match Addendum Section 7
+                                    (fx= (md/medialimits-max-input (md/wasm32-default-limits)) 8388608)
+                                    (fx= (mf/pipelinelimits-max-working-bytes (md/medialimits-plim (md/wasm32-default-limits))) 67108864))
+                               "h3-thumbnail-combined-budgets" e3)))))))))))
+           ;; 6) Genuine combined-memory thumbnail dominance test (256x256 uniform RGBA -> 128x128):
+           ;;    retained norm_frame + B_resize_serial STRICTLY EXCEEDS both B_png alone AND B_resize_serial alone!
+           (e5
+            (match (img/image-make 256 256 4 8 (u8-vec-make 262144 90))
+              ((res/Err _) (chk nil "thumb-256-im" e4))
+              ((res/Ok im256)
+               (match (png/png-encode im256)
+                 ((res/Err _) (chk nil "thumb-256-enc" e4))
+                 ((res/Ok p256)
+                  (match (md/png-admit-budget p256 ml-def)
+                    ((res/Err _) (chk nil "thumb-256-pbud" e4))
+                    ((res/Ok pbud)
+                     (match (mres/resize-admit 256 256 128 128 4 (mres/ResizeArea) 1 nil fl-def
+                                               (mf/pipeline-default-limits) 1000000000)
+                       ((res/Err _) (chk nil "thumb-256-rbud" e4))
+                       ((res/Ok rbud)
+                        (let* ((b-png (md/pngbudget-working-bytes pbud))
+                               (b-rsz (mres/resizebudget-working-bytes rbud))
+                               (b-comb (fx+ (ind-cap-align 262144) (fx+ 1024 b-rsz)))
+                               (w-tot (fx+ (fx+ (md/pngbudget-work pbud) 16) (mres/resizebudget-work rbud)))
+                               (ml-ok (md/media-limits 67108864 fl-def (mf/pipeline-limits b-comb w-tot)))
+                               (ml-m1 (md/media-limits 67108864 fl-def (mf/pipeline-limits (fx- b-comb 1) w-tot))))
+                          (chk (and (fx> b-comb b-png)
+                                    (fx> b-comb b-rsz)
+                                    (res/ok-p (md/decode-image p256 ml-m1))
+                                    (err-eq? (md/thumbnail p256 128 128 ml-m1) "media: thumbnail working bytes exceed limit")
+                                    (res/ok-p (md/thumbnail p256 128 128 ml-ok)))
+                               "h3-thumbnail-genuine-combined-memory" e4))))))))))))
+      e5))
+)

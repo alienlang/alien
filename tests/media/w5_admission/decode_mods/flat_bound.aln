@@ -1,0 +1,42 @@
+;;; tests/media/w5_admission/decode_mods/flat_bound.aln -- PNG over flat bound and noise fixture.
+
+(module w5_admission.decode_mods.flat_bound
+  (import result :as res)
+  (import image :as img)
+  (import png :as png)
+  (import bmp :as bmp)
+  (import gif :as gif)
+  (import webp_lossless :as webp)
+  (import media_frame :as mf)
+  (import media_resize :as mres)
+  (import media_image :as mi)
+  (import media_decode :as md)
+  (import w5_admission.common :only (chk err-eq? mk-chunk png-sig mk-ihdr rep-str unhex ind-cap-align
+            mk-exif6-jpeg mk-cmyk-jpeg mk-frag-png))
+  (export test-png-over-flat-bound)
+
+  ;; Fills v[i..n) with pseudorandom bytes.
+  (def- noise-u8! ((v !u8-vec) (i i64) (n i64) (x i64)) -> u8-vec
+    (if (fx>= i n) v
+      (let ((x1 (fxand (fx+ (fx* x 1103515245) 12345) 2147483647)))
+        (noise-u8! (u8-vec-set v i (fxand (fxshr x1 16) 255)) (fx+ i 1) n x1))))
+
+  ;; decode-image takes a PNG over 1,677,721 compressed bytes under the default Wasm limits; the flat bound stays above them.
+  (def test-png-over-flat-bound ((errs (list str))) -> (list str)
+    (match (img/image-make 1000 1801 1 8 (noise-u8! (u8-vec-make 1801000 0) 0 1801000 9))
+      ((res/Err _) (chk nil "png-over-flat-image" errs))
+      ((res/Ok im)
+       (match (png/png-encode im)
+         ((res/Err _) (chk nil "png-over-flat-encode" errs))
+         ((res/Ok p)
+          (let ((wl (md/wasm32-default-limits)))
+            (chk (and (fx> (len p) 1700000)
+                      (match (md/png-admit-budget p wl)
+                        ((res/Ok b) (fx> (md/pngbudget-work b) 4294967296))
+                        ((res/Err _) nil))
+                      (match (md/decode-image p wl)
+                        ((res/Ok f) (equal (bytes-from-tvec (mf/frame-buffer f 0) 0 1801000)
+                                           (bytes-from-tvec (noise-u8! (u8-vec-make 1801000 0) 0 1801000 9) 0 1801000)))
+                        ((res/Err _) nil)))
+                 "png-over-flat-bound" errs)))))))
+)

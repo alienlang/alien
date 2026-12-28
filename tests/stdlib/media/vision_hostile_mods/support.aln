@@ -1,0 +1,38 @@
+;;; tests/stdlib/media/vision_hostile_mods/support.aln -- Shared assert, float and GrayImg helpers for the vision hostile suite.
+
+(module vision_hostile_mods.support
+  (import result :as res)
+  (import vision.vision :as vis)
+  (import vision.vision_core :as vc)
+  (import vision.vision_conv :as vconv)
+  (import media_stdlib_helpers :only (is-err? lcg))
+  (export assert! pos-inf neg-inf nan-val is-ok? fill-u8 mk-gray)
+
+  ;; Asserts cond is true or raises.
+  (def assert! ((ok bool) (msg str)) -> bool
+    (if ok t (error (cat "VISION HOSTILE FAIL: " msg))))
+
+  ;; IEEE-754 +Inf helper.
+  (def pos-inf () -> f64 (f64/ 1.0 0.0))
+
+  ;; IEEE-754 -Inf helper.
+  (def neg-inf () -> f64 (f64/ -1.0 0.0))
+
+  ;; IEEE-754 NaN helper.
+  (def nan-val () -> f64 (f64/ 0.0 0.0))
+
+  ;; True iff Result is Ok.
+  (def (is-ok? a) ((r (res/Result a str))) -> bool
+    (match r ((res/Ok _) t) ((res/Err _) nil)))
+
+  ;; Builds a small valid GrayImg of size w x h filled with pseudo-random bytes.
+  (def fill-u8 ((dst !u8-vec) (i i64) (n i64) (st i64)) -> u8-vec
+    (if (fx>= i n)
+      dst
+      (let ((s1 (lcg st)))
+        (fill-u8 (u8-vec-set dst i (fxand (fxshr s1 16) 255)) (fx+ i 1) n s1))))
+
+  ;; Constructs a valid GrayImg for testing.
+  (def mk-gray ((w i64) (h i64) (seed i64)) -> vis/GrayImg
+    (vis/make-grayimg w h (fill-u8 (u8-vec-make (fx* w h) 0) 0 (fx* w h) seed)))
+)
