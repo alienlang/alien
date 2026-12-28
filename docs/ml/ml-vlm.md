@@ -59,16 +59,28 @@ multimodal LLM prefill, and CUDA-Graph paged KV-cache decode in BF16) and `SigLI
   `(4096 1 1)` & overflow-guarded cardinality, binary32 video M-RoPE, and SigLIP alias fixtures),
   [`ext/ml/vlm/alien_vlm.aln`](../../ext/ml/vlm/alien_vlm.aln),
   [`ext/ml/vlm/vlm_ffi.aln`](../../ext/ml/vlm/vlm_ffi.aln) (ELF `.o` compilation, exact verification of all 10
-  C-ABI imports, and live C-ABI whitebox driver
-  [`bench/verify/vlm/check_vlm_ffi.c`](../../bench/verify/vlm/check_vlm_ffi.c) with
-  OOM/bounds/negative-seed/negative-pointer checks),
+  C-ABI imports, and the live Alien whitebox driver
+  [`bench/verify/vlm/check_vlm_ffi.aln`](../../bench/verify/vlm/check_vlm_ffi.aln), which calls the
+  separate `--lib` object's `export-c` trampolines with OOM, bounds, negative-seed and
+  negative-pointer checks),
   [`bench/verify/vlm/check_c11_plan.c`](../../bench/verify/vlm/check_c11_plan.c) (56/56 live C11 checks using
   the single shared `vlm_compute_siglip_work_layout` in `vlm_arena_manifest.h` across `B=1, 6, 15, 16`),
   [`tests/ml/llm/m35_vlm_cuda_pure_aln_test.aln`](../../tests/ml/llm/m35_vlm_cuda_pure_aln_test.aln)
   (Pure-Alien PTX `--caps none`, 41-kernel `ptxas -O3` zero-spill, and mock-driver C11 ABI suite), and
-  [`bench/verify/vlm/check_gate_z.c`](../../bench/verify/vlm/check_gate_z.c) (multi-threaded TSan + NULL-next
-  `rc=3` fail-closed checks for [`bench/ml/vlm/gate_z_preload.c`](../../bench/ml/vlm/gate_z_preload.c)).
+  [`bench/verify/vlm/check_gate_z.aln`](../../bench/verify/vlm/check_gate_z.aln) (eight Alien pthreads
+  against the ThreadSanitizer-instrumented interposer, plus NULL-next `rc=3` fail-closed checks, for
+  [`bench/ml/vlm/gate_z_preload.c`](../../bench/ml/vlm/gate_z_preload.c)).
   Wired into `make verify-vlm` and `make verify`.
+  - **Sanitizer edges in the host gates:** The Alien FFI driver, library object, engine, Gate Z
+    workers and mock next library carry no C sanitizer instrumentation, and it doesn't help that
+    the C++ CUDA mocks are built without any either. `gate_z_preload.c` keeps its own instrumentation
+    in both Gate Z binaries, which is why ThreadSanitizer can still judge its atomics while the exact
+    counts judge the threads. The FFI binary gets less, since only the AddressSanitizer runtime's
+    intercepts of `malloc`, `free` and `memset` are active there and UndefinedBehaviorSanitizer has
+    no emitted checks to run. Exact-size 48-byte and 200-byte struct buffers make those intercepts
+    count, because the engine clears both structs through libc `memset`, although a plain Alien
+    field store past an end would still slip through. Neither gate plants callee-saved register
+    sentinels, so neither proves that a C caller's saved registers survive a trampoline or a hook.
 - **Gate S (Register Spills):** `0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads` across every kernel on both `sm_80` and `sm_90a`.
 - **Gate M (`compute-sanitizer` 4-Tool Suite):** `memcheck = 0`, `racecheck = 0`, `initcheck = 0`, `synccheck = 0` errors on Pure-Alien `libalien_vlm_cuda.so` (live NVIDIA A100 certification) as well as historical Wave 2 real `Qwen2.5-VL-7B-Instruct` and `SigLIP-SO400M-Patch14-384` runs.
 - **Gate Z (Zero Steady-State Interposed CUDA Allocations):** `LD_PRELOAD` interposer

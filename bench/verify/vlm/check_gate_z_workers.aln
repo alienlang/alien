@@ -1,0 +1,96 @@
+;;; check_gate_z_workers.aln -- Pthreads that stress bench/ml/vlm/gate_z_preload.c.
+;;;
+;;; run_vlm_host_gates.aln builds this as a --lib object with its own lifecycle prefix, because
+;;; library callbacks attach to foreign pthreads while standalone callbacks fail closed there.
+;;; The cuda* and cuMem* calls below are the interposer's own symbols in the test executable, so
+;;; each worker crosses the same dynamic boundary a CUDA program would. The shared library the
+;;; interposer finds through dlsym(RTLD_NEXT, ...) comes from check_gate_z_mock_next.aln. These
+;;; workers run without C sanitizer instrumentation, which leaves ThreadSanitizer watching the
+;;; instrumented interposer's atomics while the exact counts judge everything the threads did.
+
+(extern-c c-calloc "calloc" ((n u64) (size u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
+(extern-c c-create "pthread_create" ((th c-ptr) (attr c-ptr) (fn c-ptr) (arg c-ptr)) -> i32)
+(extern-c c-join "pthread_join" ((th u64) (out c-ptr)) -> i32)
+(extern-c cuda-malloc "cudaMalloc" ((p c-ptr) (sz u64)) -> i32)
+(extern-c cuda-malloc-async "cudaMallocAsync" ((p c-ptr) (sz u64) (st c-ptr)) -> i32)
+(extern-c cuda-malloc-managed "cudaMallocManaged" ((p c-ptr) (sz u64) (fl u32)) -> i32)
+(extern-c cuda-host-alloc "cudaHostAlloc" ((p c-ptr) (sz u64) (fl u32)) -> i32)
+(extern-c cuda-malloc-host "cudaMallocHost" ((p c-ptr) (sz u64)) -> i32)
+(extern-c cu-mem-alloc "cuMemAlloc_v2" ((p c-ptr) (sz u64)) -> i32)
+(extern-c cu-mem-create "cuMemCreate" ((h c-ptr) (sz u64) (prop c-ptr) (fl u64)) -> i32)
+(extern-c cu-mem-map "cuMemMap" ((ptr u64) (sz u64) (off u64) (h u64) (fl u64)) -> i32)
+
+;; Handles sit at the front of the block. Each worker owns a 32-byte argument slot after them (iterations, failure word, scratch),
+;; so threads never write the same word and ThreadSanitizer has only the interposer to judge.
+(defmacro arg-base () 128)
+
+;; Call all eight hooks once with the same arguments the CUDA runtime and driver would pass.
+;; The and stops at the first failure, matching a short-circuiting caller.
+(def- hooks-ok ((slot int)) -> bool !ffi
+  (and (fx= (cuda-malloc slot 16) 0)
+       (fx= (cuda-malloc-async slot 16 0) 0)
+       (fx= (cuda-malloc-managed slot 16 0) 0)
+       (fx= (cuda-host-alloc slot 16 0) 0)
+       (fx= (cuda-malloc-host slot 16) 0)
+       (fx= (cu-mem-alloc slot 16) 0)
+       (fx= (cu-mem-create slot 16 0 0) 0)
+       (fx= (cu-mem-map 0 16 0 0 0) 0)))
+
+;; Repeat the eight hooks, recording the first nonzero result in this worker's own slot.
+(def- worker-loop ((arg int) (left i64)) -> i64 !ffi
+  (cond
+    ((fx= left 0) 0)
+    ((hooks-ok (ffi-ptr-add arg 16)) (worker-loop arg (fx- left 1)))
+    (t (progn (ffi-write-i64 arg 8 1) 1))))
+
+;; Thread entry. The slot's first word holds this worker's iteration count.
+(def- worker ((arg int)) -> int !ffi
+  (worker-loop arg (ffi-read-i64 arg 0))
+  0)
+
+;; Start each worker in turn and stop starting new ones after a failure.
+(def- start-workers ((mem int) (fn int) (n i64) (t i64)) -> i64 !ffi
+  (cond
+    ((fx= t n) n)
+    ((fx= (c-create (ffi-ptr-add mem (fx* t 8)) 0 fn
+                    (ffi-ptr-add mem (fx+ (arg-base) (fx* t 32)))) 0)
+     (start-workers mem fn n (fx+ t 1)))
+    (t t)))
+
+;; Join every started worker. A failed join or a worker that saw a nonzero hook result both
+;; count, and the caller learns which worker failed.
+(def- join-workers ((mem int) (started i64) (t i64) (bad i64)) -> i64 !ffi
+  (if (fx= t started)
+    bad
+    (let* ((rc (c-join (ffi-read-u64 mem (fx* t 8)) 0))
+           (fail (ffi-read-i64 mem (fx+ (fx+ (arg-base) 8) (fx* t 32)))))
+      (join-workers mem started (fx+ t 1)
+                    (cond ((not (fx= bad 0)) bad)
+                          ((not (fx= rc 0)) -2)
+                          ((not (fx= fail 0)) (fx+ t 1))
+                          (t 0))))))
+
+;; Run n workers for iters rounds each. Zero means every hook returned zero every time, a
+;; positive value names the failing worker, -1 is a start failure and -2 a join failure.
+(def run-workers ((n i64) (iters i64)) -> i64 !ffi
+  (let ((mem (c-calloc 1 1024)))
+    (if (= mem 0)
+      -1
+      (progn
+        (seed-iters mem n iters 0)
+        (let* ((fn (ffi-callback worker ((p c-ptr)) -> c-ptr))
+               (started (start-workers mem fn n 0))
+               (bad (join-workers mem started 0 0)))
+          (c-free mem)
+          (if (and (fx= bad 0) (fx< started n)) -1 bad))))))
+
+;; Write the iteration count into each worker's slot before any thread starts.
+(def- seed-iters ((mem int) (n i64) (iters i64) (t i64)) -> i64 !ffi
+  (if (fx= t n)
+    0
+    (progn
+      (ffi-write-i64 mem (fx+ (arg-base) (fx* t 32)) iters)
+      (seed-iters mem n iters (fx+ t 1)))))
+
+(export-c "vlm_chk_gate_z_workers" run-workers ((n i64) (iters i64)) -> i64)

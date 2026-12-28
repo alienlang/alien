@@ -153,53 +153,142 @@
                         (append ldx (list eng-o leaves-o mock-o mock-st-o "-lstdc++" "-lpthread" "-ldl" "-lm" "-o" so-out))))
       1)))
 
-;; Runs live C-ABI FFI whitebox driver (normal + --wrap=malloc OOM) against Pure-Alien libalien_vlm_cuda.so.
+;; Resolves the Alien compiler the suites build their drivers with.
+(def- alien-bin () -> str !exec
+  (let ((v (env-or-empty "ALIEN"))) (if (equal v "") "./build/alien" v)))
+
+;; Fails when a header no longer says exactly what the driver was written against. Every pin
+;; must start a line, so a prototype that changed from int64_t to uint64_t can't pass on the
+;; strength of containing the old text a character in. The leading newline the search adds to
+;; the file covers a pin on its first line.
+(def- check-header-lines ((text str) (lines (list str))) -> i64 !io
+  (cond
+    ((null lines) 0)
+    ((s/contains (cat "\n" text) (cat "\n" (car lines))) (check-header-lines text (cdr lines)))
+    (t
+     (progn
+       (print-err (cat "[FAIL] verify-vlm header no longer contains: " (car lines)))
+       1))))
+
+;; Pins the C surface check_vlm_ffi.aln calls. The driver crosses the real library trampolines,
+;; but it can't include a header, so the generated prototypes and the public layout it reads
+;; get checked verbatim here instead. A signature or layout change stops the gate until the
+;; driver catches up, which is the same job a C caller did by failing to compile.
+(def- check-ffi-headers ((drv-h str)) -> i64 (!io !fs-ro)
+  (let ((gen (read-file drv-h)) (pub (read-file "ext/ml/vlm/alien_vlm_cuda.h")))
+    (if (and (fx= (check-header-lines gen
+                    (list "int32_t alien_lib_init(void);"
+                          "const char *alien_last_error(void);"
+                          "int64_t drv_alloc_buf(int64_t n);"
+                          "int64_t drv_free_buf(int64_t p);"
+                          "int64_t drv_smart_resize_h(int64_t h, int64_t w, int64_t min_px, int64_t max_px);"
+                          "int64_t drv_smart_resize_w(int64_t h, int64_t w, int64_t min_px, int64_t max_px);"
+                          "int64_t drv_query_caps(int64_t dev_id, int64_t out_caps, int64_t err);"
+                          "int64_t drv_engine_create(int64_t dev_id, int64_t cfg, int64_t expected_plan, int64_t out_eng, int64_t err);"
+                          "int64_t drv_engine_destroy(int64_t eng);"
+                          "int64_t drv_load_model_dir(int64_t eng, const char *model_dir, int64_t err);"
+                          "int64_t drv_seq_alloc(int64_t eng, int64_t max_slots, int64_t rng_seed, int64_t out_handle, int64_t err);"
+                          "int64_t drv_seq_free(int64_t eng, int64_t handle, int64_t err);"
+                          "int64_t drv_encode_images(int64_t eng, int64_t req, int64_t out_manifest, int64_t err);"
+                          "int64_t drv_prefill(int64_t eng, int64_t req, int64_t err);"
+                          "int64_t drv_decode(int64_t eng, int64_t req, int64_t err);")) 0)
+             (fx= (check-header-lines pub
+                    (list "    VLM_OK               = 0,"
+                          "    VLM_ERR_INVALID_ARG  = -1,"
+                          ;; The whole struct, not one field, so dropping dma_state fails here
+                          ;; instead of quietly moving msg onto the offset the engine writes.
+                          (cat "typedef struct VlmError {\n    int32_t  code;\n"
+                               "    uint32_t dma_state;\n    char     msg[192];\n} VlmError;")
+                          (cat "typedef struct VlmDeviceCaps {\n    int32_t  device_id;\n"
+                               "    int32_t  cc_major;\n    int32_t  cc_minor;\n    int32_t  sm_count;\n"
+                               "    uint64_t optin_smem_bytes;\n    uint64_t total_vram_bytes;\n"
+                               "    int32_t  cublaslt_version;\n    int32_t  fp8_outer_vec_supported;\n"
+                               "    int32_t  fa3_supported;\n    int32_t  reserved;\n} VlmDeviceCaps;"))) 0))
+      0
+      1)))
+
+;; Compiles one header as strict C11 on its own, static assertions included. Each header needs
+;; its own command because a C++ driver handed "-x c hdr1 hdr2" reads only the first one as C,
+;; then rejects -std=c11 for the second. Clang accepts that command while GNU doesn't, which
+;; makes the combined form worse than broken: it looks fine until somebody picks g++.
+(def- compile-c11-header ((cc str) (label str) (hdr str)) -> i64 (!io !fs-ro !exec)
+  (run-step label nil
+            (list cc "-x" "c" "-std=c11" "-Wall" "-Wextra" "-Werror" "-pedantic"
+                  "-Iext/ml/vlm" "-fsyntax-only" hdr)))
+
+;; Compiles both headers the FFI driver depends on, one strict C11 command each.
+(def- compile-c11-headers ((cc str) (drv-h str)) -> i64 (!io !fs-ro !exec)
+  (if (fx= (compile-c11-header cc "compile generated VLM C11 header" drv-h) 0)
+    (compile-c11-header cc "compile public VLM C11 header" "ext/ml/vlm/alien_vlm_cuda.h")
+    1))
+
+;; Runs the live FFI whitebox driver against the Pure-Alien libalien_vlm_cuda.so, once linked
+;; against the sanitizer runtimes and once with malloc wrapped. Only the runtimes are in play
+;; there, since the Alien driver, library and engine objects carry no C sanitizer instrumentation
+;; and the Pure-Alien CUDA mocks aren't built with any either. AddressSanitizer still intercepts the
+;; allocation and memset calls those objects make into libc, which covers the exact-size struct
+;; buffers and the leaks, while UndefinedBehaviorSanitizer has no emitted checks to run. Both
+;; binaries link the same Alien driver object, so the allocation failures exercise exactly the
+;; checks the first run covers.
 (def- run-ffi-suite ((tool CxxTool) (dir str) (so-path str)) -> i64 (!io !fs-ro !exec)
   (let* ((cc (cxxtool-cc tool))
          (ldx (cxxtool-ld-extra tool))
          (san (cxxtool-san-flags tool))
          (senv (san-env (cxxtool-asan-p tool)))
-         (al (let ((v (env-or-empty "ALIEN"))) (if (equal v "") "./build/alien" v)))
          (drv-o (sh/path-join dir "vlm_ffi_drv.o"))
          (drv-h (sh/path-join dir "vlm_ffi_drv.h"))
          (ffi-o (sh/path-join dir "ffi.o"))
          (bin (sh/path-join dir "check_vlm_ffi"))
-         (ffi-oom (sh/path-join dir "ffi_oom.o"))
          (bin-oom (sh/path-join dir "check_vlm_ffi_oom"))
+         (wrap (list "-Wl,--defsym=vlm_chk_lib_init=alien_lib_init,--defsym=vlm_chk_last_error=alien_last_error,--wrap=vlm_smart_resize,--defsym=__wrap_vlm_smart_resize=vlm_chk_wrap_vlm_smart_resize,--wrap=vlm_seq_alloc,--defsym=__wrap_vlm_seq_alloc=vlm_chk_wrap_vlm_seq_alloc"))
          (r0 (run-step "build check_vlm_ffi_drv.aln" nil
-                       (list al "--no-macro-cache" "--lib-dir" "ext/ml/vlm"
+                       (list (alien-bin) "--no-macro-cache" "--lib-dir" "ext/ml/vlm"
                              "--file" "bench/verify/vlm/check_vlm_ffi_drv.aln"
                              "--lib" "--out-obj" drv-o "--emit-header" drv-h)))
-         (r1 (if (fx= r0 0)
-               (run-step "compile check_vlm_ffi.c" nil
-                         (append (list cc "-x" "c" "-std=c11" "-O1" "-g" "-Wall" "-Wextra" "-Werror")
-                                 (append san (list (cat "-I" dir) "-Iext/ml/vlm"
-                                                   "-c" "bench/verify/vlm/check_vlm_ffi.c" "-o" ffi-o))))
+         (r1 (if (fx= r0 0) (compile-c11-headers cc drv-h) 1))
+         (r2 (if (fx= r1 0) (check-ffi-headers drv-h) 1))
+         (r3 (if (fx= r2 0)
+               (run-step "build check_vlm_ffi.aln" nil
+                         (list (alien-bin) "--no-macro-cache" "-O2" "--strict-types" "--verify-ir"
+                               "--caps" "ffi,io" "--file" "bench/verify/vlm/check_vlm_ffi.aln"
+                               "--out-obj" ffi-o))
                1))
-         (r2 (if (fx= r1 0)
+         ;; Nothing wraps malloc here. The alias only satisfies the idle interposer, which
+         ;; keeps the sanitizer's own allocation accounting exactly as it was.
+         (r4 (if (fx= r3 0)
                (run-step "link check_vlm_ffi" nil
                          (append (list cc)
                                  (append san
-                                         (append ldx (list "-Wl,--wrap=vlm_smart_resize,--wrap=vlm_seq_alloc"
-                                                           ffi-o drv-o so-path (cat "-Wl,-rpath," dir)
-                                                           "-lm" "-lpthread" "-o" bin)))))
+                                         (append ldx (append wrap
+                                                             (list "-Wl,--defsym=__real_malloc=malloc"
+                                                                   ffi-o drv-o so-path (cat "-Wl,-rpath," dir)
+                                                                   "-lm" "-lpthread" "-o" bin))))))
                1))
-         (r3 (if (fx= r2 0) (run-step "run check_vlm_ffi" senv (list bin)) 1))
-         (r4 (if (fx= r3 0)
-               (run-step "compile check_vlm_ffi.c (oom)" nil
-                         (list cc "-x" "c" "-std=c11" "-O1" "-g" "-Wall" "-Wextra" "-Werror" "-DVLM_FFI_WRAP_MALLOC"
-                               (cat "-I" dir) "-Iext/ml/vlm" "-c" "bench/verify/vlm/check_vlm_ffi.c" "-o" ffi-oom))
-               1))
-         (r5 (if (fx= r4 0)
+         (r5 (if (fx= r4 0) (run-step "run check_vlm_ffi" senv (list bin)) 1))
+         (r6 (if (fx= r5 0)
                (run-step "link check_vlm_ffi (oom)" nil
                          (append (list cc)
-                                 (append ldx (list "-Wl,--wrap=vlm_smart_resize,--wrap=vlm_seq_alloc,--wrap=malloc"
-                                                   ffi-oom drv-o so-path (cat "-Wl,-rpath," dir)
-                                                   "-lm" "-lpthread" "-o" bin-oom))))
+                                 (append ldx (append wrap
+                                                     (list "-Wl,--wrap=malloc,--defsym=__wrap_malloc=vlm_chk_wrap_malloc"
+                                                           ffi-o drv-o so-path (cat "-Wl,-rpath," dir)
+                                                           "-lm" "-lpthread" "-o" bin-oom)))))
                1)))
-    (if (fx= r5 0) (run-step "run check_vlm_ffi (oom)" nil (list bin-oom)) 1)))
+    (if (fx= r6 0) (run-step "run check_vlm_ffi (oom)" nil (list bin-oom "oom")) 1)))
 
-;; Runs gate_z_preload.c TSan and no-next ASan/UBSan verification suites.
+;; Compiles one Alien Gate Z object with strict types and IR verification.
+(def- build-gate-z-obj ((label str) (flags (list str)) (src str) (caps str) (out str)) -> i64 (!io !fs-ro !exec)
+  (run-step label nil
+            (append (list (alien-bin) "--no-macro-cache" "-O2")
+                    (append flags (list "--strict-types" "--verify-ir" "--caps" caps
+                                        "--file" src "--out-obj" out)))))
+
+;; Runs gate_z_preload.c under ThreadSanitizer with a mock next library, then without any next
+;; library under the address and undefined-behavior sanitizers. The C interposer is the one
+;; instrumented object in either binary, which is what makes its atomics and its memory accesses
+;; visible to the sanitizer the probe picked. Alien supplies the driver, the pthreads and the
+;; mock next library without any C sanitizer instrumentation, so a race inside those objects
+;; wouldn't be reported here, and neither gate plants callee-saved register sentinels that a
+;; C caller would have kept live across the calls.
 (def- run-gate-z-suite ((ctool CTool) (cxx (? CxxTool)) (dir str)) -> i64 (!io !fs-ro !exec)
   (let* ((cc (ctool-cc ctool))
          (ldx (ctool-ld-extra ctool))
@@ -207,37 +296,62 @@
          (ts-flags (if tsan-p (list "-fsanitize=thread") nil))
          (ts-env (if tsan-p (list (cons "TSAN_OPTIONS" "halt_on_error=1")) nil))
          (so (sh/path-join dir "libvlm_mock_next.so"))
+         (next-o (sh/path-join dir "gate_z_next.o"))
+         (workers-o (sh/path-join dir "gate_z_workers.o"))
+         (gz-o (sh/path-join dir "gate_z.o"))
+         (pre-ts (sh/path-join dir "gate_z_preload_tsan.o"))
+         (pre-nn (sh/path-join dir "gate_z_preload_nonext.o"))
          (mt-bin (sh/path-join dir "check_gate_z_mt"))
          (nn-bin (sh/path-join dir "check_gate_z_nonext"))
          (nn-cc (if (null cxx) cc (cxxtool-cc cxx)))
          (nn-ldx (if (null cxx) ldx (cxxtool-ld-extra cxx)))
          (nn-san (if (null cxx) nil (cxxtool-san-flags cxx)))
          (nn-env (san-env (and (not (null cxx)) (cxxtool-asan-p cxx))))
-         (r1 (run-step "build libvlm_mock_next.so" nil
-                       (append (list cc "-x" "c" "-std=c11" "-O1" "-fPIC" "-shared" "-Wall" "-Wextra" "-Werror"
-                                     "-DVLM_GATE_Z_MOCK_NEXT")
-                               (append ldx (list "bench/verify/vlm/check_gate_z.c" "-o" so)))))
+         (r0 (build-gate-z-obj "build check_gate_z_mock_next.aln"
+                               (list "--lib" "--lib-prefix" "vlmgznext_")
+                               "bench/verify/vlm/check_gate_z_mock_next.aln" "ffi" next-o))
+         (r1 (if (fx= r0 0)
+               (run-step "link libvlm_mock_next.so" nil
+                         (append (list cc "-shared" "-fPIC")
+                                 (append ldx (list next-o "-lpthread" "-lm" "-o" so))))
+               1))
          (r2 (if (fx= r1 0)
-               (run-step "build check_gate_z_mt" nil
+               (build-gate-z-obj "build check_gate_z_workers.aln"
+                                 (list "--lib" "--lib-prefix" "vlmgzw_")
+                                 "bench/verify/vlm/check_gate_z_workers.aln" "ffi" workers-o)
+               1))
+         (r3 (if (fx= r2 0)
+               (build-gate-z-obj "build check_gate_z.aln" nil
+                                 "bench/verify/vlm/check_gate_z.aln" "ffi,io" gz-o)
+               1))
+         (r4 (if (fx= r3 0)
+               (run-step "compile gate_z_preload.c (tsan)" nil
                          (append (list cc "-x" "c" "-std=c11" "-O1" "-g" "-Wall" "-Wextra" "-Werror")
+                                 (append ts-flags (list "-c" "bench/ml/vlm/gate_z_preload.c" "-o" pre-ts))))
+               1))
+         (r5 (if (fx= r4 0)
+               (run-step "link check_gate_z_mt" nil
+                         (append (list cc)
                                  (append ts-flags
-                                         (append ldx (list "bench/verify/vlm/check_gate_z.c"
-                                                           "bench/ml/vlm/gate_z_preload.c"
+                                         (append ldx (list gz-o workers-o pre-ts
                                                            (cat "-L" dir) "-lvlm_mock_next"
                                                            (cat "-Wl,-rpath," dir)
-                                                           "-ldl" "-lpthread" "-o" mt-bin)))))
+                                                           "-ldl" "-lpthread" "-lm" "-o" mt-bin)))))
                1))
-         (r3 (if (fx= r2 0) (run-step "run check_gate_z_mt" ts-env (list mt-bin)) 1))
-         (r4 (if (fx= r3 0)
-               (run-step "build check_gate_z_nonext" nil
-                         (append (list nn-cc "-x" "c" "-std=c11" "-O1" "-g" "-Wall" "-Wextra" "-Werror"
-                                       "-DVLM_GATE_Z_NO_NEXT")
+         (r6 (if (fx= r5 0) (run-step "run check_gate_z_mt" ts-env (list mt-bin)) 1))
+         (r7 (if (fx= r6 0)
+               (run-step "compile gate_z_preload.c (no-next)" nil
+                         (append (list nn-cc "-x" "c" "-std=c11" "-O1" "-g" "-Wall" "-Wextra" "-Werror")
+                                 (append nn-san (list "-c" "bench/ml/vlm/gate_z_preload.c" "-o" pre-nn))))
+               1))
+         (r8 (if (fx= r7 0)
+               (run-step "link check_gate_z_nonext" nil
+                         (append (list nn-cc)
                                  (append nn-san
-                                         (append nn-ldx (list "bench/verify/vlm/check_gate_z.c"
-                                                              "bench/ml/vlm/gate_z_preload.c"
-                                                              "-ldl" "-lpthread" "-o" nn-bin)))))
+                                         (append nn-ldx (list gz-o workers-o pre-nn
+                                                              "-ldl" "-lpthread" "-lm" "-o" nn-bin)))))
                1)))
-    (if (fx= r4 0) (run-step "run check_gate_z_nonext" nn-env (list nn-bin)) 1)))
+    (if (fx= r8 0) (run-step "run check_gate_z_nonext" nn-env (list nn-bin "no-next")) 1)))
 
 ;; CLI entrypoint executing GPU-free Pure-Alien VLM FFI and Gate Z host gates.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)

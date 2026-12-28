@@ -1,0 +1,33 @@
+;;; check_gate_z_mock_next.aln -- The eight "next" symbols behind the Gate Z interposer.
+;;;
+;;; run_vlm_host_gates.aln builds this as its own shared library and links the multithreaded
+;;; test against it, so dlsym(RTLD_NEXT, ...) inside bench/ml/vlm/gate_z_preload.c resolves
+;;; here the way it would resolve into a real CUDA library on a GPU host. Each symbol keeps the
+;;; runtime or driver signature and hands back the same recognizable value, which is all the
+;;; interposer needs in order to count, forward and return.
+
+;; Store the recognizable pointer when the caller gave somewhere to put it.
+(def- put-ptr ((p int)) -> i64 !ffi
+  (progn (if (= p 0) nil (ffi-write-ptr p 0 4096)) 0))
+
+;; Store the recognizable driver handle when the caller gave somewhere to put it.
+(def- put-word ((p int) (v i64)) -> i64 !ffi
+  (progn (if (= p 0) nil (ffi-write-i64 p 0 v)) 0))
+
+(def mock-cuda-malloc ((p int) (sz int)) -> i64 !ffi (put-ptr p))
+(def mock-cuda-malloc-async ((p int) (sz int) (st int)) -> i64 !ffi (put-ptr p))
+(def mock-cuda-malloc-managed ((p int) (sz int) (fl i64)) -> i64 !ffi (put-ptr p))
+(def mock-cuda-host-alloc ((p int) (sz int) (fl i64)) -> i64 !ffi (put-ptr p))
+(def mock-cuda-malloc-host ((p int) (sz int)) -> i64 !ffi (put-ptr p))
+(def mock-cu-mem-alloc ((p int) (sz int)) -> i64 !ffi (put-word p 4096))
+(def mock-cu-mem-create ((h int) (sz int) (prop int) (fl int)) -> i64 !ffi (put-word h 1))
+(def mock-cu-mem-map ((ptr int) (sz int) (off int) (h int) (fl int)) -> i64 0)
+
+(export-c "cudaMalloc" mock-cuda-malloc ((p c-ptr) (sz u64)) -> i32)
+(export-c "cudaMallocAsync" mock-cuda-malloc-async ((p c-ptr) (sz u64) (st c-ptr)) -> i32)
+(export-c "cudaMallocManaged" mock-cuda-malloc-managed ((p c-ptr) (sz u64) (fl u32)) -> i32)
+(export-c "cudaHostAlloc" mock-cuda-host-alloc ((p c-ptr) (sz u64) (fl u32)) -> i32)
+(export-c "cudaMallocHost" mock-cuda-malloc-host ((p c-ptr) (sz u64)) -> i32)
+(export-c "cuMemAlloc_v2" mock-cu-mem-alloc ((p c-ptr) (sz u64)) -> i32)
+(export-c "cuMemCreate" mock-cu-mem-create ((h c-ptr) (sz u64) (prop c-ptr) (fl u64)) -> i32)
+(export-c "cuMemMap" mock-cu-mem-map ((ptr u64) (sz u64) (off u64) (h u64) (fl u64)) -> i32)
