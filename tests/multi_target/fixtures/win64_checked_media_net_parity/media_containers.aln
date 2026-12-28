@@ -1,0 +1,142 @@
+;;; Independent media and font framing vectors. Python struct.pack generated
+;;; RIFF, FLAC STREAMINFO, Ogg pages, ISO BMFF boxes, EBML and OpenType tables.
+;;; The Ogg and FLAC checksums were written using MSB-first polynomial division;
+;;; the SFNT checksums use modular sums of big-endian u32 words.
+(import cmn_show :as w)
+(import wav_checked :as wav)
+(import flac_checked :as flac)
+(import ogg_checked :as ogg)
+(import mp4_checked :as mp4)
+(import ebml_checked :as ebml)
+(import ttf_checked :as ttf)
+(import str :as s)
+
+;; PCM16 mono, 8000 Hz, two samples (-1234, 5678), with fmt then data.
+(def- wav-cases () -> str
+  (let* ((wire (w/raw "524946462800000057415645666d74201000000001000100401f0000803e00000200100064617461040000002efb2e16"))
+         (b (w/octets wire)) (bad (w/octets (w/patch wire 28 (bytes-byte 129))))
+         (bad-align (w/octets (w/patch wire 32 (bytes-byte 4))))
+         (rc (wav/wav-validate bad 0 48 0 1 8000 2 4 2)))
+    (cat (w/check "wav PCM at limits" (w/fields (wav/wav-validate-into b 0 48 0 1 8000 2 4 2 (wav/wav-meta-new)) 10)
+           (list 48 1 1 8000 16 2 44 4 2 48))
+         (w/check "wav sample rate over limit" (wav/wav-validate b 0 48 0 1 7999 2 4 2) -6)
+         (w/check "wav samples over limit" (wav/wav-validate b 0 48 0 1 8000 1 4 2) -8)
+         (w/check "wav data bytes over limit" (wav/wav-validate b 0 48 0 1 8000 2 3 2) -8)
+         (w/check "wav chunks over limit" (wav/wav-validate b 0 48 0 1 8000 2 4 1) -11)
+         (w/check "wav wrong block alignment with correct byte rate" (wav/wav-validate bad-align 0 48 0 1 8000 2 4 2) -6)
+         (w/check "wav inconsistent byte rate diagnostic" (list rc (wav/wav-err-msg rc))
+           (list -6 "wav: inconsistent channels, sample rate, blockAlign, or avgBytesPerSec")))))
+
+;; RFC 9639: STREAMINFO, two-byte padding block, then a constant-zero PCM
+;; subframe. Fixed block of 16 mono samples at 16 kHz, CRC-8 0xd8.
+(def- flac-cases () -> str
+  (let* ((wire (w/raw (cat "664c6143000000220010001000000000000003e800f00000001000000000000000000000000000000000"
+                        "810000020000fff86508000fd80000002685")))
+         (b (w/octets wire)) (bad (w/octets (w/patch wire 54 (bytes-byte 217))))
+         ;; Independently checksummed two-channel frame with the same mono STREAMINFO.
+         (stereo (w/octets (cat (sub wire 0 48) (w/raw "fff86518000f7a000000000000b586")))))
+    (cat (w/check "flac header metadata and first frame offset"
+           (w/fields (flac/flac-validate-into b 0 60 1 2 16000 1 16 16 0 0 (flac/flac-meta-new)) 10)
+           (list 55 16000 1 16 16 16 16 2 48 259))
+         (w/check "flac metadata blocks over limit" (flac/flac-validate b 0 60 1 1 16000 1 16 16 0 0) -6)
+         (w/check "flac sample rate over limit" (flac/flac-validate b 0 60 1 2 15999 1 16 16 0 0) -4)
+         (w/check "flac samples over limit" (flac/flac-validate b 0 60 1 2 16000 1 16 15 0 0) -4)
+         (w/check "flac first frame header CRC" (flac/flac-validate bad 0 60 1 2 16000 1 16 16 0 0) -10)
+         (w/check "flac frame channels differ from STREAMINFO"
+           (flac/flac-validate stereo 0 63 1 2 16000 2 16 16 0 0) -10))))
+
+;; RFC 3533: consecutive BOS and EOS pages for serial 0x89abcdef. The bad
+;; sequence has its own correctly recomputed CRC, so only continuity fails.
+(def- ogg-cases () -> str
+  (let* ((bos "4f67675300020000000000000000efcdab890000000039b663d201026869")
+         (eos "4f6767530004c003000000000000efcdab890100000045dd44420103636174")
+         (bad-seq (w/hex (cat bos "4f6767530004c003000000000000efcdab8902000000fd3a697f0103636174")))
+         ;; BOS granule 960, then EOS granule 959, both with independently computed CRCs.
+         (regress (w/hex (cat "4f6767530002c003000000000000efcdab890000000053b422cc01026869"
+                           "4f6767530004bf03000000000000efcdab8901000000d8aa78d50103636174")))
+         (wire (w/raw (cat bos eos))) (b (w/octets wire))
+         (bad-crc (w/octets (w/patch wire 22 (bytes-byte 56))))
+         (rc (ogg/ogg-validate bad-crc 0 61 6 2 61)))
+    (cat (w/check "ogg BOS EOS and lacing fields" (w/fields (ogg/ogg-validate-into b 0 61 6 2 61 (ogg/ogg-meta-new)) 10)
+           (list 61 2 2 5 2309737967 1 1 1 0 6))
+         (w/check "ogg pages over limit" (ogg/ogg-validate b 0 61 6 1 61) -6)
+         (w/check "ogg bytes over limit" (ogg/ogg-validate b 0 61 6 2 60) -6)
+         (w/check "ogg sequence gap with valid CRC" (ogg/ogg-validate bad-seq 0 61 6 2 61) -9)
+         (w/check "ogg granule moves backwards with valid CRCs" (ogg/ogg-validate regress 0 61 6 2 61) -10)
+         (w/check "ogg checksum diagnostic" (list rc (ogg/ogg-err-msg rc))
+           (list -7 "ogg: Ogg MSB-first CRC-32 checksum mismatch")))))
+
+;; ISO BMFF framing only: iso6, version-zero mvhd at 1000 ticks/second,
+;; and a three-byte mdat. No sample table or decodable video is implied.
+(def- mp4-cases () -> str
+  (let* ((wire (w/raw (cat "000000186674797069736f360000000169736f3669736f6d000000746d6f6f76"
+                        "0000006c6d766864000000000000000000000000000003e80000000000010000010000000000000000000000"
+                        "000100000000000000000000000000000001000000000000000000000000000040000000"
+                        "000000000000000000000000000000000000000000000000000000010000000b6d646174636174")))
+         (b (w/octets wire)) (bad (w/octets (w/patch wire 40 (bytes-byte 2))))
+         (ftyp (sub wire 0 24)) (mvhd (sub wire 32 140)) (mdat (sub wire 140 151))
+         ;; Only the final child's size changes; mdat still begins at the parent boundary.
+         (free (cat ftyp (w/raw "0000007c6d6f6f76") mvhd (w/raw "0000000866726565") mdat))
+         (overrun (w/octets (w/patch free 143 (bytes-byte 9))))
+         ;; moov/trak/mdia/minf/stbl/stsz, with one fixed-size sample and no offset table.
+         (sample (cat ftyp (w/raw "000001046d6f6f76") mvhd (w/raw "000000907472616b0000005c746b6864")
+                   (s/repeat (bytes-byte 0) 84)
+                   (w/raw "0000002c6d646961000000246d696e660000001c7374626c000000147374737a000000000000000300000001") mdat))
+         (bad-stsz (w/octets (w/patch sample 272 (bytes-byte 2))))
+         (rc (mp4/mp4-validate bad 0 151 51 4 2)))
+    (cat (w/check "mp4 ftyp moov mvhd mdat fields" (w/fields (mp4/mp4-validate-into b 0 151 51 4 2 (mp4/mp4-meta-new)) 10)
+           (list 151 4 3 1 0 1 3 2 1769172790 23))
+         (w/check "mp4 boxes over limit" (mp4/mp4-validate b 0 151 51 3 2) -5)
+         (w/check "mp4 nesting over limit" (mp4/mp4-validate b 0 151 51 4 1) -5)
+         (w/check "mp4 child box one byte past parent"
+           (list (mp4/mp4-validate (w/octets free) 0 159 51 5 2)
+             (mp4/mp4-validate overrun 0 159 51 5 2)) (list 159 -3))
+         (w/check "mp4 stsz version two"
+           (list (mp4/mp4-validate (w/octets sample) 0 295 51 10 6)
+             (mp4/mp4-validate bad-stsz 0 295 51 10 6)) (list 295 -6))
+         (w/check "mp4 invalid mvhd version diagnostic" (list rc (mp4/mp4-err-msg rc))
+           (list -6 "mp4: moov/mvhd structural or FullBox version violation")))))
+
+;; RFC 8794 and Matroska: header with seven fields, then a known-size
+;; Segment containing Info with TimestampScale, MuxingApp and WritingApp.
+(def- ebml-cases () -> str
+  (let* ((wire (w/raw (cat "1a45dfa3a34286810142f7810142f2810442f381084282886d6174726f736b614287810442858102"
+                        "185380679a1549a966952ad7b1830f42404d8084756e6974574184756e6974")))
+         (b (w/octets wire)) (bad (w/octets (w/patch wire 24 "x")))
+         (rc (ebml/ebml-validate bad 0 71 22 13 1 3 1)))
+    (cat (w/check "ebml header and segment fields" (w/fields (ebml/ebml-validate-into b 0 71 22 13 1 3 1 (ebml/ebml-meta-new)) 10)
+           (list 0 2 1 2 45 71 0 0 0 13))
+         (w/check "ebml elements over limit" (ebml/ebml-validate b 0 71 22 12 1 3 1) -9)
+         (w/check "ebml nesting over limit" (ebml/ebml-validate b 0 71 22 13 1 2 1) -9)
+         (w/check "ebml unknown doctype diagnostic" (list rc (ebml/ebml-err-msg rc))
+           (list -8 "doctype policy violation or malformed block/lacing/track-ref")))))
+
+;; OpenType SFNT profile: two empty glyphs, two hmetrics, and a format-6
+;; cmap for A. Directory includes seven tables, with correct padding, table
+;; checksums and adjustment. This is a framing sample, not a display font.
+(def- ttf-cases () -> str
+  (let* ((wire (w/raw (cat "000100000007004000020030636d6170000a005c0000007c00000018676c7966000000000000009400000000"
+                        "686561645f1444fd00000094000000366868656105de0067000000cc00000024686d7478044c0000000000f000000008"
+                        "6c6f636100000000000000f8000000066d617870000300020000010000000020"
+                        "00000001000300010000000c0006000c00000041000100010001000000020000012a2bea5f0f3cf500000800"
+                        "000000000000000000000000000000000000000000000000000000080002000000000000"
+                        "0001000005dcfe0c00000258000000000000000100000000000000000000000000000002"
+                        "01f400000258000000000000000000000001000000020000000000000000000200000000000000000000000000000000")))
+         (b (w/octets wire)) (bad (w/octets (w/patch wire 159 (bytes-byte 235))))
+         ;; Increment only the cmap directory checksum and decrement head.checkSumAdjustment.
+         ;; The file still sums to 0xB1B0AFBA; head excludes its adjustment from its own checksum.
+         (table-bad (w/octets (w/patch (w/patch wire 19 (bytes-byte 93)) 159 (bytes-byte 233))))
+         (rc (ttf/ttf-validate bad 0 288 31 7 2 1)))
+    (cat (w/check "ttf directory and core table fields" (w/fields (ttf/ttf-validate-into b 0 288 31 7 2 1 (ttf/ttf-meta-new)) 10)
+           (list 288 1 7 2 2048 0 2 1 288 31))
+         (w/check "ttf tables over limit" (ttf/ttf-validate b 0 288 31 6 2 1) -2)
+         (w/check "ttf glyphs over limit" (ttf/ttf-validate b 0 288 31 7 1 1) -7)
+         (w/check "ttf cmap subtables over limit" (ttf/ttf-validate b 0 288 31 7 2 0) -9)
+         (w/check "ttf table checksum wrong with correct whole-font checksum"
+           (ttf/ttf-validate table-bad 0 288 31 7 2 1) -10)
+         (w/check "ttf whole font checksum diagnostic" (list rc (ttf/ttf-err-msg rc))
+           (list -10 "ttf: OpenType per-table or whole-font checksum mismatch")))))
+
+;; Each accepted or rejected value contributes to the identical transcript.
+(def xa-cli-main () -> i64 (!io !exec)
+  (w/finish (cat (wav-cases) (flac-cases) (ogg-cases) (mp4-cases) (ebml-cases) (ttf-cases))))

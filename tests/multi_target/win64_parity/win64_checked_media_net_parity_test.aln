@@ -1,0 +1,65 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
+;;; Check the checked media and network library parsers against independent wire
+;;; vectors. Each stock Linux and Win64 build must give the known answers before
+;;; its complete stdout is compared byte for byte across targets and opt levels.
+;;; Run from the repo root; --no-skip requires a Wine runner and linker.
+
+(import mt_test_helpers :only (tally3-check))
+(import sh :as sh)
+(import win64_parity_harness :as h)
+
+;; Schedule the larger checked-parser programs first at each optimization level.
+(def- programs () -> (list str) (list "net_text" "media_images" "net_binary" "media_containers"))
+
+;; Make one bounded execution job with independent stdout and stderr files.
+(def- run-jobs ((env h/Env) (bs (list h/Build)) (vars h/Vars) (runner (list str))) -> (list h/Job)
+  (if (null bs) nil
+    (let ((b (car bs)))
+      (cons (vec vars 30 (h/file-of env b ".run") (append runner (list (h/file-of env b ".exe"))))
+        (run-jobs env (cdr bs) vars runner)))))
+
+;; Check exit status and empty stderr before accepting any reference bytes.
+(def- accept ((st (list i64)) (b h/Build) (r h/Run)) -> (list i64) !io
+  (tally3-check (h/check-run st (cat (h/label b) " passes the known answers") r)
+    (cat (h/label b) " has empty stderr") (equal (at r 2) "")))
+
+;; Collect only successful, complete Linux -O1 output and test the comparison
+;; against bit flips, truncation and line-ending changes in real transcripts.
+(def- references ((st (list i64)) (bs (list h/Build)) (rs (list h/Run)) (out (map str str)))
+  -> (pair (list i64) (map str str)) !io
+  (if (null bs) (cons st out)
+    (let* ((b (car bs)) (r (car rs)) (got (at r 1))
+           (ok (and (fx= (at r 0) 0) (equal (at r 2) "") (h/tampering-refused? got)))
+           (st1 (tally3-check (accept st b r) (cat (h/label b) " is complete and rejects tampering") ok)))
+      (references st1 (cdr bs) (cdr rs) (if ok (put out (h/title b) got) out)))))
+
+;; Check every non-reference run against the independently checked reference.
+(def- compare-runs ((st (list i64)) (bs (list h/Build)) (rs (list h/Run)) (out (map str str))) -> (list i64) !io
+  (if (null bs) st
+    (let* ((b (car bs)) (r (car rs))
+           (st1 (tally3-check (accept st b r) (cat (h/label b) " prints the same bytes")
+                   (h/same? (get-or out (h/title b) "") (at r 1)))))
+      (compare-runs st1 (cdr bs) (cdr rs) out))))
+
+;; Compile every target even if Wine is absent, and use the shared AMD64 COFF,
+;; PE32+ and exact system DLL allowlist checks before running any Windows image.
+(def- suite ((env h/Env) (tools h/Tools)) -> (list i64) (!io !fs !fs-ro !exec !actors !try)
+  (let* ((names (programs)) (l1 (h/builds names "-O1" nil)) (l2 (h/builds names "-O2" nil))
+         (wins (append (h/builds names "-O1" t) (h/builds names "-O2" t)))
+         (all (append l1 l2 wins)) (fix "tests/multi_target/fixtures/win64_checked_media_net_parity")
+         (st (h/check-compiled (list 0 0 0) env all (h/compile-all env fix all)))
+         (ref (references st l1 (h/run-files env 2 (run-jobs env l1 nil nil)) (map)))
+         (cmp (compare-runs (car ref) l2 (h/run-files env 2 (run-jobs env l2 nil nil)) (cdr ref))))
+    (if (not (equal (h/tools-no-linker tools) "")) cmp
+      (let ((linked (h/link-all cmp env wins tools)))
+        (if (or (not (equal (h/tools-no-runner tools) "")) (fx> (nth 1 linked) 0)) linked
+          ;; Serialize Wine startup inside the private prefix; no user prefix is needed.
+          (let ((jobs (run-jobs env wins (h/wine-vars env tools) (list (h/tools-runner tools)))))
+            (compare-runs linked wins (h/run-files env 1 jobs) (cdr ref))))))))
+
+;; Use the harness's fail-closed --no-skip path. Refuse a shared prefix rather
+;; than running Wine without the harness owning its cleanup.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (if (equal (sh/getenv-or "WINEPREFIX" "") "")
+    (h/suite-main "win64_checked_media_net_parity" (cdr (sys-argv)) 145 suite)
+    (progn (print-err "[FAIL] win64_checked_media_net_parity: unset WINEPREFIX for private Wine cleanup") 1)))

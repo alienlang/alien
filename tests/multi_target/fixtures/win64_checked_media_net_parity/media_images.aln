@@ -1,0 +1,103 @@
+;;; Image framing vectors: PNG, GIF89a, Windows BMP, baseline JPEG and WebP.
+;;; Python struct/zlib generated the PNG, GIF, BMP and JPEG wire bytes. FFmpeg
+;;; with libwebp independently encoded the VP8L sample. No Alien emitters run.
+(import cmn_show :as w)
+(import png_checked :as png)
+(import gif_checked :as gif)
+(import bmp_checked :as bmp)
+(import jpeg_checked :as jpeg)
+(import webp_checked :as webp)
+
+;; PNG RGBA8, 2x1, filter type 0, pixels (10,20,30,255) and (2,4,8,128).
+;; IDAT is zlib.compress of the nine row bytes, with CRC-32 over type + data.
+(def- png-cases () -> str
+  (let* ((wire (w/raw (cat "89504e470d0a1a0a0000000d4948445200000002000000010806000000f4227f8a"
+                        "000000114944415478da63e01291fbcfc4c2d10000073801caca846bb40000000049454e44ae426082")))
+         (b (w/octets wire)) (bad (w/octets (w/patch wire 73 (bytes-byte 131)))))
+    (cat (w/check "png rgba row and chunk fields" (w/fields (png/png-validate-into b 0 74 0 2 2 9 3 17 0 (png/png-meta-new)) 10)
+           (list 74 2 1 8 6 0 9 3 17 0))
+         (w/check "png pixel budget one below image count" (png/png-validate b 0 74 0 2 1 9 3 17 0) -7)
+         (w/check "png decoded bytes over limit" (png/png-validate b 0 74 0 2 2 8 3 17 0) -7)
+         (w/check "png chunks over limit" (png/png-validate b 0 74 0 2 2 9 2 17 0) -10)
+         (w/check "png idat bytes over limit" (png/png-validate b 0 74 0 2 2 9 3 16 0) -10)
+         (w/check "png CRC diagnostic" (w/outcome (png/png-validate-checked bad 0 74 0 2 2 9 3 17 0))
+           (list 'err "png: chunk CRC-32 mismatch"))
+         (w/check "png forced CRC overrides skip" (png/png-validate bad 0 74 24 2 2 9 3 17 0) -5)
+         (w/check "png explicit CRC skip" (png/png-validate bad 0 74 8 2 2 9 3 17 0) 74))))
+
+;; GIF89a 2x1, red/green palette, LSB-first 3-bit LZW codes 4,0,4,1,5.
+(def- gif-cases () -> str
+  (let* ((wire (w/raw "47494638396102000100800000ff000000ff002c00000000020001000002020453003b"))
+         (b (w/octets wire)) (bad (w/octets (w/patch wire 29 (bytes-byte 1)))))
+    (cat (w/check "gif screen palette and frame fields" (w/fields (gif/gif-validate-into b 0 35 0 2 2 1 2 2 1 (gif/gif-meta-new)) 10)
+           (list 35 89 2 1 1 2 2 2 1 35))
+         (w/check "gif dimensions over limit" (gif/gif-validate b 0 35 0 1 2 1 2 2 1) -3)
+         (w/check "gif pixel budget one below image count" (gif/gif-validate b 0 35 0 2 1 1 2 2 1) -9)
+         (w/check "gif LZW bytes over limit" (gif/gif-validate b 0 35 0 2 2 1 2 1 1) -8)
+         (w/check "gif subblocks over limit" (gif/gif-validate b 0 35 0 2 2 1 2 2 0) -11)
+         (w/check "gif invalid LZW minimum code size" (gif/gif-validate bad 0 35 0 2 2 1 2 2 1) -8))))
+
+;; BITMAPINFOHEADER for 3x(-2) BI_RGB with 24-bit BGR and a 12-byte stride.
+(def- bmp-cases () -> str
+  (let* ((wire (w/raw (cat "424d4e00000000000000360000002800000003000000feffffff010018000000000018000000130b0000130b000000000000000000"
+                        "000000ff00ff00ff0000000000ff000000ff000000ff000000")))
+         (b (w/octets wire)) (bad (w/octets (w/patch wire 26 (bytes-byte 2))))
+         ;; Width four has no row padding. BI_RGB permits biSizeImage of zero.
+         (unpadded (w/patch (w/patch wire 18 (bytes-byte 4)) 34 (bytes-byte 0)))
+         (short (w/octets (sub (w/patch unpadded 2 (bytes-byte 77)) 0 77))))
+    (cat (w/check "bmp top down image and row fields" (w/fields (bmp/bmp-validate-into b 0 78 2 3 6 24 (bmp/bmp-meta-new)) 10)
+           (list 78 3 2 24 0 1 54 12 24 78))
+         (w/check "bmp dimensions over limit" (bmp/bmp-validate b 0 78 2 2 6 24) -4)
+         (w/check "bmp pixels over limit" (bmp/bmp-validate b 0 78 2 3 5 24) -7)
+         (w/check "bmp decoded bytes over limit" (bmp/bmp-validate b 0 78 2 3 6 23) -7)
+         (w/check "bmp pixel array one byte short"
+           (list (bmp/bmp-validate (w/octets unpadded) 0 78 2 4 8 32)
+             (bmp/bmp-validate short 0 77 2 4 8 32)) (list 78 -8))
+         (w/check "bmp header rejects two planes" (bmp/bmp-validate bad 0 78 2 3 6 24) -5))))
+
+;; T.81 grayscale 2x1, COM contains seven bytes. Table 0 is all twos;
+;; DC category zero and AC EOB use one-bit code 0, so entropy is 0x3f.
+(def- jpeg-cases () -> str
+  (let* ((wire (w/raw (cat "ffd8fffe000966697874757265ffdb004300"
+                        "0202020202020202020202020202020202020202020202020202020202020202"
+                        "0202020202020202020202020202020202020202020202020202020202020202"
+                        "ffc0000b080001000201011100ffc40026000100000000000000000000000000000000"
+                        "100100000000000000000000000000000000ffda0008010100003f003fffd9")))
+         (b (w/octets wire)) (bad (w/octets (w/patch wire 18 (bytes-byte 0))))
+         ;; The DC table now has two one-bit codes: 2 * 32768 = 65536.
+         (full-tree (w/octets (cat (sub wire 0 95)
+                      (w/raw "ffc4002700020000000000000000000000000000000001100100000000000000000000000000000000")
+                      (sub wire 135 148)))))
+    (cat (w/check "jpeg baseline frame table and scan fields"
+           (w/fields (jpeg/jpeg-validate-into b 0 148 0 2 2 2 1 7 (jpeg/jpeg-meta-new)) 12)
+           (list 0 2 1 1 192 1 1 1 1 0 7 148))
+         (w/check "jpeg pixel budget one below image count" (jpeg/jpeg-validate b 0 148 0 2 1 2 1 7) -4)
+         (w/check "jpeg decoded bytes over limit" (jpeg/jpeg-validate b 0 148 0 2 2 1 1 7) -4)
+         (w/check "jpeg Huffman Kraft sum equals 65536" (jpeg/jpeg-validate full-tree 0 149 0 2 2 2 1 7) -8)
+         (w/check "jpeg comment bytes over limit" (jpeg/jpeg-validate b 0 148 0 2 2 2 1 6) -12)
+         (w/check "jpeg zero quantizer diagnostic" (w/outcome (jpeg/jpeg-validate-checked bad 0 148 0 2 2 2 1 7))
+           (list 'err "jpeg: invalid DQT table, zero quantization entry, or missing DQT")))))
+
+;; RFC 9649 lossless WebP, opaque red 4x2. External reference: FFmpeg
+;; color=c=red:s=4x2:d=0.04, -c:v libwebp -lossless 1 -frames:v 1.
+(def- webp-cases () -> str
+  (let* ((wire (w/raw "524946461c000000574542505650384c0f0000002f034000000710f58ffe0722a2ff0100"))
+         (b (w/octets wire)) (bad (w/octets (w/patch wire 24 (bytes-byte 32))))
+         (pad (w/octets (w/patch wire 35 (bytes-byte 1))))
+         ;; Same FFmpeg command with s=2x4; width fits the cap of 3 but height does not.
+         (tall (w/hex "524946461c000000574542505650384c0f0000002f01c000000710f58ffe0722a2ff0100")))
+    (cat (w/check "webp lossless dimensions and frame fields"
+           (w/fields (webp/webp-validate-into b 0 36 0 4 8 1 8 1 (webp/webp-meta-new)) 10)
+           (list 36 2 4 2 1 1 8 0 36 64))
+         (w/check "webp dimensions over limit" (webp/webp-validate b 0 36 0 3 8 1 8 1) -9)
+         (w/check "webp height alone exceeds max-dim"
+           (list (webp/webp-validate tall 0 36 0 4 8 1 8 1)
+             (webp/webp-validate tall 0 36 0 3 8 1 8 1)) (list 36 -9))
+         (w/check "webp pixels over limit" (webp/webp-validate b 0 36 0 4 7 1 8 1) -9)
+         (w/check "webp total pixels over limit" (webp/webp-validate b 0 36 0 4 8 1 7 1) -9)
+         (w/check "webp nonzero lossless version" (webp/webp-validate bad 0 36 0 4 8 1 8 1) -5)
+         (w/check "webp nonzero odd pad" (webp/webp-validate pad 0 36 2 4 8 1 8 1) -3))))
+
+;; All five image scanners must pass before any answer is printed.
+(def xa-cli-main () -> i64 (!io !exec)
+  (w/finish (cat (png-cases) (gif-cases) (bmp-cases) (jpeg-cases) (webp-cases))))
