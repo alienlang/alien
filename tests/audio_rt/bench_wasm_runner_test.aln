@@ -65,35 +65,100 @@
 
 ;; ---- Compile gates ----
 
+;; A pooled subprocess job and its outcome, as handed to sh/run-parallel.
+(type SubJob (tuple str (list str) (? EnvPairs) (? str) (? i64)))
+(type SubRes (tuple str i64 str str i64))
+
 ;; Modules that must compile without any capability.
 (def- pure-modules () -> (list str)
   (list "wasm_bench_input" "wasm_bench_object" "wasm_bench_plan" "wasm_bench_report" "wasm_bench_selftest"))
 
-;; Compile one source with strict types, -O2 and IR verification.
-(def- strict-build ((ctx Ctx) (path str) (extra (list str))) -> bool (!io !fs-ro !exec)
-  (let ((r (sh/exec-timeout 200 nil
-             (append (list (src ctx "build/alien") "--lib-dir" (src ctx "lib") "--strict-types" "-O2" "--verify-ir"
-                           "--file" (src ctx path))
-                     extra)
-             "")))
-    (chk (fx= (at r 0) 0) (cat path " --strict-types -O2 --verify-ir: " (at r 1) (at r 2)))))
+;; The decimal value of s from i, or -1 when s is empty, longer than 9 digits, or holds a non-digit.
+(def- decimal-value ((s str) (i i64) (acc i64)) -> i64
+  (cond ((or (fx= (len s) 0) (fx> (len s) 9)) -1)
+        ((fx>= i (len s)) acc)
+        ((and (fx>= (byte s i) 48) (fx<= (byte s i) 57))
+         (decimal-value s (fx+ i 1) (fx+ (fx* acc 10) (fx- (byte s i) 48))))
+        (t -1)))
 
-;; Compile the pure modules in turn.
-(def- build-pure ((ctx Ctx) (names (list str))) -> bool (!io !fs-ro !exec)
-  (or (null names)
-      (and (strict-build ctx (cat "bench/audio_rt/" (car names) ".aln")
-                         (list "--caps" "none" "--lib" "--out-obj" (work ctx (cat (car names) ".o"))))
-           (build-pure ctx (cdr names)))))
+;; Env `name` parsed as an integer in 1..16; 0 means unset, empty, out of range, or not one to two ASCII digits.
+(def- env-int ((name str)) -> i64 (!fs-ro !exec)
+  (let ((v (sh/getenv name)))
+    (cond ((not (stringp v)) 0)
+          ((fx< (len v) 1) 0)
+          ((fx> (len v) 2) 0)
+          ((not (and (fx>= (byte v 0) 48) (fx<= (byte v 0) 57))) 0)
+          ((and (fx> (len v) 1) (not (and (fx>= (byte v 1) 48) (fx<= (byte v 1) 57)))) 0)
+          (t (let ((n (decimal-value v 0 0))) (if (and (fx>= n 1) (fx<= n 16)) n 0))))))
+
+;; Parallel width of this suite's subprocess pools: AUDIO_RT_SUB_JOBS in 1..16, else 2 when the package runner
+;; already runs this suite beside others (ALIEN_AUDIO_RT_JOBS above 1, so several pooled suites on a 16 GiB runner
+;; never oversubscribe RAM), else min(4, nproc). OMP_NUM_THREADS never widens the pool, since every job is already
+;; a process and the width must not multiply.
+(def- sub-jobs () -> i64 (!fs-ro !exec)
+  (let ((n (env-int "AUDIO_RT_SUB_JOBS")))
+    (if (fx> n 0)
+      n
+      (let ((c (sh/nproc)))
+        (cond
+          ((fx> (env-int "ALIEN_AUDIO_RT_JOBS") 1) (if (fx< c 2) c 2))
+          ((fx< c 1) 1)
+          ((fx> c 4) 4)
+          (t c))))))
+
+;; Run every spec in one bounded pool and return the results in submission order, or nil when the pool did not
+;; return exactly one result per spec. The pool timeout stays nil, as every serial check had no budget beyond the
+;; one inside its own argv, so a slow job fails its own check instead of a budget nobody chose. A failed pool never
+;; decides pass or fail by itself; the caller reports the first real failure, or this pool failure when there is none.
+(def- pool-run ((specs (list SubJob))) -> (? (list SubRes)) (!io !fs-ro !exec !actors !try)
+  (let (((rs (list SubRes)) (sh/run-parallel (sub-jobs) specs)))
+    (if (fx= (len rs) (len specs)) rs nil)))
+
+;; Argv of one strict-types, -O2 and IR-verified build of path with extra. The job's own 200 s budget travels as
+;; the spec's timeout slot, so the pool kills it the same way the serial checks did.
+(def- build-argv ((ctx Ctx) (path str) (extra (list str))) -> (list str)
+  (append (list (src ctx "build/alien") "--lib-dir" (src ctx "lib")
+                "--strict-types" "-O2" "--verify-ir" "--file" (src ctx path))
+          extra))
+
+;; One pool spec for one build, with the 200 s budget in the spec's timeout slot and no pool-level timeout.
+(def- build-spec ((ctx Ctx) (path str) (extra (list str))) -> SubJob !exec
+  (vec path (build-argv ctx path extra) nil nil 200))
+
+;; Pool specs for the pure modules, each with --caps none and its own object file.
+(def- pure-build-specs ((ctx Ctx) (names (list str))) -> (list SubJob) !exec
+  (if (null names) nil
+      (cons (build-spec ctx (cat "bench/audio_rt/" (car names) ".aln")
+                        (list "--caps" "none" "--lib" "--out-obj" (work ctx (cat (car names) ".o"))))
+            (pure-build-specs ctx (cdr names)))))
+
+;; Every strict build this suite runs, in the order the serial checks first reported them: the pure modules, the run
+;; module, the benchmark and the suite itself. Each writes only its own object or binary.
+(def- build-specs ((ctx Ctx)) -> (list SubJob) !exec
+  (append (pure-build-specs ctx (pure-modules))
+          (list (build-spec ctx "bench/audio_rt/wasm_bench_run.aln"
+                            (list "--lib" "--out-obj" (work ctx "wasm_bench_run.o")))
+                (build-spec ctx "bench/audio_rt/bench_wasm.aln" (list "--out-elf" (ctx-elf ctx)))
+                (build-spec ctx "tests/audio_rt/bench_wasm_runner_test.aln"
+                            (list "--out-elf" (work ctx "suite"))))))
+
+;; Require every pooled build to have exited 0, reporting the first failure with the serial message.
+(def- check-build-results ((specs (list SubJob)) (rs (list SubRes))) -> bool !io
+  (if (null specs) t
+      (let ((r (car rs)))
+        (and (chk (and (equal (at r 0) (at (car specs) 0)) (fx= (at r 1) 0))
+                  (cat (at (car specs) 0) " --strict-types -O2 --verify-ir: " (at r 2) (at r 3)))
+             (check-build-results (cdr specs) (cdr rs))))))
 
 ;; Compile everything, this suite included, and run the controls.
-(def- check-builds ((ctx Ctx)) -> bool (!io !fs-ro !exec)
-  (and (build-pure ctx (pure-modules))
-       (strict-build ctx "bench/audio_rt/wasm_bench_run.aln" (list "--lib" "--out-obj" (work ctx "wasm_bench_run.o")))
-       (strict-build ctx "bench/audio_rt/bench_wasm.aln" (list "--out-elf" (ctx-elf ctx)))
-       (strict-build ctx "tests/audio_rt/bench_wasm_runner_test.aln" (list "--out-elf" (work ctx "suite")))
-       (let ((r (run ctx (ctx-elf ctx) "/" nil (list "--self-test"))))
-         (chk (and (fx= (at r 0) 0) (equal (at r 1) "[PASS] bench_wasm self-test\n")) (cat "--self-test: " (at r 2))))
-       (pass "all modules compile with --strict-types -O2 --verify-ir, pure ones with --caps none")))
+(def- check-builds ((ctx Ctx)) -> bool (!io !fs-ro !exec !actors !try)
+  (let* ((specs (build-specs ctx)) (rs (pool-run specs)))
+    (if (null rs)
+      (progn (print-err "[FAIL] bench_wasm_runner: the build pool returned no results") nil)
+      (and (check-build-results specs rs)
+           (let ((r (run ctx (ctx-elf ctx) "/" nil (list "--self-test"))))
+             (chk (and (fx= (at r 0) 0) (equal (at r 1) "[PASS] bench_wasm self-test\n")) (cat "--self-test: " (at r 2))))
+           (pass "all modules compile with --strict-types -O2 --verify-ir, pure ones with --caps none")))))
 
 ;; ---- JavaScript bridge ----
 
@@ -211,24 +276,58 @@
     (and (chk (equal log want) (cat "timed arms share function code: expected " want ", got " log))
          (chk (fx= mono n) (cat "V8 call sites: expected " (str n) " monomorphic arms, got " (str mono))))))
 
+;; JSON of one refused arm, as the serial check spelled it.
+(def- refuse-arm-text ((arm (pair str str))) -> str
+  (cat "{\"module\":" (car arm) ",\"name\":\"p\",\"args\":" (cdr arm) ",\"hasStatus\":true}"))
+
+;; Job JSON of one refused arm, with the module the timing check already wrote.
+(def- refuse-arm-job ((arm (pair str str))) -> str
+  (cat "{\"pages\":1,\"modules\":[{\"path\":\"counter.wasm\",\"importsMemory\":false}],\"operations\":["
+       "{\"kind\":\"time\",\"warmup\":1,\"batches\":1,\"calls\":1,\"arms\":[" (refuse-arm-text arm) "]}]}"))
+
+;; Write every refused-arm job into its own directory: the module, the arm job and an empty log.
+(def- refuse-prep ((ctx Ctx) (arms (list (pair str str))) (wasm str) (i i64) (acc (list str))) -> (list str) !fs
+  (if (null arms) (reverse acc)
+      (let ((dir (sh/path-join (ctx-dir ctx) (cat "arm-" (str i)))))
+        (progn (sh/mkdir-p dir)
+               (write-file (sh/path-join dir "counter.wasm") wasm)
+               (write-file (sh/path-join dir "arm.json") (refuse-arm-job (car arms)))
+               (write-file (sh/path-join dir "arm.log") "")
+               (refuse-prep ctx (cdr arms) wasm (fx+ i 1) (cons dir acc))))))
+
+;; Pool specs for the refused arms, in order, each in its own directory.
+(def- refuse-specs ((ctx Ctx) (dirs (list str)) (arms (list (pair str str))) (i i64) (acc (list SubJob))) -> (list SubJob) !exec
+  (if (null arms) (reverse acc)
+      (let ((dir (car dirs)))
+        (refuse-specs ctx (cdr dirs) (cdr arms) (fx+ i 1)
+                      (cons (vec (str i)
+                                 (list (ctx-node ctx) "-r" (work ctx "watch.cjs")
+                                       (src ctx "bench/audio_rt/bench_wasm.mjs") "arm.json" "arm.bin")
+                                 (list (cons "WATCH_LOG" (sh/path-join dir "arm.log")))
+                                 dir 60)
+                            acc)))))
+
+;; Require every refused arm to fail with the serial message, in arm order.
+(def- check-refuse-results ((ctx Ctx) (arms (list (pair str str))) (rs (list SubRes)) (i i64)) -> bool (!io !fs-ro)
+  (if (null arms) t
+      (let* ((dir (sh/path-join (ctx-dir ctx) (cat "arm-" (str i))))
+             (r (car rs))
+             (text (refuse-arm-text (car arms)))
+             (logp (sh/path-join dir "arm.log"))
+             (log (if (sh/file-p logp) (read-file logp) "")))
+        (and (chk (and (fx= (at r 1) 1) (has-text (at r 3) "TypeError: arm 0: module and arguments must be numbers")
+                       (equal log "0 arms, 0 sources") (not (sh/exists-p (sh/path-join dir "arm.bin"))))
+                  (cat "bridge did not reject arm before building code " text " (exit " (str (at r 1)) ", watch: " log "): " (at r 3)))
+             (check-refuse-results ctx (cdr arms) (cdr rs) (fx+ i 1))))))
+
 ;; Require that the bridge refuses each arm, given as JSON for its module and arguments, before it builds any code.
-(def- refuse-arms ((ctx Ctx) (arms (list (pair str str)))) -> bool (!io !fs !fs-ro !exec)
-  (if (null arms)
-    (pass "bridge builds code from checked numbers only")
-    (let* ((text (cat "{\"module\":" (car (car arms)) ",\"name\":\"p\",\"args\":" (cdr (car arms))
-                      ",\"hasStatus\":true}"))
-           (_j (write-file (work ctx "arm.json")
-                 (cat "{\"pages\":1,\"modules\":[{\"path\":\"counter.wasm\",\"importsMemory\":false}],\"operations\":["
-                      "{\"kind\":\"time\",\"warmup\":1,\"batches\":1,\"calls\":1,\"arms\":[" text "]}]}")))
-           (_l (write-file (work ctx "arm.log") ""))
-           (r (sh/exec-in-dir (ctx-dir ctx) (list (cons "WATCH_LOG" "arm.log"))
-                (list "timeout" "60" (ctx-node ctx) "-r" "./watch.cjs"
-                      (src ctx "bench/audio_rt/bench_wasm.mjs") "arm.json" "arm.bin") ""))
-           (log (read-file (work ctx "arm.log"))))
-      (and (chk (and (fx= (at r 0) 1) (has-text (at r 2) "TypeError: arm 0: module and arguments must be numbers")
-                     (equal log "0 arms, 0 sources") (not (sh/exists-p (work ctx "arm.bin"))))
-                (cat "bridge did not reject arm before building code " text " (exit " (str (at r 0)) ", watch: " log "): " (at r 2)))
-           (refuse-arms ctx (cdr arms))))))
+(def- refuse-arms ((ctx Ctx) (arms (list (pair str str)))) -> bool (!io !fs !fs-ro !exec !actors !try)
+  (let* ((dirs (refuse-prep ctx arms (read-file (work ctx "counter.wasm")) 0 nil))
+         (rs (pool-run (refuse-specs ctx dirs arms 0 nil))))
+    (if (null rs)
+      (progn (print-err "[FAIL] bench_wasm_runner: the refuse pool returned no results") nil)
+      (and (check-refuse-results ctx arms rs 0)
+           (pass "bridge builds code from checked numbers only")))))
 
 ;; Modules and argument lists that are not finite numbers, though most of them would convert to one.
 (def- bad-arms () -> (list (pair str str))
@@ -278,16 +377,11 @@
     "\n"))
 
 ;; Report numbers equal JSON.stringify(Number(x.toFixed(n))) on thousands of values.
-(def- check-numbers ((ctx Ctx)) -> bool (!io !fs !fs-ro !exec)
-  (let ((probe (work ctx "probe.aln")))
-    (write-file probe (cat (probe-source) "\n"))
-    (let* ((r (sh/exec-timeout 200 nil
-                (list (src ctx "build/alien-run") "--no-cache" "--lib-dir" (src ctx "lib") "--lib-dir"
-                      (src ctx "bench/audio_rt") probe) ""))
-           (o (sh/exec-timeout 60 nil (list (ctx-node ctx) "-e" (oracle-source)) (at r 1))))
-      (and (chk (fx= (at r 0) 0) (cat "number probe: " (at r 2)))
-           (chk (equal (at o 1) "6021 values\n") (cat "number text differs from JavaScript: " (at o 1) (at o 2)))
-           (pass "6021 values print like JSON.stringify(Number(x.toFixed(n)))")))))
+(def- check-numbers-probe ((ctx Ctx) (r SubRes)) -> bool (!io !exec)
+  (let ((o (sh/exec-timeout 60 nil (list (ctx-node ctx) "-e" (oracle-source)) (at r 2))))
+    (and (chk (fx= (at r 1) 0) (cat "number probe: " (at r 3)))
+         (chk (equal (at o 1) "6021 values\n") (cat "number text differs from JavaScript: " (at o 1) (at o 2)))
+         (pass "6021 values print like JSON.stringify(Number(x.toFixed(n)))"))))
 
 ;; ---- Statistics against Node ----
 
@@ -337,17 +431,11 @@
     "\n"))
 
 ;; Median, p99 and maximum have the bits that a full sort in JavaScript gives.
-(def- check-statistics ((ctx Ctx)) -> bool (!io !fs !fs-ro !exec)
-  (let ((probe (work ctx "summary.aln")) (data (work ctx "samples.bin")))
-    (write-file probe (cat (summary-source) "\n"))
-    (let* ((made (sh/exec-timeout 60 nil (list (ctx-node ctx) "-e" (samples-source) data) ""))
-           (r (sh/exec-timeout 200 nil
-                (list (src ctx "build/alien-run") "--no-cache" "--lib-dir" (src ctx "lib") "--lib-dir"
-                      (src ctx "bench/audio_rt") probe data) ""))
-           (o (sh/exec-timeout 60 nil (list (ctx-node ctx) "-e" (samples-source)) (at r 1))))
-      (and (chk (and (fx= (at made 0) 0) (fx= (at r 0) 0)) (cat "summary probe: " (at made 2) (at r 2)))
-           (chk (equal (at o 1) "48 samples\n") (cat "statistics differ from JavaScript: " (at o 1) (at o 2)))
-           (pass "median, p99 and maximum of 48 samples equal those of a full sort")))))
+(def- check-statistics-probe ((ctx Ctx) (made-rc i64) (made-err str) (r SubRes)) -> bool (!io !exec)
+  (let ((o (sh/exec-timeout 60 nil (list (ctx-node ctx) "-e" (samples-source)) (at r 2))))
+    (and (chk (and (fx= made-rc 0) (fx= (at r 1) 0)) (cat "summary probe: " made-err (at r 3)))
+         (chk (equal (at o 1) "48 samples\n") (cat "statistics differ from JavaScript: " (at o 1) (at o 2)))
+         (pass "median, p99 and maximum of 48 samples equal those of a full sort"))))
 
 ;; ---- Reference files against Node ----
 
@@ -420,18 +508,39 @@
     "\n"))
 
 ;; Reference files are split into lines and words exactly as JavaScript's trim and split do.
-(def- check-ref-text ((ctx Ctx)) -> bool (!io !fs !fs-ro !exec)
-  (let ((probe (work ctx "refs.aln")) (data (work ctx "refs.bin")))
-    (write-file probe (cat (refs-probe-source) "\n"))
-    (let* ((made (sh/exec-timeout 60 nil (list (ctx-node ctx) "-e" (refs-source) data) ""))
-           (r (sh/exec-timeout 200 nil
-                (list (src ctx "build/alien-run") "--no-cache" "--lib-dir" (src ctx "lib") "--lib-dir"
-                      (src ctx "bench/audio_rt") probe data) ""))
-           (o (sh/exec-timeout 60 nil (list (ctx-node ctx) "-e" (refs-source)) (at r 1))))
-      (and (chk (and (fx= (at made 0) 0) (fx= (at r 0) 0)) (cat "reference probe: " (at made 2) (at r 2)))
-           (chk (equal (at o 1) "3150 files, 594 accepted\n")
-                (cat "references differ from JavaScript: " (at o 1) (at o 2)))
-           (pass "3150 reference files parse as in JavaScript, 594 of them without error")))))
+(def- check-refs-probe ((ctx Ctx) (made-rc i64) (made-err str) (r SubRes)) -> bool (!io !exec)
+  (let ((o (sh/exec-timeout 60 nil (list (ctx-node ctx) "-e" (refs-source)) (at r 2))))
+    (and (chk (and (fx= made-rc 0) (fx= (at r 1) 0)) (cat "reference probe: " made-err (at r 3)))
+         (chk (equal (at o 1) "3150 files, 594 accepted\n")
+              (cat "references differ from JavaScript: " (at o 1) (at o 2)))
+         (pass "3150 reference files parse as in JavaScript, 594 of them without error"))))
+
+;; One pool spec running one alien-run probe under the same 200 s budget the serial checks used; data is a file
+;; argument, or nil for the numbers probe that takes none.
+(def- probe-spec ((ctx Ctx) (id str) (probe str) (data (? str))) -> SubJob !exec
+  (vec id (append (list (src ctx "build/alien-run") "--no-cache"
+                                "--lib-dir" (src ctx "lib") "--lib-dir" (src ctx "bench/audio_rt") probe)
+                            (if (null data) nil (list data)))
+       nil nil 200))
+
+;; Run the three alien-run probes at once (each compiles its own probe from scratch), then check each result
+;; against the JavaScript oracle in the original order.
+(def- check-probes ((ctx Ctx)) -> bool (!io !fs !fs-ro !exec !actors !try)
+  (let* ((probe (work ctx "probe.aln")) (summary (work ctx "summary.aln")) (refs (work ctx "refs.aln"))
+         (samples (work ctx "samples.bin")) (refbin (work ctx "refs.bin"))
+         (_p (write-file probe (cat (probe-source) "\n")))
+         (_s (write-file summary (cat (summary-source) "\n")))
+         (_r (write-file refs (cat (refs-probe-source) "\n")))
+         (made (sh/exec-timeout 60 nil (list (ctx-node ctx) "-e" (samples-source) samples) ""))
+         (mader (sh/exec-timeout 60 nil (list (ctx-node ctx) "-e" (refs-source) refbin) ""))
+         (rs (pool-run (list (probe-spec ctx "numbers" probe nil)
+                             (probe-spec ctx "statistics" summary samples)
+                             (probe-spec ctx "refs" refs refbin)))))
+    (if (null rs)
+      (progn (print-err "[FAIL] bench_wasm_runner: the probe pool returned no results") nil)
+      (and (check-numbers-probe ctx (car rs))
+           (check-statistics-probe ctx (at made 0) (at made 2) (nth 1 rs))
+           (check-refs-probe ctx (at mader 0) (at mader 2) (nth 2 rs))))))
 
 ;; ---- Fixtures ----
 
@@ -639,13 +748,31 @@
   (and (chk (and (fx= (at r 0) 0) (quiet-p (at r 2))) (cat label ": exit " (str (at r 0)) ": " (at r 2)))
        (chk (equal (without-cpp-size (at r 1)) want) (cat label ": report differs, got\n" (at r 1) "want\n" want))))
 
-;; Reports for several counts, below and above the batch switch at 1000 iterations.
-(def- check-counts ((ctx Ctx) (engine str) (label str) (sets (list (list str)))) -> bool (!io !fs-ro !exec)
-  (or (null sets)
+;; Independent reports for several counts, in set order.
+(def- counts-wants ((ctx Ctx) (label str) (sets (list (list str)))) -> (list str) (!io !fs-ro !exec)
+  (if (null sets) nil (cons (expected ctx label (car sets)) (counts-wants ctx label (cdr sets)))))
+
+;; Pool specs for one bench run per count set, ids in order.
+(def- counts-specs ((ctx Ctx) (engine str) (sets (list (list str))) (i i64) (acc (list SubJob))) -> (list SubJob) !exec
+  (if (null sets) (reverse acc)
+      (counts-specs ctx engine (cdr sets) (fx+ i 1)
+                    (cons (run-spec ctx "/" nil (bench-args ctx engine (car sets)) (str i)) acc))))
+
+;; Require every pooled report to equal its independent calculation.
+(def- check-counts-results ((label str) (sets (list (list str))) (wants (list str)) (rs (list SubRes))) -> bool (!io !fs-ro !exec)
+  (if (null sets) t
       (and (expect-report (cat label " " (string-join (car sets) " "))
-                          (run ctx (inside ctx) "/" nil (bench-args ctx engine (car sets)))
-                          (expected ctx label (car sets)))
-           (check-counts ctx engine label (cdr sets)))))
+                          (out-of (car rs)) (car wants))
+           (check-counts-results label (cdr sets) (cdr wants) (cdr rs)))))
+
+;; Reports for several counts, below and above the batch switch at 1000 iterations.
+(def- check-counts ((ctx Ctx) (engine str) (label str) (sets (list (list str)))) -> bool (!io !fs !fs-ro !exec !actors !try)
+  (if (null sets) t
+      (let* ((wants (counts-wants ctx label sets))
+             (rs (pool-run (counts-specs ctx engine sets 0 nil))))
+        (if (null rs)
+          (progn (print-err "[FAIL] bench_wasm_runner: the report pool returned no results") nil)
+          (check-counts-results label sets wants rs)))))
 
 ;; Counts to try.
 (def- count-sets () -> (list (list str))
@@ -657,7 +784,7 @@
     (if (string-eq-at text 0 "v") (sub text 1 end) (sub text 0 end))))
 
 ;; Reports on Node, and on Bun when present.
-(def- check-reports ((ctx Ctx)) -> bool (!io !fs !fs-ro !exec)
+(def- check-reports ((ctx Ctx)) -> bool (!io !fs !fs-ro !exec !actors !try)
   (and (check-counts ctx "fixed-node" (cat "node-v" (version-of (ctx-node ctx))) (count-sets))
        (pass "reports on Node match the independent calculation")
        (let ((bun (sh/which "bun")))
@@ -682,34 +809,47 @@
          (chk (and (fx= (at lost 0) 1) (has-text (at lost 2) "no Alien checkout")) "ran without a checkout")
          (expect-report "script path" named want))))
 
+;; The alien-run start, whose argv is the ../build/alien-run of the serial check.
+(def- alien-run-spec ((ctx Ctx) (args (list str))) -> SubJob !exec
+  (vec "alien-run"
+       (append (list "../build/alien-run" "--no-cache" "--lib-dir" "../lib"
+                            "audio_rt/bench_wasm.aln") args)
+       (base-env ctx) (src ctx "bench") 120))
+
+;; The six directory and locale starts, in the serial order, with the alien-run start last.
+(def- starts-specs ((ctx Ctx) (args (list str)) (counts (list str))) -> (list SubJob) !exec
+  (list (run-spec ctx (ctx-home ctx) nil args "checkout root")
+        (run-spec ctx (home ctx "bench/audio_rt/deep")
+                  (list (cons "ALIEN_SCRIPT_PATH" "/nonexistent/other.aln") (cons "LANGUAGE" "de")
+                        (cons "LC_ALL" "en_US.UTF-8")) args "foreign script path and locale")
+        (run-spec ctx "/" (list (cons "LC_ALL" "de_DE.UTF-8")) args "German locale")
+        (run-spec ctx (home ctx "build") (list (cons "TMPDIR" "../rel space")) args "relative TMPDIR")
+        (run-spec ctx (ctx-dir ctx) nil (append (list "spec-rel.json" "--engine" "./fixed-node") counts) "relative spec")
+        (alien-run-spec ctx args)))
+
 ;; The program finds the bridge from any directory, whatever locale, temporary directory and foreign script path it
 ;; gets, and leaves nothing behind.
-(def- check-starts ((ctx Ctx)) -> bool (!io !fs !fs-ro !exec)
+(def- check-starts ((ctx Ctx)) -> bool (!io !fs !fs-ro !exec !actors !try)
   (let* ((counts (list "100" "2" "1"))
          (args (bench-args ctx "fixed-node" counts))
          (want (expected ctx (cat "node-v" (version-of (ctx-node ctx))) counts))
-         (deep (home ctx "bench/audio_rt/deep")))
-    (and (expect-report "checkout root" (run ctx (inside ctx) (ctx-home ctx) nil args) want)
-         (expect-report "foreign script path and locale"
-           (run ctx (inside ctx) deep (list (cons "ALIEN_SCRIPT_PATH" "/nonexistent/other.aln") (cons "LANGUAGE" "de")
-                                        (cons "LC_ALL" "en_US.UTF-8")) args) want)
-         (expect-report "German locale" (run ctx (inside ctx) "/" (list (cons "LC_ALL" "de_DE.UTF-8")) args) want)
-         (expect-report "relative TMPDIR"
-           (run ctx (inside ctx) (home ctx "build") (list (cons "TMPDIR" "../rel space")) args) want)
-         (chk (null (sys-readdir (home ctx "rel space"))) "the benchmark left files in TMPDIR")
-         (expect-report "relative spec"
-           (run ctx (inside ctx) (ctx-dir ctx) nil (append (list "spec-rel.json" "--engine" "./fixed-node") counts)) want)
-         (check-outside ctx args want)
-         (expect-report "alien-run"
-           (sh/exec-in-dir (src ctx "bench") (base-env ctx)
-             (append (list "timeout" "-k" "5" "--" "120" "../build/alien-run" "--no-cache" "--lib-dir" "../lib"
-                           "audio_rt/bench_wasm.aln") args) "") want)
-         (pass "the benchmark starts from any directory, locale and TMPDIR"))))
+         (rs (pool-run (starts-specs ctx args counts))))
+    (if (null rs)
+      (progn (print-err "[FAIL] bench_wasm_runner: the start pool returned no results") nil)
+      (and (expect-report "checkout root" (out-of (nth 0 rs)) want)
+           (expect-report "foreign script path and locale" (out-of (nth 1 rs)) want)
+           (expect-report "German locale" (out-of (nth 2 rs)) want)
+           (expect-report "relative TMPDIR" (out-of (nth 3 rs)) want)
+           (chk (null (sys-readdir (home ctx "rel space"))) "the benchmark left files in TMPDIR")
+           (expect-report "relative spec" (out-of (nth 4 rs)) want)
+           (check-outside ctx args want)
+           (expect-report "alien-run" (out-of (nth 5 rs)) want)
+           (pass "the benchmark starts from any directory, locale and TMPDIR")))))
 
 ;; ---- Engine processes ----
 
 ;; V8 sees one kernel per arm, engines run under the planned time limits, and what they print on stderr is passed on.
-(def- check-engine-use ((ctx Ctx)) -> bool (!io !fs !fs-ro !exec)
+(def- check-engine-use ((ctx Ctx)) -> bool (!io !fs !fs-ro !exec !actors !try)
   (let* ((counts (list "100" "2" "1"))
          (want (expected ctx (cat "node-v" (version-of (ctx-node ctx))) counts))
          (more "tr '\\0' ' ' <\"/proc/$PPID/cmdline\" >>\"$0.limits\"\necho careful >&2")
@@ -718,10 +858,14 @@
                           (quoted (work ctx "clock.cjs")) " -r " (quoted (work ctx "feedback.cjs"))
                           " \"$@\" >\"$0.stdout\" || exit $?\nhead -n 1 \"$0.stdout\"")))
          (_n (fixed-engine ctx "notes" (ctx-node ctx) more))
-         (watched (run ctx (inside ctx) "/" nil (bench-args ctx "watched" counts)))
-         (noted (run ctx (inside ctx) "/" nil (bench-args ctx "notes" counts)))
-         (limits (read-file (work ctx "notes.limits"))))
-    (and (expect-report "watched engine" watched want)
+         (rs (pool-run (list (run-spec ctx "/" nil (bench-args ctx "watched" counts) "watched")
+                             (run-spec ctx "/" nil (bench-args ctx "notes" counts) "notes"))))
+         (limits (if (null rs) "" (read-file (work ctx "notes.limits"))))
+         (watched (if (null rs) (vec 1 "" "the engine pool returned no results") (out-of (car rs))))
+         (noted (if (null rs) (vec 1 "" "the engine pool returned no results") (out-of (nth 1 rs)))))
+    (if (null rs)
+      (progn (print-err "[FAIL] bench_wasm_runner: the engine pool returned no results") nil)
+      (and (expect-report "watched engine" watched want)
          (check-feedback (read-file (work ctx "watched.log")) (read-file (work ctx "watched.stdout")) 14)
          (chk (and (fx= (at noted 0) 0) (equal (without-cpp-size (at noted 1)) want)
                    (equal (at noted 2) "careful\ncareful\n"))
@@ -729,7 +873,7 @@
          (chk (and (has-text limits "timeout --foreground -k 5 -- 300 ")
                    (has-text limits "timeout --foreground -k 5 -- 301 "))
               (cat "wrong time limits: " limits))
-         (pass "14 arms have their own code, engines get time limits and their notes are passed on"))))
+         (pass "14 arms have their own code, engines get time limits and their notes are passed on")))))
 
 ;; Module in the Alien ABI whose process does nothing. Input is at 1024 and the output at 4096 stays zero.
 (def- idle-kernel () -> str
@@ -914,48 +1058,126 @@
           (make-fault "" "" "overflow"
             "W1_biquad8 alien_wasm_unshared: engine reported a time that overflows in microseconds"))))
 
-;; Require that each fault fails with exit 1, its error and no report.
-(def- run-faults ((ctx Ctx) (fs (list Fault)) (n i64)) -> bool (!io !fs !exec)
+;; Pool spec running the compiled benchmark exactly like (run ctx (inside ctx) dir more args) does, in dir.
+(def- run-spec ((ctx Ctx) (dir str) (more EnvPairs) (args (list str)) (id str)) -> SubJob !exec
+  (vec id (append (list (inside ctx)) args)
+       (append (base-env ctx) more) dir 120))
+
+;; Pool result as the (exit stdout stderr) triple the checks read.
+(def- out-of ((r SubRes)) -> Out (vec (at r 1) (at r 2) (at r 3)))
+
+;; Fixture files one fault directory copies: every file a spec or one of the swaps can name.
+(def- fault-fixture-files () -> (list str)
+  (list "refs.txt" "crlf.txt" "blank.txt" "open.txt" "nul.txt" "renamed.txt" "changed.txt" "cut.wasm"
+        "w1_u.wasm" "w1_s.wasm" "w2_u.wasm" "w2_s.wasm" "w3_u.wasm" "w3_s.wasm" "w6_u.wasm" "w6_s.wasm" "cpp.o"))
+
+;; Copy one fixture byte for byte into dir when the work directory has it.
+(def- copy-fixture ((ctx Ctx) (dir str) (name str)) -> bool (!fs !fs-ro)
+  (let ((src (work ctx name)))
+    (if (sh/file-p src) (progn (write-file (sh/path-join dir name) (read-file src)) t) t)))
+
+;; Copy every fixture into dir.
+(def- copy-fixtures ((ctx Ctx) (dir str) (names (list str))) -> bool (!fs !fs-ro)
+  (if (null names) t (and (copy-fixture ctx dir (car names)) (copy-fixtures ctx dir (cdr names)))))
+
+;; Copy the engine script one job names into its directory, keeping its exec bit, unless there is no such file.
+(def- copy-engine ((ctx Ctx) (dir str) (name str)) -> bool (!io !fs !fs-ro !exec)
+  (let ((src (work ctx name)))
+    (if (sh/file-p src)
+        (progn (write-file (sh/path-join dir name) (read-file src))
+               (chk (sh/chmod 493 (sh/path-join dir name)) (cat "chmod " name)))
+        t)))
+
+;; Prepare one fault directory: fixtures, the engine script the job names, fault.json, plus the fifo and the
+;; link some faults name. Engines write the benchmark temp directory, never this one.
+(def- fault-dir ((ctx Ctx) (spec str) (f Fault) (dir str)) -> bool (!io !fs !fs-ro !exec)
+  (and (sh/mkdir-p dir)
+       (copy-fixtures ctx dir (fault-fixture-files))
+       (copy-engine ctx dir (fault-engine f))
+       (progn (write-file (sh/path-join dir "fault.json")
+                 (if (equal (fault-old f) "") spec (swap spec (fault-old f) (fault-new f)))) t)
+       (chk (fx= (at (sh/exec-cmd (list "mkfifo" (sh/path-join dir "fifo")) "") 0) 0) "mkfifo")
+       (chk (fx= (at (sh/exec-cmd (list "ln" "-s" "w1_u.wasm" (sh/path-join dir "link.wasm")) "") 0) 0) "ln -s")))
+
+;; Prepare every fault job's directory (faults, reference variants, no-references), in job order.
+(def- fault-prep ((ctx Ctx) (spec str) (fs (list Fault)) (i i64) (acc (list str))) -> (list str) (!io !fs !fs-ro !exec)
+  (if (null fs) (reverse acc)
+      (let ((dir (sh/path-join (ctx-dir ctx) (cat "job-" (str i)))))
+        (and (fault-dir ctx spec (car fs) dir)
+             (fault-prep ctx spec (cdr fs) (fx+ i 1) (cons dir acc))))))
+
+;; Pool spec of one fault job: same argv and env as one serial run, in its own directory.
+(def- fault-spec ((ctx Ctx) (dir str) (f Fault) (i i64)) -> SubJob !exec
+  (run-spec ctx dir nil
+            (list "--engine" (cat "./" (fault-engine f)) "fault.json" "100" "2" "1") (str i)))
+
+;; Pool specs for every fault job, in job order.
+(def- fault-specs ((ctx Ctx) (dirs (list str)) (fs (list Fault)) (i i64) (acc (list SubJob))) -> (list SubJob) !exec
+  (if (null fs) (reverse acc)
+      (fault-specs ctx (cdr dirs) (cdr fs) (fx+ i 1)
+                   (cons (fault-spec ctx (car dirs) (car fs) i) acc))))
+
+;; rs without the first n results.
+(def- drop-n ((rs (list SubRes)) (n i64)) -> (list SubRes)
+  (if (or (fx<= n 0) (null rs)) rs (drop-n (cdr rs) (fx- n 1))))
+
+;; Require each fault job to have failed with exit 1, its error and no report.
+(def- check-fault-results ((fs (list Fault)) (rs (list SubRes)) (n i64)) -> bool (!io !fs !exec)
   (if (null fs)
     (pass (cat (str n) " planted faults are refused"))
-    (let* ((f (car fs)) (spec (spec-text "")))
-      (write-file (work ctx "fault.json") (if (equal (fault-old f) "") spec (swap spec (fault-old f) (fault-new f))))
-      (let ((r (run ctx (inside ctx) (ctx-dir ctx) nil
-                 (list "--engine" (cat "./" (fault-engine f)) "fault.json" "100" "2" "1"))))
-        (and (chk (and (fx= (at r 0) 1) (equal (at r 1) "") (string-eq-at (at r 2) 0 "[FAIL] bench_wasm: ")
-                       (has-text (at r 2) (fault-want f)))
-                  (cat "fault wanted '" (fault-want f) "', got exit " (str (at r 0)) ": " (at r 1) (at r 2)))
-             (run-faults ctx (cdr fs) (fx+ n 1)))))))
+    (let* ((f (car fs)) (r (car rs)))
+      (and (chk (and (fx= (at r 1) 1) (equal (at r 2) "") (string-eq-at (at r 3) 0 "[FAIL] bench_wasm: ")
+                     (has-text (at r 3) (fault-want f)))
+                (cat "fault wanted '" (fault-want f) "', got exit " (str (at r 1)) ": " (at r 2) (at r 3)))
+           (check-fault-results (cdr fs) (cdr rs) n)))))
 
 ;; Require the report want with each of these files as references.
-(def- check-refs ((ctx Ctx) (names (list str)) (args (list str)) (want str)) -> bool (!io !fs !exec)
+(def- check-refs-results ((names (list str)) (rs (list SubRes)) (want str)) -> bool (!io !fs-ro !exec)
   (or (null names)
-      (progn
-        (write-file (work ctx "fault.json") (swap (spec-text "") "\"refs.txt\"" (cat "\"" (car names) "\"")))
-        (and (expect-report (cat "references " (car names)) (run ctx (inside ctx) (ctx-dir ctx) nil args) want)
-             (check-refs ctx (cdr names) args want)))))
+      (and (expect-report (cat "references " (car names)) (out-of (car rs)) want)
+           (check-refs-results (cdr names) (cdr rs) want))))
 
 ;; Faults, and inputs that must still pass: other line breaks in the references, and no references at all.
-(def- check-faults ((ctx Ctx)) -> bool (!io !fs !fs-ro !exec)
-  (let* ((counts (list "100" "2" "1")) (args (append (list "--engine" "./fixed-node" "fault.json") counts))
-         (want (expected ctx (cat "node-v" (version-of (ctx-node ctx))) counts)))
-    (and (write-fault-files ctx)
-         (write-fault-engines ctx)
-         (run-faults ctx (faults) 0)
-         (check-refs ctx (list "crlf.txt" "blank.txt" "open.txt") args want)
-         (progn (write-file (work ctx "fault.json") (swap (spec-text "") "\"refs.txt\"" "null")) t)
-         (expect-report "no references" (run ctx (inside ctx) (ctx-dir ctx) nil args)
-                        (swap want "\"ref_verified\": true" "\"ref_verified\": false"))
-         (pass "references with CRLF, blank ends or no final newline and a spec without references are accepted"))))
+(def- check-faults ((ctx Ctx)) -> bool (!io !fs !fs-ro !exec !actors !try)
+  (and (write-fault-files ctx)
+       (write-fault-engines ctx)
+       (let* ((want (expected ctx (cat "node-v" (version-of (ctx-node ctx))) (list "100" "2" "1")))
+              (fs (faults))
+              (more (list (make-fault "\"refs.txt\"" "\"crlf.txt\"" "fixed-node" "")
+                          (make-fault "\"refs.txt\"" "\"blank.txt\"" "fixed-node" "")
+                          (make-fault "\"refs.txt\"" "\"open.txt\"" "fixed-node" "")
+                          (make-fault "\"refs.txt\"" "null" "fixed-node" "")))
+              (all (append fs more))
+              (dirs (fault-prep ctx (spec-text "") all 0 nil))
+              (rs (pool-run (fault-specs ctx dirs all 0 nil))))
+         (if (null rs)
+           (progn (print-err "[FAIL] bench_wasm_runner: the fault pool returned no results") nil)
+           (and (check-fault-results fs rs (len fs))
+                (check-refs-results (list "crlf.txt" "blank.txt" "open.txt") (drop-n rs (len fs)) want)
+                (expect-report "no references" (out-of (nth (fx+ (len fs) 3) rs))
+                               (swap want "\"ref_verified\": true" "\"ref_verified\": false"))
+                (pass "references with CRLF, blank ends or no final newline and a spec without references are accepted"))))))
+
+;; Pool specs for the bad command lines, ids in order.
+(def- usage-specs ((ctx Ctx) (lines (list (list str))) (i i64) (acc (list SubJob))) -> (list SubJob) !exec
+  (if (null lines) (reverse acc)
+      (usage-specs ctx (cdr lines) (fx+ i 1)
+                   (cons (run-spec ctx (ctx-dir ctx) nil (car lines) (str i)) acc))))
 
 ;; Require exit 2, usage on stderr and an empty stdout for each command line.
-(def- check-usage ((ctx Ctx) (lines (list (list str)))) -> bool (!io !exec)
+(def- check-usage-results ((lines (list (list str))) (rs (list SubRes))) -> bool (!io !exec)
   (if (null lines)
     (pass "bad command lines exit 2")
-    (let ((r (run ctx (inside ctx) (ctx-dir ctx) nil (car lines))))
-      (and (chk (and (fx= (at r 0) 2) (equal (at r 1) "") (has-text (at r 2) "usage: bench_wasm.aln"))
-                (cat "bad command line accepted: " (string-join (car lines) " ")))
-           (check-usage ctx (cdr lines))))))
+    (and (chk (and (fx= (at (car rs) 1) 2) (equal (at (car rs) 2) "") (has-text (at (car rs) 3) "usage: bench_wasm.aln"))
+              (cat "bad command line accepted: " (string-join (car lines) " ")))
+         (check-usage-results (cdr lines) (cdr rs)))))
+
+;; Require exit 2, usage on stderr and an empty stdout for each command line.
+(def- check-usage ((ctx Ctx) (lines (list (list str)))) -> bool (!io !fs-ro !exec !actors !try)
+  (let ((rs (pool-run (usage-specs ctx lines 0 nil))))
+    (if (null rs)
+      (progn (print-err "[FAIL] bench_wasm_runner: the usage pool returned no results") nil)
+      (check-usage-results lines rs))))
 
 ;; Command lines to refuse.
 (def- bad-lines () -> (list (list str))
@@ -966,16 +1188,14 @@
 ;; ---- Suite ----
 
 ;; Run everything in dir.
-(def- suite ((ctx Ctx)) -> bool (!io !fs !fs-ro !exec)
+(def- suite ((ctx Ctx)) -> bool (!io !fs !fs-ro !exec !actors !try)
   (write-file (work ctx "watch.cjs") (watch-source nil))
   (write-file (work ctx "feedback.cjs") (watch-source t))
   (and (check-builds ctx)
        (check-bridge ctx)
        (check-timing ctx)
        (refuse-arms ctx (bad-arms))
-       (check-numbers ctx)
-       (check-statistics ctx)
-       (check-ref-text ctx)
+       (check-probes ctx)
        (write-fixtures ctx)
        (if (not (wasm32-simd128-clang-p))
          (progn (print "[SKIP] bench_wasm_runner: no clang++ with a wasm32 simd128 target") t)
@@ -997,7 +1217,7 @@
     (t (climb (sh/dirname dir)))))
 
 ;; Exit status 0 when every check passes.
-(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
   (let ((root (or (climb (sh/dirname (or (sh/getenv "ALIEN_SCRIPT_PATH") "/"))) (climb (or (sh/cwd) "/"))))
         (node (sh/which "node")))
     (cond

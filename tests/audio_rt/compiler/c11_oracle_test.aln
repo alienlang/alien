@@ -381,14 +381,63 @@
                    (write-file (sh/path-join dir (cat nm ".h")) hdr)
                    ""))))))))
 
+;; A pooled subprocess job and its outcome, as handed to sh/run-parallel.
+(type EnvPairs (list (pair str (? str))))
+(type SubJob (tuple str (list str) (? EnvPairs) (? str) (? i64)))
+(type SubRes (tuple str i64 str str i64))
+
+;; The decimal value of s from i, or -1 when s is empty, longer than 9 digits, or holds a non-digit.
+(def- decimal-value ((s str) (i i64) (acc i64)) -> i64
+  (cond ((or (fx= (len s) 0) (fx> (len s) 9)) -1)
+        ((fx>= i (len s)) acc)
+        ((and (fx>= (byte s i) 48) (fx<= (byte s i) 57))
+         (decimal-value s (fx+ i 1) (fx+ (fx* acc 10) (fx- (byte s i) 48))))
+        (t -1)))
+
+;; Env `name` parsed as an integer in 1..16; 0 means unset, empty, out of range, or not one to two ASCII digits.
+(def- env-int ((name str)) -> i64 (!fs-ro !exec)
+  (let ((v (sh/getenv name)))
+    (cond ((not (stringp v)) 0)
+          ((fx< (len v) 1) 0)
+          ((fx> (len v) 2) 0)
+          ((not (and (fx>= (byte v 0) 48) (fx<= (byte v 0) 57))) 0)
+          ((and (fx> (len v) 1) (not (and (fx>= (byte v 1) 48) (fx<= (byte v 1) 57)))) 0)
+          (t (let ((n (decimal-value v 0 0))) (if (and (fx>= n 1) (fx<= n 16)) n 0))))))
+
+;; Parallel width of this suite's subprocess pools: AUDIO_RT_SUB_JOBS in 1..16, else 2 when the package runner
+;; already runs this suite beside others (ALIEN_AUDIO_RT_JOBS above 1, so several pooled suites on a 16 GiB runner
+;; never oversubscribe RAM), else min(4, nproc). OMP_NUM_THREADS never widens the pool, since every job is already
+;; a process and the width must not multiply.
+(def- sub-jobs () -> i64 (!fs-ro !exec)
+  (let ((n (env-int "AUDIO_RT_SUB_JOBS")))
+    (if (fx> n 0)
+      n
+      (let ((c (sh/nproc)))
+        (cond
+          ((fx> (env-int "ALIEN_AUDIO_RT_JOBS") 1) (if (fx< c 2) c 2))
+          ((fx< c 1) 1)
+          ((fx> c 4) 4)
+          (t c))))))
+
+;; Run every spec in one bounded pool and return the results in submission order, or nil when the pool did not
+;; return exactly one result per spec. The pool timeout stays nil, as every serial check had no budget beyond the
+;; one inside its own argv, so a slow job fails its own check instead of a budget nobody chose. A failed pool never
+;; decides pass or fail by itself; the caller reports the first real failure, or this pool failure when there is none.
+(def- pool-run ((specs (list SubJob))) -> (? (list SubRes)) (!io !fs-ro !exec !actors !try)
+  (let (((rs (list SubRes)) (sh/run-parallel (sub-jobs) specs)))
+    (if (fx= (len rs) (len specs)) rs nil)))
+
+;; Argv of one freestanding C11 object build with the exact section 7.2 flags plus -Wframe-larger-than=4096.
+(def- freestanding-argv ((clang str) (triple str) (extra (list str)) (src str) (obj str)) -> (list str)
+  (append (list clang (cat "--target=" triple) "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror"
+                "-Wframe-larger-than=4096" "-ffreestanding" "-fno-builtin" "-fno-math-errno"
+                "-fno-fast-math" "-ffp-contract=off" "-fno-strict-aliasing" "-fno-unwind-tables"
+                "-fno-asynchronous-unwind-tables" "-fno-stack-protector" "-fvisibility=hidden")
+          (append extra (list "-c" src "-o" obj))))
+
 ;; Build a freestanding C11 object with the exact section 7.2 flags plus -Wframe-larger-than=4096 (section 6.1/6.5).
 (def- build-freestanding ((clang str) (triple str) (extra (list str)) (src str) (obj str)) -> str !exec
-  (let* ((args (append (list clang (cat "--target=" triple) "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror"
-                             "-Wframe-larger-than=4096" "-ffreestanding" "-fno-builtin" "-fno-math-errno"
-                             "-fno-fast-math" "-ffp-contract=off" "-fno-strict-aliasing" "-fno-unwind-tables"
-                             "-fno-asynchronous-unwind-tables" "-fno-stack-protector" "-fvisibility=hidden")
-                       (append extra (list "-c" src "-o" obj))))
-         (r (sh/exec-cmd args "")))
+  (let ((r (sh/exec-cmd (freestanding-argv clang triple extra src obj) "")))
     (if (fx= (at r 0) 0) "" (cat "clang failed for " triple ": " (at r 2)))))
 
 ;; The nine kernels both oracles run, in the drivers' kernel index order.
@@ -834,12 +883,28 @@
 ;; One mutation, its build target and the independent diagnostic required to kill it.
 (struct Negative (file str) (target AuditTgt) (check bool) (want str))
 
-;; Compile and audit exactly one mutation; the frame-size control is rejected at compile time.
-(def- check-negative ((clang str) (dir str) (tls Tools) (n Negative)) -> str (!fs-ro !exec)
+;; One pooled build spec for one mutation: id is file/tag, argv is the exact serial argv.
+(def- negative-build-spec ((clang str) (dir str) (n Negative)) -> SubJob !exec
   (let* ((target (negative-target n)) (tag (audittgt-tag target))
-         (src (sh/path-join dir (cat (negative-file n) ".c")))
+         (obj (sh/path-join dir (cat (negative-file n) "_" tag ".o"))))
+    (vec (cat (negative-file n) "/" tag)
+         (freestanding-argv clang (audittgt-triple target) (audittgt-extra target)
+                                    (sh/path-join dir (cat (negative-file n) ".c")) obj)
+         nil nil nil)))
+
+;; Pool specs for every mutation, ids in order.
+(def- negative-build-specs ((clang str) (dir str) (ns (list Negative))) -> (list SubJob) !exec
+  (if (null ns) nil
+      (cons (negative-build-spec clang dir (car ns)) (negative-build-specs clang dir (cdr ns)))))
+
+;; Compile-error string for one pooled build, exactly as the serial build reported it.
+(def- build-error-of ((n Negative) (r SubRes)) -> str
+  (if (fx= (at r 1) 0) "" (cat "clang failed for " (audittgt-triple (negative-target n)) ": " (at r 3))))
+
+;; Audit exactly one mutation given the error its pooled build gave; the frame-size control is rejected at compile time.
+(def- audit-negative ((dir str) (tls Tools) (n Negative) (build str)) -> str (!fs-ro !exec)
+  (let* ((target (negative-target n)) (tag (audittgt-tag target))
          (obj (sh/path-join dir (cat (negative-file n) "_" tag ".o")))
-         (build (build-freestanding clang (audittgt-triple target) (audittgt-extra target) src obj))
          (want (negative-want n)))
     (cond
       ((equal want "frame-larger-than")
@@ -850,13 +915,14 @@
          (if (or (not (negative-check n)) (s/contains e want)) ""
            (cat (negative-file n) "/" tag " wrong reason: " e)))))))
 
-;; Check every fixture until one fails, reporting its particular target and diagnostic.
-(def- check-negatives ((clang str) (dir str) (tls Tools) (ns (list Negative))) -> str (!fs-ro !exec)
+;; Check every fixture against its pooled build until one fails, reporting its particular target and diagnostic.
+(def- check-negatives ((dir str) (tls Tools) (ns (list Negative)) (rs (list SubRes))) -> str (!fs-ro !exec)
   (if (null ns) ""
-    (first-error (check-negative clang dir tls (car ns)) (check-negatives clang dir tls (cdr ns)))))
+    (first-error (audit-negative dir tls (car ns) (build-error-of (car ns) (car rs)))
+                 (check-negatives dir tls (cdr ns) (cdr rs)))))
 
 ;; The seven sources yield nine independent mutations, including both two-format controls.
-(def- run-audit-negatives ((clang str) (dir str) (tls Tools)) -> str (!fs !fs-ro !exec)
+(def- run-audit-negatives ((clang str) (dir str) (tls Tools)) -> str (!io !fs !fs-ro !exec !actors !try)
   (let* ((x64 (make-audittgt "x64" "x86_64-linux-gnu" nil t nil))
          (a64 (make-audittgt "a64" "aarch64-linux-gnu" '("-ffixed-x18") t t))
          (macho (make-audittgt "ios" "arm64-apple-ios17.0" '("-ffixed-x18") nil nil))
@@ -870,36 +936,57 @@
     (write-file (sh/path-join dir "neg5_stk.c") (stub18-c "__asm__(\".section .note.GNU-stack,\\\"x\\\",@progbits\\n.text\\n\");\n" "H" "return 0;" nil))
     (write-file (sh/path-join dir "neg6_ali.c") (stub18-c "" "H" "return 0;" t))
     (write-file (sh/path-join dir "neg7_frm.c") (stub18-c "" "H" "uint8_t big[4400]; big[0] = 1; big[4399] = 2; __asm__ volatile(\"\" : \"+m\"(big) : \"r\"(big)); return (int32_t)big[0] + (int32_t)big[4399];" nil))
-    (check-negatives clang dir tls
-      (list (make-negative "neg1_def" x64 elf-syms "GLOBAL DEFAULT")
-            (make-negative "neg1_def" macho t "bare external")
-            (make-negative "neg2_und" x64 (not (equal (tools-nm tls) "")) "undefined")
-            (make-negative "neg3_brk" a64 elf-insns forbidden)
-            (make-negative "neg3_brk" macho (not (equal (tools-od-macho tls) "")) forbidden)
-            (make-negative "neg4_var" a64 elf-insns forbidden)
-            (make-negative "neg5_stk" x64 elf-syms "executable .note.GNU-stack")
-            (make-negative "neg6_ali" x64 elf-syms "entry binding")
-            (make-negative "neg7_frm" x64 t "frame-larger-than")))))
+    (let* ((ns (list (make-negative "neg1_def" x64 elf-syms "GLOBAL DEFAULT")
+                     (make-negative "neg1_def" macho t "bare external")
+                     (make-negative "neg2_und" x64 (not (equal (tools-nm tls) "")) "undefined")
+                     (make-negative "neg3_brk" a64 elf-insns forbidden)
+                     (make-negative "neg3_brk" macho (not (equal (tools-od-macho tls) "")) forbidden)
+                     (make-negative "neg4_var" a64 elf-insns forbidden)
+                     (make-negative "neg5_stk" x64 elf-syms "executable .note.GNU-stack")
+                     (make-negative "neg6_ali" x64 elf-syms "entry binding")
+                     (make-negative "neg7_frm" x64 t "frame-larger-than")))
+           (rs (pool-run (negative-build-specs clang dir ns))))
+      (if (null rs) "clang pool failed for negative controls" (check-negatives dir tls ns rs)))))
 
-;; Build and audit `prefix.c` across all 7 freestanding targets; objects land at `dir/<prefix>_<tag>.o`.
-(def- audit-kernel-targets ((clang str) (dir str) (prefix str) (targets (list AuditTgt)) (tls Tools)) -> str (!fs-ro !exec)
+;; One pooled build spec for one target of one kernel: id is the target tag, argv is the exact serial argv.
+(def- target-build-spec ((clang str) (src str) (t0 AuditTgt) (dir str) (prefix str)) -> SubJob !exec
+  (vec (audittgt-tag t0)
+       (freestanding-argv clang (audittgt-triple t0) (audittgt-extra t0) src
+                                  (sh/path-join dir (cat prefix "_" (audittgt-tag t0) ".o")))
+       nil nil nil))
+
+;; Pool specs for every target of `prefix.c`; objects land at `dir/<prefix>_<tag>.o`, ids in target order.
+(def- target-build-specs ((clang str) (src str) (targets (list AuditTgt)) (dir str) (prefix str)) -> (list SubJob) !exec
+  (if (null targets) nil
+      (cons (target-build-spec clang src (car targets) dir prefix)
+            (target-build-specs clang src (cdr targets) dir prefix))))
+
+;; Audit each pooled build in target order, stopping at the first error; a failed build is never audited.
+(def- audit-targets ((dir str) (prefix str) (targets (list AuditTgt)) (tls Tools) (rs (list SubRes))) -> str (!fs-ro !exec)
   (if (null targets) ""
     (let* ((t0 (car targets))
            (obj (sh/path-join dir (cat prefix "_" (audittgt-tag t0) ".o")))
-           (src (sh/path-join dir (cat prefix ".c"))))
-      (first-error
-        (build-freestanding clang (audittgt-triple t0) (audittgt-extra t0) src obj)
+           (r (car rs))
+           (build (if (fx= (at r 1) 0) "" (cat "clang failed for " (audittgt-triple t0) ": " (at r 3)))))
+      (first-error build
         (audit-object obj prefix (audittgt-is-elf t0) (audittgt-is-a64 t0) tls)
-        (audit-kernel-targets clang dir prefix (cdr targets) tls)))))
+        (audit-targets dir prefix (cdr targets) tls (cdr rs))))))
+
+;; Build `prefix.c` across all 7 freestanding targets in one pool, then audit each object serially in target
+;; order and report the first build or audit error, exactly as the serial loop did.
+(def- audit-kernel-targets ((clang str) (dir str) (prefix str) (targets (list AuditTgt)) (tls Tools)) -> str (!io !fs-ro !exec !actors !try)
+  (let ((rs (pool-run (target-build-specs clang (sh/path-join dir (cat prefix ".c")) targets dir prefix))))
+    (if (null rs) (cat "clang pool failed for " prefix)
+        (audit-targets dir prefix targets tls rs))))
 
 ;; Audit each kernel under every release configuration before attempting the negative controls.
-(def- audit-kernels ((clang str) (dir str) (ks (list str)) (targets (list AuditTgt)) (tls Tools)) -> str (!fs-ro !exec)
+(def- audit-kernels ((clang str) (dir str) (ks (list str)) (targets (list AuditTgt)) (tls Tools)) -> str (!io !fs-ro !exec !actors !try)
   (if (null ks) ""
     (first-error (audit-kernel-targets clang dir (car ks) targets tls)
                  (audit-kernels clang dir (cdr ks) targets tls))))
 
 ;; Preflight nm/readelf/objdump, build & audit all 8 kernels across all 7 targets, and run all 9 negative controls.
-(def- run-audit-suite ((clang str) (dir str)) -> str (!io !fs !fs-ro !exec)
+(def- run-audit-suite ((clang str) (dir str)) -> str (!io !fs !fs-ro !exec !actors !try)
   (let* ((targets (list (make-audittgt "x64_sw" "x86_64-linux-gnu" (list "-mno-fma") t nil)
                         (make-audittgt "x64_hw" "x86_64-linux-gnu" (list "-mfma") t nil)
                         (make-audittgt "a64_gnu" "aarch64-linux-gnu" (list "-ffixed-x18") t t)
@@ -1144,45 +1231,72 @@
   (or (s/contains s "fmadd") (s/contains s "fmsub") (s/contains s "fnmadd") (s/contains s "fnmsub")
       (s/contains s "\tfmla\t") (s/contains s "\tfmls\t")))
 
-;; Compile `src` with GCC and `flags` under -Wall -Wextra -Werror; "" on pass.
-(def- gcc-werror-one ((gcc str) (flags (list str)) (src str)) -> str !exec
-  (let ((r (sh/exec-cmd (append (cons gcc flags) (list "-Wall" "-Wextra" "-Werror" "-c" src "-o" (cat src ".o"))) "")))
-    (if (fx= (at r 0) 0) "" (cat "gcc -Werror failed for " src ": " (at r 2)))))
+;; One pool spec compiling `src` with GCC and `flags` under -Wall -Wextra -Werror, writing `obj`; the ISO and
+;; GNU builds write distinct objects so they never race on one path. Id is src.
+(def- gcc-werror-spec ((gcc str) (flags (list str)) (src str) (obj str)) -> SubJob !exec
+  (vec src (append (cons gcc flags) (list "-Wall" "-Wextra" "-Werror" "-c" src "-o" obj))
+       nil nil nil))
+
+;; Source path of program `p` under `dir`, as both the emit and the compile steps name it.
+(def- kernel-src ((dir str) (p sc/Program)) -> str
+  (sh/path-join dir (cat (ir/kernel-name (sc/program-kernel p)) ".c")))
+
+;; Emit every program in order, or the first emit error, exactly as the serial loop reported it.
+(def- emit-all ((ps (list sc/Program)) (dir str)) -> str !fs
+  (if (null ps) ""
+      (first-error (emit-to-dir (car ps) dir) (emit-all (cdr ps) dir))))
+
+;; Pool specs for the ISO and GNU compile of every program, in the serial loop's order: per program the -O2 ISO
+;; build comes before the -O3 GNU build, so the first -Werror failure reported is the serial loop's -O2 failure.
+(def- gcc-werror-specs ((gcc str) (fma (list str)) (dir str) (ps (list sc/Program))) -> (list SubJob) !exec
+  (if (null ps) nil
+      (cons (gcc-werror-spec gcc (list "-std=c11" "-O2") (kernel-src dir (car ps)) (cat (kernel-src dir (car ps)) "_iso.o"))
+            (cons (gcc-werror-spec gcc (append (list "-std=gnu11" "-O3") fma) (kernel-src dir (car ps)) (cat (kernel-src dir (car ps)) "_gnu.o"))
+                  (gcc-werror-specs gcc fma dir (cdr ps))))))
+
+;; The first gcc -Werror failure among pooled results in spec order, or "" when every build passed.
+(def- gcc-werror-errors ((rs (list SubRes))) -> str
+  (cond ((null rs) "")
+        ((fx= (at (car rs) 1) 0) (gcc-werror-errors (cdr rs)))
+        (t (cat "gcc -Werror failed for " (at (car rs) 0) ": " (at (car rs) 3)))))
 
 ;; Emit each program to `dir` and compile it with GCC under -Werror in ISO and GNU modes; "" on pass.
-(def- gcc-werror-kernels ((gcc str) (fma (list str)) (dir str) (ps (list sc/Program))) -> str (!fs !exec)
-  (if (null ps) ""
-    (let* ((p (car ps))
-           (src (sh/path-join dir (cat (ir/kernel-name (sc/program-kernel p)) ".c")))
-           (std-flags '("-std=c11" "-O2")))
-      (first-error (emit-to-dir p dir)
-                   (gcc-werror-one gcc std-flags src)
-                   (gcc-werror-one gcc (append '("-std=gnu11" "-O3") fma) src)
-                   (gcc-werror-kernels gcc fma dir (cdr ps))))))
+(def- gcc-werror-kernels ((gcc str) (fma (list str)) (dir str) (ps (list sc/Program))) -> str (!io !fs !fs-ro !exec !actors !try)
+  (let ((e (emit-all ps dir)))
+    (if (not (equal e "")) e
+        (let ((rs (pool-run (gcc-werror-specs gcc fma dir ps))))
+          (if (null rs) "gcc pool failed" (gcc-werror-errors rs))))))
 
-;; Compile C text `src` to assembly with contraction requested, so only the emitted pragma can stop it.
-(def- gcc-fast-asm ((gcc str) (fma (list str)) (dir str) (src str)) -> (pair str str) (!fs !exec)
-  (let* ((c (sh/path-join dir "contract.c"))
-         (_w (write-file c src))
-         (r (sh/exec-cmd (append (list gcc "-std=gnu11" "-O2" "-ffp-contract=fast" "-w") (append fma (list "-S" c "-o" "-"))) "")))
-    (if (fx= (at r 0) 0) (cons "" (at r 1)) (cons (cat "gcc -S failed: " (at r 2)) ""))))
+;; One pool spec compiling C file `file` to assembly with contraction requested; id is the file path.
+(def- gcc-fast-spec ((gcc str) (fma (list str)) (file str)) -> SubJob !exec
+  (vec file (append (list gcc "-std=gnu11" "-O2" "-ffp-contract=fast" "-w")
+                    (append fma (list "-S" file "-o" "-")))
+       nil nil nil))
+
+;; Pooled result as the old (error . assembly) pair: the same "gcc -S failed: " text on failure.
+(def- gcc-asm-of ((r SubRes)) -> (pair str str)
+  (if (fx= (at r 1) 0) (cons "" (at r 2)) (cons (cat "gcc -S failed: " (at r 3)) "")))
 
 ;; Check pragma-protected unfused code, the control with the pragma removed, and explicit FMA.
-(def- gcc-contract-check ((gcc str) (fma (list str)) (dir str)) -> str (!fs !fs-ro !exec)
+(def- gcc-contract-check ((gcc str) (fma (list str)) (dir str)) -> str (!io !fs !fs-ro !exec !actors !try)
   (let* ((src (read-file (sh/path-join dir "adsp_gm_u.c")))
          (bare (replace-once src "\"fp-contract=off\", " ""))
-         (good (gcc-fast-asm gcc fma dir src))
-         (bad (gcc-fast-asm gcc fma dir bare))
-         (fused (gcc-fast-asm gcc fma dir (read-file (sh/path-join dir "adsp_gm_f.c")))))
-    (cond
-      ((equal bare "") "adsp_gm_u.c has no GCC fp-contract=off option")
-      ((not (equal (car good) "")) (car good))
-      ((not (equal (car bad) "")) (car bad))
-      ((not (equal (car fused) "")) (car fused))
-      ((has-fused-p (cdr good)) "GCC fused adsp_gm_u despite the emitted fp-contract=off option")
-      ((not (has-fused-p (cdr bad))) "control: GCC did not fuse adsp_gm_u with fp-contract=off removed")
-      ((not (has-fused-p (cdr fused))) "GCC emitted no fused multiply-add for adsp_gm_f")
-      (t ""))))
+         (cf (sh/path-join dir "contract-f.c")) (cb (sh/path-join dir "contract-b.c")) (cu (sh/path-join dir "contract-u.c"))
+         (_f (write-file cf (read-file (sh/path-join dir "adsp_gm_f.c"))))
+         (_b (write-file cb bare))
+         (_u (write-file cu src))
+         (rs (pool-run (list (gcc-fast-spec gcc fma cu) (gcc-fast-spec gcc fma cb) (gcc-fast-spec gcc fma cf)))))
+    (if (null rs) "gcc pool failed"
+      (let* ((good (gcc-asm-of (car rs))) (bad (gcc-asm-of (nth 1 rs))) (fused (gcc-asm-of (nth 2 rs))))
+        (cond
+          ((equal bare "") "adsp_gm_u.c has no GCC fp-contract=off option")
+          ((not (equal (car good) "")) (car good))
+          ((not (equal (car bad) "")) (car bad))
+          ((not (equal (car fused) "")) (car fused))
+          ((has-fused-p (cdr good)) "GCC fused adsp_gm_u despite the emitted fp-contract=off option")
+          ((not (has-fused-p (cdr bad))) "control: GCC did not fuse adsp_gm_u with fp-contract=off removed")
+          ((not (has-fused-p (cdr fused))) "GCC emitted no fused multiply-add for adsp_gm_f")
+          (t ""))))))
 
 ;; Count the instruction lines in GCC assembly `lines`: they start with a tab, and directives with a tab and a dot.
 (def- asm-insn-count ((lines (list str)) (n i64)) -> i64
@@ -1204,32 +1318,60 @@
       ((fx< (asm-insn-count (s/split-lines (sub rest 0 end)) 0) 16) (cat fn " has an empty or stub body"))
       (t ""))))
 
+;; One pool spec for one opt: mode "S" compiles src to assembly, mode "C" compiles the assembly to object.
+;; One output pair per compiler and level, so a run that writes nothing cannot pass on an earlier level's files.
+(def- gcc-freestanding-spec ((gcc str) (src str) (opt str) (mode str)) -> SubJob !exec
+  (let* ((out (cat src "." (sh/basename gcc) opt))
+         (asm (cat out ".s")) (obj (cat out ".o")))
+    (vec (cat gcc " " opt " " src)
+         (if (equal mode "S")
+             ;; Release flags, in release order: GCC's -fno-fast-math turns math errno back on, then sqrtf.
+             (list gcc "-std=c11" opt "-Wall" "-Wextra" "-Werror" "-ffreestanding" "-fno-builtin"
+                   "-fno-fast-math" "-fno-math-errno" "-fno-stack-protector" "-S" src "-o" asm)
+             (list gcc "-c" asm "-o" obj))
+         nil nil nil)))
+
+;; Pool specs for every opt in one mode, ids in opt order.
+(def- gcc-freestanding-specs ((gcc str) (src str) (opts (list str)) (mode str)) -> (list SubJob) !exec
+  (if (null opts) nil
+      (cons (gcc-freestanding-spec gcc src (car opts) mode)
+            (gcc-freestanding-specs gcc src (cdr opts) mode))))
+
+;; The first compile failure among pooled results for opts in order, or "" when every build passed.
+(def- gcc-compile-error ((gcc str) (src str) (opts (list str)) (rs (list SubRes))) -> str
+  (cond ((null opts) "")
+        ((fx= (at (car rs) 1) 0) (gcc-compile-error gcc src (cdr opts) (cdr rs)))
+        (t (cat "freestanding compile failed for " (cat gcc " " (car opts) " " src) ": " (at (car rs) 3)))))
+
 ;; Require a freestanding body with no undefined symbols or x86 rep stos/movs.
-(def- gcc-freestanding-check ((gcc str) (src str) (fn str) (opts (list str))) -> str (!fs-ro !exec)
+(def- gcc-freestanding-checks ((gcc str) (src str) (fn str) (opts (list str))) -> str (!fs-ro !exec)
   (if (null opts) ""
     (let* ((tag (cat gcc " " (car opts) " " src))
            ;; One output pair per compiler and level, so a run that writes nothing cannot pass on an earlier level's files.
            (out (cat src "." (sh/basename gcc) (car opts)))
-           (asm (cat out ".s"))
-           (obj (cat out ".o"))
-           ;; Release flags, in release order: GCC's -fno-fast-math turns math errno back on, and then calls sqrtf to set it.
-           (c (sh/exec-cmd (list gcc "-std=c11" (car opts) "-Wall" "-Wextra" "-Werror" "-ffreestanding" "-fno-builtin"
-                                 "-fno-fast-math" "-fno-math-errno" "-fno-stack-protector" "-S" src "-o" asm) ""))
-           (a (if (fx= (at c 0) 0) (sh/exec-cmd (list gcc "-c" asm "-o" obj) "") c)))
-      (if (not (fx= (at a 0) 0)) (cat "freestanding compile failed for " tag ": " (at a 2))
-        (let* ((nm (s/trim (at (sh/exec-cmd (list gcc "-print-prog-name=nm") "") 1)))
-               (u (sh/exec-cmd (list nm "-u" obj) ""))
-               (text (if (sh/file-p asm) (read-file asm) ""))
-               (body (asm-body-check text fn)))
-          (cond
-            ((not (equal body "")) (cat "bad assembly for " tag ": " body))
-            ((not (fx= (at u 0) 0)) (cat "nm failed for " tag ": " (at u 2)))
-            ((not (equal (s/trim (at u 1)) "")) (cat "undefined symbols in " tag ": " (s/trim (at u 1))))
-            ((or (s/contains text "rep stos") (s/contains text "rep movs")) (cat "x86 rep string loop in " tag))
-            (t (gcc-freestanding-check gcc src fn (cdr opts)))))))))
+           (asm (cat out ".s")) (obj (cat out ".o"))
+           (nm (s/trim (at (sh/exec-cmd (list gcc "-print-prog-name=nm") "") 1)))
+           (u (sh/exec-cmd (list nm "-u" obj) ""))
+           (text (if (sh/file-p asm) (read-file asm) ""))
+           (body (asm-body-check text fn)))
+      (cond
+        ((not (equal body "")) (cat "bad assembly for " tag ": " body))
+        ((not (fx= (at u 0) 0)) (cat "nm failed for " tag ": " (at u 2)))
+        ((not (equal (s/trim (at u 1)) "")) (cat "undefined symbols in " tag ": " (s/trim (at u 1))))
+        ((or (s/contains text "rep stos") (s/contains text "rep movs")) (cat "x86 rep string loop in " tag))
+        (t (gcc-freestanding-checks gcc src fn (cdr opts)))))))
+
+;; Compile every opt in pooled assembly and object phases, then check each in order: "" on pass.
+(def- gcc-freestanding-check ((gcc str) (src str) (fn str) (opts (list str))) -> str (!io !fs-ro !exec !actors !try)
+  (let* ((ss (pool-run (gcc-freestanding-specs gcc src opts "S")))
+         (e (if (null ss) "gcc pool failed" (gcc-compile-error gcc src opts ss))))
+    (if (not (equal e "")) e
+        (let* ((cs (pool-run (gcc-freestanding-specs gcc src opts "C")))
+               (e2 (if (null cs) "gcc pool failed" (gcc-compile-error gcc src opts cs))))
+          (if (not (equal e2 "")) e2 (gcc-freestanding-checks gcc src fn opts))))))
 
 ;; Check shipped AGC2 with host and AArch64 GCC, reporting a missing cross-compiler.
-(def- gcc-agc2-check ((gcc str) (dir str)) -> str (!io !fs !fs-ro !exec)
+(def- gcc-agc2-check ((gcc str) (dir str)) -> str (!io !fs !fs-ro !exec !actors !try)
   (let* ((p (kw5/agc2-standalone 48000 nil))
          (nm (ir/kernel-name (sc/program-kernel p)))
          (src (sh/path-join dir (cat nm ".c")))
@@ -1244,7 +1386,7 @@
       (t (gcc-freestanding-check cross src fn opts)))))
 
 ;; Run the GCC gate over the 9 kernels `ps` and AGC2, or print [SKIP] when `gcc` is missing or is Clang; "" on pass or skip.
-(def- run-gcc-gate ((ps (list sc/Program))) -> str (!io !fs !fs-ro !exec !try)
+(def- run-gcc-gate ((ps (list sc/Program))) -> str (!io !fs !fs-ro !exec !actors !try)
   (let* ((gcc (or (sh/which "gcc") ""))
          (ver (if (equal gcc "") "" (at (sh/exec-cmd (list gcc "--version") "") 1)))
          (mach (if (equal gcc "") "" (at (sh/exec-cmd (list gcc "-dumpmachine") "") 1)))
@@ -1279,7 +1421,7 @@
       (cat e (emit-kernels (cdr ps) dir)))))
 
 ;; Preserve the audited objects for the release runs and build separate sanitizer fixtures.
-(def- run-oracles ((clang str) (root str) (dir str) (ps (list sc/Program))) -> str (!io !fs !fs-ro !exec)
+(def- run-oracles ((clang str) (root str) (dir str) (ps (list sc/Program))) -> str (!io !fs !fs-ro !exec !actors !try)
   (let* ((pf (car ps)) (pu (nth 1 ps)) (po (nth 2 ps))
          (expected (compute-expected pf pu po))
          (emit-error (emit-kernels ps dir))
@@ -1306,7 +1448,7 @@
           (x64-faults clang root dir vals))))))
 
 ;; Run the GCC gate before the Clang builds and report the first failed check.
-(def main () -> i64 (!io !fs !fs-ro !exec !try)
+(def main () -> i64 (!io !fs !fs-ro !exec !actors !try)
   (let* ((root (find-repo-root))
          (clang (or (sh/which "clang") ""))
          (ps (list (gk/gain-mix-program "adsp_gm_f" t) (gk/gain-mix-program "adsp_gm_u" nil) (ops-program)
