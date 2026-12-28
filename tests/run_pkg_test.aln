@@ -3650,7 +3650,7 @@
     (run-wasm32-compact-marker repo-dir alien tmp-dir "rope_crdt_regress" wsrc
       (list "--strict-types" "--caps" "io" "--verify-ir") "ROPECRDT_REGRESS_OK" tally)))
 
-;; Runs h2_ws_test (pinned 392-check digest) and h2_ws_regress_test under Node WASI with --wasm-compact --wasm-no-tail-call --verify-ir.
+;; Runs h2_ws_test (pinned 396-check digest) and h2_ws_regress_test under Node WASI with --wasm-compact --wasm-no-tail-call --verify-ir.
 (def- run-h2ws-wasm ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs !exec)
   (let* ((f1 "tests/stdlib/net/h2_ws_test.aln")
          (f2 "tests/stdlib/net/h2_ws_regress_test.aln")
@@ -3667,7 +3667,7 @@
     (->> tally
       (run-wasm32-compact-exact-line repo-dir alien tmp-dir "h2_ws" w1
         (list "--strict-types" "--caps" "io" "--verify-ir")
-        "ALL_TESTS_PASSED (392 checks) digest=fe7d929528addcb8c2ca5a98ce2ccb99187e57ce2e93fb57c93ba74f2c7e5dcf")
+        "ALL_TESTS_PASSED (396 checks) digest=fe7d929528addcb8c2ca5a98ce2ccb99187e57ce2e93fb57c93ba74f2c7e5dcf")
       (run-wasm32-compact-exact-line repo-dir alien tmp-dir "h2_ws_regress" w2
         (list "--strict-types" "--caps" "io" "--verify-ir") "HPACK_REGRESS_WASM_OK"))))
 
@@ -5768,9 +5768,9 @@
       (ra run-opt-fallback-dual "http.hpack" "lib/http/hpack.aln")
       (ra run-opt-fallback-dual "h2_ws_test" "tests/stdlib/net/h2_ws_test.aln")
       (ra run-modes "h2_ws RFC 7541/9113/6455 vectors (pinned digest)" "tests/stdlib/net/h2_ws_test.aln" strict
-        "ALL_TESTS_PASSED (392 checks) digest=fe7d929528addcb8c2ca5a98ce2ccb99187e57ce2e93fb57c93ba74f2c7e5dcf" all)
+        "ALL_TESTS_PASSED (396 checks) digest=fe7d929528addcb8c2ca5a98ce2ccb99187e57ce2e93fb57c93ba74f2c7e5dcf" all)
       (rat run-pure-a64-marker "h2_ws" "tests/stdlib/net/h2_ws_test.aln"
-        "ALL_TESTS_PASSED (392 checks) digest=fe7d929528addcb8c2ca5a98ce2ccb99187e57ce2e93fb57c93ba74f2c7e5dcf")
+        "ALL_TESTS_PASSED (396 checks) digest=fe7d929528addcb8c2ca5a98ce2ccb99187e57ce2e93fb57c93ba74f2c7e5dcf")
       (rat run-h2ws-wasm)
       (rat run-hpack-shadow-pins)
       (ra run-modes "h2_ws_regress review-finding reproducers" "tests/stdlib/net/h2_ws_regress_test.aln" strict "ALL_TESTS_PASSED" all)

@@ -22,6 +22,9 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   allocations, and actor records are reused once no sender can still reach them. With a 64 KiB nursery, resident
   memory holds at 600 KiB from 2,500 to 100,000 actors. `send` gains two atomic operations, about 3 ns on an
   uncontended self-send.
+- gRPC frame errors now carry one `grpc: ` prefix, where a compressed message without a supported
+  `grpc-encoding` used to double it. Tests pin the exact text of each refusal, including errors from
+  the decompressor.
 - The AlienTouch UIKit host uses Typed Alien-S to compose VoiceOver traits and decide when a tapped container
   can inherit a child label. The UIKit leaf suite compares those decisions with the former host logic.
 - `sh/run-parallel` and `sh/exec-timed-rss` now start programs from ACR on Windows when the path uses backslashes, as every

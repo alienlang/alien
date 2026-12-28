@@ -893,6 +893,10 @@
     ((fr/GrpcNeedMore n) (cat "need " (str n)))
     ((fr/GrpcErr e) (cat "!" e))))
 
+;; True for a grpc1 error that carries exactly one "grpc: " prefix and still says what went wrong.
+(def- single-grpc-prefix ((e str)) -> bool
+  (and (fx> (len e) 13) (equal (sub e 0 7) "!grpc: ") (not (equal (sub e 0 13) "!grpc: grpc: "))))
+
 ;; gRPC framing, compression and caps.
 (def- t-grpc ((tl Tally)) -> Tally
   (let* ((payload (rep "grpc payload " 100))
@@ -907,12 +911,25 @@
       (ck "decode-all three messages"
           (match (h2/grpc-frame-decode-all (cat (h2/grpc-frame-encode "a" nil) gz (h2/grpc-frame-encode "" nil)) 1000000 "gzip")
             ((res/Ok ms) (and (fx= (len ms) 3) (equal (fr/grpcmessage-data (car (cdr ms))) payload))) (_ nil)))
-      (ck "reserved flag bits" (equal (sub (grpc1 (cat (hx "02 00000001") "x") 100 "identity") 0 1) "!"))
-      (ck "length above max-message fails from the prefix" (equal (sub (grpc1 (hx "00 7fffffff") 4194304 "identity") 0 1) "!"))
+      (ck "reserved flag bits" (equal (grpc1 (cat (hx "02 00000001") "x") 100 "identity") "!grpc: reserved compressed-flag bits set"))
+      (ck "length above max-message fails from the prefix"
+          (equal (grpc1 (hx "00 7fffffff") 4194304 "identity") "!grpc: message length 2147483647 exceeds max-message-size"))
       (ck "partial message needs more" (equal (grpc1 (cat (hx "00 00000005") "he") 100 "identity") "need 10"))
-      (ck "truncated body in decode-all" (match (h2/grpc-frame-decode-all (cat (hx "00 00000005") "he") 100 "identity") ((res/Err _) t) (_ nil)))
-      (ck "compressed flag without an encoding" (equal (sub (grpc1 gz 1000000 "identity") 0 1) "!"))
-      (ck "decompression bomb capped" (equal (sub (grpc1 bomb 1048576 "gzip") 0 1) "!")))))
+      (ck "truncated body in decode-all"
+          (equal (h2/grpc-frame-decode-all (cat (hx "00 00000005") "he") 100 "identity") (res/Err "grpc: truncated message 0")))
+      ;; One prefix, whoever noticed the fault: the decoder's own refusals above, the unsupported encoding here, and
+      ;; the decompressor's error below, which arrives without one.
+      (ck "compressed flag without an encoding"
+          (equal (grpc1 gz 1000000 "identity") "!grpc: compressed message without a supported grpc-encoding (identity)"))
+      (ck "unsupported encoding in decode-all"
+          (equal (h2/grpc-frame-decode-all gz 1000000 "br")
+                 (res/Err "grpc: compressed message without a supported grpc-encoding (br)")))
+      (ck "offset outside the buffer"
+          (match (h2/grpc-frame-decode (h2/grpc-frame-encode "hi" nil) 17 100 "identity")
+            ((fr/GrpcErr e) (equal e "grpc: offset outside the buffer")) (_ nil)))
+      (ck "decompression bomb capped under one prefix" (single-grpc-prefix (grpc1 bomb 1048576 "gzip")))
+      (ck "damaged gzip under one prefix" (single-grpc-prefix (grpc1 (h2/grpc-frame-encode "not gzip" t) 1000 "gzip")))
+      (ck "damaged zlib under one prefix" (single-grpc-prefix (grpc1 (h2/grpc-frame-encode "not zlib" t) 1000 "deflate"))))))
 
 ;; ---------------------------------------------------------------------------
 ;; WebSocket (RFC 6455)
