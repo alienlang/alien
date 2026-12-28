@@ -1,0 +1,301 @@
+;;; tests/touch/c11/dev_push_mods/posix.aln -- POSIX sockets, processes, lines, parsing and files for the AMDV v2
+;;; push harness.
+
+(module dev_push_mods.posix
+  (import touch_ffi_core :as fc)
+  (export starts-with? contains? p-dial p-ign-sigpipe p-sleep-ms p-random p-poll-in p-read p-write p-wait-exit
+         p-kill-term p-file-mode p-set-mtime tcheck put-hdr wr-all wr-str rd-all rd-line parse-int-at
+         parse-listen parse-ok-sent spawn-proc close-proc stop-proc write-native read-key fill-buf-loop)
+
+  ;; Libc, POSIX and core FFI declarations this module calls.
+  (extern-c p-ns-now "am_t_posix_ns_now" () -> i64)
+  (extern-c p-dial-rcvbuf "am_t_posix_dial" ((port u32) (n i32)) -> i32)
+  (extern-c p-close "close" ((fd i32)) -> i32)
+  (extern-c p-errno "am_t_errno" () -> i32)
+  (extern-c c-signal "signal" ((sig i32) (handler c-ptr)) -> c-ptr)
+  (extern-c c-poll "poll" ((fds c-ptr) (n u64) (ms i32)) -> i32)
+  (extern-c c-read "read" ((fd i32) (b c-ptr) (n u64)) -> i64)
+  (extern-c c-write "write" ((fd i32) (b c-ptr) (n u64)) -> i64)
+  (extern-c c-getentropy "getentropy" ((p c-ptr) (n u64)) -> i32)
+  (extern-c c-strlen "strlen" ((p c-ptr)) -> i64)
+  (extern-c c-time "time" ((out c-ptr)) -> i64)
+  (extern-c c-utimes "utimes" ((path c-str) (tv c-ptr)) -> i32)
+  (extern-c c-pipe "pipe" ((fds c-ptr)) -> i32)
+  (extern-c c-fork "fork" () -> i32)
+  (extern-c c-dup2 "dup2" ((from i32) (to i32)) -> i32)
+  (extern-c c-execv "execv" ((path c-ptr) (argv c-ptr)) -> i32)
+  (extern-c c-exit-now "_exit" ((rc i32)) -> void)
+  (extern-c c-waitpid "waitpid" ((pid i32) (st c-ptr) (flags i32)) -> i32)
+  (extern-c c-kill "kill" ((pid i32) (sig i32)) -> i32)
+
+  ;; True iff s begins with prefix p.
+  (def starts-with? ((s str) (p str)) -> bool
+    (and (>= (len s) (len p)) (string-eq-at s 0 p)))
+
+  ;; True iff needle appears anywhere in hay.
+  (def contains? ((hay str) (needle str)) -> bool
+    (>= (string-find hay needle 0) 0))
+
+  ;; Libc calls of the harness. EINTR (4), WNOHANG (1), POLLIN (1), SIGPIPE (13), SIGKILL (9), SIGTERM (15) and SIG_IGN (1) have
+  ;; the same values on Linux and macOS. What differs between them stays in touch_test_abi.c.
+
+  ;; Dial with the platform's default receive buffer.
+  (def p-dial ((port i64)) -> i64 !ffi (p-dial-rcvbuf port 0))
+
+  ;; Leave a write to a closed pipe or socket to its return value.
+  (def p-ign-sigpipe () -> i64 !ffi (progn (c-signal 13 1) 0))
+
+  (def p-sleep-ms ((ms i64)) -> i64 !ffi (progn (c-poll 0 0 ms) 0))
+
+  ;; Fill p[0..n), at most 256 bytes, with random bytes.
+  (def p-random ((p int) (n i64)) -> i64 !ffi (if (fx= (c-getentropy p n) 0) 0 (error "getentropy failed")))
+
+  ;; 1 if fd can be read within ms milliseconds, 0 if not and -1 on an error.
+  (def p-poll-in ((fd i64) (ms i64)) -> i64 !ffi
+    (let ((pf (fc/c-malloc 8)))
+      (ffi-write-i32 pf 0 fd) (ffi-write-i32 pf 4 1)
+      (let* ((r (c-poll pf 1 ms)) (again (and (fx< r 0) (fx= (p-errno) 4))))
+        (fc/c-free pf)
+        (cond (again (p-poll-in fd ms)) ((fx> r 0) 1) (t r)))))
+
+  ;; read(2) and write(2), started again when a signal interrupts them.
+  (def p-read ((fd i64) (b int) (n i64)) -> i64 !ffi
+    (let ((g (c-read fd b n))) (if (and (fx< g 0) (fx= (p-errno) 4)) (p-read fd b n) g)))
+
+  (def p-write ((fd i64) (b int) (n i64)) -> i64 !ffi
+    (let ((g (c-write fd b n))) (if (and (fx< g 0) (fx= (p-errno) 4)) (p-write fd b n) g)))
+
+  ;; Point av[i..argc) at the NUL-terminated strings from p on, and av[argc] at nothing.
+  (def- fill-argv ((av int) (p int) (i i64) (argc i64)) -> i64 !ffi
+    (if (fx>= i argc)
+      (progn (ffi-write-ptr av (fx* i 8) 0) 0)
+      (progn (ffi-write-ptr av (fx* i 8) p) (fill-argv av (fc/ptr-add p (fx+ (c-strlen p) 1)) (fx+ i 1) argc))))
+
+  ;; Start the program of the argc strings at argv-nul with pipes for its stdin and stdout, whose other ends go to out-fds[0] and
+  ;; out-fds[1]. Returns its pid, or -1. The child exits 99 if the program cannot be run.
+  (def- p-spawn ((argv-nul int) (argc i64) (out-fds int)) -> i64 !ffi (if (fx> argc 0) (spawn-argv argv-nul argc out-fds) -1))
+
+  (def- spawn-argv ((argv-nul int) (argc i64) (out-fds int)) -> i64 !ffi
+    (let* ((av (fc/c-calloc (fx+ argc 1) 8)) (ps (fc/c-calloc 4 4)) (_ (fill-argv av argv-nul 0 argc)) (out-ps (fc/ptr-add ps 8))
+           (ok-in (fx= (c-pipe ps) 0)) (ok (and ok-in (fx= (c-pipe out-ps) 0)))
+           (in-r (fc/rd-i32 ps 0)) (in-w (fc/rd-i32 ps 4)) (out-r (fc/rd-i32 ps 8)) (out-w (fc/rd-i32 ps 12))
+           (pid (if ok (c-fork) -1)))
+      (if (fx= pid 0)
+        (progn (c-dup2 in-r 0) (c-dup2 out-w 1)
+               (p-close in-r) (p-close in-w) (p-close out-r) (p-close out-w)
+               (c-execv (ffi-read-ptr av 0) av) (c-exit-now 99) 0)
+        (progn
+          (if ok-in (progn (p-close in-r) (if (fx< pid 0) (p-close in-w) nil)) nil)
+          (if ok (progn (p-close out-w) (if (fx< pid 0) (p-close out-r) nil)) nil)
+          (if (fx> pid 0) (progn (fc/wr-i32! out-fds 0 in-w) (fc/wr-i32! out-fds 4 out-r)) nil)
+          (fc/c-free ps) (fc/c-free av)
+          pid))))
+
+  ;; Reap pid, looking at most tries times, step-ms apart, until ms milliseconds have passed: its exit status (or 128 + signal),
+  ;; -1 on an error or -2 at the end. Without a clock only a small number of tries is used up; a large one ends at once.
+  (def- reap-until ((pid i64) (st int) (t0 i64) (ms i64) (step-ms i64) (tries i64)) -> i64 !ffi
+    (let* ((r (c-waitpid pid st 1)) (err (if (fx< r 0) (p-errno) 0)) (now (p-ns-now)))
+      (cond
+        ((fx= r pid)
+         (let ((s (fc/rd-i32 st 0))) (if (fx= (fxand s 127) 0) (fxand (fxshr s 8) 255) (fx+ 128 (fxand s 127)))))
+        ((and (fx< r 0) (not (fx= err 4))) -1)
+        ((or (fx<= tries 1) (if (or (fx< t0 0) (fx< now 0)) (fx> tries 200) (fx>= (fx- now t0) (fx* ms 1000000)))) -2)
+        (t (progn (if (fx= r 0) (p-sleep-ms step-ms) 0) (reap-until pid st t0 ms step-ms (fx- tries 1)))))))
+
+  ;; Exit status of pid if it ends within ms milliseconds, else -1 after killing and reaping it.
+  (def p-wait-exit ((pid i64) (ms i64)) -> i64 !ffi
+    (if (fx<= pid 0)
+      -1
+      (let* ((st (fc/c-calloc 1 4)) (rc (reap-until pid st (p-ns-now) (if (fx> ms 0) ms 0) 2 1000000000)))
+        (if (fx= rc -2) (progn (c-kill pid 9) (reap-until pid st (p-ns-now) 2000 10 200) nil) nil)
+        (fc/c-free st)
+        (if (fx= rc -2) -1 rc))))
+
+  (def p-kill-term ((pid i64)) -> i64 !ffi (if (fx> pid 0) (c-kill pid 15) 0))
+
+  ;; Permission bits of path, or -1.
+  (def p-file-mode ((path str)) -> i64 !fs-ro (let ((st (sys-stat path))) (if (null st) -1 (fxand (nth 2 st) 511))))
+
+  ;; Set the access and modification times of path to delta-sec from now; 0 on success.
+  (def p-set-mtime ((path str) (delta-sec i64)) -> i64 !ffi
+    (let ((tv (fc/c-calloc 4 8)) (s (fx+ (c-time 0) delta-sec)))
+      (ffi-write-i64 tv 0 s) (ffi-write-i64 tv 16 s)
+      (let ((rc (c-utimes path tv))) (fc/c-free tv) rc)))
+
+  ;; Record a passing or failing check (uses slot 10 as failure counter).
+  (def tcheck ((ok bool) (what str)) -> bool (!io !ffi)
+    (if ok
+      (progn (print (cat "PASS " what)) t)
+      (progn (print-err (cat "FAIL " what)) (fc/c-slot-inc 10) nil)))
+
+  ;; Encode a 17-byte AMDV header (magic 0x56444D41, kind, seq, payload len).
+  (def put-hdr ((h int) (kind i64) (seq int) (n i64)) -> i64 !ffi
+    (fc/wr-u32! h 0 1447316801)
+    (fc/wr-u8! h 4 kind)
+    (ffi-write-u64 h 5 seq)
+    (fc/wr-u32! h 13 n)
+    0)
+
+  ;; Write all n bytes from native buffer p to fd; returns t on success.
+  (def wr-all ((fd i64) (p int) (n i64)) -> bool !ffi
+    (if (fx<= n 0)
+      t
+      (let ((g (p-write fd p n)))
+        (if (fx<= g 0) nil (wr-all fd (fc/ptr-add p g) (fx- n g))))))
+
+  ;; Write all bytes of an Alien string to fd; returns t on success.
+  (def wr-str ((fd i64) (s-in str)) -> bool (!io !ffi)
+    (let ((n (len s-in)))
+      (if (= n 0)
+        t
+        (let* ((buf (fc/xalloc n))
+               (_ (ffi-write-bytes buf n s-in))
+               (ok (wr-all fd buf n)))
+          (fc/xfree buf)
+          ok))))
+
+  ;; Read exactly n bytes from fd before deadline-ns; returns 1 ok, 0 timeout, -1 EOF/error.
+  (def- rd-all-until ((fd i64) (p int) (n i64) (dl i64)) -> i64 !ffi
+    (if (fx<= n 0)
+      1
+      (let ((left (- dl (p-ns-now))))
+        (if (<= left 0)
+          0
+          (let* ((ms (/ (+ left 999999) 1000000))
+                 (r (p-poll-in fd ms)))
+            (if (fx<= r 0)
+              (if (fx= r 0) 0 -1)
+              (let ((g (p-read fd p n)))
+                (if (fx<= g 0) -1 (rd-all-until fd (fc/ptr-add p g) (fx- n g) dl)))))))))
+
+  ;; Read exactly n bytes from fd within ms milliseconds; returns 1 ok, 0 timeout, -1 EOF/error.
+  (def rd-all ((fd i64) (p int) (n i64) (ms i64)) -> i64 !ffi
+    (rd-all-until fd p n (+ (p-ns-now) (* ms 1000000))))
+
+  ;; Read one newline-terminated line from fd into scratch buffer; returns (pair ok line).
+  (def- rd-line-loop ((fd i64) (buf int) (i i64) (cap i64) (dl i64)) -> (pair bool str) !ffi
+    (if (fx>= (fx+ i 1) cap)
+      (cons nil "")
+      (let ((r (rd-all-until fd (fc/ptr-add buf i) 1 dl)))
+        (cond
+          ((not (fx= r 1)) (cons nil ""))
+          ((fx= (fc/rd-u8 buf i) 10)
+           (cons t (if (fx= i 0) "" (ffi-read-str buf i))))
+          (t (rd-line-loop fd buf (fx+ i 1) cap dl))))))
+
+  ;; Read one newline-terminated line from fd within ms milliseconds; returns (pair ok line).
+  (def rd-line ((fd i64) (ms i64)) -> (pair bool str) (!io !ffi)
+    (let* ((buf (fc/xalloc 512))
+           (res (rd-line-loop fd buf 0 512 (+ (p-ns-now) (* ms 1000000)))))
+      (fc/xfree buf)
+      res))
+
+  ;; Parse unsigned decimal integer starting at index i in line; returns (pair ok val).
+  (def- parse-uint-loop ((line str) (i i64) (n i64) (acc i64) (got bool)) -> (pair bool i64)
+    (if (>= i n)
+      (cons got acc)
+      (let ((c (byte line i)))
+        (if (and (>= c 48) (<= c 57))
+          (parse-uint-loop line (+ i 1) n (+ (* acc 10) (- c 48)) t)
+          (cons got acc)))))
+
+  ;; Parse a signed decimal integer starting at index i; returns (pair ok val).
+  (def parse-int-at ((line str) (i i64)) -> (pair bool i64)
+    (let ((n (len line)))
+      (cond
+        ((>= i n) (cons nil 0))
+        ((= (byte line i) 45)
+         (let ((r (parse-uint-loop line (+ i 1) n 0 nil)))
+           (cons (car r) (- 0 (cdr r)))))
+        (t (parse-uint-loop line i n 0 nil)))))
+
+  ;; Skip ASCII spaces starting at index i in line.
+  (def- skip-sp ((line str) (i i64)) -> i64
+    (if (and (< i (len line)) (= (byte line i) 32))
+      (skip-sp line (+ i 1))
+      i))
+
+  ;; Parse "LISTEN <port>" -> port > 0 or 0.
+  (def parse-listen ((line str)) -> i64
+    (if (not (starts-with? line "LISTEN "))
+      0
+      (let ((r (parse-int-at line 7)))
+        (if (and (car r) (> (cdr r) 0)) (cdr r) 0))))
+
+  ;; Parse "OK <sent> <us>" -> (pair ok sent).
+  (def parse-ok-sent ((line str) (need-two bool)) -> (pair bool i64)
+    (if (not (starts-with? line "OK "))
+      (cons nil -1)
+      (let* ((r1 (parse-int-at line 3)))
+        (cond
+          ((not (car r1)) (cons nil -1))
+          ((not need-two) (cons t (cdr r1)))
+          (t
+           (let* ((sp (string-find line " " 3)))
+             (if (< sp 0)
+               (cons nil -1)
+               (let ((r2 (parse-int-at line (skip-sp line sp))))
+                 (cons (car r2) (cdr r1))))))))))
+
+  ;; Build NUL-separated argv byte string from list of argument strings.
+  (def- pack-argv ((xs (list str)) (acc (list str))) -> str
+    (if (null xs)
+      (bytes-concat (reverse acc))
+      (pack-argv (cdr xs) (cons (bytes-byte 0) (cons (car xs) acc)))))
+
+  ;; Spawn child process returning 12-byte Proc buffer [0:pid, 4:in, 8:out].
+  (def spawn-proc ((argv (list str))) -> int (!io !ffi)
+    (let* ((pr (fc/xalloc 12))
+           (fds (fc/xalloc 8))
+           (packed (pack-argv argv nil))
+           (n (len packed))
+           (abuf (fc/xalloc (if (> n 0) n 1))))
+      (if (> n 0) (ffi-write-bytes abuf n packed) nil)
+      (fc/wr-i32! pr 0 -1) (fc/wr-i32! pr 4 -1) (fc/wr-i32! pr 8 -1)
+      (let ((pid (p-spawn abuf (len argv) fds)))
+        (if (> pid 0)
+          (progn (fc/wr-i32! pr 0 pid) (fc/wr-i32! pr 4 (fc/rd-i32 fds 0)) (fc/wr-i32! pr 8 (fc/rd-i32 fds 4)))
+          nil))
+      (fc/xfree abuf) (fc/xfree fds)
+      pr))
+
+  ;; Close pipes on Proc and free the 12-byte struct.
+  (def close-proc ((pr int)) -> i64 !ffi
+    (let ((ifd (fc/rd-i32 pr 4))
+          (ofd (fc/rd-i32 pr 8)))
+      (if (>= ifd 0) (p-close ifd) nil)
+      (if (>= ofd 0) (p-close ofd) nil)
+      (fc/wr-i32! pr 4 -1) (fc/wr-i32! pr 8 -1)
+      (fc/xfree pr)
+      0))
+
+  ;; Send "Q\n" to Proc, wait up to 3 s for exit, then close and free Proc.
+  (def stop-proc ((pr int)) -> i64 (!io !ffi)
+    (let ((pid (fc/rd-i32 pr 0))
+          (ifd (fc/rd-i32 pr 4)))
+      (if (> pid 0)
+        (progn (if (>= ifd 0) (wr-str ifd "Q\n") nil)
+               (p-wait-exit pid 3000)
+               0)
+        0)
+      (close-proc pr)))
+
+  ;; Write native bytes p[0..n) to path; returns t on success.
+  (def write-native ((path str) (p int) (n i64)) -> bool (!io !fs-rw !ffi)
+    (let ((s-out (if (> n 0) (ffi-read-str p n) "")))
+      (write-file path s-out)
+      t))
+
+  ;; Read exact 32-byte key file into native buffer key[0..32); returns t iff exact length 32.
+  (def read-key ((path str) (key int)) -> bool (!io !fs-ro !ffi)
+    (let ((sl (fc/slurp-file-bytes path)))
+      (if (and (not (= (car sl) 0)) (= (cdr sl) 32))
+        (progn (fc/c-memcpy key (car sl) 32) (fc/xfree (car sl)) t)
+        (progn (if (not (= (car sl) 0)) (fc/xfree (car sl)) 0) nil))))
+
+  ;; Fill native buffer p[0..n) with deterministic pattern (i*7 + salt) & 255.
+  (def fill-buf-loop ((p int) (i i64) (n i64) (salt i64)) -> i64 !ffi
+    (if (fx>= i n)
+      0
+      (progn (fc/wr-u8! p i (fxand (fx+ (fx* i 7) salt) 255))
+             (fill-buf-loop p (fx+ i 1) n salt)))))

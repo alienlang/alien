@@ -1,0 +1,184 @@
+;;; tests/touch/c11/dev_push_mods/client.aln -- The AMDV v2 client: authentication, framed reads, and hub commands.
+
+(module dev_push_mods.client
+  (import touch_ffi_core :as fc)
+  (import dev_push_mods.posix)
+  (export cli-new cli-close auth-as-fd auth-as auth next-fr fr-free expect-fr expect-sync closed-quiet
+         drains-to-eof hub-wait-ok hub-cmd push-cmd)
+
+  ;; Libc, POSIX and core FFI declarations this module calls.
+  (extern-c c-sha256 "am_t_sha256" ((d c-ptr) (n u64) (out c-ptr)) -> void)
+  (extern-c c-hmac "am_t_hmac_sha256" ((k c-ptr) (kn u64) (d c-ptr) (dn u64) (out c-ptr)) -> void)
+  (extern-c p-ns-now "am_t_posix_ns_now" () -> i64)
+  (extern-c p-close "close" ((fd i32)) -> i32)
+
+  ;; Allocate a 56-byte Cli struct [0:fd, 8:ctr, 16:kc[32], 48:sid[8]] initialized closed.
+  (def cli-new () -> int (!io !ffi)
+    (let ((c (fc/xalloc 56)))
+      (ffi-memset c 0 56) (fc/wr-i32! c 0 -1) c))
+
+  ;; Close socket in Cli struct (leaving struct allocated).
+  (def cli-close ((c int)) -> i64 !ffi
+    (let ((fd (fc/rd-i32 c 0)))
+      (if (>= fd 0) (p-close fd) nil)
+      (fc/wr-i32! c 0 -1)
+      0))
+
+  ;; Perform AMDV v2 HELLO + AUTH handshake on port into Cli c; returns fd >= 0 or -1.
+  (def auth-as-fd ((fd i64) (key int) (prev-sid-in int) (r int) (mac-r int) (c int)) -> i64 (!io !ffi)
+    (let* ((psid (fc/xalloc 8))
+           (h (fc/xalloc 61))
+           (a (fc/xalloc 89))
+           (nc (fc/xalloc 32))
+           (k (fc/xalloc 32))
+           (m (fc/xalloc 90)))
+      (fc/c-memcpy psid prev-sid-in 8)
+      (ffi-memset c 0 56)
+      (progn
+        (fc/wr-i32! c 0 fd)
+        (let ((res
+                (if (or (< fd 0) (not (fx= (rd-all fd h 61 1000) 1))
+                        (not (fx= (fc/rd-u32 h 0) 1447316801)) (not (fx= (fc/rd-u8 h 4) 6))
+                        (not (fx= (fc/rd-u32 h 13) 44)) (not (fx= (fc/rd-u32 h 17) 2)))
+                  (progn (if (>= fd 0) (p-close fd) nil) (fc/wr-i32! c 0 -1) -1)
+                  (progn
+                    (fc/c-memcpy (fc/ptr-add c 48) (fc/ptr-add h 21) 8)
+                    (p-random nc 32)
+                    (if (not (= key 0)) (fc/c-memcpy k key 32) (p-random k 32))
+                    (put-hdr a 7 r 72)
+                    (fc/c-memcpy (fc/ptr-add a 17) nc 32)
+                    (fc/c-memcpy (fc/ptr-add a 49) psid 8)
+                    (ffi-write-bytes m 10 "AMDV2 auth")
+                    (fc/c-memcpy (fc/ptr-add m 10) (fc/ptr-add h 29) 32)
+                    (fc/c-memcpy (fc/ptr-add m 42) nc 32)
+                    (fc/c-memcpy (fc/ptr-add m 74) psid 8)
+                    (ffi-write-u64 m 82 mac-r)
+                    (c-hmac k 32 m 90 (fc/ptr-add a 57))
+                    (ffi-write-bytes m 10 "AMDV2 conn")
+                    (c-hmac k 32 m 74 (fc/ptr-add c 16))
+                    (if (wr-all fd a 89)
+                      fd
+                      (progn (p-close fd) (fc/wr-i32! c 0 -1) -1))))))
+          (fc/xfree m) (fc/xfree k) (fc/xfree nc) (fc/xfree a) (fc/xfree h) (fc/xfree psid)
+          res))))
+
+  ;; Dial port and perform the AMDV v2 handshake.
+  (def auth-as ((port i64) (key int) (prev-sid int) (r int) (mac-r int) (c int)) -> i64 (!io !ffi)
+    (auth-as-fd (p-dial port) key prev-sid r mac-r c))
+
+  ;; Perform normal AMDV v2 AUTH where resume == mac_resume.
+  (def auth ((port i64) (key int) (prev-sid int) (r int) (c int)) -> i64 (!io !ffi)
+    (auth-as port key prev-sid r r c))
+
+  ;; Read and HMAC-verify one frame into 24-byte Fr [0:kind, 4:len, 8:seq, 16:p]; returns 1 ok, 0 to, -1 err, -2 bad.
+  (def next-fr ((c int) (f int) (ms i64)) -> i64 (!io !ffi)
+    (let* ((h (fc/xalloc 17))
+           (fd (fc/rd-i32 c 0))
+           (r (rd-all fd h 17 ms)))
+      (if (not (fx= r 1))
+        (progn (fc/xfree h) r)
+        (let* ((kind (fc/rd-u8 h 4))
+               (seq (fc/rd-u64 h 5))
+               (flen (fc/rd-u32 h 13)))
+          (fc/wr-u8! f 0 kind) (fc/wr-u32! f 4 flen) (ffi-write-u64 f 8 seq)
+          (if (or (not (fx= (fc/rd-u32 h 0) 1447316801)) (fx> flen 4194304))
+            (progn (fc/xfree h) -2)
+            (let* ((oldp (ffi-read-ptr f 16))
+                   (_ (if (not (= oldp 0)) (fc/xfree oldp) 0))
+                   (p (fc/xalloc (if (fx> flen 0) flen 1)))
+                   (_2 (ffi-write-ptr f 16 p))
+                   (tag (fc/xalloc 32))
+                   (want (fc/xalloc 32))
+                   (dg (fc/xalloc 32))
+                   (m (fc/xalloc 57))
+                   (ok-io (and (or (fx= flen 0) (fx= (rd-all fd p flen ms) 1))
+                               (fx= (rd-all fd tag 32 ms) 1)))
+                   (res (if (not ok-io)
+                          -1
+                          (let ((ctr (fc/rd-u64 c 8)))
+                            (ffi-write-u64 c 8 (+ ctr 1))
+                            (c-sha256 p flen dg)
+                            (ffi-write-u64 m 0 ctr)
+                            (fc/c-memcpy (fc/ptr-add m 8) h 17)
+                            (fc/c-memcpy (fc/ptr-add m 25) dg 32)
+                            (c-hmac (fc/ptr-add c 16) 32 m 57 want)
+                            (if (fx= (fc/c-memcmp tag want 32) 0) 1 -2)))))
+              (fc/xfree m) (fc/xfree dg) (fc/xfree want) (fc/xfree tag) (fc/xfree h)
+              res))))))
+
+  ;; Free payload pointer inside Fr and the 24-byte Fr struct itself.
+  (def fr-free ((f int)) -> i64 !ffi
+    (let ((p (ffi-read-ptr f 16)))
+      (if (not (= p 0)) (fc/xfree p) 0)
+      (fc/xfree f)))
+
+  ;; Expect exact frame (kind, seq, n bytes matching p if p != 0) on Cli c within 1500 ms.
+  (def expect-fr ((c int) (kind i64) (seq int) (p int) (n i64)) -> bool (!io !ffi)
+    (let* ((f (fc/xalloc 24))
+           (_ (ffi-memset f 0 24))
+           (rc (next-fr c f 1500))
+           (gk (fc/rd-u8 f 0))
+           (gs (fc/rd-u64 f 8))
+           (gl (fc/rd-u32 f 4))
+           (gp (ffi-read-ptr f 16))
+           (ok (and (fx= rc 1) (fx= gk kind) (= gs seq) (fx= gl n)
+                    (or (= p 0) (fx= n 0) (fx= (fc/c-memcmp gp p n) 0)))))
+      (if (not ok)
+        (print-err (cat "  wanted kind=" (str kind) " seq=" (str seq) " len=" (str n)
+                        ", got kind=" (str gk) " seq=" (str gs) " len=" (str gl)))
+        nil)
+      (fr-free f)
+      ok))
+
+  ;; Expect K_PING SYNC frame for head sequence number.
+  (def expect-sync ((c int) (head int)) -> bool (!io !ffi)
+    (expect-fr c 5 head 0 0))
+
+  ;; True iff peer closes fd cleanly without sending a single byte within ms milliseconds.
+  (def closed-quiet ((fd i64) (ms i64)) -> bool (!io !ffi)
+    (let* ((b (fc/xalloc 1))
+           (r (rd-all fd b 1 ms)))
+      (fc/xfree b)
+      (fx= r -1)))
+
+  ;; True iff fd drains to EOF before deadline-ns.
+  (def- drains-loop ((fd i64) (b int) (dl i64)) -> bool !ffi
+    (cond
+      ((>= (p-ns-now) dl) nil)
+      ((fx<= (p-poll-in fd 10) 0) (drains-loop fd b dl))
+      (t
+       (let ((g (p-read fd b 4096)))
+         (if (fx<= g 0) t (drains-loop fd b dl))))))
+
+  ;; True iff fd drains to EOF within ms milliseconds.
+  (def drains-to-eof ((fd i64) (ms i64)) -> bool (!io !ffi)
+    (let* ((b (fc/xalloc 4096))
+           (ok (drains-loop fd b (+ (p-ns-now) (* ms 1000000)))))
+      (fc/xfree b)
+      ok))
+
+  ;; Read hub stdout lines skipping "W " notices until "OK <sent> <us>".
+  (def hub-wait-ok ((ofd i64)) -> (pair bool i64) (!io !ffi)
+    (let ((ln (rd-line ofd 2000)))
+      (cond
+        ((not (car ln)) (cons nil -1))
+        ((starts-with? (cdr ln) "W ") (hub-wait-ok ofd))
+        (t (parse-ok-sent (cdr ln) t)))))
+
+  ;; Send a command line + optional payload + optional snapshot image to hub; returns (pair ok sent).
+  (def hub-cmd ((h int) (line str) (p int) (n i64) (img int) (ni i64)) -> (pair bool i64) (!io !ffi)
+    (let ((ifd (fc/rd-i32 h 4))
+          (ofd (fc/rd-i32 h 8)))
+      (if (and (wr-str ifd line)
+               (or (= n 0) (wr-all ifd p n))
+               (or (= ni 0) (wr-all ifd img ni)))
+        (hub-wait-ok ofd)
+        (cons nil -1))))
+
+  ;; Send a P command to hub; returns sent count >= 0 or -1 on failure.
+  (def push-cmd ((h int) (kind i64) (seq int) (p int) (n i64) (img int) (ni i64)) -> i64 (!io !ffi)
+    (let* ((line (if (> ni 0)
+                   (cat "P " (str kind) " " (str seq) " " (str n) " " (str ni) "\n")
+                   (cat "P " (str kind) " " (str seq) " " (str n) "\n")))
+           (r (hub-cmd h line p n img ni)))
+      (if (car r) (cdr r) -1))))

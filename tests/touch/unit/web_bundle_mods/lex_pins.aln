@@ -1,0 +1,355 @@
+;;; tests/touch/unit/web_bundle_mods/lex_pins.aln -- Lexer pins for numbers, identifiers, braces, declarations and
+;;; bare collectors, plus shipped-bundle and mangling checks.
+
+(module web_bundle_mods.lex_pins
+  (import str :as s)
+  (import touch.web_bundle :as wb)
+  (import touch.web_bundle_lex :as wbl)
+  (import web_bundle_mods.support)
+  (export test-lex-num-ident-pins test-lex-brace-decl-item-pins test-lex-bare-collector-pins
+         test-lex-and-hoist-deep-pins test-shipped-and-mangle-pins)
+
+  ;; Verify ident-byte?, digit-byte?, hex/dec digit scanners, and scan-num-end exact boundaries (incl. BigInt & exponents).
+  (def test-lex-num-ident-pins () -> i64
+    ;; ident-byte? exact boundary checks (ASCII A-Z, a-z, 0-9, _, $).
+    (need (and (not (wbl/ident-byte? 64)) (wbl/ident-byte? 65) (wbl/ident-byte? 90) (not (wbl/ident-byte? 91))
+               (not (wbl/ident-byte? 96)) (wbl/ident-byte? 97) (wbl/ident-byte? 122) (not (wbl/ident-byte? 123))
+               (not (wbl/ident-byte? 47)) (wbl/ident-byte? 48) (wbl/ident-byte? 57) (not (wbl/ident-byte? 58))
+               (not (wbl/ident-byte? 94)) (wbl/ident-byte? 95) (not (wbl/ident-byte? 35)) (wbl/ident-byte? 36) (not (wbl/ident-byte? 37)))
+          "ident-byte? exact ASCII boundaries")
+    (need (and (not (wbl/digit-byte? 47)) (wbl/digit-byte? 48) (wbl/digit-byte? 57) (not (wbl/digit-byte? 58)))
+          "digit-byte? exact ASCII boundaries")
+    ;; scan-num-end: hex/bin/oct prefixes, separators, BigInt n suffix (exact advance = +1, not +0 or +2),
+    ;; decimal/leading-dot/trailing-dot, exponent e/E with +/-, and clamping bounds.
+    (check-lex! "scan-num-end exact end indices across hex/bin/oct/dec/BigInt/dot/exp/bounds"
+      (:num "0x09afAF_1n/2n" 11)
+      (:num "0X1_fn/2n" 6)
+      (:num "0b10_1n/2n" 7)
+      (:num "0B10n/2n" 5)
+      (:num "0o07_1n/2n" 7)
+      (:num "0O7n/2n" 4)
+      (:num "0x0g" 3)
+      (:num "0x0G" 3)
+      (:num "0x0@" 3)
+      (:num "0x0`" 3)
+      (:num "0x0^" 3)
+      (:num "0x0m" 3)
+      (:num "0x0o" 3)
+      (:num "0x1n" 4)
+      (:num "0w1" 1)
+      (:num "0y1" 1)
+      (:num "1x1" 1)
+      (:num "0" 1)
+      (:num "10n/3n" 3)
+      (:num "10m/3" 2)
+      (:num "10o/3" 2)
+      (:num "1_0_9/2" 5)
+      (:num "1^0" 1)
+      (:num "1`0" 1)
+      (:num ".5_0/2" 4)
+      (:num ".5.toString()" 2)
+      (:num "1.5_0/2" 5)
+      (:num "1. in x" 2)
+      (:num "1e2_0/2" 5)
+      (:num "1E2/2" 3)
+      (:num "1e+2_0/2" 6)
+      (:num "1e-2_0/2" 6)
+      (:num "1E+2/2" 4)
+      (:num "1E-2/2" 4)
+      (:num "1d+2" 1)
+      (:num "1f+2" 1)
+      (:num3 "12345" 0 3 3)
+      (:num3 "123" 3 3 3)
+      (:num3 "123" 0 -1 0))
+    0)
+
+  ;; Verify line-brace-step-lex, collect-decl-idents-lex, and single-top-item-lex? across all branches and confirmed miscompile witnesses.
+  (def test-lex-brace-decl-item-pins () -> i64
+    (let ((host (mk-slim-host "return String(recOk(v)) + \":\" + typeof mg;")))
+      ;; line-brace-step-lex: m=0/1/2/3, ')' no-space step (+1 not +2), '{' prev-c=123, for-header preservation, bare 'of' guards, BigInt division.
+      (check-lex! "line-brace-step-lex exact branch and guard pins"
+        (:bd "if (x) { const s = \"unclosed" 1)
+        (:bd "const t = `unclosed" 0)
+        (:bd "const r = /[unclosed" 0)
+        (:bd "if" 0)
+        (:bd "o." 0)
+        (:bs "}  \t;; // ok" 1 0 nil)
+        (:bs "} x" 1 0 t)
+        (:bs "} / 2" 1 0 t)
+        (:bs "const s = \"unclosed" 1 1 t)
+        (:bs "const s = \"a\" / 2; } x" 1 0 t)
+        (:bs "const s = `a` / 2; } x" 1 0 t)
+        (:bs "const t = `unclosed" 1 1 t)
+        (:bs "const r = /[{]/ / 2; } x" 1 0 t)
+        (:bs "const r = /[unclosed" 1 1 t)
+        (:bs "if (a)/[{]/;" 1 1 nil)
+        (:bs "const x = (a)/[{]/;" 1 2 nil)
+        (:bs "const x = a[0]/[{]/;" 1 2 nil)
+        (:bs "if (a) {/[{]/}" 1 1 nil)
+        (:bs "for (let i = 0; i < 1; i++) /[{]/;" 1 1 nil)
+        (:bs "for (const k of /[{]/.exec(\"{\")) {}" 1 1 nil)
+        (:bs "  of /[{]/;" 1 1 t)
+        (:bs "  o.of / 2;" 1 1 nil)
+        (:bs "  this.#of / 2;" 1 1 nil)
+        (:bs "  const x = (0 + of) / 2;" 1 1 nil)
+        (:bs "  const x = 0xffn/2n + 10n/3n;" 1 1 nil)
+        (:bs "  const x = 0xffn/2n; } function mg() { return 1/2;" 1 0 t)
+        (:bs "  const x = 10n/3n; } function mg() { return 1/2;" 1 0 t)
+        (:bs "  return a-- / 2; } function mg() { return 1 / 2;" 1 0 t)
+        (:bs "  --/[{]/.lastIndex;" 1 1 nil)
+        (:bs "  if (a)\n" 0 0 nil)
+        (:bs "  a) --/[{]/.lastIndex;" 1 1 t)
+        (:bs "  a] / 2;" 1 1 nil)
+        (:bs "  / 2;" 1 1 t)
+        (:bs "  {} / 2;" 1 1 t))
+      ;; collect-decl-idents-lex: BigInt division, hex BigInt, prefix/postfix --/++, trailing/empty/destructure, regex-after-regex, block/paren/bracket nesting, comment/semi.
+      (check-lex! "collect-decl-idents-lex exact branch and guard pins"
+        (:di "b1 = 10n / 3n, mg = b1 / 1n;" ("b1" "mg"))
+        (:di "b1 = 0xffn / 3n, mg = b1 / 1n;" ("b1" "mg"))
+        (:di "  \ta = 1, \tb = 2; const c = 3;" ("a" "b"))
+        (:di "a = 1 // , b = 2" ("a"))
+        (:di "a = /x/ / 2, b = 1 / 2;" ("a" "b"))
+        (:di "a = ++/'/.lastIndex, b = /'/;" ("a" "b"))
+        (:di "a = --/'/.lastIndex, b = /'/;" ("a" "b"))
+        (:di "a = n-- / 2, b = 1 / 2;" ("a" "b"))
+        (:di "a = { x: 1, y: 2 }, b = [1, 2], c = f(1, 2);" ("a" "b" "c"))
+        (:di "a = (() => { {/'/.test(\"'\");} return 1; })(), b = 2;" ("a" "b"))
+        (:di "a = \"a,b\", b = 'c,d';" ("a" "b"))
+        (:di "" nil)
+        (:di "a = 1, " nil)
+        (:di "{ a } = o" nil)
+        (:di "a = 1, { b } = o" nil)
+        (:di "a = {} / 2, b = 1 / 2" nil)
+        (:di "a = /[unterm, b = 1" nil))
+      ;; single-top-item-lex?: blk?=nil and blk?=t across strings, templates, comments, regex, ++/--, numbers, for-of, parens/brackets/braces.
+      (check-lex! "single-top-item-lex? exact branch and guard pins"
+        (:sti "const a = \"x;y\";" nil t)
+        (:sti "const a = \"unclosed" nil nil)
+        (:sti "const a = `x;y`;" nil t)
+        (:sti "const a = `unclosed" nil nil)
+        (:sti "const a = 1 // ; b" nil t)
+        (:sti "const a = 1 /* c */; b" nil nil)
+        (:sti "const a = {} / 2;" nil nil)
+        (:sti "const a = /[unterm;" nil nil)
+        (:sti "const a = /;/;" nil t)
+        (:sti "const a = /;/ / 2; const b = /;/;" nil nil)
+        (:sti "const a = ++/;/;" nil t)
+        (:sti "const a = --/;/;" nil t)
+        (:sti "const a = x++ / 2; const b = 1 / 2;" nil nil)
+        (:sti "const a = x-- / 2; const b = 1 / 2;" nil nil)
+        (:sti "const a = 10n / 3n; const b = 1n / 1n;" nil nil)
+        (:sti "const a = 0xffn / 3n; const b = 1n / 1n;" nil nil)
+        (:sti "const a = (() => { if (x) /;/; for (const k of /;/.exec(\";\")) return k; })();" nil t)
+        (:sti "const a = (() => { for (let i = 0; i < 1; i++) /;/; return 1; })();" nil t)
+        (:sti "const a = (() => { if (x) /;/; return 1; })(); const b = 2;" nil nil)
+        (:sti "function f() { return [1, 2]; }" t t)
+        (:sti "function f() { return 1; } const g = 2;" t nil)
+        (:sti "function f() { { /}/; } }" t t)
+        (:sti "function f() { const a = 1; } function g() {}" t nil)
+        (:sti "const a = 1; const b = 2;" nil nil)
+        (:sti "const a = (1);" nil t)
+        (:sti "const a = [1];" nil t))
+      ;; End-to-end slim bundle pins for silent-miscompile witnesses (BigInt, no-space paren, open-brace regex, for-header).
+      (check-slim-fb! :gest host
+        ("let b1 = 10n / 3n, mg = b1 / 1n;\n" "BigInt decimal declarator list hides mg")
+        ("let b1 = 0xffn / 3n, mg = b1 / 1n;\n" "BigInt hex declarator list hides mg")
+        ("function f(a) {\n  if (a)/[{]/;\n}\nfunction mg() { return 2; }\nfunction g(a) {\n  if (a)/[}]/;\n}\n" "no-space if (a)/[{]/ in line-brace-step")
+        ("function f() {\n  {/[{]/}\n}\nfunction mg() { return 2; }\nfunction g() {\n  {/[}]/}\n}\n" "post-open-brace {/[{]/} in line-brace-step")
+        ("function f() {\n  for (let i = 0; i < 1; i++) /[{]/;\n}\nfunction mg() { return 2; }\nfunction g() {\n  for (let i = 0; i < 1; i++) /[}]/;\n}\n" "for-header regex after loop header in line-brace-step")
+        ("function f() {\n  return 0xffn/2n; } function mg() { return 1n/2n;\n}\n" "hex BigInt n suffix before mid-line dip")
+        ("function f() {\n  return 10n/3n; } function mg() { return 1n/2n;\n}\n" "dec BigInt n suffix before mid-line dip"))
+      0))
+
+  ;; Verify collect-bare-loop and collect-bare-idents across every lexical clause and bare-collector witnesses.
+  (def test-lex-bare-collector-pins () -> i64
+    (let* ((gest-mg (cat "const mg = 5;\n" (slim-gest)))
+           (vt (bytes-byte 11))
+           (ff (bytes-byte 12))
+           (cr (bytes-byte 13)))
+      ;; Template text, escapes, ${...}, nested braces inside ${...}, template close, and division after template.
+      (let ((m1 (wbl/collect-bare-idents "`notA\\${notB}${ { k: 1 } + mg1 }notC${/'/.test(\"'\") + mg2}` / 2 + mg3 / 2")))
+        (need (and (not (has m1 "*")) (not (has m1 "notA")) (not (has m1 "notB")) (not (has m1 "notC"))
+                   (has m1 "mg1") (has m1 "mg2") (has m1 "mg3"))
+              "bare collector template text, escaped ${, nested {}, regex in ${}, and post-template division"))
+      ;; Strings, line/block comments preserving regex/div state, arrow =>, ++/--, ..., ?., numbers, escapes, ws/nl, brackets.
+      (let ((m2 (wbl/collect-bare-idents
+                  (cat "\"s\" / 2 + bStr / 2; 'q' / 2 + bSq / 2;\n"
+                       "return // cmt\n/'/ + bLcmt + /'/;\n"
+                       "return /* cmt */ /'/ + bBcmt + /'/;\n"
+                       "const f = () => /'/ + bArr + /'/;\n"
+                       "let x = 1; x++ / 2 + bPostP / 2; x-- / 2 + bPostM / 2;\n"
+                       "++/'/ + bPreP + /'/; --/'/ + bPreM + /'/;\n"
+                       "x\n++/'/ + bAsiLf + /'/;\nx" cr "--/'/ + bAsiCr + /'/;\n"
+                       "const sp = [.../\"/ + bSpread + /\"/];\n"
+                       "const oc = o?.notProp + o?.default / 2 + bOpt / 2 + (a?.5 / 2 + bTern / 2);\n"
+                       "const nm = .5 / 2 + bDotNum / 2 + 10n / 3n + bDecBig / 1n + 0xffn / 2n + bHexBig / 1n;\n"
+                       "const pr = o.notDot + this.#notPriv;\n"
+                       "const ws = return" vt "/'/ + bVt + /'/;\nconst ws2 = return" ff "/'/ + bFf + /'/;\n"
+                       "if (x) /\"/ + bIf + /\"/; a[0] / 2 + bIdx / 2; (x) / 2 + bPar / 2;\n"
+                       "for (const k of /\"/ + bForOf + /\"/) {}\n"
+                       "for (let i = 0; i < 1; i++) /\"/ + bForHdr + /\"/;\n"
+                       "const re2 = /'/ / 2 + bPostRe / 2;\n"))))
+        (need (and (not (has m2 "*"))
+                   (not (has m2 "notProp")) (not (has m2 "notDot")) (not (has m2 "notPriv"))
+                   (has m2 "bStr") (has m2 "bSq") (has m2 "bLcmt") (has m2 "bBcmt") (has m2 "bArr")
+                   (has m2 "bPostP") (has m2 "bPostM") (has m2 "bPreP") (has m2 "bPreM")
+                   (has m2 "bAsiLf") (has m2 "bAsiCr") (has m2 "bSpread") (has m2 "bOpt") (has m2 "bTern")
+                   (has m2 "bDotNum") (has m2 "bDecBig") (has m2 "bHexBig") (has m2 "bVt") (has m2 "bFf")
+                   (has m2 "bIf") (has m2 "bIdx") (has m2 "bPar") (has m2 "bForOf") (has m2 "bForHdr") (has m2 "bPostRe"))
+              "bare collector must capture every bare ident across all lexical states without false '*'"))
+      ;; Fail-closed '*' sentinels: }/, unterminated regex, leading \u escape, interior \u escape.
+      (check-lex! "bare collector must emit '*' sentinel on }/, unterminated regex, and unicode escapes"
+        (:bi "{}/ 2" "*")
+        (:bi "return /[unterm" "*")
+        (:bi "\\u0061" "*")
+        (:bi "a\\u0062" "*"))
+      ;; End-to-end slim bundle pins for collect-bare-loop silent-miscompile witnesses.
+      (check-slim-fb! :host gest-mg
+        ("return String([.../\"/ + mg + /\"/].length);" "bare collector spread before regex in host")
+        ("let s = ''; for (const k of /\"/ + mg + /\"/) s += k; return s;" "bare collector for-of regex in host")
+        ("for (let i = 0; i < 1; i++) /\"/ + mg + /\"/; return recOk(v);" "bare collector for-header regex in host")
+        ("if (v) /\"/ + mg + /\"/; return recOk(v);" "bare collector if-paren regex in host")
+        ("const a = [1]; return a[0] / 2 + mg / 2;" "bare collector bracket division in host"))
+      0))
+
+  ;; Verify deep lexer boundaries, escape/backtick scanners, hoister collision/ASI/early-fail-closed, and AM alias pruning pins.
+  (def test-lex-and-hoist-deep-pins () -> i64
+    (let* ((gest (slim-gest))
+           (rec (slim-rec))
+           (host (mk-slim-host "return recOk(v);"))
+           (cr (bytes-byte 13)))
+      ;; Exact scan-num-end, scan-ident-escape-end, scan-backticks, and js-global-name? boundaries.
+      (check-lex! "deep num/escape/backtick/global lexer pins"
+        (:num "1/2" 1)
+        (:num "1e/2" 2)
+        (:num "0x" 2)
+        (:num3 "0x1n" 0 3 3)
+        (:num ".x" 1)
+        (:esc "a\\u{61}z" 8)
+        (:esc "a\\u{}z" 1)
+        (:esc "a\\u{61" 1)
+        (:esc "a\\u0061z" 8)
+        (:esc "a\\u006z" 1)
+        (:esc "a\\xz" 1)
+        (:bt "'`' + \"\\\"`\"" nil nil)
+        (:bt "\"a\"`" nil t)
+        (:bt "a\\``" t nil)
+        (:bt "1 // `" nil nil)
+        (:is (wbl/js-global-name? "AM"))
+        (:not (wbl/js-global-name? "notAGlobal")))
+      ;; Exact line-brace-step, collect-decl-idents, single-top-item?, and collect-bare-idents operator/adjacency pins.
+      (check-lex! "deep brace-step and collect-decl-idents operator/adjacency pins"
+        (:bd "/a/ {" 1)
+        (:bs "'{';" 1 1 nil)
+        (:bs "} a/b" 1 0 t)
+        (:bs "const s = \"\";" 1 1 nil)
+        (:bs "const s = \"" 1 1 t)
+        (:bs "const r = /\\/{/;" 1 1 nil)
+        (:bs "a + /[{]/;" 1 1 nil)
+        (:bs "a - /[{]/;" 1 1 nil)
+        (:bs "o.a.default / 2; } x" 1 0 t)
+        (:bs "return\t/[{]/;" 1 1 nil)
+        (:bs "if (a[0]) /[{]/;" 1 1 nil)
+        (:bs "for (const k of ({ a: 1 })) /[{]/;" 1 1 nil)
+        (:di "a = \"\\\"\", b = 1;" ("a" "b"))
+        (:di "a = `\\`x`, b = 1;" ("a" "b"))
+        (:di "a = /\\/(/, b = 1;" ("a" "b"))
+        (:di "a = x + /[(]/, b = 1;" ("a" "b"))
+        (:di "a = x - /[(]/, b = 1;" ("a" "b"))
+        (:di "a = o.a.default / 2, b = 1 / 2;" ("a" "b"))
+        (:di "a = typeof\t/[(]/, b = 1;" ("a" "b"))
+        (:di "a = 1,b = 2;" ("a" "b"))
+        (:di "a = 1; b = 2, c = 3" ("a")))
+      (check-lex! "deep single-top-item? and collect-bare-idents operator/adjacency pins"
+        (:sti "const a = 1 /* c */" nil nil)
+        (:sti "const a = /[unterm" nil nil)
+        (:sti "function f() { const a = { x: 1 }; } const g = 2;" t nil)
+        (:sti "function f() { return 1; }x" t nil)
+        (:sti "const a = 1;x" nil nil)
+        (:sti "const a = 1?2:/;/; const b = 1;" nil nil)
+        (:sti "const a = a + /;/; const b = 1;" nil nil)
+        (:sti "const a = a && /[{]/; const mg = 1;" nil nil)
+        (:sti "const a = { x: 1 };" nil t)
+        (:sti "const a = 'x;y';" nil t)
+        (:sti "const a = (() => { if (a[0]) /;/; return 1; })();" nil t)
+        (:bi "`a\\`${mg}`" "mg")
+        (:bi "`a`+mg" "mg")
+        (:bi-no "`a$b{notBare}`" "notBare")
+        (:bi-no "'notBare'" "notBare")
+        (:bi "`` / 2 + mg / 2" "mg")
+        (:bi "//\nmg" "mg")
+        (:bi "/**/mg" "mg")
+        (:bi "a * /[{]/, mg = 1;" "mg")
+        (:bi "a && /[']/, mg = 1;" "mg")
+        (:bi "f(...a++ / 2) / 2;" "a")
+        (:bi "const x = 1. in /'/; mg /'/;" "mg")
+        (:bi "const a = x\n/ 2 + mg / 2;" "mg")
+        (:bi "return\t/'/ + mg + /'/;" "mg")
+        (:bi "if (a[0]) /'/ + mg + /'/;" "mg")
+        (:bi "if (x)/'/ + mg + /'/;" "mg")
+        (:bi "a+mg" "mg")
+        (:bi "/'/ + mg + /'/" "mg"))
+      ;; Hoister pins: duplicate unused fn collision, cross-module ASI continuation, early-module hoist-ok sticky,
+      ;; export let + imported identifier, non-codec import * as AM, and AM alias pruning side-effect/word-boundary pins.
+      (check-slim-fb! :raw nil
+        ((slim-with (cat "function dupUnused() {}\n" gest) (cat "function dupUnused() {}\n" rec) host) "duplicate unused top-level function across modules must fail hoist")
+        ((slim-with gest (cat "[1].forEach(() => {});\n" rec) host) "cross-module ASI continuation starting with '[' must fail hoist")
+        ((wb/bundle-core-js-slim (slim-proto) (slim-codec) (cat "const mt = `a\nb`;\n" (slim-meas)) (slim-nat) gest rec host) "early module hoist failure in meas must remain sticky through host")
+        ((wb/bundle-core-js-slim (slim-proto) (slim-codec) (cat "import * as AM from \"./am_web_protocol.mjs\";\n" (slim-meas)) (slim-nat) gest rec host) "non-codec namespace AM import must fail hoist"))
+      (need-subs (slim-with (cat "export let expLet = 1;\nconst imported = 2;\n" gest) rec host)
+        (list "const _n=_h,_m=_h;") (list "const _g=") "export let and imported ident must still hoist")
+      (need-subs (wb/bundle-core-js-sources (slim-proto)
+                   (cat (min-am-codec)
+                        "export const deadW = AM.usedFn, keepSol = AM.usedFn, keepEol = AM.usedFn;\n"
+                        "export const keepSfx = (x = side()) => AM.usedFn(x);\n"
+                        "export const keepTail = (x) => AM.usedFn(x) + side();\n"
+                        "export function useCodec(v) { const bar_deadW = 1, deadW_bar = 2;\nkeepSol(v);\nconst t = keepEol\nreturn AM.usedFn(v) + bar_deadW + deadW_bar + (t ? 1 : 0); }\n")
+                   (slim-meas) (slim-nat) gest rec host)
+        (list "keepSfx=" "keepTail=" "keepSol=" "keepEol=") (list "deadW=AM")
+        "AM alias pruning must drop whole-word dead alias (ignoring bar_deadW/deadW_bar) while keeping side-effecting and SOL/EOL aliases")
+      (need-subs (wb/minify-glue-js (cat "const a = 1" cr "const b = 2" cr "for ({a} of arr) /re/.test(a);\n"))
+        (list "const a=1\nconst b=2") (list cr) "minify-glue-js must normalize lone CR while preserving ASI newlines")
+      0))
+
+  ;; Verify remaining lexer/mangler/hoister edge pins (paren division, no-space =/=>/!/{, backtick quote escapes, alias collision).
+  (def test-shipped-and-mangle-pins () -> i64
+    (let ((gest (slim-gest))
+          (rec "import {useCodec} from \"./am_web_codec.mjs\";\nimport {gestOk} from \"./am_web_gestures.mjs\";\nexport function recOk(v) { return useCodec(gestOk(v)); }\n")
+          (host (mk-slim-host "return recOk(v);")))
+      (check-lex! "remaining lexer paren-div, adjacency, tilde, backtick, and comma-nl pins"
+        (:bd "const x = 1;" 0)
+        (:bd "{" 1)
+        (:bs "const x = ~1;" 1 1 nil)
+        (:di "a = (x) / 2, b = 1 / 2;" ("a" "b"))
+        (:di "a = f(!x, 2), b = 3;" ("a" "b"))
+        (:sti "const a = (x) / 2; const b = 1 / 2;" nil nil)
+        (:sti "const a = \"\";" nil t)
+        (:sti "const a = (1)*2;" nil t)
+        (:sti "const a = x*y;" nil t)
+        (:sti "const a = a+/;/;" nil t)
+        (:sti "const a = a+(/;/);" nil t)
+        (:sti "function f() { const o = {...x}; return 1; }" t t)
+        (:sti "function f() { return (g(...x)) ? {a:1} : 2; }" t t)
+        (:sti "const a = (() => { const x = !!1; return 2; })();" nil t)
+        (:sti "function f() { return !{ a: 1 }; }" t t)
+        (:bi "const x=mg;" "mg")
+        (:bi "const x=$mg;" "$mg")
+        (:bi "()=>mg" "mg")
+        (:bi "if ((a)>0) /'/ + mg + /'/;" "mg")
+        (:bt "\"\\\"\"`" nil t)
+        (:bt "(`" nil t)
+        (:eq (wb/minify-glue-js "const a = [\n1,\n2];\n") "const a=[1,2];\n"))
+      ;; Compact {id} imports (incl. 1-char name), 1-char async fn / class decls, slim mangling across x + /'/ regex, and alias collision avoidance.
+      (let* ((hoist-tight (slim-with
+                            (cat "export async function a() { return 1; }\nexport class C {}\nexport const q = 1, secondExp = 2;\n" gest)
+                            "import {useCodec} from \"./am_web_codec.mjs\";\nimport {gestOk, q, secondExp} from \"./am_web_gestures.mjs\";\nexport function recOk(v) { return useCodec(gestOk(v)) + q + secondExp; }\n"
+                            host))
+             (mangle-re (slim-with
+                          (cat "export function useMangleTest(x) { const r = x + /'/; return useCodec(x) + r + \"'\"; }\n"
+                               "import { useCodec } from \"./am_web_codec.mjs\";\n" gest)
+                          rec (mk-slim-host "const $0 = 1, $1 = 2, $a = 3, $b = 4;\nreturn recOk(v) + $0 + $1 + $a + $b;")))
+             (mangle-basic (slim-with gest rec host)))
+        (need-subs hoist-tight (list "const _n=_h,_m=_h;") (list "const _g=" "secondExp") "compact {id} imports (incl. 1-char) and 1-char async function / class declarations must hoist cleanly")
+        (need (and (not (s/contains mangle-basic "useCodec")) (not (s/contains mangle-re "useCodec"))) "slim mangler must rename internal exports across x + /'/ regex")
+        (need-subs mangle-re (list "const $0=1,$1=2,$a=3,$b=4;") (list "function $0(" "function $a(") "slim mangler must not collide with existing $0/$a locals"))
+      0)))
