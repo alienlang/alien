@@ -1,0 +1,433 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
+;;; tests/multi_target/platforms/win64/win64_acr_sh_getenv_test.aln -- Windows programs read their environment
+;;;
+;;; lib/sh used to ask /usr/bin/env on every host. Windows has no such program, so an ACR program read
+;;; every name as unset and a stock one raised, which win64_console_argv_test.aln pinned until the runtime
+;;; grew sys-getenv over GetEnvironmentVariableW. This focused suite gives one child an exact environment
+;;; block through the console suite's launcher, because that is the only way to set an empty value, a
+;;; per-drive =C: or a UTF-8 name without Wine editing them on the way through.
+;;;
+;;; The block covers normal, empty, missing and long values, case folding, UTF-8 names and values, names
+;;; no shell accepts, invalid names, buffer boundaries, getenv-many, and spawned ACR actors reading a long
+;;; value at the same time. Stock and ACR run it at -O1 and -O2. Linux runs too, where sys-getenv answers
+;;; -38 and lib/sh must keep answering exactly through /usr/bin/env.
+;;; A supervisor in its own session finishes the run, Wine and every marked process included, before the
+;;; scratch directory goes, and it does the same after SIGTERM or SIGINT. The prefix sits beside the scratch
+;;; directory, so it can stay, named, when its server does not stop.
+;;; Usage: build/alien-run --lib-dir lib --lib-dir tests/multi_target tests/multi_target/platforms/win64/win64_acr_sh_getenv_test.aln [--no-skip]
+;;; Env: ALIEN_REPO, ALIEN_WINE, ALIEN_LLD_LINK, ALIEN_WIN_LIBS, ALIEN_REQUIRE_WINE=1 (require Wine coverage
+;;; even on hosted CI), ALIEN_NO_SKIP=1 or CI=1, as the console suite. Hosted CI without Wine can skip.
+
+(import sh :as sh)
+(import str :as s)
+(import mt_test_helpers :only (first-exe mingw-import-libs no-skip-mode-p))
+
+;; UTF-8 test data as hex, so this source stays ASCII while the bytes under test do not.
+(def- utf8 ((hex str)) -> str (let ((v (s/hex-to-bytes hex))) (if (stringp v) v (error (cat "bad hex " hex)))))
+
+;; "hello" with accents and CJK, the main value of the block.
+(def- utf8-hello () -> str (utf8 "68c3a96c6c6f20e4b896e7958c"))
+
+;; Cyrillic value of the accented name.
+(def- utf8-privet () -> str (utf8 "d0bfd180d0b8d0b2d0b5d182"))
+
+;; Accented name, and the same name in upper case for case folding.
+(def- utf8-cle () -> str (utf8 "436cc3a9"))
+
+;; Upper-case form of the accented name.
+(def- utf8-cle-upper () -> str (utf8 "434cc389"))
+
+;; Two bytes of accent and one plain byte, repeated into the long value.
+(def- utf8-ex () -> str (utf8 "c3a978"))
+
+;; Counters are (pass fail skip).
+(def- add-res ((a (list i64)) (b (list i64))) -> (list i64)
+  (list (fx+ (nth 0 a) (nth 0 b)) (fx+ (nth 1 a) (nth 1 b)) (fx+ (nth 2 a) (nth 2 b))))
+
+;; One check, with enough of a mismatch to see what happened.
+(def- chk ((label str) (ok bool) (detail str)) -> (list i64) !io
+  (if ok
+    (progn (print (cat "  [PASS] " label)) (list 1 0 0))
+    (progn (print (cat "  [FAIL] " label ": " (if (fx<= (len detail) 600) detail (sub detail 0 600))))
+           (list 0 1 0))))
+
+;; What a run actually did, for a failure line.
+(def- saw (r) -> str (cat "rc=" (str (at r 0)) " out=" (format-sexp (at r 1)) " err=" (format-sexp (at r 2))))
+
+;; How to reach this run's directories and tools. dir is drive T: inside Wine.
+(struct Rig (repo str) (tmp str) (dir str) (mark str) (wine str) (env (list (pair str str))) (link-kind str) (linker str) (libs (list str)) (libdir str))
+
+;; Source of a fixture.
+(def- fixture ((rig Rig) (name str)) -> str (cat (rig-repo rig) "/tests/multi_target/fixtures/" name ".aln"))
+
+;; Variables for every command of this run: the random hex token by which the supervisor finds it, and the
+;; scratch directory as its TMPDIR, so a compiler that a signal kills cannot leave its own build directory
+;; behind. The token is never a path, so no TMPDIR can turn the supervisor's grep pattern into several lines.
+(def- run-vars ((rig Rig)) -> (list (pair str str))
+  (list (cons "ALIEN_W94_MARK" (rig-mark rig)) (cons "TMPDIR" (rig-tmp rig))))
+
+;; Compile one source, failing the suite rather than testing a binary that does not exist.
+(def- build-one ((rig Rig) (src str) (runtime str) (opt str) (win bool) (out str)) -> str !exec
+  (let ((r (sh/exec-env (run-vars rig)
+             (append (append (list "timeout" "600" (cat (rig-repo rig) "/build/alien"))
+                             (if (equal runtime "acr") (list "--acr") nil))
+                     (append (list "--lib-dir" (cat (rig-repo rig) "/lib") opt)
+                             (if win (list "--target" "win64" "--file" src "--out-obj" out)
+                               (list "--file" src "--bin" out))))
+             "")))
+    (if (fx= (at r 0) 0) out (error (cat "cannot build " out ": " (at r 1) (at r 2))))))
+
+;; Link one COFF object as a console program with no C runtime.
+(def- link-one ((rig Rig) (obj str) (exe str)) -> str !exec
+  (let ((r (sh/exec-env (run-vars rig)
+             (if (equal (rig-link-kind rig) "lld")
+               (append (list "timeout" "300" (rig-linker rig) "/nologo" "/subsystem:console" "/entry:main"
+                             "/nodefaultlib" "/cetcompat" "/stack:8388608" (cat "/libpath:" (rig-libdir rig))
+                             (cat "/out:" exe) obj)
+                       (rig-libs rig))
+               (append (list "timeout" "300" (rig-linker rig) "-e" "main" "--subsystem" "console"
+                             "--stack" "8388608" "-o" exe obj)
+                       (rig-libs rig)))
+             "")))
+    (if (fx= (at r 0) 0) exe (error (cat "cannot link " exe ": " (at r 1) (at r 2))))))
+
+;; Import libraries beside lld-link, keeping synchronization.lib only when it is really there.
+(def- lld-libs ((dir str)) -> (list str) !fs-ro
+  (append (list "kernel32.lib" "ws2_32.lib" "bcrypt.lib")
+          (if (sh/file-p (cat dir "/synchronization.lib")) (list "synchronization.lib") nil)))
+
+;; Pick a linker: lld-link when its libraries are named, else the mingw linker and its import libraries.
+(def- pick-linker () -> (list any) (!fs-ro !exec)
+  (let* ((lld (first-exe (list (sh/getenv "ALIEN_LLD_LINK") (sh/which "lld-link"))))
+         (dir (sh/getenv-or "ALIEN_WIN_LIBS" ""))
+         (ld (first-exe (list (sh/which "x86_64-w64-mingw32-ld"))))
+         (libs (mingw-import-libs (first-exe (list (sh/which "x86_64-w64-mingw32-gcc")))
+                                  (list "kernel32" "ws2_32" "bcrypt" "synchronization") nil)))
+    (cond
+      ((and (not (equal lld "")) (sh/file-p (cat dir "/kernel32.lib"))) (list "lld" lld (lld-libs dir) dir))
+      ((and (not (equal ld "")) (pairp libs)) (list "mingw" ld libs ""))
+      (t (list "" "" nil "")))))
+
+;; Run a program under Wine from the root of drive T:, with output through files.
+(def- win ((rig Rig) (args (list str))) (!fs-ro !exec)
+  (let* ((out (cat (rig-dir rig) "/stdout.txt")) (err (cat (rig-dir rig) "/stderr.txt"))
+         (r (sh/exec-in-dir (rig-dir rig) (rig-env rig)
+              (append (list "/bin/sh" "-c" "o=$1 e=$2; shift 2; exec timeout 600 \"$@\" >\"$o\" 2>\"$e\""
+                            "_" out err (rig-wine rig))
+                      args)
+              "")))
+    (vec (at r 0) (if (sh/file-p out) (read-file out) "") (if (sh/file-p err) (read-file err) ""))))
+
+;; Contents of a capture file, or "" when the child never made one.
+(def- slurp ((path str)) -> str !fs-ro (if (sh/file-p path) (read-file path) ""))
+
+;; Drop a capture file so a child which writes nothing cannot inherit the last run's answer.
+(def- drop ((path str)) -> any !fs (if (null (sys-lstat path)) nil (sys-unlink path)))
+
+;; The exit code in a launcher report, or -1 unless the child ended in time.
+(def- launcher-rc (r) -> i64
+  (let* ((text (at r 1)) (tail " wait=0\n") (n (fx- (len text) (len tail))))
+    (if (and (fx= (at r 0) 0) (fx> n 3) (string-eq-at text 0 "rc=") (string-eq-at text n tail))
+      (or (s/parse-uint (sub text 3 n)) -1)
+      -1)))
+
+;; Start one child through the launcher with an exact environment block.
+(def- launch ((rig Rig) (app str) (mode str) (pairs any)) (!fs-ro !fs !exec)
+  (let ((dir (rig-dir rig)))
+    (drop (cat dir "/out.bin"))
+    (drop (cat dir "/err.bin"))
+    (write-file (cat dir "/spec.txt")
+      (format-sexp (list (cat "T:/" app) (cat "p.exe " mode) pairs "file" "" "T:/out.bin" "T:/err.bin" "" 60000)))
+    (let ((r (win rig (list "T:/launcher.exe" "T:/spec.txt"))))
+      (vec (launcher-rc r) (slurp (cat dir "/out.bin")) (cat (slurp (cat dir "/err.bin")) (at r 2))))))
+
+;; The block every Windows child is given. The long value is well past the runtime's stack scratch in both
+;; UTF-16 units and UTF-8 bytes, and its name-length and boundary neighbours grow the other buffers.
+(def- env-block () -> (list any)
+  (list (cons "ALIEN_W94_A" (utf8-hello))
+        (cons "ALIEN_W94_EMPTY" "")
+        (cons (utf8-cle) (utf8-privet))
+        (cons "ProgramFiles(x86)" "C:\\P (x86)")
+        (cons "PATH" "C:\\Windows")
+        (cons "A B" "space")
+        (cons "-x" "dash")
+        (cons "ALIEN_W94_EQ" "a=b=c")
+        (cons "ALIEN_W94_CRLF" "one\r\ntwo")
+        (cons (s/repeat "N" 600) "long-name")
+        (cons "ALIEN_W94_B1023" (s/repeat "x" 1023))
+        (cons "ALIEN_W94_B1024" (s/repeat "x" 1024))
+        (cons "ALIEN_W94_LONG" (cat (s/repeat (utf8-ex) 6000) (utf8-hello)))
+        (cons "=C:" "C:\\work")))
+
+;; What the child must print for that block, in the fixture's own order.
+(def- env-want () -> str
+  (cat (format-sexp
+         (list (utf8-hello) (utf8-hello) "" nil (utf8-privet) (utf8-privet) "C:\\P (x86)" "C:\\work" "space" "dash"
+               "a=b=c" "one\r\ntwo" nil nil nil nil nil (utf8-hello)
+               (list 9 t) (list 1023 t) (list 1024 t) (list 18013 t)
+               (utf8-hello) (utf8-hello) "" nil (utf8-privet) "C:\\work" nil "fallback" ""
+               (list 18013 t)
+               (list (utf8-privet) "C:\\work" t nil (list 18013 t) 4)
+               0 0))
+       "\n"))
+
+;; A compiled call to sys-getenv needs !exec: a program that declares only !io is refused. The fixture
+;; covers the first-class call where !exec is declared.
+(def- caps-check ((rig Rig)) -> (list i64) (!io !fs !exec)
+  (let* ((src (cat (rig-tmp rig) "/caps.aln"))
+         (_w (write-file src "(def xa-cli-main () -> i64 !io (print (sys-getenv \"PATH\")) 0)\n"))
+         (r (sh/exec-env (run-vars rig) (list "timeout" "300" (cat (rig-repo rig) "/build/alien") "-O2" "--file" src
+                               "--bin" (cat (rig-tmp rig) "/caps")) "")))
+    (chk "sys-getenv needs !exec" (and (not (fx= (at r 0) 0)) (s/contains (cat (at r 1) (at r 2)) "Capability error in xa-cli-main: requires !exec not in !io"))
+      (saw r))))
+
+;; Linux in one runtime: no runtime reader, and lib/sh unchanged, exact case included. `env -i` strips
+;; everything run-vars set, this run's mark included, so the mark goes back on the command line right after
+;; `-i`: without it the supervisor could not see the child, or anything it left running, at all.
+(def- linux-one ((rig Rig) (runtime str)) -> (list i64) (!io !exec)
+  (let* ((bin (cat (rig-tmp rig) "/child-linux-" runtime))
+         (_b (build-one rig (fixture rig "win64_acr_sh_getenv") runtime "-O2" nil bin))
+         (r (sh/exec-env (run-vars rig) (list "timeout" "120" "/usr/bin/env" "-i" (cat "ALIEN_W94_MARK=" (rig-mark rig)) (cat "ALIEN_W94_A=" (utf8-hello)) "alien_w94_a=lower"
+                               "ALIEN_W94_EMPTY=" bin "linux") "")))
+    (chk (cat "linux " runtime ": sys-getenv is -38 and lib/sh still reads /usr/bin/env exactly")
+      (and (fx= (at r 0) 0) (equal (at r 2) "")
+           (equal (at r 1) (cat "(-38 nil nil \"" (utf8-hello) "\" \"lower\" \"\" nil (\"" (utf8-hello) "\" t 2))\n")))
+      (saw r))))
+
+;; One Windows variant: the whole block, and for ACR the spawned readers as well.
+(def- win-one ((rig Rig) (runtime str) (opt str)) -> (list i64) (!io !fs-ro !fs !exec)
+  (let* ((stem (cat runtime (sub opt 1 (len opt))))
+         (obj (cat (rig-tmp rig) "/child-" stem ".obj"))
+         (exe (cat "child-" stem ".exe"))
+         (_b (build-one rig (fixture rig "win64_acr_sh_getenv") runtime opt t obj))
+         (_l (if (equal (rig-link-kind rig) "") "" (link-one rig obj (cat (rig-dir rig) "/" exe))))
+         (label (cat "windows " runtime " " opt)))
+    (if (equal (rig-link-kind rig) "")
+      (chk (cat label " child compiles") t "")
+      (let* ((e (launch rig exe "env" (env-block)))
+             (base (chk (cat label " sys-getenv and lib/sh: UTF-8, case, =C:, spaces, empty, missing, invalid, boundaries, long")
+                     (and (fx= (at e 0) 0) (equal (at e 1) (env-want)) (equal (at e 2) "")) (saw e))))
+        (if (not (equal runtime "acr"))
+          base
+          (let ((a (launch rig exe "actor" (env-block))))
+            (add-res base
+              (chk (cat label " eight actors read the long value 40 times each, exact every time")
+                (and (fx= (at a 0) 0) (equal (at a 1) "(t 720520)\n") (equal (at a 2) "")) (saw a)))))))))
+
+;; Reason the Windows half cannot run, or "".
+(def- win-gap ((rig Rig)) -> str !fs-ro
+  (cond
+    ((not (sh/exec-p (rig-wine rig))) "wine not found (set ALIEN_WINE)")
+    ((equal (rig-link-kind rig) "") "neither lld-link with ALIEN_WIN_LIBS nor the mingw linker was found")
+    (t "")))
+
+;; True when a skipped check fails the run, exactly as the console suite has it. An explicit Wine requirement
+;; or --no-skip takes precedence over the hosted CI exception, and hosted CI (CI=true) without Wine can skip
+;; under ALIEN_NO_SKIP=1 even when a linker is installed, because a linker alone cannot run a Windows program.
+(def- skips-forbidden-p ((required bool) (strict bool) (ci str) (wine bool)) -> bool
+  (or required (and strict (or (not (equal ci "true")) wine))))
+
+;; Boot the private Wine prefix with drive T: and run every Windows variant. The supervisor owns the prefix,
+;; so stopping its server is clean-up, not something this half does on the way out.
+(def- win-half ((rig Rig)) -> (list i64) (!io !fs-ro !fs !exec !try)
+  (let* ((dir (rig-dir rig))
+         (dos (cat (cdr (car (rig-env rig))) "/dosdevices")))
+    (link-one rig (build-one rig (fixture rig "win64_console_launcher") "stock" "-O2" t
+                    (cat (rig-tmp rig) "/launcher.obj"))
+              (cat dir "/launcher.exe"))
+    (let* ((boot (win rig (list "cmd" "/c" "exit 0")))
+           (drive (sh/exec-env (run-vars rig) (list "ln" "-s" "--" dir (cat dos "/t:")) "")))
+      (if (not (and (fx= (at boot 0) 0) (fx= (at drive 0) 0)))
+        (chk "Wine setup" nil (cat (saw boot) " | " (saw drive)))
+        (->> (win-one rig "acr" "-O1")
+          (add-res (win-one rig "acr" "-O2"))
+          (add-res (win-one rig "stock" "-O1"))
+          (add-res (win-one rig "stock" "-O2")))))))
+
+;;; Cleanup ------------------------------------------------------------------------------------
+
+;; Shell program with the arguments: process of the suite, its parent, scratch directory, private Wine prefix
+;; or "", Wine server, and this run's random mark. Several other Win64 suites use a supervisor of this
+;; shape, though the console suite does not have one, because no trap in the suite itself can cover every
+;; way out: alien-run passes no signal on, so SIGTERM or SIGINT for alien-run alone leaves the
+;; suite orphaned, and a signal for the whole group kills it where it stands. The supervisor ignores HUP, INT
+;; and TERM and runs in a session of its own. It waits for the file `stop`, then finishes the run and answers
+;; in the file `stopped`. Finishing means the whole final sweep below, Wine included, while the suite is still
+;; alive to hear the answer: the suite removes its scratch directory only when that answer is clean, so a
+;; detached program that ignores TERM can't outlive the directory, and it can't still be running when the
+;; suite reports its result either. Anything still marked after KILL makes the answer a failure. It kills
+;; the suite when the suite has another parent now, or when its parent is gone or a
+;; zombie, looking at once and 0.3 seconds later and only then writing the line the suite waits for before it
+;; starts anything. Then it looks five times a second. It reads /proc, because slim systems have no procps.
+;; That sweep, and the same sweep again when the suite has ended however it ended, sends TERM to the marked
+;; commands at the front, each a `timeout` or the shell before it, because `timeout` passes the signal on to its program. It waits
+;; briefly for those, stops Wine if that is still to do, and then sends TERM to any marked process still
+;; running, waits briefly again, and KILLs whatever remains. A program that ignores TERM, or that left the
+;; care of its `timeout`, therefore cannot outlive the scratch directory, which goes only after that, whether
+;; the suite removes it on a clean answer or the supervisor removes it after the suite. A Wine
+;; server that would not stop carries the mark too, so it dies there while its prefix stays, named as below.
+;; The final sweep looks once more after KILL and removes the scratch directory only when nothing marked is
+;; left. Otherwise the directory stays, and the error output names both the processes and the directory.
+;; The mark is a generated hex token (`ALIEN_W94_MARK`), never a path: the `grep -F` pattern is one line by
+;; construction, so a TMPDIR cannot split it into several patterns or point it at a foreign process.
+;; A process that hides its environment (prctl PR_SET_DUMPABLE 0) is not found.
+;; To stop Wine is to stop the server (-k gives 1 when none was running), to wait with -w until it has written
+;; its files, and only then to remove the prefix. If the server does not stop, the prefix stays and is named in
+;; the answer. When the suite did not live to take the answer away, this is tried again and the prefix is named
+;; on the error output of the suite, or of its parent (descriptor 3) when that pipe is gone.
+(def- supervisor () -> str
+  (cat "trap '' HUP INT TERM PIPE\nunset ALIEN_W94_MARK\nsuite=$1 parent=$2 dir=$3 prefix=$4 server=$5 mark=$6 why=\n"
+       "field() { v=$(sed -n \"s/^$2:[[:space:]]*\\([^[:space:]]*\\).*/\\1/p\" \"/proc/$1/status\"); } 2>/dev/null\n"
+       "alive() { field \"$1\" State; case $v in '' | [ZXx]*) return 1 ;; esac; }\n"
+       "called() { field \"$suite\" PPid; [ \"$v\" = \"$parent\" ] && alive \"$parent\"; }\n"
+       "watch() { while alive \"$suite\" && [ ! -e \"$1\" ]; do called || kill -KILL \"$suite\"; sleep 0.2; done; } 2>/dev/null\n"
+       "marked() { for e in $(grep -lszxF \"ALIEN_W94_MARK=$mark\" /proc/[0-9]*/environ); do p=${e#/proc/}; echo \"${p%/environ}\"; done; }\n"
+       "front() { for p in $(marked); do case $(cat \"/proc/$p/comm\" 2>/dev/null) in timeout | sh) echo \"$p\" ;; esac; done; }\n"
+       "end() { p=$($2); [ -z \"$p\" ] || kill -\"$1\" $p 2>/dev/null; n=0\n"
+       "  while [ $n -lt $3 ] && [ -n \"$($2)\" ]; do sleep 0.2; n=$((n+1)); done; }\n"
+       "server() { WINEPREFIX=$prefix timeout -k 5 20 \"$server\" \"$1\" >/dev/null 2>&1; }\n"
+       "stop() { why=; [ -n \"$prefix\" ] && [ -e \"$prefix\" ] || return; server -k; k=$?; server -w; w=$?\n"
+       "  case \"$k $w\" in '0 0' | '1 0') rm -rf -- \"$prefix\" ;; esac\n"
+       "  [ ! -e \"$prefix\" ] || why=\"kept Wine prefix $prefix: wineserver -k rc=$k, -w rc=$w\"; }\n"
+       "finish() { end TERM front 15; stop; end TERM marked 5; end KILL marked 25; p=$(marked)\n"
+       "  [ -z \"$p\" ] || why=\"${why:+$why; }marked processes remain after KILL: $(echo $p)\"; }\n"
+       "called && sleep 0.3 && called && echo watching\nexec >/dev/null\nwatch \"$dir/stop\"\n"
+       "if alive \"$suite\"; then finish; printf %s \"$why\" >\"$dir/stopping\"; mv -- \"$dir/stopping\" \"$dir/stopped\"; fi\n"
+       "watch ''\n"
+       "end TERM front 15\n"
+       "say=; if [ -z \"$why\" ] || [ -e \"$dir/stopped\" ]; then stop; say=$why; fi\n"
+       "end TERM marked 5\nend KILL marked 25\np=$(marked)\n"
+       "if [ -z \"$p\" ]; then rm -rf -- \"$dir\"; else say=\"${say:+$say; }marked processes remain after KILL: $(echo $p); the scratch directory stays at $dir\"; fi\n"
+       "[ -z \"$say\" ] || timeout -s KILL 5 printf '%s\\n' \"$say\" >&2 || timeout -s KILL 5 printf '%s\\n' \"$say\" >&3\n"))
+
+;; Process that started this one, or "" without /proc.
+(def- parent-pid () -> str (!fs-ro !try)
+  (let* ((text (sh/read-file-or "/proc/self/status" "")) (i (s/index-of text "\nPPid:")))
+    (if (fx< i 0) "" (car (s/split-ws (sub text (fx+ i 6) (len text)))))))
+
+;; Create the prefix, then start the supervisor of this process and its parent `caller` for it and a scratch
+;; directory, and wait for its line. The parent is what it was when the suite began: a suite whose alien-run was
+;; killed since then has another parent, and the supervisor kills it here, before it can start Wine. When the
+;; prefix cannot be created, there is no supervisor that could remove what is in its place. `setsid`, where
+;; there is one, gives the supervisor a session of its own and `timeout` a process group, so that no signal for
+;; the group of the suite reaches it. Its error outputs are those of the suite and of the parent. To open a pipe
+;; that nobody reads would wait forever, so each is opened for reading too at first, and `command` keeps the
+;; shell alive when the process has just ended.
+(def- supervise ((caller str) (dir str) (prefix str) (server str) (mark str)) -> nil !exec
+  (let ((r (sh/exec-cmd (list "/bin/sh" "-c" (cat "{ exec 3>/dev/null 4>/dev/null; command exec 5<>\"/proc/$PPID/fd/2\" && exec 3>>/proc/self/fd/5; "
+                                                  "command exec 5<>\"/proc/$5/fd/2\" && exec 4>>/proc/self/fd/5; exec 5>&-; } 2>/dev/null; "
+                                                  "own=setsid; command -v setsid >/dev/null || own=; "
+                                                  "[ -z \"$3\" ] || mkdir -m 700 -- \"$3\" || exit 1; "
+                                                  "{ $own timeout 1200 /bin/sh -c \"$1\" sh $PPID \"$5\" \"$2\" \"$3\" \"$4\" \"$6\" </dev/null 2>&3 3>&4 4>&- & } | read -r _")
+                           "sh" (supervisor) dir prefix server caller mark) "")))
+    (if (fx= (at r 0) 0) nil (error (cat "cannot start the supervisor: " (if (equal (at r 2) "") "it does not see the suite" (at r 2)))))))
+
+;; Have the supervisor of a scratch directory finish the run now, Wine and every marked process included;
+;; returns "" or what went wrong, and takes the answer away. This gives the supervisor more time than the
+;; supervisor gives its TERM and KILL waits and the Wine server together.
+(def- finish-run ((dir str)) -> str (!fs-ro !exec !try)
+  (progn
+    (sh/exec-cmd (list "/bin/sh" "-c" (cat ": >\"$1/stop\"; n=0; until [ -e \"$1/stopped\" ] || [ ! -d \"$1\" ] || [ $n -ge 500 ]; do sleep 0.2; n=$((n+1)); done")
+                   "sh" dir) "")
+    (let* ((file (cat dir "/stopped")) (why (sh/read-file-or file "no answer from the supervisor")))
+      (sh/rm-rf file)
+      why)))
+
+;; Stop the private Wine server directly, for a host without /proc and so without a supervisor. The order is
+;; the supervisor's: -k, then -w, and the prefix goes only when -w proves that no server is left.
+(def- stop-wine-direct ((prefix str) (server str)) -> str (!fs-ro !exec)
+  (let* ((vars (list (cons "WINEPREFIX" prefix) (cons "WINEDEBUG" "-all")))
+         (k (sh/exec-env vars (list "timeout" "-k" "5" "20" server "-k") ""))
+         (w (sh/exec-env vars (list "timeout" "-k" "5" "20" server "-w") "")))
+    (cond
+      ((not (and (or (fx= (at k 0) 0) (fx= (at k 0) 1)) (fx= (at w 0) 0)))
+       (cat "kept Wine prefix " prefix ": wineserver -k rc=" (str (at k 0)) ", -w rc=" (str (at w 0))))
+      ((sh/rm-rf prefix) "")
+      (t (cat "cannot remove Wine prefix " prefix)))))
+
+;; Finish the run before anything is deleted, then remove the scratch directory. Returns "" or what went
+;; wrong. The supervisor is asked even when there was no Wine prefix, because the Linux children carry the
+;; mark too and only its TERM and KILL sweep can prove that none of them, detached or not, is still running.
+;; A prefix whose server did not stop, or a marked process that survived KILL, stays where it is and is named
+;; in the failure; this function deletes nothing then. The supervisor removes the scratch directory when this
+;; process ends only if its final sweep finds nothing marked left, and it keeps and names the directory
+;; otherwise. A host without /proc has no supervisor and so no way to find marked processes, and
+;; the kept scratch directory is named in the failure there too.
+(def- clean-up ((tmp str) (prefix str) (server str) (caller str)) -> str (!fs-ro !exec !try)
+  (let ((why (cond ((not (equal caller "")) (finish-run tmp)) ((equal prefix "") "") (t (stop-wine-direct prefix server)))))
+    (cond ((not (equal why ""))
+           (if (equal caller "") (cat why "; the scratch directory stays at " tmp) why))
+          ((sh/rm-rf tmp) "")
+          (t (cat "cannot remove " tmp)))))
+
+;; Every check but cleanup, in the scratch directory the rig names.
+(def- checks ((rig Rig)) -> (list i64) (!io !fs-ro !fs !exec !try)
+  (let ((gap (win-gap rig)))
+    (->> (caps-check rig)
+      (add-res (linux-one rig "stock"))
+      (add-res (linux-one rig "acr"))
+      (add-res (if (equal gap "")
+                 (win-half rig)
+                 (progn (print (cat "  [SKIP] windows environment under Wine: " gap))
+                        (list 0 0 1)))))))
+
+;; Run the checks, clean up also after an error, which is a failure of its own, then print the totals. Cleanup
+;; is a check, because a Wine server that would not stop is exactly what this suite must not pass over.
+(def- run-in ((rig Rig) (prefix str) (server str) (caller str)) -> i64 (!io !fs-ro !fs !exec !try)
+  (let* ((_m (sh/mkdir-p (rig-dir rig)))
+         (r (xa-try (lambda () -> (list i64) (checks rig))))
+         (done (if (eq (at r 0) 'ok) (at r 1) (chk "the checks run to the end" nil (str (at r 1)))))
+         (why (clean-up (rig-tmp rig) prefix server caller))
+         (tot (add-res done
+                (chk (if (equal prefix "")
+                       "the scratch directory is removed"
+                       "the private Wine server stops, and its prefix and the scratch directory are gone")
+                  (equal why "") why)))
+         (required (or (equal (sh/getenv "ALIEN_REQUIRE_WINE") "1")
+                       (not (null (member "--no-skip" (sys-argv))))))
+         (refused (and (fx> (nth 2 tot) 0)
+                       (skips-forbidden-p required (no-skip-mode-p) (sh/getenv-or "CI" "")
+                                          (sh/exec-p (rig-wine rig)))))
+         (bad (or refused (fx> (nth 1 tot) 0))))
+    (print (cat "=== SUMMARY: PASS=" (str (nth 0 tot)) " FAIL=" (str (nth 1 tot))
+                " SKIP=" (str (nth 2 tot)) " ==="))
+    (if refused (print "[FAIL] --no-skip, ALIEN_REQUIRE_WINE, ALIEN_NO_SKIP or CI forbids skipping the checks above") nil)
+    (print (cat (cond (bad "FAILED") ((fx> (nth 2 tot) 0) "PASSED-WITH-SKIPS") (t "PASSED"))
+                " win64_acr_sh_getenv_test"))
+    (if bad 1 0)))
+
+;; Entry point: one private scratch directory, and beside it one private Wine prefix that the supervisor
+;; creates and owns. Without Wine or a linker there is no prefix, but the supervisor still watches the scratch
+;; directory. The parent is read before anything else, because it changes when alien-run is killed. A TMPDIR
+;; holding a newline is refused at startup, as a scratch path holding one is once it is resolved, and this
+;; run's mark is drawn here so that no child can carry a mark another run also knows.
+(def xa-cli-main () -> i64 (!io !fs-ro !fs !exec !try)
+  (let* ((caller (parent-pid))
+         (_t (if (s/contains (sh/getenv-or "TMPDIR" "") "\n") (error "TMPDIR contains a newline; refusing to run") nil))
+         (mark (sh/rand-hex 16))
+         (_m (if (fx= (len mark) 32) nil (error "cannot generate this run's random mark")))
+         (repo (sh/getenv-or "ALIEN_REPO" (sh/cwd)))
+         (wine (first-exe (list (sh/getenv "ALIEN_WINE") (sh/getenv "WINE") (sh/which "wine"))))
+         (linker (pick-linker))
+         (_h (print "=== Windows environment through sys-getenv and lib/sh, against Linux ==="))
+         ((dir (? str)) (sh/mktemp-dir "alien-win64-getenv"))
+         (tmp (if (stringp dir) (sh/realpath dir) nil))
+         (_n
+           (if (and (stringp tmp) (s/contains tmp "\n"))
+             (progn (sh/rm-rf tmp) (error "the scratch directory's path contains a newline; refusing to run"))
+             nil)))
+    (if (not (stringp tmp))
+      (error "cannot create a private scratch directory with an absolute path")
+      (let* ((live (and (sh/exec-p wine) (not (equal (nth 0 linker) ""))))
+             (prefix (if live (cat tmp "-wine") ""))
+             (server (if (equal wine "") ""
+                       (cat (sh/dirname (or (sh/realpath wine) wine)) "/wineserver")))
+             (rig (make-rig repo tmp (cat tmp "/t") mark wine
+                            (list (cons "WINEPREFIX" prefix) (cons "WINEDEBUG" "-all")
+                                  (cons "WINEDLLOVERRIDES" "mscoree,mshtml=") (cons "ALIEN_W94_MARK" mark) (cons "TMPDIR" tmp))
+                            (nth 0 linker) (nth 1 linker) (nth 2 linker) (nth 3 linker))))
+        (cond
+          ((not (equal caller "")) (supervise caller tmp prefix server mark))
+          ((equal prefix "") nil)
+          (t (sh/mkdir-p prefix)))
+        (run-in rig prefix server caller)))))

@@ -942,6 +942,7 @@ test-mt: build/alien-compiler $(SELFTEST_COMPILER_DEP) build/alien build/alien-r
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" timeout 300 build/alien-run --lib-dir lib --lib-dir tests/multi_target tests/multi_target/toolchain/win64_diag_crlf_parity_test.aln
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" timeout 300 build/alien-run --lib-dir lib --lib-dir tests/multi_target tests/multi_target/platforms/win64_host_builder_test.aln
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" timeout 600 build/alien-run --lib-dir lib --lib-dir tests/multi_target tests/multi_target/platforms/win64_console_argv_test.aln
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" timeout 180 build/alien-run --lib-dir lib --lib-dir tests/multi_target tests/multi_target/platforms/win64/win64_acr_sh_getenv_test.aln
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" timeout 900 build/alien-run --lib-dir lib --lib-dir tests/multi_target tests/multi_target/toolchain/win64_host_tools_parity_test.aln
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" timeout 900 build/alien-run --lib-dir lib --lib-dir tests/multi_target tests/multi_target/platforms/win64_cli_flags_errors_parity_test.aln
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" timeout 600 build/alien-run --lib-dir lib --lib-dir tests/multi_target tests/multi_target/platforms/win64_stdlib_parity_test.aln

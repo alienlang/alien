@@ -1014,7 +1014,7 @@
                 (equal nm "rt_b_sys_mkdir") (equal nm "rt_b_sys_unlink") (equal nm "rt_b_sys_readdir") (equal nm "rt_b_sys_readdir_result")
                 (equal nm "rt_b_slice_to_string") (equal nm "rt_b_slice_to_symbol")
                 (equal nm "rt_b_shm_ring_attach") (equal nm "rt_b_shm_ring_close") (equal nm "rt_b_strbuf_new")
-                (equal nm "rt_b_sys_random_bytes") (equal nm "rt_b_secret_slot_from_bytes")
+                (equal nm "rt_b_sys_random_bytes") (equal nm "rt_b_sys_getenv") (equal nm "rt_b_secret_slot_from_bytes")
                 (equal nm "rt_b_secret_slot_random") (equal nm "rt_b_secret_slot_len")
                 (equal nm "rt_b_secret_slot_live_p") (equal nm "rt_b_secret_slot_wipe")
                 (equal nm "rt_b_strbuf_len") (equal nm "rt_b_strbuf_to_str") (equal nm "rt_b_strbuf_clear")) 1)

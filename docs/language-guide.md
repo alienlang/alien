@@ -2906,7 +2906,7 @@ Every function without capability tags is **pure**. Functions performing side ef
   - **Covers:** TCP actor nodes (`node-listen`, `node-connect`, `make-pid`) and `AF_UNIX` sockets (`unix-*`)
 - **`!exec`:**
   - **`--caps` Token:** `exec`
-  - **Covers:** Subprocess execution (`sys-exec`, `proc-spawn`, `proc-write`, `proc-read-line`, `proc-wait`)
+  - **Covers:** Subprocess execution and the process environment (`sys-exec`, `proc-spawn`, `proc-write`, `proc-read-line`, `proc-wait`, `sys-getenv`)
 - **`!actors`:**
   - **`--caps` Token:** `actors`
   - **Covers:** OS-thread or ACR (`--acr`) green actors & mailboxes (`spawn`, `pmap`, `self`, `send`, `recv`, `recv-timeout`, `recv-match`, `monitor`, plus `lib/acr_tls_mods/acr_supervisor.aln`)

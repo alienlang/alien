@@ -414,15 +414,31 @@
     (let ((ex (sys-exec (list "printenv" name) "")))
       (if (fx= (car ex) 0) (chomp-nl (cadr ex)) nil)))
 
-  ;; Read an exported environment variable by name, returning its exact string value or nil if unset.
-  ;; Lookup is exact, because folding case the way Windows does would merge distinct POSIX variables.
+  ;; Read one name through the runtime where it can answer, which today means Windows: sys-getenv gives the
+  ;; string, nil for a name that isn't set, and -38 where the runtime has no reader. Keeping that third
+  ;; answer apart from nil is the whole point, because a missing `env` used to read as an unset
+  ;; variable. Returns (t . value-or-nil), or nil when the caller has to ask `env` instead.
+  (def- getenv-direct ((name str)) -> (? (pair bool (? str))) !exec
+    (let ((v (sys-getenv name)))
+      (if (numberp v) nil (cons t v))))
+
+  ;; Read one name from `env -0`, or from printenv where env has no -0. POSIX lookup stays exact,
+  ;; because folding case the way Windows does would merge distinct POSIX variables. The name is bare, so
+  ;; sys-exec finds the program only in a system directory, never at a path of the current drive.
+  (def- getenv-posix ((name str)) -> (? str) !exec
+    (let ((ex (sys-exec (list "env" "-0") "")))
+      (if (fx= (car ex) 0)
+        (let ((buf (cadr ex)) (prefix (cat name "=")))
+          (find-environ-value buf 0 (len buf) prefix (len prefix)))
+        (getenv-bsd name))))
+
+  ;; Read an exported environment variable by name, returning its exact string value or nil if unset. Windows
+  ;; folds case and keeps UTF-8 names and values exact, empty values included; POSIX matches the spelling it
+  ;; was given.
   (def getenv ((name (? str))) -> (? str) !exec
     (if (and (stringp name) (valid-env-read-name-p name))
-      (let ((ex (sys-exec (list "env" "-0") "")))
-        (if (fx= (car ex) 0)
-          (let ((buf (cadr ex)) (prefix (cat name "=")))
-            (find-environ-value buf 0 (len buf) prefix (len prefix)))
-          (getenv-bsd name)))
+      (let ((direct (getenv-direct name)))
+        (if (null direct) (getenv-posix name) (cdr direct)))
       nil))
 
   ;; Read an environment variable by name, returning fallback when the variable is unset (the result keeps the call site's own type, as before this module was typed).
@@ -445,12 +461,30 @@
              (v (if (valid-env-read-name-p name) (getenv-bsd name) nil)))
         (getenv-many-bsd (cdr names) (if (null v) acc (put acc name v))))))
 
-  ;; Read the environment in one operation where supported, preserving exact values on BSD too.
+  ;; Read every valid name through the runtime, or answer nil as soon as it says it has no reader, so the
+  ;; caller can take the whole environment in one operation instead. A list with no valid name needs
+  ;; neither, and comes back empty without starting a child.
+  (def- getenv-many-direct ((names StrList) (acc EnvMap)) -> (? EnvMap) !exec
+    (cond
+      ((not (pairp names)) acc)
+      ((not (valid-env-read-name-p (car names))) (getenv-many-direct (cdr names) acc))
+      (t
+       (let ((direct (getenv-direct (car names))))
+         (if (null direct)
+           nil
+           (getenv-many-direct (cdr names)
+             (let ((v (cdr direct))) (if (stringp v) (put acc (car names) v) acc))))))))
+
+  ;; Read the environment in one operation where supported, preserving exact values on BSD too. Windows has
+  ;; no `env` to take it from, so there each name goes through the runtime.
   (def getenv-many ((names StrList)) -> EnvMap !exec
-    (let ((env (environ-map)))
-      (if (fx= (len env) 0)
-        (getenv-many-bsd names (make-map))
-        (select-env-names names env (make-map)))))
+    (let ((direct (getenv-many-direct names (make-map))))
+      (if (not (null direct))
+        direct
+        (let ((env (environ-map)))
+          (if (fx= (len env) 0)
+            (getenv-many-bsd names (make-map))
+            (select-env-names names env (make-map)))))))
 
   ;; Paths & Filesystem
   ;; The plain !fs-ro probes (exists-p, file-p, dir-p, exec-p, symlink-p, file-size), mkdir-p and rm-rf call sys-stat or

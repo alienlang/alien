@@ -561,7 +561,7 @@ targets and in `alien-eval`. See
   - **Signature:** `(print-err x ...)`
   - **Cap:** `!io`
   - **Description:** Print formatted value(s) to stderr.
-- **[`write-stdout`](../src/air/rt/xa_air_rt_w1_sys_io.aln#L577):**
+- **[`write-stdout`](../src/air/rt/xa_air_rt_w1_sys_io.aln#L592):**
   - **Signature:** `(write-stdout s)`
   - **Cap:** `!io`
   - **Description:** Write raw bytes of string `s` directly to stdout without S-expression escaping or a trailing newline, returning `t` (raises `Expected string` on non-string or I/O error on failure).
@@ -2563,31 +2563,35 @@ The descriptions below describe Linux unless they name another platform. Windows
   - **Signature:** `(sys-getcwd)`
   - **Cap:** `!fs-ro`
   - **Description:** `getcwd(2)` current working directory absolute path string.
-- **[`sys-readdir`](../src/air/rt/xa_air_rt_w1_sys_io.aln#L675):**
+- **[`sys-getenv`](../src/air/rt/xa_air_rt_w1_sys_io.aln#L582):**
+  - **Signature:** `(sys-getenv name)`
+  - **Cap:** `!exec`
+  - **Description:** Read one environment variable directly from the operating system, where the runtime can. On Win64 it calls `GetEnvironmentVariableW` in both runtimes, so case folds the way Windows does and UTF-8 names and values, an empty value (`""`, told apart from a missing name by `GetLastError`), `=C:` and values far longer than the stack scratch all stay exact; a value that isn't valid UTF-16, or one longer than 1,048,575 UTF-16 code units, raises `File I/O error`, and a name that isn't set or isn't UTF-8 is `nil`. A name that can't occur (empty, `"="` on its own, holding a NUL, or holding an `=` past its first byte) is `nil` on every target that compiles the call. For any other name, a non-Windows target that supports `!exec` answers `-38`, which tells `lib/sh` to keep reading `/usr/bin/env -0` with exact POSIX spelling rather than taking a missing reader for an unset variable. Targets without `!exec` (Wasm32 / Wasm32-WASI, Android, iOS) reject it at compile time with `capability not supported on target: exec`, as they do the other `!exec` builtins.
+- **[`sys-readdir`](../src/air/rt/xa_air_rt_w1_sys_io.aln#L690):**
   - **Signature:** `(sys-readdir dir)`
   - **Cap:** `!fs-ro`
   - **Description:** List of entry names in directory `dir`. On Windows x64 it lists the directory through `FindFirstFileW` in both runtimes.
-- **[`sys-readdir-result`](../src/air/rt/xa_air_rt_w1_sys_io.aln#L766):**
+- **[`sys-readdir-result`](../src/air/rt/xa_air_rt_w1_sys_io.aln#L781):**
   - **Signature:** `(sys-readdir-result path)`
   - **Cap:** `!fs-ro`
   - **Description:** Fail-closed directory listing for `path` returning a list of entry names (excluding `"."` and `".."`, or `nil` for an empty directory) or a negative `-errno` fixnum (never partial entries on error; `-22` `-EINVAL` for embedded NUL bytes; traps on non-string `path`). Opens `path` with `O_RDONLY|O_DIRECTORY|O_CLOEXEC` and delegates to the same `EINTR`-retrying `getdents64` / Darwin `fdopendir`+`readdir` cursor reader as `fd-readdir`, closing the cursor fd on every exit/error/OOM/stack-unwind path. On Linux, `getdents64` records are validated for 8-byte aligned `d_reclen >= 20`, remaining buffer bounds, and NUL termination (`-5` `-EIO` on corrupt records); on Apple Darwin, both `fdopendir` and `readdir` retry `EINTR`, `d_namlen` (`1..1023`) is verified against exact NUL termination with no embedded NULs (`-5` `-EIO` on mismatch), and `readdir(3)` returning `NULL` with `errno == 0` is treated as EOF per POSIX `readdir(3)`. On Win64, `FindFirstFileW` and `FindNextFileW` list the directory, with an unpaired surrogate in a name reported as `-22` and an empty volume root as `nil`; rejected at compile time on `wasm32`/`wasm32-wasi`.
-- **[`sys-mkdir`](../src/air/rt/xa_air_rt_w1_sys_io.aln#L649):**
+- **[`sys-mkdir`](../src/air/rt/xa_air_rt_w1_sys_io.aln#L664):**
   - **Signature:** `(sys-mkdir path)`
   - **Cap:** `!fs`
   - **Description:** Create directory `path`.
-- **[`sys-rename`](../src/air/rt/xa_air_rt_w1_sys_io.aln#L656):**
+- **[`sys-rename`](../src/air/rt/xa_air_rt_w1_sys_io.aln#L671):**
   - **Signature:** `(sys-rename old new)`
   - **Cap:** `!fs`
   - **Description:** Atomically rename `old` to `new`.
-- **[`sys-rename-noreplace`](../src/air/rt/xa_air_rt_w1_sys_io.aln#L668):**
+- **[`sys-rename-noreplace`](../src/air/rt/xa_air_rt_w1_sys_io.aln#L683):**
   - **Signature:** `(sys-rename-noreplace old new)`
   - **Cap:** `!fs` (`!fs-rw`)
   - **Description:** Atomically rename `old` to `new` without replacing an existing destination (`EINTR`-retrying `renameat2(..., RENAME_NOREPLACE)` on Linux; `renameatx_np(..., RENAME_EXCL)` on Apple Darwin; `MoveFileExW` without `MOVEFILE_REPLACE_EXISTING` on Win64, where any existing entry at `new` gives `-17`, including `old` itself, a hard link to it, or a second route through a linked directory, and only a new letter case of the same name may pass; rejected at compile time on `wasm32`/`wasm32-wasi`). Returns `0` on success or `-errno` (for example `-17` `-EEXIST` if `new` exists, `-2` `-ENOENT` if `old` is absent); traps on non-string arguments or embedded NUL bytes.
-- **[`sys-rename-exchange`](../src/air/rt/xa_air_rt_w1_sys_io.aln#L670):**
+- **[`sys-rename-exchange`](../src/air/rt/xa_air_rt_w1_sys_io.aln#L685):**
   - **Signature:** `(sys-rename-exchange old new)`
   - **Cap:** `!fs` (`!fs-rw`)
   - **Description:** Atomically swap `old` and `new` (`EINTR`-retrying `renameat2(..., RENAME_EXCHANGE)` on Linux; `renameatx_np(..., RENAME_SWAP)` on Apple Darwin; returns `-38` (`-ENOSYS`) on Win64; rejected at compile time on `wasm32`/`wasm32-wasi`). Returns `0` on success or `-errno` (for example `-2` `-ENOENT` if either path is absent); traps on non-string arguments or embedded NUL bytes.
-- **[`sys-unlink`](../src/air/rt/xa_air_rt_w1_sys_io.aln#L672):**
+- **[`sys-unlink`](../src/air/rt/xa_air_rt_w1_sys_io.aln#L687):**
   - **Signature:** `(sys-unlink path)`
   - **Cap:** `!fs`
   - **Description:** Remove file `path`.
@@ -2845,35 +2849,35 @@ Batch Linux `io_uring` storage submission, direct raw-fd byte/pointer I/O, and c
 
 Used by the zero-libc warm compile daemon (`--daemon-start` / `--fast` / `--eval-fast`). Socket handles carry generation tags to prevent stale-FD reuse bugs.
 
-- **[`unix-listen`](../src/air/rt/xa_air_rt_w1_sys_io.aln#L908):**
+- **[`unix-listen`](../src/air/rt/xa_air_rt_w1_sys_io.aln#L923):**
   - **Signature:** `(unix-listen sock-path)`
   - **Cap:** `!net`
   - **Description:** Bind and listen on an `AF_UNIX` stream socket at `sock-path`.
-- **[`unix-accept`](../src/air/rt/xa_air_rt_w1_sys_io.aln#L938):**
+- **[`unix-accept`](../src/air/rt/xa_air_rt_w1_sys_io.aln#L953):**
   - **Signature:** `(unix-accept listener-fd)`
   - **Cap:** `!net`
   - **Description:** Accept an incoming connection on `listener-fd`.
-- **[`unix-connect`](../src/air/rt/xa_air_rt_w1_sys_io.aln#L929):**
+- **[`unix-connect`](../src/air/rt/xa_air_rt_w1_sys_io.aln#L944):**
   - **Signature:** `(unix-connect sock-path)`
   - **Cap:** `!net`
   - **Description:** Connect to an `AF_UNIX` stream socket at `sock-path`.
-- **[`unix-read-line`](../src/air/rt/xa_air_rt_w1_sys_io.aln#L1050):**
+- **[`unix-read-line`](../src/air/rt/xa_air_rt_w1_sys_io.aln#L1065):**
   - **Signature:** `(unix-read-line fd)`
   - **Cap:** `!net`
   - **Description:** Read one newline-delimited line from `fd`.
-- **[`unix-read-line-bounded`](../src/air/rt/xa_air_rt_w1_sys_io.aln#L1051):**
+- **[`unix-read-line-bounded`](../src/air/rt/xa_air_rt_w1_sys_io.aln#L1066):**
   - **Signature:** `(unix-read-line-bounded fd max-bytes timeout-ms)`
   - **Cap:** `!net`
   - **Description:** Read a line from `fd` with hard byte and millisecond timeout bounds.
-- **[`unix-write`](../src/air/rt/xa_air_rt_w1_sys_io.aln#L1057):**
+- **[`unix-write`](../src/air/rt/xa_air_rt_w1_sys_io.aln#L1072):**
   - **Signature:** `(unix-write fd data)`
   - **Cap:** `!net`
   - **Description:** Write string `data` to `fd`.
-- **[`unix-write-bounded`](../src/air/rt/xa_air_rt_w1_sys_io.aln#L1064):**
+- **[`unix-write-bounded`](../src/air/rt/xa_air_rt_w1_sys_io.aln#L1079):**
   - **Signature:** `(unix-write-bounded fd data timeout-ms)`
   - **Cap:** `!net`
   - **Description:** Write string `data` to `fd` bounded by `timeout-ms`.
-- **[`unix-close`](../src/air/rt/xa_air_rt_w1_sys_io.aln#L1078):**
+- **[`unix-close`](../src/air/rt/xa_air_rt_w1_sys_io.aln#L1093):**
   - **Signature:** `(unix-close fd)`
   - **Cap:** `!net`
   - **Description:** Close socket handle `fd` and invalidate its generation tag.

@@ -367,7 +367,7 @@
          (equal nm "monitor") (equal nm "pmap"))
      "actors")
     ((or (equal nm "make-pid") (equal nm "node-listen") (equal nm "node-connect")) "net")
-    ((or (equal nm "sys-exec") (equal nm "proc-spawn") (equal nm "proc-write") (equal nm "proc-read-line")
+    ((or (equal nm "sys-exec") (equal nm "sys-getenv") (equal nm "proc-spawn") (equal nm "proc-write") (equal nm "proc-read-line")
          (equal nm "proc-wait"))
      "exec")
     ((equal nm "xa-try") "try")

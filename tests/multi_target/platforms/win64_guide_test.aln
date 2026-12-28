@@ -1003,11 +1003,10 @@
       (list "" 0 "mapped")
       (list "unsupported runtime call" 0 ""))))
 
-;; What sh/getenv answers under ACR. The bare names "env" and "printenv" resolve only in the Windows system directory,
-;; which has neither, so both get status 127 and the answer is nil. The probe runs from drive Z: of Wine, where the
-;; host's own tools exist but must never be started. No run may raise or answer with a value.
+;; What sh/getenv answers under ACR: the value itself, since sys-getenv asks Windows directly and no child
+;; is involved. guide-env sets ALIEN_NODE_COOKIE for every probe.
 (def- getenv-acr-want () -> any
-  (list "" 0 "(getenv-result nil-value)"))
+  (list "" 0 "(getenv-result (value \"0123456789abcdef0123\"))"))
 
 ;; Actors, timers, parallelism and processes.
 (def- probes-concurrency () -> (list any)
@@ -1100,7 +1099,7 @@
 "
       (list "" 0 "(proc-spawn-result err)")
       (list "" 0 "(proc-spawn-result (\"ping\" nil 0))"))
-    ;; The probe keeps nil, an error and a value apart, because the guide promises a different one for each case.
+    ;; The probe keeps nil, an error and a value apart, so a lookup that goes quiet again cannot pass.
     (list "environment through sh" ""
       "(import sh :as sh)
 (def xa-cli-main () -> i64 (!io !exec !try)
@@ -1109,7 +1108,7 @@
                                       ((null (at r 1)) 'nil-value)
                                       (t (list 'value (at r 1)))))) 0))
 "
-      (list "" 0 "(getenv-result (raised \"File I/O error\\n\"))")
+      (list "" 0 "(getenv-result (value \"0123456789abcdef0123\"))")
       (getenv-acr-want))
     (list "links and trap-exit" ""
       "(import acr_supervisor)
@@ -1479,11 +1478,15 @@
                (and (not (null windows-text)) (s/contains (at r 1) windows-text))))
          (or (null stderr-text) (s/contains (at r 2) stderr-text)))))
 
-;; True when the ACR getenv probe answers nil only, and may not raise, answer a value, or exit with another status.
+;; True when the ACR getenv probe accepts only the value guide-env set: nil, an error, another value or
+;; another exit status all fail, since each is a way the environment could go quiet again.
 (def- getenv-want-ok () -> bool
   (let ((ok (lambda ((rc i64) (out str)) -> bool (run-ok (list rc out "") (getenv-acr-want)))))
-    (and (ok 0 "(getenv-result nil-value)\n") (not (ok 0 "(getenv-result (raised \"File I/O error\\n\"))\n"))
-         (not (ok 0 "(getenv-result (value \"0123456789abcdef0123\"))\n")) (not (ok 1 "(getenv-result nil-value)\n")))))
+    (and (ok 0 "(getenv-result (value \"0123456789abcdef0123\"))\n")
+         (not (ok 0 "(getenv-result nil-value)\n"))
+         (not (ok 0 "(getenv-result (raised \"File I/O error\\n\"))\n"))
+         (not (ok 0 "(getenv-result (value \"other\"))\n"))
+         (not (ok 1 "(getenv-result (value \"0123456789abcdef0123\"))\n")))))
 
 ;; Run a probe, retrying once. Wine occasionally loses a program at startup, and a second run in a new
 ;; directory tells that apart from a program that really changed.
@@ -1578,7 +1581,7 @@
          (_h (print "=== Windows x64 guide: commands, Windows link lines and feature probes ==="))
          (hidden (accepted-edit guide (fold-edits guide)))
          (st0 (check (check (list 0 0 0) "self-check: no unlabeled fence hides behind the Alien-H fold-out" (equal hidden "") hidden)
-                "self-check: getenv under ACR answers nil, and never raises or gives a value" (getenv-want-ok) ""))
+                "self-check: getenv under ACR accepts only the value that was set" (getenv-want-ok) ""))
          (st1 (guide-linux ctx blocks st0))
          (st2 (guide-windows-lines ctx blocks st1))
          (st3 (guide-wine ctx blocks st2))

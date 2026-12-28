@@ -1722,6 +1722,63 @@
         (if (!= buf 0) (call "rt_pal_munmap_raw" buf 0))
         (if (<= v 0) (ret v)) (ret (and (+ (if (< v 65536) 65536 v) 4095) -4096))))))
 
+;; The process environment, read directly from Windows.
+(def- xa-air-rt-pal-win-env ()
+  '(
+    ;; Release `p` unless it is the caller's stack scratch `sb` or no buffer at all.
+    (routine "rt_win_env_free" (($x7 p sb)) -> () (attrs noguard no-tc)
+      (if (and (> p 0) (!= p sb)) (call "rt_pal_munmap_raw" p 0)) (ret))
+    ;; Value of the environment variable `name` (UTF-8, already checked for a NUL, an empty name and
+    ;; a stray `=`) as a UTF-8 string, or nil when Windows has no such variable or the name is not UTF-8. An
+    ;; empty value is "", which only GetLastError tells apart from a missing name, so the error is cleared
+    ;; before every call. The wide entry point keeps UTF-8 names and values exact whatever the ANSI code page
+    ;; is, and it folds case the way Windows does. Buffers grow to whatever kernel32 asks for, because a
+    ;; value can be far longer than any stack scratch and can also change between two calls. Anything other
+    ;; than a missing name -- no memory, a value that is not valid UTF-16, another Win32 error -- raises
+    ;; rather than passing for an unset variable.
+    (routine "rt_win_getenv" ((name i64)) -> (val)
+      (let* ((nsb i64 (ptr->i64 (alloca 1024))) (vsb i64 (ptr->i64 (alloca 2048)))
+             (usb i64 (ptr->i64 (alloca 4096))) (tc i64 (tc-load base))
+             (wname i64 nsb) (wval i64 vsb) (utf i64 usb) (cap i64 1024)
+             (wn i64 (call "rt_win_decode" name 0 0)) (vn i64 0) (un i64 0) (err i64 0))
+        (if (or (<= wn 1) (> wn 32768)) (ret (nil)))
+        (if (> wn 512) (set! wname (call "rt_pal_mmap_anon_raw" (shl wn 1))))
+        (if (< wname 0) (set! err 1)
+          (if (<= (call "rt_win_decode" name wname wn) 0) (set! err -1)))
+        (while (== err 0)
+          (call-ext-raw-void "SetLastError" 0 0)
+          (set! vn (zext i64 (trunc i32 (call-ext-raw "GetEnvironmentVariableW" 0 wname wval cap))))
+          (if (< vn cap) (break))
+          (if (> vn 1048576) (progn (set! err 1) (break)))
+          (call-void "rt_win_env_free" wval vsb) (set! cap vn)
+          (set! wval (call "rt_pal_mmap_anon_raw" (shl cap 1)))
+          (if (< wval 0) (set! err 1)))
+        (if (and (== err 0) (== vn 0))
+          (let ((e i64 (zext i64 (trunc i32 (call-ext-raw "GetLastError" 0)))))
+            (if (== e 203) (set! err -1) (if (!= e 0) (set! err 1)))))
+        (if (and (== err 0) (> vn 0))
+          (progn
+            (set! un (sext i64 (trunc i32 (call-ext-raw "WideCharToMultiByte" 0 65001 128 wval vn 0 0 0 0))))
+            (if (<= un 0) (set! err 1)
+              (progn
+                (if (> un 4096) (set! utf (call "rt_pal_mmap_anon_raw" un)))
+                (if (< utf 0) (set! err 1)
+                  (if (!= (sext i64 (trunc i32
+                        (call-ext-raw "WideCharToMultiByte" 0 65001 128 wval vn utf un 0 0))) un)
+                    (set! err 1)))))))
+        (call-void "rt_win_env_free" wname nsb) (call-void "rt_win_env_free" wval vsb)
+        (if (!= err 0)
+          (progn (call-void "rt_win_env_free" utf usb)
+            (if (< err 0) (ret (nil))) (call-void "rt_w1s_io_err") (ret (nil))))
+        (if (== vn 0) (ret (data "rt_d_empty")))
+        ;; TC+88/+312 own a heap buffer while the string is allocated, so a trap there never leaks it.
+        (if (!= utf usb) (progn (store i64 (i64->ptr (+ tc 88)) 0 utf) (store i64 (i64->ptr (+ tc 312)) 0 un)))
+        (let ((s val (call "rt_w1s_str_from_buf" utf un)))
+          (if (!= utf usb)
+            (progn (store i64 (i64->ptr (+ tc 88)) 0 0) (store i64 (i64->ptr (+ tc 312)) 0 0)
+              (call "rt_pal_munmap_raw" utf 0)))
+          (ret s))))))
+
 ;; Initialize library TLS and attach caller threads under the lifecycle lock.
 (def- xa-air-rt-pal-win-init-and-attach ()
   '((routine "rt_lib_ensure_init_locked" () -> (i64) (attrs noguard no-tc)
@@ -1897,6 +1954,7 @@
 (def- xa-air-rt-pal-win-raw ()
   (->> (xa-air-rt-pal-win-shutdown-and-error)
     (xa-append-fast (xa-air-rt-pal-win-init-and-attach))
+    (xa-append-fast (xa-air-rt-pal-win-env))
     (xa-append-fast (xa-air-rt-pal-win-listing))
     (xa-append-fast (xa-air-rt-pal-win-files))
     (xa-append-fast (xa-air-rt-pal-win-compat))
