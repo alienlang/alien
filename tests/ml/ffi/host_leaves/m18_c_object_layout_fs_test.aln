@@ -1,0 +1,116 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/ml
+;;; tests/ml/ffi/host_leaves/m18_c_object_layout_fs_test.aln -- Record layouts that c_object.aln reads from debug information.
+;;;
+;;; A C file has a structure, a typedef and an enumerator at file level, and a function whose own ones have the same names and
+;;; other values. Every installed reader and the one in c_object.aln must return the values of the file level, and must refuse
+;;; names that are missing, belong to a function only or stand for two structures.
+
+(import sh :as sh)
+(import str :as s)
+(import w20_pure_drivers.c_object :as co)
+
+(def- check! ((label str) (ok bool)) -> bool !io
+  (if ok t (error (cat "m18_c_object_layout_fs_test FAIL: " label))))
+
+;; The function comes first, so that Clang writes its names in front of those at file level. GCC writes them after those.
+(def- source () -> str
+  "long probe(void) {
+  typedef struct twin {
+    long pad;
+    long first;
+  } Twin;
+  enum mode { MODE_ON = 9, MODE_LOCAL };
+  struct only_local {
+    long first;
+  };
+  Twin a = {MODE_ON, MODE_LOCAL};
+  struct only_local b = {3};
+  return a.first + b.first;
+}
+typedef struct twin {
+  long first;
+  int second[3];
+} Twin;
+enum mode { MODE_ON = 5, MODE_LOW = -2147483647 - 1, MODE_WIDE = 1LL << 40 };
+enum mode file_mode;
+struct outer {
+  int id;
+  Twin inner;
+};
+struct outer table[2];
+Twin outer;
+")
+
+;; What a lookup returns, or its error.
+(def- outcome ((f (fn () i64))) -> str !try
+  (let ((r (xa-try f))) (if (eq (at r 0) 'ok) (str (at r 1)) (str (at r 1)))))
+(def- expect! ((label str) (want str) (f (fn () i64))) -> bool (!io !try)
+  (let ((got (outcome f))) (check! (cat label ": want " want ", got " got) (s/contains (cat got "\n") (cat want "\n")))))
+
+(def- lookups! ((label str) (x str)) -> bool (!io !try)
+  (expect! (cat label ", typedef") "0" (lambda () (co/offset-of x "Twin" "first")))
+  (expect! (cat label ", tag") "0" (lambda () (co/offset-of x "twin" "first")))
+  (expect! (cat label ", size") "24" (lambda () (co/size-of x "Twin")))
+  (expect! (cat label ", array and path") "16" (lambda () (co/offset-of x "table" "inner.second")))
+  (expect! (cat label ", enumerator") "5" (lambda () (co/enum-value x "MODE_ON")))
+  (expect! (cat label ", wide enumerator") "1099511627776" (lambda () (co/enum-value x "MODE_WIDE")))
+  (expect! (cat label ", member of the function's structure") "has no member pad" (lambda () (co/offset-of x "Twin" "pad")))
+  (expect! (cat label ", structure of a function") "has no only_local" (lambda () (co/offset-of x "only_local" "first")))
+  (expect! (cat label ", enumerator of a function") "has no MODE_LOCAL" (lambda () (co/enum-value x "MODE_LOCAL")))
+  (expect! (cat label ", missing name") "has no absent" (lambda () (co/size-of x "absent")))
+  (expect! (cat label ", two structures") "has more than one outer" (lambda () (co/offset-of x "outer" "id")))
+  (print (cat "[OK] " label)))
+
+(def- readelf () -> (list str) (list "readelf" "--debug-dump=info" "--dwarf-depth=3" "-W"))
+
+;; One object with the installed readers, with readers that fail in front of them, and without any.
+(def- object! ((dir str) (cc str) (dwarf str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((src (sh/path-join dir "twin.c")) (label (cat (sh/basename cc) " " dwarf))
+         (obj (progn (write-file src (source)) (co/c-object! dir "twin" cc (list "-O0" dwarf) src nil)))
+         (own (co/debug-info-from! nil obj)))
+    (lookups! (cat label ", no reader") own)
+    (lookups! (cat label ", default") (co/debug-info! obj))
+    (check! (cat label ", failing readers")
+            (equal own (co/debug-info-from!
+                         (list (list "false") (list "no-such-reader") (list "echo") (list "readelf" "--no-such-option")) obj)))
+    (each-reader! label obj own (list (readelf) (list "llvm-dwarfdump") (list "dwarfdump")))))
+(def- gnu-or-llvm-p ((name str)) -> bool !exec
+  (let ((v (at (sh/exec-cmd (list name "--version") "") 1))) (or (s/contains v "GNU readelf") (equal name "llvm-dwarfdump"))))
+(def- each-reader! ((label str) (obj str) (own str) (readers (list (list str)))) -> bool (!io !fs-ro !exec !try)
+  (if (null readers) t
+    (let ((name (car (car readers))) (x (co/debug-info-from! (list (list "false") (car readers)) obj)))
+      (cond
+        ((not (stringp (sh/which name))) (print (cat "[SKIP] " label ", " name ": not found")))
+        ;; The dwarfdump of libdwarf has a format of its own, and the readelf of LLVM has other options. Both are passed over.
+        ((equal x own) (check! (cat label ", " name " passed over") (or (equal name "dwarfdump") (not (gnu-or-llvm-p name)))))
+        (t (lookups! (cat label ", " name) x)))
+      (each-reader! label obj own (cdr readers)))))
+
+;; Objects without debug information, and files that are cut short or aren't objects.
+(def- refused! ((label str) (why str) (path str)) -> bool (!io !fs-ro !exec !try)
+  (let ((r (xa-try (lambda () (co/debug-info-from! nil path)))))
+    (check! (cat label " refused, got " (str (at r 1))) (and (eq (at r 0) 'err) (s/contains (str (at r 1)) why)))))
+(def- bad-inputs! ((dir str) (cc str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((src (sh/path-join dir "twin.c")) (cut (sh/path-join dir "cut.o"))
+         (whole (read-file (co/c-object! dir "whole" cc (list "-g") src nil))))
+    (write-file cut (sub whole 0 (fx/ (len whole) 2)))
+    (refused! "object without debug information" "need one compile unit" (co/c-object! dir "plain" cc (list "-g0") src nil))
+    (refused! "half an object" "debug information: " cut)
+    (refused! "C text" "debug information: " src)
+    (print (cat "[OK] " (sh/basename cc) ", unusable inputs refused"))))
+
+(def- each-compiler! ((dir str) (names (list str))) -> bool (!io !fs !fs-ro !exec !try)
+  (if (null names) t
+    (let ((cc (sh/which (car names))))
+      (if (not (stringp cc)) (print (cat "[SKIP] " (car names) ": not found"))
+        (progn (object! dir (str cc) "-gdwarf-4") (object! dir (str cc) "-gdwarf-5") (bad-inputs! dir (str cc))))
+      (each-compiler! dir (cdr names)))))
+
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (cond
+    ((co/darwin-p) (print "[SKIP-SUITE] m18_c_object_layout_fs_test: needs ELF objects") 0)
+    ((not (or (stringp (sh/which "gcc")) (stringp (sh/which "clang"))))
+     (print "[SKIP-SUITE] m18_c_object_layout_fs_test: C compiler not found") 0)
+    (t (sh/with-temp-dir "m18_c_object_" (lambda (dir) (each-compiler! dir (list "gcc" "clang"))))
+       (print "M18_C_OBJECT_LAYOUT_FS_OK")
+       0)))

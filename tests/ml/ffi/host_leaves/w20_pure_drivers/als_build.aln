@@ -1,0 +1,111 @@
+;;; tests/ml/ffi/host_leaves/w20_pure_drivers/als_build.aln -- Builds the Typed Alien-S drivers of the host leaf suites and
+;;; links them with leaf objects and with production C (see c_object.aln).
+
+(module w20_pure_drivers.als_build
+  (import sh :as sh)
+  (import str :as s)
+  (import w20_pure_drivers.c_object :as co)
+  (export compile! link-args c-source! c-line-fault)
+
+  (def- root () -> str "tests/ml/ffi/host_leaves/w20_pure_drivers")
+
+  ;; The tool built in this tree, or the installed one.
+  (def- tool ((name str)) -> str (!fs-ro !exec)
+    (let ((local (sh/path-join "build" name))) (if (sh/exec-p local) local (or (sh/which name) name))))
+
+  ;; First position at or after i that isn't part of a C name.
+  (def- name-end ((o str) (i i64)) -> i64
+    (if (fx>= i (len o)) i
+      (let ((c (byte o i)))
+        (if (or (and (fx>= c 48) (fx<= c 57)) (and (fx>= c 97) (fx<= c 122)) (and (fx>= c 65) (fx<= c 90)) (fx= c 95))
+          (name-end o (fx+ i 1))
+          i))))
+
+  ;; Occurrences of pat in txt.
+  (def- count ((txt str) (pat str) (i i64)) -> i64
+    (let ((k (string-find txt pat i))) (if (fx< k 0) 0 (fx+ 1 (count txt pat (fx+ k 1))))))
+
+  ;; What the IR verifier may assume of an imported C function: SYMBOL:INTEGERS:RESULT:FLOATS.
+  (def- contract ((name str) (params str) (ret str)) -> str
+    (cat name ":" (str (count params " i64)" 0)) (if (or (equal ret "f32") (equal ret "f64")) ":fp:" ":gpr:")
+         (str (fx+ (count params " f32)" 0) (count params " f64)" 0)))))
+
+  ;; Contracts of the (extern-leaf local "symbol" (params) -> result) declarations in txt, from position i.
+  (def- imports ((txt str) (i i64) (acc (list str))) -> (list str)
+    (let ((k (string-find txt "\n(extern-leaf " i)))
+      (if (fx< k 0) (reverse acc)
+        (let* ((q (fx+ (string-find txt "\"" k) 1)) (e (name-end txt q)) (r (fx+ (string-find txt " -> " e) 4)))
+          (imports txt r (cons (contract (sub txt q e) (sub txt e r) (sub txt r (name-end txt r))) acc))))))
+
+  ;; Text of the named parts, each on lines of its own.
+  (def- join-parts ((parts (list str))) -> str !fs-ro
+    (if (null parts) "" (cat (read-file (cat (root) "/" (car parts) ".als")) "\n" (join-parts (cdr parts)))))
+
+  ;; Compile generated text and the named .als parts as one module to dir/stem.o with IR verification and return that path.
+  (def compile! ((dir str) (stem str) (generated str) (parts (list str))) -> str (!fs !fs-ro !exec)
+    (let* ((txt (cat generated (join-parts parts)))
+           (src (sh/path-join dir (cat stem ".als")))
+           (obj (sh/path-join dir (cat stem ".o")))
+           (_w (write-file src txt))
+           (cs (imports txt 0 nil))
+           (r (sh/exec-cmd (append (list (tool "alien") "--file" src "-O2" "--verify-ir" "--allow-fp-simd"
+                                         "--allow-static-mut"
+                                         "--out-obj" obj)
+                                   (if (null cs) nil (list "--allow-extern-leaf" (string-join cs ",")))) "")))
+      (if (fx= (at r 0) 0) obj (error (cat "compile " stem ".als: " (at r 1) (at r 2))))))
+
+  ;; The signature symbols that object bytes o name, from position i, as keys of m.
+  (def- signatures ((o str) (i i64) (m (map str bool))) -> (map str bool)
+    (let ((k (string-find o "xa_leafsig_" i)))
+      (if (fx< k 0) m
+        (let ((e (name-end o k))) (signatures o e (put m (sub o k e) t))))))
+
+  ;; The signature symbols that any of the objects names.
+  (def- all-signatures ((objs (list str)) (m (map str bool))) -> (map str bool) !fs-ro
+    (if (null objs) m (all-signatures (cdr objs) (signatures (read-file (car objs)) 0 m))))
+  ;; Weak labels for the symbols, which give way to a real definition.
+  (def- weak-labels ((ks list) (mac bool)) -> str
+    (if (null ks) ""
+      (let ((k (str (car ks))))
+        (cat (if mac (cat ".globl _" k "\n.weak_definition _" k "\n_" k ":\n") (cat ".weak " k "\n" k ":\n"))
+             (weak-labels (cdr ks) mac)))))
+
+  ;; Linker inputs of compiled driver modules: the objects, and an assembly file with a weak definition of each signature symbol.
+  ;; An imported leaf refers to one. Only an Alien-S module defines it, so for a C function there is none. Nothing reads or calls
+  ;; these symbols. Their names come from the bytes of the objects, so no symbol lister is needed. entry names the leaf that is
+  ;; the main function of the program, or is "".
+  (def link-args ((objs (list str)) (entry str)) -> (list str) (!fs !fs-ro !exec)
+    (let ((mac (co/darwin-p)) (stub (cat (car objs) ".link.s")))
+      (write-file stub (cat ".text\n" (weak-labels (map-keys (all-signatures objs (map))) mac)
+                            (cond
+                              ((not mac) ".section .note.GNU-stack,\"\",%progbits\n")
+                              ((equal entry "") "")
+                              (t (cat ".globl _main\n_main:\n  b _" entry "\n")))))
+      (append objs (cons stub (if (or mac (equal entry "")) nil (list (cat "-Wl,--defsym=main=" entry)))))))
+
+  ;; ---- C probes ----
+
+  ;; What is wrong with the layout of C text, or "": more than 30 lines, a line of more than 100 characters, or text after the
+  ;; semicolon that ends a statement.
+  (def c-line-fault ((txt str)) -> str
+    (let ((lines (s/split-lines txt)))
+      (if (fx> (length lines) 30) (cat "has " (str (length lines)) " lines") (line-fault lines))))
+  (def- line-fault ((lines (list str))) -> str
+    (if (null lines) ""
+      (let* ((l (s/trim-right (car lines)))
+             (k (nth-semicolon l 0 (if (s/starts-with (s/trim-left l) "for (") 3 1))))
+        (cond
+          ((fx> (len l) 100) (cat "has a line of " (str (len l)) " characters: " l))
+          ((and (fx>= k 0) (fx< (fx+ k 1) (len l)))
+           (cat "has more than one statement in a line: " l))
+          (t (line-fault (cdr lines)))))))
+
+  ;; Position of semicolon n of l from position i on, or -1.
+  (def- nth-semicolon ((l str) (i i64) (n i64)) -> i64
+    (let ((k (string-find l ";" i))) (if (or (fx< k 0) (fx= n 1)) k (nth-semicolon l (fx+ k 1) (fx- n 1)))))
+
+  ;; Write C text to dir/name and return its path.
+  (def c-source! ((dir str) (name str) (txt str)) -> str (!fs)
+    (let ((path (sh/path-join dir name)) (fault (c-line-fault txt)))
+      (if (equal fault "") (write-file path txt) (error (cat name " " fault)))
+      path)))
