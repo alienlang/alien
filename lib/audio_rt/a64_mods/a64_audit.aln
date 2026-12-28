@@ -10,9 +10,7 @@
 ;;;   no W+X, `.note.GNU-stack`, zero `.eh_frame`/personality, hidden 18 ABI symbols, allowing Apple Clang's
 ;;;   optional `__LD,__compact_unwind` section on C11 Mach-O objects only).
 (module audio_rt.a64_audit
-  (export
-    audit-a64-elf audit-a64-macho
-    audit-a64-c11-elf audit-a64-c11-macho
+  (export audit-a64-elf audit-a64-macho audit-a64-c11-elf audit-a64-c11-macho
     decode-ro-i32-ranges)
 
   (import result :as res)
@@ -29,6 +27,9 @@
   (import audio_rt.a64_audit_val :as av)
   (import audio_rt.a64_audit_flow :as af)
 
+  ;; Append a non-empty diagnostic to an error list.
+  (def- add-err ((errs (list str)) (e str)) -> (list str) (if (equal e "") errs (cons e errs)))
+
   ;; Exact ordered list of the 18 C ABI function suffixes.
   (def- abi-suffixes () -> (list str)
     (list "_abi_version" "_layout_hash" "_slab_bytes" "_slab_align" "_max_frames"
@@ -37,8 +38,7 @@
           "_ring_push_n" "_process" "_process_interleaved"))
 
   ;; Minimum required Mach-O `minos` for valid `platform` (`1` -> macOS 11.0, `2` -> iOS 12.0, `7` -> iOS Sim 14.0), or `-1`.
-  (def- req-minos ((plat i64)) -> i64
-    (cond
+  (def- req-minos ((plat i64)) -> i64 (cond
       ((fx= plat (om/PLAT-MACOS)) (om/MINOS-MACOS-11))
       ((fx= plat (om/PLAT-IOS)) (om/MINOS-IOS-12))
       ((fx= plat (om/PLAT-IOSSIM)) (om/MINOS-IOS-14))
@@ -48,17 +48,14 @@
   (def- pow2-p ((n i64)) -> bool (and (fx> n 0) (fx= (fxand n (fx- n 1)) 0)))
 
   ;; Compute largest power-of-two factor dividing `off` capped at `sec-al` (returns `sec-al` when `off == 0`).
-  (def- guaranteed-align ((sec-al i64) (off i64)) -> i64
-    (if (fx= off 0) sec-al
-      (let ((lowbit (fxand off (fx- 0 off))))
-        (if (fx< lowbit sec-al) lowbit sec-al))))
+  (def- guaranteed-align ((sec-al i64) (off i64)) -> i64 (if (fx= off 0) sec-al
+      (let ((lowbit (fxand off (fx- 0 off)))) (if (fx< lowbit sec-al) lowbit sec-al))))
 
   ;; Required alignment for `.rodata` symbol `sym` (`KConst` region alignment or 16 bytes for runtime metadata).
   (def- sym-req-align ((p sc/Program) (sym str)) -> i64
     (if (and (fx> (len sym) 7) (equal (sub sym 0 7) "Lconst_"))
       (let ((r (ir/kernel-find-region (sc/program-kernel p) (sub sym 7 (len sym)))))
-        (if (null r) 16 (let ((a (ir/region-align r))) (if (fx< a 16) 16 a))))
-      16))
+        (if (null r) 16 (let ((a (ir/region-align r))) (if (fx< a 16) 16 a)))) 16))
 
   ;; ---- Direct ELF64 & Mach-O Object Shell Audits (Section 6.5) ----
 
@@ -66,21 +63,16 @@
   (def- audit-elf-secs ((secs (list od/DecSec)) (want-ro-al i64) (has-gnu-stack bool) (errs (list str))) -> (list str)
     (if (null secs)
       (reverse (if has-gnu-stack errs (cons "a64_audit: missing non-executable .note.GNU-stack section" errs)))
-      (let* ((s (car secs))
-             (nm (od/decsec-name s))
-             (st (od/decsec-stype s))
-             (fl (od/decsec-flags s))
-             (wx (and (not (fx= (fxand fl 1) 0)) (not (fx= (fxand fl 4) 0))))
-             (e1 (cond
+      (let* ((s (car secs)) (nm (od/decsec-name s))
+             (st (od/decsec-stype s)) (fl (od/decsec-flags s))
+             (wx (and (not (fx= (fxand fl 1) 0)) (not (fx= (fxand fl 4) 0)))) (e1 (cond
                    (wx (cat "a64_audit: writable+executable ELF section: " nm))
                    ((equal nm "") (if (fx= st 0) "" "a64_audit: non-null section 0"))
-                   ((equal nm ".text")
-                    (let ((al (od/decsec-align s)))
+                   ((equal nm ".text") (let ((al (od/decsec-align s)))
                       (if (and (fx= st 1) (fx= fl 6) (fx> (od/decsec-size s) 0)
                                (fx= (fxand (od/decsec-size s) 3) 0) (pow2-p al) (fx>= al 4))
                         "" "a64_audit: invalid .text section attributes")))
-                   ((equal nm ".rodata")
-                    (let ((al (od/decsec-align s)))
+                   ((equal nm ".rodata") (let ((al (od/decsec-align s)))
                       (if (and (fx= st 1) (fx= fl 2) (pow2-p al) (fx>= al want-ro-al) (fx>= al 16))
                         "" (cat "a64_audit: .rodata section flags/alignment invalid (got " (str al)
                                 ", required power-of-two >= " (str want-ro-al) ")"))))
@@ -91,14 +83,12 @@
                    (t (cat "a64_audit: forbidden or unexpected ELF section: " nm)))))
         (audit-elf-secs (cdr secs) want-ro-al
                         (or has-gnu-stack (and (equal nm ".note.GNU-stack") (equal e1 "")))
-                        (if (equal e1 "") errs (cons e1 errs))))))
+                        (add-err errs e1)))))
 
   ;; Check Mach-O direct-object load commands, platform, dysymtab, and sections.
   (def- audit-macho-shell ((obj od/DecObj) (want-plat i64) (want-ro-al i64)) -> (list str)
-    (let* ((rm (req-minos want-plat))
-           (secs (od/decobj-secs obj))
-           (lcmds (od/decobj-lcmds obj))
-           (ok-lcmds (and (fx= (len lcmds) 4)
+    (let* ((rm (req-minos want-plat)) (secs (od/decobj-secs obj))
+           (lcmds (od/decobj-lcmds obj)) (ok-lcmds (and (fx= (len lcmds) 4)
                           (not (null (member 25 lcmds))) (not (null (member 50 lcmds)))
                           (not (null (member 2 lcmds))) (not (null (member 11 lcmds)))))
            (e0 (if (fx= (od/decobj-flags obj) 8192) nil (list "a64_audit: Mach-O requires MH_SUBSECTIONS_VIA_SYMBOLS")))
@@ -125,8 +115,7 @@
                           (fx>= (od/decsec-align s1) want-ro-al) (fx>= (od/decsec-align s1) 16)
                           (fx= (od/decsec-info s1) 0) (fx= (od/decsec-flags s1) 0))
                    e0 (cons (cat "a64_audit: invalid __TEXT,__const section or alignment (" (str (od/decsec-align s1))
-                                 " < " (str want-ro-al) ")") e0))))
-        (reverse e1))))
+                                 " < " (str want-ro-al) ")") e0)))) (reverse e1))))
 
   ;; ---- Certified `.rodata` / `__TEXT,__const` & Relocation Table Audit ----
 
@@ -137,20 +126,15 @@
   ;; Audit `.rodata`/`__TEXT,__const` bytes, alignment, and local constant-table symbols against `rt/ro-pack-runtime-tables`. Returns `(pair ro-sym-size-map (pair ro-sym-idx-map errs))`.
   (def- audit-rodata ((p sc/Program) (obj od/DecObj) (is-elf bool))
       -> (pair (map str i64) (pair (map i64 str) (list str)))
-    (let* ((rp (rt/ro-pack-runtime-tables p))
-           (want-bs (buf/ro-bytes rp))
-           (want-al (buf/ro-align rp))
-           (want-syms (buf/ro-syms rp))
-           (got-bs (od/decobj-rodata obj))
-           (got-al (od/decobj-rodata-align obj))
+    (let* ((rp (rt/ro-pack-runtime-tables p)) (want-bs (buf/ro-bytes rp))
+           (want-al (buf/ro-align rp)) (want-syms (buf/ro-syms rp))
+           (got-bs (od/decobj-rodata obj)) (got-al (od/decobj-rodata-align obj))
            (ro-sec (if is-elf ".rodata" "__TEXT,__const"))
            (e0 (if (equal got-bs want-bs) nil (list "a64_audit: .rodata/__const bytes differ from certified tables")))
            (e1 (if (and (pow2-p got-al) (fx>= got-al want-al) (fx>= got-al 16)) nil
                  (list (cat "a64_audit: .rodata/__const section alignment " (str got-al) " invalid or < certified " (str want-al)))))
            (r (audit-ro-syms p (od/decobj-syms obj) ro-sec is-elf got-al want-syms (map) (map) nil))
-           (seen (car r))
-           (ro-idx (car (cdr r)))
-           (e2 (cdr (cdr r)))
+           (seen (car r)) (ro-idx (car (cdr r))) (e2 (cdr (cdr r)))
            (e3 (check-missing-ro want-syms seen nil))
            (e4 (check-ro-name-collisions (od/decobj-syms obj) ro-sec is-elf seen nil)))
       (cons seen (cons ro-idx (append e0 (append e1 (append e2 (append e3 e4))))))))
@@ -158,9 +142,7 @@
   ;; Verify no non-rodata symbol's normalized name collides with any certified `.rodata` symbol name.
   (def- check-ro-name-collisions ((syms (list od/DecSym)) (ro-sec str) (is-elf bool)
                                   (ro-syms (map str i64)) (errs (list str))) -> (list str)
-    (if (null syms) (reverse errs)
-      (let* ((s (car syms))
-             (sn (od/decsym-sec-name s)))
+    (if (null syms) (reverse errs) (let* ((s (car syms)) (sn (od/decsym-sec-name s)))
         (if (equal sn ro-sec)
           (check-ro-name-collisions (cdr syms) ro-sec is-elf ro-syms errs)
           (let ((nm (cfg/norm-sym (od/decsym-name s) is-elf)))
@@ -173,58 +155,41 @@
   (def- audit-ro-syms ((p sc/Program) (syms (list od/DecSym)) (ro-sec str) (is-elf bool) (sec-al i64)
                        (want (list oe/ObjSym)) (seen (map str i64)) (ro-idx (map i64 str)) (errs (list str)))
       -> (pair (map str i64) (pair (map i64 str) (list str)))
-    (if (null syms) (cons seen (cons ro-idx (reverse errs)))
-      (let ((s (car syms)))
-        (if (not (equal (od/decsym-sec-name s) ro-sec))
+    (if (null syms) (cons seen (cons ro-idx (reverse errs))) (let ((s (car syms)))
+        (if (or (not (equal (od/decsym-sec-name s) ro-sec))
+                (and is-elf (equal (od/decsym-name s) "$d") (fx= (od/decsym-bind s) 0)
+                     (fx= (od/decsym-stype s) 0) (fx= (od/decsym-offset s) 0) (fx= (od/decsym-size s) 0)))
           (audit-ro-syms p (cdr syms) ro-sec is-elf sec-al want seen ro-idx errs)
-          (let ((raw (od/decsym-name s)))
-            (if (and is-elf (equal raw "$d") (fx= (od/decsym-bind s) 0) (fx= (od/decsym-stype s) 0)
-                     (fx= (od/decsym-offset s) 0) (fx= (od/decsym-size s) 0))
-              (audit-ro-syms p (cdr syms) ro-sec is-elf sec-al want seen ro-idx errs)
-              (let* ((nm (cfg/norm-sym raw is-elf))
-                     (w (find-want-ro want nm))
-                     (req-al (sym-req-align p nm))
-                     (gal (guaranteed-align sec-al (od/decsym-offset s))))
-                (cond
-                  ((not (fx= (od/decsym-bind s) 0))
-                   (audit-ro-syms p (cdr syms) ro-sec is-elf sec-al want seen ro-idx
-                                  (cons (cat "a64_audit: constant-table symbol must be local: " raw) errs)))
-                  ((and is-elf (not (fx= (od/decsym-stype s) 1)))
-                   (audit-ro-syms p (cdr syms) ro-sec is-elf sec-al want seen ro-idx
-                                  (cons (cat "a64_audit: .rodata symbol must be STT_OBJECT: " raw) errs)))
-                  ((null w)
-                   (audit-ro-syms p (cdr syms) ro-sec is-elf sec-al want seen ro-idx
-                                  (cons (cat "a64_audit: unexpected .rodata symbol: " raw) errs)))
-                  ((not (null (map-get seen nm)))
-                   (audit-ro-syms p (cdr syms) ro-sec is-elf sec-al want seen ro-idx
-                                  (cons (cat "a64_audit: duplicate .rodata symbol: " nm) errs)))
-                  ((not (fx= (od/decsym-offset s) (oe/objsym-offset w)))
-                   (audit-ro-syms p (cdr syms) ro-sec is-elf sec-al want seen ro-idx
-                                  (cons (cat "a64_audit: .rodata symbol offset mismatch for " nm) errs)))
-                  ((and is-elf (not (fx= (od/decsym-size s) (oe/objsym-size w))))
-                   (audit-ro-syms p (cdr syms) ro-sec is-elf sec-al want seen ro-idx
-                                  (cons (cat "a64_audit: .rodata symbol size mismatch for " nm) errs)))
-                  ((fx< gal req-al)
-                   (audit-ro-syms p (cdr syms) ro-sec is-elf sec-al want seen ro-idx
-                                  (cons (cat "a64_audit: over-aligned .rodata table " nm " (guaranteed " (str gal)
-                                             " < required " (str req-al) ")") errs)))
-                  (t (audit-ro-syms p (cdr syms) ro-sec is-elf sec-al want
-                                    (map-put seen nm (oe/objsym-size w))
-                                    (map-put ro-idx (od/decsym-idx s) nm) errs))))))))))
+          (let* ((raw (od/decsym-name s)) (nm (cfg/norm-sym raw is-elf)) (w (find-want-ro want nm))
+                 (req-al (sym-req-align p nm)) (gal (guaranteed-align sec-al (od/decsym-offset s)))
+                 (e (cond
+                      ((not (fx= (od/decsym-bind s) 0))
+                       (cat "a64_audit: constant-table symbol must be local: " raw))
+                      ((and is-elf (not (fx= (od/decsym-stype s) 1)))
+                       (cat "a64_audit: .rodata symbol must be STT_OBJECT: " raw))
+                      ((null w) (cat "a64_audit: unexpected .rodata symbol: " raw))
+                      ((not (null (map-get seen nm))) (cat "a64_audit: duplicate .rodata symbol: " nm))
+                      ((not (fx= (od/decsym-offset s) (oe/objsym-offset w)))
+                       (cat "a64_audit: .rodata symbol offset mismatch for " nm))
+                      ((and is-elf (not (fx= (od/decsym-size s) (oe/objsym-size w))))
+                       (cat "a64_audit: .rodata symbol size mismatch for " nm))
+                      ((fx< gal req-al)
+                       (cat "a64_audit: over-aligned .rodata table " nm " (guaranteed " (str gal)
+                            " < required " (str req-al) ")"))
+                      (t "")))) (if (and (equal e "") (not (null w)))
+              (audit-ro-syms p (cdr syms) ro-sec is-elf sec-al want (map-put seen nm (oe/objsym-size w))
+                             (map-put ro-idx (od/decsym-idx s) nm) errs)
+              (audit-ro-syms p (cdr syms) ro-sec is-elf sec-al want seen ro-idx (cons e errs))))))))
 
   ;; Verify every certified `.rodata` symbol appeared in the decoded symbol table.
   (def- check-missing-ro ((ws (list oe/ObjSym)) (seen (map str i64)) (errs (list str))) -> (list str)
-    (if (null ws) (reverse errs)
-      (let ((nm (oe/objsym-name (car ws))))
+    (if (null ws) (reverse errs) (let ((nm (oe/objsym-name (car ws))))
         (check-missing-ro (cdr ws) seen
                           (if (null (map-get seen nm)) (cons (cat "a64_audit: missing certified .rodata symbol: " nm) errs) errs)))))
 
   ;; Scan `cnt` little-endian signed 32-bit integers from `.rodata` bytes `bs` at `off`, returning `(min . max)`.
   (def- scan-ro-i32-range ((bs str) (off i64) (cnt i64) (i i64) (lo i64) (hi i64)) -> (? (pair i64 i64))
-    (if (fx>= i cnt)
-      (cons lo hi)
-      (let* ((p (fx+ off (fx* i 4)))
-             (u (fxor (byte bs p)
+    (if (fx>= i cnt) (cons lo hi) (let* ((p (fx+ off (fx* i 4))) (u (fxor (byte bs p)
                       (fxor (fxshl (byte bs (fx+ p 1)) 8)
                             (fxor (fxshl (byte bs (fx+ p 2)) 16)
                                   (fxshl (byte bs (fx+ p 3)) 24)))))
@@ -236,8 +201,7 @@
   ;; Derive certified non-negative `[min, max]` ranges directly from the audited object's `.rodata` bytes strictly for `KConst` `EI32` `Lconst_<name>` symbols (never `EI16`; missing/truncated/negative omitted).
   (def decode-ro-i32-ranges ((p sc/Program) (syms (list od/DecSym)) (ro-sec str) (is-elf bool)
                              (got-bs str) (acc (map str (pair i64 i64)))) -> (map str (pair i64 i64))
-    (if (null syms) acc
-      (let ((s (car syms)))
+    (if (null syms) acc (let ((s (car syms)))
         (if (or (not (equal (od/decsym-sec-name s) ro-sec)) (not (fx= (od/decsym-bind s) 0)))
           (decode-ro-i32-ranges p (cdr syms) ro-sec is-elf got-bs acc)
           (let ((nm (cfg/norm-sym (od/decsym-name s) is-elf)))
@@ -245,16 +209,14 @@
               (let ((r (ir/kernel-find-region (sc/program-kernel p) (sub nm 7 (len nm)))))
                 (if (and (not (null r)) (ir/rkind-const-p (ir/region-kind r))
                          (equal (ir/region-elem r) (ir/EI32)))
-                  (let* ((cnt (ir/region-count r))
-                         (nbytes (fx* cnt 4))
+                  (let* ((cnt (ir/region-count r)) (nbytes (fx* cnt 4))
                          (off (od/decsym-offset s))
                          (ok-span (and (fx> cnt 0) (fx>= off 0) (fx= (fxand off 3) 0)
                                        (fx<= (fx+ off nbytes) (len got-bs))
                                        (or (not is-elf) (fx= (od/decsym-size s) nbytes))))
                          (rg (if ok-span (scan-ro-i32-range got-bs off cnt 0 0 0) nil))
                          (acc1 (if (and (not (null rg)) (fx>= (car rg) 0) (fx< (cdr rg) 1073741824))
-                                 (map-put acc nm rg)
-                                 acc)))
+                                 (map-put acc nm rg) acc)))
                     (decode-ro-i32-ranges p (cdr syms) ro-sec is-elf got-bs acc1))
                   (decode-ro-i32-ranges p (cdr syms) ro-sec is-elf got-bs acc)))
               (decode-ro-i32-ranges p (cdr syms) ro-sec is-elf got-bs acc)))))))
@@ -262,21 +224,16 @@
   ;; Verify all relocations in `rels` target `.text`/`__TEXT,__text`, use closed types/flags, and reference verified rodata symbol indices.
   (def- audit-reloc-table ((rels (list od/DecReloc)) (is-elf bool) (tlen i64) (ro-idx (map i64 str))
                            (errs (list str))) -> (list str)
-    (if (null rels) (reverse errs)
-      (let* ((r (car rels))
-             (sec (od/decreloc-sec-name r))
-             (off (od/decreloc-offset r))
-             (rt (od/decreloc-rtype r))
+    (if (null rels) (reverse errs) (let* ((r (car rels)) (sec (od/decreloc-sec-name r))
+             (off (od/decreloc-offset r)) (rt (od/decreloc-rtype r))
              (si (od/decreloc-sym-idx r))
              (sn (cfg/norm-sym (od/decreloc-sym-name r) is-elf))
-             (rnm (map-get ro-idx si))
-             (want-sec (if is-elf ".text" "__TEXT,__text"))
+             (rnm (map-get ro-idx si)) (want-sec (if is-elf ".text" "__TEXT,__text"))
              (ok-rt (if is-elf
                       (and (fx= (od/decreloc-addend r) 0) (or (fx= rt 275) (fx= rt 277)))
                       (and (od/decreloc-extern-p r) (fx= (od/decreloc-rlen r) 2)
                            (or (and (fx= rt 3) (od/decreloc-pcrel r))
-                               (and (fx= rt 4) (not (od/decreloc-pcrel r)))))))
-             (e (cond
+                               (and (fx= rt 4) (not (od/decreloc-pcrel r))))))) (e (cond
                   ((not (equal sec want-sec)) (cat "a64_audit: relocation in non-text section: " sec))
                   ((or (fx< off 0) (fx> off (fx- tlen 4)) (not (fx= (fxand off 3) 0)))
                    (cat "a64_audit: relocation offset out of text bounds: " (str off)))
@@ -284,7 +241,7 @@
                   ((or (null rnm) (not (equal rnm sn)))
                    (cat "a64_audit: relocation targets non-rodata or unknown symbol index #" (str si) " ('" sn "') at " (str off)))
                   (t ""))))
-        (audit-reloc-table (cdr rels) is-elf tlen ro-idx (if (equal e "") errs (cons e errs))))))
+        (audit-reloc-table (cdr rels) is-elf tlen ro-idx (add-err errs e)))))
 
   ;; ---- Symbol Scope, Function Spans & Exact Entry Binding ----
 
@@ -312,8 +269,7 @@
 
   ;; Fill Mach-O symbol sizes from consecutive sorted offsets up to `tlen`.
   (def- fill-macho-sizes ((xs (list FnSpan)) (tlen i64) (acc (list FnSpan))) -> (list FnSpan)
-    (if (null xs) (reverse acc)
-      (let* ((s (car xs))
+    (if (null xs) (reverse acc) (let* ((s (car xs))
              (nxt (if (null (cdr xs)) tlen (FnSpan-offset (car (cdr xs)))))
              (sz (fx- nxt (FnSpan-offset s))))
         (fill-macho-sizes (cdr xs) tlen (cons (make-FnSpan (FnSpan-name s) (FnSpan-role s) (FnSpan-offset s) sz) acc)))))
@@ -322,8 +278,7 @@
   (def- check-span-cover ((xs (list FnSpan)) (cur i64) (tlen i64)) -> (? str)
     (if (null xs)
       (if (fx= cur tlen) nil (cat "a64_audit: .text symbols do not cover full section (" (str cur) " != " (str tlen) ")"))
-      (let ((s (car xs)))
-        (cond
+      (let ((s (car xs))) (cond
           ((not (fx= (FnSpan-offset s) cur))
            (cat "a64_audit: gap or overlap at symbol " (FnSpan-name s)))
           ((or (fx<= (FnSpan-size s) 0) (not (fx= (fxand (FnSpan-size s) 3) 0)))
@@ -336,64 +291,46 @@
            (txt-sec (if is-elf ".text" "__TEXT,__text"))
            (ro-sec (if is-elf ".rodata" "__TEXT,__const"))
            (r (collect-text-syms (od/decobj-syms obj) pfx txt-sec ro-sec is-elf nil nil nil))
-           (spans0 (sort-spans (car r) nil))
-           (seen (car (cdr r)))
-           (e1 (cdr (cdr r)))
+           (spans0 (sort-spans (car r) nil)) (seen (car (cdr r))) (e1 (cdr (cdr r)))
            (spans (if is-elf spans0 (fill-macho-sizes spans0 (len (od/decobj-text obj)) nil)))
            (e2 (check-missing-abi (abi-suffixes) pfx seen nil))
            (ec (check-span-cover spans 0 (len (od/decobj-text obj))))
-           (e3 (if (null ec) nil (list ec))))
-      (cons spans (append e1 (append e2 e3)))))
+           (e3 (if (null ec) nil (list ec)))) (cons spans (append e1 (append e2 e3)))))
 
   ;; Walk all decoded symbols checking zero undefs/abs/stabs, hidden exported scope, and exact ABI names.
   (def- collect-text-syms ((syms (list od/DecSym)) (pfx str) (txt-sec str) (ro-sec str) (is-elf bool)
                            (spans (list FnSpan)) (seen (list str)) (errs (list str)))
       -> (pair (list FnSpan) (pair (list str) (list str)))
     (if (null syms) (cons spans (cons seen (reverse errs)))
-      (let* ((s (car syms)) (raw (od/decsym-name s)) (sn (od/decsym-sec-name s)))
-        (cond
-          ((od/decsym-undef-p s)
-           (collect-text-syms (cdr syms) pfx txt-sec ro-sec is-elf spans seen
-                              (cons (cat "a64_audit: undefined symbol forbidden: " raw) errs)))
-          ((or (od/decsym-abs-p s) (od/decsym-stab-p s))
-           (collect-text-syms (cdr syms) pfx txt-sec ro-sec is-elf spans seen
-                              (cons (cat "a64_audit: ABS or STAB symbol forbidden: " raw) errs)))
-          ((equal sn ro-sec) (collect-text-syms (cdr syms) pfx txt-sec ro-sec is-elf spans seen errs))
-          ((not (equal sn txt-sec))
-           (collect-text-syms (cdr syms) pfx txt-sec ro-sec is-elf spans seen
-                              (cons (cat "a64_audit: symbol in unexpected section " sn ": " raw) errs)))
-          ((and is-elf (equal raw "$x") (fx= (od/decsym-bind s) 0) (fx= (od/decsym-offset s) 0) (fx= (od/decsym-size s) 0))
-           (collect-text-syms (cdr syms) pfx txt-sec ro-sec is-elf spans seen errs))
-          (t
-           (let* ((nm (cfg/norm-sym raw is-elf))
-                  (has-pfx (and (fx> (len nm) (len pfx)) (equal (sub nm 0 (len pfx)) pfx)))
-                  (role (if has-pfx (sub nm (len pfx) (len nm)) ""))
-                  (ok-role (and has-pfx (not (null (member role (abi-suffixes)))))))
-             (cond
-               ((not (fx= (od/decsym-bind s) 1))
-                (collect-text-syms (cdr syms) pfx txt-sec ro-sec is-elf spans seen
-                                   (cons (cat "a64_audit: unexpected local .text symbol: " raw) errs)))
-               ((not (fx= (od/decsym-vis s) 2))
-                (collect-text-syms (cdr syms) pfx txt-sec ro-sec is-elf spans seen
-                                   (cons (cat "a64_audit: exported ABI symbol must be hidden/private-extern: " raw) errs)))
-               ((and is-elf (not (fx= (od/decsym-stype s) 2)))
-                (collect-text-syms (cdr syms) pfx txt-sec ro-sec is-elf spans seen
-                                   (cons (cat "a64_audit: exported .text symbol must be STT_FUNC: " raw) errs)))
-               ((not ok-role)
-                (collect-text-syms (cdr syms) pfx txt-sec ro-sec is-elf spans seen
-                                   (cons (cat "a64_audit: unexpected exported ABI symbol: " raw) errs)))
-               ((not (null (member role seen)))
-                (collect-text-syms (cdr syms) pfx txt-sec ro-sec is-elf spans seen
-                                   (cons (cat "a64_audit: duplicate ABI symbol: " nm) errs)))
-               (t
-                (collect-text-syms (cdr syms) pfx txt-sec ro-sec is-elf
-                                   (cons (make-FnSpan nm role (od/decsym-offset s) (od/decsym-size s)) spans)
-                                   (cons role seen) errs)))))))))
+      (let* ((s (car syms)) (raw (od/decsym-name s)) (sn (od/decsym-sec-name s))
+             (nm (cfg/norm-sym raw is-elf))
+             (has-pfx (and (fx> (len nm) (len pfx)) (equal (sub nm 0 (len pfx)) pfx)))
+             (role (if has-pfx (sub nm (len pfx) (len nm)) ""))
+             (skip (or (equal sn ro-sec)
+                       (and is-elf (equal sn txt-sec) (equal raw "$x") (fx= (od/decsym-bind s) 0)
+                            (fx= (od/decsym-offset s) 0) (fx= (od/decsym-size s) 0))))
+             (e (cond
+                  ((od/decsym-undef-p s) (cat "a64_audit: undefined symbol forbidden: " raw))
+                  ((or (od/decsym-abs-p s) (od/decsym-stab-p s))
+                   (cat "a64_audit: ABS or STAB symbol forbidden: " raw)) (skip "")
+                  ((not (equal sn txt-sec)) (cat "a64_audit: symbol in unexpected section " sn ": " raw))
+                  ((not (fx= (od/decsym-bind s) 1)) (cat "a64_audit: unexpected local .text symbol: " raw))
+                  ((not (fx= (od/decsym-vis s) 2))
+                   (cat "a64_audit: exported ABI symbol must be hidden/private-extern: " raw))
+                  ((and is-elf (not (fx= (od/decsym-stype s) 2)))
+                   (cat "a64_audit: exported .text symbol must be STT_FUNC: " raw))
+                  ((not (and has-pfx (not (null (member role (abi-suffixes))))))
+                   (cat "a64_audit: unexpected exported ABI symbol: " raw))
+                  ((not (null (member role seen))) (cat "a64_audit: duplicate ABI symbol: " nm))
+                  (t "")))) (if (and (equal e "") (not skip))
+          (collect-text-syms (cdr syms) pfx txt-sec ro-sec is-elf
+                             (cons (make-FnSpan nm role (od/decsym-offset s) (od/decsym-size s)) spans)
+                             (cons role seen) errs)
+          (collect-text-syms (cdr syms) pfx txt-sec ro-sec is-elf spans seen (add-err errs e))))))
 
   ;; Verify all 18 ABI suffixes appeared in `seen`.
   (def- check-missing-abi ((sufs (list str)) (pfx str) (seen (list str)) (errs (list str))) -> (list str)
-    (if (null sufs) (reverse errs)
-      (let ((sf (car sufs)))
+    (if (null sufs) (reverse errs) (let ((sf (car sufs)))
         (check-missing-abi (cdr sufs) pfx seen
                            (if (null (member sf seen)) (cons (cat "a64_audit: missing required ABI symbol " pfx sf) errs) errs)))))
 
@@ -401,11 +338,8 @@
 
   ;; Evaluate a pure getter body (`movz`/`movk` into `r0` with strictly ascending `hw` followed by `ret x30`), rejecting 61-bit fixnum wraparound when `hw == 3` and `imm16 >= 4096`. Returns `(pair ok val)`.
   (def- eval-getter-insns ((v (vec dec/A64Insn)) (i i64) (n i64) (is-u64 bool) (last-hw i64) (acc i64))
-      -> (pair bool i64)
-    (if (fx>= i n) (cons nil 0)
-      (match (at v i)
-        ((dec/AIMovImm kd sf rd im hw)
-         (cond
+      -> (pair bool i64) (if (fx>= i n) (cons nil 0) (match (at v i)
+        ((dec/AIMovImm kd sf rd im hw) (cond
            ((or (not (fx= rd 0)) (not (fx= sf (if is-u64 1 0)))) (cons nil 0))
            ((and (fx= kd 0) (fx< last-hw 0) (fx= hw 0)) (eval-getter-insns v (fx+ i 1) n is-u64 0 im))
            ((and (fx= kd 1) (fx>= last-hw 0) (fx> hw last-hw) (fx<= hw (if is-u64 3 1))
@@ -418,8 +352,7 @@
 
   ;; Return `(pair is-getter (pair is-u64 expected-val))` for ABI suffix `role`.
   (def- getter-spec ((p sc/Program) (role str)) -> (pair bool (pair bool i64))
-    (let ((k (sc/program-kernel p)) (lay (sc/program-layout p)))
-      (cond
+    (let ((k (sc/program-kernel p)) (lay (sc/program-layout p))) (cond
         ((equal role "_abi_version") (cons t (cons nil (sc/ABI-VERSION))))
         ((equal role "_layout_hash") (cons t (cons t (lay/layout-hash lay))))
         ((equal role "_slab_bytes") (cons t (cons nil (lay/layout-slab-bytes lay))))
@@ -437,8 +370,7 @@
            (ci (ir/kernel-chans-in k)) (co (ir/kernel-chans-out k))
            (has-p (fx> (len (sc/program-params p)) 0))
            (has-t (fx> (len (sc/program-tables p)) 0))
-           (has-b (fx> (len (sc/program-banks p)) 0))
-           (has-ro (fx> (len ro-syms) 0)))
+           (has-b (fx> (len (sc/program-banks p)) 0)) (has-ro (fx> (len ro-syms) 0)))
       (cond
         ((equal role "_prefault")
          (if (and (av/a64flowres-saw-hdr-check fr) (or (not has-ro) (av/a64flowres-saw-ro-read fr))
@@ -451,8 +383,7 @@
          (if (and (av/a64flowres-saw-magic fr) (av/a64flowres-saw-init fr)
                   (av/a64flowres-prod-st fr) (av/a64flowres-cons-st fr) (av/a64flowres-pos-st fr))
            nil (list (cat nm ": init body must write magic, release-zero prod/cons/pos, and publish init"))))
-        ((equal role "_param_set")
-         (if (and (av/a64flowres-saw-hdr-check fr)
+        ((equal role "_param_set") (if (and (av/a64flowres-saw-hdr-check fr)
                   (or (not has-p) (and (av/a64flowres-saw-pm fr) (av/a64flowres-saw-param-wr fr)))
                   (not (av/a64flowres-host-data-rd fr)) (not (av/a64flowres-host-coeffs-rd fr)))
            nil (list (cat nm ": param_set body does not match certified parameter-set role"))))
@@ -485,72 +416,50 @@
   ;; Audit all 18 decoded ABI functions (`audit-fn-cfg` + getter body check or `audit-fn-flow` + role check).
   (def- audit-all-fns ((spans (list FnSpan)) (obj od/DecObj) (is-elf bool) (ro-syms (map str i64))
                        (ro-idx (map i64 str)) (ro-i32 (map str (pair i64 i64))) (p sc/Program)
-                       (errs (list str))) -> (list str)
-    (if (null spans)
-      errs
-      (let* ((sp (car spans))
-             (nm (FnSpan-name sp))
-             (role (FnSpan-role sp))
-             (off (FnSpan-offset sp))
-             (sz (FnSpan-size sp))
+                       (errs (list str))) -> (list str) (if (null spans) errs
+      (let* ((sp (car spans)) (nm (FnSpan-name sp)) (role (FnSpan-role sp))
+             (off (FnSpan-offset sp)) (sz (FnSpan-size sp))
              (fb (sub (od/decobj-text obj) off (fx+ off sz)))
              (ci (cfg/audit-fn-cfg nm role fb off is-elf (od/decobj-rels obj) ro-idx p))
-             (gs (getter-spec p role))
-             (fe
-               (cond
+             (gs (getter-spec p role)) (fe (cond
                  ((car gs)
                   (let ((ev (eval-getter-insns (cfg/cfginfo-insns ci) 0 (cfg/cfginfo-n ci) (car (cdr gs)) -1 0)))
-                    (if (and (car ev) (fx= (cdr ev) (cdr (cdr gs))))
-                      nil
+                    (if (and (car ev) (fx= (cdr ev) (cdr (cdr gs)))) nil
                       (list (cat nm ": getter body does not return certified constant " (str (cdr (cdr gs))))))))
                  ((not (null (cfg/cfginfo-errs ci))) nil)
-                 (t
-                  (let ((fr (af/audit-fn-flow nm role ci ro-syms ro-i32 p)))
+                 (t (let ((fr (af/audit-fn-flow nm role ci ro-syms ro-i32 p)))
                     (append (av/a64flowres-errs fr) (audit-entry-role nm role fr p ro-syms)))))))
         (audit-all-fns (cdr spans) obj is-elf ro-syms ro-idx ro-i32 p (append errs (append (cfg/cfginfo-errs ci) fe))))))
 
   ;; Shared direct-object audit body after format-specific decoding and shell verification.
   (def- audit-direct-obj ((p sc/Program) (obj od/DecObj) (is-elf bool) (shell-errs (list str))) -> (list str)
-    (let* ((ra (audit-rodata p obj is-elf))
-           (ro-syms (car ra))
-           (ro-idx (car (cdr ra)))
-           (e-ro (cdr (cdr ra)))
-           (ro-sec (if is-elf ".rodata" "__TEXT,__const"))
+    (let* ((ra (audit-rodata p obj is-elf)) (ro-syms (car ra)) (ro-idx (car (cdr ra)))
+           (e-ro (cdr (cdr ra))) (ro-sec (if is-elf ".rodata" "__TEXT,__const"))
            (ro-i32 (decode-ro-i32-ranges p (od/decobj-syms obj) ro-sec is-elf (od/decobj-rodata obj) (map)))
            (e-rel (audit-reloc-table (od/decobj-rels obj) is-elf (len (od/decobj-text obj)) ro-idx nil))
-           (ts (audit-text-syms p obj is-elf))
-           (spans (car ts))
-           (e-sym (cdr ts))
+           (ts (audit-text-syms p obj is-elf)) (spans (car ts)) (e-sym (cdr ts))
            (e-fns (if (not (null e-sym)) nil (audit-all-fns spans obj is-elf ro-syms ro-idx ro-i32 p nil))))
       (append shell-errs (append e-ro (append e-rel (append e-sym e-fns))))))
 
   ;; Run the full decoded section 6.5 and section 6.6 audit on a direct AArch64 ELF64 (`ET_REL`) object.
   (def audit-a64-elf ((p sc/Program) (bytes str)) -> (list str)
-    (let ((pvs (sc/program-violations p))
-          (k (sc/program-kernel p)))
-      (cond
+    (let ((pvs (sc/program-violations p)) (k (sc/program-kernel p))) (cond
         ((not (null pvs)) (list (cat "a64_audit: invalid program: " (car pvs))))
         ((not (ir/kernel-fused k)) (list "a64_audit: direct AArch64 NEON requires the fused floating-point profile"))
-        (t
-         (match (od/decode-elf64-reloc bytes)
+        (t (match (od/decode-elf64-reloc bytes)
            ((res/Err m) (list (cat "a64_audit: ELF64 decode failed: " m)))
-           ((res/Ok obj)
-            (let* ((want-al (buf/ro-align (rt/ro-pack-runtime-tables p)))
+           ((res/Ok obj) (let* ((want-al (buf/ro-align (rt/ro-pack-runtime-tables p)))
                    (e-sh (audit-elf-secs (od/decobj-secs obj) want-al nil nil)))
               (audit-direct-obj p obj t e-sh))))))))
 
   ;; Run the full decoded section 6.5 and section 6.6 audit on a direct `arm64` Mach-O (`MH_OBJECT`) object.
   (def audit-a64-macho ((p sc/Program) (platform i64) (bytes str)) -> (list str)
-    (let ((pvs (sc/program-violations p))
-          (k (sc/program-kernel p)))
-      (cond
+    (let ((pvs (sc/program-violations p)) (k (sc/program-kernel p))) (cond
         ((not (null pvs)) (list (cat "a64_audit: invalid program: " (car pvs))))
         ((not (ir/kernel-fused k)) (list "a64_audit: direct AArch64 NEON requires the fused floating-point profile"))
-        (t
-         (match (od/decode-macho64-reloc bytes)
+        (t (match (od/decode-macho64-reloc bytes)
            ((res/Err m) (list (cat "a64_audit: Mach-O decode failed: " m)))
-           ((res/Ok obj)
-            (let* ((want-al (buf/ro-align (rt/ro-pack-runtime-tables p)))
+           ((res/Ok obj) (let* ((want-al (buf/ro-align (rt/ro-pack-runtime-tables p)))
                    (e-sh (audit-macho-shell obj platform want-al)))
               (audit-direct-obj p obj nil e-sh))))))))
 
@@ -564,14 +473,13 @@
              (wx (and (not (fx= (fxand fl 1) 0)) (not (fx= (fxand fl 4) 0))))
              (bad-uw (or (equal nm ".eh_frame") (equal nm ".eh_frame_hdr") (equal nm ".rela.eh_frame")
                          (equal nm ".ARM.exidx") (equal nm ".ARM.extab") (equal nm ".gcc_except_table")))
-             (e (cond
-                  (wx (cat "a64_c11_audit: writable+executable ELF section: " nm))
+             (e (cond (wx (cat "a64_c11_audit: writable+executable ELF section: " nm))
                   (bad-uw (cat "a64_c11_audit: forbidden unwind section in C11 object: " nm))
                   ((and (equal nm ".note.GNU-stack") (not (fx= (fxand fl 4) 0)))
                    "a64_c11_audit: executable .note.GNU-stack forbidden")
                   (t ""))))
         (audit-c11-elf-secs (cdr secs) (or has-gnustk (and (equal nm ".note.GNU-stack") (equal e "")))
-                            (if (equal e "") errs (cons e errs))))))
+                            (add-err errs e)))))
 
   ;; Check C11 Mach-O sections: zero `__TEXT,__eh_frame`, zero `__DATA` code, allows optional `__LD,__compact_unwind` per §6.5.
   (def- audit-c11-macho-secs ((secs (list od/DecSec)) (errs (list str))) -> (list str)
@@ -585,13 +493,11 @@
                    (cat "a64_c11_audit: forbidden unwind section in C11 Mach-O: " nm))
                   ((and (not (equal seg "__TEXT")) (not (equal nm "__LD,__compact_unwind")))
                    (cat "a64_c11_audit: unexpected non-__TEXT section in C11 Mach-O: " nm))
-                  (t ""))))
-        (audit-c11-macho-secs (cdr secs) (if (equal e "") errs (cons e errs))))))
+                  (t "")))) (audit-c11-macho-secs (cdr secs) (add-err errs e)))))
 
   ;; Check C11 symbol table: zero undefs, zero unexpected global/weak symbols, exact 18 hidden ABI symbols present.
   (def- audit-c11-syms ((syms (list od/DecSym)) (pfx str) (is-elf bool) (seen (list str)) (errs (list str)))
-      -> (list str)
-    (if (null syms)
+      -> (list str) (if (null syms)
       (append (reverse errs) (check-missing-abi (abi-suffixes) pfx seen nil))
       (let* ((s (car syms)) (raw (od/decsym-name s)) (nm (cfg/norm-sym raw is-elf)))
         (cond
@@ -611,9 +517,7 @@
 
   ;; Scan every executable section `(name . bytes)` in `esecs` against section 6.5 C11 forbidden instructions.
   (def- audit-c11-all-exec ((esecs (list (pair str str))) (errs (list str))) -> (list str)
-    (if (null esecs)
-      (reverse errs)
-      (let* ((ep (car esecs))
+    (if (null esecs) (reverse errs) (let* ((ep (car esecs))
              (ie (dec/a64-c11-text-forbidden-err (cdr ep))))
         (audit-c11-all-exec (cdr esecs)
                             (if (null ie) errs (cons (cat "a64_c11_audit (" (car ep) "): " ie) errs))))))
@@ -622,8 +526,7 @@
   (def audit-a64-c11-elf ((p sc/Program) (bytes str)) -> (list str)
     (match (od/decode-elf64-reloc bytes)
       ((res/Err m) (list (cat "a64_c11_audit: ELF64 decode failed: " m)))
-      ((res/Ok obj)
-       (let* ((pfx (ir/kernel-name (sc/program-kernel p)))
+      ((res/Ok obj) (let* ((pfx (ir/kernel-name (sc/program-kernel p)))
               (e-sec (audit-c11-elf-secs (od/decobj-secs obj) nil nil))
               (e-sym (audit-c11-syms (od/decobj-syms obj) pfx t nil nil))
               (e-ins (audit-c11-all-exec (od/decobj-exec-secs obj) nil)))
@@ -633,8 +536,7 @@
   (def audit-a64-c11-macho ((p sc/Program) (platform i64) (bytes str)) -> (list str)
     (match (od/decode-macho64-reloc bytes)
       ((res/Err m) (list (cat "a64_c11_audit: Mach-O decode failed: " m)))
-      ((res/Ok obj)
-       (let* ((pfx (ir/kernel-name (sc/program-kernel p)))
+      ((res/Ok obj) (let* ((pfx (ir/kernel-name (sc/program-kernel p)))
               (rm (req-minos platform))
               (e-bv (if (and (fx>= rm 0) (fx= (od/decobj-platform obj) platform) (fx>= (od/decobj-minos obj) rm))
                       nil (list "a64_c11_audit: Mach-O LC_BUILD_VERSION platform/minos mismatch")))

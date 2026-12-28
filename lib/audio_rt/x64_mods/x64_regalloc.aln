@@ -6,8 +6,7 @@
 ;;; `r8..r11` (reserving `rax/rcx/rdx/rsi/rdi` for temps/idiv/shifts and `rbx/r12..r15` for ABI roles),
 ;;; recycling dead registers at exact last-use statement indices and reusing 16-byte stack spill slots.
 (module audio_rt.x64_regalloc
-  (export
-    LocSlot make-locslot locslot-is-reg locslot-idx locslot-ty
+  (export LocSlot make-locslot locslot-is-reg locslot-idx locslot-ty
     LocPool lp-new lp-alloc lp-alloc-cap lp-alloc-caps lp-alloc-spill lp-alloc-tmp-vreg lp-free-vreg
     lp-free lp-free-list lp-reset-to lp-max-spills lp-used-vregs lp-used-v-mask
     lp-free-vregs lp-free-vregs-cap lp-free-gregs lp-free-gregs-cap
@@ -22,22 +21,20 @@
   (import common_util :as _cu)
 
   ;; Allocated storage for one IR `SLet` local or loop counter. `is-reg`: `t` -> register number in `idx` (`8..11` for int/mask, `4..13` for float/vec); `is-reg`: `nil` -> 16-byte stack spill slot index (`rsp + loc-base + idx * 16`).
-  (struct LocSlot
-    (is-reg bool)
-    (idx i64)
-    (ty ir/Ty))
+  (struct LocSlot (is-reg bool) (idx i64) (ty ir/Ty))
 
   ;; Bitmask-backed register and spill-slot pool tracked across a function.
   ;; `used-g`: 4-bit mask of live GPR locals (`bit k` -> `r[8 + k]`, `k in 0..3`).
   ;; `used-v`: 10-bit mask of live XMM locals (`bit k` -> `xmm[4 + k]`, `k in 0..9`).
   ;; `used-s`: currently live 16-byte spill slot indices (`>= 0`).
   ;; `max-s` / `max-v`: monotonic high-water counts across the entire function.
-  (struct LocPool
-    (used-g i64)
-    (used-v i64)
-    (used-s (list i64))
-    (max-s i64)
-    (max-v i64))
+  (struct LocPool (used-g i64) (used-v i64) (used-s (list i64)) (max-s i64) (max-v i64))
+
+  ;; Clamp `n` into `[0, hi]`, the shape of every pool cap.
+  (def- clamp0 ((n i64) (hi i64)) -> i64 (cond ((fx> n hi) hi) ((fx< n 0) 0) (t n)))
+
+  ;; Larger of two high-water marks.
+  (def- imax ((a i64) (b i64)) -> i64 (if (fx> a b) a b))
 
   ;; Fresh empty `LocPool`.
   (def lp-new () -> LocPool (make-LocPool 0 0 nil 0 0))
@@ -58,8 +55,7 @@
       (make-LocPool (LocPool-used-g base) (LocPool-used-v base) (LocPool-used-s base) ms mv)))
 
   ;; Number of currently free XMM registers in `lp` within cap `cap` (`0..12`: `xmm4..xmm15`).
-  (def lp-free-vregs-cap ((lp LocPool) (cap i64)) -> i64
-    (let ((c (cond ((fx> cap 12) 12) ((fx< cap 0) 0) (t cap))))
+  (def lp-free-vregs-cap ((lp LocPool) (cap i64)) -> i64 (let ((c (clamp0 cap 12)))
       (rc/count-free-bits (LocPool-used-v lp) 0 c 0)))
 
   ;; Number of currently free XMM registers in `lp` (out of 10: `xmm4..xmm13`).
@@ -72,8 +68,7 @@
   (def- greg-to-bit ((reg i64)) -> i64 (if (fx= reg 15) 4 (fx- reg 8)))
 
   ;; Number of currently free GPR registers in `lp` within cap `gcap` (`4` = `r8..r11`, `5` = `r8..r11, r15`).
-  (def lp-free-gregs-cap ((lp LocPool) (gcap i64)) -> i64
-    (let ((c (cond ((fx> gcap 5) 5) ((fx< gcap 0) 0) (t gcap))))
+  (def lp-free-gregs-cap ((lp LocPool) (gcap i64)) -> i64 (let ((c (clamp0 gcap 5)))
       (rc/count-free-bits (LocPool-used-g lp) 0 c 0)))
 
   ;; Number of currently free GPR registers in `lp` (out of 4: `r8..r11`).
@@ -81,55 +76,35 @@
 
   ;; Borrow a free XMM register from `lp` within `cap` (`0..12`) for expression eval, or `-1` if none free.
   (def lp-alloc-tmp-vreg ((lp LocPool) (cap i64)) -> (pair i64 LocPool)
-    (let* ((c (cond ((fx> cap 12) 12) ((fx< cap 0) 0) (t cap)))
-           (uv (LocPool-used-v lp))
-           (bit (rc/first-free-bit uv 0 c)))
-      (if (fx< bit 0) (cons -1 lp)
-        (let* ((uv1 (fxor uv (fxshl 1 bit)))
-               (mv (LocPool-max-v lp))
-               (mv1 (if (fx> (fx+ bit 1) mv) (fx+ bit 1) mv)))
+    (let* ((c (clamp0 cap 12)) (uv (LocPool-used-v lp))
+           (bit (rc/first-free-bit uv 0 c))) (if (fx< bit 0) (cons -1 lp)
+        (let* ((uv1 (fxor uv (fxshl 1 bit))) (mv (LocPool-max-v lp))
+               (mv1 (imax (fx+ bit 1) mv)))
           (cons (fx+ 4 bit) (make-LocPool (LocPool-used-g lp) uv1 (LocPool-used-s lp) (LocPool-max-s lp) mv1))))))
 
   ;; Release a single borrowed XMM register `r` (`4..15`) back to `lp`.
-  (def lp-free-vreg ((lp LocPool) (r i64)) -> LocPool
-    (if (or (fx< r 4) (fx> r 15)) lp
+  (def lp-free-vreg ((lp LocPool) (r i64)) -> LocPool (if (or (fx< r 4) (fx> r 15)) lp
       (LocPool-with-used-v lp (fxand (LocPool-used-v lp) (fxxor -1 (fxshl 1 (fx- r 4)))))))
 
   ;; Allocate a dedicated stack spill slot (size `slot-stride`: 16 or 32 bytes) for `ty` when evicting an outer GPR.
   (def lp-alloc-spill ((lp LocPool) (ty ir/Ty)) -> (pair LocSlot LocPool)
-    (let* ((us (LocPool-used-s lp))
-           (ms (LocPool-max-s lp))
-           (si (rc/first-free-slot us 0))
-           (ms1 (if (fx> (fx+ si 1) ms) (fx+ si 1) ms)))
+    (let* ((us (LocPool-used-s lp)) (ms (LocPool-max-s lp))
+           (si (rc/first-free-slot us 0)) (ms1 (imax (fx+ si 1) ms)))
       (cons (make-LocSlot nil si ty)
             (make-LocPool (LocPool-used-g lp) (LocPool-used-v lp) (cons si us) ms1 (LocPool-max-v lp)))))
 
   ;; Allocate a register up to XMM cap `max-v` (`0..12`) and GPR cap `max-g` (`4`=`r8..r11`, `5`=`+r15`), else spill.
   (def lp-alloc-caps ((lp LocPool) (ty ir/Ty) (max-v i64) (max-g i64)) -> (pair LocSlot LocPool)
-    (let ((is-fp (ir/ty-vreg-p ty))
-          (cap-v (cond ((fx> max-v 12) 12) ((fx< max-v 0) 0) (t max-v)))
-          (cap-g (cond ((fx> max-g 5) 5) ((fx< max-g 0) 0) (t max-g)))
-          (ug (LocPool-used-g lp))
-          (uv (LocPool-used-v lp))
-          (us (LocPool-used-s lp))
-          (ms (LocPool-max-s lp))
-          (mv (LocPool-max-v lp)))
-      (if is-fp
-        (let ((bit (rc/first-free-bit uv 0 cap-v)))
-          (if (fx>= bit 0)
-            (let* ((uv1 (fxor uv (fxshl 1 bit)))
-                   (mv1 (if (fx> (fx+ bit 1) mv) (fx+ bit 1) mv)))
+    (let ((is-fp (ir/ty-vreg-p ty)) (cap-v (clamp0 max-v 12)) (cap-g (clamp0 max-g 5))
+          (ug (LocPool-used-g lp)) (uv (LocPool-used-v lp)) (us (LocPool-used-s lp))
+          (ms (LocPool-max-s lp)) (mv (LocPool-max-v lp))) (if is-fp
+        (let ((bit (rc/first-free-bit uv 0 cap-v))) (if (fx>= bit 0)
+            (let* ((uv1 (fxor uv (fxshl 1 bit))) (mv1 (imax (fx+ bit 1) mv)))
               (cons (make-LocSlot t (fx+ 4 bit) ty) (make-LocPool ug uv1 us ms mv1)))
-            (let* ((si (rc/first-free-slot us 0))
-                   (ms1 (if (fx> (fx+ si 1) ms) (fx+ si 1) ms)))
-              (cons (make-LocSlot nil si ty) (make-LocPool ug uv (cons si us) ms1 mv)))))
-        (let ((bit (rc/first-free-bit ug 0 cap-g)))
-          (if (fx>= bit 0)
+          (lp-alloc-spill lp ty))) (let ((bit (rc/first-free-bit ug 0 cap-g))) (if (fx>= bit 0)
             (cons (make-LocSlot t (gbit-to-reg bit) ty)
                   (make-LocPool (fxor ug (fxshl 1 bit)) uv us ms mv))
-            (let* ((si (rc/first-free-slot us 0))
-                   (ms1 (if (fx> (fx+ si 1) ms) (fx+ si 1) ms)))
-              (cons (make-LocSlot nil si ty) (make-LocPool ug uv (cons si us) ms1 mv))))))))
+          (lp-alloc-spill lp ty))))))
 
   ;; Allocate a register up to XMM cap `max-v` (clamped to `0..12`), else allocate a 16-byte stack spill slot.
   (def lp-alloc-cap ((lp LocPool) (ty ir/Ty) (max-v i64)) -> (pair LocSlot LocPool)
@@ -139,17 +114,11 @@
   (def lp-alloc ((lp LocPool) (ty ir/Ty)) -> (pair LocSlot LocPool) (lp-alloc-caps lp ty 10 4))
 
   ;; Release `sl` back to `lp` (never reduces high-water `max-s` or `max-v`; ignores remat slots `idx < 0`).
-  (def lp-free ((lp LocPool) (sl LocSlot)) -> LocPool
-    (let ((ty (LocSlot-ty sl))
-          (idx (LocSlot-idx sl))
-          (ug (LocPool-used-g lp))
-          (uv (LocPool-used-v lp))
-          (us (LocPool-used-s lp))
-          (ms (LocPool-max-s lp))
-          (mv (LocPool-max-v lp)))
+  (def lp-free ((lp LocPool) (sl LocSlot)) -> LocPool (let ((ty (LocSlot-ty sl))
+          (idx (LocSlot-idx sl)) (ug (LocPool-used-g lp)) (uv (LocPool-used-v lp))
+          (us (LocPool-used-s lp)) (ms (LocPool-max-s lp)) (mv (LocPool-max-v lp)))
       (cond
-        ((LocSlot-is-reg sl)
-         (if (ir/ty-vreg-p ty)
+        ((LocSlot-is-reg sl) (if (ir/ty-vreg-p ty)
            (make-LocPool ug (fxand uv (fxxor -1 (fxshl 1 (fx- idx 4)))) us ms mv)
            (make-LocPool (fxand ug (fxxor -1 (fxshl 1 (greg-to-bit idx)))) uv us ms mv)))
         ((fx< idx 0) lp)
@@ -162,16 +131,14 @@
   ;; ---- Structured Liveness (Last-Use Analysis) ----
 
   ;; Compute map `stmt-index -> last-use-stmt-index` for every `SLet` in `ss`.
-  (def compute-last-use ((ss (list ir/Stmt))) -> (map i64 i64)
-    (rc/compute-last-use ss))
+  (def compute-last-use ((ss (list ir/Stmt))) -> (map i64 i64) (rc/compute-last-use ss))
 
   ;; Compute last-use map for hoisted statement list `hs` consumed by `body-ss`.
   (def compute-last-use-ext ((hs (list ir/Stmt)) (body-ss (list ir/Stmt))) -> (map i64 i64)
     (rc/compute-last-use-ext hs body-ss))
 
   ;; Return conservative exact `(peak-vregs . peak-gregs)` needed by `ss` under last-use recycling.
-  (def stmts-peak-regs ((ss (list ir/Stmt))) -> (pair i64 i64)
-    (rc/stmts-peak-regs ss))
+  (def stmts-peak-regs ((ss (list ir/Stmt))) -> (pair i64 i64) (rc/stmts-peak-regs ss))
 
   ;; Collect top `cap` hottest `TF32x4` splat bit patterns in `ss` (excluding `skip-m`, score `>= min-s`).
   (def collect-v4-consts ((ss (list ir/Stmt)) (skip-m (map i64 i64)) (cap i64) (min-s i64)) -> (list i64)
@@ -182,8 +149,7 @@
     (rc/nested-uses ss 0 shadow (map)))
 
   ;; True when `sl` occupies a physical GPR register (`r8..r11`, `r15`).
-  (def- gpr-reg-slot-p ((sl LocSlot)) -> bool
-    (and (LocSlot-is-reg sl)
+  (def- gpr-reg-slot-p ((sl LocSlot)) -> bool (and (LocSlot-is-reg sl)
          (not (ir/ty-float-p (LocSlot-ty sl))) (not (ir/ty-vector-p (LocSlot-ty sl)))))
 
   ;; Record `(nm . sl)` as live owner of its physical GPR bit (`0..4`) in `go` when `sl` is a GPR register slot (`O(1)`).
@@ -193,27 +159,17 @@
   ;; Update `go` after `(SLet nm ty e)` in `O(1)`: fresh GPR alloc binds `nm`, copy-alias (`src-alias`) marks the shared physical GPR non-evictable (`""`), and dest-coalescing (`coal-dnm`) preserves its live target owner.
   (def gowners-after-slet ((go (map i64 (pair str LocSlot))) (lp LocPool) (env (map str LocSlot))
                            (env-next (map str LocSlot)) (nm str) (e ir/Expr)) -> (map i64 (pair str LocSlot))
-    (if-some (sl (map-get env-next nm))
-      (if (not (gpr-reg-slot-p sl))
-        go
+    (if-some (sl (map-get env-next nm)) (if (not (gpr-reg-slot-p sl)) go
         (let ((bit (greg-to-bit (LocSlot-idx sl))))
           (if (fx= (fxand (LocPool-used-g lp) (fxshl 1 bit)) 0)
-            (map-put go bit (cons nm sl))
-            (let ((is-alias
-                    (match e
-                      ((ir/XVar src)
-                        (if-some (ssl (map-get env src))
-                          (same-slot-p ssl sl)
-                          nil))
-                      (_ nil))))
-              (if is-alias (map-put go bit (cons "" sl)) go)))))
-      go))
+            (map-put go bit (cons nm sl)) (let ((is-alias (match e
+                      ((ir/XVar src) (if-some (ssl (map-get env src))
+                          (same-slot-p ssl sl) nil))
+                      (_ nil)))) (if is-alias (map-put go bit (cons "" sl)) go))))) go))
 
   ;; Remove evicted physical GPR bits in `evs` from `go` (`O(|evs|) <= 5`).
   (def gowners-unbind-evs ((go (map i64 (pair str LocSlot))) (evs (list (pair str LocSlot))))
-      -> (map i64 (pair str LocSlot))
-    (if (null evs) go
-      (let ((sl (cdr (car evs))))
+      -> (map i64 (pair str LocSlot)) (if (null evs) go (let ((sl (cdr (car evs))))
         (gowners-unbind-evs (if (gpr-reg-slot-p sl) (map-del go (greg-to-bit (LocSlot-idx sl))) go) (cdr evs)))))
 
   ;; Seed initial `gowners` map (`bit 0..4 -> (nm . sl)`, or `("" . sl)` when aliased) from `env` via unordered `map-fold`.
@@ -227,15 +183,11 @@
   ;; Scan physical GPR bits `bit..4` (`<= 5` iterations, strict O(1)) for up to `limit` live evictable outer GPR locals.
   (def- find-evict-bits ((bit i64) (go (map i64 (pair str LocSlot))) (used-g i64) (used (map str bool))
                          (skip str) (limit i64) (acc (list (pair str LocSlot)))) -> (list (pair str LocSlot))
-    (if (or (fx>= bit 5) (fx<= limit 0)) (reverse acc)
-      (let ((next-acc
-              (if (fx= (fxand used-g (fxshl 1 bit)) 0) acc
-                (if-some (p (map-get go bit))
+    (if (or (fx>= bit 5) (fx<= limit 0)) (reverse acc) (let ((next-acc
+              (if (fx= (fxand used-g (fxshl 1 bit)) 0) acc (if-some (p (map-get go bit))
                   (let ((k (car p)) (sl (cdr p)))
                     (if (and (not (equal k "")) (not (equal k skip)) (not (map-has used k)))
-                      (cons (cons k sl) acc)
-                      acc))
-                  acc))))
+                      (cons (cons k sl) acc) acc)) acc))))
         (find-evict-bits (fx+ bit 1) go used-g used skip
                          (if (eq next-acc acc) limit (fx- limit 1)) next-acc))))
 
@@ -248,16 +200,11 @@
 
   ;; Simulate live GPR count over `ss` treating `xmasks` vars as XMM (not GPR), returning exact peak GPRs.
   (def- peak-g-no-xm ((ss (list ir/Stmt)) (idx i64) (lu (map i64 i64)) (xm (map str i64))
-                      (cur-g i64) (pg i64) (fg (map i64 i64))) -> i64
-    (if (null ss) pg
-      (let* ((st (car ss))
-             (r (match st
-                  ((ir/SLet nm ty _)
-                   (let ((is-g (and (not (ir/ty-vreg-p ty))
-                                    (null (map-get xm nm)))))
-                     (if is-g
-                       (let* ((end-i (or (map-get lu idx) idx))
-                              (cg1 (fx+ cur-g 1)))
+                      (cur-g i64) (pg i64) (fg (map i64 i64))) -> i64 (if (null ss) pg
+      (let* ((st (car ss)) (r (match st
+                  ((ir/SLet nm ty _) (let ((is-g (and (not (ir/ty-vreg-p ty))
+                                    (null (map-get xm nm))))) (if is-g
+                       (let* ((end-i (or (map-get lu idx) idx)) (cg1 (fx+ cur-g 1)))
                          (cons cg1 (cons (rc/rmax pg cg1) (rc/map-inc fg end-i 1))))
                        (cons cur-g (cons pg fg)))))
                   ((ir/SIf _ th el)
@@ -265,8 +212,7 @@
                      (cons cur-g (cons (rc/rmax pg (fx+ cur-g sub-g)) fg))))
                   ((or (ir/SFor _ _ body) (ir/SLoopExit _ _ _ body))
                    (cons cur-g (cons (rc/rmax pg (fx+ cur-g (fx+ 1 (cdr (stmts-peak-regs body))))) fg)))
-                  (_ (cons cur-g (cons pg fg)))))
-             (fg1 (cdr (cdr r)))
+                  (_ (cons cur-g (cons pg fg))))) (fg1 (cdr (cdr r)))
              (cg2 (fx- (car r) (or (map-get fg1 idx) 0))))
         (peak-g-no-xm (cdr ss) (fx+ idx 1) lu xm cg2 (car (cdr r)) fg1))))
 
@@ -276,19 +222,15 @@
 
   ;; Count XMM `SLet`s in `hs` whose last use extends into `body` (`lu >= len(hs)`).
   (def- count-live-out-v ((ss (list ir/Stmt)) (idx i64) (n i64) (lu (map i64 i64)) (acc i64)) -> i64
-    (if (null ss) acc
-      (let ((inc (match (car ss)
-                   ((ir/SLet _ ty _)
-                    (if (and (ir/ty-vreg-p ty)
-                             (fx>= (or (map-get lu idx) idx) n))
-                      1 0))
+    (if (null ss) acc (let ((inc (match (car ss)
+                   ((ir/SLet _ ty _) (if (and (ir/ty-vreg-p ty)
+                             (fx>= (or (map-get lu idx) idx) n)) 1 0))
                    (_ 0))))
         (count-live-out-v (cdr ss) (fx+ idx 1) n lu (fx+ acc inc)))))
 
   ;; Number of XMM variables defined in `hs` that remain live into `body`.
   (def stmts-live-out-vregs ((hs (list ir/Stmt)) (body (list ir/Stmt))) -> i64
-    (let ((n (len hs)))
-      (count-live-out-v hs 0 n (compute-last-use-ext hs body) 0)))
+    (let ((n (len hs))) (count-live-out-v hs 0 n (compute-last-use-ext hs body) 0)))
 
   ;; ---- Variable Mutation, Use & Float-Mask XMM-Residency Helpers ----
 
@@ -296,24 +238,21 @@
   (def expr-uses-var-p ((e ir/Expr) (nm str)) -> bool (ih/expr-uses-var-p e nm t))
 
   ;; True when any statement in `ss` mutates `nm` via `SSet` (stopping if shadowed by `SLet nm`).
-  (def stmts-mutates-var-p ((ss (list ir/Stmt)) (nm str)) -> bool
-    (cond
+  (def stmts-mutates-var-p ((ss (list ir/Stmt)) (nm str)) -> bool (cond
       ((null ss) nil)
       ((match (car ss) ((ir/SLet v _ _) (equal v nm)) (_ nil)) nil)
       ((stmt-mutates-var-p (car ss) nm) t)
       (t (stmts-mutates-var-p (cdr ss) nm))))
 
   ;; True when statement `st` mutates the outer `nm`, directly or in a nested body that does not rebind it.
-  (def- stmt-mutates-var-p ((st ir/Stmt) (nm str)) -> bool
-    (match st
+  (def- stmt-mutates-var-p ((st ir/Stmt) (nm str)) -> bool (match st
       ((ir/SSet v _) (equal v nm))
       ((ir/SIf _ th el) (or (stmts-mutates-var-p th nm) (stmts-mutates-var-p el nm)))
       ((or (ir/SFor vn _ body) (ir/SLoopExit vn _ _ body)) (and (not (equal vn nm)) (stmts-mutates-var-p body nm)))
       (_ nil)))
 
   ;; True when `nm` is mutated by `SSet` in the first `rem` statements of `ss`.
-  (def stmts-mutated-in-range-p ((ss (list ir/Stmt)) (rem i64) (nm str)) -> bool
-    (cond
+  (def stmts-mutated-in-range-p ((ss (list ir/Stmt)) (rem i64) (nm str)) -> bool (cond
       ((or (null ss) (fx<= rem 0)) nil)
       ((stmt-mutates-var-p (car ss) nm) t)
       (t (stmts-mutated-in-range-p (cdr ss) (fx- rem 1) nm))))
@@ -327,40 +266,39 @@
       (t (stmts-mutated-before-lu-p (cdr rest) (fx- span 1) nm))))
 
   ;; Remove `nm` from `cands` if `nm` is used outside a width-matched scalar-float `XSelect` mask position.
-  (def- disqualify-expr ((e ir/Expr) (cands (map str i64))) -> (map str i64)
-    (match e
+  (def- disqualify-expr ((e ir/Expr) (cands (map str i64))) -> (map str i64) (match e
       ((ir/XVar nm) (if (not (null (map-get cands nm))) (map-del cands nm) cands))
       ((ir/XSelect ty m a b)
        (let* ((want-w (cond ((equal ty (ir/TF32)) 32) ((equal ty (ir/TF64)) 64) (t 0)))
-              (ok-m (and (fx> want-w 0)
-                         (match m
+              (ok-m (and (fx> want-w 0) (match m
                            ((ir/XVar nm) (fx= (or (map-get cands nm) 0) want-w))
-                           (_ nil))))
-              (c1 (if ok-m cands (disqualify-expr m cands))))
+                           (_ nil)))) (c1 (if ok-m cands (disqualify-expr m cands))))
          (disqualify-expr b (disqualify-expr a c1))))
       (_ (ir/fold-sub (x cands) e (disqualify-expr x cands)))))
 
   ;; Disqualify candidates mutated by `SSet`, shadowed in nested scopes, or used outside matching `XSelect` masks.
   (def- disqualify-stmts ((ss (list ir/Stmt)) (nested bool) (cands (map str i64))) -> (map str i64)
-    (if (null ss) cands
-      (let* ((st (car ss))
-             (c0 (match st
+    (if (null ss) cands (let* ((st (car ss)) (c0 (match st
                    ((ir/SLet nm _ _) (if nested (map-del cands nm) cands))
                    ((or (ir/SSet nm _) (ir/SFor nm _ _) (ir/SLoopExit nm _ _ _)) (map-del cands nm))
-                   (_ cands))))
-        (disqualify-stmts (cdr ss) nested
+                   (_ cands)))) (disqualify-stmts (cdr ss) nested
           (ir/fold-stmt st c0 e (disqualify-expr e c0) b (disqualify-stmts b t c0))))))
+
+  ;; Mask width of a `TMask` float compare, or 0 when `e` is not one.
+  (def- mask-width ((ty ir/Ty) (e ir/Expr)) -> i64 (if (equal ty (ir/TMask))
+      (match e ((ir/XFCmp _ mty _ _) (cond ((equal mty (ir/TF32)) 32) ((equal mty (ir/TF64)) 64) (t 0))) (_ 0))
+      0))
+
+  ;; Candidates after one top-level binding: a duplicate disqualifies `nm`, a mask compare records its width.
+  (def- mask-cands-add ((cands (map str i64)) (dup bool) (nm str) (ty ir/Ty) (e ir/Expr)) -> (map str i64)
+    (let ((w (mask-width ty e)))
+      (cond (dup (map-del cands nm)) ((fx> w 0) (map-put cands nm w)) (t cands))))
 
   ;; Collect top-level `SLet nm TMask (XFCmp _ (TF32|TF64) _ _)` candidates (`nm -> 32|64`, disqualifying duplicates).
   (def- collect-xmm-mask-cands ((ss (list ir/Stmt)) (seen (map str bool)) (cands (map str i64))) -> (map str i64)
-    (if (null ss) cands
-      (match (car ss)
-        ((ir/SLet nm ty e)
-         (let* ((dup (or (map-get seen nm) nil))
-                (w (if (equal ty (ir/TMask))
-                     (match e ((ir/XFCmp _ mty _ _) (cond ((equal mty (ir/TF32)) 32) ((equal mty (ir/TF64)) 64) (t 0))) (_ 0))
-                     0))
-                (c1 (cond (dup (map-del cands nm)) ((fx> w 0) (map-put cands nm w)) (t cands))))
+    (if (null ss) cands (match (car ss)
+        ((ir/SLet nm ty e) (let* ((dup (or (map-get seen nm) nil))
+                (c1 (mask-cands-add cands dup nm ty e)))
            (collect-xmm-mask-cands (cdr ss) (map-put seen nm t) c1)))
         (_ (collect-xmm-mask-cands (cdr ss) seen cands)))))
 
@@ -381,42 +319,32 @@
       (map-fold (lambda ((acc (map str i64)) (k str) (v i64)) -> (map str i64) (um-or acc k v)) a b)))
 
   ;; Record XMM-mask use flags (`1=sel32, 2=sel64, 4=other`) for every `XVar` referenced in `e`.
-  (def- xm-expr-uses ((e ir/Expr) (um (map str i64))) -> (map str i64)
-    (match e
+  (def- xm-expr-uses ((e ir/Expr) (um (map str i64))) -> (map str i64) (match e
       ((ir/XVar nm) (um-or um nm 4))
       ((ir/XSelect ty m a b)
        (let* ((want (cond ((equal ty (ir/TF32)) 1) ((equal ty (ir/TF64)) 2) (t 0)))
               (um1 (if (fx> want 0)
                      (match m ((ir/XVar nm) (um-or um nm want)) (_ (xm-expr-uses m um)))
-                     (xm-expr-uses m um))))
-         (xm-expr-uses b (xm-expr-uses a um1))))
+                     (xm-expr-uses m um)))) (xm-expr-uses b (xm-expr-uses a um1))))
       (_ (ir/fold-sub (x um) e (xm-expr-uses x um)))))
 
   ;; Single-pass bottom-up scanner over `ss` producing `(um . (next-bid . xm-map))` in exact pre-order `bid` lockstep.
   (def- precompute-xm-stmts ((ss (list ir/Stmt)) (seen (map str bool)) (cands (map str i64))
                              (um (map str i64)) (nbid i64) (xm-acc (map i64 (map str i64))))
       -> (pair (map str bool) (pair (map str i64) (pair (map str i64) (pair i64 (map i64 (map str i64))))))
-    (if (null ss)
-      (cons seen (cons cands (cons um (cons nbid xm-acc))))
-      (match (car ss)
-        ((ir/SLet nm ty e)
-         (let* ((dup (map-has seen nm))
-                (w (if (equal ty (ir/TMask))
-                     (match e ((ir/XFCmp _ mty _ _) (cond ((equal mty (ir/TF32)) 32) ((equal mty (ir/TF64)) 64) (t 0))) (_ 0))
-                     0))
-                (c1 (cond (dup (map-del cands nm)) ((fx> w 0) (map-put cands nm w)) (t cands))))
+    (if (null ss) (cons seen (cons cands (cons um (cons nbid xm-acc)))) (match (car ss)
+        ((ir/SLet nm ty e) (let* ((dup (map-has seen nm))
+                (c1 (mask-cands-add cands dup nm ty e)))
            (precompute-xm-stmts (cdr ss) (map-put seen nm t) c1 (xm-expr-uses e um) nbid xm-acc)))
         ((ir/SSet nm e)
          (precompute-xm-stmts (cdr ss) seen cands (xm-expr-uses e (um-or um nm 4)) nbid xm-acc))
         ((ir/SStore _ _ _ v) (precompute-xm-stmts (cdr ss) seen cands (xm-expr-uses v um) nbid xm-acc))
-        ((ir/SIf c th el)
-         (let* ((um0 (xm-expr-uses c um))
+        ((ir/SIf c th el) (let* ((um0 (xm-expr-uses c um))
                 (rt (precompute-xm-block th nbid xm-acc))
                 (re (precompute-xm-block el (car (cdr rt)) (cdr (cdr rt))))
                 (um1 (um-merge-s2l (um-merge-s2l um0 (car rt)) (car re))))
            (precompute-xm-stmts (cdr ss) seen cands um1 (car (cdr re)) (cdr (cdr re)))))
-        ((ir/SFor vn _ body)
-         (let* ((rb (precompute-xm-block body nbid xm-acc))
+        ((ir/SFor vn _ body) (let* ((rb (precompute-xm-block body nbid xm-acc))
                 (um1 (um-or (um-merge-s2l um (car rb)) vn 4)))
            (precompute-xm-stmts (cdr ss) seen cands um1 (car (cdr rb)) (cdr (cdr rb)))))
         ((ir/SLoopExit vn _ test body)
@@ -439,8 +367,7 @@
                              (map) c0)))
            (xm2 (if (fx= (len surv) 0) xm1 (map-put xm1 bid surv)))
            (um-out (map-fold (lambda ((acc (map str i64)) (nm str) (_ bool)) -> (map str i64) (um-or acc nm 4))
-                             um seen)))
-      (cons um-out (cons nb1 xm2))))
+                             um seen))) (cons um-out (cons nb1 xm2))))
 
   ;; Single-pass O(N log^2 N) precomputation of `bid -> (nm -> 32|64)` XMM-mask maps across all blocks in `ss`.
   (def precompute-xmm-masks ((ss (list ir/Stmt))) -> (map i64 (map str i64))
@@ -465,12 +392,10 @@
       (t (slot-freed-before-p pf (fx+ lo 1) hi target))))
 
   ;; Return first dying XMM/YMM register slot in `sls`.
-  (def first-dying-vreg ((sls (list LocSlot))) -> (? LocSlot)
-    (cond
+  (def first-dying-vreg ((sls (list LocSlot))) -> (? LocSlot) (cond
       ((null sls) nil)
       ((and (LocSlot-is-reg (car sls))
-            (let ((ty (LocSlot-ty (car sls)))) (ir/ty-vreg-p ty)))
-       (car sls))
+            (let ((ty (LocSlot-ty (car sls)))) (ir/ty-vreg-p ty))) (car sls))
       (t (first-dying-vreg (cdr sls)))))
 
   ;; Remove `target` from `sls`.
@@ -482,18 +407,21 @@
 
   ;; True when any variable in `ks` aliased to `target` in `env` is mutated in `rest` within `span` statements.
   (def any-alias-mutated-p ((ks (list str)) (env (map str LocSlot)) (target LocSlot)
-                            (rest (list ir/Stmt)) (span i64)) -> bool
-    (cond
+                            (rest (list ir/Stmt)) (span i64)) -> bool (cond
       ((null ks) nil)
       ((if-some (sl (map-get env (car ks)))
          (and (same-slot-p sl target) (stmts-mutated-before-lu-p rest span (car ks)))
          nil) t)
       (t (any-alias-mutated-p (cdr ks) env target rest span))))
 
+  ;; True when variable `v` is mapped to `target` in `env`.
+  (def- var-slot-p ((env (map str LocSlot)) (v str) (target LocSlot)) -> bool
+    (if-some (sl (map-get env v)) (same-slot-p sl target) nil))
+
   ;; True when `IExpr` references any variable mapped to `LocSlot` `target` in `env`.
   (def- iexpr-uses-slot-p ((ix ir/IExpr) (env (map str LocSlot)) (target LocSlot)) -> bool
     (match ix
-      ((ir/IVar v) (if-some (sl (map-get env v)) (same-slot-p sl target) nil))
+      ((ir/IVar v) (var-slot-p env v target))
       ((ir/IAdd a b) (or (iexpr-uses-slot-p a env target) (iexpr-uses-slot-p b env target)))
       ((or (ir/IMulc _ a) (ir/IMask _ a) (ir/IClamp _ _ a)) (iexpr-uses-slot-p a env target))
       (_ nil)))
@@ -501,19 +429,17 @@
   ;; True when `Expr` references any variable mapped to `LocSlot` `target` in `env`.
   (def- expr-uses-slot-p ((e ir/Expr) (env (map str LocSlot)) (target LocSlot)) -> bool
     (match e
-      ((ir/XVar v) (if-some (sl (map-get env v)) (same-slot-p sl target) nil))
+      ((ir/XVar v) (var-slot-p env v target))
       ((or (ir/XIdx ix) (ir/XLoad _ _ ix) (ir/XBlockIn _ ix)) (iexpr-uses-slot-p ix env target))
       (_ (ir/any-sub-p x e (expr-uses-slot-p x env target)))))
 
   ;; True when statement `st` is simple and neither references nor mutates `nm`, `dnm`, or any alias of `dsl`.
   (def- stmt-indep-of-p ((st ir/Stmt) (nm str) (dnm str) (env (map str LocSlot)) (dsl LocSlot)) -> bool
     (match st
-      ((ir/SLet v _ e)
-       (and (not (equal v nm)) (not (equal v dnm))
+      ((ir/SLet v _ e) (and (not (equal v nm)) (not (equal v dnm))
             (not (expr-uses-var-p e nm)) (not (expr-uses-slot-p e env dsl))))
-      ((ir/SSet v e)
-       (and (not (equal v nm)) (not (equal v dnm))
-            (not (if-some (sl (map-get env v)) (same-slot-p sl dsl) nil))
+      ((ir/SSet v e) (and (not (equal v nm)) (not (equal v dnm))
+            (not (var-slot-p env v dsl))
             (not (expr-uses-var-p e nm)) (not (expr-uses-slot-p e env dsl))))
       ((ir/SStore _ _ ix v)
        (and (not (expr-uses-var-p (ir/XIdx ix) nm)) (not (iexpr-uses-slot-p ix env dsl))
@@ -522,8 +448,7 @@
 
   ;; True when all `k` statements in `ss` are independent of `nm`, `dnm`, and any alias of `dsl`.
   (def- stmts-indep-prefix-p ((ss (list ir/Stmt)) (k i64) (nm str) (dnm str)
-                              (env (map str LocSlot)) (dsl LocSlot)) -> bool
-    (cond
+                              (env (map str LocSlot)) (dsl LocSlot)) -> bool (cond
       ((fx<= k 0) t)
       ((null ss) nil)
       ((stmt-indep-of-p (car ss) nm dnm env dsl) (stmts-indep-prefix-p (cdr ss) (fx- k 1) nm dnm env dsl))
@@ -534,13 +459,8 @@
                           (span i64) (env (map str LocSlot))) -> str
     (if (or (fx< span 1) (fx> span 4) (fx> span (len rest))) ""
       (match (nth (fx- span 1) rest)
-        ((ir/SSet dnm (ir/XVar v2))
-         (if (equal nm v2)
-           (if-some (dsl (map-get env dnm))
-             (if (and (equal (LocSlot-ty dsl) ty)
-                      (not (expr-uses-slot-p e env dsl))
-                      (stmts-indep-prefix-p rest (fx- span 1) nm dnm env dsl))
-               dnm "")
-             "")
-           ""))
+        ((ir/SSet dnm (ir/XVar v2)) (if (equal nm v2) (if-some (dsl (map-get env dnm))
+             (if (and (equal (LocSlot-ty dsl) ty) (not (expr-uses-slot-p e env dsl))
+                      (stmts-indep-prefix-p rest (fx- span 1) nm dnm env dsl)) dnm "")
+             "") ""))
         (_ "")))))
