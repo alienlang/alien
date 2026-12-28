@@ -1,0 +1,932 @@
+;;; Cross-format parity through the live CPU IO registry. Exact byte checks catch
+;;; changes to NaN payloads, signed zero, and other bits that numeric equality misses.
+;;; Run from the repo root: build/alien-run --lib-dir lib tests/ml/run_ml_tests.aln rt_aln
+
+(import cpu.rt_iface :as rt)
+(import io.bulk_io :as bulk)
+(import io.checkpoint :as ck)
+(import io.dlpack :as dl)
+(import io.gguf :as gg)
+(import io.register :as io)
+(import io.tokenizer_io :as tok)
+(import io.wire_codec :as wire)
+(import sh :as sh)
+(import str :as s)
+
+(extern-c process-id "getpid" () -> i32)
+(extern-c probe-shm "shm_open" ((name c-str) (flags i32) (mode u32)) -> i32)
+(extern-c close-fd "close" ((fd i32)) -> i32)
+(extern-c errno-location "__errno_location" () -> c-ptr)
+
+;; A registry and session, plus two counters: distinct assertions first, then the individual byte
+;; comparisons that back them. Folding the second number into the first would say more about the size
+;; of the fixtures than it does about the suite.
+(struct Env (reg rt/VerbRegistry) (st rt/RtState) (dir str) (count i64))
+
+;; The independent expected contents of a tensor at every hop.
+(struct Spec (name str) (dt i64) (shape (list i64)) (raw str))
+
+;; Traverse case rows in order, propagating the effects of the case body.
+(def- (visit a !e) ((f (fn (a) bool !e)) (xs (list a))) -> bool (!dyn !e)
+  (or (null xs) (and (funcall f (car xs)) (visit f (cdr xs)))))
+
+;; The case's last verb may return nil even when it succeeds.
+(defmacro dolist (binding &rest body)
+  `(visit (lambda (,(car binding)) ,@body t) ,(cadr binding)))
+
+;; Return a structured success or fail with the runtime diagnostic.
+(def- need ((r (pair sym any)) (what str)) -> any
+  (if (eq (car r) 'ok) (cdr r)
+    (error (cat what ": " (rt/rterr-code (cdr r)) ": " (rt/rterr-msg (cdr r))))))
+
+;; Bump one of the two counters.
+(def- bump ((e Env) (off i64) (n i64)) -> bool !ffi
+  (ffi-write-i64 (env-count e) off (fx+ (ffi-read-i64-fx (env-count e) off) n))
+  t)
+
+;; Count a named assertion, aborting on the first failure.
+(def- check ((e Env) (what str) (ok bool)) -> bool !ffi
+  (if ok (bump e 0 1) (error (cat "FAIL: " what))))
+
+;; Compare both values and show them on a mismatch.
+(def- same ((e Env) (what str) (want any) (got any)) -> bool !ffi
+  (check e (if (equal want got) what (cat what ": expected " (format-sexp want) ", got " (format-sexp got)))
+    (equal want got)))
+
+;; Verify the exact structured error, not merely a falsy return value.
+(def- reject ((e Env) (what str) (code str) (r (pair sym any))) -> bool !ffi
+  (same e (cat what ": error code") code (if (eq (car r) 'err) (rt/rterr-code (cdr r)) "unexpected success")))
+
+;; Keep a byte-level diagnostic for the first difference, even if a digest collides. These go in the
+;; per-byte counter rather than the assertion one, since a bigger fixture doesn't prove more things.
+(def- byte-checks ((e Env) (what str) (want str) (got str) (i i64)) -> bool !ffi
+  (if (fx= i (len want)) t
+    (progn
+      (if (fx= (byte want i) (byte got i)) (bump e 8 1)
+        (error (cat "FAIL: " what ": byte " (str i) ": expected " (str (byte want i))
+                    ", got " (str (byte got i)))))
+      (byte-checks e what want got (fx+ i 1)))))
+
+;; Verify bytes and the digests used to compare payloads across format boundaries.
+(def- same-bytes ((e Env) (what str) (want str) (got str)) -> bool !ffi
+  (same e (cat what ": length") (len want) (len got))
+  (byte-checks e what want got 0)
+  (check e (cat what ": SHA-256") (equal (sha256 want) (sha256 got)))
+  (same e (cat what ": IEEE CRC32") (crc32-ieee-str 0 want 0 (len want)) (crc32-ieee-str 0 got 0 (len got))))
+
+;; Count descriptors before and after an operation; enumeration overhead is the same both times.
+(def- fd-count () -> i64 !fs-ro (length (sys-readdir "/proc/self/fd")))
+
+;; Start a fresh state, including for the independently executed SHM peer.
+(def- new-env ((dir str)) -> Env (!ffi !dyn !try)
+  (let* ((reg (io/register-io-verbs! (rt/verb-registry-new))) (st (rt/rt-state-new 1))
+         (count (need (rt/rt-host-alloc! st 16) "allocate assertion counters")))
+    (ffi-write-i64 count 0 0)
+    (ffi-write-i64 count 8 0)
+    (make-env reg st dir count)))
+
+;; Release live IO resources before destroying the state, also on assertion failure.
+(def- destroy! ((e Env)) -> i64 !ffi
+  (let* ((st (env-st e)) (closed (io/io-teardown-all! st))
+         (freed (rt/rt-host-free! st (env-count e))) (gone (rt/rt-state-destroy! st)))
+    (need closed "final IO teardown")
+    (need freed "free assertion counter")
+    (if (fx= gone 0) 0 (error "state destruction failed"))))
+
+;; Run direct verbs through the live registry, preserving status for negative cases.
+(def- call ((e Env) (verb str) (args (list str))) -> (pair sym any) (!ffi !dyn)
+  (rt/verb-dispatch (env-reg e) (env-st e) verb args))
+
+;; Unwrap a direct verb result; handle-bearing verbs can use hdl to normalize IDs.
+(def- run ((e Env) (verb str) (args (list str))) -> any (!ffi !dyn) (need (call e verb args) verb))
+
+;; Normalize both numeric and string handles without capturing a runtime-private ID layout.
+(def- hdl ((e Env) (verb str) (args (list str))) -> str (!ffi !dyn)
+  (let ((v (run e verb args))) (if (stringp v) v (str v))))
+
+;; Execute the registry's bulk plan using the caller's file capabilities.
+(def- bcall ((e Env) (verb str) (args (list str))) -> (pair sym any) (!ffi !dyn !fs !fs-ro)
+  (bulk/run-bulk-io! (env-st e) (run e verb args)))
+
+;; Execute the registry's checkpoint plan using the caller's file capabilities.
+(def- crun ((e Env) (verb str) (args (list str))) -> any (!ffi !dyn !fs !fs-ro !io !try)
+  (need (ck/run-checkpoint! (env-st e) (run e verb args)) verb))
+
+;; Tokenizer commands thread an explicit context, unlike the direct verbs.
+(def- tcall ((ctx tok/TokenizerIo) (e Env) (verb str) (args (list str)))
+  -> (pair tok/TokenizerIo (pair sym any)) (!ffi !dyn !fs !fs-ro !try)
+  (tok/run-tokenizer-io! ctx (env-st e) (run e verb args)))
+
+;; Read bytes only from a resolved nonempty slot.
+(def- slot-bytes ((x rt/TensorSlot)) -> str !ffi
+  (let ((n (rt/tensorslot-nbytes x))) (if (fx= n 0) "" (ffi-read-str (rt/tensorslot-host-ptr x) n))))
+
+;; Resolve a tensor using the public state contract.
+(def- slot ((e Env) (h str)) -> rt/TensorSlot !ffi (need (rt/rt-tensor-get (env-st e) (int h)) "tensor lookup"))
+
+;; Allocate an owning source from known bytes.
+(def- upload ((e Env) (sp Spec)) -> str !ffi
+  (str (rt/tensorslot-handle
+    (need (rt/rt-tensor-alloc-from-bytes! (env-st e) (spec-dt sp) (spec-shape sp) (spec-raw sp)) "upload"))))
+
+;; Allocate a fresh destination with the expected metadata, but no fixture bytes.
+(def- dest ((e Env) (dt i64) (shape (list i64))) -> str !ffi
+  (str (rt/tensorslot-handle (need (rt/rt-tensor-alloc! (env-st e) dt shape nil) "allocate destination"))))
+
+;; Free an owning slot and check that the old handle no longer resolves.
+(def- release! ((e Env) (h str)) -> bool !ffi
+  (need (rt/rt-tensor-free! (env-st e) (int h)) "free tensor")
+  (reject e "released tensor" "ERR_NOT_FOUND" (rt/rt-tensor-get (env-st e) (int h))))
+
+;; Check dtype, shape, element count and every bit against the pre-IO fixture.
+(def- same-slot ((e Env) (hop str) (sp Spec) (x rt/TensorSlot)) -> bool !ffi
+  (let ((label (cat hop "/" (spec-name sp))))
+    (same e (cat label ": dtype") (spec-dt sp) (rt/tensorslot-dtype x))
+    (same e (cat label ": shape") (spec-shape sp) (rt/tensorslot-shape x))
+    (same e (cat label ": elements") (rt/shape-numel (spec-shape sp)) (rt/tensorslot-numel x))
+    (same-bytes e label (spec-raw sp) (slot-bytes x))))
+
+;; Make a path inside this process's private fixture directory.
+(def- path ((e Env) (name str)) -> str (cat (env-dir e) "/" name))
+
+;; Encode a little-endian uint16 for independent file fixtures.
+(def- le16 ((n i64)) -> str (sub (bytes-u32 n) 0 2))
+
+;; Pack four-byte float lanes straight from the reference values.
+(def- f32 ((x f64)) -> str (bytes-u32 (f64->f32-bits x)))
+
+;; All ten RT dtypes. The floating fixtures explicitly include signed zero, a
+;; subnormal, and a NaN payload; the integer fixtures include high bits and NULs.
+(def- specs () -> (list Spec)
+  (list (make-spec "f32" (rt/DT-F32) '(2 2)
+          (cat (f32 1.25) (bytes-u32 2147483648) (bytes-u32 1) (bytes-u32 2143363909)))
+        (make-spec "f64" (rt/DT-F64) '(4)
+          (cat (bytes-u64 (f64->bits -2.5)) (bytes-u64 9223372036854775808) (bytes-u64 1) (bytes-u64 9221120237041095220)))
+        (make-spec "i32" (rt/DT-I32) '(2 1 2)
+          (cat (bytes-u32 2147483648) (bytes-u32 4294967295) "ABCD" (bytes-byte 0) "EFG"))
+        (make-spec "u32" (rt/DT-U32) '(2) (cat (bytes-u32 4294967295) "ABCD"))
+        (make-spec "i64" (rt/DT-I64) '(1 2) (cat (bytes-u64 9223372036854775808) "aBcDeFgH"))
+        (make-spec "u64" (rt/DT-U64) nil (bytes-u64 18446744073709551615))
+        (make-spec "bool" (rt/DT-BOOL) '(2 3) (cat (bytes-byte 1) (bytes-u32 16842752) (bytes-byte 0)))
+        (make-spec "f16" (rt/DT-F16) '(4) (cat (le16 15360) (le16 32768) (le16 1) (le16 32273)))
+        (make-spec "bf16" (rt/DT-BF16) '(2 2) (cat (le16 49024) (le16 32768) (le16 1) (le16 32713)))
+        (make-spec "u8" (rt/DT-U8) '(7) (cat (bytes-byte 0) "io-42" (bytes-byte 255)))))
+
+;; Each pair binds the pre-IO fixture to the slot currently carrying its bytes.
+(type Tensors (list (pair Spec str)))
+
+;; Upload the independent fixtures in a known, stable order.
+(def- sources ((e Env) (xs (list Spec))) -> Tensors !ffi
+  (if (null xs) nil (cons (cons (car xs) (upload e (car xs))) (sources e (cdr xs)))))
+
+;; Extract the names from the fixtures, not the output of a format's reader.
+(def- names ((xs Tensors)) -> (list str)
+  (if (null xs) nil (cons (spec-name (caar xs)) (names (cdr xs)))))
+
+;; Build a name/handle argument vector for NPZ and GGUF saving.
+(def- named-args ((xs Tensors)) -> (list str)
+  (if (null xs) nil (cons (spec-name (caar xs)) (cons (cdar xs) (named-args (cdr xs))))))
+
+;; Checkpoint order is expressed by handles rather than by tensor names.
+(def- handles ((xs Tensors)) -> (list str)
+  (if (null xs) nil (cons (cdar xs) (handles (cdr xs)))))
+
+;; Save all tensors through the streaming safetensors writer.
+(def- save-st ((e Env) (file str) (xs Tensors)) -> i64 (!ffi !dyn)
+  (let ((w (hdl e "SAFETENSORS_SAVE_BEGIN" (list file))))
+    (dolist (x xs) (run e "SAFETENSORS_SAVE_ADD" (list w (spec-name (car x)) (cdr x))))
+    (int (hdl e "SAFETENSORS_SAVE_COMMIT" (list w)))))
+
+;; Reload the named tensors from either a safetensors file or an NPZ archive.
+(def- reload-named ((e Env) (verb str) (base str) (xs Tensors) (extra (list str))) -> Tensors (!ffi !dyn)
+  (if (null xs) nil
+    (let* ((sp (caar xs)) (h (hdl e verb (cons base (cons (spec-name sp) extra)))))
+      (same-slot e verb sp (slot e h))
+      (cons (cons sp h) (reload-named e verb base (cdr xs) extra)))))
+
+;; Start the conversion chain with a real multi-tensor safetensors file.
+(def- hop-st ((e Env) (xs Tensors)) -> Tensors (!ffi !dyn !fs-ro)
+  (let* ((file (path e "chain.safetensors")) (written (save-st e file xs)))
+    (same e "safetensors bytes written" (len (read-file file)) written)
+    (dolist (x xs) (release! e (cdr x)))
+    (let* ((reply (s/split-ws (run e "ST_OPEN" (list file)))) (id (car reply)))
+      (same e "safetensors tensor count" (str (length xs)) (nth 1 reply))
+      (let ((out (reload-named e "SAFETENSORS_LOAD" id xs '("raw"))))
+        (run e "ST_CLOSE" (list id))
+        out))))
+
+;; Compare each manifest descriptor to its original fixture and to the loaded slot.
+(def- restored ((e Env) (xs Tensors) (ds (list any)) (hs (list i64))) -> Tensors !ffi
+  (if (null xs) nil
+    (let* ((sp (caar xs)) (d (car ds)) (h (str (car hs))) (data (spec-raw sp)))
+      (same e "manifest dtype" (spec-name sp) (get d "dtype"))
+      (same e "manifest shape" (spec-shape sp) (get d "shape"))
+      (same e "manifest nbytes" (len data) (get d "nbytes"))
+      (same e "manifest CRC" (crc32-ieee-str 0 data 0 (len data)) (get d "crc32"))
+      (same-slot e "checkpoint" sp (slot e h))
+      (cons (cons sp h) (restored e (cdr xs) (cdr ds) (cdr hs))))))
+
+;; Checkpoint the safetensors output, discard the originals, and resume from disk.
+(def- hop-checkpoint ((e Env) (xs Tensors)) -> Tensors (!ffi !dyn !fs !fs-ro !io !try)
+  (let* ((file (path e "chain.ckpt")) (meta (cat "adamw" (bytes-byte 0) "lr=0.001" (bytes-byte 255))))
+    (same e "checkpoint tensor count" (length xs) (crun e "CKPT_SAVE" (append (list file "11" "3" meta) (handles xs))))
+    (dolist (x xs) (release! e (cdr x)))
+    (let* ((m (crun e "CKPT_MANIFEST" (list file))) (ds (get m "tensors")))
+      (same e "checkpoint step" 11 (get m "step"))
+      (same e "checkpoint epoch" 3 (get m "epoch"))
+      (same e "checkpoint metadata" meta (get m "optimizer"))
+      (same e "checkpoint descriptor count" (length xs) (length ds))
+      (check e "checkpoint verifies" (crun e "CKPT_VERIFY" (list file)))
+      (let ((hs (get (crun e "CKPT_LOAD" (list file)) "handles")))
+        (same e "checkpoint restored count" (length xs) (length hs))
+        (restored e xs ds hs)))))
+
+;; Exercise a borrowed view without confusing it with a separate owning tensor.
+(def- borrowed! ((e Env) (x (pair Spec str))) -> bool (!ffi !dyn)
+  (let* ((sp (car x)) (src (slot e (cdr x))) (version (if (fx= (fxand (spec-dt sp) 1) 0) "1.0" "0.8"))
+         (id (hdl e "DLPACK_EXPORT" (list (cdr x) version))) (view (run e "DLPACK_IMPORT" (list id)))
+         (vh (rt/tensorslot-handle view)))
+    (same-slot e "DLPack" sp view)
+    (check e "DLPack borrowed flag" (rt/rt-tensor-borrowed? (env-st e) vh))
+    (check e "DLPack aliases the producer" (= (rt/tensorslot-host-ptr view) (rt/tensorslot-host-ptr src)))
+    (run e "DLPACK_RELEASE" (list id))
+    (reject e "released export" "ERR_NOT_FOUND" (call e "DLPACK_IMPORT" (list id)))
+    (reject e "borrowed view pins producer" "ERR_BUSY" (dl/dlpack-free-tensor! (env-st e) (rt/tensorslot-handle src)))
+    (same-bytes e "view remains valid after export release" (spec-raw sp) (slot-bytes (slot e (str vh))))
+    (run e "DLPACK_RELEASE" (list (str vh)))
+    (reject e "released borrowed slot" "ERR_NOT_FOUND" (rt/rt-tensor-get (env-st e) vh))
+    (same-bytes e "producer remains valid after view release" (spec-raw sp) (slot-bytes src))))
+
+;; GGUF has six direct bit-preserving counterparts among the runtime dtype set.
+(def- gguf-native? ((dt i64)) -> bool
+  (or (fx= dt (rt/DT-F32)) (fx= dt (rt/DT-F64)) (fx= dt (rt/DT-I32))
+      (fx= dt (rt/DT-I64)) (fx= dt (rt/DT-F16)) (fx= dt (rt/DT-BF16))))
+
+;; Keep only the native GGUF subset, without taking ownership of any slots.
+(def- gguf-native ((xs Tensors)) -> Tensors
+  (cond ((null xs) nil)
+        ((gguf-native? (spec-dt (caar xs))) (cons (car xs) (gguf-native (cdr xs))))
+        (t (gguf-native (cdr xs)))))
+
+;; Use the checkpoint's live tensors as the GGUF writer's input.
+(def- hop-gguf ((e Env) (xs Tensors)) -> bool (!ffi !dyn)
+  (let* ((pick (gguf-native xs)) (file (path e "chain.gguf")))
+    (run e "GGUF_SAVE" (cons file (named-args pick)))
+    (let ((id (hdl e "GGUF_OPEN" (list file))))
+      (same e "GGUF native names" (names pick) (run e "GGUF_LIST" (list id)))
+      (dolist (x (reload-named e "GGUF_LOAD" id pick nil)) (release! e (cdr x)))
+      (run e "GGUF_CLOSE" (list id))
+      t)))
+
+;; NumPy's native descriptors cover nine of the ten RT dtypes, not BF16.
+(def- hop-npy ((e Env) (xs Tensors)) -> Tensors (!ffi !dyn)
+  (if (null xs) nil
+    (let* ((sp (caar xs)) (h (cdar xs)) (file (path e "chain.npy")))
+      (if (fx= (spec-dt sp) (rt/DT-BF16))
+        (progn
+          (reject e "BF16 has no native NumPy descriptor" "ERR_DTYPE" (call e "NPY_SAVE" (list file h)))
+          (hop-npy e (cdr xs)))
+        (progn
+          (same e "NPY bytes written" (len (spec-raw sp)) (run e "NPY_SAVE" (list file h "3.0")))
+          (let ((info (run e "NPY_INFO" (list file))))
+            (same e "NPY info dtype" (spec-name sp) (get info "dtype"))
+            (same e "NPY info shape" (spec-shape sp) (get info "shape"))
+            (same e "NPY info version" "3.0" (get info "version")))
+          (let ((id (hdl e "NPY_LOAD" (list file))))
+            (same-slot e "NPY" sp (slot e id))
+            (cons (cons sp id) (hop-npy e (cdr xs)))))))))
+
+;; Archive the actual output of another format, and drop it before reloading.
+(def- hop-npz ((e Env) (file str) (xs Tensors)) -> Tensors (!ffi !dyn)
+  (same e "NPZ saved entries" (length xs) (run e "NPZ_SAVE" (cons file (named-args xs))))
+  (dolist (x xs) (release! e (cdr x)))
+  (same e "NPZ keys" (names xs) (run e "NPZ_LIST" (list file)))
+  (reload-named e "NPZ_LOAD" file xs nil))
+
+;; Emit a streamed ZIP64 local member below 4 GiB: bit 3, zero local sizes,
+;; local 0x0001 extra, 64-bit descriptor, and ordinary 32-bit central sizes.
+(def- streamed-zip64 ((npy str) (signature bool) (bad-size bool)) -> str
+  (let* ((name "weights.npy") (n (len npy)) (crc (crc32-ieee-str 0 npy 0 n))
+         (local (cat (bytes-u32 67324752) (le16 45) (le16 8) (le16 0) (bytes-u32 0)
+                     (bytes-u32 0) (bytes-u64 0) (le16 (len name)) (le16 20) name
+                     (le16 1) (le16 16) (bytes-u64 0) (bytes-u64 0) npy
+                     (if signature (bytes-u32 134695760) "") (bytes-u32 crc)
+                     (bytes-u64 (if bad-size (fx+ n 4294967296) n)) (bytes-u64 n)))
+         (central (cat (bytes-u32 33639248) (le16 45) (le16 45) (le16 8) (le16 0) (bytes-u32 0)
+                       (bytes-u32 crc) (bytes-u32 n) (bytes-u32 n) (le16 (len name))
+                       (bytes-u64 0) (bytes-u32 0) (bytes-u32 0) name)))
+    (cat local central (bytes-u32 101010256) (bytes-u32 0) (le16 1) (le16 1)
+         (bytes-u32 (len central)) (bytes-u32 (len local)) (le16 0))))
+
+;; Wrap real NPY output in independently produced signed and bare descriptors.
+(def- zip64! ((e Env) (x (pair Spec str))) -> bool (!ffi !dyn !fs !fs-ro)
+  (let ((npy (path e "stream.npy")) (file (path e "stream.npz")))
+    (run e "NPY_SAVE" (list npy (cdr x)))
+    (let ((raw (read-file npy)))
+      (dolist (signature (list t nil))
+        (write-file file (streamed-zip64 raw signature nil))
+        (same e "streamed ZIP64 directory" '("weights") (run e "NPZ_LIST" (list file)))
+        (let ((h (hdl e "NPZ_LOAD" (list file "weights"))))
+          (same-slot e "streamed ZIP64" (car x) (slot e h))
+          (release! e h)))
+      (write-file file (streamed-zip64 raw t t))
+      (reject e "ZIP64 descriptor high word must be read" "ERR_FORMAT" (call e "NPZ_LOAD" (list file "weights"))))))
+
+;; Emit a GGUF v3 single-tensor directory at a known 64-byte data offset.
+(def- gguf-fixture ((ty i64) (lanes i64) (raw str)) -> str
+  (cat "GGUF" (bytes-u32 3) (bytes-u64 1) (bytes-u64 0)
+       (bytes-u64 1) "x" (bytes-u32 1) (bytes-u64 lanes) (bytes-u32 ty) (bytes-u64 0)
+       (s/repeat (bytes-byte 0) 7) raw))
+
+;; Expected runs in one quant block, independent of the packed bytes.
+(struct Quant (name str) (ty i64) (raw str) (want str))
+
+;; Repeat a known byte to build packed fixture fields.
+(def- octets ((b i64) (n i64)) -> str (s/repeat (bytes-byte b) n))
+
+;; ---- GGUF block fixtures that can tell lanes, groups and blocks apart ----
+;;
+;; A repeated byte can't catch a permuted index, and a single low-bit block can't do much better: a
+;; Q2_K lane holds two bits, so 256 lanes share four codes however the fixture is written. Four blocks
+;; fix that between them. Each block mixes the digits of the lane number differently, each group gets
+;; its own scale and min, and the four decoded values at any one lane position don't occur at any
+;; other position, and neither do its four codes. The suite checks the decoded half of that claim
+;; itself below, rather than trusting this comment. Reversing or rotating lanes, swapping nibbles or
+;; bit planes, reading a mask plane or a scale under the wrong index -- each one lands a wrong value
+;; somewhere, and no two blocks are alike either, so block order matters just as much.
+
+;; Concatenates f over 0..n-1, which is how every packed field and value list here gets built.
+(def- q-join-loop ((i i64) (n i64) (f (fn (i64) str)) (acc (list str))) -> str !dyn
+  (if (fx= i n) (bytes-concat (reverse acc)) (q-join-loop (fx+ i 1) n f (cons (f i) acc))))
+
+;; The concatenation loop with its accumulator filled in.
+(def- q-join ((n i64) (f (fn (i64) str))) -> str !dyn (q-join-loop 0 n f nil))
+
+;; Sums integer fields over 0..n-1, for bit planes and group sums.
+(def- q-sum-loop ((i i64) (n i64) (f (fn (i64) i64)) (acc i64)) -> i64 !dyn
+  (if (fx= i n) acc (q-sum-loop (fx+ i 1) n f (fx+ acc (f i)))))
+
+;; The sum loop with its accumulator filled in.
+(def- q-sum ((n i64) (f (fn (i64) i64))) -> i64 !dyn (q-sum-loop 0 n f 0))
+
+;; One lane's code in one block, out of m codes. Writing the lane number in base m gives up to four
+;; digits, and each block reads a different mixture of them, which is what lets four two-bit codes
+;; name 256 positions between them while every block still uses its whole code range.
+(def- q-code ((i i64) (b i64) (m i64)) -> i64
+  (let* ((d0 (fxmod i m)) (d1 (fxmod (fx/ i m) m)) (d2 (fxmod (fx/ i (fx* m m)) m))
+         (d3 (fxmod (fx/ i (fx* m (fx* m m))) m))
+         (mixed (fx+ d0 (fx+ (fx* 3 d1) (fx+ (fx* 5 d2) (fx* 7 d3))))))
+    (fxmod (fx+ mixed (fx+ (if (fx= b 0) 0 (nth b (list d0 d1 d2 d3))) (fx+ (fx* 3 b) 1))) m)))
+
+;; Block scales, all powers of two, so every decoded value below is exact in F32.
+(def- q-d ((b i64)) -> f64 (nth b '(0.5 0.25 1.0 0.125)))
+
+;; The same scales as binary16 bit patterns, in the same order.
+(def- q-d-bits ((b i64)) -> i64 (nth b '(14336 13312 15360 12288)))
+
+;; Block mins and min scales, likewise distinct from block to block.
+(def- q-dm ((b i64)) -> f64 (nth b '(1.0 0.5 2.0 0.25)))
+
+;; The same mins as binary16 bit patterns, in the same order.
+(def- q-dm-bits ((b i64)) -> i64 (nth b '(15360 14336 16384 13312)))
+
+;; The Q8_1 scaled lane sums as binary16 bit patterns (-48.0, 0.0, 96.0, -8.0).
+;; The decoder ignores this word, but the packed round-trip must still carry it.
+(def- q8-sum-bits ((b i64)) -> i64 (nth b '(53760 0 22016 51200)))
+
+;; Four blocks of one format.
+(def- q-blocks ((f (fn (i64) str))) -> str !dyn (q-join 4 f))
+
+;; Expected F32 values for four blocks, from the format's own arithmetic rather than from the decoder.
+(def- q-values ((n i64) (f (fn (i64 i64) f64))) -> str !dyn
+  (q-join 4 (lambda ((b i64)) (q-join n (lambda ((i i64)) (f32 (f b i)))))))
+
+;; A signed byte read back the way Q8 formats mean it.
+(def- q-signed ((v i64)) -> i64 (if (fx>= v 128) (fx- v 256) v))
+
+;; A possibly negative small integer as its unsigned byte.
+(def- q-byte-of ((v i64)) -> i64 (if (fx< v 0) (fx+ v 256) v))
+
+;; Legacy nibbles: lanes 0..15 in the low half of each byte, lanes 16..31 in the high half.
+(def- q-nibbles ((b i64) (m i64)) -> str !dyn
+  (q-join 16 (lambda ((j i64))
+               (bytes-byte (fx+ (fxand (q-code j b m) 15) (fxshl (fxand (q-code (fx+ j 16) b m) 15) 4))))))
+
+;; The Q5 high-bit mask, one bit per lane in lane order.
+(def- q-hi32 ((b i64)) -> str !dyn
+  (q-join 4 (lambda ((k i64))
+              (bytes-byte (q-sum 8 (lambda ((t i64))
+                                     (fxshl (fxand (fxshr (q-code (fx+ (fx* 8 k) t) b 32) 4) 1) t)))))))
+
+;; Thirty-two signed Q8 lanes spread over the whole byte range, negatives included.
+(def- q8-lanes ((b i64)) -> str !dyn
+  (q-join 32 (lambda ((i i64)) (bytes-byte (q-code (fx* i 8) b 256)))))
+
+;; The value those Q8 lanes decode to, shared by Q8_0 and Q8_1.
+(def- q8-value ((b i64) (i i64)) -> f64
+  (f64* (q-d b) (f64 (q-signed (q-code (fx* i 8) b 256)))))
+
+;; Q2_K group scales. Sixteen groups can't have sixteen nonzero four-bit scales, so one pair shares a
+;; scale in any given block and the pair moves from block to block, leaving no pair alike throughout.
+(def- q2-scale ((g i64) (b i64)) -> i64
+  (fx+ 1 (fxmod (fxmod (fx+ (fx* 5 g) (fx* 3 b)) 16) 15)))
+
+;; Q2_K group mins, all sixteen distinct in every block.
+(def- q2-min ((g i64) (b i64)) -> i64 (fxmod (fx+ (fx* 7 g) (fx+ (fx* 5 b) 2)) 16))
+
+;; Q3_K group scales: sixteen distinct odd values either side of zero, none of them zero itself.
+;; The high half adds one before doubling, so groups g and g+8 never share a low nibble.
+(def- q3-scale ((g i64) (b i64)) -> i64
+  (fx- (fx+ (fx* 2 (fxmod (fx+ (fx* 5 g) (fx+ (fx* 3 b) (fx/ g 8))) 32)) 1) 32))
+
+;; Q4_K and Q5_K group scales, distinct across the eight groups and different again in each block.
+(def- q45-scale ((g i64) (b i64)) -> i64
+  (fx+ 4 (fx+ (fx* 7 (fxmod (fx+ (fx* 3 g) b) 8)) b)))
+
+;; Q4_K and Q5_K group mins, on a different cycle from the scales so the two can't be swapped quietly.
+(def- q45-min ((g i64) (b i64)) -> i64
+  (fx+ 2 (fx+ (fx* 6 (fxmod (fx+ (fx* 5 g) (fx* 2 b)) 8)) b)))
+
+;; Q6_K group scales, sixteen distinct signed bytes, none of them zero.
+(def- q6-scale ((g i64) (b i64)) -> i64
+  (fx- (fx* 4 (fxmod (fx+ (fx* 5 g) (fx* 3 b)) 16)) 30))
+
+;; Q2_K and Q3_K low bits. Each byte holds one lane from four groups, two bits apiece, with the two
+;; halves of the block and the even and odd groups in separate runs of sixteen.
+(def- q-plane-qs ((b i64) (m i64)) -> str !dyn
+  (q-join 64
+    (lambda ((p i64))
+      (let* ((half (fx/ p 32)) (rem (fxmod p 32)) (odd (fx/ rem 16)) (j (fxmod rem 16)))
+        (bytes-byte (q-sum 4 (lambda ((t i64))
+                               (let ((g (fx+ (fx* half 8) (fx+ (fx* 2 t) odd))))
+                                 (fxshl (fxmod (q-code (fx+ (fx* g 16) j) b m) 4) (fx* 2 t))))))))))
+
+;; One Q2_K block: scale and min nibbles per group, the four low planes, then d and dmin.
+(def- q2k-block ((b i64)) -> str !dyn
+  (cat (q-join 16 (lambda ((g i64)) (bytes-byte (fx+ (q2-scale g b) (fxshl (q2-min g b) 4)))))
+       (q-plane-qs b 4) (le16 (q-d-bits b)) (le16 (q-dm-bits b))))
+
+;; Q3_K scales, six biased bits per group split across eight low-nibble pairs and four high bytes.
+(def- q3k-scales ((b i64)) -> str !dyn
+  (cat (q-join 8 (lambda ((k i64))
+                   (bytes-byte (fx+ (fxand (fx+ (q3-scale k b) 32) 15)
+                                    (fxshl (fxand (fx+ (q3-scale (fx+ k 8) b) 32) 15) 4)))))
+       (q-join 4 (lambda ((c i64))
+                   (bytes-byte (q-sum 4 (lambda ((t i64))
+                                          (fxshl (fxshr (fx+ (q3-scale (fx+ (fx* 4 t) c) b) 32) 4)
+                                                 (fx* 2 t)))))))))
+
+;; One Q3_K block: a mask bit per lane in eight planes, the low planes, the scales and d. A set bit
+;; keeps the low bits as they are and an unset one subtracts four, which gives codes of -4..3.
+(def- q3k-block ((b i64)) -> str !dyn
+  (cat (q-join 32 (lambda ((p i64))
+                    (bytes-byte (q-sum 8 (lambda ((t i64))
+                                           (let ((g (fx+ (fx* 2 t) (fx/ p 16))))
+                                             (if (fx>= (q-code (fx+ (fx* g 16) (fxmod p 16)) b 8) 4)
+                                               (fxshl 1 t) 0)))))))
+       (q-plane-qs b 8) (q3k-scales b) (le16 (q-d-bits b))))
+
+;; Q4_K and Q5_K scales and mins, eight six-bit values of each packed into twelve bytes: the first
+;; four groups whole, then low nibbles with their top two bits riding in the earlier bytes.
+(def- q45k-scales ((b i64)) -> str !dyn
+  (cat (q-join 4 (lambda ((k i64))
+                   (bytes-byte (fx+ (fxand (q45-scale k b) 63) (fxshl (fxshr (q45-scale (fx+ k 4) b) 4) 6)))))
+       (q-join 4 (lambda ((k i64))
+                   (bytes-byte (fx+ (fxand (q45-min k b) 63) (fxshl (fxshr (q45-min (fx+ k 4) b) 4) 6)))))
+       (q-join 4 (lambda ((k i64))
+                   (bytes-byte (fx+ (fxand (q45-scale (fx+ k 4) b) 15)
+                                    (fxshl (fxand (q45-min (fx+ k 4) b) 15) 4)))))))
+
+;; Q4_K and Q5_K nibbles, where consecutive 32-lane groups take the low and high halves of a run.
+(def- q45k-qs ((b i64) (m i64)) -> str !dyn
+  (q-join 128 (lambda ((p i64))
+                (let ((g (fx* 2 (fx/ p 32))) (j (fxmod p 32)))
+                  (bytes-byte (fx+ (fxand (q-code (fx+ (fx* g 32) j) b m) 15)
+                                   (fxshl (fxand (q-code (fx+ (fx* (fx+ g 1) 32) j) b m) 15) 4)))))))
+
+;; One Q5_K block, which adds a high-bit plane of one bit per group to the Q4_K layout.
+(def- q5k-block ((b i64)) -> str !dyn
+  (cat (le16 (q-d-bits b)) (le16 (q-dm-bits b)) (q45k-scales b)
+       (q-join 32 (lambda ((j i64))
+                    (bytes-byte (q-sum 8 (lambda ((g i64))
+                                           (if (fx>= (q-code (fx+ (fx* g 32) j) b 32) 16)
+                                             (fxshl 1 g) 0))))))
+       (q45k-qs b 32)))
+
+;; One Q6_K block: low nibbles in four runs per half, high two bits in four planes, a signed scale
+;; per group and d.
+(def- q6k-block ((b i64)) -> str !dyn
+  (cat (q-join 128
+         (lambda ((p i64))
+           (let* ((half (fx/ p 64)) (rem (fxmod p 64)) (c (fx/ rem 16)) (j (fxmod rem 16))
+                  (g (fx+ (fx* half 8) (fx+ (fxmod c 2) (fx* 2 (fx/ c 2))))))
+             (bytes-byte (fx+ (fxand (q-code (fx+ (fx* g 16) j) b 64) 15)
+                              (fxshl (fxand (q-code (fx+ (fx* (fx+ g 4) 16) j) b 64) 15) 4))))))
+       (q-join 64
+         (lambda ((p i64))
+           (let* ((half (fx/ p 32)) (rem (fxmod p 32)) (odd (fx/ rem 16)) (j (fxmod rem 16)))
+             (bytes-byte (q-sum 4 (lambda ((t i64))
+                                    (let ((g (fx+ (fx* half 8) (fx+ (fx* 2 t) odd))))
+                                      (fxshl (fxshr (q-code (fx+ (fx* g 16) j) b 64) 4) (fx* 2 t)))))))))
+       (q-join 16 (lambda ((g i64)) (bytes-byte (q-byte-of (q6-scale g b)))))
+       (le16 (q-d-bits b))))
+
+;; One Q8_K block: a binary32 scale, every signed byte once, and the real sum of each group of sixteen.
+(def- q8k-block ((b i64)) -> str !dyn
+  (cat (f32 (q-d b))
+       (q-join 256 (lambda ((i i64)) (bytes-byte (q-code i b 256))))
+       (q-join 16 (lambda ((g i64))
+                    (let ((total (q-sum 16 (lambda ((j i64))
+                                             (q-signed (q-code (fx+ (fx* g 16) j) b 256))))))
+                      (le16 (if (fx< total 0) (fx+ total 65536) total)))))))
+
+;; The scaled-and-shifted value the Q2_K, Q4_K and Q5_K groups share in spirit, if not in parameters.
+(def- q-group-value ((b i64) (scale i64) (low i64) (v i64)) -> f64
+  (f64- (f64* (f64* (q-d b) (f64 scale)) (f64 v)) (f64* (q-dm b) (f64 low))))
+
+;; All 12 supported block formats, four blocks each. Five of them manage a different decoded value
+;; at every lane of every block, and the low-bit rest get there across their four blocks together.
+(def- quants () -> (list Quant) !dyn
+  (list
+    (make-quant "q4_0" 2
+      (q-blocks (lambda ((b i64)) (cat (le16 (q-d-bits b)) (q-nibbles b 16))))
+      (q-values 32 (lambda ((b i64) (i i64)) (f64* (q-d b) (f64 (fx- (q-code i b 16) 8))))))
+    (make-quant "q4_1" 3
+      (q-blocks (lambda ((b i64)) (cat (le16 (q-d-bits b)) (le16 (q-dm-bits b)) (q-nibbles b 16))))
+      (q-values 32 (lambda ((b i64) (i i64)) (f64+ (f64* (q-d b) (f64 (q-code i b 16))) (q-dm b)))))
+    (make-quant "q5_0" 6
+      (q-blocks (lambda ((b i64)) (cat (le16 (q-d-bits b)) (q-hi32 b) (q-nibbles b 32))))
+      (q-values 32 (lambda ((b i64) (i i64)) (f64* (q-d b) (f64 (fx- (q-code i b 32) 16))))))
+    (make-quant "q5_1" 7
+      (q-blocks (lambda ((b i64))
+                  (cat (le16 (q-d-bits b)) (le16 (q-dm-bits b)) (q-hi32 b) (q-nibbles b 32))))
+      (q-values 32 (lambda ((b i64) (i i64)) (f64+ (f64* (q-d b) (f64 (q-code i b 32))) (q-dm b)))))
+    (make-quant "q8_0" 8
+      (q-blocks (lambda ((b i64)) (cat (le16 (q-d-bits b)) (q8-lanes b))))
+      (q-values 32 q8-value))
+    (make-quant "q8_1" 9
+      (q-blocks (lambda ((b i64)) (cat (le16 (q-d-bits b)) (le16 (q8-sum-bits b)) (q8-lanes b))))
+      (q-values 32 q8-value))
+    (make-quant "q2_k" 10 (q-blocks q2k-block)
+      (q-values 256 (lambda ((b i64) (i i64))
+                      (q-group-value b (q2-scale (fx/ i 16) b) (q2-min (fx/ i 16) b) (q-code i b 4)))))
+    (make-quant "q3_k" 11 (q-blocks q3k-block)
+      (q-values 256 (lambda ((b i64) (i i64))
+                      (f64* (f64* (q-d b) (f64 (q3-scale (fx/ i 16) b))) (f64 (fx- (q-code i b 8) 4))))))
+    (make-quant "q4_k" 12
+      (q-blocks (lambda ((b i64))
+                  (cat (le16 (q-d-bits b)) (le16 (q-dm-bits b)) (q45k-scales b) (q45k-qs b 16))))
+      (q-values 256 (lambda ((b i64) (i i64))
+                      (q-group-value b (q45-scale (fx/ i 32) b) (q45-min (fx/ i 32) b) (q-code i b 16)))))
+    (make-quant "q5_k" 13 (q-blocks q5k-block)
+      (q-values 256 (lambda ((b i64) (i i64))
+                      (q-group-value b (q45-scale (fx/ i 32) b) (q45-min (fx/ i 32) b) (q-code i b 32)))))
+    (make-quant "q6_k" 14 (q-blocks q6k-block)
+      (q-values 256 (lambda ((b i64) (i i64))
+                      (f64* (f64* (q-d b) (f64 (q6-scale (fx/ i 16) b))) (f64 (fx- (q-code i b 64) 32))))))
+    (make-quant "q8_k" 15 (q-blocks q8k-block)
+      (q-values 256 (lambda ((b i64) (i i64)) (f64* (q-d b) (f64 (q-signed (q-code i b 256)))))))))
+
+;; The four decoded values sitting at one lane position, as bytes, so a signed zero still counts.
+(def- quant-lane-key ((want str) (lanes i64) (i i64)) -> str !dyn
+  (q-join 4 (lambda ((b i64))
+              (let ((off (fx* 4 (fx+ (fx* b lanes) i)))) (sub want off (fx+ off 4))))))
+
+;; True unless a lane position repeats another position's four values, which is exactly the weakness
+;; that lets a permuted index decode to the right answer by accident.
+(def- quant-lanes-distinct? ((q Quant) (lanes i64) (i i64) (seen (map str bool))) -> bool !dyn
+  (or (fx= i lanes)
+      (let ((key (quant-lane-key (quant-want q) lanes i)))
+        (and (not (map-has seen key))
+             (quant-lanes-distinct? q lanes (fx+ i 1) (map-put seen key t))))))
+
+;; True unless two blocks of a format carry the same bytes.
+(def- quant-blocks-distinct? ((q Quant) (b i64) (seen (map str bool))) -> bool
+  (or (fx= b 4)
+      (let* ((width (fx/ (len (quant-raw q)) 4)) (key (sub (quant-raw q) (fx* b width) (fx* (fx+ b 1) width))))
+        (and (not (map-has seen key)) (quant-blocks-distinct? q (fx+ b 1) (map-put seen key t))))))
+
+;; The fixture's own discriminating power, checked before the decoder sees a byte of it. It's one
+;; assertion per format, since counting every lane would inflate the distinct total all over again.
+(def- quant-discriminates ((e Env) (q Quant)) -> bool (!ffi !dyn)
+  (check e (cat (quant-name q) " gives every lane position and block a distinct signature")
+    (and (quant-lanes-distinct? q (fx/ (len (quant-want q)) 16) 0 (map))
+         (quant-blocks-distinct? q 0 (map)))))
+
+;; Check GGUF's packed and decoded outputs, retaining F32 for the NPZ hop.
+(def- decode-quants ((e Env) (xs (list Quant))) -> Tensors (!ffi !dyn !fs)
+  (if (null xs) nil
+    (let* ((q (car xs)) (file (path e "block.gguf")) (raw (quant-raw q))
+           (sp (make-spec (quant-name q) (rt/DT-F32) (list (fx/ (len (quant-want q)) 4)) (quant-want q))))
+      (quant-discriminates e q)
+      (write-file file (gguf-fixture (quant-ty q) (car (spec-shape sp)) raw))
+      (let* ((id (hdl e "GGUF_OPEN" (list file))) (args (list id "x")) (info (run e "GGUF_INFO" args))
+             (packed (hdl e "GGUF_LOAD" args)) (h (hdl e "GGUF_LOAD_DEQUANT_F32" args)))
+        (same e "GGUF block type" (quant-ty q) (gg/gguftensor-type info))
+        (same e "GGUF packed byte count" (len raw) (gg/gguftensor-nbytes info))
+        (same-slot e "GGUF packed" (make-spec (quant-name q) (rt/DT-U8) (list (len raw)) raw) (slot e packed))
+        (same-slot e "GGUF decoded" sp (slot e h))
+        (release! e packed)
+        (run e "GGUF_CLOSE" (list id))
+        (cons (cons sp h) (decode-quants e (cdr xs)))))))
+
+;; Narrow signed GGUF integers must widen without changing their sign.
+(def- gguf-narrow! ((e Env) (ty i64) (raw str) (min-word i64)) -> bool (!ffi !dyn !fs)
+  (let ((file (path e "narrow.gguf")))
+    (write-file file (gguf-fixture ty 2 raw))
+    (let* ((id (hdl e "GGUF_OPEN" (list file))) (h (hdl e "GGUF_LOAD" (list id "x"))))
+      (same-slot e "GGUF sign extension" (make-spec "i32" (rt/DT-I32) '(2)
+        (cat (bytes-u32 min-word) (bytes-u32 1))) (slot e h))
+      (run e "GGUF_CLOSE" (list id))
+      (release! e h))))
+
+;; A pair of sharded matrices with exactly representable W4 values. Each group
+;; alternates -7 and +3 at scale 0.5, or +7 and -2 at scale 2.0.
+(def- w4! ((e Env)) -> bool (!ffi !dyn !fs)
+  (let* ((row1 (s/repeat (cat (f32 -3.5) (f32 1.5)) 16)) (row2 (s/repeat (cat (f32 14.0) (f32 -4.0)) 16))
+         (weights (make-spec "weights" (rt/DT-F32) '(2 64) (cat row1 row2 row2 row1)))
+         (other (make-spec "bias" (rt/DT-F32) '(1) (f32 1.25))) (index (path e "model.safetensors.index.json"))
+         (w (upload e weights)) (b (upload e other)))
+    (save-st e (path e "left.safetensors") (list (cons weights w)))
+    (save-st e (path e "right.safetensors") (list (cons other b)))
+    (release! e w)
+    (release! e b)
+    (write-file index "{\"weight_map\":{\"weights\":\"left.safetensors\",\"bias\":\"right.safetensors\"}}")
+    (let* ((reply (s/split-ws (run e "ST_OPEN_INDEX" (list index)))) (id (car reply))
+           (bias (hdl e "ST_LOAD" (list id "bias" "raw"))) (pk (dest e (rt/DT-U32) '(256)))
+           (sc (dest e (rt/DT-F32) '(4))) (cd (dest e (rt/DT-U8) '(64)))
+           (cs (dest e (rt/DT-U8) '(16))) (ss (dest e (rt/DT-F32) '(1))))
+      (same e "sharded index tensor count" "2" (nth 1 reply))
+      (same-slot e "second shard" other (slot e bias))
+      (run e "SAFETENSORS_LOAD_QUANT_W4" (list id pk sc cd "32" "weights"))
+      (run e "ST_LOAD_QUANT_W4_SLICE" (list id cs ss "32" "1" "1" "32" "32" "weights"))
+      (run e "ST_CLOSE" (list id))
+      (let ((lo (octets 177 16)) (hi (octets 111 16)))
+        (same-bytes e "W4 codes" (cat lo hi hi lo) (slot-bytes (slot e cd)))
+        (same-bytes e "W4 scales" (cat (f32 0.5) (f32 2.0) (f32 2.0) (f32 0.5)) (slot-bytes (slot e sc)))
+        (same-bytes e "W4 sliced codes" lo (slot-bytes (slot e cs)))
+        (same-bytes e "W4 sliced scale" (f32 0.5) (slot-bytes (slot e ss))))
+      ;; Two words of data per lane; the other two words and remaining rows are padding.
+      (let ((lo (cat (octets 17 2) (octets 187 2))) (hi (cat (octets 255 2) (octets 102 2))))
+        (same-bytes e "W4 tiled words and padding"
+          (cat (s/repeat (cat lo hi (octets 0 8)) 4)
+               (s/repeat (cat hi lo (octets 0 8)) 4) (octets 0 896))
+          (slot-bytes (slot e pk))))
+      (dolist (h (list bias pk sc cd cs ss)) (release! e h)))))
+
+;; Pass exact bytes through the wire codec, then through out-of-order bulk file ranges.
+(def- transport! ((e Env) (sp Spec) (h str)) -> bool (!ffi !dyn !fs !fs-ro)
+  (let* ((raw (spec-raw sp)) (n (len raw)) (file (path e "ranges.bin")) (cut (fx/ n 2))
+         (frame (run e "WIRE_FRAME_ENCODE" (list "827609665" "72623859790382856" "TENSOR" (slot-bytes (slot e h)))))
+         (end (len frame)) (back (run e "WIRE_FRAME_DECODE" (list frame)))
+         (dst (dest e (spec-dt sp) (spec-shape sp))) (copy (dest e (rt/DT-U8) (list n))))
+    (same e "wire frame extent" (fx+ 30 n) end)
+    (same e "wire CRC trailer" (crc32-ieee-str 0 frame 0 (fx- end 4)) (bytes-u32-at frame (fx- end 4)))
+    (same e "wire magic" 827609665 (wire/wireframe-magic back))
+    (check e "wire sequence" (= 72623859790382856 (wire/wireframe-seq back)))
+    (same e "wire verb" "TENSOR" (wire/wireframe-verb back))
+    (same-bytes e "wire payload" raw (wire/wireframe-payload back))
+    (let* ((k (fx- end 5)) (bad (cat (sub frame 0 k) (bytes-byte (fxxor (byte frame k) 1)) (sub frame (fx+ k 1) end))))
+      (reject e "wire payload corruption" "ERR_CRC" (call e "WIRE_FRAME_DECODE" (list bad))))
+    (check e "hex float signed zero" (= (f64->bits (run e "WIRE_PARSE_F64" '("-0x1p-1075"))) 9223372036854775808))
+    (check e "hex float subnormal" (= (f64->bits (run e "WIRE_PARSE_F64" '("0x1p-1074"))) 1))
+    (let ((payload (upload e (make-spec "decoded" (spec-dt sp) (spec-shape sp) (wire/wireframe-payload back)))))
+      (same e "bulk tail first" (fx- n cut)
+        (need (bcall e "BULK_FILE_WRITE" (list payload file (str cut) (str cut) (str (fx- n cut)))) "bulk tail"))
+      (same e "bulk head second" cut (need (bcall e "BULK_FILE_WRITE" (list payload file "0" "0" (str cut))) "bulk head"))
+      (release! e payload))
+    (same e "bulk whole read" n (need (bcall e "BULK_FILE_READ" (list dst file "0")) "bulk read"))
+    (same-slot e "bulk" sp (slot e dst))
+    (same e "bulk copy count" n (need (bcall e "BULK_COPY_SLOTS" (list dst copy)) "bulk copy"))
+    (same-bytes e "bulk slot copy" raw (slot-bytes (slot e copy)))
+    (release! e copy)
+    (release! e dst)))
+
+;; Prove the sparse-write cap at both sides of its boundary without reading or
+;; copying the 64 GiB hole. Test refusals before creating the large logical file.
+(def- sparse-cap! ((e Env)) -> bool (!ffi !dyn !fs !fs-ro)
+  (let* ((absent (path e "too-large.bin")) (file (path e "sparse.bin"))
+         (src (upload e (make-spec "sentinel" (rt/DT-U8) '(1) "z"))) (dst (dest e (rt/DT-U8) '(2))))
+    (let ((stats (need (bcall e "BULK_STAGE_STATS" nil) "bulk stats")))
+      (same e "bulk stage mode" "direct-host" (get stats "mode"))
+      (same e "bulk staging bytes" 0 (get stats "staging_bytes")))
+    (write-file file "keep")
+    (let ((files (length (sys-readdir (env-dir e)))))
+      (reject e "bulk cap before creating a file" "ERR_TOO_LARGE" (bcall e "BULK_FILE_WRITE" (list src absent "68719476736")))
+      (reject e "bulk cap before replacing a file" "ERR_TOO_LARGE" (bcall e "BULK_FILE_WRITE" (list src file "68719476736")))
+      (same e "refused writes leave no staged file" files (length (sys-readdir (env-dir e))))
+      (check e "refused new file stays absent" (not (sys-lstat absent)))
+      (same e "refused replacement preserves contents" "keep" (read-file file)))
+    (same e "write one byte ending at 64 GiB" 1 (need (bcall e "BULK_FILE_WRITE" (list src file "68719476735")) "sparse write"))
+    (same e "64 GiB logical extent" 68719476736 (car (sys-stat file)))
+    (same e "read the hole boundary" 2 (need (bcall e "BULK_FILE_READ" (list dst file "68719476734")) "sparse read"))
+    (same-bytes e "sparse hole and last byte" (cat (bytes-byte 0) "z") (slot-bytes (slot e dst)))
+    (check e "remove sparse fixture" (sys-unlink file))
+    (release! e src)
+    (release! e dst)))
+
+;; Carry both tokenizers' actual output through NPY before decoding it.
+(def- tokens! ((e Env) (loaded (pair tok/TokenizerIo (pair sym any))) (text str) (dt str) (expected str))
+  -> bool (!ffi !dyn !fs !fs-ro !try)
+  (let* ((ctx (car loaded)) (id (str (need (cdr loaded) "load tokenizer")))
+         (file (path e "tokens.npy")) (enc (need (cdr (tcall ctx e "TOK_ENCODE" (list id dt text))) "encode tokens"))
+         (h (str (get enc "handle"))))
+    (same-bytes e "token IDs" expected (slot-bytes (slot e h)))
+    (run e "NPY_SAVE" (list file h))
+    (release! e h)
+    (let ((fresh (hdl e "NPY_LOAD" (list file))))
+      (same-bytes e "token IDs after NPY" expected (slot-bytes (slot e fresh)))
+      (same e "decoded token text" text (need (cdr (tcall ctx e "TOK_DECODE" (list id fresh))) "decode tokens"))
+      (release! e fresh))))
+
+;; Cover GPT-2 BPE merges and ranked binary tokens, not just ASCII text.
+(def- tokenizers! ((e Env)) -> bool (!ffi !dyn !fs !fs-ro !try)
+  (let ((vocab (path e "vocab.json")) (merges (path e "merges.txt")) (ranks (path e "vocab.tiktoken")))
+    (write-file vocab "{\"a\":9,\"b\":7,\"ab\":22,\"aba\":3}")
+    (write-file merges "#version: 0.2\na b\nab a\n")
+    (tokens! e (tcall (tok/tokenizer-io-new) e "TOK_LOAD_BPE" (list vocab merges)) "abaab" "i32"
+      (cat (bytes-u32 3) (bytes-u32 22)))
+    (write-file ranks "YQ== 9\nYg== 7\nAA== 13\n/w== 44\n")
+    (tokens! e (tcall (tok/tokenizer-io-new) e "TOK_LOAD_TIKTOKEN" (list ranks))
+      (cat "b" (bytes-byte 0) "a" (bytes-byte 255)) "i64" (cat (bytes-u64 7) (bytes-u64 13) (bytes-u64 9) (bytes-u64 44)))))
+
+;; Fixed golden images for one F32 tensor holding "ABCDEFGH", written out field by field from each
+;; format's layout with its lengths, padding and checksums as literals. Round trips can't catch a
+;; writer and a reader that agree on the same mistake, and these can: a renamed safetensors key, a
+;; transposed NPY shape, a GGUF type code off by one or a checkpoint CRC over the wrong span all show
+;; up as a byte difference here even when the matching reader is perfectly happy.
+(def- goldens! ((e Env)) -> bool (!ffi !dyn !fs !fs-ro !io !try)
+  (let* ((sp (make-spec "x" (rt/DT-F32) '(2) "ABCDEFGH")) (h (upload e sp))
+         (st (path e "golden.safetensors")) (npy (path e "golden.npy"))
+         (gg (path e "golden.gguf")) (ck (path e "golden.ckpt")))
+    (save-st e st (list (cons sp h)))
+    (same-bytes e "golden safetensors image"
+      (cat (bytes-u64 88)
+           "{\"__metadata__\":{\"format\":\"pt\"},\"x\":{\"dtype\":\"F32\",\"shape\":[2],\"data_offsets\":[0,8]}}   "
+           "ABCDEFGH")
+      (read-file st))
+    (run e "NPY_SAVE" (list npy h))
+    (same-bytes e "golden NPY v1 image"
+      (cat (bytes-byte 147) "NUMPY" (bytes-byte 1) (bytes-byte 0) (le16 118)
+           "{'descr': '<f4', 'fortran_order': False, 'shape': (2,), }" (s/repeat " " 60) "\n" "ABCDEFGH")
+      (read-file npy))
+    (let* ((sp2 (make-spec "g2" (rt/DT-F32) '(2 3)
+                 (cat (f32 1.0) (f32 2.0) (f32 3.0) (f32 4.0) (f32 5.0) (f32 6.0))))
+           (h2 (upload e sp2)) (npy2 (path e "golden2d.npy")))
+      (run e "NPY_SAVE" (list npy2 h2))
+      (same-bytes e "golden NPY v1 image with two distinct axes"
+        (cat (bytes-byte 147) "NUMPY" (bytes-byte 1) (bytes-byte 0) (le16 118)
+             "{'descr': '<f4', 'fortran_order': False, 'shape': (2, 3), }" (s/repeat " " 58) "\n"
+             (cat (f32 1.0) (f32 2.0) (f32 3.0) (f32 4.0) (f32 5.0) (f32 6.0)))
+        (read-file npy2))
+      (release! e h2))
+    (run e "GGUF_SAVE" (list gg "x" h))
+    (same-bytes e "golden GGUF v3 image"
+      (cat "GGUF" (bytes-u32 3) (bytes-u64 1) (bytes-u64 0) (bytes-u64 1) "x" (bytes-u32 1)
+           (bytes-u64 2) (bytes-u32 0) (bytes-u64 0) (octets 0 7) "ABCDEFGH" (octets 0 24))
+      (read-file gg))
+    (crun e "CKPT_SAVE" (list ck "7" "2" "m" h))
+    (same-bytes e "golden checkpoint image"
+      (cat "ALNCKPT1" (bytes-u32 1) (bytes-u32 1) (bytes-u64 7) (bytes-u64 2) (bytes-u32 1)
+           (bytes-u32 3355536408) "m"
+           (bytes-u32 0) (bytes-u32 1) (bytes-u64 8) (bytes-u32 1759295004) (bytes-u32 0)
+           (bytes-u64 2) (octets 0 56) "ABCDEFGH")
+      (read-file ck))
+    (same-bytes e "golden wire frame"
+      (cat (bytes-u32 827609665) (bytes-u64 99) (bytes-u32 4) (bytes-u32 8) "PING" "ABCDEFGH"
+           (bytes-u32 159210445))
+      (run e "WIRE_FRAME_ENCODE" (list "827609665" "99" "PING" "ABCDEFGH")))
+    (release! e h)))
+
+;; SHM supplies POSIX tensor segments, not the daemon RPC ring. The suite
+;; schedules two reusable slots itself and has an exec'd peer swap them each turn.
+(def- shm-reply! ((e Env) (a str) (b str) (sp Spec) (tp Spec)) -> bool (!ffi !dyn)
+  (let ((x (run e "SHM_IMPORT" (list a))) (y (run e "SHM_IMPORT" (list b))))
+    (same-slot e "peer import A" sp x)
+    (same-slot e "peer import B" tp y)
+    (same e "peer publishes B into A" (len (spec-raw tp)) (run e "SHM_EXPORT" (list a (str (rt/tensorslot-handle y)))))
+    (same e "peer publishes A into B" (len (spec-raw sp)) (run e "SHM_EXPORT" (list b (str (rt/tensorslot-handle x)))))
+    (release! e (str (rt/tensorslot-handle x)))
+    (release! e (str (rt/tensorslot-handle y)))))
+
+;; Native executable entry for a fresh process; it attaches by name, not a shared handle.
+(def- shm-peer ((name-a str) (name-b str) (turn i64) (parent i64)) -> i64 (!ffi !dyn !fs-ro !io !try)
+  (let* ((e (new-env "")) (before (fd-count)) (xs (specs)))
+    (unwind-protect
+      (progn
+        (check e "peer has a distinct PID" (not (fx= (process-id) parent)))
+        (let ((a (hdl e "SHM_ATTACH" (list name-a))) (b (hdl e "SHM_ATTACH" (list name-b))))
+          (shm-reply! e a b (nth turn xs) (nth (fx+ turn 1) xs))
+          (run e "SHM_CLOSE" (list b))
+          (run e "SHM_CLOSE" (list a)))
+        (same e "peer descriptor baseline restored" before (fd-count))
+        (print (cat "SHM_PEER_OK " (str (ffi-read-i64-fx (env-count e) 0)) " " (str (ffi-read-i64-fx (env-count e) 8))))
+        0)
+      (destroy! e))))
+
+;; Check and include the assertions executed by the peer, not just its exit code.
+(def- peer-run! ((e Env) (a str) (b str) (turn i64)) -> bool (!ffi !fs-ro !io !exec)
+  (let* ((self (or (sys-readlink "/proc/self/exe") (car (sys-argv))))
+         (r (sys-exec (list self "--shm-peer" a b (str turn) (str (process-id))) ""))
+         (out (s/split-ws (at r 1))))
+    (check e (cat "SHM peer exit: " (at r 2)) (fx= (at r 0) 0))
+    (same e "SHM peer marker" "SHM_PEER_OK" (car out))
+    (let ((n (int (nth 1 out))) (b (int (nth 2 out))))
+      (check e "SHM peer assertions ran" (and (fx> n 0) (fx> b 0)))
+      (bump e 0 n)
+      (bump e 8 b))))
+
+;; Publish two checkpoint tensors, run the peer, then import its re-publications.
+(def- shm-turns! ((e Env) (a str) (b str) (na str) (nb str) (xs Tensors) (turn i64))
+  -> bool (!ffi !dyn !fs-ro !io !exec)
+  (if (null xs) t
+    (let ((x (car xs)) (y (cadr xs)))
+      (same e "parent publishes slot A" (len (spec-raw (car x))) (run e "SHM_EXPORT" (list a (cdr x))))
+      (same e "parent publishes slot B" (len (spec-raw (car y))) (run e "SHM_EXPORT" (list b (cdr y))))
+      (peer-run! e na nb turn)
+      (let ((ret-a (run e "SHM_IMPORT" (list a))) (ret-b (run e "SHM_IMPORT" (list b))))
+        (same-slot e "parent sees peer's new A" (car y) ret-a)
+        (same-slot e "parent sees peer's new B" (car x) ret-b)
+        (release! e (str (rt/tensorslot-handle ret-a)))
+        (release! e (str (rt/tensorslot-handle ret-b))))
+      (shm-turns! e a b na nb (cddr xs) (fx+ turn 2)))))
+
+;; Require ENOENT from a new POSIX open, not merely any failure.
+(def- shm-gone? ((name str)) -> bool !ffi
+  (let ((fd (probe-shm name 2 0)))
+    (if (fx>= fd 0) (progn (close-fd fd) nil) (fx= (ffi-read-i32 (errno-location) 0) 2))))
+
+;; Own both segment names for the duration of the exchange, including failed assertions.
+(def- shm-exchange! ((e Env) (xs Tensors)) -> bool (!ffi !dyn !fs-ro !io !exec !try)
+  (let* ((dir (env-dir e)) (prefix (cat "/alien_ml_io_" (sub dir (fx- (len dir) 6) (len dir))))
+         (na (cat prefix "_a")) (nb (cat prefix "_b"))
+         (a (hdl e "SHM_CREATE" (list na "128"))))
+    (unwind-protect
+      (let ((b (hdl e "SHM_CREATE" (list nb "128"))))
+        (unwind-protect
+          (shm-turns! e a b na nb xs 0)
+          (progn (run e "SHM_UNLINK" (list nb)) (run e "SHM_CLOSE" (list b)))))
+      (progn (run e "SHM_UNLINK" (list na)) (run e "SHM_CLOSE" (list a))))
+    (check e "both shared objects unlinked" (and (shm-gone? na) (shm-gone? nb)))))
+
+;; Leave two reader descriptors open across poisoning. Ordinary dispatch is
+;; blocked; teardown itself must bring the fd count back before state destruction.
+(def- poisoned-teardown! ((e Env)) -> bool (!ffi !dyn !fs-ro !try)
+  (let* ((bad (new-env (env-dir e))) (st (env-st bad)) (before (fd-count)) (file (path e "chain.safetensors")))
+    (unwind-protect
+      (progn
+        (run bad "ST_OPEN" (list file))
+        (run bad "SAFETENSORS_OPEN" (list file))
+        (same e "two safetensors descriptors are still open" (fx+ before 2) (fd-count))
+        (rt/rt-set-poisoned! st)
+        (reject e "poison blocks ordinary dispatch" "ERR_SESSION_POISONED" (call bad "ST_TEARDOWN" nil))
+        (need (io/io-teardown-all! st) "teardown poisoned session")
+        (same e "poisoned teardown leaked fds" 0 (fx- (fd-count) before))
+        (need (io/io-teardown-all! st) "repeat poisoned teardown")
+        (same e "repeated teardown leaked fds" 0 (fx- (fd-count) before)))
+      (destroy! bad))))
+
+;; Run the complete chain from the same live registry, then certify cleanup.
+(def- suite ((dir str)) -> (pair i64 i64) (!ffi !dyn !fs !fs-ro !io !exec !try)
+  (let ((e (new-env dir)) (before (fd-count)))
+    (unwind-protect
+      (progn
+        (same e "SHA-256 of abc" "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+          (s/bytes-to-hex (sha256 "abc")))
+        (same e "IEEE CRC32 of 123456789" 3421780262 (crc32-ieee-str 0 "123456789" 0 9))
+        (goldens! e)
+        (let ((xs (hop-checkpoint e (hop-st e (sources e (specs))))))
+          (dolist (x xs) (borrowed! e x))
+          (hop-gguf e xs)
+          (let ((npz (hop-npz e (path e "chain.npz") (hop-npy e xs))))
+            (zip64! e (car npz))
+            (dolist (x npz) (transport! e (car x) (cdr x)) (release! e (cdr x))))
+          (shm-exchange! e xs)
+          (dolist (x xs) (release! e (cdr x))))
+        (print "[PASS] safetensors -> checkpoint -> GGUF, NPY/NPZ, wire/bulk, DLPack and cross-process SHM")
+        (let ((qs (hop-npz e (path e "quants.npz") (decode-quants e (quants)))))
+          (dolist (x qs) (release! e (cdr x))))
+        (gguf-narrow! e 24 (cat (bytes-byte 128) (bytes-byte 1)) 4294967168)
+        (gguf-narrow! e 25 (cat (le16 32768) (le16 1)) 4294934528)
+        (w4! e)
+        (tokenizers! e)
+        (sparse-cap! e)
+        (poisoned-teardown! e)
+        (need (io/io-teardown-all! (env-st e)) "producer teardown")
+        (same e "suite leaked fds" 0 (fx- (fd-count) before))
+        (print "[PASS] streamed ZIP64, GGUF block types, sharded W4, tokenizers, sparse cap and poisoned teardown (0 leaked fds)")
+        (cons (ffi-read-i64-fx (env-count e) 0) (ffi-read-i64-fx (env-count e) 8)))
+      (destroy! e))))
+
+;; The temporary directory helper removes all file fixtures even on assertion failure.
+(def main () -> i64 (!ffi !dyn !fs !fs-ro !io !exec !try)
+  (let ((args (cdr (sys-argv))))
+    (cond
+      ((or (null args) (equal args '("--call" "main")))
+       (let ((n (sh/with-temp-dir-in "/tmp" "alien-io-formats-e2e" suite)))
+         (print (cat "[PASS] test_parity_io_formats_e2e: " (str (car n)) " distinct checks and "
+                     (str (cdr n)) " per-byte comparisons (including SHM peers)"))
+         0))
+      ((and (fx= (length args) 5) (equal (car args) "--shm-peer"))
+       (shm-peer (nth 1 args) (nth 2 args) (int (nth 3 args)) (int (nth 4 args))))
+      (t (error "unexpected IO parity suite arguments")))))
