@@ -6,7 +6,6 @@
 (module io.shm
   (import cpu.rt_iface :as rt)
   (import io.bulk_io :as bulk)
-  (import str :as s)
   (export register-shm-verbs! shm-name-valid? shm-close-all!)
 
   (extern-c sh-open "shm_open" ((name c-str) (flags i32) (mode u32)) -> i32)
@@ -16,6 +15,8 @@
   (extern-c sh-close "close" ((fd i32)) -> i32)
   (extern-c sh-lock "flock" ((fd i32) (op i32)) -> i32)
   (extern-c sh-errno "__errno_location" () -> c-ptr)
+  (extern-c sh-malloc "malloc" ((bytes u64)) -> c-ptr)
+  (extern-c sh-free "free" ((p c-ptr)) -> void)
 
   ;; SHM segment ledger anchor in the reserved IO region of the RtState header.
   (def- list-anchor () -> i64 200)
@@ -28,18 +29,19 @@
   ;; ASHM1, encoded as a native little-endian word on the Linux CPU targets.
   (def- tensor-magic () -> i64 211749983041)
 
-  ;; The suffix is deliberately narrower than POSIX: ASCII letters, digits, '_' and '-'.
+  ;; Accept only ASCII letters, digits, '_' and '-'. Mask each byte difference so
+  ;; values below a range wrap above it and the upper-bound check rejects them.
   (def- name-suffix? ((name str) (i i64) (n i64)) -> bool
     (or (fx= i n)
         (let ((b (byte name i)))
-          (and (or (and (fx>= b 48) (fx<= b 57)) (and (fx>= b 65) (fx<= b 90))
-                   (and (fx>= b 97) (fx<= b 122)) (fx= b 95) (fx= b 45))
+          (and (or (fx< (fxand (fx- (fxor b 32) 97) 255) 26)
+                   (fx< (fxand (fx- b 48) 255) 10) (fx= b 95) (fx= b 45))
                (name-suffix? name (fx+ i 1) n)))))
 
   ;; Reject embedded separators, NULs, ambiguous names, and names outside our namespace.
   (def shm-name-valid? ((name str)) -> bool
     (let ((n (len name)))
-      (and (fx> n 10) (fx<= n 255) (s/starts-with name "/alien_ml_") (name-suffix? name 10 n))))
+      (and (fx> n 10) (fx<= n 255) (string-eq-at name 0 "/alien_ml_") (name-suffix? name 10 n))))
 
   ;; Only tracked mappings may be addressed by a verb; IDs are never file descriptors or pointers.
   (def- locate ((link int) (id i64)) -> int !ffi
@@ -173,14 +175,15 @@
         (and (fx= (ffi-read-i32 (sh-errno) 0) 4) (flock-retry! fd op))))
 
   ;; Cooperating peers lock around each transfer. Bounded fd I/O also tolerates
-  ;; a peer that ignores the advisory lock and truncates.
+  ;; a peer that ignores the advisory lock and truncates. The native heap avoids
+  ;; the FFI slab lock for the header, which is filled before either path reads it.
   (def- transfer! ((st rt/RtState) (entry int) (slot any) (publish? bool)) -> (pair sym any) !ffi
     (if (= entry 0) (rt/err-val "ERR_NOT_FOUND" "unknown shared memory mapping")
       (let* ((fd (ffi-read-i64-fx entry 16)) (size (ffi-read-i64-fx entry 24))
              (capacity (fx- size (header-size))))
         (if (not (flock-retry! fd (if publish? 2 1)))
           (rt/err-val "ERR_IO" "cannot lock shared memory")
-          (let* ((header (ffi-alloc-buf (header-size)))
+          (let* ((header (sh-malloc (header-size)))
                  (r (cond
                       ((= header 0) (rt/err-val "ERR_OOM" "shared tensor header allocation failed"))
                       ((not (= (sh-seek fd 0 2) size)) (rt/err-val "ERR_IO" "shared memory size changed"))
@@ -188,7 +191,7 @@
                       ((rt/tensorslot-is-cuda slot) (rt/err-val "ERR_NO_CUDA" "shared tensor must be on CPU"))
                       ((fx> (rt/tensorslot-nbytes slot) capacity) (rt/err-val "ERR_TOO_LARGE" "tensor exceeds shared memory capacity"))
                       (t (write-tensor! fd header slot)))))
-            (if (not (= header 0)) (ffi-free-buf header (header-size)) nil)
+            (sh-free header)
             (flock-retry! fd 8)
             r)))))
 
