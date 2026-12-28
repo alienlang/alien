@@ -513,14 +513,17 @@
       (t (res/Err (cat "unknown op " (text/qtok name))))))
   ;; Encodes operations as an RFC 6902 patch document in one affine vector pass (single map literal per op).
   (def jpatch-to-jval ((ops (list JPatchOp))) -> JVal
-    (let ((n (length ops))) (if (fx= n 0) (JArr (vec)) (JArr (ops-fill-vec ops 0 (vec-make n (JNull)))))))
-  ;; Writes encoded operation objects directly into affine dst[i..).
-  (def- ops-fill-vec ((ops (list JPatchOp)) (i i64) (dst (!vec JVal))) -> (vec JVal)
+    (let ((n (length ops)))
+      (if (fx= n 0) (JArr (vec)) (JArr (ops-fill-vec ops 0 (vec-make n (JNull)) (JStr "add") (JStr "remove") (JStr "replace"))))))
+  ;; Writes encoded operation objects directly into affine dst[i..), sharing the add/remove/replace op-name values.
+  ;; @opt-hot
+  (def- ops-fill-vec ((ops (list JPatchOp)) (i i64) (dst (!vec JVal)) (ja JVal) (jr JVal) (jp0 JVal)) -> (vec JVal)
     (if (null ops) (let ((done dst)) done)
       (ops-fill-vec (cdr ops) (fx+ i 1) (put dst i (JObj (match (car ops)
-        ((PAdd p v) (map "op" (JStr "add") "path" (JStr p) "value" v)) ((PRemove p) (map "op" (JStr "remove") "path" (JStr p)))
-        ((PReplace p v) (map "op" (JStr "replace") "path" (JStr p) "value" v)) ((PMove f p) (map "op" (JStr "move") "from" (JStr f) "path" (JStr p)))
-        ((PCopy f p) (map "op" (JStr "copy") "from" (JStr f) "path" (JStr p))) ((PTest p v) (map "op" (JStr "test") "path" (JStr p) "value" v))))))))
+        ((PAdd p v) (map "op" ja "path" (JStr p) "value" v)) ((PRemove p) (map "op" jr "path" (JStr p)))
+        ((PReplace p v) (map "op" jp0 "path" (JStr p) "value" v)) ((PMove f p) (map "op" (JStr "move") "from" (JStr f) "path" (JStr p)))
+        ((PCopy f p) (map "op" (JStr "copy") "from" (JStr f) "path" (JStr p))) ((PTest p v) (map "op" (JStr "test") "path" (JStr p) "value" v)))))
+        ja jr jp0)))
   ;; Serializes operations as RFC 6902 patch text.
   (def jpatch-format ((ops (list JPatchOp))) -> (res/Result str str) (jval-stringify (jpatch-to-jval ops)))
   ;; Patch caps: inserted logical nodes, nesting depth, and work steps.

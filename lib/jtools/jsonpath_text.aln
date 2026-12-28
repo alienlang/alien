@@ -378,12 +378,12 @@
                ((d1 (!vec v)) (vec-blit xs 0 i d0 0)))
           (vec-blit xs i n d1 (fx+ i 1))))))
 
-  ;; Removes element at index i of xs using a single unique vector allocation (zero cons cells).
+  ;; Removes element at index i (0 <= i < n) of xs using a single unique vector allocation (zero cons cells).
   (def- (vec-remove-at v) ((xs (vec v)) (i i64)) -> (vec v)
-    (let ((n (len xs)))
-      (if (fx<= n 1) (vec)
-        (let* (((d0 (!vec v)) (vec-make (fx- n 1) (at xs 0)))
-               ((d1 (!vec v)) (vec-blit xs 0 i d0 0)) ((d2 (!vec v)) (vec-blit xs (fx+ i 1) n d1 i))) d2))))
+    (let* ((n (len xs))
+           ((d0 (!vec v)) (vec-make (fx- n 1) (at xs 0)))
+           ((d1 (!vec v)) (vec-blit xs 0 i d0 0)))
+      (vec-blit xs (fx+ i 1) n d1 i)))
 
   ;; Steps for converting one JBig digit string d.
   (def- big-str-cost ((d str)) -> i64

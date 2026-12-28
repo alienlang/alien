@@ -28,57 +28,45 @@
       ((fx> (byte s i) 32) i)
       (t (bytes-skip-ws s i))))
 
-  ;; Collapses the newest k chunks in acc into one string to bound list growth on escape-heavy strings.
-  (def- collapse-top ((acc (list str)) (k i64) (out (list str))) -> (list str)
-    (if (or (fx<= k 0) (null acc))
-      (cons (bytes-concat out) acc)
-      (collapse-top (cdr acc) (fx- k 1) (cons (car acc) out))))
+  ;; Decodes a JSON string body from i whose first scan-plain special byte j is not its closing quote; returns
+  ;; (values ok text-or-err next-pos), decoding escapes into one growing buffer sized past the plain prefix.
+  (def- parse-str-esc ((s str) (i i64) (j i64) (n i64)) -> (values bool str i64)
+    (parse-str-buf s i j n (strbuf-new (fx+ (fx- j i) 16))))
 
-  ;; Parses a JSON string body starting after the opening quote; returns (values ok text-or-err next-pos).
-  (def- parse-str-loop ((s str) (i i64) (n i64) (acc (list str)) (k i64)) -> (values bool str i64)
-    (let ((j (scan/scan-plain s i n)))
-      (if (fx>= j n)
-        (values nil "unterminated JSON string" j)
-        (let ((b (byte s j)))
-          (cond
-            ((fx= b 34)
-             (let ((body (if (null acc)
-                           (sub s i j)
-                           (bytes-concat (reverse (if (fx> j i) (cons (sub s i j) acc) acc))))))
-               (values t body (fx+ j 1))))
-            ((fx< b 32) (values nil "unescaped control character in JSON string" j))
-            ((fx>= b 128) (values nil "invalid UTF-8 in JSON string" j))
-            ((fx>= (fx+ j 1) n) (values nil "unterminated escape in JSON string" j))
-            ((fx>= k 62) (parse-str-loop s i n (collapse-top acc k nil) 0))
-            (t
-             (let ((e (byte s (fx+ j 1)))
-                   (acc1 (if (fx> j i) (cons (sub s i j) acc) acc))
-                   (k1 (if (fx> j i) (fx+ k 2) (fx+ k 1))))
-               (case e
-                 ((34)  (parse-str-loop s (fx+ j 2) n (cons "\"" acc1) k1))
-                 ((92)  (parse-str-loop s (fx+ j 2) n (cons "\\" acc1) k1))
-                 ((47)  (parse-str-loop s (fx+ j 2) n (cons "/" acc1) k1))
-                 ((98)  (parse-str-loop s (fx+ j 2) n (cons (bytes-byte 8) acc1) k1))
-                 ((102) (parse-str-loop s (fx+ j 2) n (cons (bytes-byte 12) acc1) k1))
-                 ((110) (parse-str-loop s (fx+ j 2) n (cons "\n" acc1) k1))
-                 ((114) (parse-str-loop s (fx+ j 2) n (cons "\r" acc1) k1))
-                 ((116) (parse-str-loop s (fx+ j 2) n (cons "\t" acc1) k1))
-                 ((117)
-                  (let ((u1 (lex/hex4 s (fx+ j 2) n)))
-                    (cond
-                      ((fx< u1 0) (values nil "invalid \\uXXXX escape" j))
-                      ((and (fx>= u1 55296) (fx<= u1 56319))
-                       (if (and (fx<= (fx+ j 12) n) (fx= (byte s (fx+ j 6)) 92) (fx= (byte s (fx+ j 7)) 117))
-                         (let ((u2 (lex/hex4 s (fx+ j 8) n)))
-                           (if (and (fx>= u2 56320) (fx<= u2 57343))
-                             (let ((cp (fx+ 65536 (fxor (fxshl (fx- u1 55296) 10) (fx- u2 56320)))))
-                               (parse-str-loop s (fx+ j 12) n (cons (lex/utf8-encode cp) acc1) k1))
-                             (values nil "invalid low surrogate in JSON string" j)))
-                         (values nil "unpaired high surrogate in JSON string" j)))
-                      ((and (fx>= u1 56320) (fx<= u1 57343))
-                       (values nil "unpaired low surrogate in JSON string" j))
-                      (t (parse-str-loop s (fx+ j 6) n (cons (lex/utf8-encode u1) acc1) k1)))))
-                 (else (values nil "unknown escape in JSON string" j))))))))))
+  ;; Continues a body from st whose first special byte is j (self-tail-recursive); out holds the text decoded before st.
+  ;; A backslash or quote right after an escape is the next special byte, so dense escapes skip the scanner call.
+  (def- parse-str-buf ((s str) (st i64) (j i64) (n i64) (out !strbuf)) -> (values bool str i64)
+    (if (fx>= j n)
+      (values nil "unterminated JSON string" j)
+      (let ((b (byte s j)))
+        (cond
+          ((fx= b 34) (values t (strbuf-to-str (strbuf-push-slice! out s st j)) (fx+ j 1)))
+          ((fx< b 32) (values nil "unescaped control character in JSON string" j))
+          ((fx>= b 128) (values nil "invalid UTF-8 in JSON string" j))
+          ((fx>= (fx+ j 1) n) (values nil "unterminated escape in JSON string" j))
+          (t
+           (bind ((nxt i64) (cp i64) (err str)) (decode-escape s j n)
+             (if (fx< nxt 0)
+               (values nil err j)
+               (let ((c (if (fx< nxt n) (byte s nxt) 0)))
+                 (parse-str-buf s nxt (if (or (fx= c 92) (fx= c 34)) nxt (scan/scan-plain s nxt n)) n
+                   (lex/push-cp (if (fx> j st) (strbuf-push-slice! out s st j) out) cp))))))))))
+
+  ;; Decodes the escape whose backslash is at j (j + 1 < n): (values next-pos cp "") or (values -1 0 err).
+  (def- decode-escape ((s str) (j i64) (n i64)) -> (values i64 i64 str)
+    (let* ((e (byte s (fx+ j 1))) (sb (lex/short-escape-byte e 34)) (u1 (if (fx= e 117) (lex/hex4 s (fx+ j 2) n) -1)))
+      (cond
+        ((fx>= sb 0) (values (fx+ j 2) sb ""))
+        ((not (fx= e 117)) (values -1 0 "unknown escape in JSON string"))
+        ((fx< u1 0) (values -1 0 "invalid \\uXXXX escape"))
+        ((and (fx>= u1 55296) (fx<= u1 56319))
+         (let ((u2 (if (and (fx<= (fx+ j 12) n) (fx= (byte s (fx+ j 6)) 92) (fx= (byte s (fx+ j 7)) 117)) (lex/hex4 s (fx+ j 8) n) -2)))
+           (cond
+             ((fx= u2 -2) (values -1 0 "unpaired high surrogate in JSON string"))
+             ((and (fx>= u2 56320) (fx<= u2 57343)) (values (fx+ j 12) (fx+ 65536 (fxor (fxshl (fx- u1 55296) 10) (fx- u2 56320))) ""))
+             (t (values -1 0 "invalid low surrogate in JSON string")))))
+        ((and (fx>= u1 56320) (fx<= u1 57343)) (values -1 0 "unpaired low surrogate in JSON string"))
+        (t (values (fx+ j 6) u1 "")))))
 
   ;; Scans contiguous ASCII digits starting at i.
   (def- scan-digits ((s str) (i i64) (n i64)) -> i64
@@ -342,7 +330,7 @@
         (bind ((kok bool) (key str) (kn i64))
               (if (and (fx< ke n) (fx= (byte s ke) 34))
                 (values t (if (null kc) (sub s k0 ke) (intern-key s k0 ke kc)) (fx+ ke 1))
-                (parse-str-loop s k0 n nil 0))
+                (parse-str-esc s k0 ke n))
           (if (not kok)
             (values nil (jcodec-v-null c) key kn)
             (let ((cpos (skip-ws s kn n)))
@@ -406,7 +394,7 @@
         (bind ((kok bool) (key str) (kn i64))
               (if (and (fx< ke n) (fx= (byte s ke) 34))
                 (values t (sub s k0 ke) (fx+ ke 1))
-                (parse-str-loop s k0 n nil 0))
+                (parse-str-esc s k0 ke n))
           (if (not kok)
             (values 4 kn depth (jcodec-v-null c) key (map) nil)
             (let ((cpos (skip-ws s kn n)))
@@ -474,7 +462,7 @@
                   (se (scan/scan-plain s s0 n)))
              (if (and (fx< se n) (fx= (byte s se) 34))
                (values t (funcall (jcodec-mk-str c) (sub s s0 se)) "" (fx+ se 1))
-               (bind ((ok bool) (txt str) (nxt i64)) (parse-str-loop s s0 n nil 0)
+               (bind ((ok bool) (txt str) (nxt i64)) (parse-str-esc s s0 se n)
                  (if ok (values t (funcall (jcodec-mk-str c) txt) "" nxt) (values nil (jcodec-v-null c) txt nxt))))))
           ((and (fx>= depth 128) (or (fx= b 123) (fx= b 91)))
            (values nil (jcodec-v-null c) "JSON nesting depth exceeded" p))

@@ -7,7 +7,7 @@
           byte-in? byte-is? name-char-len name-end blank?
           parse-opt-int parse-int scan-number parse-string cmp-op-at
           fn-result fn-name-end fn-id fn-params slice-norm
-          utf8-count POk PFail str-scan-run hex4 utf8-encode f64-integral? f64-floor-exact)
+          utf8-count POk PFail str-scan-run hex4 push-cp short-escape-byte f64-integral? f64-floor-exact)
   (import json_scan :as scan)
   (import common_util :as _cu)
 
@@ -236,18 +236,6 @@
             (e (_cu/hex-val (byte s (fx+ i 3)))))
         (if (or (fx< a 0) (fx< b 0) (fx< c 0) (fx< e 0)) -1 (fx+ (fx* a 4096) (fx+ (fx* b 256) (fx+ (fx* c 16) e)))))))
 
-  ;; UTF-8 encoding of a Unicode scalar value.
-  (def- utf8-encode ((cp i64)) -> str
-    (cond
-      ((fx< cp 128) (bytes-byte cp))
-      ((fx< cp 2048) (cat (bytes-byte (fx+ 192 (fxshr cp 6))) (bytes-byte (fx+ 128 (fxand cp 63)))))
-      ((fx< cp 65536)
-       (cat (bytes-byte (fx+ 224 (fxshr cp 12))) (bytes-byte (fx+ 128 (fxand (fxshr cp 6) 63)))
-            (bytes-byte (fx+ 128 (fxand cp 63)))))
-      (t
-       (cat (bytes-byte (fx+ 240 (fxshr cp 18))) (bytes-byte (fx+ 128 (fxand (fxshr cp 12) 63)))
-            (bytes-byte (fx+ 128 (fxand (fxshr cp 6) 63))) (bytes-byte (fx+ 128 (fxand cp 63)))))))
-
   ;; Parses a single- or double-quoted string literal at i into its decoded UTF-8 text.
   (def- parse-string ((s str) (i i64) (n i64)) -> (Pr str)
     (str-loop s (byte s i) (fx+ i 1) (fx+ i 1) n))
@@ -279,9 +267,16 @@
              (t (let ((k (scan/utf8-len s j n)))
                   (if (fx= k 0) (fx- -1 j) (str-scan-run s q (fx+ j k) n)))))))))
 
-  ;; Appends Unicode scalar cp as UTF-8 bytes directly into out.
+  ;; Appends Unicode scalar cp to out as 1..4 UTF-8 bytes with no string allocation (little-endian u16/u32 stores).
   (def- push-cp ((out !strbuf) (cp i64)) -> !strbuf
-    (if (fx< cp 128) (strbuf-push-byte! out cp) (strbuf-push-str! out (utf8-encode cp))))
+    (cond
+      ((fx< cp 128) (strbuf-push-byte! out cp))
+      ((fx< cp 2048) (strbuf-push-u16! out (fxor 32960 (fxor (fxshr cp 6) (fxshl (fxand cp 63) 8)))))
+      ((fx< cp 65536)
+       (strbuf-push-byte! (strbuf-push-u16! out (fxor 32992 (fxor (fxshr cp 12) (fxshl (fxand (fxshr cp 6) 63) 8))))
+                          (fxor 128 (fxand cp 63))))
+      (t (strbuf-push-u32! out (fxor 2155905264 (fxor (fxshr cp 18) (fxor (fxshl (fxand (fxshr cp 12) 63) 8)
+                                                                         (fxor (fxshl (fxand (fxshr cp 6) 63) 16) (fxshl (fxand cp 63) 24)))))))))
 
   ;; Scans an escape-free literal body (begun at st) up to the closing quote q and returns it as one slice; the first backslash moves decoding into one growing buffer, so escapes cost no list cells (16 MB held 784 MB live).
   (def- str-loop ((s str) (q i64) (st i64) (j0 i64) (n i64)) -> (Pr str)
