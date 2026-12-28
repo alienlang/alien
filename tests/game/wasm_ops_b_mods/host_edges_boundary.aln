@@ -1,0 +1,58 @@
+;;; tests/game/wasm_ops_b_mods/host_edges_boundary.aln -- Host buffer, replay-hole and frame-pacer boundary steps.
+
+(module wasm_ops_b_mods.host_edges_boundary
+  (import game_bridge :as b)
+  (import wasm_ops_b_mods.common :only (hex-words))
+  (export subsystems-boundary-steps)
+
+  ;; Stage valid bytes, then check input of the same size: push "null" or the checked field of the result.
+  (def- stale-case ((checker str) (field str) (valid any) (input any)) -> (list any)
+    (list (b/s-call "good" (list "gh" checker) (list valid))
+          (b/s-call "res" (list "gh" checker) (list input))
+          (b/s-push "stale" (b/jcond (b/jisnull (b/r "res")) "null" (b/rp (list "res" field))))))
+
+  ;; Fields of checker's results on a zeroed DataView and ArrayBuffer, a plain array, and the valid bytes in both forms.
+  (def- stale-cases ((checker str) (field str) (valid str)) -> (list any)
+    (let ((c (lambda ((input any)) -> (list any) (stale-case checker field (b/r valid) input))))
+      (append
+        (list (b/s-new "zeroB" "ArrayBuffer" (list (b/jlen (b/r valid)))) (b/s-new "zeroV" "DataView" (list (b/r "zeroB")))
+              (b/s-let "goodB" (b/ab (b/r valid))) (b/s-new "goodV" "DataView" (list (b/r "goodB"))))
+        (append (c (b/r "zeroV")) (append (c (b/r "zeroB"))
+          (append (c (b/jfill 204 0)) (append (c (b/r "goodV")) (c (b/r "goodB")))))))))
+
+  ;; Input that JS or the Wasm ABI would misread: other buffer types after a valid one, holes in a replay log after a
+  ;; full one, and values that only look like numbers.
+  (def subsystems-boundary-steps () -> (list any)
+    (let ((row (lambda ((v i64) (dt i64)) -> any (b/jlist (list v v v v dt))))
+          (touch (lambda ((x any) (y any)) -> any
+                   (b/jlist (list (b/jmap (list (cons "id" 1) (cons "phase" 1) (cons "x" x) (cons "y" y))))))))
+      (append
+        (list (b/s-let "stale" (b/jvec)) (b/s-new "agpc" "Uint8Array" (list 1544))
+              (b/s-call0 (list "agpc" "set") (list (b/hex (hex-words (list 1129334593 1) "")))))
+        (append (stale-cases "validateAgdl" "cmdCount" "sbytes")
+          (append (cons (b/s-let "strict" (b/jvec))
+                    (list (b/s-each "in" (b/jlist (list (b/r "zeroV") (b/r "zeroB") (b/r "goodV") (b/r "goodB") "text"))
+                      (list (b/s-call0 (list "gs" "validateAgdlStrictBytes") (list (b/r "sbytes")))
+                            (b/s-call "ok" (list "gs" "validateAgdlStrictBytes") (list (b/r "in"))) (b/s-push "strict" (b/r "ok"))))
+                          (b/s-set "out" "strict" (b/jstr (b/r "strict")))))
+          (append (stale-cases "parseParamContract" "defaults" "agpc")
+            (list
+              (b/s-set "out" "stale" (b/jstr (b/jmap-arr (b/r "stale") "v" (b/jcond (b/jeq (b/jtypeof (b/r "v")) "object") (b/jlen (b/r "v")) (b/r "v")))))
+              (b/s-call0 (list "gs" "encodeReplayShareUrl") (list "https://example.com/" 1 (b/jlist (list (row 7 30000) (row 7 30000) (row 7 30000)))))
+              (b/s-new "holes" "Array" (list 3)) (b/s-set "holes" 0 (row 1 20000)) (b/s-set "holes" 2 (row 3 20000))
+              (b/s-call "holeU" (list "gs" "encodeReplayShareUrl") (list "https://example.com/" 1 (b/r "holes")))
+              (b/s-new "holeUrl" "URL" (list (b/r "holeU")))
+              (b/s-call "holeD" (list "gs" "decodeReplayFromLocation") (list (b/rp (list "holeUrl" "search"))))
+              (b/s-set "out" "holeRow" (b/jstr (b/rp (list "holeD" "inputs" 1))))
+              (b/s-call "aginBad" (list "gh" "encodeAgin") (list (b/jmap (list (cons "ptrX" "5") (cons "ptrY" (b/jt)) (cons "touches" (touch "6" (b/jt)))))))
+              (b/s-call "aginZero" (list "gh" "encodeAgin") (list (b/jmap (list (cons "touches" (touch 0 0))))))
+              (b/s-set "out" "aginOk" (b/jbufeq (b/r "aginBad") (b/r "aginZero")))
+              (b/s-new "fpBad" (list "gh" "FramePacer") nil)
+              (b/s-let "ticks" (b/jvec))
+              (b/s-each "v" (b/jlist (list (b/jn) "20" (b/jt) 40 "60" 56.5))
+                (list (b/s-call0 (list "fpBad" "record") (list (b/jcond (b/jeq (b/jtypeof (b/r "v")) "number") (b/jnan) (b/r "v"))))
+                      (b/s-call "tk" (list "fpBad" "tick") (list (b/r "v"))) (b/s-push "ticks" (b/r "tk"))))
+              (b/s-call "fpBadS" (list "fpBad" "stats") nil)
+              (b/s-push "ticks" (b/rp (list "fpBadS" "samples")))
+              (b/s-set "out" "ticks" (b/jstr (b/r "ticks"))))))))))
+)

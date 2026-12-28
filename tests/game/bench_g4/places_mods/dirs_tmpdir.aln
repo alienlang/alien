@@ -1,0 +1,53 @@
+;;; tests/game/bench_g4/places_mods/dirs_tmpdir.aln -- Unusual and unusable TMPDIR validation checks.
+
+(module bench_g4.places_mods.dirs_tmpdir
+  (import sh :as sh)
+  (import bench_g4.support :only (Ctx chk ctx-fake fake pass shell skip work))
+  (import bench_g4.checkout :only (expect-early expect-pass out-of run-elf run-unpriv-elf))
+  (export check-tmpdir)
+
+  ;; ---- TMPDIR ----
+
+  ;; Refuse a TMPDIR before any command.
+  (def- tmpdir-refused ((c Ctx) (label str) (value str) (want str)) -> bool (!io !fs !fs-ro !exec)
+    (expect-early c label (run-elf c (ctx-fake c) (list (cons "TMPDIR" value)) nil) want))
+
+  ;; Refuse a TMPDIR before any command, running without root capabilities when uid is 0.
+  (def- tmpdir-refused-unpriv ((c Ctx) (label str) (value str) (want str)) -> bool (!io !fs !fs-ro !exec)
+    (expect-early c label (run-unpriv-elf c (ctx-fake c) (list (cons "TMPDIR" value)) nil) want))
+
+  ;; Directories with unusual names are used and left empty. Anything that cannot hold the scratch directory is refused.
+  (def check-tmpdir ((c Ctx) (unpriv-ok bool)) -> bool (!io !fs !fs-ro !exec)
+    (let* ((base (work c "tmps")) (odd (sh/path-join base "it's a \"dir\" $HOME")) (nl (cat base "/line\nbreak")))
+      (and (shell (cat "mkdir \"$1\" && cd \"$1\" && mkdir \"$2\" \"$3\" cwd locked locked/sub plain && : >file && "
+                       "mkfifo fifo && ln -s loop loop && ln -s nowhere dangling && chmod 0 locked && chmod 500 plain")
+                  (list base odd nl))
+           (expect-pass c "TMPDIR with spaces and quotes" (run-elf c (ctx-fake c) (list (cons "TMPDIR" odd)) nil) t)
+           (chk (string-eq-at (out-of (read-file (fake c "log"))) 0 (cat odd "/alien-g4.")) "TMPDIR was not used")
+           (expect-pass c "relative TMPDIR"
+                        (run-elf c (sh/path-join base "cwd")
+                                 (list (cons "TMPDIR" "../it's a \"dir\" $HOME")
+                                       (cons "ALIEN_SCRIPT_PATH" (fake c "bench/games/bench_g4.aln"))) nil) t)
+           (chk (and (null (sys-readdir odd)) (null (sys-readdir (sh/path-join base "cwd")))
+                     (fx= (len (sys-readdir base)) 9))
+                (cat "stray files around TMPDIR: " (string-join (sys-readdir base) ", ")))
+           (tmpdir-refused c "TMPDIR with a line break" nl "the path of TMPDIR contains a line break")
+           (tmpdir-refused c "TMPDIR that ends in a line break" (cat odd "\n") "the path of TMPDIR contains a line break")
+           (expect-early c "relative TMPDIR below a directory with a line break"
+                         (run-elf c nl
+                                  (list (cons "TMPDIR" "../plain")
+                                        (cons "ALIEN_SCRIPT_PATH" (fake c "bench/games/bench_g4.aln"))) nil)
+                         "the path of TMPDIR contains a line break")
+           (tmpdir-refused c "TMPDIR is a loop" (cat base "/loop") "TMPDIR is out of reach: ")
+           (tmpdir-refused c "TMPDIR is a dangling link" (cat base "/dangling") "TMPDIR is not a directory: ")
+           (tmpdir-refused c "TMPDIR is absent" (cat base "/absent") "TMPDIR is not a directory: ")
+           (tmpdir-refused c "TMPDIR is a file" (cat base "/file") "TMPDIR is not a directory: ")
+           (tmpdir-refused c "TMPDIR is a FIFO" (cat base "/fifo") "TMPDIR is not a directory: ")
+           (if unpriv-ok
+             (and (tmpdir-refused-unpriv c "TMPDIR out of reach" (cat base "/locked/sub") "TMPDIR is out of reach: ")
+                  (tmpdir-refused-unpriv c "TMPDIR is read-only" (cat base "/plain")
+                                         "cannot create a scratch directory in TMPDIR"))
+             (skip "locked/read-only TMPDIR permission checks: running as root without setpriv"))
+           (shell "chmod 700 \"$1/locked\" \"$1/plain\"" (list base))
+           (pass "unusual TMPDIR names work, unusable ones are refused before any command"))))
+)
