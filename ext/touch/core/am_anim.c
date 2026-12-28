@@ -554,6 +554,13 @@ bool am_anim_hero_get_rect(const AmAnimEngine *eng, AmAnimHandle handle, AmHeroR
     return true;
 }
 
+/* The browser bridge only starts springs, so its build drops the decay and hero steps. */
+#ifdef AM_WASM_HAS_PROFILES
+#define AM_ANIM_ALL_KINDS false
+#else
+#define AM_ANIM_ALL_KINDS true
+#endif
+
 uint32_t am_anim_tick(AmAnimEngine *eng, uint32_t dt_us, AmAnimOut *out, uint32_t out_cap) {
     if (eng == NULL || eng->active_mask == 0ULL) return 0U;
     double dt_s = (double)dt_us * 1.0e-6;
@@ -572,9 +579,9 @@ uint32_t am_anim_tick(AmAnimEngine *eng, uint32_t dt_us, AmAnimOut *out, uint32_
                                          s->u.spring.damping, s->u.spring.mass,
                                          s->u.spring.pos_eps, s->u.spring.vel_eps, dt_s);
             emit_val = s->pos;
-        } else if (s->kind == (uint8_t)AM_ANIM_DECAY) {
+        } else if (AM_ANIM_ALL_KINDS && s->kind == (uint8_t)AM_ANIM_DECAY) {
             settled = am_step_decay(s, dt_s, &emit_val);
-        } else if (s->kind == (uint8_t)AM_ANIM_HERO) {
+        } else if (AM_ANIM_ALL_KINDS && s->kind == (uint8_t)AM_ANIM_HERO) {
             settled = am_step_spring_ode(&s->pos, &s->vel, s->target, (double)s->u.hero.stiffness,
                                          (double)s->u.hero.damping, (double)s->u.hero.mass,
                                          (double)s->u.hero.pos_eps, (double)s->u.hero.vel_eps, dt_s);
