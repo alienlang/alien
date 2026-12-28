@@ -5,13 +5,11 @@
   (export validate-put-row-body count-open-live-body apply-tid-run-body apply-ops-cached-body stage-frame-ready-len-body check-stage-preconds-body eng-stage-write-core-body eng-stage-custom-frame-impl-body)
 
   (import result :as res)
-  (import db_mobile.scalar :as sl)
   (import db.types :as dbt)
   (import db_mobile.log :as lg)
   (import db_mobile.segment :as sg)
   (import db_mobile.validate :as val)
   (import db_mobile.admit :as ad)
-  (import db_mobile.recover :as rc)
   (import db_mobile.codec :as cd)
   (import db_mobile.verified_view :as vv)
   (import db_mobile.row_seg_view :as rsv)

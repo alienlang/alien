@@ -5,13 +5,11 @@
   (export finish-mig-stage-body eng-migrate-add-nullable-col-body replay-mig-tables-body compact-heap-rsv-tables-body finish-replay-snap-body eng-apply-replay-frame-opt-body)
 
   (import result :as res)
-  (import db_mobile.scalar :as sl)
   (import db.types :as dbt)
   (import db_mobile.log :as lg)
   (import db_mobile.segment :as sg)
   (import db_mobile.validate :as val)
   (import db_mobile.admit :as ad)
-  (import db_mobile.recover :as rc)
   (import db_mobile.codec :as cd)
   (import db_mobile.verified_view :as vv)
   (import db_mobile.row_seg_view :as rsv)
