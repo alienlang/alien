@@ -787,7 +787,7 @@
       (t (values 0 rem))))
 
   ;; Budgeted O(1) bottom-up fact bitmask for `e` under `nn`, threading remaining AST node budget `rem` (`<= 32` nodes total).
-  ;; Returning `0` on budget exhaustion is strictly conservative (never enables an unsound elision) and prevents Θ(n^2) walks.
+  ;; Returning `0` on budget exhaustion is strictly conservative (never enables an unsound elision) and prevents O(n^2) walks.
   (def- expr-facts-mask-b ((nn (map str bool)) (e ir/Expr) (rem i64)) -> (values i64 i64)
     (if (fx<= rem 0)
       (values 0 0)

@@ -837,42 +837,38 @@
 
   ;; ---- Main `_process` / `_process_interleaved` Core & Frame Builder ----
 
-  ;; Emit the body of `process` / `process_interleaved` (validation, I/O copy, drain, segmented LICM loop, Phase 2).
-  (def- emit-process-core ((b enc/X64Buf) (p sc/Program) (interleaved bool) (ci i64) (co i64) (maxf i64)
-                           (sts (list ir/Step)) (esoff i64) (tmp-off i64) (out-base i64) (eval-base i64)
-                           (loc-base i64) (out-map (map i64 i64)) (xf-map (map i64 i64))
-                           (dmap (map str i64)) (ctx-io ex/StepCtx) (lp ex/LocPool) (stride i64)
-                           (l-slab i64) (l-arg i64) (l-ret i64)) -> (pair enc/X64Buf ex/LocPool)
-    (let* ((sfi-hit (es/match-single-frame-sfi p t -1))
+  ;; Stack offset of the drain/crossfade scratch area: SysV protects [0..47], Win64 [0..223] (7 GPRs + MXCSR@56 + xmm6..15).
+  (def- tmp-off-of ((w64 bool)) -> i64 (if w64 224 48))
+
+  ;; True when planar `process` copies block input and output directly through the bulk readout, bypassing `_adsp_io_*`.
+  (def- direct-blk-io-p ((p sc/Program)) -> bool
+    (and (null (es/match-single-frame-sfi p t -1)) (null (vec/x64-try-cascade p)) (not (null (vec/try-bulk-readout p)))))
+
+  ;; Emit the part of `process` between the input and output copies (drain, segmented LICM loop, Phase 2), returning
+  ;; `(code . frame-size)`. Only a planar entry with `direct-blk-io` differs from the interleaved one. Fails closed if
+  ;; the total stack frame exceeds `4080` bytes.
+  (def- emit-process-mid ((p sc/Program) (w64 bool) (direct-blk-io bool)) -> (res/Result (pair enc/X64Buf i64) str)
+    (let* ((k (sc/program-kernel p))
+           (sts (ir/kernel-steps k))
+           (esoff (es/slab-off "emit_x64" p (sc/program-event-stage p)))
+           (dmap (es/build-delay-map (sc/program-delays p) 0 (map)))
+           (out-map-p (es/build-out-slots p sts 0 0 (map) (map))) (out-map (car out-map-p))
+           (xf-map (car (cdr out-map-p))) (n-outs (cdr (cdr out-map-p)))
+           (tmp-off (tmp-off-of w64))
+           (out-base (if w64 320 144))
+           (stride (if (prog-uses-ymm-p p) 32 16))
+           (eval-base (fx+ out-base (es/align16 (fx* n-outs 4))))
+           (max-dep (fx+ (es/max-prog-eval-depth ops/stmts-eval-depth p sts 2048 1) 2))
+           (eval-bytes (fx* max-dep stride))
+           (loc-base (fx+ eval-base eval-bytes))
+           (ctx-io (ex/stepctx-with-stride
+                     (ex/make-stepctx p eval-base loc-base out-base nil -1 0 0 -1 (map) out-map nil dmap) stride))
+           (lp0 (ex/lp-new))
+           (sfi-hit (es/match-single-frame-sfi p t -1))
            (cas-hit (and (null sfi-hit) (vec/x64-try-cascade p)))
            (ro-hit (and (null sfi-hit) (null cas-hit) (vec/try-bulk-readout p)))
-           (direct-blk-io (and (not interleaved) (not (null ro-hit))))
-           (b1 (rt/emit-check-slab b p (enc/RBX) l-slab))
-           (b2 (enc/x-jcc (enc/x-alu-ri b1 7 0 (enc/R14) maxf) (enc/CC-A) l-arg))
-           ;; `frames == 0` -> return `0`
-           (l-nz-p (enc/buf-new-lbl b2)) (l-nz (car l-nz-p)) (b3 (cdr l-nz-p))
-           (b4 (enc/x-jcc (enc/x-test-rr b3 0 (enc/R14) (enc/R14)) (enc/CC-NE) l-nz))
-           (b5 (enc/buf-def-lbl (enc/x-jmp (enc/x-alu-rr b4 6 0 (enc/RAX) (enc/RAX)) l-ret) l-nz))
-           ;; Validate `in`/`out` pointers
-           (b6 (cond
-                 ((fx<= ci 0) b5)
-                 (interleaved (enc/x-jcc (enc/x-test-ri (enc/x-jcc (enc/x-test-rr b5 1 (enc/R12) (enc/R12)) (enc/CC-E) l-arg)
-                                                        1 (enc/R12) 3) (enc/CC-NE) l-arg))
-                 (t (emit-check-planar-ptrs (enc/x-jcc (enc/x-test-rr b5 1 (enc/R12) (enc/R12)) (enc/CC-E) l-arg)
-                                            (enc/R12) 0 ci l-arg))))
-           (b7 (cond
-                 ((fx<= co 0) b6)
-                 (interleaved (enc/x-jcc (enc/x-test-ri (enc/x-jcc (enc/x-test-rr b6 1 (enc/R13) (enc/R13)) (enc/CC-E) l-arg)
-                                                        1 (enc/R13) 3) (enc/CC-NE) l-arg))
-                 (t (emit-check-planar-ptrs (enc/x-jcc (enc/x-test-rr b6 1 (enc/R13) (enc/R13)) (enc/CC-E) l-arg)
-                                            (enc/R13) 0 co l-arg))))
-           ;; Copy input samples -> `_adsp_io_in` (skipped when planar bulk-readout copies directly `in[c] -> _adsp_blk`)
-           (b8 (cond
-                 (direct-blk-io b7)
-                 (interleaved (emit-copy-interleaved b7 p nil ci))
-                 (t (emit-copy-planar b7 p nil 0 ci))))
            ;; Load `pos` @ 260 into `r15d`, save `next_pos = pos + frames` @ `tmp-off + 40`, drain ring!
-           (b9 (enc/x-mov-rm b8 0 (enc/R15) (enc/RBX) 260))
+           (b9 (enc/x-mov-rm (enc/buf-new) 0 (enc/R15) (enc/RBX) 260))
            (b10 (enc/x-mov-mr (enc/x-alu-rr (enc/x-mov-rr b9 0 (enc/RAX) (enc/R15)) 0 0 (enc/RAX) (enc/R14))
                               0 (enc/RSP) (fx+ tmp-off 40) (enc/RAX)))
            (b11 (rt/emit-drain-inline b10 p tmp-off))
@@ -893,7 +889,7 @@
            (b15 (enc/x-mov-rm (enc/buf-def-lbl b14 l-seg) 0 (enc/RAX) (enc/RSP) (fx+ tmp-off 44)))
            (b16 (enc/x-jcc (enc/x-alu-rr b15 7 0 (enc/RAX) (enc/R14)) (enc/CC-AE) l-sdn))
            ;; 1. Apply due events at `seg_start`
-           (rev (emit-apply-due-events b16 p eval-base loc-base out-base tmp-off out-map dmap lp pin-p))
+           (rev (emit-apply-due-events b16 p eval-base loc-base out-base tmp-off out-map dmap lp0 pin-p))
            ;; 2. Compute `eax = seg_len = frames - seg_start`, clamp vs next event, periodic, crossfade
            (b17 (enc/x-mov-rm (car rev) 0 (enc/RCX) (enc/RSP) (fx+ tmp-off 44)))
            (b18 (enc/x-alu-rr (enc/x-mov-rr b17 0 (enc/RAX) (enc/R14)) 5 0 (enc/RAX) (enc/RCX)))
@@ -947,79 +943,78 @@
                 (emit-gen-seg b29 p sts nb eval-base loc-base out-base tmp-off
                               out-map xf-map dmap ctx-io (cdr rev) stride pin-p))))
            ;; 5. Phase 2: crossfade retirement FIRST, then periodic completions
-           (lp-p2 (ex/lp-reset-to lp (cdr rseg)))
+           (lp-p2 (ex/lp-reset-to lp0 (cdr rseg)))
            (rxf (xf/emit-phase2-xf (car rseg) p (sc/program-banks p) eval-base loc-base out-base tmp-off out-map dmap lp-p2 pin-p))
            (rpr (emit-phase2-per (car rxf) p sts 0 0 0 nb eval-base loc-base out-base out-map dmap (cdr rxf) stride pin-p))
            ;; Advance `seg_start = seg_end` (`[rsp + tmp-off + 52]`)
            (b39 (enc/x-mov-mr (enc/x-mov-rm (car rpr) 0 (enc/RAX) (enc/RSP) (fx+ tmp-off 52)) 0 (enc/RSP) (fx+ tmp-off 44) (enc/RAX)))
            (b40 (enc/buf-def-lbl (enc/x-jmp b39 l-seg) l-sdn))
+           (max-sp (ex/lp-max-spills (cdr rpr)))
+           (frame-sz (es/align16 (fx+ loc-base (fx* (if (fx< max-sp 1) 1 max-sp) stride)))))
+      (if (fx> frame-sz 4080)
+        (res/Err (cat "emit_x64: stack frame " (str frame-sz) " bytes exceeds 4080-byte limit"))
+        (res/Ok (cons b40 frame-sz)))))
+
+  ;; Emit the start of `process` / `process_interleaved`: validation and the copy of input samples to `_adsp_io_in`.
+  (def- emit-process-head ((b enc/X64Buf) (p sc/Program) (interleaved bool) (direct-blk-io bool) (ci i64) (co i64)
+                           (maxf i64) (l-slab i64) (l-arg i64) (l-ret i64)) -> enc/X64Buf
+    (let* ((b1 (rt/emit-check-slab b p (enc/RBX) l-slab))
+           (b2 (enc/x-jcc (enc/x-alu-ri b1 7 0 (enc/R14) maxf) (enc/CC-A) l-arg))
+           ;; `frames == 0` -> return `0`
+           (l-nz-p (enc/buf-new-lbl b2)) (l-nz (car l-nz-p)) (b3 (cdr l-nz-p))
+           (b4 (enc/x-jcc (enc/x-test-rr b3 0 (enc/R14) (enc/R14)) (enc/CC-NE) l-nz))
+           (b5 (enc/buf-def-lbl (enc/x-jmp (enc/x-alu-rr b4 6 0 (enc/RAX) (enc/RAX)) l-ret) l-nz))
+           ;; Validate `in`/`out` pointers
+           (b6 (cond
+                 ((fx<= ci 0) b5)
+                 (interleaved (enc/x-jcc (enc/x-test-ri (enc/x-jcc (enc/x-test-rr b5 1 (enc/R12) (enc/R12)) (enc/CC-E) l-arg)
+                                                        1 (enc/R12) 3) (enc/CC-NE) l-arg))
+                 (t (emit-check-planar-ptrs (enc/x-jcc (enc/x-test-rr b5 1 (enc/R12) (enc/R12)) (enc/CC-E) l-arg)
+                                            (enc/R12) 0 ci l-arg))))
+           (b7 (cond
+                 ((fx<= co 0) b6)
+                 (interleaved (enc/x-jcc (enc/x-test-ri (enc/x-jcc (enc/x-test-rr b6 1 (enc/R13) (enc/R13)) (enc/CC-E) l-arg)
+                                                        1 (enc/R13) 3) (enc/CC-NE) l-arg))
+                 (t (emit-check-planar-ptrs (enc/x-jcc (enc/x-test-rr b6 1 (enc/R13) (enc/R13)) (enc/CC-E) l-arg)
+                                            (enc/R13) 0 co l-arg)))))
+      ;; Planar bulk-readout copies directly `in[c] -> _adsp_blk`.
+      (cond (direct-blk-io b7)
+            (interleaved (emit-copy-interleaved b7 p nil ci))
+            (t (emit-copy-planar b7 p nil 0 ci)))))
+
+  ;; Emit either `<p>_process` (`interleaved=nil`) or `<p>_process_interleaved` (`interleaved=t`) around `mid`.
+  (def- emit-process-fn ((p sc/Program) (interleaved bool) (direct-blk-io bool) (w64 bool)
+                         (mid enc/X64Buf) (frame-sz i64)) -> enc/X64Buf
+    (let* ((k (sc/program-kernel p)) (co (ir/kernel-chans-out k)) (tmp-off (tmp-off-of w64))
+           (bp0 (if w64 (rt/emit-win64-fp-prologue (enc/buf-new) frame-sz)
+                  (rt/emit-fp-prologue (enc/buf-new) frame-sz)))
+           (r0 (if w64 (enc/RCX) (enc/RDI)))
+           (r1 (if w64 (enc/RDX) (enc/RSI)))
+           (r2 (if w64 (enc/R8) (enc/RDX)))
+           (r3 (if w64 (enc/R9) (enc/RCX)))
+           ;; Move incoming args: `rbx=arg0(slab), r12=arg1(in), r13=arg2(out), r14d=arg3(frames)`
+           (bp1 (enc/x-mov-rr (enc/x-mov-rr (enc/x-mov-rr (enc/x-mov-rr bp0 1 (enc/RBX) r0)
+                                                          1 (enc/R12) r1)
+                                            1 (enc/R13) r2)
+                              0 (enc/R14) r3))
+           (l-slab-p (enc/buf-new-lbl bp1)) (l-slab (car l-slab-p)) (l-arg-p (enc/buf-new-lbl (cdr l-slab-p)))
+           (l-arg (car l-arg-p)) (l-ret-p (enc/buf-new-lbl (cdr l-arg-p))) (l-ret (car l-ret-p))
+           (bp4 (cdr l-ret-p))
+           (b40 (enc/buf-join (emit-process-head bp4 p interleaved direct-blk-io (ir/kernel-chans-in k) co
+                                                 (ir/kernel-max-frames k) l-slab l-arg l-ret) mid))
            ;; Copy `_adsp_io_out` -> host output buffers (skipped when direct readout already wrote `out[c]`), THEN publish `next_pos`!
            (b41 (cond
                   (direct-blk-io b40)
                   (interleaved (emit-copy-interleaved b40 p t co))
                   (t (emit-copy-planar b40 p t 0 co))))
            (b42 (enc/x-mov-mr (enc/x-mov-rm b41 0 (enc/RAX) (enc/RSP) (fx+ tmp-off 40)) 0 (enc/RBX) 260 (enc/RAX)))
-           (b43 (enc/x-jmp (enc/x-alu-rr b42 6 0 (enc/RAX) (enc/RAX)) l-ret)))
-      (cons b43 (cdr rpr))))
-
-  ;; Emit either `<p>_process` (`interleaved=nil`) or `<p>_process_interleaved` (`interleaved=t`) for `abi`. Returns `(buf . frame-sz)`; fails closed if total stack frame exceeds `4080` bytes.
-  (def- emit-process-fn-abi ((p sc/Program) (interleaved bool) (abi i64)) -> (res/Result (pair enc/X64Buf i64) str)
-    (let* ((w64 (fx= abi (rt/ABI-WIN64)))
-           (k (sc/program-kernel p))
-           (maxf (ir/kernel-max-frames k))
-           (ci (ir/kernel-chans-in k))
-           (co (ir/kernel-chans-out k))
-           (sts (ir/kernel-steps k))
-           (esoff (es/slab-off "emit_x64" p (sc/program-event-stage p)))
-           (dmap (es/build-delay-map (sc/program-delays p) 0 (map)))
-           (out-map-p (es/build-out-slots p sts 0 0 (map) (map))) (out-map (car out-map-p))
-           (xf-map (car (cdr out-map-p))) (n-outs (cdr (cdr out-map-p)))
-           ;; SysV protected [0..47], tmp-off=48, out-base=144; Win64 protected [0..223] (7 GPRs + MXCSR@56 + xmm6..15), tmp-off=224, out-base=320.
-           (tmp-off (if w64 224 48))
-           (out-base (if w64 320 144))
-           (stride (if (prog-uses-ymm-p p) 32 16))
-           (eval-base (fx+ out-base (es/align16 (fx* n-outs 4))))
-           (max-dep (fx+ (es/max-prog-eval-depth ops/stmts-eval-depth p sts 2048 1) 2))
-           (eval-bytes (fx* max-dep stride))
-           (loc-base (fx+ eval-base eval-bytes))
-           (ctx-io (ex/stepctx-with-stride
-                     (ex/make-stepctx p eval-base loc-base out-base nil -1 0 0 -1 (map) out-map nil dmap) stride))
-           (lp0 (ex/lp-new))
-           (db0 (enc/buf-new))
-           (dl-slab-p (enc/buf-new-lbl db0)) (dl-slab (car dl-slab-p)) (dl-arg-p (enc/buf-new-lbl (cdr dl-slab-p)))
-           (dl-arg (car dl-arg-p)) (dl-ret-p (enc/buf-new-lbl (cdr dl-arg-p))) (dl-ret (car dl-ret-p))
-           (db3 (cdr dl-ret-p))
-           (dry (emit-process-core db3 p interleaved ci co maxf sts esoff
-                                   tmp-off out-base eval-base loc-base out-map xf-map dmap ctx-io lp0 stride
-                                   dl-slab dl-arg dl-ret))
-           (max-sp (ex/lp-max-spills (cdr dry)))
-           (frame-sz (es/align16 (fx+ loc-base (fx* (if (fx< max-sp 1) 1 max-sp) stride)))))
-      (if (fx> frame-sz 4080)
-        (res/Err (cat "emit_x64: stack frame " (str frame-sz) " bytes exceeds 4080-byte limit"))
-        (let* ((bp0 (if w64 (rt/emit-win64-fp-prologue (enc/buf-new) frame-sz)
-                      (rt/emit-fp-prologue (enc/buf-new) frame-sz)))
-               (r0 (if w64 (enc/RCX) (enc/RDI)))
-               (r1 (if w64 (enc/RDX) (enc/RSI)))
-               (r2 (if w64 (enc/R8) (enc/RDX)))
-               (r3 (if w64 (enc/R9) (enc/RCX)))
-               ;; Move incoming args: `rbx=arg0(slab), r12=arg1(in), r13=arg2(out), r14d=arg3(frames)`
-               (bp1 (enc/x-mov-rr (enc/x-mov-rr (enc/x-mov-rr (enc/x-mov-rr bp0 1 (enc/RBX) r0)
-                                                              1 (enc/R12) r1)
-                                                1 (enc/R13) r2)
-                                  0 (enc/R14) r3))
-               (l-slab-p (enc/buf-new-lbl bp1)) (l-slab (car l-slab-p)) (l-arg-p (enc/buf-new-lbl (cdr l-slab-p)))
-               (l-arg (car l-arg-p)) (l-ret-p (enc/buf-new-lbl (cdr l-arg-p))) (l-ret (car l-ret-p))
-               (bp4 (cdr l-ret-p))
-               (cr (emit-process-core bp4 p interleaved ci co maxf sts esoff
-                                      tmp-off out-base eval-base loc-base out-map xf-map dmap ctx-io lp0 stride
-                                      l-slab l-arg l-ret))
-               ;; Error exits -> shared epilogue `l-ret`
-               (be1 (enc/x-jmp (enc/x-mov-ri32 (enc/buf-def-lbl (car cr) l-slab) 0 (enc/RAX) -1) l-ret))
-               (be2 (enc/x-mov-ri32 (enc/buf-def-lbl be1 l-arg) 1 (enc/RCX) 1))
-               (be3 (enc/x-mov-ri32 (rt/emit-bump-stat be2 p (enc/RBX) 0 (enc/RCX)) 0 (enc/RAX) -2))
-               (bf (if w64 (rt/emit-win64-fp-epilogue (enc/buf-def-lbl be3 l-ret) frame-sz)
-                     (rt/emit-fp-epilogue (enc/buf-def-lbl be3 l-ret) frame-sz))))
-          (res/Ok (cons bf frame-sz))))))
+           (b43 (enc/x-jmp (enc/x-alu-rr b42 6 0 (enc/RAX) (enc/RAX)) l-ret))
+           ;; Error exits -> shared epilogue `l-ret`
+           (be1 (enc/x-jmp (enc/x-mov-ri32 (enc/buf-def-lbl b43 l-slab) 0 (enc/RAX) -1) l-ret))
+           (be2 (enc/x-mov-ri32 (enc/buf-def-lbl be1 l-arg) 1 (enc/RCX) 1))
+           (be3 (enc/x-mov-ri32 (rt/emit-bump-stat be2 p (enc/RBX) 0 (enc/RCX)) 0 (enc/RAX) -2))
+           (be4 (enc/buf-def-lbl be3 l-ret)))
+      (if w64 (rt/emit-win64-fp-epilogue be4 frame-sz) (rt/emit-fp-epilogue be4 frame-sz))))
 
   ;; ---- Module Assembly Across All 18 Exported C ABI Symbols ----
 
@@ -1072,29 +1067,30 @@
         ((not (ir/kernel-fused k))
          (res/Err "emit_x64: direct x86-64 AVX2/FMA backend requires the fused floating-point profile"))
         (t
-         (match (emit-process-fn-abi p nil abi)
-           ((res/Err m) (res/Err m))
-           ((res/Ok pf-p)
-            (match (emit-process-fn-abi p t abi)
-              ((res/Err m) (res/Err m))
-              ((res/Ok pf-i)
-               (let* ((nm (ir/kernel-name k))
-                      (rp (rt/ro-pack-runtime-tables p))
-                      (fns (append (rt/emit-getters p)
-                                   (list (cons "_init" (rt/emit-init-abi p abi))
-                                         (cons "_param_set" (rt/emit-param-set-abi p abi))
-                                         (cons "_table_set" (rt/emit-table-set-abi p abi))
-                                         (cons "_bank_set" (rt/emit-bank-set-abi p abi))
-                                         (cons "_prefault" (rt/emit-prefault-abi p abi))
-                                         (cons "_position" (rt/emit-position-abi p abi))
-                                         (cons "_ring_push_n" (rt/emit-ring-push-n-abi p abi))
-                                         (cons "_process" (car pf-p))
-                                         (cons "_process_interleaved" (car pf-i)))))
-                      (text-p (link-fns nm fns 0 nil nil nil)) (text (car text-p)) (tsym (car (cdr text-p)))
-                      (rels (cdr (cdr text-p)))
-                      (all-syms (append (enc/ro-syms rp) tsym)))
-                 (res/Ok (cons (make-X64Parts text (enc/ro-bytes rp) (enc/ro-align rp) all-syms rels)
-                               (cons (cdr pf-p) (cdr pf-i)))))))))))))
+         (let* ((w64 (fx= abi (rt/ABI-WIN64))) (dio (direct-blk-io-p p)) (rp-p (emit-process-mid p w64 dio)))
+           (match rp-p
+             ((res/Err m) (res/Err m))
+             ((res/Ok mp)
+              (match (if dio (emit-process-mid p w64 nil) rp-p)
+                ((res/Err m) (res/Err m))
+                ((res/Ok mi)
+                 (let* ((nm (ir/kernel-name k))
+                        (rp (rt/ro-pack-runtime-tables p))
+                        (fns (append (rt/emit-getters p)
+                                     (list (cons "_init" (rt/emit-init-abi p abi))
+                                           (cons "_param_set" (rt/emit-param-set-abi p abi))
+                                           (cons "_table_set" (rt/emit-table-set-abi p abi))
+                                           (cons "_bank_set" (rt/emit-bank-set-abi p abi))
+                                           (cons "_prefault" (rt/emit-prefault-abi p abi))
+                                           (cons "_position" (rt/emit-position-abi p abi))
+                                           (cons "_ring_push_n" (rt/emit-ring-push-n-abi p abi))
+                                           (cons "_process" (emit-process-fn p nil dio w64 (car mp) (cdr mp)))
+                                           (cons "_process_interleaved" (emit-process-fn p t nil w64 (car mi) (cdr mi))))))
+                        (text-p (link-fns nm fns 0 nil nil nil)) (text (car text-p)) (tsym (car (cdr text-p)))
+                        (rels (cdr (cdr text-p)))
+                        (all-syms (append (enc/ro-syms rp) tsym)))
+                   (res/Ok (cons (make-X64Parts text (enc/ro-bytes rp) (enc/ro-align rp) all-syms rels)
+                                 (cons (cdr mp) (cdr mi))))))))))))))
 
   ;; Assemble all 18 C ABI functions + `.rodata` for `abi` (`ABI-SYSV` or `ABI-WIN64`).
   (def emit-x64-parts-abi ((p sc/Program) (abi i64)) -> (res/Result X64Parts str)

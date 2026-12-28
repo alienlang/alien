@@ -642,8 +642,7 @@
            (esoff (if-some (pl (lay/layout-find (sc/program-layout p) (sc/program-event-stage p)))
                     (lay/placed-offset pl) -1))
            ;; Win64 ABI entry args: rcx(1)=slab, rdx(2)=host_in, r8(8)=host_out.
-           (rm0 (map-put (map-put (map-put (map) 1 (ac/ROLE-SLAB)) 2 (ac/ROLE-HOST-IN))
-                         8 (if interleaved (ac/ROLE-HOST-OUT) (ac/ROLE-UNK))))
+           (rm0 (ac/entry-roles 1 2 8 interleaved))
            (be-tg (ac/collect-be-targets insns (map)))
            (be (if (fx= (len be-tg) 0) (map)
                  (ac/role-fix insns rel-syms ro-spans slab-sz esoff interleaved rm0 (map) 0))))
@@ -688,10 +687,10 @@
            (if (or (fx= op (dec/OP-DIV)) (fx= op (dec/OP-IDIV))) (map-put s1 2 -1) s1)))
         (t sp))))
 
-  ;; Reject forbidden `[rbx]` stores, indexed SIB `[rbx]` stores, OOB slab-ptr stores, and join-point leaks. Tracks proven `reg -> off` (`264 <= off < slab-sz`) with CFG meet at joins and back-edge checks.
+  ;; Reject forbidden `[rbx]` stores, indexed SIB `[rbx]` stores, OOB slab-ptr stores, and join-point leaks. Tracks proven `reg -> off` (`264 <= off < slab-sz`) with CFG meet at joins and back-edge checks; `tg` holds the back-edge targets.
   (def- audit-nonproc-slab-writes ((nm str) (sfx str) (insns (list dec/DecInsn)) (slab-sz i64)
                                    (sp (map i64 i64)) (prev-imul24 bool) (live bool)
-                                   (jt (map i64 (map i64 i64))) (hd (map i64 (map i64 i64)))
+                                   (jt (map i64 (map i64 i64))) (hd (map i64 (map i64 i64))) (tg (map i64 i64))
                                    (errs (list str))) -> (list str)
     (if (null insns) errs
       (let* ((i (car insns)) (o (dec/decinsn-off i)) (op (dec/decinsn-op i))
@@ -699,7 +698,7 @@
              (sp0 (cond ((null js) (if live sp (map)))
                         (live (nonproc-sp-meet sp js 0 (map)))
                         (t js)))
-             (hd1 (map-put hd o sp0))
+             (hd1 (if (map-has tg o) (map-put hd o sp0) hd))
              (wr (and (dec/decinsn-has-mem i) (dec/decinsn-mem-write i)))
              (mb (dec/decinsn-mem-base i)) (idx-r (dec/decinsn-mem-idx i))
              (d (dec/decinsn-mem-disp i)) (w (dec/decinsn-width i))
@@ -733,7 +732,7 @@
                      "loop back-edge clobbers slab-pointer provenance" ""))
              (next-im (insn? i (dec/OP-IMUL) dst 7 src1 7 imm 24))
              (next-live (not (or (fx= op (dec/OP-JMP)) (fx= op (dec/OP-RET))))))
-        (audit-nonproc-slab-writes nm sfx (cdr insns) slab-sz sp1 next-im next-live jt1 hd1
+        (audit-nonproc-slab-writes nm sfx (cdr insns) slab-sz sp1 next-im next-live jt1 hd1 tg
                                    (add-insn-err (add-insn-err errs e nm o) e-be nm o)))))
 
   ;; Add the non-empty message `e` about the instruction at offset `o` of function `nm`.
@@ -742,7 +741,7 @@
 
   ;; Entry wrapper for hardened non-`_process` slab-write provenance audit.
   (def- audit-nonproc-slab ((nm str) (sfx str) (insns (list dec/DecInsn)) (slab-sz i64)) -> (list str)
-    (audit-nonproc-slab-writes nm sfx insns slab-sz (map) nil t (map) (map) nil))
+    (audit-nonproc-slab-writes nm sfx insns slab-sz (map) nil t (map) (map) (ac/collect-be-targets insns (map)) nil))
 
   ;; ---- CFG Back-Edges, IR Loop Cap, EFLAGS Provenance & `#DE` Guard Audits ----
 
@@ -787,7 +786,7 @@
     (or (fx> k n) (and (null (map-get tcnt (dec/decinsn-off (at iv k)))) (no-target-p iv tcnt (fx+ k 1) n))))
 
   ;; Audit CFG targets (forbidding jumps into prologue/MXCSR setup), IR back-edge count bound, EFLAGS provenance on `vucomis*`, and `#DE` guards.
-  (def- audit-cfg ((nm str) (iv (vec dec/DecInsn)) (off-idx (map i64 i64)) (tcnt (map i64 i64))
+  (def- audit-cfg ((nm str) (iv (vec dec/DecInsn)) (tcnt (map i64 i64))
                    (ps i32-vec) (pc i32-vec) (ef u8-vec)
                    (idx i64) (n i64) (pro-end i64) (max-be i64) (be-cnt i64) (errs (list str))) -> (list str)
     (if (fx>= idx n)
@@ -798,12 +797,12 @@
               errs))
       (let* ((ins (at iv idx)) (op (dec/decinsn-op ins))
              (is-br (or (fx= op (dec/OP-JMP)) (fx= op (dec/OP-JCC))))
-             (tidx (if is-br (map-get off-idx (dec/decinsn-target ins)) nil))
-             (is-be (and is-br (not (null tidx)) (fx<= tidx idx)))
+             (tidx (if is-br (or (ac/off-idx iv (dec/decinsn-target ins)) -1) -1))
+             (is-be (and (fx>= tidx 0) (fx<= tidx idx)))
              (be-cap (if (fx>= max-be 0) (fx+ max-be 64) 256))
              (cc (dec/decinsn-cc ins))
              (e1 (cond
-                   ((and is-br (null tidx)) (cat "x64_audit_coff: branch target off-boundary in " nm))
+                   ((and is-br (fx< tidx 0)) (cat "x64_audit_coff: branch target off-boundary in " nm))
                    ((and is-br (fx< tidx pro-end))
                     (cat "x64_audit_coff: branch target enters Win64 prologue/MXCSR setup in " nm))
                    (is-be
@@ -813,7 +812,7 @@
                    ((fx= op (dec/OP-DIV)) (ac/audit-div-guard "x64_audit_coff: " nm iv tcnt idx (dec/decinsn-src1 ins)))
                    (t "")))
              (e2 (cond
-                   ((or (not (fx= op (dec/OP-JCC))) (null tidx)) "")
+                   ((or (not (fx= op (dec/OP-JCC))) (fx< tidx 0)) "")
                    ((or (fx= cc (enc/CC-P)) (fx= cc (enc/CC-NP)))
                     (if (fx= (u8-vec-ref ef idx) 2) ""
                       (cat "x64_audit_coff: vucomis* parity branch EFLAGS clobbered in " nm)))
@@ -821,7 +820,7 @@
                     (if (fx>= (u8-vec-ref ef idx) 1) ""
                       (cat "x64_audit_coff: comparison branch EFLAGS clobbered in " nm)))
                    (t ""))))
-        (audit-cfg nm iv off-idx tcnt ps pc ef (fx+ idx 1) n pro-end max-be (if is-be (fx+ be-cnt 1) be-cnt)
+        (audit-cfg nm iv tcnt ps pc ef (fx+ idx 1) n pro-end max-be (if is-be (fx+ be-cnt 1) be-cnt)
                    (ac/add-err (ac/add-err errs e1) e2)))))
 
   ;; Audit all 9 non-getter Win64 functions (prologue, `.pdata`/`.xdata` equivalence, stack, MXCSR/exits, roles, CFG).
@@ -857,7 +856,7 @@
              (tcnt (ac/collect-br-targets insns (map)))
              (lp (ac/build-loop-prefs iv 0 ni (i32-vec-make (fx+ ni 1) 0) (i32-vec-make (fx+ ni 1) 0)))
              (ef (build-eflags-ok iv tcnt 0 ni 0 (u8-vec-make ni 0)))
-             (e-cfg (audit-cfg nm iv (ac/build-off-idx insns 0 (map)) tcnt (car lp) (cdr lp) ef 0 ni pro-end max-be 0 nil))
+             (e-cfg (audit-cfg nm iv tcnt (car lp) (cdr lp) ef 0 ni pro-end max-be 0 nil))
              (slab-sz (lay/layout-slab-bytes (sc/program-layout p)))
              (e-role (cond
                        (is-proc (audit-win64-proc nm p insns iv rel-syms ret-set is-ilv))

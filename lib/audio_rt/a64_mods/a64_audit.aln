@@ -10,7 +10,7 @@
 ;;;   no W+X, `.note.GNU-stack`, zero `.eh_frame`/personality, hidden 18 ABI symbols, allowing Apple Clang's
 ;;;   optional `__LD,__compact_unwind` section on C11 Mach-O objects only).
 (module audio_rt.a64_audit
-  (export audit-a64-elf audit-a64-macho audit-a64-c11-elf audit-a64-c11-macho
+  (export audit-a64-elf audit-a64-macho audit-a64-elf-valid audit-a64-macho-valid audit-a64-c11-elf audit-a64-c11-macho
     decode-ro-i32-ranges)
 
   (import result :as res)
@@ -123,10 +123,10 @@
   (def- find-want-ro ((ws (list oe/ObjSym)) (nm str)) -> (? oe/ObjSym)
     (cond ((null ws) nil) ((equal (oe/objsym-name (car ws)) nm) (car ws)) (t (find-want-ro (cdr ws) nm))))
 
-  ;; Audit `.rodata`/`__TEXT,__const` bytes, alignment, and local constant-table symbols against `rt/ro-pack-runtime-tables`. Returns `(pair ro-sym-size-map (pair ro-sym-idx-map errs))`.
-  (def- audit-rodata ((p sc/Program) (obj od/DecObj) (is-elf bool))
+  ;; Audit `.rodata`/`__TEXT,__const` bytes, alignment, and local constant-table symbols against `rp`, the pool from `rt/ro-pack-runtime-tables`. Returns `(pair ro-sym-size-map (pair ro-sym-idx-map errs))`.
+  (def- audit-rodata ((p sc/Program) (obj od/DecObj) (is-elf bool) (rp buf/RoPool))
       -> (pair (map str i64) (pair (map i64 str) (list str)))
-    (let* ((rp (rt/ro-pack-runtime-tables p)) (want-bs (buf/ro-bytes rp))
+    (let* ((want-bs (buf/ro-bytes rp))
            (want-al (buf/ro-align rp)) (want-syms (buf/ro-syms rp))
            (got-bs (od/decobj-rodata obj)) (got-al (od/decobj-rodata-align obj))
            (ro-sec (if is-elf ".rodata" "__TEXT,__const"))
@@ -373,43 +373,43 @@
            (has-b (fx> (len (sc/program-banks p)) 0)) (has-ro (fx> (len ro-syms) 0)))
       (cond
         ((equal role "_prefault")
-         (if (and (av/a64flowres-saw-hdr-check fr) (or (not has-ro) (av/a64flowres-saw-ro-read fr))
-                  (not (av/a64flowres-pos-ld fr)) (not (av/a64flowres-prod-st fr)))
+         (if (and (av/flow-saw-p fr (av/OB-HDR)) (or (not has-ro) (av/flow-saw-p fr (av/OB-RO-RD)))
+                  (not (av/flow-saw-p fr (av/OB-POS-LD))) (not (av/flow-saw-p fr (av/OB-PROD-ST))))
            nil (list (cat nm ": prefault body does not match certified prefault role"))))
         ((equal role "_position")
-         (if (and (av/a64flowres-saw-hdr-check fr) (av/a64flowres-pos-ld fr) (av/a64flowres-host-pos-wr fr))
+         (if (and (av/flow-saw-p fr (av/OB-HDR)) (av/flow-saw-p fr (av/OB-POS-LD)) (av/flow-saw-p fr (av/OB-POS-WR)))
            nil (list (cat nm ": position body must check header, acquire pos, and write *pos"))))
         ((equal role "_init")
-         (if (and (av/a64flowres-saw-magic fr) (av/a64flowres-saw-init fr)
-                  (av/a64flowres-prod-st fr) (av/a64flowres-cons-st fr) (av/a64flowres-pos-st fr))
+         (if (and (av/flow-saw-p fr (av/OB-MAGIC-WR)) (av/flow-saw-p fr (av/OB-INIT-WR))
+                  (av/flow-saw-p fr (av/OB-PROD-ST)) (av/flow-saw-p fr (av/OB-CONS-ST)) (av/flow-saw-p fr (av/OB-POS-ST)))
            nil (list (cat nm ": init body must write magic, release-zero prod/cons/pos, and publish init"))))
-        ((equal role "_param_set") (if (and (av/a64flowres-saw-hdr-check fr)
-                  (or (not has-p) (and (av/a64flowres-saw-pm fr) (av/a64flowres-saw-param-wr fr)))
-                  (not (av/a64flowres-host-data-rd fr)) (not (av/a64flowres-host-coeffs-rd fr)))
+        ((equal role "_param_set") (if (and (av/flow-saw-p fr (av/OB-HDR))
+                  (or (not has-p) (and (av/flow-saw-p fr (av/OB-PM)) (av/flow-saw-p fr (av/OB-PARAM-WR))))
+                  (not (av/flow-saw-p fr (av/OB-DATA-RD))) (not (av/flow-saw-p fr (av/OB-COEFFS-RD))))
            nil (list (cat nm ": param_set body does not match certified parameter-set role"))))
         ((equal role "_table_set")
-         (if (and (av/a64flowres-saw-hdr-check fr) (not (av/a64flowres-saw-l2p fr))
-                  (or (not has-t) (and (av/a64flowres-host-data-rd fr) (av/a64flowres-saw-tbl-wr fr))))
+         (if (and (av/flow-saw-p fr (av/OB-HDR)) (not (av/flow-saw-p fr (av/OB-L2P)))
+                  (or (not has-t) (and (av/flow-saw-p fr (av/OB-DATA-RD)) (av/flow-saw-p fr (av/OB-TBL-WR)))))
            nil (list (cat nm ": table_set body does not match certified table-set role"))))
         ((equal role "_bank_set")
-         (if (and (av/a64flowres-saw-hdr-check fr) (not (av/a64flowres-host-data-rd fr))
-                  (or (not has-b) (and (av/a64flowres-host-coeffs-rd fr) (av/a64flowres-saw-l2p fr) (av/a64flowres-saw-bk-wr fr))))
+         (if (and (av/flow-saw-p fr (av/OB-HDR)) (not (av/flow-saw-p fr (av/OB-DATA-RD)))
+                  (or (not has-b) (and (av/flow-saw-p fr (av/OB-COEFFS-RD)) (av/flow-saw-p fr (av/OB-L2P)) (av/flow-saw-p fr (av/OB-BK-WR)))))
            nil (list (cat nm ": bank_set body does not match certified bank-set role"))))
         ((equal role "_ring_push_n")
-         (if (and (av/a64flowres-saw-hdr-check fr) (av/a64flowres-cons-ld fr)
-                  (av/a64flowres-prod-st fr) (av/a64flowres-host-evs-rd fr))
+         (if (and (av/flow-saw-p fr (av/OB-HDR)) (av/flow-saw-p fr (av/OB-CONS-LD))
+                  (av/flow-saw-p fr (av/OB-PROD-ST)) (av/flow-saw-p fr (av/OB-EVS-RD)))
            nil (list (cat nm ": ring_push_n body must check header, read evs, acquire cons, and release prod"))))
         ((equal role "_process")
-         (if (and (av/a64flowres-saw-hdr-check fr) (av/a64flowres-prod-ld fr)
-                  (av/a64flowres-cons-st fr) (av/a64flowres-pos-st fr)
-                  (or (fx<= ci 0) (and (av/a64flowres-host-in-ptr fr) (not (av/a64flowres-host-in-dir fr))))
-                  (or (fx<= co 0) (and (av/a64flowres-host-out-ptr fr) (not (av/a64flowres-host-out-dir fr)))))
+         (if (and (av/flow-saw-p fr (av/OB-HDR)) (av/flow-saw-p fr (av/OB-PROD-LD))
+                  (av/flow-saw-p fr (av/OB-CONS-ST)) (av/flow-saw-p fr (av/OB-POS-ST))
+                  (or (fx<= ci 0) (and (av/flow-saw-p fr (av/OB-IN-PTR)) (not (av/flow-saw-p fr (av/OB-IN-DIR)))))
+                  (or (fx<= co 0) (and (av/flow-saw-p fr (av/OB-OUT-PTR)) (not (av/flow-saw-p fr (av/OB-OUT-DIR))))))
            nil (list (cat nm ": process body does not match certified planar process role"))))
         ((equal role "_process_interleaved")
-         (if (and (av/a64flowres-saw-hdr-check fr) (av/a64flowres-prod-ld fr)
-                  (av/a64flowres-cons-st fr) (av/a64flowres-pos-st fr)
-                  (or (fx<= ci 0) (and (av/a64flowres-host-in-dir fr) (not (av/a64flowres-host-in-ptr fr))))
-                  (or (fx<= co 0) (and (av/a64flowres-host-out-dir fr) (not (av/a64flowres-host-out-ptr fr)))))
+         (if (and (av/flow-saw-p fr (av/OB-HDR)) (av/flow-saw-p fr (av/OB-PROD-LD))
+                  (av/flow-saw-p fr (av/OB-CONS-ST)) (av/flow-saw-p fr (av/OB-POS-ST))
+                  (or (fx<= ci 0) (and (av/flow-saw-p fr (av/OB-IN-DIR)) (not (av/flow-saw-p fr (av/OB-IN-PTR)))))
+                  (or (fx<= co 0) (and (av/flow-saw-p fr (av/OB-OUT-DIR)) (not (av/flow-saw-p fr (av/OB-OUT-PTR))))))
            nil (list (cat nm ": process_interleaved body does not match certified interleaved process role"))))
         (t nil))))
 
@@ -432,8 +432,8 @@
         (audit-all-fns (cdr spans) obj is-elf ro-syms ro-idx ro-i32 p (append errs (append (cfg/cfginfo-errs ci) fe))))))
 
   ;; Shared direct-object audit body after format-specific decoding and shell verification.
-  (def- audit-direct-obj ((p sc/Program) (obj od/DecObj) (is-elf bool) (shell-errs (list str))) -> (list str)
-    (let* ((ra (audit-rodata p obj is-elf)) (ro-syms (car ra)) (ro-idx (car (cdr ra)))
+  (def- audit-direct-obj ((p sc/Program) (obj od/DecObj) (is-elf bool) (rp buf/RoPool) (shell-errs (list str))) -> (list str)
+    (let* ((ra (audit-rodata p obj is-elf rp)) (ro-syms (car ra)) (ro-idx (car (cdr ra)))
            (e-ro (cdr (cdr ra))) (ro-sec (if is-elf ".rodata" "__TEXT,__const"))
            (ro-i32 (decode-ro-i32-ranges p (od/decobj-syms obj) ro-sec is-elf (od/decobj-rodata obj) (map)))
            (e-rel (audit-reloc-table (od/decobj-rels obj) is-elf (len (od/decobj-text obj)) ro-idx nil))
@@ -441,27 +441,33 @@
            (e-fns (if (not (null e-sym)) nil (audit-all-fns spans obj is-elf ro-syms ro-idx ro-i32 p nil))))
       (append shell-errs (append e-ro (append e-rel (append e-sym e-fns))))))
 
-  ;; Run the full decoded section 6.5 and section 6.6 audit on a direct AArch64 ELF64 (`ET_REL`) object.
-  (def audit-a64-elf ((p sc/Program) (bytes str)) -> (list str)
-    (let ((pvs (sc/program-violations p)) (k (sc/program-kernel p))) (cond
+  ;; Diagnostic for a program that has no valid direct AArch64 object, or nil.
+  (def- program-err ((p sc/Program)) -> (list str)
+    (let ((pvs (sc/program-violations p))) (cond
         ((not (null pvs)) (list (cat "a64_audit: invalid program: " (car pvs))))
-        ((not (ir/kernel-fused k)) (list "a64_audit: direct AArch64 NEON requires the fused floating-point profile"))
-        (t (match (od/decode-elf64-reloc bytes)
-           ((res/Err m) (list (cat "a64_audit: ELF64 decode failed: " m)))
-           ((res/Ok obj) (let* ((want-al (buf/ro-align (rt/ro-pack-runtime-tables p)))
-                   (e-sh (audit-elf-secs (od/decobj-secs obj) want-al nil nil)))
-              (audit-direct-obj p obj t e-sh))))))))
+        ((not (ir/kernel-fused (sc/program-kernel p))) (list "a64_audit: direct AArch64 NEON requires the fused floating-point profile"))
+        (t nil))))
+
+  ;; Run the full decoded section 6.5 and section 6.6 audit on a direct AArch64 ELF64 (`ET_REL`) object.
+  (def audit-a64-elf ((p sc/Program) (bytes str)) -> (list str) (or (program-err p) (audit-a64-elf-valid p bytes)))
+
+  ;; `audit-a64-elf` for a caller that already holds a valid fused `p`.
+  (def audit-a64-elf-valid ((p sc/Program) (bytes str)) -> (list str)
+    (match (od/decode-elf64-reloc bytes)
+      ((res/Err m) (list (cat "a64_audit: ELF64 decode failed: " m)))
+      ((res/Ok obj) (let ((rp (rt/ro-pack-runtime-tables p)))
+         (audit-direct-obj p obj t rp (audit-elf-secs (od/decobj-secs obj) (buf/ro-align rp) nil nil))))))
 
   ;; Run the full decoded section 6.5 and section 6.6 audit on a direct `arm64` Mach-O (`MH_OBJECT`) object.
   (def audit-a64-macho ((p sc/Program) (platform i64) (bytes str)) -> (list str)
-    (let ((pvs (sc/program-violations p)) (k (sc/program-kernel p))) (cond
-        ((not (null pvs)) (list (cat "a64_audit: invalid program: " (car pvs))))
-        ((not (ir/kernel-fused k)) (list "a64_audit: direct AArch64 NEON requires the fused floating-point profile"))
-        (t (match (od/decode-macho64-reloc bytes)
-           ((res/Err m) (list (cat "a64_audit: Mach-O decode failed: " m)))
-           ((res/Ok obj) (let* ((want-al (buf/ro-align (rt/ro-pack-runtime-tables p)))
-                   (e-sh (audit-macho-shell obj platform want-al)))
-              (audit-direct-obj p obj nil e-sh))))))))
+    (or (program-err p) (audit-a64-macho-valid p platform bytes)))
+
+  ;; `audit-a64-macho` for a caller that already holds a valid fused `p`.
+  (def audit-a64-macho-valid ((p sc/Program) (platform i64) (bytes str)) -> (list str)
+    (match (od/decode-macho64-reloc bytes)
+      ((res/Err m) (list (cat "a64_audit: Mach-O decode failed: " m)))
+      ((res/Ok obj) (let ((rp (rt/ro-pack-runtime-tables p)))
+         (audit-direct-obj p obj nil rp (audit-macho-shell obj platform (buf/ro-align rp)))))))
 
   ;; ---- Section 6.5 Audit for Freestanding Clang-Compiled C11 AArch64 Objects ----
 
@@ -481,7 +487,7 @@
         (audit-c11-elf-secs (cdr secs) (or has-gnustk (and (equal nm ".note.GNU-stack") (equal e "")))
                             (add-err errs e)))))
 
-  ;; Check C11 Mach-O sections: zero `__TEXT,__eh_frame`, zero `__DATA` code, allows optional `__LD,__compact_unwind` per §6.5.
+  ;; Check C11 Mach-O sections: zero `__TEXT,__eh_frame`, zero `__DATA` code, allows optional `__LD,__compact_unwind` per section 6.5.
   (def- audit-c11-macho-secs ((secs (list od/DecSec)) (errs (list str))) -> (list str)
     (if (null secs) (reverse errs)
       (let* ((s (car secs)) (nm (od/decsec-name s)) (seg (od/decsec-seg s)) (fl (od/decsec-flags s))

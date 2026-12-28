@@ -1301,7 +1301,7 @@
   (def- get-bi ((bm (map i64 rc/BlockInfo)) (bid i64)) -> rc/BlockInfo
     (or (map-get bm bid) (error (cat "emit_x64_expr: missing BlockInfo for bid " (str bid)))))
 
-  ;; Drop `wm` from `ctx` strictly via `ldelta ∩ wm` without rescanning `body` or `ib`; returns `(ctx' . lk)`.
+  ;; Drop `wm` from `ctx` strictly via `ldelta` intersect `wm` without rescanning `body` or `ib`; returns `(ctx' . lk)`.
   (def- ctx-drop-loop-wm ((ctx StepCtx) (ldelta (map str bool)) (wm (map str bool))) -> (pair StepCtx (map str bool))
     (let* ((u32-p (fold/drop-loop-wm-idx wm ldelta (StepCtxRec-u32-vars ctx) (ctx-ib ctx)
                                          (StepCtxRec-sum-idx ctx) (ctx-ixc ctx)))

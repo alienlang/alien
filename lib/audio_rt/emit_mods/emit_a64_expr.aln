@@ -12,7 +12,7 @@
   (export
     LocSlot make-locslot locslot-is-reg locslot-idx locslot-ty
     LocPool lp-new lp-with-vlim lp-with-lims lp-reset-to lp-max-spills lp-used-vregs
-    StepCtx make-stepctx stepctx-with-vconsts stepctx-with-sconsts stepctx-with-dcurs stepctx-with-seg
+    StepCtx make-stepctx stepctx-with-vconsts stepctx-with-seg
     emit-pin-vconsts-for emit-pin-sconsts-for fold-mul2-body copy-prop-xvar-stmts fold-slet-store-stmts
     collect-fin-vars
     emit-load-slot emit-store-slot emit-loop-cmp emit-loop-inc
@@ -114,20 +114,6 @@
   (def stepctx-with-vconsts ((ctx StepCtx) (vc (map i64 i64))) -> StepCtx
     (ctx-upd ctx vc (StepCtxRec-sconsts ctx) (StepCtxRec-gconsts ctx) (StepCtxRec-aptr-vn ctx) (StepCtxRec-aptrs ctx)
              (StepCtxRec-dcur-regs ctx) (StepCtxRec-out-regs ctx) (StepCtxRec-direct-outs ctx)
-             (StepCtxRec-io-ptrs ctx) (StepCtxRec-init-nn ctx) (StepCtxRec-nn-vars ctx) (StepCtxRec-fin-vars ctx)
-             (StepCtxRec-bfin-vars ctx) (StepCtxRec-safe-ins ctx) (StepCtxRec-cse ctx)))
-
-  ;; Return `ctx` updated with pinned scalar `TF32` constant map `sc`.
-  (def stepctx-with-sconsts ((ctx StepCtx) (sc (map i64 i64))) -> StepCtx
-    (ctx-upd ctx (StepCtxRec-vconsts ctx) sc (StepCtxRec-gconsts ctx) (StepCtxRec-aptr-vn ctx) (StepCtxRec-aptrs ctx)
-             (StepCtxRec-dcur-regs ctx) (StepCtxRec-out-regs ctx) (StepCtxRec-direct-outs ctx)
-             (StepCtxRec-io-ptrs ctx) (StepCtxRec-init-nn ctx) (StepCtxRec-nn-vars ctx) (StepCtxRec-fin-vars ctx)
-             (StepCtxRec-bfin-vars ctx) (StepCtxRec-safe-ins ctx) (StepCtxRec-cse ctx)))
-
-  ;; Return `ctx` updated with promoted segment delay-cursor GPR map `dc` (`delay-region-name -> gpr`).
-  (def stepctx-with-dcurs ((ctx StepCtx) (dc (map str i64))) -> StepCtx
-    (ctx-upd ctx (StepCtxRec-vconsts ctx) (StepCtxRec-sconsts ctx) (StepCtxRec-gconsts ctx) (StepCtxRec-aptr-vn ctx) (StepCtxRec-aptrs ctx)
-             dc (StepCtxRec-out-regs ctx) (StepCtxRec-direct-outs ctx)
              (StepCtxRec-io-ptrs ctx) (StepCtxRec-init-nn ctx) (StepCtxRec-nn-vars ctx) (StepCtxRec-fin-vars ctx)
              (StepCtxRec-bfin-vars ctx) (StepCtxRec-safe-ins ctx) (StepCtxRec-cse ctx)))
 
@@ -433,7 +419,12 @@
          (intern-dt (cat "ha:" (ir/ty-name ty) ":" (str (DTree-id ta))) (DTree-d ta) (list ta) (car s1) (cdr s1))))))
 
   ;; Build exact bottom-up hash-consed `DTree` for expression `e` in a single O(|e|) walk.
-  (def- build-dtree ((e ir/Expr)) -> DTree (car (build-dtree-rec e (map) 0)))
+  (def- build-dtree ((e ir/Expr)) -> DTree
+    ;; A leaf has nothing to compare its ID with.
+    (match e
+      ((or (ir/XF32 _) (ir/XF64 _) (ir/XInt _ _) (ir/XVar _) (ir/XIn _)) (make-DTree 0 0 nil))
+      ((or (ir/XIdx ix) (ir/XLoad _ _ ix) (ir/XBlockIn _ ix)) (make-DTree (iexpr-depth ix) 0 nil))
+      (_ (car (build-dtree-rec e (map) 0)))))
 
   ;; Exact maximum eval-stack depth needed by expression `e`.
   (def- expr-depth ((e ir/Expr)) -> i64 (DTree-d (build-dtree e)))
@@ -1521,7 +1512,7 @@
   (def- get-block-info ((bm (map i64 rc/BlockInfo)) (bid i64)) -> rc/BlockInfo
     (or (map-get bm bid) (error (cat "emit_a64_expr: missing BlockInfo for bid " (str bid)))))
 
-  ;; Drop loop mutations `wm` from `ctx` strictly via `ldelta ∩ wm` (`O(min(|ldelta|, |wm|) + |ixc|)`); because every outer
+  ;; Drop loop mutations `wm` from `ctx` strictly via `ldelta` intersect `wm` (`O(min(|ldelta|, |wm|) + |ixc|)`); because every outer
   ;; loop already removed its superset write set and reset `ldelta`, nested `SFor`/`SLoopExit` chains stay strict O(N log N).
   (def- ctx-drop-loop-muts ((ctx StepCtx) (ldelta (map str bool)) (wm (map str bool))) -> (pair StepCtx (map str bool))
     (let* ((cs0 (StepCtxRec-cse ctx))

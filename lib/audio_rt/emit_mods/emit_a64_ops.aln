@@ -209,7 +209,7 @@
               (buf/buf-emit b3 (enc/enc-vbic-16b dst ra v0)))))))))
 
   ;; Emit `XGuard ty a r`: finite check on `ra`, selecting `rb` where `ra` is Inf or NaN -> `dst`.
-  ;; For `TF32`/`TF64`/`TF32x4`, uses pure-FP `ra - ra` (`+0.0` iff finite, `NaN` iff `±Inf`/`NaN`),
+  ;; For `TF32`/`TF64`/`TF32x4`, uses pure-FP `ra - ra` (`+0.0` iff finite, `NaN` iff `+/-Inf`/`NaN`),
   ;; avoiding FP->GPR domain-crossing stalls while remaining 100% bit-exact across all IEEE 754 values.
   (def emit-guard ((b buf/A64Buf) (ty ir/Ty) (dst i64) (ra i64) (rb i64)) -> buf/A64Buf
     (let ((g0 (R-SCR-G0)) (g1 (R-SCR-G1)) (v0 (R-SCR-V0)))

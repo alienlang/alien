@@ -349,7 +349,7 @@
            (kb (rc/map-union-s2l (X64BlkState-killed big) k-sm)))
       (cons (make-X64BlkState (car (car d)) (cdr (car d)) (car (cdr d)) ld1 kb) (cdr (cdr d)))))
 
-  ;; Drop loop/branch mutations `wm` strictly via `ldelta ∩ wm` (`O(min(|ldelta|, |wm|) + |ixc|)`);
+  ;; Drop loop/branch mutations `wm` strictly via `ldelta` intersect `wm` (`O(min(|ldelta|, |wm|) + |ixc|)`);
   ;; returns `((u32' . ib') . ((sidx' . ixc') . lk))` for strict O(N log N) nested loop/if invalidation.
   (def drop-loop-wm-idx ((wm (map str bool)) (ldelta (map str bool)) (u32 (map str bool))
                          (ib (map str (pair i64 i64))) (sidx (map str (list str))) (ixc (map str i64)))

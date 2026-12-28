@@ -922,7 +922,7 @@
     (word 1845493760 (vreg vm 16) (uimm imm4 4 11) (vreg vn 5) (vreg vd 0)))
 
   ;; Convert binary32 bit pattern `bits` to ARMv8-A 8-bit FP immediate (`0..255`), or `-1` if not representable.
-  ;; Representable iff low 19 mantissa bits are 0 and biased exponent is in `[124, 131]` (covers ±0.5, ±1.0, ±2.0, ±3.0, ±4.0, etc.).
+  ;; Representable iff low 19 mantissa bits are 0 and biased exponent is in `[124, 131]` (covers +/-0.5, +/-1.0, +/-2.0, +/-3.0, +/-4.0, etc.).
   (def f32-to-imm8 ((bits i64)) -> i64
     (let* ((u (fxand bits 4294967295))
            (low19 (fxand u 524287))
