@@ -1,7 +1,7 @@
 #!/usr/bin/env alien-run
 ;;; tests/ml/framework_parity/m14_vit_parity_test.aln -- ViT-B/16 kernel pack parity and A100 scorecard integrity gate
 ;;;
-;;; 1. Scorecard integrity (no GPU): re-derives bench/ml/results_a100_vit.json from its raw trials (>= 3
+;;; 1. Scorecard integrity (no GPU): re-derives bench/ml/results/a100/results_a100_vit.json from its raw trials (>= 3
 ;;;    trials per engine and cell, medians, 3% tie verdicts and speedups recompute, the losses list is empty,
 ;;;    every engine passes its parity gate on every cell, every Alien-ML trial ended with active_handles 0).
 ;;; 2. Live CUDA parity (skipped with [SKIP] when no CUDA device or runtime is available): every VIT_* verb
@@ -842,10 +842,10 @@
         (let ((dev (equal (argv-opt args "--skip-scorecard" "0") "1")))
           (check-hygiene (append (list "bench/ml/bench_a100_vit_models.py" "bench/ml/bench_a100_vit_models.aln"
                                        "tests/ml/framework_parity/m14_vit_parity_test.aln" "ext/ml/rt_cuda_vit_fused.h")
-                                 (if dev nil (list "bench/ml/results_a100_vit.json"))))
+                                 (if dev nil (list "bench/ml/results/a100/results_a100_vit.json"))))
           (if dev
             (print "[SKIP] scorecard: --skip-scorecard 1 (development run)")
-            (check-scorecard "bench/ml/results_a100_vit.json")))
+            (check-scorecard "bench/ml/results/a100/results_a100_vit.json")))
         (let ((rt-bin (runtime args)))
           (if (fx= (len rt-bin) 0) (print "[SKIP] m14_vit live parity: no alien-ml-rt build") (live rt-bin)))
         (print "M14_VIT_PARITY_OK")

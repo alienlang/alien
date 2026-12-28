@@ -28,7 +28,7 @@ Design targets are hypotheses tested by Gate A; no win is claimed before certifi
 ### 2.1 Strictly Frozen Paths and Zero-Overlap Boundaries
 
 - **Hard-frozen (0 lines modified):** `ext/` (including `ext/ml/vlm/`), `src/`, `tools/`, root `README.md`, `docs/assets/*.svg`, `bench/perf_guard/budgets.json`, `lib/ptx_models_mods/vlm_ptx_all.aln`.
-- **Active-lane exclusion (0 files touched):** `bench/ml/infer/`, `bench/ml/train/`, `bench/ml/long_horizon_train/`, `bench/ml/8b_grpo/`, `bench/ml/results_a100_vit.json`, `bench/ml/results_a100_multimodal_oss.json`, all of `lib/ml/`.
+- **Active-lane exclusion (0 files touched):** `bench/ml/infer/`, `bench/ml/train/`, `bench/ml/long_horizon_train/`, `bench/ml/8b_grpo/`, `bench/ml/results/a100/results_a100_vit.json`, `bench/ml/results_a100_multimodal_oss.json`, all of `lib/ml/`.
 - **Retained legacy evidence (0 files deleted):** `bench/ml/vlm/test_vlm_gates.cu` (312 LOC), `bench/ml/vlm/test_gate_m_race.cu` (77 LOC).
 
 ### 2.2 Allowed File Manifest and Required Bundle Entry Manifests

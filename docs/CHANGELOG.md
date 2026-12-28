@@ -6,6 +6,9 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- Moved six ML benchmark scorecards into result subdirectories and updated their readers and documentation links.
+  The scorecards retain their original bytes.
+
 - The compiler expands its own macros 1.39x faster (3.59 s to 2.58 s), because the direct evaluator's step cap now
   grows with the number of forms. The compiler had outgrown the fixed cap, so it threw that work away and repeated it
   in the sandbox JIT, which had turned the dense AIR-L parity suite red. The `par-let` nursery checks read the

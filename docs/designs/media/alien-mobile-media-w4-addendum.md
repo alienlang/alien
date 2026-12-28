@@ -85,7 +85,7 @@
 
 ### 5.1 Correctness, Security, Allocation, Sandbox, and Downstream Matrix
 
-- **Deflate family suite (`./tests/run_pkg_test.aln deflate`):** `--caps none --strict-types` check, `-O1`/`-O2`, real-file ratios (`lib/compressors_mods/deflate.aln`, `bench/ml/results.json`, `docs/language-guide.md`), `tests/stdlib/codec/compression/deflate_bomb_time.aln` (`BOMB_OK`, `< 5 ms`), AArch64 via `qemu-aarch64` (`--target aarch64-linux -O2`).
+- **Deflate family suite (`./tests/run_pkg_test.aln deflate`):** `--caps none --strict-types` check, `-O1`/`-O2`, real-file ratios (`lib/compressors_mods/deflate.aln`, `bench/ml/results/cpu/results.json`, `docs/language-guide.md`), `tests/stdlib/codec/compression/deflate_bomb_time.aln` (`BOMB_OK`, `< 5 ms`), AArch64 via `qemu-aarch64` (`--target aarch64-linux -O2`).
   - Without `qemu-aarch64`, mandatory native substitute (exit 0 each): `./build/alien -O2 --target aarch64-linux --lib-dir lib --file <test> --bin /tmp/<x>_a64 && /tmp/<x>_a64 --call <entry>` for `tests/stdlib/codec/compression/deflate_test.aln` (`deflate`, `main`, plus `--caps none --strict-types`, `ALL_TESTS_PASSED`), `tests/stdlib/codec/compression/deflate_bomb_time.aln` (`bomb`, `main`, `BOMB_OK`), `tests/media/golden_test.aln` (`golden`, `main`, `MEDIA_GOLDEN_OK`).
   - And `tests/media/png_mutants_test.aln` (`pngm`, `main-full`, `MEDIA_PNG_MUTANTS_OK`, 100,000 cases, transcript matching BOTH same-revision x86-64 `-O2` full tier AND the pre-4A digest).
   - This replaces only skipped `qemu-aarch64` cells; missing both blocks merge unless the Alien maintainer waives it in the merge review log.

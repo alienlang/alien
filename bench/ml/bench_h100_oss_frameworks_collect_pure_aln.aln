@@ -1,6 +1,6 @@
 ;;; bench/ml/bench_h100_oss_frameworks_collect_pure_aln.aln -- Pure-Alien Fail-Closed Collector for Wave B H100 OSS Frameworks.
 ;;;
-;;; Canonical single-writer collector for bench/ml/results_h100_oss_frameworks.json.
+;;; Canonical single-writer collector for bench/ml/results/h100/results_h100_oss_frameworks.json.
 ;;; Enforces the approved Wave B 3-pair alternating matched-subpair protocol across all 45 cells
 ;;; (Llama-3 {1B, 3B, 8B} x {BF16, W8A16, W4A16} x {s128, s512, b1, b8, b32}) and all 114 required
 ;;; PyTorch comparator arms (zero omitted baselines):

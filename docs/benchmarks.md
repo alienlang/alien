@@ -45,13 +45,13 @@ The pure Alien updater checks 266 outputs in this checkout. Its main pass covers
 
 - **Selected benchmark inputs**:
   - Core, concurrency & crypto: [`bench/results.json`](../bench/results.json), [`bench/acr/conc_bench/results.json`](../bench/acr/conc_bench/results.json), [`bench/crypto/results.json`](../bench/crypto/results.json).
-  - Alien-ML core & LLM: [`bench/ml/results.json`](../bench/ml/results.json), [`bench/ml/results/results_a100_infer.json`](../bench/ml/results/results_a100_infer.json), [`bench/ml/results/results_a100_multigpu.json`](../bench/ml/results/results_a100_multigpu.json), [`bench/ml/results_msl_2xh100_sm90a_oss.json`](../bench/ml/results_msl_2xh100_sm90a_oss.json), [`bench/ml/results_msl_4xgb300_blackwell_oss.json`](../bench/ml/results_msl_4xgb300_blackwell_oss.json).
+  - Alien-ML core & LLM: [`bench/ml/results/cpu/results.json`](../bench/ml/results/cpu/results.json), [`bench/ml/results/results_a100_infer.json`](../bench/ml/results/results_a100_infer.json), [`bench/ml/results/results_a100_multigpu.json`](../bench/ml/results/results_a100_multigpu.json), [`bench/ml/results_msl_2xh100_sm90a_oss.json`](../bench/ml/results_msl_2xh100_sm90a_oss.json), [`bench/ml/results_msl_4xgb300_blackwell_oss.json`](../bench/ml/results_msl_4xgb300_blackwell_oss.json).
   - Alien-ML CPU audio, vision & attention ops: [`bench/ml/results/results_cpu_pr1_ops.json`](../bench/ml/results/results_cpu_pr1_ops.json).
   - Alien-ML RecSys & tabular:
     [`bench/ml/results/results_a100_recsys.json`](../bench/ml/results/results_a100_recsys.json),
     [`bench/ml/results/results_a100_tabular.json`](../bench/ml/results/results_a100_tabular.json),
     [`bench/ml/results/results_a100_recsys_cross.json`](../bench/ml/results/results_a100_recsys_cross.json),
-    [`bench/ml/results_a100_gbdt_oblivious.json`](../bench/ml/results_a100_gbdt_oblivious.json),
+    [`bench/ml/results/a100/results_a100_gbdt_oblivious.json`](../bench/ml/results/a100/results_a100_gbdt_oblivious.json),
     [`bench/ml/results/results_a100_gbdt_hist_leafwise.json`](../bench/ml/results/results_a100_gbdt_hist_leafwise.json),
     [`bench/ml/results/results_a100_gbdt_multitask.json`](../bench/ml/results/results_a100_gbdt_multitask.json),
     [`bench/ml/results/results_a100_recsys_loss.json`](../bench/ml/results/results_a100_recsys_loss.json),
@@ -529,7 +529,7 @@ The application suite times different jobs from the multicore suite. Its eight-w
 Measured CPU training, fused kernel, and quantized LLM inference benchmarks for Alien-ML (`ml`) compared against PyTorch MKL and across `FP32`/`Q8_0`/`Q8_VNNI`/`Q4_G32` decode modes.
 
 - **Memory metric note**: Alien-ML `peak_bytes` is the daemon tensor-pool peak, whereas PyTorch reports full-process RSS.
-- **Docs & runners**: [Alien-ML User Guide](ml.md), [`bench/ml/results.json`](../bench/ml/results.json), [`bench/ml/run_bench.aln`](../bench/ml/run_bench.aln), and [`bench/ml/standalone/bench_infer.aln`](../bench/ml/standalone/bench_infer.aln).
+- **Docs & runners**: [Alien-ML User Guide](ml.md), [`bench/ml/results/cpu/results.json`](../bench/ml/results/cpu/results.json), [`bench/ml/run_bench.aln`](../bench/ml/run_bench.aln), and [`bench/ml/standalone/bench_infer.aln`](../bench/ml/standalone/bench_infer.aln).
 
 <p align="center">
   <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/ml/ml-1-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/ml/ml-1-light.svg"><img src="assets/bench/ml/ml-1-light.svg" alt="Alien-ML vs PyTorch CPU: Core Ops and Training (ms)" width="390"></picture>
@@ -541,7 +541,7 @@ Measured CPU training, fused kernel, and quantized LLM inference benchmarks for 
 - **Training & KV decode:** Runs MiniGPT training step **2.73x faster** (**1.40 ms** vs 3.84 ms) and GPT-2 KV decode **2.35x faster** (**0.097 ms/tok** vs 0.227 ms/tok).
 <!-- BENCH:ML_BENCH_SUMMARY:END -->
 
-- **Graph-compile endpoints (`bench/ml/results.json`):** median plan **0.032 ms** vs `55.6 ms` (**1,715x**), cold-first plan **0.087 ms** vs `834.8 ms` (**9,634x**), and fused block **0.142 ms** vs `3,344 ms` (**23,612x**).
+- **Graph-compile endpoints (`bench/ml/results/cpu/results.json`):** median plan **0.032 ms** vs `55.6 ms` (**1,715x**), cold-first plan **0.087 ms** vs `834.8 ms` (**9,634x**), and fused block **0.142 ms** vs `3,344 ms` (**23,612x**).
 
 <details>
 <summary>Full Alien-ML CPU & quantized inference tables</summary>
@@ -652,7 +652,7 @@ Measured CPU training, fused kernel, and quantized LLM inference benchmarks for 
   - **Speedup:** **1.10x faster**
   - **Notes:** Exact speculative-decode parity verified
 
-- **Host:** `AMD EPYC-Genoa Processor` (`8` threads, per-mode median of `5` runs, fork median of `5` trials; radix/spec rows are single-trial, provenance in `bench/ml/results.json`)
+- **Host:** `AMD EPYC-Genoa Processor` (`8` threads, per-mode median of `5` runs, fork median of `5` trials; radix/spec rows are single-trial, provenance in `bench/ml/results/cpu/results.json`)
 - **Peak inference tensor pool:** `6.94 MiB`
 - **Active handles after all benchmarks:** `0` (0 leaks)
 <!-- BENCH:ML_BENCH_TABLE:END -->
@@ -691,7 +691,7 @@ The four `ml-overview` charts in the [README](../README.md#2-machine-learning-al
   - A100 vs [JAX, ONNX Runtime, vLLM and `llama.cpp`](../bench/ml/results_a100_oss_frameworks.json), with synthetic weights.
     - These four rivals' timings were carried forward from an earlier capture on the same host, while Alien was timed again.
     - Alien is timed with CUDA events around repeated graph runs. vLLM and `llama.cpp` are timed by the wall clock with their engine overhead, which matters most in the smallest cells.
-  - H100: [the fastest PyTorch mode per cell](../bench/ml/results_h100_oss_frameworks.json), on a synthetic fixed-KV forward pass. The summary box also counts wins over native PyTorch CUDA Graphs. The pass reuses one layer's weights for every layer. A tie is within 2%, or a lead that not every paired run or PyTorch mode confirms. The current certified sweep scores 35W/9T/1L (one loss: Llama-3 8B BF16 s128 at 0.973x); earlier sweeps on other H100 GPUs scored 41W/4T/0L and 36W/8T/1L (one cell at 0.970x; [multi-sweep variance disclosure](designs/ml/alien-h100-oss-frameworks-wave-b-pure-aln.md#5-safety-verification-and-multi-sweep-variance-disclosure)).
+  - H100: [the fastest PyTorch mode per cell](../bench/ml/results/h100/results_h100_oss_frameworks.json), on a synthetic fixed-KV forward pass. The summary box also counts wins over native PyTorch CUDA Graphs. The pass reuses one layer's weights for every layer. A tie is within 2%, or a lead that not every paired run or PyTorch mode confirms. The current certified sweep scores 35W/9T/1L (one loss: Llama-3 8B BF16 s128 at 0.973x); earlier sweeps on other H100 GPUs scored 41W/4T/0L and 36W/8T/1L (one cell at 0.970x; [multi-sweep variance disclosure](designs/ml/alien-h100-oss-frameworks-wave-b-pure-aln.md#5-safety-verification-and-multi-sweep-variance-disclosure)).
   - 4xA100 live HTTP with real checkpoints: [70B](../bench/ml/results_msl_4gpu_live_serving_oss.json) and [235B MoE](../bench/ml/results_msl_4gpu_235b_live_serving_oss.json).
     - The A100s are connected by PCIe only, without NVLink. Cold start runs from launch to a healthy server, with warm compile caches for every engine.
     - All engines load the same 4-bit checkpoint. Alien keeps a BF16 copy of some weights for prefill.
@@ -708,7 +708,7 @@ The four `ml-overview` charts in the [README](../README.md#2-machine-learning-al
     - The ring runs use a 16-layer model of about 1B parameters.
     - The TP8 batch-32 cell compares Alien wall time with PyTorch GPU events.
     - In the ring runs both engines recompute activations to save memory. Alien keeps the attention outputs, so it is faster but uses more.
-  - 4xA100: [70B TP4](../bench/ml/results_4gpu_70b_oss.json) and [70B GRPO/DPO](../bench/ml/results_msl_4gpu_70b_grpo_oss.json).
+  - 4xA100: [70B TP4](../bench/ml/results/a100/results_4gpu_70b_oss.json) and [70B GRPO/DPO](../bench/ml/results_msl_4gpu_70b_grpo_oss.json).
   - Weights are synthetic, except that Alien's GRPO/DPO runs load a real Llama-3.3-70B base.
 - **Training** ([A100 BF16](../bench/ml/train/results.json), [H100 BF16](../bench/ml/train/results_h100.json), [H100 FP8](../bench/ml/train/results_h100_fp8.json)):
   - All bars compare with chunked-loss `torch.compile`, which computes the same loss as Alien. Throughput uses the paired speedup.
@@ -725,7 +725,7 @@ The four `ml-overview` charts in the [README](../README.md#2-machine-learning-al
   - RecSys: [PyTorch CUDA Graphs](../bench/ml/results_a100_recsys_fullstack_v2.json), which beat eager mode in every cell.
   - Vision-language: the faster of PyTorch eager and `torch.compile` on [A100](../bench/ml/vlm/results.json) and [H100](../bench/ml/vlm/results_h100.json), in the matched [AlienVLM](ml/ml-vlm.md) runs with synthetic weights. Its real-checkpoint serving results stay unranked because each engine ran in its own setup.
   - Whisper-large-v3: `torch.compile` or CTranslate2 on [A100](../bench/ml/audio_gpu/certified_a100_sm80.json) and [H100](../bench/ml/audio_gpu/certified_h100_sm90a.json). These runs turn precomputed features into a fixed 64 tokens with seeded random weights. They are not a test on real speech.
-  - GBDT is in a note, not a bar: [its tree kernels](../bench/ml/results_a100_gbdt_oblivious.json) are a specialized case whose range would flatten the other bars.
+  - GBDT is in a note, not a bar: [its tree kernels](../bench/ml/results/a100/results_a100_gbdt_oblivious.json) are a specialized case whose range would flatten the other bars.
 - **Benchmark gaps:** chart labels flag measured gaps, not which results have an active owner.
   - H100 inference: the non-wins (nine ties and one loss, Llama-3 8B BF16 s128 at 0.973x, in the current certified sweep; earlier sweeps on other H100 GPUs scored 36W/8T/1L and 41W/4T/0L) against the fastest PyTorch mode, counted in the summary box.
   - H100 isolated kernels: the attention, matrix multiply and normalization cells below 1.0x.
@@ -959,7 +959,7 @@ full-vocab `128,256` `FP32` and `BF16` parity PASS across all 4 presets, `active
   - `3B 8T q4_g32 -> fp32` (Active WIP):
     - Speedup: `0.83x` (`1,551.3` vs `1,294.8 ms`).
     - Acceptance: `0/5` draft tokens (rate-gated backoff on near-tied synthetic logits).
-- **Compact 2-layer speculative decode smoke ([`bench/ml/results.json`](../bench/ml/results.json), single timed trial)**:
+- **Compact 2-layer speculative decode smoke ([`bench/ml/results/cpu/results.json`](../bench/ml/results/cpu/results.json), single timed trial)**:
   - `q4_g32 -> fp32`: **1.10x** (**0.53** vs `0.58 ms`, `exact_parity=true`).
 
 <details>
@@ -1370,7 +1370,7 @@ Overall across `43` cells (`3.0%` tie rule; faster in raw latency on all `43/43`
     ms** (**2.40x**), `128K` **5,790.0 ms** (**2.16x**), and `CP=4xDP=2` `32K` **2,158.4 ms** (**2.21x**;
     peak VRAM `14.5-20.2 GiB` vs PyTorch `13.6-15.3 GiB`, `0` handle leaks, matched loss and `grad_norm`
     across all 5 cells).
-- **4xA100-SXM4-80GB TP4 `BF16` Llama-3 70B Inference (vs PyTorch `2.8.0+cu128`; [`results_4gpu_70b_oss.json`](../bench/ml/results_4gpu_70b_oss.json)):**
+- **4xA100-SXM4-80GB TP4 `BF16` Llama-3 70B Inference (vs PyTorch `2.8.0+cu128`; [`results_4gpu_70b_oss.json`](../bench/ml/results/a100/results_4gpu_70b_oss.json)):**
   - **1.29x** average speedup across all 5 decode/prefill configs (**0** PyTorch wins): decode `S=512` `B=1` **27.39 ms** (`36.51 tok/s`, **1.37x**), `B=8` **35.31 ms** (`226.55 tok/s`, **1.48x**), `B=32` **67.96 ms** (`470.86 tok/s`, **1.14x**); prefill `S=128` **129.51 ms** (**1.32x**) and `S=512` **506.27 ms** (**1.13x**).
 - **Single-GPU A100-80GB Native FP4 Frontier Models (`Gemma-4-31B` NVFP4 & `GPT-OSS-120B` MXFP4 vs PyTorch `2.6.0+cu124` `CUDAGraph`):**
   - `Gemma-4-31B-IT` NVFP4
@@ -1391,7 +1391,7 @@ Overall across `43` cells (`3.0%` tie rule; faster in raw latency on all `43/43`
   - Single-GPU A100-80GB pure-Alien `--caps none` Split-K Flash-Decoding GQA/Paged-KV Attention (`BF16`/`FP16`, full FP32 `part_o`, `cgraph=1` vs same-session PyTorch `2.8.0` FA2 SDPA; [`results_a100_m41_flash_decode.json`](../bench/ml/results/results_a100_m41_flash_decode.json), `100/100` 4-arch `ptxas` 0-spill, `memcheck`/`synccheck`/`racecheck` `0/0/0`):
     - **1.01x-1.88x** faster than PyTorch CUDA Graph (**1.04x-3.70x** vs Eager), up to **1,515.8 GB/s** HBM bandwidth across all **8/8** matched dense Llama-3 8B/70B shapes (`0` PyTorch wins).
     - **1.05x-1.44x** faster than dense PyTorch CUDA Graph (**1.08x-2.83x** vs Eager) across all **3/3** paged-KV (`page_size=16`) shapes.
-  - Single-GPU A100-80GB ViT-B/16 inference & AdamW training (`BF16`/`FP32`, Alien-ML `cgraph=1`; PyTorch training uses `max-autotune-no-cudagraphs`, [`results_a100_vit.json`](../bench/ml/results_a100_vit.json), `12/12` FP64 parity):
+  - Single-GPU A100-80GB ViT-B/16 inference & AdamW training (`BF16`/`FP32`, Alien-ML `cgraph=1`; PyTorch training uses `max-autotune-no-cudagraphs`, [`results_a100_vit.json`](../bench/ml/results/a100/results_a100_vit.json), `12/12` FP64 parity):
     - **Overall speedup:** `1.04x-1.88x` faster across all 32 comparisons.
     - **Overall wins:** `32` of `32` comparisons (`>3%` win threshold).
     - **Overall ties:** `0`.
@@ -1463,9 +1463,9 @@ Overall across `43` cells (`3.0%` tie rule; faster in raw latency on all `43/43`
       - [MoE dispatch](../bench/ml/results_archive/results_h100_m40_moe_gate_dispatch.json): four wins. See also the [Hopper microkernel results](../bench/ml/results_hopper_soc_dual_arch_oss.json).
       - The trailing kernels remain Active WIP.
     - These Hopper tests use synthetic fixed-KV or block-stack workloads. They do not measure live serving:
-      - [`w4a16_llama3_8b`](../bench/ml/results_h100_w4a16_llama3_8b_oss.json) (`benchmark_scope: "synthetic_fixed_kv_forward_pass"`): **7/7 WIN** (`0 Active WIP`, Pure-Alien `.aln -> PTX`, `1.34x-11.00x` vs `int4pack` CG and `1.03x-1.65x` vs strongest compiled/dequant CG, `0/0/0/0` H100 unfiltered `compute-sanitizer`).
+      - [`w4a16_llama3_8b`](../bench/ml/results/h100/results_h100_w4a16_llama3_8b_oss.json) (`benchmark_scope: "synthetic_fixed_kv_forward_pass"`): **7/7 WIN** (`0 Active WIP`, Pure-Alien `.aln -> PTX`, `1.34x-11.00x` vs `int4pack` CG and `1.03x-1.65x` vs strongest compiled/dequant CG, `0/0/0/0` H100 unfiltered `compute-sanitizer`).
       - [`embed`](../bench/ml/embed/results_h100.json) (`benchmark_scope: "synthetic_block_stack_matched_seq_dist"`, vLLM not installed on capture host): **6W/0T/0L** across all three baselines (`1.20x-2.42x` padded CG, `1.19x-1.47x` sorted CG, `1.079x-1.303x` `pytorch_sorted_compile_cg`; `0 Active WIP`).
-      - [Framework comparisons](../bench/ml/results_h100_oss_frameworks.json) use a shared layer and fixed KV cache, not a full serving workload.
+      - [Framework comparisons](../bench/ml/results/h100/results_h100_oss_frameworks.json) use a shared layer and fixed KV cache, not a full serving workload.
         - Native PyTorch CUDA Graphs: Alien leads on all 45 cells. The native INT8 path uses a decode-oriented operator.
         - Strongest compiled or alternative baseline: 35 wins, nine ties and one loss (Llama-3 8B BF16 s128 at 0.973x) in the certified H100 sweep; all ten non-wins remain Active WIP under this suite's rule. Earlier sweeps of the prior Wave B4 build on other H100 GPUs scored 41 wins, four ties and zero losses (`1a7d0f23`) and 36 wins, eight ties and one loss (`ea57b248`, 8B BF16 s512 at 0.970x; [variance disclosure](designs/ml/alien-h100-oss-frameworks-wave-b-pure-aln.md#5-safety-verification-and-multi-sweep-variance-disclosure)).
         - Of the 45 cells, 20 use pure Alien GEMMs, 13 use Alien dequantization with cuBLASLt and 12 use cuBLASLt BF16. All attention and epilogue kernels use Alien.
@@ -1693,7 +1693,7 @@ Overall across `43` cells (`3.0%` tie rule; faster in raw latency on all `43/43`
   - Fused `PLE` (`B=4096, D_in=128, K=8`, fwd+bwd): `FP32` **153.7 us** (`60.4` fwd / `93.3` bwd vs `516.6 us`, **3.36x**), `BF16` **115.6 us** (`36.4` fwd / `79.2` bwd vs `859.2 us`, **7.44x**), and `BF16` + zero/one atom indicators (`D_out=1280`) **125.3 us** (`44.1` fwd / `81.3` bwd vs `875.5 us`, **6.99x**).
   - `Flash-NODE` (`B=2048, D_in=259, M=160, d=6, C=3`, full step in 1 CUDA Graph): `FP32`+AdamW **1,150.9 us** (`55.6 ms` compile vs `4,342.4 us`, **3.77x**), `TF32`+AdamW **764.8 us** (`48.1 ms` compile vs `4,371.7 us`, **5.72x**), and `BF16` **622.9 us** (`33.4 ms` compile vs `3,964.0 us`, **6.36x**).
   - `NODE` (`B=4096, D_in=256, M=128, d=6, C=8`, `BF16`): **899.0 us** (`60.0 ms` compile vs `4,597.6 us`, **5.11x**; **0** PyTorch wins across all 7 tabular cells).
-- **Single-GPU A100-40GB Fused GPU Oblivious GBDT (14 pure `--caps none` PTX kernels, 1 CUDA Graph vs PyTorch `2.8.0+cu128`; [`results_a100_gbdt_oblivious.json`](../bench/ml/results_a100_gbdt_oblivious.json)):**
+- **Single-GPU A100-40GB Fused GPU Oblivious GBDT (14 pure `--caps none` PTX kernels, 1 CUDA Graph vs PyTorch `2.8.0+cu128`; [`results_a100_gbdt_oblivious.json`](../bench/ml/results/a100/results_a100_gbdt_oblivious.json)):**
   - Depth-6 tree training (`F=128`, 0 host syncs): `N=100k B=32` **2.79 ms** (**3.05x** CG, **3.87x** eager), `N=500k B=32` **7.85 ms** (**11.02x** CG, **11.09x** eager), `N=1M B=32` **13.29 ms** (**19.29x** CG, **19.30x** eager), `N=1M B=64` **13.42 ms** (**22.38x** CG, **21.05x** eager), and `N=5M B=32` **61.39 ms** (**34.44x** CG, **34.45x** eager).
   - Branchless 100-tree depth-6 inference (`F=128`): `N=100k` **155.6 us** (**57.60x** CG `8.96 ms`, **417.04x** eager) and `N=1M` **1.15 ms** (`1,153.9 us`, **20.13x** CG `23.22 ms`, **55.72x** eager; **0** PyTorch wins across all 7 cells).
 - **Single-GPU A100-40GB Leaf-Wise GPU GBDT (`s64` histogram subtraction, 1 CUDA Graph vs PyTorch `2.8.0+cu128`; [`results_a100_gbdt_hist_leafwise.json`](../bench/ml/results/results_a100_gbdt_hist_leafwise.json)):**
@@ -3214,14 +3214,14 @@ Interleaved harnesses compare two compiler builds, or Alien against other langua
 
 `make bench` and `make verify` refresh the charts and guides when they write full results. The ACR concurrency runner does the same when Node.js runs and the output is the canonical JSON file. Set `UPDATE_BENCH_DOCS=0` to skip automatic updates.
 
-For Alien-ML, after `./bench/ml/run_bench.aln` successfully writes `--out-json`, if that path resolves to `<repo>/bench/ml/results.json` and `UPDATE_BENCH_DOCS` is not `0`, it runs `tools/scripts/update-bench-docs.aln --root <repo>`; otherwise it prints a skip message:
+For Alien-ML, after `./bench/ml/run_bench.aln` successfully writes `--out-json`, if that path resolves to `<repo>/bench/ml/results/cpu/results.json` and `UPDATE_BENCH_DOCS` is not `0`, it runs `tools/scripts/update-bench-docs.aln --root <repo>`; otherwise it prints a skip message:
 
 ```bash
 make all                                                               # Build self-hosted compiler + all 18 native tools
 export PATH="$PWD/build:$PATH"                                         # Let the script launchers find alien-run
 make bench                                                             # Workloads 1-4 across 7 languages (writes bench/results.json + updates charts/docs)
 ./bench/acr/conc_bench/run_conc_bench.aln                              # 6-language ACR concurrency suite (writes bench/acr/conc_bench/results.json + updates charts/docs)
-./bench/ml/run_bench.aln --threads 8 --iters 20 --warmup 5 --out-json bench/ml/results.json --with-infer # Alien-ML CPU + quantized inference (matched 8-thread CPU run; updates docs if path resolves to <repo>/bench/ml/results.json)
+./bench/ml/run_bench.aln --threads 8 --iters 20 --warmup 5 --out-json bench/ml/results/cpu/results.json --with-infer # Alien-ML CPU + quantized inference (matched 8-thread CPU run; updates docs if path resolves to <repo>/bench/ml/results/cpu/results.json)
 make verify                                                            # Workload 5 Lean 4 proofs (writes verif_results.json + updates charts/docs)
 make update-bench-docs                                                 # Regenerate the charts and Markdown summaries
 ```

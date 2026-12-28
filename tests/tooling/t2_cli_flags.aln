@@ -1036,25 +1036,25 @@
 
 ;; Independent list of the bench/ml JSON files behind the README overview charts (mk-bench-docs-root copies results_a100_infer).
 (def ml-overview-inputs ()
-  (list "results_a100_oss_frameworks" "results_h100_oss_frameworks" "results_msl_4gpu_live_serving_oss"
+  (list "results_a100_oss_frameworks" "results/h100/results_h100_oss_frameworks" "results_msl_4gpu_live_serving_oss"
         "results_msl_4gpu_235b_live_serving_oss" "results/results_qdecode_llamacpp" "results_msl_2xh100_sm90a_oss"
-        "results_msl_4xgb300_blackwell_oss" "results_8gpu_70b_oss" "results_4gpu_70b_oss" "results_8gpu_train_oss"
+        "results_msl_4xgb300_blackwell_oss" "results_8gpu_70b_oss" "results/a100/results_4gpu_70b_oss" "results_8gpu_train_oss"
         "results_msl_8gpu_cp_ring_oss" "results_msl_4gpu_70b_grpo_oss" "train/results" "train/results_h100"
         "train/results_h100_fp8" "results_a100_recsys_fullstack_v2" "diffusion/results" "diffusion/results_h100"
         "embed/results" "embed/results_h100" "audio_gpu/certified_a100_sm80" "audio_gpu/certified_h100_sm90a"
-        "results_a100_gbdt_oblivious" "vlm/results" "vlm/results_h100"))
+        "results/a100/results_a100_gbdt_oblivious" "vlm/results" "vlm/results_h100"))
 
 ;; Copies the benchmark docs, charts, and JSON inputs into a scratch --root for update-bench-docs attacks.
 (def mk-bench-docs-root (dir) (!io !exec)
   (let ((r (sh/exec-cmd
              (append (list "/bin/sh" "-c"
-                   (cat "set -eu; d=$1; mkdir -p \"$d/docs/assets/bench\" \"$d/docs/assets/charts\" \"$d/bench/verify\" \"$d/bench/acr/conc_bench\" \"$d/bench/ml\" \"$d/bench/ml/results\" \"$d/bench/db\" \"$d/bench/web/techempower\" \"$d/bench/web/mvc\" \"$d/bench/dw\" \"$d/bench/alien_os\" \"$d/bench/alien_os/results\" \"$d/bench/crypto\"; "
+                   (cat "set -eu; d=$1; mkdir -p \"$d/docs/assets/bench\" \"$d/docs/assets/charts\" \"$d/bench/verify\" \"$d/bench/acr/conc_bench\" \"$d/bench/ml\" \"$d/bench/ml/results/cpu\" \"$d/bench/db\" \"$d/bench/web/techempower\" \"$d/bench/web/mvc\" \"$d/bench/dw\" \"$d/bench/alien_os\" \"$d/bench/alien_os/results\" \"$d/bench/crypto\"; "
                         "cp README.md \"$d/\"; cp docs/benchmarks.md docs/concurrency-guide.md docs/ml.md docs/verification-and-security.md \"$d/docs/\"; "
                         "cp docs/assets/charts/bench-*.svg \"$d/docs/assets/charts/\"; "
                         "if [ -d docs/assets/bench ]; then cp -R docs/assets/bench/. \"$d/docs/assets/bench/\"; fi; "
                         "cp bench/results.json \"$d/bench/\"; "
                         "cp bench/verify/verif_results.json \"$d/bench/verify/\"; "
-                        "if [ -f bench/ml/results.json ]; then cp bench/ml/results.json \"$d/bench/ml/\"; fi; "
+                        "if [ -f bench/ml/results/cpu/results.json ]; then cp bench/ml/results/cpu/results.json \"$d/bench/ml/results/cpu/\"; fi; "
                         "if [ -f bench/ml/results/results_a100_infer.json ]; then cp bench/ml/results/results_a100_infer.json \"$d/bench/ml/results/\"; fi; "
                         "if [ -f bench/ml/results/results_a100_multigpu.json ]; then cp bench/ml/results/results_a100_multigpu.json \"$d/bench/ml/results/\"; fi; "
                         "if [ -f bench/db/results.json ]; then cp bench/db/results.json \"$d/bench/db/\"; fi; "
@@ -1221,13 +1221,14 @@
 
 ;; Source edits that must stop chart generation, each with the message it must give.
 (def ml-overview-mutants ()
-  (let ((h100 "bench/ml/results_h100_oss_frameworks.json") (b300 "bench/ml/results_msl_4xgb300_blackwell_oss.json"))
+  (let ((h100 "bench/ml/results/h100/results_h100_oss_frameworks.json") (b300 "bench/ml/results_msl_4xgb300_blackwell_oss.json"))
     (list
-      (vec h100 "\"loss\": 6" "\"loss\": 5" "summary_vs_pytorch_strongest_cg.loss")
-      (vec h100 "\"speedup_vs_strongest\": 0.961" "\"speedup_vs_strongest\": 2.0" "disagrees with its PyTorch arms")
-      (vec h100 "\"classification_vs_strongest\": \"loss\"" "\"classification_vs_strongest\": \"tie\""
+      (vec h100 "\"summary_vs_pytorch_strongest_cg\": {\"win\": 35, \"tie\": 9, \"loss\": 1}" "\"summary_vs_pytorch_strongest_cg\": {\"win\": 35, \"tie\": 9, \"loss\": 2}" "summary_vs_pytorch_strongest_cg.loss")
+      (vec h100 "\"speedup_vs_strongest\": 0.973" "\"speedup_vs_strongest\": 2.0" "disagrees with its PyTorch arms")
+      (vec h100 "\"summary_vs_pytorch_strongest_cg\": {\"win\": 35, \"tie\": 9, \"loss\": 1}" "\"summary_vs_pytorch_strongest_cg\": {\"win\": 35, \"tie\": 10, \"loss\": 1}"
            "summary_vs_pytorch_strongest_cg.tie")
-      (vec h100 "\"classification\": \"loss\"" "\"classification\": \"win\"" "disagrees with its PyTorch arms")
+      (vec h100 "\"classification\": \"tie\"" "\"classification\": \"win\"" "disagrees with its PyTorch arms")
+      (vec h100 "\"classification_vs_strongest\": \"tie\"" "\"classification_vs_strongest\": \"win\"" "summary_vs_pytorch_strongest_cg.win")
       (vec h100 "\"min_pair_speedup_vs_strongest\"" "\"min_pair_gone\"" "missing JSON key min_pair_speedup_vs_strongest")
       (vec h100 "\"pytorch_dequant_mm_cg\": {" "\"pytorch_other_cg\": {" "lacks a required PyTorch arm")
       (vec h100 "\"cell\": \"s512\"" "\"cell\": \"s128\"" "duplicate row llama3_1b/bf16/s128")
@@ -1354,7 +1355,7 @@
          (f2 (chk (and (ml-overview-stale-p slow 4) (not (s/contains (at slow 2) "ml-overview-1-light.svg")))
                "ML overview charts go stale when a source timing changes" f1))
          (b300 "bench/ml/results_msl_4xgb300_blackwell_oss.json")
-         (h100 "bench/ml/results_h100_oss_frameworks.json")
+         (h100 "bench/ml/results/h100/results_h100_oss_frameworks.json")
          (train "bench/ml/train/results.json")
          (inv "docs/verification-and-security.md")
          (wins (ml-overview-with bench env-base root b300 (ml-overview-all-wins (ml-overview-read root b300))))
@@ -1494,16 +1495,32 @@
                     "speedup_vs_pytorch_sorted_cg" 0.959 "classification_vs_sorted" "loss" "summary_vs_sorted_cg") 4))
          (f2 (chk (s/contains embed ">0.96x-1.30x</text>")
                "ML overview charts compare H100 embeddings with the fastest PyTorch mode measured" f1))
-         (gbdt (ml-overview-redraw bench env-base root "bench/ml/results_a100_gbdt_oblivious.json"
+         (gbdt (ml-overview-redraw bench env-base root "bench/ml/results/a100/results_a100_gbdt_oblivious.json"
                  '(("\"pt_cudagraph_us\":8489.0" . "\"pt_cudagraph_us\":2564.8")) 4))
          (f3 (chk (and (s/contains gbdt ">GBDT kernels vs PyTorch: 0.92x-57.6x (WIP)</text>") (s/contains gbdt goal))
                "ML overview charts mark a trailing GBDT cell as WIP" f2)))
     (run-ml-overview-ties bench env-base root f3)))
 
+;; Gives the Llama-3 3B W8A16 s512 dequantized arm a paired loss while retaining its PyTorch median.
+(def ml-overview-h100-dequant-loss (raw ratio slowest)
+  (let* ((d (cdr (j/decode raw)))
+         (cells (get d "cells"))
+         (i 21)
+         (c (at cells i))
+         (arms (get c "frameworks"))
+         (key "pytorch_dequant_mm_cg")
+         (arm (put (put (put (get arms key) "alien_speedup" ratio) "min_pair_speedup" slowest) "classification" "loss"))
+         (c2 (put (put c "frameworks" (put arms key arm)) "classification_vs_strongest" "inconclusive_fast"))
+         (summary-key "summary_vs_pytorch_strongest_cg")
+         (sm (get d summary-key))
+         (sm2 (put (put sm "win" (- (get sm "win") 1)) "tie" (+ (get sm "tie") 1))))
+    (j/encode (put (put d "cells" (vec-set cells i c2)) summary-key sm2))))
+
 ;; Valid refreshes near parity must redraw: collectors count 2% and 3% ties, and round speedups before counting wins.
 ;; Eager diffusion must be judged against its own paired Alien runs.
 (def run-ml-overview-ties (bench env-base root fail) (!io !fs !exec !try)
-  (let* ((erel "bench/ml/embed/results_h100.json")
+  (let* ((h100 "bench/ml/results/h100/results_h100_oss_frameworks.json")
+         (erel "bench/ml/embed/results_h100.json")
          (embed (ml-overview-draw bench env-base root erel
                   (ml-overview-embed (ml-overview-read root erel) "pytorch_sorted_compile_cg" 226.923 t
                     "speedup_x" 1.01 "classification" "tie" "summary_vs_sorted_compile_cg") 4))
@@ -1526,27 +1543,27 @@
          ;; One B300 cell exactly at parity is a tie, not a trailing cell; 1072.9416 ms is Alien's stored time.
          (even (ml-overview-redraw bench env-base root "bench/ml/results_msl_4xgb300_blackwell_oss.json"
                  '(("\"ms_per_step\":1075.956" . "\"ms_per_step\":1072.9416")) 2))
-         ;; H100 dequantized matmul gives a smaller lead than the mode with the lowest latency in this cell.
-         (deq (ml-overview-redraw bench env-base root "bench/ml/results_h100_oss_frameworks.json"
-                '(("\"alien_speedup\": 0.995,\n          \"min_pair_speedup\": 0.994,\n          \"classification\": \"tie\"" . "\"alien_speedup\": 0.971,\n          \"min_pair_speedup\": 0.970,\n          \"classification\": \"loss\""))
+         ;; H100 dequantized matmul records a paired loss despite its slower PyTorch median.
+         (deq (ml-overview-draw bench env-base root h100
+                (ml-overview-h100-dequant-loss (ml-overview-read root h100) 0.971 0.970)
                 1))
          (f2b (chk (and (s/contains even ">B300 suite: 31/38 cells above 1.0x, 1 tied</text>")
                         (s/contains even ">6 trail at 0.989x-0.998x: WIP, broaden lead</text>"))
                 "ML overview charts report exact parity as a tie" f2))
-         (f2c (chk (and (s/contains deq ">H100 45/45 vs native PT, 29W/9T/7L vs best</text>")
+         (f2c (chk (and (s/contains deq ">H100 45/45 vs native PT, 34W/9T/2L vs best</text>")
                         (s/contains deq "1x H100, synthetic fixed-KV forward pass | WIP: Fastest PyTorch"))
                 "ML overview charts score H100 cells against every PyTorch mode" f2b))
          ;; Refreshes the collectors can write: a PyTorch arm timed against its own Alien run, a paired speedup that
          ;; differs from the ratio of the medians, and PyTorch running out of memory.
-         (own (ml-overview-redraw bench env-base root "bench/ml/results_h100_oss_frameworks.json"
-                '(("\"alien_speedup\": 0.995,\n          \"min_pair_speedup\": 0.994,\n          \"classification\": \"tie\"" . "\"alien_speedup\": 0.920,\n          \"min_pair_speedup\": 0.920,\n          \"classification\": \"loss\""))
+         (own (ml-overview-draw bench env-base root h100
+                (ml-overview-h100-dequant-loss (ml-overview-read root h100) 0.920 0.920)
                 1))
          (drift (ml-overview-redraw bench env-base root "bench/ml/train/results.json"
                   '(("\"speedup_vs_pt_chunked\":1.0065" . "\"speedup_vs_pt_chunked\":1.0344")
                     ("\"speedup_block_ci95\":[1.006,1.007]" . "\"speedup_block_ci95\":[0.897,1.171]")) 3))
          (oom (ml-overview-draw bench env-base root "bench/ml/results_msl_4xgb300_blackwell_oss.json"
                 (ml-overview-b300-oom (ml-overview-read root "bench/ml/results_msl_4xgb300_blackwell_oss.json")) 2))
-         (f2d (chk (and (s/contains own "29W/9T/7L vs best") (s/contains drift ">1.02x-1.09x</text>")
+         (f2d (chk (and (s/contains own "34W/9T/2L vs best") (s/contains drift ">1.02x-1.09x</text>")
                         (s/contains oom ">All scored cells (35)</text>")
                         (s/contains oom ">B300 suite, PyTorch could not run 3 | WIP</text>"))
                 "ML overview charts accept paired estimates and explicit out-of-memory records" f2c))
@@ -1580,7 +1597,7 @@
 ;; Deleting a source must fail while any overview chart or the generator module is present, even if chart 1 is gone
 ;; too. Only a partial root with neither may skip the charts.
 (def run-ml-overview-presence (bench env-base root fail) (!io !fs !exec !try)
-  (let* ((src "bench/ml/results_h100_oss_frameworks.json")
+  (let* ((src "bench/ml/results/h100/results_h100_oss_frameworks.json")
          (gen (sh/path-join root "tools/scripts/bench_docs/ml_overview_svg.aln"))
          (gone-p (lambda (r) (and (fx= (at r 0) 1) (s/contains (at r 2) src))))
          (_r1 (ml-overview-rm root src))

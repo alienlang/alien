@@ -5,7 +5,7 @@
 ;;;   - bench/results.json
 ;;;   - bench/verify/verif_results.json
 ;;;   - bench/acr/conc_bench/results.json
-;;;   - bench/ml/results.json
+;;;   - bench/ml/results/cpu/results.json
 ;;;   - bench/db/results.json
 ;;;   - bench/web/results.json
 ;;;   - bench/web/techempower/results.json
@@ -690,7 +690,7 @@
         (jsons (list "bench/ml/results/results_a100_recsys.json"
                      "bench/ml/results/results_a100_tabular.json"
                      "bench/ml/results/results_a100_recsys_cross.json"
-                     "bench/ml/results_a100_gbdt_oblivious.json"
+                     "bench/ml/results/a100/results_a100_gbdt_oblivious.json"
                      "bench/ml/results/results_a100_gbdt_hist_leafwise.json"
                      "bench/ml/results/results_a100_gbdt_multitask.json"
                      "bench/ml/results/results_a100_recsys_loss.json"
@@ -915,7 +915,7 @@
                         (list
                           (vec "verif" "verify-results" "bench/verify/verif_results.json" "verification results")
                           (vec "conc" "conc-results" "bench/acr/conc_bench/results.json" "concurrency results")
-                          (vec "ml" "ml-results" "bench/ml/results.json" "ML results")
+                          (vec "ml" "ml-results" "bench/ml/results/cpu/results.json" "ML results")
                           (vec "db" "db-results" "bench/db/results.json" "DB results")
                           (vec "web" "web-results" "bench/web/results.json" "Web results")
                           (vec "dw" "dw-results" "bench/dw/results.json" "DW results")

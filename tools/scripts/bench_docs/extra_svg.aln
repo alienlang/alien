@@ -211,7 +211,7 @@
                      acc2)))
         (emit-ml-inf-lat-rows (cdr rows) (f64+ ty2 27.5) acc3))))
 
-  ;; Builds both responsive Light/Dark Alien-ML quantized inference panels from bench/ml/results.json.
+  ;; Builds both responsive Light/Dark Alien-ML quantized inference panels from bench/ml/results/cpu/results.json.
   (def- build-ml-inf-panels (bench-dir ml)
     (let* ((mdot-sep (cat " " (u-mdot) " "))
            (m-fp32 (get-ml-inf-mode ml "fp32"))

@@ -122,7 +122,7 @@
 ;; The recsys result files, any one of which enables gen-recsys-svgs.aln.
 (def- tg-recsys-jsons ()
   (list "results/results_a100_recsys" "results/results_a100_tabular"
-        "results/results_a100_recsys_cross" "results_a100_gbdt_oblivious"
+        "results/results_a100_recsys_cross" "results/a100/results_a100_gbdt_oblivious"
         "results/results_a100_gbdt_hist_leafwise" "results/results_a100_gbdt_multitask"
         "results/results_a100_recsys_loss" "results/results_a100_listwise_attn"
         "results/results_a100_recsys_e2e" "results/results_a100_recsys_sparse_emb"
@@ -141,7 +141,7 @@
               (string-join
                 (list "set -eu; root=$1; f=$2; cd \"$f\""
                       "mkdir -p docs/assets/charts build stub tools/scripts bench/verify"
-                      "mkdir -p bench/ml/results bench/ml/train"
+                      "mkdir -p bench/ml/results/a100 bench/ml/train"
                       "(cd bench; mkdir audio_rt embedded awfy touch otel rattle)"
                       "cp \"$root/bench/results.json\" bench/; cp \"$root/README.md\" ."
                       "cp \"$root/bench/verify/verif_results.json\" bench/verify/"

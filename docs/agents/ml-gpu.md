@@ -50,4 +50,4 @@ Read [`AGENTS.md`](../../AGENTS.md) for universal invariants, then follow this p
   `bench/ml/multimodal/`, import modules from `bench/ml/h100/`. Build them with
   `--lib-dir lib --lib-dir bench/ml --lib-dir bench/ml/h100`. Their headers do not say so, because result files record
   a hash of them.
-- **Matched Benchmarking & Honest Provenance:** Refresh CPU ML benchmarks with matched threads (`./bench/ml/run_bench.aln --threads 8 --iters 20 --warmup 5 --out-json bench/ml/results.json --with-infer`), use interleaved A-B-B-A sampling on GPU benchmarks, declare `execution_mode` honestly in JSON metadata, mark trailing cells `Active WIP (optimization in progress)`, and regenerate charts with `make update-bench-docs`.
+- **Matched Benchmarking & Honest Provenance:** Refresh CPU ML benchmarks with matched threads (`./bench/ml/run_bench.aln --threads 8 --iters 20 --warmup 5 --out-json bench/ml/results/cpu/results.json --with-infer`), use interleaved A-B-B-A sampling on GPU benchmarks, declare `execution_mode` honestly in JSON metadata, mark trailing cells `Active WIP (optimization in progress)`, and regenerate charts with `make update-bench-docs`.

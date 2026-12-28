@@ -91,7 +91,7 @@ Memory columns below report two different metrics: Alien-ML `peak_bytes` is the 
 - **Training & KV decode:** Runs MiniGPT training step **2.73x faster** (**1.40 ms** vs 3.84 ms) and GPT-2 KV decode **2.35x faster** (**0.097 ms/tok** vs 0.227 ms/tok).
 <!-- BENCH:ML_BENCH_SUMMARY:END -->
 
-- [Graph-compile times](../bench/ml/results.json), Alien vs PyTorch:
+- [Graph-compile times](../bench/ml/results/cpu/results.json), Alien vs PyTorch:
   - Median plan: `0.032 ms` vs `55.6 ms`.
   - Cold first plan: `0.087 ms` vs `834.8 ms`.
   - Fused block: `0.142 ms` vs `3,344 ms`.
@@ -205,7 +205,7 @@ Memory columns below report two different metrics: Alien-ML `peak_bytes` is the 
   - **Speedup:** **1.10x faster**
   - **Notes:** Exact speculative-decode parity verified
 
-- **Host:** `AMD EPYC-Genoa Processor` (`8` threads, per-mode median of `5` runs, fork median of `5` trials; radix/spec rows are single-trial, provenance in `bench/ml/results.json`)
+- **Host:** `AMD EPYC-Genoa Processor` (`8` threads, per-mode median of `5` runs, fork median of `5` trials; radix/spec rows are single-trial, provenance in `bench/ml/results/cpu/results.json`)
 - **Peak inference tensor pool:** `6.94 MiB`
 - **Active handles after all benchmarks:** `0` (0 leaks)
 <!-- BENCH:ML_BENCH_TABLE:END -->
@@ -274,7 +274,7 @@ Across Llama-3.2 `1B` and `3B` at `8` and `16` threads on a shared 192-vCPU AMD 
   - `3B 8T q4_g32 -> fp32` (Active WIP):
     - Speedup: `0.77x` (`1,296.6` vs `997.2 ms`).
     - Acceptance: `0/5` draft tokens (rate-gated backoff).
-- **Compact 2-layer speculative decode smoke ([`bench/ml/results.json`](../bench/ml/results.json), single timed trial after 1 warmup)**:
+- **Compact 2-layer speculative decode smoke ([`bench/ml/results/cpu/results.json`](../bench/ml/results/cpu/results.json), single timed trial after 1 warmup)**:
   - `q4_g32 -> fp32`: **1.10x** (**0.53** vs `0.58 ms`, `exact_parity=true`).
 - **Trailing & noise-band cells (Active WIP, optimization in progress)**:
   - Matched-precision (`2` losses, `0` noise-band out of `120`): `1B 8T` CB `B=1 int8` decode (`32.90` vs `37.59 tok/s`, `0.88x`) and `1B 16T` `q8_vnni` B=1 TPOT vs `int8_onednn_head` (`17.69` vs `16.66 ms`, `0.94x`).
@@ -299,10 +299,10 @@ Additional verified CPU microkernel, compiler, and RecSys capabilities:
   - Variable-length jagged `EmbeddingBag` / `EmbeddingBagCollection` with reverse-mode AD, numerically stable `BCEWithLogitsLoss`, Normalized Entropy (NE), and Low-Rank DCN.
   - `RowWiseAdagrad`, `Adagrad`, coupled-L2 `Adam`, DLRM, Two-Tower ESR, and a verified Alien-S-GPU `EmbeddingBag` PTX kernel.
 
-Reproduce the full CPU/GPU benchmark comparison directly via the pure Alien runner (writing [`bench/ml/results.json`](../bench/ml/results.json) with quantized inference results):
+Reproduce the full CPU/GPU benchmark comparison directly via the pure Alien runner (writing [`bench/ml/results/cpu/results.json`](../bench/ml/results/cpu/results.json) with quantized inference results):
 
 ```bash
-./build/alien-run bench/ml/run_bench.aln --backend auto --threads 8 --iters 20 --warmup 5 --out-json bench/ml/results.json --with-infer
+./build/alien-run bench/ml/run_bench.aln --backend auto --threads 8 --iters 20 --warmup 5 --out-json bench/ml/results/cpu/results.json --with-infer
 ```
 
 ---
