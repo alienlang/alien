@@ -1,0 +1,131 @@
+;;; Parquet DELTA_BINARY_PACKED vectors computed independently from encodings.md.
+(import data.parquet_delta :as d)
+(import result :as r)
+(import vectors :as v)
+(import w :as w)
+
+;; Retain a named failure if a decoder fault raises instead of returning its Result.
+(def- (cast a b) ((x a)) -> b (let ((i 1)) (at (vec 0 x) i)))
+
+;; Each valid vector must finish decoding; runtime errors are not accepted as values.
+(def- decoded ((name str) (s str) (p i64) (n i64) (bits i64)) -> (pair i64 i64-vec) !try
+  (let ((attempt (xa-try (lambda () -> any (d/delta s p (len s) n bits)))))
+    (progn (w/check (cat name " decode completes") (at attempt 0) 'ok)
+      (w/must (cat name " decode") (cast (at attempt 1))))))
+
+;; Check exact consumed extent, every signed lane, and both guarded fill routes.
+(def- good ((name str) (hex str) (values (list int)) (bits i64)) -> str !try
+  (let* ((s (w/unhex hex)) (n (len values))
+         (got (decoded name s 0 n bits)))
+    (cat (w/check (cat name " extent") (car got) (len s))
+      (w/check (cat name " values") (w/ints (cdr got)) values)
+      (w/check (cat name " scan") (d/scan s 0 (len s) n bits) (len s))
+      (w/check (cat name " fill") (w/ints (d/fill s 0 n bits (i64-vec-make (fx+ n 2) 77) 1))
+        (append (list 77) values (list 77)))
+      (w/check (cat name " fill-in") (w/ints (d/fill-in s 0 n bits (i64-vec-make (fx+ n 2) 77) 1))
+        (append (list 77) values (list 77))))))
+
+;; A prefixed stream must use the caller's start in scan and both fill routes, not offset zero.
+(def- offset () -> str !try
+  (let* ((s (cat (w/unhex "deadbeef") (w/unhex (v/eof32-wire)))) (values (v/eof32-values))
+         (n (len values)) (got (decoded "offset" s 4 n 32)))
+    (cat (w/check "offset extent" (car got) (len s))
+      (w/check "offset values" (w/ints (cdr got)) values)
+      (w/check "offset scan" (d/scan s 4 (len s) n 32) (len s))
+      (w/check "offset fill" (w/ints (d/fill s 4 n 32 (i64-vec-make n 0) 0)) values)
+      (w/check "offset fill-in" (w/ints (d/fill-in s 4 n 32 (i64-vec-make n 0) 0)) values))))
+
+;; Each malformed input changes just one geometry, width, count or extent rule.
+(def- bad ((name str) (hex str) (start i64) (end i64) (n i64) (bits i64)) -> str
+  (let ((s (w/unhex hex)))
+    (cat (w/check (cat name " scan") (d/scan s start end n bits) -1)
+      (w/check (cat name " error") (d/delta s start end n bits)
+        (r/Err "parquet: malformed DELTA_BINARY_PACKED stream")))))
+
+;; Minimal headers isolate single-rule geometry negatives, including exact max-block edges.
+(def- geometry () -> str !try
+  (cat (good "width table EOF" "80010402000000000000" (list 0 0) 64)
+    (good "block N" "808004040100" (list 0) 32)
+    (bad "block N+1" "818004040100" 0 6 1 32)
+    (bad "block aligned overflow" "808104040100" 0 6 1 32)
+    (bad "block zero" "00040100" 0 4 1 32)
+    (bad "block alignment" "20010100" 0 4 1 32)
+    (bad "minis zero" "8001000100" 0 5 1 32)
+    (bad "minis divisor" "80103f0100" 0 5 1 32)
+    (bad "mini alignment" "8001080100" 0 5 1 32)
+    (bad "total mismatch" "8001040200" 0 5 1 32)
+    (bad "negative count" "8001040100" 0 5 -1 32)
+    (bad "bad bits" "8001040100" 0 5 1 33)
+    (bad "start negative" "8001040100" -1 5 1 32)
+    (bad "end past input" "8001040100" 0 6 1 32)
+    (bad "start past end" "8001040100" 6 5 1 32)
+    (bad "header truncated" "80" 0 1 1 32)
+    (bad "first too wide" "800104018080808010" 0 9 1 32)
+    (bad "first varint truncated" "8001040180" 0 5 1 64)
+    (bad "min delta missing" "8001040200" 0 5 2 64)
+    (bad "width table truncated" "800104020000000000" 0 8 2 64)
+    (bad "min delta too wide" "8001040200808080801000000000" 0 14 2 32)
+    (bad "width N+1" (cat "80010402000021000000" (repeat "00" 132)) 0 142 2 32)
+    (bad "width64 N+1" (cat "80010402000041000000" (repeat "00" 260)) 0 270 2 64)
+    (bad "payload truncated" "80010402000001000000" 0 10 2 32)
+    (bad "overlong first32" "80010401808080808000" 0 10 1 32)
+    (bad "overlong min32" "800104020080808080800000000000" 0 15 2 32)))
+
+;; Guarded fills must leave every caller lane untouched on invalid counts or destination ranges.
+(def- fill-guards () -> str
+  (let ((s (w/unhex (v/single-wire))))
+    (cat (w/check "fill invalid stream" (w/ints (d/fill "" 0 1 64 (i64-vec-make 2 77) 0)) (list 77 77))
+      (w/check "fill count zero" (w/ints (d/fill s 0 0 64 (i64-vec-make 2 77) 0)) (list 77 77))
+      (w/check "fill-in count zero" (w/ints (d/fill-in s 0 0 64 (i64-vec-make 2 77) 0)) (list 77 77))
+      (w/check "fill-in count negative" (w/ints (d/fill-in s 0 -1 64 (i64-vec-make 2 77) 0)) (list 77 77))
+      (w/check "fill-in offset negative" (w/ints (d/fill-in s 0 1 64 (i64-vec-make 2 77) -1)) (list 77 77))
+      (w/check "fill-in destination N" (w/ints (d/fill-in s 0 1 64 (i64-vec-make 2 77) 1)) (list 77 -1))
+      (w/check "fill-in destination N+1" (w/ints (d/fill-in s 0 1 64 (i64-vec-make 2 77) 2)) (list 77 77)))))
+
+;; Repeat by doubling to avoid quadratic setup of the large zero-width count boundary.
+(def- repeat ((s str) (n i64)) -> str
+  (cond ((fx= n 0) "") ((fx= n 1) s)
+    (t (cat (repeat (cat s s) (fx/ n 2)) (if (fx= (fxmod n 2) 1) s "")))))
+
+;; All packed lanes, not just endpoints, must equal the independent zero-delta reference.
+(def- all-zero? ((values i64-vec) (i i64)) -> bool
+  (or (fx= i (len values)) (and (= (i64-vec-ref values i) 0) (all-zero? values (fx+ i 1)))))
+
+;; Count ceiling N passes; N+1 fails only the value-count rule after a valid structural scan.
+(def- count-edge () -> str
+  (let* ((blocks (repeat (w/unhex "0000000000") 131072))
+         (s (cat (w/unhex "8001048080800800") blocks))
+         (above (cat (w/unhex "8001048180800800") blocks))
+         (got (w/must "count N decode" (d/delta s 0 (len s) 16777216 64))))
+    (cat (w/check "count N extent" (car got) (len s))
+      (w/check "count N length" (len (cdr got)) 16777216)
+      (w/holds "count N every lane" (all-zero? (cdr got) 0) 16777216)
+      (w/check "count N+1 error" (d/delta above 0 (len above) 16777217 64)
+        (r/Err "parquet: delta value count over limit")))))
+
+;; Integer width, miniblock boundaries, high limbs, zero values and every public guard.
+(def xa-cli-main () -> i64 (!io !exec !try)
+  (w/finish (cat
+    (good "min32" (v/min32-wire) (v/min32-values) 32)
+    (good "limbs64" (v/limbs64-wire) (v/limbs64-values) 64)
+    (good "blocks32" (v/blocks32-wire) (v/blocks32-values) 32)
+    (good "blocks64" (v/blocks64-wire) (v/blocks64-values) 64)
+    (good "eof32" (v/eof32-wire) (v/eof32-values) 32)
+    (good "fixnum64" (v/fixnum64-wire) (v/fixnum64-values) 64)
+    (good "unused32" (v/unused32-wire) (v/unused32-values) 32)
+    (offset)
+    (good "constant32" (v/constant32-wire) (v/constant32-values) 32)
+    (good "negative64" (v/negative64-wire) (v/negative64-values) 64)
+    (good "var32" (v/var32-wire) (v/var32-values) 32)
+    (good "var64" (v/var64-wire) (v/var64-values) 64)
+    (good "wide64" (v/wide64-wire) (v/wide64-values) 64)
+    (good "width32 N" (v/width32-wire) (v/width32-values) 32)
+    (good "width33" (v/width33-wire) (v/width33-values) 64)
+    (good "firsthi" (v/firsthi-wire) (v/firsthi-values) 64)
+    (good "firstmax32" (v/firstmax32-wire) (v/firstmax32-values) 32)
+    (good "var31" (v/var31-wire) (v/var31-values) 64)
+    (w/check "max-block" (d/max-block) 65536)
+    (good "single" (v/single-wire) (v/single-values) 64)
+    (w/check "zero count" (w/ints (cdr (w/must "zero decode" (d/delta (w/unhex (v/zero-wire)) 0 5 0 64)))) nil)
+    (w/check "zero extent" (car (w/must "zero decode" (d/delta (w/unhex (v/zero-wire)) 0 5 0 64))) 5)
+    (geometry) (fill-guards) (count-edge))))
