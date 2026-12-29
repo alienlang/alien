@@ -1,0 +1,480 @@
+;;; Strict XFF full API tests. Pure core; external runners measure allocation,
+;;; timing, differential ipaddress parity, and scratch --lib-dir mutations.
+(import x_forwarded_for_checked :as x)
+
+;; Exact status/offset assertion, failing loudly rather than printing a fake PASS.
+(def- eqn ((got i64) (want i64)) -> i64
+  (if (fx= got want) 0 (error (cat "XFF mismatch got=" (str got) " want=" (str want)))))
+;; Byte-string conversion used only in fixture setup, outside allocation probes.
+(def- bytes-loop ((s str) (p i64) (v !u8-vec)) -> !u8-vec
+  (if (fx>= p (len s)) v (bytes-loop s (fx+ p 1) (u8-vec-set v p (byte s p)))))
+;; Fresh fixture bytes.
+(def- bytes ((s str)) -> u8-vec (bytes-loop s 0 (u8-vec-make (len s) 0)))
+;; Copy fixture into a sentinel-wrapped span.
+(def- copy ((src &u8-vec) (p i64) (dst !u8-vec) (off i64)) -> !u8-vec
+  (if (fx>= p (u8-vec-len src)) dst
+    (copy src (fx+ p 1) (u8-vec-set dst (fx+ off p) (u8-vec-ref src p)) off)))
+;; Validate string with generous limits.
+(def- rc ((s str) (f i64)) -> i64 (x/xff-validate (bytes s) 0 (len s) f 1000000 10000))
+;; Exact code and absolute offset, twice: at zero and inside non-NUL sentinels.
+(def- error-at ((s str) (f i64) (ml i64) (me i64) (want i64) (off i64) (prefix i64)) -> i64
+  (let* ((src (bytes s)) ((buf !u8-vec) (copy src 0 (u8-vec-make (fx+ (len s) (fx+ prefix 1)) 255) prefix))
+         ((m !i64-vec) (x/xff-validate-into buf prefix (fx+ prefix (len s)) f ml me (i64-vec-make 14 73))))
+    (progn (eqn (x/xff-meta-rc m) want)
+           (eqn (x/xff-meta-err-off m) (if (fx< off 0) off (fx+ off prefix)))
+           (eqn (i64-vec-ref m 1) (if (fx< off 0) off (fx+ off prefix)))
+           (eqn (i64-vec-ref m 2) -1) (eqn (i64-vec-ref m 11) -1)
+           (eqn (i64-vec-ref m 12) 73) (eqn (i64-vec-ref m 13) 73))))
+;; Replay error at both offsets.
+(def- err ((s str) (f i64) (ml i64) (me i64) (want i64) (off i64)) -> i64
+  (fx+ (error-at s f ml me want off 0) (error-at s f ml me want off 3)))
+
+;; Every parser error -1..-12 and -14, with first-error precedence.
+(def test-errors () -> i64
+  (progn
+    (err "1.2.3.4" 16 1000 10 -1 -1)
+    (err "1.2.3.4" 0 6 10 -2 6)
+    (err "1.2.3.4,2.3.4.5" 0 1000 1 -3 8)
+    (err "1.2.3.4," 0 1000 10 -4 8)
+    (err "1.2.3.4\n" 0 1000 10 -5 7)
+    (err "256.0.0.1" 0 1000 10 -6 2)
+    (err "010.0.0.1" 0 1000 10 -7 1)
+    (err "1:2:3:4:5:6:7:8:9" 0 1000 10 -8 15)
+    (err "[::1]" 1 1000 10 -9 5)
+    (err "1.2.3.4:80" 0 1000 10 -10 7)
+    (err "1.2.3.4:0" 1 1000 10 -11 8)
+    (err "unknown" 0 1000 10 -12 7)
+    (err "127.0.0.1" 8 1000 10 -14 9)
+    (err "[::1]:80" 8 1000 10 -10 0)
+    (err "[::1]:80" 9 1000 10 -14 4)
+    (err "[fe80::1]:443" 9 1000 10 -14 8)
+    (err "1:2:3:4:5:6:7:8::" 0 1000 10 -8 15)
+    (err "010.0.0.1,\n" 0 1000 10 -7 1)
+    (err "1.2.3.4\n,010.0.0.1" 0 1000 10 -5 7)
+    (err "1.2.3.4,garbage" 0 1000 1 -3 8)
+    (err "127.0.0.1:bad" 9 1000 10 -14 9)
+    (err "1.2.3.4, ,2.3.4.5" 0 1000 10 -4 9)
+    (err "" 0 1000 10 -4 0)
+    (err " , , " 4 1000 10 -4 5)
+    (err "1.2.3.4:65536" 1 1000 10 -11 12)
+    (err "1.2.3.4:01" 1 1000 10 -11 8)
+    (err "1.2.3.4:" 1 1000 10 -11 8)
+    (err "[::1]:80" 0 1000 10 -10 0)
+    (err "[::1:2:3:4:5:6:7:8]:80" 1 1000 10 -8 18)
+    (err "::1]" 1 1000 10 -9 3)
+    (err "[::1" 1 1000 10 -9 4)
+    (err "::ffff:1.2.3" 0 1000 10 -6 12)
+    (err "1..2.3" 0 1000 10 -6 2)
+    (err "::1:" 0 1000 10 -8 4)
+    (err "::ffff:1.2.3.4x" 0 1000 10 -5 14)
+    (err "unxnown" 2 1000 10 -5 2)
+    (err "::.1.2.3.4" 0 1000 10 -8 2)
+    (err "abcde::1" 0 1000 10 -5 0)
+    (err "12345::1" 0 1000 10 -6 3)
+    0))
+
+;; Strict IPv4 refusal, ports and OWS. Only literal unknown is accepted.
+(def test-v4 () -> i64
+  (progn
+    (eqn (x/FLAG-NONE) 0) (eqn (x/FLAG-ALLOW-PORTS) 1)
+    (eqn (x/FLAG-ALLOW-UNKNOWN) 2) (eqn (x/FLAG-ALLOW-EMPTY-ELEMENTS) 4)
+    (eqn (x/FLAG-FORBID-PRIVATE) 8)
+    (eqn (rc "0.0.0.0,255.255.255.255,192.0.2.1" 0) 0)
+    (eqn (rc "\t 1.2.3.4 \t,\t5.6.7.8 \t" 0) 0)
+    (eqn (rc "1.2.3.4:1,5.6.7.8:65535" 1) 0)
+    (eqn (rc ", ,1.2.3.4,, " 4) 0)
+    (eqn (rc "UNKNOWN,UnKnOwN,unknown" 2) 0)
+    (eqn (rc "unknownx" 2) -5)
+    (eqn (rc "unknow" 2) -5)
+    (eqn (rc "127.1" 0) -6)
+    (eqn (rc "0x7f000001" 0) -5)
+    (eqn (rc "2130706433" 0) -6)
+    (eqn (rc "1.2.3" 0) -6)
+    (eqn (rc "1.2.3.4.5" 0) -6)
+    (eqn (rc "1..2.3" 0) -6)
+    (eqn (rc ".1.2.3" 0) -6)
+    (eqn (rc "1.2.3." 0) -6)
+    (eqn (rc "1.2.3.04" 0) -7)
+    (eqn (rc "1.2.3.4\r" 0) -5)
+    (eqn (rc "1.2.3.4\u000b" 0) -5)
+    (eqn (rc "1.2.3.4\u000c" 0) -5)
+    (eqn (rc "1.2.3.4 5.6.7.8" 0) -5)
+    (eqn (rc "[1.2.3.4]:80" 1) -8)
+    (eqn (rc "1.2.3.4:80x" 1) -11)
+    (eqn (rc "1.2.3.4:-1" 1) -11)
+    0))
+
+;; Exhaust all IPv6 compression positions and representative RFC 4291 failures.
+(def test-v6 () -> i64
+  (progn
+    (eqn (rc "::,::1,2001:db8::1,2001:DB8:0:0:0:0:0:1" 0) 0)
+    (eqn (rc "1:2:3:4:5:6:7:8" 0) 0)
+    (eqn (rc "0:0:0:0:0:0:0:2" 0) 0)
+    (eqn (rc "::2:3:4:5:6:7:8" 0) 0)
+    (eqn (rc "1::3:4:5:6:7:8" 0) 0)
+    (eqn (rc "1:2::4:5:6:7:8" 0) 0)
+    (eqn (rc "1:2:3::5:6:7:8" 0) 0)
+    (eqn (rc "1:2:3:4::6:7:8" 0) 0)
+    (eqn (rc "1:2:3:4:5::7:8" 0) 0)
+    (eqn (rc "1:2:3:4:5:6::8" 0) 0)
+    (eqn (rc "1:2:3:4:5:6:7::" 0) 0)
+    (eqn (rc "::ffff:192.0.2.1,0:0:0:0:0:ffff:192.0.2.1" 0) 0)
+    (eqn (rc "2001:db8::192.0.2.1" 0) 0)
+    (eqn (rc "[2001:DB8::1]:443,[::]:1" 1) 0)
+    (eqn (rc "2001:db8::1:443" 1) 0)
+    (eqn (rc "1:2:3:4:5:6:7:8::" 0) -8)
+    (eqn (rc "1:2:3:4:5:6:7" 0) -8)
+    (eqn (rc "1:2:3:4:5:6:7:8:9" 0) -8)
+    (eqn (rc "1::2::3" 0) -8)
+    (eqn (rc ":::" 0) -8)
+    (eqn (rc "::1:" 0) -8)
+    (eqn (rc "1:" 0) -8)
+    (eqn (rc ":1" 0) -8)
+    (eqn (rc "2001:12345::1" 0) -8)
+    (eqn (rc "fe80::1%eth0" 0) -5)
+    (eqn (rc "::ffff:192.00.2.1" 0) -7)
+    (eqn (rc "::ffff:256.0.2.1" 0) -6)
+    (eqn (rc "1:2:3:4:5:6::192.0.2.1" 0) -8)
+    (eqn (rc "1:2:3:4:5:192.0.2.1" 0) -8)
+    (eqn (rc "::192.0.2.1:80" 1) -5)
+    (eqn (rc "[::1]:" 1) -11)
+    (eqn (rc "[::1" 1) -9)
+    (eqn (rc "::1]" 1) -9)
+    0))
+
+;; Private range boundaries, including nonmapped IPv6 dotted tails.
+(def test-private () -> i64
+  (progn
+    (eqn (rc "127.255.255.255" 8) -14) (eqn (rc "10.255.255.255" 8) -14)
+    (eqn (rc "172.16.0.0" 8) -14) (eqn (rc "172.31.255.255" 8) -14)
+    (eqn (rc "192.168.0.0" 8) -14) (eqn (rc "169.254.0.1" 8) -14)
+    (eqn (rc "0.0.0.0" 8) -14) (eqn (rc "::" 8) -14)
+    (eqn (rc "::1" 8) -14) (eqn (rc "0:0:0:0:0:0:0:1" 8) -14)
+    (eqn (rc "fc00::1" 8) -14) (eqn (rc "fdff::1" 8) -14)
+    (eqn (rc "fe80::1" 8) -14) (eqn (rc "febf::1" 8) -14)
+    (eqn (rc "::ffff:127.0.0.1" 8) -14)
+    (eqn (rc "::ffff:10.0.0.1" 8) -14)
+    (eqn (rc "0:0:0:0:0:ffff:192.168.1.1" 8) -14)
+    (eqn (rc "172.15.255.255,172.32.0.0,192.167.255.255,169.253.0.1,0.0.0.1" 8) 0)
+    (eqn (rc "fbff::1,fe7f::1,fec0::1,1::,::2,::ffff:192.0.2.1" 8) 0)
+    (eqn (rc "ffff::127.0.0.1,2001:db8::127.0.0.1,::fffe:127.0.0.1" 8) 0)
+    (eqn (rc "::127.0.0.1" 8) 0)
+    (eqn (rc "::ffff:7f00:1" 8) -14)
+    (eqn (rc "0:0:0:0:0:ffff:a00:1" 8) -14)
+    (eqn (rc "::ffff:ac10:1,::ffff:c0a8:1" 8) -14)
+    (eqn (rc "::ffff:a9fe:1" 8) -14)
+    (eqn (rc "::ffff:0:0" 8) -14)
+    (eqn (rc "::ffff:c000:201,ffff::7f00:1,::fffe:7f00:1" 8) 0)
+    (eqn (rc "0.0.1.0,::ffff:0.0.1.0" 8) 0)
+    (eqn (rc "::fc00:1,::fe80:1,1::1,1:0:0:0:0:0:0:1" 8) 0)
+    (eqn (rc "::0.0.0.0" 8) -14) (eqn (rc "::0.0.0.1" 8) -14)
+    (eqn (rc "0:0:0:0:0:0:0.0.0.1" 8) -14)
+    (eqn (rc "fc00::192.0.2.1" 8) -14) (eqn (rc "fe80::192.0.2.1" 8) -14)
+    (eqn (rc "fc00:0:0:0:0:0:192.0.2.1" 8) -14)
+    (eqn (rc "::fc00:192.0.2.1" 8) 0)
+    (eqn (rc "::0.0.0.2,2001:db8::0.0.0.1" 8) 0)
+    0))
+
+;; Check all three private-policy surfaces for one independently chosen value.
+(def- classification ((s str) (want i64)) -> i64
+  (let* ((b (bytes s))
+         ((m !i64-vec) (x/xff-validate-into b 0 (len s) 0 1000 10 (x/xff-meta-new)))
+         ((it !i64-vec) (x/xff-next-entry-into b 0 (len s) 0 0 1000 (i64-vec-make 7 -1))))
+    (progn (eqn (x/xff-meta-rc m) 0) (eqn (x/xff-meta-private-count m) want)
+           (eqn (i64-vec-ref it 6) 0) (eqn (i64-vec-ref it 4) want)
+           (eqn (rc s 8) (if (fx= want 1) -14 0)))))
+
+;; Mapped trailing compression must not erase the low IPv4 zero hextets.
+;; Nonzero older hextets and nonmapped ffff positions are public controls.
+(def test-spellings () -> i64
+  (progn
+    (classification "0:0:0:0:0:ffff:7f01:0" 1)
+    (classification "0:0:0:0:0:ffff:7f01::" 1)
+    (classification "0:0:0:0:0:ffff:a01::" 1)
+    (classification "0:0:0:0:0:ffff:c0a8::" 1)
+    (classification "0:0:0:0:0:ffff::" 1)
+    (classification "::ffff:7f00:0" 1)
+    (classification "0000::0000:FFFF:7F00:0000" 1)
+    (classification "::FFFF:127.0.0.0" 1)
+    (classification "0:0:0:0:0:ffff:c000::" 0)
+    (classification "1:0:0:0:0:ffff:7f00:1" 0)
+    (classification "0:1:0:0:0:ffff:7f00:1" 0)
+    (classification "0:0:1:0:0:ffff:7f00:1" 0)
+    (classification "0:0:0:1:0:ffff:7f00:1" 0)
+    (classification "0:0:0:0:1:ffff:7f00:1" 0)
+    (classification "0:0:0:0:ffff::" 0)
+    (classification "::ffff:0:7f00:1" 0)
+    (classification "::ffff:7f00" 0)
+    (classification "0:0:0:0:0:0:1::" 0)
+    (classification "::0.0.0.1" 1)
+    (classification "::10.0.0.1" 0)
+    (classification "64:ff9b::10.0.0.1" 0)
+    (classification "2002::10.0.0.1" 0)
+    0))
+
+;; Exercise all twelve accessors directly, not via allocating higher-order calls.
+(def- accessors ((m &i64-vec)) -> i64
+  (fx+ (fx+ (fx+ (x/xff-meta-rc m) (x/xff-meta-err-off m))
+              (fx+ (x/xff-meta-entry-count m) (x/xff-meta-ipv4-count m)))
+       (fx+ (fx+ (fx+ (x/xff-meta-ipv6-count m) (x/xff-meta-unknown-count m))
+                   (fx+ (x/xff-meta-port-count m) (x/xff-meta-private-count m)))
+            (fx+ (fx+ (x/xff-meta-canon-len m) (x/xff-meta-first-off m))
+                 (fx+ (x/xff-meta-first-len m) (x/xff-meta-last-off m))))))
+;; Fill all twelve metadata slots from an unboxed raw i64 source.
+(def- raw-fill ((m !i64-vec) (raw &i64-vec) (slot i64) (i i64)) -> !i64-vec
+  (if (fx>= i 12) m (raw-fill (i64-vec-set m i (i64-vec-ref raw slot)) raw slot (fx+ i 1))))
+;; Short workspace is untouched at every size, on every accessor.
+(def- short-loop ((n i64)) -> i64
+  (if (fx>= n 12) 0
+    (let (((m !i64-vec) (x/xff-validate-into (bytes "1.2.3.4") 0 7 0 100 10 (i64-vec-make n 77))))
+      (progn (eqn (accessors m) -12) (if (fx> n 0) (eqn (i64-vec-ref m (fx- n 1)) 77) 0)
+             (short-loop (fx+ n 1))))))
+;; Counts, full resets, tail preservation, extreme bounds and wrapper semantics.
+(def test-meta () -> i64
+  (let* ((b (bytes " 1.2.3.4, [2001:DB8::1]:80, UNKNOWN,127.0.0.1 "))
+         ((m !i64-vec) (x/xff-validate-into b 0 (u8-vec-len b) 3 1000 10 (i64-vec-make 14 79))))
+    (progn
+      (eqn (x/xff-meta-rc m) 0) (eqn (x/xff-meta-err-off m) (u8-vec-len b))
+      (eqn (x/xff-meta-entry-count m) 4) (eqn (x/xff-meta-ipv4-count m) 2)
+      (eqn (x/xff-meta-ipv6-count m) 1) (eqn (x/xff-meta-unknown-count m) 1)
+      (eqn (x/xff-meta-port-count m) 1) (eqn (x/xff-meta-private-count m) 1)
+      (eqn (x/xff-meta-canon-len m) 45) (eqn (x/xff-meta-first-off m) 1)
+      (eqn (x/xff-meta-first-len m) 7) (eqn (x/xff-meta-last-off m) 36)
+      (eqn (i64-vec-ref m 12) 79) (eqn (i64-vec-ref m 13) 79)
+      (let* (((bad !i64-vec) (x/xff-validate-into b -1152921504606846976 1 0 10 10 m))
+             ((good !i64-vec) (x/xff-validate-into b 1 8 0 7 1 bad)))
+        (progn (eqn (x/xff-meta-rc good) 0) (eqn (x/xff-meta-entry-count good) 1)
+               (eqn (x/xff-meta-unknown-count good) 0) (eqn (i64-vec-ref good 12) 79)))
+      (eqn (x/xff-check b -1 7 0 100 10 (x/xff-meta-new)) -1)
+      (eqn (x/xff-check b 5 2 0 100 10 (x/xff-meta-new)) -1)
+      (eqn (x/xff-check b 0 1000 0 100 10 (x/xff-meta-new)) -1)
+      (eqn (x/xff-check b 0 7 -1 100 10 (x/xff-meta-new)) -1)
+      (eqn (x/xff-check b 0 7 0 -1 10 (x/xff-meta-new)) -1)
+      (eqn (x/xff-check b 0 7 0 100 -1 (x/xff-meta-new)) -1)
+      (eqn (x/xff-check b 1 8 0 1152921504606846975 1152921504606846975 (x/xff-meta-new)) 0)
+      (if (x/xff-valid? b 1 8 0 7 1) 0 (error "valid wrapper"))
+      (if (x/xff-valid? b 1 8 16 7 1) (error "invalid wrapper") 0)
+      (short-loop 0))))
+
+;; Exact counts above one kill booleanized or thresholded private counters.
+(def test-private-counts () -> i64
+  (let* ((two (bytes "10.0.0.1,::ffff:7f01:0,8.8.8.8"))
+         (three (bytes "::,192.168.0.1,0:0:0:0:0:ffff:a01::"))
+         ((m2 !i64-vec) (x/xff-validate-into two 0 (u8-vec-len two) 0 1000 10 (x/xff-meta-new)))
+         ((m3 !i64-vec) (x/xff-validate-into three 0 (u8-vec-len three) 0 1000 10 (x/xff-meta-new))))
+    (progn (eqn (x/xff-meta-rc m2) 0) (eqn (x/xff-meta-private-count m2) 2)
+           (eqn (x/xff-meta-rc m3) 0) (eqn (x/xff-meta-private-count m3) 3))))
+
+;; Resolver vectors and -13 at both absolute starts, invalid prefix always wins.
+(def- resolver-at ((prefix i64)) -> i64
+  (let* ((s "8.8.8.8,1.2.3.4,10.0.0.1") (b (copy (bytes s) 0 (u8-vec-make (fx+ prefix (len s)) 255) prefix))
+         ((m !i64-vec) (x/xff-meta-new))
+         ((out !i64-vec) (x/xff-select-client-into b prefix (u8-vec-len b) 0 100 10 1 m (i64-vec-make 5 81))))
+    (progn (eqn (i64-vec-ref out 0) (fx+ prefix 8)) (eqn (i64-vec-ref out 1) 7)
+           (eqn (i64-vec-ref out 2) 0) (eqn (i64-vec-ref out 3) 1) (eqn (i64-vec-ref out 4) 81)
+           (let (((r !i64-vec) (x/xff-select-client-into b prefix (u8-vec-len b) 0 100 10 3 (x/xff-meta-new) out)))
+             (progn (eqn (i64-vec-ref r 0) (u8-vec-len b)) (eqn (i64-vec-ref r 1) -13))))))
+;; Full resolver behavior, including skipped empty entries and IPv6/unknown ports.
+(def test-resolver () -> i64
+  (progn
+    (resolver-at 0) (resolver-at 3)
+    (let* ((b (bytes "8.8.8.8,1.2.3.4,10.0.0.1"))
+           ((r !i64-vec) (x/xff-select-client-into b 0 (u8-vec-len b) 0 100 10 2 (x/xff-meta-new) (i64-vec-make 4 0))))
+      (eqn (i64-vec-ref r 0) 0))
+    (let* ((b (bytes ",,unknown,,[2001:db8::1]:443,, "))
+           ((r !i64-vec) (x/xff-select-client-into b 0 (u8-vec-len b) 7 100 10 0 (x/xff-meta-new) (i64-vec-make 4 0))))
+      (progn (eqn (i64-vec-ref r 0) 12) (eqn (i64-vec-ref r 2) 443) (eqn (i64-vec-ref r 3) 2)))
+    (let* ((b (bytes "unknown,1.2.3.4"))
+           ((r !i64-vec) (x/xff-select-client-into b 0 (u8-vec-len b) 2 100 10 1 (x/xff-meta-new) (i64-vec-make 4 0))))
+      (eqn (i64-vec-ref r 3) 3))
+    (let* ((b (bytes "\t8.8.8.8\t,\t1.2.3.4\t"))
+           ((r !i64-vec) (x/xff-select-client-into b 0 (u8-vec-len b) 0 100 10 1 (x/xff-meta-new) (i64-vec-make 4 0))))
+      (progn (eqn (i64-vec-ref r 0) 1) (eqn (i64-vec-ref r 1) 7)))
+    (let* ((b (bytes "8.8.8.8,\t,1.2.3.4"))
+           ((r !i64-vec) (x/xff-select-client-into b 0 (u8-vec-len b) 4 100 10 1 (x/xff-meta-new) (i64-vec-make 4 0))))
+      (progn (eqn (i64-vec-ref r 0) 0) (eqn (i64-vec-ref r 1) 7)))
+    (let* ((b (bytes "8.8.8.8,1.2.3.4,\t"))
+           ((r !i64-vec) (x/xff-select-client-into b 0 (u8-vec-len b) 4 100 10 0 (x/xff-meta-new) (i64-vec-make 4 0))))
+      (progn (eqn (i64-vec-ref r 0) 8) (eqn (i64-vec-ref r 1) 7)))
+    (let* ((b (bytes "x, 8.8.8.8"))
+           ((r !i64-vec) (x/xff-select-client-into b 0 (u8-vec-len b) 0 100 10 0 (x/xff-meta-new) (i64-vec-make 4 0))))
+      (progn (eqn (i64-vec-ref r 0) 0) (eqn (i64-vec-ref r 1) -5)))
+    (let* ((b (bytes "garbage,1.2.3.4"))
+           ((r !i64-vec) (x/xff-select-client-into b 0 (u8-vec-len b) 0 100 10 0 (x/xff-meta-new) (i64-vec-make 4 0))))
+      (eqn (i64-vec-ref r 1) -5))
+    (let* ((b (bytes "1.2.3.4"))
+           ((r !i64-vec) (x/xff-select-client-into b 0 7 0 100 10 -1 (x/xff-meta-new) (i64-vec-make 4 0))))
+      (eqn (i64-vec-ref r 1) -1))
+    0))
+
+;; Iterator progress and strict trailing comma agreement, seven-slot reuse.
+(def test-iterator () -> i64
+  (let* ((b (bytes "1.2.3.4,::1,"))
+         ((r !i64-vec) (x/xff-next-entry-into b 0 12 0 0 100 (i64-vec-make 8 83))))
+    (progn (eqn (i64-vec-ref r 0) 0) (eqn (i64-vec-ref r 1) 7)
+           (eqn (i64-vec-ref r 5) 8) (eqn (i64-vec-ref r 6) 0) (eqn (i64-vec-ref r 7) 83)
+           (let* (((v !i64-vec) (x/xff-next-entry-into b 0 12 8 0 100 r))
+                  ((last !i64-vec) (x/xff-next-entry-into b 0 12 12 0 100 v)))
+             (progn (eqn (i64-vec-ref last 6) -4) (eqn (i64-vec-ref last 0) 12)))
+           (let (((eof !i64-vec) (x/xff-next-entry-into b 0 12 12 4 100 (i64-vec-make 7 0))))
+             (eqn (i64-vec-ref eof 6) 1))
+           (let (((eof !i64-vec) (x/xff-next-entry-into b 0 12 13 0 100 (i64-vec-make 7 0))))
+             (eqn (i64-vec-ref eof 6) 1))
+           (let (((bad !i64-vec) (x/xff-next-entry-into b 0 12 -1 0 100 (i64-vec-make 7 0))))
+             (progn (eqn (i64-vec-ref bad 6) -1) (eqn (i64-vec-ref bad 0) -1)))
+           (let (((bad !i64-vec) (x/xff-next-entry-into b 0 12 0 0 11 (i64-vec-make 7 0))))
+             (eqn (i64-vec-ref bad 6) -2)))))
+
+;; All-empty iterator EOF is distinct from the validator's required-entry error.
+(def test-empty-iterator () -> i64
+  (let* ((b (bytes " ,\t, "))
+         ((it !i64-vec) (x/xff-next-entry-into b 0 (u8-vec-len b) 0 4 100 (i64-vec-make 7 -1))))
+    (progn (eqn (i64-vec-ref it 6) 1) (eqn (i64-vec-ref it 5) (fx+ (u8-vec-len b) 1))
+           (eqn (x/xff-check b 0 (u8-vec-len b) 4 100 10 (x/xff-meta-new)) -4))))
+
+;; Exact output bytes and canaries without converting output to allocating strings.
+(def- output-eq ((dst &u8-vec) (p i64) (s str) (i i64)) -> i64
+  (if (fx>= i (len s)) 0
+    (progn (eqn (u8-vec-ref dst (fx+ p i)) (byte s i)) (output-eq dst p s (fx+ i 1)))))
+;; Assert untouched output on errors, checking every byte.
+(def- canaries ((dst &u8-vec) (i i64)) -> i64
+  (if (fx>= i (u8-vec-len dst)) 0
+    (progn (eqn (u8-vec-ref dst i) 170) (canaries dst (fx+ i 1)))))
+;; Bad destination span and room tests, including room-1 and invalid source.
+(def- emit-bad ((src str) (wp i64) (room i64) (flags i64)) -> i64
+  (canaries (x/xff-emit-canonical-into (u8-vec-make 64 170) wp room (bytes src) 0 (len src) flags 1000 10 (x/xff-meta-new)) 0))
+;; Exact port widths exercise all decimal-size boundaries in the actual emitter.
+(def- port-emission ((port str)) -> i64
+  (let* ((s (cat "1.2.3.4:" port)) (b (bytes s))
+         (n (x/xff-canonical-size b 0 (len s) 1 1000 10 (x/xff-meta-new)))
+         ((d !u8-vec) (x/xff-emit-canonical-into (u8-vec-make (len s) 170) 0 (len s)
+                       b 0 (len s) 1 1000 10 (x/xff-meta-new))))
+    (progn (eqn n (len s)) (output-eq d 0 s 0))))
+
+;; Canonical emitter lowercases, normalizes separators, and is atomic on errors.
+(def test-emitter () -> i64
+  (let* ((s " \t, 1.2.3.4:80 , [2001:DB8::A]:443 ,UNKNOWN,, ")
+         (want "1.2.3.4:80, [2001:db8::a]:443, unknown") (b (bytes s))
+         ((m !i64-vec) (x/xff-meta-new))
+         (size (x/xff-canonical-size b 0 (len s) 7 1000 10 (x/xff-meta-new)))
+         ((d !u8-vec) (x/xff-emit-canonical-into (u8-vec-make (fx+ size 2) 170) 1 size b 0 (len s) 7 1000 10 m)))
+    (progn (eqn size (len want)) (output-eq d 1 want 0)
+           (port-emission "1") (port-emission "9") (port-emission "10") (port-emission "99")
+           (port-emission "100") (port-emission "999") (port-emission "1000") (port-emission "9999")
+           (port-emission "10000") (port-emission "65535")
+           (eqn (u8-vec-ref d 0) 170) (eqn (u8-vec-ref d (fx+ size 1)) 170)
+           (eqn (x/xff-check d 1 (fx+ size 1) 3 1000 10 (x/xff-meta-new)) 0)
+           (emit-bad s -1 size 7) (emit-bad s 65 size 7)
+           (emit-bad s 0 (fx- size 1) 7) (emit-bad s 0 65 7)
+           (emit-bad s 64 1 7) (emit-bad s 0 -1 7)
+           (emit-bad "1.2.3.4,garbage" 0 64 0)
+           (emit-bad "1.2.3.4," 0 64 0)
+           (emit-bad "127.0.0.1" 0 64 8)
+           (let (((exact !u8-vec) (x/xff-emit-canonical-into (u8-vec-make size 170) 0 size b 0 (len s) 7 1000 10 (x/xff-meta-new))))
+             (output-eq exact 0 want 0))
+           (eqn (x/xff-canonical-size (bytes "bad") 0 3 0 100 10 (x/xff-meta-new)) -5))))
+
+;; Construct a 5,000-entry header; setup allocations are outside timed/probe loops.
+(def- stress-build ((dst !u8-vec) (i i64) (n i64)) -> !u8-vec
+  (if (fx>= i n) dst
+    (stress-build (u8-vec-set dst i (byte "1.2.3.4," (fxand i 7))) (fx+ i 1) n)))
+;; Header fixture has no trailing comma.
+(def stress-buffer () -> u8-vec (stress-build (u8-vec-make 39999 0) 0 39999))
+;; Repeated full validation kernel; used by external exact ns/byte measurement.
+(def perf-loop ((b &u8-vec) (n i64) (m !i64-vec)) -> i64
+  (if (fx<= n 0) 0
+    (let (((r !i64-vec) (x/xff-validate-into b 0 (u8-vec-len b) 0 40000 5000 m)))
+      (progn (eqn (x/xff-meta-rc r) 0) (eqn (x/xff-meta-entry-count r) 5000)
+             (perf-loop b (fx- n 1) r)))))
+;; Iterate all 5,000 entries through the public streaming interface, checking
+;; progress and counts without a mutually recursive driver/iterator cycle.
+(def- iterator-stress ((b &u8-vec) (p i64) (n i64) (it !i64-vec)) -> i64
+  (let (((r !i64-vec) (x/xff-next-entry-into b 0 39999 p 0 40000 it)))
+    (if (fx= (i64-vec-ref r 6) 1) (eqn n 5000)
+      (progn (eqn (i64-vec-ref r 6) 0) (eqn (i64-vec-ref r 1) 7)
+             (eqn (i64-vec-ref r 3) 1)
+             (iterator-stress b (i64-vec-ref r 5) (fx+ n 1) r)))))
+
+;; Constant-stack stress: validator, last/first resolver, iterator, and emitter.
+(def test-stress () -> i64
+  (let* ((b (stress-buffer)) ((m !i64-vec) (x/xff-meta-new))
+         ((r !i64-vec) (x/xff-select-client-into b 0 39999 0 40000 5000 4999 m (i64-vec-make 4 0)))
+         (size (x/xff-canonical-size b 0 39999 0 40000 5000 (x/xff-meta-new)))
+         ((d !u8-vec) (x/xff-emit-canonical-into (u8-vec-make size 0) 0 size b 0 39999 0 40000 5000 (x/xff-meta-new))))
+    (progn (eqn (i64-vec-ref r 0) 0) (eqn size 44998)
+           (iterator-stress b 0 0 (i64-vec-make 7 0))
+           (eqn (x/xff-check d 0 size 0 size 5000 (x/xff-meta-new)) 0) (perf-loop b 2 (x/xff-meta-new)))))
+
+;; Allocation probe covers all APIs, errors, extremes, and all twelve accessors.
+;; raw vector contains INT64_MAX/MIN and 2^60; reads flow unboxed into metadata.
+(def- probe-loop ((b &u8-vec) (v6 &u8-vec) (bad &u8-vec) (wide &i64-vec) (neg &i64-vec) (edge &i64-vec) (m !i64-vec) (it !i64-vec)
+                  (n i64)) -> i64
+  (if (fx<= n 0) 0
+    (let* (((m1 !i64-vec) (x/xff-validate-into b 0 7 0 100 10 m))
+           (_a (eqn (accessors m1) 23))
+           ((mv !i64-vec) (x/xff-validate-into v6 0 (u8-vec-len v6) 0 100 10 m1))
+           (_v (eqn (x/xff-meta-private-count mv) 1))
+           ((m2 !i64-vec) (x/xff-validate-into bad 0 3 0 100 10 mv))
+           (_b (eqn (x/xff-meta-rc m2) -5))
+           ((m3 !i64-vec) (x/xff-validate-into b -1152921504606846976 7 0 100 10 m2))
+           (_c (eqn (x/xff-meta-rc m3) -1))
+           ((it1 !i64-vec) (x/xff-next-entry-into b 0 7 0 0 100 it))
+           (_e (eqn (i64-vec-ref it1 6) 0))
+           (_h (eqn (accessors wide) -12))
+           (_i (eqn (accessors neg) -12)) (_j (eqn (accessors edge) -12)))
+      (probe-loop b v6 bad wide neg edge m3 it1 (fx- n 1)))))
+;; Identical setup for n=0 and n=2000 isolates steady-state allocation exactly.
+(def gc-probe ((n i64)) -> i64
+  (let* ((b (bytes "1.2.3.4")) (v6 (bytes "0:0:0:0:0:ffff:7f01::")) (bad (bytes "bad"))
+         ((raw !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-make 3 0)
+                             0 9223372036854775807) 1 -9223372036854775808) 2 1152921504606846976))
+         (wide (raw-fill (x/xff-meta-new) raw 0 0))
+         (neg (raw-fill (x/xff-meta-new) raw 1 0)) (edge (raw-fill (x/xff-meta-new) raw 2 0))
+         ((m !i64-vec) (x/xff-meta-new)) ((it !i64-vec) (i64-vec-make 7 0))
+         ((out !i64-vec) (i64-vec-make 4 0)) ((dst !u8-vec) (u8-vec-make 7 0))
+         ((check-m !i64-vec) (x/xff-meta-new)) ((size-m !i64-vec) (x/xff-meta-new))
+         ((select-m !i64-vec) (x/xff-meta-new)) ((emit-m !i64-vec) (x/xff-meta-new)))
+    (progn
+      (if (fx> n 0)
+        (progn (eqn (x/xff-check b 0 7 0 100 10 check-m) 0)
+               (eqn (x/xff-canonical-size b 0 7 0 100 10 size-m) 7)
+               (let (((o !i64-vec) (x/xff-select-client-into b 0 7 0 100 10 0 select-m out)))
+                 (eqn (i64-vec-ref o 1) 7))
+               (let (((d !u8-vec) (x/xff-emit-canonical-into dst 0 7 b 0 7 0 100 10 emit-m)))
+                 (eqn (u8-vec-ref d 0) 49))) 0)
+      (probe-loop b v6 bad wide neg edge m it n))))
+;; Deliberately allocating positive control for the external gc-stats gate.
+(def- plant-loop ((n i64) (acc i64)) -> i64
+  (if (fx<= n 0) acc
+    (let ((v (u8-vec-make 64 (fxand n 255)))) (plant-loop (fx- n 1) (fx+ acc (u8-vec-ref v 0))))))
+;; Must show a positive allocation delta, or the measurement is invalid.
+(def gc-plant ((n i64)) -> i64 (plant-loop n 0))
+
+;; Differential oracle input: newline-separated address<TAB>expected (0 or 1).
+;; The Python oracle supplies expectations; this function never derives them.
+(def- oracle-loop ((s str) (p i64) (n i64) (flags i64)) -> i64
+  (if (fx>= p (len s)) n
+    (let* ((tab (string-find s "\t" p)) (end (string-find s "\n" tab))
+           (ip (sub s p tab)) (want (fx- (byte s (fx+ tab 1)) 48))
+           (got (if (fx= (rc ip flags) 0) 1 0)))
+      (progn (eqn got want) (oracle-loop s (fx+ end 1) (fx+ n 1) flags)))))
+;; Batch oracle endpoint avoids one process per trial.
+(def oracle ((s str)) -> i64 (oracle-loop s 0 0 0))
+;; Independent subnet-policy expectations, including IPv4-mapped IPv6.
+(def oracle-private ((s str)) -> i64 (oracle-loop s 0 0 8))
+
+;; Spelling oracle supplies expected privacy, not a production-derived reference.
+(def- spelling-loop ((s str) (p i64) (n i64)) -> i64
+  (if (fx>= p (len s)) n
+    (let* ((tab (string-find s "\t" p)) (end (string-find s "\n" tab))
+           (ip (sub s p tab)) (want (fx- (byte s (fx+ tab 1)) 48)))
+      (progn (classification ip want) (spelling-loop s (fx+ end 1) (fx+ n 1))))))
+;; Check metadata, iterator and forbid policy for every boundary spelling.
+(def oracle-spellings ((s str)) -> i64 (spelling-loop s 0 0))
+
+;; Run the whole conformance family, including low-stack target stress.
+(def main () -> str
+  (progn (test-errors) (test-v4) (test-v6) (test-private) (test-spellings) (test-meta)
+         (test-private-counts) (test-resolver) (test-iterator) (test-empty-iterator)
+         (test-emitter) (test-stress) (gc-probe 2))
+  "X_FORWARDED_FOR_CHECKED_OK ALL_TESTS_PASSED")

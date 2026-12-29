@@ -1,0 +1,472 @@
+;;; Strict X-Forwarded-For checked codec. Pure, zero imports, bounded fixnum
+;;; arithmetic, O(N) time, O(1) workspace and stack. Every loop calls only itself.
+;;; SECURITY: never select the leftmost user-supplied address blindly. An attacker
+;;; can prepend arbitrary addresses. With k trusted APPENDING reverse proxies,
+;;; select count-1-k from the RIGHT, only AFTER validating the ENTIRE header.
+;;; k must come from deployment configuration, never from the header. This codec
+;;; does not authenticate proxies or replace checking the immediate peer.
+;;; Multiple X-Forwarded-For header lines MUST first be joined in wire order
+;;; with comma-SP (", "). Reading only the first line permits client-IP spoofing.
+;;; On ANY error callers MUST refuse the request, NOT fall back to "no proxy"
+;;; or the proxy's trusted peer IP: attacker text such as "x, 8.8.8.8" forces an
+;;; error even with k=0. Check rc (resolver: negative ip-len) BEFORE using slot 0;
+;;; it still holds an error offset that can look like a valid IP offset.
+;;; Use this codec for bounded, allocation-free strict wire validation and a
+;;; deployment-configured fixed trusted-hop count. Use lib/web/proxy.aln for
+;;; peer/CIDR trust checks, Forwarded extraction and upstream proxy integration.
+;;;
+;;; Flags: 0 strict; 1 IPv4:port / [IPv6]:port (1..65535, no leading zeros);
+;;; 2 case-insensitive unknown; 4 skip empty elements; 8 reject private addresses.
+;;; Only SP/HTAB are OWS. Unbracketed IPv6 never has a port. Zones are forbidden.
+;;; Flag 8 covers IPv4 127.0.0.0/8, 10.0.0.0/8, 172.16.0.0/12,
+;;; 192.168.0.0/16, 169.254.0.0/16 and 0.0.0.0/32; IPv6 ::/128, ::1/128,
+;;; fe80::/10, fc00::/7, and ::ffff:0:0/96 ONLY when its mapped IPv4 is covered.
+;;; Classification depends only on the address value, not its IPv6 spelling.
+;;; NOT private: 100.64.0.0/10, 0.0.0.0/8 except 0.0.0.0, 192.0.0.0/24,
+;;; 198.18.0.0/15, 224.0.0.0/4, 240.0.0.0/4, 64:ff9b::/96, 2002::/16,
+;;; and IPv4-compatible ::10.0.0.1 (not mapped). This is not a global-route test.
+;;; Errors: -1 arguments/bounds/flags/short workspace, -2 max-len, -3 max-entries,
+;;; -4 empty element/list, -5 invalid address byte, -6 malformed IPv4,
+;;; -7 IPv4 leading zero, -8 malformed IPv6, -9 bracket syntax,
+;;; -10 ports forbidden, -11 invalid port, -12 unknown forbidden,
+;;; -13 trusted-hops >= count, -14 private address forbidden.
+;;; Arguments are checked BEFORE subtraction/scanning. Errors are first detected
+;;; left-to-right (no prescan); structural errors point to the delimiter/end that
+;;; exposes them. Private policy is applied at IP end, before port/trailing syntax.
+;;; Bounds errors have offset -1; max-len has start+max-len; hop error has end.
+;;; The five-byte family probe routes a five-hex-digit first group to IPv4:
+;;; abcde::1 fails -5, while 12345::1 fails -6 (not IPv6 -8).
+;;;
+;;; Meta: 12 reusable i64 slots: rc, err-off, entry-count, ipv4-count, ipv6-count,
+;;; unknown-count, port-count, private-count, canon-len, first-off, first-len,
+;;; last-off. Success rc=0, err-off=end. Failure clears 2..11 to -1. Short meta
+;;; is UNTOUCHED; slots >=12 are always untouched. Accessors fail closed on raw
+;;; values outside fixnums, including INT64_MIN/MAX, without boxing them.
+;;; Iterator: 7 reusable slots: ip-off, ip-len, port (0 absent), kind (1 v4,
+;;; 2 v6, 3 unknown), is-private, next-pos, rc. Success rc=0; EOF rc=1,
+;;; next-pos=end+1. Error ip-off=absolute error offset, other slots=-1 except rc.
+;;; Initial pos=start; feed back next-pos. pos=end is a pending empty element,
+;;; NOT EOF, so trailing commas agree with validation. Short iterator untouched.
+;;; With flag 4 an all-empty list yields iterator EOF (rc=1), but full-list
+;;; validation fails -4 because it requires at least one nonempty entry.
+;;;
+;;; validate-into is a single forward pass. Resolver validates once then walks
+;;; backwards over delimiters to locate the chosen entry (O(N), no array/ring).
+;;; Atomic emitter necessarily validates/sizes before its write pass. It emits
+;;; lowercase hex/unknown and comma-SP, preserving IPv6 zero compression spelling.
+;;; Emitter checks wp and caller-supplied room BEFORE scanning; actual canonical
+;;; size must fit room. Pass the size from xff-canonical-size for exact fits.
+;;; Source/destination MUST be disjoint. Errors leave dst untouched.
+;;; All -into/-check/-size/accessors allocate 0 B; validate/valid? allocate one
+;;; 12-slot meta vector. No proof about emitted machine code is claimed.
+(module x_forwarded_for_checked
+  (export FLAG-NONE FLAG-ALLOW-PORTS FLAG-ALLOW-UNKNOWN FLAG-ALLOW-EMPTY-ELEMENTS FLAG-FORBID-PRIVATE
+          xff-meta-new xff-meta-rc xff-meta-err-off xff-meta-entry-count xff-meta-ipv4-count
+          xff-meta-ipv6-count xff-meta-unknown-count xff-meta-port-count xff-meta-private-count
+          xff-meta-canon-len xff-meta-first-off xff-meta-first-len xff-meta-last-off
+          xff-validate-into xff-check xff-validate xff-valid? xff-next-entry-into
+          xff-select-client-into xff-canonical-size xff-emit-canonical-into)
+
+  ;; Strict default policy.
+  (def FLAG-NONE () -> i64 0)
+  ;; Permit explicit strict decimal ports.
+  (def FLAG-ALLOW-PORTS () -> i64 1)
+  ;; Permit the unknown placeholder, but not arbitrary hostnames.
+  (def FLAG-ALLOW-UNKNOWN () -> i64 2)
+  ;; Skip empty comma elements (a wholly empty list still fails).
+  (def FLAG-ALLOW-EMPTY-ELEMENTS () -> i64 4)
+  ;; Reject the documented private, local and unspecified ranges.
+  (def FLAG-FORBID-PRIVATE () -> i64 8)
+
+  ;; The only allocating workspace constructor.
+  (def xff-meta-new () -> !i64-vec (i64-vec-make 12 -1))
+
+  ;; Read nonnegative fixnum metadata without ever boxing a raw wide i64.
+  (def- field ((m &i64-vec) (s i64)) -> i64
+    (cond
+      ((fx< (i64-vec-len m) 12) -1)
+      ((u64< (i64-vec-ref m s) 1152921504606846976) (i64-vec-ref m s))
+      (t -1)))
+
+  ;; Accept only rc=0 or the exact negative error range, unboxed unsigned guards.
+  (def xff-meta-rc ((m &i64-vec)) -> i64
+    (cond ((fx< (i64-vec-len m) 12) -1)
+          ((u64< (i64-vec-ref m 0) 1) 0)
+          ((u64< (i64-vec-ref m 0) 18446744073709551602) -1)
+          (t (i64-vec-ref m 0))))
+  ;; Absolute diagnostic offset, or -1 on invalid metadata.
+  (def xff-meta-err-off ((m &i64-vec)) -> i64 (field m 1))
+  ;; Number of nonempty entries.
+  (def xff-meta-entry-count ((m &i64-vec)) -> i64 (field m 2))
+  ;; Number of strict IPv4 entries.
+  (def xff-meta-ipv4-count ((m &i64-vec)) -> i64 (field m 3))
+  ;; Number of strict IPv6 entries.
+  (def xff-meta-ipv6-count ((m &i64-vec)) -> i64 (field m 4))
+  ;; Number of accepted unknown placeholders.
+  (def xff-meta-unknown-count ((m &i64-vec)) -> i64 (field m 5))
+  ;; Number of entries with explicit ports.
+  (def xff-meta-port-count ((m &i64-vec)) -> i64 (field m 6))
+  ;; Number of private addresses (when not forbidden).
+  (def xff-meta-private-count ((m &i64-vec)) -> i64 (field m 7))
+  ;; Exact canonical wire length.
+  (def xff-meta-canon-len ((m &i64-vec)) -> i64 (field m 8))
+  ;; First IP's absolute offset, excluding brackets.
+  (def xff-meta-first-off ((m &i64-vec)) -> i64 (field m 9))
+  ;; First IP's byte length, excluding port and brackets.
+  (def xff-meta-first-len ((m &i64-vec)) -> i64 (field m 10))
+  ;; Last IP's absolute offset, excluding brackets.
+  (def xff-meta-last-off ((m &i64-vec)) -> i64 (field m 11))
+
+  ;; Scalar arguments must be fixnums; check ordering before subtracting offsets.
+  (def- args? ((b &u8-vec) (s i64) (e i64) (f i64) (ml i64) (me i64)) -> bool
+    (and (fx>= s 0) (fx<= s e) (fx<= e (u8-vec-len b))
+         (fx>= f 0) (fx<= f 15) (fx>= ml 0) (fx>= me 0)
+         (u64< ml 1152921504606846976) (u64< me 1152921504606846976)))
+
+  ;; SP and HTAB alone are optional whitespace.
+  (def- ws? ((c i64)) -> bool (or (fx= c 32) (fx= c 9)))
+  ;; ASCII decimal digit predicate.
+  (def- digit? ((c i64)) -> bool (and (fx>= c 48) (fx<= c 57)))
+  ;; ASCII-only lowercase, used for hex and unknown.
+  (def- lower ((c i64)) -> i64 (if (and (fx>= c 65) (fx<= c 90)) (fx+ c 32) c))
+  ;; Hex nibble or -1 for a non-hex byte.
+  (def- hex ((c i64)) -> i64
+    (let ((l (lower c)))
+      (cond ((digit? c) (fx- c 48)) ((and (fx>= l 97) (fx<= l 102)) (fx- l 87)) (t -1))))
+  ;; Address terminator (not a colon, which belongs to IPv6).
+  (def- stop? ((c i64)) -> bool (or (ws? c) (fx= c 44) (fx= c 93)))
+  ;; Read the current byte or a synthetic comma at end, never reading outside span.
+  (def- current ((b &u8-vec) (p i64) (e i64)) -> i64
+    (if (and (fx>= p 0) (fx< p e) (fx< p (u8-vec-len b))) (u8-vec-ref b p) 44))
+
+  ;; Reset exactly the first twelve slots, never touching a short vector or tail.
+  (def- reset-loop ((m !i64-vec) (i i64)) -> !i64-vec
+    (decreases (fx- 12 i))
+    (if (fx>= i 12) m (reset-loop (i64-vec-set m i -1) (fx+ i 1))))
+  ;; Validator failure resets all metadata, preserving its tail.
+  (def- fail ((m !i64-vec) (rc i64) (p i64)) -> !i64-vec
+    (if (fx< (i64-vec-len m) 12) m
+      (i64-vec-set (i64-vec-set (reset-loop m 0) 0 rc) 1 p)))
+  ;; Write the seven-slot internal/iterator result in one place.
+  (def- entry ((m !i64-vec) (p i64) (n i64) (port i64) (kind i64) (priv i64) (next i64) (rc i64)) -> !i64-vec
+    (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set
+      (i64-vec-set (i64-vec-set (i64-vec-set m 0 p) 1 n) 2 port) 3 kind) 4 priv) 5 next) 6 rc))
+  ;; Entry error carries its absolute offset in slot zero.
+  (def- bad ((m !i64-vec) (rc i64) (p i64)) -> !i64-vec (entry m p -1 -1 -1 -1 -1 rc))
+
+  ;; Skip OWS forward without recursion through any other scanner.
+  (def- skip ((b &u8-vec) (p i64) (e i64)) -> i64
+    (decreases (fx- e p))
+    (if (and (fx< p e) (ws? (u8-vec-ref b p))) (skip b (fx+ p 1) e) p))
+
+  ;; Finish an entry after its address/port; require comma or end after OWS.
+  (def- finish ((b &u8-vec) (s i64) (ie i64) (p i64) (e i64) (port i64) (kind i64) (priv i64) (m !i64-vec)) -> !i64-vec
+    (let ((q (skip b p e)))
+      (if (or (fx= q e) (fx= (current b q e) 44))
+        (entry m s (fx- ie s) port kind priv (fx+ q 1) 0)
+        (bad m -5 q))))
+
+  ;; Strict port scan: bounded accumulator, reject the earliest zero/range/byte.
+  (def- port-loop ((b &u8-vec) (s i64) (ie i64) (p i64) (e i64) (kind i64) (priv i64)
+                   (v i64) (n i64) (m !i64-vec)) -> !i64-vec
+    (decreases (fx- e p))
+    (let ((c (current b p e)))
+      (cond ((digit? c)
+             (let ((w (fx+ (fx* v 10) (fx- c 48))))
+               (cond ((and (fx= n 0) (fx= w 0)) (bad m -11 p))
+                     ((fx> w 65535) (bad m -11 p))
+                     (t (port-loop b s ie (fx+ p 1) e kind priv w (fx+ n 1) m)))))
+            ((fx= n 0) (bad m -11 p))
+            ((or (ws? c) (fx= c 44)) (finish b s ie p e v kind priv m))
+            (t (bad m -11 p)))))
+
+  ;; Finish validated IP syntax, then bracket/port grammar. Private policy wins
+  ;; at the address terminator, before inspecting later port bytes.
+  (def- address-end ((b &u8-vec) (s i64) (p i64) (e i64) (f i64) (br bool)
+                     (kind i64) (priv i64) (m !i64-vec)) -> !i64-vec
+    (cond ((and (fx= priv 1) (not (fx= (fxand f 8) 0))) (bad m -14 p))
+          (br
+           (cond ((not (fx= (current b p e) 93)) (bad m -9 p))
+                 ((not (fx= (current b (fx+ p 1) e) 58)) (bad m -9 (fx+ p 1)))
+                 (t (port-loop b s p (fx+ p 2) e kind priv 0 0 m))))
+          ((fx= (current b p e) 58)
+           (if (fx= (fxand f 1) 0) (bad m -10 p)
+             (port-loop b s p (fx+ p 1) e kind priv 0 0 m)))
+          ((fx= (current b p e) 93) (bad m -9 p))
+          (t (finish b s p p e 0 kind priv m))))
+
+  ;; Two 16-bit IPv4 halves, shared by dotted quad and hex-mapped IPv6.
+  (def- private-pair? ((ab i64) (cd i64)) -> bool
+    (or (fx= (fxand ab 65280) 32512) (fx= (fxand ab 65280) 2560)
+        (and (fx>= ab 44048) (fx<= ab 44063)) (fx= ab 49320) (fx= ab 43518)
+        (fx= (fxor ab cd) 0)))
+  ;; Exactly the specified IPv4 private ranges, not Python's broader is_private.
+  (def- private4? ((a i64) (b i64) (c i64) (d i64)) -> bool
+    (private-pair? (fx+ (fx* a 256) b) (fx+ (fx* c 256) d)))
+
+  ;; IPv4 dotted quad (also IPv6 dotted tail). acc is checked before multiplying;
+  ;; leading zero detection is local, with exact first offending digit offsets.
+  (def- v4-loop ((b &u8-vec) (s i64) (p i64) (e i64) (f i64) (br bool) (kind i64) (policy i64)
+                 (a i64) (bb i64) (cc i64) (groups i64) (v i64) (n i64) (m !i64-vec)) -> !i64-vec
+    (decreases (fx- e p))
+    (let ((c (current b p e)))
+      (cond ((digit? c)
+             (cond ((and (fx> n 0) (fx= v 0)) (bad m -7 p))
+                   ((or (fx>= n 3) (fx> (fx+ (fx* v 10) (fx- c 48)) 255)) (bad m -6 p))
+                   (t (v4-loop b s (fx+ p 1) e f br kind policy a bb cc groups
+                               (fx+ (fx* v 10) (fx- c 48)) (fx+ n 1) m))))
+            ((fx= c 46)
+             (if (or (fx= n 0) (fx>= groups 3)) (bad m -6 p)
+               (v4-loop b s (fx+ p 1) e f br kind policy
+                        (if (fx= groups 0) v a) (if (fx= groups 1) v bb)
+                        (if (fx= groups 2) v cc) (fx+ groups 1) 0 0 m)))
+            ((or (stop? c) (and (fx= kind 1) (fx= c 58)))
+             (if (or (not (fx= groups 3)) (fx= n 0)) (bad m -6 p)
+               (address-end b s p e f br kind
+                 (if (or (fx= policy 3) (and (fx= policy 1) (private4? a bb cc v))
+                         (and (fx= policy 2) (fx= (fxor a (fxor bb cc)) 0) (fx<= v 1))) 1 0) m)))
+            (t (bad m -5 p)))))
+
+  ;; IPv6 native private prefix, shared by hex and mixed dotted-tail forms.
+  (def- private-head? ((head i64)) -> bool
+    (or (fx= (fxand head 65472) 65152) (fx= (fxand head 65024) 64512)))
+
+  ;; Hextet count must be exactly eight, or less than eight with one compression.
+  (def- groups? ((n i64) (comp i64)) -> bool
+    (if (fx< comp 0) (fx= n 8) (fx< n 8)))
+
+  ;; Store explicit hextets in three <=48-bit fixnums (three groups per word).
+  ;; Slot writes are disjoint; absent groups stay zero, with no heap allocation.
+  (def- pack-group ((word i64) (slot i64) (n i64) (v i64)) -> i64
+    (if (fx= (fx/ n 3) slot)
+      (fxor word (fxshl v (fx* (fxmod n 3) 16))) word))
+
+  ;; Read an exact expanded hextet, inserting 8-n zeros at the compression index.
+  (def- hextet ((i i64) (n i64) (comp i64) (a i64) (bb i64) (cc i64)) -> i64
+    (let* ((gap (fx- 8 n))
+           (j (if (or (fx< comp 0) (fx< i comp)) i (fx- i gap))))
+      (if (and (fx>= comp 0) (fx>= i comp) (fx< i (fx+ comp gap))) 0
+        (fxand (fxshr (case (fx/ j 3) (0 a) (1 bb) (else cc))
+                      (fx* (fxmod j 3) 16)) 65535))))
+
+  ;; Expanded /96 policy: native private=3, mapped=1, all-zero prefix=2, public=0.
+  ;; The same six value hextets classify hex and dotted IPv4 tails identically.
+  (def- v6-policy ((n i64) (comp i64) (a i64) (bb i64) (cc i64)) -> i64
+    (let* ((head (hextet 0 n comp a bb cc))
+           (older (fxor head (fxor (hextet 1 n comp a bb cc)
+                    (fxor (hextet 2 n comp a bb cc)
+                      (fxor (hextet 3 n comp a bb cc) (hextet 4 n comp a bb cc))))))
+           (sixth (hextet 5 n comp a bb cc)))
+      (cond ((private-head? head) 3)
+            ((and (fx= older 0) (fx= sixth 65535)) 1)
+            ((fx= (fxor older sixth) 0) 2) (t 0))))
+
+  ;; IPv6 scan retains all explicit hextets and the one compression index.
+  ;; Classification expands their exact positions, including trailing :: zeros.
+  (def- v6-loop ((b &u8-vec) (s i64) (p i64) (e i64) (f i64) (br bool)
+                 (n i64) (comp i64) (v i64) (digits i64) (gs i64)
+                 (a i64) (bb i64) (cc i64) (m !i64-vec)) -> !i64-vec
+    (decreases (fx- e p))
+    (let* ((c (current b p e)) (h (hex c)))
+      (cond ((fx>= h 0)
+             (if (or (fx>= digits 4) (fx>= n 8)) (bad m -8 p)
+               (v6-loop b s (fx+ p 1) e f br n comp (fx+ (fx* v 16) h)
+                        (fx+ digits 1) gs a bb cc m)))
+            ((fx= c 46)
+             (cond ((or (fx= digits 0) (if (fx< comp 0) (not (fx= n 6)) (fx>= n 6))) (bad m -8 p))
+                   (t (v4-loop b s gs e f br 2
+                        (v6-policy (fx+ n 2) comp a bb cc) 0 0 0 0 0 0 m))))
+            ((fx= c 58)
+             (let* ((nn (if (fx> digits 0) (fx+ n 1) n))
+                    (aa (pack-group a 0 n v)) (bbb (pack-group bb 1 n v))
+                    (ccc (pack-group cc 2 n v))
+                    (dbl (fx= (current b (fx+ p 1) e) 58)))
+               (cond ((and dbl (fx< comp 0) (or (fx> digits 0) (fx= p s)))
+                      (if (fx>= nn 8) (bad m -8 p)
+                        (v6-loop b s (fx+ p 2) e f br nn nn 0 0 (fx+ p 2) aa bbb ccc m)))
+                     ((or dbl (fx= digits 0) (fx>= nn 8)) (bad m -8 p))
+                     (t (v6-loop b s (fx+ p 1) e f br nn comp 0 0 (fx+ p 1) aa bbb ccc m)))))
+            ((stop? c)
+             (let ((nn (if (fx> digits 0) (fx+ n 1) n)))
+               (if (or (not (groups? nn comp))
+                       (and (fx= digits 0)
+                            (not (and (fx>= (fx- p s) 2)
+                                      (fx= (current b (fx- p 1) e) 58)
+                                      (fx= (current b (fx- p 2) e) 58)))))
+                 (bad m -8 p)
+                 (let* ((aa (pack-group a 0 n v)) (bbb (pack-group bb 1 n v))
+                        (ccc (pack-group cc 2 n v)) (policy (v6-policy nn comp aa bbb ccc))
+                        (ab (hextet 6 nn comp aa bbb ccc)) (cd (hextet 7 nn comp aa bbb ccc)))
+                   (address-end b s p e f br 2
+                     (if (or (fx= policy 3) (and (fx= policy 1) (private-pair? ab cd))
+                             (and (fx= policy 2) (fx= ab 0) (fx<= cd 1))) 1 0) m)))))
+            (t (bad m -5 p)))))
+
+  ;; Probe at most five bytes to distinguish a dotted IPv4 from colon IPv6. The
+  ;; actual parsers visit all address bytes once; this lookahead is O(1) per entry.
+  (def- family ((b &u8-vec) (p i64) (e i64) (fuel i64)) -> i64
+    (decreases fuel)
+    (cond ((or (fx= fuel 0) (fx>= p e)) 1)
+          ((fx= (u8-vec-ref b p) 58) 2)
+          ((fx< (hex (u8-vec-ref b p)) 0) 1)
+          (t (family b (fx+ p 1) e (fx- fuel 1)))))
+
+  ;; Match unknown with bounded lookahead; the first mismatching byte wins.
+  (def- unknown-loop ((b &u8-vec) (s i64) (p i64) (e i64) (i i64) (f i64) (m !i64-vec)) -> !i64-vec
+    (decreases (fx- 7 i))
+    (if (fx= i 7)
+      (if (fx= (fxand f 2) 0) (bad m -12 p) (finish b s p p e 0 3 0 m))
+      (let ((want (case i (0 117) (1 110) (2 107) (3 110) (4 111) (5 119) (else 110))))
+        (if (or (fx>= p e) (not (fx= (lower (current b p e)) want))) (bad m -5 p)
+          (unknown-loop b s (fx+ p 1) e (fx+ i 1) f m)))))
+
+  ;; Parse one nonempty entry into the common seven slots; no cycle to list loop.
+  (def- parse ((b &u8-vec) (s i64) (e i64) (f i64) (m !i64-vec)) -> !i64-vec
+    (let ((c (current b s e)))
+      (cond ((fx= (lower c) 117) (unknown-loop b s s e 0 f m))
+            ((fx= c 91)
+             (if (fx= (fxand f 1) 0) (bad m -10 s)
+               (v6-loop b (fx+ s 1) (fx+ s 1) e f t 0 -1 0 0 (fx+ s 1) 0 0 0 m)))
+            ((fx= (family b s e 5) 2) (v6-loop b s s e f nil 0 -1 0 0 s 0 0 0 m))
+            (t (v4-loop b s s e f nil 1 1 0 0 0 0 0 0 m)))))
+
+  ;; Find next nonempty entry, skipping empty elements only under flag 4.
+  (def- next-loop ((b &u8-vec) (p i64) (e i64) (f i64) (m !i64-vec)) -> !i64-vec
+    (decreases (fx- (fx+ e 1) p))
+    (if (fx> p e) (entry m -1 0 0 0 0 (fx+ e 1) 1)
+      (let ((q (skip b p e)))
+        (cond ((or (fx= q e) (fx= (current b q e) 44))
+               (if (fx= (fxand f 4) 0) (bad m -4 q)
+                 (next-loop b (fx+ q 1) e f m)))
+              (t (parse b q e f m))))))
+
+  ;; Streaming API. Limits cover the original full span, not each suffix.
+  (def xff-next-entry-into ((b &u8-vec) (s i64) (e i64) (p i64) (f i64) (ml i64) (m !i64-vec)) -> !i64-vec
+    (cond ((fx< (i64-vec-len m) 7) m)
+          ((or (not (args? b s e f ml 0)) (fx< p s) (fx> p (fx+ e 1))) (bad m -1 -1))
+          ((fx> (fx- e s) ml) (bad m -2 (fx+ s ml)))
+          (t (next-loop b p e f m))))
+
+  ;; Commit counters only after complete success, overwriting all twelve slots.
+  (def- success ((m !i64-vec) (e i64) (n i64) (v4 i64) (v6 i64) (u i64) (ports i64)
+                 (priv i64) (size i64) (fo i64) (fl i64) (lo i64)) -> !i64-vec
+    (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set
+      (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set
+        (i64-vec-set m 0 0) 1 e) 2 n) 3 v4) 4 v6) 5 u) 6 ports) 7 priv) 8 size) 9 fo) 10 fl) 11 lo))
+
+  ;; Decimal width of a validated port (at most five digits).
+  (def- port-width ((p i64)) -> i64
+    (cond ((fx< p 10) 1) ((fx< p 100) 2) ((fx< p 1000) 3) ((fx< p 10000) 4) (t 5)))
+  ;; Canonical width of one entry, including brackets only for IPv6 with port.
+  (def- wire-size ((len i64) (port i64) (kind i64)) -> i64
+    (fx+ len (if (fx= port 0) 0 (fx+ (port-width port) (if (fx= kind 2) 3 1)))))
+
+  ;; Single forward list pass. Scratch entry slots live in meta while counters
+  ;; stay in scalar loop arguments, so neither a per-entry allocation nor rescan.
+  (def- list-loop ((b &u8-vec) (p i64) (e i64) (f i64) (me i64) (m !i64-vec)
+                   (n i64) (v4 i64) (v6 i64) (u i64) (ports i64) (priv i64)
+                   (size i64) (fo i64) (fl i64) (lo i64)) -> !i64-vec
+    (decreases (fx- (fx+ e 1) p))
+    (if (fx> p e)
+      (if (fx= n 0) (fail m -4 e) (success m e n v4 v6 u ports priv size fo fl lo))
+      (let ((q (skip b p e)))
+        (cond ((or (fx= q e) (fx= (current b q e) 44))
+               (if (fx= (fxand f 4) 0) (fail m -4 q)
+                 (list-loop b (fx+ q 1) e f me m n v4 v6 u ports priv size fo fl lo)))
+              ((fx>= n me) (fail m -3 q))
+              (t (let* (((r !i64-vec) (parse b q e f m))
+                        (rc (i64-vec-ref r 6)) (off (i64-vec-ref r 0)))
+                   (if (fx< rc 0) (fail r rc off)
+                     (let* ((len (i64-vec-ref r 1)) (port (i64-vec-ref r 2))
+                            (kind (i64-vec-ref r 3)) (pr (i64-vec-ref r 4)) (np (i64-vec-ref r 5))
+                            (sz (fx+ (wire-size len port kind) (if (fx= n 0) 0 2))))
+                       (list-loop b np e f me r (fx+ n 1) (fx+ v4 (if (fx= kind 1) 1 0))
+                         (fx+ v6 (if (fx= kind 2) 1 0)) (fx+ u (if (fx= kind 3) 1 0))
+                         (fx+ ports (if (fx> port 0) 1 0)) (fx+ priv pr) (fx+ size sz)
+                         (if (fx= n 0) off fo) (if (fx= n 0) len fl) off)))))))))
+
+  ;; Full-header validation into the caller's reusable twelve-slot workspace.
+  ;; @opt-hot
+  (def xff-validate-into ((b &u8-vec) (s i64) (e i64) (f i64) (ml i64) (me i64) (m !i64-vec)) -> !i64-vec
+    (cond ((fx< (i64-vec-len m) 12) m)
+          ((not (args? b s e f ml me)) (fail m -1 -1))
+          ((fx> (fx- e s) ml) (fail m -2 (fx+ s ml)))
+          (t (list-loop b s e f me m 0 0 0 0 0 0 0 -1 -1 -1))))
+  ;; Nonallocating status API; caller supplies scratch meta.
+  (def xff-check ((b &u8-vec) (s i64) (e i64) (f i64) (ml i64) (me i64) (m !i64-vec)) -> i64
+    (xff-meta-rc (xff-validate-into b s e f ml me m)))
+  ;; Convenience wrapper: allocates exactly one twelve-slot vector.
+  (def xff-validate ((b &u8-vec) (s i64) (e i64) (f i64) (ml i64) (me i64)) -> i64
+    (xff-check b s e f ml me (xff-meta-new)))
+  ;; Convenience predicate: allocates exactly one twelve-slot vector.
+  (def xff-valid? ((b &u8-vec) (s i64) (e i64) (f i64) (ml i64) (me i64)) -> bool
+    (fx= (xff-validate b s e f ml me) 0))
+  ;; Validate and return exact canonical size, or its negative error code.
+  (def xff-canonical-size ((b &u8-vec) (s i64) (e i64) (f i64) (ml i64) (me i64) (m !i64-vec)) -> i64
+    (let* (((r !i64-vec) (xff-validate-into b s e f ml me m))
+           (rc (xff-meta-rc r)))
+      (if (fx< rc 0) rc (xff-meta-canon-len r))))
+
+  ;; Locate the selected nonempty entry backwards in an already validated list.
+  (def- reverse-loop ((b &u8-vec) (s i64) (p i64) (need i64) (active bool) (right i64)) -> i64
+    (decreases (fx- (fx+ p 1) s))
+    (if (fx< p s) (if active s -1)
+      (let ((c (u8-vec-ref b p)))
+        (cond ((fx= c 44)
+               (if (and active (fx= need 0)) (fx+ p 1)
+                 (reverse-loop b s (fx- p 1) (if active (fx- need 1) need) nil p)))
+              ((ws? c) (reverse-loop b s (fx- p 1) need active right))
+              (t (reverse-loop b s (fx- p 1) need t right))))))
+  ;; Write the four-slot resolver output. Errors use ip-off=diagnostic offset,
+  ;; ip-len=negative rc, port=kind=-1. A short output is untouched.
+  (def- selected ((out !i64-vec) (off i64) (len i64) (port i64) (kind i64)) -> !i64-vec
+    (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set out 0 off) 1 len) 2 port) 3 kind))
+  ;; Anti-spoofing: validate the full prefix first, then take count-1-k from right.
+  (def xff-select-client-into ((b &u8-vec) (s i64) (e i64) (f i64) (ml i64) (me i64)
+                               (k i64) (m !i64-vec) (out !i64-vec)) -> !i64-vec
+    (cond ((fx< (i64-vec-len out) 4) out)
+          ((or (fx< k 0) (not (u64< k 1152921504606846976))) (selected out -1 -1 -1 -1))
+          (t (let* (((r !i64-vec) (xff-validate-into b s e f ml me m)) (rc (xff-meta-rc r)))
+               (cond ((fx< rc 0) (selected out (xff-meta-err-off r) rc -1 -1))
+                     ((fx>= k (xff-meta-entry-count r)) (selected out e -13 -1 -1))
+                     (t (let* ((p (reverse-loop b s (fx- e 1) k nil e))
+                               ((v !i64-vec) (next-loop b p e f r)))
+                          (selected out (i64-vec-ref v 0) (i64-vec-ref v 1)
+                                        (i64-vec-ref v 2) (i64-vec-ref v 3)))))))))
+
+  ;; Copy/lowercase a validated span to disjoint output; self-tail loop only.
+  (def- copy-loop ((dst !u8-vec) (wp i64) (b &u8-vec) (p i64) (n i64)) -> !u8-vec
+    (decreases n)
+    (if (fx= n 0) dst
+      (copy-loop (u8-vec-set dst wp (lower (u8-vec-ref b p))) (fx+ wp 1) b (fx+ p 1) (fx- n 1))))
+  ;; Copy the validated original port digits (already canonical decimal).
+  (def- emit-one ((dst !u8-vec) (wp i64) (b &u8-vec) (p i64) (n i64) (port i64) (kind i64)) -> !u8-vec
+    (let* ((br (and (fx= kind 2) (fx> port 0)))
+           ((d !u8-vec) (if br (u8-vec-set dst wp 91) dst))
+           (ipwp (if br (fx+ wp 1) wp))
+           ((d2 !u8-vec) (copy-loop d ipwp b p n)) (after (fx+ ipwp n)))
+      (if (fx= port 0) d2
+        (let* (((d3 !u8-vec) (if br (u8-vec-set d2 after 93) d2))
+               (colon (if br (fx+ after 1) after))
+               ((d4 !u8-vec) (u8-vec-set d3 colon 58)))
+          (copy-loop d4 (fx+ colon 1) b (fx+ (fx+ p n) (if br 2 1)) (port-width port))))))
+  ;; Canonical write pass, reached only after complete validation and capacity.
+  (def- emit-loop ((dst !u8-vec) (wp i64) (b &u8-vec) (p i64) (e i64) (f i64) (first bool) (m !i64-vec)) -> !u8-vec
+    (decreases (fx- (fx+ e 1) p))
+    (let (((r !i64-vec) (next-loop b p e f m)))
+      (if (fx= (i64-vec-ref r 6) 1) dst
+        (let* ((off (i64-vec-ref r 0)) (n (i64-vec-ref r 1)) (port (i64-vec-ref r 2))
+               (kind (i64-vec-ref r 3)) (next (i64-vec-ref r 5))
+               ((d !u8-vec) (if first dst (u8-vec-set (u8-vec-set dst wp 44) (fx+ wp 1) 32)))
+               (w (if first wp (fx+ wp 2)))
+               ((d2 !u8-vec) (emit-one d w b off n port kind)))
+          (emit-loop d2 (fx+ w (wire-size n port kind)) b next e f nil r)))))
+  ;; Atomic canonical emitter. room must be in [0,dlen-wp] BEFORE any scan;
+  ;; pass exact canonical size, or a safe upper bound. dst untouched on errors.
+  (def xff-emit-canonical-into ((dst !u8-vec) (wp i64) (room i64) (b &u8-vec) (s i64) (e i64)
+                                (f i64) (ml i64) (me i64) (m !i64-vec)) -> !u8-vec
+    (cond ((or (fx< wp 0) (fx> wp (u8-vec-len dst)) (fx< room 0)
+               (fx> room (fx- (u8-vec-len dst) wp))) dst)
+          (t (let (((r !i64-vec) (xff-validate-into b s e f ml me m)))
+               (if (or (fx< (xff-meta-rc r) 0) (fx> (xff-meta-canon-len r) room)) dst
+                 (emit-loop dst wp b s e f t r)))))))
