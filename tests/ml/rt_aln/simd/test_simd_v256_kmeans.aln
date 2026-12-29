@@ -1,0 +1,1393 @@
+;;; Pure-Alien accuracy, span, guard-page, trap and dispatch checks for the
+;;; freestanding AVX2 K-means, squared L2, cosine and PQ kernels.
+;;; Auto-discovered by tests/ml/run_ml_tests.aln rt_aln.
+;;; Build from the repository root with:
+;;;   build/alien -Os --lib-dir lib --lib-dir ext/ml/rt_aln --file \
+;;;     tests/ml/rt_aln/simd/test_simd_v256_kmeans.aln --link-exe /tmp/test-v256 \
+;;;     --link-lib dl --link-lib pthread --link-lib m
+;;; By default the suite checks both dispatch arms at all three optimization
+;;; levels when AVX2 is available. A non-empty ALIEN_NO_AVX2 forces scalar;
+;;; ALIEN_V256_ZERO_PROBE=1 skips init to check the zero startup word.
+;;; Run Valgrind without --trace-children: guard and live FPE checks run natively
+;;; in a separate executable invocation, not under Memcheck.
+;;; ALIEN_V256_KMEANS_FAULTS=1 and ALIEN_V256_KMEANS_BENCH=1 opt into mutation
+;;; and unpinned timing runs.
+
+(import cpu.thread_pool :as tp)
+(import ml.cabi_harness :as ch)
+(import sh :as sh)
+(import str :as s)
+
+(extern-c c-malloc "malloc" ((n u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
+(extern-c c-dlopen "dlopen" ((path c-str) (flags i32)) -> c-ptr)
+(extern-c c-dlsym "dlsym" ((h c-ptr) (sym c-str)) -> c-ptr)
+(extern-c c-dlclose "dlclose" ((h c-ptr)) -> i32)
+(extern-c c-getenv "getenv" ((name c-str)) -> c-ptr)
+(extern-c c-setenv "setenv" ((name c-str) (value c-str) (over i32)) -> i32)
+(extern-c c-unsetenv "unsetenv" ((name c-str)) -> i32)
+(extern-c c-strlen "strlen" ((p c-ptr)) -> i64)
+(extern-c c-sysconf "sysconf" ((name i32)) -> i64)
+(extern-c c-mmap "mmap" ((addr c-ptr) (len u64) (prot i32) (flags i32) (fd i32) (off i64)) -> c-ptr)
+(extern-c c-mprotect "mprotect" ((addr c-ptr) (len u64) (prot i32)) -> i32)
+(extern-c c-munmap "munmap" ((addr c-ptr) (len u64)) -> i32)
+(extern-c c-clear "feclearexcept" ((mask i32)) -> i32)
+(extern-c c-flags "fetestexcept" ((mask i32)) -> i32)
+(extern-c c-enable "feenableexcept" ((mask i32)) -> i32)
+(extern-c c-fork "fork" () -> i32)
+(extern-c c-waitpid "waitpid" ((pid i32) (status c-ptr) (opts i32)) -> i32)
+(extern-c c-exit "_exit" ((status i32)) -> void)
+(extern-c c-prctl "prctl" ((op i32) (a u64) (b u64) (c u64) (d u64)) -> i32)
+(extern-c c-setrlimit "setrlimit" ((resource i32) (limits c-ptr)) -> i32)
+
+;; One loaded library: wide tells whether its cached probe chose AVX2, and fns
+;; holds the k-means, L2, cosine and PQ entries, in that order.
+(struct Api (lib i64) (name str) (wide bool) (lap i64) (fns (vec i64)))
+
+;; A buffer; mapped is the byte length of a guarded mapping, or 0 for malloc.
+(struct Buf (base i64) (p i64) (mapped i64))
+
+;; Stop the suite unless ok holds.
+(def- must! ((ok bool) (what str)) -> i64
+  (if ok 0 (error (cat "simd_v256_kmeans: " what))))
+
+;; Call f on every integer in [i, n), for its effects.
+(def- (each! !e) ((i i64) (n i64) (f (fn (i64) i64 !e))) -> i64 !e
+  (if (fx>= i n) 0 (progn (f i) (each! (fx+ i 1) n f))))
+
+;; (times (i n) body..) runs body for i = 0 to n - 1 and returns 0.
+(defmacro times (var &rest body)
+  `(each! 0 ,(car (cdr var)) (lambda ((,(car var) i64)) -> i64 (progn ,@body 0))))
+
+;; ---- Library and environment ----
+
+;; Resolve one exported function.
+(def- entry ((lib i64) (name str)) -> i64 !ffi
+  (let ((f (c-dlsym lib name)))
+    (must! (not (= f 0)) (cat "missing symbol " name))
+    f))
+
+;; Read exact env values; unset and empty both allow AVX2.
+(def- env-value ((name str)) -> (? str) !ffi
+  (let ((p (c-getenv name)))
+    (if (= p 0) nil (or (ffi-read-cstr p (fx+ 1 (c-strlen p))) ""))))
+
+;; Translate the host's env setting into the freestanding init argument.
+(def- disabled? ((value (? str))) -> bool
+  (and (stringp value) (not (equal value ""))))
+
+;; Load a fresh object and verify the raw zero word before any init. A negative
+;; mode intentionally leaves it at startup. The expected path is computed by
+;; the caller, never inferred from the result of the decision under test.
+(def- load-api ((so str) (name str) (off i64) (wide bool)) -> Api !ffi
+  (let* ((lib (c-dlopen so 2)) (_ok (must! (not (= lib 0)) (cat "cannot load " so)))
+         (has (entry lib "v256_kmeans_has_avx2")))
+    (must! (fx= (call-c-fn (c-fn () -> i64) has) 0) "startup has_avx2 must be exactly 0")
+    (if (fx>= off 0)
+      (must! (fx= (call-c-fn (c-fn (i64) -> i64) (entry lib "v256_kmeans_init") off) 0) "init failed")
+      0)
+    (must! (fx= (call-c-fn (c-fn () -> i64) has) (if wide 1 0)) (cat name ": wrong has_avx2 decision"))
+    (make-api lib name wide (entry lib "v256_kmeans_check_overlap")
+              (vec (entry lib "v256_kmeans_assign_f32") (entry lib "v256_l2_dist_batch_f32")
+                   (entry lib "v256_cosine_sim_batch_f32") (entry lib "v256_pq_adc_scan_f32")))))
+
+;; ---- Buffers and values ----
+
+;; Place a zero-initialized allocation against either end of a read/write
+;; mapping sandwiched between two PROT_NONE pages. _SC_PAGESIZE is 30 on Linux.
+;; Leave an accessible, nonnull pointer even for an empty declared span.
+(def- buf-at ((n i64) (side i64)) -> Buf !ffi
+  (let ((size (if (fx< n 1) 1 n)))
+    (if (fx= side 0)
+      (let ((p (c-malloc size)))
+        (must! (not (= p 0)) "out of memory")
+        (ffi-memset p 0 size)
+        (make-buf p p 0))
+      (let* ((page (c-sysconf 30)) (_ok (must! (fx> page 0) "sysconf page size"))
+             (body (fx* page (fx/ (fx+ size (fx- page 1)) page)))
+             (total (fx+ body (fx* 2 page)))
+             (m (c-mmap 0 total 0 34 -1 0)))
+        (must! (and (not (= m -1)) (not (= m 18446744073709551615))) "mmap MAP_FAILED")
+        (let ((start (fx+ m page)))
+          (must! (fx= (c-mprotect start body 3) 0) "mprotect failed")
+          (make-buf m (if (fx= side 1) start (fx- (fx+ start body) size)) total))))))
+
+;; Most guarded fixtures end at the final inaccessible page.
+(def- buf ((n i64) (guard bool)) -> Buf !ffi (buf-at n (if guard 2 0)))
+
+;; Release buffers.
+(def- drop! ((bs (list Buf))) -> i64 !ffi
+  (if (null bs) 0
+    (let ((b (car bs)))
+      (if (fx= (buf-mapped b) 0) (c-free (buf-base b))
+        (must! (fx= (c-munmap (buf-base b) (buf-mapped b)) 0) "munmap failed"))
+      (drop! (cdr bs)))))
+
+;; Read f32 element i.
+(def- rf ((p i64) (i i64)) -> f64 !ffi (ffi-read-f32 p (fx* i 4)))
+
+;; Write f32 element i, rounding once.
+(def- wf! ((p i64) (i i64) (v f64)) -> i64 !ffi (progn (ffi-write-f32 p (fx* i 4) v) 0))
+
+;; Read the bits of element i.
+(def- bits ((p i64) (i i64)) -> i64 !ffi (ffi-read-u32 p (fx* i 4)))
+
+;; Write the bits of element i without going through a float.
+(def- wbits! ((p i64) (i i64) (v i64)) -> i64 !ffi
+  (ffi-write-u16 p (fx* i 4) (fxand v 65535))
+  (ffi-write-u16 p (fx+ (fx* i 4) 2) (fxshr v 16))
+  0)
+
+;; Hash an index to 32 bits, so that neighboring lanes and rows never repeat.
+(def- mix ((x i64)) -> i64
+  (let* ((a (fxand (fx* (fxxor x (fxshr x 16)) 73244475) 4294967295))
+         (b (fxand (fx* (fxxor a (fxshr a 16)) 73244475) 4294967295)))
+    (fxxor b (fxshr b 16))))
+
+;; Fill elements [i, n) with values in [-scale, scale).
+(def- fill! ((p i64) (i i64) (n i64) (seed i64) (scale f64)) -> i64 !ffi
+  (if (fx>= i n) 0
+    (progn
+      (wf! p i (f64* scale (f64- (f64/ (f64 (fxand (mix (fx+ i seed)) 1048575)) 524288.0) 1.0)))
+      (fill! p (fx+ i 1) n seed scale))))
+
+;; Set elements [i, n) to v.
+(def- set-all! ((p i64) (i i64) (n i64) (v f64)) -> i64 !ffi
+  (if (fx>= i n) 0 (progn (wf! p i v) (set-all! p (fx+ i 1) n v))))
+
+;; Fill n code bytes; the first two are the extreme codes 255 and 0.
+(def- codes! ((p i64) (n i64) (seed i64)) -> i64 !ffi
+  (times (i n) (ffi-write-u8 p i (cond ((fx= i 0) 255) ((fx= i 1) 0) (t (fxand (mix (fx+ i seed)) 255))))))
+
+;; Allocate and fill a float buffer next to the chosen guard, or on the heap.
+(def- floats-at ((n i64) (side i64) (seed i64) (scale f64)) -> Buf !ffi
+  (let ((b (buf-at (fx* n 4) side)))
+    (fill! (buf-p b) 0 n seed scale)
+    b))
+
+;; Allocate a float fixture, using the upper guard when requested.
+(def- floats ((n i64) (guard bool) (seed i64) (scale f64)) -> Buf !ffi
+  (floats-at n (if guard 2 0) seed scale))
+
+;; Infinity and a quiet NaN from their bits.
+(def- inf () -> f64 (bits->f64 9218868437227405312))
+(def- nan () -> f64 (bits->f64 9221120237041090560))
+
+;; Largest finite f32.
+(def- FMAX () -> f64 3.4028234663852886e38)
+
+;; Absolute value.
+(def- absf ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
+
+;; True for NaN.
+(def- nan? ((x f64)) -> bool (not (f64= x x)))
+
+;; Difference of got from want over scale; at most tol passes. A NaN matches only
+;; a NaN. A want that rounds beyond the f32 range must come out as that infinity.
+(def- near? ((got f64) (want f64) (scale f64) (tol f64)) -> bool
+  (cond
+    ((nan? want) (nan? got))
+    ((nan? got) nil)
+    ((f64= got want) t)
+    ((not (f64< (absf want) 3.4028235677973366e38)) (f64= got (if (f64< want 0.0) (f64- 0.0 (inf)) (inf))))
+    ((not (f64< (absf got) (inf))) nil)
+    (t (not (f64> (absf (f64- got want)) (f64+ (f64* tol scale) 1.0e-44))))))
+
+;; ---- Kernel calls ----
+
+;; Kernel numbers, used to index Api fns and names.
+(def- KM () -> i64 0)
+(def- L2 () -> i64 1)
+(def- COS () -> i64 2)
+(def- PQ () -> i64 3)
+
+;; Call kernel k at address f with its integer and pointer arguments in v, in C
+;; order, and eps for the cosine.
+(def- call-at! ((f i64) (k i64) (v (vec int)) (eps f64)) -> i64 !ffi
+  (cond
+    ((fx= k 0)
+     (call-c-fn (c-fn (u64 i64 u64 i64 i64 i64 i64 u64 i64 u64 i64) -> i64) f (at v 0) (at v 1) (at v 2) (at v 3)
+                (at v 4) (at v 5) (at v 6) (at v 7) (at v 8) (at v 9) (at v 10)))
+    ((fx= k 1)
+     (call-c-fn (c-fn (u64 i64 u64 i64 u64 i64 i64 i64 i64) -> i64) f (at v 0) (at v 1) (at v 2) (at v 3) (at v 4)
+                (at v 5) (at v 6) (at v 7) (at v 8)))
+    ((fx= k 2)
+     (call-c-fn (c-fn (u64 i64 u64 i64 u64 i64 u64 i64 i64 i64 i64 f32) -> i64) f (at v 0) (at v 1) (at v 2) (at v 3)
+                (at v 4) (at v 5) (at v 6) (at v 7) (at v 8) (at v 9) (at v 10) eps))
+    (t
+     (call-c-fn (c-fn (u64 i64 u64 i64 u64 i64 i64 i64) -> i64) f (at v 0) (at v 1) (at v 2) (at v 3) (at v 4)
+                (at v 5) (at v 6) (at v 7)))))
+
+;; Call kernel k of one library.
+(def- call! ((a Api) (k i64) (v (vec int)) (eps f64)) -> i64 !ffi (call-at! (at (api-fns a) k) k v eps))
+
+;; Arguments with exact lengths for each kernel.
+(def- km-args ((x i64) (c i64) (n i64) (k i64) (d i64) (id i64) (ds i64)) -> (vec i64)
+  (vec x (fx* n d) c (fx* k d) n k d id n ds n))
+(def- l2-args ((o i64) (q i64) (db i64) (nq i64) (n i64) (d i64)) -> (vec i64)
+  (vec o (fx* nq n) q (fx* nq d) db (fx* n d) nq n d))
+(def- cos-args ((o i64) (q i64) (db i64) (norms i64) (nq i64) (n i64) (d i64)) -> (vec i64)
+  (vec o (fx* nq n) q (fx* nq d) db (fx* n d) norms (if (fx= norms 0) 0 n) nq n d))
+(def- pq-args ((o i64) (codes i64) (lut i64) (n i64) (m i64)) -> (vec i64)
+  (vec o n codes (fx* n m) lut (fx* m 256) n m))
+
+;; Dispatch policy for the fixtures, independent of the path returned by the leaf.
+(def- big? ((k i64) (v (vec int))) -> bool
+  (cond
+    ((fx= k 0) (and (> (at v 4) 0) (>= (at v 6) 8) (<= (at v 6) 1048576)
+                    (or (> (at v 4) 1) (>= (* (at v 5) (at v 6)) 16))))
+    ((fx= k 1) (and (> (at v 6) 0) (>= (at v 8) 8) (<= (at v 8) 1048576) (>= (* (at v 7) (at v 8)) 16)))
+    ((fx= k 2) (and (> (at v 8) 0) (>= (at v 10) 8) (<= (at v 10) 1048576) (>= (* (at v 9) (at v 10)) 128)))
+    (t (and (>= (at v 6) 64) (>= (at v 7) 8) (<= (at v 7) 512)))))
+
+;; Check a return code against the independently selected path and shape.
+(def- status! ((a Api) (k i64) (v (vec int)) (rc i64) (what str)) -> i64
+  (must! (fx= rc (if (and (api-wide a) (big? k v)) 1 0)) (cat (api-name a) " " what ": status " (str rc))))
+
+;; On finite inputs neither invalid, divide-by-zero nor overflow may be raised.
+(def- run! ((a Api) (k i64) (v (vec int)) (eps f64) (what str)) -> i64 !ffi
+  (must! (fx= (c-clear 13) 0) "feclearexcept failed")
+  (let* ((rc (call! a k v eps)) (fl (c-flags 13)))
+    (status! a k v rc what)
+    (must! (fx= fl 0) (cat (api-name a) " " what ": raised FE flags " (str fl)))))
+
+;; ---- Oracles ----
+
+;; Squared distance of the rows at x and c, in f64.
+(def- dist2 ((x i64) (xo i64) (c i64) (co i64) (n i64) (sum f64)) -> f64 !ffi
+  (if (fx< n 1) sum
+    (let ((v (f64- (rf x xo) (rf c co))))
+      (dist2 x (fx+ xo 1) c (fx+ co 1) (fx- n 1) (f64+ sum (f64* v v))))))
+
+;; Dot product of the rows at x and c, in f64.
+(def- dot2 ((x i64) (xo i64) (c i64) (co i64) (n i64) (sum f64)) -> f64 !ffi
+  (if (fx< n 1) sum (dot2 x (fx+ xo 1) c (fx+ co 1) (fx- n 1) (f64+ sum (f64* (rf x xo) (rf c co))))))
+
+;; Sum of absolute products, for the cosine error bound under cancellation.
+(def- dot-mag ((q i64) (qo i64) (db i64) (ro i64) (n i64) (sum f64)) -> f64 !ffi
+  (if (fx< n 1) sum
+    (dot-mag q (fx+ qo 1) db (fx+ ro 1) (fx- n 1) (f64+ sum (absf (f64* (rf q qo) (rf db ro)))))))
+
+;; Nearest centroid as (id . distance): lowest distance, then lowest id, NaN last.
+(def- nearest ((x i64) (xo i64) (c i64) (k i64) (d i64) (j i64) (id i64) (best f64)) -> (pair i64 f64) !ffi
+  (if (fx>= j k) (cons id best)
+    (let ((v (dist2 x xo c (fx* j d) d 0.0)))
+      (if (or (f64< v best) (and (nan? best) (not (nan? v))))
+        (nearest x xo c k d (fx+ j 1) j v)
+        (nearest x xo c k d (fx+ j 1) id best)))))
+
+;; Sum of table entries, or of their magnitudes, for the code row at o.
+(def- adc ((codes i64) (o i64) (lut i64) (m i64) (i i64) (mag bool) (sum f64)) -> f64 !ffi
+  (if (fx>= i m) sum
+    (let ((v (rf lut (fx+ (fx* i 256) (ffi-read-u8 codes (fx+ o i))))))
+      (adc codes o lut m (fx+ i 1) mag (f64+ sum (if mag (absf v) v))))))
+
+;; Compare every id and distance.
+(def- km-check! ((x i64) (c i64) (n i64) (k i64) (d i64) (id i64) (ds i64) (what str)) -> i64 !ffi
+  (times (i n)
+    (let ((w (nearest x (fx* i d) c k d 0 0 (nan))))
+      (must! (fx= (bits id i) (car w))
+             (cat what ": point " (str i) " got id " (str (bits id i)) ", want " (str (car w))))
+      (must! (near? (rf ds i) (cdr w) (absf (cdr w)) 2.0e-6)
+             (cat what ": point " (str i) " got distance " (str (rf ds i)) ", want " (str (cdr w)))))))
+
+;; Compare every distance.
+(def- l2-check! ((o i64) (q i64) (db i64) (nq i64) (n i64) (d i64) (what str)) -> i64 !ffi
+  (times (i (fx* nq n))
+    (let ((w (dist2 q (fx* (fx/ i n) d) db (fx* (fxmod i n) d) d 0.0)))
+      (must! (near? (rf o i) w (absf w) 2.0e-6)
+             (cat what ": cell " (str i) " got " (str (rf o i)) ", want " (str w))))))
+
+;; Compare every cosine. norms = 0 derives the row norm; a zero denominator gives 0.
+(def- cos-check! ((o i64) (q i64) (db i64) (norms i64) (nq i64) (n i64) (d i64) (eps f64) (what str)) -> i64 !ffi
+  (times (i (fx* nq n))
+    (let* ((r (fxmod i n)) (qo (fx* (fx/ i n) d)) (ro (fx* r d)) (dot (dot2 q qo db ro d 0.0))
+           (bn (if (fx= norms 0) (f64sqrt (dot2 db ro db ro d 0.0)) (rf norms r)))
+           (den (f64+ (f64* (f64sqrt (dot2 q qo q qo d 0.0)) bn) eps))
+           (zero (and (f64= den 0.0) (not (nan? dot))))
+           (w (if zero 0.0 (f64/ dot den))) (v (rf o i)))
+      (must! (if zero (fx= (bits o i) 0)
+               (or (near? v w (absf w) 1.0e-6)
+                   (and (not (f64= den 0.0))
+                        (near? v w (f64/ (dot-mag q qo db ro d 0.0) (absf den)) 1.0e-6))))
+             (cat what ": cell " (str i) " got " (str v) ", want " (str w))))))
+
+;; Compare every table sum, relative to the sum of magnitudes.
+(def- pq-check! ((o i64) (codes i64) (lut i64) (n i64) (m i64) (what str)) -> i64 !ffi
+  (times (i n)
+    (let ((w (adc codes (fx* i m) lut m 0 nil 0.0)))
+      (must! (near? (rf o i) w (adc codes (fx* i m) lut m 0 t 0.0) 2.0e-6)
+             (cat what ": code " (str i) " got " (str (rf o i)) ", want " (str w))))))
+
+;; ---- Accuracy ----
+
+;; Run and check k-means, L2 and cosine at one shape. Heap buffers start four bytes
+;; past their allocation; guarded fixtures are flush with the selected boundary.
+(def- vector-case! ((a Api) (nq i64) (n i64) (d i64) (side i64)) -> i64 !ffi
+  (let* ((pad (if (fx= side 0) 1 0)) (sk (fx* pad 4)) (what (cat "shape " (str (list nq n d)) (cat " at buffer side " (str side))))
+         (qb (floats-at (fx+ (fx* nq d) pad) side 11 2.0)) (bb (floats-at (fx+ (fx* n d) pad) side 7919 2.0))
+         (nb (floats-at (fx+ n pad) side 5 1.0)) (ob (floats-at (fx+ (fx* nq n) pad) side 3 9.0))
+         (ib (floats-at (fx+ nq pad) side 3 9.0)) (sb (floats-at (fx+ nq pad) side 3 9.0))
+         (q (fx+ (buf-p qb) sk)) (db (fx+ (buf-p bb) sk)) (nm (fx+ (buf-p nb) sk)) (o (fx+ (buf-p ob) sk))
+         (id (fx+ (buf-p ib) sk)) (ds (fx+ (buf-p sb) sk)))
+    (times (i n) (wf! nm i (f64sqrt (dot2 db (fx* i d) db (fx* i d) d 0.0))))
+    (run! a (L2) (l2-args o q db nq n d) 0.0 (cat "L2 " what))
+    (l2-check! o q db nq n d (cat (api-name a) " L2 " what))
+    (run! a (COS) (cos-args o q db 0 nq n d) 0.0 (cat "cosine " what))
+    (cos-check! o q db 0 nq n d 0.0 (cat (api-name a) " cosine " what))
+    (run! a (COS) (cos-args o q db nm nq n d) 0.25 (cat "cosine with norms " what))
+    (cos-check! o q db nm nq n d 0.25 (cat (api-name a) " cosine with norms " what))
+    (if (fx< n 1) 0
+      (progn
+        (run! a (KM) (km-args q db nq n d id ds) 0.0 (cat "k-means " what))
+        (km-check! q db nq n d id ds (cat (api-name a) " k-means " what))))
+    (drop! (list qb bb nb ob ib sb))))
+
+;; Run and check the PQ scan at one shape.
+(def- pq-case! ((a Api) (n i64) (m i64) (side i64)) -> i64 !ffi
+  (let* ((what (cat "PQ shape " (str (list n m)) (cat " at buffer side " (str side))))
+         (cb (buf-at (fx* n m) side)) (lb (floats-at (fx* m 256) side 17 3.0)) (ob (floats-at n side 3 9.0)))
+    (codes! (buf-p cb) (fx* n m) 23)
+    (run! a (PQ) (pq-args (buf-p ob) (buf-p cb) (buf-p lb) n m) 0.0 what)
+    (pq-check! (buf-p ob) (buf-p cb) (buf-p lb) n m (cat (api-name a) " " what))
+    (drop! (list cb lb ob))))
+
+;; Every tail remainder, odd batch sizes and both protected boundaries.
+(def- shapes! ((a Api)) -> i64 !ffi
+  (let ((ds #(0 1 7 8 9 10 11 12 13 14 15 16 17 23 24 31 33 65 129)))
+    (times (i (length ds))
+      (times (side 3)
+        (vector-case! a 1 1 (at ds i) side)
+        (vector-case! a 3 (fx+ 17 (fxmod i 4)) (at ds i) side)))
+    (times (j 8) (times (side 3) (pq-case! a (fx+ 64 j) (fx+ 8 j) side)))
+    (vector-case! a 0 3 8 1)
+    (vector-case! a 3 0 8 2)
+    (vector-case! a 35 70 24 0)
+    (vector-case! a 2 5 4100 2)
+    (pq-case! a 0 8 1)
+    (pq-case! a 3 0 2)
+    (pq-case! a 63 8 0)
+    (pq-case! a 65 7 2)
+    (pq-case! a 65 512 2)
+    (pq-case! a 65 513 2)))
+
+;; Rows of 2^20 values may use f32 sums; one value more must not. Identical
+;; leading components and a distinct last one give exact, cheap expected sums.
+(def- width-cap! ((a Api)) -> i64 !ffi
+  (let* ((cap 1048576) (qb (buf (fx* (fx+ cap 1) 4) t)) (bb (buf (fx* (fx+ cap 1) 4) t))
+         (ob (buf 4 t)) (ib (buf 4 t)) (q (buf-p qb)) (db (buf-p bb)) (o (buf-p ob)))
+    (wf! q 0 1.0)
+    (wf! db 0 2.0)
+    (wf! q cap 2.0)
+    (times (e 2)
+      (let ((d (fx+ cap e)) (w (if (fx= e 0) 1.0 5.0)))
+        (run! a (KM) (km-args q db 1 1 d (buf-p ib) o) 0.0 "K-means width cap")
+        (must! (and (fx= (bits (buf-p ib) 0) 0) (f64= (rf o 0) w)) "K-means width cap values")
+        (run! a (L2) (l2-args o q db 1 1 d) 0.0 "L2 width cap")
+        (must! (f64= (rf o 0) w) "L2 width cap values")
+        (run! a (COS) (cos-args o q db 0 1 1 d) 0.0 "cosine width cap")
+        (must! (near? (rf o 0) (if (fx= e 0) 1.0 (f64/ 1.0 (f64sqrt 5.0))) 1.0 1.0e-6) "cosine width cap values")))
+    (drop! (list qb bb ob ib))))
+
+;; ---- Ties, extremes and special values ----
+
+;; Copy row s of db to row r.
+(def- copy-row! ((db i64) (r i64) (s i64) (d i64)) -> i64 !ffi
+  (times (j d) (wbits! db (fx+ (fx* r d) j) (bits db (fx+ (fx* s d) j)))))
+
+;; Exact duplicates in different lanes and tiles, points equal to a centroid, and
+;; a later centroid that is nearer by less than f32 sums can resolve.
+(def- ties! ((a Api)) -> i64 !ffi
+  (let* ((d 37) (n 5) (k 11) (xb (floats (fx* n d) t 1 2.0)) (cb (floats (fx* k d) t 77 2.0))
+         (ib (buf (fx* n 4) t)) (sb (buf (fx* n 4) t)) (x (buf-p xb)) (c (buf-p cb)) (id (buf-p ib)) (ds (buf-p sb)))
+    (times (i n) (times (j d) (wf! x (fx+ (fx* i d) j) (f64+ (rf c (fx+ (fx* 6 d) j)) 0.03125))))
+    (copy-row! c 9 6 d)
+    (run! a (KM) (km-args x c n k d id ds) 0.0 "k-means tie in a later tile")
+    (times (i n) (must! (fx= (bits id i) 6) "a tie must take the lowest id"))
+    (copy-row! c 3 6 d)
+    (copy-row! c 2 6 d)
+    (run! a (KM) (km-args x c n k d id ds) 0.0 "k-means tie in an earlier tile")
+    (times (i n) (must! (fx= (bits id i) 2) "a tie must take the lowest id across tiles"))
+    (km-check! x c n k d id ds (cat (api-name a) " k-means ties"))
+    (times (i n) (copy-row! x i 0 d) (times (j d) (wbits! x (fx+ (fx* i d) j) (bits c (fx+ (fx* 4 d) j)))))
+    (run! a (KM) (km-args x c n k d id ds) 0.0 "k-means exact hit")
+    (times (i n) (must! (and (fx= (bits id i) 4) (fx= (bits ds i) 0)) "a point on a centroid must get distance 0"))
+    (set-all! x 0 (fx* n d) 0.0)
+    (set-all! c 0 (fx* k d) 1.0)
+    (wf! c (fx+ (fx* 7 d) 20) 0.9999999403953552)
+    (run! a (KM) (km-args x c n k d id ds) 0.0 "k-means near tie")
+    (times (i n) (must! (fx= (bits id i) 7) "a near tie must take the nearer centroid"))
+    ;; Distances that differ by about one f32 ulp, which f32 sums often misorder.
+    (times (round 20)
+      (times (j (fx* k d)) (wf! c j (f64+ 1.0 (f64/ (f64 (fxand (mix (fx+ j (fx* round 977))) 7)) 8388608.0))))
+      (run! a (KM) (km-args x c n k d id ds) 0.0 "k-means close distances")
+      (km-check! x c n k d id ds (cat (api-name a) " k-means close distances")))
+    (drop! (list xb cb ib sb))))
+
+;; Many points whose squared distances are a few dozen f32 subnormal steps, where
+;; rounding each square moves the minimum to another centroid.
+(def- subnormals! ((a Api)) -> i64 !ffi
+  (let* ((d 37) (n 80) (k 50) (xb (floats (fx* n d) nil 1 3.0e-23)) (cb (floats (fx* k d) nil 4001 3.0e-23))
+         (ib (buf (fx* n 4) nil)) (sb (buf (fx* n 4) nil)) (x (buf-p xb)) (c (buf-p cb)))
+    (run! a (KM) (km-args x c n k d (buf-p ib) (buf-p sb)) 0.0 "k-means subnormal distances")
+    (km-check! x c n k d (buf-p ib) (buf-p sb) (cat (api-name a) " k-means subnormal distances"))
+    (drop! (list xb cb ib sb))))
+
+;; Scale every value of the vector kernels, from squares that underflow f32 to
+;; differences of opposite FLT_MAX values, and check values and flags.
+(def- scales! ((a Api)) -> i64 !ffi
+  (times (i 8)
+    (let* ((sc (at (vec 1.0e-44 1.0e-38 1.0e-30 1.0e-20 1.0e14 1.0e19 3.0e19 3.4028234663852886e38) i))
+           (nq 3) (n 9) (d 41) (what (cat "scale " (str sc))) (qb (floats (fx* nq d) t 1 sc)) (bb (floats (fx* n d) t 99 sc))
+           (nb (buf (fx* n 4) t)) (ob (buf (fx* (fx* nq n) 4) t)) (ib (buf (fx* nq 4) t)) (sb (buf (fx* nq 4) t))
+           (q (buf-p qb)) (db (buf-p bb)) (o (buf-p ob)) (id (buf-p ib)) (ds (buf-p sb)))
+      (times (r n)
+        (let ((v (f64sqrt (dot2 db (fx* r d) db (fx* r d) d 0.0))))
+          (wf! (buf-p nb) r (if (f64> v (FMAX)) (FMAX) v))))
+      (run! a (L2) (l2-args o q db nq n d) 0.0 (cat "L2 " what))
+      (l2-check! o q db nq n d (cat (api-name a) " L2 " what))
+      (run! a (COS) (cos-args o q db 0 nq n d) 0.0 (cat "cosine " what))
+      (cos-check! o q db 0 nq n d 0.0 (cat (api-name a) " cosine " what))
+      (run! a (COS) (cos-args o q db (buf-p nb) nq n d) 0.0 (cat "cosine with norms " what))
+      (cos-check! o q db (buf-p nb) nq n d 0.0 (cat (api-name a) " cosine with norms " what))
+      (run! a (KM) (km-args q db nq n d id ds) 0.0 (cat "k-means " what))
+      (km-check! q db nq n d id ds (cat (api-name a) " k-means " what))
+      (drop! (list qb bb nb ob ib sb)))))
+
+;; This value is above the vector L2 bound (2^47) but below the PQ bound
+;; (2^96). One vector-lane square would overflow in f32.
+(def- l2-bound! ((a Api) (q i64) (db i64) (o i64)) -> i64 !ffi
+  (set-all! q 0 16 1.0)
+  (set-all! db 0 16 0.0)
+  (wf! q 0 3.0e19)
+  (run! a (L2) (l2-args o q db 1 1 16) 0.0 "L2 vector bound below PQ bound")
+  (must! (fx= (bits o 0) 2139095040) "L2 vector bound must produce +inf without overflow"))
+
+;; Underflowed f32 squares would perturb this subnormal result by several ulps.
+(def- l2-precision! ((a Api)) -> i64 !ffi
+  (let* ((qb (buf 64 t)) (bb (buf 64 t)) (ob (buf 8 t)) (q (buf-p qb)) (db (buf-p bb)) (o (buf-p ob)))
+    (l2-bound! a q db o)
+    (set-all! q 0 16 1.0e-21)
+    (run! a (L2) (l2-args o q db 1 1 16) 0.0 "L2 subnormal sum redo")
+    (wf! o 1 (dist2 q 0 db 0 16 0.0))
+    (must! (and (fx> (bits o 1) 0) (fx= (bits o 0) (bits o 1))) "L2 subnormal sum must round once from f64")
+    (drop! (list qb bb ob))))
+
+;; Every lane in turn holds opposite FLT_MAX values, so no lane may skip the
+;; magnitude check. The distance is beyond f32 and must be stored as infinity.
+(def- extreme-lanes! ((a Api)) -> i64 !ffi
+  (let* ((d 53) (n 6) (qb (floats d t 1 1.0)) (bb (floats (fx* n d) t 9 1.0)) (ob (buf (fx* n 4) t)) (ib (buf 4 t)) (sb (buf 4 t))
+         (q (buf-p qb)) (db (buf-p bb)) (o (buf-p ob)))
+    (times (j d)
+      (let ((cell (fx+ (fx* (fxmod j n) d) j)))
+        (wf! q j (FMAX))
+        (wf! db cell (f64- 0.0 (FMAX)))
+        (run! a (L2) (l2-args o q db 1 n d) 0.0 "L2 opposite FLT_MAX")
+        (must! (fx= (bits o (fxmod j n)) 2139095040) "a distance beyond f32 must be +inf")
+        (l2-check! o q db 1 n d (cat (api-name a) " L2 opposite FLT_MAX"))
+        (run! a (COS) (cos-args o q db 0 1 n d) 0.0 "cosine opposite FLT_MAX")
+        (cos-check! o q db 0 1 n d 0.0 (cat (api-name a) " cosine opposite FLT_MAX"))
+        (run! a (KM) (km-args q db 1 n d (buf-p ib) (buf-p sb)) 0.0 "k-means FLT_MAX")
+        (km-check! q db 1 n d (buf-p ib) (buf-p sb) (cat (api-name a) " k-means FLT_MAX"))
+        (wf! q j 0.5)
+        (run! a (L2) (l2-args o q db 1 n d) 0.0 "L2 one FLT_MAX row")
+        (l2-check! o q db 1 n d (cat (api-name a) " L2 one FLT_MAX row"))
+        (run! a (KM) (km-args q db 1 n d (buf-p ib) (buf-p sb)) 0.0 "k-means one FLT_MAX centroid")
+        (km-check! q db 1 n d (buf-p ib) (buf-p sb) (cat (api-name a) " k-means one FLT_MAX centroid"))
+        (wf! db cell 0.25)))
+    (drop! (list qb bb ob ib sb))))
+
+;; One FLT_MAX in the first or last value of a single point or query, with every
+;; other operand small. A range check that skips it lets f32 squares overflow,
+;; which only the FE flags show. 35 queries end a full group and a short one.
+(def- lone-rows! ((a Api)) -> i64 !ffi
+  (let* ((d 20) (nq 35) (n 5) (qb (floats (fx* nq d) t 1 1.0)) (bb (floats (fx* n d) t 9 1.0)) (ob (buf (fx* (fx* nq n) 4) t))
+         (ib (buf (fx* nq 4) t)) (sb (buf (fx* nq 4) t)) (q (buf-p qb)) (db (buf-p bb)) (o (buf-p ob)))
+    (times (i (fx* nq 2))
+      (let* ((r (fx/ i 2)) (cell (fx+ (fx* r d) (if (fx= (fxmod i 2) 0) 0 (fx- d 1)))) (keep (bits q cell))
+             (what (cat "one FLT_MAX in row " (str r))))
+        (wf! q cell (FMAX))
+        (run! a (KM) (km-args q db nq n d (buf-p ib) (buf-p sb)) 0.0 (cat "k-means " what))
+        (km-check! q db nq n d (buf-p ib) (buf-p sb) (cat (api-name a) " k-means " what))
+        (run! a (L2) (l2-args o q db nq n d) 0.0 (cat "L2 " what))
+        (l2-check! o q db nq n d (cat (api-name a) " L2 " what))
+        (wbits! q cell keep)))
+    (drop! (list qb bb ob ib sb))))
+
+;; One FLT_MAX in the first or last table entry and 2^96, the largest value f32 may
+;; sum, in all others. Its 131-entry sum is just beyond f32: adding 2^96 to FLT_MAX
+;; is lost in f32, and adding FLT_MAX last overflows.
+(def- lone-entries! ((a Api)) -> i64 !ffi
+  (let* ((n 81) (m 131) (size (fx* m 256)) (cb (buf (fx* n m) t)) (lb (buf (fx* size 4) t)) (ob (buf (fx* n 4) t))
+         (codes (buf-p cb)) (lut (buf-p lb)) (o (buf-p ob)))
+    (times (i (fx* n m)) (ffi-write-u8 codes i (if (fx= (fxmod (fx/ i m) 2) 0) 0 255)))
+    (times (e 2)
+      (let ((what (if (fx= e 0) "PQ FLT_MAX in the first entry" "PQ FLT_MAX in the last entry")))
+        (set-all! lut 0 size 7.922816251426434e28)
+        (wf! lut (if (fx= e 0) 0 (fx- size 1)) (FMAX))
+        (run! a (PQ) (pq-args o codes lut n m) 0.0 what)
+        (must! (fx= (bits o e) 2139095040) (cat (api-name a) " " what ": the sum must be +inf"))
+        (pq-check! o codes lut n m (cat (api-name a) " " what))))
+    (drop! (list cb lb ob))))
+
+;; Two centroids whose f32 distances err in opposite directions by more than half
+;; the error bound each. In every lane, 31 squares just below half an ulp vanish for
+;; centroid 0 and 31 just above it count as a whole ulp for centroid 4. Centroid 0
+;; seems nearer by 27 ulps, 1.35 times the bound, but centroid 4 is nearer by 4.
+(def- margin! ((a Api)) -> i64 !ffi
+  (let* ((d 256) (n 3) (k 5) (xb (floats (fx* n d) t 1 0.0)) (cb (floats (fx* k d) t 1 0.0)) (ib (buf (fx* n 4) t))
+         (sb (buf (fx* n 4) t)) (x (buf-p xb)) (c (buf-p cb)) (id (buf-p ib)) (ds (buf-p sb)))
+    (set-all! c 0 8 1.000000238418579)
+    (set-all! c 8 d 2.43902206420898438e-4)
+    (set-all! c d (fx* 4 d) 1.0)
+    (set-all! c (fx* 4 d) (fx+ (fx* 4 d) 8) 1.0)
+    (set-all! c (fx+ (fx* 4 d) 8) (fx* 5 d) 2.44379043579101562e-4)
+    (run! a (KM) (km-args x c n k d id ds) 0.0 "k-means opposite rounding")
+    (times (i n) (must! (fx= (bits id i) 4) (cat (api-name a) " k-means opposite rounding must take the nearer centroid")))
+    (km-check! x c n k d id ds (cat (api-name a) " k-means opposite rounding"))
+    (drop! (list xb cb ib sb))))
+
+;; NaN and infinite centroids lose to any number, all-NaN points keep id 0 and a
+;; NaN distance, and NaN reaches every L2 and cosine cell that reads it.
+(def- nonfinite! ((a Api)) -> i64 (!ffi !dyn)
+  (let* ((d 33) (n 9) (nq 3) (qb (floats (fx* nq d) t 1 1.0)) (bb (floats (fx* n d) t 9 1.0)) (ob (buf (fx* (fx* nq n) 4) t))
+         (ib (buf (fx* nq 4) t)) (sb (buf (fx* nq 4) t)) (q (buf-p qb)) (db (buf-p bb)) (o (buf-p ob)) (id (buf-p ib)) (ds (buf-p sb))
+         (go (lambda ((what str)) -> i64
+               (call! a (KM) (km-args q db nq n d id ds) 0.0)
+               (km-check! q db nq n d id ds (cat (api-name a) " k-means " what))
+               (call! a (L2) (l2-args o q db nq n d) 0.0)
+               (l2-check! o q db nq n d (cat (api-name a) " L2 " what))
+               (call! a (COS) (cos-args o q db 0 nq n d) 0.0)
+               (cos-check! o q db 0 nq n d 0.0 (cat (api-name a) " cosine " what)))))
+    (wf! db 0 (nan))
+    (wf! db (fx+ (fx* 5 d) 32) (nan))
+    (go "NaN rows")
+    ;; Element 37 shares a vector lane with the NaN at 197, which must not hide it.
+    (wf! db 37 1.0e30)
+    (go "a large value before a NaN")
+    (wf! db (fx+ (fx* 2 d) 7) (inf))
+    (wf! db (fx+ (fx* 6 d) 32) (f64- 0.0 (inf)))
+    (go "NaN and infinite rows")
+    (wf! q (fx+ d 32) (nan))
+    (go "a NaN query")
+    (must! (and (fx= (bits id 1) 0) (nan? (rf ds 1))) "an all-NaN point must get id 0 and NaN")
+    (wf! q (fx+ d 32) (inf))
+    (go "an infinite query")
+    (times (r n) (wf! db (fx* r d) (inf)))
+    (go "only infinite or NaN rows")
+    (drop! (list qb bb ob ib sb))))
+
+;; Zero, tiny, wrong and nonfinite norms, and every eps. A row marked for f64 next
+;; to eps = |q| once divided by zero.
+(def- cosine-norms! ((a Api)) -> i64 (!ffi !dyn)
+  (let* ((d 32) (n 9) (nq 2) (qb (floats (fx* nq d) t 1 1.0)) (bb (floats (fx* n d) t 9 1.0)) (nb (floats n t 5 1.0))
+         (ob (buf (fx* (fx* nq n) 4) t)) (q (buf-p qb)) (db (buf-p bb)) (nm (buf-p nb)) (o (buf-p ob))
+         (go (lambda ((norms i64) (eps f64) (what str)) -> i64
+               (run! a (COS) (cos-args o q db norms nq n d) eps (cat "cosine " what))
+               (cos-check! o q db norms nq n d eps (cat (api-name a) " cosine " what)))))
+    (set-all! q 0 d 0.0)
+    (set-all! db 0 d 0.0)
+    (set-all! db (fx* 6 d) (fx* 7 d) 0.0)
+    (go 0 0.0 "zero norms")
+    (times (i (fx* nq n))
+      (if (or (fx< i n) (fx= i n) (fx= i (fx+ n 6))) (must! (fx= (bits o i) 0) "a zero norm must give +0") 0))
+    (go 0 0.5 "zero norms with eps")
+    (set-all! q 0 d 0.0)
+    (wf! q 3 1.0)
+    (go 0 1.0 "eps equal to the query norm")
+    (go 0 1.0e-45 "subnormal eps")
+    (go 0 (FMAX) "eps FLT_MAX")
+    (times (i n) (wf! nm i (at (vec 0.0 1.0e-45 1.0e-30 1.0 -1.0 -2.0 (FMAX) 3.0 0.5) i)))
+    (go nm 0.0 "supplied norms")
+    (go nm 1.0 "supplied norms that cancel eps")
+    (wf! nm 7 (nan))
+    (wf! nm 3 (inf))
+    (go nm 0.0 "a NaN and an infinite norm")
+    ;; Every row has one nonzero product and a large supplied norm. A tolerance
+    ;; scaled to 1 would accept a zero even though the dots are well conditioned.
+    (set-all! q 0 (fx* nq d) 0.0)
+    (set-all! db 0 (fx* n d) 0.0)
+    (times (i nq) (wf! q (fx* i d) 1.0))
+    (times (i n) (wf! db (fx* i d) 1.0) (wf! nm i 1.0e20))
+    (go nm 0.0 "tiny nonzero results")
+    ;; Use the first 16 values of each buffer and the first supplied norm.
+    (wf! db 0 (nan))
+    (wf! nm 0 0.0)
+    (let ((v (cos-args o q db nm 1 1 16)))
+      (status! a (COS) v (call! a (COS) v 0.0) "NaN dot over zero")
+      (must! (nan? (rf o 0)) "a zero denominator must not hide a NaN dot"))
+    (drop! (list qb bb nb ob))))
+
+;; Table entries whose sums leave the f32 range in either direction, cancel, or
+;; are not finite.
+(def- pq-extremes! ((a Api)) -> i64 !ffi
+  (let* ((n 81) (m 10) (cb (buf (fx* n m) t)) (lb (floats (fx* m 256) t 17 1.0)) (ob (buf (fx* n 4) t))
+         (codes (buf-p cb)) (lut (buf-p lb)) (o (buf-p ob)) (args (pq-args o codes lut n m)))
+    (codes! codes (fx* n m) 5)
+    (times (j m) (wf! lut (fx+ (fx* j 256) 1) (FMAX)) (wf! lut (fx+ (fx* j 256) 2) (f64- 0.0 (FMAX)))
+           (ffi-write-u8 codes j 1) (ffi-write-u8 codes (fx+ m j) 2)
+           (ffi-write-u8 codes (fx+ (fx* 70 m) j) (fx+ 1 (fxmod j 2))))
+    (run! a (PQ) args 0.0 "PQ FLT_MAX entries")
+    (must! (and (fx= (bits o 0) 2139095040) (fx= (bits o 1) 4286578688)) "a table sum beyond f32 must be an infinity")
+    (must! (fx= (bits o 70) 0) "table sums that cancel must be 0")
+    (pq-check! o codes lut n m (cat (api-name a) " PQ FLT_MAX entries"))
+    (wf! lut 1 (nan))
+    (wf! lut 2 (inf))
+    (call! a (PQ) args 0.0)
+    (pq-check! o codes lut n m (cat (api-name a) " PQ nonfinite entries"))
+    (times (j (fx* m 256)) (wf! lut j (if (fx= j 3) (nan) 1.0)))
+    (ffi-write-u8 codes (fx* 40 m) 3)
+    (call! a (PQ) args 0.0)
+    (pq-check! o codes lut n m (cat (api-name a) " PQ NaN entry"))
+    (must! (nan? (rf o 40)) "a NaN table entry must reach its sum")
+    (drop! (list cb lb ob))))
+
+;; Sweep raw f32 special values through every vector lane in both operand
+;; orders, then through all seven elements of a scalar tail. PQ uses row lanes.
+(def- special-lanes! ((a Api)) -> i64 !ffi
+  (let* ((d 23) (n 9) (m 9) (qb (floats d t 1 1.0)) (bb (floats (fx* n d) t 19 1.0))
+         (ob (buf (fx* 73 4) t)) (ib (buf 4 t)) (sb (buf 4 t)) (cb (buf (fx* 73 m) t)) (lb (floats (fx* m 256) t 11 1.0))
+         (q (buf-p qb)) (db (buf-p bb)) (o (buf-p ob)) (id (buf-p ib)) (ds (buf-p sb)) (codes (buf-p cb)) (lut (buf-p lb))
+         (values #(2143289345 2139095040 4286578688 1 2147483649 2147483648)))
+    (times (r 73) (ffi-write-u8 codes (fx* r m) (fxmod r 8)))
+    (times (v (length values))
+      (times (j 15)
+        (times (input 2)
+          (let* ((lane (if (fx< j 8) j (fx+ 8 j))) (p (if (fx= input 0) q db))
+                 (keep (bits p lane)) (word (at values v)) (what (cat "special value " (str word) " lane " (str lane)))
+                 (kv (km-args q db 1 n d id ds)) (lv (l2-args o q db 1 n d)) (cv (cos-args o q db 0 1 n d)))
+            (wbits! p lane word)
+            (status! a (KM) kv (call! a (KM) kv 0.0) what)
+            (km-check! q db 1 n d id ds what)
+            (status! a (L2) lv (call! a (L2) lv 0.0) what)
+            (l2-check! o q db 1 n d what)
+            (status! a (COS) cv (call! a (COS) cv 0.0) what)
+            (cos-check! o q db 0 1 n d 0.0 what)
+            (wbits! p lane keep))))
+      (times (lane 8)
+        (let ((keep (bits lut lane)) (pv (pq-args o codes lut 73 m)))
+          (wbits! lut lane (at values v))
+          (status! a (PQ) pv (call! a (PQ) pv 0.0) "PQ special lane")
+          (pq-check! o codes lut 73 m "PQ special lane")
+          (wbits! lut lane keep))))
+    ;; Exact zero results must be +0 even with a -0 in every input lane.
+    (times (j d) (wbits! q j 2147483648))
+    (times (j (fx* n d)) (wbits! db j 2147483648))
+    (times (j (fx* m 256)) (wbits! lut j 2147483648))
+    (run! a (KM) (km-args q db 1 n d id ds) 0.0 "negative zero assignment")
+    (must! (and (fx= (bits id 0) 0) (fx= (bits ds 0) 0)) "negative zero distance or wrong id")
+    (run! a (L2) (l2-args o q db 1 n d) 0.0 "negative zero L2")
+    (times (i n) (must! (fx= (bits o i) 0) "L2 zero must be positive"))
+    (run! a (COS) (cos-args o q db 0 1 n d) -0.0 "negative zero cosine")
+    (times (i n) (must! (fx= (bits o i) 0) "cosine zero must be positive"))
+    (run! a (PQ) (pq-args o codes lut 73 m) 0.0 "negative zero PQ")
+    (times (i 73) (must! (fx= (bits o i) 0) "PQ zero must be positive"))
+    (drop! (list qb bb ob ib sb cb lb))))
+
+;; ---- Independence from batch and neighbors ----
+
+;; Compare n words of two buffers.
+(def- same! ((p i64) (q i64) (n i64) (what str)) -> i64 !ffi
+  (must! (ffi-memeq p 0 q 0 (fx* n 4)) what))
+
+;; On the AVX2 path the bits of a cell must not change when its rows, queries
+;; or points are split, or when another row or query needs f64.
+(def- splits! ((a Api)) -> i64 (!ffi !dyn)
+  (let* ((d 40) (nq 37) (n 150) (cells (fx* nq n)) (qb (floats (fx* nq d) nil 1 1.0)) (bb (floats (fx* n d) nil 9 1.0))
+         (wb (buf (fx* cells 4) nil)) (ob (buf (fx* cells 4) nil)) (ib (buf (fx* nq 4) nil)) (jb (buf (fx* nq 4) nil))
+         (q (buf-p qb)) (db (buf-p bb)) (w (buf-p wb)) (o (buf-p ob)))
+    (each! 1 3 (lambda ((k i64)) -> i64
+      (let ((args (lambda ((out i64) (i i64) (r i64) (rows i64)) -> (vec int)
+                    (if (fx= k 1) (l2-args out (fx+ q (fx* (fx* i d) 4)) (fx+ db (fx* (fx* r d) 4)) 1 rows d)
+                      (cos-args out (fx+ q (fx* (fx* i d) 4)) (fx+ db (fx* (fx* r d) 4)) 0 1 rows d)))))
+        (run! a k (if (fx= k 1) (l2-args w q db nq n d) (cos-args w q db 0 nq n d)) 0.0 "whole batch")
+        (times (i nq)
+          (let ((cut (fx+ 7 i)))
+            (run! a k (args (fx+ o (fx* (fx* i n) 4)) i 0 cut) 0.0 "first rows")
+            (run! a k (args (fx+ o (fx* (fx+ (fx* i n) cut) 4)) i cut (fx- n cut)) 0.0 "last rows")))
+        (same! w o cells (cat (api-name a) " split rows and queries must give the same bits"))
+        (let ((keep (bits db (fx* 77 d))) (qkeep (bits q (fx* 5 d))))
+          (wf! db (fx* 77 d) (FMAX))
+          (wf! q (fx* 5 d) 1.0e30)
+          (run! a k (if (fx= k 1) (l2-args o q db nq n d) (cos-args o q db 0 nq n d)) 0.0 "one large row and query")
+          (times (i cells)
+            (if (or (fx= (fxmod i n) 77) (fx= (fx/ i n) 5)) 0
+              (must! (fx= (bits o i) (bits w i)) "a large row or query changed another cell")))
+          (wbits! db (fx* 77 d) keep)
+          (wbits! q (fx* 5 d) qkeep))
+        0)))
+    (run! a (KM) (km-args q db nq n d (buf-p ib) w) 0.0 "k-means whole")
+    (run! a (KM) (km-args q db 6 n d (buf-p jb) o) 0.0 "k-means first points")
+    (run! a (KM) (km-args (fx+ q (fx* (fx* 6 d) 4)) db 1 n d (fx+ (buf-p jb) 24) (fx+ o 24)) 0.0 "k-means one point")
+    (run! a (KM) (km-args (fx+ q (fx* (fx* 7 d) 4)) db (fx- nq 7) n d (fx+ (buf-p jb) 28) (fx+ o 28)) 0.0 "k-means last points")
+    (same! (buf-p ib) (buf-p jb) nq "split points must give the same ids")
+    (same! w o nq "split points must give the same distances")
+    (wf! q (fx* 8 d) 1.0e30)
+    (run! a (KM) (km-args q db nq n d (buf-p jb) o) 0.0 "k-means one large point")
+    (times (i nq)
+      (if (fx= i 8) 0 (must! (fx= (bits o i) (bits w i)) "a large point changed another distance")))
+    (drop! (list qb bb wb ob ib jb))))
+
+;; The same for a PQ scan split at a multiple of eight and elsewhere.
+(def- pq-split! ((a Api)) -> i64 !ffi
+  (let* ((n 700) (m 11) (cb (buf (fx* n m) nil)) (lb (floats (fx* m 256) nil 17 3.0)) (wb (buf (fx* n 4) nil)) (ob (buf (fx* n 4) nil))
+         (codes (buf-p cb)) (lut (buf-p lb)) (w (buf-p wb)) (o (buf-p ob)))
+    (codes! codes (fx* n m) 5)
+    (run! a (PQ) (pq-args w codes lut n m) 0.0 "PQ whole")
+    (times (i 3)
+      (let ((cut (at #(64 129 500) i)))
+        (run! a (PQ) (pq-args o codes lut cut m) 0.0 "PQ first codes")
+        (run! a (PQ) (pq-args (fx+ o (fx* cut 4)) (fx+ codes (fx* cut m)) lut (fx- n cut) m) 0.0 "PQ last codes")
+        (same! w o n "split codes must give the same bits")))
+    (drop! (list cb lb wb ob))))
+
+;; ---- Arguments ----
+
+;; The range predicate at touching, crossing, high and wrapping spans.
+(def- lap-checks! ((a Api)) -> i64 (!ffi !dyn)
+  (let ((top 18446744073709551615) (mid 9223372036854775808)
+        (lap (lambda ((p int) (pn int) (q int) (qn int)) -> i64
+               (call-c-fn (c-fn (u64 u64 u64 u64) -> i64) (api-lap a) p pn q qn))))
+    (must! (and (fx= (lap 100 10 110 10) 0) (fx= (lap 110 10 100 10) 0) (fx= (lap 100 10 109 10) 1)
+                (fx= (lap 109 10 100 10) 1) (fx= (lap 100 100 150 1) 1) (fx= (lap 150 1 100 100) 1)
+                (fx= (lap 100 0 100 10) 0) (fx= (lap 100 10 105 0) 0) (fx= (lap mid 16 (+ mid 16) 16) 0)
+                (fx= (lap mid 17 (+ mid 16) 16) 1) (fx= (lap (- mid 8) 16 mid 8) 1) (fx= (lap 0 mid mid 1) 0)
+                (fx= (lap (- top 15) 15 0 16) 0) (fx= (lap (- top 15) 17 64 16) -1) (fx= (lap 64 16 (- top 15) 17) -1)
+                (fx= (lap 0 0 (- top 1) 1) 0) (fx= (lap 0 0 top 1) -1))
+           (cat (api-name a) " overlap predicate"))))
+
+;; Operands of kernel k as (pointer index, length index, bytes per element); the
+;; first out of them are outputs.
+(def- operands ((k i64)) -> (vec (vec i64))
+  (cond
+    ((fx= k 0) #(#(7 8 4) #(9 10 4) #(0 1 4) #(2 3 4)))
+    ((fx= k 1) #(#(0 1 4) #(2 3 4) #(4 5 4)))
+    ((fx= k 2) #(#(0 1 4) #(2 3 4) #(4 5 4) #(6 7 4)))
+    (t #(#(0 1 4) #(2 3 1) #(4 5 4)))))
+
+;; Small valid arguments in an arena, with operands 16 KiB apart. empty asks for no
+;; rows, but keeps the pointers.
+(def- small-args ((k i64) (p i64) (empty bool)) -> (vec int)
+  (let ((a (fx+ p 16384)) (b (fx+ p 32768)) (c (fx+ p 49152)) (e (fx+ p 65536)))
+    (cond
+      ((fx= k 0) (km-args a b (if empty 0 3) 4 24 c e))
+      ((fx= k 1) (l2-args a b c 2 (if empty 0 5) 24))
+      ((fx= k 2) (cos-args a b c e 2 (if empty 0 12) 24))
+      (t (pq-args a b c (if empty 0 70) 2)))))
+
+;; Every NULL, negative, short, oversized and wrapping argument, for full and empty
+;; work. A rejected call must not write.
+(def- arg-checks! ((a Api) (k i64)) -> i64 (!ffi !dyn)
+  (let* ((size 98304) (ab (floats (fx/ size 4) nil 1 1.0)) (old (buf size nil)) (p (buf-p ab)) (ops (operands k))
+         (dims (at #(#(4 5 6) #(6 7 8) #(8 9 10) #(6 7)) k)))
+    (ffi-memcpy (buf-p old) p size)
+    (times (e 2)
+      (let* ((empty (fx= e 0)) (v (small-args k p empty))
+             (bad (lambda ((i i64) (x int) (what str)) -> i64
+                    (must! (fx= (call! a k (vec-set v i x) 0.0) -1)
+                           (cat (api-name a) " kernel " (str k) " accepted argument " (str i) " = " (str x) ": " what)))))
+        (times (i (length ops))
+          (let ((pi (at (at ops i) 0)) (li (at (at ops i) 1)))
+            ;; NULL norms with length 0 ask the kernel to compute them.
+            (if (and (fx= pi 6) (= (at v li) 0)) 0 (bad pi 0 "NULL"))
+            (bad li -1 "negative length")
+            (if (> (at v li) 0)
+              (progn
+                (bad li (- (at v li) 1) "short length")
+                (bad pi 18446744073709551608 "span that wraps"))
+              0)
+            (if empty
+              (must! (fx= (call! a k (vec-set (vec-set v li 32) pi 18446744073709551608) 0.0) -1)
+                     "unused declared span wraps before the empty exit") 0)
+            (bad li 1152921504606846977 "length above 2^60")
+            (bad li 4611686018427387904 "length whose byte count wraps")))
+        (times (i (length dims)) (bad (at dims i) -1 "negative count"))
+        (if (fx= k 0) (bad 5 0 "no centroids") 0)
+        (if (fx= k 2)
+          (progn
+            (must! (fx= (call! a k (vec-set (vec-set v 6 0) 7 12) 0.0) -1) "NULL norms must have length 0")
+            (times (i 4)
+              (must! (fx= (call! a k v (at (vec -1.0 -1.0e-45 (nan) (inf)) i)) -1) "eps must be finite and nonnegative"))
+            (must! (fx= (call! a k (vec-set v 7 -5) -0.0) -1) "negative norm length"))
+          0)
+        (must! (ffi-memeq p 0 (buf-p old) 0 size) (cat (api-name a) " kernel " (str k) " wrote on a rejected call"))
+        (if empty
+          (progn
+            (must! (fx= (call! a k v 0.0) 0) (cat (api-name a) " kernel " (str k) " rejected empty work"))
+            (must! (ffi-memeq p 0 (buf-p old) 0 size) (cat (api-name a) " kernel " (str k) " wrote on empty work")))
+          0)))
+    (drop! (list ab old))))
+
+;; Test each upper count limit with otherwise valid lengths and disjoint spans.
+;; The sentinels are noncanonical x86-64 addresses spaced by 2 TiB, more than
+;; even an oversized PQ table. Empty work is used where possible; oversized KM
+;; and PQ row counts must be rejected before the first output access.
+(def- count-caps! ((a Api)) -> i64 !ffi
+  (let* ((p (fxshl 1 59)) (gap (fxshl 1 41)) (q (+ p gap)) (r (+ q gap)) (s (+ r gap))
+         (hi 1073741825)
+         (cases (vec (km-args p q 0 hi 0 r s) (km-args p q hi 1 0 r s) (km-args p q 0 1 hi r s)
+                     (l2-args p q r hi 0 1) (l2-args p q r 0 hi 1) (l2-args p q r 0 0 hi)
+                     (cos-args p q r s hi 0 1) (cos-args p q r s 0 hi 1) (cos-args p q r s 0 0 hi)
+                     (pq-args p q r hi 0) (pq-args p q r 0 hi)))
+         (labels #("km.k" "km.n" "km.d" "l2.nq" "l2.n" "l2.d" "cos.nq" "cos.n" "cos.d" "pq.n" "pq.m")))
+    (times (i (length cases))
+      (let ((k (if (fx< i 9) (fx/ i 3) (PQ))))
+        (must! (fx= (call! a k (at cases i) 0.0) -1)
+               (cat (api-name a) ": " (at labels i) " must reject 2^30 + 1"))))))
+
+;; Declare every length of v 8 elements longer.
+(def- pad-lengths ((v (vec int)) (ops (vec (vec i64))) (i i64)) -> (vec int)
+  (if (fx>= i (length ops)) v
+    (let ((li (at (at ops i) 1)))
+      (pad-lengths (vec-set v li (+ (at v li) 8)) ops (fx+ i 1)))))
+
+;; Place each output so that it touches every other operand from both sides, then
+;; one byte into it. Lengths are declared 8 elements longer than needed, so an
+;; overlap with the unused end of a span also counts.
+(def- overlap-checks! ((a Api) (k i64)) -> i64 (!ffi !dyn)
+  (let* ((ab (floats 24576 nil 1 1.0)) (p (buf-p ab)) (ops (operands k)) (old (buf 98304 nil)))
+    (ffi-memcpy (buf-p old) p 98304)
+    (times (e 2)
+      (let ((v (pad-lengths (small-args k p (fx= e 0)) ops 0)))
+        (times (o (if (fx= k 0) 2 1))
+          (times (i (length ops))
+            (if (fx= i o) 0
+              (let* ((out (at ops o)) (src (at ops i)) (sp (at v (at src 0))) (sn (* (at v (at src 1)) (at src 2)))
+                     (on (* (at v (at out 1)) (at out 2)))
+                     (go (lambda ((at-p int) (ok bool)) -> i64
+                           (let ((rc (call! a k (vec-set v (at out 0) at-p) 0.0)))
+                             (must! (if ok (fx>= rc 0) (fx= rc -1))
+                                    (cat (api-name a) " kernel " (str k) " operands " (str o) " and " (str i) " at distance "
+                                         (str (- at-p sp)) (if ok " must be accepted" " must be rejected")))))))
+                (go (- (+ sp sn) 1) nil)
+                (go (+ (- sp on) 1) nil)
+                (go sp nil)
+                (go (+ sp sn) t)
+                (go (- sp on) t)))))
+        (if (fx= e 0) (must! (ffi-memeq p 0 (buf-p old) 0 98304) "empty overlap checks wrote output") 0)))
+    (drop! (list ab old))))
+
+;; ---- Suite ----
+
+;; Run every check on one path of one build.
+(def- check-all! ((a Api)) -> i64 (!io !ffi !dyn)
+  (lap-checks! a)
+  (count-caps! a)
+  (times (k 4) (arg-checks! a k) (overlap-checks! a k))
+  (shapes! a)
+  (width-cap! a)
+  (ties! a)
+  (subnormals! a)
+  (l2-precision! a)
+  (scales! a)
+  (extreme-lanes! a)
+  (lone-rows! a)
+  (lone-entries! a)
+  (margin! a)
+  (nonfinite! a)
+  (special-lanes! a)
+  (cosine-norms! a)
+  (pq-extremes! a)
+  (splits! a)
+  (pq-split! a)
+  (print (cat "[PASS] " (api-name a) ": accuracy, ties, extremes, dual-end guards, splits, spans and FE flags"))
+  0)
+
+;; Run a command and return its output, or stop with its diagnostics.
+(def- step! ((argv (list str))) -> str !exec
+  (let ((r (sh/exec-cmd argv "")))
+    (must! (fx= (at r 0) 0) (cat (str argv) " failed: " (at r 1) (at r 2)))
+    (at r 1)))
+
+;; Paths of the tools and of the source under test.
+(struct Tools (alien str) (verify str) (ld str) (nm str) (src str))
+
+;; Compile src for target and check the object with both verifier entry points. A
+;; freestanding object may not import anything on either target.
+(def- compile! ((x Tools) (src str) (stem str) (target str) (opt str)) -> str !exec
+  (let ((obj (cat stem ".o")) (mir (cat stem ".mir")))
+    (step! (list (tools-alien x) "--file" src "--target" target opt "--allow-fp-simd" "--verify-ir" "--ir-verify-bin"
+                 (tools-verify x) "--emit-mir" mir "--out-obj" obj))
+    (must! (s/contains (step! (list (tools-verify x) "--target" target "--strict-unpriv" "--allow-fp-simd" "--air-file" mir
+                                    "--obj-file" obj)) "PASS")
+           "alien-ir-verify did not report PASS")
+    (must! (equal (s/trim (step! (list (tools-nm x) "-u" obj))) "") (cat "undefined symbols: " obj))
+    obj))
+
+;; Link one PIC object, with no libraries and no undefined symbols.
+(def- link! ((x Tools) (obj str) (so str)) -> str !exec
+  (step! (list (tools-ld x) "-shared" "-z" "defs" "-o" so obj))
+  so)
+
+;; Load a distinct copy even if another arm of this object is already open.
+(def- load-as ((so str) (tag str) (name str) (off i64) (wide bool)) -> Api (!exec !ffi)
+  (let ((copy (cat so "." tag)))
+    (step! (list "cp" so copy))
+    (load-api copy name off wide)))
+
+;; Close a library.
+(def- unload! ((a Api)) -> i64 !ffi
+  (must! (fx= (c-dlclose (api-lib a)) 0) "dlclose failed"))
+
+;; Build an independent CPUID bit check and a real f32 overflow instruction.
+;; The fixture's ISA flag permits CPUID; it is never used to build the kernel.
+(def- probe! ((x Tools) (dir str)) -> str (!fs !exec)
+  (let ((src (cat dir "/probe.als")) (obj (cat dir "/probe.o")))
+    (write-file src
+      "(def test_cpu_bits () -> i64
+  (let-mv ((a i64) (b i64) (c i64) (d i64)) (x64-cpuid 0 0)
+    (if (< a 7) (return 0)))
+  (let-mv ((a i64) (b i64) (c i64) (d i64)) (x64-cpuid 1 0)
+    (if (!= (bit-and c 0x38001000) 0x38001000) (return 0)))
+  (let-mv ((a i64) (b i64) (c i64) (d i64)) (x64-cpuid 7 0)
+    (return (if (= (bit-and b 32) 32) 1 0))))
+(def test_overflow ((a (ptr f32)) (b (ptr f32 mut))) -> i64
+  (put-f32! b 0 (f32* (load-f32 a 0) (load-f32 a 1)))
+  (return 0))
+")
+    (step! (list (tools-alien x) "--file" src "--target" "x86-64-none" "-O2" "--allow-fp-simd" "--allow-priv-isa" "--out-obj" obj))
+    (link! x obj (cat dir "/probe.so"))))
+
+;; Read XCR0 after CPUID confirms OSXSAVE. Typed Alien-S has no standalone
+;; XGETBV form. This six-byte fixture is xor ecx,ecx; xgetbv; ret, mapped W^X.
+(def- ymm-enabled? () -> bool !ffi
+  (let* ((page (c-sysconf 30)) (p (c-mmap 0 page 3 34 -1 0)) (code #(49 201 15 1 208 195)))
+    (must! (and (not (= p -1)) (not (= p 18446744073709551615))) "cannot map XGETBV fixture")
+    (times (i (length code)) (ffi-write-u8 p i (at code i)))
+    (must! (fx= (c-mprotect p page 5) 0) "cannot protect XGETBV fixture")
+    (let ((rc (call-c-fn (c-fn () -> u32) p)))
+      (must! (fx= (c-munmap p page) 0) "cannot unmap XGETBV fixture")
+      (fx= (fxand rc 6) 6))))
+
+;; Check FMA, AVX, F16C, AVX2 and the OS state without the dispatch intrinsic.
+(def- host-wide? ((probe str)) -> bool !ffi
+  (let* ((lib (c-dlopen probe 2)) (_ok (must! (not (= lib 0)) "cannot load CPU probe"))
+         (rc (call-c-fn (c-fn () -> i64) (entry lib "test_cpu_bits"))))
+    (must! (fx= (c-dlclose lib) 0) "CPU probe dlclose failed")
+    (and (fx= rc 1) (ymm-enabled?))))
+
+;; Test the environment translation with fresh objects for each setting.
+(def- switch-checks! ((so str) (wide bool)) -> i64 (!io !exec !ffi)
+  (let ((values (vec nil "" "0" "1" "yes")))
+    (times (i (length values))
+      (let* ((value (at values i)) (off (disabled? value))
+             (a (load-as so (cat "env" (str i)) (cat "switch " (str value)) (if off 1 0) (and wide (not off)))))
+        (vector-case! a 2 16 17 0)
+        (pq-case! a 65 9 0)
+        (unload! a))))
+  (print "[PASS] ALIEN_NO_AVX2 translation: unset, empty, 0, 1 and yes")
+  0)
+
+;; Disable dumps before intentionally exercising fatal traps or guard pages.
+(def- no-core! () -> i64 !ffi
+  (let ((r (buf 16 nil)))
+    (must! (fx= (c-prctl 4 0 0 0 0) 0) "prctl(PR_SET_DUMPABLE, 0) failed")
+    (must! (fx= (c-setrlimit 4 (buf-p r)) 0) "setrlimit(RLIMIT_CORE, 0) failed")
+    (drop! (list r))))
+
+;; Reap exactly the child we started and require the expected wait status.
+(def- (fork-check! !e) ((signal i64) (what str) (f (fn () i64 !e))) -> i64 (!ffi !e)
+  (let* ((b (buf 4 nil)) (p (buf-p b)) (pid (c-fork)))
+    (must! (not (fx= pid -1)) (cat what ": fork failed"))
+    (if (fx= pid 0)
+      (progn (c-exit (f)) 0)
+      (progn
+        (must! (fx= (c-waitpid pid p 0) pid) (cat what ": waitpid failed"))
+        (let ((status (bits p 0)))
+          (drop! (list b))
+          (must! (if (fx= signal 0) (fx= status 0) (fx= (fxand status 127) signal))
+                 (cat what ": unexpected wait status " (str status))))))))
+
+;; Unmask live hardware invalid, divide-by-zero and overflow traps in a child.
+(def- arm! ((mask i64)) -> i64 !ffi
+  (must! (fx= (c-clear 61) 0) "feclearexcept failed")
+  (must! (fx>= (c-enable mask) 0) "feenableexcept failed"))
+
+;; Prove the two protected boundaries and real signal delivery, then require all
+;; four kernels to survive the same enabled traps on finite extreme inputs.
+(def- traps! ((a Api) (probe str)) -> i64 (!io !ffi !dyn)
+  (let* ((d 17) (n 9) (m 8) (rows 65) (qb (buf 68 t)) (bb (buf (fx* (fx* d n) 4) t)) (ob (buf (fx* rows 4) t))
+         (ib (buf 4 t)) (sb (buf 4 t)) (cb (buf (fx* rows m) t)) (lb (buf (fx* m 1024) t)) (front (buf-at 32 1))
+         (q (buf-p qb)) (db (buf-p bb)) (o (buf-p ob)) (id (buf-p ib)) (ds (buf-p sb)) (lut (buf-p lb))
+         (kv (km-args q db 1 n d id ds)) (lv (l2-args o q db 1 n d)) (cv (cos-args o q db 0 1 n d))
+         (pv (pq-args o (buf-p cb) lut rows m))
+         (lib (c-dlopen probe 2)) (_ok (must! (not (= lib 0)) "cannot load overflow control")) (ov (entry lib "test_overflow")))
+    (fork-check! 11 "lower guard" (lambda () -> i64 (ffi-write-u8 (fx- (buf-p front) 1) 0 7) 41))
+    (fork-check! 11 "upper guard" (lambda () -> i64 (ffi-write-u8 (fx+ q 68) 0 7) 42))
+    (wbits! q 0 2139095039)
+    (wf! q 1 2.0)
+    (fork-check! 8 "live overflow control" (lambda () -> i64
+      (arm! 8)
+      (call-c-fn (c-fn (u64 u64) -> i64) ov q o)
+      43))
+    (wbits! q 0 2139095041) ; 0x7F800001, written and passed without conversion.
+    (fork-check! 8 "live signaling NaN control" (lambda () -> i64 (arm! 1) (call! a (L2) lv 0.0) 44))
+    ;; Exercise actual SIMD arithmetic with the traps armed, not just its f64
+    ;; magnitude fallback. In this fixture the exact outputs are 1, 1, 1, m.
+    (wf! q 0 1.0)
+    (wf! q 1 0.0)
+    (times (i n) (wf! db (fx* i d) 2.0))
+    (times (i m) (wf! lut (fx* i 256) 1.0))
+    (fork-check! 0 "normal kernels with traps armed" (lambda () -> i64
+      (arm! 13)
+      (run! a (KM) kv 0.0 "normal trapped assignment")
+      (run! a (L2) lv 0.0 "normal trapped L2")
+      (if (and (fx= (bits ds 0) 1065353216) (fx= (bits o 0) 1065353216))
+        (progn
+          (run! a (COS) cv 0.0 "normal trapped cosine")
+          (if (fx= (bits o 0) 1065353216)
+            (progn (run! a (PQ) pv 0.0 "normal trapped PQ") (if (fx= (bits o 0) 1090519040) 0 46))
+            47))
+        48)))
+    (wbits! q 0 2139095039)
+    (times (i n) (wbits! db (fx* i d) 4286578687))
+    (times (i m) (wbits! lut (fx* i 256) 2139095039))
+    (fork-check! 0 "finite kernels with traps armed" (lambda () -> i64
+      (arm! 13)
+      (let* ((km-rc (call! a (KM) kv 0.0)) (l2-rc (call! a (L2) lv 0.0)) (dbits (bits o 0))
+             (cos-rc (call! a (COS) cv 0.0)) (cbits (bits o 0)) (pq-rc (call! a (PQ) pv 0.0))
+             (want (if (api-wide a) 1 0)))
+        (if (and (fx= km-rc want) (fx= l2-rc want) (fx= cos-rc want) (fx= pq-rc want)
+                 (fx= (bits id 0) 0) (fx= (bits ds 0) 2139095040) (fx= dbits 2139095040)
+                 (fx= cbits 3212836864) (fx= (bits o 0) 2139095040)) 0 45))))
+    (fork-check! 0 "L2 vector bound with overflow trap armed" (lambda () -> i64
+      (arm! 8)
+      (l2-bound! a q db o)))
+    (must! (fx= (c-dlclose lib) 0) "overflow control dlclose failed")
+    (drop! (list qb bb ob ib sb cb lb front))
+    (print (cat "[PASS] " (api-name a) ": two PROT_NONE guards and live FPE (sNaN, overflow, finite controls)"))
+    0))
+
+;; ---- Benchmark ----
+
+;; A job: kernel k with arguments v, split over count units, which are queries when
+;; by-query is set and points, rows or codes otherwise.
+(struct Job (label str) (k i64) (v (vec i64)) (count i64) (by-query bool))
+
+;; Arguments of the part [lo, hi) of a job.
+(def- part ((k i64) (v (vec i64)) (by-query bool) (lo i64) (hi i64)) -> (vec i64)
+  (let ((w (lambda ((i i64)) -> i64 (at v i))) (n (fx- hi lo)))
+    (cond
+      ((fx= k 0)
+       (km-args (+ (w 0) (* 4 (* lo (w 6)))) (w 2) n (w 5) (w 6) (+ (w 7) (* 4 lo)) (+ (w 9) (* 4 lo))))
+      ((and (fx= k 1) by-query)
+       (l2-args (+ (w 0) (* 4 (* lo (w 7)))) (+ (w 2) (* 4 (* lo (w 8)))) (w 4) n (w 7) (w 8)))
+      ((fx= k 1) (l2-args (+ (w 0) (* 4 lo)) (w 2) (+ (w 4) (* 4 (* lo (w 8)))) 1 n (w 8)))
+      ((and (fx= k 2) by-query)
+       (cos-args (+ (w 0) (* 4 (* lo (w 9)))) (+ (w 2) (* 4 (* lo (w 10)))) (w 4) (w 6) n (w 9) (w 10)))
+      ((fx= k 2)
+       (cos-args (+ (w 0) (* 4 lo)) (w 2) (+ (w 4) (* 4 (* lo (w 10)))) (if (= (w 6) 0) 0 (+ (w 6) (* 4 lo))) 1 n (w 10)))
+      (t (pq-args (+ (w 0) (* 4 lo)) (+ (w 2) (* lo (w 7))) (w 4) n (w 7))))))
+
+;; Repeat one call; returns how many had the wanted status.
+(def- repeat! ((f i64) (k i64) (v (vec i64)) (reps i64) (want i64) (good i64)) -> i64 !ffi
+  (if (fx< reps 1) good
+    (repeat! f k v (fx- reps 1) want (if (fx= (call-at! f k v 0.0) want) (fx+ good 1) good))))
+
+;; Pool kernel. ctx words: address, kernel, split, repeats, wanted status, then the
+;; arguments. Returns 1 when every call had the wanted status.
+(def- chunk ((lo i64) (hi i64) (ctx int)) -> i64 !ffi
+  (let* ((w (lambda ((i i64)) -> i64 (ffi-read-i64-fx ctx (fx* i 8))))
+         (v (vec (w 5) (w 6) (w 7) (w 8) (w 9) (w 10) (w 11) (w 12) (w 13) (w 14) (w 15))))
+    (if (fx= (repeat! (w 0) (w 1) (part (w 1) v (fx= (w 2) 1) lo hi) (w 3) (w 4) 0) (w 3)) 1 0)))
+
+;; Run a job on every thread of pool; returns nanoseconds per repeat.
+(def- job! ((a Api) (pool tp/CpuPool) (j Job) (out i64) (ids i64) (reps i64)) -> f64 (!io !actors !ffi !try !dyn)
+  (let* ((cb (buf 128 nil)) (ctx (buf-p cb)) (k (job-k j)) (v (if (fx= k 0) (vec-set (vec-set (job-v j) 9 out) 7 ids) (vec-set (job-v j) 0 out))))
+    (times (i 16) (ffi-write-i64 ctx (fx* i 8) 0))
+    (ffi-write-i64 ctx 0 (at (api-fns a) k))
+    (ffi-write-i64 ctx 8 k)
+    (ffi-write-i64 ctx 16 (if (job-by-query j) 1 0))
+    (ffi-write-i64 ctx 24 reps)
+    (ffi-write-i64 ctx 32 (if (api-wide a) 1 0))
+    (times (i (length v)) (ffi-write-i64 ctx (fx+ 40 (fx* i 8)) (at v i)))
+    (ffi-memset out 255 (fx* (cells j) 4))
+    (if (fx= k 0) (ffi-memset ids 255 (fx* (cells j) 4)) 0)
+    (let* ((t0 (sys-time-ns))
+           (r (tp/cpu-parallel-for-c! pool (job-count j) 1 (ffi-callback chunk ((lo i64) (hi i64) (ctx c-ptr)) -> i64) ctx))
+           (ns (fx- (sys-time-ns) t0)))
+      (must! (and (eq (car r) 'ok) (equal (cdr r) (tp/cpu-pool-threads pool))) (cat "benchmark dispatch: " (str r)))
+      (drop! (list cb))
+      (f64/ (f64 ns) (f64 reps)))))
+
+;; Output cells of a job.
+(def- cells ((j Job)) -> i64
+  (let ((v (job-v j)))
+    (cond
+      ((fx= (job-k j) 0) (at v 4))
+      ((fx= (job-k j) 1) (fx* (at v 6) (at v 7)))
+      ((fx= (job-k j) 2) (fx* (at v 8) (at v 9)))
+      (t (at v 6)))))
+
+;; Check all results independently, not just sampled rows or a shared checksum.
+(def- bench-check! ((j Job) (out i64) (ids i64)) -> i64 !ffi
+  (let ((k (job-k j)) (v (job-v j)) (what (job-label j)))
+    (cond
+      ((fx= k 0) (km-check! (at v 0) (at v 2) (at v 4) (at v 5) (at v 6) ids out what))
+      ((fx= k 1) (l2-check! out (at v 2) (at v 4) (at v 6) (at v 7) (at v 8) what))
+      ((fx= k 2) (cos-check! out (at v 2) (at v 4) (at v 6) (at v 8) (at v 9) (at v 10) 0.0 what))
+      (t (pq-check! out (at v 2) (at v 4) (at v 6) (at v 7) what)))))
+
+;; Repeats that make one sample of an arm last about 10 ms, so that the cost of a
+;; dispatch weighs the same on a fast arm and a slow one.
+(def- calibrate ((ns f64)) -> i64
+  (fx+ 1 (f64->int (f64/ 1.0e7 ns))))
+
+;; Times of the four arms over rounds: arm bit 0 picks the pool, bit 1 the path. The
+;; first arm rotates, so drift does not favor one of them.
+(def- rounds ((apis (vec Api)) (pools (vec tp/CpuPool)) (j Job) (outs (vec i64)) (ids (vec i64)) (reps (vec i64)) (i i64) (acc (vec (list f64))))
+    -> (vec (list f64)) (!io !actors !ffi !try !dyn)
+  (if (fx>= i 28) acc
+    (let* ((arm (fxand (fx+ i (fx/ i 4)) 3))
+           (ns (job! (at apis (fx/ arm 2)) (at pools (fxand arm 1)) j (at outs arm) (at ids arm) (at reps arm))))
+      (rounds apis pools j outs ids reps (fx+ i 1) (vec-set acc arm (cons ns (at acc arm)))))))
+
+;; Insert x into an ascending list.
+(def- insert ((x f64) (xs (list f64))) -> (list f64)
+  (if (or (null xs) (not (f64> x (car xs)))) (cons x xs) (cons (car xs) (insert x (cdr xs)))))
+
+;; Median of an odd number of times.
+(def- median ((xs (list f64)) (sorted (list f64))) -> f64
+  (if (null xs) (nth (fx/ (length sorted) 2) sorted) (median (cdr xs) (insert (car xs) sorted))))
+
+;; Format x with two decimals.
+(def- dec2 ((x f64)) -> str
+  (let ((v (f64->int (f64+ (f64* x 100.0) 0.5))))
+    (cat (str (fx/ v 100)) "." (s/pad-left (str (fxmod v 100)) 2 "0"))))
+
+;; Verify every row of all four poisoned buffers before and after timing.
+(def- bench-job! ((apis (vec Api)) (pools (vec tp/CpuPool)) (j Job)) -> i64 (!io !actors !ffi !try !dyn)
+  (let* ((n (cells j)) (bs (vec (buf (fx* n 4) nil) (buf (fx* n 4) nil) (buf (fx* n 4) nil) (buf (fx* n 4) nil)))
+         (id-size (if (fx= (job-k j) 0) (fx* n 4) 1))
+         (is (vec (buf id-size nil) (buf id-size nil) (buf id-size nil) (buf id-size nil)))
+         (outs (vec (buf-p (at bs 0)) (buf-p (at bs 1)) (buf-p (at bs 2)) (buf-p (at bs 3))))
+         (ids (vec (buf-p (at is 0)) (buf-p (at is 1)) (buf-p (at is 2)) (buf-p (at is 3))))
+         (verify (lambda () -> i64
+                   (times (arm 4) (bench-check! j (at outs arm) (at ids arm)))
+                   (same! (at outs 0) (at outs 1) n (cat (job-label j) ": wide 8T differs from 1T"))
+                   (same! (at outs 2) (at outs 3) n (cat (job-label j) ": scalar 8T differs from 1T")))))
+    (times (arm 4) (job! (at apis (fx/ arm 2)) (at pools (fxand arm 1)) j (at outs arm) (at ids arm) 1))
+    (verify)
+    (let* ((warm (lambda ((arm i64)) -> i64
+                   (calibrate (job! (at apis (fx/ arm 2)) (at pools (fxand arm 1)) j (at outs arm) (at ids arm) 3))))
+           (ts (rounds apis pools j outs ids (vec (warm 0) (warm 1) (warm 2) (warm 3)) 0 (vec nil nil nil nil)))
+           (ns (lambda ((arm i64)) -> f64 (median (at ts arm) nil)))
+           (row (lambda ((arm i64)) -> str
+                  (cat (dec2 (f64/ (ns arm) 1000.0)) " us vs scalar " (dec2 (f64/ (ns (fx+ arm 2)) 1000.0)) " us, "
+                       (dec2 (f64/ (ns (fx+ arm 2)) (ns arm))) "x"))))
+      (verify)
+      (print (cat "[BENCH] " (job-label j) " 1T: " (row 0)))
+      (print (cat "[BENCH] " (job-label j) " 8T: " (row 1))))
+    (times (i 4) (drop! (list (at bs i) (at is i))))))
+
+;; Bench every entry with odd row sizes and dimensions, small enough that
+;; checking every cell against the independent f64 oracle is practical.
+(def- bench-all! ((so str)) -> i64 (!io !exec !actors !ffi !try !dyn)
+  (let* ((on (load-as so "bench-on" "AVX2" 0 t)) (off (load-as so "bench-off" "scalar" 1 nil))
+         (apis (vec on off)) (pools (vec (tp/cpu-pool-create 1) (tp/cpu-pool-create 8)))
+         (n 1027) (nq 17) (k 37) (d 129) (pn 32771) (m 17)
+         (bb (floats (fx* n d) nil 7919 1.0)) (qb (floats (fx* k d) nil 11 1.0)) (nb (buf (fx* n 4) nil))
+         (cb (buf (fx* pn m) nil)) (lb (floats (fx* m 256) nil 17 1.0))
+         (db (buf-p bb)) (q (buf-p qb)) (nm (buf-p nb)))
+    (must! (and (fx= (tp/cpu-pool-threads (at pools 0)) 1) (fx= (tp/cpu-pool-threads (at pools 1)) 8)) "requested pools not available")
+    (print "[BENCH] -Os library; unpinned; dispatch included; median of 7 interleaved rounds (wide vs plain f64)")
+    (codes! (buf-p cb) (fx* pn m) 23)
+    (times (i n) (wf! nm i (f64sqrt (dot2 db (fx* i d) db (fx* i d) d 0.0))))
+    (bench-job! apis pools (make-job "K-means (1027 37 129)" 0 (km-args db q n k d 0 0) n nil))
+    (bench-job! apis pools (make-job "L2 (17 1027 129)" 1 (l2-args 0 q db nq n d) nq t))
+    (bench-job! apis pools (make-job "cosine (17 1027 129)" 2 (cos-args 0 q db 0 nq n d) nq t))
+    (bench-job! apis pools (make-job "cosine/supplied norms (17 1027 129)" 2 (cos-args 0 q db nm nq n d) nq t))
+    (bench-job! apis pools (make-job "PQ (32771 17)" 3 (pq-args 0 (buf-p cb) (buf-p lb) pn m) pn nil))
+    (times (i 2) (tp/cpu-pool-destroy! (at pools i)))
+    (drop! (list bb qb nb cb lb))
+    (unload! on)
+    (unload! off)))
+
+;; ---- Planted faults ----
+
+;; Each replacement must be unique within the named definition. The last field
+;; says whether a guard-page or noncanonical-address SIGSEGV is an expected catch.
+(def- fault-list () -> (list (tuple str str str str bool))
+  (list
+    (vec "inclusive overlap endpoint" "v256_kmeans_check_overlap" "(u< b (+ a an))" "(u<= b (+ a an))" nil)
+    (vec "signed overlap comparison" "v256_kmeans_check_overlap" "(u< a (+ b bn))" "(< a (+ b bn))" nil)
+    (vec "wrap of first span" "v256_kmeans_check_overlap" "(u> an (- 0xffffffffffffffff a))" "(u> 0 an)" nil)
+    (vec "wrap of second span" "v256_kmeans_check_overlap" "(u> bn (- 0xffffffffffffffff b))" "(u> 0 bn)" nil)
+    (vec "short input accepted" "vk-span" "(< length need)" "(< length 0)" nil)
+    (vec "byte length wraps" "vk-span" "(if (u> length (if (= stride 4) (shr room 2) room)) 0 1)" "1" nil)
+    (vec "out-of-range count" "vk-count" "1073741824" "1073741825" nil)
+    (vec "KM missing k cap" "v256_kmeans_assign_f32" "(call-leaf vk-count k)" "1" nil)
+    (vec "KM missing n cap" "v256_kmeans_assign_f32" "(call-leaf vk-count n)" "1" t)
+    (vec "KM missing d cap" "v256_kmeans_assign_f32" "(call-leaf vk-count d)" "1" nil)
+    (vec "L2 missing nq cap" "v256_l2_dist_batch_f32" "(call-leaf vk-count nq)" "1" nil)
+    (vec "L2 missing n cap" "v256_l2_dist_batch_f32" "(call-leaf vk-count n)" "1" nil)
+    (vec "L2 missing d cap" "v256_l2_dist_batch_f32" "(call-leaf vk-count d)" "1" nil)
+    (vec "cosine missing nq cap" "v256_cosine_sim_batch_f32" "(call-leaf vk-count nq)" "1" nil)
+    (vec "cosine missing n cap" "v256_cosine_sim_batch_f32" "(call-leaf vk-count n)" "1" nil)
+    (vec "cosine missing d cap" "v256_cosine_sim_batch_f32" "(call-leaf vk-count d)" "1" nil)
+    (vec "PQ missing n cap" "v256_pq_adc_scan_f32" "(call-leaf vk-count n)" "1" t)
+    (vec "PQ missing m cap" "v256_pq_adc_scan_f32" "(call-leaf vk-count m)" "1" nil)
+    (vec "positive narrowing overflows" "vk-narrow" "(return (bits->f32 0x7f800000))" "(return (f64->f32 v))" nil)
+    (vec "negative overflow has wrong sign" "vk-narrow" "0xff800000" "0x7f800000" nil)
+    (vec "L2 early cutoff" "vk-l2-row64" "(f64-ge sum limit)" "(f64-ge (f64+ sum sum) limit)" nil)
+    (vec "magnitude scan skips upper vector" "vk-bounded" "(v256-loadu-f32 p (+ j 8))" "(v256-loadu-f32 p j)" nil)
+    (vec "magnitude scan skips final element" "vk-bounded" "(while (< j end)" "(while (< j (- end 1))" nil)
+    (vec "scalar assignment prefers last tie" "vk-assign64" "(f64-lt v best)" "(f64-le v best)" nil)
+    (vec "scalar assignment accepts NaN as a number" "vk-assign64" "(= (f64-eq v v) 1)" "(= 1 1)" nil)
+    (vec "assignment ignores underflow" "vk-decide" "(< b 0x10000000)" "(< b 0)" nil)
+    (vec "assignment ignores near ties" "vk-decide" "4.76837158203125e-7" "0.0" nil)
+    (vec "assignment fourth centroid uses wrong lanes" "vk-assign32" "(v256-fmadd-f32 e3 e3 a3)" "(v256-fmadd-f32 e2 e3 a3)" nil)
+    (vec "assignment drops last tail element" "vk-assign32" "(while (< j d)" "(while (< j (- d 1))" nil)
+    (vec "assignment third centroid gets second id" "vk-assign32" "(set! id r2)" "(set! id r1)" nil)
+    (vec "assignment reads a vector across a guard" "vk-assign32" "(full i64 (- d 8))" "(full i64 (- d 7))" t)
+    (vec "assignment allows aliased id and distance" "v256_kmeans_assign_f32" "(call-leaf vk-apart ia (* cidlen 4) da (* dlen 4))" "1" nil)
+    (vec "L2 squares use the PQ magnitude bound" "vk-bounded" "(if (= limit 0x57000000) 32 64)" "64" nil)
+    (vec "L2 skips the f64 redo for tiny sums" "vk-l2-put" "(< (f32->bits sum) 0x10000000)" "(< (f32->bits sum) 0)" nil)
+    (vec "L2 fourth row uses wrong lanes" "vk-l2-rows" "(v256-fmadd-f32 e3 e3 a3)" "(v256-fmadd-f32 e2 e3 a3)" nil)
+    (vec "L2 output row written at wrong position" "vk-l2-rows" "db r1 d s1)" "db r2 d s1)" nil)
+    (vec "L2 skips last query in block check" "vk-l2-wide" "(* (- ge g) d)" "(* (- (- ge g) 1) d)" nil)
+    (vec "L2 advances wrong query stride" "vk-l2-wide" "vk-l2-rows out (* i n) q (* i d) db r end d)" "vk-l2-rows out (* i n) q (* g d) db r end d)" nil)
+    (vec "L2 checks only used database prefix" "v256_l2_dist_batch_f32" "ba (* dblen 4))" "ba (* (* n d) 4))" nil)
+    (vec "L2 routes short dimensions to AVX2" "v256_l2_dist_batch_f32" "(>= d 8)" "(>= d 7)" nil)
+    (vec "L2 width cap off by one" "v256_l2_dist_batch_f32" "(<= d 1048576)" "(<= d 1048577)" nil)
+    (vec "cosine divides by zero" "vk-cos-row64" "(f64-eq den 0.0)" "(f64-eq den 2.0)" nil)
+    (vec "cosine zero denominator hides a NaN dot" "vk-cos-row64" "(and (= (f64-eq den 0.0) 1) (= (f64-eq dot dot) 1))" "(= (f64-eq den 0.0) 1)" nil)
+    (vec "cosine fourth norm reduces wrong vector" "vk-norms4" "(v128-f32x4-add l3 h3)" "(v128-f32x4-add l2 h2)" nil)
+    (vec "cosine reads norm past the end" "vk-norms-given" "(if (< (+ r 2) end) (+ r 2) r)" "(+ r 2)" t)
+    (vec "cosine ignores eps in third row" "vk-cos-tile" "(f64+ (f64* qn n2) eps)" "(f64* qn n2)" nil)
+    (vec "cosine drops last tail element" "vk-cos-tile" "(while (< j d)" "(while (< j (- d 1))" nil)
+    (vec "cosine reads wrong query norm slot" "vk-cos-block" "(- n 1)" "(- n 2)" nil)
+    (vec "cosine accepts negative eps" "v256_cosine_sim_batch_f32" "(> eb 0x80000000)" "(> eb 0xffffffff)" nil)
+    (vec "PQ scalar table stride" "vk-pq-rows64" "(* s 256)" "(* s 255)" nil)
+    (vec "PQ fourth group writes wrong lane" "vk-pq-four" "(put-u32! buf 124 " "(put-u32! buf 120 " nil)
+    (vec "PQ drops first group" "vk-pq-four" "(if (> s 0)" "(if (> s 4)" nil)
+    (vec "PQ drops remainder lookup" "vk-pq-one" "(v256-add-f32 acc (v256-loadu-f32 buf 0))" "acc" nil)
+    (vec "PQ range excludes first entry" "vk-pq-wide" "lut 0 (* m 256) 0x6f800000" "lut 1 (- (* m 256) 1) 0x6f800000" nil)
+    (vec "PQ range excludes last entry" "vk-pq-wide" "lut 0 (* m 256) 0x6f800000" "lut 0 (- (* m 256) 1) 0x6f800000" nil)
+    (vec "PQ omits final code tile" "vk-pq-wide" "(if (< full n)" "(if (< n full)" nil)
+    (vec "PQ cap admits oversized table" "v256_pq_adc_scan_f32" "(<= m 512)" "(<= m 513)" nil)))
+
+;; Replace only the unique match within the exact function body.
+(def- plant ((src str) (f (tuple str str str str bool))) -> str
+  (let* ((name (at f 1)) (public (string-find src (cat "\n(def " name " ") 0))
+         (from (if (fx>= public 0) public (string-find src (cat "\n(def- " name " ") 0)))
+         (_found (must! (fx>= from 0) (cat "missing fault function: " name)))
+         (next (string-find src "\n(def" (fx+ from 1))) (end (if (fx< next 0) (len src) next))
+         (body (sub src from end)) (old (at f 2)) (hit (string-find body old 0)))
+    (must! (and (fx>= hit 0) (not (equal old (at f 3)))) (cat "fault is absent or a no-op: " (at f 0)))
+    (must! (fx= (string-find body old (fx+ 1 hit)) -1) (cat "ambiguous fault: " (at f 0)))
+    (let ((at-byte (fx+ from hit)))
+      (cat (sub src 0 at-byte) (at f 3) (sub src (fx+ at-byte (len old)) (len src))))))
+
+;; Compile with the normal optimizer, rejecting duplicate bytes independently of
+;; the child tests. Compilation failure or an identical mutant is not a catch.
+(def- plant-build! ((x Tools) (stem str) (src str)) -> (pair str str) (!fs !exec)
+  (let ((als (cat stem ".als")) (obj (cat stem ".o")))
+    (write-file als src)
+    (step! (list (tools-alien x) "--file" als "--target" "x86-64-linux" "-O2" "--allow-fp-simd" "--out-obj" obj))
+    (cons (link! x obj (cat stem ".so")) (sub (step! (list "sha256sum" obj)) 0 64))))
+
+;; Compile the remaining faults and accumulate distinct-object child jobs.
+(def- fault-jobs! ((x Tools) (dir str) (exe str) (src str) (fs (list (tuple str str str str bool)))
+                   (i i64) (hashes (list str)) (acc (list any))) -> (list any) (!fs !exec)
+  (if (null fs) (reverse acc)
+    (let* ((f (car fs)) (m (plant-build! x (cat dir "/mutant" (str i)) (plant src f))))
+      (must! (null (member (cdr m) hashes)) (cat "mutant emitted duplicate object bytes: " (at f 0)))
+      (fault-jobs! x dir exe src (cdr fs) (fx+ i 1) (cons (cdr m) hashes)
+                   (cons (vec (at f 0) (list exe "--fault-child" (car m)) nil "." 120) acc)))))
+
+;; Run a fresh subprocess per byte-distinct mutant and require the no-op to pass.
+(def- faults! ((x Tools) (dir str)) -> i64 (!io !fs !fs-ro !exec !actors !try !dyn)
+  (let* ((src (read-file (tools-src x)))
+         (fs (fault-list))
+         (n (length fs))
+         (exe (car (sys-argv)))
+         (noop (plant-build! x (cat dir "/noop") src))
+         (specs (fault-jobs! x dir exe src fs 0 (list (cdr noop))
+                             (list (vec "noop" (list exe "--fault-child" (car noop)) nil "." 120))))
+         (results (sh/run-parallel 8 specs))
+         (control (car results)))
+    (must! (and (fx= (at control 1) 0) (s/contains (at control 2) "[PASS] fault child"))
+           (cat "unchanged child did not pass: " (at control 2) (at control 3)))
+    (print "[PASS] unchanged no-op survived both arms")
+    (times (i n)
+      (let* ((f (nth i fs)) (r (nth (fx+ i 1) results)) (rc (at r 1)) (out (cat (at r 2) (at r 3))))
+        (must! (or (and (fx= rc 1) (s/contains out "simd_v256_kmeans: ")) (and (at f 4) (fx= rc 139)))
+               (cat "mutant not caught by the expected check: " (at f 0) " rc=" (str rc) " " out))
+        (print (cat "[CAUGHT] " (at f 0)))))
+    (print (cat "[PASS] byte-distinct faults: " (str n) "/" (str n) " caught"))
+    0))
+
+;; Run a mutant on a fresh copy of both paths; no compiler/verifier can kill it.
+(def- fault-child! ((so str)) -> i64 (!io !ffi !dyn)
+  (times (i 2)
+    (let ((a (load-api so (cat "fault child " (if (fx= i 0) "AVX2" "scalar")) i (fx= i 0))))
+      (check-all! a)
+      (unload! a))))
+
+;; ---- Entry ----
+
+;; Require both verifier entry points and an empty undefined list at this opt.
+(def- level! ((x Tools) (dir str) (opt str) (off i64) (wide bool)) -> str (!io !exec !ffi !dyn)
+  (let* ((stem (cat dir "/k" opt)) (so (link! x (compile! x (tools-src x) stem "x86-64-linux" opt) (cat stem ".so"))))
+    (compile! x (tools-src x) (cat stem "-none") "x86-64-none" opt)
+    (print (cat "[PASS] " opt ": strict-unpriv verification and empty nm -u on x86-64-linux and x86-64-none"))
+    (let ((a (load-api so (cat opt (if wide " AVX2" " scalar")) off wide)))
+      (check-all! a)
+      (unload! a))
+    (if wide
+      (let ((a (load-as so "off" (cat opt " scalar") 1 nil)))
+        (check-all! a)
+        (unload! a))
+      0)
+    so))
+
+;; Run the intentional signal tests in a native subprocess so Memcheck can run
+;; the memory suite independently of its emulation of floating-point traps.
+(def- trap-child! ((so str) (probe str) (mode str)) -> i64 (!io !ffi !dyn)
+  (let ((a (load-api so (cat "trap child " mode) (cond ((equal mode "zero") -1) ((equal mode "off") 1) (t 0))
+                     (equal mode "wide"))))
+    (traps! a probe)
+    (unload! a)))
+
+;; Dispatch every case against the process's actual environment decision.
+(def- suite ((x Tools) (dir str)) -> i64 (!io !fs !fs-ro !exec !actors !ffi !try !dyn)
+  (let* ((probe (probe! x dir)) (cpu (host-wide? probe)) (value (env-value "ALIEN_NO_AVX2"))
+         (zero (equal (env-value "ALIEN_V256_ZERO_PROBE") "1")) (off (cond (zero -1) ((disabled? value) 1) (t 0)))
+         (wide (and cpu (fx= off 0))))
+    (cond
+      (zero (print "[SKIP] AVX2 path: ALIEN_V256_ZERO_PROBE=1; require has_avx2 == 0 and run scalar checks"))
+      ((disabled? value) (print (cat "[SKIP] AVX2 path: non-empty ALIEN_NO_AVX2=" (str value) "; run scalar checks")))
+      ((not cpu) (print "[SKIP] AVX2 path: CPU or OS lacks AVX2 + FMA3 + F16C"))
+      (t 0))
+    (level! x dir "-O1" off wide)
+    (level! x dir "-O2" off wide)
+    (let* ((so (level! x dir "-Os" off wide))
+           (mode (cond (zero "zero") (wide "wide") ((fx= off 1) "off") (t "unsupported"))))
+      (print (step! (list (car (sys-argv)) "--traps" so probe mode)))
+      (if wide
+        (progn
+          (print (step! (list (car (sys-argv)) "--traps" so probe "off")))
+          (switch-checks! so cpu))
+        0)
+      (if (equal (env-value "ALIEN_V256_KMEANS_FAULTS") "1")
+        (progn (must! wide "planted faults need the AVX2 arm enabled") (faults! x dir)) 0)
+      (if (equal (env-value "ALIEN_V256_KMEANS_BENCH") "1")
+        (progn (must! wide "benchmark needs the AVX2 arm enabled") (bench-all! so)) 0))
+    (print "[PASS] simd_v256_kmeans")
+    0))
+
+;; Entry point for a suite or a fresh trap subprocess.
+(def main () -> i64 (!io !fs !fs-ro !exec !actors !ffi !try !dyn)
+  (if (not (s/starts-with (ch/host-target) "x86-64-linux"))
+    (progn (print "[SKIP-SUITE] simd_v256_kmeans: x86-64 Linux only") 0)
+    (let* ((args (cdr (sys-argv))) (ld (sh/which "ld")) (nm (sh/which "nm"))
+           (alien (or (env-value "ALIEN") "build/alien")) (verify (or (env-value "ALIEN_IR_VERIFY_BIN") "build/alien-ir-verify")))
+      (no-core!)
+      (cond
+        ((equal (car args) "--traps") (trap-child! (nth 1 args) (nth 2 args) (nth 3 args)))
+        ((equal (car args) "--fault-child") (fault-child! (nth 1 args)))
+        ((not (and (sh/exec-p alien) (sh/exec-p verify) (stringp ld) (stringp nm)))
+         (print "[SKIP-SUITE] simd_v256_kmeans: compiler, verifier, ld or nm not found") 0)
+        (t (sh/with-temp-dir "v256-kmeans" (lambda ((dir str)) -> i64
+             (suite (make-tools alien verify ld nm "ext/ml/rt_aln/cpu/simd/simd_v256_kmeans.als") dir))))))))
