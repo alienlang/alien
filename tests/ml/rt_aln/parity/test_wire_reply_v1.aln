@@ -355,6 +355,7 @@
           "ok 5" " OK 5" "OKAY 5" "ERR" "ERR 5" "ERR 5 0" "ERR 5 0 ERR_X" "ERR 5 0 ERR_X " "ERR 5 0  m" "ERR 5 +0 ERR_X m" "ERR 5 x ERR_X m"
           "ERR -5 0 ERR_X m" "ERR 5 0 ERR-X m" "ERR ERR_X m" "READY a b cpu"))
   (same! tally "no newline" (parsed "OK 5 a b") (list t 5 0 "" "a b"))
+  (same! tally "OK id 0" (parsed "OK 0 x") (list t 0 0 "" "x"))
   (same! tally "spaces belong to the payload" (parsed "OK 5  a ") (list t 5 0 "" " a "))
   (same! tally "batch op" (parsed "ERR 5 -1 BAD_ARGS a b\n") (list nil 5 -1 "BAD_ARGS" "a b")))
 

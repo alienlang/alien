@@ -20,6 +20,11 @@
   (check (cat "expected " code ", got " (str r))
          (and (eq (car r) 'err) (equal (rt/rterr-code (cdr r)) code))))
 
+;; The message shows which limit refused the call.
+(def- expect-limit ((code str) (msg str) (r (pair sym any))) -> i64
+  (expect-err code r)
+  (check (cat "expected " msg ", got " (str r)) (equal (rt/rterr-msg (cdr r)) msg)))
+
 ;; The frozen registry plans IO; the owning executor explicitly applies the plan.
 (def- plan ((r rt/VerbRegistry) (st rt/RtState) (verb str) (args (list str))) -> bulk/IoCommand (!ffi !dyn)
   (value verb (rt/verb-dispatch r st verb args)))
@@ -176,6 +181,7 @@
       (check "BPE expected i32 token IDs" (and (= (get enc "count") 3) (= (ffi-read-i32 buf 0) 22)
                                                 (= (ffi-read-i32 buf 4) 3) (= (ffi-read-i32 buf 8) 10)))
       (check "BPE decode round-trip" (equal (value "decode i32" (cdr (tcall ctx r st "TOK_DECODE" (list id (str h))))) "ababa "))
+      (check "empty encode count 0" (= (get (value "encode empty" (cdr (tcall ctx r st "TOK_ENCODE" (list id "i32" "")))) "count") 0))
       (expect-err "ERR_TOKENIZER_OOV" (cdr (tcall ctx r st "TOK_ENCODE" (list id "i32" "?"))))
       (expect-err "ERR_DTYPE" (cdr (tcall ctx r st "TOK_ENCODE" (list id "f32" "ab"))))
       (write-file mp "a z\n")
@@ -326,6 +332,40 @@
       (value "close distinct merge pairs" (cdr (tcall ctx r st "TOK_CLOSE" (list id))))
       0)))
 
+;; Loads the model n more times and returns the context.
+(def- load-more! ((ctx tok/TokenizerIo) (r rt/VerbRegistry) (st rt/RtState) (paths (list str)) (n i64)) -> tok/TokenizerIo
+  (!ffi !dyn !fs !fs-ro !try)
+  (if (= n 0) ctx
+    (let ((loaded (tcall ctx r st "TOK_LOAD_BPE" paths)))
+      (value "load another BPE" (cdr loaded))
+      (load-more! (car loaded) r st paths (- n 1)))))
+
+;; The largest text, token count, decoded text and number of open tokenizers, and one more of each. A ranked model encodes
+;; the empty text too.
+(def- test-tokenizer-limits ((r rt/VerbRegistry) (st rt/RtState) (dir str)) -> i64 (!ffi !dyn !fs !fs-ro !try)
+  (let* ((vp (cat dir "/limits.json")) (mp (cat dir "/limits.txt")) (paths (list vp mp)) (mib 1048576) (text (s/repeat "a" mib))
+         (_v (write-file vp (cat "{\"a\":1,\"" (s/repeat "a" 4096) "\":2}"))) (_m (write-file mp ""))
+         (loaded (tcall (tok/tokenizer-io-new) r st "TOK_LOAD_BPE" paths)) (ctx (car loaded))
+         (id (str (value "load BPE for limits" (cdr loaded))))
+         (dst (value "token slot" (rt/rt-tensor-alloc! st (rt/DT-I32) (list (+ mib 1)) nil))) (h (str (rt/tensorslot-handle dst)))
+         (big (value "long token slot" (rt/rt-tensor-alloc-from-bytes! st (rt/DT-I32) (list 4097)
+                (cat (s/repeat (cat (bytes-byte 2) (s/repeat (bytes-byte 0) 3)) 4096) (bytes-byte 1) (s/repeat (bytes-byte 0) 3)))))
+         (long-ids (str (rt/tensorslot-handle big))))
+    (check "encode 1 MiB" (= (get (value "encode 1 MiB" (cdr (tcall ctx r st "TOK_ENCODE" (list id "i32" text h)))) "count") mib))
+    (expect-limit "ERR_INVALID_ARG" "text exceeds tokenizer byte limit" (cdr (tcall ctx r st "TOK_ENCODE" (list id "i32" (cat text "a") h))))
+    (check "decode no tokens" (equal (value "decode 0" (cdr (tcall ctx r st "TOK_DECODE" (list id h (str 0))))) ""))
+    (check "decode 1048576 tokens" (equal (value "decode 1048576" (cdr (tcall ctx r st "TOK_DECODE" (list id h (str mib))))) text))
+    (ffi-write-i32 (rt/tensorslot-host-ptr dst) (* 4 mib) 1)
+    (expect-limit "ERR_INVALID_ARG" "token count exceeds slot or decoder limit" (cdr (tcall ctx r st "TOK_DECODE" (list id h (str (+ mib 1))))))
+    (check "decode 16 MiB" (equal (value "decode 16 MiB" (cdr (tcall ctx r st "TOK_DECODE" (list id long-ids (str 4096))))) (s/repeat text 16)))
+    (expect-limit "ERR_INVALID_ARG" "decoded text exceeds byte limit" (cdr (tcall ctx r st "TOK_DECODE" (list id long-ids (str 4097)))))
+    (let* ((full (load-more! ctx r st paths 15)) (more (tcall full r st "TOK_LOAD_BPE" paths)))
+      (expect-limit "ERR_OOM" "tokenizer context is full" (cdr more))
+      (let ((closed (tcall (car more) r st "TOK_CLOSE" (list id))))
+        (value "close one of 16" (cdr closed))
+        (load-more! (car closed) r st paths 1)
+        0))))
+
 ;; The ranked fixture has sparse IDs, binary tokens and competing adjacent pairs.
 (def- test-ranked ((ctx tok/TokenizerIo) (r rt/VerbRegistry) (st rt/RtState) (dir str)) -> i64 (!ffi !dyn !fs !fs-ro !try)
   (let ((path (cat dir "/vocab.tiktoken")))
@@ -344,6 +384,8 @@
              (equal (list (ffi-read-i64 buf 0) (ffi-read-i64 buf 8) (ffi-read-i64 buf 16)
                           (ffi-read-i64 buf 24) (ffi-read-i64 buf 32)) (list 9 4 13 44 999)))
       (check "ranked binary decode round-trip" (equal (value "ranked decode" (cdr (tcall next r st "TOK_DECODE" (list id h "4")))) text))
+      (check "ranked empty encode" (= (get (value "ranked empty" (cdr (tcall next r st "TOK_ENCODE" (list id "i64" "" h)))) "count") 0))
+      (check "ranked empty encode leaves the slot alone" (equal (list (ffi-read-i64 buf 0) (ffi-read-i64 buf 32)) (list 9 999)))
       (expect-err "ERR_TOKENIZER_OOV" (cdr (tcall next r st "TOK_DECODE" (list id h))))
       (expect-err "ERR_INVALID_ARG" (cdr (tcall next r st "TOK_DECODE" (list id h "6"))))
       (expect-err "ERR_INVALID_ARG" (cdr (tcall next r st "TOK_ENCODE" (list id "i32" text h))))
@@ -469,6 +511,7 @@
         (test-mixed-bpe r st dir)
         (test-bpe-id-gap r st dir)
         (test-bpe-spelling-errors r st dir)
+        (test-tokenizer-limits r st dir)
         (test-bpe-pair-keys r st dir)
         (test-vocab-bounds r st dir)
         (test-ranked (test-bpe r st dir) r st dir)
