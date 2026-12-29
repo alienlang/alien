@@ -183,6 +183,8 @@
         (if (not (fx= (at r 0) 0)) (progn (print-err (cat "[FAIL] test_scroll_reducer: shim (rc=" (str (at r 0)) "):\n" (at r 1) (at r 2))) 1)
           (let* ((dec (j/decode (s/trim (at r 1)))) (doc (if (eq (car dec) 'ok) (cdr dec) (error "test_scroll_reducer: bad JSON")))
                  (bare (j/encode (get doc "bare")))
+                 (coverage (if (and (fx= (len (get doc "num")) 2574) (fx= (len (get doc "big")) 2772)) 0
+                             (progn (print-err "[FAIL] test_scroll_reducer: expected 2574 Number and 2772 BigInt cases") 1)))
                  (bad (fx+ (fx+ (check "numbers" (get doc "num") (each want (cases (small-deltas))) 0)
                                 (check "BigInt" (get doc "big") (each want (cases (big-deltas))) 0))
                            (fx+ (fx+ (check "verify" (get doc "verify") (want-verify) 0)
@@ -190,4 +192,4 @@
                                 (fx+ (check "drag" (get doc "drag") (want-drag (moves 600 7 nil) (k/make-collapsestate 960 0 0 0 4000 7 9) nil) 0)
                                      (check "fractional drag" (get doc "frac") (each want-frac (frac-rows)) 0))))))
             (if (not (equal bare "[\"ScrollFeed\",260,true,true,false,40,0,0,0]")) (progn (print-err (cat "[FAIL] test_scroll_reducer: no scroll state: " bare)) 1)
-              (progn (print "[PASS] test_scroll_reducer: no scroll state") (if (fx= bad 0) 0 1)))))))))
+              (progn (print "[PASS] test_scroll_reducer: no scroll state") (if (fx= (fx+ bad coverage) 0) 0 1)))))))))

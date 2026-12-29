@@ -122,7 +122,8 @@
              (cons "AM_PROP_SHEET_DETENT" (p/AM-PROP-SHEET-DETENT))
              (cons "AM_PROP_NAV_TRANSITION" (p/AM-PROP-NAV-TRANSITION))))
          (mem-hdr (read-file "ext/touch/core/am_mem.h")))
-    (fx+ (check-c-const-loop hdr checks 0)
+    (fx+ (check-c-const-loop hdr checks
+                             (chk (fx= (len checks) 55) "exact 55 protocol constant checks"))
          (fx+ (chk (s/contains mem-hdr "AM_I_MOB_MIN (-INT64_C(288230376151711744))")
                    "am_mem.h defines AM_I_MOB_MIN == -2^58")
               (fx+ (chk (s/contains mem-hdr "AM_I_MOB_MAX ( INT64_C(288230376151711743))")

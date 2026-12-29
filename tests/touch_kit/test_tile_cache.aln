@@ -239,11 +239,15 @@
              (bind ((b tc/TileCache) (none (list i64)) (b2 (list i64))) (tc/cache-load cap (reverse saved))
                (bind ((e tc/TileCache) (rest (list i64)))
                      (tc/cache-put (stirred 0 n late b) 9999999 cap (fx* 2 late))
-                 (let* ((parts (not-again (if (null rest) nil (upto-last rest nil)) nil nil)) (again (cdr parts)))
+                 (let* ((parts (not-again (if (null rest) nil (upto-last rest nil)) nil nil)) (again (cdr parts))
+                        (loose (loose-ones n 0 0)))
                    (heaps mode (cdr ns)
                      (if (and (null b1) (null b2) (null none) (in-order? all mode n) (fx= (length all) (fx- n pins))
                               (fx= (tc/cache-count a) pins) (in-order? (car parts) mode n) (rising? again)
-                              (fx= (length (car parts)) (old-ones n 0 0)) (or (null rest) (fx= (tc/cache-bytes e) 0)))
+                              (fx= (length (car parts)) (old-ones n 0 0))
+                              (fx= (length rest) (if (fx= loose 0) 0 (fx+ loose 1)))
+                              (if (fx= loose 0) (fx= (tc/cache-bytes e) cap)
+                                (and (equal (car (reverse rest)) 9999999) (fx= (tc/cache-bytes e) 0))))
                        bad (fx+ bad 1))))))))))))
 ;; All but the last of a list.
 (def- upto-last ((ks (list i64)) (acc (list i64))) -> (list i64)
@@ -253,6 +257,11 @@
   (if (fx= k n) acc
     (old-ones n (fx+ k 1)
       (if (or (fx= (fxmod k 9) 0) (fx= (fxmod k 5) 0) (fx= (fxmod k 7) 0)) acc (fx+ acc 1)))))
+
+;; Count every surviving unpinned tile, including those used again, so a shortened victim list cannot pass.
+(def- loose-ones ((n i64) (k i64) (acc i64)) -> i64
+  (if (fx= k n) acc
+    (loose-ones n (fx+ k 1) (if (or (fx= (fxmod k 9) 0) (fx= (fxmod k 5) 0)) acc (fx+ acc 1)))))
 
 ;; Time of tile k in the hardest layouts for an index by bits: one bit each, all equal, and both ends of the range.
 (def- bit-age ((mode i64) (k i64) (i i64)) -> i64
@@ -312,7 +321,7 @@
                               3000 0) 0) "damaged shards are named and skipped")
                                 (fx+ (fx+ (fx+ (deletion) (replacements)) (fx+ (fx+ (quiet) (edges)) (fx+ (tiny)
                                        (chk (fx= (bits 0 1 0) 0) "keys and times that differ in any one bit"))))
-                                  (fx+ (chk (fx= (heaps 0 (sizes) 0) 0) "a loaded heap drains out of order") (crafted))))))))) 
+                                  (fx+ (chk (and (fx= (len (sizes)) 10) (fx= (heaps 0 (sizes) 0) 0)) "exact 10 heap sizes drain in order") (crafted)))))))))
         (print (if (fx= bad 0) (cat "[PASS] test_tile_cache (" (str n) " operations, "
           (str (tc/cache-count (st-c st))) " tiles at the end, 3000 damaged directories)") "[FAIL] test_tile_cache"))
         (if (fx= bad 0) 0 1)))))
