@@ -1,8 +1,9 @@
-;;; Stateful AmpkWasm open protocol, inference and WASI RGB8 tests. Only JS API calls cross the pipe.
+;;; Stateful AmpkWasm open protocol, inference and WASI RGB8 tests with Alien-owned host callbacks.
 (module wasm_protocol_test
   (import sjson :as j)
   (import str :as s)
-  (export run-wasm-protocol)
+  (import sh :as sh)
+  (export run-wasm-protocol run-host-probe)
 
   ;; Fail with the operation that broke the protocol, not just a vector index.
   (def- chk ((ok bool) (msg str)) -> bool
@@ -11,23 +12,126 @@
   ;; Engine and transport faults carry their own marker: they say nothing about the module under test.
   (def- broken ((msg str)) -> any (error (cat "[ERROR] wasm_engine: " msg)))
 
-  ;; Require the exact loader exception code (zero for success), distinct from raw Wasm return codes.
-  (def- invoke ((h i64) (args (vec any)) (code i64)) -> any !exec
-    (let* ((req (j/encode args))
-           (_ (proc-write h (cat req "\n")))
-           (line (or (proc-read-line h) (broken (cat "EOF after " req))))
+  ;; The driver owns fixture data; the JS boundary stores only immutable scripted descriptor snapshots.
+  (struct Driver (pipe i64) (modules (vec str)) (files (vec str)) (argv (list str)))
+  (struct Descriptor (data str) (sizes (list i64)) (size i64) (chunk i64) (kind i64))
+
+  ;; Resolve fixture bytes in Alien; only browser API inputs cross the JavaScript boundary.
+  (def- source ((h Driver) (src any)) -> str
+    (if (fixnump src) (at (Driver-files h) src) (vector-bytes src 0 nil)))
+
+  ;; Assemble an explicit byte vector without coercing any element in JavaScript.
+  (def- vector-bytes ((v (vec i64)) (i i64) (acc (list str))) -> str
+    (if (fx= i (len v)) (bytes-concat (reverse acc))
+      (vector-bytes v (fx+ i 1) (cons (bytes-byte (at v i)) acc))))
+
+  ;; Convert a small descriptor vector to a proper list, retaining the stat script's exact order.
+  (def- items ((v (vec any)) (i i64)) -> (list any)
+    (if (fx= i (len v)) nil (cons (at v i) (items v (fx+ i 1)))))
+
+  ;; Size fixture bytes in Alien rather than asking the host to construct test results.
+  (def- fixture-sizes ((files (vec str)) (i i64) (acc (!vec i64))) -> (vec i64)
+    (if (fx= i (len files)) acc (fixture-sizes files (fx+ i 1) (put acc i (len (at files i))))))
+
+  ;; Compute short positional reads and memory patches in submission order.
+  (def- pread-patches ((f Descriptor) (ios (vec any)) (i i64) (off i64) (n i64) (acc (list any)))
+    -> (pair i64 (list any))
+    (if (fx= i (len ios)) (cons n (reverse acc))
+      (let* ((io (at ios i)) (want (at io 1)) (chunk (Descriptor-chunk f))
+             (take (if (and (fx>= chunk 0) (fx< chunk want)) chunk want))
+             (data (Descriptor-data f)) (start (fx+ off n))
+             (start (if (fx> start (len data)) (len data) start))
+             (end (if (fx< (fx+ start take) (len data)) (fx+ start take) (len data)))
+             (part (sub data start end)))
+        (pread-patches f ios (fx+ i 1) off (fx+ n (len part))
+          (if (equal part "") acc (cons (vec (at io 0) (octets part 0 (vec-make (len part) 0))) acc))))))
+
+  ;; Scripted stat drift, WASI errno, and hostile mock results are calculated entirely in Alien.
+  (def- callback ((h Driver) (name str) (a (vec any))) -> (vec any)
+    (let ((f (at a 0)))
+      (cond
+        ((equal name "ampk_logits")
+         (vec (at f 0) (vec (vec (at a 2) (octets (bytes-u32 (at f 1)) 0 (vec-make 4 0)))) (j/json-null)))
+        ((equal name "ampk_token_bytes")
+         (vec (if (fx= (at a 2) 0) 0 1)
+              (vec (vec (at a 3) (octets (bytes-u32 (at f 2)) 0 (vec-make 4 0)))
+                   (vec (at a 4) (octets (bytes-u32 (at f 3)) 0 (vec-make 4 0)))) (j/json-null)))
+        ((j/json-null-p f) (vec 8 (vec) (j/json-null)))
+        ((equal name "stat")
+         (let* ((sizes (items (get f "sizes") 0)) (size (if (null sizes) (get f "size") (car sizes)))
+                (data (bytes-concat (list (s/repeat (bytes-byte 0) 16) (bytes-byte (get f "kind"))
+                                         (s/repeat (bytes-byte 0) 15) (bytes-u64 size) (s/repeat (bytes-byte 0) 24)))))
+           (vec 0 (vec (vec (at a 1) (octets data 0 (vec-make 64 0))))
+                (map "sizes" (apply vec (cdr sizes)) "size" size))))
+        ((equal name "pread")
+         (let* ((desc (make-Descriptor (source h (get f "src")) nil (get f "size") (get f "chunk") (get f "kind")))
+                (r (pread-patches desc (at a 1) 0 (at a 2) 0 nil)) (n (bytes-u32 (car r))))
+           (vec 0 (apply vec (append (cdr r) (list (vec (at a 3) (octets n 0 (vec-make 4 0)))))) (j/json-null))))
+        (t (broken (cat "unknown callback " name))))))
+
+  ;; Reconcile synchronous Wasm host callbacks before accepting the final loader result.
+  (def- reply ((h Driver) (req str)) -> (vec any) !exec
+    (let* ((line (or (proc-read-line (Driver-pipe h)) (broken (cat "EOF after " req))))
            (dec (j/decode line))
-           (res (cdr dec))
-           (_ (if (and (eq (car dec) 'ok) (vecp res) (fx= (len res) 2) (fixnump (at res 0))) t
-                (broken (cat "malformed reply to " req ": " line)))))
-      (chk (equal (at res 0) code) (cat req " expected loader code " (str code) ", got " line))
+           (res (cdr dec)))
+      (cond
+        ((and (eq (car dec) 'ok) (vecp res) (fx= (len res) 3) (equal (at res 0) "callback"))
+         (let ((name (at res 1)) (args (at res 2)))
+           (if (and (equal name "ampk_token_bytes") (not (fixnump (at args 2))))
+             ;; Complete the rejected call and consume its final reply before raising the mismatch.
+             ;; Otherwise closing stdin strands the synchronous callback and falsely faults the engine.
+             (progn
+               (proc-write (Driver-pipe h) (cat (j/encode (vec 1 (vec) (j/json-null))) "\n"))
+               (reply h req)
+               (error (cat "[FAIL] wasm_protocol: " req " produced non-integer token id: " (j/encode args))))
+             (progn
+               (proc-write (Driver-pipe h) (cat (j/encode (callback h name args)) "\n"))
+               (reply h req)))))
+        ((and (eq (car dec) 'ok) (vecp res) (fx= (len res) 2) (fixnump (at res 0))) res)
+        (t (broken (cat "malformed reply to " req ": " line))))))
+
+  ;; Transform test commands without changing public API arguments or expected exception codes.
+  (def- wire-args ((h Driver) (args (vec any))) -> (vec any)
+    (let ((name (at args 0)))
+      (cond
+        ((equal name "instantiate")
+         (let* ((kind (at args 1)) (m (Driver-modules h))
+                (mods (cond ((equal kind "wasi") (map "simd128" (at m 2)))
+                            ((equal kind "both") (map "simd128" (at m 0) "relaxed" (at m 1)))
+                            ((equal kind "simd") (map "simd128" (at m 0)))
+                            (t (map "simd128" kind)))))
+           (vec "instantiate" mods (at args 2) (equal kind "wasi"))))
+        ((and (equal name "open") (fx> (len args) 3))
+         (let* ((data (source h (at args 1))) (p (at args 3))
+                (mut (bytes-concat (list (sub data 0 p) (bytes-byte (fxxor (byte data p) 255))
+                                         (sub data (fx+ p 1) (len data))))))
+           (vec "open" (octets mut 0 (vec-make (len mut) 0)) (at args 2))))
+        (t args))))
+
+  ;; Require the exact loader exception code, distinct from raw Wasm return codes.
+  (def- invoke ((h Driver) (args (vec any)) (code i64)) -> any !exec
+    (let* ((req (j/encode (wire-args h args))) (_ (proc-write (Driver-pipe h) (cat req "\n"))) (res (reply h req)))
+      (chk (equal (at res 0) code) (cat req " expected loader code " (str code) ", got " (j/encode res)))
       (at res 1)))
 
-  ;; Return a successful JS call's raw value, including typed array snapshots.
-  (def- call ((h i64) (args (vec any))) -> any !exec (invoke h args 0))
+  ;; Keep module selection, corruption, descriptor registration and fixture sizing out of JavaScript.
+  (def- call ((h Driver) (args (vec any))) -> any !exec
+    (let ((name (at args 0)))
+      (cond
+        ((equal name "fd")
+         (let* ((data (source h (at args 2))) (chunk (if (fx> (len args) 4) (at args 4) -1))
+                (kind (if (fx> (len args) 5) (at args 5) 4))
+                (f (map "src" (at args 2) "sizes" (at args 3) "size" (len data) "chunk" chunk "kind" kind)))
+           (invoke h (vec "fd" (at args 1) f) 0)))
+        ((equal name "sizes") (fixture-sizes (Driver-files h) 0 (vec-make (len (Driver-files h)) 0)))
+        ((equal name "tokenBytes")
+         (let ((bytes (invoke h args 0)))
+           (chk (mapp bytes) (cat (j/encode args) " returned a non-byte-array payload"))
+           (len bytes)))
+        (t (invoke h args 0)))))
 
   ;; Require an exact value without coercing null, booleans or missing numbers to zero.
-  (def- expect ((h i64) (args (vec any)) (want any)) -> bool !exec
+  (def- expect ((h Driver) (args (vec any)) (want any)) -> bool !exec
     (let ((got (call h args)))
       (chk (equal got want) (cat (str args) " returned " (str got) ", expected " (str want)))))
 
@@ -38,7 +142,7 @@
           (t (c-text v (fx+ i 1) (cons (bytes-byte (at v i)) acc)))))
 
   ;; Require the exact code and message of the ampk_err at ep. Every message fits in 96 bytes.
-  (def- expect-err ((h i64) (ep i64) (code i64) (msg str)) -> bool !exec
+  (def- expect-err ((h Driver) (ep i64) (code i64) (msg str)) -> bool !exec
     (let* ((e (call h (vec "words" ep 2))) (got (c-text (call h (vec "read" (at e 1) 96)) 0 nil)))
       (chk (and (fx= (at e 0) code) (equal got msg))
            (cat "error " (str (at e 0)) " '" got "', expected " (str code) " '" msg "'"))))
@@ -64,7 +168,7 @@
           (bytes-concat (list (sub b 0 p) (bytes-byte 5) (uleb (len limits)) limits (sub b end (len b))))))))
 
   ;; Exercise both hostile mock pointers and all JS number range checks.
-  (def- pointer-guards ((h i64)) -> bool !exec
+  (def- pointer-guards ((h Driver)) -> bool !exec
     (call h (vec "mock" -2147483648 4 131070 8))
     (invoke h (vec "logits") 2)
     (invoke h (vec "tokenBytes" "NaN") 1)
@@ -80,8 +184,68 @@
     (invoke h (vec "reset" -1) 1)
     t)
 
+  ;; Sort padding before forceTier and send exactly 4096 bytes ending in the UTF-8 lead byte.
+  ;; The follow-up write starts with its continuation byte, so a read-local decoder corrupts the option.
+  (def- transport-guards ((h Driver)) -> bool !exec
+    (let* ((text (cat (bytes-byte 195) (bytes-byte 169)))
+           (base (j/encode (vec "_writeOpts" (map "a-padding" "" "forceTier" text))))
+           (lead (s/index-of base text))
+           (_ (chk (and (fx>= lead 0) (fx< lead 4095)) "UTF-8 probe lead offset"))
+           (o (map "a-padding" (s/repeat "x" (fx- 4095 lead)) "forceTier" text))
+           (req (j/encode (vec "_writeOpts" o))))
+      (chk (and (fx= (byte req 4095) 195) (fx= (byte req 4096) 169)) "UTF-8 probe must straddle byte 4096")
+      (proc-write (Driver-pipe h) (sub req 0 4096))
+      (proc-write (Driver-pipe h) (cat (sub req 4096 (len req)) "\n"))
+      (chk (equal (reply h req) (vec 0 0)) (cat req " returned a bad UTF-8 probe result"))
+      (expect h (vec "read" 288 3) (vec 195 169 0))))
+
+  ;; An incomplete request must fail even when the decoder alone holds its final bytes.
+  (def- eof-cases ((argv (list str)) (cases (list str))) -> bool !exec
+    (if (null cases) t
+      (let ((r (sh/exec-cmd argv (car cases))))
+        (chk (and (not (fx= (at r 0) 0)) (equal (at r 1) "") (s/contains (at r 2) "truncated request"))
+             (cat "truncated request accepted or misclassified: " (s/bytes-to-hex (car cases)) " " (at r 2)))
+        (eof-cases argv (cdr cases)))))
+
+  ;; Distinguish clean EOF from partial ASCII and partial two- and four-byte UTF-8 requests.
+  (def- eof-guards ((h Driver)) -> bool !exec
+    (let ((r (sh/exec-cmd (Driver-argv h) "")))
+      (chk (and (fx= (at r 0) 0) (equal (at r 1) "") (equal (at r 2) "")) "clean transport EOF"))
+    (eof-cases (Driver-argv h)
+      (list (bytes-byte 195) (cat (bytes-byte 240) (bytes-byte 159) (bytes-byte 152))
+            (cat "[\"mock\",\"" (bytes-byte 195)) "[\"mock\"]")))
+
+  ;; Check the migrated host's descriptor snapshots, multi-iovec chunks, EOF and errno independently.
+  (def- descriptor-guards ((h Driver)) -> bool !exec
+    (call h (vec "fd" 90 (vec 97 98 99 100 101 102 103 104) (vec 9 10) 3 4))
+    (expect h (vec "wasi" "fd_filestat_get" 90 1024) 0)
+    (expect h (vec "words" 1056 2) (vec 9 0))
+    (expect h (vec "read" 1040 1) (vec 4))
+    (expect h (vec "wasi" "fd_filestat_get" 90 1024) 0)
+    (expect h (vec "words" 1056 2) (vec 10 0))
+    (expect h (vec "wasi" "fd_filestat_get" 90 1024) 0)
+    (expect h (vec "words" 1056 2) (vec 10 0))
+    (call h (vec "store" 2048 3072))
+    (call h (vec "store" 2052 5))
+    (call h (vec "store" 2056 3080))
+    (call h (vec "store" 2060 4))
+    (call h (vec "fill" 3072 16 165))
+    (expect h (vec "wasi" "fd_pread" 90 2048 2 (map "i64" 1) 2112) 0)
+    (expect h (vec "u32" 2112) 6)
+    (expect h (vec "read" 3072 5) (vec 98 99 100 165 165))
+    (expect h (vec "read" 3080 4) (vec 101 102 103 165))
+    (expect h (vec "wasi" "fd_pread" 90 2048 2 (map "i64" 6) 2112) 0)
+    (expect h (vec "u32" 2112) 2)
+    (expect h (vec "read" 3072 3) (vec 103 104 100))
+    (expect h (vec "read" 3080 4) (vec 101 102 103 165))
+    (expect h (vec "wasi" "fd_pread" 91 2048 2 (map "i64" 0) 2112) 8)
+    (expect h (vec "wasi" "fd_pread" 999 2147483632 4 (map "i64" 0) 2112) 8)
+    (expect h (vec "u32" 2112) 2)
+    (expect h (vec "wasi" "fd_filestat_get" 91 1024) 8)
+    (expect h (vec "words" 1056 2) (vec 10 0)))
+
   ;; Probe the actual engine and reject missing, imported, multiple and memory64 declarations.
-  (def- features ((h i64)) -> str !exec
+  (def- features ((h Driver)) -> str !exec
     (let* ((tier (call h (vec "tier")))
            (init (call h (vec "extent"))))
       (chk (or (equal tier "relaxed") (equal tier "simd128")) (cat "detectWasmTier: " tier))
@@ -107,13 +271,13 @@
       tier))
 
   ;; Instance control block and staging addresses, plus the text fixture's byte length.
-  (struct Session (h i64) (ctl i64) (stage i64) (size i64))
+  (struct Session (h Driver) (ctl i64) (stage i64) (size i64))
 
   ;; Use the same explicit 256 MiB ceiling for browser and WASI opens.
   (def- options () -> (map str any) (map "memoryCeiling" 268435456))
 
   ;; Bind a fresh instance, preserving the detected engine and selected module as separate checks.
-  (def- start ((h i64) (kind str) (tier str) (n i64)) -> Session !exec
+  (def- start ((h Driver) (kind str) (tier str) (n i64)) -> Session !exec
     (let ((info (call h (vec "instantiate" kind (put (options) "forceModule" tier)))))
       (chk (equal (at info 2) (if (equal tier "relaxed") "wasm_relaxed" "wasm_simd128")) "wrong module")
       (make-Session h (at info 0) (at info 1) n)))
@@ -128,7 +292,7 @@
   (def- policies ((rt Session)) -> bool !exec
     (let* ((h (Session-h rt)) (b (Session-ctl rt)) (p (Session-stage rt)) (n (Session-size rt))
            (bad (put (options) "metalProfilePolicy" 2)) (end (fx- (call h (vec "memoryBytes")) 32)))
-      ;; The Cold C ABI accepts null capacity pointers, and only writes one word for a nonnull pointer.
+      ;; The ampk_wasm.c adapter accepts null capacity pointers and writes one word for nonnull pointers.
       (let ((cap (fx+ b 256)))
         (call h (vec "store" (fx+ cap 4) 165))
         (expect h (vec "wasm" "wasm_ctl_buf" 0) b)
@@ -298,7 +462,7 @@
       t))
 
   ;; Instantiate ws with its memory capped at `bytes`.
-  (def- capped ((h i64) (ws str) (opts (map str any)) (bytes i64)) -> any (!exec !fs !fs-ro)
+  (def- capped ((h Driver) (ws str) (opts (map str any)) (bytes i64)) -> any (!exec !fs !fs-ro)
     (let ((path (cat ws ".capped")))
       (write-file path (cap-memory (read-file ws) 8 (fx/ bytes 65536)))
       (call h (vec "instantiate" path opts))))
@@ -474,23 +638,23 @@
                 (fxand m 4294967295)))))
 
   ;; Tokenize the native oracle's prompt, preserving special tokens.
-  (def- tokens ((h i64)) -> (vec i64) !exec
+  (def- tokens ((h Driver)) -> (vec i64) !exec
     (let ((ids (call h (vec "tokenize" "hello hi 1234'S jeho<|eot_id|>" t))))
       (chk (fx> (len ids) 0) "tokenize produced no tokens")
       ids))
 
   ;; Hash raw logit words before any decode can mutate the view.
-  (def- prefill ((h i64) (ids (vec i64)) (want str)) -> bool !exec
+  (def- prefill ((h Driver) (ids (vec i64)) (want str)) -> bool !exec
     (call h (vec "prefill" ids))
     (let ((got (digest (call h (vec "logits")) 0 3421674724 2216829733)))
       (chk (equal got want) (cat "prefill logit hash " got " != " want))))
 
   ;; Keep decode order explicit across the two stateful calls.
-  (def- decode-two ((h i64)) -> (vec i64) !exec
+  (def- decode-two ((h Driver)) -> (vec i64) !exec
     (let* ((cmd (vec "decode" (map "temperature" 0))) (a (call h cmd)) (b (call h cmd))) (vec a b)))
 
   ;; Assert budget accounting, zero-growth inference and retained high-water reuse on each browser tier.
-  (def- browser ((h i64) (tier str) (sizes (vec i64)) (want str)) -> str !exec
+  (def- browser ((h Driver) (tier str) (sizes (vec i64)) (want str)) -> str !exec
     (let ((rt (start h "both" tier (at sizes 0))))
       (policies rt)
       (reject-meta-tail rt)
@@ -550,7 +714,7 @@
       (expect h (vec "read" (fx- ptr 16) 784) (octets want 0 (vec-make 784 0)))))
 
   ;; Simulate stat drift, short reads, malformed images, truncation after stat and a byte-exact successful load.
-  (def- wasi ((h i64) (n i64) (want str)) -> bool !exec
+  (def- wasi ((h Driver) (n i64) (want str)) -> bool !exec
     (let* ((rt (start h "wasi" "simd128" n)) (b (Session-ctl rt)) (mp (fx+ b 228)) (ep (fx+ b 64)))
       (expect h (vec "_writeOpts" (options)) b)
       (call h (vec "fd" 11 0 (vec n) 4096 3))
@@ -583,8 +747,11 @@
         t)))
 
   ;; Compare actual decoded tokens across all supported tiers and report unavailable relaxed SIMD explicitly.
-  (def- exercise ((h i64) (ws str) (want str)) -> (pair i64 str) (!exec !fs !fs-ro)
+  (def- exercise ((h Driver) (ws str) (want str)) -> (pair i64 str) (!exec !fs !fs-ro)
     (pointer-guards h)
+    (transport-guards h)
+    (eof-guards h)
+    (descriptor-guards h)
     (let* ((tier (features h)) (sizes (call h (vec "sizes")))
            (rt (start h ws "simd128" (at sizes 0)))
            (_files (file-open-guards rt))
@@ -599,15 +766,37 @@
       (cons (if has-rel 0 2) (cat "[PASS] wasm_protocol: detected=" tier " simd128(" simd ") relaxed(" rel
                                   ") wasi(hash=" want " + RGB8 ingress guards) 0-grow"))))
 
-  ;; Always reap the engine. Its exit status outranks any assertion: tag 1 is a mismatch from a clean engine,
-  ;; tag 3 an abnormal exit, EOF, malformed reply or transport error.
-  (def run-wasm-protocol ((eng str) (shim str) (loader str) (ws str) (wr str) (ww str)
-                          (lp str) (want str) (vp str) (ep str)) -> (pair i64 str) (!exec !fs !fs-ro !try)
-    (let* ((h (proc-spawn (list eng shim loader ws wr ww lp vp ep)))
-           (tr (xa-try (lambda () (exercise h ws want)))) (rc (proc-wait h))
-           (why (if (eq (at tr 0) 'ok) "" (str (at tr 1)))))
+  ;; A clean engine's assertion is a mismatch; abnormal exit, EOF and malformed framing remain engine faults.
+  (def- outcome ((tr (vec any)) (rc i64)) -> (pair i64 str)
+    (let ((why (if (eq (at tr 0) 'ok) "" (str (at tr 1)))))
       (cond ((not (fx= rc 0)) (cons 3 (cat "[ERROR] wasm_engine: exit " (str rc) " " why)))
             ((eq (at tr 0) 'ok) (at tr 1))
             ((s/starts-with why "[FAIL] wasm_protocol:") (cons 1 why))
             ((s/starts-with why "[ERROR] wasm_engine:") (cons 3 why))
-            (t (cons 3 (cat "[ERROR] wasm_engine: " why)))))))
+            (t (cons 3 (cat "[ERROR] wasm_engine: " why))))))
+
+  ;; Isolate host regressions for planted-fault checks without requiring a package or a production model.
+  (def run-host-probe ((eng str) (shim str) (loader str) (kind str)) -> (pair i64 str) (!exec !try)
+    (let* ((argv (list eng shim loader)) (pipe (proc-spawn argv))
+           (h (make-Driver pipe (vec) (vec) argv))
+           (tr (xa-try (lambda ()
+                        (call h (vec "mock" -2147483648 4 131070 8))
+                        (cond ((equal kind "transport") (transport-guards h))
+                              ((equal kind "eof") (eof-guards h))
+                              ((equal kind "descriptor") (descriptor-guards h))
+                              ((equal kind "pointer") (invoke h (vec "tokenBytes" "NaN") 1))
+                              (t (broken (cat "unknown host probe " kind))))
+                        (cons 0 (cat "[PASS] wasm host probe: " kind)))))
+           (rc (proc-wait pipe)))
+      (outcome tr rc)))
+
+  ;; Always reap the engine, including when a fixture read fails before the protocol starts.
+  (def run-wasm-protocol ((eng str) (shim str) (loader str) (ws str) (wr str) (ww str)
+                          (lp str) (want str) (vp str) (ep str)) -> (pair i64 str) (!exec !fs !fs-ro !try)
+    (let* ((argv (list eng shim loader ws wr ww lp vp ep)) (pipe (proc-spawn argv))
+           (tr (xa-try (lambda ()
+                        (let ((h (make-Driver pipe (vec ws wr ww)
+                                   (vec (read-file lp) (read-file vp) (read-file ep)) argv)))
+                          (exercise h ws want)))))
+           (rc (proc-wait pipe)))
+      (outcome tr rc))))

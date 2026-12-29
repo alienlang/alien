@@ -79,6 +79,54 @@
     (if (fx= fails 0) (print "[PASS] wasm harness rejection rules: valid control and all four fault shapes") nil)
     fails))
 
+;; Require exact host-probe tags and request diagnostics, not merely a nonzero engine exit.
+(def- check-host-case ((eng str) (shim str) (loader str) (kind str) (tag i64) (reason str) (label str))
+  -> i64 (!io !exec !try)
+  (let ((r (wpt/run-host-probe eng shim loader kind)))
+    (if (and (fx= (car r) tag) (s/contains (cdr r) reason))
+      (progn (print (cat "[PASS] wasm host probe " label ": tag " (str tag))) 0)
+      (progn (print-err (cat "[FAIL] wasm host probe " label ": expected tag " (str tag)
+                            " with " reason ", got tag " (str (car r)) " " (cdr r))) 1))))
+
+;; Run every normal host-probe kind through the real shim, independently of the Wasm toolchain.
+(def- check-host-kinds ((eng str) (kinds (list str))) -> i64 (!io !exec !try)
+  (if (null kinds) 0
+    (fx+ (check-host-case eng (input-of "driver") (input-of "loader") (car kinds) 0
+                         (cat "[PASS] wasm host probe: " (car kinds)) (car kinds))
+         (check-host-kinds eng (cdr kinds)))))
+
+;; Mutate only private copies, and reject source drift instead of silently running an unmodified control.
+(def- host-mutant ((src str) (dst str) (old str) (new str)) -> str (!fs !fs-ro)
+  (let ((text (or (tc/mutate-source (read-file src) old new) (error (cat "host mutation drift: " old)))))
+    (write-file dst text)
+    dst))
+
+;; Loader range-check and wrong-value faults must be tag 1; real shim faults and broken framing are tag 3.
+(def- check-host-faults ((eng str) (dir str)) -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((shim (input-of "driver")) (loader (input-of "loader"))
+         (range (host-mutant loader (cat dir "/range.cjs") "vI32(id,'token id')" "id"))
+         (value (host-mutant loader (cat dir "/value.cjs") "    return b;\n  }" "    return b+1;\n  }"))
+         (fault (host-mutant shim (cat dir "/fault.mjs") "const view = () => rt._dv();"
+                             "const view = () => { throw new Error('planted shim fault'); };"))
+         (frame (host-mutant shim (cat dir "/frame.mjs") "emit([0, value]);" "emit(['broken', value]);")))
+    (fx+ (fx+ (check-host-case eng shim range "pointer" 1
+                              "[FAIL] wasm_protocol: [\"tokenBytes\",\"NaN\"] produced non-integer token id"
+                              "loader range fault")
+              (check-host-case eng shim value "transport" 1 "[FAIL] wasm_protocol: [\"_writeOpts\","
+                               "loader value fault"))
+         (fx+ (check-host-case eng fault loader "descriptor" 3 "[ERROR] wasm_engine: exit"
+                              "real shim fault")
+              (check-host-case eng frame loader "pointer" 3 "[ERROR] wasm_engine: malformed reply to [\"mock\","
+                               "malformed two-value frame")))))
+
+;; Each installed engine must pass all controls and kill both loader mutants with the exact mismatch tag.
+(def- check-host-engine ((name str) (dir str)) -> i64 (!io !fs !fs-ro !exec !try)
+  (let ((eng (sh/which name)))
+    (if (null eng) (tc/skip (cat "wasm host probes under " name ": " name " not found"))
+      (let* ((scratch (cat dir "/host-" name)) (_ (sh/mkdir-p scratch))
+             (fails (check-host-kinds eng (list "transport" "eof" "descriptor" "pointer"))))
+        (if (fx= fails 0) (check-host-faults eng scratch) fails)))))
+
 ;; Convert one original check group's packed tally to the canonical worker counters.
 (def- check-counts ((tally i64)) -> (pair i64 i64)
   (cons (tc/fails-of tally) (tc/skips-of tally)))
@@ -657,125 +705,131 @@
 
 ;; Build the three tiers and check the unmodified protocol before running caller mutations.
 (def- suite ((dir str) (jobs i64)) -> i64 (!io !fs !fs-ro !exec !actors !try)
-  (let* ((f-art (fx+ (check-harness-rejections dir)
-                     (fx+ (fx+ (check-artifacts) (session-driver-checks dir)) (wwa/self-test-wasm-audit))))
+  (let* ((f-host (fx+ (check-host-engine "node" dir) (check-host-engine "bun" dir)))
+         (f-art (fx+ f-host
+                     (fx+ (check-harness-rejections dir)
+                          (fx+ (fx+ (check-artifacts) (session-driver-checks dir)) (wwa/self-test-wasm-audit)))))
          (cl (tc/find-wasm-clang dir))
          (ld (tc/find-wasm-ld)))
-    (if (or (null cl) (null ld))
-      (let* ((s0 (tc/skip "wasm import audit: wasm32 clang or wasm-ld not found"))
-             (s1 (tc/skip "wasm single memory.grow audit: wasm32 clang or wasm-ld not found"))
-             (s2 (tc/skip "wasm protocol + E2E under node: wasm32 clang or wasm-ld not found"))
-             (s3 (tc/skip "wasm protocol + E2E under bun: wasm32 clang or wasm-ld not found"))
-             (s4 (tc/skip "XXH64 leaf wasm32: wasm32 clang or wasm-ld not found"))
-             (tot (fx+ (fx+ f-art (fx+ s0 s1)) (fx+ (fx+ s2 s3) s4))))
-        (if (fx> (tc/fails-of tot) 0)
-          (progn (print-err "[FAIL] wasm: artifact check failed") 1)
-          (progn (print (cat "[PASS-WITH-SKIPS] wasm: " (cat (str (tc/skips-of tot))
-              " skipped check(s) above are NOT verified"))) 0)))
-      (let* ((jobs-dir dir)
-             (protocol (mwb/protocol-obj dir))
-             (f-fl (list "-ffunction-sections" "-fdata-sections" "-msimd128"))
-             (simd (wasm-text-spec))
-             (s-specs (compile-specs cl simd f-fl nil jobs-dir "s"))
-             ;; The relaxed tier is a second object of the SIMD128 tier's source, the only one with -mrelaxed-simd.
-             (r-specs (append (compile-specs cl (list (car simd)) (append f-fl (list "-mrelaxed-simd")) t jobs-dir "rt")
-                             (compile-specs cl simd f-fl t jobs-dir "r")))
-             (compiled (sh/run-parallel jobs (append s-specs r-specs)))
-             (s-results (split-results compiled (len s-specs) nil))
-             (c-s (compiled-objects s-specs (car s-results) nil))
-             (c-r (compiled-objects r-specs (cdr s-results) nil))
-             (ws (cat dir "/ampk_text_simd128.wasm"))
-             (wf (cat dir "/ampk_protocol_test.wasm"))
-             (wr (cat dir "/ampk_text_relaxed.wasm"))
-             (ww (cat dir "/ampk_wasi_text.wasm"))
-             (lbase (append (list "--no-entry" "--gc-sections" "--strip-all" "--compress-relocations" "-O2")
-                            (cons (tc/wasm-fp-obj dir)
-                                  (tc/runtime-leaves (input-of "open-native") "wasm32-none" dir nil))))
-             (e10r (let ((ce (or (cdr c-s) (cdr c-r))))
-                     (if (null ce) (tc/build-e10-leaves-pfx "wasm32-none" "text" dir "wasm_") (cons ce nil))))
-             (e10w (cdr e10r))
-             (s-objs (append (car c-s) (cons protocol e10w)))
-             (r-objs (append (car c-r) (cons protocol e10w)))
-             (ls (if (fx= (at (car e10r) 0) 0)
-                   (sh/exec-cmd (cons ld (append lbase (append (wasm-exports) (append (list "-o" ws) s-objs)))) "")
-                   (car e10r)))
-             (lr (if (fx= (at ls 0) 0)
-                   (sh/exec-cmd (cons ld (append lbase (append (wasm-exports) (append (list "-o" wr) r-objs)))) "")
-                   ls))
-             (lw (if (fx= (at lr 0) 0)
-                   (sh/exec-cmd (cons ld (append lbase
-                                  (append (append (wasm-exports) (list "--export=ampk_wasi_open_fd"
-                                      "--export=ampk_wasi_load_image_rgb8"))
-                                                         (append (list "-o" ww) s-objs)))) "")
-                   lr))
-             (lf (if (fx= (at lw 0) 0)
-                   (sh/exec-cmd (cons ld (append lbase (protocol-exports) (list "-o" wf) s-objs)) "")
-                   lw)))
-        (if (not (fx= (at lf 0) 0))
-          (progn (print-err (cat "[FAIL] wasm build/link: " (at lf 2))) 1)
-          (let* ((f-mg (fx+ (check-wasm-imports ws wr ww) (check-single-mem-grow ws wr ww)))
-                 (l-res (build-llama-fixture dir))
-                 (vp (cat dir "/wasm_vision.ampk"))
-                 (ep (cat dir "/wasm_extras.ampk"))
-                 (_ (write-file vp (fl/vision-package)))
-                 (_ (write-file ep (fl/extras-package)))
-                 (nh (if (car l-res) (compute-native-hash dir (cdr l-res)) (cons nil (cdr l-res)))))
-            (if (not (car nh))
-              (progn (print-err (cat "[FAIL] wasm fixture/oracle setup: " (cdr nh))) 1)
-              (let* ((nd (sh/which "node"))
-                     (f-go (if (null nd)
-                             0
-                             (let* ((js
-                                 (cat "const M=require('./ext/ml_mobile/ampk_wasm_loader.js');const mem=new"
-                                      " WebAssembly.Memory({initial:1});const i=new"
-                                      " M.AmpkInstance({exports:{memory:mem,ampk_wasm_ctl_buf:()=>0,ampk_wasm_s"
-                                      "tage:()=>1024}},'wasm_simd128',1<<20);const ord=[];let v=7;const o={get"
-                                      " memoryCeiling(){ord.push('mc');return 1<<18;},get"
-                                      " maxCtx(){ord.push('ctx');return v;},get backend(){ord.push('be');return"
-                                      " 0;},get marginBytes(){ord.push('mg');v=99;return 0;},get"
-                                      " disableAvailCheck(){ord.push('da');return false;},get"
-                                      " disableThreadPinning(){ord.push('dp');return false;},get"
-                                      " maxInput(){ord.push('mi');return 0;},get"
-                                      " forceTier(){ord.push('ft');return undefined;},get"
-                                      " metalProfilePolicy(){ord.push('mp');return 1;}};i._writeOpts(o);const"
-                                      " dv=new DataView(mem.buffer);const"
-                                      " got=dv.getUint32(4,true),mp=dv.getUint32(48,true);let"
-                                      " k=0,err=0;try{i._writeOpts({get metalProfilePolicy(){return"
-                                      " [1,1,0.5][k++]??0;}});}catch(e){err=e.code;}if(got!==7||mp!==1||err!==1"
-                                      "||ord.join(',')!=='mc,mc,ctx,be,mg,mg,da,dp,mi,ft,mp,mp,mp,mp,mp,mp'){co"
-                                      "nsole.error('bad',got,mp,err,ord);process.exit(1);}"))
-                                    (r (sh/exec-cmd (list nd "-e" js) "")))
-                               (if (fx= (at r 0) 0)
-                                 (progn (print "[PASS] wasm loader _writeOpts getter evaluation order") 0)
-                                 (progn (print-err (cat "[FAIL] wasm loader _writeOpts order: " (at r 2))) 1)))))
-                     (replay-args (list wf wr ww (cdr l-res) (cdr nh) vp ep))
-                     (specs (if (fx= jobs 1) nil
-                              (list (h/worker-job (car (sys-argv)) dir "node" replay-args 1 1 "wasm protocol + E2E under node:")
-                                    (h/worker-job (car (sys-argv)) dir "bun" replay-args 1 1 "wasm protocol + E2E under bun:")
-                                    (h/worker-job (car (sys-argv)) dir "xxh64" (list cl ld) 1 1 "XXH64 leaf"))))
-                     (ready (if (null specs) nil (h/run-workers jobs specs)))
-                     (f-private (if (null specs) 0 (check-replay-isolation wf)))
-                     (f-nd (if (null specs) (run-js-engine "node" nd wf wr ww (cdr l-res) (cdr nh) vp ep)
-                             (replay-count dir (car specs) (car ready))))
-                     (f-bn (if (null specs) (run-js-engine "bun" (sh/which "bun") wf wr ww (cdr l-res) (cdr nh) vp ep)
-                             (replay-count dir (cadr specs) (cadr ready))))
-                     (mut (if (or (null nd) (not (fx= (tc/fails-of f-nd) 0)))
-                            (tc/skip "wasm caller mutants: passing Node protocol required")
-                            (let* ((base (append lbase (protocol-exports)))
-                                   (margs (list wr ww (cdr l-res) (cdr nh) vp ep))
-                                   (gate (run-open-jobs "canary" jobs jobs-dir wf cl ld base s-objs margs
-                                                          (len (gate-canaries)) "kill-gate canaries")))
-                              (if (fx= gate 0)
-                                (run-open-jobs "mutant" jobs jobs-dir wf cl ld base s-objs margs
-                                               (len (open-faults)) "caller mutants killed")
-                                gate))))
-                     (f-xh (if (null specs) (xh/wasm dir cl ld)
-                             (replay-tail dir (cddr specs) (cddr ready))))
-                     (tot (fx+ (fx+ mut f-xh) (fx+ (fx+ f-art (fx+ f-go f-private)) (fx+ f-mg (fx+ f-nd f-bn)))))
-                     (fails (tc/fails-of tot))
-                     (skips (tc/skips-of tot)))
-                (cond
-                  ((fx> fails 0) (print-err (cat "[FAIL] wasm: " (cat (str fails) " check(s) failed"))) 1)
-                  ((fx> skips 0) (print (cat "[PASS-WITH-SKIPS] wasm: " (cat (str skips)
-                      " skipped check(s) above are NOT verified"))) 0)
-                  (t (print "[PASS] wasm: all checks passed, 0 skipped") 0))))))))))
+    (cond
+      ((fx> (tc/fails-of f-host) 0)
+       (progn (print-err "[FAIL] wasm: host probe checks failed") 1))
+      ((or (null cl) (null ld))
+       (let* ((s0 (tc/skip "wasm import audit: wasm32 clang or wasm-ld not found"))
+              (s1 (tc/skip "wasm single memory.grow audit: wasm32 clang or wasm-ld not found"))
+              (s2 (tc/skip "wasm protocol + E2E under node: wasm32 clang or wasm-ld not found"))
+              (s3 (tc/skip "wasm protocol + E2E under bun: wasm32 clang or wasm-ld not found"))
+              (s4 (tc/skip "XXH64 leaf wasm32: wasm32 clang or wasm-ld not found"))
+              (tot (fx+ (fx+ f-art (fx+ s0 s1)) (fx+ (fx+ s2 s3) s4))))
+         (if (fx> (tc/fails-of tot) 0)
+           (progn (print-err "[FAIL] wasm: artifact check failed") 1)
+           (progn (print (cat "[PASS-WITH-SKIPS] wasm: " (cat (str (tc/skips-of tot))
+               " skipped check(s) above are NOT verified"))) 0))))
+      (t
+       (let* ((jobs-dir dir)
+              (protocol (mwb/protocol-obj dir))
+              (f-fl (list "-ffunction-sections" "-fdata-sections" "-msimd128"))
+              (simd (wasm-text-spec))
+              (s-specs (compile-specs cl simd f-fl nil jobs-dir "s"))
+              ;; The relaxed tier is a second object of the SIMD128 tier's source, the only one with -mrelaxed-simd.
+              (r-specs (append (compile-specs cl (list (car simd)) (append f-fl (list "-mrelaxed-simd")) t jobs-dir "rt")
+                              (compile-specs cl simd f-fl t jobs-dir "r")))
+              (compiled (sh/run-parallel jobs (append s-specs r-specs)))
+              (s-results (split-results compiled (len s-specs) nil))
+              (c-s (compiled-objects s-specs (car s-results) nil))
+              (c-r (compiled-objects r-specs (cdr s-results) nil))
+              (ws (cat dir "/ampk_text_simd128.wasm"))
+              (wf (cat dir "/ampk_protocol_test.wasm"))
+              (wr (cat dir "/ampk_text_relaxed.wasm"))
+              (ww (cat dir "/ampk_wasi_text.wasm"))
+              (lbase (append (list "--no-entry" "--gc-sections" "--strip-all" "--compress-relocations" "-O2")
+                             (cons (tc/wasm-fp-obj dir)
+                                   (tc/runtime-leaves (input-of "open-native") "wasm32-none" dir nil))))
+              (e10r (let ((ce (or (cdr c-s) (cdr c-r))))
+                      (if (null ce) (tc/build-e10-leaves-pfx "wasm32-none" "text" dir "wasm_") (cons ce nil))))
+              (e10w (cdr e10r))
+              (s-objs (append (car c-s) (cons protocol e10w)))
+              (r-objs (append (car c-r) (cons protocol e10w)))
+              (ls (if (fx= (at (car e10r) 0) 0)
+                    (sh/exec-cmd (cons ld (append lbase (append (wasm-exports) (append (list "-o" ws) s-objs)))) "")
+                    (car e10r)))
+              (lr (if (fx= (at ls 0) 0)
+                    (sh/exec-cmd (cons ld (append lbase (append (wasm-exports) (append (list "-o" wr) r-objs)))) "")
+                    ls))
+              (lw (if (fx= (at lr 0) 0)
+                    (sh/exec-cmd (cons ld (append lbase
+                                   (append (append (wasm-exports) (list "--export=ampk_wasi_open_fd"
+                                       "--export=ampk_wasi_load_image_rgb8"))
+                                                          (append (list "-o" ww) s-objs)))) "")
+                    lr))
+              (lf (if (fx= (at lw 0) 0)
+                    (sh/exec-cmd (cons ld (append lbase (protocol-exports) (list "-o" wf) s-objs)) "")
+                    lw)))
+         (if (not (fx= (at lf 0) 0))
+           (progn (print-err (cat "[FAIL] wasm build/link: " (at lf 2))) 1)
+           (let* ((f-mg (fx+ (check-wasm-imports ws wr ww) (check-single-mem-grow ws wr ww)))
+                  (l-res (build-llama-fixture dir))
+                  (vp (cat dir "/wasm_vision.ampk"))
+                  (ep (cat dir "/wasm_extras.ampk"))
+                  (_ (write-file vp (fl/vision-package)))
+                  (_ (write-file ep (fl/extras-package)))
+                  (nh (if (car l-res) (compute-native-hash dir (cdr l-res)) (cons nil (cdr l-res)))))
+             (if (not (car nh))
+               (progn (print-err (cat "[FAIL] wasm fixture/oracle setup: " (cdr nh))) 1)
+               (let* ((nd (sh/which "node"))
+                      (f-go (if (null nd)
+                              0
+                              (let* ((js
+                                  (cat "const M=require('./ext/ml_mobile/ampk_wasm_loader.js');const mem=new"
+                                       " WebAssembly.Memory({initial:1});const i=new"
+                                       " M.AmpkInstance({exports:{memory:mem,ampk_wasm_ctl_buf:()=>0,ampk_wasm_s"
+                                       "tage:()=>1024}},'wasm_simd128',1<<20);const ord=[];let v=7;const o={get"
+                                       " memoryCeiling(){ord.push('mc');return 1<<18;},get"
+                                       " maxCtx(){ord.push('ctx');return v;},get backend(){ord.push('be');return"
+                                       " 0;},get marginBytes(){ord.push('mg');v=99;return 0;},get"
+                                       " disableAvailCheck(){ord.push('da');return false;},get"
+                                       " disableThreadPinning(){ord.push('dp');return false;},get"
+                                       " maxInput(){ord.push('mi');return 0;},get"
+                                       " forceTier(){ord.push('ft');return undefined;},get"
+                                       " metalProfilePolicy(){ord.push('mp');return 1;}};i._writeOpts(o);const"
+                                       " dv=new DataView(mem.buffer);const"
+                                       " got=dv.getUint32(4,true),mp=dv.getUint32(48,true);let"
+                                       " k=0,err=0;try{i._writeOpts({get metalProfilePolicy(){return"
+                                       " [1,1,0.5][k++]??0;}});}catch(e){err=e.code;}if(got!==7||mp!==1||err!==1"
+                                       "||ord.join(',')!=='mc,mc,ctx,be,mg,mg,da,dp,mi,ft,mp,mp,mp,mp,mp,mp'){co"
+                                       "nsole.error('bad',got,mp,err,ord);process.exit(1);}"))
+                                     (r (sh/exec-cmd (list nd "-e" js) "")))
+                                (if (fx= (at r 0) 0)
+                                  (progn (print "[PASS] wasm loader _writeOpts getter evaluation order") 0)
+                                  (progn (print-err (cat "[FAIL] wasm loader _writeOpts order: " (at r 2))) 1)))))
+                      (replay-args (list wf wr ww (cdr l-res) (cdr nh) vp ep))
+                      (specs (if (fx= jobs 1) nil
+                               (list (h/worker-job (car (sys-argv)) dir "node" replay-args 1 1 "wasm protocol + E2E under node:")
+                                     (h/worker-job (car (sys-argv)) dir "bun" replay-args 1 1 "wasm protocol + E2E under bun:")
+                                     (h/worker-job (car (sys-argv)) dir "xxh64" (list cl ld) 1 1 "XXH64 leaf"))))
+                      (ready (if (null specs) nil (h/run-workers jobs specs)))
+                      (f-private (if (null specs) 0 (check-replay-isolation wf)))
+                      (f-nd (if (null specs) (run-js-engine "node" nd wf wr ww (cdr l-res) (cdr nh) vp ep)
+                              (replay-count dir (car specs) (car ready))))
+                      (f-bn (if (null specs) (run-js-engine "bun" (sh/which "bun") wf wr ww (cdr l-res) (cdr nh) vp ep)
+                              (replay-count dir (cadr specs) (cadr ready))))
+                      (mut (if (or (null nd) (not (fx= (tc/fails-of f-nd) 0)))
+                             (tc/skip "wasm caller mutants: passing Node protocol required")
+                             (let* ((base (append lbase (protocol-exports)))
+                                    (margs (list wr ww (cdr l-res) (cdr nh) vp ep))
+                                    (gate (run-open-jobs "canary" jobs jobs-dir wf cl ld base s-objs margs
+                                                           (len (gate-canaries)) "kill-gate canaries")))
+                               (if (fx= gate 0)
+                                 (run-open-jobs "mutant" jobs jobs-dir wf cl ld base s-objs margs
+                                                (len (open-faults)) "caller mutants killed")
+                                 gate))))
+                      (f-xh (if (null specs) (xh/wasm dir cl ld)
+                              (replay-tail dir (cddr specs) (cddr ready))))
+                      (tot (fx+ (fx+ mut f-xh) (fx+ (fx+ f-art (fx+ f-go f-private)) (fx+ f-mg (fx+ f-nd f-bn)))))
+                      (fails (tc/fails-of tot))
+                      (skips (tc/skips-of tot)))
+                 (cond
+                   ((fx> fails 0) (print-err (cat "[FAIL] wasm: " (cat (str fails) " check(s) failed"))) 1)
+                   ((fx> skips 0) (print (cat "[PASS-WITH-SKIPS] wasm: " (cat (str skips)
+                       " skipped check(s) above are NOT verified"))) 0)
+                   (t (print "[PASS] wasm: all checks passed, 0 skipped") 0)))))))))))
