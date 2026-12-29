@@ -1,0 +1,241 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
+;;; Exports covered: os.vault_pq_access PQ-MAX-EP (1 row), PQ-MAX-ACTIVE (1 row),
+;;; PQ-MAX-TOMBS (1 row), PQ-MAX-QUOTA (1 row), PQ-ROLE-PROPOSE (1 row),
+;;; PQ-ROLE-VOTE (1 row), os-vlt-pq-flag-p (4 rows), os-vlt-pq-genesis-ok
+;;; (15 rows), os-vlt-pq-wrap-ok (21 rows), os-vlt-pq-sig-ok (20 rows),
+;;; os-vlt-pq-epoch-transition-ok (64 rows), os-vlt-pq-quorum-finalize-ok
+;;; (24 rows), os-vlt-pq-epoch-accept-ok (13 rows), os-vlt-pq-fork-rotate-ok
+;;; (17 rows); os.vault_v2_access os-vlt-v2-import-ok (59 rows),
+;;; os-vlt-v2-export-ok (12 rows), os-vlt-v2-restore-ok (45 rows),
+;;; os-vlt-v2-hw-unlock-ok (58 rows), os-vlt-v2-pass-only-allowed-p (4 rows),
+;;; os-vlt-v2-passkey-uv1-admit-ok (32 rows), os-vlt-v2-passkey-uv1-sign-ok
+;;; (17 rows), os-vlt-v2-sync-wire-admit-ok (43 rows),
+;;; os-vlt-v2-sync-merge-pick (13 rows), os-vlt-v2-group-op-ok (27 rows),
+;;; os-vlt-v2-group-ctrl-recv-ok (45 rows).
+;;; Exports not called: none.
+;;; Not covered: os-vlt-pq-epoch-transition-ok: prev-ep 0 lower bound redundant
+;;; via prev-min-ep bounds; os-vlt-pq-epoch-transition-ok: next-min-ep 0 lower
+;;; bound redundant via min equality; os-vlt-pq-quorum-finalize-ok: parent-active
+;;; 1 lower bound implied by majority and voter chain; os-vlt-pq-quorum-finalize-ok:
+;;; valid-distinct-signers 0 lower bound implied by continuing voters;
+;;; os-vlt-v2-import-ok: repl-cnt 192 upper bound via add coupling;
+;;; os-vlt-v2-import-ok: sync-enr 1 own-res equals own-quota via add bound;
+;;; os-vlt-v2-hw-unlock-ok: sc-prev 4294967295 upper bound via counter order;
+;;; os-vlt-v2-hw-unlock-ok: sc-new 0 lower bound via counter order;
+;;; os-vlt-v2-group-ctrl-recv-ok: cur-ep 0 lower bound via valid-id chain;
+;;; os-vlt-v2-group-ctrl-recv-ok: par-ep 4503599627370495 upper bound via branch equalities;
+;;; os-vlt-v2-group-ctrl-recv-ok: par-ep 0 lower bound via branch equalities;
+;;; os-vlt-v2-group-ctrl-recv-ok: follower cur-ep 1 lower bound via branch equalities.
+;;; This Not covered list names known gaps and may not be exhaustive.
+
+(import mt_test_helpers :only (tally3-check))
+(import pe :as pe)
+(import result :as res)
+(import sh :as sh)
+(import str :as s)
+(import win64_parity_harness :as h)
+
+;; Programs of this suite and the number of LABEL=VALUE lines each prints before `complete`.
+(def- programs () -> (list (pair str i64))
+  (list (cons "pq_fix" 184) (cons "v2_fix" 355)))
+
+;; Names of the programs.
+(def- names-of ((ps (list (pair str i64)))) -> (list str) (if (null ps) nil (cons (car (car ps)) (names-of (cdr ps)))))
+
+;; Lines that program `name` must print before `complete`, or -1 for one that the suite does not know.
+(def- lines-of ((ps (list (pair str i64))) (name str)) -> i64
+  (cond ((null ps) -1) ((equal (car (car ps)) name) (cdr (car ps))) (t (lines-of (cdr ps) name))))
+
+;; Label of one transcript line, the text before its first `=`.
+(def- first-word ((line str)) -> str
+  (let ((eq (string-find line "=" 0)))
+    (if (fx< eq 0) line (sub line 0 eq))))
+
+;; Labels of every check line of out, without the closing `complete` line.
+(def- actual-labels ((lines (list str))) -> (list str)
+  (if (null lines) nil (cons (first-word (car lines)) (actual-labels (cdr lines)))))
+
+;; First k elements of xs, in order.
+(def- take-lines ((xs (list str)) (k i64)) -> (list str)
+  (if (or (null xs) (fx<= k 0)) nil (cons (car xs) (take-lines (cdr xs) (fx- k 1)))))
+
+;; True when out has exactly the expected labels, each once, and no other line. It prints both sets otherwise.
+(def- labels-once? ((out str) (name str)) -> bool !io
+  (let* ((ls (s/split-str out "\n")) (n (len ls)) (body (actual-labels (take-lines ls (fx- n 2)))) (got (s/sort-strings body)) (want (labels-of name)))
+    (if (equal got want) t
+      (progn (print (cat "    want labels " (str want) " but got " (str got))) nil))))
+
+;; True when out ends with `complete` and has exactly want lines before it. It prints a wrong number.
+(def- known-lines? ((out str) (want i64)) -> bool !io
+  (let ((n (fx- (len (s/split-str out "\n")) 2)) (end "\ncomplete\n"))
+    (if (and (fx= n want) (fx= (string-find out end 0) (fx- (len out) (len end)))) t
+      (progn (print (cat "    want " (str want) " lines and then `complete`, got " (str n) " lines or another end")) nil))))
+
+;; Split text on newline, dropping one trailing empty element from the final newline.
+(def- split-lines ((text str)) -> (list str)
+  (let ((xs (s/split-str text "\n")))
+    (if (and (pairp xs) (equal (car (reverse xs)) "")) (reverse (cdr (reverse xs))) xs)))
+
+;; Error when rows repeats a label, else "". Duplicates in the expected table fail closed.
+(def- dup-in-want-loop ((rows (list (pair str str))) (seen (map str bool))) -> str
+  (if (null rows) ""
+    (let ((k (car (car rows))))
+      (if (has seen k) (cat "duplicate label in expected table: " k)
+        (dup-in-want-loop (cdr rows) (put seen k t))))))
+
+(def- dup-in-want ((rows (list (pair str str)))) -> str (dup-in-want-loop rows (map)))
+
+;; Compare actual lines against the expected table position by position.
+(def- check-ordered-loop ((lines (list str)) (want (list (pair str str))) (pos i64)) -> str
+  (cond
+    ((null lines)
+     (if (null want) ""
+       (cat "missing rows: got " (str pos) " expected more " (str (len want)) " lines")))
+    ((null want)
+     (cat "extra rows: more lines than expected, first extra " (car lines)))
+    (t
+     (let* ((line (car lines)) (eq (string-find line "=" 0))
+            (k (if (fx< eq 0) line (sub line 0 eq)))
+            (v (if (fx< eq 0) "" (sub line (fx+ eq 1) (len line))))
+            (wk (car (car want))) (wv (cdr (car want))))
+       (cond
+         ((fx< eq 0) (cat "malformed row: " line))
+         ((not (equal k wk)) (cat "wrong order at row " (str pos) ": got label " k " want " wk))
+         ((not (equal v wv)) (cat "wrong value for " k ": got=" v " want=" wv))
+         (t (check-ordered-loop (cdr lines) (cdr want) (fx+ pos 1))))))))
+
+;; Strict ordered checker: duplicate labels in want fail, length mismatch fails,
+;; and every LABEL=VALUE line must equal want at the same position.
+(def- check-ordered ((text str) (want (list (pair str str)))) -> str
+  (let ((dup (dup-in-want want)))
+    (cond
+      ((not (equal dup "")) dup)
+      ((not (s/ends-with text "\ncomplete\n"))
+       "missing trailing complete line")
+      (t
+       (check-ordered-loop (split-lines (sub text 0 (fx- (len text) 9))) want 0)))))
+
+;; Four negative controls proving the ordered checker rejects dup, short, extra and wrong rows.
+(def- self-dup? () -> bool
+  (let ((want (list (cons "a" "1") (cons "b" "2") (cons "a" "1"))))
+    (s/starts-with (check-ordered "a=1\nb=2\ncomplete\n" want) "duplicate label in expected table:")))
+(def- self-short? () -> bool
+  (let ((want (list (cons "a" "1") (cons "b" "2"))))
+    (s/starts-with (check-ordered "a=1\ncomplete\n" want) "missing rows:")))
+(def- self-extra? () -> bool
+  (let ((want (list (cons "a" "1") (cons "b" "2"))))
+    (s/starts-with (check-ordered "a=1\nb=2\nc=3\ncomplete\n" want) "extra rows:")))
+(def- self-wrong? () -> bool
+  (let ((want (list (cons "a" "1") (cons "b" "2"))))
+    (s/starts-with (check-ordered "a=1\nb=9\ncomplete\n" want) "wrong value for b:")))
+
+;; Expected LABEL=VALUE tables kept in this file (not imported by the fixtures).
+(def- expected-for ((name str)) -> (list (pair str str))
+  (cond
+    ((equal name "pq_fix") (list (cons "pq.const-max-ep" "4503599627370495") (cons "pq.const-max-active" "16") (cons "pq.const-max-tombs" "64") (cons "pq.const-max-quota" "192") (cons "pq.const-role-propose" "1") (cons "pq.const-role-vote" "2") (cons "pq.flag-0" "yes") (cons "pq.flag-1" "yes") (cons "pq.flag-2" "no") (cons "pq.flag-neg1" "no") (cons "pq.gen-ok" "yes") (cons "pq.gen-epoch1" "no") (cons "pq.gen-min1" "no") (cons "pq.gen-has0" "no") (cons "pq.gen-enf0" "no") (cons "pq.gen-active0" "no") (cons "pq.gen-active2" "no") (cons "pq.gen-tomb1" "no") (cons "pq.gen-frozen1" "no") (cons "pq.gen-halt1" "no") (cons "pq.gen-pop0" "no") (cons "pq.gen-wrap0" "no") (cons "pq.gen-commit0" "no") (cons "pq.gen-rcpt0" "no") (cons "pq.gen-persist0" "no") (cons "pq.wrap-ok" "yes") (cons "pq.wrap-ep0" "yes") (cons "pq.wrap-ep-maxm1" "yes") (cons "pq.wrap-ep-max" "no") (cons "pq.wrap-ep-neg1" "no") (cons "pq.wrap-act0" "no") (cons "pq.wrap-act2" "no") (cons "pq.wrap-rev1" "no") (cons "pq.wrap-eph31" "no") (cons "pq.wrap-eph33" "no") (cons "pq.wrap-x0" "no") (cons "pq.wrap-ek0" "no") (cons "pq.wrap-ct1087" "no") (cons "pq.wrap-ct1089" "no") (cons "pq.wrap-nonce11" "no") (cons "pq.wrap-nonce13" "no") (cons "pq.wrap-wrapped47" "no") (cons "pq.wrap-wrapped49" "no") (cons "pq.wrap-tr0" "no") (cons "pq.wrap-aead0" "no") (cons "pq.wrap-commit0" "no") (cons "pq.sig-r1n0-ok" "yes") (cons "pq.sig-r2n0-ok" "yes") (cons "pq.sig-r1n1-ok" "yes") (cons "pq.sig-r2n1-ok" "yes") (cons "pq.sig-role0" "no") (cons "pq.sig-role3" "no") (cons "pq.sig-npq2" "no") (cons "pq.sig-npq-neg1" "no") (cons "pq.sig-act0" "no") (cons "pq.sig-rev1" "no") (cons "pq.sig-dom0" "no") (cons "pq.sig-ed0" "no") (cons "pq.sig-n1-mldsa0" "no") (cons "pq.sig-pk1951" "no") (cons "pq.sig-pk1953" "no") (cons "pq.sig-sig3308" "no") (cons "pq.sig-sig3310" "no") (cons "pq.sig-ctx0" "no") (cons "pq.sig-mldsa0" "no") (cons "pq.sig-n0-garbage-ok" "yes") (cons "pq.tr-mig2-ok" "yes") (cons "pq.tr-mig0-ok" "yes") (cons "pq.tr-mig1-ok" "yes") (cons "pq.tr-rev-ok" "yes") (cons "pq.tr-uuid0" "no") (cons "pq.tr-prev-neg1" "no") (cons "pq.tr-next-eq-prev" "no") (cons "pq.tr-next-plus2" "no") (cons "pq.tr-ep-lastgood" "yes") (cons "pq.tr-ep-firstbad" "no") (cons "pq.tr-rev2" "no") (cons "pq.tr-prevmin-neg1" "no") (cons "pq.tr-prevmin-over" "no") (cons "pq.tr-nextmin-neg1" "no") (cons "pq.tr-nextmin-over" "no") (cons "pq.tr-min-mismatch0" "no") (cons "pq.tr-min-mismatch1" "no") (cons "pq.tr-prevmin-eq-ok" "yes") (cons "pq.tr-nextmin-eq-ok" "yes") (cons "pq.tr-digest0" "no") (cons "pq.tr-phad2" "no") (cons "pq.tr-prevpq2" "no") (cons "pq.tr-haspq0" "no") (cons "pq.tr-npq2" "no") (cons "pq.tr-pq-10" "no") (cons "pq.tr-pfrozen2" "no") (cons "pq.tr-nfrozen2" "no") (cons "pq.tr-frozen-10" "no") (cons "pq.tr-frozen-latch-a" "no") (cons "pq.tr-frozen-latch-b" "no") (cons "pq.tr-frozen-latch-ok" "yes") (cons "pq.tr-p0-next1" "no") (cons "pq.tr-p0-prev1" "no") (cons "pq.tr-p0-class0" "no") (cons "pq.tr-p1-next0" "no") (cons "pq.tr-p1-keys0" "no") (cons "pq.tr-prop0" "no") (cons "pq.tr-active0" "no") (cons "pq.tr-active17" "no") (cons "pq.tr-active16" "yes") (cons "pq.tr-tomb-neg1" "no") (cons "pq.tr-tomb65" "no") (cons "pq.tr-tomb64" "yes") (cons "pq.tr-enroll-neg1" "no") (cons "pq.tr-enroll17" "no") (cons "pq.tr-key-neg1" "no") (cons "pq.tr-key17" "no") (cons "pq.tr-minq-neg1" "no") (cons "pq.tr-total-neg1" "no") (cons "pq.tr-total193" "no") (cons "pq.tr-total192" "yes") (cons "pq.tr-pop0" "no") (cons "pq.tr-uq0" "no") (cons "pq.tr-rm0" "no") (cons "pq.tr-cov0" "no") (cons "pq.tr-hyb0" "no") (cons "pq.tr-revwrap1" "no") (cons "pq.tr-rcpt0" "no") (cons "pq.tr-ped0" "no") (cons "pq.tr-pmldsa0" "no") (cons "pq.tr-pmldsa-ign-ok" "yes") (cons "pq.q-ok0" "yes") (cons "pq.q-ok1" "yes") (cons "pq.q-pa0" "no") (cons "pq.q-pa17" "no") (cons "pq.q-pa1-ok" "yes") (cons "pq.q-pa16-ok" "yes") (cons "pq.q-valid-neg1" "no") (cons "pq.q-valid-over" "no") (cons "pq.q-valid-eqpa-ok" "yes") (cons "pq.q-valid-half-no" "no") (cons "pq.q-valid-half-ok" "yes") (cons "pq.q-cont0" "no") (cons "pq.q-cont-over" "no") (cons "pq.q-cont-eq-ok" "yes") (cons "pq.q-dup1" "no") (cons "pq.q-rev1" "no") (cons "pq.q-lookup0" "no") (cons "pq.q-dom0" "no") (cons "pq.q-ppq2" "no") (cons "pq.q-npq2" "no") (cons "pq.q-pq-10" "no") (cons "pq.q-ed0" "no") (cons "pq.q-n1-m0" "no") (cons "pq.acc-ok" "yes") (cons "pq.acc-did0-ok" "yes") (cons "pq.acc-did0-vote1-ok" "yes") (cons "pq.acc-uuid0" "no") (cons "pq.acc-next-bad" "no") (cons "pq.acc-pa0" "no") (cons "pq.acc-dup1" "no") (cons "pq.acc-mywrap0" "no") (cons "pq.acc-state0" "no") (cons "pq.acc-did2" "no") (cons "pq.acc-vote0" "no") (cons "pq.acc-noconf0" "no") (cons "pq.acc-halt1" "no") (cons "pq.fork-ok" "yes") (cons "pq.fork-old0" "no") (cons "pq.fork-valid0" "no") (cons "pq.fork-fresh0" "no") (cons "pq.fork-ep1" "no") (cons "pq.fork-min1" "no") (cons "pq.fork-has0" "no") (cons "pq.fork-pq0" "no") (cons "pq.fork-active0" "no") (cons "pq.fork-tomb1" "no") (cons "pq.fork-frozen1" "no") (cons "pq.fork-halt1" "no") (cons "pq.fork-pop0" "no") (cons "pq.fork-wrap0" "no") (cons "pq.fork-commit0" "no") (cons "pq.fork-rcpt0" "no") (cons "pq.fork-persist0" "no") (cons "pq.tr-prevmin-neg1-rev" "no") (cons "pq.tr-enroll16-ok" "yes") (cons "pq.tr-key16-ok" "yes") (cons "pq.q-prevpq-neg1" "no")))
+    ((equal name "v2_fix") (list (cons "v2.imp-ok0" "yes") (cons "v2.imp-ok1" "yes") (cons "v2.imp-dom18" "no") (cons "v2.imp-dom20" "no") (cons "v2.imp-untr1" "no") (cons "v2.imp-unlocked0" "no") (cons "v2.imp-inb0" "no") (cons "v2.imp-inb1-ok" "yes") (cons "v2.imp-inb-max-ok" "yes") (cons "v2.imp-inb-over" "no") (cons "v2.imp-repl-neg1" "no") (cons "v2.imp-repl193" "no") (cons "v2.imp-repl0-ok" "yes") (cons "v2.imp-repl191-ok" "yes") (cons "v2.imp-repl192-no" "no") (cons "v2.imp-local-neg1" "no") (cons "v2.imp-local65" "no") (cons "v2.imp-local0-ok" "yes") (cons "v2.imp-local64-ok" "yes") (cons "v2.imp-ownres-neg1" "no") (cons "v2.imp-ownres193" "no") (cons "v2.imp-ownquota-neg1" "no") (cons "v2.imp-ownquota193" "no") (cons "v2.imp-add0" "no") (cons "v2.imp-add1-ok" "yes") (cons "v2.imp-add192-ok" "yes") (cons "v2.imp-add193" "no") (cons "v2.imp-add-eq-ok" "yes") (cons "v2.imp-add-over" "no") (cons "v2.imp-sync2" "no") (cons "v2.imp-sync1-res-over" "no") (cons "v2.imp-sync1-add-over" "no") (cons "v2.imp-sync1-add-eq-ok" "yes") (cons "v2.imp-kinds0" "no") (cons "v2.imp-del0" "no") (cons "v2.imp-rv0" "no") (cons "v2.imp-ru0" "no") (cons "v2.imp-rcd17" "no") (cons "v2.imp-rcd19" "no") (cons "v2.imp-rtk6" "no") (cons "v2.imp-rtk8" "no") (cons "v2.imp-ro127" "no") (cons "v2.imp-ro129" "no") (cons "v2.imp-ram0" "no") (cons "v2.imp-rdm0" "no") (cons "v2.imp-rbe0" "no") (cons "v2.imp-rle0" "no") (cons "v2.imp-rde0" "no") (cons "v2.imp-rdec0" "no") (cons "v2.imp-nm0" "no") (cons "v2.imp-nmmax-ok" "yes") (cons "v2.imp-nmmax1" "no") (cons "v2.imp-nm-eq-rexp-ok" "yes") (cons "v2.imp-nm-over-rexp" "no") (cons "v2.imp-rexp0" "no") (cons "v2.exp-ok" "yes") (cons "v2.exp-dom18" "no") (cons "v2.exp-untr1" "no") (cons "v2.exp-unlocked0" "no") (cons "v2.exp-enc0" "no") (cons "v2.exp-kdf0" "no") (cons "v2.exp-nonexp0" "no") (cons "v2.exp-tcb0" "no") (cons "v2.exp-cmteq0" "no") (cons "v2.exp-ro255" "no") (cons "v2.exp-ro257" "no") (cons "v2.exp-rv0" "no") (cons "v2.res-ok1" "yes") (cons "v2.res-ok2" "yes") (cons "v2.res-dom18" "no") (cons "v2.res-untr1" "no") (cons "v2.res-m1v0" "no") (cons "v2.res-m2v1" "no") (cons "v2.res-m0" "no") (cons "v2.res-m3" "no") (cons "v2.res-store0" "no") (cons "v2.res-pw0" "no") (cons "v2.res-pw129" "no") (cons "v2.res-pw1-ok" "yes") (cons "v2.res-pw128-ok" "yes") (cons "v2.res-inb0" "no") (cons "v2.res-inb-over" "no") (cons "v2.res-inb-max-ok" "yes") (cons "v2.res-aead0" "no") (cons "v2.res-kdf0" "no") (cons "v2.res-tcb0" "no") (cons "v2.res-repl192-add0-ok" "yes") (cons "v2.res-add0-ok" "yes") (cons "v2.res-add193" "no") (cons "v2.res-sync1-ok" "yes") (cons "v2.res-sync2" "no") (cons "v2.res-kinds0" "no") (cons "v2.res-del0" "no") (cons "v2.res-ro1023" "no") (cons "v2.res-ro1025" "no") (cons "v2.hw-ok" "yes") (cons "v2.hw-nm-neg1" "no") (cons "v2.hw-nm-max" "no") (cons "v2.hw-nm-maxm1-ok" "yes") (cons "v2.hw-nm0-ok" "yes") (cons "v2.hw-boff-neg1" "no") (cons "v2.hw-boff-over" "no") (cons "v2.hw-boff-eq-ok" "yes") (cons "v2.hw-fstrk-neg1" "no") (cons "v2.hw-fstrk1001" "no") (cons "v2.hw-fstrk0-ok" "yes") (cons "v2.hw-fstrk1000-ok" "yes") (cons "v2.hw-plen0" "no") (cons "v2.hw-plen129" "no") (cons "v2.hw-plen1-ok" "yes") (cons "v2.hw-plen128-ok" "yes") (cons "v2.hw-kdf0" "no") (cons "v2.hw-aid0" "no") (cons "v2.hw-aid-lad" "no") (cons "v2.hw-aidmax-ok" "yes") (cons "v2.hw-aidmax1" "no") (cons "v2.hw-ast0" "no") (cons "v2.hw-au0" "no") (cons "v2.hw-beq0" "no") (cons "v2.hw-leq0" "no") (cons "v2.hw-deq0" "no") (cons "v2.hw-ieveq0" "no") (cons "v2.hw-bgeq0" "no") (cons "v2.hw-vgeq0" "no") (cons "v2.hw-digeq0" "no") (cons "v2.hw-ds0" "no") (cons "v2.hw-vs1" "no") (cons "v2.hw-vs2-ok" "yes") (cons "v2.hw-vs3" "no") (cons "v2.hw-qs1" "no") (cons "v2.hw-fro1" "no") (cons "v2.hw-fact0" "no") (cons "v2.hw-sig0" "no") (cons "v2.hw-up0" "no") (cons "v2.hw-uv0" "no") (cons "v2.hw-chal0" "no") (cons "v2.hw-rpeq0" "no") (cons "v2.hw-prf31" "no") (cons "v2.hw-prf33" "no") (cons "v2.hw-cstrict2" "no") (cons "v2.hw-scprev-neg1" "no") (cons "v2.hw-scprev-over" "no") (cons "v2.hw-scprev-max-no" "no") (cons "v2.hw-scnew-neg1" "no") (cons "v2.hw-scnew-over" "no") (cons "v2.hw-c0-00-ok" "yes") (cons "v2.hw-c0-01-ok" "yes") (cons "v2.hw-c0-55-no" "no") (cons "v2.hw-c0-56-ok" "yes") (cons "v2.hw-c1-56-ok" "yes") (cons "v2.hw-c1-55-no" "no") (cons "v2.hw-c1-00-no" "no") (cons "v2.passonly-0" "yes") (cons "v2.passonly-1" "no") (cons "v2.passonly-neg1" "no") (cons "v2.passonly-2" "no") (cons "v2.adm-ok" "yes") (cons "v2.adm-dom18" "no") (cons "v2.adm-untr1" "no") (cons "v2.adm-agent1" "no") (cons "v2.adm-unlocked0" "no") (cons "v2.adm-cred8" "no") (cons "v2.adm-cred10" "no") (cons "v2.adm-cdj0" "no") (cons "v2.adm-rp0" "no") (cons "v2.adm-uvv0" "no") (cons "v2.adm-uvu0" "no") (cons "v2.adm-uvboot0" "no") (cons "v2.adm-uvcdom18" "no") (cons "v2.adm-uvcdom20" "no") (cons "v2.adm-uvlep0" "no") (cons "v2.adm-uvlep-ne" "no") (cons "v2.adm-uvrp0" "no") (cons "v2.adm-uvts0" "no") (cons "v2.adm-now0" "no") (cons "v2.adm-ts-over" "no") (cons "v2.adm-diff-max-ok" "yes") (cons "v2.adm-diff-over" "no") (cons "v2.adm-scope0" "no") (cons "v2.adm-scope2" "no") (cons "v2.adm-maxu0" "no") (cons "v2.adm-maxu2" "no") (cons "v2.adm-sc-neg1" "no") (cons "v2.adm-sc-max" "no") (cons "v2.adm-sc-maxm1-ok" "yes") (cons "v2.adm-ro2047" "no") (cons "v2.adm-ro2049" "no") (cons "v2.sign-ok" "yes") (cons "v2.sign-unlocked0" "no") (cons "v2.sign-lep0" "no") (cons "v2.sign-lep-ne" "no") (cons "v2.sign-ts0" "no") (cons "v2.sign-now0" "no") (cons "v2.sign-ts-over" "no") (cons "v2.sign-diff-max-ok" "yes") (cons "v2.sign-diff-over" "no") (cons "v2.sign-cas0" "no") (cons "v2.sign-credeq0" "no") (cons "v2.sign-old-neg1" "no") (cons "v2.sign-old-max" "no") (cons "v2.sign-old-maxm1-ok" "yes") (cons "v2.sign-new-eq" "no") (cons "v2.sign-new-plus2" "no") (cons "v2.wire-ok" "yes") (cons "v2.wire-unlocked0" "no") (cons "v2.wire-sig0" "no") (cons "v2.wire-ingrp0" "no") (cons "v2.wire-isself1" "no") (cons "v2.wire-aead0" "no") (cons "v2.wire-uuid0" "no") (cons "v2.wire-ekid0" "no") (cons "v2.wire-phash0" "no") (cons "v2.wire-dbytes0" "no") (cons "v2.wire-dbytes8193" "no") (cons "v2.wire-dbytes1-ok" "yes") (cons "v2.wire-dbytes8192-ok" "yes") (cons "v2.wire-minep-neg1" "no") (cons "v2.wire-sepoch-ne" "no") (cons "v2.wire-sf-neg1" "no") (cons "v2.wire-sf-max" "no") (cons "v2.wire-sf-maxm1-ok" "yes") (cons "v2.wire-plast-neg1" "no") (cons "v2.wire-plast-max" "no") (cons "v2.wire-plast-maxm1-ok" "yes") (cons "v2.wire-dseq-eq" "no") (cons "v2.wire-dseq-plus2" "no") (cons "v2.wire-sop0" "no") (cons "v2.wire-sop2-ok" "yes") (cons "v2.wire-sop3" "no") (cons "v2.wire-hlc0" "no") (cons "v2.wire-wall0" "no") (cons "v2.wire-wall-maxm-ok" "yes") (cons "v2.wire-wall-over" "no") (cons "v2.wire-hlc-eq-ok" "yes") (cons "v2.wire-hlc-over" "no") (cons "v2.wire-cnt-neg1" "no") (cons "v2.wire-cnt65536" "no") (cons "v2.wire-cnt0-ok" "yes") (cons "v2.wire-cnt65535-ok" "yes") (cons "v2.wire-hlcgt0" "no") (cons "v2.wire-appdel1" "no") (cons "v2.wire-cq0" "no") (cons "v2.pick-eq" "1") (cons "v2.pick-ms-gt" "1") (cons "v2.pick-ms-lt" "0") (cons "v2.pick-cnt-gt" "1") (cons "v2.pick-cnt-lt" "0") (cons "v2.pick-op-gt" "1") (cons "v2.pick-op-lt" "0") (cons "v2.pick-dhi-gt" "1") (cons "v2.pick-dhi-lt" "0") (cons "v2.pick-dlo-gt" "1") (cons "v2.pick-dlo-lt" "0") (cons "v2.pick-dig-gt" "1") (cons "v2.pick-dig-lt" "0") (cons "v2.gop-ok" "yes") (cons "v2.gop-p2-prim1-ok" "yes") (cons "v2.gop-dom18" "no") (cons "v2.gop-untr1" "no") (cons "v2.gop-unlocked0" "no") (cons "v2.gop-pfin0" "no") (cons "v2.gop-oob0" "no") (cons "v2.gop-prev-neg1" "no") (cons "v2.gop-prev-max" "no") (cons "v2.gop-prev-maxm1-ok" "yes") (cons "v2.gop-new-eq" "no") (cons "v2.gop-new-plus2" "no") (cons "v2.gop-mcnt0" "no") (cons "v2.gop-mcnt17" "no") (cons "v2.gop-mcnt1-ok" "yes") (cons "v2.gop-mcnt16-ok" "yes") (cons "v2.gop-sum0" "no") (cons "v2.gop-xnz0" "no") (cons "v2.gop-pm0" "no") (cons "v2.gop-pm17" "no") (cons "v2.gop-p2-prim0" "no") (cons "v2.gop-p3-prim0-ok" "yes") (cons "v2.gop-ro4095" "no") (cons "v2.gop-ro4097" "no") (cons "v2.ctrl-ok1" "yes") (cons "v2.ctrl-ok2" "yes") (cons "v2.ctrl-ok3" "yes") (cons "v2.ctrl-unlocked0" "no") (cons "v2.ctrl-sig0" "no") (cons "v2.ctrl-sact0" "no") (cons "v2.ctrl-srev1" "no") (cons "v2.ctrl-pcdig0" "no") (cons "v2.ctrl-mcnt0" "no") (cons "v2.ctrl-mcnt17" "no") (cons "v2.ctrl-xnz0" "no") (cons "v2.ctrl-snap0" "no") (cons "v2.ctrl-cur-neg1" "no") (cons "v2.ctrl-cur-max" "no") (cons "v2.ctrl-par-neg1" "no") (cons "v2.ctrl-par-max" "no") (cons "v2.ctrl-new0" "no") (cons "v2.ctrl-pm0" "no") (cons "v2.ctrl-pm17" "no") (cons "v2.ctrl-p2-prim0" "no") (cons "v2.ctrl-p2-prim1-ok1" "yes") (cons "v2.ctrl-p3-prim0-ok" "yes") (cons "v2.ctrl-curfin2" "no") (cons "v2.ctrl-ack2" "no") (cons "v2.ctrl-sib2" "no") (cons "v2.ctrl-win2" "no") (cons "v2.ctrl-b1-f0" "no") (cons "v2.ctrl-b1-new-bad" "no") (cons "v2.ctrl-b1-par-bad" "no") (cons "v2.ctrl-b2-cur0" "no") (cons "v2.ctrl-b2-ack1" "no") (cons "v2.ctrl-b2-new-bad" "no") (cons "v2.ctrl-b2-par-bad" "no") (cons "v2.ctrl-b2-sib0" "no") (cons "v2.ctrl-b3-cur0" "no") (cons "v2.ctrl-b3-new-bad" "no") (cons "v2.ctrl-b3-par-bad" "no") (cons "v2.ctrl-b3-win0" "no") (cons "v2.wire-ep-max-ok" "yes") (cons "v2.imp-ownres0-ok" "yes") (cons "v2.imp-ownres192-ok" "yes") (cons "v2.imp-ownquota0-ok" "yes") (cons "v2.imp-ownquota192-ok" "yes") (cons "v2.res-inb1-ok" "yes") (cons "v2.res-repl0-ok" "yes") (cons "v2.res-repl-neg1" "no") (cons "v2.res-local0-ok" "yes") (cons "v2.res-local64-ok" "yes") (cons "v2.res-local-neg1" "no") (cons "v2.res-ownres0-ok" "yes") (cons "v2.res-ownres192-ok" "yes") (cons "v2.res-ownres-neg1" "no") (cons "v2.res-ownquota0-ok" "yes") (cons "v2.res-ownquota192-ok" "yes") (cons "v2.res-ownquota-neg1" "no") (cons "v2.res-add192-ok" "yes") (cons "v2.res-add-neg1" "no") (cons "v2.res-add183-no" "no") (cons "v2.res-sync0-badq-ok" "yes") (cons "v2.res-sync1-eq-ok" "yes") (cons "v2.hw-scnew-max-ok" "yes") (cons "v2.adm-ts-eq-ok" "yes") (cons "v2.sign-ts-eq-ok" "yes") (cons "v2.wire-sf0-ok" "yes") (cons "v2.wire-plast0-ok" "yes") (cons "v2.gop-prev0-ok" "yes") (cons "v2.gop-pm16-ok" "yes") (cons "v2.gop-pm1-ok" "yes") (cons "v2.ctrl-mcnt16-ok" "yes") (cons "v2.ctrl-cur0-b1-ok" "yes") (cons "v2.ctrl-curmax-b2-no" "no") (cons "v2.ctrl-pm16-ok" "yes") (cons "v2.ctrl-pm1-ok" "yes") (cons "v2.ctrl-b2-cur1-ok" "yes") (cons "v2.ctrl-b3-cur1-ok" "yes") (cons "v2.wire-sop2-cq0" "no")))
+    (t nil)))
+
+;; Labels of one program, sorted for the once-only check.
+(def- labels-of ((name str)) -> (list str)
+  (cond
+    ((equal name "pq_fix") (s/sort-strings (list "pq.acc-did0-ok" "pq.acc-did0-vote1-ok" "pq.acc-did2" "pq.acc-dup1" "pq.acc-halt1" "pq.acc-mywrap0" "pq.acc-next-bad" "pq.acc-noconf0" "pq.acc-ok" "pq.acc-pa0" "pq.acc-state0" "pq.acc-uuid0" "pq.acc-vote0" "pq.const-max-active" "pq.const-max-ep" "pq.const-max-quota" "pq.const-max-tombs" "pq.const-role-propose" "pq.const-role-vote" "pq.flag-0" "pq.flag-1" "pq.flag-2" "pq.flag-neg1" "pq.fork-active0" "pq.fork-commit0" "pq.fork-ep1" "pq.fork-fresh0" "pq.fork-frozen1" "pq.fork-halt1" "pq.fork-has0" "pq.fork-min1" "pq.fork-ok" "pq.fork-old0" "pq.fork-persist0" "pq.fork-pop0" "pq.fork-pq0" "pq.fork-rcpt0" "pq.fork-tomb1" "pq.fork-valid0" "pq.fork-wrap0" "pq.gen-active0" "pq.gen-active2" "pq.gen-commit0" "pq.gen-enf0" "pq.gen-epoch1" "pq.gen-frozen1" "pq.gen-halt1" "pq.gen-has0" "pq.gen-min1" "pq.gen-ok" "pq.gen-persist0" "pq.gen-pop0" "pq.gen-rcpt0" "pq.gen-tomb1" "pq.gen-wrap0" "pq.q-cont-eq-ok" "pq.q-cont-over" "pq.q-cont0" "pq.q-dom0" "pq.q-dup1" "pq.q-ed0" "pq.q-lookup0" "pq.q-n1-m0" "pq.q-npq2" "pq.q-ok0" "pq.q-ok1" "pq.q-pa0" "pq.q-pa1-ok" "pq.q-pa16-ok" "pq.q-pa17" "pq.q-ppq2" "pq.q-pq-10" "pq.q-prevpq-neg1" "pq.q-rev1" "pq.q-valid-eqpa-ok" "pq.q-valid-half-no" "pq.q-valid-half-ok" "pq.q-valid-neg1" "pq.q-valid-over" "pq.sig-act0" "pq.sig-ctx0" "pq.sig-dom0" "pq.sig-ed0" "pq.sig-mldsa0" "pq.sig-n0-garbage-ok" "pq.sig-n1-mldsa0" "pq.sig-npq-neg1" "pq.sig-npq2" "pq.sig-pk1951" "pq.sig-pk1953" "pq.sig-r1n0-ok" "pq.sig-r1n1-ok" "pq.sig-r2n0-ok" "pq.sig-r2n1-ok" "pq.sig-rev1" "pq.sig-role0" "pq.sig-role3" "pq.sig-sig3308" "pq.sig-sig3310" "pq.tr-active0" "pq.tr-active16" "pq.tr-active17" "pq.tr-cov0" "pq.tr-digest0" "pq.tr-enroll-neg1" "pq.tr-enroll16-ok" "pq.tr-enroll17" "pq.tr-ep-firstbad" "pq.tr-ep-lastgood" "pq.tr-frozen-10" "pq.tr-frozen-latch-a" "pq.tr-frozen-latch-b" "pq.tr-frozen-latch-ok" "pq.tr-haspq0" "pq.tr-hyb0" "pq.tr-key-neg1" "pq.tr-key16-ok" "pq.tr-key17" "pq.tr-mig0-ok" "pq.tr-mig1-ok" "pq.tr-mig2-ok" "pq.tr-min-mismatch0" "pq.tr-min-mismatch1" "pq.tr-minq-neg1" "pq.tr-next-eq-prev" "pq.tr-next-plus2" "pq.tr-nextmin-eq-ok" "pq.tr-nextmin-neg1" "pq.tr-nextmin-over" "pq.tr-nfrozen2" "pq.tr-npq2" "pq.tr-p0-class0" "pq.tr-p0-next1" "pq.tr-p0-prev1" "pq.tr-p1-keys0" "pq.tr-p1-next0" "pq.tr-ped0" "pq.tr-pfrozen2" "pq.tr-phad2" "pq.tr-pmldsa-ign-ok" "pq.tr-pmldsa0" "pq.tr-pop0" "pq.tr-pq-10" "pq.tr-prev-neg1" "pq.tr-prevmin-eq-ok" "pq.tr-prevmin-neg1" "pq.tr-prevmin-neg1-rev" "pq.tr-prevmin-over" "pq.tr-prevpq2" "pq.tr-prop0" "pq.tr-rcpt0" "pq.tr-rev-ok" "pq.tr-rev2" "pq.tr-revwrap1" "pq.tr-rm0" "pq.tr-tomb-neg1" "pq.tr-tomb64" "pq.tr-tomb65" "pq.tr-total-neg1" "pq.tr-total192" "pq.tr-total193" "pq.tr-uq0" "pq.tr-uuid0" "pq.wrap-act0" "pq.wrap-act2" "pq.wrap-aead0" "pq.wrap-commit0" "pq.wrap-ct1087" "pq.wrap-ct1089" "pq.wrap-ek0" "pq.wrap-ep-max" "pq.wrap-ep-maxm1" "pq.wrap-ep-neg1" "pq.wrap-ep0" "pq.wrap-eph31" "pq.wrap-eph33" "pq.wrap-nonce11" "pq.wrap-nonce13" "pq.wrap-ok" "pq.wrap-rev1" "pq.wrap-tr0" "pq.wrap-wrapped47" "pq.wrap-wrapped49" "pq.wrap-x0")))
+    ((equal name "v2_fix") (s/sort-strings (list "v2.adm-agent1" "v2.adm-cdj0" "v2.adm-cred10" "v2.adm-cred8" "v2.adm-diff-max-ok" "v2.adm-diff-over" "v2.adm-dom18" "v2.adm-maxu0" "v2.adm-maxu2" "v2.adm-now0" "v2.adm-ok" "v2.adm-ro2047" "v2.adm-ro2049" "v2.adm-rp0" "v2.adm-sc-max" "v2.adm-sc-maxm1-ok" "v2.adm-sc-neg1" "v2.adm-scope0" "v2.adm-scope2" "v2.adm-ts-eq-ok" "v2.adm-ts-over" "v2.adm-unlocked0" "v2.adm-untr1" "v2.adm-uvboot0" "v2.adm-uvcdom18" "v2.adm-uvcdom20" "v2.adm-uvlep-ne" "v2.adm-uvlep0" "v2.adm-uvrp0" "v2.adm-uvts0" "v2.adm-uvu0" "v2.adm-uvv0" "v2.ctrl-ack2" "v2.ctrl-b1-f0" "v2.ctrl-b1-new-bad" "v2.ctrl-b1-par-bad" "v2.ctrl-b2-ack1" "v2.ctrl-b2-cur0" "v2.ctrl-b2-cur1-ok" "v2.ctrl-b2-new-bad" "v2.ctrl-b2-par-bad" "v2.ctrl-b2-sib0" "v2.ctrl-b3-cur0" "v2.ctrl-b3-cur1-ok" "v2.ctrl-b3-new-bad" "v2.ctrl-b3-par-bad" "v2.ctrl-b3-win0" "v2.ctrl-cur-max" "v2.ctrl-cur-neg1" "v2.ctrl-cur0-b1-ok" "v2.ctrl-curfin2" "v2.ctrl-curmax-b2-no" "v2.ctrl-mcnt0" "v2.ctrl-mcnt16-ok" "v2.ctrl-mcnt17" "v2.ctrl-new0" "v2.ctrl-ok1" "v2.ctrl-ok2" "v2.ctrl-ok3" "v2.ctrl-p2-prim0" "v2.ctrl-p2-prim1-ok1" "v2.ctrl-p3-prim0-ok" "v2.ctrl-par-max" "v2.ctrl-par-neg1" "v2.ctrl-pcdig0" "v2.ctrl-pm0" "v2.ctrl-pm1-ok" "v2.ctrl-pm16-ok" "v2.ctrl-pm17" "v2.ctrl-sact0" "v2.ctrl-sib2" "v2.ctrl-sig0" "v2.ctrl-snap0" "v2.ctrl-srev1" "v2.ctrl-unlocked0" "v2.ctrl-win2" "v2.ctrl-xnz0" "v2.exp-cmteq0" "v2.exp-dom18" "v2.exp-enc0" "v2.exp-kdf0" "v2.exp-nonexp0" "v2.exp-ok" "v2.exp-ro255" "v2.exp-ro257" "v2.exp-rv0" "v2.exp-tcb0" "v2.exp-unlocked0" "v2.exp-untr1" "v2.gop-dom18" "v2.gop-mcnt0" "v2.gop-mcnt1-ok" "v2.gop-mcnt16-ok" "v2.gop-mcnt17" "v2.gop-new-eq" "v2.gop-new-plus2" "v2.gop-ok" "v2.gop-oob0" "v2.gop-p2-prim0" "v2.gop-p2-prim1-ok" "v2.gop-p3-prim0-ok" "v2.gop-pfin0" "v2.gop-pm0" "v2.gop-pm1-ok" "v2.gop-pm16-ok" "v2.gop-pm17" "v2.gop-prev-max" "v2.gop-prev-maxm1-ok" "v2.gop-prev-neg1" "v2.gop-prev0-ok" "v2.gop-ro4095" "v2.gop-ro4097" "v2.gop-sum0" "v2.gop-unlocked0" "v2.gop-untr1" "v2.gop-xnz0" "v2.hw-aid-lad" "v2.hw-aid0" "v2.hw-aidmax-ok" "v2.hw-aidmax1" "v2.hw-ast0" "v2.hw-au0" "v2.hw-beq0" "v2.hw-bgeq0" "v2.hw-boff-eq-ok" "v2.hw-boff-neg1" "v2.hw-boff-over" "v2.hw-c0-00-ok" "v2.hw-c0-01-ok" "v2.hw-c0-55-no" "v2.hw-c0-56-ok" "v2.hw-c1-00-no" "v2.hw-c1-55-no" "v2.hw-c1-56-ok" "v2.hw-chal0" "v2.hw-cstrict2" "v2.hw-deq0" "v2.hw-digeq0" "v2.hw-ds0" "v2.hw-fact0" "v2.hw-fro1" "v2.hw-fstrk-neg1" "v2.hw-fstrk0-ok" "v2.hw-fstrk1000-ok" "v2.hw-fstrk1001" "v2.hw-ieveq0" "v2.hw-kdf0" "v2.hw-leq0" "v2.hw-nm-max" "v2.hw-nm-maxm1-ok" "v2.hw-nm-neg1" "v2.hw-nm0-ok" "v2.hw-ok" "v2.hw-plen0" "v2.hw-plen1-ok" "v2.hw-plen128-ok" "v2.hw-plen129" "v2.hw-prf31" "v2.hw-prf33" "v2.hw-qs1" "v2.hw-rpeq0" "v2.hw-scnew-max-ok" "v2.hw-scnew-neg1" "v2.hw-scnew-over" "v2.hw-scprev-max-no" "v2.hw-scprev-neg1" "v2.hw-scprev-over" "v2.hw-sig0" "v2.hw-up0" "v2.hw-uv0" "v2.hw-vgeq0" "v2.hw-vs1" "v2.hw-vs2-ok" "v2.hw-vs3" "v2.imp-add-eq-ok" "v2.imp-add-over" "v2.imp-add0" "v2.imp-add1-ok" "v2.imp-add192-ok" "v2.imp-add193" "v2.imp-del0" "v2.imp-dom18" "v2.imp-dom20" "v2.imp-inb-max-ok" "v2.imp-inb-over" "v2.imp-inb0" "v2.imp-inb1-ok" "v2.imp-kinds0" "v2.imp-local-neg1" "v2.imp-local0-ok" "v2.imp-local64-ok" "v2.imp-local65" "v2.imp-nm-eq-rexp-ok" "v2.imp-nm-over-rexp" "v2.imp-nm0" "v2.imp-nmmax-ok" "v2.imp-nmmax1" "v2.imp-ok0" "v2.imp-ok1" "v2.imp-ownquota-neg1" "v2.imp-ownquota0-ok" "v2.imp-ownquota192-ok" "v2.imp-ownquota193" "v2.imp-ownres-neg1" "v2.imp-ownres0-ok" "v2.imp-ownres192-ok" "v2.imp-ownres193" "v2.imp-ram0" "v2.imp-rbe0" "v2.imp-rcd17" "v2.imp-rcd19" "v2.imp-rde0" "v2.imp-rdec0" "v2.imp-rdm0" "v2.imp-repl-neg1" "v2.imp-repl0-ok" "v2.imp-repl191-ok" "v2.imp-repl192-no" "v2.imp-repl193" "v2.imp-rexp0" "v2.imp-rle0" "v2.imp-ro127" "v2.imp-ro129" "v2.imp-rtk6" "v2.imp-rtk8" "v2.imp-ru0" "v2.imp-rv0" "v2.imp-sync1-add-eq-ok" "v2.imp-sync1-add-over" "v2.imp-sync1-res-over" "v2.imp-sync2" "v2.imp-unlocked0" "v2.imp-untr1" "v2.passonly-0" "v2.passonly-1" "v2.passonly-2" "v2.passonly-neg1" "v2.pick-cnt-gt" "v2.pick-cnt-lt" "v2.pick-dhi-gt" "v2.pick-dhi-lt" "v2.pick-dig-gt" "v2.pick-dig-lt" "v2.pick-dlo-gt" "v2.pick-dlo-lt" "v2.pick-eq" "v2.pick-ms-gt" "v2.pick-ms-lt" "v2.pick-op-gt" "v2.pick-op-lt" "v2.res-add-neg1" "v2.res-add0-ok" "v2.res-add183-no" "v2.res-add192-ok" "v2.res-add193" "v2.res-aead0" "v2.res-del0" "v2.res-dom18" "v2.res-inb-max-ok" "v2.res-inb-over" "v2.res-inb0" "v2.res-inb1-ok" "v2.res-kdf0" "v2.res-kinds0" "v2.res-local-neg1" "v2.res-local0-ok" "v2.res-local64-ok" "v2.res-m0" "v2.res-m1v0" "v2.res-m2v1" "v2.res-m3" "v2.res-ok1" "v2.res-ok2" "v2.res-ownquota-neg1" "v2.res-ownquota0-ok" "v2.res-ownquota192-ok" "v2.res-ownres-neg1" "v2.res-ownres0-ok" "v2.res-ownres192-ok" "v2.res-pw0" "v2.res-pw1-ok" "v2.res-pw128-ok" "v2.res-pw129" "v2.res-repl-neg1" "v2.res-repl0-ok" "v2.res-repl192-add0-ok" "v2.res-ro1023" "v2.res-ro1025" "v2.res-store0" "v2.res-sync0-badq-ok" "v2.res-sync1-eq-ok" "v2.res-sync1-ok" "v2.res-sync2" "v2.res-tcb0" "v2.res-untr1" "v2.sign-cas0" "v2.sign-credeq0" "v2.sign-diff-max-ok" "v2.sign-diff-over" "v2.sign-lep-ne" "v2.sign-lep0" "v2.sign-new-eq" "v2.sign-new-plus2" "v2.sign-now0" "v2.sign-ok" "v2.sign-old-max" "v2.sign-old-maxm1-ok" "v2.sign-old-neg1" "v2.sign-ts-eq-ok" "v2.sign-ts-over" "v2.sign-ts0" "v2.sign-unlocked0" "v2.wire-aead0" "v2.wire-appdel1" "v2.wire-cnt-neg1" "v2.wire-cnt0-ok" "v2.wire-cnt65535-ok" "v2.wire-cnt65536" "v2.wire-cq0" "v2.wire-dbytes0" "v2.wire-dbytes1-ok" "v2.wire-dbytes8192-ok" "v2.wire-dbytes8193" "v2.wire-dseq-eq" "v2.wire-dseq-plus2" "v2.wire-ekid0" "v2.wire-ep-max-ok" "v2.wire-hlc-eq-ok" "v2.wire-hlc-over" "v2.wire-hlc0" "v2.wire-hlcgt0" "v2.wire-ingrp0" "v2.wire-isself1" "v2.wire-minep-neg1" "v2.wire-ok" "v2.wire-phash0" "v2.wire-plast-max" "v2.wire-plast-maxm1-ok" "v2.wire-plast-neg1" "v2.wire-plast0-ok" "v2.wire-sepoch-ne" "v2.wire-sf-max" "v2.wire-sf-maxm1-ok" "v2.wire-sf-neg1" "v2.wire-sf0-ok" "v2.wire-sig0" "v2.wire-sop0" "v2.wire-sop2-cq0" "v2.wire-sop2-ok" "v2.wire-sop3" "v2.wire-unlocked0" "v2.wire-uuid0" "v2.wire-wall-maxm-ok" "v2.wire-wall-over" "v2.wire-wall0")))
+    (t nil)))
+
+;; Read lowercased DLL names from the parsed PE import table without deduplicating.
+(def- import-names ((dlls (vec pe/PeImportDll)) (i i64) (acc (list str))) -> (list str)
+  (if (fx= i (len dlls)) (s/sort-strings acc)
+    (import-names dlls (fx+ i 1) (cons (string-downcase (pe/peimportdll-name (at dlls i))) acc))))
+
+;; Extract the exact PE import table list.
+(def- image-imports ((image str)) -> (list str)
+  (match (pe/pe-parse image)
+    ((res/Err _) nil)
+    ((res/Ok f) (import-names (pe/pefile-imports f) 0 nil))))
+
+;; Require exact stock runtime DLL allowlist: kernel32.dll and ws2_32.dll only.
+(def- check-dlls ((st (list i64)) (env h/Env) (bs (list h/Build))) -> (list i64) (!io !fs-ro !try)
+  (if (null bs) st
+    (let* ((b (car bs)) (dlls (image-imports (sh/read-file-or (h/file-of env b ".exe") "")))
+           (ok (equal dlls (list "kernel32.dll" "ws2_32.dll"))))
+      (if ok nil (print (cat "    observed imports: " (str dlls))))
+      (check-dlls (tally3-check st (cat (h/label b) " imports exactly kernel32.dll and ws2_32.dll") ok) env (cdr bs)))))
+
+;; Sequential run jobs so Wine executions never race on a shared prefix.
+(def- jobs ((env h/Env) (bs (list h/Build)) (vars h/Vars) (runner (list str))) -> (list h/Job)
+  (if (null bs) nil
+    (let ((b (car bs)))
+      (cons (vec vars 180 (h/file-of env b ".run") (append runner (list (h/file-of env b ".exe"))))
+        (jobs env (cdr bs) vars runner)))))
+
+;; Output of a run that passed and wrote no error, else "" after printing what it said.
+(def- clean-output ((b h/Build) (r h/Run)) -> str !io
+  (if (and (fx= (at r 0) 0) (equal (at r 2) "")) (at r 1)
+    (progn (print (cat "    " (h/label b) " rc=" (str (at r 0)) "\n" (at r 1) (at r 2))) "")))
+
+;; One run validated against the strict ordered checker, the reference, and tampering controls.
+(def- check-one ((st (list i64)) (b h/Build) (r h/Run) (want str) (claim str)) -> (list i64) !io
+  (let* ((tag (h/label b)) (got (clean-output b r))
+         (row-err (check-ordered got (expected-for (h/title b))))
+         (rows-ok (and (not (equal got "")) (equal row-err "")))
+         (same-ok (and rows-ok (h/same? want got)))
+         (s1 (tally3-check st (cat tag " matches all expected rows strictly") rows-ok))
+         (s2 (tally3-check s1 (cat tag claim) same-ok)))
+    (if (not (equal row-err "")) (print (cat "    row error: " row-err)) nil)
+    (tally3-check s2 (cat tag " rejects all transcript tampering")
+      (and same-ok (h/tampering-refused? got) (not (h/same? got (cat got "x")))))))
+
+;; Keep the Linux -O1 transcripts whose rows all pass, by title. An empty output is never stored.
+(def- references ((st (list i64)) (bs (list h/Build)) (rs (list h/Run)) (refs (map str str))) -> (pair (list i64) (map str str)) !io
+  (if (null bs) (cons st refs)
+    (let* ((b (car bs)) (r (car rs)) (out (clean-output b r))
+           (want (lines-of (programs) (h/title b)))
+           (s1 (tally3-check st (cat (h/label b) " gives the known answers and all of its lines")
+                 (and (known-lines? out want) (labels-once? out (h/title b)))))
+           (s2 (references-st st s1 b r out refs)))
+      (references s2 (cdr bs) (cdr rs) (if (equal out "") refs (put refs (h/title b) out))))))
+
+;; Validate the reference run with check-one against its own transcript.
+(def- references-st ((st (list i64)) (s1 (list i64)) (b h/Build) (r h/Run) (out str) (refs (map str str))) -> (list i64) !io
+  (if (equal out "") s1 (check-one s1 b r out " gives complete known answers")))
+
+;; Every other build must print the bytes of its reference.
+(def- compare-one ((st (list i64)) (b h/Build) (out str) (refs (map str str))) -> (list i64) !io
+  (let ((key (h/title b)))
+    (if (has refs key)
+      (check-one st b (vec 0 out "") (get refs key) " prints the same bytes")
+      (tally3-check st (cat (h/label b) " has its Linux -O1 reference") nil))))
+
+;; Print the bytes of each build against its reference (row checks included).
+(def- comparisons ((st (list i64)) (bs (list h/Build)) (rs (list h/Run)) (refs (map str str))) -> (list i64) !io
+  (if (null bs) st (comparisons (compare-one st (car bs) (clean-output (car bs) (car rs)) refs) (cdr bs) (cdr rs) refs)))
+
+;; Link, verify the exact DLL allowlist, and run the Windows programs under Wine.
+(def- windows ((st (list i64)) (env h/Env) (tools h/Tools) (bs (list h/Build)) (refs (map str str)))
+  -> (list i64) (!io !fs-ro !exec !actors !try)
+  (if (or (fx> (nth 1 st) 0) (not (equal (h/tools-no-linker tools) ""))) st
+    (let ((linked (check-dlls (h/link-all st env bs tools) env bs)))
+      (if (or (fx> (nth 1 linked) 0) (not (equal (h/tools-no-runner tools) ""))) linked
+        (comparisons linked bs (h/run-files env 1 (jobs env bs (h/wine-vars env tools) (list (h/tools-runner tools)))) refs)))))
+
+;; Compile all 8 builds and run Linux -O1, -O2, then Windows -O1/-O2 against it.
+(def- suite ((env h/Env) (tools h/Tools)) -> (list i64) (!io !fs !fs-ro !exec !actors !try)
+  (let* ((s0 (tally3-check (list 0 0 0) "ordered checker rejects duplicate label in expected table" (self-dup?)))
+         (s1 (tally3-check s0 "ordered checker rejects length mismatch" (self-short?)))
+         (s2 (tally3-check s1 "ordered checker rejects extra rows" (self-extra?)))
+         (s3 (tally3-check s2 "ordered checker rejects wrong values" (self-wrong?)))
+         (names (names-of (programs))) (l1 (h/builds names "-O1" nil)) (l2 (h/builds names "-O2" nil))
+         (wins (append (h/builds names "-O1" t) (h/builds names "-O2" t)))
+         (all (append l1 (append l2 wins))) (fix "tests/multi_target/fixtures/win64_vault_pq_v2_access_parity")
+         (built (h/check-compiled s3 env all (h/compile-all env fix all))))
+    (if (fx> (nth 1 built) 0) built
+      (let* ((ref (references built l1 (h/run-files env 1 (jobs env l1 nil nil)) (map)))
+             (native (comparisons (car ref) l2 (h/run-files env 1 (jobs env l2 nil nil)) (cdr ref))))
+        (windows native env tools wins (cdr ref))))))
+
+;; Fail closed on --no-skip and refuse a caller-owned WINEPREFIX so private cleanup always runs.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (if (equal (sh/getenv-or "WINEPREFIX" "") "")
+    (h/suite-main "win64_vault_pq_v2_access_parity" (cdr (sys-argv)) 520 suite)
+    (progn (print-err "[FAIL] win64_vault_pq_v2_access_parity: unset WINEPREFIX for private Wine cleanup") 1)))
