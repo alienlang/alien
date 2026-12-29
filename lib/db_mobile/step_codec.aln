@@ -149,6 +149,9 @@
   ;; Construct an empty MvList.
   (def mv-list-0 () -> pr/Mv (pr/MvList (vec)))
 
+  ;; Encode an ADMR error envelope for a protocol code (1=ProtoTooLarge, 12=ProtoListTooLong).
+  (def- adms-err-code ((code i64)) -> str (mv-err-resp code "adms: error"))
+
   ;; Encode an error ADMR response with constant error text; falls back to an empty-body envelope if oversized (non-acyclic).
   (def mv-err-resp ((status i64) (msg str)) -> str
     (if (fx< (len msg) 0)
@@ -267,10 +270,13 @@
       (if (or (null xs) (not (fx= (vec-len xs) 2)))
         (res/Err (STATUS-BAD-REQUEST))
         (let ((pk (mv-int-at xs 0)) (vs (mv-as-list (vec-ref xs 1))))
-          (if (or (null pk) (null vs) (fx< (vec-len vs) 1) (fx> (vec-len vs) (val/MAX-COLS)))
+          (if (or (null pk) (null vs))
             (res/Err (STATUS-BAD-REQUEST))
-            (let* ((n (vec-len vs)) (dvs (mv-dbvals-loop vs 0 n (vec-make n (dbt/DbNull)))))
-              (if (null dvs) (res/Err (STATUS-BAD-REQUEST)) (res/Ok (dbt/make-dbrow pk dvs)))))))))
+            (let ((n (vec-len vs)))
+              (if (or (fx< n 1) (fx> n (val/MAX-COLS)))
+                (res/Err (STATUS-BAD-REQUEST))
+                (let ((dvs (mv-dbvals-loop vs 0 n (vec-make n (dbt/DbNull)))))
+                  (if (null dvs) (res/Err (STATUS-BAD-REQUEST)) (res/Ok (dbt/make-dbrow pk dvs)))))))))))
 
   ;; Encode each DbRow of rs as [pk, [v0, v1, ...]] into out from index i.
   (def- dbrows-mv-loop ((rs (list dbt/DbRow)) (i i64) (out (!vec pr/Mv))) -> (vec pr/Mv)
@@ -317,23 +323,22 @@
 
   ;; Decode the table descriptors xs[0..i], each [tid, name, version, pk-col, sync-gran-tag, extra-local-structs,
   ;; cols-list], onto acc.
-  (def- dec-tables-loop ((xs (vec pr/Mv)) (i i64) (acc (list val/MobileTable)))
-      -> (res/Result (list val/MobileTable) i64)
+  (def- dec-tables-loop ((xs (vec pr/Mv)) (i i64) (acc (list val/MobileTable))) -> (? (list val/MobileTable))
     (if (fx< i 0)
-      (res/Ok acc)
+      acc
       (let ((d (mv-as-list (vec-ref xs i))))
         (if (or (null d) (not (fx= (vec-len d) 7)))
-          (res/Err (STATUS-BAD-REQUEST))
+          nil
           (let ((tid (mv-int-at d 0)) (nm (mv-as-str (vec-ref d 1))) (ver (mv-int-at d 2))
                 (pkc (mv-as-str (vec-ref d 3))) (gt (mv-int-at d 4)) (ext (mv-int-at d 5))
                 (cls (mv-as-list (vec-ref d 6))))
             (if (or (null tid) (null nm) (null ver) (null pkc) (null gt) (null ext) (null cls)
                     (fx< gt 0) (fx> gt 2) (fx< (vec-len cls) 1) (fx> (vec-len cls) (val/MAX-COLS)))
-              (res/Err (STATUS-BAD-REQUEST))
+              nil
               (let* ((n (vec-len cls))
                      (cp (dec-cols-loop cls (fx- n 1) nil (vec-make n 0) (vec-make n (val/col-limit-none)))))
                 (if (null cp)
-                  (res/Err (STATUS-BAD-REQUEST))
+                  nil
                   (dec-tables-loop xs (fx- i 1)
                     (cons (val/make-mobiletable
                             (dbt/make-tableschema tid nm ver pkc (car cp) nil
@@ -345,9 +350,10 @@
   ;; Decode a list of MobileTable values from an MvList (0..256 tables).
   (def mv-to-mobile-tables ((v pr/Mv)) -> (res/Result (list val/MobileTable) i64)
     (let ((xs (mv-as-list v)))
-      (if (or (null xs) (fx> (vec-len xs) (val/MAX-TABLES)))
-        (res/Err (STATUS-BAD-REQUEST))
-        (dec-tables-loop xs (fx- (vec-len xs) 1) nil))))
+      (cond
+        ((or (null xs) (fx> (vec-len xs) (val/MAX-TABLES))) (res/Err (STATUS-BAD-REQUEST)))
+        ((fx= (vec-len xs) 0) (res/Ok nil))
+        (t (opt-req (dec-tables-loop xs (fx- (vec-len xs) 1) nil))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Query Plan Decoders (AccessPath, QPred, SortKey, PageSpec, AggOp, QryBudget)
@@ -455,34 +461,41 @@
     (match v
       ((pr/MvNull) (qr/PageAll 0))
       ((pr/MvList xs)
-       (let* ((n (vec-len xs)) (k (if (fx>= n 1) (mv-int-at xs 0) nil))
-              (lim (if (fx>= n 2) (mv-int-at xs (fx- n 1)) nil)))
-         (cond
-           ((or (null k) (null lim)) nil)
-           ((and (fx= k 0) (fx= n 2)) (qr/PageAll lim))
-           ((and (fx= k 1) (fx= n 4))
-            (let ((ha (mv-as-bool-tag (vec-ref xs 1))) (ap (mv-int-at xs 2)))
-              (if (or (fx< ha 0) (null ap)) nil (qr/PagePkCursor (fx= ha 1) ap lim))))
-           ((and (fx= k 2) (fx= n 5))
-            (let ((hid (mv-int-at xs 1)) (lsn (mv-int-at xs 2)) (off (mv-int-at xs 3)))
-              (if (or (null hid) (null lsn) (null off)) nil (qr/PageOffset (qr/make-snapid hid lsn) off lim))))
-           (t nil))))
+       (let ((n (vec-len xs)))
+         (if (fx< n 2)
+           nil
+           (let ((k (mv-int-at xs 0)) (lim (mv-int-at xs (fx- n 1))))
+             (cond
+               ((or (null k) (null lim)) nil)
+               ((and (fx= k 0) (fx= n 2)) (qr/PageAll lim))
+               ((and (fx= k 1) (fx= n 4))
+                (let ((ha (mv-as-bool-tag (vec-ref xs 1))) (ap (mv-int-at xs 2)))
+                  (if (or (fx< ha 0) (null ap)) nil (qr/PagePkCursor (fx= ha 1) ap lim))))
+               ((and (fx= k 2) (fx= n 5))
+                (let ((hid (mv-int-at xs 1)) (lsn (mv-int-at xs 2)) (off (mv-int-at xs 3)))
+                  (if (or (null hid) (null lsn) (null off)) nil (qr/PageOffset (qr/make-snapid hid lsn) off lim))))
+               (t nil))))))
       (_ nil)))
 
   ;; Decode the AggOps xs[0..i], each [0]=Count* or [1..6, col]=CountCol/SumInt/SumReal/Avg/Min/Max, onto acc.
   (def- dec-aggs-loop ((xs (vec pr/Mv)) (i i64) (acc (list qr/AggOp))) -> (? (list qr/AggOp))
     (if (fx< i 0)
       acc
-      (let* ((d (mv-as-list (vec-ref xs i))) (n (if (null d) 0 (vec-len d)))
-             (k (if (or (null d) (fx< n 1)) nil (mv-int-at d 0)))
-             (c (if (or (null d) (not (fx= n 2))) nil (mv-int-at d 1)))
-             (op (cond
-                   ((null k) nil)
-                   ((fx= k 0) (if (fx= n 1) (qr/AggCountStar) nil))
-                   ((null c) nil) ((fx= k 1) (qr/AggCountCol c)) ((fx= k 2) (qr/AggSumInt c))
-                   ((fx= k 3) (qr/AggSumReal c)) ((fx= k 4) (qr/AggAvg c)) ((fx= k 5) (qr/AggMin c))
-                   ((fx= k 6) (qr/AggMax c)) (t nil))))
-        (if (null op) nil (dec-aggs-loop xs (fx- i 1) (cons op acc))))))
+      (let ((d (mv-as-list (vec-ref xs i))))
+        (if (or (null d) (fx< (vec-len d) 1))
+          nil
+          (let* ((n (vec-len d))
+                 (k (mv-int-at d 0))
+                 (op (cond
+                       ((null k) nil)
+                       ((fx= k 0) (if (fx= n 1) (qr/AggCountStar) nil))
+                       ((not (fx= n 2)) nil)
+                       (t (let ((c (mv-int-at d 1)))
+                            (cond
+                              ((null c) nil) ((fx= k 1) (qr/AggCountCol c)) ((fx= k 2) (qr/AggSumInt c))
+                              ((fx= k 3) (qr/AggSumReal c)) ((fx= k 4) (qr/AggAvg c)) ((fx= k 5) (qr/AggMin c))
+                              ((fx= k 6) (qr/AggMax c)) (t nil)))))))
+            (if (null op) nil (dec-aggs-loop xs (fx- i 1) (cons op acc))))))))
 
   ;; Decode an MvList of AggOp items.
   (def mv-to-agg-ops ((v pr/Mv)) -> (res/Result (list qr/AggOp) i64)
@@ -556,16 +569,16 @@
       (pr/MvList (logs-mv-loop xs 0 (vec-make n (pr/MvNull))))))
 
   ;; Decode a list of StructEntry values from an MvList (nil on bad request).
-  (def- dec-structs-loop ((xs (vec pr/Mv)) (i i64) (acc (list sg/StructEntry))) -> (res/Result (list sg/StructEntry) i64)
+  (def- dec-structs-loop ((xs (vec pr/Mv)) (i i64) (acc (list sg/StructEntry))) -> (? (list sg/StructEntry))
     (if (fx< i 0)
-      (res/Ok acc)
+      acc
       (let ((e (mv-as-list (vec-ref xs i))))
         (if (or (null e) (not (fx= (vec-len e) 4)))
-          (res/Err (STATUS-BAD-REQUEST))
+          nil
           (let ((id (mv-int-at e 0)) (dv (mv-int-at e 1))
                 (k (mv-int-at e 2)) (av (mv-as-bool-tag (vec-ref e 3))))
             (if (or (null id) (null dv) (null k) (fx< av 0))
-              (res/Err (STATUS-BAD-REQUEST))
+              nil
               (dec-structs-loop xs (fx- i 1) (cons (sg/make-structentry id dv k (fx= av 1)) acc))))))))
 
   ;; Decode StructEntry list from MvList (max ADMN-MAX-STRUCTS).
@@ -573,9 +586,10 @@
     (match v
       ((pr/MvNull) (res/Ok nil))
       ((pr/MvList xs)
-       (if (fx> (vec-len xs) (sg/ADMN-MAX-STRUCTS))
-         (res/Err (STATUS-BAD-REQUEST))
-         (dec-structs-loop xs (fx- (vec-len xs) 1) nil)))
+       (cond
+         ((fx> (vec-len xs) (sg/ADMN-MAX-STRUCTS)) (res/Err (STATUS-BAD-REQUEST)))
+         ((fx= (vec-len xs) 0) (res/Ok nil))
+         (t (opt-req (dec-structs-loop xs (fx- (vec-len xs) 1) nil)))))
       (_ (res/Err (STATUS-BAD-REQUEST)))))
 
   ;; ---------------------------------------------------------------------------
@@ -587,11 +601,9 @@
   (def fast-decode-get-req ((raw str) (budget i64)) -> (values i64 i64 bool)
     (if (or (not (fx= (len raw) 43))
             (fx< budget 224)
-            ;; "ADMQ" in little-endian byte order.
-            (not (fx= (bytes-u32-at raw 0) 1364018241))
-            (not (fx= (bytes-u32-at raw 4) (pr/ADMP-VERSION)))
-            (not (fx= (bytes-u32-at raw 8) 43))
-            (not (fx= (bytes-u32-at raw 12) (pr/OP-GET)))
+            ;; "ADMQ" (1364018241) + ADMP-VERSION as LE u64, then len (43) + OP-GET as LE u64.
+            (not (u64= (bytes-u64-at raw 0) (fxor 1364018241 (fxshl (pr/ADMP-VERSION) 32))))
+            (not (u64= (bytes-u64-at raw 8) (fxor 43 (fxshl (pr/OP-GET) 32))))
             ;; Overlap the last opcode byte to match list tag 7, LE count 2, and integer tag 3 without a mask.
             (not (fx= (bytes-u56-at raw 15) (fxor (fxshl 3298534883847 8) (fxshr (pr/OP-GET) 24))))
             (not (fx= (char-code-at raw 30) 3))
@@ -671,7 +683,7 @@
   (def encode-get-ok-resp ((r0 (? dbt/DbRow))) -> str
     (let ((total (if (null r0) 27 (fx+ 26 (dbrow-mv-size r0)))))
       (if (fx> total (pr/ADMR-MAX-BYTES))
-        (mv-err-resp (status-from-proto (pr/ProtoTooLarge)) "adms: error")
+        (adms-err-code 1)
         (let (((header !strbuf) (push-admr-ok-hdr! (strbuf-new total) total)))
           (seal-admr-buf
             (if (null r0)
@@ -693,14 +705,13 @@
            (nrows (len rows))
            (total (fx+ 76 (dbrows-mv-size-loop rows 0))))
       (cond
-        ((fx> nrows (pr/ADMP-MAX-LIST-ITEMS))
-         (mv-err-resp (status-from-proto (pr/ProtoListTooLong)) "adms: error"))
-        ((fx> total (pr/ADMR-MAX-BYTES))
-         (mv-err-resp (status-from-proto (pr/ProtoTooLarge)) "adms: error"))
+        ((fx> nrows (pr/ADMP-MAX-LIST-ITEMS)) (adms-err-code 12))
+        ((fx> total (pr/ADMR-MAX-BYTES)) (adms-err-code 1))
         (t
          (let* (((sb0 !strbuf) (push-admr-ok-hdr! (strbuf-new total) total))
-                ((sb1 !strbuf) (strbuf-push-u32! (strbuf-push-byte! sb0 7) 7))
-                ((sb2 !strbuf) (strbuf-push-u64! (strbuf-push-byte! sb1 3) (qr/snapid-handle-id sid)))
+                ;; List tag 7, count 7, int tag 3 as u32 1799 + u16 768.
+                ((sb1 !strbuf) (strbuf-push-u16! (strbuf-push-u32! sb0 1799) 768))
+                ((sb2 !strbuf) (strbuf-push-u64! sb1 (qr/snapid-handle-id sid)))
                 ((sb3 !strbuf) (strbuf-push-u64! (strbuf-push-byte! sb2 3) (qr/snapid-lsn sid)))
                 ((sb4 !strbuf) (push-dbrows-mv! (strbuf-push-u32! (strbuf-push-byte! sb3 7) nrows) rows))
                 ((sb5 !strbuf) (strbuf-push-byte! sb4 (if (qr/qryresult-has-more r0) 2 1)))
@@ -714,39 +725,40 @@
     (if (null xs) sb (push-i64-list-mv! (strbuf-push-u64! (strbuf-push-byte! sb 3) (car xs)) (cdr xs))))
 
   ;; Emit the shared ADMR OP-WRITE prefix through the frame byte length.
+  ;; List tag 7, count 4, int tag 3 as u32 1031 + u16 768.
   (defmacro push-write-ok-hdr! (sb total lsn flen)
     `(strbuf-push-u32!
        (strbuf-push-byte!
          (strbuf-push-u64!
-           (strbuf-push-byte! (strbuf-push-u32! (strbuf-push-byte! (push-admr-ok-hdr! ,sb ,total) 7) 4) 3)
+           (strbuf-push-u16! (strbuf-push-u32! (push-admr-ok-hdr! ,sb ,total) 1031) 768)
            ,lsn)
          6)
        ,flen))
 
   ;; Append an optional frame CRC, the flush flag, the table ids and the ADMR CRC. crc0 covers the bytes already in sb.
-  ;; tlen is the exact tail length without the ADMR CRC. The template repeats has-fcrc and tlen: pass names or literals.
-  (defmacro finish-write-ok (sb crc0 has-fcrc fcrc fbp ntids tids tlen)
-    `(let* (((tail0# !strbuf) (strbuf-new ,tlen))
-            ((tail1# !strbuf) (if ,has-fcrc (strbuf-push-u32! tail0# ,fcrc) tail0#))
-            (tail# (strbuf-to-str
-                     (push-i64-list-mv!
-                       (strbuf-push-u32! (strbuf-push-byte! (strbuf-push-byte! tail1# (if ,fbp 2 1)) 7) ,ntids)
-                       ,tids))))
-       (strbuf-to-str (strbuf-push-u32! (strbuf-push-str! ,sb tail#) (crc32c-str ,crc0 tail# 0 ,tlen)))))
+  ;; tlen is the exact tail length without the ADMR CRC.
+  (def- finish-write-ok! ((sb !strbuf) (crc0 i64) (has-fcrc bool) (fcrc i64) (fbp bool)
+                          (ntids i64) (tids (list i64)) (tlen i64)) -> str
+    (let* (((tail0 !strbuf) (strbuf-new tlen))
+           ((tail1 !strbuf) (if has-fcrc (strbuf-push-u32! tail0 fcrc) tail0))
+           ;; Bool byte (1=false, 2=true) + list tag 7 packed as one LE u16.
+           (tail (strbuf-to-str
+                   (push-i64-list-mv!
+                     (strbuf-push-u32! (strbuf-push-u16! tail1 (if fbp 1794 1793)) ntids)
+                     tids))))
+      (strbuf-to-str (strbuf-push-u32! (strbuf-push-str! sb tail) (crc32c-str crc0 tail 0 tlen)))))
 
   ;; Directly encode OP-WRITE OK ADMR response [lsn, frame-bytes, flush-before-publish, tids] with incremental CRC32C.
   (def encode-write-ok-resp ((lsn i64) (frame str) (fbp bool) (tids (list i64))) -> str
     (let* ((ntids (len tids)) (flen (len frame)) (tlen (fx+ 6 (fx* ntids 9))) (total (fx+ (fx+ flen 39) tlen)))
       (cond
-        ((fx> ntids (pr/ADMP-MAX-LIST-ITEMS))
-         (mv-err-resp (status-from-proto (pr/ProtoListTooLong)) "adms: error"))
-        ((fx> total (pr/ADMR-MAX-BYTES))
-         (mv-err-resp (status-from-proto (pr/ProtoTooLarge)) "adms: error"))
+        ((fx> ntids (pr/ADMP-MAX-LIST-ITEMS)) (adms-err-code 12))
+        ((fx> total (pr/ADMR-MAX-BYTES)) (adms-err-code 1))
         (t
          (let* ((hdr (strbuf-to-str (push-write-ok-hdr! (strbuf-new 35) total lsn flen)))
                 (crc0 (crc32c-str (crc32c-str 0 hdr 0 35) frame 0 flen)))
-           (finish-write-ok (strbuf-push-str! (strbuf-push-str! (strbuf-new total) hdr) frame)
-                            crc0 nil 0 fbp ntids tids tlen))))))
+           (finish-write-ok! (strbuf-push-str! (strbuf-push-str! (strbuf-new total) hdr) frame)
+                             crc0 nil 0 fbp ntids tids tlen))))))
 
   ;; As encode-write-ok-resp, for a frame split into its bytes raw0 and its u32 trailer fcrc.
   (def encode-write-ok-resp-parts ((lsn i64) (raw0 str) (fcrc i64) (fbp bool) (tids (list i64))) -> str
@@ -764,28 +776,25 @@
                                        (fbp bool) (tids (list i64))) -> str
     (let* ((ntids (len tids)) (flen (fx+ plen 24)) (tlen (fx+ 10 (fx* ntids 9))) (total (fx+ (fx+ plen 59) tlen)))
       (cond
-        ((fx> ntids (pr/ADMP-MAX-LIST-ITEMS))
-         (mv-err-resp (status-from-proto (pr/ProtoListTooLong)) "adms: error"))
-        ((fx> total (pr/ADMR-MAX-BYTES))
-         (mv-err-resp (status-from-proto (pr/ProtoTooLarge)) "adms: error"))
+        ((fx> ntids (pr/ADMP-MAX-LIST-ITEMS)) (adms-err-code 12))
+        ((fx> total (pr/ADMR-MAX-BYTES)) (adms-err-code 1))
         (t
          (let* ((nops (len ops))
-                ((sbh !strbuf) (strbuf-push-u64! (strbuf-push-u32! (strbuf-push-u32! (strbuf-new 16) plen) 1) lsn))
+                ((sbh !strbuf) (strbuf-push-u64! (strbuf-push-u64! (strbuf-new 16) (fxor plen 4294967296)) lsn))
                 (h16 (strbuf-to-str sbh))
                 (hcrc (crc32c-str (crc32c-str 0 salt 0 8) h16 0 16))
                 ((s0 !strbuf) (push-write-ok-hdr! (strbuf-new total) total lsn flen))
+                ;; "ADMW" (1464681537) + ADMW-VERSION packed as one LE u64.
                 ((s1 !strbuf) (strbuf-push-u32!
-                                (strbuf-push-u32!
-                                  (strbuf-push-str!
-                                    (strbuf-push-u32! (strbuf-push-str! s0 h16) hcrc)
-                                    "ADMW")
-                                  (cd/ADMW-VERSION))
+                                (strbuf-push-u64!
+                                  (strbuf-push-u32! (strbuf-push-str! s0 h16) hcrc)
+                                  (fxor 1464681537 (fxshl (cd/ADMW-VERSION) 32)))
                                 nops))
                 ((s2 !strbuf) (cd/push-ops-validated! s1 ops))
                 ;; Compute fcrc over ADMW payload [55..55+plen) and incremental ADMR CRC32C (avoids extra 85 KiB copy).
                 (pre (strbuf-to-str s2))
                 (fcrc (crc32c-str hcrc pre 55 plen)))
-           (finish-write-ok s2 (crc32c-str 0 pre 0 (fx+ 55 plen)) t fcrc fbp ntids tids tlen))))))
+           (finish-write-ok! s2 (crc32c-str 0 pre 0 (fx+ 55 plen)) t fcrc fbp ntids tids tlen))))))
 
   ;; Deferred OP-WRITE OK response specification so native R1 encodes the ADML+ADMR buffer inside with-arena (0 GC!).
   (struct WriteEmitSpec
@@ -1049,11 +1058,9 @@
     (let ((rlen (len raw))
           (no-vr (vv/make-vblkresult vc nil nil nil)))
       (if (or (fx< rlen 36) (fx> rlen (pr/ADMQ-MAX-BYTES))
-              ;; "ADMQ" in little-endian byte order.
-              (not (fx= (bytes-u32-at raw 0) 1364018241))
-              (not (fx= (bytes-u32-at raw 4) (pr/ADMP-VERSION)))
-              (not (fx= (bytes-u32-at raw 8) rlen))
-              (not (fx= (bytes-u32-at raw 12) (pr/OP-WRITE)))
+              ;; "ADMQ" (1364018241) + ADMP-VERSION as LE u64, then rlen + OP-WRITE as LE u64.
+              (not (u64= (bytes-u64-at raw 0) (fxor 1364018241 (fxshl (pr/ADMP-VERSION) 32))))
+              (not (u64= (bytes-u64-at raw 8) (fxor rlen (fxshl (pr/OP-WRITE) 32))))
               (not (fx= (char-code-at raw 16) 7))
               (not (fx= (char-code-at raw 21) 7)))
         (values nil nil nil 0 0 -1 no-vr)
