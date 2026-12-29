@@ -16,9 +16,11 @@
 ;;; and (pk, loc) pairs in the pager scan buffer (pg/pager-ix-scan-key / pg/pager-ix-scan-val). pschema-row decodes
 ;;; the row at a loc. Changes are staged in the WAL and become durable at pschema-commit (heap writes always reach
 ;;; the OS first; in sync mode the heap is fdatasynced before the WAL), so close and reopen recovers the last commit.
-;;; A crash may also keep a later WAL prefix (an eviction writes the records of finished pager operations); every
-;;; update orders its steps (new index entries, the pk entry, then old entries) so any prefix only leaves index
-;;; entries the loc check filters.
+;;; A kill or a power failure may also keep a later WAL prefix (an eviction or a full WAL buffer writes the records of
+;;; finished pager operations): the next open then has a part of a transaction that never committed, rows and deletes. Every
+;;; update orders its steps (new index entries, the pk entry, then old entries), so that index and rows agree after any
+;;; prefix: an index entry too many fails the loc check. Without sync mode a power failure can lose the heap bytes of a row
+;;; that the WAL names; the row is absent then, or found and unreadable.
 ;;; Covering indexes (pschema-add-covering-index, marked "v <slot>" in schema.aps) are kept exact instead: every put,
 ;;; batch (overwrites and repeated pks included) and delete removes the entries it supersedes, so a query answers
 ;;; from the index leaves alone (no primary key lookup; an exact-prefix range is one leaf-chain scan). A crash can still
@@ -479,13 +481,20 @@
         ((schema-write dir (schema-text cols 0 inl)) 0)
         (t (PS-ERR-IO)))))
 
+  ;; Open heap.dat, or create it. Its name has to be on the disk before a commit counts on it, so the directory is synced then.
+  (def- heap-open ((dir str)) -> i64 (!fs)
+    (let* ((p (cat dir "/heap.dat")) (fd (fd-open p 2 0)))
+      (if (not (fx= fd -2)) fd
+        (let* ((new (fd-open p 6 420)) (rc (if (fx>= new 0) (fd-fsync-dir dir) 0)))
+          (if (or (fx>= rc 0) (fx= rc -38)) new (let ((_c (fd-close new))) -1))))))
+
   ;; Open the pager, then the heap, then validate (or, for a new table, create with layout inl) schema.aps; the sync
   ;; register gets bit 1 for an inline table. On a pager failure the pager has already closed its files; on any later
   ;; failure the heap fd and the pager are closed without a flush.
   (def- open-checked ((dir str) (cols (list PCol)) (frames i64) (sync i64) (types i64) (inl bool)) -> !i64-vec
     (!fs !fs-ro !try)
-    (let* (((s0 !i64-vec) (pg/pager-open dir frames sync)) (pok (fx= (rd s0 (pg/pager-ix-err)) 0))
-           (hfd (if pok (fd-open (cat dir "/heap.dat") 6 420) -1)) (tail (if (fx>= hfd 0) (fd-size hfd) -1))
+    (let* (((s0 !i64-vec) (pg/pager-open-dep dir frames sync "heap.dat")) (pok (fx= (rd s0 (pg/pager-ix-err)) 0))
+           (hfd (if pok (heap-open dir) -1)) (tail (if (fx>= hfd 0) (fd-size hfd) -1))
            (rs (if (fx>= tail 0) (schema-read dir) (cons (PS-ERR-IO) "")))
            (empty (and (fx= tail 0) (fx= (rd s0 (pg/pager-ix-rows)) 0)))
            (e (cond ((not pok) 0) ((fx< tail 0) (PS-ERR-IO)) (t (open-code dir cols rs empty inl))))
@@ -567,20 +576,24 @@
     (let (((s0 !i64-vec) (pschema-open dir cols frames sync)))
       (if (or (not (fx= (rd s0 (ux magic)) 1)) (errp s0)) s0 (heap-remap (mm/pager-mmap-attach s0) t))))
 
-  ;; Make every staged change durable: the heap (fdatasync in sync mode) before the one WAL block of pg/pager-commit
+  ;; Make every staged change durable: the heap (fdatasync in sync mode, unless the pager did it already because it had to write
+  ;; records before the commit, and no row came after that) before the last WAL block, which pg/pager-commit writes
   ;; (which carries the dirty-marker reset of a table with a covering index).
   (def pschema-commit ((st !i64-vec)) -> !i64-vec (!fs !fs-ro !try)
     (cond
       ((errp st) st)
-      ((and (fx= (fxand (rd st (ux sync)) 1) 1) (fx< (fd-fdatasync (rd st (ux hfd))) 0)) (set-err st (PS-ERR-IO)))
-      (t (heap-remap (sync-err (mm/pager-mmap-commit (mark-clean st))) nil))))
+      ((fx= (fxand (rd st (ux sync)) 1) 0) (heap-remap (sync-err (mm/pager-mmap-commit (mark-clean st))) nil))
+      (t (let (((s1 !i64-vec) (heap-sync st))) (if (errp s1) s1 (heap-remap (sync-err (mm/pager-mmap-commit (mark-clean s1))) nil))))))
+
+  ;; Sync heap.dat if it has rows that are not synced (see pg/pager-ix-dep).
+  (def- heap-sync ((st !i64-vec)) -> !i64-vec !fs
+    (cond ((or (errp st) (fx= (rd st (pg/pager-ix-dep)) 0)) st) ((fx< (fd-fdatasync (rd st (ux hfd))) 0) (set-err st (PS-ERR-IO))) (t (wr st (pg/pager-ix-dep) 0))))
 
   ;; Checkpoint: fdatasync the heap, then pg/pager-checkpoint (WAL, dirty pages and meta page, all synced).
   (def pschema-checkpoint ((st !i64-vec)) -> !i64-vec (!fs !fs-ro !try)
     (cond
       ((errp st) st)
-      ((fx< (fd-fdatasync (rd st (ux hfd))) 0) (set-err st (PS-ERR-IO)))
-      (t (heap-remap (sync-err (mm/pager-mmap-checkpoint (mark-clean st))) t))))
+      (t (let (((s1 !i64-vec) (heap-sync st))) (if (errp s1) s1 (heap-remap (sync-err (mm/pager-mmap-checkpoint (mark-clean s1))) t))))))
 
   ;; Switch the pager's no-WAL bulk-ingest mode (pg/pager-nowal) on (on = 1) or off (0): the heap is synced and the
   ;; marker reset staged first, the pager checkpoints, and the mappings are grown to the files. While on, changes are
@@ -589,16 +602,15 @@
   (def pschema-nowal ((st !i64-vec) (on i64)) -> !i64-vec (!fs !fs-ro !try)
     (cond
       ((errp st) st)
-      ((fx< (fd-fdatasync (rd st (ux hfd))) 0) (set-err st (PS-ERR-IO)))
       (t
-       (let* (((s1 !i64-vec) (pg/pager-nowal (mark-clean st) on)) (ok (rd s1 (pg/pager-ix-found))))
-         (wr (heap-remap (sync-err (mm/pager-mmap-remap s1)) t) (ux found) ok)))))
+       (let (((s0 !i64-vec) (heap-sync st)))
+         (if (errp s0) s0
+           (let* (((s1 !i64-vec) (pg/pager-nowal (mark-clean s0) on)) (ok (rd s1 (pg/pager-ix-found))))
+             (wr (heap-remap (sync-err (mm/pager-mmap-remap s1)) t) (ux found) ok)))))))
 
   ;; Checkpoint (heap first) and close every file; returns 0, a PS-ERR-* code, or the pager's error code. After an error,
   ;; and when heap.dat can't be synced, nothing that was staged since the last commit is written: the index would name rows
   ;; that are not on the disk, and an overwritten row would be lost with them. The next open recovers the last commit.
-  ;; One case is still open: with a covering index and a full log buffer, the marker that close stages can push records out
-  ;; before heap.dat is synced.
   (def pschema-close ((st !i64-vec)) -> i64 (!fs !fs-ro !try)
     (if (fx= (rd st (ux magic)) 1) (close-open st) (closed-rc st)))
 
@@ -607,11 +619,10 @@
 
   ;; pschema-close of an open state.
   (def- close-open ((st0 !i64-vec)) -> i64 (!fs !fs-ro !try)
-    (let* (((st !i64-vec) (heap-unmap (mark-clean st0))) (hfd (rd st (ux hfd))) (e0 (rd st (ux err)))
-           (e1 (cond ((not (fx= e0 0)) e0) ((and (fx>= hfd 0) (fx< (fd-fdatasync hfd) 0)) (PS-ERR-IO)) (t 0)))
-           (rc (if (fx= e1 0) (mm/pager-mmap-close st) (mm/pager-mmap-crash-close st)))
+    (let* (((st !i64-vec) (heap-unmap (mark-clean (heap-sync st0)))) (hfd (rd st (ux hfd))) (e (rd st (ux err)))
+           (rc (if (errp st) (mm/pager-mmap-crash-close st) (mm/pager-mmap-close st)))
            (_c (if (fx>= hfd 0) (fd-close hfd) 0)))
-      (if (fx= e1 0) rc e1)))
+      (if (fx= e 0) rc e)))
 
   ;; Close every file without flushing anything staged (what a process crash leaves); returns the error register.
   (def pschema-crash-close ((st !i64-vec)) -> i64 (!fs)
@@ -638,14 +649,15 @@
   (def pschema-put-batch ((st !i64-vec) (rows (vec dbt/DbRow))) -> !i64-vec (!fs !fs-ro !try)
     (if (inl-p st) (inl-put st rows) (put-rows st rows t)))
 
-  ;; Write chunk u8-vec (nb bytes) at the heap tail with one fd-pwrite-u8 (append-file fallback on Apple -38 ENOSYS).
+  ;; Write chunk u8-vec (nb bytes) at the heap tail with one fd-pwrite-u8 (append-file fallback on Apple -38 ENOSYS), and tell
+  ;; the pager that heap.dat has to be synced before any record that names a row in it (pg/pager-ix-dep).
   (def- heap-append-u8 ((st !i64-vec) (buf u8-vec) (nb i64)) -> !i64-vec (!fs !fs-ro !try)
     (let* ((hfd (rd-fx st (ux hfd))) (tail (rd-fx st (ux htail))) (rc (fd-pwrite-u8 hfd buf 0 nb tail))
            (ok (or (fx= rc nb)
                    (and (fx= rc -38) (fx= (fd-size hfd) tail)
                         (let ((path (cat (st-dir st) "/heap.dat")) (chunk (bytes-from-tvec buf 0 nb)))
                           (eq (at (xa-try (lambda () (append-file path chunk))) 0) 'ok))))))
-      (if ok (wr st (ux htail) (fx+ tail nb)) (set-err st (PS-ERR-IO)))))
+      (if ok (wr (wr st (ux htail) (fx+ tail nb)) (pg/pager-ix-dep) (fx+ hfd 1)) (set-err st (PS-ERR-IO)))))
 
   ;; Check value types vs[i..n) against packed types AND sum encoded payload byte size in one pass; -1 on type error,
   ;; -2 on oversized row (> 65,519 payload bytes).
