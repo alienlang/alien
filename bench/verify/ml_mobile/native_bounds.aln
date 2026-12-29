@@ -71,6 +71,7 @@
   (def- caller () -> str
     (cat "#include \"ampk_rt_internal.h\"\n"
          "extern void finish(uintptr_t, uint64_t, int64_t);\n"
+         "extern void ampk_fixture_store_le32(uint8_t *, uint32_t);\n"
          "static ampk_model m; static float x[256]; static uint8_t kv[2048+64], meta[256];\n"
          "static uint8_t plan[AMPK_PLAN_HEADER+64], mem[AMPK_MEMPLAN_HEADER+32];\n"
          "int ampk_exec_logit_rules(ampk_model *p, uint32_t n) { (void)p; (void)n; return AMPK_ERR_UNSUPPORTED; }\n"
@@ -83,10 +84,12 @@
          "  m.eff_threads=1; m.eff_ctx=m.lay.eff_ctx=4;\n"
          "  m.lay.kv_row_bytes=64; m.lay.kv_head_stride=256; m.lay.kv_side_stride=512;\n"
          "  m.lay.kv_layer_stride=1024;\n"
-         "  ampk_store_u32(meta+AMPK_M_HEAD_DIM,32); ampk_store_u32(meta+AMPK_M_KV_HEADS,2);\n"
-         "  ampk_store_u32(meta+AMPK_M_KV_FORMAT,AMPK_DT_F16);\n"
-         "  ampk_store_u32(a+AMPK_V_STRIDE,256); ampk_store_u32(a+32+AMPK_V_STRIDE,256);\n"
-         "  ampk_store_u32(a+32+AMPK_V_OFFSET,512);\n"
+         "  ampk_fixture_store_le32(meta+AMPK_M_HEAD_DIM,32);\n"
+         "  ampk_fixture_store_le32(meta+AMPK_M_KV_HEADS,2);\n"
+         "  ampk_fixture_store_le32(meta+AMPK_M_KV_FORMAT,AMPK_DT_F16);\n"
+         "  ampk_fixture_store_le32(a+AMPK_V_STRIDE,256);\n"
+         "  ampk_fixture_store_le32(a+32+AMPK_V_STRIDE,256);\n"
+         "  ampk_fixture_store_le32(a+32+AMPK_V_OFFSET,512);\n"
          "  int rc=ampk_exec_ops(&m,&r,0,1,1); r.i[0]=1;\n"
          "  if (!rc) rc=ampk_exec_ops(&m,&r,2,2,1);\n"
          "  finish((uintptr_t)kv,sizeof kv,rc);\n}\n"))
@@ -158,13 +161,15 @@
       (if (fx= (at r 0) 0) t
         (progn (print-err (cat "[FAIL] native bounds: " (car args) ": " (at r 1) (at r 2))) nil))))
 
-  ;; Everything but the unit under test: the process exit and the caller.
+  ;; Everything but the unit under test: the process exit, fixture stores and caller.
   (def- prepare ((dir str) (arm bool) (cc str)) -> bool (!io !fs !exec)
     (let* ((out (cat dir "/finish.aln")) (entry (cat dir "/entry.c"))
            (args (list "build/alien" "--alien-s" "--target" (if arm "aarch64-none" "x86-64-none") "-Os")))
       (write-file out (writer arm))
       (write-file entry (caller))
       (and (build (append args (list "--allow-syscall" "--file" out "--out-obj" (cat dir "/finish.o"))))
+           (build (append args (list "--verify-ir" "--file" "bench/verify/ml_mobile/native_bounds_seed_s.als"
+                                     "--out-obj" (cat dir "/seed.o"))))
            (build (list cc "-std=c11" "-O2" "-ffreestanding" "-fno-stack-protector" "-Iext/ml_mobile" "-Iext/ml_mobile/include"
                         "-c" entry "-o" (cat dir "/entry.o"))))))
 
@@ -178,7 +183,7 @@
                (build (list "build/alien" "--alien-s" "--allow-fp-simd" "--target" (if arm "aarch64-none" "x86-64-none") "-Os"
                              "--verify-ir" "--file" src "--out-obj" leaf))
                (build (list ld "-static" "--gc-sections" "--threads=1" "-e" "start" (cat dir "/entry.o")
-                            obj leaf (cat dir "/finish.o") "-o" exe)))
+                            obj leaf (cat dir "/finish.o") (cat dir "/seed.o") "-o" exe)))
         (let ((r (sh/exec-cmd (list exe) "")))
           (if (and (fx= (at r 0) 0) (fx= (len (at r 1)) 2112)) (at r 1)
             (progn (print-err (cat "[FAIL] KV_WRITE exit=" (str (at r 0)) ", bytes=" (str (len (at r 1))))) "")))

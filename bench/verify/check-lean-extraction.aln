@@ -562,7 +562,7 @@
       "bench/verify/ml_mobile/MlMobilePlanTypedExtracted.lean" t
       (list "bench/verify/ml_mobile/check-ml-mobile-extraction.aln" "bench/verify/ml_mobile/check_manifest.aln"
             "bench/verify/ml_mobile/check-ml-mobile-vectors.aln" "bench/verify/ml_mobile/native_bounds.aln"
-            "ext/ml_mobile/ampk_math_e10_s.als"
+            "bench/verify/ml_mobile/native_bounds_seed_s.als" "ext/ml_mobile/ampk_math_e10_s.als"
             "ext/ml_mobile/leaves/ampk_view_leaf_s.als" "ext/ml_mobile/leaves/ampk_tokenize_view_s.als")
       (list "bench/verify/ml_mobile/MlMobilePlanProofs.lean")
       (cat "./build/alien-lean --file bench/verify/ml_mobile/verify_plan.aln --module MlMobilePlanTypedExtracted"

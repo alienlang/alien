@@ -2,8 +2,7 @@
 #ifndef AMPK_NUMERICS_H
 #define AMPK_NUMERICS_H
 #include <float.h>
-#include <stddef.h>
-#include <stdint.h>
+#include "../ampk.h"
 #if FLT_EVAL_METHOD != 0 || defined(__FAST_MATH__) || (defined(__FINITE_MATH_ONLY__) && __FINITE_MATH_ONLY__) || (defined(__GNUC__) && !defined(__clang__) && defined(__GCC_IEC_559) && __GCC_IEC_559 == 0)
 #error "AMPK requires FLT_EVAL_METHOD==0 and strict IEC 60559 floating-point semantics"
 #endif
@@ -18,13 +17,6 @@
 #elif defined(__GNUC__)
 #pragma GCC optimize("fp-contract=off")
 #endif
-#ifndef AMPK_ERR_CODES_DEFINED
-#define AMPK_ERR_CODES_DEFINED 1
-enum {
-    AMPK_OK = 0, AMPK_ERR_ARG = 1, AMPK_ERR_FORMAT = 2, AMPK_ERR_MEMORY = 3, AMPK_ERR_UNSUPPORTED = 4,
-    AMPK_ERR_NONFINITE = 5, AMPK_ERR_RANGE = 6, AMPK_ERR_MAP = 7, AMPK_ERR_BACKEND = 8, AMPK_ERR_MASKED = 9
-};
-#endif
 #define AMPK_A8_32_BYTES 36u
 #define AMPK_A8_256_BYTES 276u
 #define AMPK_Q8_0_BYTES 34u
@@ -35,14 +27,10 @@ enum {
 #define AMPK_Q6_K_BYTES 210u
 #define AMPK_Q6_K_HDR_BYTES 18u
 #define AMPK_Q6_K_Q_BYTES 192u
-#define AMPK_A8_256_MAX_BITS 0x5F800000u
-#define AMPK_A8_256_MIN_BITS 0x17800000u
 static inline uint32_t ampk_f32_bits(float f) { uint32_t u; AMPK_MEMCPY(&u, &f, 4); return u; }
 static inline float ampk_bits_f32(uint32_t u) { float f; AMPK_MEMCPY(&f, &u, 4); return f; }
 static inline uint16_t ampk_load_u16(const uint8_t *p) { return (uint16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8)); }
-static inline void ampk_store_u16(uint8_t *p, uint16_t v) { p[0] = (uint8_t)(v & 0xFFu); p[1] = (uint8_t)(v >> 8); }
 static inline uint32_t ampk_load_u32(const uint8_t *p) { return (uint32_t)ampk_load_u16(p) | ((uint32_t)ampk_load_u16(p + 2) << 16); }
-static inline void ampk_store_u32(uint8_t *p, uint32_t v) { ampk_store_u16(p, (uint16_t)(v & 0xFFFFu)); ampk_store_u16(p + 2, (uint16_t)(v >> 16)); }
 static inline void ampk_q4_k_decode_sc_m(const uint8_t *scales, unsigned i, int32_t *sc, int32_t *m) {
     if (i < 4u) { *sc = (int32_t)(scales[i] & 63u); *m = (int32_t)(scales[i + 4u] & 63u); }
     else { *sc = (int32_t)((scales[i + 4u] & 15u) | ((scales[i - 4u] >> 6) << 4)); *m = (int32_t)((scales[i + 4u] >> 4) | ((scales[i] >> 6) << 4)); }
