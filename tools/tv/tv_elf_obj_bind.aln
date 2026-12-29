@@ -8,6 +8,7 @@
   (import tv_elf_obj_arch :as arch)
   (import tv_elf_obj_abi :as abi)
   (export bytes-to-bytetree-256-lean
+          render-bytetree-leaves
           parse-elf64-rel
           check-elf-obj-policy
           verify-x64-elf-obj-binding
@@ -122,10 +123,13 @@
                (cons (cat "(ByteTree.node " (str (nth 2 cur)) " ")
                  (cons (nth 3 cur) (cons " " (cons (nth 4 cur) (cons ")" rest))))) acc))))))
 
+  ;; Render a balanced Lean `ByteTree` from ordered, already encoded leaves.
+  (def render-bytetree-leaves ((leaves (list any))) -> str
+    (flatten-bt-loop (list (merge-bt-tree leaves)) nil))
+
   ;; Emit a balanced 256-byte-leaf Lean `ByteTree` literal for `bs`.
   (def bytes-to-bytetree-256-lean ((bs str)) -> str
-    (if (fx= (len bs) 0) "(ByteTree.leaf 0 0)"
-      (flatten-bt-loop (list (merge-bt-tree (split-bt256-leaves bs 0 (len bs) nil))) nil)))
+    (render-bytetree-leaves (split-bt256-leaves bs 0 (len bs) nil)))
 
   ;; Verify ELF name byte is safe printable ASCII without quotes, backslash, or braces.
   (def- safe-elf-name-byte-p ((c i64)) -> bool
