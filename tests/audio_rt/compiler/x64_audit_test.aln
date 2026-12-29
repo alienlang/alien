@@ -1627,6 +1627,24 @@
            (must-ok (cd/decode-x64-coff bs) (lambda ((obj cd/CoffDecObj)) -> bool
              (and (t-rules-coff-object p bs obj) (t-rules-coff-bodies p bs obj)))))))))
 
+;; Flip one constant word only and require its own pinned-constant diagnostic, not another pool or binding error.
+(def- t-pinned-constant-lanes () -> bool
+  (let ((p (kw1/w1-gain-mix t)))
+    (with-elf (ex64/emit-x64-elf p) (lambda ((bs str) (obj od/DecObj)) -> bool
+      (let ((f32 (sym-of obj "Lx64_abs_f32")) (f64 (sym-of obj "Lx64_abs_f64")))
+        (if (or (null f32) (null f64)) nil
+          (let ((word (lambda ((s od/DecSym) (off i64) (why str)) -> bool
+                        (let* ((at (fx+ (od/decsym-val s) off))
+                               (old (u32-at (od/decobj-rodata obj) at)))
+                          (neg-elf p (patch-rodata bs obj at (le32 (fxxor old 1))) why)))))
+            (and (must-accept p bs)
+                 (bool-cases (lambda ((off i64)) -> bool
+                               (funcall word f32 off "pinned 8x32 constant bit mismatch for Lx64_abs_f32"))
+                   (0) (4) (8) (12) (16) (20) (24) (28))
+                 (bool-cases (lambda ((off i64)) -> bool
+                               (funcall word f64 off "pinned 2x64 constant bit mismatch for Lx64_abs_f64"))
+                   (0) (4) (8) (12))))))))))
+
 ;; Entry point: returns 0 on full pass, or bitmask of failed suites.
 (def main () -> i64
   (let ((r0 (if (t-positive-audits) 0 1))
@@ -1647,5 +1665,5 @@
         (r15 (if (t-x64-audit-linear-guards) 0 32768))
         (r16 (if (t-x64-nonproc-be-cap) 0 65536))
         (r17 (if (t-coff-syms-past-text) 0 131072))
-        (r18 (if (t-auditor-rules) 0 262144)))
+        (r18 (if (and (t-auditor-rules) (t-pinned-constant-lanes)) 0 262144)))
     (fxor r0 (fxor r1 (fxor r2 (fxor r3 (fxor r4 (fxor r5 (fxor r6 (fxor r7 (fxor r8 (fxor r9 (fxor r10 (fxor r11 (fxor r12 (fxor r13 (fxor r14 (fxor r15 (fxor r16 (fxor r17 r18))))))))))))))))))))
