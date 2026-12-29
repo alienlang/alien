@@ -1133,10 +1133,94 @@
                        "the large entry sits alone, with no temporary file behind it")))
         (remove-dir st5 dir "the large directory goes away")))))
 
+;; These checks cover dotted cache-directory names, the key alphabet, temporary-file reaping and an exact 64 MiB
+;; entry; p3_io_fuzz_adapter_cases covers the one-byte-larger writer refusal. Accepted entries come back byte for byte,
+;; and refusals carry their whole text.
+
+;; "code: message" of a result, or "ok".
+(def- outcome ((res (pair sym any))) -> str
+  (if (dc/rt-ok? res) "ok" (cat (dc/rt-err-code res) ": " (dc/rt-err-msg res))))
+
+;; Stores one entry in a new directory at dir, which ends in dots, and finds it again after a reopen.
+(def- dotted-name ((st0 i64) (dir str) (label str)) -> i64 (!io !ffi !fs !fs-ro !try)
+  (let ((opened (dc/ptx-disk-cache-open dir)) (key (stress-key "dotted" "sm_80")))
+    (if (not (dc/rt-ok? opened))
+      (chk st0 nil (cat label ": " (outcome opened)))
+      (let* ((stored (outcome (dc/ptx-disk-cache-put! (cdr opened) key (base-payload))))
+             (_c (dc/ptx-disk-cache-close! (cdr opened)))
+             (again (dc/ptx-disk-cache-open dir))
+             (st1 (chk st0 (and (equal stored "ok") (dc/rt-ok? again)
+                                (hit-is (dc/ptx-disk-cache-get (cdr again) key) (base-payload))
+                                (dc/ptx-disk-cache-close! (cdr again)))
+                       label)))
+        (remove-dir st1 dir (cat label ", and goes away"))))))
+
+;; Directory names, the key alphabet, and which temporary files are old enough and named well enough to go.
+(def- test-edges ((st0 i64) (base str)) -> i64 (!io !ffi !fs !fs-ro !try)
+  (let* ((st1 (dotted-name st0 (in-dir base "v1.") "a directory whose name ends in one dot is a cache"))
+         (st2 (dotted-name st1 (in-dir base "v1..") "a directory whose name ends in two dots is a cache"))
+         (dir (in-dir base "edges"))
+         (opened (dc/ptx-disk-cache-open dir)))
+    (if (not (dc/rt-ok? opened))
+      (chk st2 nil (cat "the edge cache opens: " (outcome opened)))
+      (let* ((cache (cdr opened))
+             (stem (sub (stress-key "edges" "sm_80") 0 63))
+             (key (cat stem "a"))
+             (stored (outcome (dc/ptx-disk-cache-put! cache key (base-payload))))
+             (before (outcome (dc/ptx-disk-cache-get cache (cat stem "`"))))
+             (st3 (chk st2 (and (equal stored "ok") (hit-is (dc/ptx-disk-cache-get cache key) (base-payload))
+                                (equal before "ERR_INVALID_ARG: a PTX disk cache key is 64 lowercase hex characters")
+                                (dc/ptx-disk-cache-close! cache))
+                       (cat "a key may end in a, and the character before it is refused: " before)))
+             (reopened (reopen-on-the-hour dir 100)) (planted (car reopened)) (again (cdr reopened))
+             (names (sys-readdir dir))
+             (st4 (chk st3 (and planted (dc/rt-ok? again) (present-p names ".tmp.") (not (present-p names ".tmp.a")))
+                       "the reaper needs one character after the temporary prefix"))
+             (st5 (chk st4 (and planted (dc/rt-ok? again) (present-p names ".tmp.hour") (not (present-p names ".tmp.later")))
+                       "a temporary file stays at an hour and goes one second later"))
+             (st6 (chk st5 (and (dc/rt-ok? again) (hit-is (dc/ptx-disk-cache-get (cdr again) key) (base-payload))
+                                (dc/ptx-disk-cache-close! (cdr again)))
+                       "the entry beside them still hits")))
+        (remove-dir st6 dir "the edge directory goes away")))))
+
+;; Plants the temporary files of test-edges and opens the cache: (planted . result). The file of exactly one hour
+;; is only that old within one second, so this starts again when the clock has moved on before the open ended.
+(def- reopen-on-the-hour ((dir str) (tries i64)) -> (pair bool any) (!io !ffi !fs !fs-ro !try)
+  (let* ((now (c-time 0))
+         (planted (and (plant-temp (in-dir dir ".tmp.") (fx- now 86400)) (plant-temp (in-dir dir ".tmp.a") (fx- now 86400))
+                       (plant-temp (in-dir dir ".tmp.later") (fx- now 3601)) (plant-temp (in-dir dir ".tmp.hour") (fx- now 3600))))
+         (again (dc/ptx-disk-cache-open dir)))
+    (cond
+      ((fx= (c-time 0) now) (cons planted again))
+      ((fx= tries 0) (cons nil again))
+      (t (progn (if (dc/rt-ok? again) (dc/ptx-disk-cache-close! (cdr again)) nil)
+                (reopen-on-the-hour dir (fx- tries 1)))))))
+
+;; Creates a file at path that was last written at sec.
+(def- plant-temp ((path str) (sec i64)) -> bool (!ffi !fs)
+  (and (write-file path "leftover") (set-mtime path sec 0)))
+
+;; An entry whose file is exactly 64 MiB, the 84 byte header included. The largest payload has 67108780 bytes, and is
+;; built in whole chunks and one partial chunk.
+(def- test-largest ((st0 i64) (base str)) -> i64 (!io !ffi !fs !fs-ro !try)
+  (let* ((dir (in-dir base "largest")) (opened (dc/ptx-disk-cache-open dir)))
+    (if (not (dc/rt-ok? opened))
+      (chk st0 nil (cat "the largest-entry cache opens: " (outcome opened)))
+      (let* ((cache (cdr opened)) (kind (dc/IMAGE-KIND-CUBIN)) (key (stress-key "largest" "sm_90"))
+             (chunk (cubin-payload 65536 23))
+             ((sb !strbuf) (repeat-chunk (strbuf-new 67108780) chunk 1023))
+             (payload (strbuf-to-str (strbuf-push-slice! sb chunk 0 65452)))
+             (stored (outcome (dc/ptx-disk-cache-put-image! cache kind key payload)))
+             (got (dc/ptx-disk-cache-get-image cache kind key))
+             (st1 (chk st0 (and (fx= (len payload) 67108780) (equal stored "ok") (hit-is got payload)
+                                (dc/ptx-disk-cache-close! cache))
+                       (cat "an entry of exactly 64 MiB stores and comes back byte for byte: put " stored ", get " (outcome got)))))
+        (remove-dir st1 dir "the largest-entry directory goes away")))))
+
 ;; Every hardening group in turn, each in its own directory.
 (def- test-hardening ((st0 i64) (base str)) -> i64 (!io !ffi !fs !fs-ro !try)
-  (test-large (test-stale-temps (test-permissions (test-path-shapes (test-stale-handle st0 base) base) base) base)
-              base))
+  (let ((st1 (test-stale-temps (test-permissions (test-path-shapes (test-stale-handle st0 base) base) base) base)))
+    (test-largest (test-large (test-edges st1 base) base) base)))
 
 ;; Resource and syscall failures run in children so the parent never inherits RLIMIT_AS or seccomp changes.
 

@@ -25,6 +25,7 @@
 (extern-c x-quit "_exit" ((code i32)) -> void)
 (extern-c x-exit "exit" ((code i32)) -> void)
 (extern-c x-malloc "malloc" ((n u64)) -> c-ptr)
+(extern-c x-free "free" ((p c-ptr)) -> void)
 (extern-c x-pipe "pipe" ((fds c-ptr)) -> i32)
 (extern-c x-read "read" ((fd i32) (p c-ptr) (n u64)) -> i64)
 (extern-c x-write "write" ((fd i32) (p c-ptr) (n u64)) -> i64)
@@ -1001,11 +1002,62 @@
     (same "dl_loader empty candidates" (car (dl/dl-open-first nil (dl/RTLD-LAZY-LOCAL))) 'err)
     0))
 
+;; Exact edges of one process: the longest text, an older stamp, a stale handle to the slot in teardown, and prepare
+;; handlers nested three deep. Nothing uses the guard afterwards, so its block is freed.
+(def- t-edges () -> i64 (!io !ffi)
+  (let* ((g (fg/guard-open)) (now (fg/guard-stamp g)) (pid (fg/forkstamp-pid now)) (gen (fg/forkstamp-gen now))
+         (current (lambda (p n) (fg/stamp-current? g (fg/make-forkstamp p n))))
+         (report (lambda (text) (progn (fg/report-error! g -5 text) (ffi-read-str (fg/last-error g) 512))))
+         (last-kept (cat (s/repeat "y" 510) "z")) (stored (cat last-kept (bytes-byte 0))))
+    (same "only this process and generation are current"
+          (list (current pid gen) (current pid (fx- gen 1)) (current (fx+ pid 1) gen) (current (fx- pid 1) gen)) '(t nil nil nil))
+    (ok! "a text of 511 bytes is kept whole and ends in a NUL" (equal (report last-kept) stored))
+    (let* ((buf (fg/last-error g))
+           (_seed (fg/report-error! g -5 (s/repeat "X" 511)))
+           (_poison (ffi-write-u8 buf 511 88))
+           (kept2 (cat "A" (s/repeat "b" 509) "Z"))
+           (got2 (report (cat kept2 "!"))))
+      (ok! "a text of 512 bytes overwrites a poisoned buffer and ends in a NUL"
+           (and (equal got2 (cat kept2 (bytes-byte 0)))
+                (fx= (ffi-read-u8 buf 0) 65)
+                (fx= (ffi-read-u8 buf 510) 90)
+                (fx= (ffi-read-u8 buf 511) 0))))
+    (let* ((old (fg/session-create! g 11 nil)) (_d (fg/session-destroy! g old)) (h (fg/session-create! g 12 nil)))
+      (same "the new session took the same slot" (list (fxand (fxshr old 1) 63) (fxand (fxshr h 1) 63)) '(0 0))
+      (same "begin its teardown" (fg/session-destroy-begin! g h) 12)
+      (same "the slot's former handle cannot finish it"
+            (list (fg/session-destroy-finish! g old) (fg/last-error-text g) (free-locks g)) (list -3 (closed) '(0 16)))
+      (same "its own handle can" (list (fg/session-destroy-finish! g h) (free-locks g)) '(0 (0 0))))
+    (fg/fork-prepare! g) (fg/fork-prepare! g) (fg/fork-prepare! g)
+    (same "only the outermost of three prepares releases the locks"
+          (list (progn (fg/fork-parent! g) (free-locks g)) (progn (fg/fork-parent! g) (free-locks g)) (progn (fg/fork-parent! g) (free-locks g)))
+          '((16 16) (16 16) (0 0)))
+    (x-free g)
+    0))
+
+;; A Vulkan session in the last of the 64 records marks a child as much as one in the first. The same table without it
+;; gives a ready child.
+(def- t-last-vulkan () -> i64 (!io !ffi)
+  (let* ((g (fg/guard-open)) (hs (fill-sessions g 63 nil)))
+    (wr! (pv) 0 g)
+    (in-child "63 plain sessions" (lambda () (same "child of 63 plain sessions" (fg/guard-state g) 'ready)))
+    (let ((h (fg/session-create! g 9 t)))
+      (same "the Vulkan session is in the last record" (fxand (fxshr h 1) 63) 63)
+      (in-child "Vulkan session in the last record"
+        (lambda ()
+          (same "child of a Vulkan session in the last record"
+                (list (fg/guard-state g) (fg/session-create! g 4 nil) (fg/last-error-text g)) (list 'vulkan 0 (vulkan)))))
+      (same "end the last session" (fg/session-destroy! g h) 9))
+    (wr! (pv) 0 0)
+    (destroy-all g hs)
+    (x-free g)
+    0))
+
 (def main () -> i64 (!io !ffi !actors)
   (progn
     (if (and (= (x-mmap (sh) 4096 3 1048609 -1 0) (sh)) (= (x-mmap (pv) 4096 3 1048610 -1 0) (pv))) nil (error "cannot map the test state"))
     (register!) (t-dl-loader-link) (t-destructor)
-    (t-single) (t-idle)
+    (t-single) (t-edges) (t-idle) (t-last-vulkan)
     (t-busy "runtime lock held" fg/guard-runtime-lock) (t-busy "start lock held" fg/guard-init-lock)
     (t-in-call) (t-unregistered) (t-vulkan) (t-no-child)
     (t-no-record "no memory for a record" 24) (t-no-record "record not installed" 40)

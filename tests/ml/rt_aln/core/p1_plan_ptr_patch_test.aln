@@ -70,13 +70,14 @@
 ;;; ---- Double kernels ----
 
 ;; CUfunction values and their parameter sizes: add (out a b u32 n) and scale (out in u32 k u32 n) over u32 elements, pack
-;; (out #(u64 u64 u64)) which stores the sum of a struct, and nop.
+;; (out #(u64 u64 u64)) which stores the sum of a struct, nop, and tag (out u8 k u64 v) which stores k + v.
 (def- f-add () -> i64 1001)
 (def- f-scale () -> i64 1002)
 (def- f-pack () -> i64 1003)
 (def- f-nop () -> i64 1004)
+(def- f-tag () -> i64 1005)
 (def- sizes-of ((f int)) -> (list i64)
-  (cond ((= f 1001) '(8 8 8 4)) ((= f 1002) '(8 8 4 4)) ((= f 1003) '(8 24)) (t nil)))
+  (cond ((= f 1001) '(8 8 8 4)) ((= f 1002) '(8 8 4 4)) ((= f 1003) '(8 24)) ((= f 1005) '(8 1 8)) (t nil)))
 
 ;; Snapshot of a launch, 192 bytes: magic, owner graph, function, index, seven dimensions from 32 and parameters every 24
 ;; bytes from 64. Offsets into CUDA_KERNEL_NODE_PARAMS_v2 are those of cuda.h.
@@ -109,6 +110,7 @@
     (cond ((fx= f (f-add)) (add-loop o (rd r 88) (rd r 112) 0 (ffi-read-u32 r 136)))
           ((fx= f (f-scale)) (scale-loop o (rd r 88) (ffi-read-u32 r 112) 0 (ffi-read-u32 r 136)))
           ((fx= f (f-pack)) (wr! o 0 (fx+ (rd r 88) (fx+ (rd r 96) (rd r 104)))))
+          ((fx= f (f-tag)) (wr! o 0 (fx+ (ffi-read-u8 r 88) (rd r 112))))
           (t (must (fx= f (f-nop)))))))
 
 ;;; ---- Double driver ----
@@ -812,6 +814,31 @@
     (same "one graph" (car (counts x id)) 1)
     (finish "random moves" x 0)))
 
+;;; ---- Exact edges ----
+
+;; Bytes per element of every RtDtype code, in order: f32 f64 i32 u32 i64 u64 bool f16 bf16 u8.
+(def- largest-counts ((x pp/PlanCtx) (dt i64) (sizes (list i64))) -> i64 (!io !ffi)
+  (if (null sizes)
+    0
+    (let ((n (fx/ 68719476736 (car sizes))) (buf (lambda (k) (reg-try x (list (pp/make-planbuf dt k)) nil (list (op (f-nop) nil))))))
+      (same (cat "largest count of dtype " (str dt)) (list (buf n) (buf (fx+ n 1))) '(ok (too-large . 0)))
+      (largest-counts x (fx+ dt 1) (cdr sizes)))))
+
+(def- t-edges () -> i64 (!io !ffi)
+  (let* ((x (fresh!)) (b (u32s 8)) (nop (list (op (f-nop) nil)))
+         (arg (lambda (a) (reg-try x (list b) (list b) (one-op (list (out 0) a (in 0) (lit 8))))))
+         (byte1 (pp/plan-register! x (bufs 1 nil) nil nop))
+         (at-end (lambda ((p int)) (list (run-rows x byte1 (list (vec p 1 9 0)) nil 0) (pp/plan-error x))))
+         (o (dev! 8))
+         (tag (pp/plan-register! x nil (list (pp/make-planbuf 5 1)) (list (op (f-tag) (list (out 0) (pp/PaBytes (bytes-byte 5)) (pp/PaBytes (bytes-u64 1000))))))))
+    (largest-counts x 0 '(4 8 4 4 8 8 1 2 2 1))
+    (same "last byte an output parameter can name" (list (arg (pp/PaOut 0 31)) (arg (pp/PaOut 0 32))) '(ok (bad-op . 0)))
+    (same "outputs start at position 0" (list (arg (out 0)) (arg (out -1))) '(ok (bad-op . 0)))
+    (same "a buffer may lie on the last usable byte, 2^60 - 2" (at-end (- (top) 2)) '(-1 (not-resident . 0)))
+    (same "but not one byte later" (at-end (- (top) 1)) '(-1 (addr-range . 0)))
+    (same "a one byte parameter keeps its own word" (list (run-rows x tag nil (list (vec o 1 5 0)) 0) (rd o 0)) '(0 1005))
+    (finish "edges" x 0)))
+
 ;;; ---- C headers ----
 
 ;; The numbers this module shares with the C runtime, as they stand in its headers.
@@ -830,6 +857,6 @@
   (progn
     (if (= (x-mmap (st) 17825792 3 1048610 -1 0) (st)) nil (error "cannot map the state of the double"))
     (t-headers) (t-open) (t-replay) (t-eager) (t-offsets) (t-refusal) (t-quarantine) (t-quarantine-full) (t-build-failures) (t-launch-failures) (t-async-failures)
-    (t-arguments) (t-sharing) (t-calls) (t-static) (t-residency) (t-register) (t-slots) (t-reopen) (t-alias-random) (t-largest) (t-most-launches) (t-inputs-only) (seeds 12)
+    (t-arguments) (t-sharing) (t-calls) (t-static) (t-residency) (t-register) (t-edges) (t-slots) (t-reopen) (t-alias-random) (t-largest) (t-most-launches) (t-inputs-only) (seeds 12)
     (print (cat "P1_PLAN_PTR_PATCH_TEST_PASS " (str (g 0)) " checks"))
     0))
