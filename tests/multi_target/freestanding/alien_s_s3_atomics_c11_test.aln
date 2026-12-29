@@ -539,9 +539,46 @@
        "(mov-rr 31 29) (ldp-post 29 30 31 2) (ret)\n"
        ") nil (ev 1 (csp-v1 0 -1 (imap) (def) (use) (calls)) (air-fn \"f\") (tier2-v1 (sig (params) (rets i64) legacy) (layout) 0 0 (entry-copy 0 0) (calls))))\n))\n"))
 
-;; Verify interprocedural `.rodata` TSan hook summaries (positive 1-level + 2-level const-bytes load through `call-leaf`,
-;; and 1-level + 2-level forged `.rodata` write rejections) on target `tgt`.
-(def- a7-run-ro-interproc ((alien str) (irv str) (wd str) (tgt str) (want str)) -> bool (!io !fs !exec)
+;; Generate a TSan store with a writable destination, directly or through one or two slice-forwarding leaves.
+(def- a7-ro-store-src ((depth i64)) -> str
+  (cat "(const-bytes ro_c \"abcd\")\n"
+       "(static-buf rw_c 4 :mut)\n"
+       "(def keep_ro () -> i64 (return (atomic-load-u8 ro_c 0 :acquire)))\n"
+       (if (fx= depth 0)
+         "(def top () -> i64 (atomic-store-u8! rw_c 0 1 :release) (return 0))\n"
+         (cat "(def h_st ((s (slice u8 mut))) -> i64 (atomic-store-u8! s 0 1 :release) (return 0))\n"
+              (if (fx= depth 1)
+                "(def top () -> i64 (return (call-leaf h_st rw_c)))\n"
+                (cat "(def mid_st ((s (slice u8 mut))) -> i64 (return (call-leaf h_st s)))\n"
+                     "(def top () -> i64 (return (call-leaf mid_st rw_c)))\n"))))))
+
+;; Mutate only the destination address: replacing a load hook with a void store also breaks the call's ABI.
+(def- a7-run-ro-store ((alien str) (irv str) (wd str) (tgt str) (depth i64)) -> bool (!io !fs !exec)
+  (let* ((stem (cat "ro" (str depth) "_store_" tgt))
+         (label (cat tgt " " (str depth) "-level __tsan_atomic8_store"))
+         (src (a7-write wd (cat stem ".aln") (a7-ro-store-src depth)))
+         (mir (cat wd "/" stem ".mir"))
+         (args (list irv "--target" tgt "--strict-unpriv" "--allow-static-mut" "--tsan-atomics" "--air-file"))
+         (callee (if (fx= depth 1) "h_st" "mid_st"))
+         (want (cond
+                 ((fx= depth 0) (cat "read-only .rodata address passed in " (if (equal tgt "x86-64-none") "rdi" "x0") " to __tsan_atomic8_store"))
+                 ((equal tgt "x86-64-none") (cat "read-only .rodata address in rdi passed to writing/escaping param of xfn:" callee))
+                 (t (cat "to " callee ": read-only .rodata address in writing/escaping param")))))
+    (a7-ok (cat label " compile writable fixture + --verify-ir")
+      (list alien "--target" tgt "-O2" "--allow-static-mut" "--tsan-atomics" "--verify-ir" "--file" src
+            "--out-obj" (cat wd "/" stem ".o") "--emit-mir" mir))
+    (a7-ok (cat label " standalone IRV accepts writable destination") (append args (list mir)))
+    (let* ((dump (read-file mir))
+           (rw "\"xsd_rw_c\")")
+           ;; keep_ro materializes the sole const-bytes label. The closing paren selects an operand, not the sdata row.
+           (ro "\"xbx_dr_fs_u_0\")"))
+      (a7-chk (cat label " MIR has one writable address operand and a real .rodata operand")
+        (and (fx= (len (s/split-str dump rw)) 2) (s/contains dump ro)))
+      (let ((forged (a7-write wd (cat stem "_forged.mir") (s/replace-all dump rw ro))))
+        (a7-fail (cat label " rejects forged .rodata destination") want (append args (list forged)))))))
+
+;; Retain the positive one- and two-level const-bytes loads and test the corresponding store-through summaries.
+(def- a7-run-ro-interproc ((alien str) (irv str) (wd str) (tgt str)) -> bool (!io !fs !exec)
   (let* ((s1 (a7-write wd (cat "ro1_" tgt ".aln")
                (cat "(const-bytes ro_c \"abcd\")\n"
                     "(def h_ld ((s (slice u8))) -> i64 (return (atomic-load-u8 s 0 :acquire)))\n"
@@ -550,18 +587,13 @@
                (cat "(const-bytes ro_c \"abcd\")\n"
                     "(def h_ld ((s (slice u8))) -> i64 (return (atomic-load-u8 s 0 :acquire)))\n"
                     "(def mid_ld ((s (slice u8))) -> i64 (return (call-leaf h_ld s)))\n"
-                    "(def top2 () -> i64 (return (call-leaf mid_ld ro_c)))\n")))
-         (m1 (cat wd "/ro1_" tgt ".mir")) (m2 (cat wd "/ro2_" tgt ".mir")))
+                    "(def top2 () -> i64 (return (call-leaf mid_ld ro_c)))\n"))))
     (a7-ok (cat tgt " positive 1-level const-bytes atomic-load-u8 via call-leaf (--tsan-atomics --verify-ir)")
-      (list alien "--target" tgt "-O2" "--tsan-atomics" "--verify-ir" "--file" s1 "--out-obj" (cat wd "/ro1_" tgt ".o") "--emit-mir" m1))
+      (list alien "--target" tgt "-O2" "--tsan-atomics" "--verify-ir" "--file" s1 "--out-obj" (cat wd "/ro1_" tgt ".o")))
     (a7-ok (cat tgt " positive 2-level const-bytes atomic-load-u8 via call-leaf (--tsan-atomics --verify-ir)")
-      (list alien "--target" tgt "-O2" "--tsan-atomics" "--verify-ir" "--file" s2 "--out-obj" (cat wd "/ro2_" tgt ".o") "--emit-mir" m2))
-    (let ((f1 (a7-write wd (cat "ro1f_" tgt ".mir") (s/replace-all (read-file m1) "__tsan_atomic8_load" "__tsan_atomic8_store")))
-          (f2 (a7-write wd (cat "ro2f_" tgt ".mir") (s/replace-all (read-file m2) "__tsan_atomic8_load" "__tsan_atomic8_store"))))
-      (a7-fail (cat tgt " IRV rejects 1-level forged call-leaf .rodata write via __tsan_atomic8_store") want
-        (list irv "--target" tgt "--air-file" f1 "--strict-unpriv" "--tsan-atomics"))
-      (a7-fail (cat tgt " IRV rejects 2-level forged call-leaf .rodata write via __tsan_atomic8_store") want
-        (list irv "--target" tgt "--air-file" f2 "--strict-unpriv" "--tsan-atomics")))))
+      (list alien "--target" tgt "-O2" "--tsan-atomics" "--verify-ir" "--file" s2 "--out-obj" (cat wd "/ro2_" tgt ".o")))
+    (a7-run-ro-store alien irv wd tgt 1)
+    (a7-run-ro-store alien irv wd tgt 2)))
 
 ;; Verify `local-buf` (and `slice-sub` of `local-buf`) atomics work without `--tsan-atomics` and fail cleanly at compile
 ;; time under `--tsan-atomics` consistently across x86-64 ELF, AArch64 ELF, and AArch64 Mach-O64.
@@ -609,13 +641,11 @@
     (a7-fail "--allow-wasm-atomics rejected on x86-64-none" "requires --target wasm32-none"
       (list alien "--target" "x86-64-none" "-O2" "--allow-wasm-atomics" "--file" src "--out-obj" (cat wd "/nwa.o")))
     (a7-run-local-buf-tsan alien wd (list "x86-64-none" "aarch64-none" "aarch64-apple-none"))
-    (a7-run-ro-interproc alien irv wd "x86-64-none" "read-only .rodata address")
-    (a7-run-ro-interproc alien irv wd "aarch64-none" "forbidden static code/data label address")
-    ;; Direct IR-verifier negative checks: AArch64 ldxr-x vs ldaxr-x unwritten stack read, TSan MIR without --tsan-atomics,
-    ;; forged direct .rodata writes via TSan on x86-64 & AArch64, and 0xFE Wasm rejected without --allow-wasm-atomics.
+    (a7-run-ro-interproc alien irv wd "x86-64-none")
+    (a7-run-ro-interproc alien irv wd "aarch64-none")
+    ;; Direct IR-verifier negative checks: unwritten AArch64 stack reads, opt-in TSan hooks, .rodata stores,
+    ;; and Wasm atomics without --allow-wasm-atomics.
     (let ((tmir (cat wd "/tsan.mir")) (wfe (cat wd "/w32_fe.o"))
-          (rosrc (a7-write wd "ro_ld.aln" "(const-bytes ro_c \"abcd\")\n(def f () -> i64 (return (atomic-load-u8 ro_c 0 :acquire)))\n"))
-          (rox (cat wd "/ro_x64.mir")) (roa (cat wd "/ro_a64.mir"))
           (mu-ax (a7-write wd "a64_unw_ldaxr.mir" (a7-a64-unwritten-mir "ldaxr-x")))
           (mu-x  (a7-write wd "a64_unw_ldxr.mir"  (a7-a64-unwritten-mir "ldxr-x"))))
       (a7-fail "IRV rejects forged AArch64 ldaxr-x reading unwritten stack bytes" "read of unwritten stack bytes"
@@ -626,16 +656,8 @@
         (list alien "--target" "x86-64-none" "-O2" "--allow-static-mut" "--tsan-atomics" "--file" src "--out-obj" (cat wd "/tm.o") "--emit-mir" tmir))
       (a7-fail "IRV rejects __tsan_atomic* MIR without --tsan-atomics" "call target not a valid fn entry"
         (list irv "--target" "x86-64-none" "--air-file" tmir "--strict-unpriv" "--allow-static-mut"))
-      (a7-ok "emit x86-64 const-bytes TSan MIR for forged .rodata write test"
-        (list alien "--target" "x86-64-none" "-O2" "--tsan-atomics" "--verify-ir" "--file" rosrc "--out-obj" (cat wd "/rx.o") "--emit-mir" rox))
-      (let ((frox (a7-write wd "ro_x64_forged.mir" (s/replace-all (read-file rox) "__tsan_atomic8_load" "__tsan_atomic8_store"))))
-        (a7-fail "IRV rejects forged x86-64 .rodata write via __tsan_atomic8_store" "read-only .rodata address"
-          (list irv "--target" "x86-64-none" "--air-file" frox "--strict-unpriv" "--tsan-atomics")))
-      (a7-ok "emit aarch64 const-bytes TSan MIR for forged .rodata write test"
-        (list alien "--target" "aarch64-none" "-O2" "--tsan-atomics" "--verify-ir" "--file" rosrc "--out-obj" (cat wd "/ra.o") "--emit-mir" roa))
-      (let ((froa (a7-write wd "ro_a64_forged.mir" (s/replace-all (read-file roa) "__tsan_atomic8_load" "__tsan_atomic8_store"))))
-        (a7-fail "IRV rejects forged AArch64 .rodata write via __tsan_atomic8_store" "read-only .rodata address"
-          (list irv "--target" "aarch64-none" "--air-file" froa "--strict-unpriv" "--tsan-atomics")))
+      (a7-run-ro-store alien irv wd "x86-64-none" 0)
+      (a7-run-ro-store alien irv wd "aarch64-none" 0)
       (a7-fail "IRV rejects 0xFE Wasm32 object without --allow-wasm-atomics" "not permitted"
         (list irv "--target" "wasm32-none" "--strict-unpriv" "--verify-wasm-fs" wfe "--wasm-kind" "obj")))))
 
