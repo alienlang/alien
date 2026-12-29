@@ -284,7 +284,8 @@
         .onDisappear {\n          gs.dragStartTime = nil\n          if gs.panActive, let hid = panHid { gs.panActive = false; send(16, gs.lastPanX, 0, gs.lastPanY, 3, hid, nil) }
         }\n        .onChange(of: routeActive) { _, act in\n          if !act { gs.dragStartTime = nil; gs.pinchActive = false; gs.panActive = false }\n        }\n    } else {
       v3.onChange(of: routeActive) { _, act in\n        if !act { gs.dragStartTime = nil; gs.pinchActive = false; gs.panActive = false }\n      }\n    }\n  }\n}\n")
-  ;; Emit SwiftUI preamble and RootView stored properties, init, and body header.
+  ;; Emit SwiftUI preamble and RootView stored properties, init, and body header. SwiftUI draws the hint of a text field in a
+  ;; grey of the system's appearance, which a page with colors of its own does not follow, so it gets the text color at half strength.
   (def- swift-ui-root-head ((has-img bool) (has-tf bool) (has-pres bool)) -> (list str)
     (list "\nfileprivate struct `ScrollOffsetKey: PreferenceKey {\n  static let defaultValue: [Swift.String: CGFloat] = [:]
   static func reduce(value: inout [Swift.String: CGFloat], nextValue: () -> [Swift.String: CGFloat]) {\n    for (k, v) in nextValue() { value[k] = v }\n  }\n}\n\n#if canImport(UIKit)
@@ -678,12 +679,12 @@ fileprivate struct `LazyRowCell: View {\n  let store: `Store\n  let listId: Swif
                        wireKids: wireKids, ve: ve, me: me, ce: ce,\n                       rowInstanceId: rowInstanceId, rowBindInc: rowBindInc, binc: binc)\n" "")
                 (if has-ll "    case 9:\n      renderLazyList(vn: vn, wireId: wireId, scrollGen: scrollGen, jumpSeq: jumpSeq, scrollY: scrollY, maxScroll: maxScroll,
                      rowWires: rowWires, ve: ve, me: me, ce: ce, binc: binc)\n" "")
-                (if has-tog "    case 10:\n      let tgEnabled = Self.i32Prop(vn, 11) != 0\n      Toggle(Self.strProp(vn, 100), isOn: Binding(\n        get: { Self.i32Prop(vn, 10) != 0 },\n        set: { nv in
+                (if has-tog "    case 10:\n      let tgEnabled = Self.i32Prop(vn, 11) != 0; let tgTitle = Self.strProp(vn, 100)\n      let tg = Toggle(tgTitle, isOn: Binding(\n        get: { Self.i32Prop(vn, 10) != 0 },\n        set: { nv in
           guard tgEnabled else { return }\n          let togH = Self.handlerOf(vn, 5); let tapH = Self.handlerOf(vn, 2)\n          if togH != nil || tapH != nil {
             store.dispatchSwitchActivate(wireId: wireId, toggleHandlerId: togH, tapHandlerId: tapH,
                                          checked: nv, viewEpoch: ve, expectedRev: nil,
                                          expectedCodeEpoch: ce, rowInstanceId: rowInstanceId, expectedBindInc: binc, expectedMountEpoch: me)\n          }\n        }\n      ))
-      .disabled(!tgEnabled)\n" "")
+      Group { if tgTitle.isEmpty { tg.labelsHidden() } else { tg } }\n      .disabled(!tgEnabled)\n" "")
                 (if (nf/mf-has-vnode? mf 11) "    case 11: Spacer()\n" "")
                 (if has-nat "    case 12:\n      let nkind = Self.strProp(vn, 108); let ncfg = Self.strProp(vn, 109)\n      nativeSlot.makeNativeView(kind: nkind, config: ncfg, wireId: wireId) { code, payload in
         if let hid = Self.handlerOf(vn, 18) {\n          store.dispatchNativeEvent(wireId: wireId, handlerId: hid, code: code, payload: payload, viewEpoch: ve,
