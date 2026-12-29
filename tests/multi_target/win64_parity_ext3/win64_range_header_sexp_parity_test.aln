@@ -1,0 +1,185 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
+;;; Compare 278 Range header rows and 176 S-expression rows (454 total) byte-for-byte against
+;;; expected values from an independent Python program at -O1 and -O2 on Linux and Win64.
+;;;
+;;; Rules held by rows:
+;;; - range_header_checked bounds?: a span may reach both ends of the buffer, flags run from 0 through 127 and a position
+;;;   limit may be 0; one step outside gives -1.
+;;; - token?: 77 of the bytes 0 through 255 may stand in a unit, and the other 179 end it.
+;;; - byte-member: a last position may equal the first one, and one below it gives -11.
+;;; - scan-set: with flag 16 or 64, a range may start one past the end of the range before it, and a start at that end gives -14.
+;;; - room: a claimed size may equal the space after the cursor, and with one byte less space the result is -2.
+;;; - sexp_checked sexp-scan: depth, node count, atom length and string length may equal their limits; one more gives -4, -5,
+;;;   -6 and -7.
+;;; - esc-decoded-ok?: escapes of 55295 and 57344 are accepted, and those of 55296 through 57343 are refused.
+;;; - is-delim-byte?: bytes 34, 40, 41 and 59 are refused in an atom, and bytes 33, 35, 39, 42, 58 and 60 are accepted.
+;;;
+;;; All other rules of these modules are only sampled; a fault in them can pass.
+
+(import win64_parity_harness :as h)
+(import mt_test_helpers :only (tally3-check tally3-skip))
+(import pe :as pe)
+(import result :as res)
+(import sh :as sh)
+(import str :as s)
+
+;; Name the suite for the harness and fixture lookup.
+(def- suite-name () -> str "win64_range_header_sexp_parity")
+
+;; Fixture programs with their exact number of data rows.
+(def- programs () -> (list (pair str i64)) (list (cons "range_hdr_rows" 278) (cons "sexp_rows" 176)))
+
+;; The fixtures print and need no other capability.
+(def- builds ((names (list str)) (opt str) (win bool)) -> (list h/Build)
+  (h/with-more (h/builds names opt win) (h/make-more "" (list "--caps" "io") nil nil 0)))
+
+;; Accept only exit code 0, no error output and the exact golden bytes.
+(def- accepted? ((want str) (r h/Run)) -> bool
+  (and (fx= (at r 0) 0) (equal (at r 2) "") (h/same-bytes? want (at r 1))))
+
+;; Number of data rows: a final newline and `complete` leave two elements more.
+(def- row-count ((text str)) -> i64 (fx- (length (s/split-str text "\n")) 2))
+
+;; The gate must accept the golden and refuse a wrong value, a missing, repeated, swapped or cut row, error output and an exit code.
+(def- controls-hold? ((want str)) -> bool
+  (let* ((p (fx+ (string-find want "\n" 0) 1)) (q (fx+ (string-find want "\n" p) 1))
+         (first (sub want 0 p)) (second (sub want p q)) (rest (sub want q (len want)))
+         (bad? (lambda ((out str)) -> bool (not (accepted? want (vec 0 out ""))))))
+    (and (accepted? want (vec 0 want ""))
+         (bad? (cat first (sub second 0 (fx- (len second) 2)) "x\n" rest))
+         (bad? (cat first rest))
+         (bad? (cat first second second rest))
+         (bad? (cat second first rest))
+         (bad? (sub want 0 q))
+         (bad? "")
+         (not (accepted? want (vec 0 want "noise\n")))
+         (not (accepted? want (vec 1 want ""))))))
+
+;; Load each golden, check its row count and run the negative controls on it.
+(def- check-goldens ((st (list i64)) (dir str) (ps (list (pair str i64))) (acc (map str str)))
+  -> (pair (list i64) (map str str)) (!io !fs-ro !try)
+  (if (null ps) (cons st acc)
+    (let* ((name (car (car ps))) (want (sh/read-file-or (cat dir "/" name ".expected") ""))
+           (counted (and (s/ends-with want "\ncomplete\n") (fx= (row-count want) (cdr (car ps)))))
+           (st1 (tally3-check st (cat name " golden has " (str (cdr (car ps))) " data rows") counted))
+           (st2 (tally3-check st1 (cat name " golden refuses planted changes") (and counted (controls-hold? want) (h/tampered-ok want)))))
+      (check-goldens st2 dir (cdr ps) (put acc name want)))))
+
+;; First line that the compiler must write for the ill-typed call.
+(def- type-error () -> str
+  "LispError: Type error in xa-cli-main: argument to range_header_checked/range-spec-size expected i64, got str\n")
+
+;; True when each build of the ill-typed program exits with 1 and that error, and leaves no program or object.
+(def- refused-builds? ((env h/Env) (bs (list h/Build)) (rs (list any))) -> bool (!fs-ro !try)
+  (or (null bs)
+      (and (fx= (at (car rs) 1) 1)
+           (s/starts-with (cat (sh/read-file-or (h/file-of env (car bs) ".cc.out") "") (sh/read-file-or (h/file-of env (car bs) ".cc.err") "")) (type-error))
+           (not (sh/file-p (h/file-of env (car bs) ".exe")))
+           (not (sh/file-p (h/file-of env (car bs) ".obj")))
+           (refused-builds? env (cdr bs) (cdr rs)))))
+
+;; Write a program that passes one argument text to the size of a range, and compile it for both targets.
+(def- compile-call ((env h/Env) (name str) (arg str) (bs (list h/Build))) -> (list any) (!io !fs !fs-ro !exec !actors !try)
+  (progn
+    (write-file (cat (h/env-dir env) "/" name ".aln")
+      (cat "(import range_header_checked :as rh)\n(def xa-cli-main () -> i64 (fx- (rh/range-spec-size " arg " 0 0) 2))\n"))
+    (h/compile-all env (h/env-dir env) bs)))
+
+;; An integer argument compiles, and a string in its place must be refused with a type error on both targets.
+(def- check-refusal ((st (list i64)) (env h/Env)) -> (list i64) (!io !fs !fs-ro !exec !actors !try)
+  (let* ((good (append (builds (list "good_call") "-O1" nil) (builds (list "good_call") "-O2" t)))
+         (bad (append (builds (list "bad_call") "-O1" nil) (builds (list "bad_call") "-O2" t)))
+         (st1 (h/check-compiled st env good (compile-call env "good_call" "2" good))))
+    (tally3-check st1 "a string argument gives exit code 1 and a type error on both targets"
+      (refused-builds? env bad (compile-call env "bad_call" "\"2\"" bad)))))
+
+;; Extract imports case-insensitively while preserving duplicates.
+(def- imports ((dlls (vec pe/PeImportDll)) (i i64) (acc (list str))) -> (list str)
+  (if (fx>= i (len dlls)) (s/sort-strings acc)
+    (imports dlls (fx+ i 1) (cons (string-downcase (pe/peimportdll-name (at dlls i))) acc))))
+
+;; Check the exact DLL set before running the linked binaries.
+(def- dlls-ok? ((image str)) -> bool !io
+  (match (pe/pe-parse image)
+    ((res/Err _) nil)
+    ((res/Ok f)
+     (let ((names (imports (pe/pefile-imports f) 0 nil)))
+       (or (equal names (list "kernel32.dll" "ws2_32.dll"))
+           (progn (print (cat "    observed imports: " (str names))) nil))))))
+
+;; Apply the same import check at each Windows optimization level.
+(def- check-dlls ((st (list i64)) (env h/Env) (bs (list h/Build))) -> (list i64) (!io !fs-ro !try)
+  (if (null bs) st
+    (let* ((b (car bs)) (ok (dlls-ok? (sh/read-file-or (h/file-of env b ".exe") ""))))
+      (check-dlls (tally3-check st (cat (h/label b) " imports exactly kernel32.dll and ws2_32.dll") ok)
+                  env (cdr bs)))))
+
+;; One bounded run for each build, below the Windows runner when there is one.
+(def- jobs ((env h/Env) (vars h/Vars) (runner (list str)) (secs i64) (bs (list h/Build))) -> (list h/Job)
+  (if (null bs) nil
+    (cons (vec vars secs (h/file-of env (car bs) ".run") (append runner (list (h/file-of env (car bs) ".exe"))))
+          (jobs env vars runner secs (cdr bs)))))
+
+;; Pass each run through the gate and show the first difference or the failure.
+(def- check-runs ((st (list i64)) (bs (list h/Build)) (rs (list h/Run)) (wants (map str str))) -> (list i64) !io
+  (if (null bs) st
+    (let* ((b (car bs)) (r (car rs)) (want (get-or wants (h/title b) "")) (ok (accepted? want r)))
+      (cond (ok nil)
+        ((and (fx= (at r 0) 0) (equal (at r 2) "")) (h/same? want (at r 1)))
+        (t (print (cat "    rc=" (str (at r 0)) " " (at r 2)))))
+      (check-runs (tally3-check st (cat (h/label b) " prints the golden bytes") ok) (cdr bs) (cdr rs) wants))))
+
+;; Create the Wine prefix with one run before the checked runs share it. Wine reports a new configuration directory on
+;; stderr, so this run checks only the exit code and the golden bytes. The same program runs again below, where any
+;; stderr is refused.
+(def- initialize-wine ((st (list i64)) (env h/Env) (tools h/Tools) (b h/Build) (wants (map str str)))
+  -> (list i64) (!io !fs-ro !exec !actors !try)
+  (let* ((job (vec (h/wine-vars env tools) 300 (h/file-of env b ".wine-init")
+                   (list (h/tools-runner tools) (h/file-of env b ".exe"))))
+         (r (car (h/run-files env 1 (list job))))
+         (ok (if (fx= (at r 0) 0) (h/same? (get-or wants (h/title b) "") (at r 1))
+               (progn (print (cat "    rc=" (str (at r 0)) " " (at r 2))) nil))))
+    (tally3-check st "one run initializes the Wine prefix" ok)))
+
+;; Link, check imports, and initialize the Wine prefix before the checked runs start.
+(def- windows ((st (list i64)) (env h/Env) (tools h/Tools) (bs (list h/Build)) (wants (map str str)))
+  -> (list i64) (!io !fs-ro !exec !actors !try)
+  (let ((linked (if (equal (h/tools-no-linker tools) "") (check-dlls (h/link-all st env bs tools) env bs) st))
+        (missing (h/missing tools)))
+    (cond
+      ((fx> (nth 1 linked) 0) linked)
+      ((not (equal missing "")) (tally3-skip linked "running Win64 fixtures" missing))
+      (t (let ((ready (initialize-wine linked env tools (car bs) wants))
+               (runs (jobs env (h/wine-vars env tools) (list (h/tools-runner tools)) 120 bs)))
+           (if (fx> (nth 1 ready) 0) ready
+             (check-runs ready bs (h/run-files env (h/compilers) runs) wants)))))))
+
+;; Compile the eight programs and compare each transcript directly with its golden.
+(def- compare ((st (list i64)) (env h/Env) (tools h/Tools) (dir str) (wants (map str str)))
+  -> (list i64) (!io !fs-ro !exec !actors !try)
+  (let* ((names (list "range_hdr_rows" "sexp_rows"))
+         (linux (append (builds names "-O1" nil) (builds names "-O2" nil)))
+         (win (append (builds names "-O1" t) (builds names "-O2" t)))
+         (both (append linux win))
+         (built (h/check-compiled st env both (h/compile-all env dir both))))
+    (if (fx> (nth 1 built) 0) built
+      (let ((native (check-runs built linux (h/run-files env (h/compilers) (jobs env nil nil 60 linux)) wants)))
+        (if (fx> (nth 1 native) 0) native (windows native env tools win wants))))))
+
+;; Check the goldens and the refusal first, because the comparisons depend on both.
+(def- suite ((g h/Guard) (tools h/Tools)) -> (list i64) (!io !fs !fs-ro !exec !actors !try)
+  (let* ((dir (cat "tests/multi_target/fixtures/" (suite-name)))
+         (prefix (h/guard-prefix g))
+         (env (h/make-env "" (h/guard-dir g) (if (equal prefix "") (h/absolute (sh/getenv-or "WINEPREFIX" "")) prefix)
+                (not (equal prefix "")) (fx+ (sys-wall-seconds) 500)))
+         (goldens (check-goldens (list 0 0 0) dir (programs) (map)))
+         (ready (check-refusal (car goldens) env)))
+    (if (fx> (nth 1 ready) 0) ready (compare ready env tools dir (cdr goldens)))))
+
+;; Preflight the tools and let the supervisor own process cleanup.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (let* ((args (cdr (sys-argv))) (tools (h/find-tools)) (strict (h/strict? args))
+         (code (h/refuse (suite-name) args "" tools strict)))
+    (if (fx>= code 0) code
+      (h/guarded-main (suite-name) 520 (h/own-server tools)
+        (lambda ((g h/Guard)) -> i64 (h/finish (suite-name) strict (suite g tools)))))))

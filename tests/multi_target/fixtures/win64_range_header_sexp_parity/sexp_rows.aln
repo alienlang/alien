@@ -1,0 +1,312 @@
+;;; Print the metadata, escapes, code points, limits and emitted bytes of the S-expression wire checker.
+(import sexp_checked :as sx)
+(import observe :as o)
+
+;; Bytes after the source that would continue the open atom, string, comment or list.
+(def- tails () -> (list str) (list "a" ")" "\"" "(b)" " c" "\n)" "\\\"" "41\")"))
+
+;; Largest fixnum, as a limit that does not bind.
+(def- top () -> i64 1152921504606846975)
+
+;; Show ten metadata slots, two foreign slots and the other two verdicts over a span.
+(def- span-text ((b &u8-vec) (s i64) (e i64) (f i64) (d i64) (n i64) (a i64) (q i64)) -> str
+  (let ((m (sx/sexp-validate-into b s e f d n a q (i64-vec-make 12 77))))
+    (cat (o/ints m) " rc=" (str (sx/sexp-validate b s e f d n a q)) " ok=" (o/flag (sx/sexp-valid? b s e f d n a q)))))
+
+;; Print one source with explicit limits for depth, nodes, atoms and strings.
+(def- limited ((name str) (src str) (f i64) (d i64) (n i64) (a i64) (q i64)) -> nil !io
+  (o/row name (o/agree (lambda ((tail str)) -> str (span-text (o/place src tail) 3 (fx+ 3 (len src)) f d n a q)) (tails))))
+
+;; Print one source with limits that do not bind.
+(def- source ((name str) (src str) (f i64)) -> nil !io (limited name src f (top) (top) (top) (top)))
+
+;; Print the first n bytes of a list of byte values.
+(def- packed ((name str) (bytes (list i64)) (n i64) (f i64)) -> nil !io
+  (o/row name (span-text (o/pack bytes) 3 (fx+ 3 n) f (top) (top) (top) (top))))
+
+;; Accepted sources: atoms, strings, lists, blanks and comments.
+(def- accepted-rows () -> nil !io
+  (source "atom" "a" 0)
+  (source "atom-long" "a-B_9'#[]{}|\\,`" 0)
+  (source "string" "\"b c\"" 0)
+  (source "string-empty" "\"\"" 0)
+  (source "string-atom-bytes" "\"(;)\"" 0)
+  (source "string-escapes" "\"\\\"\\\\\\n\\r\\t\\x41\\u20Ac\"" 0)
+  (source "string-escape-digits" "\"\\u00411\"" 0)
+  (source "list-empty" "()" 0)
+  (source "list-nested" "(a (b \"c\" ()) d)" 0)
+  (source "list-siblings" "((a) ((b)) (c))" 0)
+  (source "list-touching" "(a\"b\"c(d)e)" 0)
+  (source "two-top" "a b" 0)
+  (source "many-top" "(a) \"bcd\" ef (g)" 0)
+  (source "blanks" " \t\n\r\na\r\n " 0)
+  (source "crlf-ends-atom" "ab\r\ncd" 0)
+  (source "comment-after" "a;b (\"" 0)
+  (source "comment-before" "; ) \"\n a" 0)
+  (source "comment-twice" ";a;b\r\n;c\n(d ;e)\n)" 0)
+  (source "longest-atom-first" "abcd ef" 0)
+  (source "longest-atom-last" "ef abcd" 0)
+  (source "longest-string-first" "\"abcd\" \"ef\"" 0)
+  (source "longest-string-last" "\"ef\" \"abcd\"" 0)
+  (source "single-atom" "a" 2)
+  (source "single-list" " (a b) ; c" 2)
+  (source "single-string" "\"a\"" 3)
+  (packed "mark-skipped" (list 239 187 191 97) 4 1)
+  (packed "mark-skipped-single" (list 239 187 191 40 41) 5 3)
+  (packed "mark-byte-1" (list 238 187 191 97) 4 1)
+  (packed "mark-byte-2" (list 239 186 191 97) 4 1)
+  (packed "mark-byte-3" (list 239 187 190 97) 4 1)
+  (packed "form-feed" (list 97 12 98) 3 0)
+  (packed "string-two-bytes" (list 34 195 169 34) 4 0)
+  (packed "atom-four-bytes" (list 240 159 152 128) 4 0))
+
+;; Refusals of the structure, each with its code and offset.
+(def- structure-rows () -> nil !io
+  (source "empty" "" 0)
+  (source "empty-blanks" " \t\n" 0)
+  (source "empty-comment" " ;a" 0)
+  (source "open" "(" 0)
+  (source "open-after-list" "(a (b) " 0)
+  (source "open-comment" "(a ;)" 0)
+  (source "close" ")" 0)
+  (source "close-after-list" "(a) )" 0)
+  (source "string-open" "a \"bc" 0)
+  (source "string-open-empty" "\"" 0)
+  (source "string-open-escape" "\"a\\\"" 0)
+  (source "second-atom" "a b" 2)
+  (source "second-list" "(a)(b)" 2)
+  (source "second-string" "a \"b\"" 3)
+  (source "second-close" "a )" 2)
+  (packed "mark-only" (list 239 187 191) 3 1)
+  (packed "mark-refused" (list 239 187 191 97) 4 0)
+  (packed "mark-refused-single" (list 239 187 191 97) 4 2)
+  (packed "mark-twice" (list 239 187 191 239 187 191 97) 7 1)
+  (packed "mark-inside" (list 97 239 187 191) 4 1)
+  (packed "mark-cut" (list 239 187 191 97) 2 1)
+  (source "carriage-return" "a\rb" 0)
+  (source "carriage-return-last" "a\r" 0)
+  (source "carriage-return-in-string" "\"a\rb\"" 0)
+  (source "carriage-return-in-comment" ";\r;\na" 0)
+  (packed "utf8-before-structure" (list 41 97 0) 3 0)
+  (o/row "utf8-at-zero" (span-text (u8-vec-make 2 1) 0 2 0 9 9 9 9)))
+
+;; Refusals of escapes, with the offset of the backslash or of the end.
+(def- escape-rows () -> nil !io
+  (source "escape-cut" "\"a\\" 0)
+  (source "escape-unknown" "\"a\\q\"" 0)
+  (source "escape-x-cut-0" "\"\\x" 0)
+  (source "escape-x-cut-1" "\"\\x4" 0)
+  (source "escape-x-cut-2" "\"\\x41" 0)
+  (source "escape-x-quote" "\"\\x4\"" 0)
+  (source "escape-u-cut-3" "\"\\u004" 0)
+  (source "escape-u-cut-4" "\"\\u0041" 0)
+  (source "escape-u-quote" "\"\\u004\"" 0)
+  (source "escape-capital-x" "\"\\X41\"" 0)
+  (source "escape-pair" "\"\\uD83D\\uDE00\"" 0)
+  (source "escape-second" "\"\\n\\b\"" 0))
+
+;; Limits at the count of the source and one past it, and at zero.
+(def- limit-rows () -> nil !io
+  (limited "depth-equal" "(a (b (c)) d)" 0 3 99 99 99)
+  (limited "depth-over" "(a (b (c)) d)" 0 2 99 99 99)
+  (limited "depth-one" "(a)(b)" 0 1 99 99 99)
+  (limited "depth-one-over" "(a)((b))" 0 1 99 99 99)
+  (limited "depth-zero" "a" 0 0 99 99 99)
+  (limited "depth-minus-1" "a" 0 -1 99 99 99)
+  (limited "nodes-equal-list" "a b ()" 0 99 3 99 99)
+  (limited "nodes-over-list" "a b ()" 0 99 2 99 99)
+  (limited "nodes-equal-string" "a b \"\"" 0 99 3 99 99)
+  (limited "nodes-over-string" "a b \"\"" 0 99 2 99 99)
+  (limited "nodes-equal-atom" "() \"\" a" 0 99 3 99 99)
+  (limited "nodes-over-atom" "() \"\" a" 0 99 2 99 99)
+  (limited "nodes-one" "a" 0 99 1 99 99)
+  (limited "nodes-zero" "a" 0 99 0 99 99)
+  (limited "atom-equal" "ab abc" 0 99 99 3 99)
+  (limited "atom-over" "ab abc" 0 99 99 2 99)
+  (limited "atom-one" "a" 0 99 99 1 99)
+  (limited "atom-zero" "()" 0 99 99 0 99)
+  (limited "string-equal" "\"ab\" \"a\\n\"" 0 99 99 99 3)
+  (limited "string-over" "\"ab\" \"a\\n\"" 0 99 99 99 2)
+  (limited "string-one" "\"a\"" 0 99 99 99 1)
+  (limited "string-zero" "()" 0 99 99 99 0)
+  (limited "limits-one" "(a)" 0 1 2 1 1)
+  (o/row "flags-from-minus-2-to-5" (o/sweep (lambda ((f i64)) -> str (cat (o/flag (sx/sexp-flags-valid? f)) "/" (str (sx/sexp-validate (o/place "a" "") 3 4 f 9 9 9 9)))) -2 5))
+  (limited "flags-minus-1" "a" -1 99 99 99 99)
+  (limited "flags-4" "a" 4 99 99 99 99))
+
+;; Print one source with the byte c at index i for each c, as code, offset and counts of top values, strings and atoms.
+(def- bytes ((name str) (src str) (i i64)) -> nil !io
+  (o/row name
+    (o/sweep
+      (lambda ((c i64)) -> str
+        (let ((m (sx/sexp-validate-into (o/place-byte src i c) 3 (fx+ 3 (len src)) 0 9 9 9 99 (sx/sexp-meta-new))))
+          (cat (str (sx/sexp-meta-rc m)) "@" (str (i64-vec-ref m 1)) "/" (str (i64-vec-ref m 4)) "/" (str (i64-vec-ref m 5)) "/" (str (i64-vec-ref m 6)))))
+      0 255)))
+
+;; Hex digits of n, with the first at the top, from the given digit names.
+(def- hex ((names str) (n i64) (digits i64)) -> str
+  (if (fx= digits 0) "" (cat (hex names (fxshr n 4) (fx- digits 1)) (sub names (fxand n 15) (fx+ (fxand n 15) 1)))))
+
+;; Show the status of a string with one escape of each code point through hi.
+(def- escapes ((name str) (kind str) (names str) (digits i64) (hi i64)) -> nil !io
+  (o/row name
+    (o/sweep
+      (lambda ((n i64)) -> str
+        (let ((src (cat "\"\\" kind (hex names n digits) "\"")))
+          (str (sx/sexp-validate (o/place src "") 3 (fx+ 3 (len src)) 0 9 9 9 99))))
+      0 hi)))
+
+;; Give one position of each syntax element each byte value, and each escape its whole range.
+(def- byte-rows () -> nil !io
+  (bytes "bytes-alone" "?" 0)
+  (bytes "bytes-in-atom" "a?b" 1)
+  (bytes "bytes-before-line-feed" "a?\nb" 1)
+  (bytes "bytes-in-string" "\"a?b\"" 2)
+  (bytes "bytes-in-comment" ";a?b" 2)
+  (bytes "bytes-after-backslash" "\"\\?4141\"" 2)
+  (bytes "bytes-x-digit-1" "\"\\x?1\"" 3)
+  (bytes "bytes-x-digit-2" "\"\\x4?\"" 4)
+  (bytes "bytes-u-digit-1" "\"\\u?041\"" 3)
+  (bytes "bytes-u-digit-2" "\"\\u0?41\"" 4)
+  (bytes "bytes-u-digit-3" "\"\\u00?1\"" 5)
+  (bytes "bytes-u-digit-4" "\"\\u004?\"" 6)
+  (escapes "escapes-x-upper" "x" "0123456789ABCDEF" 2 255)
+  (escapes "escapes-x-lower" "x" "0123456789abcdef" 2 255)
+  (escapes "escapes-u-upper" "u" "0123456789ABCDEF" 4 65535)
+  (escapes "escapes-u-lower" "u" "0123456789abcdef" 4 65535))
+
+;; Low six bits of n after a shift, as a continuation byte.
+(def- next-byte ((n i64) (shift i64)) -> i64 (fx+ 128 (fxand (fxshr n shift) 63)))
+
+;; Encode n in the shortest form, also when n is a surrogate.
+(def- encoded ((n i64)) -> (list i64)
+  (cond
+    ((fx< n 128) (list n))
+    ((fx< n 2048) (list (fx+ 192 (fxshr n 6)) (next-byte n 0)))
+    ((fx< n 65536) (list (fx+ 224 (fxshr n 12)) (next-byte n 6) (next-byte n 0)))
+    (t (list (fx+ 240 (fxshr n 18)) (next-byte n 12) (next-byte n 6) (next-byte n 0)))))
+
+;; Tell whether the first n bytes of a list are accepted as text.
+(def- text-flag ((bytes (list i64)) (n i64)) -> str (o/flag (sx/sexp-utf8-valid-span? (o/pack bytes) 3 (fx+ 3 n))))
+
+;; Sweep pairs of a lead byte and a second byte, followed by the given bytes.
+(def- pairs ((name str) (lo i64) (hi i64) (rest (list i64))) -> nil !io
+  (o/row name
+    (o/sweep (lambda ((i i64)) -> str (text-flag (cons (fxshr i 8) (cons (fxand i 255) rest)) (fx+ 2 (length rest))))
+      (fx* lo 256) (fx+ (fx* hi 256) 255))))
+
+;; Sweep the last byte after the given bytes.
+(def- last-byte ((name str) (first (list i64)) (rest (list i64))) -> nil !io
+  (o/row name
+    (o/sweep (lambda ((i i64)) -> str (text-flag (append first (cons i rest)) (fx+ 1 (fx+ (length first) (length rest))))) 0 255)))
+
+;; Check each code point, lead and second byte pairs, later bytes, cut sequences and carriage returns.
+(def- text-rows () -> nil !io
+  (o/row "code-points" (o/sweep (lambda ((n i64)) -> str (let ((b (encoded n))) (text-flag b (length b)))) 0 1114112))
+  (pairs "pairs-two" 126 255 nil)
+  (pairs "pairs-three" 222 241 (list 128))
+  (pairs "pairs-four" 238 255 (list 128 128))
+  (last-byte "third-of-three" (list 225 128) nil)
+  (last-byte "third-of-four" (list 241 128) (list 128))
+  (last-byte "fourth-of-four" (list 241 128 128) nil)
+  (o/row "cut-two" (text-flag (list 195 169) 1))
+  (o/row "cut-three" (cat (text-flag (list 226 130 172) 1) (text-flag (list 226 130 172) 2) (text-flag (list 226 130 172) 3)))
+  (o/row "cut-four"
+    (let ((b (list 240 159 152 128))) (cat (text-flag b 1) (text-flag b 2) (text-flag b 3) (text-flag b 4))))
+  (last-byte "after-carriage-return" (list 13) nil)
+  (o/row "carriage-return-cut" (text-flag (list 13 10) 1))
+  (o/row "text-empty" (text-flag nil 0)))
+
+;; Check the span from s to e of seven bytes as text and as a source.
+(def- span ((name str) (s i64) (e i64)) -> nil !io
+  (let ((b (o/place "(a)b" "")))
+    (o/row name (cat (o/flag (sx/sexp-bounds-ok? 7 s e)) " " (o/flag (sx/sexp-utf8-valid-span? b s e)) " " (span-text b s e 0 9 9 9 9)))))
+
+;; Show the span check for each length from -2 through 8 at position s of a buffer of n bytes.
+(def- room-check ((name str) (n i64) (s i64)) -> nil !io
+  (o/row name (o/sweep (lambda ((k i64)) -> str (o/flag (sx/sexp-span-ok? n s k))) -2 8)))
+
+;; Move the span across the vector and turn it around.
+(def- span-rows () -> nil !io
+  (span "span-inside" 3 6)
+  (span "span-to-end" 3 7)
+  (span "span-past-end" 3 8)
+  (span "span-start-zero" 0 6)
+  (span "span-start-minus-1" -1 6)
+  (span "span-end-minus-1" 3 -1)
+  (span "span-reversed" 4 3)
+  (span "span-at-end" 7 7)
+  (room-check "room-at-zero" 5 0)
+  (room-check "room-at-2" 5 2)
+  (room-check "room-at-end" 5 5)
+  (room-check "room-at-minus-1" 5 -1)
+  (room-check "room-of-nothing" 0 0))
+
+;; Show the size of a string or an atom and its bytes at position w of n dots.
+(def- emit ((name str) (b &u8-vec) (s i64) (k i64) (n i64) (w i64)) -> nil !io
+  (let (((quoted !u8-vec) (sx/sexp-emit-str-into (u8-vec-make n 46) w b s k)) ((bare !u8-vec) (sx/sexp-emit-atom-into (u8-vec-make n 46) w b s k)))
+    (o/row name (cat (str (sx/sexp-str-wire-size b s k)) " " (o/text quoted 0 n) " " (str (sx/sexp-atom-wire-size b s k)) " " (o/text bare 0 n)))))
+
+;; Emit a whole source.
+(def- whole ((name str) (src str) (n i64) (w i64)) -> nil !io (emit name (o/place src "") 3 (len src) n w))
+
+;; Emit strings and atoms, and move the source span and the room.
+(def- emit-rows () -> nil !io
+  (whole "emit-atom" "abc" 9 2)
+  (whole "emit-blank" "a b" 9 2)
+  (whole "emit-escapes" "\"\\\n\r\t" 16 2)
+  (whole "emit-escapes-between" "a\"b\\c\nd\re\tf" 20 1)
+  (whole "emit-empty" "" 5 1)
+  (whole "emit-parens" "(;)" 7 1)
+  (whole "emit-string-exact" "a\n" 5 0)
+  (whole "emit-string-one-short" "a\n" 4 0)
+  (whole "emit-string-exact-at-2" "a\n" 7 2)
+  (whole "emit-string-one-short-at-2" "a\n" 6 2)
+  (whole "emit-atom-exact" "abc" 3 0)
+  (whole "emit-atom-one-short" "abc" 2 0)
+  (whole "emit-atom-exact-at-2" "abc" 5 2)
+  (whole "emit-atom-one-short-at-2" "abc" 4 2)
+  (whole "emit-at-minus-1" "abc" 9 -1)
+  (whole "emit-at-end" "abc" 9 9)
+  (emit "emit-part" (o/place "(ab)" "") 4 2 9 1)
+  (emit "emit-to-end" (o/place "(ab" "") 4 2 9 1)
+  (emit "emit-from-past-end" (o/place "(ab" "") 4 3 9 1)
+  (emit "emit-from-minus-1" (o/place "(ab" "") -1 3 9 1)
+  (emit "emit-length-minus-1" (o/place "(ab" "") 4 -1 9 1)
+  (emit "emit-two-bytes" (o/pack (list 195 169)) 3 2 9 1)
+  (emit "emit-cut" (o/pack (list 195 169)) 3 1 9 1)
+  (emit "emit-control" (o/pack (list 97 1)) 3 2 9 1)
+  (emit "emit-mark" (o/pack (list 239 187 191)) 3 3 9 1)
+  (o/row "string-size-by-byte" (o/sweep (lambda ((c i64)) -> str (str (sx/sexp-str-wire-size (o/pack (list c)) 3 1))) 0 255))
+  (o/row "atom-size-by-byte" (o/sweep (lambda ((c i64)) -> str (str (sx/sexp-atom-wire-size (o/pack (list c)) 3 1))) 0 255)))
+
+;; Validate one source into a vector of n slots and read its status.
+(def- slots ((name str) (src str) (n i64)) -> nil !io
+  (let ((m (sx/sexp-validate-into (o/place src "") 3 (fx+ 3 (len src)) 0 9 9 9 9 (i64-vec-make n 77))))
+    (o/row name (cat (o/ints m) " " (str (sx/sexp-meta-rc m))))))
+
+;; Show short vectors, the fresh vector and the messages.
+(def- slot-rows () -> nil !io
+  (slots "slots-10" "(a)" 10)
+  (slots "slots-9" "(a)" 9)
+  (slots "slots-1" "(a)" 1)
+  (slots "slots-0" "(a)" 0)
+  (slots "slots-10-refused" "(a" 10)
+  (o/row "status-of-9" (str (sx/sexp-meta-rc (i64-vec-make 9 77))))
+  (o/row "status-of-10" (str (sx/sexp-meta-rc (i64-vec-make 10 77))))
+  (o/row "meta-new" (o/ints (sx/sexp-meta-new)))
+  (o/row "messages" (o/sweep (lambda ((r i64)) -> str (sx/sexp-err-msg r)) -10 1)))
+
+;; Emit the transcript and its completion marker.
+(def xa-cli-main () -> i64 !io
+  (accepted-rows)
+  (structure-rows)
+  (escape-rows)
+  (limit-rows)
+  (byte-rows)
+  (text-rows)
+  (span-rows)
+  (emit-rows)
+  (slot-rows)
+  (print "complete")
+  0)
