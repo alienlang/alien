@@ -43,6 +43,9 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 - **TouchKit for iOS is Typed Alien-S too.** `AMTouchKitAdapter.h` is a small shell, and its code comes with `AlienTouchIosLeafS` or as
   one object. An app without the Kit doesn't change by a byte. An Objective-C exception below a Kit method now ends the app: catch it in
   your handler. The [guide](touch-kit.md#opt-in-companion-host-adapters-exttouch_kit) has the rest.
+- Touch test runners now distinguish host `CC` from the Clang C driver used for cross builds. They verify the
+  exact cross command, reject opaque C++ wrappers, and look for LLVM tools beside the compiler, not its launcher.
+  Legacy single-path callers discover past launcher-dependent `CC` and diagnose asserted `CLANG`; real-driver tests probe identity before use.
 - Explicit module exports expose `def-` and `defun-local` at XAO and interface boundaries without changing whole-program roots or binary bytes. Provider signature edits invalidate cached callers, old scanner caches rescan, and exported constrained generics retain their templates.
 - Typed Alien-S freestanding leaves gain over-aligned stack buffers, slot addresses, borrowed pointers and pointer tables, C functions
   and callbacks (`--allow-extern-c`) on x86-64, AArch64 and Wasm32, all covered by `--verify-ir`

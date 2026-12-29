@@ -1,0 +1,587 @@
+#!/usr/bin/env alien-run
+;;; Isolated host/Clang resolver matrix and source-planted fault checks. No system or HOME tools are modified.
+;;; Run with --lib-dir lib --lib-dir tests/touch; --matrix-only omits recursive mutant builds.
+;;; With a symlinked TMPDIR, use --cache-dir on a physical path to keep alien-run compiler outputs off symlinks.
+
+(import touch_native_support :as ns)
+(import sh :as sh)
+(import str :as s :only (join-nonempty repeat split-char contains ends-with replace-all))
+
+;; One setting checks both answers, including exact argv and diagnostics for deliberately unusable assertions.
+(type Setting (tuple str str str (list str) str (? (list str)) (? (list str)) str str))
+
+;; A source fault is a label and one or more exact, unique replacements in the real resolver module.
+(type Fault (tuple str (list (pair str str))))
+
+;; Render literal argv words for both fixture scripts and CC/CLANG, including scratch paths with spaces.
+(def- quote-word ((word str)) -> str
+  (cat "'" (s/replace-all word "'" "'\\''") "'"))
+
+;; Keep each argv word separately quoted before joining.
+(def- quoted-words ((argv (list str))) -> (list str)
+  (if (null argv) nil (cons (quote-word (car argv)) (quoted-words (cdr argv)))))
+
+;; Join quoted words without losing argument boundaries in environment settings.
+(def- command ((argv (list str))) -> str
+  (s/join-nonempty (quoted-words argv) " "))
+
+;; Make an executable fixture using only shell builtins, so the matrix is independent of installed compilers.
+(def- script! ((path str) (body str)) -> str (!fs !exec)
+  (if (not (sh/mkdir-p (sh/dirname path))) (error (cat "mkdir: " path)) nil)
+  (write-file path (cat "#!/bin/sh\n" body "\n"))
+  (if (not (sh/chmod "755" path)) (error (cat "chmod: " path)) nil)
+  path)
+
+;; Fake drivers implement macro probes and linker queries, and preserve failure diagnostics for bogus flags.
+(def- driver-body ((kind str)) -> str
+  (cat "forced=; source=; opt=; b=; tool=; prev=\nfor a do\n"
+       " if [ \"$prev\" = -x ]; then case \"$a\" in c|c-header) forced=1;; esac; fi\n"
+       " [ \"$prev\" = -B ] && b=$a\n"
+       " case \"$a\" in --bogus-flag-xyz) printf 'bogus flag diagnostic\\n' >&2; exit 23;;"
+       " *.c) [ -f \"$a\" ] && [ ! -s \"$a\" ] && source=1;; -O1) opt=1;;"
+       " -B?*) b=${a#-B};; --print-prog-name=*) tool=${a#--print-prog-name=};; esac\n prev=$a\ndone\n"
+       "if [ -n \"$tool\" ]; then if [ -n \"$b\" ]; then printf '%s/%s\\n' \"$b\" \"$tool\";"
+       " else printf '%s\\n' \"$tool\"; fi; exit 0; fi\n"
+       (cond
+         ((equal kind "broken") "printf 'broken driver diagnostic\\n' >&2; exit 19\n")
+         ((equal kind "timeout") "printf 'timeout driver diagnostic\\n' >&2; exit 124\n")
+         ((equal kind "spoof") "printf '/* #define __clang__ 1 */\\n#define __STDC__ 1\\n'\n")
+         (t (cat (if (equal kind "needs-flag")
+                   "if [ -n \"$forced\" ] && [ -z \"$opt\" ]; then printf 'needs -O1\\n' >&2; exit 17; fi\n" "")
+                 "printf '#define __STDC__ 1\\n#define __GNUC__ 14\\n'\n"
+                 (if (equal kind "gcc") "" "printf '#define __clang__ 1\\n'\n")
+                 (if (equal kind "cxx") "if [ -z \"$forced\" ] && [ -n \"$source\" ]; then printf '#define __cplusplus 202002L\\n'; fi\n" "")
+                 "exit 0\n")))))
+
+;; Populate unrelated roots, safe HOME tool dirs, launchers, bad hits and paths containing whitespace.
+(def- fixtures! ((wd str)) -> i64 (!fs !exec)
+  (script! (cat wd "/gcc-only/gcc") (driver-body "gcc"))
+  (script! (cat wd "/version-only/gcc-14") (driver-body "gcc"))
+  (script! (cat wd "/version-clang/clang-21") (driver-body "clang"))
+  (script! (cat wd "/first/clang") (driver-body "clang"))
+  (script! (cat wd "/second/clang") (driver-body "clang"))
+  (script! (cat wd "/bad/clang") (driver-body "broken"))
+  (script! (cat wd "/fake/clang") (driver-body "gcc"))
+  (script! (cat wd "/spoof/clang") (driver-body "spoof"))
+  (script! (cat wd "/user-root/.local/bin/clang") (driver-body "clang"))
+  (script! (cat wd "/user-root/.local/lean4/bin/clang") (driver-body "clang"))
+  (script! (cat wd "/lean-home/.local/lean4/bin/clang") (driver-body "clang"))
+  (script! (cat wd "/user-root/.elan/bin/clang") (driver-body "clang"))
+  (script! (cat wd "/user-root/.cargo/bin/clang") (driver-body "clang"))
+  (script! (cat wd "/dir with space/clang") (driver-body "clang"))
+  (script! (cat wd "/tools/clang.par") (driver-body "clang"))
+  (script! (cat wd "/tools/x86_64-linux-gnu-clang") (driver-body "clang"))
+  (script! (cat wd "/tools/clang++") (driver-body "cxx"))
+  (script! (cat wd "/tools/timeout-clang") (driver-body "timeout"))
+  (script! (cat wd "/tools/gcc") (driver-body "gcc"))
+  (script! (cat wd "/tools/cc") (driver-body "gcc"))
+  (script! (cat wd "/launch/ccache") "[ \"$1\" != --foo ] || shift; exec \"$@\"")
+  (script! (cat wd "/other-launch/ccache") "exec \"$@\"")
+  (script! (cat wd "/wrapped/cc") (cat "exec " (quote-word (cat wd "/first/clang")) " \"$@\""))
+  (script! (cat wd "/opaque/c-driver") (cat "exec " (quote-word (cat wd "/tools/clang++")) " \"$@\""))
+  (script! (cat wd "/g++-build/clang") (driver-body "clang"))
+  (script! (cat wd "/tools/needs-flag") (driver-body "needs-flag"))
+  (script! (cat wd "/tools/zig") (cat "[ \"$1\" = cc ] || exit 13; shift\n" (driver-body "clang")))
+  (script! (cat wd "/tools/fakeclang")
+    (cat "[ \"$NEED_VAR\" = 1 ] || { printf 'needs launcher environment\\n' >&2; exit 16; }\n" (driver-body "clang")))
+  (script! (cat wd "/launch/ld.lld") "exit 77")
+  (script! (cat wd "/first/ld.lld") "exit 0")
+  (script! (cat wd "/b-tools/ld.lld") "exit 0")
+  (script! (cat wd "/group/clang") (driver-body "clang"))
+  (if (not (sh/chmod "775" (cat wd "/group"))) (error "chmod group-writable dir") nil)
+  (script! (cat wd "/unsafe/clang") (driver-body "clang"))
+  (script! (cat wd "/unsafe/ld.lld") "exit 77")
+  (if (not (sh/chmod "777" (cat wd "/unsafe"))) (error "chmod unsafe dir") nil)
+  (if (not (sh/mkdir-p (cat wd "/symlink"))) (error "mkdir symlink dir") nil)
+  (if (not (= (at (sh/exec-cmd (list "ln" "-s" (cat wd "/first/clang") (cat wd "/symlink/cc")) "") 0) 0))
+    (error "create cc -> clang symlink") nil)
+  (if (not (sh/mkdir-p (cat wd "/directory/clang"))) (error "mkdir directory clang") nil)
+  0)
+
+;; Assemble a setting with a shared scoped search path and explicit expected answers.
+(def- setting ((label str) (cc str) (clang str) (dirs (list str))
+               (host (? (list str))) (cross (? (list str))) (he str) (ce str)) -> Setting
+  (vec label cc clang dirs (s/join-nonempty dirs ":") host cross he ce))
+
+;; Discovery tests reproduce the system/HOME/PATH order through the production directory computation.
+(def- discovery-settings ((wd str)) -> (list Setting)
+  (let* ((a (cat wd "/first")) (b (cat wd "/second")) (gcc (cat wd "/gcc-only"))
+         (home (cat wd "/user-root")) (ca (list (cat a "/clang"))) (cb (list (cat b "/clang")))
+         (sys (ns/compiler-search-dirs (list a) "" b))
+         (hd (ns/compiler-search-dirs nil home b)))
+    (list
+      (setting "only GCC" "" "" (list gcc) (list (cat gcc "/gcc")) nil "" "")
+      (setting "only Clang" "" "" (list b) cb cb "" "")
+      (setting "only cc host discovery" "" "" (list (cat wd "/tools")) (list (cat wd "/tools/cc")) nil "" "")
+      (setting "system before PATH" "" "" sys ca ca "" "")
+      (setting "HOME before PATH" "" "" hd (list (cat home "/.local/bin/clang")) (list (cat home "/.local/bin/clang")) "" "")
+      (setting "explicit before HOME" "" (cat b "/clang") hd cb cb "" "")
+      (setting "two PATH Clangs" "" "" (list a b) ca ca "" "")
+      (setting "broken before good" "" "" (list (cat wd "/bad") b) cb cb "" "")
+      (setting "GCC clang before real" "" "" (list (cat wd "/fake") b) (list (cat wd "/fake/clang")) cb "" "")
+      (setting "directory before good" "" "" (list (cat wd "/directory") b) cb cb "" "")
+      (setting "macro comment spoof" "" (cat wd "/spoof/clang") (list b) nil nil "not Clang" "not Clang")
+      (setting "empty tools" "" "" nil nil nil "" "")
+      (setting "blank CC" " \t " "" (list gcc) (list (cat gcc "/gcc")) nil "" "")
+      (setting "HOME lean directory" "" "" (ns/compiler-search-dirs nil (cat wd "/lean-home") b)
+        (list (cat wd "/lean-home/.local/lean4/bin/clang")) (list (cat wd "/lean-home/.local/lean4/bin/clang")) "" ""))))
+
+;; Build a relative path from the current repository directory without relying on an external realpath tool.
+(def- relative-driver ((wd str)) -> str (!fs-ro !exec)
+  (let ((cwd (or (sh/cwd) "/")))
+    (cat (s/repeat "../" (len (s/split-char (sub cwd 1 (len cwd)) "/")))
+         (sub wd 1 (len wd)) "/first/clang")))
+
+;; CC remains authoritative for host builds even when it is not named gcc or clang.
+(def- cc-settings ((wd str)) -> (list Setting) (!fs-ro !exec)
+  (let* ((tools (cat wd "/tools")) (a (cat wd "/first")) (b (cat wd "/second"))
+         (launch (cat wd "/launch")) (dirs (list tools a launch))
+         (ca (list (cat a "/clang"))) (cb (list (cat b "/clang")))
+         (ccache (cat launch "/ccache")) (clang (cat a "/clang"))
+         (relative (cat (or (sh/cwd) ".") "/")))
+    (list
+      (setting "CC=gcc" "gcc" "" dirs (list (cat tools "/gcc")) ca "" "")
+      (setting "CC=cc GCC" "cc" "" dirs (list (cat tools "/cc")) ca "" "")
+      (setting "CC=gcc-14 no gcc" "gcc-14" "" (list (cat wd "/version-only")) (list (cat wd "/version-only/gcc-14")) nil "" "")
+      (setting "CC=gcc flags" "gcc -O1" "" dirs (list (cat tools "/gcc") "-O1") ca "" "")
+      (setting "CC host-only flags" "clang -march=native" "" dirs (list clang "-march=native") ca "" "")
+      (setting "CC separate host targets stripped" "clang --target host-a -target host-b" "" dirs
+        (list clang "--target" "host-a" "-target" "host-b") ca "" "")
+      (setting "CC joined host target stripped" "clang --target=host-a" "" dirs (list clang "--target=host-a") ca "" "")
+      (setting "CC launcher bare" "ccache clang" "" dirs (list ccache clang) (list ccache clang) "" "")
+      (setting "CC launcher absolute" (command (list "ccache" clang)) "" dirs (list ccache clang) (list ccache clang) "" "")
+      (setting "CC launcher C++" "ccache clang++" "" dirs (list ccache (cat tools "/clang++")) ca "" "")
+      (setting "CC launcher forced C++" "ccache clang++ -x c" "" dirs (list ccache (cat tools "/clang++") "-x" "c") ca "" "")
+      (setting "CC opaque C++" (cat wd "/opaque/c-driver") "" dirs (list (cat wd "/opaque/c-driver")) ca "" "")
+      (setting "CC cc wrapping Clang" "cc" "" (list (cat wd "/wrapped")) (list (cat wd "/wrapped/cc")) (list (cat wd "/wrapped/cc")) "" "")
+      (setting "CC version only" "clang-21" "" (list (cat wd "/version-clang")) (list (cat wd "/version-clang/clang-21")) (list (cat wd "/version-clang/clang-21")) "" "")
+      (setting "CC relative" (relative-driver wd) "" dirs
+        (list (cat relative (relative-driver wd)))
+        (list (cat relative (relative-driver wd))) "" "")
+      (setting "CC missing" (cat wd "/missing/cc") "" dirs nil ca "rc=127" "")
+      (setting "CC bogus flag" "clang --bogus-flag-xyz" "" dirs nil ca "rc=23: bogus flag diagnostic" "")
+      (setting "CC Clang and CLANG distinct" "ccache clang" (cat b "/clang") dirs (list ccache clang) cb "" "")
+      (setting "CC GCC and CLANG distinct" "gcc -O1" (cat b "/clang") dirs (list (cat tools "/gcc") "-O1") cb "" "")
+      (setting "CC and CLANG distinct launchers" "ccache clang" (command (list (cat wd "/other-launch/ccache") (cat b "/clang"))) dirs
+        (list ccache clang) (list (cat wd "/other-launch/ccache") (cat b "/clang")) "" "")
+      (setting "CC remains usable despite bad CLANG" "gcc" (cat wd "/missing/clang") dirs (list (cat tools "/gcc")) nil "" "rc=127")
+      (setting "CC C++ without Clang" (cat tools "/clang++") "" (list tools) (list (cat tools "/clang++")) nil "" "")
+      (setting "CC gcc-backed clang" (cat wd "/fake/clang") "" (list b) (list (cat wd "/fake/clang")) cb "" "")
+      (setting "CC space path" (cat wd "/dir with space/clang") "" dirs (list (cat wd "/dir with space/clang")) (list (cat wd "/dir with space/clang")) "" "")
+      (setting "CC symlink to Clang" (cat wd "/symlink/cc") "" dirs (list (cat wd "/symlink/cc")) (list (cat wd "/symlink/cc")) "" "")
+      (setting "CC leading dash" "--version" "" dirs nil ca "rc=127" "")
+      (setting "CC host and cross -B" (command (list "clang" (cat "-B" wd "/b-tools") "-O1")) "" dirs
+        (list clang (cat "-B" wd "/b-tools") "-O1") (list clang (cat "-B" wd "/b-tools")) "" ""))))
+
+;; Prove prefix and operand boundaries, independently of what the full command happens to accept.
+(def- launcher-settings ((wd str)) -> (list Setting) (!exec !fs-ro)
+  (let* ((tools (cat wd "/tools")) (a (cat wd "/first")) (launch (cat wd "/launch"))
+         (dirs (list tools a launch "/usr/bin" "/bin")) (clang (cat a "/clang"))
+         (ca (list clang)) (ccache (cat launch "/ccache")) (zig (cat tools "/zig"))
+         (odd (cat wd "/g++-build/clang")) (need (cat tools "/needs-flag"))
+         (flags (list "-DVAL=1++" "-I/opt/c++/inc" "-stdlib=libc++"))
+         (operand (cat tools "/clang++")) (env (sh/which "env")) (nice (sh/which "nice"))
+         (env-opts (list (cat "CCACHE_DIR=" wd "/cache") ccache clang)))
+    (append
+      (list
+        (setting "CC unknown ccache option falls back" "ccache --foo clang" "" dirs (list ccache "--foo" "clang") ca "" "")
+        (setting "CLANG unknown ccache option errors" "" "ccache --foo clang" dirs nil nil "cannot identify compiler" "cannot identify compiler")
+        (setting "CC shortened argv fails its own proof" (command (list need "-O1")) "" dirs (list need "-O1") ca "" "")
+        (setting "CLANG shortened argv fails its own proof" "" (command (list need "-O1")) dirs nil nil "rc=17: needs -O1" "rc=17: needs -O1")
+        (setting "CC trailing absolute executable is an operand" (command (list clang operand)) "" dirs (list clang operand) ca "" "")
+        (setting "CC zig cc subcommand is not rewritten" "zig cc -O1" "" dirs (list zig "cc" "-O1") (list zig "cc") "" "")
+        (setting "CLANG ++ in directory and flags" "" (command (cons odd flags)) dirs (cons odd flags) (list odd) "" ""))
+      (if (null env) nil
+        (list (setting "CC env assignment launcher" "env FOO=1 clang -O1" "" dirs
+                (list env "FOO=1" clang "-O1") (list env "FOO=1" clang) "" "")
+              (setting "CC env and ccache launchers" (command (append (cons env env-opts) (list "-O1"))) "" dirs
+                (append (cons env env-opts) (list "-O1")) (cons env env-opts) "" "")))
+      (if (null nice) nil
+        (list (setting "CC nice launcher with option value" "nice -n 5 clang -O1" "" dirs
+                (list nice "-n" "5" clang "-O1") (list nice "-n" "5" clang) "" ""))))))
+
+;; Explicit CLANG is fail-closed, including its exact stderr/exit/timeout reason; blank CLANG is unset.
+(def- clang-settings ((wd str)) -> (list Setting) (!fs-ro !exec)
+  (let* ((a (cat wd "/first")) (clang (cat a "/clang")) (ca (list clang))
+         (tools (cat wd "/tools")) (dirs (list a tools (cat wd "/launch")))
+         (space (cat wd "/dir with space/clang"))
+         (relative (relative-driver wd))
+         (relpath (cat (or (sh/cwd) ".") "/" relative))
+         (group (cat wd "/group/clang")) (group-ok (sh/safe-exe-p group)))
+    (list
+      (setting "CLANG absolute" "" clang dirs ca ca "" "")
+      (setting "CLANG literal space" "" space dirs (list space) (list space) "" "")
+      (setting "CLANG relative" "" relative dirs (list relpath) (list relpath) "" "")
+      (setting "CLANG flags" "" "clang -march=native" dirs (list clang "-march=native") ca "" "")
+      (setting "CLANG quoted space flags" "" (command (list space "-O1")) dirs (list space "-O1") (list space) "" "")
+      (setting "CLANG empty" "" "" dirs ca ca "" "")
+      (setting "CLANG blanks" "" " \t\n " dirs ca ca "" "")
+      (setting "CLANG broken" "" (cat wd "/bad/clang") dirs nil nil "rc=19: broken driver diagnostic" "rc=19: broken driver diagnostic")
+      (setting "CLANG timeout status" "" (cat tools "/timeout-clang") dirs nil nil "timed out after 60s (rc=124): timeout driver diagnostic" "timed out after 60s (rc=124): timeout driver diagnostic")
+      (setting "CLANG missing" "" (cat wd "/missing/clang") dirs nil nil "rc=127" "rc=127")
+      (setting "CLANG GCC" "" (cat tools "/gcc") dirs nil nil "not Clang" "not Clang")
+      (setting "CLANG C++" "" (cat tools "/clang++") dirs nil nil "C++ driver" "C++ driver")
+      (setting "CLANG launcher C++" "" "ccache clang++" dirs nil nil "C++ driver" "C++ driver")
+      (setting "CLANG opaque C++" "" (cat wd "/opaque/c-driver") dirs nil nil "C++ driver" "C++ driver")
+      (setting "CLANG opaque C++ with forced C header" "" (command (list (cat wd "/opaque/c-driver") "-x" "c-header")) dirs
+        nil nil "C++ driver" "C++ driver")
+      (setting "CLANG nonstandard basename" "" "clang.par" dirs (list (cat tools "/clang.par")) (list (cat tools "/clang.par")) "" "")
+      (setting "CLANG triple basename" "" "x86_64-linux-gnu-clang" dirs (list (cat tools "/x86_64-linux-gnu-clang")) (list (cat tools "/x86_64-linux-gnu-clang")) "" "")
+      (setting "CLANG mode-775 directory follows sh safety" "" group dirs
+        (if group-ok (list group) nil) (if group-ok (list group) nil)
+        (if group-ok "" "unsafe executable") (if group-ok "" "unsafe executable"))
+      (setting "CLANG unsafe directory" "" (cat wd "/unsafe/clang") dirs nil nil "unsafe executable" "unsafe executable")
+      (setting "CLANG leading dash" "" "-v" dirs nil nil "rc=127" "rc=127")
+      (setting "CLANG leading long option" "" "--version" dirs nil nil "rc=127" "rc=127")
+      (setting "CLANG bogus flag" "" "clang --bogus-flag-xyz" dirs nil nil "rc=23: bogus flag diagnostic" "rc=23: bogus flag diagnostic")
+      (setting "CLANG unterminated quote" "" "'clang" dirs nil nil "malformed argv" "malformed argv"))))
+
+;; Check both answers independently so a host-only setting cannot accidentally depend on Clang.
+(def- check-setting! ((row Setting)) -> i64 (!io !exec !fs-ro !try)
+  (let ((label (at row 0)))
+    (check-answer! label "host" (at row 5) (at row 7) (at row 1)
+      (lambda () -> (? (list str))
+        (ns/resolve-host-cc-with (at row 1) (at row 2) (at row 3) (at row 4))))
+    (check-answer! label "clang" (at row 6) (at row 8) (at row 2)
+      (lambda () -> (? (list str))
+        (ns/resolve-clang-with (at row 1) (at row 2) (at row 3) (at row 4))))
+    (print (cat "[PASS] setting: " label)) 1))
+
+;; A caught assertion must name its own setting and contain the requested diagnostic, not a generic skip.
+(def- check-answer! ((label str) (kind str) (expected (? (list str))) (problem str) (driver str)
+                     (thunk (fn () (? (list str)) (!exec !fs-ro)))) -> i64 (!exec !fs-ro !try)
+  (let ((r (xa-try thunk)))
+    (cond
+      ((equal problem "")
+       (if (and (eq (at r 0) 'ok) (equal (at r 1) expected)) 0
+         (error (cat label " " kind ": expected " (str expected) ", got " (str r)))))
+      ((and (not (eq (at r 0) 'ok)) (s/contains (str (at r 1)) problem)
+            (or (equal driver "") (s/contains (str (at r 1)) driver)))
+       0)
+      (t
+       (error (cat label " " kind ": expected error " problem ", got " (str r)))))))
+
+;; Execute the full setting list and report a count rather than accepting a partial run.
+(def- check-settings! ((rows (list Setting))) -> i64 (!io !exec !fs-ro !try)
+  (if (null rows) 0 (+ (check-setting! (car rows)) (check-settings! (cdr rows)))))
+
+;; Sibling-tool lookup uses the full argv (-B included), and the real compiler's directory instead of ccache's.
+(def- check-tools! ((wd str)) -> i64 (!exec !fs-ro)
+  (let* ((clang (cat wd "/first/clang")) (launcher (cat wd "/launch/ccache"))
+         (b (cat wd "/b-tools")) (dirs (list (cat wd "/launch") (cat wd "/first")))
+         (sibling (canonical (cat wd "/first/ld.lld"))) (b-linker (canonical (cat b "/ld.lld")))
+         (argv (list launcher clang)) (with-b (append argv (list (cat "-B" b) "-march=native")))
+         (cross (ns/resolve-clang-with (command with-b) "" dirs (s/join-nonempty dirs ":")))
+         (separate (list "-B" b "--sysroot" b "--gcc-toolchain" b "-fuse-ld" "lld" "--config" "c.cfg"))
+         (joined (list (cat "--sysroot=" b) (cat "--gcc-toolchain=" b) "-fuse-ld=lld" "--config=c.cfg"))
+         (select (append argv separate joined)))
+    (if (not (equal cross (append argv (list (cat "-B" b))))) (error "cross must preserve -B, strip -march") nil)
+    (if (not (equal (canonical (ns/resolve-llvm-tool-with argv "ld.lld" dirs "")) sibling))
+      (error "sibling linker must be beside actual compiler, not launcher") nil)
+    (if (not (equal (canonical (ns/resolve-llvm-tool-with with-b "ld.lld" dirs "")) b-linker))
+      (error "full driver -B must win linker query") nil)
+    (if (not (equal (ns/resolve-clang-with (command (append select (list "-O1" "-Xclang" "-Bignored"))) "" dirs "") select))
+      (error "toolchain selectors must survive in either spelling, but host operands must not") nil)
+    (if (not (null (ns/resolve-llvm-tool-with argv "missing-tool" dirs ""))) (error "missing sibling tool must skip") nil)
+    (if (not (equal (canonical (ns/resolve-llvm-tool-with (list launcher (cat wd "/symlink/cc")) "ld.lld" dirs "")) sibling))
+      (error "sibling tool follows compiler symlink") nil)
+    (if (not (null (ns/resolve-llvm-tool-with (append argv (list "-B" (cat wd "/unsafe"))) "ld.lld" dirs "")))
+      (error "unsafe absolute driver query must not fall back to sibling") nil)
+    7))
+
+;; Pin the legacy API separately: shortened bare proofs must fall back for hints and fail closed for assertions.
+(def- check-bare! ((wd str)) -> i64 (!io !exec !fs-ro !try)
+  (let* ((clang (cat wd "/first/clang"))
+         (zig (cat wd "/tools/zig"))
+         (fake (cat wd "/tools/fakeclang"))
+         (dirs (list (cat wd "/first")))
+         (env (sh/which "env"))
+         (wrapped (command (list (or env "") "NEED_VAR=1" fake))))
+    (check-answer! "CC zig cc bare proof falls through to PATH Clang"
+      "find-clang"
+      (list clang)
+      ""
+      ""
+      (lambda () -> (? (list str))
+        (if-some
+          (p (ns/find-clang-with (command (list zig "cc")) "" dirs ""))
+          (list p)
+          nil)))
+    (check-answer! "CLANG zig cc bare proof fails closed"
+      "find-clang"
+      nil
+      "CLANG="
+      zig
+      (lambda () -> (? (list str))
+        (if-some
+          (p (ns/find-clang-with "" (command (list zig "cc")) dirs ""))
+          (list p)
+          nil)))
+    (check-answer! "CC host flags reduce to proved bare Clang"
+      "find-clang"
+      (list clang)
+      ""
+      ""
+      (lambda () -> (? (list str))
+        (if-some
+          (p (ns/find-clang-with (command (list clang "-O1")) "" nil ""))
+          (list p)
+          nil)))
+    (check-answer! "no usable bare Clang anywhere returns nil"
+      "find-clang"
+      nil
+      ""
+      ""
+      (lambda () -> (? (list str))
+        (if-some
+          (p (ns/find-clang-with (command (list zig "cc")) "" nil ""))
+          (list p)
+          nil)))
+    (print "[PASS] legacy bare Clang: CC zig fallback, CLANG zig error, host flags and absent tools")
+    (+ 4
+      (if (null env)
+        (progn (print "[SKIP] legacy env-dependent Clang: env not found") 0)
+        (progn
+          (check-answer!
+            "CC env-dependent bare proof falls through to PATH Clang"
+            "find-clang"
+            (list clang)
+            ""
+            ""
+            (lambda () -> (? (list str))
+              (if-some (p (ns/find-clang-with wrapped "" dirs "")) (list p) nil)))
+          (check-answer! "CLANG env-dependent bare proof fails closed"
+            "find-clang"
+            nil
+            "CLANG="
+            wrapped
+            (lambda () -> (? (list str))
+              (if-some (p (ns/find-clang-with "" wrapped dirs "")) (list p) nil)))
+          (print "[PASS] legacy bare Clang: CC env fallback and CLANG env error naming setting")
+          2)))))
+
+;; Compare the destination, not whether its path traverses a temporary-directory symlink.
+(def- canonical ((path (? str))) -> (? str) !exec
+  (if (null path) nil (or (sh/realpath path) path)))
+
+;; Pure path checks ensure empty PATH cannot inject CWD or shadow unrelated tools.
+(def- check-paths! ((wd str)) -> i64
+  (let* ((argv (list (cat wd "/launch/ccache") (cat wd "/first/clang")))
+         (empty (ns/compiler-child-path argv ""))
+         (path (ns/compiler-child-path argv ":relative:.:/usr/bin::/bin:")))
+    (if (or (s/ends-with empty ":") (not (equal empty (cat wd "/first")))) (error "empty PATH gained CWD") nil)
+    (if (not (equal (ns/compiler-child-path nil "") "")) (error "empty PATH without driver") nil)
+    (if (not (equal path (cat "/usr/bin:/bin:" wd "/first"))) (error "child PATH shadows unrelated tools") nil)
+    (if (not (equal (ns/compiler-search-dirs (list "/usr/bin" "/bin" "/usr/local/bin") (cat wd "/user-root") ":.:relative:/good:")
+                   (list "/usr/bin" "/bin" "/usr/local/bin" (cat wd "/user-root/.local/bin")
+                         (cat wd "/user-root/.local/lean4/bin") (cat wd "/user-root/.elan/bin") (cat wd "/user-root/.cargo/bin") "/good")))
+      (error "sh/which discovery order differs") nil)
+    4))
+
+;; Exercise the exported environment APIs in child processes, including compatibility wrappers and empty PATH.
+(def- environment-child () -> i64 (!exec !fs-ro)
+  (let* ((host (ns/resolve-host-cc)) (clang (ns/resolve-clang))
+         (expected-host (sh/getenv-or "TOUCH_TEST_HOST" ""))
+         (expected-clang (sh/getenv-or "TOUCH_TEST_CLANG" ""))
+         (expected-driver (sh/getenv-or "TOUCH_TEST_DRIVER" ""))
+         (expected-lld (sh/getenv "TOUCH_TEST_LLD")))
+    (if (not (equal (s/join-nonempty host "\n") expected-host)) (error (cat "public host argv differs: " (str host))) nil)
+    (if (not (equal (s/join-nonempty clang "\n") expected-clang)) (error (cat "public Clang argv differs: " (str clang))) nil)
+    (if (not (equal (or (ns/find-clang) "") expected-driver)) (error "compatibility find-clang differs") nil)
+    (if (null expected-lld) nil
+      (progn
+        (if (not (equal (canonical (ns/resolve-lld clang)) (canonical expected-lld))) (error "public linker query differs") nil)
+        (if (not (equal (canonical (ns/find-clang-tool expected-driver "ld.lld"))
+                        (canonical (sh/getenv "TOUCH_TEST_NEAR_LLD")))) (error "compatibility tool lookup differs") nil)))
+    0))
+
+;; The public wrappers must diagnose an asserted opaque C++ driver, even if the host setting forces C.
+(def- reject-child () -> i64 (!exec !fs-ro !try)
+  (let ((setting (sh/getenv-or "CLANG" "")))
+    (check-answer! "real wrapper" "resolve-clang" nil "C++ driver" setting (lambda () -> (? (list str)) (ns/resolve-clang)))
+    (check-answer! "real wrapper" "find-clang" nil "C++ driver" setting
+      (lambda () -> (? (list str)) (if-some (p (ns/find-clang)) (list p) nil)))
+    0))
+
+;; A valid full launcher command is not sufficient for legacy callers; the error must name the asserted CLANG.
+(def- reject-bare-child () -> i64 (!io !exec !fs-ro !try)
+  (let* ((setting (sh/getenv-or "CLANG" "")) (full (ns/resolve-clang))
+         (r (xa-try (lambda () -> (? str) (ns/find-clang)))))
+    (if (and (not (null full)) (not (eq (at r 0) 'ok))
+             (s/contains (str (at r 1)) (cat "CLANG=" setting))
+             (s/contains (str (at r 1)) "single-path Clang required"))
+      (progn (print (cat "[PASS] explicit launcher diagnostic: " (str (at r 1)))) 0)
+      (error (cat "asserted launcher did not fail closed: " (str r))))))
+
+;; Convey exact argv across process boundaries, including empty answers and filenames with spaces.
+(def- public-env ((host (? (list str))) (cross (? (list str))) (bare (? str))) -> (list (pair str (? str)))
+  (list (cons "TOUCH_TEST_HOST" (s/join-nonempty host "\n")) (cons "TOUCH_TEST_CLANG" (s/join-nonempty cross "\n"))
+        (cons "TOUCH_TEST_DRIVER" (or bare "")) (cons "TOUCH_TEST_LLD" nil)))
+
+;; Re-enter the compiled assertions without mutating this process's environment.
+(def- (public-child! e) ((label str) (mode str) (env e)) -> i64 (!io !exec)
+  (let ((r (sh/exec-env env (list (car (sys-argv)) mode) "")))
+    (if (not (= (at r 0) 0)) (error (cat label ": " (at r 1) (at r 2))) nil)
+    (if (> (len (at r 1)) 0) (print (at r 1)) nil)
+    (print (cat "[PASS] " label)) 1))
+
+;; The same executable re-enters a small assertion-only child, without compiling or mutating process-global env.
+(def- check-environment! ((wd str)) -> i64 (!io !exec !fs-ro)
+  (let* ((gcc (cat wd "/gcc-only/gcc")) (clang (cat wd "/first/clang"))
+         (launcher (cat wd "/launch/ccache")) (b (cat wd "/b-tools"))
+         (cross (list launcher clang (cat "-B" b)))
+         (path (cat wd "/first")) (dirs (list "/usr/bin" "/bin" "/usr/local/bin" path))
+         (default-host (ns/resolve-host-cc-with "" "" dirs path))
+         (default-cross (ns/resolve-clang-with "" "" dirs path)))
+    (+ (public-child! "public CC and CLANG precedence, empty PATH and sibling tools" "--environment"
+         (append (public-env (list gcc "-O1") cross clang)
+           (list (cons "CC" (command (list gcc "-O1"))) (cons "CLANG" (command (append cross (list "-march=native"))))
+                 (cons "PATH" "") (cons "TOUCH_TEST_LLD" (cat b "/ld.lld"))
+                 (cons "TOUCH_TEST_NEAR_LLD" (cat wd "/first/ld.lld")))))
+       (public-child! "public discovery with CC and CLANG unset" "--environment"
+         (append (public-env default-host default-cross (if (null default-cross) nil (car default-cross)))
+           (list (cons "CC" nil) (cons "CLANG" nil) (cons "HOME" (cat wd "/empty-home")) (cons "PATH" path)))))))
+
+;; Public single-path wrappers must discover past launcher-dependent CC and diagnose the same asserted CLANG.
+(def- check-launcher-environment! ((wd str)) -> i64 (!io !exec !fs-ro)
+  (let* ((path (cat wd "/first")) (dirs (list "/usr/bin" "/bin" "/usr/local/bin" path))
+         (fallback (ns/resolve-clang-with "" "" dirs path)) (env (sh/which "env"))
+         (zig (list (cat wd "/tools/zig") "cc"))
+         (dependent (list (or env "") "NEED_VAR=1" (cat wd "/tools/fakeclang")))
+         (isolated (list (cons "PATH" path) (cons "HOME" (cat wd "/empty-home")) (cons "NEED_VAR" nil))))
+    (+ (public-child! "public CC zig cc discovers usable bare Clang" "--environment"
+         (append (public-env zig zig (car fallback)) isolated (list (cons "CC" (command zig)) (cons "CLANG" nil))))
+       (public-child! "public CLANG zig cc fails closed by name" "--reject-bare"
+         (append isolated (list (cons "CC" nil) (cons "CLANG" (command zig)))))
+       (if (null env) (progn (print "[SKIP] public env-dependent compiler: env not found") 0)
+         (+ (public-child! "public CC env-dependent compiler discovers usable bare Clang" "--environment"
+              (append (public-env dependent dependent (car fallback)) isolated
+                (list (cons "CC" (command dependent)) (cons "CLANG" nil))))
+            (public-child! "public CLANG env-dependent compiler fails closed by name" "--reject-bare"
+              (append isolated (list (cons "CC" nil) (cons "CLANG" (command dependent))))))))))
+
+;; Real smoke tests deliberately probe PATH's first safe hit, including aliases and broken shadowing drivers.
+;; Production discovery still uses its independently tested system/HOME/PATH order and walks past broken hits.
+(def- real-path ((name str) (dirs (list str))) -> (? str) (!exec !fs-ro)
+  (if (null dirs) nil
+    (let ((p (cat (car dirs) "/" name)))
+      (if (sh/safe-exe-p p) p (real-path name (cdr dirs))))))
+
+;; Probe version and preprocessor identity before using a real binary in any scenario; filenames are not identity.
+;; Missing/broken tools and gcc aliases backed by Clang skip cleanly instead of asserting an incorrect host kind.
+(def- real-tool ((name str) (kind str)) -> (? str) (!io !exec !fs-ro)
+  (let ((tool (real-path name (ns/compiler-search-dirs nil "" (sh/getenv-or "PATH" "")))))
+    (if (null tool) (progn (print (cat "[SKIP] real " name ": tool not found")) nil)
+      (let* ((version (sh/exec-timeout 60 nil (list tool "--version") ""))
+             (probe (sh/exec-timeout 60 nil (list tool "-dM" "-E" "-x" (if (equal kind "cxx") "c++" "c") "/dev/null") ""))
+             (out (cat "\n" (at probe 1) "\n"))
+             (clang (s/contains out "\n#define __clang__ 1\n"))
+             (cxx (s/contains out "\n#define __cplusplus "))
+             (good (and (= (at version 0) 0) (> (len (at version 1)) 0) (= (at probe 0) 0)
+                        (if (equal kind "gcc") (and (not clang) (s/contains out "\n#define __STDC__ 1\n"))
+                          (and clang (if (equal kind "cxx") cxx (not cxx)))))))
+        (if good tool
+          (progn (print (cat "[SKIP] real " name ": missing/broken or another compiler kind (expected " kind
+                            ", version rc=" (str (at version 0)) ", probe rc=" (str (at probe 0))
+                            (if clang ", identifies as Clang" "") ")")) nil))))))
+
+;; Each real-driver group first proves its binary's version and language identity before exercising the public APIs.
+;; Pass that exact path to launchers; the isolated discovery matrix checks bare-name system/HOME/PATH order.
+(def- check-real! ((wd str)) -> i64 (!io !exec !fs !fs-ro !try)
+  (let ((clang (real-tool "clang" "clang")) (clangxx (real-tool "clang++" "cxx")) (gcc (real-tool "gcc" "gcc")) (env (sh/which "env"))
+        (path (sh/getenv-or "PATH" "")))
+    (+ (if (null clang)
+         0
+         (let ((odd (script! (cat wd "/live/g++-build/clang") (cat "exec " (quote-word clang) " \"$@\""))))
+           (+ (public-child! "real clang passes resolve-clang and find-clang" "--environment"
+                (append (public-env (list clang) (list clang) clang) (list (cons "CC" nil) (cons "CLANG" clang))))
+              (public-child! "real clang in explicit C++ driver mode rejected by both APIs" "--reject-clang"
+                (list (cons "CLANG" (command (list clang "--driver-mode=g++")))))
+              (public-child! "real clang via g++-build/clang with ++ flags" "--environment"
+                (let ((host (list odd "-DVAL=1++" "-I/opt/c++/inc")))
+                  (append (public-env host (list odd) odd) (list (cons "CC" (command host)) (cons "CLANG" nil)))))
+              (if (null env)
+                (progn (print "[SKIP] real env FOO=1 clang smoke: env not found") 0)
+                (let ((prefix (list env "FOO=1" clang)))
+                  (public-child! "real env FOO=1 clang retains launcher and drops host flags" "--environment"
+                    (append (public-env (append prefix (list "-O1")) prefix clang)
+                      (list (cons "CC" (command (append prefix (list "-O1")))) (cons "CLANG" nil) (cons "HOME" (cat wd "/empty-home"))
+                            (cons "PATH" (cat (sh/dirname clang) ":" path))))))))))
+       (if (null clangxx)
+         0
+         (let ((opaque (script! (cat wd "/live/opaque-driver") (cat "exec " (quote-word clangxx) " \"$@\""))))
+           (+ (public-child! "real opaque clang++ rejected by resolve-clang and find-clang" "--reject-clang"
+                (list (cons "CLANG" opaque)))
+              (public-child! "real opaque clang++ with -x c rejected by both APIs" "--reject-clang"
+                (list (cons "CLANG" (command (list opaque "-x" "c"))))))))
+       (if (null gcc)
+         0
+         (check-setting! (setting "real GCC is a host C driver, not a Clang hint" gcc "" nil (list gcc) nil "" ""))))))
+
+;; Faults break real production checks; every mutant must execute this same matrix and fail an assertion.
+(def- faults () -> (list Fault)
+  (list
+    (vec "macro proof" (list (cons "(s/contains (cat \"\\n\" out \"\\n\") (cat \"\\n#define \" macro \" 1\\n\"))" "t")))
+    (vec "opaque C++ proof cannot use stdin" (list (cons "(list \"-dM\" \"-E\" src)" "(list \"-dM\" \"-E\" \"-\")")))
+    (vec "CLANG fail-closed" (list (cons "(error (cat key \"=\" raw \" [\" (s/join-nonempty argv \" \") \"]: \" problem))" "argv")))
+    (vec "driver basename proof" (list (cons "(s/contains (sh/basename driver) \"++\")" "(s/contains driver \"++\")")))
+    (vec "reprove shortened command" (list (cons "(t (compiler-c-problem cross path t))" "(t \"\")")))
+    (vec "skip fake before real" (list (cons "(list p) (compiler-discover name (cdr dirs) path clang-only)" "(list p) nil")))
+    (vec "legacy CC bare fallback" (list (cons "(t (let ((found (compiler-discover \"clang\" dirs path t))) (if (null found) nil (car found))))"
+                                            "(t nil)")))
+    (vec "legacy asserted CLANG bare error" (list (cons "(error (cat \"CLANG=\" clang \" [\" (s/join-nonempty bare \" \") \"]: single-path Clang required: \" problem))"
+                                                     "nil")))))
+
+;; Replace exactly one occurrence, so a stale planted fault cannot silently become a no-op.
+(def- edited ((src str) (edits (list (pair str str)))) -> str
+  (if (null edits) src
+    (let* ((old (caar edits)) (p (string-find src old 0)))
+      (if (or (< p 0) (>= (string-find src old (+ p 1)) 0)) (error (cat "fault needs unique source: " old))
+        (edited (cat (sub src 0 p) (cdar edits) (sub src (+ p (len old)) (len src))) (cdr edits))))))
+
+;; Build mutant copies outside the repository and require runtime assertion failure, never compile failure or timeout.
+(def- check-faults! ((wd str) (xs (list Fault)) (i i64)) -> i64 (!io !exec !fs !fs-ro !try)
+  (if (null xs) 0
+    (let* ((f (car xs)) (scratch (cat wd "/mutant-" (str i)))
+           (_ (sh/mkdir-p scratch))
+           (dir (or (canonical scratch) scratch))
+           (_ (write-file (cat dir "/touch_compiler_mutant.aln")
+                (edited (read-file "tests/touch/touch_native_support.aln")
+                  (cons (cons "(module touch_native_support" "(module touch_compiler_mutant") (at f 1)))))
+           (_ (write-file (cat dir "/test_touch_compiler_resolver.aln")
+                (edited (read-file "tests/touch/unit/test_touch_compiler_resolver.aln")
+                  (list (cons "(import touch_native_support :as ns)\n(import sh :as sh)"
+                              "(import touch_compiler_mutant :as ns)\n(import sh :as sh)")))))
+           ;; The compiler refuses a symlink in an output path. The outer matrix still runs under the original TMPDIR.
+           (r (sh/exec-timeout 180 (list (cons "TMPDIR" dir))
+                (list "build/alien-run" "--no-cache" "--lib-dir" dir "--lib-dir" "lib" "--lib-dir" "tests/touch"
+                      (cat dir "/test_touch_compiler_resolver.aln") "--matrix-only") "")))
+      (if (and (= (at r 0) 1) (s/contains (at r 1) "[FAIL] test_touch_compiler_resolver:"))
+        (print (cat "[PASS] caught planted fault: " (at f 0)))
+        (error (cat "planted fault was not caught: " (at f 0) " rc=" (str (at r 0)) "\n" (at r 1) (at r 2))))
+      (+ 1 (check-faults! wd (cdr xs) (+ i 1))))))
+
+;; Matrix-only is used by source mutants, not a weaker oracle: every host and Clang setting still runs.
+(def- suite ((wd str) (mutants bool)) -> i64 (!io !exec !fs !fs-ro !try)
+  (fixtures! wd)
+  (let* ((n (check-settings! (append (discovery-settings wd) (cc-settings wd) (clang-settings wd) (launcher-settings wd))))
+         (tools (+ (check-tools! wd) (check-bare! wd))) (paths (check-paths! wd))
+         (env (+ (check-environment! wd) (check-launcher-environment! wd))) (real (check-real! wd))
+         (m (if mutants (check-faults! wd (faults) 0) 0)))
+    (print (cat (if (= real 7) "[PASS]" "[PASSED-WITH-SKIPS]") " test_touch_compiler_resolver: " (str n) " settings, " (str (* n 2))
+                " answers, " (str tools) " tool/argv checks, " (str paths) " path checks, "
+                (str env) " public API scenarios, " (str real) " real-driver scenarios, " (str m) " planted faults"))
+    0))
+
+;; Catch only at the test boundary, making resolver errors testable and failures recognizable by the mutant runner.
+(def xa-cli-main () -> i64 (!io !exec !fs !fs-ro !try)
+  (let* ((args (cdr (sys-argv)))
+         (r (xa-try (lambda () -> i64
+              (cond
+                ((equal args (list "--environment")) (environment-child))
+                ((equal args (list "--reject-clang")) (reject-child))
+                ((equal args (list "--reject-bare")) (reject-bare-child))
+                (t (sh/with-temp-dir "touch-compiler-resolver"
+                     (lambda ((wd str)) -> i64 (suite wd (not (equal args (list "--matrix-only"))))))))))))
+    (if (eq (at r 0) 'ok) (at r 1)
+      (progn (print (cat "[FAIL] test_touch_compiler_resolver: " (str (at r 1)))) 1))))
