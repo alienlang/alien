@@ -1,0 +1,516 @@
+;;; Compiled-leaf adversarial boundaries for the shipping vision object, ampk_ops_vision_s.als.
+;;; Valid models never reach most of these guards: the caller hands the leaves exact geometries, in-range
+;;; caps and at least one patch or row. This harness calls every exported leaf directly at the neighbour
+;;; on each side of those limits, and it runs the whole set twice, once with every buffer ending flush
+;;; against a trailing PROT_NONE page and once with every buffer starting flush after a leading one.
+;;; Outputs start as a nonzero sentinel, and each case compares the full small output, so a refused
+;;; call that writes anything, or a partial write past the documented point, fails by name.
+
+(import rt_io :only (x-guarded x-guarded-lead x-guarded-free))
+
+(extern-c axis "ampk_vis_e10_axis_coefs"
+  ((n i64) (big i64) (o i64) (kmax i64) (lo c-ptr) (lo-n i64) (k c-ptr) (k-n i64)) -> i64)
+(extern-c hrow "ampk_vis_e10_hrow"
+  ((lo c-ptr) (lo-n i64) (xl c-ptr) (xl-n i64) (xk c-ptr) (xk-n i64)
+   (src c-ptr) (src-n i64) (dst c-ptr) (dst-n i64) (s i64) (km i64)) -> i64)
+(extern-c vrow "ampk_vis_e10_vrow"
+  ((ring c-ptr) (ring-n i64) (yk c-ptr) (yk-n i64) (dst c-ptr) (dst-n i64)
+   (rb i64) (sl0 i64) (km i64) (ylen i64)) -> i64)
+(extern-c image-norm "ampk_vis_e10_image_norm"
+  ((src c-ptr) (src-n i64) (out c-ptr) (out-n i64) (lut c-ptr) (lut-n i64) (s i64) (clip i64)) -> i64)
+(extern-c patch-gather "ampk_vis_e10_patch_gather"
+  ((img c-ptr) (img-n i64) (dst c-ptr) (dst-n i64) (s i64) (ps i64) (p0 i64)) -> i64)
+(extern-c pool-mean "ampk_vis_e10_pool_mean"
+  ((base c-ptr) (base-n i64) (out c-ptr) (out-n i64) (emb i64) (tsrc i64) (stride i64)) -> i64)
+(extern-c l2-norm "ampk_vis_e10_l2_norm" ((x c-ptr) (x-n i64) (y c-ptr) (y-n i64)) -> i64)
+(extern-c resize "ampk_vis_resize"
+  ((st c-ptr) (st-n i64) (ws c-ptr) (ws-n i64) (ring c-ptr) (ring-n i64)
+   (src c-ptr) (src-n i64) (out c-ptr) (out-n i64)) -> i64)
+(extern-c vis-op "ampk_vis_op"
+  ((o c-ptr) (o-n i64) (a c-ptr) (a-n i64) (src c-ptr) (src-n i64) (x c-ptr) (x-n i64)
+   (cls c-ptr) (cls-n i64) (y c-ptr) (y-n i64) (lut c-ptr) (lut-n i64) (sin i64) (sout i64)) -> i64)
+
+;; Report each failed property by name, while retaining all later checks.
+(def- check ((name str) (ok bool)) -> i64 !io
+  (if ok 0 (progn (print-err (cat "[FAIL] vision leaves adversarial: " name)) 1)))
+
+;; The sentinel word that fills every buffer before a call.
+(def- sent () -> i64 2779096485)
+;; The Q22 unit tap.
+(def- unit () -> i64 4194304)
+
+;; An n-byte sentinel buffer against a trailing (lead 0) or leading (lead 1) guard page, or 0.
+(def- gbuf ((n i64) (lead i64)) -> int !ffi
+  (let ((p (if (fx= lead 0) (x-guarded n) (x-guarded-lead n))))
+    (if (= p 0) nil (ffi-memset p 165 n))
+    p))
+
+;; True when any allocation failed, so a group skips its calls instead of dereferencing null.
+(def- any-zero ((ps (list int))) -> bool
+  (and (not (null ps)) (or (= (car ps) 0) (any-zero (cdr ps)))))
+
+;; Release every (pointer . bytes) guarded buffer in ps; null entries are no-ops.
+(def- free-all ((ps (list (pair int i64))) (lead i64)) -> i64 !ffi
+  (if (null ps) 0
+    (progn (x-guarded-free (car (car ps)) (cdr (car ps)) lead) (free-all (cdr ps) lead))))
+
+;; Write 32-bit words at p.
+(def- put-words ((p int) (ws (list i64))) -> i64 !ffi
+  (if (null ws) 0 (progn (ffi-write-i32 p 0 (car ws)) (put-words (ffi-ptr-add p 4) (cdr ws)))))
+
+;; Compare the words at p with ws, bit for bit.
+(def- words-are ((p int) (ws (list i64))) -> bool !ffi
+  (or (null ws) (and (= (ffi-read-u32 p 0) (car ws)) (words-are (ffi-ptr-add p 4) (cdr ws)))))
+
+;; Write bytes at p.
+(def- put-bytes ((p int) (bs (list i64))) -> i64 !ffi
+  (if (null bs) 0 (progn (ffi-write-u8 p 0 (car bs)) (put-bytes (ffi-ptr-add p 1) (cdr bs)))))
+
+;; Compare the bytes at p with bs.
+(def- bytes-are ((p int) (bs (list i64))) -> bool !ffi
+  (or (null bs) (and (= (ffi-read-u8 p 0) (car bs)) (bytes-are (ffi-ptr-add p 1) (cdr bs)))))
+
+;; True when n words at p still hold the sentinel.
+(def- sent-words ((p int) (n i64)) -> bool !ffi
+  (or (fx<= n 0) (and (= (ffi-read-u32 p 0) (sent)) (sent-words (ffi-ptr-add p 4) (fx- n 1)))))
+
+;; True when bytes i..n-1 at p all hold v. An index keeps a 12 KiB row check off the call stack's depth in spirit:
+;; the recursion is a tail call either way.
+(def- bytes-all ((p int) (i i64) (n i64) (v i64)) -> bool !ffi
+  (or (fx>= i n) (and (= (ffi-read-u8 p i) v) (bytes-all p (fx+ i 1) n v))))
+
+;; Store base + i in words i..n-1 at p.
+(def- fill-seq ((p int) (i i64) (n i64) (base i64)) -> i64 !ffi
+  (if (fx>= i n) 0
+    (progn (ffi-write-i32 p (fx* i 4) (fx+ base i)) (fill-seq p (fx+ i 1) n base))))
+
+;; True when words i..n-1 at p hold base + i.
+(def- seq-are ((p int) (i i64) (n i64) (base i64)) -> bool !ffi
+  (or (fx>= i n)
+      (and (= (ffi-read-u32 p (fx* i 4)) (fx+ base i)) (seq-are p (fx+ i 1) n base))))
+
+;; ---- Axis coefficients ----
+
+;; A refused axis request must leave out_min and every coefficient word alone.
+(def- axis-reject ((lo int) (k int) (n i64) (big i64) (o i64) (kmax i64) (k-n i64)) -> bool !ffi
+  (ffi-memset lo 165 8)
+  (ffi-memset k 165 64)
+  (and (= (axis n big o kmax lo 4 k k-n) 0) (sent-words lo 2) (sent-words k 16)))
+
+;; The downsample taps are the Q22 bicubic weights for 4 -> 1; the identity edge at n = 4096 keeps its
+;; unit tap and zero neighbours. The rejects sit one step past n, the output index, the coefficient
+;; room and the tap cap, and production geometry can't produce any of them.
+(def- axis-cases ((lo int) (k int)) -> i64 (!io !ffi)
+  (+ (check "axis 4->1 full taps"
+       (progn (ffi-memset lo 165 8) (ffi-memset k 165 64)
+              (and (= (axis 4 1 0 8 lo 4 k 32) 4) (words-are lo (list 0 (sent)))
+                   (words-are k (list 902066 1195086 1195086 902066 (sent))) (sent-words (ffi-ptr-add k 20) 11))))
+     (check "axis n=4096 identity edge"
+       (progn (ffi-memset lo 165 8) (ffi-memset k 165 64)
+              (and (= (axis 4096 4096 0 8 lo 4 k 32) 3) (words-are lo (list 0 (sent)))
+                   (words-are k (list (unit) 0 0 (sent))))))
+     (check "axis n=4097 refused" (axis-reject lo k 4097 4097 0 8 64))
+     (check "axis output index = big_n refused" (axis-reject lo k 1 1 1 1 64))
+     (check "axis coefficient room under 4*kmax refused" (axis-reject lo k 4 1 0 8 16))
+     (check "axis tap count over kmax refused" (axis-reject lo k 5 5 2 3 64))
+     (check "axis kmax=0 refused" (axis-reject lo k 4 4 0 0 64))))
+
+;; Allocate the axis scratch against one guard side and run its cases.
+(def- axis-group ((lead i64)) -> i64 (!io !ffi)
+  (let* ((lo (gbuf 8 lead)) (k (gbuf 64 lead))
+         (r (if (any-zero (list lo k)) (check "axis allocation" nil) (axis-cases lo k))))
+    (free-all (list (cons lo 8) (cons k 64)) lead)
+    r))
+
+;; ---- Horizontal row ----
+
+;; Set up a one-pixel row through one tap and compare the whole destination.
+(def- hrow-one ((lo int) (xl int) (xk int) (src int) (dst int) (coef i64) (px (list i64)) (want (list i64)))
+    -> bool !ffi
+  (put-words lo (list 0))
+  (put-words xl (list 1))
+  (put-words xk (list coef))
+  (put-bytes src px)
+  (ffi-memset dst 165 32)
+  (and (= (hrow lo 4 xl 4 xk 64 src 64 dst 32 1 1) 1)
+       (bytes-are dst want) (bytes-all dst 3 32 165)))
+
+;; Two output pixels with three and two taps, including negative and over-unit weights, then the
+;; rounding neighbour just under 2.0 and both clips. A coefficient of 6291455 over a byte of 1 lands
+;; one Q22 step below 2.0 once the half offset is in, so any drift in that offset shows here.
+(def- hrow-valid ((lo int) (xl int) (xk int) (src int) (dst int)) -> i64 (!io !ffi)
+  (+ (check "hrow two pixels, paired and tail taps"
+       (progn (put-words lo (list 0 1)) (put-words xl (list 3 2))
+              (put-words xk (list 2097152 2097152 0 4292870144 6291456 0))
+              (put-bytes src (list 0 10 255 100 20 0 200 30 128))
+              (ffi-memset dst 165 32)
+              (and (= (hrow lo 8 xl 8 xk 24 src 9 dst 32 2 3) 1)
+                   (bytes-are dst (list 50 15 128 250 35 192)) (bytes-all dst 6 32 165))))
+     (check "hrow rounding just below 2.0" (hrow-one lo xl xk src dst 6291455 (list 1 1 1) (list 1 1 1)))
+     (check "hrow negative clip" (hrow-one lo xl xk src dst 4290772992 (list 10 0 255) (list 0 0 0)))
+     (check "hrow high clip" (hrow-one lo xl xk src dst 8388608 (list 200 127 128) (list 255 254 255)))))
+
+;; The tap cap accepts 16385 and refuses 16386 with room for either, so the cap itself does the work.
+;; Zero taps, taps past km, a span past the source and a short destination all write nothing.
+(def- hrow-limits ((lo int) (xl int) (xk int) (src int) (dst int)) -> i64 (!io !ffi)
+  (+ (check "hrow km=16385"
+       (progn (put-words lo (list 0)) (put-words xl (list 1)) (put-words xk (list (unit)))
+              (put-bytes src (list 9 8 7)) (ffi-memset dst 165 32)
+              (and (= (hrow lo 4 xl 4 xk 65540 src 3 dst 32 1 16385) 1)
+                   (bytes-are dst (list 9 8 7)) (bytes-all dst 3 32 165))))
+     (check "hrow km=16386 refused"
+       (progn (ffi-memset dst 165 32)
+              (and (= (hrow lo 4 xl 4 xk 65544 src 3 dst 32 1 16386) 0) (bytes-all dst 0 32 165))))
+     (check "hrow zero taps refused"
+       (progn (put-words xl (list 0)) (ffi-memset dst 165 32)
+              (and (= (hrow lo 4 xl 4 xk 64 src 64 dst 32 1 3) 0) (bytes-all dst 0 32 165))))
+     (check "hrow taps past km refused"
+       (progn (put-words xl (list 3)) (ffi-memset dst 165 32)
+              (and (= (hrow lo 4 xl 4 xk 64 src 64 dst 32 1 2) 0) (bytes-all dst 0 32 165))))
+     (check "hrow pixel span past source refused"
+       (progn (put-words lo (list 1)) (put-words xl (list 2)) (ffi-memset dst 165 32)
+              (and (= (hrow lo 4 xl 4 xk 64 src 8 dst 32 1 3) 0) (bytes-all dst 0 32 165))))
+     (check "hrow short destination refused"
+       (progn (put-words lo (list 0 0)) (put-words xl (list 1 1)) (ffi-memset dst 165 32)
+              (and (= (hrow lo 8 xl 8 xk 64 src 64 dst 5 2 3) 0) (bytes-all dst 0 32 165))))))
+
+;; Allocate the horizontal-row scratch against one guard side and run its cases.
+(def- hrow-group ((lead i64)) -> i64 (!io !ffi)
+  (let* ((lo (gbuf 16 lead)) (xl (gbuf 16 lead)) (xk (gbuf 65552 lead))
+         (src (gbuf 64 lead)) (dst (gbuf 32 lead))
+         (r (if (any-zero (list lo xl xk src dst)) (check "hrow allocation" nil)
+              (+ (hrow-valid lo xl xk src dst) (hrow-limits lo xl xk src dst)))))
+    (free-all (list (cons lo 16) (cons xl 16) (cons xk 65552) (cons src 64) (cons dst 32)) lead)
+    r))
+
+;; ---- Vertical row ----
+
+;; A three-byte row wraps the ring in the scalar loop, which production can't reach: a three-byte row
+;; means s = 1, where the huge km keeps every window inside the ring. Five bytes exercise the
+;; overlapping last word, and the full 12288-byte row sits exactly at the width cap.
+(def- vrow-valid ((ring int) (yk int) (dst int)) -> i64 (!io !ffi)
+  (+ (check "vrow scalar ring wrap"
+       (progn (put-bytes ring (list 30 40 50 200 200 200 10 20 255))
+              (put-words yk (list 2097152 2097152)) (ffi-memset dst 165 32)
+              (and (= (vrow ring 9 yk 8 dst 32 3 2 3 2) 1)
+                   (bytes-are dst (list 20 30 153)) (bytes-all dst 3 32 165))))
+     (check "vrow overlapping last word with wrap"
+       (progn (put-bytes ring (list 50 60 70 80 90 10 20 30 40 255))
+              (ffi-memset dst 165 32)
+              (and (= (vrow ring 10 yk 8 dst 32 5 1 2 2) 1)
+                   (bytes-are dst (list 30 40 50 60 173)) (bytes-all dst 5 32 165))))
+     (check "vrow rb=12288 full row"
+       (progn (ffi-memset ring 91 12288) (put-words yk (list (unit)))
+              (ffi-memset dst 165 12296)
+              (and (= (vrow ring 12288 yk 4 dst 12296 12288 0 1 1) 1)
+                   (bytes-all dst 0 12288 91) (bytes-all dst 12288 12296 165))))))
+
+;; One step past the width cap, a start slot equal to km, a ring that holds only the rows read rather
+;; than all km slots, and a window taller than the ring. Each has the physical room a relaxed guard
+;; would need, so the guard is the only thing refusing it.
+(def- vrow-limits ((ring int) (yk int) (dst int)) -> i64 (!io !ffi)
+  (+ (check "vrow rb=12289 refused"
+       (progn (ffi-memset ring 91 12296) (put-words yk (list (unit))) (ffi-memset dst 165 12296)
+              (and (= (vrow ring 12289 yk 4 dst 12296 12289 0 1 1) 0) (bytes-all dst 0 12296 165))))
+     (check "vrow start slot = km refused"
+       (progn (put-bytes ring (list 1 2 3 4 5 6 7 8 9 10 11 12)) (ffi-memset dst 165 32)
+              (and (= (vrow ring 64 yk 4 dst 32 3 3 3 1) 0) (bytes-all dst 0 32 165))))
+     (check "vrow ring under rb*km refused"
+       (progn (ffi-memset dst 165 32)
+              (and (= (vrow ring 3 yk 4 dst 32 3 0 3 1) 0) (bytes-all dst 0 32 165))))
+     (check "vrow window past km refused"
+       (progn (ffi-memset dst 165 32)
+              (and (= (vrow ring 64 yk 64 dst 32 3 0 3 4) 0) (bytes-all dst 0 32 165))))
+     (check "vrow short coefficients refused"
+       (progn (ffi-memset dst 165 32)
+              (and (= (vrow ring 64 yk 3 dst 32 3 0 3 1) 0) (bytes-all dst 0 32 165))))))
+
+;; Allocate the vertical-row scratch against one guard side and run its cases.
+(def- vrow-group ((lead i64)) -> i64 (!io !ffi)
+  (let* ((ring (gbuf 12300 lead)) (yk (gbuf 64 lead)) (dst (gbuf 12296 lead))
+         (r (if (any-zero (list ring yk dst)) (check "vrow allocation" nil)
+              (+ (vrow-valid ring yk dst) (vrow-limits ring yk dst)))))
+    (free-all (list (cons ring 12300) (cons yk 64) (cons dst 12296)) lead)
+    r))
+
+;; ---- Patch gather ----
+
+;; The full three-plane destination a refused gather must not touch.
+(def- patch-refused ((dst int)) -> bool !ffi (sent-words dst 32))
+
+;; A patch size that doesn't divide s, which open rejects before the leaf ever sees it, still has a
+;; documented grid: s = 5 with ps = 2 makes a 2x2 grid and patch 3 starts at (2, 2). The copy is
+;; bitwise, so a NaN payload and a negative zero ride along. ps = 4 covers the vector step, and the
+;; slice caps accept exactly 2^28 floats while refusing one more on either side.
+(def- patch-cases ((img int) (dst int)) -> i64 (!io !ffi)
+  (+ (check "patch non-dividing grid, full output"
+       (progn (fill-seq img 0 75 4096)
+              (ffi-write-i32 img 48 2143289345) (ffi-write-i32 img 148 2147483648)
+              (ffi-memset dst 165 512)
+              (and (= (patch-gather img 75 dst 128 5 2 3) 1)
+                   (words-are dst (list 2143289345 4109 4113 4114 2147483648 4134 4138 4139
+                                        4158 4159 4163 4164 (sent)))
+                   (sent-words (ffi-ptr-add dst 52) 19))))
+     (check "patch whole image through the vector step"
+       (progn (fill-seq img 0 48 8192) (ffi-memset dst 165 512)
+              (and (= (patch-gather img 48 dst 48 4 4 0) 1) (seq-are dst 0 48 8192)
+                   (sent-words (ffi-ptr-add dst 192) 16))))
+     (check "patch image at the 2^28 cap"
+       (progn (ffi-memset dst 165 512)
+              (and (= (patch-gather img 268435456 dst 48 4 4 0) 1) (seq-are dst 0 48 8192))))
+     (check "patch image one past the cap refused"
+       (progn (ffi-memset dst 165 512)
+              (and (= (patch-gather img 268435457 dst 48 4 4 0) 0) (patch-refused dst))))
+     (check "patch destination at the 2^28 cap"
+       (progn (ffi-memset dst 165 512)
+              (and (= (patch-gather img 48 dst 268435456 4 4 0) 1) (seq-are dst 0 48 8192))))
+     (check "patch destination one past the cap refused"
+       (progn (ffi-memset dst 165 512)
+              (and (= (patch-gather img 48 dst 268435457 4 4 0) 0) (patch-refused dst))))
+     (check "patch index = grid size refused"
+       (progn (fill-seq img 0 128 4096) (ffi-memset dst 165 512)
+              (and (= (patch-gather img 128 dst 128 5 2 4) 0) (patch-refused dst))))
+     (check "patch negative index refused"
+       (progn (ffi-memset dst 165 512)
+              (and (= (patch-gather img 75 dst 128 5 2 -1) 0) (patch-refused dst))))
+     (check "patch short destination refused"
+       (progn (ffi-memset dst 165 512)
+              (and (= (patch-gather img 75 dst 11 5 2 3) 0) (patch-refused dst))))))
+
+;; Allocate the patch scratch against one guard side and run its cases.
+(def- patch-group ((lead i64)) -> i64 (!io !ffi)
+  (let* ((img (gbuf 512 lead)) (dst (gbuf 512 lead))
+         (r (if (any-zero (list img dst)) (check "patch allocation" nil) (patch-cases img dst))))
+    (free-all (list (cons img 512) (cons dst 512)) lead)
+    r))
+
+;; ---- Image norm, pool and L2 ----
+
+;; The SigLIP planes for a 2x2 image, worked out in binary32 steps from (x/255 - 0.5) / 0.5, and one
+;; CLIP pixel under a nonzero selector that isn't 1. Short and null inputs write nothing.
+(def- norm-cases ((src int) (out int) (lut int)) -> i64 (!io !ffi)
+  (+ (check "image norm SigLIP planes, full output"
+       (progn (put-bytes src (list 0 128 255 255 64 17 1 254 192 128 0 255))
+              (ffi-memset out 165 128) (ffi-memset lut 165 1028)
+              (and (= (image-norm src 12 out 32 lut 256 2 0) 0)
+                   (words-are out (list 3212836864 1065353216 3212705278 998277376
+                                        998277376 3204382462 1065221630 3212836864
+                                        1065353216 3210599902 1057063298 1065353216 (sent)))
+                   (= (ffi-read-u32 lut 1024) (sent)))))
+     (check "image norm CLIP under selector 2"
+       (progn (put-bytes src (list 128 128 128)) (ffi-memset out 165 128)
+              (and (= (image-norm src 3 out 32 lut 256 1 2) 0)
+                   (words-are out (list 1033655840 1043133291 1051594180 (sent))))))
+     (check "image norm short input refused"
+       (progn (put-bytes src (list 0 128 255 255 64 17 1 254 192 128 0 255))
+              (ffi-memset out 165 128)
+              (and (= (image-norm src 11 out 32 lut 256 2 0) 1) (sent-words out 32))))
+     (check "image norm short output refused"
+       (progn (ffi-memset out 165 128)
+              (and (= (image-norm src 12 out 11 lut 256 2 0) 1) (sent-words out 32))))
+     (check "image norm null input refused"
+       (progn (ffi-memset out 165 128)
+              (and (= (image-norm 0 12 out 32 lut 256 2 0) 1) (sent-words out 32))))))
+
+;; Write row j of the strided pool input: channel d holds j + d, and the gaps keep the sentinel.
+(def- pool-rows ((base int) (j i64) (d i64)) -> i64 !ffi
+  (cond ((fx>= j 9) 0)
+        ((fx>= d 5) (pool-rows base (fx+ j 1) 0))
+        (t (progn (ffi-write-f32 base (fx+ (fx* j 32) (fx* d 4)) (f64 (fx+ j d)))
+                  (pool-rows base j (fx+ d 1))))))
+
+;; Nine strided rows put nonzero values in the eight-row block and its tail for both the vector and
+;; scalar channel paths. A NaN in the last vector channel and an overflowing scalar channel show
+;; exactly how far the leaf writes before it reports 5.
+(def- pool-valid ((base int) (out int)) -> i64 (!io !ffi)
+  (+ (check "pool nine strided rows, full mean"
+       (progn (ffi-memset base 165 512) (pool-rows base 0 0) (ffi-memset out 165 64)
+              (and (= (pool-mean base 512 out 16 5 9 32) 0)
+                   (words-are out (list 1082130432 1084227584 1086324736 1088421888 1090519040 (sent))))))
+     (check "pool NaN stops at its channel"
+       (progn (put-words base (list 1065353216 1073741824 1077936128 2143289345 1084227584
+                                     1077936128 1082130432 1084227584 1065353216 1088421888))
+              (ffi-memset out 165 64)
+              (and (= (pool-mean base 40 out 16 5 2 20) 5)
+                   (words-are out (list 1073741824 1077936128 1082130432 (sent) (sent) (sent))))))
+     (check "pool scalar overflow stops at its channel"
+       (progn (put-words base (list 1065353216 1065353216 1065353216 1065353216 2137108966
+                                     1065353216 1065353216 1065353216 1065353216 2137108966))
+              (ffi-memset out 165 64)
+              (and (= (pool-mean base 40 out 16 5 2 20) 5)
+                   (words-are out (list 1065353216 1065353216 1065353216 1065353216 (sent) (sent))))))))
+
+;; The output cap at its neighbour, a negative stride that a single row might look like it can ignore,
+;; and the empty shapes.
+(def- pool-limits ((base int) (out int)) -> i64 (!io !ffi)
+  (+ (check "pool output at the 2^28 cap"
+       (progn (put-words base (list 1065353216 1073741824 1077936128 1082130432 1084227584))
+              (ffi-memset out 165 64)
+              (and (= (pool-mean base 20 out 268435456 5 1 20) 0)
+                   (words-are out (list 1065353216 1073741824 1077936128 1082130432 1084227584 (sent))))))
+     (check "pool output one past the cap refused"
+       (progn (ffi-memset out 165 64)
+              (and (= (pool-mean base 20 out 268435457 5 1 20) 1) (sent-words out 16))))
+     (check "pool negative stride, one row, refused"
+       (progn (ffi-memset out 165 64)
+              (and (= (pool-mean base 20 out 16 5 1 -1) 1) (sent-words out 16))))
+     (check "pool short base refused"
+       (progn (ffi-memset out 165 64)
+              (and (= (pool-mean base 19 out 16 5 1 20) 1) (sent-words out 16))))
+     (check "pool zero rows refused"
+       (progn (ffi-memset out 165 64)
+              (and (= (pool-mean base 20 out 16 5 0 20) 1) (sent-words out 16))))))
+
+;; A 3-4-5 triangle with signed zeros, a subnormal maximum, the empty vector, and a NaN in the last
+;; lane. The scan runs before any write, so the NaN case must leave the whole output alone.
+(def- l2-cases ((x int) (y int)) -> i64 (!io !ffi)
+  (+ (check "L2 full output with signed zeros"
+       (progn (put-words x (list 1077936128 1082130432 0 2147483648 0)) (ffi-memset y 165 64)
+              (and (= (l2-norm x 5 y 16) 0)
+                   (words-are y (list 1058642330 1061997773 0 2147483648 0 (sent))))))
+     (check "L2 subnormal maximum"
+       (progn (put-words x (list 5 0)) (ffi-memset y 165 64)
+              (and (= (l2-norm x 2 y 16) 0) (words-are y (list 1065353216 0 (sent))))))
+     (check "L2 empty vector"
+       (progn (ffi-memset y 165 64) (and (= (l2-norm x 0 y 16) 0) (sent-words y 16))))
+     (check "L2 NaN in the last lane writes nothing"
+       (progn (put-words x (list 1065353216 1073741824 2143289345)) (ffi-memset y 165 64)
+              (and (= (l2-norm x 3 y 16) 5) (sent-words y 16))))
+     (check "L2 output at the 2^28 cap"
+       (progn (put-words x (list 1077936128 1082130432)) (ffi-memset y 165 64)
+              (and (= (l2-norm x 2 y 268435456) 0)
+                   (words-are y (list 1058642330 1061997773 (sent))))))
+     (check "L2 output one past the cap refused"
+       (progn (ffi-memset y 165 64)
+              (and (= (l2-norm x 2 y 268435457) 1) (sent-words y 16))))
+     (check "L2 short output refused"
+       (progn (ffi-memset y 165 64) (and (= (l2-norm x 2 y 1) 1) (sent-words y 16))))))
+
+;; Allocate the norm, pool and L2 scratch against one guard side and run their cases.
+(def- numeric-group ((lead i64)) -> i64 (!io !ffi)
+  (let* ((src (gbuf 512 lead)) (out (gbuf 128 lead)) (lut (gbuf 1028 lead))
+         (r (if (any-zero (list src out lut)) (check "numeric allocation" nil)
+              (+ (norm-cases src out lut) (pool-valid src out) (pool-limits src out)
+                 (l2-cases src out)))))
+    (free-all (list (cons src 512) (cons out 128) (cons lut 1028)) lead)
+    r))
+
+;; ---- Resize and dispatch ----
+
+;; Fill the 32-byte resize request.
+(def- init-resize ((st int) (arch i64) (s i64) (w i64) (h i64) (stride i64)) -> i64 !ffi
+  (ffi-memset st 0 32)
+  (put-words st (list arch s w h stride)))
+
+;; The identity resize returns every byte, and a single row accepts the largest stride while the next
+;; one is refused before anything is written. Differentials use strides near the row width, so the
+;; stride cap in the leaf itself has no other cover.
+(def- resize-cases ((st int) (ws int) (src int) (out int)) -> i64 (!io !ffi)
+  (+ (check "resize identity, full output"
+       (progn (init-resize st 7 3 3 3 9) (put-bytes src (list 1 2 3 4 5 6 7 8 9 10 11 12 13 14
+                                                                15 16 17 18 19 20 21 22 23 24
+                                                                25 26 27))
+              (ffi-memset out 165 128)
+              (and (= (resize st 32 ws 262144 ws 262144 src 27 out 27) 0)
+                   (bytes-are out (list 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22
+                                        23 24 25 26 27))
+                   (bytes-all out 27 128 165))))
+     (check "resize stride at the 1 MiB cap"
+       (progn (init-resize st 7 2 1 1 1048576) (put-bytes src (list 9 80 200))
+              (ffi-memset out 165 128)
+              (and (= (resize st 32 ws 262144 ws 262144 src 3 out 12) 0)
+                   (bytes-are out (list 9 80 200 9 80 200 9 80 200 9 80 200))
+                   (bytes-all out 12 128 165))))
+     (check "resize stride one past the cap refused"
+       (progn (init-resize st 7 2 1 1 1048577) (ffi-memset out 165 128)
+              (and (= (resize st 32 ws 262144 ws 262144 src 3 out 12) -8)
+                   (bytes-all out 0 128 165))))))
+
+;; Set the PLAN record and META prefix for one dispatched op with emb = 5 and two source rows.
+(def- init-op ((o int) (a int) (op i64) (n i64)) -> i64 !ffi
+  (ffi-memset o 0 64)
+  (ffi-memset a 0 100)
+  (ffi-write-i32 o 0 op)
+  (ffi-write-i32 o 32 n)
+  (ffi-write-i32 a 44 5)
+  (ffi-write-i32 a 88 2)
+  0)
+
+;; CLS_PREPEND with no rows to prepend, strided rows whose gaps must stay untouched, the largest
+;; aligned row stride and the next one, and the output cap that lets strided rows reach 4 GiB.
+;; A model always has patches and modest strides, so none of these neighbours occur in production.
+(def- cls-cases ((o int) (a int) (src int) (cls int) (y int)) -> i64 (!io !ffi)
+  (+ (check "CLS zero rows with a null input"
+       (progn (init-op o a 32 0) (put-words cls (list 100 101 102 103 2143289345))
+              (ffi-memset y 165 256)
+              (and (= (vis-op o 64 a 100 0 0 src 0 cls 20 y 64 0 0 0 20) 0)
+                   (words-are y (list 100 101 102 103 2143289345 (sent))) (sent-words (ffi-ptr-add y 24) 10))))
+     (check "CLS strided rows, full output and gaps"
+       (progn (init-op o a 32 2) (ffi-memset src 165 128)
+              (put-words src (list 200 201 202 203 204))
+              (put-words (ffi-ptr-add src 32) (list 300 301 302 303 304))
+              (ffi-memset y 165 256)
+              (and (= (vis-op o 64 a 100 src 52 src 0 cls 20 y 64 0 0 32 36) 0)
+                   (words-are y (list 100 101 102 103 2143289345 (sent) (sent) (sent) (sent)
+                                      200 201 202 203 204 (sent) (sent) (sent) (sent)
+                                      300 301 302 303 304 (sent))))))
+     (check "CLS largest aligned input stride"
+       (progn (init-op o a 32 1) (ffi-memset y 165 256)
+              (and (= (vis-op o 64 a 100 src 20 src 0 cls 20 y 64 0 0 4294967292 20) 0)
+                   (words-are y (list 100 101 102 103 2143289345 200 201 202 203 204 (sent))))))
+     (check "CLS input stride past 2^32-1 refused"
+       (progn (ffi-memset y 165 256)
+              (and (= (vis-op o 64 a 100 src 20 src 0 cls 20 y 64 0 0 4294967296 20) 8)
+                   (sent-words y 32))))
+     (check "CLS output at the 2^30 cap"
+       (progn (init-op o a 32 0) (ffi-memset y 165 256)
+              (and (= (vis-op o 64 a 100 0 0 src 0 cls 20 y 1073741824 0 0 0 20) 0)
+                   (words-are y (list 100 101 102 103 2143289345 (sent))))))
+     (check "CLS output one past the cap refused"
+       (progn (ffi-memset y 165 256)
+              (and (= (vis-op o 64 a 100 0 0 src 0 cls 20 y 1073741825 0 0 0 20) 8)
+                   (sent-words y 32))))))
+
+;; Opcodes the dispatcher doesn't own, patch embed included, plus the class-token copy and the L2
+;; length cap the dispatcher checks before the kernel would.
+(def- dispatch-cases ((o int) (a int) (src int) (cls int) (y int)) -> i64 (!io !ffi)
+  (+ (check "dispatch refuses patch embed and unknown opcodes"
+       (progn (init-op o a 31 0) (ffi-memset y 165 256)
+              (and (= (vis-op o 64 a 100 src 128 src 0 cls 20 y 64 0 0 20 20) 4)
+                   (progn (init-op o a 35 0)
+                          (= (vis-op o 64 a 100 src 128 src 0 cls 20 y 64 0 0 20 20) 4))
+                   (sent-words y 32))))
+     (check "dispatch pool class token, full copy"
+       (progn (init-op o a 33 0) (put-words src (list 400 401 402 403 2147483648))
+              (ffi-memset y 165 256)
+              (and (= (vis-op o 64 a 100 src 20 src 0 cls 0 y 64 0 0 0 0) 0)
+                   (words-are y (list 400 401 402 403 2147483648 (sent))))))
+     (check "dispatch L2 length past the cap refused as a span"
+       (progn (init-op o a 34 0) (ffi-memset y 165 256)
+              (and (= (vis-op o 64 a 100 src 1073741828 src 268435457 cls 0 y 64 0 0 0 0) 8)
+                   (sent-words y 32))))
+     (check "dispatch short record refused"
+       (progn (ffi-memset y 165 256)
+              (and (= (vis-op o 63 a 100 src 20 src 0 cls 0 y 64 0 0 0 0) 8) (sent-words y 32))))))
+
+;; Allocate the resize and dispatch scratch against one guard side and run their cases.
+(def- dispatch-group ((lead i64)) -> i64 (!io !ffi)
+  (let* ((st (gbuf 64 lead)) (ws (gbuf 262144 lead)) (src (gbuf 128 lead))
+         (a (gbuf 100 lead)) (cls (gbuf 64 lead)) (y (gbuf 256 lead))
+         (r (if (any-zero (list st ws src a cls y)) (check "dispatch allocation" nil)
+              (+ (resize-cases st ws src y) (cls-cases st a src cls y)
+                 (dispatch-cases st a src cls y)))))
+    (free-all (list (cons st 64) (cons ws 262144) (cons src 128) (cons a 100)
+                    (cons cls 64) (cons y 256)) lead)
+    r))
+
+;; Every group against one guard side.
+(def- all-groups ((lead i64)) -> i64 (!io !ffi)
+  (+ (axis-group lead) (hrow-group lead) (vrow-group lead) (patch-group lead)
+     (numeric-group lead) (dispatch-group lead)))
+
+;; Run the set with trailing guards, then with leading guards, and report one family line.
+(def xa-cli-main () -> i64 (!io !ffi)
+  (if (= (+ (all-groups 0) (all-groups 1)) 0)
+    (progn (print "[PASS] vision leaves adversarial: axis, row, patch, norm, pool, L2, resize and dispatch guards at both guard-page sides") 0)
+    1))

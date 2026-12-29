@@ -245,6 +245,7 @@ tests/ml_mobile/bench_fx/mlm_bench_fx_cohorts.aln bench_protocol,fmt,size
 tests/ml_mobile/bench_fx/mlm_bench_fx_screens.aln bench_protocol,fmt,size
 tests/ml_mobile/runtime/rt_vision_diff.aln vision,fmt,size
 tests/ml_mobile/runtime/rt_vision_e2e.aln vision,fmt,size
+tests/ml_mobile/vision_data/vision_leaves_adv.aln vision,fmt,size
 tests/ml_mobile/vision_data/vision_hf_siglip_base_patch16_224.json vision
 tests/ml_mobile/vision_data/vision_hf_clip_vit_base_patch32_pr15.json vision
 tests/ml_mobile/vision_data/vision_pillow_goldens.txt vision
