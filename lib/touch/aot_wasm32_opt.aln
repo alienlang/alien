@@ -3,9 +3,10 @@
 (module touch.aot_wasm32_opt
   (import touch.fe :as fe)
   (import touch.proto_ids :as p)
-  (export fold-expr immediate-expr? pure-select-arm?
+  (import touch.aot_arm64_opt :as opt)
+  (export fold-expr immediate-expr? pure-select-arm? fn-shape-mask
           TAG-ANY TAG-IMM TAG-FX
-          ModTags make-modtags modtags-f-ret modtags-p-off modtags-p-tags
+          ModTags make-modtags modtags-f-ret modtags-p-off modtags-p-tags modtags-vget-mask
           reachable-mir-fns infer-mod-tags expr-tag-fast note-fx-vars)
 
   ;; An unboxed literal cannot enter the structural equality slow path.
@@ -328,7 +329,8 @@
   (struct ModTags
     (f-ret i64-vec)
     (p-off i64-vec)
-    (p-tags i64-vec))
+    (p-tags i64-vec)
+    (vget-mask i64))
 
   ;; Collect variable names proven fixnum ((v & 7) == 0) when e completes without trapping.
   (def- add-fx-var ((e fe/MirExpr) (acc (list str))) -> (list str)
@@ -554,90 +556,110 @@
       ((leaf-atom? (car es)) (push-cg-seq (cdr es) env w))
       (t (cons (CgSeq es nil env) w))))
 
-  ;; Single-pass O(1)-stack walker recording both return-tag and parameter-tag dependencies.
+  ;; Pack 4 saturating 16-bit counters for vec-get 0..3 into a single i64 during CG scan.
+  (def- bump-vget-pack ((vc i64) (idx i64)) -> i64
+    (let* ((sh (fx* idx 16))
+           (cur (fxand (fxshr vc sh) 255)))
+      (if (fx>= cur 8) vc (fx+ vc (fxshl 1 sh)))))
+
+  (def- pack-vget-mask ((vc i64)) -> i64
+    (fxor (if (fx>= (fxand vc 255) 5) 1 0)
+      (fxor (if (fx>= (fxand (fxshr vc 16) 255) 5) 2 0)
+        (fxor (if (fx>= (fxand (fxshr vc 32) 255) 5) 4 0)
+              (if (fx>= (fxand (fxshr vc 48) 255) 5) 8 0)))))
+
+  ;; Single-pass O(1)-stack walker recording return/param tag dependencies and vec-get 0..3 counts.
   (def- scan-fn-cg ((stk (list CgTask)) (ret-dst i64) (nf i64) (p-off i64-vec) (lim i64)
-                    (edges (list (pair i64 i64)))) -> (list (pair i64 i64))
+                    (edges (list (pair i64 i64))) (vc i64)) -> (pair (list (pair i64 i64)) i64)
     (if (null stk)
-      edges
+      (cons edges vc)
       (let ((rest (cdr stk)))
         (match (car stk)
           ((CgCall fi args env)
            (if (and (fx>= fi 0) (fx< fi nf))
              (let ((dst0 (fx+ (fx+ 3 nf) (i64-vec-ref p-off fi))))
-               (scan-fn-cg rest ret-dst nf p-off lim (record-call-deps args env nf dst0 lim edges)))
-             (scan-fn-cg rest ret-dst nf p-off lim edges)))
+               (scan-fn-cg rest ret-dst nf p-off lim (record-call-deps args env nf dst0 lim edges) vc))
+             (scan-fn-cg rest ret-dst nf p-off lim edges vc)))
           ((CgSeq es in-ret env)
            (cond
-             ((null es) (scan-fn-cg rest ret-dst nf p-off lim edges))
+             ((null es) (scan-fn-cg rest ret-dst nf p-off lim edges vc))
              ((and in-ret (null (cdr es)))
-              (scan-fn-cg (cons (CgExpr (car es) t env) rest) ret-dst nf p-off lim edges))
+              (scan-fn-cg (cons (CgExpr (car es) t env) rest) ret-dst nf p-off lim edges vc))
              (t
               (let ((h (car es)))
                 (scan-fn-cg (push-cg-sub h env
                               (if in-ret
                                 (cons (CgSeq (cdr es) t (env-with-fx h env)) rest)
                                 (push-cg-seq (cdr es) (env-with-fx h env) rest)))
-                            ret-dst nf p-off lim edges)))))
+                            ret-dst nf p-off lim edges vc)))))
           ((CgLet bs body in-ret env)
            (if (null bs)
-             (scan-fn-cg (cons (CgExpr body in-ret env) rest) ret-dst nf p-off lim edges)
+             (scan-fn-cg (cons (CgExpr body in-ret env) rest) ret-dst nf p-off lim edges vc)
              (let* ((b (car bs))
                     (val (fe/mirbind-val b))
                     (nd (expr-node-d val env nf 1))
                     (env2 (cons (cons (fe/mirbind-name b) nd) (env-with-fx val env))))
                (scan-fn-cg (push-cg-sub val env (cons (CgLet (cdr bs) body in-ret env2) rest))
-                           ret-dst nf p-off lim edges))))
+                           ret-dst nf p-off lim edges vc))))
           ((CgExpr e in-ret env)
            (match e
              ((fe/MELet bs body)
-              (scan-fn-cg (cons (CgLet bs body in-ret env) rest) ret-dst nf p-off lim edges))
+              (scan-fn-cg (cons (CgLet bs body in-ret env) rest) ret-dst nf p-off lim edges vc))
              ((fe/MEProgn es)
               (if (and in-ret (null es))
-                (scan-fn-cg rest ret-dst nf p-off lim (add-dep 1 ret-dst edges))
-                (scan-fn-cg (cons (CgSeq es in-ret env) rest) ret-dst nf p-off lim edges)))
+                (scan-fn-cg rest ret-dst nf p-off lim (add-dep 1 ret-dst edges) vc)
+                (scan-fn-cg (cons (CgSeq es in-ret env) rest) ret-dst nf p-off lim edges vc)))
              ((fe/MEIf c y n)
               (let ((env1 (put-fx-nodes (note-fx-vars c nil) env)))
                 (scan-fn-cg (push-cg-sub c env
                               (cons (CgExpr y in-ret env1) (cons (CgExpr n in-ret env1) rest)))
-                            ret-dst nf p-off lim edges)))
+                            ret-dst nf p-off lim edges vc)))
              ((fe/MECase sc arms d)
               (let ((env1 (put-fx-nodes (note-fx-vars sc nil) env)))
                 (scan-fn-cg (push-cg-sub sc env
                               (cons (CgExpr d in-ret env1) (push-cg-cas arms in-ret env1 rest)))
-                            ret-dst nf p-off lim edges)))
+                            ret-dst nf p-off lim edges vc)))
              ((fe/MEMatch sc arms)
               (scan-fn-cg (push-cg-sub sc env (push-cg-mas arms in-ret env rest))
-                          ret-dst nf p-off lim edges))
+                          ret-dst nf p-off lim edges vc))
              ((fe/MECall _ fi args _ _)
               (let ((e1 (if in-ret
                           (add-dep (if (and (fx>= fi 0) (fx< fi nf)) (fx+ 3 fi) 0) ret-dst edges)
                           edges)))
                 (scan-fn-cg (cons (CgCall fi args env) (push-cg-seq args env rest))
-                            ret-dst nf p-off lim e1)))
+                            ret-dst nf p-off lim e1 vc)))
              (_
-              (let ((e1 (if in-ret (add-dep (expr-node-d e env nf 1) ret-dst edges) edges))
-                    (sub-stk
-                      (match e
-                        ((fe/MEAnd es) (push-cg-seq es env rest))
-                        ((fe/MEOr es) (push-cg-seq es env rest))
-                        ((fe/MENot a) (push-cg-sub a env rest))
-                        ((fe/MEBinOp _ l r)
-                         (if (and (leaf-atom? l) (leaf-atom? r))
-                           rest
-                           (let ((env1 (env-with-fx l env)))
-                             (push-cg-sub l env (push-cg-sub r env1 rest)))))
-                        ((fe/MEStrOp _ args) (push-cg-seq args env rest))
-                        ((fe/MEPrim _ args) (push-cg-seq args env rest))
-                        ((fe/MEMkStruct _ _ args) (push-cg-seq args env rest))
-                        ((fe/MEStructGet o _ _) (push-cg-sub o env rest))
-                        ((fe/MEStructPred o _ _) (push-cg-sub o env rest))
-                        ((fe/MEMkVNode _ k pr bd ch st ex)
-                         (push-cg-sub k env
-                           (push-cg-sub pr env
-                             (push-cg-sub bd env
-                               (push-cg-sub ch env (push-cg-sub st env (push-cg-sub ex env rest)))))))
-                        (_ rest))))
-                (scan-fn-cg sub-stk ret-dst nf p-off lim e1)))))))))
+              (let* ((e1 (if in-ret (add-dep (expr-node-d e env nf 1) ret-dst edges) edges))
+                     (vc1 (match e
+                            ((fe/MEPrim op args)
+                             (if (and (equal op "vec-get") (= (len args) 2))
+                               (match (car (cdr args))
+                                 ((fe/MEInt idx) (if (and (fx>= idx 0) (fx< idx 4)) (bump-vget-pack vc idx) vc))
+                                 (_ vc))
+                               vc))
+                            (_ vc)))
+                     (sub-stk
+                       (match e
+                         ((fe/MEAnd es) (push-cg-seq es env rest))
+                         ((fe/MEOr es) (push-cg-seq es env rest))
+                         ((fe/MENot a) (push-cg-sub a env rest))
+                         ((fe/MEBinOp _ l r)
+                          (if (and (leaf-atom? l) (leaf-atom? r))
+                            rest
+                            (let ((env1 (env-with-fx l env)))
+                              (push-cg-sub l env (push-cg-sub r env1 rest)))))
+                         ((fe/MEStrOp _ args) (push-cg-seq args env rest))
+                         ((fe/MEPrim _ args) (push-cg-seq args env rest))
+                         ((fe/MEMkStruct _ _ args) (push-cg-seq args env rest))
+                         ((fe/MEStructGet o _ _) (push-cg-sub o env rest))
+                         ((fe/MEStructPred o _ _) (push-cg-sub o env rest))
+                         ((fe/MEMkVNode _ k pr bd ch st ex)
+                          (push-cg-sub k env
+                            (push-cg-sub pr env
+                              (push-cg-sub bd env
+                                (push-cg-sub ch env (push-cg-sub st env (push-cg-sub ex env rest)))))))
+                         (_ rest))))
+                (scan-fn-cg sub-stk ret-dst nf p-off lim e1 vc1)))))))))
 
   (def- param-node-env ((ps (list fe/MirParam)) (base i64) (acc (list (pair str i64)))) -> (list (pair str i64))
     (if (null ps)
@@ -645,18 +667,18 @@
       (param-node-env (cdr ps) (fx+ base 1) (cons (cons (fe/mirparam-name (car ps)) base) acc))))
 
   (def- scan-all-cg ((fns (list fe/MirFn)) (fbodies (list fe/MirExpr)) (idx i64) (live u8-vec)
-                     (nf i64) (p-off i64-vec) (lim i64) (edges (list (pair i64 i64))))
-      -> (list (pair i64 i64))
+                     (nf i64) (p-off i64-vec) (lim i64) (edges (list (pair i64 i64))) (vc i64))
+      -> (pair (list (pair i64 i64)) i64)
     (cond
-      ((null fns) edges)
+      ((null fns) (cons edges vc))
       ((or (fx< idx 0) (fx>= idx (u8-vec-len live)) (fx= (u8-vec-ref live idx) 0))
-       (scan-all-cg (cdr fns) (cdr fbodies) (fx+ idx 1) live nf p-off lim edges))
+       (scan-all-cg (cdr fns) (cdr fbodies) (fx+ idx 1) live nf p-off lim edges vc))
       (t
        (let* ((f (car fns))
               (pbase (fx+ (fx+ 3 nf) (i64-vec-ref p-off idx)))
               (env (param-node-env (fe/mirfn-params f) pbase nil))
-              (e1 (scan-fn-cg (list (CgExpr (car fbodies) t env)) (fx+ 3 idx) nf p-off lim edges)))
-         (scan-all-cg (cdr fns) (cdr fbodies) (fx+ idx 1) live nf p-off lim e1)))))
+              (sr (scan-fn-cg (list (CgExpr (car fbodies) t env)) (fx+ 3 idx) nf p-off lim edges vc)))
+         (scan-all-cg (cdr fns) (cdr fbodies) (fx+ idx 1) live nf p-off lim (car sr) (cdr sr))))))
 
   (def- apply-const-edges! ((edges (list (pair i64 i64))) (vals !i64-vec)) -> !i64-vec
     (if (null edges)
@@ -804,7 +826,8 @@
            (u-nd (if (and (fx>= u-fi 0) (fx< u-fi nf)) (fx+ pbase0 (i64-vec-ref po u-fi)) -1))
            (v-nd (if (and (fx>= v-fi 0) (fx< v-fi nf)) (fx+ pbase0 (i64-vec-ref po v-fi)) -1))
            (r-nd (if (and (fx>= r-fi 0) (fx< r-fi nf)) (fx+ pbase0 (i64-vec-ref po r-fi)) -1))
-           (edges (scan-all-cg fns fbodies 0 live nf po lim nil))
+           (sr (scan-all-cg fns fbodies 0 live nf po lim nil 0))
+           (edges (car sr))
            ((v0 !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-make lim 3) 0 0) 1 1))
            ((v1 !i64-vec) (clear-node! (clear-node! v0 u-nd lim) (fx+ u-nd 1) lim))
            ((v2 !i64-vec) (clear-node! (clear-node! v1 v-nd lim) r-nd lim))
@@ -815,7 +838,7 @@
            (solved (propagate-wl wl0 adj v-mut))
            (fr (slice-iv-ro solved 3 nf))
            (pt (slice-iv-ro solved pbase0 np-tot)))
-      (make-modtags fr po pt)))
+      (make-modtags fr po pt (pack-vget-mask (cdr sr)))))
 
   ;; True iff e is a pure zero-work, non-trapping scalar/variable safe for eager Wasm `select`.
   (def pure-select-arm? ((e fe/MirExpr)) -> bool
@@ -824,4 +847,95 @@
       ((fe/MEBool _) t)
       ((fe/MEInt v) (p/am-i-mob-in-range v))
       ((fe/MEVar _) t)
-      (_ nil))))
+      (_ nil)))
+
+  ;; Single-pass O(1)-stack scan computing scratch/temp local mask (bits 0..2),
+  ;; real non-self-tail MECall presence (bit 3), and tail-position self-tail MECall presence (bit 4).
+  (def- push-shape-1 ((it bool) (e fe/MirExpr) (w (list (pair bool fe/MirExpr)))) -> (list (pair bool fe/MirExpr))
+    (if (leaf-atom? e) w (cons (cons it e) w)))
+
+  (def- push-shape-es ((es (list fe/MirExpr)) (w (list (pair bool fe/MirExpr)))) -> (list (pair bool fe/MirExpr))
+    (if (null es) w (push-shape-es (cdr es) (push-shape-1 nil (car es) w))))
+
+  (def- push-shape-bs ((bs (list fe/MirBind)) (w (list (pair bool fe/MirExpr)))) -> (list (pair bool fe/MirExpr))
+    (if (null bs) w (push-shape-bs (cdr bs) (push-shape-1 nil (fe/mirbind-val (car bs)) w))))
+
+  (def- push-shape-cas ((as (list fe/MirCaseArm)) (it bool) (w (list (pair bool fe/MirExpr))))
+      -> (list (pair bool fe/MirExpr))
+    (if (null as) w (push-shape-cas (cdr as) it (cons (cons it (fe/mircasearm-body (car as))) w))))
+
+  (def- push-shape-mas ((as (list fe/MirMatchArm)) (it bool) (w (list (pair bool fe/MirExpr))))
+      -> (list (pair bool fe/MirExpr))
+    (if (null as) w (push-shape-mas (cdr as) it (cons (cons it (fe/mirmatcharm-body (car as))) w))))
+
+  (def- push-shape-progn ((es (list fe/MirExpr)) (it bool) (w (list (pair bool fe/MirExpr))))
+      -> (list (pair bool fe/MirExpr))
+    (cond
+      ((null es) w)
+      ((null (cdr es)) (cons (cons it (car es)) w))
+      (t (push-shape-progn (cdr es) it (cons (cons nil (car es)) w)))))
+
+  (def- divmod-op? ((op str)) -> bool
+    (or (equal op "/") (equal op "%") (equal op "mob-div-trunc") (equal op "mob-mod-trunc")))
+
+  (def- fn-shape-work ((work (list (pair bool fe/MirExpr))) (mask i64)) -> i64
+    (if (or (null work) (= mask 31))
+      mask
+      (let* ((item (car work))
+             (it (car item))
+             (rest (cdr work)))
+        (match (cdr item)
+          ((fe/MELet bs body)
+           (fn-shape-work (push-shape-bs bs (cons (cons it body) rest)) mask))
+          ((fe/MEIf c t-e e-e)
+           (fn-shape-work (push-shape-1 nil c (cons (cons it t-e) (cons (cons it e-e) rest))) mask))
+          ((fe/MECase sc arms def-e)
+           (fn-shape-work (push-shape-1 nil sc (cons (cons it def-e) (push-shape-cas arms it rest))) mask))
+          ((fe/MEMatch sc arms)
+           (fn-shape-work (push-shape-1 nil sc (push-shape-mas arms it rest)) mask))
+          ((fe/MEAnd es) (fn-shape-work (push-shape-es es rest) mask))
+          ((fe/MEOr es) (fn-shape-work (push-shape-es es rest) mask))
+          ((fe/MENot a) (fn-shape-work (push-shape-1 nil a rest) mask))
+          ((fe/MEProgn es) (fn-shape-work (push-shape-progn es it rest) mask))
+          ((fe/MEBinOp op l r)
+           (let* ((sh (if (divmod-op? op) (match r ((fe/MEInt v) (opt/pow2-shift v)) (_ -1)) -1))
+                  (m1 (if (> sh 0) (fxor mask 2) mask)))
+             (fn-shape-work (push-shape-1 nil l (push-shape-1 nil r rest)) m1)))
+          ((fe/MEStrOp _ args) (fn-shape-work (push-shape-es args rest) mask))
+          ((fe/MEPrim op args)
+           (let* ((n (len args))
+                  (m1 (cond
+                        ((or (equal op "vec-get") (equal op "cons") (equal op "vec-push") (equal op "vec-len")) mask)
+                        ((equal op "vec") (if (and (> n 8) (not (opt/all-const-amvals? args))) (fxor mask 1) mask))
+                        ((equal op "vec-slice") (fxor mask 5))
+                        ((or (equal op "nilp") (equal op "pairp") (equal op "vecp")
+                             (equal op "strp") (equal op "intp") (equal op "structp")
+                             (equal op "car") (equal op "cdr") (equal op "freeze")
+                             (equal op "vec-set") (equal op "make-effect")
+                             (equal op "mob-min") (equal op "mob-max") (equal op "mob-abs")
+                             (equal op "mob-clamp")) mask)
+                        (t (fxor mask 1)))))
+             (fn-shape-work (push-shape-es args rest) m1)))
+          ((fe/MEMkStruct _ _ args)
+           (let ((m1 (if (and (> (len args) 6) (not (opt/all-const-amvals? args))) (fxor mask 1) mask)))
+             (fn-shape-work (push-shape-es args rest) m1)))
+          ((fe/MEStructGet obj _ _) (fn-shape-work (push-shape-1 nil obj rest) mask))
+          ((fe/MEStructPred obj _ _) (fn-shape-work (push-shape-1 nil obj rest) mask))
+          ((fe/MEMkVNode k key pr b ch st ex)
+            (let* ((exs (opt/trim-vnode-args k key pr b ch st ex))
+                   (n (len exs))
+                   (m1
+                     (if (and (>= n 2)
+                           (<= n 7)
+                           (>= k -2147483648)
+                           (<= k 2147483647))
+                       mask
+                       (fxor mask 1))))
+              (fn-shape-work (push-shape-es exs rest) m1)))
+          ((fe/MECall _ _ args _ ist)
+           (let ((m1 (if (and it ist) (fxor mask 16) (fxor mask 8))))
+             (fn-shape-work (push-shape-es args rest) m1)))
+          (_ (fn-shape-work rest mask))))))
+
+  (def fn-shape-mask ((body fe/MirExpr)) -> i64
+    (fn-shape-work (list (cons t body)) 0)))
