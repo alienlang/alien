@@ -7,23 +7,20 @@
 ;;; Actor and networking cases use --acr, which is also where the parallel data suite runs, because the stock Windows
 ;;; runtime has no parallel pool yet and evaluates such work serially.
 ;;; Usage: build/alien-run --lib-dir lib --lib-dir tests/multi_target tests/multi_target/platforms/win64_stdlib_parity_test.aln [--no-skip]
-;;; Env: ALIEN_REPO (checkout, default the working directory), ALIEN_WINE (wine), ALIEN_LLD_LINK (lld-link or lld on this
-;;; host), WINESERVER (default the one beside wine), WINEPREFIX (prefix to run in; its server is left alone, while without
-;;; one the suite makes a private prefix and stops its server). A tool may be a path or a bare name on PATH, an empty
-;;; value counts as unset, and a value that names no executable fails the run. A relative path counts from the directory
-;;; the suite starts in, and Wine gets the absolute one, because its jobs run elsewhere.
-;;; Without Wine or a linker the suite checks its manifest and prints [SKIP], never a pass for work it did not run. That
-;;; skip fails the run under --no-skip, ALIEN_REQUIRE_WINE=1, ALIEN_NO_SKIP=1 or CI=1. The exception is hosted CI, which
-;;; sets CI=true, gives ALIEN_NO_SKIP=1 to every suite and has neither tool: only --no-skip and ALIEN_REQUIRE_WINE=1 count
-;;; there. No Windows SDK is needed: the import libraries are generated from each object's own undefined symbols.
+;;; win64_parity_harness.aln finds the tools, checks the objects and programs, stops Wine and cleans up, also after a signal.
+;;; Its header has the variables, the exit codes and when a missing tool is a skip. Without the Windows tools this suite
+;;; still checks only its manifest and its own comparison, as before, rather than spending a hosted runner's time on 164
+;;; builds whose Linux halves already run there in their own right. A wrapper in WIN64_LINK gets
+;;; just the object and the program. Only lld-link itself gets /cetcompat, which the actor runtime needs, together with the
+;;; import libraries of the harness, where this suite used to generate its own from the objects and to read ALIEN_LLD_LINK.
+;;; Env: ALIEN_REPO (checkout, default the working directory), and as for the harness.
 ;;; The manifest stays small on purpose. A sweep of the whole library found the same result case after case, so this
 ;;; gate keeps one deep suite per family and leaves the long tail to that sweep rather than to every CI run.
 
 (import sh :as sh)
 (import str :as s)
-(import pe :as pe)
-(import result :as res)
-(import mt_test_helpers :only (no-skip-mode-p))
+(import win64_parity_harness :as h)
+(import mt_test_helpers :only (tally3-check tally3-skip))
 
 ;; One workload: #(name source kind flags marker status). Kind is stock, stock-root, acr, program or acr-program, where a
 ;; program already defines xa-cli-main and the other kinds get a wrapper that prints main. A root case reads fixtures
@@ -35,8 +32,9 @@
 ;; One build of one case: #(label case mode), with mode such as linux-o1 or win-o2.
 (type Build (tuple str Case str))
 
-;; A job for sh/run-parallel and its result, both keyed by the same label.
-(type Job (tuple str (list str) any str any))
+;; A job for one stage and its result, both keyed by the same label: #(label argv variables directory seconds).
+;; The harness runs the jobs of a stage at once, below its supervisor, and gives their results back in order.
+(type Job (tuple str (list str) h/Vars str i64))
 (type JobRes (tuple str i64 str str i64))
 
 ;; What one build did: #(status stdout stderr).
@@ -102,10 +100,9 @@
 ;; Build modes every case goes through, in a fixed order so the first one can serve as the oracle.
 (def- modes () -> (list str) (list "linux-o1" "linux-o2" "win-o1" "win-o2"))
 
-;; One observed result with its label.
-(def- check ((label str) (ok bool) (detail str)) -> i64 !io
-  (print (if ok (cat "  [PASS] " label) (cat "  [FAIL] " label ": " (s/trim detail))))
-  (if ok 0 1))
+;; One observed result with its label, naming what was wrong when it failed.
+(def- check ((st (list i64)) (label str) (ok bool) (detail str)) -> (list i64) !io
+  (progn (if ok nil (print (cat "    " (s/trim detail)))) (tally3-check st label ok)))
 
 ;; True when this kind needs the actor runtime.
 (def- acr-p ((c Case)) -> bool (or (equal (at c 2) "acr") (equal (at c 2) "acr-program")))
@@ -174,7 +171,7 @@
     (let* ((b (car bs)) (c (at b 1))
            (src (if (has srcs (at c 0)) (get-or srcs (at c 0) "") (source-for repo tmp c))))
       (compile-jobs repo tmp (cdr bs) (put srcs (at c 0) src)
-        (cons (vec (at b 0) (compile-argv repo tmp c (at b 2) src) nil repo nil) acc)))))
+        (cons (vec (at b 0) (compile-argv repo tmp c (at b 2) src) nil repo 300) acc)))))
 
 ;; Label of the first job without a result of its own in left, or "". A match uses its result up, so two jobs with one
 ;; label never share one, and with equal counts "" means that jobs and results pair off one to one.
@@ -194,8 +191,32 @@
       (t ""))))
 
 ;; Report a stage whose jobs must all succeed, naming the first few that did not.
-(def- stage-ok ((label str) (jobs (list Job)) (rs (list JobRes))) -> i64 !io
-  (let ((why (stage-fault jobs rs))) (check label (equal why "") why)))
+(def- stage-ok ((st (list i64)) (label str) (jobs (list Job)) (rs (list JobRes))) -> (list i64) !io
+  (let ((why (stage-fault jobs rs))) (check st label (equal why "") why)))
+
+;; How many jobs of a stage run at once, and where the number comes from. This suite ran 12 before it shared the harness,
+;; because it has 164 builds, where one suite of the harness otherwise gets four compilers at most. It
+;; keeps three jobs for each of those compilers, so suites beside each other still share the machine.
+(def- jobs-at-once () -> i64 (!fs-ro !exec) (fx* 3 (h/compilers)))
+
+;; The jobs of a stage as the harness wants them, each with files of its own and in its own directory, which `run-files`
+;; does not choose.
+(def- harness-jobs ((env h/Env) (jobs (list Job)) (i i64)) -> (list h/Job)
+  (if (null jobs) nil
+    (let ((j (car jobs)))
+      (cons (vec (at j 2) (at j 4) (cat (h/env-dir env) "/job" (str i))
+              (append (list "/bin/sh" "-c" "cd -- \"$1\" && shift && exec \"$@\"" "sh" (at j 3)) (at j 1)))
+        (harness-jobs env (cdr jobs) (fx+ i 1))))))
+
+;; The results of a stage, keyed by the label of the job that each one belongs to.
+(def- job-results ((jobs (list Job)) (rs (list h/Run))) -> (list JobRes)
+  (if (or (null jobs) (null rs)) nil
+    (cons (vec (at (car jobs) 0) (at (car rs) 0) (at (car rs) 1) (at (car rs) 2) 0) (job-results (cdr jobs) (cdr rs)))))
+
+;; Run one stage: every job below the supervisor of the harness, with its output in files, because the services of Wine
+;; inherit a pipe and can hold it open long after a program has ended.
+(def- run-stage ((env h/Env) (jobs (list Job))) -> (list JobRes) (!io !fs-ro !exec !actors !try)
+  (job-results jobs (h/run-files env (jobs-at-once) (harness-jobs env jobs 0))))
 
 ;; Count failed jobs and keep a bounded diagnostic for the first three.
 (def- bad-jobs ((rs (list JobRes)) (n i64) (detail str)) -> (pair i64 str)
@@ -218,181 +239,56 @@
 (def- result-of ((label str) (rs (map str JobRes))) -> JobRes
   (get-or rs label (vec label 127 "" "job did not run" 0)))
 
-;;; Import libraries -------------------------------------------------------------------------------------------
-
-;; Undefined external symbols of one COFF object.
-(def- undefined-loop ((syms any) (i i64) (acc (list str))) -> (list str)
-  (if (fx>= i (len syms))
-    acc
-    (let ((y (at syms i)))
-      (undefined-loop syms (fx+ i 1)
-        (if (and (fx= (pe/pecoffsym-section-number y) 0) (fx= (pe/pecoffsym-storage-class y) 2))
-          (cons (pe/pecoffsym-name y) acc)
-          acc)))))
-
-;; Undefined symbols of the object at path, or nil when it does not parse.
-(def- undefined-of ((path str)) -> (list str) !fs-ro
-  (let ((r (pe/pe-parse-coff-obj (read-file path))))
-    (if (res/ok-p r) (undefined-loop (pe/pefile-coff-syms (res/ok-val r)) 0 nil) nil)))
-
-;; Add names that are not in seen yet.
-(def- add-names ((names (list str)) (seen (map str bool)) (acc (list str))) -> (pair (map str bool) (list str))
-  (cond
-    ((null names) (cons seen acc))
-    ((has seen (car names)) (add-names (cdr names) seen acc))
-    (t
-     (add-names (cdr names) (put seen (car names) t) (cons (car names) acc)))))
-
-;; Every undefined symbol across the Windows builds, once each.
-(def- all-undefined ((tmp str) (bs (list Build)) (seen (map str bool)) (acc (list str))) -> (list str) !fs-ro
-  (if (null bs)
-    acc
-    (let ((b (car bs)))
-      (if (s/starts-with (at b 2) "win")
-        (let ((r (add-names (undefined-of (out-for tmp (at b 1) (at b 2))) seen acc)))
-          (all-undefined tmp (cdr bs) (car r) (cdr r)))
-        (all-undefined tmp (cdr bs) seen acc)))))
-
-;; True when name is in names.
-(def- named-p ((name str) (names (list str))) -> bool (not (null (member name names))))
-
-;; Which system library exports a symbol. Winsock, bcrypt and the address-wait functions are named here, because
-;; everything else the runtime calls lives in kernel32. A symbol filed under the wrong library fails at load time,
-;; so a new one cannot slip through as a quiet pass.
-(def- dll-of ((name str)) -> str
-  (cond
-    ((named-p name (list "WaitOnAddress" "WakeByAddressSingle" "WakeByAddressAll")) "api-ms-win-core-synch-l1-2-0")
-    ((s/starts-with name "BCrypt") "bcrypt")
-    ((or (s/starts-with name "WSA")
-         (named-p name (list "accept" "bind" "closesocket" "connect" "getpeername" "getsockname" "getsockopt"
-                             "ioctlsocket" "listen" "recv" "recvfrom" "select" "send" "sendto" "setsockopt"
-                             "shutdown" "socket")))
-     "ws2_32")
-    (t "kernel32")))
-
-;; Export list of one library, as lld-link /lib wants it. The LIBRARY line matters: older lld crashes without it.
-(def- def-file ((dll str) (names (list str))) -> str
-  (cat "LIBRARY " dll ".dll\nEXPORTS\n"
-       (string-join (s/sort-strings (names-for dll names nil)) "\n") "\n"))
-
-;; Names that belong to dll.
-(def- names-for ((dll str) (names (list str)) (acc (list str))) -> (list str)
-  (if (null names)
-    acc
-    (names-for dll (cdr names) (if (equal (dll-of (car names)) dll) (cons (car names) acc) acc))))
-
-;; The four system libraries a stock or actor program links against.
-(def- dlls () -> (list str) (list "kernel32" "ws2_32" "bcrypt" "api-ms-win-core-synch-l1-2-0"))
-
-;; Write one import library per system library and return their paths, or nil when lld refused.
-(def- import-libs ((lld str) (tmp str) (names (list str)) (ds (list str)) (acc (list str)))
-    -> (list str) (!fs !exec)
-  (if (null ds)
-    (reverse acc)
-    (let* ((dll (car ds)) (def-p (cat tmp "/" dll ".def")) (lib (cat tmp "/" dll ".lib"))
-           (_w (write-file def-p (def-file dll names)))
-           (r (sh/exec-cmd (list lld "-flavor" "link" "/lib" "/nologo" "/machine:x64"
-                                 (cat "/def:" def-p) (cat "/out:" lib)) "")))
-      (if (and (fx= (at r 0) 0) (sh/file-p lib))
-        (import-libs lld tmp names (cdr ds) (cons lib acc))
-        nil))))
-
 ;;; Linking and running ----------------------------------------------------------------------------------------
 
 ;; Executable path of a Windows build.
 (def- exe-for ((tmp str) (c Case) (mode str)) -> str (cat (case-dir tmp c) "/" mode ".exe"))
 
-;; Link jobs for the Windows builds, with the same recipe the package script uses: no CRT, console subsystem, and the
-;; stack and control-flow settings the actor runtime needs.
-(def- link-jobs ((lld str) (tmp str) (bs (list Build)) (libs (list str)) (acc (list Job))) -> (list Job)
+;; Command that links one object. The harness links the programs of a suite one after another, and this one has 82 of
+;; them, so its links are a stage like its builds. The command itself is that of the harness, with one addition: only
+;; lld-link itself, which comes with import libraries, gets /cetcompat. A wrapper in WIN64_LINK may accept just the object
+;; and the program, and chooses its options itself.
+(def- link-argv ((tools h/Tools) (obj str) (exe str)) -> (list str)
+  (append (h/tools-linker tools)
+    (if (null (h/tools-libs tools)) (list obj exe) (append (list "/cetcompat" (cat "/out:" exe) obj) (h/tools-libs tools)))))
+
+;; True when a wrapper gets no option and lld-link gets /cetcompat.
+(def- link-options-ok () -> bool
+  (and (equal (link-argv (h/make-tools "" "" (list "wrapper") nil "" "") "a.obj" "a.exe") (list "wrapper" "a.obj" "a.exe"))
+       (equal (link-argv (h/make-tools "" "" (list "lld-link" "-flavor" "link") (list "libkernel32.a") "" "") "a.obj" "a.exe")
+              (list "lld-link" "-flavor" "link" "/cetcompat" "/out:a.exe" "a.obj" "libkernel32.a"))))
+
+;; Link jobs for the Windows builds.
+(def- link-jobs ((env h/Env) (tools h/Tools) (tmp str) (bs (list Build)) (acc (list Job))) -> (list Job) !exec
   (if (null bs)
     (reverse acc)
     (let ((b (car bs)))
-      (link-jobs lld tmp (cdr bs) libs
+      (link-jobs env tools tmp (cdr bs)
         (if (s/starts-with (at b 2) "win")
-          (cons (vec (at b 0)
-                     (append (list lld "-flavor" "link" "/nologo" "/subsystem:console" "/entry:main"
-                                   "/nodefaultlib" "/cetcompat" "/stack:8388608"
-                                   (cat "/out:" (exe-for tmp (at b 1) (at b 2)))
-                                   (out-for tmp (at b 1) (at b 2)))
-                             libs)
-                     nil tmp nil)
-                acc)
+          (cons (vec (at b 0) (link-argv tools (out-for tmp (at b 1) (at b 2)) (exe-for tmp (at b 1) (at b 2))) (h/wine-vars env tools) tmp 60) acc)
           acc)))))
 
-;; True when a section from i on holds the entry point in code that the file supplies: an executable section whose bytes
-;; start after the headers, end inside the file of n bytes, and reach the entry point.
-(def- entry-in-code-p ((secs (vec pe/PeSection)) (i i64) (entry i64) (headers i64) (n i64)) -> bool
-  (if (fx>= i (len secs))
-    nil
-    (let* ((sec (at secs i)) (off (fx- entry (pe/pesection-virtual-address sec)))
-           (raw (pe/pesection-raw-ptr sec)) (size (pe/pesection-raw-size sec)))
-      (or (and (fx>= off 0) (fx< off size) (fx< off (pe/pesection-virtual-size sec))
-               (not (fx= (fxand (pe/pesection-characteristics sec) 536870912) 0))
-               (fx>= raw headers) (fx<= (fx+ raw size) n))
-          (entry-in-code-p secs (fx+ i 1) entry headers n)))))
-
-;; True when bytes are a whole x64 Windows program: a PE32+ image for AMD64, not an object or a DLL, whose headers hold
-;; the section table and fit both the file and the image, and whose entry point lies in the image, in code from the file.
-(def- x64-image-p ((bytes str)) -> bool
-  (match (pe/pe-parse bytes)
-    ((res/Err _) nil)
-    ((res/Ok f)
-     (let ((h (pe/pefile-coff f)) (secs (pe/pefile-sections f)) (n (len bytes)))
-       (and (not (pe/pefile-is-coff-obj f)) (fx= (pe/pecoffheader-machine h) 34404)
-            (fx= (fxand (pe/pecoffheader-characteristics h) 8194) 2)
-            (match (pe/pefile-opt f)
-              ((res/Some o)
-               (let ((headers (pe/peoptheader-size-of-headers o)) (size (pe/peoptheader-size-of-image o))
-                     (entry (pe/peoptheader-entry-rva o))
-                     (table-end (fx+ (fx+ (pe/pefile-lfanew f) (fx+ 24 (pe/pecoffheader-opt-hdr-size h))) (fx* 40 (len secs)))))
-                 (and (pe/peoptheader-is-pe32-plus o)
-                      (fx<= table-end headers) (fx<= headers size) (fx<= headers n)
-                      (fx<= headers entry) (fx< entry size)
-                      (entry-in-code-p secs 0 entry headers n))))
-              ((res/None) nil)))))))
-
-;; Labels of the Windows builds whose linked program is missing or is no x64 image, since a linker can exit 0 without one.
-(def- bad-images ((tmp str) (bs (list Build)) (acc (list str))) -> (list str) !fs-ro
+;; Labels of the Windows builds whose object is missing or is no whole AMD64 COFF object that needs only Windows.
+(def- bad-objects ((tmp str) (bs (list Build)) (acc (list str))) -> (list str) (!fs-ro !try)
   (if (null bs)
     (reverse acc)
-    (let* ((b (car bs)) (exe (exe-for tmp (at b 1) (at b 2))))
+    (let ((b (car bs)))
+      (bad-objects tmp (cdr bs)
+        (if (or (not (s/starts-with (at b 2) "win")) (h/amd64-coff? (sh/read-file-or (out-for tmp (at b 1) (at b 2)) ""))) acc (cons (at b 0) acc))))))
+
+;; Labels of the Windows builds whose linked program is missing or is no AMD64 program that loads only the system
+;; libraries of Windows, since a linker can exit 0 without one and a C runtime must not creep in.
+(def- bad-images ((tmp str) (bs (list Build)) (acc (list str))) -> (list str) (!fs-ro !try)
+  (if (null bs)
+    (reverse acc)
+    (let ((b (car bs)))
       (bad-images tmp (cdr bs)
-        (if (or (not (s/starts-with (at b 2) "win")) (and (sh/file-p exe) (x64-image-p (read-file exe)))) acc (cons (at b 0) acc))))))
-
-;; A 1,024-byte x64 program for the self-check. Its section table ends at byte 240, and its one section takes mem bytes
-;; at address va, 512 of them from file offset raw. headers and size are SizeOfHeaders and SizeOfImage. Sections align
-;; to 4,096 bytes in memory and to 512 in the file.
-(def- tiny-image ((headers i64) (size i64) (entry i64) (va i64) (mem i64) (raw i64) (flags i64)) -> str
-  (let ((zeros (lambda ((n i64)) (s/repeat (bytes-byte 0) n))) (u32 (lambda ((v i64)) (bytes-u32 v))))
-    (cat "MZ" (zeros 58) (u32 64)
-         "PE" (zeros 2) (u32 99940) (zeros 12) (u32 2228336)
-         (u32 523) (zeros 12) (u32 entry) (zeros 12) (u32 4096) (u32 512) (zeros 16) (u32 size) (u32 headers) (zeros 48)
-         ".text" (zeros 3) (u32 mem) (u32 va) (u32 512) (u32 raw) (zeros 12) (u32 flags)
-         (zeros 784))))
-
-;; True when the image check accepts a sound program and refuses one fault at a time: headers that end inside the section
-;; table or outgrow the image, an entry point past the image, inside the headers, outside its section on either side or
-;; in data, code that starts inside the headers, a cut file, an empty one, a bare DOS header and an x64 object.
-(def- images-ok () -> bool
-  (let ((code 1610612768) (data 1073741888))
-    (and (x64-image-p (tiny-image 512 24576 4096 4096 512 512 code)) (x64-image-p (tiny-image 240 24576 4607 4096 512 512 code))
-         (not (x64-image-p (tiny-image 239 24576 4096 4096 512 512 code))) (not (x64-image-p (tiny-image 512 511 4096 4096 512 512 code)))
-         (not (x64-image-p (tiny-image 512 24576 28672 28672 512 512 code)))
-         (not (x64-image-p (tiny-image 512 24576 24576 24576 512 512 code)))
-         (not (x64-image-p (tiny-image 512 24576 0 0 512 512 code))) (not (x64-image-p (tiny-image 512 24576 511 256 512 512 code)))
-         (not (x64-image-p (tiny-image 512 24576 4095 4096 512 512 code)))
-         (not (x64-image-p (tiny-image 512 24576 4608 4096 4096 512 code)))
-         (not (x64-image-p (tiny-image 512 24576 4352 4096 256 512 code)))
-         (not (x64-image-p (tiny-image 512 24576 4096 4096 512 512 data))) (not (x64-image-p (tiny-image 512 24576 4096 4096 512 511 code)))
-         (not (x64-image-p (sub (tiny-image 512 24576 4096 4096 512 512 code) 0 1023)))
-         (not (x64-image-p "")) (not (x64-image-p (cat "MZ" (s/repeat " " 62))))
-         (not (x64-image-p (cat (bytes-byte 100) (bytes-byte 134) (s/repeat (bytes-byte 0) 18)))))))
+        (if (or (not (s/starts-with (at b 2) "win")) (h/amd64-exe? (sh/read-file-or (exe-for tmp (at b 1) (at b 2)) ""))) acc (cons (at b 0) acc))))))
 
 ;; True when a stage refuses a job without a result, two jobs or two results with one label, and a result of another job.
 ;; Needs no tools.
 (def- stages-ok () -> bool
-  (let* ((job (lambda ((label str)) (vec label (list "x") nil "/" nil))) (done (lambda ((label str)) (vec label 0 "" "" 0)))
+  (let* ((job (lambda ((label str)) (vec label (list "x") nil "/" 1))) (done (lambda ((label str)) (vec label 0 "" "" 0)))
          (a (list (job "a"))) (ab (list (job "a") (job "b"))))
     (and (equal (stage-fault a (list (done "a"))) "") (equal (stage-fault ab (list (done "b") (done "a"))) "")
          (not (equal (stage-fault a nil) "")) (not (equal (stage-fault nil nil) ""))
@@ -410,37 +306,23 @@
       (sh/mkdir-p d)
       d)))
 
-;; Environment of every Wine process. A Wine without its own server starts the one WINESERVER names, and the jobs run in
-;; other directories, so server must be the absolute path and not what the caller wrote.
-(def- wine-env ((prefix str) (server str)) -> (list (pair str str))
-  (list (cons "WINEPREFIX" prefix) (cons "WINESERVER" server) (cons "WINEDEBUG" "-all")))
-
-;; Command that runs a Windows program with its output in base.out and base.err. Wine output goes through files, because
-;; its services inherit a pipe and can hold it open long after the program has ended.
-(def- wine-argv ((base str) (argv (list str))) -> (list str)
-  (append (list "/bin/sh" "-c" "o=$1; e=$2; shift 2; exec \"$@\" >\"$o\" 2>\"$e\"" "_" (cat base ".out") (cat base ".err")) argv))
-
 ;; Seconds one program may run. A hung one then fails its case instead of holding the suite, and its Wine server, forever.
 (def- run-limit () -> i64 300)
 
 ;; Run jobs for every build.
-(def- run-jobs ((repo str) (tmp str) (wine str) (env (list (pair str str))) (bs (list Build)) (acc (list Job)))
-    -> (list Job) !fs
+(def- run-jobs ((repo str) (env h/Env) (tools h/Tools) (bs (list Build)) (acc (list Job)))
+    -> (list Job) (!fs !exec)
   (if (null bs)
     (reverse acc)
-    (let* ((b (car bs)) (c (at b 1)) (mode (at b 2)) (dir (run-dir repo tmp c mode))
+    (let* ((tmp (h/env-dir env)) (b (car bs)) (c (at b 1)) (mode (at b 2)) (dir (run-dir repo tmp c mode))
            (job (if (s/starts-with mode "win")
-                  (vec (at b 0) (wine-argv (cat (case-dir tmp c) "/" mode) (list wine (exe-for tmp c mode)))
-                       env dir (run-limit))
+                  (vec (at b 0) (list (h/tools-runner tools) (exe-for tmp c mode)) (h/wine-vars env tools) dir (run-limit))
                   (vec (at b 0) (list (out-for tmp c mode)) nil dir (run-limit)))))
-      (run-jobs repo tmp wine env (cdr bs) (cons job acc)))))
+      (run-jobs repo env tools (cdr bs) (cons job acc)))))
 
-;; What one build did, reading the files Wine wrote to. A file that is missing reads as text no program prints.
-(def- run-of ((tmp str) (c Case) (mode str) (rs (map str JobRes))) -> Run (!fs-ro !try)
-  (let ((r (result-of (cat (at c 0) "/" mode) rs)) (base (cat (case-dir tmp c) "/" mode)))
-    (if (s/starts-with mode "win")
-      (vec (at r 1) (sh/read-file-or (cat base ".out") "(no stdout file)") (sh/read-file-or (cat base ".err") "(no stderr file)"))
-      (vec (at r 1) (at r 2) (at r 3)))))
+;; What one build did, from the files that its job wrote.
+(def- run-of ((c Case) (mode str) (rs (map str JobRes))) -> Run (!fs-ro !try)
+  (let ((r (result-of (cat (at c 0) "/" mode) rs))) (vec (at r 1) (at r 2) (at r 3))))
 
 ;; Last line of text, without the newline that ends it.
 (def- last-line ((text str)) -> str
@@ -473,31 +355,34 @@
   (equal (if (s/contains marker "<n>") (hide-counts line 0 nil (strbuf-new 64)) line) marker))
 
 ;; Everything wrong with run r of case c, or "". The status and the marker must match the manifest exactly, so two
-;; builds that fail alike still fail, and both streams must match the oracle byte for byte.
+;; builds that fail alike still fail, and both streams must match the oracle byte for byte, which `h/first-diff` of the
+;; harness decides and puts a byte to.
 (def- run-faults ((c Case) (oracle Run) (r Run)) -> str
-  (cat (if (fx= (at r 0) (at c 5)) "" (cat " exit status " (str (at r 0)) ", want " (str (at c 5)) ";"))
-       (if (output-matches-p (at r 1) (at c 4)) "" (cat (if (s/ends-with (at c 4) "\n") " stdout is not \"" " last line is not \"") (s/trim (at c 4)) "\";"))
-       (if (equal (at r 1) (at oracle 1)) "" " stdout differs from linux-o1;")
-       (if (equal (at r 2) (at oracle 2)) "" " stderr differs from linux-o1;")))
+  (let ((out (h/first-diff (at oracle 1) (at r 1) 0)) (err (h/first-diff (at oracle 2) (at r 2) 0)))
+    (cat (if (fx= (at r 0) (at c 5)) "" (cat " exit status " (str (at r 0)) ", want " (str (at c 5)) ";"))
+         (if (output-matches-p (at r 1) (at c 4)) "" (cat (if (s/ends-with (at c 4) "
+") " stdout is not \"" " last line is not \"") (s/trim (at c 4)) "\";"))
+         (if (fx< out 0) "" (cat " stdout differs from linux-o1 at byte " (str out) ";"))
+         (if (fx< err 0) "" (cat " stderr differs from linux-o1 at byte " (str err) ";")))))
 
 ;; Check all four builds of one case. The Linux -O1 build is the oracle.
-(def- check-case ((tmp str) (c Case) (rs (map str JobRes))) -> i64 (!io !fs-ro !try)
-  (let ((bad (mode-faults tmp c rs (run-of tmp c (car (modes)) rs) (modes) "")))
-    (check (cat (at c 0) " (Linux and Windows, -O1 and -O2)") (equal bad "") bad)))
+(def- check-case ((st (list i64)) (c Case) (rs (map str JobRes))) -> (list i64) (!io !fs-ro !try)
+  (let ((bad (mode-faults c rs (run-of c (car (modes)) rs) (modes) "")))
+    (check st (cat (at c 0) " (Linux and Windows, -O1 and -O2)") (equal bad "") bad)))
 
 ;; Faults of every mode with what it printed, or "" when all of them agree.
-(def- mode-faults ((tmp str) (c Case) (rs (map str JobRes)) (oracle Run) (ms (list str)) (acc str)) -> str (!fs-ro !try)
+(def- mode-faults ((c Case) (rs (map str JobRes)) (oracle Run) (ms (list str)) (acc str)) -> str (!fs-ro !try)
   (if (null ms)
     acc
-    (let* ((r (run-of tmp c (car ms) rs)) (bad (run-faults c oracle r)))
-      (mode-faults tmp c rs oracle (cdr ms)
+    (let* ((r (run-of c (car ms) rs)) (bad (run-faults c oracle r)))
+      (mode-faults c rs oracle (cdr ms)
         (if (equal bad "")
           acc
           (cat acc (car ms) ":" bad " printed " (s/trunc (s/trim (cat (at r 1) (at r 2))) 400 "...") "\n"))))))
 
 ;; Check every case in manifest order.
-(def- check-cases ((tmp str) (cs (list Case)) (rs (map str JobRes)) (fail i64)) -> i64 (!io !fs-ro !try)
-  (if (null cs) fail (check-cases tmp (cdr cs) rs (fx+ fail (check-case tmp (car cs) rs)))))
+(def- check-cases ((st (list i64)) (cs (list Case)) (rs (map str JobRes))) -> (list i64) (!io !fs-ro !try)
+  (if (null cs) st (check-cases (check-case st (car cs) rs) (cdr cs) rs)))
 
 ;; True when the comparison accepts a good run and refuses each near miss, even when every build misses alike. Needs no
 ;; tools, so it also runs where the suite skips.
@@ -526,158 +411,82 @@
            (fx> (len (at (car cs) 4)) 0)
            (manifest-ok repo (cdr cs)))))
 
-;; Prefix to run in, and whether it is private to this run. An empty WINEPREFIX counts as unset, as it does for Wine. A
-;; private prefix lives outside the temporary directory of the suite, so it can outlast it when its server does not stop.
-(def- wine-prefix () -> (pair str bool) (!fs-ro !exec)
-  (let ((own (setting "WINEPREFIX")))
-    (if (null own)
-      (cons (or (sh/mktemp-dir "alien-win64-prefix") (error "cannot make a private Wine prefix")) t)
-      (cons (or (sh/abs-path own) own) nil))))
 
-;; Boot the Wine prefix once, so its services are up before the parallel runs start. Returns "" or why it did not boot.
-(def- boot-wine ((wine str) (server str) (prefix str) (tmp str)) -> str (!io !fs !fs-ro !exec !actors !try)
-  (sh/mkdir-p prefix)
-  (let* ((base (cat tmp "/boot"))
-         (rs (sh/run-parallel 1 (list (vec "boot" (wine-argv base (list wine "cmd" "/c" "exit 0")) (wine-env prefix server) tmp (run-limit)))))
-         (rc (at (result-of "boot" (by-label rs (make-map))) 1)))
-    (if (fx= rc 0) "" (cat wine " rc=" (str rc) " " (s/trunc (sh/read-file-or (cat base ".err") "") 400 "...")))))
+;; Text with the lowest bit of byte i changed.
+(def- flipped ((text str) (i i64)) -> str
+  (cat (sub text 0 i) (bytes-byte (fxxor (byte text i) 1)) (sub text (fx+ i 1) (len text))))
 
-;; Run wineserver with one option on a prefix and return its exit status.
-(def- wineserver-rc ((server str) (prefix str) (opt str)) -> i64 (!fs-ro !exec)
-  (at (sh/exec-timeout 60 (wine-env prefix server) (list server opt) "") 0))
+;; True when `run-faults`, which decides whether a build agrees with its oracle, refuses damaged copies of the real
+;; oracle of a case: a changed bit in the first, middle or last byte of its output, a lost last byte, a byte more on
+;; either stream, and another exit status. A comparison that accepted everything could not pass this, and the synthetic
+;; near misses of `comparison-ok` do not reach the outputs that these programs really print.
+(def- damage-ok ((c Case) (o Run)) -> bool
+  (let* ((out (at o 1)) (n (len out)) (bad (lambda ((r Run)) -> bool (not (equal (run-faults c o r) "")))))
+    (and (fx> n 0) (equal (run-faults c o o) "")
+         (bad (vec (at o 0) (flipped out 0) (at o 2))) (bad (vec (at o 0) (flipped out (fx/ n 2)) (at o 2)))
+         (bad (vec (at o 0) (flipped out (fx- n 1)) (at o 2))) (bad (vec (at o 0) (sub out 0 (fx- n 1)) (at o 2)))
+         (bad (vec (at o 0) (cat out "x") (at o 2))) (bad (vec (at o 0) out (cat (at o 2) "x")))
+         (bad (vec (fx+ (at o 0) 1) out (at o 2))))))
 
-;; Stop the server of a private prefix, wait until it is gone, and only then remove the prefix. A server that stays keeps
-;; its prefix, which the error names. -k also reports 1 when an idle server has already left, so only the wait counts.
-(def- stop-wine ((server str) (prefix str)) -> i64 (!io !fs-ro !exec)
-  (wineserver-rc server prefix "-k")
-  (let ((rc (wineserver-rc server prefix "-w")))
-    (cond
-      ((fx> (check "the private Wine server has stopped" (fx= rc 0) (cat server " -w rc=" (str rc))) 0)
-       (error (cat "Wine still uses the private prefix, which is kept at " prefix)))
-      ((sh/rm-rf prefix) 0)
-      (t (error (cat "cannot remove the private Wine prefix " prefix))))))
+;; Names of the cases whose real oracle does not have that control.
+(def- undamaged ((cs (list Case)) (rs (map str JobRes)) (acc (list str))) -> (list str) (!fs-ro !try)
+  (if (null cs)
+    (reverse acc)
+    (undamaged (cdr cs) rs
+      (if (damage-ok (car cs) (run-of (car cs) (car (modes)) rs)) acc (cons (at (car cs) 0) acc)))))
 
-;; Boot Wine, run every build and compare. However the runs end, the server of a private prefix has stopped before this
-;; returns, or this raises and keeps the prefix. The caller's own prefix is never stopped.
-(def- run-under-wine ((repo str) (tmp str) (wine str) (server str) (cs (list Case)) (bs (list Build)))
-    -> i64 (!io !fs !fs-ro !exec !actors !try)
-  (let* ((pfx (wine-prefix)) (prefix (car pfx)))
-    (unwind-protect
-      (let ((why (boot-wine wine server prefix tmp)))
-        (if (equal why "")
-          (check-cases tmp cs (by-label (sh/run-parallel 12 (run-jobs repo tmp wine (wine-env prefix server) bs nil)) (make-map)) 0)
-          (check "Wine prefix boots" nil why)))
-      (if (cdr pfx) (stop-wine server prefix) 0))))
+;; Boot the Wine prefix once, so its services are up before the parallel runs start.
+(def- boot-wine ((st (list i64)) (env h/Env) (tools h/Tools)) -> (list i64) (!io !fs-ro !exec !try)
+  (h/check-run st "Wine prefix boots"
+    (h/run-file env (h/wine-vars env tools) (run-limit) (cat (h/env-dir env) "/boot")
+      (list "/bin/sh" "-c" "cd -- \"$1\" && shift && exec \"$@\"" "sh" (h/env-dir env) (h/tools-runner tools) "cmd" "/c" "exit 0"))))
+
+;; True when a stage added a failure, so the next one has no inputs to work on.
+(def- broke ((before (list i64)) (after (list i64))) -> bool (fx> (nth 1 after) (nth 1 before)))
 
 ;; Build, link and run everything, stopping at the first stage that cannot produce its inputs.
-(def- run-suite ((repo str) (tmp str) (wine str) (server str) (lld str)) -> i64 (!io !fs !fs-ro !exec !actors !try)
-  (let* ((cs (cases))
-         (bs (builds-for cs nil))
-         (compiles (compile-jobs repo tmp bs (make-map) nil))
-         (compiled (sh/run-parallel 12 compiles))
-         (f1 (stage-ok (cat "every case compiles for Linux and Windows (" (str (len bs)) " builds)") compiles compiled)))
-    (if (fx> f1 0)
-      f1
-      (let* ((libs (import-libs lld tmp (all-undefined tmp bs (make-map) nil) (dlls) nil))
-             (f2 (check "import libraries come from the objects themselves" (fx= (len libs) 4) "lld-link /lib refused")))
-        (if (fx> f2 0)
-          f2
-          (let* ((links (link-jobs lld tmp bs libs nil))
-                 (linked (sh/run-parallel 12 links))
-                 (f3 (stage-ok (cat "every Windows object links without a CRT (" (str (len links)) " programs)") links linked))
-                 (bad (if (fx> f3 0) nil (bad-images tmp bs nil)))
-                 (f4 (if (fx> f3 0)
-                       f3
-                       (check "every linked file is an x64 Windows program" (null bad)
-                         (cat (str (len bad)) " missing or invalid: " (s/trunc (string-join bad " ") 400 "..."))))))
-            (if (fx> f4 0) f4 (run-under-wine repo tmp wine server cs bs))))))))
-
-;;; Tools and skips -------------------------------------------------------------------------------------------
+(def- run-suite ((st (list i64)) (repo str) (env h/Env) (tools h/Tools)) -> (list i64) (!io !fs !fs-ro !exec !actors !try)
+  (let* ((tmp (h/env-dir env)) (cs (cases)) (bs (builds-for cs nil)) (compiles (compile-jobs repo tmp bs (make-map) nil))
+         (st1 (stage-ok st (cat "every case compiles for Linux and Windows (" (str (len bs)) " builds)") compiles (run-stage env compiles))))
+    (if (broke st st1)
+      st1
+      (let* ((objects (bad-objects tmp bs nil))
+             (st2 (check st1 "every Windows object is AMD64 COFF that needs only Windows" (null objects)
+                    (cat (str (len objects)) " missing or invalid: " (s/trunc (string-join objects " ") 400 "..."))))
+             (links (link-jobs env tools tmp bs nil))
+             (st3 (if (broke st1 st2) st2
+                    (stage-ok st2 (cat "every Windows object links without a CRT (" (str (len links)) " programs)") links (run-stage env links)))))
+        (if (broke st1 st3)
+          st3
+          (let* ((bad (bad-images tmp bs nil))
+                 (st4 (check st3 "every linked file is an AMD64 program that loads only Windows" (null bad)
+                        (cat (str (len bad)) " missing or invalid: " (s/trunc (string-join bad " ") 400 "..."))))
+                 (st5 (if (broke st3 st4) st4 (boot-wine st4 env tools))))
+            (if (broke st3 st5)
+              st5
+              (let* ((rs (by-label (run-stage env (run-jobs repo env tools bs nil)) (make-map)))
+                     (hurt (undamaged cs rs nil)))
+                (check (check-cases st5 cs rs) "a damaged real output of every case fails the comparison that decides"
+                  (null hurt) (cat "not refused: " (s/trunc (string-join hurt " ") 400 "...")))))))))))
 
 ;; Value of an environment variable, where an empty one counts as unset.
 (def- setting ((var str)) -> (? str) !exec
   (let ((v (sh/getenv var))) (if (equal v "") nil v)))
 
-;; Canonical path of the tool that var names, by path or by a bare name on PATH, or else of found. The result is "" when
-;; that is no executable. The jobs run in other directories, so a relative path must be resolved here.
-(def- tool-path ((var str) (found (? str))) -> str (!fs-ro !exec)
-  (let* ((own (setting var))
-         (p (cond ((null own) found) ((s/contains own "/") own) (t (sh/which own))))
-         (full (or (sh/realpath p) "")))
-    (if (sh/exec-p full) full "")))
-
-;; The wineserver that belongs to wine: the override, the one beside it, or the one on PATH. Without Wine only the
-;; override is checked, since a missing wine has no directory to look in.
-(def- wineserver-for ((wine str)) -> str (!fs-ro !exec)
-  (let ((beside (cat (sh/dirname wine) "/wineserver")))
-    (tool-path "WINESERVER"
-      (cond ((equal wine "") nil) ((sh/exec-p beside) beside) (t (sh/which "wineserver"))))))
-
-;; The settings, as VAR=value, whose tool was not found. tools pairs each variable with the path that tool-path gave it.
-(def- broken-overrides ((tools (list (pair str str))) (acc (list str))) -> (list str) !exec
-  (if (null tools)
-    (reverse acc)
-    (let ((own (setting (car (car tools)))))
-      (broken-overrides (cdr tools)
-        (if (or (null own) (not (equal (cdr (car tools)) ""))) acc (cons (cat (car (car tools)) "=" own) acc))))))
-
-;; Reason to skip the Wine part, or "".
-(def- tool-gap ((repo str) (wine str) (server str) (lld str)) -> str !fs-ro
-  (cond
-    ((equal wine "") "wine not found (set ALIEN_WINE)")
-    ((equal lld "") "lld-link not found (set ALIEN_LLD_LINK)")
-    ((equal server "") "wineserver not found (set WINESERVER)")
-    ((not (sh/exec-p (cat repo "/build/alien"))) "build/alien not found")
-    (t "")))
-
-;; True when a skip must fail the run. demand is --no-skip or ALIEN_REQUIRE_WINE, no-skip is ALIEN_NO_SKIP or CI=1, and
-;; hosted CI (CI=true) is excused from no-skip only while it lacks Wine or a linker.
-(def- skip-fails-p ((demand bool) (no-skip bool) (ci str) (wine bool) (linker bool)) -> bool
-  (or demand (and no-skip (not (and (equal ci "true") (not (and wine linker)))))))
-
-;; Every case of that rule which differs from its neighbour, since no single host can show them all.
-(def- skip-rule-ok () -> bool
-  (and (not (skip-fails-p nil t "true" nil nil)) (not (skip-fails-p nil t "true" t nil)) (not (skip-fails-p nil t "true" nil t))
-       (skip-fails-p nil t "true" t t) (skip-fails-p nil t "" nil nil) (skip-fails-p nil t "1" nil nil)
-       (skip-fails-p t t "true" nil nil) (skip-fails-p t nil "" nil nil) (not (skip-fails-p nil nil "" nil nil))))
-
-;; True when the caller asked for the Wine part by name, which no kind of host excuses. Any value but 0 asks for it.
-(def- demanded-p () -> bool (!io !exec)
-  (or (not (null (member "--no-skip" (sys-argv))))
-      (not (equal (or (setting "ALIEN_REQUIRE_WINE") "0") "0"))))
-
-;; Report what this host could not run: a skip, or a failure when skips are not allowed.
-(def- report-gap ((gap str) (wine bool) (linker bool)) -> i64 (!io !exec)
-  (if (skip-fails-p (demanded-p) (no-skip-mode-p) (sh/getenv-or "CI" "") wine linker)
-    (progn
-      (check "standard library parity under Wine" nil (cat gap ", and skips are not allowed"))
-      (print "FAILED win64_stdlib_parity_test")
-      1)
-    (progn
-      (print (cat "  [SKIP] standard library parity under Wine: " gap))
-      (print "PASSED-WITH-SKIPS win64_stdlib_parity_test")
-      0)))
-
-;; Check the manifest, then run the suite when this host has the tools for it.
-(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
+;; Check the manifest and this file's own comparison, then run the suite when this host has the tools for it. When a Windows
+;; tool is missing, the harness counts the skip.
+(def- suite ((env h/Env) (tools h/Tools)) -> (list i64) (!io !fs !fs-ro !exec !actors !try)
   (let* ((repo (or (sh/realpath (or (setting "ALIEN_REPO") (sh/cwd))) ""))
-         (wine (tool-path "ALIEN_WINE" (sh/which "wine")))
-         (server (wineserver-for wine))
-         (lld (tool-path "ALIEN_LLD_LINK" (or (sh/which "lld-link") (sh/which "lld"))))
-         (broken (broken-overrides (list (cons "ALIEN_WINE" wine) (cons "ALIEN_LLD_LINK" lld) (cons "WINESERVER" server)) nil))
-         (gap (tool-gap repo wine server lld))
-         (f0 (fx+ (fx+ (check "the manifest names real suites and fixtures" (manifest-ok repo (cases)) "a source is missing")
-                       (fx+ (check "the comparison refuses every near miss" (comparison-ok) "a wrong run was accepted")
-                            (check "a stage refuses a missing result and a file that is no program" (and (stages-ok) (images-ok)) "one was accepted")))
-                  (fx+ (check "a skip fails the run except on hosted CI without the tools" (skip-rule-ok) "wrong answer")
-                       (check "every tool override names an executable" (null broken) (string-join broken " "))))))
+         (st0 (check (check (check (check (list 0 0 0) "the manifest names real suites and fixtures" (manifest-ok repo (cases)) "a source is missing")
+                       "the comparison refuses every near miss" (comparison-ok) "a wrong run was accepted")
+                       "a stage refuses a missing result" (stages-ok) "one was accepted")
+                       "only lld-link itself gets /cetcompat, not a wrapper" (link-options-ok) "a wrapper got an option")))
     (cond
-      ((fx> f0 0) (progn (print "FAILED win64_stdlib_parity_test") 1))
-      ((not (equal gap "")) (report-gap gap (not (equal wine "")) (not (equal lld ""))))
-      (t
-       (sh/with-temp-dir "alien-win64-stdlib"
-         (lambda ((tmp str))
-           (let ((fail (run-suite repo tmp wine server lld)))
-             (print (cat (if (fx> fail 0) "FAILED" "PASSED") " win64_stdlib_parity_test ("
-                         (str (len (cases))) " cases, Linux and Windows at -O1 and -O2)"))
-             (if (fx> fail 0) 1 0))))))))
+      ((fx> (nth 1 st0) 0) st0)
+      ((not (sh/exec-p (cat repo "/build/alien"))) (tally3-skip st0 "standard library parity under Wine" "build/alien"))
+      ((not (equal (h/missing tools) "")) st0)
+      (t (run-suite st0 repo env tools)))))
+
+;; Exit code as for every suite of the harness. Its commands have 520 seconds.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (h/suite-main "win64_stdlib_parity" (cdr (sys-argv)) 520 suite))

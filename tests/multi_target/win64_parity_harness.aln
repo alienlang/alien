@@ -7,12 +7,16 @@
 ;;; A suite that starts its commands itself, for example many at once with sh/run-parallel, uses only the supervisor instead:
 ;;;   (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
 ;;;     (h/guarded-main "win64_x_parity" 520 (h/own-server (h/find-tools)) (lambda ((g h/Guard)) -> i64 ...)))
-;;; See `guarded-main`. win64_parity/win64_parity_harness_self_test.aln checks everything here.
+;;; See `guarded-main`. `suite-main-private` is the same for a suite that changes the prefix itself, say by pointing a drive letter of it at a
+;;; directory of its own: it never reads WINEPREFIX, so the caller's prefix cannot be changed, stopped or removed, and the
+;;; private prefix always needs its Wine server. win64_parity/win64_parity_harness_self_test.aln checks everything here.
 ;;; Env: WIN64_RUN, ALIEN_WINE or WINE (runner, else wine or wine64 on PATH), WINESERVER (else the server beside the runner
-;;; or on PATH; a given WINEPREFIX needs none. WARNING: it must be the server of that very runner. The harness cannot tell: another
+;;; or on PATH or /usr/lib/wine/wineserver last when /usr/bin is on PATH; a given WINEPREFIX needs none. WARNING: it must be the server of that very runner. The harness cannot tell: another
 ;;; one finds no server of its own for the prefix and reports success while the real server still runs), WINEPREFIX (else a private one), WIN64_LINK (run as `$WIN64_LINK <obj> <exe>
 ;;; [<option>...]`), or LLD_LINK (else lld-link on PATH) with WIN64_IMPORT_LIBS (space-separated files), WIN64_LIBS (their
-;;; directory) or those of MinGW. TMPDIR is the parent of the scratch directory; its path may have no line feed. WIN64_PARITY_JOBS
+;;; directory) or those of MinGW. ALIEN_WIN64_SYS_ROOT prefixes /usr/bin and /usr/lib/wine/wineserver (default empty) and
+;;; ALIEN_WIN64_NO_SYS_WINESERVER skips that system fallback altogether; both are for the self-test alone.
+;;; TMPDIR is the parent of the scratch directory; its path may have no line feed. WIN64_PARITY_JOBS
 ;;; names how many compilers and programs one suite runs at once, and a value that is no positive number gives one. ALIEN_MT_JOBS
 ;;; says how many suites run at once: one suite alone gets four compilers, beside other suites two. Paths may be relative. An empty
 ;;; variable is unset. WIN64_RUN is not trimmed: whitespace alone is an invalid program name, not an unset variable.
@@ -34,7 +38,7 @@
           absolute find-tools wrong-names missing skips-fatal? strict? refuse run-file run-files wine-vars
           job-count compilers compile-all check-run check-compiled amd64-coff? amd64-exe? first-diff around same-bytes? same?
           tampered-ok tampering-refused? output references check-outputs link-all supervisor-script take-over parent-pid start-supervisor
-          stop-wine-via-supervisor stop-wine supervised finish suite-main suite-main-in)
+          stop-wine-via-supervisor stop-wine supervised finish suite-main suite-main-in suite-main-private)
   (export Guard make-guard guard-dir guard-prefix guard-mark guard-vars env-i tmpdir-fault own-server guard-script guarded guarded-main)
 
   ;; Exit code, output and errors of a command.
@@ -118,9 +122,10 @@
       (t (let ((lacks (cdr (libs-in dir (lib-names) nil nil))))
            (if (null lacks) nil (list (cat "WIN64_LIBS names " dir ", which has no import library for " (string-join lacks ", "))))))))
 
-  ;; One line for every variable that names something unusable. A new WINEPREFIX may not exist yet, but TMPDIR must.
-  (def wrong-names () -> (list str) (!fs-ro !exec)
-    (let ((tmp (sh/getenv-or "TMPDIR" "")) (prefix (sh/getenv-or "WINEPREFIX" "")))
+  ;; One line for every variable that names something unusable. A new WINEPREFIX may not exist yet, but TMPDIR must. A private
+  ;; suite never reads WINEPREFIX, so even a value that names no directory is not its error.
+  (def- wrong-names-for ((private bool)) -> (list str) (!fs-ro !exec)
+    (let ((tmp (sh/getenv-or "TMPDIR" "")) (prefix (if private "" (sh/getenv-or "WINEPREFIX" ""))))
       (append (wrong-programs (list "WIN64_RUN" "ALIEN_WINE" "WINE" "WINESERVER" "WIN64_LINK" "LLD_LINK"))
         (wrong-files (s/split-ws (sh/getenv-or "WIN64_IMPORT_LIBS" "")))
         (wrong-libs (sh/getenv-or "WIN64_LIBS" ""))
@@ -129,6 +134,9 @@
         (if (or (equal prefix "") (sh/dir-p prefix) (null (sys-lstat prefix))) nil
           (list (cat "WINEPREFIX names " prefix ", which is not a directory"))))))
 
+  ;; `wrong-names-for` for a suite that takes a given WINEPREFIX.
+  (def wrong-names () -> (list str) (!fs-ro !exec) (wrong-names-for nil))
+
   ;; lld takes its flavor from its name, and PATH lookup may follow a link from lld-link to lld, so name the flavor.
   (def- lld-command ((path str)) -> (list str) !exec
     (let ((lld? (lambda ((p str)) -> bool (s/starts-with (sh/basename p) "lld"))))
@@ -136,30 +144,44 @@
               (list "/nologo" "/subsystem:console" "/entry:main" "/nodefaultlib" "/stack:8388608"))))
 
   ;; The Wine server that WINESERVER names or that belongs to a runner, else wineserver on PATH, or "". Debian keeps the server of
-  ;; /usr/bin/wine in /usr/lib/wine, so that counts when /usr/bin is on PATH.
+  ;; /usr/bin/wine in /usr/lib/wine, so that counts last when /usr/bin is on PATH. ALIEN_WIN64_SYS_ROOT prefixes /usr/bin and
+  ;; /usr/lib/wine/wineserver (default ""), and a non-empty, non-zero ALIEN_WIN64_NO_SYS_WINESERVER skips that system fallback
+  ;; altogether. Those two are for the self-test alone, which must not depend on what the host has.
   (def- wine-server ((runner str)) -> str (!fs-ro !exec)
-    (let ((given (sh/getenv-or "WINESERVER" "")))
+    (let* ((given (sh/getenv-or "WINESERVER" "")) (sys-root (sh/getenv-or "ALIEN_WIN64_SYS_ROOT" ""))
+           (skip-sys (not (member (sh/getenv-or "ALIEN_WIN64_NO_SYS_WINESERVER" "") (list "" "0" "false"))))
+           (sys-bin (if (and (not skip-sys) (member (cat sys-root "/usr/bin") (s/split-char (sh/getenv-or "PATH" "") ":")))
+                      (cat sys-root "/usr/lib/wine/wineserver") "")))
       (cond ((equal runner "") "")
         ((not (equal given "")) (tool given))
         (t (first-exe (list (cat (sh/dirname runner) "/wineserver") (cat (sh/dirname (or (sh/realpath runner) runner)) "/wineserver")
-                        (path-tool "wineserver") (if (member "/usr/bin" (s/split-char (sh/getenv-or "PATH" "") ":")) "/usr/lib/wine/wineserver" "")))))))
+                        (path-tool "wineserver") sys-bin))))))
+
+  ;; Absolute path of each path in paths, in order.
+  (def- absolutes ((paths (list str))) -> (list str) (!fs-ro !exec)
+    (if (null paths) nil (cons (absolute (car paths)) (absolutes (cdr paths)))))
 
   ;; Import libraries for lld: given files, those of a given directory, or those of MinGW.
   (def- find-libs () -> (list str) (!fs-ro !exec)
-    (let ((files (s/split-ws (sh/getenv-or "WIN64_IMPORT_LIBS" ""))) (dir (sh/getenv-or "WIN64_LIBS" "")))
+    (let ((files (absolutes (s/split-ws (sh/getenv-or "WIN64_IMPORT_LIBS" "")))) (dir (absolute (sh/getenv-or "WIN64_LIBS" ""))))
       (cond ((pairp files) files)
         ((equal dir "") (mingw-import-libs (path-tool "x86_64-w64-mingw32-gcc") (lib-names) nil))
         (t (car (libs-in dir (lib-names) nil nil))))))
 
-  ;; Find the Windows tools; `wrong-names` refuses variables that name nothing. Only a private prefix needs the server, to stop it.
-  (def find-tools () -> Tools (!fs-ro !exec)
+  ;; Find the Windows tools; `wrong-names-for` refuses variables that name nothing. Only a private prefix needs the server, to stop
+  ;; it, and a private suite has one whatever WINEPREFIX says.
+  (def- find-tools-for ((private bool)) -> Tools (!fs-ro !exec)
     (let* ((run (first-set (list "WIN64_RUN" "ALIEN_WINE" "WINE"))) (wine (if (equal run "") (tool "wine") (tool run)))
-           (runner (if (and (equal run "") (equal wine "")) (tool "wine64") wine)) (server (wine-server runner)) (private (equal (first-set (list "WINEPREFIX")) ""))
+           (runner (if (and (equal run "") (equal wine "")) (tool "wine64") wine)) (server (wine-server runner))
+           (private (or private (equal (first-set (list "WINEPREFIX")) "")))
            (wrapper (tool (sh/getenv-or "WIN64_LINK" ""))) (given (first-set (list "LLD_LINK")))
            (lld (if (equal wrapper "") (tool (if (equal given "") "lld-link" given)) "")) (libs (if (equal lld "") nil (find-libs))))
       (make-tools runner server (cond ((not (equal wrapper "")) (list wrapper)) ((equal lld "") nil) (t (lld-command lld))) libs
         (cond ((equal runner "") "wine") ((and private (equal server "")) "wineserver beside the runner or on PATH") (t ""))
         (cond ((not (equal wrapper "")) "") ((equal lld "") "WIN64_LINK or lld-link") ((null libs) "WIN64_LIBS or the MinGW import libraries") (t "")))))
+
+  ;; `find-tools-for` for a suite that takes a given WINEPREFIX.
+  (def find-tools () -> Tools (!fs-ro !exec) (find-tools-for nil))
 
   ;; First thing that is missing to link and run Windows programs, or "".
   (def missing ((tools Tools)) -> str (if (equal (tools-no-linker tools) "") (tools-no-runner tools) (tools-no-linker tools)))
@@ -168,6 +190,10 @@
   (def- on? ((v str)) -> bool (not (member v (list "" "0" "false"))))
 
   ;; Whether a missing Windows tool or another skip is an error, given --no-skip and the values of ALIEN_REQUIRE_WINE, ALIEN_NO_SKIP and CI.
+  ;; A value means yes unless it is "", "0" or "false". Only CI=1 fails alone (CI=true and CI=yes alone allow a skip, so CI=true
+  ;; without ALIEN_NO_SKIP still skips with no Wine). CI=true alone exempts ALIEN_NO_SKIP, so the hosted pair CI=true together with
+  ;; ALIEN_NO_SKIP=1 still skips; ALIEN_REQUIRE_WINE and --no-skip still fail there. The legacy rule in mt_test_helpers
+  ;; `wine-skips-fail-p` is stricter (CI=true alone fails); the suites of this harness use this one.
   (def skips-fatal? ((flag bool) (require str) (no-skip str) (ci str)) -> bool
     (or flag (on? require) (equal ci "1") (and (on? no-skip) (not (equal ci "true")))))
 
@@ -184,12 +210,16 @@
 
   ;; Exit code with which a suite must end at once, or -1. Bad usage gives 2 before anything else counts. An unusable variable,
   ;; or a missing tool when strict, gives 1.
-  (def refuse ((name str) (args (list str)) (caller str) (tools Tools) (strict bool)) -> i64 (!io !fs-ro !exec !try)
+  (def- refuse-for ((private bool) (name str) (args (list str)) (caller str) (tools Tools) (strict bool)) -> i64 (!io !fs-ro !exec !try)
     (if (not (or (null args) (equal args (list "--no-skip")))) (progn (print-err (cat "usage: " name "_test.aln [--no-skip]")) 2)
-      (let* ((wrong (wrong-names)) (lacks (missing tools))
+      (let* ((wrong (wrong-names-for private)) (lacks (missing tools))
              (why (cond ((orphaned? caller) "alien-run ended before the suite started") ((pairp wrong) (string-join wrong "; "))
                     ((and strict (not (equal lacks ""))) (cat lacks " not found, and skips are not allowed here")) (t ""))))
         (if (equal why "") -1 (progn (print-err (cat "[FAIL] " name ": " why)) 1)))))
+
+  ;; `refuse-for` for a suite that takes a given WINEPREFIX.
+  (def refuse ((name str) (args (list str)) (caller str) (tools Tools) (strict bool)) -> i64 (!io !fs-ro !exec !try)
+    (refuse-for nil name args caller tools strict))
 
   ;; Shell functions about processes, which need /proc. `started` prints the start time and the session of process $1. `runs` is true while process
   ;; $1 with start time $2 runs, and sets $now to its parent. `guarded` is true while the supervisor of scratch directory $1 runs,
@@ -259,10 +289,13 @@
   (def run-files ((env Env) (n i64) (jobs (list Job))) -> (list Run) (!io !fs-ro !exec !actors !try)
     (run-results (sh/run-parallel n (run-jobs env jobs))))
 
-  ;; Variables for the runner. Without its add-ons Wine would ask to install them. A given server may be a relative path.
+  ;; Variables for the runner. Without its add-ons Wine would ask to install them. A given server may be a relative path. With no
+  ;; prefix, which is what a suite without its runner or server gets, no variable is set at all: the caller's environment stays
+  ;; unchanged, because WINEPREFIX="" breaks a wrapper in WIN64_LINK that refuses an empty prefix.
   (def wine-vars ((env Env) (tools Tools)) -> Vars !exec
-    (list (cons "WINEPREFIX" (env-prefix env)) (cons "WINEDEBUG" "-all") (cons "WINEDLLOVERRIDES" "mscoree,mshtml=")
-      (cons "WINESERVER" (if (equal (sh/getenv-or "WINESERVER" "") "") nil (tools-server tools)))))
+    (if (equal (env-prefix env) "") nil
+      (list (cons "WINEPREFIX" (env-prefix env)) (cons "WINEDEBUG" "-all") (cons "WINEDLLOVERRIDES" "mscoree,mshtml=")
+        (cons "WINESERVER" (if (equal (sh/getenv-or "WINESERVER" "") "") nil (tools-server tools))))))
 
   ;; Name of a program with the tag of the build. Outputs are compared between builds of the same title.
   (def title ((b Build)) -> str (cat (build-name b) (more-tag (build-more b))))
@@ -607,12 +640,13 @@
   ;; File that the link of build b and index i of `link-all` writes, and no other link writes it.
   (def- link-out ((env Env) (b Build) (i i64)) -> str (cat (file-of env b ".exe") ".job" (str i)))
 
-  ;; One job that links build b into its own file.
-  (def- link-job ((env Env) (b Build) (tools Tools) (i i64)) -> Job
-    (vec nil 60 (file-of env b ".ld") (append (tools-linker tools) (link-files env b tools (link-out env b i)))))
+  ;; One job that links build b into its own file, with the same private prefix as the runner: a wrapper in WIN64_LINK that
+  ;; invokes Wine must never write into the caller's prefix.
+  (def- link-job ((env Env) (b Build) (tools Tools) (i i64)) -> Job !exec
+    (vec (wine-vars env tools) 60 (file-of env b ".ld") (append (tools-linker tools) (link-files env b tools (link-out env b i)))))
 
   ;; Jobs that link the builds, in their order, each into its own isolated file.
-  (def- link-jobs ((env Env) (bs (list Build)) (tools Tools) (i i64) (acc (list Job))) -> (list Job)
+  (def- link-jobs ((env Env) (bs (list Build)) (tools Tools) (i i64) (acc (list Job))) -> (list Job) !exec
     (if (null bs) (reverse acc)
       (link-jobs env (cdr bs) tools (fx+ i 1) (cons (link-job env (car bs) tools i) acc))))
 
@@ -646,11 +680,13 @@
 
   ;; Shell function `stop`. It stops the server of $prefix, waits until that has written its files, and removes the prefix. Only
   ;; `wineserver -w` tells whether the server is gone: -k also fails when none was running. If it is not gone, the prefix stays and
-  ;; $why names it.
+  ;; $why names it. Write and traverse permission comes back before the prefix goes, so a directory without write permission, as
+  ;; fs_safe leaves while it runs, does not keep it.
   (def- stop-function () -> str
     (cat (server-function)
-         "stop() { why=; [ -n \"$prefix\" ] && [ -e \"$prefix\" ] || return 0; server -k; server -w; w=$?\n"
-         "  [ $w -ne 0 ] || rm -rf -- \"$prefix\"; [ ! -e \"$prefix\" ] || why=\"kept Wine prefix $prefix: wineserver -w rc=$w\"; }\n"))
+         "restore() { p=$1; if [ ! -L \"$p\" ] && [ -d \"$p\" ]; then find -P \"$p\" -type d -exec chmod u+rwx {} \\; 2>/dev/null; fi; }\n"
+         "stop() { why=; [ -n \"$prefix\" ] && { [ -e \"$prefix\" ] || [ -L \"$prefix\" ]; } || return 0; server -k; server -w; w=$?\n"
+         "  [ $w -ne 0 ] || { restore \"$prefix\"; if [ -L \"$prefix\" ]; then rm -f -- \"$prefix\"; else rm -rf -- \"$prefix\"; fi; }; { [ ! -e \"$prefix\" ] && [ ! -L \"$prefix\" ]; } || why=\"kept Wine prefix $prefix: wineserver -w rc=$w\"; }\n"))
 
   ;; Shell function `reap`, given how many looks in a row must find nothing. It ends what the commands of scratch directory $dir left:
   ;; each line of pgids.txt there has the process group of a command, the start time of its first process, and its session. A group
@@ -682,10 +718,10 @@
          "watch() { while alive && [ ! -e \"$1\" ]; do [ \"$now\" = \"$parent\" ] || kill -s KILL \"$suite\"; sleep 0.2; done; } 2>/dev/null\n"
          (reap-function) (stop-function)
          "if called && sleep 0.3 && dir=$(mktemp -d \"$4\"); then\n"
-         "  { [ -z \"$5\" ] || { mkdir -m 700 -- \"$dir-wine\" && prefix=$dir-wine; }; } && called || { rm -rf -- \"$dir\" ${prefix:+\"$prefix\"}; dir= prefix=; }; fi\n"
+         "  { [ -z \"$5\" ] || { mkdir -m 700 -- \"$dir-wine\" && prefix=$dir-wine; }; } && called || { restore \"$dir\"; if [ -L \"$dir\" ]; then rm -f -- \"$dir\"; else rm -rf -- \"$dir\"; fi; [ -z \"$prefix\" ] || { restore \"$prefix\"; if [ -L \"$prefix\" ]; then rm -f -- \"$prefix\"; else rm -rf -- \"$prefix\"; fi; }; dir= prefix=; }; fi\n"
          "[ -z \"$dir\" ] || echo \"$$ $(started $$)\" >\"$dir/supervisor\"; echo \"$dir\"; exec >/dev/null\n[ -n \"$dir\" ] || { watch ''; exit; }\nwatch \"$dir/stop\"\n"
          "if alive; then stop; printf %s \"$why\" >\"$dir/stopping\"; mv -- \"$dir/stopping\" \"$dir/stopped\"; fi 2>/dev/null\n"
-         "watch ''\nreap 2\nsay=; if [ -z \"$why\" ] || [ -e \"$dir/stopped\" ]; then stop; say=$why; fi\nrm -rf -- \"$dir\"\n"
+         "watch ''\nreap 2\nsay=; if [ -z \"$why\" ] || [ -e \"$dir/stopped\" ]; then stop; say=$why; fi\nrestore \"$dir\"; if [ -L \"$dir\" ]; then rm -f -- \"$dir\"; else rm -rf -- \"$dir\"; fi\n"
          "[ -z \"$say\" ] || echo \"$say\" >&2 || echo \"$say\" >&3\n"))
 
   ;; Process that started this one, or "" without /proc. Read it first: it changes when alien-run is killed.
@@ -750,16 +786,21 @@
 
   ;; `in-scratch` with a new scratch directory that a supervisor makes and removes; without /proc, this process does. The suite
   ;; removes it too, so that it is gone when the suite ends. Wine gets a prefix only when all tools are there.
-  (def- supervised-in ((caller str) (name str) (budget i64) (tools Tools) (scratch-parent (? str)) (body (fn (Env) (list i64) (!io !fs !fs-ro !exec !actors !try)))) -> (list i64) (!io !fs !fs-ro !exec !actors !try)
-    (let* ((until (fx+ (sys-wall-seconds) budget)) (given (absolute (sh/getenv-or "WINEPREFIX" "")))
+  (def- supervised-for-in ((private bool) (caller str) (name str) (budget i64) (tools Tools) (scratch-parent (? str)) (body (fn (Env) (list i64) (!io !fs !fs-ro !exec !actors !try)))) -> (list i64) (!io !fs !fs-ro !exec !actors !try)
+    (let* ((until (fx+ (sys-wall-seconds) budget)) (given (if private "" (absolute (sh/getenv-or "WINEPREFIX" ""))))
            (parent (absolute (or scratch-parent (sh/getenv-or "TMPDIR" "/tmp"))))
            (parent (if (equal parent "") "/tmp" parent))
            (ready (equal (missing tools) "")) (own (and ready (equal given "")))
            (at-dir (lambda ((dir str)) -> Env (make-env caller dir (cond (own (cat dir "-wine")) (ready given) (t "")) own until))))
       (if (equal caller "") (sh/with-temp-dir-in parent (cat "alien-" name) (lambda ((dir str)) -> (list i64) (in-scratch (at-dir dir) tools body)))
         (let* ((dir (start-supervisor caller (cat parent "/alien-" name ".XXXXXX") own (tools-server tools))) (st (in-scratch (at-dir dir) tools body)))
+          (sh/exec-cmd (list "/bin/sh" "-c" "p=$1; if [ ! -L \"$p\" ] && [ -d \"$p\" ]; then find -P \"$p\" -type d -exec chmod u+rwx {} \\; 2>/dev/null; fi" "sh" dir) "")
           (sh/rm-rf dir)
           st))))
+
+  ;; `supervised-for-in` for a suite that takes a given WINEPREFIX.
+  (def- supervised-in ((caller str) (name str) (budget i64) (tools Tools) (scratch-parent (? str)) (body (fn (Env) (list i64) (!io !fs !fs-ro !exec !actors !try)))) -> (list i64) (!io !fs !fs-ro !exec !actors !try)
+    (supervised-for-in nil caller name budget tools scratch-parent body))
 
   ;; Run below TMPDIR, or /tmp when it is unset.
   (def supervised ((caller str) (name str) (budget i64) (tools Tools) (body (fn (Env) (list i64) (!io !fs !fs-ro !exec !actors !try)))) -> (list i64) (!io !fs !fs-ro !exec !actors !try)
@@ -830,7 +871,7 @@
          "  for q in $found; do [ -z \"$3\" ] || ! named \"$q\" \"$3\" || continue\n"
          "    none=0; case $1$sent in TERM*\" $q \"*) ;; *) ! ours \"$q\" || { kill -s \"$1\" \"$q\"; sent=\"$sent$q \"; } ;; esac; done\n"
          "  [ $none -lt 2 ] || return 0; [ $n -lt $2 ] || return 1; sleep 0.1; done; } 2>/dev/null\n"
-         "remove() { rm -rf -- \"$1\" || { chmod -R u+rwx -- \"$1\"; rm -rf -- \"$1\"; }; [ ! -e \"$1\" ] || { echo \"[FAIL] cannot remove $1\" >&3; return 1; }; } 3>&2 2>/dev/null\n"
+         "remove() { p=$1; if [ -L \"$p\" ]; then rm -f -- \"$p\"; else { if [ ! -L \"$p\" ] && [ -d \"$p\" ]; then find -P \"$p\" -type d -exec chmod u+rwx {} \\; 2>/dev/null; fi; rm -rf -- \"$p\" || { if [ ! -L \"$p\" ] && [ -d \"$p\" ]; then find -P \"$p\" -type d -exec chmod u+rwx {} \\; 2>/dev/null; fi; rm -rf -- \"$p\"; }; }; fi; [ ! -e \"$p\" ] && [ ! -L \"$p\" ] || { echo \"[FAIL] cannot remove $p\" >&3; return 1; }; } 3>&2 2>/dev/null\n"
          "sweep() { w=0 bad=0; end TERM 30 \"${server##*/}\"; [ -z \"$server\" ] || [ ! -e \"$prefix\" ] || { server -k; server -w; w=$?; }\n"
          "  end TERM 10; end KILL 100 || keep=\"still running: \"$found; [ -z \"$keep\" ] || { echo \"[FAIL] kept $dir${prefix:+ and $prefix}: $keep\" >&2; return 1; }; over\n"
          "  [ $w -eq 0 ] || { server -w; w=$?; }\n"
@@ -1000,12 +1041,21 @@
         (t (print (cat "  [NOTE] no Windows program ran: " lacks " not found")) st))))
 
   ;; Run below a specific scratch parent when a suite cannot use TMPDIR. Preflight still validates the caller's settings.
-  (def suite-main-in ((name str) (args (list str)) (budget i64) (scratch-parent (? str)) (body (fn (Env Tools) (list i64) (!io !fs !fs-ro !exec !actors !try)))) -> i64 (!io !fs !fs-ro !exec !actors !try)
-    (let* ((caller (parent-pid)) (tools (find-tools)) (strict (strict? args)) (code (refuse name args caller tools strict)))
+  (def- suite-main-for-in ((private bool) (name str) (args (list str)) (budget i64) (scratch-parent (? str)) (body (fn (Env Tools) (list i64) (!io !fs !fs-ro !exec !actors !try)))) -> i64 (!io !fs !fs-ro !exec !actors !try)
+    (let* ((caller (parent-pid)) (tools (find-tools-for private)) (strict (strict? args)) (code (refuse-for private name args caller tools strict)))
       (if (fx>= code 0) code
-        (finish name strict (with-skip (supervised-in caller name budget tools scratch-parent (lambda ((env Env)) -> (list i64) (funcall body env tools))) tools)))))
+        (finish name strict (with-skip (supervised-for-in private caller name budget tools scratch-parent (lambda ((env Env)) -> (list i64) (funcall body env tools))) tools)))))
+
+  ;; `suite-main-for-in` for a suite that takes a given WINEPREFIX.
+  (def suite-main-in ((name str) (args (list str)) (budget i64) (scratch-parent (? str)) (body (fn (Env Tools) (list i64) (!io !fs !fs-ro !exec !actors !try)))) -> i64 (!io !fs !fs-ro !exec !actors !try)
+    (suite-main-for-in nil name args budget scratch-parent body))
 
   ;; Exit code of the suite `name`_test.aln with the given arguments. Its commands have budget seconds, which must be less than
   ;; the 600 that run-mt-ci.aln gives each suite, to leave time to stop Wine.
   (def suite-main ((name str) (args (list str)) (budget i64) (body (fn (Env Tools) (list i64) (!io !fs !fs-ro !exec !actors !try)))) -> i64 (!io !fs !fs-ro !exec !actors !try)
-    (suite-main-in name args budget nil body)))
+    (suite-main-in name args budget nil body))
+
+  ;; `suite-main-for-in` for a suite that never reads WINEPREFIX, because it changes the prefix itself. Its prefix is always the
+  ;; private one beside the scratch directory, so a runner without its server is a missing tool here.
+  (def suite-main-private ((name str) (args (list str)) (budget i64) (body (fn (Env Tools) (list i64) (!io !fs !fs-ro !exec !actors !try)))) -> i64 (!io !fs !fs-ro !exec !actors !try)
+    (suite-main-for-in t name args budget nil body)))

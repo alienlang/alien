@@ -10,7 +10,7 @@
 ;;; one shard alone. The suite starts copies of itself with `--child <mode>`, see `child`.
 ;;; Env: as for the harness.
 
-(import mt_test_helpers :only (all-substr-p count-substr enc-u16 rd-u16 rd-u32 tally3-check tally3-skip tally3-skip-reason zero-bytes))
+(import mt_test_helpers :only (all-substr-p count-substr enc-u16 rd-u16 rd-u32 tally3-check tally3-skip tally3-skip-reason wine-skips-fail-p zero-bytes))
 (import sh :as sh)
 (import str :as s)
 (import win64_parity_harness :as h)
@@ -189,6 +189,17 @@
 
 ;; ---- Copies of this suite ----
 
+;; Shell command that creates three nested locked levels (lk, lk/a, lk/a/b) with files, plus symlinks to an outside
+;; 0555 directory and 0400 file, under $1 and $2. It runs with cwd as the site directory. Each run creates its outside files in
+;; a fresh directory of its own (under `outside-XXXXXX` in the site, with its path in `locked-current`), so a second run never
+;; reopens a 0400 file and every locked case genuinely creates and locks its directories.
+(def- locked-script () -> str
+  (cat "mkdir -p \"$1/lk/a/b\" \"$2/lk/a/b\"; : >\"$1/lk/f\"; : >\"$1/lk/a/f\"; : >\"$1/lk/a/b/f\"; : >\"$2/lk/f\"; : >\"$2/lk/a/f\"; : >\"$2/lk/a/b/f\"; "
+       "od=$(mktemp -d \"$(pwd)/outside-XXXXXX\") || exit 1; printf %s \"$od\" >locked-current; "
+       "mkdir -p \"$od/outside555\"; : >\"$od/outside400\"; chmod 555 \"$od/outside555\"; chmod 400 \"$od/outside400\"; "
+       "ln -sf \"$od/outside555\" \"$1/lk/out-dir\"; ln -sf \"$od/outside400\" \"$1/lk/out-file\"; ln -sf \"$od/outside555\" \"$2/lk/out-dir\"; ln -sf \"$od/outside400\" \"$2/lk/out-file\"; "
+       "chmod 000 \"$1/lk/a/b\"; chmod 111 \"$1/lk/a\"; chmod 000 \"$1/lk\"; chmod 000 \"$2/lk/a/b\"; chmod 111 \"$2/lk/a\"; chmod 000 \"$2/lk\""))
+
 ;; What a copy does, by mode. The runner that it gets is a stand-in or Wine, and `exe` is the program for it.
 ;; - probe: print what the harness finds, and what a command sees.
 ;; - hold: run exe, which does not end. compile: the same for a compiler.
@@ -196,12 +207,16 @@
 ;; - leave: commands leave processes behind, see `check-leave`. Then as hold, if there is an exe.
 ;; - boom, zero, skip, strict, fail, pass: raise an error, or return these counts, with --no-skip for strict.
 ;; - altered, batch: compare outputs that a runner has damaged, see `check-altered` and `check-batch`.
-;; - usage: bad arguments. lacks: print what a suite does without Wine. guard-<what>: see `guard-child`.
+;; - usage: bad arguments. lacks: print what a suite does without Wine. private: print the prefix of a private suite. guard-<what>: see `guard-child`.
 (def- child ((mode str) (exe str)) -> i64 (!io !fs !fs-ro !exec !actors !try)
   (cond
     ((s/starts-with mode "guard-") (guard-child mode exe))
     ((equal mode "lacks")
      (progn (print (cat "refuse=" (str (h/refuse "x" nil "" (h/make-tools "" "" (list "ld") nil "wine" "") (h/strict? nil))) " flag=" (str (h/strict? (list "--no-skip"))))) 0))
+    ((equal mode "private")
+     (h/suite-main-private "win64_child_parity" nil 100
+       (lambda ((env h/Env) (tools h/Tools)) -> (list i64)
+         (progn (print (cat "prefix=" (h/env-prefix env) "\nown=" (str (h/env-own env)) "\nmissing=" (h/missing tools))) (list 1 0 0)))))
     (t
      (h/suite-main "win64_child_parity" (cond ((equal mode "usage") (list "--bogus")) ((equal mode "strict") (list "--no-skip")) (t nil)) 100
        (lambda ((env h/Env) (tools h/Tools)) -> (list i64)
@@ -214,6 +229,7 @@
                 (print (at (h/run-file env vars 20 base (list "/bin/sh" "-c" "echo \"seen=$ALIEN_PARITY_MARK|$WINEARCH|$TMPDIR|$WINEPREFIX|$WINESERVER|$(wc -c)|$(ls -d \"$WINEPREFIX\")\"")) 1))
                 (list 1 0 0)))
              ((equal mode "hold") (progn (h/run-file env vars 90 base (list (h/tools-runner tools) exe)) (list 1 0 0)))
+             ((equal mode "locked") (progn (sh/exec-cmd (list "/bin/sh" "-c" (locked-script) "sh" (h/env-dir env) (h/env-prefix env)) "") (h/run-file env vars 90 base (list (h/tools-runner tools) exe)) (list 1 0 0)))
              ((equal mode "leave") (check-leave (list 0 0 0) env (if (equal exe "") nil (list (h/tools-runner tools) exe)) vars))
              ((equal mode "compile") (progn (h/compile-all env "fix" (h/builds (list "slow" "slower") "-O1" t)) (list 1 0 0)))
              ((equal mode "broken") (let ((bs (append (h/builds (list "bad") "-O1" t) (h/builds (list "bad") "-O2" nil)))) (h/check-compiled (list 0 0 0) env bs (h/compile-all env exe bs))))
@@ -298,6 +314,7 @@
     (lambda ((g h/Guard)) -> i64
       (cond ((equal mode "guard-probe") (guard-probe g exe))
         ((equal mode "guard-nest") (at (sh/exec-cmd (list "/usr/bin/env" "-u" "WINEPREFIX" "WINESERVER=bin/slowly" "./self" "--child" "guard-hold") "") 0))
+        ((equal mode "guard-locked") (progn (sh/exec-cmd (list "/bin/sh" "-c" (locked-script) "sh" (h/guard-dir g) (h/guard-prefix g)) "") (sh/exec-cmd (list "/bin/sh" "-c" ": >bin/stay.pid; : >\"$TMPDIR/ready\"; exec sleep 80") "") 0))
         (t
         (let ((wait (if (equal exe "") "until [ $(wc -l <bin/left) -ge 5 ]; do sleep 0.1; done; " "")))
           (if (equal exe "") (sh/run-parallel 5 (leavers g)) (sh/run-parallel 1 (wine-leavers g (h/tools-runner tools) exe)))
@@ -369,7 +386,7 @@
 ;; Variables of a copy: only the given ones, and a script cache of its own, because its TMPDIR must stay empty.
 (def- child-vars ((env h/Env) (vars h/Vars)) -> h/Vars
   (append (map-nil (list "WIN64_RUN" "ALIEN_WINE" "WINE" "WINESERVER" "WINEPREFIX" "WIN64_LINK" "LLD_LINK" "WIN64_IMPORT_LIBS" "WIN64_LIBS" "ALIEN_REQUIRE_WINE" "ALIEN_NO_SKIP"
-                     "CI" "ALIEN_MT_JOBS" "WIN64_PARITY_JOBS" "ALIEN_SCRIPT_NO_CACHE" "ALIEN_SCRIPT_PATH"))
+                     "CI" "ALIEN_MT_JOBS" "WIN64_PARITY_JOBS" "ALIEN_SCRIPT_NO_CACHE" "ALIEN_SCRIPT_PATH" "ALIEN_WIN64_SYS_ROOT" "ALIEN_WIN64_NO_SYS_WINESERVER"))
           (list (cons "ALIEN_SCRIPT_CACHE" (cat (h/env-dir env) "/cache"))) vars))
 
 ;; Each name with nil, to unset it.
@@ -377,6 +394,12 @@
 
 ;; Directory of the stand-ins, in which the copies run, so that relative paths count from there.
 (def- site ((env h/Env)) -> str (cat (h/env-dir env) "/site"))
+
+;; True when the fresh outside files of the last `locked` run are still at 0555 and 0400.
+(def- locked-outside-ok ((env h/Env)) -> bool (!fs-ro !exec !try)
+  (let ((ob (s/trim (sh/read-file-or (cat (site env) "/locked-current") ""))))
+    (and (not (equal ob "")) (equal (s/trim (at (sh/exec-cmd (list "/bin/sh" "-c" "stat -c %a \"$1\"" "sh" (cat ob "/outside555")) "") 1)) "555")
+         (equal (s/trim (at (sh/exec-cmd (list "/bin/sh" "-c" "stat -c %a \"$1\"" "sh" (cat ob "/outside400")) "") 1)) "400"))))
 
 ;; Command that starts a copy of this suite with the given arguments.
 (def- copy ((args (list str))) -> (list str) !fs-ro
@@ -422,11 +445,14 @@
     (sh/mkdir-p (cat (site env) "/feed\n"))
     (write-file (cat (h/env-dir env) "/tiny.exe") (importing "KERNEL32.dll"))
     (at (sh/exec-cmd (list "/bin/sh" "-c"
-                       (cat "cd \"$1\" || exit 1; cp \"/proc/$PPID/exe\" self; mkdir bin solo slow libs sdk empty part build fix plain\n"
+                       (cat "cd \"$1\" || exit 1; cp \"/proc/$PPID/exe\" self; mkdir bin solo slow libs sdk empty part build fix plain; mkdir -p a/b && ln -s a/b link\n"
                             "IFS=:; for d in $PATH; do ln -s \"$d\"/* plain; done 2>/dev/null; unset IFS; rm -f plain/wine plain/wine64 plain/wineserver plain/lld-link plain/x86_64-w64-mingw32-gcc\n"
                             "for n in kernel32 ws2_32 bcrypt synchronization; do : >libs/lib$n.a; : >sdk/$n.lib; done; : >part/libkernel32.a; : >file\n"
                             "for kw in 0-0 1-0 124-0 0-1 2-0 0-124; do printf '#!/bin/sh\\necho \"$1 $WINEPREFIX\" >>\"${0%%/*}/log\"\\n[ \"$1\" = -k ] && exit %s\\nexit %s\\n' ${kw%-*} ${kw#*-} >bin/server$kw; done\n"
                             "cp bin/server0-0 bin/wineserver\n"
+                            "printf '#!/bin/sh\nif [ \"${WINEPREFIX+set}\" = set ] && [ -z \"$WINEPREFIX\" ]; then echo refusing-empty >&2; exit 77; fi\n[ $# -eq 2 ] || exit 77\nexec cp \"${0%%/*}/../../tiny.exe\" \"$2\"\n' >bin/link-strict\n"
+                            "mkdir -p sysroot/usr/bin sysroot/usr/lib/wine && cp bin/server0-0 sysroot/usr/lib/wine/wineserver && chmod +x sysroot/usr/lib/wine/wineserver\n"
+                            "printf '#!/bin/sh\nwant=$(cat \"${0%%/*}/want-prefix\")\n[ -n \"$WINEPREFIX\" ] && [ \"$WINEPREFIX\" = \"$want\" ] || { echo \"bad-prefix=$WINEPREFIX\" >&2; exit 77; }\n[ $# -eq 2 ] || exit 77\nexec cp \"${0%%/*}/../../tiny.exe\" \"$2\"\n' >bin/link-need-prefix\n"
                             "printf '#!/bin/sh\\n: >\"${0%%/*}/started\"\\necho started\\nexec sleep 600\\n' >bin/wine; cp bin/wine solo\n"
                             "printf '#!/bin/sh\\ncase $* in *slow*) exec bin/wine ;; esac\\necho \"cc $*\"\\nfor out; do :; done\\necho junk >\"$out\"\\n' >build/alien\n"
                             "printf '#!/bin/sh\\n[ $# -eq 2 ] || exit 77\\nexec cp \"${0%%/*}/../../tiny.exe\" \"$2\"\\n' >bin/link\n"
@@ -482,25 +508,29 @@
       "\ncc --lib-dir lib --lib-dir fix -O1 --fast --file fix/talk.aln --target win64 --out-obj DIR/talk+junk-O1-win.obj\n"
       "\ncc --lib-dir lib --lib-dir fix -O2 --file fix/talk.aln --bin DIR/talk-O2-linux.exe\n"
       (cat "\nld -flavor link /nologo /subsystem:console /entry:main /nodefaultlib /stack:8388608 /debug /out:DIR/talk+good-O2-win.exe.job0 DIR/talk+good-O2-win.obj "
-           "libs/libkernel32.a libs/libws2_32.a libs/libbcrypt.a libs/libsynchronization.a\n")
+           (site env) "/libs/libkernel32.a " (site env) "/libs/libws2_32.a " (site env) "/libs/libbcrypt.a " (site env) "/libs/libsynchronization.a\n")
       "[FAIL] Win64 -O2 talk+good is an AMD64 COFF object" "[PASS] Win64 -O2 talk+good is an AMD64 program" "[FAIL] Win64 -O1 talk+junk is an AMD64 program"
       "\nagain\n  [PASS] Win64 -O2 talk+good links\n  [PASS] Win64 -O2 talk+good is an AMD64 program" "PASS=9 FAIL=3 SKIP=0")))
 
 ;; Check that tools are found, that relative paths become absolute, and how variables and missing tools end a suite.
-(def- check-tools ((st (list i64)) (env h/Env)) -> (list i64) (!io !fs-ro !exec !try)
+(def- check-tools ((st (list i64)) (env h/Env)) -> (list i64) (!io !fs !fs-ro !exec !try)
   (let* ((here (site env)) (probe (list "--child" "probe")) (lacks (list "--child" "lacks"))
          (st1 (check-copy st env "relative TMPDIR, WINEPREFIX and tools become absolute, and commands get neither the mark nor input"
                 (list (cons "WINE" "./bin/wine") (cons "WINESERVER" "./bin/server1-0") (cons "LLD_LINK" "bin/lld-link") (cons "WIN64_LIBS" "./libs") (cons "WINEPREFIX" "./new") (cons "ALIEN_MT_JOBS" "4"))
                 probe 0
-                (list (cat "runner=" here "/./bin/wine\n") (cat "server=" here "/./bin/server1-0\n") (cat "linker=" here "/bin/lld-link -flavor link /nologo /subsystem:console /entry:main /nodefaultlib /stack:8388608\n") "libs=./libs/libkernel32.a "
+                (list (cat "runner=" here "/./bin/wine\n") (cat "server=" here "/./bin/server1-0\n") (cat "linker=" here "/bin/lld-link -flavor link /nologo /subsystem:console /entry:main /nodefaultlib /stack:8388608\n") (cat "libs=" here "/libs/libkernel32.a ")
                   "jobs=2\n" "missing=\n" (cat "seen=|win64|" here "/tmp/alien-") (cat "|" here "/new|" here "/./bin/server1-0|0|" here "/new\n"))))
          (st1c (check-copy st1 env "WIN64_PARITY_JOBS names the compilers outright"
                 (list (cons "WIN64_PARITY_JOBS" "1")) probe 0 (list "jobs=1\n")))
          (st1d (check-copy st1c env "a huge WIN64_PARITY_JOBS clamps to the processors"
                 (list (cons "WIN64_PARITY_JOBS" "9223372036854775807")) probe 0 (list (cat "jobs=" (str (sh/nproc)) "\n"))))
-         (st2 (check-copy st1d env "a private prefix is beside the scratch directory, and the server beside the runner is found"
+         (st1b (check-copy st1d env "relative WIN64_IMPORT_LIBS become absolute, like WIN64_LIBS"
+                (list (cons "WINE" "./bin/wine") (cons "WINESERVER" "./bin/server1-0") (cons "LLD_LINK" "bin/lld-link") (cons "WIN64_IMPORT_LIBS" "./file") (cons "WINEPREFIX" "./new"))
+                probe 0
+                (list (cat "libs=" here "/file\n") "missing=\n")))
+         (st2 (check-copy st1b env "a private prefix is beside the scratch directory, and the server beside the runner is found"
                 (list (cons "ALIEN_WINE" "bin/wine") (cons "LLD_LINK" "bin/lld-link") (cons "WIN64_LIBS" "sdk") (cons "WINEPREFIX" "")) probe 0
-                (list (cat "server=" here "/bin/wineserver\n") "libs=sdk/kernel32.lib " "-wine||0|" "[PASS] the private Wine server stops")))
+                (list (cat "server=" here "/bin/wineserver\n") (cat "libs=" here "/sdk/kernel32.lib ") "-wine||0|" "[PASS] the private Wine server stops")))
          (st3 (check-wrong (check-path (check-lone (check-line-texts st2 env) env) env) env
                 (list (vec "WIN64_RUN" "./none" ", which is not a program") (vec "ALIEN_WINE" "./file" ", which is not a program") (vec "WINE" "no-such-wine" ", which is not a program")
                   (vec "WINESERVER" "./none" ", which is not a program") (vec "WIN64_LINK" "./empty" ", which is not a program") (vec "LLD_LINK" "./none" ", which is not a program")
@@ -514,7 +544,35 @@
          (st6 (check-usage st5 env (list require) (list (list "--bogus") (list "--no-skip" "--bogus") (list "--bogus" "--no-skip") (list "--no-skip" "--no-skip") (list "--hold"))))
          (st7 (check-copy st6 env "ALIEN_REQUIRE_WINE makes missing Wine an error" (list require (cons "CI" "true")) lacks 0 (list "refuse=1 flag=t" "wine not found, and skips are not allowed here")))
          (st8 (check-copy st7 env "ALIEN_NO_SKIP makes missing Wine an error" (list (cons "ALIEN_NO_SKIP" "1")) lacks 0 (list "refuse=1 flag=t"))))
-    (check-hosted (check-copy st8 env "hosted CI without Wine keeps its skip" (list (cons "ALIEN_NO_SKIP" "1") (cons "CI" "true")) lacks 0 (list "refuse=-1 flag=t")) env)))
+    (check-tmp-link (check-private (check-hosted (check-copy st8 env "hosted CI without Wine keeps its skip" (list (cons "ALIEN_NO_SKIP" "1") (cons "CI" "true")) lacks 0 (list "refuse=-1 flag=t")) env) env) env)))
+
+;; A private suite never reads WINEPREFIX: a value that names no directory is not its error, a given prefix is neither used nor
+;; touched, and a runner without its server is a missing tool, because the private server has to be stopped.
+(def- check-private ((st (list i64)) (env h/Env)) -> (list i64) (!io !fs !fs-ro !exec !try)
+  (progn
+    (sh/mkdir-p (cat (site env) "/given"))
+    (write-file (cat (site env) "/given/keep") "keep\n")
+    (let* ((private (list "--child" "private"))
+           (st1 (check-copy st env "a private suite ignores a WINEPREFIX that names no directory"
+                  (append (stand-ins "server1-0") (list (cons "WINEPREFIX" "./file"))) private 0
+                  (list (cat "prefix=" (site env) "/tmp/alien-win64_child_parity.") "-wine\nown=t\nmissing=\n" "[PASS] the private Wine server stops" "PASS=2 FAIL=0 SKIP=0")))
+           (st2 (check-copy st1 env "a private suite does not use a given WINEPREFIX"
+                  (append (stand-ins "server1-0") (list (cons "WINEPREFIX" "./given"))) private 0
+                  (list "-wine\nown=t\nmissing=\n" "PASS=2 FAIL=0 SKIP=0")))
+           (st3 (tally3-check st2 "and it leaves that prefix as it was"
+                  (and (equal (sh/read-file-or (cat (site env) "/given/keep") "") "keep\n") (fx= (len (sys-readdir (cat (site env) "/given"))) 1)))))
+      (check-copy st3 env "a private suite needs the Wine server also with a given WINEPREFIX"
+        (list (cons "WIN64_RUN" "solo/wine") (cons "WIN64_LINK" "bin/link") (cons "WINEPREFIX" "./given") (cons "PATH" (cat (site env) "/plain"))) private 0
+        (list "prefix=\nown=nil\nmissing=wineserver beside the runner or on PATH\n" "[SKIP] running under Wine: wineserver" "PASS=1 FAIL=0 SKIP=1")))))
+
+;; A TMPDIR below `link/..` must land in the physical directory: `link` is a real symlink to a/b, so the scratch
+;; directory and the private prefix sit below site/a, not below site as the lexical text would read.
+(def- check-tmp-link ((st (list i64)) (env h/Env)) -> (list i64) (!io !fs-ro !exec !try)
+  (let* ((r (run-copy env (stand-ins "server1-0") "./link/.." (copy (list "--child" "probe")))) (out (cat (at r 1) (at r 2)))
+         (phys (cat (site env) "/a"))
+         (ok (and (fx= (at r 0) 0) (s/contains out (cat "seen=|win64|" phys "/alien-")) (not (s/contains out (cat "seen=|win64|" (site env) "/alien-"))))))
+    (if ok nil (print (cat "    rc=" (str (at r 0)) " " out)))
+    (tally3-check st "a TMPDIR below link/.. lands in the physical directory, not the lexical one" ok)))
 
 ;; In hosted CI, a suite whose body returns only its Linux checks must say that a Windows tool is missing, and count that once.
 (def- check-hosted ((st (list i64)) (env h/Env)) -> (list i64) (!io !fs-ro !exec !try)
@@ -560,6 +618,105 @@
       (and there (equal (sh/read-file-or log "") (cat "-k " prefix "\n-w " prefix "\n")) (fx< (fx- (sys-wall-seconds) t0) 20)
            (if (s/ends-with kw "-0") (and (equal why "") (not (sh/dir-p prefix)))
              (and (equal why (cat "kept Wine prefix " prefix ": wineserver -w rc=" (if (equal kw "0-1") "1" "124"))) (sh/dir-p prefix)))))))
+
+;; True when `stop-wine` removes a private prefix that holds a directory without write permission, as fs_safe leaves
+;; while it runs. With an empty caller there is no supervisor; with a real one the same `stop` runs below it.
+(def- locked-stop-ok ((env h/Env) (caller str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((server (cat (site env) "/bin/server0-0")) (base (cat (h/env-dir env) "/stop-locked")) (log (cat (site env) "/bin/log"))
+         (dir (if (equal caller "") base (h/start-supervisor caller (cat base ".XXXXXX") t server))) (prefix (cat dir "-wine")))
+    (sh/rm-rf log)
+    (if (equal caller "") (sh/mkdir-p dir) nil)
+    (sh/rm-rf prefix)
+    (sh/mkdir-p (cat prefix "/locked"))
+    (write-file (cat prefix "/locked/secret.txt") "secret\n")
+    (sh/exec-cmd (list "chmod" "111" (cat prefix "/locked")) "")
+    (let ((why (h/stop-wine (h/make-env caller dir prefix t 0) server)))
+      (and (equal why "") (not (sh/dir-p prefix)) (equal (sh/read-file-or log "") (cat "-k " prefix "\n-w " prefix "\n"))))))
+
+;; True when `stop-wine` never follows a symlink at the prefix path: an outside folder with mode 555 stays at 555.
+(def- symlink-stop-ok ((env h/Env) (caller str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((server (cat (site env) "/bin/server0-0"))
+         (base (cat (h/env-dir env) "/stop-symlink"))
+         (log (cat (site env) "/bin/log"))
+         (dir (if (equal caller "") base (h/start-supervisor caller (cat base ".XXXXXX") t server)))
+         (prefix (cat dir "-wine"))
+         (outside (cat (h/env-dir env) "/outside555")))
+    (sh/rm-rf log)
+    (sh/exec-cmd (list "/bin/sh" "-c" "chmod 755 \"$1\" 2>/dev/null; rm -rf -- \"$1\"" "sh" outside) "")
+    (if (equal caller "") (sh/mkdir-p dir) nil)
+    (sh/exec-cmd (list "/bin/sh" "-c" "rm -rf -- \"$1\"; rm -f -- \"$1\"" "sh" prefix) "")
+    (sh/mkdir-p outside)
+    (sh/exec-cmd (list "chmod" "555" outside) "")
+    (sh/exec-cmd (list "ln" "-s" outside prefix) "")
+    (let* ((why (h/stop-wine (h/make-env caller dir prefix t 0) server))
+           (mode (s/trim (at (sh/exec-cmd (list "/bin/sh" "-c" "stat -c %a \"$1\"" "sh" outside) "") 1))))
+      (and (equal why "") (not (sh/dir-p prefix)) (null (sys-lstat prefix)) (equal mode "555") (sh/dir-p outside)))))
+
+;; True when `stop-wine` never chmods a regular file: a hard link with mode 400 outside stays at 400.
+(def- hardlink-stop-ok ((env h/Env) (caller str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((server (cat (site env) "/bin/server0-0"))
+         (base (cat (h/env-dir env) "/stop-hardlink"))
+         (log (cat (site env) "/bin/log"))
+         (dir (if (equal caller "") base (h/start-supervisor caller (cat base ".XXXXXX") t server)))
+         (prefix (cat dir "-wine"))
+         (outside (cat (h/env-dir env) "/outside400"))
+         (inside (cat prefix "/hard")))
+    (sh/rm-rf log)
+    (sh/exec-cmd (list "/bin/sh" "-c" "chmod 644 \"$1\" 2>/dev/null; rm -f -- \"$1\"" "sh" outside) "")
+    (if (equal caller "") (sh/mkdir-p dir) nil)
+    (sh/rm-rf prefix)
+    (sh/mkdir-p prefix)
+    (write-file outside "secret\n")
+    (sh/exec-cmd (list "chmod" "400" outside) "")
+    (sh/exec-cmd (list "ln" outside inside) "")
+    (let* ((why (h/stop-wine (h/make-env caller dir prefix t 0) server))
+           (mode (s/trim (at (sh/exec-cmd (list "/bin/sh" "-c" "stat -c %a \"$1\"" "sh" outside) "") 1))))
+      (and (equal why "") (not (sh/dir-p prefix)) (equal mode "400") (sh/file-p outside)))))
+
+;; True when `stop-wine` removes a private prefix that holds a directory with mode 000, as well as mode 111.
+(def- locked000-stop-ok ((env h/Env) (caller str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((server (cat (site env) "/bin/server0-0")) (base (cat (h/env-dir env) "/stop-locked000")) (log (cat (site env) "/bin/log"))
+         (dir (if (equal caller "") base (h/start-supervisor caller (cat base ".XXXXXX") t server))) (prefix (cat dir "-wine")))
+    (sh/rm-rf log)
+    (if (equal caller "") (sh/mkdir-p dir) nil)
+    (sh/rm-rf prefix)
+    (sh/mkdir-p (cat prefix "/locked"))
+    (write-file (cat prefix "/locked/secret.txt") "secret\n")
+    (sh/exec-cmd (list "chmod" "000" (cat prefix "/locked")) "")
+    (let ((why (h/stop-wine (h/make-env caller dir prefix t 0) server)))
+      (and (equal why "") (not (sh/dir-p prefix)) (equal (sh/read-file-or log "") (cat "-k " prefix "\n-w " prefix "\n"))))))
+
+;; True when `stop-wine` removes a prefix holding three nested locked levels (lk, lk/a, lk/a/b) plus symlinks to an
+;; outside 0555 directory and 0400 file, through the harness itself. The full-suite locked and guard-locked suites below
+;; run the same levels through a complete suite ended by TERM.
+(def- dir-locked-ok ((env h/Env)) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((server (cat (site env) "/bin/server0-0")) (base (cat (h/env-dir env) "/stop-locked3")) (log (cat (site env) "/bin/log"))
+         (caller (h/env-caller env)) (dir (if (equal caller "") base (h/start-supervisor caller (cat base ".XXXXXX") t server))) (prefix (cat dir "-wine"))
+         (o555 (cat (h/env-dir env) "/outside555-3")) (o400 (cat (h/env-dir env) "/outside400-3")))
+    (sh/rm-rf log)
+    (if (equal caller "") (sh/mkdir-p dir) nil)
+    (sh/rm-rf prefix)
+    (sh/exec-cmd (list "/bin/sh" "-c" "chmod 755 \"$2\" 2>/dev/null; chmod 644 \"$3\" 2>/dev/null; rm -rf -- \"$1\"; rm -rf -- \"$2\"; rm -f -- \"$3\"; mkdir -p \"$1/lk/a/b\"; : >\"$1/lk/f\"; : >\"$1/lk/a/f\"; : >\"$1/lk/a/b/f\"; mkdir -p \"$2\"; : >\"$3\"; chmod 555 \"$2\"; chmod 400 \"$3\"; ln -sf \"$2\" \"$1/lk/out-dir\"; ln -sf \"$3\" \"$1/lk/out-file\"; chmod 000 \"$1/lk/a/b\"; chmod 111 \"$1/lk/a\"; chmod 000 \"$1/lk\"" "sh" prefix o555 o400) "")
+    (let* ((why (h/stop-wine (h/make-env caller dir prefix t 0) server))
+           (m555 (s/trim (at (sh/exec-cmd (list "/bin/sh" "-c" "stat -c %a \"$1\"" "sh" o555) "") 1)))
+           (m400 (s/trim (at (sh/exec-cmd (list "/bin/sh" "-c" "stat -c %a \"$1\"" "sh" o400) "") 1))))
+      (and (equal why "") (not (sh/dir-p prefix)) (equal m555 "555") (equal m400 "400")
+           (equal (sh/read-file-or log "") (cat "-k " prefix "\n-w " prefix "\n"))))))
+
+;; True when `stop-wine` removes a dangling symlink at the prefix path itself instead of leaving it while reporting success.
+(def- dangling-stop-ok ((env h/Env) (caller str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((server (cat (site env) "/bin/server0-0")) (base (cat (h/env-dir env) "/stop-dangling")) (log (cat (site env) "/bin/log"))
+         (dir (if (equal caller "") base (h/start-supervisor caller (cat base ".XXXXXX") t server))) (prefix (cat dir "-wine"))
+         (target (cat (h/env-dir env) "/dangling-target-removed")))
+    (sh/rm-rf log)
+    (if (equal caller "") (sh/mkdir-p dir) nil)
+    (sh/exec-cmd (list "/bin/sh" "-c" "chmod 755 \"$2\" 2>/dev/null; rm -rf -- \"$2\"; rm -f -- \"$1\"" "sh" prefix target) "")
+    (sh/mkdir-p target)
+    (sh/exec-cmd (list "ln" "-s" target prefix) "")
+    (sh/exec-cmd (list "/bin/sh" "-c" "chmod 755 \"$1\" 2>/dev/null; rm -rf -- \"$1\"" "sh" target) "")
+    (let ((why (h/stop-wine (h/make-env caller dir prefix t 0) server)))
+      (and (equal why "") (not (sh/dir-p prefix)) (null (sys-lstat prefix))
+           (equal (sh/read-file-or log "") (cat "-k " prefix "\n-w " prefix "\n"))))))
 
 ;; Shell program with the arguments: supervisor program and a new directory. It gives the supervisor a stand-in for the suite, a
 ;; server that fails, and an error output that nobody reads.
@@ -629,7 +786,7 @@
          (st4 (check-copy st3 env "a suite with a skip passes and says so" nil (list "--child" "skip") 0 (list "PASSED-WITH-SKIPS")))
          (st5 (check-copy st4 env "a skip in the suite fails with --no-skip" vars (list "--child" "strict") 1 (list "PASS=2 FAIL=0 SKIP=1" "skips are not allowed here" "FAILED")))
          (st6 (check-copy st5 env "a skip in the suite fails with ALIEN_REQUIRE_WINE" (cons (cons "ALIEN_REQUIRE_WINE" "1") vars) (list "--child" "skip") 1 (list "skips are not allowed here" "FAILED"))))
-    (check-copy st6 env "a suite with a failure fails" nil (list "--child" "fail") 1 (list "PASS=1 FAIL=1 SKIP=" "FAILED"))))
+    (check-copy st6 env "a suite with a failure fails" (list (cons "PATH" (cat (site env) "/plain"))) (list "--child" "fail") 1 (list "PASS=1 FAIL=1 SKIP=1" "FAILED"))))
 
 ;; Check that a suite refuses to start when alien-run is gone, but not when a script has started it as a compiled program. This
 ;; program is such a suite: `env` hides the variable from its parent in the first case.
@@ -642,18 +799,34 @@
 (def- check-supervisor ((st (list i64)) (env h/Env)) -> (list i64) (!io !fs !fs-ro !exec !try)
   (let* ((me (h/env-caller env)) (dir (h/env-dir env)) (hold (list "hold" "x.exe")) (now (list "env" "--default-signal=INT")) (group (append now (list "timeout" "90"))) (vars (stand-ins "server0-0")) (slow (cons (cons "PATH" (cat (site env) "/slow:" (sh/getenv-or "PATH" "/usr/bin:/bin"))) vars))
          (all (lambda ((caller str)) -> bool (and (stops? env caller "0-0") (stops? env caller "1-0") (stops? env caller "124-0") (stops? env caller "2-0") (stops? env caller "0-1") (stops? env caller "0-124"))))
-         (st1 (tally3-check st "without /proc, a prefix is removed exactly when `wineserver -w` succeeds" (all ""))) (st4 (check-ends st1 env vars)))
+         (st1 (tally3-check st "without /proc, a prefix is removed exactly when `wineserver -w` succeeds" (all ""))) (st1b (tally3-check st1 "a prefix with a directory without write permission is removed on stop" (locked-stop-ok env "")))
+         (st1c (tally3-check st1b "a symlink at the prefix path never chmods its target, which stays at 555" (symlink-stop-ok env "")))
+         (st1d (tally3-check st1c "a hard link with mode 400 inside the prefix never chmods its outside link, which stays at 400" (hardlink-stop-ok env "")))
+         (st1e (tally3-check st1d "a prefix with a mode-000 directory is removed on stop, as mode-111 is" (locked000-stop-ok env "")))
+         (st1f (tally3-check st1e "a prefix with three nested locked levels and symlinks to outside is removed, which stays at 555 and 400" (dir-locked-ok env)))
+         (st1g (tally3-check st1f "a dangling symlink at the prefix path is removed on stop" (dangling-stop-ok env ""))) (st4 (check-ends st1g env vars)))
     (if (equal me "") (tally3-skip-reason st4 "the supervisor" "/proc not found")
       (let* ((st5 (check-parents (tally3-check st4 "the supervisor removes a prefix exactly when `wineserver -w` succeeds" (all me)) env))
-             (st6 (h/check-run st5 "the supervisor ends a suite that lost its parent, names the prefix that it keeps, and spares a later process"
+             (st5b (tally3-check st5 "a prefix with a directory without write permission is removed below a supervisor" (locked-stop-ok env me)))
+             (st5c (tally3-check st5b "a symlink at the prefix path never chmods its target below a supervisor, which stays at 555" (symlink-stop-ok env me)))
+             (st5d (tally3-check st5c "a hard link with mode 400 inside the prefix never chmods its outside link below a supervisor, which stays at 400" (hardlink-stop-ok env me)))
+             (st5e (tally3-check st5d "a prefix with a mode-000 directory is removed below a supervisor, as mode-111 is" (locked000-stop-ok env me)))
+             (st5f (tally3-check st5e "a prefix with three nested locked levels and symlinks to outside is removed below a supervisor, which stays at 555 and 400" (dir-locked-ok env)))
+             (st5g (tally3-check st5f "a dangling symlink at the prefix path is removed below a supervisor" (dangling-stop-ok env me)))
+             (st6 (h/check-run st5g "the supervisor ends a suite that lost its parent, names the prefix that it keeps, and spares a later process"
                     (h/run-file env nil 60 (cat dir "/orphan-run") (list "/bin/sh" "-c" (orphan-script) "sh" (h/supervisor-script) (cat dir "/orphan")))))
              (st7 (h/check-run (check-copy st6 env "a runner may leave a helper behind" (cons (cons "WIN64_RUN" "bin/helper") (cdr vars)) (cons "--child" hold) 0 (list "PASS=2"))
                     "a helper in a session of its own survives the suite" (h/run-file env nil 30 (cat dir "/helper-run") (list "/bin/sh" "-c" (helper-script) "sh" (site env) "tmp"))))
              (st8 (check-cancel st7 env "SIGTERM for alien-run" "TERM" "running" vars nil hold)) (st9 (check-cancel st8 env "SIGINT for alien-run" "INT" "running" vars now hold))
              (st10 (check-cancel st9 env "SIGKILL for alien-run" "KILL" "running" vars nil hold)) (st11 (check-cancel st10 env "SIGTERM through timeout" "TERM" "running" vars (list "timeout" "-k" "5" "90") hold))
              (st12 (check-cancel st11 env "SIGTERM before there is a scratch directory" "TERM" "gap" slow nil hold)) (st13 (check-cancel st12 env "SIGINT for the group before there is a scratch directory" "group-INT" "gap" slow group hold))
-             (st14 (check-cancel st13 env "SIGINT for the group as soon as there is a scratch directory" "group-INT" "early" vars group hold)) (st15 (check-cancel st14 env "SIGTERM while compiling" "TERM" "running" vars nil (list "compile"))))
-        (check-left (check-cancel st15 env "SIGTERM keeps the prefix of a server that stays" "TERM" "running" (stand-ins "server0-1") nil hold) env)))))
+             (st14 (check-cancel st13 env "SIGINT for the group as soon as there is a scratch directory" "group-INT" "early" vars group hold)) (st15 (check-cancel st14 env "SIGTERM while compiling" "TERM" "running" vars nil (list "compile")))
+             (st16 (check-cancel st15 env "TERM removes three nested locked levels in the scratch dir and prefix" "TERM" "running" vars nil (list "locked" "x.exe")))
+             (st17 (tally3-check st16 "the locked TERM cleanup leaves outside 0555 and 0400 targets untouched" (locked-outside-ok env)))
+             (st18 (check-cancel st17 env "KILL removes three nested locked levels below the supervisor alone" "KILL" "running" vars nil (list "locked" "x.exe")))
+             (st19 (check-cancel st18 env "a suite without its supervisor removes three nested locked levels alone" "supervisor" "running" vars nil (list "locked" "x.exe")))
+             (st20 (tally3-check st19 "the locked suite and supervisor cleanups leave outside 0555 and 0400 targets untouched" (locked-outside-ok env))))
+        (check-left (check-cancel st20 env "SIGTERM keeps the prefix of a server that stays" "TERM" "running" (stand-ins "server0-1") nil hold) env)))))
 
 ;; Check that processes which commands left in their groups end with the suite, and that a suite whose supervisor is killed fails
 ;; soon and does all of its work.
@@ -665,6 +838,46 @@
          (st5 (tally3-check st4 "a suite without its supervisor stops its Wine server itself" (and gone (s/contains (sh/read-file-or log "") "-w ") (s/contains (sh/read-file-or log "") "-k ")))))
     (check-cancel (check-cancel st5 env "the supervisor while compiling" "supervisor" "running" vars nil (list "compile"))
       env "the supervisor keeps the prefix of a server that stays" "supervisor" "running" (stand-ins "server0-1") nil (list "hold" "x.exe"))))
+
+;; With no runner and no server the suite prefix is "", so a wrapper in WIN64_LINK must get the caller's environment unchanged,
+;; never WINEPREFIX="". With a real non-empty prefix, the wrapper receives that prefix in WINEPREFIX.
+(def- check-nowine-link ((st (list i64)) (env h/Env)) -> (list i64) (!io !fs !fs-ro !exec !actors !try)
+  (let* ((no-prefix (h/make-env "" (h/env-dir env) "" nil (h/env-until env)))
+         (tools (h/make-tools "" "" (list (cat (site env) "/bin/link-strict")) nil "" ""))
+         (vars-ok (equal (h/wine-vars no-prefix tools) nil))
+         (bs (h/builds (list "tiny") "-O1" t))
+         (st1 (h/link-all st no-prefix bs tools))
+         (st2 (tally3-check st1 "with no prefix a wrapper that refuses an empty WINEPREFIX still links" (and vars-ok (fx= (nth 1 st1) (nth 1 st)) (fx= (nth 0 st1) (fx+ (nth 0 st) 2)))))
+         (real-pfx (cat (h/env-dir env) "/real-link-prefix"))
+         (_w (write-file (cat (site env) "/bin/want-prefix") real-pfx))
+         (with-prefix (h/make-env "" (h/env-dir env) real-pfx nil (h/env-until env)))
+         (tools2 (h/make-tools "" "" (list (cat (site env) "/bin/link-need-prefix")) nil "" ""))
+         (st3 (h/link-all st2 with-prefix bs tools2)))
+    (tally3-check st3 "with a real prefix a wrapper receives that WINEPREFIX when linking" (and (fx= (nth 1 st3) (nth 1 st2)) (fx= (nth 0 st3) (fx+ (nth 0 st2) 2))))))
+
+;; The system wineserver fallback is tried last when /usr/bin is on PATH, and skipped when /usr/bin is absent or
+;; ALIEN_WIN64_NO_SYS_WINESERVER=1. ALIEN_WIN64_SYS_ROOT points at a fake sysroot so every branch is tested on any host.
+(def- check-wineserver ((st (list i64)) (env h/Env)) -> (list i64) (!io !fs-ro !exec !try)
+  (let* ((here (site env)) (sys (cat here "/sysroot")) (probe (list "--child" "probe"))
+         (st1 (check-copy st env "the system wineserver fallback is found when /usr/bin is on PATH"
+                (list (cons "WIN64_RUN" "solo/wine") (cons "WIN64_LINK" "bin/link") (cons "PATH" (cat sys "/usr/bin:" here "/plain")) (cons "ALIEN_WIN64_SYS_ROOT" sys)) probe 0
+                (list (cat "server=" sys "/usr/lib/wine/wineserver
+"))))
+         (st2 (check-copy st1 env "ALIEN_WIN64_NO_SYS_WINESERVER skips the system wineserver fallback even with /usr/bin on PATH"
+                (list (cons "WIN64_RUN" "solo/wine") (cons "WIN64_LINK" "bin/link") (cons "PATH" (cat sys "/usr/bin:" here "/plain")) (cons "ALIEN_WIN64_SYS_ROOT" sys) (cons "ALIEN_WIN64_NO_SYS_WINESERVER" "1")) probe 0
+                (list "server=
+" "missing=wineserver beside the runner or on PATH
+")))
+         (st3 (check-copy st2 env "wineserver on PATH wins over the system wineserver fallback"
+                (list (cons "WIN64_RUN" "solo/wine") (cons "WIN64_LINK" "bin/link") (cons "PATH" (cat here "/bin:" sys "/usr/bin:" here "/plain")) (cons "ALIEN_WIN64_SYS_ROOT" sys)) probe 0
+                (list (cat "server=" here "/bin/wineserver
+"))))
+         (st4 (check-copy st3 env "the system wineserver fallback is not used when /usr/bin is absent from PATH"
+                (list (cons "WIN64_RUN" "solo/wine") (cons "WIN64_LINK" "bin/link") (cons "PATH" (cat here "/plain")) (cons "ALIEN_WIN64_SYS_ROOT" sys)) probe 0
+                (list "server=
+" "missing=wineserver beside the runner or on PATH
+"))))
+    st4))
 
 ;; ---- Supervisor of a suite that starts its commands itself ----
 
@@ -1007,7 +1220,8 @@
          (st4 (tally3-check st3a "the program check sees a cut, a C runtime, and bad sizes, alignments and entry points" (exe-check-ok)))
          (st4 (tally3-check st4 "the program check sees each fault of the headers and sections by itself" (image-check-ok)))
          (st5 (tally3-check st4 "only CI=true keeps a missing Windows tool a skip under ALIEN_NO_SKIP" (policy-ok (policy-rows))))
-         (st6 (tally3-check st5 "one suite gets four compilers, beside other suites two" (jobs-ok (jobs-rows))))
+         (st5b (tally3-check st5 "CI=true alone allows a harness skip but not a legacy one" (and (not (h/skips-fatal? nil "" "" "true")) (not (h/skips-fatal? nil "" "" "yes")) (wine-skips-fail-p nil "" "" "true") (wine-skips-fail-p nil "" "" "yes"))))
+         (st6 (tally3-check st5b "one suite gets four compilers, beside other suites two" (jobs-ok (jobs-rows))))
          (st7 (tally3-check st6 "the stand-ins can be made" (fx= (make-site env) 0))))
     st7))
 
@@ -1029,11 +1243,12 @@
     (list 0 0 0)
     (check-guard-files (list 0 0 0) env nil (guard-file-rows nil))))
 
-;; Middle part of the guarded suite: stray sessions and an early parent loss.
+;; Middle part of the guarded suite: stray sessions, early parent loss and locked-dir cleanup.
 (def- shard-guards-c ((env h/Env)) -> (list i64) (!io !fs !fs-ro !exec !try)
   (if (equal (h/env-caller env) "")
     (list 0 0 0)
-    (check-guard-early (check-guard-end (check-guard-end (list 0 0 0) env "a process that one look misses" "none" 0 (stand-ins "server0-0") (list "/bin/sh" "-c" ": >bin/late; exec \"$@\"" "sh") (list "guard-probe" "pass") "late\n-k DIR-wine\n-w DIR-wine\nrm DIR-wine\nrm DIR\n") env "a later process with the number of one that ended" "none" 0 (stand-ins "server0-0") (list "/bin/sh" "-c" "sleep 600 >/dev/null 2>&1 & echo $! >bin/foreign; exec \"$@\"" "sh") (list "guard-probe" "pass") "-k DIR-wine\n-w DIR-wine\nrm DIR-wine\nrm DIR\n") env)))
+    (let* ((st1 (check-guard-early (check-guard-end (check-guard-end (list 0 0 0) env "a process that one look misses" "none" 0 (stand-ins "server0-0") (list "/bin/sh" "-c" ": >bin/late; exec \"$@\"" "sh") (list "guard-probe" "pass") "late\n-k DIR-wine\n-w DIR-wine\nrm DIR-wine\nrm DIR\n") env "a later process with the number of one that ended" "none" 0 (stand-ins "server0-0") (list "/bin/sh" "-c" "sleep 600 >/dev/null 2>&1 & echo $! >bin/foreign; exec \"$@\"" "sh") (list "guard-probe" "pass") "-k DIR-wine\n-w DIR-wine\nrm DIR-wine\nrm DIR\n") env)))
+      (check-guard-end st1 env "TERM removes three nested locked levels in a guarded suite" "TERM" 143 (stand-ins "stay-although-asked") nil (list "guard-locked") "-k DIR-wine\n-w DIR-wine\nrm DIR-wine\nrm DIR\n"))))
 
 ;; First part of ending by signals.
 (def- shard-guards-d ((env h/Env)) -> (list i64) (!io !fs !fs-ro !exec !actors !try)
@@ -1064,7 +1279,7 @@
         ((equal name "launch") (if (fx= (make-site env) 0) (check-launch (list 0 0 0) env) (tally3-check (list 0 0 0) "the stand-ins can be made" nil)))
         ((equal name "commands") (if (fx= (make-site env) 0) (check-commands (list 0 0 0) env) (tally3-check (list 0 0 0) "the stand-ins can be made" nil)))
         ((equal name "messages") (if (fx= (make-site env) 0) (check-messages (list 0 0 0) env) (tally3-check (list 0 0 0) "the stand-ins can be made" nil)))
-        ((equal name "tools") (if (fx= (make-site env) 0) (check-tools (list 0 0 0) env) (tally3-check (list 0 0 0) "the stand-ins can be made" nil)))
+        ((equal name "tools") (if (fx= (make-site env) 0) (check-wineserver (check-tools (list 0 0 0) env) env) (tally3-check (list 0 0 0) "the stand-ins can be made" nil)))
         ((equal name "supervisor") (if (fx= (make-site env) 0) (check-supervisor (list 0 0 0) env) (tally3-check (list 0 0 0) "the stand-ins can be made" nil)))
         ((equal name "guards-a") (if (fx= (make-site env) 0) (shard-guards-a env) (tally3-check (list 0 0 0) "the stand-ins can be made" nil)))
         ((equal name "guards-b") (if (fx= (make-site env) 0) (shard-guards-b env) (tally3-check (list 0 0 0) "the stand-ins can be made" nil)))
@@ -1072,7 +1287,7 @@
         ((equal name "guards-d") (if (fx= (make-site env) 0) (shard-guards-d env) (tally3-check (list 0 0 0) "the stand-ins can be made" nil)))
         ((equal name "guards-e") (if (fx= (make-site env) 0) (shard-guards-e env) (tally3-check (list 0 0 0) "the stand-ins can be made" nil)))
         ((equal name "guards-f") (if (fx= (make-site env) 0) (shard-guards-f env) (tally3-check (list 0 0 0) "the stand-ins can be made" nil)))
-        ((equal name "programs") (if (fx= (make-site env) 0) (check-programs (list 0 0 0) env tools) (tally3-check (list 0 0 0) "the stand-ins can be made" nil)))
+        ((equal name "programs") (if (fx= (make-site env) 0) (check-nowine-link (check-programs (list 0 0 0) env tools) env) (tally3-check (list 0 0 0) "the stand-ins can be made" nil)))
         (t (progn (print (cat "unknown shard " name)) (list 1 1 0)))))
 
 ;; Run one shard below its own supervisor and print its counts for the parent.
