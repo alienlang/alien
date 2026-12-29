@@ -336,7 +336,10 @@
                (target (fxshl 1 max-bits)))
           (cond
             ((or (fx= m 0) (fx> m target)) (u8-vec-make n 0))
-            ((fx= m 1) (u8-vec-set (u8-vec-make n 0) (fxand (i64-vec-ref raw 0) 65535) 1))
+            ((fx<= m 2)
+             ;; One or two active symbols always have length one, regardless of frequency.
+             (let (((out !u8-vec) (u8-vec-set (u8-vec-make n 0) (fxand (i64-vec-ref raw 0) 65535) 1)))
+               (if (fx= m 1) out (u8-vec-set out (fxand (i64-vec-ref raw 1) 65535) 1))))
             (t
              (let* ((all (i64-vec-ref raw (fx+ n 1)))
                     (leaves (if (fx<= m 24) (sort-small! raw 1 1 m) (sort-large! raw m 16 all)))

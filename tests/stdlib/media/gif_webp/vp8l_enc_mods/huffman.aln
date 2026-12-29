@@ -15,6 +15,15 @@
                           (if (fx> l 0) (fx+ ksum (fxshl 1 (fx- 7 l))) ksum)
                           (if (fx> l 0) (fx+ act 1) act)))))
 
+  ;; Tiny alphabets must keep their original symbol positions, even with gaps and a sliced histogram.
+  (def- tiny-tree-lengths? () -> bool
+    (let* ((hist (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-make 603 0) 2 100) 3 17) 602 -4))
+           (want (u8-vec-set (u8-vec-make 600 0) 0 1))
+           (one (weh/build-code-lengths hist 3 600 1))
+           (two (weh/build-code-lengths (i32-vec-set hist 602 1073741824) 3 600 1)))
+      (and (equal (bytes-from-tvec want 0 600) (bytes-from-tvec one 0 600))
+           (equal (bytes-from-tvec (u8-vec-set want 599 1) 0 600) (bytes-from-tvec two 0 600)))))
+
   ;; Tests 1-symbol Normal (s=256), gapped {l[0]=1, l[260]=1}, equal-length-with-repeats (256x8) CL Kraft completeness,
   ;; 61-bit log2-q8 overflow bounds, and unsatisfiable build-code-lengths termination.
   (def w9-huff-oracle-tests () -> bool
@@ -45,5 +54,6 @@
            (bcl-zero? (lambda ((mb i64)) -> bool
                         (let ((v (weh/build-code-lengths f5 0 5 mb)))
                           (and (fx= (u8-vec-len v) 5) (fx= (u8-vec-ref v 0) 0))))))
-      (and ok-sing ok-gap ok-eq8 ok-log2 (funcall bcl-zero? 2) (funcall bcl-zero? 0) (funcall bcl-zero? 16))))
+      (and ok-sing ok-gap ok-eq8 ok-log2 (tiny-tree-lengths?)
+           (funcall bcl-zero? 2) (funcall bcl-zero? 0) (funcall bcl-zero? 16))))
 )

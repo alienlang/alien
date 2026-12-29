@@ -93,19 +93,17 @@
   (def- be32 ((s str) (p i64)) -> i64 (bytes-u32be-at s p))
 
   ;; Little-endian unsigned 16-bit integer at s[p..p+2).
-  (def- le16 ((s str) (p i64)) -> i64 (fxor (byte s p) (fxshl (byte s (fx+ p 1)) 8)))
+  (def- le16 ((s str) (p i64)) -> i64 (bytes-u16-at s p))
 
-  ;; Little-endian unsigned 24-bit integer at s[p..p+3).
-  (def- le24 ((s str) (p i64)) -> i64 (fxor (le16 s p) (fxshl (byte s (fx+ p 2)) 16)))
+  ;; VP8X fields always have a preceding byte; read the word ending with the field.
+  (def- le24 ((s str) (p i64)) -> i64 (fxshr (bytes-u32-at s (fx- p 1)) 8))
 
   ;; Little-endian unsigned 32-bit integer at s[p..p+4).
-  (def- le32 ((s str) (p i64)) -> i64
-    (fxor (fxor (byte s p) (fxshl (byte s (fx+ p 1)) 8))
-          (fxor (fxshl (byte s (fx+ p 2)) 16) (fxshl (byte s (fx+ p 3)) 24))))
+  (def- le32 ((s str) (p i64)) -> i64 (bytes-u32-at s p))
 
   ;; Signed 32-bit little-endian integer at s[p..p+4).
   (def- le32s ((s str) (p i64)) -> i64
-    (let ((u (le32 s p))) (if (fx>= u 2147483648) (fx- u 4294967296) u)))
+    (fx- (fxxor (le32 s p) 2147483648) 2147483648))
 
   ;; Restores file order for the IDAT spans collected during container traversal.
   (def- (restore-span-order a) ((xs (list a)) (out (list a))) -> (list a)
@@ -144,10 +142,10 @@
   ;; Parses VP8 keyframe dimensions (w, h), returning (-1, -1) on invalid keyframe header.
   (def- vp8-parse-dims ((data str) (s0 i64) (e0 i64)) -> (values i64 i64)
     (if (or (fx< (fx- e0 s0) 10) (not (fx= (fxand (byte data s0) 1) 0))
-            (not (fx= (byte data (fx+ s0 3)) 157)) (not (fx= (byte data (fx+ s0 4)) 1))
-            (not (fx= (byte data (fx+ s0 5)) 42)))
+            (not (fx= (le24 data (fx+ s0 3)) 2752925))) ; VP8 start code: 9d 01 2a
       (values -1 -1)
-      (values (fxand (le16 data (fx+ s0 6)) 16383) (fxand (le16 data (fx+ s0 8)) 16383))))
+      (let ((dims (le32 data (fx+ s0 6))))
+        (values (fxand dims 16383) (fxand (fxshr dims 16) 16383)))))
 
   ;; Parses VP8L header into (w, h, alpha?), returning (0, 0, nil) on bad sig/len or (-1, 0, nil) on bad version.
   (def- vp8l-parse-dims ((data str) (s0 i64) (e0 i64)) -> (values i64 i64 bool)
@@ -196,23 +194,19 @@
 
   ;; True iff (ct, bd) is a valid PNG color-type / bit-depth pair per ISO/IEC 15948.
   (def- png-valid-ct-bd? ((ct i64) (bd i64)) -> bool
-    (cond
-      ((fx= ct 0) (or (fx= bd 1) (fx= bd 2) (fx= bd 4) (fx= bd 8) (fx= bd 16)))
-      ((fx= ct 2) (or (fx= bd 8) (fx= bd 16)))
-      ((fx= ct 3) (or (fx= bd 1) (fx= bd 2) (fx= bd 4) (fx= bd 8)))
-      ((fx= ct 4) (or (fx= bd 8) (fx= bd 16)))
-      ((fx= ct 6) (or (fx= bd 8) (fx= bd 16)))
-      (t nil)))
+    (and (fx<= ct 6) (fx<= bd 16)
+         (not (fx= (fxand (fxshl 1 bd)
+                    (cond
+                      ((fx= ct 0) 65814) ; 1, 2, 4, 8, 16
+                      ((fx= ct 3) 278)   ; 1, 2, 4, 8
+                      ((fx= (fxand ct 1) 0) 65792) ; 8, 16
+                      (t 0))) 0))))
 
-  ;; True iff byte b is an ASCII letter (A-Z or a-z) per ISO/IEC 15948 section 5.3.
-  (def- png-ascii-alpha? ((b i64)) -> bool (or (and (fx>= b 65) (fx<= b 90)) (and (fx>= b 97) (fx<= b 122))))
-
-  ;; True iff the 4-byte PNG chunk type at data[off..off+4) consists strictly of ASCII letters.
-  (def- png-chunk-type-ok? ((data str) (off i64)) -> bool
-    (and (png-ascii-alpha? (byte data off)) (png-ascii-alpha? (byte data (fx+ off 1)))
-         (png-ascii-alpha? (byte data (fx+ off 2))) (png-ascii-alpha? (byte data (fx+ off 3)))))
-
-  ;; Header-only media-probe across PNG, JPEG, WebP, GIF, and BMP
+  ;; All four tag bytes must be ASCII letters. Clear the case bit, then test 'A'..'Z' in parallel.
+  (def- png-chunk-type-ok? ((tag i64)) -> bool
+    (let ((upper (fxand tag 3755991007))) ; 0xdfdfdfdf
+      (and (fx= (fxand upper 2155905152) 0) ; 0x80808080
+           (fx= (fxand (fxxor (fx+ upper 1061109567) (fx+ upper 623191333)) 2155905152) 2155905152)))) ; +0x3f / +0x25
 
   ;; Finds the first eXIf after the first IDAT by chunk lengths alone, as exif-png-orientation does; 0 when none.
   ;; A broken chunk, the chunk cap, or spent work also yields 0: this walk never turns a readable header into an error.
@@ -238,29 +232,28 @@
                 (off (fx+ pos 8)) (nxt (fx+ (fx+ off clen) 4)))
            (cond
              ((or (fx< clen 0) (fx> clen 2147483647) (fx> nxt n)) (err-r "tile: truncated PNG chunk"))
-             ((not (png-chunk-type-ok? data (fx+ pos 4))) (err-r "tile: invalid PNG chunk type"))
+             ((not (png-chunk-type-ok? tag)) (err-r "tile: invalid PNG chunk type"))
              ((fx= tag 1229472850) (err-r "tile: duplicate PNG IHDR chunk"))
-             ((fx= tag 1229278788) (res/Ok (cons has-trns ori)))
-             ((fx= tag 1229209940)
-              (res/Ok (cons has-trns (if (and late (fx= ori 0)) (probe-png-late-exif data n nxt (fx+ chunks 1) (fx- rw 12)) ori))))
-             ((fx= tag 1951551059)
-              (probe-png-chunks data n late nxt ct (or has-trns (if (fx= ct 3) (fx> clen 0) t)) ori (fx+ chunks 1) (fx- rw 12)))
-             ((and (fx= tag 1700284774) (fx= ori 0))
-              (probe-png-chunks data n late nxt ct has-trns (tiff-ori data off clen) (fx+ chunks 1) (fx- rw 12)))
-             ((and (fx= (fxand (fxshr tag 24) 32) 0) (not (fx= tag 1347179589)))
+             ((or (fx= tag 1229278788) (fx= tag 1229209940))
+              (res/Ok (cons has-trns (if (and late (fx= ori 0) (fx= tag 1229209940))
+                                       (probe-png-late-exif data n nxt (fx+ chunks 1) (fx- rw 12)) ori))))
+             ((and (fx= (fxand tag 536870912) 0) (not (fx= tag 1347179589)))
               (err-r "tile: unknown critical PNG chunk"))
-             (t (probe-png-chunks data n late nxt ct has-trns ori (fx+ chunks 1) (fx- rw 12))))))))
+             (t (probe-png-chunks data n late nxt ct
+                  (or has-trns (and (fx= tag 1951551059) (or (not (fx= ct 3)) (fx> clen 0))))
+                  (if (and (fx= tag 1700284774) (fx= ori 0)) (tiff-ori data off clen) ori)
+                  (fx+ chunks 1) (fx- rw 12))))))))
 
   ;; Probes PNG header (IHDR + pre-IDAT tRNS + first eXIf, before IEND with late, else before IDAT) returning pinned
   ;; (channels, bit-depth) descriptor.
   (def- probe-png ((data str) (n i64) (lim TileLimits) (late bool)) -> (res/Result MediaProbe str)
     (if (or (fx< n 33) (not (fx= (be32 data 12) 1229472850)) (not (fx= (be32 data 8) 13)))
       (err-r "tile: invalid PNG IHDR header")
-      (let ((w (be32 data 16)) (h (be32 data 20)) (bd (byte data 24))
-            (ct (byte data 25)) (cm (byte data 26)) (fm (byte data 27)) (im (byte data 28)))
+      (let* ((w (be32 data 16)) (h (be32 data 20)) (mode (be32 data 24)) (im (byte data 28))
+             (bd (fxshr mode 24)) (ct (fxand (fxshr mode 16) 255)))
         (cond
           ((not (dims-in-lim? w h lim)) (err-r "tile: PNG dimensions out of bounds"))
-          ((or (not (png-valid-ct-bd? ct bd)) (not (fx= cm 0)) (not (fx= fm 0)) (not (or (fx= im 0) (fx= im 1))))
+          ((or (not (png-valid-ct-bd? ct bd)) (not (fx= (fxand mode 65535) 0)) (fx> im 1))
            (err-r "tile: invalid PNG IHDR parameters"))
           (t (let ((cr (probe-png-chunks data n late 33 ct nil 0 1 (tilelimits-max-work lim))))
                (if (res/err-p cr) (re-err cr)
@@ -279,13 +272,17 @@
                  ((fx= b 0) (values -2 pos rw1))
                  (t (values b (fx+ pos 1) rw1)))))))
 
+  ;; Returns the probe collected either at SOS/EOI or at the end of a header-only input.
+  (def- jpeg-probe-result ((w i64) (h i64) (nf-fl i64) (ori i64)) -> (res/Result MediaProbe str)
+    (if (fx> w 0)
+      (res/Ok (make-mediaprobe 'jpeg w h (fxand nf-fl 15) 8 nil (not (fx= (fxand nf-fl 16) 0)) (if (fx> ori 0) ori 1)))
+      (err-r "tile: missing JPEG SOF header")))
+
   ;; Scans pre-SOS JPEG markers for SOF0/SOF1/SOF2 and first APP1 EXIF orientation (nf-fl packs nf|(prog<<4)).
   (def- probe-jpeg-loop ((data str) (n i64) (pos i64) (lim TileLimits)
                          (w i64) (h i64) (nf-fl i64) (ori i64) (segs i64) (rw i64)) -> (res/Result MediaProbe str)
     (cond
-      ((fx>= pos n)
-       (if (fx> w 0) (res/Ok (make-mediaprobe 'jpeg w h (fxand nf-fl 15) 8 nil (not (fx= (fxand nf-fl 16) 0)) (if (fx> ori 0) ori 1)))
-         (err-r "tile: missing JPEG SOF header")))
+      ((fx>= pos n) (jpeg-probe-result w h nf-fl ori))
       ((fx< rw 1) (err-budget 0))
       ((not (fx= (byte data pos) 255)) (err-r "tile: expected JPEG marker prefix 0xFF"))
       (t (bind ((mk i64) (p1 i64) (left i64)) (probe-jpg-skip-ff data n (fx+ pos 1) (fx- rw 1))
@@ -295,9 +292,7 @@
                ((fx= mk -1) (err-r "tile: unexpected end of JPEG header"))
                ((fx= mk -2) (err-r "tile: invalid JPEG marker"))
                ((fx< rw1 0) (err-budget 0))
-               ((or (fx= mk 217) (fx= mk 218))
-                (if (fx> w 0) (res/Ok (make-mediaprobe 'jpeg w h (fxand nf-fl 15) 8 nil (not (fx= (fxand nf-fl 16) 0)) (if (fx> ori 0) ori 1)))
-                  (err-r "tile: missing JPEG SOF header")))
+               ((or (fx= mk 217) (fx= mk 218)) (jpeg-probe-result w h nf-fl ori))
                ((fx= mk 216) (err-r "tile: duplicate JPEG SOI marker"))
                ((or (and (fx>= mk 208) (fx<= mk 215)) (fx= mk 1))
                 (probe-jpeg-loop data n p1 lim w h nf-fl ori segs rw1))
@@ -323,11 +318,12 @@
                                        ((not (or (fx= snf 1) (fx= snf 3) (fx= snf 4))) (err-r "tile: unsupported JPEG component count"))
                                        ((not (fx= (fx- end off) (fx+ 6 (fx* 3 snf)))) (err-r "tile: invalid JPEG SOF length"))
                                        (t (probe-jpeg-loop data n end lim sw sh (fxor snf (if (fx= mk 194) 16 0)) ori (fx+ segs 1) rw2)))))))
-                             ((and (fx= mk 225) (fx= ori 0) (fx<= segs 256) (fx<= end 1048576)
-                                   (fx>= (fx- end off) 6) (fx= (be32 data off) 1165519206) (fx= (be16 data (fx+ off 4)) 0))
-                              (let ((r (jcol/parse-exif-orientation data off end)))
-                                (probe-jpeg-loop data n end lim w h nf-fl (if (fx> r 0) r -1) (fx+ segs 1) rw2)))
-                             (t (probe-jpeg-loop data n end lim w h nf-fl ori (fx+ segs 1) rw2))))))))))))))
+                             (t (let ((ori1 (if (and (fx= mk 225) (fx= ori 0) (fx<= segs 256) (fx<= end 1048576)
+                                                     (fx>= (fx- end off) 6) (fx= (be32 data off) 1165519206)
+                                                     (fx= (be16 data (fx+ off 4)) 0))
+                                               (let ((r (jcol/parse-exif-orientation data off end))) (if (fx> r 0) r -1))
+                                               ori)))
+                                  (probe-jpeg-loop data n end lim w h nf-fl ori1 (fx+ segs 1) rw2)))))))))))))))
 
   ;; Refusal of an animated file, for thumbnails or for regions, which take no ALPH plane either.
   (def- still-only-err ((thumb? bool)) -> (res/Result WebpChunk str)
@@ -359,24 +355,21 @@
                                   (not (and (fx= tag 1448097824)
                                             (fx= pos (let ((n (le32 data (fx+ ch 4)))) (fx+ (fx+ ch 8) (fx+ n (fxand n 1))))))))))
               (err-r "tile: invalid WebP ALPH chunk placement or flag"))
-             ((and region? (fx= tag 1095520328))
-              (webp-walk-vp8x data riff-end nxt cw pos anim t kind s0 e0 ori nc rw1))
-             ((or (fx= tag 1448097824) (fx= tag 1448097868))
-              (let ((is-vp8 (fx= tag 1448097824)))
-                (cond
-                  ((and region? (not (eq kind 'none))) (err-r "tile: duplicate WebP image chunk"))
-                  (region? (webp-walk-vp8x data riff-end nxt cw ch anim t (if is-vp8 'vp8 'vp8l) off end ori nc rw1))
-                  (is-vp8
-                   (bind ((iw i64) (ih i64)) (vp8-parse-dims data off end)
-                     (if (or (fx< iw 0) (and (not anim) (or (not (fx= iw cw)) (not (fx= ih ch)))))
-                       (err-r "tile: invalid WebP VP8 keyframe header")
-                       (webp-walk-vp8x data riff-end nxt cw ch anim nil (if (eq kind 'none) 'vp8 kind) s0 e0 ori nc rw1))))
-                  (t (bind ((iw i64) (ih i64) (_al bool)) (vp8l-parse-dims data off end)
-                       (if (or (fx<= iw 0) (and (not anim) (or (not (fx= iw cw)) (not (fx= ih ch)))))
-                         (err-r "tile: invalid WebP VP8L header")
-                         (webp-walk-vp8x data riff-end nxt cw ch anim nil (if (eq kind 'none) 'vp8l kind) s0 e0 ori nc rw1)))))))
-             (t (let ((o1 (if (and (fx= ori 0) (fx= tag 1163413830)) (webp-exif-ori data off clen) ori)))
-                  (webp-walk-vp8x data riff-end nxt cw ch anim region? kind s0 e0 o1 nc rw1))))))))
+             (t (let* ((is-vp8 (fx= tag 1448097824)) (image? (or is-vp8 (fx= tag 1448097868)))
+                       (first? (eq kind 'none))
+                       (msg (cond
+                              ((not image?) "")
+                              (region? (if first? "" "tile: duplicate WebP image chunk"))
+                              (t (bind ((iw i64) (ih i64) (_al bool)) (webp-picture-info data off end is-vp8)
+                                   (if (or (fx< iw (if is-vp8 0 1)) (and (not anim) (or (not (fx= iw cw)) (not (fx= ih ch)))))
+                                     (if is-vp8 "tile: invalid WebP VP8 keyframe header" "tile: invalid WebP VP8L header") ""))))))
+                  (if (fx> (len msg) 0) (err-r msg)
+                    (let ((keep-span? (and region? image?))
+                          (k1 (if (and first? image?) (if is-vp8 'vp8 'vp8l) kind))
+                          (ch1 (if (and region? (fx= tag 1095520328)) pos ch))
+                          (o1 (if (and (fx= ori 0) (fx= tag 1163413830)) (webp-exif-ori data off clen) ori)))
+                      (webp-walk-vp8x data riff-end nxt cw ch1 anim region? k1
+                                     (if keep-span? off s0) (if keep-span? end e0) o1 nc rw1))))))))))
 
   ;; Probes WebP RIFF container (VP8 /VP8L/VP8X); VP8X reserved-field checks match lib/webp.aln (stricter than RFC 9649).
   (def- probe-webp ((data str) (n i64) (lim TileLimits)) -> (res/Result MediaProbe str)
@@ -387,18 +380,14 @@
           (err-r "tile: invalid WebP RIFF size")
           (let* ((tag (be32 data 12)) (clen (le32 data 16)) (cend (fx+ 20 clen)))
             (cond
-              ((fx= tag 1448097824)
-               (if (fx> cend riff-end) (err-r "tile: invalid WebP VP8 keyframe header")
-                 (bind ((w i64) (h i64)) (vp8-parse-dims data 20 cend)
-                   (cond ((fx< w 0) (err-r "tile: invalid WebP VP8 keyframe header"))
-                         ((not (dims-in-lim? w h lim)) (err-r "tile: WebP dimensions out of bounds"))
-                         (t (res/Ok (make-mediaprobe 'webp-vp8 w h 3 8 nil nil 1)))))))
-              ((fx= tag 1448097868)
-               (if (fx> cend riff-end) (err-r "tile: invalid WebP VP8L header")
-                 (bind ((w i64) (h i64) (alpha bool)) (vp8l-parse-dims data 20 cend)
-                   (cond ((fx<= w 0) (err-r "tile: invalid WebP VP8L header"))
-                         ((not (dims-in-lim? w h lim)) (err-r "tile: WebP dimensions out of bounds"))
-                         (t (res/Ok (make-mediaprobe 'webp-ll w h (if alpha 4 3) 8 nil nil 1)))))))
+              ((or (fx= tag 1448097824) (fx= tag 1448097868))
+               (let* ((vp8? (fx= tag 1448097824))
+                      (msg (if vp8? "tile: invalid WebP VP8 keyframe header" "tile: invalid WebP VP8L header")))
+                 (if (fx> cend riff-end) (err-r msg)
+                   (bind ((w i64) (h i64) (alpha bool)) (webp-picture-info data 20 cend vp8?)
+                     (cond ((fx< w (if vp8? 0 1)) (err-r msg))
+                           ((not (dims-in-lim? w h lim)) (err-r "tile: WebP dimensions out of bounds"))
+                           (t (res/Ok (make-mediaprobe (if vp8? 'webp-vp8 'webp-ll) w h (if alpha 4 3) 8 nil nil 1))))))))
               ((fx= tag 1448097880)
                (if (or (not (fx= clen 10)) (fx> cend riff-end)
                        (not (fx= (fxand (byte data 20) 193) 0)) (not (fx= (le24 data 21) 0)))
@@ -429,25 +418,17 @@
   (def- probe-bmp ((data str) (n i64) (lim TileLimits)) -> (res/Result MediaProbe str)
     (if (fx< n 26)
       (err-r "tile: truncated BMP header")
-      (let ((dib (le32 data 14)))
-        (cond
-          ((fx= dib 12)
-           (let ((w (le16 data 18)) (h (le16 data 20)) (bpp (le16 data 24)))
-             (if (or (not (dims-in-lim? w h lim)) (not (fx= (le16 data 22) 1))
-                     (not (or (fx= bpp 1) (fx= bpp 4) (fx= bpp 8) (fx= bpp 24))))
-               (err-r "tile: invalid BMP header")
-               (res/Ok (make-mediaprobe 'bmp w h 3 8 nil nil 1)))))
-          ((and (or (fx= dib 40) (fx= dib 52) (fx= dib 56) (fx= dib 108) (fx= dib 124))
-                (fx<= dib (fx- n 14)))
-           (let* ((w (le32s data 18))
-                  (hr (le32s data 22))
-                  (h (if (fx< hr 0) (fx- 0 hr) hr))
-                  (bpp (le16 data 28)))
-             (if (or (not (dims-in-lim? w h lim)) (not (fx= (le16 data 26) 1))
-                     (not (or (fx= bpp 1) (fx= bpp 4) (fx= bpp 8) (fx= bpp 16) (fx= bpp 24) (fx= bpp 32))))
-               (err-r "tile: invalid BMP header")
-               (res/Ok (make-mediaprobe 'bmp w h (if (fx= bpp 32) 4 3) 8 nil nil 1)))))
-          (t (err-r "tile: unsupported BMP DIB header"))))))
+      (let* ((dib (le32 data 14)) (core? (fx= dib 12)))
+        (if (or core? (and (or (fx= dib 40) (fx= dib 52) (fx= dib 56) (fx= dib 108) (fx= dib 124)) (fx<= dib (fx- n 14))))
+          (let* ((w (if core? (le16 data 18) (le32s data 18)))
+                 (hr (if core? (le16 data 20) (le32s data 22)))
+                 (h (if (fx< hr 0) (fx- 0 hr) hr))
+                 (p (if core? 22 26)) (bpp (le16 data (fx+ p 2))))
+            (if (or (not (dims-in-lim? w h lim)) (not (fx= (le16 data p) 1)) (fx> bpp 32)
+                    (fx= (fxand (fxshl 1 bpp) (if core? 16777490 4311810322)) 0)) ; CORE: 1/4/8/24; INFO also 16/32
+              (err-r "tile: invalid BMP header")
+              (res/Ok (make-mediaprobe 'bmp w h (if (fx= bpp 32) 4 3) 8 nil nil 1))))
+          (err-r "tile: unsupported BMP DIB header")))))
 
   ;; Fast header-only container probe supporting PNG, JPEG, WebP, GIF, and BMP.
   (def media-probe ((data str) (lim TileLimits)) -> (res/Result MediaProbe str)
@@ -475,19 +456,18 @@
     (store-bpp i64)
     (out-bpp i64)
     (out-fmt sym)
-    (has-plte bool)
     (plte u8-vec)
     (plte-n i64)
-    (saw-trns bool)
     (has-trns bool)
     (trns u8-vec)
     (idats (list (pair i64 i64)))
     (idat-cnt i64)
     (rem-work i64))
 
-  ;; Copies n bytes from str s[off..off+n) into fresh u8-vec dst.
-  (def- copy-str-u8 ((s str) (off i64) (n i64) (dst !u8-vec) (i i64)) -> u8-vec
-    (if (fx>= i n) (freeze-u8 dst) (copy-str-u8 s off n (u8-vec-set dst i (byte s (fx+ off i))) (fx+ i 1))))
+  ;; Copies the payload directly; don't allocate a temporary substring.
+  (def- copy-str-u8 ((s str) (off i64) (dst !u8-vec) (i i64)) -> u8-vec
+    (if (fx>= i (u8-vec-len dst)) (freeze-u8 dst)
+      (copy-str-u8 s off (u8-vec-set dst i (byte s (fx+ off i))) (fx+ i 1))))
 
   ;; Verifies chunk CRC-32 over data[pos+4 .. pos+8+clen) against stored CRC at data[pos+8+clen..+4).
   (def- png-crc-ok? ((data str) (pos i64) (clen i64)) -> bool
@@ -495,76 +475,96 @@
           (got (crc32-ieee-str 0 data (fx+ pos 4) (fx+ clen 4))))
       (fx= want got)))
 
-  ;; Immutable context for png-scan-chunks (cuts 14-param tailcalls to 9 params).
-  (struct PngScanC (data str) (n i64) (w i64) (h i64) (ct i64) (lim TileLimits))
+  ;; Immutable scan context: mode holds ct in bits 0..2, scratch cap in 3..29, tail validation in 30.
+  (struct PngScanC (data str) (w i64) (h i64) (mode i64))
 
-  ;; Scans PNG chunks after IHDR collecting PLTE, tRNS, and <= 16,384 IDAT spans while pre-admitting memory and work. fl packs: bit0=has-plte, bit1=saw-trns, bit2=has-trns, bits3..4=idat-st; constructs PngTileHdr once at IEND.
+  ;; One plus the two-bit entry for a validated PNG color type: gray/indexed 1, RGB 3, RGBA 4.
+  (def- png-stream-bpp ((ct i64)) -> i64
+    (fx+ 1 (fxand (fxshr 12320 (fxshl ct 1)) 3)))
+
+  ;; Builds the streaming descriptor once the IEND, IDAT count, and palette have been validated.
+  (def- png-stream-header ((sc PngScanC) (fl i64) (plte u8-vec) (plte-n i64) (trns u8-vec)
+                           (rev-idats (list (pair i64 i64))) (cnt i64) (rem i64)) -> (res/Result PngTileHdr str)
+    (let* ((ct (fxand (pngscanc-mode sc) 7)) (has-trns (not (fx= (fxand fl 4) 0)))
+           (sbpp (png-stream-bpp ct)) (obpp (if (fx= ct 3) (if has-trns 4 3) sbpp))
+           (ofmt (cond ((fx= obpp 1) 'gray8) ((fx= obpp 3) 'rgb8) (t 'rgba8))))
+      (res/Ok (make-pngtilehdr (pngscanc-w sc) (pngscanc-h sc) ct sbpp obpp ofmt plte plte-n has-trns trns
+                               (restore-span-order rev-idats nil) cnt rem))))
+
+  ;; Scans PNG chunks after IHDR. fl packs has-plte, saw-trns, has-trns, and idat-st in bits 0, 1, 2, and 3..4.
   (def- png-scan-chunks ((sc PngScanC) (pos i64) (fl i64) (plte u8-vec) (plte-n i64) (trns u8-vec)
                          (rev-idats (list (pair i64 i64))) (cnt i64) (rw i64)) -> (res/Result PngTileHdr str)
-    (let ((data (pngscanc-data sc)) (n (pngscanc-n sc)) (w (pngscanc-w sc))
-          (h (pngscanc-h sc)) (ct (pngscanc-ct sc)) (lim (pngscanc-lim sc)))
+    (let* ((data (pngscanc-data sc))
+           (n (len data))
+           (w (pngscanc-w sc))
+           (mode (pngscanc-mode sc))
+           (ct (fxand mode 7))
+           (mw (fxand (fxshr mode 3) 134217727))
+           (vt (not (fx= (fxand mode 1073741824) 0))))
       (cond
         ((fx>= pos n) (err-r "tile: PNG missing IEND chunk"))
         ((fx< rw 12) (err-budget 0))
         ((fx> (fx+ pos 12) n) (err-r "tile: truncated PNG chunk"))
-        (t (let* ((clen (be32 data pos)) (tag (be32 data (fx+ pos 4)))
-                  (off (fx+ pos 8)) (end (fx+ off clen)) (nxt (fx+ end 4))
-                  (rw1 (fx- rw 12)) (vt (tilelimits-validate-tail lim))
-                  (has-plte (not (fx= (fxand fl 1) 0))) (idat-st (fxshr fl 3)))
-             (cond
-               ((or (fx< clen 0) (fx> clen 2147483647) (fx> nxt n)) (err-r "tile: truncated PNG chunk"))
-               ((not (png-chunk-type-ok? data (fx+ pos 4))) (err-r "tile: invalid PNG chunk type"))
-               ((fx= tag 1229472850) (err-r "tile: duplicate PNG IHDR chunk"))
-               ((fx= tag 1229278788)
+        (t
+         (let* ((clen (be32 data pos))
+                (tag (be32 data (fx+ pos 4)))
+                (off (fx+ pos 8))
+                (end (fx+ off clen))
+                (nxt (fx+ end 4))
+                (rw1 (fx- rw 12))
+                (has-plte (not (fx= (fxand fl 1) 0)))
+                (idat-st (fxshr fl 3)))
+           (cond
+             ((or (fx< clen 0) (fx> clen 2147483647) (fx> nxt n)) (err-r "tile: truncated PNG chunk"))
+             ((not (png-chunk-type-ok? tag)) (err-r "tile: invalid PNG chunk type"))
+             ((fx= tag 1229472850) (err-r "tile: duplicate PNG IHDR chunk"))
+             ((fx= tag 1229278788)
+              (let ((msg (cond ((not (fx= clen 0)) "tile: invalid PNG IEND length")
+                               ((and vt (not (png-crc-ok? data pos clen))) "tile: invalid PNG IEND CRC")
+                               ((and vt (not (fx= nxt n))) "tile: trailing bytes after PNG IEND")
+                               ((fx<= cnt 0) "tile: PNG missing IDAT chunk")
+                               ((and (fx= ct 3) (not has-plte)) "tile: indexed PNG missing PLTE chunk")
+                               (t ""))))
+                (if (fx> (len msg) 0) (err-r msg) (png-stream-header sc fl plte plte-n trns rev-idats cnt rw1))))
+             ((fx= tag 1229209940)
+              (let ((sbpp (png-stream-bpp ct)))
                 (cond
-                  ((not (fx= clen 0)) (err-r "tile: invalid PNG IEND length"))
-                  ((and vt (not (png-crc-ok? data pos clen))) (err-r "tile: invalid PNG IEND CRC"))
-                  ((and vt (not (fx= nxt n))) (err-r "tile: trailing bytes after PNG IEND"))
-                  ((fx<= cnt 0) (err-r "tile: PNG missing IDAT chunk"))
-                  ((and (fx= ct 3) (not has-plte)) (err-r "tile: indexed PNG missing PLTE chunk"))
-                  (t (let* ((has-trns (not (fx= (fxand fl 4) 0)))
-                            (sbpp (cond ((fx= ct 0) 1) ((fx= ct 2) 3) ((fx= ct 3) 1) (t 4)))
-                            (obpp (cond ((fx= ct 0) 1) ((fx= ct 2) 3) ((fx= ct 3) (if has-trns 4 3)) (t 4)))
-                            (ofmt (cond ((fx= ct 0) 'gray8) ((fx= ct 2) 'rgb8) ((fx= ct 3) (if has-trns 'rgba8 'rgb8)) (t 'rgba8))))
-                       (res/Ok (make-pngtilehdr w h ct sbpp obpp ofmt has-plte plte plte-n
-                                                (not (fx= (fxand fl 2) 0)) has-trns trns (restore-span-order rev-idats nil) cnt rw1))))))
-               ((fx= tag 1229209940)
-                (let ((sbpp (cond ((fx= ct 0) 1) ((fx= ct 2) 3) ((fx= ct 3) 1) (t 4))))
-                  (cond
-                    ((fx= idat-st 2) (err-r "tile: non-contiguous PNG IDAT chunks"))
-                    ((fx>= cnt 16384) (err-r "tile: PNG exceeds 16384 IDAT chunk limit"))
-                    ((not (mtg/tile-png-work-mem-ok? w sbpp (fx+ cnt 1) (tilelimits-max-working-bytes lim)))
-                     (err-budget 1))
-                    ((and vt (fx< rw1 clen)) (err-budget 0))
-                    ((and vt (not (png-crc-ok? data pos clen))) (err-r "tile: invalid PNG IDAT CRC"))
-                    (t (png-scan-chunks sc nxt (fxor (fxand fl 7) 8) plte plte-n trns
-                                        (cons (cons off end) rev-idats) (fx+ cnt 1) (if vt (fx- rw1 clen) rw1))))))
-               ((fx= tag 1347179589)
+                  ((fx= idat-st 2) (err-r "tile: non-contiguous PNG IDAT chunks"))
+                  ((fx>= cnt 16384) (err-r "tile: PNG exceeds 16384 IDAT chunk limit"))
+                  ((not (mtg/tile-png-work-mem-ok? w sbpp (fx+ cnt 1) mw))
+                   (err-budget 1))
+                  ((and vt (fx< rw1 clen)) (err-budget 0))
+                  ((and vt (not (png-crc-ok? data pos clen))) (err-r "tile: invalid PNG IDAT CRC"))
+                  (t (png-scan-chunks sc nxt (fxor (fxand fl 7) 8) plte plte-n trns
+                                      (cons (cons off end) rev-idats) (fx+ cnt 1) (if vt (fx- rw1 clen) rw1))))))
+             ((or (fx= tag 1347179589) (fx= tag 1951551059))
+              (let* ((plte? (fx= tag 1347179589))
+                     (msg
+                       (cond
+                         (plte?
+                          (cond
+                            (has-plte "tile: duplicate PNG PLTE chunk")
+                            ((fx> idat-st 0) "tile: PNG PLTE after IDAT")
+                            ((fx= ct 0) "tile: PLTE forbidden for grayscale PNG")
+                            ((or (fx= clen 0) (fx> clen 768) (not (fx= (fxmod clen 3) 0))) "tile: invalid PNG PLTE length")
+                            (t "")))
+                         ((not (fx= ct 3)) "tile: non-palette PNG tRNS unsupported in streaming mode")
+                         ((not (fx= (fxand fl 2) 0)) "tile: duplicate PNG tRNS chunk")
+                         ((fx> idat-st 0) "tile: PNG tRNS after IDAT")
+                         ((not has-plte) "tile: PNG tRNS before PLTE")
+                         ((fx> clen plte-n) "tile: PNG tRNS exceeds PLTE entries")
+                         (t ""))))
                 (cond
-                  (has-plte (err-r "tile: duplicate PNG PLTE chunk"))
-                  ((fx> idat-st 0) (err-r "tile: PNG PLTE after IDAT"))
-                  ((fx= ct 0) (err-r "tile: PLTE forbidden for grayscale PNG"))
-                  ((or (fx= clen 0) (fx> clen 768) (not (fx= (fxmod clen 3) 0))) (err-r "tile: invalid PNG PLTE length"))
+                  ((fx> (len msg) 0) (err-r msg))
                   ((fx< rw1 clen) (err-budget 0))
-                  ((not (png-crc-ok? data pos clen)) (err-r "tile: invalid PNG PLTE CRC"))
-                  (t (png-scan-chunks sc nxt (fxor fl 1) (copy-str-u8 data off clen (u8-vec-make clen 0) 0)
-                                      (fx/ clen 3) trns rev-idats cnt (fx- rw1 clen)))))
-               ((fx= tag 1951551059)
-                (cond
-                  ((not (fx= ct 3)) (err-r "tile: non-palette PNG tRNS unsupported in streaming mode"))
-                  ((not (fx= (fxand fl 2) 0)) (err-r "tile: duplicate PNG tRNS chunk"))
-                  ((fx> idat-st 0) (err-r "tile: PNG tRNS after IDAT"))
-                  ((not has-plte) (err-r "tile: PNG tRNS before PLTE"))
-                  ((fx> clen plte-n) (err-r "tile: PNG tRNS exceeds PLTE entries"))
-                  ((fx< rw1 clen) (err-budget 0))
-                  ((not (png-crc-ok? data pos clen)) (err-r "tile: invalid PNG tRNS CRC"))
-                  (t (let ((nz (fx> clen 0)))
-                       (png-scan-chunks sc nxt (fxor fl (if nz 6 2)) plte plte-n
-                                        (if nz (copy-str-u8 data off clen (u8-vec-make clen 0) 0) trns)
-                                        rev-idats cnt (if nz (fx- rw1 clen) rw1))))))
-               ((fx= (fxand (fxshr tag 24) 32) 0) (err-r "tile: unknown critical PNG chunk"))
-               (t (png-scan-chunks sc nxt (if (fx= idat-st 1) (fxor (fxand fl 7) 16) fl)
-                                   plte plte-n trns rev-idats cnt rw1))))))))
+                  ((not (png-crc-ok? data pos clen)) (err-r (if plte? "tile: invalid PNG PLTE CRC" "tile: invalid PNG tRNS CRC")))
+                  (t (let* ((nz (fx> clen 0)) (payload (if nz (copy-str-u8 data off (u8-vec-make clen 0) 0) trns)))
+                       (png-scan-chunks sc nxt (fxor fl (cond (plte? 1) (nz 6) (t 2)))
+                                        (if plte? payload plte) (if plte? (fx/ clen 3) plte-n)
+                                        (if plte? trns payload) rev-idats cnt (fx- rw1 clen)))))))
+             ((fx= (fxand tag 536870912) 0) (err-r "tile: unknown critical PNG chunk"))
+             (t (png-scan-chunks sc nxt (if (fx= idat-st 1) (fxor (fxand fl 7) 16) fl)
+                                 plte plte-n trns rev-idats cnt rw1))))))))
 
   ;; Parses PNG header and validates streaming matrix (non-interlaced 8-bit Gray/RGB/Pal8/RGBA).
   (def- png-parse-tile-hdr ((data str) (n i64) (lim TileLimits)) -> (res/Result PngTileHdr str)
@@ -574,17 +574,20 @@
          (err-r "tile: invalid PNG IHDR header"))
         ((fx< rw0 33) (err-budget 0))
         ((not (png-crc-ok? data 8 13)) (err-r "tile: invalid PNG IHDR CRC"))
-        (t (let ((w (be32 data 16)) (h (be32 data 20)) (bd (byte data 24))
-                 (ct (byte data 25)) (cm (byte data 26)) (fm (byte data 27)) (im (byte data 28)))
+        (t (let* ((w (be32 data 16)) (h (be32 data 20)) (mode (be32 data 24)) (im (byte data 28))
+                  (ct (fxand (fxshr mode 16) 255)))
              (cond
                ((not (dims-in-lim? w h lim)) (err-r "tile: PNG dimensions out of bounds"))
                ((not (fx= im 0)) (err-r "tile: interlaced PNG unsupported in streaming mode"))
-               ((not (fx= bd 8)) (err-r "tile: non-8-bit PNG unsupported in streaming mode"))
-               ((or (not (fx= cm 0)) (not (fx= fm 0))) (err-r "tile: invalid PNG compression or filter method"))
+               ((not (fx= (fxshr mode 24) 8)) (err-r "tile: non-8-bit PNG unsupported in streaming mode"))
+               ((not (fx= (fxand mode 65535) 0)) (err-r "tile: invalid PNG compression or filter method"))
                ((fx= ct 4) (err-r "tile: GrayAlpha PNG unsupported in streaming mode"))
                ((not (or (fx= ct 0) (fx= ct 2) (fx= ct 3) (fx= ct 6))) (err-r "tile: unsupported PNG color type"))
                (t (let ((eu (u8-vec-make 0 0)))
-                    (png-scan-chunks (make-pngscanc data n w h ct lim) 33 0 eu 0 eu nil 0 (fx- rw0 33))))))))))
+                    (png-scan-chunks (make-pngscanc data w h
+                                      (fxor ct (fxor (fxshl (tilelimits-max-working-bytes lim) 3)
+                                                     (if (tilelimits-validate-tail lim) 1073741824 0))))
+                                     33 0 eu 0 eu nil 0 (fx- rw0 33))))))))))
 
   ;; Packs palette entries once. RGB needs a zero high byte; RGBA defaults missing alpha to opaque.
   (def- pack-pal ((p u8-vec) (a u8-vec) (ne i64) (i i64) (tab !u8-vec)) -> u8-vec
@@ -608,16 +611,13 @@
       dst
       (let* ((idx (u8-vec-ref buf (fx+ base (fx+ rx i))))
              (p3 (fx* idx 3))
-             (r (u8-vec-ref plte p3))
-             (g (u8-vec-ref plte (fx+ p3 1)))
+             (rg (u8-vec-u16-at plte p3))
              (b (u8-vec-ref plte (fx+ p3 2)))
-             ((d1 !u8-vec) (u8-vec-set dst doff r))
-             ((d2 !u8-vec) (u8-vec-set d1 (fx+ doff 1) g))
-             ((d3 !u8-vec) (u8-vec-set d2 (fx+ doff 2) b)))
-        (if has-trns
-          (let ((a (if (fx< idx (u8-vec-len trns)) (u8-vec-ref trns idx) 255)))
-            (expand-pal-roi buf base plte trns t rx (fx+ i 1) rw (u8-vec-set d3 (fx+ doff 3) a) (fx+ doff 4)))
-          (expand-pal-roi buf base plte trns nil rx (fx+ i 1) rw d3 (fx+ doff 3))))))
+             ((d1 !u8-vec) (if has-trns
+                             (let ((a (if (fx< idx (u8-vec-len trns)) (u8-vec-ref trns idx) 255)))
+                               (u8-vec-set-u32 dst doff (fxor rg (fxor (fxshl b 16) (fxshl a 24)))))
+                             (u8-vec-set (u8-vec-set-u16 dst doff rg) (fx+ doff 2) b))))
+        (expand-pal-roi buf base plte trns has-trns rx (fx+ i 1) rw d1 (fx+ doff (if has-trns 4 3))))))
 
   ;; One inflate step that sets sc input and wo output units of rw aside and lets its blocks use the rest. A block that does not
   ;; fit is tried again with next to nothing set aside, so more work never refuses what less work reads. The last value is the
@@ -1284,19 +1284,13 @@
 
   ;; Validates that a VP8X canvas (cw x ch) matches the enclosed VP8 or VP8L chunk dimensions.
   (def- webp-check-vp8x-dims ((data str) (ck WebpChunk) (cw i64) (ch i64)) -> (res/Result WebpChunk str)
-    (let ((s0 (webpchunk-start ck)) (e0 (webpchunk-end ck)))
-      (if (eq (webpchunk-kind ck) 'vp8)
-        (bind ((iw i64) (ih i64)) (vp8-parse-dims data s0 e0)
-          (cond
-            ((fx< iw 0) (err-r "tile: invalid WebP VP8 keyframe header"))
-            ((and (fx= iw cw) (fx= ih ch)) (res/Ok ck))
-            (t (err-r "tile: VP8X canvas dimension mismatch"))))
-        (bind ((iw i64) (ih i64) (_al bool)) (vp8l-parse-dims data s0 e0)
-          (cond
-            ((fx= iw 0) (err-r "tile: invalid WebP VP8L header"))
-            ((fx< iw 0) (err-r "tile: unsupported VP8L version"))
-            ((and (fx= iw cw) (fx= ih ch)) (res/Ok ck))
-            (t (err-r "tile: VP8X canvas dimension mismatch")))))))
+    (let ((vp8? (eq (webpchunk-kind ck) 'vp8)))
+      (bind ((iw i64) (ih i64) (_al bool)) (webp-picture-info data (webpchunk-start ck) (webpchunk-end ck) vp8?)
+        (cond
+          ((fx< iw 0) (err-r (if vp8? "tile: invalid WebP VP8 keyframe header" "tile: unsupported VP8L version")))
+          ((and (not vp8?) (fx= iw 0)) (err-r "tile: invalid WebP VP8L header"))
+          ((and (fx= iw cw) (fx= ih ch)) (res/Ok ck))
+          (t (err-r "tile: VP8X canvas dimension mismatch"))))))
 
   ;; Locates the unique still VP8 or VP8L chunk inside a WebP RIFF container (rejecting animation, VP8X dim mismatch, and
   ;; ALPH unless alph?).
@@ -1312,8 +1306,8 @@
                  (end (fx+ 20 clen)))
             (cond
               ((or (fx< clen 0) (fx> end riff-end)) (err-r "tile: truncated WebP chunk"))
-              ((fx= tag 1448097824) (res/Ok (make-webpchunk 'vp8 20 end 1 0)))
-              ((fx= tag 1448097868) (res/Ok (make-webpchunk 'vp8l 20 end 1 0)))
+              ((or (fx= tag 1448097824) (fx= tag 1448097868))
+               (res/Ok (make-webpchunk (if (fx= tag 1448097824) 'vp8 'vp8l) 20 end 1 0)))
               ((fx= tag 1448097880)
                (cond
                  ((or (not (fx= clen 10)) (not (fx= (fxand (byte data 20) 193) 0)) (not (fx= (le24 data 21) 0)))
@@ -1382,29 +1376,22 @@
            (vp8-crop-rgba! yuv rx ry rw-px rh (fx+ dx 1) dy
                            (u8-vec-set-u32 dst doff (vp8-yuv->u32 yv uv vv)))))))
 
-  ;; Decodes a VP8 lossy WebP ROI in bounded RAM and returns (Frame . rem-work).
-  (def- decode-webp-vp8-region-rw ((data str) (s0 i64) (e0 i64) (rx i64) (ry i64) (rw-px i64) (rh i64)
-                                   (lim TileLimits)) -> (res/Result (pair mf/Frame i64) str)
-    (bind ((w i64) (h i64)) (vp8-parse-dims data s0 e0)
-      (cond
-        ((fx< w 0) (err-r "tile: invalid WebP VP8 keyframe header"))
-        ((not (dims-in-lim? w h lim)) (err-r "tile: WebP dimensions out of bounds"))
-        ((not (mtg/roi-valid? w h rx ry rw-px rh)) (err-r "tile: ROI out of bounds"))
-        ((not (mtg/roi-admit? rw-px rh 4 (tilelimits-max-roi-pixels lim) (tilelimits-max-roi-bytes lim)))
-         (err-r "tile: ROI exceeds pixel or byte limit"))
-        (t (let* ((mb-w (fx/ (fx+ w 15) 16))
-                  (mb-end (mtg/tile-vp8-mb-end h (fx+ ry rh))))
-             (if (not (mtg/tile-vp8-work-ok? mb-w mb-end (tilelimits-max-working-bytes lim)))
-               (err-budget 1)
-               (let ((yr (vp8t/vp8-decode-yuv-prefix data s0 e0 mb-end (tilelimits-validate-tail lim)
-                                                     (tilelimits-max-work lim))))
-                 (if (res/err-p yr) (re-err yr)
-                   (let* ((pr (ok-get yr)) (yuv (car pr)) (rw1 (cdr pr)) (crop-cost (fxshl (fx* rw-px rh) 2)))
-                     (if (fx< rw1 crop-cost) (err-budget 0)
-                       (let* ((pix (vp8-crop-rgba! yuv rx ry rw-px rh 0 0 (u8-vec-make crop-cost 0)))
-                              (fr (mf/frame-make-packed rw-px rh 'rgba8 pix
-                                                        (mf/frame-limits rw-px rh (fx* rw-px rh) crop-cost))))
-                         (if (res/err-p fr) (re-err fr) (res/Ok (cons (ok-get fr) (fx- rw1 crop-cost)))))))))))))))
+  ;; Wraps a WebP ROI in its packed RGBA frame and returns the remaining work.
+  (def- rgba-region-result ((rw-px i64) (rh i64) (pix u8-vec) (cost i64) (rem i64)) -> (res/Result (pair mf/Frame i64) str)
+    (let ((fr (mf/frame-make-packed rw-px rh 'rgba8 pix (mf/frame-limits rw-px rh (fx* rw-px rh) cost))))
+      (if (res/err-p fr) (re-err fr) (res/Ok (cons (ok-get fr) (fx- rem cost))))))
+
+  ;; Decodes the admitted lossy ROI in bounded RAM and returns (Frame . rem-work).
+  (def- decode-webp-vp8-region-rw ((data str) (s0 i64) (e0 i64) (w i64) (h i64) (rx i64) (ry i64) (rw-px i64) (rh i64)
+                        (cost i64) (lim TileLimits)) -> (res/Result (pair mf/Frame i64) str)
+    (let* ((mb-w (fx/ (fx+ w 15) 16)) (mb-end (mtg/tile-vp8-mb-end h (fx+ ry rh))))
+      (if (not (mtg/tile-vp8-work-ok? mb-w mb-end (tilelimits-max-working-bytes lim)))
+        (err-budget 1)
+        (let ((yr (vp8t/vp8-decode-yuv-prefix data s0 e0 mb-end (tilelimits-validate-tail lim) (tilelimits-max-work lim))))
+          (if (res/err-p yr) (re-err yr)
+            (let* ((pr (ok-get yr)) (yuv (car pr)) (rem (cdr pr)))
+              (if (fx< rem cost) (err-budget 0)
+                (rgba-region-result rw-px rh (vp8-crop-rgba! yuv rx ry rw-px rh 0 0 (u8-vec-make cost 0)) cost rem))))))))
 
   ;; Pre-swizzles 256-entry ARGB palette into little-endian RGBA u32 words for stride-aware VP8L crop sink.
   (def- vp8l-swizzle-pal ((pal i32-vec) (i i64) (out !i64-vec)) -> i64-vec
@@ -1431,34 +1418,47 @@
                 (doff (fxshl (fx+ (fx* dy rw-px) dx) 2)))
            (vp8l-crop-sink! src rpal mode iw rx ry rw-px rh (fx+ dx 1) dy (u8-vec-set-u32 dst doff px))))))
 
-  ;; Decodes a VP8L lossless WebP ROI in bounded RAM and returns (Frame . rem-work).
-  (def- decode-webp-vp8l-region-rw ((data str) (s0 i64) (e0 i64) (rx i64) (ry i64) (rw-px i64) (rh i64)
-                                    (lim TileLimits)) -> (res/Result (pair mf/Frame i64) str)
-    (bind ((w i64) (h i64) (_al bool)) (vp8l-parse-dims data s0 e0)
+  ;; Reports whether the first VP8L transform may expand the index plane.
+  (def- vp8l-may-unbundle? ((data str) (s0 i64) (e0 i64)) -> bool
+    (and (fx< (fx+ s0 5) e0) (not (fx= (fxand (byte data (fx+ s0 5)) 1) 0))))
+
+  ;; Decodes the admitted lossless ROI in bounded RAM and returns (Frame . rem-work).
+  (def- decode-webp-vp8l-region-rw ((data str) (s0 i64) (e0 i64) (w i64) (h i64) (rx i64) (ry i64) (rw-px i64) (rh i64)
+                                    (cost i64) (lim TileLimits)) -> (res/Result (pair mf/Frame i64) str)
+    (let ((may-unbundle (vp8l-may-unbundle? data s0 e0)))
+      (if (not (mtg/tile-vp8l-work-ok? w h may-unbundle (tilelimits-max-working-bytes lim)))
+      (err-budget 1)
+      (let ((tr (wtr/decode-transforms-for-rgba-budget (wh/make-bitinput data (fxshl e0 3))
+                                                       (fxshl (fx+ s0 5) 3) w h 512 16777216 65536
+                                                       (tilelimits-max-work lim))))
+        (if (res/err-p tr) (re-err tr)
+          (let* ((rdb (ok-get tr)) (rd (car rdb)) (rem (cdr (cdr rdb))))
+            (if (fx< rem cost) (err-budget 0)
+              (let* ((pal (wtr/rgbaready-defer-pal rd))
+                     (mode (cond ((fx> (i32-vec-len pal) 0) 2) ((wtr/rgbaready-defer-green rd) 1) (t 0)))
+                     (rpal (if (fx= mode 2) (vp8l-swizzle-pal pal 0 (i64-vec-make 256 0)) (i64-vec-make 0 0)))
+                     (pix (vp8l-crop-sink! (wtr/rgbaready-data rd) rpal mode w rx ry rw-px rh 0 0 (u8-vec-make cost 0))))
+                (rgba-region-result rw-px rh pix cost rem)))))))))
+
+  ;; Reads the WebP picture dimensions and alpha flag for either bitstream.
+  (def- webp-picture-info ((data str) (s0 i64) (e0 i64) (is-vp8 bool)) -> (values i64 i64 bool)
+    (if is-vp8 (bind ((w i64) (h i64)) (vp8-parse-dims data s0 e0) (values w h nil))
+      (vp8l-parse-dims data s0 e0)))
+
+  ;; Validates the header and ROI before dispatching to the lossy or lossless decoder.
+  (def- decode-webp-region-rw ((data str) (s0 i64) (e0 i64) (is-vp8 bool) (rx i64) (ry i64) (rw-px i64) (rh i64)
+                               (lim TileLimits)) -> (res/Result (pair mf/Frame i64) str)
+    (bind ((w i64) (h i64) (_alpha bool)) (webp-picture-info data s0 e0 is-vp8)
       (cond
-        ((fx= w 0) (err-r "tile: invalid WebP VP8L header"))
-        ((fx< w 0) (err-r "tile: unsupported VP8L version"))
+        ((fx< w 0) (err-r (if is-vp8 "tile: invalid WebP VP8 keyframe header" "tile: unsupported VP8L version")))
+        ((and (not is-vp8) (fx= w 0)) (err-r "tile: invalid WebP VP8L header"))
         ((not (dims-in-lim? w h lim)) (err-r "tile: WebP dimensions out of bounds"))
         ((not (mtg/roi-valid? w h rx ry rw-px rh)) (err-r "tile: ROI out of bounds"))
         ((not (mtg/roi-admit? rw-px rh 4 (tilelimits-max-roi-pixels lim) (tilelimits-max-roi-bytes lim)))
          (err-r "tile: ROI exceeds pixel or byte limit"))
-        (t (let ((may-unbundle (and (fx< (fx+ s0 5) e0) (not (fx= (fxand (byte data (fx+ s0 5)) 1) 0)))))
-             (if (not (mtg/tile-vp8l-work-ok? w h may-unbundle (tilelimits-max-working-bytes lim)))
-               (err-budget 1)
-               (let ((tr (wtr/decode-transforms-for-rgba-budget (wh/make-bitinput data (fxshl e0 3))
-                                                                (fxshl (fx+ s0 5) 3) w h 512 16777216 65536
-                                                                (tilelimits-max-work lim))))
-                 (if (res/err-p tr) (re-err tr)
-                   (let* ((rdb (ok-get tr)) (rd (car rdb)) (rw1 (cdr (cdr rdb))) (crop-cost (fxshl (fx* rw-px rh) 2)))
-                     (if (fx< rw1 crop-cost) (err-budget 0)
-                       (let* ((pal (wtr/rgbaready-defer-pal rd))
-                              (mode (cond ((fx> (i32-vec-len pal) 0) 2) ((wtr/rgbaready-defer-green rd) 1) (t 0)))
-                              (rpal (if (fx= mode 2) (vp8l-swizzle-pal pal 0 (i64-vec-make 256 0)) (i64-vec-make 0 0)))
-                              (pix (vp8l-crop-sink! (wtr/rgbaready-data rd) rpal mode w rx ry rw-px rh 0 0
-                                                    (u8-vec-make crop-cost 0)))
-                              (fr (mf/frame-make-packed rw-px rh 'rgba8 pix
-                                                        (mf/frame-limits rw-px rh (fx* rw-px rh) crop-cost))))
-                         (if (res/err-p fr) (re-err fr) (res/Ok (cons (ok-get fr) (fx- rw1 crop-cost)))))))))))))))
+        (t (let ((cost (fxshl (fx* rw-px rh) 2)))
+             (if is-vp8 (decode-webp-vp8-region-rw data s0 e0 w h rx ry rw-px rh cost lim)
+               (decode-webp-vp8l-region-rw data s0 e0 w h rx ry rw-px rh cost lim)))))))
 
   ;; Dispatches WebP region decode (VP8 lossy or VP8L lossless; rejects VP8X+ALPH and animated WebP).
   (def- decode-webp-region ((data str) (n i64) (rx i64) (ry i64) (rw-px i64) (rh i64)
@@ -1466,12 +1466,8 @@
     (let ((ckr (webp-locate-still-chunk data n nil)))
       (if (res/err-p ckr) (re-err ckr)
         (let* ((ck (ok-get ckr)) (s0 (webpchunk-start ck)) (e0 (webpchunk-end ck))
-               (r (if (eq (webpchunk-kind ck) 'vp8)
-                    (decode-webp-vp8-region-rw data s0 e0 rx ry rw-px rh lim)
-                    (decode-webp-vp8l-region-rw data s0 e0 rx ry rw-px rh lim))))
+               (r (decode-webp-region-rw data s0 e0 (eq (webpchunk-kind ck) 'vp8) rx ry rw-px rh lim)))
           (if (res/err-p r) (re-err r) (res/Ok (car (ok-get r))))))))
-
-  ;; Composed thumbnail decode (JPEG 1/2-1/4-1/8 IDCT + PNG/WebP + EXIF orient + ResizeBilinear)
 
   ;; The orientation occupies the low byte; bit 16 records embedded preview pixels.
   (struct ThumbResult (frame mf/Frame) (metadata i64) (orient-applied bool))
@@ -1482,30 +1478,26 @@
   ;; True when the thumbnail came from the embedded preview.
   (def thumbresult-embedded ((x ThumbResult)) -> bool (fx>= (thumbresult-metadata x) 65536))
 
-  ;; Applies optional EXIF orientation (swapping limits for orient 5..8) and ResizeBilinear under remaining rem-work.
-  (def- thumb-finish-frame ((fr0 mf/Frame) (ori-meta i64) (auto-orient bool) (tw i64) (th i64)
-                            (lim TileLimits) (rem-work i64)) -> (res/Result ThumbResult str)
-    (if (fx< rem-work 0)
-      (err-budget 0)
-      (let* ((ori (fxand ori-meta 255)) (mw (tilelimits-max-img-w lim)) (mh (tilelimits-max-img-h lim))
-             (mwb (tilelimits-max-working-bytes lim))
-             (do-ori (and auto-orient (fx> ori 1) (fx<= ori 8)))
-             (swap (and do-ori (fx>= ori 5) (fx<= ori 8)))
-             (flim-ori (mf/frame-limits (if swap mh mw) (if swap mw mh) 67108864 67108864))
-             (ori-work (if do-ori
-                         (fx* (fx* (mf/frame-width fr0) (mf/frame-height fr0))
-                              (mf/format-packed-channels (mf/frame-format fr0)))
-                         0))
-             (fr1-res (if do-ori (mf/frame-orient fr0 ori flim-ori (mf/pipeline-limits mwb rem-work)) (res/Ok fr0))))
-        (if (res/err-p fr1-res) (re-err fr1-res)
-          (let ((fr1 (ok-get fr1-res)) (rw1 (fx- rem-work ori-work)))
-            (cond
-              ((fx< rw1 0) (err-budget 0))
-              ((and (fx= (mf/frame-width fr1) tw) (fx= (mf/frame-height fr1) th))
-               (res/Ok (make-thumbresult fr1 ori-meta do-ori)))
-              (t (let* ((flim-out (mf/frame-limits tw th (tilelimits-max-roi-pixels lim) (tilelimits-max-roi-bytes lim)))
-                        (fr2r (mr/resize-frame fr1 tw th (mr/ResizeBilinear) flim-out (mf/pipeline-limits mwb rw1))))
-                   (if (res/err-p fr2r) (re-err fr2r) (res/Ok (make-thumbresult (ok-get fr2r) ori-meta do-ori)))))))))))
+  (def- thumb-resize-frame ((fr mf/Frame) (ori-meta i64) (turned? bool) (tw i64) (th i64) (lim TileLimits) (rw i64)) -> (res/Result ThumbResult str)
+    (if (fx< rw 0) (err-budget 0)
+      (let ((r (if (and (fx= (mf/frame-width fr) tw) (fx= (mf/frame-height fr) th)) (res/Ok fr)
+                 (mr/resize-frame fr tw th (mr/ResizeBilinear)
+                   (mf/frame-limits tw th (tilelimits-max-roi-pixels lim) (tilelimits-max-roi-bytes lim))
+                   (mf/pipeline-limits (tilelimits-max-working-bytes lim) rw)))))
+        (if (res/err-p r) (re-err r) (res/Ok (make-thumbresult (ok-get r) ori-meta turned?))))))
+
+  ;; Applies optional EXIF orientation before resizing, preserving the error order and work debit.
+  (def- thumb-finish-frame ((fr mf/Frame) (ori-meta i64) (auto-orient bool) (tw i64) (th i64)
+                            (lim TileLimits) (rw i64)) -> (res/Result ThumbResult str)
+    (if (fx< rw 0) (err-budget 0)
+      (let ((ori (fxand ori-meta 255)))
+        (if (and auto-orient (fx> ori 1) (fx<= ori 8))
+          (let* ((swap (fx>= ori 5)) (mw (tilelimits-max-img-w lim)) (mh (tilelimits-max-img-h lim))
+                 (flim (mf/frame-limits (if swap mh mw) (if swap mw mh) 67108864 67108864))
+                 (work (fx* (fx* (mf/frame-width fr) (mf/frame-height fr)) (mf/format-packed-channels (mf/frame-format fr))))
+                 (r (mf/frame-orient fr ori flim (mf/pipeline-limits (tilelimits-max-working-bytes lim) rw))))
+            (if (res/err-p r) (re-err r) (thumb-resize-frame (ok-get r) ori-meta t tw th lim (fx- rw work))))
+          (thumb-resize-frame fr ori-meta nil tw th lim rw)))))
 
   ;; Admits composed working-memory and work budgets across decode, orientation, and ResizeBilinear; Ok is the resize work.
   (def- thumb-admit-composed ((sw i64) (sh i64) (tw i64) (th i64) (ch i64)
@@ -1529,21 +1521,21 @@
   (def- thumb-jpeg-finish ((lay jpg/JpegSofLayout) (im img/Image) (ew i64) (eh i64) (out-ch i64)
                            (dec-out i64) (ori-meta i64) (auto-orient bool) (tw i64) (th i64)
                            (lim TileLimits) (rw i64)) -> (res/Result ThumbResult str)
-    (let ((im-w (img/image-width im)) (im-h (img/image-height im)))
-      (if (and (fx= im-w ew) (fx= im-h eh))
-        (let ((fr (mi/image-to-frame im (mf/frame-limits ew eh (fx* ew eh) dec-out))))
-          (if (res/err-p fr) (re-err fr) (thumb-finish-frame (ok-get fr) ori-meta auto-orient tw th lim rw)))
-        (let* ((ori (fxand ori-meta 255)) (nf (jpg/jpegsoflayout-ncomp lay)) (mh (jpg/jpegsoflayout-max-h lay))
-               (swap (and auto-orient (fx>= ori 5) (fx<= ori 8)))
-               (dw (if swap im-h im-w)) (dh (if swap im-w im-h))
-               (im-out (fx* (fx* im-w im-h) out-ch))
-               (ori-c (if (and auto-orient (fx> ori 1)) im-out 0))
-               (pb1 (jth/scaled-planes-bytes nf (jpg/jpegsoflayout-comp-h lay)
-                                             (jpg/jpegsoflayout-comp-bw lay) (jpg/jpegsoflayout-comp-bh lay) mh 1))
-               (ad (thumb-admit-composed dw dh tw th out-ch (fx+ (fx+ 393216 (fx+ pb1 im-out)) ori-c) ori-c rw lim)))
-          (if (res/err-p ad) (re-err ad)
-            (let ((fr (mi/image-to-frame im (mf/frame-limits im-w im-h (fx* im-w im-h) im-out))))
-              (if (res/err-p fr) (re-err fr) (thumb-finish-frame (ok-get fr) ori-meta auto-orient tw th lim rw))))))))
+    (let* ((im-w (img/image-width im)) (im-h (img/image-height im))
+           (scaled? (and (fx= im-w ew) (fx= im-h eh)))
+           (px (fx* im-w im-h)) (im-out (if scaled? dec-out (fx* px out-ch)))
+           (msg (if scaled? ""
+                  (let* ((ori (fxand ori-meta 255)) (nf (jpg/jpegsoflayout-ncomp lay)) (mh (jpg/jpegsoflayout-max-h lay))
+                         (swap (and auto-orient (fx>= ori 5) (fx<= ori 8)))
+                         (dw (if swap im-h im-w)) (dh (if swap im-w im-h))
+                         (ori-c (if (and auto-orient (fx> ori 1)) im-out 0))
+                         (pb1 (jth/scaled-planes-bytes nf (jpg/jpegsoflayout-comp-h lay)
+                                                       (jpg/jpegsoflayout-comp-bw lay) (jpg/jpegsoflayout-comp-bh lay) mh 1))
+                         (ad (thumb-admit-composed dw dh tw th out-ch (fx+ (fx+ 393216 (fx+ pb1 im-out)) ori-c) ori-c rw lim)))
+                    (match ad ((res/Err e) e) ((res/Ok _) ""))))))
+      (if (fx> (len msg) 0) (err-r msg)
+        (let ((fr (mi/image-to-frame im (mf/frame-limits im-w im-h px im-out))))
+          (if (res/err-p fr) (re-err fr) (thumb-finish-frame (ok-get fr) ori-meta auto-orient tw th lim rw))))))
 
   ;; Chooses the largest IDCT divisor that still covers the exact, already oriented target.
   (def- preview-scale ((w i64) (h i64) (x i64) (y i64) (scale i64)) -> i64
@@ -1628,13 +1620,17 @@
     (decreases (fx- n p))
     (if (and (fx< p n) (fx= (byte s p) 255)) (skip-jpeg-marker-fill s (fx+ p 1) n) p))
 
+  ;; Locates a marker code in a marker stream or amongst stuffed entropy bytes.
+  (def- jpeg-marker-code-offset ((s str) (n i64) (pos i64) (entropy bool)) -> i64
+    (let ((ff (if entropy (bytes-find-byte-in s pos n 255) pos)))
+      (if (and (fx>= ff 0) (fx< ff n) (or entropy (fx= (byte s ff) 255)))
+        (skip-jpeg-marker-fill s (fx+ ff 1) n) n)))
+
   ;; For previews, requires complete baseline component coverage and an exact EOI.
   ;; For the primary tail, bounds marker dispatch and Huffman table work and declines uncertain scans.
   (def- jpeg-check-scans ((s str) (n i64) (pos i64) (entropy bool) (sof i64) (state i64) (nf i64)) -> i64
     (decreases (fx- n pos))
-    (let* ((ff (if entropy (bytes-find-byte-in s pos n 255) pos))
-           (p (if (and (fx>= ff 0) (fx< ff n) (or entropy (fx= (byte s ff) 255)))
-                (skip-jpeg-marker-fill s (fx+ ff 1) n) n))
+    (let* ((p (jpeg-marker-code-offset s n pos entropy))
            (off (fx+ p 1))
            (mk (if (fx< p n) (byte s p) -1))
            (state (if (and (fx= nf 0) (fx> mk 0)) (fx+ state (jpg/jpeg-marker-work)) state)))
@@ -1646,22 +1642,25 @@
         ((or (fx= mk 216) (fx> (fx+ off 2) n)
              (and (fx= (fxand mk 240) 192) (not (or (fx= mk 192) (fx= mk 196))))) -1)
         (t (let* ((nb (be16 s off)) (end (fx+ off nb)))
-             (cond
-               ((or (fx< nb 2) (fx> end n)) -1)
-               ((fx= mk 192)
-                (if (and (fx> nf 0) (fx= sof 0) (fx= nb (fx+ 8 (fx* nf 3))))
-                  (jpeg-check-scans s n end nil (jpeg-component-state s (fx+ off 8) end 3 0) state nf) -1))
-               ((fx= mk 218)
-                (let ((parts (if (fx>= nb 8) (byte s (fx+ off 2)) 0)))
-                  (if (and (fx> sof 0) (fx> parts 0) (fx= nb (fx+ 6 (fxshl parts 1))))
-                    (jpeg-check-scans s n end t sof (jpeg-component-state s (fx+ off 3) (fx- end 3) 2 state) nf) -1)))
-               ;; Each DHT definition costs 2336 work and occupies at least 17 payload bytes.
-               ((fx= nf 0)
-                (jpeg-check-scans s n end t sof
-                  (if (fx= mk 196) (fx+ state (fx* 138 (fx- nb 2))) state) nf))
-               ((and (fx= mk 225) (fx>= nb 8) (fx= (be32 s (fx+ off 2)) 1165519206)
-                     (fx= (be16 s (fx+ off 6)) 0)) -1)
-               (t (jpeg-check-scans s n end nil sof state nf))))))))
+             (if (or (fx< nb 2) (fx> end n)) -1
+               (bind ((sof1 i64) (state1 i64))
+                   (cond
+                     ((fx= mk 192)
+                      (if (and (fx> nf 0) (fx= sof 0) (fx= nb (fx+ 8 (fx* nf 3))))
+                        (values (jpeg-component-state s (fx+ off 8) end 3 0) state)
+                        (values -1 state)))
+                     ((fx= mk 218)
+                      (let ((parts (if (fx>= nb 8) (byte s (fx+ off 2)) 0)))
+                        (if (and (fx> sof 0) (fx> parts 0) (fx= nb (fx+ 6 (fxshl parts 1))))
+                          (values sof (jpeg-component-state s (fx+ off 3) (fx- end 3) 2 state))
+                          (values -1 state))))
+                     ;; Each DHT definition costs 2336 work and occupies at least 17 payload bytes.
+                     ((fx= nf 0) (values sof (if (fx= mk 196) (fx+ state (fx* 138 (fx- nb 2))) state)))
+                     ((and (fx= mk 225) (fx>= nb 8) (fx= (be32 s (fx+ off 2)) 1165519206)
+                           (fx= (be16 s (fx+ off 6)) 0)) (values -1 state))
+                     (t (values sof state)))
+                 (if (fx< sof1 0) -1
+                   (jpeg-check-scans s n end (or (fx= mk 218) (fx= nf 0)) sof1 state1 nf)))))))))
 
   ;; Bounds a fallback after the shared probe, including its header, scans, orientation and resize.
   ;; Full-resolution fallback can rescan up to 256 scans. An oversized baseline fails at SOF.
@@ -1705,12 +1704,11 @@
   ;; Marker and table work of one checked-preview walk, without its bytes: a table takes at least 17 payload bytes and costs 2336 plus its segment.
   (def- jpeg-walk-work ((s str) (n i64) (pos i64) (entropy bool) (acc i64)) -> i64
     (decreases (fx- n pos))
-    (let* ((ff (if entropy (bytes-find-byte-in s pos n 255) pos))
-           (q (if (and (fx>= ff 0) (fx< ff n) (or entropy (fx= (byte s ff) 255))) (skip-jpeg-marker-fill s (fx+ ff 1) n) n))
+    (let* ((q (jpeg-marker-code-offset s n pos entropy))
            (off (fx+ q 1)) (mk (if (fx< q n) (byte s q) -1)))
       (cond
-        ((or (fx< mk 0) (and (or (fx= mk 0) (fx= (fxand mk 248) 208)) (not entropy))) acc)
-        ((or (fx= mk 0) (fx= (fxand mk 248) 208)) (jpeg-walk-work s n off t acc))
+        ((fx< mk 0) acc)
+        ((or (fx= mk 0) (fx= (fxand mk 248) 208)) (if entropy (jpeg-walk-work s n off t acc) acc))
         ((fx= mk 217) (fx+ acc (jpg/jpeg-marker-work)))
         ((fx= mk 1) (jpeg-walk-work s n off nil (fx+ acc (jpg/jpeg-marker-work))))
         ((fx> (fx+ off 2) n) acc)
@@ -1719,6 +1717,11 @@
                   (charge (fx+ (jpg/jpeg-marker-work) (if (fx> tabs 0) (fx+ (fx* 138 pay) (fx* tabs nb)) 0))))
              (if (or (fx< nb 2) (fx> end n)) acc (jpeg-walk-work s n end (fx= mk 218) (fx+ acc charge))))))))
 
+  ;; Work for a preview resize; an exact size match does not resample.
+  (def- preview-resize-work ((a i64) (b i64) (tw i64) (th i64) (nf i64)) -> i64
+    (if (and (fx= a tw) (fx= b th)) 0
+      (fx+ (fx+ 80 (fxshl (fx+ tw th) 1)) (fx* (fx* (fx+ b (fx* 3 th)) tw) (fx* 2 nf)))))
+
   ;; Bounds a checked preview decode on its own: its blocks, at most a full raster with orientation and the larger resize,
   ;; the header probe for probed, and one walk in all, since complete coverage leaves no second scan to fall back on.
   (def- preview-decode-work ((preview str) (n i64) (lay jpg/JpegSofLayout) (probed i64) (pw i64) (ph i64)
@@ -1726,9 +1729,8 @@
     (let* ((w (jpg/jpegsoflayout-w lay)) (h (jpg/jpegsoflayout-h lay)) (nf (jpg/jpegsoflayout-ncomp lay))
            (eff (if (jpg/jpegsoflayout-fast-layout lay) scale 1)) (swap (and turn (fx>= ori 5))) (full (fx* (fx* w h) nf))
            (ew (jtg/jpeg-scaled-dim w eff)) (eh (jtg/jpeg-scaled-dim h eff))
-           (rz (lambda ((a i64) (b i64)) -> i64
-                 (if (and (fx= a tw) (fx= b th)) 0 (fx+ (fx+ 80 (fxshl (fx+ tw th) 1)) (fx* (fx* (fx+ b (fx* 3 th)) tw) (fx* 2 nf))))))
-           (resize (imax (funcall rz (if swap eh ew) (if swap ew eh)) (funcall rz pw ph))))
+           (resize (imax (preview-resize-work (if swap eh ew) (if swap ew eh) tw th nf)
+                         (preview-resize-work pw ph tw th nf))))
       (fx+ (fx+ (fxshl (jpg/jpegsoflayout-total-blocks lay) 6) full)
            (fx+ (if (and turn (fx> ori 1)) full 0) (fx+ resize (fx+ probed (fx+ (fx+ n (jpeg-walk-work preview n 2 nil 0)) 512)))))))
 
@@ -1891,21 +1893,17 @@
       (if (res/err-p ckr) (re-err ckr)
         (let* ((ck (ok-get ckr)) (is-vp8 (eq (webpchunk-kind ck) 'vp8))
                (s0 (webpchunk-start ck)) (e0 (webpchunk-end ck)) (ori (webpchunk-ori ck))
-               (wh (if is-vp8
-                     (bind ((vw i64) (vh i64)) (vp8-parse-dims data s0 e0) (cons vw vh))
-                     (bind ((vw i64) (vh i64) (_a bool)) (vp8l-parse-dims data s0 e0) (cons vw vh))))
-               (w (car wh)) (h (cdr wh))
                (mwb (tilelimits-max-working-bytes lim)) (mwrk (tilelimits-max-work lim)))
-          (cond
-            ((and is-vp8 (fx< w 0)) (err-r "tile: invalid WebP VP8 keyframe header"))
-            ((and (not is-vp8) (fx< w 0)) (err-r "tile: unsupported VP8L version"))
+          (bind ((w i64) (h i64) (_alpha bool)) (webp-picture-info data s0 e0 is-vp8)
+            (cond
+            ((fx< w 0) (err-r (if is-vp8 "tile: invalid WebP VP8 keyframe header" "tile: unsupported VP8L version")))
             ((not (dims-in-lim? w h lim)) (err-r "tile: WebP dimensions out of bounds"))
             (t (let* ((swap (and auto-orient (fx>= ori 5) (fx<= ori 8)))
                       (dw (if swap h w)) (dh (if swap w h))
                       (tw (jtg/jpeg-thumb-fit-w dw dh max-w max-h)) (th (jtg/jpeg-thumb-fit-h dw dh max-w max-h))
                       (dec-out (fxshl (fx* w h) 2)) (ori-c (if (and auto-orient (fx> ori 1)) dec-out 0))
                       (mb-w (fx/ (fx+ w 15) 16)) (mb-h (fx/ (fx+ h 15) 16))
-                      (may-unb (and (not is-vp8) (fx< (fx+ s0 5) e0) (not (fx= (fxand (byte data (fx+ s0 5)) 1) 0))))
+                      (may-unb (and (not is-vp8) (vp8l-may-unbundle? data s0 e0)))
                       (dec-ok (if is-vp8 (mtg/tile-vp8-work-ok? mb-w mb-h mwb) (mtg/tile-vp8l-work-ok? w h may-unb mwb)))
                       (dec-wb (if is-vp8
                                 (fx+ (fx+ (fx* mb-w (fx+ (fx* mb-h 388) 408)) 65536) dec-out)
@@ -1913,9 +1911,10 @@
                                           (fx+ (fx* 12 (fx* (fx/ (fx+ w 3) 4) (fx/ (fx+ h 3) 4))) 655360))
                                      dec-out)))
                       ;; The VP8 prefix decoder charges 384 per padded macroblock, then the crop charges 4 per pixel.
-                      (dec-work (if is-vp8 (fx+ (fx* (fx* mb-w mb-h) 384) dec-out) (fx* (fx* w h) 8)))
+                      (base-wb (fx+ dec-wb ori-c))
+                      (pix-work (fx+ ori-c (if is-vp8 (fx+ (fx* (fx* mb-w mb-h) 384) dec-out) (fx* (fx* w h) 8))))
                       (adm (lambda ((bytes-work i64)) -> (res/Result i64 str)
-                             (thumb-admit-composed dw dh tw th 4 (fx+ dec-wb ori-c) (fx+ (fx+ dec-work bytes-work) ori-c) mwrk lim))))
+                             (thumb-admit-composed dw dh tw th 4 base-wb (fx+ pix-work bytes-work) mwrk lim))))
                  (cond
                    ((not (mtg/roi-admit? tw th 4 (tilelimits-max-roi-pixels lim) (tilelimits-max-roi-bytes lim)))
                     (err-r "tile: thumbnail exceeds pixel or byte limit"))
@@ -1928,11 +1927,10 @@
                           (let* ((rlim (make-tilelimits (tilelimits-max-input-bytes lim) (tilelimits-max-img-w lim)
                                                         (tilelimits-max-img-h lim) (fx* w h) dec-out mwb mwrk
                                                         (tilelimits-validate-tail lim)))
-                                 (dr (if is-vp8 (decode-webp-vp8-region-rw data s0 e0 0 0 w h rlim)
-                                       (decode-webp-vp8l-region-rw data s0 e0 0 0 w h rlim))))
+                                 (dr (decode-webp-region-rw data s0 e0 is-vp8 0 0 w h rlim)))
                             (if (res/err-p dr) (re-err dr)
                               (let ((pr (ok-get dr)))
-                                (thumb-finish-frame (car pr) ori auto-orient tw th lim (cdr pr))))))))))))))))
+                                (thumb-finish-frame (car pr) ori auto-orient tw th lim (cdr pr)))))))))))))))))
 
   ;; Public streaming region, strip, and thumbnail entrypoints
 
