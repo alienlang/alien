@@ -1341,7 +1341,7 @@
        (not (s/starts-with repo (cat dir "/")))))
 
 ;; Usage line printed with every command-line error.
-(def- usage () -> str "usage: test-crypto-mutants.aln [--require-lean] [--jobs N] [--lean PATH]")
+(def- usage () -> str "usage: test-crypto-mutants.aln [--coverage-only | [--require-lean] [--jobs N] [--lean PATH]]")
 
 ;; Parse the optional flags, rejecting unknown, repeated, valueless and malformed ones. `--require-lean` asks for what
 ;; this gate always does: it never skips when Lean is missing.
@@ -1375,8 +1375,20 @@
 (def- find-lean ((opt str)) -> (values bool str str) (!fs-ro !exec !try)
   (vm/discover-lean (if (equal opt "") (sh/getenv-or "LEAN_BIN" "") opt) "4.36.0"))
 
+;; `--coverage-only` (no Lean, a few seconds): check the marker of the parent gate and reconcile the manifest, then stop.
+(def- coverage-only () -> i64 (!io !fs !exec !try)
+  (let ((repo (sh/abs-path ".")) (pr (probes)))
+    (sh/with-temp-dir "crypto-coverage" (lambda ((dir str))
+      (bind ((mods (list str)) (mod-set (map str bool))) (modules pr)
+        (let* ((_ (require-ok (safe-temp-dir? dir repo) (cat "unsafe TMPDIR workspace: " dir)))
+               (_ (parent-gate-marker-control repo (len pr) (len mods)))
+               (_ (snapshot dir mod-set)))
+          (bind ((ok bool) (msg str)) (reconcile-coverage repo dir pr)
+            (progn (require-ok ok (cat "coverage reconciliation: " msg))
+                   (print (cat "[PASS] crypto coverage manifest: " msg)) 0))))))))
+
 ;; Require a well-formed command line, the pinned Lean toolchain, and an isolated temporary workspace.
-(def xa-cli-main () -> i64 (!io !fs !exec !actors !try)
+(def- full-run () -> i64 (!io !fs !exec !actors !try)
   (let ((c (cli (cdr (sys-argv)))))
     (if (not (fx= (Cli-rc c) 0))
       (progn (print-err (Cli-msg c)) (Cli-rc c))
@@ -1388,3 +1400,7 @@
               (if (safe-temp-dir? dir repo)
                 (run-suite repo dir run)
                 (progn (print-err (cat "ERROR: unsafe TMPDIR workspace: " dir)) 1))))))))))
+
+;; Entry point: `--coverage-only` alone runs the cheap manifest check; every other command line goes to the full run.
+(def xa-cli-main () -> i64 (!io !fs !exec !actors !try)
+  (if (equal (cdr (sys-argv)) (list "--coverage-only")) (coverage-only) (full-run)))
