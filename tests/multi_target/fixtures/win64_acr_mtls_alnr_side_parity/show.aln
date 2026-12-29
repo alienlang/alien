@@ -1,0 +1,22 @@
+;;; Checked transcript helpers for the mTLS sidecar parity fixtures.
+;;; A program prints cases through check, with LABEL=value on success.
+;;; A wrong case prints WRONG and the program exits non-zero.
+;;; The check compares computed text to an independent answer.
+
+(module show
+  (import str :as s)
+  (export check flag finish)
+
+  ;; One case: computed text beside its name when it matches the
+  ;; independent answer, else a line beginning with WRONG.
+  (def check ((name str) (got str) (want str)) -> str
+    (if (equal got want) (cat name "=" got "\n") (cat "WRONG " name ": got " got ", want " want "\n")))
+
+  ;; Text of a verdict.
+  (def flag ((b bool)) -> str (if b "yes" "no"))
+
+  ;; Print cases and a closing line, with exit 1 when a case is wrong.
+  (def finish ((cases str)) -> i64 (!io !exec)
+    (progn (write-stdout cases)
+      (if (fx>= (string-find (cat "\n" cases) "\nWRONG " 0) 0) (progn (print-err "a case is wrong") 1)
+        (progn (write-stdout "complete\n") 0)))))
