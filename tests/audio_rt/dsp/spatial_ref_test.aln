@@ -203,19 +203,26 @@
          (alpha (f64/ (mp/sin w0) (f64* 2.0 q))) (d (f64- (mp/cos w) (mp/cos w0)))
          (u (f64* alpha (mp/sin w))) (n (f64* u a)) (z (f64/ u a)))
     (f64sqrt (f64/ (f64+ (f64* d d) (f64* n n)) (f64+ (f64* d d) (f64* z z))))))
+;; Scalar shelf plus notch plus resonance magnitude at hz for left ear at az 90 el 45.
+(def- elevation-want ((hz f64) (sr f64)) -> f64
+  (let* ((w (f64/ (f64* 6.283185307179586 hz) sr))
+         (k (f64/ (f64/ 686.0 0.0875) (f64* 2.0 sr)))
+         (c (f64* k (mp/cos (f64* 0.5 w)))) (s (mp/sin (f64* 0.5 w)))
+         (alpha (f64+ 1.05 (f64* 0.95 (f64sqrt 0.5))))
+         (shelf (f64sqrt (f64/ (f64+ (f64* c c) (f64* (f64* alpha s) (f64* alpha s)))
+                                   (f64+ (f64* c c) (f64* s s))))))
+    (f64* 0.5 (f64* shelf (f64* (peak-mag 7800.0 4.0 -8.0 w sr) (peak-mag 4740.0 3.0 3.0 w sr))))))
+;; True when the magnitude at hz matches the scalar want within tol.
+(def- elevation-ok ((h f64-vec) (hz f64) (sr f64) (tol f64)) -> bool
+  (near-abs (magnitude h (f64/ (f64* 6.283185307179586 hz) sr) 0 0.0 0.0) (elevation-want hz sr) tol))
+;; True when every hz in hzs matches; pins notch Q, gains and shelf slope.
+(def- elevation-sweep ((h f64-vec) (sr f64) (hzs (list f64))) -> bool
+  (or (null hzs) (and (elevation-ok h (car hzs) sr 0.001) (elevation-sweep h sr (cdr hzs)))))
 ;; At azimuth 90 and elevation 45, the left incidence is pi/4 and the notch is 7800 Hz.
 (def- elevation-mag ((rate i64)) -> bool
   (match (hs/synth-hrir 90.0 45.0 1.0 rate 512)
     ((res/Err _) nil)
-    ((res/Ok h)
-     (let* ((sr (f64 rate)) (w (f64/ (f64* 6.283185307179586 7800.0) sr))
-            (k (f64/ (f64/ 686.0 0.0875) (f64* 2.0 sr)))
-            (c (f64* k (mp/cos (f64* 0.5 w)))) (s (mp/sin (f64* 0.5 w)))
-            (alpha (f64+ 1.05 (f64* 0.95 (f64sqrt 0.5))))
-            (shelf (f64sqrt (f64/ (f64+ (f64* c c) (f64* (f64* alpha s) (f64* alpha s)))
-                                      (f64+ (f64* c c) (f64* s s)))))
-            (want (f64* 0.5 (f64* shelf (f64* (peak-mag 7800.0 4.0 -8.0 w sr) (peak-mag 4740.0 3.0 3.0 w sr))))))
-       (near-abs (magnitude (car h) w 0 0.0 0.0) want 0.005)))))
+    ((res/Ok h) (elevation-sweep (car h) (f64 rate) (list 1000.0 4740.0 6000.0 6825.0 7800.0 8775.0)))))
 ;; The endpoints are inclusive, while values immediately outside must return the specific error.
 (def- synth-bounds () -> bool
   (and (match (hs/synth-hrir 0.0 -45.0 0.25 44100 64) ((res/Ok _) t) (_ nil))
