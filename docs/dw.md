@@ -205,16 +205,13 @@ The checked-in modules under [`lib/dw/`](../lib/dw/) split cleanly between a pur
   - [`lib/dw/db_cdc_actor.aln`](../lib/dw/db_cdc_actor.aln) *(`!actors !fs`)*: Reactive ACR AlienDB-to-AlienDW live HTAP CDC actor with transaction-framed delete vectors and compaction.
     - After a start of `dw-htap-durable-start` the files have the rows of the snapshot, also when the database was restored and has other rows under the same transaction number.
       Until that start, other readers of the files see the old rows.
-    - A start encodes the table and compares it with the files. It writes the whole table, as one new version, only when they differ. A flush leaves the files that a start would write,
-      so an ordinary restart writes nothing. When the disk is full or read-only, the start compares the rows instead, and goes on with a line on stderr if they are equal.
+    - A start encodes the table and compares it with the files. It writes the whole table, as one new version, only when they differ. Where the integer key column is the row key, a flush
+      leaves the files that a start would write, so an ordinary restart writes nothing. In other tables the first start after a flush writes once. When the disk is full or read-only, the start compares the rows instead, and goes on with a line on stderr if they are equal.
       A table that still has delete vectors is refused then; it starts again when the disk can be written.
     - A flush writes the whole table as one new version. A change of a row or a new row at the end builds one chunk of 2,048 rows again; a deleted row, or a new one in the middle, all chunks behind it.
       With many such changes in a large table, choose a higher `flush-every`.
-    - The files know only the key column, and AlienDB finds a row by its row key. Deletes and changes are safe in a table whose key column is an integer that holds the row key in every row. There a row
-      with another key value is refused with the names of the table and the row, like any refused push.
-    - All other tables, such as one with a text key, are not kept right by changes: use them for tables that only grow, and start the table again after any other change. A delete is refused by name. But an
-      update that changes the key value leaves the old row, and a new row with the key value of another one replaces it, both without an error. Other updates are right, at the price that a flush looks up
-      every row and the next start writes the table once. A start refuses two rows with the same key value, or a row without one, and names them.
+    - Which changes reach the files depends on the key column: see [which changes reach the files](#durable-htap-tables-which-changes-reach-the-files-dwdb_cdc_actor). In a table where that is not the
+      row's own integer key, a flush looks up every row.
     - After a refused push, for example on a full disk, the actor answers every other push, flush and query, and a request for its stats, with an error that names the refused transaction, so that no answer hides the missing
       change. Send the same transaction again. When it can't be accepted, start the table again from the current database. When only a flush failed, its changes are still in memory, and the next flush writes them.
     - One actor owns a table. When a second one writes the same table, the next flush of the first fails with a conflict, unless both wrote the same rows.
@@ -328,35 +325,32 @@ not read ALNNMB1 or Parquet files directly.
 
 ---
 
-### Known problem: durable HTAP tables can miss changes (`dw.db_cdc_actor`)
+### Durable HTAP tables: which changes reach the files (`dw.db_cdc_actor`)
 
 This concerns tables on disk: `dw-htap-durable-start`, and `mvc-dw-durable-start` on top of it. AlienDB itself keeps
-every change.
-- **An update or a delete can fail to reach the files.** The table is stored in chunks of 2,048 rows. When a change makes
-  a chunk shorter and another chunk follows it in the same stripe, the flush fails with `non-canonical chunk grid`. A
-  stripe that is stored as one chunk isn't affected, nor are changes that only append.
-- **Give it a snapshot without a cached column segment** (`st/db-ensure-col-segment`), also for a restart. With one, a
-  start has written wrong values, and after a restart even a change that only appends can fail. A write that changes the
-  table in AlienDB drops the segment.
-- **The key column has to be the row's own key.** Only a table whose key column is an integer that equals the row's own
-  key in AlienDB (`dbrow-pk`) in every row is free of the following. With any other key an insert, an update or a delete
-  can lose, double or keep a row, or remove a different one, and push and flush can still answer `ok`. The number of rows
-  can be right all the same.
-- **Later answers can hide it.** Depending on `flush-every`, a later push or flush returns `ok`, or even a new version,
-  without the failed change. So neither an `ok` nor a higher version proves that the table is complete: a push or a flush
-  that has returned an error counts.
-- **AlienMVC:** once a flush has moved the transaction number of the files above 0, `mvc-dw-durable-start` in the same
-  directory is refused as "behind". A change to another table of the database is enough for that. While the number is
-  still 0, the start succeeds but writes nothing, so a change that failed before is still missing.
+every change. Whether the files can follow depends on the key column, because they don't have the row's own key in
+AlienDB (`dbrow-pk`), and a delete names only that one.
 
-**What to do after an error:** start the table from the current snapshot of the database in a new, empty directory. A
-start in the old directory can succeed and write nothing, because it takes an equal transaction number for equal rows.
-Before readers change over, open the written table again and compare all rows and values with the same snapshot, in any
-order, and their number. The version, the transaction number and the count alone can be the same in a complete and an
-incomplete table. For a table of AlienMVC, compare with the rows after its projection, which leaves some owners and fields
-out. **With a key column that isn't the row's own key,** don't send changes to the table at all: start it anew in a new
-directory after each batch of changes. AlienDB stays the source of truth. It can also hold rows that such a start refuses,
-with a key that is null or there twice.
+- **An integer key column that equals the row's own key in every row:** inserts, updates and deletes reach the files. A
+  row with another key value is refused.
+- **Any other key column** (text, bytes, float, bool, or an integer with other values): use the table for data that only
+  grows, or start it again after each batch of changes. A delete is refused. An update is right as long as the key value
+  stays the same. Two changes are still wrong without an error: an update of the key value leaves the old row, and a new
+  row with the key value of another row replaces that one.
+- The first transaction into an empty table decides which of the two kinds it is.
+
+**After an error** from a push, the actor names the refused transaction in every answer until it is sent again and
+accepted. So an `ok` proves that nothing is missing, apart from the two changes above. When the transaction can't be
+accepted, start the table again from the current snapshot of the database. The same directory is fine: the start
+compares the rows and writes them when they differ. A start refuses rows whose key is null or there twice, and names
+them.
+
+**AlienMVC:** the table follows the snapshot that you pass to `mvc-dw-durable-start`. Always pass the current one, since
+nothing can tell that it is old.
+
+**Tables from earlier versions** can lack changes, hold a row twice, or have wrong values in the key column. The next start
+from the current snapshot puts them right. For a direct `dw-htap-durable-start` the snapshot must not be behind the
+transaction number of the files.
 
 ## 6. Further Reading
 
