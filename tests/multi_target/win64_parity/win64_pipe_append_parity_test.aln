@@ -11,14 +11,15 @@
 ;;; read-only file, and the cut of a log after its unlink. win64_coff_test.aln proves on Linux that such an append never seeks. A second child opens a missing and
 ;;; an existing file with every access mode and every set of create, exclusive, truncate and append flags on both targets.
 ;;; Usage: build/alien-run --lib-dir lib --lib-dir tests/multi_target tests/multi_target/win64_parity/win64_pipe_append_parity_test.aln [--no-skip]
-;;; Env: WIN64_LINK (executable run as `$WIN64_LINK <obj> <exe>`), WIN64_RUN (Wine, else `wine` on PATH), WINESERVER (else the
-;;; one beside Wine), TMPDIR (parent of the private scratch directory, which also holds the Wine prefix). Without one of these
-;;; tools the Windows checks skip. A skip is a failure with --no-skip, ALIEN_REQUIRE_WINE, ALIEN_NO_SKIP or CI, except that
-;;; CI=true with ALIEN_NO_SKIP=1 allows it: hosted runners have no Wine, and their workflow exports both for every suite.
+;;; win64_parity_harness.aln finds the tools, checks the objects and programs, stops Wine and cleans up, also after a signal.
+;;; Its header has the variables, the exit codes and when a missing tool is a skip. This suite is a private one of the
+;;; harness, as it was before: the caller's WINEPREFIX is never read or changed. A wrapper in WIN64_LINK gets just the
+;;; object and the program, with no linker option added to it.
 
 (import sh :as sh)
 (import str :as s)
-(import mt_test_helpers :only (exec-argv exec-sh sh-single-quote env-or which-or-empty tally3-check tally3-skip-reason wine-exec wine-server with-private-wine wine-verdict))
+(import win64_parity_harness :as h)
+(import mt_test_helpers :only (sh-single-quote tally3-check tally3-skip-reason))
 
 ;; The Linux child: open a path with the flags it is given, write twice and close it.
 (def- linux-child () -> str
@@ -338,57 +339,124 @@
     "      (if (fx= n 0) (progn (print \"PASS pipe append child\") 0)\n"
     "        (progn (print-err (cat (str n) \" failed checks\")) 1)))))\n"))
 
-;; The tools of the Windows half: the linker, Wine, its private prefix, and which of them is missing or "".
-(struct Tools (link str) (wine str) (pfx str) (gap str))
+;; The scratch directory and Wine prefix of the harness, with the tools that it found.
+(struct Rig (env h/Env) (tools h/Tools))
 
-;; Run a program in its own empty directory d, below scratch directory dir, under Wine; (rc out err).
-(def- run-win ((t Tools) (dir str) (d str) (exe str)) -> (list any) (!fs-ro !exec)
-  (wine-exec dir (tools-pfx t) "120" (list "/bin/sh" "-c" "mkdir -p \"$1\" && cd \"$1\" && exec \"$2\" \"$3\"" "sh" d (tools-wine t) exe)))
+;; Scratch directory of the suite.
+(def- dir-of ((rig Rig)) -> str (h/env-dir (rig-env rig)))
 
-;; One Linux FIFO per flag combination, with a reader that must receive both writes.
-(def- check-fifos ((st (list i64)) (dir str) (opt str) (bin str) (flags (list str))) -> (list i64) (!io !exec)
+;; One command below the supervisor, with its output in files.
+(def- run-cmd ((rig Rig) (vars h/Vars) (secs i64) (tag str) (cmd (list str))) -> h/Run (!fs-ro !exec !try)
+  (h/run-file (rig-env rig) vars secs (cat (dir-of rig) "/" tag) cmd))
+
+;; One shell command on Linux.
+(def- run-sh ((rig Rig) (secs i64) (tag str) (cmd str)) -> h/Run (!fs-ro !exec !try)
+  (run-cmd rig nil secs tag (list "/bin/sh" "-c" cmd)))
+
+;; Compile one child.
+(def- compile ((rig Rig) (tag str) (args (list str))) -> h/Run (!fs-ro !exec !try)
+  (run-cmd rig nil 300 tag (append (list "./build/alien" "--lib-dir" "lib") args)))
+
+;; Run a program in its own empty directory d under Wine. Its output goes nowhere except the comparison, and a
+;; carriage return from the child fails it: the child must print line feeds only.
+(def- run-win ((rig Rig) (d str) (exe str) (tag str)) -> h/Run (!fs-ro !exec !try)
+  (run-cmd rig (h/wine-vars (rig-env rig) (rig-tools rig)) 120 tag
+    (list "/bin/sh" "-c" "mkdir -p \"$1\" && cd \"$1\" && exec \"$2\" \"$3\"" "sh" d (h/tools-runner (rig-tools rig)) exe)))
+
+;; True when the Windows tools are there.
+(def- ready ((rig Rig)) -> bool (equal (h/missing (rig-tools rig)) ""))
+
+;; One Linux FIFO per flag combination, with a reader that must receive both writes. The harness bounds each run, so
+;; no inner `timeout` starts a process group the supervisor never recorded.
+(def- check-fifos ((st (list i64)) (rig Rig) (opt str) (bin str) (flags (list str))) -> (list i64) (!io !fs-ro !exec !try)
   (if (null flags) st
-    (let* ((d (cat dir "/fifo" opt "-" (car flags)))
-           (r (exec-sh (cat "mkdir -p " (sh-single-quote d) " && cd " (sh-single-quote d)
-                            " && mkfifo fifo; timeout 30 cat fifo >out & p=$!; timeout 30 " (sh-single-quote bin)
+    (let* ((dir (dir-of rig)) (d (cat dir "/fifo" opt "-" (car flags)))
+           (r (run-sh rig 120 (cat "fifo" opt "-" (car flags) ".run") (cat "mkdir -p " (sh-single-quote d) " && cd " (sh-single-quote d)
+                            " && mkfifo fifo; cat fifo >out & p=$!; " (sh-single-quote bin)
                             " -- " (sh-single-quote (cat d "/fifo")) " " (car flags)
                             "; rc=$?; wait $p; printf reader=; cat " (sh-single-quote (cat d "/out")) "; echo; exit $rc")))
-           (ok (and (fx= (nth 0 r) 0) (equal (nth 1 r) "(t 3 2 0)\nreader=ABCde\n"))))
-      (if ok nil (print (cat "    " (nth 1 r) (nth 2 r))))
-      (check-fifos (tally3-check st (cat "Linux " opt " FIFO flags " (car flags)) ok) dir opt bin (cdr flags)))))
+           (ok (and (fx= (at r 0) 0) (equal (at r 1) "(t 3 2 0)\nreader=ABCde\n"))))
+      (if ok nil (print (cat "    " (at r 1) (at r 2))))
+      (check-fifos (tally3-check st (cat "Linux " opt " FIFO flags " (car flags)) ok) rig opt bin (cdr flags)))))
 
 ;; Build the Linux child at opt and run it against FIFOs and /dev/null.
-(def- check-linux ((st (list i64)) (dir str) (opt str) (src str)) -> (list i64) (!io !exec)
-  (let* ((bin (cat dir "/linux" opt))
-         (b (exec-argv (list "./build/alien" "--lib-dir" "lib" opt "--file" src "--bin" bin)))
-         (st1 (tally3-check st (cat "Linux " opt " compiles") (fx= (nth 0 b) 0))))
-    (if (not (fx= (nth 0 b) 0))
-      (progn (print (cat "    " (nth 2 b))) st1)
-      (let* ((st2 (check-fifos st1 dir opt bin (list "1" "33" "37" "49" "53")))
-             (r (exec-sh (cat "timeout 30 " (sh-single-quote bin) " -- /dev/null 33 && timeout 30 "
+(def- check-linux ((st (list i64)) (rig Rig) (opt str) (src str)) -> (list i64) (!io !fs-ro !exec !try)
+  (let* ((bin (cat (dir-of rig) "/linux" opt))
+         (b (compile rig (cat "linux" opt ".cc") (list opt "--file" src "--bin" bin)))
+         (st1 (tally3-check st (cat "Linux " opt " compiles") (fx= (at b 0) 0))))
+    (if (not (fx= (at b 0) 0))
+      (progn (print (cat "    " (at b 2))) st1)
+      (let* ((st2 (check-fifos st1 rig opt bin (list "1" "33" "37" "49" "53")))
+             (r (run-sh rig 120 (cat "devnull" opt ".run") (cat (sh-single-quote bin) " -- /dev/null 33 && "
                               (sh-single-quote bin) " -- /dev/null 49"))))
         (tally3-check st2 (cat "Linux " opt " /dev/null append and truncate")
-          (and (fx= (nth 0 r) 0) (equal (nth 1 r) "(t 3 2 0)\n(t 3 2 0)\n")))))))
+          (and (fx= (at r 0) 0) (equal (at r 1) "(t 3 2 0)\n(t 3 2 0)\n")))))))
+
+;; Full standard output of the Windows child when every check passes, every line in order and nothing more. With
+;; `skip` the link case is the SKIP line that replaces its ok line.
+(def- pipe-append-output ((skip bool)) -> str
+  (cat "ok pipe plain write\nok pipe append\nok pipe create append\nok pipe append truncate\nok pipe create append truncate\n"
+       "ok pipe read-write append descriptor\nok pipe read-write append talks both ways\nok message pipe append keeps its messages\n"
+       "ok append-file to a pipe\nok pipe append through slashes and case\n"
+       (if skip "SKIP pipe append through a link: this user may not create symbolic links\n" "ok pipe append through a link\n")
+       "ok pipe append empty and large writes\nok a refused nonblocking append leaves the pipe alone\nok an exclusive create still refuses a pipe\n"
+       "ok a broken pipe reports -32\nok an append to a pipe that only its server writes is refused\n"
+       "ok mailslot plain write\nok mailslot append\nok mailslot create append\nok mailslot append truncate\nok mailslot create append truncate\n"
+       "ok NUL append\nok NUL append truncate\nok a disk append lands after another writer\nok a read-write disk append reads from the start\n"
+       "ok a truncated disk append lands after another writer\nok a creating read-write append with truncation starts at zero\n"
+       "ok a creating disk append makes the file\nok an exclusive disk append makes the file\n"
+       "ok appenders of a rotated log keep every byte and leave no file at its old name\n"
+       "ok an append with flags 50 cuts its unlinked file\nok an append with flags 49 cuts its unlinked file\n"
+       "ok an append with flags 34 cuts its unlinked file\nok an append with flags 33 cuts its unlinked file\n"
+       "ok append refusals keep their errors\nok a read-only append does not write\nPASS pipe append child\n"))
+
+;; True when `out` is every line of the child output above, in order, with nothing extra and nothing changed.
+(def- pipe-append-print? ((out str)) -> bool
+  (or (equal out (pipe-append-output nil)) (equal out (pipe-append-output t))))
+
+;; Damaged copies of the real output of the append child must not pass: a changed byte, a cut, a CRLF line end, an
+;; extra line at either end, or the SKIP line in the wrong place all fail the full comparison. The CRLF copy fails
+;; `pipe-append-print?` itself, not only the byte comparison of the harness, because `run-win` no longer strips `\r`.
+;; A CRLF output produced below `run-win` through a shell runner must fail the same way, so that putting `\r`-stripping
+;; back into `run-win` fails this suite instead of passing silently.
+(def- append-damage-ok ((rig Rig)) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((good (pipe-append-output nil)) (skip (pipe-append-output t))
+         (dir (dir-of rig)) (crlf-good (s/replace-all good "\n" "\r\n"))
+         (crlf-file (cat dir "/crlf-good.txt")) (_w1 (write-file crlf-file crlf-good))
+         (crlf-sh (cat dir "/crlf.sh")) (_w2 (write-file crlf-sh (cat "#!/bin/sh\ncat " (sh-single-quote crlf-file) "\n")))
+         (_x (run-sh rig 60 (cat "crlf-chmod.run") (cat "chmod 755 " (sh-single-quote crlf-sh))))
+         (fake (make-rig (rig-env rig) (h/make-tools "/bin/sh" "" nil nil "" "")))
+         (r (run-win fake (cat dir "/crlf-work") crlf-sh (cat "crlf.run"))))
+    (and (pipe-append-print? good) (pipe-append-print? skip)
+         (h/tampering-refused? (cat good "complete\n"))
+         (not (pipe-append-print? (s/replace-all good "\n" "\r\n")))
+         (not (pipe-append-print? (cat good "extra\n")))
+         (not (pipe-append-print? (cat "extra\n" good)))
+         (not (pipe-append-print? (cat (sub good 0 10) "X" (sub good 11 (len good)))))
+         (not (pipe-append-print? (s/replace-all good "ok pipe append\n" "ok pipe appendX\n")))
+         (not (pipe-append-print? (sub good 0 (fx- (len good) 1))))
+         (not (pipe-append-print? (cat good "complete\n")))
+         (fx= (at r 0) 0) (not (pipe-append-print? (at r 1))))))
 
 ;; Compile the Windows child at opt, link it and run it in an empty directory.
-(def- check-win ((st (list i64)) (dir str) (opt str) (src str) (t Tools)) -> (list i64) (!io !fs-ro !exec)
-  (let* ((obj (cat dir "/win" opt ".obj")) (exe (cat dir "/win" opt ".exe"))
-         (b (exec-argv (list "./build/alien" "--lib-dir" "lib" opt "--target" "x86-64-pc-windows-msvc"
-                             "--file" src "--out-obj" obj)))
-         (st1 (tally3-check st (cat "Win64 " opt " compiles") (fx= (nth 0 b) 0)))
+(def- check-win ((st (list i64)) (rig Rig) (opt str) (src str)) -> (list i64) (!io !fs !fs-ro !exec !actors !try)
+  (let* ((bld (h/make-build "win" opt t (h/make-more "" nil nil nil 0))) (obj (h/file-of (rig-env rig) bld ".obj")) (exe (h/file-of (rig-env rig) bld ".exe"))
+         (b (compile rig (cat "win" opt ".cc") (list opt "--target" "x86-64-pc-windows-msvc" "--file" src "--out-obj" obj)))
+         (st1 (tally3-check st (cat "Win64 " opt " compiles") (fx= (at b 0) 0)))
+         (st1 (tally3-check st1 (cat "Win64 " opt " is an AMD64 COFF object") (h/amd64-coff? (sh/read-file-or obj ""))))
          (name (cat "Win64 " opt " pipe, mailslot, device and disk appends")))
     (cond
-      ((not (fx= (nth 0 b) 0)) (progn (print (cat "    " (nth 2 b))) st1))
-      ((not (equal (tools-gap t) "")) (tally3-skip-reason st1 name (cat (tools-gap t) " not found")))
+      ((not (fx= (at b 0) 0)) (progn (print (cat "    " (at b 2))) st1))
+      ((not (ready rig)) (tally3-skip-reason st1 name (cat (h/missing (rig-tools rig)) " not found")))
       (t
-       (let* ((l (exec-argv (list (tools-link t) obj exe)))
-              (r (if (fx= (nth 0 l) 0) (run-win t dir (cat dir "/w" opt) exe) (list 1 "" (nth 2 l))))
-              (ok (and (fx= (nth 0 r) 0) (s/ends-with (nth 1 r) "PASS pipe append child\n"))))
-         (if ok nil (print (cat "    " (nth 1 r) (nth 2 r))))
-         (let ((st2 (tally3-check st1 name ok)))
-           (if (s/contains (nth 1 r) "SKIP pipe append through a link")
-             (tally3-skip-reason st2 (cat "Win64 " opt " pipe append through a link") "no right to create symbolic links")
-             st2)))))))
+       (let* ((st2 (h/link-all st1 (rig-env rig) (list bld) (rig-tools rig)))
+              (r (run-win rig (cat (dir-of rig) "/w" opt) exe (cat "w" opt ".run")))
+              (ok (and (fx= (at r 0) 0) (pipe-append-print? (at r 1)))))
+         (if ok nil (print (cat "    " (at r 1) (at r 2))))
+         (let ((st3 (tally3-check (tally3-check st2 name ok) (cat "Win64 " opt " append output fails when it is changed") (append-damage-ok rig))))
+           (if (s/contains (at r 1) "SKIP pipe append through a link")
+             (tally3-skip-reason st3 (cat "Win64 " opt " pipe append through a link") "no right to create symbolic links")
+             st3)))))))
 
 ;; What Windows prints instead of Linux line x for access mode 3, which it always refuses without touching the disk, or nil
 ;; when only x will do.
@@ -406,46 +474,67 @@
         (t (matrix-diffs (cdr got) (cdr want) same refused
              (cons (cat "got " (format-sexp g) ", Linux " (format-sexp w)) acc)))))))
 
-;; The lines that a matrix child printed, as parsed lists, or nil when it failed.
-(def- matrix-lines ((r (list any))) -> (list any) !io
-  (if (fx= (nth 0 r) 0) (car (parse-lisp (cat "(" (nth 1 r) ")")))
-    (progn (print (cat "    " (nth 1 r) (nth 2 r))) nil)))
+;; Lines of `lines`, each printed as the child prints it, with nothing else.
+(def- matrix-printed ((lines (list any))) -> str
+  (if (null lines) "" (cat (format-sexp (car lines)) "\n" (matrix-printed (cdr lines)))))
+
+;; True when `raw` is exactly the printed `lines` and nothing more: an extra line, a comment, trailing spaces or CRLF fails.
+(def- matrix-raw-ok? ((raw str) (lines (list any))) -> bool (equal raw (matrix-printed lines)))
+
+;; The lines that a matrix child printed, as parsed lists, or nil when it failed or its raw text is not exactly those lines.
+(def- matrix-lines ((r h/Run)) -> (list any) !io
+  (if (fx= (at r 0) 0) (let ((lines (car (parse-lisp (cat "(" (at r 1) ")")))))
+    (if (matrix-raw-ok? (at r 1) lines) lines (progn (print "    matrix raw text is not exactly the printed lines\n") nil)))
+    (progn (print (cat "    " (at r 1) (at r 2))) nil)))
+
+;; Damaged copies of the real Linux matrix must not pass. The byte comparison of the harness refuses a changed, cut or
+;; CRLF transcript, and `matrix-diffs`, which decides whether Windows answered as Linux, refuses a matrix with a line
+;; missing and one in the wrong order. A CRLF copy and a copy with a blank line also fail `matrix-lines`, which
+;; compares the exact raw text, not only the parsed lists; a copy with an extra line fails the 128 count.
+(def- matrix-damage-ok ((r h/Run) (lin (list any))) -> bool !io
+  (and (fx= (len lin) 128) (h/tampering-refused? (cat (at r 1) "complete\n"))
+       (pairp (cdr (cdr (matrix-diffs (cdr lin) lin 0 0 nil))))
+       (pairp (cdr (cdr (matrix-diffs (reverse lin) lin 0 0 nil))))
+       (null (matrix-lines (vec (at r 0) (s/replace-all (at r 1) "\n" "\r\n") (at r 2))))
+       (null (matrix-lines (vec (at r 0) (cat (at r 1) "\n") (at r 2))))
+       (not (fx= (len (matrix-lines (vec (at r 0) (cat (at r 1) "extra\n") (at r 2)))) 128))))
 
 ;; Build the flag matrix child at opt for both targets and hold Windows to what the Linux kernel answers.
-(def- check-matrix ((st (list i64)) (dir str) (opt str) (src str) (t Tools)) -> (list i64) (!io !fs-ro !exec)
-  (let* ((bin (cat dir "/mlin" opt)) (obj (cat dir "/mwin" opt ".obj")) (exe (cat dir "/mwin" opt ".exe")) (d (sh-single-quote (cat dir "/ml" opt)))
-         (b (exec-argv (list "./build/alien" "--lib-dir" "lib" opt "--file" src "--bin" bin)))
-         (w (exec-argv (list "./build/alien" "--lib-dir" "lib" opt "--target" "x86-64-pc-windows-msvc" "--file" src "--out-obj" obj)))
-         (lin (if (fx= (nth 0 b) 0) (matrix-lines (exec-sh (cat "mkdir -p " d " && cd " d " && timeout 120 " (sh-single-quote bin)))) nil))
-         (st1 (tally3-check (tally3-check st (cat "flag matrix " opt " compiles for both targets") (and (fx= (nth 0 b) 0) (fx= (nth 0 w) 0)))
-                (cat "Linux " opt " answers all 128 flag cases") (fx= (len lin) 128)))
+(def- check-matrix ((st (list i64)) (rig Rig) (opt str) (src str)) -> (list i64) (!io !fs-ro !exec !actors !try)
+  (let* ((dir (dir-of rig)) (bin (cat dir "/mlin" opt)) (bld (h/make-build "mwin" opt t (h/make-more "" nil nil nil 0)))
+         (obj (h/file-of (rig-env rig) bld ".obj")) (exe (h/file-of (rig-env rig) bld ".exe")) (d (sh-single-quote (cat dir "/ml" opt)))
+         (b (compile rig (cat "mlin" opt ".cc") (list opt "--file" src "--bin" bin)))
+         (w (compile rig (cat "mwin" opt ".cc") (list opt "--target" "x86-64-pc-windows-msvc" "--file" src "--out-obj" obj)))
+         (lin-r (if (fx= (at b 0) 0) (run-sh rig 180 (cat "ml" opt ".run") (cat "mkdir -p " d " && cd " d " && " (sh-single-quote bin))) (vec 1 "" "")))
+         (lin (if (fx= (at b 0) 0) (matrix-lines lin-r) nil))
+         (st1 (tally3-check (tally3-check st (cat "flag matrix " opt " compiles for both targets") (and (fx= (at b 0) 0) (fx= (at w 0) 0)))
+                (cat "flag matrix " opt " is an AMD64 COFF object") (h/amd64-coff? (sh/read-file-or obj ""))))
+         (st1 (tally3-check st1 (cat "Linux " opt " answers all 128 flag cases") (fx= (len lin) 128)))
+         (st1 (tally3-check st1 (cat "Linux " opt " flag matrix fails when it is changed") (matrix-damage-ok lin-r lin)))
          (name (cat "Win64 " opt " answers all 128 flag cases as Linux, or refuses access mode 3")))
     (cond
-      ((not (and (fx= (nth 0 b) 0) (fx= (nth 0 w) 0))) (progn (print (cat "    " (nth 2 b) (nth 2 w))) st1))
-      ((not (equal (tools-gap t) "")) (tally3-skip-reason st1 name (cat (tools-gap t) " not found")))
+      ((not (and (fx= (at b 0) 0) (fx= (at w 0) 0))) (progn (print (cat "    " (at b 2) (at w 2))) st1))
+      ((not (ready rig)) (tally3-skip-reason st1 name (cat (h/missing (rig-tools rig)) " not found")))
       (t
-       (let* ((l (exec-argv (list (tools-link t) obj exe)))
-              (got (if (fx= (nth 0 l) 0) (matrix-lines (run-win t dir (cat dir "/mw" opt) exe)) (progn (print (cat "    " (nth 2 l))) nil)))
+       (let* ((st2 (h/link-all st1 (rig-env rig) (list bld) (rig-tools rig)))
+              (got (matrix-lines (run-win rig (cat dir "/mw" opt) exe (cat "mw" opt ".run"))))
               (r (matrix-diffs got lin 0 0 nil)) (diffs (cdr (cdr r))))
          (print (cat "    " (str (nth 0 r)) " cases as Linux, " (str (nth 1 r)) " refused"))
          (if (null diffs) nil (print (cat "    " (s/join-nonempty diffs "\n    "))))
-         (tally3-check st1 name (and (fx= (nth 0 r) 96) (fx= (nth 1 r) 32) (null diffs))))))))
+         (tally3-check st2 name (and (fx= (nth 0 r) 96) (fx= (nth 1 r) 32) (null diffs))))))))
 
 ;; One optimization level on both targets.
-(def- check-opt ((st (list i64)) (dir str) (opt str) (srcs (list str)) (t Tools)) -> (list i64) (!io !fs-ro !exec)
-  (check-matrix (check-win (check-linux st dir opt (nth 0 srcs)) dir opt (nth 1 srcs) t) dir opt (nth 2 srcs) t))
-(def- check-both ((dir str) (srcs (list str)) (t Tools)) -> (list i64) (!io !fs-ro !exec)
-  (check-opt (check-opt (list 0 0 0) dir "-O1" srcs t) dir "-O2" srcs t))
+(def- check-opt ((st (list i64)) (rig Rig) (opt str) (srcs (list str))) -> (list i64) (!io !fs !fs-ro !exec !actors !try)
+  (check-matrix (check-win (check-linux st rig opt (nth 0 srcs)) rig opt (nth 1 srcs)) rig opt (nth 2 srcs)))
 
-(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
-  (sh/with-temp-dir "alien-win64-pipe-append"
-    (lambda ((tmp str)) -> i64
-      (let* ((dir (or (sh/realpath-existing tmp) (error (cat "no physical path of " tmp))))
-             (lin (cat dir "/linux_child.aln")) (win (cat dir "/win_child.aln")) (mat (cat dir "/matrix_child.aln")) (srcs (list lin win mat))
-             (_l (write-file lin (linux-child))) (_w (write-file win (win-child))) (_m (write-file mat (matrix-child)))
-             (link (env-or "WIN64_LINK" "")) (wine (env-or "WIN64_RUN" (which-or-empty "wine"))) (server (if (equal wine "") "" (wine-server wine)))
-             (gap (cond ((equal link "") "WIN64_LINK") ((equal wine "") "wine") ((equal server "") "wineserver (WINESERVER)") (t "")))
-             (st (if (equal gap "") (with-private-wine server dir (lambda ((pfx str)) -> (list i64) (check-both dir srcs (make-tools link wine pfx ""))))
-                   (check-both dir srcs (make-tools "" "" "" gap)))))
-        (print (cat "=== win64_pipe_append_parity_test: PASS=" (str (nth 0 st)) " FAIL=" (str (nth 1 st)) " SKIP=" (str (nth 2 st)) " ==="))
-        (wine-verdict "win64_pipe_append_parity_test" st)))))
+;; Write the children and check both optimization levels. The Linux programs always run, and the Windows objects are always
+;; compiled and checked.
+(def- suite ((env h/Env) (tools h/Tools)) -> (list i64) (!io !fs !fs-ro !exec !actors !try)
+  (let* ((rig (make-rig env tools)) (dir (dir-of rig))
+         (lin (cat dir "/linux_child.aln")) (win (cat dir "/win_child.aln")) (mat (cat dir "/matrix_child.aln")) (srcs (list lin win mat))
+         (_l (write-file lin (linux-child))) (_w (write-file win (win-child))) (_m (write-file mat (matrix-child))))
+    (check-opt (check-opt (list 0 0 0) rig "-O1" srcs) rig "-O2" srcs)))
+
+;; Exit code as for every suite of the harness. Its commands have 520 seconds.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (h/suite-main-private "win64_pipe_append_parity" (cdr (sys-argv)) 520 suite))

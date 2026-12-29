@@ -323,7 +323,8 @@
 
   ;; Whether a skip fails a Windows suite, given --no-skip and the values of ALIEN_REQUIRE_WINE, ALIEN_NO_SKIP and CI. Hosted
   ;; CI sets exactly CI=true and ALIEN_NO_SKIP=1 for every suite and has no Wine, so that pair may still skip. Either one alone,
-  ;; also CI=true, makes a skip a failure.
+  ;; also CI=true, makes a skip a failure. This legacy rule is stricter than `win64_parity_harness/skips-fatal?`, where only
+  ;; CI=1 fails alone and CI=true alone allows a skip; the suites of that harness use that rule.
   (def wine-skips-fail-p ((flag bool) (require str) (no-skip str) (ci str)) -> bool
     (cond
       ((or flag (switch-on-p require)) t)
