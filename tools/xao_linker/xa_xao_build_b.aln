@@ -668,7 +668,7 @@
                (xal-dbase-pins imap0 n-user)))
        (bind (gmap umap2 cmap1) (xal-sig-override-sigs (map-keys (at ictx 2)) (at ictx 2) (at ictx 4) sovr
            (xal-xif-seed-gmap (map-keys (at ictx 2)) (at ictx 2) gmap1) umap cmap))
-       (cmap2 (xal-xif-seed-impl-caps (map-keys (at ictx 2)) (at ictx 2) cmap1))
+       (cmap2 (xal-xif-seed-published-impl-caps ictx cmap1))
        (raws0 (let* ((m0 (if rt-raw (put (map) rt-x2 rt-raw) (map))))
                 (cond ((vecp std-obj) (put m0 std-x2 std-obj))
                       (std-raw (put m0 std-x2 std-raw))
@@ -1150,16 +1150,6 @@
 ;; exports agree; the layout passes then keep its first definition (`xal-reg-defs-loop`, `xal-scan-xclo-defs-loop`).
 ;; Returns an error string or nil.
 (def xal-check-dup-syms ((iobjs (list xal-IdxObjPair))) -> any (xal-dup-syms-loop iobjs (map) (map)))
-
-;; Capability mask of an `S` stub's trailing capability spec (the form before its `nil` body), or 0.
-(def xal-stub-cap-mask (stub) -> i64 (let* ((n (if (xal-xif-proper-list-p stub) (xal-list-len stub) 0))
-         (c (if (fx>= n 5) (nth (fx- n 2) stub) nil)))
-    (cond ((xal-tgen-bang-p c) (xal-cap-tok-mask (string-downcase (str c))))
-      ((and (pairp c) (xal-tgen-cap-spec-p c)) (xal-stub-cap-list-mask c 0)) (t 0))))
-
-;; Sum of the masks of a list of `!cap` symbols.
-(def xal-stub-cap-list-mask (cs (acc i64)) -> i64
-  (if (null cs) acc (xal-stub-cap-list-mask (cdr cs) (fxor acc (xal-cap-tok-mask (string-downcase (str (car cs))))))))
 
 ;; Seeds the capability masks of the Wave-T9C impl helpers (`__xat_impl_*`) from their `S` stubs. No source scan sees a
 ;; lowered impl name, so without this a caller's extern for an effectful impl method carries mask 0 and either fails
@@ -2215,7 +2205,7 @@
              (ictx (if (fx> (len pins-v) 0) (xal-xif-with-pins ictx0 pins-v) ictx0)))
         (bind (gmap umap cmap1) (xal-sig-override-sigs (map-keys (at ictx 2)) (at ictx 2) (at ictx 4) sovr
               (xal-xif-seed-gmap (map-keys (at ictx 2)) (at ictx 2) g1) u1 c1)
-          (let ((cmap (xal-xif-seed-impl-caps (map-keys (at ictx 2)) (at ictx 2) cmap1)))
+          (let ((cmap (xal-xif-seed-published-impl-caps ictx cmap1)))
             (vec gmap umap cmap (xal-build-mod-sig-map sub-sums gmap umap cmap) ictx)))))))
 
 ;; Externs + XIF1 text for unit `idx` inside precomputed context `ctx`.

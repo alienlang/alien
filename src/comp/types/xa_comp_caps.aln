@@ -29,9 +29,14 @@
     ("trace+actors" 1056)
     (t 0)))
 
-;; Folds a list of capability names into a combined capability bitmask.
+;; A present capability name must have a nonzero bit, including scanner and escape-summary inputs.
+(def- xa-cap-required-mask (c)
+  (let ((bit (xa-cap-one-mask c)))
+    (if (fx= bit 0) (error (cat "Unknown capability: " (str c))) bit)))
+
+;; Folds capability names into a mask, refusing unknown names instead of silently dropping them.
 (def- xa-caps-to-mask-loop (caps acc)
-  (if (null caps) acc (xa-caps-to-mask-loop (cdr caps) (fxor acc (xa-cap-one-mask (car caps))))))
+  (if (null caps) acc (xa-caps-to-mask-loop (cdr caps) (fxor acc (xa-cap-required-mask (car caps))))))
 
 ;; Converts a list of capability name strings into a single integer bitmask.
 (def xa-caps-to-mask (caps) (xa-caps-to-mask-loop caps 0))
@@ -114,7 +119,7 @@
 (def- xa-fncap-st-cap ((st vec) rc) -> vec
   (if (null rc)
     st
-    (let* ((cm (xa-cap-one-mask rc))
+    (let* ((cm (xa-cap-required-mask rc))
            (oldm (vec-ref st 0))
            (oldu (vec-ref st 10))
            (nu (if (fx= (fxand cm 1024) 0) oldu (fxor oldu 32))))
@@ -174,7 +179,7 @@
 
 ;; Records an effectful builtin escaping as a first-class value (setting `effesc`, `caps_mask`, `escbis`, and `hasu` bit 32 on `!trace`).
 (def- xa-fncap-st-escbi ((st vec) nm rc) -> vec
-  (let* ((cm (xa-cap-one-mask rc))
+  (let* ((cm (xa-cap-required-mask rc))
          (nc (fxor (vec-ref st 0) cm))
          (nb (xa-fncap-add-cap nm (vec-ref st 9)))
          (nu (if (fx= (fxand cm 1024) 0) (vec-ref st 10) (fxor (vec-ref st 10) 32))))

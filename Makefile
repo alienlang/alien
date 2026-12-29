@@ -1056,7 +1056,8 @@ test-darwin-full:
 	lanes_wait; exit "$$lanes_rc"
 else
 test-mt: build/alien-compiler $(SELFTEST_COMPILER_DEP) build/alien build/alien-run build/alien-fmt build/alien-pkg build/alien-eval build/alien-ir-verify build/alien-lean build/xa_compiler_all.aln build/xa_fmt_all.aln \
-		build/alien-verify build/alien-render build/alien-link build/alien-air-eval build/alien-test
+		build/alien-verify build/alien-render build/alien-link build/alien-air-eval build/alien-test build/xa_xao_linker_all.aln
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" timeout 300 build/alien-run --lib-dir lib tests/compiler/caps/cap_unknown_bit_failclosed_test.aln
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" $(TIMEOUT_120) build/alien-run --lib-dir lib tests/multi_target/alien_s/als_neon_bf16_simd_test.aln
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" $(TIMEOUT_120) build/alien-run --lib-dir lib tests/multi_target/alien_s/als_neon_v2_test.aln
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" $(subst 120,600,$(TIMEOUT_120)) build/alien-run --lib-dir lib tests/multi_target/alien_s/als_v128_ml_ops_test.aln
