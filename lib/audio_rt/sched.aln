@@ -589,7 +589,7 @@
         (t (equal (resetinit-values ra) (resetinit-values rb))))))
 
   ;; Validate crossfade-specific invariants of bank `b` (when `fade-len > 0`), enforcing strict instance state
-  ;; isolation across all steps of `k`, disjointness, and single reset image semantics (§§5.3, 5.5).
+  ;; isolation across all steps of `k`, disjointness, and single reset image semantics (sections 5.3, 5.5).
   (def- bank-xf-error ((k ir/Kernel) (rs (list ResetInit)) (b BankSpec) (used-steps (list i64))) -> str
     (let ((fl (bankspec-fade-len b)) (hw (bankspec-warm-hist b)) (srs (bankspec-state-regions b))
           (sts (ir/kernel-steps k)))
@@ -933,6 +933,10 @@
           ((and (not (null (member (car ls) (wsets-may w)))) (null (member (car ls) (wsets-must w)))) (car ls))
           (t (mixed-in w (cdr ls)))))
 
+  ;; First delay line read in `e` after a write on only some paths, or "". Until a write there is none to look for.
+  (def- mixed-read ((w Wsets) (e ir/Expr)) -> str
+    (if (null (wsets-may w)) "" (mixed-in w (ih/used-delays-expr e nil))))
+
   ;; Walk statements checking per-site delay order consistency.
   (def- order-stmts ((w Wsets) (ss (list ir/Stmt))) -> Ord
     (if (null ss) (make-ord w "")
@@ -943,12 +947,12 @@
   (def- order-stmt ((w Wsets) (st ir/Stmt)) -> Ord
     (match st
       ((ir/SDelayWrite ln v)
-       (let ((e (mixed-in w (ih/used-delays-expr v nil))))
+       (let ((e (mixed-read w v)))
          (if (equal e "")
            (make-ord (make-wsets (s-union (list ln) (wsets-must w)) (s-union (list ln) (wsets-may w))) "")
            (make-ord w e))))
       ((ir/SIf c th el)
-       (let ((e (mixed-in w (ih/used-delays-expr c nil))))
+       (let ((e (mixed-read w c)))
          (if (not (equal e "")) (make-ord w e)
            (let* ((a (order-stmts w th)) (b (order-stmts w el)))
              (cond ((not (equal (ord-err a) "")) a) ((not (equal (ord-err b) "")) b)
@@ -956,7 +960,7 @@
                                             (s-union (wsets-may (ord-w a)) (wsets-may (ord-w b)))) "")))))))
       ((ir/SFor _ n b) (if (fx<= n 0) (make-ord w "") (order-loop w b nil (fx>= n 2) t)))
       ((ir/SLoopExit _ m ex b) (if (fx<= m 0) (make-ord w "") (order-loop w b (list ex) (fx>= m 2) nil)))
-      ((or (ir/SLet _ _ e) (ir/SSet _ e) (ir/SStore _ _ _ e) (ir/SOut _ e)) (make-ord w (mixed-in w (ih/used-delays-expr e nil))))))
+      ((or (ir/SLet _ _ e) (ir/SSet _ e) (ir/SStore _ _ _ e) (ir/SOut _ e)) (make-ord w (mixed-read w e)))))
 
   ;; Loop step of the delay-order walk.
   (def- order-loop ((w Wsets) (body (list ir/Stmt)) (exits (list ir/Expr)) (repeats bool) (runs-once bool)) -> Ord
@@ -964,7 +968,7 @@
            (may-b (wsets-may (ord-w first)))
            (w2 (if repeats (make-wsets (wsets-must w) (s-union may-b (wsets-may w))) w))
            (again (if (and repeats (equal (ord-err first) "")) (order-stmts w2 body) first))
-           (e (if (null exits) "" (mixed-in w2 (ih/used-delays-expr (car exits) nil)))))
+           (e (if (null exits) "" (mixed-read w2 (car exits)))))
       (cond ((not (equal (ord-err first) "")) first)
             ((not (equal (ord-err again) "")) again)
             ((not (equal e "")) (make-ord w e))
@@ -1006,7 +1010,7 @@
       (let ((st (car sts)))
         (match (ir/step-kind st)
           ((ir/SKFrame)
-           (let* ((rds (stmts-delay-reads (ir/step-body st) nil))
+           (let* ((rds (if (null written) nil (stmts-delay-reads (ir/step-body st) nil)))
                   (wrs (stmts-delay-writes (ir/step-body st) nil))
                   (bad (find-written-read rds written)))
              (cross-step-delay-order (cdr sts) (fx+ si 1) (s-union wrs written)
@@ -1018,9 +1022,11 @@
   (def- find-written-read ((rds (list str)) (written (list str))) -> str
     (cond ((null rds) "") ((not (null (member (car rds) written))) (car rds)) (t (find-written-read (cdr rds) written))))
 
-  ;; Validate a program and report diagnostics in ABI order; guard analysis needs valid wires.
+  ;; Validate a program and report diagnostics in ABI order; guard analysis needs valid wires, and the delay-order
+  ;; walks can only report a step that names a delay line.
   (def program-violations ((p Program)) -> (list str)
-    (let* ((k (program-kernel p)) (sts (ir/kernel-steps k)) (wv (wire-violations p)))
+    (let* ((k (program-kernel p)) (sts (ir/kernel-steps k)) (wv (wire-violations p))
+           (refs (all-step-delays sts nil)) (delay-sts (if (null refs) nil sts)))
       (append (header-violations p)
               (lay/layout-violations (ir/kernel-regions k) (program-layout p))
               (bnd/kernel-bounds-violations k)
@@ -1031,9 +1037,9 @@
               (table-violations k (program-tables p) 0 nil nil)
               (bank-violations k (program-resets p) (program-banks p) 0 nil nil nil nil)
               (delay-violations k (program-delays p) nil nil)
-              (undeclared-delays (all-step-delays sts nil) (delay-names (program-delays p) nil) nil)
-              (delay-order-violations sts 0 nil)
-              (cross-step-delay-order sts 0 nil nil)
+              (undeclared-delays refs (delay-names (program-delays p) nil) nil)
+              (delay-order-violations delay-sts 0 nil)
+              (cross-step-delay-order delay-sts 0 nil nil)
               wv
               (if (null wv) (grd/guard-violations k (all-wire-refs (program-step-wires p) nil)) nil)
               (init-violations k (program-resets p) (program-consts p))
@@ -1612,7 +1618,7 @@
           (cons (cons sl3 (map-put banks bid br1)) outs-f))
         (cons (cons sl1 banks) oa))))
 
-  ;; Retire any bank crossfades that reached `prog >= fade_len`, starting queued pending bank if present (§5.5).
+  ;; Retire any bank crossfades that reached `prog >= fade_len`, starting queued pending bank if present (section 5.5).
   (def- retire-due-crossfades ((p Program) (bs (list BankSpec)) (st SchedState)) -> SchedState
     (if (null bs) st
       (let* ((b (car bs)) (fl (bankspec-fade-len b)) (bid (bankspec-id b)))

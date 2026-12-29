@@ -173,11 +173,18 @@
       (bind ((_v i64) (p1 i64)) (wb/rd-u32 s p end)
         (if (fx< p1 0) p1 (skip-u32s s p1 end (fx- k 1))))))
 
-  ;; Decode one instruction starting at `p` in `s[0..end)`.
+  ;; Decode one instruction starting at `p` in `s[0..end)`. The four most frequent opcode groups come first.
   (def- dec-one-insn ((s str) (p i64) (end i64)) -> (values WInsn i64)
     (let ((b (byte s p))
           (p1 (fx+ p 1)))
       (cond
+        ((or (fx= b 32) (fx= b 33) (fx= b 34))
+         (bind ((idx i64) (p2 i64)) (wb/rd-u32 s p1 end)
+           (values (cond ((fx= b 32) (WiLocalGet idx)) ((fx= b 33) (WiLocalSet idx)) (t (WiLocalTee idx))) p2)))
+        ((and (fx>= b 69) (fx<= b 196)) (values (WiOp b) p1))
+        ((fx= b 65)
+         (bind ((u i64) (p2 i64)) (wb/rd-s32 s p1 end) (values (WiI32Const (u32-to-s32 u) u) p2)))
+        ((fx= b 253) (dec-fd s p1 end))
         ((fx= b 0) (values (WiUnreachable) p1))
         ((fx= b 1) (values (WiNop) p1))
         ((or (fx= b 2) (fx= b 3) (fx= b 4))
@@ -198,9 +205,6 @@
         ((fx= b 27) (values (WiSelect) p1))
         ((fx= b 28)
          (bind ((_ts (list i64)) (p2 i64)) (wb/rd-valtypes s p1 end 16) (values (WiSelect) p2)))
-        ((or (fx= b 32) (fx= b 33) (fx= b 34))
-         (bind ((idx i64) (p2 i64)) (wb/rd-u32 s p1 end)
-           (values (cond ((fx= b 32) (WiLocalGet idx)) ((fx= b 33) (WiLocalSet idx)) (t (WiLocalTee idx))) p2)))
         ((or (fx= b 35) (fx= b 36))
          (bind ((_idx i64) (p2 i64)) (wb/rd-u32 s p1 end) (values (WiGlobalOp b) p2)))
         ((and (fx>= b 40) (fx<= b 62))
@@ -213,8 +217,6 @@
            ((fx>= p1 end) (values (WiUnknown b) -1))
            ((not (fx= (byte s p1) 0)) (values (WiUnknown b) -7))
            (t (values (if (fx= b 63) (WiMemSize) (WiMemGrow)) (fx+ p1 1)))))
-        ((fx= b 65)
-         (bind ((u i64) (p2 i64)) (wb/rd-s32 s p1 end) (values (WiI32Const (u32-to-s32 u) u) p2)))
         ((fx= b 66)
          (bind ((lo i64) (hi i64) (p2 i64)) (wb/rd-s64 s p1 end)
            (values (WiI64Const (halves-to-int lo (u32-to-s32 hi))) p2)))
@@ -225,9 +227,7 @@
            (if (fx< p2 0) (values (WiUnknown b) p2)
              (bind ((hi i64) (p3 i64)) (wb/rd-u32le s p2 end)
                (values (WiF64Const (halves-to-int lo hi)) p3)))))
-        ((and (fx>= b 69) (fx<= b 196)) (values (WiOp b) p1))
         ((fx= b 252) (dec-fc s p1 end))
-        ((fx= b 253) (dec-fd s p1 end))
         ((fx= b 254) (dec-fe s p1 end))
         (t (values (WiUnknown b) p1)))))
 
@@ -383,13 +383,10 @@
   (defmacro decoded-section (call value next)
     `(match ,call ((res/Err err#) (res/Err err#)) ((res/Ok ,value) ,next)))
 
-  ;; Walk top-level WebAssembly sections enforcing canonical ordering and uniqueness.
-  (def- dec-sections ((s str) (p i64) (end i64) (last-rank i64)
-                      (ts (list we/WasmType)) (ft (list i64)) (ms (list DecMem))
-                      (es (list we/WasmExport)) (fs (list DecFunc)) (ds (list we/WasmData))
-                      (forb (list i64))) -> (res/Result DecMod str)
+  ;; Walk top-level WebAssembly sections enforcing canonical ordering and uniqueness, filling in `m`.
+  (def- dec-sections ((s str) (p i64) (end i64) (last-rank i64) (m DecMod)) -> (res/Result DecMod str)
     (if (fx= p end)
-      (res/Ok (make-decmod ts ft ms es fs ds (reverse forb)))
+      (res/Ok (decmod-with-forbidden-secs m (reverse (decmod-forbidden-secs m))))
       (let ((sid (byte s p)))
         (bind ((slen i64) (p1 i64)) (wb/rd-u32 s (fx+ p 1) end)
           (cond
@@ -402,15 +399,15 @@
                  ((fx< rk 0) (res/Err (cat "wasm_dec: unknown section id " (str sid))))
                  ((and (not (fx= sid 0)) (fx<= rk last-rank))
                   (res/Err (cat "wasm_dec: out-of-order or duplicate section id " (str sid))))
-                 ((fx= sid 1) (decoded-section (dec-type-sec s p1 send) v (dec-sections s send end rk v ft ms es fs ds forb)))
-                 ((fx= sid 3) (decoded-section (dec-func-sec s p1 send) v (dec-sections s send end rk ts v ms es fs ds forb)))
-                 ((fx= sid 5) (decoded-section (dec-mem-sec s p1 send) v (dec-sections s send end rk ts ft v es fs ds forb)))
-                 ((fx= sid 7) (decoded-section (dec-export-sec s p1 send) v (dec-sections s send end rk ts ft ms v fs ds forb)))
-                 ((fx= sid 10) (decoded-section (dec-code-sec s p1 send) v (dec-sections s send end rk ts ft ms es v ds forb)))
-                 ((fx= sid 11) (decoded-section (dec-data-sec s p1 send) v (dec-sections s send end rk ts ft ms es fs v forb)))
+                 ((fx= sid 1) (decoded-section (dec-type-sec s p1 send) v (dec-sections s send end rk (decmod-with-types m v))))
+                 ((fx= sid 3) (decoded-section (dec-func-sec s p1 send) v (dec-sections s send end rk (decmod-with-func-types m v))))
+                 ((fx= sid 5) (decoded-section (dec-mem-sec s p1 send) v (dec-sections s send end rk (decmod-with-mems m v))))
+                 ((fx= sid 7) (decoded-section (dec-export-sec s p1 send) v (dec-sections s send end rk (decmod-with-exports m v))))
+                 ((fx= sid 10) (decoded-section (dec-code-sec s p1 send) v (dec-sections s send end rk (decmod-with-funcs m v))))
+                 ((fx= sid 11) (decoded-section (dec-data-sec s p1 send) v (dec-sections s send end rk (decmod-with-datas m v))))
                  (t
                   (let ((nrk (if (fx= sid 0) last-rank rk)))
-                    (dec-sections s send end nrk ts ft ms es fs ds (cons sid forb))))))))))))
+                    (dec-sections s send end nrk (decmod-with-forbidden-secs m (cons sid (decmod-forbidden-secs m))))))))))))))
 
   ;; Decode raw WebAssembly binary `bytes` into `DecMod`, failing closed on any structural error.
   (def decode-module ((bytes str)) -> (res/Result DecMod str)
@@ -420,4 +417,4 @@
         ((not (and (fx= (byte bytes 0) 0) (fx= (byte bytes 1) 97) (fx= (byte bytes 2) 115) (fx= (byte bytes 3) 109)
                    (fx= (byte bytes 4) 1) (fx= (byte bytes 5) 0) (fx= (byte bytes 6) 0) (fx= (byte bytes 7) 0)))
          (res/Err "wasm_dec: invalid WebAssembly magic or version header"))
-        (t (dec-sections bytes 8 n 0 nil nil nil nil nil nil nil))))))
+        (t (dec-sections bytes 8 n 0 (make-decmod nil nil nil nil nil nil nil)))))))
