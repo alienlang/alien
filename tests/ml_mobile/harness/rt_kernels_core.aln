@@ -9,7 +9,7 @@
   (import rt_out :only (x-puts))
 
   (extern-c x-find-tier "ampk_find_tier" ((name c-str)) -> c-ptr)
-  (import rt_tier_calls :only (x-quant x-dot1 x-dot-l3 x-dot-l1 x-dot-mt))
+  (import rt_tier_calls :only (x-quant x-dot1 x-dot-l3 x-dot-l1 x-dot-mt x-dot-qk-mt))
   (import rt_fenv_bracket :as fe)
   ;; Every float crosses as its binary32 word, in entries that the "math" probe adds: an f32 import converts to f64, which
   ;; quiets a signaling NaN, so a kernel that returned one would pass for a kernel that returned the quiet one. A size_t
@@ -214,6 +214,26 @@
            (_ (digest-buf bs got 0 nbytes (gold bs 1) (gold bs 2))))
       (if (= fs want-fs) nf3 (report nf3 (cat tag " FPSR") idx (mod fs 4294967296) want-fs))))
 
+  ;; Quantize ks lengths, none a positive multiple of the block, with a NaN in element 0. A length of 0 is accepted and any
+  ;; other refused as an argument error (1) before an element is read (5). Neither writes a byte.
+  (def- chk-lengths ((tr int) (bs KhBufs) (q256 i64) (ks (list i64)) (nf i64)) -> i64 !ffi
+    (if (null ks) nf
+      (let* ((k (car ks)) (got (KhBufs-got bs)) (nm (if (fx= q256 1) "QA256" "QA8"))
+             (_ (ffi-write-i32 (KhBufs-xb bs) 0 2143289344))
+             (_ (guard-b-fill got 0 0))
+             (rc (x-quant tr q256 (KhBufs-xb bs) k got)) (want (if (fx= k 0) 0 1))
+             (n1 (guard-b-chk got 0 (cat nm " wrote for a bad length") k 0 nf)))
+        (chk-lengths tr bs q256 (cdr ks)
+          (if (fx= rc want) n1 (report n1 (cat nm " status at length") k (fxand rc 4294967295) want))))))
+
+  ;; Every single-token dot of zero blocks or elements is +0, although its first block, all bytes 0x3c, is not zero.
+  (def- chk-empty-dots ((tr int) (bs KhBufs) (op i64) (nf i64)) -> i64 !ffi
+    (let* ((w (KhBufs-wb bs)) (a (KhBufs-ab bs))
+           (_ (if (fx= op 0) (progn (fill-runs w 1 (list 276 60) 0) (fill-runs a 1 (list 276 60) 0)) 0)))
+      (if (fx> op 6) nf
+        (let ((g (if (fx< op 5) (x-dot1 tr op w a 0) (x-dot-l3 tr (fx- op 5) w a a 0))))
+          (chk-empty-dots tr bs (fx+ op 1) (if (fx= g 0) nf (report nf "empty dot" op g 0)))))))
+
   ;; Run QFIX: k input words, the status, the FPSR and the whole output buffer.
   (def- run-qfix ((buf int) (pos i64) (nlen i64) (tr int) (bs KhBufs) (idx i64) (k i64) (q256 i64) (nf i64)) -> (pair i64 i64) !ffi
     (let* ((blk (if (fx= q256 1) 256 32)) (nbytes (fx* (fx/ k blk) (if (fx= q256 1) 276 36))) (e (fx+ pos (fx* k 4))))
@@ -276,6 +296,24 @@
             (x-memcpy (ffi-ptr-add wq3 (fx* s 128)) (ffi-ptr-add gw (fx+ (fx* s 144) 16)) 128)))
         (split-k-l3 gw wq3 wh3 q6 (fx+ s 1) nb))))
 
+  ;; Point token 0 at abytes zero bytes, whose dots are all +0, and token 1 at the record's activations ga.
+  (def- zero-token ((bs KhBufs) (ga int) (abytes i64)) -> i64 !ffi
+    (fill-runs (KhBufs-got bs) 1 (list abytes 0) 0)
+    (put-ap (KhBufs-ap bs) (KhBufs-is32 bs) 0 (KhBufs-got bs))
+    (put-ap (KhBufs-ap bs) (KhBufs-is32 bs) 1 ga))
+
+  ;; Two tokens of a multi-token K dot, after zero-token: +0, the record's result, and nothing past them.
+  (def- chk-qk-mt ((tr int) (bs KhBufs) (q6 i64) (h int) (hs i64) (q int) (qs i64) (nb i64) (want i64) (idx i64)
+                   (nf i64)) -> i64 !ffi
+    (let* ((out (KhBufs-out-f bs)) (nm (if (fx= q6 1) "DQ6K_MT" "DQ4K_MT"))
+           (_ (guard-f-fill out 0 0))
+           (_ (guard-f-fill out 2 0))
+           (_ (x-dot-qk-mt tr q6 h hs q qs (KhBufs-ap bs) 2 nb out))
+           (g0 (ffi-read-u32 out 0)) (g1 (ffi-read-u32 out 4))
+           (n0 (guard-f-chk out 2 (cat nm " wrote past output") idx 0 nf))
+           (n1 (if (fx= g0 0) n0 (report n0 (cat nm " token 0") idx g0 0))))
+      (if (fx= g1 want) n1 (report n1 (cat nm " token 1") idx g1 want))))
+
   ;; Run DQ8(5)/DQ4(6)/DQ4K(7)/DQ6K(8) + Layout-3 split for K-quants.
   (def- run-dot-qa ((buf int) (pos i64) (nlen i64) (tr int) (bs KhBufs) (idx i64) (nb i64) (tag i64) (nf i64)) -> (pair i64 i64) !ffi
     (let* ((is-k (or (fx= tag 7) (fx= tag 8)))
@@ -294,22 +332,44 @@
                (nm (cond ((fx= tag 5) "DQ8") ((fx= tag 6) "DQ4") ((fx= tag 7) "DQ4K") (t "DQ6K")))
                (nf1 (if (fx= got want) nf (report nf nm idx got want)))
                (nf2 (if (not is-k) nf1
-                      (let* ((q6 (fx= tag 8))
-                             (_ (split-k-l3 gw (KhBufs-wq3 bs) (KhBufs-wh3 bs) q6 0 nb))
-                             (r3 (x-dot-l3 tr (if q6 1 0) (KhBufs-wq3 bs) (KhBufs-wh3 bs) ga nb)))
-                        (if (fx= r3 want) nf1 (report nf1 (if q6 "DQ6K_L3" "DQ4K_L3") idx r3 want))))))
+                      (let* ((q6 (fx= tag 8)) (q (if q6 1 0)) (q3 (KhBufs-wq3 bs)) (h3 (KhBufs-wh3 bs))
+                             (_ (split-k-l3 gw q3 h3 q6 0 nb))
+                             (r3 (x-dot-l3 tr q q3 h3 ga nb))
+                             (n1 (if (fx= r3 want) nf1 (report nf1 (if q6 "DQ6K_L3" "DQ4K_L3") idx r3 want)))
+                             (_ (zero-token bs ga ab))
+                             ;; Whole superblocks, then split rows: the two header and payload strides differ.
+                             (n2 (chk-qk-mt tr bs q (ffi-ptr-add gw (if q6 192 0)) wbsz (ffi-ptr-add gw (if q6 0 16)) wbsz
+                                            nb want idx n1)))
+                        (chk-qk-mt tr bs q h3 (if q6 18 16) q3 (if q6 192 128) nb want idx n2)))))
           (cons (fx+ pos pay) nf2)))))
 
   ;; Bytes in the 16-entry activation-pointer array ap: 4-byte pointers on Wasm32, 8-byte elsewhere.
   (def- ap-bytes ((is32 bool)) -> i64 (fx* 16 (if is32 4 8)))
 
-  ;; Store the target-width activation pointers ap[0..m); ap has no declared C type, so each store sets it.
+  ;; Store activation pointer i of ap at the target's width; ap has no declared C type, so each store sets it.
+  (def- put-ap ((ap int) (is32 bool) (i i64) (p int)) -> i64 !ffi
+    (if is32 (ffi-write-i32 ap (fx* i 4) p) (ffi-write-ptr ap (fx* i 8) p))
+    0)
+
+  ;; Store the activation pointers ap[0..m) of m adjacent rows.
   (def- fill-l2-ap ((ap int) (is32 bool) (ga int) (abytes i64) (t0 i64) (m i64)) -> i64 !ffi
     (if (fx>= t0 m) 0
       (progn
-        (let ((p (ffi-ptr-add ga (fx* t0 abytes))))
-          (if is32 (ffi-write-i32 ap (fx* t0 4) p) (ffi-write-ptr ap (fx* t0 8) p)))
+        (put-ap ap is32 t0 (ffi-ptr-add ga (fx* t0 abytes)))
         (fill-l2-ap ap is32 ga abytes (fx+ t0 1) m))))
+
+  ;; The multi-token entry of layout 1 over a zero token and the record's: four words of +0, then the record's four at
+  ;; buf+wpos, and nothing past them.
+  (def- chk-l1-mt ((tr int) (bs KhBufs) (q4 i64) (gw int) (ga int) (abytes i64) (nb i64) (buf int) (wpos i64) (idx i64)
+                   (nf i64)) -> i64 !ffi
+    (let* ((out (KhBufs-out-f bs)) (nm (if (fx= q4 1) "DL14_MT" "DL18_MT"))
+           (_ (zero-token bs ga abytes))
+           (_ (guard-f-fill out 0 0))
+           (_ (guard-f-fill out 8 0))
+           (_ (x-dot-mt tr q4 gw (KhBufs-ws2 bs) (KhBufs-ap bs) 2 nb out))
+           (n0 (guard-f-chk out 8 (cat nm " wrote past output") idx 0 nf))
+           (n1 (chk-u32-raw out (KhBufs-got bs) 0 (cat nm " token 0") idx 0 4 n0)))
+      (chk-u32-raw (ffi-ptr-add out 16) buf wpos (cat nm " token 1") idx 0 4 n1)))
 
   ;; Run DL18/DL14 (is-l2=0) or DL28/DL24 (is-l2=1).
   (def- run-dot-l12 ((buf int) (pos i64) (nlen i64) (tr int) (bs KhBufs) (idx i64) (m i64) (nb i64)
@@ -344,8 +404,10 @@
                      ((fx= is-l2 1) (if (fx= q4 1) "DL24" "DL28"))
                      ((fx= q4 1) "DL14")
                      (t "DL18")))
-                 (nf1 (chk-u32-raw (KhBufs-out-f bs) buf (fx+ pos (fx+ (fx+ qbytes sbytes) tot-a)) nm idx 0 nout nf)))
-            (cons (fx+ pos pay) nf1))))))
+                 (wpos (fx+ pos (fx+ (fx+ qbytes sbytes) tot-a)))
+                 (nf1 (chk-u32-raw (KhBufs-out-f bs) buf wpos nm idx 0 nout nf)))
+            (cons (fx+ pos pay)
+                  (if (fx= is-l2 1) nf1 (chk-l1-mt tr bs q4 gw ga abytes nb buf wpos idx nf1))))))))
 
   ;; Run ROPE (out-of-place + in-place aliasing) with float guard canaries.
   (def- run-rope ((buf int) (pos i64) (nlen i64) (bs KhBufs) (idx i64) (mode i64) (hd i64) (nf i64)) -> (pair i64 i64) !ffi
@@ -623,14 +685,8 @@
                    (let* ((want-cnt (ffi-read-u32 buf 4))
                           (regs (KhBufs-regs bs))
                           (_ (fe/enter hostile regs))
-                          (nf0
-                            (if (fx= (x-quant tr 0 (KhBufs-xb bs) 33 (KhBufs-got bs)) 1)
-                              0
-                              (report 0 "QA8 k = 33 status" 0 0 1)))
-                          (nf1
-                            (if (fx= (x-quant tr 1 (KhBufs-xb bs) 257 (KhBufs-got bs)) 1)
-                              nf0
-                              (report nf0 "QA256 k = 257 status" 0 0 1)))
+                          (nf0 (chk-lengths tr bs 0 (list 0 1 16 31 33 48) 0))
+                          (nf1 (chk-empty-dots tr bs 0 (chk-lengths tr bs 1 (list 0 1 32 128 255 257 288) nf0)))
                           (res (progn (gold-set bs 0 (list 0 0 0 0 0)) (records-loop buf 8 nlen tr bs 0
                                  (check-tagged-rescale (KhBufs-out-f bs) (KhBufs-aux0 bs) nf1))))
                           (_ (fe/leave regs))
