@@ -223,12 +223,27 @@
 (def- vadsr-msg? ((sr i64) (want str)) -> bool !try
   (let ((r (xa-try (lambda () (nvad/w7-vad-program sr 0 t)))))
     (and (eq (at r 0) 'err) (equal (at r 1) want))))
-;; Reject default modes below 0 or above 3 and rates outside the supported four, with exact messages; both boundary programs are violation-free.
+;; Reject default modes below 0 or above 3 and rates outside the supported four, with exact messages;
+;; every supported rate is violation-free fused and unfused at both mode extremes.
 (def- check-vad-mode-bounds () -> i64 !try
   (if (and (eq (at (xa-try (lambda () (nvad/w7-vad-program 8000 -1 t))) 0) 'err)
            (eq (at (xa-try (lambda () (nvad/w7-vad-program 8000 4 t))) 0) 'err)
+           (eq (at (xa-try (lambda () (nvad/w7-vad-program 8000 -2 t))) 0) 'err)
+           (eq (at (xa-try (lambda () (nvad/w7-vad-program 8000 5 t))) 0) 'err)
+           (eq (at (xa-try (lambda () (nvad/w7-vad-program 0 0 t))) 0) 'err)
+           (eq (at (xa-try (lambda () (nvad/w7-vad-program -8000 0 t))) 0) 'err)
+           (eq (at (xa-try (lambda () (nvad/w7-vad-program 7999 0 t))) 0) 'err)
+           (eq (at (xa-try (lambda () (nvad/w7-vad-program 8001 0 t))) 0) 'err)
+           (eq (at (xa-try (lambda () (nvad/w7-vad-program 44100 0 t))) 0) 'err)
+           (eq (at (xa-try (lambda () (nvad/w7-vad-program 48001 0 t))) 0) 'err)
            (null (sc/program-violations (nvad/w7-vad-program 8000 0 t)))
+           (null (sc/program-violations (nvad/w7-vad-program 16000 0 t)))
+           (null (sc/program-violations (nvad/w7-vad-program 32000 0 t)))
            (null (sc/program-violations (nvad/w7-vad-program 48000 3 t)))
+           (null (sc/program-violations (nvad/w7-vad-program 8000 0 nil)))
+           (null (sc/program-violations (nvad/w7-vad-program 16000 3 nil)))
+           (null (sc/program-violations (nvad/w7-vad-program 32000 3 nil)))
+           (null (sc/program-violations (nvad/w7-vad-program 48000 0 nil)))
            (vadsr-err? 44100)
            (vadsr-err? 11025)
            (vadmode-msg? -1 "audio_rt.nodes_vad: mode-def must be 0, 1, 2, or 3")
@@ -243,8 +258,20 @@
 ;; Missing regions and extra cells fail the reference comparison.
 (def- int-image ((sl ev/Slab) (name str) (want (list i64))) -> bool
   (let ((got (ev/slab-get sl name))) (and got (image-ints got want 0))))
-;; Frozen vad_core.c tables from WebRTC 1.3, in Gaussian-major order; tails are SIMD padding.
-;; Compare initialized cells with literals rather than another program's generated tables.
+;; Exact repetition image: `n` cells all equal to `v`, with the length pinned on both sides.
+(def- rep-cells? ((got (vec ev/Val)) (v i64) (i i64)) -> bool
+  (if (fx= i (len got)) t
+    (and (match (at got i) ((ev/VI x) (= x v)) (_ nil))
+         (rep-cells? got v (fx+ i 1)))))
+;; A named slab region is exactly `n` copies of `v`.
+(def- int-image-rep ((sl ev/Slab) (name str) (n i64) (v i64)) -> bool
+  (let ((got (ev/slab-get sl name))) (and got (fx= (len got) n) (rep-cells? got v 0))))
+;; Regression literals transcribed from the port's initialized slab, not re-derived from vad_core.c here.
+;; The weights, thresholds, means, and standard deviations are the port's copy of the WebRTC 1.3
+;; constants and initial state. The vad_nis/vad_sis, squared, and reciprocal rows don't exist upstream
+;; as tables, because they're caches the port derives from those standard deviations. Tails are SIMD
+;; padding. vad-formula-reference checks the cache formulas separately, while these literals freeze
+;; the exact cells so a matching change to a formula and its cache can't slip through.
 (def- vad-init-reference ((rates (list i64)) (fused bool)) -> bool
   (if (null rates) t
     (let* ((sr (car rates)) (p (nvad/w7-vad-program sr 0 fused))
@@ -260,8 +287,179 @@
            (int-image sl "vad_c_thr" (list 8 14 24 57 8 14 37 100 6 9 82 285 6 9 94 1100))
            (int-image sl "vad_nm" (list 6738 4892 7065 6715 6771 3369 7646 3863 7820 7266 5020 4362))
            (int-image sl "vad_sm" (list 8306 10085 10078 11823 11843 6309 9473 9571 10879 7581 8180 7483))
+           (int-image sl "vad_ns" (list 378 1064 493 582 688 593 474 697 475 688 421 455))
+           (int-image sl "vad_ss" (list 555 505 567 524 585 1231 509 828 492 1540 1079 850))
+           (int-image sl "vad_nis" (list 347 123 266 225 191 221 277 188 276 191 311 288))
+           (int-image sl "vad_nis2" (list 1849 225 1089 784 552 756 1190 552 1190 552 1482 1296))
+           (int-image sl "vad_sis" (list 236 260 231 250 224 106 258 158 266 85 121 154))
+           (int-image sl "vad_sis2" (list 870 1056 812 961 784 169 1024 380 1089 110 225 361))
+           (int-image sl "vad_nrec" (list 11362348 4036624 8711902 7379669 6242686 7242778 9061113 6162077 9042037 6242686 10201823 9439489))
+           (int-image sl "vad_srec" (list 773868 850489 757490 819651 734183 348901 843805 518716 872961 278894 398051 505291))
+           (int-image sl "vad_mv" (list 1600 1600 1600 1600 1600 1600 0 0))
+           (int-image-rep sl "vad_low" 96 10000)
            (int-image sl "vad_meta" (list 0 0 0 1))
            (vad-init-reference (cdr rates) fused)))))
+;; Every output sample of one block is exactly 0.0 or 1.0, never a threshold artifact.
+(def- samples-exact? ((xs (list f64))) -> bool
+  (or (null xs) (and (or (f64= (car xs) 0.0) (f64= (car xs) 1.0)) (samples-exact? (cdr xs)))))
+;; Decision mask plus every-sample exactness over the 32-frame compiled fixture.
+(def- mask-loop ((p sc/Program) (st sc/SchedState) (n i64) (frame i64) (seed i64) (mask i64) (exact bool)) -> (pair i64 bool)
+  (if (fx= frame 32) (cons mask exact)
+    (let* ((amp (if (and (fx>= frame 8) (fx< frame 24)) 0.4 0.001))
+           (noise (host/noise-frame n seed (fe/f32-div amp 32768.0) nil))
+           (o (host/sched-block p st (list (car noise)) n))
+           (ch (car (sc/schedout-outs o))))
+      (mask-loop p (sc/schedout-state o) n (fx+ frame 1) (cdr noise)
+                 (if (f64> (car ch) 0.5) (fxor mask (fxshl 1 frame)) mask)
+                 (and exact (samples-exact? ch))))))
+;; One 32-frame fixture run at runtime mode `param`: decision mask plus exactness.
+(def- fixture-run ((sr i64) (param f64) (fused bool)) -> (pair i64 bool)
+  (let* ((n (fx/ sr 100)) (p (nvad/w7-vad-program sr 0 fused)))
+    (mask-loop p (host/sched-start p sr param) n 0 (fx+ 123456789 sr) 0 t)))
+;; Zero frame of `n` samples.
+(def- zero-frame ((n i64) (acc (list f64))) -> (list f64)
+  (if (fx<= n 0) acc (zero-frame (fx- n 1) (cons 0.0 acc))))
+;; Decision bitstring, exactness, and final state over `ns` loud frames and the remaining zero frames.
+(def- hang-loop ((p sc/Program) (st sc/SchedState) (n i64) (i i64) (total i64) (ns i64) (seed i64) (sb !strbuf) (exact bool)) -> (pair (pair str bool) sc/SchedState)
+  (if (fx= i total) (cons (cons (strbuf-to-str sb) exact) st)
+    (let* ((noise (if (fx< i ns) (host/noise-frame n seed (fe/f32-div 0.4 32768.0) nil)
+                    (cons (zero-frame n nil) seed)))
+           (o (host/sched-block p st (list (car noise)) n))
+           (ch (car (sc/schedout-outs o))))
+      (hang-loop p (sc/schedout-state o) n (fx+ i 1) total ns (cdr noise)
+                 (strbuf-push-str! sb (if (f64> (car ch) 0.5) "1" "0"))
+                 (and exact (samples-exact? ch))))))
+;; One hangover run with its final state, seeded the same way for every row.
+(def- hang-full ((sr i64) (param f64) (ns i64) (nz i64)) -> (pair (pair str bool) sc/SchedState)
+  (let* ((n (fx/ sr 100)) (p (nvad/w7-vad-program sr 0 t)))
+    (hang-loop p (host/sched-start p sr param) n 0 (fx+ ns nz) ns 777 (strbuf-new 64) t)))
+;; Just the bitstring and exactness of one hangover run.
+(def- hang-run ((sr i64) (param f64) (ns i64) (nz i64)) -> (pair str bool)
+  (car (hang-full sr param ns nz)))
+;; The vad_meta words after `ns` loud frames and `nz` zero frames are exactly (fcnt, oh, nsph, 1).
+(def- hang-meta? ((param f64) (ns i64) (nz i64) (fcnt i64) (oh i64) (nsph i64)) -> bool
+  (let ((st (cdr (hang-full 8000 param ns nz))))
+    (and (= (meta-get st 0) fcnt) (= (meta-get st 1) oh)
+         (= (meta-get st 2) nsph) (= (meta-get st 3) 1))))
+;; Frame 0 is seeded noise and frame 1 is fresh noise from the advanced seed, so the two frames aren't
+;; identical. Output frame 1 still carries only the decision for frame 0, because the program answers
+;; one block late, and that's the decision this helper returns.
+(def- boundary-at ((sr i64) (param f64) (amp f64) (seed i64)) -> i64
+  (let* ((n (fx/ sr 100)) (p (nvad/w7-vad-program sr 0 t))
+         (st (host/sched-start p sr param))
+         (n1 (host/noise-frame n seed (fe/f32-div amp 32768.0) nil))
+         (o1 (host/sched-block p st (list (car n1)) n))
+         (n2 (host/noise-frame n (cdr n1) (fe/f32-div amp 32768.0) nil))
+         (o2 (host/sched-block p (sc/schedout-state o1) (list (car n2)) n)))
+    (if (f64> (car (car (sc/schedout-outs o2))) 0.5) 1 0)))
+;; A repeating quiet NaN, +Inf, -Inf, and signed subnormal cycle for the whole frame.
+(def- nonfinite-frame ((n i64) (i i64) (acc (list f64))) -> (list f64)
+  (if (fx>= i n) (reverse acc)
+    (nonfinite-frame n (fx+ i 1)
+                     (cons (cond ((fx= (mod i 5) 0) (fe/f32-of-bits 2143289344))
+                                 ((fx= (mod i 5) 1) (fe/f32-of-bits 2139095040))
+                                 ((fx= (mod i 5) 2) (fe/f32-of-bits 4286578688))
+                                 ((fx= (mod i 5) 3) (fe/f32-of-bits 1))
+                                 (t (fe/f32-of-bits 2147483649))) acc))))
+;; Alternating +v and -v for the whole frame.
+(def- alternating-frame ((n i64) (v f64) (i i64) (acc (list f64))) -> (list f64)
+  (if (fx>= i n) (reverse acc)
+    (alternating-frame n v (fx+ i 1)
+                       (cons (if (fx= (mod i 2) 0) v (f64- 0.0 v)) acc))))
+;; Every sample of a block is exactly `v`, since the program holds one decision for the whole block.
+(def- samples-all? ((xs (list f64)) (v f64)) -> bool
+  (or (null xs) (and (f64= (car xs) v) (samples-all? (cdr xs) v))))
+;; The program answers one block late, so the first block always emits the initial 1.0 and a following
+;; zero block carries the decision for `frame`. Checking the first block alone couldn't see that decision.
+(def- frame-decides? ((sr i64) (mode f64) (frame (list f64)) (want f64)) -> bool
+  (let* ((n (fx/ sr 100)) (p (nvad/w7-vad-program sr 0 t))
+         (o1 (host/sched-block p (host/sched-start p sr mode) (list frame) n))
+         (o2 (host/sched-block p (sc/schedout-state o1) (list (zero-frame n nil)) n)))
+    (and (samples-all? (car (sc/schedout-outs o1)) 1.0)
+         (samples-all? (car (sc/schedout-outs o2)) want))))
+;; Frozen 32-frame masks, per-rate modes, and runtime clamp equalities (both sides).
+(def- check-decision-masks () -> bool
+  (let ((f8 (fixture-run 8000 2.0 t)) (f16 (fixture-run 16000 2.0 t))
+        (f32 (fixture-run 32000 2.0 t)) (f48 (fixture-run 48000 2.0 t)))
+    (and (cdr f8) (fx= (car f8) 4294967293)
+         (cdr f16) (fx= (car f16) 4294967293)
+         (cdr f32) (fx= (car f32) 4294967293)
+         (cdr f48) (fx= (car f48) 4294966785)
+         ;; Unfused fusion-off programs decide identically to fused ones.
+         (fx= (car (fixture-run 8000 2.0 nil)) (car f8))
+         (fx= (car (fixture-run 16000 2.0 nil)) (car f16))
+         (fx= (car (fixture-run 32000 2.0 nil)) (car f32))
+         (fx= (car (fixture-run 48000 2.0 nil)) (car f48))
+         ;; Frozen per-rate modes plus out-of-range clamp equalities.
+         (fx= (car (fixture-run 8000 0.0 t)) 4294967293)
+         (fx= (car (fixture-run 8000 1.0 t)) 4294967293)
+         (fx= (car (fixture-run 8000 3.0 t)) 4294966785)
+         (fx= (car (fixture-run 8000 -1.0 t)) 4294967293)
+         (fx= (car (fixture-run 8000 4.0 t)) 4294966785)
+         (fx= (car (fixture-run 16000 0.0 t)) 4294967293)
+         (fx= (car (fixture-run 16000 3.0 t)) 4294966785)
+         (fx= (car (fixture-run 16000 -1.0 t)) 4294967293)
+         (fx= (car (fixture-run 16000 4.0 t)) 4294966785)
+         (fx= (car (fixture-run 32000 0.0 t)) 4294967293)
+         (fx= (car (fixture-run 32000 3.0 t)) 4294966785)
+         (fx= (car (fixture-run 32000 -1.0 t)) 4294967293)
+         (fx= (car (fixture-run 32000 4.0 t)) 4294966785)
+         (fx= (car (fixture-run 48000 0.0 t)) 4294967295)
+         (fx= (car (fixture-run 48000 1.0 t)) 4294967295)
+         (fx= (car (fixture-run 48000 3.0 t)) 4294966785)
+         (fx= (car (fixture-run 48000 -1.0 t)) 4294967295)
+         (fx= (car (fixture-run 48000 4.0 t)) 4294966785))))
+;; Hangover tails at the six-frame limit, counting the zero frame that still rings as speech.
+;; This noise doesn't stop at the end of the loud burst. Exactly one following zero frame classifies
+;; as speech, so five loud frames make six speech frames and take the short oh1 tail, while six loud
+;; frames make seven, pin nsph at its cap of 6, and take oh2 instead. The state rows check that
+;; boundary directly. The bitstrings then check the audible result, where mode 0 gives 1 initial
+;; block + 6 speech + 8 oh1 frames, or + 7 speech + 14 oh2 frames, and mode 2 uses 6 and 9.
+(def- check-hangover () -> bool
+  (let ((h0 (hang-run 8000 0.0 16 24)) (h1 (hang-run 8000 1.0 16 24))
+        (h2 (hang-run 8000 2.0 16 24)) (h3 (hang-run 8000 3.0 16 24))
+        (h5 (hang-run 8000 0.0 5 24)) (h5m2 (hang-run 8000 2.0 5 24))
+        (h6 (hang-run 8000 0.0 6 24)) (h6m2 (hang-run 8000 2.0 6 24))
+        (h48 (hang-run 48000 0.0 16 24)) (h00 (hang-run 8000 0.0 0 8)))
+    (and (hang-meta? 0.0 5 0 5 8 5)
+         (hang-meta? 0.0 5 1 6 8 6)
+         (hang-meta? 2.0 5 1 6 6 6)
+         (hang-meta? 0.0 6 1 7 14 6)
+         (hang-meta? 2.0 6 1 7 9 6)
+         (cdr h0) (equal (car h0) "1111111111111111111111111111111100000000")
+         (cdr h1) (equal (car h1) "1111111111111111111111111111111100000000")
+         (cdr h2) (equal (car h2) "1111111111111111111111111110000000000000")
+         (cdr h3) (equal (car h3) "1111111111111111111111111110000000000000")
+         (cdr h5) (equal (car h5) "11111111111111100000000000000")
+         (cdr h5m2) (equal (car h5m2) "11111111111110000000000000000")
+         (cdr h6) (equal (car h6) "111111111111111111111100000000")
+         (cdr h6m2) (equal (car h6m2) "111111111111111110000000000000")
+         (cdr h48) (equal (car h48) "1111111111111111111111111111111100000000")
+         (cdr h00) (equal (car h00) "10000000"))))
+;; Mode-boundary points where mode 0 fires and modes 1..3 stay silent, plus clamps.
+(def- check-mode-boundary () -> bool
+  (and (fx= (boundary-at 8000 0.0 0.001 298) 1) (fx= (boundary-at 8000 1.0 0.001 298) 0)
+       (fx= (boundary-at 8000 2.0 0.001 298) 0) (fx= (boundary-at 8000 3.0 0.001 298) 0)
+       (fx= (boundary-at 8000 -1.0 0.001 298) 1) (fx= (boundary-at 8000 4.0 0.001 298) 0)
+       (fx= (boundary-at 8000 0.0 0.003 77) 1) (fx= (boundary-at 8000 1.0 0.003 77) 0)
+       (fx= (boundary-at 8000 2.0 0.003 77) 0) (fx= (boundary-at 8000 3.0 0.003 77) 0)
+       (fx= (boundary-at 8000 -1.0 0.003 77) 1) (fx= (boundary-at 8000 4.0 0.003 77) 0)
+       (fx= (boundary-at 8000 0.0 0.003 137) 1) (fx= (boundary-at 8000 1.0 0.003 137) 0)
+       (fx= (boundary-at 8000 -1.0 0.003 137) 1) (fx= (boundary-at 8000 4.0 0.003 137) 0)))
+;; Garbage rows whose decisions actually change when the non-finite guard or the PCM clamp goes away.
+;; The infinities carry the guard rows, since the clamp alone would turn them into full-scale samples
+;; and the frame would read as speech instead of silence. The NaN and subnormals in the same cycle are
+;; exactness cases rather than the samples that make the row sensitive. A constant +1.5 frame is a
+;; clamped DC step that stays under the mode 3 threshold, while its unclamped 49152 form crosses it.
+;; Constant -2.0 covers the other clamp side, because clamped -32768 reads as speech and the exact
+;; integer filterbank reads unclamped -65536 as silence. The alternating row is the speech control.
+(def- check-garbage () -> bool
+  (and (frame-decides? 8000 3.0 (nonfinite-frame 80 0 nil) 0.0)
+       (frame-decides? 48000 3.0 (nonfinite-frame 480 0 nil) 0.0)
+       (frame-decides? 8000 3.0 (rep-f 80 1.5 nil) 0.0)
+       (frame-decides? 8000 2.0 (rep-f 80 1.5 nil) 1.0)
+       (frame-decides? 8000 3.0 (rep-f 80 -2.0 nil) 1.0)
+       (frame-decides? 8000 3.0 (alternating-frame 80 1.5 0 nil) 1.0)))
 ;; This pure entry also runs without host compilers or staged upstream source trees.
 (def check-reference () -> i64
   (if (and (vad-init-reference (list 8000 16000 32000 48000) nil)
@@ -269,7 +467,8 @@
            (vad-formula-reference (list 8000 16000 32000 48000) nil)
            (vad-formula-reference (list 8000 16000 32000 48000) t)
            (vad-uniform-reference (list 8000 16000 32000 48000) nil)
-           (vad-uniform-reference (list 8000 16000 32000 48000) t)) 0 1))
+           (vad-uniform-reference (list 8000 16000 32000 48000) t)
+           (check-decision-masks) (check-hangover) (check-mode-boundary) (check-garbage)) 0 1))
 (def- find-ci ((cs (list sc/ConstInit)) (nm str)) -> (? sc/ConstInit)
   (cond
     ((null cs) nil)

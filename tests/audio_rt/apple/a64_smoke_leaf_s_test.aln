@@ -22,6 +22,8 @@
         (vec "adsp_s_smoke_bt_more" "i" "rii") (vec "adsp_s_smoke_bt_ok" "i" "ri")))
 
 ;; Planted faults: name, unique source text, and replacement. Each must compile, verify, and fail.
+;; The caller bound isn't in this list, because the differential driver would only catch it by
+;; faulting on an unmapped record. check-caller-bound below gives it a mapped record instead.
 (def- faults () -> (list (vec str))
   (list (vec "signal phase" "(+ (* i 7) 3)" "(+ (* i 7) 2)")
         (vec "error-call return code" "p e 3 0 999 -2" "p e 3 0 999 -1")
@@ -57,6 +59,28 @@
         (vec "tiny kernel armed" "(>= size 256)" "(>= size 255)")
         (vec "one try too many" "(< tries 200)" "(<= tries 200)")
         (vec "too few hits accepted" "(>= hits 5)" "(>= hits 4)")
+        (vec "channel-zero phase" "(+ (* i 5) 1)" "(+ (* i 5) 0)")
+        (vec "signal table entry" "3208642560 3206964838" "3208642561 3206964838")
+        (vec "native sense inverted" "(if (= native 0) (return 0))" "(if (!= native 0) (return 0))")
+        (vec "hex digit base" "(+ 48 d)" "(+ 47 d)")
+        (vec "energy2 a-side signed" "(f32+ (f32-abs (load-f32 a (shl i 2))) (f32-abs (load-f32 b (shl i 2))))"
+             "(f32+ (load-f32 a (shl i 2)) (f32-abs (load-f32 b (shl i 2))))")
+        (vec "w3 flag compare inverted" "(!= (at s i) (at w3_flag_bytes i))" "(= (at s i) (at w3_flag_bytes i))")
+        (vec "empty size accepted" "(<= (len s) 0)" "(< (len s) 0)")
+        (vec "bt ok count inverted" "(= (field-get SmokeBt ok st 0) hits)" "(!= (field-get SmokeBt ok st 0) hits)")
+        (vec "dump slot 27 rejected" "(>= idx 28)" "(>= idx 27)")
+        (vec "dump channel swapped" "(= (bit-and idx 1) 0)" "(!= (bit-and idx 1) 0)")
+        (vec "dump base shifted" "(shl idx 9)" "(shl idx 8)")
+        (vec "sample hits double counted" "(field-put! SmokeBt hits st 0 (+ (field-get SmokeBt hits st 0) 1))"
+             "(field-put! SmokeBt hits st 0 (+ (field-get SmokeBt hits st 0) 2))")
+        (vec "plan kind flattened" "(if (= ki 2) 2 1)" "(if (= ki 2) 1 1)")
+        (vec "stereo slots miscounted" "(+ nd (+ 1 stereo))" "(+ nd stereo)")
+        (vec "dump wave boundary" "(if (< idx 8) (return 49))" "(if (< idx 7) (return 49))")
+        (vec "bt more hits ceiling" "(< (field-get SmokeBt hits st 0) 10)" "(< (field-get SmokeBt hits st 0) 9)")
+        (vec "bt arm end shortened" "(field-put! SmokeBt hi st 0 (+ lo size))"
+             "(field-put! SmokeBt hi st 0 (+ lo (- size 1)))")
+        (vec "regs record skipped" "(< e 21)" "(< e 20)")
+        (vec "fill length tightened" "(< (len ins) 1024)" "(< (len ins) 1025)")
         (vec "bad chain accepted" "(= (field-get SmokeBt bad st 0) 0)" "(>= (field-get SmokeBt bad st 0) 0)")))
 
 ;; Callee-saved registers on this host, each with the hexadecimal instruction that clears it.
@@ -194,6 +218,100 @@
     (print (cat "[OK] a64_smoke_leaf_s_test: " (str (len rows)) " planted faults caught"))
     0))
 
+;; A small driver for the caller bound alone. The leaf takes the frame pointer as a word and the
+;; record as a separate slice, so the record can sit in ordinary mapped storage even though
+;; mapping a page below 65536 isn't portable. That lets the inclusive-bound fault show up as the
+;; wrong return value and state, instead of as a fault on an unmapped record.
+(def- caller-bound-driver () -> str
+  "(extern-c c-calloc \"calloc\" ((n u64) (size u64)) -> c-ptr)
+(extern-c c-signal \"signal\" ((sig i32) (handler c-ptr)) -> c-ptr)
+(extern-c c-exit \"_exit\" ((code i32)) -> void)
+(extern-c c-bt-arm \"adsp_s_smoke_bt_arm\" ((st c-ptr) (n i64) (lo i64) (size i64)) -> i64)
+(extern-c c-bt-sample \"adsp_s_smoke_bt_sample\" ((st c-ptr) (n i64) (pc i64) (fp i64) (rec c-ptr) (nr i64)) -> i64)
+;; Word i of a backtrace state: kernel start and end, caller, hits, good chains, bad chains.
+(def- word ((st int) (i i64)) -> int !ffi (ffi-read-u64 st (fx* i 8)))
+;; The whole state for the body at 1048576, with the caller's frame and counts given.
+(def- state? ((st int) (caller int) (hits int) (ok int) (bad int)) -> bool !ffi
+  (and (= (word st 0) 1048576) (= (word st 1) 1052672) (= (word st 2) caller)
+       (= (word st 3) hits) (= (word st 4) ok) (= (word st 5) bad)))
+;; Arm the state and store the caller's frame the way the sampling loop does.
+(def- arm ((st int) (caller int)) -> bool !ffi
+  (let ((armed (= (c-bt-arm st 48 1048576 4096) 1)))
+    (ffi-write-u64 st 16 caller) armed))
+;; Name a mismatch, because the caller of this driver checks the exact line.
+(def- report ((ok bool) (what str)) -> bool !io
+  (if ok t (progn (print (cat \"FAIL caller-bound \" what)) nil)))
+;; One sample whose record sits in mapped storage and chains cleanly to the caller.
+(def- mapped ((p int) (what str) (caller int) (fp int) (want int) (ok int) (bad int)) -> bool (!ffi !io)
+  (let* ((armed (arm p caller)) (rec (+ p 64)))
+    (ffi-write-u64 rec 0 caller) (ffi-write-u64 rec 8 1048704)
+    (let ((got (c-bt-sample p 48 1048656 fp rec 16)))
+      (report (and armed (= got want) (state? p caller 1 ok bad)) what))))
+;; One sample whose record address is unmapped, so reading it at all faults.
+(def- unmapped ((p int) (what str) (caller int) (pc int) (fp int) (want int) (hits int) (bad int)) -> bool (!ffi !io)
+  (let* ((armed (arm p caller)) (got (c-bt-sample p 48 pc fp 16 16)))
+    (report (and armed (= got want) (state? p caller hits 0 bad)) what)))
+;; A leaf that reads an unmapped record lands here, with its own exit code.
+(def- on-fault ((_sig i64)) -> i64 (!ffi !io)
+  (print \"FAIL caller-bound early frame-record read\") (c-exit 43) 0)
+;; Mapped mode judges the caller bound by return value and state alone. Unmapped mode is the separate safety check.
+(def main () -> i64 (!ffi !io)
+  (let* ((p (c-calloc 1 128)) (args (sys-argv)) (mode (if (fx= (len args) 2) (nth 1 args) \"\")))
+    (cond ((= p 0) 2)
+          ((equal mode \"mapped\")
+           (if (and (mapped p \"65537 control\" 65537 65520 2 1 0)
+                    (mapped p \"65536 top\" 65536 65520 1 0 1)
+                    (mapped p \"65536 zero\" 65536 0 1 0 1)
+                    (mapped p \"65535\" 65535 65504 1 0 1))
+             (progn (print \"caller-bound mapped matched\") 0) 42))
+          ((equal mode \"unmapped\")
+           (let ((h (ffi-callback on-fault ((sig i32)) -> i32)))
+             (c-signal 11 h) (c-signal 7 h) (c-signal 10 h)
+             (let ((ok (and (unmapped p \"65536 unmapped\" 65536 1048656 65520 1 1 1)
+                            (unmapped p \"outside body\" 8589934592 1048576 8589934576 0 0 0))))
+               (c-signal 11 0) (c-signal 7 0) (c-signal 10 0)
+               (if ok (progn (print \"caller-bound unmapped matched\") 0) 42))))
+          (t 2))))
+")
+
+;; Link the caller-bound driver with one leaf object, or nil when the link fails.
+(def- bound-bin ((cc str) (dir str) (obj str) (name str)) -> (? str) (!exec !io)
+  (let ((bin (sh/path-join dir name)))
+    (if (run-ok (list cc (sh/path-join dir "caller-bound-driver.o") obj "-rdynamic" "-ldl" "-lm" "-o" bin))
+      bin nil)))
+
+;; One caller-bound mode must produce exactly this exit code and line, with nothing on stderr.
+(def- bound-expect ((bin (? str)) (mode str) (rc i64) (out str)) -> bool (!exec !io)
+  (if (null bin) nil
+    (let ((r (sh/exec-cmd (list (or bin "") mode) "")))
+      (or (and (= (at r 0) rc) (equal (at r 1) (cat out "\n")) (equal (at r 2) ""))
+          (bad (cat "[FAIL] caller-bound " mode " rc=" (str (at r 0)) "\n" (at r 1) (at r 2)))))))
+
+;; Caller 65537 accepts a mapped record that chains to it. Caller 65536 must reject one, so the
+;; inclusive-bound fault dies on its return value and state. The unmapped mode stays separate.
+;; It checks that a rejected or ignored sample doesn't read the record at all, and it isn't the
+;; evidence for the fault kill.
+(def- check-caller-bound ((root str) (dir str) (cc str) (target str) (src str) (host-obj str)) -> i64 (!exec !io !fs !fs-ro)
+  (let* ((folder (sh/path-join dir "caller-bound")) (driver (sh/path-join folder "driver.aln"))
+         (fault (sh/path-join folder "fault.aln")) (obj (sh/path-join folder "fault.o")))
+    (sh/mkdir-p folder)
+    (write-file driver (caller-bound-driver))
+    (if-some (changed (plant-once (read-file src) "(u> caller 65536)" "(u>= caller 65536)"))
+      (progn
+        (write-file fault changed)
+        (if (and (run-ok (append (driver-cmd root (list "--strict-types" "-O2" "--verify-ir" "--caps" "ffi,io") target
+                                             driver (sh/path-join dir "caller-bound-driver.o")) (minos target)))
+                 (compile-leaf root folder target fault obj nil)
+                 (let ((clean (bound-bin cc dir host-obj "caller-bound-clean"))
+                       (mutant (bound-bin cc dir obj "caller-bound-mutant")))
+                   (and (bound-expect clean "mapped" 0 "caller-bound mapped matched")
+                        (bound-expect clean "unmapped" 0 "caller-bound unmapped matched")
+                        (bound-expect mutant "mapped" 42 "FAIL caller-bound 65536 top")
+                        (bound-expect mutant "unmapped" 43 "FAIL caller-bound early frame-record read"))))
+          (progn (print "[OK] a64_smoke_leaf_s_test: caller 65536 rejected on a mapped record, unmapped record unread") 0)
+          1))
+      (progn (print-err "[FAIL] caller-bound fault must have one site") 1))))
+
 ;; Plant one clearing instruction per callee-saved register and require the probe's own failure.
 (def- kill-clobbers ((dir str) (cc str) (obj str) (code (vec str)) (rows (list (vec str)))) -> i64 (!exec !io !fs)
   (let ((file (sh/path-join dir "clobber.o")))
@@ -222,7 +340,8 @@
       (let ((r (run-driver cc dir obj)))
         (if (and (= (at r 0) 0) (s/ends-with (s/trim (at r 1)) "fails=0"))
           (progn (print (cat "[OK] a64_smoke_leaf_s_test: " (s/trim (at r 1))))
-                 (if (= (kill-faults root dir cc target (read-file src)) 0)
+                 (if (and (= (kill-faults root dir cc target (read-file src)) 0)
+                          (= (check-caller-bound root dir cc target src obj) 0))
                    (kill-clobbers dir cc (read-file obj) (fpcr-code x64) (saved-registers x64))
                    1))
           (progn (print-err (cat "[FAIL] leaf differential rc=" (str (at r 0)) "\n" (at r 1) (at r 2))) 1))))))
