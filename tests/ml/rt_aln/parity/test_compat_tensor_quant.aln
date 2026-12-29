@@ -9,8 +9,8 @@
 ;;;     depend on the vector width of the build, so those verbs only have hand-worked cases.
 ;;;
 ;;; Build and run from the repository root:
-;;;   build/alien -O2 --lib-dir lib --lib-dir ext/ml/rt_aln
-;;;     --file tests/ml/rt_aln/parity/test_compat_tensor_quant.aln --link-exe <test-bin>
+;;;   build/alien -O2 --lib-dir lib --lib-dir ext/ml/rt_aln \
+;;;     --file tests/ml/rt_aln/parity/test_compat_tensor_quant.aln --link-exe <test-bin> \
 ;;;     --link-lib dl --link-lib pthread --link-lib m && <test-bin>
 
 (import cpu.rt_iface :as rt)

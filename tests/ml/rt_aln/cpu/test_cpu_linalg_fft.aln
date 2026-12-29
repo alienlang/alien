@@ -1,5 +1,5 @@
 ;;; Standalone executable suite for cpu.linalg_fft, driven through the frozen verb registry.
-;;; alien -O2 --lib-dir lib --lib-dir ext/ml/rt_aln --file tests/ml/rt_aln/cpu/test_cpu_linalg_fft.aln
+;;; alien -O2 --lib-dir lib --lib-dir ext/ml/rt_aln --file tests/ml/rt_aln/cpu/test_cpu_linalg_fft.aln \
 ;;;   --link-exe <test-bin> --link-lib dl --link-lib pthread --link-lib m
 ;;;
 ;;; Factorizations are checked by reconstruction and orthogonality, transforms against a direct DFT sum, and

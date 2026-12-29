@@ -7,7 +7,7 @@
 ;;; against oracles written here in plain f64 arithmetic that share no code with the module under test.
 ;;;
 ;;; Build and run from the repository root:
-;;;   build/alien -O2 --lib-dir lib --lib-dir ext/ml/rt_aln --file tests/ml/rt_aln/parity/test_compat_plan_ops.aln
+;;;   build/alien -O2 --lib-dir lib --lib-dir ext/ml/rt_aln --file tests/ml/rt_aln/parity/test_compat_plan_ops.aln \
 ;;;     --link-exe <test-bin> --link-lib dl --link-lib pthread --link-lib m && <test-bin>
 
 (import cpu.rt_iface :as rt)

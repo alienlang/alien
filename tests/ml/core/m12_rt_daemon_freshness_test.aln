@@ -8,6 +8,8 @@
 ;;; ext/ml source, the build mode and the host ISA. That cache's binary, ext/ml/build/alien-ml-rt-native, is only verified
 ;;; when rt-build-daemon hands it out: seven tests that opened it directly ran a daemon left over from older ext/ml
 ;;; sources after any edit (and m12_opt3_bf16_recsys_test failed outright when it was absent), so naming it counts too.
+;;; The same holds for the Pure-Alien output ext/ml/build/alien-ml-rt-pure and the -pure outputs of the private
+;;; M11/M18 builds: only rt-build-daemon verifies them, so any covered test that names one is stale.
 ;;; So does naming ext/ml/build/alien-ml-rt, the packed binary that only make ml-runtime builds, in tests that launch a
 ;;; daemon instead of auditing that packed ELF artifact itself. Only a closed, explicit exact-filename allowlist of
 ;;; verified packed-artifact auditors (12 audit-only ELF/Mach-O leaf suites, plus 2 build-and-test suites
@@ -22,7 +24,12 @@
 
 (import str :as s)
 
-;; Raw unquoted stale daemon paths forbidden in EVERY covered ML test.
+;; Raw unquoted stale daemon paths forbidden in EVERY covered ML test. The -pure names are
+;; the verified Pure-Alien outputs of rt-build-daemon, including the private M11/M18 variants;
+;; this lint refuses them unconditionally, even in a test that calls rt-build-daemon. The
+;; non -pure M11/M18 C-cache names (alien-ml-rt-m11-native, alien-ml-rt-m18-bf16-native) are
+;; deliberately NOT listed: two legacy CPU suites outside rt_aln (m11_cpu_bf16_test.aln,
+;; m18_qdecode_bf16_fast_test.aln) name them as rt-build-daemon outputs and stay accepted.
 (def- always-stale-raw () -> (list str)
   (list "build/alien_ml_rt"
         "./build/alien_ml_rt"
@@ -31,7 +38,13 @@
         "ext/ml/build/alien-ml-rt-native"
         "./ext/ml/build/alien-ml-rt-native"
         "ext/ml/build/alien-ml-rt-asan"
-        "./ext/ml/build/alien-ml-rt-asan"))
+        "./ext/ml/build/alien-ml-rt-asan"
+        "ext/ml/build/alien-ml-rt-pure"
+        "./ext/ml/build/alien-ml-rt-pure"
+        "ext/ml/build/alien-ml-rt-m11-native-pure"
+        "./ext/ml/build/alien-ml-rt-m11-native-pure"
+        "ext/ml/build/alien-ml-rt-m18-bf16-native-pure"
+        "./ext/ml/build/alien-ml-rt-m18-bf16-native-pure"))
 
 ;; Wraps each string in xs with ASCII double quotes.
 (def- quote-all ((xs (list str))) -> (list str)
@@ -150,6 +163,12 @@
         (s/ends-with np "/ext/ml/build/alien-ml-rt-native")
         (equal np "ext/ml/build/alien-ml-rt-asan")
         (s/ends-with np "/ext/ml/build/alien-ml-rt-asan")
+        (equal np "ext/ml/build/alien-ml-rt-pure")
+        (s/ends-with np "/ext/ml/build/alien-ml-rt-pure")
+        (equal np "ext/ml/build/alien-ml-rt-m11-native-pure")
+        (s/ends-with np "/ext/ml/build/alien-ml-rt-m11-native-pure")
+        (equal np "ext/ml/build/alien-ml-rt-m18-bf16-native-pure")
+        (s/ends-with np "/ext/ml/build/alien-ml-rt-m18-bf16-native-pure")
         (and (s/ends-with np "/build/alien_ml_rt")
              (not (s/ends-with np "ext/ml/build/alien_ml_rt")))
         (and (s/ends-with np "/build/alien-ml-rt")
@@ -2596,6 +2615,33 @@
     (check "detects the ASan cache opened directly" (offending-line-p (cat q "ext/ml/build/alien-ml-rt-asan" q)))
     (check "detects the ./ ASan cache opened directly"
            (offending-line-p (cat "(sh/exec-p " q "./ext/ml/build/alien-ml-rt-asan" q ")")))
+    (check "detects the Pure-Alien daemon opened directly" (offending-line-p (cat "(sh/exec-p " q "ext/ml/build/alien-ml-rt-pure" q ")")))
+    (check "detects the M11 native pure daemon opened directly" (offending-line-p (cat "(sh/exec-p " q "ext/ml/build/alien-ml-rt-m11-native-pure" q ")")))
+    (check "detects the M18 bf16 native pure daemon opened directly" (offending-line-p (cat "(sh/exec-p " q "ext/ml/build/alien-ml-rt-m18-bf16-native-pure" q ")")))
+    (check "rejects Pure-Alien daemon launched in a regular test" (source-offends-p "regular_test.aln" (cat "(def- f () (rt/rt-start " q "ext/ml/build/alien-ml-rt-pure" q " " q "cpu" q "))")))
+    (check "detects the ./ Pure-Alien daemon opened directly" (offending-line-p (cat "(sh/exec-p " q "./ext/ml/build/alien-ml-rt-pure" q ")")))
+    (check "detects the ./ M11 native pure daemon opened directly" (offending-line-p (cat "(sh/exec-p " q "./ext/ml/build/alien-ml-rt-m11-native-pure" q ")")))
+    (check "detects the ./ M18 bf16 native pure daemon opened directly" (offending-line-p (cat "(sh/exec-p " q "./ext/ml/build/alien-ml-rt-m18-bf16-native-pure" q ")")))
+    ;; Non-raw spellings below exercise always-stale-path-p (POSIX normalization and cat
+    ;; evaluation) without any always-stale-paths substring, so deleting any single new
+    ;; -pure clause of always-stale-path-p makes these checks fail. Each -pure clause
+    ;; gets its own normalized or cat-joined spelling for ext/ml/build/... and
+    ;; ./ext/ml/build/... forms, direct (equal) and absolute (ends-with).
+    (check "rejects dot-segment Pure-Alien daemon after normalization" (source-offends-p "regular_test.aln" (cat "(def- f () (rt/rt-start " q "ext/ml/./build/alien-ml-rt-pure" q " " q "cpu" q "))")))
+    (check "rejects cat-joined Pure-Alien daemon after evaluation" (source-offends-p "regular_test.aln" (cat "(def- f () (rt/rt-start (cat " q "ext/ml/build" q " " q "/alien-ml-rt-pure" q ") " q "cpu" q "))")))
+    (check "rejects ./ dot-segment Pure-Alien daemon after normalization" (source-offends-p "regular_test.aln" (cat "(def- f () (rt/rt-start " q "./ext/ml/./build/alien-ml-rt-pure" q " " q "cpu" q "))")))
+    (check "rejects absolute-path Pure-Alien daemon after normalization" (source-offends-p "regular_test.aln" (cat "(def- f () (rt/rt-start " q "/x/ext/ml/build/alien-ml-rt-pure" q " " q "cpu" q "))")))
+    (check "rejects ./ absolute-path Pure-Alien daemon after normalization" (source-offends-p "regular_test.aln" (cat "(def- f () (rt/rt-start " q "./x/ext/ml/build/alien-ml-rt-pure" q " " q "cpu" q "))")))
+    (check "rejects dot-segment M11 native pure daemon after normalization" (source-offends-p "regular_test.aln" (cat "(def- f () (rt/rt-start " q "ext/ml/./build/alien-ml-rt-m11-native-pure" q " " q "cpu" q "))")))
+    (check "rejects cat-joined M11 native pure daemon after evaluation" (source-offends-p "regular_test.aln" (cat "(def- f () (rt/rt-start (cat " q "ext/ml/build" q " " q "/alien-ml-rt-m11-native-pure" q ") " q "cpu" q "))")))
+    (check "rejects ./ dot-segment M11 native pure daemon after normalization" (source-offends-p "regular_test.aln" (cat "(def- f () (rt/rt-start " q "./ext/ml/./build/alien-ml-rt-m11-native-pure" q " " q "cpu" q "))")))
+    (check "rejects absolute-path M11 native pure daemon after normalization" (source-offends-p "regular_test.aln" (cat "(def- f () (rt/rt-start " q "/x/ext/ml/build/alien-ml-rt-m11-native-pure" q " " q "cpu" q "))")))
+    (check "rejects ./ absolute-path M11 native pure daemon after normalization" (source-offends-p "regular_test.aln" (cat "(def- f () (rt/rt-start " q "./x/ext/ml/build/alien-ml-rt-m11-native-pure" q " " q "cpu" q "))")))
+    (check "rejects dot-segment M18 bf16 native pure daemon after normalization" (source-offends-p "regular_test.aln" (cat "(def- f () (rt/rt-start " q "ext/ml/./build/alien-ml-rt-m18-bf16-native-pure" q " " q "cpu" q "))")))
+    (check "rejects cat-joined M18 bf16 native pure daemon after evaluation" (source-offends-p "regular_test.aln" (cat "(def- f () (rt/rt-start (cat " q "ext/ml/build" q " " q "/alien-ml-rt-m18-bf16-native-pure" q ") " q "cpu" q "))")))
+    (check "rejects ./ dot-segment M18 bf16 native pure daemon after normalization" (source-offends-p "regular_test.aln" (cat "(def- f () (rt/rt-start " q "./ext/ml/./build/alien-ml-rt-m18-bf16-native-pure" q " " q "cpu" q "))")))
+    (check "rejects absolute-path M18 bf16 native pure daemon after normalization" (source-offends-p "regular_test.aln" (cat "(def- f () (rt/rt-start " q "/x/ext/ml/build/alien-ml-rt-m18-bf16-native-pure" q " " q "cpu" q "))")))
+    (check "rejects ./ absolute-path M18 bf16 native pure daemon after normalization" (source-offends-p "regular_test.aln" (cat "(def- f () (rt/rt-start " q "./x/ext/ml/build/alien-ml-rt-m18-bf16-native-pure" q " " q "cpu" q "))")))
     (check "ignores rt-build-daemon itself" (not (offending-line-p (cat "(rt/rt-build-daemon " q "." q " nil)"))))
     (check "allows packed-artifact audit in allowlisted _fs_test"
            (not (offending-line-for-p "m18_w8f_shampoo_pretrain_fs_test.aln"
