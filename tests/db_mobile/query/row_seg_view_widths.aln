@@ -64,10 +64,36 @@
             ((fx= n 3) (table 2 "notes" (list title body) (vec 1 2 3) (vec u (val/col-limit-bytes 65536) u)))
             (t (table 2 "notes" (list title body a b) (vec 1 2 3 4 5) (vec u u u u u))))))
 
-  ;; Use the normal write path so both the resident delta and checkpoint have identical tiny rows.
-  (def- tiny-put ((n i64) (pk i64)) -> cd/WriteOp
+  ;; A row of tiny-table n.
+  (def- tiny-row ((n i64) (pk i64)) -> dbt/DbRow
     (let ((id (dbt/DbInt pk)) (x (dbt/DbText "x")))
-      (cd/OpPut 2 (dbt/make-dbrow pk (cond ((fx= n 2) (vec id x)) ((fx= n 3) (vec id x x)) (t (vec id x x x x)))))))
+      (dbt/make-dbrow pk
+        (cond ((fx= n 2) (vec id x)) ((fx= n 3) (vec id x x)) (t (vec id x x x x))))))
+
+  ;; Use the normal write path so both the resident delta and checkpoint have identical tiny rows.
+  (def- tiny-put ((n i64) (pk i64)) -> cd/WriteOp (cd/OpPut 2 (tiny-row n pk)))
+
+  ;; Rows of the keys in pks.
+  (def- tiny-map ((n i64) (pks (list i64)) (acc (map i64 dbt/DbRow))) -> (map i64 dbt/DbRow)
+    (if (null pks) acc (tiny-map n (cdr pks) (put acc (car pks) (tiny-row n (car pks))))))
+
+  ;; Dense chunks hold keys from 0 up. Negative keys stay in the sparse map, where lookups search
+  ;; for them, both in a rebuild and after a batch that touched them in descending or mixed order.
+  (def- negative-keys-ok ((n i64)) -> bool
+    (let* ((all (gen -64 7 (lambda (pk) pk) nil)) (rows (tiny-map n all (map)))
+           (neg (gen -8 -1 (lambda (pk) pk) nil)) (few (tiny-map n (cons 0 neg) (map))))
+      (and (bind (sparse chunks bytes) (cd/split-map-to-chunks-charged rows)
+             (and (fx= (map-len sparse) 64) (equal (map-keys chunks) (list 0))
+                  (fx= bytes (cd/CHUNK-VEC-BYTES))
+                  (all-of all
+                    (lambda (pk) (equal (cd/delta-lookup sparse chunks pk) (get rows pk))))
+                  (equal (cd/materialize-delta-map sparse chunks) rows)))
+           ;; Key 0 alone is too few rows for a chunk, so nothing may be packed or charged.
+           (all-of (list (cons 0 (reverse neg)) (cons 0 neg))
+             (lambda (touched)
+               (bind (chunks packed bytes old) (cd/flush-dirty-chunks few (map) (map) 0 touched)
+                 (and (fx= (map-len chunks) 0) (fx= (map-len packed) 0)
+                      (fx= bytes 0) (fx= old 0))))))))
 
   ;; Check page contents and continuation under the default budget, not just status 0.
   (def- tiny-page ((snap en/DbSnap) (acc qr/AccessPath) (cols (list i64)) (lim i64) (more bool)) -> bool
@@ -93,4 +119,5 @@
     (expect (res/Ok cr) (create (tiny-table n) 8388608)
       (let* ((ops (gen 1 (if (fx= n 2) 200 50) (lambda (pk) (tiny-put n pk)) nil))
              (es (lifecycle cr (commit-ops (en/createresult-engine cr) ops))))
-        (and (fx= (len es) 3) (all-of es (lambda (e) (tiny-queries (en/engine-pub-snap e) n))))))))
+        (and (fx= (len es) 3) (all-of es (lambda (e) (tiny-queries (en/engine-pub-snap e) n)))
+             (negative-keys-ok n))))))
