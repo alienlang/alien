@@ -6,6 +6,11 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- The AlienDB guide has more known problems. A promotion and rejoining a replica that isn't outdated can lose
+  acknowledged writes in the `ALNR` cluster. TCP Raft can lose one after a failed disk write, and it takes no more
+  writes once the next one would pass 256 MiB of row WAL. An archive of `db.pitr` can mix two histories when the old
+  archive and the old cursor are used again after a restore. For most of these there is no safe way yet, and the guide
+  says so.
 - The AlienDB guide lists the known problems of the `ALNR` cluster and of TCP Raft. Acknowledged writes can be lost
   after a failover, a membership change, a move whose `MIG_COMMIT` reply gets lost, a stale read in a transaction or a
   failed disk write. Clusters with one replica for each shard are affected by the move and the stale reads. A Raft
