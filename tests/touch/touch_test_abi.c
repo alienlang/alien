@@ -362,7 +362,6 @@ int32_t am_t_offthread_varlist_win(const AmIosHost *h, i64 y, i64 height, u32 ov
     return am_t_thread(am_t_vl_thr_entry, &t) ? t.rc : -999;
 }
 #endif
-int32_t am_t_https_url_valid(const uint8_t *s, uint64_t n) { return am_https_url_valid(s, (size_t)n) ? 1 : 0; }
 int32_t am_t_validate_native_svc_json(const char *svc, const uint8_t *json, uint64_t n, AmNativeServiceArgs *out) {
     return am_validate_native_service_json(svc, json, (size_t)n, out);
 }
