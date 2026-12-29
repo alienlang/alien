@@ -408,9 +408,33 @@
     (511237878 (ad/AIFcsel t 22 23 24 (enc/CC-LE))) (2657485451 (ad/AIFpToGpr 1 11 20))
     (511181421 (ad/AIFpToGpr 0 13 19))))
 
+;; Arm A64 MRS/MSR encodings use S3_3_C4_C4_0 for FPCR and S3_3_C4_C4_1 for FPSR.
+;; Distinct Rt values pin the low five bits independently of the system register and direction.
+(def- t-fp-system-registers () -> bool
+  (fields= ((enc/enc-mrs-fpcr 11) 3577431051) ;; D53B440B, mrs x11, fpcr
+           ((enc/enc-msr-fpcr 19) 3575333907) ;; D51B4413, msr fpcr, x19
+           ((enc/enc-mrs-fpsr 13) 3577431085) ;; D53B442D, mrs x13, fpsr
+           ((enc/enc-msr-fpsr 21) 3575333941))) ;; D51B4435, msr fpsr, x21
+
+;; Arm A64 scalar SCVTF/UCVTF distinguish integer width (sf), FP size (ftype), and signedness.
+(def- t-int-to-fp-words () -> bool
+  (fields= ((enc/enc-scvtf-w-to-s 23 12) 505545111) ;; 1E220197, scvtf s23, w12
+           ((enc/enc-scvtf-x-to-d 25 14) 2657223129) ;; 9E6201D9, scvtf d25, x14
+           ((enc/enc-ucvtf-w-to-s 27 16) 505610779) ;; 1E23021B, ucvtf s27, w16
+           ((enc/enc-ucvtf-x-to-d 29 17) 2657288765))) ;; 9E63023D, ucvtf d29, x17
+
+;; A64 register-offset halfword forms use option=011 and S=0 for an unscaled Xm.
+;; The Advanced SIMD unary forms use Q=1 and sz=1 for two double lanes.
+(def- t-halfword-and-fp64-words () -> bool
+  (fields= ((enc/enc-ldrsh-reg 13 (enc/REG-SP) 9) 2028563437) ;; 78E96BED, ldrsh w13, [sp, x9]
+           ((enc/enc-strh-reg 14 19 10) 2016045678) ;; 782A6A6E, strh w14, [x19, x10]
+           ((enc/enc-vfabs-2d 21 14) 1323366869) ;; 4EE0F9D5, fabs v21.2d, v14.2d
+           ((enc/enc-vfsqrt-2d 23 11) 1860303223))) ;; 6EE1F977, fsqrt v23.2d, v11.2d
+
 ;; Main entry point.
 (def main () -> i64
   (if (and (t-enc-operands) (t-dec-operands))
     (first-fail (list (t-enc-core) (t-elf-reloc) (t-elf-exec) (t-macho-reloc)
-                      (t-enc-limits) (t-dec-limits) (t-elf-limits) (t-macho-limits)) 1)
+                      (t-enc-limits) (t-dec-limits) (t-elf-limits) (t-macho-limits)
+                      (t-fp-system-registers) (t-int-to-fp-words) (t-halfword-and-fp64-words)) 1)
     1))

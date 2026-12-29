@@ -531,6 +531,36 @@
       ((list 65 15 174 84 36 16) s (dec/OP-LDMXCSR) nil)
       ((list 102 69 15 214 76 36 16) s (dec/OP-SSE2-MOV) t))))
 
+;; Compare the full instruction against Intel SDM Vol. 2 encodings, independently of the decoder.
+(def- exact-bytes ((insn enc/X64Buf) (want (list i64))) -> bool
+  (equal (car (enc/buf-finish insn 0)) (bytes-of want)))
+
+;; VEX.128 high registers separate the inverted R/B extensions from vvvv.
+;; VINSERTPS also exercises X and a scale-4 SIB with a displacement just outside disp8.
+(def- t-vex128-fields () -> bool
+  (let ((b (enc/buf-new)))
+    (bool-cases exact-bytes
+      ((enc/x-vmovddup b 10 13) (list 196 65 123 18 213)) ;; vmovddup xmm10, xmm13
+      ((enc/x-vunpcklpd b 9 12 11) (list 196 65 25 20 203)) ;; vunpcklpd xmm9, xmm12, xmm11
+      ((enc/x-vunpckhpd b 9 12 11) (list 196 65 25 21 203)) ;; vunpckhpd xmm9, xmm12, xmm11
+      ((enc/x-vroundss-rr b 9 12 11 9) (list 196 67 25 10 203 9)) ;; vroundss xmm9, xmm12, xmm11, 9
+      ((enc/x-vinsertps-rsib b 10 13 12 9 4 128 17) (list 196 3 17 33 148 140 128 0 0 0 17))))) ;; xmm10, xmm13, [r12+r9*4+128], 17
+
+;; VEX.256 sets L even when an operand names an XMM register. VEX.pp selects truncation
+;; for opcode 5B, and VEX.vvvv is reserved for the two-operand conversion/broadcast forms.
+(def- t-vex256-fields () -> bool
+  (let ((b (enc/buf-new)))
+    (bool-cases exact-bytes
+      ((enc/x-vcvttps2dq256-rr b 10 13) (list 196 65 126 91 213)) ;; vcvttps2dq ymm10, ymm13
+      ((enc/x-vcvtdq2ps256-rr b 11 14) (list 196 65 124 91 222)) ;; vcvtdq2ps ymm11, ymm14
+      ((enc/x-vextractf128-rr b 11 14 1) (list 196 67 125 25 243 1)) ;; vextractf128 xmm11, ymm14, 1
+      ((enc/x-vinsertf128-rr b 10 13 11 1) (list 196 67 21 24 211 1)) ;; vinsertf128 ymm10, ymm13, xmm11, 1
+      ((enc/x-vperm2f128 b 10 13 11 49) (list 196 67 21 6 211 49)) ;; vperm2f128 ymm10, ymm13, ymm11, 0x31
+      ((enc/x-vpalignr256 b 10 13 11 7) (list 196 67 21 15 211 7)) ;; vpalignr ymm10, ymm13, ymm11, 7
+      ((enc/x-vblendps256 b 10 13 11 165) (list 196 67 21 12 211 165)) ;; vblendps ymm10, ymm13, ymm11, 0xA5
+      ((enc/x-vbroadcastss256 b 10 13) (list 196 66 125 24 213)) ;; vbroadcastss ymm10, xmm13
+      ((enc/x-vpermilps256 b 10 13 27) (list 196 67 125 4 213 27))))) ;; vpermilps ymm10, ymm13, 0x1B
+
 ;; Entry point: returns 0 on full pass, or bitmask of failed tests.
 (def main () -> i64
   (let ((core (let ((r0 (if (t-gpr-golden) 0 1))
@@ -547,5 +577,7 @@
         (extra (fxor (if (t-enc-vex-extra) 0 1024)
                      (fxor (if (t-dec-gpr-operands) 0 2048)
                            (fxor (if (t-dec-vex-operands) 0 4096)
-                                 (if (t-dec-memory-direction) 0 8192))))))
+                                 (fxor (if (t-dec-memory-direction) 0 8192)
+                                       (fxor (if (t-vex128-fields) 0 16384)
+                                             (if (t-vex256-fields) 0 32768))))))))
     (fxor core extra)))

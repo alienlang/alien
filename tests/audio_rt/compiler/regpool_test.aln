@@ -10,6 +10,7 @@
 ;;; 6. Last uses with repeated names, names in index expressions, and loop counters or nested locals that hide a local.
 ;;; 7. top-k and the constant collection: least score, skipped keys, and order when fewer keys than asked for qualify.
 ;;; 8. Loop counters in the register peaks.
+;;; 9-11. Bulk release, reset across branches, and scanning windows above bit or slot zero.
 ;;; main returns 0 when every group passes, else the 1-based index of the first failing group.
 
 (import audio_rt.ir :as ir)
@@ -338,5 +339,54 @@
       ((list (ilet "k") (for "i" (list at-k))) 0 2) ((list (ilet "k") (exit "i" (list at-k))) 0 2) ((list (ilet "k") (for "i" nil)) 0 1)
       ((list (exit "i" (list (ilet "k") at-k))) 0 2) ((list (exit "i" (list x (use "x")))) 1 1) ((list x (exit "i" (list x (use "x"))) (use "x")) 2 1))))
 
+;; AArch64 branch snapshots keep v8, x9, and spill slot 0. Bulk release empties all three
+;; classes. Restoring that snapshot from a fresh sibling still requires its frame capacity.
+(def- t-a64-pool-branches () -> bool
+  (let* ((empty (arm/lp-new))
+         (wide (arm/lp-with-lims empty 24 9))
+         (v (arm/lp-alloc wide (ir/TF32)))
+         (g (arm/lp-alloc (cdr v) (ir/TI64)))
+         (s (arm/lp-alloc-cap (cdr g) (ir/TF32) 0))
+         (cleared (arm/lp-free-list (cdr s) (list (car s) (car v) (car g))))
+         (restored (arm/lp-reset-to (cdr s) empty))
+         (next-spill (car (arm/lp-alloc-cap restored (ir/TF32) 0))))
+    (and (equal (car v) (arm/make-locslot t 8 (ir/TF32)))
+         (equal (car g) (arm/make-locslot t 9 (ir/TI64)))
+         (equal (car s) (arm/make-locslot nil 0 (ir/TF32)))
+         (fx= (arm/lp-free-vregs cleared) 24) (fx= (arm/lp-free-gregs cleared) 9)
+         (equal (car (arm/lp-alloc-cap cleared (ir/TF32) 0)) (arm/make-locslot nil 0 (ir/TF32)))
+         (fx= (arm/lp-free-vregs restored) 23) (fx= (arm/lp-free-gregs restored) 8)
+         (fx= (arm/lp-used-vregs restored) 1) (fx= (arm/lp-max-spills restored) 1)
+         (equal next-spill (arm/make-locslot nil 1 (ir/TF32))))))
+
+;; x86-64 begins at xmm4 and r8. Releasing the spill first and the two registers after it
+;; frees all three. Reinstating the live snapshot retains both its vector and spill peaks.
+(def- t-x64-pool-branches () -> bool
+  (let* ((empty (x64/lp-new))
+         (v (x64/lp-alloc empty (ir/TF64)))
+         (g (x64/lp-alloc (cdr v) (ir/TI32)))
+         (s (x64/lp-alloc-spill (cdr g) (ir/TI32)))
+         (cleared (x64/lp-free-list (cdr s) (list (car s) (car v) (car g))))
+         (restored (x64/lp-reset-to (cdr s) empty)))
+    (and (equal (car v) (x64/make-locslot t 4 (ir/TF64)))
+         (equal (car g) (x64/make-locslot t 8 (ir/TI32)))
+         (equal (car s) (x64/make-locslot nil 0 (ir/TI32)))
+         (fx= (x64/lp-free-vregs cleared) 10) (fx= (x64/lp-free-gregs cleared) 4)
+         (equal (car (x64/lp-alloc-spill cleared (ir/TI32))) (x64/make-locslot nil 0 (ir/TI32)))
+         (fx= (x64/lp-free-vregs restored) 9) (fx= (x64/lp-free-gregs restored) 3)
+         (fx= (x64/lp-used-vregs restored) 1) (fx= (x64/lp-max-spills restored) 1)
+         (equal (car (x64/lp-alloc-spill restored (ir/TI32))) (x64/make-locslot nil 1 (ir/TI32))))))
+
+;; In mask 0b010010, bits [1,5) hold two free positions (2 and 3), while [1,2) is full.
+;; Stack-slot lookup starts at the requested slot, even with unsorted and repeated indices.
+(def- t-pool-windows () -> bool
+  (and (fx= (rc/first-free-bit 18 1 5) 2)
+       (fx= (rc/first-free-bit 18 1 2) -1)
+       (fx= (rc/count-free-bits 18 1 5 7) 9)
+       (fx= (rc/count-free-bits 18 5 5 7) 7)
+       (fx= (rc/first-free-slot (list 11 4 9 8 9) 8) 10)))
+
 ;; Entry point: 0 when every group passes.
-(def main () -> i64 (first-fail (list (t-bits) (t-new) (a64-histories 0) (x64-histories 0) (t-helpers) (t-last-use) (t-top-k) (t-counters)) 1))
+(def main () -> i64
+  (first-fail (list (t-bits) (t-new) (a64-histories 0) (x64-histories 0) (t-helpers) (t-last-use) (t-top-k) (t-counters)
+                    (t-a64-pool-branches) (t-x64-pool-branches) (t-pool-windows)) 1))
