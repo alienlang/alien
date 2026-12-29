@@ -1,0 +1,310 @@
+;;; Direct leaf checks: E10 GELU, expdiff and SiLU/SwiGLU slice bounds, plus the binary16 dot leaf.
+;;; Production text-op checks: ampk_exec_ops dispatches GELU, SwiGLU and norms into ampk_ops_text_s.als.
+;;; These run on shipping objects against independent expectations; the small model fixture bypasses package validation.
+
+(import ml_mobile.ref_numerics :as rn)
+(import ml_mobile.ref_speech :as rs)
+
+(extern-c alloc "calloc" ((n u64) (size u64)) -> c-ptr)
+(extern-c release "free" ((p c-ptr)) -> void)
+(extern-c gelu-leaf "ampk_math_e10_gelu_f32" ((x f32) (variant i64)) -> f32)
+(extern-c expdiff "ampk_math_e10_expdiff_f32" ((a f32) (b f32)) -> f32)
+(extern-c swiglu-leaf "ampk_math_e10_silu_swiglu_row_f32"
+  ((gate c-ptr) (gn i64) (up c-ptr) (un i64) (dst c-ptr) (dn i64) (has-up i64)) -> i64)
+(extern-c exec-op "ampk_exec_ops" ((model c-ptr) (record c-ptr) (pos u32) (n u32) (last i32)) -> i32)
+(extern-c tier "ampk_find_tier" ((name c-str)) -> c-ptr)
+(extern-c dot-half "ampk_tx_dot_f16" ((w c-ptr) (xs c-ptr) (n i64) (tmp c-ptr)) -> f32)
+
+;; Report each failed property by name, while retaining all later checks.
+(def- check ((name str) (ok bool)) -> i64 !io
+  (if ok 0 (progn (print-err (cat "[FAIL] math/text adversarial: " name)) 1)))
+
+;; Compare arithmetic results exactly except for the unspecified sign and payload of NaNs.
+(def- canonical ((u i64)) -> i64
+  (if (fx> (fxand u 2147483647) 2139095040) 2143289344 u))
+
+;; Mixed signs in the sensitive mid-range and inputs bracketing 4.0 and 9.0109138.
+;; The 19-lane text row puts nonzero, distinct inputs in the partial block as well as in full blocks.
+(def- gelu-inputs () -> (list f64)
+  (list 0.25 -0.25 0.75 -0.75 1.5 -1.5 2.0 -2.0 3.99 -4.01 4.0 4.01 9.0 -9.02 9.0109138 9.02 1.125 -1.125 0.0))
+
+;; Convert the short input lists to exact expected values or encodings.
+(def- (map-list a) ((f (fn (f64) a !pure)) (xs (list f64))) -> (list a)
+  (if (null xs) nil (cons (funcall f (car xs)) (map-list f (cdr xs)))))
+
+;; Compare the direct E10 leaf to the pure reference, including exceptional binary32 encodings.
+(def- gelu-leaf-cases ((variant i64) (bits (list i64))) -> bool !ffi
+  (if (null bits) t
+    (let* ((x (f32-bits->f64 (car bits))) (got (f64->f32-bits (gelu-leaf x variant)))
+           (want (f64->f32-bits (rs/gelu32 x variant))))
+      (and (fx= (canonical got) (canonical want)) (gelu-leaf-cases variant (cdr bits))))))
+
+;; Equality precedes subtraction, even for equal infinities. Unequal non-finite differences give zero.
+(def- expdiff-cases () -> i64 (!io !ffi)
+  (let ((inf (f32-bits->f64 2139095040)) (ninf (f32-bits->f64 4286578688)) (nan (f32-bits->f64 2143289345)))
+    (fx+ (check "expdiff equal infinities" (and (= (expdiff inf inf) 1.0) (= (expdiff ninf ninf) 1.0)
+                                                (= (expdiff -0.0 0.0) 1.0)))
+         (check "expdiff non-finite differences" (and (= (expdiff inf 0.0) 0.0) (= (expdiff ninf 0.0) 0.0)
+                                                      (= (expdiff nan 0.0) 0.0) (= (expdiff 0.0 nan) 0.0))))))
+
+;; Populate a binary32 row from independent test inputs.
+(def- write-row ((p int) (xs (list f64))) -> i64 !ffi
+  (if (null xs) 0
+    (progn (ffi-write-f32 p 0 (car xs)) (write-row (ffi-ptr-add p 4) (cdr xs)))))
+
+;; Compare each output word, including the sign bit of zero.
+(def- row-matches ((p int) (xs (list f64))) -> bool !ffi
+  (or (null xs) (and (= (ffi-read-u32 p 0) (f64->f32-bits (car xs)))
+                    (row-matches (ffi-ptr-add p 4) (cdr xs)))))
+
+;; Binary32 SiLU oracle, also used for the gate of the production SwiGLU op.
+(def- ref-silu ((x f64)) -> f64
+  (rn/r32-mul x (rs/sigmoid32 x)))
+
+;; A rejected short slice must leave all three words intact; unused up may be null for a nonempty row.
+(def- slice-bounds () -> bool !ffi
+  (let* ((short (alloc 2 4)) (full (alloc 3 4)) (d (alloc 3 4))
+         (xs (list -1.0 0.5 2.0)) (canary (f32-bits->f64 2779096485)) (untouched (list canary canary canary))
+         (ok (and (not (= short 0)) (not (= full 0)) (not (= d 0))
+                  (progn (write-row full xs) (ffi-memset d 165 12)
+                    (and (= (swiglu-leaf short 2 full 3 d 3 1) 1) (row-matches d untouched)
+                         (= (swiglu-leaf full 3 short 2 d 3 1) 1) (row-matches d untouched)
+                         (= (swiglu-leaf full 3 0 0 d 3 0) 0) (row-matches d (map-list ref-silu xs)))))))
+    (release short) (release full) (release d)
+    ok))
+
+;; Minimal validated-layout model for a single row operator; offsets are audited by mlm_abi_check.
+(struct Fixture (model int) (plan int) (mem int) (tensors int) (meta int) (data int) (weights int) (scratch int) (record int))
+
+;; Write pointer fields without embedding target addresses in the fixture bytes.
+(def- pointers ((p int) (fields (list (pair i64 int)))) -> i64 !ffi
+  (if (null fields) 0
+    (progn (ffi-write-ptr p (car (car fields)) (cdr (car fields))) (pointers p (cdr fields)))))
+
+;; These allocations match the native ABI and are all reclaimed on normal completion.
+(def- fixture () -> Fixture !ffi
+  (let ((f (make-Fixture (alloc 1 3792) (alloc 1 144) (alloc 1 56) (alloc 1 144) (alloc 1 256)
+                         (alloc 1 256) (alloc 1 128) (alloc 1 65536) (alloc 1 64))))
+    f))
+
+;; Keep allocation failure separate from kernel failure and avoid dereferencing a null buffer.
+(def- parts ((f Fixture)) -> (list int)
+  (list (Fixture-model f) (Fixture-plan f) (Fixture-mem f) (Fixture-tensors f) (Fixture-meta f)
+        (Fixture-data f) (Fixture-weights f) (Fixture-scratch f) (Fixture-record f)))
+
+;; Every allocation must be present before any layout field is written.
+(def- allocated ((ps (list int))) -> bool
+  (or (null ps) (and (not (= (car ps) 0)) (allocated (cdr ps)))))
+
+;; Reclaim the complete fixture, including partially allocated fixtures.
+(def- free-parts ((ps (list int))) -> i64 !ffi
+  (if (null ps) 0 (progn (release (car ps)) (free-parts (cdr ps)))))
+
+;; Initialize one thread, scalar tier, Region 2, and two independent parameter tensors.
+(def- init-fixture ((f Fixture)) -> i64 !ffi
+  (let ((m (Fixture-model f)) (t (Fixture-tensors f)))
+    (pointers m (list (cons 48 (Fixture-weights f)) (cons 672 (Fixture-meta f)) (cons 2120 t)
+                     (cons 2128 (Fixture-plan f)) (cons 2136 (Fixture-mem f)) (cons 2144 (Fixture-data f))
+                     (cons 2160 (Fixture-scratch f)) (cons 2400 (tier "scalar"))))
+    (ffi-write-i32 m 12 1)
+    (ffi-write-u64 m 792 65536)
+    (ffi-write-i32 (Fixture-mem f) 8 1)
+    (ffi-write-u64 (Fixture-mem f) 32 256)
+    (ffi-write-u64 t 112 64)
+    0))
+
+;; Four 32-byte views: input, weight, output and bias, each of n lanes.
+(def- views ((f Fixture) (n i64)) -> i64 !ffi
+  (let ((p (Fixture-plan f)) (r (Fixture-record f)))
+    (ffi-memset p 0 144)
+    (ffi-write-i32 p 48 2147483648)
+    (ffi-write-i32 p 80 0)
+    (ffi-write-u64 p 88 128)
+    (ffi-write-i32 p 112 2147483649)
+    (ffi-write-i32 p 20 1)
+    (ffi-write-i32 p 84 1)
+    (ffi-write-i32 p 32 (fx* n 4))
+    (ffi-write-i32 p 36 (fx* n 4))
+    (ffi-write-i32 p 96 (fx* n 4))
+    (ffi-write-i32 p 100 (fx* n 4))
+    (ffi-memset r 0 64)
+    (ffi-write-i32 r 12 0)
+    (ffi-write-i32 r 16 1)
+    (ffi-write-i32 r 20 2)
+    (ffi-write-i32 r 24 3)
+    (ffi-write-i32 r 36 n)
+    0))
+
+;; Fill a row with one exact encoding, not decimal parsing or an implementation-derived expectation.
+(def- fill ((p int) (i i64) (n i64) (u i64)) -> i64 !ffi
+  (if (fx>= i n) 0 (progn (ffi-write-i32 p (fx* i 4) u) (fill p (fx+ i 1) n u))))
+
+;; Poison every output word and the adjacent canaries before dispatch.
+(def- guard-output ((f Fixture) (n i64)) -> i64 !ffi
+  (ffi-memset (ffi-ptr-add (Fixture-data f) 124) 165 (fx+ 8 (fx* n 4))))
+
+;; Check writes stay inside the output view, including the last partial SIMD block.
+(def- guards-intact ((f Fixture) (n i64)) -> bool !ffi
+  (and (= (ffi-read-u32 (Fixture-data f) 124) 2779096485)
+       (= (ffi-read-u32 (Fixture-data f) (fx+ 128 (fx* n 4))) 2779096485)))
+
+;; The constant-row cases need exact expected encodings as well as intact canaries.
+(def- output-is ((f Fixture) (i i64) (n i64) (u i64)) -> bool !ffi
+  (if (fx>= i n) (guards-intact f n)
+    (and (= (ffi-read-u32 (Fixture-data f) (fx+ 128 (fx* i 4))) u) (output-is f (fx+ i 1) n u))))
+
+;; Row outputs begin at Region 2 byte 128, as set by views.
+(def- output-matches ((f Fixture) (xs (list f64))) -> bool !ffi
+  (and (row-matches (ffi-ptr-add (Fixture-data f) 128) xs) (guards-intact f (len xs))))
+
+;; Execute one text op directly; this fixture does not exercise the package parser.
+(def- run-op ((f Fixture)) -> i64 !ffi
+  (exec-op (Fixture-model f) (Fixture-record f) 0 1 1))
+
+;; Execute a norm after setting its epsilon.
+(def- norm ((f Fixture) (code i64) (epsilon i64)) -> i64 !ffi
+  (ffi-write-i32 (Fixture-record f) 0 code)
+  (ffi-write-i32 (Fixture-record f) 60 epsilon)
+  (run-op f))
+
+;; Internal RMSNorm leaf behavior outside the package epsilon domain [2^-40, 1]. x=2^-70, epsilon=x*x=2^-140.
+(def- rms-tiny ((f Fixture)) -> bool !ffi
+  (views f 1)
+  (fill (Fixture-weights f) 0 1 1065353216)
+  (fill (Fixture-data f) 0 1 478150656)
+  (guard-output f 1)
+  (let* ((variance (f32-bits->f64 1024)) (denom (rs/sqrt32 variance))
+         (want (f64->f32-bits (rn/r32-div (f32-bits->f64 478150656) denom))))
+    (and (= (norm f 2 512) 0) (output-is f 0 1 want))))
+
+;; Zero RMS rows and constant LayerNorm rows exercise positive epsilon, bias and the scalar tail.
+(def- zero-norms ((f Fixture) (ns (list i64))) -> bool !ffi
+  (if (null ns) t
+    (let ((n (car ns)))
+      (views f n)
+      (fill (Fixture-weights f) 0 n 1065353216)
+      (fill (ffi-ptr-add (Fixture-weights f) 64) 0 n 1073741824)
+      (fill (Fixture-data f) 0 n 0)
+      (guard-output f n)
+      (and (= (norm f 2 (f64->f32-bits 0.001)) 0) (output-is f 0 n 0)
+           ;; Use nonzero constants only where the reciprocal width preserves the mean exactly.
+           (progn (fill (Fixture-data f) 0 n (if (member n (list 1 4 8)) 1077936128 0))
+                  (guard-output f n)
+                  (ffi-write-i32 (Fixture-record f) 4 4)
+                  (and (= (norm f 3 (f64->f32-bits 0.001)) 0) (output-is f 0 n 1073741824)))
+           (zero-norms f (cdr ns))))))
+
+;; A full 8-lane reduction plus a nonzero tail. The nine squared small integers sum exactly to 69.
+(def- rms-partial ((f Fixture)) -> bool !ffi
+  (let* ((xs (list -2.0 -1.0 0.0 1.0 2.0 -3.0 3.0 4.0 -5.0)) (n (len xs)) (eps (rn/r32 0.001))
+         (denom (rs/sqrt32 (rn/r32-add (rn/r32-mul 69.0 (rn/r32-div 1.0 9.0)) eps)))
+         (want (map-list (lambda ((x f64)) -> f64 (rn/r32-mul 2.0 (rn/r32-div x denom))) xs)))
+    (views f n)
+    (write-row (Fixture-data f) xs)
+    (fill (Fixture-weights f) 0 n 1073741824)
+    (guard-output f n)
+    (and (= (norm f 2 (f64->f32-bits eps)) 0) (output-matches f want))))
+
+;; GELU and SwiGLU write view 1. SwiGLU reads gate and up contiguously in the wider view 0.
+(def- activation ((f Fixture) (op i64) (variant i64) (n i64) (input-width i64)) -> i64 !ffi
+  (views f n)
+  (ffi-write-i32 (Fixture-plan f) 32 (fx* input-width 4))
+  (ffi-write-i32 (Fixture-plan f) 36 (fx* input-width 4))
+  (ffi-write-i32 (Fixture-record f) 0 op)
+  (ffi-write-i32 (Fixture-record f) 8 2)
+  (ffi-write-i32 (Fixture-record f) 16 2)
+  (ffi-write-i32 (Fixture-record f) 40 variant)
+  (guard-output f n))
+
+;; Test the GELU opcode, not just the stand-alone E10 leaf: each variant has its own constants in the text unit.
+(def- text-gelu ((f Fixture) (variant i64) (xs (list f64))) -> bool !ffi
+  (let ((n (len xs)))
+    (activation f 11 variant n n)
+    (write-row (Fixture-data f) xs)
+    (and (= (run-op f) 0)
+         (output-matches f (map-list (lambda ((x f64)) -> f64 (rs/gelu32 x variant)) xs)))))
+
+;; Keep the up multiply observable on both full blocks and a tail.
+(def- swiglu-ref ((gs (list f64)) (us (list f64))) -> (list f64)
+  (if (null gs) nil (cons (rn/r32-mul (ref-silu (car gs)) (car us)) (swiglu-ref (cdr gs) (cdr us)))))
+
+;; Positive execution of the SwiGLU text opcode, with different gate and up rows.
+(def- text-swiglu ((f Fixture)) -> bool !ffi
+  (let* ((gs (list -1.0 0.25 1.5 0.0 -0.75)) (us (list 3.0 -2.0 0.5 4.0 -1.5)) (n (len gs)))
+    (activation f 10 0 n (fx* n 2))
+    (write-row (Fixture-data f) (append gs us))
+    (and (= (run-op f) 0) (output-matches f (swiglu-ref gs us)))))
+
+;; Inject one non-finite lane at a time, leaving the other input entirely finite.
+(def- swiglu-bad-words ((f Fixture) (n i64) (lane i64) (bits (list i64))) -> bool !ffi
+  (or (null bits)
+    (progn (fill (Fixture-data f) 0 (fx* n 2) 1065353216)
+           (ffi-write-i32 (Fixture-data f) (fx* lane 4) (car bits))
+           (and (= (run-op f) 5) (swiglu-bad-words f n lane (cdr bits))))))
+
+;; Sweep every lane of either input, including the tail, with infinities and both NaN encodings.
+(def- swiglu-bad-lanes ((f Fixture) (n i64) (begin i64) (end i64)) -> bool !ffi
+  (or (fx>= begin end)
+    (and (swiglu-bad-words f n begin (list 2139095040 4286578688 2143289345 2139095041))
+         (swiglu-bad-lanes f n (fx+ begin 1) end))))
+
+;; Run each production text-op property independently so a failure names the affected path.
+(def- text-rows ((f Fixture) (xs (list f64))) -> i64 (!io !ffi)
+  (let ((n 5))
+    (activation f 10 0 n (fx* n 2))
+    (+ (check "text SwiGLU non-finite gate in SIMD and tail" (swiglu-bad-lanes f n 0 n))
+      (check "text SwiGLU non-finite up in SIMD and tail" (swiglu-bad-lanes f n n (fx* n 2)))
+      (check "text SwiGLU finite row" (text-swiglu f))
+      (check "text GELU quick gain" (text-gelu f 2 xs))
+      (check "text GELU erf polynomial" (text-gelu f 0 xs))
+      (check "text GELU tanh cubic" (text-gelu f 1 xs))
+      (check "text RMSNorm partial block" (rms-partial f))
+      (check "RMSNorm leaf behavior outside package epsilon domain" (rms-tiny f))
+      (check "text zero RMSNorm and constant LayerNorm with bias" (zero-norms f (list 1 3 4 5 7 8 9))))))
+
+;; An independent eight-partial binary16 dot reference, with exact widening from ref_numerics.
+(def- half-partial ((w int) (x int) (i i64) (n i64) (sum f64)) -> f64 !ffi
+  (if (fx>= i n) sum
+    (half-partial w x (fx+ i 8) n
+      (rn/r32-add sum (rn/r32-mul (rn/f16-bits-to-f32 (ffi-read-u16 w (fx* i 2))) (ffi-read-f32 x (fx* i 4)))))))
+
+;; Pairwise folding is part of the production contract, not a sequential sum.
+(def- half-fold ((w int) (x int) (k i64) (width i64) (n i64)) -> f64 !ffi
+  (if (fx= width 1) (half-partial w x k n 0.0)
+    (let ((h (fx/ width 2))) (rn/r32-add (half-fold w x k h n) (half-fold w x (fx+ k h) h n)))))
+
+;; Sweep every short dot residue with an exact-size weight/input row and exactly nine temporary floats.
+(def- half-tails ((n i64)) -> bool !ffi
+  (if (fx> n 17) t
+    (let* ((w (alloc 1 (if (= n 0) 1 (fx* n 2)))) (x (alloc 1 (if (= n 0) 1 (fx* n 4)))) (xs (alloc 1 8)) (tmp (alloc 9 4))
+           (ok (and (not (= w 0)) (not (= x 0)) (not (= xs 0)) (not (= tmp 0))
+                    (progn (half-inputs w x 0 n) (ffi-write-ptr xs 0 x) (ffi-memset tmp 165 36)
+                      (= (canonical (f64->f32-bits (dot-half w xs n tmp)))
+                         (canonical (f64->f32-bits (half-fold w x 0 8 n))))))))
+      (release w) (release x) (release xs) (release tmp)
+      (and ok (half-tails (fx+ n 1))))))
+
+;; Exact powers, signed subnormals and cancellation make absent and misassigned tail terms visible.
+(def- half-inputs ((w int) (x int) (i i64) (n i64)) -> i64 !ffi
+  (if (fx>= i n) 0
+    (progn (ffi-write-u16 w (fx* i 2) (nth (mod i 4) (list 15360 48128 1 32769)))
+           (ffi-write-f32 x (fx* i 4) (f64 (fx+ i 1)))
+           (half-inputs w x (fx+ i 1) n))))
+
+;; Evaluate all named properties, then free the model even when one of them fails.
+(def xa-cli-main () -> i64 (!io !ffi)
+  (let* ((xs (gelu-inputs))
+         (bits (append (map-list (lambda ((x f64)) -> i64 (f64->f32-bits x)) xs)
+                       (list 1092616192 3240099840 2147483648 1 2147483649
+                             2139095039 4286578687 2139095040 4286578688 2143289345 2139095041)))
+         (math (+ (check "E10 GELU tanh leaf" (gelu-leaf-cases 1 bits))
+                  (check "E10 GELU quick leaf" (gelu-leaf-cases 2 bits))
+                  (check "E10 GELU erf leaf" (gelu-leaf-cases 0 bits))
+                  (expdiff-cases) (check "E10 SwiGLU short slices and null up" (slice-bounds))))
+         (f (fixture))
+         (rows (if (allocated (parts f)) (progn (init-fixture f) (text-rows f xs)) (check "fixture allocation" nil)))
+         (half (check "F16 dot empty and all short tails" (half-tails 0))))
+    (free-parts (parts f))
+    (if (= (fx+ math (fx+ rows half)) 0)
+      (progn (print "[PASS] math/text adversarial: direct E10 and F16 leaves; production GELU, SwiGLU and norms") 0)
+      1)))
