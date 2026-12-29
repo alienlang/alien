@@ -160,7 +160,7 @@ Or run individual suites from the repository root. Pure suites build under `--ca
   - **Covers:** Multi-seed chaos for TLS, admission, CDC and leases: no hangs, no FD leaks
   - **Command:** `for s in 1 42 1337 99999 314159; do ALIEN_ACR_SIM_SEED=$s ./build/alien --acr --strict-types -O2 --lib-dir lib --file tests/web/server/dst_chaos_test.aln --run main; done`
 - **[`dst_stress_20seed_test`](../../tests/web/server/dst_stress_20seed_test.aln)**
-  - **Covers:** 20 fault-injection workload seeds per scheduler seed (half-closed sockets, slowloris, cap bursts, abrupt disconnects, garbage frames) over ALNR, dev reload, dev host and SSE; 5 scheduler seeds give 100 rounds with zero panics, FD leaks or hangs
+  - **Covers:** 20 fault-injection workload seeds per scheduler seed (half-closed sockets, slowloris, cap bursts, abrupt disconnects, garbage frames) over ALNR, dev reload, dev host and SSE; 5 scheduler seeds give 100 rounds with zero panics, FD leaks or hangs. The FD baseline includes the open reactor and is checked to be exact to one descriptor
   - **Command:** `for s in 1 7 42 1337 99999; do ALIEN_ACR_SIM_SEED=$s ./build/alien --acr --strict-types -O2 --lib-dir lib --file tests/web/server/dst_stress_20seed_test.aln --run main; done`
 - **[`fuzz_ws_html_builder_test`](../../tests/web/fuzz/fuzz_ws_html_builder_test.aln)**
   - **Covers:** WebSocket, SSE, HTML builder and socket-lifecycle regressions

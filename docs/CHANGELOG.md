@@ -6,6 +6,10 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- **AlienWeb DST stress test takes its FD baseline after the reactor is open:** `dst_stress_20seed_test` failed with
+  `alnr-no-fd-leak ... base=4 now=6`. No socket leaked: the two descriptors were the epoll and eventfd that the ACR reactor
+  opens when an actor first waits on a socket, and keeps until exit. The warm-up never waited, so its baseline missed them. It now
+  waits once, and a new check requires that one open socket counts as exactly one and that closing it leads back to the baseline.
 - **Compiler XAO effects:** The AArch64 ACR unwind-object helpers declare their `!try` effect, so per-module
   compiler builds pass capability checks.
 - Embedded database tests compile every public header declaration with typed C11 consumers, keep reactive handles

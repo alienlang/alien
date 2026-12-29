@@ -596,25 +596,49 @@
 (def- sweep ((i i64) (n i64) (s i64) (base i64)) -> bool (!io !fs-ro !actors)
   (if (fx>= i n) t (and (run-seed s base) (sweep (fx+ i 1) n (lcg (fx+ s i)) base))))
 
-;; Warm the runtime's lazily opened descriptors so the FD baseline is stable.
-(def- warm-up () -> bool (!io !fs-ro !actors)
+;; Open a listener and wait on it with no client coming, which always parks the calling actor on the reactor.
+(def- parked-listener ((label str)) -> (pair i64 i64) !io
   (let ((lp (net/acr-tcp-listen-opt 0)))
     (if (null lp)
-      nil
-      (let* ((c (net/acr-tcp-connect-opt "127.0.0.1" (cdr lp) 1000))
-             (a (net/acr-tcp-accept-opt (car lp) 1000)))
-        (if (null c) nil (net/acr-tcp-close c))
-        (if (null a) nil (net/acr-tcp-close a))
-        (net/acr-tcp-close (car lp))
-        (nap 50)
-        t))))
+      (error (cat "FAIL: " label "-listen"))
+      (progn (chk (cat label "-park") (null (net/acr-tcp-accept-opt (car lp) 20))) lp))))
+
+;; Open what the runtime opens on first use and keeps until exit, so that the FD baseline has it. The reactor makes its
+;; epoll and eventfd when an actor first parks on a socket. Loopback connects and accepts can finish without parking.
+(def- warm-up () -> bool (!io !fs-ro !actors)
+  (let* ((lp (parked-listener "warm-up"))
+         (c (must-fd (net/acr-tcp-connect-opt "127.0.0.1" (cdr lp) 1000) "warm-up-connect"))
+         (a (must-fd (net/acr-tcp-accept-opt (car lp) 1000) "warm-up-accept"))
+         (peak (fd-count)))
+    (net/acr-tcp-close c)
+    (net/acr-tcp-close a)
+    (net/acr-tcp-close (car lp))
+    (nap 50)
+    (if (fx< peak 0)
+      t
+      (let ((now (fd-count)))
+        (chk (cat "warm-up-fds-closed peak=" (str peak) " now=" (str now))
+          (fx<= now (fx- peak 3)))))))
+
+;; The leak checks need an exact baseline: one open socket must count as one, also after a wait on it, and closing it
+;; must lead back to base. A baseline without the reactor reads as a leak of its two descriptors in the first round.
+(def- chk-baseline ((base i64)) -> bool (!io !fs-ro)
+  (if (fx< base 0)
+    (progn (print "[SKIP] fd-baseline-exact: /proc/self/fd not found") t)
+    (let* ((lp (parked-listener "fd-baseline"))
+           (held (fd-count))
+           (_c (net/acr-tcp-close (car lp)))
+           (now (fd-count)))
+      (chk (cat "fd-baseline-exact base=" (str base) " one-socket=" (str held) " closed=" (str now))
+        (and (fx= held (fx+ base 1)) (fx= now base))))))
 
 ;; Entry point: 20 workload seeds (DST_ROUNDS overrides) under the ALIEN_ACR_SIM_SEED scheduler seed.
 (def main () -> i64 (!io !fs-ro !actors)
   (let* ((sim (env-int "ALIEN_ACR_SIM_SEED=" 1))
          (rounds (env-int "DST_ROUNDS=" 20))
          (_w (warm-up))
-         (base (fd-count)))
+         (base (fd-count))
+         (_b (chk-baseline base)))
     (print (cat "[DST] scheduler seed " (str sim) ", " (str rounds) " workload seeds, fd baseline " (str base)))
     (if (sweep 0 rounds (lcg (fx+ sim 104729)) base)
       (progn (print (cat "ALL DST 20-SEED STRESS TESTS PASSED (" (str rounds) " seeds)")) 0)
