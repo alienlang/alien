@@ -192,22 +192,103 @@
          (progn (print "[OK] test_core_leaf_s (Wasm AOT core linker map: am_core_s_vp_admit present, 0 gesture leaves)") 0))
         (t (progn (print-err (cat "[FAIL] Wasm AOT core build:\n" text)) -1)))))
 
+  ;; Skip a C block comment starting at `i` (just after `/*`).
+  (def- skip-block-comment ((text str) (i i64) (n i64)) -> i64
+    (cond ((>= i n) n)
+          ((and (= (byte text i) 42) (< (+ i 1) n) (= (byte text (+ i 1)) 47)) (+ i 2))
+          (t (skip-block-comment text (+ i 1) n))))
+
+  ;; Skip a C line comment starting at `i` (stops at `\n` or EOF so the caller resets at-bol).
+  (def- skip-line-comment ((text str) (i i64) (n i64)) -> i64
+    (if (or (>= i n) (= (byte text i) 10)) i (skip-line-comment text (+ i 1) n)))
+
+  ;; Skip a C string or char literal starting at `i` (just after `quote`), honoring backslash escapes.
+  (def- skip-quoted ((text str) (i i64) (n i64) (quote i64)) -> i64
+    (cond ((>= i n) n)
+          ((= (byte text i) 92) (skip-quoted text (if (< (+ i 1) n) (+ i 2) n) n quote))
+          ((= (byte text i) quote) (+ i 1))
+          ((= (byte text i) 10) i)
+          (t (skip-quoted text (+ i 1) n quote))))
+
+  ;; Skip a preprocessor directive line starting at `i`, honoring `\\\n` continuations, comments and quotes.
+  (def- skip-pp-line ((text str) (i i64) (n i64)) -> i64
+    (if (>= i n) n
+      (let ((b (byte text i)))
+        (cond ((= b 10) i)
+              ((and (= b 92) (< (+ i 1) n) (= (byte text (+ i 1)) 10)) (skip-pp-line text (+ i 2) n))
+              ((and (= b 92) (< (+ i 2) n) (= (byte text (+ i 1)) 13) (= (byte text (+ i 2)) 10))
+               (skip-pp-line text (+ i 3) n))
+              ((and (= b 47) (< (+ i 1) n) (= (byte text (+ i 1)) 42))
+               (skip-pp-line text (skip-block-comment text (+ i 2) n) n))
+              ((and (= b 47) (< (+ i 1) n) (= (byte text (+ i 1)) 47))
+               (skip-line-comment text (+ i 2) n))
+              ((or (= b 34) (= b 39))
+               (skip-pp-line text (skip-quoted text (+ i 1) n b) n))
+              (t (skip-pp-line text (+ i 1) n))))))
+
+  ;; End offset of the identifier run starting at `i`.
+  (def- ident-end ((text str) (i i64) (n i64)) -> i64
+    (if (and (< i n) (cu/ds-char-ok? (byte text i))) (ident-end text (+ i 1) n) i))
+
+  ;; Skip horizontal whitespace, line continuations and block comments inside a directive slice.
+  (def- skip-pp-ws ((text str) (i i64) (end i64)) -> i64
+    (if (>= i end) end
+      (let ((b (byte text i)))
+        (cond ((or (= b 32) (= b 9) (= b 13)) (skip-pp-ws text (+ i 1) end))
+              ((and (= b 92) (< (+ i 1) end) (= (byte text (+ i 1)) 10)) (skip-pp-ws text (+ i 2) end))
+              ((and (= b 92) (< (+ i 2) end) (= (byte text (+ i 1)) 13) (= (byte text (+ i 2)) 10))
+               (skip-pp-ws text (+ i 3) end))
+              ((and (= b 47) (< (+ i 1) end) (= (byte text (+ i 1)) 42))
+               (skip-pp-ws text (skip-block-comment text (+ i 2) end) end))
+              (t i)))))
+
+  ;; True when a preprocessor directive body `[i, end)` is `#define <name>`.
+  (def- pp-directive-defines? ((text str) (i i64) (end i64) (name str)) -> bool
+    (let* ((d0 (skip-pp-ws text i end))
+           (d1 (ident-end text d0 end)))
+      (if (not (equal (sub text d0 d1) "define")) nil
+        (let* ((m0 (skip-pp-ws text d1 end))
+               (m1 (ident-end text m0 end)))
+          (and (= (- m1 m0) (len name)) (equal (sub text m0 m1) name))))))
+
+  ;; Offsets of the whole identifier `name` in C code, skipping comments, non-define preprocessor
+  ;; directive lines and string or character literals. C23 digit separators, CRLF-spliced strings,
+  ;; split #define keywords, #pragma redefine_extname and line-comment splices are outside emitter output.
+  (def- word-sites-loop ((text str) (name str) (i i64) (n i64) (at-bol bool) (acc (list i64))) -> (list i64)
+    (if (>= i n) (reverse acc)
+      (let ((b (byte text i)))
+        (cond ((= b 10) (word-sites-loop text name (+ i 1) n t acc))
+              ((or (= b 32) (= b 9) (= b 13)) (word-sites-loop text name (+ i 1) n at-bol acc))
+              ((and (= b 47) (< (+ i 1) n) (= (byte text (+ i 1)) 47))
+               (word-sites-loop text name (skip-line-comment text (+ i 2) n) n nil acc))
+              ((and (= b 47) (< (+ i 1) n) (= (byte text (+ i 1)) 42))
+               (word-sites-loop text name (skip-block-comment text (+ i 2) n) n at-bol acc))
+              ((and at-bol (= b 35))
+               (let ((end (skip-pp-line text (+ i 1) n)))
+                 (word-sites-loop text name end n nil
+                                  (if (pp-directive-defines? text (+ i 1) end name) (cons i acc) acc))))
+              ((or (= b 34) (= b 39))
+               (word-sites-loop text name (skip-quoted text (+ i 1) n b) n nil acc))
+              ((cu/ds-char-ok? b)
+               (let ((e (ident-end text (+ i 1) n)))
+                 (word-sites-loop text name e n nil
+                                  (if (and (= (- e i) (len name)) (equal (sub text i e) name))
+                                    (cons i acc) acc))))
+              (t (word-sites-loop text name (+ i 1) n nil acc))))))
+
   ;; Offsets of the whole identifier `name` in C text, from `pos` on.
   (def- word-sites ((text str) (name str) (pos i64) (acc (list i64))) -> (list i64)
-    (let* ((i (string-find text name pos)) (e (+ i (len name))))
-      (cond ((< i 0) (reverse acc))
-            ((or (and (> i 0) (cu/ds-char-ok? (byte text (- i 1))))
-                 (and (< e (len text)) (cu/ds-char-ok? (byte text e))))
-             (word-sites text name e acc))
-            (t (word-sites text name e (cons i acc))))))
+    (word-sites-loop text name pos (len text) (= pos 0) acc))
 
   ;; Rename the one declaration of each am_prim_<stem> to emitted_<stem>. White space may stand on both
-  ;; sides of the name. A name that is missing, repeated or not followed by "(" is an error.
+  ;; sides of the name. A missing, repeated, macro-redefined or non-function name is an error.
   (def- rename-decls ((text str) (stems (list str))) -> str
     (if (null stems) text
       (let* ((name (cat "am_prim_" (car stems))) (sites (word-sites text name 0 nil)))
         (if (not (= (len sites) 1))
           (error (cat "emitted header: want one " name ", found " (str (len sites)))))
+        (if (= (byte text (car sites)) 35)
+          (error (cat "emitted header: macro redefines " name)))
         (let ((rest (sub text (+ (car sites) (len name)) (len text))))
           (if (not (s/starts-with (s/trim-left rest) "("))
             (error (cat "emitted header: " name " is not a function declaration")))

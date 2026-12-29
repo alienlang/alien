@@ -40,32 +40,222 @@
   (def- ios-ast-args () -> (list str)
     (list "-fsyntax-only" "-Xclang" "-ast-dump-all" "-Xclang" "-ast-dump-filter" "-Xclang" "_"))
 
-  ;; Types of the visible declarations of `name` in a Clang AST dump, for a node `kind`. A type is the text
-  ;; between the quotes, as linkage or storage words may follow. A declaration that its module does not
-  ;; export is marked hidden before the name, and a client cannot use it.
+  ;; Strip Clang AST tree-drawing characters and spaces at the start of a line.
+  (def- ast-strip-prefix ((l str) (i i64)) -> str
+    (if (>= i (len l)) ""
+      (let ((b (byte l i)))
+        (if (or (= b 32) (= b 124) (= b 45) (= b 96))
+          (ast-strip-prefix l (+ i 1))
+          (sub l i (len l))))))
+
+  ;; First token on a Clang AST dump line, ignoring tree-drawing prefixes.
+  (def- ast-node-kind ((l str)) -> str
+    (let* ((s (ast-strip-prefix l 0)) (sp (string-find s " " 0)))
+      (if (< sp 0) s (sub s 0 sp))))
+
+  ;; Skip a single `<...>` angle-bracketed source range starting at `i` (at '<').
+  (def- ast-skip-angle ((s str) (i i64) (depth i64)) -> i64
+    (if (>= i (len s)) i
+      (let ((b (byte s i)))
+        (cond ((= b 60) (ast-skip-angle s (+ i 1) (+ depth 1)))
+              ((= b 62) (if (= depth 1) (+ i 1) (ast-skip-angle s (+ i 1) (- depth 1))))
+              (t (ast-skip-angle s (+ i 1) depth))))))
+
+  ;; Skip spaces starting at `i`.
+  (def- ast-skip-ws ((s str) (i i64)) -> i64
+    (if (and (< i (len s)) (= (byte s i) 32)) (ast-skip-ws s (+ i 1)) i))
+
+  ;; Skip any immediately following `<...>` range (e.g. `<<invalid sloc>> <invalid sloc>`).
+  (def- ast-skip-slocs ((l str) (i i64)) -> str
+    (let ((j (ast-skip-ws l i)))
+      (if (and (< j (len l)) (= (byte l j) 60))
+        (ast-skip-slocs l (ast-skip-angle l j 0))
+        (cat " " (sub l j (len l))))))
+
+  ;; Tail of a Clang AST declaration line after its `<...>` source-range field(s), prefixed with a space.
+  (def- ast-after-sloc ((l str)) -> str
+    (let ((a (string-find l "<" 0)))
+      (if (< a 0) (cat " " l) (ast-skip-slocs l (ast-skip-angle l a 0)))))
+
+  ;; Final type between single quotes, following Clang's `'sugar':'canonical'` chain.
+  (def- ast-final-type ((s str) (a i64) (line str)) -> str
+    (let ((b (string-find s "'" a)))
+      (cond ((< b 0) (cat "unclosed type in: " line))
+            ((and (< (+ b 2) (len s)) (equal (sub s (+ b 1) (+ b 3)) ":'"))
+             (ast-final-type s (+ b 3) line))
+            (t (sub s a b)))))
+
+  ;; True when `b` is an ASCII hexadecimal digit.
+  (def- hex-digit? ((b i64)) -> bool
+    (or (and (>= b 48) (<= b 57)) (and (>= b 65) (<= b 70)) (and (>= b 97) (<= b 102))))
+
+  ;; Index just past a `0x<hex>+` AST pointer token starting at `i` (after spaces), or -1 if malformed.
+  (def- ast-after-hex ((s str) (i i64) (saw bool)) -> i64
+    (cond ((>= i (len s)) -1)
+          ((hex-digit? (byte s i)) (ast-after-hex s (+ i 1) t))
+          ((and saw (= (byte s i) 32)) i)
+          (t -1)))
+
+  ;; Index just past a ` 0x<hex>+` pointer token starting at `i` (at spaces), or -1 if malformed.
+  (def- ast-after-addr ((s str) (i i64)) -> i64
+    (let ((j (ast-skip-ws s i)))
+      (if (and (< (+ j 2) (len s)) (equal (sub s j (+ j 2)) "0x"))
+        (ast-after-hex s (+ j 2) nil)
+        -1)))
+
+  ;; Index just past a balanced `<...>` source range starting at `i` (at '<'), or -1 if unclosed.
+  (def- ast-find-sloc-end ((s str) (i i64) (depth i64)) -> i64
+    (if (>= i (len s)) -1
+      (let ((b (byte s i)))
+        (cond ((= b 60) (ast-find-sloc-end s (+ i 1) (+ depth 1)))
+              ((= b 62) (if (= depth 1) (+ i 1) (ast-find-sloc-end s (+ i 1) (- depth 1))))
+              (t (ast-find-sloc-end s (+ i 1) depth))))))
+
+  ;; Skip one or more consecutive `<...>` source-range tokens; returns start of tail or -1 if unclosed.
+  (def- ast-skip-slocs-strict ((s str) (i i64)) -> i64
+    (let ((j (ast-skip-ws s i)))
+      (if (and (< j (len s)) (= (byte s j) 60))
+        (let ((e (ast-find-sloc-end s j 0)))
+          (if (< e 0) -1 (ast-skip-slocs-strict s e)))
+        j)))
+
+  ;; Parsed tail after `<kind> 0x<hex> <sloc...>`, prefixed with a space, or "" when unparseable.
+  (def- ast-parse-tail ((l str)) -> str
+    (let* ((s (ast-strip-prefix l 0))
+           (sp (string-find s " " 0))
+           (a (if (< sp 0) -1 (ast-after-addr s sp)))
+           (j (if (< a 0) -1 (ast-skip-ws s a))))
+      (if (or (< j 0) (>= j (len s)) (not (= (byte s j) 60))) ""
+        (let ((e (ast-skip-slocs-strict s j)))
+          (if (< e 0) "" (cat " " (sub s e (len s))))))))
+
+  ;; True when the `<...>` source-range section of a validly shaped AST line looks like a real source
+  ;; location (contains `:` or `invalid sloc`), preventing synthetic nodes hiding names in `<...>`.
+  (def- ast-path-sloc-ok? ((l str)) -> bool
+    (let* ((s (ast-strip-prefix l 0))
+           (sp (string-find s " " 0))
+           (a (if (< sp 0) -1 (ast-after-addr s sp)))
+           (j (if (< a 0) -1 (ast-skip-ws s a))))
+      (if (or (< j 0) (>= j (len s)) (not (= (byte s j) 60))) nil
+        (let ((e (ast-skip-slocs-strict s j)))
+          (if (< e 0) nil
+            (let ((sloc (sub s j e)))
+              (or (s/contains sloc ":") (s/contains sloc "invalid sloc"))))))))
+
+  ;; True when `l` is a valid Clang ParmVarDecl node whose parameter name (not type) is `name`.
+  (def- ast-allowed-parm-line? ((l str) (name str)) -> bool
+    (if (not (equal (ast-node-kind l) "ParmVarDecl")) nil
+      (let* ((tail (ast-parse-tail l))
+             (key (cat " " name " '"))
+             (i (if (equal tail "") -1 (string-find tail key 0))))
+        (and (>= i 0)
+             (not (s/contains (sub tail 0 i) name))
+             (not (s/contains (sub tail (+ i (len name) 1) (len tail)) name))))))
+
+  ;; First forbidden AST dump line mentioning `name`, or "" when none. Inverted policy: refuse every
+  ;; line mentioning `name` except a validly parsed ParmVarDecl naming `name` (plus Clang's matching
+  ;; `Dumping <name>:` header right before it) and real `<file:line:col>` source-range paths.
+  (def- ast-forbidden-decl ((lines (list str)) (name str)) -> str
+    (if (null lines) ""
+      (let ((l (car lines))
+            (rest (cdr lines)))
+        (cond
+          ((not (s/contains l name)) (ast-forbidden-decl rest name))
+          ((and (equal l (cat "Dumping " name ":"))
+                (not (null rest))
+                (ast-allowed-parm-line? (car rest) name))
+           (ast-forbidden-decl rest name))
+          ((ast-allowed-parm-line? l name) (ast-forbidden-decl rest name))
+          (t (let ((tail (ast-parse-tail l)))
+               (if (and (not (equal tail ""))
+                        (not (s/contains tail name))
+                        (ast-path-sloc-ok? l))
+                 (ast-forbidden-decl rest name)
+                 l)))))))
+
+  ;; True when any line in `lines` has a forbidden AST node or unparseable mention of `name`.
+  (def- ast-has-forbidden? ((lines (list str)) (name str)) -> bool
+    (not (equal (ast-forbidden-decl lines name) "")))
+
+  ;; True when any parsed type reports an unclosed quote.
+  (def- has-unclosed? ((xs (list str))) -> bool
+    (and (not (null xs))
+         (or (s/starts-with (car xs) "unclosed type in: ") (has-unclosed? (cdr xs)))))
+
+  ;; True when `b` can appear inside a C identifier.
+  (def- c-ident-char? ((b i64)) -> bool
+    (or (and (>= b 48) (<= b 57))
+        (and (>= b 65) (<= b 90))
+        (and (>= b 97) (<= b 122))
+        (= b 95)))
+
+  ;; True when `name` occurs as a whole identifier in `s` starting at or after `pos`.
+  (def- ident-in-text? ((s str) (name str) (pos i64)) -> bool
+    (let ((i (string-find s name pos)))
+      (if (< i 0) nil
+        (let ((e (+ i (len name))))
+          (if (and (or (= i 0) (not (c-ident-char? (byte s (- i 1)))))
+                   (or (>= e (len s)) (not (c-ident-char? (byte s e)))))
+            t
+            (ident-in-text? s name e))))))
+
+  ;; First `#define` line from `clang -dM -E` that defines or references `name`, or "".
+  (def- macro-leak-line ((lines (list str)) (name str)) -> str
+    (if (null lines) ""
+      (let ((l (car lines)))
+        (if (and (s/starts-with l "#define")
+                 (>= (len l) 8)
+                 (let ((b (byte l 7))) (or (= b 32) (= b 9)))
+                 (ident-in-text? (sub l 8 (len l)) name 0))
+          l
+          (macro-leak-line (cdr lines) name)))))
+
+  ;; Error text when `clang -dM -E` exposes a macro defining or naming `name`, else "".
+  (def- ios-macro-diff ((macros str) (name str)) -> str
+    (let ((hit (macro-leak-line (s/split-lines macros) name)))
+      (if (equal hit "") ""
+        (cat name "\n  want: no macro definition\n  got:  " hit "\n"))))
+
+  ;; Fail if `clang -dM -E` fails or defines/references `am_ios_host_hot_reload_diff`.
+  (def- ios-macro-result ((argv (list str))) -> (tuple i64 str str) (!exec)
+    (let* ((r (sh/exec-cmd argv ""))
+           (diff (if (= (at r 0) 0) (ios-macro-diff (at r 1) "am_ios_host_hot_reload_diff") "")))
+      (cond ((not (= (at r 0) 0)) r)
+            ((equal diff "") (vec 0 "" (at r 2)))
+            (t (vec 1 "" (cat "public macro leak:\n" diff (at r 2)))))))
+
+  ;; Types of the visible declarations of `name` in a Clang AST dump, for a node `kind`. Parses after
+  ;; the `<...>` source range and follows `'sugar':'canonical'` pairs, so quotes in paths or typedefs
+  ;; do not truncate the type. A declaration marked hidden before the name is skipped.
   (def- ios-types ((lines (list str)) (kind str) (name str) (acc (list str))) -> (list str)
     (if (null lines) (reverse acc)
-      (let* ((l (car lines)) (key (cat " " name " '")) (i (string-find l key 0))
-             (a (+ i (len key))) (b (if (< i 0) -1 (string-find l "'" a))))
+      (let* ((l (car lines))
+             (tail (if (equal (ast-node-kind l) kind) (ast-after-sloc l) ""))
+             (key (cat " " name " '"))
+             (i (if (equal tail "") -1 (string-find tail key 0))))
         (ios-types (cdr lines) kind name
-                   (if (and (>= i 0) (s/contains l kind) (not (s/contains (sub l 0 (+ i 1)) " hidden ")))
-                     (cons (if (< b 0) (cat "unclosed type in: " l) (sub l a b)) acc) acc)))))
+                   (if (and (>= i 0) (not (s/contains (sub tail 0 (+ i 1)) " hidden ")))
+                     (cons (ast-final-type tail (+ i (len key)) l) acc) acc)))))
 
   ;; Empty when `name` is declared once with exactly the type `want`, else a line that shows both.
   (def- ios-sig-diff ((lines (list str)) (name str) (want str)) -> str
-    (let ((got (ios-types lines "FunctionDecl " name nil)))
+    (let ((got (ios-types lines "FunctionDecl" name nil)))
       (if (equal got (list want)) ""
         (cat name "\n  want: " want "\n  got:  " (if (null got) "no visible declaration" (s/join-nonempty got "\n        ")) "\n"))))
 
-  ;; Name the C types that a client needs to call the entries but cannot see. A module that stops
-  ;; re-exporting its imports hides them while the entries stay visible.
+  ;; Name the C types that a client needs to call the entries but cannot see or parse. A module that
+  ;; stops re-exporting its imports hides them while the entries stay visible.
   (def- ios-hidden-types ((lines (list str)) (names (list str))) -> str
     (if (null names) ""
-      (cat (if (null (ios-types lines "TypedefDecl " (car names) nil))
-             (cat (car names) "\n  want: a visible typedef\n  got:  none\n") "")
-           (ios-hidden-types lines (cdr names)))))
+      (let ((got (ios-types lines "TypedefDecl" (car names) nil)))
+        (cat (cond
+               ((null got) (cat (car names) "\n  want: a visible typedef\n  got:  none\n"))
+               ((has-unclosed? got)
+                (cat (car names) "\n  want: a closed typedef type\n  got:  " (s/join-nonempty got "\n        ") "\n"))
+               (t ""))
+             (ios-hidden-types lines (cdr names))))))
 
-  ;; The two public entries have exactly their published types. Reload has its own, or no trace at all.
+  ;; The two public entries have exactly their published types. Reload has its own, or no declaration at all.
   ;; Empty when all of that holds, else what differs.
   (def- ios-decls-diff ((ast str) (reload bool)) -> str
     (let ((lines (s/split-lines ast)))
@@ -75,8 +265,9 @@
                          "int (AmApp *, AmCodeSlot *, AmExecCtx *, uint16_t, const AmVal *, uint32_t, AmVal *)")
            (cond (reload (ios-sig-diff lines "am_ios_host_hot_reload_diff"
                                        "int (AmIosHost *, const uint8_t *, size_t, const uint8_t *, size_t)"))
-                 ((s/contains ast "am_ios_host_hot_reload_diff")
-                  "am_ios_host_hot_reload_diff\n  want: no trace\n  got:  a name in the AST dump\n")
+                 ((ast-has-forbidden? lines "am_ios_host_hot_reload_diff")
+                  (cat "am_ios_host_hot_reload_diff\n  want: no declaration\n  got:  "
+                       (ast-forbidden-decl lines "am_ios_host_hot_reload_diff") "\n"))
                  (t "")))))
 
   ;; Clang's own result, or a failure that lists the declarations that differ when Clang accepts the client.
@@ -97,10 +288,14 @@
                (driver (cat dir "/driver.o"))
                (defs (list (if (s/contains published ".when(configuration: .release)") "-DALIEN_TOUCH_RELEASE" "-DAM_MANIFEST_NO_RELEASE")))
                (base (list cc "-std=c11" "-O1" "-Iext/touch/core" "-Iext/touch/ios"))
-               (hdr (ios-decls-result
-                      (sh/exec-cmd (append base defs (ios-ast-args)
-                                           (list "-Wall" "-Wextra" "-Werror" "-include" "am_ios_reconciler.h" "-x" "c" "-")) "")
-                      nil))
+               (hdr0 (ios-decls-result
+                       (sh/exec-cmd (append base defs (ios-ast-args)
+                                            (list "-Wall" "-Wextra" "-Werror" "-include" "am_ios_reconciler.h" "-x" "c" "-"))
+                                    "")
+                       nil))
+               (hdr (if (= (at hdr0 0) 0)
+                      (ios-macro-result (append base defs (list "-dM" "-E" "-include" "am_ios_reconciler.h" "-x" "c" "-")))
+                      hdr0))
                (built (if (= (at hdr 0) 0)
                         (sh/exec-cmd (list "build/alien" "--alien-s" "--allow-extern-c" "--target" (dbm-host-alien-target)
                                            "-O2" "--file" "tests/touch/cli_mods/ios_pkg_refs.als" "--out-obj" consumer) "")
@@ -164,22 +359,37 @@
     (let ((r (ios-decls-result (sh/exec-cmd argv client) visible)))
       (result (cat "iOS " label) r (= (at r 0) 0))))
 
+  ;; Hidden module check: run the AST check plus Objective-C Release `-dM -E` so object-like,
+  ;; function-like and renaming macros in the text of the header fail with zero C test text.
+  (def- ios-reload-hidden-module-check ((ast-argv (list str)) (dm-argv (list str))
+                                         (client str) (label str)) -> i64 (!io !exec)
+    (let* ((r0 (ios-decls-result (sh/exec-cmd ast-argv client) nil))
+           (r1 (if (= (at r0 0) 0) (ios-macro-result dm-argv) r0)))
+      (result (cat "iOS " label) r1 (= (at r1 0) 0))))
+
   ;; Release state belongs to the module, not to -fmodules. A textual include keeps its own state.
   (def- ios-module-state-check ((out str)) -> i64 (!io !fs-ro !exec)
     (let ((cc (sh/which "clang")))
       (if (null cc)
         (progn (print "[SKIP] CLI iOS module state: clang not found") 0)
-        (let* ((base (append (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-fmodules"
-                                   (cat "-fmodules-cache-path=" out "/ios_modules") "-Iext/touch/core" "-Iext/touch/ios")
-                             (ios-ast-args)))
-               (module-base (append base (list "-x" "objective-c" "-DALIEN_TOUCH_IOS_SHIM"
-                                               "-fmodule-map-file=ext/touch/ios/include/module.modulemap")))
+        (let* ((common (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-Iext/touch/core" "-Iext/touch/ios"))
+               (mod-flags (append common (list "-fmodules" (cat "-fmodules-cache-path=" out "/ios_modules"))))
+               (base (append mod-flags (ios-ast-args)))
+               (module-tail (list "-x" "objective-c" "-DALIEN_TOUCH_IOS_SHIM"
+                                  "-fmodule-map-file=ext/touch/ios/include/module.modulemap"))
+               (module-base (append base module-tail))
+               (dm-base (append common (list "-dM" "-E" "-x" "objective-c" "-DALIEN_TOUCH_IOS_SHIM"
+                                             "-DALIEN_TOUCH_RELEASE" "-include" "am_ios_reconciler.h")))
                ;; Objective-C on purpose: only an @import shows what an Xcode client of the module sees.
                (imp "@import AlienTouchUIKit;\n"))
           (+ (ios-reload-check (append base (list "-include" "am_ios_reconciler.h" "-x" "c" "-DDEBUG=0" "-")) "" "textual DEBUG=0 exposes reload" t)
-             (ios-reload-check (append module-base (list "-DDEBUG=0" "-")) imp "module DEBUG=0 hides reload" nil)
+             (ios-reload-hidden-module-check (append module-base (list "-DDEBUG=0" "-"))
+                                             (append dm-base (list "-DDEBUG=0" "-"))
+                                             imp "module DEBUG=0 hides reload")
              (ios-reload-check (append module-base (list "-DDEBUG=1" "-")) imp "module DEBUG=1 exposes reload" t)
-             (ios-reload-check (append module-base (list "-DDEBUG=" "-")) imp "module empty DEBUG hides reload" nil))))))
+             (ios-reload-hidden-module-check (append module-base (list "-DDEBUG=" "-"))
+                                             (append dm-base (list "-DDEBUG=" "-"))
+                                             imp "module empty DEBUG hides reload"))))))
 
   ;; Pin the iOS packages to what real Xcode accepts. Neither package built before: Xcode found no
   ;; AlienTouchCore module in the generated one and the bridge could not see the host, while an umbrella
