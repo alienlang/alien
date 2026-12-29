@@ -1,0 +1,133 @@
+;;; Schema, row, segment and wire request fixtures shared by the ADMS v2 case groups.
+
+(module step_cases.adms_v2_kit
+  (import result :as res)
+  (import db.types :as dbt)
+  (import db_mobile.proto :as pr)
+  (import db_mobile.validate :as val)
+  (import db_mobile.codec :as cd)
+  (import db_mobile.segment :as sg)
+  (import db_mobile.verified_view :as vv)
+  (import db_mobile.row_seg_view :as rsv)
+  (import db_mobile.step_search :as sstep)
+  (export must-ok search-status= mv-field-or v2-manifest? open-lazy-row fp32 flip-at rep-str mk-table mk-rows
+          mk-adms-v2-seg admr-status admr-body mk-req maintain mk-table-mv mk-create-mv payload-error-p all-of)
+
+  ;; Unwrap fixture setup or stop with the specific setup failure.
+  (defmacro must-ok (msg value)
+    `(match ,value ((res/Ok ok#) ok#) ((res/Err _) (error ,msg))))
+
+  ;; Check a search response status without changing the ADMR decoder.
+  (def search-status= ((out sstep/SearchStepOut) (want i64)) -> bool
+    (fx= (admr-status (sstep/searchstepout-resp out)) want))
+
+  ;; Extract a fixture response field, keeping the caller's original fallback.
+  (defmacro mv-field-or (fields index decode fallback)
+    `(if (null ,fields) ,fallback
+       (let ((field# (,decode (vec-ref ,fields ,index))))
+         (if (null field#) ,fallback field#))))
+
+  ;; Decode a manifest and require the ADMS v2 feature flag.
+  (def v2-manifest? ((raw str)) -> bool
+    (match (sg/admn-decode raw)
+      ((res/Ok m) (fx= (sg/manifest-feat-flags m) 1))
+      ((res/Err _) nil)))
+
+  ;; Open the standard row fixture lazily with a fresh, caller-owned cache.
+  (def open-lazy-row ((raw ext-bytes) (crc i64) (host-mapped? bool) (owner i64))
+      -> (vv/VblkResult (res/Result (pair sg/SegHeader rsv/RowSegView) cd/CodecErr))
+    (rsv/row-seg-open-adms-ext-lazy raw "seg-1-0.adms" crc host-mapped? (vv/vv-cache-new owner)))
+
+  ;; Build 32-byte schema fingerprint filled with byte b.
+  (def fp32 ((b i64)) -> str
+    (strbuf-to-str (fp32-loop (strbuf-new 32) b 32)))
+
+  ;; Push n copies of byte b into sb (100% tail-recursive).
+  (def- fp32-loop ((sb !strbuf) (b i64) (n i64)) -> !strbuf
+    (if (fx<= n 0) sb (fp32-loop (strbuf-push-byte! sb b) b (fx- n 1))))
+
+  ;; Flip bit 0 at byte offset i in s.
+  (def flip-at ((s str) (i i64)) -> str
+    (cat (sub s 0 i) (bytes-byte (fxxor (at s i) 1)) (sub s (fx+ i 1) (len s))))
+
+  ;; Repeat string s n times (100% tail-recursive).
+  (def rep-str ((s str) (n i64) (sb !strbuf)) -> str
+    (if (fx<= n 0) (strbuf-to-str sb) (rep-str s (fx- n 1) (strbuf-push-str! sb s))))
+
+  ;; Standard 3-col table (id:i64, body:str<=2048, score:i64) whose sync mode follows gran.
+  (def mk-table ((tid i64) (gran val/SyncGran)) -> val/MobileTable
+    (let ((sc (dbt/make-tableschema tid (cat "t" (cd/u60-to-dec tid)) 1 "id"
+                                    (list (dbt/make-coldef "id" 'i64 nil "")
+                                          (dbt/make-coldef "body" 'str nil "")
+                                          (dbt/make-coldef "score" 'i64 nil ""))
+                                    nil
+                                    (match gran ((val/SyncLocal) 'local) ((val/SyncCell) 'cell) ((val/SyncRow) 'row)))))
+      (val/make-mobiletable sc (vec 1 2 3)
+                            (vec (val/col-limit-none) (val/col-limit-bytes 2048) (val/col-limit-none))
+                            gran nil 0)))
+
+  ;; Build n sequential rows with fixed body string pad-s starting at pk0 (100% tail-recursive).
+  (def mk-rows ((pk i64) (rem i64) (pad-s str) (acc (list dbt/DbRow))) -> (list dbt/DbRow)
+    (if (fx<= rem 0)
+      (reverse acc)
+      (mk-rows (fx+ pk 1) (fx- rem 1) pad-s
+               (cons (dbt/make-dbrow pk (vec (dbt/DbInt pk) (dbt/DbText pad-s) (dbt/DbInt (fx* pk 7)))) acc))))
+
+  ;; Build a valid ADMS v2 segment from MobileTable list and row list, returning (seg-bytes . meta-crc).
+  (def mk-adms-v2-seg ((mts (list val/MobileTable)) (tid i64) (rows (list dbt/DbRow)) (cut i64) (cid i64))
+      -> (pair str i64)
+    (let* ((adsc (must-ok "adsc" (cd/adsc-encode 1 mts)))
+           (fp (must-ok "fp" (val/schema-fingerprint mts)))
+           (pay (must-ok "adrs" (rsv/row-seg-encode-v2 adsc (list (cd/make-adrstablerows tid rows)))))
+           (hdr (sg/make-segheader (sg/SEG-KIND-ROWS) fp 1 0 0 cut (len pay) cid))
+           (seg (must-ok "adms2" (sg/adms-encode-v2 hdr pay)))
+           (mcrc (bytes-u32-at seg (fx- (len seg) 4))))
+      (cons seg mcrc)))
+
+  ;; Extract ADMR status code from encoded response bytes (-1 on decode error).
+  (def admr-status ((resp str)) -> i64
+    (match (pr/admr-decode resp (pr/ADMP-MAX-HEAP-BYTES))
+      ((res/Ok msg) (pr/msg-code msg))
+      ((res/Err _) -1)))
+
+  ;; Extract ADMR ok body from encoded response bytes.
+  (def admr-body ((resp str)) -> pr/Mv
+    (match (pr/admr-decode resp (pr/ADMP-MAX-HEAP-BYTES))
+      ((res/Ok msg) (pr/msg-body msg))
+      ((res/Err _) (pr/MvNull))))
+
+  ;; Encode one ADMQ request wire buffer and decode it into pr/Msg for search-step-msg.
+  (def mk-req ((op i64) (body pr/Mv)) -> pr/Msg
+    (match (pr/admq-encode op body)
+      ((res/Err _) (error "admq-encode"))
+      ((res/Ok raw)
+       (must-ok "admq-decode" (pr/admq-decode raw (pr/ADMP-MAX-HEAP-BYTES))))))
+
+  ;; Build a maintenance request with a list of Mv arguments.
+  (defmacro maintain (&rest args)
+    `(mk-req (pr/OP-MAINTAIN) (pr/MvList (vec ,@args))))
+
+  ;; Build the schema Mv of the three-column table tid.
+  (def mk-table-mv ((tid i64) (gran-tag i64)) -> pr/Mv
+    (let* ((c0 (pr/MvList (vec (pr/MvInt 1) (pr/MvStr "id") (pr/MvInt 0) (pr/MvBool nil) (pr/MvBool nil)
+                               (pr/MvInt 0) (pr/MvBool nil) (pr/MvInt 0) (pr/MvInt 0))))
+           (c1 (pr/MvList (vec (pr/MvInt 2) (pr/MvStr "body") (pr/MvInt 3) (pr/MvBool nil) (pr/MvBool t)
+                               (pr/MvInt 2048) (pr/MvBool nil) (pr/MvInt 0) (pr/MvInt 0))))
+           (c2 (pr/MvList (vec (pr/MvInt 3) (pr/MvStr "score") (pr/MvInt 0) (pr/MvBool nil) (pr/MvBool nil)
+                               (pr/MvInt 0) (pr/MvBool nil) (pr/MvInt 0) (pr/MvInt 0)))))
+      (pr/MvList (vec (pr/MvInt tid) (pr/MvStr (cat "t" (cd/u60-to-dec tid))) (pr/MvInt 1) (pr/MvStr "id")
+                      (pr/MvInt gran-tag) (pr/MvInt 0) (pr/MvList (vec c0 c1 c2))))))
+
+  ;; Build a minimal create request Mv for the given tables.
+  (def mk-create-mv ((tables (vec pr/Mv)) (bud i64) (hid i64)) -> pr/Mv
+    (pr/MvList (vec (pr/MvList tables) (pr/MvInt 1) (pr/MvInt (sg/DUR-MODE-NONE)) (pr/MvInt (sg/DUR-CLASS-NONE))
+                    (pr/MvInt bud) (pr/MvInt 0) (pr/MvInt 1) (pr/MvBytes "SALT0001") (pr/MvInt hid))))
+
+  ;; Check the exact codec error expected from an invalid or corrupt payload.
+  (def (payload-error-p a) ((r (res/Result a cd/CodecErr))) -> bool
+    (match r ((res/Err (cd/CodecBadPayload)) t) (_ nil)))
+
+  ;; Require every case in a nonempty fixture table to pass.
+  (def (all-of a) ((rows (list a)) (pass? (fn (a) bool))) -> bool
+    (and (not (null rows)) (pass? (car rows))
+         (or (null (cdr rows)) (all-of (cdr rows) pass?)))))

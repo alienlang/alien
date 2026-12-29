@@ -1,0 +1,155 @@
+;;; Groups 3, 9, 10 and 15: heap accounting, dense chunks, random differential checks and wide batches.
+
+(module step_cases.engine_chunk_cases
+  (import result :as res)
+  (import macros :only (let-result))
+  (import db.types :as dbt)
+  (import db_mobile.codec :as cd)
+  (import db_mobile.engine :as en)
+  (import step_cases.engine_rows :only (EngRes steps chk err= fill-b tbl-in tbl1 hl-live hl-ret pub-live pub-est
+      overlay-count-p mk-tbl mk-row2 put-op put1 del1 puts dels row-is-p))
+  (import step_cases.engine_kit :only (new stage held write))
+  (export g-heap-accounting g-chunk-accounting-and-diff g-alternating-tid-stack g-delete-chunk-edge)
+
+  ;; Run n put+delete+flush cycles under tight heap budget to prove zero live-byte leak (tail-rec).
+  (def- churn-loop ((eng en/Engine) (rem i64) (payload str)) -> EngRes
+    (if (fx<= rem 0)
+      (res/Ok eng)
+      (let-result ((e1 (write eng (put1 1 payload))) (e2 (write e1 (del1 1)))) (churn-loop e2 (fx- rem 1) payload))))
+
+  ;; Group 3: Exact live + retained-snapshot heap accounting (put+delete churn zero-leak + equal-size replacement peak).
+  (def g-heap-accounting () -> bool
+    (let ((tbls (list (mk-tbl 1 "notes" 'local 100000))) (row (put1 1 (fill-b 67 200))))
+      (and (chk "10 cycles of 50 KiB put+del+flush under 120 KiB budget succeed with zero live-byte leak!"
+                (steps ((e0 (new tbls 2 120000 5 "SALT0001")) (ef (churn-loop e0 10 (fill-b 66 50000))))
+                  (and (fx= (hl-live ef) (hl-live e0)) (fx= (hl-ret ef) 0) (fx= (pub-live ef) 0))))
+           (chk "equal-sized replacement charges retained old version & openability peak rejects unreplayable writes"
+                (steps ((e0 (new tbls 2 100000 5 "SALT0001"))
+                        ;; Openability: steady-state live (~base+350) fits base+550, but live + res-ckpt (~base+900)
+                        ;; exceeds base+550 -> MUST reject at stage time (11)!
+                        (eu (new tbls 2 (fx+ (hl-live e0) 550) 5 "SALT0001"))
+                        (:check (err= (stage eu row) 11))
+                        ;; With bud = base+1000: single row fits (live+res-ckpt ~base+900), replacement while staged
+                        ;; needs live+retained+res-ckpt (~base+1250 > base+1000) -> rejected (11)!
+                        (eb (new tbls 2 (fx+ (hl-live e0) 1000) 5 "SALT0001"))
+                        (e1 (write eb row))
+                        (:check (err= (stage e1 row) 11))
+                        (e2 (write e1 (del1 1))))
+                  (err= (write e2 row) 0))))))
+
+  ;; Sum packed-chunk bytes across packed-chunks keys (tail-rec).
+  (def- sum-pchunk-bytes ((ks (list i64)) (pc (map i64 cd/PackedChunk)) (acc i64)) -> i64
+    (if (null ks) acc (sum-pchunk-bytes (cdr ks) pc (fx+ acc (cd/packed-chunk-bytes (get pc (car ks)))))))
+
+  ;; True iff the chunk heap charge of ts is the exact sum over its delta-chunks and packed-chunks.
+  (def- chunk-bytes-exact-p ((ts en/TableSnap)) -> bool
+    (let ((pc (en/tablesnap-packed-chunks ts)))
+      (fx= (en/tablesnap-chunk-heap-bytes ts)
+           (sum-pchunk-bytes (map-keys pc) pc (fx* (map-len (en/tablesnap-delta-chunks ts)) (cd/CHUNK-VEC-BYTES))))))
+
+  ;; True iff ts has n dense chunks, each one packed too, with an exact heap charge that is zero only without chunks.
+  (def- chunks-p ((ts en/TableSnap) (n i64)) -> bool
+    (and (fx= (map-len (en/tablesnap-delta-chunks ts)) n) (fx= (map-len (en/tablesnap-packed-chunks ts)) n)
+         (chunk-bytes-exact-p ts) (equal (fx> (en/tablesnap-chunk-heap-bytes ts) 0) (fx> n 0))))
+
+  ;; Verify tablesnap-get-row agrees with tablesnap-rows-checked for every pk in [lo..hi].
+  (def- diff-check-range ((ts en/TableSnap) (rmap (map i64 dbt/DbRow)) (pk i64) (hi i64)) -> bool
+    (or (fx> pk hi)
+        (steps ((r (en/tablesnap-get-row ts pk)) (:check (equal r (get-or rmap pk nil))))
+          (diff-check-range ts rmap (fx+ pk 1) hi))))
+
+  ;; Random batch for seed s: dense puts, dense deletes, a mixed overwrite, or a delete-put-delete of one row.
+  (def- rand-ops ((s i64)) -> (list cd/WriteOp)
+    (let ((base (fx* (fxmod (fxshr s 4) 4) 64)) (p1 (fx- (fxmod (fxshr s 3) 266) 10)) (p3 (fxmod (fxshr s 5) 256)))
+      (case (fxmod s 4)
+        (0 (puts base (fx+ base 15) "dense"))
+        (1 (dels base (fx+ base 15)))
+        (2 (list (put-op p1 "randA") (cd/OpDel 1 (fx- (fxmod (fxshr s 7) 266) 10)) (put-op p1 "randB")))
+        (t (list (cd/OpDel 1 p3) (put-op p3 "reput") (cd/OpDel 1 p3))))))
+
+  ;; Run n randomized batches of puts/deletes/overwrites and check exact equivalence & chunk accounting each step.
+  (def- rand-diff-loop ((e en/Engine) (step i64) (n i64) (seed i64)) -> bool
+    (or (fx>= step n)
+        (steps ((:let s1 (fxand (fx+ (fx* seed 1103515245) 12345) 1073741823))
+                (e1 (write e (rand-ops s1)))
+                (:let ts (tbl1 e1))
+                (rmap (en/tablesnap-rows-checked ts))
+                (:check (and (chunk-bytes-exact-p ts) (overlay-count-p ts) (diff-check-range ts rmap -10 256))))
+          (rand-diff-loop e1 (fx+ step 1) n s1))))
+
+  ;; Group 9: Wave 4A chunk eviction, honest chunk-heap accounting, tight heap budget, shuffled & differential parity.
+  (def g-chunk-accounting-and-diff () -> bool
+    (let ((t1 (mk-tbl 1 "items" 'local 256)))
+      (and
+        ;; 1. Empty-chunk eviction on delete churn (both single batch delete and rising queue chunks):
+        (chk "empty-chunk eviction frees delta-chunks, packed-chunks, and chunk-heap-bytes on delete churn"
+             (steps ((e0 (new (list t1) 2 16777216 7 "SALT0001"))
+                     (e1 (write e0 (puts 0 15 "v1")))
+                     (e2 (write e1 (dels 0 15)))
+                     (e3 (write e2 (puts 640 655 "q2")))
+                     (e4 (write e3 (dels 640 655))))
+               (and (chunks-p (tbl1 e1) 1) (chunks-p (tbl1 e2) 0) (chunks-p (tbl1 e4) 0))))
+        ;; 2. Sparse PKs stay out of chunk index; dense chunks charge heap ledger & enforce tight heap budget:
+        (chk "sparse PKs skip chunks; dense chunk-heap-bytes charged in HeapLedger and enforced under tight budget"
+             (steps ((:let dense (puts 0 63 "dense-row-payload"))
+                     (e0 (new (list t1) 2 16777216 7 "SALT0001"))
+                     (es (write e0 (list (put-op 1000003 "s1") (put-op 2000006 "s2") (put-op 3000009 "s3"))))
+                     (ed (write es dense))
+                     (:let chb (en/tablesnap-chunk-heap-bytes (tbl1 ed)))
+                     (:check (and (chunks-p (tbl1 es) 0) (chunks-p (tbl1 ed) 1) (fx> chb 2000)
+                                  (fx>= (hl-live ed) (fx+ (pub-live ed) chb))))
+                     (et (new (list t1) 2 (fx+ (fx+ (pub-live ed) (pub-est ed)) 512) 7 "SALT0001")))
+               (err= (stage et dense) 11)))
+        ;; 3. Interleaved multi-table batch + randomized differential check against tablesnap-rows-checked:
+        (chk "interleaved multi-table batch & 40-step randomized differential parity"
+             (steps ((e0 (new (list t1 (mk-tbl 2 "other" 'local 256)) 2 16777216 7 "SALT0001"))
+                     (e1 (write e0 (list (put-op 1 "a") (cd/OpPut 2 (mk-row2 10 "b")) (put-op 2 "c") (cd/OpDel 1 1)
+                                         (put-op 1 "a2"))))
+                     (:check (and (row-is-p e1 1 (mk-row2 1 "a2")) (row-is-p e1 2 (mk-row2 10 "b"))))
+                     ;; The heap ledger grows by each table's own rows, not by the running total of both tables.
+                     (:check (fx= (fx- (hl-live e1) (hl-live e0))
+                                  (fx+ (en/tablesnap-delta-bytes (tbl1 e1))
+                                       (en/tablesnap-delta-bytes (tbl-in (en/engine-pub-snap e1) 2))))))
+               (rand-diff-loop e1 0 40 424242)))
+        ;; 4. Chunk-direct Disjoint Storage Invariant: sparse -> dense promotion, out-of-order revisits, negative PKs,
+        ;;    and absent-PK delete preserving PackedChunk with zero superseded bytes:
+        (chk "chunk-direct disjoint storage promotes sparse->dense, keeps neg PKs & no-op delete preserves pack"
+             (steps ((e0 (new (list t1) 2 16777216 7 "SALT0001"))
+                     (e1 (write e0 (list (put-op -7 "neg") (put-op 1 "a") (put-op 65 "b") (put-op 2 "c") (put-op 3 "d")
+                                         (put-op 4 "e"))))
+                     (:check (and (chunks-p (tbl1 e1) 0) (fx= (map-len (en/tablesnap-delta-rows (tbl1 e1))) 6)))
+                     (e2 (write e1 (list (put-op 5 "f") (put-op 6 "g") (put-op 7 "h") (put-op 8 "i") (put-op 66 "b2"))))
+                     (:let ts2 (tbl1 e2))
+                     (:let sparse (en/tablesnap-delta-rows ts2))
+                     ;; Chunk 0 promoted (8 rows -> delta-chunks, 0 left in delta-rows); only -7, 65, 66 remain sparse!
+                     (:check (and (chunks-p ts2 1) (fx= (map-len sparse) 3) (not (has sparse 1)) (has sparse -7)
+                                  (has sparse 65) (has sparse 66) (fx= (en/tablesnap-row-count ts2) 11)))
+                     ;; Absent-PK delete (pk=9 inside dense chunk 0) keeps PackedChunk intact!
+                     (e3 (write e2 (del1 9)))
+                     (:let ts3 (tbl1 e3))
+                     (rm (en/tablesnap-rows-checked ts3)))
+               (and (chunks-p ts3 1) (fx= (en/tablesnap-chunk-heap-bytes ts3) (en/tablesnap-chunk-heap-bytes ts2))
+                    (fx= (map-len rm) 11)))))))
+
+  ;; Build n alternating-table WriteOps across tid 1 and tid 2 (exercises apply-ops-cached O(1) Wasm32 stack).
+  (def- mk-alt-tid-ops ((i i64) (n i64) (acc (list cd/WriteOp))) -> (list cd/WriteOp)
+    (if (fx>= i n)
+      (reverse acc)
+      (mk-alt-tid-ops (fx+ i 1) n (cons (cd/OpPut (fx+ (fxand i 1) 1) (mk-row2 (fx+ (fxshr i 1) 1) "x")) acc))))
+
+  ;; Group 10: alternating 2-table 4,000-op batch stays O(1) stack on Wasm32 --wasm-no-tail-call.
+  (def g-alternating-tid-stack () -> bool
+    (steps ((e0 (new (list (mk-tbl 1 "t1" 'local 64) (mk-tbl 2 "t2" 'local 64)) 0 67108864 99 "SALT0010"))
+            (sr (en/eng-stage-write e0 (mk-alt-tid-ops 0 4000 nil) 100000000))
+            (:let snap (en/engine-staged-head-snap (held sr))))
+      (and (fx= (en/tablesnap-row-count (tbl-in snap 1)) 2000) (fx= (en/tablesnap-row-count (tbl-in snap 2)) 2000))))
+
+  ;; Group 15: a one-row delete opens a resident chunk for the requested slot even when its neighbor is empty.
+  (def g-delete-chunk-edge () -> bool
+    (steps ((e0 (new (list (mk-tbl 1 "items" 'local 64)) 2 16777216 7 "SALT0015"))
+            (e1 (write e0 (puts 0 7 "dense")))
+            (:check (fx= (map-len (en/tablesnap-delta-chunks (tbl1 e1))) 1))
+            (e2 (write e1 (del1 7)))
+            (gone (en/eng-get-row e2 1 7))
+            (count (en/eng-table-row-count e2 1)))
+      (and (row-is-p e1 1 (mk-row2 7 "dense")) (null gone) (fx= count 7) (err= (en/eng-table-row-count e2 2) 3)))))

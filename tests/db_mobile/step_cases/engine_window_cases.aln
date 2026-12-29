@@ -1,0 +1,153 @@
+;;; Group 8: row size limits, exact heap windows, target schema guards, open phases and type aliases.
+
+(module step_cases.engine_window_cases
+  (import db.types :as dbt)
+  (import db_mobile.validate :as val)
+  (import db_mobile.engine :as en)
+  (import step_cases.engine_rows :only (steps chk all= err= fill-b hl-live pub-live pub-est col c-tag mk-mt mk-tbl
+      put1 dels))
+  (import step_cases.engine_kit :only (eng0 gen0 full-db open-listed reopen-at reopen reopen-bud stage held pay-of
+      append-flush land mig l32 mig-land ckpt ck-eng seg-of publish replay-w replay-m mk-admm-bytes log-of mig-gives))
+  (export g-c4-regressions)
+
+  ;; Round-4 regression A: SyncLocal 1 MiB row migration limit & PubNone guard on load/replay.
+  (def- check-local-row-max-and-pending () -> bool
+    (steps
+      (;; 1. A SyncLocal row (id:i64, title:str) reaches exact MAX-ROW-BYTES (1,048,576 B):
+       ;;    ROW-HEADER (14) + i64 (9) + DbText tag+u32 (5) + text-len = 28 + text-len -> text-len = 1,048,548!
+       ;;    It writes cleanly, then migrating (+1 B DbNull -> 1,048,577 > 1 MiB) fails (2)!
+       (cm (full-db (mk-tbl 1 "big" 'local 1048548) 16777216))
+       (sm (en/eng-stage-write (eng0 cm) (put1 1 (fill-b 65 1048548)) 20000000))
+       (em (land sm))
+       (ckm (en/eng-ckpt-start em 1 20000000))
+       (rm0 (reopen-at (gen0 cm) em "SALT0001" 1 0 1 nil))
+       (rm1 (en/eng-load-row-segment rm0 (seg-of ckm)))
+       (:check (err= (en/eng-migrate-add-nullable-col rm1 1 (col "extra" 'i64 t) 3 (val/col-limit-none) 20000000) 2))
+       ;; 2. Pending PubCkpt in open-phase blocks BOTH eng-load-row-segment (6) & eng-apply-replay-frame (6),
+       ;;    AND the original pending checkpoint still completes cleanly afterward!
+       (cr (full-db (mk-tbl 1 "notes" 'local 64) 2097152))
+       (s1 (stage (eng0 cr) (put1 1 "hi")))
+       (ck0 (ckpt (eng0 cr) 1))
+       (ro (reopen (gen0 cr) (eng0 cr)))
+       (ckr (ckpt ro 1))
+       (:check (err= (en/eng-load-row-segment (ck-eng ckr) (seg-of ck0)) 6))
+       (:check (err= (replay-w (ck-eng ckr) 1 (pay-of s1)) 6)))
+      (err= (publish (ck-eng ckr) ckr) 0)))
+
+  ;; Round-4 regression B: exact windows isolating eng-create est (M08), finish-mig-stage mig-open-pk (M01),
+  ;; write open-pk len-pay arm (M40), and replay write/migrate/segment-load transient sub-term peaks (E48/E49/E52).
+  (def- check-exact-peak-windows () -> bool
+    (steps
+      ((:let t1 (mk-tbl 1 "notes" 'cell 64))
+       (:let t-big (mk-tbl 1 "notes" 'local 50000))
+       (:let c-long (col "col_name_extended_for_exact_window_check_1234567890123456789012" 'str t))
+       ;; 1. eng-create est window: bud = live0 + 10 (< live0 + est0) fails 11; bud = live0 + est0 succeeds & ckpts!
+       (cr0 (full-db t1 10000))
+       (:let live0 (hl-live (eng0 cr0)))
+       (:check (err= (full-db t1 (fx+ live0 10)) 11))
+       (c-ok (full-db t1 (fx+ live0 (pub-est (eng0 cr0)))))
+       (:check (err= (ckpt (eng0 c-ok) 1) 0))
+       ;; Write open-pk len(pay) arm (M40): 256 absent deletes (~3.3 KiB payload > ~330 B res-ckpt)
+       ;; on empty DB with bud = live0 + 1000 (covers live0 + res-ckpt, NOT live0 + len(pay) -> 11)!
+       (c-m40 (full-db t1 (fx+ live0 1000)))
+       (:check (err= (stage (eng0 c-m40) (dels 1000 1255)) 11))
+       ;; 2. Exact finish-mig-stage mig-open-pk window [live0 + post-ckpt, live1 + post-ckpt):
+       ;;    Measure live0, live1, post-ckpt from a roomy migration first, then test bud = live0 + post-ckpt + 4
+       ;;    (passes admit-rebuild-migration pre-check, MUST fail finish-mig-stage with 11!) and
+       ;;    bud = live1 + post-ckpt (MUST succeed & eng-ckpt-start MUST succeed)!
+       (cr2 (full-db t1 50000))
+       (:let e2 (eng0 cr2))
+       (ro2 (reopen (gen0 cr2) e2))
+       (sm2 (mig ro2 1 c-long 3 (l32)))
+       (f2 (append-flush (held sm2) 1))
+       (:let bud-win (fx+ (fx+ (hl-live e2) (pub-est f2)) 4))
+       (:let bud-ok (fx+ (hl-live (held sm2)) (pub-est f2)))
+       (:check (fx< bud-win bud-ok))
+       (rw (reopen-bud t1 bud-win 7 e2))
+       (:check (err= (mig rw 1 c-long 3 (l32)) 11))
+       (rok (reopen-bud t1 bud-ok 7 e2))
+       (f1 (mig-land rok c-long 1))
+       (:check (err= (ckpt f1 1) 0))
+       ;; 3. Replay write peak (E48), replay migrate peak (E49), and row-segment decode peak (E52):
+       (cr (full-db t-big 200000))
+       (:let e0 (eng0 cr))
+       (sw (stage e0 (put1 1 (fill-b 66 10000))))
+       (fw (append-flush (held sw) 1))
+       (:let pay-w (pay-of sw))
+       (ck (ckpt fw 1))
+       (ro-m (reopen-at (gen0 cr) fw "SALT0001" 1 0 1 nil))
+       (ro-m1 (en/eng-load-row-segment ro-m (seg-of ck)))
+       (smig (mig ro-m1 1 c-long 3 (l32)))
+       (:let pay-m (pay-of smig))
+       ;; Budget live1 + 500 fits steady-state live1, NOT live1 + transient buffer (~10k pay-w or seg) -> fail 11!
+       (rm (reopen-bud t-big (fx+ (hl-live fw) 500) 7 e0))
+       (:check (and (err= (replay-w rm 1 pay-w) 11) (err= (en/eng-load-row-segment rm (seg-of ck)) 11)))
+       ;; bud = live1 + len(pay-w) + 50: LSN 1 write insert succeeds,
+       ;; then LSN 2 overwrite needs live1 + rep + len(pay-w) -> 11
+       ;; (kills dropping rep in ADML-OP-WRITE replay!)
+       (rm3 (reopen-bud t-big (fx+ (fx+ (hl-live fw) (len pay-w)) 50) 7 e0))
+       (rm3l (replay-w rm3 1 pay-w))
+       (:check (and (err= (replay-w rm3l 2 pay-w) 11) (err= (replay-m rm3l 2 pay-m) 11)))
+       ;; bud = live2 + old-pk + 50 is strictly above live2 + old-pk (and above live1 + len(pay-w)) yet strictly below
+       ;; live2 + old-pk + len(pay-m): LSN 1 write succeeds, LSN 2 migrate FAILS +len(pay-m) -> 11!
+       ;; -> kills dropping len(payload) in ADML-OP-MIGRATE replay!
+       (rm4 (reopen-bud t-big (fx+ (fx+ (hl-live (held smig)) (pub-live fw)) 50) 7 e0))
+       (rm4l (replay-w rm4 1 pay-w)))
+      (err= (replay-m rm4l 2 pay-m) 11)))
+
+  ;; Local 3-column version ver of table "twoi" with key column pkc, second column c1 and third column c2.
+  (def- mk-twoi-v2 ((ver i64) (pkc str) (c1 dbt/ColDef) (c2 dbt/ColDef)) -> val/MobileTable
+    (mk-mt (dbt/make-tableschema 1 "twoi" ver pkc (list (col "id" 'i64 nil) c1 c2) nil 'local) (vec 1 2 3)
+           (vec (val/col-limit-none) (val/col-limit-none) (l32)) nil 0))
+
+  ;; Round-4 regression C: target pk-col, table-version, prefix col name/type/nullable, trailing nullable, genesis cid!=0.
+  (def- check-pkcol-sver-gencid () -> bool
+    (let ((c1 (col "id2" 'i64 nil)))
+      (steps
+        ((cr (full-db (mk-mt (dbt/make-tableschema 1 "twoi" 1 "id" (list (col "id" 'i64 nil) c1) nil 'local) (vec 1 2)
+                             (vec (val/col-limit-none) (val/col-limit-none)) nil 0) 2097152))
+         (:let gen-b (gen0 cr))
+         (:let cid1 (cat (sub gen-b 0 72) (bytes-byte 1) (sub gen-b 73 (fx- (len gen-b) 4))))
+         (:check (err= (reopen (cat cid1 (bytes-u32 (bytes-crc32c cid1 0 (len cid1)))) (eng0 cr)) 12))
+         (ro (reopen gen-b (eng0 cr)))
+         ;; Positive control passes (0); all 6 single-field target mutations rejected (2)!
+         (:check (mig-gives ro 1 (list (mk-twoi-v2 2 "id" c1 (c-tag))) 0)))
+        (all= (lambda ((mt val/MobileTable)) -> bool (mig-gives ro 1 (list mt) 2)) t
+          (list (mk-twoi-v2 2 "id2" c1 (c-tag)) (mk-twoi-v2 1 "id" c1 (c-tag))
+                (mk-twoi-v2 2 "id" (col "id2x" 'i64 nil) (c-tag)) (mk-twoi-v2 2 "id" (col "id2" 'f64 nil) (c-tag))
+                (mk-twoi-v2 2 "id" (col "id2" 'i64 t) (c-tag)) (mk-twoi-v2 2 "id" c1 (col "tag" 'str nil)))))))
+
+  ;; Round-5 regressions: premature eng-finish-open-phase / stale eng-load-row-segment log-gap guards, and canonical
+  ;; type-alias ('int/'real/'text) migration replay parity.
+  (def- check-open-phase-and-type-alias () -> bool
+    (steps
+      ((:let sc0 (dbt/make-tableschema 1 "notes" 1 "id" (list (col "id" 'int nil) (col "title" 'text t)) nil 'local))
+       (cr (full-db (mk-mt sc0 (vec 1 2) (vec (val/col-limit-none) (val/col-limit-bytes 64)) nil 0) 2097152))
+       (:let e0 (eng0 cr))
+       (:let segs (en/engine-listed-segs e0))
+       ;; 1. Un-loaded checkpoint gap (log-2 first-lsn=10) rejects premature eng-finish-open-phase (6) & cut=0 seg (12):
+       (ck0 (ckpt e0 1))
+       (ro-gap (open-listed (gen0 cr) 0 e0 (list (log-of 2 "SALT0002" 10 0)) segs (map 2 36) 2 1 1 nil))
+       (:check (and (err= (en/eng-finish-open-phase ro-gap) 6) (err= (en/eng-load-row-segment ro-gap (seg-of ck0)) 12)))
+       ;; 2. Un-replayed multi-log chain (next-lsn=1 < active log-2 first-lsn=6) rejects eng-finish-open-phase (6):
+       (:let logs-2 (list (log-of 1 "SALT0001" 1 5) (log-of 2 "SALT0002" 6 0)))
+       (ro-2 (open-listed (gen0 cr) 0 e0 logs-2 segs (map 1 100 2 36) 2 1 0 nil))
+       (:check (err= (en/eng-finish-open-phase ro-2) 6))
+       ;; 3. Migration adding 'text alias col then replaying subsequent ADSC ('str) migration succeeds (0)!
+       (ro (reopen (gen0 cr) e0))
+       (fm (mig-land ro (col "tag2" 'text t) 1))
+       (:let cols3 (list (col "id" 'i64 nil) (col "title" 'str t) (col "tag2" 'str t) (col "tag3" 'str t)))
+       (:let mt3 (mk-mt (dbt/make-tableschema 1 "notes" 3 "id" cols3 nil 'local) (vec 1 2 3 4)
+                        (vec (val/col-limit-none) (val/col-limit-bytes 64) (l32) (l32)) nil 0)))
+      (err= (replay-m fm 2 (mk-admm-bytes 1 3 (list mt3))) 0)))
+
+  ;; Group 8: Round-4/5 regressions (SyncLocal 1 MiB migration, PubNone, exact peak windows, pk/ver, open-phase, aliases).
+  (def g-c4-regressions () -> bool
+    (and (chk "SyncLocal 1 MiB migration limit & PubNone guard on load-row-segment and apply-replay-frame"
+              (check-local-row-max-and-pending))
+         (chk "exact windows for eng-create est, finish-mig-stage mig-open-pk, & replay write/mig/load peaks"
+              (check-exact-peak-windows))
+         (chk "target pk-col change, target table-version mismatch, and genesis checkpoint-id != 0 rejected"
+              (check-pkcol-sver-gencid))
+         (chk "premature finish-open-phase, stale segment cut gap, and 'int/'text alias migration replay"
+              (check-open-phase-and-type-alias)))))

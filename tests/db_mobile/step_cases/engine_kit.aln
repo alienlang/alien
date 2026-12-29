@@ -1,0 +1,153 @@
+;;; Engine creation, recovery, write, migration, checkpoint, rotation and replay steps of the engine suite.
+
+(module step_cases.engine_kit
+  (import result :as res)
+  (import macros :only (let-result))
+  (import db.types :as dbt)
+  (import db_mobile.log :as lg)
+  (import db_mobile.segment :as sg)
+  (import db_mobile.validate :as val)
+  (import db_mobile.recover :as rc)
+  (import db_mobile.codec :as cd)
+  (import db_mobile.engine :as en)
+  (import step_cases.engine_rows :only (Eng? EngRes err= ok-str))
+  (export create eng0 gen0 new full-db open-listed reopen-at reopen reopen-bud stage held pay-of append-flush land
+          write mig l32 mig-land ckpt ck-eng seg-of publish full-ckpt full-rotate salt-for replay-w replay-m replay-wc
+          mk-admm-bytes adms-rehdr log-of mig-gives)
+
+  ;; Create an engine with schema version 1, durability mode and class dur, replica id rep and first log salt.
+  (def create ((tbls (list val/MobileTable)) (dur i64) (bud i64) (rep i64) (salt str)) -> (Eng? en/CreateResult)
+    (en/eng-create tbls 1 dur dur bud 0 rep salt))
+
+  ;; Engine of a creation.
+  (def eng0 ((cr en/CreateResult)) -> en/Engine (en/createresult-engine cr))
+
+  ;; Genesis record of a creation.
+  (def gen0 ((cr en/CreateResult)) -> str (en/createresult-genesis-bytes cr))
+
+  ;; Create an engine whose genesis record is not needed.
+  (def new ((tbls (list val/MobileTable)) (dur i64) (bud i64) (rep i64) (salt str)) -> EngRes
+    (let-result ((cr (create tbls dur bud rep salt))) (res/Ok (eng0 cr))))
+
+  ;; Create one fully durable table with the standard replica and first log.
+  (def full-db ((tbl val/MobileTable) (bud i64)) -> (Eng? en/CreateResult) (create (list tbl) 2 bud 7 "SALT0001"))
+
+  ;; Manifest of generation mgen that lists logs and segs, with the schema of eng and nothing durable beyond cut.
+  (def- mk-man ((eng en/Engine) (logs (list sg/LogEntry)) (segs (list sg/SegEntry)) (mgen i64) (cut i64)) -> sg/Manifest
+    (let ((s (en/engine-pub-snap eng)))
+      (sg/make-manifest mgen (en/engine-dur-mode eng) (en/engine-dur-class eng) 8388608 (en/dbsnap-schema-fp s)
+                        (en/dbsnap-schema-version s) cut cut (sg/logentry-seq (car (reverse logs))) nil segs logs)))
+
+  ;; Scan of logs that ended at LSN end in every one of them, before a torn tail.
+  (def- mk-scan ((logs (list sg/LogEntry)) (end i64) (acc (list rc/ClosedLog))) -> rc/ReplayResult
+    (if (null logs) (rc/make-replayresult nil end (reverse acc) t)
+      (mk-scan (cdr logs) end (cons (rc/make-closedlog (car logs) end) acc))))
+
+  ;; Open recovery handle for logs and segs whose scan found no frame.
+  (def open-listed ((gen str) (gch i64) (eng en/Engine) (logs (list sg/LogEntry)) (segs (list sg/SegEntry))
+                     (lsz (map i64 i64)) (mgen i64) (slot i64) (cid i64) (ro bool)) -> EngRes
+    (let ((m (mk-man eng logs segs mgen 0)))
+      (en/eng-open-for-recovery m (mk-scan logs 0 nil) gen gch lsz slot cid (sg/manifest-active-log-seq m) ro)))
+
+  ;; Open recovery handle using ref's log/seg listings with customizable manifest-gen, slot, ckpt-id, and read-only flag.
+  ;; No ref has rotated, so each must still have the salt of its first log; a checkpoint must not change it.
+  (def reopen-at ((gen str) (ref en/Engine) (salt str) (mgen i64) (slot i64) (cid i64) (ro bool)) -> EngRes
+    (if (not (equal (en/engine-active-log-salt ref) salt))
+      (res/Err (en/EngBadArg))
+      (open-listed gen 0 ref (en/engine-listed-logs ref) (en/engine-listed-segs ref) (en/engine-log-sizes ref)
+                   mgen slot cid ro)))
+
+  ;; Open default RW recovery handle (salt="SALT0001", mgen=1, slot=0, cid=0) using ref's log/seg listings.
+  (def reopen ((gen str) (ref en/Engine)) -> EngRes (reopen-at gen ref "SALT0001" 1 0 0 nil))
+
+  ;; Create one fully durable table under bud and open a fresh recovery handle referencing ref's log/seg listings.
+  (def reopen-bud ((tbl val/MobileTable) (bud i64) (rep i64) (ref en/Engine)) -> EngRes
+    (let-result ((cr (create (list tbl) 2 bud rep "SALT0001"))) (reopen (gen0 cr) ref)))
+
+  ;; Stage one write batch with 4 MB of free space.
+  (def stage ((eng en/Engine) (ops (list cd/WriteOp))) -> (Eng? en/StageResult) (en/eng-stage-write eng ops 4000000))
+
+  ;; Engine that holds a staged frame.
+  (def held ((sr en/StageResult)) -> en/Engine (en/stageresult-engine sr))
+
+  ;; Payload of a staged ADML frame, without its 20-byte header and 4-byte trailer.
+  (def pay-of ((sr en/StageResult)) -> str (let ((fb (en/stageresult-frame-bytes sr))) (sub fb 20 (fx- (len fb) 4))))
+
+  ;; Append then flush LSN on eng.
+  (def append-flush ((eng en/Engine) (lsn i64)) -> EngRes
+    (let-result ((ea (en/eng-on-append-ok eng lsn))) (en/eng-on-flush-ok ea lsn)))
+
+  ;; Append then flush a staged frame.
+  (def land ((sr en/StageResult)) -> EngRes (append-flush (held sr) (en/stageresult-lsn sr)))
+
+  ;; Stage, append, and flush one write batch.
+  (def write ((eng en/Engine) (ops (list cd/WriteOp))) -> EngRes (let-result ((sr (stage eng ops))) (land sr)))
+
+  ;; Stage an open-time migration that adds nullable column c with id cid to table tid.
+  (def mig ((eng en/Engine) (tid i64) (c dbt/ColDef) (cid i64) (lim val/ColLimit)) -> (Eng? en/StageResult)
+    (en/eng-migrate-add-nullable-col eng tid c cid lim 4000000))
+
+  ;; Byte limit of the text columns that the migrations add.
+  (def l32 () -> val/ColLimit (val/col-limit-bytes 32))
+
+  ;; Stage, append, and flush a migration that adds text column c to table 1, at exact expected LSN want-lsn.
+  (def mig-land ((eng en/Engine) (c dbt/ColDef) (want-lsn i64)) -> EngRes
+    (let-result ((sm (mig eng 1 c 3 (l32))))
+      (if (fx= (en/stageresult-lsn sm) want-lsn) (land sm) (res/Err (en/EngInvariantErr)))))
+
+  ;; Start checkpoint cid with 4 MB of free space.
+  (def ckpt ((eng en/Engine) (cid i64)) -> (Eng? en/CkptStartResult) (en/eng-ckpt-start eng cid 4000000))
+
+  ;; Engine that holds a started checkpoint.
+  (def ck-eng ((ck en/CkptStartResult)) -> en/Engine (en/ckptstartresult-engine ck))
+
+  ;; Segment bytes of a started checkpoint.
+  (def seg-of ((ck en/CkptStartResult)) -> str (en/ckptstartresult-seg-bytes ck))
+
+  ;; Finish the checkpoint ck on eng: segment written, then manifest published.
+  (def publish ((eng en/Engine) (ck en/CkptStartResult)) -> (Eng? en/ManifestPubResult)
+    (let-result ((ew (en/eng-ckpt-seg-written eng)))
+      (en/eng-on-manifest-published ew (en/ckptstartresult-manifest-gen ck))))
+
+  ;; Run a complete 2-phase checkpoint.
+  (def full-ckpt ((eng en/Engine) (cid i64)) -> (Eng? en/ManifestPubResult)
+    (let-result ((ck (ckpt eng cid))) (publish (ck-eng ck) ck)))
+
+  ;; Run 2-phase rotation (rotate-start -> manifest-published) and return Engine.
+  (def full-rotate ((eng en/Engine) (seq i64) (salt str)) -> EngRes
+    (let-result ((rr (en/eng-rotate-start eng seq salt))
+                 (mp (en/eng-on-manifest-published (en/rotatestartresult-engine rr)
+                       (en/rotatestartresult-manifest-gen rr))))
+      (res/Ok (en/manifestpubresult-engine mp))))
+
+  ;; Distinct 8-byte log salt: a 3-byte tag, then seq in 5 digits.
+  (def salt-for ((tag str) (seq i64)) -> str (cat tag (sub (cd/u60-to-dec (fx+ 100000 seq)) 1 6)))
+
+  ;; Replay one ADML-OP-WRITE frame at lsn.
+  (def replay-w ((eng en/Engine) (lsn i64) (pay str)) -> EngRes
+    (en/eng-apply-replay-frame eng (lg/ADML-OP-WRITE) lsn pay))
+
+  ;; Replay one ADML-OP-MIGRATE frame at lsn.
+  (def replay-m ((eng en/Engine) (lsn i64) (pay str)) -> EngRes
+    (en/eng-apply-replay-frame eng (lg/ADML-OP-MIGRATE) lsn pay))
+
+  ;; Replay one checked ADML-OP-WRITE frame at lsn with durable-confirmation flag conf.
+  (def replay-wc ((eng en/Engine) (lsn i64) (pay str) (conf bool)) -> EngRes
+    (en/eng-apply-replay-frame-checked eng (lg/ADML-OP-WRITE) lsn pay conf))
+
+  ;; Encode a migration payload without a rebuild: table tid changed, and the schema of version ver is mts.
+  (def mk-admm-bytes ((tid i64) (ver i64) (mts (list val/MobileTable))) -> str
+    (ok-str (let-result ((sb (cd/adsc-encode ver mts))) (cd/admm-encode nil tid sb))))
+
+  ;; Re-encode an ADMS segment's payload with a custom header (for header-corruption tests).
+  (def adms-rehdr ((seg-b str) (kind i64) (fp str) (sv i64) (cut i64) (cid i64)) -> str
+    (let ((pay (match (sg/adms-decode seg-b) ((res/Ok s) (sg/segment-payload s)) ((res/Err _) ""))))
+      (ok-str (sg/adms-encode (sg/make-segheader kind fp sv 0 0 cut (len pay) cid) pay))))
+
+  ;; Log seq that starts at LSN first and ended before LSN end (0 when it is still active).
+  (def log-of ((seq i64) (salt str) (first i64) (end i64)) -> sg/LogEntry
+    (sg/make-logentry seq (cat "log-" (cd/u60-to-dec seq) ".adml") salt first end))
+
+  ;; True iff replaying a migration of table tid to schema version 2 with tables mts at LSN 1 gives want.
+  (def mig-gives ((ro en/Engine) (tid i64) (mts (list val/MobileTable)) (want i64)) -> bool
+    (err= (replay-m ro 1 (mk-admm-bytes tid 2 mts)) want)))

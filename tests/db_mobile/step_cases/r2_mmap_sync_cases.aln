@@ -1,0 +1,176 @@
+;;; Sync replica seeding, log order and deferred reopen tests.
+
+(module step_cases.r2_mmap_sync_cases
+  (import result :as res)
+  (import db.types :as dbt)
+  (import db_mobile.proto :as pr)
+  (import db_mobile.segment :as sg)
+  (import db_mobile.recover :as rc)
+  (import db_mobile.engine :as en)
+  (import db_mobile.sync :as sy)
+  (import db_mobile.search_seg :as sseg)
+  (import db_mobile.step_codec :as sc)
+  (import db_mobile.step_state :as ss)
+  (import db_mobile.step_open :as sopen)
+  (import db_mobile.step_core :as core)
+  (import step_cases.r2_mmap_kit :only (map-list check-groups mvl ok-str all-of ascii))
+  (import step_cases.r2_mmap_run :only (Op Run run-code run-body run-with-code reply ok-run-p step script item bytes-at
+      maint-op ckpt-cut-op format-v2 pub-op publish-ops end-op defer-op ld core-of eng-of sync-rep text-tbl docs-tbl
+      create-db blobs-db put-row put-doc del-row put-rows durable-ops commit-rows frames))
+  (import step_cases.r2_mmap_reopen :only (Fix fix-man fix-wal fix-run ckpt-fix Files make-Files files-segs files-man
+      files-log files-code gen-only fix-segs seg-ops reopen log-hdr enc-man dec-man edit-man seg-ent gen-ent full-man
+      gen-fp resalt man-with-segs))
+  (export check-no-adrg-sync-seeding-7d check-log-seq-ascending-7d check-search-full-deferred-7e
+          check-sync-deferred-and-fail-closed-7e)
+
+  ;; Drop SEG-KIND-REGISTERS entries from a manifest segment list.
+  (def- drop-reg-segs ((segs (list sg/SegEntry))) -> (list sg/SegEntry)
+    (cond ((null segs) nil) ((fx= (sg/segentry-kind (car segs)) (sg/SEG-KIND-REGISTERS)) (drop-reg-segs (cdr segs)))
+          (t (cons (car segs) (drop-reg-segs (cdr segs))))))
+
+  ;; True iff each (pk . visible) row of table 1 matches the sync replica of r (no rows is an error).
+  (def- sync-rows-p ((rows (list (pair i64 bool))) (r Run)) -> bool
+    (let ((rep (sync-rep r)))
+      (and (not (null rep))
+           (all-of "sync-rows-p: no rows" rows
+             (lambda ((row (pair i64 bool))) -> bool
+               (equal (cdr row) (match (sy/sync-replica-read-row rep 1 (car row))
+                                  ((res/Ok got) (not (null got))) ((res/Err _) nil))))))))
+
+  ;; Reference reopen WITH the ADRG register segment; returns est-bytes (or -1 on failure) so ra is freed before rb.
+  (def- adrg-ref-bytes-7d ((f Fix) (log Op)) -> i64
+    (let* ((ra (->> (reopen (fix-man f) nil 2 2
+                            (append (fix-segs f) (list (cons "seg-1-2.adms" (bytes-at 6 (fix-run f)))))
+                            (list "log-1.adml"))
+                    (script (list log (end-op 2 "SALT007E")))))
+           (rep-a (sync-rep ra)))
+      (if (and (ok-run-p ra) (not (null rep-a))) (sy/sync-replica-est-bytes rep-a) -1)))
+
+  ;; Test 7d-a: No-ADRG reopen seeds SyncReplica from full cut-tbls and strips RowSegViews afterward.
+  (def check-no-adrg-sync-seeding-7d () -> i64
+    (let* ((p150 (ascii 150000 7))
+           (cr (create-db (mvl (text-tbl 1 "notes" 2 0 "body" 200000)) (sg/DUR-MODE-FULL) 4194304 0 202 "SALT007D"))
+           (f (ckpt-fix (format-v2 cr) (maint-op (mvl 1 1 67108864 2)) (put-rows 4 1 p150)))
+           (w6 (commit-rows (append (list (del-row 3) (del-row 4)) (put-rows 2 5 p150)) 5
+                            (script (publish-ops 2) (fix-run f))))
+           (log (ld "log-1.adml" (cat (fix-wal f) (frames w6)) t))
+           (no-reg (edit-man (fix-man f) (lambda (m) (man-with-segs m (drop-reg-segs (sg/manifest-segs m))))))
+           ;; Reference reopen WITH the ADRG register segment, then WITHOUT it (rows 1 & 2 come from cut-tbls).
+           (ref (if (and (ok-run-p (fix-run f)) (fx> (len (bytes-at 1 (fix-run f))) 0) (fx> (len no-reg) 0) (ok-run-p w6))
+                  (adrg-ref-bytes-7d f log) -1))
+           (rb3 (step log (reopen no-reg nil 2 2 (fix-segs f) (list "log-1.adml"))))
+           (rb (step (end-op 2 "SALT007E") rb3))
+           (cut (ss/corestate-cut-tbls (core-of rb3))) (rep-b (sync-rep rb)))
+      (check-groups
+        (1 (ok-run-p (fix-run f)) (fx> (len (bytes-at 1 (fix-run f))) 0) (fx> (len no-reg) 0))
+        (2 (ok-run-p w6) (fx>= ref 0))
+        (3 (ok-run-p rb) (not (null rep-b)) (or (not (has cut 1)) (null (en/tablesnap-seg-view (get cut 1)))))
+        (4 (sync-rows-p (list (cons 1 t) (cons 2 t) (cons 3 nil) (cons 4 nil) (cons 5 t) (cons 6 t)) rb))
+        (5 (and (not (null rep-b)) (fx= (sy/sync-replica-est-bytes rep-b) ref))))))
+
+  ;; Test 7d-b: Streaming log replay enforces strictly ascending manifest log sequence numbers directly on CoreState.
+  (def check-log-seq-ascending-7d () -> i64
+    (let* ((db (blobs-db 2516582)) (gen (bytes-at 0 db))
+           (l2 (cat (log-hdr 2 "SALT0002" 1) (resalt (frames (commit-rows (list (put-row 1 1 1 "r1")) 1 db)) 1)))
+           (l1-h (log-hdr 1 "SALT0001" 2)) (l3-h (log-hdr 3 "SALT0003" 2))
+           ;; Out-of-order log sequence numbers: [2, 1, 3] with active-log-seq = 3.
+           (m-bad (full-man 2 2516582 (gen-fp gen) 0 1 3 (list (gen-ent gen))
+                            (list (sg/make-logentry 2 "log-2.adml" "SALT0002" 1 0)
+                                  (sg/make-logentry 1 "log-1.adml" "SALT0001" 2 0)
+                                  (sg/make-logentry 3 "log-3.adml" "SALT0003" 2 0)) 0))
+           (st0 (ss/cs-make-open (core/core-state-new (sc/PROFILE-CORE) (pr/ADMP-MAX-HEAP-BYTES)) 1
+                                 (ss/PHASE-OPEN-LOADING) nil nil nil 0 m-bad nil t t 0 0 3 0 nil nil nil
+                                 (map) (map) 0 nil (map) 0 nil nil (map) (ss/r2-init-open 1 0 1)))
+           (o1 (sopen/handle-load st0 (cdr (ld "genesis.adms" gen nil))))
+           (o2 (sopen/handle-load (ss/stepout-state o1) (cdr (ld "log-2.adml" l2 nil))))
+           (o3 (sopen/handle-load (ss/stepout-state o2) (cdr (ld "log-1.adml" l1-h nil))))
+           (o4 (sopen/handle-load (ss/stepout-state o3) (cdr (ld "log-3.adml" l3-h t)))))
+      (check-groups
+        (6 (fx> (len l2) 36) (fx= (len l1-h) 36) (fx= (len l3-h) 36)
+           (match (sg/admn-encode m-bad) ((res/Err (sg/SegDupEntry)) t) (_ nil)))
+        (7 (fx= (car (reply (ss/stepout-resp o1))) 0) (fx= (car (reply (ss/stepout-resp o2))) 0)
+           (fx= (car (reply (ss/stepout-resp o3))) (sc/status-from-rec (rc/RecInconsistentManifest))) (not (null o4))))))
+
+  ;; Run OP-SEARCH "quantum" and mark failed unless it returns exactly n hits.
+  (def- search-count ((n i64) (r Run)) -> Run
+    (let* ((s (step (cons (pr/OP-SEARCH) (mvl 1 "quantum" 10 nil nil)) r)) (hits (sc/mv-as-list (item 2 (run-body s)))))
+      (if (and (ok-run-p s) (not (null hits)) (fx= (vec-len hits) n)) s (run-with-code s -1))))
+
+  ;; Weighted title field of the docs search definition.
+  (def- sdef-fields () -> pr/Mv (mvl (mvl 1 (pr/MvReal 1.0))))
+
+  ;; Index two docs rows, flush and encode the index, then checkpoint (gen 2) and cut over to header-only log-2.adml.
+  (def- search-fix () -> Files
+    (let* ((cr (create-db (mvl (docs-tbl)) (sg/DUR-MODE-FULL) 8388608 0 1 "SALT007E"))
+           (enc (->> (commit-rows (list (put-doc 1 "quantum alpha engine" 50) (put-doc 2 "quantum beta mobile" 90)) 1 cr)
+                     (script (list (maint-op (mvl 10 1 1 (sdef-fields) t 2 t)) (maint-op (mvl 11 1)) (maint-op (mvl 13 1))))))
+           (pair0 (item 0 (item 2 (run-body enc)))) (ck (step (ckpt-cut-op 1 2 "CUTSALT2") enc))
+           (m (dec-man "m-dec" (bytes-at 4 ck))) (fp (sg/manifest-schema-fp m)) (sver (sg/manifest-schema-version m))
+           (admf (ok-str (sseg/search-seg-wrap-adms fp sver 1 1 2 1 (or (sc/mv-as-bytes (item 1 pair0)) ""))))
+           (admd (ok-str (sseg/search-del-wrap-adms fp sver 1 1 2 1 (or (sc/mv-as-bytes (item 2 pair0)) ""))))
+           (ents (list (seg-ent (sg/SEG-KIND-SEARCH) "seg-1-1.adms" admf 2 1 1)
+                       (seg-ent (sg/SEG-KIND-SEARCH-DEL) "seg-1-2.adms" admd 2 1 1))))
+      (make-Files (list (cons "genesis.adms" (bytes-at 0 cr)) (cons "seg-1-0.adms" (bytes-at 1 ck))
+                            (cons "seg-1-1.adms" admf) (cons "seg-1-2.adms" admd))
+                      (enc-man (man-with-segs m (append (sg/manifest-segs m) ents))) (bytes-at 8 ck) (run-code ck))))
+
+  ;; Test 7e-a (C1 + H2): Persisted Search/Full deferred writable open, stats/poll normalization, writes, ckpt.
+  (def check-search-full-deferred-7e () -> i64
+    (let* ((f (search-fix)) (segs (files-segs f))
+           (oe (->> (reopen (files-man f) t 2 2 nil (append (map-list car segs) (list "log-2.adml")))
+                    (step (cons (pr/OP-OPEN-DEFS) (mvl (mvl 1 1 (sdef-fields) t 2 t))))
+                    (script (append (seg-ops segs) (list (ld "log-2.adml" (files-log f) t) (defer-op 3))))))
+           (stats (step (cons (pr/OP-STATS) (pr/MvNull)) oe))
+           (stats-items (sc/mv-as-list (run-body stats))) (st-core (item 0 (run-body stats)))
+           (poll (step (cons (pr/OP-POLL) (pr/MvNull)) stats))
+           (sq1 (search-count 2 poll)) (mat (script (list (end-op 3 "MATSALT3") (pub-op 3)) sq1))
+           (mw (commit-rows (list (put-doc 3 "quantum gamma delta" 70) (put-doc 4 "quantum epsilon zeta" 80)
+                                  (put-doc 5 "quantum theta iota" 95)) 3 mat))
+           ;; Flush + encode + reopen search segments, then a row checkpoint advances the generation (3 -> 4).
+           (sq2 (search-count 5 mw)) (enc (script (list (maint-op (mvl 11 1)) (maint-op (mvl 13 1))) sq2))
+           (eb (run-body enc))
+           (ck2 (->> enc (step (maint-op (mvl 14 1 (item 0 eb) (item 1 eb) (item 2 eb))))
+                     (step (ckpt-cut-op 2 4 "CUTSALT4")) (script (publish-ops 4)))))
+      (check-groups
+        (1 (fx= (files-code f) 0) (fx= (len (files-log f)) 36) (fx> (len (files-man f)) 0))
+        (2 (ok-run-p oe))
+        ;; H2: OP-STATS reports PHASE-READY and read_only=false; OP-POLL reports read_only=false.
+        (3 (ok-run-p stats) (and (not (null stats-items)) (fx= (vec-len stats-items) 2))
+           (fx= (or (sc/mv-as-int (item 0 st-core)) -1) (ss/PHASE-READY))
+           (fx= (sc/mv-as-bool-tag (item 4 st-core)) 0)
+           (ok-run-p poll) (fx= (sc/mv-as-bool-tag (item 2 (run-body poll))) 0))
+        (4 (ok-run-p sq1)) (5 (ok-run-p mat)) (6 (ok-run-p sq2))
+        (7 (ok-run-p ck2) (fx= (en/engine-manifest-gen (eng-of ck2)) 4)))))
+
+  ;; True iff the sync replica of r accepts a local upsert of row pk at time ts.
+  (def- replica-writable-p ((pk i64) (txt str) (ts i64) (r Run)) -> bool
+    (let ((rep (sync-rep r)))
+      (and (not (null rep))
+           (res/ok-p (sy/sync-local-upsert-cell rep 1 (dbt/make-dbrow pk (vec (dbt/DbInt pk) (dbt/DbText txt))) ts)))))
+
+  ;; Test 7e-b (C2 + M1): SyncReplica writable deferred reopen + write OK, and ineligible defer=true fails closed.
+  (def check-sync-deferred-and-fail-closed-7e () -> i64
+    (let* ((cr (create-db (mvl (text-tbl 1 "sdocs" 1 1 "val" 256)) (sg/DUR-MODE-FULL) 8388608 0 1 "SYNSALT1"))
+           (gen (bytes-at 0 cr))
+           (ck (->> cr (step (cons (pr/OP-SYNC-CREATE-GROUP) (mvl 77 67108864))) (script (durable-ops 1))
+                    (commit-rows (list (put-row 1 1 1 "srow-1")) 2) (step (ckpt-cut-op 1 2 "SYNSALT2"))))
+           (log2 (bytes-at 8 ck))
+           ;; Deferred writable reopen -> SyncReplica NOT locked read-only -> materialize -> synced write succeeds.
+           (oe (->> (reopen (bytes-at 4 ck) t 2 2
+                            (list (cons "genesis.adms" gen) (cons "seg-1-0.adms" (bytes-at 1 ck))
+                                  (cons "seg-1-2.adms" (bytes-at 6 ck))) (list "log-2.adml"))
+                    (script (list (ld "log-2.adml" log2 t) (defer-op 3)))))
+           (mat (script (list (end-op 3 "SYNSALT3") (pub-op 3)) oe))
+           (sw (commit-rows (list (put-row 1 1 2 "srow-after-deferred")) 3 mat))
+           ;; M1: ineligible defer=true (uncheckpointed frame above cut=0) fails closed in PHASE-OPEN-LOADING.
+           (w0 (commit-rows (list (put-row 1 1 1 "unckpt-row")) 1 cr))
+           (ml (->> (reopen (bytes-at 2 cr) t 0 1 (gen-only gen) (list "log-1.adml"))
+                    (step (ld "log-1.adml" (cat (bytes-at 1 cr) (frames w0)) t))))
+           (bad (step (defer-op 2) ml)))
+      (check-groups
+        (10 (ok-run-p ck) (fx= (len log2) 36))
+        (11 (ok-run-p oe) (replica-writable-p 99 "probe" 1000 oe) (ok-run-p mat) (replica-writable-p 98 "probe2" 1001 mat))
+        (12 (ok-run-p sw) (sync-rows-p (list (cons 1 t) (cons 2 t)) sw))
+        (13 (ok-run-p ml) (fx= (run-code bad) (sc/status-from-eng (en/EngInvalidState)))
+            (fx= (ss/corestate-phase (core-of bad)) (ss/PHASE-OPEN-LOADING))
+            (ok-run-p (step (end-op 2 "REALSALT") (run-with-code bad 0))))))))

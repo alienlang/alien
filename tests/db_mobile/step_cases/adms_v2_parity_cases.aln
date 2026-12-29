@@ -1,0 +1,299 @@
+;;; Lean fixture, session lookup, direct transcode, snapshot schema parity and engine point read groups.
+
+(module step_cases.adms_v2_parity_cases
+  (import result :as res)
+  (import db.types :as dbt)
+  (import db_mobile.validate :as val)
+  (import db_mobile.codec :as cd)
+  (import db_mobile.segment :as sg)
+  (import db_mobile.log :as lg)
+  (import db_mobile.recover :as rc)
+  (import db_mobile.verified_view :as vv)
+  (import db_mobile.row_seg_view :as rsv)
+  (import db_mobile.engine :as en)
+  (import db_mobile.step_codec :as sc)
+  (import step_cases.adms_v2_kit :only (must-ok open-lazy-row flip-at rep-str mk-table mk-rows mk-adms-v2-seg all-of))
+  (export g6-lean-adms-v2-fixture-parity g7-m5-session-lookup-and-fork-safety g8-direct-mv-transcode-and-prefix-decode
+          g10-snapshot-tables-parity g11-engine-point-reads)
+
+  ;; Append a list of byte values into strbuf `sb` (100% tail-recursive).
+  (def- push-byte-list! ((sb !strbuf) (bs (list i64))) -> !strbuf
+    (if (null bs) sb (push-byte-list! (strbuf-push-byte! sb (car bs)) (cdr bs))))
+
+  ;; Build the exact 108-byte `admsV2CanonicalLiveFixture` pinned in `bench/verify/db_mobile/DbMobileProofs.lean`.
+  (def- lean-adms-v2-canonical-fixture () -> str
+    (strbuf-to-str
+      (push-byte-list! (strbuf-new 108)
+        (list 65 68 77 83 2 0 0 0 2 0 0 0 48 49 50 51 52 53 54 55 56 57 97 98 99 100 101 102 48 49 50 51 52 53 54
+              55 56 57 97 98 99 100 101 102 1 0 0 0 0 0 0 0 0 0 0 0 1 0 0 0 0 0 0 0 4 0 0 0 0 0 0 0 1 0 0 0 0 0 0
+              0 65 66 67 68 65 68 77 66 0 0 1 0 1 0 0 0 0 0 0 0 114 136 159 251 43 218 86 60))))
+
+  ;; Reject an invalid binary search span without changing cache or naming corruption.
+  (defmacro reject-bsearch-span (search view cache offset count)
+    `(bind (_i# ok# _vc# dirty# cid#) (,search ,view ,cache ,offset ,count 1)
+       (and (not ok#) (not dirty#) (null cid#))))
+
+  ;; Verify caller-supplied negative, inverted, or 61-bit-overflowing spans fail closed with corrupt-id == nil.
+  (def- check-vv-span-guards ((vv-b vv/VerifiedView) (vc-b vv/VerifiedCache) (vv-e vv/VerifiedView)) -> bool
+    (and (all-of (list (cons -1 1) (cons 0 288230376151711744))
+           (lambda (span)
+             (and (reject-bsearch-span vv/vv-bsearch-exact-i61 vv-b vc-b (car span) (cdr span))
+                  (reject-bsearch-span vv/vv-bsearch-lower-i61 vv-b vc-b (car span) (cdr span)))))
+         (all-of (list (vec -1 0 1 8 16) (vec 0 0 288230376151711744 8 16)
+                       (vec 0 0 576460752303423487 8 16) (vec 0 -4 1 8 16) (vec 0 0 1 16 8))
+           (lambda (span)
+             (bind (_i _a _b ok _vc dirty cid)
+                   (vv/vv-lookup-row-span vv-b vc-b
+                     (vec-ref span 0) (vec-ref span 1) (vec-ref span 2) (vec-ref span 3) (vec-ref span 4) 1)
+               (and (not ok) (not dirty) (null cid)))))
+         (not (vv/vv-scan-pks-strict-asc-eager vv-e 0 288230376151711744))
+         (not (vv/vv-scan-offs-mono-eager vv-e 0 576460752303423487 16 16))))
+
+  ;; Group 6: Pin live `adms-encode-v2` / `adms-v2-verify-footer-ext` / `vv-open-lazy` parity with Lean `admsV2CanonicalLiveFixture`.
+  (def g6-lean-adms-v2-fixture-parity () -> bool
+    (let* ((raw (lean-adms-v2-canonical-fixture))
+           (fp "0123456789abcdef0123456789abcdef")
+           (hdr (sg/make-segheader (sg/SEG-KIND-ROWS) fp 1 0 0 1 4 1))
+           (enc-ok (match (sg/adms-encode-v2 hdr "ABCD")
+                     ((res/Ok b) (equal b raw))
+                     ((res/Err _) nil)))
+           (eb (ext-bytes-from-str raw))
+           (meta-crc 1012324907)
+           (hdr-ok (match (sg/adms-header-decode-ext eb)
+                     ((res/Ok h)
+                      (and (fx= (sg/segheader-kind h) (sg/SEG-KIND-ROWS))
+                           (fx= (sg/segheader-schema-version h) 1)
+                           (fx= (sg/segheader-owner-id h) 0)
+                           (fx= (sg/segheader-def-version h) 0)
+                           (fx= (sg/segheader-cut-lsn h) 1)
+                           (fx= (sg/segheader-payload-len h) 4)
+                           (fx= (sg/segheader-checkpoint-id h) 1)))
+                     ((res/Err _) nil)))
+           (foot-ok (res/ok-p (sg/adms-v2-verify-footer-ext eb hdr)))
+           (vc0 (vv/vv-cache-new 77))
+           (lazy-ok (match (vv/vv-open-lazy eb "seg-1-0.adms" meta-crc vc0)
+                      ((res/Err _) nil)
+                      ((res/Ok pr1)
+                       (let ((v (car (cdr pr1)))
+                             (vc1 (cdr (cdr pr1))))
+                         (match (vv/vblkresult-val (vv/vv-to-str v vc1 0 4))
+                           ((res/Ok s) (equal s "ABCD"))
+                           ((res/Err _) nil))))))
+           ;; Negative fixture: checkpoint_id = 0 at offset 72 (with recomputed meta CRC) must fail closed!
+           (bad-cid-hdr (cat (sub raw 0 72) (cat (sub raw 73 74) (sub raw 73 104))))
+           (bad-mc (crc32c-str (crc32c-str 0 bad-cid-hdr 0 80) bad-cid-hdr 84 20))
+           ((sb-bad !strbuf) (strbuf-push-u32! (strbuf-push-str! (strbuf-new 108) bad-cid-hdr) bad-mc))
+           (bad-eb (ext-bytes-from-str (strbuf-to-str sb-bad)))
+           (bad-cid-rej (and (not (res/ok-p (sg/adms-header-decode-ext bad-eb)))
+                             (not (res/ok-p (vv/vv-open-lazy bad-eb "seg-1-0.adms" bad-mc vc0)))))
+           ;; Regression (adversarial HIGH-2): multi-block span [0..140000) covering blocks 0, 1, 2 with endpoints 0 & 2
+           ;; cached and interior block 1 corrupted MUST NOT bypass block-1 CRC verification in `vv-adrs-get-span`!
+           (big-body (bytes-from-tvec (u8-vec-make 140000 65) 0 140000))
+           (mt1 (val/make-mobiletable
+                  (dbt/make-tableschema 1 "big" 1 "id"
+                    (list (dbt/make-coldef "id" 'i64 nil "") (dbt/make-coldef "blob" 'str nil "")) nil 'local)
+                  (vec 1 2) (vec (val/col-limit-none) (val/col-limit-bytes 200000)) (val/SyncLocal) nil 0))
+           (sc1 (must-ok "adsc-big" (cd/adsc-encode 1 (list mt1))))
+           (row1 (dbt/make-dbrow 1 (vec (dbt/DbInt 1) (dbt/DbText big-body))))
+           (adrs1 (must-ok "enc-big" (rsv/row-seg-encode-v2 sc1 (list (cd/make-adrstablerows 1 (list row1))))))
+           (sh-big (sg/make-segheader (sg/SEG-KIND-ROWS) "00000000000000000000000000000000" 1 0 0 1 (len adrs1) 1))
+           (adms-big (must-ok "adms-big" (sg/adms-encode-v2 sh-big adrs1)))
+           ;; Flip 1 byte inside interior block 1 (payload offset 70000 -> file offset 80 + 70000 = 70080).
+           (flip-pos (fx+ 80 70000))
+           (corrupt-big (cat (sub adms-big 0 flip-pos)
+                             (cat (bytes-byte (fxxor (byte adms-big flip-pos) 255))
+                                  (sub adms-big (fx+ flip-pos 1) (len adms-big)))))
+           (ceb (ext-bytes-from-str corrupt-big))
+           (mc-big (match (sg/adms-v2-verify-footer-ext ceb sh-big)
+                     ((res/Ok x) x) ((res/Err _) 0)))
+           (vr-big (rsv/row-seg-open-adms-ext-lazy ceb "seg-big.adms" mc-big nil (vv/vv-cache-new 88)))
+           (interior-rej
+             (match (vv/vblkresult-val vr-big)
+               ((res/Err _) nil)
+               ((res/Ok prb)
+                (let* ((vw-b (cdr prb))
+                       (vv-b (rsv/rowsegview-vv vw-b))
+                       (vc-b0 (vv/vblkresult-vcache vr-big))
+                       ;; Warm endpoint blocks 0 and 2 ONLY, leaving interior block 1 unverified!
+                       (w0 (vv/vv-ensure-range vv-b vc-b0 0 16))
+                       (vc-b1 (vv/vblkresult-vcache w0))
+                       (w2 (vv/vv-ensure-range vv-b vc-b1 131072 16))
+                       (vc-b2 (vv/vblkresult-vcache w2))
+                       ;; Now call row-seg-get-vcache (which invokes vv-adrs-get-span across blocks 0, 1, 2): MUST fail closed with corrupt-id!
+                       (gr (rsv/row-seg-get-vcache vw-b 1 1 vc-b2)))
+                  (and (res/ok-p (vv/vblkresult-val w0))
+                       (res/ok-p (vv/vblkresult-val w2))
+                       (not (res/ok-p (vv/vblkresult-val gr)))
+                       (not (null (vv/vblkresult-corrupt-id gr))))))))
+           ;; Caller-supplied bad/overflowing spans on vv-bsearch-*/vv-lookup-row-span/vv-scan-* must fail closed (corrupt-id == nil).
+           (span-guard-ok
+             (match (vv/vblkresult-val vr-big)
+               ((res/Err _) nil)
+               ((res/Ok prb)
+                (match (vv/vv-open-eager-any (ext-bytes-from-str adms-big) (sg/SEG-KIND-ROWS))
+                  ((res/Err _) nil)
+                  ((res/Ok pre)
+                   (check-vv-span-guards (rsv/rowsegview-vv (cdr prb)) (vv/vblkresult-vcache vr-big) (cdr pre))))))))
+      (and (fx= (len raw) 108) enc-ok hdr-ok foot-ok lazy-ok bad-cid-rej interior-rej span-guard-ok)))
+
+  ;; Group 7: Wave M5 single-session vv-lookup-row-span / vv-bsearch-exact-i61 / vv-bsearch-lower-i61 parity,
+  ;; forked-cache non-aliasing, partial-progress preservation on block CRC flip, and zero-alloc warm hit.
+  (def g7-m5-session-lookup-and-fork-safety () -> bool
+    (let* ((mt (mk-table 1 (val/SyncLocal)))
+           (pad (rep-str "x" 512 (strbuf-new 512)))
+           (rows (mk-rows 1 260 pad nil))
+           (pr0 (mk-adms-v2-seg (list mt) 1 rows 1 1))
+           (seg (car pr0)) (mcrc (cdr pr0))
+           (eb (ext-bytes-from-str seg))
+           (vc0 (vv/vv-cache-new 88))
+           (ro (rsv/row-seg-open-adms-ext-lazy eb "seg-1-0.adms" mcrc t vc0)))
+      (match (vv/vblkresult-val ro)
+        ((res/Err _) nil)
+        ((res/Ok hvw)
+         (let* ((vw (cdr hvw)) (vv0 (rsv/rowsegview-vv vw))
+                (td (rsv/row-seg-find-table vw 1))
+                (vc1 (vv/vblkresult-vcache ro)))
+           (if (null td)
+             nil
+             (bind (idx1 o0 o1 ok1 vc2 d1 cid1) (rsv/row-seg-prepare-get-vcache vw 1 250 vc1)
+               ;; Second lookup on same PK with vc2 MUST be warm (dirty == nil)!
+               (bind (idx2 o0b o1b ok2 _vc3 d2 cid2) (rsv/row-seg-prepare-get-vcache vw 1 250 vc2)
+                 ;; Forked vc1 MUST NOT see blocks verified in vc2; wrong-owner vc MUST fail with cid == nil!
+                 (bind (idx-bad _o0x _o1x ok-bad _vcx d-bad cid-bad)
+                       (rsv/row-seg-prepare-get-vcache vw 1 250 (vv/vv-cache-new 999))
+                   ;; Flip byte in block 2 (payload offset 140000 -> file offset 140080) -> fails with non-nil cid!
+                   (let* ((bad-eb (ext-bytes-from-str (flip-at seg 140080)))
+                          (r-bad (open-lazy-row bad-eb mcrc t 89)))
+                     (match (vv/vblkresult-val r-bad)
+                       ((res/Err _) nil)
+                       ((res/Ok hbad)
+                        (let ((bvw (cdr hbad)) (bvc1 (vv/vblkresult-vcache r-bad)))
+                          (bind (_ic _o0c _o1c ok-c _vc-c _dc cid-c) (rsv/row-seg-prepare-get-vcache bvw 1 255 bvc1)
+                            (and ok1 (fx= idx1 249) d1 (null cid1) (fx> o1 o0)
+                                 ok2 (fx= idx2 249) (fx= o0b o0) (fx= o1b o1) (not d2) (null cid2)
+                                 (not ok-bad) (fx= idx-bad -1) (not d-bad) (null cid-bad)
+                                 (not ok-c) (not (null cid-c))
+                                 (not (vv/vv-cache-block-verified-p vv0 vc1 2))
+                                 (vv/vv-cache-block-verified-p vv0 vc2 2))))))))))))))))
+
+  ;; Group 8: Direct ADRS->Mv transcode parity (ASCII & non-ASCII UTF-8 fallback) and admn-decode-prefix validation.
+  (def g8-direct-mv-transcode-and-prefix-decode () -> bool
+    (let* ((mt (mk-table 1 (val/SyncLocal)))
+           (r-asc (dbt/make-dbrow 1 (vec (dbt/DbInt 1) (dbt/DbText "hello-ascii-123") (dbt/DbInt 42))))
+           (r-utf (dbt/make-dbrow 2 (vec (dbt/DbInt 2) (dbt/DbText (cat "utf8-" (bytes-byte 195) (bytes-byte 169))) (dbt/DbInt 99))))
+           (pr0 (mk-adms-v2-seg (list mt) 1 (list r-asc r-utf) 1 1))
+           (seg (car pr0)) (mcrc (cdr pr0))
+           (eb (ext-bytes-from-str seg))
+           (vc0 (vv/vv-cache-new 90))
+           (ro (rsv/row-seg-open-adms-ext-lazy eb "seg-1-0.adms" mcrc t vc0))
+           (mv-ok
+             (match (vv/vblkresult-val ro)
+               ((res/Err _) nil)
+               ((res/Ok hvw)
+                (let ((vw (cdr hvw)) (vc1 (vv/vblkresult-vcache ro)))
+                  (bind (i1 o0a o1a ok1 vc2 _d1 _c1) (rsv/row-seg-prepare-get-vcache vw 1 1 vc1)
+                    (bind (i2 o0u o1u ok2 vc3 _d2 _c2) (rsv/row-seg-prepare-get-vcache vw 1 2 vc2)
+                      (let* ((asc-fast (rsv/row-seg-encode-get-at-span vw 1 1 o0a o1a vc3))
+                             (asc-ref (match (rsv/row-seg-decode-at-span vw 1 1 o0a o1a vc3)
+                                        ((res/Ok r0) (sc/encode-get-body r0))
+                                        ((res/Err _) "")))
+                             (utf-fast (rsv/row-seg-encode-get-at-span vw 1 2 o0u o1u vc3)))
+                        (and ok1 (fx= i1 0) ok2 (fx= i2 1)
+                             (match asc-fast ((res/Ok b) (and (fx> (len b) 0) (equal b asc-ref))) ((res/Err _) nil))
+                             (match utf-fast ((res/Ok b) (equal b "")) ((res/Err _) nil))))))))))
+           (fp (rep-str "a" 32 (strbuf-new 32)))
+           (gse (sg/make-segentry (sg/SEG-KIND-GENESIS) "genesis.adms" 128 12345 0 0 0))
+           (le1 (sg/make-logentry 1 "log-1.adml" "12345678" 1 0))
+           (m0 (sg/make-manifest-feat 2 1 2 4194304 fp 1 0 0 1 nil (list gse) (list le1) 0))
+           (pref-ok
+             (match (sg/admn-encode m0)
+               ((res/Err _) nil)
+               ((res/Ok slot)
+                (let ((off-pad (fx+ 96 (fx+ 72 64))))
+                  (and (match (sg/admn-decode-prefix (sub slot 0 off-pad))
+                         ((res/Ok m1) (and (fx= (sg/manifest-generation m1) 2)
+                                           (fx= (sg/manifest-heap-budget m1) 4194304)
+                                           (fx= (len (sg/manifest-segs m1)) 1)))
+                         ((res/Err _) nil))
+                       (res/err-p (sg/admn-decode-prefix (sub slot 0 (fx- off-pad 1))))
+                       (res/err-p (sg/admn-decode-prefix (sub slot 0 (fx+ off-pad 1)))))))))
+           ;; Oversized ASCII row (2 x 600 KiB text cols -> each < 1 MiB, total > MAX-ROW-BYTES): direct encoder MUST reject!
+           (sc2 (dbt/make-tableschema 1 "wide" 1 "id"
+                  (list (dbt/make-coldef "id" 'i64 nil "")
+                        (dbt/make-coldef "a" 'str nil "")
+                        (dbt/make-coldef "b" 'str nil ""))
+                  nil 'local))
+           (mt2 (val/make-mobiletable sc2 (vec 1 2 3)
+                  (vec (val/col-limit-none) (val/col-limit-bytes 1000000) (val/col-limit-bytes 1000000))
+                  (val/SyncLocal) nil 0))
+           (big-t (rep-str "x" 600000 (strbuf-new 600000)))
+           (r-big (dbt/make-dbrow 1 (vec (dbt/DbInt 1) (dbt/DbText big-t) (dbt/DbText big-t))))
+           (pr-big (mk-adms-v2-seg (list mt2) 1 (list r-big) 1 1))
+           (ro-big (open-lazy-row (ext-bytes-from-str (car pr-big)) (cdr pr-big) t 91))
+           (big-rej-ok
+             (match (vv/vblkresult-val ro-big)
+               ((res/Err _) nil)
+               ((res/Ok hvw)
+                (let ((vw (cdr hvw)) (vc1 (vv/vblkresult-vcache ro-big)))
+                  (bind (_i o0 o1 ok1 vc2 _d _c) (rsv/row-seg-prepare-get-vcache vw 1 1 vc1)
+                    (and ok1
+                         (res/err-p (rsv/row-seg-encode-get-at-span vw 1 1 o0 o1 vc2))
+                         (res/err-p (rsv/row-seg-decode-at-span vw 1 1 o0 o1 vc2))))))))
+           ;; Legacy verify-segments-ext-v2-views with open-verify=2 MUST omit lazy ADMS v2 segments from eager view map!
+           (adsc1 (must-ok "adsc1" (cd/adsc-encode 1 (list mt))))
+           (s-fp (must-ok "sfp" (val/schema-fingerprint (list mt))))
+           (gpay (must-ok "gpay" (rc/genesis-payload-encode (rc/make-genesisparams 1 2 4194304 1 adsc1))))
+           (ghdr (sg/make-segheader (sg/SEG-KIND-GENESIS) s-fp 1 0 0 0 (len gpay) 0))
+           (gen-b (must-ok "gen" (sg/adms-encode ghdr gpay)))
+           (gen-crc (bytes-u32-at gen-b (fx- (len gen-b) 4)))
+           (se-gen (sg/make-segentry (sg/SEG-KIND-GENESIS) "genesis.adms" (len gen-b) gen-crc 0 0 0))
+           (se-row (sg/make-segentry (sg/SEG-KIND-ROWS) "seg-1-0.adms" (len seg) mcrc 1 0 0))
+           (m-v2 (sg/make-manifest-feat 2 1 2 4194304 s-fp 1 1 1 1 nil (list se-gen se-row) (list le1) 1))
+           (smap (put (put (map) "genesis.adms" (ext-bytes-from-str gen-b)) "seg-1-0.adms" eb))
+           (leg-ok
+             (and (match (rc/verify-segments-ext-v2-views m-v2 smap 2)
+                    ((res/Ok pr) (null (map-get (cdr pr) "seg-1-0.adms")))
+                    ((res/Err _) nil))
+                  (match (rc/verify-segments-ext-v2-views-vc m-v2 smap 2 (vv/vv-cache-new 92))
+                    ((res/Ok pr) (not (null (map-get (car (cdr pr)) "seg-1-0.adms"))))
+                    ((res/Err _) nil)))))
+      (and mv-ok pref-ok big-rej-ok leg-ok)))
+
+  ;; Group 10: snapshot tables re-encode to the exact stored ADSC bytes in ascending table-id order.
+  (def g10-snapshot-tables-parity () -> bool
+    (let ((mts (list (mk-table 1 (val/SyncLocal)) (mk-table 7 (val/SyncRow)) (mk-table 40 (val/SyncCell))
+                     (mk-table 1000 (val/SyncLocal)))))
+      (match (en/eng-create mts 3 (sg/DUR-MODE-FULL) (sg/DUR-CLASS-TERM) 16777216 1048576 7 "salt0001")
+        ((res/Err _) nil)
+        ((res/Ok cr)
+         (let* ((snap (en/engine-pub-snap (en/createresult-engine cr))) (out (en/dbsnap-mobile-tables snap)))
+           (match (cd/adsc-encode 3 out)
+             ((res/Ok b) (and (fx= (len out) 4) (equal b (en/dbsnap-schema-bytes snap))
+                              (fx= (dbt/tableschema-id (val/mobiletable-schema (car out))) 1)))
+             ((res/Err _) nil)))))))
+
+  ;; Check published point reads before a checkpoint view, after opening it, and after WAL replay.
+  (def g11-engine-point-reads () -> bool
+    (let* ((tables (list (mk-table 1 (val/SyncLocal))))
+           (cr (must-ok "create point-read fixture"
+                 (en/eng-create tables 1 (sg/DUR-MODE-NONE) (sg/DUR-CLASS-NONE) 16777216 0 7 "SALT0001")))
+           (fresh (en/createresult-engine cr))
+           (delta (car (mk-rows 1 1 "wal" nil)))
+           (ops (list (cd/OpPut 1 delta) (cd/OpDel 1 2)))
+           (staged (must-ok "stage point-read write" (en/eng-stage-write fresh (list (car ops)) 33554432)))
+           (published (must-ok "publish point-read write" (en/eng-on-append-ok (en/stageresult-engine staged) 1)))
+           (manifest (must-ok "point-read manifest" (sg/admn-decode (en/createresult-manifest-bytes cr))))
+           (open (must-ok "open point-read fixture" (en/eng-open-for-recovery manifest nil
+                   (en/createresult-genesis-bytes cr) 0 (map) 0 1 1 t)))
+           (rows (mk-rows 1 3 "segment" nil))
+           (seg (car (mk-adms-v2-seg tables 1 rows 1 1)))
+           (base (must-ok "load point-read segment" (en/eng-load-row-segment open seg)))
+           (payload (must-ok "encode point-read WAL" (cd/admw-encode ops)))
+           (replayed (must-ok "replay point-read WAL" (en/eng-apply-replay-frame base (lg/ADML-OP-WRITE) 2 payload))))
+      (and (equal (must-ok "point read without a segment" (en/eng-get-row published 1 1)) delta)
+           (match (en/eng-get-row published 99 1) ((res/Err (en/EngNotFound)) t) (_ nil))
+           (fx= (en/dbsnap-schema-version (en/engine-pub-snap replayed)) 1)
+           (equal (must-ok "checkpoint row before WAL" (en/eng-get-row base 1 1)) (car rows))
+           (equal (must-ok "WAL shadows checkpoint row" (en/eng-get-row replayed 1 1)) delta)
+           (null (must-ok "WAL tombstone hides checkpoint row" (en/eng-get-row replayed 1 2)))
+           (equal (must-ok "untouched checkpoint row" (en/eng-get-row replayed 1 3)) (car (cddr rows)))))))

@@ -1,0 +1,115 @@
+;;; Result rows, checks, snapshot readers, and table and row builders of the engine suite.
+
+(module step_cases.engine_rows
+  (import result :as res)
+  (import db.types :as dbt)
+  (import db_mobile.validate :as val)
+  (import db_mobile.admit :as ad)
+  (import db_mobile.codec :as cd)
+  (import db_mobile.engine :as en)
+  (export Eng? EngRes steps chk all= err= ok-str fill-b tbl-in tbl1 hl-live hl-ret pub-live pub-est overlay-count-p
+          col c-tag mk-mt mk-tbl mk-row2 put-op put1 del1 puts dels row-is-p row-ncols-eq-p)
+
+  ;; Result of an engine call, and the common case of one that returns the next engine.
+  (type (Eng? a) (res/Result a en/EngErr))
+  (type EngRes (Eng? en/Engine))
+
+  ;; Run (binder result), (:let name value) and (:check test) rows in order, then body. A binder is a name for the Ok
+  ;; value or a whole Result pattern. The first mismatch or failed check gives nil. A malformed row stops the build.
+  (defmacro steps (rows body)
+    (let* ((row (car rows)) (head (car row)) (n (len row)) (tag (and (symbolp head) (equal (sub (str head) 0 1) ":")))
+           (tail (if (null (cdr rows)) body `(steps ,(cdr rows) ,body))))
+      (cond ((and (equal head ':let) (fx= n 3)) `(let ((,(nth 1 row) ,(nth 2 row))) ,tail))
+            ((and (equal head ':check) (fx= n 2)) `(and ,(nth 1 row) ,tail))
+            ((or tag (not (fx= n 2))) (error (cat "steps: malformed row " (str head))))
+            (t `(match ,(nth 1 row) (,(if (pairp head) head `(res/Ok ,head)) ,tail) (_ nil))))))
+
+  ;; Fail-closed assertion helper.
+  (def chk ((_name str) (ok bool)) -> bool ok)
+
+  ;; True iff f gives want for every row of a table. An empty table fails.
+  (def (all= a b) ((f (fn (a) b)) (want b) (rows (list a))) -> bool
+    (and (pairp rows) (equal (f (car rows)) want) (or (null (cdr rows)) (all= f want (cdr rows)))))
+
+  ;; True iff Result r has EngErr code equal to want (0 for Ok).
+  (def (err= a) ((r (Eng? a)) (want i64)) -> bool
+    (fx= want (match r ((res/Ok _) 0) ((res/Err e) (en/eng-err-code e)))))
+
+  ;; Unwrap string Result or return "".
+  (def (ok-str e) ((r (res/Result str e))) -> str (res/result-unwrap-or r ""))
+
+  ;; Repeat byte ch n times (100% tail-recursive).
+  (def- rep-b ((ch i64) (n i64) (sb !strbuf)) -> str
+    (if (fx<= n 0) (strbuf-to-str sb) (rep-b ch (fx- n 1) (strbuf-push-byte! sb ch))))
+
+  ;; Allocate an n-byte string filled with byte ch.
+  (def fill-b ((ch i64) (n i64)) -> str (rep-b ch n (strbuf-new n)))
+
+  ;; Read table tid's TableSnap from a snapshot.
+  (def tbl-in ((snap en/DbSnap) (tid i64)) -> en/TableSnap (get (en/dbsnap-tables snap) tid))
+
+  ;; Read table 1's TableSnap from eng's published snapshot.
+  (def tbl1 ((eng en/Engine)) -> en/TableSnap (tbl-in (en/engine-pub-snap eng) 1))
+
+  ;; Read live heap bytes tracked by eng's HeapLedger.
+  (def hl-live ((eng en/Engine)) -> i64 (ad/heapledger-live-bytes (en/engine-heap-ledger eng)))
+
+  ;; Read retained-snapshot heap bytes tracked by eng's HeapLedger.
+  (def hl-ret ((eng en/Engine)) -> i64 (ad/heapledger-retained-snap-bytes (en/engine-heap-ledger eng)))
+
+  ;; Read the live row bytes of eng's published snapshot.
+  (def pub-live ((eng en/Engine)) -> i64 (en/dbsnap-total-live-bytes (en/engine-pub-snap eng)))
+
+  ;; Estimate the checkpoint of eng's published snapshot.
+  (def pub-est ((eng en/Engine)) -> i64 (en/snap-ckpt-est (en/engine-pub-snap eng)))
+
+  ;; A table with no segment holds every row in its overlay. Check the O(1) overlay row count against both.
+  (def overlay-count-p ((ts en/TableSnap)) -> bool
+    (and (null (en/tablesnap-seg-view ts)) (fx= (en/tablesnap-delta-count ts) (en/tablesnap-row-count ts))
+         (fx= (en/tablesnap-delta-count ts) (map-len (en/tablesnap-all-delta-rows ts)))))
+
+  ;; Build a column without a check.
+  (def col ((name str) (ty sym) (nullable bool)) -> dbt/ColDef (dbt/make-coldef name ty nullable ""))
+
+  ;; The nullable text column that the migrations add.
+  (def c-tag () -> dbt/ColDef (col "tag" 'str t))
+
+  ;; Build a table whose sync granularity follows the sync mode of its schema.
+  (def mk-mt ((sc dbt/TableSchema) (cids (vec i64)) (lims (vec val/ColLimit)) (idx (list val/MobileIndex)) (ext i64))
+      -> val/MobileTable
+    (let ((sm (dbt/tableschema-sync-mode sc)))
+      (val/make-mobiletable sc cids lims (cond ((equal sm 'cell) (val/SyncCell)) ((equal sm 'row) (val/SyncRow))
+                                               (t (val/SyncLocal))) idx ext)))
+
+  ;; Build a 2-column MobileTable (id:i64, title:str<=max-b) with sync mode sm.
+  (def mk-tbl ((tid i64) (tname str) (sm sym) (max-b i64)) -> val/MobileTable
+    (mk-mt (dbt/make-tableschema tid tname 1 "id" (list (col "id" 'i64 nil) (col "title" 'str t)) nil sm)
+           (vec 1 2) (vec (val/col-limit-none) (val/col-limit-bytes max-b)) nil 0))
+
+  ;; Build a 2-column row.
+  (def mk-row2 ((pk i64) (title str)) -> dbt/DbRow (dbt/make-dbrow pk (vec (dbt/DbInt pk) (dbt/DbText title))))
+
+  ;; Write a 2-column row to table 1.
+  (def put-op ((pk i64) (title str)) -> cd/WriteOp (cd/OpPut 1 (mk-row2 pk title)))
+
+  ;; Build a single-op OpPut list for table 1.
+  (def put1 ((pk i64) (title str)) -> (list cd/WriteOp) (list (put-op pk title)))
+
+  ;; Build a single-op OpDel list for table 1.
+  (def del1 ((pk i64)) -> (list cd/WriteOp) (list (cd/OpDel 1 pk)))
+
+  ;; Write the same title to rows lo..hi of table 1.
+  (def puts ((lo i64) (hi i64) (title str)) -> (list cd/WriteOp)
+    (if (fx> lo hi) nil (cons (put-op lo title) (puts (fx+ lo 1) hi title))))
+
+  ;; Delete rows lo..hi of table 1.
+  (def dels ((lo i64) (hi i64)) -> (list cd/WriteOp)
+    (if (fx> lo hi) nil (cons (cd/OpDel 1 lo) (dels (fx+ lo 1) hi))))
+
+  ;; Check exact contents of a row of table tid.
+  (def row-is-p ((eng en/Engine) (tid i64) (want dbt/DbRow)) -> bool
+    (steps ((r (en/eng-get-row eng tid (dbt/dbrow-pk want)))) (and (not (null r)) (equal r want))))
+
+  ;; True iff table 1 has row pk with exact column count want-cols.
+  (def row-ncols-eq-p ((eng en/Engine) (pk i64) (want-cols i64)) -> bool
+    (steps ((r (en/eng-get-row eng 1 pk))) (and (not (null r)) (fx= (vec-len (dbt/dbrow-vals r)) want-cols)))))

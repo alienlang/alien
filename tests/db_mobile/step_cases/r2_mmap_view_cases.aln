@@ -1,0 +1,106 @@
+;;; Zero-copy segment view and active checkpoint gate tests.
+
+(module step_cases.r2_mmap_view_cases
+  (import result :as res)
+  (import db.types :as dbt)
+  (import db_mobile.validate :as val)
+  (import db_mobile.codec :as cd)
+  (import db_mobile.proto :as pr)
+  (import db_mobile.segment :as sg)
+  (import db_mobile.recover :as rc)
+  (import db_mobile.row_seg_view :as rsv)
+  (import db_mobile.search :as srch)
+  (import db_mobile.search_attach :as sa)
+  (import db_mobile.search_seg :as sseg)
+  (import db_mobile.step_codec :as sc)
+  (import db_mobile.step_core :as core)
+  (import step_cases.r2_mmap_kit :only (map-list check-groups mvl ok-str must ascii repeat-byte flip-byte id-schema))
+  (import step_cases.r2_mmap_run :only (run-code ok-run-p step script refused-p maint-op core-of docs-tbl create-db
+      put-doc))
+  (export test-adms-ext-verify test-row-seg-ext test-search-mapped-and-r15 test-ckpt-gate-and-guards)
+
+  ;; Test 1: Three-way in-place ADMS v1 ext-bytes verification, trailer-only flip, and sealed outer CRC binding.
+  (def test-adms-ext-verify () -> i64
+    (let* ((pay "hello-ext-bytes-payload")
+           (raw (ok-str (sg/adms-encode (sg/make-segheader (sg/SEG-KIND-ROWS) (repeat-byte 32 7) 1 0 0 10 (len pay) 1) pay)))
+           (n (len raw)) (eb (ext-bytes-from-str raw)) (crc (ext-bytes-crc32c 0 eb 0 (fx- n 4)))
+           (bad-tr (ext-bytes-from-str (flip-byte raw (fx- n 1)))))
+      (check-groups
+        (1 (match (sg/adms-decode-ext eb)
+             ((res/Ok se) (ext-bytes-eq-str-at (sg/segmentext-payload se) 0 pay)) ((res/Err _) nil))
+           ;; Trailer-only bit flip and mismatched manifest CRC MUST fail.
+           (res/err-p (sg/adms-decode-ext bad-tr)) (res/ok-p (rc/verify-sealed-outer-ext eb n crc))
+           (res/err-p (rc/verify-sealed-outer-ext eb n (fxxor crc 1)))
+           (res/err-p (rc/verify-sealed-outer-ext bad-tr n crc))))))
+
+  ;; Row pk of the docs table (id, title, score).
+  (def- doc-row ((pk i64) (title str) (score i64)) -> dbt/DbRow
+    (dbt/make-dbrow pk (vec (dbt/DbInt pk) (dbt/DbText title) (dbt/DbInt score))))
+
+  ;; Test 2: Zero-copy RowSegView ext-bytes (host-mapped vs heap-backed heap-bytes separation & queries).
+  (def test-row-seg-ext () -> i64
+    (let* ((ts (id-schema "docs" (list (dbt/make-coldef "title" 'str nil "") (dbt/make-coldef "score" 'i64 t ""))))
+           (mt (val/make-mobiletable ts (vec 1 2 3) (vec (val/col-limit-none) (val/col-limit-bytes 256) (val/col-limit-none))
+                                     (val/SyncLocal) nil 0))
+           (rows (list (doc-row 10 (ascii 192 0) 100) (doc-row 20 "beta" 200) (doc-row 30 "gamma" 300)))
+           (eb (ext-bytes-from-str (ok-str (rsv/row-seg-encode-v2 (ok-str (cd/adsc-encode 1 (list mt)))
+                                                                  (list (cd/make-adrstablerows 1 rows))))))
+           (vw-m (must "vw-m" (rsv/row-seg-open-view-ext eb t)))
+           (vw-h (must "vw-h" (rsv/row-seg-open-view-ext eb nil))))
+      (check-groups
+        (2 (fx< (rsv/row-seg-heap-bytes vw-m) (rsv/row-seg-heap-bytes vw-h))
+           (fx= (rsv/row-seg-logical-bytes vw-m) (rsv/row-seg-logical-bytes vw-h))
+           (match (rsv/row-seg-get vw-m 1 20) ((res/Ok r) (and (not (null r)) (fx= (dbt/dbrow-pk r) 20))) (_ nil))
+           (match (rsv/row-seg-range vw-m 1 10 30 10) ((res/Ok rs) (fx= (len rs) 3)) ((res/Err _) nil))))))
+
+  ;; True iff "quantum" on snapshot snap finds exactly the keys want in rank order (empty want is an error).
+  (def- quantum-hits-p ((idx srch/SearchIndex) (snap i64) (want (list i64))) -> bool
+    (match (srch/search-query idx "quantum" (srch/make-searchopts 10 nil snap) nil)
+      ((res/Ok qr) (equal (map-list srch/searchhit-pk (srch/searchqueryresult-hits qr))
+                           (if (null want) (error "quantum-hits-p: empty want") want)))
+      ((res/Err _) nil)))
+
+  ;; Test 3: Zero-copy SearchSegView + SegMapped + R15-1 zero-alloc ADMD completeness & omitted-adj rejection.
+  (def test-search-mapped-and-r15 () -> i64
+    (let* ((sd (srch/make-searchdef 1 1 (vec (srch/make-fieldspec 1 2.0)) (srch/make-staticrankspec t 2 t)))
+           (idx0 (must "snew" (srch/search-index-new sd)))
+           (idx1 (must "sp1" (srch/search-put idx0 1 (dbt/dbrow-vals (doc-row 1 "quantum widget" 50)) nil)))
+           (idx2 (must "sp2" (srch/search-put idx1 2 (dbt/dbrow-vals (doc-row 2 "quantum gadget" 90)) nil)))
+           (sg0 (car (srch/search-index-segs (srch/search-flush-delta idx2))))
+           (v (must "sopen" (sa/search-seg-open-ext (ext-bytes-from-str (ok-str (sseg/search-seg-encode sd sg0))) t)))
+           (dr (must "ddec" (sa/search-del-decode-ext (ext-bytes-from-str (ok-str (sseg/search-del-encode sd sg0))))))
+           (msg0 (srch/make-mapped-searchseg (must "att" (sa/search-seg-attach-del v dr))))
+           (midx0 (must "from-segs" (srch/search-index-from-segs sd t 1 2 (list msg0))))
+           (midx1 (srch/search-delete midx0 2)) (del1 (put (map) 1 t)))
+      (check-groups
+        (1 (fx= (srch/searchseg-doc-count msg0) 2))
+        ;; Rank-desc (90 > 50) on SegMapped, then post-open delete + R15-1 del-encode.
+        (2 (quantum-hits-p midx0 1 (list 2 1)))
+        (3 (quantum-hits-p midx1 2 (list 1)))
+        (4 (res/ok-p (sseg/search-del-encode sd (car (srch/search-index-segs midx1)))))
+        ;; R15-1: omitted/partial adjustments reject; exact adjustments accept.
+        (5 (not (sa/search-seg-view-check-del-complete v del1 (map) 1 nil)))
+        (6 (not (sa/search-seg-view-check-del-complete v del1 (put (map) "quantum" 1) 1 (list "quantum"))))
+        (7 (sa/search-seg-view-check-del-complete v del1 (put (put (map) "quantum" 1) "gadget" 1) 1
+                                                  (list "gadget" "quantum"))))))
+
+  ;; Test 4: Single outer active-checkpoint gate (STATUS-BUSY on write/search-10..15/vec-20,27) + uniform normal guard.
+  (def test-ckpt-gate-and-guards () -> i64
+    (let* ((wr (cons (pr/OP-WRITE) (mvl (mvl (put-doc 1 "hello" 10)) 1048576)))
+           (persist (cons (pr/OP-PERSISTED) (mvl 1))) (ck (maint-op (mvl 1 1 1048576)))
+           (p1 (script (list wr persist) (create-db (mvl (docs-tbl)) (sg/DUR-MODE-NORMAL) 8388608 65536 1 "12345678")))
+           (act (script (list (cons (pr/OP-FLUSHED) (mvl 1)) ck) p1))
+           (ab (script (list (cons (pr/OP-CHECKPOINT-READ-CHUNK) (mvl "seg-1-0.adms" 0 1024)) (maint-op (mvl 3))) act)))
+      (check-groups
+        ;; 4a. Normal-mode uniform quiescent entry guard: OP-PERSISTED without OP-FLUSHED rejects ckpt-start.
+        (4 (ok-run-p p1) (fx> (run-code (step ck p1)) 0)
+           ;; 4b. After OP-FLUSHED, active checkpoint gate blocks writes, search 10..15 and vec 20,27.
+           (ok-run-p act) (not (core/core-state-quiescent-p (core-of act)))
+           (refused-p (sc/STATUS-BUSY)
+                      (list wr (maint-op (mvl 10 1)) (maint-op (mvl 11 1)) (maint-op (mvl 12 1 10)) (maint-op (mvl 14 1))
+                            (maint-op (mvl 15 1)) (maint-op (mvl 20 1)) (maint-op (mvl 27 1))) act)
+           ;; OP-CHECKPOINT-READ-CHUNK is permitted, and action 3 (abandon) clears the gate.
+           (ok-run-p ab) (core/core-state-quiescent-p (core-of ab))
+           ;; 4c. DUR-MODE-NONE checkpoint succeeds with zero flushes.
+           (ok-run-p (script (list wr persist ck)
+                             (create-db (mvl (docs-tbl)) (sg/DUR-MODE-NONE) 8388608 65536 1 "12345678"))))))))

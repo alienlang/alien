@@ -1,0 +1,124 @@
+;;; Verified-block retention and quarantine after each row operation.
+
+(module step_cases.adms_v2_op_cases
+  (import db_mobile.proto :as pr)
+  (import db_mobile.verified_view :as vv)
+  (import db_mobile.row_seg_view :as rsv)
+  (import db_mobile.engine :as en)
+  (import db_mobile.step_codec :as sc)
+  (import db_mobile.step_state :as ss)
+  (import db_mobile.step_local :as loc)
+  (import db_mobile.step_core :as core)
+  (import db_mobile.step_search :as sstep)
+  (import step_cases.fixtures :as fx)
+  (import step_cases.wire :as wire)
+  (import step_cases.adms_v2_kit :only (must-ok rep-str mk-table-mv mk-create-mv))
+  (import step_cases.adms_v2_reopen_kit :only (write-batch-n open-lazy-state open-lazy-search-state))
+  (export check-corrupt-op-commits check-local-writes-keep-block check-ops-keep-verified-blocks)
+
+  ;; True when block 1 of table 1's segment is recorded as verified.
+  (def- (block1-verified-p r m) ((st (ss/CoreState r m))) -> bool
+    (let ((eng (ss/corestate-eng st)))
+      (and (not (null eng))
+           (let ((sv (en/tablesnap-seg-view (get (en/dbsnap-tables (en/engine-pub-snap eng)) 1))))
+             (and (not (null sv))
+                  (vv/vv-cache-block-verified-p (rsv/rowsegview-vv sv) (ss/r2extstate-verified-blocks (ss/corestate-r2 st)) 1))))))
+
+  ;; Run req on st and check its status, that only STATUS-CORRUPT quarantines the handle, and whether block 1 is verified.
+  (def- op-leaves ((st core/CoreState) (name str) (req wire/Request) (status i64) (block1? bool)) -> bool
+    (let ((r (fx/c-call st req)))
+      (and (fx/check-status name (cdr r) status)
+           (fx/chk (cat name ": quarantine") (eq (ss/core-state-quarantined-p (car r)) (fx= status (sc/STATUS-CORRUPT))))
+           (fx/chk (cat name ": block 1") (eq (block1-verified-p (car r)) block1?)))))
+
+  ;; Rows 140 and 280 lie in the intact block 1 and the corrupt block 2 of a segment just opened. Every operation keeps
+  ;; block 1 once it has verified it, and one that reaches block 2 fails with STATUS-CORRUPT and quarantines the handle.
+  ;; The pair of upserts at 140 then 280 in rising order takes the one-pass fast write decoder, which the patch and
+  ;; delete cases bypass, so a missing quarantine commit on that path still fails here. The local profile has
+  ;; its own copies of this fast write, which check-local-writes-keep-block covers.
+  (def check-corrupt-op-commits ((gen-b str) (log1-b str) (seg-bad str) (seg-nm str) (man-b str)) -> bool
+    (let* ((st (sstep/searchstate-core (open-lazy-search-state gen-b log1-b seg-bad seg-nm man-b 401)))
+           (leaves (lambda ((name str) (req wire/Request) (corrupt? bool) (block1? bool)) -> bool
+                     (op-leaves st name req (if corrupt? (sc/STATUS-CORRUPT) (sc/STATUS-OK)) block1?))))
+      (and (fx/chk "nothing is verified or quarantined after the open"
+                   (not (or (block1-verified-p st) (ss/core-state-quarantined-p st))))
+           (leaves "raw get in block 1" (wire/get-note 140) nil t) (leaves "raw get in block 2" (wire/get-note 280) t nil)
+           (leaves "patch in block 2" (wire/write-op (wire/note-score 280 1)) t nil)
+           (leaves "delete in block 2" (wire/write-op (wire/note-delete 280)) t nil)
+           (leaves "patches in blocks 1 and 2" (wire/write (vec (wire/note-score 140 1) (wire/note-score 280 1))) t t)
+           (leaves "patch in block 1, insert in block 2" (wire/write (vec (wire/note-score 140 1) (wire/note-insert 280 "x" 1))) t t)
+           (leaves "upserts in blocks 1 and 2" (wire/write (vec (wire/note-upsert 140 "x" 1) (wire/note-upsert 280 "x" 1))) t t)
+           (leaves "row query over both" (wire/query (wire/all-rows)) t t))))
+
+  ;; The fast, decoded, direct and refused writes of the local profile each keep the block that their lookup verified.
+  (def check-local-writes-keep-block ((gen-b str) (log1-b str) (seg-b str) (seg-nm str) (man-b str)) -> bool
+    (let* ((st (open-lazy-state (fx/local-state) loc/local-step-msg loc/local-stepout-state loc/local-stepout-resp
+                                gen-b log1-b seg-b seg-nm man-b 402))
+           (raw (fx/encode (wire/write-op (wire/note-upsert 140 "x" 1))))
+           (msg (must-ok "local write" (pr/admq-decode raw (pr/ADMP-MAX-HEAP-BYTES))))
+           (fast (loc/local-step-raw st raw)) (general (loc/local-step-msg st msg))
+           (dup (fx/l-call st (wire/write-op (wire/note-insert 140 "x" 1)))))
+      (bind (direct _code _total _spec) (loc/local-fast-stage-write st raw)
+        (and (fx/chk "local block 1 is not verified after the open" (not (block1-verified-p st)))
+             (fx/check-ok "local write" (fx/dec-resp (loc/local-stepout-resp fast)))
+             (fx/chk "local fast write keeps block 1" (block1-verified-p (loc/local-stepout-state fast)))
+             (fx/chk "local decoded write keeps block 1" (block1-verified-p (loc/local-stepout-state general)))
+             (fx/check-status "local duplicate insert" (cdr dup) (sc/STATUS-DUPLICATE-KEY))
+             (fx/chk "local refused write keeps block 1" (block1-verified-p (car dup)))
+             (fx/chk "local direct write keeps block 1" (and (not (null direct)) (block1-verified-p direct)))))))
+
+  ;; Open a clean segment whose block 1 holds all of table 2, rows 10, 20 and 30, after 70,000 bytes of rows of table 1. The
+  ;; keys of a table come before its rows, so even a lookup of an absent key in table 2 has to verify block 1.
+  (def- open-two-table-core () -> core/CoreState
+    (let* ((created (fx/s-call (sstep/search-state-new (sc/PROFILE-FULL) (pr/ADMP-MAX-HEAP-BYTES))
+                               (wire/request (pr/OP-CREATE) (mk-create-mv (vec (mk-table-mv 1 0) (mk-table-mv 2 0)) 16777216 501))))
+           (filled (write-batch-n (car created) 1 35 (rep-str "0123456789" 200 (strbuf-new 2000))))
+           (ck (cdr (fx/run-steps fx/s-call filled (wire/write (vec (row2-op 1 10) (row2-op 1 20) (row2-op 1 30)))
+                                  (list (wire/persisted 2) (wire/maintain (list 30 2 33554432)) (wire/maintain (list 1 1 33554432)))))))
+      (if (and (wire/ok (cdr created)) (wire/ok ck))
+        (sstep/searchstate-core
+          (open-lazy-search-state (fx/list-bytes (cdr created) 0) (fx/list-bytes (cdr created) 1) (fx/list-bytes ck 1)
+                                  (fx/list-str ck 0) (fx/list-bytes ck 4) 502))
+        (error "two-table checkpoint"))))
+
+  ;; Insert (kind 1) or upsert (kind 2) row pk of table 2.
+  (def- row2-op ((kind i64) (pk i64)) -> pr/Mv
+    (pr/MvList (vec (pr/MvInt kind) (pr/MvInt 2) (wire/note-row-mv pk "x" 1))))
+
+  ;; Patch one column of row pk of table 2.
+  (def- patch2-op ((pk i64) (col i64)) -> pr/Mv
+    (pr/MvList (vec (pr/MvInt 3) (pr/MvInt 2) (pr/MvInt pk) (pr/MvList (vec (sc/i64-list-to-mv (list col 5)))))))
+
+  ;; Query table 2: every row through access path acc, or their count.
+  (def- query2 ((acc pr/Mv) (count? bool)) -> wire/Request
+    (let* ((nul (pr/MvNull)) (rows (vec (pr/MvInt 2) acc nul nul nul nul nul (pr/MvInt (if count? 1 0)))))
+      (wire/query (pr/MvList (if count? (vec-push rows (pr/MvList (vec (wire/one-int 0)))) rows)))))
+
+  ;; An operation keeps the block that it verified itself, whether it succeeds or fails. Staging a write reads its rows again
+  ;; and would hide a write item that dropped its block, so each good item is followed by one that is malformed before any
+  ;; lookup. The items that fail by themselves run once alone, where an insert takes the fast decoder, and the duplicate
+  ;; insert also after a patch of a row of the same batch, which reads no block and takes the general decoder.
+  (def check-ops-keep-verified-blocks () -> bool
+    (let* ((st (open-two-table-core)) (del2 (lambda ((pk i64)) -> pr/Mv (sc/i64-list-to-mv (list 4 2 pk))))
+           (malformed (pr/MvList (vec (pr/MvInt 3) (pr/MvInt 2) (pr/MvInt 20) (pr/MvNull))))
+           (keeps (lambda ((name str) (req wire/Request) (status i64)) -> bool (op-leaves st name req status t)))
+           (then-bad (lambda ((name str) (op pr/Mv)) -> bool
+                       (op-leaves st name (wire/write (vec op malformed)) (sc/STATUS-BAD-REQUEST) t))))
+      (and (fx/chk "block 1 is not verified after the open" (not (block1-verified-p st)))
+           (op-leaves st "malformed item alone" (wire/write-op malformed) (sc/STATUS-BAD-REQUEST) nil)
+           (op-leaves st "patch of a row of the batch" (wire/write (vec (row2-op 2 40) (patch2-op 40 2) malformed))
+                      (sc/STATUS-BAD-REQUEST) nil)
+           (then-bad "delete, then a malformed item" (del2 20))
+           (then-bad "insert, then a malformed item" (row2-op 1 15))
+           (then-bad "patch, then a malformed item" (patch2-op 20 2))
+           (keeps "duplicate insert" (wire/write-op (row2-op 1 20)) (sc/STATUS-DUPLICATE-KEY))
+           (keeps "duplicate insert after a patch" (wire/write (vec (row2-op 2 40) (patch2-op 40 2) (row2-op 1 20)))
+                  (sc/STATUS-DUPLICATE-KEY))
+           (keeps "delete of a missing row" (wire/write-op (del2 15)) (sc/STATUS-NOT-FOUND))
+           (keeps "patch of a missing row" (wire/write-op (patch2-op 15 2)) (sc/STATUS-NOT-FOUND))
+           (keeps "patch of a missing column" (wire/write-op (patch2-op 20 9)) (sc/STATUS-BAD-REQUEST))
+           (keeps "delete" (wire/write-op (del2 20)) (sc/STATUS-OK))
+           (keeps "insert" (wire/write-op (row2-op 1 15)) (sc/STATUS-OK))
+           (keeps "row query by range" (query2 (sc/i64-list-to-mv (list 1 10 30)) nil) (sc/STATUS-OK))
+           (keeps "row query by scan" (query2 (wire/one-int 2) nil) (sc/STATUS-OK))
+           (keeps "count by range" (query2 (sc/i64-list-to-mv (list 1 10 30)) t) (sc/STATUS-OK))))))
