@@ -840,6 +840,140 @@
         (fx+ (fb/check-true (at c 0) (not (fx= (at chk 0) 0)) (at c 8))
              (run-e2e-neg-cases gen-bin scratch (cdr cases))))))
 
+  ;; Write every `rel -> text` entry of `files` under `dir`, creating parent directories.
+  (def- write-tree! ((dir str) (files (map str str)) (ks (list str))) -> any !fs
+    (if (null ks)
+      nil
+      (let* ((path (sh/path-join dir (car ks)))
+             (_ (sh/mkdir-p (sh/dirname path)))
+             (_ (write-file path (get files (car ks)))))
+        (write-tree! dir files (cdr ks)))))
+
+  ;; Require an exact exit code and `want` in the combined output, so a refusal for another reason does not count.
+  (def- check-gate ((name str) (r (vec any)) (want-rc i64) (want str)) -> i64 !io
+    (let ((out (cat (at r 1) (at r 2))))
+      (fb/check-true name (and (fx= (at r 0) want-rc) (s/contains out want))
+                     (cat "want rc=" (str want-rc) " with \"" want "\", got rc=" (str (at r 0)) ": " out))))
+
+  ;; Run `--check-dir` on each `(vec name files want-rc want)` case, giving every case its own directory.
+  (def- run-gate-cases ((gen-bin str) (root str) (cases (list (vec any)))) -> i64 (!io !fs !exec)
+    (if (null cases)
+      0
+      (let* ((c (car cases))
+             (dir (sh/path-join root (at c 0)))
+             (_ (write-tree! dir (at c 1) (map-keys (at c 1)))))
+        (fx+ (check-gate (at c 0) (run-check-dir gen-bin dir) (at c 2) (at c 3))
+             (run-gate-cases gen-bin root (cdr cases))))))
+
+  ;; Build one case per required pin section, each missing only that section. `base` must publish something.
+  (def- missing-pin-cases ((pfx str) (base (map str str)) (pins (map str any)) (ks (list str))) -> (list (vec any))
+    (if (null ks)
+      nil
+      (cons (vec (cat pfx (car ks)) (put base "models.json" (sj/encode (del pins (car ks)))) 1
+                 (cat "models.json missing required ampk-bench-v13 pin object: " (car ks)))
+            (missing-pin-cases pfx base pins (cdr ks)))))
+
+  ;; Check that a repair of an intact archive passes `--check-dir` alone and is refused with `--fresh-repair-check`.
+  (def- check-fresh-repair-flag ((gen-bin str) (dir str) (base (map str str)) (csha str)) -> i64 (!io !fs !exec)
+    (let* ((ad (sh/path-join dir "archive_linux"))
+           (_ (sh/mkdir-p ad))
+           (_ (write-tree! dir base (map-keys base)))
+           (row (fxs/mk-dec-a "gate_a1" "matched" 100000000))
+           (rn-sha (fxs/write-note ad "rn.json" "reason" "lost")))
+      (fxs/chain-let! (fb/jn)
+        ((e-q (fxs/mk-e2e-qarch ad "gq" "QGATE" row csha 1.0)))
+        (let ((e-rep (fxs/ev-repair (get e-q "entry_sha256") (get e-q "entry_sha256")
+                                    "archive-lost" "archive_linux/rn.json" rn-sha)))
+          (fxs/write-json (sh/path-join dir "cohorts_linux.json") (fxs/jobj! "events" (vec e-q e-rep)))
+          (fxs/checks!
+            (:expr (check-gate "gate-repair-default-pass" (run-check-dir gen-bin dir) 0 "[PASS] ampk-bench-v13"))
+            (:expr (check-gate "gate-repair-fresh-reject"
+                               (sh/exec-cmd (list gen-bin "--check-dir" dir "--fresh-repair-check") "") 1
+                               "integrity_repair cannot target intact healthy archive")))))))
+
+  ;; Check every `--check-dir` gate that runs before or after cohort replay. Each case edits a directory that
+  ;; passes and publishes nothing, so a missing gate shows up as a pass or as a refusal for another reason.
+  (def- check-platform-gates ((gen-bin str) (scratch str)) -> i64 (!io !fs !fs-ro !exec)
+    (let* ((root (sh/path-join scratch "e2e_gates"))
+           (sd (sh/path-join root "svgs"))
+           (_ (sh/mkdir-p sd))
+           (c0 (fb/mk-verified-corpus 4 4 4))
+           (m0 (fb/base-models-pins))
+           (light "svgs/ml-mobile-linux-light.svg")
+           (dark "svgs/ml-mobile-linux-dark.svg")
+           (res "results_linux.json")
+           (none (vec))
+           (one (vec (map)))
+           (quiet (fxs/mk-rdoc "" (fxs/jobj! "name" "Gate Phone" "chip" "G1") none none none))
+           (_ (fxs/render-and-write-svgs gen-bin root sd "gate_svg" quiet))
+           (lsvg (read-file (sh/path-join root light)))
+           (dsvg (read-file (sh/path-join root dark)))
+           (base (map "corpus.json" (sj/encode c0) "models.json" (sj/encode m0)
+                      res (sj/encode quiet) light lsvg dark dsvg))
+           (with-res (lambda ((doc (map str any))) (put base res (sj/encode doc))))
+           (hl (with-res (put quiet "headline_cohorts" one)))
+           (vd (with-res (put quiet "verdicts" one)))
+           (v12 (put quiet "schema" "ampk-bench-v12"))
+           (v99 (put quiet "schema" "ampk-bench-v99"))
+           (dup (fxs/jobj! "row_id" "dup1"))
+           (placeholder (sj/encode (fxs/rehash-corpus (put c0 "status" "placeholder"))))
+           (uname (cat "Gate Phon" (sub (bytes-u32 43459) 0 2)))
+           (batch (fb/run-eval-batch gen-bin root "gate_items" (list 5 (fxs/jobj! "kind" "nope"))))
+           (f-cases (run-gate-cases gen-bin root
+                      (list (vec "gate-quiet-pass" base 0 "[OK] verified ampk-bench-v13 platform linux")
+                            (vec "gate-backup-file-ignored" (put base "results_linux.json.bak" "{") 0 "[PASS] ampk-bench-v13")
+                            (vec "gate-v12-raw-pass" (with-res v12) 0 "(ampk-bench-v12 raw observations only)")
+                            (vec "gate-v12-headline-reject" (with-res (put v12 "headline_cohorts" one)) 1
+                                 "ampk-bench-v12 must contain zero verdicts/headlines")
+                            (vec "gate-v12-verdict-reject" (with-res (put v12 "verdicts" one)) 1
+                                 "ampk-bench-v12 must contain zero verdicts/headlines")
+                            (vec "gate-unknown-schema-reject" (with-res v99) 1 "unsupported schema ampk-bench-v99")
+                            (vec "gate-short-platform-checked" (put base "results_x.json" (sj/encode v99)) 1
+                                 "results_x.json: unsupported schema ampk-bench-v99")
+                            (vec "gate-first-platform-fail-kept" (put base "results_android.json" (sj/encode v99)) 1
+                                 "results_android.json: unsupported schema ampk-bench-v99")
+                            (vec "gate-bad-results-json" (put base res "{") 1 "results_linux.json: ")
+                            (vec "gate-bad-cohorts-json" (put base "cohorts_linux.json" "{") 1 "cohorts_linux.json: ")
+                            (vec "gate-quiet-log-audited"
+                                 (put base "cohorts_linux.json" "{\"events\":[{\"event_type\":\"bogus\"}]}") 1
+                                 "domain1[e0]: invalid event_type bogus")
+                            (vec "gate-no-models" (del base "models.json") 1 "models.json: file not found")
+                            (vec "gate-no-corpus" (del base "corpus.json") 1 "corpus.json: file not found")
+                            (vec "gate-edited-corpus" (put base "corpus.json" (sj/encode (put c0 "license" "edited"))) 1
+                                 "corpus: corpus_sha256 mismatch")
+                            (vec "gate-placeholder-headline" (put hl "corpus.json" placeholder) 1
+                                 "status=placeholder; refusing to publish")
+                            (vec "gate-placeholder-verdict" (put vd "corpus.json" placeholder) 1
+                                 "status=placeholder; refusing to publish")
+                            (vec "gate-raw-integer-ns" (with-res (put quiet "probe_ns" 5)) 1
+                                 "field probe_ns must be null")
+                            (vec "gate-duplicate-row-id" (with-res (put quiet "rows" (vec dup dup))) 1
+                                 "duplicate row_id dup1")
+                            (vec "gate-dark-svg-drift" (put base dark lsvg) 1 "ml-mobile-linux-dark.svg is missing or out of date")
+                            (vec "gate-dark-svg-missing" (del base dark) 1 "ml-mobile-linux-dark.svg is missing or out of date")
+                            ;; Both cards match the replayed bytes, so only card validation can refuse the device name.
+                            (vec "gate-non-ascii-card"
+                                 (fxs/jput! (with-res (fxs/jput-in! quiet ("device" "name") uname))
+                                            light (s/replace-all lsvg "Gate Phone" uname)
+                                            dark (s/replace-all dsvg "Gate Phone" uname)) 1
+                                 "svg: contains non-ASCII bytes")))))
+      (fxs/checks!
+        (:expr f-cases)
+        (:expr (run-gate-cases gen-bin root
+                 (missing-pin-cases "gate-headline-no-" hl m0
+                                    (list "workload_pins" "kv_capacity_pins" "comparator_runtime_params"
+                                          "sanity_nll_caps" "freshness_pins"))))
+        (:expr (run-gate-cases gen-bin root (missing-pin-cases "gate-verdict-no-" vd m0 (list "freshness_pins"))))
+        (:expr (check-fresh-repair-flag gen-bin (sh/path-join root "fresh_repair") base (get c0 "corpus_sha256")))
+        (:expr (check-gate "gate-unknown-flag-usage"
+                           (sh/exec-cmd (list gen-bin "--check-dir" (sh/path-join root "gate-quiet-pass") "--no-such-flag") "")
+                           2 "usage: gen_charts.aln"))
+        (:true "gate-batch-items-refused"
+               (and (fx= (len batch) 2) (not (sj/jget-bool (at batch 0) "ok" t)) (not (sj/jget-bool (at batch 1) "ok" t))
+                    (equal (sj/jget-str (at batch 0) "detail" "") "batch item must be object")
+                    (equal (sj/jget-str (at batch 1) "detail" "") "unknown fixture kind nope"))
+               (cat "malformed batch items accepted: " (sj/encode batch))))))
+
   ;; End-to-end on-disk --check-dir positive + SVG drift + ALL 11 BP-01..08/15/22/26 negative attack tests!
   (def check-on-disk-e2e ((gen-bin str) (scratch str)) -> i64 (!io !fs !fs-ro !exec)
     (fxs/with-paths! scratch ((ed-ok "e2e_ok") (ed-999 "e2e_forged999"))
@@ -864,11 +998,12 @@
              (chk-drift (run-check-dir gen-bin ed-ok))
              (tot (fxs/checks!
                     (:expr (check-on-disk-r2-attacks gen-bin scratch))
+                    (:expr (check-platform-gates gen-bin scratch))
                     (:ok "e2e-check-dir-pass" chk-ok "check-dir failed: ")
                     (:fail "e2e-svg-drift-reject" chk-drift "SVG drift not caught")
                     (:fail "bp02-forged-999x-reject" chk-999 "999x forged verdict passed!")
                     (:expr f-neg))))
         (if (fx= tot 0)
-          (print "[PASS] bench_protocol on-disk --check-dir e2e, SVG drift, BP-30/33/36/37 stale-pins & P_prev, & 14 adversarial attacks")
+          (print "[PASS] bench_protocol on-disk --check-dir e2e, SVG drift, BP-30/33/36/37 stale-pins & P_prev, 14 adversarial attacks, & 31 platform gates")
           nil)
         tot))))
