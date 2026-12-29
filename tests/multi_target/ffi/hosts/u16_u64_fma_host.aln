@@ -1,0 +1,29 @@
+;;; tests/multi_target/ffi/hosts/u16_u64_fma_host.aln -- Pure Alien C-ABI host driver checking
+;;; fma_probe(1+2^-52, 1-2^-52, -1) exact IEEE-754 bits (zero vs -2^-104 = 0xb970000000000000).
+;;; Arg 1: "zero" or "nz". Zero C lines.
+
+(extern-c lib-init "alien_lib_init" () -> i32)
+(extern-c lib-detach "alien_lib_thread_detach" () -> i32)
+(extern-c lib-shutdown "alien_lib_shutdown" () -> i32)
+(extern-c fma-probe "fma_probe" ((a f64) (b f64) (c f64)) -> f64)
+
+(def- run-all ((argc i64) (argv int)) -> i64 !ffi
+  (if (not (fx= (lib-init) 0))
+    90
+    (let* ((mode (if (fx> argc 1) (or (ffi-read-cstr (ffi-read-ptr argv 8) 16) "") ""))
+           (a (bits->f64 4607182418800017409))
+           (b (bits->f64 4607182418800017406))
+           (r (fma-probe a b -1.0))
+           (u (f64->bits r))
+           (nz-bits 13362180094408261632)
+           (rc (cond
+                 ((equal mode "zero") (if (= u 0) 0 1))
+                 ((equal mode "nz")
+                  (if (and (f64= r (bits->f64 nz-bits)) (= u nz-bits))
+                    0 1))
+                 (t 2)))
+           (rd (lib-detach))
+           (rs (lib-shutdown)))
+      (cond ((not (fx= rc 0)) rc) ((not (fx= rd 0)) 91) ((not (fx= rs 0)) 92) (t 0)))))
+
+(export-c "h_main" run-all ((argc i32) (argv c-ptr)) -> i32 :on-error 99)

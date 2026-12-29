@@ -1,0 +1,33 @@
+;;; tests/multi_target/ffi/hosts/u16_u64_strict_host.aln -- Pure Alien C-ABI host driver checking
+;;; --strict-c-abi :on-error defaults (i64/i32/u32/u64/c-ptr/explicit) and happy path. Zero C lines.
+
+(extern-c lib-init "alien_lib_init" () -> i32)
+(extern-c lib-detach "alien_lib_thread_detach" () -> i32)
+(extern-c lib-shutdown "alien_lib_shutdown" () -> i32)
+(extern-c st-i64 "st_i64" ((x i64)) -> i64)
+(extern-c st-i32 "st_i32" ((x i32)) -> i32)
+(extern-c st-u32 "st_u32" ((x u32)) -> u32)
+(extern-c st-u64 "st_u64" ((x u64)) -> u64)
+(extern-c st-ptr "st_ptr" ((x i64)) -> c-ptr)
+(extern-c st-exp0 "st_exp0" ((x i64)) -> i64)
+(extern-c st-exp7 "st_exp7" ((x i64)) -> i64)
+
+(def- run-all () -> i64 !ffi
+  (if (not (fx= (lib-init) 0))
+    90
+    (let ((rc
+            (cond
+              ((not (= (st-i64 0) -1)) 1)
+              ((not (= (st-i32 0) -1)) 2)
+              ((not (= (st-u32 0) 4294967295)) 3)
+              ((not (= (st-u64 0) 18446744073709551615)) 4)
+              ((not (ffi-ptr-null? (st-ptr 0))) 5)
+              ((not (= (st-exp0 0) 0)) 6)
+              ((not (= (st-exp7 0) -7)) 7)
+              ((not (= (st-i64 42) 42)) 8)
+              (t 0)))
+          (rd (lib-detach))
+          (rs (lib-shutdown)))
+      (cond ((not (fx= rc 0)) rc) ((not (fx= rd 0)) 91) ((not (fx= rs 0)) 92) (t 0)))))
+
+(export-c "h_main" run-all () -> i32 :on-error 99)

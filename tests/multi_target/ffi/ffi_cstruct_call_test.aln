@@ -11,10 +11,11 @@
 ;;; hosted CI=true ALIEN_NO_SKIP=1 exception; --no-skip and ALIEN_REQUIRE_WINE still require them.
 ;;; Reentrant GC is tested natively and in Wasm; result buffers are
 ;;; cleared before each call and every field and byte is compared. The frontend does not size-check raw pointer
-;;; arguments, so each call passes a buffer of at least the struct's layout size. Total embedded C is 180
-;;; formatted lines (164 fixture plus 16 freestanding stubs) by balanced-paren extraction and
-;;; `clang-format --style="{BasedOnStyle: LLVM, ColumnLimit: 100}"`; start stub is 6 lines.
+;;; arguments, so each call passes a buffer of at least the struct's layout size. The embedded C holds only the
+;;; callees and no checks: 91 lines after `clang-format --style="{BasedOnStyle: LLVM, ColumnLimit: 100}"`. The
+;;; checks are in hosts/cstruct_call_host.aln, which is built for SysV, AArch64 and Win64.
 
+(import ml.cabi_harness :as ch)
 (import str :as s)
 (import sh :as sh)
 
@@ -250,108 +251,32 @@
     "N7 c_n7(N7 s) { return (N7){s.a + 1, s.b, s.c, s.d, s.e, s.f, s.g + 7}; }\n"
     "Pair c_16(i64 a, i64 b, i64 c, i64 d, i64 e, i64 f, i64 g, i64 h, i64 i, i64 j, i64 k, i64 l, i64 m,\n"
     "          i64 n, i64 o, i64 p) { return (Pair){a + b + c + d + e + f + g + h, i + j + k + l + m + n + o + p}; }\n"
-    "int alien_lib_init(void);\n"
-    "void exit(int);\n"
-    "void*cs_rect(void*o,void*p),*cs_point(void*o,void*p),*cs_mix(void*o,void*p);\n"
-    "void *cs_odd(void *o, void *p), *cs_one(void *o, void *p), *cs_bigret(void *o, void *p);\n"
-    "void *cs_s64(void *o, void *p), *cs_su64(void *o, void *p), *cs_n1(void *o, void *p);\n"
-    "void*cs_n2(void*o,void*p),*cs_n3(void*o,void*p),*cs_n5(void*o,void*p);\n"
-    "void *cs_n7(void *o, void *p), *cs_16(void *o), *cs_ind(void *fp, void *o, void *p);\n"
-    "void *cs_rect_ind(void *fp, void *o, void *p), *cs_mix_ind(void *fp, void *o, void *p);\n"
-    "void *cs_odd_ind(void *fp, void *o, void *p), *cs_bigind(void *fp, void *o, void *p);\n"
-    "void*cs_one_ind(void*fp,void*o,void*p),*cs_n1_ind(void*fp,void*o,void*p);\n"
-    "void *cs_n2_ind(void *fp, void *o, void *p), *cs_n3_ind(void *fp, void *o, void *p);\n"
-    "void *cs_n5_ind(void *fp, void *o, void *p), *cs_n7_ind(void *fp, void *o, void *p);\n"
-    "void *cs_s64_ind(void *fp, void *o, void *p), *cs_su64_ind(void *fp, void *o, void *p);\n"
-    "void *cs_16ind(void *fp, void *o);\n"
-    "i64 cs_big(void *p), cs_stack(void *p), cs_packed(void *p), cs_live(void *p);\n"
-    "i64 cs_live_hop(void *p), cs_outer(void *p);\n"
-    "double cs_fp(void *p);\n"
-    "int cs_spring(void *p), cs_null(void *p);\n"
-    "static char SO[64];\n"
-    "static char *mt(char *q, int n) { return (char *)((__builtin_memset(q, 0xAA, n)), q); }\n"
-    "#define T(c,n) ((c)?0:(exit(n),0))\n"
-    "#define EQ(ty,...) (!__builtin_memcmp(SO,&(ty){__VA_ARGS__},sizeof(ty)))\n"
-    "#define OO(n,ty,in,cl,...) T(cl(mt(SO,sizeof(ty)),&in)==SO && EQ(ty,__VA_ARGS__),n)\n"
-    "#define OI(n,t,i,f,c,...) T(c(f,mt(SO,sizeof(t)),&i)==SO&&EQ(t,__VA_ARGS__),n)\n"
-    "#define CAN(n,t,c,i,...) T((__builtin_memset(cbo,0xAA,64),__builtin_memset(cb,0xAA,64),*(t*)(cb+16)=(i),c(cbo+16,cb+16),!__builtin_memcmp(cbo+16,&(t){__VA_ARGS__},sizeof(t)) && cbo[15]==0xAA && cbo[16+sizeof(t)]==0xAA),n)\n"
-    "int main(void) { T(!alien_lib_init(), 1);\n"
-    "  OO(2, Rect, ((Rect){1, 2, 3, 4}), cs_rect, 11, 3, 6, 3);\n"
-    "  OO(3, Point, ((Point){2, 4}), cs_point, 7, 12);\n"
-    "  OO(4, Mix, ((Mix){32, 1.5}), cs_mix, 42, 4);\n"
-    "  OO(5, Odd, ((Odd){1, 2, 3}), cs_odd, 2, 4, 6);\n"
-    "  Big bi = {11, 22, 33, 44}; T(cs_big(&bi) == 1370 && bi.a == 11, 6);\n"
-    "  T((cs_stack(&bi)) == 225 && bi.a == 11, 7);\n"
-    "  T((cs_fp(&((Point){2, 4}))) == 59, 8);\n"
-    "  OO(9, One, ((One){1}), cs_one, 42);\n"
-    "  T((cs_spring(&((Spring){10, 2, 3, 5}))) == 37, 10);\n"
-    "  T((cs_packed(&((Pair){1000, 2000}))) == 3048, 11);\n"
-    "  OO(12, Big, ((Big){11, 22, 33, 44}), cs_bigret, 12, 22, 33, 48);\n"
-    "  OO(13, S64, ((S64){42}), cs_s64, 43);\n"
-    "  OO(14, SU64, ((SU64){42}), cs_su64, 43);\n"
-    "  OO(15, N1, ((N1){42}), cs_n1, 43);\n"
-    "  OO(16, N2, ((N2){1000}), cs_n2, 1001);\n"
-    "  OO(17, N3, ((N3){1, 2, 3}), cs_n3, 2, 4, 6);\n"
-    "  OO(18, N5, ((N5){10, 20, 30, 40, 50}), cs_n5, 11, 20, 30, 40, 55);\n"
-    "  OO(19, N7, ((N7){1, 2, 3, 4, 5, 6, 7}), cs_n7, 2, 2, 3, 4, 5, 6, 14);\n"
-    "  T(cs_16(mt(SO, sizeof(Pair))) == SO && EQ(Pair, 36, 100), 20);\n"
-    "  OI(21, Point, ((Point){2, 4}), (void *)c_point, cs_ind, 7, 12);\n"
-    "  OI(22, S64, ((S64){42}), (void *)c_s64, cs_s64_ind, 43);\n"
-    "  OI(23, SU64, ((SU64){42}), (void *)c_su64, cs_su64_ind, 43);\n"
-    "  OI(24, Rect, ((Rect){1, 2, 3, 4}), (void *)c_rect, cs_rect_ind, 11, 3, 6, 3);\n"
-    "  OI(25, Mix, ((Mix){32, 1.5}), (void *)c_mix, cs_mix_ind, 42, 4);\n"
-    "  OI(26, Odd, ((Odd){1, 2, 3}), (void *)c_odd, cs_odd_ind, 2, 4, 6);\n"
-    "  OI(27, Big, ((Big){11, 22, 33, 44}), (void *)c_bigret, cs_bigind, 12, 22, 33, 48);\n"
-    "  OI(28, One, ((One){1}), (void *)c_one, cs_one_ind, 42);\n"
-    "  OI(29, N1, ((N1){42}), (void *)c_n1, cs_n1_ind, 43);\n"
-    "  OI(30, N2, ((N2){1000}), (void *)c_n2, cs_n2_ind, 1001);\n"
-    "  OI(31, N3, ((N3){1, 2, 3}), (void *)c_n3, cs_n3_ind, 2, 4, 6);\n"
-    "  OI(32, N5, ((N5){10, 20, 30, 40, 50}), (void *)c_n5, cs_n5_ind, 11, 20, 30, 40, 55);\n"
-    "  OI(33, N7, ((N7){1, 2, 3, 4, 5, 6, 7}), (void *)c_n7, cs_n7_ind, 2, 2, 3, 4, 5, 6, 14);\n"
-    "  T(cs_16ind((void *)c_16, mt(SO, sizeof(Pair))) == SO && EQ(Pair, 36, 100), 34);\n"
-    "  T(cs_live(&bi) == 363, 35);\n"
-    "  T(cs_live_hop(&bi) == 507, 36);\n"
-    "  T(cs_outer(&bi) != 0, 37);\n"
-    "  T(cs_null(0) == 1, 38);\n"
-    "  unsigned char cb[64], cbo[64];\n"
-    "  CAN(39, N1, cs_n1, ((N1){42}), 43);\n"
-    "  CAN(40, N3, cs_n3, ((N3){1, 2, 3}), 2, 4, 6);\n"
-    "  CAN(41, N5, cs_n5, ((N5){10, 20, 30, 40, 50}), 11, 20, 30, 40, 55);\n"
-    "  CAN(42, N7, cs_n7, ((N7){1, 2, 3, 4, 5, 6, 7}), 2, 2, 3, 4, 5, 6, 14);\n"
-    "  CAN(43, N2, cs_n2, ((N2){1000}), 1001);\n"
-    "  CAN(44, One, cs_one, ((One){1}), 42);\n"
-    "  CAN(45, Odd, cs_odd, ((Odd){1, 2, 3}), 2, 4, 6);\n"
-    "  return 0; }\n"
+    "void *cs_fn(int id) {\n"
+    "  static void *const t[14] = {\n"
+    "    (void*)c_point, (void*)c_s64, (void*)c_su64, (void*)c_rect, (void*)c_mix, (void*)c_odd,\n"
+    "    (void*)c_bigret, (void*)c_one, (void*)c_n1, (void*)c_n2, (void*)c_n3, (void*)c_n5,\n"
+    "    (void*)c_n7, (void*)c_16\n"
+    "  };\n"
+    "  return t[id];\n"
+    "}\n"
     ))
 
-;; Freestanding pthread stubs (16 C lines) let the AArch64 object link with -nostdlib.
-(def- stubs-src () -> str
-  (cat
-    "typedef unsigned long ul;\n"
-    "typedef unsigned char u8;\n"
-    "static void *tls[16];\n"
-    "void exit(int n) { (__builtin_trap(), (void)n); }\n"
-    "int memcmp(const void *a, const void *b, unsigned long n) { const u8 *x = a, *y = b;\n"
-    "  return (n && x[0] != y[0]) ? 1 : (n ? memcmp(x + 1, y + 1, n - 1) ? 1 : 0 : 0); }\n"
-    "void *pthread_getattr_np(void *p) { return (void *)0; }\n"
-    "int pthread_attr_destroy(void *a) { return 0; }\n"
-    "void *pthread_self(void) { return (void *)0; }\n"
-    "int pthread_getspecific(ul k) { return (int)(long)tls[k]; }\n"
-    "int pthread_setspecific(ul k, void *v) { return (tls[k] = v, 0); }\n"
-    "int pthread_key_create(ul *k, void *f) { return (*k = 0, 0); }\n"
-    "int pthread_key_delete(ul k) { return 0; }\n"
-    "int pthread_attr_getstack(void *a, void **b, long *c) { return 0; }\n"
-    ))
-
-;; Tiny assembly entry (6 lines): call main, then exit_group with the result.
+;; Tiny assembly entry (9 lines): record the initial sp, call main, then exit_group with the result.
 (def- start-src () -> str
   (cat
     ".text\n"
     ".globl _start\n"
     "_start:\n"
+    "    mov x0, sp\n"
+    "    adrp x1, g_sp0\n"
+    "    str x0, [x1, :lo12:g_sp0]\n"
     "    bl main\n"
     "    mov x8, #94\n"
     "    svc #0\n"))
+
+;; Win64 main. Here --defsym=main=h_main is resolved too late: ld first takes the main of libmingw32.a, which needs WinMain.
+(def- win-main-src () -> str
+  ".text\n.globl main\nmain:\n    jmp h_main\n")
 
 (def- js-src () -> str
   (cat
@@ -480,16 +405,25 @@
 ;; Run argv with environment pairs.
 (def- run-env ((pairs any) (argv (list str))) -> vec !exec (sh/exec-env pairs argv ""))
 
+;; Compile the Pure Alien host driver for the given target with --lib-prefix h_ --verify-ir.
+(def- build-cs-host ((target str) (out str)) -> vec !exec
+  (let ((tc (if (equal target "x86-64-linux") (list "--lib-tc=r15") nil)))
+    (run (append (list "./build/alien" "--target" target "--lib" "--lib-prefix" "h_" "--caps" "ffi" "-O2" "--verify-ir")
+                 (append tc (list "--file" "tests/multi_target/ffi/hosts/cstruct_call_host.aln" "--out-obj" out))))))
+
 ;; Compile the fixture for one live lane at `-O1`, `-O2` or `-Os` and run it.
-(def- live-sysv-opt ((st vec) (dir str) (src str) (cfile str) (cc str) (opt str)) -> vec (!io !fs !exec)
-  (if (fx= (len cc) 0)
-    (skp st (cat "SysV " opt " (no gcc)"))
+(def- live-sysv-opt ((st vec) (dir str) (src str) (cfile str) (host-o str) (cc-cmd (list str)) (opt str)) -> vec (!io !fs !exec)
+  (if (null cc-cmd)
+    (skp st (cat "SysV " opt " (no C compiler)"))
     (let* ((obj (sh/path-join dir (cat "u." opt ".sysv.o")))
            (exe (sh/path-join dir (cat "u." opt ".sysv")))
            (cr (run (list "./build/alien" "--target" "x86-64-linux" "--lib" opt "--caps" "ffi,try" "--gc-size" "65536"
                           "--verify-ir" "--file" src "--out-obj" obj)))
            (stc (chk st (ok-p cr) (cat "SysV " opt " verified struct-call object " (at cr 2))))
-           (lr (if (ok-p cr) (run (list cc "-O2" "-std=c11" "-Wall" "-Wextra" "-Werror" cfile obj "-o" exe "-lm" "-lpthread")) (vec 1 "" "compile failed")))
+           (lr (if (ok-p cr)
+                 (run (append cc-cmd (list "-O2" "-std=c11" "-Wall" "-Wextra" "-Werror" "-Wl,--defsym=main=h_main"
+                                           cfile host-o obj "-o" exe "-lm" "-lpthread")))
+                 (vec 1 "" "compile failed")))
            (rr (if (ok-p lr) (run (list exe)) (vec 1 "" "link failed")))
            (st1 (chk stc (and (ok-p lr) (ok-p rr))
                      (cat "SysV live " opt " full 19 shapes, GC reentry, canaries (link=" (str (at lr 0)) " run=" (str (at rr 0)) ") " (at lr 2)))))
@@ -508,11 +442,11 @@
            (cat "Wasm32 live " opt " full 19 shapes, 100k-loop, canaries (run=" (str (at jr 0)) ") " (at jr 2))))))
 
 ;; Run both live lanes at every opt level.
-(def- live-opts ((st vec) (dir str) (src str) (cfile str) (cc str) (node str) (js str) (opts (list str))) -> vec (!io !fs !exec)
+(def- live-opts ((st vec) (dir str) (src str) (cfile str) (host-o str) (cc-cmd (list str)) (node str) (js str) (opts (list str))) -> vec (!io !fs !exec)
   (if (null opts)
     st
-    (live-opts (live-wasm-opt (live-sysv-opt st dir src cfile cc (car opts)) dir src node js (car opts))
-               dir src cfile cc node js (cdr opts))))
+    (live-opts (live-wasm-opt (live-sysv-opt st dir src cfile host-o cc-cmd (car opts)) dir src node js (car opts))
+               dir src cfile host-o cc-cmd node js (cdr opts))))
 
 ;; Standalone GC probe source: heavy churn plus a forced trim, so GC_COLLECTIONS must be > 0.
 (def- gc-probe-src () -> str
@@ -540,18 +474,27 @@
              (alsfile (sh/path-join dir "leaf.als")) (_aw (write-file alsfile (als-src)))
              (a64file (sh/path-join dir "a64.aln")) (_a64w (write-file a64file (a64-src)))
              (_c (write-file (sh/path-join dir "u.c") (c-src)))
-             (_st (write-file (sh/path-join dir "p.c") (stubs-src)))
              (_ss (write-file (sh/path-join dir "s.S") (start-src)))
+             (wmain (sh/path-join dir "w.S")) (_ws (write-file wmain (win-main-src)))
              (_j (write-file (sh/path-join dir "u.js") (js-src)))
              (st0 (compile-targets (vec 0 0 0) dir src
                     (list "x86-64-linux" "aarch64-linux" "aarch64-apple-darwin" "aarch64-apple-ios" "x86-64-windows" "wasm32")))
-             (cc (which "gcc")) (mingw-env (sh/getenv "ALIEN_WIN64_CC"))
+             (cc-cmd (ch/cc-command)) (mingw-env (sh/getenv "ALIEN_WIN64_CC"))
              (mingw (if (null mingw-env) (which "x86_64-w64-mingw32-gcc") mingw-env)) (acc (which "aarch64-linux-gnu-gcc"))
              (qemu (which "qemu-aarch64")) (node (which "node"))
+             (host-x64 (sh/path-join dir "cs_host_x64.o"))
+             (hrx (build-cs-host "x86-64-linux" host-x64))
+             (st_hx (chk st0 (ok-p hrx) (cat "Pure Alien x86-64 host driver compiles (--verify-ir) " (at hrx 2))))
+             (host-a64 (sh/path-join dir "cs_host_a64.o"))
+             (hra (build-cs-host "aarch64-linux" host-a64))
+             (st_ha (chk st_hx (ok-p hra) (cat "Pure Alien AArch64 host driver compiles (--verify-ir) " (at hra 2))))
+             (host-w64 (sh/path-join dir "cs_host_w64.o"))
+             (hrw (build-cs-host "x86-64-windows" host-w64))
+             (st_hw (chk st_ha (ok-p hrw) (cat "Pure Alien Win64 host driver compiles (--verify-ir) " (at hrw 2))))
              (s64o (sh/path-join dir "s.aarch64-linux.o"))
              (s64r (run (list "./build/alien" "--target" "aarch64-linux" "--lib" "-O2" "--caps" "ffi,try"
                                   "--gc-size" "65536" "--verify-ir" "--file" src "--out-obj" s64o)))
-             (st_s64o (chk st0 (ok-p s64r) (cat "AArch64 verified full 19-shape object " (at s64r 2))))
+             (st_s64o (chk st_hw (ok-p s64r) (cat "AArch64 verified full 19-shape object " (at s64r 2))))
              (c64o (sh/path-join dir "u.a64c.o"))
              (ar (if (fx> (len acc) 0)
                    (run (list acc "-O2" "-std=c11" "-ffreestanding" "-c" (sh/path-join dir "u.c") "-o" c64o))
@@ -565,17 +508,19 @@
              (sxobj (sh/path-join dir "s.x86-64-linux.o"))
              (sxR (run (list "./build/alien" "--target" "x86-64-linux" "--lib" "-O2" "--caps" "ffi,try" "--gc-size" "65536" "--verify-ir" "--file" src "--out-obj" sxobj)))
              (xobj (if (ok-p sxR) sxobj (sh/path-join dir "u.x86-64-linux.o")))
-             (lr (if (and (fx> (len cc) 0) (ok-p sxR))
-                   (run (list cc "-O2" "-std=c11" "-Wall" "-Wextra" "-Werror" cfile xobj "-o" (sh/path-join dir "u") "-lm" "-lpthread"))
+             (lr (if (and (not (null cc-cmd)) (ok-p sxR) (ok-p hrx))
+                   (run (append cc-cmd (list "-O2" "-std=c11" "-Wall" "-Wextra" "-Werror" "-Wl,--defsym=main=h_main"
+                                             cfile host-x64 xobj "-o" (sh/path-join dir "u") "-lm" "-lpthread")))
                    (vec 0 "" "")))
-             (rr (if (and (fx> (len cc) 0) (ok-p lr)) (run (list (sh/path-join dir "u"))) (vec 0 "" "")))
-             (st1 (if (fx= (len cc) 0) (skp st3pre "SysV live (host C compiler missing)")
+             (rr (if (and (not (null cc-cmd)) (ok-p lr)) (run (list (sh/path-join dir "u"))) (vec 0 "" "")))
+             (st1 (if (null cc-cmd) (skp st3pre "SysV live (host C compiler missing)")
                     (chk st3pre (and (ok-p lr) (ok-p rr)) (cat "SysV live full 19 shapes against host C compiler " (at lr 2)))))
              (swobj (sh/path-join dir "s.x86-64-windows.o"))
              (swR (run (list "./build/alien" "--target" "x86-64-windows" "--lib" "-O2" "--caps" "ffi,try" "--gc-size" "65536" "--verify-ir" "--file" src "--out-obj" swobj)))
              (st_winobj (chk st1 (ok-p swR) (cat "Win64 verified full 19-shape object " (at swR 2))))
-             (wr (if (and (fx> (len mingw) 0) (ok-p swR))
-                   (run (list mingw "-O2" "-std=c11" "-Wall" "-Wextra" "-Werror" cfile swobj "-o" (sh/path-join dir "u.exe") "-lws2_32"))
+             (wr (if (and (fx> (len mingw) 0) (ok-p swR) (ok-p hrw))
+                   (run (list mingw "-O2" "-std=c11" "-Wall" "-Wextra" "-Werror"
+                              cfile wmain host-w64 swobj "-o" (sh/path-join dir "u.exe") "-lws2_32"))
                    (vec 1 "" "Win64 object compilation failed")))
              (st2 (if (fx= (len mingw) 0) (win-skp st_winobj "Win64 MinGW link: x86_64-w64-mingw32-gcc not found" mingw-env)
                     (chk st_winobj (ok-p wr) (cat "Win64 full 19-shape object links against MinGW C " (at wr 2)))))
@@ -599,20 +544,19 @@
                     (skp st2b "AArch64 C compiler (aarch64-linux-gnu-gcc missing)")
                     (chk st2b (ok-p ar) (cat "AArch64 C fixture compiles with the cross compiler " (at ar 2)))))
              (fst (sh/path-join dir "u.a64.stubs.o"))
-             (fstR (if (fx> (len acc) 0)
-                   (run (list acc "-O2" "-ffreestanding" "-c" (sh/path-join dir "p.c") "-o" fst))
-                   (vec 0 "" "")))
+             (fstR (run (list "./build/alien" "--alien-s" "--allow-static-mut" "--target" "aarch64-linux" "-O2" "--verify-ir"
+                              "--file" "tests/multi_target/ffi/hosts/a64_pthread_stubs.als" "--out-obj" fst)))
              (s64s (sh/path-join dir "u.a64.start.o"))
              (s64sR (if (fx> (len acc) 0)
                    (run (list acc "-c" (sh/path-join dir "s.S") "-o" s64s))
                    (vec 0 "" "")))
              (a64elf (sh/path-join dir "u.a64.elf"))
-             (a64lR (if (and (fx> (len acc) 0) (ok-p fstR) (ok-p s64sR) (ok-p s64r))
-                   (run (list acc "-nostdlib" "-static" "-o" a64elf s64s c64o s64o fst))
+             (a64lR (if (and (fx> (len acc) 0) (ok-p fstR) (ok-p s64sR) (ok-p s64r) (ok-p hra))
+                   (run (list acc "-nostdlib" "-static" "-Wl,--defsym=main=h_main" "-o" a64elf s64s c64o host-a64 s64o fst))
                    (vec 1 "" "AArch64 freestanding prep failed")))
              (st3b (if (fx= (len acc) 0)
                     (skp st3 "AArch64 freestanding link (no cross compiler)")
-                    (chk st3 (ok-p a64lR) (cat "AArch64 freestanding -nostdlib link " (at a64lR 2)))))
+                    (chk st3 (and (ok-p fstR) (ok-p a64lR)) (cat "AArch64 freestanding -nostdlib link (Typed Alien-S stubs) " (at fstR 2) (at a64lR 2)))))
              (st4 (disasm-chk st3b (which "aarch64-linux-gnu-objdump") (sh/path-join dir "u.aarch64-linux.o")
                     (list "d2, d3, [x9, #16]" "c_bigret" "x8, x" "c_packed" "c_fp" "c_stack" "c_s64" "c_n1" "c_n3" "c_16")
                     "AArch64 disassembly has HFA registers, x8 sret, narrow and 16-param call sites"))
@@ -646,9 +590,9 @@
              (comp-r (run (list "./build/alien-compiler" "--call" "xa-air-verify-str-priv"
                                 "--args" (cat "(\"" (s/replace-all (csig-comp-air) "\"" "\\\"") "\")"))))
              (st7d (chk st7c (and (ok-p comp-r) (s/contains (cat (at comp-r 1) (at comp-r 2)) "mismatches FFI type")) "rejects c-sig wrong-size via compiler xa-air-v-check-c-sig (M1)"))
-             (st8a (live-sysv-opt st7d dir src cfile cc "-O1"))
-             (st8b (live-sysv-opt st8a dir src cfile cc "-O2"))
-             (st8c (live-sysv-opt st8b dir src cfile cc "-Os"))
+             (st8a (live-sysv-opt st7d dir src cfile host-x64 cc-cmd "-O1"))
+             (st8b (live-sysv-opt st8a dir src cfile host-x64 cc-cmd "-O2"))
+             (st8c (live-sysv-opt st8b dir src cfile host-x64 cc-cmd "-Os"))
              (st8d (live-wasm-opt st8c dir src node (sh/path-join dir "u.js") "-O1"))
              (st8e (live-wasm-opt st8d dir src node (sh/path-join dir "u.js") "-O2"))
              (st8 (live-wasm-opt st8e dir src node (sh/path-join dir "u.js") "-Os"))

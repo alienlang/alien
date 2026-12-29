@@ -1,0 +1,17 @@
+;;; tests/multi_target/ffi/hosts/u16_u64_valflag_host.aln -- Pure Alien C-ABI host driver checking
+;;; valflag isolation (--mod-cache --strict-c-abi leaves f_ns non-strict). Zero C lines.
+
+(extern-c lib-init "alien_lib_init" () -> i32)
+(extern-c lib-detach "alien_lib_thread_detach" () -> i32)
+(extern-c lib-shutdown "alien_lib_shutdown" () -> i32)
+(extern-c f-ns "f_ns" ((x i64)) -> i64)
+
+(def- run-all () -> i64 !ffi
+  (if (not (fx= (lib-init) 0))
+    90
+    (let ((rc (if (= (f-ns 0) 0) 0 1))
+          (rd (lib-detach))
+          (rs (lib-shutdown)))
+      (cond ((not (fx= rc 0)) rc) ((not (fx= rd 0)) 91) ((not (fx= rs 0)) 92) (t 0)))))
+
+(export-c "h_main" run-all () -> i32 :on-error 99)

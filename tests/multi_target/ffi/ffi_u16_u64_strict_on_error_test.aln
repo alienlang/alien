@@ -2,9 +2,24 @@
 ;;; Regression test: inline LE `ffi-read-u16` / `ffi-write-u16` / `ffi-read-u64` builtins
 ;;; and `--strict-c-abi` fail-closed `:on-error` defaults across x86-64, AArch64, and Wasm32.
 
+(import ml.cabi_harness :as ch)
 (import sh :as sh)
 (import str :as s)
 (import mt_test_helpers :only (resolve-cmd))
+
+;; Compile a Pure Alien host driver under tests/multi_target/ffi/hosts/ with --lib-prefix h_ --lib-tc=r15 --verify-ir.
+(def- build-host-obj ((tmp str) (stem str)) -> str (!io !exec !fs)
+  (let ((obj (cat tmp "/" stem ".o")))
+    (must-run (list "./build/alien" "--target" "x86-64-linux" "--lib" "--lib-prefix" "h_" "--lib-tc=r15"
+                    "--lib-dir" "lib" "--caps" "ffi" "-O2" "--verify-ir"
+                    "--file" (cat "tests/multi_target/ffi/hosts/" stem ".aln")
+                    "--out-obj" obj)
+              (cat "compile host " stem))
+    obj))
+
+;; Link a Pure Alien host object with a compiled SUT --lib object using cc-cmd.
+(def- link-host ((cc-cmd (list str)) (host-o str) (sut-o str) (out str) (label str)) -> str (!io !exec !fs)
+  (must-run (append cc-cmd (list "-O2" "-Wl,--defsym=main=h_main" host-o sut-o "-lpthread" "-lm" "-o" out)) label))
 
 (def- must-run ((argv (list str)) (label str)) -> str (!io !exec !fs)
   (let* ((r (sh/exec-cmd argv ""))
@@ -47,7 +62,7 @@
     (assert-true (eq (vec-ref t-big 0) 'err) "ffi-write-u16 traps on 65536")
     nil))
 
-(def- test-cross-target-and-strict-abi ((tmp str)) -> nil (!io !exec !fs)
+(def- test-cross-target-and-strict-abi ((tmp str) (cc-cmd (list str))) -> nil (!io !exec !fs)
   (let* ((u-src (cat tmp "/u16_u64_lib.aln"))
          (u-x64 (cat tmp "/u16_u64_x64.o"))
          (u-a64 (cat tmp "/u16_u64_a64.o"))
@@ -57,9 +72,7 @@
          (s-a64 (cat tmp "/strict_err_a64.o"))
          (s-w32 (cat tmp "/strict_err_w32.wasm"))
          (ns-o  (cat tmp "/nonstrict_err.o"))
-         (c-st  (cat tmp "/strict_main.c"))
          (b-st  (cat tmp "/strict_main"))
-         (c-ns  (cat tmp "/nonstrict_main.c"))
          (b-ns  (cat tmp "/nonstrict_main"))
          (_wu (write-file u-src
                 (cat "(def rw16 ((p int) (off i64) (v i64)) -> i64 !ffi (ffi-write-u16 p off v) (ffi-read-u16 p off))\n"
@@ -91,32 +104,15 @@
          (_sa (must-run (list "./build/alien" "-O2" "--lib" "--strict-c-abi" "--verify-ir" "--target" "aarch64-linux" "--file" s-src "--out-obj" s-a64) "strict a64"))
          (_sw (must-run (list "./build/alien" "-O2" "--lib" "--strict-c-abi" "--verify-ir" "--target" "wasm32" "--file" s-src "--out-obj" s-w32) "strict wasm32"))
          (_ns (must-run (list "./build/alien" "-O2" "--lib" "--verify-ir" "--file" s-src "--out-obj" ns-o) "nonstrict x64"))
-         (_wc1 (write-file c-st
-                 (cat "#include <stdint.h>\n#include <stddef.h>\n"
-                   (cat "extern int64_t st_i64(int64_t); extern int32_t st_i32(int32_t);\n"
-                     (cat "extern uint32_t st_u32(uint32_t); extern uint64_t st_u64(uint64_t);\n"
-                       (cat "extern void* st_ptr(int64_t); extern int64_t st_exp0(int64_t); extern int64_t st_exp7(int64_t);\n"
-                         (cat "int main(void) {\n"
-                           (cat "  if (st_i64(0) != -1) return 1;\n"
-                             (cat "  if (st_i32(0) != -1) return 2;\n"
-                               (cat "  if (st_u32(0) != 0xFFFFFFFFu) return 3;\n"
-                                 (cat "  if (st_u64(0) != 0xFFFFFFFFFFFFFFFFull) return 4;\n"
-                                   (cat "  if (st_ptr(0) != NULL) return 5;\n"
-                                     (cat "  if (st_exp0(0) != 0) return 6;\n"
-                                       (cat "  if (st_exp7(0) != -7) return 7;\n"
-                                         (cat "  if (st_i64(42) != 42) return 8;\n"
-                                              "  return 0;\n}\n")))))))))))))))
-         (gcc-bin (resolve-cmd "gcc"))
-         (_cc1 (if (> (string-length gcc-bin) 0)
-                 (let* ((_c1 (must-run (list gcc-bin "-O2" c-st s-o "-lpthread" "-lm" "-o" b-st) "link strict"))
+         (_cc1 (if (not (null cc-cmd))
+                 (let* ((hst (build-host-obj tmp "u16_u64_strict_host"))
+                        (_c1 (link-host cc-cmd hst s-o b-st "link strict"))
                         (_r1 (must-run (list b-st) "run strict"))
-                        (_w2 (write-file c-ns
-                               (cat "#include <stdint.h>\nextern int64_t st_i64(int64_t); extern int64_t st_exp7(int64_t);\n"
-                                    "int main(void) { return (st_i64(0) == 0 && st_exp7(0) == -7) ? 0 : 1; }\n")))
-                        (_c2 (must-run (list gcc-bin "-O2" c-ns ns-o "-lpthread" "-lm" "-o" b-ns) "link nonstrict"))
+                        (hns (build-host-obj tmp "u16_u64_nonstrict_host"))
+                        (_c2 (link-host cc-cmd hns ns-o b-ns "link nonstrict"))
                         (_r2 (must-run (list b-ns) "run nonstrict")))
                    "ok")
-                 (progn (print "[SKIP] gcc unavailable; skipping live C-ABI strict/non-strict link check") "skip")))
+                 (progn (print "[SKIP] C linker unavailable; skipping live C-ABI strict/non-strict link check") "skip")))
          (node-bin (resolve-cmd "node"))
          (_wrun (if (> (string-length node-bin) 0)
                   (let* ((js (cat tmp "/run_u64.mjs"))
@@ -235,7 +231,7 @@
 
 ;; Verify value-flag isolation (`--mod-cache --strict-c-abi`, `--mod-cache --fp-contract=fast` on both
 ;; object CLI and direct ELF CLI fallback) and outer `--out --` delimiter preservation.
-(def- test-cli-valflag-and-dd ((tmp str)) -> nil (!io !exec !fs)
+(def- test-cli-valflag-and-dd ((tmp str) (cc-cmd (list str))) -> nil (!io !exec !fs)
   (let* ((comp-abs (let ((r (must-run (list "realpath" "./build/alien-compiler") "realpath compiler")))
                      (substring r 0 (- (string-length r) 1))))
          (vf-src (cat tmp "/valflag_ns.aln"))
@@ -291,37 +287,20 @@
                  "fpc elf explicit --fp-contract=fast"))
          (re2 (must-run (list elf-fst "--call" "main") "run fpc elf explicit"))
          (_ae2 (assert-true (equal re2 "1\n") (cat "fpc elf explicit expected 1 (FMA), got: " re2)))
-         (gcc-bin (resolve-cmd "gcc"))
-         (_cvf (if (> (string-length gcc-bin) 0)
-                 (let* ((c-vf (cat tmp "/vf_main.c"))
-                        (b-vf (cat tmp "/vf_main"))
-                        (_w4 (write-file c-vf
-                               (cat "#include <stdint.h>\nextern int64_t f_ns(int64_t);\n"
-                                    "int main(void) { return f_ns(0) == 0 ? 0 : 1; }\n")))
-                        (_lk (must-run (list gcc-bin "-O2" c-vf vf-o "-lpthread" "-lm" "-o" b-vf) "link valflag"))
+         (_cvf (if (not (null cc-cmd))
+                 (let* ((b-vf (cat tmp "/vf_main"))
+                        (hvf (build-host-obj tmp "u16_u64_valflag_host"))
+                        (_lk (link-host cc-cmd hvf vf-o b-vf "link valflag"))
                         (_rn (must-run (list b-vf) "run valflag"))
-                        (c-f0 (cat tmp "/fpc_zero.c"))
-                        (c-f1 (cat tmp "/fpc_nz.c"))
-                        (_w5 (write-file c-f0
-                               (cat "#include <stdint.h>\n#include <string.h>\nextern double fma_probe(double,double,double);\n"
-                                    "int main(void) {\n"
-                                    "  double r = fma_probe(1.0 + 0x1p-52, 1.0 - 0x1p-52, -1.0);\n"
-                                    "  uint64_t u = 0; memcpy(&u, &r, 8);\n"
-                                    "  return u == 0ULL ? 0 : 1;\n}\n")))
-                        (_w6 (write-file c-f1
-                               (cat "#include <stdint.h>\n#include <string.h>\nextern double fma_probe(double,double,double);\n"
-                                    "int main(void) {\n"
-                                    "  double r = fma_probe(1.0 + 0x1p-52, 1.0 - 0x1p-52, -1.0);\n"
-                                    "  uint64_t u = 0; memcpy(&u, &r, 8);\n"
-                                    "  return (r == -0x1p-104 && u == 0xb970000000000000ULL) ? 0 : 1;\n}\n")))
-                        (_l1 (must-run (list gcc-bin "-O2" c-f0 fpc-def "-lpthread" "-lm" "-o" (cat tmp "/fpc_def")) "link fpc def"))
-                        (_r1 (must-run (list (cat tmp "/fpc_def")) "run fpc def"))
-                        (_l2 (must-run (list gcc-bin "-O2" c-f0 fpc-mc "-lpthread" "-lm" "-o" (cat tmp "/fpc_mc")) "link fpc mc"))
-                        (_r2 (must-run (list (cat tmp "/fpc_mc")) "run fpc mc"))
-                        (_l3 (must-run (list gcc-bin "-O2" c-f0 fpc-dd "-lpthread" "-lm" "-o" (cat tmp "/fpc_dd")) "link fpc dd"))
-                        (_r3 (must-run (list (cat tmp "/fpc_dd")) "run fpc dd"))
-                        (_l4 (must-run (list gcc-bin "-O2" c-f1 fpc-fst "-lpthread" "-lm" "-o" (cat tmp "/fpc_fst")) "link fpc fast"))
-                        (_r4 (must-run (list (cat tmp "/fpc_fst")) "run fpc fast")))
+                        (hfpc (build-host-obj tmp "u16_u64_fma_host"))
+                        (_l1 (link-host cc-cmd hfpc fpc-def (cat tmp "/fpc_def") "link fpc def"))
+                        (_r1 (must-run (list (cat tmp "/fpc_def") "zero") "run fpc def"))
+                        (_l2 (link-host cc-cmd hfpc fpc-mc (cat tmp "/fpc_mc") "link fpc mc"))
+                        (_r2 (must-run (list (cat tmp "/fpc_mc") "zero") "run fpc mc"))
+                        (_l3 (link-host cc-cmd hfpc fpc-dd (cat tmp "/fpc_dd") "link fpc dd"))
+                        (_r3 (must-run (list (cat tmp "/fpc_dd") "zero") "run fpc dd"))
+                        (_l4 (link-host cc-cmd hfpc fpc-fst (cat tmp "/fpc_fst") "link fpc fast"))
+                        (_r4 (must-run (list (cat tmp "/fpc_fst") "nz") "run fpc fast")))
                    "ok")
                  "skip")))
     nil))
@@ -370,15 +349,16 @@
     (check-scanner-pin (list "--call" "xa-ffi-cli-strict-c-abi-p" "--" "--strict-c-abi") "t\n" "strict-c-abi explicit")
     nil))
 
-(def xa-cli-main () (!io !exec !fs !ffi !try)
+(def xa-cli-main () (!io !exec !fs !fs-ro !ffi !try)
   (let* ((_t1 (test-scalar-le-runtime))
          (tmp-raw (must-run (list "mktemp" "-d" "/tmp/alien_ffi_u16_u64_XXXXXX") "mktemp"))
          (tmp (substring tmp-raw 0 (- (string-length tmp-raw) 1)))
          (res (xa-try (lambda ()
-                        (test-cross-target-and-strict-abi tmp)
-                        (test-first-class-bclo tmp)
-                        (test-cli-valflag-and-dd tmp)
-                        (test-cli-scanner-pins))))
+                        (let ((cc-cmd (ch/cc-command)))
+                          (test-cross-target-and-strict-abi tmp cc-cmd)
+                          (test-first-class-bclo tmp)
+                          (test-cli-valflag-and-dd tmp cc-cmd)
+                          (test-cli-scanner-pins)))))
          (_rm (must-run (list "rm" "-rf" tmp) "rm tmp")))
     (if (eq (vec-ref res 0) 'err) (error (str (vec-ref res 1))) nil)
     (print "PASS: ffi_u16_u64_strict_on_error_test")
