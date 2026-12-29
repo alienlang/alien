@@ -7,7 +7,7 @@
   (import kernels_bitexact.quant_golden :as qg)
   (export xs32 hexn hex-bytes hex-floats mkf rand-fs rep-f fs->bits hex-words rand-bits check-hand-dq
           check-plus-zero-start fb check-edges check-zero-rules emit-dq8-file check-ref-hostile all-edges hand-dq hand-dqk concat-all
-          check-layout-roundtrips check-hand-dqk quant-records comparison-records)
+          check-layout-roundtrips check-hand-dqk check-late-a256 late-edges quant-records comparison-records)
 
   ;; One xorshift32 step on a 32-bit state.
   (def xs32 ((s i64)) -> i64
@@ -209,12 +209,15 @@
   ;; Hand-written dot records whose expected bits are worked out by hand, not by the reference:
   ;; - DQ4, one block with scale 1 and every byte 0x0f (low nibbles +7 for elements 0..15, high nibbles -8 for
   ;;   16..31) against quants 1 on lanes 0..15: 16 * 7 = 112, bits 42e00000 (a swapped nibble order gives -128);
+  ;; - DQ4, one block with scale 1 and every weight -8 against the raw signed byte -128: 32 * 1024 = +32768, bits
+  ;;   47000000, one past the largest i16 (a 16-bit sum gives -32768);
   ;; - DQ8, three blocks whose products are 2^24, 1 and -2^24: the two accumulators give (2^24 - 2^24) + 1 = 1,
   ;;   bits 3f800000, where a single sequential sum gives (2^24 + 1) - 2^24 = 0.
   ;; Each item is (q4 nb weights activations expected-bits).
   (def hand-dq () -> (list (list any))
     (let ((ones16 (rep-b 16 1 nil)))
       (list (list t 1 (cons 0 (cons 60 (rep-b 16 15 nil))) (hand-ablock 15360 16 ones16) 1121976320)
+            (list t 1 (cons 0 (cons 60 (rep-b 16 0 nil))) (hand-ablock 15360 -4096 (rep-b 32 128 nil)) 1191182336)
             (list nil 3
                   (append (cons 0 (cons 120 (cons 1 (rep-b 31 0 nil))))
                           (append (cons 0 (cons 60 (cons 1 (rep-b 31 0 nil)))) (cons 0 (cons 120 (cons 255 (rep-b 31 0
@@ -378,6 +381,36 @@
         ;; report the first failing block.
         (list (append range-blk nan-blk) 6 nil)
         (list (append (lanes32 (list 2141192193)) range-blk) 5 nil))))
+
+  ;; Lanes 0 and 1 of two blocks where the order of the divisions decides q[1]. The inverse is f32(127 / amax), rounded once
+  ;; (Section 5.4). 25.5 of 51 then gives 63 and 73.5 of 147 gives 64. The inverse of the rounded scale, or 127 times the
+  ;; rounded 1 / amax, is one unit in the last place away and gives 64 and 63.
+  (def- inverse-down () -> (list i64) (fs->bits (list 51.0 25.5)))
+  (def- inverse-up () -> (list i64) (fs->bits (list 147.0 73.5)))
+
+  ;; Fixed A8_32 edge blocks that follow QSUM, because the recorded checksums cover only the records before it.
+  (def late-edges () -> (list (list any))
+    (list
+      ;; amax / 127 = 1.5 * 2^-24, halfway between the subnormal scales 1 and 2: ties to even give 2.
+      (list (lanes32 (list 926842880)) 0 (one-lane-block 2))
+      ;; amax / 127 = 1023.5 * 2^-24, halfway between the largest subnormal scale and the smallest normal one, 0x0400.
+      (list (lanes32 (list 1006493760)) 0 (one-lane-block 1024))
+      (list (lanes32 (inverse-down)) 0 (append (list 109 54 190 0 127 63) (zero-bytes 30)))
+      (list (lanes32 (inverse-up)) 0 (append (list 161 60 191 0 127 64) (zero-bytes 30)))))
+
+  ;; The same two inverses in an A8_256 block: input lanes and the first quantized bytes.
+  (def- late-a256 () -> (list (pair (list i64) (list i64)))
+    (list (cons (inverse-down) (list 127 63)) (cons (inverse-up) (list 127 64))))
+
+  ;; Check the reference's A8_256 quants against late-a256; returns the failure count.
+  (def check-late-a256 () -> i64 !io (check-late-a256-loop (late-a256)))
+  (def- check-late-a256-loop ((es (list (pair (list i64) (list i64))))) -> i64 !io
+    (if (null es) 0
+      (let ((r (rn/quant-a8-256 (bits->fs (lanes256 (car (car es)))))) (rest (check-late-a256-loop (cdr es))))
+        (if (and (fx= (car r) 0) (equal (drop-b (cdr r) 20) (append (cdr (car es)) (zero-bytes 254)))) rest
+          (progn (print-err "[FAIL] reference A8_256 inverse-scale block differs from its expectation") (fx+ 1 rest))))))
+  (def- late-a256-lines ((es (list (pair (list i64) (list i64))))) -> (list str)
+    (if (null es) nil (cons (qa256-line (lanes256 (car (car es)))) (late-a256-lines (cdr es)))))
 
   ;; One block per lane i holding a non-finite pattern at lane i and 2^23 elsewhere: the finiteness check comes
   ;; first (Section 5.4, step 1), so each must fail with NONFINITE although its finite lanes overflow the scale.
@@ -798,9 +831,15 @@
            (ab (append (list 0 0 128 63) (append (rep-b 16 0 nil) aq))))
       (list t 1 wb ab 1174638592)))
 
+  ;; Q4_K group 0 with scale and min code 1, every nibble 0 and 32 raw signed bytes of -128: S = 0 and M = -4096, so the
+  ;; result is 0 - (-4096) * 1.0 = 4096.0f = 0x45800000. A kernel that sums (q - 8) * qa first meets +32768 on the way.
+  (def- hand-q4k-min-pair () -> (list any)
+    (list nil 1 (append (list 0 60 0 60 1 0 0 0 1 0 0 0 0 0 0 0) (rep-b 128 0 nil))
+          (hand-a256 1065353216 -4096 -128 32) 1166016512))
+
   ;; Independent hand-worked K-quant golden items: (q6 nb weights activations expected-bits).
   (def hand-dqk () -> (list (list any))
-    (list (hand-q4k-pair) (hand-q6k-pair)))
+    (list (hand-q4k-pair) (hand-q6k-pair) (hand-q4k-min-pair)))
 
   ;; Check reference against hand-worked GGML Q4_K & Q6_K golden expectations; returns failure count.
   (def check-hand-dqk ((items (list (list any)))) -> i64 !io
@@ -848,6 +887,7 @@
           (qa8-edge-lines (all-edges)) (qa8-lines 336 88675123 nil)
           (qa256-edge-lines) (qa256-lines 48 112233445 nil)
           (list (cat "QSUM " (str (len (qg/fpsr-codes))) " " (hexn (qg/digest-a) 8) " " (hexn (qg/digest-p) 8)))
+          (qa8-edge-lines (late-edges)) (late-a256-lines (late-a256))
           (dq-edge-lines) (plus-zero-lines) (hand-dq-lines (hand-dq))
           (dq-lines 300 123456789 nil nil) (dq-lines 300 362436069 t nil)
           (hand-dqk-lines (hand-dqk)) (dqk-edge-lines)
