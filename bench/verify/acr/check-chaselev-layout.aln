@@ -618,7 +618,7 @@
 ;; gets a new switch, its variants come from the printer by themselves, and this list has to be told.
 (def- all-targets ()
   (let ((rules '(("acr-no-reactor" "acr-no-node") ("acr-no-links" "acr-no-spawn-link")))
-        (closed '("otel" "acr-no-node" "acr-no-reactor" "acr-no-links" "acr-no-spawn-link" "acr-no-monitors" "acr-no-recv-stash" "acr-cleanup"))
+        (closed '("otel" "acr-no-node" "acr-no-reactor" "acr-no-links" "acr-no-spawn-link" "acr-no-monitors" "acr-no-fd-read" "acr-no-recv-stash" "acr-cleanup"))
         (small '("otel" "aarch64-os" "acr-cleanup")) (lib '("acr-lib" "otel" "aarch64-os" "acr-cleanup")))
     (list (list "linux-x64" nil closed rules) (list "linux-a64" nil (cons "aarch64-os" closed) rules) (list "object-x64" nil '("acr-lib" "otel" "acr-cleanup") nil) (list "object-a64" nil small nil)
           (list "android-a64" nil lib nil) (list "darwin-a64" nil lib nil) (list "ios-a64" '("acr-lib") small nil) (list "ios-sim-a64" '("acr-lib") small nil) (list "windows" nil nil nil))))
@@ -1031,8 +1031,8 @@
 (def- drop-variant (vs k acc) (if (null vs) (reverse acc) (drop-variant (cdr vs) k (if (equal (variant-key (car (car vs)) (cdr (car vs))) k) acc (cons (car vs) acc)))))
 (def- output-faults (p)
   (let ((us (nth 0 p)) (as (nth 1 p)) (ops (nth 2 p)) (vs (nth 3 p)) (arms (nth 4 p)))
-    (list (cons "missing variant linux-x64+acr-no-links+acr-no-monitors+acr-no-node+acr-no-reactor+acr-no-recv-stash+acr-no-spawn-link+otel"
-            (list us as ops (drop-variant vs "linux-x64+acr-no-links+acr-no-monitors+acr-no-node+acr-no-reactor+acr-no-recv-stash+acr-no-spawn-link+otel" nil) arms))
+    (list (cons "missing variant linux-x64+acr-no-fd-read+acr-no-links+acr-no-monitors+acr-no-node+acr-no-reactor+acr-no-recv-stash+acr-no-spawn-link+otel"
+            (list us as ops (drop-variant vs "linux-x64+acr-no-fd-read+acr-no-links+acr-no-monitors+acr-no-node+acr-no-reactor+acr-no-recv-stash+acr-no-spawn-link+otel" nil) arms))
           (cons "unknown variant windows+acr-new" (list us as ops (cons '("windows" "acr-new") vs) arms))
           (cons "the runtime has parts for a tag that no variant has: acr-new" (list us as ops vs (cons "acr-new" arms)))
           (cons "target ios-a64 has only 0 routines" (list (without-label us "ios-a64" nil) as ops vs arms))

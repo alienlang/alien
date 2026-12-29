@@ -13,7 +13,7 @@
 ;; Tags that a program or its options decide, in the order of the labels. A tag that some variants of a target have and others
 ;; have not counts as well if it is missing here.
 (def- xa-clp-known ()
-  '("acr-lib" "otel" "aarch64-os" "acr-no-node" "acr-no-reactor" "acr-no-links" "acr-no-spawn-link" "acr-no-monitors" "acr-no-recv-stash" "acr-cleanup"))
+  '("acr-lib" "otel" "aarch64-os" "acr-no-node" "acr-no-reactor" "acr-no-links" "acr-no-spawn-link" "acr-no-monitors" "acr-no-fd-read" "acr-no-recv-stash" "acr-cleanup"))
 (def- xa-clp-set (xs m) (if (null xs) m (xa-clp-set (cdr xs) (put m (car xs) t))))
 (def- xa-clp-in (tags chain acc) (if (null tags) (reverse acc) (xa-clp-in (cdr tags) chain (if (member (car tags) chain) (cons (car tags) acc) acc))))
 ;; Tags of the chains cs that not each of them has, and the known ones that occur.
