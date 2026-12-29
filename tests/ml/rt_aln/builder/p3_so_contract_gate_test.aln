@@ -58,7 +58,13 @@
       (expect "unterminated multiline comment on a directive" t
               (r/err-p (gate/header-exports "RT_FFI_API int alien_ml_x(void);\n#define X /*\n" "alien_ml_")))
       (expect "vertical tab form feed and carriage return count as whitespace" '("alien_ml_ws")
-              (unwrap-exports (gate/header-exports (cat "RT_FFI_API" (bytes-byte 11) (bytes-byte 12) "int" (bytes-byte 13) "alien_ml_ws(void);") "alien_ml_")))))))
+              (unwrap-exports (gate/header-exports (cat "RT_FFI_API" (bytes-byte 11) (bytes-byte 12) "int" (bytes-byte 13) "alien_ml_ws(void);") "alien_ml_")))
+      (expect "NUL in header rejected" (r/Err "NUL in header")
+              (gate/header-exports (cat "/* " (bytes-byte 0) " */\nRT_FFI_API int alien_ml_x(void);") "alien_ml_"))
+      (expect "C trigraph rejected" (r/Err "C trigraph in header")
+              (gate/header-exports "RT_FFI_API int alien_ml_x(void); ??=" "alien_ml_"))
+      (expect "C trigraph in comment rejected" (r/Err "C trigraph in header")
+              (gate/header-exports "// note ??/\nRT_FFI_API int alien_ml_x(void);\nRT_FFI_API int alien_ml_y(void);" "alien_ml_"))))))
 
 ;; Put a disabled declaration next to a valid one so the test cannot pass with just a no-exports error.
 (def- conditional-header ((label str) (start str) (body str)) -> i64 !io

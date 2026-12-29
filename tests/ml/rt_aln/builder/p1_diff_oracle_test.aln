@@ -408,6 +408,15 @@
          (n (chk n (rejects? (diff-compare-reply "PING" "OK 1 PONG" (cat "OK 1 PO" (bytes-byte 0) "NG") m)
                              "printable")
                  "a NUL can't ride inside a reply"))
+         (n (chk n (rejects? (diff-compare-reply "STATS" "ERR 1 -0 ERR_PARSE unknown verb"
+                                                 "ERR 1 -0 ERR_PARSE unknown verb" m) "known error code")
+                 "a negative zero return code isn't canonical"))
+         (n (chk n (rejects? (diff-compare-reply "STATS" "ERR 1 -01 ERR_PARSE unknown verb"
+                                                 "ERR 1 -01 ERR_PARSE unknown verb" m) "known error code")
+                 "a negative return code with a leading zero isn't canonical"))
+         (n (chk n (diffverdict-ok (diff-compare-reply "STATS" "ERR 1 -1 ERR_PARSE unknown verb"
+                                                         "ERR 1 -1 ERR_PARSE unknown verb" m))
+                 "a negative return code minus one is canonical"))
          (n (chk n (rejects? (diff-compare-reply "PING" "OK 01 PONG" "OK 01 PONG" m) "req_id")
                  "both sides spelling a req id wrongly still fails"))
          (n (chk n (rejects? (diff-compare-reply "INFO" "OK 2 backend=cpu pid=1 active_bytes=8"
