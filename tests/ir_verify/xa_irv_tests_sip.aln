@@ -2152,3 +2152,42 @@
     (xav-a64-bce-pos-cases)
     (xav-a64-pos-sa-oc-cases)
     (xav-a64-pos-sa-ind-pub-cases)))
+
+;; Exercise indirect-transfer policy directly, without runtime template pins masking a rejection. The production
+;; force entry uses the same tag/arity-checked call.clo lowering as apply1_entry; this isolates its ff /2 exception.
+(def- xav-fpre-runtime-icall-cases () -> list
+  (let* ((icall (xav-fp-u-bytes '(255 211 195) nil))
+         (ijmp (xav-fp-u-bytes '(255 227) nil))
+         (arith (cat (xav-fp-u-bytes '(72 141 29) nil) (xav-fp-u-rel32 4195335 4196352)
+                     (xav-fp-u-bytes '(72 131 195 1 255 211 195) nil))))
+    (list (list "force-entry-icall" "rt_w2p_force_entry" 'rt icall "GUARDED")
+          (list "unlisted-runtime-icall" "rt_unit" 'rt icall "forbidden indirect call")
+          (list "force-prefix-not-allowlisted" "rt_w2p_force_entry_extra" 'rt icall "forbidden indirect call")
+          (list "force-entry-ijmp" "rt_w2p_force_entry" 'rt ijmp "forbidden indirect jump")
+          (list "force-entry-code-arithmetic" "rt_w2p_force_entry" 'rt arith "code-pointer arithmetic"))))
+
+;; Flatten only actual add/remove row callees, excluding the separately declared data and non-edge names.
+(def- xav-fpre-runtime-row-names ((rows list) (acc list)) -> list
+  (if (null rows) acc
+    (xav-fpre-runtime-row-names (cdr rows)
+      (xav-x64-edge-names (cdr (nth 2 (car rows)))
+        (xav-x64-edge-names (cdr (nth 3 (car rows))) acc)))))
+
+;; Three positive and six negative runtime-table checks: one exact icall exception, two data symbols, four still
+;; forbidden transfers, an unknown flag, and no invented code edges for the cached AVX-512 words.
+(def xav-fpre-runtime-table-tests () -> (pair bool str)
+  (let* ((err (xav-fp-u-run-cases (xav-fpre-runtime-icall-cases)))
+         (data (xav-x64-lower-edge-data-syms))
+         (rows (xav-fpre-runtime-row-names (xav-x64-lower-edges) nil))
+         (names (xav-x64-lower-edge-names (xav-x64-lower-edges) nil))
+         (msg (cond
+                ((not (equal err "")) err)
+                ((not (and (member "rt_has_avx512_vnni" data) (member "rt_has_avx512_vnni" names)))
+                 "VNNI cached word missing from lowering data symbols")
+                ((not (and (member "rt_has_avx512_bf16" data) (member "rt_has_avx512_bf16" names)))
+                 "BF16 cached word missing from lowering data symbols")
+                ((member "rt_has_avx512_unknown" names) "unknown CPU flag was accepted")
+                ((or (member "rt_has_avx512_vnni" rows) (member "rt_has_avx512_bf16" rows))
+                 "cached AVX-512 word incorrectly declared as a code edge")
+                (t ""))))
+    (cons (equal msg "") (if (equal msg "") "fpre_runtime_tables=3pos/6neg" msg))))

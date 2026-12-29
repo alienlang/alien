@@ -1847,9 +1847,10 @@
           (if (car u) (cons (vec-set csts dst (cdr u)) (cons dst wl)) (cons csts wl)))))))
 
 ;; Trusted template-pinned `rt` items that legitimately invoke a vDSO or closure/worker function pointer via `call r/m`.
+;; force_entry shares apply1_entry's tag/arity-checked call.clo, rooted rbp frame and rt_call_clo fallback.
 (def- xav-fp-rt-icall-ok-p ((nm str)) -> bool
   (or (equal nm "rt_b_sys_time_ns") (equal nm "rt_x64_sys_time_ns") (equal nm "rt_b_sys_wall_seconds") (equal nm "rt_pal_vdso_gettime_raw")
-      (equal nm "rt_w2p_pmap_chunk_entry") (equal nm "rt_w2p_apply1_entry")
+      (equal nm "rt_w2p_pmap_chunk_entry") (equal nm "rt_w2p_apply1_entry") (equal nm "rt_w2p_force_entry")
       (equal nm "rt_w2p_pfold_chunk_entry") (equal nm "rt_w2p_par_let_entry")
       (equal nm "rt_w2p_actor_entry") (equal nm "rt_w2p_spawn_entry")
       (equal nm "rt_w2p_task_entry") (equal nm "rt_b_funcall") (equal nm "rt_b_apply")))
