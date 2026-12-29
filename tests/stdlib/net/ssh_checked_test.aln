@@ -5,6 +5,7 @@
 
 (import result :as res)
 (import ssh_checked :as ssh)
+(import checked_tables.rows :only (wrong-row wrong-check all-texts bytes-of behind shifted rep same-bytes? same-vec? slots?))
 
 (def- str-u8-loop ((out !u8-vec) (s str) (i i64) (n i64)) -> !u8-vec
   (if (fx>= i n) out (str-u8-loop (u8-vec-set out i (byte s i)) s (fx+ i 1) n)))
@@ -416,6 +417,137 @@
            (ok (or (and (fx>= rc 1) (fx<= rc n)) (and (fx>= rc -14) (fx<= rc -1)))))
       (if ok (ssh-lcg-mut-loop (fx- k 1) s3 bn pk kx pub sg) nil))))
 
+;; Limits and edges. The answers come from RFC 4253, RFC 6668 and, where a row says so, from the module's own rules in the
+;; header of ssh_checked.aln. Its list of MAC sizes is 0, 16, 20, 32, 48 and 64 bytes. That is not the list of the RFCs:
+;; the 12 bytes of hmac-sha1-96 (RFC 4253, 6.4) are missing, and 48 belongs to no MAC there.
+
+;; KEXINIT.
+(def- edge-kexinit () -> str
+  (wrong-row
+    (list
+      (vec "a cipher in the list"
+        (append (list 20)
+          (rep 0 19
+            (append (list 1 97 0 0 0 1 97 0 0 0 3 97 44 98 0 0 0 1 97 0 0 0 1 97 0 0 0 1 97 0 0 0 1 97 0 0 0 1 97)
+              (rep 0 13 nil))))
+        72)
+      (vec "the module refuses none in a list of ciphers"
+        (append (list 20)
+          (rep 0 19
+            (append
+              (list 1 97 0 0 0 1 97 0 0 0 6 110 111 110 101 44 97 0 0 0 1 97 0 0 0 1 97 0 0 0 1 97 0 0 0 1 97 0 0 0
+                    1 97) (rep 0 13 nil))))
+        -10))
+    (lambda ((b u8-vec) (s i64)) -> i64 (ssh/ssh-validate-kexinit b s (u8-vec-len b) 0))))
+
+;; The remaining edges, one check each.
+(def- edge-checks () -> str
+  (wrong-check
+    (list
+      (cons "a MAC of 20 bytes"
+        (fx=
+          (ssh/ssh-validate-packet (bytes-of (append (list 0 0 0 12 6 50 65 65 65 65) (rep 0 26 nil))) 0 36 8 20
+            1024 0) 36))
+      (cons "a MAC of 32 bytes, and the module takes one of 48"
+        (and (fx=
+               (ssh/ssh-validate-packet (bytes-of (append (list 0 0 0 12 6 50 65 65 65 65) (rep 0 38 nil))) 0 48 8
+                 32 1024 0) 48)
+             (fx=
+               (ssh/ssh-validate-packet (bytes-of (append (list 0 0 0 12 6 50 65 65 65 65) (rep 0 54 nil))) 0 64 8
+                 48 1024 0) 64)))
+      (cons "the module refuses MACs of 31, 33, 47 and 49 bytes"
+        (and (fx<
+               (ssh/ssh-validate-packet (bytes-of (append (list 0 0 0 12 6 50 65 65 65 65) (rep 0 37 nil))) 0 47 8
+                 31 1024 0) 0)
+             (fx<
+               (ssh/ssh-validate-packet (bytes-of (append (list 0 0 0 12 6 50 65 65 65 65) (rep 0 39 nil))) 0 49 8
+                 33 1024 0) 0)
+             (fx<
+               (ssh/ssh-validate-packet (bytes-of (append (list 0 0 0 12 6 50 65 65 65 65) (rep 0 53 nil))) 0 63 8
+                 47 1024 0) 0)
+             (fx<
+               (ssh/ssh-validate-packet (bytes-of (append (list 0 0 0 12 6 50 65 65 65 65) (rep 0 55 nil))) 0 65 8
+                 49 1024 0) 0)))
+      (cons "a MAC of 64 bytes"
+        (fx=
+          (ssh/ssh-validate-packet (bytes-of (append (list 0 0 0 12 6 50 65 65 65 65) (rep 0 70 nil))) 0 80 8 64
+            1024 0) 80))
+      (cons "a new result buffer is cleared"
+        (let (((m !i64-vec) (ssh/ssh-meta-new))) (and (fx= (i64-vec-len m) 12) (slots? m 0 -1))))
+      (cons "KEXINIT is message 20"
+        (let (((m !i64-vec)
+               (ssh/ssh-validate-kexinit-into
+                 (bytes-of
+                   (append (list 20)
+                     (rep 0 19
+                       (append
+                         (list 1 97 0 0 0 1 97 0 0 0 1 97 0 0 0 1 97 0 0 0 1 97 0 0 0 1 97 0 0 0 1 97 0 0 0 1 97)
+                         (rep 0 13 nil))))) 0 70 0 (ssh/ssh-meta-new))))
+          (and (fx= (i64-vec-ref m 0) 70) (fx= (i64-vec-ref m 1) 20))))
+      (cons "the module sets the unused slots of KEXINIT to 0"
+        (let (((m !i64-vec)
+               (ssh/ssh-validate-kexinit-into
+                 (bytes-of
+                   (append (list 20)
+                     (rep 0 19
+                       (append
+                         (list 1 97 0 0 0 1 97 0 0 0 1 97 0 0 0 1 97 0 0 0 1 97 0 0 0 1 97 0 0 0 1 97 0 0 0 1 97)
+                         (rep 0 13 nil))))) 0 70 0 (ssh/ssh-meta-new))))
+          (and (fx= (i64-vec-ref m 2) 0) (fx= (i64-vec-ref m 3) 0) (fx= (i64-vec-ref m 6) 0)
+               (fx= (i64-vec-ref m 9) 0) (fx= (i64-vec-ref m 10) 0)))))))
+
+;; Offsets above 0 in functions that no table asks.
+(def- edge-offsets () -> str
+  (wrong-check
+    (list
+      (cons "a banner starts at its offset"
+        (let* ((b (shifted 10 (u8-str "SSH-2.0-a\r\n")))
+               ((m !i64-vec) (ssh/ssh-validate-banner-into b 10 21 0 (ssh/ssh-meta-new))))
+          (and (ssh/ssh-banner-valid? b 10 21 0) (fx= (ssh/ssh-meta-rc m) 11))))
+      (cons "a packet starts at its offset"
+        (let ((b (shifted 10 (mk-pkt 21 5 8))))
+          (and (fx= (ssh/ssh-validate-packet b 10 26 8 0 1024 0) 16) (ssh/ssh-packet-valid? b 10 26 8 0 1024 0)
+               (res/ok-p (ssh/ssh-validate-packet-checked b 10 26 8 0 1024 0)))))
+      (cons "a public key starts at its offset"
+        (let* ((b (shifted 10 (ssh/ssh-encode-ed25519-pubkey-into (bytes-of (rep 7 32 nil)) 0 32 (u8-vec-make 51 0) 0)))
+               ((m !i64-vec) (ssh/ssh-validate-pubkey-into b 10 61 0 (ssh/ssh-meta-new))))
+          (and (fx= (ssh/ssh-validate-pubkey b 10 61 0) 51) (fx= (ssh/ssh-meta-rc m) 51))))
+      (cons "a signature starts at its offset"
+        (let* ((b
+                 (behind 10
+                   (append (list 0 0 0 11 115 115 104 45 101 100 50 53 53 49 57 0 0 0 64) (rep 7 64 nil))))
+               ((m !i64-vec) (ssh/ssh-validate-sig-into b 10 93 0 (ssh/ssh-meta-new))))
+          (and (fx= (ssh/ssh-validate-sig b 10 93 0) 83) (fx= (ssh/ssh-meta-rc m) 83))))
+      (cons "the parts of a banner are read, and it is written, at the offsets"
+        (let ((sw (u8-str "-a")) (c (u8-str "\n\nb")))
+          (and (same-vec? (ssh/ssh-encode-banner-into sw 1 1 c 2 1 (u8-vec-make 23 170) 10)
+                 (shifted 10 (u8-str "SSH-2.0-a b\r\n")))
+               (fx= (ssh/ssh-encode-banner-check sw 1 1 c 2 1 23 10) 13)
+               (fx= (ssh/ssh-encode-banner-check sw 1 1 c 2 1 22 10) -14))))
+      (cons "a payload is read, and a packet is written, at the offset"
+        (let ((p (bytes-of (list 9 9 21 65 65 65 65))))
+          (and (same-vec? (ssh/ssh-encode-packet-into p 2 5 8 0 (u8-vec-make 26 170) 10)
+                 (shifted 10 (ssh/ssh-encode-packet-into (bytes-of (list 21 65 65 65 65)) 0 5 8 0 (u8-vec-make 16 170) 0)))
+               (fx= (ssh/ssh-encode-packet-check p 2 5 8 0 26 10) 16) (fx= (ssh/ssh-encode-packet-check p 3 5 8 0 26 10) -14)
+               (fx= (ssh/ssh-encode-packet-check p 2 5 8 0 25 10) -14))))
+      (cons "a key is read, and its encoding is written, at the offset"
+        (let ((k (bytes-of (cons 9 (rep 7 32 nil)))))
+          (and (same-vec? (ssh/ssh-encode-ed25519-pubkey-into k 1 32 (u8-vec-make 61 170) 10)
+                 (shifted 10
+                   (ssh/ssh-encode-ed25519-pubkey-into (bytes-of (rep 7 32 nil)) 0 32 (u8-vec-make 51 170) 0)))
+               (fx= (ssh/ssh-encode-ed25519-pubkey-check k 1 32 61 10) 51)
+               (fx= (ssh/ssh-encode-ed25519-pubkey-check k 2 32 61 10) -14)
+               (fx= (ssh/ssh-encode-ed25519-pubkey-check k 1 32 60 10) -14))))
+      (cons "a string is read, and its encoding is written, at the offset"
+        (let ((s (bytes-of (list 9 97))))
+          (and (same-bytes? (ssh/ssh-encode-string-into s 1 1 (u8-vec-make 6 170) 1) (list 170 0 0 0 1 97) 0)
+               (fx= (ssh/ssh-encode-string-check s 1 1 6 1) 5) (fx= (ssh/ssh-encode-string-check s 2 1 6 1) -14)
+               (fx= (ssh/ssh-encode-string-check s 1 1 5 1) -14)))))))
+
+;; The first wrong edge, or "".
+(def- wrong-edge () -> str
+  (all-texts (list (edge-kexinit) (edge-checks) (edge-offsets))))
+
 ;; Wave 2 hostile-input CVE suite: asserted fail-closed checks (256-msg Terrapin sweep, per-list KEXINIT
 ;; none-downgrade, mpint canonicality & 2^30+1 cap, ECDSA 33B r/s & pubkey/sig bounds, full truncations)
 ;; plus 300 crash-only/rc-bounds deterministic LCG mutations.
@@ -531,4 +663,5 @@
     ((not (test-keys-sigs-mpint)) (error "ssh_checked_test: keys/sigs/mpint failed"))
     ((not (test-encoders-spin-61bit)) (error "ssh_checked_test: encoders/spin/61bit failed"))
     ((not (test-hostile-cve-and-mutations)) (error "ssh_checked_test: hostile CVE/mutations failed"))
+    ((not (equal (wrong-edge) "")) (error (cat "ssh_checked_test: " (wrong-edge))))
     (t "SSH_CHECKED_OK ALL_TESTS_PASSED")))

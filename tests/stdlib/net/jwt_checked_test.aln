@@ -7,6 +7,7 @@
 
 (import result :as res)
 (import jwt_checked :as jwt)
+(import checked_tables.rows :only (wrong-row wrong-check all-texts shifted same-bytes? same-vec? yes))
 
 ;; Convert ASCII/byte string into `u8-vec` (tail-recursive).
 (def- str-to-u8-loop ((out !u8-vec) (s str) (i i64) (n i64)) -> !u8-vec
@@ -202,6 +203,156 @@
     (spin-validate-into (fx+ i 1) tok
                         (jwt/jwt-validate-into tok 0 (u8-vec-len tok) 4 8191 4096 1024 2048 16 sc))))
 
+;; Limits and edges. The answers come from RFC 7515, RFC 4648, RFC 8259 and, where a row says so, from the module's own
+;; rules in the header of jwt_checked.aln. The limits on characters, bytes and depth are arguments.
+
+;; The code of jwt-encode-compact-check for these three parts, without flags and with room for size bytes.
+(def- encode-code ((hdr (list i64)) (pay (list i64)) (sig (list i64)) (size i64)) -> i64
+  (jwt/jwt-encode-compact-check (u8-of hdr) (u8-of pay) (u8-of sig) 0 8191 8 size 0))
+
+;; The code of jwt-validate-compact for AAAA.payload.AAAA with n characters of payload: first and then A. When first is
+;; no base64url character, a token within the limits is refused for it (-2), before 22 MB are read. When it is one, the
+;; token gets to the check of the work space, and then the header is no JSON (-12).
+(def- large-token-code ((first i64) (n i64) (flags i64)) -> i64
+  (let ((tok (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-make (fx+ n 10) 65) 4 46) 5 first) (fx+ n 5) 46)))
+    (jwt/jwt-validate-compact tok 0 (fx+ n 10) flags 8191 100000000 100000000 100000000 8)))
+
+;; UTF-8.
+(def- edge-utf-8 () -> str
+  (wrong-row
+    (list
+      (vec "U+0800" (list 224 160 128) 1)
+      (vec "U+0000 in 3 bytes is overlong" (list 224 128 128) 0)
+      (vec "U+07FF in 3 bytes is overlong" (list 224 159 191) 0)
+      (vec "U+1000" (list 225 128 128) 1)
+      (vec "a second byte below 80 in 3 bytes" (list 225 127 128) 0)
+      (vec "U+10000" (list 240 144 128 128) 1)
+      (vec "U+FFFF in 4 bytes is overlong" (list 240 143 191 191) 0)
+      (vec "U+40000" (list 241 128 128 128) 1)
+      (vec "a second byte below 80 in 4 bytes" (list 241 127 128 128) 0)
+      (vec "U+0000 in 4 bytes is overlong" (list 240 128 128 128) 0))
+    (lambda ((b u8-vec) (s i64)) -> i64 (yes (jwt/jwt-utf8-valid? b s (u8-vec-len b))))))
+
+;; Compact tokens.
+(def- edge-compact-tokens () -> str
+  (wrong-row
+    (list
+      (vec "no dot at all" (list 97 98 99) -6)
+      (vec "a header of one character" (list 97 46 98 46 99) -3)
+      (vec "a token with HS256, which is algorithm 1 of the module"
+        (list 101 121 74 104 98 71 99 105 79 105 74 73 85 122 73 49 78 105 74 57 46 101 51 48 46 65 65) 1))
+    (lambda ((b u8-vec) (s i64)) -> i64 (jwt/jwt-validate-compact b s (fx- (u8-vec-len b) s) 0 8191 4096 1024 2048 16))))
+
+;; Dots of a compact token.
+(def- edge-dots-of-a-compact-token () -> str
+  (wrong-row
+    (list
+      (vec "one dot" (list 97 46 98) -6)
+      (vec "two dots" (list 97 46 98 46 99) 0)
+      (vec "three dots" (list 97 46 98 46 99 46 100) -7))
+    (lambda ((b u8-vec) (s i64)) -> i64 (jwt/jwtsplitres-err (jwt/jwt-split-compact b s (u8-vec-len b))))))
+
+;; JSON objects.
+(def- edge-json-objects () -> str
+  (wrong-row
+    (list
+      (vec "a space in a string" (list 123 34 97 34 58 34 32 34 125) 0)
+      (vec "a control character in a string" (list 123 34 97 34 58 34 31 34 125) -12))
+    (lambda ((b u8-vec) (s i64)) -> i64 (jwt/jwt-validate-json-object b s (u8-vec-len b) 8 nil nil 0))))
+
+;; The remaining edges, one check each.
+(def- edge-checks () -> str
+  (wrong-check
+    (list
+      (cons "[ and ` are no base64url characters"
+        (and (fx= (jwt/b64url-char-val 91) -1) (fx= (jwt/b64url-char-val 96) -1) (fx= (jwt/b64url-char-val 90) 25)
+             (fx= (jwt/b64url-char-val 97) 26)))
+      (cons "33 characters are no base64url text" (fx= (jwt/b64url-decoded-len 33) -3))
+      (cons "text outside the buffer" (fx= (jwt/b64url-decode-check (u8-of nil) 16 0 0 0) -1))
+      (cons "a wrong number of dots has no positions"
+        (let ((one (jwt/jwt-split-compact (u8-of (list 97 46 98)) 0 3))
+              (three (jwt/jwt-split-compact (u8-of (list 46 46 46)) 0 3)))
+          (and (fx= (jwt/jwtsplitres-dot1 one) -1) (fx= (jwt/jwtsplitres-dot2 one) -1)
+               (fx= (jwt/jwtsplitres-dot1 three) -1) (fx= (jwt/jwtsplitres-dot2 three) -1))))
+      (cons "a span outside the buffer has no positions"
+        (match (jwt/jwt-split-compact (u8-of (list 97 46 98 46 99)) 0 6)
+          ((jwt/JwtSplitRes d1 d2 e) (and (fx= d1 -1) (fx= d2 -1) (fx= e -1)))))
+      (cons "nothing is decoded behind the buffer" (fx= (jwt/b64url-decode-check (u8-of nil) 0 0 0 1) -5))
+      (cons "the module's flag 1 permits an empty signature"
+        (fx=
+          (jwt/jwt-encode-compact-check (u8-of (list 123 34 97 108 103 34 58 34 72 83 50 53 54 34 125))
+            (u8-of (list 123 125)) (u8-of nil) 1 8191 8 99 0) 25))
+      (cons "the module's flag 2 permits an empty payload"
+        (fx=
+          (jwt/jwt-encode-compact-check (u8-of (list 123 34 97 108 103 34 58 34 72 83 50 53 54 34 125)) (u8-of nil)
+            (u8-of (list 0)) 2 8191 8 99 0) 24))
+      (cons "a token is not written before the buffer"
+        (fx=
+          (jwt/jwt-encode-compact-check (u8-of (list 123 34 97 108 103 34 58 34 72 83 50 53 54 34 125))
+            (u8-of (list 123 125)) (u8-of (list 0)) 0 8191 8 99 -1) -5))
+      (cons "a token as long as its limit is read"
+        (let (((s !u8-vec)
+               (jwt/jwt-validate-into (u8-of (list 46 65 81 46 65 81)) 0 6 0 8191 6 64 64 8 (u8-vec-make 16 0))))
+          (fx= (jwt/jwt-scratch-rc s) -8)))
+      (cons "an empty header" (fx= (encode-code nil (list 1) (list 1) 99) -8))
+      (cons "the module refuses an empty signature without its flag"
+        (fx= (encode-code (list 123 34 97 108 103 34 58 34 72 83 50 53 54 34 125) (list 1) nil 99) -9))
+      (cons "the module refuses an empty payload without its flag"
+        (fx= (encode-code (list 123 34 97 108 103 34 58 34 72 83 50 53 54 34 125) nil (list 1) 99) -10))
+      (cons "a token may fill the buffer"
+        (and (fx= (encode-code (list 123 34 97 108 103 34 58 34 72 83 50 53 54 34 125) (list 123 125) (list 0) 27)
+               27)
+             (fx= (encode-code (list 123 34 97 108 103 34 58 34 72 83 50 53 54 34 125) (list 123 125) (list 0) 26)
+               -5)))
+      (cons "the module's limit of 16 MiB is for JSON payloads only" (fx= (large-token-code 42 22369623 0) -2))
+      (cons "the module takes a JSON payload of 16 MiB" (fx= (large-token-code 42 22369622 4) -2))
+      (cons "a JSON payload of 16 MiB gets enough work space" (fx= (large-token-code 65 22369622 4) -12))
+      (cons "the module refuses a JSON payload over 16 MiB" (fx= (large-token-code 42 22369623 4) -11))
+      (cons "an empty header leaves the buffer clean"
+        (let (((s !u8-vec) (jwt/jwt-validate-into (u8-of (list 46 46)) 0 2 0 8191 64 64 64 8 (u8-vec-make 16 0))))
+          (and (fx= (jwt/jwt-scratch-rc s) -8) (u8-all-zero? s 1 16))))
+      (cons "a token longer than its limit"
+        (let (((s !u8-vec)
+               (jwt/jwt-validate-into (u8-of (list 46 65 81 46 65 81)) 0 6 0 8191 5 64 64 8 (u8-vec-make 16 0))))
+          (fx= (jwt/jwt-scratch-rc s) -11)))
+      (cons "the module takes a high limit for the header"
+        (jwt/jwt-valid?
+          (u8-of (list 101 121 74 104 98 71 99 105 79 105 74 73 85 122 73 49 78 105 74 57 46 101 51 48 46 65 65)) 0
+          27 0 8191 4096 100000000 4096 16)))))
+
+;; Offsets above 0 in functions that no table asks.
+(def- edge-offsets () -> str
+  (wrong-check
+    (list
+      (cons "base64url text starts at its offset"
+        (match (jwt/b64url-decode-checked (shifted 10 (u8-str "AQID")) 10 14)
+          ((res/Ok d) (same-bytes? d (list 1 2 3) 0))
+          ((res/Err _) nil)))
+      (cons "bytes to encode start at their offset"
+        (let ((src (u8-of (list 9 9 1 2 3))))
+          (and (same-vec? (jwt/b64url-encode-into src 2 5 (u8-vec-make 4 170) 0) (u8-str "AQID"))
+               (fx= (jwt/b64url-encode-check src 2 5 14 10) 4) (fx= (jwt/b64url-encode-check src 2 5 13 10) -5)
+               (match (jwt/b64url-encode-checked src 2 5) ((res/Ok e) (same-vec? e (u8-str "AQID"))) ((res/Err _) nil)))))
+      (cons "a dot in front of a token is not its own"
+        (match (jwt/jwt-split-compact (u8-of (list 46 97 46 98 46 99)) 1 6)
+          ((jwt/JwtSplitRes d1 d2 e) (and (fx= d1 2) (fx= d2 4) (fx= e 0)))))
+      (cons "a token starts at its offset"
+        (let* ((b (shifted 10 (u8-str "eyJhbGciOiJIUzI1NiJ9.e30.AA")))
+               (rc (jwt/jwt-validate-compact (u8-str "eyJhbGciOiJIUzI1NiJ9.e30.AA") 0 27 0 8191 4096 1024 4096 16))
+               ((s !u8-vec) (jwt/jwt-validate-into b 10 27 0 8191 4096 1024 4096 16 (u8-vec-make 64 0))))
+          (and (fx>= rc 0) (fx= (jwt/jwt-validate-compact b 10 27 0 8191 4096 1024 4096 16) rc)
+               (fx= (jwt/jwt-scratch-rc s) rc) (jwt/jwt-valid? b 10 27 0 8191 4096 1024 4096 16)
+               (res/ok-p (jwt/jwt-validate-checked b 10 27 0 8191 4096 1024 4096 16)))))
+      (cons "a token is written at its offset"
+        (same-vec?
+          (jwt/jwt-encode-compact-into (u8-str "{\"alg\":\"HS256\"}") (u8-str "{}") (u8-of (list 0)) 0 8191 8
+            (u8-vec-make 37 170) 10) (shifted 10 (u8-str "eyJhbGciOiJIUzI1NiJ9.e30.AA")))))))
+
+;; The first wrong edge, or "".
+(def- wrong-edge () -> str
+  (all-texts
+    (list (edge-utf-8) (edge-compact-tokens) (edge-dots-of-a-compact-token) (edge-json-objects) (edge-checks) (edge-offsets))))
+
 (def- test-json-utf8-and-into () -> bool
   (let* ((p (u8-str "{\"a\":\"ok\\uD83D\\uDE00\\n\\t\\\"\\\\\\/\\b\\f\\r\"}"))
          (s (u8-of (list 1 2 3)))
@@ -257,4 +408,5 @@
     ((not (test-rfc7515-and-framing)) (error "jwt_checked_test: rfc7515/framing failed"))
     ((not (test-alg-and-cve)) (error "jwt_checked_test: alg/cve failed"))
     ((not (test-json-utf8-and-into)) (error "jwt_checked_test: json/utf8/into failed"))
+    ((not (equal (wrong-edge) "")) (error (cat "jwt_checked_test: " (wrong-edge))))
     (t "JWT_CHECKED_OK ALL_TESTS_PASSED")))

@@ -100,6 +100,9 @@
   (assert-true (not (sm/swiss-ctrl-msb? 127)) "ctrl-msb? false for FULL 127")
   (assert-true (sm/swiss-ctrl-msb? 128) "ctrl-msb? true for EMPTY 128")
   (assert-true (sm/swiss-ctrl-msb? 254) "ctrl-msb? true for DELETED 254")
+  ;; The two sentinels are part of the arena layout.
+  (assert-eq (sm/CTRL-EMPTY) 128 "EMPTY is 0x80")
+  (assert-eq (sm/CTRL-DELETED) 254 "DELETED is 0xFE")
   (assert-eq (sm/swiss-mask16-clear-lsb 0) 0 "clear-lsb 0 -> 0")
   (assert-eq (sm/swiss-mask16-clear-lsb 1) 0 "clear-lsb 1 -> 0")
   (assert-eq (sm/swiss-mask16-clear-lsb 40) 32 "clear-lsb 0b101000 -> 0b100000")

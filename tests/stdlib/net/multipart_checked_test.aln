@@ -6,6 +6,7 @@
 ;;; (https://github.com/anthropics/rattle, Anthropic PBC, Apache-2.0).
 
 (import multipart_checked :as mp)
+(import checked_tables.rows :only (wrong-row wrong-check all-texts shifted same-bytes? same-vec? slots?))
 
 (def- str-to-u8-loop ((out !u8-vec) (s str) (i i64) (n i64)) -> !u8-vec
   (if (fx>= i n) out (str-to-u8-loop (u8-vec-set out i (byte s i)) s (fx+ i 1) n)))
@@ -314,6 +315,89 @@
         d1
         (and ok (fx= rc -14) kept)))))
 
+;; Limits and edges. The answers come from RFC 2046 and RFC 7578 and, where a row says so, from the module's own rules in
+;; the header of multipart_checked.aln. The limits on parts and bytes are arguments.
+
+;; Bodies with boundary B and parts of at most 4 bytes.
+(def- edge-bodies-with-boundary-b-and-parts-of-at-most-4-bytes () -> str
+  (wrong-row
+    (list
+      (vec "one part"
+        (list 45 45 66 13 10 67 111 110 116 101 110 116 45 68 105 115 112 111 115 105 116 105 111 110 58 32 102 111
+              114 109 45 100 97 116 97 59 32 110 97 109 101 61 34 97 34 13 10 13 10 104 105 13 10 45 45 66 45 45 13
+              10)
+        60)
+      (vec "a bare LF after a boundary" (list 45 45 66 10) -5)
+      (vec "a header that ends in a bare CR" (list 45 45 66 13 10 88 58 32 49 13) -5)
+      (vec "a bare CR in front of the body"
+        (list 45 45 66 13 10 88 58 32 49 13 10 13 104 105 13 10 45 45 66 45 45 13 10)
+        -5)
+      (vec "a header line that ends in a bare LF"
+        (list 45 45 66 13 10 88 58 32 49 10 13 10 104 105 13 10 45 45 66 45 45 13 10)
+        -5)
+      (vec "a part at the limit, without an end"
+        (list 45 45 66 13 10 67 111 110 116 101 110 116 45 68 105 115 112 111 115 105 116 105 111 110 58 32 102 111
+              114 109 45 100 97 116 97 59 32 110 97 109 101 61 34 97 34 13 10 13 10 104 101 108 108)
+        -4)
+      (vec "a part over the limit, without an end"
+        (list 45 45 66 13 10 67 111 110 116 101 110 116 45 68 105 115 112 111 115 105 116 105 111 110 58 32 102 111
+              114 109 45 100 97 116 97 59 32 110 97 109 101 61 34 97 34 13 10 13 10 104 101 108 108 111)
+        -12)
+      (vec "the module refuses a transfer encoding, here in front of the disposition"
+        (list 45 45 66 13 10 67 111 110 116 101 110 116 45 84 114 97 110 115 102 101 114 45 69 110 99 111 100 105
+              110 103 58 32 98 97 115 101 54 52 13 10 67 111 110 116 101 110 116 45 68 105 115 112 111 115 105 116
+              105 111 110 58 32 102 111 114 109 45 100 97 116 97 59 32 110 97 109 101 61 34 97 34 13 10 13 10 104
+              105 13 10 45 45 66 45 45 13 10)
+        -13))
+    (lambda ((b u8-vec) (s i64)) -> i64 (mp/mp-validate b s (fx- (u8-vec-len b) s) (u8-str "B") 0 16 4096 4 64))))
+
+;; The remaining edges, one check each.
+(def- edge-checks () -> str
+  (wrong-check
+    (list
+      (cons "boundary characters" (and (mp/mp-bchar? 57) (mp/mp-bchar? 90) (mp/mp-bchar? 95) (mp/mp-bchar? 122)))
+      (cons "; @ [ and { are no boundary characters"
+        (not (or (mp/mp-bchar? 59) (mp/mp-bchar? 64) (mp/mp-bchar? 91) (mp/mp-bchar? 123))))
+      (cons "the other boundary characters, a space among them"
+        (and (mp/mp-bchar? 32) (mp/mp-bchar? 39) (mp/mp-bchar? 40) (mp/mp-bchar? 41) (mp/mp-bchar? 43)
+             (mp/mp-bchar? 44) (mp/mp-bchar? 45) (mp/mp-bchar? 46) (mp/mp-bchar? 47) (mp/mp-bchar? 58) (mp/mp-bchar? 61)
+             (mp/mp-bchar? 63)))
+      (cons "% * < and > are no boundary characters"
+        (not (or (mp/mp-bchar? 37) (mp/mp-bchar? 42) (mp/mp-bchar? 60) (mp/mp-bchar? 62))))
+      (cons "a space may stand inside a boundary, but not at its end"
+        (and (mp/mp-boundary-valid? (u8-str "a b") 0 3) (not (mp/mp-boundary-valid? (u8-str "a b") 0 2))))
+      (cons "a boundary is not empty" (fx= (mp/mp-encode-close-check (u8-of nil) 64 0) -14)))))
+
+;; Offsets above 0 in functions that no table asks.
+(def- edge-offsets () -> str
+  (wrong-check
+    (list
+      (cons "a content type starts at its offset"
+        (let ((ct (shifted 10 (u8-str "multipart/form-data; boundary=B"))))
+          (and (fx= (mp/mp-extract-boundary-len ct 10 31) 1)
+               (same-bytes? (mp/mp-extract-boundary-into ct 10 31 (u8-vec-make 1 170) 0) (list 66) 0))))
+      (cons "a body starts at its offset"
+        (let* ((b (shifted 10 (u8-str "--B\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nhi\r\n--B--\r\n")))
+               (bnd (u8-str "B"))
+               ((p !i64-vec) (mp/mp-index-parts-into b 10 60 bnd 0 1 4096 4 64 (i64-vec-make 8 7)))
+               ((m !i64-vec) (mp/mp-parse-into b 10 60 bnd 0 1 4096 4 64 (i64-vec-make 16 7))))
+          (and (mp/mp-valid? b 10 60 bnd 0 1 4096 4 64) (fx= (mp/mp-index-parts-check b 10 60 bnd 0 1 4096 4 64 8) 60)
+               (fx= (mp/mp-meta-rc m) 60) (not (slots? p 0 -1)))))
+      (cons "the body of a part is read at its offset"
+        (let ((bnd (u8-str "B")) (nm (u8-str "a")) (e (u8-str "")) (hi (u8-str "xxhi")))
+          (and (same-vec? (mp/mp-encode-part-into bnd nm e e hi 2 2 (u8-vec-make 53 170) 0)
+                 (mp/mp-encode-part-into bnd nm e e (u8-str "hi") 0 2 (u8-vec-make 53 170) 0))
+               (fx= (mp/mp-encode-part-check bnd nm e e hi 2 2 63 10) 53)
+               (fx= (mp/mp-encode-part-check bnd nm e e hi 3 2 63 10) -14)
+               (fx= (mp/mp-encode-part-check bnd nm e e hi 2 2 62 10) -14))))
+      (cons "the last boundary has to fit behind the offset"
+        (and (fx= (mp/mp-encode-close-check (u8-str "B") 17 10) 7)
+             (fx= (mp/mp-encode-close-check (u8-str "B") 16 10) -14))))))
+
+;; The first wrong edge, or "".
+(def- wrong-edge () -> str
+  (all-texts (list (edge-bodies-with-boundary-b-and-parts-of-at-most-4-bytes) (edge-checks) (edge-offsets))))
+
 ;; 5. Round-3 regressions: 64-byte delimiter transport padding cap (O(1)) & O(1) encoder dst-cap check before body scan.
 (def- test-round3-delim-lws-and-o1-enc-cap () -> bool
   (let* ((bnd (u8-str "B"))
@@ -347,4 +431,5 @@
     ((not (test-indexing-encoders-and-spin)) (error "multipart_checked_test: indexing/encoders/spin failed"))
     ((not (test-round2-table-clear-and-bounded-scan)) (error "multipart_checked_test: round2 regressions failed"))
     ((not (test-round3-delim-lws-and-o1-enc-cap)) (error "multipart_checked_test: round3 regressions failed"))
+    ((not (equal (wrong-edge) "")) (error (cat "multipart_checked_test: " (wrong-edge))))
     (t "MULTIPART_CHECKED_OK ALL_TESTS_PASSED")))

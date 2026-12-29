@@ -11,6 +11,7 @@
 (import wasm_bin :as wb)
 (import http.hpack :as hp)
 (import http.http2_frame :as h2f)
+(import checked_tables.rows :only (wrong-row wrong-check all-texts from behind same-bytes?))
 
 ;; Compare `u8-vec[0..n)` byte-for-byte against Alien byte string `s`.
 (def- u8-eq-str-loop ((v u8-vec) (s str) (i i64) (n i64)) -> bool
@@ -618,6 +619,44 @@
       (fx= (hc/h2spanres-err (hc/h2-validate-frame-payload b12 0 -1 0 0 1)) 6)
       (fx= (hc/h2spanres-err (hc/h2-validate-frame-payload b12 0 4 0 0 2147483648)) 6))))
 
+;; Limits and edges. The answers come from RFC 7541 and the WebAssembly binary format and, where a row says so, from the
+;; module's own rules.
+
+;; HPACK integers with a prefix of 1 bit.
+(def- edge-hpack-integers-with-a-prefix-of-1-bit () -> str
+  (wrong-row
+    (list
+      (vec "2^32 - 1" (list 1 254 255 255 255 15) 6)
+      (vec "the module refuses 2^32" (list 1 255 255 255 255 15) -2))
+    (lambda ((b u8-vec) (s i64)) -> i64 (from s (hc/hpackintres-next (hc/hpack-read-int b s (u8-vec-len b) 1))))))
+
+;; The remaining edges, one check each.
+(def- edge-checks () -> str
+  (wrong-check
+    (list
+      (cons "the first version of Wasm has no data count"
+        (and (fx= (wc/wasm-sec-rank 12 t) -1) (fx> (wc/wasm-sec-rank 12 nil) 0)))
+      (cons "the data count stands between the elements and the code"
+        (and (fx< (wc/wasm-sec-rank 9 nil) (wc/wasm-sec-rank 12 nil))
+             (fx< (wc/wasm-sec-rank 12 nil) (wc/wasm-sec-rank 10 nil))))
+      (cons "the module refuses a third table update in front of a header block (RFC 7541, 4.2 has a sender send at most two)"
+        (and (hc/hpackdynstep-ok (hc/hpack-step-dyn-state nil 1 0 7 0))
+             (not (hc/hpackdynstep-ok (hc/hpack-step-dyn-state nil 2 0 7 0))))))))
+
+;; Offsets above 0 in functions that no table asks.
+(def- edge-offsets () -> str
+  (wrong-check
+    (list
+      (cons "a padded payload starts at its offset"
+        (match (hc/h2-unpad-span (behind 10 (list 1 65 66 0)) 10 4 8 0)
+          ((hc/H2SpanRes p n e) (and (fx= p 11) (fx= n 2) (fx= e 0)))))
+      (cons "the header of a Wasm module is written at its offset"
+        (same-bytes? (wc/write-wasm-header (u8-vec-make 9 170) 1) (list 170 0 97 115 109 1 0 0 0) 0)))))
+
+;; The first wrong edge, or "".
+(def- wrong-edge () -> str
+  (all-texts (list (edge-hpack-integers-with-a-prefix-of-1-bit) (edge-checks) (edge-offsets))))
+
 ;; Verify HTTP/2 frame header, R-bit masking, padding, and differential parity with `lib/http/http2_frame.aln`.
 (def- test-h2-frames () -> bool
   (let* ((pay-pad-ok (u8-from-list (list 3 65 66 67 0 0 0)))
@@ -675,4 +714,5 @@
     ((not (test-wasm-envelope)) (error "FAIL: wasm header & section envelope"))
     ((not (test-hpack-int-and-dyn)) (error "FAIL: hpack prefix int & dyn-table"))
     ((not (test-h2-frames)) (error "FAIL: http2 frame hdr & padding"))
+    ((not (equal (wrong-edge) "")) (error (cat "wire_checked_test: " (wrong-edge))))
     (t "WIRE_CHECKED_OK wasm+hpack+h2 ALL_TESTS_PASSED")))

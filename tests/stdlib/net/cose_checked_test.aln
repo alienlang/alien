@@ -5,6 +5,7 @@
 ;;; (https://github.com/anthropics/rattle, Anthropic PBC, Apache-2.0).
 
 (import cose_checked :as cose)
+(import checked_tables.rows :only (wrong-row wrong-check all-texts bytes-of behind rep same-bytes? slots?))
 
 (def- u8-list-loop ((out !u8-vec) (xs (list i64)) (i i64)) -> !u8-vec
   (if (null xs) out (u8-list-loop (u8-vec-set out i (car xs)) (cdr xs) (fx+ i 1))))
@@ -348,6 +349,113 @@
            (ok (or (fx= rc bn) (and (fx>= rc -13) (fx<= rc -1)))))
       (if ok (cose-lcg-mut-loop (fx- k 1) s3n s1 m0) nil))))
 
+;; Limits and edges. The answers come from RFC 9052, RFC 9053, RFC 8230 and, where a row says so, from the module's own
+;; rules in the header of cose_checked.aln.
+
+;; True when COSE_Sign1 answers rc for n zero bytes and clears the rest of its result buffer.
+(def- refused-with? ((n i64) (flags i64) (algs i64) (max-payload i64) (rc i64)) -> bool
+  (let* ((b (u8-vec-make n 0))
+         ((m !i64-vec) (cose/cose-validate-sign1-into b 0 n flags algs max-payload (i64-vec-make 14 7))))
+    (and (fx= (i64-vec-ref m 0) rc) (slots? m 1 -1))))
+
+;; COSE_Mac0.
+(def- edge-cose-mac0 () -> str
+  (wrong-row
+    (list
+      (vec "HMAC 256/256" (append (list 132 67 161 1 5 160 65 0 88 32) (rep 0 32 nil)) 42)
+      (vec "PS512 is no MAC" (append (list 132 68 161 1 56 38 160 65 0 88 32) (rep 0 32 nil)) -9))
+    (lambda ((b u8-vec) (s i64)) -> i64 (cose/cose-validate-mac0 b s (fx- (u8-vec-len b) s) 0 1023 1024))))
+
+;; COSE_Sign1.
+(def- edge-cose-sign1 () -> str
+  (wrong-row
+    (list
+      (vec "ES256 with a content type" (append (list 132 69 162 1 38 3 0 160 65 0 88 64) (rep 0 64 nil)) 76)
+      (vec "a key id in front of a content type"
+        (append (list 132 70 162 1 38 4 65 1 161 3 0 65 0 88 64) (rep 0 64 nil))
+        79)
+      (vec "a content type in front of a key id"
+        (append (list 132 69 162 1 38 3 0 161 4 65 1 65 0 88 64) (rep 0 64 nil))
+        79)
+      (vec "the module refuses the content type in both headers, after a key id"
+        (append (list 132 72 163 1 38 3 0 4 65 1 161 3 0 65 0 88 64) (rep 0 64 nil))
+        -7)
+      (vec "a content type that is cut off" (list 132 67 161 1 38 161 3 98 97) -2)
+      (vec "the module refuses the content type in both headers"
+        (append (list 132 69 162 1 38 3 0 161 3 0 65 0 88 64) (rep 0 64 nil))
+        -7)
+      (vec "the module refuses the key id in both headers"
+        (append (list 132 70 162 1 38 4 65 1 161 4 65 1 65 0 88 64) (rep 0 64 nil))
+        -7)
+      (vec "the module refuses the key id in both headers before it sees that the second is cut off" (list 132 70 162 1 38 4 65 1 161 4 65) -7))
+    (lambda ((b u8-vec) (s i64)) -> i64 (cose/cose-validate-sign1 b s (fx- (u8-vec-len b) s) 0 1023 1024))))
+
+;; The remaining edges, one check each.
+(def- edge-checks () -> str
+  (wrong-check
+    (list
+      (cons "an empty input is cut off" (refused-with? 0 0 1023 1024 -2))
+      (cons "the module's flags are 0 to 15"
+        (and (refused-with? 0 15 1023 1024 -2) (refused-with? 0 -1 1023 1024 -1)
+             (refused-with? 0 16 1023 1024 -1)))
+      (cons "the module's algorithm masks are 1 to 1023"
+        (and (refused-with? 0 0 1 1024 -2) (refused-with? 0 0 0 1024 -1) (refused-with? 0 0 1024 1024 -1)))
+      (cons "the module takes payload limits of 0 to 16 MiB"
+        (and (refused-with? 0 0 1023 0 -2) (refused-with? 0 0 1023 16777216 -2) (refused-with? 0 0 1023 -1 -1)
+             (refused-with? 0 0 1023 16777217 -1)))
+      (cons "the module refuses a message over 16 MiB" (refused-with? 16777217 0 1023 1024 -1))
+      (cons "a message without a tag is not tagged"
+        (let (((m !i64-vec)
+               (cose/cose-validate-mac0-into (u8-of (append (list 132 67 161 1 5 160 65 0 88 32) (rep 0 32 nil))) 0
+                 42 0 1023 1024 (i64-vec-make 14 7))))
+          (and (fx= (i64-vec-ref m 0) 42) (fx= (i64-vec-ref m 1) 17) (fx= (i64-vec-ref m 2) 0))))
+      (cons "a bad offset writes nothing"
+        (let ((e (u8-of nil)))
+          (same-bytes? (cose/cose-encode-mac-structure-into e 16 0 e 0 0 e 0 0 (u8-vec-make 32 170) 0)
+            (rep 170 32 nil) 0)))
+      (cons "for RSA-PSS the module takes signatures of 256 to 512 bytes"
+        (and (not (cose/cose-alg-sig-len-ok? -38 255)) (cose/cose-alg-sig-len-ok? -38 256)
+             (cose/cose-alg-sig-len-ok? -38 512)))
+      (cons "the module refuses a protected header over 16 MiB"
+        (fx= (cose/cose-encode-mac-structure-size 16777217 0 0) -14))
+      (cons "the CBOR prefix with the length of a protected header of 16 MiB has 5 bytes"
+        (fx= (cose/cose-encode-mac-structure-size 16777216 0 0) 16777229)))))
+
+;; Offsets above 0 in functions that no table asks.
+(def- edge-offsets () -> str
+  (wrong-check
+    (list
+      (cons "a message starts at its offset"
+        (let* ((s1 (behind 10 (append (list 132 69 162 1 38 3 0 160 65 0 88 64) (rep 0 64 nil))))
+               (m0 (behind 10 (append (list 132 67 161 1 5 160 65 0 88 32) (rep 0 32 nil))))
+               ((m !i64-vec) (cose/cose-validate-mac0-into m0 10 42 0 1023 1024 (i64-vec-make 14 7))))
+          (and (cose/cose-sign1-valid? s1 10 76 0 1023 1024) (cose/cose-mac0-valid? m0 10 42 0 1023 1024)
+               (fx= (cose/cose-validate-mac0 m0 10 42 0 1023 1024) 42) (fx= (i64-vec-ref m 0) 42))))
+      (cons "the parts of Sig_structure are read, and it is written, at the offsets"
+        (same-bytes?
+          (cose/cose-encode-sig-structure-into (bytes-of (list 9 160)) 1 1 (bytes-of (list 9 9 5)) 2 1
+            (bytes-of (list 9 9 9 6)) 3 1 (u8-vec-make 20 170) 2)
+          (list 170 170 132 106 83 105 103 110 97 116 117 114 101 49 65 160 65 5 65 6) 0))
+      (cons "the parts of MAC_structure are read, and it is written, at the offsets"
+        (same-bytes?
+          (cose/cose-encode-mac-structure-into (bytes-of (list 9 160)) 1 1 (bytes-of (list 9 9 5)) 2 1
+            (bytes-of (list 9 9 9 6)) 3 1 (u8-vec-make 14 170) 2)
+          (list 170 170 132 100 77 65 67 48 65 160 65 5 65 6) 0))
+      (cons "the parts of COSE_Sign1 are read, and it is written, at the offsets"
+        (same-bytes?
+          (cose/cose-encode-sign1-into nil -7 (bytes-of (list 9 1)) 1 1 nil (bytes-of (list 9 9 0)) 2 1
+            (bytes-of (append (list 9 9 9) (rep 3 64 nil))) 3 64 (u8-vec-make 79 170) 2)
+          (append (list 170 170 132 67 161 1 38 161 4 65 1 65 0 88 64) (rep 3 64 nil)) 0))
+      (cons "the parts of COSE_Mac0 are read, and it is written, at the offsets"
+        (same-bytes?
+          (cose/cose-encode-mac0-into nil 5 (bytes-of (list 9 1)) 1 1 nil (bytes-of (list 9 9 0)) 2 1
+            (bytes-of (append (list 9 9 9) (rep 3 32 nil))) 3 32 (u8-vec-make 47 170) 2)
+          (append (list 170 170 132 67 161 1 5 161 4 65 1 65 0 88 32) (rep 3 32 nil)) 0)))))
+
+;; The first wrong edge, or "".
+(def- wrong-edge () -> str
+  (all-texts (list (edge-cose-mac0) (edge-cose-sign1) (edge-checks) (edge-offsets))))
+
 ;; Wave 2 hostile-input CVE suite: full alg confusion matrix, unmasked crit abuse, non-canonical CBOR,
 ;; sig/MAC off-by-1 matrix, asserted header flips + full-message truncations, and 300 crash/rc-bounds mutations.
 (def- test-hostile-cve-and-mutations () -> bool
@@ -432,4 +540,5 @@
     ((not (test-encoders-and-spin)) (error "cose_checked_test: encoders/spin failed"))
     ((not (test-mac0-16m-cap-and-linear-merge)) (error "cose_checked_test: mac0/16m-cap/merge failed"))
     ((not (test-hostile-cve-and-mutations)) (error "cose_checked_test: hostile CVE/mutations failed"))
+    ((not (equal (wrong-edge) "")) (error (cat "cose_checked_test: " (wrong-edge))))
     (t "COSE_CHECKED_OK ALL_TESTS_PASSED")))

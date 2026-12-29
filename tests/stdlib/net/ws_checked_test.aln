@@ -8,6 +8,7 @@
 (import ws_checked :as wc)
 (import websocket :as ws)
 (import acr_ws_wire :as wsw)
+(import checked_tables.rows :only (wrong-check all-texts bytes-of behind same-bytes?))
 
 ;; Convert byte string to `u8-vec`.
 (def- str->u8 ((s str)) -> u8-vec
@@ -221,6 +222,34 @@
     (let ((st1 (fxand (fx+ (fx* st 1103515245) 12345) 2147483647)))
       (fill-rand-buf (u8-vec-set v i (fxand (fxshr st1 8) 255)) (fx+ i 1) n st1))))
 
+;; Limits and edges. The answers come from RFC 6455 and RFC 3629.
+
+;; The remaining edges, one check each.
+(def- edge-checks () -> str
+  (wrong-check
+    (list
+      (cons "8, 9 and 10 are the assigned control opcodes, 11 is reserved"
+        (and (not (wc/ws-control-opcode? 7)) (wc/ws-control-opcode? 8) (wc/ws-control-opcode? 9)
+             (wc/ws-control-opcode? 10) (not (wc/ws-control-opcode? 11))))
+      (cons "U+0000 is valid text" (wc/ws-utf8-valid? (u8-from-list (list 0)) 0 1)))))
+
+;; Offsets above 0 in functions that no table asks.
+(def- edge-offsets () -> str
+  (wrong-check
+    (list
+      (cons "text starts at its offset" (wc/ws-utf8-valid? (behind 10 (list 97)) 10 1))
+      (cons "the payload of CLOSE starts at its offset"
+        (match (wc/ws-validate-close-payload (behind 10 (list 3 232 97)) 10 3)
+          ((wc/WsCloseRes c p n e) (and (fx= c 1000) (fx= p 12) (fx= n 1) (fx= e 0)))))
+      (cons "a frame starts at its offset"
+        (fx= (wc/wshdrres-err (wc/ws-validate-frame (behind 10 (list 136 2 3 232)) 10 14 nil t 0 65536)) 0))
+      (cons "a payload is read, and the masked one is written, at the offset"
+        (same-bytes? (wc/ws-xor-mask-u8 (u8-vec-make 3 170) 1 (bytes-of (list 9 9 97 98)) 2 2 1 2 3 4) (list 170 96 96) 0)))))
+
+;; The first wrong edge, or "".
+(def- wrong-edge () -> str
+  (all-texts (list (edge-checks) (edge-offsets))))
+
 (def- fuzz-ws-loop ((i i64) (st i64)) -> bool
   (if (fx>= i 2000)
     t
@@ -255,4 +284,5 @@
     ((not (test-hostile-frames)) (error "ws_checked_test: hostile frames failed"))
     ((not (test-masking-parity)) (error "ws_checked_test: masking parity failed"))
     ((not (fuzz-ws-loop 0 987654)) (error "ws_checked_test: fuzz differential parity failed"))
+    ((not (equal (wrong-edge) "")) (error (cat "ws_checked_test: " (wrong-edge))))
     (t "WS_CHECKED_OK ALL_TESTS_PASSED")))
