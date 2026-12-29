@@ -2209,8 +2209,10 @@
              (if (not (car r)) (cons t lmod-sx)
                (cons t (cons (car lmod-sx) (cons (nth 1 lmod-sx) (append (cdr r) (collect-extra-lfns lfns hmap nil)))))))))))
 
-  (def emit-native-lean-cert ((arch str) (hmod-sx any) (lmod-sx any) (meta-sx any) (mir-sx any)
-                              (hmod-sha str) (lmod-sha str) (art-sha str)) -> any
+  ;; Build the ABI name and the shared declaration and witness fragments.
+  ;; Each caller supplies its own imports and proof obligations and joins once.
+  (def- prepare-native-lean-cert ((arch str) (hmod-sx any) (lmod-sx any) (meta-sx any) (mir-sx any)
+                                  (hmod-sha str) (lmod-sha str) (art-sha str)) -> any
     (let ((al-r (align-lmod-order hmod-sx lmod-sx)))
       (if (not (car al-r))
         al-r
@@ -2235,11 +2237,8 @@
             ((not (car opt-r)) opt-r)
             ((not (car mir-r)) mir-r)
             (t
-             (cons t
-               (cat
-                 "import TvSemantics\nimport TvStage1\nimport TvStage2\nimport TvCompose\n\n"
-                 "open AlienTV\n\n"
-                 "set_option maxRecDepth 131072\nset_option maxHeartbeats 1600000\n\n"
+             (cons t (cons abi-nm
+               (list
                  "def certHmodSha256 : String := " (lean-str hmod-sha) "\n"
                  "def certLmodSha256 : String := " (lean-str lmod-sha) "\n"
                  "def certArtifactSha256 : String := " (lean-str art-sha) "\n\n"
@@ -2247,55 +2246,43 @@
                  (emit-split-mod-lean "tv_opt_fn_" "AirFn" "certOptMod" "AirMod" (cdr opt-r))
                  (emit-split-mod-lean "tv_mir_fn_" "MirFn" "certMirMod" "MirMod" (cdr mir-r))
                  "def certS1Wit : Stage1Witness :=\n  " s1-wit "\n\n"
-                 "def certS2Wit : Stage2Witness :=\n  " (emit-s2-wit-lean lfns) "\n\n"
+                 "def certS2Wit : Stage2Witness :=\n  " (emit-s2-wit-lean lfns) "\n\n")))))))))
+
+  (def emit-native-lean-cert ((arch str) (hmod-sx any) (lmod-sx any) (meta-sx any) (mir-sx any)
+                              (hmod-sha str) (lmod-sha str) (art-sha str)) -> any
+    (let ((prep (prepare-native-lean-cert arch hmod-sx lmod-sx meta-sx mir-sx hmod-sha lmod-sha art-sha)))
+      (if (not (car prep)) prep
+        (let ((abi-nm (car (cdr prep))))
+          (cons t
+            (string-join
+              (append
+                (list "import TvSemantics\nimport TvStage1\nimport TvStage2\nimport TvCompose\n\n"
+                      "open AlienTV\n\n"
+                      "set_option maxRecDepth 131072\nset_option maxHeartbeats 1600000\n\n")
+                (cdr (cdr prep))
+                (list
                  "theorem tv_stage1_ok : checkStage1Mod certSrcMod certOptMod certS1Wit = true := by decide +kernel\n"
                  "theorem tv_stage2_ok : checkStage2Mod certOptMod certMirMod " abi-nm " certS2Wit = true := by decide +kernel\n\n"
                  "theorem tv_cert_main : AlienTV.RefinesModH2Mir certSrcMod certMirMod " abi-nm " :=\n"
                  "  source_to_mir_sound certSrcMod certOptMod certMirMod " abi-nm " certS1Wit certS2Wit tv_stage1_ok tv_stage2_ok\n\n"
                  "#print axioms tv_stage1_ok\n"
                  "#print axioms tv_stage2_ok\n"
-                 "#print axioms tv_cert_main\n"))))))))
+                 "#print axioms tv_cert_main\n")) ""))))))
 
   ;; Emit UNCONDITIONAL ELF64 `ET_REL` `.o` `TvCert.lean` (`--lib --out-obj` on x86-64 & AArch64).
   (def emit-elf-obj-lean-cert ((arch str) (hmod-sx any) (lmod-sx any) (meta-sx any) (mir-sx any)
                                (elf any) (exps any) (req-lbls (list str)) (hmod-sha str) (lmod-sha str) (art-sha str)) -> any
-    (let ((al-r (align-lmod-order hmod-sx lmod-sx)))
-      (if (not (car al-r))
-        al-r
-        (let* ((lmod-al (cdr al-r))
-               (abi-nm (if (equal arch "aarch64") "AlienTV.a64Abi" "AlienTV.x64Abi"))
-               (flm-cl (if (pairp meta-sx) (assoc-cl 'fn-lbl-map (cdr meta-sx)) nil))
-               (flm (if (pairp flm-cl) (flm-to-map (cdr flm-cl) (map)) (map)))
-               (lbl2fn (if (pairp flm-cl) (invert-str-map (cdr flm-cl) (map)) (map)))
-               (mir-fns (cond
-                          ((and (pairp mir-sx) (eq (car mir-sx) 'xa-air-a64-mir-dump) (pairp (cdr (cdr (cdr (cdr mir-sx)))))) (nth 4 mir-sx))
-                          ((and (pairp mir-sx) (pairp (cdr (cdr (cdr (cdr mir-sx)))))) (nth 4 mir-sx))
-                          (t nil)))
-               (mir-m (index-mir-by-lbl mir-fns (map)))
-               (lfns (mod-funcs-loop (cdr (cdr lmod-al)) nil))
-               (ar-m (build-arity-map lfns (map)))
-               (src-r (conv-air-mod-fns-lean hmod-sx (map)))
-               (opt-r (conv-air-mod-fns-lean lmod-al (map)))
-               (mir-r (conv-mir-fns-loop lfns flm lbl2fn ar-m mir-m arch nil))
-               (s1-wit (emit-s1-wit-lean hmod-sx lmod-al)))
-          (cond
-            ((not (car src-r)) src-r)
-            ((not (car opt-r)) opt-r)
-            ((not (car mir-r)) mir-r)
-            (t
-             (cons t
-               (cat
-                 "import TvSemantics\nimport TvStage1\nimport TvStage2\nimport TvWasmDecode\nimport TvElfObj\nimport TvCompose\n\n"
-                 "set_option maxRecDepth 131072\nset_option maxHeartbeats 1600000\n\n"
-                 "open AlienTV\n\n"
-                 "def certHmodSha256 : String := " (lean-str hmod-sha) "\n"
-                 "def certLmodSha256 : String := " (lean-str lmod-sha) "\n"
-                 "def certArtifactSha256 : String := " (lean-str art-sha) "\n\n"
-                 (emit-split-mod-lean "tv_src_fn_" "AirFn" "certSrcMod" "AirMod" (cdr src-r))
-                 (emit-split-mod-lean "tv_opt_fn_" "AirFn" "certOptMod" "AirMod" (cdr opt-r))
-                 (emit-split-mod-lean "tv_mir_fn_" "MirFn" "certMirMod" "MirMod" (cdr mir-r))
-                 "def certS1Wit : Stage1Witness :=\n  " s1-wit "\n\n"
-                 "def certS2Wit : Stage2Witness :=\n  " (emit-s2-wit-lean lfns) "\n\n"
+    (let ((prep (prepare-native-lean-cert arch hmod-sx lmod-sx meta-sx mir-sx hmod-sha lmod-sha art-sha)))
+      (if (not (car prep)) prep
+        (let ((abi-nm (car (cdr prep))))
+          (cons t
+            (string-join
+              (append
+                (list "import TvSemantics\nimport TvStage1\nimport TvStage2\nimport TvWasmDecode\nimport TvElfObj\nimport TvCompose\n\n"
+                      "set_option maxRecDepth 131072\nset_option maxHeartbeats 1600000\n\n"
+                      "open AlienTV\n\n")
+                (cdr (cdr prep))
+                (list
                  (eob/build-elf-obj-spec-lean elf exps req-lbls)
                  "theorem tv_stage1_ok : checkStage1ModSubset certSrcMod certOptMod certS1Wit = true := by decide +kernel\n"
                  "theorem tv_stage2_ok : checkStage2Mod certOptMod certMirMod " abi-nm " certS2Wit = true := by decide +kernel\n"
@@ -2305,7 +2292,7 @@
                  "#print axioms tv_stage1_ok\n"
                  "#print axioms tv_stage2_ok\n"
                  "#print axioms tv_obj_ok\n"
-                 "#print axioms tv_cert_main\n"))))))))
+                 "#print axioms tv_cert_main\n")) ""))))))
 
   ;; UNCONDITIONAL Wasm32 `TvCert.lean` Emitter (Exact `checkWasmMod = true`!)
 
