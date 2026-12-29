@@ -5,6 +5,7 @@
 (import rt_msl_common :as mc)
 (import rt_msl_dispatch :as msl)
 (import rt_msl_cpu_emu_ops :as ops)
+(import rt_msl_planner :as planner)
 (import rt_msl_qual :as qual)
 
 (extern-c x-emu-div "emu_f32_div" ((ua u32) (ub u32)) -> u32)
@@ -548,6 +549,7 @@
     ((equal name "step") (cons (test-synthetic-step-e2e rng) rng))
     ((equal name "qualification") (cons (test-qualification) rng))
     ((equal name "quantizer") (cons (test-slice-quantizer) rng))
+    ((equal name "planner") (cons (planner/check-planner) rng))
     (t (cons -1 rng))))
 
 ;; Start each separate Memcheck process at its --fast suite's RNG state, so
@@ -580,7 +582,7 @@
     (print (cat "AMPK_MSL_CPU_EMU_SMOKE_PASSED " (if (equal name "") "all" name)))
     (print (cat "AMPK_MSL_CPU_EMU_PASSED (" (if full "full" "fast")
                 ": contraction+subnormal+div200k+sqrt(" (if full "exhaustive_2^32" "2M_fast")
-                ")+embed+norm+elem+rope+kv+attn+matmul+adv+argmax+fault+step_e2e+qualification+quantizer)")))
+                ")+embed+norm+elem+rope+kv+attn+matmul+adv+argmax+fault+step_e2e+qualification+quantizer+planner)")))
   0)
 
 ;; Use the full suite by default; Memcheck can run its checks in independent processes.
@@ -591,7 +593,7 @@
          (full (equal mode "--full"))
          (smoke (equal mode "--smoke"))
          (suites (list "probes" "div" "sqrt" "embed-norm" "elem-rope" "kv-attn"
-                       "attn-wide" "matmul" "bounds" "faults" "step" "qualification" "quantizer"))
+                       "attn-wide" "matmul" "bounds" "faults" "step" "qualification" "quantizer" "planner"))
          (name (if (and smoke (fx= argc 3)) (at argv 2) ""))
          (selected (if (fx= argc 3) (list name) suites))
          (usage "usage: msl_cpu_emu [--fast|--full|--smoke [SUITE]]"))

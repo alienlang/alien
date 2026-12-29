@@ -184,6 +184,7 @@ tests/ml_mobile/msl/rt_msl_dump.aln metal_emu,fmt,size
 tests/ml_mobile/msl/rt_msl_cpu_emu_ops.aln metal_emu,fmt,size
 tests/ml_mobile/msl/rt_msl_cpu_emu.aln metal_emu,fmt,size
 tests/ml_mobile/msl/rt_msl_ftz_emu.aln metal_emu,fmt,size
+tests/ml_mobile/msl/rt_msl_planner.aln metal_emu,fmt,size
 tests/ml_mobile/msl/rt_msl_qual.aln metal_emu,fmt,size
 tests/ml_mobile/msl/rt_msl_vectors.als builds,metal_emu,metal_host
 tests/ml_mobile/msl/rt_msl_mxcsr_smoke.aln metal_emu,fmt,size
