@@ -1,0 +1,212 @@
+;;; tests/stdlib/media/gif_webp/vp8l_enc_mods/entropy.aln -- Pinned digests of VP8L code building, clustering and token emission.
+;;; The digests come from the encoder before its sorting, clustering and emission loops were rewritten.
+
+(module gif_webp.vp8l_enc_mods.entropy
+  (export w9-entropy-tests)
+  (import webp_encode_huff :as weh)
+  (import gif_webp.common :only (first-fail))
+
+  ;; Deterministic value in 0..n-1 for case s and draw k.
+  (def- rnd ((s i64) (k i64) (n i64)) -> i64
+    (let* ((a (fxand (fx+ (fx* (fxxor (fx* s 7919) (fx* k 104729)) 1664525) 1013904223) 4294967295))
+           (b (fxand (fx+ (fx* a 1664525) 1013904223) 4294967295)))
+      (fxmod (fxshr b 8) n)))
+
+  ;; One step of the 40-bit polynomial digest.
+  (def- mix ((a i64) (x i64)) -> i64 (fxand (fx+ (fx* a 1000003) (fx+ x 77)) 1099511627775))
+
+  ;; Digests the bytes s[i..).
+  (def- dig ((s str) (i i64) (a i64)) -> i64
+    (if (fx>= i (len s)) a (dig s (fx+ i 1) (mix a (byte s i)))))
+
+  ;; Digests the numbers v[i..).
+  (def- dig32 ((v i32-vec) (i i64) (a i64)) -> i64
+    (if (fx>= i (len v)) a (dig32 v (fx+ i 1) (mix a (i32-vec-ref v i)))))
+
+  ;; Digests the code lengths v[i..).
+  (def- dig8 ((v u8-vec) (i i64) (a i64)) -> i64
+    (if (fx>= i (len v)) a (dig8 v (fx+ i 1) (mix a (u8-vec-ref v i)))))
+
+  ;; Fills one histogram: sparse, ties, three-byte counts, deep powers of two, a Fibonacci-like tail, almost empty.
+  (def- fill-freqs! ((s i64) (mode i64) (i i64) (o !i32-vec)) -> i32-vec
+    (if (fx>= i (len o)) o
+      (let ((c (case mode
+                 (0 (if (fx= (rnd s i 9) 0) (fx+ 1 (rnd s (fx+ i 5000) 40)) 0))
+                 (1 (fx+ 1 (rnd s i 3)))
+                 (2 (rnd s i 100000))
+                 (3 (if (fx= (rnd s i 7) 0) (fxshl 1 (rnd s (fx+ i 5000) 26)) 0))
+                 (4 (if (fx< i 24) (fxshl 1 i) (fxand i 1)))
+                 (else (if (fx= (rnd s i 90) 0) 5 0)))))
+        (fill-freqs! s mode (fx+ i 1) (i32-vec-set o i c)))))
+
+  ;; Digests lengths, codes and the written header of cases [s..e): 19 symbols at 7 bits, else 40..536 symbols at 15 bits.
+  (def- tree-digest ((s i64) (e i64) (a i64)) -> i64
+    (if (fx>= s e) a
+      (let* ((k (fxand s 3)) (n (case k (0 19) (1 40) (2 256) (else (fx+ 280 (fxshl 1 (rnd s 1 9))))))
+             (ls (weh/build-code-lengths (fill-freqs! s (rnd s 2 6) 0 (i32-vec-make (fx+ n 3) 0)) 3 n (if (fx= k 0) 7 15)))
+             (bw (weh/write-huff-tree (weh/bitw-put (weh/bitw-new (if (fx= (rnd s 3 6) 0) 60 9999)) 1 (rnd s 4 32)) ls n)))
+        (tree-digest (fx+ s 1) e
+                     (dig (weh/bitw-finish bw) 0 (dig32 (weh/build-canonical-codes ls n) 0 (dig8 ls 0 a)))))))
+
+  ;; Pixel p for clusters that become alike: 8 tiles of one green each, then tiles that mix greens 2g and 2g + 1 at random or,
+  ;; when s & 2 is set, evenly, which gives equal merge costs. At the threshold of stream-digest each pair ends as one cluster.
+  (def- pair-pixel ((s i64) (p i64) (w i64) (hb i64)) -> i64
+    (let* ((tw (fxshr (fx+ w (fx- (fxshl 1 hb) 1)) hb)) (t (fx+ (fxshr (fxmod p w) hb) (fx* tw (fxshr (fx/ p w) hb)))))
+      (fxshl (fx+ 40 (if (fx< t 8) t (fx+ (fx* 2 (fxand t 3)) (if (fx= (fxand s 2) 0) (rnd s (fx+ p 300) 2) (fxand p 1))))) 8)))
+
+  ;; Fills tokens for w-wide pixels p..n-1 whose colors depend on the 32x32 region: literals, cache hits and matches of any
+  ;; length and distance; mode 3 has only pair-pixel literals. Returns (token count, tok-a, tok-b).
+  (def- fill-toks! ((s i64) (i i64) (p i64) (n i64) (w i64) (cb i64) (mode i64) (hb i64) (ta !i32-vec) (tb !i32-vec))
+                    -> (tuple i64 i32-vec i32-vec)
+    (if (fx>= p n) (vec i ta tb)
+      (let* ((q (if (fx= mode 3) 99 (rnd s (fx+ i 100) 100))) (z (rnd s (fx+ i 70000) 65536)) (left (fx- n p))
+             (reg (fxand (fx+ (fxshr (fxmod p w) 5) (fx* 3 (fxshr (fx/ p w) 5))) 15)))
+        (cond
+          ((and (fx< q (case mode (0 1) (1 40) (else 8))) (fx> left 2))
+           (let* ((l0 (fx+ 2 (if (fx< (fxand z 15) 2) (fxshr z 5) (fxand z 31)))) (l (if (fx> l0 left) left l0)))
+             (fill-toks! s (fx+ i 1) (fx+ p l) n w cb mode hb
+                         (i32-vec-set ta i (fx+ 1 (fxshr (fx+ (fx* z 16) 15) (rnd s (fx+ i 9000) 20)))) (i32-vec-set tb i l))))
+          ((and (fx> cb 0) (fx< q 50))
+           (fill-toks! s (fx+ i 1) (fx+ p 1) n w cb mode hb (i32-vec-set ta i z)
+                       (i32-vec-set tb i (fx- -1 (fxand (fx+ z (fx* reg 9)) (fx- (fxshl 1 cb) 1))))))
+          (t
+           (let ((v (case mode
+                      (0 (fxor (fxshl (rnd s (fx+ i 3) 32768) 16) z))
+                      (1 (fxor (fx* reg 4096) (fxand z 3855)))
+                      (3 (pair-pixel s p w hb))
+                      (else (fx+ (fx* reg 197379) (fxand z 1799))))))
+             (fill-toks! s (fx+ i 1) (fx+ p 1) n w cb mode hb (i32-vec-set ta i v) (i32-vec-set tb i 0))))))))
+
+  ;; Digests the histograms v[i..).
+  (def- dig-hists ((v (vec i32-vec)) (i i64) (a i64)) -> i64
+    (if (fx>= i (len v)) a (dig-hists v (fx+ i 1) (dig32 (at v i) 0 a))))
+
+  ;; Clusters tk under each budget of rems and digests every result.
+  (def- meta-digest ((lut str) (tk (tuple i64 i32-vec i32-vec)) (w i64) (h i64) (cb i64) (hb i64) (th i64) (rems (list i64)) (a i64)) -> i64
+    (if (null rems) a
+      (let ((mr (weh/build-meta-huff-opts lut (at tk 1) (at tk 2) (at tk 0) w h cb hb th (car rems))))
+        (meta-digest lut tk w h cb hb th (cdr rems)
+                     (dig-hists (weh/metares-chs mr) 0 (dig32 (weh/metares-meta mr) 0 (mix (mix a (weh/metares-k mr)) (weh/metares-rem mr))))))))
+
+  ;; Writes the code groups of chs[i..), returning the writer and the groups in order.
+  (def- write-groups ((bw weh/BitW) (chs (vec i32-vec)) (i i64) (g i64) (acc (list weh/GroupCodes)))
+                      -> (pair weh/BitW (vec weh/GroupCodes))
+    (if (fx>= i (len chs)) (cons bw (apply vec (reverse acc)))
+      (let ((x (weh/build-and-write-group bw (at chs i) 0 g))) (write-groups (car x) chs (fx+ i 1) g (cons (cdr x) acc)))))
+
+  ;; Emits one token stream under cap with one group, or with the groups of a clustering.
+  (def- emit ((bw weh/BitW) (cap i64) (tk (tuple i64 i32-vec i32-vec)) (w i64) (hb i64) (mr weh/MetaRes)
+              (gs (vec weh/GroupCodes))) -> str
+    (let (((sb !strbuf) (weh/bitw-to-strbuf bw 64)))
+      (if (fx= (len gs) 1)
+        (weh/emit-tokens-single-sb sb (weh/bitw-written bw) cap (weh/bitw-bb bw) (weh/bitw-nb bw) (at tk 1) (at tk 2) (at tk 0) (at gs 0) 0)
+        (weh/emit-tokens-meta-hb-sb sb (weh/bitw-written bw) cap (weh/bitw-bb bw) (weh/bitw-nb bw) (at tk 1) (at tk 2) (at tk 0)
+                                    w (fxshr (fx+ w (fx- (fxshl 1 hb) 1)) hb) hb (weh/metares-meta mr) gs 0 0 0))))
+
+  ;; Digests stream cases [s..e) of w x h pixels: the clustering, again with budgets around the one it needs, the sub-image form,
+  ;; and the emitted bytes. The exact size must fit as cap and one byte less must not.
+  (def- stream-digest ((s i64) (e i64) (w i64) (h i64) (lut str) (a i64)) -> i64
+    (if (fx>= s e) a
+      (let* ((n (fx* w h)) (cb (if (fx= (fxand s 1) 0) 0 (fx+ 1 (rnd s 1 8)))) (hb (fx+ 3 (rnd s 2 4))) (g (if (fx= cb 0) 280 (fx+ 280 (fxshl 1 cb))))
+             (md (rnd s 3 4)) (tk (fill-toks! s 0 0 n w cb md hb (i32-vec-make n 0) (i32-vec-make n 0)))
+             (th (if (fx= md 3) (fxshl 312 (fx* 2 hb)) (at (vec 0 5000 98304 458752) (rnd s 4 4))))
+             (mr (weh/build-meta-huff-opts lut (at tk 1) (at tk 2) (at tk 0) w h cb hb th 1000000000))
+             (used (fx- 1000000000 (weh/metares-rem mr)))
+             (a1 (meta-digest lut tk w h cb hb th (list 1000000000 (fx- used 1344) (fx- used 1) used (fx+ used 1) (rnd s 5 used)) a))
+             (one (weh/hist-tokens-single! (at tk 1) (at tk 2) 0 (at tk 0) (i32-vec-make 1344 0)))
+             (gr (write-groups (weh/bitw-put (weh/bitw-new 9999999) 1 (rnd s 6 32))
+                               (if (fx> (weh/metares-k mr) 1) (weh/metares-chs mr) (vec one)) 0 g nil))
+             (out (emit (car gr) 9999999 tk w hb mr (cdr gr)))
+             (sub (if (fx= cb 0) (weh/bitw-finish (weh/emit-subimage-bw (weh/bitw-new 9999999) (at tk 1) (at tk 2) (at tk 0))) "")))
+        (if (and (equal (emit (car gr) (len out) tk w hb mr (cdr gr)) out)
+                 (equal (emit (car gr) (fx- (len out) 1) tk w hb mr (cdr gr)) ""))
+          (stream-digest (fx+ s 1) e w h lut (dig sub 0 (dig out 0 a1)))
+          -1))))
+
+  ;; Digest of the cluster count and tile map for the 8x8 tiles of an evenly mixed 80x80 pair-pixel image at threshold th.
+  (def- clusters-at ((th i64) (lut str)) -> i64
+    (let* ((tk (fill-toks! 2 0 0 6400 80 0 3 3 (i32-vec-make 6400 0) (i32-vec-make 6400 0)))
+           (mr (weh/build-meta-huff-opts lut (at tk 1) (at tk 2) 6400 80 80 0 3 th 1000000000)))
+      (dig32 (weh/metares-meta mr) 0 (weh/metares-k mr))))
+
+  ;; Fills o with all-ones codes: 15 bits, or as many bits as the symbol's low four when var? is set.
+  (def- ones-codes! ((var? bool) (i i64) (o !i32-vec)) -> i32-vec
+    (if (fx>= i (len o)) o
+      (let ((l (if var? (fxand i 15) 15)))
+        (ones-codes! var? (fx+ i 1) (i32-vec-set o i (fxor (fxshl (fx- (fxshl 1 l) 1) 4) l))))))
+
+  ;; Digests 600 literals of 45 to 60 bits after nb..31 header bits: the fullest bit buffer the emitter can reach.
+  (def- full-digest ((nb i64) (gc weh/GroupCodes) (ta i32-vec) (a i64)) -> i64
+    (if (fx> nb 31) a
+      (full-digest (fx+ nb 1) gc ta
+                   (dig (weh/emit-tokens-single-sb (strbuf-new 64) 0 99999 (fx- (fxshl 1 nb) 1) nb ta (i32-vec-make 600 0) 600 gc 0) 0 a))))
+
+  ;; Fills literal tokens whose alpha takes the values 0..15 in a fixed random order.
+  (def- alpha-toks! ((i i64) (o !i32-vec)) -> i32-vec
+    (if (fx>= i (len o)) o (alpha-toks! (fx+ i 1) (i32-vec-set o i (fxshl (rnd 9 i 16) 24)))))
+
+  ;; Weights that need each of the frequency bits 24..30 for their place in the order: 18 ones, then 2^24..2^30.
+  (def- top-bits! ((i i64) (o !i32-vec)) -> i32-vec
+    (if (fx>= i 25) o (top-bits! (fx+ i 1) (i32-vec-set o i (if (fx< i 18) 1 (fxshl 1 (fx+ i 6)))))))
+
+  ;; Digest of the 15-bit code lengths of freqs.
+  (def- lens-digest ((freqs i32-vec)) -> i64 (dig8 (weh/build-code-lengths freqs 0 (len freqs) 15) 0 1))
+
+  ;; Digest of the header of a 600-symbol code with length 1 at symbols a and b.
+  (def- header-digest ((a i64) (b i64)) -> i64
+    (dig (weh/bitw-finish (weh/write-huff-tree (weh/bitw-new 999) (u8-vec-set (u8-vec-set (u8-vec-make 600 0) a 1) b 1) 600)) 0 1))
+
+  ;; Code group in which green 0 is the single bit v and green 1 is the bits 110; the other channels have no bits.
+  (def- bit-group ((v i64)) -> weh/GroupCodes
+    (let ((z (i32-vec-make 256 0)))
+      (weh/make-groupcodes (i32-vec-set (i32-vec-set (i32-vec-make 280 0) 0 (fxor (fxshl v 4) 1)) 1 99) z z z (i32-vec-make 40 0))))
+
+  ;; True when emission from token 1 (green 0) of two writes the one bit 1: with a single group when w = 0, else at pixel (x, y)
+  ;; of a w-wide image of 32x32 tiles, where only tile k has the group that codes green 0 as 1.
+  (def- starts-at? ((w i64) (x i64) (y i64) (k i64)) -> bool
+    (let ((ta (i32-vec-set (i32-vec-make 2 0) 0 256)) (tb (i32-vec-make 2 0)) (tw (fxshr (fx+ w 31) 5)))
+      (equal (weh/bitw-finish (weh/bitw-put (weh/bitw-new 9) 1 1))
+             (if (fx= w 0) (weh/emit-tokens-single-sb (strbuf-new 64) 0 99 0 0 ta tb 2 (bit-group 1) 1)
+               (weh/emit-tokens-meta-hb-sb (strbuf-new 64) 0 99 0 0 ta tb 2 w tw 5 (i32-vec-set (i32-vec-make (fx* tw 2) 0) k 256)
+                                           (vec (bit-group 0) (bit-group 1)) 1 x y)))))
+
+  ;; Sets pixels i.. to green 1.
+  (def- green1! ((i i64) (o !i32-vec)) -> i32-vec
+    (if (fx>= i (len o)) o (green1! (fx+ i 1) (i32-vec-set o i 256))))
+
+  ;; Clusters the 32x32 tiles of a w x h image with green 0 before pixel split and green 1 from there on.
+  (def- cluster-greens ((w i64) (h i64) (split i64) (th i64) (rem i64) (lut str)) -> weh/MetaRes
+    (let ((n (fx* w h))) (weh/build-meta-huff-opts lut (green1! split (i32-vec-make n 0)) (i32-vec-make n 0) n w h 0 5 th rem)))
+
+  ;; Compares every digest with its pinned value; "" when all match.
+  (def w9-entropy-tests () -> str
+    (let ((lut (weh/log2-mant-lut)))
+      (first-fail ""
+        ("trees" (fx= (tree-digest 0 900 1) 264970222334))
+        ("streams" (fx= (stream-digest 0 70 75 70 lut 1) 892326076096))
+        ("full-buffer" (let ((c (ones-codes! nil 0 (i32-vec-make 280 0))))
+                         (fx= (full-digest 0 (weh/make-groupcodes c c c (ones-codes! t 0 (i32-vec-make 256 0)) c)
+                                           (alpha-toks! 0 (i32-vec-make 600 0)) 1) 714881840609)))
+        ;; Opening a cluster needs a cost above the threshold, a merge one below it. 10272 and 17344 are exact costs of this
+        ;; image, which has 12, 8, 8 and 4 clusters here. The last four merges cost the same, so their order counts too.
+        ("thresholds" (and (fx= (clusters-at 10271 lut) 670819495188) (fx= (clusters-at 10272 lut) 119433621456) (fx= (clusters-at 17344 lut) 119433621456)
+                           (fx= (clusters-at 17345 lut) 660179947660)))
+        ;; The sort must keep frequency bits 24..30, and symbols need all 16 bits.
+        ("top-bits" (and (fx= (lens-digest (top-bits! 0 (i32-vec-make 25 0))) 1058411431232)
+                         (fx= (lens-digest (i32-vec-set (i32-vec-make 25 1) 24 1073741824)) 736497296817)))
+        ("symbol-40000" (fx= (lens-digest (i32-vec-set (i32-vec-make 65536 0) 40000 7)) 461479410540))
+        ("600-symbols" (and (fx= (header-digest 0 1) 1000102000374) (fx= (header-digest 0 590) 478806043813) (fx= (header-digest 590 590) 743999960755)))
+        ;; Emission can start at any token, pixel and tile, also past tile column 255.
+        ("starts" (and (starts-at? 0 0 0 0) (starts-at? 64 32 0 1) (starts-at? 64 0 32 2) (starts-at? 64 32 32 3)
+                       (starts-at? 8193 8192 0 256) (starts-at? 8193 0 32 257)))
+        ;; Bin counts of 65536 and more: the last 1024 pixels bring the total to 65536 and cost exactly 1959936 to merge.
+        ("large-counts" (let ((mr (cluster-greens 256 512 65536 1750000 1000000000 lut)))
+                          (fx= (dig32 (weh/metares-meta mr) 0 (weh/metares-k mr)) 1019238669570)))
+        ("exact-cost" (and (fx= (weh/metares-k (cluster-greens 32 2048 64512 1959935 1000000000 lut)) 2)
+                           (fx= (weh/metares-k (cluster-greens 32 2048 64512 1959936 1000000000 lut)) 1)))
+        ;; Budgets of more than 31 bits.
+        ("large-budgets" (and (fx= (weh/metares-rem (cluster-greens 64 64 2048 0 3000000000 lut)) 2999982464)
+                              (fx= (weh/metares-rem (cluster-greens 64 64 2048 0 35184372088832 lut)) 35184372071296)))
+        ;; Noise with more than 32 KiB of output, so the emitter moves on to further chunks.
+        ("chunks" (fx= (stream-digest 123 124 150 130 lut (stream-digest 112 113 150 130 lut 1)) 332547099892)))))
+)

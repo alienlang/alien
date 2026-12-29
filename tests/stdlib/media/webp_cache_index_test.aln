@@ -1,0 +1,31 @@
+;;; Color cache limits of the VP8L prefix-code clustering: a cache of more than 8 bits, or an index outside the cache, must stop.
+;;; Usage: build/alien -O2 --strict-types --caps try --lib-dir lib --file tests/stdlib/media/webp_cache_index_test.aln --run main
+
+(import webp_encode_huff :as weh)
+
+;; Clusters a 64x64 image of black pixels whose tokens from+1.. are cache hits on index idx, for a cache of cb bits.
+(def- clusters ((cb i64) (idx i64) (from i64)) -> i64
+  (weh/metares-k (weh/build-meta-huff-opts (weh/log2-mant-lut) (i32-vec-make 4096 0) (hits! (fx+ from 1) (fx- -1 idx) (i32-vec-make 4096 0))
+                                           4096 64 64 cb 5 458752 1000000000)))
+
+;; Sets o[i..] to v.
+(def- hits! ((i i64) (v i64) (o !i32-vec)) -> i32-vec
+  (if (fx>= i (len o)) o (hits! (fx+ i 1) v (i32-vec-set o i v))))
+
+;; True when clustering stops with the error of an index out of bounds.
+(def- stops? ((cb i64) (idx i64) (from i64)) -> bool (!try)
+  (let ((r (xa-try (lambda () -> i64 (clusters cb idx from)))))
+    (and (eq (vec-ref r 0) 'err) (equal (vec-ref r 1) "Index out of bounds\n"))))
+
+;; For each cache size from cb to 8 bits, the last index must work and the first one past it must stop.
+(def- limits-ok? ((cb i64)) -> bool (!try)
+  (or (fx> cb 8)
+      (and (fx= (clusters cb (fx- (fxshl 1 cb) 1) 4000) 1) (stops? cb (fxshl 1 cb) 4094) (stops? cb 1063 0) (limits-ok? (fx+ cb 1)))))
+
+;; Runs all cases. Caches of 9 to 11 bits stop even without a cache hit; without a cache every hit stops.
+(def main () -> str (!try)
+  (cond
+    ((not (limits-ok? 1)) "FAIL: cache index limits")
+    ((not (and (stops? 9 0 4095) (stops? 10 0 0) (stops? 11 0 0))) "FAIL: cache sizes above 8 bits")
+    ((not (and (fx= (clusters 0 0 4095) 1) (stops? 0 0 4094))) "FAIL: cache hit without a cache")
+    (t "WEBP_CACHE_INDEX_OK ALL_TESTS_PASSED")))

@@ -11,6 +11,7 @@
   (import gif_webp.vp8l_enc_mods.presets :only (w9-check-rt w9-check-all-presets w9-p0-eof-oob))
   (import gif_webp.vp8l_enc_mods.huffman :only (w9-huff-oracle-tests))
   (import gif_webp.vp8l_enc_mods.bit_buffer :only (w9-bitbuf-tests))
+  (import gif_webp.vp8l_enc_mods.entropy :only (w9-entropy-tests))
   (import gif_webp.vp8l_enc_mods.boundaries :only (w9-1d-dist-boundary w9-extra-regressions))
 
   ;; Tests Wave 9 W9-C VP8L encoder: holdout corpus across presets 0..6 x exact {t, nil}, 16-bit & CMYK inputs,
@@ -30,7 +31,8 @@
                                            (ok (webp/webp-lossless-decode (ok (webp/webp-lossless-encode-opts im-cmyk16 t lim)))))
                          (img/image-equal? (ok (c/rgba8 im-cmyk8 lim))
                                            (ok (webp/webp-lossless-decode (ok (we/encode im-cmyk8 nil lim)))))))
-           (extra (w9-extra-regressions lim)))
+           (extra (w9-extra-regressions lim))
+           (entropy (w9-entropy-tests)))
       (first-fail ""
         ("fib" fib-ok) ("huff-oracle" (w9-huff-oracle-tests)) ("cmyk" cmyk-ok)
         ;; Holdout shapes: 1x1, 1x17, 17x1, 2x2, 3x3, 7x5 (rightmost TR), 64x64 (Meta-Huffman active at p5..6)
@@ -52,5 +54,6 @@
         ("bitbuf-61bit" (w9-bitbuf-tests))
         ("p0-eof-oob" (w9-p0-eof-oob lim))
         ("1d-dist" (w9-1d-dist-boundary))
-        (extra (equal extra "")))))
+        (extra (equal extra ""))
+        (entropy (equal entropy "")))))
 )

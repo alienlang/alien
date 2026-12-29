@@ -8655,6 +8655,8 @@
         nil
         "ALL_TESTS_PASSED")
       (rat run-pure-a64 "gif_webp" "tests/stdlib/media/gif_webp_test.aln") (rat run-webp-budget-alloc)
+      (ra run-modes "webp_cache_index --strict-types --caps try" "tests/stdlib/media/webp_cache_index_test.aln" ("--strict-types" "--caps" "try")
+        "WEBP_CACHE_INDEX_OK ALL_TESTS_PASSED" all)
       (ra run-modes "gif_webp_hostile crafted bombs + 60,000 mutants --strict-types --caps none" "tests/stdlib/media/gif_webp_hostile_test.aln" strict
         "IMAGE_FUZZ_OK" all)
       (rat run-pure-a64-marker "gif_webp_hostile" "tests/stdlib/media/gif_webp_hostile_test.aln" "IMAGE_FUZZ_OK") (ra run-gif-oracle) (rat run-gif-oracle-a64) (rat run-named-checked-codec "gif_checked")
