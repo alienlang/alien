@@ -1301,33 +1301,6 @@
       err))
 
   ;; ---- Private Unchecked HIP / hipBLASLt Helpers (guarded via rocm-hip-* / rocm-hlt-*) ----
-  ;; Returns (pair status runtime-version) without entry guard (internal helper).
-  (def- hip-runtime-version () -> (pair i64 i64) (!ffi)
-    (let ((buf (mem-alloc-zero 8)))
-      (if (fx= buf 0) (cons -1 0)
-        (let ((rc (c-hip-runtime-get-ver buf))
-              (v (mem-i32 buf 0)))
-          (mem-free buf) (cons rc v)))))
-
-  ;; Returns (pair status device-count) without entry guard (internal helper).
-  (def- hip-device-count () -> (pair i64 i64) (!ffi)
-    (let ((buf (mem-alloc-zero 8)))
-      (if (fx= buf 0) (cons -1 0)
-        (let ((rc (c-hip-dev-count buf))
-              (v (mem-i32 buf 0)))
-          (mem-free buf) (cons rc v)))))
-
-  ;; Returns (pair status current-device-id) without entry guard (internal helper).
-  (def- hip-get-device () -> (pair i64 i64) (!ffi)
-    (let ((buf (mem-alloc-zero 8)))
-      (if (fx= buf 0) (cons -1 0)
-        (let ((rc (c-hip-get-dev buf))
-              (v (mem-i32 buf 0)))
-          (mem-free buf) (cons rc v)))))
-
-  ;; Sets active HIP device ordinal without entry guard (internal helper).
-  (def- hip-set-device ((dev i64)) -> i64 (!ffi) (c-hip-set-dev dev))
-
   ;; Synchronizes the active HIP device without entry guard (internal helper).
   (def- hip-device-sync () -> i64 (!ffi) (c-hip-dev-sync))
 
@@ -1365,14 +1338,6 @@
 
   ;; Synchronizes a HIP stream (internal helper).
   (def- hip-stream-sync ((s i64)) -> i64 (!ffi) (c-hip-stream-sync s))
-
-  ;; Returns (pair status capture-status) for stream (internal helper).
-  (def- hip-stream-is-capturing ((s i64)) -> (pair i64 i64) (!ffi)
-    (let ((buf (mem-alloc-zero 8)))
-      (if (fx= buf 0) (cons -1 0)
-        (let ((rc (c-hip-stream-is-cap s buf))
-              (st (mem-i32 buf 0)))
-          (mem-free buf) (cons rc st)))))
 
   ;; Begins HIP stream graph capture (internal helper).
   (def- hip-stream-begin-capture ((s i64) (mode i64)) -> i64 (!ffi)
