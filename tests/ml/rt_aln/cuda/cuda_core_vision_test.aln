@@ -1476,9 +1476,16 @@
 ;; Prints up to n mismatches.
 (def- report ((bad (list any)) (n i64)) -> any !io (if (or (null bad) (= n 0)) nil (progn (print (car bad)) (report (cdr bad) (- n 1)))))
 
+;; Bag grid at widths above 32 that are not multiples of 32: the block width must
+;; round up to a multiple of 32 covering the full width, which table widths above
+;; never exercise.
+(def- check-bag-grid-odd () -> (list any)
+  (append (expect "bag-grid D=33" (equal (p/bag-grid 8 33) '(64 2 1 4)) (p/bag-grid 8 33))
+          (expect "bag-grid D=65" (equal (p/bag-grid 8 65) '(96 4 1 2)) (p/bag-grid 8 65))))
+
 ;; All mismatches of the pure checks.
 (def- pure-checks () -> (list any) !try
-  (append (bind (bad _c) (run-rows "prepare" (settings (v/cuda-core-vision-start! (raw-session nil)) nil) (prepare-rows) nil nil) bad) (check-rows "accepted" nil (accepted-rows)) (check-rows "fp4" '((sm-arch . "sm_100")) (fp4-rows)) (check-rows "refused" nil (refused-rows)) (check-rows "arguments" nil (argument-rows)) (check-rows "sm80" '((sm-arch . "sm_80")) (sm80-rows)) (check-rows "tf32" '((sm-arch . "sm_89") (tf32 . t)) (tf32-rows))
+  (append (check-bag-grid-odd) (bind (bad _c) (run-rows "prepare" (settings (v/cuda-core-vision-start! (raw-session nil)) nil) (prepare-rows) nil nil) bad) (check-rows "accepted" nil (accepted-rows)) (check-rows "fp4" '((sm-arch . "sm_100")) (fp4-rows)) (check-rows "refused" nil (refused-rows)) (check-rows "arguments" nil (argument-rows)) (check-rows "sm80" '((sm-arch . "sm_80")) (sm80-rows)) (check-rows "tf32" '((sm-arch . "sm_89") (tf32 . t)) (tf32-rows))
     (check-rows "deterministic" '((deterministic . t)) (fixed-rows)) (check-rows "symbolic" '(("env:ALIEN_ML_SYM_GEMM" . "1")) (symbolic-rows)) (check-rows "classic" '(("env:ALIEN_ML_NO_CUBLASLT_GEMM" . "1") ("env:ALIEN_ML_GEMM_EPI_NO_LT" . "1") ("env:ALIEN_ML_CUDA_CAST" . "0")) (classic-rows))
     (check-warm "launch fails" '((fail-launch . "*")) (launch-rows)) (check-warm "product fails" '((matmul-rc . 7)) (product-rows)) (check-warm "fill fails" '((memset-rc . 1)) (fill-rows)) (check-warm "upload fails" '((upload-rc . 1)) (upload-rows)) (check-warm "download fails" '((download-rc . 1)) (download-rows))
     (check-capture) (bind (bad _c) (run-rows "cold capture" (settings (v/cuda-core-vision-start! (raw-session nil)) '((capturing . t))) (cold-rows) nil nil) bad) (bind (bad _c) (run-rows "media" (media-session) (media-rows) nil nil) bad) (check-modules (module-rows)) (check-names) (check-devices) (check-faults) (check-frees) (check-lifetime)

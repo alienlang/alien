@@ -173,6 +173,45 @@
     (check-bf16-width! e csr '(1.0 1.5 2.0 5.0 3.0  -2.0 5.0 0.5 -1.5 -2.0  4.0 -0.25 -3.0 0.75 0.5)
                        '(3.0 6.25 -0.5 4.25 1.5))))
 
+;; Column sums and means at large odd widths D=33 and D=65 in every format. Each
+;; column holds distinct values, so a column shift or truncated tail changes the result.
+(def- check-odd-large-fwd! ((e Env)) -> bool (!ffi !dyn)
+  (let ((plain (list (up! e "i32" '(0 2)) (up! e "i32" '(0 1)) (up! e "i32" '(0 2)) "none" "1" "1")))
+    (and (check-odd-large-sums! e plain "f32" 33) (check-odd-large-sums! e plain "f32" 65)
+         (check-odd-large-sums! e plain "bf16" 33) (check-odd-large-sums! e plain "bf16" 65)
+         (check-odd-large-sums! e plain "f16" 33) (check-odd-large-sums! e plain "f16" 65))))
+
+;; Column values 0..d-1 as floats, in order.
+(def- col-vals ((d i64) (i i64) (acc (list any))) -> (list any)
+  (if (fx>= i d) (reverse acc) (col-vals d (fx+ i 1) (cons (f64 (fx+ i 1)) acc))))
+
+;; Doubles each column value, in order.
+(def- double-vals ((xs (list any)) (acc (list any))) -> (list any)
+  (if (null xs) (reverse acc) (double-vals (cdr xs) (cons (f64* (car xs) 2.0) acc))))
+
+;; Multiplies each column value by factor, in order.
+(def- scale-vals ((xs (list any)) (factor f64) (acc (list any))) -> (list any)
+  (if (null xs) (reverse acc) (scale-vals (cdr xs) factor (cons (f64* (car xs) factor) acc))))
+
+;; Column sums and means at one width in one format, with the weighted pair built locally.
+;; Row 0 column i holds i+1 and row 1 column i holds 2*(i+1).
+(def- check-odd-large-sums! ((e Env) (plain (list str)) (dt str) (d i64)) -> bool (!ffi !dyn)
+  (let* ((cols (col-vals d 0 nil))
+         (w (up! e dt (append cols (double-vals cols nil))))
+         (wtd (list (nth 0 plain) (nth 1 plain) (nth 2 plain) (up! e "f32" '(0.5 2.0)) "1" "1"))
+         (want-sum (scale-vals cols 3.0 nil))
+         (want-mean (scale-vals cols 1.5 nil))
+         (want-wsum (scale-vals cols 4.5 nil))
+         (want-wmean (scale-vals cols 2.25 nil)))
+    (and (check (cat dt " odd-large " (str d) " sum") want-sum
+                (down e (run e "TBE_FWD" (append (list w) (append plain (list (str d) "0"))))))
+         (check (cat dt " odd-large " (str d) " mean") want-mean
+                (down e (run e "TBE_FWD" (append (list w) (append plain (list (str d) "1"))))))
+         (check (cat dt " odd-large " (str d) " weighted sum") want-wsum
+                (down e (run e "TBE_FWD" (append (list w) (append wtd (list (str d) "0"))))))
+         (check (cat dt " odd-large " (str d) " weighted mean") want-wmean
+                (down e (run e "TBE_FWD" (append (list w) (append wtd (list (str d) "1")))))))))
+
 ;; Covers formats, index widths, batches without bags, columns or indices, and long scans.
 (def- test-forward! ((e Env)) -> bool (!ffi !dyn)
   (let* ((n 300000)
@@ -188,6 +227,7 @@
     (check-small-fwd! e "f32" "i64" "i64")
     (check-small-fwd! e "bf16" "i32" "i64")
     (check-small-fwd! e "f16" "i64" "i32")
+    (check-odd-large-fwd! e)
     (check "one bag of many" (list (f64 n))
            (down e (run e "TBE_FWD" (list one ro zeros (up! e "i64" (list 0 n)) "none" "1" "1" "1" "0"))))
     (check "many bags of one" n
