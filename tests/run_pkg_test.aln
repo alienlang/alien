@@ -669,6 +669,7 @@
 (import devtools.mod_path :as mp)
 (import str :as s)
 (import sh :as sh)
+(import shard_plan :as sp)
 (import testkit :as tk)
 
 ;; Map a canonical dotted lib module name (e.g. series.kalman) to its lib/ source path.
@@ -4509,7 +4510,7 @@
 ;; individual selectors, the umbrella expansion and the usage text all build from this list, and
 ;; media-mapping-problem verifies it before any dispatch, so deleting an entry or routing two sections to one
 ;; part cannot quietly drop work. Measured parts run about 360 to 440 CPU-seconds each, with suites-a the
-;; lightest; long-suites places the others in the sharded `all` order.
+;; lightest; suite-seconds places them in the order and the shards of `all`.
 (def- media-parts () -> (list (list str))
   (list (list "media_suites_a" "suites-a") (list "media_wasm_a" "wasm-a") (list "media_suites_b" "suites-b")
         (list "media_wasm_b" "wasm-b") (list "media_sdk" "sdk")))
@@ -10096,18 +10097,34 @@
 (def- split-names ((rows (list (list str)))) -> (list str)
   (if (null rows) nil (append (cdr (car rows)) (split-names (cdr rows)))))
 
-;; The slowest suites, by CI time where it is known and by scaled local time otherwise. They go longest first in groups
-;; of six, one per CI shard, and every second group is reversed, so no shard gets the longest suite of each group. `all`
-;; dispatches them first, so no worker ends on a long suite alone. The list only sets the order: its names repeat in
-;; all-individual-sections, and the expansion drops the second occurrence.
-(def- long-suites () -> (list str)
-  (list
-    "dw_gpu_a" "x509" "deflate_b" "dw_suite" "pdf" "dw_core_b" "os" "html5" "xlsx" "deflate_a" "dw_hot_b" "gif"
-    "audio_rt" "dw_hot_a" "dw_core_a" "media_sdk" "http2" "jsonschema" "parquet" "dw_regress" "dw_lake_b" "zstd_a"
-    "media_wasm_a" "graph_comm" "peg" "media_wasm_b" "zstd_b" "vision" "bzip2xz" "dw_lake_a" "tsdb" "ropecrdt"
-    "binfmt" "arrow" "scicomp" "dsp" "autodiff" "search" "media_suites_b" "pure" "raster" "dw_gpu_b" "audio"
-    "crypto_guard_o1" "crypto_guard_o1gc" "crypto_pqc" "pkg" "ann" "crypto_core" "os_svc" "wasm" "ml" "bpe"
-    "media_suites_a"))
+;; The suites of 30 s and more, longest first, with their seconds in a pool of four workers on a CI runner of average speed.
+;; They come from the logs of eight CI runs, after dividing out the speed of each machine, which varies by up to 1.8 times.
+;; audio_rt has the time of its own target, test-audio-rt.
+;; `all` dispatches them in this order, so no worker ends on a long suite alone, and --shard deals them out by it (see
+;; shard-plan). An old number costs balance, never a check. A new long suite belongs in here. Its name must also be in
+;; all-individual-sections, whose second occurrence the expansion drops.
+(def- suite-seconds () -> (list (pair str i64))
+  '(("audio_rt" . 770) ("html5" . 735) ("os" . 691) ("dw_hot_b" . 561) ("zstd_b" . 540) ("zstd_a" . 530)
+    ("dw_gpu_a" . 529) ("jsonschema" . 529) ("crypto_guard_o1gc" . 526) ("media_sdk" . 511) ("vision" . 508)
+    ("media_suites_b" . 486) ("dw_hot_a" . 457) ("crypto_pqc" . 446) ("gif" . 441) ("http2" . 429) ("xlsx" . 389)
+    ("graph_comm" . 385) ("pdf" . 375) ("bzip2xz" . 370) ("x509" . 360) ("dw_suite" . 349) ("crypto_core" . 346)
+    ("parquet" . 345) ("wasm" . 336) ("dsp" . 331) ("ropecrdt" . 325) ("peg" . 324) ("dw_regress" . 314) ("ann" . 312)
+    ("dw_core_b" . 310) ("deflate_b" . 308) ("media_wasm_a" . 308) ("media_wasm_b" . 303) ("arrow" . 299)
+    ("dw_core_a" . 285) ("scicomp" . 283) ("deflate_a" . 270) ("dw_lake_b" . 260) ("media_suites_a" . 244)
+    ("crypto_guard_o1" . 232) ("tsdb" . 231) ("search" . 204) ("autodiff" . 202) ("binfmt" . 193) ("raster" . 183)
+    ("pure" . 180) ("pkg" . 175) ("ml" . 159) ("jpeg" . 153) ("audio" . 147) ("xml" . 135) ("sql" . 131) ("bpe" . 129)
+    ("dw_gpu_b" . 125) ("archive" . 123) ("dw_lake_a" . 123) ("protobuf" . 123) ("git" . 115) ("raft" . 115)
+    ("dw_codec" . 113) ("automata" . 109) ("trees" . 106) ("os_svc" . 105) ("cbor" . 103) ("unicode" . 101)
+    ("markdown" . 98) ("sqlite" . 98) ("regex" . 92) ("jsonpath" . 91) ("stats" . 90) ("brotli_checked" . 81)
+    ("lz4" . 80) ("toml" . 80) ("yaml" . 79) ("textidx" . 78) ("proc_group" . 77) ("yaml_checked" . 75) ("png" . 73)
+    ("arrow_ipc_checked" . 72) ("datalog" . 69) ("lsp" . 68) ("http1" . 67) ("mcp" . 67) ("pathfind" . 67)
+    ("diff" . 66) ("msgpack" . 61) ("graphql" . 60) ("fft" . 59) ("dns" . 57) ("eccqr" . 55) ("asn1" . 54)
+    ("pdf_checked" . 53) ("vector" . 49) ("cas" . 48) ("csv" . 47) ("webauth" . 37) ("linalg" . 35) ("template" . 35)
+    ("sketch" . 34) ("stack_depth" . 33) ("snappy" . 31) ("uri" . 31)))
+
+;; The names of suite-seconds, in order.
+(def- long-suites () -> (list str) (names-of (suite-seconds)))
+(def- names-of ((xs (list (pair str i64)))) -> (list str) (if (null xs) nil (cons (car (car xs)) (names-of (cdr xs)))))
 
 ;; Ordered media section selectors, read from the one mapping: the umbrella expansion, the valid selectors
 ;; and the individual selectors all share this list.
@@ -10210,7 +10227,8 @@
 
 ;; "" when the split table and the order list are safe to expand. No name of splits repeats or is an umbrella, so no suite
 ;; reaches itself or names a sub-suite twice. No umbrella is in singles (what `all` expands to) or in parts (what `crypto`,
-;; `dw` and `media` expand to), so no umbrella reaches itself. And singles holds every suite of longs, directly or as a sub-suite.
+;; `dw` and `media` expand to), so no umbrella reaches itself. And singles holds every suite of longs, directly or as a
+;; sub-suite, and longs names each once.
 ;; Every lookup is in a map, so the work grows with the number of names, not its square.
 (def- split-shape-problem ((splits (list (list str))) (longs (list str)) (singles (list str)) (parts (list str))) -> str
   (let* ((names (append (split-parents splits) (split-names splits)))
@@ -10220,13 +10238,23 @@
          (umbrella (first-shared names umbrellas))
          (loop-all (first-shared singles umbrellas))
          (loop-part (first-shared parts umbrellas))
-         (lost (first-missing longs (add-names (listed-parts splits listed) listed))))
+         (lost (first-missing longs (add-names (listed-parts splits listed) listed)))
+         (again (first-repeat longs (map))))
     (cond ((fx> (len twice) 0) (cat "split-suites names " twice " more than once (a repeated sub-suite or a cycle)"))
           ((fx> (len umbrella) 0) (cat "split-suites names the umbrella " umbrella))
           ((fx> (len loop-all) 0) (cat "all-individual-sections names the umbrella " loop-all))
           ((fx> (len loop-part) 0) (cat "crypto-sections, dw-sections or media-sections names the umbrella " loop-part))
-          ((fx> (len lost) 0) (cat "long-suites names " lost ", which all-individual-sections lacks"))
+          ((fx> (len lost) 0) (cat "suite-seconds names " lost ", which all-individual-sections lacks"))
+          ((fx> (len again) 0) (cat "suite-seconds names " again " more than once"))
           (t ""))))
+
+;; "" when every suite of the table has a time of its own, longest first. The packing needs that order. prev is the time
+;; before xs, or 0 at the start.
+(def- seconds-problem ((xs (list (pair str i64))) (prev i64)) -> str
+  (cond ((null xs) "")
+        ((fx<= (cdr (car xs)) 0) (cat "suite-seconds gives " (car (car xs)) " no time"))
+        ((and (fx> prev 0) (fx> (cdr (car xs)) prev)) (cat "suite-seconds has " (car (car xs)) " after a shorter suite"))
+        (t (seconds-problem (cdr xs) (cdr (car xs))))))
 
 ;; The first planted fault that split-shape-problem accepts, or "". Each case is (splits longs singles parts).
 (def- accepted-shape-fault ((cases (list (list any)))) -> str
@@ -10235,8 +10263,8 @@
         (t (accepted-shape-fault (cdr cases)))))
 
 ;; "" when the real tables have a safe shape and the check still rejects each planted fault: a suite inside itself, a
-;; longer cycle, a repeated sub-suite, an umbrella as a sub-suite, unlisted suites in the order list, and an umbrella
-;; inside `all`, `crypto`, `dw` or `media`. Runs before any expansion, because a cycle would expand forever.
+;; longer cycle, a repeated sub-suite, an umbrella as a sub-suite, unlisted or repeated suites in the order list, and an
+;; umbrella inside `all`, `crypto`, `dw` or `media`. Runs before any expansion, because a cycle would expand forever.
 (def- split-shape-gate () -> str
   (let ((missed (accepted-shape-fault
                   '(((("x" "x_a" "x")) () ("x" "y") ()) ((("x" "x_a" "y") ("y" "y_a" "x")) () ("x" "y") ())
@@ -10244,7 +10272,8 @@
                     ((("x" "x_a" "x_b")) ("x_a" "z") ("x" "y") ()) ((("z" "z_a" "z_b")) ("z_a") ("x" "y") ())
                     (() () ("x" "all") ()) (() () ("dw" "x") ()) (() () ("x" "media" "y") ())
                     (() () ("x" "crypto") ()) (() () ("x") ("crypto" "y"))
-                    (() () ("x") ("y" "all")) (() () ("x") ("dw")) (() () ("x") ("y" "media"))))))
+                    (() () ("x") ("y" "all")) (() () ("x") ("dw")) (() () ("x") ("y" "media"))
+                    (() ("x" "y" "x") ("x" "y") ())))))
     (if (equal missed "")
       (split-shape-problem (split-suites) (long-suites) (all-individual-sections) (append (crypto-sections) (append (dw-sections) (media-sections))))
       (cat "the shape check accepts the planted fault " missed))))
@@ -10270,20 +10299,30 @@
 ;; "" when the suite tables are sound, else the first problem. Every run starts with it, the --inner and --inner-chunk
 ;; workers too, so a bad table cannot run even when a worker is started by hand.
 (def- startup-problem () -> str (!io !fs !exec !dyn !try)
-  (let ((shape (split-shape-gate)))
-    (if (fx> (len shape) 0)
-      (cat "suite split mapping: " shape)
+  (let ((shape (split-shape-gate)) (times (seconds-problem (suite-seconds) 0)))
+    (if (or (fx> (len shape) 0) (fx> (len times) 0))
+      (cat "suite split mapping: " (if (fx> (len shape) 0) shape times))
       (let ((media (media-mapping-problem)))
         (if (fx> (len media) 0)
           (cat "media section mapping: " media)
           (let ((split (split-mapping-problem)))
             (if (fx> (len split) 0)
               (cat "suite split mapping: " split)
-              (let ((alone (alone-list-problem (alone-files) (expand-sections-loop (list "all") (map) nil))))
-                (if (fx> (len alone) 0) (cat "timing files: " alone) "")))))))))
+              (let* ((all (expand-sections-loop (list "all") (map) nil)) (alone (alone-list-problem (alone-files) all)))
+                (if (fx> (len alone) 0) (cat "timing files: " alone) (shards-problem all))))))))))
+
+;; "" when suite-seconds names only sections of all, which the expansion of `all` gives, and the shards run each of them
+;; exactly once. The name of a split suite would weigh down a shard with work that its parts bring to others.
+(def- shards-problem ((all (list str))) -> str
+  (let* ((known (add-names all (map))) (ghost (first-missing (long-suites) known)) (deal (if (equal ghost "") (deal-problem all known 1) "")))
+    (cond ((fx> (len ghost) 0) (cat "shards: suite-seconds names " ghost ", which `all` does not run as a section of its own"))
+          ((fx> (len deal) 0) (cat "shards: " deal))
+          (t ""))))
 
 ;; Faults planted in a copy of this file, (text replacement error): an umbrella inside `all`, which would expand forever,
-;; a row that names its suite twice, a row that both halves of its suite would run, and a timing file under an unknown suite.
+;; a row that names its suite twice, a row that both halves of its suite would run, a timing file under an unknown suite, and
+;; an unknown name, a repeated one, a wrong order, no time and a split suite in the table of the long suites, and shards that
+;; lose or repeat a section from 9 of them on.
 (def- startup-faults () -> (list (list str))
   '(("\"xlsx\" \"raster\" \"x509\" \"gif\")" "\"xlsx\" \"raster\" \"x509\" \"gif\" \"all\")"
      "suite split mapping: all-individual-sections names the umbrella all")
@@ -10292,7 +10331,21 @@
     ("(sec (list \"zstd\" \"zstd_b\")" "(sec (list \"zstd\" \"zstd_a\" \"zstd_b\")"
      "suite split mapping: a row of zstd|zstd_a|zstd_b runs 2 times in the parts of all")
     ("(vec \"cidr\" \"tests/" "(vec \"cidr_old\" \"tests/"
-     "timing files: tests/stdlib/net/cidr_scale_test.aln is listed under cidr_old, which `all` does not dispatch")))
+     "timing files: tests/stdlib/net/cidr_scale_test.aln is listed under cidr_old, which `all` does not dispatch")
+    ("'((\"audio_rt\" . 770)" "'((\"audio_rt_old\" . 770)"
+     "suite split mapping: suite-seconds names audio_rt_old, which all-individual-sections lacks")
+    ("'((\"audio_rt\" . 770)" "'((\"audio_rt\" . 770) (\"audio_rt\" . 770)"
+     "suite split mapping: suite-seconds names audio_rt more than once")
+    ("'((\"audio_rt\" . 770)" "'((\"audio_rt\" . 1)"
+     "suite split mapping: suite-seconds has html5 after a shorter suite")
+    ("'((\"audio_rt\" . 770)" "'((\"audio_rt\" . 0)"
+     "suite split mapping: suite-seconds gives audio_rt no time")
+    ("'((\"audio_rt\" . 770)" "'((\"dw_hot\" . 1018) (\"audio_rt\" . 770)"
+     "shards: suite-seconds names dw_hot, which `all` does not run as a section of its own")
+    ("nil)\n        ((fx= (shard-of (car xs) plan n) k)" "nil)\n        ((and (fx= (shard-of (car xs) plan n) k) (or (fx< n 9) (not (equal (car xs) \"semver\"))))"
+     "shards: with 9 shards, none runs semver")
+    ("nil)\n        ((fx= (shard-of (car xs) plan n) k)" "nil)\n        ((or (fx= (shard-of (car xs) plan n) k) (and (fx> n 8) (equal (car xs) \"semver\")))"
+     "shards: with 9 shards, semver runs more than once")))
 
 ;; Runs cmd, which starts a faulty copy of this file, with each argument list of modes. Requires exit 1 and the
 ;; [FAIL] line alone on stderr.
@@ -10331,12 +10384,49 @@
   (run-marker-check repo-dir "timing files run alone and none gets lost"
     (list "build/alien-run" "--lib-dir" "lib" "tests/tooling/pkg_alone_test.aln") nil "PKG_ALONE_OK" tally))
 
-;; Select every section whose 0-based index satisfies `idx mod n == k` (deterministic round-robin sharding).
-(def- shard-sections-loop ((xs (list str)) (idx i64) (k i64) (n i64) (acc (list str))) -> (list str)
-  (if (null xs)
-    (reverse acc)
-    (shard-sections-loop (cdr xs) (fx+ idx 1) k n
-      (if (fx= (fxmod idx n) k) (cons (car xs) acc) acc))))
+;; The entries of xs whose name is in the set names (when in is true) or is not.
+(def- entries-in ((xs (list (pair str i64))) (names (map str bool)) (in bool)) -> (list (pair str i64))
+  (cond ((null xs) nil)
+        ((eq (has names (car (car xs))) in) (cons (car xs) (entries-in (cdr xs) names in)))
+        (t (entries-in (cdr xs) names in))))
+
+;; The shard of n that runs each suite of suite-seconds: always the one with the least work so far. CI excludes audio_rt and
+;; dw from every shard and runs them as targets of their own, so they are dealt out last and can't upset the others.
+(def- shard-plan ((n i64)) -> (map str i64)
+  (let* ((own (add-names (expand-sections-loop (list "audio_rt" "dw") (map) nil) (map)))
+         (first (sp/pack (entries-in (suite-seconds) own nil) (zeros n)))
+         (last (sp/pack (entries-in (suite-seconds) own t) (cdr first))))
+    (into-map (append (car first) (car last)) (map))))
+(def- zeros ((n i64)) -> (list i64) (if (fx<= n 0) nil (cons 0 (zeros (fx- n 1)))))
+(def- into-map ((xs (list (pair str i64))) (m (map str i64))) -> (map str i64)
+  (if (null xs) m (into-map (cdr xs) (put m (car (car xs)) (cdr (car xs))))))
+
+;; The sections of xs that belong to shard k of n, in order. A section without a time goes by the hash of its name, so a new
+;; one moves no other. The shard depends on the name and n alone, whatever else is selected, so every section has exactly one.
+(def- sections-of-shard ((xs (list str)) (plan (map str i64)) (k i64) (n i64)) -> (list str)
+  (cond ((null xs) nil)
+        ((fx= (shard-of (car xs) plan n) k) (cons (car xs) (sections-of-shard (cdr xs) plan k n)))
+        (t (sections-of-shard (cdr xs) plan k n))))
+(def- shard-of ((x str) (plan (map str i64)) (n i64)) -> i64
+  (let ((k (get-or plan x -1))) (if (fx< k 0) (fxmod (bytes-xxh32 x 0 (len x) 0) n) k)))
+
+;; What the shards k to n-1 run of xs, one after the other.
+(def- dealt ((xs (list str)) (plan (map str i64)) (k i64) (n i64)) -> (list str)
+  (if (fx>= k n) nil (append (sections-of-shard xs plan k n) (dealt xs plan (fx+ k 1) n))))
+
+;; The first of the shards k to n-1 that runs none of xs, or -1.
+(def- idle-shard ((xs (list str)) (plan (map str i64)) (k i64) (n i64)) -> i64
+  (cond ((fx>= k n) -1) ((null (sections-of-shard xs plan k n)) k) (t (idle-shard xs plan (fx+ k 1) n))))
+
+;; "" when the n shards together run every section of xs exactly once and none is idle, for each n from n up to 64.
+(def- deal-problem ((xs (list str)) (want (map str bool)) (n i64)) -> str
+  (if (fx> n 64) ""
+    (let* ((plan (shard-plan n)) (ys (dealt xs plan 0 n)) (idle (idle-shard xs plan 0 n)) (twice (first-repeat ys (map))) (lost (first-missing xs (add-names ys (map)))) (extra (first-missing ys want)))
+      (cond ((fx> (len lost) 0) (cat "with " (str n) " shards, none runs " lost))
+            ((fx> (len twice) 0) (cat "with " (str n) " shards, " twice " runs more than once"))
+            ((fx> (len extra) 0) (cat "with " (str n) " shards, one runs " extra ", which isn't selected"))
+            ((fx>= idle 0) (cat "with " (str n) " shards, shard " (str idle) " runs nothing"))
+            (t (deal-problem xs want (fx+ n 1)))))))
 
 ;; Sections of xs that still have a row to run. Exclusions drop rows rather than selectors, so a
 ;; section goes only when every row it runs answered to an excluded name. Both sides arrive expanded,
@@ -10526,6 +10616,14 @@
         (t nil))
       (collect-child-skips (cdr lines) checks (if new (put seen tl t) seen) (if new (fx+ nskip 1) nskip)))))
 
+;; "" when the results are those of the suites names, each once and in that order, else the first difference.
+(def- results-problem ((names (list str)) (results (list (tuple (tuple str str) i64 str str i64)))) -> str
+  (cond ((and (null names) (null results)) "")
+        ((null results) (cat (car names) " has no result"))
+        ((null names) (cat (at (at (car results) 0) 0) " has a result that nobody asked for"))
+        ((equal (car names) (at (at (car results) 0) 0)) (results-problem (cdr names) (cdr results)))
+        (t (cat (at (at (car results) 0) 0) " has a result in the place of " (car names)))))
+
 ;; Aggregate results from parallel section workers in deterministic order, preserving all [SKIP] lines and failing any 0-pass suite.
 (def- report-par-results ((results (list (tuple (tuple str str) i64 str str i64))) (step-dir str) (checks bool)
                           (pass i64) (fail i64) (bad-secs i64) (seen (map str bool)) (skips i64))
@@ -10624,7 +10722,7 @@
       nil)
     sums))
 
-;; Run multiple sections concurrently via sh/run-parallel and report aggregated pass/fail/skip summary. With
+;; Run the expanded sections concurrently via sh/run-parallel and report aggregated pass/fail/skip summary. With
 ;; PKG_TEST_LIST_CHECKS=1 the report also lists every check of the suites that passed.
 (def- run-parallel-sections ((sections (list str)) (excl (list str)) (jobs i64) (fast bool) cmap) -> i64 (!io !fs !fs-ro !exec !actors !try)
   (let* ((start (sys-time-ns))
@@ -10639,10 +10737,12 @@
          (results (sh/run-parallel jobs job-list))
          (checks (equal (or (sh/getenv "PKG_TEST_LIST_CHECKS") "") "1"))
          (pool (report-par-results results step-dir checks 0 0 0 (map) 0))
+         (odd (results-problem sections results))
+         (_ (if (equal odd "") nil (print (cat "[FAIL] the suites that ran are not the selected ones: " odd))))
          (_ (if (fx> (len step-dir) 0) (sh/rm-rf step-dir) nil))
          (timed (run-alone results expanded fast cwd))
          (_ (if (fx> (len alone) 0) (sh/rm-rf alone) nil))
-         (agg (vec (fx+ (at pool 0) (at timed 0)) (fx+ (at pool 1) (at timed 1)) (at pool 2)))
+         (agg (vec (fx+ (at pool 0) (at timed 0)) (fx+ (fx+ (at pool 1) (at timed 1)) (if (equal odd "") 0 1)) (at pool 2)))
          (skips (fx+ (at pool 3) (at timed 2)))
          (ms (fx/ (fx- (sys-time-ns) start) 1000000)))
     (print (cat "=== Parallel Summary: " (str (at agg 0)) " passed, " (str (at agg 1))
@@ -10725,7 +10825,7 @@
              (expanded (if (and valid-raw (or listing (fx> sn 1) (pairp excl0)))
                          (expand-sections-loop secs-raw (map) nil)
                          secs-raw))
-             (sharded (if (and valid-raw (fx> sn 1)) (shard-sections-loop expanded 0 sk sn nil) expanded))
+             (sharded (if (and valid-raw (fx> sn 1)) (sections-of-shard expanded (shard-plan sn) sk sn) expanded))
              (resolved (if (and valid-raw valid-excl (pairp excl0))
                          (resolve-exclusions excl0 (section-rows-for-selectors expanded idx nil) (map) nil)
                          (cons nil "")))
@@ -10750,7 +10850,7 @@
           (t
            (run-counted (if (fx> (len secs) 1) (expand-sections-loop secs (map) nil) secs) excl fast cmap)))))))
 
-;; Entry point: supports --fast/--full/--jobs N/--shard K N (0 <= K < N <= 64; round-robin over expanded sections,
+;; Entry point: supports --fast/--full/--jobs N/--shard K N (0 <= K < N <= 64; see shard-plan for the sections of a shard,
 ;; failing closed with exit 2 on invalid args or empty shard) and PKG_TEST_JOBS / PKG_TEST_FAST env defaults;
 ;; dispatches multi-suite runs in parallel via sh/run-parallel when jobs > 1.
 (def xa-cli-main () (!io !fs !fs-ro !exec !actors !try !dyn)
