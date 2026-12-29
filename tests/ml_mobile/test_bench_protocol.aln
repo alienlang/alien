@@ -18,12 +18,14 @@
 (import bench_protocol.fixtures :as fxs)
 (import bench_protocol.on_disk :as disk)
 (import bench_protocol.git_history :as hist)
+(import bench_protocol.adversarial :as adv)
 
 ;; Suite inputs table audited by tools/scripts/check-test-hygiene.aln.
 (def- suite-inputs () -> (list (pair str (list str)))
   (list (cons "gen-charts" (list "bench/ml_mobile/gen_charts.aln"))
         (cons "corpus" (list "bench/ml_mobile/corpus.json"))
         (cons "models" (list "bench/ml_mobile/models.json"))
+        (cons "numeric-probe" (list "tests/ml_mobile/bench_protocol/numeric_probe.aln"))
         (cons "pure-mods" (list "bench/ml_mobile/bench_jcs.aln" "bench/ml_mobile/bench_quality.aln"
                                 "bench/ml_mobile/bench_pins.aln" "bench/ml_mobile/bench_screens.aln"
                                 "bench/ml_mobile/bench_replay.aln" "bench/ml_mobile/bench_cohorts.aln"
@@ -38,6 +40,8 @@
                             "tests/ml_mobile/bench_protocol/fixtures.aln"
                             "tests/ml_mobile/bench_protocol/git_history.aln"
                             "tests/ml_mobile/bench_protocol/on_disk.aln"
+                            "tests/ml_mobile/bench_protocol/adversarial.aln"
+                            "tests/ml_mobile/bench_protocol/numeric_probe.aln"
                             "tests/ml_mobile/bench_fx/mlm_bench_fx_base.aln"
                             "tests/ml_mobile/bench_fx/mlm_bench_fx_cohorts.aln"
                             "tests/ml_mobile/bench_fx/mlm_bench_fx_pairing.aln"
@@ -101,7 +105,7 @@
     (t (job-limit-loop (cdr args) limit))))
 
 ;; One existing fixture group per worker, in the baseline reporting order.
-(def- worker-ids () -> (list str) (list "disk" "history" "pairing" "quality" "cohorts" "screens"))
+(def- worker-ids () -> (list str) (list "disk" "history" "pairing" "quality" "cohorts" "screens" "adversarial"))
 
 ;; The parent predicts history skips using the same preflight as the history suite.
 (def- worker-markers ((id str)) -> (list str) (!fs-ro !exec)
@@ -115,6 +119,7 @@
     ((equal id "quality") "[PASS] bench_protocol quality gates: LLM,")
     ((equal id "cohorts") "[PASS] bench_protocol stats, JCS,")
     ((equal id "screens") "[PASS] bench_protocol paging, memory,")
+    ((equal id "adversarial") "[PASS] bench_protocol adversarial chart boundaries:")
     (t (error "unknown bench_protocol worker")))))
 
 ;; Freeze all expectations before any worker executes.
@@ -182,6 +187,7 @@
            ((equal id "quality") (fqual/run-quality-fixtures gen-bin scratch (input-of "corpus")))
            ((equal id "cohorts") (fcoh/run-cohort-and-exec-fixtures gen-bin scratch))
            ((equal id "screens") (fscr/run-screens-and-manifest-fixtures gen-bin scratch))
+           ((equal id "adversarial") (adv/check-adversarial gen-bin scratch (input-of "numeric-probe")))
            (t (error "unknown bench_protocol worker")))))
     (print (cat "job tally " id " " (str fails) " checks " (str (len markers))
                 " skips " (str (planned-skips markers))))
@@ -257,7 +263,7 @@
             (if (fx= tot 0)
               (progn
                 (print (cat "[PASS] bench_protocol: ampk-bench-v13 protocol, 7 pure modules, on-disk e2e + "
-                            "BP-30/33/36/37 + 14 attacks, 63 git-history tests, & 195 Section 4 fixtures"))
+                            "BP-30/33/36/37 + 14 attacks, 63 git-history tests, 195 Section 4 fixtures, & adversarial chart boundaries"))
                 0)
               (progn (print-err (cat "[FAIL] bench_protocol: " (str tot) " fixture failure(s)")) 1))))))))
 
