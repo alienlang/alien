@@ -15,9 +15,7 @@
        ("jump_seq" 80 u32) ("item_h" 84 i32) ("content_h" 88 i64) ("origin" 96 i64) ("restore" 104 i64) ("target" 112 i64)
        ("payload_len" 128 u32))
       ("AmPatchEnvelope" nil 72
-       ("consumed_count" 28 u32) ("committed_scroll_ack_count" 56 u32) ("committed_scroll_acks" 64 (*c "AmScrollAckReceipt")))
-      ("AmAmbsHostGate" nil 72
-       ("reader.dst" 0 (* u8)) ("reader.dst_cap" 8 u32) ("dst" 40 (* u8)) ("dst_cap" 48 u32))))
+       ("consumed_count" 28 u32) ("committed_scroll_ack_count" 56 u32) ("committed_scroll_acks" 64 (*c "AmScrollAckReceipt")))))
 
   ;; Rows (C-expression condition value).
   (def pin-consts () -> (list any)

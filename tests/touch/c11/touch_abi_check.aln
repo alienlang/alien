@@ -214,7 +214,7 @@
 (def- expected-counts ((phase sym) (bits i64) (wasm bool)) -> (list i64)
   (cond ((eq phase 'phase0) '(2 7 42 28))
         ((eq phase 'anim) (if wasm '(6 32 0 20) '(6 34 0 20)))
-        (t (nth bits '((51 357 56 73) (47 347 54 55) (51 357 56 64) (47 347 54 54))))))
+        (t (nth bits '((49 351 56 73) (45 341 54 55) (49 351 56 64) (45 341 54 54))))))
 
 ;; Each header is forced into the compiler's input in dependency order.
 (def- includes ((names (list str))) -> (list str)
@@ -224,7 +224,7 @@
 (def- headers ((phase sym)) -> (list str)
   (includes
     (cond ((eq phase 'phase0) '("am_aot_rt.h" "am_arena.h")) ((eq phase 'anim) '("am_anim.h"))
-          (t '("am_aot_rt.h" "am_arena.h" "am_runtime.h" "am_ambp_stream.h" "am_layout_v2.h" "am_primitives.h"
+          (t '("am_aot_rt.h" "am_arena.h" "am_runtime.h" "am_layout_v2.h" "am_primitives.h"
                "am_ios_reconciler.h" "am_anim.h")))))
 
 ;; Replay the old bad assertions as altered facts against the same compiler evidence.
@@ -256,7 +256,8 @@
 
 ;; The same for the records that only am_layouts.als declares.
 (def- alien-drift-rows () -> (list any)
-  '((size "AmIosIndexEntry" 9) (member "AmIosIndexEntry" "value" 0 u32) (member "AmNativeServiceArgs" "has_url" 2 u16)
+  '((size "AmAmbpStreamReader" 36) (member "AmAmbsHostGate" "applied_seq" 56 i32) (member "AmAmbsHostGate" "has_inflight" 68 u8)
+    (size "AmIosIndexEntry" 9) (member "AmIosIndexEntry" "value" 0 u32) (member "AmNativeServiceArgs" "has_url" 2 u16)
     (member "AmNativeServiceArgs" "text_len" 7952 size)))
 
 ;; A valid baseline must reject each mutated offset, size, type, value or prototype.
@@ -401,7 +402,7 @@
                        ((or (equal arch "aarch64") (equal arch "arm64")) "aarch64-linux") (t "x86-64-linux")))
          (hdr (probe/emit-layouts dir target))
          (info (dw/read-info (or (h/compile-info cc (list "-include" hdr) (cat dir "/alien") nil) "")))
-         (bad (+ (same "Alien-only row counts" '(2 7 0 0) (counts (alien-rows (nth 0 tb)) nil nil 0))
+         (bad (+ (same "Alien-only row counts" '(4 17 0 0) (counts (alien-rows (nth 0 tb)) nil nil 0))
                  (sum-check (lambda ((r any)) -> i64 (check-record info 8 t r)) (append (nth 0 tb) (pin-structs)) 0)
                  (sum-check (lambda ((r any)) -> i64
                    (let ((value (layout-value info (car r) 8 t)))

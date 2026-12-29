@@ -200,7 +200,7 @@
     (if (member "-DAM_TEST_ONLY_ANIM" flags)
       '("-include" "am_anim.h")
       (append '("-include" "am_aot_rt.h" "-include" "am_arena.h" "-include" "am_runtime.h"
-                "-include" "am_ambp_stream.h" "-include" "am_layout_v2.h" "-include" "am_primitives.h")
+                "-include" "am_layout_v2.h" "-include" "am_primitives.h")
         (if (member "-DAM_TEST_WITH_IOS" flags) '("-include" "am_ios_reconciler.h") nil)
         (if (member "-DAM_TEST_WITH_POSIX" flags) '("-D_GNU_SOURCE" "-include" "time.h") '("-D_POSIX_C_SOURCE=200809L")))))
 
