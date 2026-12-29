@@ -257,8 +257,9 @@
 
 ;; A valid baseline must reject each mutated offset, size, type, value or prototype.
 (def- drift-rejected? ((info dw/Info) (ptr i64) (m (map str str)) (decls (map str (list any))) (r any)) -> bool
-  (let ((label (cadr r)) (wanted (nth 2 r)))
-    (cond ((eq (car r) 'member)
+  (let ((label (cadr r)) (wanted (if (eq (car r) 'gone) 0 (nth 2 r))))
+    (cond ((eq (car r) 'gone) (null (h/constant (put m label label) info label)))
+          ((eq (car r) 'member)
            (let ((actual (actual-member info ptr nil label (record-id info label) wanted)))
              (and (car actual) (not (equal actual (expected-member info nil label (cddr r)))))))
           ((eq (car r) 'size) (let ((n (dw/byte-size info (record-id info label) ptr))) (and (> n 0) (not (= n wanted)))))
@@ -293,19 +294,31 @@
   (cond ((null rs) nil) ((s/starts-with (car (car rs)) "sizeof(") (constant-names (cdr rs)))
         (t (cons (constant-name (car (car rs))) (constant-names (cdr rs))))))
 
+;; The headers' enumerators by name. The preprocessor leaves one as it is, and a macro that is gone as well, so only the name
+;; tells which rows must have a value without debug info. check-kind holds this against both compilers and the debug info.
+(def- enumerator? ((name str)) -> bool
+  (and (not (equal name "AM_EV_FLAG_REQUEST_RESET"))
+       (or (equal name "AM_OK")
+           (any-prefix? name '("AM_ERR_" "AM_STATUS_" "AM_EV_" "AM_PROP_" "AM_PROFILE_" "AM_TK_" "AM_TAG_" "AM_VIEW_" "AM_BP_"
+                               "AM_EFF_" "AM_ABORT_" "AM_LIFECYCLE_" "AM_GEST_PHASE_")))))
+(def- any-prefix? ((x str) (ps (list str))) -> bool (and (not (null ps)) (or (s/starts-with x (car ps)) (any-prefix? x (cdr ps)))))
+(def- check-kind ((m (map str str)) (r any)) -> i64 !io
+  (let ((name (constant-name (car r))))
+    (if (s/starts-with name "sizeof(") 0 (same (cat "enumerator, not macro: " name) (enumerator? name) (not (h/macro? m name))))))
+
 ;; The facts that need no debug info: a macro's value and whether a function is declared. Its types need the typedefs.
-(def- macro-row? ((m (map str str)) (r any)) -> bool
-  (and (not (s/starts-with (car r) "sizeof(")) (h/macro? m (constant-name (car r)))))
-(def- macro-rows ((m (map str str)) (rows (list any))) -> (list any)
-  (cond ((null rows) nil) ((macro-row? m (car rows)) (cons (car rows) (macro-rows m (cdr rows)))) (t (macro-rows m (cdr rows)))))
+(def- macro-row? ((r any)) -> bool (and (not (s/starts-with (car r) "sizeof(")) (not (enumerator? (constant-name (car r))))))
+(def- macro-rows ((rows (list any))) -> (list any)
+  (cond ((null rows) nil) ((macro-row? (car rows)) (cons (car rows) (macro-rows (cdr rows)))) (t (macro-rows (cdr rows)))))
 (def- check-macro ((m (map str str)) (info dw/Info) (r any)) -> i64 !io
-  (if (macro-row? m r) (same (cat "C constant " (car r)) (nth 2 r) (constant-value m info (car r))) 0))
+  (if (macro-row? r) (same (cat "C constant " (car r)) (nth 2 r) (constant-value m info (car r))) 0))
 (def- check-declared ((decls (map str (list any))) (r any)) -> i64 !io
   (same (cat "declaration of " (car r)) t (not (null (get-or decls (car r) nil)))))
 
-;; One changed macro has to be rejected without debug info too.
-(def- macro-drift ((m (map str str)) (cs (list any))) -> (list any)
-  (let ((rows (macro-rows m cs))) (if (null rows) nil (list (list 'value (car (car rows)) (+ 1 (nth 2 (car rows))))))))
+;; One changed macro and one that is gone have to be rejected without debug info too.
+(def- macro-drift ((cs (list any))) -> (list any)
+  (let ((rows (macro-rows cs)))
+    (if (null rows) nil (list (list 'value (car (car rows)) (+ 1 (nth 2 (car rows)))) (list 'gone (car (car rows)))))))
 
 ;; Read actual C declarations and compare the selected baseline. No generated C is compiled.
 (def- check-c ((dir str) (cc h/Compiler) (tb any) (label str) (flags (list str)) (phase sym) (bits i64) (wasm bool))
@@ -314,7 +327,8 @@
          (name (h/compiler-path cc)) (text (h/compile-info cc flags stem (not (h/compiler-clang cc)))) (full (not (null text)))
          (info (dw/read-info (or text ""))) (decls (h/prototypes cc flags stem))
          (rs (selected (nth 0 tb) phase bits 'record)) (cs (selected (nth 1 tb) phase bits 'constant))
-         (queries (cons "__SIZEOF_POINTER__" (constant-names (append cs (if (eq phase 'full) (pin-consts) nil)))))
+         (pins (if (eq phase 'full) (pin-consts) nil))
+         (queries (cons "__SIZEOF_POINTER__" (constant-names (append cs pins))))
          (m (h/expanded-macros name flags queries)) (ptr (or (dw/integer (get-or m "__SIZEOF_POINTER__" "")) -1))
          (fns (selected (nth 2 tb) phase bits 'fn)) (enums (if (eq phase 'full) 2 0))
          (rs (if wasm (probe/each (lambda ((r any)) -> any (if (equal (car r) "AmAnimHandle") '("AmAnimHandle" nil 8) r)) rs) rs))
@@ -323,10 +337,12 @@
                  (same (cat label " pointer width") (if wasm 4 8) ptr)
                  (sum-check (lambda ((r any)) -> i64 (if full (check-record info ptr nil r) 0)) rs 0)
                  (sum-check (lambda ((r any)) -> i64 (if full (check-constant m info ptr r) (check-macro m info r))) cs 0)
+                 (sum-check (lambda ((r any)) -> i64 (if full (check-kind m r) 0)) (append cs pins) 0)
+                 (sum-check (lambda ((r any)) -> i64 (if full 0 (check-macro m info r))) pins 0)
                  (sum-check (lambda ((r any)) -> i64 (if full (check-fn info decls r) (check-declared decls r))) fns 0)
                  (if (and full (eq phase 'full))
                    (+ (sum-check (lambda ((r any)) -> i64 (check-record info ptr nil r)) (pin-structs) 0)
-                      (sum-check (lambda ((r any)) -> i64 (check-constant m info ptr r)) (pin-consts) 0)) 0)
+                      (sum-check (lambda ((r any)) -> i64 (check-constant m info ptr r)) pins 0)) 0)
                  (if (or (not full) (= enums 0)) 0 (+ (check-enum-size info "AmTurnState" ptr) (check-enum-size info "AmViewKind" ptr)))
                  (if (eq phase 'full)
                    (sum-check (lambda ((r any)) -> i64
@@ -334,11 +350,11 @@
                        (same (cat "inactive prototype " (car r)) nil (get decls (car r))) 0)) (nth 2 tb) 0) 0))))
     (print (cat (if (= bad 0) "[PASS] " "[FAIL] ") name " " label ": "
                 (if full (cat (str (apply + actual)) " rows (size/member/constant/prototype " (str actual) ")")
-                  (cat "without debug info, " (str (len (macro-rows m cs))) " macros and " (str (len fns)) " declared names"))))
+                  (cat "without debug info, " (str (len (macro-rows (append cs pins)))) " macros and " (str (len fns)) " declared names"))))
     (if (= bad 0)
       (drift-controls (cat name " " label) info ptr m decls
         (if full (append (drift-rows phase bits) (if (equal label "freestanding full") '((member "AmApp" "turn.token" 195520 u64)) nil))
-          (macro-drift m cs)))
+          (macro-drift cs)))
       bad)))
 
 ;; Preserve prototype checks against the compiler-emitted adapter header, not retired C bodies.

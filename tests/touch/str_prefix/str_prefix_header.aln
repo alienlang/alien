@@ -123,14 +123,19 @@
                           "-include" "ext/touch/core/am_aot_rt.h" "-x" "c" "-c" "/dev/null" "-o" "/dev/null")) "")
     0))
 
+;; gcc, unless that name starts Clang, as on macOS.
+(def- real-gcc () -> (? str) (!exec !fs-ro)
+  (let ((gcc (sh/which "gcc")))
+    (if (or (null gcc) (s/contains (string-downcase (at (sh/exec-cmd (list gcc "--version") "") 1)) "clang")) nil gcc)))
+
 ;; Pin the surviving C ABI and test layout flags through the shipped Pure Alien implementation.
 (def xa-cli-main () -> i64 (!io !exec !fs-ro)
-  (let ((args (cdr (sys-argv))) (gcc (sh/which "gcc")))
+  (let ((args (cdr (sys-argv))) (gcc (real-gcc)))
     (if (not (= (len args) 1)) (error "usage: str_prefix_header.aln CLANG"))
     (if (not (equal (header-facts (car args)) '("7" "1" "9" "17" "1" "60" "59" "1")))
       (error "AmVal or AmLayoutStyle C ABI facts changed"))
     (check-object (car args) (list "-fsanitize=undefined" "-fsanitize-trap=undefined"))
-    (if (null gcc) (print "[SKIP] host header objects with GCC: gcc not found") (check-object gcc nil))
+    (if (null gcc) (print "[SKIP] host header objects with GCC: not found, or gcc is Clang here") (check-object gcc nil))
     (check-byte 0)
     (print (cat (if (null gcc) "[PASS-WITH-SKIPS]" "[PASS]") " header facts and shipped layout flags: all 256 bytes"))
     0))

@@ -967,10 +967,11 @@
     ((s/starts-with (car ls) want) t)
     (t (any-line-starts-with (cdr ls) want))))
 
-;; Report one parallel result as [PASS]/[FAIL], requiring rc 0 and the expected stdout line; true on pass. A want
+;; Report one parallel result as [PASS]/[FAIL], requiring rc 0 and the expected stdout line: -1 when it failed, else the
+;; number of its [SKIP] lines. A want
 ;; of the form "rc=2:TEXT" instead requires a clean malformed-input rejection: exit 2 (Valgrind errors exit 99) and
 ;; TEXT on stderr. rc 124 reports exit 124 and rc 137 reports signal 9; timeout values carry the 2 s kill grace (timeout -k 2).
-(def- report-one ((r any) (want str)) -> bool !io
+(def- report-one ((r any) (want str)) -> i64 !io
   (let* ((out (at r 2))
          (ok (if (s/starts-with want "rc=2:")
                (and (fx= (at r 1) 2) (fx>= (s/index-of (at r 3) (sub want 5 (len want))) 0))
@@ -985,14 +986,18 @@
         (print (cat "[FAIL] " (at r 0) " (rc=" (str (at r 1))
                    (rc-timeout-label (at r 1))
                    (if (fx> (len want) 0) (cat ", want: " want) "") ")"))
-        (print-tail ls (fx- (length ls) 12))))
-    ok))
+        (print-tail ls (fx- (length ls) 12))
+        -1))))
 
-;; Report results in submission order against their expectations; returns the failure count.
-(def- report ((res (list any)) (wants (list str)) (bad i64)) -> i64 !io
+;; Failures and skips of finished jobs.
+(def- tally+ ((a (pair i64 i64)) (b (pair i64 i64))) -> (pair i64 i64) (cons (fx+ (car a) (car b)) (fx+ (cdr a) (cdr b))))
+
+;; Report results in submission order against their expectations: (failures . skips), added to acc.
+(def- report ((res (list any)) (wants (list str)) (acc (pair i64 i64))) -> (pair i64 i64) !io
   (if (null res)
-    bad
-    (report (cdr res) (cdr wants) (if (report-one (car res) (car wants)) bad (fx+ bad 1)))))
+    acc
+    (let ((n (report-one (car res) (car wants))))
+      (report (cdr res) (cdr wants) (tally+ acc (if (fx< n 0) (cons 1 0) (cons 0 n)))))))
 
 ;; One "" expectation per job, for phases that check exit status only.
 (def- no-wants ((xs (list any)) (acc (list str))) -> (list str)
@@ -1084,9 +1089,9 @@
 (def- rest-n ((xs (list any)) (n i64)) -> (list any)
   (if (or (null xs) (fx= n 0)) xs (rest-n (cdr xs) (fx- n 1))))
 
-;; Run a job list on jobs parallel workers and report it by exit status; returns the failure count.
-(def- run-phase ((jobs i64) (specs (list any))) -> i64 (!io !fs-ro !exec !actors !try)
-  (report (run-ranked jobs (specs-checks specs)) (no-wants specs nil) 0))
+;; Run a job list on jobs parallel workers and report it by exit status: (failures . skips).
+(def- run-phase ((jobs i64) (specs (list any))) -> (pair i64 i64) (!io !fs-ro !exec !actors !try)
+  (report (run-ranked jobs (specs-checks specs)) (no-wants specs nil) (cons 0 0)))
 
 ;; True when every byte of s is an ASCII digit.
 (def- all-digits-s ((s str) (i i64) (n i64)) -> bool
@@ -1326,7 +1331,7 @@
 ;; Build every available tier and write the fixtures in one pool, then link and run the checks that need
 ;; those products. A compile or link failure still skips the checks that depend on it, while the fixture
 ;; failures already observed stay counted.
-(def- run-main-tiers ((wd str) (tiers (list Tier)) (trap (? Tier)) (vg (? str)) (jobs i64)) -> i64
+(def- run-main-tiers ((wd str) (tiers (list Tier)) (trap (? Tier)) (vg (? str)) (jobs i64)) -> (pair i64 i64)
     (!io !fs !fs-ro !exec !actors !try)
   (let* ((compiles (cons (at-arena-spec wd)
                                (cons (at-whitebox-spec wd)
@@ -1404,20 +1409,20 @@
                                      (tier-jobs wd tiers 'compile nil nil nil nil)))))))))))))))))))))))
          (emits (mlm-emit-checks wd))
          (cres (run-ranked jobs (append (specs-checks compiles) emits)))
-         (cbad (report (first-n cres (length compiles)) (no-wants compiles nil) 0))
+         (built (report (first-n cres (length compiles)) (no-wants compiles nil) (cons 0 0)))
          (fbad (fx+ (report-emits (rest-n cres (length compiles)) emits 0) (mlm-malformed-emit wd))))
-  (if (fx> cbad 0)
-    (fx+ cbad fbad)
+  (if (fx> (car built) 0)
+    (tally+ built (cons fbad 0))
     (let* ((default (touch-default-bridge wd))
            (threaded (touch-pthread-bridge wd))
            (vtable (touch-vtable-bridge wd))
-           (lbad (run-phase jobs (tier-jobs wd tiers 'link default threaded vtable nil))))
-      (if (fx> lbad 0)
-        (fx+ lbad fbad)
+           (sofar (tally+ (tally+ built (cons fbad 0)) (run-phase jobs (tier-jobs wd tiers 'link default threaded vtable nil)))))
+      (if (fx> (car sofar) fbad)
+        sofar
         (let ((checks (drop-format-checks (append (tier-jobs wd tiers 'run nil nil nil nil)
                                 (append (valgrind-checks wd trap vg) (valgrind-migrated-checks wd trap vg)))
                                            (fx> fbad 0))))
-          (fx+ fbad (report (run-ranked jobs checks) (check-wants checks nil) 0))))))))
+          (report (run-ranked jobs checks) (check-wants checks nil) sofar)))))))
 
 ;; Start the kernels and MSL Memcheck suites before the main chain builds a single spec, because nothing
 ;; they read comes from that chain, then report them last so the output keeps its original order. The two
@@ -1428,7 +1433,7 @@
 ;; after the main chain with the full total (for example --jobs 2 gives Metal 2 workers), so the inline
 ;; peak stays at total. Independent suites also still report when the main chain fails to compile, which
 ;; gives more signal rather than less.
-(def- run-tiers ((wd str) (tiers (list Tier)) (trap (? Tier)) (vg (? str)) (shim-paths (? (list str)))) -> i64
+(def- run-tiers ((wd str) (tiers (list Tier)) (trap (? Tier)) (vg (? str)) (shim-paths (? (list str)))) -> (pair i64 i64)
     (!io !fs !fs-ro !exec !actors !try)
   (let* ((total (san-jobs (cdr (sys-argv))))
          (n-side (if (null vg) 0 2))
@@ -1436,7 +1441,7 @@
          (side (valgrind-self-checks wd vg shim-paths (if (fx= sidew 0) total (msl-inner-jobs sidew n-side))))
          (pid (start-side sidew side))
          (bad (run-main-tiers wd tiers trap vg (fx- total sidew))))
-    (fx+ bad (report (side-results pid side) (check-wants side nil) 0))))
+    (report (side-results pid side) (check-wants side nil) bad)))
 
 ;; The checks without the container fixture replays when their fixtures could not be written (that failure is
 ;; already counted).
@@ -1533,10 +1538,11 @@
             (_d (if dp-unknown (print "[SKIP] ml_mobile fenv_test dotprod: the host DotProd probe is unavailable")
                 nil))
             (layouts (if (null tiers) (cons 0 0) (mlm-layout-check)))
-            (nskip (fx+ (fx+ (fx+ (cdr layouts) (if (null asan) 1 0)) (if dp-unknown 1 0)) (fx+ (if (null trap) 1 0) (if vg-run 0 1))))
-            (bad (if (or (null tiers) (fx> (car layouts) 0))
-                   (car layouts)
-                   (sh/with-temp-dir "alien-san" (lambda ((wd str)) -> i64 (run-tiers wd tiers trap vg shim-paths)))))
+            (nskip0 (fx+ (fx+ (fx+ (cdr layouts) (if (null asan) 1 0)) (if dp-unknown 1 0)) (fx+ (if (null trap) 1 0) (if vg-run 0 1))))
+            (res (if (or (null tiers) (fx> (car layouts) 0))
+                   (cons (car layouts) 0)
+                   (sh/with-temp-dir "alien-san" (lambda ((wd str)) -> (pair i64 i64) (run-tiers wd tiers trap vg shim-paths)))))
+            (bad (car res)) (nskip (fx+ nskip0 (cdr res)))
             (ms (fx/ (- (sys-time-ns) t0) 1000000)))
        (print (cat "SUMMARY: fail=" (str bad) " SKIP=" (str nskip) (if strict " (strict)" "") " in " (str ms) " ms"))
        (verdict bad (and strict (or (null asan) (null tiers) (not vg-run))) nskip))))))

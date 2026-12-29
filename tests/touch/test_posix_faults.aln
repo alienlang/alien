@@ -73,10 +73,11 @@
                        (same-pin "stat.st_size" 48 (if sz (car sz) nil)))
                     (progn (print "[SKIP] Linux ABI stat offsets: only x86-64 is pinned") 0))))))))
 
-;; Only the macros can be read without debug info.
+;; Only the macros can be read without debug info. In glibc these three name themselves and are enumerators. Any other name
+;; without a value stays in the list, and its check fails.
 (def- macro-rows ((expanded (map str str)) (rows (list (pair str i64)))) -> (list (pair str i64))
   (cond ((null rows) nil)
-        ((h/macro? expanded (car (car rows))) (cons (car rows) (macro-rows expanded (cdr rows))))
+        ((or (h/macro? expanded (car (car rows))) (not (member (car (car rows)) '("SOCK_STREAM" "SOCK_CLOEXEC" "IPPROTO_TCP")))) (cons (car rows) (macro-rows expanded (cdr rows))))
         (t (macro-rows expanded (cdr rows)))))
 
 (def- header-pins ((cc h/Compiler) (dir str)) -> i64 (!io !exec !fs-ro)
