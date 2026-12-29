@@ -294,63 +294,47 @@
                            eng1 srep1 (en/stageresult-lsn sr)
                            (ss/make-stagedwriteinfo tids wops drops srep1 0 nil sdelta) (ss/corestate-pending-group-lsn st))))
 
-  ;; Compute incremental (live-delta . retained-copy-bytes) across changed rows in O(|crows|) time (zero full walk!).
-  ;; Retained charge includes 2,048 B per changed row for copied 64-entry FpTree leaf prefix + path nodes.
-  (def- crows-delta-charges ((old-rep (? sy/SyncReplica)) (cs (list (pair i64 sy/SyncRow)))
-                             (live-acc i64) (ret-acc i64)) -> (pair i64 i64)
+  ;; Compute incremental (live-delta . pre-publish-extra) across changed rows in O(|crows|).
+  ;; cur-sb already counts each old row ob, so pre-publish extra charges only the new row nb (+128 for inserts)
+  ;; plus 2,048 B per changed row for copied 64-entry FpTree leaf prefix and path nodes.
+  (def- crows-delta-charges ((old-tbls (map i64 sy/SyncTable)) (tbls (map i64 sy/SyncTable))
+                             (cs (list (pair i64 sy/SyncRow))) (live-acc i64) (ret-acc i64)) -> (pair i64 i64)
     (if (null cs) (cons live-acc ret-acc)
-      (let* ((p (car cs)) (nr (cdr p)) (nb (sy/sync-row-heap-bytes nr))
-             (old (if (null old-rep) nil (sync-row-at (sy/syncreplica-tables old-rep) (car p) (sy/sync-row-pk nr))))
-             (ob (if (null old) 0 (sy/sync-row-heap-bytes old)))
-             (ret1 (if (fx< nb 0) -1 (cd/add-u60 (if (fx> nb ob) nb ob) 2048)))
-             (r-nxt (cd/add-u60 ret-acc ret1)))
+      (let* ((p (car cs)) (nr (cdr p)) (st (get tbls (car p))) (nb (sy/sync-row-heap-bytes st nr))
+             (old (sync-row-at old-tbls (car p) (sy/sync-row-pk nr)))
+             (ob (if (null old) 0 (sy/sync-row-heap-bytes st old)))
+             (ins-b (if (fx= ob 0) 128 0))
+             (r-nxt (cd/add-u60 ret-acc (fx+ nb (fx+ 2048 ins-b)))))
         (if (fx< r-nxt 0) (cons -1 -1)
-          (let ((dl (fx+ (fx- nb ob) (if (fx= ob 0) 128 0))))
-            (crows-delta-charges old-rep (cdr cs) (fx+ live-acc dl) r-nxt))))))
+          (crows-delta-charges old-tbls tbls (cdr cs) (fx+ live-acc (fx+ (fx- nb ob) ins-b)) r-nxt)))))
 
-  ;; Shared sync-heap budget check for stage-local-write and stage-sync-merge; returns (sb-led . rel-on-pub) or (-1 . 0).
-  (def- calc-sync-stage-budget ((eng en/Engine) (old-rep (? sy/SyncReplica))
-                                (crows (list (pair i64 sy/SyncRow)))) -> (pair i64 i64)
-    (let ((fp (en/dbsnap-schema-fp (en/engine-pub-snap eng))))
-      (if (fx< (len fp) 0)
-        (calc-sync-stage-budget eng old-rep crows)
-        (let* ((dc (crows-delta-charges old-rep crows 0 0))
-               (live-d (car dc))
-               (ret-b (cdr dc))
-               (cur-sb (ad/heapledger-sync-bytes (en/engine-heap-ledger eng)))
-               (sb0 (if (fx< ret-b 0) -1 (fx+ cur-sb (if (fx> live-d 0) live-d 0))))
-               (sb-new (if (fx< sb0 0) -1 (cd/add-u60 sb0 ret-b)))
-               (sb-cap (sync-heap-max-bytes eng)))
-          (if (or (fx< sb-new 0) (and (fx> live-d 0) (fx> sb-new sb-cap)))
-            (cons -1 0)
-            (let* ((sb-led (if (fx> sb-new sb-cap) cur-sb sb-new))
-                   (target-sb (let ((t0 (fx+ cur-sb live-d))) (if (fx< t0 0) 0 t0)))
-                   (rel-on-pub (if (fx> sb-led target-sb) (fx- sb-led target-sb) 0)))
-              (cons sb-led rel-on-pub)))))))
-
-  ;; Stage wops and their register rows crows as one ADML-OP-SYNC-MERGE frame; td also collects dropped keys. Returns the
-  ;; stage result with the sync bytes to release on publish.
+  ;; Stage wops and their register rows crows as one ADML-OP-SYNC-MERGE frame; td also collects
+  ;; dropped keys. Returns the stage result with sync bytes to release on publish. Keeps every
+  ;; unpublished write's retained copy charged until publish (monotonic admission). The engine
+  ;; enforces the heap cap, so precondition, backlog and rotation errors keep precedence.
   (def- stage-sync-frame ((eng en/Engine) (wops (list cd/WriteOp)) (pidxs (list i64)) (td bool)
-                          (old-rep (? sy/SyncReplica)) (new-rep sy/SyncReplica) (crows (list (pair i64 sy/SyncRow)))
-                          (pt i64) (free-b i64)) -> (vv/VblkResult (res/Result (pair en/StageResult i64) i64))
-    (if (fx< (len (en/dbsnap-schema-fp (en/engine-pub-snap eng))) 0)
-      (stage-sync-frame eng wops pidxs td old-rep new-rep crows pt free-b)
-      (let* ((sb-pr (calc-sync-stage-budget eng old-rep crows)) (sb-led (car sb-pr))
-             (pay-r (if (fx< sb-led 0)
-                      (res/Err (en/EngAdmitCapacityExceeded))
-                      (match (if (null wops) (res/Ok "") (cd/admw-encode wops))
-                        ((res/Err _) (res/Err (en/EngFrameTooLarge)))
-                        ((res/Ok admw-b)
-                         (match (sp/adsm-encode pt admw-b crows (sy/syncreplica-schema-fp new-rep))
-                           ((res/Err _) (res/Err (en/EngFrameTooLarge)))
-                           ((res/Ok pay) (res/Ok pay))))))))
-        (match pay-r
-          ((res/Err ee) (vv/vv-vblk-err (en/engine-vcache eng) nil nil (sc/status-from-eng ee) ""))
-          ((res/Ok pay)
-           (let* ((eng-sb (en/eng-with-sync-bytes eng sb-led)) (op (lg/ADML-OP-SYNC-MERGE)))
-             (stage-out (if td (en/eng-stage-custom-frame-drops-vcache eng-sb op wops pay nil free-b pidxs)
-                          (en/eng-stage-custom-frame-vcache eng-sb op wops pay nil free-b))
-                        (cdr sb-pr))))))))
+                          (old-rep sy/SyncReplica) (new-rep sy/SyncReplica)
+                          (crows (list (pair i64 sy/SyncRow))) (pt i64) (free-b i64)) -> (vv/VblkResult (res/Result (pair en/StageResult i64) i64))
+    (let* ((dc (crows-delta-charges (sy/syncreplica-tables old-rep) (sy/syncreplica-tables new-rep) crows 0 0))
+           (live-d (car dc))
+           (cur-sb (ad/heapledger-sync-bytes (en/engine-heap-ledger eng)))
+           ;; An overflowing sum is past any budget, which the engine reports after its own checks.
+           (sb0 (cd/add-u60 cur-sb (cdr dc)))
+           (sb-new (if (fx< sb0 0) (dbt/DB-U60-MAX) sb0))
+           (t0 (fx+ cur-sb live-d))
+           (rel (fx- sb-new (if (fx< t0 0) 0 t0)))
+           (admw-r (if (null wops) (res/Ok "") (cd/admw-encode wops))))
+      (match (match admw-r
+               ((res/Err _) admw-r)
+               ((res/Ok admw-b)
+                (sp/adsm-encode pt admw-b crows (sy/syncreplica-schema-fp new-rep))))
+        ((res/Err _)
+         (vv/vv-vblk-err (en/engine-vcache eng) nil nil
+                         (sc/status-from-eng (en/EngFrameTooLarge)) ""))
+        ((res/Ok pay)
+         (stage-out (en/eng-stage-custom-frame-vcache (en/eng-with-sync-bytes eng sb-new) (lg/ADML-OP-SYNC-MERGE)
+                                                      wops pay nil free-b td pidxs live-d)
+                    rel)))))
 
   ;; Pair the stage result in vr with sdelta, or map its engine error to a status.
   (def- stage-out ((vr (vv/VblkResult (res/Result en/StageResult en/EngErr))) (sdelta i64))
@@ -363,7 +347,7 @@
   (def- stage-local-write ((eng en/Engine) (wops (list cd/WriteOp)) (pidxs (list i64))
                            (old-rep (? sy/SyncReplica)) (new-rep (? sy/SyncReplica)) (crows (list (pair i64 sy/SyncRow)))
                            (pt i64) (free-b i64)) -> (vv/VblkResult (res/Result (pair en/StageResult i64) i64))
-    (if (or (null crows) (null new-rep))
+    (if (or (null crows) (null old-rep) (null new-rep))
       (stage-out (en/eng-stage-write-drops-vcache eng wops free-b pidxs) 0)
       (let ((hms (rg/hlc-ms (sy/syncreplica-hlc new-rep))))
         (stage-sync-frame eng wops pidxs t old-rep new-rep crows (if (fx> pt hms) pt hms) free-b))))
@@ -470,8 +454,6 @@
                           (keys (? (map i64 (map i64 (? dbt/DbRow))))) (pt i64) (free-b i64))
       -> (pair CoreState (res/Result (pair i64 (pair str bool)) i64))
     (cond
-      ((fx< (len (en/dbsnap-schema-fp (en/engine-pub-snap eng))) 0)
-       (stage-sync-merge st eng old-rep new-rep keys pt free-b))
       ((ss/core-state-quarantined-p st) (stage-sync-ret st (res/Err (sc/STATUS-CORRUPT))))
       (t
        (let ((crows (merged-rows old-rep new-rep keys)))
@@ -562,7 +544,7 @@
                       (match (sp/adgp-encode gid)
                         ((res/Err _) (ss/core-fail-code st (sc/STATUS-BAD-REQUEST)))
                         ((res/Ok pay)
-                         (match (en/eng-stage-custom-frame eng (lg/ADML-OP-GROUP) nil pay t free-b)
+                         (match (vv/vblkresult-val (en/eng-stage-custom-frame-vcache eng (lg/ADML-OP-GROUP) nil pay t free-b nil nil 0))
                            ((res/Err ee) (ss/core-eng-fail st ee))
                            ((res/Ok sr)
                             (let* ((lsn (en/stageresult-lsn sr))
@@ -879,9 +861,12 @@
                                                             (en/engine-active-log-salt e1))))
                            (match (sy/sync-confirm-group sr-w) ((res/Ok r) r) ((res/Err _) sr-w))))))
                (st2 (ss/core-state-with-sync st1 sr1 sr1 (ss/corestate-sync-mgr st1)))
-               (sb (sy/sync-replica-est-bytes sr1)) (cap (sync-heap-max-bytes e1))
-               (sb-led (cond ((fx< sb 0) cap) ((fx= sb 0) 0) ((fx> sb cap) cap) (t sb)))
-               (st3 (if (fx<= sb-led 0) st2 (ss/core-state-with-eng st2 (en/eng-with-sync-bytes e1 sb-led)))))
+               (sb (sy/sync-replica-est-bytes sr1))
+               ;; Registers that don't fit, as after a migration, still leave room to delete a row.
+               (c0 (fx- (sync-heap-max-bytes e1)
+                        (en/snap-del-room (en/engine-staged-head-snap e1) (en/engine-seg-format e1))))
+               (cap (if (fx< c0 0) 0 c0))
+               (st3 (ss/core-state-with-eng st2 (en/eng-with-sync-bytes e1 (if (or (fx< sb 0) (fx> sb cap)) cap sb)))))
           (ss/core-make-out st3 (ss/stepout-resp so) (ss/stepout-poisoned so))))))
 
   ;; SyncReplica creation hook for core OP-CREATE.

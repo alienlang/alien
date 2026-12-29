@@ -15,16 +15,16 @@
   ;; ---------------------------------------------------------------------------
 
   ;; Sum sync-row-heap-bytes across all stored CellRows in m (tail-rec).
-  (def- sum-cell-heap ((pks (list i64)) (m (map i64 rg/CellRow)) (acc i64)) -> i64
+  (def- sum-cell-heap ((st sy/SyncTable) (pks (list i64)) (m (map i64 rg/CellRow)) (acc i64)) -> i64
     (if (null pks)
       acc
-      (sum-cell-heap (cdr pks) m (fx+ acc (sy/sync-row-heap-bytes (sy/SyncRowCell (get m (car pks))))))))
+      (sum-cell-heap st (cdr pks) m (fx+ acc (sy/sync-row-heap-bytes st (sy/SyncRowCell (get m (car pks))))))))
 
   ;; Sum sync-row-heap-bytes across all stored RowGranRows in m (tail-rec).
-  (def- sum-gran-heap ((pks (list i64)) (m (map i64 rg/RowGranRow)) (acc i64)) -> i64
+  (def- sum-gran-heap ((st sy/SyncTable) (pks (list i64)) (m (map i64 rg/RowGranRow)) (acc i64)) -> i64
     (if (null pks)
       acc
-      (sum-gran-heap (cdr pks) m (fx+ acc (sy/sync-row-heap-bytes (sy/SyncRowGran (get m (car pks))))))))
+      (sum-gran-heap st (cdr pks) m (fx+ acc (sy/sync-row-heap-bytes st (sy/SyncRowGran (get m (car pks))))))))
 
   ;; Recompute replica heap bytes independently over all stored registers and fingerprint tree nodes.
   (def- recompute-heap-bytes ((tids (list i64)) (tbls (map i64 sy/SyncTable)) (acc i64)) -> i64
@@ -33,7 +33,7 @@
       (let* ((st (get tbls (car tids)))
              (cm (sy/synctable-cell-rows st))
              (rm (sy/synctable-row-rows st))
-             (rb (sum-gran-heap (map-keys rm) rm (sum-cell-heap (map-keys cm) cm 0)))
+             (rb (sum-gran-heap st (map-keys rm) rm (sum-cell-heap st (map-keys cm) cm 0)))
              (tb (fx+ rb (fx* (ft/fptree-node-count (sy/synctable-fp-tree st)) 128))))
         (recompute-heap-bytes (cdr tids) tbls (fx+ acc tb)))))
 

@@ -35,11 +35,11 @@
     rotatestartresult-target-slot rotatestartresult-manifest-gen rotatestartresult-manifest-bytes
     ManifestPubResult manifestpubresult-engine manifestpubresult-obsolete-files
     ManifestFailResult manifestfailresult-engine manifestfailresult-obsolete-files
-    snap-ckpt-est snap-ckpt-est-for-fmt eng-create eng-open-for-recovery eng-open-for-recovery-v2
+    snap-ckpt-est snap-ckpt-est-for-fmt snap-del-room eng-create eng-open-for-recovery eng-open-for-recovery-v2
     eng-promote-writable-open eng-finish-open-phase
     eng-get-row eng-get-row-vcache eng-get-staged-row-vcache eng-table-row-count
     eng-stage-write eng-stage-write-drops-vcache eng-stage-write-parts-vcache eng-stage-write-nofb-vcache
-    eng-stage-custom-frame eng-stage-custom-frame-vcache eng-stage-custom-frame-drops-vcache
+    eng-stage-custom-frame eng-stage-custom-frame-vcache
     eng-on-append-ok eng-on-flush-ok eng-on-io-fail
     eng-rotate-start eng-ckpt-start eng-ckpt-start-v2-vcache eng-ckpt-start-v2-vcache-rot eng-ckpt-seg-written eng-ckpt-abandon
     eng-on-manifest-published eng-on-manifest-published-rebase eng-validate-ckpt-row-view
@@ -809,9 +809,11 @@
                                                  (if ex (fx- rc 1) rc) pin1
                                                  (if in-d (fx- db old-b) db) (if in-d (fx- dn 1) dn)
                                                  (fx- tot-live old-b) rem nxt td idx1 p1 d1p vc2 d2)))))))))))))))))
-  ;; Apply WriteOps sequentially grouped by consecutive table-id runs (strictly self-tail-recursive).
+  ;; Apply WriteOps grouped by consecutive table-id runs (strictly self-tail-recursive). With staged, replaced bytes
+  ;; leave out rows of a heap segment that the new snapshot pins too. Replay counts them, as it may compact the segment
+  ;; away while the old snapshot still holds it.
   (def- apply-ops-cached ((snap DbSnap) (tbls (map i64 TableSnap)) (tot-live i64) (ops (list cd/WriteOp)) (rep-acc i64)
-                          (td bool) (idx i64) (pidxs (list i64)) (drops (list (pair i64 i64))) (vc vv/VerifiedCache) (dirty bool))
+                          (td bool) (idx i64) (pidxs (list i64)) (drops (list (pair i64 i64))) (vc vv/VerifiedCache) (dirty bool) (staged bool))
       -> (vv/VblkResult (res/Result (pair DbSnap (pair i64 (list (pair i64 i64)))) EngErr))
     (if (null ops)
       (vv/make-vblkresult vc dirty nil
@@ -823,19 +825,22 @@
                  (ncols (len (dbt/tableschema-cols (val/mobiletable-schema mt))))
                  (base (if (and (fx>= pki 0) (fx< pki ncols) (fx= (vec-len (val/mobiletable-limits mt)) ncols))
                          (val/row-base-bytes mt ncols) -1))
+                 (pin0 (tablesnap-pinned-seg-bytes ts0)) (sv (tablesnap-seg-view ts0))
                  (dc0 (tablesnap-delta-chunks ts0)) (pc0 (tablesnap-packed-chunks ts0))
                  (rr (apply-tid-run mt pki base (tablesnap-delta-rows ts0) dc0 -1 (vec-make 0 nil) nil 0 0 nil
-                                    (tablesnap-tombstones ts0) (tablesnap-seg-view ts0) (tablesnap-row-count ts0)
-                                    (tablesnap-pinned-seg-bytes ts0) (tablesnap-delta-bytes ts0)
+                                    (tablesnap-tombstones ts0) sv (tablesnap-row-count ts0)
+                                    pin0 (tablesnap-delta-bytes ts0)
                                     (tablesnap-delta-count ts0) tot-live ops rep-acc td idx pidxs drops vc dirty)))
             (match (vv/vblkresult-val rr)
               ((res/Err e) (vblk-fwd-err rr e))
               ((res/Ok ro)
                (let* ((pr-ts (tidrunout-tbls ro)) (tsd (car pr-ts)) (dcs (cdr pr-ts))
-                      (vc1 (vv/vblkresult-vcache rr)) (d1 (vv/vblkresult-dirty rr)))
+                      (vc1 (vv/vblkresult-vcache rr)) (d1 (vv/vblkresult-dirty rr))
+                      (pin1 (tablesnap-pinned-seg-bytes tsd))
+                      (seg-b (if (and staged (not (null sv)) (not (rsv/rowsegview-host-mapped sv))) (fx- pin1 pin0) 0)))
                  (bind (pf chb1 sup-ch) (cd/finalize-chunk-packs dc0 pc0 (tablesnap-delta-chunks tsd) pc0
                                                                  (tablesnap-chunk-heap-bytes ts0) dcs)
-                   (let ((rep1 (if (or (fx< chb1 0) (fx< sup-ch 0)) -1 (cd/add-u60 (tidrunout-rep-acc ro) sup-ch))))
+                   (let ((rep1 (if (fx< chb1 0) -1 (cd/add-u60 (fx- (tidrunout-rep-acc ro) seg-b) sup-ch))))
                      (if (fx< rep1 0)
                        (eng-vblk-err vc1 d1 nil (EngAdmitCapacityExceeded))
                        (let ((tf (put tbls tid
@@ -843,10 +848,10 @@
                                      (tablesnap-tombstones tsd) (tablesnap-seg-view tsd) (tablesnap-row-count tsd)
                                      ;; The run changes the table and total bytes equally.
                                      (fx+ (tablesnap-live-bytes ts0) (fx- (tidrunout-tot-live ro) tot-live))
-                                     (tablesnap-pinned-seg-bytes tsd) (tablesnap-delta-bytes tsd)
+                                     pin1 (tablesnap-delta-bytes tsd)
                                      (tablesnap-delta-count tsd) chb1))))
                          (apply-ops-cached snap tf (tidrunout-tot-live ro) (tidrunout-ops ro) rep1
-                                           td (tidrunout-idx ro) (tidrunout-pidxs ro) (tidrunout-drops ro) vc1 d1)))))))))))))
+                                           td (tidrunout-idx ro) (tidrunout-pidxs ro) (tidrunout-drops ro) vc1 d1 staged)))))))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Commit Protocol: Stage, Append-OK, Flush-OK, and S2 IO-Fail Poisoning
@@ -865,62 +870,66 @@
   (def- pub-rotate-pending-p ((pp PendingPub)) -> bool
     (match pp ((PubRotate _ _ _ _ _ _ _ _) t) ((PubCkpt _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ cseq _) (fx> cseq 0)) (_ nil)))
 
-  ;; Shared frame-staging core enforcing staging/normal-window, heap, and storage-reserve admission (non-acyclic).
-  (def- stage-frame-ready-len ((eng Engine) (next-snap DbSnap) (rep-bytes i64) (drops (list (pair i64 i64)))
-                                (frame-b str) (fbytes i64) (pay-len i64) (force-flush bool) (free-bytes i64))
+  ;; Upper bound on the transient heap charge of deleting one row from any table: a copied 64-slot chunk if there are
+  ;; dense chunks, and in a synced table also the copied register-tree path (2,048 B) and the tombstone (192 B and 118 B
+  ;; a column; a row-granularity tombstone is a fixed 224 B, which one column already covers).
+  (def- del-reserve ((tids (list i64)) (tbls (map i64 TableSnap)) (best i64)) -> i64
+    (if (null tids) best
+      (let* ((ts (get tbls (car tids))) (mt (tablesnap-table ts))
+             (cb (tablesnap-chunk-heap-bytes ts)) (c (if (fx< cb (cd/CHUNK-VEC-BYTES)) cb (cd/CHUNK-VEC-BYTES)))
+             (r (if (or (fx= (tablesnap-row-count ts) 0)
+                        (match (val/mobiletable-sync-gran mt) ((val/SyncLocal) t) (_ nil))) c
+                  (fx+ (fx+ c 2240) (fx* (vec-len (val/mobiletable-col-ids mt)) 118)))))
+        (del-reserve (cdr tids) tbls (if (fx> r best) r best)))))
+  ;; Heap that must stay free so that any one row of snap can be deleted: a checkpoint in seg-fmt and the copies.
+  (def snap-del-room ((snap DbSnap) (seg-fmt i64)) -> i64
+    (let ((tbls (dbsnap-tables snap))) (fx+ (snap-ckpt-est-for-fmt snap seg-fmt) (del-reserve (map-keys tbls) tbls 0))))
+  ;; A write that raises the settled heap plus that room (sync-d is the settled change of its registers) must leave the
+  ;; room free, so a full database can always be emptied. Any other write leaves no less than it found.
+  (def- admit-growth ((eng Engine) (next DbSnap) (hl ad/HeapLedger) (sync-d i64)) -> bool
+    (let* ((fmt (engine-seg-format eng)) (room (snap-del-room next fmt)))
+      (or (fx<= (fx+ (fx- (ad/heapledger-live-bytes hl) (ad/heapledger-live-bytes (engine-heap-ledger eng)))
+                     (fx+ sync-d (fx- room (snap-del-room (engine-staged-head-snap eng) fmt)))) 0)
+          (res/ok-p (ad/heap-admit-delta hl room 0)))))
+  ;; Stage applied (snapshot . (replaced bytes . dropped keys)) past every admission gate (non-acyclic).
+  (def- stage-frame-ready-len ((eng Engine) (applied (pair DbSnap (pair i64 (list (pair i64 i64))))) (frame-b str)
+                                (fbytes i64) (force-flush bool) (free-bytes i64) (sync-d i64))
       -> (res/Result StageResult EngErr)
     (if (fx< (len frame-b) 0)
-      (stage-frame-ready-len eng next-snap rep-bytes drops frame-b fbytes pay-len force-flush free-bytes)
-      (let* ((lsn (engine-next-lsn eng)) (res-ckpt (snap-ckpt-est-for-fmt next-snap (engine-seg-format eng)))
-             (mode (engine-dur-mode eng)))
+      (stage-frame-ready-len eng applied frame-b fbytes force-flush free-bytes sync-d)
+      (let* ((next-snap (car applied)) (lsn (engine-next-lsn eng)) (mode (engine-dur-mode eng))
+             (res-ckpt (snap-ckpt-est-for-fmt next-snap (engine-seg-format eng))))
         (if (fx< res-ckpt 0) (eng-err (EngAdmitCapacityExceeded))
-          (bind (fbp ss-next gate-err)
-                (if (fx= mode (sg/DUR-MODE-NORMAL))
-                  (match (ad/admit-normal-frame (engine-stage-state eng) fbytes)
-                    ((res/Err e) (values nil (engine-stage-state eng) e))
-                    ((res/Ok nd)
-                     (let* ((fbp (or force-flush (ad/normaldecision-flush-before-publish nd)))
-                            (ns0 (ad/normaldecision-next-state nd))
-                            (ns1 (if force-flush
-                                   (ad/make-stagestate (ad/stagestate-staged-txns ns0) (ad/stagestate-staged-bytes ns0)
-                                                       (ad/stagestate-unflushed-txns ns0)
-                                                       (ad/stagestate-unflushed-bytes ns0) t)
-                                   ns0)))
-                       (values fbp ns1 nil))))
-                  (match (ad/admit-stage-txn (engine-stage-state eng) fbytes)
-                    ((res/Err e) (values nil (engine-stage-state eng) e))
-                    ((res/Ok ss1)
-                     (let ((ss2 (if (fx= mode (sg/DUR-MODE-FULL))
-                                  (ad/make-stagestate (ad/stagestate-staged-txns ss1) (ad/stagestate-staged-bytes ss1)
-                                                      (fx+ (ad/stagestate-unflushed-txns ss1) 1)
-                                                      (fx+ (ad/stagestate-unflushed-bytes ss1) fbytes) t)
-                                  ss1)))
-                       (values (or (fx= mode (sg/DUR-MODE-FULL))
-                                   (and force-flush (not (fx= mode (sg/DUR-MODE-NONE))))) ss2 nil)))))
-            (if (not (null gate-err)) (eng-err (map-admit-err gate-err))
-              (let* ((ent (make-stagedentry lsn next-snap fbytes nil fbp res-ckpt rep-bytes nil))
-                     (stq (append-staged (engine-staged eng) ent))
-                     (open-pk (if (fx> res-ckpt pay-len) res-ckpt pay-len)))
-                (with-engine hl1
-                    (check-and-build-heap (engine-heap-ledger eng) next-snap
-                                          (engine-pub-unflushed eng) stq (engine-pending-pub eng) open-pk)
+          (with-admission gate
+              (if (fx= mode (sg/DUR-MODE-NORMAL))
+                (match (ad/admit-normal-frame (engine-stage-state eng) fbytes)
+                  ((res/Err e) (res/Err e)) ((res/Ok nd)
+                   (let ((ns (ad/normaldecision-next-state nd)))
+                     (res/Ok (cons (or force-flush (ad/normaldecision-flush-before-publish nd))
+                                   (ad/make-stagestate (ad/stagestate-staged-txns ns) (ad/stagestate-staged-bytes ns)
+                                                       (ad/stagestate-unflushed-txns ns) (ad/stagestate-unflushed-bytes ns)
+                                                       (or force-flush (ad/stagestate-flush-barrier-pending ns))))))))
+                (match (ad/admit-stage-txn (engine-stage-state eng) fbytes)
+                  ((res/Err e) (res/Err e)) ((res/Ok ss)
+                   (if (fx= mode (sg/DUR-MODE-FULL))
+                     (res/Ok (cons t (ad/make-stagestate (ad/stagestate-staged-txns ss) (ad/stagestate-staged-bytes ss)
+                                                         (fx+ (ad/stagestate-unflushed-txns ss) 1)
+                                                         (fx+ (ad/stagestate-unflushed-bytes ss) fbytes) t)))
+                     (res/Ok (cons (and force-flush (not (fx= mode (sg/DUR-MODE-NONE)))) ss))))))
+            (let* ((fbp (car gate)) (ss-next (cdr gate))
+                   (ent (make-stagedentry lsn next-snap fbytes nil fbp res-ckpt (car (cdr applied)) nil))
+                   (stq (append-staged (engine-staged eng) ent)) (pay-len (fx- fbytes 24))
+                   (open-pk (if (fx> res-ckpt pay-len) res-ckpt pay-len)))
+              (with-engine hl1 (check-and-build-heap (engine-heap-ledger eng) next-snap (engine-pub-unflushed eng) stq
+                                                     (engine-pending-pub eng) open-pk)
+                (if (not (admit-growth eng next-snap hl1 sync-d)) (eng-err (EngAdmitCapacityExceeded))
                   (with-admission _ (ad/admit-frame-storage (engine-storage-ledger eng) free-bytes fbytes res-ckpt)
                     (with-admission sl1 (ad/ledger-stage-frame (engine-storage-ledger eng) fbytes res-ckpt)
                       (let ((eng1 (eng-upd-run eng 0 (engine-published-lsn eng) (engine-durable-frontier eng)
                                                (fx+ lsn 1) (engine-pub-snap eng) (engine-dur-snap eng)
                                                next-snap stq (engine-pub-unflushed eng) (engine-log-sizes eng)
                                                sl1 ss-next hl1 (engine-v2 eng))))
-                        (res/Ok (make-stageresult eng1 lsn frame-b fbp drops)))))))))))))
-  ;; Compatibility wrapper for stage-frame-ready-len using (len frame-b).
-  (def- stage-frame-ready ((eng Engine) (next-snap DbSnap) (rep-bytes i64) (drops (list (pair i64 i64)))
-                            (frame-b str) (pay-len i64) (force-flush bool) (free-bytes i64)) -> (res/Result StageResult EngErr)
-    (stage-frame-ready-len eng next-snap rep-bytes drops frame-b (len frame-b) pay-len force-flush free-bytes))
-  ;; Shared frame-staging core encoding payload into ADML frame then enforcing admission.
-  (def- stage-frame-core ((eng Engine) (op i64) (next-snap DbSnap) (rep-bytes i64) (drops (list (pair i64 i64)))
-                           (pay str) (force-flush bool) (free-bytes i64)) -> (res/Result StageResult EngErr)
-    (match (lg/adml-frame-encode (engine-active-log-salt eng) op (engine-next-lsn eng) pay)
-      ((res/Err _) (res/Err (EngFrameTooLarge)))
-      ((res/Ok frame-b) (stage-frame-ready eng next-snap rep-bytes drops frame-b (len pay) force-flush free-bytes))))
+                        (res/Ok (make-stageresult eng1 lsn frame-b fbp (cdr (cdr applied)))))))))))))))
   ;; Validate common staging preconditions shared by `eng-stage-write*` and `eng-stage-custom-frame*`. Sync frames belong
   ;; to the session that owns the registers. A synced row written by another session would have no version; as long as
   ;; there is no sync state, the first open with sync gives it one.
@@ -943,27 +952,21 @@
            (pe (check-stage-preconds eng (or (fx< nops 1) (fx> nops (val/MAX-WRITE-BATCH-ROWS))) ops nil free-bytes)))
       (if (not (null pe)) (vv/make-vblkresult vc0 nil nil (res/Err pe))
         (let* ((s0 (engine-staged-head-snap eng))
-               (ar (apply-ops-cached s0 (dbsnap-tables s0) (dbsnap-total-live-bytes s0) ops 0 td 0 pidxs nil vc0 nil)))
+               (ar (apply-ops-cached s0 (dbsnap-tables s0) (dbsnap-total-live-bytes s0) ops 0 td 0 pidxs nil vc0 nil t)))
           (match (vv/vblkresult-val ar)
             ((res/Err e) (vblk-fwd-err ar e))
             ((res/Ok pr-op)
              (let ((vc1 (vv/vblkresult-vcache ar)) (d1 (vv/vblkresult-dirty ar)))
-               (if nofb
-                 (let* ((plen (cd/ops-admw-size ops 12)) (fbytes (fx+ plen 24)))
-                   (if (or (not (fx= (len (engine-active-log-salt eng)) 8)) (fx> fbytes (lg/ADML-MAX-FRAME-BYTES)))
-                     (vv/make-vblkresult vc1 d1 nil (res/Err (EngFrameTooLarge)))
-                     (match (stage-frame-ready-len (eng-with-vcache eng vc1) (car pr-op) (car (cdr pr-op))
-                                                   (cdr (cdr pr-op)) "" fbytes plen nil free-bytes)
-                       ((res/Err e) (vv/make-vblkresult vc1 d1 nil (res/Err e)))
-                       ((res/Ok sr) (vv/make-vblkresult vc1 d1 nil (res/Ok (cons sr plen)))))))
-                 (match (cd/adml-write-frame-parts (engine-active-log-salt eng) (engine-next-lsn eng) ops (lg/ADML-MAX-FRAME-BYTES))
-                   ((res/Err _) (vv/make-vblkresult vc1 d1 nil (res/Err (EngFrameTooLarge))))
-                   ((res/Ok fp)
-                    (let* ((raw0 (car fp)) (fcrc (cdr fp)) (fbytes (fx+ (len raw0) 4)))
-                      (match (stage-frame-ready-len (eng-with-vcache eng vc1) (car pr-op) (car (cdr pr-op))
-                                                    (cdr (cdr pr-op)) raw0 fbytes (fx- fbytes 24) nil free-bytes)
-                        ((res/Err e) (vv/make-vblkresult vc1 d1 nil (res/Err e)))
-                        ((res/Ok sr) (vv/make-vblkresult vc1 d1 nil (res/Ok (cons sr fcrc))))))))))))))))
+               (bind (raw fbytes tail)
+                     (if nofb (let ((plen (cd/ops-admw-size ops 12)))
+                         (values "" (if (fx= (len (engine-active-log-salt eng)) 8) (fx+ plen 24) -1) plen))
+                       (match (cd/adml-write-frame-parts (engine-active-log-salt eng) (engine-next-lsn eng) ops (lg/ADML-MAX-FRAME-BYTES))
+                         ((res/Err _) (values "" -1 0))
+                         ((res/Ok fp) (values (car fp) (fx+ (len (car fp)) 4) (cdr fp)))))
+                 (vv/make-vblkresult vc1 d1 nil
+                   (if (or (fx< fbytes 0) (fx> fbytes (lg/ADML-MAX-FRAME-BYTES))) (res/Err (EngFrameTooLarge))
+                     (match (stage-frame-ready-len (eng-with-vcache eng vc1) pr-op raw fbytes nil free-bytes 0)
+                       ((res/Err e) (res/Err e)) ((res/Ok sr) (res/Ok (cons sr tail))))))))))))))
   ;; Join split (StageResult . fcrc) into a complete StageResult with materialized frame-bytes.
   (def- eng-stage-write-impl ((eng Engine) (ops (list cd/WriteOp)) (free-bytes i64) (td bool) (pidxs (list i64)))
       -> (vv/VblkResult (res/Result StageResult EngErr))
@@ -991,33 +994,28 @@
   (def eng-stage-write ((eng Engine) (ops (list cd/WriteOp)) (free-bytes i64)) -> (res/Result StageResult EngErr) (vv/vblkresult-val (eng-stage-write-impl eng ops free-bytes nil nil)))
 
   ;; Shared implementation for `eng-stage-custom-frame*` threading exact VerifiedCache and corrupt-id (non-acyclic).
-  (def- eng-stage-custom-frame-impl ((eng Engine) (op i64) (ops (list cd/WriteOp)) (pay str) (force-flush bool)
-                                     (free-bytes i64) (td bool) (pidxs (list i64))) -> (vv/VblkResult (res/Result StageResult EngErr))
-    (if (fx< (len pay) 0)
-      (eng-stage-custom-frame-impl eng op ops pay force-flush free-bytes td pidxs)
-      (let* ((vc0 (engine-vcache eng))
-             (merge (fx= op (lg/ADML-OP-SYNC-MERGE))) (sync-op (or merge (fx= op (lg/ADML-OP-GROUP))))
-             ;; Only a merge frame carries rows: rows staged with another frame would never reach the log.
-             (bad-op (or (not (or sync-op (fx= op (lg/ADML-OP-CHECKPOINT-MARKER)))) (and (not merge) (not (null ops)))))
-             (pe (check-stage-preconds eng (or bad-op (fx> (len ops) (val/MAX-WRITE-BATCH-ROWS))) ops sync-op free-bytes)))
-        (if (not (null pe))
-          (eng-vblk-err vc0 nil nil pe)
-          (let* ((s0 (engine-staged-head-snap eng))
-                 (ar (apply-ops-cached s0 (dbsnap-tables s0) (dbsnap-total-live-bytes s0) ops 0 td 0 pidxs nil vc0 nil)))
-            (match (vv/vblkresult-val ar)
-              ((res/Err e) (vblk-fwd-err ar e))
-              ((res/Ok pr-op)
-               (let ((vc1 (vv/vblkresult-vcache ar)))
-                 (vv/make-vblkresult vc1 (vv/vblkresult-dirty ar) nil
-                   (stage-frame-core (eng-with-vcache eng vc1) op (car pr-op) (car (cdr pr-op))
-                                     (cdr (cdr pr-op)) pay force-flush free-bytes))))))))))
+  (def eng-stage-custom-frame-vcache ((eng Engine) (op i64) (ops (list cd/WriteOp)) (pay str) (force-flush bool)
+                                     (free-bytes i64) (td bool) (pidxs (list i64)) (sync-d i64)) -> (vv/VblkResult (res/Result StageResult EngErr))
+    (let* ((vc0 (engine-vcache eng))
+           (merge (fx= op (lg/ADML-OP-SYNC-MERGE))) (sync-op (or merge (fx= op (lg/ADML-OP-GROUP))))
+           ;; Only a merge frame carries rows: rows staged with another frame would never reach the log.
+           (bad-op (or (not (or sync-op (fx= op (lg/ADML-OP-CHECKPOINT-MARKER)))) (and (not merge) (not (null ops)))))
+           (pe (check-stage-preconds eng (or bad-op (fx> (len ops) (val/MAX-WRITE-BATCH-ROWS))) ops sync-op free-bytes)))
+      (if (not (null pe))
+        (eng-vblk-err vc0 nil nil pe)
+        (let* ((s0 (engine-staged-head-snap eng))
+               (ar (apply-ops-cached s0 (dbsnap-tables s0) (dbsnap-total-live-bytes s0) ops 0 td 0 pidxs nil vc0 nil t)))
+          (match (vv/vblkresult-val ar)
+            ((res/Err e) (vblk-fwd-err ar e))
+            ((res/Ok pr-op)
+             (let ((vc1 (vv/vblkresult-vcache ar)))
+               (vv/make-vblkresult vc1 (vv/vblkresult-dirty ar) nil
+                 (match (lg/adml-frame-encode (engine-active-log-salt eng) op (engine-next-lsn eng) pay)
+                   ((res/Err _) (res/Err (EngFrameTooLarge))) ((res/Ok frame-b)
+                    (stage-frame-ready-len (eng-with-vcache eng vc1) pr-op frame-b (len frame-b) force-flush free-bytes sync-d)))))))))))
 
-  ;; Stage one custom ADML transaction threading VblkResult.
-  (def eng-stage-custom-frame-vcache ((eng Engine) (op i64) (ops (list cd/WriteOp)) (pay str) (force-flush bool) (free-bytes i64)) -> (vv/VblkResult (res/Result StageResult EngErr)) (eng-stage-custom-frame-impl eng op ops pay force-flush free-bytes nil nil))
-  ;; Stage one custom ADML transaction with drops threading VblkResult.
-  (def eng-stage-custom-frame-drops-vcache ((eng Engine) (op i64) (ops (list cd/WriteOp)) (pay str) (force-flush bool) (free-bytes i64) (pidxs (list i64))) -> (vv/VblkResult (res/Result StageResult EngErr)) (eng-stage-custom-frame-impl eng op ops pay force-flush free-bytes t pidxs))
   ;; Stage one custom ADML transaction (SYNC-MERGE, GROUP, CHECKPOINT-MARKER) with optional WriteOps.
-  (def eng-stage-custom-frame ((eng Engine) (op i64) (ops (list cd/WriteOp)) (pay str) (force-flush bool) (free-bytes i64)) -> (res/Result StageResult EngErr) (vv/vblkresult-val (eng-stage-custom-frame-impl eng op ops pay force-flush free-bytes nil nil)))
+  (def eng-stage-custom-frame ((eng Engine) (op i64) (ops (list cd/WriteOp)) (pay str) (force-flush bool) (free-bytes i64)) -> (res/Result StageResult EngErr) (vv/vblkresult-val (eng-stage-custom-frame-vcache eng op ops pay force-flush free-bytes nil nil 0)))
 
   ;; Mark earliest unappended staged entry with lsn as appended (strict FIFO append order).
   (def- mark-first-unappended ((xs (list StagedEntry)) (lsn i64) (acc (list StagedEntry)))
@@ -1166,7 +1164,7 @@
                                    (stagedentry-retained-delta s) (stagedentry-sets-rebuild-fence s))))
         (recompute-staged-fmt (cdr xs) fmt nm (cons s1 acc)))))
 
-  ;; Atomically switch Engine.seg-format (1 or 2) after verifying free-bytes funds the new reserve (non-acyclic).
+  ;; Switch Engine.seg-format (1 or 2) if free-bytes funds the new reserve and format 2 leaves heap to delete a row.
   (def eng-set-seg-format ((eng Engine) (new-fmt i64) (free-bytes i64)) -> (res/Result Engine EngErr)
     (cond
       ((fx< (len (engine-cut-schema-fp eng)) 0) (eng-set-seg-format eng new-fmt free-bytes))
@@ -1176,6 +1174,10 @@
            (ad/storageledger-ckpt-active (engine-storage-ledger eng))) (eng-err (EngInvalidState)))
       ((or (and (not (fx= new-fmt 1)) (not (fx= new-fmt 2))) (fx< free-bytes 0)) (eng-err (EngBadArg)))
       ((fx= new-fmt (engine-seg-format eng)) (res/Ok eng))
+      ((and (fx= new-fmt 2)
+            (not (res/ok-p (ad/heap-admit-delta (engine-heap-ledger eng)
+                                                (snap-del-room (engine-staged-head-snap eng) 2) 0))))
+       (eng-err (EngAdmitCapacityExceeded)))
       (t
        (let* ((d-est (snap-ckpt-est-for-fmt (engine-dur-snap eng) new-fmt))
               (u-pr (recompute-unfl-fmt (engine-pub-unflushed eng) new-fmt d-est nil))
@@ -1183,9 +1185,8 @@
               (m2 (cdr s-pr)))
          (if (fx< m2 0) (eng-err (EngAdmitCapacityExceeded))
            (with-admission sl1 (ad/ledger-advance-durable-frontier (engine-storage-ledger eng) m2)
-             (let ((avail (ad/available-space sl1 free-bytes)) (def (ad/storage-deficit sl1 free-bytes))
-                   (rsv (ad/storage-reserve sl1 m2)))
-               (if (or (fx< avail 0) (fx< def 0) (fx< rsv 0) (fx> def 0) (fx> rsv avail))
+             (let ((avail (ad/available-space sl1 free-bytes)) (rsv (ad/storage-reserve sl1 m2)))
+               (if (or (fx< rsv 0) (fx> rsv avail))
                  (eng-err (EngAdmitStorageFull))
                  (res/Ok (eng-upd-run eng (engine-rebuild-fence-lsn eng) (engine-published-lsn eng)
                                       (engine-durable-frontier eng) (engine-next-lsn eng) (engine-pub-snap eng)
@@ -1559,7 +1560,7 @@
   ;; Finalize staged migration after rebuild admission (checks row 1 MiB limit, openability + staged heap peak, stages).
   (def- finish-mig-stage ((eng Engine) (ts TableSnap) (tid i64) (new-mt val/MobileTable) (new-ver i64) (new-fp str)
                           (adsc-b str) (frame-b str) (pay-len i64) (lsn i64) (non-empty bool) (fbp bool)
-                          (post-ckpt i64) (mig-open-pk i64) (ss1 ad/StageState)) -> (res/Result StageResult EngErr)
+                          (post-ckpt i64) (ss1 ad/StageState)) -> (res/Result StageResult EngErr)
     (let ((rm-res (tablesnap-rows-checked-vcache ts (engine-vcache eng))))
       (with-ok rmap (vv/vblkresult-val rm-res)
         (let ((eng-vc (eng-with-vcache eng (vv/vblkresult-vcache rm-res))))
@@ -1582,7 +1583,8 @@
                  (if (fx< (tablesnap-chunk-heap-bytes ts1) 0)
                    (eng-err (EngAdmitCapacityExceeded))
                    (with-engine _
-                       (check-and-build-heap (engine-heap-ledger eng-vc) snap1 nil nil (PubNone) mig-open-pk)
+                       (check-and-build-heap (engine-heap-ledger eng-vc) snap1 nil nil (PubNone)
+                                             (snap-del-room snap1 (engine-seg-format eng-vc)))
                      (with-engine hl1
                          (check-and-build-heap (engine-heap-ledger eng-vc) snap1 nil stq (PubNone) pay-len)
                        (with-admission sl1 (ad/ledger-stage-frame (engine-storage-ledger eng-vc) fbytes post-ckpt)
@@ -1659,7 +1661,7 @@
                                                              free-bytes admit-pk fbytes post-ckpt)
                                (with-admission ss1 (ad/admit-stage-txn (engine-stage-state eng) fbytes)
                                  (finish-mig-stage eng ts tid new-mt new-ver new-fp adsc-b frame-b (len pay) lsn
-                                                   non-empty fbp post-ckpt mig-open-pk ss1)))))))))))))))
+                                                   non-empty fbp post-ckpt ss1)))))))))))))))
 
   ;; True iff every table in tbls has zero rows (100% tail-recursive).
   (def- all-tables-empty-p ((tids (list i64)) (tbls (map i64 TableSnap))) -> bool
@@ -1673,7 +1675,7 @@
     (if (not (has (dbsnap-tables snap) tid))
       (res/Err (EngNotFound))
       (match (vv/vblkresult-val (apply-ops-cached snap (dbsnap-tables snap) (dbsnap-total-live-bytes snap)
-                                                  (rsv/rows->put-ops tid rows nil) 0 nil 0 nil nil (vv/vv-cache-new 0) nil))
+                                                  (rsv/rows->put-ops tid rows nil) 0 nil 0 nil nil (vv/vv-cache-new 0) nil nil))
         ((res/Err e) (res/Err e))
         ((res/Ok pr) (res/Ok (car pr))))))
 
@@ -1935,7 +1937,7 @@
                           (allow-compact bool)) -> (res/Result Engine EngErr)
     (let* ((s0 (engine-pub-snap eng))
            (ar (apply-ops-cached s0 (dbsnap-tables s0) (dbsnap-total-live-bytes s0) ops 0 nil 0 nil nil
-                                 (engine-vcache eng) nil)))
+                                 (engine-vcache eng) nil nil)))
       (with-engine pr (vv/vblkresult-val ar)
         (finish-replay-snap (eng-with-vcache eng (vv/vblkresult-vcache ar)) (car pr) lsn (engine-rebuild-fence-lsn eng)
                             (cd/add-u60 (car (cdr pr)) pay-len) confirm-durable allow-compact))))
