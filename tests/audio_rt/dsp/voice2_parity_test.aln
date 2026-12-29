@@ -2,13 +2,13 @@
 (import sh :as sh)
 (import str :as s)
 (import audio_rt.sched :as sc)
+(import audio_rt.eval :as ev)
 (import audio_rt.f32_exact :as fe)
 (import ml.math_pure :as mp)
 (import audio_rt_test_helpers :only (fabs rep-f take-n))
 (import dsp.spectral_oracle_test :as host)
 (import audio_rt.kernels_w5 :as kw5)
 (import dsp.driver_helpers :as dh)
-(import audio_rt.eval :as ev)
 ;; Staged upstream tree, or nil when the comparator cannot run.
 (def- find-webrtc () -> (? str) (!fs-ro !exec)
   (dh/find-upstream "WEBRTC_SRC_DIR" "/tmp/adsp_webrtc/webrtc-audio-processing-1.3" "webrtc/modules/audio_processing/agc2/limiter.cc"))
@@ -403,8 +403,10 @@
 ;; Missing regions and extra cells fail the reference comparison.
 (def- int-image ((sl ev/Slab) (name str) (want (list i64))) -> bool
   (let ((got (ev/slab-get sl name))) (and got (image-ints got want 0))))
-;; Frozen approximation_params_x from WebRTC 1.3 agc2/interpolated_gain_curve.cc.
-;; Small parity noise does not visit the limiter knee, so check every boundary at initialization.
+;; Frozen approximation_params_{x,m,q} from WebRTC 1.3 agc2/interpolated_gain_curve.cc.
+;; Small parity noise visits only segment 13 of the 32-segment limiter knee,
+;; so pin all 32 boundaries plus all 64 slopes and intercepts at initialization.
+;; Zeroing any one of q[0], q[15], q[31], m[0], m[15] or m[31] fails here.
 (def- agc-init-reference ((rates (list i64)) (fused bool)) -> bool
   (if (null rates) t
     (let* ((sr (car rates)) (p (kw5/agc2-standalone sr fused))
@@ -419,6 +421,24 @@
              33541.46484375 33724.84375 33819.53515625 34009.5390625
              34200.05859375 34389.81640625 34674.48828125 35054.375
              35434.86328125 35814.81640625 36195.16796875 36575.03125))
+           (float-image sl "agc_igc_m" (list
+             -3.515235675877192989e-07 -1.050251626111275982e-06 -2.085213736791047268e-06 -3.443004743530764244e-06
+             -4.773849468620028347e-06 -6.077375928725814447e-06 -7.353257842623861507e-06 -8.601219633419532329e-06
+             -9.821013009059242904e-06 -1.101243378798244521e-05 -1.217532644659513608e-05 -1.330956911260727793e-05
+             -1.441507538402220234e-05 -1.549179251014720649e-05 -1.653970684856176376e-05 -1.755882840370759368e-05
+             -1.854918446042574942e-05 -1.951086778717581183e-05 -2.044398024736437947e-05 -2.1348627342376858e-05
+             -2.222496914328075945e-05 -2.265374678245279938e-05 -2.242570917587727308e-05 -2.220122041762806475e-05
+             -2.19802095671184361e-05 -2.176260204578284174e-05 -2.133731686626560986e-05 -2.092481918225530535e-05
+             -2.052459603874012828e-05 -2.013615448959171772e-05 -1.975903069251216948e-05 -1.939277899509761482e-05))
+           (float-image sl "agc_igc_q" (list
+             1.010565876960754395 1.031631827354431152 1.062929749488830566 1.104239225387573242
+             1.144973039627075195 1.185109615325927734 1.224629044532775879 1.263512492179870605
+             1.301741957664489746 1.339300632476806641 1.376173257827758789 1.412345528602600098
+             1.447803974151611328 1.482536554336547852 1.516532182693481445 1.549780607223510742
+             1.582272171974182129 1.613999366760253906 1.644955039024353027 1.675132393836975098
+             1.704526185989379883 1.718986630439758301 1.711274504661560059 1.703639745712280273
+             1.696081161499023438 1.688597679138183594 1.673851132392883301 1.659391283988952637
+             1.645209431648254395 1.631297469139099121 1.617647409439086914 1.604251742362976074))
            (float-image sl "agc_f" (list -8.0 0.0 0.0 20.0 -90.0 8.0 2.51188643150958 1.0 0.0 1.0
                                        0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0))
            (int-image sl "agc_i" (list 1200 0 0 0 1 1 0 2 3 1 0 0))
@@ -427,17 +447,186 @@
 (def check-reference () -> i64
   (if (and (agc-init-reference (list 16000 32000 48000) nil)
            (agc-init-reference (list 16000 32000 48000) t)) 0 1))
+;; Sum of the 16-sample sched probe.
+(def- golden-sum ((bs str) (i i64) (acc f64)) -> f64
+  (if (fx>= i 16) acc (golden-sum bs (fx+ i 1) (f64+ acc (host/f32-sample bs i)))))
+;; Run AGC2 alone on loud noise and keep the last block.
+;; NOTE: loud-only run below always sits at the gain floor (minus 0.03 dB per
+;; block); check-agc-multi is the real AGC2 fault gate with rise and fall.
+(def- run-agc-loud ((p sc/Program) (st sc/SchedState) (b i64) (seed i64)) -> sc/SchedOut
+  (let* ((noise (host/noise-frame 160 seed (fe/f32-div 0.9 32768.0) nil))
+         (o (host/sched-block p st (list (car noise) (rep-f 160 (fe/f32-round 0.95) nil)) 160)))
+    (if (fx>= (fx+ b 1) 40) o (run-agc-loud p (sc/schedout-state o) (fx+ b 1) (cdr noise)))))
+;; Run AEC on correlated mic/far noise and keep the last block.
+(def- run-aec-loud ((p sc/Program) (st sc/SchedState) (b i64) (seed i64)) -> sc/SchedOut
+  (let* ((noise (host/noise-frame 128 seed (fe/f32-div 0.5 32768.0) nil))
+         (o (host/sched-block p st (list (car noise) (car noise) (rep-f 128 1.0 nil)) 128)))
+    (if (fx>= (fx+ b 1) 40) o (run-aec-loud p (sc/schedout-state o) (fx+ b 1) (cdr noise)))))
+;; Run the voice chain on loud noise and keep the last block.
+(def- run-vce-loud ((p sc/Program) (st sc/SchedState) (b i64) (seed i64)) -> sc/SchedOut
+  (let* ((noise (host/noise-frame 160 seed (fe/f32-div 0.5 32768.0) nil))
+         (o (host/sched-block p st (list (car noise) (rep-f 160 (fe/f32-round 0.95) nil)) 160)))
+    (if (fx>= (fx+ b 1) 20) o (run-vce-loud p (sc/schedout-state o) (fx+ b 1) (cdr noise)))))
+;; Multi-phase AGC2 fixture by global block: 0-39 quiet high-prob (amp 0.001,
+;; prob 0.95), 40-79 loud high-prob (0.9, 0.95), 80-119 quiet high-prob,
+;; 120-139 quiet low-prob hold (0.001, 0.05), 140-159 loud high-prob.
+;; Asserted trajectory: gain falls 40-79 (g80<g40), keeps falling 80-119, holds
+;; exactly across the low-prob window (g140==g120), then rises 140-159
+;; (g160>g140); level reads higher when loud (l80>l40, l80>l160) and the smoothed
+;; noise estimate falls across phases (n40>n80>n160). Quiet amp 0.001 gives
+;; instantaneous frame energy ~53574 (smoothed n40=53574.08, floor near minus 65
+;; dBFS); loud amp 0.9 gives instantaneous frame energy ~4.4e10 while the smoothed
+;; estimator reads only n80=35839.56, with headroom 0 dB forcing gain down. The
+;; 500-block headroom cap (~15.7 dB) is pinned separately by check-agc-headroom,
+;; not here. Final loud gives a recent transient for attack/release faults;
+;; check-agc-headroom and check-agc-limiter-knee carry the headroom-cap and
+;; limiter-knee fault gates.
+(def- agc-scale-for ((b i64)) -> f64
+  (cond ((fx< b 40) 0.001) ((fx< b 80) 0.9) ((fx< b 120) 0.001) ((fx< b 140) 0.001) (t 0.9)))
+;; Speech probability by block: high except a low-prob hold segment at 120-139.
+(def- agc-prob-for ((b i64)) -> f64
+  (if (and (fx>= b 120) (fx< b 140)) 0.05 0.95))
+;; Run multi-phase blocks [b, n) from st/seed; returns the last output paired with
+;; the next seed so callers resume across checkpoints instead of restarting at 0.
+(def- run-agc-prefix ((p sc/Program) (st sc/SchedState) (b i64) (n i64) (seed i64)) -> (pair sc/SchedOut i64)
+  (let* ((amp (agc-scale-for b))
+         (prob (agc-prob-for b))
+         (noise (host/noise-frame 160 seed (fe/f32-div amp 32768.0) nil))
+         (o (host/sched-block p st (list (car noise) (rep-f 160 (fe/f32-round prob) nil)) 160)))
+    (if (fx>= (fx+ b 1) n) (cons o (cdr noise)) (run-agc-prefix p (sc/schedout-state o) (fx+ b 1) n (cdr noise)))))
+;; Read one agc_f float slot (0 level_dbfs, 5 last_gain_db, 7 noise_energy, 8 limiter fsl).
+(def- agc-f-val ((st sc/SchedState) (idx i64)) -> f64
+  (let ((v (ev/slab-get (sc/schedstate-slab st) "agc_f")))
+    (if-some (vv v) (match (at vv idx) ((ev/VF f) f) (_ 0.0)) 0.0)))
+;; Read one agc_i int slot (0 time_to_full).
+(def- agc-i-val ((st sc/SchedState) (idx i64)) -> int
+  (let ((v (ev/slab-get (sc/schedstate-slab st) "agc_i")))
+    (if-some (vv v) (match (at vv idx) ((ev/VI n) n) (_ -1)) -1)))
+;; Order-sensitive digest over a 16-sample probe (same mixing as NS digests).
+(def- v2-digest ((bs str) (i i64) (h i64)) -> i64
+  (if (fx>= i 16) h
+    (let* ((w (host/f32-word bs i))
+           (tmp (fxand (fxxor (fxxor (fxshl h 7) (fxshr h 5)) w) 4294967295)))
+      (v2-digest bs (fx+ i 1) (fxand (fx* tmp 16777619) 4294967295)))))
+;; Digest of a probe in forward order.
+(def- v2-digest-of ((bs str)) -> i64 (v2-digest bs 0 2166136261))
+;; Multi-phase AGC2 fault gate probe (prints trajectory once goldens are zero).
+;; GOLDEN PIN (self-derived regression pin): gains/levels/noises/digest below
+;; are scheduler goldens; gain falls 40-79, holds exactly across the low-prob
+;; window, then rises 140-159, with level higher when loud and the smoothed noise
+;; estimate falling across phases, and ttfb zero (confident). Checkpoints resume
+;; from the previous state and seed (40/80/120/140) instead of restarting at
+;; block 0. Update only with review.
+(def- check-agc-multi () -> i64 !io
+  (let* ((p (kw5/agc2-standalone 16000 t))
+         (st0 (host/sched-start p 16000 nil))
+         (r40 (run-agc-prefix p st0 0 40 777777))
+         (o40 (car r40)) (seed40 (cdr r40))
+         (st40 (sc/schedout-state o40))
+         (g40 (agc-f-val st40 5)) (l40 (agc-f-val st40 0)) (n40 (agc-f-val st40 7))
+         (r80 (run-agc-prefix p st40 40 80 seed40))
+         (o80 (car r80)) (seed80 (cdr r80))
+         (st80 (sc/schedout-state o80))
+         (g80 (agc-f-val st80 5)) (l80 (agc-f-val st80 0)) (n80 (agc-f-val st80 7))
+         (r120 (run-agc-prefix p st80 80 120 seed80))
+         (o120 (car r120)) (seed120 (cdr r120))
+         (st120 (sc/schedout-state o120))
+         (g120 (agc-f-val st120 5))
+         (r140 (run-agc-prefix p st120 120 140 seed120))
+         (o140 (car r140)) (seed140 (cdr r140))
+         (st140 (sc/schedout-state o140))
+         (g140 (agc-f-val st140 5))
+         (r160 (run-agc-prefix p st140 140 160 seed140))
+         (o160 (car r160))
+         (st160 (sc/schedout-state o160))
+         (g160 (agc-f-val st160 5)) (l160 (agc-f-val st160 0)) (n160 (agc-f-val st160 7))
+         (tt (agc-i-val st160 0))
+         (probe (strbuf-to-str (host/pack-frame (strbuf-new 64) (take-n (car (sc/schedout-outs o160)) 16 nil))))
+         (hd (v2-digest-of probe)))
+    ;; GOLDEN PIN values (self-derived, update only with review).
+    (if (and (f64= g40 9.199989318847656) (f64= g80 8.059999465942383) (f64= g120 6.919991970062256)
+             (f64= g140 6.919991970062256) (f64= g160 7.519996166229248)
+             (f64= l40 -42.926116943359375) (f64= l80 -12.204792022705078) (f64= l160 -15.114097595214844)
+             (f64= n40 53574.0859375) (f64= n80 35839.5625) (f64= n160 27048.814453125)
+             (fx= hd 1836537605) (= tt 0)
+             (f64> g40 8.0) (f64< g80 g40) (f64= g140 g120) (f64> g160 g140)
+             (f64> l80 l40) (f64> l80 l160) (f64> n40 n80) (f64> n80 n160)) 0
+      (progn (print-err (cat "[FAIL] voice2 AGC2 multi changed g40=" (str g40) " g80=" (str g80) " g120=" (str g120) " g140=" (str g140) " g160=" (str g160) " l40=" (str l40) " l80=" (str l80) " l160=" (str l160) " n40=" (str n40) " n80=" (str n80) " n160=" (str n160) " ttfb=" (str tt) " digest=" (str hd))) 1))))
+;; Run fixed-amp blocks [b, n) from st/seed; returns the last output paired with
+;; the next seed so the headroom gate resumes 500-600 instead of restarting at 0.
+(def- run-agc-const ((p sc/Program) (st sc/SchedState) (b i64) (n i64) (seed i64) (amp f64) (prob f64)) -> (pair sc/SchedOut i64)
+  (let* ((noise (host/noise-frame 160 seed (fe/f32-div amp 32768.0) nil))
+         (o (host/sched-block p st (list (car noise) (rep-f 160 (fe/f32-round prob) nil)) 160)))
+    (if (fx>= (fx+ b 1) n) (cons o (cdr noise)) (run-agc-const p (sc/schedout-state o) (fx+ b 1) n (cdr noise) amp prob))))
+;; Limiter-knee fault gate: 0.4 amplitude lands fsl squarely inside [30057, 36766]
+;; at segment 13 (x[13]=32257.82 < 32410.46 < x[14]=32441.2). This gate pins the
+;; functional knee output for that one segment; agc-init-reference above pins all
+;; 64 slopes and intercepts (m[0..31], q[0..31]) directly at initialization.
+;; GOLDEN PIN (self-derived regression pin): fsl=32410.46, level 9.115 at prob 0.92
+;; vs held minus 8.0 at prob 0.85, output sum/digest below. Replacing the limiter
+;; curve with 0.5 halves knee output and fails sum/digest; moving the 0.9 speech
+;; threshold to 0.8/1.0 flips the 0.85/0.92 level split. Update only with review.
+(def- check-agc-limiter-knee () -> i64 !io
+  (let* ((p (kw5/agc2-standalone 16000 t))
+         (st0 (host/sched-start p 16000 nil))
+         (o92 (car (run-agc-const p st0 0 40 777777 0.4 0.92)))
+         (s92 (sc/schedout-state o92))
+         (g92 (agc-f-val s92 5)) (l92 (agc-f-val s92 0)) (f92 (agc-f-val s92 8))
+         (o85 (car (run-agc-const p st0 0 40 777777 0.4 0.85)))
+         (s85 (sc/schedout-state o85))
+         (l85 (agc-f-val s85 0)) (f85 (agc-f-val s85 8))
+         (probe92 (strbuf-to-str (host/pack-frame (strbuf-new 64) (take-n (car (sc/schedout-outs o92)) 16 nil))))
+         (sm92 (golden-sum probe92 0 0.0)) (hd92 (v2-digest-of probe92)))
+    (if (and (f64= f92 32410.462890625) (f64= f85 32410.462890625)
+             (f64> f92 30057.0) (f64< f92 36766.0)
+             (f64= l92 9.115045547485352) (f64= l85 -8.0)
+             (f64= sm92 1.5766664538532495) (fx= hd92 1337757049)) 0
+      (progn (print-err (cat "[FAIL] voice2 AGC2 limiter knee changed f92=" (str f92) " f85=" (str f85) " l92=" (str l92) " l85=" (str l85) " sum=" (str sm92) " digest=" (str hd92))) 1))))
+;; Headroom-cap fault gate: long quiet run converges to the headroom cap (~15.7 dB)
+;; and stays flat. GOLDEN PIN (self-derived regression pin): gain below is the
+;; scheduler golden at 500/600 quiet blocks; removing the headroom limit lets gain
+;; rise toward ~27 dB and fails. Update only with review.
+(def- check-agc-headroom () -> i64 !io
+  (let* ((p (kw5/agc2-standalone 16000 t))
+         (st0 (host/sched-start p 16000 nil))
+         (r500 (run-agc-const p st0 0 500 777777 0.001 0.95))
+         (o500 (car r500)) (seed500 (cdr r500))
+         (s500 (sc/schedout-state o500))
+         (g500 (agc-f-val s500 5))
+         (r600 (run-agc-const p s500 500 600 seed500 0.001 0.95))
+         (o600 (car r600))
+         (s600 (sc/schedout-state o600))
+         (g600 (agc-f-val s600 5)))
+    (if (and (f64= g500 15.723709106445312) (f64= g600 15.723709106445312)) 0
+      (progn (print-err (cat "[FAIL] voice2 AGC2 headroom changed g500=" (str g500) " g600=" (str g600))) 1))))
+;; Pin the long-run sched probes exactly (slow tracking faults diverge by block 20).
+;; GOLDEN PIN (self-derived regression pin): sa/se/sv below are scheduler goldens,
+;; pinned to catch drift; the loud-only AGC2 run always sits at the gain floor,
+;; so check-agc-multi carries the rise/fall fault gate.
+(def- check-long-goldens () -> i64 !io
+  (let* ((pa (kw5/agc2-standalone 16000 t))
+         (oa (run-agc-loud pa (host/sched-start pa 16000 nil) 0 777777))
+         (sa (golden-sum (strbuf-to-str (host/pack-frame (strbuf-new 64) (take-n (car (sc/schedout-outs oa)) 16 nil))) 0 0.0))
+         (pe (kw5/w9-aec 16000 t))
+         (oe (run-aec-loud pe (host/sched-start pe 16000 nil) 0 123456789))
+         (se (golden-sum (strbuf-to-str (host/pack-frame (strbuf-new 64) (take-n (cadr (sc/schedout-outs oe)) 16 nil))) 0 0.0))
+         (pv (kw5/w10b-voice-chain 16000 t))
+         (ov (run-vce-loud pv (host/sched-start pv 16000 nil) 0 987654321))
+         (sv (golden-sum (strbuf-to-str (host/pack-frame (strbuf-new 64) (take-n (car (sc/schedout-outs ov)) 16 nil))) 0 0.0)))
+    (if (and (f64= sa 1.6253007762134075) (f64= se 9.537697769701481e-05) (f64= sv -0.3800783008337021)) 0
+      (progn (print-err (cat "[FAIL] voice2_parity_test: long goldens changed " (str sa) " " (str se) " " (str sv))) 1))))
 ;; The upstream compiler and checkout gate only the real AGC2 comparison.
 (def main () -> i64 (!io !fs !fs-ro !exec !actors !try)
   (if (not (fx= (check-reference) 0))
     (progn (print-err "[FAIL] voice2_parity_test: independent DSP reference") 1)
-    (sh/with-temp-dir "adsp_v2_par"
-      (lambda ((dir str))
-        (let* ((h (host/hosts "voice2_parity_test" ""))
-               (native (or (host/hosts-native h) (not (null (host/hosts-qemu h))))))
-          (host/prebuild-c11 dir (host/hosts-cc h) (host/parity-flags)
-            (list (kw5/agc2-standalone 16000 t) (kw5/w9-aec 16000 t) (kw5/w9-aec 48000 t) (kw5/w10b-voice-chain 16000 t)))
-          (fx+ (fx+ (check-upstream dir) (check-v2-parity h dir))
-               (fx+ (if (host/hosts-cc h) (run-quality h dir t) 0)
-                    (if native (run-quality h dir nil)
-                      (progn (print "[SKIP] voice2_parity_test (AEC quality): native host unavailable") 0)))))))))
+    (fx+ (fx+ (fx+ (check-long-goldens) (check-agc-multi)) (fx+ (check-agc-limiter-knee) (check-agc-headroom)))
+         (sh/with-temp-dir "adsp_v2_par"
+           (lambda ((dir str))
+             (let* ((h (host/hosts "voice2_parity_test" ""))
+                    (native (or (host/hosts-native h) (not (null (host/hosts-qemu h))))))
+               (host/prebuild-c11 dir (host/hosts-cc h) (host/parity-flags)
+                 (list (kw5/agc2-standalone 16000 t) (kw5/w9-aec 16000 t) (kw5/w9-aec 48000 t) (kw5/w10b-voice-chain 16000 t)))
+               (fx+ (fx+ (check-upstream dir) (check-v2-parity h dir))
+                    (fx+ (if (host/hosts-cc h) (run-quality h dir t) 0)
+                         (if native (run-quality h dir nil)
+                           (progn (print "[SKIP] voice2_parity_test (AEC quality): native host unavailable") 0))))))))))

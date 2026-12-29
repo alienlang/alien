@@ -1,7 +1,11 @@
 ;;; Live upstream WebRTC VAD (W7) frame-decision parity (docs/ALIEN-AUDIO-DSP-DESIGN.md sections 9, 10.3, 10.4, 11).
 (import sh :as sh)
+(import ml.math_pure :as mp)
 (import audio_rt.sched :as sc)
+(import audio_rt.eval :as ev)
+(import audio_rt.fft_common :as fc)
 (import audio_rt.f32_exact :as fe)
+(import audio_rt_test_helpers :only (rep-f))
 (import dsp.spectral_oracle_test :as host)
 (import audio_rt.nodes_vad :as nvad)
 (import dsp.driver_helpers :as dh)
@@ -266,6 +270,52 @@
            (vad-formula-reference (list 8000 16000 32000 48000) t)
            (vad-uniform-reference (list 8000 16000 32000 48000) nil)
            (vad-uniform-reference (list 8000 16000 32000 48000) t)) 0 1))
+(def- find-ci ((cs (list sc/ConstInit)) (nm str)) -> (? sc/ConstInit)
+  (cond
+    ((null cs) nil)
+    ((equal (sc/constinit-region (car cs)) nm) (car cs))
+    (t (find-ci (cdr cs) nm))))
+;; Pin the GMM weights and mode thresholds exactly.
+(def- check-vad-consts () -> i64 (!io !try)
+  (let* ((cs (nvad/vad-const-inits))
+         (nw (find-ci cs "vad_c_nw")) (thr (find-ci cs "vad_c_thr")))
+    (if (and (not (null nw)) (not (null thr))
+             (equal (sc/constinit-values nw) (fc/vi-list (list 34 62 72 66 53 25 94 66 56 62 75 103) nil))
+             (equal (sc/constinit-values thr) (fc/vi-list (list 8 14 24 57 8 14 37 100 6 9 82 285 6 9 94 1100) nil))) 0
+      (progn (print-err "[FAIL] vad_parity_test: vad const tables changed") 1))))
+;; Read one vad_meta word.
+(def- meta-get ((st sc/SchedState) (i i64))
+  (let ((m (ev/slab-get (sc/schedstate-slab st) "vad_meta")))
+    (if-some (v m) (match (at v i) ((ev/VI x) x) (_ -99)) -98)))
+;; Run blocks of zeros and return the final state.
+(def- run-zeros ((p sc/Program) (st sc/SchedState) (fr i64) (n i64)) -> sc/SchedState
+  (if (fx>= fr 5) st
+    (let ((o (host/sched-block p st (list (rep-f n 0.0 nil)) n)))
+      (run-zeros p (sc/schedout-state o) (fx+ fr 1) n))))
+;; Silence must leave nsph at 0 (no speech history).
+(def- check-silence () -> i64 !io
+  (let* ((p (nvad/w7-vad-program 16000 0 t))
+         (st (run-zeros p (host/sched-start p 16000 nil) 0 160)))
+    (if (= (meta-get st 2) 0) 0
+      (progn (print-err "[FAIL] vad_parity_test: nsph after silence is not 0") 1))))
+;; Speech-like burst with 300, 900 and 2100 Hz formants.
+(def- speech-blk ((fr i64) (n i64) (i i64) (acc (list f64))) -> (list f64)
+  (if (fx>= i n) (reverse acc)
+    (let* ((t (f64/ (f64 (fx+ (fx* fr n) i)) 16000.0)) (tp 6.283185307179586)
+           (v (f64+ (f64* 0.25 (mp/sin (f64* tp (f64* 300.0 t))))
+                     (f64+ (f64* 0.15 (mp/sin (f64* tp (f64* 900.0 t))))
+                           (f64* 0.10 (mp/sin (f64* tp (f64* 2100.0 t))))))))
+      (speech-blk fr n (fx+ i 1) (cons v acc)))))
+(def- run-speech ((p sc/Program) (st sc/SchedState) (fr i64)) -> sc/SchedState
+  (if (fx>= fr 12) st
+    (let ((o (host/sched-block p st (list (speech-blk fr 160 0 nil)) 160)))
+      (run-speech p (sc/schedout-state o) (fx+ fr 1)))))
+;; Sustained speech must pin nsph at its cap of 6.
+(def- check-speech-cap () -> i64 !io
+  (let* ((p (nvad/w7-vad-program 16000 0 t))
+         (st (run-speech p (host/sched-start p 16000 nil) 0)))
+    (if (= (meta-get st 2) 6) 0
+      (progn (print-err "[FAIL] vad_parity_test: nsph after speech is not 6") 1))))
 ;; Run the mode guard, compiled decision fixtures and upstream comparison.
 (def main () -> i64 (!io !fs !fs-ro !exec !try)
   (cond
@@ -274,6 +324,7 @@
     ((not (fx= (check-vad-mode-bounds) 0))
      (progn (print-err "[FAIL] vad_parity_test: w7-vad-program mode-def bounds check failed") 1))
     (t
-     (sh/with-temp-dir "adsp_vad_par"
-       (lambda ((dir str)) (fx+ (check-rates (host/hosts "vad_parity_test" "node") dir (list 8000 16000 32000 48000))
-                                (check-upstream dir)))))))
+     (fx+ (fx+ (check-vad-consts) (fx+ (check-silence) (check-speech-cap)))
+          (sh/with-temp-dir "adsp_vad_par"
+            (lambda ((dir str)) (fx+ (check-rates (host/hosts "vad_parity_test" "node") dir (list 8000 16000 32000 48000))
+                                     (check-upstream dir))))))))

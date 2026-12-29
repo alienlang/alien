@@ -237,10 +237,13 @@
           (print (s/rstrip-nl text))
           (report (cdr results) pass (fx+ fail 1) (fx+ skips (len skip-lines))))))))
 
-;; Keep the manifest entries whose name contains filt, excluding heavy suites when `fast-only` is true.
+;; Keep the manifest entries whose name contains filt, excluding heavy suites when `fast-only` is true,
+;; unless the filter explicitly names them (an explicit --filter always wins over the --fast heavy skip,
+;; so `--fast --filter voice2_parity` still runs that heavy suite instead of reporting no match).
 (def- select ((names (list str)) (filt str) (fast-only bool) (acc (list str))) -> (list str)
   (cond ((null names) (reverse acc))
-        ((and fast-only (not (null (member (car names) (heavy-suites)))))
+        ((and fast-only (not (null (member (car names) (heavy-suites))))
+              (or (equal filt "") (not (s/contains (sh/basename (car names)) filt))))
          (select (cdr names) filt fast-only acc))
         ((or (equal filt "") (s/contains (sh/basename (car names)) filt))
          (select (cdr names) filt fast-only (cons (car names) acc)))

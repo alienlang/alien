@@ -2,12 +2,14 @@
 (import sh :as sh)
 (import str :as s)
 (import audio_rt.sched :as sc)
+(import audio_rt.eval :as ev)
+(import audio_rt.fft_common :as fc)
 (import audio_rt.f32_exact :as fe)
-(import audio_rt_test_helpers :only (take-n))
+(import audio_rt_test_helpers :only (take-n rep-f))
+(import audio_rt_ref_helpers :only (start repeat-block mono))
 (import dsp.spectral_oracle_test :as host)
 (import audio_rt.nodes_ns :as nns)
 (import dsp.driver_helpers :as dh)
-(import audio_rt.eval :as ev)
 ;; Staged upstream tree, or nil when the comparator cannot run.
 (def- find-webrtc () -> (? str) (!fs-ro !exec)
   (dh/find-upstream "WEBRTC_SRC_DIR" "/tmp/adsp_webrtc/webrtc-audio-processing-1.3" "webrtc/modules/audio_processing/ns/noise_suppressor.cc"))
@@ -197,11 +199,118 @@
 (def check-reference () -> i64
   (if (and (ns-init-reference (list 16000 32000 48000) nil)
            (ns-init-reference (list 16000 32000 48000) t)) 0 1))
+;; Find a const payload by region name, or nil when missing.
+(def- find-ci ((cs (list sc/ConstInit)) (nm str)) -> (? sc/ConstInit)
+  (cond
+    ((null cs) nil)
+    ((equal (sc/constinit-region (car cs)) nm) (car cs))
+    (t (find-ci (cdr cs) nm))))
+;; Pin the over-subtraction and minimum-gain level tables exactly.
+(def- check-level-tables () -> i64 (!io !try)
+  (let* ((cs (nns/ns-const-inits 16000))
+         (ov (find-ci cs "ns_lvl_ov")) (mg (find-ci cs "ns_lvl_mg")))
+    (if (and (not (null ov)) (not (null mg))
+             (equal (sc/constinit-values ov) (fc/vf-list (list 1.0 1.0 1.1 1.25) nil))
+             (equal (sc/constinit-values mg) (fc/vf-list (list 0.5 0.25 0.125 0.09) nil))) 0
+      (progn (print-err "[FAIL] ns_parity_test: ns level tables changed") 1))))
+;; Sum of the 16-sample sched probe (shared noise fixture).
+;; NOTE: unordered sums below are permutation-insensitive; the order-sensitive
+;; sample-bit digest in check-digest-goldens is the real order gate.
+(def- sum-probe ((bs str) (i i64) (acc f64)) -> f64
+  (if (fx>= i 16) acc (sum-probe bs (fx+ i 1) (f64+ acc (host/f32-sample bs i)))))
+;; Order-sensitive exact sample-bit digest over the ENTIRE block (0..n-1).
+;; Rolling shift-XOR mixed with an odd multiplier (FNV-1a style) over f32 bit
+;; patterns; reversing or repeating samples changes the digest while sums do not.
+;; Full-block coverage catches tail faults (e.g. sample 159 blk-1 -> blk-2) that a
+;; first-16-only digest misses.
+(def- ns-digest ((bs str) (i i64) (n i64) (h i64)) -> i64
+  (if (fx>= i n) h
+    (let* ((w (host/f32-word bs i))
+           (tmp (fxand (fxxor (fxxor (fxshl h 7) (fxshr h 5)) w) 4294967295)))
+      (ns-digest bs (fx+ i 1) n (fxand (fx* tmp 16777619) 4294967295)))))
+;; Digest of the full block in forward order.
+(def- ns-digest-of ((bs str) (n i64)) -> i64 (ns-digest bs 0 n 2166136261))
+;; Digest reading the full block in reverse order (order-sensitivity control).
+(def- ns-digest-rev ((bs str) (i i64) (n i64) (h i64)) -> i64
+  (if (fx>= i n) h
+    (let* ((w (host/f32-word bs (fx- (fx- n 1) i)))
+           (tmp (fxand (fxxor (fxxor (fxshl h 7) (fxshr h 5)) w) 4294967295)))
+      (ns-digest-rev bs (fx+ i 1) n (fxand (fx* tmp 16777619) 4294967295)))))
+;; Digest repeating the last sample n times (stuck-sample control).
+(def- ns-digest-rep ((bs str) (i i64) (n i64) (h i64)) -> i64
+  (if (fx>= i n) h
+    (let* ((w (host/f32-word bs (fx- n 1)))
+           (tmp (fxand (fxxor (fxxor (fxshl h 7) (fxshr h 5)) w) 4294967295)))
+      (ns-digest-rep bs (fx+ i 1) n (fxand (fx* tmp 16777619) 4294967295)))))
+;; Full n-sample output of the final fixture block (shared noise fixture with ns-data).
+(def- ns-full-data ((p sc/Program) (st sc/SchedState) (n i64) (b i64) (seed i64)) -> str
+  (let* ((noise (host/noise-frame n seed (fe/f32-div 0.1 32768.0) nil))
+         (o (host/sched-block p st (list (car noise)) n)))
+    (if (fx= b 7)
+      (strbuf-to-str (host/pack-frame (strbuf-new 16384) (take-n (car (sc/schedout-outs o)) n nil)))
+      (ns-full-data p (sc/schedout-state o) n (fx+ b 1) (cdr noise)))))
+;; Pin the 16 and 32 kHz scheduler probes exactly (catches QMF and init blend shifts).
+;; GOLDEN PIN (self-derived regression pin): s16/s32 below are scheduler goldens,
+;; pinned to catch any future drift; update only with review.
+(def- check-goldens () -> i64 !io
+  (let* ((p16 (nns/w8-ns-program 16000 2 t))
+         (d16 (ns-data p16 (host/sched-start p16 16000 nil) 160 0 (fx+ 987654321 16000) (strbuf-new 16384)))
+         (s16 (sum-probe (cdr d16) 0 0.0))
+         (p32 (nns/w8-ns-program 32000 2 t))
+         (d32 (ns-data p32 (host/sched-start p32 32000 nil) 320 0 (fx+ 987654321 32000) (strbuf-new 16384)))
+         (s32 (sum-probe (cdr d32) 0 0.0)))
+    (if (and (f64= s16 -0.10828878241591156) (f64= s32 0.050323486328125)) 0
+      (progn (print-err (cat "[FAIL] ns_parity_test: sched goldens changed " (str s16) " " (str s32))) 1))))
+;; Pin order-sensitive sample-bit digests over the ENTIRE block and prove reversal/repeat fail.
+;; GOLDEN PIN (self-derived regression pin): h16/h32 are exact order-sensitive
+;; digests of the full 160/320-sample final blocks; reversal and last-sample-repeat
+;; must differ. Full-block coverage is the tail-sample (e.g. 159) fault gate.
+(def- check-digest-goldens () -> i64 !io
+  (let* ((p16 (nns/w8-ns-program 16000 2 t))
+         (b16 (ns-full-data p16 (host/sched-start p16 16000 nil) 160 0 (fx+ 987654321 16000)))
+         (h16 (ns-digest-of b16 160))
+         (r16 (ns-digest-rev b16 0 160 2166136261)) (q16 (ns-digest-rep b16 0 160 2166136261))
+         (p32 (nns/w8-ns-program 32000 2 t))
+         (b32 (ns-full-data p32 (host/sched-start p32 32000 nil) 320 0 (fx+ 987654321 32000)))
+         (h32 (ns-digest-of b32 320))
+         (r32 (ns-digest-rev b32 0 320 2166136261)) (q32 (ns-digest-rep b32 0 320 2166136261)))
+    ;; GOLDEN PIN values: h16=2307388278 h32=1353522572 (self-derived, update only with review).
+    (if (and (fx= h16 2307388278) (fx= h32 1353522572)
+             (not (fx= r16 h16)) (not (fx= q16 h16))
+             (not (fx= r32 h32)) (not (fx= q32 h32))) 0
+      (progn (print-err (cat "[FAIL] ns_parity_test: sample-bit digest changed h16=" (str h16) " rev=" (str r16) " rep=" (str q16) " h32=" (str h32) " rev=" (str r32) " rep=" (str q32))) 1))))
+;; Max of a float vector, or nil handling via if-some at the call site.
+(def- max-vf ((v (vec ev/Val)) (i i64) (best f64)) -> f64
+  (if (fx>= i (len v)) best
+    (let ((x (match (at v i) ((ev/VF f) f) (_ -1.0))))
+      (max-vf v (fx+ i 1) (if (f64> x best) x best)))))
+;; Extreme finite impulses must pin the wfilt upper clamp at 1.0.
+(def- check-wfilt-extreme () -> i64 !io
+  (let* ((p (nns/w8-ns-program 16000 1 t))
+         (st0 (start p 16000))
+         (st1 (repeat-block p st0 (list (rep-f 160 1.0e-5 nil)) 160 52))
+         (o1 (mono p st1 (rep-f 160 1.0e20 nil) 160))
+         (o2 (mono p (sc/schedout-state o1) (rep-f 160 1.0e31 nil) 160))
+         (o3 (mono p (sc/schedout-state o2) (rep-f 160 1.0e33 nil) 160))
+         (wf (ev/slab-get (sc/schedstate-slab (sc/schedout-state o3)) "ns_wfilt"))
+         (mx (if-some (w wf) (max-vf w 0 -1.0) -2.0)))
+    (if (f64= mx 1.0) 0
+      (progn (print-err (cat "[FAIL] ns_parity_test: wfilt max is " (str mx) ", want 1.0")) 1))))
+;; Leading digital silence never pollutes winit.
+(def- all-zero-vf ((v (vec ev/Val)) (i i64)) -> bool
+  (if (fx>= i (len v)) t
+    (let ((x (match (at v i) ((ev/VF f) f) (_ 1.0))))
+      (and (f64= x 0.0) (all-zero-vf v (fx+ i 1))))))
+(def- check-silence () -> i64 !io
+  (let* ((p (nns/w8-ns-program 16000 2 t))
+         (st (repeat-block p (start p 16000) (list (rep-f 160 0.0 nil)) 160 5))
+         (wi (ev/slab-get (sc/schedstate-slab st) "ns_winit")))
+    (if (if-some (w wi) (all-zero-vf w 0) nil) 0
+      (progn (print-err "[FAIL] ns_parity_test: leading silence polluted ns_winit") 1))))
 ;; Check the parameter bounds and run both parity paths independently.
 (def main () -> i64 (!io !fs !fs-ro !exec !try)
   (if (not (fx= (check-reference) 0))
     (progn (print-err "[FAIL] ns_parity_test: independent DSP reference") 1)
-    (fx+ (check-invalid-level-def)
-         (sh/with-temp-dir "adsp_ns_par"
+    (fx+ (fx+ (check-invalid-level-def) (check-level-tables)) (fx+ (fx+ (check-goldens) (check-digest-goldens)) (fx+ (check-wfilt-extreme) (fx+ (check-silence) (sh/with-temp-dir "adsp_ns_par"
            (lambda ((dir str)) (fx+ (check-rates (host/hosts "ns_parity_test" "") dir (list 16000 32000 48000))
-                                     (check-upstream dir)))))))
+                                     (check-upstream dir))))))))))

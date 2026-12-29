@@ -3,12 +3,14 @@
 (import sh :as sh)
 (import str :as s)
 (import audio_rt.sched :as sc)
+(import audio_rt.eval :as ev)
+(import audio_rt.f32_exact :as fe)
 (import audio_rt.nodes_rnnoise :as rnn)
 (import audio_rt.nodes_rnn_vad_weights :as rvw)
 (import audio_rt.emit_x64 :as ex)
-(import audio_rt.f32_exact :as fe)
+(import dsp.spectral_oracle_test :as host)
 (import dsp.driver_helpers :as dh)
-(import audio_rt.eval :as ev)
+(import audio_rt_test_helpers :only (take-n))
 ;; Staged upstream tree, or nil when absent.
 (def- find-rnnoise-src () -> (? str) (!fs-ro !exec)
   (dh/find-upstream "RNNOISE_SRC_DIR" "/tmp/adsp_rnnoise_p3_a5ea/rnnoise-1cbdbcf1283499bbb2230a6b0f126eb9b236defd" "src/denoise.c"))
@@ -162,11 +164,32 @@
            (b85-err? "!!!!!" 5)
            (b85-neg-err?)
            (sinc-sr-err?)) 0 1))
+;; Sum of transported samples for the trace goldens.
+(def- tsum ((bs str) (i i64) (n i64) (acc f64)) -> f64
+  (if (fx>= i n) acc (tsum bs (fx+ i 1) n (f64+ acc (host/f32-sample bs i)))))
+;; Run the trace program on loud noise and keep the last block.
+(def- run-trace ((p sc/Program) (st sc/SchedState) (b i64) (seed i64)) -> sc/SchedOut
+  (let* ((noise (host/noise-frame 480 seed (fe/f32-div 0.2 32768.0) nil))
+         (o (host/sched-block p st (list (car noise)) 480)))
+    (if (fx>= (fx+ b 1) 4) o (run-trace p (sc/schedout-state o) (fx+ b 1) (cdr noise)))))
+;; Pin audio, feature and smoothed-VAD trace values exactly.
+(def- check-trace-goldens () -> i64 !io
+  (let* ((pt (rnn/rnnoise-trace-program t))
+         (ot (run-trace pt (host/sched-start pt 48000 nil) 0 1357924681))
+         (outs (sc/schedout-outs ot))
+         (ch0 (strbuf-to-str (host/pack-frame (strbuf-new 64) (take-n (car outs) 16 nil))))
+         (ch1 (strbuf-to-str (host/pack-frame (strbuf-new 256) (take-n (cadr outs) 48 nil))))
+         (fa (tsum ch0 0 16 0.0)) (ft (tsum ch1 0 48 0.0))
+         (f2 (ev/slab-get (sc/schedstate-slab (sc/schedout-state ot)) "rn_f"))
+         (fv (if-some (v f2) (match (at v 2) ((ev/VF x) x) (_ -1.0)) -2.0)))
+    (if (and (f64= fa 0.014813539572060108) (f64= ft 3198807.6277990416) (f64= fv 0.46389955282211304)) 0
+      (progn (print-err (cat "[FAIL] rnnoise_parity_test: trace goldens changed " (str fa) " " (str ft) " " (str fv))) 1))))
 ;; Entry point: returns 0 on pass (or `[SKIP]` if upstream `RNNOISE_SRC_DIR` or `clang`/`clang++` is absent).
 (def main () -> i64 (!io !fs !fs-ro !exec !try)
   (cond
     ((not (fx= (check-reference) 0))
      (progn (print-err "[FAIL] rnnoise_parity_test: independent DSP reference") 1))
+    ((not (fx= (check-trace-goldens) 0)) 1)
     ((not (check-b85-words))
      (progn (print-err "[FAIL] rnnoise_parity_test: b85-words validation failed") 1))
     ((not (fx= (check-edges) 0))
