@@ -5,6 +5,7 @@
 (import audio_rt.ir :as ir)
 (import audio_rt.check :as ck)
 (import audio_rt_test_helpers :only (first-fail any-has))
+(import compiler.check_helpers :only (bool-cases))
 
 ;; A kernel (fused when fused is true) with node n's state, delay line, and scratch, node m's state, and shared
 ;; regions of every other kind.
@@ -307,7 +308,59 @@
        (fx= (fr1 (list (ir/SLet "v" (ir/TI32) (ir/XSplat (ir/TI32) (ir/XInt (ir/TI32) 1)))
                        (ir/SOut 0 (x)))) 1)))
 
+(def- req ((ok bool) (msg str)) -> bool
+  (if ok t (error (cat "[FAIL] check_test: " msg))))
+
+;; Check the full single-step diagnostic, including the node and kind.
+(def- reports ((kind ir/StepKind) (outs i64) (body (list ir/Stmt)) (msg str)) -> bool
+  (let* ((st (ir/make-step "n" kind 1 outs body))
+         (got (ck/step-check (kern t (list st)) st)))
+    (req (equal got (list (cat "n (" (ir/stepkind-name kind) " step): " msg)))
+         (cat msg "; got " (str got)))))
+
+;; Unknown or inaccessible regions, plus valid delay regions used with the wrong operands.
+(def- t-memory-diagnostics () -> bool
+  (let ((frame (ir/SKFrame)) (zero (ir/IConst 0)) (i1 (ir/XInt (ir/TI32) 1)))
+    (and (reports frame 1 (list (ir/SOut 0 (ld "absent" 0))) "unknown region 'absent'")
+         (reports frame 1 (list (ir/SStore (f32) "absent" zero (x)) (ir/SOut 0 (x))) "unknown region 'absent'")
+         (reports frame 1 (list (ir/SOut 0 (ir/XDelayRead "absent" i1))) "unknown delay line 'absent'")
+         (reports frame 1 (list (ir/SOut 0 (ir/XDelayRead "line" (x)))) "expected i32, got f32")
+         (reports frame 1 (list (ir/SDelayWrite "line" i1) (ir/SOut 0 (x))) "expected f32, got i32")
+         (reports frame 0 (list (ir/SLet "count" (ir/TI32) (ir/XLoad (ir/TI32) "stats" zero)))
+                  "a step may not read stats region 'stats'")
+         (reports (ir/SKBlock 4) 0 (list (ir/SStore (f32) "st" zero (ir/XBlockIn -1 zero)))
+                  "a block-buffer read outside a block step or its declared ports"))))
+
+;; Conversion directions and operand domains follow the IR signatures.
+(def- t-conversion-signatures () -> bool
+  (let* ((f (f32)) (d (ir/TF64)) (i (ir/TI32)) (l (ir/TI64))
+         (v (ir/TF32x4)) (iv (ir/TI32x4))
+         (i1 (ir/XInt i 1)) (l1 (ir/XInt l 1)) (d1 (ir/XF64 1.0)))
+    (bool-cases req
+      ((fx= (nlet d (ir/XCvt (ir/CvtF32F64) f d (x))) 0) "f32 to f64 conversion")
+      ((fx= (nlet f (ir/XCvt (ir/CvtF32F64) f f (x))) 1) "widening must produce f64")
+      ((fx= (nlet f (ir/XCvt (ir/CvtF64F32) d f d1)) 0) "f64 to f32 conversion")
+      ((fx= (nlet d (ir/XCvt (ir/CvtF64F32) d d d1)) 1) "narrowing must produce f32")
+      ((fx= (nlet d (ir/XCvt (ir/CvtU) i d i1)) 0) "unsigned scalar conversion")
+      ((fx= (nlet d (ir/XCvt (ir/CvtU) iv d (ir/XSplat iv i1))) 1) "unsigned conversion rejects a vector source")
+      ((fx= (nlet l (ir/XIUn (ir/INot) l l1)) 0) "bitwise not accepts integers")
+      ((fx= (nlet f (ir/XIUn (ir/INot) f (x))) 1) "bitwise not rejects floats")
+      ((fx= (nlet l (ir/XIUn (ir/ISat16) l l1)) 1) "sat16 requires i32")
+      ((fx= (nlet f (ir/XExtract v -1 (ir/XSplat v (x)))) 1) "negative lane extraction"))))
+
+;; Preserve source order across steps and append each step's output check after its statement errors.
+(def- t-diagnostic-order () -> bool
+  (let* ((st (ir/make-step "n" (ir/SKFrame) 1 1
+               (list (ir/SLet "bad" (ir/TI32) (x)) (ir/SSet "missing" (x)))))
+         (other (ir/make-step "m" (ir/SKFrame) 0 -1 nil))
+         (want (list "n (frame step): expected i32, got f32"
+                     "n (frame step): assignment to unknown local 'missing'"
+                     "n (frame step): output port 0 is not written on every path"
+                     "m (frame step): a negative output count"))
+         (got (ck/kernel-check-violations (kern t (list st other)))))
+    (req (equal got want) (cat "diagnostics in source order; got " (str got)))))
+
 ;; Entry point: 0 when every group passes.
 (def main () -> i64
   (first-fail (list (t-types) (t-ops) (t-perm) (t-scratch) (t-kinds) (t-scratch2) (t-roles) (t-limits) (t-scope) (t-scratch3)
-                    (t-edges2)) 1))
+                    (t-edges2) (t-memory-diagnostics) (t-conversion-signatures) (t-diagnostic-order)) 1))

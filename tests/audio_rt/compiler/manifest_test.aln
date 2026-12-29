@@ -3,6 +3,9 @@
 (import result :as res)
 (import audio_rt.manifest :as man)
 (import audio_rt.sched :as sc)
+(import audio_rt.ir :as ir)
+(import audio_rt.layout :as lay)
+(import audio_rt.wasm_layout :as wl)
 (import audio_rt_test_helpers :only (has mini-model))
 (import compiler.check_helpers :only (bool-cases byte-str has-all))
 
@@ -86,6 +89,73 @@
                   "accepted mismatched input bus width")
          (rejects (man/build-wasm-bundle-buses p (mini-model) (list (bus "capture" 4)) (list (bus "audio" 2)))
                   "accepted unpaired capture bus without validity"))))
+
+;; Require the bus validator to reject the declared side with the expected diagnostic.
+(def- bus-error ((p sc/Program) (ins (list man/BusSpec)) (outs (list man/BusSpec)) (msg str)) -> bool
+  (match (man/build-wasm-bundle-buses p (mini-model) ins outs)
+    ((res/Err got) (req (equal got msg) (cat "expected " msg "; got " got)))
+    ((res/Ok _) (req nil (cat "accepted buses; expected " msg)))))
+
+;; Compute addresses from region placement and the planar f32 channel stride.
+(def- channel-base ((p sc/Program) (slab i64) (rn str)) -> i64
+  (if-some (placed (lay/layout-find (sc/program-layout p) rn))
+    (fx+ slab (lay/placed-offset placed))
+    (error (cat "[FAIL] manifest_test: missing I/O region " rn))))
+
+(def- t-wasm-bus-contract () -> bool
+  (let* ((p (prog "gain_mix_unfused"))
+         (audio (lambda ((n i64)) -> man/BusSpec (man/make-busspec "audio" n)))
+         (cap (man/make-busspec "capture" 2))
+         (val (man/make-busspec "validity" 1))
+         (in (list cap val (funcall audio 1)))
+         (out (list (funcall audio 2)))
+         (b (must (man/build-wasm-bundle-buses p (mini-model) in (list (funcall audio 1) (funcall audio 1)))
+                  "valid capture and validity buses: "))
+         (m (man/wbundle-manifest b))
+         (slab (wl/wasmmemlayout-slab-base (wl/wasm-layout-of p)))
+         (src (channel-base p slab (sc/program-io-in p)))
+         (dst (channel-base p slab (sc/program-io-out p)))
+         (stride (fx* 4 (ir/kernel-max-frames (sc/program-kernel p)))))
+    (and
+      (bus-error p in (list (funcall audio 1)) "invalid output buses: output bus widths do not sum to channels_out")
+      (bus-error p in (list (man/make-busspec "capture" 1) val) "invalid output buses: invalid output bus kind: capture")
+      (bus-error p (list (funcall audio 0) (funcall audio 4)) out "invalid input buses: bus width must be positive")
+      (bus-error p (list cap (man/make-busspec "capture" 1) val) out "invalid input buses: duplicate capture bus")
+      (bus-error p (list cap val val) out "invalid input buses: duplicate validity bus")
+      (bus-error p (list cap (man/make-busspec "validity" 2)) out "invalid input buses: validity bus width must be 1")
+      (bus-error p (list (man/make-busspec "sidechain" 4)) out "invalid input buses: invalid input bus kind: sidechain")
+      (bool-cases req
+        ((has m (cat "\"inputs\": [{ \"kind\": \"capture\", \"width\": 2, \"offset\": 0 }, "
+                     "{ \"kind\": \"validity\", \"width\": 1, \"offset\": 2 }, "
+                     "{ \"kind\": \"audio\", \"width\": 1, \"offset\": 3 }]"))
+         "ordered capture, validity and audio input channels")
+        ((has m (cat "\"outputs\": [{ \"kind\": \"audio\", \"width\": 1, \"offset\": 0 }, "
+                     "{ \"kind\": \"audio\", \"width\": 1, \"offset\": 1 }]"))
+         "ordered distinct output channel offsets")
+        ((has m (cat "\"io_in\": [" (str src) ", " (str (fx+ src stride)) ", "
+                     (str (fx+ src (fx* 2 stride))) ", " (str (fx+ src (fx* 3 stride))) "]"))
+         "four planar f32 input addresses in channel order")
+        ((has m (cat "\"io_out\": [" (str dst) ", " (str (fx+ dst stride)) "]"))
+         "two planar f32 output addresses in channel order")))))
+
+;; The command's documented aliases resolve to the named kernels in either profile.
+(def- t-registry () -> bool
+  (let* ((names (man/kernel-names))
+         (gain (sc/program-kernel (prog "w1_gain_mix")))
+         (delay (sc/program-kernel (prog "w1_delay_unfused"))))
+    (bool-cases req
+      ((and (not (null (member "gain_mix" names))) (not (null (member "gain_mix_unfused" names))))
+       "registry lists both gain_mix profiles")
+      ((and (equal (ir/kernel-name gain) "adsp_w1_gain_mix") (ir/kernel-fused gain)) "w1_gain_mix alias")
+      ((and (equal (ir/kernel-name delay) "adsp_w1_delay") (not (ir/kernel-fused delay))) "w1_delay_unfused alias"))))
+
+;; Change only the last artifact's bytes after packaging. Source and header still verify.
+(def- t-certificate-integrity () -> bool
+  (let* ((b (must (man/build-c11-bundle (prog "gain_mix") (mini-model)) "certificate fixture: "))
+         (bad (man/make-ArtBundle (man/bundle-prefix b) (man/bundle-stem b) (man/bundle-profile b) (man/bundle-target b)
+                (man/bundle-source b) (man/bundle-header b) (cat (man/bundle-cert b) "\n") (man/bundle-manifest b)
+                (man/bundle-source-sha b) (man/bundle-header-sha b) (man/bundle-cert-sha b))))
+    (req (not (man/verify-bundle bad)) "reject a changed certificate with unchanged source and header")))
 
 ;; Phase 3 kernels build cleanly, and the COFF bundle rejects swapped digests and unfused profiles.
 (def- t-phase3-and-coff () -> bool
@@ -326,6 +396,7 @@
 (def main () -> i64
   (if (and (t-primitives) (t-negatives) (t-wasm-buses) (t-phase3-and-coff) (t-linear-json-escape)
            (t-json-escape-bytes) (t-json-escape-fast-paths)
+           (t-wasm-bus-contract) (t-registry) (t-certificate-integrity)
            (check-kernels
              (list (list "gain_mix" "adsp_w1_gain_mix" "adsp_w1_gain_mix" "fused")
                    (list "gain_mix_unfused" "adsp_w1_gain_mix" "adsp_w1_gain_mix_unfused" "unfused")

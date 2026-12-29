@@ -4,6 +4,7 @@
 
 (import audio_rt.f32_exact :as fx)
 (import audio_rt_test_helpers :only (first-fail))
+(import compiler.check_helpers :only (bool-cases))
 
 ;; True when a and b are the same f64, bit for bit (so signed zeros differ and equal NaNs match).
 (def- same ((a f64) (b f64)) -> bool (= (f64->bits a) (f64->bits b)))
@@ -198,6 +199,41 @@
        (same (fx/pmax (f64/ 1.0 0.0) 1.0) (f64/ 1.0 0.0))
        (same (fx/pmax 1.0 (f64/ 1.0 0.0)) (f64/ 1.0 0.0))))
 
+(def- req ((ok bool) (msg str)) -> bool
+  (if ok t (error (cat "[FAIL] f32_exact_test: " msg))))
+
+;; The exact difference is halfway below 1, and the even binary32 neighbor is 1.
+;; Also exercise signs at zero, nonzero subnormal products and sqrt's domain.
+(def- t-arithmetic-edges () -> bool
+  (bool-cases req
+    ((same (fx/f32-sub 1.0 2.9802322387695312e-08) 1.0) "subtraction rounds a midpoint to even")
+    ((same (fx/f32-sub 3.0 2.0) 1.0) "subtract unequal nonzero operands")
+    ((same (fx/f32-mul -0.5 1.1754943508222875e-38) -5.877471754111438e-39) "multiply retains negative subnormal")
+    ((same (fx/f32-div 0.0 -2.0) -0.0) "divide carries denominator sign to zero")
+    ((same (fx/f32-div -0.0 -2.0) 0.0) "divide combines the signs of both operands")
+    ((nan-p (fx/f32-sqrt -1.0)) "square root rejects negative finite input")
+    ((same (fx/f32-sqrt -0.0) -0.0) "square root preserves negative zero")
+    ;; Two binary32 operands give an exact product of 0.75 subnormal units.
+    ((same (fx/f32-fma-exact 1.1754943508222875e-38 8.940696716308594e-08 (tiny))
+           2.802596928649634e-45) "fused subnormal product contributes before rounding")))
+
+;; Check canonicalization and decoding against literal IEEE-754 bit patterns.
+(def- t-bit-patterns () -> bool
+  (let ((next 4607182418800017409)
+        (neg-tiny 9223372036854775809)
+        (nan-payload (bits->f64 18444492273895866373)))
+    (bool-cases req
+      ((= (fx/f64-bits-u (bits->f64 next)) next) "binary64 encoding keeps the least-significant fraction bit")
+      ((= (f64->bits (fx/f64-of-bits-u neg-tiny)) neg-tiny) "binary64 decoding keeps negative subnormal")
+      ((same (fx/canon32 -1.401298464324817e-45) -1.401298464324817e-45) "canon32 keeps negative subnormal")
+      ((= (f64->bits (fx/canon64 (bits->f64 next))) next) "canon64 retains binary64 precision")
+      ((= (f64->bits (fx/canon64 nan-payload)) 9221120237041090560) "canon64 replaces negative NaN and its payload")
+      ((same (fx/guard64 -0.0 1.0) -0.0) "guard64 preserves finite negative zero")
+      ((fx= (fx/bits-f32-to-i32 -0.0) -2147483648) "binary32 sign bit alone casts to INT32_MIN")
+      ((= (fx/bits-f64-to-i64 nan-payload) 9221120237041090560) "binary64 cast canonicalizes a payload NaN")
+      ((= (f64->bits (fx/bits-i64-to-f64 -9223372036854775807)) neg-tiny) "signed binary64 cast preserves low bit"))))
+
 ;; Entry point: 0 when every group passes.
 (def main () -> i64
-  (first-fail (list (t-round) (t-arith) (t-fma) (t-int) (t-cvt) (t-ops) (t-mutation-walls)) 1))
+  (first-fail (list (t-round) (t-arith) (t-fma) (t-int) (t-cvt) (t-ops) (t-mutation-walls)
+                    (t-arithmetic-edges) (t-bit-patterns)) 1))
