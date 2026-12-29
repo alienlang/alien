@@ -21,6 +21,18 @@
     (if (or (null m) (fx= n 0)) m
       (mapped-fill (vx/mapped-add m (vx/make-mappedrow (vx/MapSegment) (str n) "" 0 9 1)) (fx- n 1))))
 
+  ;; Vector lookup and staged cleanup both follow canonical map key order.
+  (def- mapped-order-ok () -> bool
+    (let* ((z (vx/make-mappedrow (vx/MapCopied) "z" "copy-a" 7 9 1))
+           (a (vx/make-mappedrow (vx/MapCopied) "a" "copy-z" 7 10 2))
+           (b (vx/make-mappedrow (vx/MapCopied) "b" "" 8 11 3))
+           (m (put (put (vx/mapped-new) "z" z) "a" a))
+           (row (vx/mapped-vector m 7))
+           (stages (list "copy-z" "copy-a")))
+      (and row (equal (vx/mappedrow-name row) "z")
+           (equal (vx/mapped-staged m) stages)
+           (equal (vx/mapped-staged (put m "b" b)) stages))))
+
   ;; Whether a call may answer with these two counts and a retired name of k bytes.
   (def- counts-p ((mode vx/VecMode) (a i64) (b i64) (k i64)) -> bool
     (not (null (vx/vec-receipt mode (pr/MvList (vec (pr/MvInt a) (pr/MvInt b) (pr/MvStr (zeros k))))))))
@@ -31,6 +43,7 @@
       (and (want "a salt needs one nonzero byte, anywhere"
              (equal (list (lone-salt-st 0) (lone-salt-st 1) (lone-salt-st 23) (lone-salt-st 24)) (list 0 0 0 -16)))
            (want "448 mappings fit" (and (mapped-fill (vx/mapped-new) 448) (null (mapped-fill (vx/mapped-new) 449))))
+           (mapped-order-ok)
            (want "an odd revoke result keeps the row" (null (vx/revoke-verdict 0 1 nil)))
            (want "a binding needs a token, an owner, and a name"
              (and (bind-p 1 1 "a") (not (bind-p 0 1 "a")) (not (bind-p 1 0 "a")) (not (bind-p 1 1 ""))

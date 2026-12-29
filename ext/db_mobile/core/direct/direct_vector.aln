@@ -55,36 +55,45 @@
   ;; Forget the mapping of file name after its revoke succeeded.
   (def mapped-del ((m Mapped) (name str)) -> Mapped (del m name))
 
-  ;; True for a vector import.
-  (def- vector-row-p ((r MappedRow)) -> bool (match (mappedrow-kind r) ((MapSegment) nil) (_ t)))
-
-  ;; Rows of m under names ks that pred accepts.
-  (def- pick-rows ((m Mapped) (ks (list str)) (pred (fn (MappedRow) bool ())) (acc (list MappedRow)))
-        -> (list MappedRow)
+  ;; Last vector row for sid in key order.
+  (def- find-vector ((m Mapped) (ks (list str)) (sid i64) (found (? MappedRow))) -> (? MappedRow)
     (if (null ks)
-      acc
-      (let ((r (get m (car ks)))) (pick-rows m (cdr ks) pred (if (and r (funcall pred r)) (cons r acc) acc)))))
+      found
+      (let ((r (get m (car ks))))
+        (find-vector m (cdr ks) sid
+          (if (and r (fx= (mappedrow-sid r) sid)
+                   (match (mappedrow-kind r) ((MapSegment) nil) (_ t)))
+            r
+            found)))))
 
   ;; The vector import of structure sid, or nil.
-  (def mapped-vector ((m Mapped) (sid i64)) -> (? MappedRow)
-    (let ((rs (pick-rows m (map-keys m) (lambda ((r MappedRow))
-                                              -> bool (and (vector-row-p r) (fx= (mappedrow-sid r) sid))) nil)))
-      (if (null rs) nil (car rs))))
+  (def mapped-vector ((m Mapped) (sid i64)) -> (? MappedRow) (find-vector m (map-keys m) sid nil))
+
+  ;; Stop scanning as soon as a vector row is found.
+  (def- any-vector ((m Mapped) (ks (list str))) -> bool
+    (if (null ks)
+      nil
+      (let ((r (get m (car ks))))
+        (if (and r (match (mappedrow-kind r) ((MapSegment) nil) (_ t)))
+          t
+          (any-vector m (cdr ks))))))
 
   ;; True while any vector import is mapped; such a handle refuses requests that could drop it unseen.
-  (def mapped-any-vector-p ((m Mapped)) -> bool (not (null (pick-rows m (map-keys m) vector-row-p nil))))
+  (def mapped-any-vector-p ((m Mapped)) -> bool (any-vector m (map-keys m)))
 
   ;; Staged copies to unlink after every mapping is revoked. The app's own files are never among them.
-  (def mapped-staged ((m Mapped)) -> (list str)
-    (staged-loop (pick-rows m (map-keys m) (lambda ((r MappedRow)) -> bool
-                                             (match (mappedrow-kind r)
-                                               ((MapCopied) (not (equal (mappedrow-stage r) ""))) (_ nil)))
-                            nil)
-                 nil))
+  (def mapped-staged ((m Mapped)) -> (list str) (staged-loop m (map-keys m) nil))
 
-  ;; Stage names of rs.
-  (def- staged-loop ((rs (list MappedRow)) (acc (list str))) -> (list str)
-    (if (null rs) acc (staged-loop (cdr rs) (cons (mappedrow-stage (car rs)) acc))))
+  ;; Collect stage names in map key order.
+  (def- staged-loop ((m Mapped) (ks (list str)) (acc (list str))) -> (list str)
+    (if (null ks)
+      (reverse acc)
+      (let ((r (get m (car ks))))
+        (staged-loop m (cdr ks)
+          (if (and r (match (mappedrow-kind r) ((MapCopied) t) (_ nil))
+                   (not (equal (mappedrow-stage r) "")))
+            (cons (mappedrow-stage r) acc)
+            acc)))))
 
   ;; After a revoke: ADM-OK lets the file go, UNMAP_FAILED quarantines the edition, and nil keeps the row for a retry.
   ;; Strict cleanup has no row left to retry, so any failure quarantines.

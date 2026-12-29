@@ -78,39 +78,37 @@
   ;; register changes, and whether the engine asked for a flush before publication.
   (struct SyncFrame (lsn i64) (bytes str) (flush bool))
 
-  ;; A framed message: magic, version, total length, code, body, and the trailing CRC32C.
-  (def- frame-message ((magic str) (code i64) (body str)) -> str
-    (let* ((total (fx+ (fx+ 16 (len body)) 4))
-           ((sb !strbuf)
-            (strbuf-push-str!
-              (strbuf-push-u32!
-                (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-str! (strbuf-new total) magic) 1) total)
-                (fxand code 4294967295))
-              body))
-           (pre (strbuf-to-str sb)))
-      (cat pre (bytes-u32 (bytes-crc32c pre 0 (len pre))))))
+  ;; Start a message whose body size is already known.
+  (def- frame-start ((magic str) (code i64) (size i64)) -> !strbuf
+    (let ((total (fx+ size 20)))
+      (strbuf-push-u32!
+        (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-str! (strbuf-new total) magic) 1) total)
+        (fxand code 4294967295))))
 
-  ;; One MvInt.
-  (def- mv-int-bytes ((v i64)) -> str
-    (strbuf-to-str (strbuf-push-u64! (strbuf-push-byte! (strbuf-new 9) 3) v)))
+  ;; Compute the CRC over the header and body, then append it to the same builder.
+  (def- frame-end ((sb !strbuf)) -> str
+    (let* ((pre (strbuf-to-str sb)) (crc (bytes-crc32c pre 0 (len pre))))
+      (strbuf-to-str (strbuf-push-u32! sb crc))))
 
-  ;; One tagged span.
-  (def- mv-span-bytes ((tag i64) (s str)) -> str
-    (strbuf-to-str (strbuf-push-str! (strbuf-push-u32! (strbuf-push-byte! (strbuf-new (fx+ 5 (len s))) tag)
-                                                      (len s))
-                                     s)))
+  ;; Append one MvInt.
+  (def- push-int ((sb !strbuf) (v i64)) -> !strbuf
+    (strbuf-push-u64! (strbuf-push-byte! sb 3) v))
 
-  ;; A list header for cnt elements.
-  (def- mv-list-head ((cnt i64)) -> str
-    (strbuf-to-str (strbuf-push-u32! (strbuf-push-byte! (strbuf-new 5) 7) cnt)))
+  ;; Append one tagged span.
+  (def- push-span ((sb !strbuf) (tag i64) (s str)) -> !strbuf
+    (strbuf-push-str! (strbuf-push-u32! (strbuf-push-byte! sb tag) (len s)) s))
+
+  ;; Append a list header for cnt elements.
+  (def- push-list ((sb !strbuf) (cnt i64)) -> !strbuf
+    (strbuf-push-u32! (strbuf-push-byte! sb 7) cnt))
 
   ;; The small storage notifications sync sends: kind 0 carries MvNull (persist failed),
   ;; kind 1 carries [a0] (a persisted or flushed LSN), and kind 5 is the canonical
   ;; 21-byte ADMR error whose status rides where an opcode would.
   (def sync-small-request ((op i64) (kind i64) (a0 i64)) -> (? str)
-    (cond ((fx= kind 0) (frame-message "ADMQ" op (bytes-byte 0)))
-          ((fx= kind 1) (frame-message "ADMQ" op (cat (mv-list-head 1) (mv-int-bytes a0))))
-          ((fx= kind 5) (frame-message "ADMR" op (bytes-byte 0)))
+    (cond ((fx= kind 0) (frame-end (strbuf-push-byte! (frame-start "ADMQ" op 1) 0)))
+          ((fx= kind 1) (frame-end (push-int (push-list (frame-start "ADMQ" op 14) 1) a0)))
+          ((fx= kind 5) (frame-end (strbuf-push-byte! (frame-start "ADMR" op 1) 0)))
           (t nil)))
 
   ;; The exact ADMR error a deferred materialization delivers for status 914 or 110.
@@ -122,21 +120,17 @@
   (def sync-pass-request ((peer str) (pass-id i64) (budget i64)) -> (? str)
     (if (fx> (len peer) 16777168)
       nil
-      (frame-message "ADMQ" 50
-                     (cat (mv-list-head 3) (cat (mv-span-bytes 5 peer)
-                                                 (cat (mv-int-bytes pass-id) (mv-int-bytes budget)))))))
+      (let (((sb !strbuf) (push-list (frame-start "ADMQ" 50 (fx+ 28 (len peer))) 3)))
+        (frame-end (push-int (push-int (push-span sb 5 peer) pass-id) budget)))))
 
   ;; An OP-SYNC-STEP request, [role, peer, wire bytes, physical time, row budget]. The peer
   ;; and payload share the bound the capacity planner checks before either length is added.
   (def sync-step-request ((role i64) (peer str) (wire str) (pt-ms i64) (max-rows i64)) -> (? str)
     (if (or (fx> (len peer) 16777154) (fx> (len wire) (fx- 16777154 (len peer))))
       nil
-      (frame-message "ADMQ" 51
-                     (cat (mv-list-head 5)
-                          (cat (mv-int-bytes role)
-                               (cat (mv-span-bytes 5 peer)
-                                    (cat (mv-span-bytes 6 wire)
-                                         (cat (mv-int-bytes pt-ms) (mv-int-bytes max-rows)))))))))
+      (let* (((sb !strbuf) (push-list (frame-start "ADMQ" 51 (fx+ 42 (fx+ (len peer) (len wire)))) 5))
+             ((body !strbuf) (push-span (push-span (push-int sb role) 5 peer) 6 wire)))
+        (frame-end (push-int (push-int body pt-ms) max-rows)))))
 
   ;; The persistence tail after the fields a mode skips, or nil when any piece is malformed.
   ;; Trailing bytes do not matter, because the C parser never asks for the end of the body.

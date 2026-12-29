@@ -149,10 +149,10 @@
                         (imp (? str))) -> (? str)
     (if (or (null imp) (fx< cap 36) (fx> cap 65536))
       nil
-      (let ((name (aux/aux-cstr imp)))
-        (if (fx> (len name) (fx- cap 36))
+      (let* ((name (aux/aux-cstr imp)) (used (fx+ 36 (len name))))
+        (if (fx> used cap)
           nil
-          (let* (((a !strbuf) (strbuf-push-u64! (strbuf-push-u64! (strbuf-new cap) inc) sid))
+          (let* (((a !strbuf) (strbuf-push-u64! (strbuf-push-u64! (strbuf-new used) inc) sid))
                  ((b !strbuf) (strbuf-push-u64! (strbuf-push-u64! a tid) max-bytes)))
             (strbuf-to-str (strbuf-push-str! (strbuf-push-u32! b (fxand flags 4294967295)) name)))))))
 
@@ -164,10 +164,11 @@
     (let* ((name (pendingbind-name pending))
            (cleared (make-pendingbind (pendingbind-tok pending) (pendingbind-inc pending) nil))
            (ok (and (not (null name)) (not (null meta)) (fx> tok 0) (fx> inc 0)
-                    (fx> (len meta) 36) (fx= tok (pendingbind-tok pending))
-                    (fx= inc (pendingbind-inc pending))
+                    (fx= tok (pendingbind-tok pending)) (fx= inc (pendingbind-inc pending))
                     (let ((n (fx- (len meta) 36)))
-                      (and (fx> n 0) (fx< n 96) (equal (aux/aux-cstr name) (sub meta 36 (len meta))))))))
+                      (and (fx> n 0) (fx< n 96)
+                           (let ((id (aux/aux-cstr name)))
+                             (and (fx= (len id) n) (string-eq-at meta 36 id))))))))
       (cons cleared (if ok 1 0))))
 
   ;; Classify the incarnation binding an open performs: a transport failure, 1 when the
@@ -314,27 +315,25 @@
 
   ;; Classify an engine reply in the 512-byte receipt buffer. A trap is not an abort, an ABI
   ;; error or a nonzero receipt status is, and an unreadable receipt asks for poison.
-  (def- vec-classify ((a VecArg) (reply VecEngineReply)) -> (pair VecArg i64)
+  (def- vec-classify ((a VecArg) (reply VecEngineReply)) -> VecArg
     (let* ((arc (vecenginereply-rc reply))
            (raw (if (and (fx>= arc 0) (fx<= arc 512) (fx<= arc (len (vecenginereply-bytes reply))))
                   (sub (vecenginereply-bytes reply) 0 arc)
                   ""))
            (parsed (if (vecenginereply-last-error reply) nil (aux/aux-parse-admr-header raw)))
            (base (vecarg-with-poison (vecarg-with-abort a nil) nil)))
-      (cond ((vecenginereply-last-error reply) (cons (vecarg-with-status base -14) 1))
+      (cond ((vecenginereply-last-error reply) (vecarg-with-status base -14))
             ((fx< arc 0)
-             (cons (vecarg-with-abort
-                     (vecarg-with-status base (if (fx= arc -15) -12 (aux/aux-map-abi-err arc))) t)
-                   -1))
+             (vecarg-with-abort
+               (vecarg-with-status base (if (fx= arc -15) -12 (aux/aux-map-abi-err arc))) t))
             ((or (fx> arc 512) (null parsed))
-             (cons (vecarg-with-poison (vecarg-with-status base -14) t) -1))
+             (vecarg-with-poison (vecarg-with-status base -14) t))
             ((not (fx= (aux/admrreply-status parsed) 0))
-             (cons (vecarg-with-abort
-                     (vecarg-with-status (vecarg-with-body base (aux/admrreply-body parsed))
-                                         (aux/aux-map-vec-status (aux/admrreply-status parsed)))
-                     t)
-                   -1))
-            (t (cons (vecarg-with-status (vecarg-with-body base (aux/admrreply-body parsed)) 0) 0)))))
+             (vecarg-with-abort
+               (vecarg-with-status (vecarg-with-body base (aux/admrreply-body parsed))
+                                   (aux/aux-map-vec-status (aux/admrreply-status parsed)))
+               t))
+            (t (vecarg-with-status (vecarg-with-body base (aux/admrreply-body parsed)) 0)))))
 
   ;; Run heap reopen, rebuild, or drop on whichever transport the shell uses. The serve
   ;; loop hints first and the reply is then read, and any mismatch there poisons the handle.
@@ -346,9 +345,9 @@
                (cons s (cons a (vecenginereply-rpc reply))))
               ((not (vecenginereply-supported reply)) (cons s (cons a -17)))
               (t (let ((classified (vec-classify a reply)))
-                   (if (vecarg-poison (car classified))
-                     (cons (vec-poison s) (cons (car classified) -14))
-                     (cons s (cons (car classified) (vecarg-status (car classified)))))))))
+                   (if (vecarg-poison classified)
+                     (cons (vec-poison s) (cons classified -14))
+                     (cons s (cons classified (vecarg-status classified))))))))
       (let* ((op (cond ((fx= (vecarg-mode a) 0) 23) ((fx= (vecarg-mode a) 1) 24) (t 25)))
              (served (funcall (vechost-serve-vec host) s op heap
                       (if (fx= (vecarg-mode a) 0) (vecarg-file-size a) (vecarg-sid a))
@@ -409,7 +408,7 @@
                          (rpc (vecenginereply-rpc reply)))
                     (if (not (fx= rpc 0))
                       (cons s1 (vecarg-with-tok (vecarg-with-rpc a rpc) tok))
-                      (let ((a1 (car (vec-classify a reply))))
+                      (let ((a1 (vec-classify a reply)))
                         (if (not (vecarg-abort a1))
                           (cons s1 (vecarg-with-tok a1 tok))
                           (let ((st (vec-revoke host tok t (if (vecarg-copy a1) (vecarg-stage a1) nil))))

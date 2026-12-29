@@ -80,7 +80,7 @@
 
   ;; Cut s at its first NUL, which is how every C string crossing this boundary reads.
   (def aux-cstr ((s str)) -> str
-    (let ((end (string-find s (bytes-byte 0) 0)))
+    (let ((end (bytes-find-byte-in s 0 (len s) 0)))
       (if (fx< end 0) s (sub s 0 end))))
 
   ;; Overflow-free power-of-two capacity of at least `need`, capped at `max-cap`, or -1.

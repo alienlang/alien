@@ -17,6 +17,14 @@
   ;; A successful reply carrying one log frame at LSN 11.
   (def- reply-11 ((flush bool)) -> str (fx/admr 0 (fx/sync-body 11 (fx/log-frame 11) flush)))
 
+  ;; Golden ADMQ bytes for [1, "peer", b"wire", 7, 9], including the 70-byte length and CRC32C 0x19f2f53b.
+  (def- step-frame () -> str
+    (cat "ADMQ" (bytes-u32 1) (bytes-u32 70) (bytes-u32 51)
+         (bytes-byte 7) (bytes-u32 5) (bytes-byte 3) (bytes-u64 1)
+         (bytes-byte 5) (bytes-u32 4) "peer" (bytes-byte 6) (bytes-u32 4) "wire"
+         (bytes-byte 3) (bytes-u64 7) (bytes-byte 3) (bytes-u64 9)
+         (bytes-u32 435352891)))
+
   ;; Framing, builders, parsing, prechecks, delivery, and the persistence order.
   (def g-sync () -> bool
     (let* ((s (sy/sync-state-new))
@@ -80,6 +88,7 @@
         (:frame (step :is :some))
         (bytes-u32-at (step 12 51))
         (:frame (step :len 70) (pass :is :some))
+        (equal (step (step-frame) t))
         (bytes-u32-at (pass 12 50))
         (sy/sync-pass-request ((fx/rep 97 16777169) 1 1 nil))
         (sy/sync-step-request (0 (fx/rep 97 16777154) "x" 1 1 nil))
