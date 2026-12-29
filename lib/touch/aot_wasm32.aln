@@ -204,8 +204,11 @@
   ;; saved/restored around every exported wrapper call.
   ;; Local layout:
   ;;   0..np-1 = params (i64),
-  ;;   l-sp = np (i32), l-t0 = np+1 (i64), l-t1 = np+2 (i64), l-t2 = np+3 (i64),
-  ;;   np+4 .. peak-loc-1 = lexical i64 temporaries, reusable at scope exit.
+  ;;   optional frame local l-sp = np (i32) when has-sp is true (mask bit 0),
+  ;;   optional scratch locals l-t0..l-t2 (i64) starting at base-i64 = np + (has-sp ? 1 : 0):
+  ;;     bit 1 allocates l-t0 (1 local); bit 2 allocates l-t0..l-t2 (3 locals),
+  ;;   base-i64 + t-cnt .. peak-loc-1 = lexical i64 temporaries, reusable at scope exit.
+  ;; expr-local-mask-work must mirror the scheduler's scratch-slot and temp-local usage.
   (struct WFnSt
     (code-rev (list str))
     (nparams i64)
@@ -1651,12 +1654,15 @@
            (n (read-u32-leb e (fx+ (cdr m) (car m)) 0 0)))
       (fx+ 1 (fx+ (cdr n) (car n)))))
 
-  ;; Mark type indices referenced by linked function imports.
+  ;; Mark type indices referenced by linked function imports, skipping non-function imports.
   (def- mark-imp-types ((imps (list str)) (used !u8-vec)) -> !u8-vec
     (if (null imps) used
       (let* ((e (car imps))
-             (tidx (car (read-u32-leb e (imp-fn-tidx-off e) 0 0))))
-        (mark-imp-types (cdr imps) (u8-vec-set used tidx 1)))))
+             (off (imp-fn-tidx-off e)))
+        (if (and (fx< off (len e)) (fx= (byte e (fx- off 1)) 0))
+          (let ((tidx (car (read-u32-leb e off 0 0))))
+            (mark-imp-types (cdr imps) (u8-vec-set used tidx 1)))
+          (mark-imp-types (cdr imps) used)))))
 
   ;; Mark type indices referenced by linked defined function signatures.
   (def- mark-fn-types ((ts (list str)) (used !u8-vec)) -> !u8-vec
