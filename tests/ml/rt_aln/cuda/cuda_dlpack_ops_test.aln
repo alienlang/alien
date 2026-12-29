@@ -14,7 +14,9 @@
 ;;; a deleter raise or report failure, and it can report pending DMA as capturing or faulted. Several C behaviours look wrong until you read
 ;;; the C again, so the suite pins them deliberately: a malformed descriptor beats poison, wrap and import
 ;;; run during capture, a poisoned destroy still calls a deleter when its sync succeeds, and a read-only
-;;; query never reaps a device buffer whose last export is gone.
+;;; query never reaps a device buffer whose last export is gone. Rows tagged [C] match the named
+;;; shipped C leaf, and rows tagged [A] pin Alien-only contracts where this module is intentionally
+;;; stricter than the C leaf.
 ;;;
 ;;; Run from the repository root through tests/ml/run_ml_tests.aln rt_aln, which discovers this file.
 
@@ -339,7 +341,13 @@
                                 (m/dlpack-ranges-overlap-p 4096 0 4096 40)
                                 (m/dlpack-ranges-overlap-p 18446744073709551109 506 18446744073709551614 1)
                                 (m/dlpack-ranges-overlap-p 4096 40 4096 40))
-                (list t nil t nil nil nil t t)))))
+                (list t nil t nil nil nil t t))
+          (same "[C w7dl_ranges_overlap] reversed overlap" (m/dlpack-ranges-overlap-p 1100 100 1000 200) t)
+          (same "[C w7dl_ranges_overlap] unsigned high-bit disjoint"
+                (list (m/dlpack-ranges-overlap-p 10 100 18446744073709551615 100)
+                      (m/dlpack-ranges-overlap-p 18446744073709551615 100 10 100)
+                      (m/dlpack-ranges-overlap-p 9223372036854775807 100 9223372036854775907 100))
+                (list nil nil nil)))))
 
 ;; n identical caller buffers.
 (def- repeat-arg ((n int) (acc any)) -> any
@@ -364,6 +372,8 @@
             (same "dtype before shape" (chk (tens 4096 2 2 1 (dt2 0 8) '(-1) nil 0))
                   (er -8 "ERR_BAD_DTYPE unsupported DLPack dtype"))
             (same "negative dim" (chk (gt 4096 '(2 -1))) (er -1 "ERR_INVALID_ARG negative or overflowing DLPack shape"))
+            (same "[C w7dl_check_tensor] zero then negative dim" (chk (gt 4096 '(0 -1)))
+                  (er -1 "ERR_INVALID_ARG negative or overflowing DLPack shape"))
             (same "shape past i64" (chk (gt 4096 '(2147483648 2147483648 2147483648)))
                   (er -1 "ERR_INVALID_ARG negative or overflowing DLPack shape"))
             (same "huge but representable" (chk (gt 4096 '(1073741824 2147483648))) '(ok 0 2305843009213693952))
@@ -391,6 +401,8 @@
                   (er -1 "ERR_INVALID_ARG DLPack byte_offset overflow"))
             (same "empty offset wrap" (m/dlpack-admit-tensor 18446744073709551600 16 9 0)
                   (er -1 "ERR_INVALID_ARG DLPack byte_offset overflow"))
+            (same "[C w7dl_admit_tensor] UINT64_MAX byte offset" (m/dlpack-admit-tensor 4096 18446744073709551615 0 4)
+                  (er -1 "ERR_INVALID_ARG DLPack byte_offset overflow"))
             (same "offset breaks alignment" (m/dlpack-admit-tensor 4096 2 0 4)
                   (er -1 "ERR_INVALID_ARG misaligned DLPack data pointer"))
             (same "offset fixes alignment" (m/dlpack-admit-tensor 4098 2 0 4) '(ok . 4100))))))
@@ -415,6 +427,8 @@
             (same "external last" (p1 0 1 '(external) 1 nil)
                   (er -9 "ERR_INVALID_ARG external tensors cannot be re-exported as DLPack"))
             (same "negative" (p1 0 0 nil 2 '(-1 0)) (er -1 "ERR_INVALID_ARG negative or overflowing shape"))
+            (same "[C c7a_ffi_dlpack_export_plan] zero then negative" (p1 0 0 nil 2 '(0 -1))
+                  (er -1 "ERR_INVALID_ARG negative or overflowing shape"))
             (same "overflowing" (p1 0 0 nil 3 '(2147483648 2147483648 2147483648))
                   (er -1 "ERR_INVALID_ARG negative or overflowing shape"))
             (same "product" (p1 0 24 nil 2 '(2 3))
@@ -549,7 +563,10 @@
                          (b (rebind (sess a) (drv a) (pay a) 4098 9)))
                     (list (m/dlview-dev-ptr (pay (view (sess b) (drv b) (pay a)))) (pay (stats (sess b) (drv b)))))
                   '(4096 (1 16 0)))
-            (same "a view cannot be rebound larger"
+            ;; [A] A non-owning view cannot grow on rebind. The C leaf w7dl_rebind_ext_slot accepts any
+            ;; buffer code and only adjusts the byte accounting, so it would grow a view that contributed
+            ;; no bytes and corrupt active_bytes. This module refuses the growth instead.
+            (same "[A] non-owning view cannot be rebound larger"
                   (let ((a (own (gpu) 0 10 4096 0 '(cuda view))))
                     (list (reply (rebind (sess a) (world) (own-h a) 8192 11))
                           (m/dlview-nbytes (pay (view (sess a) (world) (own-h a))))))
