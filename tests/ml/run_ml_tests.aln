@@ -2986,19 +2986,20 @@
 (def- worker-limit-s () -> i64 1500)
 
 ;; First index of each part of the two list-shaped sections; the last part runs to the end. Cut by measured 4-vCPU CI
-;; time (runs 52338741275 & 52356146122): cpu parts balance all 76 workers evenly across cpu_a..cpu_e (~24-26m wall each,
-;; giving cpu_e 240s headroom for ML_TEST_TAIL=1); pure_gpu splits the 85 jobs into 32 parts (a..z, aa..af), breaking the
+;; time (runs 52338741275 & 52356146122): cpu_a..cpu_d hold the first 70 of the 76 workers. cpu_e and cpu_f share the last
+;; six, which outgrew one part. With two workers on 4 CPUs both take about 20 min, cpu_f with ML_TEST_TAIL=1 included.
+;; pure_gpu splits the 85 jobs into 32 parts (a..z, aa..af), breaking the
 ;; former pure_gpu_t (1166s -> 3 parts <= 498s) and pure_gpu_z (>1500s timeout -> 5 parts <= 472s) well below the 1500s
 ;; worker limit. The table is data rather than a cond, so check-part-cuts catches a merge keeping two entries.
 (def- part-cut-table () -> (list (pair str (list i64)))
-  (list (cons "cpu" '(0 28 47 61 70))
+  (list (cons "cpu" '(0 28 47 61 70 73))
         (cons "pure_gpu"
               '(0 3 23 27 30 32 40 42 43 46 47 48 50 51 52 53 54 55 56
                 57 59 61 63 64 66 67 69 71 76 78 81 83))))
 
 ;; Sections split into parts named <base>_a.._z, <base>_aa.._zz: (base . parts). Together the parts run every check once.
 (def- section-parts () -> (list (pair str i64))
-  '(("cpu" . 5) ("pure_gpu" . 32) ("m0" . 26) ("m2a" . 3) ("m8" . 8) ("serve" . 4) ("rt_aln" . 4)))
+  '(("cpu" . 6) ("pure_gpu" . 32) ("m0" . 26) ("m2a" . 3) ("m8" . 8) ("serve" . 4) ("rt_aln" . 4)))
 
 ;; How many rows of table name base.
 (def- count-cut-entries ((table (list (pair str (list i64)))) (base str) (n i64)) -> i64
@@ -3606,7 +3607,7 @@
         "                   suites of pure_gpu beside N - 1 others"
         "  --section NAME   Run section NAME; same as naming it last, but may come before other flags"
         "  cpu              Run CPU milestones (m0,m1a,m1b,m2b,m3a,m3b,m4,serve,train in --fast; adds m2a,m8 in --full; adds rt_aln when tests exist)"
-        "  SECTION_a, _b..  Part of cpu (5), m0, m2a, m8, serve (4), pure_gpu or rt_aln; SECTION runs all parts"
+        "  SECTION_a, _b..  Part of cpu (6), m0, m2a, m8, serve (4), pure_gpu or rt_aln; SECTION runs all parts"
         "  cpu_fuzz         Run the standalone ISA and sanitizer fuzz matrix"
         "  rt_aln           Auto-discover tests/ml/rt_aln/ suites (max 1 subdir deep; test_*, *_test, *_suite; ;;; Runner: alien-run)"
         "  serve            AlienServe PTX/M40/TP4/QDecode (+ -O1 E2E in --full; host & -O2 E2E: `make test-ml-serve`)"
