@@ -17,8 +17,51 @@
              (assert! (and (fx= r r2) (fx= g g2) (fx= b b2)) "exact RGB -> Lab -> RGB round-trip")
              (test-lab-grid r g (fx+ b 36)))))))
 
+  ;; Samples the same pixel center without consulting the production lookup or reusing any rows.
+  (def- nn-index ((i i64) (src i64) (dst i64)) -> i64
+    (let ((k (f64->int (f64* (f64+ (f64 i) 0.5) (f64/ (f64 src) (f64 dst))))))
+      (if (fx< k src) k (fx- src 1))))
+
+  ;; Checks every output channel, including alpha, against its independently calculated source byte.
+  (def- nn-bytes? ((src u8-vec) (dst u8-vec) (sw i64) (sh i64) (dw i64) (dh i64) (ch i64) (i i64)) -> bool
+    (if (fx>= i (u8-vec-len dst)) t
+      (let* ((p (fx/ i ch)) (x (nn-index (fxmod p dw) sw dw)) (y (nn-index (fx/ p dw) sh dh))
+             (j (fx+ (fx* (fx+ (fx* y sw) x) ch) (fxmod i ch))))
+        (and (fx= (u8-vec-ref dst i) (u8-vec-ref src j))
+             (nn-bytes? src dst sw sh dw dh ch (fx+ i 1))))))
+
+  ;; Uses distinct rows, columns and alpha bytes so stale-row copies and off-by-one stores cannot match by chance.
+  (def- nn-fixture ((v !u8-vec) (i i64) (n i64) (s i64)) -> u8-vec
+    (if (fx>= i n) v
+      (let ((next (fxand (fx+ (fx* s 1664525) 1013904223) 4294967295)))
+        (nn-fixture (u8-vec-set v i (fxshr next 24)) (fx+ i 1) n next))))
+
+  ;; Checks both formats and both entry points on full-row, repeated-row and ordinary gather shapes.
+  (def- check-nn ((sw i64) (sh i64) (dw i64) (dh i64)) -> bool
+    (let* ((n (fx* sw sh)) (y (nn-fixture (u8-vec-make n 0) 0 n 17))
+           (nb (fxshl n 2)) (rgba (nn-fixture (u8-vec-make nb 0) 0 nb 47))
+           (g (ok-gray (vis/vision-gray-new sw sh y) "nearest grayscale input"))
+           (r (ok-rgba (vis/vision-rgba-new sw sh rgba) "nearest RGBA input"))
+           (go (ok-gray (vis/vision-resize g dw dh 'nearest) "nearest grayscale output"))
+           (gp (ok-gray (vis/vision-resize-par g dw dh 'nearest) "nearest parallel grayscale output"))
+           (ro (ok-rgba (vis/vision-resize-rgba r dw dh 'nearest) "nearest RGBA output"))
+           (rp (ok-rgba (vis/vision-resize-rgba-par r dw dh 'nearest) "nearest parallel RGBA output")))
+      (assert! (and (fx= (u8-vec-len (vis/grayimg-data go)) (fx* dw dh))
+                    (nn-bytes? y (vis/grayimg-data go) sw sh dw dh 1 0)) "nearest grayscale row oracle")
+      (assert! (and (fx= (u8-vec-len (vis/rgbaimg-data ro)) (fxshl (fx* dw dh) 2))
+                    (nn-bytes? rgba (vis/rgbaimg-data ro) sw sh dw dh 4 0)) "nearest RGBA row oracle")
+      (assert! (vis/vision-gray-equal? go gp) "nearest grayscale strip boundaries")
+      (assert! (vis/vision-rgba-equal? ro rp) "nearest RGBA strip boundaries")))
+
   ;; Tests resampling (all 5 modes + seq==par), affine/perspective warps, color spaces, histogram, hist-eq, Otsu.
   (def test-geom ((sb !strbuf)) -> !strbuf
+    (check-nn 3 2 1 5)
+    (check-nn 3 2 2 5)
+    (check-nn 15 3 15 6)
+    (check-nn 16 5 16 3)
+    (check-nn 29 7 19 13)
+    (check-nn 29 7 19 14)
+    (check-nn 81 79 257 211)
     (let* ((sc (gen-scene 160 120 202))
            (cst (gen-const 40 30 173))
            (r-nn-s (ok-gray (vis/vision-resize sc 80 60 'nearest) "nn-s"))

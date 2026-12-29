@@ -442,13 +442,19 @@
   (def vision-resize-par ((g GrayImg) (new-w i64) (new-h i64) (mode ResampleMode)) -> (res/Result GrayImg str)
     (resize-gray-impl g new-w new-h mode (c/vision-default-limits) t))
 
-  ;; Copies one nearest-neighbor RGBA row using 32-bit pixel loads/stores.
+  ;; Gathers pairs of interleaved RGBA pixels into one little-endian store, with a single-pixel odd tail.
   (def- nearest-rgba-row ((src u8-vec) (srow i64) (xlut i32-vec) (drow i64) (x i64) (dw i64)
                            (dst !u8-vec)) -> !u8-vec
-    (if (fx>= x dw)
-      dst
-      (let ((w32 (u8-vec-u32-at src (fx+ srow (fxshl (i32-vec-ref xlut x) 2)))))
-        (nearest-rgba-row src srow xlut drow (fx+ x 1) dw (u8-vec-set-u32 dst (fx+ drow (fxshl x 2)) w32)))))
+    (cond
+      ((fx< (fx+ x 1) dw)
+       (let* ((o (fx+ drow (fxshl x 2)))
+              (w0 (u8-vec-u32-at src (fx+ srow (fxshl (i32-vec-ref xlut x) 2))))
+              (w1 (u8-vec-u32-at src (fx+ srow (fxshl (i32-vec-ref xlut (fx+ x 1)) 2))))
+              ((out !u8-vec) (u8-vec-set-u64 dst o (u64-or w0 (u64-shl w1 32)))))
+         (nearest-rgba-row src srow xlut drow (fx+ x 2) dw out)))
+      ((fx>= x dw) dst)
+      (t (u8-vec-set-u32 dst (fx+ drow (fxshl x 2))
+           (u8-vec-u32-at src (fx+ srow (fxshl (i32-vec-ref xlut x) 2)))))))
 
   ;; Nearest-neighbor RGBA strip [y, yend) directly into RGBA u8-vec.
   (def- nearest-rgba-strip ((src u8-vec) (sw i64) (dw i64) (xlut i32-vec) (ylut i32-vec)
@@ -490,6 +496,36 @@
            (op (c/copy-u8-span p2 (fx* on 3) r3 0 on)))
       (u8-vec-interleave (u8-vec-make (fxshl on 2) 0) 0 op 0 on 4 on)))
 
+  ;; Copies a full source row for equal widths, or a sampled row when the vertical mapping repeats it.
+  ;; Every strip starts without a previous row so workers only read their own output.
+  (def- nearest-rgba-reuse-strip ((src u8-vec) (sw i64) (dw i64) (xlut i32-vec) (ylut i32-vec)
+                                  (y i64) (yend i64) (off i64) (prev i64) (dst !u8-vec)) -> u8-vec
+    (if (fx>= y yend) dst
+      (let* ((sy (i32-vec-ref ylut y)) (row (fxshl dw 2))
+             ((next !u8-vec)
+              (cond
+                ((fx= sy prev) (u8-vec-copy dst off dst (fx- off row) row))
+                ((fx= sw dw) (u8-vec-copy dst off src (fx* sy row) row))
+                (t (nearest-rgba-row src (fxshl (fx* sy sw) 2) xlut off 0 dw dst)))))
+        (nearest-rgba-reuse-strip src sw dw xlut ylut (fx+ y 1) yend (fx+ off row) sy next))))
+
+  ;; Use bulk copies for rows of at least 64 bytes when widths match or output height is at least double.
+  ;; Compare checked byte counts to avoid introducing more captures in the parallel strip closure.
+  (defmacro nearest-rgba-run (src sw dw xlut ylut y0 y1 dst)
+    `(let* ((a# ,y0) (b# ,y1) ((out# !u8-vec) ,dst))
+       (if (and (fx>= ,dw 16)
+                (or (fx= ,sw ,dw)
+                    (fx>= (fxshl (fx* (i32-vec-len ,ylut) ,sw) 2) (fxshl (u8-vec-len ,src) 1))))
+         (nearest-rgba-reuse-strip ,src ,sw ,dw ,xlut ,ylut a# b# 0 -1 out#)
+         (nearest-rgba-strip ,src ,sw ,dw ,xlut ,ylut a# b# a# out#))))
+
+  ;; Truncation is floor for these finite nonnegative centers; keep the original float order and upper clamp.
+  (def- build-rgba-nearest-lut ((hi i64) (n i64) (ratio f64) (i i64) (lut !i32-vec)) -> i32-vec
+    (if (fx>= i n) lut
+      (let* ((j (f64->int (f64* (f64+ (f64 i) 0.5) ratio)))
+             (k (if (fx> j hi) hi j)))
+        (build-rgba-nearest-lut hi n ratio (fx+ i 1) (i32-vec-set lut i k)))))
+
   ;; Shared RGBA separable resize across all 4 channels (single-fork pmap-vec with SIMD deinterleave/interleave).
   (def- resize-rgba-impl ((im RgbaImg) (dw i64) (dh i64) (mode ResampleMode) (par-p bool)) -> (res/Result RgbaImg str)
     (let ((lim (c/vision-default-limits)))
@@ -501,18 +537,18 @@
            ((res/Ok dnb)
             (let* ((sw (c/rgbaimg-w im)) (sh (c/rgbaimg-h im)) (src (c/rgbaimg-data im)) (dpx (fx* dw dh)))
               (if (eq mode 'nearest)
-                (let* ((xlut (build-nearest-lut sw dw (f64/ (f64 sw) (f64 dw)) 0 (i32-vec-make dw 0)))
-                       (ylut (build-nearest-lut sh dh (f64/ (f64 sh) (f64 dh)) 0 (i32-vec-make dh 0))))
+                (let* ((xlut (build-rgba-nearest-lut (fx- sw 1) dw (f64/ (f64 sw) (f64 dw)) 0 (i32-vec-make dw 0)))
+                       (ylut (build-rgba-nearest-lut (fx- sh 1) dh (f64/ (f64 sh) (f64 dh)) 0 (i32-vec-make dh 0))))
                   (res/Ok (c/make-rgbaimg dw dh
                     (if (and par-p (fx>= dh 32) (fx>= dpx 32768))
                       (let* ((nb (c/choose-par-strips dh dpx 16 524288))
                              (ranges (c/make-strip-ranges dh nb))
                              (strips (pmap-vec (lambda ((rg (pair i64 i64))) -> u8-vec
-                                                 (nearest-rgba-strip src sw dw xlut ylut (car rg) (cdr rg) (car rg)
+                                                 (nearest-rgba-run src sw dw xlut ylut (car rg) (cdr rg)
                                                    (u8-vec-make (fxshl (fx* (fx- (cdr rg) (car rg)) dw) 2) 0)))
                                                ranges)))
                         (c/concat-u8-strips strips dnb))
-                      (nearest-rgba-strip src sw dw xlut ylut 0 dh 0 (u8-vec-make dnb 0))))))
+                      (nearest-rgba-run src sw dw xlut ylut 0 dh (u8-vec-make dnb 0))))))
                 (let* ((xtab (make-resample-table mode sw dw))
                        (ytab (if (or (null xtab) (and (fx= sw sh) (fx= dw dh))) xtab (make-resample-table mode sh dh))))
                   (cond
