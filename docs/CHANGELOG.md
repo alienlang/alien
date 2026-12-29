@@ -356,8 +356,8 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   this reason opens with this version. The heap of 8 GiB is the limit now, and the guide says how to stay below it
   ([details](db.md#on-disk-format--offline-salvage)). `WalDb`, `db.pitr` backups and AlienMVC still have the old limit.
 - The AlienDB guide lists the known problems of the `ALNR` cluster and of TCP Raft. Acknowledged writes can be lost
-  after a failover, a membership change, a move whose `MIG_COMMIT` reply gets lost or a stale read in a transaction.
-  Clusters with one replica for each shard are affected by the move and the stale reads. The guide gives advice only where a test has shown that it works, and no longer promises
+  after a failover, a membership change or a stale read in a transaction.
+  Clusters with one replica for each shard are affected by the stale reads. The guide gives advice only where a test has shown that it works, and no longer promises
   exactly-once change streams.
 - Removed the seven unreachable `DL-CLEAR`..`DL-DRAW-TEXT` opcode constants from `lib/os/ui_mods/raster_2d.aln` (they were shadowed by the case-insensitively equal `dl-clear`..`dl-draw-text` builder functions).
 - **A killed ACR actor's cleanup no longer waits behind another actor beside an idle worker:** when a file job ended just as

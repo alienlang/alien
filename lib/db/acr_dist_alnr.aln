@@ -11,8 +11,9 @@
 ;;; Searches fan out in parallel (all frames written before any reply is read) and merge at the coordinator:
 ;;; vector top-k, globally normalized BM25 (statistics round then scoring round) and RRF hybrid ranking.
 ;;; Shard moves (split / merge) page the moved interval in byte-bounded cursor pages while writers continue, then
-;;; freeze it, ship the tracked delta, commit ownership at the destination and drop at the source with a verified
-;;; (rows . KV sum) checksum. Transfers read both balances and PREPARE both participants in pipelined parallel
+;;; freeze it, ship the tracked delta, commit ownership at the destination, which first verifies the (rows . KV sum)
+;;; checksum, and drop at the source. A move whose outcome is unknown leaves the source frozen until
+;;; dist-alnr-move-recover (or the coordinator itself) has it from the destination. Transfers read both balances and PREPARE both participants in pipelined parallel
 ;;; rounds. Killed replicas rejoin their group through a paginated snapshot, and an online reaper resolves aged
 ;;; abandoned prepares while 2PC traffic continues. Rolling online membership: dist-alnr-remove-replica drops a
 ;;; failed or decommissioned replica and dist-alnr-add-replica spawns a fresh one, each as one epoch-fenced,
@@ -36,7 +37,7 @@
     dist-alnr-in-doubt
     dist-alnr-doc-put dist-alnr-vec-search dist-alnr-fts-search dist-alnr-hybrid
     dist-alnr-oracle-vec dist-alnr-oracle-fts dist-alnr-oracle-hybrid
-    dist-alnr-move dist-alnr-move-paged dist-alnr-split dist-alnr-merge
+    dist-alnr-move dist-alnr-move-paged dist-alnr-move-recover dist-alnr-split dist-alnr-merge
     dist-alnr-promote-to dist-alnr-rejoin dist-alnr-stats dist-alnr-followers dist-alnr-wait-followers dist-alnr-reap-online
     dist-alnr-members dist-alnr-add-replica dist-alnr-remove-replica)
 
@@ -49,6 +50,7 @@
   (import db.acr_dist_alnr_node :as dn)
   (import db.acr_dist_alnr_side :as sd)
   (import db.protocol_guard :as pg)
+  (import db.shard_move :as mv)
 
   ;; ---------------------------------------------------------------------------
   ;; 1. Shard Processes
@@ -1021,73 +1023,143 @@ mk \"$2\" 1")
                      (t nil))))
       (if (or (null ns) (null nd)) nil (vec (car ns) (cdr ns) (car nd) (cdr nd)))))
 
-  ;; Stream copy (or, once frozen, delta) pages of [lo, hi] from src into dst until the last page; returns the running
+  ;; One move: id, group ids of both sides and the interval.
+  (struct MoveJob (id i64) (src i64) (dst i64) (lo i64) (hi i64))
+
+  ;; Body that names job x at either side: id, lo, hi.
+  (def- job-body ((x MoveJob)) -> str (cat (dn/dan-i61 (movejob-id x)) (span (movejob-lo x) (movejob-hi x))))
+  ;; Body that opens job x at one side: lo, hi, id, group of the other side.
+  (def- job-open ((x MoveJob) (peer i64)) -> str (cat (span (movejob-lo x) (movejob-hi x)) (dn/dan-i61 (movejob-id x)) (dn/dan-i61 peer)))
+
+  ;; Stream copy (or, once frozen, delta) pages of job x from rs into rd until the last page; returns the running
   ;; (pages . bytes) totals. Every page is one durable, replicated IMPORT_PAGE transaction at the destination.
-  (def- ship-pages ((s DanSess) (src DanRoute) (dst DanRoute) (lo i64) (hi i64) (delta bool) (begin bool) (tid i64) (cur i64)
+  (def- ship-pages ((s DanSess) (rs DanRoute) (rd DanRoute) (x MoveJob) (delta bool) (begin bool) (tid i64) (cur i64)
                     (limit i64) (tot (pair i64 i64))) -> (pair DanSess (res/Result (pair i64 i64) str)) !io
-    (let* ((pb (cat (span lo hi) (bytes-byte (if delta 1 0)) (bytes-byte tid) (dn/dan-i61 cur) (bytes-u32 limit) (bytes-byte (if begin 1 0))))
-           (c (call-port s (danroute-port src) 51 pb)) (r (cdr c)))
+    (let* ((pb (cat (span (movejob-lo x) (movejob-hi x)) (bytes-byte (if delta 1 0)) (bytes-byte tid) (dn/dan-i61 cur) (bytes-u32 limit)
+                 (bytes-byte (if begin 1 0)) (dn/dan-i61 (movejob-id x))))
+           (c (call-port s (danroute-port rs) 51 pb)) (r (cdr c)))
       (if (or (not (fx= (byte r 0) 0)) (fx< (len r) 15)) (cons (car c) (res/Err (cat "page export failed: " (str (byte r 0)))))
-        (let* ((im (if (fx= (bytes-u32-at r 11) 0) (cons (car c) (bytes-byte 0)) (call-port (car c) (danroute-port dst) 52 (cat (span lo hi) (sub r 11 (len r))))))
+        (let* ((im (if (fx= (bytes-u32-at r 11) 0) (cons (car c) (bytes-byte 0))
+                     (call-port (car c) (danroute-port rd) 52 (cat (job-open x (movejob-src x)) (sub r 11 (len r))))))
                (next (cons (fx+ (car tot) 1) (fx+ (cdr tot) (len r)))))
           (cond ((not (fx= (byte (cdr im) 0) 0)) (cons (car im) (res/Err (cat "page import failed: " (str (byte (cdr im) 0))))))
                 ((fx= (byte r 1) 1) (cons (car im) (res/Ok next)))
-                (t (ship-pages (car im) src dst lo hi delta nil (byte r 2) (dn/dan-rd-i61 r 3) limit next)))))))
+                (t (ship-pages (car im) rs rd x delta nil (byte r 2) (dn/dan-rd-i61 r 3) limit next)))))))
 
-  ;; Final step once the delta landed: the destination takes ownership and reports the incoming (rows . KV sum),
-  ;; which must equal the frozen source's; then the source drops exactly that many rows. A DROP failure after the
-  ;; destination committed is reported with a "committed:" prefix and is never rolled back (the source may already
-  ;; have dropped; its frozen rows are unreachable either way and a retried DROP removes them).
-  (def- move-commit ((s DanSess) (rs DanRoute) (rd DanRoute) (nr (tuple i64 i64 i64 i64)) (want (pair i64 i64)) (tot (pair i64 i64))) -> (pair DanSess (res/Result (tuple i64 i64 i64 i64) str)) !io
-    (let ((mc (call-port s (danroute-port rd) 54 (span (at nr 2) (at nr 3)))))
-      (cond
-        ((not (and (fx= (len (cdr mc)) 17) (fx= (byte (cdr mc) 0) 0)))
-         (cons (car mc) (res/Err (cat "commit failed: " (str (byte (cdr mc) 0))))))
-        ((not (equal (cons (dn/dan-rd-i61 (cdr mc) 1) (dn/dan-rd-i61 (cdr mc) 9)) want))
-         (cons (car mc) (res/Err "move checksum mismatch")))
-        (t
-         (let ((dr (call-port (car mc) (danroute-port rs) 50 (span (at nr 0) (at nr 1)))))
-           (if (and (fx= (byte (cdr dr) 0) 0) (fx= (len (cdr dr)) 9) (fx= (dn/dan-rd-i61 (cdr dr) 1) (car want)))
-             (cons (car dr) (res/Ok (move-out (car want) (cdr want) (car tot) (cdr tot))))
-             (cons (car dr) (res/Err "committed: destination owns the interval but the source DROP failed (retry it)"))))))))
+  ;; How the steps of a move ended: done, or failed with a reason, whether the destination may have committed it, and what
+  ;; to report if it did.
+  (data MoveEnd (MoveDone (out (tuple i64 i64 i64 i64))) (MoveFailed (why str) (sent bool) (out (tuple i64 i64 i64 i64))))
 
-  ;; Reserve the incoming interval at dst, copy pages under the source's dirty tracker while writers continue, freeze
-  ;; the source (fixing its (rows . KV sum)), ship the tracked delta, then commit.
-  (def- move-run ((s DanSess) (rs DanRoute) (rd DanRoute) (nr (tuple i64 i64 i64 i64)) (lo i64) (hi i64) (limit i64))
-      -> (pair DanSess (res/Result (tuple i64 i64 i64 i64) str)) (!io !actors)
-    (let ((rv (call-port s (danroute-port rd) 52 (cat (span lo hi) (bytes-u32 0)))))
-      (if (not (fx= (byte (cdr rv) 0) 0)) (cons (car rv) (res/Err (cat "reserve failed: " (str (byte (cdr rv) 0)))))
-        (let ((cp (ship-pages (car rv) rs rd lo hi nil t 1 (dbt/DB-I61-MIN) limit (cons 0 0))))
+  ;; Failure before MIG_COMMIT was sent: the destination can't have committed.
+  (def- unsent ((why str)) -> MoveEnd (MoveFailed why nil (move-out 0 0 0 0)))
+
+  ;; True when status st of MIG_COMMIT leaves open whether the destination committed: no reply (255), or no majority or
+  ;; storage certainty (4). It is sent once per move, so any other answer but 0 is a refusal without effect.
+  (def- commit-unknown-p ((st i64)) -> bool (or (fx= st (LOST)) (fx= st 4)))
+
+  ;; Final step once the delta landed: the destination checks that it holds the (rows . KV sum) of the frozen source and
+  ;; takes ownership; then the source drops the interval.
+  (def- move-commit ((s DanSess) (rs DanRoute) (rd DanRoute) (x MoveJob) (want (pair i64 i64)) (tot (pair i64 i64))) -> (pair DanSess MoveEnd) !io
+    (let* ((out (move-out (car want) (cdr want) (car tot) (cdr tot)))
+           (mc (tx-call s rd 54 (cat (job-body x) (span (car want) (cdr want))))) (st (cdr mc)))
+      (if (not (fx= st 0)) (cons (car mc) (MoveFailed (cat "commit failed: " (str st)) (commit-unknown-p st) out))
+        (let ((dr (tx-call (car mc) rs 50 (job-body x))))
+          (cons (car dr) (if (fx= (cdr dr) 0) (MoveDone out) (MoveFailed (cat "drop failed: " (str (cdr dr))) t out)))))))
+
+  ;; Reserve the incoming interval at the destination, copy pages under the source's dirty tracker while writers continue,
+  ;; freeze the source (fixing its (rows . KV sum)), ship the tracked delta, then commit.
+  (def- move-run ((s DanSess) (rs DanRoute) (rd DanRoute) (x MoveJob) (limit i64)) -> (pair DanSess MoveEnd) (!io !actors)
+    (let ((rv (tx-call s rd 52 (cat (job-open x (movejob-src x)) (bytes-u32 0)))))
+      (if (not (fx= (cdr rv) 0)) (cons (car rv) (unsent (cat "reserve failed: " (str (cdr rv)))))
+        (let ((cp (ship-pages (car rv) rs rd x nil t 1 (dbt/DB-I61-MIN) limit (cons 0 0))))
           (match (cdr cp)
-            ((res/Err e) (cons (car cp) (res/Err e)))
+            ((res/Err e) (cons (car cp) (unsent e)))
             ((res/Ok t1)
-             (let ((fz (freeze-retry (car cp) rs (span lo hi) 2000)))
-               (if (not (and (fx= (len (cdr fz)) 17) (fx= (byte (cdr fz) 0) 0))) (cons (car fz) (res/Err (cat "freeze failed: " (str (byte (cdr fz) 0)))))
-                 (let ((dl (ship-pages (car fz) rs rd lo hi t nil 1 (dbt/DB-I61-MIN) limit t1)))
+             (let ((fz (freeze-retry (car cp) rs (job-open x (movejob-dst x)) 2000)))
+               (if (not (and (fx= (len (cdr fz)) 17) (fx= (byte (cdr fz) 0) 0))) (cons (car fz) (unsent (cat "freeze failed: " (str (byte (cdr fz) 0)))))
+                 (let ((dl (ship-pages (car fz) rs rd x t nil 1 (dbt/DB-I61-MIN) limit t1)))
                    (match (cdr dl)
-                     ((res/Err e) (cons (car dl) (res/Err e)))
-                     ((res/Ok t2) (move-commit (car dl) rs rd nr (cons (dn/dan-rd-i61 (cdr fz) 1) (dn/dan-rd-i61 (cdr fz) 9)) t2))))))))))))
+                     ((res/Err e) (cons (car dl) (unsent e)))
+                     ((res/Ok t2) (move-commit (car dl) rs rd x (cons (dn/dan-rd-i61 (cdr fz) 1) (dn/dan-rd-i61 (cdr fz) 9)) t2))))))))))))
 
-  ;; Undo a failed move: the destination drops staged incoming rows (back to its old interval) and the source
-  ;; clears its freeze and tracker (keeping every row).
-  (def- move-abort ((s DanSess) (rs DanRoute) (rd DanRoute)) -> DanSess !io
-    (let ((x (call-port s (danroute-port rd) 50 (span (danroute-lo rd) (danroute-hi rd)))))
-      (car (call-port (car x) (danroute-port rs) 50 (span (danroute-lo rs) (danroute-hi rs))))))
+  ;; One move message to the primary of group gid: its status (NOT-SENT without a route).
+  (def- gid-call ((s DanSess) (gid i64) (op i64) (body str)) -> (pair DanSess i64) !io
+    (let ((r (route-gid (dansess-routes s) gid))) (if (null r) (cons s (NOT-SENT)) (tx-call s r op body))))
+
+  ;; Settle job x by the decision of its destination: 0 undone, 1 finished, 2 undone but the destination could not be told,
+  ;; 3 committed but not yet dropped at the source, -1 in doubt (the source keeps its freeze). The request to abort comes
+  ;; first: once a majority recorded it, a MIG_COMMIT that is still on its way is refused. A commit counts only when the
+  ;; destination confirms it in a write of its own. sent: some coordinator may have sent MIG_COMMIT.
+  (def- settle-once ((s DanSess) (x MoveJob) (sent bool)) -> (pair DanSess i64) !io
+    (let* ((b (job-body x)) (ab (gid-call s (movejob-dst x) 55 b)) (next (mv/move-settle-next (cdr ab) sent)))
+      (cond ((fx= next 0)
+             (let ((th (gid-call (car ab) (movejob-src x) 55 b)))
+               (cons (car th) (cond ((not (fx= (cdr th) 0)) -1) ((fx= (cdr ab) 0) 0) (t 2)))))
+            ((fx< next 0) (cons (car ab) -1))
+            (t (let ((ok (gid-call (car ab) (movejob-dst x) 54 (cat b (span -1 0)))))
+                 (if (not (fx= (cdr ok) 0)) (cons (car ok) -1)
+                   (let ((dr (gid-call (car ok) (movejob-src x) 50 b))) (cons (car dr) (if (fx= (cdr dr) 0) 1 3)))))))))
+
+  ;; Settle job x, looking for the current primaries again (every 50 ms) while a side can't be reached.
+  (def- settle ((s DanSess) (x MoveJob) (sent bool) (tries i64)) -> (pair DanSess i64) (!io !actors)
+    (let ((r (settle-once (dist-alnr-refresh s) x sent)))
+      (if (or (fx= (cdr r) 0) (fx= (cdr r) 1) (fx<= tries 0)) r (settle (pause (car r) 50) x sent (fx- tries 1)))))
+
+  ;; Error text of a move that failed with why and settled as end.
+  (def- move-why ((why str) (end i64)) -> str
+    (cat (cond ((fx= end 0) "") ((fx= end 2) "undone, but the destination still reserves the interval: ")
+               ((fx= end 3) "committed, but the source still holds the interval: ") (t "in doubt: "))
+      why (if (fx= end 0) "" "; run dist-alnr-move-recover")))
 
   ;; Cursor-paginated online move of the edge interval [lo, hi] of group src into group dst (empty or adjacent) with
   ;; pages of at most limit bytes: (rows, KV sum, pages, bytes shipped). Writers keep writing to the source during
   ;; the copy (their keys are re-shipped in the delta), are re-routed during the short freeze, and are never lost.
+  ;; A failed move is undone unless the destination may have committed it; then its decision settles the move. When that
+  ;; can't be had within about 2 s the error starts with "in doubt": clients of the interval get status 7 from the source
+  ;; until dist-alnr-move-recover settled it.
   (def dist-alnr-move-paged ((s DanSess) (src i64) (dst i64) (lo i64) (hi i64) (limit i64))
       -> (pair DanSess (res/Result (tuple i64 i64 i64 i64) str)) (!io !actors)
     (let* ((s2 (dist-alnr-refresh s)) (rs (route-gid (dansess-routes s2) src)) (rd (route-gid (dansess-routes s2) dst)))
-      (if (or (null rs) (null rd)) (cons s2 (res/Err "unknown group"))
-        (let ((nr (move-ranges rs rd lo hi)))
-          (if (null nr) (cons s2 (res/Err "interval is not a movable edge"))
-            (let ((m (move-run s2 rs rd nr lo hi limit)))
-              (match (cdr m)
-                ((res/Ok v) (cons (dist-alnr-refresh (car m)) (res/Ok v)))
-                ((res/Err e)
-                 (cons (dist-alnr-refresh (if (string-eq-at e 0 "committed:") (car m) (move-abort (car m) rs rd))) (res/Err e))))))))))
+      (cond
+        ((or (null rs) (null rd)) (cons s2 (res/Err "unknown group")))
+        ((null (move-ranges rs rd lo hi)) (cons s2 (res/Err "interval is not a movable edge")))
+        (t (let* ((n (next-txid s2)) (now (net/acr-monotonic-ns)) (x (make-movejob (mv/move-new-id (cat (str (cdr n)) ":" (str now)) now) src dst lo hi))
+                  (m (move-run (car n) rs rd x limit)))
+             (match (cdr m)
+               ((MoveDone v) (cons (dist-alnr-refresh (car m)) (res/Ok v)))
+               ((MoveFailed why sent v)
+                (let ((e (settle (car m) x sent 40)))
+                  (cons (dist-alnr-refresh (car e)) (if (fx= (cdr e) 1) (res/Ok v) (res/Err (move-why why (cdr e)))))))))))))
+
+  ;; Open moves that the primaries of rs report, each once. A freeze without a record has id 0.
+  (def- open-jobs ((s DanSess) (rs (list DanRoute)) (seen (map i64 bool)) (acc (list MoveJob))) -> (pair DanSess (list MoveJob)) !io
+    (if (null rs) (cons s (reverse acc))
+      (let* ((c (call-port s (danroute-port (car rs)) 73 "")) (r (cdr c)) (role (if (fx= (len r) 34) (byte r 1) 0)))
+        (if (fx= role 0) (open-jobs (car c) (cdr rs) seen acc)
+          (let* ((id (dn/dan-rd-i61 r 2)) (g (danroute-gid (car rs))) (peer (dn/dan-rd-i61 r 26)) (from (fx= role (mv/MOVE-SOURCE))))
+            (if (and (fx> id 0) (has seen id)) (open-jobs (car c) (cdr rs) seen acc)
+              (open-jobs (car c) (cdr rs) (put seen id t)
+                (cons (make-movejob id (if from g peer) (if from peer g) (dn/dan-rd-i61 r 10) (dn/dan-rd-i61 r 18)) acc))))))))
+
+  ;; Counts (finished, undone, left) as a typed tuple.
+  (def- counts ((a i64) (b i64) (c i64)) -> (tuple i64 i64 i64) (vec a b c))
+
+  ;; Settle jobs, counting (finished, undone, left).
+  (def- settle-all ((s DanSess) (xs (list MoveJob)) (acc (tuple i64 i64 i64))) -> (pair DanSess (tuple i64 i64 i64)) (!io !actors)
+    (if (null xs) (cons s acc)
+      (let* ((r (if (fx= (movejob-id (car xs)) 0) (cons s -1) (settle s (car xs) t 4))) (e (cdr r)))
+        (settle-all (car r) (cdr xs)
+          (cond ((fx= e 1) (counts (fx+ (at acc 0) 1) (at acc 1) (at acc 2))) ((fx= e 0) (counts (at acc 0) (fx+ (at acc 1) 1) (at acc 2)))
+                (t (counts (at acc 0) (at acc 1) (fx+ (at acc 2) 1))))))))
+
+  ;; The way out after a move that is in doubt or whose coordinator died: settle every open move by the decision of its
+  ;; destination and return (finished, undone, left). Left means that a side can't be reached or has no majority: run it
+  ;; again later; the interval stays frozen until then. A move that is still running is undone or finished as well, and its
+  ;; coordinator reports that. Only reachable primaries are asked, so (0, 0, 0) is final only when every group has one. It
+  ;; means that no move is open, not that every key has an owner.
+  (def dist-alnr-move-recover ((s DanSess)) -> (pair DanSess (tuple i64 i64 i64)) (!io !actors)
+    (let* ((s2 (dist-alnr-refresh s)) (o (open-jobs s2 (dansess-routes s2) (map) nil)) (r (settle-all (car o) (cdr o) (counts 0 0 0))))
+      (cons (dist-alnr-refresh (car r)) (cdr r))))
 
   ;; Move [lo, hi] of src to dst in default 256 KiB pages; returns the verified (rows . KV sum) checksum.
   (def dist-alnr-move ((s DanSess) (src i64) (dst i64) (lo i64) (hi i64)) -> (pair DanSess (res/Result (pair i64 i64) str)) (!io !actors)
