@@ -12725,10 +12725,10 @@
                        "(block b3 () (= (v1 i64) (l.add bs (i 2))) (= (c3 b1) (l.ult v1 (i 100))) (br c3 (ok) (fail))) "
                        "(block ok () (ret (i 1))) (block fail () (ret (i 0)))))")))
             (rm (put (map) "x" '(0 . 1000)))
-            (d32 (put (map) "bs" (xa-air-mk-inst '(("bs" "i32")) "l.shl" '((var "x") (imm-i 3)) nil nil nil)))
-            (d64 (put (map) "bs" (xa-air-mk-inst '(("bs" "i64")) "l.shl" '((var "x") (imm-i 3)) nil nil nil))))
-       (and (not (xa-air-r2-m8-base-p "bs" rm d32))
-            (xa-air-r2-m8-base-p "bs" rm d64)
+            (f32 (car (xa-air-mod-funcs (cdr (xa-air-parse-str (mk "i32"))))))
+            (f64 (car (xa-air-mod-funcs (cdr (xa-air-parse-str (mk "i64")))))))
+       (and (not (xa-air-r2-m8-base-p "bs" rm (cons (xa-air-fn-valtbl f32) (xa-air-fn-blocks f32))))
+            (xa-air-r2-m8-base-p "bs" rm (cons (xa-air-fn-valtbl f64) (xa-air-fn-blocks f64)))
             (xa-air-r3a-run-fn-pass (mk "i32") xa-air-opt-r2-post-dom-fn "(l.ult v1" t)
             (xa-air-r3a-run-fn-pass (mk "i64") xa-air-opt-r2-post-dom-fn "(l.ult v1" nil))))
     ;; Structural IR check (`w4qs-r2-ult-signed-i8`): pins `xa-air-r2-add-ult`'s `rng-m` signed-interval gate under narrow `l.ult`.

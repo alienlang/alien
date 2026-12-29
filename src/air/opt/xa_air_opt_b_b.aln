@@ -1687,28 +1687,34 @@
                    (xa-air-opt-sf-core-fix (if hu2 (xa-air-opt-r1-sink-br-fn f2) f2) f60-seed (cond (has-f60 6) (has-ipa 2) (t 1))))))
         (if (and (fx>= (vec-len (xa-air-fn-blocks f4)) 12) (xa-air-fn-has-ipa-nonlge-p f4))
           (let ((f5 (xa-air-opt-remat-exit-tag-fn f4))) (if (eq f5 f4) f4 (xa-air-opt-dce-fn f5))) f4)))))
-;; O(nb) pre-check: true when any `loop-header` block has an eligible `"val (fix)"` param at slot `p`.
+;; Look up an optional loop-header parameter without counting or walking the rest of the signature.
+(def- xa-air-opt-sf-param-at (ps (p i64))
+  (cond ((null ps) nil) ((fx= p 0) (car ps)) (t (xa-air-opt-sf-param-at (cdr ps) (fx- p 1)))))
+;; Pre-check: true when any `loop-header` block has an eligible `"val (fix)"` param at slot `p`.
 (def- xa-air-opt-sf-has-val-slot-p ((blocks vec) (b i64) (nb i64) (p i64) inv-only) -> bool
   (if (fx>= b nb) nil
-    (let* ((blk (vec-ref blocks b)) (ps (xa-air-blk-params blk)) (np (xa-list-len ps)))
-      (if (and (fx> b 0) (fx< p np) (xa-air-v-has-attr-p (xa-air-blk-attrs blk) "loop-header")
-               (let* ((pa (nth p ps)) (fs (xa-air-v-param-facts pa)))
-                 (and (equal (str (xa-air-v-param-type pa)) "val") (xa-air-v-has-fact-p fs "fix")
-                      (or (not inv-only)
-                          (and (fx>= np 4) (pairp (xa-air-opt-kb-param-rng fs))
-                               (xa-air-opt-sf-slot-inv-p blk p (xa-air-v-param-name pa) blocks nb))))))
+    (let ((blk (vec-ref blocks b)))
+      (if (and (fx> b 0) (xa-air-v-has-attr-p (xa-air-blk-attrs blk) "loop-header")
+               (let* ((ps (xa-air-blk-params blk)) (pa (xa-air-opt-sf-param-at ps p)))
+                 (and (pairp pa) (equal (str (xa-air-v-param-type pa)) "val")
+                      (let ((fs (xa-air-v-param-facts pa)))
+                        (and (xa-air-v-has-fact-p fs "fix")
+                             (or (not inv-only)
+                                 (and (pairp (xa-air-opt-sf-param-at ps 3)) (pairp (xa-air-opt-kb-param-rng fs))
+                                      (xa-air-opt-sf-slot-inv-p blk p (xa-air-v-param-name pa) blocks nb))))))))
         t (xa-air-opt-sf-has-val-slot-p blocks (fx+ b 1) nb p inv-only)))))
 ;; Try unboxing single param slots `p..np-1` greedily (2nd pass retries invariant `range` slots when `ipa-ub` + >= 2 slots unboxed), then joins.
-;; Runs only for functions not built for size (its caller requires `uiv-ok`), so each cleanup folds round-trip casts.
+;; Return the winning function and its measured loop cost so the caller doesn't walk the same CFG again.
 (def- xa-air-opt-sf-uiv-greedy (fn f60-m (p i64) (np i64) (best-c i64) (pass i64) (hits i64))
   (if (fx>= p np)
     (if (and (fx>= hits 2) (fx= pass 0) (xa-air-fn-has-ipa-nonlge-p fn))
       (xa-air-opt-sf-uiv-greedy fn f60-m 0 np best-c 1 0)
       (let ((blks (xa-air-fn-blocks fn)))
-        (if (not (xa-air-opt-sf-has-join-val-p blks 1 (vec-len blks))) fn
+        (if (not (xa-air-opt-sf-has-join-val-p blks 1 (vec-len blks))) (cons fn best-c)
           (let* ((jr (xa-air-opt-uiv2-joins-fn-ex fn f60-m)) (fj (car jr)))
-            (if (eq fj fn) fn
-              (let ((fc (xa-air-opt-sf-clean fj (cdr jr) t))) (if (fx< (xa-air-opt-sf-loop-cost fc) best-c) fc fn)))))))
+            (if (eq fj fn) (cons fn best-c)
+              (let* ((fc (xa-air-opt-sf-clean fj (cdr jr) t)) (nc (xa-air-opt-sf-loop-cost fc)))
+                (if (fx< nc best-c) (cons fc nc) (cons fn best-c))))))))
     (let ((blks (xa-air-fn-blocks fn)))
       (if (not (xa-air-opt-sf-has-val-slot-p blks 0 (vec-len blks) p (fx> pass 0)))
         (xa-air-opt-sf-uiv-greedy fn f60-m (fx+ p 1) np best-c pass hits)
@@ -1768,8 +1774,8 @@
                               (cb0 (cond ((eq best0 fc) c-all) ((eq best0 ftd) c-td) (t c-base)))
                               (np (xa-air-opt-sf-max-lh-ps fb-blks 1 fb-nb 16 0)))
                          (if (or (not uiv-ok) (fx< c-td c-base) (fx<= np 1) (and (fx= (map-len (cdr (xa-air-opt-sf-split-f60 (map-keys f60-all) f60-all (map) (map)))) 0) (not has-ipa))) best0
-                           (let* ((fg (xa-air-opt-sf-uiv-greedy f-base (map) 0 np c-base 0 0)) (c-g (if (eq fg f-base) c-base (xa-air-opt-sf-loop-cost fg))))
-                             (if (fx< c-g cb0) fg best0))))))))))
+                           (let ((gr (xa-air-opt-sf-uiv-greedy f-base (map) 0 np c-base 0 0)))
+                             (if (fx< (cdr gr) cb0) (car gr) best0))))))))))
            (out (if (and (or peeled-p (not (eq f-base0b f-base0))) (not (eq res fn1))) (xa-air-opt-licm-fn res) res)))
       (if no-sz (xa-air-opt-r3-post-bce-fn out) out))))
 
