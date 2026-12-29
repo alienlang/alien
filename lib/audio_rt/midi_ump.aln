@@ -134,15 +134,34 @@
   (def midi1-parse-bytes ((st Midi1State) (bs (list i64))) -> (pair Midi1State (list MidiEvent))
     (midi1-parse-loop st bs nil))
 
-  ;; Tail-recursive MIDI 1.0 byte-list parser accumulator.
+  ;; Keep the channel parser's scalar state across a batch; allocate records only at the boundary.
   (def- midi1-parse-loop ((st Midi1State) (bs (list i64)) (acc (list MidiEvent)))
       -> (pair Midi1State (list MidiEvent))
-    (if (null bs)
-      (cons st (reverse acc))
-      (let ((r (midi1-feed-byte st (car bs))))
-        (if-some (ev (cdr r))
-          (midi1-parse-loop (car r) (cdr bs) (cons ev acc))
-          (midi1-parse-loop (car r) (cdr bs) acc)))))
+    (if (null bs) (cons st (reverse acc))
+      (midi1-batch bs acc (midi1state-running-status st) (midi1state-data-count st)
+                   (midi1state-data0 st) (midi1state-in-sysex st) (midi1state-sys-common-rem st))))
+
+  ;; Channel bytes need no intermediate Midi1State or result pair; exceptional statuses retain feed-byte semantics.
+  (def- midi1-batch ((bs (list i64)) (acc (list MidiEvent)) (rs i64) (dc i64) (d0 i64) (sx bool) (rem i64))
+      -> (pair Midi1State (list MidiEvent))
+    (if (null bs) (cons (make-midi1state rs dc d0 sx rem) (reverse acc))
+      (let ((b (fxand (car bs) 255)))
+        (cond
+          ((fx>= b 248) (midi1-batch (cdr bs) (cons (MidiRealtime b) acc) rs dc d0 sx rem))
+          ((fx= b 240) (midi1-batch (cdr bs) acc 0 0 0 t 0))
+          ((fx= b 247) (midi1-batch (cdr bs) acc 0 0 0 nil 0))
+          ((fx>= b 241) (midi1-batch (cdr bs) acc 0 0 0 nil (sys-common-len b)))
+          ((fx>= b 128) (midi1-batch (cdr bs) acc b 0 0 nil 0))
+          (sx (midi1-batch (cdr bs) acc rs dc d0 sx rem))
+          ((fx> rem 0) (midi1-batch (cdr bs) acc 0 0 0 nil (fx- rem 1)))
+          ((fx= rs 0) (midi1-batch (cdr bs) acc rs dc d0 sx rem))
+          (t (let ((op (fxand (fxshr rs 4) 15)) (ch (fxand rs 15)))
+               (cond
+                 ((or (fx= op 12) (fx= op 13))
+                  (midi1-batch (cdr bs) (cons (midi1-channel-event op 0 ch b 0) acc) rs 0 0 nil 0))
+                 ((fx= dc 0) (midi1-batch (cdr bs) acc rs 1 b nil 0))
+                 (t (midi1-batch (cdr bs) (cons (midi1-channel-event op 0 ch (fxand d0 127) b) acc)
+                                rs 0 0 nil 0)))))))))
 
   ;; ---- 2. MIDI 2.0 UMP Packet Parser (MT 0x2 & MT 0x4) ----
 

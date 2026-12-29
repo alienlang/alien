@@ -571,38 +571,39 @@
   (def- node-own-lat ((nk NodeKind)) -> i64
     (match nk ((NComp _ _ la _ _ _ _ _) la) ((NLimiter _ _ la _ _) la) (_ 0)))
 
-  ;; Path latency of port `p` given node latency map `lm`.
-  (def- port-lat ((lm (map i64 i64)) (p GPort)) -> i64
-    (match p ((GIn _) 0) ((GNodePort nid _) (or (map-get lm nid) 0))))
+  ;; Sequential validated ids index path latencies directly, with the same zero default for unknown ports.
+  (def- port-lat ((lm &i64-vec) (p GPort)) -> i64
+    (match p ((GIn _) 0)
+      ((GNodePort nid _) (if (and (fx>= nid 0) (fx< nid (i64-vec-len lm))) (i64-vec-ref lm nid) 0))))
 
   ;; Maximum path latency across ports `ps`.
-  (def- max-port-lat ((lm (map i64 i64)) (ps (list GPort)) (acc i64)) -> i64
+  (def- max-port-lat ((lm &i64-vec) (ps (list GPort)) (acc i64)) -> i64
     (if (null ps) acc
       (let ((l (port-lat lm (car ps)))) (max-port-lat lm (cdr ps) (if (fx> l acc) l acc)))))
 
   ;; True when every port in `ps` has latency `want`.
-  (def- ports-same-lat ((lm (map i64 i64)) (ps (list GPort)) (want i64)) -> bool
+  (def- ports-same-lat ((lm &i64-vec) (ps (list GPort)) (want i64)) -> bool
     (or (null ps) (and (fx= (port-lat lm (car ps)) want) (ports-same-lat lm (cdr ps) want))))
 
   ;; Compute per-node path latencies in topological order `order` and reject any non-cyclic multi-input node whose input ports have unequal path latencies (cyclic delay reads start at lookahead latency 0).
-  (def- check-node-lats ((ns (list GNode)) (order (list i64)) (cycs (list i64)) (lm (map i64 i64)) (errs (list str)))
-      -> (pair (map i64 i64) (list str))
+  (def- check-node-lats ((ns (vec GNode)) (order (list i64)) (cycs (list i64)) (lm !i64-vec) (errs (list str)))
+      -> (pair i64-vec (list str))
     (if (null order)
       (cons lm (reverse errs))
       (let* ((nid (car order))
-             (nd (nth nid ns)) (nk (gnode-kind nd))
+             (nd (vec-ref ns nid)) (nk (gnode-kind nd))
              (ins (gnode-inputs nd))
              (is-cyc (not (null (member nid cycs))))
              (in-max (if is-cyc 0 (max-port-lat lm ins 0)))
              (nl (fx+ in-max (node-own-lat nk)))
              (es (if (or is-cyc (null ins) (ports-same-lat lm ins (port-lat lm (car ins)))) errs
                    (cons (cat "node '" (gnode-name nd) "': multi-input node has unequal input path latencies") errs))))
-        (check-node-lats ns (cdr order) cycs (map-put lm nid nl) es))))
+        (check-node-lats ns (cdr order) cycs (i64-vec-set lm nid nl) es))))
 
   ;; Reject any cyclic delay node receiving a lookahead-delayed (`latency > 0`) input.
-  (def- check-cyc-delay-ins ((ns (list GNode)) (cycs (list i64)) (lm (map i64 i64)) (acc (list str))) -> (list str)
+  (def- check-cyc-delay-ins ((ns (vec GNode)) (cycs (list i64)) (lm i64-vec) (acc (list str))) -> (list str)
     (if (null cycs) (reverse acc)
-      (let ((nd (nth (car cycs) ns)))
+      (let ((nd (vec-ref ns (car cycs))))
         (check-cyc-delay-ins ns (cdr cycs) lm
           (if (fx> (max-port-lat lm (gnode-inputs nd) 0) 0)
             (cons (cat "node '" (gnode-name nd) "': lookahead dynamics node cannot feed a cyclic delay path") acc)
@@ -612,15 +613,19 @@
   (def graph-output-latency ((g Graph)) -> i64
     (let* ((ord (topo-order g))
            (cycs (graph-cyclic-delays g))
-           (lm (car (check-node-lats (graph-nodes g) ord cycs (map) nil))))
+           (ns (graph-nodes g)) (n (len ns))
+           (nv (nodes-to-vec ns (vec-make n (car ns)) 0))
+           (lm (car (check-node-lats nv ord cycs (i64-vec-make n 0) nil))))
       (max-port-lat lm (graph-outputs g) 0)))
 
   ;; Validate path-latency alignment across every multi-input node, cyclic delay inputs, and `graph-outputs`.
   (def- latency-violations ((g Graph) (order (list i64))) -> (list str)
     (let* ((cycs (graph-cyclic-delays g)) (outs (graph-outputs g))
-           (pr (check-node-lats (graph-nodes g) order cycs (map) nil)) (lm (car pr)))
+           (ns (graph-nodes g)) (n (len ns))
+           (nv (nodes-to-vec ns (vec-make n (car ns)) 0))
+           (pr (check-node-lats nv order cycs (i64-vec-make n 0) nil)) (lm (car pr)))
       (append (cdr pr)
-              (append (check-cyc-delay-ins (graph-nodes g) cycs lm nil)
+              (append (check-cyc-delay-ins nv cycs lm nil)
                       (need (or (null outs) (ports-same-lat lm outs (port-lat lm (car outs))))
                             "graph outputs have unequal path latencies" nil)))))
 

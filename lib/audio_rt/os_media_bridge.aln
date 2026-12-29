@@ -365,7 +365,7 @@
     (if (null rs) (reverse acc)
       (let* ((r (car rs))
              (nm (ir/region-name r))
-             (is-tmpl (and (fx>= (len nm) 6) (equal (sub nm 0 6) "_adsp_"))))
+             (is-tmpl (and (fx>= (len nm) 6) (string-eq-at nm 0 "_adsp_"))))
         (user-regions-only (cdr rs) (if is-tmpl acc (cons r acc))))))
 
   ;; Build `os-media-voice-capture-program`: 48 kHz, `max_frames = 960`, `latency = 608` (128-fr AEC carry-over +
