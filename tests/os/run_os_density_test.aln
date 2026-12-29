@@ -188,33 +188,117 @@
                      flags) nil)))
     (vec (at r 0) (s/trim (cat (at r 1) (at r 2))))))
 
-;; Number of symbols in nm lines that the object defines, absolute constants aside, and that names lists. -1 if it
-;; defines any other, such as a C function.
-(def- defined-in ((lines (list str)) (names (list str)) (n i64)) -> i64
-  (if (null lines) n
-    (let ((w (s/split-ws (car lines))))
-      (cond
-        ((or (not (fx= (length w) 3)) (equal (nth 1 w) "a")) (defined-in (cdr lines) names n))
-        ((member (nth 2 w) names) (defined-in (cdr lines) names (fx+ n 1)))
-        (t -1)))))
+;; The whole of kvm_guest_asm.o as binutils, which share no code with the emitter, decode it: from readelf every section
+;; header, relocation and symbol in the row formats given below, in hexadecimal except for sizes of symbols, and from
+;; objdump the instructions and relocations of .text, .k4_user.start and .k4_trap.
+(def- guest-asm-want () -> str
+  (cat ;; Section headers: name, type, address, size, entry size, flags, link, info and alignment.
+       "NULL 0 0 0 0 0 0; .text PROGBITS 0 72 0 AX 0 0 64; .k4_user.start PROGBITS 0 86 0 AX 0 0 1; "
+       ".k4_trap PROGBITS 0 26 0 AX 0 0 1; .k4_link PROGBITS 0 80 0 A 0 0 1; .rela.text RELA 0 78 18 I 10 1 8; "
+       ".rela.k4_user.start RELA 0 18 18 I 10 2 8; .rela.k4_trap RELA 0 48 18 I 10 3 8; "
+       ".rela.k4_link RELA 0 d8 18 I 10 4 8; .note.GNU-stack PROGBITS 0 0 0 0 0 1; .symtab SYMTAB 0 2a0 18 11 9 8; "
+       ".strtab STRTAB 0 164 0 0 0 1; .shstrtab STRTAB 0 8d 0 0 0 1; "
+       ;; Relocations of .text, .k4_user.start, .k4_trap and .k4_link: offset, type, symbol and addend.
+       "1e R_X86_64_PLT32 k4_enter_user - 4; 30 R_X86_64_PLT32 k4_resume - 4; "
+       "3c R_X86_64_PLT32 k4_unexpected_trap - 4; 43 R_X86_64_PC32 k4_scrub - 4; 6c R_X86_64_PLT32 k4_resume - 4; "
+       "1a R_X86_64_PLT32 k4_user_main - 4; 8 R_X86_64_PLT32 k4_main - 4; d R_X86_64_PLT32 k4_run - 4; "
+       "20 R_X86_64_PLT32 k4_fatal - 4; 0 R_X86_64_64 k4_bss_start + 0; 8 R_X86_64_64 k4_bss_end + 0; "
+       "10 R_X86_64_64 k4_user_page + 0; 18 R_X86_64_64 k4_user_syscall + 0; 20 R_X86_64_64 k4_unexpected_trap + 0; "
+       "28 R_X86_64_64 k4_exception_vectors + 0; 30 R_X86_64_64 k4_idt + 0; 38 R_X86_64_64 k4_tss + 0; "
+       "40 R_X86_64_64 k4_trap_saved_rflags + 0; "
+       ;; Symbols: value, size, type, binding, visibility, section and name.
+       "0 0 NOTYPE LOCAL DEFAULT UND; 0 114 FUNC LOCAL DEFAULT 1 k4_run; "
+       "24 0 NOTYPE LOCAL DEFAULT 2 k4_user_after_syscall; 6b 0 NOTYPE LOCAL DEFAULT 2 k4_user_after_flag_syscall; "
+       "6d 0 NOTYPE LOCAL DEFAULT 2 k4_user_ud2; 6f 0 NOTYPE LOCAL DEFAULT 2 k4_user_df_ud2; "
+       "71 0 NOTYPE LOCAL DEFAULT 2 k4_user_load; 74 0 NOTYPE LOCAL DEFAULT 2 k4_user_flag_load; "
+       "81 0 NOTYPE LOCAL DEFAULT 2 k4_user_sgdt; 0 134 FUNC GLOBAL DEFAULT 2 k4_user_start; "
+       "0 0 NOTYPE GLOBAL DEFAULT 3 k4_boot; 11 0 NOTYPE GLOBAL DEFAULT 3 k4_die; "
+       "0 0 NOTYPE GLOBAL DEFAULT 4 k4_link; 0 0 NOTYPE GLOBAL DEFAULT UND k4_user_main; "
+       "0 0 NOTYPE GLOBAL DEFAULT UND k4_enter_user; 0 0 NOTYPE GLOBAL DEFAULT UND k4_main; "
+       "0 0 NOTYPE GLOBAL DEFAULT UND k4_resume; 0 0 NOTYPE GLOBAL DEFAULT UND k4_fatal; "
+       "0 0 NOTYPE GLOBAL DEFAULT UND k4_scrub; 0 0 NOTYPE GLOBAL DEFAULT UND k4_bss_start; "
+       "0 0 NOTYPE GLOBAL DEFAULT UND k4_bss_end; 0 0 NOTYPE GLOBAL DEFAULT UND k4_user_page; "
+       "0 0 NOTYPE GLOBAL DEFAULT UND k4_user_syscall; 0 0 NOTYPE GLOBAL DEFAULT UND k4_unexpected_trap; "
+       "0 0 NOTYPE GLOBAL DEFAULT UND k4_exception_vectors; 0 0 NOTYPE GLOBAL DEFAULT UND k4_idt; "
+       "0 0 NOTYPE GLOBAL DEFAULT UND k4_tss; 0 0 NOTYPE GLOBAL DEFAULT UND k4_trap_saved_rflags; "
+       ;; .text: k4_run and, from 0x36 on, the scrub of the frames.
+       "cmp $0x6,%rax; jbe 36; mov %rax,%rdi; movabs $0x8000000000,%rsi; movabs $0x8000002ff8,%rdx; "
+       "call 22; R_X86_64_PLT32 k4_enter_user-0x4; mov %rdx,%rcx; mov %rax,%rdx; xor %edi,%edi; mov $0x2000000,%esi; "
+       "call 34; R_X86_64_PLT32 k4_resume-0x4; jmp 0; mov %eax,%edx; test %edx,%edx; "
+       "je 40; R_X86_64_PLT32 k4_unexpected_trap-0x4; lea 0x0(%rip),%rsi; R_X86_64_PC32 k4_scrub-0x4; xor %eax,%eax; cld; "
+       "mov (%rsi),%rdi; mov $0x200,%ecx; rep stos %rax,%es:(%rdi); add $0x8,%rsi; dec %edx; jne 4a; mov $0x100,%edx; "
+       "xor %ecx,%ecx; xor %edi,%edi; mov $0x2000000,%esi; call 70; R_X86_64_PLT32 k4_resume-0x4; jmp 0; "
+       ;; .k4_user.start: the entry stub, the choice of the probe from 0x26 on, and the probes from 0x6d on.
+       "movabs $0x8000001000,%rdi; mov $0x1000,%esi; lea 0x1000(%rdi),%rdx; mov %esi,%ecx; push %rax; "
+       "call 1e; R_X86_64_PLT32 k4_user_main-0x4; test %eax,%eax; jne 26; syscall; ud2; mov $0x5000,%ecx; "
+       "cmp $0x3,%eax; je 6d; cmp $0x4,%eax; je 71; cmp $0xc,%eax; je 77; cmp $0xa,%eax; jne 55; "
+       "pushf; pop %rdx; and $0x40400,%edx; movabs $0x8000001000,%rdi; mov %rdx,0x60(%rdi); "
+       "pushf; orq $0x40400,(%rsp); popf; cmp $0xb,%eax; je 74; cmp $0xa,%eax; jne 6f; syscall; ud2; ud2; ud2; "
+       "mov (%rcx),%rax; mov (%rcx),%rax; movabs $0x8000002080,%rdi; sgdt (%rdi); jmp 22; "
+       ;; .k4_trap: k4_boot and k4_die.
+       "xor %edi,%edi; mov $0x2000000,%esi; call c; R_X86_64_PLT32 k4_main-0x4; jmp 11; R_X86_64_PLT32 k4_run-0x4; "
+       "mov $0xff,%edx; xor %ecx,%ecx; xor %edi,%edi; mov $0x2000000,%esi; call 24; R_X86_64_PLT32 k4_fatal-0x4; ud2"))
 
-;; Return "" when compiler cc accepts kvm_guest.c with -Wall -Wextra -Werror and its object defines exactly the 12
-;; assembly symbols below, or the problem.
-(def- guest-asm-errs ((work str) (cc str)) -> str (!fs-ro !exec)
-  (let* ((obj (cat work "/guest-asm-check.o"))
-         (b (sh/exec-timeout 30 nil (list cc "-m64" "-O2" "-ffreestanding" "-Wall" "-Wextra" "-Werror"
-                                          (cat "@" work "/kvm_abi.opts") "-c"
-                                          "bench/alien_os/density/kvm_guest.c" "-o" obj) nil)))
-    (if (not (fx= (at b 0) 0)) (cat cc ": " (s/trim (at b 2)))
-      (let* ((nm (sh/exec-timeout 30 nil (list "nm" "--defined-only" obj) nil))
-             (n (defined-in (s/split-lines (at nm 1))
-                  '("k4_user_start" "k4_user_after_syscall" "k4_user_after_flag_syscall" "k4_user_ud2" "k4_user_df_ud2"
-                    "k4_user_load" "k4_user_flag_load" "k4_user_sgdt" "k4_run" "k4_boot" "k4_die" "k4_link") 0)))
-        (if (and (fx= (at nm 0) 0) (fx= n 12)) "" (cat cc ": unexpected symbols (" (str n) "/12)"))))))
+;; Words of one decoded instruction without the symbolic operand and comment. Older binutils print a q suffix.
+(def- decoded-words ((w (list str))) -> (list str)
+  (cond
+    ((or (null w) (s/starts-with (car w) "<") (s/starts-with (car w) "#")) nil)
+    ((member (car w) '("callq" "pushfq" "popfq")) (cons (sub (car w) 0 (fx- (len (car w)) 1)) (decoded-words (cdr w))))
+    (t (cons (car w) (decoded-words (cdr w))))))
+
+;; Instructions and relocations in objdump lines, which are the indented lines that start with an address.
+(def- decoded ((lines (list str))) -> (list str)
+  (if (null lines) nil
+    (let ((w (s/split-ws (car lines))))
+      (if (and (fx> (length w) 1) (s/ends-with (car w) ":") (or (s/starts-with (car lines) " ") (s/starts-with (car lines) "\t")))
+        (cons (string-join (decoded-words (cdr w)) " ") (decoded (cdr lines)))
+        (decoded (cdr lines))))))
+
+;; Words of a readelf row, except those at the positions in drop, with numbers cut to their significant digits.
+(def- row-words ((w (list str)) (i i64) (drop (list i64))) -> (list str)
+  (cond
+    ((null w) nil)
+    ((member i drop) (row-words (cdr w) (fx+ i 1) drop))
+    ((and (fx> (len (car w)) 1) (s/starts-with (car w) "0"))
+     (row-words (cons (sub (car w) 1 (len (car w))) (cdr w)) i drop))
+    (t (cons (car w) (row-words (cdr w) (fx+ i 1) drop)))))
+
+;; Section headers, relocations and symbols in `readelf -SrsW` lines. Left out are the numbers of the rows, the file
+;; offsets of sections, and the info word and symbol value of a relocation, which repeat its type and symbol.
+(def- elf-rows ((lines (list str))) -> (list str)
+  (if (null lines) nil
+    (let* ((ln (s/trim (car lines))) (w (s/split-ws ln)) (w0 (if (null w) "" (car w)))
+           (row (cond
+                  ((and (s/starts-with ln "[") (not (s/starts-with ln "[Nr]")))
+                   (row-words (s/split-ws (sub ln (fx+ (s/index-of ln "]") 1) (len ln))) 0 '(3)))
+                  ((fx= (len w0) 16) (row-words w 0 '(1 3)))
+                  ((and (s/ends-with w0 ":") (s/parse-uint (sub w0 0 (fx- (len w0) 1)))) (row-words w 0 '(0)))
+                  (t nil))))
+      (if (null row) (elf-rows (cdr lines)) (cons (string-join row " ") (elf-rows (cdr lines)))))))
+
+;; First item of got that differs from want, or "".
+(def- first-diff ((got (list str)) (want (list str))) -> str
+  (cond
+    ((and (null got) (null want)) "")
+    ((or (null got) (null want) (not (equal (car got) (car want))))
+     (cat "got \"" (if (null got) "" (car got)) "\", want \"" (if (null want) "" (car want)) "\""))
+    (t (first-diff (cdr got) (cdr want)))))
+
+;; Compare the object that kvm_guest_asm.aln wrote with the listing above.
+(def- check-guest-asm ((work str)) -> sym (!fs-ro !exec !io)
+  (let ((name "K4 guest machine code (section headers, relocations, symbols and instructions of kvm_guest_asm.o)")
+        (obj (cat work "/kvm_guest_asm.o")))
+    (if (not (and (sh/which "readelf") (sh/which "objdump"))) (skip name "readelf or objdump not found")
+      (let* ((re (sh/exec-timeout 30 nil (list "readelf" "-SrsW" obj) nil))
+             (od (sh/exec-timeout 30 nil (list "objdump" "-dr" "--no-show-raw-insn" obj) nil))
+             (got (append (elf-rows (s/split-lines (at re 1))) (decoded (s/split-lines (at od 1)))))
+             (why (if (and (fx= (at re 0) 0) (fx= (at od 0) 0)) (first-diff got (s/split-str (guest-asm-want) "; "))
+                    (cat "readelf or objdump failed: " (s/trim (cat (at re 2) (at od 2)))))))
+        (report (equal why "") name (if (equal why "") (cat (str (length got)) " rows match") why))))))
 
 ;; Verify the Typed Alien-S guest objects again with the least permissions that they need (none in Ring 3), and that no
-;; undefined symbol remains in the guest. Only kvm_guest.S and kvm_guest.c are not Alien-S: their size is capped, and
-;; kvm_guest.c must contain only assembly, for GCC and for Clang where it is installed.
+;; undefined symbol remains in the guest. Only kvm_guest.S, whose size is capped, and the machine code of
+;; kvm_guest_asm.aln, which check-guest-asm compares as a whole, are not Alien-S.
 (def- check-guest-modules ((work str)) -> sym (!fs-ro !exec !io)
   (let* ((user (verify-module work "kvm_guest_user" nil))
          (sup (verify-module work "kvm_guest_sup" (list "--allow-priv-isa" "--allow-static-mut")))
@@ -224,17 +308,13 @@
                (list "nm" "-u" (cat work "/kvm_guest_user.o") (cat work "/kvm_guest_sup.o") (cat work "/kvm_guest.elf")) nil))
          (und (string-find (at nm 1) " U " 0))
          (asm (s/split-lines (s/trim (read-file "bench/alien_os/density/kvm_guest.S"))))
-         (loc (length asm)) (c (s/split-lines (s/trim (read-file "bench/alien_os/density/kvm_guest.c"))))
-         (c-loc (length c)) (col (max-col c 0)) (clang (sh/which "clang"))
-         (why (cat (guest-asm-errs work "gcc") (if clang (guest-asm-errs work clang) ""))))
+         (loc (length asm)))
     (report (and (fx= (at user 0) 0) (s/starts-with (at user 1) "IR-VERIFY PASS (") (fx= (ifield (at user 1) "mir_fns") 5)
                  (fx= (at sup 0) 0) (s/starts-with (at sup 1) "IR-VERIFY PASS (") (fx>= (ifield (at sup 1) "mir_fns") 60)
                  (not (fx= (at no-priv 0) 0)) (not (fx= (at no-static 0) 0)) (fx= (at nm 0) 0) (fx< und 0)
-                 (equal why "") (fx<= loc 182) (fx<= c-loc 120) (fx<= col 120))
-            "K4 Typed Alien-S guest (--strict-unpriv MIR + objects, minimal permissions, 0 undefined symbols, assembly-only C file)"
-            (cat "user " (at user 1) "; supervisor " (at sup 1) "; kvm_guest.S " (str loc) " lines; kvm_guest.c " (str c-loc)
-                 " lines, max column " (str col) ", gcc" (if clang " and clang: " " only (no clang): ")
-                 (if (equal why "") "ok" why)))))
+                 (fx<= loc 182))
+            "K4 Typed Alien-S guest (--strict-unpriv MIR + objects, minimal permissions, 0 undefined symbols)"
+            (cat "user " (at user 1) "; supervisor " (at sup 1) "; kvm_guest.S " (str loc) " lines"))))
 
 ;; Decimal value of symbol name in `nm -t d` output, or -1.
 (def- nm-value ((lines (list str)) (name str)) -> i64
@@ -1060,7 +1140,8 @@
   (let* ((bld (run-k4-build work))
          (b-ok (at bld 0))
          (b-out (at bld 1))
-         (b-err (at bld 2)))
+         (b-err (at bld 2))
+         (nm (sh/which "nm")))
     (if (not b-ok)
       (vec (list (report nil "K4 density KVM build (kvm_build.aln)" (s/trim (cat b-out b-err)))) nil)
       (let* ((base (append
@@ -1070,10 +1151,10 @@
                            (check-stale-cleanup work)
                            (check-abi-unit)
                            (check-policy work)
-                           (check-host-boundary work)
-                           (check-guest-modules work)
-                           (check-guest-image work)
-                           (check-guest-unit work)
+                           (check-guest-asm work))
+                     (if nm (list (check-host-boundary work) (check-guest-modules work) (check-guest-image work))
+                       (list (skip "K4 Typed Alien-S host and guest objects, and guest image" "nm not found")))
+                     (list (check-guest-unit work)
                            (check-host-unit work)
                            (check-host-exits work)
                            (check-entry-faults work)
@@ -1082,7 +1163,8 @@
                            (check-cli-args work))
                      (check-no-kvm-77 work)))
              (kvm (if (kvm-available-p)
-                    (append (list (check-live-io-policy work) (check-live-bad-guests work))
+                    (append (list (check-live-io-policy work)
+                                  (if nm (check-live-bad-guests work) (skip "live KVM bad guests" "nm not found")))
                             (check-live-witnesses work)
                             (check-live-k4-parity work))
                     (list (if require-kvm

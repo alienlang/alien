@@ -10,7 +10,7 @@
 ;; Every file written into the scratch build directory so failed or reused builds leave no stale outputs.
 (def- k4-outputs () -> (list str)
   (list "kvm_emit.aln" "kvm_emit" "kvm_leaves_x64.mir" "kvm_leaves_a64.mir" "kvm_leaves.elf"
-        "kvm_leaves.elf.map" "kvm_leaves.S" "kvm_guest_caps.aln" "kvm_abi.opts" "kvm_guest_start.o" "kvm_guest_c.o"
+        "kvm_leaves.elf.map" "kvm_leaves.S" "kvm_guest_caps.aln" "kvm_abi.opts" "kvm_guest_start.o" "kvm_guest_asm.o"
         "kvm_guest_user.aln"
         "kvm_guest_user.mir" "kvm_guest_user.o" "kvm_guest_user.h" "kvm_guest_sup.aln" "kvm_guest_sup.mir"
         "kvm_guest_sup.o" "kvm_guest.elf" "kvm_layout.bin" "kvm_embedded_guest.S" "kvm_host.aln" "kvm_host.mir" "kvm_host.o"
@@ -247,9 +247,11 @@
 
 ;; Compile the Ring-3 domain code for the user page without any permission, and the supervisor with the capability
 ;; leaves written by the emitter. Its hot code comes first and -Os keeps it on one page, since every CR3 load empties
-;; the TLB. Link both with the assembly of kvm_guest.c and kvm_guest.S, in this order: k4_link must precede the table of
-;; exception stubs. Check ELF64 PHDR W^X, and extract layout metadata.
-(def- guest ((work str) (src str) (alien str) (verifier str) (gcc str) (ld str) (objcopy str)) -> bool (!fs-ro !fs !exec !io)
+;; the TLB. Link both with the code of kvm_guest_asm.aln, which runner writes with the assembler module in asm-dir, and
+;; with kvm_guest.S, in this order: k4_link must precede the table of exception stubs. Check ELF64 PHDR W^X, and extract
+;; layout metadata.
+(def- guest ((work str) (src str) (asm-dir str) (runner str) (alien str) (verifier str) (gcc str) (ld str) (objcopy str))
+  -> bool (!fs-ro !fs !exec !io)
   (let ((abi (cat src "/kvm_guest_abi.aln")))
     (and (alien-s-module work alien verifier "kvm_guest_user" (list abi (cat src "/kvm_guest_user.aln"))
                          '("--target" "x86-64-none") '("--section" ".k4_user" "--emit-header" "kvm_guest_user.h"))
@@ -260,11 +262,10 @@
                          '("-Os" "--leaf-align" "16" "--section" ".k4_typed"))
          (run-ok work (list gcc "-m64" "-Wall" "-Wextra" "-Werror" "@kvm_abi.opts" "-c" (cat src "/kvm_guest.S")
                             "-o" "kvm_guest_start.o"))
-         (run-ok work (list gcc "-m64" "-O2" "-ffreestanding" "-Wall" "-Wextra" "-Werror" "@kvm_abi.opts" "-c"
-                            (cat src "/kvm_guest.c") "-o" "kvm_guest_c.o"))
+         (run-ok work (list runner "--lib-dir" asm-dir (cat src "/kvm_guest_asm.aln") "kvm_guest_asm.o"))
          (run-ok work (list ld "-m" "elf_x86_64" "--build-id=none" "--orphan-handling=error" "-T"
                             (cat src "/kvm_guest.ld") "-o" "kvm_guest.elf"
-                            "kvm_guest_c.o" "kvm_guest_start.o" "kvm_guest_user.o" "kvm_guest_sup.o"))
+                            "kvm_guest_asm.o" "kvm_guest_start.o" "kvm_guest_user.o" "kvm_guest_sup.o"))
          (verify-guest-elf (cat work "/kvm_guest.elf"))
          (run-ok work (list objcopy "-O" "binary" "--only-section=.k4_layout"
                             "--set-section-flags" ".k4_layout=alloc,load,contents"
@@ -306,15 +307,17 @@
   (let ((gcc (sh/which "gcc")) (ld (sh/which "ld")) (objcopy (sh/which "objcopy"))
         (compiler (sh/realpath-existing "./build/alien-compiler"))
         (alien (sh/realpath-existing "./build/alien"))
+        (runner (sh/realpath-existing "./build/alien-run"))
         (verifier (sh/realpath-existing "./build/alien-ir-verify"))
-        (src (sh/realpath-existing "bench/alien_os/density")))
+        (src (sh/realpath-existing "bench/alien_os/density"))
+        (asm-dir (sh/realpath-existing "examples/alien_os/unified_x64")))
     (cond
       ((not (rm-stale work (k4-outputs) t)) 1)
-      ((not (and gcc ld objcopy src compiler (sh/exec-p compiler) alien (sh/exec-p alien)))
-       (print-err "[SKIP] KVM build: gcc, ld, objcopy, alien-compiler or alien not found") 2)
+      ((not (and gcc ld objcopy src asm-dir compiler (sh/exec-p compiler) alien (sh/exec-p alien) runner (sh/exec-p runner)))
+       (print-err "[SKIP] KVM build: gcc, ld, objcopy, alien-compiler, alien or alien-run not found") 2)
       ((not (and verifier (sh/exec-p verifier)))
        (print-err "FAIL: MIR gate: K4 KVM build requires executable ./build/alien-ir-verify") 1)
-      ((and (abi-options work) (emitter work compiler verifier src) (guest work src alien verifier gcc ld objcopy)
+      ((and (abi-options work) (emitter work compiler verifier src) (guest work src asm-dir runner alien verifier gcc ld objcopy)
             (host-leaves work src alien verifier) (host work src alien gcc))
        0)
       (t (rm-stale work (k4-outputs) t) 1))))

@@ -18,8 +18,8 @@
   (gpa0 u64) (size0 u64) (gpa1 u64) (size1 u64) (gpa2 u64) (size2 u64) (gpa3 u64) (size3 u64)
   (io_case u64) (idt_vectors u64) (dirty_traps u64) (flag_leaks u64) (cr4_features u64) (umip_gp u64) (umip_vec u64))
 
-;; k4_link of kvm_guest.c: image bounds, trap entry points, descriptor tables, trap telemetry, and the user addresses at
-;; which each kind of domain activation must stop.
+;; k4_link of kvm_guest_asm.aln: image bounds, trap entry points, descriptor tables, trap telemetry, and the user
+;; addresses at which each kind of domain activation must stop.
 (struct-layout K4Link
   (bss_start u64) (bss_end u64) (user_page u64) (syscall u64) (unexpected u64) (vectors u64) (idt u64) (tss u64)
   (trap u64) (rip_leave u64) (rip_flag_syscall u64) (rip_ud2 u64) (rip_df_ud2 u64) (rip_load u64) (rip_flag_load u64)

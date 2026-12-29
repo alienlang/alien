@@ -1,6 +1,6 @@
 ;;; Typed Alien-S code of the K4 Ring-3 domains. It fills the fixed user page after the stub k4_user_start in
-;;; kvm_guest.c and sees only the domain's private state and stack pages: strict-unpriv, no statics, no constants
-;;; outside the code.
+;;; kvm_guest_asm.aln and sees only the domain's private state and stack pages: strict-unpriv, no statics, no
+;;; constants outside the code.
 
 ;; Eight rounds of the worker's transform x = (33 * x + 17) mod 2^20.
 (def- k4_user_work ((v i64)) -> i64
