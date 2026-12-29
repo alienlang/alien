@@ -162,6 +162,19 @@
          (sections-clean-p secs)
          (null (cert/cert-missing-kernel-required rall))
          (equal (cert/cert-namespace) "AdspCertificates")
+         (equal (cert/cert-helpers-file-path) "bench/verify/audio_rt/AdspHelpers.lean")
+         (equal (cert/cert-helpers-contract-path) "bench/verify/audio_rt/AdspHelpersContract.txt")
+         (equal (cert/cert-banner)
+                (cat "-- GENERATED FILE, do not edit. audio_rt.cert (lib/audio_rt/cert.aln) renders it from\n"
+                     "-- bench/verify/audio_rt/AdspModel.lean.in and the checked-in kernels; regenerate it with\n"
+                     "-- bench/verify/audio_rt/gen_certs.aln --write.\n"))
+         (equal (cert/cert-missing-kernel-required "") (cert/cert-required-kernel-theorems))
+         (equal (cert/cert-missing-kernel-required
+                  "-- theorem adsp_w1_gain_mix_layout_ok : True := trivial\n")
+                (cert/cert-required-kernel-theorems))
+         (equal (cert/cert-missing-kernel-required
+                  "theorem adsp_w1_gain_mix_layout_ok : True := trivial\n")
+                (cdr (cert/cert-required-kernel-theorems)))
          (not (null (member "split_invariant" (cert/cert-required-theorems))))
          (not (null (member "runSeg_eq_runCall" (cert/cert-required-theorems))))
          (equal (len (cert/cert-missing-required (clean-model))) (len (cert/cert-required-theorems)))
@@ -202,6 +215,18 @@
                 (list "a"))
          (not (equal (cert/cert-spec (inside m "/-/- -/\ndef hidden_def (x : Nat) : Nat := x\n-- -/\n")) sp))
          (not (equal (cert/cert-spec (inside m "/-/-/\ndef hidden_def (x : Nat) : Nat := x\n-- -/\n")) sp)))))
+
+;; Freeze statements with depth-zero let/have assignments and character brackets, independently of proofs.
+(def- t-spec-bindings () -> bool
+  (check-cases equal cert/cert-spec
+    ("theorem t : let x := 0; x = 0 := rfl\n" "theorem t : let x := 0; x = 0\n")
+    ("theorem t : let x := 0; let y := 1; x < y := by decide\n"
+     "theorem t : let x := 0; let y := 1; x < y\n")
+    ("theorem t : have h := True; h := trivial\n" "theorem t : have h := True; h\n")
+    ("theorem t (h : ')' = ')') : 1 = 1 := rfl\n" "theorem t (h : ')' = ')') : 1 = 1\n")
+    ("theorem t (h : '(' = '(') : True := trivial\n" "theorem t (h : '(' = '(') : True\n")
+    ("theorem t (h : ']' = ']') : True := trivial\n" "theorem t (h : ']' = ']') : True\n")
+    ("theorem t (h : '}' = '}') : True := trivial\n" "theorem t (h : '}' = '}') : True\n")))
 
 ;; Replace the first occurrence of old in text with new, or return text unchanged.
 (def- s-replace ((text str) (old str) (new str)) -> str
@@ -298,6 +323,10 @@
                 (cat "theorem voice_alloc_unique : 1 = 1\ntheorem voice_alloc_bounded (n : Nat) : n = n\n"
                      "theorem voice_alloc_steals_oldest : 2 = 2\n"))
          (equal (cert/cert-helpers-spec "") "")
+         (equal (cert/cert-helpers-missing-required "") (cert/cert-helpers-required-theorems))
+         (equal (cert/cert-helpers-missing-required
+                  (s-replace f "theorem voice_alloc_steals_oldest " "theorem renamed_oldest "))
+                (list "voice_alloc_steals_oldest"))
          (any-has (cert/cert-helpers-violations f (cat ext "\n")) "region differs")
          (bool-cases says
            (bm "" "missing or duplicate") (em "" "missing or duplicate")
@@ -348,6 +377,7 @@
                                    "(IExpr.add (IExpr.mulc (-1) (IExpr.var 0)) (IExpr.const 7))"
                                    "(IExpr.clampS 0 7 (IExpr.add (IExpr.var 0) (IExpr.const (-1))))"
                                    (cat ").toInt + 1 " le " 8 " an) (cat ").toInt + 1) * 4 " le " 134217728 " an)
+                                   "(IExpr.mask 3 (IExpr.var 0))"
                                    "have hm0 := mask_range 3 (by omega) (wordEval env (IExpr.var 0))"
                                    "have hc0 := clamp_range 0 7 (wordEval env (IExpr.add (IExpr.var 0) (IExpr.const (-1)))).toInt"
                                    " + 36 * (4 + 1 + ((frames + 2) / 3 + 1)) + ((frames + 2) / 3 + 1) * staticBound k_edge_step_1_prog + "
@@ -360,7 +390,46 @@
          (funcall names (ce/cert-for-program-profile (edge-program nil))
                   (list "k_edge_unfused_layout_ok" "k_edge_unfused_access_in_bounds" "k_edge_unfused_work_bound")))))
 
+;; Build a validated, memory-free frame program, including the zero-step boundary.
+(def- small-program ((nm str) (steps (list ir/Step)) (wires (list (list sc/Wire)))) -> sc/Program
+  (sc/program-build (ir/make-kernel nm 32 1 1 (list 48000) 4 8 4 nil 65536 nil steps)
+                    0 nil nil nil nil wires (list (sc/WireIn 0)) nil nil nil))
+
+;; Distinguish branch from sequence and bounded early exit from a counted loop, with byte-exact cost ASTs.
+(def- t-emit-control () -> bool
+  (let* ((ty (ir/TF32)) (one (ir/SSet "y" (ir/XFBin (ir/FAdd) ty (ir/XVar "y") (ir/XF32 0))))
+         (steps (list (ir/make-step "n" (ir/SKFrame) 1 0
+                        (list (ir/SLet "y" ty (ir/XIn 0))
+                              (ir/SIf (ir/XFCmp (ir/FLt) ty (ir/XIn 0) (ir/XF32 0))
+                                (list one) (list one one))
+                              (ir/SLoopExit "j" 3 (ir/XICmp (ir/IEqI) (ir/TI32) (ir/XIdx (ir/IVar "j")) (ir/XInt (ir/TI32) 2))
+                                (list one))))))
+         (p (small-program "control" steps (list (list (sc/WireIn 0)))))
+         (z (small-program "zero" nil nil)))
+    (and (null (sc/program-violations p)) (null (sc/program-violations z))
+         (must-ok (ce/cert-for-program p)
+           (lambda ((s str)) -> bool
+             (has-all s (list "(Prog.branch Prog.prim (Prog.chain Prog.prim Prog.prim))"
+                              "(Prog.upTo 3 (Prog.chain (Prog.chain Prog.prim Prog.prim) Prog.prim))"
+                              "control_access_in_bounds : True := trivial\n"
+                              "control_step_0_prog = 19 := by decide +kernel\n"
+                              "  rw [hs0]\n  omega\n"))))
+         (must-ok (ce/cert-for-program z)
+           (lambda ((s str)) -> bool
+             (and (equal (cert/cert-theorem-names s) (list "zero_layout_ok" "zero_access_in_bounds" "zero_work_bound"))
+                  (has-all s (list "zero_access_in_bounds : True := trivial\n" " := by\n  omega\n"))
+                  (not (any-has (list s) "trivial\n\nend AdspCertificates"))))))))
+
+;; Reject invalid programs through both entry points, rather than relying on a later Lean invocation.
+(def- t-emit-invalid () -> bool
+  (let ((p (sc/program-build (ir/make-kernel "invalid" 32 1 1 nil 4 8 4 nil 65536 nil nil)
+                             0 nil nil nil nil nil (list (sc/WireIn 0)) nil nil nil)))
+    (and (not (null (sc/program-violations p)))
+         (match (ce/cert-for-program p) ((res/Err s) (any-has (list s) "rates")) (_ nil))
+         (match (ce/cert-for-program-profile p) ((res/Err s) (any-has (list s) "rates")) (_ nil)))))
+
 ;; Entry point: 0 when every group passes.
 (def main () -> i64
   (first-fail (list (t-names) (t-violations) (t-axioms) (t-render) (t-paths) (t-spec)
-                    (t-linear-code-scan) (t-utf8-bytes) (t-char-literals) (t-helpers) (t-emit)) 1))
+                    (t-linear-code-scan) (t-utf8-bytes) (t-char-literals) (t-helpers) (t-emit)
+                    (t-spec-bindings) (t-emit-control) (t-emit-invalid)) 1))

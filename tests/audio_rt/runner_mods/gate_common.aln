@@ -1,28 +1,92 @@
 (module runner_mods.gate_common
   (import sh :as sh)
   (import str :as s)
-  (export exact-lean-4360-p verify-copy-as verify-copy gate-fail replace-once rejected-file-for rejected-for lean-exit1-p gen-check-ok read-opt unhex)
+  (export exact-lean-4360-p verify-copy-as verify-copy gate-fail replace-once rejected-file-for rejected-for lean-exit1-p gen-check-ok read-opt unhex common-checks verify-step-timeout verify-outer-timeout timeout-rc-p)
 
   ;; True iff Lean --version output declares exactly version 4.36.0.
   (def exact-lean-4360-p ((out str)) -> bool
-    (or (s/contains out "version 4.36.0,") (s/contains out "version 4.36.0 ") (s/contains out "version 4.36.0\n")
-        (s/ends-with (s/trim out) "version 4.36.0")))
+    (let ((text (s/trim out)) (prefix "Lean (version 4.36.0"))
+      (and (s/starts-with text prefix) (fx> (len text) (len prefix))
+           (or (fx= (byte text (len prefix)) 44) (fx= (byte text (len prefix)) 41)))))
 
-  ;; Run run_verify.aln --verify-acr-file on path; returns (exit-code combined-output).
-  (def- verify-file ((root str) (lean-bin str) (path str)) -> (list str) (!io !exec)
-    (let ((r (sh/exec-cmd (list (sh/path-join root "build/alien-run") "--lib-dir" (sh/path-join root "lib")
-                                (sh/path-join root "bench/verify/run_verify.aln") "--verify-acr-file" path
-                                "--lean" lean-bin)
-                          "")))
-      (list (str (at r 0)) (cat (at r 1) (at r 2)))))
+  ;; Pure: VERIFY_STEP_TIMEOUT seconds from raw env text, default 300 (run_verify --verify-acr-file default).
+  ;; Any non-digit text, more than 6 digits, or a value outside 1..86400 falls back to 300, so a 19-digit value,
+  ;; 999999999999999999, 5e17, 0, -5, or abc never reaches the fixnum parser or wraps i64.
+  (def- step-for ((raw (? str))) -> i64
+    (cond
+      ((null raw) 300)
+      ((or (fx= (len raw) 0) (fx> (len raw) 6)) 300)
+      (t
+       (let ((v (s/parse-pos-int raw)))
+         (if (or (null v) (fx< v 1) (fx> v 86400)) 300 v)))))
+
+  ;; Pure: outer seconds for one run_verify --verify-acr-file run: four inner VERIFY_STEP_TIMEOUT steps
+  ;; (emitted prelude, Lean on AlienPrelude, Lean on AlienTypedPrelude, Lean on the file with no contract
+  ;; and no link check) plus headroom, so a single slow step never trips the outer limit first.
+  (def- outer-for ((step i64)) -> i64
+    (fx+ (fx* step 4) 60))
+
+  ;; Read VERIFY_STEP_TIMEOUT from the environment, default 300.
+  (def verify-step-timeout () -> i64 !exec
+    (step-for (sh/getenv "VERIFY_STEP_TIMEOUT")))
+
+  ;; Read the outer limit, never shorter than VERIFY_STEP_TIMEOUT (four steps plus headroom).
+  (def verify-outer-timeout () -> i64 !exec
+    (outer-for (verify-step-timeout)))
+
+  ;; Pure: true when rc is GNU timeout expiry (124 TERM, 137 KILL after grace).
+  (def timeout-rc-p ((rc i64)) -> bool
+    (or (fx= rc 124) (fx= rc 137)))
+
+  ;; Pure: true when text holds no diagnostic (empty or whitespace only).
+  (def- blank-p ((text str)) -> bool
+    (fx= (len (s/trim text)) 0))
+
+  ;; Pure: timeout annotation, always naming timeout so the gate never prints an empty line.
+  (def- timeout-note ((rc i64) (step i64) (outer i64)) -> str
+    (cat "\n[FAIL] verify-audio-rt: run_verify timed out (timeout exit " (str rc) "; VERIFY_STEP_TIMEOUT=" (str step) "s, outer limit " (str outer) "s)\n"))
+
+  ;; Run run_verify.aln --verify-acr-file on path under a private TMPDIR; returns (exit-code combined-output).
+  ;; Outer is four VERIFY_STEP_TIMEOUT steps plus headroom (see outer-for). The child runs with TMPDIR set to
+  ;; the private dir and VERIFY_STEP_TIMEOUT set to the clamped step, so run_verify's inner timeouts match our
+  ;; step. Only the private dir is removed on exit; the caller's shared TMPDIR is never touched, so concurrent
+  ;; runs cannot clobber each other.
+  ;;
+  ;; sh/exec-timeout is `timeout -k 2` with no --foreground: timeout runs in its own process group (not the
+  ;; runner's group). SIGTERM/SIGINT to the runner's group ends the runner (143/130) while timeout,
+  ;; run_verify, and Lean continue until Lean's step limit (+2s grace if ignoring SIGTERM) and timeout's
+  ;; outer limit (4*step+60, 1260s default); audio_rt_gate.* and audio_rt_verify_tmp.* remain on disk.
+  ;; SIGTERM/SIGINT to the runner pid alone ends only the alien-run launcher; the compiled runner and its
+  ;; children continue and clean up when done. On outer expiry run_verify dies while an in-flight Lean
+  ;; continues until its step limit (+2s grace if ignoring SIGTERM). Exits 124/137 append the note below.
+  (def- verify-file ((root str) (lean-bin str) (path str)) -> (list str) (!io !fs !fs-ro !exec !try)
+    (let* ((step (verify-step-timeout))
+           (outer (outer-for step))
+           (priv (sh/mktemp-dir "audio_rt_verify_tmp")))
+      (if (null priv)
+        (list "1" (cat "[FAIL] verify-audio-rt: cannot create private TMPDIR for run_verify (timeout " (str outer) "s, VERIFY_STEP_TIMEOUT=" (str step) "s)\n"))
+        (let* ((r (sh/exec-timeout outer (list (cons "TMPDIR" priv) (cons "VERIFY_STEP_TIMEOUT" (str step)))
+                        (list (sh/path-join root "build/alien-run") "--lib-dir" (sh/path-join root "lib")
+                              (sh/path-join root "bench/verify/run_verify.aln") "--verify-acr-file" path
+                              "--lean" lean-bin)
+                        ""))
+               (rc (at r 0))
+               (combined (cat (at r 1) (at r 2)))
+               (noted (cond
+                        ((timeout-rc-p rc) (cat combined (timeout-note rc step outer)))
+                        ((and (not (fx= rc 0)) (blank-p combined))
+                         (cat combined "\n[FAIL] verify-audio-rt: run_verify exited " (str rc) " without output (timeout, signal, or launch failure; VERIFY_STEP_TIMEOUT=" (str step) "s, outer limit " (str outer) "s)\n"))
+                        (t combined)))
+               (_rm (xa-try (lambda () (sh/rm-rf priv)))))
+          (list (str rc) noted)))))
 
   ;; Write text to dir/fname and verify it; returns (exit-code combined-output).
-  (def verify-copy-as ((root str) (lean-bin str) (dir str) (fname str) (text str)) -> (list str) (!io !fs !exec)
+  (def verify-copy-as ((root str) (lean-bin str) (dir str) (fname str) (text str)) -> (list str) (!io !fs !fs-ro !exec !try)
     (let ((p (sh/path-join dir fname)))
       (progn (write-file p text) (verify-file root lean-bin p))))
 
   ;; Write text to dir/AdspCertificates.lean and verify it; returns (exit-code combined-output).
-  (def verify-copy ((root str) (lean-bin str) (dir str) (text str)) -> (list str) (!io !fs !exec)
+  (def verify-copy ((root str) (lean-bin str) (dir str) (text str)) -> (list str) (!io !fs !fs-ro !exec !try)
     (verify-copy-as root lean-bin dir "AdspCertificates.lean" text))
 
   ;; Print a gate failure and return nil.
@@ -51,9 +115,16 @@
       (or (s/hex-to-bytes hx) "")
       (error (cat "unhex: damaged hex anchor \"" hx "\" (even length 0-9a-fA-F required)"))))
 
-  ;; True when run_verify rejected a copy of fname for the expected reason.
+  ;; Bind the reason to the named rejection line, not unrelated child output.
+  (def- rejection-line-p ((lines (list str)) (prefix str) (why str)) -> bool
+    (and (not (null lines))
+         (or (and (s/starts-with (car lines) prefix) (s/contains (car lines) why))
+             (rejection-line-p (cdr lines) prefix why))))
+
+  ;; Only the verifier's exact failure status counts, never timeout, signal, or launch failure.
   (def rejected-file-for ((r (list str)) (fname str) (why str)) -> bool
-    (and (not (equal (at r 0) "0")) (s/contains (at r 1) (cat "[REJECT] " fname ": ")) (s/contains (at r 1) why)))
+    (and (fx= (len r) 2) (not (equal why "")) (equal (at r 0) "1")
+         (rejection-line-p (s/split-lines (at r 1)) (cat "[REJECT] " fname ": ") why)))
 
   ;; True when run_verify rejected a copy of AdspCertificates.lean for the expected reason.
   (def rejected-for ((r (list str)) (why str)) -> bool
@@ -61,19 +132,94 @@
 
   ;; True when text reports `lean exited 1` exactly (a Lean error), not another exit status such as a timeout.
   (def lean-exit1-p ((text str) (from i64)) -> bool
-    (let ((i (string-find text "lean exited 1" from)))
-      (cond ((fx< i 0) nil)
-            ((or (fx>= (fx+ i 13) (len text)) (not (and (fx>= (byte text (fx+ i 13)) 48) (fx<= (byte text (fx+ i 13)) 57)))) t)
-            (t (lean-exit1-p text (fx+ i 1))))))
+    (if (fx< from 0) nil
+      (let ((i (string-find text "lean exited 1" from)))
+        (cond ((fx< i 0) nil)
+              ((and (or (fx= i 0) (not (s/contains "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_" (sub text (fx- i 1) i))))
+                    (or (fx= (fx+ i 13) (len text))
+                        (s/contains " \t\r\n,;:)]" (sub text (fx+ i 13) (fx+ i 14))))) t)
+              (t (lean-exit1-p text (fx+ i 1)))))))
 
-  ;; Run gen_certs.aln --check, the developer path to the same freshness check; true when it exits 0.
-  (def gen-check-ok ((root str)) -> bool (!io !exec)
-    (let ((r (sh/exec-cmd (list (sh/path-join root "build/alien-run") "--lib-dir" (sh/path-join root "lib")
-                                (sh/path-join root "bench/verify/audio_rt/gen_certs.aln") "--check")
-                          "")))
-      (if (fx= (at r 0) 0) t (gate-fail (cat "gen_certs.aln --check failed:\n" (at r 1) (at r 2))))))
+  ;; Run gen_certs.aln --check, the developer path to the same freshness check; true when it exits 0. Outer is
+  ;; four VERIFY_STEP_TIMEOUT steps plus headroom under a private TMPDIR with an explicit timeout note for 124
+  ;; (TERM) and 137 (KILL). gen_certs runs each tool with sh/exec-cmd (no inner timeout), so the outer
+  ;; `timeout -k 2` signal reaps the whole gen_certs tree in one group; only the private TMPDIR is removed on
+  ;; normal exit, while a signal to the runner leaves timeout/children running until their limits and leaves
+  ;; the temp dir behind (not only on outer timeout).
+  (def gen-check-ok ((root str)) -> bool (!io !fs !fs-ro !exec !try)
+    (let* ((step (verify-step-timeout))
+           (outer (outer-for step))
+           (priv (sh/mktemp-dir "audio_rt_gen_tmp")))
+      (if (null priv)
+        (gate-fail (cat "gen_certs.aln --check: cannot create private TMPDIR for gen_certs (timeout " (str outer) "s, VERIFY_STEP_TIMEOUT=" (str step) "s)"))
+        (let* ((r (sh/exec-timeout outer (list (cons "TMPDIR" priv) (cons "VERIFY_STEP_TIMEOUT" (str step)))
+                        (list (sh/path-join root "build/alien-run") "--lib-dir" (sh/path-join root "lib")
+                              (sh/path-join root "bench/verify/audio_rt/gen_certs.aln") "--check")
+                        ""))
+               (rc (at r 0))
+               (combined (cat (at r 1) (at r 2)))
+               (_rm (xa-try (lambda () (sh/rm-rf priv)))))
+          (cond
+            ((fx= rc 0) t)
+            ((timeout-rc-p rc) (gate-fail (cat "gen_certs.aln --check timed out (timeout exit " (str rc) " after " (str outer) "s, VERIFY_STEP_TIMEOUT=" (str step) "s):\n" combined)))
+            ((blank-p combined) (gate-fail (cat "gen_certs.aln --check exited " (str rc) " without output (timeout, signal, or launch failure; timeout " (str outer) "s):\n" combined)))
+            (t (gate-fail (cat "gen_certs.aln --check failed:\n" combined))))))))
+
+  ;; Pure controls for version, reason, exit-status, and mutation-anchor boundaries.
+  (def common-checks () -> bool
+    (let ((line "[REJECT] AdspCertificates.lean: lean exited 1\n"))
+      (and (exact-lean-4360-p "Lean (version 4.36.0, x86_64, Release)\n")
+           (not (exact-lean-4360-p "Lean (version 4.36.01, Release)"))
+           (not (exact-lean-4360-p "error: expected Lean (version 4.36.0, Release)"))
+           (not (exact-lean-4360-p "xxxxxxxxxxxxxxxxxxxx, Lean (version 4.36.0, Release)"))
+           (not (exact-lean-4360-p "Lean (version 4.36.0-rc1, Release)"))
+           (rejected-for (list "1" line) "lean exited 1")
+           (not (rejected-for (list "124" line) "lean exited 1"))
+           (not (rejected-for (list "137" line) "lean exited 1"))
+           (not (rejected-for (list "143" line) "lean exited 1"))
+           (not (rejected-for (list "129" line) "lean exited 1"))
+           (not (rejected-for (list "130" line) "lean exited 1"))
+           (not (rejected-for (list "2" line) "lean exited 1"))
+           (not (rejected-for (list "1" line) ""))
+           (not (rejected-for (list "127" line) "lean exited 1"))
+           (not (rejected-for (list "0" line) "lean exited 1"))
+           (not (rejected-for nil "lean exited 1"))
+           (not (rejected-for (list "1" "[REJECT] Other.lean: lean exited 1\n") "lean exited 1"))
+           (not (rejected-for (list "1" "[REJECT] AdspCertificates.lean: other\nlean exited 1\n") "lean exited 1"))
+           (lean-exit1-p "lean exited 124; lean exited 1)" 0)
+           (not (lean-exit1-p "lean exited 10; lean exited 124; lean exited 137" 0))
+           (not (lean-exit1-p "lean exited 1x" 0))
+           (not (lean-exit1-p "notlean exited 1" 0))
+           (not (lean-exit1-p "lean exited 1" 1))
+           (not (lean-exit1-p "lean exited 1" -1))
+           (equal (replace-once "aa aa" "aa" "b") "b aa")
+           (equal (replace-once "aa" "missing" "b") "")
+           (equal (unhex "0041ff") (cat (bytes-byte 0) "A" (bytes-byte 255)))
+           (fx= (step-for "600") 600)
+           (fx= (step-for nil) 300)
+           (fx= (step-for "") 300)
+           (fx= (step-for "0") 300)
+           (fx= (step-for "-5") 300)
+           (fx= (step-for "abc") 300)
+           (fx= (step-for "5e17") 300)
+           (fx= (step-for "1234567890123456789") 300)
+           (fx= (step-for "999999999999999999") 300)
+           (fx= (step-for "1234567") 300)
+           (fx= (step-for "86401") 300)
+           (fx= (step-for "86400") 86400)
+           (fx= (step-for "junk") 300)
+           (fx> (outer-for 300) 300)
+           (fx> (outer-for 600) 600)
+           (fx= (outer-for 600) 2460)
+           (timeout-rc-p 124)
+           (timeout-rc-p 137)
+           (not (timeout-rc-p 1))
+           (not (timeout-rc-p 0))
+           (blank-p "")
+           (blank-p " \n")
+           (not (blank-p "x"))
+           (s/contains (timeout-note 124 600 2460) "timeout"))))
 
   ;; Read a repository file, or nil when it does not exist.
   (def read-opt ((root str) (rel str)) -> (? str) !fs-ro
-    (let ((p (sh/path-join root rel))) (if (sh/file-p p) (read-file p) nil)))
-)
+    (let ((p (sh/path-join root rel))) (if (sh/file-p p) (read-file p) nil))))
