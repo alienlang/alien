@@ -291,7 +291,23 @@
       "alien_ml_ffi_wgmma_prepare" "alien_ml_ffi_write" "alien_ml_test_shampoo_reg_stats")
       (dw-public-names (dw-aliases (dw-export-suffixes) nil) nil)))
 
+  ;; Newer linkers refuse a version script naming absent symbols, so --undefined-version leaves missing
+  ;; exports to the ELF audit. GNU ld before 2.39 rejects the option itself and needs none, because it
+  ;; already allows such scripts. Ask the selected driver rather than parsing a version string: --version
+  ;; ends the link before any output, and the object gives the driver a real link job to hand its linker.
+  ;; Only a flagged failure paired with an otherwise identical success proves the option unsupported. The
+  ;; option comes first, since a linker stops reading at --version. Without -o, clang deletes ./a.out when
+  ;; the link fails.
+  (def- undefined-version-p ((cc str) (obj str) (out str)) -> bool !exec
+    (let ((flagged (sh/exec-cmd (list cc "-Wl,--undefined-version" "-Wl,--version" obj "-o" out) "")))
+      (if (fx= (at flagged 0) 0) t
+        (let ((plain (sh/exec-cmd (list cc "-Wl,--version" obj "-o" out) "")))
+          (if (fx= (at plain 0) 0) nil
+            (error (cat "runtime build: linker probe: " (at plain 2) (at plain 1) (at flagged 2) (at flagged 1))))))))
+
   ;; Link the optional Phase 1 Typed Alien-S bridge storage into the DSO with a closed export surface.
+  ;; Both argv spellings stay literal, differing only in the version flag, so the hygiene gate can still
+  ;; audit the exact shared link. The link itself is never retried.
   (def- link-shared! ((cc str) (common (list str)) (stage str) (obj str) (tmp str)) -> str (!fs !fs-ro !exec)
     (let* ((storage (sh/path-join stage "ext/ml/rt_aln/bridge/libalien_ml_rt_storage.aln"))
            (storage-o (sh/path-join stage "bridge-storage.o"))
@@ -301,10 +317,15 @@
            (exports (sh/path-join stage "exports.map")))
       (write-file exports (cat "{ global: " (string-join (shared-exports) "; ") "; local: *; };\n"))
       (run! "link shared library"
-        (append (list cc "-shared" "-Wl,-z,nodelete" "-Wl,-z,defs" "-Wl,-soname,libalien_ml_rt.so"
-                      "-Wl,--undefined-version" "-Xlinker" "--version-script" "-Xlinker" exports obj)
-                (alias-flags (dw-aliases (dw-export-suffixes) nil) nil)
-                extra (list "-o" tmp "-pthread" "-ldl" "-lm")))))
+        (if (undefined-version-p cc obj tmp)
+          (append (list cc "-shared" "-Wl,-z,nodelete" "-Wl,-z,defs" "-Wl,-soname,libalien_ml_rt.so"
+                        "-Wl,--undefined-version" "-Xlinker" "--version-script" "-Xlinker" exports obj)
+                  (alias-flags (dw-aliases (dw-export-suffixes) nil) nil)
+                  extra (list "-o" tmp "-pthread" "-ldl" "-lm"))
+          (append (list cc "-shared" "-Wl,-z,nodelete" "-Wl,-z,defs" "-Wl,-soname,libalien_ml_rt.so"
+                        "-Xlinker" "--version-script" "-Xlinker" exports obj)
+                  (alias-flags (dw-aliases (dw-export-suffixes) nil) nil)
+                  extra (list "-o" tmp "-pthread" "-ldl" "-lm"))))))
 
   ;; Reject the wrong image class before asking the general ELF reader to walk the tables. The DW alias addresses are
   ;; checked pre-strip in check-dw-aliases!; the stripped audit enforces the exact 93-symbol set with no public pairs.

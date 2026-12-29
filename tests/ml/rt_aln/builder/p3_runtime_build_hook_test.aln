@@ -825,6 +825,109 @@
     (check-link-fault self tmp readelf ld "no-symtab")
     (check-link-fault self tmp readelf ld "undef")))
 
+;; One private driver wrapper per case. Each wrapper logs the exact argv it received, then forwards to the
+;; installed driver unless its case rejects the invocation. The supported case accepts the version flag the
+;; way GNU ld 2.39 and later or LLD 16 and later do, dropping it only before the host linker so this case
+;; also runs on a host whose own linker is older. The old case answers with the GNU ld 2.35 diagnostic.
+(def- cc-wrapper-source ((kind str)) -> str
+  (cat "#!/bin/sh\n"
+       "printf '%s\\n' \"$*\" >> \"$RT_BUILD_TEST_CC_LOG\"\n"
+       (cond
+         ((equal kind "supported")
+          (cat "n=$#\nwhile [ \"$n\" -gt 0 ]; do\n  a=$1\n  shift\n  n=$((n - 1))\n"
+               "  [ \"$a\" = \"-Wl,--undefined-version\" ] || set -- \"$@\" \"$a\"\ndone\n"))
+         ((equal kind "broken")
+          (cat "echo \"broken driver, $1\"\n[ \"$1\" != \"-Wl,--undefined-version\" ] ||"
+               " { echo \"unrecognized option '--undefined-version'\" >&2; exit 1; }\n"
+               "echo \"cc: error: cannot find 'ld': No such file or directory\" >&2\nexit 1\n"))
+         ((equal kind "normal") "")
+         (t (cat "for a in \"$@\"; do\n"
+                 (if (equal kind "old-ld")
+                   (cat "  if [ \"$a\" = \"-Wl,--undefined-version\" ]; then\n"
+                        "    echo \"/usr/bin/ld: unrecognized option '--undefined-version'\" >&2\n"
+                        "    echo \"/usr/bin/ld: use the --help option for usage information\" >&2\n"
+                        "    echo \"collect2: error: ld returned 1 exit status\" >&2\n    exit 1\n  fi\n")
+                   (cat "  if [ \"$a\" = \"-shared\" ]; then\n"
+                        "    echo \"/usr/bin/ld: runtime.o: undefined reference to fixture_missing_symbol\" >&2\n"
+                        "    echo \"collect2: error: ld returned 1 exit status\" >&2\n    exit 1\n  fi\n"))
+                 "done\n")))
+       "exec \"$RT_BUILD_TEST_CC\" \"$@\"\n"))
+
+;; Keep a multi-line driver diagnostic readable inside a single assertion label.
+(def- one-line ((text str)) -> str (s/replace-all (s/trim text) "\n" " | "))
+
+;; The logged shared link begins with -shared; probes never do. Return it, or an empty string when no link ran.
+(def- shared-line ((lines (list str))) -> str
+  (cond ((null lines) "") ((s/starts-with (car lines) "-shared ") (car lines)) (t (shared-line (cdr lines)))))
+
+;; Count logged shared links so a retry after a real failure cannot hide.
+(def- shared-count ((lines (list str))) -> i64
+  (if (null lines) 0 (fx+ (if (s/starts-with (car lines) "-shared ") 1 0) (shared-count (cdr lines)))))
+
+;; The logged probes. The version flag must come right after the option it follows, as a linker stops reading there, then
+;; the runtime object, then an output of its own, as clang deletes ./a.out if a link without -o fails.
+(def- probes ((lines (list str))) -> (list str)
+  (cond ((null lines) nil) ((s/contains (car lines) "-Wl,--version") (cons (car lines) (probes (cdr lines)))) (t (probes (cdr lines)))))
+
+;; True when the probe has these words before the version flag and is complete.
+(def- probe? ((line str) (before str)) -> bool
+  (and (s/starts-with line (cat before "-Wl,--version /")) (s/contains line ".o -o /")))
+
+;; True when the shared link has all its fixed flags, with these ones before the version script.
+(def- full-link? ((line str) (before str)) -> bool
+  (and (s/starts-with line (cat "-shared -Wl,-z,nodelete -Wl,-z,defs -Wl,-soname,libalien_ml_rt.so " before "-Xlinker --version-script -Xlinker /"))
+       (s/ends-with line " -pthread -ldl -lm")))
+
+;; Build one shared fixture through a wrapper in its own process, returning the exit code, the builder
+;; result, the logged driver argv lines and the fixture root.
+(def- cc-case ((self str) (tmp str) (kind str)) -> (tuple i64 str (list str) str) (!fs !fs-ro !exec)
+  (let* ((root (sh/path-join tmp (cat "cc-" kind))) (real (sh/which "cc"))
+         (log (sh/path-join root "cc.log")))
+    (build-fixtures root)
+    (let* ((wrapper (put-file root "cc" (cc-wrapper-source kind)))
+           (env (list (cons "ALIEN_CC" wrapper) (cons "RT_BUILD_TEST_CC" real)
+                      (cons "RT_BUILD_TEST_CC_LOG" log) (cons "COMPILER_PATH" nil))))
+      (run! (list "chmod" "+x" wrapper))
+      (let ((r (sh/exec-env env (list self "--call" "main" "--" "--link-fault" root) "")))
+        (vec (at r 0) (one-line (cat (at r 1) (at r 2)))
+             (if (sh/file-p log) (s/split-lines (read-file log)) nil) root)))))
+
+;; True when a case published a shared library that still passes the public 93-export audit.
+(def- published? ((case (tuple i64 str (list str) str))) -> bool (!fs-ro !exec !try)
+  (and (fx= (at case 0) 0) (s/starts-with (at case 1) "ok: ")
+       (eq (car (rb/verify-shared (sh/path-join (at case 3) "ext/ml/build/libalien_ml_rt.so"))) 'ok)))
+
+;; GNU ld before 2.39 has no --undefined-version and needs none, because it already allows a version
+;; script to name absent symbols. The builder must keep the flag where the linker accepts it, omit it
+;; only there, and still surface every genuine link failure.
+(def- linker-flag-tests ((self str) (tmp str)) -> nil (!io !fs !fs-ro !exec !try)
+  (let ((normal (cc-case self tmp "normal")))
+    (check (cat "installed linker builds and verifies the shared library: " (at normal 1))
+      (and (published? normal) (fx= (shared-count (at normal 2)) 1))))
+  (let* ((supported (cc-case self tmp "supported")) (line (shared-line (at supported 2))))
+    (check (cat "a linker accepting --undefined-version still receives it on the shared link: " (at supported 1))
+      (and (published? supported) (fx= (shared-count (at supported 2)) 1)
+           (fx= (length (probes (at supported 2))) 1) (probe? (car (probes (at supported 2))) "-Wl,--undefined-version ")
+           (full-link? line "-Wl,--undefined-version "))))
+  (let* ((old (cc-case self tmp "old-ld")) (line (shared-line (at old 2))) (asked (probes (at old 2))))
+    (check (cat "GNU ld 2.35 diagnostic omits only --undefined-version and the library verifies: " (at old 1))
+      (and (published? old) (fx= (shared-count (at old 2)) 1)
+           (fx= (length asked) 2) (probe? (car asked) "-Wl,--undefined-version ") (probe? (nth 1 asked) "")
+           (full-link? line ""))))
+  (let ((undef (cc-case self tmp "undefined")))
+    (check (cat "an undefined reference still fails the build without a retry or artifact: " (at undef 1))
+      (and (fx= (at undef 0) 0) (s/starts-with (at undef 1) "err: ")
+           (s/contains (at undef 1) "link shared library")
+           (s/contains (at undef 1) "undefined reference to fixture_missing_symbol")
+           (fx= (shared-count (at undef 2)) 1)
+           (not (sh/file-p (sh/path-join (at undef 3) "ext/ml/build/libalien_ml_rt.so"))))))
+  (let ((broken (cc-case self tmp "broken")))
+    (check (cat "a driver that cannot link at all fails before any shared link: " (at broken 1))
+      (and (fx= (at broken 0) 0) (s/starts-with (at broken 1) "err: ")
+           (s/contains (at broken 1) "cannot find 'ld'") (s/contains (at broken 1) "unrecognized option")
+           (s/contains (at broken 1) "broken driver, -Wl,--version") (fx= (shared-count (at broken 2)) 0)
+           (not (sh/file-p (sh/path-join (at broken 3) "ext/ml/build/libalien_ml_rt.so")))))))
+
 ;; Fill a synthetic export table in reverse manifest order to expose quadratic list membership scans.
 (def- abi-fixture ((i i64) (out (!vec elf/ElfSym)) (names (list str))) -> (tuple (vec elf/ElfSym) (list str))
   (if (fx>= i (len out)) (vec out names)
@@ -927,6 +1030,7 @@
       ((equal (car args) "--cache") (cache-probe (nth 1 args) (equal (nth 2 args) "shared")))
       ((equal (car args) "--integration")
        (let ((tmp (nth 1 args)) (readelf (nth 2 args)))
+         (linker-flag-tests (car argv) tmp)
          (integration-test (car argv) (sh/path-join tmp "checkout") readelf)
          (check-dash-paths (car argv) tmp)
          (link-fault-tests (car argv) tmp readelf (nth 3 args))
