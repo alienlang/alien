@@ -1,0 +1,1495 @@
+;;; ext/ml/rt_aln/cpu/dist_host.aln -- Pure-Alien host collectives, SHM ring, and stream wire header
+;;;
+;;; This module implements the CPU side of distributed execution from scratch
+;;; against Frozen Contract v1 in cpu.rt_iface. It covers three surfaces:
+;;;
+;;; 1. In-process host collectives over one tensor per rank. Reductions use a
+;;;    fixed pairwise tree over rank ranges [lo, mid) and [mid, hi), so the
+;;;    result does not depend on thread scheduling or arrival order. A staged
+;;;    result buffer makes input/output aliasing safe, and every tensor is
+;;;    validated before any output byte changes. Broadcast and reduce-scatter
+;;;    additionally compare the exact (ptr, ptr+byte_len) spans of every
+;;;    buffer first and refuse any overlapping non-identical view pair, since
+;;;    distinct views over shared memory would corrupt each other in rank
+;;;    order (reduce-scatter outputs must not overlap at all).
+;;; 2. A bounded single-producer/single-consumer ring in a named POSIX shared
+;;;    memory segment. The ring name is the whole handle: each verb maps the
+;;;    segment, does one nonblocking operation, and unmaps it, so no process
+;;;    keeps a stale mapping and no global registry is needed. CLOSE unlinks
+;;;    the name even if the segment is corrupt, which keeps cleanup reliable.
+;;; 3. A 64-byte length-prefixed stream wire header (magic "ALWH", distinct
+;;;    from the ALDW shard format) with version, flags, sequence, and CRC32.
+;;;
+;;; Verb argument layouts (tensor arguments are rt_iface handles):
+;;;
+;;;   DIST_HOST_ALLREDUCE      <op> <world> <in...> <out...>
+;;;   DIST_HOST_REDUCE         <op> <world> <root> <in...> <out>
+;;;   DIST_HOST_BROADCAST      <world> <root> <tensor...>   (in place)
+;;;   DIST_HOST_ALLGATHER      <world> <in...> <out...>
+;;;   DIST_HOST_REDUCE_SCATTER <op> <world> <in...> <out...>
+;;;   DIST_SHM_RING_CREATE     <name> <slots> <chunk_bytes>
+;;;   DIST_SHM_RING_SEND       <name> <tensor>
+;;;   DIST_SHM_RING_RECV       <name> <tensor>
+;;;   DIST_SHM_RING_CLOSE      <name>
+;;;   DW_WIRE_ENCODE_HDR       <u8 tensor> <flags> <seq> <payload_bytes> <stream>
+;;;   DW_WIRE_DECODE_HDR       <u8 tensor>
+;;;
+;;; Reduction ops are sum, mean, min, max, and prod over f32, f64, i32, i64,
+;;; bf16, and f16. The narrow floats accumulate in f32 and round once back to
+;;; their storage type with round-to-nearest-even, including subnormals and
+;;; quiet NaNs. Integer sum/prod wrap in two's complement, integer mean
+;;; truncates toward zero, and float min/max propagate NaN. Reduce-scatter
+;;; partitions uneven lengths deterministically: the first (n mod world)
+;;; ranks receive one extra element. Broadcast and allgather copy bytes, so
+;;; they accept every rt_iface dtype.
+;;;
+;;; Ring layout: a 128-byte header (magic "ALRG", version, slots, chunk,
+;;; total bytes, then atomic head and tail slot counters) followed by slots
+;;; of 64-byte frame header plus chunk payload bytes. Head and tail only move
+;;; forward, and a slot's sequence number is its absolute counter value, so
+;;; wrap-around needs no generation bookkeeping -- but a send whose counters
+;;; would pass the fixnum range refuses with ERR_RANGE instead of wrapping.
+;;; Creation preallocates the segment and opening demands a private file this
+;;; user owns, so a send can neither take SIGBUS on unreserved tmpfs nor trust
+;;; a ring another user could have planted. Each frame carries magic,
+;;; version, sequence, chunk index/count, total and payload lengths, dtype,
+;;; and a CRC32 over the header prefix and payload. The producer publishes a
+;;; whole message with one release store to tail. The consumer first copies
+;;; the frames into private memory and only then validates headers and CRCs,
+;;; so a peer rewriting shared memory mid-check can't slip unchecked bytes
+;;; past the checksum. One process creates a ring before its peer joins, and
+;;; close runs after both quiesce.
+;;;
+;;; Address handling: this module itself handles full unsigned 64-bit and
+;;; ARM64 TBI tagged addresses (tag in bits 56..63, low 56 bits address).
+;;; Every overlap, identical-view, and alias check strips the top tag byte
+;;; for the native host (strip-for-arch under host-arch), so a tagged view
+;;; and an untagged view of the same low address overlap and alias on
+;;; AArch64 while staying distinct on x86-64, where every bit counts. The
+;;; staging table stores the raw 64-bit pointer and reads it back exact
+;;; without zeroing high-bit values. Note that rt_iface host-ptr storage
+;;; is an older 61-bit i64 fixnum limit and is separate from this module.
+
+(module cpu.dist_host
+  (import cpu.rt_iface :as rt)
+  (export register-dist-host-verbs! ranges-overlap-p range-wraps-p table-ptr untagged-overlap-p
+           strip-for-arch host-arch)
+
+  ;; The only foreign surface is the POSIX/libc boundary itself: heap staging
+  ;; buffers and shared-memory mapping. All protocol logic below is Alien.
+  (extern-c c-calloc "calloc" ((n u64) (sz u64)) -> c-ptr)
+  (extern-c c-free "free" ((p c-ptr)) -> void)
+  (extern-c c-shm-open "shm_open" ((name c-str) (flags i32) (mode u32)) -> i32)
+  (extern-c c-shm-unlink "shm_unlink" ((name c-str)) -> i32)
+  (extern-c c-ftruncate "ftruncate" ((fd i32) (len i64)) -> i32)
+  (extern-c c-posix-fallocate "posix_fallocate" ((fd i32) (off i64) (len i64)) -> i32)
+  (extern-c c-fchmod "fchmod" ((fd i32) (mode u32)) -> i32)
+  (extern-c c-statx "statx" ((fd i32) (name c-str) (flags i32) (mask u32) (out c-ptr)) -> i32)
+  (extern-c c-geteuid "geteuid" () -> u32)
+  (extern-c c-mmap "mmap" ((addr c-ptr) (len u64) (prot i32) (flags i32) (fd i32) (off i64)) -> c-ptr)
+  (extern-c c-munmap "munmap" ((addr c-ptr) (len u64)) -> i32)
+  (extern-c c-close "close" ((fd i32)) -> i32)
+  (extern-c c-errno-loc "__errno_location" () -> c-ptr)
+  (extern-c c-getauxval "getauxval" ((ty u64)) -> u64)
+
+  ;; Largest world one in-process collective accepts.
+  (def- MAX-WORLD () -> i64 256)
+  ;; Byte size of the shared-memory ring header.
+  (def- RING-HDR () -> i64 128)
+  ;; Byte size of one ring frame header, before its payload chunk.
+  (def- FRAME-HDR () -> i64 64)
+  ;; Little-endian "ALRG", the ring segment magic.
+  (def- RING-MAGIC () -> i64 1196575809)
+  ;; Little-endian "ALSR", the ring frame magic.
+  (def- FRAME-MAGIC () -> i64 1381190721)
+  ;; Little-endian "ALWH", the stream wire header magic.
+  (def- WIRE-MAGIC () -> i64 1213680705)
+  ;; Byte size of the stream wire header.
+  (def- WIRE-HDR () -> i64 64)
+  ;; Largest ring segment, checked against the file size before any mmap.
+  (def- MAX-RING-BYTES () -> i64 1073741824)
+  ;; Largest ring counter, 2^60 - 1: the top of the fixnum range.
+  (def- MAX-RING-COUNTER () -> i64 1152921504606846975)
+
+  ;; Read one signed 64-bit lane from two 32-bit halves. Ring segments and
+  ;; wire headers are other processes' bytes, so no field ever goes through
+  ;; a trapping fixnum reader: a value past the 61-bit fixnum range comes
+  ;; back exact and fails its bounds check like any other corruption.
+  (def- read-i64-exact ((ptr i64) (off i64)) -> int !ffi
+    (let ((v (+ (ffi-read-u32 ptr off) (* (ffi-read-u32 ptr (fx+ off 4)) 4294967296))))
+      (if (>= v 9223372036854775808) (- v 18446744073709551616) v)))
+
+  ;; Narrow an exact header field inside [lo, hi], or -1 when it sits outside.
+  ;; Callers choose ranges that exclude -1, so the sentinel can't pass.
+  (def- fx-in ((v int) (lo i64) (hi i64)) -> i64
+    (if (and (>= v lo) (<= v hi) (fixnump v)) v -1))
+
+  ;; Read back one staging pointer this module wrote itself, exact at full
+  ;; 64-bit width so ARM64 TBI high-bit pointers survive without zeroing.
+  (def- table-ptr ((table i64) (lo i64)) -> int !ffi
+    (read-i64-exact table (fx* lo 8)))
+
+  ;; Build a contract error value with a stable code.
+  (def- fail ((code str) (msg str)) -> (pair sym any)
+    (rt/err-val code msg))
+
+  ;; Read an i64 argument, using a caller-chosen sentinel when it is absent or malformed.
+  (def- arg-i64-or ((args (list str)) (idx i64) (fallback i64)) -> i64
+    (let ((r (rt/arg-i64 args idx "arg")))
+      (if (eq (car r) 'ok) (cdr r) fallback)))
+
+  ;; Read a string argument, or the empty string when it is absent.
+  (def- arg-str-or ((args (list str)) (idx i64)) -> str
+    (let ((r (rt/arg-str args idx "arg")))
+      (if (eq (car r) 'ok) (cdr r) "")))
+
+  ;; Map a reduction op name to a small code, or -1 for anything unknown.
+  (def- parse-op ((s str)) -> i64
+    (cond
+      ((or (equal s "sum") (equal s "SUM")) 0)
+      ((or (equal s "mean") (equal s "MEAN") (equal s "avg")) 1)
+      ((or (equal s "min") (equal s "MIN")) 2)
+      ((or (equal s "max") (equal s "MAX")) 3)
+      ((or (equal s "prod") (equal s "PROD") (equal s "mul")) 4)
+      (t -1)))
+
+  ;; True when reductions support this dtype.
+  (def- reducible? ((dt i64)) -> bool
+    (or (fx= dt 0) (fx= dt 1) (fx= dt 2) (fx= dt 4) (fx= dt 7) (fx= dt 8)))
+
+  ;; True when this dtype reduces through the float path.
+  (def- float-dtype? ((dt i64)) -> bool
+    (or (fx= dt 0) (fx= dt 1) (fx= dt 7) (fx= dt 8)))
+
+  ;; Fetch n tensor handles starting at args[start], keeping rank order.
+  (def- fetch-slots-from ((st rt/RtState) (args (list str)) (start i64) (n i64) (i i64)
+                          (acc (list rt/TensorSlot))) -> (pair sym any) !ffi
+    (if (fx>= i n)
+      (rt/ok-val (reverse acc))
+      (let ((r (rt/arg-tensor st args (fx+ start i) "tensor")))
+        (if (eq (car r) 'err)
+          r
+          (fetch-slots-from st args start n (fx+ i 1) (cons (cdr r) acc))))))
+
+  ;; Fetch one run of rank tensors.
+  (def- fetch-slots ((st rt/RtState) (args (list str)) (start i64) (n i64)) -> (pair sym any) !ffi
+    (fetch-slots-from st args start n 0 (list)))
+
+  ;; Check that every slot is host resident with the expected dtype and length.
+  ;; An empty tensor needs no host buffer at all -- a borrowed empty shard
+  ;; legitimately carries a null pointer, and ranks whose share is empty
+  ;; still have to succeed.
+  (def- check-slots ((slots (list rt/TensorSlot)) (dt i64) (numel i64)) -> (pair sym any)
+    (if (null slots)
+      (rt/ok-val 0)
+      (let ((s (car slots)))
+        (cond
+          ((rt/tensorslot-is-cuda s) (fail "ERR_INVALID_ARG" "host collective got a device tensor"))
+          ((not (fx= (rt/tensorslot-dtype s) dt)) (fail "ERR_DTYPE" "collective dtype mismatch"))
+          ((not (fx= (rt/tensorslot-numel s) numel)) (fail "ERR_SHAPE" "collective length mismatch"))
+          ((and (fx> numel 0) (fx= (rt/tensorslot-host-ptr s) 0))
+           (fail "ERR_INVALID_ARG" "tensor has no host buffer"))
+          ((range-wraps-p (rt/tensorslot-host-ptr s) (rt/tensorslot-nbytes s))
+           (fail "ERR_INVALID_ARG" "tensor byte range wraps past the address space"))
+          (t (check-slots (cdr slots) dt numel))))))
+
+  ;; True when pointer plus size wraps past the top of the unsigned 64-bit
+  ;; range. A wrapped range would compute a small end that looks disjoint
+  ;; from everything, so the checkers refuse wrapped ranges outright.
+  (def range-wraps-p ((ptr int) (len i64)) -> bool
+    (and (fx> len 0) (u64< (u64+ ptr len) ptr)))
+
+  ;; True when arch names an AArch64 Linux target, where TBI ignores the
+  ;; top tag byte. Every other target keeps every address bit significant.
+  (def- arch-aarch64-p ((arch str)) -> bool
+    (or (equal arch "aarch64-linux")
+        (equal arch "aarch64-linux-android")
+        (equal arch "aarch64-apple-darwin")
+        (equal arch "aarch64-apple-ios")
+        (equal arch "aarch64")))
+
+  ;; Untag one address for arch: on AArch64 clear the top tag byte (bits
+  ;; 56..63, leaving the low 56 bits), on x86-64 keep the address exact.
+  (def strip-for-arch ((arch str) (p int)) -> int
+    (if (arch-aarch64-p arch) (u64-and p 72057594037927935) p))
+
+  ;; The native target triple, read from AT_PLATFORM in the aux vector.
+  ;; Unknown or non-Linux hosts fall back to x86-64, which never strips.
+  ;; Sweep checkers read this once per collective and thread the value down,
+  ;; so a 128-rank sweep pays one aux-vector lookup rather than one per
+  ;; comparison.
+  (def host-arch () -> str !ffi
+    (let* ((p (c-getauxval 15))
+           (arch (if (and (fixnump p) (> p 0)) (ffi-read-cstr p 32) "")))
+      (if (equal arch "aarch64") "aarch64-linux" "x86-64-linux")))
+
+  ;; True when two byte ranges share any byte once untagged for arch.
+  ;; On AArch64 the untagged spans decide, so a tagged view and an
+  ;; untagged view of one low address overlap; on x86-64 the raw spans
+  ;; decide, so addresses differing only in the top byte stay distinct.
+  ;; A wrapped range overlaps everything, an empty range overlaps nothing.
+  (def untagged-overlap-p ((arch str) (a int) (an i64) (b int) (bn i64)) -> bool
+    (let ((sa (strip-for-arch arch a))
+          (sb (strip-for-arch arch b)))
+      (cond
+        ((or (range-wraps-p sa an) (range-wraps-p sb bn)) t)
+        ((and (fx> an 0) (fx> bn 0) (u64< sa (u64+ sb bn)) (u64< sb (u64+ sa an))) t)
+        (t nil))))
+
+  ;; True when two byte ranges share any byte on the native host,
+  ;; compared as unsigned 64-bit addresses so ARM64 Android TBI
+  ;; high-bit pointers (0xb400000000001000) order correctly against low
+  ;; pointers and each other. A wrapped range overlaps everything, so a
+  ;; wrap can never look disjoint. An empty range overlaps nothing. TBI
+  ;; aliases are found by comparing untagged spans on AArch64 only, so a
+  ;; tagged and an untagged view of the same low address overlap there
+  ;; while staying distinct on x86-64.
+  (def ranges-overlap-p ((a int) (an i64) (b int) (bn i64)) -> bool !ffi
+    (untagged-overlap-p (host-arch) a an b bn))
+
+  ;; True when two slots view exactly the same byte span once untagged
+  ;; for arch, so tagged and untagged views of one low span count as
+  ;; identical on AArch64. Sweep callers thread the one host-arch they read.
+  (def- ranges-identical-arch ((arch str) (a rt/TensorSlot) (b rt/TensorSlot)) -> bool
+    (and (u64= (strip-for-arch arch (rt/tensorslot-host-ptr a))
+               (strip-for-arch arch (rt/tensorslot-host-ptr b)))
+         (fx= (rt/tensorslot-nbytes a) (rt/tensorslot-nbytes b))))
+
+  ;; True when two slots share a byte but are not identical views: a partial
+  ;; overlap (or a same-span overlap seen through distinct views) that a copy
+  ;; in rank order would corrupt.
+  (def- ranges-conflict-arch ((arch str) (a rt/TensorSlot) (b rt/TensorSlot)) -> bool
+    (and (not (ranges-identical-arch arch a b))
+         (untagged-overlap-p arch (rt/tensorslot-host-ptr a) (rt/tensorslot-nbytes a)
+                             (rt/tensorslot-host-ptr b) (rt/tensorslot-nbytes b))))
+
+  ;; One byte span for sorting: stripped start and end order every interval,
+  ;; raw pointers keep identical views apart from TBI aliases.
+  (struct IvSpan
+    (s int)
+    (e int)
+    (raw int)
+    (len i64)
+    (rank i64)
+    (side i64))
+
+  ;; Spans of one slot list, empty views dropped. Starts and ends are the
+  ;; untagged addresses for the native host, so tagged and untagged views
+  ;; of one low address sort together on AArch64 (and stay apart on
+  ;; x86-64); the raw pointer is kept apart for identical-view checks.
+  (def- spans-of ((arch str) (slots (list rt/TensorSlot)) (side i64) (r i64) (acc (list IvSpan))) -> (list IvSpan)
+    (cond
+      ((null slots) (reverse acc))
+      ((fx<= (rt/tensorslot-nbytes (car slots)) 0) (spans-of arch (cdr slots) side (fx+ r 1) acc))
+      (t (let* ((raw (rt/tensorslot-host-ptr (car slots)))
+                (len (rt/tensorslot-nbytes (car slots)))
+                (s (strip-for-arch arch raw))
+                (e (u64+ s len)))
+           (spans-of arch (cdr slots) side (fx+ r 1)
+                     (cons (make-ivspan s e raw len r side) acc))))))
+
+  ;; Lexicographic span order by stripped start, then end, then raw.
+  (def- span-less-p ((a IvSpan) (b IvSpan)) -> bool
+    (or (u64< (ivspan-s a) (ivspan-s b))
+        (and (u64= (ivspan-s a) (ivspan-s b))
+             (or (u64< (ivspan-e a) (ivspan-e b))
+                 (and (u64= (ivspan-e a) (ivspan-e b))
+                      (u64< (ivspan-raw a) (ivspan-raw b)))))))
+
+  (def- span-take ((xs (list IvSpan)) (n i64) (acc (list IvSpan))) -> (list IvSpan)
+    (cond
+      ((fx<= n 0) (reverse acc))
+      ((null xs) (reverse acc))
+      (t (span-take (cdr xs) (fx- n 1) (cons (car xs) acc)))))
+
+  (def- span-drop ((xs (list IvSpan)) (n i64)) -> (list IvSpan)
+    (cond
+      ((fx<= n 0) xs)
+      ((null xs) xs)
+      (t (span-drop (cdr xs) (fx- n 1)))))
+
+  (def- span-merge ((a (list IvSpan)) (b (list IvSpan)) (acc (list IvSpan))) -> (list IvSpan)
+    (cond
+      ((null a) (append (reverse acc) b))
+      ((null b) (append (reverse acc) a))
+      ((span-less-p (car a) (car b)) (span-merge (cdr a) b (cons (car a) acc)))
+      (t (span-merge a (cdr b) (cons (car b) acc)))))
+
+  ;; True when xs is already ordered, the common malloc-order case.
+  (def- spans-sorted-p ((xs (list IvSpan))) -> bool
+    (cond
+      ((null xs) t)
+      ((null (cdr xs)) t)
+      ((span-less-p (car (cdr xs)) (car xs)) nil)
+      (t (spans-sorted-p (cdr xs)))))
+
+  ;; O(n log n) merge sort by stripped start. The sweep below only ever
+  ;; compares adjacent spans, so collective checks cost n log n, not n^2.
+  ;; Already ordered input takes the linear path.
+  (def- spans-sort ((xs (list IvSpan))) -> (list IvSpan)
+    (cond
+      ((fx<= (length xs) 1) xs)
+      ((spans-sorted-p xs) xs)
+      (t (let ((half (fx/ (length xs) 2)))
+           (span-merge (spans-sort (span-take xs half (list)))
+                       (spans-sort (span-drop xs half)) (list))))))
+
+  ;; Adjacent sweep over sorted spans: any overlap must show up between
+  ;; neighbours, since an earlier span overlapping a later one also
+  ;; overlaps the neighbour in between.
+  (def- spans-overlap-adj-p ((xs (list IvSpan))) -> bool
+    (cond
+      ((null xs) nil)
+      ((null (cdr xs)) nil)
+      ((u64< (ivspan-s (car (cdr xs))) (ivspan-e (car xs))) t)
+      (t (spans-overlap-adj-p (cdr xs)))))
+
+  ;; Adjacent sweep allowing identical untagged views (broadcast). Identical
+  ;; neighbours are skipped, every other overlapping neighbour conflicts.
+  (def- spans-conflict-adj-p ((xs (list IvSpan))) -> bool
+    (cond
+      ((null xs) nil)
+      ((null (cdr xs)) nil)
+      ((and (u64< (ivspan-s (car (cdr xs))) (ivspan-e (car xs)))
+            (not (and (u64= (ivspan-s (car xs)) (ivspan-s (car (cdr xs))))
+                      (fx= (ivspan-len (car xs)) (ivspan-len (car (cdr xs))))))) t)
+      (t (spans-conflict-adj-p (cdr xs)))))
+
+  ;; True when slot untagged pointers are in nondecreasing unsigned order
+  ;; (the malloc case, tagged and untagged views interleaved on AArch64).
+  (def- slots-sorted-p ((arch str) (xs (list rt/TensorSlot))) -> bool
+    (cond
+      ((null xs) t)
+      ((null (cdr xs)) t)
+      ((u64< (strip-for-arch arch (rt/tensorslot-host-ptr (car (cdr xs))))
+             (strip-for-arch arch (rt/tensorslot-host-ptr (car xs)))) nil)
+      (t (slots-sorted-p arch (cdr xs)))))
+
+  ;; Direct adjacent sweep on an already sorted slot list, no spans built.
+  (def- slots-overlap-adj-p ((arch str) (xs (list rt/TensorSlot))) -> bool
+    (cond
+      ((null xs) nil)
+      ((null (cdr xs)) nil)
+      ((untagged-overlap-p arch (rt/tensorslot-host-ptr (car xs)) (rt/tensorslot-nbytes (car xs))
+                           (rt/tensorslot-host-ptr (car (cdr xs))) (rt/tensorslot-nbytes (car (cdr xs)))) t)
+      (t (slots-overlap-adj-p arch (cdr xs)))))
+
+  (def- slots-conflict-adj-p ((arch str) (xs (list rt/TensorSlot))) -> bool
+    (cond
+      ((null xs) nil)
+      ((null (cdr xs)) nil)
+      ((ranges-conflict-arch arch (car xs) (car (cdr xs))) t)
+      (t (slots-conflict-adj-p arch (cdr xs)))))
+
+  ;; True when any overlapping non-identical pair sits in xs. Broadcast runs
+  ;; this over every rank buffer before writing a single byte.
+  (def- any-conflict-p ((arch str) (xs (list rt/TensorSlot))) -> bool
+    (if (slots-sorted-p arch xs)
+      (slots-conflict-adj-p arch xs)
+      (spans-conflict-adj-p (spans-sort (spans-of arch xs 0 0 (list))))))
+
+  ;; True when any overlapping pair sits in xs, identical views included.
+  ;; Reduce-scatter runs this over its outputs, because two different shards
+  ;; written to one span are never safe, identical views or not.
+  (def- any-overlap-p ((arch str) (xs (list rt/TensorSlot))) -> bool
+    (if (slots-sorted-p arch xs)
+      (slots-overlap-adj-p arch xs)
+      (spans-overlap-adj-p (spans-sort (spans-of arch xs 0 0 (list))))))
+
+  ;; Element count rank r receives when n elements split over w ranks.
+  (def- shard-size ((n i64) (w i64) (r i64)) -> i64
+    (fx+ (fx/ n w) (if (fx< r (fxmod n w)) 1 0)))
+
+  ;; First element rank r receives when n elements split over w ranks.
+  (def- shard-start ((n i64) (w i64) (r i64)) -> i64
+    (let ((rem (fxmod n w)))
+      (fx+ (fx* r (fx/ n w)) (if (fx< r rem) r rem))))
+
+  ;; Check reduce-scatter outputs against the shard each rank owns. Handles
+  ;; must be distinct, because two ranks writing different shards into one
+  ;; tensor would leave whichever copy ran last and call it success. Equal
+  ;; shard sizes make that easy to reach, so shape checks alone don't catch it.
+  (def- check-shards ((slots (list rt/TensorSlot)) (dt i64) (n i64) (w i64) (r i64)
+                      (seen (map i64 i64))) -> (pair sym any)
+    (if (null slots)
+      (rt/ok-val 0)
+      (let* ((handle (rt/tensorslot-handle (car slots)))
+             (c (check-slots (list (car slots)) dt (shard-size n w r))))
+        (cond
+          ((eq (car c) 'err) c)
+          ((map-has seen handle)
+           (fail "ERR_INVALID_ARG" "reduce-scatter output handles must be distinct"))
+          (t (check-shards (cdr slots) dt n w (fx+ r 1) (map-put seen handle 1)))))))
+
+  ;; The shared multi-output checker rejects any overlapping output pair
+  ;; and any output overlapping another rank's input, before any output
+  ;; byte changes. Outputs writing one span are never safe, identical views
+  ;; or not, so they use any-overlap-p. Cross-rank input/output overlap is
+  ;; rejected on any shared byte, identical views included, because writing
+  ;; rank r's output must not mutate rank s's input. An output may only
+  ;; alias its own rank's input in the one in-place shape that mode allows
+  ;; (identical for allreduce, the own shard for reduce-scatter, the own
+  ;; slice for allgather); every other own overlap refuses too. Handle
+  ;; identity alone cannot catch distinct views over shared memory, so the
+  ;; checks run on unsigned (ptr, ptr+byte_len) spans.
+  ;; True when out at rank r overlaps any input at a different rank.
+  ;; Linear in the world size: one pass over the input list.
+  (def- out-cross-input-p ((arch str) (out rt/TensorSlot) (ins (list rt/TensorSlot)) (r i64) (s i64)) -> bool
+    (cond
+      ((null ins) nil)
+      ((and (not (fx= r s))
+            (untagged-overlap-p arch (rt/tensorslot-host-ptr out) (rt/tensorslot-nbytes out)
+                                (rt/tensorslot-host-ptr (car ins)) (rt/tensorslot-nbytes (car ins))))
+       t)
+      (t (out-cross-input-p arch out (cdr ins) r (fx+ s 1)))))
+
+  ;; True when any output overlaps an input of a different rank.
+  ;; O(n log n): sort the combined spans once, then sweep keeping the two
+  ;; largest ends per side so the same-rank span can be skipped.
+  (struct BestEnt
+    (e int)
+    (r i64)
+    (raw int)
+    (len i64))
+
+  (def- best-push ((best (list BestEnt)) (ent BestEnt)) -> (list BestEnt)
+    (if (and (> (bestent-e (car best)) 0) (> (bestent-e (car (cdr best))) 0)
+             (<= (bestent-e ent) (bestent-e (car (cdr best)))))
+      best
+      (let* ((a (car best))
+             (b (car (cdr best)))
+             (c ent)
+             (m1
+               (cond
+                 ((u64< (bestent-e a) (bestent-e b))
+                  (if (u64< (bestent-e b) (bestent-e c)) c b))
+                 ((u64< (bestent-e a) (bestent-e c)) c)
+                 (t a)))
+             (rest
+               (cond
+                 ((= (bestent-e m1) (bestent-e a)) (list b c))
+                 ((= (bestent-e m1) (bestent-e b)) (list a c))
+                 (t (list a b))))
+             (m2 (if (u64< (bestent-e (car rest)) (bestent-e (car (cdr rest))))
+                     (car (cdr rest)) (car rest))))
+        (list m1 m2))))
+
+  ;; Allgather only: in at rank r sits exactly at its gathered slice of out.
+  (def- slice-allowed-pair-p ((mode i64) (w i64) (out BestEnt) (inp BestEnt)) -> bool
+    (and (fx= mode 3)
+         (fx= (bestent-len out) (fx* w (bestent-len inp)))
+         (u64= (bestent-raw inp) (u64+ (bestent-raw out) (fx* (bestent-r inp) (bestent-len inp))))))
+
+  (def- best-overlaps-out-p ((best (list BestEnt)) (cur IvSpan) (mode i64) (w i64)) -> bool
+    (cond
+      ((null best) nil)
+      ((let ((ent (car best)))
+         (and (not (fx= (ivspan-rank cur) (bestent-r ent)))
+              (u64< (ivspan-s cur) (bestent-e ent))
+              (not (slice-allowed-pair-p mode w (make-bestent (ivspan-e cur) (ivspan-rank cur) (ivspan-s cur) (ivspan-len cur)) ent))))
+       t)
+      (t (best-overlaps-out-p (cdr best) cur mode w))))
+
+  (def- best-overlaps-in-p ((best (list BestEnt)) (cur IvSpan) (mode i64) (w i64)) -> bool
+    (cond
+      ((null best) nil)
+      ((let ((ent (car best)))
+         (and (not (fx= (ivspan-rank cur) (bestent-r ent)))
+              (u64< (ivspan-s cur) (bestent-e ent))
+              (not (slice-allowed-pair-p mode w ent (make-bestent (ivspan-e cur) (ivspan-rank cur) (ivspan-s cur) (ivspan-len cur))))))
+       t)
+      (t (best-overlaps-in-p (cdr best) cur mode w))))
+
+  (def- cross-sweep ((xs (list IvSpan)) (mode i64) (w i64) (outs (list BestEnt)) (ins (list BestEnt))) -> bool
+    (cond
+      ((null xs) nil)
+      ((fx= (ivspan-side (car xs)) 0)
+       (if (best-overlaps-out-p ins (car xs) mode w)
+         t
+         (cross-sweep (cdr xs) mode w
+                      (best-push outs (make-bestent (ivspan-e (car xs)) (ivspan-rank (car xs)) (ivspan-s (car xs)) (ivspan-len (car xs))))
+                      ins)))
+      (t (if (best-overlaps-in-p outs (car xs) mode w)
+             t
+             (cross-sweep (cdr xs) mode w outs
+                          (best-push ins (make-bestent (ivspan-e (car xs)) (ivspan-rank (car xs)) (ivspan-s (car xs)) (ivspan-len (car xs)))))))))
+
+  (def- cross-rank-overlap-p ((arch str) (outs (list rt/TensorSlot)) (ins (list rt/TensorSlot)) (mode i64) (w i64)) -> bool
+    (if (and (slots-sorted-p arch outs) (slots-sorted-p arch ins))
+      (cross-rank-sorted-p arch outs ins mode w)
+      (let* ((out-spans (spans-of arch outs 0 0 (list)))
+             (in-spans (spans-of arch ins 1 0 (list)))
+             (combined (spans-sort (append out-spans in-spans)))
+             (empty (make-bestent 0 -1 0 0)))
+        (cross-sweep combined mode w (list empty empty) (list empty empty)))))
+
+  ;; Fast merged sweep for pointer-ordered inputs, no spans built. The
+  ;; entry carries the untagged start and end for arch, so a tagged view
+  ;; sorts with its untagged alias on AArch64.
+  (def- slot-ent ((arch str) (slot rt/TensorSlot) (rank i64)) -> BestEnt
+    (let ((s (strip-for-arch arch (rt/tensorslot-host-ptr slot))))
+      (make-bestent (u64+ s (rt/tensorslot-nbytes slot)) rank s (rt/tensorslot-nbytes slot))))
+
+  (def- slot-best-out-p ((arch str) (best (list BestEnt)) (slot rt/TensorSlot) (rank i64) (mode i64) (w i64)) -> bool
+    (cond
+      ((null best) nil)
+      ((let ((ent (car best)))
+         (and (not (fx= rank (bestent-r ent)))
+              (u64< (strip-for-arch arch (rt/tensorslot-host-ptr slot)) (bestent-e ent))
+              (not (slice-allowed-pair-p mode w (slot-ent arch slot rank) ent))))
+       t)
+      (t (slot-best-out-p arch (cdr best) slot rank mode w))))
+
+  (def- slot-best-in-p ((arch str) (best (list BestEnt)) (slot rt/TensorSlot) (rank i64) (mode i64) (w i64)) -> bool
+    (cond
+      ((null best) nil)
+      ((let ((ent (car best)))
+         (and (not (fx= rank (bestent-r ent)))
+              (u64< (strip-for-arch arch (rt/tensorslot-host-ptr slot)) (bestent-e ent))
+              (not (slice-allowed-pair-p mode w ent (slot-ent arch slot rank)))))
+       t)
+      (t (slot-best-in-p arch (cdr best) slot rank mode w))))
+
+  (def- cross-slots-sweep ((arch str) (outs (list rt/TensorSlot)) (ins (list rt/TensorSlot)) (orank i64) (irank i64)
+                           (mode i64) (w i64) (outs-best (list BestEnt)) (ins-best (list BestEnt))) -> bool
+    (cond
+      ((and (null outs) (null ins)) nil)
+      ((null outs)
+       (cond
+         ((fx<= (rt/tensorslot-nbytes (car ins)) 0) (cross-slots-sweep arch outs (cdr ins) orank (fx+ irank 1) mode w outs-best ins-best))
+         ((slot-best-in-p arch outs-best (car ins) irank mode w) t)
+         (t (cross-slots-sweep arch outs (cdr ins) orank (fx+ irank 1) mode w outs-best (best-push ins-best (slot-ent arch (car ins) irank))))))
+      ((null ins)
+       (cond
+         ((fx<= (rt/tensorslot-nbytes (car outs)) 0) (cross-slots-sweep arch (cdr outs) ins (fx+ orank 1) irank mode w outs-best ins-best))
+         ((slot-best-out-p arch ins-best (car outs) orank mode w) t)
+         (t (cross-slots-sweep arch (cdr outs) ins (fx+ orank 1) irank mode w (best-push outs-best (slot-ent arch (car outs) orank)) ins-best))))
+      ((u64< (strip-for-arch arch (rt/tensorslot-host-ptr (car outs)))
+             (strip-for-arch arch (rt/tensorslot-host-ptr (car ins))))
+       (cond
+         ((fx<= (rt/tensorslot-nbytes (car outs)) 0) (cross-slots-sweep arch (cdr outs) ins (fx+ orank 1) irank mode w outs-best ins-best))
+         ((slot-best-out-p arch ins-best (car outs) orank mode w) t)
+         (t (cross-slots-sweep arch (cdr outs) ins (fx+ orank 1) irank mode w (best-push outs-best (slot-ent arch (car outs) orank)) ins-best))))
+      (t
+       (cond
+         ((fx<= (rt/tensorslot-nbytes (car ins)) 0) (cross-slots-sweep arch outs (cdr ins) orank (fx+ irank 1) mode w outs-best ins-best))
+         ((slot-best-in-p arch outs-best (car ins) irank mode w) t)
+         (t (cross-slots-sweep arch outs (cdr ins) orank (fx+ irank 1) mode w outs-best (best-push ins-best (slot-ent arch (car ins) irank))))))))
+
+  (def- cross-rank-sorted-p ((arch str) (outs (list rt/TensorSlot)) (ins (list rt/TensorSlot)) (mode i64) (w i64)) -> bool
+    (let ((empty (make-bestent 0 -1 0 0)))
+      (cross-slots-sweep arch outs ins 0 0 mode w (list empty empty) (list empty empty))))
+
+  ;; True when out is the allowed in-place alias of its own input, judged
+  ;; on untagged addresses so a tagged slice matches its untagged output.
+  (def- own-alias-ok-p ((arch str) (mode i64) (dt i64) (n i64) (w i64) (r i64) (out rt/TensorSlot) (inp rt/TensorSlot)) -> bool
+    (cond
+      ((fx= mode 0) (ranges-identical-arch arch out inp))
+      ((fx= mode 3)
+       (and (fx= (rt/tensorslot-nbytes out) (fx* w (rt/tensorslot-nbytes inp)))
+            (u64= (strip-for-arch arch (rt/tensorslot-host-ptr inp))
+                  (u64+ (strip-for-arch arch (rt/tensorslot-host-ptr out)) (fx* r (rt/tensorslot-nbytes inp))))))
+      ((fx= mode 2)
+       (let ((esz (rt/dtype-size dt)))
+         (and (fx= (rt/tensorslot-nbytes out) (fx* (shard-size n w r) esz))
+              (u64= (strip-for-arch arch (rt/tensorslot-host-ptr out))
+                    (u64+ (strip-for-arch arch (rt/tensorslot-host-ptr inp)) (fx* (shard-start n w r) esz))))))
+      (t (ranges-identical-arch arch out inp))))
+
+  ;; True when a rank's output overlaps its own input but not in the
+  ;; allowed in-place shape. ins and outs walk together in rank order.
+  (def- own-violation-from ((arch str) (mode i64) (dt i64) (n i64) (w i64) (outs (list rt/TensorSlot)) (ins (list rt/TensorSlot)) (r i64)) -> bool
+    (cond
+      ((null outs) nil)
+      ((null ins) nil)
+      ((not (untagged-overlap-p arch (rt/tensorslot-host-ptr (car outs)) (rt/tensorslot-nbytes (car outs))
+                        (rt/tensorslot-host-ptr (car ins)) (rt/tensorslot-nbytes (car ins))))
+       (own-violation-from arch mode dt n w (cdr outs) (cdr ins) (fx+ r 1)))
+      ((own-alias-ok-p arch mode dt n w r (car outs) (car ins))
+       (own-violation-from arch mode dt n w (cdr outs) (cdr ins) (fx+ r 1)))
+      (t t)))
+
+  ;; Input at rank r, walking ins in rank order (callers check the range).
+  (def- input-at ((ins (list rt/TensorSlot)) (r i64)) -> rt/TensorSlot
+    (if (fx= r 0) (car ins) (input-at (cdr ins) (fx- r 1))))
+
+  ;; Shared byte-range guard for every multi-output collective. Modes are 0
+  ;; allreduce, 1 reduce, 2 reduce-scatter, and 3 allgather; reduce takes
+  ;; the single output's rank in root so the root's in-place view is the
+  ;; only own alias.
+  (def- check-collective-ranges ((mode i64) (dt i64) (n i64) (w i64) (root i64) (ins (list rt/TensorSlot)) (outs (list rt/TensorSlot))) -> (pair sym any) !ffi
+    (let ((arch (host-arch)))
+      (cond
+        ((any-overlap-p arch outs)
+         (fail "ERR_INVALID_ARG" "collective output byte ranges overlap"))
+        ((fx= mode 1)
+         (cond
+           ((out-cross-input-p arch (car outs) ins root 0) (fail "ERR_INVALID_ARG" "collective output overlaps another rank input"))
+           ((and (untagged-overlap-p arch (rt/tensorslot-host-ptr (car outs)) (rt/tensorslot-nbytes (car outs))
+                                     (rt/tensorslot-host-ptr (input-at ins root)) (rt/tensorslot-nbytes (input-at ins root)))
+                 (not (own-alias-ok-p arch mode dt n w root (car outs) (input-at ins root))))
+            (fail "ERR_INVALID_ARG" "collective output byte ranges overlap"))
+           (t (rt/ok-val 0))))
+        ((cross-rank-overlap-p arch outs ins mode w)
+         (fail "ERR_INVALID_ARG" "collective output overlaps another rank input"))
+        ((own-violation-from arch mode dt n w outs ins 0)
+         (fail "ERR_INVALID_ARG" "collective buffer byte ranges overlap"))
+        (t (rt/ok-val 0)))))
+
+  ;; Round a float to f32 precision, returned as the exact f64 holding it.
+  (def- round-f32 ((x f64)) -> f64
+    (f32-bits->f64 (f64->f32-bits x)))
+
+  ;; Round v right by s bits to nearest even; s is at least 1.
+  (def- rne-shift ((v i64) (s i64)) -> i64
+    (let* ((q (fxshr v s))
+           (rem (fxand v (fx- (fxshl 1 s) 1)))
+           (half (fxshl 1 (fx- s 1))))
+      (if (or (fx> rem half) (and (fx= rem half) (fx= (fxand q 1) 1)))
+        (fx+ q 1)
+        q)))
+
+  ;; Convert f32 bits to bf16 bits with round-to-nearest-even and quiet NaNs.
+  (def- bf16-of-f32-bits ((u i64)) -> i64
+    (if (fx> (fxand u 2147483647) 2139095040)
+      (fxor (fxshr u 16) 64)
+      (fxshr (fx+ u (fx+ 32767 (fxand (fxshr u 16) 1))) 16)))
+
+  ;; Convert f32 bits to f16 bits; subnormals, overflow to infinity, and NaN all follow IEEE rounding.
+  (def- f16-of-f32-bits ((u i64)) -> i64
+    (let* ((sign (fxand (fxshr u 16) 32768))
+           (raw-exp (fxand (fxshr u 23) 255))
+           (frac (fxand u 8388607))
+           (e (fx- raw-exp 127)))
+      (cond
+        ((fx= raw-exp 255)
+         (if (fx= frac 0)
+           (fxor sign 31744)
+           (fxor sign (fxor 31744 (fxor 512 (fxand (fxshr frac 13) 511))))))
+        ((fx> e 15) (fxor sign 31744))
+        ((fx< e -25) sign)
+        ((fx< e -14)
+         (fx+ sign (rne-shift (fxor frac 8388608) (fx+ 13 (fx- -14 e)))))
+        (t (fx+ (fxor sign (fxshl (fx+ e 15) 10)) (rne-shift frac 13))))))
+
+  ;; Widen f16 bits exactly, keeping subnormals, signed zero, infinity, and NaN.
+  (def- f64-of-f16-bits ((b i64)) -> f64
+    (let* ((sign (fxand b 32768))
+           (e (fxand (fxshr b 10) 31))
+           (frac (fxand b 1023))
+           (sign32 (fxshl sign 16)))
+      (cond
+        ((fx= e 31)
+         (f32-bits->f64 (fxor sign32 (fxor 2139095040 (fxshl frac 13)))))
+        ((fx= e 0)
+         (if (fx= frac 0)
+           (if (fx= sign 0) 0.0 -0.0)
+           (let ((v (f64* (f64 frac) 0.000000059604644775390625)))
+             (if (fx= sign 0) v (f64- 0.0 v)))))
+        (t (f32-bits->f64 (fxor sign32 (fxor (fxshl (fx+ e 112) 23) (fxshl frac 13))))))))
+
+  ;; Read element i of a float buffer, widened exactly.
+  (def- read-float ((dt i64) (p int) (i i64)) -> f64 !ffi
+    (cond
+      ((fx= dt 1) (ffi-read-f64 p (fx* i 8)))
+      ((fx= dt 0) (ffi-read-f32 p (fx* i 4)))
+      ((fx= dt 8) (f32-bits->f64 (fxshl (ffi-read-u16 p (fx* i 2)) 16)))
+      (t (f64-of-f16-bits (ffi-read-u16 p (fx* i 2))))))
+
+  ;; Store element i of a float buffer in the storage dtype.
+  (def- write-float! ((dt i64) (p i64) (i i64) (x f64)) -> i64 !ffi
+    (progn
+      (cond
+        ((fx= dt 1) (ffi-write-f64 p (fx* i 8) x))
+        ((fx= dt 0) (ffi-write-f32 p (fx* i 4) x))
+        ((fx= dt 8) (ffi-write-u16 p (fx* i 2) (bf16-of-f32-bits (f64->f32-bits x))))
+        (t (ffi-write-u16 p (fx* i 2) (f16-of-f32-bits (f64->f32-bits x)))))
+      0))
+
+  ;; True only for -0.0, read from the sign bit since comparisons can't see it.
+  (def- neg-zero? ((x f64)) -> bool
+    (= (f64->bits x) 9223372036854775808))
+
+  ;; Combine two floats for one tree node; narrow types stay in f32, and min/max propagate NaN.
+  (def- combine-float ((dt i64) (op i64) (a f64) (b f64)) -> f64
+    (let ((v
+            (cond
+              ((or (fx= op 0) (fx= op 1)) (f64+ a b))
+              ((fx= op 4) (f64* a b))
+              ((not (f64= a a)) a)
+              ((not (f64= b b)) b)
+              ;; Signed zeros follow IEEE: min is -0 only when an operand is,
+              ;; and max is +0 unless both are -0. Returning a fixed sign per
+              ;; op turned min(+0, +0) into -0, which callers can observe.
+              ((and (f64= a 0.0) (f64= b 0.0))
+               (cond
+                 ((fx= op 2) (if (or (neg-zero? a) (neg-zero? b)) -0.0 0.0))
+                 ((and (neg-zero? a) (neg-zero? b)) -0.0)
+                 (t 0.0)))
+              ((fx= op 2) (if (f64< b a) b a))
+              (t (if (f64< a b) b a)))))
+      (if (fx= dt 1) v (round-f32 v))))
+
+  ;; Reduce element i over ranks [lo, hi) as a fixed pairwise tree.
+  (def- tree-float ((dt i64) (op i64) (table i64) (lo i64) (hi i64) (i i64)) -> f64 !ffi
+    (if (fx= (fx- hi lo) 1)
+      (read-float dt (table-ptr table lo) i)
+      (let ((mid (fx/ (fx+ lo hi) 2)))
+        (combine-float dt op
+                       (tree-float dt op table lo mid i)
+                       (tree-float dt op table mid hi i)))))
+
+  ;; Wrap an exact integer into a signed range of the given bit width.
+  (def- wrap-signed ((v int) (bits i64)) -> int
+    (let* ((modulus (if (fx= bits 32) 4294967296 18446744073709551616))
+           (half (if (fx= bits 32) 2147483648 9223372036854775808))
+           (m (mod v modulus)))
+      (if (>= m half) (- m modulus) m)))
+
+  ;; Wrap into the storage width of an integer dtype.
+  (def- wrap-dtype ((dt i64) (v int)) -> int
+    (wrap-signed v (if (fx= dt 2) 32 64)))
+
+  ;; Divide an exact integer by a positive count, truncating toward zero.
+  (def- trunc-div ((v int) (d i64)) -> int
+    (let ((q (/ v d)))
+      (if (and (< v 0) (not (= (mod v d) 0))) (+ q 1) q)))
+
+  ;; Read element i of an integer buffer at full width.
+  (def- read-int ((dt i64) (p int) (i i64)) -> int !ffi
+    (if (fx= dt 2) (ffi-read-i32 p (fx* i 4)) (ffi-read-i64 p (fx* i 8))))
+
+  ;; Combine two integers; prod wraps at each node so wide products stay bounded.
+  (def- combine-int ((dt i64) (op i64) (a int) (b int)) -> int
+    (cond
+      ((or (fx= op 0) (fx= op 1)) (+ a b))
+      ((fx= op 4) (wrap-dtype dt (* a b)))
+      ((fx= op 2) (if (< b a) b a))
+      (t (if (< a b) b a))))
+
+  ;; Reduce element i over ranks [lo, hi) as a fixed pairwise tree.
+  (def- tree-int ((dt i64) (op i64) (table i64) (lo i64) (hi i64) (i i64)) -> int !ffi
+    (if (fx= (fx- hi lo) 1)
+      (read-int dt (table-ptr table lo) i)
+      (let ((mid (fx/ (fx+ lo hi) 2)))
+        (combine-int dt op
+                     (tree-int dt op table lo mid i)
+                     (tree-int dt op table mid hi i)))))
+
+  ;; Finish one reduced float, dividing only for mean.
+  (def- finish-float ((dt i64) (op i64) (w i64) (v f64)) -> f64
+    (if (fx= op 1)
+      (let ((m (f64/ v (f64 w)))) (if (fx= dt 1) m (round-f32 m)))
+      v))
+
+  ;; Finish one reduced integer, dividing for mean and wrapping the rest.
+  (def- finish-int ((dt i64) (op i64) (w i64) (v int)) -> int
+    (if (fx= op 1) (trunc-div v w) (wrap-dtype dt v)))
+
+  ;; Reduce every element into the staging buffer.
+  (def- reduce-into! ((dt i64) (op i64) (w i64) (table i64) (n i64) (dst i64) (i i64)) -> i64 !ffi
+    (if (fx>= i n)
+      0
+      (progn
+        (if (float-dtype? dt)
+          (write-float! dt dst i (finish-float dt op w (tree-float dt op table 0 w i)))
+          (let ((v (finish-int dt op w (tree-int dt op table 0 w i))))
+            (if (fx= dt 2) (ffi-write-i32 dst (fx* i 4) v) (ffi-write-i64 dst (fx* i 8) v))))
+        (reduce-into! dt op w table n dst (fx+ i 1)))))
+
+  ;; Fill a flat pointer table so the tree never walks a list per element.
+  (def- fill-table! ((slots (list rt/TensorSlot)) (table i64) (i i64)) -> i64 !ffi
+    (if (null slots)
+      0
+      (progn
+        (ffi-write-u64 table (fx* i 8) (rt/tensorslot-host-ptr (car slots)))
+        (fill-table! (cdr slots) table (fx+ i 1)))))
+
+  ;; Allocate a zeroed staging buffer, or 0 when the host refuses.
+  (def- alloc-bytes ((n i64)) -> i64 !ffi
+    (c-calloc 1 (if (fx< n 64) 64 n)))
+
+  ;; Copy the staged result to every output tensor.
+  (def- copy-outs! ((outs (list rt/TensorSlot)) (src i64) (nbytes i64)) -> i64 !ffi
+    (if (null outs)
+      0
+      (progn
+        (rt/rt-memcpy (rt/tensorslot-host-ptr (car outs)) src nbytes)
+        (copy-outs! (cdr outs) src nbytes))))
+
+  ;; Copy each rank its shard of the staged reduction.
+  (def- copy-shards! ((outs (list rt/TensorSlot)) (src i64) (dt i64) (n i64) (w i64) (r i64)) -> i64 !ffi
+    (if (null outs)
+      0
+      (let* ((esz (rt/dtype-size dt))
+             (bytes (fx* (shard-size n w r) esz)))
+        ;; An empty shard copies nothing, which is also what lets its
+        ;; borrowed tensor keep the null pointer it arrived with.
+        (if (fx> bytes 0)
+          (rt/rt-memcpy (rt/tensorslot-host-ptr (car outs))
+                        (fx+ src (fx* (shard-start n w r) esz)) bytes)
+          0)
+        (copy-shards! (cdr outs) src dt n w (fx+ r 1)))))
+
+  ;; Run a validated reduction: stage it, then distribute it whole or sharded.
+  (def- run-reduction ((mode i64) (dt i64) (op i64) (w i64) (ins (list rt/TensorSlot))
+                       (outs (list rt/TensorSlot)) (n i64)) -> (pair sym any) !ffi
+    (let* ((nbytes (fx* n (rt/dtype-size dt)))
+           (table (alloc-bytes (fx* w 8)))
+           (stage (if (fx= table 0) 0 (alloc-bytes nbytes))))
+      (if (or (fx= table 0) (fx= stage 0))
+        (progn
+          (if (not (fx= table 0)) (c-free table) 0)
+          (fail "ERR_OOM" "collective staging allocation failed"))
+        (progn
+          (fill-table! ins table 0)
+          (reduce-into! dt op w table n stage 0)
+          (if (fx= mode 2)
+            (copy-shards! outs stage dt n w 0)
+            (copy-outs! outs stage nbytes))
+          (c-free stage)
+          (c-free table)
+          (rt/ok-val 0)))))
+
+  ;; Validate fetched reduction tensors and run the collective when they agree.
+  (def- reduction-checked ((mode i64) (op i64) (w i64) (root i64) (ins (list rt/TensorSlot))
+                           (outs (list rt/TensorSlot))) -> (pair sym any) !ffi
+    (let* ((first (car ins))
+           (dt (rt/tensorslot-dtype first))
+           (n (rt/tensorslot-numel first)))
+      (if (not (reducible? dt))
+        (fail "ERR_DTYPE" "reduction needs f32, f64, i32, i64, bf16, or f16")
+        (let ((ci (check-slots ins dt n)))
+          (if (eq (car ci) 'err)
+            ci
+            (let ((co (if (fx= mode 2) (check-shards outs dt n w 0 (map)) (check-slots outs dt n))))
+              (if (eq (car co) 'err)
+                co
+                (let ((cr (check-collective-ranges mode dt n w root ins outs)))
+                  (if (eq (car cr) 'err) cr (run-reduction mode dt op w ins outs n))))))))))
+
+  ;; Fetch both tensor runs for a reduction whose scalar arguments already passed.
+  (def- reduction-fetch ((st rt/RtState) (args (list str)) (mode i64) (op i64) (w i64) (root i64)
+                         (in-start i64) (out-count i64)) -> (pair sym any) !ffi
+    (let ((ri (fetch-slots st args in-start w)))
+      (if (eq (car ri) 'err)
+        ri
+        (let ((ro (fetch-slots st args (fx+ in-start w) out-count)))
+          (if (eq (car ro) 'err)
+            ro
+            (reduction-checked mode op w root (cdr ri) (cdr ro)))))))
+
+  ;; Shared entry for allreduce (0), reduce to one output (1), and reduce-scatter (2).
+  (def- h-reduction ((st rt/RtState) (args (list str)) (mode i64)) -> (pair sym any) !ffi
+    (let* ((op (parse-op (arg-str-or args 0)))
+           (w (arg-i64-or args 1 -1))
+           (root (if (fx= mode 1) (arg-i64-or args 2 -1) 0))
+           (in-start (if (fx= mode 1) 3 2))
+           (out-count (if (fx= mode 1) 1 w)))
+      (cond
+        ((fx< op 0) (fail "ERR_INVALID_ARG" "op must be sum, mean, min, max, or prod"))
+        ((or (fx< w 1) (fx> w (MAX-WORLD))) (fail "ERR_INVALID_ARG" "world out of range"))
+        ((or (fx< root 0) (fx>= root w)) (fail "ERR_INVALID_ARG" "root rank out of range"))
+        ((not (fx= (length args) (fx+ in-start (fx+ w out-count))))
+         (fail "ERR_INVALID_ARG" "wrong number of collective arguments"))
+        (t (reduction-fetch st args mode op w root in-start out-count)))))
+
+  ;; Find rank r in a slot list; callers check the range first.
+  (def- slot-at ((slots (list rt/TensorSlot)) (r i64)) -> rt/TensorSlot
+    (if (fx= r 0) (car slots) (slot-at (cdr slots) (fx- r 1))))
+
+  ;; Copy the root buffer to every other rank, skipping aliased buffers.
+  (def- broadcast-to! ((arch str) (slots (list rt/TensorSlot)) (src i64) (nbytes i64)) -> i64 !ffi
+    (if (null slots)
+      0
+      (progn
+        (let ((dst (rt/tensorslot-host-ptr (car slots))))
+          (if (not (u64= (strip-for-arch arch dst) (strip-for-arch arch src)))
+            (rt/rt-memcpy dst src nbytes) 0))
+        (broadcast-to! arch (cdr slots) src nbytes))))
+
+  ;; Copy rank buffers in rank order into one staged concatenation.
+  (def- gather-into! ((slots (list rt/TensorSlot)) (dst i64) (nbytes i64) (r i64)) -> i64 !ffi
+    (if (null slots)
+      0
+      (progn
+        (rt/rt-memcpy (fx+ dst (fx* r nbytes)) (rt/tensorslot-host-ptr (car slots)) nbytes)
+        (gather-into! (cdr slots) dst nbytes (fx+ r 1)))))
+
+  ;; Broadcast handler: one in-place tensor per rank. Handle errors return
+  ;; before the host architecture is read.
+  (def- h-broadcast ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (let* ((w (arg-i64-or args 0 -1))
+           (root (arg-i64-or args 1 -1)))
+      (cond
+        ((or (fx< w 1) (fx> w (MAX-WORLD))) (fail "ERR_INVALID_ARG" "world out of range"))
+        ((or (fx< root 0) (fx>= root w)) (fail "ERR_INVALID_ARG" "root rank out of range"))
+        ((not (fx= (length args) (fx+ 2 w))) (fail "ERR_INVALID_ARG" "wrong number of collective arguments"))
+        (t
+         (let ((r (fetch-slots st args 2 w)))
+           (if (eq (car r) 'err)
+             r
+             (let* ((arch (host-arch))
+                    (slots (cdr r))
+                    (first (car slots))
+                    (c (check-slots slots (rt/tensorslot-dtype first) (rt/tensorslot-numel first))))
+               (cond
+                 ((eq (car c) 'err) c)
+                 ((any-conflict-p arch slots)
+                  (fail "ERR_INVALID_ARG" "broadcast buffer byte ranges overlap"))
+                 (t
+                  (progn
+                    (broadcast-to! arch slots (rt/tensorslot-host-ptr (slot-at slots root))
+                                   (rt/tensorslot-nbytes first))
+                    (rt/ok-val 0)))))))))))
+
+  ;; Run an allgather after its tensors validate.
+  (def- allgather-checked ((w i64) (ins (list rt/TensorSlot)) (outs (list rt/TensorSlot))) -> (pair sym any) !ffi
+    (let* ((first (car ins))
+           (dt (rt/tensorslot-dtype first))
+           (n (rt/tensorslot-numel first))
+           (nbytes (rt/tensorslot-nbytes first)))
+      (cond
+        ((fx< (rt/dtype-size dt) 0) (fail "ERR_DTYPE" "invalid dtype"))
+        ((or (fx> n (fx/ 1152921504606846975 w))
+             (fx> nbytes (fx/ 1152921504606846975 w)))
+         (fail "ERR_SHAPE" "gathered length overflow"))
+        (t
+         (let ((ci (check-slots ins dt n)))
+           (if (eq (car ci) 'err)
+             ci
+             (let ((co (check-slots outs dt (fx* w n))))
+               (if (eq (car co) 'err)
+                 co
+                 (let ((cr (check-collective-ranges 3 dt n w 0 ins outs)))
+                   (if (eq (car cr) 'err)
+                     cr
+                     (let ((stage (alloc-bytes (fx* w nbytes))))
+                  (if (fx= stage 0)
+                    (fail "ERR_OOM" "collective staging allocation failed")
+                    (progn
+                      (gather-into! ins stage nbytes 0)
+                      (copy-outs! outs stage (fx* w nbytes))
+                      (c-free stage)
+                      (rt/ok-val 0))))))))))))))
+
+  ;; Allgather handler: every output gets the rank-order concatenation.
+  (def- h-allgather ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (let ((w (arg-i64-or args 0 -1)))
+      (cond
+        ((or (fx< w 1) (fx> w (MAX-WORLD))) (fail "ERR_INVALID_ARG" "world out of range"))
+        ((not (fx= (length args) (fx+ 1 (fx* 2 w))))
+         (fail "ERR_INVALID_ARG" "wrong number of collective arguments"))
+        (t
+         (let ((ri (fetch-slots st args 1 w)))
+           (if (eq (car ri) 'err)
+             ri
+             (let ((ro (fetch-slots st args (fx+ 1 w) w)))
+               (if (eq (car ro) 'err) ro (allgather-checked w (cdr ri) (cdr ro))))))))))
+
+  ;; True for bytes a POSIX shared-memory name may carry after the leading slash.
+  (def- name-byte? ((c i64)) -> bool
+    (or (and (fx>= c 48) (fx<= c 57))
+        (and (fx>= c 65) (fx<= c 90))
+        (and (fx>= c 97) (fx<= c 122))
+        (fx= c 45) (fx= c 46) (fx= c 95)))
+
+  ;; Check the name body from index i on.
+  (def- name-body? ((s str) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) t)
+      ((name-byte? (byte s i)) (name-body? s (fx+ i 1) n))
+      (t nil)))
+
+  ;; Accept only "/name" with a short, plain body. The body alphabet has no
+  ;; slash, so no second component can appear, and "." and ".." are refused
+  ;; by name because shm_open would otherwise resolve them as directories.
+  (def- ring-name? ((s str)) -> bool
+    (let ((n (len s)))
+      (and (fx>= n 2) (fx<= n 64) (fx= (byte s 0) 47)
+           (not (equal s "/.")) (not (equal s "/.."))
+           (name-body? s 1 n))))
+
+  ;; Write an unsigned 32-bit value little-endian; CRCs do not fit a signed store.
+  (def- write-u32! ((p i64) (off i64) (v i64)) -> i64 !ffi
+    (progn
+      (ffi-write-u8 p off (fxand v 255))
+      (ffi-write-u8 p (fx+ off 1) (fxand (fxshr v 8) 255))
+      (ffi-write-u8 p (fx+ off 2) (fxand (fxshr v 16) 255))
+      (ffi-write-u8 p (fx+ off 3) (fxand (fxshr v 24) 255))
+      0))
+
+  ;; Current errno, read right after the failing call.
+  (def- errno-now () -> i64 !ffi
+    (ffi-read-i32 (c-errno-loc) 0))
+
+  ;; Size, mode, and owner of an open segment as (size mode uid), or nil when
+  ;; statx refuses or won't report every field. Linux's statx layout is
+  ;; stable, the size is read exactly (a hostile sparse file can claim bytes
+  ;; past the fixnum range), and AT_EMPTY_PATH asks about the descriptor.
+  (def- ring-file-info ((fd i64)) -> any !ffi
+    (let ((buf (ffi-alloc-buf 256)))
+      (if (= buf 0)
+        nil
+        (let* ((rc (c-statx fd "" 4096 523 buf))
+               (info (if (and (fx= rc 0) (fx= (fxand (ffi-read-u32 buf 0) 523) 523))
+                       (list (read-i64-exact buf 40) (ffi-read-u16 buf 28)
+                             (ffi-read-u32 buf 20))
+                       nil)))
+          (ffi-free-buf buf 256)
+          info))))
+
+  ;; A ring is usable only as a regular file this user owns with no group or
+  ;; world access at all, matching the C dist shm check. A 0666 segment (or
+  ;; one another user planted under the expected name) lets a stranger
+  ;; rewrite frames, so it never reaches mmap.
+  (def- ring-info-ok? ((info any)) -> bool !ffi
+    (and (not (null info))
+         (fx= (fxand (car (cdr info)) 61440) 32768)
+         (fx= (fxand (car (cdr info)) 63) 0)
+         (fx= (car (cdr (cdr info))) (c-geteuid))))
+
+  ;; True when mmap failed. MAP_FAILED is (void *)-1, which arrives as a
+  ;; non-fixnum 18446744073709551615 or as -1 depending on the pointer
+  ;; conversion, so this compares exactly with = and never through fx=,
+  ;; which would trap on the very value it is meant to catch.
+  (def- mmap-failed? ((base int)) -> bool
+    (or (= base 0) (= base -1) (= base 18446744073709551615) (not (fixnump base))))
+
+  ;; Reserve nbytes of a segment, retrying an interrupted call. posix_fallocate
+  ;; returns its errno directly instead of setting it.
+  (def- fallocate! ((fd i64) (nbytes i64)) -> i64 !ffi
+    (let ((rc (c-posix-fallocate fd 0 nbytes)))
+      (if (fx= rc 4) (fallocate! fd nbytes) rc)))
+
+  ;; Unmap and close a ring mapping; a zero map means there is nothing mapped.
+  (def- ring-unmap! ((base i64) (fd i64) (nbytes i64)) -> i64 !ffi
+    (progn
+      (if (and (not (fx= base 0)) (not (fx= base -1))) (c-munmap base nbytes) 0)
+      (if (fx>= fd 0) (c-close fd) 0)
+      0))
+
+  ;; A validated ring mapping plus the counters observed when it opened.
+  (struct RingMap
+    (base i64)
+    (fd i64)
+    (nbytes i64)
+    (slots i64)
+    (chunk i64)
+    (head i64)
+    (tail i64))
+
+  ;; Ring geometry limits shared by create and by header validation.
+  (def- ring-geometry? ((slots i64) (chunk i64)) -> bool
+    (and (fx>= slots 2) (fx<= slots 4096)
+         (fx>= chunk 8) (fx<= chunk 16777216)
+         (fx<= slots (fx/ (fx- (MAX-RING-BYTES) (RING-HDR)) (fx+ (FRAME-HDR) chunk)))))
+
+  ;; Total segment bytes for a ring geometry.
+  (def- ring-bytes ((slots i64) (chunk i64)) -> i64
+    (fx+ (RING-HDR) (fx* slots (fx+ (FRAME-HDR) chunk))))
+
+  ;; Create and initialize a fresh segment, unlinking it again on any partial failure.
+  ;; ftruncate alone doesn't reserve tmpfs space, so posix_fallocate runs
+  ;; right after it, exactly as the C dist shm creation does: a full /dev/shm
+  ;; then fails here with ERR_OOM instead of handing a later SEND a SIGBUS.
+  (def- ring-create ((name str) (slots i64) (chunk i64)) -> (pair sym any) !ffi
+    (let* ((nbytes (ring-bytes slots chunk))
+           (fd (c-shm-open name 194 384)))
+      (cond
+        ((fx< fd 0)
+         (if (fx= (errno-now) 17)
+           (fail "ERR_EXISTS" "shared-memory ring already exists")
+           (fail "ERR_IO" "shm_open failed")))
+        ((not (and (fx= (c-fchmod fd 384) 0) (fx= (c-ftruncate fd nbytes) 0)))
+         (progn (c-close fd) (c-shm-unlink name) (fail "ERR_IO" "ftruncate failed")))
+        (t
+         (let ((fa (fallocate! fd nbytes)))
+           (if (not (fx= fa 0))
+             (progn
+               (c-close fd)
+               (c-shm-unlink name)
+               (fail (if (fx= fa 28) "ERR_OOM" "ERR_IO")
+                     "posix_fallocate failed for the shared-memory ring"))
+             (let ((base (c-mmap 0 nbytes 3 1 fd 0)))
+               (if (mmap-failed? base)
+                 (progn (c-close fd) (c-shm-unlink name) (fail "ERR_IO" "mmap failed"))
+                 (progn
+                   (rt/rt-memset base 0 (RING-HDR))
+                   (write-u32! base 4 1)
+                   (ffi-write-i64 base 8 slots)
+                   (ffi-write-i64 base 16 chunk)
+                   (ffi-write-i64 base 24 nbytes)
+                   (ffi-atomic-store-rel-i64! base 32 0)
+                   (ffi-atomic-store-rel-i64! base 40 0)
+                   (ffi-atomic-fence!)
+                   (write-u32! base 0 (RING-MAGIC))
+                   (ffi-atomic-fence!)
+                   (ring-unmap! base fd nbytes)
+                   (rt/ok-val nbytes))))))))))
+
+  ;; Validate a mapped segment's header and counters before trusting any field.
+  (def- ring-validate ((base i64) (fd i64) (nbytes i64)) -> (pair sym any) !ffi
+    (let* ((slots (fx-in (read-i64-exact base 8) 2 4096))
+           (chunk (fx-in (read-i64-exact base 16) 8 16777216))
+           (head (ffi-atomic-load-acq-i64 base 32))
+           (tail (ffi-atomic-load-acq-i64 base 40)))
+      (if (and (fixnump head) (fixnump tail) (fx>= slots 0) (fx>= chunk 0)
+               (fx= (ffi-read-u32 base 0) (RING-MAGIC))
+               (fx= (ffi-read-u32 base 4) 1)
+               (ring-geometry? slots chunk)
+               (= (read-i64-exact base 24) nbytes)
+               (fx= (ring-bytes slots chunk) nbytes)
+               (fx>= head 0) (fx>= tail head) (fx<= (fx- tail head) slots))
+        (rt/ok-val (make-ringmap base fd nbytes slots chunk head tail))
+        (progn (ring-unmap! base fd nbytes) (fail "ERR_FORMAT" "corrupt shared-memory ring header")))))
+
+  ;; Open and map an existing ring; the segment size comes from the file itself.
+  ;; Ownership, privacy, and the size cap all come from one statx before
+  ;; mmap, so a huge sparse file (or a public or foreign one) is refused
+  ;; while it's still just a descriptor, never a mapping.
+  (def- ring-open ((name str)) -> (pair sym any) !ffi
+    (let ((fd (c-shm-open name 2 0)))
+      (if (fx< fd 0)
+        (fail "ERR_NOT_FOUND" "shared-memory ring does not exist")
+        (let ((info (ring-file-info fd)))
+          (cond
+            ((not (ring-info-ok? info))
+             (progn (c-close fd)
+                    (fail "ERR_IO" "shared-memory ring is not a private file owned by this user")))
+            ((< (car info) (RING-HDR))
+             (progn (c-close fd) (fail "ERR_FORMAT" "shared-memory ring is too small")))
+            ((> (car info) (MAX-RING-BYTES))
+             (progn (c-close fd) (fail "ERR_FORMAT" "shared-memory ring is too large")))
+            (t
+             (let* ((nbytes (car info))
+                    (base (c-mmap 0 nbytes 3 1 fd 0)))
+               (if (mmap-failed? base)
+                 (progn (c-close fd) (fail "ERR_IO" "mmap failed"))
+                 (ring-validate base fd nbytes)))))))))
+
+  ;; Byte offset of the slot holding absolute counter pos.
+  (def- slot-off ((ring RingMap) (pos i64)) -> i64
+    (fx+ (RING-HDR)
+         (fx* (fxmod pos (ringmap-slots ring)) (fx+ (FRAME-HDR) (ringmap-chunk ring)))))
+
+  ;; Chunks one message needs; an empty tensor still travels as one frame.
+  (def- chunk-count ((total i64) (chunk i64)) -> i64
+    (if (fx= total 0) 1 (fx/ (fx+ total (fx- chunk 1)) chunk)))
+
+  ;; Payload bytes in chunk k of a message.
+  (def- chunk-len ((total i64) (chunk i64) (k i64)) -> i64
+    (let ((left (fx- total (fx* k chunk))))
+      (cond ((fx< left 0) 0) ((fx> left chunk) chunk) (t left))))
+
+  ;; CRC32 over a frame's header prefix and its payload.
+  (def- frame-crc ((base i64) (off i64) (payload i64)) -> i64 !ffi
+    (ffi-crc32 (fx+ base (fx+ off (FRAME-HDR))) payload
+               (ffi-crc32 (fx+ base off) 56 0)))
+
+  ;; Write chunk k of a message into its slot, header first and CRC last.
+  (def- ring-write-chunk! ((ring RingMap) (slot rt/TensorSlot) (tail i64) (count i64) (k i64)) -> i64 !ffi
+    (let* ((base (ringmap-base ring))
+           (chunk (ringmap-chunk ring))
+           (total (rt/tensorslot-nbytes slot))
+           (off (slot-off ring (fx+ tail k)))
+           (payload (chunk-len total chunk k)))
+      (rt/rt-memset (fx+ base off) 0 (FRAME-HDR))
+      (write-u32! base off (FRAME-MAGIC))
+      (write-u32! base (fx+ off 4) 1)
+      (ffi-write-i64 base (fx+ off 8) (fx+ tail k))
+      (ffi-write-i64 base (fx+ off 16) k)
+      (ffi-write-i64 base (fx+ off 24) count)
+      (ffi-write-i64 base (fx+ off 32) total)
+      (ffi-write-i64 base (fx+ off 40) payload)
+      (ffi-write-i64 base (fx+ off 48) (rt/tensorslot-dtype slot))
+      (rt/rt-memcpy (fx+ base (fx+ off (FRAME-HDR)))
+                    (fx+ (rt/tensorslot-host-ptr slot) (fx* k chunk)) payload)
+      (write-u32! base (fx+ off 56) (frame-crc base off payload))
+      0))
+
+  ;; Write every chunk of a message.
+  (def- ring-write-all! ((ring RingMap) (slot rt/TensorSlot) (tail i64) (count i64) (k i64)) -> i64 !ffi
+    (if (fx>= k count)
+      0
+      (progn
+        (ring-write-chunk! ring slot tail count k)
+        (ring-write-all! ring slot tail count (fx+ k 1)))))
+
+  ;; Send one whole tensor or nothing: a message that does not fit waits as ERR_AGAIN.
+  (def- ring-send ((ring RingMap) (slot rt/TensorSlot)) -> (pair sym any) !ffi
+    (let* ((count (chunk-count (rt/tensorslot-nbytes slot) (ringmap-chunk ring)))
+           (used (fx- (ringmap-tail ring) (ringmap-head ring))))
+      (cond
+        ((rt/tensorslot-is-cuda slot) (fail "ERR_INVALID_ARG" "ring needs a host tensor"))
+        ((fx> count (ringmap-slots ring)) (fail "ERR_TOO_LARGE" "tensor exceeds ring capacity"))
+        ;; Counters stop at 2^60 - 1. Checking the room that's left, before
+        ;; any frame or tail store, keeps tail + count from wrapping a
+        ;; fixnum negative; receiving needs no twin check, because head +
+        ;; count can't pass a tail that already validated inside the range.
+        ((fx> count (fx- (MAX-RING-COUNTER) (ringmap-tail ring)))
+         (fail "ERR_RANGE" "shared-memory ring counters are exhausted"))
+        ((fx> count (fx- (ringmap-slots ring) used)) (fail "ERR_AGAIN" "shared-memory ring is full"))
+        (t
+         (progn
+           (ring-write-all! ring slot (ringmap-tail ring) count 0)
+           (ffi-atomic-store-rel-i64! (ringmap-base ring) 40 (fx+ (ringmap-tail ring) count))
+           (rt/ok-val (ringmap-tail ring)))))))
+
+  ;; Bytes one frame occupies, in the ring and in the consumer's private copy.
+  (def- frame-stride ((ring RingMap)) -> i64
+    (fx+ (FRAME-HDR) (ringmap-chunk ring)))
+
+  ;; Validate chunk k of the private copy against the message the first frame
+  ;; announced, CRC included. The copy lays frames out back to back, so k
+  ;; alone finds each one and no shared byte is read a second time.
+  (def- ring-check-chunk ((ring RingMap) (base i64) (head i64) (count i64) (total i64) (dt i64) (k i64)) -> bool !ffi
+    (let* ((off (fx* k (frame-stride ring)))
+           (payload (chunk-len total (ringmap-chunk ring) k)))
+      (and (fx= (ffi-read-u32 base off) (FRAME-MAGIC))
+           (fx= (ffi-read-u32 base (fx+ off 4)) 1)
+           (= (read-i64-exact base (fx+ off 8)) (fx+ head k))
+           (= (read-i64-exact base (fx+ off 16)) k)
+           (= (read-i64-exact base (fx+ off 24)) count)
+           (= (read-i64-exact base (fx+ off 32)) total)
+           (= (read-i64-exact base (fx+ off 40)) payload)
+           (= (read-i64-exact base (fx+ off 48)) dt)
+           (fx= (ffi-read-u32 base (fx+ off 60)) 0)
+           (fx= (ffi-read-u32 base (fx+ off 56)) (frame-crc base off payload)))))
+
+  ;; Validate every chunk of the private copy before anything is delivered.
+  (def- ring-check-all ((ring RingMap) (base i64) (head i64) (count i64) (total i64) (dt i64) (k i64)) -> bool !ffi
+    (cond
+      ((fx>= k count) t)
+      ((ring-check-chunk ring base head count total dt k)
+       (ring-check-all ring base head count total dt (fx+ k 1)))
+      (t nil)))
+
+  ;; Copy count whole frames out of shared memory, back to back. This is the
+  ;; only pass that touches the segment, and it runs before any checksum, so
+  ;; the bytes that get verified are exactly the bytes that get delivered.
+  (def- ring-copy-frames! ((ring RingMap) (dst i64) (head i64) (count i64) (k i64)) -> i64 !ffi
+    (if (fx>= k count)
+      0
+      (progn
+        (rt/rt-memcpy (fx+ dst (fx* k (frame-stride ring)))
+                      (fx+ (ringmap-base ring) (slot-off ring (fx+ head k)))
+                      (frame-stride ring))
+        (ring-copy-frames! ring dst head count (fx+ k 1)))))
+
+  ;; Copy validated payloads from the private copy into the destination tensor.
+  (def- ring-read-all! ((ring RingMap) (slot rt/TensorSlot) (src i64) (count i64) (k i64)) -> i64 !ffi
+    (if (fx>= k count)
+      0
+      (let ((chunk (ringmap-chunk ring)))
+        (rt/rt-memcpy (fx+ (rt/tensorslot-host-ptr slot) (fx* k chunk))
+                      (fx+ src (fx+ (fx* k (frame-stride ring)) (FRAME-HDR)))
+                      (chunk-len (rt/tensorslot-nbytes slot) chunk k))
+        (ring-read-all! ring slot src count (fx+ k 1)))))
+
+  ;; Judge and deliver one privately copied message. A corrupt or mismatched
+  ;; message stays queued, because head only moves after the copy lands.
+  (def- ring-recv-copied ((ring RingMap) (slot rt/TensorSlot) (src i64) (head i64) (count i64) (total i64) (dt i64)) -> (pair sym any) !ffi
+    (cond
+      ((not (ring-check-all ring src head count total dt 0))
+       (fail "ERR_FORMAT" "corrupt shared-memory ring frame"))
+      ((or (not (fx= dt (rt/tensorslot-dtype slot)))
+           (not (fx= total (rt/tensorslot-nbytes slot))))
+       (fail "ERR_INVALID_ARG" "queued tensor does not match the destination"))
+      (t
+       (progn
+         (ring-read-all! ring slot src count 0)
+         (ffi-atomic-store-rel-i64! (ringmap-base ring) 32 (fx+ head count))
+         (rt/ok-val head)))))
+
+  ;; Receive one message. Even the first header is copied out before its
+  ;; bounds are read, and the full private copy is then checked against that
+  ;; announcement, so shared memory changing underneath either step shows up
+  ;; as corruption instead of reaching the caller.
+  (def- ring-recv ((ring RingMap) (slot rt/TensorSlot)) -> (pair sym any) !ffi
+    (let* ((head (ringmap-head ring))
+           (avail (fx- (ringmap-tail ring) head)))
+      (cond
+        ((rt/tensorslot-is-cuda slot) (fail "ERR_INVALID_ARG" "ring needs a host tensor"))
+        ((fx= avail 0) (fail "ERR_AGAIN" "shared-memory ring is empty"))
+        (t
+         (let ((hdr (alloc-bytes (FRAME-HDR))))
+           (if (fx= hdr 0)
+             (fail "ERR_OOM" "ring staging allocation failed")
+             (let* ((base (ringmap-base ring))
+                    (off (slot-off ring head))
+                    (copied (progn (rt/rt-memcpy hdr (fx+ base off) (FRAME-HDR)) 0))
+                    ;; Bounds first, fixnums second. A queued message can't hold
+                    ;; more chunks than the ring has slots or more bytes than
+                    ;; those slots carry, and dtype codes stop at 9; anything
+                    ;; wider, I64_MAX included, is simply a corrupt frame.
+                    (count (fx-in (read-i64-exact hdr 24) 0 (ringmap-slots ring)))
+                    (total (fx-in (read-i64-exact hdr 32) 0
+                                  (fx* (ringmap-slots ring) (ringmap-chunk ring))))
+                    (dt (fx-in (read-i64-exact hdr 48) 0 9)))
+               (c-free hdr)
+               (cond
+                 ((or (fx< count 1) (fx> count avail) (fx< total 0)
+                      (not (fx= count (chunk-count total (ringmap-chunk ring))))
+                      (fx< (rt/dtype-size dt) 0))
+                  (fail "ERR_FORMAT" "corrupt shared-memory ring frame"))
+                 (t
+                  (let ((src (alloc-bytes (fx* count (frame-stride ring)))))
+                    (if (fx= src 0)
+                      (fail "ERR_OOM" "ring staging allocation failed")
+                      (let* ((moved (ring-copy-frames! ring src head count 0))
+                             (out (ring-recv-copied ring slot src head count total dt)))
+                        (c-free src)
+                        out))))))))))))
+
+  ;; Ring create handler with geometry checked before any segment exists.
+  (def- h-ring-create ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (let ((name (arg-str-or args 0))
+          (slots (arg-i64-or args 1 -1))
+          (chunk (arg-i64-or args 2 -1)))
+      (cond
+        ((not (fx= (length args) 3)) (fail "ERR_INVALID_ARG" "DIST_SHM_RING_CREATE needs name slots chunk_bytes"))
+        ((not (ring-name? name)) (fail "ERR_INVALID_ARG" "ring name must look like /plain-name"))
+        ((not (ring-geometry? slots chunk)) (fail "ERR_INVALID_ARG" "ring geometry out of range"))
+        (t (ring-create name slots chunk)))))
+
+  ;; Shared send/recv entry: resolve the tensor, map the ring, always unmap.
+  (def- h-ring-io ((st rt/RtState) (args (list str)) (sending bool)) -> (pair sym any) !ffi
+    (let ((name (arg-str-or args 0)))
+      (cond
+        ((not (fx= (length args) 2)) (fail "ERR_INVALID_ARG" "ring verb needs name tensor"))
+        ((not (ring-name? name)) (fail "ERR_INVALID_ARG" "ring name must look like /plain-name"))
+        (t
+         (let ((rt-slot (rt/arg-tensor st args 1 "tensor")))
+           (if (eq (car rt-slot) 'err)
+             rt-slot
+             (let ((rr (ring-open name)))
+               (if (eq (car rr) 'err)
+                 rr
+                 (let* ((ring (cdr rr))
+                        (out (if sending
+                               (ring-send ring (cdr rt-slot))
+                               (ring-recv ring (cdr rt-slot)))))
+                   (ring-unmap! (ringmap-base ring) (ringmap-fd ring) (ringmap-nbytes ring))
+                   out)))))))))
+
+  ;; Ring close handler: unlink unconditionally so corrupt rings still clean up.
+  (def- h-ring-close ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (let ((name (arg-str-or args 0)))
+      (cond
+        ((not (fx= (length args) 1)) (fail "ERR_INVALID_ARG" "DIST_SHM_RING_CLOSE needs name"))
+        ((not (ring-name? name)) (fail "ERR_INVALID_ARG" "ring name must look like /plain-name"))
+        ((fx= (c-shm-unlink name) 0) (rt/ok-val 0))
+        ((fx= (errno-now) 2) (fail "ERR_NOT_FOUND" "shared-memory ring does not exist"))
+        (t (fail "ERR_IO" "shm_unlink failed")))))
+
+  ;; Fetch the u8 tensor a wire header lives in, with room for the whole header.
+  (def- wire-tensor ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (let ((r (rt/arg-tensor st args 0 "tensor")))
+      (if (eq (car r) 'err)
+        r
+        (let ((s (cdr r)))
+          (cond
+            ((rt/tensorslot-is-cuda s) (fail "ERR_INVALID_ARG" "wire header needs a host tensor"))
+            ((not (fx= (rt/tensorslot-dtype s) 9)) (fail "ERR_DTYPE" "wire header tensor must be u8"))
+            ((fx< (rt/tensorslot-nbytes s) (WIRE-HDR)) (fail "ERR_SHAPE" "wire header tensor is too small"))
+            (t r))))))
+
+  ;; Encode one header: magic, version, size, flags, payload, frame, seq, stream, CRC32.
+  (def- h-wire-encode ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (let ((flags (arg-i64-or args 1 -1))
+          (seq (arg-i64-or args 2 -1))
+          (payload (arg-i64-or args 3 -1))
+          (stream (arg-i64-or args 4 -1)))
+      (cond
+        ((not (fx= (length args) 5))
+         (fail "ERR_INVALID_ARG" "DW_WIRE_ENCODE_HDR needs tensor flags seq payload_bytes stream"))
+        ((or (fx< flags 0) (fx> flags 15)) (fail "ERR_INVALID_ARG" "unknown wire header flags"))
+        ((fx< seq 0) (fail "ERR_INVALID_ARG" "wire sequence must not be negative"))
+        ((or (fx< payload 0) (fx> payload 1099511627776))
+         (fail "ERR_INVALID_ARG" "wire payload length out of range"))
+        ((fx< stream 0) (fail "ERR_INVALID_ARG" "wire stream must not be negative"))
+        (t
+         (let ((r (wire-tensor st args)))
+           (if (eq (car r) 'err)
+             r
+             (let ((p (rt/tensorslot-host-ptr (cdr r))))
+               (rt/rt-memset p 0 (WIRE-HDR))
+               (write-u32! p 0 (WIRE-MAGIC))
+               (write-u32! p 4 1)
+               (write-u32! p 8 (WIRE-HDR))
+               (write-u32! p 12 flags)
+               (ffi-write-i64 p 16 payload)
+               (ffi-write-i64 p 24 (fx+ (WIRE-HDR) payload))
+               (ffi-write-i64 p 32 seq)
+               (ffi-write-i64 p 40 stream)
+               (write-u32! p 56 (ffi-crc32 p 56 0))
+               (rt/ok-val (WIRE-HDR)))))))))
+
+  ;; Decode one header, rejecting corruption before any field reaches the caller.
+  (def- wire-decode ((p i64)) -> (pair sym any) !ffi
+    (let* ((flags (ffi-read-u32 p 12))
+           (payload (fx-in (read-i64-exact p 16) 0 1099511627776))
+           (frame (read-i64-exact p 24))
+           ;; Sequence and stream keep their full i64 width, because a peer
+           ;; may legitimately count past the fixnum range; they're reported
+           ;; exactly rather than narrowed or trapped on.
+           (seq (read-i64-exact p 32))
+           (stream (read-i64-exact p 40)))
+      (if (and (fx= (ffi-read-u32 p 0) (WIRE-MAGIC))
+               (fx= (ffi-read-u32 p 4) 1)
+               (fx= (ffi-read-u32 p 8) (WIRE-HDR))
+               (= (read-i64-exact p 48) 0)
+               (fx= (ffi-read-u32 p 60) 0)
+               (fx<= flags 15)
+               (fx>= payload 0)
+               (= frame (fx+ (WIRE-HDR) payload))
+               (>= seq 0) (>= stream 0)
+               (fx= (ffi-read-u32 p 56) (ffi-crc32 p 56 0)))
+        (rt/ok-val (cat "version=1 flags=" (str flags) " seq=" (str seq)
+                        " payload=" (str payload) " frame=" (str frame)
+                        " stream=" (str stream)))
+        (fail "ERR_FORMAT" "corrupt stream wire header"))))
+
+  ;; Wire decode handler.
+  (def- h-wire-decode ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (if (not (fx= (length args) 1))
+      (fail "ERR_INVALID_ARG" "DW_WIRE_DECODE_HDR needs tensor")
+      (let ((r (wire-tensor st args)))
+        (if (eq (car r) 'err)
+          r
+          (wire-decode (rt/tensorslot-host-ptr (cdr r)))))))
+
+  ;; Allreduce handler in the Frozen Contract v1 shape.
+  (def- h-allreduce ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (h-reduction st args 0))
+
+  ;; Reduce handler in the Frozen Contract v1 shape.
+  (def- h-reduce ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (h-reduction st args 1))
+
+  ;; Reduce-scatter handler in the Frozen Contract v1 shape.
+  (def- h-reduce-scatter ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (h-reduction st args 2))
+
+  ;; Ring send handler in the Frozen Contract v1 shape.
+  (def- h-ring-send ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (h-ring-io st args t))
+
+  ;; Ring receive handler in the Frozen Contract v1 shape.
+  (def- h-ring-recv ((st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+    (h-ring-io st args nil))
+
+  ;; Register every distributed host verb and return the extended registry.
+  (def register-dist-host-verbs! ((reg rt/VerbRegistry)) -> rt/VerbRegistry (!ffi !dyn)
+    (let* ((r1 (rt/verb-register! reg "DIST_HOST_ALLREDUCE" h-allreduce))
+           (r2 (rt/verb-register! r1 "DIST_HOST_REDUCE" h-reduce))
+           (r3 (rt/verb-register! r2 "DIST_HOST_BROADCAST" h-broadcast))
+           (r4 (rt/verb-register! r3 "DIST_HOST_ALLGATHER" h-allgather))
+           (r5 (rt/verb-register! r4 "DIST_HOST_REDUCE_SCATTER" h-reduce-scatter))
+           (r6 (rt/verb-register! r5 "DIST_SHM_RING_CREATE" h-ring-create))
+           (r7 (rt/verb-register! r6 "DIST_SHM_RING_SEND" h-ring-send))
+           (r8 (rt/verb-register! r7 "DIST_SHM_RING_RECV" h-ring-recv))
+           (r9 (rt/verb-register! r8 "DIST_SHM_RING_CLOSE" h-ring-close))
+           (r10 (rt/verb-register! r9 "DW_WIRE_ENCODE_HDR" h-wire-encode)))
+      (rt/verb-register! r10 "DW_WIRE_DECODE_HDR" h-wire-decode))))

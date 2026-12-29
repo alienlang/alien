@@ -1,0 +1,2812 @@
+;;; tests/ml/rt_aln/cpu/test_cpu_plan_hybrid.aln -- CPU execution plans and hybrid embedding tables
+;;;
+;;; The plan half captures small tensor verbs defined here, then checks
+;;; replay, rebinding, slot cleanup, validation, and failure unwinding
+;;; against live runtime tensors. The hybrid half drives borrowed and owned
+;;; backing stores through hits, LRU evictions, dirty write-back, flushing,
+;;; and bag pooling, reading the backing tensor directly wherever the point
+;;; is whether a write actually landed. Values are chosen to be exact in f32,
+;;; so every numeric comparison below is an equality check.
+
+(import cpu.rt_iface :as rt)
+(import cpu.plan :as pl)
+(import cpu.hybrid_tbe :as hy)
+(import sh :as sh)
+(import str :as s)
+
+;; The file boundary the legacy-create tests need: a unique directory and
+;; plain byte moves, so no test ever names a fixed path under /tmp.
+(extern-c c-mkdtemp "mkdtemp" ((tmpl c-ptr)) -> c-ptr)
+(extern-c c-open3 "open" ((path c-str) (flags i32) (mode u32)) -> i32)
+(extern-c c-close "close" ((fd i32)) -> i32)
+(extern-c c-pwrite "pwrite" ((fd i32) (buf c-ptr) (n u64) (off i64)) -> i64)
+(extern-c c-pread "pread" ((fd i32) (buf c-ptr) (n u64) (off i64)) -> i64)
+(extern-c c-unlink "unlink" ((path c-str)) -> i32)
+(extern-c c-rmdir "rmdir" ((path c-str)) -> i32)
+(extern-c c-symlink "symlink" ((target c-str) (path c-str)) -> i32)
+(extern-c c-ftruncate "ftruncate" ((fd i32) (len i64)) -> i32)
+(extern-c c-fstat "fstat" ((fd i32) (buf c-ptr)) -> i32)
+(extern-c c-getenv "getenv" ((name c-str)) -> c-ptr)
+(extern-c c-setenv "setenv" ((name c-str) (val c-str) (overwrite i32)) -> i32)
+(extern-c c-fcntl "fcntl" ((fd i32) (cmd i32)) -> i32)
+(extern-c c-getrlimit "getrlimit" ((which i32) (out c-ptr)) -> i32)
+(extern-c c-setrlimit "setrlimit" ((which i32) (lim c-ptr)) -> i32)
+(extern-c c-signal "signal" ((sig i32) (handler c-ptr)) -> c-ptr)
+(extern-c c-sysconf "sysconf" ((name i32)) -> i64)
+(extern-c c-dup "dup" ((fd i32)) -> i32)
+(extern-c c-dup2 "dup2" ((oldfd i32) (newfd i32)) -> i32)
+(extern-c c-getauxval "getauxval" ((ty u64)) -> u64)
+
+;; Record one check in the (passed . failed) counter handle, naming failures.
+(def- check ((h i64) (name str) (good bool)) -> i64 (!ffi !io)
+  (let ((counts (ffi-handle-get h)))
+    (if good
+      (progn (ffi-handle-set h (cons (fx+ (car counts) 1) (cdr counts))) 1)
+      (progn
+        (print (cat "FAIL: " name))
+        (ffi-handle-set h (cons (car counts) (fx+ (cdr counts) 1)))
+        0))))
+
+;; Short dispatch spelling, since the tests speak only in verbs.
+(def- d ((reg rt/VerbRegistry) (st rt/RtState) (verb str) (args (list str))) -> (pair sym any) (!ffi !dyn)
+  (rt/verb-dispatch reg st verb args))
+
+;; Require an ok result and return its value.
+(def- want-ok ((h i64) (name str) (r (pair sym any))) -> any (!ffi !io)
+  (progn
+    (check h name (eq (car r) 'ok))
+    (if (eq (car r) 'ok) (cdr r) 0)))
+
+;; Require an error with exactly this code, and return the whole result.
+(def- want-err ((h i64) (name str) (code str) (r (pair sym any))) -> (pair sym any) (!ffi !io)
+  (progn
+    (check h name (and (eq (car r) 'err) (equal (rt/rterr-code (cdr r)) code)))
+    r))
+
+;; Write f32 values into a fresh tensor of the given shape.
+(def- fill-f32! ((ptr i64) (vals (list f64)) (i i64)) -> i64 !ffi
+  (if (null vals)
+    0
+    (progn
+      (ffi-write-f32 ptr (fx* i 4) (car vals))
+      (fill-f32! ptr (cdr vals) (fx+ i 1)))))
+
+;; Build an f32 tensor from exact values and return its handle.
+(def- f32-tensor ((st rt/RtState) (shape (list i64)) (vals (list f64))) -> i64 !ffi
+  (let ((slot (cdr (rt/rt-tensor-alloc! st 0 shape nil))))
+    (fill-f32! (rt/tensorslot-host-ptr slot) vals 0)
+    (rt/tensorslot-handle slot)))
+
+;; Write i64 values into a fresh tensor.
+(def- fill-i64! ((ptr i64) (vals (list i64)) (i i64)) -> i64 !ffi
+  (if (null vals)
+    0
+    (progn
+      (ffi-write-i64 ptr (fx* i 8) (car vals))
+      (fill-i64! ptr (cdr vals) (fx+ i 1)))))
+
+;; Build an i64 index tensor and return its handle.
+(def- i64-tensor ((st rt/RtState) (vals (list i64))) -> i64 !ffi
+  (let ((slot (cdr (rt/rt-tensor-alloc! st 4 (list (length vals)) nil))))
+    (fill-i64! (rt/tensorslot-host-ptr slot) vals 0)
+    (rt/tensorslot-handle slot)))
+
+;; Write i32 values into a fresh tensor.
+(def- fill-i32! ((ptr i64) (vals (list i64)) (i i64)) -> i64 !ffi
+  (if (null vals)
+    0
+    (progn
+      (ffi-write-i32 ptr (fx* i 4) (car vals))
+      (fill-i32! ptr (cdr vals) (fx+ i 1)))))
+
+;; Build an i32 index tensor and return its handle.
+(def- i32-tensor ((st rt/RtState) (vals (list i64))) -> i64 !ffi
+  (let ((slot (cdr (rt/rt-tensor-alloc! st 2 (list (length vals)) nil))))
+    (fill-i32! (rt/tensorslot-host-ptr slot) vals 0)
+    (rt/tensorslot-handle slot)))
+
+;; Read n f32 elements starting at element offset from a tensor handle.
+(def- read-f32-from ((ptr i64) (i i64) (end i64) (acc (list f64))) -> (list f64) !ffi
+  (if (fx>= i end)
+    (reverse acc)
+    (read-f32-from ptr (fx+ i 1) end (cons (ffi-read-f32 ptr (fx* i 4)) acc))))
+
+;; Read a slice of a live f32 tensor as a list.
+(def- read-f32 ((st rt/RtState) (handle i64) (start i64) (n i64)) -> (list f64) !ffi
+  (let ((slot (cdr (rt/rt-tensor-get st handle))))
+    (read-f32-from (rt/tensorslot-host-ptr slot) start (fx+ start n) (list))))
+
+;; True when a tensor handle still resolves.
+(def- alive-p ((st rt/RtState) (handle i64)) -> bool !ffi
+  (eq (car (rt/rt-tensor-get st handle)) 'ok))
+
+;; Remember a tensor a test verb created, oldest first stays readable later.
+(def- record! ((rec i64) (handle i64)) -> i64 !ffi
+  (progn
+    (ffi-handle-set rec (cons handle (ffi-handle-get rec)))
+    handle))
+
+;; The most recent tensor a test verb created (records are newest first).
+(def- recorded ((rec i64) (i i64)) -> i64 !ffi
+  (if (fx= i 0) (car (ffi-handle-get rec)) (recorded-list (cdr (ffi-handle-get rec)) (fx- i 1))))
+
+;; Nth element of the recorder list.
+(def- recorded-list ((xs (list i64)) (i i64)) -> i64
+  (if (fx= i 0) (car xs) (recorded-list (cdr xs) (fx- i 1))))
+
+;; Elementwise f32 add loop for T_ADD.
+(def- add-loop! ((out i64) (a i64) (b i64) (i i64) (n i64)) -> i64 !ffi
+  (if (fx>= i n)
+    0
+    (progn
+      (ffi-write-f32 out (fx* i 4) (f64+ (ffi-read-f32 a (fx* i 4)) (ffi-read-f32 b (fx* i 4))))
+      (add-loop! out a b (fx+ i 1) n))))
+
+;; Elementwise f32 scale loop for T_SCALE.
+(def- scale-loop! ((out i64) (a i64) (k f64) (i i64) (n i64)) -> i64 !ffi
+  (if (fx>= i n)
+    0
+    (progn
+      (ffi-write-f32 out (fx* i 4) (f64* (ffi-read-f32 a (fx* i 4)) k))
+      (scale-loop! out a k (fx+ i 1) n))))
+
+;; T_ADD a b: a fresh tensor holding the elementwise sum.
+(def- verb-t-add ((rec i64) (st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+  (let* ((a (cdr (rt/arg-tensor st args 0 "a")))
+         (b (cdr (rt/arg-tensor st args 1 "b")))
+         (out (cdr (rt/rt-tensor-alloc! st 0 (rt/tensorslot-shape a) nil))))
+    (add-loop! (rt/tensorslot-host-ptr out) (rt/tensorslot-host-ptr a) (rt/tensorslot-host-ptr b)
+               0 (rt/tensorslot-numel a))
+    (rt/ok-val (record! rec (rt/tensorslot-handle out)))))
+
+;; T_SCALE a k: a fresh scaled tensor, keeping the input shape.
+(def- verb-t-scale ((rec i64) (st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+  (let* ((a (cdr (rt/arg-tensor st args 0 "a")))
+         (k (cdr (rt/arg-f64 args 1 "k")))
+         (out (cdr (rt/rt-tensor-alloc! st 0 (rt/tensorslot-shape a) nil))))
+    (scale-loop! (rt/tensorslot-host-ptr out) (rt/tensorslot-host-ptr a) k 0 (rt/tensorslot-numel a))
+    (rt/ok-val (record! rec (rt/tensorslot-handle out)))))
+
+;; T_FILL n v: a fresh length-n tensor filled with v.
+(def- verb-t-fill ((rec i64) (st rt/RtState) (args (list str))) -> (pair sym any) !ffi
+  (let* ((n (cdr (rt/arg-i64 args 0 "n")))
+         (v (cdr (rt/arg-f64 args 1 "v")))
+         (out (cdr (rt/rt-tensor-alloc! st 0 (list n) nil))))
+    (fill-loop! (rt/tensorslot-host-ptr out) v 0 n)
+    (rt/ok-val (record! rec (rt/tensorslot-handle out)))))
+
+;; Constant fill loop for T_FILL.
+(def- fill-loop! ((ptr i64) (v f64) (i i64) (n i64)) -> i64 !ffi
+  (if (fx>= i n)
+    0
+    (progn
+      (ffi-write-f32 ptr (fx* i 4) v)
+      (fill-loop! ptr v (fx+ i 1) n))))
+
+;; A registry with the test verbs and hybrid tables, plan verbs last so plans
+;; can replay everything registered before them. Returns (registry . recorder).
+;; The store handles are process-wide: every test shares one registry pair
+;; (so the suite fits the 62-handle table), and returning it merely clears
+;; the recorder so each test sees only its own verb-created tensors.
+(def- build-registry () -> (pair rt/VerbRegistry i64) (!ffi !dyn)
+  (let* ((rec (ffi-handle-new (list)))
+         (r1 (rt/verb-register! (rt/verb-registry-new) "T_ADD"
+                                (lambda ((st rt/RtState) (args (list str))) (verb-t-add rec st args))))
+         (r2 (rt/verb-register! r1 "T_SCALE"
+                                (lambda ((st rt/RtState) (args (list str))) (verb-t-scale rec st args))))
+         (r3 (rt/verb-register! r2 "T_FILL"
+                                (lambda ((st rt/RtState) (args (list str))) (verb-t-fill rec st args))))
+         (r4 (rt/verb-register! r3 "T_ALIAS"
+                                (lambda ((st rt/RtState) (args (list str)))
+                                  (rt/ok-val (cdr (rt/arg-i64 args 0 "a"))))))
+         (r5 (rt/verb-register! r4 "T_ECHO"
+                                (lambda ((st rt/RtState) (args (list str))) (rt/ok-val (car args)))))
+         (r6 (rt/verb-register! r5 "T_ECHO_ALL"
+                                (lambda ((st rt/RtState) (args (list str))) (rt/ok-val args))))
+         (r7 (rt/verb-register! r6 "T_LEN"
+                                (lambda ((st rt/RtState) (args (list str)))
+                                  (rt/ok-val (rt/tensorslot-numel (cdr (rt/arg-tensor st args 0 "a")))))))
+         (r8 (rt/verb-register! r7 "T_FAIL"
+                                (lambda ((st rt/RtState) (args (list str)))
+                                  (rt/err-val "ERR_TEST_BOOM" "kaboom"))))
+         (r9 (rt/verb-register! r8 "T_BAD"
+                                (lambda ((st rt/RtState) (args (list str))) (rt/ok-val 0))))
+         (r10 (rt/verb-register-prefix! r9 "T_PREF_"
+                                        (lambda ((st rt/RtState) (args (list str))) (rt/ok-val (car args))))))
+    (cons (pl/register-plan-verbs! (hy/register-hybrid-tbe-verbs! r10)) rec)))
+
+;; The one shared registry pair, built on first use and recorder-reset since.
+(def- make-registry () -> (pair rt/VerbRegistry i64) (!ffi !dyn)
+  (let ((shared (ffi-state-get)))
+    (if (pairp shared)
+      (progn (ffi-handle-set (cdr shared) (list)) shared)
+      (let ((fresh (build-registry)))
+        (ffi-state-set fresh)
+        fresh))))
+
+;; Fetch one integer field of a HYBRID_TBE_STATS text payload.
+(def- field ((m any) (k str)) -> i64
+  (info-int m k))
+
+;; Read one key=value value out of a PLAN_INFO payload, exactly the way a
+;; client does: split on the space that precedes the key, never guess at a
+;; substring that a longer key might contain.
+(def- info-value ((payload any) (k str)) -> str
+  (let* ((text (cat " " payload))
+         (kw (cat " " k "="))
+         (i (string-find text kw 0)))
+    (if (fx< i 0)
+      ""
+      (let* ((start (fx+ i (len kw)))
+             (j (string-find text " " start)))
+        (sub text start (if (fx< j 0) (len text) j))))))
+
+;; One integer PLAN_INFO field, or -1 when the payload doesn't carry it.
+(def- info-int ((payload any) (k str)) -> i64
+  (let ((r (rt/arg-i64 (list (info-value payload k)) 0 k)))
+    (if (eq (car r) 'ok) (cdr r) -1)))
+
+;; Multi-step capture, compile, replay, rebinding, and intermediate cleanup.
+(def- test-plan-replay ((h i64)) -> i64 (!ffi !dyn !io)
+  (let* ((st (rt/rt-state-new 1))
+         (made (make-registry))
+         (reg (car made))
+         (rec (cdr made))
+         (a (f32-tensor st (list 4) (list 1.0 2.0 3.0 4.0)))
+         (b (f32-tensor st (list 4) (list 10.0 20.0 30.0 40.0)))
+         (pid (want-ok h "plan begin" (d reg st "PLAN_BEGIN" (list "2"))))
+         (s0 (want-ok h "add step 0" (d reg st "PLAN_ADD_OP" (list (str pid) "tensor" "T_ADD" "$p0" "$p1"))))
+         (s1 (want-ok h "add step 1" (d reg st "PLAN_ADD_OP" (list (str pid) "tensor" "T_SCALE" "$0" "2"))))
+         (s2 (want-ok h "add escaped literal" (d reg st "PLAN_ADD_OP" (list (str pid) "value" "T_ECHO" "$$p0"))))
+         (q1 (check h "step indices are assigned in order" (equal (list s0 s1 s2) (list 0 1 2))))
+         (before (want-ok h "info before compile" (d reg st "PLAN_INFO" (list (str pid)))))
+         (q2 (check h "building info is key=value wire text"
+                    (and (stringp before) (equal (info-value before "state") "building")
+                         (fx= (info-int before "ops") 3) (fx= (info-int before "cgraph") 0)
+                         (fx= (info-int before "replays") 0) (fx= (info-int before "captures") 0)
+                         (fx= (info-int before "arena_bytes") 0)
+                         (fx= (info-int before "steps") 3) (fx= (info-int before "params") 2))))
+         (early (want-err h "exec before compile refuses" "ERR_INVALID_ARG"
+                          (d reg st "PLAN_EXEC" (list (str pid) (str a) (str b)))))
+         (n (want-ok h "compile with two outputs" (d reg st "PLAN_COMPILE" (list (str pid) "1" "2"))))
+         (q3 (check h "compile reports the step count" (fx= n 3)))
+         (outs (want-ok h "first replay" (d reg st "PLAN_EXEC" (list (str pid) (str a) (str b)))))
+         (q4 (check h "scaled sum is exact" (equal (read-f32 st (car outs) 0 4) (list 22.0 44.0 66.0 88.0))))
+         (q5 (check h "escaped argument stayed literal" (equal (car (cdr outs)) "$p0")))
+         (q6 (check h "the intermediate sum was freed after its last use" (not (alive-p st (recorded rec 1)))))
+         (q7 (check h "the output and both inputs survive" (and (alive-p st (car outs)) (alive-p st a) (alive-p st b))))
+         (c (f32-tensor st (list 4) (list 5.0 5.0 5.0 5.0)))
+         (e (f32-tensor st (list 4) (list 1.0 1.0 1.0 1.0)))
+         (outs2 (want-ok h "rebound replay" (d reg st "PLAN_EXEC" (list (str pid) (str c) (str e)))))
+         (q8 (check h "rebinding changes the result, not the plan"
+                    (equal (read-f32 st (car outs2) 0 4) (list 12.0 12.0 12.0 12.0))))
+         (info (want-ok h "info after two runs" (d reg st "PLAN_INFO" (list (str pid)))))
+         (q9 (check h "compiled info and counters parse from the wire"
+                    (and (stringp info) (fx= (info-int info "ops") 3)
+                         (fx= (info-int info "cgraph") 0) (fx= (info-int info "replays") 2)
+                         (fx= (info-int info "captures") 0) (fx= (info-int info "cg_patch") 0)
+                         (equal (info-value info "state") "compiled")
+                         (equal (info-value info "outputs") "1,2")
+                         (fx= (info-int info "execs") 2) (fx= (info-int info "failures") 0))))
+         (wrong (want-err h "too few bindings refuse" "ERR_INVALID_ARG"
+                          (d reg st "PLAN_EXEC" (list (str pid) (str a)))))
+         (late (want-err h "a compiled plan is immutable" "ERR_INVALID_ARG"
+                         (d reg st "PLAN_ADD_OP" (list (str pid) "value" "T_ECHO" "x"))))
+         (twice (want-err h "compiling twice refuses" "ERR_INVALID_ARG"
+                          (d reg st "PLAN_COMPILE" (list (str pid)))))
+         (freed (want-ok h "free the plan" (d reg st "PLAN_FREE" (list (str pid)))))
+         (gone (want-err h "a freed plan has no info" "ERR_NOT_FOUND" (d reg st "PLAN_INFO" (list (str pid)))))
+         (gone2 (want-err h "freeing twice refuses" "ERR_NOT_FOUND" (d reg st "PLAN_FREE" (list (str pid)))))
+         (q10 (check h "outputs outlive the plan" (alive-p st (car outs)))))
+    (rt/rt-state-destroy! st)))
+
+;; Default outputs, output order, unused slots, aliases, values, and prefixes.
+(def- test-plan-slots ((h i64)) -> i64 (!ffi !dyn !io)
+  (let* ((st (rt/rt-state-new 1))
+         (made (make-registry))
+         (reg (car made))
+         (rec (cdr made))
+         (a (f32-tensor st (list 3) (list 2.0 4.0 8.0)))
+         (pid (want-ok h "slot plan begins" (d reg st "PLAN_BEGIN" (list "1"))))
+         (s0 (want-ok h "unused fill captured" (d reg st "PLAN_ADD_OP" (list (str pid) "tensor" "T_FILL" "3" "9"))))
+         (s1 (want-ok h "alias captured" (d reg st "PLAN_ADD_OP" (list (str pid) "tensor" "T_ALIAS" "$p0"))))
+         (s2 (want-ok h "scale of alias captured" (d reg st "PLAN_ADD_OP" (list (str pid) "tensor" "T_SCALE" "$1" "0.5"))))
+         (n (want-ok h "compile keeps the alias too" (d reg st "PLAN_COMPILE" (list (str pid) "2" "1"))))
+         (outs (want-ok h "slot replay" (d reg st "PLAN_EXEC" (list (str pid) (str a)))))
+         (q1 (check h "outputs keep the requested order"
+                    (and (equal (read-f32 st (car outs) 0 3) (list 1.0 2.0 4.0))
+                         (fx= (car (cdr outs)) a))))
+         (q2 (check h "an unread intermediate is freed at once" (not (alive-p st (recorded rec 1)))))
+         (q3 (check h "an aliased input is never freed by the plan" (alive-p st a)))
+         (pid2 (want-ok h "value plan begins" (d reg st "PLAN_BEGIN" (list "1"))))
+         (v0 (want-ok h "length value captured" (d reg st "PLAN_ADD_OP" (list (str pid2) "value" "T_LEN" "$p0"))))
+         (v1 (want-ok h "fill from value captured" (d reg st "PLAN_ADD_OP" (list (str pid2) "tensor" "T_FILL" "$0" "7"))))
+         (v2 (want-ok h "structured value captured" (d reg st "PLAN_ADD_OP" (list (str pid2) "value" "T_ECHO_ALL" "x" "y"))))
+         (v3 (want-ok h "prefix verb captured" (d reg st "PLAN_ADD_OP" (list (str pid2) "value" "T_PREF_HELLO"))))
+         (n2 (want-ok h "value plan compiles" (d reg st "PLAN_COMPILE" (list (str pid2) "1" "2" "3"))))
+         (outs2 (want-ok h "value replay" (d reg st "PLAN_EXEC" (list (str pid2) (str a)))))
+         (q4 (check h "a numeric value feeds a later step"
+                    (equal (read-f32 st (car outs2) 0 3) (list 7.0 7.0 7.0))))
+         (q5 (check h "structured values can leave as outputs" (equal (car (cdr outs2)) (list "x" "y"))))
+         (q6 (check h "prefix handlers replay through the registry"
+                    (equal (car (cdr (cdr outs2))) "T_PREF_HELLO")))
+         (pid3 (want-ok h "default-output plan begins" (d reg st "PLAN_BEGIN" (list "0"))))
+         (w0 (want-ok h "only step captured" (d reg st "PLAN_ADD_OP" (list (str pid3) "tensor" "T_FILL" "2" "3"))))
+         (n3 (want-ok h "compile without outputs" (d reg st "PLAN_COMPILE" (list (str pid3)))))
+         (outs3 (want-ok h "default output replay" (d reg st "PLAN_EXEC" (list (str pid3)))))
+         (q7 (check h "the last step is the default output"
+                    (equal (read-f32 st (car outs3) 0 2) (list 3.0 3.0))))
+         (pid4 (want-ok h "empty plan begins" (d reg st "PLAN_BEGIN" (list "0"))))
+         (n4 (want-ok h "empty plan compiles" (d reg st "PLAN_COMPILE" (list (str pid4)))))
+         (outs4 (want-ok h "empty plan replays" (d reg st "PLAN_EXEC" (list (str pid4)))))
+         (q8 (check h "an empty plan returns no outputs" (null outs4)))
+         (pid5 (want-ok h "aliased intermediate plan begins" (d reg st "PLAN_BEGIN" (list "0"))))
+         (z0 (want-ok h "owned fill captured" (d reg st "PLAN_ADD_OP" (list (str pid5) "tensor" "T_FILL" "2" "6"))))
+         (z1 (want-ok h "alias of the fill captured" (d reg st "PLAN_ADD_OP" (list (str pid5) "tensor" "T_ALIAS" "$0"))))
+         (z2 (want-ok h "consumer of the alias captured" (d reg st "PLAN_ADD_OP" (list (str pid5) "tensor" "T_SCALE" "$1" "2"))))
+         (n5 (want-ok h "aliased intermediate compiles" (d reg st "PLAN_COMPILE" (list (str pid5)))))
+         (outs5 (want-ok h "aliased intermediate replays" (d reg st "PLAN_EXEC" (list (str pid5)))))
+         (q9 (check h "an alias keeps its tensor alive past the original slot"
+                    (equal (read-f32 st (car outs5) 0 2) (list 12.0 12.0))))
+         (q10 (check h "the last alias still frees the intermediate" (not (alive-p st (recorded rec 1)))))
+         (pid6 (want-ok h "alias output plan begins" (d reg st "PLAN_BEGIN" (list "0"))))
+         (w1 (want-ok h "owned fill again" (d reg st "PLAN_ADD_OP" (list (str pid6) "tensor" "T_FILL" "2" "8"))))
+         (w2 (want-ok h "alias becomes the output" (d reg st "PLAN_ADD_OP" (list (str pid6) "tensor" "T_ALIAS" "$0"))))
+         (n6 (want-ok h "alias output compiles" (d reg st "PLAN_COMPILE" (list (str pid6)))))
+         (outs6 (want-ok h "alias output replays" (d reg st "PLAN_EXEC" (list (str pid6)))))
+         (q11 (check h "ownership follows an alias out of the plan"
+                     (and (alive-p st (car outs6)) (equal (read-f32 st (car outs6) 0 2) (list 8.0 8.0)))))
+         (pid7 (want-ok h "effects-only plan begins" (d reg st "PLAN_BEGIN" (list "0"))))
+         (x0 (want-ok h "discarded fill captured" (d reg st "PLAN_ADD_OP" (list (str pid7) "tensor" "T_FILL" "2" "1"))))
+         (n7 (want-ok h "compile asking for no outputs" (d reg st "PLAN_COMPILE" (list (str pid7) "-"))))
+         (outs7 (want-ok h "effects-only replay" (d reg st "PLAN_EXEC" (list (str pid7)))))
+         (q12 (check h "no outputs means every intermediate is cleaned up"
+                     (and (null outs7) (not (alive-p st (recorded rec 0)))))))
+    (rt/rt-state-destroy! st)))
+
+;; A mid-plan failure keeps its code, names its step, and unwinds owned tensors.
+(def- test-plan-failure ((h i64)) -> i64 (!ffi !dyn !io)
+  (let* ((st (rt/rt-state-new 1))
+         (made (make-registry))
+         (reg (car made))
+         (rec (cdr made))
+         (a (f32-tensor st (list 2) (list 1.0 2.0)))
+         (b (f32-tensor st (list 2) (list 3.0 4.0)))
+         (pid (want-ok h "failing plan begins" (d reg st "PLAN_BEGIN" (list "2"))))
+         (s0 (want-ok h "sum captured" (d reg st "PLAN_ADD_OP" (list (str pid) "tensor" "T_ADD" "$p0" "$p1"))))
+         (s1 (want-ok h "kept fill captured" (d reg st "PLAN_ADD_OP" (list (str pid) "tensor" "T_FILL" "2" "5"))))
+         (s2 (want-ok h "failure captured" (d reg st "PLAN_ADD_OP" (list (str pid) "value" "T_FAIL" "$0"))))
+         (s3 (want-ok h "unreached step captured" (d reg st "PLAN_ADD_OP" (list (str pid) "tensor" "T_SCALE" "$1" "2"))))
+         (n (want-ok h "failing plan compiles" (d reg st "PLAN_COMPILE" (list (str pid) "1" "3"))))
+         (r (want-err h "the verb's error code propagates" "ERR_TEST_BOOM"
+                      (d reg st "PLAN_EXEC" (list (str pid) (str a) (str b)))))
+         (q1 (check h "the message names the failing step"
+                    (and (fx>= (string-find (rt/rterr-msg (cdr r)) "step 2" 0) 0)
+                         (fx>= (string-find (rt/rterr-msg (cdr r)) "kaboom" 0) 0))))
+         (q2 (check h "the live intermediate was unwound" (not (alive-p st (recorded rec 1)))))
+         (q3 (check h "even the would-be output was unwound" (not (alive-p st (recorded rec 0)))))
+         (q4 (check h "the caller's inputs survive a failure" (and (alive-p st a) (alive-p st b))))
+         (info (want-ok h "failure info" (d reg st "PLAN_INFO" (list (str pid)))))
+         (q5 (check h "the failure is counted, the success isn't"
+                    (and (fx= (info-int info "failures") 1) (fx= (info-int info "execs") 0) (fx= (info-int info "replays") 0))))
+         (pid2 (want-ok h "unknown-verb plan begins" (d reg st "PLAN_BEGIN" (list "0"))))
+         (u0 (want-ok h "unknown verb captured" (d reg st "PLAN_ADD_OP" (list (str pid2) "value" "T_NOPE"))))
+         (n2 (want-ok h "unknown verb still compiles for prefixes" (d reg st "PLAN_COMPILE" (list (str pid2)))))
+         (u (want-err h "unknown verbs fail at replay" "ERR_UNKNOWN_VERB"
+                      (d reg st "PLAN_EXEC" (list (str pid2)))))
+         (pid3 (want-ok h "bad-tensor plan begins" (d reg st "PLAN_BEGIN" (list "0"))))
+         (x0 (want-ok h "bad tensor captured" (d reg st "PLAN_ADD_OP" (list (str pid3) "tensor" "T_BAD"))))
+         (n3 (want-ok h "bad-tensor plan compiles" (d reg st "PLAN_COMPILE" (list (str pid3)))))
+         (x (want-err h "a dead handle can't pose as a tensor result" "ERR_INVALID_ARG"
+                      (d reg st "PLAN_EXEC" (list (str pid3)))))
+         (pid4 (want-ok h "structured-feed plan begins" (d reg st "PLAN_BEGIN" (list "0"))))
+         (y0 (want-ok h "list value captured" (d reg st "PLAN_ADD_OP" (list (str pid4) "value" "T_ECHO_ALL" "x"))))
+         (y1 (want-ok h "consumer captured" (d reg st "PLAN_ADD_OP" (list (str pid4) "value" "T_ECHO" "$0"))))
+         (n4 (want-ok h "structured-feed plan compiles" (d reg st "PLAN_COMPILE" (list (str pid4)))))
+         (y (want-err h "a list can't travel through an argument" "ERR_INVALID_ARG"
+                      (d reg st "PLAN_EXEC" (list (str pid4))))))
+    (rt/rt-state-destroy! st)))
+
+;; Compile-time graph validation plus the protocol's plain error paths.
+(def- test-plan-validation ((h i64)) -> i64 (!ffi !dyn !io)
+  (let* ((st (rt/rt-state-new 1))
+         (reg (car (make-registry)))
+         (neg (want-err h "negative parameters refuse" "ERR_INVALID_ARG"
+                        (d reg st "PLAN_BEGIN" (list "-1"))))
+         (unknown (want-err h "unknown plan refuses" "ERR_NOT_FOUND"
+                            (d reg st "PLAN_INFO" (list "999"))))
+         (p1 (want-ok h "self-reference plan" (d reg st "PLAN_BEGIN" (list "0"))))
+         (a0 (want-ok h "self reference captured" (d reg st "PLAN_ADD_OP" (list (str p1) "value" "T_ECHO" "$0"))))
+         (c1 (want-err h "a step can't read itself" "ERR_INVALID_ARG" (d reg st "PLAN_COMPILE" (list (str p1)))))
+         (q1 (check h "a failed compile stays in building state"
+                    (equal (info-value (want-ok h "info after bad compile" (d reg st "PLAN_INFO" (list (str p1)))) "state")
+                           "building")))
+         (p2 (want-ok h "forward plan" (d reg st "PLAN_BEGIN" (list "0"))))
+         (b0 (want-ok h "forward reference captured" (d reg st "PLAN_ADD_OP" (list (str p2) "value" "T_ECHO" "$1"))))
+         (b1 (want-ok h "later step captured" (d reg st "PLAN_ADD_OP" (list (str p2) "value" "T_ECHO" "x"))))
+         (c2 (want-err h "forward references refuse" "ERR_INVALID_ARG" (d reg st "PLAN_COMPILE" (list (str p2)))))
+         (p3 (want-ok h "parameter plan" (d reg st "PLAN_BEGIN" (list "1"))))
+         (e0 (want-ok h "undeclared parameter captured" (d reg st "PLAN_ADD_OP" (list (str p3) "value" "T_ECHO" "$p1"))))
+         (c3 (want-err h "undeclared parameters refuse" "ERR_INVALID_ARG" (d reg st "PLAN_COMPILE" (list (str p3)))))
+         (p4 (want-ok h "junk reference plan" (d reg st "PLAN_BEGIN" (list "0"))))
+         (f0 (want-ok h "junk reference captured" (d reg st "PLAN_ADD_OP" (list (str p4) "value" "T_ECHO" "$x"))))
+         (c4 (want-err h "malformed references refuse" "ERR_INVALID_ARG" (d reg st "PLAN_COMPILE" (list (str p4)))))
+         (p5 (want-ok h "recursion plan" (d reg st "PLAN_BEGIN" (list "0"))))
+         (g0 (want-ok h "plan verb captured" (d reg st "PLAN_ADD_OP" (list (str p5) "value" "PLAN_EXEC" "1"))))
+         (c5 (want-err h "plans can't call plan verbs" "ERR_INVALID_ARG" (d reg st "PLAN_COMPILE" (list (str p5)))))
+         (p6 (want-ok h "output plan" (d reg st "PLAN_BEGIN" (list "0"))))
+         (k0 (want-ok h "one step" (d reg st "PLAN_ADD_OP" (list (str p6) "value" "T_ECHO" "x"))))
+         (c6 (want-err h "output out of range refuses" "ERR_INVALID_ARG"
+                       (d reg st "PLAN_COMPILE" (list (str p6) "1"))))
+         (c7 (want-err h "duplicate outputs refuse" "ERR_INVALID_ARG"
+                       (d reg st "PLAN_COMPILE" (list (str p6) "0" "0"))))
+         (kind (want-err h "unknown result kind refuses" "ERR_INVALID_ARG"
+                         (d reg st "PLAN_ADD_OP" (list (str p6) "maybe" "T_ECHO" "x"))))
+         (arity (want-err h "PLAN_BEGIN arity" "ERR_INVALID_ARG" (d reg st "PLAN_BEGIN" (list "1" "2"))))
+         (badid (want-err h "non-numeric plan id" "ERR_INVALID_ARG" (d reg st "PLAN_INFO" (list "zz")))))
+    (rt/rt-state-destroy! st)))
+
+;; Hit/miss accounting, exact LRU order, and dirty write-back on eviction.
+(def- test-hybrid-lru ((h i64)) -> i64 (!ffi !dyn !io)
+  (let* ((st (rt/rt-state-new 1))
+         (reg (car (make-registry)))
+         (backing (f32-tensor st (list 6 3)
+                              (list 1.0 0.0 0.0 0.0 2.0 0.0 0.0 0.0 3.0
+                                    10.0 10.0 10.0 4.0 4.0 4.0 0.5 0.5 0.5)))
+         (tb (want-ok h "table creates over a borrowed backing"
+                      (d reg st "HYBRID_TBE_CREATE" (list "6" "3" "3" (str backing)))))
+         (idx (i64-tensor st (list 0 1 0)))
+         (off (i64-tensor st (list 0 2 3)))
+         (out (want-ok h "sum lookup" (d reg st "HYBRID_TBE_LOOKUP" (list (str tb) (str idx) (str off) "sum"))))
+         (q1 (check h "sum bags are exact"
+                    (equal (read-f32 st out 0 6) (list 1.0 2.0 0.0 1.0 0.0 0.0))))
+         (s1 (want-ok h "stats after first lookup" (d reg st "HYBRID_TBE_STATS" (list (str tb)))))
+         (q2 (check h "a repeated row is one miss then one hit"
+                    (and (fx= (field s1 "hits") 1) (fx= (field s1 "misses") 2)
+                         (fx= (field s1 "cached") 2) (fx= (field s1 "capacity") 3)
+                         (fx= (field s1 "rows") 6) (fx= (field s1 "dim") 3))))
+         (idx2 (i64-tensor st (list 2 3)))
+         (off2 (i64-tensor st (list 0 2 2)))
+         (out2 (want-ok h "mean lookup with an empty bag"
+                        (d reg st "HYBRID_TBE_LOOKUP" (list (str tb) (str idx2) (str off2) "mean"))))
+         (q3 (check h "mean pools and an empty bag is zero"
+                    (equal (read-f32 st out2 0 6) (list 5.0 5.0 6.5 0.0 0.0 0.0))))
+         (s2 (want-ok h "stats after filling the cache" (d reg st "HYBRID_TBE_STATS" (list (str tb)))))
+         (q4 (check h "capacity forced exactly one eviction"
+                    (and (fx= (field s2 "misses") 4) (fx= (field s2 "evictions") 1)
+                         (fx= (field s2 "cached") 3) (fx= (field s2 "writes") 0))))
+         (one (i64-tensor st (list 0)))
+         (out3 (want-ok h "row 0 lookup" (d reg st "HYBRID_TBE_LOOKUP" (list (str tb) (str one) "-" "sum"))))
+         (s3 (want-ok h "stats after row 0" (d reg st "HYBRID_TBE_STATS" (list (str tb)))))
+         (q5 (check h "row 0 survived because rereading made it recent"
+                    (and (fx= (field s3 "hits") 2) (fx= (field s3 "misses") 4))))
+         (one1 (i64-tensor st (list 1)))
+         (out4 (want-ok h "row 1 lookup" (d reg st "HYBRID_TBE_LOOKUP" (list (str tb) (str one1) "-" "sum"))))
+         (s4 (want-ok h "stats after row 1" (d reg st "HYBRID_TBE_STATS" (list (str tb)))))
+         (q6 (check h "row 1 was the evicted least-recent row"
+                    (and (fx= (field s4 "misses") 5) (fx= (field s4 "evictions") 2))))
+         (vals (f32-tensor st (list 1 3) (list 7.0 8.0 9.0)))
+         (upd (want-ok h "set row 1" (d reg st "HYBRID_TBE_UPDATE" (list (str tb) (str one1) (str vals) "set"))))
+         (s5 (want-ok h "stats after update" (d reg st "HYBRID_TBE_STATS" (list (str tb)))))
+         (q7 (check h "the update hit the cache and dirtied one row"
+                    (and (fx= upd 1) (fx= (field s5 "hits") 3) (fx= (field s5 "dirty") 1)
+                         (fx= (field s5 "updates") 1))))
+         (q8 (check h "the backing store still holds the old row"
+                    (equal (read-f32 st backing 3 3) (list 0.0 2.0 0.0))))
+         (idx3 (i64-tensor st (list 4 5 2)))
+         (out5 (want-ok h "lookups that push row 1 out"
+                        (d reg st "HYBRID_TBE_LOOKUP" (list (str tb) (str idx3) "-" "sum"))))
+         (s6 (want-ok h "stats after dirty eviction" (d reg st "HYBRID_TBE_STATS" (list (str tb)))))
+         (q9 (check h "dirty eviction counted one write-back"
+                    (and (fx= (field s6 "misses") 8) (fx= (field s6 "evictions") 5)
+                         (fx= (field s6 "writes") 1) (fx= (field s6 "dirty") 0))))
+         (q10 (check h "the evicted update landed in the backing store"
+                     (equal (read-f32 st backing 3 3) (list 7.0 8.0 9.0))))
+         (out6 (want-ok h "row 1 reloads" (d reg st "HYBRID_TBE_LOOKUP" (list (str tb) (str one1) "-" "sum"))))
+         (q11 (check h "the reloaded row carries the update"
+                     (equal (read-f32 st out6 0 3) (list 7.0 8.0 9.0)))))
+    (rt/rt-state-destroy! st)))
+
+;; Add updates, flushing, explicit eviction, wide bags, and i32 indices.
+(def- test-hybrid-flush ((h i64)) -> i64 (!ffi !dyn !io)
+  (let* ((st (rt/rt-state-new 1))
+         (reg (car (make-registry)))
+         (backing (f32-tensor st (list 4 2) (list 1.0 1.0 2.0 2.0 3.0 3.0 4.0 4.0)))
+         (tb (want-ok h "flush table creates"
+                      (d reg st "HYBRID_TBE_CREATE" (list "4" "2" "2" (str backing)))))
+         (idx (i64-tensor st (list 0 0 1)))
+         (vals (f32-tensor st (list 3 2) (list 10.0 0.0 0.0 20.0 5.0 5.0)))
+         (upd (want-ok h "add updates" (d reg st "HYBRID_TBE_UPDATE" (list (str tb) (str idx) (str vals) "add"))))
+         (s1 (want-ok h "stats after adds" (d reg st "HYBRID_TBE_STATS" (list (str tb)))))
+         (q1 (check h "repeated rows accumulate in order"
+                    (and (fx= upd 3) (fx= (field s1 "updates") 3) (fx= (field s1 "dirty") 2)
+                         (fx= (field s1 "hits") 1) (fx= (field s1 "misses") 2))))
+         (q2 (check h "nothing reached the backing store yet"
+                    (equal (read-f32 st backing 0 4) (list 1.0 1.0 2.0 2.0))))
+         (wrote (want-ok h "flush" (d reg st "HYBRID_TBE_FLUSH" (list (str tb)))))
+         (s2 (want-ok h "stats after flush" (d reg st "HYBRID_TBE_STATS" (list (str tb)))))
+         (q3 (check h "flush wrote both dirty rows and stayed warm"
+                    (and (fx= wrote 2) (fx= (field s2 "dirty") 0) (fx= (field s2 "cached") 2)
+                         (fx= (field s2 "writes") 2) (fx= (field s2 "flushes") 1))))
+         (q4 (check h "the backing store holds the accumulated rows"
+                    (equal (read-f32 st backing 0 4) (list 11.0 21.0 7.0 7.0))))
+         (wrote2 (want-ok h "second flush" (d reg st "HYBRID_TBE_FLUSH" (list (str tb)))))
+         (q5 (check h "a clean flush writes nothing" (fx= wrote2 0)))
+         (ev (want-ok h "evict row 0" (d reg st "HYBRID_TBE_EVICT" (list (str tb) "0"))))
+         (ev2 (want-ok h "evicting an absent row is fine" (d reg st "HYBRID_TBE_EVICT" (list (str tb) "0"))))
+         (q6 (check h "explicit eviction reports what it did" (and (fx= ev 1) (fx= ev2 0))))
+         (evall (want-ok h "evict all" (d reg st "HYBRID_TBE_EVICT" (list (str tb) "all"))))
+         (s3 (want-ok h "stats after evict all" (d reg st "HYBRID_TBE_STATS" (list (str tb)))))
+         (q7 (check h "the cache is empty after evict all"
+                    (and (fx= evall 1) (fx= (field s3 "cached") 0) (fx= (field s3 "evictions") 2))))
+         (wide (i64-tensor st (list 0 1 2 3)))
+         (woff (i64-tensor st (list 0 4)))
+         (out (want-ok h "bag wider than the cache"
+                       (d reg st "HYBRID_TBE_LOOKUP" (list (str tb) (str wide) (str woff) "sum"))))
+         (q8 (check h "a bag wider than the cache still pools every row"
+                    (equal (read-f32 st out 0 2) (list 25.0 35.0))))
+         (idx32 (i32-tensor st (list 3 3)))
+         (off32 (i32-tensor st (list 0 2)))
+         (out32 (want-ok h "i32 indices and offsets"
+                         (d reg st "HYBRID_TBE_LOOKUP" (list (str tb) (str idx32) (str off32) "mean"))))
+         (q9 (check h "i32 mean lookup is exact" (equal (read-f32 st out32 0 2) (list 4.0 4.0))))
+         (none (i64-tensor st (list)))
+         (noff (i64-tensor st (list 0 0)))
+         (out0 (want-ok h "empty lookup"
+                        (d reg st "HYBRID_TBE_LOOKUP" (list (str tb) (str none) (str noff) "mean"))))
+         (q10 (check h "an empty batch returns its zero bag"
+                     (equal (read-f32 st out0 0 2) (list 0.0 0.0)))))
+    (rt/rt-state-destroy! st)))
+
+;; Owned and borrowed backings across flush, discard, and external frees.
+(def- test-hybrid-ownership ((h i64)) -> i64 (!ffi !dyn !io)
+  (let* ((st (rt/rt-state-new 1))
+         (reg (car (make-registry)))
+         (tb (want-ok h "owned table creates" (d reg st "HYBRID_TBE_CREATE" (list "4" "2" "2"))))
+         (idx (i64-tensor st (list 2)))
+         (vals (f32-tensor st (list 1 2) (list 6.0 6.0)))
+         (upd (want-ok h "owned update" (d reg st "HYBRID_TBE_UPDATE" (list (str tb) (str idx) (str vals) "set"))))
+         (out (want-ok h "owned lookup" (d reg st "HYBRID_TBE_LOOKUP" (list (str tb) (str idx) "-" "sum"))))
+         (q1 (check h "an owned table starts zeroed and takes updates"
+                    (equal (read-f32 st out 0 2) (list 6.0 6.0))))
+         (s1 (want-ok h "owned stats" (d reg st "HYBRID_TBE_STATS" (list (str tb)))))
+         (owned-backing (field s1 "backing"))
+         (gone (want-ok h "destroy the owned table" (d reg st "HYBRID_TBE_DESTROY" (list (str tb)))))
+         (q2 (check h "destroying frees a backing the table created" (not (alive-p st owned-backing))))
+         (dead (want-err h "a destroyed table has no stats" "ERR_NOT_FOUND"
+                         (d reg st "HYBRID_TBE_STATS" (list (str tb)))))
+         (backing (f32-tensor st (list 3 2) (list 1.0 1.0 2.0 2.0 3.0 3.0)))
+         (tb2 (want-ok h "borrowed table creates"
+                       (d reg st "HYBRID_TBE_CREATE" (list "3" "2" "2" (str backing)))))
+         (idx0 (i64-tensor st (list 0)))
+         (vals0 (f32-tensor st (list 1 2) (list 9.0 9.0)))
+         (upd2 (want-ok h "dirty the borrowed cache"
+                        (d reg st "HYBRID_TBE_UPDATE" (list (str tb2) (str idx0) (str vals0) "set"))))
+         (dropped (want-ok h "destroy with discard" (d reg st "HYBRID_TBE_DESTROY" (list (str tb2) "discard"))))
+         (q3 (check h "discard keeps the old backing row"
+                    (and (alive-p st backing) (equal (read-f32 st backing 0 2) (list 1.0 1.0)))))
+         (tb3 (want-ok h "the backing can be fronted again"
+                       (d reg st "HYBRID_TBE_CREATE" (list "3" "2" "2" (str backing)))))
+         (upd3 (want-ok h "dirty it again"
+                        (d reg st "HYBRID_TBE_UPDATE" (list (str tb3) (str idx0) (str vals0) "set"))))
+         (closed (want-ok h "destroy flushes by default" (d reg st "HYBRID_TBE_DESTROY" (list (str tb3)))))
+         (q4 (check h "the default destroy wrote the update back"
+                    (and (alive-p st backing) (equal (read-f32 st backing 0 2) (list 9.0 9.0)))))
+         (tb4 (want-ok h "table over a doomed backing"
+                       (d reg st "HYBRID_TBE_CREATE" (list "3" "2" "2" (str backing)))))
+         (freed (rt/rt-tensor-free! st backing))
+         (lost (want-err h "a freed backing refuses lookups" "ERR_NOT_FOUND"
+                         (d reg st "HYBRID_TBE_LOOKUP" (list (str tb4) (str idx0) "-" "sum"))))
+         (lost2 (want-err h "and refuses a flushing destroy" "ERR_NOT_FOUND"
+                          (d reg st "HYBRID_TBE_DESTROY" (list (str tb4)))))
+         (escaped (want-ok h "discard is the way out" (d reg st "HYBRID_TBE_DESTROY" (list (str tb4) "discard")))))
+    (rt/rt-state-destroy! st)))
+
+;; Geometry and batch validation, including that bad batches change nothing.
+(def- test-hybrid-errors ((h i64)) -> i64 (!ffi !dyn !io)
+  (let* ((st (rt/rt-state-new 1))
+         (reg (car (make-registry)))
+         (e1 (want-err h "zero rows refuse" "ERR_INVALID_ARG" (d reg st "HYBRID_TBE_CREATE" (list "0" "2" "1"))))
+         (e2 (want-err h "zero dim refuses" "ERR_INVALID_ARG" (d reg st "HYBRID_TBE_CREATE" (list "4" "0" "1"))))
+         (e3 (want-err h "huge dim refuses" "ERR_INVALID_ARG" (d reg st "HYBRID_TBE_CREATE" (list "4" "9999" "1"))))
+         (e4 (want-err h "cache above rows refuses" "ERR_INVALID_ARG"
+                       (d reg st "HYBRID_TBE_CREATE" (list "4" "2" "5"))))
+         (e5 (want-err h "create arity" "ERR_INVALID_ARG" (d reg st "HYBRID_TBE_CREATE" (list "4" "2"))))
+         (ints (i64-tensor st (list 1 2 3 4 5 6 7 8)))
+         (e6 (want-err h "an integer backing refuses" "ERR_INVALID_ARG"
+                       (d reg st "HYBRID_TBE_CREATE" (list "4" "2" "2" (str ints)))))
+         (small (f32-tensor st (list 3 2) (list 1.0 1.0 2.0 2.0 3.0 3.0)))
+         (e7 (want-err h "a short backing refuses" "ERR_INVALID_ARG"
+                       (d reg st "HYBRID_TBE_CREATE" (list "4" "2" "2" (str small)))))
+         (backing (f32-tensor st (list 4 2) (list 1.0 1.0 2.0 2.0 3.0 3.0 4.0 4.0)))
+         (tb (want-ok h "error table creates"
+                      (d reg st "HYBRID_TBE_CREATE" (list "4" "2" "2" (str backing)))))
+         (e8 (want-err h "two caches can't share a backing" "ERR_INVALID_ARG"
+                       (d reg st "HYBRID_TBE_CREATE" (list "4" "2" "2" (str backing)))))
+         (good (i64-tensor st (list 0 1)))
+         (out (want-ok h "warm the cache" (d reg st "HYBRID_TBE_LOOKUP" (list (str tb) (str good) "-" "sum"))))
+         (before (want-ok h "stats before bad batches" (d reg st "HYBRID_TBE_STATS" (list (str tb)))))
+         (badrow (i64-tensor st (list 0 4)))
+         (e9 (want-err h "a row past the table refuses" "ERR_INVALID_ARG"
+                       (d reg st "HYBRID_TBE_LOOKUP" (list (str tb) (str badrow) "-" "sum"))))
+         (negrow (i64-tensor st (list -1)))
+         (e10 (want-err h "a negative row refuses" "ERR_INVALID_ARG"
+                        (d reg st "HYBRID_TBE_LOOKUP" (list (str tb) (str negrow) "-" "sum"))))
+         (nonmono (i64-tensor st (list 0 2 1)))
+         (three (i64-tensor st (list 0 1 2)))
+         (e11 (want-err h "decreasing offsets refuse" "ERR_INVALID_ARG"
+                        (d reg st "HYBRID_TBE_LOOKUP" (list (str tb) (str three) (str nonmono) "sum"))))
+         (short-off (i64-tensor st (list 0 2)))
+         (e12 (want-err h "offsets must end at the index count" "ERR_INVALID_ARG"
+                        (d reg st "HYBRID_TBE_LOOKUP" (list (str tb) (str three) (str short-off) "sum"))))
+         (late-off (i64-tensor st (list 1 3)))
+         (e13 (want-err h "offsets must start at zero" "ERR_INVALID_ARG"
+                        (d reg st "HYBRID_TBE_LOOKUP" (list (str tb) (str three) (str late-off) "sum"))))
+         (e14 (want-err h "unknown pooling mode refuses" "ERR_INVALID_ARG"
+                        (d reg st "HYBRID_TBE_LOOKUP" (list (str tb) (str good) "-" "max"))))
+         (floats (f32-tensor st (list 2) (list 0.0 1.0)))
+         (e15 (want-err h "float indices refuse" "ERR_INVALID_ARG"
+                        (d reg st "HYBRID_TBE_LOOKUP" (list (str tb) (str floats) "-" "sum"))))
+         (badvals (f32-tensor st (list 3) (list 1.0 2.0 3.0)))
+         (e16 (want-err h "update rows must be dim-wide" "ERR_INVALID_ARG"
+                        (d reg st "HYBRID_TBE_UPDATE" (list (str tb) (str good) (str badvals) "set"))))
+         (vals (f32-tensor st (list 2 2) (list 1.0 1.0 1.0 1.0)))
+         (e17 (want-err h "unknown update mode refuses" "ERR_INVALID_ARG"
+                        (d reg st "HYBRID_TBE_UPDATE" (list (str tb) (str good) (str vals) "mul"))))
+         (e18 (want-err h "evicting past the table refuses" "ERR_INVALID_ARG"
+                        (d reg st "HYBRID_TBE_EVICT" (list (str tb) "4"))))
+         (e19 (want-err h "unknown tables refuse" "ERR_NOT_FOUND" (d reg st "HYBRID_TBE_FLUSH" (list "999"))))
+         (e20 (want-err h "unknown destroy mode refuses" "ERR_INVALID_ARG"
+                        (d reg st "HYBRID_TBE_DESTROY" (list (str tb) "keep"))))
+         (after (want-ok h "stats after bad batches" (d reg st "HYBRID_TBE_STATS" (list (str tb)))))
+         (q1 (check h "bad batches left the cache and counters alone"
+                    (and (fx= (field after "hits") (field before "hits"))
+                         (fx= (field after "misses") (field before "misses"))
+                         (fx= (field after "cached") (field before "cached"))
+                         (fx= (field after "dirty") 0)))))
+    (rt/rt-state-destroy! st)))
+
+;; Deterministic scattered indices for the parity lookup.
+(def- pattern-indices ((i i64) (n i64) (acc (list i64))) -> (list i64)
+  (if (fx>= i n)
+    (reverse acc)
+    (pattern-indices (fx+ i 1) n (cons (mod (fx+ (fx* i 37) 11) 64) acc))))
+
+;; Exact half-integer backing values, varied enough to catch row mixups.
+(def- pattern-values ((i i64) (n i64) (acc (list f64))) -> (list f64)
+  (if (fx>= i n)
+    (reverse acc)
+    (pattern-values (fx+ i 1) n (cons (f64* (f64 (fx- (mod i 17) 8)) 0.5) acc))))
+
+;; Reference sum for one output element, straight from the backing tensor.
+(def- ref-elem ((backing i64) (idx i64) (k i64) (end i64) (j i64) (acc f64)) -> f64 !ffi
+  (if (fx>= k end)
+    acc
+    (let ((row (ffi-read-i64-fx idx (fx* k 8))))
+      (ref-elem backing idx (fx+ k 1) end j
+                (f64+ acc (ffi-read-f32 backing (fx* (fx+ (fx* row 8) j) 4)))))))
+
+;; Check every element of one bag against the reference.
+(def- ref-bag-p ((backing i64) (out i64) (idx i64) (start i64) (end i64) (bag i64) (mean bool) (j i64)) -> bool !ffi
+  (if (fx>= j 8)
+    t
+    (let* ((sum (ref-elem backing idx start end j 0.0))
+           (want (f32-bits->f64 (f64->f32-bits
+                                  (if (and mean (fx> (fx- end start) 0))
+                                    (f64/ sum (f64 (fx- end start)))
+                                    sum)))))
+      (and (f64= (ffi-read-f32 out (fx* (fx+ (fx* bag 8) j) 4)) want)
+           (ref-bag-p backing out idx start end bag mean (fx+ j 1))))))
+
+;; Check every bag of a lookup against the reference.
+(def- ref-bags-p ((backing i64) (out i64) (idx i64) (offs (list i64)) (bag i64) (mean bool)) -> bool !ffi
+  (if (null (cdr offs))
+    t
+    (and (ref-bag-p backing out idx (car offs) (car (cdr offs)) bag mean 0)
+         (ref-bags-p backing out idx (cdr offs) (fx+ bag 1) mean))))
+
+;; Host pointer of a live tensor, for the reference reader.
+(def- ptr-of ((st rt/RtState) (handle i64)) -> i64 !ffi
+  (rt/tensorslot-host-ptr (cdr (rt/rt-tensor-get st handle))))
+
+;; Parity under constant eviction pressure, then a plan that replays a lookup.
+(def- test-hybrid-parity-plan ((h i64)) -> i64 (!ffi !dyn !io)
+  (let* ((st (rt/rt-state-new 1))
+         (reg (car (make-registry)))
+         (backing (f32-tensor st (list 64 8) (pattern-values 0 (fx* 64 8) (list))))
+         (tb (want-ok h "parity table creates"
+                      (d reg st "HYBRID_TBE_CREATE" (list "64" "8" "7" (str backing)))))
+         (idx (i64-tensor st (pattern-indices 0 200 (list))))
+         (off (i64-tensor st (list 0 13 13 100 200)))
+         (out (want-ok h "scattered sum lookup"
+                       (d reg st "HYBRID_TBE_LOOKUP" (list (str tb) (str idx) (str off) "sum"))))
+         (q1 (check h "sum parity holds through hundreds of evictions"
+                    (ref-bags-p (ptr-of st backing) (ptr-of st out) (ptr-of st idx)
+                                (list 0 13 13 100 200) 0 nil)))
+         (rows (i64-tensor st (list 3 17 63)))
+         (vals (f32-tensor st (list 3 8)
+                           (list 1.0 2.0 3.0 4.0 5.0 6.0 7.0 8.0
+                                 -1.0 -2.0 -3.0 -4.0 -5.0 -6.0 -7.0 -8.0
+                                 0.5 0.5 0.5 0.5 0.5 0.5 0.5 0.5)))
+         (upd (want-ok h "scattered updates"
+                       (d reg st "HYBRID_TBE_UPDATE" (list (str tb) (str rows) (str vals) "set"))))
+         (fl (want-ok h "flush before the reference rereads" (d reg st "HYBRID_TBE_FLUSH" (list (str tb)))))
+         (out2 (want-ok h "scattered mean lookup"
+                        (d reg st "HYBRID_TBE_LOOKUP" (list (str tb) (str idx) (str off) "mean"))))
+         (q2 (check h "mean parity holds after updates and a flush"
+                    (ref-bags-p (ptr-of st backing) (ptr-of st out2) (ptr-of st idx)
+                                (list 0 13 13 100 200) 0 t)))
+         (s1 (want-ok h "parity stats" (d reg st "HYBRID_TBE_STATS" (list (str tb)))))
+         (q3 (check h "the small cache really did thrash"
+                    (and (fx> (field s1 "evictions") 100) (fx<= (field s1 "cached") 7))))
+         (pid (want-ok h "integration plan begins" (d reg st "PLAN_BEGIN" (list "2"))))
+         (s0 (want-ok h "hybrid lookup captured as a step"
+                      (d reg st "PLAN_ADD_OP" (list (str pid) "tensor" "HYBRID_TBE_LOOKUP" "$p0" "$p1" "-" "sum"))))
+         (s2 (want-ok h "scale captured after it"
+                      (d reg st "PLAN_ADD_OP" (list (str pid) "tensor" "T_SCALE" "$0" "2"))))
+         (n (want-ok h "integration plan compiles" (d reg st "PLAN_COMPILE" (list (str pid)))))
+         (outs (want-ok h "the plan replays a hybrid lookup"
+                        (d reg st "PLAN_EXEC" (list (str pid) (str tb) (str rows)))))
+         (q4 (check h "the replayed lookup matches the updated rows, scaled"
+                    (equal (read-f32 st (car outs) 0 8) (list 2.0 4.0 6.0 8.0 10.0 12.0 14.0 16.0)))))
+    (rt/rt-state-destroy! st)))
+
+;; Ownership comes from the tensor table, not from argument spelling. A
+;; literal caller handle must survive expiry and failure alike, while a fresh
+;; handle whose number equals a scalar binding must still be cleaned up.
+(def- test-plan-ownership ((h i64)) -> i64 (!ffi !dyn !io)
+  (let* ((st (rt/rt-state-new 1))
+         (made (make-registry))
+         (reg (car made))
+         (rec (cdr made))
+         (a (f32-tensor st (list 2) (list 3.0 5.0)))
+         (pid (want-ok h "literal plan begins" (d reg st "PLAN_BEGIN" (list "0"))))
+         (s0 (want-ok h "literal handle captured"
+                      (d reg st "PLAN_ADD_OP" (list (str pid) "tensor" "T_ALIAS" (str a)))))
+         (s1 (want-ok h "literal consumer captured"
+                      (d reg st "PLAN_ADD_OP" (list (str pid) "tensor" "T_SCALE" "$0" "2"))))
+         (n (want-ok h "literal plan compiles" (d reg st "PLAN_COMPILE" (list (str pid)))))
+         (outs (want-ok h "literal plan replays" (d reg st "PLAN_EXEC" (list (str pid)))))
+         (q1 (check h "a literal caller handle is never freed at expiry"
+                    (and (alive-p st a) (equal (read-f32 st a 0 2) (list 3.0 5.0))
+                         (equal (read-f32 st (car outs) 0 2) (list 6.0 10.0)))))
+         (pid2 (want-ok h "literal failure plan begins" (d reg st "PLAN_BEGIN" (list "0"))))
+         (t0 (want-ok h "literal kept captured"
+                      (d reg st "PLAN_ADD_OP" (list (str pid2) "tensor" "T_ALIAS" (str a)))))
+         (t1 (want-ok h "failure after literal captured"
+                      (d reg st "PLAN_ADD_OP" (list (str pid2) "value" "T_FAIL" "$0"))))
+         (n2 (want-ok h "literal failure compiles" (d reg st "PLAN_COMPILE" (list (str pid2) "0"))))
+         (r (want-err h "literal failure propagates" "ERR_TEST_BOOM"
+                      (d reg st "PLAN_EXEC" (list (str pid2)))))
+         (q2 (check h "a literal caller handle survives failure unwinding too" (alive-p st a))))
+    (rt/rt-state-destroy! st)
+    ;; A fresh state still makes the next handle predictable, even though
+    ;; sessions now claim disjoint handle blocks and none of them has to
+    ;; start at 1: the fixture takes the block's first handle, nothing else
+    ;; allocates a tensor before the replay, and so the plan's first tensor
+    ;; gets the fixture's handle plus one. Binding that number as the scale
+    ;; factor makes the scalar collide with the fresh intermediate, without
+    ;; asking the run to allocate a tensor that large.
+    (let* ((st2 (rt/rt-state-new 1))
+           (keep (f32-tensor st2 (list 1) (list 1.0)))
+           (scalar (fx+ keep 1))
+           (pid3 (want-ok h "scalar plan begins" (d reg st2 "PLAN_BEGIN" (list "1"))))
+           (u0 (want-ok h "scalar-scaled step captured"
+                        (d reg st2 "PLAN_ADD_OP" (list (str pid3) "tensor" "T_SCALE" (str keep) "$p0"))))
+           (u1 (want-ok h "output fill captured"
+                        (d reg st2 "PLAN_ADD_OP" (list (str pid3) "tensor" "T_FILL" "1" "3"))))
+           (n3 (want-ok h "scalar plan compiles" (d reg st2 "PLAN_COMPILE" (list (str pid3)))))
+           (outs3 (want-ok h "scalar plan replays" (d reg st2 "PLAN_EXEC" (list (str pid3) (str scalar)))))
+           (q3 (check h "the colliding fresh handle really was the scalar"
+                      (fx= (recorded rec 1) scalar)))
+           (q4 (check h "a scalar binding can't leak a fresh intermediate"
+                      (and (alive-p st2 keep) (not (alive-p st2 scalar))
+                           (alive-p st2 (car outs3))))))
+      (rt/rt-state-destroy! st2))))
+
+;; Copy text into a fresh buffer with its terminator, for mkdtemp.
+(def- cstr-buf ((text str) (i i64) (buf int)) -> int !ffi
+  (if (fx>= i (len text))
+    (progn (ffi-write-u8 buf i 0) buf)
+    (progn (ffi-write-u8 buf i (byte text i)) (cstr-buf text (fx+ i 1) buf))))
+
+;; One unique scratch directory under /tmp, created by mkdtemp itself.
+(def- scratch-dir () -> str !ffi
+  (let* ((buf (cstr-buf "/tmp/alien-hyb-XXXXXX" 0 (ffi-alloc-buf 64)))
+         (made (c-mkdtemp buf))
+         (path (if (= made 0) "" (let ((v (ffi-read-cstr made 64))) (if (null v) "" v)))))
+    (ffi-free-buf buf 64)
+    path))
+
+;; Write a buffer to path as a fresh 0600 file, returning the byte count.
+(def- write-bytes ((path str) (buf int) (n i64)) -> i64 !ffi
+  (let ((fd (c-open3 path 577 384)))
+    (if (fx< fd 0)
+      -1
+      (let ((wrote (c-pwrite fd buf n 0)))
+        (c-close fd)
+        wrote))))
+
+;; Create a file holding exact f32 values.
+(def- write-f32-file ((path str) (vals (list f64))) -> i64 !ffi
+  (let* ((bytes (fx* (length vals) 4))
+         (buf (ffi-alloc-buf bytes)))
+    (fill-f32! buf vals 0)
+    (let ((wrote (write-bytes path buf bytes)))
+      (ffi-free-buf buf bytes)
+      wrote)))
+
+;; Create a file holding values that are exact in bf16, as bf16 words.
+(def- write-bf16-words! ((buf int) (vals (list f64)) (i i64)) -> i64 !ffi
+  (if (null vals)
+    0
+    (progn
+      (ffi-write-u16 buf (fx* i 2) (fxshr (f64->f32-bits (car vals)) 16))
+      (write-bf16-words! buf (cdr vals) (fx+ i 1)))))
+
+;; Create a bf16 file from exact values.
+(def- write-bf16-file ((path str) (vals (list f64))) -> i64 !ffi
+  (let* ((bytes (fx* (length vals) 2))
+         (buf (ffi-alloc-buf bytes)))
+    (write-bf16-words! buf vals 0)
+    (let ((wrote (write-bytes path buf bytes)))
+      (ffi-free-buf buf bytes)
+      wrote)))
+
+;; Read n f32 values back from a file, to prove a flush reached the disk.
+(def- read-f32-file ((path str) (n i64)) -> (list f64) !ffi
+  (let* ((bytes (fx* n 4))
+         (buf (ffi-alloc-buf bytes))
+         (fd (c-open3 path 0 0)))
+    (c-pread fd buf bytes 0)
+    (c-close fd)
+    (let ((vals (read-f32-from buf 0 n (list))))
+      (ffi-free-buf buf bytes)
+      vals)))
+
+;; Read bf16 words back from a file as the exact f64 values they hold.
+(def- bf16-words ((buf int) (i i64) (n i64) (acc (list f64))) -> (list f64) !ffi
+  (if (fx>= i n)
+    (reverse acc)
+    (bf16-words buf (fx+ i 1) n
+                (cons (f32-bits->f64 (fxshl (ffi-read-u16 buf (fx* i 2)) 16)) acc))))
+
+;; Read n bf16 values back from a file.
+(def- read-bf16-file ((path str) (n i64)) -> (list f64) !ffi
+  (let* ((bytes (fx* n 2))
+         (buf (ffi-alloc-buf bytes))
+         (fd (c-open3 path 0 0)))
+    (c-pread fd buf bytes 0)
+    (c-close fd)
+    (let ((vals (bf16-words buf 0 n (list))))
+      (ffi-free-buf buf bytes)
+      vals)))
+
+;; A file's byte size, from fstat's layout (size at byte 48), or -1.
+(def- file-size ((path str)) -> i64 !ffi
+  (let* ((fd (c-open3 path 0 0))
+         (buf (ffi-alloc-buf 128)))
+    (if (fx< fd 0)
+      (progn (ffi-free-buf buf 128) -1)
+      (let ((rc (c-fstat fd buf)))
+        (c-close fd)
+        (let ((size (if (fx= rc 0) (ffi-read-i64-fx buf 48) -1)))
+          (ffi-free-buf buf 128)
+          size)))))
+
+;; Shorten path to len bytes, the way an outside process would.
+(def- truncate-path! ((path str) (len i64)) -> i64 !ffi
+  (let ((fd (c-open3 path 2 0)))
+    (if (fx< fd 0)
+      -1
+      (let ((rc (c-ftruncate fd len)))
+        (c-close fd)
+        rc))))
+
+;; A bf16 file of elems elements with two distinct rows, written directly so
+;; a large table doesn't build a giant value list. Row 0 is 1.5 and row 256
+;; is 32.0; every other element is zero. Used to prove the loader's second
+;; chunk lands at the right byte offset.
+(def- write-bf16-probe-file ((path str) (rows i64) (dim i64)) -> i64 !ffi
+  (let* ((elems (fx* rows dim))
+         (bytes (fx* elems 2))
+         (buf (ffi-alloc-buf bytes)))
+    (ffi-memset buf 0 bytes)
+    (ffi-write-u16 buf 0 (fxshr (f64->f32-bits 1.5) 16))
+    (ffi-write-u16 buf 2 (fxshr (f64->f32-bits -2.0) 16))
+    (ffi-write-u16 buf (fx* (fx* 256 dim) 2) (fxshr (f64->f32-bits 32.0) 16))
+    (ffi-write-u16 buf (fx+ (fx* (fx* 256 dim) 2) 2) (fxshr (f64->f32-bits -64.0) 16))
+    (let ((wrote (write-bytes path buf bytes)))
+      (ffi-free-buf buf bytes)
+      wrote)))
+
+;; getenv in the Alien test's own process (used only by the fsync-failure
+;; child mode below), or the empty string.
+(def- test-env ((name str)) -> str !ffi
+  (let ((ptr (c-getenv name)))
+    (if (= ptr 0)
+      ""
+      (let ((v (ffi-read-cstr ptr 4096))) (if (null v) "" v)))))
+
+;; The seven-argument client form in RAM, plus every configuration refusal
+;; that has to land before a path or a tensor is touched.
+(def- test-hybrid-legacy-ram ((h i64)) -> i64 (!ffi !dyn !io)
+  (let* ((st (rt/rt-state-new 1))
+         (reg (car (make-registry)))
+         (tb (want-ok h "legacy f32 ram creates"
+                      (d reg st "HYBRID_TBE_CREATE" (list "4" "2" "2" "f32" "ram" "-" "-"))))
+         (idx (i64-tensor st (list 1)))
+         (out (want-ok h "legacy ram lookup" (d reg st "HYBRID_TBE_LOOKUP" (list (str tb) (str idx) "-" "sum"))))
+         (vals (f32-tensor st (list 1 2) (list 6.0 8.0)))
+         (upd (want-ok h "legacy ram update" (d reg st "HYBRID_TBE_UPDATE" (list (str tb) (str idx) (str vals) "set"))))
+         (out2 (want-ok h "legacy ram reread" (d reg st "HYBRID_TBE_LOOKUP" (list (str tb) (str idx) "-" "sum"))))
+         (q1 (check h "legacy RAM starts zeroed and takes updates"
+                    (and (equal (read-f32 st out 0 2) (list 0.0 0.0))
+                         (equal (read-f32 st out2 0 2) (list 6.0 8.0)))))
+         (tb2 (want-ok h "legacy bf16 ram creates"
+                       (d reg st "HYBRID_TBE_CREATE" (list "4" "2" "2" "bf16" "ram" "-" "-"))))
+         (e1 (want-err h "unknown legacy dtype refuses" "ERR_INVALID_ARG"
+                       (d reg st "HYBRID_TBE_CREATE" (list "4" "2" "2" "f16" "ram" "-" "-"))))
+         (e2 (want-err h "unknown legacy backing refuses" "ERR_INVALID_ARG"
+                       (d reg st "HYBRID_TBE_CREATE" (list "4" "2" "2" "f32" "disk" "-" "-"))))
+         (e3 (want-err h "ram with a weights path refuses" "ERR_INVALID_ARG"
+                       (d reg st "HYBRID_TBE_CREATE" (list "4" "2" "2" "f32" "ram" "w.bin" "-"))))
+         (e4 (want-err h "ro without a weights path refuses" "ERR_INVALID_ARG"
+                       (d reg st "HYBRID_TBE_CREATE" (list "4" "2" "2" "f32" "ro" "-" "-"))))
+         (e5 (want-err h "an accumulator needs rw" "ERR_INVALID_ARG"
+                       (d reg st "HYBRID_TBE_CREATE" (list "4" "2" "2" "f32" "ro" "w.bin" "a.bin"))))
+         (e6 (want-err h "legacy cache cap applies" "ERR_INVALID_ARG"
+                       (d reg st "HYBRID_TBE_CREATE" (list "1048577" "1" "1048577" "f32" "ram" "-" "-"))))
+         (e7 (want-err h "five arguments are neither form" "ERR_INVALID_ARG"
+                       (d reg st "HYBRID_TBE_CREATE" (list "4" "2" "2" "f32" "ram"))))
+         (e8 (want-err h "a path outside the roots refuses" "ERR_INVALID_ARG"
+                       (d reg st "HYBRID_TBE_CREATE" (list "4" "2" "2" "f32" "ro" "/etc/passwd" "-"))))
+         (e9 (want-err h "traversal refuses" "ERR_INVALID_ARG"
+                       (d reg st "HYBRID_TBE_CREATE" (list "4" "2" "2" "f32" "ro" "/tmp/../etc/passwd" "-")))))
+    (rt/rt-state-destroy! st)))
+
+;; File-backed legacy tables: read-only loads and refusals, writable f32 and
+;; bf16 write-back through eviction and destroy, and the accumulator rules.
+(def- test-hybrid-legacy-files ((h i64)) -> i64 (!ffi !dyn !io)
+  (let* ((st (rt/rt-state-new 1))
+         (reg (car (make-registry)))
+         (dir (scratch-dir))
+         (ro (cat dir "/ro.bin"))
+         (rw (cat dir "/rw.bin"))
+         (acc (cat dir "/acc.bin"))
+         (bf (cat dir "/bf.bin"))
+         (short (cat dir "/short.bin"))
+         (link (cat dir "/link.bin"))
+         (w1 (write-f32-file ro (list 1.0 2.0 3.0 4.0)))
+         (w2 (write-f32-file rw (list 10.0 20.0 30.0 40.0)))
+         (w3 (write-f32-file acc (list 0.0 0.0)))
+         (w4 (write-bf16-file bf (list 1.5 -2.0 4.0 8.0)))
+         (w5 (write-f32-file short (list 1.0)))
+         (w6 (c-symlink ro link))
+         (tb (want-ok h "read-only file table creates"
+                      (d reg st "HYBRID_TBE_CREATE" (list "2" "2" "1" "f32" "ro" ro "-"))))
+         (idx (i64-tensor st (list 1)))
+         (out (want-ok h "read-only lookup" (d reg st "HYBRID_TBE_LOOKUP" (list (str tb) (str idx) "-" "sum"))))
+         (vals (f32-tensor st (list 1 2) (list 9.0 9.0)))
+         (e1 (want-err h "read-only backing refuses updates" "ERR_INVALID_ARG"
+                       (d reg st "HYBRID_TBE_UPDATE" (list (str tb) (str idx) (str vals) "set"))))
+         (q1 (check h "the read-only table loaded its file"
+                    (equal (read-f32 st out 0 2) (list 3.0 4.0))))
+         (gone (want-ok h "read-only destroy" (d reg st "HYBRID_TBE_DESTROY" (list (str tb)))))
+         (tb2 (want-ok h "writable file table with accumulator creates"
+                       (d reg st "HYBRID_TBE_CREATE" (list "2" "2" "1" "f32" "rw" rw acc))))
+         (upd (want-ok h "writable update" (d reg st "HYBRID_TBE_UPDATE" (list (str tb2) (str idx) (str vals) "set"))))
+         (idx0 (i64-tensor st (list 0)))
+         (out0 (want-ok h "lookup that evicts the dirty row"
+                        (d reg st "HYBRID_TBE_LOOKUP" (list (str tb2) (str idx0) "-" "sum"))))
+         (q2 (check h "eviction wrote the dirty row to the weights file"
+                    (equal (read-f32-file rw 4) (list 10.0 20.0 9.0 9.0))))
+         (upd2 (want-ok h "second writable update"
+                        (d reg st "HYBRID_TBE_UPDATE" (list (str tb2) (str idx0) (str vals) "set"))))
+         (gone2 (want-ok h "writable destroy flushes" (d reg st "HYBRID_TBE_DESTROY" (list (str tb2)))))
+         (q3 (check h "destroy wrote the last dirty row too"
+                    (equal (read-f32-file rw 4) (list 9.0 9.0 9.0 9.0))))
+         (tb3 (want-ok h "bf16 file table creates"
+                       (d reg st "HYBRID_TBE_CREATE" (list "2" "2" "2" "bf16" "rw" bf "-"))))
+         (both (i64-tensor st (list 0 1)))
+         (out3 (want-ok h "bf16 lookup" (d reg st "HYBRID_TBE_LOOKUP" (list (str tb3) (str both) "-" "sum"))))
+         (q4 (check h "bf16 weights decoded exactly"
+                    (equal (read-f32 st out3 0 4) (list 1.5 -2.0 4.0 8.0))))
+         (vals3 (f32-tensor st (list 1 2) (list 1.1 16.0)))
+         (upd3 (want-ok h "bf16 update" (d reg st "HYBRID_TBE_UPDATE" (list (str tb3) (str idx) (str vals3) "set"))))
+         (fl (want-ok h "bf16 flush" (d reg st "HYBRID_TBE_FLUSH" (list (str tb3)))))
+         (out4 (want-ok h "bf16 lookup after flush" (d reg st "HYBRID_TBE_LOOKUP" (list (str tb3) (str idx) "-" "sum"))))
+         (q5 (check h "bf16 rows re-encode on the way back"
+                    (and (equal (read-bf16-file bf 4) (list 1.5 -2.0 1.1015625 16.0))
+                         (equal (read-f32 st out4 0 2) (list 1.1015625 16.0)))))
+         (gone3 (want-ok h "bf16 destroy" (d reg st "HYBRID_TBE_DESTROY" (list (str tb3)))))
+         (e2 (want-err h "weights and accumulator can't be one file" "ERR_INVALID_ARG"
+                       (d reg st "HYBRID_TBE_CREATE" (list "2" "2" "1" "f32" "rw" rw rw))))
+         (e3 (want-err h "a short weights file refuses" "ERR_IO"
+                       (d reg st "HYBRID_TBE_CREATE" (list "2" "2" "1" "f32" "ro" short "-"))))
+         (e4 (want-err h "a missing weights file refuses" "ERR_IO"
+                       (d reg st "HYBRID_TBE_CREATE" (list "2" "2" "1" "f32" "ro" (cat dir "/nope.bin") "-"))))
+         (e5 (want-err h "a symlinked weights file refuses" "ERR_IO"
+                       (d reg st "HYBRID_TBE_CREATE" (list "2" "2" "1" "f32" "ro" link "-")))))
+    (c-unlink ro) (c-unlink rw) (c-unlink acc) (c-unlink bf) (c-unlink short) (c-unlink link)
+    (c-rmdir dir)
+    (rt/rt-state-destroy! st)))
+
+;; A table answers only its own session, even though sessions now claim
+;; disjoint tensor handle blocks, and aliased update values can't corrupt a batch.
+(def- test-hybrid-session-alias ((h i64)) -> i64 (!ffi !dyn !io)
+  (let* ((st (rt/rt-state-new 1))
+         (st2 (rt/rt-state-new 1))
+         (reg (car (make-registry)))
+         (backing (f32-tensor st (list 2 1) (list 10.0 20.0)))
+         (backing2 (f32-tensor st2 (list 2 1) (list 1.0 2.0)))
+         (tb (want-ok h "first session table"
+                      (d reg st "HYBRID_TBE_CREATE" (list "2" "1" "1" (str backing)))))
+         (q0 (check h "the sessions claim disjoint handle numbers" (not (fx= backing backing2))))
+         (tb2 (want-ok h "the other session can front its own tensor"
+                       (d reg st2 "HYBRID_TBE_CREATE" (list "2" "1" "1" (str backing2)))))
+         (idx (i64-tensor st (list 0)))
+         (idx2 (i64-tensor st2 (list 0)))
+         (vals2 (f32-tensor st2 (list 1) (list 5.0)))
+         (e1 (want-err h "foreign lookup refuses" "ERR_BAD_HANDLE"
+                       (d reg st2 "HYBRID_TBE_LOOKUP" (list (str tb) (str idx2) "-" "sum"))))
+         (e2 (want-err h "foreign update refuses" "ERR_BAD_HANDLE"
+                       (d reg st2 "HYBRID_TBE_UPDATE" (list (str tb) (str idx2) (str vals2) "set"))))
+         (e3 (want-err h "foreign stats refuse" "ERR_BAD_HANDLE"
+                       (d reg st2 "HYBRID_TBE_STATS" (list (str tb)))))
+         (e4 (want-err h "foreign flush refuses" "ERR_BAD_HANDLE"
+                       (d reg st2 "HYBRID_TBE_FLUSH" (list (str tb)))))
+         (e5 (want-err h "foreign evict refuses" "ERR_BAD_HANDLE"
+                       (d reg st2 "HYBRID_TBE_EVICT" (list (str tb) "all"))))
+         (e6 (want-err h "foreign destroy refuses" "ERR_BAD_HANDLE"
+                       (d reg st2 "HYBRID_TBE_DESTROY" (list (str tb)))))
+         (swap (i64-tensor st (list 1 0)))
+         (upd (want-ok h "aliased swap update"
+                       (d reg st "HYBRID_TBE_UPDATE" (list (str tb) (str swap) (str backing) "set"))))
+         (fl (want-ok h "aliased flush" (d reg st "HYBRID_TBE_FLUSH" (list (str tb)))))
+         (q1 (check h "an aliased swap stays a swap, never 10 and 10"
+                    (equal (read-f32 st backing 0 2) (list 20.0 10.0))))
+         (add (want-ok h "aliased add update"
+                       (d reg st "HYBRID_TBE_UPDATE" (list (str tb) (str swap) (str backing) "add"))))
+         (fl2 (want-ok h "aliased add flush" (d reg st "HYBRID_TBE_FLUSH" (list (str tb)))))
+         (q2 (check h "aliased adds read the batch as it arrived"
+                    (equal (read-f32 st backing 0 2) (list 30.0 30.0))))
+         (huge-slot (cdr (rt/rt-tensor-alloc! st 4 (list 1) nil)))
+         (hw (progn (ffi-write-u64 (rt/tensorslot-host-ptr huge-slot) 0 9223372036854775807) 0))
+         (e7 (want-err h "an i64 index past the fixnum range refuses, not traps" "ERR_INVALID_ARG"
+                       (d reg st "HYBRID_TBE_LOOKUP"
+                          (list (str tb) (str (rt/tensorslot-handle huge-slot)) "-" "sum"))))
+         (off-slot (cdr (rt/rt-tensor-alloc! st 4 (list 2) nil)))
+         (ow (progn (ffi-write-u64 (rt/tensorslot-host-ptr off-slot) 8 18446744073709551615) 0))
+         (e8 (want-err h "a huge negative offset refuses too" "ERR_INVALID_ARG"
+                       (d reg st "HYBRID_TBE_LOOKUP"
+                          (list (str tb) (str idx) (str (rt/tensorslot-handle off-slot)) "sum"))))
+         (own (want-ok h "the owner still reads its table"
+                       (d reg st "HYBRID_TBE_LOOKUP" (list (str tb) (str idx) "-" "sum"))))
+         (q3 (check h "the owner's table survived every foreign attempt"
+                    (equal (read-f32 st own 0 1) (list 30.0)))))
+    (rt/rt-state-destroy! st)
+    (rt/rt-state-destroy! st2)))
+
+;; Test-local host triple from AT_PLATFORM, independent of hy/host-arch.
+(def- hybrid-host-triple () -> str !ffi
+  (let* ((p (c-getauxval 15))
+         (s (if (and (fixnump p) (> p 0)) (ffi-read-cstr p 32) "")))
+    (if (equal s "aarch64") "aarch64-linux" "x86-64-linux")))
+
+;; H1: a values view tagged with 0x01 that points into the backing through
+;; the same low address must stage exactly like an untagged alias. The pin
+;; is backing (10 20) with a 1-row cache, update rows [1 0] from the tagged
+;; view, and the result (20 10); without tag stripping the batch reads (10 10).
+;; The predicates run everywhere; the verb itself dereferences the tagged
+;; pointer only on AArch64, where TBI makes it the same bytes, so an
+;; x86-64 host verifies the predicates and skips the verb rather than fault.
+(def- test-hybrid-tagged-alias ((h i64)) -> i64 (!ffi !dyn !io)
+  (let* ((st (rt/rt-state-new 1))
+         (reg (car (make-registry)))
+         (backing (f32-tensor st (list 2 1) (list 10.0 20.0)))
+         (bslot (cdr (rt/rt-tensor-get st backing)))
+         (low (rt/tensorslot-host-ptr bslot))
+         (tagged (fx+ low 72057594037927936))
+         (q0 (check h "aarch64 lookup sees the tagged alias"
+                    (hy/untagged-overlap-p "aarch64-linux" low 8 tagged 8)))
+         (q1 (check h "x86-64 lookup keeps the tagged view distinct"
+                    (not (hy/untagged-overlap-p "x86-64-linux" low 8 tagged 8))))
+         (q2 (check h "aarch64 strips the tag back to the low address"
+                    (= (hy/strip-for-arch "aarch64-linux" tagged) low)))
+         (q3 (check h "host-arch matches AT_PLATFORM"
+                    (equal (hy/host-arch) (hybrid-host-triple))))
+         (skip (not (equal (hy/host-arch) "aarch64-linux"))))
+    (if skip
+      (progn
+        (check h "tagged alias verb skipped on x86-64 by design" t)
+        (rt/rt-state-destroy! st)
+        5)
+      (let* ((tb (want-ok h "tagged table creates"
+                          (d reg st "HYBRID_TBE_CREATE" (list "2" "1" "1" (str backing)))))
+             (swap (i64-tensor st (list 1 0)))
+             (vslot (cdr (rt/rt-tensor-alloc-borrowed! st 0 (list 2) tagged)))
+             (vv (rt/tensorslot-handle vslot))
+             (upd (want-ok h "tagged swap update"
+                           (d reg st "HYBRID_TBE_UPDATE" (list (str tb) (str swap) (str vv) "set"))))
+             (fl (want-ok h "tagged flush" (d reg st "HYBRID_TBE_FLUSH" (list (str tb)))))
+             (q4 (check h "tagged swap stays a swap, never 10 and 10"
+                        (equal (read-f32 st backing 0 2) (list 20.0 10.0))))
+             (gone (want-ok h "tagged destroy" (d reg st "HYBRID_TBE_DESTROY" (list (str tb))))))
+        (rt/rt-state-destroy! st)
+        6))))
+
+;; Allocate n one-element tensors and return the last handle. It's used to
+;; push the tensor table past its first slot pool.
+(def- fill-table ((st rt/RtState) (n i64) (last i64)) -> i64 !ffi
+  (if (fx<= n 0)
+    last
+    (fill-table st (fx- n 1) (f32-tensor st (list 1) (list 1.0)))))
+
+;; The adapter's dynamic table and poison gate, seen through these modules.
+;; A freed slot comes back under a fresh handle and the old one stays dead, a
+;; plan handle mark still separates a caller's tensor after the slot pool has moved
+;; through growth, and a poisoned session answers every one of these verbs
+;; with the same code while exact SHUTDOWN still gets through.
+(def- test-session-gate ((h i64)) -> i64 (!ffi !dyn !io)
+  (let* ((st (rt/rt-state-new 1))
+         (base (car (make-registry)))
+         (prefixed (rt/verb-register-prefix! base "SHUT"
+                                             (lambda ((s rt/RtState) (args (list str))) (rt/ok-val 99))))
+         (reg (rt/verb-register! prefixed "SHUTDOWN"
+                                 (lambda ((s rt/RtState) (args (list str))) (rt/ok-val 7))))
+         (x (f32-tensor st (list 1) (list 1.0)))
+         (freed (rt/rt-tensor-free! st x))
+         (y (f32-tensor st (list 1) (list 2.0)))
+         (q0 (check h "a reused slot never revives the stale handle"
+                    (and (not (fx= x y)) (not (alive-p st x)) (alive-p st y))))
+         (last (fill-table st 320 y))
+         (pid (want-ok h "grown-table plan begins" (d reg st "PLAN_BEGIN" (list "0"))))
+         (s0 (want-ok h "grown literal captured"
+                      (d reg st "PLAN_ADD_OP" (list (str pid) "tensor" "T_ALIAS" (str last)))))
+         (s1 (want-ok h "grown consumer captured"
+                      (d reg st "PLAN_ADD_OP" (list (str pid) "tensor" "T_SCALE" "$0" "3"))))
+         (n (want-ok h "grown-table plan compiles" (d reg st "PLAN_COMPILE" (list (str pid)))))
+         (outs (want-ok h "grown-table plan replays" (d reg st "PLAN_EXEC" (list (str pid)))))
+         (q1 (check h "the handle mark protects a caller tensor in the grown pool"
+                    (and (alive-p st last) (alive-p st (car outs))
+                         (equal (read-f32 st (car outs) 0 1) (list 3.0)))))
+         (pid2 (want-ok h "shutdown plan begins" (d reg st "PLAN_BEGIN" (list "0"))))
+         (t0 (want-ok h "shutdown step captured"
+                      (d reg st "PLAN_ADD_OP" (list (str pid2) "value" "SHUTDOWN"))))
+         (c2 (want-err h "a plan step can't end the session" "ERR_INVALID_ARG"
+                       (d reg st "PLAN_COMPILE" (list (str pid2)))))
+         (poisoned (rt/rt-set-poisoned! st))
+         (e1 (want-err h "plan verbs report the poisoned session" "ERR_SESSION_POISONED"
+                       (d reg st "PLAN_EXEC" (list (str pid)))))
+         (e2 (want-err h "hybrid verbs report the poisoned session" "ERR_SESSION_POISONED"
+                       (d reg st "HYBRID_TBE_CREATE" (list "1" "1" "1"))))
+         (e3 (want-err h "prefix verbs report the poisoned session" "ERR_SESSION_POISONED"
+                       (d reg st "T_PREF_X" (list "a"))))
+         (e4 (want-err h "unknown verbs report the poisoned session" "ERR_SESSION_POISONED"
+                       (d reg st "NOPE" (list))))
+         (e5 (want-err h "near misses of SHUTDOWN stay poisoned" "ERR_SESSION_POISONED"
+                       (d reg st "SHUTDOWNX" (list))))
+         (e6 (want-err h "lowercase shutdown stays poisoned" "ERR_SESSION_POISONED"
+                       (d reg st "shutdown" (list))))
+         (down (want-ok h "exact SHUTDOWN still gets through" (d reg st "SHUTDOWN" (list))))
+         (q2 (check h "SHUTDOWN ran its own handler, not the SHUT prefix" (fx= down 7))))
+    (rt/rt-state-destroy! st)))
+
+;; Count open descriptors below 1024, so cleanup tests can prove a close
+;; rather than infer one from a successful return.
+(def- open-fds-from ((fd i64) (acc i64)) -> i64 !ffi
+  (if (fx>= fd 1024)
+    acc
+    (open-fds-from (fx+ fd 1) (if (fx>= (c-fcntl fd 1) 0) (fx+ acc 1) acc))))
+
+;; Open descriptors right now.
+(def- open-fds () -> i64 !ffi
+  (open-fds-from 0 0))
+
+;; The soft limit of one resource (1 is RLIMIT_FSIZE, 9 is RLIMIT_AS on
+;; Linux), at full width because infinity is 2^64 - 1.
+(def- rlimit-cur ((which i64)) -> int !ffi
+  (let ((buf (ffi-alloc-buf 16)))
+    (c-getrlimit which buf)
+    (let ((v (ffi-read-u64 buf 0)))
+      (ffi-free-buf buf 16)
+      v)))
+
+;; Set one soft limit, keeping the hard limit the process arrived with.
+(def- set-rlimit-cur! ((which i64) (cur int)) -> i64 !ffi
+  (let ((buf (ffi-alloc-buf 16)))
+    (c-getrlimit which buf)
+    (ffi-write-u64 buf 0 cur)
+    (let ((rc (c-setrlimit which buf)))
+      (ffi-free-buf buf 16)
+      rc)))
+
+;; The leading decimal integer of a small buffer, for /proc/self/statm.
+(def- buf-decimal ((buf int) (i i64) (acc i64)) -> i64 !ffi
+  (let ((b (ffi-read-u8 buf i)))
+    (if (and (fx>= b 48) (fx<= b 57))
+      (buf-decimal buf (fx+ i 1) (fx+ (fx* acc 10) (fx- b 48)))
+      acc)))
+
+;; This process's virtual size in bytes, from the kernel's own accounting.
+(def- current-vm-bytes () -> i64 !ffi
+  (let* ((fd (c-open3 "/proc/self/statm" 0 0))
+         (buf (ffi-alloc-buf 128)))
+    (c-pread fd buf 128 0)
+    (c-close fd)
+    (let ((pages (buf-decimal buf 0 0)))
+      (ffi-free-buf buf 128)
+      (fx* pages (c-sysconf 30)))))
+
+;; Capture fill steps [i, n), checking that each step index comes back in
+;; order from the stored op count.
+(def- add-fill-steps ((h i64) (reg rt/VerbRegistry) (st rt/RtState) (pid i64) (i i64) (n i64)) -> i64 (!ffi !dyn !io)
+  (if (fx>= i n)
+    0
+    (progn
+      (check h (cat "scaling step " (str i) " is numbered in order")
+             (fx= (want-ok h "scaling step captured"
+                           (d reg st "PLAN_ADD_OP" (list (str pid) "tensor" "T_FILL" "1" (str i))))
+                  i))
+      (add-fill-steps h reg st pid (fx+ i 1) n))))
+
+;; A plan answers only its own session, and replaying one doesn't care how
+;; many unrelated tensors are live: ownership is one next-handle read per
+;; step, so 12,000 bystanders change neither the results nor the cleanup.
+(def- test-plan-session-scaling ((h i64)) -> i64 (!ffi !dyn !io)
+  (let* ((st (rt/rt-state-new 1))
+         (st2 (rt/rt-state-new 1))
+         (reg (car (make-registry)))
+         (a (f32-tensor st (list 2) (list 3.0 5.0)))
+         (pid (want-ok h "owned plan begins" (d reg st "PLAN_BEGIN" (list "0"))))
+         (s0 (want-ok h "owned step captured"
+                      (d reg st "PLAN_ADD_OP" (list (str pid) "tensor" "T_SCALE" (str a) "2"))))
+         (e0 (want-err h "foreign PLAN_ADD_OP refuses" "ERR_BAD_HANDLE"
+                       (d reg st2 "PLAN_ADD_OP" (list (str pid) "value" "T_ECHO" "x"))))
+         (e1 (want-err h "foreign PLAN_COMPILE refuses" "ERR_BAD_HANDLE"
+                       (d reg st2 "PLAN_COMPILE" (list (str pid)))))
+         (n (want-ok h "owner compiles" (d reg st "PLAN_COMPILE" (list (str pid)))))
+         (e2 (want-err h "foreign PLAN_INFO refuses" "ERR_BAD_HANDLE"
+                       (d reg st2 "PLAN_INFO" (list (str pid)))))
+         (e3 (want-err h "foreign PLAN_EXEC refuses" "ERR_BAD_HANDLE"
+                       (d reg st2 "PLAN_EXEC" (list (str pid)))))
+         (e4 (want-err h "foreign PLAN_FREE refuses" "ERR_BAD_HANDLE"
+                       (d reg st2 "PLAN_FREE" (list (str pid)))))
+         (outs (want-ok h "the owner still replays its plan" (d reg st "PLAN_EXEC" (list (str pid)))))
+         (q1 (check h "foreign attempts changed nothing"
+                    (and (alive-p st a) (equal (read-f32 st (car outs) 0 2) (list 6.0 10.0)))))
+         (last (fill-table st 12000 a))
+         (pid2 (want-ok h "scaling plan begins" (d reg st "PLAN_BEGIN" (list "0"))))
+         (t0 (want-ok h "literal bystander captured"
+                      (d reg st "PLAN_ADD_OP" (list (str pid2) "tensor" "T_ALIAS" (str last)))))
+         (filled (add-fill-steps h reg st pid2 1 64))
+         (info (want-ok h "scaling info" (d reg st "PLAN_INFO" (list (str pid2)))))
+         (q2 (check h "the stored op count tracks 64 steps" (fx= (info-int info "ops") 64)))
+         (n2 (want-ok h "scaling plan compiles" (d reg st "PLAN_COMPILE" (list (str pid2) "0" "63"))))
+         (r1 (want-ok h "scaling replay one" (d reg st "PLAN_EXEC" (list (str pid2)))))
+         (r2 (want-ok h "scaling replay two" (d reg st "PLAN_EXEC" (list (str pid2)))))
+         (r3 (want-ok h "scaling replay three" (d reg st "PLAN_EXEC" (list (str pid2)))))
+         (q3 (check h "12,000 unrelated tensors don't confuse ownership"
+                    (and (alive-p st last) (alive-p st a)
+                         (fx= (car r3) last)
+                         (equal (read-f32 st (car (cdr r3)) 0 1) (list 63.0))
+                         (equal (read-f32 st (car (cdr r1)) 0 1) (list 63.0))))))
+    (rt/rt-state-destroy! st)
+    (rt/rt-state-destroy! st2)))
+
+;; A write-back the kernel refuses is an error on every path that needed it,
+;; and the dirty row survives each attempt. RLIMIT_FSIZE pinned inside the row
+;; makes pwrite land a partial write and then fail; SIGXFSZ is ignored so the process
+;; sees the EFBIG the module has to handle.
+(def- test-hybrid-write-failure ((h i64)) -> i64 (!ffi !dyn !io)
+  (let* ((st (rt/rt-state-new 1))
+         (reg (car (make-registry)))
+         (dir (scratch-dir))
+         (path (cat dir "/rw.bin"))
+         (w (write-f32-file path (list 10.0 20.0 30.0 40.0)))
+         (tb (want-ok h "write-failure table creates"
+                      (d reg st "HYBRID_TBE_CREATE" (list "2" "2" "1" "f32" "rw" path "-"))))
+         (idx1 (i64-tensor st (list 1)))
+         (idx0 (i64-tensor st (list 0)))
+         (vals (f32-tensor st (list 1 2) (list 9.0 9.0)))
+         (upd (want-ok h "dirty row 1" (d reg st "HYBRID_TBE_UPDATE" (list (str tb) (str idx1) (str vals) "set"))))
+         (old-limit (rlimit-cur 1))
+         (old-signal (c-signal 25 1))
+         (limited (set-rlimit-cur! 1 12))
+         (e1 (want-err h "a refused flush returns ERR_IO" "ERR_IO"
+                       (d reg st "HYBRID_TBE_FLUSH" (list (str tb)))))
+         (s1 (want-ok h "stats after the refused flush" (d reg st "HYBRID_TBE_STATS" (list (str tb)))))
+         (q1 (check h "the row stays dirty and nothing counts as written"
+                    (and (fx= (field s1 "dirty") 1) (fx= (field s1 "dirty_writebacks") 0)
+                         (fx= (field s1 "cached") 1))))
+         (e2 (want-err h "a refused eviction returns ERR_IO" "ERR_IO"
+                       (d reg st "HYBRID_TBE_EVICT" (list (str tb) "1"))))
+         (e3 (want-err h "evict-all refuses the same way" "ERR_IO"
+                       (d reg st "HYBRID_TBE_EVICT" (list (str tb) "all"))))
+         (e4 (want-err h "a lookup needing the slot refuses" "ERR_IO"
+                       (d reg st "HYBRID_TBE_LOOKUP" (list (str tb) (str idx0) "-" "sum"))))
+         (e5 (want-err h "an update needing the slot refuses" "ERR_IO"
+                       (d reg st "HYBRID_TBE_UPDATE" (list (str tb) (str idx0) (str vals) "set"))))
+         (e6 (want-err h "destroy won't drop the dirty row either" "ERR_IO"
+                       (d reg st "HYBRID_TBE_DESTROY" (list (str tb)))))
+         (s2 (want-ok h "the table is still there" (d reg st "HYBRID_TBE_STATS" (list (str tb)))))
+         (q2 (check h "every refusal kept the row dirty and resident"
+                    (and (fx= (field s2 "dirty") 1) (fx= (field s2 "cached") 1)
+                         (fx= (field s2 "evictions") 0))))
+         (restored (set-rlimit-cur! 1 old-limit))
+         (signalled (c-signal 25 old-signal))
+         (fl (want-ok h "the retry flush succeeds" (d reg st "HYBRID_TBE_FLUSH" (list (str tb)))))
+         (s3 (want-ok h "stats after the retry" (d reg st "HYBRID_TBE_STATS" (list (str tb)))))
+         (q3 (check h "the retry landed the update exactly once"
+                    (and (fx= fl 1) (fx= (field s3 "dirty") 0)
+                         (fx= (field s3 "dirty_writebacks") 1)
+                         (equal (read-f32-file path 4) (list 10.0 20.0 9.0 9.0)))))
+         (gone (want-ok h "clean destroy" (d reg st "HYBRID_TBE_DESTROY" (list (str tb))))))
+    (c-unlink path)
+    (c-rmdir dir)
+    (rt/rt-state-destroy! st)))
+
+;; Indices that alias the backing store, the exact C stats payload, and a
+;; table far too large for the buffer allocator when the host says no.
+(def- test-hybrid-alias-stats-oom ((h i64)) -> i64 (!ffi !dyn !io)
+  (let* ((st (rt/rt-state-new 1))
+         (reg (car (make-registry)))
+         (backing (f32-tensor st (list 4 2) (list 10.0 10.0 20.0 20.0 30.0 30.0 40.0 40.0)))
+         (tb (want-ok h "alias table creates"
+                      (d reg st "HYBRID_TBE_CREATE" (list "4" "2" "1" (str backing)))))
+         (idx2 (i64-tensor st (list 2)))
+         (vals (f32-tensor st (list 1 2) (list 999.0 999.0)))
+         (upd (want-ok h "row 2 goes dirty" (d reg st "HYBRID_TBE_UPDATE" (list (str tb) (str idx2) (str vals) "set"))))
+         ;; The index tensor is a borrowed view of the backing itself: its
+         ;; three i64 indices sit in rows 0, 1, and 2. Looking up row 0
+         ;; evicts dirty row 2 over the third index, so only indices copied
+         ;; before the batch can still name row 3 at the end.
+         (poked (progn
+                  (ffi-write-u64 (ptr-of st backing) 0 0)
+                  (ffi-write-u64 (ptr-of st backing) 8 1)
+                  (ffi-write-u64 (ptr-of st backing) 16 3)
+                  0))
+         (view (cdr (rt/rt-tensor-alloc-borrowed! st 4 (list 3) (ptr-of st backing))))
+         (out (want-ok h "aliased indices still pool"
+                       (d reg st "HYBRID_TBE_LOOKUP"
+                          (list (str tb) (str (rt/tensorslot-handle view)) "-" "sum"))))
+         (q1 (check h "mid-batch eviction couldn't rewrite a checked index"
+                    (equal (read-f32 st out 4 2) (list 40.0 40.0))))
+         (backing2 (f32-tensor st (list 4 2) (list 1.0 1.0 2.0 2.0 3.0 3.0 4.0 4.0)))
+         (tb2 (want-ok h "stats table creates"
+                       (d reg st "HYBRID_TBE_CREATE" (list "4" "2" "2" (str backing2)))))
+         (three (i64-tensor st (list 0 1 0)))
+         (looked (want-ok h "stats lookup" (d reg st "HYBRID_TBE_LOOKUP" (list (str tb2) (str three) "-" "sum"))))
+         (payload (want-ok h "stats payload" (d reg st "HYBRID_TBE_STATS" (list (str tb2)))))
+         (prefix "hits=1 misses=2 hit_rate=0.333333333 evictions=0 dirty_writebacks=0 hbm_bytes=0 host_bytes=48 ")
+         (q2 (check h "stats open with the exact C client payload"
+                    (and (stringp payload) (equal (sub payload 0 (len prefix)) prefix))))
+         (dir (scratch-dir))
+         (big (cat dir "/big.bin"))
+         (fd (c-open3 big 577 384))
+         (sized (c-ftruncate fd 1152000000))
+         (closed (c-close fd))
+         (fds-before (open-fds))
+         (old-limit (rlimit-cur 9))
+         (limited (set-rlimit-cur! 9 (+ (current-vm-bytes) 536870912)))
+         ;; 9,000,000 x 64 bf16 on a 1.15 GB file: demand-read keeps only the
+         ;; 1024-row cache (256 KiB), so the table creates inside a tight
+         ;; address space where a whole-file load could never fit.
+         (r (d reg st "HYBRID_TBE_CREATE" (list "9000000" "64" "1024" "bf16" "rw" big "-")))
+         (restored (set-rlimit-cur! 9 old-limit))
+         (tb-big (want-ok h "a huge file table creates with a small cache" r))
+         (big-stats (want-ok h "huge table stats" (d reg st "HYBRID_TBE_STATS" (list (str tb-big)))))
+         (big-idx (i64-tensor st (list 8999999)))
+         (big-out (want-ok h "huge table lookup" (d reg st "HYBRID_TBE_LOOKUP" (list (str tb-big) (str big-idx) "-" "sum"))))
+         (big-gone (want-ok h "huge table destroy" (d reg st "HYBRID_TBE_DESTROY" (list (str tb-big)))))
+         (q3 (check h "the huge table kept only cache-sized host bytes and leaked no descriptor"
+                    (and (fx= (field big-stats "host_bytes") 262144)
+                         (equal (read-f32 st big-out 0 2) (list 0.0 0.0))
+                         (fx= (open-fds) fds-before)))))
+    (c-unlink big)
+    (c-rmdir dir)
+    (rt/rt-state-destroy! st)))
+
+;; Session end gives every table back, poisoned or not, while a neighbouring
+;; session's table keeps its dirty row and its descriptors.
+(def- test-hybrid-teardown ((h i64)) -> i64 (!ffi !dyn !io)
+  (let* ((st (rt/rt-state-new 1))
+         (st2 (rt/rt-state-new 1))
+         (made (hy/register-hybrid-tbe-context! (rt/verb-registry-new)))
+         (ctx (car made))
+         (reg (cdr made))
+         (dir (scratch-dir))
+         (path (cat dir "/rw.bin"))
+         (w (write-f32-file path (list 1.0 1.0 2.0 2.0)))
+         (fds-before (open-fds))
+         (file-tb (want-ok h "teardown file table"
+                           (d reg st "HYBRID_TBE_CREATE" (list "2" "2" "1" "f32" "rw" path "-"))))
+         (ram-tb (want-ok h "teardown owned table"
+                          (d reg st "HYBRID_TBE_CREATE" (list "2" "2" "1" "f32" "ram" "-" "-"))))
+         (idx (i64-tensor st (list 1)))
+         (vals (f32-tensor st (list 1 2) (list 9.0 9.0)))
+         (u1 (want-ok h "dirty the file table" (d reg st "HYBRID_TBE_UPDATE" (list (str file-tb) (str idx) (str vals) "set"))))
+         (u2 (want-ok h "dirty the owned table" (d reg st "HYBRID_TBE_UPDATE" (list (str ram-tb) (str idx) (str vals) "set"))))
+         (ram-stats (want-ok h "owned stats" (d reg st "HYBRID_TBE_STATS" (list (str ram-tb)))))
+         (owned-backing (field ram-stats "backing"))
+         (backing2 (f32-tensor st2 (list 2 2) (list 1.0 1.0 2.0 2.0)))
+         (tb2 (want-ok h "neighbour table"
+                       (d reg st2 "HYBRID_TBE_CREATE" (list "2" "2" "1" (str backing2)))))
+         (idx2 (i64-tensor st2 (list 0)))
+         (vals2 (f32-tensor st2 (list 1 2) (list 7.0 7.0)))
+         (u3 (want-ok h "dirty the neighbour" (d reg st2 "HYBRID_TBE_UPDATE" (list (str tb2) (str idx2) (str vals2) "set"))))
+         (poisoned (rt/rt-set-poisoned! st))
+         (down (want-ok h "teardown runs on a poisoned session" (hy/hybrid-tbe-teardown! ctx st)))
+         (q1 (check h "both tables closed, flushed, and freed"
+                    (and (fx= down 2) (not (alive-p st owned-backing))
+                         (fx= (open-fds) fds-before)
+                         (equal (read-f32-file path 4) (list 1.0 1.0 9.0 9.0)))))
+         (again (want-ok h "a second teardown finds nothing" (hy/hybrid-tbe-teardown! ctx st)))
+         (s2 (want-ok h "the neighbour still answers" (d reg st2 "HYBRID_TBE_STATS" (list (str tb2)))))
+         (q2 (check h "the neighbour kept its dirty row"
+                    (and (fx= again 0) (fx= (field s2 "dirty") 1) (alive-p st2 backing2))))
+         (down2 (want-ok h "neighbour teardown" (hy/hybrid-tbe-teardown! ctx st2)))
+         (q3 (check h "teardown flushed the neighbour too"
+                    (and (fx= down2 1) (equal (read-f32 st2 backing2 0 2) (list 7.0 7.0))))))
+    (c-unlink path)
+    (c-rmdir dir)
+    (rt/rt-state-destroy! st)
+    (rt/rt-state-destroy! st2)))
+
+;; A destroyed session's address is reused, but its session ID is not.
+;; Session A owns a plan and a hybrid table; after A is destroyed, 32 fresh
+;; sessions on the same registry must all get ERR_BAD_HANDLE for every read,
+;; run, and free of A's plan and hybrid table, and then A is simply gone.
+(def- check-dead-session ((h i64) (reg rt/VerbRegistry) (plan-id i64) (tb i64) (i i64)) -> i64 (!ffi !dyn !io)
+  (if (fx>= i 32)
+    0
+    (let* ((st (rt/rt-state-new 1))
+           (idx (i64-tensor st (list 0)))
+           (vals (f32-tensor st (list 1) (list 1.0)))
+           (tag (str i)))
+      (want-err h (cat "dead plan INFO " tag) "ERR_BAD_HANDLE"
+                (d reg st "PLAN_INFO" (list (str plan-id))))
+      (want-err h (cat "dead plan COMPILE " tag) "ERR_BAD_HANDLE"
+                (d reg st "PLAN_COMPILE" (list (str plan-id))))
+      (want-err h (cat "dead plan ADD_OP " tag) "ERR_BAD_HANDLE"
+                (d reg st "PLAN_ADD_OP" (list (str plan-id) "value" "T_ECHO" "x")))
+      (want-err h (cat "dead plan EXEC " tag) "ERR_BAD_HANDLE"
+                (d reg st "PLAN_EXEC" (list (str plan-id))))
+      (want-err h (cat "dead plan FREE " tag) "ERR_BAD_HANDLE"
+                (d reg st "PLAN_FREE" (list (str plan-id))))
+      (want-err h (cat "dead table LOOKUP " tag) "ERR_BAD_HANDLE"
+                (d reg st "HYBRID_TBE_LOOKUP" (list (str tb) (str idx) "-" "sum")))
+      (want-err h (cat "dead table UPDATE " tag) "ERR_BAD_HANDLE"
+                (d reg st "HYBRID_TBE_UPDATE" (list (str tb) (str idx) (str vals) "set")))
+      (want-err h (cat "dead table STATS " tag) "ERR_BAD_HANDLE"
+                (d reg st "HYBRID_TBE_STATS" (list (str tb))))
+      (want-err h (cat "dead table FLUSH " tag) "ERR_BAD_HANDLE"
+                (d reg st "HYBRID_TBE_FLUSH" (list (str tb))))
+      (want-err h (cat "dead table EVICT " tag) "ERR_BAD_HANDLE"
+                (d reg st "HYBRID_TBE_EVICT" (list (str tb) "all")))
+      (want-err h (cat "dead table DESTROY " tag) "ERR_BAD_HANDLE"
+                (d reg st "HYBRID_TBE_DESTROY" (list (str tb))))
+      (rt/rt-state-destroy! st)
+      (check-dead-session h reg plan-id tb (fx+ i 1)))))
+
+(def- test-session-id-reuse ((h i64)) -> i64 (!ffi !dyn !io)
+  (let* ((reg0 (rt/verb-registry-new))
+         (hy (hy/register-hybrid-tbe-context! reg0))
+         (pl (pl/register-plan-context! (cdr hy)))
+         (ctx-hy (car hy))
+         (ctx-pl (car pl))
+         (reg (cdr pl))
+         (st-a (rt/rt-state-new 1))
+         (plan-id (want-ok h "A plan begins" (d reg st-a "PLAN_BEGIN" (list "0"))))
+         (s0 (want-ok h "A step captured"
+                      (d reg st-a "PLAN_ADD_OP" (list (str plan-id) "value" "T_ECHO" "x"))))
+         (tb (want-ok h "A hybrid table"
+                      (d reg st-a "HYBRID_TBE_CREATE" (list "2" "1" "1"))))
+         (idx-a (i64-tensor st-a (list 0)))
+         (alive (want-ok h "A reads its own table"
+                         (d reg st-a "HYBRID_TBE_LOOKUP" (list (str tb) (str idx-a) "-" "sum"))))
+         (gone (rt/rt-state-destroy! st-a))
+         (ran (check-dead-session h reg plan-id tb 0))
+         (q1 (check h "none of B1..B32 could touch A's plan or table" (fx= ran 0))))
+    0))
+
+;; Plan teardown plus owner checks: plan-teardown! drops exactly one
+;; session's plans, is safe to run twice, and the neighbour keeps its own.
+(def- test-plan-teardown ((h i64)) -> i64 (!ffi !dyn !io)
+  (let* ((reg0 (rt/verb-registry-new))
+         (pl (pl/register-plan-context! reg0))
+         (ctx (car pl))
+         (reg (cdr pl))
+         (st (rt/rt-state-new 1))
+         (st2 (rt/rt-state-new 1))
+         (pid (want-ok h "teardown plan" (d reg st "PLAN_BEGIN" (list "0"))))
+         (s0 (want-ok h "teardown step"
+                      (d reg st "PLAN_ADD_OP" (list (str pid) "value" "T_ECHO" "x"))))
+         (pid2 (want-ok h "neighbour plan" (d reg st2 "PLAN_BEGIN" (list "0"))))
+         (down (want-ok h "plan teardown" (pl/plan-teardown! ctx st)))
+         (again (want-ok h "second teardown" (pl/plan-teardown! ctx st)))
+         (e1 (want-err h "torn-down plan is gone, not foreign" "ERR_NOT_FOUND"
+                       (d reg st "PLAN_INFO" (list (str pid)))))
+         (info (want-ok h "the neighbour's plan survived" (d reg st2 "PLAN_INFO" (list (str pid2)))))
+         (e2 (want-err h "the other session still refuses" "ERR_BAD_HANDLE"
+                       (d reg st "PLAN_INFO" (list (str pid2)))))
+         (q1 (check h "teardown dropped one, the second found none"
+                    (and (fx= down 1) (fx= again 0) (fx= (info-int info "id") pid2)))))
+    (rt/rt-state-destroy! st)
+    (rt/rt-state-destroy! st2)))
+
+;; A plan accepts exactly 16384 steps; the 16385th is refused.
+(def- add-steps-to-cap ((reg rt/VerbRegistry) (st rt/RtState) (pid i64) (i i64)) -> i64 (!ffi !dyn)
+  (if (fx>= i 16384)
+    0
+    (let ((r (d reg st "PLAN_ADD_OP" (list (str pid) "value" "T_ECHO" "x"))))
+      (if (eq (car r) 'ok) (add-steps-to-cap reg st pid (fx+ i 1)) -1))))
+
+(def- test-plan-step-cap ((h i64)) -> i64 (!ffi !dyn !io)
+  (let* ((reg0 (rt/verb-registry-new))
+         (pl (pl/register-plan-context! reg0))
+         (reg (cdr pl))
+         (st (rt/rt-state-new 1))
+         (pid (want-ok h "cap plan begins" (d reg st "PLAN_BEGIN" (list "0"))))
+         (filled (add-steps-to-cap reg st pid 0))
+         (info (want-ok h "cap info" (d reg st "PLAN_INFO" (list (str pid)))))
+         (e1 (want-err h "the 16385th step refuses" "ERR_INVALID_ARG"
+                       (d reg st "PLAN_ADD_OP" (list (str pid) "value" "T_ECHO" "x"))))
+         (down (want-ok h "cap teardown" (pl/plan-teardown! (car pl) st)))
+         (q1 (check h "exactly 16384 steps fit, and the cap is a refusal, not a trap"
+                    (and (fx= filled 0) (fx= (info-int info "ops") 16384) (fx= down 1)))))
+    (rt/rt-state-destroy! st)))
+
+;; M3: if the backing file is shortened from outside after CREATE, FLUSH and
+;; DESTROY return ERR_IO and leave the dirty row dirty. The file is then
+;; rewritten whole and the same flush succeeds, proving the refusal was the
+;; truncation rather than a stuck table.
+(def- test-hybrid-backing-extent ((h i64)) -> i64 (!ffi !dyn !io)
+  (let* ((st (rt/rt-state-new 1))
+         (reg (car (make-registry)))
+         (dir (scratch-dir))
+         (path (cat dir "/rw.bin"))
+         (w (write-f32-file path (list 10.0 20.0 30.0 40.0)))
+         (tb (want-ok h "extent table creates"
+                      (d reg st "HYBRID_TBE_CREATE" (list "2" "2" "1" "f32" "rw" path "-"))))
+         (idx (i64-tensor st (list 1)))
+         (vals (f32-tensor st (list 1 2) (list 9.0 9.0)))
+         (upd (want-ok h "dirty a row" (d reg st "HYBRID_TBE_UPDATE" (list (str tb) (str idx) (str vals) "set"))))
+         (trunc (truncate-path! path 0))
+         (size0 (file-size path))
+         (e1 (want-err h "a shortened backing refuses FLUSH" "ERR_IO"
+                       (d reg st "HYBRID_TBE_FLUSH" (list (str tb)))))
+         (e2 (want-err h "a shortened backing refuses DESTROY" "ERR_IO"
+                       (d reg st "HYBRID_TBE_DESTROY" (list (str tb)))))
+         (s (want-ok h "stats after the refusals" (d reg st "HYBRID_TBE_STATS" (list (str tb)))))
+         (q1 (check h "the row stayed dirty and the file stayed untouched"
+                    (and (fx= trunc 0) (fx= size0 0) (fx= (field s "dirty") 1)
+                         (fx= (field s "cached") 1))))
+         (w2 (write-f32-file path (list 10.0 20.0 30.0 40.0)))
+         (fl (want-ok h "restored file flushes" (d reg st "HYBRID_TBE_FLUSH" (list (str tb)))))
+         (s2 (want-ok h "stats after the restore" (d reg st "HYBRID_TBE_STATS" (list (str tb)))))
+         (gone (want-ok h "clean destroy" (d reg st "HYBRID_TBE_DESTROY" (list (str tb)))))
+         (q2 (check h "the retry landed once, dirty cleared, file whole"
+                    (and (fx= fl 1) (fx= (field s2 "dirty") 0)
+                         (equal (read-f32-file path 4) (list 10.0 20.0 9.0 9.0))))))
+    (c-unlink path)
+    (c-rmdir dir)
+    (rt/rt-state-destroy! st)))
+
+;; Clean sync path and the close(2) return check: a dirty flush lands and is
+;; synced, a clean flush writes nothing, destroy succeeds, and no descriptor
+;; leaks across the whole life. The sync-failure half runs in the child mode
+;; below (LD_PRELOAD interposer), since a regular test file cannot be made
+;; to refuse fsync while still accepting pwrite.
+(def- test-hybrid-sync-success ((h i64)) -> i64 (!ffi !dyn !io)
+  (let* ((st (rt/rt-state-new 1))
+         (reg (car (make-registry)))
+         (dir (scratch-dir))
+         (path (cat dir "/rw.bin"))
+         (w (write-f32-file path (list 1.0 2.0 3.0 4.0)))
+         (fds-before (open-fds))
+         (tb (want-ok h "sync table creates"
+                      (d reg st "HYBRID_TBE_CREATE" (list "2" "2" "1" "f32" "rw" path "-"))))
+         (idx (i64-tensor st (list 1)))
+         (vals (f32-tensor st (list 1 2) (list 8.0 8.0)))
+         (upd (want-ok h "dirty the row" (d reg st "HYBRID_TBE_UPDATE" (list (str tb) (str idx) (str vals) "set"))))
+         (fl (want-ok h "flush writes and syncs" (d reg st "HYBRID_TBE_FLUSH" (list (str tb)))))
+         (fl2 (want-ok h "a clean flush writes nothing" (d reg st "HYBRID_TBE_FLUSH" (list (str tb)))))
+         (q1 (check h "flush landed, synced, and kept the file whole"
+                    (and (fx= fl 1) (fx= fl2 0)
+                         (equal (read-f32-file path 4) (list 1.0 2.0 8.0 8.0)))))
+         (gone (want-ok h "destroy after sync" (d reg st "HYBRID_TBE_DESTROY" (list (str tb)))))
+         (q2 (check h "destroy leaked no descriptor" (fx= (open-fds) fds-before))))
+    (c-unlink path)
+    (c-rmdir dir)
+    (rt/rt-state-destroy! st)))
+
+;; Sync-failure path, child mode only: with the interposer making the first
+;; fsync fail (EIO), a flush still wrote the row's bytes but must return
+;; ERR_IO with the row dirty and nothing counted as written; DESTROY cannot
+;; close either. Run with ALIEN_HYBRID_FSYNC_FAIL=1 and an LD_PRELOAD that
+;; fails one fsync.
+(def- test-hybrid-sync-failure ((h i64)) -> i64 (!ffi !dyn !io)
+  (let* ((st (rt/rt-state-new 1))
+         (reg (car (make-registry)))
+         (dir (scratch-dir))
+         (path (cat dir "/rw.bin"))
+         (w (write-f32-file path (list 1.0 2.0 3.0 4.0)))
+         (tb (want-ok h "sync-failure table creates"
+                      (d reg st "HYBRID_TBE_CREATE" (list "2" "2" "1" "f32" "rw" path "-"))))
+         (idx (i64-tensor st (list 1)))
+         (vals (f32-tensor st (list 1 2) (list 8.0 8.0)))
+         (upd (want-ok h "dirty the row" (d reg st "HYBRID_TBE_UPDATE" (list (str tb) (str idx) (str vals) "set"))))
+         (e1 (want-err h "a failed sync refuses FLUSH" "ERR_IO"
+                       (d reg st "HYBRID_TBE_FLUSH" (list (str tb)))))
+         (s (want-ok h "stats after the failed sync" (d reg st "HYBRID_TBE_STATS" (list (str tb)))))
+         (q1 (check h "the row is dirty again and nothing counted as written"
+                    (and (fx= (field s "dirty") 1) (fx= (field s "dirty_writebacks") 0))))
+         (gone (want-ok h "the retry flush syncs" (d reg st "HYBRID_TBE_FLUSH" (list (str tb)))))
+         (s2 (want-ok h "stats after the retry" (d reg st "HYBRID_TBE_STATS" (list (str tb)))))
+         (q2 (check h "the retry counted exactly one write"
+                    (and (fx= gone 1) (fx= (field s2 "dirty") 0)
+                         (fx= (field s2 "dirty_writebacks") 1)
+                         (equal (read-f32-file path 4) (list 1.0 2.0 8.0 8.0)))))
+         (gone2 (want-ok h "clean destroy" (d reg st "HYBRID_TBE_DESTROY" (list (str tb))))))
+    (c-unlink path)
+    (c-rmdir dir)
+    (rt/rt-state-destroy! st)))
+
+;; L5: a refused CREATE that already opened both files releases them; a bf16
+;; table larger than one load chunk decodes its second chunk at the right offset.
+(def- test-hybrid-leak-bf16-chunk ((h i64)) -> i64 (!ffi !dyn !io)
+  (let* ((st (rt/rt-state-new 1))
+         (reg (car (make-registry)))
+         (dir (scratch-dir))
+         (path (cat dir "/rw.bin"))
+         (w (write-f32-file path (list 1.0 2.0 3.0 4.0)))
+         (fds-before (open-fds))
+         (e1 (want-err h "weights and accumulator can't be one file" "ERR_INVALID_ARG"
+                       (d reg st "HYBRID_TBE_CREATE" (list "2" "2" "1" "f32" "rw" path path))))
+         (q1 (check h "the refused create leaked no descriptor" (fx= (open-fds) fds-before)))
+         (big (cat dir "/big.bin"))
+         (w2 (write-bf16-probe-file big 257 4096))
+         (tb (want-ok h "big bf16 table creates"
+                      (d reg st "HYBRID_TBE_CREATE" (list "257" "4096" "2" "bf16" "ro" big "-"))))
+         (idx (i64-tensor st (list 256)))
+         (out (want-ok h "second-chunk lookup"
+                       (d reg st "HYBRID_TBE_LOOKUP" (list (str tb) (str idx) "-" "sum"))))
+         (q2 (check h "the second chunk decoded at the right offset"
+                    (equal (read-f32 st out 0 2) (list 32.0 -64.0))))
+         (gone (want-ok h "big destroy" (d reg st "HYBRID_TBE_DESTROY" (list (str tb))))))
+    (c-unlink path)
+    (c-unlink big)
+    (c-rmdir dir)
+    (rt/rt-state-destroy! st)))
+
+;; Close every open descriptor above the standard streams, so a table's
+;; descriptors go away without the table knowing.
+(def- close-all-fds! ((fd i64)) -> i64 !ffi
+  (if (fx>= fd 1024)
+    0
+    (progn
+      (if (fx>= (c-fcntl fd 1) 0) (c-close fd) 0)
+      (close-all-fds! (fx+ fd 1)))))
+
+;; First open descriptor at or above fd, or -1 when none sits below 1024.
+(def- first-open-fd-from ((fd i64)) -> i64 !ffi
+  (cond
+    ((fx>= fd 1024) -1)
+    ((fx>= (c-fcntl fd 1) 0) fd)
+    (t (first-open-fd-from (fx+ fd 1)))))
+
+;; H2: two tables on one file see each other's flushes, and a 128 MiB file
+;; with a small cache uses cache-sized memory instead of the whole file.
+(def- test-hybrid-two-tables-bounded ((h i64)) -> i64 (!ffi !dyn !io)
+  (let* ((st (rt/rt-state-new 1))
+         (reg (car (make-registry)))
+         (dir (scratch-dir))
+         (path (cat dir "/rw.bin"))
+         (w (write-f32-file path (list 1.0 2.0 3.0 4.0)))
+         (ta (want-ok h "shared file table A creates"
+                      (d reg st "HYBRID_TBE_CREATE" (list "2" "2" "1" "f32" "rw" path "-"))))
+         (tb-b (want-ok h "shared file table B creates"
+                        (d reg st "HYBRID_TBE_CREATE" (list "2" "2" "1" "f32" "rw" path "-"))))
+         (idx0 (i64-tensor st (list 0)))
+         (vals (f32-tensor st (list 1 2) (list 9.0 10.0)))
+         (upd (want-ok h "table A updates row 0"
+                       (d reg st "HYBRID_TBE_UPDATE" (list (str ta) (str idx0) (str vals) "set"))))
+         (fl (want-ok h "table A flushes" (d reg st "HYBRID_TBE_FLUSH" (list (str ta)))))
+         (out-b (want-ok h "table B first reads row 0"
+                         (d reg st "HYBRID_TBE_LOOKUP" (list (str tb-b) (str idx0) "-" "sum"))))
+         (q1 (check h "table B sees the flushed update on its first read"
+                    (equal (read-f32 st out-b 0 2) (list 9.0 10.0))))
+         (gone-a (want-ok h "table A destroy" (d reg st "HYBRID_TBE_DESTROY" (list (str ta)))))
+         (gone-b (want-ok h "table B destroy" (d reg st "HYBRID_TBE_DESTROY" (list (str tb-b)))))
+         (q2 (check h "the shared file holds the update"
+                    (equal (read-f32-file path 4) (list 9.0 10.0 3.0 4.0))))
+         (big (cat dir "/big.bin"))
+         (fd (c-open3 big 577 384))
+         (sized (c-ftruncate fd 134217728))
+         (closed (c-close fd))
+         (vm-before (current-vm-bytes))
+         (tb-big (want-ok h "128 MiB file table creates"
+                          (d reg st "HYBRID_TBE_CREATE" (list "32768" "1024" "128" "f32" "rw" big "-"))))
+         (vm-after (current-vm-bytes))
+         (vm-delta (fx- vm-after vm-before))
+         (big-stats (want-ok h "128 MiB stats" (d reg st "HYBRID_TBE_STATS" (list (str tb-big)))))
+         (big-idx (i64-tensor st (list 32767)))
+         (big-out (want-ok h "last sparse row reads as zero"
+                           (d reg st "HYBRID_TBE_LOOKUP" (list (str tb-big) (str big-idx) "-" "sum"))))
+         (big-gone (want-ok h "128 MiB destroy" (d reg st "HYBRID_TBE_DESTROY" (list (str tb-big)))))
+         (q3 (check h "128 MiB backing uses only cache-sized memory"
+                    (and (fx< vm-delta 16777216) (fx= (field big-stats "host_bytes") 524288)
+                         (equal (read-f32 st big-out 0 2) (list 0.0 0.0))))))
+    (c-unlink path)
+    (c-unlink big)
+    (c-rmdir dir)
+    (rt/rt-state-destroy! st)))
+
+;; Closing both descriptors failing must report ERR_IO, never ok. The
+;; table holds a weights and an accumulator descriptor; closing everything
+;; underneath it makes both closes fail, which the old xor left as ok.
+(def- test-hybrid-close-both-fail ((h i64)) -> i64 (!ffi !dyn !io)
+  (let* ((st (rt/rt-state-new 1))
+         (reg (car (make-registry)))
+         (dir (scratch-dir))
+         (path (cat dir "/rw.bin"))
+         (acc (cat dir "/acc.bin"))
+         (w (write-f32-file path (list 1.0 2.0 3.0 4.0)))
+         (w2 (write-f32-file acc (list 0.0 0.0)))
+         (tb (want-ok h "both-fail table creates"
+                      (d reg st "HYBRID_TBE_CREATE" (list "2" "2" "1" "f32" "rw" path acc))))
+         (cleared (close-all-fds! 3))
+         (gone (want-err h "closing both descriptors failing reports ERR_IO" "ERR_IO"
+                         (d reg st "HYBRID_TBE_DESTROY" (list (str tb) "discard"))))
+         (e1 (want-err h "the failed table is still dropped" "ERR_NOT_FOUND"
+                       (d reg st "HYBRID_TBE_STATS" (list (str tb)))))
+         (q1 (check h "the double close failure was reported" (eq (car gone) 'err))))
+    (c-unlink path)
+    (c-unlink acc)
+    (c-rmdir dir)
+    (rt/rt-state-destroy! st)))
+
+;; M3: a clean flush and a clean destroy still run fsync, proved with no
+;; external library. After an eviction leaves zero dirty rows, the table's
+;; descriptor is swapped for an O_PATH view of the same file: statx still
+;; sees the full size so the extent check passes, but fsync fails EBADF, and
+;; with nothing dirty only fsync can report it. Removing the fsync call
+;; would turn both refusals into successes and fail this test.
+(def- test-hybrid-clean-sync ((h i64)) -> i64 (!ffi !dyn !io)
+  (let* ((st (rt/rt-state-new 1))
+         (reg (car (make-registry)))
+         (dir (scratch-dir))
+         (path (cat dir "/rw.bin"))
+         (w (write-f32-file path (list 10.0 20.0 30.0 40.0)))
+         (cleared (close-all-fds! 3))
+         (tb (want-ok h "clean-sync table creates"
+                      (d reg st "HYBRID_TBE_CREATE" (list "2" "2" "1" "f32" "rw" path "-"))))
+         (idx1 (i64-tensor st (list 1)))
+         (vals (f32-tensor st (list 1 2) (list 9.0 9.0)))
+         (upd (want-ok h "dirty row 1"
+                       (d reg st "HYBRID_TBE_UPDATE" (list (str tb) (str idx1) (str vals) "set"))))
+         (ev (want-ok h "evict the dirty row" (d reg st "HYBRID_TBE_EVICT" (list (str tb) "all"))))
+         (s0 (want-ok h "stats after eviction" (d reg st "HYBRID_TBE_STATS" (list (str tb)))))
+         (q0 (check h "eviction left zero dirty rows" (fx= (field s0 "dirty") 0)))
+         (tfd (first-open-fd-from 3))
+         (dummy (c-open3 path 0 0))
+         (q1 (check h "the descriptor swap saw one table descriptor" (fx>= tfd 3)))
+         (stashed (c-close tfd))
+         (opath (c-open3 path 2621440 0))
+         (q2 (check h "the O_PATH view reused the table slot" (fx= opath tfd)))
+         (e1 (want-err h "a clean FLUSH still syncs" "ERR_IO"
+                       (d reg st "HYBRID_TBE_FLUSH" (list (str tb)))))
+         (s1 (want-ok h "stats after the failed sync" (d reg st "HYBRID_TBE_STATS" (list (str tb)))))
+         (q3 (check h "the failed sync kept the clean cache" (fx= (field s1 "dirty") 0)))
+         (closed-op (c-close tfd))
+         (restored (c-open3 path 2 0))
+         (q4 (check h "the writable view reused the slot again" (fx= restored tfd)))
+         (e-restored (want-err h "restored flush stays sync-lost, never false ok" "ERR_IO"
+                       (d reg st "HYBRID_TBE_FLUSH" (list (str tb)))))
+         (s-restored (want-ok h "stats after sticky flush" (d reg st "HYBRID_TBE_STATS" (list (str tb)))))
+         (q-restored (check h "sticky flush keeps sync debt and poison flag"
+                    (and (fx= (field s-restored "needs_sync") 1) (fx= (field s-restored "sync_lost") 1)
+                         (fx= (field s-restored "dirty") 0))))
+         (closed2 (c-close tfd))
+         (opath2 (c-open3 path 2621440 0))
+         (q5 (check h "the second O_PATH view reused the slot" (fx= opath2 tfd)))
+         (e2 (want-err h "a clean DESTROY still syncs" "ERR_IO"
+                       (d reg st "HYBRID_TBE_DESTROY" (list (str tb)))))
+         (s2 (want-ok h "the table survived the failed destroy" (d reg st "HYBRID_TBE_STATS" (list (str tb)))))
+         (closed-op2 (c-close tfd))
+         (restored2 (c-open3 path 2 0))
+         (gone (want-ok h "discard is the way out after sync loss" (d reg st "HYBRID_TBE_DESTROY" (list (str tb) "discard"))))
+         (q6 (check h "the evicted update reached the file"
+                    (equal (read-f32-file path 4) (list 10.0 20.0 9.0 9.0)))))
+    (c-close dummy)
+    (c-unlink path)
+    (c-rmdir dir)
+    (rt/rt-state-destroy! st)))
+
+;; M7: FLUSH and DESTROY on a truncated read-only table return ok,
+;; because there is nothing to write.
+(def- test-hybrid-ro-trunc-flush ((h i64)) -> i64 (!ffi !dyn !io)
+  (let* ((st (rt/rt-state-new 1))
+         (reg (car (make-registry)))
+         (dir (scratch-dir))
+         (path (cat dir "/ro.bin"))
+         (w (write-f32-file path (list 1.0 2.0 3.0 4.0)))
+         (tb (want-ok h "ro trunc table creates"
+                      (d reg st "HYBRID_TBE_CREATE" (list "2" "2" "1" "f32" "ro" path "-"))))
+         (trunc (truncate-path! path 0))
+         (fl (want-ok h "truncated ro FLUSH returns ok" (d reg st "HYBRID_TBE_FLUSH" (list (str tb)))))
+         (q1 (check h "ro flush wrote nothing and succeeded" (fx= fl 0)))
+         (gone (want-ok h "truncated ro DESTROY returns ok" (d reg st "HYBRID_TBE_DESTROY" (list (str tb)))))
+         (q2 (check h "ro table freed after flush and destroy" (fx= gone 0))))
+    (c-unlink path)
+    (c-rmdir dir)
+    (rt/rt-state-destroy! st)))
+
+;; M3/M4: a read-only backing shortened while row 0 is cached refuses
+;; even a cache hit with ERR_IO, and the same lookup succeeds once whole.
+(def- test-hybrid-ro-extent ((h i64)) -> i64 (!ffi !dyn !io)
+  (let* ((st (rt/rt-state-new 1))
+         (reg (car (make-registry)))
+         (dir (scratch-dir))
+         (path (cat dir "/ro.bin"))
+         (w (write-f32-file path (list 1.0 2.0 3.0 4.0)))
+         (tb (want-ok h "ro extent table creates"
+                      (d reg st "HYBRID_TBE_CREATE" (list "2" "2" "1" "f32" "ro" path "-"))))
+         (idx0 (i64-tensor st (list 0)))
+         (out (want-ok h "ro lookup caches row 0"
+                       (d reg st "HYBRID_TBE_LOOKUP" (list (str tb) (str idx0) "-" "sum"))))
+         (q1 (check h "ro row reads before shrink"
+                    (equal (read-f32 st out 0 2) (list 1.0 2.0))))
+         (s0 (want-ok h "cache holds row 0" (d reg st "HYBRID_TBE_STATS" (list (str tb)))))
+         (trunc (truncate-path! path 8))
+         (size1 (file-size path))
+         (e1 (want-err h "cached hit on truncated file refuses LOOKUP" "ERR_IO"
+                       (d reg st "HYBRID_TBE_LOOKUP" (list (str tb) (str idx0) "-" "sum"))))
+         (s (want-ok h "stats after refused hit" (d reg st "HYBRID_TBE_STATS" (list (str tb)))))
+         (q2 (check h "refused hit kept the cached row"
+                    (and (fx= trunc 0) (fx= size1 8) (fx= (field s "cached") 1))))
+         (w2 (write-f32-file path (list 1.0 2.0 3.0 4.0)))
+         (out2 (want-ok h "restored ro lookup reads again"
+                        (d reg st "HYBRID_TBE_LOOKUP" (list (str tb) (str idx0) "-" "sum"))))
+         (q3 (check h "restored ro row reads whole"
+                    (equal (read-f32 st out2 0 2) (list 1.0 2.0))))
+         (gone (want-ok h "ro destroy" (d reg st "HYBRID_TBE_DESTROY" (list (str tb))))))
+    (c-unlink path)
+    (c-rmdir dir)
+    (rt/rt-state-destroy! st)))
+
+;; Run n failed lookups for row idx, requiring ERR_IO on every one.
+(def- fail-lookup-loop ((reg rt/VerbRegistry) (st rt/RtState) (tb i64) (idx i64) (i i64) (n i64)) -> i64 (!ffi !dyn)
+  (if (fx>= i n)
+    0
+    (let ((r (d reg st "HYBRID_TBE_LOOKUP" (list (str tb) (str idx) "-" "sum"))))
+      (if (and (eq (car r) 'err) (equal (rt/rterr-code (cdr r)) "ERR_IO"))
+        (fail-lookup-loop reg st tb idx (fx+ i 1) n)
+        -1))))
+
+;; 10,000 failed lookups leave the LRU queue bounded at zero, so a
+;; truncated read-only file cannot leak one queue entry per failure.
+(def- test-hybrid-lru-fail-bound ((h i64)) -> i64 (!ffi !dyn !io)
+  (let* ((st (rt/rt-state-new 1))
+         (reg (car (make-registry)))
+         (dir (scratch-dir))
+         (path (cat dir "/ro.bin"))
+         (w (write-f32-file path (list 1.0 2.0 3.0 4.0)))
+         (tb (want-ok h "lru-bound table creates"
+                      (d reg st "HYBRID_TBE_CREATE" (list "2" "2" "1" "f32" "ro" path "-"))))
+         (idx (i64-tensor st (list 0)))
+         (trunc (truncate-path! path 0))
+         (ran (fail-lookup-loop reg st tb idx 0 10000))
+         (s (want-ok h "stats after 10000 failures" (d reg st "HYBRID_TBE_STATS" (list (str tb)))))
+         (q1 (check h "10000 failed lookups left the queue empty"
+                    (and (fx= ran 0) (fx= (field s "misses") 10000)
+                         (fx= (field s "cached") 0) (fx= (field s "qlen") 0)
+                         (fx= (field s "dirty") 0))))
+         (w2 (write-f32-file path (list 1.0 2.0 3.0 4.0)))
+         (out (want-ok h "restored lookup after failures"
+                       (d reg st "HYBRID_TBE_LOOKUP" (list (str tb) (str idx) "-" "sum"))))
+         (q2 (check h "restored row reads after failures"
+                    (equal (read-f32 st out 0 2) (list 1.0 2.0))))
+         (gone (want-ok h "lru-bound destroy" (d reg st "HYBRID_TBE_DESTROY" (list (str tb))))))
+    (c-unlink path)
+    (c-rmdir dir)
+    (rt/rt-state-destroy! st)))
+
+;; An evicted dirty row sets the table-level needs-sync flag, a failed
+;; fsync leaves it set with the cache still clean, and the retry syncs.
+(def- test-hybrid-needs-sync ((h i64)) -> i64 (!ffi !dyn !io)
+  (let* ((st (rt/rt-state-new 1))
+         (reg (car (make-registry)))
+         (dir (scratch-dir))
+         (path (cat dir "/rw.bin"))
+         (w (write-f32-file path (list 10.0 20.0 30.0 40.0)))
+         (cleared (close-all-fds! 3))
+         (tb (want-ok h "needs-sync table creates"
+                      (d reg st "HYBRID_TBE_CREATE" (list "2" "2" "1" "f32" "rw" path "-"))))
+         (idx1 (i64-tensor st (list 1)))
+         (vals (f32-tensor st (list 1 2) (list 9.0 9.0)))
+         (upd (want-ok h "dirty row 1"
+                       (d reg st "HYBRID_TBE_UPDATE" (list (str tb) (str idx1) (str vals) "set"))))
+         (ev (want-ok h "evict the dirty row" (d reg st "HYBRID_TBE_EVICT" (list (str tb) "all"))))
+         (s0 (want-ok h "stats after eviction" (d reg st "HYBRID_TBE_STATS" (list (str tb)))))
+         (q0 (check h "eviction owes a sync with zero dirty rows"
+                    (and (fx= (field s0 "dirty") 0) (fx= (field s0 "needs_sync") 1))))
+         (tfd (first-open-fd-from 3))
+         (dummy (c-open3 path 0 0))
+         (stashed (c-close tfd))
+         (opath (c-open3 path 2621440 0))
+         (q1 (check h "evicted sync swap reuses the table slot" (fx= opath tfd)))
+         (e1 (want-err h "failed sync after eviction refuses" "ERR_IO"
+                       (d reg st "HYBRID_TBE_FLUSH" (list (str tb)))))
+         (s1 (want-ok h "stats after failed evicted sync" (d reg st "HYBRID_TBE_STATS" (list (str tb)))))
+         (q2 (check h "failed sync keeps the sync debt"
+                    (and (fx= (field s1 "dirty") 0) (fx= (field s1 "needs_sync") 1)
+                         (fx= (field s1 "dirty_writebacks") 1))))
+         (closed-op (c-close tfd))
+         (restored (c-open3 path 2 0))
+         (e-restored (want-err h "restored flush stays sync-lost after eviction" "ERR_IO"
+                      (d reg st "HYBRID_TBE_FLUSH" (list (str tb)))))
+         (s2 (want-ok h "stats after sticky retry" (d reg st "HYBRID_TBE_STATS" (list (str tb)))))
+         (q3 (check h "sticky retry keeps debt and poison flag"
+                    (and (fx= (field s2 "needs_sync") 1) (fx= (field s2 "sync_lost") 1)
+                         (fx= (field s2 "dirty") 0)
+                         (equal (read-f32-file path 4) (list 10.0 20.0 9.0 9.0)))))
+         (gone (want-ok h "needs-sync discard" (d reg st "HYBRID_TBE_DESTROY" (list (str tb) "discard")))))
+    (c-close dummy)
+    (c-unlink path)
+    (c-rmdir dir)
+    (rt/rt-state-destroy! st)))
+
+;; Portable fsync failure: swap the table descriptor for /dev/null, whose
+;; pwrite succeeds (bytes discarded) but fsync returns EINVAL on every
+;; Linux kernel, x86-64, ARM64 qemu-aarch64 and Valgrind. A descriptor for
+;; a non-regular file skips the size gate so the copy and the sync
+;; themselves report. Removing mark-dirty-rows leaves the row clean and
+;; the retry writes nothing, so the default suite fails without it.
+(def- test-hybrid-dirty-sync-default ((h i64)) -> i64 (!ffi !dyn !io)
+  (let* ((st (rt/rt-state-new 1))
+         (reg (car (make-registry)))
+         (dir (scratch-dir))
+         (path (cat dir "/rw.bin"))
+         (w (write-f32-file path (list 1.0 2.0 3.0 4.0)))
+         (cleared (close-all-fds! 3))
+         (tb (want-ok h "dirty-sync table creates"
+                      (d reg st "HYBRID_TBE_CREATE" (list "2" "2" "1" "f32" "rw" path "-"))))
+         (idx (i64-tensor st (list 1)))
+         (vals (f32-tensor st (list 1 2) (list 8.0 8.0)))
+         (upd (want-ok h "dirty the row"
+                       (d reg st "HYBRID_TBE_UPDATE" (list (str tb) (str idx) (str vals) "set"))))
+         (tfd (first-open-fd-from 3))
+         (dummy (c-open3 path 0 0))
+         (q0 (check h "dirty-sync swap saw the table descriptor" (fx>= tfd 3)))
+         (saved (c-dup tfd))
+         (nullfd (c-open3 "/dev/null" 1 0))
+         (swapped (c-dup2 nullfd tfd))
+         (first (d reg st "HYBRID_TBE_FLUSH" (list (str tb)))))
+    (check h "portable failed sync refuses FLUSH" (eq (car first) 'err))
+    (let* ((s (want-ok h "stats after failed dirty sync" (d reg st "HYBRID_TBE_STATS" (list (str tb)))))
+           (q2 (check h "row is dirty again and nothing counted as written"
+                      (and (fx= (field s "dirty") 1) (fx= (field s "dirty_writebacks") 0)
+                           (fx= (field s "needs_sync") 1)
+                           (equal (read-f32-file path 4) (list 1.0 2.0 3.0 4.0)))))
+           (restored (c-dup2 saved tfd))
+           (fl (want-ok h "the retry flush syncs" (d reg st "HYBRID_TBE_FLUSH" (list (str tb)))))
+           (s2 (want-ok h "stats after the retry" (d reg st "HYBRID_TBE_STATS" (list (str tb)))))
+           (q3 (check h "the retry counted exactly one write"
+                      (and (fx= fl 1) (fx= (field s2 "dirty") 0)
+                           (fx= (field s2 "dirty_writebacks") 1)
+                           (fx= (field s2 "needs_sync") 0)
+                           (equal (read-f32-file path 4) (list 1.0 2.0 8.0 8.0)))))
+           (gone (want-ok h "dirty-sync destroy" (d reg st "HYBRID_TBE_DESTROY" (list (str tb))))))
+      (c-close saved)
+      (c-close nullfd)
+      (c-close dummy)
+      (c-unlink path)
+      (c-rmdir dir)
+      (rt/rt-state-destroy! st))))
+
+;; Rows still resident survive any number of failed flushes. Rows 0 and
+;; 1 stay dirty in the cache across two failed fsyncs on /dev/null, so the
+;; third flush rewrites both and destroys cleanly; sync-lost must stay clear.
+(def- test-hybrid-resident-resync ((h i64)) -> i64 (!ffi !dyn !io)
+  (let* ((st (rt/rt-state-new 1))
+         (reg (car (make-registry)))
+         (dir (scratch-dir))
+         (path (cat dir "/rw.bin"))
+         (w (write-f32-file path (list 1.0 2.0 3.0 4.0)))
+         (cleared (close-all-fds! 3))
+         (tb (want-ok h "resident table creates"
+                      (d reg st "HYBRID_TBE_CREATE" (list "2" "2" "2" "f32" "rw" path "-"))))
+         (idx0 (i64-tensor st (list 0)))
+         (idx1 (i64-tensor st (list 1)))
+         (vals0 (f32-tensor st (list 1 2) (list 7.0 8.0)))
+         (vals1 (f32-tensor st (list 1 2) (list 9.0 10.0)))
+         (upd0 (want-ok h "dirty row 0" (d reg st "HYBRID_TBE_UPDATE" (list (str tb) (str idx0) (str vals0) "set"))))
+         (upd1 (want-ok h "dirty row 1" (d reg st "HYBRID_TBE_UPDATE" (list (str tb) (str idx1) (str vals1) "set"))))
+         (tfd (first-open-fd-from 3))
+         (dummy (c-open3 path 0 0))
+         (q0 (check h "resident swap saw the table descriptor" (fx>= tfd 3)))
+         (saved (c-dup tfd))
+         (nullfd (c-open3 "/dev/null" 1 0))
+         (swapped (c-dup2 nullfd tfd))
+         (e1 (want-err h "first resident flush refuses sync" "ERR_IO"
+                       (d reg st "HYBRID_TBE_FLUSH" (list (str tb)))))
+         (s1 (want-ok h "stats after first failure" (d reg st "HYBRID_TBE_STATS" (list (str tb)))))
+         (q1 (check h "both rows still dirty without poison"
+                    (and (fx= (field s1 "dirty") 2) (fx= (field s1 "sync_lost") 0)
+                         (fx= (field s1 "needs_sync") 1))))
+         (e2 (want-err h "second resident flush refuses sync" "ERR_IO"
+                       (d reg st "HYBRID_TBE_FLUSH" (list (str tb)))))
+         (s2 (want-ok h "stats after second failure" (d reg st "HYBRID_TBE_STATS" (list (str tb)))))
+         (q2 (check h "second failure still has both rows resident"
+                    (and (fx= (field s2 "dirty") 2) (fx= (field s2 "sync_lost") 0)
+                         (fx= (field s2 "dirty_writebacks") 0))))
+         (restored (c-dup2 saved tfd))
+         (fl (want-ok h "third flush rewrites both rows" (d reg st "HYBRID_TBE_FLUSH" (list (str tb)))))
+         (s3 (want-ok h "stats after the retry" (d reg st "HYBRID_TBE_STATS" (list (str tb)))))
+         (q3 (check h "retry counted both writes and synced"
+                    (and (fx= fl 2) (fx= (field s3 "dirty") 0)
+                         (fx= (field s3 "dirty_writebacks") 2)
+                         (fx= (field s3 "sync_lost") 0)
+                         (equal (read-f32-file path 4) (list 7.0 8.0 9.0 10.0)))))
+         (gone (want-ok h "resident destroy succeeds" (d reg st "HYBRID_TBE_DESTROY" (list (str tb))))))
+      (c-close saved)
+      (c-close nullfd)
+      (c-close dummy)
+      (c-unlink path)
+      (c-rmdir dir)
+      (rt/rt-state-destroy! st)))
+
+;; R6: an evicted unsynced row poisons the table. A failed flush leaves both
+;; rows dirty and resident, eviction then writes them through /dev/null, and
+;; the next clean flush fails sync and sets sync-lost, so restored flushes
+;; and destroys keep refusing ERR_IO until discard.
+(def- test-hybrid-evicted-resync-lost ((h i64)) -> i64 (!ffi !dyn !io)
+  (let* ((st (rt/rt-state-new 1))
+         (reg (car (make-registry)))
+         (dir (scratch-dir))
+         (path (cat dir "/rw.bin"))
+         (w (write-f32-file path (list 1.0 2.0 3.0 4.0)))
+         (cleared (close-all-fds! 3))
+         (tb (want-ok h "evicted table creates"
+                      (d reg st "HYBRID_TBE_CREATE" (list "2" "2" "2" "f32" "rw" path "-"))))
+         (idx0 (i64-tensor st (list 0)))
+         (idx1 (i64-tensor st (list 1)))
+         (vals0 (f32-tensor st (list 1 2) (list 7.0 8.0)))
+         (vals1 (f32-tensor st (list 1 2) (list 9.0 10.0)))
+         (upd0 (want-ok h "dirty row 0" (d reg st "HYBRID_TBE_UPDATE" (list (str tb) (str idx0) (str vals0) "set"))))
+         (upd1 (want-ok h "dirty row 1" (d reg st "HYBRID_TBE_UPDATE" (list (str tb) (str idx1) (str vals1) "set"))))
+         (tfd (first-open-fd-from 3))
+         (dummy (c-open3 path 0 0))
+         (q0 (check h "evicted swap saw the table descriptor" (fx>= tfd 3)))
+         (saved (c-dup tfd))
+         (nullfd (c-open3 "/dev/null" 1 0))
+         (swapped (c-dup2 nullfd tfd))
+         (e1 (want-err h "resident flush refuses sync" "ERR_IO"
+                       (d reg st "HYBRID_TBE_FLUSH" (list (str tb)))))
+         (s1 (want-ok h "stats after resident failure" (d reg st "HYBRID_TBE_STATS" (list (str tb)))))
+         (q1 (check h "resident failure leaves rows dirty without poison"
+                    (and (fx= (field s1 "dirty") 2) (fx= (field s1 "sync_lost") 0))))
+         (ev (want-ok h "evict both dirty rows" (d reg st "HYBRID_TBE_EVICT" (list (str tb) "all"))))
+         (s0 (want-ok h "stats after eviction" (d reg st "HYBRID_TBE_STATS" (list (str tb)))))
+         (q2 (check h "eviction owes a sync with zero dirty rows"
+                    (and (fx= (field s0 "dirty") 0) (fx= (field s0 "needs_sync") 1))))
+         (e2 (want-err h "clean flush after eviction refuses sync" "ERR_IO"
+                       (d reg st "HYBRID_TBE_FLUSH" (list (str tb)))))
+         (s2 (want-ok h "stats after evicted failure" (d reg st "HYBRID_TBE_STATS" (list (str tb)))))
+         (q3 (check h "evicted failure sets the lasting poison flag"
+                    (and (fx= (field s2 "sync_lost") 1) (fx= (field s2 "needs_sync") 1)
+                         (fx= (field s2 "dirty") 0))))
+         (restored (c-dup2 saved tfd))
+         (e3 (want-err h "restored flush stays sync-lost" "ERR_IO"
+                       (d reg st "HYBRID_TBE_FLUSH" (list (str tb)))))
+         (e4 (want-err h "restored destroy stays sync-lost" "ERR_IO"
+                       (d reg st "HYBRID_TBE_DESTROY" (list (str tb)))))
+         (s3 (want-ok h "table survived the refused destroy" (d reg st "HYBRID_TBE_STATS" (list (str tb)))))
+         (q4 (check h "poison flag survived with the file untouched"
+                    (and (fx= (field s3 "sync_lost") 1)
+                         (equal (read-f32-file path 4) (list 1.0 2.0 3.0 4.0)))))
+         (gone (want-ok h "discard is the way out" (d reg st "HYBRID_TBE_DESTROY" (list (str tb) "discard")))))
+      (c-close saved)
+      (c-close nullfd)
+      (c-close dummy)
+      (c-unlink path)
+      (c-rmdir dir)
+      (rt/rt-state-destroy! st)))
+
+;; Evicted row lost to a start-check truncate poisons the table: row 0 to
+;; 100 then evicted, row 2 to 300, truncate before flush (start check) must
+;; fail ERR_IO with sync-lost 1, restore (10 20 30) plus re-FLUSH must still
+;; fail ERR_IO, and the default DESTROY must refuse too -- the 100 is never
+;; silently dropped.
+(def- test-hybrid-evicted-truncate-flush ((h i64)) -> i64 (!ffi !dyn !io)
+  (let* ((st (rt/rt-state-new 1))
+         (reg (car (make-registry)))
+         (dir (scratch-dir))
+         (path (cat dir "/etf.bin"))
+         (w (write-f32-file path (list 10.0 20.0 30.0)))
+         (tb (want-ok h "evicted truncate table creates"
+                      (d reg st "HYBRID_TBE_CREATE" (list "3" "1" "3" "f32" "rw" path "-"))))
+         (idx0 (i64-tensor st (list 0)))
+         (idx2 (i64-tensor st (list 2)))
+         (vals0 (f32-tensor st (list 1) (list 100.0)))
+         (vals2 (f32-tensor st (list 1) (list 300.0)))
+         (upd0 (want-ok h "evicted truncate dirties row 0" (d reg st "HYBRID_TBE_UPDATE" (list (str tb) (str idx0) (str vals0) "set"))))
+         (ev0 (want-ok h "evicted truncate evicts row 0" (d reg st "HYBRID_TBE_EVICT" (list (str tb) "0"))))
+         (upd2 (want-ok h "evicted truncate dirties row 2" (d reg st "HYBRID_TBE_UPDATE" (list (str tb) (str idx2) (str vals2) "set"))))
+         (trunc (truncate-path! path 0))
+         (e1 (want-err h "start check truncate fails with sync-lost" "ERR_IO"
+                       (d reg st "HYBRID_TBE_FLUSH" (list (str tb)))))
+         (s1 (want-ok h "evicted truncate stats after start failure" (d reg st "HYBRID_TBE_STATS" (list (str tb)))))
+         (q1 (check h "evicted truncate start failure poisons the table"
+                    (and (fx= trunc 0) (fx= (field s1 "sync_lost") 1)
+                         (fx= (field s1 "needs_sync") 1) (fx= (field s1 "dirty") 1))))
+         (w2 (write-f32-file path (list 10.0 20.0 30.0)))
+         (e2 (want-err h "restored retry still fails" "ERR_IO"
+                       (d reg st "HYBRID_TBE_FLUSH" (list (str tb)))))
+         (s2 (want-ok h "evicted truncate stats after retry" (d reg st "HYBRID_TBE_STATS" (list (str tb)))))
+         (q2 (check h "restored retry never silently loses the evicted row"
+                    (and (fx= (field s2 "sync_lost") 1)
+                         (equal (read-f32-file path 3) (list 10.0 20.0 30.0)))))
+         (e3 (want-err h "default destroy also refuses" "ERR_IO"
+                       (d reg st "HYBRID_TBE_DESTROY" (list (str tb)))))
+         (gone (want-ok h "evicted truncate discard escapes poison" (d reg st "HYBRID_TBE_DESTROY" (list (str tb) "discard")))))
+    (c-unlink path)
+    (c-rmdir dir)
+    (rt/rt-state-destroy! st)))
+
+;; An evicted unsynced row poisons the table on a lookup I/O error: row 0 to
+;; 100 then evicted, truncate the file, a lookup must fail ERR_IO with
+;; sync-lost set, and the restored flush and default destroy keep refusing
+;; until discard.
+(def- test-hybrid-evicted-lookup-poison ((h i64)) -> i64 (!ffi !dyn !io)
+  (let* ((st (rt/rt-state-new 1))
+         (reg (car (make-registry)))
+         (dir (scratch-dir))
+         (path (cat dir "/elp.bin"))
+         (w (write-f32-file path (list 10.0 20.0 30.0)))
+         (tb (want-ok h "lookup-poison table creates"
+                      (d reg st "HYBRID_TBE_CREATE" (list "3" "1" "3" "f32" "rw" path "-"))))
+         (idx0 (i64-tensor st (list 0)))
+         (idx1 (i64-tensor st (list 1)))
+         (vals0 (f32-tensor st (list 1) (list 100.0)))
+         (upd0 (want-ok h "lookup-poison dirties row 0" (d reg st "HYBRID_TBE_UPDATE" (list (str tb) (str idx0) (str vals0) "set"))))
+         (ev0 (want-ok h "lookup-poison evicts row 0" (d reg st "HYBRID_TBE_EVICT" (list (str tb) "0"))))
+         (trunc (truncate-path! path 0))
+         (e1 (want-err h "lookup over evicted bytes refuses" "ERR_IO"
+                       (d reg st "HYBRID_TBE_LOOKUP" (list (str tb) (str idx1) "-" "sum"))))
+         (s1 (want-ok h "lookup-poison stats after failed lookup" (d reg st "HYBRID_TBE_STATS" (list (str tb)))))
+         (q1 (check h "failed lookup poisoned the evicted table"
+                    (and (fx= trunc 0) (fx= (field s1 "sync_lost") 1)
+                         (fx= (field s1 "needs_sync") 1))))
+         (w2 (write-f32-file path (list 10.0 20.0 30.0)))
+         (e2 (want-err h "restored flush stays refused" "ERR_IO"
+                       (d reg st "HYBRID_TBE_FLUSH" (list (str tb)))))
+         (e3 (want-err h "default destroy stays refused" "ERR_IO"
+                       (d reg st "HYBRID_TBE_DESTROY" (list (str tb)))))
+         (gone (want-ok h "lookup-poison discard escapes poison" (d reg st "HYBRID_TBE_DESTROY" (list (str tb) "discard")))))
+    (c-unlink path)
+    (c-rmdir dir)
+    (rt/rt-state-destroy! st)))
+
+;; Zeros for the linear eviction backing file.
+(def- zeros-f64 ((i i64) (n i64) (acc (list f64))) -> (list f64)
+  (if (fx>= i n) (reverse acc) (zeros-f64 (fx+ i 1) n (cons 0.0 acc))))
+
+;; Values 1.0 .. n.0, each row distinct from its zeroed backing slot.
+(def- one-based-vals ((i i64) (n i64) (acc (list f64))) -> (list f64)
+  (if (fx>= i n) (reverse acc) (one-based-vals (fx+ i 1) n (cons (f64 (+ i 1)) acc))))
+
+;; Indices 0 .. n-1 as one i64 tensor.
+(def- linear-idx-tensor ((st rt/RtState) (n i64)) -> i64 !ffi
+  (let ((slot (cdr (rt/rt-tensor-alloc! st 4 (list n) nil))))
+    (fill-i64! (rt/tensorslot-host-ptr slot) (wide-idx-vals 0 n (list)) 0)
+    (rt/tensorslot-handle slot)))
+
+;; Exact element-wise comparison of two f64 lists, tail recursive.
+(def- f64-lists-equal ((a (list f64)) (b (list f64))) -> bool
+  (cond
+    ((and (null a) (null b)) t)
+    ((or (null a) (null b)) nil)
+    ((f64= (car a) (car b)) (f64-lists-equal (cdr a) (cdr b)))
+    (t nil)))
+
+;; Eviction stays O(1) per row at scale: 40,000 single-float rows through a
+;; 16-row cache evict every row but the last 16 exactly once, then one flush
+;; lands the rest with exact bytes back.
+(def- test-hybrid-evicted-linear ((h i64)) -> i64 (!ffi !dyn !io)
+  (let* ((st (rt/rt-state-new 1))
+         (reg (car (make-registry)))
+         (dir (scratch-dir))
+         (path (cat dir "/elin.bin"))
+         (n 40000)
+         (w (write-f32-file path (zeros-f64 0 n (list))))
+         (tb (want-ok h "linear table creates"
+                      (d reg st "HYBRID_TBE_CREATE" (list "40000" "1" "16" "f32" "rw" path "-"))))
+         (idx (linear-idx-tensor st n))
+         (vals (f32-tensor st (list n) (one-based-vals 0 n (list))))
+         (upd (want-ok h "linear dirties 40000 rows"
+                       (d reg st "HYBRID_TBE_UPDATE" (list (str tb) (str idx) (str vals) "set"))))
+         (s1 (want-ok h "linear stats before flush" (d reg st "HYBRID_TBE_STATS" (list (str tb)))))
+         (q1 (check h "40000 updates evicted all but 16 rows exactly once"
+                    (and (fx= upd n)
+                         (fx= (field s1 "evictions") (fx- n 16))
+                         (fx= (field s1 "misses") n)
+                         (fx= (field s1 "hits") 0)
+                         (fx= (field s1 "updates") n)
+                         (fx= (field s1 "cached") 16)
+                         (fx= (field s1 "dirty") 16)
+                         (fx= (field s1 "needs_sync") 1)
+                         (fx= (field s1 "sync_lost") 0))))
+         (fl (want-ok h "linear flush lands the last 16" (d reg st "HYBRID_TBE_FLUSH" (list (str tb)))))
+         (s2 (want-ok h "linear stats after flush" (d reg st "HYBRID_TBE_STATS" (list (str tb)))))
+         (q2 (check h "linear flush wrote every row exactly once"
+                    (and (fx= fl 16)
+                         (fx= (field s2 "dirty_writebacks") n)
+                         (fx= (field s2 "dirty") 0)
+                         (fx= (field s2 "needs_sync") 0)
+                         (fx= (field s2 "sync_lost") 0)
+                         (f64-lists-equal (read-f32-file path n) (one-based-vals 0 n (list))))))
+         (gone (want-ok h "linear destroy" (d reg st "HYBRID_TBE_DESTROY" (list (str tb))))))
+    (c-unlink path)
+    (c-rmdir dir)
+    (rt/rt-state-destroy! st)))
+
+;; Output index strings 0..n-1, for the large PLAN_INFO case.
+(def- output-strs ((i i64) (n i64) (acc (list str))) -> (list str)
+  (if (fx>= i n) (reverse acc) (output-strs (fx+ i 1) n (cons (str i) acc))))
+
+;; Total decimal digits of 0..n-1, for the large PLAN_INFO length check.
+(def- digit-len-from ((i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n) acc (digit-len-from (fx+ i 1) n (fx+ acc (len (str i))))))
+
+;; PLAN_INFO renders 16,384 outputs linearly and exactly.
+(def- test-plan-info-large ((h i64)) -> i64 (!ffi !dyn !io)
+  (let* ((st (rt/rt-state-new 1))
+         (reg (car (make-registry)))
+         (pid (want-ok h "large info plan begins" (d reg st "PLAN_BEGIN" (list "0"))))
+         (filled (add-steps-to-cap reg st pid 0))
+         (outs (output-strs 0 16384 (list)))
+         (compiled (want-ok h "large info plan compiles with every output"
+                            (d reg st "PLAN_COMPILE" (append (list (str pid)) outs))))
+         (info (want-ok h "large info payload" (d reg st "PLAN_INFO" (list (str pid)))))
+         (oval (info-value info "outputs"))
+         (olen (len oval))
+         (expected (fx+ (digit-len-from 0 16384 0) 16383))
+         (q1 (check h "16384 outputs render exactly and in order"
+                    (and (fx= filled 0) (fx= compiled 16384)
+                         (fx= (info-int info "ops") 16384) (fx= (info-int info "n_outputs") 16384)
+                         (fx= olen expected) (equal (sub oval 0 6) "0,1,2,")
+                         (equal (sub oval (fx- olen 5) olen) "16383"))))
+         (freed (want-ok h "large info free" (d reg st "PLAN_FREE" (list (str pid))))))
+    (rt/rt-state-destroy! st)))
+
+;; LCG for deterministic fault sequences (no wall clock, repeatable).
+(def- lcg-next ((s i64)) -> i64
+  (fxand (fx+ (fx* s 1103515245) 12345) 2147483647))
+
+;; Flush-retry repro: rows 0 and 1 dirty, first FLUSH fails at second pwrite,
+;; second FLUSH fails fsync, third FLUSH plus DESTROY must leave (7 7 9 9).
+;; Eviction variant after the first FLUSH must leave sticky ERR_IO.
+(def- test-hybrid-flush-retry ((h i64)) -> i64 (!ffi !dyn !io)
+  (let* ((st (rt/rt-state-new 1))
+         (reg (car (make-registry)))
+         (dir (scratch-dir))
+         (path (cat dir "/retry.bin"))
+         (w (write-f32-file path (list 1.0 2.0 3.0 4.0)))
+         (cleared (close-all-fds! 3))
+         (tb (want-ok h "retry table creates"
+                      (d reg st "HYBRID_TBE_CREATE" (list "2" "2" "2" "f32" "rw" path "-"))))
+         (idx0 (i64-tensor st (list 0)))
+         (idx1 (i64-tensor st (list 1)))
+         (vals0 (f32-tensor st (list 1 2) (list 7.0 8.0)))
+         (vals1 (f32-tensor st (list 1 2) (list 9.0 10.0)))
+         (upd0 (want-ok h "retry dirty row 0" (d reg st "HYBRID_TBE_UPDATE" (list (str tb) (str idx0) (str vals0) "set"))))
+         (upd1 (want-ok h "retry dirty row 1" (d reg st "HYBRID_TBE_UPDATE" (list (str tb) (str idx1) (str vals1) "set"))))
+         (old-limit (rlimit-cur 1))
+         (old-signal (c-signal 25 1))
+         (limited (set-rlimit-cur! 1 12))
+         (e1 (want-err h "retry first flush fails at second pwrite" "ERR_IO"
+                       (d reg st "HYBRID_TBE_FLUSH" (list (str tb)))))
+         (restored-limit (set-rlimit-cur! 1 old-limit))
+         (tfd (first-open-fd-from 3))
+         (dummy (c-open3 path 0 0))
+         (saved (c-dup tfd))
+         (nullfd (c-open3 "/dev/null" 1 0))
+         (swapped (c-dup2 nullfd tfd))
+         (e2 (want-err h "retry second flush fails fsync" "ERR_IO"
+                       (d reg st "HYBRID_TBE_FLUSH" (list (str tb)))))
+         (restored (c-dup2 saved tfd))
+         (fl (want-ok h "retry third flush rewrites both rows" (d reg st "HYBRID_TBE_FLUSH" (list (str tb)))))
+         (q1 (check h "retry rewrote both rows"
+                    (and (fx= fl 2) (equal (read-f32-file path 4) (list 7.0 8.0 9.0 10.0)))))
+         (gone (want-ok h "retry destroy flushes" (d reg st "HYBRID_TBE_DESTROY" (list (str tb)))))
+         (q2 (check h "retry file holds the retry not the lost rows"
+                    (equal (read-f32-file path 4) (list 7.0 8.0 9.0 10.0)))))
+    (c-close saved)
+    (c-close nullfd)
+    (c-close dummy)
+    (c-unlink path)
+    (c-rmdir dir)
+    (rt/rt-state-destroy! st))
+  (let* ((st (rt/rt-state-new 1))
+         (reg (car (make-registry)))
+         (dir (scratch-dir))
+         (path (cat dir "/retry-ev.bin"))
+         (w (write-f32-file path (list 1.0 2.0 3.0 4.0)))
+         (cleared (close-all-fds! 3))
+         (tb (want-ok h "evicted retry table creates"
+                      (d reg st "HYBRID_TBE_CREATE" (list "2" "2" "2" "f32" "rw" path "-"))))
+         (idx0 (i64-tensor st (list 0)))
+         (idx1 (i64-tensor st (list 1)))
+         (vals0 (f32-tensor st (list 1 2) (list 7.0 8.0)))
+         (vals1 (f32-tensor st (list 1 2) (list 9.0 10.0)))
+         (upd0 (want-ok h "evicted retry dirty row 0" (d reg st "HYBRID_TBE_UPDATE" (list (str tb) (str idx0) (str vals0) "set"))))
+         (upd1 (want-ok h "evicted retry dirty row 1" (d reg st "HYBRID_TBE_UPDATE" (list (str tb) (str idx1) (str vals1) "set"))))
+         (old-limit (rlimit-cur 1))
+         (old-signal (c-signal 25 1))
+         (limited (set-rlimit-cur! 1 12))
+         (e1 (want-err h "evicted retry first flush fails" "ERR_IO"
+                       (d reg st "HYBRID_TBE_FLUSH" (list (str tb)))))
+         (restored-limit (set-rlimit-cur! 1 old-limit))
+         (tfd (first-open-fd-from 3))
+         (dummy (c-open3 path 0 0))
+         (saved (c-dup tfd))
+         (nullfd (c-open3 "/dev/null" 1 0))
+         (swapped (c-dup2 nullfd tfd))
+         (ev (want-ok h "evicted retry evicts row 0" (d reg st "HYBRID_TBE_EVICT" (list (str tb) "0"))))
+         (e2 (want-err h "evicted retry flush after eviction fails" "ERR_IO"
+                       (d reg st "HYBRID_TBE_FLUSH" (list (str tb)))))
+         (s2 (want-ok h "evicted retry stats after poison" (d reg st "HYBRID_TBE_STATS" (list (str tb)))))
+         (q1 (check h "evicted retry poisoned the table" (fx= (field s2 "sync_lost") 1)))
+         (restored (c-dup2 saved tfd))
+         (e3 (want-err h "evicted retry restored flush stays refused" "ERR_IO"
+                       (d reg st "HYBRID_TBE_FLUSH" (list (str tb)))))
+         (e4 (want-err h "evicted retry restored destroy stays refused" "ERR_IO"
+                       (d reg st "HYBRID_TBE_DESTROY" (list (str tb)))))
+         (gone (want-ok h "evicted retry discard escapes poison" (d reg st "HYBRID_TBE_DESTROY" (list (str tb) "discard")))))
+    (c-close saved)
+    (c-close nullfd)
+    (c-close dummy)
+    (c-unlink path)
+    (c-rmdir dir)
+    (rt/rt-state-destroy! st)))
+
+;; Randomized driver: 2000 sequences, each with 8 ops, per-update distinct
+;; values and pwrite, statx, and fsync faults toggled by seed. A faulted
+;; FLUSH swaps the weights fd to /dev/null (fsync faults), caps RLIMIT_FSIZE
+;; at 0 (pwrite faults), or closes the weights fd (statx faults), so the
+;; flush errors and durable bytes stay behind while the cache stays dirty;
+;; a healthy flush then recovers them. No faulted flush runs while evicted
+;; unsynced debt is owed, since any I/O error there poisons the table, and a
+;; pwrite-faulted flush runs only when dirty rows are resident. Recovery must
+;; leave 0 lost rows after a final healthy flush.
+(def- test-hybrid-fault-sequence-random ((h i64)) -> i64 (!ffi !dyn !io)
+  (let* ((st (rt/rt-state-new 1))
+         (reg (car (make-registry)))
+         (dir (scratch-dir))
+         (path (cat dir "/random.bin"))
+         (bad (fault-sequence-seqs h reg st path 0 2000))
+         (q1 (check h "random 2000 sequences zero differences" (fx= bad 0))))
+    (c-unlink path)
+    (c-rmdir dir)
+    (rt/rt-state-destroy! st)))
+
+(def- fault-sequence-seqs ((h i64) (reg rt/VerbRegistry) (st rt/RtState) (path str) (seq i64) (n i64)) -> i64 (!ffi !dyn !io)
+  (if (fx>= seq n)
+    0
+    (let* ((w (write-f32-file path (list 1.0 2.0 3.0 4.0)))
+           (cleared (close-all-fds! 3))
+           (tb (want-ok h "random table creates" (d reg st "HYBRID_TBE_CREATE" (list "2" "2" "2" "f32" "rw" path "-"))))
+           (res (fault-run-seq h reg st tb path (fx+ seq 1) 0 8 (list 1.0 2.0 3.0 4.0) (list 1.0 2.0 3.0 4.0) nil nil))
+           (mem (car res))
+           (fl (d reg st "HYBRID_TBE_FLUSH" (list (str tb))))
+           (disk (read-f32-file path 4))
+           (lost (if (and (eq (car fl) 'ok) (equal disk mem)) 0 1))
+           (gone (d reg st "HYBRID_TBE_DESTROY" (list (str tb) "discard"))))
+      (fx+ (fx+ (cdr res) lost) (fault-sequence-seqs h reg st path (fx+ seq 1) n)))))
+
+(def- fault-fsync-flush ((h i64) (reg rt/VerbRegistry) (st rt/RtState) (tb i64) (path str)) -> (pair sym any) (!ffi !dyn !io)
+  (let* ((tfd (first-open-fd-from 3))
+         (dummy (c-open3 path 0 0))
+         (saved (c-dup tfd))
+         (nullfd (c-open3 "/dev/null" 1 0))
+         (swapped (c-dup2 nullfd tfd))
+         (r (d reg st "HYBRID_TBE_FLUSH" (list (str tb))))
+         (restored (c-dup2 saved tfd)))
+    (c-close saved)
+    (c-close nullfd)
+    (c-close dummy)
+    r))
+
+(def- fault-pwrite-flush ((h i64) (reg rt/VerbRegistry) (st rt/RtState) (tb i64) (path str)) -> (pair sym any) (!ffi !dyn !io)
+  (let ((old-limit (rlimit-cur 1))
+        (old-signal (c-signal 25 1)))
+    (let ((limited (set-rlimit-cur! 1 0))
+          (r (d reg st "HYBRID_TBE_FLUSH" (list (str tb))))
+          (restored (set-rlimit-cur! 1 old-limit)))
+      r)))
+
+(def- fault-statx-flush ((h i64) (reg rt/VerbRegistry) (st rt/RtState) (tb i64) (path str)) -> (pair sym any) (!ffi !dyn !io)
+  (let* ((tfd (first-open-fd-from 3))
+         (dummy (c-open3 path 0 0))
+         (saved (c-dup tfd))
+         (closed (c-close tfd))
+         (r (d reg st "HYBRID_TBE_FLUSH" (list (str tb))))
+         (restored (c-dup2 saved tfd)))
+    (c-close saved)
+    (c-close dummy)
+    r))
+
+(def- fault-run-seq ((h i64) (reg rt/VerbRegistry) (st rt/RtState) (tb i64) (path str) (seed i64) (step i64) (steps i64) (dur (list f64)) (mem (list f64)) (esync bool) (hasdirty bool)) -> (pair (list f64) i64) (!ffi !dyn !io)
+  (if (fx>= step steps)
+    (cons mem 0)
+    (let* ((s2 (lcg-next seed))
+           (op (fxmod s2 4))
+           (row (fxmod (fxshr s2 4) 2))
+           (base (fxmod (fx* s2 31) 5000))
+           (v (f64 (+ 100 base)))
+           (v2 (f64+ v 0.5))
+           (rawkind (fxmod (fxshr s2 12) 4))
+           (kind (cond
+                   ((fx= rawkind 0) 0)
+                   ((and (fx= rawkind 1) esync) 0)
+                   ((and (fx= rawkind 2) (or (not hasdirty) esync)) 0)
+                   ((and (fx= rawkind 3) esync) 0)
+                   (t rawkind))))
+      (cond
+        ((fx= op 0)
+         (let* ((idx (i64-tensor st (list row)))
+                (vals (f32-tensor st (list 1 2) (list v v2)))
+                (r (d reg st "HYBRID_TBE_UPDATE" (list (str tb) (str idx) (str vals) "set")))
+                (mem2
+                  (cond
+                    ((eq (car r) 'err) mem)
+                    ((fx= row 0) (list v v2 (nth 2 mem) (nth 3 mem)))
+                    (t (list (nth 0 mem) (nth 1 mem) v v2))))
+                (dirty2 (if (eq (car r) 'ok) t hasdirty))
+                (next (fault-run-seq h reg st tb path s2 (fx+ step 1) steps dur mem2 esync dirty2)))
+           (cons (car next) (cdr next))))
+        ((fx= op 1)
+         (let* ((r (d reg st "HYBRID_TBE_EVICT" (list (str tb) "all")))
+                (dur2 (if (eq (car r) 'ok) mem dur))
+                (esync2 (if (eq (car r) 'ok) (or esync hasdirty) esync))
+                (dirty2 (if (eq (car r) 'ok) nil hasdirty))
+                (next (fault-run-seq h reg st tb path s2 (fx+ step 1) steps dur2 mem esync2 dirty2)))
+           (cons (car next) (cdr next))))
+        ((fx= op 2)
+         (if (fx= kind 0)
+           (let ((r (d reg st "HYBRID_TBE_FLUSH" (list (str tb)))))
+             (if (eq (car r) 'err)
+               (fault-run-seq h reg st tb path s2 (fx+ step 1) steps dur mem esync hasdirty)
+               (let* ((disk (read-f32-file path 4))
+                      (bad (if (equal disk mem) 0 1))
+                      (next (fault-run-seq h reg st tb path s2 (fx+ step 1) steps mem mem nil nil)))
+                 (cons (car next) (fx+ bad (cdr next))))))
+           (let ((r (cond
+                      ((fx= kind 1) (fault-fsync-flush h reg st tb path))
+                      ((fx= kind 2) (fault-pwrite-flush h reg st tb path))
+                      (t (fault-statx-flush h reg st tb path))))
+                 (next (fault-run-seq h reg st tb path s2 (fx+ step 1) steps dur mem esync hasdirty)))
+             (cons (car next) (fx+ (if (eq (car r) 'ok) 1 0) (cdr next))))))
+        (t
+         (fault-run-seq h reg st tb path s2 (fx+ step 1) steps dur mem esync hasdirty))))))
+
+;; Outside mid-flush truncation: shipped hybrid_tbe.aln has NO fault hook.
+;; The test copies ext/ml/rt_aln under $TMPDIR or /tmp, injects ftruncate(fd,0) after the
+;; first pwrite ONLY in the copy (Pure Alien read, replace, write), compiles
+;; a Pure-Alien child against the copy, and runs it. Dirty phase: backing
+;; (10 20 30), rows 0->100 and 2->300, first FLUSH must return ERR_IO with
+;; both rows dirty and no writeback counted, then a clean retry lands
+;; (100 20 300). Evicted phase: row 0 to 100 and evict it
+;; (written, not fsynced), row 2 to 300, flush with truncate after its
+;; write must return ERR_IO and set sync-lost = 1, and restoring the file
+;; to (10 20 30) then flushing again must still fail with ERR_IO and never
+;; succeed with the evicted 100 silently lost. If the extent guard or the
+;; unified sync-lost helper in shipped flush-rows were removed, the child would
+;; succeed and this test would fail. The copy is made writable with chmod -R
+;; u+w so read-only checkouts never block the patch, the root comes from
+;; ALIEN_REPO_ROOT, ALIEN_BIN, or the walk-up and the compiler from ALIEN_BIN
+;; or the repo build directory so the test runs from any cwd, and the temp
+;; directory (holding the child and its backing files) is removed under
+;; xa-try even on failure.
+(def- write-text-file ((path str) (text str)) -> i64 !ffi
+  (let* ((n (len text)) (buf (ffi-alloc-buf (fx+ n 1))) (b (cstr-buf text 0 buf)) (wrote (write-bytes path b n)))
+    (ffi-free-buf buf (fx+ n 1))
+    wrote))
+
+;; True when dir fronts the hybrid module (the repo-root marker).
+(def- repo-root-p ((dir str)) -> bool !fs-ro
+  (sh/file-p (sh/path-join dir "ext/ml/rt_aln/cpu/hybrid_tbe.aln")))
+
+;; Walk up from dir toward the repo root, or "" when it is not above.
+(def- find-repo-up ((dir str) (depth i64)) -> str !fs-ro
+  (cond
+    ((or (equal dir "") (fx>= depth 10)) "")
+    ((repo-root-p dir) dir)
+    ((equal dir "/") "")
+    (t (find-repo-up (sh/dirname dir) (fx+ depth 1)))))
+
+;; Repository root from ALIEN_REPO_ROOT when it fronts the hybrid module,
+;; else from ALIEN_BIN when it is absolute, else by walking up.
+(def- repo-root () -> str (!fs-ro !exec)
+  (let ((rroot (or (sh/getenv "ALIEN_REPO_ROOT") "")))
+    (if (and (fx> (len rroot) 0) (repo-root-p rroot))
+      rroot
+      (let ((abin (or (sh/getenv "ALIEN_BIN") "")))
+        (if (and (fx> (len abin) 1) (fx= (byte abin 0) 47))
+          (sh/dirname (sh/dirname abin))
+          (let ((cw (or (sh/cwd) "")))
+            (find-repo-up cw 0)))))))
+
+;; Alien compiler path from ALIEN_BIN, else the repo build binary.
+(def- alien-bin () -> str (!fs-ro !exec)
+  (let ((abin (or (sh/getenv "ALIEN_BIN") "")))
+    (if (fx> (len abin) 0)
+      abin
+      (let ((root (repo-root)))
+        (if (equal root "") "build/alien" (sh/path-join root "build/alien"))))))
+
+;; Temp-copy fault injection text, only in the copy, never shipped.
+(def- tmp-helper-text () -> str
+  (cat "  ;; Temp-copy fault injection for the outside mid-flush test. This lives\n"
+       "  ;; only in the copy, never in shipped code: when ALIEN_TMP_MIDFLUSH is\n"
+       "  ;; 1 the first row written by a flush truncates the weights backing to\n"
+       "  ;; zero, exactly like an outside truncator between two pwrites.\n"
+       "  (def- tmp-midflush! ((tb HybTable) (written i64)) -> HybTable !ffi\n"
+       "    (if (and (fx= written 0) (file-backed-p tb) (not (hybtable-readonly tb))\n"
+       "             (fx>= (hybtable-weights-fd tb) 0)\n"
+       "             (equal (env-str \"ALIEN_TMP_MIDFLUSH\") \"1\"))\n"
+       "      (progn (c-tmpftruncate (hybtable-weights-fd tb) 0) tb)\n"
+       "      tb))\n"
+       "\n"))
+
+;; Patch the copied hybrid module in Pure Alien (read, replace, write).
+(def- patch-copied-module! ((path str)) -> bool (!fs !fs-ro !try)
+  (let* ((src (sh/read-file-or path ""))
+         (step1 (s/replace-all src
+                               "  (extern-c c-getenv \"getenv\" ((name c-str)) -> c-ptr)\n"
+                               "  (extern-c c-getenv \"getenv\" ((name c-str)) -> c-ptr)\n  (extern-c c-tmpftruncate \"ftruncate\" ((fd i32) (len i64)) -> i32)\n"))
+         (step2 (s/replace-all step1 "  (def- flush-rows" (cat (tmp-helper-text) "  (def- flush-rows")))
+         (step3 (s/replace-all step2 "                     (let ((tb3 (car wr)))" "                     (let ((tb3 (tmp-midflush! (car wr) written)))")))
+    (and (fx> (len src) 0) (not (equal step1 src))
+         (not (equal step2 step1)) (not (equal step3 step2))
+         (sh/write-atomic path step3 420))))
+
+(def- run-shell ((argv (list str))) -> i64 (!ffi !exec)
+  (at (sh/exec-cmd argv "") 0))
+
+(def- midflush-child-text () -> str
+  "(import cpu.rt_iface :as rt)\n(import cpu.hybrid_tbe :as hy)\n(import sh :as sh)\n(extern-c c-open3 \"open\" ((path c-str) (flags i32) (mode u32)) -> i32)\n(extern-c c-close \"close\" ((fd i32)) -> i32)\n(extern-c c-pwrite \"pwrite\" ((fd i32) (buf c-ptr) (n u64) (off i64)) -> i64)\n(extern-c c-pread \"pread\" ((fd i32) (buf c-ptr) (n u64) (off i64)) -> i64)\n(extern-c c-setenv \"setenv\" ((name c-str) (val c-str) (overwrite i32)) -> i32)\n(def- check ((label str) (ok bool)) -> i64 (if ok 1 (error (cat \"child FAIL: \" label))))\n(def- d ((reg rt/VerbRegistry) (st rt/RtState) (verb str) (args (list str))) -> (pair sym any) (!ffi !dyn) (rt/verb-dispatch reg st verb args))\n(def- code-of ((r (pair sym any))) -> str (if (eq (car r) 'err) (rt/rterr-code (cdr r)) \"ok\"))\n(def- must-ok ((label str) (r (pair sym any))) -> any (if (eq (car r) 'ok) (cdr r) (error (cat \"child FAIL: \" label))))\n(def- must-err ((label str) (code str) (r (pair sym any))) -> any (if (and (eq (car r) 'err) (equal (code-of r) code)) r (error (cat \"child FAIL: \" label))))\n(def- fill-f32! ((ptr i64) (vals (list f64)) (i i64)) -> i64 !ffi (if (null vals) 0 (progn (ffi-write-f32 ptr (fx* i 4) (car vals)) (fill-f32! ptr (cdr vals) (fx+ i 1)))))\n(def- f32-tensor ((st rt/RtState) (shape (list i64)) (vals (list f64))) -> i64 !ffi (let ((slot (cdr (rt/rt-tensor-alloc! st 0 shape nil)))) (fill-f32! (rt/tensorslot-host-ptr slot) vals 0) (rt/tensorslot-handle slot)))\n(def- fill-i64! ((ptr i64) (vals (list i64)) (i i64)) -> i64 !ffi (if (null vals) 0 (progn (ffi-write-i64 ptr (fx* i 8) (car vals)) (fill-i64! ptr (cdr vals) (fx+ i 1)))))\n(def- i64-tensor ((st rt/RtState) (vals (list i64))) -> i64 !ffi (let ((slot (cdr (rt/rt-tensor-alloc! st 4 (list (length vals)) nil)))) (fill-i64! (rt/tensorslot-host-ptr slot) vals 0) (rt/tensorslot-handle slot)))\n(def- read-f32-from ((ptr i64) (i i64) (end i64) (acc (list f64))) -> (list f64) !ffi (if (fx>= i end) (reverse acc) (read-f32-from ptr (fx+ i 1) end (cons (ffi-read-f32 ptr (fx* i 4)) acc))))\n(def- cstr-buf ((text str) (i i64) (buf int)) -> int !ffi (if (fx>= i (len text)) (progn (ffi-write-u8 buf i 0) buf) (progn (ffi-write-u8 buf i (byte text i)) (cstr-buf text (fx+ i 1) buf))))\n(def- write-bytes ((path str) (buf int) (n i64)) -> i64 !ffi (let ((fd (c-open3 path 577 384))) (if (fx< fd 0) -1 (let ((wrote (c-pwrite fd buf n 0))) (c-close fd) wrote))))\n(def- write-f32-file ((path str) (vals (list f64))) -> i64 !ffi (let* ((bytes (fx* (length vals) 4)) (buf (ffi-alloc-buf bytes))) (fill-f32! buf vals 0) (let ((wrote (write-bytes path buf bytes))) (ffi-free-buf buf bytes) wrote)))\n(def- read-f32-file ((path str) (n i64)) -> (list f64) !ffi (let* ((bytes (fx* n 4)) (buf (ffi-alloc-buf bytes)) (fd (c-open3 path 0 0))) (c-pread fd buf bytes 0) (c-close fd) (let ((vals (read-f32-from buf 0 n (list)))) (ffi-free-buf buf bytes) vals)))\n(def- info-value ((payload any) (k str)) -> str (let* ((text (cat \" \" payload)) (kw (cat \" \" k \"=\")) (i (string-find text kw 0))) (if (fx< i 0) \"\" (let* ((start (fx+ i (len kw))) (j (string-find text \" \" start))) (sub text start (if (fx< j 0) (len text) j))))))\n(def- field ((m any) (k str)) -> i64 (let ((r (rt/arg-i64 (list (info-value m k)) 0 k))) (if (eq (car r) 'ok) (cdr r) -1)))\n(def- dirty-truncate-retry ((reg rt/VerbRegistry) (st rt/RtState)) -> i64 (!ffi !dyn !io !exec !fs-ro !try)\n  (sh/with-temp-dir \"alien-child\"\n    (lambda ((dir str)) -> i64\n      (let* ((path (cat dir \"/mt.bin\"))\n             (w (write-f32-file path (list 10.0 20.0 30.0)))\n             (tb (must-ok \"mt table creates\" (d reg st \"HYBRID_TBE_CREATE\" (list \"3\" \"1\" \"3\" \"f32\" \"rw\" path \"-\"))))\n             (idx0 (i64-tensor st (list 0)))\n             (idx2 (i64-tensor st (list 2)))\n             (vals0 (f32-tensor st (list 1) (list 100.0)))\n             (vals2 (f32-tensor st (list 1) (list 300.0)))\n             (set0 (c-setenv \"ALIEN_TMP_MIDFLUSH\" \"1\" 1))\n             (upd0 (must-ok \"mt dirty row 0\" (d reg st \"HYBRID_TBE_UPDATE\" (list (str tb) (str idx0) (str vals0) \"set\"))))\n             (upd2 (must-ok \"mt dirty row 2\" (d reg st \"HYBRID_TBE_UPDATE\" (list (str tb) (str idx2) (str vals2) \"set\"))))\n             (e1 (must-err \"mt flush refuses after mid-flush truncate\" \"ERR_IO\" (d reg st \"HYBRID_TBE_FLUSH\" (list (str tb)))))\n             (cleared (c-setenv \"ALIEN_TMP_MIDFLUSH\" \"\" 1))\n             (s1 (must-ok \"mt stats after refused flush\" (d reg st \"HYBRID_TBE_STATS\" (list (str tb)))))\n             (q1 (check \"both updated rows stay dirty and nothing counts as written\" (and (fx= (field s1 \"dirty\") 2) (fx= (field s1 \"cached\") 2) (fx= (field s1 \"dirty_writebacks\") 0))))\n             (w2 (write-f32-file path (list 10.0 20.0 30.0)))\n             (fl (must-ok \"mt retry flush rewrites both rows\" (d reg st \"HYBRID_TBE_FLUSH\" (list (str tb)))))\n             (s2 (must-ok \"mt stats after retry\" (d reg st \"HYBRID_TBE_STATS\" (list (str tb)))))\n             (q2 (check \"retry landed once per row with exact bytes\" (and (fx= fl 2) (fx= (field s2 \"dirty\") 0) (fx= (field s2 \"dirty_writebacks\") 2) (equal (read-f32-file path 3) (list 100.0 20.0 300.0)))))\n             (gone (must-ok \"mt destroy\" (d reg st \"HYBRID_TBE_DESTROY\" (list (str tb))))))\n        1))))\n(def- evicted-truncate-midflush ((reg rt/VerbRegistry) (st rt/RtState)) -> i64 (!ffi !dyn !io !exec !fs-ro !try)\n  (sh/with-temp-dir \"alien-child\"\n    (lambda ((dir str)) -> i64\n      (let* ((path (cat dir \"/ev.bin\"))\n             (w (write-f32-file path (list 10.0 20.0 30.0)))\n             (tb (must-ok \"ev table creates\" (d reg st \"HYBRID_TBE_CREATE\" (list \"3\" \"1\" \"3\" \"f32\" \"rw\" path \"-\"))))\n             (idx0 (i64-tensor st (list 0)))\n             (idx2 (i64-tensor st (list 2)))\n             (vals0 (f32-tensor st (list 1) (list 100.0)))\n             (vals2 (f32-tensor st (list 1) (list 300.0)))\n             (upd0 (must-ok \"ev dirty row 0\" (d reg st \"HYBRID_TBE_UPDATE\" (list (str tb) (str idx0) (str vals0) \"set\"))))\n             (ev (must-ok \"ev evict row 0\" (d reg st \"HYBRID_TBE_EVICT\" (list (str tb) \"0\"))))\n             (upd2 (must-ok \"ev dirty row 2\" (d reg st \"HYBRID_TBE_UPDATE\" (list (str tb) (str idx2) (str vals2) \"set\"))))\n             (set1 (c-setenv \"ALIEN_TMP_MIDFLUSH\" \"1\" 1))\n             (e1 (must-err \"ev flush refuses with sync-lost\" \"ERR_IO\" (d reg st \"HYBRID_TBE_FLUSH\" (list (str tb)))))\n             (s1 (must-ok \"ev stats after refused flush\" (d reg st \"HYBRID_TBE_STATS\" (list (str tb)))))\n             (q1 (check \"ev refused flush set sync-lost\" (and (fx= (field s1 \"sync_lost\") 1) (fx= (field s1 \"needs_sync\") 1) (fx= (field s1 \"dirty\") 1))))\n             (cleared (c-setenv \"ALIEN_TMP_MIDFLUSH\" \"\" 1))\n             (w2 (write-f32-file path (list 10.0 20.0 30.0)))\n             (e2 (must-err \"ev restored flush stays refused\" \"ERR_IO\" (d reg st \"HYBRID_TBE_FLUSH\" (list (str tb)))))\n             (s2 (must-ok \"ev stats after restored flush\" (d reg st \"HYBRID_TBE_STATS\" (list (str tb)))))\n             (q2 (check \"ev restored flush never succeeds with evicted row lost\" (and (fx= (field s2 \"sync_lost\") 1) (equal (read-f32-file path 3) (list 10.0 20.0 30.0)))))\n             (gone (must-ok \"ev discard escapes poison\" (d reg st \"HYBRID_TBE_DESTROY\" (list (str tb) \"discard\")))))\n        1))))\n(def main () -> i64 (!ffi !dyn !io !exec !fs-ro !try)\n  (let* ((st (rt/rt-state-new 1)) (reg (hy/register-hybrid-tbe-verbs! (rt/verb-registry-new))) (a (dirty-truncate-retry reg st)) (b (evicted-truncate-midflush reg st)))\n    (rt/rt-state-destroy! st)\n    (print \"child midflush outside PASS\\n\")\n    0))\n")
+
+;; Copy the tree, patch its hybrid module, build and run the child, exit code.
+(def- midflush-run ((dir str)) -> i64 (!io !exec !fs !fs-ro !try !ffi)
+  (let* ((root (repo-root))
+         (abin (alien-bin))
+         (lib (sh/path-join root "lib"))
+         (src-tree (sh/path-join root "ext/ml/rt_aln"))
+         (tmpbase (sh/path-join dir "tmpcopy"))
+         (rtcopy (sh/path-join tmpbase "rt_aln"))
+         (target (sh/path-join rtcopy "cpu/hybrid_tbe.aln"))
+         (childsrc (sh/path-join dir "child.aln"))
+         (childexe (sh/path-join dir "child"))
+         (mk (sh/mkdir-p tmpbase))
+         (cp (if mk (sh/copy-tree src-tree rtcopy) nil))
+         (ch (if cp (fx= (run-shell (list "chmod" "-R" "--" "u+w" rtcopy)) 0) nil))
+         (patched (if ch (patch-copied-module! target) nil))
+         (wc (write-text-file childsrc (midflush-child-text)))
+         (br (if patched (sh/exec-cmd (list abin "-O1" "--lib-dir" lib "--lib-dir" rtcopy "--file" childsrc "--link-exe" childexe "--link-lib" "dl" "--link-lib" "pthread" "--link-lib" "m") "") nil))
+         (bl (if (null br) -1 (at br 0)))
+         (rn (if (fx= bl 0) (at (sh/exec-cmd (list childexe) "") 0) -1)))
+    (if (not (fx= bl 0))
+      (progn
+        (if (null br) (print "midflush child build failed: patch or copy failed")
+          (print (cat "midflush child build failed (rc " (str bl) "): " (at br 1) (at br 2))))
+        -1)
+      rn)))
+
+(def- test-hybrid-midflush-outside ((h i64)) -> i64 (!ffi !dyn !io !exec !fs !fs-ro !try)
+  (let ((rn (sh/with-temp-dir "alien-midflush" (lambda ((dir str)) -> i64 (midflush-run dir)))))
+    (check h "midflush outside child proves ERR_IO" (fx= rn 0))
+    1))
+
+
+
+;; Single-last-row flush: only the last row is dirty. The flush must extent-check
+;; just before writing row == num_rows - 1 even when it is the only dirty
+;; row, so a file shortened from outside still refuses with ERR_IO and the
+;; row stays dirty. The check count proves the guard ran: entry, pre-last,
+;; and final give exactly three for one file-backed flush.
+(def- test-hybrid-single-last-row ((h i64)) -> i64 (!ffi !dyn !io)
+  (let* ((st (rt/rt-state-new 1))
+         (reg (car (make-registry)))
+         (dir (scratch-dir))
+         (path (cat dir "/sl.bin"))
+         (w (write-f32-file path (list 10.0 20.0 30.0)))
+         (tb (want-ok h "sl table creates"
+                      (d reg st "HYBRID_TBE_CREATE" (list "3" "1" "3" "f32" "rw" path "-"))))
+         (idx2 (i64-tensor st (list 2)))
+         (vals2 (f32-tensor st (list 1) (list 300.0)))
+         (upd2 (want-ok h "sl dirty last row" (d reg st "HYBRID_TBE_UPDATE" (list (str tb) (str idx2) (str vals2) "set"))))
+         (s0 (want-ok h "sl stats before" (d reg st "HYBRID_TBE_STATS" (list (str tb)))))
+         (before (field s0 "extent_checks"))
+         (fl (want-ok h "sl flush writes last row" (d reg st "HYBRID_TBE_FLUSH" (list (str tb)))))
+         (s1 (want-ok h "sl stats after" (d reg st "HYBRID_TBE_STATS" (list (str tb)))))
+         (q0 (check h "sl single-last-row flush checks exactly three times"
+                    (and (fx= fl 1) (fx= (fx- (field s1 "extent_checks") before) 3)
+                         (equal (read-f32-file path 3) (list 10.0 20.0 300.0)))))
+         (upd2b (want-ok h "sl dirty last row again" (d reg st "HYBRID_TBE_UPDATE" (list (str tb) (str idx2) (str vals2) "set"))))
+         (trunc (truncate-path! path 0))
+         (e1 (want-err h "sl flush refuses on shortened file" "ERR_IO"
+                       (d reg st "HYBRID_TBE_FLUSH" (list (str tb)))))
+         (s2 (want-ok h "sl stats after refused flush" (d reg st "HYBRID_TBE_STATS" (list (str tb)))))
+         (q1 (check h "sl refused flush keeps the row dirty"
+                    (and (fx= (field s2 "dirty") 1) (fx= (field s2 "sync_lost") 0)
+                         (fx= (field s2 "dirty_writebacks") 1))))
+         (w2 (write-f32-file path (list 10.0 20.0 30.0)))
+         (fl2 (want-ok h "sl retry flush rewrites last row" (d reg st "HYBRID_TBE_FLUSH" (list (str tb)))))
+         (s3 (want-ok h "sl stats after retry" (d reg st "HYBRID_TBE_STATS" (list (str tb)))))
+         (q2 (check h "sl retry landed with exact bytes"
+                    (and (fx= fl2 1) (fx= (field s3 "dirty") 0)
+                         (equal (read-f32-file path 3) (list 10.0 20.0 300.0)))))
+         (gone (want-ok h "sl destroy" (d reg st "HYBRID_TBE_DESTROY" (list (str tb))))))
+    (c-unlink path)
+    (c-rmdir dir)
+    (rt/rt-state-destroy! st)))
+
+;; A 4096-index cached lookup does at most one extent check.
+(def- test-hybrid-lookup-extent-once ((h i64)) -> i64 (!ffi !dyn !io)
+  (let* ((st (rt/rt-state-new 1))
+         (reg (car (make-registry)))
+         (dir (scratch-dir))
+         (path (cat dir "/lookup.bin"))
+         (vals (seq-file-vals 0 4096 (list)))
+         (w (write-f32-file path vals))
+         (tb (want-ok h "lookup table creates"
+                      (d reg st "HYBRID_TBE_CREATE" (list "4096" "1" "4096" "f32" "ro" path "-"))))
+         (idx (wide-idx-tensor st))
+         (out (want-ok h "lookup warm" (d reg st "HYBRID_TBE_LOOKUP" (list (str tb) (str idx) "-" "sum"))))
+         (s1 (want-ok h "lookup stats warm" (d reg st "HYBRID_TBE_STATS" (list (str tb)))))
+         (before (field s1 "extent_checks"))
+         (out2 (want-ok h "lookup timed" (d reg st "HYBRID_TBE_LOOKUP" (list (str tb) (str idx) "-" "sum"))))
+         (s2 (want-ok h "lookup stats timed" (d reg st "HYBRID_TBE_STATS" (list (str tb)))))
+         (after (field s2 "extent_checks"))
+         (q1 (check h "lookup single extent check per 4096 lookup" (fx= (fx- after before) 1))))
+    (c-unlink path)
+    (c-rmdir dir)
+    (rt/rt-state-destroy! st)))
+
+;; Sequence values 1.0 .. n.0 for 128-row files.
+(def- seq-vals ((i i64) (n i64) (acc (list f64))) -> (list f64)
+  (if (fx>= i n) (reverse acc) (seq-vals (fx+ i 1) n (cons (f64 (+ i 1)) acc))))
+
+;; Indices 0 .. 127 as one i64 tensor.
+(def- seq-idx128 ((st rt/RtState)) -> i64 !ffi
+  (let ((slot (cdr (rt/rt-tensor-alloc! st 4 (list 128) nil))))
+    (fill-i64! (rt/tensorslot-host-ptr slot) (wide-idx-vals 0 128 (list)) 0)
+    (rt/tensorslot-handle slot)))
+
+;; A 128-row FLUSH and a 128-row DESTROY each do at most three extent
+;; checks: one at the start, one just before the last row (the write that
+;; would restore the size and hide a shorter file), and one after every
+;; write before the sync. A per-row statx (the checked=nil mutant, 129
+;; checks) fails the bound. The destroy half truncates the file first so
+;; its flush fails and the table survives with the +1 still visible in
+;; stats; the retry discard then cleans up.
+(def- test-hybrid-flush-extent-bound ((h i64)) -> i64 (!ffi !dyn !io)
+  (progn
+    (let* ((st (rt/rt-state-new 1))
+           (reg (car (make-registry)))
+           (dir (scratch-dir))
+           (path (cat dir "/flush-bound.bin"))
+           (w (write-f32-file path (seq-vals 0 128 (list))))
+           (tb (want-ok h "bound flush table creates"
+                        (d reg st "HYBRID_TBE_CREATE" (list "128" "1" "128" "f32" "rw" path "-"))))
+           (idx (seq-idx128 st))
+           (vals (f32-tensor st (list 128) (seq-vals 0 128 (list))))
+           (upd (want-ok h "bound flush dirties 128 rows"
+                         (d reg st "HYBRID_TBE_UPDATE" (list (str tb) (str idx) (str vals) "set"))))
+           (s1 (want-ok h "bound flush stats before" (d reg st "HYBRID_TBE_STATS" (list (str tb)))))
+           (fl (want-ok h "bound flush writes" (d reg st "HYBRID_TBE_FLUSH" (list (str tb)))))
+           (s2 (want-ok h "bound flush stats after" (d reg st "HYBRID_TBE_STATS" (list (str tb)))))
+           (q1 (check h "bound flush extent checks per 128-row FLUSH"
+                      (fx<= (fx- (field s2 "extent_checks") (field s1 "extent_checks")) 3)))
+           (gone (want-ok h "bound flush destroy" (d reg st "HYBRID_TBE_DESTROY" (list (str tb))))))
+      (c-unlink path)
+      (c-rmdir dir)
+      (rt/rt-state-destroy! st))
+    (let* ((st (rt/rt-state-new 1))
+           (reg (car (make-registry)))
+           (dir (scratch-dir))
+           (path (cat dir "/destroy-bound.bin"))
+           (w (write-f32-file path (seq-vals 0 128 (list))))
+           (tb (want-ok h "bound destroy table creates"
+                        (d reg st "HYBRID_TBE_CREATE" (list "128" "1" "128" "f32" "rw" path "-"))))
+           (idx (seq-idx128 st))
+           (vals (f32-tensor st (list 128) (seq-vals 0 128 (list))))
+           (upd (want-ok h "bound destroy dirties 128 rows"
+                         (d reg st "HYBRID_TBE_UPDATE" (list (str tb) (str idx) (str vals) "set"))))
+           (s1 (want-ok h "bound destroy stats before" (d reg st "HYBRID_TBE_STATS" (list (str tb)))))
+           (trunc (truncate-path! path 0))
+           (e1 (want-err h "bound destroy flush refuses on truncated file" "ERR_IO"
+                         (d reg st "HYBRID_TBE_DESTROY" (list (str tb)))))
+           (s2 (want-ok h "bound destroy stats after" (d reg st "HYBRID_TBE_STATS" (list (str tb)))))
+           (q1 (check h "bound destroy extent checks per 128-row DESTROY"
+                      (fx<= (fx- (field s2 "extent_checks") (field s1 "extent_checks")) 3)))
+           (w2 (write-f32-file path (seq-vals 0 128 (list))))
+           (gone (want-ok h "bound destroy discard cleans up"
+                          (d reg st "HYBRID_TBE_DESTROY" (list (str tb) "discard")))))
+      (c-unlink path)
+      (c-rmdir dir)
+      (rt/rt-state-destroy! st))))
+
+(def- seq-file-vals ((i i64) (n i64) (acc (list f64))) -> (list f64)
+  (if (fx>= i n) (reverse acc) (seq-file-vals (fx+ i 1) n (cons 1.0 acc))))
+
+(def- wide-idx-tensor ((st rt/RtState)) -> i64 !ffi
+  (let* ((vals (wide-idx-vals 0 4096 (list)))
+         (slot (cdr (rt/rt-tensor-alloc! st 4 (list 4096) nil))))
+    (fill-i64! (rt/tensorslot-host-ptr slot) vals 0)
+    (rt/tensorslot-handle slot)))
+
+(def- wide-idx-vals ((i i64) (n i64) (acc (list i64))) -> (list i64)
+  (if (fx>= i n) (reverse acc) (wide-idx-vals (fx+ i 1) n (cons i acc))))
+
+(def main () -> i64 (!ffi !dyn !io !exec !fs !fs-ro !try)
+  (let ((h (ffi-handle-new (cons 0 0))))
+    (if (equal (test-env "ALIEN_HYBRID_FSYNC_FAIL") "1")
+      ;; Child mode for the fsync-failure regression: the interposer fails
+      ;; exactly one fsync, so run only this test (its flush is that first
+      ;; sync), not the whole suite.
+      (test-hybrid-sync-failure h)
+      (progn
+        (test-plan-replay h)
+        (test-plan-slots h)
+        (test-plan-failure h)
+        (test-plan-validation h)
+        (test-hybrid-lru h)
+        (test-hybrid-flush h)
+        (test-hybrid-ownership h)
+        (test-hybrid-errors h)
+        (test-hybrid-parity-plan h)
+        (test-plan-ownership h)
+        (test-hybrid-legacy-ram h)
+        (test-hybrid-legacy-files h)
+        (test-hybrid-session-alias h)
+        (test-session-gate h)
+        (test-plan-session-scaling h)
+        (test-hybrid-write-failure h)
+        (test-hybrid-alias-stats-oom h)
+        (test-hybrid-teardown h)
+        (test-session-id-reuse h)
+        (test-plan-teardown h)
+        (test-plan-step-cap h)
+        (test-hybrid-backing-extent h)
+        (test-hybrid-sync-success h)
+        (test-hybrid-leak-bf16-chunk h)
+        (test-hybrid-two-tables-bounded h)
+        (test-hybrid-close-both-fail h)
+        (test-hybrid-clean-sync h)
+        (test-hybrid-ro-trunc-flush h)
+        (test-hybrid-ro-extent h)
+        (test-hybrid-lru-fail-bound h)
+        (test-hybrid-needs-sync h)
+        (test-hybrid-dirty-sync-default h)
+        (test-hybrid-resident-resync h)
+        (test-hybrid-evicted-resync-lost h)
+        (test-hybrid-evicted-truncate-flush h)
+        (test-hybrid-evicted-lookup-poison h)
+        (test-hybrid-evicted-linear h)
+        (test-hybrid-flush-retry h)
+        (test-hybrid-fault-sequence-random h)
+        (test-hybrid-single-last-row h)
+        (test-hybrid-midflush-outside h)
+        (test-hybrid-lookup-extent-once h)
+        (test-hybrid-flush-extent-bound h)
+        (test-hybrid-tagged-alias h)
+        (test-plan-info-large h)))
+    (let ((counts (ffi-handle-get h)))
+      (print (cat "test_cpu_plan_hybrid: " (str (car counts)) " passed, " (str (cdr counts)) " failed"))
+      (if (fx= (cdr counts) 0) 0 1))))

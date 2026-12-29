@@ -1,0 +1,1220 @@
+;;; tests/ml/rt_aln/cpu/test_cpu_dist_host.aln -- host collectives, SHM ring, and wire header
+;;;
+;;; Exercises cpu.dist_host entirely through verb dispatch, the way the
+;;; runtime calls it. Expected collective values are worked out by hand, the
+;;; ring test corrupts a live segment through /dev/shm to prove the CRC gate,
+;;; and every ring the test creates is unlinked again before it exits.
+;;;
+;;; Run:
+;;;   d=$(mktemp -d) && build/alien -O2 --lib-dir lib --lib-dir ext/ml/rt_aln \
+;;;     --file tests/ml/rt_aln/cpu/test_cpu_dist_host.aln \
+;;;     --link-exe "$d/test_dist_host" --link-lib dl --link-lib pthread --link-lib m
+;;;   "$d/test_dist_host"
+
+(import cpu.rt_iface :as rt)
+(import cpu.dist_host :as dh)
+
+(extern-c c-getpid "getpid" () -> i32)
+(extern-c c-open "open" ((path c-str) (flags i32)) -> i32)
+(extern-c c-pwrite "pwrite" ((fd i32) (buf c-ptr) (n u64) (off i64)) -> i64)
+(extern-c c-close "close" ((fd i32)) -> i32)
+(extern-c c-chmod "chmod" ((path c-str) (mode u32)) -> i32)
+(extern-c c-ftruncate "ftruncate" ((fd i32) (len i64)) -> i32)
+(extern-c c-statx "statx" ((fd i32) (name c-str) (flags i32) (mask u32) (out c-ptr)) -> i32)
+(extern-c c-getauxval "getauxval" ((ty u64)) -> u64)
+
+;; Abort with the case label unless the check holds.
+(def- check ((label str) (ok bool)) -> i64
+  (if ok 1 (error (cat "test_cpu_dist_host FAIL: " label))))
+
+;; Dispatch one verb by name.
+(def- call ((reg rt/VerbRegistry) (st rt/RtState) (verb str) (args (list str))) -> (pair sym any) (!ffi !dyn)
+  (rt/verb-dispatch reg st verb args))
+
+;; Error code of a result, or "ok" when it succeeded.
+(def- code-of ((r (pair sym any))) -> str
+  (if (eq (car r) 'err) (rt/rterr-code (cdr r)) "ok"))
+
+;; Unwrap a result that must succeed, naming the case when it does not.
+(def- must-ok ((label str) (r (pair sym any))) -> any
+  (if (eq (car r) 'ok)
+    (cdr r)
+    (error (cat "test_cpu_dist_host FAIL: " label " -> " (code-of r) " " (rt/rterr-msg (cdr r))))))
+
+;; Dispatch a verb that must succeed.
+(def- call-ok ((reg rt/VerbRegistry) (st rt/RtState) (label str) (verb str) (args (list str))) -> any (!ffi !dyn)
+  (must-ok label (call reg st verb args)))
+
+;; Allocate one host tensor of n elements.
+(def- alloc ((st rt/RtState) (dt i64) (n i64)) -> rt/TensorSlot !ffi
+  (must-ok "alloc" (rt/rt-tensor-alloc! st dt (list n) nil)))
+
+;; Tensor handle as a verb argument.
+(def- h ((s rt/TensorSlot)) -> str
+  (str (rt/tensorslot-handle s)))
+
+;; Handles of a slot list, in order.
+(def- hs ((slots (list rt/TensorSlot))) -> (list str)
+  (if (null slots) (list) (cons (h (car slots)) (hs (cdr slots)))))
+
+;; Allocate n tensors sharing a dtype and length.
+(def- alloc-many ((st rt/RtState) (dt i64) (n i64) (count i64)) -> (list rt/TensorSlot) !ffi
+  (if (fx= count 0)
+    (list)
+    (cons (alloc st dt n) (alloc-many st dt n (fx- count 1)))))
+
+;; Rank r of a slot list.
+(def- at-rank ((slots (list rt/TensorSlot)) (r i64)) -> rt/TensorSlot
+  (if (fx= r 0) (car slots) (at-rank (cdr slots) (fx- r 1))))
+
+;; Write float values starting at element i, in f32 or f64 storage.
+(def- fill-floats-from ((dt i64) (s rt/TensorSlot) (vals (list f64)) (i i64)) -> i64 !ffi
+  (if (null vals)
+    0
+    (progn
+      (if (fx= dt 1)
+        (ffi-write-f64 (rt/tensorslot-host-ptr s) (fx* i 8) (car vals))
+        (ffi-write-f32 (rt/tensorslot-host-ptr s) (fx* i 4) (car vals)))
+      (fill-floats-from dt s (cdr vals) (fx+ i 1)))))
+
+;; Write a whole float tensor.
+(def- fill-floats ((dt i64) (s rt/TensorSlot) (vals (list f64))) -> i64 !ffi
+  (fill-floats-from dt s vals 0))
+
+;; Read one float element.
+(def- float-at ((dt i64) (s rt/TensorSlot) (i i64)) -> f64 !ffi
+  (if (fx= dt 1)
+    (ffi-read-f64 (rt/tensorslot-host-ptr s) (fx* i 8))
+    (ffi-read-f32 (rt/tensorslot-host-ptr s) (fx* i 4))))
+
+;; True when the tensor holds exactly these floats from element i on.
+(def- floats-from? ((dt i64) (s rt/TensorSlot) (vals (list f64)) (i i64)) -> bool !ffi
+  (cond
+    ((null vals) t)
+    ((f64= (float-at dt s i) (car vals)) (floats-from? dt s (cdr vals) (fx+ i 1)))
+    (t nil)))
+
+;; True when the tensor holds exactly these floats.
+(def- floats? ((dt i64) (s rt/TensorSlot) (vals (list f64))) -> bool !ffi
+  (floats-from? dt s vals 0))
+
+;; True when every tensor holds the same floats, as allreduce outputs must.
+(def- all-floats? ((dt i64) (slots (list rt/TensorSlot)) (vals (list f64))) -> bool !ffi
+  (cond
+    ((null slots) t)
+    ((floats? dt (car slots) vals) (all-floats? dt (cdr slots) vals))
+    (t nil)))
+
+;; Write exact integers starting at element i, in i32 or i64 storage.
+(def- fill-ints-from ((dt i64) (s rt/TensorSlot) (vals (list int)) (i i64)) -> i64 !ffi
+  (if (null vals)
+    0
+    (progn
+      (if (fx= dt 2)
+        (ffi-write-i32 (rt/tensorslot-host-ptr s) (fx* i 4) (car vals))
+        (ffi-write-i64 (rt/tensorslot-host-ptr s) (fx* i 8) (car vals)))
+      (fill-ints-from dt s (cdr vals) (fx+ i 1)))))
+
+;; Write a whole integer tensor.
+(def- fill-ints ((dt i64) (s rt/TensorSlot) (vals (list int))) -> i64 !ffi
+  (fill-ints-from dt s vals 0))
+
+;; Read one integer element at full width.
+(def- int-at ((dt i64) (s rt/TensorSlot) (i i64)) -> int !ffi
+  (if (fx= dt 2)
+    (ffi-read-i32 (rt/tensorslot-host-ptr s) (fx* i 4))
+    (ffi-read-i64 (rt/tensorslot-host-ptr s) (fx* i 8))))
+
+;; True when the tensor holds exactly these integers from element i on.
+(def- ints-from? ((dt i64) (s rt/TensorSlot) (vals (list int)) (i i64)) -> bool !ffi
+  (cond
+    ((null vals) t)
+    ((= (int-at dt s i) (car vals)) (ints-from? dt s (cdr vals) (fx+ i 1)))
+    (t nil)))
+
+;; True when every tensor holds the same integers.
+(def- all-ints? ((dt i64) (slots (list rt/TensorSlot)) (vals (list int))) -> bool !ffi
+  (cond
+    ((null slots) t)
+    ((ints-from? dt (car slots) vals 0) (all-ints? dt (cdr slots) vals))
+    (t nil)))
+
+;; Write raw 16-bit patterns starting at element i.
+(def- fill-bits-from ((s rt/TensorSlot) (vals (list i64)) (i i64)) -> i64 !ffi
+  (if (null vals)
+    0
+    (progn
+      (ffi-write-u16 (rt/tensorslot-host-ptr s) (fx* i 2) (car vals))
+      (fill-bits-from s (cdr vals) (fx+ i 1)))))
+
+;; Write a whole bf16 or f16 tensor from bit patterns.
+(def- fill-bits ((s rt/TensorSlot) (vals (list i64))) -> i64 !ffi
+  (fill-bits-from s vals 0))
+
+;; True when the tensor holds exactly these bit patterns from element i on.
+(def- bits-from? ((s rt/TensorSlot) (vals (list i64)) (i i64)) -> bool !ffi
+  (cond
+    ((null vals) t)
+    ((fx= (ffi-read-u16 (rt/tensorslot-host-ptr s) (fx* i 2)) (car vals))
+     (bits-from? s (cdr vals) (fx+ i 1)))
+    (t nil)))
+
+;; True when every tensor holds the same bit patterns.
+(def- all-bits? ((slots (list rt/TensorSlot)) (vals (list i64))) -> bool !ffi
+  (cond
+    ((null slots) t)
+    ((bits-from? (car slots) vals 0) (all-bits? (cdr slots) vals))
+    (t nil)))
+
+;; Fill an f32 tensor with base, base+1, ... so order mistakes show up.
+(def- fill-linear ((s rt/TensorSlot) (base f64) (n i64) (i i64)) -> i64 !ffi
+  (if (fx>= i n)
+    0
+    (progn
+      (ffi-write-f32 (rt/tensorslot-host-ptr s) (fx* i 4) (f64+ base (f64 i)))
+      (fill-linear s base n (fx+ i 1)))))
+
+;; True when an f32 tensor still holds base, base+1, ...
+(def- linear? ((s rt/TensorSlot) (base f64) (n i64) (i i64)) -> bool !ffi
+  (cond
+    ((fx>= i n) t)
+    ((f64= (float-at 0 s i) (f64+ base (f64 i))) (linear? s base n (fx+ i 1)))
+    (t nil)))
+
+;; Run one 4-rank allreduce.
+(def- allreduce4 ((reg rt/VerbRegistry) (st rt/RtState) (op str)
+                  (ins (list rt/TensorSlot)) (outs (list rt/TensorSlot))) -> any (!ffi !dyn)
+  (call-ok reg st (cat "allreduce " op) "DIST_HOST_ALLREDUCE"
+           (append (list op "4") (hs ins) (hs outs))))
+
+;; All five ops over four float ranks; f32 and f64 share the values.
+(def- test-float-ops ((reg rt/VerbRegistry) (st rt/RtState) (dt i64) (tag str)) -> i64 (!ffi !dyn)
+  (let ((ins (alloc-many st dt 3 4))
+        (outs (alloc-many st dt 3 4)))
+    (fill-floats dt (at-rank ins 0) (list 1.0 -2.0 0.5))
+    (fill-floats dt (at-rank ins 1) (list 2.0 3.0 1.5))
+    (fill-floats dt (at-rank ins 2) (list -1.0 0.5 2.0))
+    (fill-floats dt (at-rank ins 3) (list 4.0 1.5 -1.0))
+    (allreduce4 reg st "sum" ins outs)
+    (check (cat tag " sum") (all-floats? dt outs (list 6.0 3.0 3.0)))
+    (allreduce4 reg st "mean" ins outs)
+    (check (cat tag " mean") (all-floats? dt outs (list 1.5 0.75 0.75)))
+    (allreduce4 reg st "min" ins outs)
+    (check (cat tag " min") (all-floats? dt outs (list -1.0 -2.0 -1.0)))
+    (allreduce4 reg st "max" ins outs)
+    (check (cat tag " max") (all-floats? dt outs (list 4.0 3.0 2.0)))
+    (allreduce4 reg st "prod" ins outs)
+    (check (cat tag " prod") (all-floats? dt outs (list -8.0 -4.5 -1.5)))
+    5))
+
+;; All five ops over four integer ranks, including truncating negative mean.
+(def- test-int-ops ((reg rt/VerbRegistry) (st rt/RtState) (dt i64) (tag str)) -> i64 (!ffi !dyn)
+  (let ((ins (alloc-many st dt 3 4))
+        (outs (alloc-many st dt 3 4)))
+    (fill-ints dt (at-rank ins 0) (list 10 -7 3))
+    (fill-ints dt (at-rank ins 1) (list 20 2 -2))
+    (fill-ints dt (at-rank ins 2) (list -5 1 4))
+    (fill-ints dt (at-rank ins 3) (list 7 -3 5))
+    (allreduce4 reg st "sum" ins outs)
+    (check (cat tag " sum") (all-ints? dt outs (list 32 -7 10)))
+    (allreduce4 reg st "mean" ins outs)
+    (check (cat tag " mean truncates") (all-ints? dt outs (list 8 -1 2)))
+    (allreduce4 reg st "min" ins outs)
+    (check (cat tag " min") (all-ints? dt outs (list -5 -7 -2)))
+    (allreduce4 reg st "max" ins outs)
+    (check (cat tag " max") (all-ints? dt outs (list 20 2 5)))
+    (allreduce4 reg st "prod" ins outs)
+    (check (cat tag " prod") (all-ints? dt outs (list -7000 42 -120)))
+    5))
+
+;; All five ops over four narrow-float ranks, judged on exact bit patterns.
+(def- test-narrow-ops ((reg rt/VerbRegistry) (st rt/RtState) (dt i64) (tag str)
+                       (r0 (list i64)) (r1 (list i64)) (r2 (list i64)) (r3 (list i64))
+                       (sum (list i64)) (mean (list i64)) (lo (list i64))
+                       (hi (list i64)) (prod (list i64))) -> i64 (!ffi !dyn)
+  (let ((ins (alloc-many st dt 3 4))
+        (outs (alloc-many st dt 3 4)))
+    (fill-bits (at-rank ins 0) r0)
+    (fill-bits (at-rank ins 1) r1)
+    (fill-bits (at-rank ins 2) r2)
+    (fill-bits (at-rank ins 3) r3)
+    (allreduce4 reg st "sum" ins outs)
+    (check (cat tag " sum") (all-bits? outs sum))
+    (allreduce4 reg st "mean" ins outs)
+    (check (cat tag " mean") (all-bits? outs mean))
+    (allreduce4 reg st "min" ins outs)
+    (check (cat tag " min") (all-bits? outs lo))
+    (allreduce4 reg st "max" ins outs)
+    (check (cat tag " max") (all-bits? outs hi))
+    (allreduce4 reg st "prod" ins outs)
+    (check (cat tag " prod") (all-bits? outs prod))
+    5))
+
+;; Pairwise order, NaN, wrapping, single rank, and in-place aliasing.
+(def- test-reduction-edges ((reg rt/VerbRegistry) (st rt/RtState)) -> i64 (!ffi !dyn)
+  (let ((ins (alloc-many st 0 1 4))
+        (outs (alloc-many st 0 1 4)))
+    ;; A left-to-right f32 sum of these ranks gives 1; the pairwise tree
+    ;; pairs (1e20, 1) with (-1e20, 1) and gives exactly 0.
+    (fill-floats 0 (at-rank ins 0) (list 100000000000000000000.0))
+    (fill-floats 0 (at-rank ins 1) (list 1.0))
+    (fill-floats 0 (at-rank ins 2) (list -100000000000000000000.0))
+    (fill-floats 0 (at-rank ins 3) (list 1.0))
+    (allreduce4 reg st "sum" ins outs)
+    (check "pairwise tree order" (all-floats? 0 outs (list 0.0))))
+  (let ((a (alloc st 0 2)) (b (alloc st 0 2)) (o (alloc st 0 2)) (o2 (alloc st 0 2)))
+    (fill-floats 0 a (list 1.0 (f64/ 0.0 0.0)))
+    (fill-floats 0 b (list 2.0 3.0))
+    (call-ok reg st "nan min" "DIST_HOST_ALLREDUCE" (list "min" "2" (h a) (h b) (h o) (h o2)))
+    (check "min keeps ordinary lane" (f64= (float-at 0 o 0) 1.0))
+    (check "min propagates NaN" (not (f64= (float-at 0 o 1) (float-at 0 o 1)))))
+  (let ((a (alloc st 4 1)) (b (alloc st 4 1)) (o (alloc st 4 1)) (o2 (alloc st 4 1)))
+    (fill-ints 4 a (list 9223372036854775807))
+    (fill-ints 4 b (list 1))
+    (call-ok reg st "i64 wrap" "DIST_HOST_ALLREDUCE" (list "sum" "2" (h a) (h b) (h o) (h o2)))
+    (check "i64 sum wraps at full width" (= (int-at 4 o 0) -9223372036854775808)))
+  (let ((a (alloc st 2 1)) (b (alloc st 2 1)) (o (alloc st 2 1)) (o2 (alloc st 2 1)))
+    (fill-ints 2 a (list 2147483647))
+    (fill-ints 2 b (list 2))
+    (call-ok reg st "i32 wrap" "DIST_HOST_ALLREDUCE" (list "sum" "2" (h a) (h b) (h o) (h o2)))
+    (check "i32 sum wraps" (= (int-at 2 o 0) -2147483647)))
+  (let ((a (alloc st 0 3)) (o (alloc st 0 3)))
+    (fill-floats 0 a (list 3.0 -1.5 8.0))
+    (call-ok reg st "single rank" "DIST_HOST_ALLREDUCE" (list "mean" "1" (h a) (h o)))
+    (check "single rank is identity" (floats? 0 o (list 3.0 -1.5 8.0))))
+  (let ((ins (alloc-many st 0 2 4)))
+    (fill-floats 0 (at-rank ins 0) (list 1.0 10.0))
+    (fill-floats 0 (at-rank ins 1) (list 2.0 20.0))
+    (fill-floats 0 (at-rank ins 2) (list 3.0 30.0))
+    (fill-floats 0 (at-rank ins 3) (list 4.0 40.0))
+    (allreduce4 reg st "sum" ins ins)
+    (check "in-place allreduce" (all-floats? 0 ins (list 10.0 100.0))))
+  (let ((a (alloc st 7 1)) (b (alloc st 7 1)) (o (alloc st 7 1)) (o2 (alloc st 7 1)))
+    ;; Smallest f16 subnormal doubled stays subnormal.
+    (fill-bits a (list 1))
+    (fill-bits b (list 1))
+    (call-ok reg st "f16 subnormal" "DIST_HOST_ALLREDUCE" (list "sum" "2" (h a) (h b) (h o) (h o2)))
+    (check "f16 subnormal survives" (bits-from? o (list 2) 0)))
+  8)
+
+;; Reduce to one output, broadcast, allgather, and uneven reduce-scatter.
+(def- test-collectives ((reg rt/VerbRegistry) (st rt/RtState)) -> i64 (!ffi !dyn)
+  (let ((ins (alloc-many st 0 3 4)) (out (alloc st 0 3)))
+    (fill-floats 0 (at-rank ins 0) (list 1.0 2.0 3.0))
+    (fill-floats 0 (at-rank ins 1) (list 10.0 20.0 30.0))
+    (fill-floats 0 (at-rank ins 2) (list 100.0 200.0 300.0))
+    (fill-floats 0 (at-rank ins 3) (list 1000.0 2000.0 3000.0))
+    (call-ok reg st "reduce" "DIST_HOST_REDUCE"
+             (append (list "sum" "4" "2") (hs ins) (list (h out))))
+    (check "reduce root output" (floats? 0 out (list 1111.0 2222.0 3333.0)))
+    (check "reduce leaves inputs alone" (floats? 0 (at-rank ins 2) (list 100.0 200.0 300.0))))
+  (let ((slots (alloc-many st 0 3 4)))
+    (fill-floats 0 (at-rank slots 0) (list 1.0 1.0 1.0))
+    (fill-floats 0 (at-rank slots 1) (list 2.0 2.0 2.0))
+    (fill-floats 0 (at-rank slots 2) (list 7.0 -8.0 9.5))
+    (fill-floats 0 (at-rank slots 3) (list 4.0 4.0 4.0))
+    (call-ok reg st "broadcast" "DIST_HOST_BROADCAST" (append (list "4" "2") (hs slots)))
+    (check "broadcast from rank 2" (all-floats? 0 slots (list 7.0 -8.0 9.5))))
+  (let ((slots (alloc-many st 9 3 3)))
+    (ffi-write-u8 (rt/tensorslot-host-ptr (at-rank slots 1)) 0 200)
+    (ffi-write-u8 (rt/tensorslot-host-ptr (at-rank slots 1)) 2 255)
+    (call-ok reg st "broadcast u8" "DIST_HOST_BROADCAST" (append (list "3" "1") (hs slots)))
+    (check "broadcast copies raw bytes"
+           (and (fx= (ffi-read-u8 (rt/tensorslot-host-ptr (at-rank slots 0)) 0) 200)
+                (fx= (ffi-read-u8 (rt/tensorslot-host-ptr (at-rank slots 2)) 2) 255))))
+  (let ((ins (alloc-many st 0 2 4)) (outs (alloc-many st 0 8 4)))
+    (fill-floats 0 (at-rank ins 0) (list 0.0 1.0))
+    (fill-floats 0 (at-rank ins 1) (list 10.0 11.0))
+    (fill-floats 0 (at-rank ins 2) (list 20.0 21.0))
+    (fill-floats 0 (at-rank ins 3) (list 30.0 31.0))
+    (call-ok reg st "allgather" "DIST_HOST_ALLGATHER" (append (list "4") (hs ins) (hs outs)))
+    (check "allgather rank order"
+           (all-floats? 0 outs (list 0.0 1.0 10.0 11.0 20.0 21.0 30.0 31.0))))
+  (let* ((ins (alloc-many st 0 10 4))
+         (outs (list (alloc st 0 3) (alloc st 0 3) (alloc st 0 2) (alloc st 0 2))))
+    (fill-linear (at-rank ins 0) 0.0 10 0)
+    (fill-linear (at-rank ins 1) 100.0 10 0)
+    (fill-linear (at-rank ins 2) 200.0 10 0)
+    (fill-linear (at-rank ins 3) 300.0 10 0)
+    (call-ok reg st "reduce-scatter" "DIST_HOST_REDUCE_SCATTER"
+             (append (list "sum" "4") (hs ins) (hs outs)))
+    (check "scatter shard 0" (floats? 0 (at-rank outs 0) (list 600.0 604.0 608.0)))
+    (check "scatter shard 1" (floats? 0 (at-rank outs 1) (list 612.0 616.0 620.0)))
+    (check "scatter shard 2" (floats? 0 (at-rank outs 2) (list 624.0 628.0)))
+    (check "scatter shard 3" (floats? 0 (at-rank outs 3) (list 632.0 636.0)))
+    (call-ok reg st "reduce-scatter mean" "DIST_HOST_REDUCE_SCATTER"
+             (append (list "mean" "4") (hs ins) (hs outs)))
+    (check "scatter mean shard 3" (floats? 0 (at-rank outs 3) (list 158.0 159.0))))
+  10)
+
+;; Every collective rejection path, including proof that errors do not write.
+(def- test-collective-errors ((reg rt/VerbRegistry) (st rt/RtState)) -> i64 (!ffi !dyn)
+  (let ((ins (alloc-many st 0 3 4)) (outs (alloc-many st 0 3 4)))
+    (fill-floats 0 (at-rank outs 0) (list 99.0 99.0 99.0))
+    (check "bad op"
+           (equal (code-of (call reg st "DIST_HOST_ALLREDUCE"
+                                 (append (list "median" "4") (hs ins) (hs outs))))
+                  "ERR_INVALID_ARG"))
+    (check "zero world"
+           (equal (code-of (call reg st "DIST_HOST_ALLREDUCE" (list "sum" "0"))) "ERR_INVALID_ARG"))
+    (check "huge world"
+           (equal (code-of (call reg st "DIST_HOST_ALLREDUCE" (list "sum" "9999"))) "ERR_INVALID_ARG"))
+    (check "wrong count"
+           (equal (code-of (call reg st "DIST_HOST_ALLREDUCE" (list "sum" "4" "1"))) "ERR_INVALID_ARG"))
+    (check "unknown handle"
+           (equal (code-of (call reg st "DIST_HOST_ALLREDUCE"
+                                 (append (list "sum" "4" "424242") (cdr (hs ins)) (hs outs))))
+                  "ERR_NOT_FOUND"))
+    (check "failed call wrote nothing" (floats? 0 (at-rank outs 0) (list 99.0 99.0 99.0))))
+  (let ((a (alloc st 0 3)) (b (alloc st 1 3)) (o (alloc st 0 3)) (o2 (alloc st 0 3)))
+    (check "dtype mismatch"
+           (equal (code-of (call reg st "DIST_HOST_ALLREDUCE" (list "sum" "2" (h a) (h b) (h o) (h o2))))
+                  "ERR_DTYPE")))
+  (let ((a (alloc st 0 3)) (b (alloc st 0 4)) (o (alloc st 0 3)) (o2 (alloc st 0 3)))
+    (check "shape mismatch"
+           (equal (code-of (call reg st "DIST_HOST_ALLREDUCE" (list "sum" "2" (h a) (h b) (h o) (h o2))))
+                  "ERR_SHAPE")))
+  (let ((a (alloc st 9 3)) (o (alloc st 9 3)))
+    (check "u8 does not reduce"
+           (equal (code-of (call reg st "DIST_HOST_ALLREDUCE" (list "sum" "1" (h a) (h o)))) "ERR_DTYPE")))
+  (let ((ins (alloc-many st 0 3 4)) (out (alloc st 0 3)))
+    (check "root out of range"
+           (equal (code-of (call reg st "DIST_HOST_REDUCE"
+                                 (append (list "sum" "4" "4") (hs ins) (list (h out)))))
+                  "ERR_INVALID_ARG")))
+  (let ((a (alloc st 0 3)) (b (alloc st 0 4)))
+    (check "broadcast shape mismatch"
+           (equal (code-of (call reg st "DIST_HOST_BROADCAST" (list "2" "0" (h a) (h b)))) "ERR_SHAPE")))
+  (let ((ins (alloc-many st 0 2 4)) (outs (alloc-many st 0 7 4)))
+    (check "allgather output size"
+           (equal (code-of (call reg st "DIST_HOST_ALLGATHER" (append (list "4") (hs ins) (hs outs))))
+                  "ERR_SHAPE")))
+  (let ((ins (alloc-many st 0 10 4)) (outs (alloc-many st 0 3 4)))
+    (check "scatter shard size"
+           (equal (code-of (call reg st "DIST_HOST_REDUCE_SCATTER"
+                                 (append (list "sum" "4") (hs ins) (hs outs))))
+                  "ERR_SHAPE")))
+  (check "unknown verb"
+         (equal (code-of (call reg st "DIST_HOST_NOPE" (list))) "ERR_UNKNOWN_VERB"))
+  14)
+
+;; Flip one byte of a live shared-memory segment through /dev/shm.
+(def- corrupt-segment ((st rt/RtState) (path str) (off i64)) -> i64 !ffi
+  (let* ((fd (c-open path 2))
+         (byte-t (alloc st 9 1)))
+    (check "open segment for corruption" (fx>= fd 0))
+    (ffi-write-u8 (rt/tensorslot-host-ptr byte-t) 0 255)
+    (check "corrupting write landed"
+           (fx= (c-pwrite fd (rt/tensorslot-host-ptr byte-t) 1 off) 1))
+    (c-close fd)
+    0))
+
+;; Ring chunking, full/empty, wrap-around, mismatch, CRC, and clean unlink.
+(def- test-ring ((reg rt/VerbRegistry) (st rt/RtState)) -> i64 (!ffi !dyn !fs-ro)
+  (let* ((name (cat "/alien-dist-host-" (str (c-getpid))))
+         (path (cat "/dev/shm" name))
+         (big (alloc st 0 10))
+         (small (alloc st 0 2))
+         (got-big (alloc st 0 10))
+         (got-small (alloc st 0 2)))
+    (check "bad ring name"
+           (equal (code-of (call reg st "DIST_SHM_RING_CREATE" (list "relative" "4" "16")))
+                  "ERR_INVALID_ARG"))
+    (check "bad ring geometry"
+           (equal (code-of (call reg st "DIST_SHM_RING_CREATE" (list name "1" "16"))) "ERR_INVALID_ARG"))
+    (check "ring create bytes"
+           (= (call-ok reg st "ring create" "DIST_SHM_RING_CREATE" (list name "4" "16")) 448))
+    (check "duplicate ring"
+           (equal (code-of (call reg st "DIST_SHM_RING_CREATE" (list name "4" "16"))) "ERR_EXISTS"))
+    (check "recv from empty ring"
+           (equal (code-of (call reg st "DIST_SHM_RING_RECV" (list name (h got-small)))) "ERR_AGAIN"))
+    ;; 40 bytes over 16-byte chunks takes three slots; the small message
+    ;; fills the fourth, so the next send has nowhere to go.
+    (fill-linear big 0.0 10 0)
+    (check "first send sequence"
+           (= (call-ok reg st "send big" "DIST_SHM_RING_SEND" (list name (h big))) 0))
+    (fill-linear small 100.0 2 0)
+    (check "second send sequence"
+           (= (call-ok reg st "send small" "DIST_SHM_RING_SEND" (list name (h small))) 3))
+    (check "send to full ring"
+           (equal (code-of (call reg st "DIST_SHM_RING_SEND" (list name (h small)))) "ERR_AGAIN"))
+    (check "oversize tensor"
+           (equal (code-of (call reg st "DIST_SHM_RING_SEND" (list name (h (alloc st 0 20)))))
+                  "ERR_TOO_LARGE"))
+    (check "recv big sequence"
+           (= (call-ok reg st "recv big" "DIST_SHM_RING_RECV" (list name (h got-big))) 0))
+    (check "chunked tensor intact" (linear? got-big 0.0 10 0))
+    (let ((wrong (alloc st 4 1)))
+      (check "destination dtype mismatch"
+             (equal (code-of (call reg st "DIST_SHM_RING_RECV" (list name (h wrong))))
+                    "ERR_INVALID_ARG")))
+    (fill-linear big 200.0 10 0)
+    (call-ok reg st "send third" "DIST_SHM_RING_SEND" (list name (h big)))
+    (check "mismatched message stayed queued"
+           (= (call-ok reg st "recv small" "DIST_SHM_RING_RECV" (list name (h got-small))) 3))
+    (check "small tensor intact" (linear? got-small 100.0 2 0))
+    (call-ok reg st "recv third" "DIST_SHM_RING_RECV" (list name (h got-big)))
+    (check "third tensor intact" (linear? got-big 200.0 10 0))
+    ;; Head and tail now sit at 7, so this three-chunk message occupies
+    ;; slots 3, 0, and 1: the payload genuinely wraps the segment.
+    (fill-linear big 300.0 10 0)
+    (check "wrapping send sequence"
+           (= (call-ok reg st "send wrapping" "DIST_SHM_RING_SEND" (list name (h big))) 7))
+    (call-ok reg st "recv wrapping" "DIST_SHM_RING_RECV" (list name (h got-big)))
+    (check "wrapped tensor intact" (linear? got-big 300.0 10 0))
+    (let ((empty (alloc st 9 0)) (got-empty (alloc st 9 0)))
+      (call-ok reg st "send empty" "DIST_SHM_RING_SEND" (list name (h empty)))
+      (check "empty tensor travels"
+             (= (call-ok reg st "recv empty" "DIST_SHM_RING_RECV" (list name (h got-empty))) 10)))
+    (call-ok reg st "ring close" "DIST_SHM_RING_CLOSE" (list name))
+    (check "close unlinked the segment" (null (sys-stat path)))
+    (check "second close"
+           (equal (code-of (call reg st "DIST_SHM_RING_CLOSE" (list name))) "ERR_NOT_FOUND"))
+    (check "recv from missing ring"
+           (equal (code-of (call reg st "DIST_SHM_RING_RECV" (list name (h got-small))))
+                  "ERR_NOT_FOUND"))
+    ;; A corrupt payload must fail the CRC gate and leave both the queue and
+    ;; the destination alone; close still has to clean the segment up.
+    (call-ok reg st "crc ring create" "DIST_SHM_RING_CREATE" (list name "2" "16"))
+    (fill-linear small 1.0 2 0)
+    (call-ok reg st "crc send" "DIST_SHM_RING_SEND" (list name (h small)))
+    (corrupt-segment st path 192)
+    (fill-floats 0 got-small (list 99.0 99.0))
+    (check "CRC mismatch rejected"
+           (equal (code-of (call reg st "DIST_SHM_RING_RECV" (list name (h got-small)))) "ERR_FORMAT"))
+    (check "corrupt recv wrote nothing" (floats? 0 got-small (list 99.0 99.0)))
+    (call-ok reg st "corrupt ring close" "DIST_SHM_RING_CLOSE" (list name))
+    (check "corrupt ring still unlinked" (null (sys-stat path)))
+    26))
+
+;; Wire header round trip, corruption at several offsets, and argument errors.
+(def- test-wire ((reg rt/VerbRegistry) (st rt/RtState)) -> i64 (!ffi !dyn)
+  (let ((hdr (alloc st 9 64)))
+    (check "encode returns header size"
+           (= (call-ok reg st "wire encode" "DW_WIRE_ENCODE_HDR"
+                       (list (h hdr) "5" "42" "1000" "7"))
+              64))
+    (check "decode round trip"
+           (equal (call-ok reg st "wire decode" "DW_WIRE_DECODE_HDR" (list (h hdr)))
+                  "version=1 flags=5 seq=42 payload=1000 frame=1064 stream=7"))
+    (call-ok reg st "wire encode empty" "DW_WIRE_ENCODE_HDR" (list (h hdr) "0" "0" "0" "0"))
+    (check "zero payload frame"
+           (equal (call-ok reg st "wire decode empty" "DW_WIRE_DECODE_HDR" (list (h hdr)))
+                  "version=1 flags=0 seq=0 payload=0 frame=64 stream=0"))
+    ;; Flip the sequence, then the magic, then the CRC itself. Each case
+    ;; starts from a fresh header so one fault cannot mask another.
+    (call-ok reg st "re-encode 1" "DW_WIRE_ENCODE_HDR" (list (h hdr) "5" "42" "1000" "7"))
+    (ffi-write-u8 (rt/tensorslot-host-ptr hdr) 32
+                  (fxxor (ffi-read-u8 (rt/tensorslot-host-ptr hdr) 32) 1))
+    (check "corrupt sequence rejected"
+           (equal (code-of (call reg st "DW_WIRE_DECODE_HDR" (list (h hdr)))) "ERR_FORMAT"))
+    (call-ok reg st "re-encode 2" "DW_WIRE_ENCODE_HDR" (list (h hdr) "5" "42" "1000" "7"))
+    (ffi-write-u8 (rt/tensorslot-host-ptr hdr) 0
+                  (fxxor (ffi-read-u8 (rt/tensorslot-host-ptr hdr) 0) 1))
+    (check "corrupt magic rejected"
+           (equal (code-of (call reg st "DW_WIRE_DECODE_HDR" (list (h hdr)))) "ERR_FORMAT"))
+    (call-ok reg st "re-encode 3" "DW_WIRE_ENCODE_HDR" (list (h hdr) "5" "42" "1000" "7"))
+    (ffi-write-u8 (rt/tensorslot-host-ptr hdr) 4 2)
+    (check "unknown version rejected"
+           (equal (code-of (call reg st "DW_WIRE_DECODE_HDR" (list (h hdr)))) "ERR_FORMAT"))
+    (call-ok reg st "re-encode 4" "DW_WIRE_ENCODE_HDR" (list (h hdr) "5" "42" "1000" "7"))
+    (ffi-write-u8 (rt/tensorslot-host-ptr hdr) 56
+                  (fxxor (ffi-read-u8 (rt/tensorslot-host-ptr hdr) 56) 1))
+    (check "corrupt CRC rejected"
+           (equal (code-of (call reg st "DW_WIRE_DECODE_HDR" (list (h hdr)))) "ERR_FORMAT"))
+    (check "unknown flags"
+           (equal (code-of (call reg st "DW_WIRE_ENCODE_HDR" (list (h hdr) "16" "1" "1" "0")))
+                  "ERR_INVALID_ARG"))
+    (check "negative sequence"
+           (equal (code-of (call reg st "DW_WIRE_ENCODE_HDR" (list (h hdr) "0" "-1" "1" "0")))
+                  "ERR_INVALID_ARG"))
+    (check "negative payload"
+           (equal (code-of (call reg st "DW_WIRE_ENCODE_HDR" (list (h hdr) "0" "1" "-5" "0")))
+                  "ERR_INVALID_ARG"))
+    (check "small header tensor"
+           (equal (code-of (call reg st "DW_WIRE_DECODE_HDR" (list (h (alloc st 9 32))))) "ERR_SHAPE"))
+    (check "header tensor dtype"
+           (equal (code-of (call reg st "DW_WIRE_DECODE_HDR" (list (h (alloc st 0 16))))) "ERR_DTYPE"))
+    (check "wire wrong count"
+           (equal (code-of (call reg st "DW_WIRE_ENCODE_HDR" (list (h hdr) "0"))) "ERR_INVALID_ARG"))
+    13))
+
+;; Write one u32 little-endian, for a CRC the test repairs after poking a field.
+(def- poke-u32! ((ptr i64) (off i64) (v i64)) -> i64 !ffi
+  (progn
+    (ffi-write-u8 ptr off (fxand v 255))
+    (ffi-write-u8 ptr (fx+ off 1) (fxand (fxshr v 8) 255))
+    (ffi-write-u8 ptr (fx+ off 2) (fxand (fxshr v 16) 255))
+    (ffi-write-u8 ptr (fx+ off 3) (fxand (fxshr v 24) 255))
+    0))
+
+;; Encode a fresh wire header, replace one 64-bit field, and repair the CRC.
+;; The bounds check is then the only thing that can refuse the result.
+(def- wire-poked ((reg rt/VerbRegistry) (st rt/RtState) (hdr rt/TensorSlot)
+                  (off i64) (word int)) -> (pair sym any) (!ffi !dyn)
+  (call-ok reg st "wire re-encode" "DW_WIRE_ENCODE_HDR" (list (h hdr) "5" "42" "1000" "7"))
+  (ffi-write-u64 (rt/tensorslot-host-ptr hdr) off word)
+  (poke-u32! (rt/tensorslot-host-ptr hdr) 56 (ffi-crc32 (rt/tensorslot-host-ptr hdr) 56 0))
+  (call reg st "DW_WIRE_DECODE_HDR" (list (h hdr))))
+
+;; Write one 64-bit word into a live ring segment through /dev/shm.
+(def- poke-segment ((st rt/RtState) (path str) (off i64) (word int)) -> i64 !ffi
+  (let* ((fd (c-open path 2))
+         (cell (alloc st 9 8)))
+    (check "open segment for poking" (fx>= fd 0))
+    (ffi-write-u64 (rt/tensorslot-host-ptr cell) 0 word)
+    (check "segment poke landed" (fx= (c-pwrite fd (rt/tensorslot-host-ptr cell) 8 off) 8))
+    (c-close fd)
+    0))
+
+;; One corrupt ring field per fresh segment: send honestly, poke the field,
+;; and require ERR_FORMAT rather than a trap or a copied message.
+(def- ring-poke-case ((reg rt/VerbRegistry) (st rt/RtState) (name str) (path str)
+                      (small rt/TensorSlot) (got rt/TensorSlot)
+                      (label str) (off i64) (word int)) -> i64 (!ffi !dyn)
+  (call-ok reg st "poke ring create" "DIST_SHM_RING_CREATE" (list name "2" "16"))
+  (fill-linear small 1.0 2 0)
+  (call-ok reg st "poke ring send" "DIST_SHM_RING_SEND" (list name (h small)))
+  (poke-segment st path off word)
+  (fill-floats 0 got (list 99.0 99.0))
+  (check label (equal (code-of (call reg st "DIST_SHM_RING_RECV" (list name (h got)))) "ERR_FORMAT"))
+  (check (cat label " wrote nothing") (floats? 0 got (list 99.0 99.0)))
+  (call-ok reg st "poke ring close" "DIST_SHM_RING_CLOSE" (list name))
+  4)
+
+;; Duplicate scatter outputs, signed zeros, and full-width header fields.
+;; Every header value here sits past the fixnum range, where the old reader
+;; trapped the whole process instead of reporting corruption.
+(def- test-review-regressions ((reg rt/VerbRegistry) (st rt/RtState)) -> i64 (!ffi !dyn)
+  (let* ((ins (alloc-many st 0 8 4))
+         (outs (alloc-many st 0 2 4))
+         (name (cat "/alien-dist-host-r2-" (str (c-getpid))))
+         (path (cat "/dev/shm" name))
+         (small (alloc st 0 2))
+         (got (alloc st 0 2))
+         (hdr (alloc st 9 64))
+         (zins (alloc-many st 0 4 2))
+         (zouts (alloc-many st 0 4 2)))
+    (check "duplicate reduce-scatter outputs refuse"
+           (equal (code-of (call reg st "DIST_HOST_REDUCE_SCATTER"
+                                 (append (list "sum" "4") (hs ins)
+                                         (list (h (at-rank outs 0)) (h (at-rank outs 1))
+                                               (h (at-rank outs 0)) (h (at-rank outs 3))))))
+                  "ERR_INVALID_ARG"))
+    (check "distinct scatter outputs still run"
+           (eq (car (call reg st "DIST_HOST_REDUCE_SCATTER"
+                          (append (list "sum" "4") (hs ins) (hs outs)))) 'ok))
+    ;; Columns are (+0,+0), (-0,+0), (+0,-0), (-0,-0), judged on sign bits.
+    (fill-floats 0 (at-rank zins 0) (list 0.0 -0.0 0.0 -0.0))
+    (fill-floats 0 (at-rank zins 1) (list 0.0 0.0 -0.0 -0.0))
+    (call-ok reg st "zero min" "DIST_HOST_ALLREDUCE"
+             (append (list "min" "2") (hs zins) (hs zouts)))
+    (check "min(+0,+0) is +0 and only a -0 operand makes -0"
+           (and (fx= (ffi-read-u32 (rt/tensorslot-host-ptr (at-rank zouts 0)) 0) 0)
+                (fx= (ffi-read-u32 (rt/tensorslot-host-ptr (at-rank zouts 0)) 4) 2147483648)
+                (fx= (ffi-read-u32 (rt/tensorslot-host-ptr (at-rank zouts 0)) 8) 2147483648)
+                (fx= (ffi-read-u32 (rt/tensorslot-host-ptr (at-rank zouts 0)) 12) 2147483648)))
+    (call-ok reg st "zero max" "DIST_HOST_ALLREDUCE"
+             (append (list "max" "2") (hs zins) (hs zouts)))
+    (check "max is +0 unless both operands are -0"
+           (and (fx= (ffi-read-u32 (rt/tensorslot-host-ptr (at-rank zouts 0)) 0) 0)
+                (fx= (ffi-read-u32 (rt/tensorslot-host-ptr (at-rank zouts 0)) 4) 0)
+                (fx= (ffi-read-u32 (rt/tensorslot-host-ptr (at-rank zouts 0)) 8) 0)
+                (fx= (ffi-read-u32 (rt/tensorslot-host-ptr (at-rank zouts 0)) 12) 2147483648)))
+    (check "I64_MAX wire payload refuses with a good CRC"
+           (equal (code-of (wire-poked reg st hdr 16 9223372036854775807)) "ERR_FORMAT"))
+    (check "I64_MAX wire frame refuses"
+           (equal (code-of (wire-poked reg st hdr 24 9223372036854775807)) "ERR_FORMAT"))
+    (check "I64_MIN wire sequence refuses"
+           (equal (code-of (wire-poked reg st hdr 32 9223372036854775808)) "ERR_FORMAT"))
+    (check "huge reserved wire field refuses"
+           (equal (code-of (wire-poked reg st hdr 48 9223372036854775807)) "ERR_FORMAT"))
+    (check "a full-width wire sequence reports exactly"
+           (equal (cdr (wire-poked reg st hdr 32 9223372036854775807))
+                  "version=1 flags=5 seq=9223372036854775807 payload=1000 frame=1064 stream=7"))
+    (check "a full-width wire stream reports exactly"
+           (equal (cdr (wire-poked reg st hdr 40 9223372036854775807))
+                  "version=1 flags=5 seq=42 payload=1000 frame=1064 stream=9223372036854775807"))
+    (let* ((a (ring-poke-case reg st name path small got "I64_MAX ring slots" 8 9223372036854775807))
+           (b (ring-poke-case reg st name path small got "I64_MAX ring chunk" 16 9223372036854775807))
+           (c (ring-poke-case reg st name path small got "I64_MAX ring bytes" 24 9223372036854775807))
+           (e (ring-poke-case reg st name path small got "I64_MAX frame count" 152 9223372036854775807))
+           (f (ring-poke-case reg st name path small got "I64_MAX frame total" 160 9223372036854775807))
+           (g (ring-poke-case reg st name path small got "I64_MAX frame dtype" 176 9223372036854775807))
+           (i (ring-poke-case reg st name path small got "I64_MIN frame sequence" 136 9223372036854775808))
+           (j (ring-poke-case reg st name path small got "I64_MAX ring head" 32 9223372036854775807))
+           (k (ring-poke-case reg st name path small got "I64_MAX ring tail" 40 9223372036854775807)))
+      (fx+ 10 (fx+ a (fx+ b (fx+ c (fx+ e (fx+ f (fx+ g (fx+ i (fx+ j k))))))))))))
+
+;; Allocated 512-byte blocks of an open file, from statx.
+(def- file-blocks ((fd i64)) -> i64 !ffi
+  (let ((buf (ffi-alloc-buf 256)))
+    (c-statx fd "" 4096 2047 buf)
+    (let ((blocks (ffi-read-u32 buf 48)))
+      (ffi-free-buf buf 256)
+      blocks)))
+
+;; Empty borrowed shards, ring names and privacy, preallocation, the size
+;; cap before mmap, and counters at the top of the fixnum range.
+(def- test-ring-hardening ((reg rt/VerbRegistry) (st rt/RtState)) -> i64 (!ffi !dyn !fs-ro)
+  (let* ((name (cat "/alien-dist-host-r2b-" (str (c-getpid))))
+         (path (cat "/dev/shm" name))
+         (small (alloc st 0 2))
+         (got (alloc st 0 2))
+         (ins (alloc-many st 0 2 4))
+         (outs (list (alloc st 0 1) (alloc st 0 1)
+                     (must-ok "borrowed empty shard" (rt/rt-tensor-alloc-borrowed! st 0 (list 0) 0))
+                     (must-ok "borrowed empty shard" (rt/rt-tensor-alloc-borrowed! st 0 (list 0) 0)))))
+    ;; Two elements over four ranks leave ranks 2 and 3 empty, and their
+    ;; borrowed tensors carry the null pointer an empty view arrives with.
+    (fill-floats 0 (at-rank ins 0) (list 1.0 10.0))
+    (fill-floats 0 (at-rank ins 1) (list 2.0 20.0))
+    (fill-floats 0 (at-rank ins 2) (list 3.0 30.0))
+    (fill-floats 0 (at-rank ins 3) (list 4.0 40.0))
+    (call-ok reg st "scatter with empty borrowed shards" "DIST_HOST_REDUCE_SCATTER"
+             (append (list "sum" "4") (hs ins) (hs outs)))
+    (check "empty ranks don't stop the shards that exist"
+           (and (floats? 0 (at-rank outs 0) (list 10.0))
+                (floats? 0 (at-rank outs 1) (list 100.0))))
+    (check "ring name /. refuses"
+           (equal (code-of (call reg st "DIST_SHM_RING_CREATE" (list "/." "2" "16"))) "ERR_INVALID_ARG"))
+    (check "ring name /.. refuses"
+           (equal (code-of (call reg st "DIST_SHM_RING_CREATE" (list "/.." "2" "16"))) "ERR_INVALID_ARG"))
+    (check "a slash in the ring name body refuses"
+           (equal (code-of (call reg st "DIST_SHM_RING_CREATE" (list "/a/b" "2" "16"))) "ERR_INVALID_ARG"))
+    ;; A ring anybody can write is a ring anybody can forge. Mode 0666 has
+    ;; to refuse on open, while close still unlinks the name.
+    (call-ok reg st "privacy ring create" "DIST_SHM_RING_CREATE" (list name "2" "16"))
+    (check "chmod 0666 landed" (fx= (c-chmod path 438) 0))
+    (fill-linear small 1.0 2 0)
+    (check "send to a 0666 ring refuses"
+           (equal (code-of (call reg st "DIST_SHM_RING_SEND" (list name (h small)))) "ERR_IO"))
+    (check "recv from a 0666 ring refuses"
+           (equal (code-of (call reg st "DIST_SHM_RING_RECV" (list name (h got)))) "ERR_IO"))
+    (call-ok reg st "public ring close" "DIST_SHM_RING_CLOSE" (list name))
+    ;; ftruncate alone would leave this segment with almost no blocks, and
+    ;; a SEND into a hole on a full tmpfs is SIGBUS. The allocated block
+    ;; count covering every byte proves posix_fallocate reserved the space.
+    (let* ((nbytes (call-ok reg st "preallocated ring create" "DIST_SHM_RING_CREATE"
+                            (list name "64" "65536")))
+           (fd (c-open path 2))
+           (blocks (file-blocks fd)))
+      (c-close fd)
+      (check "creation reserved every byte of the segment"
+             (fx>= (fx* blocks 512) nbytes)))
+    (call-ok reg st "preallocated ring close" "DIST_SHM_RING_CLOSE" (list name))
+    ;; A hostile sparse file claims 2 TiB. The size cap has to refuse it
+    ;; from statx alone, well before mmap could hand back MAP_FAILED.
+    (call-ok reg st "sparse ring create" "DIST_SHM_RING_CREATE" (list name "2" "16"))
+    (let ((fd (c-open path 2)))
+      (check "sparse stretch landed" (fx= (c-ftruncate fd 2199023255552) 0))
+      (c-close fd))
+    (check "a huge sparse ring refuses before mmap"
+           (equal (code-of (call reg st "DIST_SHM_RING_RECV" (list name (h got)))) "ERR_FORMAT"))
+    (check "a huge sparse ring refuses sends too"
+           (equal (code-of (call reg st "DIST_SHM_RING_SEND" (list name (h small)))) "ERR_FORMAT"))
+    (call-ok reg st "sparse ring close" "DIST_SHM_RING_CLOSE" (list name))
+    ;; Counters parked one below 2^60 - 1: one last message fits exactly,
+    ;; the receive lands head on the maximum, and the next send has to
+    ;; report ERR_RANGE instead of wrapping a fixnum negative.
+    (call-ok reg st "counter ring create" "DIST_SHM_RING_CREATE" (list name "2" "16"))
+    (poke-segment st path 32 1152921504606846974)
+    (poke-segment st path 40 1152921504606846974)
+    (fill-linear small 5.0 2 0)
+    (check "the last in-range send succeeds"
+           (= (call-ok reg st "counter send" "DIST_SHM_RING_SEND" (list name (h small)))
+              1152921504606846974))
+    (check "the last message still receives intact"
+           (and (= (call-ok reg st "counter recv" "DIST_SHM_RING_RECV" (list name (h got)))
+                   1152921504606846974)
+                (linear? got 5.0 2 0)))
+    (check "the next send reports ERR_RANGE, never a wrap"
+           (equal (code-of (call reg st "DIST_SHM_RING_SEND" (list name (h small)))) "ERR_RANGE"))
+    (call-ok reg st "counter ring close" "DIST_SHM_RING_CLOSE" (list name))
+    (check "counter ring unlinked" (null (sys-stat path)))
+    19))
+
+
+;; Overlapping byte ranges: distinct views over shared memory must refuse
+;; broadcast and reduce-scatter before any byte changes, while identical
+;; views and disjoint views of one base stay allowed.
+(def- test-collective-overlap ((reg rt/VerbRegistry) (st rt/RtState)) -> i64 (!ffi !dyn)
+  (let* ((base (alloc st 0 12))
+         (root-view (must-ok "broadcast root view"
+                             (rt/rt-tensor-alloc-borrowed! st 0 (list 3) (rt/tensorslot-host-ptr base))))
+         (overlap-view (must-ok "overlapping view"
+                                (rt/rt-tensor-alloc-borrowed! st 0 (list 3)
+                                                            (fx+ (rt/tensorslot-host-ptr base) 4))))
+         (plain (alloc st 0 3)))
+    (fill-linear base 1.0 12 0)
+    (fill-floats 0 plain (list 7.0 7.0 7.0))
+    (check "broadcast refuses overlapping views"
+           (equal (code-of (call reg st "DIST_HOST_BROADCAST"
+                                  (list "3" "0" (h root-view) (h overlap-view) (h plain))))
+                  "ERR_INVALID_ARG"))
+    (check "refused broadcast wrote nothing"
+           (and (floats? 0 plain (list 7.0 7.0 7.0)) (linear? base 1.0 12 0))))
+  (let* ((base2 (alloc st 0 3))
+         (v1 (must-ok "identical view one"
+                      (rt/rt-tensor-alloc-borrowed! st 0 (list 3) (rt/tensorslot-host-ptr base2))))
+         (v2 (must-ok "identical view two"
+                      (rt/rt-tensor-alloc-borrowed! st 0 (list 3) (rt/tensorslot-host-ptr base2))))
+         (out (alloc st 0 3)))
+    (fill-floats 0 base2 (list 5.0 6.0 7.0))
+    (fill-floats 0 out (list 0.0 0.0 0.0))
+    (call-ok reg st "broadcast identical views" "DIST_HOST_BROADCAST"
+             (list "3" "0" (h v1) (h v2) (h out)))
+    (check "identical views broadcast cleanly" (floats? 0 out (list 5.0 6.0 7.0))))
+  (let* ((ins (alloc-many st 0 4 2))
+         (base3 (alloc st 0 8))
+         (o0 (must-ok "scatter out zero"
+                      (rt/rt-tensor-alloc-borrowed! st 0 (list 2) (rt/tensorslot-host-ptr base3))))
+         (o1 (must-ok "scatter out one"
+                      (rt/rt-tensor-alloc-borrowed! st 0 (list 2)
+                                                  (fx+ (rt/tensorslot-host-ptr base3) 4)))))
+    (fill-linear (at-rank ins 0) 0.0 4 0)
+    (fill-linear (at-rank ins 1) 10.0 4 0)
+    (fill-linear base3 99.0 8 0)
+    (check "scatter refuses overlapping outputs"
+           (equal (code-of (call reg st "DIST_HOST_REDUCE_SCATTER"
+                                  (append (list "sum" "2") (hs ins) (list (h o0) (h o1)))))
+                  "ERR_INVALID_ARG"))
+    (check "refused scatter wrote nothing" (linear? base3 99.0 8 0)))
+  (let* ((ins2 (alloc-many st 0 4 2))
+         (base4 (alloc st 0 4))
+         (d0 (must-ok "disjoint out zero"
+                      (rt/rt-tensor-alloc-borrowed! st 0 (list 2) (rt/tensorslot-host-ptr base4))))
+         (d1 (must-ok "disjoint out one"
+                      (rt/rt-tensor-alloc-borrowed! st 0 (list 2)
+                                                  (fx+ (rt/tensorslot-host-ptr base4) 8)))))
+    (fill-linear (at-rank ins2 0) 0.0 4 0)
+    (fill-linear (at-rank ins2 1) 100.0 4 0)
+    (fill-linear base4 0.0 4 0)
+    (call-ok reg st "scatter disjoint views" "DIST_HOST_REDUCE_SCATTER"
+             (append (list "sum" "2") (hs ins2) (list (h d0) (h d1))))
+    (check "disjoint views receive their shards"
+           (floats? 0 base4 (list 100.0 102.0 104.0 106.0))))
+  (let* ((ins3 (alloc-many st 0 4 2))
+         (po (must-ok "input overlapping out"
+                      (rt/rt-tensor-alloc-borrowed! st 0 (list 2)
+                                                  (fx+ (rt/tensorslot-host-ptr (at-rank ins3 0)) 4))))
+         (ok (alloc st 0 2)))
+    (fill-linear (at-rank ins3 0) 0.0 4 0)
+    (fill-linear (at-rank ins3 1) 100.0 4 0)
+    (fill-floats 0 ok (list 55.0 55.0))
+    (check "scatter refuses input output overlap"
+           (equal (code-of (call reg st "DIST_HOST_REDUCE_SCATTER"
+                                  (append (list "sum" "2") (hs ins3) (list (h po) (h ok)))))
+                  "ERR_INVALID_ARG"))
+    (check "refused in out scatter wrote nothing"
+           (and (linear? (at-rank ins3 0) 0.0 4 0) (floats? 0 ok (list 55.0 55.0))))
+    8))
+
+;; H1: every multi-output collective rejects overlapping outputs and
+;; cross-rank input/output overlaps before any byte changes, while the
+;; reduce-scatter own shard is the one allowed in-place alias.
+(def- test-collective-multi-overlap ((reg rt/VerbRegistry) (st rt/RtState)) -> i64 (!ffi !dyn)
+  (let* ((ins (alloc-many st 0 3 2))
+         (base (alloc st 0 6))
+         (o0 (must-ok "allreduce out zero"
+                      (rt/rt-tensor-alloc-borrowed! st 0 (list 3) (rt/tensorslot-host-ptr base))))
+         (o1 (must-ok "allreduce out one"
+                      (rt/rt-tensor-alloc-borrowed! st 0 (list 3)
+                                                  (fx+ (rt/tensorslot-host-ptr base) 4)))))
+    (fill-floats 0 (at-rank ins 0) (list 1.0 1.0 1.0))
+    (fill-floats 0 (at-rank ins 1) (list 2.0 2.0 2.0))
+    (fill-linear base 99.0 6 0)
+    (check "allreduce refuses overlapping outputs"
+           (equal (code-of (call reg st "DIST_HOST_ALLREDUCE"
+                                  (append (list "sum" "2") (hs ins) (list (h o0) (h o1)))))
+                  "ERR_INVALID_ARG"))
+    (check "refused allreduce wrote nothing" (linear? base 99.0 6 0)))
+  (let* ((ins (alloc-many st 0 3 2))
+         (cross (must-ok "cross rank view"
+                         (rt/rt-tensor-alloc-borrowed! st 0 (list 3)
+                                                     (rt/tensorslot-host-ptr (at-rank ins 1)))))
+         (ok (alloc st 0 3)))
+    (fill-floats 0 (at-rank ins 0) (list 1.0 1.0 1.0))
+    (fill-floats 0 (at-rank ins 1) (list 5.0 6.0 7.0))
+    (fill-floats 0 ok (list 77.0 77.0 77.0))
+    (check "allreduce refuses cross-rank input output overlap"
+           (equal (code-of (call reg st "DIST_HOST_ALLREDUCE"
+                                  (append (list "sum" "2") (hs ins) (list (h cross) (h ok)))))
+                  "ERR_INVALID_ARG"))
+    (check "refused cross-rank allreduce wrote nothing"
+           (and (floats? 0 (at-rank ins 1) (list 5.0 6.0 7.0)) (floats? 0 ok (list 77.0 77.0 77.0)))))
+  (let* ((ins (alloc-many st 0 3 2))
+         (out (alloc st 0 3)))
+    (fill-floats 0 (at-rank ins 0) (list 1.0 1.0 1.0))
+    (fill-floats 0 (at-rank ins 1) (list 2.0 2.0 2.0))
+    (fill-floats 0 out (list 88.0 88.0 88.0))
+    (check "allreduce refuses duplicate outputs"
+           (equal (code-of (call reg st "DIST_HOST_ALLREDUCE"
+                                  (append (list "sum" "2") (hs ins) (list (h out) (h out)))))
+                  "ERR_INVALID_ARG"))
+    (check "refused duplicate allreduce wrote nothing" (floats? 0 out (list 88.0 88.0 88.0))))
+  (let* ((ins (alloc-many st 0 2 2))
+         (base (alloc st 0 8))
+         (o0 (must-ok "gather out zero"
+                      (rt/rt-tensor-alloc-borrowed! st 0 (list 4) (rt/tensorslot-host-ptr base))))
+         (o1 (must-ok "gather out one"
+                      (rt/rt-tensor-alloc-borrowed! st 0 (list 4)
+                                                  (fx+ (rt/tensorslot-host-ptr base) 4)))))
+    (fill-floats 0 (at-rank ins 0) (list 1.0 2.0))
+    (fill-floats 0 (at-rank ins 1) (list 3.0 4.0))
+    (fill-linear base 99.0 8 0)
+    (check "allgather refuses overlapping outputs"
+           (equal (code-of (call reg st "DIST_HOST_ALLGATHER"
+                                  (append (list "2") (hs ins) (list (h o0) (h o1)))))
+                  "ERR_INVALID_ARG"))
+    (check "refused allgather wrote nothing" (linear? base 99.0 8 0)))
+  (let* ((ins (alloc-many st 0 2 2))
+         (cross (must-ok "gather cross view"
+                         (rt/rt-tensor-alloc-borrowed! st 0 (list 4)
+                                                     (rt/tensorslot-host-ptr (at-rank ins 1)))))
+         (ok (alloc st 0 4)))
+    (fill-floats 0 (at-rank ins 0) (list 1.0 2.0))
+    (fill-floats 0 (at-rank ins 1) (list 3.0 4.0))
+    (fill-floats 0 ok (list 77.0 77.0 77.0 77.0))
+    (check "allgather refuses cross-rank input output overlap"
+           (equal (code-of (call reg st "DIST_HOST_ALLGATHER"
+                                  (append (list "2") (hs ins) (list (h cross) (h ok)))))
+                  "ERR_INVALID_ARG"))
+    (check "refused cross-rank allgather wrote nothing"
+           (and (floats? 0 (at-rank ins 1) (list 3.0 4.0)) (floats? 0 ok (list 77.0 77.0 77.0 77.0)))))
+  (let* ((in0 (alloc st 0 4))
+         (in1 (alloc st 0 4))
+         (o0 (must-ok "own shard zero"
+                      (rt/rt-tensor-alloc-borrowed! st 0 (list 2) (rt/tensorslot-host-ptr in0))))
+         (o1 (must-ok "own shard one"
+                      (rt/rt-tensor-alloc-borrowed! st 0 (list 2)
+                                                  (fx+ (rt/tensorslot-host-ptr in1) 8)))))
+    (fill-linear in0 0.0 4 0)
+    (fill-linear in1 100.0 4 0)
+    (check "scatter own shard succeeds"
+           (eq (car (call reg st "DIST_HOST_REDUCE_SCATTER"
+                          (append (list "sum" "2") (list (h in0) (h in1)) (list (h o0) (h o1)))))
+              'ok))
+    (check "own shards received their sums"
+           (and (floats? 0 in0 (list 100.0 102.0 2.0 3.0)) (floats? 0 in1 (list 100.0 101.0 104.0 106.0)))))
+  12)
+
+;; Test-local host triple from AT_PLATFORM, independent of dh/host-arch,
+;; so a hardcoded host-arch fails the comparison below on any host.
+(def- test-host-triple () -> str !ffi
+  (let* ((p (c-getauxval 15))
+         (s (if (and (fixnump p) (> p 0)) (ffi-read-cstr p 32) "")))
+    (if (equal s "aarch64") "aarch64-linux" "x86-64-linux")))
+
+;; H1: the staging table keeps the raw 64-bit pointer exact, and host-arch
+;; reports the real host.
+(def- test-table-ptr-exact ((reg rt/VerbRegistry) (st rt/RtState)) -> i64 (!ffi !dyn)
+  (let* ((buf (ffi-alloc-buf 64))
+         (hi 12970366926827032576)
+         (lo 9223372036854775807))
+    (ffi-write-u64 buf 0 hi)
+    (ffi-write-u64 buf 8 lo)
+    (check "table keeps full-width pointer at slot 0" (= (dh/table-ptr buf 0) -5476377146882519040))
+    (check "table keeps full-width pointer at slot 1" (= (dh/table-ptr buf 1) 9223372036854775807))
+    (check "TBI tagged view overlaps untagged same low via dispatch" (dh/untagged-overlap-p "aarch64-linux" 12970366926827032576 8 4096 8))
+    (check "host-arch matches AT_PLATFORM" (equal (dh/host-arch) (test-host-triple)))
+    (check "host-arch strips nothing on x86-64 and strips on aarch64"
+           (equal (dh/strip-for-arch (dh/host-arch) 72057594037932032)
+                  (if (equal (dh/host-arch) "aarch64-linux") 4096 72057594037932032)))
+    (ffi-free-buf buf 64)
+    5))
+
+;; M5: safe in-place and aliased inputs succeed with exact results.
+(def- test-collective-alias ((reg rt/VerbRegistry) (st rt/RtState)) -> i64 (!ffi !dyn)
+  ;; (a) allgather: rank 1 input already at its slice inside rank 0 output.
+  (let* ((in0 (alloc st 0 2))
+         (in1-real (alloc st 0 2))
+         (out0-real (alloc st 0 4))
+         (out1 (alloc st 0 4)))
+    (fill-floats 0 in0 (list 1.0 2.0))
+    (fill-floats 0 in1-real (list 3.0 4.0))
+    (fill-floats 0 out0-real (list 1.0 2.0 3.0 4.0))
+    (fill-floats 0 out1 (list 0.0 0.0 0.0 0.0))
+    (let* ((in1 (must-ok "allgather slice view" (rt/rt-tensor-alloc-borrowed! st 0 (list 2) (fx+ (rt/tensorslot-host-ptr out0-real) 8))))
+           (out0 (must-ok "allgather out view" (rt/rt-tensor-alloc-borrowed! st 0 (list 4) (rt/tensorslot-host-ptr out0-real)))))
+      (call-ok reg st "allgather slice alias" "DIST_HOST_ALLGATHER" (list "2" (h in0) (h in1) (h out0) (h out1)))
+      (check "allgather slice view keeps gathered values" (and (floats? 0 out0-real (list 1.0 2.0 3.0 4.0)) (floats? 0 out1 (list 1.0 2.0 3.0 4.0))))))
+  ;; (b) reduce with two ranks sharing one read-only buffer.
+  (let* ((shared (alloc st 0 3))
+         (other (alloc st 0 3))
+         (out (alloc st 0 3)))
+    (fill-floats 0 shared (list 1.0 2.0 3.0))
+    (fill-floats 0 other (list 10.0 20.0 30.0))
+    (let* ((shared2 (must-ok "shared input view" (rt/rt-tensor-alloc-borrowed! st 0 (list 3) (rt/tensorslot-host-ptr shared)))))
+      (call-ok reg st "reduce aliased inputs" "DIST_HOST_REDUCE" (list "sum" "3" "0" (h shared) (h shared2) (h other) (h out)))
+      (check "reduce aliased inputs sum exactly" (floats? 0 out (list 12.0 24.0 36.0)))))
+  ;; (c) allreduce with two ranks sharing one read-only buffer.
+  (let* ((shared (alloc st 0 2))
+         (other (alloc st 0 2))
+         (o0 (alloc st 0 2))
+         (o1 (alloc st 0 2))
+         (o2 (alloc st 0 2)))
+    (fill-floats 0 shared (list 2.0 4.0))
+    (fill-floats 0 other (list 10.0 20.0))
+    (fill-floats 0 o0 (list 0.0 0.0))
+    (fill-floats 0 o1 (list 0.0 0.0))
+    (fill-floats 0 o2 (list 0.0 0.0))
+    (let* ((shared2 (must-ok "shared allreduce view" (rt/rt-tensor-alloc-borrowed! st 0 (list 2) (rt/tensorslot-host-ptr shared)))))
+      (call-ok reg st "allreduce aliased inputs" "DIST_HOST_ALLREDUCE" (list "sum" "3" (h shared) (h shared2) (h other) (h o0) (h o1) (h o2)))
+      (check "allreduce aliased inputs exact in every output" (and (floats? 0 o0 (list 14.0 28.0)) (floats? 0 o1 (list 14.0 28.0)) (floats? 0 o2 (list 14.0 28.0))))))
+  3)
+
+;; H2: unsigned address comparison orders high-bit ARM64 TBI pointers
+;; correctly, wraps are refused, and the same holds through verb dispatch.
+(def- test-dist-unsigned ((reg rt/VerbRegistry) (st rt/RtState)) -> i64 (!ffi !dyn)
+  (check "high TBI disjoint views do not overlap"
+         (not (dh/ranges-overlap-p 12970366926827032576 12 12970366926827036672 12)))
+  (check "high TBI touching views overlap"
+         (dh/ranges-overlap-p 12970366926827032576 12 12970366926827032580 12))
+  (check "high TBI exact self overlap"
+         (dh/ranges-overlap-p 12970366926827032576 12 12970366926827032576 12))
+  (check "TBI alias overlaps untagged same low on aarch64"
+         (dh/untagged-overlap-p "aarch64-linux" -5476377146882519040 12 4096 12))
+  (check "TBI alias stays distinct on x86-64"
+         (not (dh/untagged-overlap-p "x86-64-linux" -5476377146882519040 12 4096 12)))
+  (check "TBI alias distinct view is not identical span"
+         (not (= -5476377146882519040 4096)))
+  (check "boundary crossing views overlap in unsigned order on x86-64"
+         (dh/untagged-overlap-p "x86-64-linux" 9223372036854775800 16 -9223372036854775808 16))
+  (check "boundary adjacent views do not overlap on x86-64"
+         (not (dh/untagged-overlap-p "x86-64-linux" 9223372036854775800 8 -9223372036854775808 8)))
+  (check "wrapped range reports wrap"
+         (dh/range-wraps-p -16 32))
+  (check "short high range does not wrap"
+         (not (dh/range-wraps-p -16 12)))
+  (check "TBI range does not wrap"
+         (not (dh/range-wraps-p -5476377146882519040 12)))
+  (check "wrapped range overlaps a low range on x86-64"
+         (dh/untagged-overlap-p "x86-64-linux" -16 32 0 8))
+  12)
+
+;; H2: untagged overlap is decided per arch. Tag 0x01 in the top byte
+;; aliases one low address on AArch64 (TBI) and stays a distinct address
+;; on x86-64, where every bit counts.
+(def- test-collective-untagged ((reg rt/VerbRegistry) (st rt/RtState)) -> i64 (!ffi !dyn)
+  (check "tag 0x01 overlaps on aarch64"
+         (dh/untagged-overlap-p "aarch64-linux" 4096 12 72057594037932032 12))
+  (check "tag 0x01 stays distinct on x86-64"
+         (not (dh/untagged-overlap-p "x86-64-linux" 4096 12 72057594037932032 12)))
+  (check "distinct lows stay distinct on aarch64"
+         (not (dh/untagged-overlap-p "aarch64-linux" 4096 12 8192 12)))
+  (check "identical low overlaps on x86-64"
+         (dh/untagged-overlap-p "x86-64-linux" 4096 12 4096 12))
+  (check "two tagged views of one low overlap on aarch64"
+         (dh/untagged-overlap-p "aarch64-linux" 72057594037932032 12 72057594037932036 12))
+  (check "empty range overlaps nothing on aarch64"
+         (not (dh/untagged-overlap-p "aarch64-linux" 4096 0 72057594037932032 12)))
+  6)
+
+;; M3: real borrowed tensors carrying tag 0x01 run through collectives.
+;; On AArch64 a tagged view overlapping an untagged view must refuse with
+;; ERR_INVALID_ARG before any byte moves, in both rank orders -- sorted
+;; slots take the fast adjacent sweep, reversed slots take the span sweep
+;; -- so raw addresses in either sweep, or a hardcoded x86-64 host-arch,
+;; fails here. On x86-64 the same views are distinct addresses, and
+;; dereferencing the tagged pointer would fault, so only the predicates
+;; run and the collectives are skipped.
+(def- test-tagged-collective ((reg rt/VerbRegistry) (st rt/RtState)) -> i64 (!ffi !dyn)
+  (let* ((aarch64 (equal (dh/host-arch) "aarch64-linux"))
+         (base (alloc st 0 12))
+         (low (rt/tensorslot-host-ptr base))
+         (v0 (must-ok "tagged base view"
+                      (rt/rt-tensor-alloc-borrowed! st 0 (list 3) low)))
+         (vtag (must-ok "tagged offset view"
+                        (rt/rt-tensor-alloc-borrowed! st 0 (list 3)
+                                                     (fx+ low 72057594037927936)))))
+    (fill-linear base 1.0 12 0)
+    (check "tagged predicates agree with an explicit aarch64 strip"
+           (and (dh/untagged-overlap-p "aarch64-linux" low 12 (fx+ low 72057594037927936) 12)
+                (= (dh/strip-for-arch "aarch64-linux" (fx+ low 72057594037927936)) low)))
+    (if aarch64
+      (let* ((v1 (must-ok "tagged overlap view"
+                          (rt/rt-tensor-alloc-borrowed! st 0 (list 3)
+                                                       (fx+ low 72057594037927940)))))
+        (check "tagged broadcast sorted sweep refuses"
+               (equal (code-of (call reg st "DIST_HOST_BROADCAST"
+                                      (list "2" "0" (h v0) (h v1))))
+                      "ERR_INVALID_ARG"))
+        (check "tagged broadcast unsorted sweep refuses"
+               (equal (code-of (call reg st "DIST_HOST_BROADCAST"
+                                      (list "2" "0" (h v1) (h v0))))
+                      "ERR_INVALID_ARG"))
+        (check "tagged broadcast wrote nothing" (linear? base 1.0 12 0))
+        (check "untagged-overlap via host-arch sees the alias"
+               (dh/ranges-overlap-p (rt/tensorslot-host-ptr v0)
+                                      (rt/tensorslot-nbytes v0)
+                                      (rt/tensorslot-host-ptr v1)
+                                      (rt/tensorslot-nbytes v1)))
+        5)
+      (let ((plain (alloc st 0 3)))
+        (fill-floats 0 plain (list 7.0 7.0 7.0))
+        (check "tagged views stay distinct via host-arch on x86-64"
+               (not (dh/ranges-overlap-p (rt/tensorslot-host-ptr v0)
+                                           (rt/tensorslot-nbytes v0)
+                                           (rt/tensorslot-host-ptr vtag)
+                                           (rt/tensorslot-nbytes vtag))))
+        (check "the tagged aarch64 case would alias, so the collective is skipped here"
+               (dh/untagged-overlap-p "aarch64-linux" (rt/tensorslot-host-ptr v0)
+                                      (rt/tensorslot-nbytes v0)
+                                      (rt/tensorslot-host-ptr vtag)
+                                      (rt/tensorslot-nbytes vtag)))
+        (check "plain tensor still holds its values beside tagged views"
+               (floats? 0 plain (list 7.0 7.0 7.0)))
+        4))))
+
+;; Three-view broadcasts and a tagged allreduce that only the untagged
+;; ordering catches. Views [p, p+32, tag(p+4)] overlap untagged (p against
+;; p+4) but are disjoint raw and non-adjacent raw, so a raw slots-sorted-p
+;; takes the fast adjacent sweep and misses the overlap; the broadcast must
+;; refuse before any byte moves. Views [p+32, p, tag(p)] with root 0 copy
+;; the root to two views of one untagged span, so they must succeed: p and
+;; tag(p) are the same span untagged. The allreduce puts a tagged rank-2
+;; input over the rank-0 output while two larger disjoint outputs fill the
+;; fast sweep best list, so a raw cross-slots-sweep misses the cross-rank
+;; overlap and would write (6 8); the correct collective refuses with the
+;; outputs preserved at (3 4). An ascending-order case in one buffer b
+;; (inputs [b, b+8, tag(b+16)], outputs [b+16, b+24, b+32]) takes the
+;; merged sweep in address order, so a raw cross-slots-sweep sorts the
+;; tagged input last and misses the cross-rank overlap; it must also
+;; refuse with outputs preserved at (3 4). The valid row in one buffer
+;; (inputs [b, b+8, tag(b+16)], outputs [b+24, b+32, b+40]) partitions
+;; without overlap untagged and must succeed, pinning the untagged
+;; comparator against a raw-address-only merge that misorders the tagged
+;; span. Verb runs are AArch64 only,
+;; because on x86-64 a tagged pointer is a distinct (unmapped) address;
+;; elsewhere the predicates alone pin the layouts.
+(def- test-tagged-collective-views ((reg rt/VerbRegistry) (st rt/RtState)) -> i64 (!ffi !dyn)
+  (let* ((aarch64 (equal (dh/host-arch) "aarch64-linux"))
+         (base (alloc st 0 16))
+         (low (rt/tensorslot-host-ptr base)))
+    (fill-linear base 1.0 16 0)
+    (check "untagged three-view overlap holds on aarch64"
+           (dh/untagged-overlap-p "aarch64-linux" low 12 (fx+ low 72057594037927940) 12))
+    (check "untagged disjoint three-view pair holds on aarch64"
+           (not (dh/untagged-overlap-p "aarch64-linux" (fx+ low 32) 12 low 12)))
+    (if aarch64
+      (progn
+        (let* ((v0 (must-ok "three-view base view" (rt/rt-tensor-alloc-borrowed! st 0 (list 3) low)))
+               (v1 (must-ok "three-view far view" (rt/rt-tensor-alloc-borrowed! st 0 (list 3) (fx+ low 32))))
+               (v2 (must-ok "three-view tagged view" (rt/rt-tensor-alloc-borrowed! st 0 (list 3) (fx+ low 72057594037927940)))))
+          (check "three-view broadcast refuses the non-adjacent untagged overlap"
+                 (equal (code-of (call reg st "DIST_HOST_BROADCAST" (list "3" "0" (h v0) (h v1) (h v2))))
+                        "ERR_INVALID_ARG"))
+          (check "refused three-view broadcast wrote nothing" (linear? base 1.0 16 0)))
+        (let* ((a0 (must-ok "accept root view" (rt/rt-tensor-alloc-borrowed! st 0 (list 3) (fx+ low 32))))
+               (a1 (must-ok "accept plain view" (rt/rt-tensor-alloc-borrowed! st 0 (list 3) low)))
+               (a2 (must-ok "accept tagged view" (rt/rt-tensor-alloc-borrowed! st 0 (list 3) (fx+ low 72057594037927936)))))
+          (fill-floats-from 0 base (list 0.0 0.0 0.0) 0)
+          (fill-floats-from 0 base (list 7.0 8.0 9.0) 8)
+          (check "identical untagged destinations broadcast cleanly"
+                 (equal (code-of (call reg st "DIST_HOST_BROADCAST" (list "3" "0" (h a0) (h a1) (h a2))))
+                        "ok"))
+          (check "root bytes reached the shared span" (floats-from? 0 base (list 7.0 8.0 9.0) 0)))
+        (let* ((buf (alloc st 0 6))
+               (b (rt/tensorslot-host-ptr buf))
+               (in0 (alloc st 0 2))
+               (in1 (alloc st 0 2))
+               (in2 (must-ok "allreduce tagged input" (rt/rt-tensor-alloc-borrowed! st 0 (list 2) (fx+ b 72057594037927936))))
+               (o0 (must-ok "allreduce tagged output" (rt/rt-tensor-alloc-borrowed! st 0 (list 2) b)))
+               (o1 (must-ok "allreduce output one" (rt/rt-tensor-alloc-borrowed! st 0 (list 2) (fx+ b 8))))
+               (o2 (must-ok "allreduce output two" (rt/rt-tensor-alloc-borrowed! st 0 (list 2) (fx+ b 16)))))
+          (fill-floats 0 buf (list 3.0 4.0 3.0 4.0 3.0 4.0))
+          (fill-floats 0 in0 (list 1.0 2.0))
+          (fill-floats 0 in1 (list 2.0 2.0))
+          (check "tagged allreduce refuses the cross-rank overlap"
+                 (equal (code-of (call reg st "DIST_HOST_ALLREDUCE"
+                                        (append (list "sum" "3") (hs (list in0 in1 in2)) (hs (list o0 o1 o2)))))
+                        "ERR_INVALID_ARG"))
+          (check "refused tagged allreduce preserved every output"
+                 (floats? 0 buf (list 3.0 4.0 3.0 4.0 3.0 4.0))))
+        (let* ((buf2 (alloc st 0 10))
+               (b (rt/tensorslot-host-ptr buf2))
+               (ai0 (must-ok "ascending input 0" (rt/rt-tensor-alloc-borrowed! st 0 (list 2) b)))
+               (ai1 (must-ok "ascending input 1" (rt/rt-tensor-alloc-borrowed! st 0 (list 2) (fx+ b 8))))
+               (ai2 (must-ok "ascending tagged input" (rt/rt-tensor-alloc-borrowed! st 0 (list 2) (fx+ b 72057594037927952))))
+               (ao0 (must-ok "ascending output 0" (rt/rt-tensor-alloc-borrowed! st 0 (list 2) (fx+ b 16))))
+               (ao1 (must-ok "ascending output 1" (rt/rt-tensor-alloc-borrowed! st 0 (list 2) (fx+ b 24))))
+               (ao2 (must-ok "ascending output 2" (rt/rt-tensor-alloc-borrowed! st 0 (list 2) (fx+ b 32)))))
+          (fill-floats 0 buf2 (list 3.0 4.0 3.0 4.0 3.0 4.0 3.0 4.0 3.0 4.0))
+          (check "ascending tagged allreduce refuses the cross-rank overlap"
+                 (equal (code-of (call reg st "DIST_HOST_ALLREDUCE"
+                                        (append (list "sum" "3") (hs (list ai0 ai1 ai2)) (hs (list ao0 ao1 ao2)))))
+                        "ERR_INVALID_ARG"))
+          (check "refused ascending allreduce preserved every output"
+                 (floats? 0 buf2 (list 3.0 4.0 3.0 4.0 3.0 4.0 3.0 4.0 3.0 4.0))))
+        (let* ((buf3 (alloc st 0 12))
+               (b (rt/tensorslot-host-ptr buf3))
+               (vi0 (must-ok "valid ascending input 0" (rt/rt-tensor-alloc-borrowed! st 0 (list 2) b)))
+               (vi1 (must-ok "valid ascending input 1" (rt/rt-tensor-alloc-borrowed! st 0 (list 2) (fx+ b 8))))
+               (vi2 (must-ok "valid ascending tagged input" (rt/rt-tensor-alloc-borrowed! st 0 (list 2) (fx+ b 72057594037927952))))
+               (vo0 (must-ok "valid ascending output 0" (rt/rt-tensor-alloc-borrowed! st 0 (list 2) (fx+ b 24))))
+               (vo1 (must-ok "valid ascending output 1" (rt/rt-tensor-alloc-borrowed! st 0 (list 2) (fx+ b 32))))
+               (vo2 (must-ok "valid ascending output 2" (rt/rt-tensor-alloc-borrowed! st 0 (list 2) (fx+ b 40)))))
+          (fill-floats 0 buf3 (list 1.0 2.0 3.0 4.0 5.0 6.0 0.0 0.0 0.0 0.0 0.0 0.0))
+          (check "valid ascending tagged allreduce succeeds"
+                 (equal (code-of (call reg st "DIST_HOST_ALLREDUCE"
+                                        (append (list "sum" "3") (hs (list vi0 vi1 vi2)) (hs (list vo0 vo1 vo2)))))
+                        "ok"))
+          (check "succeeded ascending allreduce wrote the sum"
+                 (floats? 0 buf3 (list 1.0 2.0 3.0 4.0 5.0 6.0 9.0 12.0 9.0 12.0 9.0 12.0))))
+        12)
+      (let ((plain (alloc st 0 3)))
+        (fill-floats 0 plain (list 7.0 7.0 7.0))
+        (check "tagged three-view stays distinct on x86-64"
+               (not (dh/untagged-overlap-p "x86-64-linux" low 12 (fx+ low 72057594037927940) 12)))
+        (check "identical untagged pair would alias on aarch64"
+               (dh/untagged-overlap-p "aarch64-linux" low 12 (fx+ low 72057594037927936) 12))
+        (check "plain tensor still holds its values beside tagged views"
+               (floats? 0 plain (list 7.0 7.0 7.0)))
+        (check "ascending tagged views stay distinct on x86-64"
+               (not (dh/untagged-overlap-p "x86-64-linux" (fx+ low 16) 8 (fx+ low 72057594037927952) 8)))
+        (check "ascending untagged pair would alias on aarch64"
+               (dh/untagged-overlap-p "aarch64-linux" (fx+ low 16) 8 (fx+ low 72057594037927952) 8))
+        7))))
+
+;; Register the verbs, run every suite, and report the exact check count.
+(def main () -> i64 (!io !ffi !dyn !fs-ro)
+  (let* ((st (rt/rt-state-new 1))
+         (reg (dh/register-dist-host-verbs! (rt/verb-registry-new))))
+    (check "eleven verbs registered" (fx= (length (rt/verb-names reg)) 11))
+    (let* ((n1 (test-float-ops reg st 0 "f32"))
+           (n2 (test-float-ops reg st 1 "f64"))
+           (n3 (test-int-ops reg st 4 "i64"))
+           (n4 (test-int-ops reg st 2 "i32"))
+           (n5 (test-narrow-ops reg st 8 "bf16"
+                                (list 16256 49152 16128) (list 16384 16448 16320)
+                                (list 49024 16128 16384) (list 16512 16320 49024)
+                                (list 16576 16448 16448) (list 16320 16192 16192)
+                                (list 49024 49152 49024) (list 16512 16448 16384)
+                                (list 49408 49296 49088)))
+           (n6 (test-narrow-ops reg st 7 "f16"
+                                (list 15360 49152 14336) (list 16384 16896 15872)
+                                (list 48128 14336 16384) (list 17408 15872 48128)
+                                (list 17920 16896 16896) (list 15872 14848 14848)
+                                (list 48128 49152 48128) (list 17408 16896 16384)
+                                (list 51200 50304 48640)))
+           (n7 (test-reduction-edges reg st))
+           (n8 (test-collectives reg st))
+           (n9 (test-collective-errors reg st))
+           (n10 (test-ring reg st))
+           (n11 (test-wire reg st))
+           (n12 (test-review-regressions reg st))
+           (n13 (test-ring-hardening reg st))
+           (n14 (test-collective-overlap reg st))
+           (n15 (test-collective-multi-overlap reg st))
+           (n16 (test-dist-unsigned reg st))
+           (n17 (test-collective-alias reg st))
+           (n18 (test-table-ptr-exact reg st))
+           (n19 (test-collective-untagged reg st))
+           (n20 (test-tagged-collective reg st))
+           (n21 (test-tagged-collective-views reg st))
+           (total (fx+ 1 (fx+ n1 (fx+ n2 (fx+ n3 (fx+ n4 (fx+ n5 (fx+ n6
+                        (fx+ n7 (fx+ n8 (fx+ n9 (fx+ n10 (fx+ n11 (fx+ n12 (fx+ n13 (fx+ n14 (fx+ n15 (fx+ n16 (fx+ n17 (fx+ n18 (fx+ n19 (fx+ n20 n21)))))))))))))))))))))))
+      (rt/rt-state-destroy! st)
+      (print (cat "test_cpu_dist_host: " (str total) " checks passed\nALL_TESTS_PASSED\n"))
+      0)))
