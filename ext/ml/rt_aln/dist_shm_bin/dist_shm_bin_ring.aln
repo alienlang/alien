@@ -1,0 +1,194 @@
+;;; Real shared-memory bridge for the SHM binary port. This is the only
+;;; module that touches the ring file. It creates the ring through
+;;; wire/shm_ring, waits with acquire ordering, snapshots before any
+;;; validation, dispatches through the pure serve step, and publishes
+;;; with release ordering and a compare-and-swap that never clears a
+;;; closed bit that landed during the compose. Wake-up is the futex
+;;; wake inside wire/shm_ring. The pure dispatcher never sees a file
+;;; descriptor or a raw mapping end.
+(module dist_shm_bin_ring
+  (import dist_shm_bin_codec :as c)
+  (import dist_shm_bin_state :as s)
+  (import dist_shm_bin_exec :as x)
+  (import dist_shm_bin_serve :as sv)
+  (import wire.shm_ring :as ring)
+  (import wire.transport :as tr)
+  (export bin-ring-create! bin-attach-ring! bin-session-init!
+    bin-serve-one! bin-serve-loop! bin-shm-cleanup!)
+
+  ;; Creates the daemon end at rpc.shm under dir-fd. The file comes from
+  ;; wire/transport with O_CREAT, O_EXCL, O_NOFOLLOW and mode 0600, and
+  ;; an exclusive flock advertises liveness until close. A failure leaves
+  ;; no name behind. Returns (ok . ShmRing) or (err . message).
+  (def bin-ring-create! ((dir-fd i64) (cap-req i64)) -> (pair sym any) !ffi
+    (ring/shm-ring-create dir-fd (c/rpc-name) cap-req))
+
+  ;; Records the ring and its caps in the session. The caps come from the
+  ;; private geometry, never from a fresh read of the shared header, so a
+  ;; peer rewriting the header cannot change them mid-session.
+  (def bin-attach-ring! ((st map) (r ring/ShmRing)) -> map !ffi
+    (put (put (put (put st 'ring r) 'req-cap (ring/shm-ring-req-cap r))
+              'resp-cap (ring/shm-ring-resp-cap r)) 'active t))
+
+  ;; Creates the ring and attaches it. The session must be fresh, open and
+  ;; not yet active. Every guard runs before the ring is created, so an
+  ;; invalid, poisoned, closed, already initialised or uninitialised
+  ;; session is refused without leaving a ring file or a dangling lock
+  ;; behind. A foreign owner, a poison cause or a closed session is a
+  ;; corrupted transition, not a new server. Returns a Step with the
+  ;; attached session, or the create failure without a driver call.
+  (def (bin-session-init! d !e :where (s/ShmBinDriver d !e))
+    ((d d) (st map) (dir-fd i64) (cap-req i64)) -> s/Step (!ffi !e)
+    (cond ((not (= (s/gate st (get st 'id) nil) 0))
+           (s/make-Step st (s/gate st (get st 'id) nil) nil))
+          ((or (get st 'active) (not (null (get st 'ring))))
+           (s/make-Step st (s/invalid) nil))
+          (t (bin-session-init-after-guard! d st dir-fd cap-req))))
+  (def- (bin-session-init-after-guard! d !e :where (s/ShmBinDriver d !e))
+    ((d d) (st map) (dir-fd i64) (cap-req i64)) -> s/Step (!ffi !e)
+    (let ((made (bin-ring-create! dir-fd cap-req)))
+      (if (not (eq (car made) 'ok))
+        (s/make-Step st (s/invalid) (cdr made))
+        (let ((ring-end (cdr made)))
+          (if (not (ring/shmring-p ring-end))
+            (s/make-Step st (s/invalid) "ring create returned no end")
+            (s/make-Step (bin-attach-ring! st ring-end) 0 nil))))))
+
+  ;; Copies nbytes from ptr into a fresh string. A zero length yields "".
+  (def- str-from-ptr ((ptr i64) (nbytes i64)) -> str !ffi
+    (if (fx<= nbytes 0) "" (ffi-read-str ptr nbytes)))
+
+  ;; Publishes a reply string into the response buffer. Text replies go
+  ;; through publish-text, which clips to the capacity. Binary replies go
+  ;; through the response buffer directly and publish, so a download
+  ;; error keeps its leading 0xFF byte. Returns the publish status.
+  (def- publish-reply! ((r ring/ShmRing) (resp str)) -> i64 !ffi
+    (let ((nbytes (len resp)))
+      (cond ((fx<= nbytes 0) (ring/shm-ring-publish! r 0))
+        ((and (fx>= nbytes 4) (fx= (byte resp 0) 79) (fx= (byte resp 1) 75))
+         (ring/shm-ring-publish-text! r resp))
+        ((and (fx>= nbytes 4) (fx= (byte resp 0) 69) (fx= (byte resp 1) 82)
+              (fx= (byte resp 2) 82) (fx= (byte resp 3) 32))
+         (ring/shm-ring-publish-text! r resp))
+        (t (let ((ptr (ring/shm-ring-resp-ptr r)))
+             (if (fx> nbytes (ring/shm-ring-resp-cap r))
+               (ring/shm-too-large)
+               (progn (ffi-write-bytes ptr nbytes resp)
+                      (ring/shm-ring-publish! r nbytes))))))))
+
+  ;; Serves one request: wait with acquire ordering, snapshot before any
+  ;; validation, dispatch the private copy, publish with release ordering.
+  ;; The returned Step carries the session after publish. A timeout leaves
+  ;; the ring idle so the caller may wait again. A too-large frame still
+  ;; answers with an error line, as the daemon does. A closed ring, a dead
+  ;; client or a supervisor stop ends the wait cleanly: the Step carries the
+  ;; stale (closed) status, never an error, so the serve loop leaves instead
+  ;; of hanging.
+  (def (bin-serve-one! d !e :where (s/ShmBinDriver d !e))
+    ((d d) (st map) (r ring/ShmRing) (timeout-ms i64) (cli-fd i64)) -> s/Step (!ffi !e)
+    (let ((frame (ring/shm-ring-wait-request! r timeout-ms cli-fd)))
+      (cond ((fx= (ring/ShmFrame-status frame) (ring/shm-timeout))
+             (s/make-Step st (s/malformed) nil))
+        ((fx= (ring/ShmFrame-status frame) (ring/shm-too-large))
+         (serve-toolarge! d st r frame))
+        ((fx= (ring/ShmFrame-status frame) (ring/shm-full))
+         (s/make-Step st (s/mismatch) nil))
+        ((or (fx= (ring/ShmFrame-status frame) (ring/shm-closed))
+             (fx= (ring/ShmFrame-status frame) (ring/shm-peer-dead))
+             (fx= (ring/ShmFrame-status frame) (ring/shm-stopped)))
+         (s/make-Step st (s/stale) nil))
+        ((not (fx= (ring/ShmFrame-status frame) (ring/shm-ok)))
+         (s/make-Step st (s/invalid) nil))
+        (t (serve-frame! d st r frame)))))
+
+  ;; Publishes the framing error for a request past the capacity. The
+  ;; request is never dispatched: the error line, its abort note and the
+  ;; sequence echo are all that leave the server, matching the daemon's
+  ;; text_err path.
+  (def- (serve-toolarge! d !e :where (s/ShmBinDriver d !e))
+    ((d d) (st map) (r ring/ShmRing) (frame ring/ShmFrame)) -> s/Step (!ffi !e)
+    (let* ((seq (ring/ShmFrame-seq frame))
+           (err (c/write-text "ERR 0 0 ERR_PARSE request exceeds shm_req_cap\n"
+                  (get st 'resp-cap)))
+           (done (sv/shm-serve-reply! d st seq err t))
+           (pub (publish-reply! r (as-text (s/step-value done)))))
+      (if (fx= pub (ring/shm-ok))
+        done
+        (s/make-Step (s/step-state done) (s/malformed) nil))))
+
+  ;; Snapshots and dispatches one valid frame. A frame that closed the
+  ;; session marks the header closed once its reply is published, so a
+  ;; parked client wakes on the close.
+  (def- (serve-frame! d !e :where (s/ShmBinDriver d !e))
+    ((d d) (st map) (r ring/ShmRing) (frame ring/ShmFrame)) -> s/Step (!ffi !e)
+    (let ((snap (ring/shm-ring-snapshot-request r frame)))
+      (if (fx= snap 0)
+        (serve-snapshot-failed! d st r frame)
+        (let* ((bytes (str-from-ptr snap (ring/ShmFrame-nbytes frame)))
+               (done (sv/shm-serve-step! d st (ring/ShmFrame-seq frame) bytes))
+               (pub (publish-reply! r (as-text (s/step-value done)))))
+          (ring/shm-ring-free-snapshot! snap)
+          (if (fx= pub (ring/shm-ok))
+            (mark-closed-if! r done)
+            (s/make-Step (s/step-state done) (s/malformed) nil))))))
+  ;; Marks the header closed when the served frame did.
+  (def- mark-closed-if! ((r ring/ShmRing) (done s/Step)) -> s/Step !ffi
+    (if (get (s/step-state done) 'closed)
+      (progn (ring/shm-ring-mark-closed! r) done)
+      done))
+
+  ;; A snapshot failure still owes a reply. The protocol line never reaches
+  ;; the dispatcher either, for the same reason the oversized line does not.
+  (def- (serve-snapshot-failed! d !e :where (s/ShmBinDriver d !e))
+    ((d d) (st map) (r ring/ShmRing) (frame ring/ShmFrame)) -> s/Step (!ffi !e)
+    (let* ((err (c/write-text "ERR 0 0 ERR_PROTOCOL snapshot failed\n"
+                  (get st 'resp-cap)))
+           (done (sv/shm-serve-reply! d st (ring/ShmFrame-seq frame) err t))
+           (pub (publish-reply! r (as-text (s/step-value done)))))
+      (if (fx= pub (ring/shm-ok))
+        done
+        (s/make-Step (s/step-state done) (s/malformed) nil))))
+
+  ;; Ensures a string reply. The pure dispatcher always returns one.
+  (def- as-text ((resp any)) -> str (if (stringp resp) resp ""))
+
+  ;; Serves up to max frames or until the ring stops. A stop, close or
+  ;; peer death ends the loop without an error. This is the daemon loop
+  ;; the tests drive with two ends in one process, and the binary drives
+  ;; with two processes. A timeout or an owed response is a retry, never a
+  ;; stop: the client is waiting for the answer, then sends the next request.
+  (def- (serve-loop! d !e :where (s/ShmBinDriver d !e))
+    ((d d) (st map) (r ring/ShmRing) (left i64) (cli-fd i64) (last s/Step)) -> s/Step (!ffi !e)
+    (if (fx<= left 0)
+      last
+      (let ((one (bin-serve-one! d st r -1 cli-fd)))
+        (cond ((get (s/step-state one) 'closed) one)
+          ((< (s/step-status one) 0)
+           (if (or (= (s/step-status one) (s/malformed))
+                   (= (s/step-status one) (s/mismatch)))
+             (serve-loop! d (s/step-state one) r (fx- left 1) cli-fd one)
+             one))
+          (t (serve-loop! d (s/step-state one) r (fx- left 1) cli-fd one))))))
+
+  ;; Serves max frames over the paired client fd. Use max 0 to mean one
+  ;; probe that times out at once. The client fd is the hangup detector:
+  ;; a dead client ends the loop within one wait slice, it never hangs it.
+  (def (bin-serve-loop! d !e :where (s/ShmBinDriver d !e))
+    ((d d) (st map) (r ring/ShmRing) (cli-fd i64) (max i64)) -> s/Step (!ffi !e)
+    (if (fx<= max 0)
+      (bin-serve-one! d st r 0 cli-fd)
+      (serve-loop! d st r max cli-fd (s/make-Step st 0 nil))))
+
+  ;; Closes the ring end, unlinks the name and frees live tensors. The
+  ;; close runs the legacy daemon close first, then unmaps and drops the
+  ;; lock. The name stays until the unlink, matching the daemon order.
+  ;; Tensor cleanup always runs, even when the ring close refuses.
+  (def (bin-shm-cleanup! d !e :where (s/ShmBinDriver d !e))
+    ((d d) (st map) (r ring/ShmRing) (dir-fd i64)) -> s/Step (!ffi !e)
+    (let* ((clos (ring/shm-ring-close! r))
+           (cleaned (s/shm-cleanup! d st))
+           (unlinked (tr/blob-unlink-safe dir-fd (c/rpc-name)))
+           (rc (if (and (fx= clos (ring/shm-ok)) (= (s/step-status cleaned) 0) unlinked)
+                 0 (s/invalid))))
+      (s/make-Step (put (s/step-state cleaned) 'ring nil) rc nil)))
+)

@@ -1,0 +1,394 @@
+;;; Binary upload, download, bulk-into and text execution.
+;;; This module never touches the ring file. It validates frames, queries
+;;; live capture state, moves bytes through the driver, and formats replies.
+;;; The real ring wait, snapshot and publish live in the ring bridge.
+;;; Every error reply is a string, never nil, so the serve step can always
+;;; publish and wake the client. Download errors start with 0xFF.
+(module dist_shm_bin_exec
+  (import dist_shm_bin_codec :as c)
+  (import dist_shm_bin_state :as s)
+  (export stage-guard! upload! download! bulk! text-step! abort-note!
+    bulk-ok-str bulk-chain! free-request-handle request-id verb-start)
+
+  ;; A staged bulk update is abandoned by any binary frame. The session
+  ;; poisons so later reads cannot see torn targets. No driver call.
+  (def (stage-guard! d !e :where (s/ShmBinDriver d !e))
+    ((d d) (st map) (verb str)) -> s/Step !e
+    (if (get st 'staged)
+      (s/make-Step (put (put st 'staged nil) 'cause
+        (if (= (get st 'cause) 0) (s/poisoned) (get st 'cause)))
+        (s/poisoned) nil)
+      (s/make-Step st 0 nil)))
+  (def- poisoned-err ((resp-cap int)) -> str
+    (c/write-text "ERR 0 0 ERR_SESSION_POISONED session is poisoned\n" resp-cap))
+  (def- capture-upload-err ((resp-cap int)) -> str
+    (c/write-text (cat "ERR 0 0 ERR_CAPTURE " (c/no-upload-msg) "\n") resp-cap))
+  (def- capture-bulk-err ((resp-cap int)) -> str
+    (c/write-text "ERR 0 0 ERR_CAPTURE bulk I/O is not allowed during CUDA Graph capture\n" resp-cap))
+  (def- parse-err ((code int) (resp-cap int)) -> str
+    (c/write-text
+      (case code
+        (-1 "ERR 0 0 ERR_PARSE binary upload header truncated\n")
+        (-2 "ERR 0 0 ERR_INVALID_ARG unknown dtype code\n")
+        (-3 "ERR 0 0 ERR_INVALID_ARG binary upload numel overflow\n")
+        (else "ERR 0 0 ERR_INVALID_ARG binary upload byte size mismatch\n"))
+      resp-cap))
+  ;; Shared capture refusal for uploads. Small capturable uploads may run
+  ;; while capturing. Large ones refuse before any allocation. A fatal
+  ;; capture query poisons and answers with an error line, never nil.
+  (def- (upload-capture! d !e :where (s/ShmBinDriver d !e))
+    ((d d) (st map) (expected int) (resp-cap int)) -> s/Step !e
+    (if (not (get st 'is-cuda))
+      (s/make-Step st 0 nil)
+      (let ((r (s/capture! d st)))
+        (cond ((= (s/step-status r) (s/capturing))
+               (if (c/upload-capturable expected)
+                 (s/make-Step (s/step-state r) 0 nil)
+                 (s/make-Step (s/step-state r) (s/capturing)
+                   (capture-upload-err resp-cap))))
+          ((not (= (s/step-status r) 0))
+           (let ((msg (if (not (= (get (s/step-state r) 'cause) 0))
+                        (poisoned-err resp-cap)
+                        (c/write-text "ERR 0 0 ERR_CUDA capture query failed\n" resp-cap))))
+             (s/make-Step (s/step-state r) (s/step-status r) msg)))
+          (t (s/make-Step (s/step-state r) 0 nil))))))
+  ;; Shared capture refusal for bulk updates. Any live capture refuses
+  ;; before the update runs. A fatal query poisons with an error line.
+  (def- (bulk-capture! d !e :where (s/ShmBinDriver d !e))
+    ((d d) (st map) (resp-cap int)) -> s/Step !e
+    (if (not (get st 'is-cuda))
+      (s/make-Step st 0 nil)
+      (let ((r (s/capture! d st)))
+        (cond ((= (s/step-status r) (s/capturing))
+               (s/make-Step (s/step-state r) (s/capturing) (capture-bulk-err resp-cap)))
+          ((not (= (s/step-status r) 0))
+           (let ((msg (if (not (= (get (s/step-state r) 'cause) 0))
+                        (poisoned-err resp-cap)
+                        (c/write-text "ERR 0 0 ERR_CUDA capture query failed\n" resp-cap))))
+             (s/make-Step (s/step-state r) (s/step-status r) msg)))
+          (t (s/make-Step (s/step-state r) 0 nil))))))
+  (def- (upload-alloc! d !e :where (s/ShmBinDriver d !e))
+    ((d d) (st map) (dt int) (numel int) (resp-cap int)) -> s/Step !e
+    (let ((r (s/call! d st 'tensor-alloc (vec dt numel))))
+      (if (not (= (s/step-status r) 0))
+        (let ((msg (if (not (= (get (s/step-state r) 'cause) 0))
+                     (poisoned-err resp-cap)
+                     (c/write-text "ERR 0 0 ERR_OOM allocation failed\n" resp-cap))))
+          (s/make-Step (s/step-state r) (s/step-status r) msg))
+        (s/make-Step (s/step-state r) 0 (s/step-value r)))))
+  (def- (upload-copy! d !e :where (s/ShmBinDriver d !e))
+    ((d d) (st map) (h int) (payload str) (resp-cap int)) -> s/Step !e
+    (let ((r (s/call! d st 'tensor-upload (vec h payload))))
+      (if (not (= (s/step-status r) 0))
+        (let* ((fr (s/teardown-call! d (s/step-state r) 'tensor-free (vec h)))
+              (msg (if (not (= (get (s/step-state fr) 'cause) 0))
+                     (c/write-text "ERR 0 0 ERR_SESSION_POISONED cuMemcpyHtoD_v2 failed\n" resp-cap)
+                     (c/write-text "ERR 0 0 ERR_CUDA cuMemcpyHtoD_v2 failed\n" resp-cap))))
+          (s/make-Step (s/step-state fr) (s/step-status r) msg))
+        (let* ((next (s/owned-add (s/step-state r) h)))
+          (s/make-Step next 0 (c/fmt-ok-u64 h resp-cap))))))
+  ;; Binary upload: validate, refuse capture-late, allocate, copy, reply OK.
+  ;; The staged guard runs before any read or allocation.
+  (def (upload! d !e :where (s/ShmBinDriver d !e)) ((d d) (st map) (head str) (req-bytes str)) -> s/Step !e
+    (let* ((resp-cap (get st 'resp-cap))
+           (g (stage-guard! d st "SHM_BIN_UPLOAD")))
+      (if (not (= (s/step-status g) 0))
+        (s/make-Step (s/step-state g) (s/step-status g) (poisoned-err resp-cap))
+        (upload-after-guard! d (s/step-state g) head req-bytes resp-cap))))
+  (def- (upload-after-guard! d !e :where (s/ShmBinDriver d !e))
+    ((d d) (st map) (head str) (req-bytes str) (resp-cap int)) -> s/Step !e
+    (cond ((not (= (get st 'cause) 0))
+           (s/make-Step st (s/poisoned) (poisoned-err resp-cap)))
+      (t (let ((chk (c/check-upload head (len req-bytes))))
+        (if (not (= (c/uploadchk-code chk) 0))
+          (s/make-Step st (s/invalid) (parse-err (c/uploadchk-code chk) resp-cap))
+          (upload-checked! d st chk req-bytes resp-cap))))))
+  (def- (upload-checked! d !e :where (s/ShmBinDriver d !e))
+    ((d d) (st map) (chk c/UploadChk) (req-bytes str) (resp-cap int)) -> s/Step !e
+    (let ((cap (upload-capture! d st (c/uploadchk-expected chk) resp-cap)))
+      (if (not (= (s/step-status cap) 0))
+        cap
+        (let* ((a (upload-alloc! d (s/step-state cap) (c/uploadchk-dt chk)
+                                 (c/uploadchk-numel chk) resp-cap)))
+          (if (not (= (s/step-status a) 0))
+            a
+            (let ((payload (sub req-bytes (c/index (c/bin-hdr)) (c/index (len req-bytes)))))
+              (upload-copy! d (s/step-state a) (s/step-value a) payload resp-cap)))))))
+  ;; Single byte 0xFF. Download errors always start with this byte.
+  (def- err-byte () -> str
+    (strbuf-to-str (strbuf-push-byte! (strbuf-new 1) 255)))
+  ;; Download error reply: 0xFF followed by the clipped text. A zero cap
+  ;; yields no bytes at all, matching the daemon behavior.
+  (def- dl-err ((msg str) (resp-cap int)) -> str
+    (if (<= resp-cap 0) ""
+      (cat (err-byte) (c/write-text msg (- resp-cap 1)))))
+  ;; Binary download helper: refuse while capturing. A fatal query
+  ;; poisons and answers with the poisoned error, never the capture text.
+  (def- (download-capture! d !e :where (s/ShmBinDriver d !e))
+    ((d d) (st map) (resp-cap int)) -> s/Step !e
+    (if (not (get st 'is-cuda))
+      (s/make-Step st 0 nil)
+      (let ((r (s/capture! d st)))
+        (cond ((= (s/step-status r) (s/capturing))
+               (s/make-Step (s/step-state r) (s/capturing)
+                 (dl-err (cat "ERR_CAPTURE " (c/no-download-msg)) resp-cap)))
+          ((not (= (s/step-status r) 0))
+           (let ((msg (if (not (= (get (s/step-state r) 'cause) 0))
+                        "ERR_SESSION_POISONED session is poisoned"
+                        "ERR_CUDA capture query failed")))
+             (s/make-Step (s/step-state r) (s/step-status r) (dl-err msg resp-cap))))
+          (t (s/make-Step (s/step-state r) 0 nil))))))
+  ;; Binary download: staged guard, poisoned check, capture before parse,
+  ;; then handle, sync, size and copy. The real req_len decides the parse.
+  (def (download! d !e :where (s/ShmBinDriver d !e)) ((d d) (st map) (head str) (req-bytes str)) -> s/Step !e
+    (let* ((resp-cap (get st 'resp-cap))
+           (g (stage-guard! d st "SHM_BIN_DOWNLOAD")))
+      (if (not (= (s/step-status g) 0))
+        (s/make-Step (s/step-state g) (s/step-status g)
+          (dl-err "ERR_SESSION_POISONED session is poisoned" resp-cap))
+        (download-after-guard! d (s/step-state g) head req-bytes resp-cap))))
+  (def- (download-after-guard! d !e :where (s/ShmBinDriver d !e))
+    ((d d) (st map) (head str) (req-bytes str) (resp-cap int)) -> s/Step !e
+    (if (not (= (get st 'cause) 0))
+      (s/make-Step st (s/poisoned)
+        (dl-err "ERR_SESSION_POISONED session is poisoned" resp-cap))
+      (download-capture-first! d st head req-bytes resp-cap)))
+  (def- (download-capture-first! d !e :where (s/ShmBinDriver d !e))
+    ((d d) (st map) (head str) (req-bytes str) (resp-cap int)) -> s/Step !e
+    (let ((cap (download-capture! d st resp-cap)))
+      (if (not (= (s/step-status cap) 0))
+        cap
+        (download-parse! d (s/step-state cap) head req-bytes resp-cap))))
+  (def- (download-parse! d !e :where (s/ShmBinDriver d !e))
+    ((d d) (st map) (head str) (req-bytes str) (resp-cap int)) -> s/Step !e
+    (let ((p (c/check-dl-req head (len req-bytes))))
+      (if (not (= (car p) 0))
+        (s/make-Step st (s/invalid)
+          (dl-err "ERR_PARSE binary download expects 12-byte request" resp-cap))
+        (download-handle! d st (cdr p) resp-cap))))
+  (def- (download-handle! d !e :where (s/ShmBinDriver d !e))
+    ((d d) (st map) (h int) (resp-cap int)) -> s/Step !e
+    (if (not (c/handle? h))
+      (s/make-Step st (s/stale) (dl-err "ERR_STALE_HANDLE stale handle" resp-cap))
+      (download-sync! d st h resp-cap)))
+  ;; Sync runs only for CUDA sessions. A failed sync poisons the session
+  ;; and names the sync call, matching the daemon wording.
+  (def- (download-sync! d !e :where (s/ShmBinDriver d !e))
+    ((d d) (st map) (h int) (resp-cap int)) -> s/Step !e
+    (if (not (get st 'is-cuda))
+      (download-fetch! d st h resp-cap)
+      (let ((r (s/call! d st 'cuda-sync (vec))))
+        (cond ((not (= (s/step-status r) 0))
+               (s/make-Step (s/poison (s/step-state r) (s/step-status r)) (s/step-status r)
+                 (dl-err "ERR_SESSION_POISONED cuStreamSynchronize before download failed" resp-cap)))
+          (t (download-fetch! d (s/step-state r) h resp-cap))))))
+  (def- (download-fetch! d !e :where (s/ShmBinDriver d !e))
+    ((d d) (st map) (h int) (resp-cap int)) -> s/Step !e
+    (let ((r (s/call! d st 'tensor-download (vec h resp-cap))))
+      (cond ((= (s/step-status r) -5)
+             (s/make-Step (s/step-state r) -5
+               (dl-err "ERR_IO binary download mmap I/O error (SIGBUS: backing file truncated)" resp-cap)))
+        ((= (s/step-status r) (s/stale))
+         (s/make-Step (s/step-state r) (s/stale)
+           (dl-err "ERR_STALE_HANDLE stale handle" resp-cap)))
+        ((not (= (s/step-status r) 0))
+         (s/make-Step (s/step-state r) (s/step-status r)
+           (dl-err "ERR_CUDA cuMemcpyDtoH_v2 failed" resp-cap)))
+        (t (download-pack! d (s/step-state r) h (s/step-value r) resp-cap)))))
+  (def- (download-pack! d !e :where (s/ShmBinDriver d !e))
+    ((d d) (st map) (h int) (payload str) (resp-cap int)) -> s/Step !e
+    (if (not (= (c/write-dl-hdr-check resp-cap (len payload)) (c/bin-hdr)))
+      (s/make-Step st (s/malformed)
+        (dl-err "ERR_TOO_LARGE tensor exceeds SHM response buffer capacity" resp-cap))
+      (s/make-Step st 0 (cat (c/dl-hdr-bytes (len payload)) payload))))
+  ;; Bulk OK line for the updated handles, in driver (frame) order.
+  ;; The result is clipped to the response capacity.
+  (def bulk-ok-str ((handles vec) (resp-cap int)) -> str
+    (c/write-text (bulk-ok-loop handles 0 "OK") resp-cap))
+  (def- bulk-ok-loop ((handles vec) (i int) (acc str)) -> str
+    (if (= i (len handles))
+      (cat acc "\n")
+      (bulk-ok-loop handles (+ i 1) (cat acc " " (str (at handles (c/index i)))))))
+  ;; Bulk-into runs the frame update. A chained line runs only after ok.
+  ;; The staged guard and the capture check run before any update.
+  (def (bulk! d !e :where (s/ShmBinDriver d !e))
+    ((d d) (st map) (head str) (req-bytes str)) -> s/Step !e
+    (let* ((resp-cap (get st 'resp-cap))
+           (g (stage-guard! d st "SHM_BIN_BULK_INTO")))
+      (if (not (= (s/step-status g) 0))
+        (s/make-Step (s/step-state g) (s/step-status g) (poisoned-err resp-cap))
+        (bulk-after-guard! d (s/step-state g) head req-bytes resp-cap))))
+  (def- (bulk-after-guard! d !e :where (s/ShmBinDriver d !e))
+    ((d d) (st map) (head str) (req-bytes str) (resp-cap int)) -> s/Step !e
+    (if (not (= (get st 'cause) 0))
+      (s/make-Step st (s/poisoned) (poisoned-err resp-cap))
+      (let ((chk (c/check-bulk head (len req-bytes))))
+        (cond ((< (c/bulkchk-code chk) 0)
+               (s/make-Step st (s/invalid)
+                 (c/write-text
+                   (if (= (c/bulkchk-code chk) -2)
+                     "ERR 0 0 ERR_PARSE empty binary bulk frame\n"
+                     "ERR 0 0 ERR_PARSE invalid binary bulk header\n")
+                   resp-cap)))
+          ((= (c/bulkchk-code chk) 1)
+           (bulk-chain-only! d st chk req-bytes resp-cap))
+          (t (bulk-frame! d st chk req-bytes resp-cap))))))
+  ;; Chain-only bulk (0x03 with frame length zero) runs no update. Like the
+  ;; daemon it runs only the stage guard above and then dispatches the chained
+  ;; line, even while capturing: no bulk capture refusal and no abort.
+  (def- (bulk-chain-only! d !e :where (s/ShmBinDriver d !e))
+    ((d d) (st map) (chk c/BulkChk) (req-bytes str) (resp-cap int)) -> s/Step !e
+    (s/make-Step st 0
+      (map 'handles (vec) 'chain (sub req-bytes (c/index (c/bin-hdr)) (c/index (len req-bytes)))
+        'append-out (c/bulkchk-append-out chk) 'ok t)))
+  (def- (bulk-frame! d !e :where (s/ShmBinDriver d !e))
+    ((d d) (st map) (chk c/BulkChk) (req-bytes str) (resp-cap int)) -> s/Step !e
+    (let ((cap (bulk-capture! d st resp-cap)))
+      (if (not (= (s/step-status cap) 0))
+        cap
+        (bulk-frame-checked! d (s/step-state cap) chk req-bytes resp-cap))))
+  ;; Bulk update failure line: the driver's own wording when it carries one,
+  ;; else the C daemon's string for the failure kind, clipped to the cap.
+  (def- bulk-failure-err ((st map) (status int) (v any) (resp-cap int)) -> str
+    (cond ((stringp v) (c/write-text v resp-cap))
+      ((not (= (get st 'cause) 0)) (c/write-text "ERR 0 0 ERR_SESSION_POISONED bulk copy failed\n" resp-cap))
+      ((= status (s/malformed)) (c/write-text "ERR 0 0 ERR_PARSE invalid bulk header\n" resp-cap))
+      ((= status (s/mismatch)) (c/write-text "ERR 0 0 ERR_INVALID_ARG invalid bulk byte offset/length\n" resp-cap))
+      ((= status (s/stale)) (c/write-text "ERR 0 0 ERR_STALE_HANDLE stale bulk upload target\n" resp-cap))
+      (t (c/write-text "ERR 0 0 ERR_INTERNAL invalid bulk batch\n" resp-cap))))
+  (def- (bulk-frame-checked! d !e :where (s/ShmBinDriver d !e))
+    ((d d) (st map) (chk c/BulkChk) (req-bytes str) (resp-cap int)) -> s/Step !e
+    (let* ((flen (c/bulkchk-flen chk))
+           (frame (sub req-bytes (c/index (c/bin-hdr)) (c/index (+ (c/bin-hdr) flen))))
+           (r (s/call! d st 'bulk-into (vec frame))))
+      (if (not (= (s/step-status r) 0))
+        (s/make-Step (s/step-state r) (s/step-status r)
+          (bulk-failure-err (s/step-state r) (s/step-status r) (s/step-value r) resp-cap))
+        (s/make-Step (s/step-state r) 0
+          (map 'handles (s/step-value r)
+            'chain (sub req-bytes (c/index (+ (c/bin-hdr) flen)) (c/index (len req-bytes)))
+            'append-out (c/bulkchk-append-out chk) 'ok t)))))
+  ;; True for one ASCII digit byte.
+  (def- ascii-digit-b ((b int)) -> bool (and (>= b 48) (<= b 57)))
+  ;; Scans one decimal token at i. Returns (value . count); count is 0 when
+  ;; no digit was present. The full unsigned range 0 to 2^64-1 is valid and
+  ;; is echoed exactly. A token past the limit reads as none, so an oversized
+  ;; handle can never prune the wrong slot and an oversized id never echoes.
+  (def- scan-dec ((line str) (i int)) -> (pair int int)
+    (scan-dec-at line i 0 0))
+  (def- scan-dec-at ((line str) (i int) (acc int) (cnt int)) -> (pair int int)
+    (cond
+      ((or (>= i (len line)) (not (ascii-digit-b (byte line (c/index i))))) (cons acc cnt))
+      (t (let* ((d (- (byte line (c/index i)) 48))
+                (next (+ (* acc 10) d)))
+           (if (> next 18446744073709551615) (cons 0 0)
+             (scan-dec-at line (+ i 1) next (+ cnt 1)))))))
+  ;; Index where the verb starts, past an optional "V1 <id> " prefix. The
+  ;; wire stamps every text line with its version and request id, so the
+  ;; strip keeps the "V1 1 FREE 101" form and the bare "FREE 101" form
+  ;; reaching the same parse. A "V1 " with no decimal id before the end is
+  ;; not a well-formed request, so the index is -1 and no verb can match.
+  (def verb-start ((line str)) -> int
+    (if (and (>= (len line) 3) (equal (sub line 0 3) "V1 "))
+      (let* ((id (scan-dec line 3)) (end (+ 3 (cdr id))))
+        (if (or (= (cdr id) 0) (>= end (len line)) (not (= (byte line (c/index end)) 32)))
+          -1
+          (+ end 1)))
+      0))
+  ;; True when only spaces and the line end follow index i.
+  (def- only-space-tail ((line str) (i int)) -> bool
+    (if (>= i (len line)) t
+      (let ((b (byte line (c/index i))))
+        (and (or (= b 32) (= b 10)) (only-space-tail line (+ i 1))))))
+  ;; The handle of a "FREE <handle>" request at start, 0 when the line is
+  ;; not one. Exactly one decimal handle must follow and nothing else may
+  ;; follow it but spaces or the line end.
+  (def- free-handle-at ((line str) (start int)) -> int
+    (if (or (< (- (len line) start) 6)
+            (not (equal (sub line (c/index start) (c/index (+ start 5))) "FREE ")))
+      0
+      (let ((h (scan-dec line (+ start 5))))
+        (if (or (= (cdr h) 0) (not (only-space-tail line (+ (+ start 5) (cdr h)))))
+          0
+          (car h)))))
+  ;; The handle of a well-formed FREE request line, 0 when the line is not
+  ;; one. A refused or malformed FREE never names a handle here, so pruning
+  ;; can never fire on a request the driver refused.
+  (def free-request-handle ((line str)) -> int
+    (let ((start (verb-start line)))
+      (if (< start 0) 0 (free-handle-at line start))))
+  ;; The request id of a "V1 <id> <verb>" line, 0 when there is none. The
+  ;; reply shapes that echo the id (SHUTDOWN's BYE) use this.
+  (def request-id ((line str)) -> int
+    (if (and (>= (len line) 3) (equal (sub line 0 3) "V1 "))
+      (car (scan-dec line 3))
+      0))
+  ;; True for a driver's OK reply line. A refused FREE answers with an ERR
+  ;; line, and an empty reply names no success either.
+  (def- ok-reply? ((reply any)) -> bool
+    (and (stringp reply) (>= (len reply) 2) (equal (sub reply 0 2) "OK")))
+  ;; Drops a FREE handle from the owned set after a successful text call.
+  ;; Other verbs leave the set alone. The reply must be the driver's OK
+  ;; line: a refused FREE answers ERR and its handle stays owned, so cleanup
+  ;; (not the refused line) does the freeing.
+  (def- prune-after-text ((st map) (line str) (reply any)) -> map
+    (if (not (ok-reply? reply))
+      st
+      (let ((h (free-request-handle line)))
+        (if (= h 0) st (s/owned-remove st h)))))
+  ;; Validates the line once, then asks the driver for its reply.
+  (def (text-step! d !e :where (s/ShmBinDriver d !e))
+    ((d d) (st map) (line str)) -> s/Step !e
+    (let ((tlen (c/validate-text-line line)) (resp-cap (get st 'resp-cap)))
+      (cond ((< tlen 0)
+             (s/make-Step st (s/invalid)
+               (c/write-text
+                 (case tlen
+                   (-1 "ERR 0 0 ERR_PARSE NUL byte not allowed\n")
+                   (-2 "ERR 0 0 ERR_PARSE CR not allowed\n")
+                   (else "ERR 0 0 ERR_PARSE embedded LF not allowed\n"))
+                 resp-cap)))
+        (t (let* ((clean (sub line 0 (c/index tlen)))
+                  (r (s/call! d st 'text-call (vec clean))))
+             (if (not (= (s/step-status r) 0))
+               (s/make-Step (s/step-state r) (s/step-status r)
+                 (c/write-text "ERR 0 0 ERR_CUDA text dispatch failed\n" resp-cap))
+               (text-finish! d (prune-after-text (s/step-state r) clean (s/step-value r))
+                 (s/step-value r) resp-cap)))))))
+  (def- (text-finish! d !e :where (s/ShmBinDriver d !e))
+    ((d d) (st map) (reply str) (resp-cap int)) -> s/Step !e
+    (if (or (not (stringp reply)) (> (len reply) resp-cap))
+      (s/make-Step st (s/malformed)
+        (c/write-text "ERR 0 0 ERR_INTERNAL response exceeds shm_resp_cap\n" resp-cap))
+      (s/make-Step st 0 reply)))
+  ;; Everything chained after a bulk update: text, then optional append.
+  (def (bulk-chain! d !e :where (s/ShmBinDriver d !e))
+    ((d d) (st map) (chain str) (append-out int) (resp-cap int)) -> s/Step !e
+    (let ((r (text-step! d st chain)))
+      (if (or (not (= (s/step-status r) 0)) (= append-out 0))
+        r
+        (bulk-append! d (s/step-state r) (s/step-value r) resp-cap))))
+  (def- (bulk-append! d !e :where (s/ShmBinDriver d !e))
+    ((d d) (st map) (reply str) (resp-cap int)) -> s/Step !e
+    (let ((h (c/parse-ok-first-handle reply)))
+      (if (= h 0)
+        (s/make-Step st 0 reply)
+        (let ((r (s/call! d st 'bulk-append (vec reply h resp-cap))))
+          (if (not (= (s/step-status r) 0))
+            (s/make-Step (s/step-state r) (s/step-status r) reply)
+            (s/make-Step (s/step-state r) 0 (s/step-value r)))))))
+  ;; Capture-abort note wrapper. One driver observation per error reply.
+  ;; The abort runs through the teardown boundary: an error that poisoned
+  ;; the session (the 700 sticky fault) must still reach the driver so the
+  ;; live capture really ends, never through the poison gate.
+  (def (abort-note! d !e :where (s/ShmBinDriver d !e))
+    ((d d) (st map) (resp str) (is-text bool)) -> s/Step !e
+    (if (not (stringp resp))
+      (s/make-Step st 0 resp)
+      (let* ((r (s/teardown-call! d st 'capture-abort (vec))) (next (s/step-state r)))
+        (cond ((not (= (s/step-status r) 0))
+               (s/make-Step next (s/step-status r) resp))
+          ((not (equal (s/step-value r) t))
+           (s/make-Step next 0 resp))
+          (t (s/make-Step next 0
+               (c/append-cap-note resp (get next 'resp-cap) is-text))))))))
