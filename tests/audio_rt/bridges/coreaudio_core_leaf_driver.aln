@@ -1,50 +1,48 @@
-;;; Differential driver for the CoreAudio core leaves. The reference decisions below
-;;; restate the C shell's behavior from before the migration, including which state a
-;;; failed manager step must leave behind. Each call goes through a register guard from
-;;; core_driver_boundary.aln, because Alien wouldn't notice a leaf that lost a callee-saved register.
-;;; Guard words surround every object a leaf receives, and every case checks all of them.
+;;; Differential driver for the CoreAudio core leaves. The reference decisions below restate the C shell's
+;;; behavior from before the migration, including which state a failed manager step must leave behind. Each
+;;; call goes through a register guard from core_driver_boundary.aln, because Alien wouldn't notice a leaf
+;;; that lost a callee-saved register. Guard words surround every object a leaf receives, and every case
+;;; checks all of them.
 
 (import bridges.core_guard_words :only (arm-guards broken-guard guards-watch?))
-(import driver_common :only (memory-api park-miller seeded-u64! seeded-u64-match? write-fields! fields-match? def-indexed-cases with-scratch))
+(import driver_common :only (memory-api seeded-u64! seeded-u64-match? write-fields! fields-match? def-indexed-cases with-scratch))
 
 (memory-api alloc release)
-(extern-c extra-n "guard_adsp_s_cac_extra_n" ((ctx c-ptr)) -> i64)
-(extern-c ctx-complete "guard_adsp_s_cac_ctx_complete" ((ctx c-ptr)) -> i64)
-(extern-c cb-unready "guard_adsp_s_cac_cb_unready" ((ctx c-ptr)) -> i64)
-(extern-c cb-reject "guard_adsp_s_cac_cb_reject"
-  ((bufs c-ptr) (n i64) (flags c-ptr) (mask i64) (frames i64) (act i64) (err i64)) -> i64)
-(extern-c cb-admitted "guard_adsp_s_cac_cb_admitted"
-  ((ctx c-ptr) (bufs c-ptr) (n i64) (mask i64) (frames i64) (err i64) (gap i64) (jump i64)) -> i64)
-(extern-c audio-in "guard_adsp_s_cac_audio_in" ((ctx c-ptr)) -> i64)
-(extern-c capture "guard_adsp_s_cac_capture" ((ctx c-ptr) (in c-ptr) (n i64) (mask i64) (gap i64)) -> i64)
-(extern-c chunk "guard_adsp_s_cac_chunk" ((ctx c-ptr) (off i64) (frames i64)) -> i64)
-(extern-c finish "guard_adsp_s_cac_finish"
-  ((ctx c-ptr) (bufs c-ptr) (n i64) (flags c-ptr) (done i64) (frames i64)) -> i64)
-(extern-c mgr-preflight "guard_adsp_s_cac_mgr_preflight" ((mgr c-ptr)) -> i64)
-(extern-c mgr-pause "guard_adsp_s_cac_mgr_pause" ((mgr c-ptr) (ok i64)) -> i64)
-(extern-c teardown-begin "guard_adsp_s_cac_mgr_teardown_begin" ((mgr c-ptr)) -> i64)
-(extern-c teardown-step "guard_adsp_s_cac_mgr_teardown_step" ((mgr c-ptr) (step i64) (rc i64)) -> i64)
-(extern-c mgr-slab "guard_adsp_s_cac_mgr_slab" ((mgr c-ptr) (step i64) (slab c-ptr) (dims i64)) -> i64)
-(extern-c mgr-setup "guard_adsp_s_cac_mgr_setup" ((step i64) (ok i64)) -> i64)
-(extern-c unit-ok "guard_adsp_s_cac_mgr_unit_ok" ((mgr c-ptr) (crc i64) (rates i64) (slice i64)) -> i64)
-(extern-c unit-cleanup "guard_adsp_s_cac_mgr_unit_cleanup" ((step i64) (rc i64) (has i64)) -> i64)
-(extern-c unit-failed "guard_adsp_s_cac_mgr_unit_failed" ((mgr c-ptr) (ctx c-ptr)) -> i64)
-(extern-c mgr-publish "guard_adsp_s_cac_mgr_publish" ((mgr c-ptr) (ctx c-ptr) (unit c-ptr) (had i64)) -> i64)
-(extern-c destroy-step "guard_adsp_s_cac_mgr_destroy_step" ((mgr c-ptr) (step i64)) -> i64)
+(extern-c ctx-bytes "guard_adsp_s_cac_ctx_bytes" ((ci u32) (co u32) (spk u32) (has u32) (rate u32) (h u32)) -> i64)
+(extern-c ctx-bufs "guard_adsp_s_cac_ctx_bufs" ((ctx c-ptr) (n i64)) -> void)
+(extern-c cb-gate "guard_adsp_s_cac_gate"
+  ((ctx c-ptr) (st c-ptr) (sn i64) (flags c-ptr) (io c-ptr) (frames u32) (gate i32)) -> i32)
+(extern-c cb-begin "guard_adsp_s_cac_begin"
+  ((ctx c-ptr) (st c-ptr) (sn i64) (ts c-ptr) (in c-ptr) (frames u32) (status i32) (gap i32)) -> i64)
+(extern-c chunk "guard_adsp_s_cac_chunk"
+  ((ctx c-ptr) (in c-ptr) (io c-ptr) (ins c-ptr) (outs c-ptr) (mask u32) (done u32) (frames u32)) -> u32)
+(extern-c finish "guard_adsp_s_cac_finish" ((ctx c-ptr) (io c-ptr) (flags c-ptr) (done u32) (frames u32)) -> void)
+(extern-c mgr-next "guard_adsp_s_cac_mgr_next" ((mgr c-ptr) (run c-ptr) (step i32) (rc i32)) -> i32)
 
-;; The objects the leaves receive: a context, its counters, the action flags, 32 buffer descriptors,
-;; their audio slots and a manager.
+;; The objects the leaves receive: a context, its counters, the action flags, a buffer list with 32 descriptors
+;; and their audio slots, a timestamp, the validity bus, both channel tables, a manager and its run.
 (def- ctx-p ((p int)) -> int (+ p 32))
 (def- stats-p ((p int)) -> int (+ p 352))
 (def- flags-p ((p int)) -> int (+ p 480))
-(def- bufs-p ((p int)) -> int (+ p 544))
-(def- audio-p ((p int)) -> int (+ p 1088))
-(def- mgr-p ((p int)) -> int (+ p 3168))
+(def- list-p ((p int)) -> int (+ p 528))
+(def- bufs-p ((p int)) -> int (+ p 576))
+(def- audio-p ((p int)) -> int (+ p 1120))
+(def- time-p ((p int)) -> int (+ p 3200))
+(def- valid-p ((p int)) -> int (+ p 3248))
+(def- ins-p ((p int)) -> int (+ p 3344))
+(def- outs-p ((p int)) -> int (+ p 3632))
+(def- mgr-p ((p int)) -> int (+ p 3920))
+(def- run-p ((p int)) -> int (+ p 4160))
+(def- block-size () -> i64 4256)
 
 ;; The same objects as guarded spans.
 (def- spans () -> (list (tuple str i64 i64))
-  (list (vec "context" 32 280) (vec "stats" 352 96) (vec "action flags" 480 4) (vec "descriptors" 544 512)
-        (vec "audio" 1088 2048) (vec "manager" 3168 208)))
+  (list (vec "context" 32 280) (vec "stats" 352 96) (vec "action flags" 480 4) (vec "list" 528 16)
+        (vec "descriptors" 576 512) (vec "audio" 1120 2048) (vec "timestamp" 3200 16) (vec "validity" 3248 64)
+        (vec "inputs" 3344 256) (vec "outputs" 3632 256) (vec "manager" 3920 208) (vec "run" 4160 72)))
+
+;; The byte that fills an object before a case, and a word of it.
+(def- poison () -> i64 1515870810)
 
 ;; Name the case that failed, or the guard it damaged.
 (def- passed? ((p int) (name str) (ok bool)) -> bool (!ffi !io)
@@ -53,253 +51,334 @@
           (ok t)
           (t (print (cat "[FAIL] coreaudio core leaf " name)) nil))))
 
-;; Pack two unsigned words the way the C shell does.
-(def- pack ((lo i64) (hi i64)) -> i64 (fxor lo (fxshl hi 32)))
+;; 1 when a condition holds.
+(def- bit ((on bool)) -> i64 (if on 1 0))
 
-;; Held callbacks kept their error or reported a busy context. A closed gate reported a valid
-;; block as success and any other block with its own error.
-(def- old-reject ((act i64) (err i64)) -> i64
-  (cond ((= act 1) (if (= err 0) -10863 err)) ((= act 2) -10874) ((= act 3) err) (t 0)))
-
-;; Invalid admitted callbacks always marked a gap. Empty ones only carried a pending one.
-(def- old-gap? ((err i64) (frames i64) (gap i64) (jump i64)) -> bool
-  (or (not (= err 0)) (and (= frames 0) (or (= gap 1) (= jump 1)))))
+;; Test one bit of a mask.
+(def- in-mask? ((mask i64) (c i64)) -> bool (not (= (fxand mask (fxshl 1 c)) 0)))
 
 ;; Set the gate's gap bit in the reference word.
 (def- with-gap ((word i64) (on bool)) -> i64 (if (and on (= (fxand word 4) 0)) (fx+ word 4) word))
 
-;; Compare all twelve counters, so an increment at the wrong offset can't hide.
-(def- stats-ok? ((st int) (i i64) (present bool) (err i64) (jump i64) (short i64) (n i64)) -> bool !ffi
-  (seeded-u64-match? st 0 12 (fx+ 500 (mod i 17)) 31
-    (if present
-      (list 0 1 0 0 (if (= err -10874) 1 0) (if (and (not (= err 0)) (not (= err -10874))) 1 0) short jump 0 n)
-      nil)))
-
-;; One callback case covers rejection, admission, completion and their telemetry. The action flags
-;; pointer is sometimes missing, and then no word may change.
-(def- callback-case? ((ctx int) (st int) (flags int) (i i64)) -> bool !ffi
-  (seeded-u64! st 0 12 (fx+ 500 (mod i 17)) 31)
-  (ffi-memset ctx 90 280)
-  (let* ((act (fx+ 1 (mod i 4)))
-         (err (at (vec 0 -50 -10874 77) (mod (fx/ i 4) 4)))
-         (reject-err (cond ((= act 1) err) ((= act 2) -10874) ((= act 3) -50) (t 0)))
-         (frames (at (vec 0 1 7 512 4097) (mod (fx/ i 40) 5)))
-         (gap (mod (fx/ i 200) 2))
-         (jump (mod (fx/ i 400) 2))
-         (present (not (= (mod i 7) 0)))
-         (word (mod (fx/ i 3) 8))
-         (fp (if (= (mod i 11) 0) 0 flags))
-         (total (fx+ 1 (mod (fx* i 5) 90)))
-         (done (cond ((= (mod i 3) 0) 0) ((= (mod i 3) 1) (mod i total)) (t total)))
-         (short (if (< done total) 1 0))
-         (flags0 (fx+ 4096 (mod i 251))))
-    (ffi-write-i32 ctx 0 word) (ffi-write-i32 ctx 16 2) (ffi-write-i64 ctx 256 (if present st 0))
-    (ffi-write-i32 flags 0 flags0)
-    (and (= (cb-reject 0 0 fp 3 frames act reject-err) (old-reject act reject-err))
-         (= (ffi-read-u32 flags 0) (if (and (= act 4) (not (= fp 0))) (fxor flags0 16) flags0))
-         (= (cb-admitted ctx 0 0 3 frames err gap jump) (if (or (not (= err 0)) (= frames 0)) 1 0))
-         (= (ffi-read-u32 ctx 0) (with-gap word (old-gap? err frames gap jump)))
-         (progn (ffi-write-i32 ctx 0 word) (ffi-write-i32 flags 0 flags0) (cb-unready ctx) t)
-         (progn (finish ctx 0 0 fp done total) t)
-         (= (ffi-read-u32 ctx 0) (with-gap word (= short 1)))
-         (= (ffi-read-u32 flags 0)
-            (cond ((= fp 0) flags0) ((= done 0) (fxor flags0 16)) (t (fxand flags0 4294967279))))
-         (= (ffi-read-u32 ctx 4) 1515870810) (= (ffi-read-u32 ctx 248) 1515870810)
-         (stats-ok? st i present err jump short done))))
-
-;; Run the callback cross product with rotating telemetry presence and starting values.
-(def-indexed-cases callbacks ((p int)) i 4096 nil
-  (passed? p (cat "callback " (str i)) (callback-case? (ctx-p p) (stats-p p) (flags-p p) i)))
-
-;; Fill 32 audio slots and their descriptors. One slot may have no data pointer.
-(def- fill-buffers ((bufs int) (audio int) (missing i64) (c i64)) -> i64 !ffi
-  (if (= c 32)
-    0
-    (progn
-      (ffi-write-i64 bufs (fx+ (fx* c 16) 8) (if (= c missing) 0 (+ audio (fx* c 64))))
-      (fill-words audio c 0)
-      (fill-buffers bufs audio missing (fx+ c 1)))))
+;; Compare all twelve counters with their seeds plus the wanted steps, so an increment at the wrong offset can't hide.
+(def- stats-ok? ((st int) (i i64) (present bool) (steps (list i64))) -> bool !ffi
+  (seeded-u64-match? st 0 12 (fx+ 500 (mod i 17)) 31 (if present steps nil)))
 
 ;; Give each sample a value that names its channel and frame.
+(def- sample ((c i64) (f i64)) -> i64 (fx+ 777000 (fx+ (fx* c 100) f)))
 (def- fill-words ((audio int) (c i64) (f i64)) -> i64 !ffi
-  (if (= f 16)
-    0
-    (progn (ffi-write-i32 (+ audio (fx* c 64)) (fx* f 4) (fx+ 777000 (fx+ (fx* c 100) f)))
-           (fill-words audio c (fx+ f 1)))))
+  (cond ((= c 32) 0)
+        ((= f 16) (fill-words audio (fx+ c 1) 0))
+        (t (ffi-write-i32 audio (fx+ (fx* c 64) (fx* f 4)) (sample c f)) (fill-words audio c (fx+ f 1)))))
 
-;; Check every sample of every slot, including slots the descriptor slice didn't contain.
-(def- audio-ok? ((audio int) (present i64) (missing i64) (mask i64) (chans i64) (start i64) (frames i64) (c i64) (f i64))
-    -> bool !ffi
+;; Describe n mono channels in the block's list. Channel `odd` has the fault `kind`: a null pointer=1, two channels=2,
+;; one byte too few=3 or a misaligned pointer=4.
+(def- fill-list ((p int) (n i64) (frames i64) (odd i64) (kind i64)) -> i64 !ffi
+  (ffi-write-i32 (list-p p) 0 n) (ffi-write-i64 (list-p p) 8 (bufs-p p))
+  (fill-words (audio-p p) 0 0)
+  (fill-bufs p frames odd kind 0))
+(def- fill-bufs ((p int) (frames i64) (odd i64) (kind i64) (c i64)) -> i64 !ffi
+  (if (= c 32) 0
+    (let ((at (+ (bufs-p p) (fx* c 16))) (data (+ (audio-p p) (fx* c 64))) (bad (if (= c odd) kind 0)))
+      (ffi-write-i32 at 0 (if (= bad 2) 2 1))
+      (ffi-write-i32 at 4 (if (and (= bad 3) (> frames 0)) (fx- (fx* frames 4) 1) (fx* frames 4)))
+      (ffi-write-i64 at 8 (cond ((= bad 1) 0) ((= bad 4) (+ data 2)) (t data)))
+      (fill-bufs p frames odd kind (fx+ c 1)))))
+
+;; Check every sample of every slot: channels in mask are silent in [start, frames), and nothing else changed.
+(def- audio-ok? ((audio int) (mask i64) (start i64) (frames i64) (c i64) (f i64)) -> bool !ffi
   (cond ((= c 32) t)
-        ((= f 16) (audio-ok? audio present missing mask chans start frames (fx+ c 1) 0))
-        (t (let* ((selected (if (< mask 0) (< c chans) (not (= (fxand mask (fxshl 1 c)) 0))))
-                  (zero (and (< c present) (not (= c missing)) selected (<= start f) (< f frames))))
-             (and (= (ffi-read-u32 (+ audio (fx* c 64)) (fx* f 4))
-                     (if zero 0 (fx+ 777000 (fx+ (fx* c 100) f))))
-                  (audio-ok? audio present missing mask chans start frames c (fx+ f 1)))))))
+        ((= f 16) (audio-ok? audio mask start frames (fx+ c 1) 0))
+        (t (and (= (ffi-read-u32 audio (fx+ (fx* c 64) (fx* f 4)))
+                   (if (and (in-mask? mask c) (<= start f) (< f frames)) 0 (sample c f)))
+                (audio-ok? audio mask start frames c (fx+ f 1))))))
 
-;; Silence through a closed bad block, an admitted bad block and a failed chunk in turn, across
-;; channel counts, masks and frame ranges. Only a failed chunk keeps the frames before it.
-(def- buffer-case? ((ctx int) (bufs int) (audio int) (i i64) (seed i64)) -> bool !ffi
-  (ffi-memset bufs 0 512)
-  (ffi-memset ctx 0 280)
-  (let* ((present (fx+ 1 (mod i 32)))
-         (missing (mod (fx* i 7) 33))
-         (frames (mod (fx/ i 32) 10))
-         (kind (mod i 3))
-         (start (if (or (< kind 2) (= frames 0)) 0 (mod i (fx+ frames 1))))
-         (mask (fx+ seed (if (= (mod i 5) 0) 2147483648 0)))
-         (chans (if (> (fx+ present (mod i 4)) 32) 32 (fx+ present (mod i 4))))
-         (n (fx* present 16)))
-    (fill-buffers bufs audio missing 0)
-    (ffi-write-i32 ctx 16 chans)
-    (cond ((= kind 0) (cb-reject bufs n 0 mask frames (fx+ 3 (mod i 2)) -50))
-          ((= kind 1) (cb-admitted ctx bufs n mask frames -50 0 0))
-          (t (finish ctx bufs n 0 start frames)))
-    (audio-ok? audio present missing (if (= kind 2) -1 mask) chans start frames 0 0)))
+;; The mask of the first n channels without channel `odd`.
+(def- others ((n i64) (odd i64)) -> i64
+  (let ((all (fx- (fxshl 1 n) 1))) (if (and (>= odd 0) (< odd n)) (fxxor all (fxshl 1 odd)) all)))
 
-;; Deterministic masks keep buffer failures reproducible.
-(def- buffers ((p int) (i i64) (seed i64)) -> bool (!ffi !io)
-  (or (= i 1024)
-      (and (passed? p (cat "buffers " (str i) " seed " (str seed))
-                         (buffer-case? (ctx-p p) (bufs-p p) (audio-p p) i seed))
-           (buffers p (fx+ i 1) (park-miller seed)))))
+;; One gate answer. The old shell validated the list unless the block was oversized. Held callbacks kept their error
+;; or reported a busy context, and a closed gate reported a valid block as success. A bad list silenced its valid
+;; channels unless the context was held or unready. `kind` 5 is one descriptor too few, 6 one too many, 7 a list
+;; without descriptors and 8 no list.
+(def- gate-case? ((p int) (i i64)) -> bool !ffi
+  (let* ((ctx (ctx-p p)) (st (stats-p p)) (flags (flags-p p))
+         (gate (mod i 4)) (kind (mod (fx/ i 4) 9)) (frames (at (vec 0 1 7 8 9) (mod (fx/ i 36) 5)))
+         (spk (fx+ 1 (mod (fx* i 7) 32))) (n (cond ((= kind 5) (fx- spk 1)) ((= kind 6) (fx+ spk 1)) (t spk)))
+         (odd (if (and (>= kind 1) (<= kind 4)) (mod (fx/ i 3) spk) -1))
+         (present (not (= (mod i 7) 0))) (fp (if (= (mod i 11) 0) 0 flags)) (word (mod (fx/ i 3) 8))
+         (over (> frames 8))
+         (bad (and (not over) (> kind 0) (not (and (= kind 3) (= frames 0)))))
+         (err (cond (over -10874) (bad -50) (t 0)))
+         (live (< gate 3)) (quiet (and (or (= gate 0) (= gate 2)) (or bad (and (= gate 2) (not over)))))
+         (mask (cond ((not quiet) 0) ((>= kind 7) 0) (t (others (if (< n spk) n spk) odd))))
+         (silent (and (= gate 2) (= err 0))))
+    (seeded-u64! st 0 12 (fx+ 500 (mod i 17)) 31)
+    (ffi-memset ctx 90 280)
+    (fill-list p n frames odd kind)
+    (if (= kind 7) (ffi-write-i64 (list-p p) 8 0))
+    (write-fields! ffi-write-i32 ctx (0 word) (12 8) (16 spk))
+    (ffi-write-i64 ctx 256 (if present st 0))
+    (ffi-write-i32 flags 0 4096)
+    (and (= (cb-gate ctx (if present st 0) (if present 96 0) fp (if (= kind 8) 0 (list-p p)) frames gate)
+            (if (or (= gate 3) (and (= gate 1) (= err 0))) -10863 err))
+         (= (ffi-read-u32 ctx 0) (with-gap word (and (= gate 0) (not (= err 0)))))
+         (= (ffi-read-u32 ctx 4) (poison)) (= (ffi-read-u32 ctx 248) (poison))
+         (= (ffi-read-u32 flags 0) (if (and silent (not (= fp 0))) 4112 4096))
+         (audio-ok? (audio-p p) mask 0 frames 0 0)
+         (stats-ok? st i present
+           (list (bit (= gate 0)) (bit (= gate 3)) (bit (= gate 2)) (bit (= gate 1)) (bit (and live over)) (bit (and live bad)))))))
 
-;; Context sizing, allocation completeness, capture plans and chunk limits. A capture list is
-;; usable without a validity bus, or when it exists and every audio input is valid.
-(def- capture-case? ((ctx int) (i i64)) -> bool !ffi
-  (ffi-memset ctx 90 280)
-  (let* ((h (at (vec 1 7 512 4096 65536) (mod i 5)))
-         (extra (mod i 32)) (has (mod i 2)) (ci (fx+ has (mod (fx* i 7) 28)))
-         (in (fx- ci has))
-         (all (fx- (fxshl 1 in) 1))
-         (mask (at (vec all (fx/ all 2) 0) (mod (fx/ i 4) 3)))
-         (list-p (if (= (mod i 5) 0) 0 ctx))
-         (gap (mod (fx/ i 2) 2))
-         (word (mod (fx/ i 3) 8))
-         (limit (at (vec 0 1 13 512 4096) (mod (fx/ i 5) 5)))
-         (frames (at (vec 0 1 64 512 4096) (mod (fx/ i 25) 5)))
-         (off (mod (fx* i 11) 4100))
-         (ptrs (mod i 8))
-         (cap (if (or (= has 0) (and (not (= list-p 0)) (= mask all))) 1 0))
-         (plan (fxor (fx+ has (fx+ (fx* cap 2) (fx* gap 4))) (if (= cap 1) (fxshl mask 32) 0))))
-    (write-fields! ffi-write-i32 ctx (0 word) (12 h) (20 ci) (28 has) (192 limit) (224 extra))
-    (write-fields! ffi-write-i64 ctx (200 (if (not (= (fxand ptrs 1) 0)) 11000 0))
-      (208 (if (not (= (fxand ptrs 2) 0)) 12000 0)) (216 (if (not (= (fxand ptrs 4) 0)) 13000 0)))
-    (and (= (extra-n ctx) (if (> extra 0) (* extra h) 1))
-         (= (ctx-complete ctx) (if (= ptrs 7) 1 0))
-         (= (audio-in ctx) in)
-         (= (capture ctx list-p 0 mask gap) plan)
-         (= (ffi-read-u32 ctx 0) (with-gap word (= cap 0)))
-         (= (chunk ctx off frames)
-            (cond ((<= frames off) 0) ((> (fx- frames off) limit) limit) (t (fx- frames off))))
-         (= (ffi-read-u32 ctx 276) 1515870810))))
+;; Run the gate cases across every answer, list fault and block length.
+(def-indexed-cases gates ((p int)) i 2880 nil
+  (passed? p (cat "gate " (str i)) (gate-case? p i)))
 
-;; Rotate every context dimension through its boundaries.
-(def-indexed-cases captures ((p int)) i 1024 nil
-  (passed? p (cat "capture " (str i)) (capture-case? (ctx-p p) i)))
+;; Check the validity bus: v0 in the first frame, v in the rest, and untouched words after the block.
+(def- valid-ok? ((bus int) (frames i64) (v0 i64) (v i64) (f i64)) -> bool !ffi
+  (or (= f 16)
+      (and (= (ffi-read-u32 bus (fx* f 4)) (cond ((>= f frames) (poison)) ((= f 0) v0) (t v)))
+           (valid-ok? bus frames v0 v (fx+ f 1)))))
 
-;; Reset a manager to poisoned bytes with a valid ceiling and restart count.
-(def- reset-mgr ((mgr int) (i i64)) -> i64 !ffi
-  (ffi-memset mgr 90 208)
-  (ffi-write-i32 mgr 180 512) (ffi-write-i64 mgr 120 (fx+ 40 (mod i 9))) 0)
+;; Begin one admitted callback. A list is usable without a validity bus, or when it exists and every audio input is
+;; valid. Timestamps are missing=0, flagged invalid=1, first=2, continuous=3, jumping=4 and infinite=5.
+(def- begin-case? ((p int) (i i64)) -> bool !ffi
+  (let* ((ctx (ctx-p p)) (st (stats-p p)) (ts (time-p p)) (bus (valid-p p))
+         (time (mod i 6)) (has (mod (fx/ i 6) 2)) (gap (mod (fx/ i 12) 2)) (kind (mod (fx/ i 24) 4))
+         (frames (at (vec 8 0 1 5) (mod (fx/ i 96) 4))) (status (at (vec 0 0 -50 0 -10874) (mod (fx/ i 5) 5)))
+         (in (mod (fx* i 5) (if (= has 1) 32 33))) (odd (if (and (= kind 1) (> in 0)) (mod i in) -1))
+         (present (not (= (mod i 7) 0))) (word (mod (fx/ i 3) 4))
+         (jump (bit (= time 4))) (lost (or (= gap 1) (= jump 1)))
+         (run (and (= status 0) (> frames 0)))
+         (mask (if (>= kind 2) 0 (others in odd)))
+         (cap (or (= has 0) (and (< kind 2) (= mask (fx- (fxshl 1 in) 1)))))
+         (mark (or lost (and (= has 1) (not cap))))
+         (one 1065353216) (timed (and (>= time 2) (< time 5))))
+    (seeded-u64! st 0 12 (fx+ 500 (mod i 17)) 31)
+    (ffi-memset ctx 90 280) (ffi-memset bus 90 64) (ffi-memset ts 0 16)
+    (fill-list p in frames odd 1)
+    (if (= kind 2) (ffi-write-i64 (list-p p) 8 0))
+    (write-fields! ffi-write-i32 ctx (0 word) (20 (fx+ in has)) (28 has) (240 64) (244 (bit (not (= time 2)))))
+    (write-fields! ffi-write-i64 ctx (208 bus) (256 (if present st 0)))
+    (ffi-write-f64 ctx 232 1000.0)
+    (if (= time 5) (ffi-write-i64 ts 0 9218868437227405312) (ffi-write-f64 ts 0 (if (= time 4) 1065.0 1064.0)))
+    (ffi-write-i32 ts 8 (if (= time 1) 2 3))
+    (and (= (cb-begin ctx (if present st 0) (if present 96 0) (if (= time 0) 0 ts) (if (= kind 3) 0 (list-p p)) frames status gap)
+            (cond ((not run) -1) (cap mask) (t 0)))
+         (= (ffi-read-u32 ctx 0) (with-gap word (if run (not cap) (and (= status 0) lost))))
+         (= (ffi-read-u32 ctx 244) (bit timed)) (= (ffi-read-u32 ctx 240) (if timed frames 64))
+         (= (ffi-read-i64 ctx 232) (if timed (ffi-read-i64 ts 0) 4652007308841189376))
+         (= (ffi-read-u32 ctx 248) (if run (bit mark) (poison)))
+         (if (and run (= has 1)) (valid-ok? bus frames (if (and cap (not mark)) one 0) (if cap one 0) 0) (valid-ok? bus 0 0 0 0))
+         (audio-ok? (audio-p p) 0 0 0 0 0)
+         (stats-ok? st i present (list 0 0 0 0 0 0 0 jump (bit (and run mark)))))))
 
-;; Teardown stops at its first failure and keeps the retired context in that case.
-(def- teardown-case? ((mgr int) (i i64)) -> bool !ffi
-  (reset-mgr mgr i)
-  (let* ((active (if (= (mod i 5) 0) 0 (fx+ 120000 i)))
-         (bad (mod i 4)))
-    (write-fields! ffi-write-i64 mgr (136 active) (144 130000) (152 999)) (ffi-write-i32 mgr 200 0)
-    (let* ((began (teardown-begin mgr))
-           (r0 (if (= began 1) (teardown-step mgr 0 (if (= bad 0) 5 0)) 0))
-           (r1 (if (and (= began 1) (= r0 0)) (teardown-step mgr 1 (if (= bad 1) -7 0)) 0))
-           (r2 (if (and (= began 1) (= r0 0) (= r1 0)) (teardown-step mgr 2 (if (= bad 2) 9 0)) 0))
-           (r3 (if (and (= began 1) (= r0 0) (= r1 0) (= r2 0)) (teardown-step mgr 3 0) 0))
-           (failed (and (= began 1) (< bad 3))))
-      (and (= began (if (= active 0) 0 1))
-           (= r0 (if (and (= began 1) (= bad 0)) -10 0))
-           (= r1 (if (and (= began 1) (= bad 1)) -11 0))
-           (= r2 (if (and (= began 1) (= bad 2)) -12 0))
-           (= r3 0)
-           (fields-match? = ffi-read-i64 mgr (136 0) (144 (if (= began 1) 0 130000))
-             (152 (cond ((= began 0) 999) (failed active) (t 0))))
-           (= (ffi-read-u32 mgr 200) (if failed 1 0))
-           (= (ffi-read-u32 mgr 204) 1515870810)))))
+;; Run the begin cases across timestamps, capture faults and lengths.
+(def-indexed-cases begins ((p int)) i 1920 nil
+  (passed? p (cat "begin " (str i)) (begin-case? p i)))
 
-;; A failed allocation keeps stale slab dimensions. Publishing counts only real restarts.
-(def- slab-case? ((mgr int) (i i64)) -> bool !ffi
-  (reset-mgr mgr i)
-  (ffi-write-i64 mgr 160 140000) (write-fields! ffi-write-i32 mgr (168 123) (172 128) (176 7) (200 0))
-  (let* ((mode (mod i 3))
-         (had (mod i 2))
-         (rc (cond ((= mode 0) (mgr-slab mgr 0 0 0))
-                   ((= mode 1) (mgr-slab mgr 1 0 (pack 456 256)))
-                   (t (mgr-slab mgr 1 150000 (pack 456 256))))))
-    (and (= rc (if (= mode 1) -4 0))
-         (= (ffi-read-i64 mgr 160) (if (= mode 2) 150000 0))
-         (fields-match? = ffi-read-u32 mgr (168 (cond ((= mode 0) 0) ((= mode 1) 123) (t 456)))
-           (172 (cond ((= mode 0) 0) ((= mode 1) 128) (t 256))) (176 (if (= mode 0) 0 7)))
-         (= (mgr-setup 0 0) -2) (= (mgr-setup 1 0) -5) (= (mgr-setup 2 0) -6)
-         (= (mgr-setup 3 0) -7) (= (mgr-setup (mod i 4) 1) 0)
-         (= (mgr-publish mgr 160000 170000 had) 0)
-         (fields-match? = ffi-read-i64 mgr (136 160000) (144 170000) (120 (fx+ 40 (fx+ (mod i 9) had)))))))
+;; Compare channel c's table entry, and the untouched entries after the last channel.
+(def- table-ok? ((tab int) (n i64) (want (fn (i64) int)) (c i64)) -> bool !ffi
+  (or (= c 32)
+      (and (= (ffi-read-i64 tab (fx* c 8)) (if (< c n) (want c) 6510615555426900570)) (table-ok? tab n want (fx+ c 1)))))
 
-;; Unit acceptance and cleanup. A failed stop never reaches the disposal step.
-(def- unit-case? ((mgr int) (i i64)) -> bool !ffi
-  (reset-mgr mgr i)
-  (let* ((crc (at (vec 0 -100 -1 3) (mod i 4)))
-         (eff (if (= (mod i 3) 0) 44100 48000))
-         (slice (at (vec 0 511 512 513 4096) (mod (fx/ i 4) 5)))
-         (has (mod (fx/ i 2) 2))
-         (stop (if (= (mod (fx/ i 4) 2) 0) 0 -5))
-         (dispose (if (= (mod (fx/ i 8) 2) 0) 0 6))
-         (c0 (unit-cleanup 0 crc has))
-         (want0 (cond ((= crc -100) 0) ((= has 0) 1) (t 2)))
-         (c1 (if (= c0 2) (unit-cleanup 1 stop 0) c0))
-         (want1 (if (= want0 2) (if (= stop 0) 3 0) want0))
-         (c2 (if (= c1 3) (unit-cleanup 2 dispose 0) c1))
-         (want2 (if (= want1 3) (if (= dispose 0) 1 0) want1)))
-    (ffi-write-i32 mgr 200 0) (ffi-write-i64 mgr 152 999)
-    (and (= (unit-ok mgr crc (pack 48000 eff) slice)
-            (if (and (= crc 0) (= eff 48000) (<= slice 512)) 1 0))
-         (= c0 want0) (= c1 want1) (= c2 want2)
-         (= (unit-failed mgr 180000) -8)
-         (= (ffi-read-u32 mgr 200) 1) (= (ffi-read-i64 mgr 152) 180000))))
+;; One chunk's length and channel tables. Inputs outside the mask read zeros, the validity bus comes last, and outputs
+;; past the speakers go to their own spans of the scratch buffer.
+(def- chunk-case? ((p int) (i i64)) -> bool !ffi
+  (let* ((ctx (ctx-p p)) (has (mod i 2)) (in (mod (fx* i 5) (if (= has 1) 32 33)))
+         (spk (fx+ 1 (mod (fx* i 3) 32))) (co (fx+ spk (mod (fx/ i 3) (fx- 33 spk))))
+         (limit (at (vec 1 3 4096) (mod i 3))) (frames (at (vec 8 0 1 5) (mod (fx/ i 3) 4))) (done (mod (fx/ i 5) 9))
+         (mask (mod (fx* i 40503) (fxshl 1 in))) (off (fx* done 4)) (none (= (mod i 5) 0))
+         (left (fx- frames done)) (idle (<= left 0)))
+    (ffi-memset ctx 90 280) (ffi-memset (ins-p p) 90 256) (ffi-memset (outs-p p) 90 256)
+    (fill-list p 32 frames -1 0)
+    (write-fields! ffi-write-i32 ctx (12 8) (16 spk) (20 (fx+ in has)) (24 co) (28 has) (192 limit))
+    (write-fields! ffi-write-i64 ctx (200 11000) (208 12000) (216 13000))
+    (and (= (chunk ctx (if none 0 (list-p p)) (list-p p) (ins-p p) (outs-p p) (if none 0 mask) done frames)
+            (cond (idle 0) ((> left limit) limit) (t left)))
+         (table-ok? (ins-p p) (if idle 0 (fx+ in has))
+           (lambda ((c i64)) -> int
+             (cond ((= c in) (+ 12000 off)) ((and (not none) (in-mask? mask c)) (+ (audio-p p) (fx+ (fx* c 64) off))) (t 11000))) 0)
+         (table-ok? (outs-p p) (if idle 0 co)
+           (lambda ((c i64)) -> int
+             (if (< c spk) (+ (audio-p p) (fx+ (fx* c 64) off)) (+ 13000 (fx+ (fx* (fx- c spk) 32) off)))) 0)
+         (audio-ok? (audio-p p) 0 0 0 0 0))))
 
-;; Failed managers skip destruction, and a producer that won't pause sticks the flag.
-(def- destroy-case? ((mgr int) (i i64)) -> bool !ffi
-  (reset-mgr mgr i)
-  (let* ((failed (if (= (mod i 4) 0) 1 0))
-         (active (if (= (mod i 2) 0) 190000 0))
-         (slab (if (= (mod (fx/ i 2) 2) 0) 200000 0))
-         (ok (mod (fx/ i 4) 2)))
-    (ffi-write-i32 mgr 200 failed) (ffi-write-i64 mgr 136 active) (ffi-write-i64 mgr 160 slab)
-    (let ((pre (mgr-preflight mgr))
-          (d0 (destroy-step mgr 0)) (d1 (destroy-step mgr 1)) (d2 (destroy-step mgr 2))
-          (rc (mgr-pause mgr ok)))
-      (and (= pre (if (= failed 1) -1 0))
-           (= d0 (if (and (= failed 0) (not (= active 0))) 1 0))
-           (= d1 (if (= failed 0) 1 0))
-           (= d2 (if (and (= failed 0) (not (= slab 0))) 1 0))
-           (= rc (if (= ok 1) 0 -3))
-           (= (ffi-read-u32 mgr 200) (if (or (= failed 1) (= ok 0)) 1 0))))))
+;; Run the chunk cases across table shapes and frame positions.
+(def-indexed-cases chunks ((p int)) i 1024 nil
+  (passed? p (cat "chunk " (str i)) (chunk-case? p i)))
 
-;; Every manager case walks all four transition groups from a fresh image.
-(def-indexed-cases managers ((p int)) i 1024 nil
-  (let ((mgr (mgr-p p)))
-    (passed? p (cat "manager " (str i))
-      (and (teardown-case? mgr i) (slab-case? mgr i) (unit-case? mgr i) (destroy-case? mgr i)))))
+;; Finish one callback. A short count silences the rest of each speaker, even when a later slot has no buffer, marks a
+;; gap and counts an error. The action flag says silence only when nothing was rendered.
+(def- finish-case? ((p int) (i i64)) -> bool !ffi
+  (let* ((ctx (ctx-p p)) (st (stats-p p)) (flags (flags-p p)) (spk (fx+ 1 (mod i 32))) (frames (fx+ 1 (mod (fx/ i 3) 9)))
+         (done (mod (fx* i 7) (fx+ frames 1))) (odd (mod (fx* i 5) 40)) (short (< done frames)) (word (mod (fx/ i 3) 8))
+         (present (not (= (mod i 7) 0))) (fp (if (= (mod i 11) 0) 0 flags)) (flags0 (fx+ 4096 (mod i 251))))
+    (seeded-u64! st 0 12 (fx+ 500 (mod i 17)) 31)
+    (ffi-memset ctx 90 280)
+    (fill-list p spk frames odd 1)
+    (write-fields! ffi-write-i32 ctx (0 word) (16 spk))
+    (ffi-write-i64 ctx 256 (if present st 0)) (ffi-write-i32 flags 0 flags0)
+    (finish ctx (list-p p) fp done frames)
+    (and (= (ffi-read-u32 ctx 0) (with-gap word short))
+         (= (ffi-read-u32 flags 0)
+            (cond ((= fp 0) flags0) ((= (fxand flags0 16) (if (= done 0) 16 0)) flags0) (t (fxxor flags0 16))))
+         (audio-ok? (audio-p p) (others spk odd) done frames 0 0)
+         (stats-ok? st i present (list 0 0 0 0 0 0 (bit short) 0 0 done)))))
 
-;; A missing manager fails closed at the two leaves that accept one.
-(def- missing? () -> bool !ffi
-  (and (= (mgr-preflight 0) -1) (= (destroy-step 0 0) 0) (= (destroy-step 0 1) 0) (= (destroy-step 0 2) 0)))
+;; Run the finish cases across speakers, lengths and rendered counts.
+(def-indexed-cases finishes ((p int)) i 1024 nil
+  (passed? p (cat "finish " (str i)) (finish-case? p i)))
+
+;; Size a context and lay out its scratch. The zero span, the validity bus and the extra outputs must be aligned for
+;; vector loads, follow the context in order without overlap and end inside the allocation.
+(def- context-case? ((p int) (i i64)) -> bool !ffi
+  (let* ((ctx (ctx-p p)) (h (at (vec 1 7 512 4096 65536) (mod i 5))) (ci (mod (fx* i 7) 34)) (co (mod (fx* i 5) 34))
+         (spk (mod (fx/ i 3) 34)) (has (mod i 3)) (rate (if (= (mod i 13) 0) 0 48000)) (span (fx* h 4))
+         (ok (and (> rate 0) (<= ci 32) (<= co 32) (> spk 0) (<= spk co) (not (and (> has 0) (= ci 0)))))
+         (bytes (ctx-bytes ci co spk has rate h)))
+    (ffi-memset ctx 90 280)
+    (ffi-write-i32 ctx 12 h)
+    (ctx-bufs ctx 280)
+    (let ((zero (- (ffi-read-i64 ctx 200) ctx)) (bus (- (ffi-read-i64 ctx 208) ctx)) (extra (- (ffi-read-i64 ctx 216) ctx)))
+      (and (= (bit (> bytes 0)) (bit ok)) (>= bytes 0)
+           (= (mod zero 16) 0) (= (mod bus 16) 0) (= (mod extra 16) 0)
+           (>= zero 280) (>= bus (+ zero span)) (>= extra (+ bus span))
+           (or (not ok) (and (>= bytes (+ extra (* (- co spk) span))) (< bytes (+ extra (+ (* (- co spk) span) 64)))))
+           (= (ffi-read-u32 ctx 196) (poison)) (= (ffi-read-u32 ctx 224) (poison))))))
+
+;; Run the context cases across valid and refused shapes.
+(def-indexed-cases contexts ((p int)) i 512 nil
+  (passed? p (cat "context " (str i)) (context-case? p i)))
+
+;; One manager run: the goal, whether a stream is active, its unit and the new one, the operations that exist, the
+;; slab's state (none=0, fits=1, wrong size=2, misaligned=3), a replay, and up to two failing steps. mode says how
+;; the start fails: refused=0, uncertain=1, another rate=2 or a larger slice=3.
+(struct Script (goal i64) (active bool) (unit bool) (fresh bool) (ops i64) (slab i64) (replay bool) (bad i64) (then i64) (mode i64))
+
+;; Derive a run from the case number, so that every failing step meets every goal and slab.
+(def- run-of ((i i64)) -> Script
+  (let ((k (fx/ i 19)))
+    (make-Script (mod k 3) (not (= (mod (fx/ i 3) 4) 0)) (not (= (mod (fx/ i 5) 5) 0)) (not (= (mod (fx/ i 7) 5) 0))
+              (if (= (mod (fx/ i 11) 3) 0) (mod (fx/ i 33) 8) 7) (mod (fx/ i 2) 4) (= (mod (fx/ i 13) 2) 0)
+              (mod i 19) (at (vec 0 14 15) (mod (fx/ i 17) 3)) (mod (fx/ i 23) 4))))
+
+;; True when the platform offers create=1, stop=2 or dispose=4.
+(def- offers? ((r Script) (op i64)) -> bool (not (= (fxand (Script-ops r) op) 0)))
+
+;; Letters name steps in the order of the shell's enum, so A is the configuration check and R resumes the producer.
+(def- letter ((step i64)) -> str (sub "ABCDEFGHIJKLMNOPQR" (fx- step 1) step))
+
+;; The old shell in order. Each function takes the calls so far and returns all of them and the result code.
+(def- old-start ((r Script)) -> str
+  (cond ((= (Script-bad r) 1) "A:-2") ((= (Script-bad r) 2) "AB:-3")
+        (t (old-teardown r "AB"))))
+
+;; The old stream's gate, then its unit, then its context. The first failure ends the run.
+(def- old-teardown ((r Script) (log str)) -> str
+  (let* ((stop (and (Script-unit r) (offers? r 2))) (dispose (and (Script-unit r) (offers? r 4)))
+         (l1 (cat log "C")) (l2 (if stop (cat l1 "D") l1)) (l3 (if dispose (cat l2 "E") l2)))
+    (cond ((not (Script-active r)) (old-after r log))
+          ((= (Script-bad r) 3) (cat l1 ":-10"))
+          ((and stop (= (Script-bad r) 4)) (cat l2 ":-11"))
+          ((and dispose (= (Script-bad r) 5)) (cat l3 ":-12"))
+          (t (old-after r (cat l3 "F"))))))
+
+;; A stop was then complete, destruction freed any slab, and a start replaced a slab that didn't fit.
+(def- old-after ((r Script) (log str)) -> str
+  (let ((free (if (= (Script-slab r) 0) "" "H")))
+    (cond ((= (Script-goal r) 1) (cat log ":0"))
+          ((= (Script-goal r) 2) (cat log free ":0"))
+          ((= (Script-slab r) 1) (old-setup r (cat log "G")))
+          ((= (Script-bad r) 9) (cat log "G" free "IR:-4"))
+          (t (old-setup r (cat log "G" free "I"))))))
+
+;; Kernel setup, the replay and the new context. Their failures resumed the producer.
+(def- old-setup ((r Script) (log str)) -> str
+  (let* ((l1 (cat log "J")) (l2 (if (Script-replay r) (cat l1 "K") l1)) (l3 (cat l2 "L")))
+    (cond ((= (Script-bad r) 10) (cat l1 "R:-5"))
+          ((and (Script-replay r) (= (Script-bad r) 11)) (cat l2 "R:-6"))
+          ((= (Script-bad r) 12) (cat l3 "R:-7"))
+          ((not (offers? r 1)) (cat l3 "QR:0"))
+          ((= (Script-bad r) 13) (old-cleanup r (cat l3 "M")))
+          (t (cat l3 "MQR:0")))))
+
+;; A unit that didn't start cleanly was stopped and disposed. If that failed, the producer stayed paused.
+(def- old-cleanup ((r Script) (log str)) -> str
+  (let* ((stop (and (Script-fresh r) (offers? r 2))) (dispose (and (Script-fresh r) (offers? r 4)))
+         (l1 (if stop (cat log "N") log)) (l2 (if dispose (cat l1 "O") l1)))
+    (cond ((= (Script-mode r) 1) (cat log ":-8"))
+          ((and stop (= (Script-then r) 14)) (cat l1 ":-8"))
+          ((and dispose (= (Script-then r) 15)) (cat l2 ":-8"))
+          (t (cat l2 "PR:-8")))))
+
+;; Play the C shell for one step and return its result. Steps 7, 9, 12 and 13 also store what the real calls would.
+(def- play ((r Script) (m int) (run int) (step i64)) -> i64 !ffi
+  (let ((bad (or (= step (Script-bad r)) (and (= (Script-bad r) 13) (= step (Script-then r))))))
+    (cond ((= step 7) (write-fields! ffi-write-i32 run (8 4096) (12 256)) 0)
+          ((= step 9) (ffi-write-i64 m 160 (if bad 0 81920)) (ffi-write-i32 m 176 (if bad 0 1)) (bit bad))
+          ((= step 12) (ffi-write-i64 run 48 (if bad 0 160000)) (bit bad))
+          ((= step 13)
+           (ffi-write-i64 run 64 (if (Script-fresh r) 170000 0))
+           (cond ((not bad) 0) ((= (Script-mode r) 0) 5) ((= (Script-mode r) 1) -100)
+                 ((= (Script-mode r) 2) (ffi-write-i32 run 16 44100) 0)
+                 (t (ffi-write-i32 run 20 513) 0)))
+          ((or (= step 6) (= step 16) (>= step 17) (= step 8)) 0)
+          (bad -7)
+          (t 0))))
+
+;; Drive the leaf until it ends the run, and return the calls and the result like the old shell.
+(def- drive ((r Script) (m int) (run int) (step i64) (rc i64) (log str)) -> str !ffi
+  (let ((next (mgr-next m run step rc)))
+    (if (or (<= next 0) (> (len log) 20)) (cat log ":" (str next))
+      (drive r m run next (play r m run next) (cat log (letter next))))))
+
+;; True when the calls contain a step.
+(def- ran? ((log str) (step str)) -> bool (>= (string-find log step 0) 0))
+
+;; One whole run. The calls and the code must match the old shell, and so must every field it left behind.
+(def- run-case? ((p int) (i i64)) -> bool !ffi
+  (let* ((m (mgr-p p)) (run (run-p p)) (r (run-of i)) (goal (Script-goal r)) (slab (Script-slab r))
+         (old (if (Script-active r) 120000 0)) (addr (cond ((= slab 0) 0) ((= slab 3) 73856) (t 73728)))
+         (size (cond ((= slab 0) 0) ((= slab 2) 128) (t 4096))) (align (if (= slab 0) 0 512))
+         (want (cond ((= goal 0) (old-start r)) ((= (Script-bad r) 2) "B:-3") (t (old-teardown r "B")))))
+    (ffi-memset m 0 208) (ffi-memset run 0 72)
+    (write-fields! ffi-write-i64 m (8 (bit (offers? r 1))) (16 (bit (offers? r 2))) (24 (bit (offers? r 4))) (120 40)
+      (136 old) (144 (if (and (Script-active r) (Script-unit r)) 130000 0)) (160 addr))
+    (write-fields! ffi-write-i32 m (168 size) (172 align) (176 (bit (> slab 0))) (180 512))
+    (write-fields! ffi-write-i32 run (0 goal) (4 48000))
+    (ffi-write-i64 run 40 (bit (Script-replay r)))
+    (let* ((log (drive r m run 0 0 ""))
+           (begun (ran? log "C")) (torn (ran? log "F")) (live (ran? log "Q")) (kept (and (ran? log "M") (not live) (not (ran? log "R"))))
+           (latched (or (ran? log ":-3") (ran? log ":-1") kept))
+           (gone (ran? log "H")) (swapped (ran? log "I")) (failed-alloc (ran? log "IR:-4")))
+      (and (equal log want)
+           (fields-match? = ffi-read-i64 m
+             (136 (cond (live 160000) (begun 0) (t old)))
+             (144 (cond (live (if (and (offers? r 1) (Script-fresh r)) 170000 0)) (begun 0) ((and (Script-active r) (Script-unit r)) 130000) (t 0)))
+             (152 (cond (kept 160000) ((and begun (not torn)) old) (t 0)))
+             (160 (cond (failed-alloc 0) (swapped 81920) (gone 0) (t addr)))
+             (120 (fx+ 40 (bit (and live (Script-active r))))))
+           (fields-match? = ffi-read-u32 m
+             (168 (cond ((or failed-alloc (and gone (not swapped))) 0) (swapped 4096) (t size)))
+             (172 (cond ((or failed-alloc (and gone (not swapped))) 0) (swapped 256) (t align)))
+             (176 (cond (failed-alloc 0) (swapped 1) (gone 0) (t (bit (> slab 0)))))
+             (200 (bit latched)))
+           (or (not latched) (= (mgr-next m run 0 0) -1))))))
+
+;; Run every manager case from a fresh image.
+(def-indexed-cases runs ((p int)) i 8192 nil
+  (passed? p (cat "manager run " (str i)) (run-case? p i)))
+
+;; A missing context reports a busy unit, and a missing manager runs nothing.
+(def- missing? ((p int)) -> bool !ffi
+  (and (= (cb-gate 0 0 0 (flags-p p) (list-p p) 4 3) -10863) (= (mgr-next 0 (run-p p) 0 0) -1)))
 
 ;; A planted production fault must hit the same assertions as a normal failure.
 (def main () -> i64 (!ffi !io)
-  (with-scratch (p (alloc 1 3424)) release (progn (print "[FAIL] coreaudio core leaf allocation") 1)
+  (with-scratch (p (alloc 1 (block-size))) release (progn (print "[FAIL] coreaudio core leaf allocation") 1)
     (arm-guards p (spans))
     (if (and (passed? p "guard words notice every change" (guards-watch? p (spans)))
-             (callbacks p 0) (buffers p 0 20261227) (captures p 0) (managers p 0)
-             (passed? p "missing manager" (missing?)))
-      (progn (print "[OK] coreaudio core leaf parity: 7168 cases") 0)
+             (gates p 0) (begins p 0) (chunks p 0) (finishes p 0) (contexts p 0) (runs p 0)
+             (passed? p "missing objects" (missing? p)))
+      (progn (print "[OK] coreaudio core leaf parity: 15552 cases") 0)
       1)))

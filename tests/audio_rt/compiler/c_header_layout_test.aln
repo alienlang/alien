@@ -37,10 +37,11 @@
     (let* ((source (car sources))
            (stem (chl-sh/basename source))
            (name (sub stem 0 (fx- (len stem) 4)))
-           (argv (list (chl-sh/path-join root "build/alien") "--alien-s" "-O2" "--allow-fp-simd"
-                       "--file" (chl-sh/path-join root source)
-                       "--out-obj" (chl-sh/path-join dir (cat name ".o"))
-                       "--emit-header" (chl-sh/path-join dir (cat name ".h")))))
+           (argv (append (list (chl-sh/path-join root "build/alien") "--alien-s" "-O2" "--allow-fp-simd"
+                               "--file" (chl-sh/path-join root source)
+                               "--out-obj" (chl-sh/path-join dir (cat name ".o"))
+                               "--emit-header" (chl-sh/path-join dir (cat name ".h")))
+                         (if (equal name "adsp_coreaudio_core_leaf_s") (cdr (chl-host/ca-core-leaf-flags)) nil))))
       (chl-header-specs root dir (cdr sources) (cons (chl-pool-spec source source argv) acc)))))
 
 ;; Argv that `layout/compile-object` runs for source to obj with flags, without duplicating its flags.
@@ -366,7 +367,7 @@
   (chl-generate-headers root dir
     (list "lib/audio_rt/adsp_native_leaf_s.aln" "ext/audio_rt/native/adsp_native_core_leaf_s.aln"
           "ext/audio_rt/native/adsp_shim_leaf_s.aln" "ext/audio_rt/android/adsp_aaudio_core_leaf_s.aln"
-          "ext/audio_rt/apple/adsp_coreaudio_core_leaf_s.aln"))
+          "ext/audio_rt/apple/adsp_coreaudio_core_leaf_s.als"))
   (let* ((objects (chl-test-objects cc root dir
                                   (list (cons "android" "adsp_aaudio_core") (cons "apple" "adsp_coreaudio_core")
                                         (cons "native" "adsp_gate") (cons "native" "adsp_swap_rack"))))

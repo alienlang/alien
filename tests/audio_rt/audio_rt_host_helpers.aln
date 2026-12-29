@@ -6,7 +6,7 @@
   (export repo-root find-root-at find-qemu find-qemu-with-cross-gcc find-tool host-alien-target expose-i64-inlines
           compile-driver-object ca-duplex-leaf ca-duplex-flags compile-sanitizer-main probe-sanitizer
           check-clang-layouts check-clang-prototypes shim-common-layout-pins clang-header-type
-          tok-at first-defined-dynsym compile-aa-duplex-leaf fmt-f32-line c-callee-args)
+          tok-at first-defined-dynsym compile-aa-duplex-leaf ca-core-leaf-flags fmt-f32-line c-callee-args)
 
   (import sh :as sh)
   (import str :as s)
@@ -207,6 +207,14 @@
         ("bank_set" "96") ("prefault" "104") ("position" "112") ("ring_push_n" "120") ("process" "128")
         ("process_interleaved" "136"))
     ))
+
+  ;; Extra compile flags of adsp_coreaudio_core_leaf_s.als, which takes sample times and calls the shared shim leaves.
+  (def ca-core-leaf-flags () -> (list str)
+    (list "--allow-fp-simd" "--allow-extern-leaf"
+          (s/join-nonempty
+            (list "adsp_s_sh_core_cfg_ok:5:gpr:0" "adsp_s_sh_ca_bufs_check:6:gpr:0" "adsp_s_sh_ca_cb_gate:5:gpr:0"
+                  "adsp_s_sh_ca_ts_step:5:gpr:1" "adsp_s_sh_core_val_prep:8:gpr:0" "adsp_s_sh_ca_chunk_ptrs:9:gpr:0"
+                  "adsp_s_sh_slab_reusable:5:gpr:0") ",")))
 
   ;; Compile the AAudio duplex object and header with the shared shim ABI allowlist.
   ;; Replay the strict native verifier against the emitted MIR and object.

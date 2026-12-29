@@ -282,7 +282,7 @@ build/alien --alien-s --hidden -O2 --verify-ir --target <target> \
 build/alien --alien-s --hidden --allow-fp-simd -O2 --verify-ir --target <target> \
   --file ext/audio_rt/native/adsp_native_core_leaf_s.aln \
   --out-obj <out>/adsp_native_core_leaf_s.o --emit-header <out>/adsp_native_core_leaf_s.h
-# Include --emit-leaf-sigs when linking the Android or CoreAudio duplex leaf with the shared shim leaf.
+# Include --emit-leaf-sigs when linking the Android duplex, CoreAudio duplex, or CoreAudio core leaf with the shared shim leaf.
 build/alien --alien-s --hidden --allow-fp-simd --emit-leaf-sigs -O2 --verify-ir --target <target> \
   --file ext/audio_rt/native/adsp_shim_leaf_s.aln \
   --out-obj <out>/adsp_shim_leaf_s.o --emit-header <out>/adsp_shim_leaf_s.h
@@ -469,14 +469,25 @@ before (roughly 28% slower). These timings are development measurements.
   status, sample rate and maximum slice after `create_and_start` and before opening the gate.
 
   The core render and lifecycle policy lives in verified Typed Alien-S
-  ([`adsp_coreaudio_core_leaf_s.aln`](../ext/audio_rt/apple/adsp_coreaudio_core_leaf_s.aln)): buffer silencing,
-  callback plans and telemetry, capture and chunk decisions, and manager transitions. The C shell keeps
-  allocation, gate atomics and calls through function pointers in their old order, and it drops from 257 to
-  232 lines. Build the policy object with `build/alien --alien-s --hidden -O2 --verify-ir --target aarch64-apple-darwin --minos 14.0 --file ext/audio_rt/apple/adsp_coreaudio_core_leaf_s.aln --out-obj adsp_coreaudio_core_leaf_s.o --emit-header adsp_coreaudio_core_leaf_s.h`, replacing the target and dropping `--minos` for Linux.
-  Add the generated header's directory to the C include path, and link the object with the shell. The object
-  costs 4,568 B on x86-64 Linux, 4,600 B on AArch64 Linux and 4,120 B on Apple AArch64, with no data, no BSS
-  and no undefined symbols. Its callback leaves allocate nothing, and the shell makes a fixed number of leaf
-  calls per callback plus one chunk decision per kernel call.
+  ([`adsp_coreaudio_core_leaf_s.als`](../ext/audio_rt/apple/adsp_coreaudio_core_leaf_s.als)). Its callback leaves
+  validate and silence buffers, track timestamps, prepare capture and count telemetry. One more leaf picks each
+  step of a start, stop or destruction, and the C shell runs that step and hands back the result. C keeps
+  allocation, gate entry and exit, and calls through function pointers. Build the object with the same shared
+  shim object as the duplex leaf, because it calls some of those leaves:
+
+  ```bash
+  core_externs=adsp_s_sh_core_cfg_ok:5:gpr:0,adsp_s_sh_ca_bufs_check:6:gpr:0,adsp_s_sh_ca_cb_gate:5:gpr:0
+  core_externs=$core_externs,adsp_s_sh_ca_ts_step:5:gpr:1,adsp_s_sh_core_val_prep:8:gpr:0
+  core_externs=$core_externs,adsp_s_sh_ca_chunk_ptrs:9:gpr:0,adsp_s_sh_slab_reusable:5:gpr:0
+  build/alien --alien-s --hidden --allow-fp-simd -O2 --verify-ir --target aarch64-apple-darwin --minos 14.0 \
+    --allow-extern-leaf "$core_externs" --file ext/audio_rt/apple/adsp_coreaudio_core_leaf_s.als \
+    --out-obj <out>/adsp_coreaudio_core_leaf_s.o --emit-header <out>/adsp_coreaudio_core_leaf_s.h
+  ```
+
+  Replace the target and drop `--minos` for Linux. Add the generated header's directory to the C include path,
+  and link the object with the shell and the shim object, which needs `--emit-leaf-sigs`. The object has no data
+  and no BSS. Its callback leaves allocate nothing, and the shell makes three leaf calls per callback plus one
+  for each kernel call (about 35%, 21 to 137 ns more per callback with a kernel that does nothing).
 - **Android AAudio & Oboe (`ext/audio_rt/android/adsp_aaudio*.{h,c}`, `adsp_oboe_host.hpp`)**: split `open_stream`/`start_stream` API-29 lifecycle manager, Oboe `AudioStreamDataCallback` + `AudioStreamErrorCallback` comparator adapter, and full-duplex paired input/output restart unit (`adsp_aaudio_duplex.{h,c}`) with drift-controlled capture FIFO, bounded xrun drain, and exact frame-accounting conservation. [`adsp_aaudio_duplex_leaf_s.als`](../ext/audio_rt/android/adsp_aaudio_duplex_leaf_s.als) owns admission, the callback-private capture FIFO, and bus assembly. C keeps the SDK and kernel calls, gate entry and exit, and the far-end and send FIFOs, whose other end is on another thread.
   Build the Oboe adapter's policy object with `--alien-s --verify-ir --hidden` and
   `--emit-header adsp_oboe_host_leaf_s.h`. Add the generated header's directory to the C++ include path and

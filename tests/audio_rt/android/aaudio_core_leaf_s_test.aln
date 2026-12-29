@@ -67,4 +67,4 @@
 ;; Audit all three objects, then run the host tests.
 (def xa-cli-main () -> i64 (!io !exec !fs !fs-ro !try)
   (run-suite "AAudio" "android" "aaudio" (expected-syms) (adapter-calls) (header-pins)
-             "[OK] aaudio core leaf parity: 5144 cases" "[FAIL] aaudio core leaf parity: " verify-objects host-tests))
+             "[OK] aaudio core leaf parity: 5144 cases" "[FAIL] aaudio core leaf parity: " "_leaf_s.aln" nil verify-objects host-tests))
