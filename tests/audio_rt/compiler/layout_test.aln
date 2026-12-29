@@ -141,6 +141,14 @@
          (fx>= (nbad nil (mk nil 384 128 0 8192)) 1)
          (null (lay/layout-violations nil (lay/layout-of nil))))))
 
+;; The checker accepts a constant placement between two slab placements in a supplied layout.
+(def- t-interleaved () -> bool
+  (let* ((a (st "a" 8))
+         (b (st "b" 8))
+         (c (ir/make-region "c" (ir/EF32) 4 16 (ir/KConst) ""))
+         (ps (list (lay/make-placed a 384 nil) (lay/make-placed c 0 t) (lay/make-placed b 448 nil))))
+    (null (lay/layout-violations (list a b c) (mk ps 512 128 16 16)))))
+
 ;; Group 8: an element count whose byte size would overflow, or exceed its area, is rejected before anything
 ;; multiplies, so a wrapped size can never place a huge region.
 (def- t-overflow () -> bool
@@ -338,6 +346,6 @@
 
 ;; Entry point: 0 when every group passes.
 (def main () -> i64
-  (first-fail (list (t-header) (t-place) (t-align) (t-decl) (t-hash) (t-check) (t-match) (t-overflow) (t-pin)
+  (first-fail (list (t-header) (t-place) (t-align) (t-decl) (t-hash) (t-check) (t-match) (t-interleaved) (t-overflow) (t-pin)
                     (t-guard-union) (t-guard-names) (t-last-use-ext) (t-free-names) (t-xfade-names)
                     (t-set-ties) (t-for-peak) (t-xfade-skip)) 1))
