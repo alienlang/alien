@@ -14,25 +14,32 @@
   (import perf_guard.report :as pgr)
   ;; Prints one check result and increments failure counter when `ok` is false.
   (def- chk ((ok bool) (msg str) (fails i64)) -> i64 !io (if ok fails (progn (print (cat "[FAIL] tradeoff_selftest: " msg)) (fx+ fails 1))))
-  ;; True when string list `xs` contains string `x`.
-  (def- has-str-p ((xs (list str)) (x str)) -> bool (cond ((null xs) nil) ((equal (car xs) x) t) (t (has-str-p (cdr xs) x))))
   ;; Builds a synthetic minimal `budgets.json` map with host `h`, sizes map `sz`, and host metrics map `hm`.
   (def- mk-budgets ((h str) (sz any) (hm any)) -> any (map "schema" "alien-perf-guard/v3"
          "tolerance_bp" (map "compile_insns" 500 "runtime_insns" 300 "size" 200 "mem" 500
                              "branches" 500 "cycles" 800 "branch_misses" 1500 "wall" 1000 "invariant" 0)
          "abs_limit_bytes" (map "size.examples_non_aln.loc" 0 "size.tests_non_aln.loc" 0 "size.tools_non_aln.loc" 0 "size.ext_ml_c.loc" 1 "size.codec_gif_only_a64.bytes" 4096) "sizes" sz
          "profiles" (vec (map "host" h "metrics" hm))))
-  ;; Number of metric IDs for each rule and bucket. The test counts the IDs of the catalog, because a ratchet adds budgets for known metrics at any time.
-  (def- rule-counts ((pol any) (ids (list str)) (seen (map str bool)) (acc (map str i64))) -> (map str i64)
-    (cond ((null ids) acc) ((has seen (car ids)) (rule-counts pol (cdr ids) seen acc))
-          (t (let* ((c (pgt/classify-metric pol (car ids))) (k (cat (at c 0) ":" (at c 1)))) (rule-counts pol (cdr ids) (put seen (car ids) t) (put acc k (fx+ 1 (get-or acc k 0))))))))
+  ;; Number of metric IDs of the catalog for each rule and bucket. A ratchet adds budgets for known metrics at any time, so budgets.json is not counted.
+  (def- want-counts () -> (map str i64)
+    (map "rule1:invariant" 11 "rule2a:frozen_redline" 11 "rule2b:target_size_redline" 94 "rule3:fast_dev_compile_redline" 23 "rule4:excluded" 821 "rule5:o2_compile_time" 62
+         "rule5:compiler_size" 21 "rule5:o2_emitted_size" 37 "rule5:peak_rss" 21 "rule5:gc_alloc" 12 "rule5:runtime_tail" 27))
+  ;; Counts `ids`, each of them once, and lists those that come again: #(counts doubled).
+  (def- rule-counts ((pol any) (ids (list str)) (seen (map str bool)) (acc (map str i64)) (twice (list str))) -> (vec any)
+    (cond ((null ids) (vec acc (reverse twice))) ((has seen (car ids)) (rule-counts pol (cdr ids) seen acc (cons (car ids) twice)))
+          (t (let* ((c (pgt/classify-metric pol (car ids))) (k (cat (at c 0) ":" (at c 1)))) (rule-counts pol (cdr ids) (put seen (car ids) t) (put acc k (fx+ 1 (get-or acc k 0))) twice)))))
+  ;; `KEY: GOT, expected WANT` for each key that a or b counts differently. A key that only one of them has counts as 0 in the other.
+  (def- count-diffs ((got (map str i64)) (want (map str i64))) -> (list str)
+    (count-diffs-loop (s/sort-strings (map-keys (map-fold (lambda ((m (map str i64)) (k str) (_v i64)) -> (map str i64) (put m k 0)) got want))) got want nil))
+  (def- count-diffs-loop ((ks (list str)) (got (map str i64)) (want (map str i64)) (acc (list str))) -> (list str)
+    (if (null ks) (reverse acc)
+      (let ((g (get-or got (car ks) 0)) (w (get-or want (car ks) 0))) (count-diffs-loop (cdr ks) got want (if (fx= g w) acc (cons (cat (car ks) ": " (str g) ", expected " (str w)) acc))))))
   ;; Tests live 100%-coverage (every ID of budgets.json, 0 unmapped) and `catalog.aln` opt/target semantic parity, plus size.examples_non_aln.loc Rule 2a non-waivability and runtime.dom_browser Rule 5 runtime_tail classification.
   (def- test-catalog-parity ((pol any) (fails i64)) -> i64 (!io !fs-ro !try)
     (let* ((bt (if (sh/file-p "bench/perf_guard/budgets.json") (read-file "bench/perf_guard/budgets.json") "")) (b (if (fx> (len bt) 0)
                 (pgv/budgets-from-text "bench/perf_guard/budgets.json" bt (pgc/all-size-ids) (pgc/all-host-ids)) (map "error" "missing"))))
       (if (has b "error") (chk nil (cat "failed to load bench/perf_guard/budgets.json: " (get b "error")) fails)
-        (let* ((pr (pgts/verify-catalog-parity pol b)) (cnts (rule-counts pol (append (pgc/all-size-ids) (pgc/all-host-ids)) (make-map) (make-map))) (errs (at pr 1))
-               (tot (map-fold (lambda ((a i64) (_k str) (v i64)) -> i64 (fx+ a v)) 0 cnts))
+        (let* ((pr (pgts/verify-catalog-parity pol b)) (ids (append (pgc/all-size-ids) (pgc/all-host-ids))) (rc (rule-counts pol ids (make-map) (make-map) nil)) (errs (at pr 1))
                (cl-ex (pgt/classify-metric pol "size.examples_non_aln.loc"))
                (h "test-host") (p1 "28f6f37a0411aaaaaaaaaaaaaaaaaaaaaaaaaaaa") (t1 "9f8e7d6c5b4aeeeeeeeeeeeeeeeeeeeeeeeeeeee")
                (bud-ex (mk-budgets h (map "size.examples_non_aln.loc" 1000) (map "runtime.awfy_deltablue.insns" 1000000)))
@@ -50,13 +57,8 @@
                           "profile=o2 | gain=runtime.o2_geomean.insns:-8.40% | cost=size.examples_non_aln.loc:+1.00% | roi=1.84n | scope=general | subject=28f6f37a0411:9f8e7d6c5b4a | tier=C"
                           (list p1) t1 (map "size.examples_non_aln.loc" t) t nil))
                (f1 (chk (null errs) (cat "catalog parity errors: " (string-join errs "; ")) fails))
-               (f2 (chk (fx= tot 1140) (cat "expected 1140 metric IDs in the catalog, got " (str tot) ". When catalog.aln gained or lost metrics on purpose, check their rules and update the counts in test-catalog-parity") f1))
-               (f3 (chk (and (fx= (get cnts "rule1:invariant") 11) (fx= (get cnts "rule2a:frozen_redline") 11) (fx= (get cnts "rule2b:target_size_redline") 94)
-                             (fx= (get cnts "rule3:fast_dev_compile_redline") 23)
-                             (fx= (get cnts "rule4:excluded") 821) (fx= (get cnts "rule5:o2_compile_time") 62)
-                             (fx= (get cnts "rule5:compiler_size") 21) (fx= (get cnts "rule5:o2_emitted_size") 37)
-                             (fx= (get cnts "rule5:peak_rss") 21) (fx= (get cnts "rule5:gc_alloc") 12) (fx= (get cnts "rule5:runtime_tail") 27))
-                        (cat "bucket counts mismatch catalog/policy: " (map-fold (lambda ((a str) (k str) (v i64)) -> str (cat a k "=" (str v) " ")) "" cnts)) f2))
+               (f2 (chk (null (at rc 1)) (cat "metric IDs that the catalog has twice: " (string-join (at rc 1) ", ")) f1)) (diffs (count-diffs (at rc 0) (want-counts)))
+               (f3 (chk (null diffs) (cat "metric IDs of the catalog by rule: " (string-join diffs "; ") ". When catalog.aln gained or lost metrics on purpose, check their rules and update want-counts") f2))
                (cl-br (pgt/classify-metric pol "runtime.dom_browser.insns"))
                (f3b (chk (and (equal (at cl-br 0) "rule5") (equal (at cl-br 1) "runtime_tail"))
                          "runtime.dom_browser.insns must classify as rule5:runtime_tail" f3))
@@ -132,7 +134,7 @@
                     (cat "monotonicity Tier A violated: " (get r1 "verdict") " tier=" (get r1 "tier")) fails))
            (f2 (chk (equal (get r2 "verdict") "REJECT_LOW_ROI") "unexempted o2_compile_time > +0.10% must route to Step 3" f1))
            (f3 (chk (equal (get r3 "verdict") "NON_TRADEOFF_OK") "bucket-exempt o2_compile_time must pass Step 2" f2))
-           (f4 (chk (and (equal (get r4 "verdict") "NON_TRADEOFF_OK") (has-str-p (get r4 "advisory") "ADVISORY_REVIEW_FLAG"))
+           (f4 (chk (and (equal (get r4 "verdict") "NON_TRADEOFF_OK") (pgc/member-str "ADVISORY_REVIEW_FLAG" (get r4 "advisory")))
                     "gain + within-Gate-1 Rule 2b must emit ADVISORY_REVIEW_FLAG" f3))
            (f5 (chk (equal (get r5 "verdict") "ESCALATE_DEBT_CAP") "projected >= +8.0% debt must ESCALATE_DEBT_CAP" f4))
            (f6 (chk (equal (get r6 "verdict") "REJECT_LOW_ROI") "o2 < 1.00% runtime gain vs compile cost must REJECT_LOW_ROI" f5))) f6))
@@ -583,7 +585,7 @@
            (f1 (csa-case (and (equal (pgt/metric-domain pol z) "nonneg_num") (equal (v b0 b0) "NON_TRADEOFF_OK") (equal (v (put b0 z 5) b0) "NON_TRADEOFF_OK"))
                          "score-tradeoff accepts 0 -> 0 and 5 -> 0 on runtime.leaf_cabi.insns" fails))
            (f2 (csa-case (and (equal (v b0 (put b0 z 5)) "REJECT_LOW_ROI") (equal (get r05 "verdict") "REJECT_LOW_ROI")
-                              (has-str-p (get r05 "errors") (cat "Step 3 rejects unpriceable 0 -> positive zero-capable regression: " z))
+                              (pgc/member-str (cat "Step 3 rejects unpriceable 0 -> positive zero-capable regression: " z) (get r05 "errors"))
                               (not (s/contains (string-join (get r05 "errors") "|") "Step 2")))
                          "score-tradeoff rejects 0 -> 5 on runtime.leaf_cabi.insns, even beside a runtime gain" f1))
            (f3 (csa-case (and (equal (v b0 (put b0 o2 1001)) "NON_TRADEOFF_OK") (equal (v b0 (put b0 o2 1002)) "REJECT_LOW_ROI"))
@@ -609,7 +611,7 @@
            (bud (mk-budgets h (make-map) (map z 159999984 r3 1100 o2 1100)))
            (s0 (lambda ((a any) (k str)) -> bool (let ((r (pgts/score-tradeoff pol bud b0 a (make-map) (map "host" h))))
                                                    (and (equal (get r "verdict") "ERROR")
-                                                        (has-str-p (get r "errors") (cat "Step 0: report value must be an exact JSON integer count (no fraction or exponent): " k))))))
+                                                        (pgc/member-str (cat "Step 0: report value must be an exact JSON integer count (no fraction or exponent): " k) (get r "errors"))))))
            (f1 (csa-case (and (f64p zu) (f64p o2r) (f64p o2h) (f64p zn) (fixnump zi) (fixnump o2i) (equal (pgt/report-row (map z zi) z) (vec "ok" 0))
                               (equal (pgt/report-row (map o2 o2i) o2) (vec "ok" 1000)))
                          "serialized 1e-400, 1000.00000000000001, 1000.5, -0.0 decode to f64; JSON integer tokens 0 and 1000 stay exact counts" fails))

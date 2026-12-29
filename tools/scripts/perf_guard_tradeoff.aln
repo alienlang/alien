@@ -7,15 +7,15 @@
           fmt-f64-2 fmt-f64-3 fmt-f64-exact parse-nonneg-i64 parse-dec-f64 format-subject
           policy-from-text policy-valid-p diff-tradeoff-policies policy-change-matches-p
           classify-metric metric-rule metric-bucket metric-domain metric-in-debt-bank-p
-          metric-eps-bp policy-sticky-zero-p companion-owner-bucket companion-primary-id
+          metric-eps-bp policy-sticky-zero-p companion-primary-id
           profile-hurdle profile-cap-pct profile-borderline-cap-pct profile-gain-metric profile-tier-a-allowed-p scope-multiplier debt-bank-buckets
-          rival-entries-for-metric rival-entry-for-metric rival-entry-for-id rival-margin-for-host
+          rival-entries-for-metric rival-entry-for-id rival-margin-for-host
           parse-tradeoff-fields validate-tradeoff-trailer validate-commit-perf-trailers
           validate-commit-perf-trailers-ex validate-commit-perf-trailers-bud validate-perf-exempts-cli
           whole-binary-size-metric-p compiler-self-size-metric-p priced-raise-needs-tf-p report-row compiler-size-amendment-err
           int-le-eps-bp-p f64-le-eps-bp-p designated-panel-bit designated-panel-p
           family-mask-count family-mask-names reviewer-token-bits parse-one-review-trailer
-          eval-review-trailers check-review-tier check-commit-review-tier eval-commit-reviews validated-trailer-lines
+          check-review-tier check-commit-review-tier eval-commit-reviews validated-trailer-lines
           has-ctl-ws-p raw-review-ctl-err raw-log-has-modify-p
           move-bag-key
           release-path-p template-hook-p bench-data-doc-p review-tier-for-path classify-review-paths
@@ -174,9 +174,6 @@
   ;; Converts a JSON array vector of strings into a map str->bool set.
   (def- vec-to-str-set ((v any) (i i64) (n i64) (acc (map str bool))) -> (map str bool) (if (fx>= i n) acc
       (let ((el (at v i))) (vec-to-str-set v (fx+ i 1) n (if (stringp el) (put acc el t) acc)))))
-  ;; True when s consists solely of n lowercase hex characters [0-9a-f].
-  (def- lower-hex-p ((t0 str) (i i64) (n i64)) -> bool (if (fx>= i n) t (let ((b (at t0 i)))
-        (if (or (and (fx>= b 48) (fx<= b 57)) (and (fx>= b 97) (fx<= b 102))) (lower-hex-p t0 (fx+ i 1) n) nil))))
   ;; Formats canonical ordered-parents commit subject `<p1_12>[,<p2_12>]:<tree12>`, rejecting octopus merges (> 2 parents).
   (def format-subject ((parents (list str)) (tree-sha str)) -> (pair bool str) (let ((np (len parents))) (cond
         ((fx> np 2) (cons nil "octopus merges (> 2 parents) are rejected fail-closed by Tradeoff Framework"))
@@ -489,8 +486,6 @@
       ((and (s/starts-with m "size.") (ends-any-p m (sec-suffixes)) (not (equal (metric-rule pol m) "rule5")))
        (let* ((w (metric-mid m "size.")) (pb (cat "size." w ".bytes")) (pt (cat "size." w ".text")))
          (cond ((equal (metric-rule pol pb) "rule5") pb) ((equal (metric-rule pol pt) "rule5") pt) (t "")))) (t "")))
-  ;; Maps a Rule 4 companion metric to the priced bucket of its primary sibling (`""` if no priced owner).
-  (def companion-owner-bucket ((pol any) (m str)) -> str (let ((p (companion-primary-id pol m))) (if (fx> (len p) 0) (metric-bucket pol p) "")))
   ;; ===========================================================================
   ;; Profile, scope, debt-bank, and rival_roster accessors (O(1))
   ;; ===========================================================================
@@ -515,8 +510,6 @@
   (def debt-bank-buckets ((pol any)) -> (list str) (vec->list (js/jget-vec (js/jget-map pol "debt_bank" (make-map)) "buckets" (vec))))
   ;; Returns list of all rival_roster entry maps for metric `m` in O(1) (for multi-rival Rule 2d intersection).
   (def rival-entries-for-metric ((pol any) (m str)) -> (list any) (let ((idx (get pol "_rival_by_metric"))) (if (and (mapp idx) (has idx m)) (get idx m) nil)))
-  ;; Returns first rival_roster entry map for metric `m` in O(1), or `nil`.
-  (def rival-entry-for-metric ((pol any) (m str)) -> any (let ((es (rival-entries-for-metric pol m))) (if (pairp es) (car es) nil)))
   ;; Returns rival_roster entry map for roster ID or metric ID `key` in O(1), or `nil`.
   (def rival-entry-for-id ((pol any) (key str)) -> any (let ((bi (get pol "_rival_by_id")) (es (rival-entries-for-metric pol key)))
       (cond ((and (mapp bi) (has bi key)) (get bi key)) ((pairp es) (car es)) (t nil))))
@@ -1539,9 +1532,6 @@
               ((not (fx= (fxand amask (at pr 1)) 0))
                (vec nil seen amask pmask "duplicate reviewer family across Reviewed-By: trailers"))
               (t (eval-review-recs (cdr recs) (fx+ seen 1) (fxor amask (at pr 1)) (fxor pmask (at pr 2))))))))))
-  ;; Evaluates RS-separated (0x1E) `Reviewed-By:` records into `#(ok seen any-mask panel-mask err)`.
-  (def eval-review-trailers ((trailer-raw str)) -> (vec any)
-    (eval-review-recs (split-byte-tf trailer-raw 30 0 (len trailer-raw) nil) 0 0 0))
   ;; Collects real reviews from Git trailers, or retains bare review values for the RS API.
   (def- select-review-records ((lines (list str)) (git bool) (acc (list str))) -> (list str)
     (if (null lines)
