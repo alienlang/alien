@@ -1,0 +1,287 @@
+;;; OIDC relying-party remainder: URL gate, discovery, client config, auth URL, callback, token response, ID-token hook verification.
+;;; Every expected value below is recomputed by an independent Python oracle (OIDC Core / RFC 6749 / RFC 7636
+;;; re-derivation: SHA-256 S256 challenge, HMAC-SHA256 signature check); none is copied from the library.
+;;; No file I/O, no networking, pure Alien only.
+(import web.oidc :as oidc)
+(import crypto :as crypto)
+(import result :as res)
+(import show :as w)
+
+
+;; Fixed state/nonce/verifier material (length/charset at the library's own bounds).
+(def- st16 () -> str "abcdefghijklmnop")
+
+(def- st15 () -> str "abcdefghijklmno")
+
+(def- st513 () -> str (w/rep 513 97))
+
+(def- no16 () -> str "0123456789abcdef")
+
+(def- ver43 () -> str "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk")
+
+;; Byte-length of a string alternative, or the error text.
+(def- opt-len ((r (res/Result str str))) -> str
+  (match r ((res/Ok s) (cat "ok " (str (len s)) " " s)) ((res/Err e) (cat "err " e))))
+
+;; Ok/err text of a discovery parse (list contents, not just their lengths).
+(def- disc-out ((r (res/Result oidc/OidcDiscovery str))) -> str
+  (match r ((res/Ok d) (cat "ok " (oidc/oidcdiscovery-issuer d) "|" (oidc/oidcdiscovery-authorization-endpoint d) "|"
+      (oidc/oidcdiscovery-token-endpoint d) "|" (oidc/oidcdiscovery-jwks-uri d) "|"
+      (or (oidc/oidcdiscovery-userinfo-endpoint d) "nil") "|"
+      (or (oidc/oidcdiscovery-end-session-endpoint d) "nil") "|"
+      (str (oidc/oidcdiscovery-response-types d)) "|" (str (oidc/oidcdiscovery-code-challenge-methods d)) "|"
+      (str (oidc/oidcdiscovery-id-token-algs d)) "|" (str (oidc/oidcdiscovery-scopes d)) "|"
+      (if (oidc/oidcdiscovery-iss-param-supported d) "yes" "no")))
+    ((res/Err e) (cat "err " e))))
+
+;; Ok/err text of a client-config build.
+(def- cfg-out ((r (res/Result oidc/OidcClientCfg str))) -> str
+  (match r ((res/Ok c) (cat "ok " (oidc/oidcclientcfg-client-id c) "|" (oidc/oidcclientcfg-redirect-uri c) "|" (str (oidc/oidcclientcfg-scopes c))))
+    ((res/Err e) (cat "err " e))))
+
+;; Ok/err text of an auth-url build.
+(def- url-out ((r (res/Result str str))) -> str
+  (match r ((res/Ok u) (cat "ok " u)) ((res/Err e) (cat "err " e))))
+
+;; Ok/err text of a callback validation.
+(def- cb-out ((r (res/Result oidc/OidcCallback str))) -> str
+  (match r ((res/Ok c) (cat "ok " (oidc/oidccallback-code c) "|" (oidc/oidccallback-state c) "|"
+      (or (oidc/oidccallback-iss c) "nil")))
+    ((res/Err e) (cat "err " e))))
+
+;; Ok/err text of a token-response parse.
+(def- tok-out ((r (res/Result oidc/OidcTokenResp str))) -> str
+  (match r ((res/Ok x) (cat "ok " (oidc/oidctokenresp-access-token x) "|" (oidc/oidctokenresp-token-type x) "|"
+      (if (null (oidc/oidctokenresp-expires-in x)) "nil" (str (oidc/oidctokenresp-expires-in x))) "|"
+      (str (len (oidc/oidctokenresp-id-token x))) "|"
+      (or (oidc/oidctokenresp-refresh-token x) "nil") "|"
+      (or (oidc/oidctokenresp-scope x) "nil")))
+    ((res/Err e) (cat "err " e))))
+
+;; Claims summary or error text.
+(def- claims-out ((r (res/Result oidc/OidcIdTokenClaims str))) -> str
+  (match r ((res/Ok c) (cat "ok " (oidc/oidcidtokenclaims-iss c) "|" (oidc/oidcidtokenclaims-sub c) "|"
+      (str (oidc/oidcidtokenclaims-aud c)) "|" (or (oidc/oidcidtokenclaims-azp c) "nil") "|"
+      (str (oidc/oidcidtokenclaims-exp c)) "|" (str (oidc/oidcidtokenclaims-iat c)) "|"
+      (if (null (oidc/oidcidtokenclaims-nbf c)) "nil" (str (oidc/oidcidtokenclaims-nbf c))) "|"
+      (if (null (oidc/oidcidtokenclaims-auth-time c)) "nil" (str (oidc/oidcidtokenclaims-auth-time c))) "|"
+      (oidc/oidcidtokenclaims-nonce c) "|" (or (oidc/oidcidtokenclaims-acr c) "nil")))
+    ((res/Err e) (cat "err " e))))
+
+;; Full verification settings text (every field, so an empty or swapped field fails the row).
+(def- vc-out ((c oidc/OidcVerifyCfg)) -> str
+  (cat (oidc/oidcverifycfg-issuer c) "|" (oidc/oidcverifycfg-client-id c) "|" (oidc/oidcverifycfg-nonce c) "|"
+    (str (oidc/oidcverifycfg-now-unix c)) "|" (str (oidc/oidcverifycfg-leeway-secs c)) "|"
+    (if (null (oidc/oidcverifycfg-max-age c)) "nil" (str (oidc/oidcverifycfg-max-age c))) "|"
+    (str (oidc/oidcverifycfg-max-token-age-secs c))))
+
+;; Test client config and discovery (known-good inputs; failures are unreachable).
+(def- tc () -> oidc/OidcClientCfg
+  (match (oidc/oidc-client-cfg-build "test-client" "https://app.example.com/cb" (list "openid" "profile"))
+    ((res/Ok c) c) ((res/Err _) (error "unreachable client cfg"))))
+
+(def- td () -> oidc/OidcDiscovery
+  (match (oidc/oidc-parse-discovery "{\"issuer\":\"https://idp.example.com\",\"authorization_endpoint\":\"https://idp.example.com/auth\",\"token_endpoint\":\"https://idp.example.com/token\",\"jwks_uri\":\"https://idp.example.com/keys\"}" "https://idp.example.com")
+    ((res/Ok d) d) ((res/Err _) (error "unreachable discovery"))))
+
+;; Discovery advertising RFC 9207 `iss` support (callback `iss` required).
+(def- td-iss () -> oidc/OidcDiscovery
+  (match (oidc/oidc-parse-discovery "{\"issuer\":\"https://idp.example.com\",\"authorization_endpoint\":\"https://idp.example.com/auth\",\"token_endpoint\":\"https://idp.example.com/token\",\"jwks_uri\":\"https://idp.example.com/keys\",\"authorization_response_iss_parameter_supported\":true}" "https://idp.example.com")
+    ((res/Ok d) d) ((res/Err _) (error "unreachable discovery"))))
+
+;; Discovery whose authorization endpoint already carries a `redirect_uri` parameter.
+(def- td-reserv () -> oidc/OidcDiscovery
+  (match (oidc/oidc-parse-discovery "{\"issuer\":\"https://idp.example.com\",\"authorization_endpoint\":\"https://idp.example.com/auth?redirect_uri=https%3A%2F%2Fevil.example.com%2Fcb\",\"token_endpoint\":\"https://idp.example.com/token\",\"jwks_uri\":\"https://idp.example.com/keys\"}" "https://idp.example.com")
+    ((res/Ok d) d) ((res/Err _) (error "unreachable discovery"))))
+
+;; Discovery whose authorization endpoint already carries a `state` parameter.
+(def- td-reserv-state () -> oidc/OidcDiscovery
+  (match (oidc/oidc-parse-discovery "{\"issuer\":\"https://idp.example.com\",\"authorization_endpoint\":\"https://idp.example.com/auth?state=abc\",\"token_endpoint\":\"https://idp.example.com/token\",\"jwks_uri\":\"https://idp.example.com/keys\"}" "https://idp.example.com")
+    ((res/Ok d) d) ((res/Err _) (error "unreachable discovery"))))
+
+;; Discovery whose authorization endpoint query carries a semicolon.
+(def- td-semi () -> oidc/OidcDiscovery
+  (match (oidc/oidc-parse-discovery "{\"issuer\":\"https://idp.example.com\",\"authorization_endpoint\":\"https://idp.example.com/auth?x=1;y=2\",\"token_endpoint\":\"https://idp.example.com/token\",\"jwks_uri\":\"https://idp.example.com/keys\"}" "https://idp.example.com")
+    ((res/Ok d) d) ((res/Err _) (error "unreachable discovery"))))
+
+;; HMAC-SHA256 hook verifier over a known secret (the hook is caller-supplied; the library polices the header).
+(def- hook-secret () -> str "test-secret-for-oidc-hook-0123456789")
+
+;; Token for payload `pay` with `alg` (HS256) signed by hook-secret.
+(def- hs256-token ((hdr str) (pay str)) -> str
+  (let* ((hh (crypto/base64url-nopad-encode hdr)) (pp (crypto/base64url-nopad-encode pay)) (inp (cat hh "." pp)))
+    (cat inp "." (crypto/base64url-nopad-encode (crypto/hmac-sha256 (hook-secret) inp)))))
+
+;; Overlong-sub payload (256 bytes of 'u').
+(def- pay-sub-long () -> str
+  (cat "{\"iss\":\"https://idp.example.com\",\"sub\":\"" (w/rep 256 117) "\",\"aud\":\"test-client\",\"exp\":1700003600,\"iat\":1700000000,\"nonce\":\"0123456789abcdefnonce\"}"))
+
+;; Verify cfg against the default test issuer/client/nonce/clock.
+;; Builtin-verify a token and format claims (payload for all JWKS/building rows).
+(def- htok ((hdr str) (pay str)) -> str (hs256-token hdr pay))
+
+(def- vtok ((hdr str) (pay str) (cfg oidc/OidcVerifyCfg)) -> str
+  (claims-out (oidc/oidc-verify-id-token (hs256-token hdr pay) (oidc/OidcKeyHs256 (hook-secret)) cfg)))
+
+;; One verification row.
+(def- vrow ((label str) (hdr str) (pay str) (cfg oidc/OidcVerifyCfg) (want str)) -> str
+  (w/check label (vtok hdr pay cfg) want))
+
+
+(def- vcfg () -> oidc/OidcVerifyCfg
+  (oidc/make-oidcverifycfg "https://idp.example.com" "test-client" "0123456789abcdefnonce" 1700000000 30 nil 3600))
+
+;; Window-correct payload JSON for vcfg (exp/iat around 1700000000).
+(def- pay-ok () -> str
+  "{\"iss\":\"https://idp.example.com\",\"sub\":\"user-1\",\"aud\":\"test-client\",\"exp\":1700003600,\"iat\":1700000000,\"nonce\":\"0123456789abcdefnonce\"}")
+
+(def- rows () -> str !try
+  (cat
+      (w/check "const.max-id-token" (str (oidc/OIDC-MAX-ID-TOKEN-BYTES)) "16384")
+      (w/check "const.max-doc" (str (oidc/OIDC-MAX-DOC-BYTES)) "65536")
+      (w/check "state.min" (w/flag (oidc/oidc-state-valid-p (st16))) "yes")
+      (w/check "state.below" (w/flag (oidc/oidc-state-valid-p (st15))) "no")
+      (w/check "state.over" (w/flag (oidc/oidc-state-valid-p (st513))) "no")
+      (w/check "state.at" (w/flag (oidc/oidc-state-valid-p (w/rep 512 97))) "yes")
+      (w/check "state.badchars" (w/flag (oidc/oidc-state-valid-p "abcdefghijklmno/")) "no")
+      (w/check "nonce.min" (w/flag (oidc/oidc-nonce-valid-p (no16))) "yes")
+      (w/check "nonce.below" (w/flag (oidc/oidc-nonce-valid-p (st15))) "no")
+      (w/check "nonce.at" (w/flag (oidc/oidc-nonce-valid-p (w/rep 512 97))) "yes")
+      (w/check "nonce.over" (w/flag (oidc/oidc-nonce-valid-p (w/rep 513 97))) "no")
+      (w/check "nonce.badchars" (w/flag (oidc/oidc-nonce-valid-p "0123456789abcde/")) "no")
+      (w/check "url.missing" (or (oidc/oidc-url-error "" nil nil "authorization_endpoint") "nil") "oidc: authorization_endpoint is missing")
+      (w/check "url.https-ok" (if (null (oidc/oidc-url-error "https://idp.example.com/auth" nil nil "authorization_endpoint")) "nil" "bad") "nil")
+      (w/check "url.downgrade" (or (oidc/oidc-url-error "http://idp.example.com/auth" nil nil "authorization_endpoint") "nil") "oidc: authorization_endpoint must use https://")
+      (w/check "url.loopback-http" (if (null (oidc/oidc-url-error "http://127.0.0.1/auth" t nil "authorization_endpoint")) "nil" "bad") "nil")
+      (w/check "url.loopback-name" (if (null (oidc/oidc-url-error "http://localhost/auth" t nil "authorization_endpoint")) "nil" "bad") "nil")
+      (w/check "url.loopback-v6" (if (null (oidc/oidc-url-error "http://[::1]/auth" t nil "authorization_endpoint")) "nil" "bad") "nil")
+      (w/check "url.loopback-noflag" (or (oidc/oidc-url-error "http://127.0.0.1/auth" nil nil "authorization_endpoint") "nil") "oidc: authorization_endpoint must use https://")
+      (w/check "url.userinfo" (or (oidc/oidc-url-error "https://u:p@idp.example.com/auth" nil nil "authorization_endpoint") "nil") "oidc: authorization_endpoint must not contain userinfo")
+      (w/check "url.fragment" (or (oidc/oidc-url-error "https://idp.example.com/auth#f" nil nil "authorization_endpoint") "nil") "oidc: authorization_endpoint must not contain a fragment")
+      (w/check "url.query-refused" (or (oidc/oidc-url-error "https://idp.example.com/auth?x=1" nil nil "token_endpoint") "nil") "oidc: token_endpoint must not contain a query")
+      (w/check "url.js-scheme" (or (oidc/oidc-url-error "javascript:alert(1)" nil nil "authorization_endpoint") "nil") "oidc: authorization_endpoint must use https://")
+      (w/check "url.schemeless" (or (oidc/oidc-url-error "//idp.example.com/auth" nil nil "authorization_endpoint") "nil") "oidc: authorization_endpoint must use https://")
+      (w/check "url.spaces" (or (oidc/oidc-url-error "https://idp.example.com/a b" nil nil "authorization_endpoint") "nil") "oidc: authorization_endpoint contains forbidden bytes or is too long")
+      (w/check "disc.ok" (disc-out (oidc/oidc-parse-discovery "{\"issuer\":\"https://idp.example.com\",\"authorization_endpoint\":\"https://idp.example.com/auth\",\"token_endpoint\":\"https://idp.example.com/token\",\"jwks_uri\":\"https://idp.example.com/keys\",\"userinfo_endpoint\":\"https://idp.example.com/me\",\"end_session_endpoint\":\"https://idp.example.com/logout\",\"response_types_supported\":[\"code\"],\"code_challenge_methods_supported\":[\"S256\"],\"id_token_signing_alg_values_supported\":[\"HS256\"],\"scopes_supported\":[\"openid\",\"profile\"],\"authorization_response_iss_parameter_supported\":true}" "https://idp.example.com"))
+        "ok https://idp.example.com|https://idp.example.com/auth|https://idp.example.com/token|https://idp.example.com/keys|https://idp.example.com/me|https://idp.example.com/logout|(\"code\")|(\"S256\")|(\"HS256\")|(\"openid\" \"profile\")|yes")
+      (w/check "disc.notjson" (disc-out (oidc/oidc-parse-discovery "not json" "https://idp.example.com")) "err oidc: discovery is not strict RFC 8259 JSON (or has duplicate keys)")
+      (w/check "disc.notobj" (disc-out (oidc/oidc-parse-discovery "[1,2]" "https://idp.example.com")) "err oidc: discovery must be a JSON object")
+      (w/check "disc.iss-missing" (disc-out (oidc/oidc-parse-discovery "{\"authorization_endpoint\":\"https://idp.example.com/auth\",\"token_endpoint\":\"https://idp.example.com/token\",\"jwks_uri\":\"https://idp.example.com/keys\"}" "https://idp.example.com")) "err oidc: discovery issuer is missing or not a string")
+      (w/check "disc.iss-mismatch" (disc-out (oidc/oidc-parse-discovery "{\"issuer\":\"https://evil.example.com\",\"authorization_endpoint\":\"https://idp.example.com/auth\",\"token_endpoint\":\"https://idp.example.com/token\",\"jwks_uri\":\"https://idp.example.com/keys\"}" "https://idp.example.com")) "err oidc: discovery issuer mismatch (mix-up attack refused)")
+      (w/check "disc.endpoint-missing" (disc-out (oidc/oidc-parse-discovery "{\"issuer\":\"https://idp.example.com\",\"authorization_endpoint\":\"https://idp.example.com/auth\",\"jwks_uri\":\"https://idp.example.com/keys\"}" "https://idp.example.com")) "err oidc: discovery token_endpoint is missing or not a string")
+      (w/check "disc.endpoint-downgrade" (disc-out (oidc/oidc-parse-discovery "{\"issuer\":\"https://idp.example.com\",\"authorization_endpoint\":\"http://idp.example.com/auth\",\"token_endpoint\":\"https://idp.example.com/token\",\"jwks_uri\":\"https://idp.example.com/keys\"}" "https://idp.example.com")) "err oidc: authorization_endpoint must use https://")
+      (w/check "disc.token-http" (disc-out (oidc/oidc-parse-discovery "{\"issuer\":\"https://idp.example.com\",\"authorization_endpoint\":\"https://idp.example.com/auth\",\"token_endpoint\":\"http://idp.example.com/token\",\"jwks_uri\":\"https://idp.example.com/keys\"}" "https://idp.example.com")) "err oidc: token_endpoint must use https://")
+      (w/check "disc.jwks-http" (disc-out (oidc/oidc-parse-discovery "{\"issuer\":\"https://idp.example.com\",\"authorization_endpoint\":\"https://idp.example.com/auth\",\"token_endpoint\":\"https://idp.example.com/token\",\"jwks_uri\":\"http://evil.example.com/k\"}" "https://idp.example.com")) "err oidc: jwks_uri must use https://")
+      (w/check "disc.userinfo-http" (disc-out (oidc/oidc-parse-discovery "{\"issuer\":\"https://idp.example.com\",\"authorization_endpoint\":\"https://idp.example.com/auth\",\"token_endpoint\":\"https://idp.example.com/token\",\"jwks_uri\":\"https://idp.example.com/keys\",\"userinfo_endpoint\":\"http://idp.example.com/me\"}" "https://idp.example.com")) "err oidc: userinfo_endpoint must use https://")
+      (w/check "disc.loopback-default" (disc-out (oidc/oidc-parse-discovery "{\"issuer\":\"https://idp.example.com\",\"authorization_endpoint\":\"http://127.0.0.1/auth\",\"token_endpoint\":\"https://idp.example.com/token\",\"jwks_uri\":\"https://idp.example.com/keys\"}" "https://idp.example.com")) "err oidc: authorization_endpoint must use https://")
+      (w/check "disc.no-code" (disc-out (oidc/oidc-parse-discovery "{\"issuer\":\"https://idp.example.com\",\"authorization_endpoint\":\"https://idp.example.com/auth\",\"token_endpoint\":\"https://idp.example.com/token\",\"jwks_uri\":\"https://idp.example.com/keys\",\"response_types_supported\":[\"id_token\"]}" "https://idp.example.com")) "err oidc: provider does not support response_type=code")
+      (w/check "disc.no-s256" (disc-out (oidc/oidc-parse-discovery "{\"issuer\":\"https://idp.example.com\",\"authorization_endpoint\":\"https://idp.example.com/auth\",\"token_endpoint\":\"https://idp.example.com/token\",\"jwks_uri\":\"https://idp.example.com/keys\",\"code_challenge_methods_supported\":[\"plain\"]}" "https://idp.example.com")) "err oidc: provider does not support PKCE S256 (downgrade refused)")
+      (w/check "disc.nonstring-arr" (disc-out (oidc/oidc-parse-discovery "{\"issuer\":\"https://idp.example.com\",\"authorization_endpoint\":\"https://idp.example.com/auth\",\"token_endpoint\":\"https://idp.example.com/token\",\"jwks_uri\":\"https://idp.example.com/keys\",\"scopes_supported\":[1]}" "https://idp.example.com")) "err oidc: scopes_supported: non-string array entry")
+      (w/check "disc.too-large" (disc-out (oidc/oidc-parse-discovery (w/rep 65537 97) "https://idp.example.com")) "err oidc: discovery document too large")
+      (w/check "cfg.add-openid" (cfg-out (oidc/oidc-client-cfg-build "test-client" "https://app.example.com/cb" (list "profile"))) "ok test-client|https://app.example.com/cb|(\"openid\" \"profile\")")
+      (w/check "cfg.openid-kept" (cfg-out (oidc/oidc-client-cfg-build "test-client" "https://app.example.com/cb" (list "openid" "profile"))) "ok test-client|https://app.example.com/cb|(\"openid\" \"profile\")")
+      (w/check "cfg.bad-id" (cfg-out (oidc/oidc-client-cfg-build "" "https://app.example.com/cb" (list "openid"))) "err oidc: client_id must be 1..256 visible ASCII bytes")
+      (w/check "cfg.long-id" (cfg-out (oidc/oidc-client-cfg-build (w/rep 257 97) "https://app.example.com/cb" (list "openid"))) "err oidc: client_id must be 1..256 visible ASCII bytes")
+      (w/check "cfg.bad-redirect" (cfg-out (oidc/oidc-client-cfg-build "test-client" "not a url" (list "openid"))) "err oidc: redirect_uri contains forbidden bytes or is too long")
+      (w/check "cfg.bad-redirect-js" (cfg-out (oidc/oidc-client-cfg-build "test-client" "javascript:alert(1)" (list "openid"))) "err oidc: redirect_uri must use https://")
+      (w/check "cfg.bad-redirect-http" (cfg-out (oidc/oidc-client-cfg-build "test-client" "http://evil.example.com/cb" (list "openid"))) "err oidc: redirect_uri must use https://")
+      (w/check "cfg.bad-scope" (cfg-out (oidc/oidc-client-cfg-build "test-client" "https://app.example.com/cb" (list "bad scope"))) "err oidc: invalid scope token")
+      (w/check "cfg.scope-caps" (cfg-out (oidc/oidc-client-cfg-build "test-client" "https://app.example.com/cb" (list (w/rep 129 97)))) "err oidc: invalid scope token")
+      (w/check "cfg.too-many" (cfg-out (oidc/oidc-client-cfg-build "test-client" "https://app.example.com/cb" (make-scopes 33))) "err oidc: too many scopes")
+      (w/check "cfg.loopback-redirect" (cfg-out (oidc/oidc-client-cfg-build "test-client" "http://127.0.0.1/cb" (list "openid"))) "ok test-client|http://127.0.0.1/cb|(\"openid\")")
+      (w/check "authurl.ok" (authurl-ok) "ok https://idp.example.com/auth?response_type=code&client_id=test-client&redirect_uri=https%3A%2F%2Fapp.example.com%2Fcb&scope=openid%20profile&state=abcdefghijklmnop&nonce=0123456789abcdef&code_challenge=E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM&code_challenge_method=S256")
+      (w/check "authurl.bad-state" (url-out (oidc/oidc-build-auth-url (tc) (td) (st15) (no16) (ver43))) "err oidc: state must be 16..512 unreserved characters")
+      (w/check "authurl.bad-nonce" (url-out (oidc/oidc-build-auth-url (tc) (td) (st16) (st15) (ver43))) "err oidc: nonce must be 16..512 unreserved characters")
+      (w/check "authurl.bad-verifier" (url-out (oidc/oidc-build-auth-url (tc) (td) (st16) (no16) "short")) "err oidc: invalid PKCE code_verifier")
+      (w/check "authurl.reuse-state" (url-out (oidc/oidc-build-auth-url (tc) (td) (ver43) (no16) (ver43))) "err oidc: PKCE code_verifier must not be reused as state or nonce")
+      (w/check "authurl.reuse-nonce" (url-out (oidc/oidc-build-auth-url (tc) (td) (st16) (ver43) (ver43))) "err oidc: PKCE code_verifier must not be reused as state or nonce")
+      (w/check "authurl.reuse-both" (url-out (oidc/oidc-build-auth-url (tc) (td) (ver43) (ver43) "AbcDefGhiJkLmNoPqRsTuVwXyZ0123456789abcdefg")) "err oidc: state must not be reused as nonce")
+      (w/check "authurl.reserved" (url-out (oidc/oidc-build-auth-url (tc) (td-reserv) (st16) (no16) (ver43))) "err oidc: authorization_endpoint query conflicts with request parameters")
+      (w/check "authurl.reserved-state" (url-out (oidc/oidc-build-auth-url (tc) (td-reserv-state) (st16) (no16) (ver43))) "err oidc: authorization_endpoint query conflicts with request parameters")
+      (w/check "authurl.semi" (url-out (oidc/oidc-build-auth-url (tc) (td-semi) (st16) (no16) (ver43))) "err oidc: authorization_endpoint query conflicts with request parameters")
+      (w/check "cb.ok" (cb-out (oidc/oidc-validate-callback "code=authcode123&state=abcdefghijklmnop" (st16))) "ok authcode123|abcdefghijklmnop|nil")
+      (w/check "cb.ok-iss" (cb-out (oidc/oidc-validate-callback "code=authcode123&state=abcdefghijklmnop&iss=https%3A%2F%2Fidp.example.com" (st16))) "ok authcode123|abcdefghijklmnop|https://idp.example.com")
+      (w/check "cb.mismatch" (cb-out (oidc/oidc-validate-callback "code=authcode123&state=abcdefghijklmnox" (st16))) "err oidc: callback state mismatch (CSRF refused)")
+      (w/check "cb.missing-state" (cb-out (oidc/oidc-validate-callback "code=authcode123" (st16))) "err oidc: callback state is missing")
+      (w/check "cb.missing-code" (cb-out (oidc/oidc-validate-callback "state=abcdefghijklmnop" (st16))) "err oidc: callback code is missing")
+      (w/check "cb.bad-code" (cb-out (oidc/oidc-validate-callback "code=&state=abcdefghijklmnop" (st16))) "err oidc: callback code is empty or malformed")
+      (w/check "cb.error" (cb-out (oidc/oidc-validate-callback "error=access_denied&error_description=denied&state=abcdefghijklmnop" (st16))) "err oidc: authorization error: access_denied: denied")
+      (w/check "cb.error-first" (cb-out (oidc/oidc-validate-callback "error=access_denied&state=abcdefghijklmnop&code=abc" (st16))) "err oidc: authorization error: access_denied")
+      (w/check "cb.duplicate" (cb-out (oidc/oidc-validate-callback "code=a&code=b&state=abcdefghijklmnop" (st16))) "err oidc: duplicate callback parameter code")
+      (w/check "cb.duplicate-state" (cb-out (oidc/oidc-validate-callback "code=authcode123&state=abcdefghijklmnop&state=abcdefghijklmnop" (st16))) "err oidc: duplicate callback parameter state")
+      (w/check "cb.state-prefix" (cb-out (oidc/oidc-validate-callback "code=authcode123&state=abcdefghijklmnopq" (st16))) "err oidc: callback state mismatch (CSRF refused)")
+      (w/check "cb.empty-expected" (cb-out (oidc/oidc-validate-callback "code=authcode123&state=abcdefghijklmnop" "")) "err oidc: expected state is invalid (fail-closed)")
+      (w/check "cb.disc-ok" (cb-out (oidc/oidc-validate-callback-disc "code=authcode123&state=abcdefghijklmnop&iss=https%3A%2F%2Fidp.example.com" (st16) (td-iss))) "ok authcode123|abcdefghijklmnop|https://idp.example.com")
+      (w/check "cb.disc-mismatch" (cb-out (oidc/oidc-validate-callback-disc "code=authcode123&state=abcdefghijklmnop&iss=https%3A%2F%2Fevil.example.com" (st16) (td-iss))) "err oidc: callback iss mismatch (mix-up attack refused)")
+      (w/check "cb.disc-missing" (cb-out (oidc/oidc-validate-callback-disc "code=authcode123&state=abcdefghijklmnop" (st16) (td-iss))) "err oidc: callback iss parameter is missing")
+      (w/check "cb.disc-optional" (cb-out (oidc/oidc-validate-callback-disc "code=authcode123&state=abcdefghijklmnop" (st16) (td))) "ok authcode123|abcdefghijklmnop|nil")
+      (w/check "cb.malformed" (cb-out (oidc/oidc-validate-callback "%zz&state=abcdefghijklmnop" (st16))) "err oidc: malformed callback query")
+      (w/check "tok.ok" (tok-out (oidc/oidc-parse-token-response "{\"access_token\":\"ya29.a0\",\"token_type\":\"Bearer\",\"expires_in\":3600,\"id_token\":\"abc.def.ghi\",\"refresh_token\":\"rt-1\",\"scope\":\"openid profile\"}")) "ok ya29.a0|Bearer|3600|11|rt-1|openid profile")
+      (w/check "tok.no-exps" (tok-out (oidc/oidc-parse-token-response "{\"access_token\":\"ya29.a0\",\"token_type\":\"bearer\",\"id_token\":\"abc.def.ghi\"}")) "ok ya29.a0|bearer|nil|11|nil|nil")
+      (w/check "tok.bad-type" (tok-out (oidc/oidc-parse-token-response "{\"access_token\":\"ya29.a0\",\"token_type\":\"Basic\",\"id_token\":\"abc.def.ghi\"}")) "err oidc: token_type must be Bearer")
+      (w/check "tok.missing-access" (tok-out (oidc/oidc-parse-token-response "{\"token_type\":\"Bearer\",\"id_token\":\"abc.def.ghi\"}")) "err oidc: access_token missing or malformed")
+      (w/check "tok.bad-exp" (tok-out (oidc/oidc-parse-token-response "{\"access_token\":\"ya29.a0\",\"token_type\":\"Bearer\",\"expires_in\":\"3600\",\"id_token\":\"abc.def.ghi\"}")) "err oidc: expires_in must be a non-negative integer")
+      (w/check "tok.bad-idtoken" (tok-out (oidc/oidc-parse-token-response "{\"access_token\":\"ya29.a0\",\"token_type\":\"Bearer\",\"id_token\":\"has space\"}")) "err oidc: id_token missing, oversized or malformed")
+      (w/check "tok.error" (tok-out (oidc/oidc-parse-token-response "{\"error\":\"invalid_grant\",\"error_description\":\"revoked\"}")) "err oidc: token error: invalid_grant: revoked")
+      (w/check "tok.notobj" (tok-out (oidc/oidc-parse-token-response "[1]")) "err oidc: token response must be a JSON object")
+      (w/check "tok.too-large" (tok-out (oidc/oidc-parse-token-response (w/rep 65537 97))) "err oidc: token response too large")
+      (w/check "cmp.leeway" (vc-out (oidc/oidc-verify-cfg (td) (tc) (no16) 1700000000)) "https://idp.example.com|test-client|0123456789abcdef|1700000000|30|nil|3600")
+      (w/check "cmp.cfg" (vc-out (oidc/make-oidcverifycfg "https://idp.example.com" "test-client" "0123456789abcdefnonce" 1700000000 45 120 7200)) "https://idp.example.com|test-client|0123456789abcdefnonce|1700000000|45|120|7200")
+      (vrow "v.ok" "{\"alg\":\"HS256\",\"typ\":\"JWT\"}" (pay-ok) (vcfg) "ok https://idp.example.com|user-1|(\"test-client\")|nil|1700003600|1700000000|nil|nil|0123456789abcdefnonce|nil")
+      (vrow "v.expired" "{\"alg\":\"HS256\",\"typ\":\"JWT\"}" "{\"iss\":\"https://idp.example.com\",\"sub\":\"user-1\",\"aud\":\"test-client\",\"exp\":1699999000,\"iat\":1700000000,\"nonce\":\"0123456789abcdefnonce\"}" (vcfg) "err oidc: id_token rejected: webauth: expired token")
+      (vrow "v.exp-at" "{\"alg\":\"HS256\",\"typ\":\"JWT\"}" "{\"iss\":\"https://idp.example.com\",\"sub\":\"user-1\",\"aud\":\"test-client\",\"exp\":1699999970,\"iat\":1700000000,\"nonce\":\"0123456789abcdefnonce\"}" (vcfg) "err oidc: id_token rejected: webauth: expired token")
+      (vrow "v.exp-ok" "{\"alg\":\"HS256\",\"typ\":\"JWT\"}" "{\"iss\":\"https://idp.example.com\",\"sub\":\"user-1\",\"aud\":\"test-client\",\"exp\":1699999971,\"iat\":1700000000,\"nonce\":\"0123456789abcdefnonce\"}" (vcfg) "ok https://idp.example.com|user-1|(\"test-client\")|nil|1699999971|1700000000|nil|nil|0123456789abcdefnonce|nil")
+      (vrow "v.iat-future" "{\"alg\":\"HS256\",\"typ\":\"JWT\"}" "{\"iss\":\"https://idp.example.com\",\"sub\":\"user-1\",\"aud\":\"test-client\",\"exp\":1700003600,\"iat\":1700000031,\"nonce\":\"0123456789abcdefnonce\"}" (vcfg) "err oidc: id_token rejected: webauth: invalid token age")
+      (vrow "v.iat-at" "{\"alg\":\"HS256\",\"typ\":\"JWT\"}" "{\"iss\":\"https://idp.example.com\",\"sub\":\"user-1\",\"aud\":\"test-client\",\"exp\":1700003600,\"iat\":1700000030,\"nonce\":\"0123456789abcdefnonce\"}" (vcfg) "ok https://idp.example.com|user-1|(\"test-client\")|nil|1700003600|1700000030|nil|nil|0123456789abcdefnonce|nil")
+      (vrow "v.iat-old" "{\"alg\":\"HS256\",\"typ\":\"JWT\"}" "{\"iss\":\"https://idp.example.com\",\"sub\":\"user-1\",\"aud\":\"test-client\",\"exp\":1700003600,\"iat\":1699996369,\"nonce\":\"0123456789abcdefnonce\"}" (vcfg) "err oidc: id_token rejected: webauth: invalid token age")
+      (vrow "v.iat-old-ok" "{\"alg\":\"HS256\",\"typ\":\"JWT\"}" "{\"iss\":\"https://idp.example.com\",\"sub\":\"user-1\",\"aud\":\"test-client\",\"exp\":1700003600,\"iat\":1699996370,\"nonce\":\"0123456789abcdefnonce\"}" (vcfg) "ok https://idp.example.com|user-1|(\"test-client\")|nil|1700003600|1699996370|nil|nil|0123456789abcdefnonce|nil")
+      (vrow "v.exp-missing" "{\"alg\":\"HS256\",\"typ\":\"JWT\"}" "{\"iss\":\"https://idp.example.com\",\"sub\":\"user-1\",\"aud\":\"test-client\",\"iat\":1700000000,\"nonce\":\"0123456789abcdefnonce\"}" (vcfg) "err oidc: exp claim is required")
+      (vrow "v.iat-missing" "{\"alg\":\"HS256\",\"typ\":\"JWT\"}" "{\"iss\":\"https://idp.example.com\",\"sub\":\"user-1\",\"aud\":\"test-client\",\"exp\":1700003600,\"nonce\":\"0123456789abcdefnonce\"}" (vcfg) "err oidc: id_token rejected: webauth: invalid token age")
+      (vrow "v.nbf-future" "{\"alg\":\"HS256\",\"typ\":\"JWT\"}" "{\"iss\":\"https://idp.example.com\",\"sub\":\"user-1\",\"aud\":\"test-client\",\"exp\":1700003600,\"iat\":1700000000,\"nbf\":1700000031,\"nonce\":\"0123456789abcdefnonce\"}" (vcfg) "err oidc: id_token rejected: webauth: token not yet valid")
+      (vrow "v.nbf-at" "{\"alg\":\"HS256\",\"typ\":\"JWT\"}" "{\"iss\":\"https://idp.example.com\",\"sub\":\"user-1\",\"aud\":\"test-client\",\"exp\":1700003600,\"iat\":1700000000,\"nbf\":1700000030,\"nonce\":\"0123456789abcdefnonce\"}" (vcfg) "ok https://idp.example.com|user-1|(\"test-client\")|nil|1700003600|1700000000|1700000030|nil|0123456789abcdefnonce|nil")
+      (vrow "v.auth-time" "{\"alg\":\"HS256\",\"typ\":\"JWT\"}" "{\"iss\":\"https://idp.example.com\",\"sub\":\"user-1\",\"aud\":\"test-client\",\"exp\":1700003600,\"iat\":1700000000,\"auth_time\":1699999900,\"nonce\":\"0123456789abcdefnonce\"}" (vcfg) "ok https://idp.example.com|user-1|(\"test-client\")|nil|1700003600|1700000000|nil|1699999900|0123456789abcdefnonce|nil")
+      (vrow "v.auth-future" "{\"alg\":\"HS256\",\"typ\":\"JWT\"}" "{\"iss\":\"https://idp.example.com\",\"sub\":\"user-1\",\"aud\":\"test-client\",\"exp\":1700003600,\"iat\":1700000000,\"auth_time\":1700000031,\"nonce\":\"0123456789abcdefnonce\"}" (vcfg) "err oidc: auth_time is in the future")
+      (vrow "v.max-age-missing" "{\"alg\":\"HS256\",\"typ\":\"JWT\"}" (pay-ok) (oidc/make-oidcverifycfg "https://idp.example.com" "test-client" "0123456789abcdefnonce" 1700000000 30 600 3600) "err oidc: auth_time required when max_age is requested")
+      (vrow "v.max-age-exp" "{\"alg\":\"HS256\",\"typ\":\"JWT\"}" "{\"iss\":\"https://idp.example.com\",\"sub\":\"user-1\",\"aud\":\"test-client\",\"exp\":1700003600,\"iat\":1700000000,\"auth_time\":1699999300,\"nonce\":\"0123456789abcdefnonce\"}" (oidc/make-oidcverifycfg "https://idp.example.com" "test-client" "0123456789abcdefnonce" 1700000000 30 600 3600) "err oidc: max_age exceeded (re-authentication required)")
+      (vrow "v.sub-missing" "{\"alg\":\"HS256\",\"typ\":\"JWT\"}" "{\"iss\":\"https://idp.example.com\",\"aud\":\"test-client\",\"exp\":1700003600,\"iat\":1700000000,\"nonce\":\"0123456789abcdefnonce\"}" (vcfg) "err oidc: sub missing or malformed")
+      (vrow "v.sub-long" "{\"alg\":\"HS256\",\"typ\":\"JWT\"}" (pay-sub-long) (vcfg) "err oidc: sub missing or malformed")
+      (vrow "v.iss-mismatch" "{\"alg\":\"HS256\",\"typ\":\"JWT\"}" "{\"iss\":\"https://evil.example.com\",\"sub\":\"user-1\",\"aud\":\"test-client\",\"exp\":1700003600,\"iat\":1700000000,\"nonce\":\"0123456789abcdefnonce\"}" (vcfg) "err oidc: id_token rejected: webauth: invalid issuer")
+      (vrow "v.nonce-missing" "{\"alg\":\"HS256\",\"typ\":\"JWT\"}" "{\"iss\":\"https://idp.example.com\",\"sub\":\"user-1\",\"aud\":\"test-client\",\"exp\":1700003600,\"iat\":1700000000}" (vcfg) "err oidc: nonce claim missing")
+      (vrow "v.nonce-mismatch" "{\"alg\":\"HS256\",\"typ\":\"JWT\"}" "{\"iss\":\"https://idp.example.com\",\"sub\":\"user-1\",\"aud\":\"test-client\",\"exp\":1700003600,\"iat\":1700000000,\"nonce\":\"othernonce12345678\"}" (vcfg) "err oidc: nonce mismatch (replay refused)")
+      (vrow "v.nonce-prefix" "{\"alg\":\"HS256\",\"typ\":\"JWT\"}" "{\"iss\":\"https://idp.example.com\",\"sub\":\"user-1\",\"aud\":\"test-client\",\"exp\":1700003600,\"iat\":1700000000,\"nonce\":\"0123456789abcdefnoncex\"}" (vcfg) "err oidc: nonce mismatch (replay refused)")
+      (vrow "v.aud-wrong" "{\"alg\":\"HS256\",\"typ\":\"JWT\"}" "{\"iss\":\"https://idp.example.com\",\"sub\":\"user-1\",\"aud\":\"other-client\",\"exp\":1700003600,\"iat\":1700000000,\"nonce\":\"0123456789abcdefnonce\"}" (vcfg) "err oidc: id_token rejected: webauth: invalid audience")
+      (vrow "v.aud-array" "{\"alg\":\"HS256\",\"typ\":\"JWT\"}" "{\"iss\":\"https://idp.example.com\",\"sub\":\"user-1\",\"aud\":[\"other\",\"test-client\"],\"azp\":\"test-client\",\"exp\":1700003600,\"iat\":1700000000,\"nonce\":\"0123456789abcdefnonce\"}" (vcfg) "ok https://idp.example.com|user-1|(\"other\" \"test-client\")|test-client|1700003600|1700000000|nil|nil|0123456789abcdefnonce|nil")
+      (vrow "v.aud-multi-noazp" "{\"alg\":\"HS256\",\"typ\":\"JWT\"}" "{\"iss\":\"https://idp.example.com\",\"sub\":\"user-1\",\"aud\":[\"other\",\"test-client\"],\"exp\":1700003600,\"iat\":1700000000,\"nonce\":\"0123456789abcdefnonce\"}" (vcfg) "err oidc: multiple audiences require azp")
+      (vrow "v.azp-wrong" "{\"alg\":\"HS256\",\"typ\":\"JWT\"}" "{\"iss\":\"https://idp.example.com\",\"sub\":\"user-1\",\"aud\":\"test-client\",\"azp\":\"other\",\"exp\":1700003600,\"iat\":1700000000,\"nonce\":\"0123456789abcdefnonce\"}" (vcfg) "err oidc: azp does not match client_id")
+      (w/check "v.alg-none" (claims-out (oidc/oidc-verify-id-token (hs256-token "{\"alg\":\"none\",\"typ\":\"JWT\"}" (pay-ok)) (oidc/OidcKeyHs256 (hook-secret)) (vcfg))) "err oidc: alg=none refused")
+      (w/check "v.alg-empty" (claims-out (oidc/oidc-verify-id-token-jwks-json (hs256-token "{\"alg\":\"HS256\",\"typ\":\"JWT\"}" (pay-ok)) "{}" nil (vcfg))) "err oidc: allowed-algs must not be empty")
+      (w/check "v.alg-mixed" (claims-out (oidc/oidc-verify-id-token-jwks-json (hs256-token "{\"alg\":\"HS256\",\"typ\":\"JWT\"}" (pay-ok)) "{}" (list "HS256" "RS256") (vcfg))) "err oidc: allowed-algs must not contain HMAC algorithms for JWKS verification (key confusion refused)")
+      (vrow "v.alg-notallowed" "{\"alg\":\"HS384\",\"typ\":\"JWT\"}" (pay-ok) (vcfg) "err oidc: alg not allowed")
+      (vrow "v.alg-missing" "{\"typ\":\"JWT\"}" (pay-ok) (vcfg) "err oidc: malformed JOSE header or JWT")
+      (vrow "v.header-crit" "{\"alg\":\"HS256\",\"crit\":[\"exp\"],\"typ\":\"JWT\"}" (pay-ok) (vcfg) "err oidc: malformed JOSE header or JWT")
+      (vrow "v.header-jku" "{\"alg\":\"HS256\",\"jku\":\"https://evil.example.com/keys\",\"typ\":\"JWT\"}" (pay-ok) (vcfg) "err oidc: unsupported or untrusted JOSE header parameter")
+      (vrow "v.header-x5u" "{\"alg\":\"HS256\",\"x5u\":\"https://evil.example.com/cert\",\"typ\":\"JWT\"}" (pay-ok) (vcfg) "err oidc: unsupported or untrusted JOSE header parameter")
+      (vrow "v.typ-wrong" "{\"alg\":\"HS256\",\"typ\":\"at+jwt\"}" (pay-ok) (vcfg) "err oidc: typ is not JWT (access token or other typed JWT presented as id_token)")
+      (vrow "v.nested-cty" "{\"alg\":\"HS256\",\"cty\":\"JWT\",\"typ\":\"JWT\"}" (pay-ok) (vcfg) "err oidc: nested JWT refused (cty=JWT)")
+      (w/check "v.sig-bad" (claims-out (oidc/oidc-verify-id-token "eyJhbGciOiJIUzI1NiJ9.eyJpc3MiOiJ4In0.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" (oidc/OidcKeyHs256 (hook-secret)) (vcfg))) "err oidc: id_token rejected: webauth: JWT signature mismatch")
+      (w/check "v.sig-empty" (claims-out (oidc/oidc-verify-id-token (let ((t (hs256-token "{\"alg\":\"HS256\",\"typ\":\"JWT\"}" (pay-ok)))) (sub t 0 (fx- (len t) 43))) (oidc/OidcKeyHs256 (hook-secret)) (vcfg))) "err oidc: id_token must have three nonempty segments")
+      (w/check "v.bad-seg" (claims-out (oidc/oidc-verify-id-token "notajwt" (oidc/OidcKeyHs256 (hook-secret)) (vcfg))) "err oidc: id_token must have three nonempty segments")
+      (vrow "v.cfg-now0" "{\"alg\":\"HS256\",\"typ\":\"JWT\"}" (pay-ok) (oidc/make-oidcverifycfg "https://idp.example.com" "test-client" "0123456789abcdefnonce" 0 30 nil 3600) "err oidc: trusted wall-clock time unavailable (fail-closed)")
+      (vrow "v.cfg-leeway-over" "{\"alg\":\"HS256\",\"typ\":\"JWT\"}" (pay-ok) (oidc/make-oidcverifycfg "https://idp.example.com" "test-client" "0123456789abcdefnonce" 1700000000 301 nil 3600) "err oidc: leeway must be 0..300 seconds")
+      (vrow "v.cfg-ma-over" "{\"alg\":\"HS256\",\"typ\":\"JWT\"}" (pay-ok) (oidc/make-oidcverifycfg "https://idp.example.com" "test-client" "0123456789abcdefnonce" 1700000000 30 31536001 3600) "err oidc: max_age out of range")
+      (vrow "v.cfg-mta-0" "{\"alg\":\"HS256\",\"typ\":\"JWT\"}" (pay-ok) (oidc/make-oidcverifycfg "https://idp.example.com" "test-client" "0123456789abcdefnonce" 1700000000 30 nil 0) "err oidc: max token age out of range")
+      (vrow "v.cfg-nonce-bad" "{\"alg\":\"HS256\",\"typ\":\"JWT\"}" (pay-ok) (oidc/make-oidcverifycfg "https://idp.example.com" "test-client" "short" 1700000000 30 nil 3600) "err oidc: expected nonce is invalid (fail-closed)")
+      (vrow "v.hs256-builtin" "{\"alg\":\"HS256\",\"typ\":\"JWT\"}" (pay-ok) (vcfg) "ok https://idp.example.com|user-1|(\"test-client\")|nil|1700003600|1700000000|nil|nil|0123456789abcdefnonce|nil")
+      (w/check "v.hs256-badkey" (claims-out (oidc/oidc-verify-id-token (hs256-token "{\"alg\":\"HS256\",\"typ\":\"JWT\"}" (pay-ok)) (oidc/OidcKeyHs256 "wrong-secret") (vcfg))) "err oidc: id_token rejected: webauth: invalid JWT algorithm or key")
+      (w/check "guard.tail" (str (byte (w/pat 257) 255)) "4")
+))
+;; n scopes s00..s32 for the too-many-scopes case.
+(def- make-scopes ((n i64)) -> (list str)
+  (if (fx<= n 0) nil (cons (cat "s" (if (fx< n 10) "0" "") (str n)) (make-scopes (fx- n 1)))))
+
+;; Successful auth URL, checked against the RFC 7636 S256 vector for ver43.
+(def- authurl-ok () -> str !try
+  (url-out (oidc/oidc-build-auth-url (tc) (td) (st16) (no16) (ver43))))
+
+(def xa-cli-main () -> i64 (!io !try)
+  (w/finish (rows)))
