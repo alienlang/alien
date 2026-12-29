@@ -1,0 +1,437 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
+;;; Win64 versus Linux bit-for-bit parity for two checked modules:
+;;; snappy_checked raw plus framing plus canonical encoder, and
+;;; sqlite_checked header plus Page-1 B-tree plus canonical empty page.
+;;; Fixtures import the live lib sources and print strict LABEL=VALUE rows
+;;; with exact digests. Expected values come from Python (CRC32C, FNV-1a 32,
+;;; framing and page encoders, error-code rules), which shares no code with
+;;; these modules and is not needed to run this suite.
+;;; Covered (Linux -O1 fixtures, git diff lib 0):
+;;;   - All 14 snappy exports across 107 rows and all 11 sqlite exports across
+;;;     84 rows, each VALUE with hex or FNV-1a 32 plus all-slot digests, meta
+;;;     filled beforehand, full guard checks, non-zero write positions and exact
+;;;     capacity boundaries.
+;;;   - Snappy flags 0 and 15 accepted, -1 and 16 refused; magic at offsets 0,
+;;;     2 and 5 with short and OOB ends; CRC and mask vectors; sizes 0, 1,
+;;;     65536, 65537, max and over; checks exact 23 accepted and 22 refused
+;;;     plus bad write position; encoders for hello, empty, non-zero position,
+;;;     70000-byte multi-chunk and refused untouched; raw empty, literal,
+;;;     extended literal, 5-byte varint, varint 15 exact boundaries with large
+;;;     cap, cut varint, copy1 ok with offset equal to decoded position,
+;;;     copy1/2/4 valid, offset zero, out-of-range (first refused offset 2),
+;;;     truncated, copy1/2/4 over-declared beyond declared length,
+;;;     length-mismatch, trailing and cap 5 exact; framing empty, uncompressed
+;;;     exact 5 and under 4, CRC-ok and bad, skippable, reserved, compressed
+;;;     short 3/4/5, header and body truncation, bad flags, chunk exact 2 and
+;;;     cap 1, total cap both sides, repeat ID, compressed ok and over at
+;;;     65537 under large total, 21-byte compressed 65536 limit witness,
+;;;     multi-chunk running total across two compressed chunks with distinct
+;;;     bytes, uncompressed 65536 accepted and 65537 refused, max-chunks 0,
+;;;     1, 1000000 and 1000001, direct validate and valid predicates.
+;;;   - Sqlite flags 0 and 15 accepted, -1 and 16 refused; all 8 page sizes
+;;;     plus 511, 4095, 65537 invalid; checks ok, small, bad pagesize, bad
+;;;     write position, non-zero position ok and small; empty pages at 512,
+;;;     2048, 4096 and 65536 plus non-zero position and refused untouched;
+;;;     magic full, 99 refused and 100 accepted, short 15 and offset 2;
+;;;     metadata and messages; base pages at 512, 4096 and 65536; bad magic,
+;;;     bad pagesize, usable 479 isolated refused and 480 accepted, WAL bad
+;;;     and ok, fraction, schema, encoding, enc0 with schema0, dbpages,
+;;;     page1 type, frag 60 accepted and 61 refused, page caps 511, 512,
+;;;     4095, 65536 and 65537, pages 1073741824 and cells -1 refused plus
+;;;     real 2-page and 1-cell caps, page count equal to cap accepted,
+;;;     trailing forbid with exact length, interior 2 valid and 1 and 3 refused,
+;;;     cell page 512 with one cell and two freeblocks good, overlapping -10
+;;;     and bad pointer -9, bitmap filled beforehand with all bits set, direct
+;;;     validate-into, bad flags and valid predicates.
+;;; Not covered:
+;;;   - Proof requires gates in tail loops are not enforced at runtime without
+;;;     contract checks, so no row can distinguish them.
+;;;   - Undersized metadata dispatch with short vectors below 10 slots for
+;;;     snappy and below 10 and 2058 slots for sqlite is not exercised, so
+;;;     those early -1 branches are not distinguished.
+;;;   - Snappy compressed chunk decoding to exactly 65536 bytes with valid tags
+;;;     and very large raw blocks above 76490 bytes need large generated payloads
+;;;     beyond the small hex fixtures here; the 21-byte witness covers only the
+;;;     65536 varint limit (-7), not a successful 65536 decode.
+;;;   - Sqlite freeblock cycle, gap below 4, self-cycle and freelist pair
+;;;     scans beyond the single valid two-block chain and single invalid
+;;;     pointer cases remain undistinguished.
+;;;   - Snappy short-header vs body check: short-header versus body truncation
+;;;     both return -3 with no row that distinguishes the two branches.
+;;;   - Snappy literal one too long and long literal bounds beyond the existing
+;;;     truncated and over-declared inline cases remain undistinguished.
+;;;   - Snappy chunk len 3/4 for other chunk kinds beyond the tested compressed
+;;;     short 3/4 and reserved type 127 beyond the tested type 2 remain
+;;;     undistinguished.
+;;;   - Sqlite read version, bytes 22/23, encodings beyond the tested bad encoding
+;;;     and enc0 with schema0, reserved bytes under strict zero, and freelist
+;;;     pair scans remain undistinguished.
+;;;   - Sqlite upper cell bound (usable - 4) and overlap past first byte remain
+;;;     undistinguished beyond the tested lower bound and start offset overlap.
+;;;   - This Not covered list names known gaps and may not be exhaustive.
+;;; Usage: build/alien-run --lib-dir lib --lib-dir tests/multi_target
+;;;   tests/multi_target/win64_parity_ext/win64_checked_snappy_sqlite_parity_test.aln [--no-skip]
+;;; Leave WINEPREFIX unset so the harness owns and cleans up its private
+;;; Wine prefix. With no Windows tools the suite still checks all Linux
+;;; rows and skips only Windows work.
+
+(import mt_test_helpers :only (tally3-check))
+(import pe :as pe)
+(import result :as res)
+(import sh :as sh)
+(import str :as s)
+(import win64_parity_harness :as h)
+
+;; Programs of this suite.
+(def- programs () -> (list str) (list "snappy_fix" "sqlite_fix"))
+
+;; Independent expected rows for snappy_fix (Python oracle, not imported by the fixture).
+(def- snappy-rows () -> (list (pair str str))
+  (list
+(cons "snappy.flags.0" "1")
+(cons "snappy.flags.15" "1")
+(cons "snappy.flags.neg1" "0")
+(cons "snappy.flags.16" "0")
+(cons "snappy.flags.1" "1")
+(cons "snappy.flags.8" "1")
+(cons "snappy.magic.good" "1")
+(cons "snappy.magic.bad-byte" "0")
+(cons "snappy.magic.short" "0")
+(cons "snappy.magic.oob-end" "0")
+(cons "snappy.magic.pos2" "1")
+(cons "snappy.magic.pos5" "1")
+(cons "snappy.magic.pos2-short" "0")
+(cons "snappy.crc.123456789" "3808858755")
+(cons "snappy.crc.empty" "0")
+(cons "snappy.crc.oob" "-1")
+(cons "snappy.mask.0" "2726488792")
+(cons "snappy.mask.crc" "3347755237")
+(cons "snappy.meta.len" "10")
+(cons "snappy.meta.rc-new" "-1")
+(cons "snappy.err.neg12" "snappy: encoder destination buffer too small")
+(cons "snappy.err.zero" "snappy: ok")
+(cons "snappy.err.neg1" "snappy: bad args, bounds, flags, caps, or undersized meta")
+(cons "snappy.size.0" "10")
+(cons "snappy.size.1" "19")
+(cons "snappy.size.65536" "65554")
+(cons "snappy.size.65537" "65563")
+(cons "snappy.size.neg1" "-1")
+(cons "snappy.size.max" "67117066")
+(cons "snappy.size.over" "-1")
+(cons "snappy.check.ok" "23")
+(cons "snappy.check.small" "-12")
+(cons "snappy.check.bad" "-1")
+(cons "snappy.check.wp-bad" "-1")
+(cons "snappy.enc.hello" "23:ff060000734e6150705901090000bb1f1c1968656c6c6f:1225457588:guard-ok")
+(cons "snappy.enc.empty" "10:ff060000734e61507059:22053735:guard-ok")
+(cons "snappy.enc.hello-wp" "23:ff060000734e6150705901090000bb1f1c1968656c6c6f:1225457588:guard-ok")
+(cons "snappy.enc.multichunk" "70026:4179886290:guard-ok")
+(cons "snappy.enc.refused" "-12:sz23:untouched")
+(cons "snappy.raw.empty" "1:0:0:1:1:1:0:0:0:0:84696351")
+(cons "snappy.raw.a" "3:0:1:1:1:1:0:0:0:1:3435782463")
+(cons "snappy.raw.hello" "7:0:5:1:1:1:0:0:0:1:2393341128")
+(cons "snappy.raw.cap-under" "-4:-1:-1:-1:-1:-1:-1:-1:-1:-1:2393341128")
+(cons "snappy.raw.varint-long" "-4:-1:-1:-1:-1:-1:-1:-1:-1:-1:3056713359")
+(cons "snappy.raw.varint-over16" "-4:-1:-1:-1:-1:-1:-1:-1:-1:-1:4259979277")
+(cons "snappy.raw.varint-15" "-5:-1:-1:-1:-1:-1:-1:-1:-1:-1:471739050")
+(cons "snappy.raw.varint-15-alone" "-7:-1:-1:-1:-1:-1:-1:-1:-1:-1:993066222")
+(cons "snappy.raw.varint-cut" "-4:-1:-1:-1:-1:-1:-1:-1:-1:-1:2232128415")
+(cons "snappy.raw.lit-trunc" "-5:-1:-1:-1:-1:-1:-1:-1:-1:-1:1667910896")
+(cons "snappy.raw.lit-over" "-5:-1:-1:-1:-1:-1:-1:-1:-1:-1:2697802467")
+(cons "snappy.raw.copy-zero" "-6:-1:-1:-1:-1:-1:-1:-1:-1:-1:909242793")
+(cons "snappy.raw.copy-oob" "-6:-1:-1:-1:-1:-1:-1:-1:-1:-1:3023124493")
+(cons "snappy.raw.copy1-ok" "5:0:5:1:1:1:0:0:0:2:285462773")
+(cons "snappy.raw.copy1-off0" "-6:-1:-1:-1:-1:-1:-1:-1:-1:-1:268685154")
+(cons "snappy.raw.copy1-trunc" "-6:-1:-1:-1:-1:-1:-1:-1:-1:-1:623098073")
+(cons "snappy.raw.copy1-over" "-6:-1:-1:-1:-1:-1:-1:-1:-1:-1:2537310542")
+(cons "snappy.raw.copy2-ok" "7:0:5:1:1:1:0:0:0:2:3422557189")
+(cons "snappy.raw.copy2-off0" "-6:-1:-1:-1:-1:-1:-1:-1:-1:-1:402983127")
+(cons "snappy.raw.copy2-oob" "-6:-1:-1:-1:-1:-1:-1:-1:-1:-1:2784860572")
+(cons "snappy.raw.copy2-trunc" "-6:-1:-1:-1:-1:-1:-1:-1:-1:-1:3312022279")
+(cons "snappy.raw.copy2-over" "-6:-1:-1:-1:-1:-1:-1:-1:-1:-1:3791543650")
+(cons "snappy.raw.copy4-ok" "9:0:5:1:1:1:0:0:0:2:2510703758")
+(cons "snappy.raw.copy4-off0" "-6:-1:-1:-1:-1:-1:-1:-1:-1:-1:4115517036")
+(cons "snappy.raw.copy4-oob" "-6:-1:-1:-1:-1:-1:-1:-1:-1:-1:3855780767")
+(cons "snappy.raw.copy4-trunc" "-6:-1:-1:-1:-1:-1:-1:-1:-1:-1:3566080506")
+(cons "snappy.raw.copy4-over" "-6:-1:-1:-1:-1:-1:-1:-1:-1:-1:915360945")
+(cons "snappy.raw.len-mismatch" "-7:-1:-1:-1:-1:-1:-1:-1:-1:-1:125747578")
+(cons "snappy.raw.trailing" "-7:-1:-1:-1:-1:-1:-1:-1:-1:-1:2697827885")
+(cons "snappy.raw.lit-ext" "64:0:61:1:1:1:0:0:0:1:2091055379")
+(cons "snappy.raw.varint5-ok" "7:0:1:1:1:1:0:0:0:1:2426887551")
+(cons "snappy.frame.comp-ok" "21:1:1:2:1:1:0:0:1:1:26974122")
+(cons "snappy.frame.comp-over" "-4:-1:-1:-1:-1:-1:-1:-1:-1:-1:858916913")
+(cons "snappy.frame.comp-over-under" "-4:-1:-1:-1:-1:-1:-1:-1:-1:-1:858916913")
+(cons "snappy.frame.comp-65536" "-7:-1:-1:-1:-1:-1:-1:-1:-1:-1:4057000934")
+(cons "snappy.frame.multichunk-total" "-7:-1:-1:-1:-1:-1:-1:-1:-1:-1:1376224432")
+(cons "snappy.frame.multichunk-total-ok" "32:1:2:3:2:2:0:0:1:2:1376224432")
+(cons "snappy.frame.empty-id" "10:1:0:1:0:0:0:0:1:0:22053735")
+(cons "snappy.frame.empty-forbid" "-10:-1:-1:-1:-1:-1:-1:-1:-1:-1:22053735")
+(cons "snappy.frame.uncomp-hello" "23:1:5:2:1:0:1:0:1:0:1225457588")
+(cons "snappy.frame.uncomp-cap-under" "-7:-1:-1:-1:-1:-1:-1:-1:-1:-1:1225457588")
+(cons "snappy.frame.uncomp-crc-ok" "23:1:5:2:1:0:1:0:1:0:1225457588")
+(cons "snappy.frame.uncomp-crc-bad" "-8:-1:-1:-1:-1:-1:-1:-1:-1:-1:422436599")
+(cons "snappy.frame.skip" "14:1:0:2:0:0:0:1:1:0:3263339351")
+(cons "snappy.frame.skip-forbid" "-9:-1:-1:-1:-1:-1:-1:-1:-1:-1:3263339351")
+(cons "snappy.frame.reserved" "-3:-1:-1:-1:-1:-1:-1:-1:-1:-1:202020021")
+(cons "snappy.frame.comp-short-3" "-7:-1:-1:-1:-1:-1:-1:-1:-1:-1:838225359")
+(cons "snappy.frame.comp-short-4" "-11:-1:-1:-1:-1:-1:-1:-1:-1:-1:4078949011")
+(cons "snappy.frame.comp-short-5" "19:1:0:2:1:1:0:0:1:0:185278240")
+(cons "snappy.frame.trunc-header" "-3:-1:-1:-1:-1:-1:-1:-1:-1:-1:2008996242")
+(cons "snappy.frame.trunc-body" "-3:-1:-1:-1:-1:-1:-1:-1:-1:-1:3916733197")
+(cons "snappy.frame.bad-flags" "-1:-1:-1:-1:-1:-1:-1:-1:-1:-1:22053735")
+(cons "snappy.frame.chunks-cap" "-7:-1:-1:-1:-1:-1:-1:-1:-1:-1:3263339351")
+(cons "snappy.frame.chunks-exact" "14:1:0:2:0:0:0:1:1:0:3263339351")
+(cons "snappy.frame.chunks-0" "-1:-1:-1:-1:-1:-1:-1:-1:-1:-1:22053735")
+(cons "snappy.frame.chunks-1" "10:1:0:1:0:0:0:0:1:0:22053735")
+(cons "snappy.frame.chunks-1000000" "10:1:0:1:0:0:0:0:1:0:22053735")
+(cons "snappy.frame.chunks-1000001" "-1:-1:-1:-1:-1:-1:-1:-1:-1:-1:22053735")
+(cons "snappy.frame.total-cap" "-7:-1:-1:-1:-1:-1:-1:-1:-1:-1:1225457588")
+(cons "snappy.frame.repeat-id" "-3:-1:-1:-1:-1:-1:-1:-1:-1:-1:3649715561")
+(cons "snappy.frame.repeat-id-ok" "20:1:0:2:0:0:0:0:2:0:3649715561")
+(cons "snappy.frame.uncomp-65536" "65554:1:65536:2:1:0:1:0:1:0:1933215189")
+(cons "snappy.frame.uncomp-65537" "-7:-1:-1:-1:-1:-1:-1:-1:-1:-1:1509039486")
+(cons "snappy.validate.yes" "23")
+(cons "snappy.validate.no" "-3")
+(cons "snappy.valid.yes" "1")
+(cons "snappy.valid.no" "0")
+(cons "snappy.fn.hello" "1335831723")
+))
+;; Independent expected rows for sqlite_fix (Python oracle, not imported by the fixture).
+(def- sqlite-rows () -> (list (pair str str))
+  (list
+(cons "sqlite.flags.0" "1")
+(cons "sqlite.flags.15" "1")
+(cons "sqlite.flags.neg1" "0")
+(cons "sqlite.flags.16" "0")
+(cons "sqlite.size.4096" "4096")
+(cons "sqlite.size.512" "512")
+(cons "sqlite.size.65536" "65536")
+(cons "sqlite.size.2048" "2048")
+(cons "sqlite.size.8192" "8192")
+(cons "sqlite.size.16384" "16384")
+(cons "sqlite.size.32768" "32768")
+(cons "sqlite.size.1024" "1024")
+(cons "sqlite.size.1000" "-1")
+(cons "sqlite.size.0" "-1")
+(cons "sqlite.size.511" "-1")
+(cons "sqlite.size.4095" "-1")
+(cons "sqlite.size.65537" "-1")
+(cons "sqlite.check.ok" "4096")
+(cons "sqlite.check.small" "-12")
+(cons "sqlite.check.bad-pagesize" "-1")
+(cons "sqlite.check.bad-wp" "-1")
+(cons "sqlite.check.wp-ok" "4096")
+(cons "sqlite.check.wp-small" "-12")
+(cons "sqlite.enc.4096" "4096:53514c69746520666f726d61742033001000010100402020000000010000000100000000000000000000000000000004000000000000000000000001000000000000000000000000000000000000000000000000000000000000000000000001002e76880d00000000100000000000000000000000000000:553697692:guard-ok")
+(cons "sqlite.enc.512" "512:53514c69746520666f726d61742033000200010100402020000000010000000100000000000000000000000000000004000000000000000000000001000000000000000000000000000000000000000000000000000000000000000000000001002e76880d00000000020000000000000000000000000000:1689935700:guard-ok")
+(cons "sqlite.enc.65536" "65536:53514c69746520666f726d61742033000001010100402020000000010000000100000000000000000000000000000004000000000000000000000001000000000000000000000000000000000000000000000000000000000000000000000001002e76880d00000000000000000000000000000000000000:1581956019:guard-ok")
+(cons "sqlite.enc.2048" "2048:53514c69746520666f726d61742033000800010100402020000000010000000100000000000000000000000000000004000000000000000000000001000000000000000000000000000000000000000000000000000000000000000000000001002e76880d00000000080000000000000000000000000000:1308675100:guard-ok")
+(cons "sqlite.enc.4096-wp" "4096:53514c69746520666f726d61742033001000010100402020000000010000000100000000000000000000000000000004000000000000000000000001000000000000000000000000000000000000000000000000000000000000000000000001002e76880d00000000100000000000000000000000000000:553697692:guard-ok")
+(cons "sqlite.enc.refused" "-12:untouched")
+(cons "sqlite.magic.full-yes" "1")
+(cons "sqlite.magic.full-no" "0")
+(cons "sqlite.magic.short" "0")
+(cons "sqlite.magic.99" "0")
+(cons "sqlite.magic.100" "1")
+(cons "sqlite.magic.pos2" "0")
+(cons "sqlite.meta.len" "2058")
+(cons "sqlite.meta.rc-new" "-1")
+(cons "sqlite.err.neg12" "sqlite: destination buffer too small")
+(cons "sqlite.err.zero" "sqlite: malformed")
+(cons "sqlite.err.neg1" "sqlite: bad args, bounds, flags, caps, or undersized meta")
+(cons "sqlite.validate.base-4096" "4096:4096:4096:1:1:4:13:0:4096:0:553697692")
+(cons "sqlite.validate.base-512" "512:512:512:1:1:4:13:0:512:0:1689935700")
+(cons "sqlite.validate.base-65536" "65536:65536:65536:1:1:4:13:0:65536:0:1581956019")
+(cons "sqlite.validate.bad-magic" "-2:-1:-1:-1:-1:-1:-1:-1:-1:-1:3800630777")
+(cons "sqlite.validate.bad-pagesize" "-3:-1:-1:-1:-1:-1:-1:-1:-1:-1:3897850995")
+(cons "sqlite.validate.usable-small" "-3:-1:-1:-1:-1:-1:-1:-1:-1:-1:3169741715")
+(cons "sqlite.validate.usable-at" "512:512:480:1:1:4:13:0:480:0:1262776453")
+(cons "sqlite.validate.wal-bad" "-4:-1:-1:-1:-1:-1:-1:-1:-1:-1:2207736707")
+(cons "sqlite.validate.wal-ok" "4096:4096:4096:1:1:4:13:0:4096:0:2207736707")
+(cons "sqlite.validate.bad-fraction" "-4:-1:-1:-1:-1:-1:-1:-1:-1:-1:372579749")
+(cons "sqlite.validate.bad-schema" "-5:-1:-1:-1:-1:-1:-1:-1:-1:-1:1091859599")
+(cons "sqlite.validate.bad-enc" "-5:-1:-1:-1:-1:-1:-1:-1:-1:-1:575208627")
+(cons "sqlite.validate.enc0-schema0" "4096:4096:4096:1:0:0:13:0:4096:0:2988571507")
+(cons "sqlite.validate.bad-dbpages" "-6:-1:-1:-1:-1:-1:-1:-1:-1:-1:94292193")
+(cons "sqlite.validate.bad-page1type" "-7:-1:-1:-1:-1:-1:-1:-1:-1:-1:366325261")
+(cons "sqlite.validate.bad-frag" "-7:-1:-1:-1:-1:-1:-1:-1:-1:-1:2392380315")
+(cons "sqlite.validate.frag-at60" "4096:4096:4096:1:1:4:13:0:4096:0:2435140376")
+(cons "sqlite.validate.bad-maxps" "-3:-1:-1:-1:-1:-1:-1:-1:-1:-1:553697692")
+(cons "sqlite.validate.at-maxps" "4096:4096:4096:1:1:4:13:0:4096:0:553697692")
+(cons "sqlite.validate.maxps-511" "-1:-1:-1:-1:-1:-1:-1:-1:-1:-1:1689935700")
+(cons "sqlite.validate.maxps-512" "512:512:512:1:1:4:13:0:512:0:1689935700")
+(cons "sqlite.validate.maxps-4095" "-3:-1:-1:-1:-1:-1:-1:-1:-1:-1:553697692")
+(cons "sqlite.validate.maxps-65537" "-1:-1:-1:-1:-1:-1:-1:-1:-1:-1:553697692")
+(cons "sqlite.validate.pages-over" "-1:-1:-1:-1:-1:-1:-1:-1:-1:-1:553697692")
+(cons "sqlite.validate.cells-neg" "-1:-1:-1:-1:-1:-1:-1:-1:-1:-1:553697692")
+(cons "sqlite.validate.bad-maxpages" "-6:-1:-1:-1:-1:-1:-1:-1:-1:-1:4019259617")
+(cons "sqlite.validate.maxpages-at" "4096:4096:4096:1:1:4:13:0:4096:0:553697692")
+(cons "sqlite.validate.maxpages-0" "-1:-1:-1:-1:-1:-1:-1:-1:-1:-1:553697692")
+(cons "sqlite.validate.bad-maxcells" "-1:-1:-1:-1:-1:-1:-1:-1:-1:-1:553697692")
+(cons "sqlite.validate.maxcells-0" "4096:4096:4096:1:1:4:13:0:4096:0:553697692")
+(cons "sqlite.validate.cell-cap" "-7:-1:-1:-1:-1:-1:-1:-1:-1:-1:804349019")
+(cons "sqlite.validate.interior-ok" "8192:4096:4096:2:1:4:5:0:4096:0:2218002531")
+(cons "sqlite.validate.interior-bad1" "-7:-1:-1:-1:-1:-1:-1:-1:-1:-1:2731310774")
+(cons "sqlite.validate.interior-bad3" "-7:-1:-1:-1:-1:-1:-1:-1:-1:-1:1704694288")
+(cons "sqlite.validate.trailing-forbid" "-11:-1:-1:-1:-1:-1:-1:-1:-1:-1:724576661")
+(cons "sqlite.validate.trailing-exact" "4096:4096:4096:1:1:4:13:0:4096:0:553697692")
+(cons "sqlite.validate.trailing-allow" "4096:4096:4096:1:1:4:13:0:4096:0:724576661")
+(cons "sqlite.validate.bad-flags" "-1:-1:-1:-1:-1:-1:-1:-1:-1:-1:553697692")
+(cons "sqlite.validate.cell-good" "512:512:512:1:1:4:13:1:400:0:804349019")
+(cons "sqlite.validate.cell-overlap" "-10:-1:-1:-1:-1:-1:-1:-1:-1:-1:3105029773")
+(cons "sqlite.validate.cell-badptr" "-9:-1:-1:-1:-1:-1:-1:-1:-1:-1:1995781736")
+(cons "sqlite.validate-direct.ok" "4096:553697692")
+(cons "sqlite.valid.yes" "1")
+(cons "sqlite.valid.no" "0")
+))
+;; Expected rows for one program, or nil for an unknown title.
+(def- expected-for ((title str)) -> (list (pair str str))
+  (cond ((equal title "snappy_fix") (snappy-rows))
+        ((equal title "sqlite_fix") (sqlite-rows))
+        (t nil)))
+
+;; Split text on newline without the final empty element.
+(def- split-lines ((text str)) -> (list str)
+  (let ((xs (s/split-str text "\n")))
+    (if (and (pairp xs) (equal (car (reverse xs)) "")) (reverse (cdr (reverse xs))) xs)))
+
+;; Expected rows as a label map.
+(def- want-map ((rows (list (pair str str))) (acc (map str str))) -> (map str str)
+  (if (null rows) acc (want-map (cdr rows) (put acc (car (car rows)) (cdr (car rows))))))
+
+;; True if `rows` contains a duplicate label.
+(def- has-duplicate? ((rows (list (pair str str))) (seen (map str bool))) -> bool
+  (if (null rows) nil
+    (let ((k (car (car rows))))
+      (if (has seen k) t (has-duplicate? (cdr rows) (put seen k t))))))
+
+;; Strict row walk: no duplicate, unknown, wrong, or missing labels.
+(def- check-rows-loop ((lines (list str)) (want (map str str)) (seen (map str bool)) (count i64)) -> str
+  (if (null lines)
+    (if (fx= count (map-len want)) ""
+      (cat "missing rows: got " (str count) " expected " (str (map-len want))))
+    (let* ((line (car lines))
+           (eq (string-find line "=" 0)))
+      (if (fx<= eq 0)
+        (cat "malformed row: " line)
+        (let* ((k (sub line 0 eq))
+               (v (sub line (fx+ eq 1) (len line))))
+          (cond
+            ((has seen k) (cat "duplicate row: " k))
+            ((not (has want k)) (cat "unknown row: " k))
+            ((not (equal (get-or want k "") v))
+             (cat "wrong value for " k ": got=" v " want=" (get-or want k "")))
+            (t (check-rows-loop (cdr lines) want (put seen k t) (fx+ count 1)))))))))
+
+;; The real row checker used by every build: empty string when exact.
+(def- check-rows ((text str) (want-rows (list (pair str str)))) -> str
+  (cond
+    ((has-duplicate? want-rows (map)) "duplicate row in expected table")
+    ((not (s/ends-with text "\ncomplete\n")) "missing trailing complete line")
+    (t
+     (let ((lines (split-lines (sub text 0 (fx- (len text) 9)))))
+       (check-rows-loop lines (want-map want-rows (map)) (map) 0)))))
+
+;; Negative control proving the real checker rejects dup, missing, unknown, wrong and expected-table dup rows.
+(def- row-checker-self-test? () -> bool
+  (let* ((want (list (cons "a" "1") (cons "b" "2")))
+         (want-dup (list (cons "a" "1") (cons "a" "1")))
+         (good "a=1\nb=2\ncomplete\n")
+         (dup "a=1\na=1\nb=2\ncomplete\n")
+         (miss "a=1\ncomplete\n")
+         (unk "a=1\nb=2\nc=3\ncomplete\n")
+         (wrong "a=1\nb=9\ncomplete\n"))
+    (and (equal (check-rows good want) "")
+         (s/starts-with (check-rows dup want) "duplicate row:")
+         (s/starts-with (check-rows miss want) "missing rows:")
+         (s/starts-with (check-rows unk want) "unknown row:")
+         (s/starts-with (check-rows wrong want) "wrong value for b:")
+         (s/starts-with (check-rows good want-dup) "duplicate row in expected table")
+         (not (has-duplicate? want (map)))
+         (has-duplicate? want-dup (map))
+         (not (has-duplicate? (snappy-rows) (map)))
+         (not (has-duplicate? (sqlite-rows) (map))))))
+
+;; Read lowercased DLL names without deduplicating.
+(def- import-names ((dlls (vec pe/PeImportDll)) (i i64) (acc (list str))) -> (list str)
+  (if (fx= i (len dlls)) (s/sort-strings acc)
+    (import-names dlls (fx+ i 1) (cons (string-downcase (pe/peimportdll-name (at dlls i))) acc))))
+
+;; Exact PE import list.
+(def- image-imports ((image str)) -> (list str)
+  (match (pe/pe-parse image)
+    ((res/Err _) nil)
+    ((res/Ok f) (import-names (pe/pefile-imports f) 0 nil))))
+
+;; Require exact stock runtime DLL allowlist.
+(def- check-dlls ((st (list i64)) (env h/Env) (bs (list h/Build))) -> (list i64) (!io !fs-ro !try)
+  (if (null bs) st
+    (let* ((b (car bs)) (dlls (image-imports (sh/read-file-or (h/file-of env b ".exe") "")))
+           (ok (equal dlls (list "kernel32.dll" "ws2_32.dll"))))
+      (if ok nil (print (cat "    observed imports: " (str dlls))))
+      (check-dlls (tally3-check st (cat (h/label b) " imports exactly kernel32.dll and ws2_32.dll") ok) env (cdr bs)))))
+
+;; Sequential run jobs.
+(def- jobs ((env h/Env) (bs (list h/Build)) (vars h/Vars) (runner (list str))) -> (list h/Job)
+  (if (null bs) nil
+    (let ((b (car bs)))
+      (cons (vec vars 60 (h/file-of env b ".run") (append runner (list (h/file-of env b ".exe"))))
+        (jobs env (cdr bs) vars runner)))))
+
+;; One build against its reference: strict rows, byte identity, tampering control.
+(def- check-one ((st (list i64)) (b h/Build) (run h/Run) (want str) (claim str)) -> (list i64) !io
+  (let* ((tag (h/label b))
+         (got (at run 1))
+         (s1 (h/check-run st (cat tag " runs") run))
+         (quiet (equal (at run 2) ""))
+         (row-err (if (fx= (at run 0) 0) (check-rows got (expected-for (h/title b))) "skipped"))
+         (rows-ok (and (fx= (at run 0) 0) quiet (equal row-err "")))
+         (same-ok (and rows-ok (h/same? want got)))
+         (s2 (tally3-check s1 (cat tag " matches all expected rows strictly") rows-ok))
+         (s3 (tally3-check s2 (cat tag claim) same-ok)))
+    (if (and (fx= (at run 0) 0) (not quiet)) (print (cat "    unexpected stderr: " (at run 2))) nil)
+    (if (and (fx= (at run 0) 0) (not (equal row-err ""))) (print (cat "    row error: " row-err)) nil)
+    (tally3-check s3 (cat tag " rejects all transcript tampering") (and same-ok (h/tampering-refused? got) (not (h/same? got (cat got "x")))))))
+
+;; Keep validated Linux -O1 transcripts as byte references by title.
+(def- references ((st (list i64)) (bs (list h/Build)) (rs (list h/Run)) (out (map str str)))
+  -> (pair (list i64) (map str str)) !io
+  (if (null bs) (cons st out)
+    (let* ((b (car bs)) (run (car rs)) (text (at run 1))
+           (next (check-one st b run text " gives complete known answers")))
+      (references next (cdr bs) (cdr rs) (if (fx= (nth 1 next) (nth 1 st)) (put out (h/title b) text) out)))))
+
+;; Compare each later build with its validated Linux -O1 bytes.
+(def- compare ((st (list i64)) (bs (list h/Build)) (rs (list h/Run)) (refs (map str str))) -> (list i64) !io
+  (if (null bs) st
+    (compare (check-one st (car bs) (car rs) (get-or refs (h/title (car bs)) "") " gives byte-identical complete output")
+             (cdr bs) (cdr rs) refs)))
+
+;; Link, verify the exact DLL allowlist, and run the Windows programs under Wine.
+(def- windows ((st (list i64)) (env h/Env) (tools h/Tools) (bs (list h/Build)) (refs (map str str)))
+  -> (list i64) (!io !fs-ro !exec !actors !try)
+  (if (or (fx> (nth 1 st) 0) (not (equal (h/tools-no-linker tools) ""))) st
+    (let ((linked (check-dlls (h/link-all st env bs tools) env bs)))
+      (if (or (fx> (nth 1 linked) 0) (not (equal (h/tools-no-runner tools) ""))) linked
+        (compare linked bs (h/run-files env 1 (jobs env bs (h/wine-vars env tools) (list (h/tools-runner tools)))) refs)))))
+
+;; Compile all four variants and compare byte identity on every build.
+(def- suite ((env h/Env) (tools h/Tools)) -> (list i64) (!io !fs !fs-ro !exec !actors !try)
+  (let* ((s0 (tally3-check (list 0 0 0) "strict row checker rejects dup/missing/unknown/wrong rows" (row-checker-self-test?)))
+         (names (programs))
+         (l1 (h/builds names "-O1" nil)) (l2 (h/builds names "-O2" nil))
+         (wins (append (h/builds names "-O1" t) (h/builds names "-O2" t)))
+         (all (append l1 (append l2 wins)))
+         (fix "tests/multi_target/fixtures/win64_checked_snappy_sqlite_parity")
+         (built (h/check-compiled s0 env all (h/compile-all env fix all))))
+    (if (fx> (nth 1 built) 0) built
+      (let* ((ref (references built l1 (h/run-files env 1 (jobs env l1 nil nil)) (map)))
+             (native (compare (car ref) l2 (h/run-files env 1 (jobs env l2 nil nil)) (cdr ref))))
+        (windows native env tools wins (cdr ref))))))
+
+;; Refuse a caller-owned WINEPREFIX only after usage is valid, so bad usage reports usage first.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (let ((args (cdr (sys-argv))))
+    (if (and (or (null args) (equal args (list "--no-skip"))) (not (equal (sh/getenv-or "WINEPREFIX" "") "")))
+      (progn (print-err "[FAIL] win64_checked_snappy_sqlite_parity: unset WINEPREFIX for private Wine cleanup") 1)
+      (h/suite-main "win64_checked_snappy_sqlite_parity" args 520 suite))))
