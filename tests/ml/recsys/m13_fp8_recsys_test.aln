@@ -25,6 +25,13 @@
   (let ((i (string-find txt s pos)))
     (if (fx< i 0) n (count txt s (fx+ i (len s)) (fx+ n 1)))))
 
+;; Linker assignments for the signature marks that object bytes o name, from position i.
+(def- leaf-signatures ((o str) (i i64) (acc str)) -> str
+  (let ((k (string-find o "xa_leafsig_" i)))
+    (if (fx< k 0) acc
+      (let ((e (string-find o (bytes-byte 0) k)))
+        (leaf-signatures o e (cat acc (sub o k e) " = 0;\n"))))))
+
 ;; Assembles the daemon's extracted PTX unchanged, with an explicit architecture.
 (def- certify ((ptxas str) (dir str) (kind str) (ptx str) (arch str) (entries i64)) -> bool (!io !exec)
   (let* ((out (sh/path-join dir (cat kind "-" arch ".cubin")))
@@ -42,69 +49,142 @@
       (certify-targets ptxas dir kind ptx (cdr archs) entries))))
 
 ;; Verifies the portable kernels on Ampere through Blackwell and the native kernels on Ada and later.
-(def- certify-module ((ptxas str) (bin str) (dir str) (kind str) (archs (list str))) -> bool (!io !fs !exec !try)
-  (let* ((r (sh/exec-cmd (list bin kind) ""))
-         (_r (check (fx= (at r 0) 0) (at r 2)))
-         (ptx (at r 1))
-         (file (sh/path-join dir (cat kind ".ptx")))
-         (_w (sh/write-atomic file ptx 384))
+(def- certify-module ((ptxas str) (ptxfile str) (dir str) (kind str) (archs (list str))) -> bool (!io !fs !exec !try)
+  (let* ((ptx (read-file ptxfile))
          (entries (count ptx ".visible .entry" 0 0)))
-    (certify-targets ptxas dir kind file archs entries)))
+    (certify-targets ptxas dir kind ptxfile archs entries)))
 
-;; Razor-thin C header-export shim exposing static inline rt_fp8_* helpers and PTX macros.
-(def- fp8-shim-src () -> str
-  (cat "#include \"rt_common.h\"\n"
-       "#include \"rt_cuda_fp8_ptx.h\"\n"
-       "#define RT_CUDA_PLAN_OPS_PTX_ONLY 1\n"
-       "#include \"rt_cuda_plan_ops.h\"\n"
-       "#include <fenv.h>\n"
-       "double fp8_shim_decode(uint32_t c) { return (double)rt_fp8_decode((uint8_t)c); }\n"
-       "uint32_t fp8_shim_decode_bits(uint32_t c) { float f = rt_fp8_decode((uint8_t)c); uint32_t u; memcpy(&u, &f, 4); return u; }\n"
-       "uint32_t fp8_shim_encode(double v) { int64_t r; memcpy(&r, &v, sizeof(r)); "
-       "return (uint32_t)(uint8_t)fp8_as_encode_f64_bits(r); }\n"
-       "void fp8_shim_pack_row(const float *x, int64_t n, uint8_t *q, float *s) { rt_fp8_pack_row(x, n, q, s); }\n"
-       "int32_t fp8_shim_native_ok(const char *env, int32_t arch, int32_t cap) { return rt_fp8_native_allowed(env, arch, cap != 0) ? 1 : 0; }\n"
-       "int32_t fp8_shim_set_round(int32_t m) { return fesetround(m == 1 ? FE_UPWARD : m == 2 ? FE_DOWNWARD : FE_TONEAREST); }\n"
-       "int32_t fp8_shim_dump_ptx(int32_t k) {\n"
-       "  const char *s = k == 0 ? RT_CUDA_PLAN_RECSYS_PTX : k == 1 ? RT_CUDA_FP8_PTX : RT_CUDA_FP8_NATIVE_PTX;\n"
-       "  return fputs(s, stdout) < 0 ? 1 : 0;\n"
-       "}\n"))
+;; End of the C literal opening at i, just past its closing quote.
+(def- literal-end ((pre str) (i i64) (n i64)) -> i64
+  (let ((j (fx+ i 1)))
+    (cond
+      ((fx>= j n) (error "header PTX: unterminated string"))
+      ((fx= (byte pre j) 34) (fx+ j 1))
+      ((fx= (byte pre j) 92) (literal-end pre (fx+ j 1) n))
+      (t (literal-end pre j n)))))
 
-;; Runs every byte and every midpoint through the Pure-Alien codec driver, then verifies its CUDA consumers.
+;; Decodes the literal body from opening i to after closing end into sb.
+(def- decode-body ((pre str) (i i64) (end i64) (sb !strbuf)) -> !strbuf
+  (let ((j (fx+ i 1)))
+    (cond
+      ((fx>= j (fx- end 1)) sb)
+      ((fx= (byte pre j) 92)
+       (let ((c (byte pre (fx+ j 1))))
+         (cond
+           ((fx= c 110) (decode-body pre (fx+ j 1) end (strbuf-push-byte! sb 10)))
+           ((fx= c 34) (decode-body pre (fx+ j 1) end (strbuf-push-byte! sb 34)))
+           ((fx= c 92) (decode-body pre (fx+ j 1) end (strbuf-push-byte! sb 92)))
+           (t (error "header PTX: unknown escape")))))
+      (t (decode-body pre j end (strbuf-push-byte! sb (byte pre j)))))))
+
+;; Collects literals from i into sb until the terminator.
+(def- collect-ptx ((pre str) (i i64) (n i64) (sb !strbuf)) -> str
+  (cond
+    ((fx>= i n) (error "header PTX: missing terminator"))
+    ((fx= (byte pre i) 59) (strbuf-to-str sb))
+    ((fx= (byte pre i) 34)
+     (let* ((next (literal-end pre i n))
+            ((sb1 !strbuf) (decode-body pre i next sb)))
+       (collect-ptx pre next n sb1)))
+    (t (collect-ptx pre (fx+ i 1) n sb))))
+
+;; Extracts sym PTX from preprocessed text.
+(def- extract-ptx ((pre str) (sym str)) -> str
+  (let* ((p (string-find pre sym 0)) (n (len pre)))
+    (if (fx< p 0) (error (cat "header PTX: missing " sym))
+      (collect-ptx pre (fx+ p (len sym)) n (strbuf-new 8388608)))))
+
+;; Certifies the actual generated header PTX with direct checks of the real headers.
+(def- certify-header-ptx ((cc str) (pdir str)) -> bool (!io !fs !fs-ro !exec)
+  (let* ((plan-syn (sh/exec-cmd (list cc "-std=c11" "-fsyntax-only" "-I." "-Iext/ml" (cat "-I" pdir)
+                                     "-DALIEN_ML_HAVE_W2H_LEAVES" "-DALIEN_ML_HAVE_CUDA_RECSYS_FAST_LEAVES"
+                                     "-DALIEN_ML_HAVE_GENERATED_PTX" "-DRT_CUDA_PLAN_OPS_PTX_ONLY=1"
+                                     "ext/ml/rt_cuda_plan_ops.h") ""))
+         (_plan (check (fx= (at plan-syn 0) 0) (cat "syntax rt_cuda_plan_ops.h: " (at plan-syn 2))))
+         (fp8-syn (sh/exec-cmd (list cc "-std=c11" "-fsyntax-only" "-I." "-Iext/ml" (cat "-I" pdir)
+                                     "-DALIEN_ML_HAVE_W2H_LEAVES" "-DALIEN_ML_HAVE_GENERATED_PTX" "-DRT_FP8_DECODE_ONLY=1"
+                                     "-include" "ext/ml/rt_common.h" "ext/ml/rt_cuda_fp8_ptx.h") ""))
+         (_fp8 (check (fx= (at fp8-syn 0) 0) (cat "syntax rt_cuda_fp8_ptx.h: " (at fp8-syn 2))))
+         (plan-pre-f (sh/path-join pdir "plan_pre.txt"))
+         (plan-pre (sh/exec-cmd (list cc "-E" "-std=c11" "-I." "-Iext/ml" (cat "-I" pdir)
+                                     "-DALIEN_ML_HAVE_W2H_LEAVES" "-DALIEN_ML_HAVE_CUDA_RECSYS_FAST_LEAVES"
+                                     "-DALIEN_ML_HAVE_GENERATED_PTX" "-DRT_CUDA_PLAN_OPS_PTX_ONLY=1"
+                                     "-include" "ext/ml/rt_common.h" "ext/ml/rt_cuda_plan_ops.h" "-o" plan-pre-f) ""))
+         (_plan-pre (check (fx= (at plan-pre 0) 0) (cat "preprocess rt_cuda_plan_ops.h: " (at plan-pre 2))))
+         (fp8-pre-f (sh/path-join pdir "fp8_pre.txt"))
+         (fp8-pre (sh/exec-cmd (list cc "-E" "-std=c11" "-I." "-Iext/ml" (cat "-I" pdir)
+                                     "-DALIEN_ML_HAVE_W2H_LEAVES" "-DALIEN_ML_HAVE_GENERATED_PTX" "-DRT_FP8_DECODE_ONLY=1"
+                                     "-include" "ext/ml/rt_common.h" "ext/ml/rt_cuda_fp8_ptx.h" "-o" fp8-pre-f) ""))
+         (_fp8-pre (check (fx= (at fp8-pre 0) 0) (cat "preprocess rt_cuda_fp8_ptx.h: " (at fp8-pre 2))))
+         (hdr-tbe (extract-ptx (read-file plan-pre-f) "RT_CUDA_PLAN_RECSYS_PTX"))
+         (hdr-q (extract-ptx (read-file fp8-pre-f) "RT_CUDA_FP8_PTX"))
+         (hdr-n (extract-ptx (read-file fp8-pre-f) "RT_CUDA_FP8_NATIVE_PTX"))
+         (_eq1 (check (equal hdr-tbe (read-file (sh/path-join pdir "tbe.ptx")))
+                      "header RT_CUDA_PLAN_RECSYS_PTX byte-equality vs registry plan_recsys"))
+         (_eq2 (check (equal hdr-q (read-file (sh/path-join pdir "qgemm.ptx")))
+                      "header RT_CUDA_FP8_PTX byte-equality vs registry fp8_qgemm"))
+         (_eq3 (check (equal hdr-n (read-file (sh/path-join pdir "native.ptx")))
+                      "header RT_CUDA_FP8_NATIVE_PTX byte-equality vs registry fp8_qgemm_native")))
+    (print "[PASS] FP8 header PTX syntax checks and byte-equality vs registry (plan_recsys, fp8_qgemm, fp8_qgemm_native)")
+    t))
+
+;; Builds the pure codec driver against the live header helpers, then certifies PTX from the emitter registry.
 (def- codec-and-ptx ((cc str) (dir str)) -> bool (!io !fs !fs-ro !exec !try)
   (let* ((ar (let ((w (if (sh/exec-p "build/alien-run") "build/alien-run" (sh/which "alien-run")))) (if (stringp w) w (error "alien-run not found"))))
          (al (let ((w (if (sh/exec-p "build/alien") "build/alien" (sh/which "alien")))) (if (stringp w) w (error "alien not found"))))
          (pdir (sh/realpath dir))
-         (ov (sh/exec-env (list (cons "TMPDIR" pdir))
-                          (list ar "--lib-dir" "lib" "--lib-dir" "ext/ml/kernels" "ext/ml/kernels/emit_ml_ptx.aln"
-                                "--out-dir" pdir "--only" "plan-ops") ""))
-         (_ov (check (fx= (at ov 0) 0) (cat "emit plan-ops PTX overlay: " (at ov 2))))
-         (ov2 (sh/exec-env (list (cons "TMPDIR" pdir))
+         (dump (sh/exec-cmd (list ar "--lib-dir" "lib" "--lib-dir" "ext/ml/kernels" "--lib-dir" "ext/ml/rt_aln/cuda"
+                                  "tests/ml/recsys/fp8_ptx_dump.aln" pdir) ""))
+         (_dump (check (fx= (at dump 0) 0) (cat "emit FP8 PTX modules: " (at dump 2))))
+         (header-o (sh/path-join pdir "fp8_header.o"))
+         (hoc (sh/exec-env (list (cons "TMPDIR" pdir))
                            (list ar "--lib-dir" "lib" "--lib-dir" "ext/ml/kernels" "ext/ml/kernels/emit_ml_ptx.aln"
-                                 "--out-dir" pdir "--only" "fp8-qgemm") ""))
-         (_ov2 (check (fx= (at ov2 0) 0) (cat "emit fp8-qgemm PTX overlay: " (at ov2 2))))
-         (shim-c (sh/path-join pdir "fp8_shim.c"))
-         (drv-o (sh/path-join pdir "m13_fp8_codec.o"))
+                                 "--out-dir" pdir "--only" "plan-ops") ""))
+         (_hoc (check (fx= (at hoc 0) 0) (cat "emit plan-ops PTX overlay: " (at hoc 2))))
+         (hoc2 (sh/exec-env (list (cons "TMPDIR" pdir))
+                            (list ar "--lib-dir" "lib" "--lib-dir" "ext/ml/kernels" "ext/ml/kernels/emit_ml_ptx.aln"
+                                  "--out-dir" pdir "--only" "fp8-qgemm") ""))
+         (_hoc2 (check (fx= (at hoc2 0) 0) (cat "emit fp8-qgemm PTX overlay: " (at hoc2 2))))
+         (_hdrptx (certify-header-ptx cc pdir))
+         (drv-o (sh/path-join pdir "fp8_codec_pure.o"))
+         (sym-o (sh/path-join pdir "fp8_symbols.o"))
+         (bridge-o (sh/path-join pdir "fp8_encode_bridge.o"))
          (w2-flags (rtb/w2-leaf-flags "." pdir))
          (bin (sh/path-join pdir "codec"))
-         (_ws (sh/write-atomic shim-c (fp8-shim-src) 384))
-         (ab (sh/exec-cmd (list al "-O2" "--lib-dir" "lib" "--file" "tests/ml/fixtures/m13_fp8_codec.aln"
-                                "--out-obj" drv-o) ""))
-         (_ab (check (fx= (at ab 0) 0) (cat "compile m13_fp8_codec.aln: " (at ab 2))))
+         (hcomp (sh/exec-cmd (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-Wno-unused-function"
+                                   "-DALIEN_ML_HAVE_W2C_LEAVES" "-Dstatic=" "-Dinline=" "-ffunction-sections"
+                                   "-Drt_fp8_decode=fp8pure_decode" "-Drt_fp8_pack_row=fp8pure_pack_row"
+                                   "-Drt_fp8_native_allowed=fp8pure_native_allowed"
+                                   "-Iext/ml" "-I." "-x" "c" "-c" "ext/ml/rt_fp8.h" "-o" header-o) ""))
+         (_hcomp (check (fx= (at hcomp 0) 0) (cat "compile rt_fp8.h header object: " (at hcomp 2))))
+         (ab (sh/exec-cmd (list al "-O2" "--lib-dir" "lib" "--lib-dir" "tests/ml/recsys"
+                                "--file" "tests/ml/recsys/fp8_codec_pure.aln" "--out-obj" drv-o) ""))
+         (_ab (check (fx= (at ab 0) 0) (cat "compile fp8_codec_pure.aln: " (at ab 2))))
+         (sb (sh/exec-cmd (list al "--allow-extern-c" "--file" "tests/ml/recsys/fp8_symbols.als" "--out-obj" sym-o) ""))
+         (_sb (check (fx= (at sb 0) 0) (cat "compile fp8_symbols.als: " (at sb 2))))
+         (bb (sh/exec-cmd (list al "--allow-extern-c" "--file" "tests/ml/recsys/fp8_encode_bridge.als" "--out-obj" bridge-o) ""))
+         (_bb (check (fx= (at bb 0) 0) (cat "compile fp8_encode_bridge.als: " (at bb 2))))
+         (ld-script (sh/path-join pdir "codec.ld"))
+         (_ld (write-file ld-script (leaf-signatures (read-file bridge-o) 0 "")))
          (build (sh/exec-cmd (append (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-Wno-unused-function"
-                                           "-DALIEN_ML_HAVE_GENERATED_PTX" (cat "-I" pdir) "-Iext/ml"
-                                           shim-c drv-o)
+                                           header-o drv-o sym-o bridge-o ld-script)
                                      (append w2-flags (list "-o" bin "-lm"))) ""))
          (_b (check (fx= (at build 0) 0) (at build 2)))
-         (r (sh/exec-cmd (list bin) ""))
+         (fe (sh/exec-cmd (list ar "--lib-dir" "lib" "--lib-dir" "tests/ml/w31_pure_drivers"
+                                "tests/ml/recsys/fp8_fenv_probe.aln" cc) ""))
+         (_fe (check (fx= (at fe 0) 0) (cat "query FE_* rounding modes: " (at fe 2))))
+         (fe-modes (s/split-ws (s/trim (at fe 1))))
+         (_fe-n (check (fx= (len fe-modes) 4) "fenv probe has 4 rounding modes"))
+         (r (sh/exec-cmd (append (list bin) fe-modes) ""))
          (_r (check (fx= (at r 0) 0) (at r 2)))
          (vg (sh/which "valgrind"))
          (_vg (if (null vg)
                 (print "[SKIP] FP8 codec Valgrind Memcheck: valgrind not found")
                 (let ((vr (sh/exec-cmd (vgs/valgrind-argv (str vg) dir
-                                         (list "--leak-check=full"
-                                               "--errors-for-leak-kinds=definite,indirect"
-                                               "--error-exitcode=99" bin)) "")))
+                                         (append (list "--leak-check=full"
+                                                       "--errors-for-leak-kinds=definite,indirect"
+                                                       "--error-exitcode=99" bin)
+                                                 fe-modes)) "")))
                   (check (fx= (at vr 0) 0) (cat "FP8 codec Valgrind Memcheck failed: " (at vr 2)))
                   (print "[PASS] FP8 codec Valgrind Memcheck: 0 errors, 0 leaks"))))
          (p (sh/getenv-or "ALIEN_ML_PTXAS" "/usr/local/cuda-12.8/bin/ptxas"))
@@ -113,9 +193,9 @@
     (if (null ptxas)
       (print "[SKIP] FP8 PTX spill checks: ptxas not found")
       (let ((archs (list "sm_80" "sm_86" "sm_90" "sm_100")))
-        (certify-module ptxas bin dir "tbe" archs)
-        (certify-module ptxas bin dir "qgemm" archs)
-        (certify-module ptxas bin dir "native" (list "sm_89" "sm_90" "sm_100"))))
+        (certify-module ptxas (sh/path-join pdir "tbe.ptx") dir "tbe" archs)
+        (certify-module ptxas (sh/path-join pdir "qgemm.ptx") dir "qgemm" archs)
+        (certify-module ptxas (sh/path-join pdir "native.ptx") dir "native" (list "sm_89" "sm_90" "sm_100"))))
     t))
 
 ;; Builds all byte values in wire order.

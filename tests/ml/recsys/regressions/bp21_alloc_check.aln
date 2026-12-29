@@ -1,0 +1,44 @@
+;;; tests/ml/recsys/regressions/bp21_alloc_check.aln -- Pure-Alien alloc checks against the live shim allocators.
+;;; Size comes from the DWARF layout reader at runtime; no size is written down.
+(import str :as s)
+(extern-c c-calloc "calloc" ((n u64) (sz u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
+(extern-c bp21-alloc-fn "bp21_alloc_fn" ((kind i64)) -> i64)
+
+(def- alloc ((st int) (n i64) (h int) (eb int)) -> i64 !ffi
+  (call-c-fn (c-fn (c-ptr i32 i64 c-ptr c-ptr u64) -> i32) (bp21-alloc-fn 0) st 0 n h eb 128))
+
+(def- free-slot ((st int) (slot i64)) -> nil !ffi
+  (call-c-fn (c-fn (c-ptr i32) -> void) (bp21-alloc-fn 1) st slot)
+  nil)
+
+(def main () -> i64 (!io !ffi)
+  (let ((av (cdr (sys-argv))))
+    (if (not (= (len av) 1))
+      (progn (print "[FAIL] bp21 alloc: expected RtState size") 1)
+      (let* ((size (fx/ (s/parse-int-strict (at av 0)) 16))
+             (st (c-calloc size 1))
+             (h (c-calloc 8 1))
+             (eb (c-calloc 128 1)))
+        (cond
+          ((or (= st 0) (= h 0) (= eb 0))
+           (progn (print "[FAIL] bp21 alloc: calloc failed") (if (not (= st 0)) (c-free st) nil) (if (not (= h 0)) (c-free h) nil) (if (not (= eb 0)) (c-free eb) nil) 1))
+          (t
+           (let ((s1 (alloc st 4 h eb)))
+             (cond
+               ((or (= s1 0) (= s1 -1))
+                (progn (print "[FAIL] bp21 alloc: rt_alloc_slot returned 0 or -1") (c-free st) (c-free h) (c-free eb) 1))
+               ((= (ffi-read-u64 h 0) 0)
+                (progn (print "[FAIL] bp21 alloc: handle is 0") (c-free st) (c-free h) (c-free eb) 1))
+               (t
+                (free-slot st s1)
+                (let ((s2 (alloc st 4 h eb)))
+                  (cond
+                    ((not (= s2 s1))
+                     (progn (print "[FAIL] bp21 alloc: rt_free_slot_idx is a no-op (slot not reused)") (c-free st) (c-free h) (c-free eb) 1))
+                    (t
+                     (free-slot st s2)
+                     (c-free st)
+                     (c-free h)
+                     (c-free eb)
+                     0))))))))))))

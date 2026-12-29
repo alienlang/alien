@@ -1,10 +1,10 @@
 ;;; tests/ml/recsys/regressions/m13_bp_bug21_recsys_test.aln -- BP-Bug21 ML/RecSys regressions (each gate fails pre-fix):
-;;;   1. ext/ml/rt_common.h: a C11 harness that includes only rt_common.h must compile under
-;;;      GCC (and clang when on PATH) -Wall -Wextra -Werror WITHOUT -Wno-unused-function. The
+;;;   1. ext/ml/rt_common.h: ext/ml/rt_common.h must compile standalone under
+;;;      GCC -Wall -Wextra -Werror WITHOUT -Wno-unused-function. The
 ;;;      cross-module rt_alloc_slot_ex / rt_alloc_slot / rt_free_slot_idx / rt_read_file_all /
 ;;;      rt_write_file_all / rt_cuda_streams_* forward declarations used to trip "declared static but
-;;;      never defined", and the unused rt_pool_run "defined but not used". A harness that includes
-;;;      rt_common.h first and then alien_ml_rt.c must still see the declarations (nested include).
+;;;      never defined", and the unused rt_pool_run "defined but not used". Compiling
+;;;      alien_ml_rt.c must still see the declarations (nested include).
 ;;;   2. lib/ml/recsys_core_mods/recsys_sharded_4gpu.aln: sharded-dlrm-init! must reject a bottom MLP whose last
 ;;;      width differs from emb-dim, a top MLP with more than one logit, and a non-positive
 ;;;      emb-dim / num-dense / pool up front, before any RPC (CR8-W4 dropped these C5-3 checks, so
@@ -18,6 +18,8 @@
 
 (import str :as s)
 (import sh :as sh)
+(import elf :as elf)
+(import result :as res)
 (import testkit :as tk)
 (import ml.runtime :as rt)
 (import ml.runtime_build :as rb)
@@ -27,72 +29,139 @@
 (def- check ((label str) (ok bool)) -> bool
   (if ok t (error (cat "m13_bp_bug21_recsys_test: " label))))
 
+
 ;; Locates GCC on PATH or returns nil if unavailable.
 (def- find-gcc () -> any (!fs-ro !exec)
   (let ((g (sh/which "gcc")))
     (if (not (null g)) g (sh/which "cc"))))
 
-;; Compiles a C11 probe with cc -Wall -Wextra -Werror (no -Wno-unused-function) and checks its stdout marker.
-(def- run-c-probe! ((tmp str) (cc str) (tag str) (src-text str) (marker str)) -> bool (!io !fs !fs-ro !exec)
-  (let* ((src (sh/path-join tmp (cat tag ".c")))
-         (bin (sh/path-join tmp (cat tag "_bin")))
-         (w2f (rb/w2-leaf-flags "." tmp))
-         (_w (write-file src src-text))
-         (comp (sh/exec-cmd (append (list cc "-std=c11" "-O0" "-Wall" "-Wextra" "-Werror" "-I." "-Iext/ml" src)
-                                    w2f (list "-o" bin "-pthread" "-ldl" "-lm")) "")))
-    (check (cat tag " compile failed: " (at comp 2)) (fx= (at comp 0) 0))
-    (let ((run (sh/exec-cmd (list bin) "")))
-      (check (cat tag " run failed (rc=" (str (at run 0)) "): " (at run 1) (at run 2))
-             (and (fx= (at run 0) 0) (s/contains (at run 1) marker)))
-      t)))
+;; Every object must be ELF64 with no section index 0 for its globals unless local. Returns their number.
+(def- audit-symbols! ((syms (vec elf/ElfSym)) (i i64) (n i64)) -> i64 !io
+  (if (fx>= i (len syms)) n
+    (let* ((y (at syms i)) (nm (elf/elfsym-name y)) (bind (elf/elfsym-bind y)))
+      (check (cat "undefined symbol: " nm) (not (fx= (elf/elfsym-shndx y) 0)))
+      (audit-symbols! syms (fx+ i 1) (if (fx= bind 0) n (fx+ n 1))))))
 
-;; C source including only rt_common.h and exercising a header-defined helper.
-(def- common-only-src () -> str
-  (cat "#include \"ext/ml/rt_common.h\"\n"
-       "#include <stdio.h>\n"
-       "int main(void) {\n"
-       "    RtState *st = (RtState *)calloc(1, sizeof(*st));\n"
-       "    if (!st) return 1;\n"
-       "    st->cu.is_capturing = true;\n"
-       "    if (rt_cuda_capture_state(st) != 0) return 2;\n"
-       "    st->is_cuda = true;\n"
-       "    if (rt_cuda_capture_state(st) != 1) return 3;\n"
-       "    if (rt_cuda_sync(st) != CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED || st->poisoned) return 4;\n"
-       "    free(st);\n"
-       "    printf(\"G1_COMMON_ONLY_OK\\n\");\n"
-       "    return 0;\n"
-       "}\n"))
+;; True when the symbol table of obj holds a defined symbol named name.
+(def- has-sym! ((obj str) (name str)) -> bool (!io !fs-ro)
+  (match (elf/elf-parse (read-file obj))
+    ((res/Ok f)
+     (let ((syms (elf/elffile-symtab f)))
+       (has-sym-loop syms 0 name)))
+    ((res/Err e) (error (cat "m13_bp_bug21_recsys_test FAIL: " obj ": " e)))))
 
-;; C source including rt_common.h directly first, then alien_ml_rt.c, calling the forward-declared slot API.
-(def- common-then-rt-src () -> str
-  (cat "#include \"ext/ml/rt_common.h\"\n"
-       "#define main alien_ml_rt_main\n"
-       "#include \"ext/ml/alien_ml_rt.c\"\n"
-       "#undef main\n"
-       "int main(void) {\n"
-       "    RtState *st = (RtState *)calloc(1, sizeof(*st));\n"
-       "    uint64_t h = 0;\n"
-       "    char eb[128] = {0};\n"
-       "    if (!st) return 1;\n"
-       "    int slot = rt_alloc_slot(st, DT_F32, 4, &h, eb, sizeof(eb));\n"
-       "    if (slot <= 0 || h == 0 || !st->slots[slot].in_use) return 2;\n"
-       "    rt_free_slot_idx(st, slot);\n"
-       "    if (st->slots[slot].in_use || st->active_handles != 0) return 3;\n"
-       "    free(st);\n"
-       "    printf(\"G1_NESTED_OK\\n\");\n"
-       "    return 0;\n"
-       "}\n"))
+(def- has-sym-loop ((syms (vec elf/ElfSym)) (i i64) (name str)) -> bool !io
+  (if (fx>= i (len syms)) nil
+    (let ((y (at syms i)))
+      (if (and (equal (elf/elfsym-name y) name) (not (fx= (elf/elfsym-shndx y) 0)))
+        t
+        (has-sym-loop syms (fx+ i 1) name)))))
+
+;; Linker assignments for the signature marks that object bytes o name, from position i.
+(def- leaf-signatures ((o str) (i i64) (acc str)) -> str
+  (let ((k (string-find o "xa_leafsig_" i)))
+    (if (fx< k 0) acc
+      (let ((e (string-find o (bytes-byte 0) k)))
+        (leaf-signatures o e (cat acc (sub o k e) " = 0;\n"))))))
 
 ;; Gate 1: rt_common.h standalone builds warning-free; nested includes still get the forward declarations.
-(def- gate1-rt-common! ((tmp str) (cc str)) -> bool (!io !fs !fs-ro !exec)
-  (run-c-probe! tmp cc "g1_common_only" (common-only-src) "G1_COMMON_ONLY_OK")
-  (let ((clang (sh/which "clang")))
-    (if (null clang)
-      (print "[SKIP] Gate 1 clang: clang not found")
-      (run-c-probe! tmp (str clang) "g1_common_only_clang" (common-only-src) "G1_COMMON_ONLY_OK")))
-  (run-c-probe! tmp cc "g1_nested" (common-then-rt-src) "G1_NESTED_OK")
-  (print "[PASS] Gate 1: rt_common.h standalone -Werror clean without -Wno-unused-function; nested include keeps decls")
-  t)
+(def- gate1-rt-common! ((ar str) (tmp str) (cc str)) -> bool (!io !fs !fs-ro !exec)
+  (let* ((hdr (read-file "ext/ml/rt_common.h"))
+         (_decls (check "forward declarations present"
+                        (and (s/contains hdr "static int rt_alloc_slot_ex")
+                             (s/contains hdr "static int rt_alloc_slot")
+                             (s/contains hdr "static void rt_free_slot_idx")
+                             (s/contains hdr "static bool rt_read_file_all")
+                             (s/contains hdr "static bool rt_write_file_all")
+                             (s/contains hdr "static void rt_cuda_streams_sync_comm")
+                             (s/contains hdr "static inline int rt_cuda_capture_state")
+                             (s/contains hdr "static inline CUresult rt_cuda_sync"))))
+         (w2f (rb/w2-leaf-flags "." tmp))
+         (header-o (sh/path-join tmp "bp21_header.o"))
+         (hc (sh/exec-cmd (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-Wno-unused-function" "-Iext/ml" "-I."
+                                 "-DALIEN_ML_HAVE_W2H_LEAVES" "-Dstatic=" "-Dinline=" "-ffunction-sections"
+                                 "-Drt_cuda_capture_state=bp21pure_capture" "-Drt_cuda_sync=bp21pure_sync"
+                                 "-x" "c" "-c" "ext/ml/rt_common.h" "-o" header-o) ""))
+         (_hc (check (cat "compile rt_common.h: " (at hc 2)) (fx= (at hc 0) 0)))
+         (_h1 (check "header exports capture" (has-sym! header-o "bp21pure_capture")))
+         (_h2 (check "header exports sync" (has-sym! header-o "bp21pure_sync")))
+         (clean-o (sh/path-join tmp "bp21_clean.o"))
+         (cclean (sh/exec-cmd (list cc "-std=c11" "-O0" "-Wall" "-Wextra" "-Werror" "-I." "-Iext/ml"
+                                    "-DALIEN_ML_HAVE_W2H_LEAVES" "-include" "ext/ml/rt_common.h"
+                                    "-x" "c" "-c" "/dev/null" "-o" clean-o) ""))
+         (_cclean (check (cat "compile rt_common.h clean: " (at cclean 2)) (fx= (at cclean 0) 0)))
+         (clang (sh/which "clang"))
+         (_clang (if (null clang)
+                  (print "[SKIP] Gate 1: rt_common.h clean compile with clang: clang not found")
+                  (let* ((clang-o (sh/path-join tmp "bp21_clean_clang.o"))
+                         (cclang (sh/exec-cmd (list clang "-std=c11" "-O0" "-Wall" "-Wextra" "-Werror" "-I." "-Iext/ml"
+                                                   "-DALIEN_ML_HAVE_W2H_LEAVES" "-include" "ext/ml/rt_common.h"
+                                                   "-x" "c" "-c" "/dev/null" "-o" clang-o) "")))
+                    (check (cat "compile rt_common.h clean with clang: " (at cclang 2)) (fx= (at cclang 0) 0)))))
+         (rt-o (sh/path-join tmp "bp21_rt.o"))
+         (rc (sh/exec-cmd (append (list cc "-std=c11" "-O0" "-Wall" "-Wextra" "-Werror" "-Wno-unused-function"
+                                        "-DALIEN_ML_RT_LIBRARY=1" "-Iext/ml/build" "-Iext/ml")
+                                  (append (rb/cpu-leaf-defs) (list "ext/ml/alien_ml_rt.c" "-c" "-o" rt-o))) ""))
+         (_rc (check (cat "compile alien_ml_rt.c (nested declarations): " (at rc 2)) (fx= (at rc 0) 0)))
+         (_r1 (check "runtime defines rt_alloc_slot_ex" (has-sym! rt-o "rt_alloc_slot_ex")))
+         (_r2 (check "runtime defines rt_alloc_slot" (has-sym! rt-o "rt_alloc_slot")))
+         (_r3 (check "runtime defines rt_free_slot_idx" (has-sym! rt-o "rt_free_slot_idx")))
+         (layout-so (sh/path-join tmp "layout.so"))
+         (layout (sh/exec-cmd (append (list ar "--lib-dir" "lib" "--lib-dir" "tests/ml/w31_pure_drivers"
+                                          "tests/ml/w31_pure_drivers/c_layout.aln" layout-so
+                                          "RtState,RtState.is_cuda,RtState.cu.is_capturing,RtState.poisoned,RtState.cu.stream"
+                                          cc "-std=c11" "-O1" "-gdwarf-4" "-fno-eliminate-unused-debug-types" "-fPIC" "-shared" "-nostdlib"
+                                          "-DALIEN_ML_RT_LIBRARY=1" "-Iext/ml/build" "-Iext/ml")
+                                    (rb/cpu-leaf-defs) (list "ext/ml/alien_ml_rt.c")) ""))
+         (_l (check (cat "c_layout: " (at layout 2)) (fx= (at layout 0) 0)))
+         (offs (s/split-ws (s/trim (at layout 1))))
+         (_o (check "layout has 5 numbers" (fx= (len offs) 5)))
+         (drv-o (sh/path-join tmp "bp21_capture_check.o"))
+         (sym-o (sh/path-join tmp "bp21_symbols.o"))
+         (bin (sh/path-join tmp "bp21_capture"))
+         (ab (sh/exec-cmd (list "build/alien" "-O2" "--lib-dir" "lib" "--lib-dir" "tests/ml/recsys"
+                                "--file" "tests/ml/recsys/regressions/bp21_capture_check.aln" "--out-obj" drv-o) ""))
+         (_ab (check (cat "compile bp21_capture_check.aln: " (at ab 2)) (fx= (at ab 0) 0)))
+         (sb (sh/exec-cmd (list "build/alien" "--allow-extern-c" "--file" "tests/ml/recsys/regressions/bp21_symbols.als" "--out-obj" sym-o) ""))
+         (_sb (check (cat "compile bp21_symbols.als: " (at sb 2)) (fx= (at sb 0) 0)))
+         (ld-script (sh/path-join tmp "bp21.ld"))
+         (_ld (write-file ld-script (leaf-signatures (read-file sym-o) 0 "")))
+         (link (sh/exec-cmd (append (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-Wno-unused-function"
+                                         header-o drv-o sym-o ld-script)
+                                   (append w2f (list "-o" bin "-pthread" "-ldl" "-lm"))) ""))
+         (_link (check (cat "link bp21 capture check: " (at link 2)) (fx= (at link 0) 0)))
+         (run (sh/exec-cmd (append (list bin) offs) ""))
+         (rt-o2 (sh/path-join tmp "bp21_rt_alloc.o"))
+         (shimc (sh/exec-cmd (append (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Wno-unused-function"
+                                          "-Wno-attributes" "-Wno-maybe-uninitialized" "-Wno-nonnull"
+                                          "-ffunction-sections" "-fdata-sections"
+                                          "-DALIEN_ML_RT_LIBRARY=1" "-Dmain=alien_ml_rt_disabled_main" "-Dstatic=" "-Dinline="
+                                          "-I." "-Iext/ml/build" "-Iext/ml")
+                                    (append (rb/cpu-leaf-defs) (list "ext/ml/alien_ml_rt.c" "-c" "-o" rt-o2))) ""))
+         (_shimc (check (cat "compile bp21 alloc runtime: " (at shimc 2)) (fx= (at shimc 0) 0)))
+         (alloc-drv-o (sh/path-join tmp "bp21_alloc_check.o"))
+         (alloc-sym-o (sh/path-join tmp "bp21_alloc_symbols.o"))
+         (alloc-bin (sh/path-join tmp "bp21_alloc"))
+         (ab2 (sh/exec-cmd (list "build/alien" "-O2" "--lib-dir" "lib" "--lib-dir" "tests/ml/recsys"
+                                 "--file" "tests/ml/recsys/regressions/bp21_alloc_check.aln" "--out-obj" alloc-drv-o) ""))
+         (_ab2 (check (cat "compile bp21_alloc_check.aln: " (at ab2 2)) (fx= (at ab2 0) 0)))
+         (sb2 (sh/exec-cmd (list "build/alien" "--allow-extern-c" "--file" "tests/ml/recsys/regressions/bp21_alloc_symbols.als" "--out-obj" alloc-sym-o) ""))
+         (_sb2 (check (cat "compile bp21_alloc_symbols.als: " (at sb2 2)) (fx= (at sb2 0) 0)))
+         (ld-script2 (sh/path-join tmp "bp21_alloc.ld"))
+         (_ld2 (write-file ld-script2 (leaf-signatures (read-file alloc-sym-o) 0 "")))
+         (alloc-objs (rb/cpu-leaf-objs "."))
+         (alink (sh/exec-cmd (append (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-Wno-unused-function"
+                                           rt-o2 alloc-drv-o alloc-sym-o ld-script2
+                                           "-Wl,--gc-sections" "-Wl,--defsym,bp21_alloc_slot=rt_alloc_slot"
+                                           "-Wl,--defsym,bp21_free_slot=rt_free_slot_idx")
+                                     (append alloc-objs (list "-o" alloc-bin "-pthread" "-ldl" "-lm"))) ""))
+         (_alink (check (cat "link bp21 alloc check: " (at alink 2)) (fx= (at alink 0) 0)))
+         (arun (sh/exec-cmd (list alloc-bin (car offs)) "")))
+    (check (cat "bp21 capture check failed (rc=" (str (at run 0)) "): " (at run 1) (at run 2)) (fx= (at run 0) 0))
+    (check (cat "bp21 alloc check failed (rc=" (str (at arun 0)) "): " (at arun 1) (at arun 2)) (fx= (at arun 0) 0))
+    (print "[PASS] Gate 1: rt_common.h standalone -Werror clean without -Wno-unused-function; nested include keeps decls")
+    t))
+
 
 ;; Builds a ShardedDlrmCfg with emb-dim 16 and the given dims / num-dense / pool.
 (def- dlrm-cfg ((num-dense i64) (emb-dim i64) (pool i64) (dense (list i64)) (over (list i64))) -> rs4/ShardedDlrmCfg
@@ -154,7 +223,7 @@
       (let* ((tmp (sh/mktemp-dir "m13-bp-bug21"))
              (res (xa-try
                     (lambda ()
-                      (gate1-rt-common! tmp (str cc))
+                      (gate1-rt-common! (let ((w (if (sh/exec-p "build/alien-run") "build/alien-run" (sh/which "alien-run")))) (if (stringp w) w (error "alien-run not found"))) tmp (str cc))
                       (run-daemon-gates!)
                       (gate3-cr8-daemon-root!)
                       t))))

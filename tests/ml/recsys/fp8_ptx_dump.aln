@@ -1,0 +1,20 @@
+;;; tests/ml/recsys/fp8_ptx_dump.aln -- Writes the three FP8 PTX modules the runtime loads.
+;;; Pure Alien: the PTX comes straight from the emitter registry, never from a C string.
+(import sh :as sh)
+(import cuda_ptx_catalog :as c)
+
+(def- emit! ((key str) (name str) (dir str)) -> bool (!io !fs !try)
+  (let ((r (c/ptx-catalog-emit key)))
+    (if (not (eq (car r) 'ok))
+      (error (cat "ptx dump " key ": " (c/rterr-msg (cdr r))))
+      (progn
+        (if (not (sh/write-atomic (sh/path-join dir name) (cdr r) 384)) (error (cat "ptx dump: write " name)))
+        t))))
+
+(def xa-cli-main () -> i64 (!io !fs !try)
+  (let ((dir (car (cdr (sys-argv)))))
+    (if (or (null dir) (equal dir "")) (error "usage: fp8_ptx_dump.aln <out-dir>") nil)
+    (emit! "plan_recsys" "tbe.ptx" dir)
+    (emit! "fp8_qgemm" "qgemm.ptx" dir)
+    (emit! "fp8_qgemm_native" "native.ptx" dir)
+    0))
