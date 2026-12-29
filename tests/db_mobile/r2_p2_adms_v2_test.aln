@@ -1350,6 +1350,126 @@
          (let ((live (vv/vv-cache-retain-ids vc (put (map) id t))))
            (and (fx= (vv/vv-cache-entry-count live) 1) (vv/vv-cache-has-seg-key-p live "valid"))))))
 
+;; Group 15: pin ADMS v2 sizing and version flags with paired valid controls and boundary rejections.
+(def- g15-segment-sizing-and-flags () -> bool
+  (let* ((seg-a (sg/make-segentry (sg/SEG-KIND-ROWS) "seg-a" 0 0 0 0 0))
+         (seg-b (sg/make-segentry (sg/SEG-KIND-ROWS) "seg-b" 0 0 0 0 0))
+         (vers-v1 (put (map) "seg-a" 1))
+         (vers-v2 (put (map) "seg-a" 2))
+         (vers-mix (put (put (map) "seg-a" 1) "seg-b" 2))
+         (fp (fp32 66))
+         (hdr1 (sg/make-segheader (sg/SEG-KIND-ROWS) fp 1 0 0 1 2 1))
+         (v1-raw (must-ok "g15 v1" (sg/adms-encode hdr1 "hi")))
+         (v2-raw (must-ok "g15 v2" (sg/adms-encode-v2 hdr1 "hi")))
+         (short-v2 (cat "ADMS" (bytes-u32 2) (rep-str "p" 4 (strbuf-new 4))))
+         (short-v1 (cat "ADMS" (bytes-u32 1) (rep-str "p" 4 (strbuf-new 4))))
+         (nonadms (cat "XXXX" (bytes-u32 2) (rep-str "p" 72 (strbuf-new 72))))
+         (unk3 (cat "ADMS" (bytes-u32 3) (rep-str "p" 72 (strbuf-new 72)))))
+    (and
+      ;; Valid controls: exact file lengths and overheads for 0, 1, block edges.
+      (fx= (sg/adms-v2-file-len 0) 100)
+      (fx= (sg/adms-v2-file-len 1) 105)
+      (fx= (sg/adms-v2-file-len 65536) 65640)
+      (fx= (sg/adms-v2-file-len 65537) 65645)
+      (fx= (sg/adms-v2-file-len 67108864) 67113060)
+      (fx= (sg/adms-v2-extra-bytes 0) 16)
+      (fx= (sg/adms-v2-extra-bytes 1) 20)
+      (fx= (sg/adms-v2-extra-bytes 65536) 20)
+      (fx= (sg/adms-v2-extra-bytes 65537) 24)
+      (fx= (sg/adms-v2-extra-bytes 131072) 24)
+      ;; Boundary: out of range file length is -1, never 0.
+      (fx= (sg/adms-v2-file-len -1) -1)
+      (fx= (sg/adms-v2-file-len 67108865) -1)
+      ;; Valid controls: feat flags for empty, v1, v2, tail v2.
+      (fx= (sg/compute-feat-flags nil (map)) 0)
+      (fx= (sg/compute-feat-flags (list seg-a) vers-v1) 0)
+      (fx= (sg/compute-feat-flags (list seg-a) vers-v2) 1)
+      (fx= (sg/compute-feat-flags (list seg-a seg-b) vers-mix) 1)
+      ;; Boundary: missing version defaults to v1 (0), not v2.
+      (fx= (sg/compute-feat-flags (list seg-a) (map)) 0)
+      ;; Valid controls: envelope versions for real v1 and v2 files.
+      (fx= (sg/adms-envelope-version-ext (ext-bytes-from-str v1-raw)) 1)
+      (fx= (sg/adms-envelope-version-ext (ext-bytes-from-str v2-raw)) 2)
+      ;; Boundary: short, non-ADMS and unknown-version inputs return 0.
+      (fx= (sg/adms-envelope-version-ext (ext-bytes-from-str short-v2)) 0)
+      (fx= (sg/adms-envelope-version-ext (ext-bytes-from-str short-v1)) 0)
+      (fx= (sg/adms-envelope-version-ext (ext-bytes-from-str nonadms)) 0)
+      (fx= (sg/adms-envelope-version-ext (ext-bytes-from-str unk3)) 0)
+      (fx= (sg/adms-envelope-version-ext (ext-bytes-from-str "")) 0))))
+
+;; Group 16: pin lazy view accounting and row view sizes with paired valid and boundary checks.
+(def- g16-view-and-row-accounting () -> bool
+  (let* ((mt (mk-table 1 (val/SyncLocal)))
+         (pr0 (mk-adms-v2-seg (list mt) 1 nil 1 1))
+         (eb0 (ext-bytes-from-str (car pr0)))
+         (mc0 (cdr pr0))
+         (open0 (must-ok "g16 open0" (vv/vv-open-lazy eb0 "g16-key" mc0 (vv/vv-cache-new 11))))
+         (vv0 (car (cdr open0)))
+         (vc0 (cdr (cdr open0)))
+         (plen0 (vv/vv-payload-len vv0))
+         (nb0 (sg/adms-v2-block-count plen0))
+         (bm0 (fxshr (fx+ nb0 7) 3))
+         (bm0-len (if (fx< bm0 1) 1 bm0))
+         (want-ov0 (fx+ 128 (fx+ (fx* nb0 4) bm0-len)))
+         (small-pay "z")
+         (small-hdr (sg/make-segheader (sg/SEG-KIND-ROWS) (fp32 67) 1 0 0 1 (len small-pay) 1))
+         (small-raw (must-ok "g16 small" (sg/adms-encode-v2 small-hdr small-pay)))
+         (small-mc (bytes-u32-at small-raw (fx- (len small-raw) 4)))
+         (small-open (must-ok "g16 small open"
+                         (vv/vv-open-lazy (ext-bytes-from-str small-raw) "small-key" small-mc (vv/vv-cache-new 12))))
+         (small-vv (car (cdr small-open)))
+         (eager-open (must-ok "g16 eager" (vv/vv-open-eager-any (ext-bytes-from-str small-raw) (sg/SEG-KIND-ROWS))))
+         (eager-vv (cdr eager-open))
+         (lazy-row (must-ok "g16 lazy row" (vv/vblkresult-val (open-lazy-row eb0 mc0 nil 13))))
+         (lazy-view (cdr lazy-row))
+         (mapped-row (must-ok "g16 mapped row" (vv/vblkresult-val (open-lazy-row eb0 mc0 t 14))))
+         (mapped-view (cdr mapped-row))
+         (mapped-vv (rsv/rowsegview-vv mapped-view))
+         (mapped-pay (vv/vv-payload-len mapped-vv))
+         (mapped-nb (sg/adms-v2-block-count mapped-pay))
+         (mapped-bm (fxshr (fx+ mapped-nb 7) 3))
+         (mapped-bm-len (if (fx< mapped-bm 1) 1 mapped-bm))
+         (mapped-ov (fx+ 128 (fx+ (fx* mapped-nb 4) mapped-bm-len)))
+         (mapped-base (fx+ 64 (fx+ (len (rsv/rowsegview-schema-bytes mapped-view))
+                                   (fx* (vec-len (rsv/rowsegview-tables mapped-view)) 64)))))
+    (and
+      ;; Valid controls: exact heap overhead for empty-schema payload and 1-byte payload.
+      (fx= (vv/vv-heap-overhead vv0) want-ov0)
+      (fx= (vv/vv-heap-overhead small-vv) 133)
+      ;; Boundary: eager views pay zero overhead, pager with 1 block pays 133.
+      (fx= (vv/vv-heap-overhead eager-vv) 0)
+      (not (vv/vv-is-lazy-p eager-vv))
+      (vv/vv-is-lazy-p small-vv)
+      ;; Valid controls: seg keys travel with the lazy view, eager stays empty.
+      (equal (vv/vv-seg-key vv0) "g16-key")
+      (equal (vv/vv-seg-key small-vv) "small-key")
+      (equal (vv/vv-seg-key eager-vv) "")
+      ;; Valid controls: logical bytes equal payload length, heap bytes add overhead.
+      (fx= (rsv/row-seg-logical-bytes lazy-view) (vv/vv-payload-len (rsv/rowsegview-vv lazy-view)))
+      (fx= (rsv/row-seg-logical-bytes mapped-view) mapped-pay)
+      (fx= (rsv/row-seg-heap-bytes mapped-view) (fx+ mapped-base mapped-ov))
+      ;; Boundary: host-mapped heap base includes the 64-byte view header.
+      (fx= (fx- (rsv/row-seg-heap-bytes mapped-view) mapped-ov) mapped-base)
+      (fx> (rsv/row-seg-heap-bytes mapped-view) (rsv/row-seg-heap-bytes lazy-view)))))
+
+;; Group 17: pin admission rotation and heap accounting with paired valid and boundary checks.
+(def- g17-admission-rotation-and-heap () -> bool
+  (let* ((at-edge (ad/make-storageledger 0 0 0 0 nil 0 0 0 8388608 11 1 0 nil 0 0))
+         (below-edge (ad/make-storageledger 0 0 0 0 nil 0 0 0 8388607 11 1 0 nil 0 0))
+         (slot-full (ad/make-storageledger 0 0 0 0 nil 0 0 0 16777216 12 1 0 nil 0 0))
+         (hl (ad/make-heapledger 10000000 1000 100 200 300 400 500 600))
+         (hl-bad (ad/make-heapledger 1000 2000 0 0 0 0 0 0)))
+    (and
+      ;; Valid controls: rotation fires exactly at the 8 MiB target with a free slot.
+      (ad/needs-rotation-p at-edge)
+      ;; Boundary: one byte below stays quiet, and a full log table stays quiet.
+      (not (ad/needs-rotation-p below-edge))
+      (not (ad/needs-rotation-p slot-full))
+      ;; Valid controls: exact six-component heap sum for the control ledger.
+      (fx= (ad/heap-used hl) 2100)
+      ;; Boundary: headroom above budget is invalid and reports -1.
+      (fx= (ad/heap-used hl-bad) -1))))
+
 ;; Expand the ordered groups inline so a trap still reports main as its caller.
 (defmacro run-groups (code group &rest remaining)
   (if (not (and (fixnump code) (fx>= code 1)))
@@ -1365,4 +1485,5 @@
               g4-lazy-p5-pivot-bisect g5-lifecycle-quarantine-and-action30 g6-lean-adms-v2-fixture-parity
               g7-m5-session-lookup-and-fork-safety g8-direct-mv-transcode-and-prefix-decode
               g9-swapped-pk-fail-closed g10-snapshot-tables-parity g11-engine-point-reads
-              g12-warm-and-eager-lookups g13-reads-across-blocks g14-verified-read-and-retention))
+              g12-warm-and-eager-lookups g13-reads-across-blocks g14-verified-read-and-retention
+              g15-segment-sizing-and-flags g16-view-and-row-accounting g17-admission-rotation-and-heap))
