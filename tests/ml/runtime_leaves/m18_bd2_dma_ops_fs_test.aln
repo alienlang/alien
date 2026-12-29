@@ -13,6 +13,7 @@
 (import sh :as sh)
 (import valgrind_support :as vgs)
 (import str :as s)
+(import ml.cabi_harness :as ch)
 (import ml.runtime_build :as rb)
 (import ml_root_effect_helpers :only (find-bin))
 
@@ -47,8 +48,9 @@
 
 ;; Flags that keep every private function of the runtime with the calling convention of the C ABI, and its private variables open to
 ;; writes by the program, which GCC would otherwise take for constants. Clang does that only without optimization, so its flags come last.
-(def- keep-flags ((cc str)) -> (list str) !exec
-  (if (s/contains (at (sh/exec-cmd (list cc "--version") "") 1) "clang") (list "-O0" "-femit-all-decls")
+(def- keep-flags ((cc str) (extra (list str))) -> (list str) !exec
+  (if (s/contains (at (sh/exec-cmd (list cc "--version") "") 1) "clang")
+    (ch/clang-emit-all-decls-flags (list cc) (append (list "-Wall" "-Wextra" "-Werror") extra))
     (list "-fkeep-static-functions" "-fkeep-inline-functions" "-fno-ipa-reference-addressable")))
 
 ;; Compiles the runtime in directory inc to obj.
@@ -56,7 +58,7 @@
   (tool-argv
     (append (list "runtime" obj (program) cc "-std=c11" "-ffp-contract=off" "-fno-fast-math" "-Wall" "-Wextra" "-Werror" "-Wno-unused-function"
                   "-DALIEN_ML_RT_LIBRARY=1" "-I." (cat "-I" inc) "-Iext/ml")
-            (append extra (append (keep-flags cc) (append defs (list "-c" (sh/path-join inc "alien_ml_rt.c"))))))))
+            (append extra (append (keep-flags cc extra) (append defs (list "-c" (sh/path-join inc "alien_ml_rt.c"))))))))
 
 ;; Links runtime obj with the program's link inputs main and the leaves objs.
 (def- link-argv ((cc str) (extra (list str)) (obj str) (main (list str)) (objs (list str)) (out str)) -> (list str)
