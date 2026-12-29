@@ -162,6 +162,11 @@ Every reviewer MUST actively audit and reject (`REQUEST_CHANGES` as HIGH or MEDI
     elsewhere only warn. A change that touches documentation fails for any problem.
   - Repair shifted `#L` anchors with `build/alien-run --lib-dir lib tools/scripts/sync-doc-links.aln` (no flags) and commit the docs together
     with the code.
+- **Test hygiene:** the pre-push hook also runs `check-test-hygiene.aln` on the pushed tree. A finding that the base does not have fails the
+  push, also a second one like an old one. Older findings only warn. A check that ends without its complete report fails.
+  - The copy of the trusted ref judges. When a push changes the check itself, the pushed copy does, in an empty environment.
+  - With `--pr` nothing of the branch is compiled or run, so the trusted copy judges in any case. A pull request that changes the check
+    together with what it pins can fail for that, and has to land as a push.
 - **What the hooks are for:** they catch mistakes and unreviewed pushes. They are not a defense against someone who controls their own machine, since
   `--no-verify` does the same.
 - **Moving an unformatted file:** a `.aln` file that is byte-identical to one deleted in the same change skips the format check

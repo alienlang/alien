@@ -12,6 +12,9 @@
 ;;; Both trees are unpacked byte for byte from Git objects. The working tree, sparse checkouts, attributes and settings have no
 ;;; say, because each of them can turn a document into text without links. A tree without a documentation index on both sides,
 ;;; such as gh-pages, has nothing to check.
+;;; For a push it runs check-test-hygiene.aln on the same tree, beside the links. Only findings that the base does not have fail, so a
+;;; main that is red already stops nobody. The copy of the trusted ref judges, but its rules and what they pin change together. So when
+;;; the push changes the check itself, the pushed copy judges, with an empty environment. With --pr nothing of the branch ever runs.
 ;;; Usage: tools/scripts/pre_push/check-doc-links.aln --runner ALIEN_RUN (--staged | [--pr] --base REV --head REV) | --self-test
 ;;; It shares the rule for benchmark data with the gate, so run it with `--lib-dir lib --lib-dir tools/scripts`.
 (import sh :as sh)
@@ -109,13 +112,13 @@
       ((not (and (sh/mkdir-p (cat gd "/info")) (sh/write-atomic (cat gd "/info/attributes") "* -text !eol -ident !filter !working-tree-encoding\n" nil))) "cannot write the attributes file")
       (t (git-steps env (list (list "init" "-q" "--template=" gd) (list "read-tree" tree) (list "checkout-index" "-a" "-q" (cat "--prefix=" dir "/"))))))))
 
-;; Run the trusted checker, which lies one folder above this script, over the tree in `dir`.
+;; Root of the trusted files, where this script lies in tools/scripts/pre_push/.
+(def- trusted-root () -> str !exec (sh/dirname (sh/dirname (sh/dirname (sh/dirname (sh/getenv-or "ALIEN_SCRIPT_PATH" ""))))))
+;; The trusted checker, which lies one folder above this script, and the command that runs it over the tree in `dir`.
+(def- checker () -> str !exec (cat (trusted-root) "/tools/scripts/sync-doc-links.aln"))
+(def- checker-argv ((run str) (dir str)) -> (list str) !exec (list run "--lib-dir" (cat (trusted-root) "/lib") (checker) "--check" "--root" dir))
 (def- run-checker ((run str) (dir str)) -> (vec any) (!fs-ro !exec !try)
-  (let* ((here (sh/dirname (sh/getenv-or "ALIEN_SCRIPT_PATH" ""))) (up (sh/dirname here)) (chk (cat up "/sync-doc-links.aln")))
-    (if (not (sh/file-p chk))
-      (vec "broken" (list (cat "cannot find the trusted sync-doc-links.aln at " chk)))
-      (let ((r (sh/exec-cmd (list run "--lib-dir" (cat (sh/dirname (sh/dirname up)) "/lib") chk "--check" "--root" dir) "")))
-        (read-report (at r 0) (cat (at r 1) (at r 2)))))))
+  (let ((r (sh/exec-cmd (checker-argv run dir) ""))) (read-report (at r 0) (cat (at r 1) (at r 2)))))
 
 ;; Print each line behind `tag`, then return `rc`.
 (def- print-all ((tag str) (ls (list str)) (rc i64)) -> i64 !io (if (null ls) rc (progn (print (cat tag (car ls))) (print-all tag (cdr ls) rc))))
@@ -130,6 +133,55 @@
 (def- check-tree ((run str) (td str) (tree str) (name str)) -> (vec any) (!fs-ro !fs !exec !try)
   (let* ((dir (cat td "/" name)) (e (unpack tree td dir))) (if (equal e "") (run-checker run dir) (vec "broken" (list (cat "cannot unpack " tree ": " e))))))
 
+;; True when `rev` has `path`, or when Git cannot tell.
+(def- holds-path-p ((rev str) (path str)) -> bool !exec
+  (let ((r (gc/run-git (list "ls-tree" "--full-tree" rev path)))) (or (not (at r 0)) (not (equal (s/trim (at r 1)) "")))))
+(def- either-p ((a str) (b str) (path str)) -> bool !exec (or (holds-path-p a path) (holds-path-p b path)))
+
+;; A check of a whole tree that runs beside the links: its name, script and options, a second library folder, a path that a tree must have
+;; to need it, the text of a pass, how the last line of a report begins and ends, and how the paths of its own files begin.
+(struct Check (name str) (script str) (opts (list str)) (libs str) (needs str) (pass str) (sum str) (end str) (own (list str)))
+(def- checks () -> (list Check)
+  (list (make-check "test-hygiene" "tools/scripts/check-test-hygiene.aln" nil "/tests/acr" "tests/compiler" "[PASS] check-test-hygiene: " "[FAIL] check-test-hygiene: " " violation(s)"
+          (list "tools/scripts/check-test-hygiene.aln" "tools/scripts/make_cache_macros.aln" "tools/scripts/test_tree.aln" "tests/acr/acr_fixture_registry.aln"))))
+(def- begins-p ((p str) (xs (list str))) -> bool (and (pairp xs) (or (s/starts-with p (car xs)) (begins-p p (cdr xs)))))
+(def- own-p ((cs (list any)) (c Check)) -> bool (and (pairp cs) (or (begins-p (at (car cs) 5) (check-own c)) (own-p (cdr cs) c))))
+;; What a run over the tree in `dir` says, as #(state findings): "clean" for exit code 0 with the text of a pass, "report" for exit code 1
+;; with findings and the check's own last line, which has their number. Anything else is "broken" and says nothing about the tree.
+(def- read-run ((c Check) (dir str) (rc i64) (out str) (err str)) -> (vec any)
+  (let* ((ls (keep-text (s/split-lines (s/replace-all err dir "")) nil)) (rv (reverse ls)) (end (if (null rv) "" (car rv))) (n (len (check-sum c))))
+    (cond ((and (fx= rc 0) (s/contains (cat "\n" out) (cat "\n" (check-pass c)))) (vec "clean" nil))
+          ((and (fx= rc 1) (pairp (cdr rv)) (s/starts-with end (check-sum c)) (s/ends-with end (check-end c)) (s/digits-p (sub end n (fx+ n 1)))) (vec "report" (reverse (cdr rv))))
+          (t (vec "broken" (cons (cat "no complete report, exit code " (str rc)) ls))))))
+;; Split findings into #(new old). Each one of the base excuses one, so the same line twice is a new one.
+(def- drop-one ((x str) (ls (list str))) -> (list str) (if (equal x (car ls)) (cdr ls) (cons (car ls) (drop-one x (cdr ls)))))
+(def- settle ((ls (list str)) (base (list str)) (bad (list str)) (old (list str))) -> (vec any)
+  (cond ((null ls) (vec (reverse bad) (reverse old))) ((null (member (car ls) base)) (settle (cdr ls) base (cons (car ls) bad) old)) (t (settle (cdr ls) (drop-one (car ls) base) bad (cons (car ls) old)))))
+;; Command that runs the copy of the check below `from` for the tree in `dir`, as a job for run-parallel. A pushed copy gets no environment.
+(def- job ((id i64) (run str) (c Check) (from str) (td str) (dir str)) -> (vec any) !exec
+  (let ((path (cat (sh/dirname run) ":/usr/bin:/bin")) (own (not (equal from (trusted-root)))))
+    (vec id (append (if own (list "/usr/bin/env" "-i" (cat "PATH=" path) (cat "HOME=" td) (cat "TMPDIR=" td)) nil)
+              (append (list run "--lib-dir" (cat from "/lib") "--lib-dir" (cat from (check-libs c)) (cat from "/" (check-script c))) (check-opts c)))
+         (list (cons "PATH" path)) dir 900)))
+;; The checks that the trees need and the trusted ref has.
+(def- needed ((cs (list Check)) (base str) (tree str)) -> (list Check) (!fs-ro !exec)
+  (cond ((null cs) nil) ((and (sh/file-p (cat (trusted-root) "/" (check-script (car cs)))) (either-p base tree (check-needs (car cs)))) (cons (car cs) (needed (cdr cs) base tree))) (t (needed (cdr cs) base tree))))
+;; Nothing of a pull request may be compiled or run, since anybody can open one. There the trusted copy judges, whatever changed.
+(def- jobs ((cs (list Check)) (ch (list any)) (mode str) (run str) (td str) (dir str) (id i64)) -> (list any) (!io !exec)
+  (if (null cs) nil
+    (let ((own (and (equal mode "--base") (own-p ch (car cs)))))
+      (progn (if own (print (cat "[INFO] " (check-name (car cs)) ": judged by the pushed copy, because this push changes the check")) nil)
+        (cons (job id run (car cs) (if own dir (trusted-root)) td dir) (jobs (cdr cs) ch mode run td dir (fx+ id 1)))))))
+;; Judge the runs `xs` over the pushed tree. A finding that the trusted copy has in the base too only warns. A run without a complete report
+;; fails, and a base without one excuses nothing.
+(def- judge-checks ((cs (list Check)) (xs (list any)) (run str) (td str) (base str) (dir str)) -> i64 (!io !fs-ro !fs !exec !try)
+  (if (null cs) 0
+    (let* ((c (car cs)) (x (car xs)) (h (read-run c dir (at x 1) (at x 2) (at x 3))) (bd (cat td "/base-" (check-name c))) (e (if (equal (at h 0) "report") (unpack base td bd) "not needed"))
+           (jb (job 0 run c (trusted-root) td bd)) (y (if (equal e "") (sh/exec-in-dir bd (at jb 2) (at jb 1) "") (vec 1 "" ""))) (b (read-run c bd (at y 0) (at y 1) (at y 2)))
+           (j (settle (at h 1) (if (equal (at b 0) "report") (at b 1) nil) nil nil)))
+      (progn (print-all (cat "[WARN] " (check-name c) ": already there before this push: ") (at j 1) 0)
+        (fx+ (print-all (cat "[FAIL] " (check-name c) ": ") (at j 0) (if (null (at j 0)) 0 1)) (judge-checks (cdr cs) (cdr xs) run td base dir))))))
+
 ;; Judge the problems `ls` of a change `cs` from `base` that touches no documentation. A base that gives no report excuses nothing.
 (def- judge-change ((run str) (td str) (base str) (cs (list any)) (ls (list str))) -> i64 (!io !fs-ro !fs !exec !try)
   (let ((b (check-tree run td base "base")))
@@ -143,25 +195,27 @@
 (def- md-p ((p str)) -> bool (or (s/ends-with p ".md") (s/ends-with p ".MD") (s/ends-with p ".Md") (s/ends-with p ".mD")))
 (def- docs-p ((cs (list any))) -> bool (cond ((null cs) nil) ((or (md-p (at (car cs) 5)) (pgt/bench-data-doc-p (at (car cs) 5))) t) (t (docs-p (cdr cs)))))
 
-;; True when `rev` has a documentation index, or when Git cannot tell.
-(def- indexed-p ((rev str)) -> bool !exec
-  (let ((r (gc/run-git (list "ls-tree" "--full-tree" rev "docs/README.md")))) (or (not (at r 0)) (not (equal (s/trim (at r 1)) "")))))
-
 ;; Check the tree `tree` of a change that starts from the commit `base`.
-(def- run-check ((run str) (base str) (tree str)) -> i64 (!io !fs-ro !fs !exec !try)
+;; Staged changes may still get the rest of their tests, so only the links count for them.
+(def- run-check ((run str) (base str) (tree str) (mode str)) -> i64 (!io !fs-ro !fs !exec !actors !try)
   (let ((td (sh/mktemp-dir "doc-links-")) (ch (gc/read-changes base tree)))
     (cond
       ((not (stringp td)) (fail (list "cannot create a temporary directory (check TMPDIR)")))
       ((not (at ch 0)) (sh/rm-rf td) (fail (list "cannot read the change")))
-      ((and (not (indexed-p base)) (not (indexed-p tree))) (sh/rm-rf td) (print "[PASS] check-doc-links: no documentation index on either side") 0)
       (t
-       (let* ((r (check-tree run td tree "tree"))
+       (let* ((dir (cat td "/tree")) (links (either-p base tree "docs/README.md")) (cs (if (equal mode "--staged") nil (needed (checks) base tree)))
+              (e (if (or links (pairp cs)) (unpack tree td dir) ""))
+              (specs (append (if links (list (vec 0 (checker-argv run dir) nil nil 900)) nil) (jobs cs (at ch 1) mode run td dir 1)))
+              (rs (if (equal e "") (sh/run-parallel 3 specs) nil)) (x (if (and links (pairp rs)) (car rs) nil))
+              (r (cond ((not (equal e "")) (vec "broken" (list (cat "cannot unpack " tree ": " e)))) ((null x) (vec "none" nil))
+                       ((not (sh/file-p (checker))) (vec "broken" (list (cat "cannot find the trusted sync-doc-links.aln at " (checker))))) (t (read-report (at x 1) (cat (at x 2) (at x 3))))))
               (rc (cond
+                    ((equal (at r 0) "none") (print "[PASS] check-doc-links: no documentation index on either side") 0)
                     ((equal (at r 0) "clean") (print "[PASS] check-doc-links: every documentation link resolves") 0)
                     ((or (equal (at r 0) "broken") (docs-p (at ch 1))) (fail (if (null (at r 1)) (list "the checker failed without a report") (at r 1))))
                     (t (judge-change run td base (at ch 1) (at r 1)))))
-              (_rm (sh/rm-rf td)))
-         rc)))))
+              (rt (if (pairp rs) (judge-checks cs (if links (cdr rs) rs) run td base dir) 0)) (_rm (sh/rm-rf td)))
+         (fx+ rc rt))))))
 
 ;; Tree that a mode judges, as #(ok tree-or-reason): the index, the merge of a pull request, or the tree of `head`.
 (def- tree-of ((mode str) (base str) (head str)) -> (vec any) !exec
@@ -172,20 +226,24 @@
       ((equal mode "--staged") (vec nil (cat "cannot read the index: " (at r 2))))
       ((equal mode "--pr") (vec nil (cat "the pull request does not merge into its base branch" (if (and (pairp ls) (pairp (cdr ls))) (cat ", starting with " (cadr ls)) (cat ": " (at r 2))))))
       (t (vec nil "cannot resolve the commits")))))
-(def- run-mode ((run str) (mode str) (base0 str) (head0 str)) -> i64 (!io !fs-ro !fs !exec !try)
+(def- run-mode ((run str) (mode str) (base0 str) (head0 str)) -> i64 (!io !fs-ro !fs !exec !actors !try)
   (let* ((base (gc/resolve-commit base0)) (head (gc/resolve-commit head0)) (tr (if (or (equal base "") (equal head "")) (vec nil "cannot resolve the commits") (tree-of mode base head))))
-    (if (at tr 0) (run-check run base (at tr 1)) (fail (list (at tr 1))))))
+    (if (at tr 0) (run-check run base (at tr 1) mode) (fail (list (at tr 1))))))
 
 ;; Judge `ls` in the self-test against the problems `base` and the paths `touched`.
 (def- st-judge ((ls (list str)) (base (list str)) (touched (list str))) -> (vec any) (judge ls (str-set base (make-map)) (str-set touched (make-map)) nil nil))
 (def- st-names ((ln str) (p str)) -> bool (names-touched-p ln (str-set (list p) (make-map))))
+(def- st-find ((rc i64) (out str) (err str)) -> (vec any) (read-run (car (checks)) "/t" rc out err))
 (def- st-change ((p str)) -> any (vec "M" "100644" "100644" "1" "2" p))
 ;; Check the pure rules. gate-test.aln covers the whole path through the gate.
 (def- run-self-test () -> bool
   (let* ((d "[DRIFT] docs/x/a.md:4: [`f`](../../lib/m/a.aln#L3) -> ../../lib/m/a.aln#L4") (e "[ERROR] docs/b.md:9: missing target 'src/gone.aln' in [g](../src/gone.aln)")
          (n "[ERROR] lib/README.md:2: line #L9 out of bounds (1..3) in lib/c.aln") (sum "[FAIL] 2 drifted link(s), 0 BENCH drift(s), and 1 error(s) across 3 docs.") (ok "[OK] Verified 9 local links across 3 docs (0 errors, 0 drift).")
          (all (list d e n)) (rep (read-report 1 (cat d "\n\n" e "\n" sum "\n"))))
-    (and (equal (at rep 0) "report") (equal (at rep 1) (list d e)) (equal (at (read-report 0 (cat ok "\n")) 0) "clean")
+    (and (equal (st-find 0 "[PASS] check-test-hygiene: x\n" "") (vec "clean" nil)) (equal (at (st-find 0 "" "") 0) "broken") (equal (st-find 1 "" "[FAIL] a in /t/b\n[FAIL] check-test-hygiene: 1 violation(s)\n") (vec "report" (list "[FAIL] a in /b")))
+         (equal (at (st-find 1 "" "[FAIL] check-test-hygiene: 1 violation(s)\n") 0) "broken") (equal (at (st-find 1 "" "[FAIL] a\n[FAIL] check-test-hygiene: x violation(s)\n") 0) "broken") (equal (at (st-find 139 "" "[FAIL] a\n[FAIL] check-test-hygiene: 1 violation(s)\n") 0) "broken")
+         (equal (settle (list "a" "b" "a") (list "a" "c") nil nil) (vec (list "b" "a") (list "a")))
+         (equal (at rep 0) "report") (equal (at rep 1) (list d e)) (equal (at (read-report 0 (cat ok "\n")) 0) "clean")
          ;; Silence, other text, a problem before the summary's exit code, a trap, a usage error and a lost summary are no result.
          (equal (at (read-report 0 "") 0) "broken") (equal (at (read-report 0 "[OK]") 0) "broken") (equal (at (read-report 0 (cat d "\n" sum)) 0) "broken") (equal (at (read-report 1 ok) 0) "broken")
          (equal (at (read-report 1 (cat d "\n")) 0) "broken") (equal (at (read-report 2 (cat d "\n" sum)) 0) "broken") (equal (at (read-report 1 sum) 0) "broken")
@@ -209,7 +267,7 @@
          (not (docs-p (list (st-change "docs/a.svg") (st-change "tests/md") (st-change "a.mdx") (st-change "a-md") (st-change "bench/perf_guard/results.json")))))))
 
 ;; Command line entry point.
-(def xa-cli-main () -> i64 (!io !fs-ro !fs !exec !try)
+(def xa-cli-main () -> i64 (!io !fs-ro !fs !exec !actors !try)
   (let* ((a (cdr (sys-argv))) (run (if (and (fx> (len a) 2) (equal (car a) "--runner")) (cadr a) "")) (m (if (equal run "") nil (cddr a))) (n (len m)))
     (cond
       ((equal a (list "--self-test"))

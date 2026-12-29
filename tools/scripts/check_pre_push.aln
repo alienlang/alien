@@ -37,7 +37,8 @@
 ;;;  10. OS flash D2 pins (tools/scripts/pre_push/check-os-d2.aln): a change that touches a file the D2 manifest pins, the manifest,
 ;;;      its runner or either design verifies the row set, every row, the normative design and the outer pin (merged result for --pr)
 ;;;  11. Doc links (tools/scripts/pre_push/check-doc-links.aln): no change may break a documentation link, and a change to
-;;;      documentation needs every link to resolve (merged result for --pr)
+;;;      documentation needs every link to resolve (merged result for --pr). It checks the wiring of the tests too:
+;;;      no push may add a finding of check-test-hygiene.aln
 ;;;  12. Non-blocking OSS Playground refresh step after a passing `--require-ff` main push (or standalone via
 ;;;      `--notify-playground-deploy --base A --head B`) touching watched inputs: one `[NOTICE]` line, or the opt-in detached
 ;;;      deployer when `ALIEN_AUTO_DEPLOY_PLAYGROUND=1` and remote `origin`, run from a trusted snapshot of origin/main (never on
@@ -1921,12 +1922,12 @@
 ;; Runs a trusted helper of tools/scripts/pre_push/. A trusted ref from before the helper gives exit code -1, which neither blocks nor excuses anything.
 (def- run-pre-push-helper ((trusted-sha str) (name str) (args (list str))) -> (vec any) (!io !fs-ro !fs !exec !try)
   (let* ((p (cat "tools/scripts/pre_push/" name)) (st (git-tree-path-state trusted-sha p)))
-    (cond ((equal st "present") (run-trusted-script trusted-sha (if (equal name "check-doc-links.aln") (list "lib" "tools/scripts") (list "tools/scripts/pre_push")) p args))
+    (cond ((equal st "present") (run-trusted-script trusted-sha (if (equal name "check-doc-links.aln") (append (list "lib" "tools/scripts") (let ((r "tests/acr/acr_fixture_registry.aln")) (if (equal (git-tree-path-state trusted-sha r) "absent") nil (list r)))) (list "tools/scripts/pre_push")) p args))
       ((equal st "absent") (print (cat "[PENDING] " name " is not on the trusted ref yet")) (vec -1 "" "")) (t (vec 1 "" (cat "git cannot inspect " p))))))
 ;; Doc links of the index, the head tree or the merged pull request, judged by the helper and checker of the trusted ref. Any problem fails a change that touches documentation; other changes fail only for problems that they cause or whose file they touch.
 (def- doc-links-check ((trusted-sha str) (args (list str))) -> (vec any) (!io !fs-ro !fs !exec !try)
   (let* ((r (run-pre-push-helper trusted-sha "check-doc-links.aln" (append (list "--runner" (resolve-run-bin (or (sh/cwd) "."))) args))) (out (s/trim (cat (at r 1) (at r 2)))))
-    (if (or (fx= (at r 0) -1) (and (fx= (at r 0) 0) (s/contains out "[PASS] check-doc-links: "))) (vec nil (if (s/contains out "[WARN] doc-links: ") out "")) (vec (list (cat "check-doc-links failed" (par/killed-note (at r 0)) ":\n" out)) ""))))
+    (if (or (fx= (at r 0) -1) (and (fx= (at r 0) 0) (s/contains out "[PASS] check-doc-links: "))) (vec nil (if (or (s/contains out "[WARN] ") (s/contains out "[INFO] ")) out "")) (vec (list (cat "check-doc-links failed" (par/killed-note (at r 0)) ":\n" out)) ""))))
 (def- check-doc-links ((trusted-sha str) (args (list str)) (errs (list str))) -> (list str) (!io !fs-ro !fs !exec !try)
   (if (pairp errs) errs (noted (doc-links-check trusted-sha args))))
 ;; Directory density: every directory stays at 50 direct files, or at its count on the comparison commit when that is higher.
