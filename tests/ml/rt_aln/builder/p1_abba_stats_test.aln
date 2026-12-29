@@ -157,6 +157,11 @@
   (if (fx= n 0) acc
     (p99-blocks (fx- n 1) q (cons (ab/make-Block (ab/make-Arm 1.0 1.0 1.0) (ab/make-Arm 1.0 q 1.0)) acc))))
 
+;; n blocks with the constant median ratio q and equal p99s, free of rounding because the legacy median is 1.0.
+(def- median-blocks ((n i64) (q f64) (acc Blocks)) -> Blocks
+  (if (fx= n 0) acc
+    (median-blocks (fx- n 1) q (cons (ab/make-Block (ab/make-Arm 1.0 1.0 1.0) (ab/make-Arm q 1.0 1.0)) acc))))
+
 ;; A constant p99 ratio, bit for bit in the gate and in the control: the ratio, its bounds and both outcomes.
 (def- exact-p99 ((n i64) (q f64) (verdict str) (stable bool)) -> i64
   (let* ((bs (p99-blocks n q nil)) (r (run bs 'latency-p99)))
@@ -308,6 +313,9 @@
             (expect-drift "copy 1.01% slower" (skewed 0 24 1.0101 1.0) 1.0101 1.0 1.0 nil)
             (expect-drift "copy just above 1/1.01" (skewed 0 24 0.9901 1.0) 0.9901 1.0 1.0 t)
             (expect-drift "copy at 0.99, below 1/1.01" (skewed 0 24 0.99 1.0) 0.99 1.0 1.0 nil)
+            (expect-drift "copy exactly at the 1.01 median limit is stable" (median-blocks 24 1.01 nil) 1.01 1.0 1.0 t)
+            (expect-drift "copy exactly at 1/1.01 is stable" (median-blocks 24 (f64/ 1.0 1.01) nil)
+                          (f64/ 1.0 1.01) 1.0 1.0 t)
             (expect-drift "p99 just below 1.10" (skewed 0 24 1.0 1.0999) 1.0 1.0999 1.0999 t)
             (expect-drift "p99 just above 1.10" (skewed 0 24 1.0 1.1001) 1.0 1.1001 1.1001 nil)
             (expect-drift "p99 just above 1/1.10" (skewed 0 24 1.0 0.9091) 1.0 0.9091 0.9091 t)

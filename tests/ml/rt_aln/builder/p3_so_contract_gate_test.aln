@@ -46,6 +46,8 @@
               (unwrap-exports (gate/header-exports (cat "RT_FFI_API" (bytes-byte 9) "int alien_ml_x(void);") "alien_ml_")))
       (expect "unterminated block comment rejected" t (r/err-p (gate/header-exports "/*" "alien_ml_")))
       (expect "incomplete prototype rejected" t (r/err-p (gate/header-exports "RT_FFI_API int alien_ml_bad(void)" "alien_ml_")))
+      (expect "declaration outside the expected prefix rejected" (r/Err "malformed RT_FFI_API declaration at offset 0")
+              (gate/header-exports "RT_FFI_API int other_ml_x(void);" "alien_ml_"))
       (expect "duplicate declaration rejected" t
               (r/err-p (gate/header-exports "RT_FFI_API int alien_ml_x(void); RT_FFI_API int alien_ml_x(void);" "alien_ml_")))
       (conditional-header "disabled branch" "#if 0" "RT_FFI_API int alien_ml_fake(void);")
@@ -182,6 +184,10 @@
           ((fx= key tag) off)
           (t (find-tag image tag (fx+ off 16))))))
 
+;; Find the DT_NULL that ends the linker's dynamic table, so a mutation can spend its slot on a duplicate tag.
+(def- find-null ((image str) (off i64)) -> i64
+  (if (fx= (bytes-u64-at image off) 0) off (find-null image (fx+ off 16))))
+
 ;; Choose a program header whose type can be replaced without moving any data.
 (def- find-program ((image str) (kind i64) (off i64) (left i64)) -> i64
   (cond ((fx= left 0) (error (cat "fixture is missing segment type " (str kind))))
@@ -270,6 +276,10 @@
              '("ELF segment span is out of bounds"))
         (vec "PT_DYNAMIC file and virtual mappings must agree" (fx+ dyn-ph 8) (bytes-u64 64)
              '("PT_DYNAMIC does not match its PT_LOAD mapping"))
+        (vec "duplicate PT_DYNAMIC rejected" stack (sub image dyn-ph (fx+ dyn-ph 56)) '("duplicate PT_DYNAMIC"))
+        (vec "duplicate contract dynamic tag rejected" (find-null image dyn)
+             (bytes-concat (list (bytes-u64 11) (bytes-u64 24)))
+             '("duplicate or out-of-range ELF dynamic tag"))
         (vec "DT_SYMENT must be 24" (fx+ (find-tag image 11 dyn) 8) (bytes-u64 23) '("invalid DT_STRTAB/DT_STRSZ/DT_SYMTAB/DT_SYMENT"))
         (vec "DT_SYMTAB outside PT_LOAD" (fx+ (find-tag image 6 dyn) 8) (bytes-u64 4294967296)
              '("elf: dynamic symbols or their names are outside every load segment"))
@@ -349,12 +359,16 @@
          (sysv (one-bucket-image (read-file versioned-sysv))) (marker (fixture-symbol sysv "ALIEN_ML_1"))
          (marker-ver (fx+ (fixture-section-data sysv 1879048191)
                           (fx/ (fx- marker (fixture-section-data sysv 11)) 12)))
+         (vd (fixture-section-data image 1879048189))
          (empty (replace-bytes (replace-bytes sysv marker (bytes-u32 0)) marker-ver (elf-half 3))))
     (len (list
       (mutated root dir image (vec "non-default version cannot satisfy unversioned export" off (elf-half (fxxor ver 32768)) msg))
       (mutated root dir image (vec "version reference must have a definition" off (elf-half 32767) msg))
       (mutated root dir image (vec "DT_VERSYM must fit in PT_LOAD" (fx+ (find-tag image 1879048176 dyn) 8) (bytes-u64 4294967296)
                                    '("DT_VERSYM is out of bounds")))
+      (mutated root dir image (vec "version hash must match its name" (fx+ vd 8)
+                                   (bytes-u32 (fxxor (bytes-u32-at image (fx+ vd 8)) 1))
+                                   '("wrong ELF version hash")))
       (check-image root dir empty "empty-named marker with an unknown version" '("unexpected export: "))
       (check-image root dir (records-before-aux image) "version records before their auxiliaries accepted"
                    (len image))))))
