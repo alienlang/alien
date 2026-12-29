@@ -3,12 +3,16 @@
 ;;;
 ;;; Emits all 10 P1B overlays via ext/ml/kernels/emit_ml_ptx.aln into an isolated temp directory
 ;;; and verifies exact .version/.target, zero .local, exact kernel names & parameter counts across
-;;; all 92 .visible .entry kernels, plus full ptx_verify_isa + ptx_verify_o2 verification.
+;;; all 92 .visible .entry kernels, plus full ptx_verify_isa + ptx_verify_o2 verification. The cast and
+;;; optimizer-guard modules also run on ml.ptx_interp, where shape checks alone cannot see a lane,
+;;; stride, tail, mask or guard fault in the values a kernel writes.
 
 (import ptx_emit_cabi_verify :as cv)
 (import ml.ptx_verify_o2 :as vo2)
 (import sh :as sh)
 (import str :as s)
+(import ml.ptx_interp :as pi)
+(import ml.simt_sim :as sim)
 
 ;; Fails with a clear diagnostic message when cond-v is false.
 (def- assert! ((msg str) (cond-v bool)) -> bool !io
@@ -100,6 +104,94 @@
       (assert! (cat "generated header empty: " fname) (fx> (len txt) 64))
       txt)))
 
+
+;; ---- executed cast and optimizer-guard kernels ----
+
+;; One entry of a PTX module as a module of its own, for up to 256 threads.
+(def- px-entry ((ptx str) (name str)) -> str
+  (let* ((i (s/index-of ptx (cat ".visible .entry " name "("))) (rest (sub ptx i (len ptx)))
+         (k (s/index-of rest "{")) (head (sub rest 0 k)))
+    (cat ".version 7.8\n.target sm_80\n.address_size 64\n" head
+         (if (s/contains head "ntid") "" ".maxntid 256, 1, 1\n")
+         (sub rest k (fx+ 3 (s/index-of rest "\n}\n"))))))
+;; Buffer and scalar launch arguments, plus n copies of x.
+(def- px-pvec ((xs (list any)) (v any)) -> any (if (null xs) v (px-pvec (cdr xs) (pvec-push v (car xs)))))
+(def- px-buf ((ty sym) (xs (list any))) -> (list any) (pi/ptx-arg-ptr (sim/make-simbuf -1 ty (px-pvec xs (pvec-empty)))))
+(def- px-val ((ty sym) (x any)) -> (list any) (list 'sim-scalar ty x))
+(def- px-same ((x any) (n i64)) -> (list any) (if (fx= n 0) nil (cons x (px-same x (fx- n 1)))))
+;; Elements of the named buffers after one block of nt threads runs.
+(def- px-list ((v any) (i i64)) -> (list any)
+  (if (fx= i (pvec-len v)) nil (cons (pvec-ref v i) (px-list v (fx+ i 1)))))
+(def- px-pick ((m any) (outs (list str))) -> (list any)
+  (if (null outs) nil (cons (px-list (sim/simbuf-data (get m (car outs))) 0) (px-pick m (cdr outs)))))
+(def- px-launch ((ptx str) (nt i64) (args (list any)) (outs (list str))) -> (list any)
+  (let ((r (pi/ptx-launch ptx '(1 1 1) (list nt 1 1) args 100000000)))
+    (if (eq (car r) 'ok) (px-pick (cadr (cdr r)) outs) (error (str (cdr r))))))
+;; Fails by name, with both values, unless got equals want.
+(def- px-want! ((name str) (got any) (want any)) -> bool !io
+  (assert! (cat name ": got " (format-sexp got) ", expected " (format-sexp want)) (equal got want)))
+
+;; Packed bf16 words for the distinct values 16256 + i, and their widened f32 bit patterns.
+(def- px-packed ((i i64) (n i64)) -> (list any)
+  (if (fx= i n) nil
+    (cons (fxor (fx+ 16256 (fx* 2 i)) (fxshl (fx+ 16257 (fx* 2 i)) 16)) (px-packed (fx+ i 1) n))))
+(def- px-wide ((i i64) (n i64)) -> (list any)
+  (if (fx= i n) nil (cons (fxshl (fx+ 16256 i) 16) (px-wide (fx+ i 1) n))))
+;; Widens n bf16 values with nvec eight-wide vectors. The input has room past n, so a wrong element
+;; stride reads a wrong value here instead of stopping the interpreter, and two sentinels follow n.
+(def- px-cast ((ptx str) (nt i64) (nvec i64) (n i64)) -> (list any)
+  (car (px-launch (px-entry ptx "alien_cr9_cast_bf16_f32") nt
+         (list (px-buf 'u32 (px-packed 0 40)) (px-buf 'u32 (px-same 777 (fx+ n 2)))
+               (px-val 'u64 nvec) (px-val 'u64 n))
+         '("out"))))
+;; Lane placement, the scalar tail and the grid stride each get a launch that only they can spoil:
+;; a full vector, a tail with no vector, a tail after one vector, and vectors past the first pass.
+(def- px-check-cast! ((ptx str)) -> bool !io
+  (px-want! "cast vector high bf16 lane" (px-cast ptx 8 1 8) (append (px-wide 0 8) '(777 777)))
+  (px-want! "cast tail bf16 element stride" (px-cast ptx 8 0 6) (append (px-wide 0 6) '(777 777)))
+  (px-want! "cast tail starts after the vector" (px-cast ptx 8 1 11) (append (px-wide 0 11) '(777 777)))
+  (px-want! "cast grid stride covers later vectors" (px-cast ptx 4 8 64) (append (px-wide 0 64) '(777 777))))
+
+;; Flag after scanning bf16 pairs in words, with nw4 vector groups of four words and an odd half.
+;; The masks are the bf16 infinity exponent in the low and in the high half of a word.
+(def- px-finite ((ptx str) (words (list any)) (nw i64) (nw4 i64) (odd i64)) -> (list any)
+  (car (px-launch (px-entry ptx "alien_og_finite_check") 8
+         (list (px-buf 'u32 words) (px-val 'u64 nw) (px-val 'u64 nw4) (px-val 'u32 32640)
+               (px-val 'u32 2139095040) (px-val 'u32 odd) (px-buf 'u32 '(0)))
+         '("flag"))))
+;; State and flag copy of one step advance, for the given flag.
+(def- px-step ((ptx str) (flag i64)) -> (list any)
+  (px-launch (px-entry ptx "alien_og_step_advance") 1
+    (list (px-buf 'u32 (list flag)) (px-buf 'f64 '(3.0 0.5 0.25)) (px-buf 'u32 '(9))
+          (px-val 'f64 0.5) (px-val 'f64 0.5))
+    '("state" "out")))
+;; Parameters and moments after one AdamW step whose decay, moments and denominator are exact in f32:
+;; decay halves the parameter, and a gradient of 2 then moves it by the step size of 2.
+(def- px-adamw ((ptx str)) -> (list any)
+  (px-launch (px-entry ptx "alien_og_adamw") 8
+    (list (px-buf 'f32 '(8.0 8.0 -8.0)) (px-buf 'f32 '(0.0 2.0 -2.0)) (px-buf 'f32 '(0.0 0.0 0.0))
+          (px-buf 'f32 '(0.0 0.0 0.0)) (px-val 'u64 3) (px-val 'u32 0) (px-buf 'u32 '(0))
+          (px-val 'u64 0) (px-val 'u64 0) (px-val 'u64 0) (px-val 'f32 1.0) (px-val 'u32 0)
+          (px-val 'u32 1) (px-val 'f64 1.0) (px-val 'f64 0.0) (px-val 'f64 0.0) (px-val 'f32 0.0)
+          (px-val 'f32 1.0) (px-val 'f32 0.0) (px-val 'f32 1.0) (px-val 'f32 1.0) (px-val 'f32 0.5)
+          (px-val 'f32 2.0) (px-val 'f32 2.0))
+    '("p" "m" "v")))
+;; A non-finite high half, an odd trailing half, a flagged step beside a clean one, and weight decay.
+;; The odd half sits past two finite words, where a halved byte offset would read a finite word.
+(def- px-check-guard! ((ptx str)) -> bool !io
+  (let ((fin (fxor 16256 (fxshl 16257 16))) (hi-inf (fxor 16256 (fxshl 32640 16))))
+    (px-want! "og finite scan sees the high half"
+      (list (px-finite ptx (px-same fin 4) 4 1 0) (px-finite ptx (list fin fin hi-inf fin) 4 1 0))
+      '((0) (1)))
+    (px-want! "og finite scan sees the odd half"
+      (list (px-finite ptx (list fin fin 16256) 2 0 1) (px-finite ptx (list fin fin 32640) 2 0 1))
+      '((0) (1)))
+    (px-want! "og flagged step does not advance"
+      (list (px-step ptx 1) (px-step ptx 0))
+      '(((3.0 0.5 0.25) (1)) ((4.0 0.25 0.125) (0))))
+    (px-want! "og adamw weight decay multiplies" (px-adamw ptx)
+      '((4.0 2.0 -2.0) (0.0 2.0 -2.0) (0.0 4.0 4.0)))))
+
 ;; Verifies standard array overlays (fp8, dw-stream, cast, recsys-e2e, shampoo, optim-guard, hybrid-tbe, interact-bmm).
 (def- verify-array-overlays! ((td str)) -> i64 (!io !fs-ro !exec !try)
   (let* ((n1 (verify-ptx-module!
@@ -114,9 +206,10 @@
                (list (cons "dw_stream_dense_preproc_bf16" 9)
                      (cons "dw_stream_jagged_hash_mod" 12)
                      (cons "dw_stream_uhm_trunc_pad" 8))))
+         (cast-ptx (extract-sym-ptx (emit-and-read! td "cuda-cast" "rt_cuda_cast_ptx.h") "RT_CUDA_CAST_PTX" nil))
          (n3 (verify-ptx-module!
                "cuda-cast"
-               (extract-sym-ptx (emit-and-read! td "cuda-cast" "rt_cuda_cast_ptx.h") "RT_CUDA_CAST_PTX" nil)
+               cast-ptx
                "7.0" "sm_80"
                (list (cons "alien_cr9_cast_f32_bf16" 4) (cons "alien_cr9_cast_f32_f16" 4)
                      (cons "alien_cr9_cast_bf16_f32" 4) (cons "alien_cr9_cast_f16_f32" 4)
@@ -135,9 +228,10 @@
                (list (cons "sh_adam" 9) (cons "sh_norm" 6) (cons "sh_sparse" 11) (cons "sh_matrix" 6)
                      (cons "sh_graft" 6) (cons "sh_tile" 8) (cons "sh_adam_tw_max" 9)
                      (cons "sh_adam_tw_reduce" 3) (cons "sh_adam_tw_apply" 10))))
+         (guard-ptx (extract-sym-ptx (emit-and-read! td "optim-guard" "rt_cuda_optim_guard_ptx.h") "RT_OG_PTX" nil))
          (n6 (verify-ptx-module!
                "optim-guard"
-               (extract-sym-ptx (emit-and-read! td "optim-guard" "rt_cuda_optim_guard_ptx.h") "RT_OG_PTX" nil)
+               guard-ptx
                "7.0" "sm_80"
                (list (cons "alien_og_finite_check" 7) (cons "alien_og_adamw" 24)
                      (cons "alien_og_adagrad" 16) (cons "alien_og_step_advance" 5))))
@@ -156,6 +250,8 @@
                      (cons "alien_copy_2d_slice_scaled_f32" 9) (cons "alien_copy_2d_slice_scaled_bf16" 9)
                      (cons "alien_sharded_unpack_f32" 8) (cons "alien_sharded_unpack_bf16" 8)
                      (cons "alien_sharded_pack_scaled_f32" 9) (cons "alien_sharded_pack_scaled_bf16" 9)))))
+    (px-check-cast! cast-ptx)
+    (px-check-guard! guard-ptx)
     (fx+ (fx+ (fx+ n1 n2) (fx+ n3 n4)) (fx+ (fx+ n5 n6) (fx+ n7 n8)))))
 
 ;; Verifies headerless-macro overlays (tbe-fast [23 kernels] and hstu-fast [18 kernels]) both separately and combined.
