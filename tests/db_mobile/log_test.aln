@@ -557,10 +557,26 @@
          (equal (scan-x junk mx mx -1 nil 0) (ok-tail (len top)))
          (equal (scan-x junk mx mx mx t 0) (ok-clean (len top))))))
 
+;; Group 27: a log that ends at an unrecorded stop is complete there, with its last frame above the
+;; cut or below it. Bytes after the top LSN are a cut tail only in a log without a stop.
+(def- g-ends-at-stop () -> bool
+  (let* ((two (log-a 1 (list "a" "b"))) (mx (dbt/DB-U60-MAX))
+         (top (cat (header 1 (salt-a) mx) (frame (salt-a) 1 mx "z"))) (junk (cat top "junk"))
+         (complete (lambda ((sc lg/Scan)) -> bool
+                     (and (fx= (lg/scan-last-lsn sc) 2) (fx= (lg/scan-end-offset sc) (len two))
+                          (not (lg/scan-tail-ended sc))))))
+    (and (all-of (list 0 2) (lambda (cut) (ok-with (scan-a two 1 cut 2 2 nil) complete)))
+         (ok-with (lg/adml-scan-chunk two 0 1 (salt-a) 1 0 0 2 2 nil 10 t)
+           (lambda (pr) (and (fx= (cdr pr) -1) (complete (car pr)))))
+         (all-of (list 0 mx)
+           (lambda (cut)
+             (and (equal (scan-x junk cut mx -1 nil 1) (ok-tail (len top)))
+                  (equal (scan-x junk cut mx mx nil 1) (ok-clean (len top)))))))))
+
 ;; Run every group; return 0 when all pass, else the 1-based index of the first failing group.
 (def main () -> i64
   (run-groups (list g-header g-frame g-decode g-limit g-scan g-corrupt g-cut g-edges g-skip g-chunk
                     g-precut-overlap-crc g-precut-overlap-stream g-frame-trailer g-gap-payload
                     g-gap-precut g-gap-seed g-gap-lsn g-gap-frame20 g-gap-skip20 g-gap-chunk-end
                     g-gap-recorded g-gap-chunk36 g-gap-top-tail g-overlap-resume
-                    g-chunk-end-floor g-precut-top-end) 1))
+                    g-chunk-end-floor g-precut-top-end g-ends-at-stop) 1))

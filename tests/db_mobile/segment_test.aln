@@ -478,12 +478,12 @@
   (let ((end (fx- (len raw) 4)))
     (cat (sub raw 0 end) (bytes-u32 (crc32c-str (crc32c-str 0 raw 0 80) raw foff (fx- end foff))))))
 
-;; Group 14: a wrong block size, block count or reserved word in a v2 footer fails despite a good
-;; checksum.
+;; Group 14: a wrong magic, block size, block count or reserved word in a v2 footer fails despite a
+;; good checksum, whichever byte of the word is wrong.
 (def- g-adms-v2-footer-words () -> bool
   (let* ((pay "v2payload") (raw (rows-v2 pay)) (foff (fx+ 80 (len pay))))
     (and (equal (reseal-v2 raw foff) raw) (err= (sg/adms-decode raw) 0)
-         (all-of (list 4 8 12)
+         (all-of (list 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15)
            (lambda (row) (err= (sg/adms-decode (reseal-v2 (flip raw (fx+ foff row)) foff)) 5))))))
 
 ;; Group 15: an eager v2 decode checks every payload block, not only the first.
@@ -501,9 +501,36 @@
     (and (err= (sg/adms-decode raw) 0) (err= (enc 4 7 1) 0) (err= (enc 2 0 1) 5)
          (err= (sg/adms-decode (reseal (set-byte raw 52 1))) 5))))
 
+;; Group 17: a v2 segment has an exact length. Bytes between its footer and its checksum fail, both
+;; when the checksum covers them and when it is still the one of the header and footer.
+(def- g-adms-v2-exact-length () -> bool
+  (let* ((pay "v2payload") (raw (rows-v2 pay)) (foff (fx+ 80 (len pay))) (end (fx- (len raw) 4))
+         (crc (sub raw end (len raw))))
+    (and (err= (sg/adms-decode raw) 0)
+         (all-of (list "x" "four" (sub raw foff end))
+           (lambda (extra)
+             (let ((long (cat (sub raw 0 end) extra crc)))
+               (and (err= (sg/adms-decode long) 1)
+                    (err= (sg/adms-decode (reseal-v2 long foff)) 1))))))))
+
+;; Group 18: a manifest entry of an unowned kind has neither an owner nor a definition version, on
+;; encode and on decode. Either one alone fails.
+(def- g-admn-unowned-entry () -> bool
+  (let* ((enc (lambda ((kind i64) (owner i64) (dv i64)) -> (res/Result str sg/SegErr)
+                (let ((e (sg/make-segentry kind "seg-1-0.adms" 100 1 0 owner dv)))
+                  (sg/admn-encode
+                    (std-manifest 0 0 1 nil (list (genesis-entry) e) (list (log-at 1 1 0)))))))
+         ;; The entry starts at 168, its owner at 232 and its definition version at 236.
+         (slot (ok-str (enc 2 0 0))))
+    (and (err= (sg/admn-decode slot) 0) (err= (enc 4 7 1) 0)
+         (err= (enc 2 0 1) 10) (err= (enc 2 7 0) 10)
+         (all-of (list 232 236)
+           (lambda (off) (err= (sg/admn-decode (reseal (set-byte slot off 1))) 10))))))
+
 ;; Return 0 when all groups pass, else the 1-based index of the first failing group.
 (def main () -> i64
   (run-groups (list g-errors-names g-admn-roundtrip g-admn-select g-admn-reject g-adms g-hardening
                     g-admn-padding g-adms-v2-trailer g-adms-v2-block g-admn-prefix-length
                     g-select-pairs g-far-duplicates g-padding-pairs g-adms-v2-footer-words
-                    g-adms-v2-every-block g-adms-unowned-version) 1))
+                    g-adms-v2-every-block g-adms-unowned-version g-adms-v2-exact-length
+                    g-admn-unowned-entry) 1))

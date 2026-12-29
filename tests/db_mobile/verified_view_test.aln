@@ -13,9 +13,16 @@
 (def- (err-code a) ((r (res/Result a sg/SegErr))) -> i64
   (match r ((res/Ok _) 0) ((res/Err e) (sg/seg-err-code e))))
 
-;; A row segment of envelope version ver whose payload is n zero bytes.
+;; n >= 7 payload bytes that cycle through 1 to 7: no byte is zero, no two neighbors are equal, and
+;; every 8 bytes are a valid i61.
+(def- payload ((n i64)) -> str
+  (let ((seven (bytes-concat (list (bytes-byte 1) (bytes-byte 2) (bytes-byte 3) (bytes-byte 4)
+                                   (bytes-byte 5) (bytes-byte 6) (bytes-byte 7)))))
+    (strbuf-to-str (strbuf-push-backref! (strbuf-push-str! (strbuf-new n) seven) 7 (fx- n 7)))))
+
+;; A row segment of envelope version ver around payload n.
 (def- rows-seg ((ver i64) (n i64)) -> str
-  (let* ((pay (bytes-from-tvec (u8-vec-make n 0) 0 n))
+  (let* ((pay (payload n))
          (fp "0123456789abcdef0123456789abcdef")
          (hdr (sg/make-segheader (sg/SEG-KIND-ROWS) fp 1 0 0 1 n 1)))
     (match (if (fx= ver 2) (sg/adms-encode-v2 hdr pay) (sg/adms-encode hdr pay))
@@ -47,38 +54,61 @@
 ;; Whether a read returned the expected value, and the id of the segment it found corrupt.
 (type Got (pair bool (? vv/VerifiedSegId)))
 
-;; True iff, with the second block damaged, a read of width bytes that stops at the block edge still
-;; succeeds and one that crosses it by a byte fails with the view's id. Both succeed on raw itself.
+;; Outcome of a read: 1 when it returned the expected value, 2 when it failed with the view's id.
+(def- outcome ((v vv/VerifiedView) (g Got)) -> i64
+  (cond ((car g) (if (null (cdr g)) 1 3)) ((equal (cdr g) (vv/vv-id v)) 2) (t 3)))
+
+;; True iff a read of width bytes succeeds beside a damaged block and fails when it takes even one
+;; byte from it. Either block of raw is damaged in turn, at a byte that no read here returns. Each
+;; read runs on a new cache and on one that has already verified the intact block.
 (def- guards-edge ((raw str) (width i64)
                    (read (fn (vv/VerifiedView vv/VerifiedCache i64) Got))) -> bool
-  (let* ((n (len raw)) (hurt (fx+ 80 65543))
-         (bad (cat (sub raw 0 hurt) (bytes-byte 1) (sub raw (fx+ hurt 1) n)))
-         (try (lambda ((s str) (off i64)) -> i64
-                (match (vv/vv-open-lazy (ext-bytes-from-str s) "s" (seg-crc raw)
-                         (vv/vv-cache-new 1))
-                  ((res/Err _) -1)
-                  ((res/Ok o)
-                   (let* ((v (car (cdr o))) (r (read v (cdr (cdr o)) off)))
-                     (cond ((car r) 1) ((equal (cdr r) (vv/vv-id v)) 2) (t 3)))))))
-         (edge (fx- 65536 width)))
-    (and (fx= (try raw edge) 1) (fx= (try raw (fx+ edge 1)) 1)
-         (fx= (try bad edge) 1) (fx= (try bad (fx+ edge 1)) 2))))
+  (let* ((hurt (lambda ((i i64)) -> str
+                 (cat (sub raw 0 (fx+ 80 i)) (bytes-byte 0) (sub raw (fx+ 81 i) (len raw)))))
+         (gives (lambda ((s str) (intact i64) (off i64) (want i64)) -> bool
+                  (match (vv/vv-open-lazy (ext-bytes-from-str s) "s" (seg-crc raw)
+                           (vv/vv-cache-new 1))
+                    ((res/Err _) nil)
+                    ((res/Ok o)
+                     (let* ((v (car (cdr o))) (cold (cdr (cdr o)))
+                            (warm (vv/vblkresult-vcache (vv/vv-ensure-range v cold intact 1))))
+                       (and (fx= (outcome v (read v cold off)) want)
+                            (fx= (outcome v (read v warm off)) want)))))))
+         (first (hurt 0)) (second (hurt 65543)) (edge (fx- 65536 width)))
+    (and (gives raw 0 edge 1) (gives raw 0 (fx+ edge 1) 1) (gives raw 0 65535 1)
+         (gives second 0 edge 1) (gives second 0 (fx+ edge 1) 2) (gives second 0 65535 2)
+         (gives first 65536 65536 1) (gives first 65536 65535 2)
+         (gives first 65536 (fx+ edge 1) 2))))
 
-;; Group 3: a read across a block edge checks both blocks, even when its own bytes are intact.
+;; Group 3: a read across a block edge returns the stored bytes and checks both blocks, even when
+;; its own bytes are intact.
 (def- g-block-edge () -> bool
-  (let ((raw (rows-seg 2 65544)))
+  (let ((raw (rows-seg 2 65544)) (pay (payload 65544)))
     (and (guards-edge raw 4
            (lambda (v vc off)
              (let ((r (vv/vv-u32-at v vc off)))
-               (cons (equal (vv/vblkresult-val r) (res/Ok 0)) (vv/vblkresult-corrupt-id r)))))
+               (cons (equal (vv/vblkresult-val r) (res/Ok (bytes-u32-at pay off)))
+                     (vv/vblkresult-corrupt-id r)))))
          (guards-edge raw 8
            (lambda (v vc off)
-             (let ((r (vv/vv-i61-at v vc off)))
-               (cons (equal (vv/vblkresult-val r) (res/Ok 0)) (vv/vblkresult-corrupt-id r)))))
+             (let ((r (vv/vv-i61-at v vc off))
+                   (want (fx+ (bytes-u32-at pay off)
+                              (fx* (bytes-u32-at pay (fx+ off 4)) 4294967296))))
+               (cons (equal (vv/vblkresult-val r) (res/Ok want)) (vv/vblkresult-corrupt-id r)))))
          (guards-edge raw 3
            (lambda (v vc off)
-             (let ((r (vv/vv-eq-str-at v vc off (bytes-from-tvec (u8-vec-make 3 0) 0 3))))
-               (cons (equal (vv/vblkresult-val r) (res/Ok t)) (vv/vblkresult-corrupt-id r))))))))
+             (let ((r (vv/vv-to-str v vc off 3)))
+               (cons (equal (vv/vblkresult-val r) (res/Ok (sub pay off (fx+ off 3))))
+                     (vv/vblkresult-corrupt-id r)))))
+         ;; A string that differs only in its last byte is not equal.
+         (guards-edge raw 3
+           (lambda (v vc off)
+             (let* ((two (sub pay off (fx+ off 2))) (end (at pay (fx+ off 2)))
+                    (same (vv/vv-eq-str-at v vc off (cat two (bytes-byte end))))
+                    (other (vv/vv-eq-str-at v vc off (cat two (bytes-byte (fx+ end 1))))))
+               (cons (and (equal (vv/vblkresult-val same) (res/Ok t))
+                          (equal (vv/vblkresult-val other) (res/Ok nil)))
+                     (vv/vblkresult-corrupt-id same))))))))
 
 ;; Return 0 when all groups pass, else the 1-based index of the first failing group.
 (def main () -> i64 (run-groups (list g-lazy-crc g-eager-kind g-block-edge) 1))

@@ -6,9 +6,10 @@
   (import db_mobile.sync_tree :as ft)
   (import db_mobile.sync :as sy)
   (import sync_fixtures :as f)
-  (import sync_test_replicas :only (peer put1 put2 del1 put-range err-code cell))
+  (import sync_test_replicas :only (peer strict-peer far-pt table-of put1 put2 del1 put-range
+                                    err-code cell))
   (import sync_test_requester :only (start asks make-end end-a end-b end-st drive drive-paused converged trips
-                                     mgr-start reply failed roots sum))
+                                     mgr-start reply failed roots sum leaf-of))
   (export g-reconcile g-paused g-manager g-final-roots)
 
   ;; A pulled tombstone still travels through peer clock admission, unlike a restored log record.
@@ -31,6 +32,45 @@
            (f/chk "refused pull leaves replica unchanged"
                   (match bad ((sy/PassFailed _ _ rep) (equal rep a)) (_ nil))))))
 
+  ;; A pulled row above the receive limit is stored and reported, but does not move the clock. A
+  ;; strict replica refuses the same row and keeps its state.
+  (def- g-pull-far () -> bool
+    (let* ((far (f/cell-row 1 (f/version (far-pt 5000) 1004) (rg/LiveAlive) (map)))
+           (pull (lambda ((r sy/SyncReplica)) -> sy/PassStep
+                   (reply r (reply r (start r 5) (roots (sum 1 1 1)))
+                          (list (sy/AnsRows 1 (ft/prefix-root) (list far) nil)))))
+           (lax (peer 1005)) (strict (strict-peer 1005)))
+      (and (f/chk "a far pulled row is stored and reported, and the clock stays"
+                  (match (pull lax)
+                    ((sy/PassSendReq _ rq rep skew)
+                     (and skew (equal (sy/syncreq-items rq) (list (sy/ReqRoots)))
+                          (has (sy/synctable-cell-rows (table-of rep 1)) 1) (equal (cell rep 1) far)
+                          (equal (sy/syncreplica-hlc rep) (sy/syncreplica-hlc lax))))
+                    (_ nil)))
+           (f/chk "a strict replica refuses a far pulled row"
+                  (match (pull strict)
+                    ((sy/PassFailed _ e rep) (and (fx= (sy/sync-err-code e) 7) (equal rep strict)))
+                    (_ nil))))))
+
+  ;; An absent key in a partial answer counts as answered: the next request starts after it. After
+  ;; an answer to all keys the pass asks for roots.
+  (def- g-absent-consumed () -> bool
+    (let* ((r (put1 (peer 1006) 1 "own" 1.0 5000)) (ks (f/visit-order 1 4))
+           (st (reply r (reply r (start r 9) (roots (sum 4 1 1)))
+                      (list (sy/AnsKeys 1 (ft/prefix-root) nil (f/map-list leaf-of ks)))))
+           (absent (lambda ((pk i64)) -> sy/SyncRowOrAbsent (sy/SyncGotAbsent pk)))
+           (row (lambda ((pk i64)) -> sy/SyncRowOrAbsent
+                  (sy/SyncGotRow (f/cell-row pk (f/version 5000 1007) (rg/LiveAlive) (map)))))
+           (after (lambda ((its (list sy/SyncRowOrAbsent)) (more bool)) -> sy/SyncReqItem
+                    (f/last (asks (reply r st (list (sy/AnsPushOk 1 1)
+                                                   (sy/AnsRowsFor 1 its more))))))))
+      (and (f/chk "all four keys are asked for" (equal (f/last (asks st)) (sy/ReqRowsFor 1 ks)))
+           (f/chk "an absent key and a row are both answered"
+                  (equal (after (list (absent (car ks)) (row (nth 1 ks))) t)
+                         (sy/ReqRowsFor 1 (f/drop 2 ks))))
+           (f/chk "roots follow an answer to all keys"
+                  (equal (after (f/map-list absent ks) nil) (sy/ReqRoots))))))
+
   ;; Group 2: identical replicas in one round trip, a paged pull, slices with at most two rows per answer, a multi-level
   ;; diff of 150 rows with a delete, and two replicas that share an id.
   (def g-reconcile () -> bool
@@ -40,7 +80,7 @@
            (a2 (put2 (del1 (put-range a0 1 90 "a" 6000) 60 6500) 2 1 "a1" 6500))
            (deep (drive a2 (put2 (put-range b0 50 150 "b" 6100) 2 1 "b1" 6600) (start a2 200) 7000 16 200))
            (c1 (put1 a0 200 "aaa" 1.0 7000)))
-      (and (g-pull-clock)
+      (and (g-pull-clock) (g-pull-far) (g-absent-consumed)
            (converged "empty replicas" same) (f/want "empty replicas: round trips" 1 (trips same))
            (converged "paged pull" (drive a0 full (start a0 50) 5001 3 50))
            (converged "two rows per answer" part) (f/chk "two rows per answer: several slices" (fx>= (trips part) 4))
