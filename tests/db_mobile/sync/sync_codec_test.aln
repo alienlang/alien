@@ -385,7 +385,75 @@
          (f/want "has-a mid ok" 0 (req-code a-mid))
          (f/want "has-a 2 bad" 6 (req-code a-bad)))))
 
+;; Group 8: more mutation gaps the earlier groups miss, each with its valid control and exact code.
+;; Pass and sequence at DB-U60-MAX prove both upper bounds in the codec and in sync-respond, which
+;; a check that narrowed either bound by one would refuse. The last clock stamp does the same for
+;; the encoder ceiling, and the wire cases pin the rows-for slice, tags and flags on both sides.
+(def- g-more-mutation-gaps () -> bool
+  (let* ((u60 (dbt/DB-U60-MAX))
+         (ce (rg/HLC-CEILING-MS))
+         (root (cat (u8 0) (u64 0)))
+         (rep (f/replica 11 1 (list (f/table 1 (val/SyncCell) (list 'str) 64)) nil))
+         (fp (sy/syncreplica-schema-fp rep))
+         (h-max (sy/make-syncmsghdr 1 1 (fp32 65) u60 u60))
+         (w-max (f/must "max pass and sequence encode"
+                        (sc/admc-encode-req (sy/make-syncreq h-max (list (sy/ReqRoots))))))
+         (back (to-req w-max))
+         (hdr-code (lambda ((pass i64) (seq i64)) -> i64
+                     (code (sc/admc-encode-req
+                            (sy/make-syncreq (sy/make-syncmsghdr 1 1 (fp32 65) pass seq)
+                                             (list (sy/ReqRoots)))))))
+         (push-code (lambda ((v rg/RegVer)) -> i64
+                      (code (sc/admc-encode-req
+                             (sy/make-syncreq (hdr)
+                                              (list (sy/ReqPush 1 (list (f/gran-dead 1 v)))))))))
+         (keys-code (lambda ((pks (list i64))) -> i64
+                      (code (sc/admc-encode-req
+                             (sy/make-syncreq (hdr) (list (sy/ReqRowsFor 1 pks)))))))
+         (slice (lambda ((n i64)) -> str (req (cat (one 5) (u16 n) (times n (u64 1))))))
+         (resp-of (lambda ((h sy/SyncMsgHdr) (st sy/SyncRespStatus)) -> i64
+                    (code (sc/admc-encode-resp (sy/make-syncresp h st nil)))))
+         (dead (req (cat (one 6) (u16 1) (u8 2) (u64 1) (u64 1) (u64 1) (u8 0))))
+         (for-absent (resp (cat (one 5) (u8 0) (u16 1) (u8 0) (u64 1))))
+         (answer (lambda ((pass i64) (seq i64)) -> (? sy/SyncResp)
+                   (sy/respondresult-resp
+                    (sy/sync-respond rep
+                                     (sy/make-syncreq (sy/make-syncmsghdr 1 1 fp pass seq)
+                                                      (list (sy/ReqRoots)))
+                                     1000 10000))))
+         (r-max (answer u60 u60))
+         (s-max (if (null r-max) -1 (sy/sync-resp-status-code (sy/syncresp-status r-max)))))
+    (and (f/want "pass max kept" u60 (sy/syncmsghdr-pass-id (sy/syncreq-hdr back)))
+         (f/want "sequence max kept" u60 (sy/syncmsghdr-req-seq (sy/syncreq-hdr back)))
+         (f/want "pass 0 encode bad" 1 (hdr-code 0 1))
+         (f/want "sequence 0 encode bad" 1 (hdr-code 1 0))
+         (f/want "last clock stamp encodes" 0 (push-code (ver (fx- ce 1) 65535 1)))
+         (f/want "clock ceiling encode bad" 6 (push-code (rg/make-regver (fxshl ce 16) 1)))
+         (f/want "one key encodes" 0 (keys-code (list 1)))
+         (f/want "no keys encode bad" 7 (keys-code nil))
+         (f/want "64 keys decode" 0 (req-code (slice 64)))
+         (f/want "65 keys decode bad" 7 (req-code (slice 65)))
+         (f/want "response header ok" 0 (resp-of (hdr) (sy/RespOk)))
+         (f/want "resp group 0 bad" 1 (resp-of (sy/make-syncmsghdr 1 0 (fp32 65) 1 1) (sy/RespOk)))
+         (f/want "fingerprint 32 ok" 0 (resp-of (hdr) (sy/RespSchemaMismatch (fp32 99))))
+         (f/want "fingerprint 31 bad" 6 (resp-of (hdr) (sy/RespSchemaMismatch (f/copies 99 31))))
+         (f/want "fingerprint 33 bad" 6 (resp-of (hdr) (sy/RespSchemaMismatch (f/copies 99 33))))
+         (f/want "row tag 2 ok" 0 (req-code dead))
+         (f/want "row tag 3 bad" 5 (req-code (req (cat (one 6) (u16 1) (u8 3)))))
+         (f/want "rows-for absent ok" 0 (resp-code for-absent))
+         (f/want "rows-for tag 2 bad" 5 (resp-code (resp (cat (one 5) (u8 0) (u16 1) (u8 2)))))
+         (f/want "rows-for flag 1 ok" 0 (resp-code (resp (cat (one 5) (u8 1) (u16 0)))))
+         (f/want "rows-for flag 2 bad" 6 (resp-code (resp (cat (one 5) (u8 2) (u16 0)))))
+         (f/want "keys flag 0 ok" 0 (resp-code (resp (cat (one 3) root (u8 0) (u16 0)))))
+         (f/want "keys flag 2 bad" 6 (resp-code (resp (cat (one 3) root (u8 2) (u16 0)))))
+         (f/want "rows flag 1 ok" 0 (resp-code (resp (cat (one 4) root (u8 1) (u16 0)))))
+         (f/want "rows flag 2 bad" 6 (resp-code (resp (cat (one 4) root (u8 2) (u16 0)))))
+         (f/chk "responder answers max pass and sequence" (not (null r-max)))
+         (f/want "responder max header ok" 0 s-max)
+         (f/chk "responder silent on pass 0" (null (answer 0 1)))
+         (f/chk "responder silent on sequence 0" (null (answer 1 0))))))
+
 ;; Return 0 when all groups pass; a failed check stops the run before that.
 (def main () -> i64
   (if (and (g-requests) (g-responses) (g-over-wire) (g-hostile-scalars) (g-hostile-counts) (g-encode-fields) (g-encode-budgets)
-           (g-utf8) (g-mutation-gaps)) 0 1))
+           (g-utf8) (g-mutation-gaps) (g-more-mutation-gaps)) 0 1))
