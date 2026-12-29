@@ -472,7 +472,7 @@
                       "JNI_NEGATIVE_OK cases=208 codes=-1,-3,-5,INT_MIN messages=owned,null,empty,long success=clear")
                (equal (s/trim (at signed 2)) ""))
         (sh/exec-timeout 300 nil (list out-bin "--faults") "")
-        (vec 1 (cat (at signed 1) (at corners 1)) (cat (at signed 2) (at corners 2)))))
+        (vec 1 "" (cat (jni-result-text "negative-rc" signed) (jni-result-text "corners" corners)))))
       (vec 1 "" (at c2 2)))))
 
 ;; Pin all adversarial families rather than accepting an exit-zero driver that silently drops one.
@@ -500,6 +500,11 @@
          (s/contains out "[PASS] ampk_jni vision:")
          (s/contains out "[PASS] ampk_jni speech:"))))
 
+;; Include status even when a timeout produces no output, for every failed JNI run.
+(def- jni-result-text ((name str) (r (vec any))) -> str
+  (cat name " rc=" (str (at r 0)) (if (fx= (at r 0) 124) " (timeout)" "")
+       ": " (at r 1) (at r 2) " | "))
+
 ;; Verify Valgrind Memcheck (0 errors, 0 bytes leaked) on the model run and the fault run.
 (def- check-jni-valgrind ((b-cl str) (b-flt str) (uni-path str) (wp str) (vp str) (ip str)) -> (pair i64 i64) (!io !fs-ro !exec)
   (let ((is-mac (host-darwin-p))
@@ -519,7 +524,8 @@
                 (ok2 (and (fx= (at r2 0) 0) (equal (s/trim (at r2 1)) (want-faults)))))
            (if (and ok1 ok2 (fx= (at r3 0) 0) (s/contains (at r3 1) "JNI_CORNERS_OK"))
              (progn (print "[PASS] mobile jni valgrind: models + pthreads + corners + faults passed Memcheck (0 errors, 0 bytes leaked)") (cons 0 0))
-             (progn (print-err (cat "[FAIL] mobile jni valgrind: " (cat (at r1 2) (cat " | " (cat (at r2 2) (at r3 2)))))) (cons 1 0))))))))
+             (progn (print-err (cat "[FAIL] mobile jni valgrind: " (jni-result-text "models" r1)
+                                    (jni-result-text "faults" r2) (jni-result-text "corners" r3))) (cons 1 0))))))))
 
 ;; A probe can skip missing sanitizer runtimes, but a failed instrumented bridge is always fatal.
 (def- check-jni-sanitizers ((dir str) (rt-obj str) (liba str) (args (list str))) -> (pair i64 i64) (!io !fs !fs-ro !exec)
@@ -532,7 +538,8 @@
              (rf (run-jni-faults cc flags rt-obj liba (cat dir "/jni_asan_faults"))))
         (if (and (jni-run-ok-p r) (jni-faults-ok-p rf))
           (progn (print "[PASS] mobile jni ASan+UBSan") (cons 0 0))
-          (progn (print-err (cat "[FAIL] mobile jni ASan+UBSan: " (at r 1) (at r 2) (at rf 1) (at rf 2))) (cons 1 0)))))))
+          (progn (print-err (cat "[FAIL] mobile jni ASan+UBSan: " (jni-result-text "models" r)
+                                 (jni-result-text "faults" rf))) (cons 1 0)))))))
 
 ;; Exercise real text, Whisper, VAD and vision models alongside the fault model.
 (def- check-jni-suite ((dir str) (liba str) (model-path str)) -> (pair i64 i64) (!io !fs !fs-ro !exec)
@@ -559,8 +566,9 @@
                        (rf-bad (if (jni-faults-ok-p rf) (sh/exec-cmd (list b-flt "--faults" "extra") "") (vec 0 "" ""))))
                   (if (not (and (jni-faults-ok-p rf) (jni-faults-ok-p rf-gc) (fx= (at rf-bad 0) 2)))
                     (progn
-                      (print-err (cat "[FAIL] mobile jni faults: want " (want-faults) "\n" (at rf 1) (at rf 2) (at rf-gc 1) (at rf-gc 2)
-                                      " | bad-arity=" (str (at rf-bad 0))))
+                      (print-err (cat "[FAIL] mobile jni faults: want " (want-faults) "\n"
+                                      (jni-result-text "clang" rf) (jni-result-text "gcc" rf-gc)
+                                      "bad-arity=" (str (at rf-bad 0))))
                       (cons 1 0))
                     (let* ((b-cl (cat dir "/jni_clang"))
                            (b-ub (cat dir "/jni_ubsan"))
@@ -574,11 +582,12 @@
                            (c1 (link-jni-bin cl (list "-Os") rt-obj liba b-cl))
                            (r1 (cond ((not (car spf)) (vec 1 "" (cat "speech fixtures: " wp)))
                                      ((not (car vif)) (vec 1 "" (cat "vision fixture: " ip)))
+                                     ;; Bound worker prefill waits even when the native model call never returns.
                                      ((fx= (at c1 0) 0) (sh/exec-timeout 60 nil (list b-cl uni-path wp vp ip) ""))
                                      (t (vec 1 "" (at c1 2)))))
                            (r-u (if (fx= (at c1 0) 0) (sh/exec-cmd (list b-cl) "") (vec 1 "" "build failed")))
                            (r-ev (if (and (fx= (at c1 0) 0) (car spf))
-                                   (sh/exec-cmd (list b-cl uni-path wp vp "") "")
+                                   (sh/exec-timeout 60 nil (list b-cl uni-path wp vp "") "")
                                    (vec 0 "" "skipped")))
                            (c2 (link-jni-bin cl (list "-O1" "-fsanitize=undefined" "-fsanitize-trap=undefined")
                                              rt-obj liba b-ub))
@@ -598,12 +607,9 @@
                           (print "[PASS] mobile jni corners: 4095/4096/NUL, empty/null/oversized token bytes, INT_MAX cap, int/float alignment, retired ABA")
                           (print (cat "[PASS] mobile jni faults (clang UBSan-trap" (if (null gc) "" ", gcc") "): " (want-faults)))
                           (cons (fx+ (car rv) (car rs)) (fx+ sk (fx+ (cdr rv) (cdr rs)))))
-                        (progn (print-err (cat "[FAIL] mobile jni shim: r1="
-                                               (cat (str (at r1 0)) (cat " " (cat (at r1 2)
-                                                    (cat " | usage=" (cat (str (at r-u 0))
-                                                    (cat " | empty-vis=" (cat (str (at r-ev 0))
-                                                    (cat " | r2=" (cat (str (at r2 0)) (cat " " (cat (at r2 2)
-                                                    (cat " | r3=" (cat (str (at r3 0)) (cat " " (at r3 2)))))))))))))))))
+                        (progn (print-err (cat "[FAIL] mobile jni shim: " (jni-result-text "r1" r1)
+                                               (jni-result-text "usage" r-u) (jni-result-text "empty-vis" r-ev)
+                                               (jni-result-text "r2" r2) (jni-result-text "r3" r3)))
                                (cons 1 sk)))))))))))))
 
 ;; Verify every pass record in ps has sequential pos (1..N), exact interval label, and monotonic start_ns <= end_ns.
