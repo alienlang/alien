@@ -127,7 +127,7 @@
       "m0_num_test*2 m0_pure_probe m12_bh3_dist_ckpt_ag_test m12_ptx_interp_r16_test*2 m15_tp4_itl_p99_sched_test"
       "m17_sm90a_wgmma_ffi_test m18_ann_awq_load_steps_fs_test m18_ann_rl_verb_frames_fs_test m18_bd2_dma_ops_fs_test"
       "m18_c7a_rt_lib_fs_test m18_c7b_interact_recsys_fs_test m18_c7c_vulkan_ops_fs_test m18_c7d_dw_stream_hsoc_fs_test"
-      "m18_c7e_mock_cuda_fs_test m18_c8b_audio_omni_tts_fs_test m18_c9d_dw_arena_guards_fs_test"
+      "m18_c7e_mock_cuda_fs_test m18_c8b_audio_omni_tts_fs_test*2 m18_c9d_dw_arena_guards_fs_test"
       "m18_c9e_pass2_cuda_dist_fs_test m18_etbe_frames_fs_test m18_flash_xform_trace_test m18_gemm_qmm_dispatch_fs_test"
       "m18_gir_cuda_kernels_test m18_gir_plan_ops_pr_test m18_gir_recsys_part2_test m18_gpu_launch_trace_fs_test"
       "m18_io_steps_fs_test m18_jagged_frames_fs_test m18_leaf_seed_cache_test m18_mxfp4_quant_ptx_exec_test"
