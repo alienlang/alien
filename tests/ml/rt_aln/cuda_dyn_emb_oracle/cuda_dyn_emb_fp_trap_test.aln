@@ -1,0 +1,241 @@
+;;; tests/ml/rt_aln/cuda_dyn_emb_oracle/cuda_dyn_emb_fp_trap_test.aln -- FP trap sweep for the DYN_EMB runtime
+;;;
+;;; The DYN_EMB planner must reject a nonfinite init scale without executing a
+;;; floating point comparison on it: a signaling NaN (for example the raw
+;;; binary64 token 0x7ff0000000000001) passed through f64- or f64= would set
+;;; FE_INVALID, and with the exception trapped it would raise. Finiteness is
+;;; decided on raw bits only (u64 exponent mask), so CREATE with a signaling
+;;; NaN scale returns ERR_INVALID_ARG with the exception flags clean, even
+;;; with FE_INVALID armed. The same bit-first order covers eps, ADAM betas,
+;;; and SCORE. A runtime 0.0 / 0.0 positive control proves the
+;;; flags are live before each sweep. Compiled, not alien-run, because this
+;;; suite arms libc traps through extern-c. The arena below mirrors the
+;;; strict mock of the dyn emb oracle suite.
+;;; Discovered as tests/ml/rt_aln/cuda_dyn_emb_oracle/cuda_dyn_emb_fp_trap_test.aln by
+;;; tests/ml/run_ml_tests.aln rt_aln (compiled).
+
+(import cuda_dyn_emb :as rt)
+(import cuda_dyn_emb_driver :as d)
+(import cuda_dyn_emb_table :as tde)
+(import cuda_dyn_emb_wire :as w)
+(import sh :as sh)
+(import str :as s)
+(import testkit :as tk)
+
+(extern-c c-malloc "malloc" ((n u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
+(extern-c c-fe-clear "feclearexcept" ((e i32)) -> i32)
+(extern-c c-fe-test "fetestexcept" ((e i32)) -> i32)
+(extern-c c-dlsym "dlsym" ((h c-ptr) (sym c-str)) -> c-ptr)
+
+;; feenableexcept and fedisableexcept are resolved at runtime via
+;; dlsym(RTLD_DEFAULT, ...) so other libcs link cleanly; -1 when missing.
+(def- fe-enable! ((e i64)) -> i64 !ffi
+  (let ((f (c-dlsym 0 "feenableexcept")))
+    (if (fx= f 0) -1 (call-c-fn (c-fn (i32) -> i32) f e))))
+
+(def- fe-disable! ((e i64)) -> i64 !ffi
+  (let ((f (c-dlsym 0 "fedisableexcept")))
+    (if (fx= f 0) -1 (call-c-fn (c-fn (i32) -> i32) f e))))
+
+;; trap = INVALID | DIVBYZERO | OVERFLOW; allex = FE_ALL_EXCEPT.
+(struct Masks (trap i64) (allex i64) (inv i64) (div i64) (ovf i64))
+
+(def- masks-for ((arch str)) -> any
+  (cond
+    ((equal arch "x86_64") (make-masks 13 61 1 4 8))
+    ((or (equal arch "aarch64") (equal arch "arm64")) (make-masks 7 31 1 2 4))
+    (t nil)))
+
+(def- uname-arg ((a str)) -> str !exec
+  (let ((u (sh/which "uname")))
+    (if (null u) "" (s/trim (at (sh/exec-cmd (list (str u) a) "") 1)))))
+
+;; 0 when ok, else 1 after printing the label.
+(def- chk ((label str) (ok bool)) -> i64 !io
+  (if ok 0 (progn (print (cat "FAIL " label)) 1)))
+
+(def- heap ((n i64)) -> i64 !ffi
+  (let ((p (c-malloc n)))
+    (if (fx= p 0) (error "malloc failed") p)))
+
+;; Clears every exception flag. Must run with no other FP op between it and the test.
+(def- clear-flags! ((m Masks)) -> i64 !ffi
+  (progn (c-fe-clear (masks-allex m)) 0))
+
+;; Raises unless the trap mask is clean. Call this with no other FP op between the kernel
+;; and here, so the flags reflect only the kernel.
+(def- expect-clean ((m Masks) (label str)) -> i64 (!io !ffi)
+  (let ((flags (c-fe-test (masks-trap m))))
+    (if (fx= flags 0) 0
+      (progn (print (cat "FAIL " label " trap flags=" (str flags)))
+             1))))
+
+;; Restores the FP environment after all checks: disarm the trap mask and clear the flags.
+(def- restore-fp! ((m Masks)) -> i64 !ffi
+  (progn (fe-disable! (masks-trap m)) (c-fe-clear (masks-allex m)) 0))
+
+;; Positive control: a runtime 0.0 / 0.0 must set FE_INVALID. Both zeros come from heap
+;; memory so any optimization level executes a real divsd instead of folding a literal.
+(def- control-zero-zero! ((m Masks)) -> i64 (!io !ffi)
+  (let ((buf (heap 16)))
+    (ffi-write-f64 buf 0 0.0)
+    (ffi-write-f64 buf 8 0.0)
+    (clear-flags! m)
+    (let* ((a (ffi-read-f64 buf 0))
+           (b (ffi-read-f64 buf 8))
+           (got (f64/ a b))
+           (flags (c-fe-test (masks-trap m)))
+           (ok (and (not (f64= got got)) (fx= flags (masks-inv m)))))
+      (c-free buf)
+      (chk "control: runtime 0.0 / 0.0 sets FE_INVALID" ok))))
+
+;; A driver call must match the next expected operation and every exact argument.
+(struct Call (op sym) (args list) (status int) (value any))
+(struct Mock (todo (list Call)) (seen list) (probes (list int)) (capture int) (probe-status int))
+(impl (d/Driver Mock)
+  (def capture-state ((m Mock) (stream int)) -> (pair Mock (pair int bool))
+    (if (not (d/handle? stream)) (error "strict mock: capture probe with invalid stream")
+      (cons (mock-with-probes m (cons stream (mock-probes m))) (cons (mock-probe-status m) (= stream (mock-capture m))))))
+  (def driver-call! ((m Mock) (op sym) (args list)) -> (pair Mock (pair int any))
+    (let ((todo (mock-todo m)))
+      (if (null todo) (error (cat "strict mock: unexpected command " (str op)))
+        (let ((e (car todo)))
+          (if (and (eq op (call-op e)) (equal args (call-args e)))
+            (cons (mock-with-seen (mock-with-todo m (cdr todo)) (cons op (mock-seen m))) (cons (call-status e) (call-value e)))
+            (error (cat "strict mock: got " (str (list op args)) ", expected " (str (list (call-op e) (call-args e)))))))))))
+
+(def- clean () -> Mock (make-mock nil nil nil 0 0))
+(def- owner () -> int 79)
+(def- fresh ((gpu bool)) -> d/Session
+  (let ((s0 (cdr (d/open-session (d/session-ids) (owner) gpu (if gpu 9223372036854775808 0)))))
+    (if (null s0) (error "expected session") s0)))
+(def- op ((s0 d/Session) (name str) (args (list str))) -> (d/Reply Mock) (rt/dispatch! s0 (owner) (clean) name args 512))
+(def- code ((r (d/Reply Mock))) -> str (if (null (d/reply-error r)) "" (car (d/reply-error r))))
+(def- require-ok ((r (d/Reply Mock))) -> (d/Reply Mock)
+  (if (null (d/reply-error r)) r (error (cat "setup failed: " (str (d/reply-error r))))))
+(def- parse-h ((txt str)) -> int (let ((h (w/parse-u64 txt))) (if (null h) (error "handle") h)))
+(def- host ((s0 d/Session) (dt int) (raw (vec int))) -> (pair d/Session int)
+  (let ((r (d/bind-host s0 (owner) dt raw))) (if (= (cdr r) 0) (error "host") r)))
+
+;; CREATE with the raw signaling-NaN scale token must return ERR_INVALID_ARG
+;; with no exception flags, whether traps are armed or not.
+(def- snan-create! ((m Masks) (label str)) -> i64 (!io !ffi !dyn)
+  (clear-flags! m)
+  (let* ((r (op (fresh nil) "DYN_EMB_CREATE" '("1" "1" "f32" "lru" "0x7ff0000000000001" "0")))
+         (bad (expect-clean m label)))
+    (fx+ bad (chk (cat label ": returns ERR_INVALID_ARG") (equal (code r) "ERR_INVALID_ARG")))))
+
+;; Sibling nonfinite spellings share the bit-mask finiteness path.
+(def- snan-siblings! ((m Masks)) -> i64 (!io !ffi !dyn)
+  (let ((r1 (op (fresh nil) "DYN_EMB_CREATE" '("1" "1" "f32" "lru" "nan" "0")))
+        (r2 (op (fresh nil) "DYN_EMB_CREATE" '("1" "1" "f32" "lru" "inf" "0")))
+        (r3 (op (fresh nil) "DYN_EMB_CREATE" '("1" "1" "f32" "lru" "0xfff0000000000001" "0"))))
+    (fx+ (chk "quiet NaN scale returns ERR_INVALID_ARG" (equal (code r1) "ERR_INVALID_ARG"))
+         (fx+ (chk "infinity scale returns ERR_INVALID_ARG" (equal (code r2) "ERR_INVALID_ARG"))
+              (chk "negative signaling NaN scale returns ERR_INVALID_ARG" (equal (code r3) "ERR_INVALID_ARG"))))))
+
+;; Finite control: a normal scale still creates a table.
+(def- finite-create! ((m Masks) (label str)) -> i64 (!io !ffi !dyn)
+  (clear-flags! m)
+  (let* ((r (op (fresh nil) "DYN_EMB_CREATE" '("1" "1" "f32" "lru" "0.5" "0")))
+         (bad (expect-clean m label)))
+    (fx+ bad (chk (cat label ": finite scale works") (null (d/reply-error r))))))
+
+;; The planner itself must reject a signaling NaN with clean flags.
+(def- snan-plan! ((m Masks) (label str)) -> i64 (!io !ffi)
+  (clear-flags! m)
+  (let* ((p (tde/table-plan 1 1 0 'lru (bits->f64 9218868437227405313)))
+         (bad (expect-clean m label)))
+    (fx+ bad (chk (cat label ": planner rejects signaling NaN")
+                  (and (not (null (car p))) (equal (car (car p)) "ERR_INVALID_ARG"))))))
+
+;; Parsing the raw token must yield the exact signaling NaN bits, flag clean.
+(def- snan-parse! ((m Masks) (label str)) -> i64 (!io !ffi)
+  (clear-flags! m)
+  (let* ((v (w/parse-f64 "0x7ff0000000000001"))
+         (bad (expect-clean m label)))
+    (fx+ bad (chk (cat label ": parser yields exact signaling bits")
+                  (and (not (null v)) (= (f64->bits v) 9218868437227405313))))))
+
+;; eps signaling NaN reaches the hyper check before any bag work, flag clean.
+(def- snan-eps! ((m Masks) (label str)) -> i64 (!io !ffi !dyn)
+  (let* ((cr (require-ok (op (fresh nil) "DYN_EMB_CREATE" '("2" "1" "f32" "lru" "0" "0"))))
+         (h (parse-h (d/reply-value cr)))
+         (parts (host (d/reply-session cr) 0 (vec 1065353216))))
+    (clear-flags! m)
+    (let* ((r (op (car parts) "DYN_EMB_BWD_ADAGRAD" (list (str h) (str (cdr parts)) "0" "0" "1" "0x7ff0000000000001" "0" "0")))
+           (bad (expect-clean m label)))
+      (fx+ bad (chk (cat label ": eps signaling NaN returns ERR_INVALID_ARG") (equal (code r) "ERR_INVALID_ARG"))))))
+
+;; A beta signaling NaN reaches the Adam check before any bag work, flag clean.
+(def- snan-betas! ((m Masks) (label str)) -> i64 (!io !ffi !dyn)
+  (let* ((cr (require-ok (op (fresh nil) "DYN_EMB_CREATE" '("2" "1" "f32" "lru" "0" "0"))))
+         (h (parse-h (d/reply-value cr)))
+         (parts (host (d/reply-session cr) 0 (vec 1065353216))))
+    (clear-flags! m)
+    (let* ((r (op (car parts) "DYN_EMB_BWD_ADAM" (list (str h) (str (cdr parts)) "0" "0" "1" "1" "0" "0x7ff0000000000001" "0.5" "0")))
+           (bad (expect-clean m label)))
+      (progn (clear-flags! m)
+             (let* ((r2 (op (car parts) "DYN_EMB_BWD_ADAM" (list (str h) (str (cdr parts)) "0" "0" "1" "1" "0" "0.5" "0x7ff0000000000001" "0")))
+                    (bad2 (expect-clean m label)))
+               (fx+ (fx+ bad (chk (cat label ": beta signaling NaN returns ERR_INVALID_ARG") (equal (code r) "ERR_INVALID_ARG")))
+                    (fx+ bad2 (chk (cat label ": beta2 signaling NaN returns ERR_INVALID_ARG") (equal (code r2) "ERR_INVALID_ARG")))))))))
+
+;; A SCORE score signaling NaN is rejected by finiteness, flag clean.
+(def- snan-score! ((m Masks) (label str)) -> i64 (!io !ffi !dyn)
+  (let* ((cr (require-ok (op (fresh nil) "DYN_EMB_CREATE" '("2" "1" "f32" "score" "0" "0"))))
+         (h (parse-h (d/reply-value cr)))
+         (ks (host (d/reply-session cr) 4 (vec 10)))
+         (ws (host (car ks) 0 (vec 1065353216)))
+         (im (require-ok (op (car ws) "DYN_EMB_IMPORT" (list (str h) (str (cdr ks)) (str (cdr ws)))))))
+    (clear-flags! m)
+    (let* ((r (op (d/reply-session im) "DYN_EMB_SCORE" (list (str h) "10" "0x7ff0000000000001")))
+           (bad (expect-clean m label)))
+      (fx+ bad (chk (cat label ": SCORE signaling NaN returns ERR_INVALID_ARG") (equal (code r) "ERR_INVALID_ARG"))))))
+
+;; Sums a list of failure counts (0 when every check passed).
+(def- sum-fails ((xs (list i64)) (acc i64)) -> i64
+  (if (null xs) acc (sum-fails (cdr xs) (fx+ acc (car xs)))))
+
+;; Runs every check; the armed sweep runs only when feenableexcept exists.
+(def- run-all! ((m Masks)) -> i64 (!io !ffi !exec !fs-ro !try !dyn)
+  (let* ((fails (sum-fails (list (control-zero-zero! m)
+                                 (snan-create! m "disarmed")
+                                 (finite-create! m "disarmed")
+                                 (snan-plan! m "disarmed")
+                                 (snan-parse! m "disarmed")
+                                 (snan-eps! m "disarmed")
+                                 (snan-betas! m "disarmed")
+                                 (snan-score! m "disarmed")
+                                 (snan-siblings! m))
+                           0))
+         (armed (fe-enable! (masks-inv m))))
+    (if (fx= armed -1)
+      (progn (print "[SKIP] feenableexcept not available; flags still checked") fails)
+      (let ((afails (sum-fails (list (snan-create! m "FE_INVALID armed")
+                                     (finite-create! m "FE_INVALID armed")
+                                     (snan-plan! m "FE_INVALID armed")
+                                     (snan-parse! m "FE_INVALID armed")
+                                     (snan-eps! m "FE_INVALID armed")
+                                     (snan-betas! m "FE_INVALID armed")
+                                     (snan-score! m "FE_INVALID armed"))
+                               0)))
+        (progn (restore-fp! m) (sum-fails (list fails afails) 0))))))
+
+(def main () -> i64 (!io !ffi !exec !fs-ro !try !dyn)
+  (let ((os (uname-arg "-s"))
+        (arch (uname-arg "-m")))
+    (if (equal os "Darwin")
+      (progn (tk/skip-suite! "rt_aln/cuda_dyn_emb_oracle/cuda_dyn_emb_fp_trap_test.aln"
+                             "macOS: feenableexcept has no equivalent (fp traps are not armable on Darwin)")
+             0)
+      (let ((masks (masks-for arch)))
+        (if (null masks)
+          (progn (tk/skip-suite! "rt_aln/cuda_dyn_emb_oracle/cuda_dyn_emb_fp_trap_test.aln"
+                                 (cat "unsupported host arch: " arch " (need x86_64 or aarch64)"))
+                 0)
+          (let ((bad (run-all! masks)))
+            (if (fx= bad 0)
+              (progn (print "[PASS] rt_aln/cuda_dyn_emb_oracle/cuda_dyn_emb_fp_trap_test.aln") 0)
+              (progn (print (cat "[FAIL] rt_aln/cuda_dyn_emb_oracle/cuda_dyn_emb_fp_trap_test.aln failures " (str bad))) 1))))))))

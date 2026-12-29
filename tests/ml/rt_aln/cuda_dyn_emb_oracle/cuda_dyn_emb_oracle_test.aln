@@ -1,0 +1,173 @@
+;;; Runner: alien-run
+;;; Independent C oracle parity audit for the dynamic embedding runtime.
+;;; C ground truth rows cite shipped ext/ml/rt_dyn_emb.h behavior.
+;;; Alien or mock contract rows cite the Pure Alien mirror extensions.
+(import cuda_dyn_emb :as rt)
+(import cuda_dyn_emb_driver :as d)
+(import cuda_dyn_emb_table :as tde)
+(import cuda_dyn_emb_math :as dm)
+(import cuda_dyn_emb_wire :as w)
+(import str :as s)
+
+(struct Call (op sym) (args list) (status int) (value any))
+(struct Mock (todo (list Call)) (seen list) (probes (list int)) (capture int) (probe-status int))
+(impl (d/Driver Mock)
+  (def capture-state ((m Mock) (stream int)) -> (pair Mock (pair int bool))
+    (if (not (d/handle? stream)) (error "strict mock: capture probe with invalid stream")
+      (cons (mock-with-probes m (cons stream (mock-probes m))) (cons (mock-probe-status m) (= stream (mock-capture m))))))
+  (def driver-call! ((m Mock) (op sym) (args list)) -> (pair Mock (pair int any))
+    (let ((todo (mock-todo m)))
+      (if (null todo) (error (cat "strict mock: unexpected command " (str op)))
+        (let ((e (car todo)))
+          (if (and (eq op (call-op e)) (equal args (call-args e)))
+            (cons (mock-with-seen (mock-with-todo m (cdr todo)) (cons op (mock-seen m))) (cons (call-status e) (call-value e)))
+            (error (cat "strict mock: got " (str (list op args)) ", expected " (str (list (call-op e) (call-args e)))))))))))
+(def check ((name str) (yes bool)) -> bool !io
+  (if yes (progn (print (cat "[OK] " name)) t) (progn (print (cat "[FAIL] " name)) (error name))))
+(def- clean () -> Mock (make-mock nil nil nil 0 0))
+(def- expecting ((calls (list Call))) -> Mock (mock-with-todo (clean) calls))
+(def- owner () -> int 79)
+(def- compute () -> int 9223372036854775808)
+(def- copy-stream () -> int 4611686018427387904)
+(def- alloc-ptr () -> int 18446744073709551612)
+(def- session! ((s0 (? d/Session))) -> d/Session (if (null s0) (error "expected session") s0))
+(def- tensor! ((v (? d/Tensor))) -> d/Tensor (if (null v) (error "expected tensor") v))
+(def- table! ((v (? tde/Table))) -> tde/Table (if (null v) (error "expected table") v))
+(def- fresh ((gpu bool)) -> d/Session (session! (cdr (d/open-session (d/session-ids) (owner) gpu (if gpu (compute) 0)))))
+(def- host ((s0 d/Session) (dt int) (raw (vec int))) -> (pair d/Session int)
+  (let ((r (d/bind-host s0 (owner) dt raw))) (if (= (cdr r) 0) (error "test host tensor") r)))
+(def- dev ((s0 d/Session) (dt int) (n int) (ptr int)) -> (pair d/Session int)
+  (let ((r (d/bind-device s0 (owner) dt n ptr))) (if (= (cdr r) 0) (error "test device tensor") r)))
+(def- op ((s0 d/Session) (name str) (args (list str))) -> (d/Reply Mock) (rt/dispatch! s0 (owner) (clean) name args 512))
+(def- require-ok ((r (d/Reply Mock))) -> (d/Reply Mock)
+  (if (null (d/reply-error r)) r (error (cat "test setup failed: " (str (d/reply-error r))))))
+(def- float! ((x (? f64))) -> f64 (if (null x) (error "expected parsed float") x))
+(def- parse-h ((txt str)) -> int (let ((h (w/parse-u64 txt))) (if (null h) (error "expected wire handle") h)))
+(def- value-h ((r (d/Reply Mock))) -> int (parse-h (d/reply-value (require-ok r))))
+(def- code ((r (d/Reply Mock))) -> str (if (null (d/reply-error r)) "" (car (d/reply-error r))))
+(def- msg ((r (d/Reply Mock))) -> str (if (null (d/reply-error r)) "" (cdr (d/reply-error r))))
+(def- silent? ((r (d/Reply Mock))) -> bool
+  (and (null (mock-seen (d/reply-driver r))) (null (mock-probes (d/reply-driver r)))))
+(def- done? ((r (d/Reply Mock))) -> bool (null (mock-todo (d/reply-driver r))))
+(def- create ((s0 d/Session) (cap str) (dim str) (dt str) (policy str) (scale str) (seed str)) -> (d/Reply Mock)
+  (require-ok (op s0 "DYN_EMB_CREATE" (list cap dim dt policy scale seed))))
+(def- direct-table ((cap int) (policy sym)) -> tde/Table
+  (tde/table-new cap 1 0 policy 0.0 0 (cdr (tde/table-plan cap 1 0 policy 0.0))))
+(def- insert ((tab tde/Table) (key int) (word int)) -> tde/Table (car (tde/table-step tab key t (vec word))))
+(def- touch ((tab tde/Table) (key int)) -> tde/Table (car (tde/table-step tab key nil nil)))
+(def- sync-call ((stream int) (rc int)) -> Call (make-call 'stream-sync (list stream) rc nil))
+
+;; C ground truth: strict ASCII integer grammar, no sign except minus for i64.
+(def- test-int-grammar () -> bool !io
+  (and
+    (check "C u64 accepts 0 and uint64 max" (and (= (w/parse-u64 "0") 0) (= (w/parse-u64 "18446744073709551615") 18446744073709551615) (= (w/parse-u64 "9223372036854775808") 9223372036854775808)))
+    (check "C u64 rejects overflow plus empty" (and (null (w/parse-u64 "18446744073709551616")) (null (w/parse-u64 "+1")) (null (w/parse-u64 "")) (null (w/parse-u64 "-0")) (null (w/parse-u64 " 1")) (null (w/parse-u64 "1 ")) (null (w/parse-u64 "1a"))))
+    (check "C i64 accepts max min minus zero" (and (= (w/parse-i64 "9223372036854775807") 9223372036854775807) (= (w/parse-i64 "-9223372036854775808") -9223372036854775808) (= (w/parse-i64 "-0") 0) (= (w/parse-i64 "0001") 1)))
+    (check "C i64 rejects overflow plus lone minus" (and (null (w/parse-i64 "9223372036854775808")) (null (w/parse-i64 "-9223372036854775809")) (null (w/parse-i64 "+1")) (null (w/parse-i64 "-")) (null (w/parse-i64 ""))))
+    (check "C dtype lower case canonical ten" (and (equal (code (op (fresh nil) "DYN_EMB_CREATE" '("1" "1" "F32" "lru" "0" "0"))) "ERR_PARSE") (equal (code (op (fresh nil) "DYN_EMB_CREATE" '("1" "1" "f32" "lru" "0" "0"))) "")))))
+
+;; C ground truth: decimal and hex float grammar with C ERANGE rules.
+;; Unsigned 18 byte 0x tokens are raw binary64 bits, not hex float.
+(def- test-float-grammar () -> bool !io
+  (and
+    (check "C float decimals plus dot exponent" (and (f64= (float! (w/parse-f64 "+.50")) 0.5) (f64= (float! (w/parse-f64 "-.50")) -0.5) (f64= (float! (w/parse-f64 "1.")) 1.0) (f64= (float! (w/parse-f64 ".5")) 0.5) (f64= (float! (w/parse-f64 "1e2")) 100.0)))
+    (check "C float rejects trailing junk and empty" (and (null (w/parse-f64 "1e")) (null (w/parse-f64 "")) (null (w/parse-f64 "1 ")) (null (w/parse-f64 "1x")) (null (w/parse-f64 " 1")) (null (w/parse-f64 "++1"))))
+    (check "C float hex float without p exponent" (and (f64= (float! (w/parse-f64 "0x1")) 1.0) (f64= (float! (w/parse-f64 "0x1.aP-4")) 0.1015625) (f64= (float! (w/parse-f64 "0x1p-1")) 0.5)))
+    (check "C float overflow and underflow to zero" (and (null (w/parse-f64 "1e400")) (null (w/parse-f64 "-1e400")) (null (w/parse-f64 "1e-400")) (null (w/parse-f64 "-1e-400")) (null (w/parse-f64 "0x1p-1075")) (f64= (float! (w/parse-f64 "0x1p-1074")) (bits->f64 1)) (f64= (float! (w/parse-f64 "5e-324")) (bits->f64 1)) (= (f64->bits (float! (w/parse-f64 "-5e-324"))) 9223372036854775809) (= (f64->bits (float! (w/parse-f64 "-1e-320"))) 9223372036854777832)))
+    (check "C float hex bits unsigned 18 byte tokens" (and (f64= (float! (w/parse-f64 "0x3fe0000000000000")) 0.5) (f64= (float! (w/parse-f64 "0X3FE0000000000000")) 0.5) (= (f64->bits (float! (w/parse-f64 "0x7ff0000000000000"))) 9218868437227405312) (= (f64->bits (float! (w/parse-f64 "0x8000000000000000"))) 9223372036854775808) (f64= (float! (w/parse-f64 "0x0000000000000000")) 0.0)))
+    (check "C float signed hex tokens stay hex float" (and (f64< (float! (w/parse-f64 "-0x3fe0000000000000")) 0.0) (f64> (float! (w/parse-f64 "+0x3fe0000000000000")) 0.0) (null (w/parse-f64 "0x3fe000000000000g"))))
+    (check "C float 18 byte hex float tokens convert" (and (f64= (float! (w/parse-f64 "0x1p00000000000000")) 1.0) (= (f64->bits (float! (w/parse-f64 "0x1.47ae147ae14p-7"))) 4576918229304087552) (= (f64->bits (float! (w/parse-f64 "0x3fe000000000000"))) 4868373605001461760)))
+    (check "C float raw bits need every hex digit" (and (null (w/parse-f64 "0x3fe0000000000000 ")) (null (w/parse-f64 " 0x3fe0000000000000")) (null (w/parse-f64 "0y3fe0000000000000")) (null (w/parse-f64 "1x3fe0000000000000"))))
+    (check "C float inf nan spellings case insensitive" (and (not (null (w/parse-f64 "inf"))) (not (null (w/parse-f64 "INF"))) (not (null (w/parse-f64 "infinity"))) (not (null (w/parse-f64 "NaN"))) (not (null (w/parse-f64 "nan(tag_1)"))) (null (w/parse-f64 "nan(bad!)"))))
+    (check "C float special words are strict" (and (null (w/parse-f64 "ixx")) (null (w/parse-f64 "infinityx")) (null (w/parse-f64 "nan[1)")) (null (w/parse-f64 "nan(1)x")) (null (w/parse-f64 "!1")) (not (null (w/parse-f64 "nan(ABC)")))))
+    (check "C float token signs preserved" (and (= (f64->bits (float! (w/parse-f64 "-inf"))) 18442240474082181120) (= (f64->bits (float! (w/parse-f64 "-0"))) 9223372036854775808) (= (f64->bits (float! (w/parse-f64 "+0"))) 0) (= (f64->bits (float! (w/parse-f64 "-0x0"))) 9223372036854775808)))
+    (check "C float embedded NUL refused" (and (null (w/parse-f64 (cat "1" (bytes-byte 0)))) (null (w/parse-f64 (cat (bytes-byte 0) "1")))))
+    (check "C float nan keeps sign bit" (and (= (f64->bits (float! (w/parse-f64 "-nan"))) 18444492273895866368) (= (f64->bits (float! (w/parse-f64 "-nan(tag_1)"))) 18444492273895866368) (= (f64->bits (float! (w/parse-f64 "+nan"))) 9221120237041090560)))
+    (check "C float nan payload and inf sign bits exact" (and (= (f64->bits (float! (w/parse-f64 "nan(17)"))) 9221120237041090577) (= (f64->bits (float! (w/parse-f64 "0x7ff8000000000011"))) 9221120237041090577) (= (f64->bits (float! (w/parse-f64 "+inf"))) 9218868437227405312)))
+    (check "C planners reject nonfinite scale next" (and (equal (code (op (fresh nil) "DYN_EMB_CREATE" '("1" "1" "f32" "lru" "nan" "0"))) "ERR_INVALID_ARG") (equal (code (op (fresh nil) "DYN_EMB_CREATE" '("1" "1" "f32" "lru" "inf" "0"))) "ERR_INVALID_ARG") (equal (code (op (fresh nil) "DYN_EMB_CREATE" '("1" "1" "f32" "lru" "0x7ff0000000000001" "0"))) "ERR_INVALID_ARG") (equal (code (op (fresh nil) "DYN_EMB_CREATE" '("1" "1" "f32" "lru" "nan(18446744073709551616)" "0"))) "ERR_INVALID_ARG")))))
+
+;; C ground truth: whitespace is bytes 9 to 13 and 32 in C locale.
+;; Tokenizer splits only on space and tab; NUL CR and embedded LF fail.
+;; Every control byte below is built programmatically, never stored raw.
+(def- test-whitespace () -> bool !io
+  (let ((toks (w/request-tokens "V1 0 DYN_EMB_STATS")))
+    (and
+      (check "C request splits on space and tab" (and (equal toks (list "V1" "0" "DYN_EMB_STATS")) (equal (w/request-tokens (cat "V1" (bytes-byte 9) "0" (bytes-byte 9) "DYN_EMB_STATS")) (list "V1" "0" "DYN_EMB_STATS"))))
+      (check "C tokenizer VT FF are not splitters" (and (equal (len (w/request-tokens (cat "V1" (bytes-byte 11) "0 DYN_EMB_STATS"))) 2) (equal (len (w/request-tokens (cat "V1" (bytes-byte 12) "0 DYN_EMB_STATS"))) 2)))
+      (check "C tokenizer negatives are not splitters" (and (equal (len (w/request-tokens (cat "V1" (bytes-byte 28) "0 DYN_EMB_STATS"))) 2) (equal (len (w/request-tokens (cat "V1" (bytes-byte 29) "0 DYN_EMB_STATS"))) 2) (equal (len (w/request-tokens (cat "V1" (bytes-byte 30) "0 DYN_EMB_STATS"))) 2) (equal (len (w/request-tokens (cat "V1" (bytes-byte 31) "0 DYN_EMB_STATS"))) 2)))
+      (check "C tokenizer high bytes are not splitters" (and (equal (len (w/request-tokens (cat "V1" (bytes-byte 133) "0"))) 1) (equal (len (w/request-tokens (cat "V1" (bytes-byte 160) "0"))) 1)))
+      (check "C byte 33 is not a splitter" (equal (len (w/request-tokens (cat "V1" (bytes-byte 33) "0 DYN_EMB_STATS"))) 2))
+      (check "C float leading tab space VT FF rejected" (and (null (w/parse-f64 (cat (bytes-byte 9) "1"))) (null (w/parse-f64 " 1")) (null (w/parse-f64 (cat (bytes-byte 11) "1"))) (null (w/parse-f64 (cat (bytes-byte 12) "1")))))
+      (check "C float leading LF CR rejected" (and (null (w/parse-f64 (cat (bytes-byte 10) "1"))) (null (w/parse-f64 (cat (bytes-byte 13) "1")))))
+      (check "C float neighbours 8 14 not whitespace but still rejected" (and (null (w/parse-f64 (cat (bytes-byte 8) "1"))) (null (w/parse-f64 (cat (bytes-byte 14) "1")))))
+      (check "C u64 neighbours rejected without split" (and (null (w/parse-u64 (cat (bytes-byte 8) "1"))) (null (w/parse-u64 (cat "1" (bytes-byte 8))))))
+      (check "C neighbours 28 to 31 133 160 not whitespace" (and (null (w/parse-u64 (cat (bytes-byte 28) "1"))) (null (w/parse-u64 (cat (bytes-byte 29) "1"))) (null (w/parse-u64 (cat (bytes-byte 30) "1"))) (null (w/parse-u64 (cat (bytes-byte 31) "1"))) (null (w/parse-u64 (cat (bytes-byte 133) "1"))) (null (w/parse-u64 (cat (bytes-byte 160) "1")))))
+      (check "C CR NUL fail request" (and (null (w/request-tokens (cat "V1 0 DYN_EMB_STATS" (bytes-byte 13)))) (null (w/request-tokens (cat "V1 0 DYN_EMB_STATS" (bytes-byte 0)))))))))
+
+;; C ground truth: hash table capacity and planner limits.
+(def- test-plan () -> bool !io
+  (and
+    (check "C plan rows dim dtype bounds both sides" (and (not (null (car (tde/table-plan 0 1 0 'lru 0.0)))) (not (null (car (tde/table-plan 536870913 1 0 'lru 0.0)))) (not (null (car (tde/table-plan 1 0 0 'lru 0.0)))) (not (null (car (tde/table-plan 1 65537 0 'lru 0.0)))) (not (null (car (tde/table-plan 1 1 1 'lru 0.0))))))
+    (check "C plan scale finite range both sides" (and (not (null (car (tde/table-plan 1 1 0 'lru -1.0)))) (not (null (car (tde/table-plan 1 1 0 'lru (bits->f64 9221120237041090560))))) (not (null (car (tde/table-plan 1 1 0 'lru (bits->f64 9218868437227405312))))) (null (car (tde/table-plan 1 1 0 'lru (bits->f64 9223372036854775808))))))
+    (check "C plan FLT_MAX accepted and 1e39 refused" (and (null (car (tde/table-plan 1 1 0 'lru (bits->f64 5183643170566569984)))) (not (null (car (tde/table-plan 1 1 0 'lru (float! (w/parse-f64 "1e39")))))) (equal (code (op (fresh nil) "DYN_EMB_CREATE" '("1" "1" "f32" "lru" "3.4028234663852886e38" "0"))) "") (equal (code (op (fresh nil) "DYN_EMB_CREATE" '("1" "1" "f32" "lru" "1e39" "0"))) "ERR_INVALID_ARG")))
+    (check "C plan wbytes overflow before meta" (and (equal (msg (op (fresh nil) "DYN_EMB_CREATE" '("536870912" "65536" "f32" "lru" "0" "0"))) "DYN_EMB_CREATE table bytes overflow")))
+    (check "C plan buckets pow2 half load" (and (= (tde/table-buckets (tde/table-new 2 1 0 'lru 0.0 0 (cdr (tde/table-plan 2 1 0 'lru 0.0)))) 16) (= (tde/table-buckets (tde/table-new 9 1 0 'lru 0.0 0 (cdr (tde/table-plan 9 1 0 'lru 0.0)))) 32)))
+    (check "Alien score policy is explicit extension" (null (car (tde/table-plan 2 1 0 'score 0.0))))))
+
+;; C ground truth: Murmur hash, probe, backshift, LRU LFU ranks.
+(def- test-hash-evict () -> bool !io
+  (let* ((a (direct-table 3 'lru)) (b (insert (insert (insert a 29 1) 33 2) 53 3)) (c (insert b 57 4)))
+    (and
+      (check "C fmix64 full width vectors" (and (= (tde/hash64 4611686018427387904) 7301644554408135072) (= (tde/hash64 9223372036854775808) 10338021812380738707) (= (tde/hash64 -1) 7256831767414464289) (= (tde/hash64 0) 0)))
+      (check "C wrapped probe and backshift keep chain" (and (= (tde/table-find b 29) 0) (= (tde/table-find c 29) -1) (= (tde/table-find c 57) 0) (= (tde/table-find c 33) 1)))
+      (check "C LRU evicts oldest" (let* ((x (direct-table 2 'lru)) (y (insert (insert x 10 1) 20 2)) (z (touch (touch (touch y 10) 10) 20)) (e (insert z 30 3))) (and (= (tde/table-find e 10) -1) (= (tde/table-find e 20) 1))))
+      (check "C imported insert counts one each" (equal (tde/table-stats (insert (direct-table 2 'lru) 1 0)) "size=1 cap=2 hits=0 misses=0 inserts=1 evictions=0")))))
+
+;; C ground truth: bags, sparse grad, adagrad 16 lane order.
+(def- test-bags-adagrad () -> bool !io
+  (let* ((a (insert (direct-table 2 'lru) 9223372036854775808 1082130432)) (sp (dm/sparse-grad a (vec 9223372036854775808 9223372036854775808 99) 4 (vec 0 3) 2 (vec 1077936128) 1)))
+    (and
+      (check "C bag err off0 monotonic" (and (not (null (dm/bag-error (vec 0 -1) 2 2))) (not (null (dm/bag-error (vec 0 2 1) 2 2))) (null (dm/bag-error (vec 0 2) 2 2)) (not (null (dm/bag-error (vec 3) 2 2)))))
+      (check "C sparse dedup first appearance" (and (= (dm/sparse-size sp) 1) (f64= (at (car (dm/sparse-values sp)) 0) 2.0)))
+      (check "C adagrad 16 lane tail exact" (let* ((plan (tde/table-plan 1 33 0 'lru 0.0)) (t0 (tde/table-new 1 33 0 'lru 0.0 0 (cdr plan))) (tab (dm/import-rows t0 (vec 1) 4 (vec-make 33 0) 0)) (grad (put (vec-make 33 1082130432) 0 1182793728)) (sp2 (dm/sparse-grad tab (vec 1) 4 (vec 0 1) 2 grad 0)) (upd (dm/apply-grad tab sp2 (dm/make-opt 'adagrad 1.0 1.0 0.0 0.0 0.0)))) (= (tde/weight-bits (tde/row-acc (tde/table-row upd 0)) 0) 1257782831)))
+      (check "C stale dout before hyper" (let* ((s01 (fresh nil)) (cr01 (create s01 "2" "1" "f32" "lru" "0" "0")) (h01 (str (value-h cr01)))) (equal (msg (op (d/reply-session cr01) "DYN_EMB_BWD_ADAGRAD" (list h01 "0" "0" "0" "1" "1e-46" "0" "0"))) "stale DYN_EMB dout handle"))))))
+
+;; C ground truth: dispatch order is arity, parse, stale, reply capacity.
+(def- test-precedence () -> bool !io
+  (let* ((s0 (fresh nil)) (cr (create s0 "2" "1" "f32" "lru" "0" "0")) (h (value-h cr)) (s1 (d/reply-session cr)))
+    (and
+      (check "C arity precedes parse and stale" (equal (msg (op s1 "DYN_EMB_STATS" '("0" "1"))) "DYN_EMB_STATS expects 1 handle"))
+      (check "C parse precedes stale for bad tensors" (and (equal (code (op s1 "DYN_EMB_LOOKUP" (list (str h) "bad" "bad" "bad" "bad"))) "ERR_PARSE") (silent? (op s1 "DYN_EMB_LOOKUP" (list (str h) "bad" "bad" "bad" "bad")))))
+      (check "C parse precedes stale on a freed handle" (let* ((fr (require-ok (op s1 "DYN_EMB_FREE" (list (str h))))) (s2 (d/reply-session fr))) (and (equal (code (op s2 "DYN_EMB_LOOKUP" (list (str h) "bad" "bad" "bad" "bad"))) "ERR_PARSE") (silent? (op s2 "DYN_EMB_LOOKUP" (list (str h) "bad" "bad" "bad" "bad"))) (equal (code (op s2 "DYN_EMB_STATS" (list (str h)))) "ERR_STALE_HANDLE"))))
+      (check "C stale when tokens parse" (and (equal (code (op s1 "DYN_EMB_LOOKUP" (list "1" "1" "1" "0" "0"))) "ERR_STALE_HANDLE") (equal (msg (rt/dispatch! s1 (owner) (clean) "DYN_EMB_STATS" (list (str h)) 191)) "DYN_EMB reply buffer too small")))
+      (check "C reply capacity 192 and 193 accepted, 191 refused" (and (null (d/reply-error (rt/dispatch! s1 (owner) (clean) "DYN_EMB_STATS" (list (str h)) 192))) (null (d/reply-error (rt/dispatch! s1 (owner) (clean) "DYN_EMB_STATS" (list (str h)) 193))) (equal (msg (rt/dispatch! s1 (owner) (clean) "DYN_EMB_STATS" (list (str h)) 191)) "DYN_EMB reply buffer too small")))
+      (check "C stale and parse precede reply capacity" (and (equal (code (rt/dispatch! s1 (owner) (clean) "DYN_EMB_STATS" (list "1") 191)) "ERR_STALE_HANDLE") (equal (code (rt/dispatch! s1 (owner) (clean) "DYN_EMB_LOOKUP" (list (str h) "bad" "bad" "bad" "bad") 191)) "ERR_PARSE")))
+      (check "C foreign verb nil unknown verb parse" (and (null (d/reply-value (rt/request! s1 (owner) (clean) "V1 5 PING"))) (equal (d/reply-value (rt/request! s1 (owner) (clean) "V1 5 DYN_EMB_UNKNOWN")) (cat "ERR 5 0 ERR_PARSE unknown DYN_EMB verb" (bytes-byte 10)))))
+      (check "Alien unpooled resize rehash score sgd adam are extensions" (and (not (null (get-or (w/verbs) "DYN_EMB_LOOKUP_UNPOOLED" nil))) (not (null (get-or (w/verbs) "DYN_EMB_RESIZE" nil))) (not (null (get-or (w/verbs) "DYN_EMB_SCORE" nil))))))))
+
+;; Alien or mock contract: session handles, spans, poison, capture.
+(def- test-driver () -> bool !io
+  (let* ((s0 (fresh t)) (a (dev s0 4 1 (compute))) (p (d/poison-session s0 700)) (m (clean)))
+    (and
+      (check "mock handle span fd rules" (and (not (d/handle? 0)) (not (d/handle? 18446744073709551616)) (d/handle? 9223372036854775808) (d/span? (alloc-ptr) 4) (not (d/span? (alloc-ptr) 5)) (not (d/fd-valid? -1)) (d/fd-valid? 0)))
+      (check "mock zero handle stale without driver calls" (and (equal (code (d/read-tensor! (car a) (owner) (clean) 0)) "ERR_STALE_HANDLE") (silent? (d/read-tensor! (car a) (owner) (clean) 0))))
+      (check "mock poison first code wins owner before poison" (and (equal (d/reply-value (rt/request! p (+ (owner) 1) m "bad")) "ERR 0 0 ERR_OWNER foreign DYN_EMB session
+") (= (d/reply-status (rt/request! p (owner) m "bad")) 700)))
+      (check "mock 999 not fatal 900 capture" (and (not (d/fatal-cuda? 999)) (d/fatal-cuda? 700) (not (d/fatal-cuda? 900))))
+      (check "mock helpers preserve 2 to 63 and max u64" (and (not (null (w/parse-u64 "9223372036854775808"))) (not (null (w/parse-u64 "18446744073709551615"))) (null (w/parse-u64 "18446744073709551616")))))))
+
+;; A table handle carries its allocating session id, so valid tokens on a
+;; foreign handle must still refuse as stale.
+(def- test-cross-session () -> bool !io
+  (let* ((a (d/open-session (d/session-ids) (owner) nil 0)) (b (d/open-session (car a) (owner) nil 0))
+         (sa (session! (cdr a))) (sb (session! (cdr b)))
+         (ra (create sa "2" "1" "f32" "lru" "0" "0")) (rb (create sb "2" "1" "f32" "lru" "0" "0"))
+         (ha (value-h ra)) (hb (value-h rb)) (sa1 (d/reply-session ra)) (sb1 (d/reply-session rb)))
+    (and
+      (check "cross-session handle refused with valid tokens" (and (not (= ha hb)) (equal (code (op sa1 "DYN_EMB_STATS" (list (str hb)))) "ERR_STALE_HANDLE") (equal (code (op sb1 "DYN_EMB_STATS" (list (str ha)))) "ERR_STALE_HANDLE") (silent? (op sb1 "DYN_EMB_STATS" (list (str ha))))))
+      (check "cross-session lookup refused with valid tokens" (equal (msg (op sb1 "DYN_EMB_LOOKUP" (list (str ha) "1" "1" "0" "0"))) "stale DYN_EMB handle")))))
+
+(def xa-cli-main () -> int !io
+  (if (and (test-int-grammar) (test-float-grammar) (test-whitespace) (test-plan) (test-hash-evict)
+           (test-bags-adagrad) (test-precedence) (test-driver) (test-cross-session))
+    (progn (print "[PASS] cuda_dyn_emb_oracle C parity") 0) 1))

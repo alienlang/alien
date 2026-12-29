@@ -3,6 +3,7 @@
 
 (module cuda_dyn_emb_wire
   (import cuda_dyn_emb_table :as tde)
+  (import cuda_kv.cuda_kv_float :as kv)
   (export Verb verb-tag verb-usage verb-bad verb-kinds verb-tag-register! verbs
           parse-u64 parse-i64 parse-f64 parse-args request-tokens valid-verb? ok-line error-line)
 
@@ -55,28 +56,9 @@
          (let ((n (uint-loop txt 1 9223372036854775808 0))) (if (null n) nil (- 0 n)))))
       (t (uint-loop txt 0 9223372036854775807 0))))
 
-  ;; Scan digits and track whether a significand is nonzero for underflow detection.
-  (def- decimal-run ((txt str) (i int) (nonzero bool)) -> (pair int bool)
-    (if (>= i (len txt)) (cons i nonzero)
-      (let ((v (byte txt (tde/host-index i))))
-        (if (and (>= v 48) (<= v 57)) (decimal-run txt (+ i 1) (or nonzero (not (= v 48)))) (cons i nonzero)))))
-
   ;; Byte test which also works at the end of a string.
   (def- char-at ((txt str) (i int)) -> int
     (if (or (< i 0) (>= i (len txt))) -1 (byte txt (tde/host-index i))))
-
-  ;; This only skips one sign; the digit scanner still requires at least one digit.
-  (def- skip-sign ((txt str) (i int)) -> int
-    (let ((v (char-at txt i))) (if (or (= v 43) (= v 45)) (+ i 1) i)))
-
-  ;; Decimal grammar matches a complete strtod token, not its permissive prefix.
-  (def- decimal-f64 ((txt str) (i int)) -> (? f64)
-    (let* ((a (decimal-run txt i nil)) (p (car a)) (dot (= (char-at txt p) 46))
-           (b (if dot (decimal-run txt (+ p 1) (cdr a)) a)) (q (car b)) (c (char-at txt q))
-           (exp (or (= c 69) (= c 101))) (es (skip-sign txt (+ q 1))))
-      (if (and (> (- q (if dot 1 0)) i)
-               (if exp (and (< es (len txt)) (= (car (decimal-run txt es nil)) (len txt))) (= q (len txt))))
-        (let ((v (f64 txt))) (if (and (tde/finite? v) (or (not (cdr b)) (not (f64= v 0.0)))) v nil)) nil)))
 
   ;; Convert a hex digit (or flag a delimiter).
   (def- hex-digit ((c int)) -> int
@@ -84,86 +66,42 @@
           ((and (>= c 65) (<= c 70)) (- c 55))
           ((and (>= c 97) (<= c 102)) (- c 87)) (t -1)))
 
-  ;; Keep at most 80 significant mantissa bits. Lower bits only affect ties.
-  (struct Hex (end int) (mant int) (digits int) (frac int) (lost int) (sticky bool) (dot bool))
-  (def- hex-run ((txt str) (x Hex)) -> Hex
-    (let* ((i (hex-end x)) (c (char-at txt i)) (d (hex-digit c)))
-      (cond
-        ((>= d 0)
-         (let* ((skip (>= (hex-mant x) 75557863725914323419136))
-                (mant (if skip (hex-mant x) (+ (* (hex-mant x) 16) d))))
-           (hex-run txt (make-hex (+ i 1) mant (+ 1 (hex-digits x)) (+ (hex-frac x) (if (hex-dot x) 1 0))
-                          (+ (hex-lost x) (if skip 1 0)) (or (hex-sticky x) (and skip (> d 0))) (hex-dot x)))))
-        ((and (= c 46) (not (hex-dot x))) (hex-run txt (hex-with-dot (hex-with-end x (+ i 1)) t)))
-        (t x))))
+  ;; Unsigned 18 byte 0x gate; the C scalar-int form stays local to this codec.
+  (def- raw-0x? ((txt str)) -> bool
+    (and (= (len txt) 18) (= (char-at txt 0) 48) (or (= (char-at txt 1) 120) (= (char-at txt 1) 88))))
 
-  ;; A very large exponent need only retain its sign and exceed the entire token length.
-  (def- exponent-loop ((txt str) (i int) (n int) (cap int)) -> (? int)
-    (if (>= i (len txt)) n
-      (let ((d (- (char-at txt i) 48)))
-        (if (or (< d 0) (> d 9)) nil (exponent-loop txt (+ i 1) (if (> n cap) n (+ (* n 10) d)) cap)))))
+  ;; True for a NaN bit pattern on raw bits only, so no FP compare touches it.
+  (def- nan-bits? ((b int)) -> bool (and (not (u64< (u64-and b 9223372036854775807) 9218868437227405312)) (not (= (u64-and b 4503599627370495) 0))))
 
-  ;; Small power-of-two utility for normalized significand rounding.
-  (def- p2 ((n int) (a int)) -> int (if (= n 0) a (p2 (- n 1) (* a 2))))
-  (def- bit-count ((n int) (a int)) -> int (if (= n 0) a (bit-count (/ n 2) (+ a 1))))
+  ;; The exact strtod grammar lives in the shared cuda_kv_float parser. C rejects an
+  ;; empty token and any first byte that is C whitespace or NUL. Under ERANGE, C
+  ;; refuses only a zero or infinite result, so a NaN payload past 64 bits still
+  ;; parses and the planner rejects it; underflow to signed zero stays refused.
+  (def- strtod-f64 ((txt str)) -> (? f64)
+    (let ((c (char-at txt 0)))
+      (if (or (= (len txt) 0) (= c 0) (= c 32) (and (>= c 9) (<= c 13)))
+        nil
+        (let ((v (kv/parse-f64-strict txt)))
+          (if (not (null v)) v
+            (let ((w (kv/parse-f64 txt)))
+              (if (and (not (null w)) (or (tde/finite? w) (nan-bits? (f64->bits w))) (not (= (f64->bits w) 0))
+                       (not (= (f64->bits w) 9223372036854775808)))
+                w
+                nil)))))))
 
-  ;; Round an exact dyadic to the nearest binary64, preserving C's ERANGE rules.
-  (def- dyadic ((m int) (e int) (sticky bool) (negative bool)) -> (? f64)
-    (let* ((sign (if negative 9223372036854775808 0)) (p (+ e (- (bit-count m 0) 1))))
-      (cond
-        ((= m 0) (bits->f64 sign))
-        ((or (< p -1075) (> p 1023)) nil)
-        (t (let* ((shift (- (if (< p -1022) -1074 (- p 52)) e))
-                  (q (if (<= shift 0) (* m (p2 (- 0 shift) 1))
-                       (let* ((den (p2 shift 1)) (h (/ den 2)) (r (mod m den)) (a (/ m den)))
-                         (if (or (> r h) (and (= r h) (or sticky (= (mod a 2) 1)))) (+ a 1) a))))
-                  (bits (if (< p -1022) q (+ (* (+ p 1022) 4503599627370496) q))))
-             (if (or (= bits 0) (>= bits 9218868437227405312)) nil (bits->f64 (+ sign bits))))))))
+  ;; Parse exactly sixteen hex digits as raw binary64 bits per C scalar int.
+  (def- hex-bits-loop ((txt str) (i int) (v int)) -> (? int)
+    (if (>= i 18) v
+      (let ((d (hex-digit (char-at txt i))))
+        (if (< d 0) nil (hex-bits-loop txt (+ i 1) (+ (* v 16) d))))))
 
-  ;; strtod accepts 0x hex without a binary exponent, as well as p/P forms.
-  (def- hex-f64 ((txt str) (i int)) -> (? f64)
-    (let* ((x (hex-run txt (make-hex (+ i 2) 0 0 0 0 nil nil)))
-           (end (hex-end x))
-           (c (char-at txt end))
-           (start (+ end 1))
-           (j (skip-sign txt start))
-           (exp
-             (cond
-               ((= end (len txt)) 0)
-               ((and (or (= c 112) (= c 80)) (< j (len txt)))
-                (let ((v (exponent-loop txt j 0 (+ 2048 (* 4 (len txt))))))
-                  (cond
-                    ((null v) nil)
-                    ((= (char-at txt start) 45) (- 0 v))
-                    (t v))))
-               (t nil))))
-      (if (and (> (hex-digits x) 0) (not (null exp)))
-        (dyadic (hex-mant x) (+ exp (* 4 (- (hex-lost x) (hex-frac x)))) (hex-sticky x) (= (char-at txt 0) 45)) nil)))
-
-  ;; ASCII-case-insensitive match for the C nan/inf spellings.
-  (def- ci-at? ((txt str) (i int) (token str) (j int)) -> bool
-    (if (>= j (len token)) t
-      (let* ((c (char-at txt (+ i j))) (low (if (and (>= c 65) (<= c 90)) (+ c 32) c)))
-        (and (= low (byte token (tde/host-index j))) (ci-at? txt i token (+ j 1))))))
-
-  ;; C's NaN payload permits an empty sequence or ASCII alphanumeric/underscore.
-  (def- nan-payload? ((txt str) (i int)) -> bool
-    (let ((b (char-at txt i)))
-      (cond ((= b 41) (= (+ i 1) (len txt)))
-            ((or (and (>= b 48) (<= b 57)) (and (>= b 65) (<= b 90)) (and (>= b 97) (<= b 122)) (= b 95))
-             (nan-payload? txt (+ i 1))) (t nil))))
-
-  ;; Syntactic infinities/NaNs parse, then semantic planners reject them.
+  ;; Raw bits apply only when every trailing character is a hex digit; otherwise
+  ;; the token falls back to strtod, so mixed 18-byte hex floats still convert.
+  ;; Syntactic infinities and NaNs parse, then semantic planners reject them.
   (def parse-f64 ((txt str)) -> (? f64)
-    (let* ((i (skip-sign txt 0)) (n (- (len txt) i)) (c (char-at txt (+ i 1))))
-      (cond
-        ((and (or (= n 3) (= n 8)) (ci-at? txt i (if (= n 3) "inf" "infinity") 0))
-         (bits->f64 (if (= (char-at txt 0) 45) 18442240474082181120 9218868437227405312)))
-        ((and (>= n 3) (ci-at? txt i "nan" 0)
-              (or (= n 3) (and (= (char-at txt (+ i 3)) 40) (nan-payload? txt (+ i 4)))))
-         (bits->f64 9221120237041090560))
-        ((and (= (char-at txt i) 48) (or (= c 120) (= c 88))) (hex-f64 txt i))
-        (t (decimal-f64 txt i)))))
+    (if (not (raw-0x? txt))
+      (strtod-f64 txt)
+      (let ((v (hex-bits-loop txt 2 0))) (if (null v) (strtod-f64 txt) (bits->f64 v)))))
 
   ;; The enum recognizes all C dtypes; table creation validates the supported subset.
   (def- dtype ((txt str)) -> (? int)
