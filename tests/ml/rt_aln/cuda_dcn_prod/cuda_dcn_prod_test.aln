@@ -349,7 +349,8 @@
        (same! "launch-count" (d/session-launches (d/reply-session (add! r))) 2)
        (same! "launch-only-once-loaded" (calls (add! r)) 23)
        (same! "sms-fallback" (d/context-sms (need! "ctx" (d/session-ctx (d/reply-session (add! (start (mk/new-mock 0 0 0))))))) 108)
-       (same! "sms-device" (d/context-sms (need! "ctx" (d/session-ctx s))) 132))))
+       (same! "sms-device" (d/context-sms (need! "ctx" (d/session-ctx s))) 132)
+       (check! "null-device-ptr-refused" (null (p/plan-op 'cross-fwd (vec 1 4 1) (vec (p/make-slot 0 4 0 t) (p/make-slot 4096 4 0 t) (p/make-slot 8192 4 0 t) (p/make-slot 12288 4 0 t) (p/make-slot 16384 4 0 t))))))))
 
 ;; Message of a close! that a live graph refuses.
 (def- live-graph-text () -> str "destroy the captured CUDA graphs before closing the DCN session")

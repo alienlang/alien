@@ -646,7 +646,8 @@
            (rc (ffi-dw-close d (cdr r) 777 (opsresult-out (car o)))) 0)))
   (chk q "700 fatal" (ops-fatal-cuda? 700))
   (chk q "719 fatal" (ops-fatal-cuda? 719))
-  (chk q "oom not fatal" (not (ops-fatal-cuda? 2))))
+  (chk q "oom not fatal" (not (ops-fatal-cuda? 2)))
+  (chk q "999 not fatal" (not (ops-fatal-cuda? 999))))
 
 ;; C-verified regression expectations for the review's failure classes.
 ;; C sources: alien_ml_rt_lib.c, rt_ffi_dw.h, rt_ffi_shampoo.h,

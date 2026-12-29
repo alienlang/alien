@@ -1119,6 +1119,7 @@
       (err-ck "block y too large" (g/guard-checked-grid 1 1 1 1 1025 1 0 0) "ERR_INVALID_ARG")
       (err-ck "block z too large" (g/guard-checked-grid 1 1 1 1 1 65 0 0) "ERR_INVALID_ARG")
       (err-ck "too many threads" (g/guard-checked-grid 1 1 1 32 33 1 0 0) "ERR_INVALID_ARG")
+      (err-ck "1025 threads fail" (g/guard-checked-grid 1 1 1 41 25 1 0 0) "ERR_INVALID_ARG")
       (err-ck "zero grid" (g/guard-checked-grid 0 1 1 1 1 1 0 0) "ERR_INVALID_ARG")
       (err-ck "zero block" (g/guard-checked-grid 1 1 1 1 0 1 0 0) "ERR_INVALID_ARG")
       (err-ck "negative extent" (g/guard-checked-grid 1 1 -1 1 1 1 0 0) "ERR_INVALID_ARG")
