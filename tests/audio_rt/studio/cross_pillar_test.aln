@@ -112,7 +112,7 @@
            (print (cat "  [OK] " label ": zero __atomic_* libcalls")) 0)
     0))
 
-;; Every function of adsp_os_media_gate.h, sorted. The leaf object defines all of them.
+;; Every function of the media gate's C API, sorted. The leaf object defines all of them.
 (def- gate-api () -> (list str)
   (list "adsp_os_media_consume_and_process" "adsp_os_media_permit_init" "adsp_os_media_permit_publish"
         "adsp_os_media_permit_read_snapshot" "adsp_os_media_permit_read_valid" "adsp_os_media_ring_consume"

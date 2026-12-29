@@ -4,7 +4,7 @@
 ;;; and retry exhaustion, ring drops and index wrap, the four revocation windows, both kernels, slot scrubbing,
 ;;; the seqlock litmus and 50,000 concurrent ring handoffs. It prints ten lines of voice-capture sample bits,
 ;;; which the test compares with Wasm, and then X64_GATE_OK. A failed check stops it with a message.
-;;; The offsets below come from adsp_os_media_gate.h. os_media_gate_leaf_s_test.aln has C compilers check them for every
+;;; The offsets below are those of adsp_os_media_gate_leaf_s.als. os_media_gate_leaf_s_test.aln pins them for every
 ;;; target, including every field of the permit tuple and snapshot.
 
 (import audio_rt.f32_exact :as fe)

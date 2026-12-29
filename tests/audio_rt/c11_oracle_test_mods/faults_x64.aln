@@ -40,7 +40,7 @@
     (if (not (fx= (at r 1) 0))
       (cat "compile oracle_x64_driver.aln failed: " (at r 2) (at r 3))
       (expect-fault (at c 0)
-                    (link-run-x64 clang dir (at c 0) (sh/path-join (sh/path-join dir (at c 0)) "driver.o") "plain" "_x64_sw.o" nil)
+                    (link-run-x64 clang dir (at c 0) (sh/path-join (sh/path-join dir (at c 0)) "driver.o") "_x64_sw.o" nil)
                     (at c 3))))
 
   ;; Check every compiled fault in order, stopping at the first failure.
@@ -86,13 +86,13 @@
           (t (cat "x64 oracle link failed: " (at (car rs) 3)))))
 
   ;; Link the sanitized kernel objects and run with the exact serial argv apart from the split.
-  (def- link-run-sanitized ((clang str) (dir str) (tag str) (driver str) (wrapper str)
+  (def- link-run-sanitized ((clang str) (dir str) (tag str) (driver str)
                             (extra (list str)) (kobjs (list str))) -> (tuple i64 str str) (!fs-ro !exec)
     (let* ((bin (sh/path-join dir (cat "oracle_x64_" tag)))
            (br (sh/exec-cmd
                  (append (list clang "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-ffp-contract=off" "-fno-fast-math")
                          (append extra (list driver (sh/path-join dir "oracle_x64_vt.o")
-                                             (sh/path-join dir (cat "oracle_x64_fp_" wrapper ".o")))
+                                             (sh/path-join dir "oracle_x64_fp.o"))
                                  kobjs (list "-lpthread" "-lm" "-o" bin))) "")))
       (if (fx= (at br 0) 0) (sh/exec-timeout 60 nil (list bin) "")
         (vec -1 "" (cat "x64 oracle link failed: " (at br 2))))))
@@ -102,15 +102,12 @@
       -> str (!io !fs-ro !exec !actors !try)
     (let* ((extra (append (list "-fno-math-errno" (cat "-I" (sh/path-join root "ext/audio_rt")) (cat "-I" dir)) flags))
            (ks (oracle-kernels))
-           (wobj (sh/path-join dir (cat "oracle_x64_fp_" tag ".o")))
-           (rs (pool-results (cons (job "wrapper" (oh/x64-wrapper-argv clang root wobj flags) nil)
-                                   (san-kernel-specs clang root dir tag flags ks 0))))
-           (kerr (first-failed-link-err (cdr rs))))
+           (rs (pool-results (san-kernel-specs clang root dir tag flags ks 0)))
+           (kerr (first-failed-link-err rs)))
       (cond
-        ((null rs) (cat "compile adsp_oracle_x64.h (" tag ") failed: build pool failed"))
-        ((not (fx= (at (car rs) 1) 0)) (cat "compile adsp_oracle_x64.h (" tag ") failed: " (at (car rs) 3)))
+        ((null rs) (cat "x64 sanitized oracle (" tag ") exited -1: build pool failed"))
         ((not (equal kerr "")) (cat "x64 sanitized oracle (" tag ") exited -1: " kerr))
-        (t (let ((rr (link-run-sanitized clang dir tag (sh/path-join dir "oracle_x64_driver.o") tag extra (san-objs dir tag ks 0))))
+        (t (let ((rr (link-run-sanitized clang dir tag (sh/path-join dir "oracle_x64_driver.o") extra (san-objs dir tag ks 0))))
              (if (fx= (at rr 0) 0) (check-oracle-lines (cat "x64-" tag) (at rr 1) expected)
                (cat "x64 sanitized oracle (" tag ") exited " (str (at rr 0)) ": " (at rr 2))))))))
 

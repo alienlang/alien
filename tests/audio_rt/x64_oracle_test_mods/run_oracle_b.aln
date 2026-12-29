@@ -31,6 +31,7 @@
   (import x64_oracle_test_mods.programs_r1 :only (x64-m1-program x64-r1b-program))
   (import x64_oracle_test_mods.r1_steps_b :only (check-r2-unit-tests elf-has-vinsertf128-p x64-r1b-sec-program x64-r1c-program))
   (import x64_oracle_test_mods.driver :only (write-x64-obj x64-bif-program x64-ops-program))
+  (import bridges.oracle_x64_fp :only (cpu-lists?))
   (import x64_oracle_test_mods.expected_a :only (build-phase2-expected build-x64-driver rename-prog))
   (import x64_oracle_test_mods.expected_b :only (x64-gowners-ev-program))
   (import x64_oracle_test_mods.run_oracle_a :only (build-disp-race-objs build-expected-lines check-emit-a64-parity check-gnu-as check-lines check-readelf compile-sse2))
@@ -191,7 +192,7 @@
                      (_ (write-file cbq-c (match (c11/emit-c11 p-cbq) ((res/Ok x) x) ((res/Err m) (error m)))))
                      (r-cbq (sh/exec-cmd (list cc "-c" "-O2" "-std=c11" "-march=x86-64-v3" "-mfma" "-mavx2" "-fPIE"
                                                (cat "-I" root "/ext/audio_rt") cbq-c "-o" cbq-o) ""))
-                     (drv-objs (build-x64-driver p-bq p-ops p-go dir cc root))
+                     (drv-objs (build-x64-driver p-bq p-ops p-go dir root))
                      (drv-bin (cat dir "/oracle_bin"))
                      (r-lnk (if (null drv-objs)
                               (vec -1 "" "Alien driver build failed")
@@ -211,6 +212,8 @@
                           (got (s/split-lines (s/trim (at run 1)))))
                      (if (not (equal (at run 2) "")) (print (at run 2)) nil)
                      (cond
+                       ((and (fx= (at run 0) 99) (cpu-lists? (list "avx" "avx2" "fma" "xsave")))
+                        (progn (print "ISA_PROBE_FAIL: adsp_x64_has_usable_avx2_fma denies the AVX2 and FMA that /proc/cpuinfo lists") 8))
                        ((fx= (at run 0) 99) (progn (print "[SKIP] x64_oracle: host CPU lacks AVX2/FMA") 0))
                        ((not (fx= (at run 0) 0))
                         (progn (print (cat "ORACLE_EXIT=" (str (at run 0)))) 6))

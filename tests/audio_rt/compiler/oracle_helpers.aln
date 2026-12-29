@@ -13,7 +13,7 @@
   (import audio_rt.ir :as ir)
   (import audio_rt.sched :as sc)
   (export rd64-u cstr-at to-fx list-map r1-inputs indexed-lines abi-suffixes abi-sym-list oracle-symbols
-          offsets-module x64-driver-argv x64-wrapper-argv a64-driver-argv compile-a64-driver
+          offsets-module x64-driver-argv a64-driver-argv compile-a64-driver
           regions16 region-offset region-offsets pack-offsets pack-offsets!
           clang-header-ast first-missing-fragment interleave2 boot ok-st run-a64-oracle)
 
@@ -186,13 +186,6 @@
           "--lib-dir" libdir "-O2" "--strict-types" "--verify-ir" "--caps" "ffi,io"
           "--target" "x86-64-linux" "--file" (sh/path-join root "tests/audio_rt/oracle_x64_driver.aln")
           "--out-obj" obj))
-
-  ;; Build the argv list that materializes the actual header wrapper out of line with any caller-specific preinclude or sanitizer flags.
-  (def x64-wrapper-argv ((cc str) (root str) (obj str) (extra (list str))) -> (list str)
-    (append (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-ffp-contract=off"
-                  "-fno-fast-math" "-fno-math-errno" "-Dstatic=" "-Dinline="
-                  (cat "-I" (sh/path-join root "ext/audio_rt")))
-            (append extra (list "-include" "adsp_oracle_x64.h" "-x" "c" "-c" "/dev/null" "-o" obj))))
 
   ;; Build the argv list that compiles a freestanding AArch64 driver with its layout blob embedded.
   (def a64-driver-argv ((root str) (source str) (blob str) (obj str)) -> (list str)

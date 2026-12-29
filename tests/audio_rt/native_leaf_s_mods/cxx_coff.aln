@@ -25,14 +25,17 @@
   (def run-cxx-header-check ((inc str)) -> i64 (!io !exec !actors !try)
     (let* ((headers (list "native/adsp_fifo.h" "native/adsp_gate.h" "native/adsp_swap_rack.h"
                           "clap/adsp_clap_adapter.h" "windows/adsp_wasapi.h" "apple/adsp_coreaudio_duplex.h"
-                          "android/adsp_aaudio_duplex.h" "linux/adsp_rt_interpose.h"))
+                          "android/adsp_aaudio_duplex.h"))
+           (hooks (list "native/adsp_gate.h")) ;; again, with the interposer hooks it declares
            (g (find-tool "g++"))
            (c (find-tool "clang++")))
       (if (and (null g) (null c))
         (progn (print "[SKIP] native_leaf_s_test (public headers as C++17): no C++ compiler found") 1)
         (progn
-          (checked-jobs (append (if g (cxx-specs g (list "-Wold-style-cast") inc headers) nil)
-                                (if c (cxx-specs c (list "-Wold-style-cast" "-Wpedantic") inc headers) nil)))
+          (checked-jobs (append (if g (append (cxx-specs g (list "-Wold-style-cast") inc headers)
+                                              (cxx-specs g (list "-Wold-style-cast" "-DADSP_USE_RT_INTERPOSE") inc hooks)) nil)
+                                (if c (append (cxx-specs c (list "-Wold-style-cast" "-Wpedantic") inc headers)
+                                              (cxx-specs c (list "-Wold-style-cast" "-Wpedantic" "-DADSP_USE_RT_INTERPOSE") inc hooks)) nil)))
           (print "[OK] native_leaf_s_test (public headers alone as C++17 with _WIN32)")
           0))))
 

@@ -1,10 +1,16 @@
 ;;; AlienOS media gate: a fenced seqlock for the capture permit and a wait-free four-slot SPSC block ring.
-;;; Every C function of adsp_os_media_gate.h is a leaf here, including the two that call back into the embedder.
-;;; Build with --hidden --allow-extern-c --allow-fp-simd --verify-ir. The object needs no C file beside it.
+;;; Every function of its C API is a leaf here, including the two that call back into the embedder.
+;;; Build with --hidden --allow-extern-c --allow-fp-simd --verify-ir. The object needs no C file beside it, and
+;;; --emit-header with --emit-struct-defs writes its C header.
+;;; Permit readers (adsp_os_media_permit_read_snapshot, adsp_os_media_permit_read_valid) return a boolean: 1 for a
+;;; valid snapshot/permit and 0 for any failure (including bad arguments or exceeding the 64-attempt seqlock bound).
+;;; Status codes: ring_init returns 0 or -1 (bad argument); ring_produce and ring_produce_ex return 0, 1 or 2 (permit
+;;; failure before or after the copy), 3 (ring full), or -1 (bad argument); ring_consume returns 0, 1 (permit failure),
+;;; 4 (ring empty), or -1 (bad argument); consume_and_process returns 0, 1 (permit failure), 4 (ring empty), or -1
+;;; (bad argument or non-zero kernel callback return, in which case outputs are zeroed).
 
-;; The layouts of adsp_os_media_gate.h. os_media_gate_leaf_s_test.aln has a C compiler check every offset that
-;; --emit-header gives them. slots is an array of four blocks in C and plain bytes here, so that a leaf can take
-;; a checked slice of it.
+;; The layouts of the C API. os_media_gate_leaf_s_test.aln pins every size, offset and type that the generated header
+;; gives them. slots holds four blocks as plain bytes, so that a leaf can take a checked slice of it.
 (struct-layout adsp_permit_tuple
   (boot_id u64) (sensor u64) (sess_id u64) (sess_epoch u64) (power_epoch u64) (display_epoch u64))
 (struct-layout adsp_permit_shm

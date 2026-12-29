@@ -5,6 +5,14 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 **Coverage:** `2026-12-02` through `2026-12-28` (`27` complete days, `11,426` first-parent commits on `main`).
 
 ## Unreleased
+- **Three audio C headers are gone:** The AlienOS media gate's header now comes from `--emit-header` with
+  `--emit-struct-defs`, which also works in C++17. C embedders that included `adsp_os_media_gate.h` see six header-level
+  API breaks (object ABI unchanged): no `ADSP_OS_MEDIA_*` constants, plain `uint64_t` instead of `_Atomic` fields,
+  `uint8_t slots[15456]` instead of `struct adsp_os_media_block slots[4]`, non-`const` `float *far_end`, a
+  `int32_t (*)(void *, void * const *, void * const *, uint32_t)` kernel callback type (not directly compatible with
+  `adsp_kernel_vtable.process`), and no `adsp_os_media_process_fn`/`adsp_os_media_hook_fn` typedef names; [the audio guide](audio-dsp.md)
+  lists all six breaks and the status values. `adsp_gate.h` declares the three RT interposer hooks itself, and the x86-64
+  oracles link an MXCSR wrapper encoded in Alien instead of compiling `adsp_oracle_x64.h`.
 - **Mobile Media ships no checked-in C header:** [`emit_amm_core.aln`](../ext/media_mobile/core/emit_amm_core.aln)
   now writes the public `amm_core.h` from its constant, record and declaration tables, and the XCFramework and
   Android packagers, the tested README commands and every media suite generate it into their own build directory.

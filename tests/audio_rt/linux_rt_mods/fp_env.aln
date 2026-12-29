@@ -4,8 +4,7 @@
   (export run-fp-env-parity)
   (import sh :as sh)
   (import str :as s)
-  (import bridges.c_header_layout :as dwarf)
-  (import bridges.core_header_pins :as pins)
+  (import bridges.oracle_x64_fp :only (x64-fp-object))
   (import audio_rt_host_helpers :only (c-callee-args))
   (import linux_rt_mods.rt_common :only (assert-true host-alien-target))
   (import linux_rt_mods.probe_mutations :only (compile-verify-s-fp))
@@ -41,25 +40,18 @@
       (check-fp-env-mutant clang tdir parts mo tag 40 "[FAIL] fp_env_parity: rounding mismatch")))
 
   ;; Everything the parity driver links but the leaf under test: its own object from `compile-drivers`, the Typed Alien-S
-  ;; code that runs one state, and the MXCSR functions of adsp_oracle_x64.h, which are static inlines, with external linkage.
-  (def- build-fp-env-parts ((root str) (clang str) (tdir str)) -> (list str) (!io !fs-ro !exec)
+  ;; code that runs one state, and the encoded MXCSR functions, which share no code with fp-env-enter! and fp-env-leave!.
+  (def- build-fp-env-parts ((root str) (tdir str)) -> (list str) (!io !fs !fs-ro !exec)
     (let* ((drv (sh/path-join tdir "fp_env_parity_driver.o"))
            (case-o (sh/path-join tdir "fp_env_parity_case.o"))
-           (hdr-o (sh/path-join tdir "fp_env_oracle_x64.o"))
+           (ref-o (sh/path-join tdir "fp_env_oracle_x64.o"))
            (rs (sh/exec-cmd (list (sh/path-join root "build/alien") "--alien-s" "--hidden" "--allow-fp-simd" "-O2" "--verify-ir"
                                   "--allow-extern-leaf" "adsp_x64_get_mxcsr:0,adsp_x64_set_mxcsr:1,adsp_x64_fp_enter:0,adsp_x64_fp_leave:1,fp_guard_mul:2:fp:2"
                                   "--target" "x86-64-linux" "--file" (sh/path-join root "tests/audio_rt/linux/fp_env_parity_s.aln")
                                   "--out-obj" case-o) "")))
       (assert-true (fx= (at rs 0) 0) (cat "compile fp_env_parity_s.aln failed:\n" (at rs 1) (at rs 2)))
-      (dwarf/compile-object clang "/dev/null" hdr-o
-        (list "-O2" "-std=c11" "-Wall" "-Wextra" "-Werror" "-frounding-math" "-Dstatic=" "-Dinline="
-              "-include" (sh/path-join root "ext/audio_rt/adsp_oracle_x64.h") "-x" "c"))
-      (assert-true (pins/check-pins clang "/dev/null" hdr-o (list "-include" (sh/path-join root "ext/audio_rt/adsp_oracle_x64.h"))
-                     "x86-64-linux"
-                     (list (list "adsp_x64_get_mxcsr: uint32_t (void)" "adsp_x64_set_mxcsr: void (uint32_t)"
-                                 "adsp_x64_fp_enter: uint32_t (void)" "adsp_x64_fp_leave: void (uint32_t)")))
-                   "adsp_oracle_x64.h has other MXCSR functions")
-      (append (list drv case-o hdr-o)
+      (write-file ref-o (x64-fp-object))
+      (append (list drv case-o ref-o)
               (c-callee-args case-o (list "adsp_x64_get_mxcsr" "adsp_x64_set_mxcsr" "adsp_x64_fp_enter" "adsp_x64_fp_leave" "fp_guard_mul")))))
 
   ;; A reserved MXCSR bit in the save area has to kill the process inside `fp-env-leave!`, by SIGILL or SIGTRAP and
@@ -69,7 +61,7 @@
       (assert-true (and (or (fx= (at r 0) 132) (fx= (at r 0) 133)) (equal (s/trim (at r 1)) "fp_env_parity: left with a valid MXCSR"))
                    (cat "reserved MXCSR bit must trap in fp-env-leave!, got rc=" (str (at r 0)) ":\n" (at r 1) (at r 2)))))
 
-  ;; Verify hosted Typed Alien-S fp-env-enter!/leave!. On x86-64, run them against ext/audio_rt/adsp_oracle_x64.h. For
+  ;; Verify hosted Typed Alien-S fp-env-enter!/leave!. On x86-64, run them against bridges/oracle_x64_fp.aln. For
   ;; AArch64, only inspect the emitted MIR for the mask and FPCR/FPSR ops of ext/audio_rt/adsp_fp_a64.h; that header isn't run.
   (def run-fp-env-parity ((root str) (clang str) (tdir str)) -> i64 (!io !fs !fs-ro !exec)
     (let* ((fsrc (sh/path-join tdir "fp_env_parity_s.als"))
@@ -103,7 +95,7 @@
       (if (not (equal (host-alien-target) "x86-64-linux"))
         (progn (print "[OK] fp_env_parity: dual-target strict MIR; A64 FPCR/FPSR ops and mask 0x07C8BF07 MIR-inspected, adsp_fp_a64.h not run") 0)
         (let* ((bin (sh/path-join tdir "fp_env_parity_bin"))
-               (parts (build-fp-env-parts root clang tdir))
+               (parts (build-fp-env-parts root tdir))
                (_ (link-fp-env clang parts x64-o bin "driver"))
                (rr (sh/exec-cmd (list bin) "")))
           (assert-true (and (fx= (at rr 0) 0) (s/contains (at rr 1) "7/7 hostile MXCSR states bit-exact"))

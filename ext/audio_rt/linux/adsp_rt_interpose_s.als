@@ -1,6 +1,6 @@
 ;;; Linux LD_PRELOAD RT-safety interposer (`ext/audio_rt/linux/adsp_rt_interpose_s.als`): the libc functions it replaces that
 ;;; can't be canceled, the choice of what the others call, the lookup of the real symbols, the bootstrap allocator's storage
-;;; and the callback hooks of `adsp_rt_interpose.h`.
+;;; and the callback hooks that `../native/adsp_gate.h` declares.
 ;;; `../native/adsp_interpose_s.aln` and `adsp_rt_interpose_leaf_s.aln` decide what a call does, and this module carries it
 ;;; out. Leaves have no unwind tables, so none may be on the stack where a thread can be canceled: the forced unwinding would
 ;;; stop there, and neither C++ destructors nor cleanup handlers would run. `adsp_rt_interpose.c` therefore defines every

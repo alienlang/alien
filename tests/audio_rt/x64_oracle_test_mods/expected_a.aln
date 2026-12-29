@@ -2,15 +2,16 @@
 
 (module x64_oracle_test_mods.expected_a
   (export ops-observations gpr-observations build-x64-driver rename-prog channel-pair build-phase2-expected offset-var gpr-offsets accum gpr-outer-loop gpr-nested-frame)
+  (import sh :as sh)
   (import audio_rt.ir :as ir)
   (import audio_rt.layout :as lay)
   (import audio_rt.sched :as sc)
   (import audio_rt.x64_enc :as enc)
-  (import audio_rt_pool_helpers :only (job pool-results))
   (import audio_rt_test_helpers :only (take-n))
   (import audio_rt_host_helpers :only (fmt-f32-line))
   (import compiler.oracle_helpers :as oh)
   (import bridges.oracle_elf_table :as elftab)
+  (import bridges.oracle_x64_fp :only (x64-fp-object))
   (import x64_oracle_test_mods.expr :only (as-f32 as-i32 gen-sig i32c iadd))
   (import x64_oracle_test_mods.driver :only (run-ref))
 
@@ -103,9 +104,9 @@
       (if (not (fx= (len syms) 558)) (error "x86-64 kernel table doesn't hold 31 kernels of 18 slots")
         (elftab/kernel-table-object syms 32 (list (drv-checked-code) (drv-worker-code))))))
 
-  ;; Build the driver, relocated table and actual MXCSR wrapper, including adsp_abi.h assertions.
+  ;; Build the driver, and emit the relocated table and the MXCSR wrapper.
   (def build-x64-driver ((p-bq sc/Program) (p-ops sc/Program) (p-go sc/Program)
-                          (dir str) (cc str) (root str)) -> (? (list str)) (!io !fs !exec !actors !try)
+                          (dir str) (root str)) -> (? (list str)) (!io !fs !exec)
     (let* ((vals (append (list (lay/layout-hash (sc/program-layout p-bq)))
                          (oh/region-offsets p-ops (append '("o32" "o64") (ops-observations)))
                          (oh/region-offsets p-go (gpr-observations))
@@ -113,16 +114,10 @@
            (drv-o (cat dir "/driver.o")) (vt-o (cat dir "/driver_vt.o")) (fp-o (cat dir "/driver_fp.o"))
            (_m (write-file (cat dir "/oracle_x64_offsets.aln") (oh/offsets-module vals 0 1)))
            (_t (write-file vt-o (drv-table-object)))
-           (rs (pool-results (list (job "driver" (oh/x64-driver-argv root dir drv-o) nil)
-                                   (job "wrapper" (oh/x64-wrapper-argv cc root fp-o '("-include" "adsp_abi.h")) nil)))))
-      (cond
-        ((null rs)
-         (progn (print "DRIVER_COMPILE_FAIL: build pool failed") nil))
-        ((not (fx= (at (car rs) 1) 0))
-         (progn (print (cat "DRIVER_COMPILE_FAIL: " (at (car rs) 2) (at (car rs) 3))) nil))
-        ((not (fx= (at (nth 1 rs) 1) 0))
-         (progn (print (cat "WRAPPER_COMPILE_FAIL: " (at (nth 1 rs) 3))) nil))
-        (t (list drv-o vt-o fp-o)))))
+           (_f (write-file fp-o (x64-fp-object)))
+           (r (sh/exec-cmd (oh/x64-driver-argv root dir drv-o) "")))
+      (if (fx= (at r 0) 0) (list drv-o vt-o fp-o)
+        (progn (print (cat "DRIVER_COMPILE_FAIL: " (at r 1) (at r 2))) nil))))
 
   ;; Rename kernel name of `p` (for emitting `adsp_w1_gain_mix_c11` / `adsp_c11_biquad8` C11 comparators).
   (def rename-prog ((p sc/Program) (new-nm str)) -> sc/Program

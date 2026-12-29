@@ -2,7 +2,7 @@
 ;;; hostile state has to stay in the register between the calls below, with nothing but the tested code in between,
 ;;; so the hosted driver can't make these calls itself: its FFI converts f32 arguments under the same state.
 
-;; ext/audio_rt/adsp_oracle_x64.h's static inlines, exported by the test. The first and third return a uint32_t.
+;; The encoded MXCSR functions of bridges/oracle_x64_fp.aln. The first and third return a uint32_t.
 (extern-leaf adsp_x64_get_mxcsr () -> i64)
 (extern-leaf adsp_x64_set_mxcsr ((m i64)) -> i64)
 (extern-leaf adsp_x64_fp_enter () -> i64)
@@ -11,9 +11,9 @@
 ;; The leaf under test: multiply inside `fp-env-enter!` and `fp-env-leave!`, with 24 bytes at `save`.
 (extern-leaf fp_guard_mul ((save (slice u8 mut)) (a f32) (b f32)) -> f32)
 
-;; Under MXCSR `state`, compute x0*x1, x2*x2 and x3*x3 from `in` twice: between the C header's enter and leave, then
-;; with the tested leaf. Stores the six products in `out`, C first, and in `after` the MXCSR left by the C
-;; header, by the first leaf call, and by the last. Restores the caller's MXCSR.
+;; Under MXCSR `state`, compute x0*x1, x2*x2 and x3*x3 from `in` twice: between the encoded enter and leave, then
+;; with the tested leaf. Stores the six products in `out`, the encoded ones first, and in `after` the MXCSR left by
+;; the encoded leave, by the first leaf call, and by the last. Restores the caller's MXCSR.
 (def fp_env_case ((state i64) (in (ptr f32)) (save (slice u8 mut)) (out (ptr f32 mut)) (after (ptr u32 mut))) -> i64
   (let* ((orig i64 (call-leaf adsp_x64_get_mxcsr))
          (a f32 (ptr-load-f32 in 0)) (b f32 (ptr-load-f32 in 1)) (c f32 (ptr-load-f32 in 2)) (d f32 (ptr-load-f32 in 3)))

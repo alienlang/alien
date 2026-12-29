@@ -149,8 +149,8 @@
       (list "lib/audio_rt/eval.aln" "lib/audio_rt/sched.aln" "lib/audio_rt/f32_exact.aln")
       (list "lib/audio_rt/emit_mods/emit_x64.aln" "lib/audio_rt/emit_mods/emit_a64.aln"
             "lib/audio_rt/emit_mods/emit_wasm.aln" "lib/audio_rt/emit_mods/emit_c11.aln"
-            "ext/audio_rt/adsp_oracle_x64.h" "ext/audio_rt/adsp_fp_a64.h")
-      "ext/audio_rt/adsp_oracle_x64.h" "adsp_x64_has_usable_avx2_fma"
+            "ext/audio_rt/adsp_fp_a64.h")
+      "lib/audio_rt/emit_mods/emit_x64.aln" "emit-probe-fn"
       (list "bench/verify/audio_rt/AdspCertificates.lean")
       "tests/audio_rt/compiler/x64_oracle_test.aln" "bit-exact" "make verify-audio-rt")
     (make-LeafFamily
@@ -1049,7 +1049,7 @@
   (s/contains flags (cat " " name " ")))
 
 ;; Return t if padded CPU flag string `flags` advertises AVX + AVX2 + FMA + XSAVE
-;; (matching `m4b_detect_cpu_features` in `src/xa_comp_mod_tramp.aln` and `adsp_x64_has_usable_avx2_fma`:
+;; (matching `m4b_detect_cpu_features` in `src/xa_comp_mod_tramp.aln` and `emit-probe-fn` in `audio_rt.emit_x64`:
 ;; CPUID.1 AVX+OSXSAVE+FMA, XGETBV(0) XMM+YMM state, and CPUID.7.0 AVX2).
 (def- cpu-has-avx2-fma-p ((flags str)) -> bool
   (and (cpu-has-flag-p flags "avx")
