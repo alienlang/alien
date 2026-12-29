@@ -6,6 +6,10 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- The AlienDB guide says that `db.storage` can't take a checkpoint of more than 64 MiB, which can be 15 MiB of text in
+  small rows, and that such a database doesn't open again after a crash in the middle of a WAL write. It shows how to
+  read the complete transactions from it. The database design points to the known problems of change streams and
+  rejoins.
 - The AlienDB guide has more known problems. A promotion and rejoining a replica that isn't outdated can lose
   acknowledged writes in the `ALNR` cluster. TCP Raft can lose one after a failed disk write, and it takes no more
   writes once the next one would pass 256 MiB of row WAL. An archive of `db.pitr` can mix two histories when the old
