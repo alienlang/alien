@@ -1,0 +1,238 @@
+;;; Adversarial boundary checks for pure Alien lib/ml_mobile reference modules.
+;;; Exercises exact edges across ref_numerics, ampk_format, ampk_defs, ampk_plan_check,
+;;; ampk_plan_ops_check, and packer_plan with literal expected values.
+(module runtime.lib_mlm_adversarial
+  (import ml_mobile.ampk_defs :as ad)
+  (import ml_mobile.ampk_format :as af)
+  (import ml_mobile.ampk_plan_check :as pc)
+  (import ml_mobile.ampk_plan_ops_check :as poc)
+  (import ml_mobile.packer_plan :as pp)
+  (import ml_mobile.ref_numerics :as rn)
+  (export run)
+
+  ;; Report one integer mismatch and return 1 so independent checks keep running.
+  (def- expect-i64 ((label str) (got i64) (want i64)) -> i64 !io
+    (if (fx= got want) 0
+      (progn (print-err (cat "[FAIL] lib_mlm adversarial " label ": expected " (str want) ", got " (str got))) 1)))
+
+  ;; Report one boolean mismatch and return 1.
+  (def- expect-bool ((label str) (got bool) (want bool)) -> i64 !io
+    (if (equal got want) 0
+      (progn (print-err (cat "[FAIL] lib_mlm adversarial " label ": expected " (str want) ", got " (str got))) 1)))
+
+  ;; Report one optional string mismatch and return 1.
+  (def- expect-opt-str ((label str) (got (? str)) (want (? str))) -> i64 !io
+    (if (equal got want) 0
+      (progn (print-err (cat "[FAIL] lib_mlm adversarial " label ": expected " (str want) ", got " (str got))) 1)))
+
+  ;; Report one integer list mismatch and return 1.
+  (def- expect-list ((label str) (got (list i64)) (want (list i64))) -> i64 !io
+    (if (equal got want) 0
+      (progn (print-err (cat "[FAIL] lib_mlm adversarial " label ": expected " (str want) ", got " (str got))) 1)))
+
+  ;; Build a list of n copies of v tail-recursively.
+  (def- rep-f64 ((n i64) (v f64) (acc (list f64))) -> (list f64)
+    (if (fx<= n 0) acc (rep-f64 (fx- n 1) v (cons v acc))))
+
+  ;; Build a list of n copies of byte b tail-recursively.
+  (def- rep-i64 ((n i64) (b i64) (acc (list i64))) -> (list i64)
+    (if (fx<= n 0) acc (rep-i64 (fx- n 1) b (cons b acc))))
+
+  ;; Build a list of n zero bytes as a string.
+  (def- zeros-p ((xs (list i64))) -> bool
+    (cond ((null xs) t) ((fx= (car xs) 0) (zeros-p (cdr xs))) (t nil)))
+
+  ;; Decode signed byte in [0, 255] to [-128, 127].
+  (def- s8 ((b i64)) -> i64 (fx- (fxxor b 128) 128))
+
+  ;; Quantizer round-to-nearest-even ties, f16 overflow/underflow, and exact 2^64/2^-80 A8_256 bounds.
+  (def- check-quant-edges () -> i64 !io
+    (let* ((ties (append (list 127.0 -127.0 0.5 1.5 2.5 3.5 -0.5 -1.5 -2.5 -3.5) (rep-f64 22 0.0 nil)))
+           (rt (rn/quant-a8-32 ties))
+           (qs (if (fx= (car rt) 0) (cdr (cdr (cdr (cdr (cdr rt))))) nil))
+           (got-ties (if (fx= (len qs) 32)
+                       (list (s8 (at qs 0)) (s8 (at qs 1)) (s8 (at qs 2)) (s8 (at qs 3))
+                             (s8 (at qs 4)) (s8 (at qs 5)) (s8 (at qs 6)) (s8 (at qs 7))
+                             (s8 (at qs 8)) (s8 (at qs 9)))
+                       nil))
+           (bsum-t (if (fx= (car rt) 0) (fxor (at (cdr rt) 2) (fxshl (at (cdr rt) 3) 8)) -1))
+           (r-inf (rn/quant-a8-32 (cons (f64* 127.0 65520.0) (rep-f64 31 0.0 nil))))
+           (r-max (rn/quant-a8-32 (cons (f64* 127.0 65504.0) (rep-f64 31 0.0 nil))))
+           (r-sub (rn/quant-a8-32 (cons 1.0e-7 (rep-f64 31 0.0 nil))))
+           (r-arg (rn/quant-a8-32 (rep-f64 31 1.0 nil)))
+           (r-nf (rn/quant-a8-32 (cons (f64/ 1.0 0.0) (rep-f64 31 0.0 nil))))
+           (q256-ok (rn/quant-a8-256 (cons (rn/f32-from-bits 1602224128) (rep-f64 255 0.0 nil))))
+           (q256-ov (rn/quant-a8-256 (cons (rn/f32-from-bits 1602224129) (rep-f64 255 0.0 nil))))
+           (q256-lo (rn/quant-a8-256 (cons (rn/f32-from-bits 394264576) (rep-f64 255 0.0 nil))))
+           (q256-z (rn/quant-a8-256 (cons (rn/f32-from-bits 394264575) (rep-f64 255 0.0 nil))))
+           (q256-arg (rn/quant-a8-256 (rep-f64 255 1.0 nil)))
+           (q256-nf (rn/quant-a8-256 (cons (f64/ 0.0 0.0) (rep-f64 255 0.0 nil)))))
+      (fx+ (expect-i64 "a8_32 tie status" (car rt) 0)
+        (fx+ (expect-list "a8_32 rne tie-to-even quants" got-ties (list 127 -127 0 2 2 4 0 -2 -2 -4))
+          (fx+ (expect-i64 "a8_32 rne tie bsum" bsum-t 0)
+            (fx+ (expect-i64 "a8_32 f16 inf scale err-range" (car r-inf) 6)
+              (fx+ (expect-i64 "a8_32 f16 max finite scale ok" (car r-max) 0)
+                (fx+ (expect-bool "a8_32 underflow emits 36 zero bytes"
+                       (and (fx= (car r-sub) 0) (fx= (len (cdr r-sub)) 36) (zeros-p (cdr r-sub))) t)
+                  (fx+ (expect-i64 "a8_32 non-multiple err-arg" (car r-arg) 1)
+                    (fx+ (expect-i64 "a8_32 inf input err-nonfinite" (car r-nf) 5)
+                      (fx+ (expect-bool "a8_256 amax=2^64 succeeds with 276 B"
+                             (and (fx= (car q256-ok) 0) (fx= (len (cdr q256-ok)) 276)) t)
+                        (fx+ (expect-i64 "a8_256 amax>2^64 err-range" (car q256-ov) 6)
+                          (fx+ (expect-bool "a8_256 amax=2^-80 non-zero scale"
+                                 (and (fx= (car q256-lo) 0) (not (zeros-p (cdr q256-lo)))) t)
+                            (fx+ (expect-bool "a8_256 amax<2^-80 emits 276 zero bytes"
+                                   (and (fx= (car q256-z) 0) (fx= (len (cdr q256-z)) 276) (zeros-p (cdr q256-z))) t)
+                              (fx+ (expect-i64 "a8_256 non-multiple err-arg" (car q256-arg) 1)
+                                   (expect-i64 "a8_256 NaN input err-nonfinite" (car q256-nf) 5))))))))))))))))
+
+  ;; Build one Q8_0 weight block (2 B f16 scale + 32 s8 quants) with k leading ones.
+  (def- q8-wblk ((hlo i64) (hhi i64) (k i64) (q i64)) -> (list i64)
+    (cons hlo (cons hhi (append (rep-i64 k (fxand q 255) nil) (rep-i64 (fx- 32 k) 0 nil)))))
+
+  ;; Build one A8_32 activation block (2 B f16 scale + 2 B s16 bsum + 32 s8 quants) with k leading ones.
+  (def- a8-blk ((hlo i64) (hhi i64) (k i64)) -> (list i64)
+    (cons hlo (cons hhi (cons k (cons 0 (append (rep-i64 k 1 nil) (rep-i64 (fx- 32 k) 0 nil)))))))
+
+  ;; Signed-zero rules, Q8_0 parity accumulation, and 8-lane pairwise sum reduction.
+  (def- check-numerics-order () -> i64 !io
+    (let* ((w3 (append (q8-wblk 0 100 16 1) (append (q8-wblk 0 60 1 1) (q8-wblk 0 100 16 -1))))
+           (a3 (append (a8-blk 0 100 16) (append (a8-blk 0 60 1) (a8-blk 0 100 16))))
+           (dot-par (rn/f32-bits (rn/dot-q8-0-a8-32 w3 a3 3)))
+           (s8-in (list 33554432.0 0.0 0.0 0.0 0.0 0.0 0.0 1.0 -33554432.0 0.0))
+           (sum-par (rn/f32-bits (rn/sum8-f32 s8-in))))
+      (fx+ (expect-i64 "fmax32(-0.0, +0.0) is +0.0" (rn/f32-bits (rn/fmax32 -0.0 0.0)) 0)
+        (fx+ (expect-i64 "fmin32(+0.0, -0.0) is -0.0" (rn/f32-bits (rn/fmin32 0.0 -0.0)) 2147483648)
+          (fx+ (expect-i64 "relu32(-0.0) is +0.0" (rn/f32-bits (rn/relu32 -0.0)) 0)
+            (fx+ (expect-i64 "dot-q8-0 parity cancellation preserves 1.0" dot-par 1065353216)
+                 (expect-i64 "sum8-f32 lane-mod-8 preserves 1.0" sum-par 1065353216)))))))
+
+  ;; Build a minimal 512-byte META prefix with kind and vocab plus an appended variable tail.
+  (def- mk-meta ((kind i64) (vocab i64) (tail str)) -> str
+    (bytes-concat (list (ad/le32 kind) (ad/zeros 60) (ad/le32 vocab) (ad/zeros 444) tail)))
+
+  ;; Build n empty tail records with key 1 (within valid key range 1..16) at payload offset off.
+  (def- empty-tail-recs ((k i64) (n i64) (off i64) (acc (list str))) -> str
+    (if (fx> k n)
+      (bytes-concat (reverse acc))
+      (empty-tail-recs (fx+ k 1) n off (cons (bytes-concat (list (ad/le32 1) (ad/le32 off) (ad/le32 0))) acc))))
+
+  ;; Build a byte string from a list of byte values in 0..255.
+  (def- mk-bytes ((xs (list i64)) (acc (list str))) -> str
+    (if (null xs) (bytes-concat (reverse acc)) (mk-bytes (cdr xs) (cons (bytes-byte (car xs)) acc))))
+
+  ;; META variable tail validation boundaries and enc-meta-tail round-trip.
+  (def- check-meta-tail () -> i64 !io
+    (let* ((t64 (cat (ad/le32 64) (empty-tail-recs 1 64 772 nil)))
+           (t65 (cat (ad/le32 65) (empty-tail-recs 1 65 784 nil)))
+           (t-ovl (bytes-concat (list (ad/le32 1) (ad/le32 1) (ad/le32 15) (ad/le32 1) "a")))
+           (t-wh (bytes-concat (list (ad/le32 1) (ad/le32 5) (ad/le32 16) (ad/le32 4) (ad/le32 1))))
+           (t-dup (bytes-concat (list (ad/le32 2) (ad/le32 1) (ad/le32 28) (ad/le32 1) (ad/le32 1) (ad/le32 29) (ad/le32 1) "ab")))
+           (t-bad-u (bytes-concat (list (ad/le32 1) (ad/le32 1) (ad/le32 16) (ad/le32 3) (bytes-byte 237) (bytes-byte 160) (bytes-byte 128))))
+           (t-bad-l (bytes-concat (list (ad/le32 1) (ad/le32 3) (ad/le32 16) (ad/le32 3) "abc")))
+           (t-id-eq (bytes-concat (list (ad/le32 1) (ad/le32 3) (ad/le32 16) (ad/le32 4) (ad/le32 10))))
+           (t-id-ok (bytes-concat (list (ad/le32 1) (ad/le32 3) (ad/le32 16) (ad/le32 4) (ad/le32 9))))
+           (t-enc (af/enc-meta-tail (list (cons 1 "hi") (cons 3 (ad/le32 9))))))
+      (fx+ (expect-opt-str "meta-tail 3-byte truncation" (af/meta-tail-error (mk-meta 1 10 "abc")) "META variable tail truncated")
+        (fx+ (expect-opt-str "meta-tail 64 records passes count cap" (af/meta-tail-error (mk-meta 2 10 t64)) "duplicate META tail key")
+          (fx+ (expect-opt-str "meta-tail 65 records rejected" (af/meta-tail-error (mk-meta 2 10 t65)) "META variable tail count exceeds section")
+            (fx+ (expect-opt-str "meta-tail offset overlapping table rejected" (af/meta-tail-error (mk-meta 1 10 t-ovl)) "META tail entry out of bounds")
+              (fx+ (expect-opt-str "meta-tail whisper key in text rejected" (af/meta-tail-error (mk-meta 1 10 t-wh)) "Whisper META tail key in a non-Whisper package")
+                (fx+ (expect-opt-str "meta-tail whisper key in whisper valid" (af/meta-tail-error (mk-meta 2 10 t-wh)) nil)
+                  (fx+ (expect-opt-str "meta-tail duplicate key rejected" (af/meta-tail-error (mk-meta 1 10 t-dup)) "duplicate META tail key")
+                    (fx+ (expect-opt-str "meta-tail surrogate UTF-8 rejected" (af/meta-tail-error (mk-meta 1 10 t-bad-u)) "invalid UTF-8 in META tail")
+                      (fx+ (expect-opt-str "meta-tail unaligned token-id len rejected" (af/meta-tail-error (mk-meta 1 10 t-bad-l)) "invalid token-id array in META tail")
+                        (fx+ (expect-opt-str "meta-tail token id == vocab rejected" (af/meta-tail-error (mk-meta 1 10 t-id-eq)) "META tail token id >= vocab")
+                          (fx+ (expect-opt-str "meta-tail token id == vocab-1 valid" (af/meta-tail-error (mk-meta 1 10 t-id-ok)) nil)
+                            (fx+ (expect-opt-str "enc-meta-tail round-trip valid" (af/meta-tail-error (mk-meta 1 10 t-enc)) nil)
+                                 (expect-i64 "enc-meta-tail second offset advances by len" (ad/u32 t-enc 20) 30)))))))))))))))
+
+  ;; layout-file-size overflow/alignment limits, mul48 exact 2^48 boundary, and RFC 3629 UTF-8 edges.
+  (def- check-defs-and-layout () -> i64 !io
+    (let ((lim 281474976710656))
+      (fx+ (expect-i64 "layout-file-size 2^48-1 exact" (af/layout-file-size (list (cons 281474976710015 0))) 281474976710655)
+        (fx+ (expect-i64 "layout-file-size 2^48 saturates" (af/layout-file-size (list (cons 281474976710016 0))) lim)
+          (fx+ (expect-i64 "layout-file-size align=30 valid" (af/layout-file-size (list (cons 1 0) (cons 1 30))) 1073741825)
+            (fx+ (expect-i64 "layout-file-size align=31 saturates" (af/layout-file-size (list (cons 1 0) (cons 1 31))) lim)
+              (fx+ (expect-i64 "layout-file-size negative size saturates" (af/layout-file-size (list (cons 100 0) (cons -1 6))) lim)
+                (fx+ (expect-i64 "mul48 exact 2^48-1" (ad/mul48 16777215 16777217) 281474976710655)
+                  (fx+ (expect-i64 "mul48 exact 2^48 overflows" (ad/mul48 16777216 16777216) -1)
+                    (fx+ (expect-i64 "mul48 zero times 2^48 overflows" (ad/mul48 0 lim) -1)
+                      (fx+ (expect-bool "utf8 U+0080 valid" (ad/utf8-ok-p (mk-bytes (list 194 128) nil) 0 2) t)
+                        (fx+ (expect-bool "utf8 overlong 2B invalid" (ad/utf8-ok-p (mk-bytes (list 193 191) nil) 0 2) nil)
+                          (fx+ (expect-bool "utf8 overlong 3B invalid" (ad/utf8-ok-p (mk-bytes (list 224 159 191) nil) 0 3) nil)
+                            (fx+ (expect-bool "utf8 U+D7FF valid" (ad/utf8-ok-p (mk-bytes (list 237 159 191) nil) 0 3) t)
+                              (fx+ (expect-bool "utf8 surrogate U+D800 invalid" (ad/utf8-ok-p (mk-bytes (list 237 160 128) nil) 0 3) nil)
+                                (fx+ (expect-bool "utf8 overlong 4B invalid" (ad/utf8-ok-p (mk-bytes (list 240 143 191 191) nil) 0 4) nil)
+                                  (fx+ (expect-bool "utf8 U+10FFFF valid" (ad/utf8-ok-p (mk-bytes (list 244 143 191 191) nil) 0 4) t)
+                                       (expect-bool "utf8 U+110000 invalid" (ad/utf8-ok-p (mk-bytes (list 244 144 128 128) nil) 0 4) nil))))))))))))))))))
+
+  ;; Build a 1152-byte prefix with specified (meta-off . u32-val) pairs.
+  (def- mk-prefix ((fs (list (pair i64 i64)))) -> str
+    (mk-prefix-lp (ad/zeros 1152) fs))
+
+  ;; Patch each (meta-off . u32-val) pair at byte 640 + meta-off.
+  (def- mk-prefix-lp ((p str) (fs (list (pair i64 i64)))) -> str
+    (if (null fs) p (mk-prefix-lp (bytes-patch-u32 p (fx+ 640 (car (car fs))) (cdr (car fs))) (cdr fs))))
+
+  ;; Exact per-thread-scratch budgets (kinds 1..4) and role-size ceiling/dimension checks.
+  (def- check-plan-sizing () -> i64 !io
+    (let* ((p-attn (mk-prefix (list (cons 0 1) (cons 44 128) (cons 52 8) (cons 56 2) (cons 60 64))))
+           (p-log (mk-prefix (list (cons 0 1) (cons 44 1025) (cons 52 2) (cons 56 2) (cons 60 32))))
+           (p-fft (mk-prefix (list (cons 0 2) (cons 44 64) (cons 52 1) (cons 56 1) (cons 60 32) (cons 148 80) (cons 152 512))))
+           (p-vad (mk-prefix (list (cons 0 3) (cons 104 100) (cons 108 32) (cons 112 64) (cons 116 16) (cons 120 8)
+                                   (cons 124 3) (cons 128 5) (cons 132 2) (cons 136 1))))
+           (p-vis (mk-prefix (list (cons 0 4) (cons 44 64) (cons 52 1) (cons 56 1) (cons 60 32) (cons 156 16))))
+           (p-role (mk-prefix (list (cons 64 257) (cons 96 14) (cons 144 37)))))
+      (fx+ (expect-i64 "scratch kind 1 attention" (poc/per-thread-scratch p-attn) 2112)
+        (fx+ (expect-i64 "scratch kind 1 logit-scratch" (poc/per-thread-scratch p-log) 1216)
+          (fx+ (expect-i64 "scratch kind 2 speech fft" (poc/per-thread-scratch p-fft) 2048)
+            (fx+ (expect-i64 "scratch kind 3 vad conv" (poc/per-thread-scratch p-vad) 1280)
+              (fx+ (expect-i64 "scratch kind 4 vision patch" (poc/per-thread-scratch p-vis) 3072)
+                (fx+ (expect-i64 "role 11 ceil vocab=257" (pc/role-size p-role 11) 3117)
+                  (fx+ (expect-i64 "role 13 ceil vocab=257" (pc/role-size p-role 13) 33)
+                    (fx+ (expect-i64 "role 3 image 14x14x3" (pc/role-size p-role 3) 588)
+                      (fx+ (expect-i64 "role 9 vad dim" (pc/role-size p-role 9) 148)
+                           (expect-i64 "role 12 tokenizer scratch" (pc/role-size p-role 12) 1572864))))))))))))
+
+  ;; Round-trip all 256 bytes through GPT-2 byte-level BPE mapping and reject malformed tokens.
+  (def- check-gpt2-bytes ((b i64)) -> i64 !io
+    (if (fx> b 255) 0
+      (let* ((enc (pp/gpt2-byte-to-utf8 b))
+             (dec (pp/gpt2-unmap-token enc))
+             (bad (if (and (car dec) (fx= (len (cdr dec)) 1) (fx= (byte (cdr dec) 0) b)) 0
+                    (progn (print-err (cat "[FAIL] lib_mlm adversarial gpt2 round-trip byte " (str b))) 1))))
+        (fx+ bad (check-gpt2-bytes (fx+ b 1))))))
+
+  ;; Verify GPT-2 unmap rejects unmapped/truncated inputs and seed-place (>8 persistent) reuses gaps.
+  (def- check-packer-plan-edges () -> i64 !io
+    (let* ((pers (mk-pers-reqs 0 9 nil))
+           (reqs (append pers (list (pp/make-bufreq 9 nil 64 6 0 1) (pp/make-bufreq 10 nil 64 6 2 3))))
+           (pl (pp/plan-static-buffers reqs))
+           (p (cdr (cdr pl)))
+           (off9 (if (and (car pl) (not (null p))) (af/ampkbuffer-offset (at (pp/placedplan-buffers p) 9)) -1))
+           (off10 (if (and (car pl) (not (null p))) (af/ampkbuffer-offset (at (pp/placedplan-buffers p) 10)) -1)))
+      (fx+ (check-gpt2-bytes 0)
+        (fx+ (expect-bool "gpt2 unmap rejects ASCII space" (car (pp/gpt2-unmap-token " ")) nil)
+          (fx+ (expect-bool "gpt2 unmap rejects U+0144" (car (pp/gpt2-unmap-token (cat (bytes-byte 197) (bytes-byte 132)))) nil)
+            (fx+ (expect-bool "gpt2 unmap rejects bad continuation" (car (pp/gpt2-unmap-token (cat (bytes-byte 196) "A"))) nil)
+              (fx+ (expect-bool "gpt2 unmap rejects truncated 2B" (car (pp/gpt2-unmap-token (bytes-byte 196))) nil)
+                (fx+ (expect-bool "seed-place (>8 persistent) succeeds" (car pl) t)
+                  (fx+ (expect-i64 "seed-place region size" (if (not (null p)) (pp/placedplan-region p) -1) 640)
+                       (expect-i64 "seed-place non-overlapping transient reuse" off10 off9))))))))))
+
+  ;; Build n persistent 64-byte aligned buffer requests with ids starting at i.
+  (def- mk-pers-reqs ((i i64) (n i64) (acc (list pp/BufReq))) -> (list pp/BufReq)
+    (if (fx>= i n) (reverse acc) (mk-pers-reqs (fx+ i 1) n (cons (pp/make-bufreq i t 64 6 0 0) acc))))
+
+  ;; Run every adversarial boundary check without short-circuiting so each failure prints its name.
+  (def run () -> i64 !io
+    (let ((fails (fx+ (check-quant-edges)
+                   (fx+ (check-numerics-order)
+                     (fx+ (check-meta-tail)
+                       (fx+ (check-defs-and-layout)
+                         (fx+ (check-plan-sizing) (check-packer-plan-edges))))))))
+      (if (fx= fails 0)
+        (print "[PASS] lib_mlm adversarial: quant ties/bounds, numerics order, META tail, layout/mul48/UTF-8, scratch/roles, GPT-2 & seed-place")
+        nil)
+      fails)))

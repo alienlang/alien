@@ -84,7 +84,7 @@
            (list "xxh64 golden vectors:") (list "xxh64 leaf asan-ubsan:" "xxh64 leaf sanitizer:")
            (list "xxh64 leaf aarch64:") (list "runtime:")))
     ((equal id "packer")
-     (list (list "planner, bf16/f16") (list "models.json schema") (list "gguf negatives")
+     (list (list "planner, bf16/f16") (list "lib_mlm adversarial:") (list "models.json schema") (list "gguf negatives")
            (list "real-layout llama 3.2 pack") (list "layout0 == layout1 parity" "packer native e2e")
            (list "ffi handle-table" "packer native e2e") (list "ml_mobile.rt alien ffi e2e" "packer native e2e")
            (list "size_report") (list "packer:")))
