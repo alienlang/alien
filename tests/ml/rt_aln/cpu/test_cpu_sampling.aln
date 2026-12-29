@@ -356,6 +356,7 @@
     (expect-error (rt/verb-dispatch reg st "SAMPLE_GREEDY" (list (handle x) (handle out) "0" "2")) "ERR_SHAPE" "empty batch")
     (expect-error (rt/verb-dispatch reg st "SAMPLE_GREEDY" (list "9999" (handle out) "2" "2")) "ERR_NOT_FOUND" "missing input handle")
     (expect-error (rt/verb-dispatch reg st "SAMPLE_TOPK_TOPP" (append prefix (list "18446744073709551616" "0"))) "ERR_INVALID_ARG" "seed overflow")
+    (expect-error (rt/verb-dispatch reg st "SAMPLE_TOPK_TOPP" (append prefix (list "30000000000000000000" "0"))) "ERR_INVALID_ARG" "first 19 digits exceed the largest u64 divided by 10")
     (expect-error (rt/verb-dispatch reg st "SAMPLE_TOPK_TOPP" (append prefix (list "1" "0" "min_p=1.01"))) "ERR_INVALID_ARG" "invalid min-p")
     (expect-error (rt/verb-dispatch reg st "SAMPLE_TOPK_TOPP" (append prefix (list "1" "0" (cat "logprobs=" (handle x)))))
                   "ERR_INVALID_ARG" "logprobs aliases logits")
