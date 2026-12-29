@@ -1,0 +1,150 @@
+#!/usr/bin/env alien-run
+;;; Native controls, Memcheck, and isolated fault variants for the two test ABI ports.
+(import sh :as sh)
+(import valgrind_support :as vgs)
+(import abi_objs :as bridge)
+
+;; Execute one build or baseline and retain its diagnostics, never mistaking a failed build for a caught fault.
+(def- must ((args (list str))) -> i64 !exec
+  (let ((r (sh/exec-cmd args "")))
+    (if (not (= (at r 0) 0)) (error (cat (string-join args " ") "\n" (at r 1) (at r 2))) (at r 0))))
+
+;; Replace exactly one adapter expression, checking uniqueness so source drift fails visibly.
+(def- replace-one ((src str) (old str) (replacement str)) -> str
+  (let ((at (string-find src old 0)))
+    (if (or (< at 0) (>= (string-find src old (+ at (len old))) 0)) (error (cat "nonunique fault site: " old))
+      (cat (sub src 0 at) replacement (sub src (+ at (len old)) (len src))))))
+
+;; Compile the isolated development HMAC object with the same options as the shared builder.
+(def- dev-adapter ((dir str) (name str) (src str)) -> str (!fs !exec)
+  (let* ((file (cat dir "/" name ".als")) (obj (cat dir "/" name ".o")) (_ (write-file file src)))
+    (must (list "build/alien" "--allow-extern-c" "--target" "x86-64-linux" "-O2" "--verify-ir" "--file" file "--out-obj" obj))
+    obj))
+
+;; Every executable has the same contracts and dependencies; only one adapter object changes.
+(def- phase-codec-bin ((dir str) (cc str) (name str) (abi str) (dev str) (codec str)) -> str !exec
+  (let ((bin (cat dir "/" name)))
+    (must (append (list cc (cat dir "/test.o") (cat dir "/codec.o") codec abi)
+                  (if (equal dev "") nil (list dev)) (list "-o" bin)))
+    bin))
+
+(def- phase-bin ((dir str) (cc str) (name str) (abi str) (dev str)) -> str !exec
+  (phase-codec-bin dir cc name abi dev (cat dir "/core_codec.o")))
+
+;; The independent Phase 0 assertions must pass before fault verdicts count.
+(def- controls ((dir str) (cc str) (abi str) (dev str)) -> i64 (!io !exec !fs-ro)
+  (let* ((bin (phase-bin dir cc "phase0" abi dev))
+         (_ (must (list bin)))
+         (_ (print "[PASS] Phase 0 Alien-S control"))
+         (vg (sh/which "valgrind")))
+    (if (null vg) (error "Valgrind is required for this port gate")
+      ;; Full leak checking changes an intentionally trapped fork child's signal to 99, in this fork-trap protocol.
+      ;; Memcheck still checks all reads and writes; animation uses full leak checking independently.
+      (progn (must (vgs/valgrind-argv vg dir (list "--error-exitcode=99" "--leak-check=no" "--child-silent-after-fork=yes" bin)))
+             (print "[PASS] Phase 0 Valgrind Memcheck: no errors (fork trap protocol prevents full leak checking)") 0))))
+
+;; Run a variant in a PID namespace; only an actual assertion failure is a caught fault.
+(def- caught ((dir str) (name str) (bin str)) -> i64 (!io !fs !exec)
+  (let* ((r (sh/exec-cmd (list "unshare" "--user" "--map-current-user" "--pid" "--fork" "--kill-child" "--" bin) ""))
+         (out (cat (at r 1) (at r 2)))
+         (_ (write-file (cat dir "/" name ".log") (cat "rc=" (str (at r 0)) "\n" out))))
+    (if (and (not (= (at r 0) 0)) (>= (string-find out "[FAIL]" 0) 0))
+      (progn (print (cat "[PASS] caught " name ": " out)) 0)
+      (error (cat "fault survived or infrastructure failed: " name "\n" out)))))
+
+;; Visit isolated variants without an escaping effectful closure.
+(def- phase-faults-loop ((dir str) (cc str) (dev str) (src str) (faults (list (list str)))) -> i64 (!io !fs !fs-ro !exec)
+  (if (null faults) 0
+    (let* ((fault (car faults)) (name (car fault))
+           (obj (bridge/phase0-object '("phase0") "x86-64-linux" "-O2" dir name (replace-one src (nth 1 fault) (nth 2 fault))))
+           (bin (phase-bin dir cc name obj dev)))
+      (+ (caught dir name bin) (phase-faults-loop dir cc dev src (cdr faults))))))
+
+;; Faults mutate adapters, never the shared compiler or shipped runtime files.
+(def- phase-faults ((dir str) (cc str) (dev str)) -> i64 (!io !fs !fs-ro !exec)
+  (phase-faults-loop dir cc dev (read-file "tests/touch/abi_s/phase0.als")
+      (list (list "add-as-sub" "(call-leaf math 6 a b out)" "(call-leaf math 7 a b out)")
+            (list "sub-as-add" "(call-leaf math 7 a b out)" "(call-leaf math 6 a b out)")
+            (list "mul-as-add" "(call-leaf math 8 a b out)" "(call-leaf math 6 a b out)")
+            (list "sha-empty-input" "(p0_hash p n (null-ptr)" "(p0_hash p 0 (null-ptr)"))))
+
+;; Mutate the one shared codec implementation, not a second Phase 0 copy.
+(def- codec-faults ((dir str) (cc str) (abi str) (dev str) (faults (list (list str)))) -> i64 (!io !fs !fs-ro !exec)
+  (if (null faults) 0
+    (let* ((fault (car faults)) (name (car fault))
+           (obj (dev-adapter dir name (replace-one (read-file "tests/touch/abi_s/core_codec.als") (nth 1 fault) (nth 2 fault)))))
+      (+ (caught dir name (phase-codec-bin dir cc name abi dev obj)) (codec-faults dir cc abi dev (cdr faults))))))
+
+;; Each HMAC fault must build and fail the independent RFC vectors or length matrix.
+(def- hmac-faults-loop ((dir str) (cc str) (abi str) (src str) (faults (list (list str)))) -> i64 (!io !fs !exec)
+  (if (null faults) 0
+    (let* ((fault (car faults)) (name (car fault))
+           (obj (dev-adapter dir name (replace-one src (nth 1 fault) (nth 2 fault)))))
+      (+ (caught dir name (phase-bin dir cc name abi obj)) (hmac-faults-loop dir cc abi src (cdr faults))))))
+
+;; The test HMAC now owns its pad masks and long-key reduction, so mutate those too.
+(def- hmac-fault ((dir str) (cc str) (abi str)) -> i64 (!io !fs !fs-ro !exec)
+  (hmac-faults-loop dir cc abi (read-file "tests/touch/abi_s/phase0_dev.als")
+    (list (list "hmac-no-key-copy" "(put! pad i (ptr-load-u8 key i))" "(put! pad i 0)")
+          (list "hmac-inner-mask" "(call-leaf hmac-pad pad 54)" "(call-leaf hmac-pad pad 55)")
+          (list "hmac-outer-mask" "(call-leaf hmac-pad pad 106)" "(call-leaf hmac-pad pad 54)")
+          (list "hmac-long-key" "(hmac_hash key kn" "(hmac_hash key 64"))))
+
+;; Link the tiny native probe control independently of the animation engine.
+(def- probe-bin ((dir str) (cc str) (name str) (obj str)) -> str !exec
+  (let ((bin (cat dir "/" name)))
+    (must (list cc "-fsanitize=address,undefined" "-fno-sanitize-recover=all" (cat dir "/probe-test.o") obj "-lm" "-o" bin)) bin))
+
+;; Native controls check real fenv flags; QEMU checks the AArch64 ABI mask and multiplication without cross libc.
+(def- probe-checks ((dir str) (cc str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((obj (car (bridge/objects '("only-anim" "anim") "x86-64-linux" dir)))
+         (_ (must (list (probe-bin dir cc "probe" obj))))
+         (_ (print "[PASS] native probe ASan/UBSan control: values, ABI mask and hardware flag"))
+         (src (bridge/anim-source "x86-64-linux")))
+    (probe-fault dir cc "probe-wrong-factor" (replace-one src "(f64* v 256.0)" "(f64* v 128.0)"))
+    (probe-fault dir cc "probe-wrong-mask" (replace-one src "(return 8)" "(return 4)"))
+    (let ((qemu (sh/find-qemu-aarch64)) (ld (sh/which "ld.lld")) (obj (cat dir "/probe-a64.o")) (bin (cat dir "/probe-a64")))
+      (if (or (null qemu) (null ld)) (error "QEMU and ld.lld are required for this port gate")
+        (progn
+          (let ((src (cat dir "/probe-a64.als")))
+            (write-file src (cat (bridge/anim-source "aarch64-linux") "\n" (read-file "tests/touch/abi_s/test_probe_a64.als")))
+            (must (list "build/alien" "--hidden" "--allow-fp-simd" "--allow-syscall" "--target" "aarch64-linux" "-O2"
+                        "--verify-ir" "--file" src "--out-obj" obj)))
+          (must (list ld "-static" "-e" "am_t_anim_probe_a64_entry" obj "-o" bin))
+          (must (list qemu bin))
+          (print "[PASS] AArch64 probe QEMU: FE_OVERFLOW=4 and runtime multiplication"))))
+    0))
+
+;; Only the isolated probe source changes; the native test's ABI expectation is independent.
+(def- probe-fault ((dir str) (cc str) (name str) (source str)) -> i64 (!io !fs !exec)
+  (let* ((file (cat dir "/" name ".als")) (obj (cat dir "/" name ".o")) (_ (write-file file source)))
+    (must (list "build/alien" "--hidden" "--allow-fp-simd" "--target" "x86-64-linux" "-O2" "--verify-ir"
+                "--file" file "--out-obj" obj))
+    (caught dir name (probe-bin dir cc name obj))))
+
+;; Rebuild both native test drivers and their shipped dependencies; no C source is generated.
+(def- build ((dir str)) -> i64 (!fs-ro !exec)
+  (let ((base (list "build/alien" "--allow-extern-c" "--hidden" "--target" "x86-64-linux" "-O2" "--verify-ir" "--file")))
+    (must (list "build/alien" "--lib-dir" "lib" "--strict-types" "--caps" "ffi,io" "--target" "x86-64-linux"
+                "--file" "tests/touch/c11/test_phase0_c.aln" "--out-obj" (cat dir "/test.o")))
+    (must (list "build/alien" "--lib-dir" "lib" "--strict-types" "--caps" "ffi,io" "--target" "x86-64-linux"
+                "--file" "tests/touch/abi_s/test_probe_native.aln" "--out-obj" (cat dir "/probe-test.o")))
+    0))
+
+;; Usage: test_ports.aln SCRATCH CC, where CC is the explicit native Clang executable.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((args (cdr (sys-argv))) (dir (car args)) (cc (nth 1 args)) (_ (sh/mkdir-p dir))
+         (_ (must (list "build/alien-run" "--lib-dir" "lib" "--lib-dir" "tests/touch" "tests/touch/abi_s/test_modes.aln")))
+         (_ (build dir))
+         (objects (bridge/objects '("phase0") "x86-64-linux" dir))
+         (abi (nth 0 objects)) (dev (nth 2 objects)))
+    (must (list "cp" (nth 1 objects) (cat dir "/codec.o")))
+    (must (list "cp" (nth 3 objects) (cat dir "/core_codec.o")))
+    (controls dir cc abi dev)
+    (+ (phase-faults dir cc dev)
+       (codec-faults dir cc abi dev
+         (list (list "utf8-always-invalid" "(return (if (!= (utf8 p n) 0) 1 0))" "(return 0)")
+               (list "compare-always-equal" "(return (if (= diff 0) 1 0))" "(return 1)")
+               (list "compare-prefix-only" "(while (u< i n)\n      (set! diff" "(if (u< i n)\n      (set! diff")
+               (list "codepoints-mask" "(bit-and (ptr-load-u8 p i) 192)" "(ptr-load-u8 p i)")))
+       (hmac-fault dir cc abi) (probe-checks dir cc))))

@@ -1,0 +1,129 @@
+#!/usr/bin/env alien-run
+;;; Exercise the new test ABI through existing UI, VarList and owner-thread suites, then plant five leaf faults.
+(import sh :as sh)
+(import str :as s)
+(import abi_objs :as abi)
+(import touch_native_support)
+
+;; Existing suites remain the independent oracle; the tap entry just runs their crafted owner guard.
+(def- drivers ((dir str)) -> (list (vec str)) (!io !fs !exec)
+  (let ((tap (cat dir "/tap.aln")))
+    (write-file tap
+      "(import touch.ios_mock_ffi :as mf)\n(import ios_smoke_mods.crafted :as c)\n(def xa-cli-main () -> i64 (!io !ffi) (let* ((m (mf/mock-open)) (e (c/test-env-and-thread-guards m))) (mf/mock-close m) (if (equal e \"\") (progn (print \"[PASS] iOS ABI tap guard\") 0) (progn (print-err e) 1))))\n")
+    (let ((specs (list (vec "tap" tap "[PASS] iOS ABI tap guard")
+                       (vec "window" "tests/touch/c11/test_varlist_prim_e2e.aln"
+                            "[PASS] test_varlist_prim_e2e: 0B slab growth, VarList anchor/window, sticky headers & gesture reducers PASS")
+                       (vec "service" "tests/touch/c11/test_ios_ui_v1.aln" "[PASS] Slice M2a iOS UI v1 Acceptance Suite"))))
+      (compile-drivers dir specs))))
+
+;; Compile the fixed driver list without an effectful first-class callback.
+(def- compile-drivers ((dir str) (specs (list (vec str)))) -> (list (vec str)) (!io !exec)
+  (if (null specs) nil
+    (let* ((sp (car specs)) (obj (cat dir "/" (at sp 0) ".o")))
+      (if (= (run (cat "iOS ABI driver " (at sp 0))
+                (list "build/alien" "--target" (dbm-host-alien-target) "--lib-dir" "lib" "--lib-dir" "tests/touch/c11"
+                      "--strict-types" "--caps" "ffi,io,try" "-O2" "--file" (at sp 1) "--out-obj" obj)) 0)
+        (cons (vec (at sp 0) obj (at sp 2)) (compile-drivers dir (cdr specs)))
+        (error "iOS ABI driver compile")))))
+
+;; Build one executable with production host sources and a selected ABI object list.
+(def- link ((cc str) (bin str) (driver str) (inputs (list str)) (flags (list str))) -> i64 (!io !exec)
+  (run (cat "iOS ABI link " bin)
+    (append (list cc "-std=c11" "-O2" "-pthread" "-Iext/touch/core" "-Iext/touch/ios")
+            flags (list driver) inputs (list "-lm" "-o" bin))))
+
+;; A successful child must reach its last existing check, also under the suite's memory-checking legs.
+(def- baseline ((cc str) (dir str) (specs (list (vec str))) (inputs (list str))) -> i64 (!io !fs-ro !exec)
+  (if (null specs) 0
+    (let* ((sp (car specs)) (bin (cat dir "/" (at sp 0)))
+           (built (link cc bin (at sp 1) inputs nil)))
+      (+ (if (= built 0)
+           (+ (run-to-line (cat "iOS ABI " (at sp 0)) (list bin) (at sp 2))
+              (valgrind (cat "iOS ABI " (at sp 0)) (list bin))
+              (ios-asan-to-line (cat "iOS ABI " (at sp 0)) (cat bin "-asan")
+                (cons (at sp 1) inputs) nil (at sp 2))) 1)
+         (baseline cc dir (cdr specs) inputs)))))
+
+;; Each mutation names its leaf, existing driver and exact diagnostic, not just a nonzero exit.
+(def- faults () -> (list (vec str))
+  (list (vec "ios" "tap status" "tap" "(return (field-get IosThread rc record))" "(return 0)" "wrong-thread guard")
+        (vec "ios" "window status" "window"
+             "(field-put! IosThread mode record 1)\n    (return (call-leaf run_thread record))"
+             "(field-put! IosThread mode record 1)\n    (return 0)" "off-thread preserves window")
+        (vec "ios" "service text flag" "service"
+             "(field-put! AmNativeServiceArgs has_text out (if (!= (bit-and (ptr-load-i64 result 3) 2) 0) 1 0))"
+             "(field-put! AmNativeServiceArgs has_text out 0)" "absent service fields and padding zeroed")
+        (vec "ios" "service text length" "service"
+             "(field-put! AmNativeServiceArgs text_len out (ptr-load-i64 result 1))"
+             "(field-put! AmNativeServiceArgs text_len out 0)" "absent service fields and padding zeroed")
+        (vec "ios" "service partial zero" "service" "(zero out 0 (sizeof AmNativeServiceArgs))"
+             "(zero out 0 1)" "failed service zero output")
+        (vec "core_addresses" "dev tape row" "service" "(return (extern-addr tape_start))" "(return 0)" "am_ios_host_tape_start")))
+
+;; Require a driver label to resolve, rather than letting an empty lookup hide a fault.
+(def- find-driver ((xs (list (vec str))) (name str)) -> (vec str)
+  (cond ((null xs) (error (cat "unknown iOS ABI driver: " name)))
+        ((equal (at (car xs) 0) name) (car xs)) (t (find-driver (cdr xs) name))))
+
+;; Find the actual shared build component; its sibling source is the exact compiled input.
+(def- component ((xs (list str)) (stem str)) -> str
+  (cond ((null xs) (error (cat "missing iOS ABI component: " stem)))
+        ((equal (sh/basename (car xs)) (cat stem ".o")) (car xs))
+        (t (component (cdr xs) stem))))
+
+;; Replace exactly one previously selected object without changing any other input.
+(def- replace-object ((xs (list str)) (base str) (obj str)) -> (list str)
+  (cond ((null xs) nil) ((equal (car xs) base) (cons obj (cdr xs)))
+        (t (cons (car xs) (replace-object (cdr xs) base obj)))))
+
+;; Compile real mutants independently, replacing only their own component of the already-built ABI.
+(def- mutant-loop ((cc str) (dir str) (specs (list (vec str))) (host (list str)) (xs (list (vec str))) (i i64)) -> i64
+  (!io !fs !fs-ro !exec)
+  (if (null xs) 0
+    (let* ((sp (car xs)) (base (component host (at sp 0)))
+           (src (read-file (cat (sub base 0 (- (len base) 2)) ".als"))) (old (at sp 3))
+           (pos (s/index-of src old)) (unique (and (>= pos 0) (= pos (s/last-index-of src old))))
+           (path (cat dir "/fault-" (str i) ".als")) (obj (cat path ".o")) (bin (cat path ".bin"))
+           (driver (find-driver specs (at sp 2)))
+           (inputs (replace-object host base obj)))
+      (if (not unique) (error (cat "non-unique ABI fault site: " (at sp 1))) nil)
+      (write-file path (s/replace-all src old (at sp 4)))
+      (let* ((compiled (run (cat "Compile ABI fault " (at sp 1))
+                         (append (list "build/alien" "--target" (dbm-host-alien-target) "--allow-extern-c"
+                                       "-O2" "--file" path "--out-obj" obj)
+                                 (if (equal (at sp 0) "ios") (list "--verify-ir") nil))))
+             (linked (if (= compiled 0) (link cc bin (at driver 1) inputs nil) 1))
+             (r (if (= linked 0)
+                  (sh/exec-cmd (list "unshare" "--user" "--map-current-user" "--pid" "--fork" "--kill-child" "--" bin) "")
+                  (list 0 "" "unbuildable")))
+             (killed (and (= linked 0) (not (= (at r 0) 0)) (s/contains (at r 2) (at sp 5))
+                          (not (s/contains (at r 1) (at driver 2))))))
+        (print (cat (if killed "[PASS] " "[FAIL] ") "iOS ABI fault: " (at sp 1) " -> " (at sp 2) " / " (at sp 5)))
+        (if killed nil (print-err (cat (at r 1) (at r 2))))
+        (+ (if killed 0 1) (mutant-loop cc dir specs host (cdr xs) (+ i 1)))))))
+
+;; The link inventory independently checks the symbols each configuration must omit.
+(def- modes ((dir str) (xs (list (vec str)))) -> i64 (!io !fs !fs-ro !exec)
+  (if (null xs) 0
+    (let* ((sp (car xs)) (name (at sp 0))
+           (flags (cond ((equal name "release") (list "release")) ((equal name "aot") (list "release" "aot-only"))
+                        ((equal name "aot-dev") (list "aot-only")) (t nil)))
+           (objs (abi/objects (append (list "ios" "pthread") flags) (dbm-host-alien-target) dir))
+           (r (sh/exec-cmd (append (list "nm" "-u") objs) ""))
+           (vm (s/contains (at r 1) "am_ios_host_load_bytecode"))
+           (dev (s/contains (at r 1) "am_ios_host_tape_start"))
+           (ok (and (= (at r 0) 0) (eq vm (equal (at sp 1) "yes")) (eq dev (equal (at sp 2) "yes")))))
+      (print (cat (if ok "[PASS] " "[FAIL] ") "iOS ABI mode inventory: " (at sp 0)))
+      (+ (if ok 0 1) (modes dir (cdr xs))))))
+
+;; No new C is emitted. Both helpers and their mutants use native Alien objects.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (if-some (cc (find-clang))
+    (sh/with-temp-dir "touch-ios-abi" (lambda ((dir str)) -> i64
+      (let* ((specs (drivers dir)) (abi-objs (abi/objects (list "ios" "pthread") (dbm-host-alien-target) dir))
+             (host (append abi-objs (core-link dir) (ios-adapter dir))))
+        (+ (baseline cc dir specs host)
+           (modes dir (list (vec "dev" "yes" "yes") (vec "release" "yes" "no")
+                            (vec "aot" "no" "no") (vec "aot-dev" "no" "no")))
+           (mutant-loop cc dir specs host (faults) 0)))))
+    (progn (print "[SKIP] iOS ABI probes: clang not found") 77)))

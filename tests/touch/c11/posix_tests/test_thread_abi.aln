@@ -1,0 +1,12 @@
+;;; Paired with the delayed Alien-S engine stub to catch returning before join deterministically.
+(extern-c t-probe "am_t_offthread_probe" ((app c-ptr) (ev c-ptr) (n u64) (out c-ptr)) -> i32)
+(extern-c t-calloc "calloc" ((n u64) (w u64)) -> c-ptr)
+(extern-c t-free "free" ((p c-ptr)) -> void)
+
+;; The delayed callback must finish before its caller can observe the result record.
+(def main () -> i64 (!io !ffi)
+  (let ((out (t-calloc 3 4)))
+    (if (and (= (t-probe 0 0 0 out) 0)
+             (= (ffi-read-i32 out 0) -20) (= (ffi-read-i32 out 4) -20) (= (ffi-read-i32 out 8) -20))
+      (progn (t-free out) (print "PASS_THREAD_JOIN") 0)
+      (progn (t-free out) (print-err "FAIL delayed worker must join before copying results") 1))))
