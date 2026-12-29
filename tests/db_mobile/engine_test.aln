@@ -3,8 +3,14 @@
 ;;; durability-lost LSN ranges, zero-leak live + retained-snapshot heap accounting, two-phase pending-publication
 ;;; checkpoints & fenced log rotations, and open-time LSN-bearing migrations (SyncCell 17 B/row peak, empty &
 ;;; non-empty rebuild crash-recovery end-to-end). Pure (--caps none --strict-types).
-;;; Prints 0 when every group passes, else 1-based failing group index.
+;;; Prints 0 when every group passes, else 1-based failing group index. The last groups pin
+;;; checkpoint and replay guards that no importing pure suite noticed when they changed.
 
+(import db_mobile.log :as lg)
+(import db_mobile.engine :as en)
+(import db_mobile.verified_view :as vv)
+(import step_cases.engine_rows :only (steps err= mk-tbl put1))
+(import step_cases.engine_kit :only (create eng0 gen0 reopen write ck-eng seg-of))
 (import step_cases.engine_commit_cases :only (g-create-poison-est g-commit-admit g-ckpt-rotate))
 (import step_cases.engine_migrate_cases :only (g-migrate-recover g-c2-regressions))
 (import step_cases.engine_guard_cases :only (g-c3-regressions))
@@ -13,6 +19,76 @@
     g-delete-chunk-edge))
 (import step_cases.engine_replay_cases :only (g-shared-rsv-replay-retained g-replay-compact-heap-rsv
     g-ckpt-rot-blocks-stage g-live-charge-transitions g-lazy-write-corruption))
+
+;; n one-byte ADSM v2 chunks, each with its length word.
+(def- mut-chunks ((n i64) (sb !strbuf)) -> str
+  (if (fx<= n 0) (strbuf-to-str sb)
+    (mut-chunks (fx- n 1) (strbuf-push-str! (strbuf-push-u32! sb 1) "x"))))
+
+;; A sync-merge payload with no rows and exactly n register chunks.
+(def- mut-adsm ((n i64)) -> str
+  (cat "ADSM" (bytes-u32 2) (bytes-u32 0) (bytes-u32 0) (bytes-u32 0) (bytes-u32 n)
+       (mut-chunks n (strbuf-new (fx* n 5)))))
+
+;; A recovery engine for the local notes table, or nil when its setup failed.
+(def- mut-recovery () -> (? en/Engine)
+  (steps ((cr (create (list (mk-tbl 1 "notes" 'local 256)) 2 2097152 7 "SALT0001"))
+          (ro (reopen (gen0 cr) (eng0 cr))))
+    ro))
+
+;; A started checkpoint that also cuts the active log over to log-2.adml.
+(def- mut-started () -> (? en/CkptStartResult)
+  (steps ((cr (create (list (mk-tbl 1 "notes" 'local 256)) 2 2097152 7 "SALT0001"))
+          (e1 (write (eng0 cr) (put1 1 "alpha")))
+          (ck (vv/vblkresult-val (en/eng-ckpt-start-v2-vcache-rot e1 1 8388608 2 2 "ROTSALT2"))))
+    ck))
+
+;; Replay accepts the largest allowed chunk count and refuses one more.
+(def- g-mut-adsm-chunks () -> bool
+  (let ((ro (mut-recovery)))
+    (and (not (null ro))
+         (steps ((e1 (en/eng-apply-replay-frame ro (lg/ADML-OP-SYNC-MERGE) 1 (mut-adsm 4096))))
+           (and (fx= (en/engine-published-lsn e1) 1)
+                (err= (en/eng-apply-replay-frame ro (lg/ADML-OP-SYNC-MERGE) 1
+                         (mut-adsm 4097)) 12))))))
+
+;; Abandoning a rotating checkpoint always lists its fresh log for deletion.
+(def- g-mut-abandon-log () -> bool
+  (let ((ck (mut-started)))
+    (and (not (null ck))
+         (steps ((mf (en/eng-ckpt-abandon (ck-eng ck)))
+                 (:check (equal (en/manifestfailresult-obsolete-files mf) (list "log-2.adml")))
+                 (ew (en/eng-ckpt-seg-written (ck-eng ck)))
+                 (ma (en/eng-ckpt-abandon ew)))
+           (equal (en/manifestfailresult-obsolete-files ma)
+                  (list "seg-1-0.adms" "log-2.adml"))))))
+
+;; A checkpoint segment attaches only under the name its checkpoint chose.
+(def- g-mut-attach-name () -> bool
+  (let ((ck (mut-started)))
+    (and (not (null ck))
+         (let ((eb (ext-bytes-from-str (seg-of ck))))
+           (steps ((snap (en/eng-validate-ckpt-row-view (ck-eng ck)
+                            (en/ckptstartresult-seg-name ck) eb t)))
+             (and (fx= (len (en/dbsnap-tables snap)) 1)
+                  (err= (en/eng-validate-ckpt-row-view (ck-eng ck) "seg-9-0.adms" eb t) 1)))))))
+
+;; A second segment-written report is an invalid state, not a ledger error.
+(def- g-mut-written-twice () -> bool
+  (let ((ck (mut-started)))
+    (and (not (null ck))
+         (steps ((ew (en/eng-ckpt-seg-written (ck-eng ck))))
+           (err= (en/eng-ckpt-seg-written ew) 6)))))
+
+;; A manifest failure for another generation changes nothing, so the real
+;; publication still succeeds afterwards.
+(def- g-mut-failed-gen () -> bool
+  (let ((ck (mut-started)))
+    (and (not (null ck))
+         (steps ((ew (en/eng-ckpt-seg-written (ck-eng ck)))
+                 (:check (err= (en/eng-on-manifest-failed ew 999) 1))
+                 (mp (en/eng-on-manifest-published ew (en/ckptstartresult-manifest-gen ck))))
+           (fx= (en/engine-active-log-seq (en/manifestpubresult-engine mp)) 2)))))
 
 ;; Run groups in order; 0 when all pass, else the 1-based index of the first failing group.
 (def- run-groups ((groups (list (fn () bool))) (i i64)) -> i64
@@ -23,4 +99,6 @@
   (run-groups (list g-create-poison-est g-commit-admit g-heap-accounting g-ckpt-rotate g-migrate-recover
                     g-c2-regressions g-c3-regressions g-c4-regressions g-chunk-accounting-and-diff
                     g-alternating-tid-stack g-shared-rsv-replay-retained g-replay-compact-heap-rsv
-                    g-ckpt-rot-blocks-stage g-live-charge-transitions g-delete-chunk-edge g-lazy-write-corruption) 1))
+                    g-ckpt-rot-blocks-stage g-live-charge-transitions g-delete-chunk-edge g-lazy-write-corruption
+                    g-mut-adsm-chunks g-mut-abandon-log g-mut-attach-name g-mut-written-twice
+                    g-mut-failed-gen) 1))

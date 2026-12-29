@@ -5,8 +5,17 @@
 ;;; - Single outer active-checkpoint gate (STATUS-BUSY) across local/core/search/full + core-state-quiescent-p
 ;;; - Uniform normal-mode quiescent guard + DUR-MODE-NONE checkpoint + OP-LOAD-CHUNK + OP-CHECKPOINT-READ-CHUNK
 ;;; - OP-OPEN-DEFS paired ADMF+ADMD recovery + empty-table vs pre-R2 non-empty zero-pair reopen
+;;; - Row-segment and checkpoint-gate guards that no importing pure suite noticed changing
 ;;; Runs with --caps none --strict-types -O2 natively and under wasm32-wasi.
-(import step_cases.r2_mmap_kit :only (first-code))
+(import result :as res)
+(import db.types :as dbt)
+(import db_mobile.proto :as pr)
+(import db_mobile.segment :as sg)
+(import db_mobile.validate :as val)
+(import db_mobile.codec :as cd)
+(import db_mobile.row_seg_view :as rsv)
+(import step_cases.r2_mmap_kit :only (first-code check-groups mvl ok-str id-schema))
+(import step_cases.r2_mmap_run :only (run-code step script maint-op docs-tbl create-db put-doc))
 (import step_cases.r2_mmap_view_cases :only (test-adms-ext-verify test-row-seg-ext test-search-mapped-and-r15
     test-ckpt-gate-and-guards))
 (import step_cases.r2_mmap_chunk_cases :only (test-load-chunk-capacity-parity))
@@ -17,6 +26,54 @@
 (import step_cases.r2_mmap_sync_cases :only (check-no-adrg-sync-seeding-7d check-log-seq-ascending-7d
     check-search-full-deferred-7e check-sync-deferred-and-fail-closed-7e))
 
+
+;; The codec error code of a result, or 0 when it succeeded.
+(def- (mut-cc a) ((r (res/Result a cd/CodecErr))) -> i64
+  (match r ((res/Ok _) 0) ((res/Err e) (cd/codec-err-code e))))
+
+;; One docs row with the given key and title.
+(def- mut-row ((pk i64) (title str)) -> dbt/DbRow
+  (dbt/make-dbrow pk (vec (dbt/DbInt pk) (dbt/DbText title) (dbt/DbInt 10))))
+
+;; Forged or mismatched row segments fail with their exact codes, and a close
+;; cannot begin while a checkpoint is active even though abandoning it can.
+(def- test-mut-row-seg-and-gate () -> i64
+  (let* ((ts (id-schema "docs" (list (dbt/make-coldef "title" 'str nil "")
+                                     (dbt/make-coldef "score" 'i64 t ""))))
+         (mt (val/make-mobiletable ts (vec 1 2 3)
+               (vec (val/col-limit-none) (val/col-limit-bytes 256) (val/col-limit-none))
+               (val/SyncLocal) nil 0))
+         (adsc (ok-str (cd/adsc-encode 1 (list mt))))
+         (rows (list (mut-row 1 "a") (mut-row 2 "b")))
+         (pay (ok-str (rsv/row-seg-encode-v2 adsc (list (cd/make-adrstablerows 1 rows)))))
+         (bad-hi (bytes-patch-u32 pay (fx+ (bytes-u32-at pay 12) 4) 1))
+         (fp (ok-str (val/schema-fingerprint (list mt))))
+         (seg (ok-str (sg/adms-encode
+                         (sg/make-segheader (sg/SEG-KIND-ROWS) fp 1 0 0 1 (len pay) 1) pay)))
+         (crc (bytes-u32-at seg (fx- (len seg) 4)))
+         (wr (cons (pr/OP-WRITE) (mvl (mvl (put-doc 1 "hello" 10)) 1048576)))
+         (act (script (list wr (cons (pr/OP-PERSISTED) (mvl 1)) (cons (pr/OP-FLUSHED) (mvl 1))
+                            (maint-op (mvl 1 1 1048576)))
+                      (create-db (mvl (docs-tbl)) (sg/DUR-MODE-NORMAL) 8388608 65536 1
+                                 "12345678"))))
+    (check-groups
+      ;; The directory table id is 64 bits on disk, so a set high half is not table 1.
+      (1 (fx= (mut-cc (rsv/row-seg-open-view pay)) 0)
+         (fx= (mut-cc (rsv/row-seg-open-view bad-hi)) 3))
+      ;; Keys must strictly ascend when the encoder is handed rows directly.
+      (2 (fx= (mut-cc (rsv/row-seg-encode-v2 adsc (list (cd/make-adrstablerows 1 rows)))) 0)
+         (fx= (mut-cc (rsv/row-seg-encode-v2 adsc
+                         (list (cd/make-adrstablerows 1
+                                 (list (mut-row 1 "a") (mut-row 1 "b")))))) 1))
+      ;; A replacement segment for another checkpoint is a schema error.
+      (3 (fx= (mut-cc (rsv/row-seg-validate-ckpt-ext (ext-bytes-from-str seg) t
+                         (len seg) crc 1 1 fp 1)) 0)
+         (fx= (mut-cc (rsv/row-seg-validate-ckpt-ext (ext-bytes-from-str seg) t
+                         (len seg) crc 1 2 fp 1)) 2))
+      ;; Maintenance action 6 begins a close, which the active checkpoint refuses.
+      (4 (fx= (run-code act) 0) (fx= (run-code (step (maint-op (mvl 6)) act)) 913)
+         (fx= (run-code (step (maint-op (mvl 3)) act)) 0)))))
+
 ;; Entry point returning 0 on PASS, non-zero on failure.
 (def main () -> i64
   (first-code
@@ -26,4 +83,5 @@
     (40 (test-wal-streaming-edges-6b)) (50 (test-lazy-compaction-cache-eviction-7a))
     (70 (test-streaming-integrity-pins-7b)) (90 (test-partial-frame-and-peak-pins-7c))
     (110 (check-no-adrg-sync-seeding-7d)) (110 (check-log-seq-ascending-7d))
-    (130 (check-search-full-deferred-7e)) (130 (check-sync-deferred-and-fail-closed-7e))))
+    (130 (check-search-full-deferred-7e)) (130 (check-sync-deferred-and-fail-closed-7e))
+    (200 (test-mut-row-seg-and-gate))))
