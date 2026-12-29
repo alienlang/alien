@@ -72,7 +72,7 @@ AlienDB splits its 64 modules into two strict profiles so nothing outside the co
 - **`lib/db/storage.aln`** (`!fs !fs-ro !try`)
   - Tier 0 (`DurableMemory`), Tier 1 (`DurableWalBuffered`, persistent open WAL fd), and Tier 2 (`DurableTier2Sync`, persistent `<dir>/LOCK` `flock`, `fdatasync`, `fd-fsync-dir`, `disk-db-exec-batch-checked` group commit, writer fencing via `DiskTxnOut`).
 - **`lib/db/acr_mods/acr_raft_tcp.aln`** (`!actors !net !fs !fs-ro !try`)
-  - Real multi-process loopback TCP Raft database cluster over `acr_net` + Tier 2 `DiskDb`, content-CRC32C snapshots, ReadIndex linearizable reads, and `raft-tcp-node-main` CLI runner.
+  - Real multi-process loopback TCP Raft database cluster over `acr_net` + Tier 2 `DiskDb`, content-CRC32C snapshots, ReadIndex linearizable reads, and `raft-tcp-node-main` CLI runner. See the [known problems](../db.md#known-problems-acknowledged-writes-can-be-lost).
 - **`lib/db/pitr.aln`** (`!fs !fs-ro !io !try`)
   - Online MVCC hot backup (`APIT` v1 atomic `.tmp`+`fdatasync`+`rename`), continuous live `DiskDb` `ADBW` WAL archiving (`APWS`/`APIA` v1, CRC32C-authenticated headers & segments).
   - Exact Point-in-Time Recovery (`pitr-restore-to-lsn` / `pitr-restore-to-ts`) and `DiskDb` WAL epoch vacuum.
@@ -96,7 +96,7 @@ AlienDB splits its 64 modules into two strict profiles so nothing outside the co
   - Native typed binary `ALNR` v1 RPC server: persistent loopback TCP sessions, 13-byte `ALDB` frame header with a 1 MiB body cap, and an `alnr-srv-dispatch` adapter for `acr_mtls` TLS listeners.
   - One `DiskDb` owner actor drains its mailbox into WAL group commits (`fdatasync` per group, or OS append before ack plus periodic `fdatasync` in async mode) across 12 opcodes (`PING`, `GET`, `PUT`, `DEL`, `RANGE`, AQL `SUM >=`, `TRANSFER`, `BATCH`, `CHECKPOINT`, sync mode, `STATS`, and `PIPELINE`).
 - **`lib/db/acr_dist_alnr_node.aln`** (`!actors !io !fs !fs-ro !try`)
-  - One durable `ALNR` v1 shard node process: a contiguous route-key interval in one `DiskDb` (KV rows, 2PC intents, documents, commit records, ownership, membership), quorum log shipping to followers (`REPL`), online `ADD_REPLICA` / `REMOVE_REPLICA`, CRC-checked `SNAP_CHUNK` rejoin, the zero-wait async fast path, and node-side search and AQL pushdown.
+  - One durable `ALNR` v1 shard node process: a contiguous route-key interval in one `DiskDb` (KV rows, 2PC intents, documents, commit records, ownership, membership), quorum log shipping to followers (`REPL`), online `ADD_REPLICA` / `REMOVE_REPLICA`, CRC-checked `SNAP_CHUNK` rejoin, the zero-wait async fast path, and node-side search and AQL pushdown. See the [known problems](../db.md#known-problems-acknowledged-writes-can-be-lost).
 - **`lib/db/acr_dist_alnr.aln`** (`!actors !io !exec !try`)
   - Multi-process cluster coordinator: launches, kills (`dist-alnr-kill9`), restarts and promotes shard processes; range or hash routing from `HEALTH` replies; 2PC transfers with `dist-alnr-recover`; scatter-gather vector, BM25 and RRF hybrid search; online `dist-alnr-split` / `dist-alnr-merge`; rolling `dist-alnr-add-replica` / `dist-alnr-remove-replica` membership.
 - **`lib/db/acr_dist_alnr_side.aln`** (`Pure`)
@@ -108,7 +108,7 @@ AlienDB splits its 64 modules into two strict profiles so nothing outside the co
 - **[`db.acr_dist_aql_join`](../../lib/db/acr_mods/acr_dist_aql_join.aln)** (opt-in, `!actors`, `--acr`)
   - Distributed broadcast and co-partitioned joins and secondary-index equality / range lookups over live shard processes (`BJOIN` 69, `CJOIN` 70, `SIDX` 71), with single-node oracles.
 - **[`db.acr_dist_stream`](../../lib/db/acr_mods/acr_dist_stream.aln)** (opt-in, `!actors !io !fs-ro !try`, `--acr`)
-  - Live multi-shard change streams: `CDC_SINCE` (72) log-tail polls and a `DistChangeStream` with a per-shard LSN watermark vector, exactly-once delivery and failover resume.
+  - Live multi-shard change streams: `CDC_SINCE` (72) log-tail polls and a `DistChangeStream` with a per-shard LSN watermark vector, ascending delivery by log entry, and resume from a saved position (with [known problems](../db.md#known-problems-acknowledged-writes-can-be-lost)).
 - **`lib/db/pager_schema.aln`** (`!fs !fs-ro !try`)
   - Variable-schema larger-than-RAM tables (`i64` / `f64` / `str` / `bool` / `jsonb`, nullable) over `db.pager` with an append-only 4 KiB CRC32C record heap.
   - One pager B+Tree for the primary index plus up to 7 disk secondary indexes committed atomically through one WAL, crash-safe step order, and atomic `schema.aps` (10M rows in a 16 MiB pool; failed writes or `sys-rename` errors fail the open and unlink `schema.aps.tmp`).
@@ -237,7 +237,7 @@ AlienDB splits its 64 modules into two strict profiles so nothing outside the co
 - **Durability & Security Hardening Invariants (covered by `make test-db`, which selects `68` suites):**
   - **Pager & `pager_schema`:** `sync=0` WAL `fdatasync` barrier before checkpoint publication, single-`pwrite` WAL block writes, per-file vacuum generation word to fence stale readers across online compaction, and `O_CREAT|O_EXCL|O_NOFOLLOW` temp staging for `schema.aps.tmp`.
   - **WAL & `wal_fast`:** 32 KiB batched checkpoint writes in `wal_fast`, streaming chunked WAL replay to bound recovery memory, and sticky `last-ckpt-err` latching so failed checkpoints never silently advance.
-  - **Distributed 2PC & Raft:** 2PC payload digest verification and durable primary epoch fencing across `acr_dist_alnr*`, plus Raft torn-tail atomic truncation and corrupt-metadata fail-closed startup in `acr_raft_tcp`.
+  - **Distributed 2PC & Raft:** 2PC payload digest verification and durable primary epoch fencing across `acr_dist_alnr*`, plus Raft torn-tail atomic truncation and corrupt-metadata fail-closed startup in `acr_raft_tcp`. See the [known problems](../db.md#known-problems-acknowledged-writes-can-be-lost).
   - **Dogfooded apps:** persisted monotonic `backup_gen` anti-rollback counter and atomic `CDashboard` state updates in `examples/db/notes_web_app.aln`.
 
 ---

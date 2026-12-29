@@ -17,7 +17,7 @@
 - **Multi-process distributed clusters and live streams**:
   - [`db.acr_dist_alnr`](../lib/db/acr_dist_alnr.aln) + [`db.acr_dist_alnr_node`](../lib/db/acr_dist_alnr_node.aln): independent shard processes over loopback TCP with 2PC, quorum log shipping, online split / merge, and rolling `ADD_REPLICA` / `REMOVE_REPLICA` membership with snapshot-stream rejoin.
   - [`db.acr_dist_aql_alnr`](../lib/db/acr_mods/acr_dist_aql_alnr.aln) & [`db.acr_dist_aql_join`](../lib/db/acr_mods/acr_dist_aql_join.aln): opt-in distributed AQL scan, `GROUP BY`, top-k, RRF pushdown, broadcast/co-partitioned joins, and secondary-index scatter-gather over TCP or keep-alive mTLS.
-  - [`db.acr_dist_stream`](../lib/db/acr_mods/acr_dist_stream.aln): exactly-once multi-shard change streams.
+  - [`db.acr_dist_stream`](../lib/db/acr_mods/acr_dist_stream.aln): multi-shard change streams. The cluster and Raft have [known problems](#known-problems-acknowledged-writes-can-be-lost): acknowledged writes can be lost.
 - **Planning and versioning** ([`db.aql_opt`](../lib/db/aql_opt.aln): a pure cost-based AQL optimizer; [`db.branch`](../lib/db/branch.aln): O(1) copy-on-write database branches with time travel, diff and 3-way merge).
 - **Browser, edge and mobile embedding**:
   - [`db.embed_wasm`](../lib/db/embed_mods/embed_wasm.aln): a pure `--caps none` `wasm32` / ARM64 AQL library with `DbSnap`, B+Tree, `ColSegment`, HNSW, BM25, and reactive views.
@@ -351,6 +351,8 @@ Alien provides 29 portable storage I/O builtins shared across AlienDB and AlienD
   - 64-slot persistent mapped ring handles: `uring-open` (maps SQ/CQ/SQEs once with `IORING_FEAT_SINGLE_MMAP` & transparent fallback) and `uring-close` (drains active users before unmap/close while preserving monotonic generation).
   - Direct submission: `uring-ring-pwrite-sync` and `uring-ring-pread-u8` (zero-GC direct `io_uring_enter` submission with `-EBUSY` concurrency guard and `>sq_entries` chunking).
   - In [`db.storage`](../lib/db/storage.aln), `disk-db-read-ckpt-mmap`, `disk-db-put-row-fast`, and `disk-db-exec-batch-uring` build directly on these primitives.
+    `disk-db-exec-batch-uring` doesn't update its handle: close the handle after a batch. An ordinary commit on the same
+    handle makes the database unreadable.
 - **8 pure SIMD gather-dot & best-first beam builtins ([`src/air/rt/xa_air_rt_w1_data.aln`](../src/air/rt/xa_air_rt_w1_data.aln), [`src/air/rt/xa_air_rt_w1_data_bytes.aln`](../src/air/rt/xa_air_rt_w1_data_bytes.aln), allowed under `--caps none`)**:
   - `f32-vec-dot-batch`, `f32-vec-dot-rows`, `f32-vec-dot-at` (4-row interleaved AVX2+FMA / NEON / scalar), `f64-beam-{reset,merge,pop,sort}`, `f32-beam-step`, and `f32-vec-rng-select`.
   - Powers [`db.vector`](../lib/db/vector.aln) with zero-allocation old-space FBIP updates when unshared and live `qemu-aarch64` parity.
@@ -477,12 +479,71 @@ AlienDB's distributed stack runs on the multi-process TCP / mTLS `ALNR` engine: 
 
 Opt-in modules layer sharding, 2PC, quorum replication, online split/merge, and rolling membership (`acr_dist_alnr*`), plus multi-process TCP Raft (`acr_raft_tcp`).
 
-Additional opt-in layers add distributed AQL and joins (`acr_dist_aql_{alnr,push,join}`, [section 8](#distributed-aql-over-live-alnr-shards-dbacr_dist_aql_alnr)), exactly-once change streams (`acr_dist_stream`), and authenticated transport (`acr_mtls`, `acr_alnr_client`).
+Additional opt-in layers add distributed AQL and joins (`acr_dist_aql_{alnr,push,join}`, [section 8](#distributed-aql-over-live-alnr-shards-dbacr_dist_aql_alnr)), change streams (`acr_dist_stream`), and authenticated transport (`acr_mtls`, `acr_alnr_client`).
+
+### Known problems: acknowledged writes can be lost
+
+**Don't use the `ALNR` cluster or TCP Raft for data that you can't restore from elsewhere.** The faults below were shown
+with live processes and aren't repaired yet. Where another sentence in this guide promises more, this list counts. Advice
+is given only where a test has shown that it works. For the other cases there is no safe way yet.
+
+`ALNR` cluster with replicas (`db.acr_dist_alnr`). Status `4` means "uncertain", not "refused without effect":
+- **An old primary comes back:** a primary keeps a write that it answered with `4`. If it is restarted with
+  `da/dist-alnr-restart` and the group is promoted again, or if it is attached again, that write can replace an
+  acknowledged one.
+  - `da/dist-alnr-rejoin` replaces the data of a replica with the data of the first process that says it is primary. It
+    helps only if that process has the right data. Rejoining a good replica to a wrong primary destroys the good copy.
+  - So stop the old primary, copy the directories of all replicas, make sure that the only running primary is the one
+    with the right data, and only then rejoin the old one. The call returns when the process has started:
+    `da/dist-alnr-wait-followers` waits for a number of followers, not for a certain one, and returns the last number
+    when the time is up. So ask for one more than were attached before, and look at the result. If the old replica has
+    the higher epoch, it never attaches.
+- **Membership:** `da/dist-alnr-remove-replica` can leave a primary that is its own majority. What it acknowledges
+  alone is lost at the next failover. This happens when it has lost its followers, and also when one of three replicas
+  is dead and the living follower is removed. Removing the dead replica is safe only while a living one stays attached
+  and only if the caller's own list of processes contains every replica: a group that never changed takes its members
+  from that list, so a living replica that is missing there is dropped as well. A change that is answered with `4` can
+  still be in force on the primary.
+- **Reads without a majority:** a primary without a majority also shows writes that it answered with `4`. This holds for
+  `GET`, `RANGE`, `AGG`, `HEALTH`, AQL and search.
+- **Change streams:** a stream can skip acknowledged writes without an error, if it was opened while the primary had
+  no majority or while an old primary was running. `ds/dist-stream-resume` takes the same start for a shard without a
+  saved position. After an old primary has taken over, a stream doesn't report that earlier events no longer hold.
+  After a failover, stop the old primary, wait until the right one and its attached followers are a majority of the
+  group (one follower of three replicas, two of five), and only then open a new stream and read the data again.
+
+`ALNR` cluster, also with one replica for each shard:
+- **Split, merge and move:** if the reply to `MIG_COMMIT` gets lost, the coordinator undoes a move that the destination
+  has already made. An acknowledged write disappears, and `da/dist-alnr-health` shows nothing unusual afterwards. Or both
+  shards own the range and acknowledge different values.
+  - Stop all writes to the range before a split, merge or move. After `commit failed` it is too late.
+  - Then ask the primary of every shard with `da/dist-alnr-health`. No answer means "unknown", not "doesn't own it". If
+    both, none or an unknown shard owns the range, keep the clients stopped, copy the directories and don't repeat the
+    move. There is no tool that repairs this yet.
+- **Stale reads in transactions:** `PREPARE` and `COMMIT_LA` compare the version of a key. A version can come back with
+  another value after a delete and an insert, after a failover, and after a move that was undone. The transaction then
+  overwrites an acknowledged write.
+  - `da/dist-alnr-transfer` sends amounts and no versions, so it isn't affected.
+  - Against the first case it helps to write a marker value in place of the delete.
+
+TCP Raft (`db.acr_raft_tcp`):
+- **Failed disk writes:** after a failed write or `fdatasync` a node goes on and acknowledges writes, but may not start
+  again. If this happens on every node, the cluster doesn't start.
+- **Large logs:** no node makes snapshots, so the log grows with the writes. When a node has to cut its log or replace
+  an entry, it writes the remaining entries again, and it can't do that with more than 64 MiB of them. Then a node
+  whose last entry was cut off by a crash doesn't start, and a node that has to replace an entry of an old leader
+  stops answering while its process stays alive.
+- **Lagging nodes:** a node that is behind by more than 4 MiB in its next 64 entries never catches up, and its elections
+  push the leader out again and again.
+- Copy the directory of a damaged node **before** you restart it: the start cuts the log before it checks whether it can
+  start. The copy keeps the rows for a repair by hand. It doesn't make the node start.
+
+The embedded database, its WAL and the single-node server don't use this replication code.
 
 ### Real Multi-Process TCP Raft (`db.acr_raft_tcp`)
 
 [`acr_raft_tcp.aln`](../lib/db/acr_mods/acr_raft_tcp.aln) runs each Raft replica in an independent OS process over loopback `127.0.0.1` TCP sockets ([`lib/acr_mods/acr_net.aln`](../lib/acr_mods/acr_net.aln)) with:
-- Length-prefixed CRC32C-framed RPCs (`<= 4 MiB`), monotonic deadlines, and fail-closed `fdatasync` persistence of `raft_meta.bin` (`term`, `voted_for`, `applied_idx`) and `raft_log.bin` before granting votes or acknowledging `AppendEntries`.
+- Length-prefixed CRC32C-framed RPCs (`<= 4 MiB`), monotonic deadlines, and `fdatasync` persistence of `raft_meta.bin` (`term`, `voted_for`, `applied_idx`) and `raft_log.bin` before granting votes or acknowledging `AppendEntries`. A failed write isn't handled safely yet ([known problems](#known-problems-acknowledged-writes-can-be-lost)).
 - Content-CRC32C-verified `SnapReq` snapshot installation and Raft Section 6.4 ReadIndex linearizable reads.
 - Tested end-to-end in [`tests/db/distributed/raft_tcp_test.aln`](../tests/db/distributed/raft_tcp_test.aln) with real `SIGKILL` (`kill -9`) leader termination (**~327 ms** failover election, **~78 ms** restarted-leader catch-up to byte-identical CRC32C state).
 
@@ -506,9 +567,10 @@ Additional opt-in layers add distributed AQL and joins (`acr_dist_aql_{alnr,push
 
 Every shard replica is an independent OS process (the same binary started with `--dan-node`, routed by `da/dist-alnr-child-p`) with its own durable `DiskDb` WAL directory and TCP port:
 - **Nodes (`db.acr_dist_alnr_node`)**: a node owns one contiguous route-key interval (the key itself, or a 30-bit mix in hash mode); every mutation, including its ownership sequence bump, is one WAL transaction.
-  - A primary ships each committed mutation to its followers as a `REPL` frame and acknowledges only after a strict majority of its replica group holds it. Reply status `6` means not owner, `7` migrating and `8` not primary.
+  - A primary ships each committed mutation to its followers as a `REPL` frame and acknowledges only after a strict majority of its replica group holds it. After a failover or a membership change that isn't enough to keep the write ([known problems](#known-problems-acknowledged-writes-can-be-lost)). Reply status `6` means not owner, `7` migrating and `8` not primary.
 - **Sessions and routing**: `da/dist-alnr-session` keeps persistent TCP sessions and a routing view rebuilt from `HEALTH` replies, so ownership changes from splits, merges and failover are discovered, never assumed. Point calls are `da/dist-alnr-put` / `-get` / `-del` / `-range` / `-agg-sum`.
-- **2PC**: `da/dist-alnr-transfer` certifies read versions at `PREPARE` and records the
+- **2PC**: `da/dist-alnr-transfer` sends amounts. The primary participant checks the debit in `COMMIT_LA`; `PREPARE` carries the
+  credit to the other shard, and a transfer within one shard needs none. The coordinator records the
   commit decision durably on the primary participant (presumed abort); it returns
   `TxCommitted`, `TxAborted` or `TxInDoubt`, and `da/dist-alnr-recover` resolves every
   in-doubt prepare after crashes (Lean section 26 in `AlienDbSafety.lean`, frozen under
@@ -564,7 +626,7 @@ Every shard replica is an independent OS process (the same binary started with `
 - **Shard group commit**:
   - Connection workers forward every buffered frame as one batch; the owner plans queued writes against a virtual snapshot and appends them in one WAL write.
   - On the `fsync` tier without followers, a syncer actor runs `fdatasync` while the owner keeps appending, pure reads serve from the last durable snapshot, and write replies wait for a covering `fdatasync` (fail-stop status `4` on error). Replicating primaries batch with a 100 us window and ship one `REPL` burst.
-- **Last-agent 2PC**: `COMMIT_LA` certifies, applies and records the decision at the primary participant in one durable transaction; delta writes need no read round, and abort tombstones fence a late `PREPARE` or `COMMIT_LA` against recovery and the reaper.
+- **Last-agent 2PC**: `COMMIT_LA` checks, applies and records the decision at the primary participant in one durable transaction; delta writes need no read round, and abort tombstones fence a late `PREPARE` or `COMMIT_LA` against recovery and the reaper.
 - **Online moves and rejoin**:
   - `da/dist-alnr-move-paged` copies a range in 256 KiB cursor pages with dirty-key tracking and delta sync, verified by `(rows, KV sum)` checksums.
   - `da/dist-alnr-rejoin` pins a primary snapshot, installs it on a restarted follower, and
@@ -598,10 +660,10 @@ Every shard replica is an independent OS process (the same binary started with `
 ### Live Multi-Shard Change Streams (`db.acr_dist_stream`)
 
 The opt-in `db.acr_dist_stream` streams committed KV mutations from every shard of a multi-process `db.acr_dist_alnr` cluster through one `db.acr_dist_aql_alnr` session (plaintext TCP or keep-alive mTLS, every shard polled in parallel):
-- **`CDC_SINCE` (72)**: given a cursor seq and max count (`ds/dist-stream-max-seqs`, 4,096), a shard primary reads committed mutations `(seq, op, key, value)` and high-water seq from its replication log without blocking writers (including 2PC rows). Replicated primaries answer only with a majority attached; non-primaries refuse.
+- **`CDC_SINCE` (72)**: given a cursor seq and max count (`ds/dist-stream-max-seqs`, 4,096), a shard primary reads committed mutations `(seq, op, key, value)` and high-water seq from its replication log without blocking writers (including 2PC rows). Replicated primaries answer `CDC_SINCE` only with a majority attached, but a new stream takes its start from `HEALTH`, which doesn't need one; non-primaries refuse.
 - **`DistChangeStream` API**: `ds/dist-stream-open` starts from high water and `ds/dist-stream-resume` resumes from saved `(group id . seq)` watermarks; `ds/dist-stream-poll` returns per-shard ascending `DStreamEv` events.
   - Manage lifecycle with `ds/dist-stream-watermarks`, `-high-water`, `-groups`, and `-close`, or push `SEvents` batches to a subscriber actor via `ds/dist-stream-subscribe` / `-unsubscribe`.
-- **Delivery contract**: exactly once per `(shard, seq)`. Watermarks advance only past delivered events; failed or leaderless shards rediscover the new primary from `HEALTH` with continuous seq numbering, while cursors outside the 4,096-seq window fail closed with a gap error.
+- **Delivery**: each poll returns the events after the position of the shard, in ascending order. The number belongs to a log entry: a transaction with two rows gives two events with the same number, and an entry such as `PREPARE` moves the position without an event. After a failover, events can be missing ([known problems](#known-problems-acknowledged-writes-can-be-lost)). Watermarks advance as far as the poll has read, also when it delivers nothing; failed or leaderless shards rediscover the new primary from `HEALTH`, where the numbering need not go on without gaps or repeats, while cursors outside the 4,096-seq window fail closed with a gap error.
 - **Measured** ([`results_dist_aql_w13.json`](../bench/db/results/results_dist_aql_w13.json)): 4 shards, 4 writers, `4,000/4,000` events delivered exactly once (0 duplicates), `51,668` events/s, publish to receive **p50 132 us**, p99 `702 us`.
 - Verified by [`tests/db/distributed/w14_dist_join_stream_test.aln`](../tests/db/distributed/w14_dist_join_stream_test.aln) (mTLS stream + 4x3 `fdatasync` failover resume), Lean section 42, and 700 chaos-swarm trials.
 

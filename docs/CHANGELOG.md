@@ -6,6 +6,12 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- The AlienDB guide lists the known problems of the `ALNR` cluster and of TCP Raft. Acknowledged writes can be lost
+  after a failover, a membership change, a move whose `MIG_COMMIT` reply gets lost, a stale read in a transaction or a
+  failed disk write. Clusters with one replica for each shard are affected by the move and the stale reads. A Raft
+  node can fail when it has to write more than 64 MiB of log again, and one whose next 64 missing entries are over 4
+  MiB never catches up. The guide gives advice only where a test has shown that it works, and no longer promises
+  exactly-once change streams.
 - **ML test drivers in Alien:** The ALDW stream, Hopper Batch 2 and embedding cache suites build their mock CUDA
   drivers, C ABI shims, host ABI callers and white-box probes from Alien and Typed Alien-S sources instead of C text. The
   stream suite also checks that a stream ends with a CUDA error when a batch can't be acquired.
