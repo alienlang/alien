@@ -22,6 +22,7 @@
 (struct LineMapData (entries (list amb/AotLineEntry)) (files (list str)))
 
 ;; Keep each subcommand's option namespace closed and reject duplicate flags.
+;; An empty value is an error, but for --transport-bin it means none, as if the option were not there.
 (def- options ((args (list str)) (keys (list str)) (flags (list str)) (opts TouchOpts)) -> (? TouchOpts)
   (if (null args) opts
     (let ((name (car args)))
@@ -29,7 +30,7 @@
         ((has opts name) nil)
         ((member name flags) (options (cdr args) keys flags (put opts name "yes")))
         ((and (member name keys) (not (null (cdr args)))
-              (not (equal (cadr args) "")) (not (s/starts-with (cadr args) "--")))
+              (or (not (equal (cadr args) "")) (equal name "--transport-bin")) (not (s/starts-with (cadr args) "--")))
          (options (cddr args) keys flags (put opts name (cadr args))))))))
 
 ;; Report malformed invocations without starting compilers or touching the output.
@@ -37,7 +38,7 @@
   (print "Usage (from repository root):")
   (print "  touch_cli.aln init DIR [--name AppName]")
   (print "  touch_cli.aln pack APP.aln --target ios|android|web|all --out DIR [--name AppName] [--allow-a11y-warn] [--ios-size-flags]")
-  (print "  touch_cli.aln dev APP.aln [--port N] [--ws-port N] [--host-bin PATH | --key FILE] [--web-dir DIR] [--android-out adb|PATH] [--once]")
+  (print "  touch_cli.aln dev APP.aln [--port N] [--ws-port N] [--host-bin PATH | --key FILE] [--transport-bin PATH] [--web-dir DIR] [--android-out adb|PATH] [--once]")
   (print "  touch_cli.aln build APP.aln --target ambc|aot-c11|ios-arm64|ios-sim|android-arm64|android-apk|wasm|swiftui|compose|all --out DIR [--profile legacy|wave3|ui-v1] [--mode codegen|eject] [--app-name NAME] [--package PKG] [--policy-mask N] [--assets-dir DIR] [--headless] [--release] [--force] [--aot-only] [--direct-arm64] [--a11y-strict]")
   (print "  touch_cli.aln a11y-lint [--strict] APP.aln")
   (print "  touch_cli.aln doctor")
@@ -777,11 +778,21 @@
                  (t (watch-loop watch source (+ seq 1) nil)))))))))))
 
 ;; Start a reload host with its stdout on this CLI's stderr. Nothing reads the stdout pipe proc-spawn gives a child,
-;; so a host that logged more than a pipe buffer blocked before it could connect. A relative path runs the file
-;; require-tool checked (proc-spawn searches system directories for a bare name); "./" keeps "-x" from being an option.
+;; so a host that logged more than a pipe buffer blocked before it could connect.
+;; A relative path runs the file require-tool checked (proc-spawn searches system directories for a bare name); "./"
+;; keeps "-x" from being an option.
+(def- checked-path ((exe str)) -> str (if (s/starts-with exe "/") exe (cat "./" exe)))
 (def- spawn-host ((exe str) (args (list str))) -> i64 !exec
-  (proc-spawn (append (list "/bin/sh" "-c" "exec \"$0\" \"$@\" >&2" (if (s/starts-with exe "/") exe (cat "./" exe)))
+  (proc-spawn (append (list "/bin/sh" "-c" "exec \"$0\" \"$@\" >&2" (checked-path exe))
                       args)))
+
+;; The first line of a transport: the port it listens on.
+(def- port-line-p ((line str)) -> bool
+  (let ((p (s/parse-int-strict line))) (and (numberp p) (> p 0) (<= p 65535))))
+
+;; --ws-port was given, but nothing listens there. The session goes on without it, and its reports do not name it. The bridge writes its port to the
+;; ready file and then to its output, once it listens. When it can not, it still writes its exit code there, which looks like a port.
+(def- no-ws ((why str)) -> bool !io (progn (print-err (cat "mobile: no WebSocket listener for --ws-port: " why)) nil))
 
 ;; A caller-supplied host uses PORT INITIAL_AMBC KEY_FILE; default uses the same binary's mock host.
 (def- dev-session ((tool str) (path str) (opts TouchOpts) (dir str) (proc i64)) -> i64 (!io !fs !fs-ro !try !exec)
@@ -794,6 +805,7 @@
          (initial (cat dir "/initial.ambc")))
     (cond
       ((or (null port) (null key) (not (= (len key) 32))) (fail "bridge failed or --key is not 32 raw bytes"))
+      ((not (port-line-p port)) (fail (cat "bridge failed: not a port: " (s/trunc port 40 "..."))))
       ((null ambc) 1)
       (t
        (write-file initial ambc)
@@ -821,10 +833,11 @@
                    (let* ((p (proc-spawn (list ws-bin "--call" "main" "--" ws-port-str (cat dir "/ws_pub.ambc")
                                                (cat dir "/ws_pub.seq") ws-ready)))
                           (info (proc-read-line p)))
-                     (if (and (stringp info) (> (len info) 0))
+                     (if (and (stringp info) (port-line-p info) (equal (sh/read-file-or ws-ready "") info))
                        (progn (print (cat "ws://127.0.0.1:" info "/__alien_dev/ws (alien-dev-v1)")) p)
-                       p)))
-                  (t nil)))
+                       (progn (sh/write-atomic (cat dir "/ws_pub.seq") "QUIT" 420) (proc-wait p)
+                              (no-ws (cat "it did not start on port " ws-port-str)) nil))))
+                  (t (progn (no-ws "it needs ./build/alien to build it, and that is missing or failed") nil))))
               (wsdir (if (numberp ws-peer) dir ""))
               (watch (make-TouchWatch proc path key managed (has opts "--once") wdir aout wsdir))
               (_init-fanout (fanout-targets watch 0 ambc 0))
@@ -840,25 +853,33 @@
          (if (and managed (equal host "")) (proc-wait peer) nil)
          (if (eq (at result 0) 'ok) (at result 1) (fail (str (at result 1)))))))))
 
-;; Build the Pure-Alien ACR dev transport once, outside the incremental edit path.
+;; True when ALIEN_TOUCH_RELEASE is set, by the rule of touch_dev_posix.aln: neither empty nor "0". A transport of the caller may lack that guard.
+(def- release-env-p () -> bool !exec
+  (let ((v (sh/getenv-or "ALIEN_TOUCH_RELEASE" ""))) (not (or (equal v "") (equal v "0")))))
+
+;; Build the Pure-Alien ACR dev transport once, outside the incremental edit path. --transport-bin names one that is built already.
 (def- dev ((path str) (opts TouchOpts) (port i64)) -> i64 (!io !fs !fs-ro !exec !try)
   (let ((alien (if (sh/exec-p "./build/alien") "./build/alien" (sh/which "alien")))
         (lib-dir (let ((rl (sh/realpath "lib"))) (if (null rl) "lib" rl)))
         (dev-src (let ((rp (sh/realpath "examples/touch/touch_dev_posix.aln")))
                    (if (null rp) "examples/touch/touch_dev_posix.aln" rp)))
-        (host (get-or opts "--host-bin" "")))
+        (host (get-or opts "--host-bin" ""))
+        (given (get-or opts "--transport-bin" "")))
     (cond
       ((not (sh/file-p path)) (fail (cat "not a regular file: " path)))
+      ((and (not (equal given "")) (release-env-p)) (fail "--transport-bin must not be used under ALIEN_TOUCH_RELEASE"))
       ((and (not (equal host "")) (not (require-tool host))) 1)
-      ((null alien) (progn (print-err "[SKIP] dev transport: alien compiler not found") 1))
+      ((and (not (equal given "")) (not (require-tool given))) 1)
+      ((and (equal given "") (null alien)) (progn (print-err "[SKIP] dev transport: alien compiler not found") 1))
       (t (sh/with-temp-dir "touch-dev" (lambda ((dir str))
-           (let* ((tool (cat dir "/transport"))
-                  (cr (sh/exec-cmd (list alien "--acr" "--strict-types" "--lib-dir" lib-dir "-O2"
-                                         "--file" dev-src "--bin" tool) "")))
+           (let* ((tool (if (equal given "") (cat dir "/transport") (checked-path given)))
+                  (cr (if (or (null alien) (not (equal given ""))) (vec 0 "" "")
+                        (sh/exec-cmd (list alien "--acr" "--strict-types" "--lib-dir" lib-dir "-O2"
+                                           "--file" dev-src "--bin" tool) ""))))
              (if (not (= (at cr 0) 0))
                (progn
                  (if (> (len (at cr 2)) 0) (print-err (at cr 2)) nil)
-                 1)
+                 (fail (cat "the dev transport does not compile: " dev-src)))
                (let* ((bridge (proc-spawn (list tool "bridge" (str port) path)))
                       (result (xa-try (lambda () (dev-session tool path opts dir bridge)))))
                  (proc-wait bridge)
@@ -966,7 +987,7 @@
 
 ;; Listen on an explicit local port, or let the kernel reserve one without a race.
 (def- dev-command ((path str) (args (list str))) -> i64 (!io !fs !fs-ro !exec !try)
-  (let ((opts (options args (list "--port" "--ws-port" "--host-bin" "--key" "--web-dir" "--android-out") (list "--once") (map))))
+  (let ((opts (options args (list "--port" "--ws-port" "--host-bin" "--transport-bin" "--key" "--web-dir" "--android-out") (list "--once") (map))))
     (if (null opts) (usage 2)
       (let ((p (s/parse-int-strict (get-or opts "--port" "0")))
             (wp (s/parse-int-strict (get-or opts "--ws-port" "0"))))
