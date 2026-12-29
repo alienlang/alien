@@ -551,6 +551,17 @@ rt_acr_try_recv_handoff ClSplit load [[tc+122896]+48] x2 unix
 rt_acr_try_recv_handoff calls rt_acr_show_private w=[tc+122896] x2 unix
 rt_acr_try_send calls rt_acr_deliver_imm_fast cur_w=0|[tc+122896] x1 unix
 rt_acr_try_send calls rt_acr_deliver_imm_fast cur_w=[tc+122896] x2 unix
+rt_acr_try_spawn ClBot gt [..+127936] x1 unix
+rt_acr_try_spawn ClBot le [..+130440] x1 unix
+rt_acr_try_spawn ClBot load [[tc+122896]+48] x1 unix
+rt_acr_try_spawn ClBot sub [..+127936] x1 unix
+rt_acr_try_spawn ClCtop load [[tc+122896]+48] x1 unix
+rt_acr_try_spawn ClCtop store [[tc+122896]+48] x1 unix
+rt_acr_try_spawn ClTop load-acq [[tc+122896]+48] x1 unix
+rt_acr_try_spawn calls rt_acr_ensure_sched x1 all
+rt_acr_try_spawn calls rt_acr_free_actor_region x3 unix
+rt_acr_try_spawn calls rt_acr_spawn_enqueue cur_w=[tc+122896] x1 unix
+rt_acr_try_spawn calls rt_acr_win_force_refuse x2 windows
 rt_acr_try_steal ClBot ge clCap x2 all
 rt_acr_try_steal ClBot load [arg:w+48] x2 all
 rt_acr_try_steal ClBot lt clCap x2 all
