@@ -536,4 +536,8 @@
     (vec "chrome_present_probe" "host_tint.als" "(= (if (= restore 0) (call-leaf host_tint_set_fg n tint 1) (call-leaf tint-restore-one s (ptr-addr n))) 0)" "(= 0 1)")
     (vec "chrome_present_probe" "host_tint.als" "if (= restore 0) (call-leaf" "if (= 0 1) (call-leaf")
     (vec "chrome_present_probe" "host_tint.als" "(call-leaf node-release n)" "(if (= 0 1) (call-leaf node-release n))")
-    (vec "chrome_present_probe" "host_tint.als" "(c_release tint)" "(if (= 0 1) (c_release tint))"))))
+    (vec "chrome_present_probe" "host_tint.als" "(c_release tint)" "(if (= 0 1) (c_release tint))")
+    ;; A struct in the state's buffer that is read after app code may have run: in the frame of any view, in that of a native sheet's body, in a pop.
+    (vec "chrome_present_probe" "host_present.als" "(let* ((x f64 (ptr-load-f64 r 0)) (y f64 (ptr-load-f64 r 1)) (w f64 (ptr-load-f64 r 2)) (h f64 (ptr-load-f64 r 3)))\n    (return (call-leaf send-f4 (call-leaf send cls (field-get Host alloc s)) (field-get Host init_with_frame s) x y w h))" "(let ((v i64 (call-leaf send cls (field-get Host alloc s))))\n    (return (call-leaf send-f4 v (field-get Host init_with_frame s) (ptr-load-f64 r 0) (ptr-load-f64 r 1) (ptr-load-f64 r 2) (ptr-load-f64 r 3)))")
+    (vec "chrome_present_probe" "host_present.als" "(call-leaf pres-view s (field-get Host class_uiscroll_view s) b)" "(call-leaf send-f4 (call-leaf send (field-get Host class_uiscroll_view s) (field-get Host alloc s)) (field-get Host init_with_frame s) (ptr-load-f64 b 0) (ptr-load-f64 b 1) (ptr-load-f64 b 2) (ptr-load-f64 b 3))")
+    (vec "chrome_present_probe" "host_present.als" "width (if (= anim 0) 3 1)" "(ptr-load-f64 (ptr-field Host six s) 2) (if (= anim 0) 3 1)"))))

@@ -368,6 +368,48 @@
                   (= (h/node-chrome-role (cs/item-n a)) 0))))
     (done r) (k/total (list (k/check (cat "roles leak " (str (- again live))) (= again live)) (k/check "a cleared role leaves no bits" clean)))))
 
+;; ---- A struct that app code reads meanwhile ----
+
+;; UIKit's answers for structs share one buffer in the state. App code that a message runs may read the bounds of another view, here of 17 x 19
+;; points, and leaves those there. So the host has to take what it needs before the next message. Control 8 is that view, 0 for none, and 7
+;; counts the reads.
+(def- on-read () -> bool !ffi
+  (let ((v (ffi-read-ptr (k/area) 1984)) (out (+ (k/area) 976)))
+    (if (= v 0) t (progn (h/bounds (ffi-read-ptr (k/area) 2032) v out)
+                    (if (and (f64= (ffi-read-f64 out 16) 17.0) (f64= (ffi-read-f64 out 24) 19.0)) (cs/control! 7 (+ (ffi-read-i64 (k/area) 1976) 1)) t)))))
+;; +[UIView alloc] of an app, for its subclasses too.
+(def- on-alloc ((self int) (cmd int)) -> int !ffi (progn (on-read) (k/new (or (ffi-read-cstr (ffi-read-ptr self 16) 64) ""))))
+(def- small! ((s int)) -> bool !ffi
+  (let ((v (k/new "UIView"))) (k/set-rect v "setBounds:" 0.0 0.0 17.0 19.0) (h/put! (+ (k/area) 2032) s) (cs/control! 7 0) (cs/control! 8 v)))
+(def- small-gone! () -> bool !ffi (progn (k/release (ffi-read-ptr (k/area) 1984)) (cs/control! 8 0)))
+(def- frame-is ((v int) (x f64) (y f64) (w f64) (h0 f64)) -> bool !ffi
+  (let ((at0 (lambda ((i i64) (want f64)) -> bool (f64= (k/prop v "frame" i) want)))) (and (at0 0 x) (at0 1 y) (at0 2 w) (at0 3 h0))))
+;; The overlay of an alert is as large as the root, and the scroll view of a native sheet as the sheet's view, whatever +alloc reads.
+(def- alloc-reads () -> i64 !ffi
+  (let* ((r (rig)) (s (rig-s r)) (c (rig-c r)) (_n (nodes! s 1)) (_f (h/pres-fixture s (rig-eng r) 0 2 0)) (_s (small! s))
+         (_e (cs/entry! 0 11 1 3 "Alert")) (rc (h/pres-show s (k/area) 1 1)) (n (ffi-read-i64 (k/area) 1976))
+         (alert (frame-is (k/send c "topPresentationOverlay") 0.0 0.0 390.0 820.0)) (_w (cs/window! (rig-view r) t)) (_e2 (cs/entry! 0 12 2 2 "Sheet"))
+         (rc2 (h/pres-show s (k/area) 1 2)) (n2 (ffi-read-i64 (k/area) 1976))
+         (body (k/send-1 (k/send (k/send (k/send c "topPresentationSheet") "view") "subviews") "objectAtIndex:" 0)) (sheet (frame-is body 1.0 2.0 390.0 700.0)))
+    (small-gone!) (done r) (text)
+    (k/total (list (k/check "+alloc reads another struct" (and (fx= rc 0) (> n 0) (fx= rc2 0) (> n2 n)))
+               (k/check "an alert covers the root although +alloc reads another struct" alert)
+               (k/check "a sheet's scroll view fills it although +alloc reads another struct" sheet)))))
+;; What a push of kind 1 to 3 or a pop (0) does and leaves, with such a read after message n.
+(def- read-at ((kind i64) (n i64)) -> str !ffi
+  (let* ((r (rig)) (s (rig-s r)) (a (cs/node s 1 0 "UIView")) (b (cs/node s 2 0 "UIView")))
+    (h/pres-fixture s (rig-eng r) 0 2 0) (h/set-prop (cs/item-n a) 21 2) (h/set-prop (cs/item-n b) 21 2) (cs/window! (rig-view r) t)
+    (cs/entry! 0 11 1 1 "Nav") (cs/entry! 1 12 2 (if (fx= kind 0) 1 kind) "Next") (h/pres-show s (k/area) (if (fx= kind 0) 2 1) 1) (k/drain) (small! s) (text)
+    (k/arm 5 n) (h/pres-show s (k/area) (if (fx= kind 0) 1 2) 2)
+    (let ((passed (d-count 136))) (k/arm 0 0) (cs/dump (rig-c r)) (small-gone!) (done r) (if (< passed n) "" (text)))))
+(def- reads ((kind i64) (n i64) (want0 str)) -> i64 !ffi
+  (let ((got (read-at kind n)))
+    (cond ((equal got "") (text) (k/check (cat "every message of kind " (str kind)) (fx> n 20))) ((equal got want0) (reads kind (fx+ n 1) want0))
+      (t (fx+ (k/check (cat "a struct that app code reads at message " (str n) " changes work of kind " (str kind)) nil) (reads kind (fx+ n 1) want0))))))
+(def- all-reads () -> i64 !ffi
+  (let* ((_h (d-hook 1 (ffi-callback on-read () -> void))) (each (lambda ((kind i64)) -> i64 (reads kind 1 (read-at kind 0)))) (r (k/total (list (each 0) (each 1) (each 2) (each 3)))))
+    (d-hook 1 0) (d-implement "UIView" "alloc" (ffi-callback on-alloc ((self c-ptr) (cmd c-ptr)) -> c-ptr)) (fx+ r (alloc-reads))))
+
 (def- probe ((name int)) -> i64 !ffi
   (if (equal (or (ffi-read-cstr name 16) "") "text") (cases t)
     (let* ((pool (o/pool-push)) (first (default-source)) (bad (fx+ first (cases nil))) (_p (o/pool-pop pool)) (pool-2 (o/pool-push)) (r (rig))
@@ -380,5 +422,5 @@
             "5: 23 messages, 2 1, 26 0" "6: 25 messages, 3 0, 0 0" "7: 17 messages, 0 0, 0 0" "8: 22 messages, 0 0, 0 0" "9: 33 messages, 0 0, 0 0"
             "10: 21 messages, 0 0, 0 0" "11: 0 messages, 0 0, 0 0" "12: 8 messages, 0 0, 0 0" "13: 5 messages, 0 0, 5 0" "14: 0 messages, 0 0, 0 0"
             "15: 15 messages, 0 0, 0 0" "16: 1 messages, 0 0, 0 0"
-            "17: 22 messages, 2 0, 2 0") 1) (instances) (k/check "nothing waits for a time" (= (d-count 80) 0)))))))
+            "17: 22 messages, 2 0, 2 0") 1) (instances) (all-reads) (k/check "nothing waits for a time" (= (d-count 80) 0)))))))
 (export-c "host_probe" probe ((name c-ptr)) -> i32 :on-error 99)

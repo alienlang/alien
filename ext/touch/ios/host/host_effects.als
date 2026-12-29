@@ -9,27 +9,15 @@
 ;;;   Object 0 is detail until first delivery; object 1 is the bounded UTF-8 snapshot used for retries.
 
 (const-cstr effect-empty "")
-(const-cstr effect-unknown-text "unregistered service")
-(const-cstr effect-threw-text "effect handler threw")
-(const-cstr effect-clipboard "native.clipboard")
-(const-cstr effect-open-url "native.open_url")
-(const-cstr effect-share "native.share")
-(const-cstr effect-bad-clipboard "invalid clipboard payload")
-(const-cstr effect-bad-open "invalid url payload")
-(const-cstr effect-bad-share "invalid share payload")
-(const-cstr effect-bad-url "bad url")
-;; Constant i as a new string.
+;; Every other text of the effects and the presentation in one constant, and for each its offset times 32 plus its length: 0 empty, 1 no such
+;; service, 2 a handler that threw, 3 to 5 the standard services, 6 to 8 a bad payload of a share, the clipboard and a link, 9 a bad URL, 10 to 12 Back, Dismiss, the detent.
+(const-cstr effect-texts "unregistered serviceeffect handler threwnative.clipboardnative.open_urlnative.shareinvalid share payloadinvalid clipboard payloadinvalid url payloadbad urlBackDismissalien.sheet.large")
+(const-table effect-spans (array u16 13) (0 20 660 1296 1807 2284 2677 3353 4147 4743 4964 5095 5329))
+;; Text i as a new string.
 (def- effect-text ((i i64)) -> i64
-  (return (cond ((= i 0) (c_string 0 effect-empty 134217984))
-                ((= i 1) (c_string 0 effect-unknown-text 134217984))
-                ((= i 2) (c_string 0 effect-threw-text 134217984))
-                ((= i 3) (c_string 0 effect-clipboard 134217984))
-                ((= i 4) (c_string 0 effect-open-url 134217984))
-                ((= i 5) (c_string 0 effect-share 134217984))
-                ((= i 6) (c_string 0 effect-bad-clipboard 134217984))
-                ((= i 7) (c_string 0 effect-bad-open 134217984))
-                ((= i 8) (c_string 0 effect-bad-share 134217984))
-                (t (c_string 0 effect-bad-url 134217984)))))
+  (let ((span i64 (table-ref effect-spans i)))
+    (slice-sub text effect-texts (shr span 5) (bit-and span 31))
+    (return (c_string_bytes 0 text 134217984 1))))
 
 ;; ---- Receipts ----
 
@@ -41,20 +29,20 @@
 ;; The context of an effect at +1, 0 without memory.
 (def- effect-receipt ((s (ptr Host)) (kind i64) (id i64) (epoch i64)) -> i64
   (let ((c i64 (call-leaf context-new s)))
-    (call-leaf context-put c 0 kind) (call-leaf context-put c 1 id) (call-leaf context-put c 2 epoch) (call-leaf context-put c 6 3)
+    (call-leaf effect-fill (call-leaf context-data c) kind id epoch) (call-leaf context-put c 6 3)
     (return c)))
+(def- effect-fill ((d (ptr Context mut)) (kind i64) (id i64) (epoch i64)) -> i64
+  (if (not (ptr-null? d))
+    (progn (field-at-put! Context words d 0 kind) (field-at-put! Context words d 1 id) (field-at-put! Context words d 2 epoch)))
+  (return 0))
 ;; 1 for the first caller on any thread, else 0.
-(def- effect-claim ((c i64)) -> i64
-  (let ((d (ptr Context mut) (call-leaf context-data c)))
-    (if (ptr-null? d) (return 0))
-    (return (call-leaf effect-claim-flag (ptr-field Context cancelled d)))))
 (def- effect-claim-flag ((flag (ptr u64 mut))) -> i64 (return (if (= (atomic-cas-u64! flag 0 0 1) 0) 1 0)))
 ;; Answers an effect once, from any thread. detail is an NSString or 0. It is copied before the answer goes to the main thread, as the app may
 ;; change it meanwhile. Without memory for that the answer has no detail.
 (def- effect-answer ((c i64) (status i64) (detail i64)) -> i64
-  (let ((h (ptr Host mut) (call-leaf table)))
-    (if (ptr-null? h) (return 0))
-    (if (= (call-leaf effect-claim c) 0) (return 0))
+  (let ((h (ptr Host mut) (call-leaf table)) (d (ptr Context mut) (call-leaf context-data c)))
+    (if (or (ptr-null? h) (ptr-null? d)) (return 0))
+    (if (= (call-leaf effect-claim-flag (ptr-field Context cancelled d)) 0) (return 0))
     ;; To copy an app's own string runs its code, which may let go of the block that has c.
     (c_retain c)
     (call-leaf context-put c 3 status)
@@ -66,7 +54,7 @@
 
 ;; One event for the engine, whose status it returns. The plain result of an effect carries text, at most 65,535 bytes of it and never
 ;; half a character. A timer, and a turn that has to be quarantined, are raw events.
-(def- effect-send ((s (ptr Host mut)) (kind i64) (id i64) (epoch i64) (status i64) (data i64) (n i64) (flags i64)) -> i64
+(def- effect-send ((s (ptr Host)) (kind i64) (id i64) (epoch i64) (status i64) (data i64) (n i64) (flags i64)) -> i64
   (let ((e i64 (field-get Host engine s)))
     (if (and (= kind 9) (= flags 0))
       (return (e_send_result e id status epoch (call-leaf send data (field-get Host bytes s)) n 0)))
@@ -78,28 +66,24 @@
         (if (!= (l_amev_write event 0 0 hdr rec) 64) (return -1))
         (return (e_step_raw e event 64))))))
 (def- on-effect-clamp ((x i64) (y i64) (text (slice u8))) -> i64 (return (l_utf8_clamp text 65535)))
-;; Only the first main-queue delivery reads the app's NSString. A busy retry gets exactly the original bytes, even if it was mutable.
-(def- effect-snapshot ((s (ptr Host)) (c i64)) -> i64
-  (let ((detail i64 (call-leaf context-object c 0)))
-    (if (= detail 0) (return 0))
-    (let* ((pool i64 (c_pool_push)) (d i64 (call-leaf send-1 detail (field-get Host data_using_encoding s) 4))
-           (n i64 (call-leaf with-data s (+ (field-get Host effects_calls s) (offsetof EffectsCalls clamp)) 0 0 d)))
-      (if (> n 0) (call-leaf context-keep c 1 d))
-      (call-leaf context-put c 4 n)
-      (call-leaf context-keep c 0 0)
-      (c_pool_pop pool)
-      (return 0))))
-
 (def- effect-epoch ((s (ptr Host))) -> i64
   (if (= (field-get Host engine s) 0) (return -1))
   (return (e_code_epoch (e_app (field-get Host engine s)))))
-;; Sends the receipt in c. 1 if the engine is in the middle of a turn and a later try is left. A turn that failed is sent again as
-;; quarantined, which only retires the waiting effect. Code that has been replaced since gets nothing.
-(def- effect-settle ((s (ptr Host mut)) (c i64)) -> i64
-  (let ((rc i64 0) (left i64 (call-leaf context-word c 6)) (flags i64 (call-leaf context-word c 5)))
+;; Sends the receipt in c, whose storage is d. Only the first main-queue delivery reads the app's NSString: a busy retry gets exactly the
+;; original bytes, even if it was mutable. 1 if the engine is in the middle of a turn and a later try is left. A turn that failed is sent again
+;; as quarantined, which only retires the waiting effect. Code that has been replaced since gets nothing.
+(def- effect-settle ((s (ptr Host)) (c i64) (d (ptr Context))) -> i64
+  (if (!= (field-at Context owned d 0) 0)
+    (let* ((pool i64 (c_pool_push)) (data i64 (call-leaf send-1 (field-at Context owned d 0) (field-get Host data_using_encoding s) 4))
+           (n i64 (call-leaf with-data s (+ (field-get Host effects_calls s) (offsetof EffectsCalls clamp)) 0 0 data)))
+      (if (> n 0) (call-leaf context-keep c 1 data))
+      (call-leaf context-put c 4 n)
+      (call-leaf context-keep c 0 0)
+      (c_pool_pop pool)))
+  (let ((rc i64 0) (left i64 (field-at Context words d 6)) (flags i64 (field-at Context words d 5)))
     (while (= (call-leaf effect-epoch s) (call-leaf context-word c 2))
-      (set! rc (call-leaf effect-send s (call-leaf context-word c 0) (call-leaf context-word c 1) (call-leaf context-word c 2) (call-leaf context-word c 3)
-                 (call-leaf context-object c 1) (call-leaf context-word c 4) flags))
+      (set! rc (call-leaf effect-send s (field-at Context words d 0) (field-at Context words d 1) (field-at Context words d 2) (field-at Context words d 3)
+                 (field-at Context owned d 1) (field-at Context words d 4) flags))
       (if (= rc -21)
         (progn
           (call-leaf context-put c 6 (- left 1)) (call-leaf context-put c 5 flags)
@@ -112,8 +96,7 @@
   (let* ((controller i64 (call-leaf context-hold c)) (s (ptr Host mut) (call-leaf state-of controller)) (again i64 0))
     (if (not (ptr-null? s))
       (progn
-        (call-leaf effect-snapshot s c)
-        (set! again (call-leaf effect-settle s c))
+        (set! again (call-leaf effect-settle s c (call-leaf context-data c)))
         ;; The state outlives the turn because the controller is held.
         (if (= again 1) (call-leaf later s c 0 (field-get EffectsCalls deliver (call-leaf effect-calls s))))))
     (if (= again 0)
@@ -263,9 +246,8 @@
 
 ;; 1 the clipboard, 2 a link, 0 sharing.
 (def- effect-service-of ((h (ptr Host)) (service i64)) -> i64
-  (let* ((a i64 (call-leaf effect-text 3)) (b i64 (call-leaf effect-text 4))
-         (is-a i64 (bit-and (call-leaf send-1 service (field-get Host is_equal_to_string h) a) 255))
-         (is-b i64 (bit-and (call-leaf send-1 service (field-get Host is_equal_to_string h) b) 255)))
+  (let* ((a i64 (call-leaf effect-text 3)) (b i64 (call-leaf effect-text 4)) (same i64 (field-get Host is_equal_to_string h))
+         (is-a i64 (bit-and (call-leaf send-1 service same a) 255)) (is-b i64 (bit-and (call-leaf send-1 service same b) 255)))
     (c_release a) (c_release b)
     (return (cond ((!= is-a 0) 1) ((!= is-b 0) 2) (t 0)))))
 
@@ -290,47 +272,40 @@
   (let ((h (ptr Host mut) (call-leaf table))
         (m i64 (c_calloc 1 (sizeof ServiceArgs))))
     (if (or (ptr-null? h) (= m 0)) (progn (c_free m) (return (call-leaf effect-done done -7 (call-leaf effect-text 0)))))
-    (let* ((pool i64 (c_pool_push)) (which i64 (call-leaf effect-service-of h service))
-           (utf8 i64 (field-get Host data_using_encoding h))
-           (name i64 (call-leaf send-1 service utf8 4))
-           (json i64 (call-leaf send-1 body utf8 4))
-           (rc i64 (l_nsv_parse (call-leaf send name (field-get Host bytes h)) (call-leaf send name (field-get Host length h))
-                     (call-leaf send json (field-get Host bytes h)) (call-leaf send json (field-get Host length h)) m 124
-                     (+ m (offsetof ServiceArgs text)) 7808 (+ m (offsetof ServiceArgs url)) 2056 (+ m (offsetof ServiceArgs scratch)) 32
-                     (+ m (offsetof ServiceArgs title_n)))))
-      (cond
-        ((!= rc 0)
-         (call-leaf effect-done
-           done
-           -26
-           (call-leaf effect-text
-             (cond
-               ((= which 1) 6)
-               ((= which 2) 7)
-               (t 8)))))
-        (t (call-leaf effect-serve h which m (call-leaf block-context b) done)))
+    (let ((pool i64 (c_pool_push)))
+      (call-leaf effect-serve h (call-leaf to-service-args m) service body (call-leaf block-context b) done)
       (call-leaf effect-wipe m)
       (c_free m)
       (c_pool_pop pool)
       (return 0))))
-;; Serves checked arguments at address m.
-(def- effect-serve ((h (ptr Host)) (which i64) (m i64) (c i64) (done i64)) -> i64
-  (let* ((args (ptr ServiceArgs) (call-leaf to-service-args m)) (mask i64 (field-get ServiceArgs mask args))
-         (text i64 (if (= (bit-and mask 2) 0) 0 (call-leaf effect-string h (+ m (offsetof ServiceArgs text)) (field-get ServiceArgs text_n args))))
-         (link i64 (if (= (bit-and mask 4) 0) 0 (call-leaf effect-string h (+ m (offsetof ServiceArgs url)) (field-get ServiceArgs url_n args))))
-         (url i64 (if (= link 0) 0 (call-leaf send-1 (field-get Host class_nsurl h) (field-get Host urlwith_string h) link))))
-    (cond
-      ((and (!= (bit-and mask 2) 0) (= text 0)) (call-leaf effect-done done -7 0))
-      ((and (!= (bit-and mask 4) 0) (= link 0)) (call-leaf effect-done done -7 0))
-      ((= which 1)
-        (progn
-          (call-leaf send-1 (call-leaf send (field-get Host class_uipasteboard h) (field-get Host general_pasteboard h)) (field-get Host set_string h) text)
-          (call-leaf effect-done done 0 (call-leaf effect-text 0))))
-      ((and (= which 2) (= url 0)) (call-leaf effect-done done -26 (call-leaf effect-text 9)))
-      ((= which 2) (call-leaf effect-open h url done))
-      (t (call-leaf effect-share-items h text url c done)))
-    (c_release text) (c_release link)
-    (return 0)))
+;; Parses the JSON of a service into args, and serves it if it is right.
+(def- effect-serve ((h (ptr Host)) (args (ptr ServiceArgs)) (service i64) (body i64) (c i64) (done i64)) -> i64
+  (let* ((m i64 (ptr-addr args)) (which i64 (call-leaf effect-service-of h service))
+         (utf8 i64 (field-get Host data_using_encoding h)) (bytes0 i64 (field-get Host bytes h)) (length0 i64 (field-get Host length h))
+         (name i64 (call-leaf send-1 service utf8 4)) (json i64 (call-leaf send-1 body utf8 4))
+         (rc i64 (l_nsv_parse (call-leaf send name bytes0) (call-leaf send name length0) (call-leaf send json bytes0) (call-leaf send json length0) m 124
+                   (+ m (offsetof ServiceArgs text)) 7808 (+ m (offsetof ServiceArgs url)) 2056 (+ m (offsetof ServiceArgs scratch)) 32
+                   (+ m (offsetof ServiceArgs title_n)))))
+    (if (!= rc 0) (return (call-leaf effect-done done -26 (call-leaf effect-text (+ which 6)))))
+    (let* ((mask i64 (field-get ServiceArgs mask args))
+           (text i64 (if (= (bit-and mask 2) 0) 0 (call-leaf effect-string h (+ m (offsetof ServiceArgs text)) (field-get ServiceArgs text_n args))))
+           (link i64 (if (= (bit-and mask 4) 0) 0 (call-leaf effect-string h (+ m (offsetof ServiceArgs url)) (field-get ServiceArgs url_n args))))
+           (url i64 (if (= link 0) 0 (call-leaf send-1 (field-get Host class_nsurl h) (field-get Host urlwith_string h) link))))
+      (cond
+        ((or (and (!= (bit-and mask 2) 0) (= text 0)) (and (!= (bit-and mask 4) 0) (= link 0))) (call-leaf effect-done done -7 0))
+        ((= which 1)
+          (progn
+            (call-leaf send-1 (call-leaf send (field-get Host class_uipasteboard h) (field-get Host general_pasteboard h)) (field-get Host set_string h) text)
+            (call-leaf effect-done done 0 (call-leaf effect-text 0))))
+        ((and (= which 2) (= url 0)) (call-leaf effect-done done -26 (call-leaf effect-text 9)))
+        ((= which 2) (call-leaf effect-open h url done))
+        ;; A sheet that does not come up gets its answer here: UIKit would never call its completion.
+        (t
+          (let* ((controller i64 (call-leaf context-hold c)) (rc i64 (call-leaf effect-share-held h text url controller done)))
+            (if (!= rc 0) (call-leaf effect-done done rc (call-leaf effect-text 0)))
+            (call-leaf let-go controller))))
+      (c_release text) (c_release link)
+      (return 0))))
 ;; A block at +1 with function invoke that answers done later. 0 without memory. It keeps a copy of done.
 (def- effect-reply ((h (ptr Host)) (invoke i64) (done i64)) -> i64
   (let ((c i64 (c_instance (field-get Host context_class h) (sizeof Context))) (kept i64 (c_block_retain done)) (b i64 0))
@@ -383,11 +358,6 @@
   (let ((c i64 (call-leaf block-context b)))
     (if (= (call-leaf share-close c) 0) (return 0))
     (return (call-leaf effect-done (call-leaf context-object c 0) (if (= (bit-and completed 255) 0) -30 0) (c_string 0 effect-empty 134217984)))))
-;; Shares through the controller that c refers to. A sheet that does not come up gets its answer here: UIKit would never call its completion.
-(def- effect-share-items ((h (ptr Host)) (text i64) (url i64) (c i64) (done i64)) -> i64
-  (let* ((controller i64 (call-leaf context-hold c)) (rc i64 (call-leaf effect-share-held h text url controller done)))
-    (if (!= rc 0) (call-leaf effect-done done rc (call-leaf effect-text 0)))
-    (return (call-leaf let-go controller))))
 ;; Presents the share sheet on top of what the controller shows: 0 if done comes later, -7 without memory, and -31 if the controller has
 ;; gone or UIKit does not take the sheet. On an iPad it points at the middle of the presenter's view, without an arrow.
 (def- effect-share-held ((h (ptr Host)) (text i64) (url i64) (controller i64) (done i64)) -> i64
@@ -423,20 +393,19 @@
 (def- effect-present ((s (ptr Host mut)) (sheet i64) (c i64)) -> i64
   (let ((presenter i64 (call-leaf effect-presenter s)) (popover i64 (call-leaf send sheet (field-get Host popover_presentation_controller s))) (rc i64 -7))
     (if (= presenter 0) (return -31))
-    (if (!= popover 0) (call-leaf effect-anchor s popover (call-leaf send presenter (field-get Host view s))))
+    (if (!= popover 0)
+      (let ((root i64 (call-leaf send presenter (field-get Host view s))))
+        (if (!= root 0)
+          (progn
+            (call-leaf send-1 popover (field-get Host set_source_view s) root)
+            (let ((r (ptr f64 mut) (call-leaf fetch-kept s (offsetof Host get_bounds) root)))
+              (call-leaf send-f4 popover (field-get Host set_source_rect s) (f64+ (ptr-load-f64 r 0) (f64/ (ptr-load-f64 r 2) 2.0))
+                (f64+ (ptr-load-f64 r 1) (f64/ (ptr-load-f64 r 3) 2.0)) 1.0 1.0))
+            (call-leaf send-1 popover (field-get Host set_permitted_arrow_directions s) 0)))))
     (if (= (call-leaf share-note s (call-leaf effect-window s presenter) c (call-leaf call-word (field-get Host effects_calls s) (offsetof EffectsCalls late))) 1)
       (set! rc (if (and (= (bit-and (c_try_present presenter sheet 1 0) 255) 0) (= (call-leaf share-close c) 1)) -31 0)))
     (c_release presenter)
     (return rc)))
-(def- effect-anchor ((s (ptr Host mut)) (popover i64) (root i64)) -> i64
-  (if (= root 0) (return 0))
-  (call-leaf send-1 popover (field-get Host set_source_view s) root)
-  (alloca-fixed r (array f64 4)
-    (call-leaf bounds s root r)
-    (call-leaf send-f4 popover (field-get Host set_source_rect s) (f64+ (ptr-load-f64 r 0) (f64/ (ptr-load-f64 r 2) 2.0))
-      (f64+ (ptr-load-f64 r 1) (f64/ (ptr-load-f64 r 3) 2.0)) 1.0 1.0))
-  (call-leaf send-1 popover (field-get Host set_permitted_arrow_directions s) 0)
-  (return 0))
 
 ;; ---- Methods ----
 
@@ -451,16 +420,14 @@
   (complete (c-fn ((b i64) (status i64) (detail i64)) -> i64)) (service (c-fn ((b i64) (id i64) (service i64) (body i64) (done i64)) -> i64))
   (late (c-fn ((done i64)) -> i64)) (opened (c-fn ((b i64) (ok i64)) -> i64)) (shared (c-fn ((b i64) (activity i64) (completed i64) (items i64) (failure i64)) -> i64)))
 (def- to-effects-calls ((p c-ptr)) -> (ptr EffectsCalls mut) (return (ptr-cast p (ptr EffectsCalls mut))))
+;; The table is constant. A static address is a value only in constant data, so a word of it has the table's.
+(static-data effects-table (array u64 12)
+  ((leaf-addr on-dispatch) (leaf-addr on-register-service) (leaf-addr on-standard) (leaf-addr on-effect-deliver) (leaf-addr on-effect-turn)
+   (leaf-addr on-effect-batch) (leaf-addr on-effect-clamp) (leaf-addr on-effect-complete) (leaf-addr on-effect-service) (leaf-addr on-share-late)
+   (leaf-addr on-effect-opened) (leaf-addr on-effect-shared)) :ro)
+(static-data effects-word (array u64 1) ((static-addr effects-table)) :ro)
 ;; Adds the methods to the controller's class. 0, or -1.
 (def- host_effects_methods ((m (ptr Host mut))) -> i64
-  (let ((p i64 (c_calloc 1 (sizeof EffectsCalls))))
-    (if (= p 0) (return -1))
+  (let ((p i64 (table-ref effects-word 0)))
     (field-put! Host effects_calls m p)
-    (let ((t0 (ptr EffectsCalls mut) (call-leaf to-effects-calls p)))
-      (field-put! EffectsCalls dispatch t0 (leaf-addr on-dispatch)) (field-put! EffectsCalls register_service t0 (leaf-addr on-register-service))
-      (field-put! EffectsCalls standard t0 (leaf-addr on-standard)) (field-put! EffectsCalls deliver t0 (leaf-addr on-effect-deliver))
-      (field-put! EffectsCalls turn t0 (leaf-addr on-effect-turn)) (field-put! EffectsCalls batch t0 (leaf-addr on-effect-batch))
-      (field-put! EffectsCalls clamp t0 (leaf-addr on-effect-clamp)) (field-put! EffectsCalls complete t0 (leaf-addr on-effect-complete))
-      (field-put! EffectsCalls service t0 (leaf-addr on-effect-service)) (field-put! EffectsCalls opened t0 (leaf-addr on-effect-opened))
-      (field-put! EffectsCalls shared t0 (leaf-addr on-effect-shared)) (field-put! EffectsCalls late t0 (leaf-addr on-share-late)))
     (return (call-leaf add-methods (field-get Host controller_class m) (call-leaf to-words p) effects-methods 3))))

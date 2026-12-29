@@ -32,7 +32,7 @@
 
 ;; State words: pool depth 0, live objects 8, sends 16, trace on 24, selectors 32, classes 40, autoreleased 48, last number 56,
 ;; main queue 64, violations 72, delays 80, copied blocks 88, probe buffer 96, guarded blocks 104 and their number 112, fault kind 120
-;; (1 nil, 2 alloc, 3 clear, 4 gone), its place 128, places passed 136, hooks 144 and 152, quiet 160, UIKit targets 168 and their meter 176, 1 at 184 if a frame leaves the bounds alone, text 232, 1 at 192 for the probes of part B (HOST_KIT=b),
+;; (1 nil, 2 alloc, 3 clear, 4 gone, 5 any hook of a probe), its place 128, places passed 136, hooks 144 and 152, quiet 160, UIKit targets 168 and their meter 176, 1 at 184 if a frame leaves the bounds alone, text 232, 1 at 192 for the probes of part B (HOST_KIT=b),
 ;; words of part B 248.
 ;; A handle is the address of an object with the top byte 0xB4, as an unsigned number: bit 63 is set, as in the tagged objects of iOS and the heap
 ;; addresses of Android. Signed, it is negative. addr gives the plain address of either.
@@ -116,7 +116,7 @@
 (def- on-add-method ((c int) (sel int) (imp int) (types int)) -> bool !ffi
   (if (or (= c 0) (not (= (find-method (g c 32) sel) 0))) nil
     (let ((m (block-of 24))) (p! m 0 (g c 32)) (p! m 8 sel) (p! m 16 imp) (p! c 32 m) t)))
-;; Puts a method in front of one that a class has.
+;; Puts a method in front of one that a class has. A message to the class finds it too, so a probe can have its own +alloc.
 (def- on-implement ((c int) (sel int) (imp int)) -> i64 !ffi
   (let ((k (class-named (cs c))) (m (block-of 24))) (p! m 0 (g k 32)) (p! m 8 (sel-of (cs sel))) (p! m 16 imp) (p! k 32 m) 0))
 (def- kind-p ((c int) (n str)) -> bool !ffi (and (not (= c 0)) (or (equal (cs (g c 16)) n) (kind-p (g c 24) n))))
@@ -275,10 +275,10 @@
           (one-of " retain release autorelease alloc new init layer class bytes length isMainThread respondsToSelector: timestamp mainRunLoop count stringWithUTF8String: " n)) t
     (progn (print (cat (label o) " " n args)) t)))
 
-;; A message, with the fault of this place: 0 instead of its answer, or a hook after it, as if UIKit had called the app.
+;; A message, with the fault of this place: 0 instead of its answer, or a hook after it, as if UIKit had called the app. Kind 5 is hook 1 but not after getReturnValue:, which runs no app code.
 (def- on-send ((o int) (sel int) (a int) (b int) (c int) (e int) (x f64) (y f64) (w f64) (h f64) (x5 f64) (x6 f64) (x7 f64) (x8 f64)) -> int (!ffi !io)
   (cond ((= o 0) (add! (st-get) 16 1) 0) ((here 1 1) (if (s/starts-with (cs sel) "init") (drop o) 0) 0)
-        ((here 3 4) (let ((r (deliver o sel a b c e x y w h x5 x6 x7 x8))) (run-hook) r)) (t (deliver o sel a b c e x y w h x5 x6 x7 x8))))
+        ((or (here 3 4) (and (here 5 5) (not (equal (cs sel) "getReturnValue:")))) (let ((r (deliver o sel a b c e x y w h x5 x6 x7 x8))) (run-hook) r)) (t (deliver o sel a b c e x y w h x5 x6 x7 x8))))
 ;; Opt-in count of UIKit/Core Animation targets, including UIKit calls forwarded by NSInvocation.
 (def- count-ui ((o int)) -> bool !ffi
   (let* ((kind (g o 0)) (name (if (= kind 0) "" (cs (g (if (= kind 1) o kind) 16)))))
@@ -295,7 +295,7 @@
                (x8 f64)) -> int (!ffi !io)
   (add! (st-get) 16 1)
   (if (= (g (st-get) 176) 1) (count-ui o) t)
-  (let* ((n (cs sel)) (imp (if (or (= o 0) (<= (g o 0) 1)) 0 (lookup (g o 0) sel))))
+  (let* ((n (cs sel)) (imp (if (or (= o 0) (= (g o 0) 0)) 0 (lookup (if (= (g o 0) 1) o (g o 0)) sel))))
     (cond ((= o 0) 0)
           ((= (g o 0) 0) (bad (cat n " to freed object " (str (g o 24)))))
           ((not (= imp 0))
