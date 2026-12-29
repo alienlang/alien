@@ -222,6 +222,19 @@
         (list "a64-bitmask-without-fields" "a64" " i64" "'w' 'u32'" "(and-bm 0 0 0) (ret)" "missing operand: (and-bm 0 0 0)") (list "a64-test-without-fields" "a64" " i64" "'w' 'u32'" "(tst-bm 0 0) (ret)" "missing operand: (tst-bm 0 0)"))
       (xav-list-fold ps (xav-list-fold pk (xav-list-fold set (xav-list-fold all nil keep) sets) keep) sets))))
 
+;; `csetm xd, cc` is `csinv xd, xzr, xzr, cc`: both arms, 0 and -1, are sign-extended from `i32`, while -1 is not
+;; zero-extended from `u32`. A `csinv` of a non-canonical source, and the 32-bit `csetm w0` outcome `0x00000000ffffffff`,
+;; stay rejected for `i32`.
+(def- xab-cases-csetm () -> list
+  (let ((u "not zero-extended from u32") (s "not sign-extended from i32") (w "'x' 'u32'") (i "'x' 'i32'"))
+    (list
+      (list "a64-csetm-i32-pos" "a64" " i64" i "(cmp-i 0 0) (csinv 0 31 31 'eq') (ret)" "")
+      (list "a64-csetm-i32-inv-pos" "a64" " i64" i "(cmp-i 0 0) (csinv 0 31 31 'ne') (ret)" "")
+      (list "a64-csetm-u32" "a64" " i64" w "(cmp-i 0 0) (csinv 0 31 31 'eq') (ret)" u)
+      (list "a64-csinv-wide-i32" "a64" " i64" i "(movz 1 65535 0) (movk 1 65535 1) (csinv 0 1 31 'eq') (ret)" s)
+      (list "a64-csinv-wide-rhs-i32" "a64" " i64" i "(movz 1 65535 0) (movk 1 65535 1) (cmp-i 0 0) (csinv 0 31 1 'eq') (ret)" s)
+      (list "a64-csetm-w0-i32" "a64" " i64" i "(movz 0 65535 0) (movk 0 65535 1) (ret)" s))))
+
 ;;; ---- Reserved names, relocation sites and whole dumps ----
 
 ;; Reserved leaf names in a dump, with and without a prefix, and reserved global definitions in ELF64 and Mach-O64 objects.
@@ -512,7 +525,7 @@
       (xav-sd-suites
         (list (xav-sd-self-loop (xav-sd-cases) 0) (xav-sd-macho-symbol-selftest) (xav-sd-elf-obj-selftest) (xav-sd-coff-obj-selftest)
               (xav-sd-mo-obj-selftest) (xav-sd-elf-whole-selftest) (xav-sd-mo-whole-selftest) (xav-sd-sret-selftest) (xav-sd-result-shapes-selftest) (xav-v5-selftest) (xav-y-selftest) (xav-nx-selftest)
-              (xab-self-loop (append (xab-cases-ret) (xab-cases-call) (xab-cases-reach) (xab-cases-sbfx) (xab-cases-mask) (xab-cases-fmov) (xab-cases-loop) (xab-cases-slot) (xab-cases-flags)) 0) (xav-sd-names-selftest) (xav-sd-site-selftest) (xav-sd-dump-selftest) (xav-sd-priv-selftest) (xav-sd-void-selftest))
+              (xab-self-loop (append (xab-cases-ret) (xab-cases-call) (xab-cases-reach) (xab-cases-sbfx) (xab-cases-mask) (xab-cases-fmov) (xab-cases-loop) (xab-cases-slot) (xab-cases-flags) (xab-cases-csetm)) 0) (xav-sd-names-selftest) (xav-sd-site-selftest) (xav-sd-dump-selftest) (xav-sd-priv-selftest) (xav-sd-void-selftest))
         nil)
       (cons nil (cat "stack and bounds fact regression: " err)))))
 

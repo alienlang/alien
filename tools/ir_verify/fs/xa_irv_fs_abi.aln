@@ -345,6 +345,9 @@
         ((orr-bm eor-bm) (cons i1 (if (equal i2 31) (xav-sd-k (xab-bm-val i3 i4)) (xav-sd-bitop-or-xor (xav-sd-a64-getz st i2) (xav-sd-k (xab-bm-val i3 i4)))))) (and-r (cons i1 (xab-and-range (xav-sd-a64-getz st i2) (xav-sd-a64-getz st i3))))
         ((lsrv asrv) (cons i1 (xab-var-shr (xav-sd-a64-getz st i2) (xav-sd-a64-getz st i3) (eq op 'asrv)))) (lslv (cons i1 (xab-var-shl (xav-sd-a64-getz st i2) (xav-sd-a64-getz st i3))))
         ((csel csinc) (cons i1 (xab-hull (xav-sd-a64-getz st i2) (let ((v (xav-sd-a64-getz st i3))) (if (eq op 'csinc) (xav-sd-add v (xav-sd-k 1)) v)))))
+        ;; `csetm xd, cc` is `csinv xd, xzr, xzr, cc`, whose arms are 0 and -1: both sign-extended from `i32` (and from
+        ;; narrower signed types), while -1 is not zero-extended from `u32`. Any other `csinv` keeps no range.
+        (csinv (if (and (equal i2 31) (equal i3 31)) (cons i1 (xav-sd-iv -1 0 nil)) nil))
         ((add-r-lsl sub-r-lsl and-r-lsl orr-r-lsl eor-r-lsl) (cons i1 (xab-alu-range (str op) (xav-sd-a64-getz st i2) (xav-sd-shl (xav-sd-a64-getz st i3) i4))))
         ((add-r-lsr sub-r-lsr and-r-lsr orr-r-lsr eor-r-lsr) (cons i1 (xab-alu-range (str op) (xav-sd-a64-getz st i2) (xab-lsr-range (xav-sd-a64-getz st i3) i4))))
         ((add-r-asr sub-r-asr and-r-asr orr-r-asr eor-r-asr) (cons i1 (xab-alu-range (str op) (xav-sd-a64-getz st i2) (xab-asr-range (xav-sd-a64-getz st i3) i4))))
