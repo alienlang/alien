@@ -587,6 +587,8 @@ public actor AlienDB {
         budgetRoundTrips: Int64 = 16
     ) async throws -> (outEnvelope: Data, kind: Int32, clockSkew: Bool) {
         let h = try requireHandle()
+        // A C string ends at NUL, so the core would take another peer.
+        guard !peerId.utf8.contains(0) else { throw AlienDBError.badArg }
         _ = try AlienDBIntegerLimits.validate(passId)
         _ = try AlienDBIntegerLimits.validate(budgetRoundTrips)
 
@@ -610,7 +612,7 @@ public actor AlienDB {
         maxRespRows: Int64 = 256
     ) async throws -> (outEnvelope: Data, kindOrChanged: Int32, clockSkew: Bool) {
         let h = try requireHandle()
-        guard role == 0 || role == 1 else { throw AlienDBError.badArg }
+        guard role == 0 || role == 1, !peerId.utf8.contains(0) else { throw AlienDBError.badArg }
         _ = try AlienDBIntegerLimits.validate(physicalTimeMs)
         _ = try AlienDBIntegerLimits.validate(maxRespRows)
 
