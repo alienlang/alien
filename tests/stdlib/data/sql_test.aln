@@ -1855,6 +1855,120 @@
       (ck "group table 65" "65, 400, 79800, 65, 65" (funcall q 65))
       (ck "group table 129" "129, 400, 79800, 129, 129" (funcall q 129)))))
 
+;; Tables k, whose ids are out of order, with an index on a, on t and on the untyped n, m, and g, whose rows stay boxed.
+(def- setup-seek () -> str
+  "CREATE TABLE k (id INTEGER PRIMARY KEY, a INTEGER, b INTEGER, t TEXT, n); CREATE INDEX ka ON k (a); CREATE INDEX kt ON k (t); CREATE INDEX kn ON k (n); INSERT INTO k VALUES (9, 1, 0, '3', 3), (4, 2, 5, 'x', '3'), (7, 2, 0, '3.0', 3.0), (2, 3, 1, 'x', NULL), (5, NULL, 2, 'y', 'x'), (1, 3, 4, '3', 2.5); CREATE TABLE m (id INTEGER PRIMARY KEY, a INTEGER, w TEXT); INSERT INTO m VALUES (1, 7, 'p'), (2, 8, 'q'), (3, 9, 'r'), (4, 7, 's'); CREATE TABLE g (id INTEGER PRIMARY KEY, a INTEGER, q INTEGER, r REAL, d REAL, z); INSERT INTO g VALUES (1, 1, 5, 2.0, 0.5, NULL), (2, 2, 6, 1.0, 0.25, 'x'), (3, 1, 7, 3.0, 0.75, 1), (4, 2, 8, 4.0, 0.125, NULL), (5, 3, 9, 1.44, 0.5, 2.5), (6, 1, 4, 2.88, 0.25, NULL)")
+
+;; Checks each query of rows (label, expected output, SQL, parameters) on db, with tail added to its SQL.
+(def- ck-params ((db sql/SqlDb) (tail str) (rows (list (tuple str str str (vec sql/SqlValue)))) (tl Tally)) -> Tally
+  (if (null rows) tl
+    (let ((row (car rows)))
+      (ck-params db tail (cdr rows)
+        (ck (at row 0) (at row 1)
+            (match (sql/sql-exec-params db (cat (at row 2) tail) (at row 3))
+              ((r/Ok x) (render-rows (sql/sqlresult-rows (car (reverse (sql/sqlrun-results x)))) nil))
+              ((r/Err e) (cat "ERR: " e)))
+            tl)))))
+
+;; Rows that UPDATE, DELETE and joins find through an index: affinity, NULL, rowid order, other conjuncts. Then fused
+;; aggregates and top rows of joined shapes on boxed rows. Expected rows come from SQLite.
+(def- t-index-seeks ((tl Tally)) -> Tally
+  (let ((db (run (sql/sql-open) (setup-seek)))
+        (fused (run (sql/sql-open) "CREATE TABLE t (g INTEGER, z REAL, x INTEGER); INSERT INTO t VALUES (1, 1.5, 10), (2, 4.25, 30), (1, 2.25, 20); CREATE TABLE c (k INTEGER PRIMARY KEY); INSERT INTO c VALUES (1), (2)")))
+    (->> tl
+      ;; An expression after a column sum must not read a different column through the fused fast path.
+      (ck "fused expression after column" "1, 3, 30, 32; 2, 2, 70, 72"
+          (q "CREATE TABLE t (g INTEGER, x INTEGER, z REAL); INSERT INTO t VALUES (1, 10, 1.5), (2, 30, 4.25), (1, 20, 2.25), (2, 40, NULL), (1, NULL, 0.5); SELECT g, COUNT(*), SUM(x), SUM(x+1) FROM t GROUP BY g ORDER BY g"))
+      ;; REAL before INTEGER keeps both sums on the fused path, where swapping their columns must be visible.
+      (ck-params fused ""
+        (list
+          (vec "fused real before integer" "1, 2, 3.75, 30; 2, 1, 4.25, 30" "SELECT g, COUNT(*), SUM(z), SUM(x) FROM t GROUP BY g" (vec))
+          (vec "fused join real before integer" "1, 2, 3.75, 30; 2, 1, 4.25, 30" "SELECT c.k, COUNT(*), SUM(t.z), SUM(t.x) FROM t JOIN c ON t.g = c.k GROUP BY c.k" (vec))))
+      (ck-params db "; SELECT id, a, b FROM k"
+        (list
+          (vec "seek id param" "1, 3, 4; 2, 3, 1; 4, 2, 5; 5, NULL, 2; 7, 2, 77; 9, 1, 0" "UPDATE k SET b = 77 WHERE id = ?1" (vec (sql/sql-int 7)))
+          (vec "seek id param real" "1, 3, 4; 2, 3, 1; 4, 2, 5; 5, NULL, 2; 7, 2, 77; 9, 1, 0" "UPDATE k SET b = 77 WHERE ?1 = id" (vec (sql/sql-real 7.0)))
+          (vec "seek id param text" "1, 3, 4; 2, 3, 1; 4, 2, 5; 5, NULL, 2; 9, 1, 0" "DELETE FROM k WHERE id = ?1" (vec (sql/sql-text "7")))
+          (vec "seek id param null" "1, 3, 4; 2, 3, 1; 4, 2, 5; 5, NULL, 2; 7, 2, 0; 9, 1, 0" "DELETE FROM k WHERE id = ?1" (vec (sql/sql-null)))
+          (vec "seek id param miss" "1, 3, 4; 2, 3, 1; 4, 2, 5; 5, NULL, 2; 7, 2, 0; 9, 1, 0" "DELETE FROM k WHERE id = ?1" (vec (sql/sql-text "x")))
+          (vec "seek index param" "1, 3, 4; 2, 3, 1; 4, 2, 5; 5, NULL, 2; 7, 2, 10; 9, 1, 0" "UPDATE k SET b = b + 10 WHERE a = ?1 AND b < 3" (vec (sql/sql-int 2)))
+          (vec "seek index text" "2, 3, 1; 4, 2, 5; 5, NULL, 2; 7, 2, 0" "DELETE FROM k WHERE t = ?1" (vec (sql/sql-int 3)))
+          (vec "seek index no affinity int" "1, 3, 4; 2, 3, 1; 4, 2, 5; 5, NULL, 2" "DELETE FROM k WHERE n = ?1" (vec (sql/sql-int 3)))
+          (vec "seek index no affinity text" "1, 3, 4; 2, 3, 1; 5, NULL, 2; 7, 2, 0; 9, 1, 0" "DELETE FROM k WHERE n = ?1" (vec (sql/sql-text "3")))
+          (vec "seek cast blocks index" "2, 3, 1; 4, 2, 5; 5, NULL, 2" "DELETE FROM k WHERE t = CAST(?1 AS INTEGER)" (vec (sql/sql-int 3)))
+          (vec "seek rowid order" "0, 3, 4; 1, 3, 1; 4, 2, 5; 5, NULL, 2; 7, 2, 0; 9, 1, 0" "UPDATE k SET id = id - 1 WHERE a = ?1" (vec (sql/sql-int 3)))
+          (vec "seek rowid order after subquery" "0, 3, 4; 1, 3, 1; 4, 2, 5; 5, NULL, 2; 7, 2, 0; 9, 1, 0" "UPDATE k SET id = id - 1 WHERE a IN (SELECT 3)" (vec))
+          (vec "seek move order" "ERR" "UPDATE k SET id = id + 1 WHERE a = 3; UPDATE k SET id = id - 1 WHERE a = 3" (vec))
+          (vec "seek sub then key" "1, 3, 4; 2, 3, 1; 5, NULL, 2; 7, 2, 0; 9, 1, 0" "DELETE FROM k WHERE EXISTS (SELECT 1 FROM m WHERE m.id = k.a AND m.a = 8) AND b = 5" (vec))
+          (vec "seek in sub" "1, 3, 4; 2, 3, 1; 5, NULL, 2; 9, 1, 0" "DELETE FROM k WHERE a IN (SELECT id FROM m WHERE a = 8)" (vec))
+          (vec "seek not in sub" "4, 2, 5; 5, NULL, 2; 7, 2, 0" "DELETE FROM k WHERE a NOT IN (SELECT id FROM m WHERE a = 8)" (vec))
+          (vec "seek scalar sub" "1, 3, 4; 2, 3, -1; 4, 2, 5; 5, NULL, 2; 7, 2, 0; 9, 1, 0" "UPDATE k SET b = -1 WHERE b > 0 AND b < (SELECT avg(b) FROM k)" (vec))
+          (vec "seek two subs" "4, 2, 5; 5, NULL, 2; 7, 2, 0; 9, 1, 0" "DELETE FROM k WHERE b > (SELECT min(b) FROM k) AND a IN (SELECT id FROM m) AND id < (SELECT max(id) FROM m)" (vec))
+          (vec "seek correlated sub" "1, 3, 4; 2, 3, 1; 5, NULL, 2; 9, 1, 0" "DELETE FROM k WHERE EXISTS (SELECT 1 FROM m WHERE m.id = k.a AND m.a = 8)" (vec))
+          (vec "seek or sub" "1, 3, 4; 2, 3, 1; 5, NULL, 2; 7, 2, 0" "DELETE FROM k WHERE a = 1 OR b = (SELECT max(b) FROM k)" (vec))
+          (vec "seek set sub" "1, 3, 4; 2, 3, 1; 4, 1, 10; 5, 0, 7; 7, 1, 5; 9, 0, 5" "UPDATE k SET b = (SELECT max(b) FROM k) + b, a = (SELECT count(*) FROM m WHERE m.id < k.a) WHERE id > 2" (vec))
+          (vec "seek id later" "1, 3, 4; 2, 3, 1; 5, NULL, 2; 7, 2, 0; 9, 1, 0" "DELETE FROM k WHERE b >= 0 AND id = 4 AND a IN (SELECT id FROM m)" (vec))))
+      (ck-params db ""
+        (list
+          (vec "seek late key" "7" "SELECT id FROM k WHERE b < 5 AND a = 2" (vec))
+          (vec "seek late key agg" "2, 5, '4,7'" "SELECT count(*), sum(b), group_concat(id) FROM k WHERE b >= 0 AND a = 2" (vec))
+          (vec "seek late key text" "2; 4" "SELECT id FROM k WHERE b >= 0 AND t = 'x'" (vec))
+          (vec "seek join key" "4, 'q'; 7, 'q'" "SELECT k.id, m.w FROM k JOIN m ON k.a = m.id WHERE k.a = 2" (vec))
+          (vec "seek join id" "4, 'q'" "SELECT k.id, m.w FROM k JOIN m ON k.a = m.id WHERE k.b < 9 AND k.id = ?1" (vec (sql/sql-int 4)))
+          (vec "seek join rowid order" "1, 'r'; 9, 'p'" "SELECT k.id, m.w FROM k JOIN m ON k.a = m.id WHERE k.t = '3'" (vec))
+          (vec "seek join group" "'q', 2, 5" "SELECT m.w, count(*), sum(k.b) FROM k JOIN m ON k.a = m.id WHERE k.a = 2 GROUP BY m.w" (vec))
+          (vec "seek join sort" "4, 'q'" "SELECT k.id, m.w FROM k JOIN m ON k.a = m.id WHERE k.a = 2 ORDER BY k.b DESC LIMIT 1" (vec))
+          (vec "seek left join" "1, NULL; 2, 'p'" "SELECT k.id, m.w FROM k LEFT JOIN m ON k.b = m.id AND m.id = 1 WHERE k.a = 3" (vec))
+          (vec "seek left join false" "1, NULL; 2, NULL" "SELECT k.id, m.w FROM k LEFT JOIN m ON k.a = m.id AND 0 WHERE k.a = 3" (vec))
+          (vec "seek hash join key" "7, 4; 9, 4" "SELECT k.id, m.id FROM k JOIN m ON k.b + 7 = m.a WHERE m.id = 4" (vec))
+          (vec "seek sub key" "1, 0; 2, 0; 3, 2; 4, 0" "SELECT id, (SELECT count(*) FROM k JOIN m o ON k.b = o.id WHERE k.a = m.id) FROM m" (vec))
+          (vec "seek sub key affinity" "1, 0; 2, 0; 3, 3; 4, 0" "SELECT id, (SELECT count(*) FROM k JOIN m o ON o.id = k.a WHERE k.t = m.id) FROM m" (vec))
+          (vec "fused col" "1, 3, 16, 7.88; 2, 2, 14, 5.0; 3, 1, 9, 1.44" "SELECT a, count(*), sum(q), sum(r) FROM g GROUP BY a" (vec))
+          (vec "fused product" "1, 3, 16, 3.9699999999999998; 2, 2, 14, 0.75; 3, 1, 9, 0.72" "SELECT a, count(*), sum(q), sum(r * d) FROM g GROUP BY a" (vec))
+          (vec "fused count" "1, 3, 16, 3, 3.9699999999999998; 2, 2, 14, 2, 0.75; 3, 1, 9, 1, 0.72" "SELECT a, count(*), sum(q), count(q), sum(r * d) FROM g GROUP BY a" (vec))
+          (vec "fused discount" "1, 3, 16, 1.6025, 3.9699999999999998; 2, 2, 14, 0.625, 0.75; 3, 1, 9, 0.36, 0.72" "SELECT a, count(*), sum(q), sum(r * d * (1.0 - d)), sum(r * d) FROM g GROUP BY a" (vec))
+          (vec "fused count of reals" "1, 3, 16, 3; 2, 2, 14, 2; 3, 1, 9, 1" "SELECT a, count(*), sum(q), count(r) FROM g GROUP BY a" (vec))
+          (vec "fused integer product" "1, 3, 16, 1.6025, 90; 2, 2, 14, 0.625, 100; 3, 1, 9, 0.36, 81" "SELECT a, count(*), sum(q), sum(r * d * (1.0 - d)), sum(q * q) FROM g GROUP BY a" (vec))
+          (vec "fused average" "1, 3, 16, 1.6025, 1.3233333333333333; 2, 2, 14, 0.625, 0.375; 3, 1, 9, 0.36, 0.72" "SELECT a, count(*), sum(q), sum(r * d * (1.0 - d)), avg(r * d) FROM g GROUP BY a" (vec))
+          (vec "fused min" "1, 3, 16, 1.6025, 0.72; 2, 2, 14, 0.625, 0.25; 3, 1, 9, 0.36, 0.72" "SELECT a, count(*), sum(q), sum(r * d * (1.0 - d)), min(r * d) FROM g GROUP BY a" (vec))
+          (vec "top rounded" "3, 0.6; 5, 0.4" "SELECT id, round(r * d * (1.0 - d), 1) v FROM g WHERE id BETWEEN 3 AND 5 ORDER BY v DESC, id DESC LIMIT 2" (vec))
+          (vec "top whole" "1, 1.0; 3, 1.0; 6, 1.0" "SELECT id, round(r * d * (1.0 - d), 0) v FROM g ORDER BY v DESC, id LIMIT 3" (vec))
+          (vec "top product" "3, 2.25; 1, 1.0; 5, 0.72" "SELECT id, r * d v FROM g ORDER BY v DESC, id LIMIT 3" (vec)))))))
+
+;; Which error a filtered UPDATE or DELETE raises, if any: the one a scan of the rows in storage order meets first. A
+;; subquery that fails is an error only for a row that gets to it, and a literal id reads no other row.
+(def- t-dml-error-order ((tl Tally)) -> Tally
+  (let* ((db (run (sql/sql-open) (setup-seek)))
+         (four (vec (sql/sql-int 4)))
+         (left "9, 0; 7, 0; 2, 1; 5, 2; 1, 4")
+         (all "9, 0; 4, 5; 7, 0; 2, 1; 5, 2; 1, 4"))
+    (->> tl
+      (ck-params db "; SELECT id, b FROM k ORDER BY id = 1, id = 5, id = 2, id = 7, id = 4"
+        (list
+          (vec "err before key" "ERR: sql: division by zero" "DELETE FROM k WHERE 10 / b > 1 AND id = ?1" four)
+          (vec "err after key" left "DELETE FROM k WHERE id = ?1 AND 10 / b > 1" four)
+          (vec "err before literal id" left "DELETE FROM k WHERE 10 / b > 1 AND id = 4" (vec))
+          (vec "err between key and literal id" left "DELETE FROM k WHERE a = 2 AND 10 / b > 1 AND id = 4" (vec))
+          (vec "err storage order" "ERR: sql: integer overflow"
+               "DELETE FROM k WHERE a = 3 AND CASE id WHEN 2 THEN abs(-9223372036854775807 - 1) ELSE 1 / 0 END > 0" (vec))
+          (vec "err sub reached" "ERR: sql: division by zero" "DELETE FROM k WHERE b IN (SELECT 1 / 0)" (vec))
+          (vec "err sub not reached" all "DELETE FROM k WHERE b = 99 AND b IN (SELECT 1 / 0)" (vec))
+          (vec "err sub skipped by NULL" all "DELETE FROM k WHERE a IS NULL AND a IN ((SELECT 1 / 0))" (vec))
+          (vec "err after sub" "ERR: sql: division by zero" "DELETE FROM k WHERE a IN (SELECT id FROM m) AND 10 / b > 1" (vec))
+          (vec "err sub hides" left "DELETE FROM k WHERE b IN (SELECT 5) AND 10 / b > 1" (vec))
+          (vec "err two subs" "ERR: sql: integer overflow"
+               "DELETE FROM k WHERE b > (SELECT abs(-9223372036854775807 - 1)) AND b IN (SELECT 1 / 0)" (vec))
+          ;; The first condition fails on a later row; the second must still raise first on the first storage row.
+          (vec "err stop narrowing at correlated subquery" "ERR: sql: integer overflow"
+               "DELETE FROM k WHERE (SELECT CASE WHEN k.id = 1 THEN 1 / 0 ELSE 1 END) > 0 AND CASE WHEN id = 9 THEN abs(-9223372036854775807 - 1) ELSE 1 END > 0" (vec))
+          (vec "err set order" "ERR: sql: integer overflow" "UPDATE k SET a = abs(-9223372036854775807 - id), b = (SELECT 1 / 0)" (vec))
+          (vec "err set sub" "ERR: sql: division by zero" "UPDATE k SET b = (SELECT 1 / 0) WHERE id = ?1" four)
+          (vec "err set no row" all "UPDATE k SET b = (SELECT 1 / 0) WHERE id = 99" (vec))))
+      (ck-params db ""
+        (list
+          (vec "literal affinity" "'7', 7, 7.0, 7, 7; '8', 8, 8.0, 8, '8'; '2.0', 2, 2.0, 2, 2.0; 'z', 'z', 'z', 'z', 'z'; '1', 1, 1.0, 1, 1; NULL, NULL, NULL, NULL, NULL"
+               "CREATE TABLE f (t TEXT, i INTEGER, r REAL, d NUMERIC, n); INSERT /* */ INTO f VALUES (7, 7, 7, 7, 7), ('8', '8', '8', '8', '8'), (2.0, 2.0, 2.0, 2.0, 2.0), ('z', 'z', 'z', 'z', 'z'), (TRUE, TRUE, TRUE, TRUE, TRUE), (NULL, NULL, NULL, NULL, NULL); SELECT * FROM f" (vec)))))))
+
 (def main () -> str
   (let ((tl (->> (make-tally 0 nil)
               (fx-expr-fixtures)
@@ -1905,7 +2019,9 @@
               (t-scan-consts)
               (t-join-caps)
               (t-group-growth)
-              (t-group-table))))
+              (t-group-table)
+              (t-index-seeks)
+              (t-dml-error-order))))
     (if (null (tally-fails tl))
       (cat "ALL_TESTS_PASSED " (str (tally-n tl)) " checks")
       (cat "FAIL: " (string-join (reverse (tally-fails tl)) "; ")))))

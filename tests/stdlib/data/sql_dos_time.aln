@@ -7,7 +7,9 @@
 ;;; each finish in under 2.5 s, and a SELECT of 16,000 distinct aggregate calls must be rejected with SQLite's
 ;;; "more than 2000 aggregate terms" in under 1 s (best of 3 runs each). A join and a GROUP BY on 20 columns of 12,000 rows
 ;;; that differ only in the first one must finish in under 2.5 s: a list hash reads only the first parts of a key, so a
-;;; key that lists its columns backward puts every row in one bucket. Run with `--strict-types --caps io`.
+;;; key that lists its columns backward puts every row in one bucket. On 20,000 rows, 4,000 UPDATE statements and 8,000
+;;; joins that each fix the INTEGER PRIMARY KEY, then two UPDATE statements and a DELETE that use subqueries, must together
+;;; finish in under 1 s: a table scan per key, or a subquery per row, takes far longer. Run with `--strict-types --caps io`.
 
 (import store.sql :as sql)
 (import result :as r)
@@ -39,9 +41,15 @@
     (cat "CREATE TABLE w (" (th/numbered "c" "" 0 20 ", ") "); INSERT INTO w VALUES " (th/numbered "(" (cat ", " zeros ")") 0 12000 ", ")
          "; SELECT count(*) FROM (SELECT a.c0, group_concat(a.c1) FROM w a JOIN w b USING (" (th/numbered "c" "" 0 20 ", ") ") GROUP BY " (th/numbered "a.c" "" 0 20 ", ") ")")))
 
-;; Outcome of a script: the first value of its last result, or "ERR: <message>".
+;; A 20,000-row table read by primary key 8,000 times and changed 4,000 times, then changed three times with subqueries.
+(def- keyed-sql () -> str
+  (cat "CREATE TABLE k (id INTEGER PRIMARY KEY, a INTEGER); INSERT INTO k VALUES " (th/numbered "(" ", 0)" 1 20001 ", ")
+       (th/rep "; UPDATE k SET a = a + 1 WHERE id = ?1; SELECT x.a FROM k x JOIN k y ON y.id = x.a WHERE x.id = ?1; SELECT count(*) FROM k x JOIN k y ON y.id = x.a WHERE x.id = 7" 4000 "")
+       "; UPDATE k SET a = a + 1 WHERE a > (SELECT avg(a) FROM k WHERE id < 300); UPDATE k SET a = (SELECT max(a) FROM k WHERE id < 300) WHERE a = 0; DELETE FROM k WHERE a IN (SELECT a FROM k WHERE id < 300); SELECT sum(a) FROM k"))
+
+;; Outcome of a script with ?1 = 19500: the first value of its last result, or "ERR: <message>".
 (def- outcome ((s str)) -> str
-  (match (sql/sql-exec (sql/sql-open) s)
+  (match (sql/sql-exec-params (sql/sql-open) s (vec (sql/sql-int 19500)))
     ((r/Ok run)
      (let ((rs (sql/sqlrun-results run)))
        (if (null rs)
@@ -110,6 +118,7 @@
          (ea-us (best-us (alt-sql " EXCEPT ") "25100" 3 -1))
          (w-us (best-us (wide-sql) "12000" 3 -1))
          (a-us (best-us (cat "SELECT " (th/sql-aggregate-cols 0 16000 nil)) "ERR: sql: more than 2000 aggregate terms" 3 -1))
+         (k-us (best-us (keyed-sql) "4001" 3 -1))
          (tr-us (trim-dos-us))
          (fails (reverse (->> nil
                               (add-fail (compound-fail "500-term UNION" "50000" u-us))
@@ -120,7 +129,8 @@
       ((pairp fails) (string-join fails "; "))
       ((fx< a-us 0) "FAIL: 16,000 aggregate calls were not rejected with \"more than 2000 aggregate terms\"")
       ((fx>= a-us 1000000) (cat "FAIL: 16,000 aggregate calls took " (str a-us) " us (limit 1000000)"))
+      ((or (fx< k-us 0) (fx>= k-us 1000000)) (cat "FAIL: keyed UPDATE, join and subquery filters took " (str k-us) " us (limit 1000000, -1 for a wrong result)"))
       ((fx< tr-us 0) "FAIL: trim/ltrim/rtrim correctness check failed")
       ((fx>= tr-us 500000) (cat "FAIL: 16k x 16k trim took " (str tr-us) " us (limit 500000)"))
       (t (cat "SQL_DOS_OK union_us=" (str u-us) " union_all_union_us=" (str ua-us) " union_all_except_us=" (str ea-us)
-              " wide_us=" (str w-us) " aggs_us=" (str a-us) " trim_us=" (str tr-us))))))
+              " wide_us=" (str w-us) " aggs_us=" (str a-us) " keyed_us=" (str k-us) " trim_us=" (str tr-us))))))
