@@ -8,7 +8,7 @@
           conc-legend-label emit-ml-paired-panel build-ml-p1-badge
           emit-verif-panel1 emit-verif-panel2 emit-haz-rows
           collect-token-metrics metric-row-le emit-token-panel-rows
-          bin-arm-label native-bin-subtitle
+          bin-arm-label native-bin-subtitle build-native-bin-badge svg-source-size-rows svg-native-bin-rows
           conc-collect-rows conc-wl-lower-badge conc-http-badge emit-conc-panel
           emit-ml-panel3-decode emit-ml-panel4-inf)
   (import str :as s)
@@ -1602,7 +1602,7 @@
       (vis-panel-subtitle base verbal-names "Lower is better" nil "" mdot-sep)))
 
   ;; Builds the dynamic standalone native binary badge comparing Alien static ELF64 against Go, Rust, and C+libc.
-  (def- build-native-bin-badge (results)
+  (def build-native-bin-badge (results)
     (let* ((al-bs (keep-some (list (let ((v (get-compile-bytes results "alien_pure"))) (if (pos-int-p v) v nil))
                                    (let ((v (get-compile-bytes results "alien_o2"))) (if (pos-int-p v) v nil)))))
            (max-al (if (null al-bs) nil (s/max-i64 al-bs)))
@@ -1616,6 +1616,43 @@
                      "")))
       (if (null vs) nil (cat "Alien static ELF64: " vs c-note))))
 
+  ;; Prepare source-size rows in the order used by both chart layouts.
+  (def svg-source-size-rows (code mdot-sep)
+    (lmap
+         (lambda (sp)
+           (let* ((e (j/jget-map code (at sp 0) (map)))
+                  (loc (valid-nonneg-int (jget-raw e "loc")))
+                  (tok (valid-nonneg-int (jget-raw e "est_llm_tokens")))
+                  (fv (if (pos-int-p loc) (int->finite-f64-opt loc) nil))
+                  (vstr (cond
+                          ((and (pos-int-p loc) (pos-int-p tok))
+                           (cat (fmt-int-compact loc) " LOC" mdot-sep (fmt-int-compact tok) " tok"))
+                          ((pos-int-p loc) (cat (fmt-int-compact loc) " LOC"))
+                          (t "n/a"))))
+             (vec (at sp 1) vstr fv (arm-color (at sp 2)) (at sp 3))))
+         (list (vec "alien" "Alien" "alien_pure" t)
+               (vec "erlang" "Erlang" "erlang" nil)
+               (vec "python" "Python" "python" nil)
+               (vec "node" "Node.js" "node" nil)
+               (vec "rust" "Rust" "rust_o" nil)
+               (vec "c" "C11" "c_o2" nil)
+               (vec "go" "Go" "go" nil))))
+
+  ;; Prepare standalone native binary rows in the order used by both chart layouts.
+  (def svg-native-bin-rows (results go-ver)
+    (lmap
+        (lambda (sp)
+          (let* ((b (at sp 1))
+                 (fv (if (pos-int-p b) (int->finite-f64-opt b) nil))
+                 (vstr (if (pos-int-p b) (safe-fmt-bytes-si b nil) "n/a")))
+            (vec (at sp 0) vstr fv (at sp 2) (at sp 3))))
+        (list
+          (vec (bin-arm-label results "C -O2" "c_o2" "") (get-compile-bytes results "c_o2") (arm-color "c_o2") nil)
+          (vec (bin-arm-label results "Alien -O1" "alien_pure" "") (get-compile-bytes results "alien_pure") (arm-color "alien_pure") t)
+          (vec (bin-arm-label results "Alien -O2" "alien_o2" "") (get-compile-bytes results "alien_o2") (arm-color "alien_o2") t)
+          (vec (bin-arm-label results "Go" "go" go-ver) (get-compile-bytes results "go") (arm-color "go") nil)
+          (vec (bin-arm-label results "Rust -O" "rust_o" "") (get-compile-bytes results "rust_o") (arm-color "rust_o") nil))))
+
   ;; Builds Chart 5: Mobile-first 386px stacked comparison of Source Size and Standalone Native Binary Size.
   (def build-svg-code-and-binary (results)
     (let* ((code (j/jget-map results "code" (map)))
@@ -1623,37 +1660,8 @@
            (node-lbl (get-node-label results))
            (py-short (get-py-short results))
            (mdot-sep (cat " " (u-mdot) " "))
-           (code-rows (lmap
-                        (lambda (sp)
-                          (let* ((e (j/jget-map code (at sp 0) (map)))
-                                 (loc (valid-nonneg-int (jget-raw e "loc")))
-                                 (tok (valid-nonneg-int (jget-raw e "est_llm_tokens")))
-                                 (fv (if (pos-int-p loc) (int->finite-f64-opt loc) nil))
-                                 (vstr (cond
-                                         ((and (pos-int-p loc) (pos-int-p tok))
-                                          (cat (fmt-int-compact loc) " LOC" mdot-sep (fmt-int-compact tok) " tok"))
-                                         ((pos-int-p loc) (cat (fmt-int-compact loc) " LOC"))
-                                         (t "n/a"))))
-                            (vec (at sp 1) vstr fv (arm-color (at sp 2)) (at sp 3))))
-                        (list (vec "alien" "Alien" "alien_pure" t)
-                              (vec "erlang" "Erlang" "erlang" nil)
-                              (vec "python" "Python" "python" nil)
-                              (vec "node" "Node.js" "node" nil)
-                              (vec "rust" "Rust" "rust_o" nil)
-                              (vec "c" "C11" "c_o2" nil)
-                              (vec "go" "Go" "go" nil))))
-           (bin-rows (lmap
-                       (lambda (sp)
-                         (let* ((b (at sp 1))
-                                (fv (if (pos-int-p b) (int->finite-f64-opt b) nil))
-                                (vstr (if (pos-int-p b) (safe-fmt-bytes-si b nil) "n/a")))
-                           (vec (at sp 0) vstr fv (at sp 2) (at sp 3))))
-                       (list
-                         (vec (bin-arm-label results "C -O2" "c_o2" "") (get-compile-bytes results "c_o2") (arm-color "c_o2") nil)
-                         (vec (bin-arm-label results "Alien -O1" "alien_pure" "") (get-compile-bytes results "alien_pure") (arm-color "alien_pure") t)
-                         (vec (bin-arm-label results "Alien -O2" "alien_o2" "") (get-compile-bytes results "alien_o2") (arm-color "alien_o2") t)
-                         (vec (bin-arm-label results "Go" "go" go-ver) (get-compile-bytes results "go") (arm-color "go") nil)
-                         (vec (bin-arm-label results "Rust -O" "rust_o" "") (get-compile-bytes results "rust_o") (arm-color "rust_o") nil))))
+           (code-rows (svg-source-size-rows code mdot-sep))
+           (bin-rows (svg-native-bin-rows results go-ver))
            (erl-b (get-compile-bytes results "erlang"))
            (erl-vm-str (if (pos-int-p erl-b) (cat (safe-fmt-bytes-si erl-b nil) " + BEAM VM") "needs BEAM VM"))
            (vm-rows (list (vec "Erlang" erl-vm-str)

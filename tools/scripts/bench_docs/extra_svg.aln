@@ -461,21 +461,6 @@
                      acc)))
         (emit-vm-runtime-rows (cdr rows) (f64+ vy 24.0) acc1))))
 
-  ;; Builds the dynamic native binary size badge comparing Alien static ELF64 against Go, Rust, and C+libc.
-  (def- build-bin-size-badge (results)
-    (let* ((al-bs (keep-some (list (let ((v (get-compile-bytes results "alien_pure"))) (if (pos-int-p v) v nil))
-                                   (let ((v (get-compile-bytes results "alien_o2"))) (if (pos-int-p v) v nil)))))
-           (max-al (if (null al-bs) nil (s/max-i64 al-bs)))
-           (c-b (get-compile-bytes results "c_o2"))
-           (vs (if (null max-al) nil
-                 (fmt-pct-vs-list max-al "smaller"
-                   (list (cons (get-compile-bytes results "go") "Go")
-                         (cons (get-compile-bytes results "rust_o") "Rust")))))
-           (c-note (if (and (pos-int-p max-al) (pos-int-p c-b) (< c-b max-al))
-                     " (only C+libc is smaller)"
-                     "")))
-      (if (null vs) nil (cat "Alien static ELF64: " vs c-note))))
-
   ;; Builds both responsive Light/Dark source-size & standalone native binary panels from bench/results.json.
   (def- build-code-bin-panels (bench-dir results)
     (let* ((code (j/jget-map results "code" (map)))
@@ -483,38 +468,8 @@
            (node-lbl (get-node-label results))
            (py-short (get-py-short results))
            (mdot-sep (cat " " (u-mdot) " "))
-           (code-rows (lmap
-                        (lambda (sp)
-                          (let* ((e (j/jget-map code (at sp 0) (map)))
-                                 (loc (valid-nonneg-int (jget-raw e "loc")))
-                                 (tok (valid-nonneg-int (jget-raw e "est_llm_tokens")))
-                                 (fv (if (pos-int-p loc) (int->finite-f64-opt loc) nil))
-                                 (vstr (cond
-                                         ((and (pos-int-p loc) (pos-int-p tok))
-                                          (cat (fmt-int-compact loc) " LOC" mdot-sep (fmt-int-compact tok) " tok"))
-                                         ((pos-int-p loc) (cat (fmt-int-compact loc) " LOC"))
-                                         (t "n/a"))))
-                            (vec (at sp 1) vstr fv (arm-color (at sp 2)) (at sp 3))))
-                        (list (vec "alien" "Alien" "alien_pure" t)
-                              (vec "erlang" "Erlang" "erlang" nil)
-                              (vec "python" "Python" "python" nil)
-                              (vec "node" "Node.js" "node" nil)
-                              (vec "rust" "Rust" "rust_o" nil)
-                              (vec "c" "C11" "c_o2" nil)
-                              (vec "go" "Go" "go" nil))))
-           (native-specs (list
-                           (vec (bsvg/bin-arm-label results "C -O2" "c_o2" "") (get-compile-bytes results "c_o2") (arm-color "c_o2") nil)
-                           (vec (bsvg/bin-arm-label results "Alien -O1" "alien_pure" "") (get-compile-bytes results "alien_pure") (arm-color "alien_pure") t)
-                           (vec (bsvg/bin-arm-label results "Alien -O2" "alien_o2" "") (get-compile-bytes results "alien_o2") (arm-color "alien_o2") t)
-                           (vec (bsvg/bin-arm-label results "Go" "go" go-ver) (get-compile-bytes results "go") (arm-color "go") nil)
-                           (vec (bsvg/bin-arm-label results "Rust -O" "rust_o" "") (get-compile-bytes results "rust_o") (arm-color "rust_o") nil)))
-           (bin-rows (lmap
-                       (lambda (sp)
-                         (let* ((b (at sp 1))
-                                (fv (if (pos-int-p b) (int->finite-f64-opt b) nil))
-                                (vstr (if (pos-int-p b) (safe-fmt-bytes-si b nil) "n/a")))
-                           (vec (at sp 0) vstr fv (at sp 2) (at sp 3))))
-                       native-specs))
+           (code-rows (bsvg/svg-source-size-rows code mdot-sep))
+           (bin-rows (bsvg/svg-native-bin-rows results go-ver))
            (erl-b (get-compile-bytes results "erlang"))
            (erl-vm-str (if (pos-int-p erl-b) (cat (safe-fmt-bytes-si erl-b nil) " + BEAM VM") "needs BEAM VM"))
            (vm-rows (list
@@ -529,7 +484,7 @@
                                     (cons (get-code-int results "go" "loc" nil) "Go")))))
                      (if (null s) nil (cat "Alien source: " s)))
                    nil))
-           (p2-b (build-bin-size-badge results)))
+           (p2-b (bsvg/build-native-bin-badge results)))
       (append
         (resp-custom-pair bench-dir "code-1" "Source Size (LOC & Est. Tokens)"
           "Total source LOC and estimated LLM tokens across all 7 languages."
