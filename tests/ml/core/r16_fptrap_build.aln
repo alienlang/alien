@@ -1,0 +1,88 @@
+;;; tests/ml/core/r16_fptrap_build.aln -- Pure-Alien builder for the R16 FP-trap direct driver.
+;;; Compiles ext/ml/alien_ml_rt.c with the requested compiler and ISA flags, extracts DWARF 4
+;;; struct layouts, macros, and static worker addresses via dwarf_reader.aln and c_macros.aln,
+;;; compiles tests/ml/fixtures/m12_opus_r16_fptrap_driver.aln and c_bridge.als, and links them
+;;; with zero embedded C.
+;;;
+;;; Usage:
+;;;   alien-run --lib-dir lib --lib-dir tests/ml/ffi --lib-dir tests/ml/w31_pure_drivers \
+;;;     tests/ml/core/r16_fptrap_build.aln <tier-dir> <out-exe> <cc> -- <cc-flags...> -- <w2-flags...>
+
+(import sh :as sh)
+(import str :as s)
+(import runtime_probe.c_module :as c)
+
+;; Returns the Alien --target triple matching this host.
+(def- host-target () -> str !exec
+  (let ((u (s/trim (c/must-run! "uname" (list "uname" "-sm")))))
+    (cond
+      ((equal u "Linux x86_64") "x86-64-linux")
+      ((equal u "Linux aarch64") "aarch64-linux")
+      ((equal u "Darwin arm64") "aarch64-apple-darwin")
+      (t (error (cat "no Alien target for host " u))))))
+
+;; Keeps only #define FE_* lines from a <fenv.h> macro dump so target-dependent builtins never clash.
+(def- filter-fe-macros ((ls (list str))) -> (list str)
+  (cond
+    ((null ls) nil)
+    ((s/starts-with (car ls) "#define FE_") (cons (car ls) (filter-fe-macros (cdr ls))))
+    (t (filter-fe-macros (cdr ls)))))
+
+;; Splits argv on "--" delimiters into a list of word lists.
+(def- split-groups ((xs (list str)) (cur (list str)) (acc (list (list str)))) -> (list (list str))
+  (cond
+    ((null xs) (reverse (cons (reverse cur) acc)))
+    ((equal (car xs) "--") (split-groups (cdr xs) nil (cons (reverse cur) acc)))
+    (t (split-groups (cdr xs) (cons (car xs) cur) acc))))
+
+;; Builds the R16 FP-trap driver executable and its .addresses table for one compiler/ISA tier.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((groups (split-groups (cdr (sys-argv)) nil nil))
+         (head (nth 0 groups))
+         (extra (nth 1 groups))
+         (w2f (nth 2 groups))
+         (tdir (nth 0 head))
+         (out (nth 1 head))
+         (cc (nth 2 head))
+         (alien (if (sh/exec-p "build/alien") "build/alien" (or (sh/which "alien") (error "alien not found"))))
+         (tgt (host-target))
+         (w2-defs (c/leaf-flags w2f nil))
+         (w2-objs (c/leaf-flags w2f t))
+         (inc (cat "-I" (sh/abs-path "ext/ml")))
+         (rt-o (sh/path-join tdir "rt.o"))
+         (bridge-o (sh/path-join tdir "c_bridge.o"))
+         (state-o (sh/path-join tdir "driver_state.o"))
+         (drv-o (sh/path-join tdir "m12_opus_r16_fptrap_driver.o"))
+         (base-flags (append (list cc "-std=c11")
+                             (append extra (list "-ffp-contract=off" "-fno-fast-math"
+                                                 "-Wall" "-Wextra" "-Werror"
+                                                 "-gdwarf-4" "-fno-eliminate-unused-debug-types"
+                                                 "-Dmain=rt_daemon_main" inc))))
+         (fenv-ms (c/must-run! "list <fenv.h> macros"
+                    (append (list cc) (append extra (list "-include" "fenv.h" "-E" "-dM" "-x" "c" "/dev/null")))))
+         (fe-lines (filter-fe-macros (s/split-lines fenv-ms)))
+         (listing (cat (string-join fe-lines "\n")
+                       "\n"
+                       (c/must-run! "list alien_ml_rt.c macros"
+                         (append base-flags (append w2-defs (list "-E" "-dM" "ext/ml/alien_ml_rt.c"))))))
+         (structs (list "RtAnnIndex" "RtAnnList" "RtAnnSearchCtx" "RtTbeQuantFwdCtx" "RtSlot"))
+         (consts (list "RT_ANN_PQ_KSUB" "RT_ANN_IVF_PQ" "RT_ANN_IP" "DT_I64" "FE_INVALID" "FE_OVERFLOW"))
+         (fns (list "rt_ann_search_ivf_worker" "rt_tbe_quant_fwd_worker")))
+    (c/must-run! (cat "compile alien_ml_rt.c (" cc ")")
+      (append base-flags (append w2-defs (list "-c" "ext/ml/alien_ml_rt.c" "-o" rt-o))))
+    (c/write-runtime-module! (sh/path-join tdir "w50_c.aln") (list cc) tgt rt-o w2-objs listing structs consts fns nil)
+    (c/must-run! "compile c_bridge.als"
+      (list alien "--target" tgt "--allow-static-mut" "--allow-fp-simd" "-O2" "--verify-ir"
+            "--file" "tests/ml/w31_pure_drivers/c_bridge.als" "--out-obj" bridge-o))
+    (c/must-run! "compile driver_state.als"
+      (list alien "--target" tgt "--allow-static-mut" "--allow-fp-simd" "-O2" "--verify-ir"
+            "--file" "tests/ml/runtime_leaves/w18_pure_drivers/driver_state.als" "--out-obj" state-o))
+    (c/must-run! "compile m12_opus_r16_fptrap_driver.aln"
+      (list alien "--target" tgt "-O2" "--lib-dir" "lib" "--lib-dir" "tests/ml/ffi"
+            "--lib-dir" "tests/ml/runtime_leaves" "--lib-dir" tdir
+            "--file" "tests/ml/fixtures/m12_opus_r16_fptrap_driver.aln" "--out-obj" drv-o))
+    (c/must-run! (cat "link fptrap driver (" cc ")")
+      (append (list cc) (append extra (append (list drv-o bridge-o state-o rt-o)
+                                              (append w2-objs (list "-o" out "-rdynamic" "-pthread" "-ldl" "-lm"))))))
+    (c/write-addresses! out fns)
+    0))

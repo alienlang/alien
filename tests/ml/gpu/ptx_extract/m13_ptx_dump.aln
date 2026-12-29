@@ -1,0 +1,17 @@
+;;; tests/ml/gpu/ptx_extract/m13_ptx_dump.aln -- Pure-Alien dumper for RT_CUDA_PLAN_RECSYS_PTX.
+;;; Reads the NUL-terminated PTX string at symbol RT_CUDA_PLAN_RECSYS_PTX and writes it to argv[1].
+
+(import runtime_probe.addresses :as a)
+(import w18_pure_drivers.driver_kit :as k)
+
+;; Writes RT_CUDA_PLAN_RECSYS_PTX (up to 16 MiB) to the output path in argv[1].
+(def main () -> i64 (!io !fs !fs-ro !ffi)
+  (let* ((av (cdr (sys-argv)))
+         (out-path (nth 0 av)))
+    (k/scope
+      (a/load-addresses!)
+      (let* ((p (a/address "RT_CUDA_PLAN_RECSYS_PTX"))
+             (txt (or (if (= p 0) nil (ffi-read-cstr p 16777216))
+                      (error "m13_ptx_dump: RT_CUDA_PLAN_RECSYS_PTX missing or unterminated"))))
+        (write-file out-path txt)
+        0))))

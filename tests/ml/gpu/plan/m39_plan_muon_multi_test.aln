@@ -1217,7 +1217,11 @@
 ;; Gate 6: Mock-CUDA single-graph capture, sync-free replay, and teardown
 ;; ---------------------------------------------------------------------------
 
-;; Builds mock libcuda / libcublas and an exec launcher (mock CUDA call log at log) under tmp.
+;; Quotes s as a POSIX single-quoted shell word.
+(def- sh-quote ((s str)) -> str
+  (cat "'" (s/replace-all s "'" "'\\''") "'"))
+
+;; Builds mock libcuda / libcublas and a shell launcher (mock CUDA call log at log) under tmp.
 (def- build-mock-launcher! ((tmp str) (log str)) -> str (!io !fs !fs-ro !exec !net !try)
   (let* ((cu-so (sh/path-join tmp "mock_libcuda.so")) (bl-so (sh/path-join tmp "mock_libcublas.so"))
          (_a (run-ok! "mock_libcuda_fs.o" (list (alien-run) "--lib-dir" "lib" "ext/ml/build_rt_lib_leaves.aln" "--out-dir" tmp "--leaf" "mock_libcuda_fs")))
@@ -1226,18 +1230,17 @@
          (_c (run-ok! "mock_libcublas_fs.o" (list (alien-run) "--lib-dir" "lib" "ext/ml/build_rt_lib_leaves.aln" "--out-dir" tmp "--leaf" "mock_libcublas_fs")))
          (_d (run-ok! "mock_libcublas.so" (cc-argv (list "-std=c11" "-O2" "-fPIC" "-shared" "-Iext/ml" "-o" bl-so "ext/ml/mock_libcublas.c"
                                                          (sh/path-join tmp "mock_libcublas_fs.o") "-lm"))))
-         (c-path (sh/path-join tmp "muon_mock_launcher.c")) (bin (sh/path-join tmp "muon_mock_launcher"))
-         (src (cat "#define _POSIX_C_SOURCE 200809L\n#include <stdlib.h>\n#include <unistd.h>\n"
-                   "int main(int argc, char **argv) {\n    (void)argc;\n"
-                   "    setenv(\"ALIEN_ML_ALLOW_MOCK\", \"1\", 1);\n"
-                   "    setenv(\"ALIEN_ML_CUDA_LIB\", \"" cu-so "\", 1);\n"
-                   "    setenv(\"ALIEN_ML_CUBLAS_LIB\", \"" bl-so "\", 1);\n"
-                   "    setenv(\"ALIEN_ML_PLAN_CGRAPH\", \"0\", 1);\n"
-                   "    setenv(\"ALIEN_ML_MOCK_CUDA_LOG\", \"" log "\", 1);\n"
-                   "    argv[0] = \"" (find-rt-bin) "\";\n    execv(\"" (find-rt-bin) "\", argv);\n    return 127;\n}\n"))
-         (_w (sh/write-atomic c-path src 384)))
-    (run-ok! "mock launcher" (cc-argv (list "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-o" bin c-path)))
-    bin))
+         (sh-path (sh/path-join tmp "muon_mock_launcher.sh"))
+         (rt-bin (find-rt-bin))
+         (src (cat "#!/bin/sh\n"
+                   "export ALIEN_ML_ALLOW_MOCK=1\n"
+                   "export ALIEN_ML_CUDA_LIB=" (sh-quote cu-so) "\n"
+                   "export ALIEN_ML_CUBLAS_LIB=" (sh-quote bl-so) "\n"
+                   "export ALIEN_ML_PLAN_CGRAPH=0\n"
+                   "export ALIEN_ML_MOCK_CUDA_LOG=" (sh-quote log) "\n"
+                   "exec " (sh-quote rt-bin) " \"$@\"\n"))
+         (_w (sh/write-atomic sh-path src 448)))
+    sh-path))
 
 ;; Reads the mock CUDA call log suffix starting at byte off.
 (def- log-from ((log str) (off i64)) -> str (!io !fs !fs-ro !exec !net !try)

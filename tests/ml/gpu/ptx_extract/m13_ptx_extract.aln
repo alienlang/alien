@@ -1,0 +1,67 @@
+;;; tests/ml/gpu/ptx_extract/m13_ptx_extract.aln -- Pure-Alien extractor for RT_CUDA_PLAN_RECSYS_PTX.
+;;; Compiles ext/ml/rt_cuda_plan_ops.h with -DRT_CUDA_PLAN_OPS_PTX_ONLY=1, links it with
+;;; m13_ptx_dump.aln and c_bridge.als, and writes the PTX text to the requested output path
+;;; (zero embedded C).
+;;;
+;;; Usage:
+;;;   alien-run --lib-dir lib --lib-dir tests/ml/ffi --lib-dir tests/ml/w31_pure_drivers \
+;;;     tests/ml/gpu/ptx_extract/m13_ptx_extract.aln <pdir> <out-ptx> <cc> -- <leaf-flags-and-objs...>
+
+(import sh :as sh)
+(import str :as s)
+(import runtime_probe.c_module :as c)
+
+;; Returns the Alien --target triple matching this host.
+(def- host-target () -> str !exec
+  (let ((u (s/trim (c/must-run! "uname" (list "uname" "-sm")))))
+    (cond
+      ((equal u "Linux x86_64") "x86-64-linux")
+      ((equal u "Linux aarch64") "aarch64-linux")
+      ((equal u "Darwin arm64") "aarch64-apple-darwin")
+      (t (error (cat "no Alien target for host " u))))))
+
+;; Returns words before "--" (after=nil) or after "--" (after=t).
+(def- split-sep ((xs (list str)) (after bool)) -> (list str)
+  (cond
+    ((null xs) nil)
+    ((equal (car xs) "--") (if after (cdr xs) nil))
+    (after (split-sep (cdr xs) t))
+    (t (cons (car xs) (split-sep (cdr xs) nil)))))
+
+;; Extracts RT_CUDA_PLAN_RECSYS_PTX into out-ptx using zero C source.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((av (cdr (sys-argv)))
+         (pdir (nth 0 av))
+         (out-ptx (nth 1 av))
+         (cc (nth 2 av))
+         (leaves (split-sep av t))
+         (defs (c/leaf-flags leaves nil))
+         (objs (c/leaf-flags leaves t))
+         (alien (if (sh/exec-p "build/alien") "build/alien" (or (sh/which "alien") (error "alien not found"))))
+         (tgt (host-target))
+         (ops-o (sh/path-join pdir "plan_ops_ptx.o"))
+         (bridge-o (sh/path-join pdir "ptx_c_bridge.o"))
+         (state-o (sh/path-join pdir "ptx_driver_state.o"))
+         (dump-o (sh/path-join pdir "m13_ptx_dump.o"))
+         (exe (sh/path-join pdir "m13_ptx_dump")))
+    (c/must-run! "compile rt_cuda_plan_ops.h"
+      (append (list cc "-std=c11" "-O0" "-fkeep-static-consts" "-Wno-unused-function"
+                    "-DRT_CUDA_PLAN_OPS_PTX_ONLY=1" "-DALIEN_ML_HAVE_GENERATED_PTX"
+                    (cat "-I" pdir) "-Iext/ml")
+              (append defs (list "-include" "rt_common.h" "-x" "c" "ext/ml/rt_cuda_plan_ops.h" "-c" "-o" ops-o))))
+    (c/must-run! "compile c_bridge.als"
+      (list alien "--target" tgt "--allow-static-mut" "--allow-fp-simd" "-O2" "--verify-ir"
+            "--file" "tests/ml/w31_pure_drivers/c_bridge.als" "--out-obj" bridge-o))
+    (c/must-run! "compile driver_state.als"
+      (list alien "--target" tgt "--allow-static-mut" "--allow-fp-simd" "-O2" "--verify-ir"
+            "--file" "tests/ml/runtime_leaves/w18_pure_drivers/driver_state.als" "--out-obj" state-o))
+    (c/must-run! "compile m13_ptx_dump.aln"
+      (list alien "--target" tgt "-O2" "--lib-dir" "lib" "--lib-dir" "tests/ml/ffi"
+            "--lib-dir" "tests/ml/runtime_leaves"
+            "--file" "tests/ml/gpu/ptx_extract/m13_ptx_dump.aln" "--out-obj" dump-o))
+    (c/must-run! "link m13_ptx_dump"
+      (append (list cc dump-o bridge-o state-o ops-o)
+              (append objs (list "-o" exe "-rdynamic" "-pthread" "-ldl" "-lm"))))
+    (c/write-addresses! exe (list "RT_CUDA_PLAN_RECSYS_PTX"))
+    (c/must-run! "run m13_ptx_dump" (list exe out-ptx))
+    0))
