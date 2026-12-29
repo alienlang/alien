@@ -233,6 +233,32 @@
                         (fx+ (chk ev-ok "head/tail/last ack clears bounds and dedup=3 evicts oldest")
                              (chk empty-ack "ack on empty outbox returns NotFound"))))))))
 
+;; Compare every byte with an independent scalar class at each position, not with scanner logic.
+(def- check-id-bytes ((base str) (pos i64) (b i64) (fails i64)) -> i64 !io
+  (if (fx>= b 256) fails
+    (let* ((id (cat (sub base 0 pos) (strbuf-to-str (strbuf-push-byte! (strbuf-new 1) b))
+                   (sub base (fx+ pos 1) (len base))))
+           (want (and (fx>= b 32) (not (fx= b 127))))
+           (got (kd/outbox-op-id-valid? id))
+           (f (chk (equal got want)
+                   (cat "op_id byte class: len=" (str (len base)) " pos=" (str pos) " byte=" (str b)))))
+      (check-id-bytes base pos (fx+ b 1) (fx+ fails f)))))
+
+;; Cover every lane in first/later seven-byte words and every tail, including indices 7/8/13/63.
+(def- check-id-positions ((base str) (pos i64) (fails i64)) -> i64 !io
+  (if (fx>= pos (len base)) fails
+    (check-id-positions base (fx+ pos 1) (fx+ fails (check-id-bytes base pos 0 0)))))
+
+;; All lengths 7..64 prevent step-8/14 and skipped-tail mutants from hiding at word boundaries.
+(def- check-id-lengths ((n i64) (fails i64)) -> i64 !io
+  (if (fx> n 64) fails
+    (let ((base (sub "~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~" 0 n)))
+      (check-id-lengths (fx+ n 1) (fx+ fails (check-id-positions base 0 0))))))
+
+;; Exhaust 527,104 one-byte substitutions: all controls/DEL reject and all high bytes remain legal.
+(def- test-outbox-word-bytes () -> i64 !io
+  (check-id-lengths 7 0))
+
 ;; Stage enqueue A (seq=1) + B (seq=2), then out-of-order ACK B (seq=2) before ACK A (seq=1).
 (def- stage-ooo-ack-only-txn ((tx st/DbTxn) (opA kd/OutboxOp) (opB kd/OutboxOp))
     -> (res/Result (pair st/DbTxn bool) dbt/DbErr)
@@ -403,9 +429,10 @@
                     (fx+ (test-pure-outbox)
                          (fx+ (test-empty-outbox-enqueue)
                               (fx+ (test-outbox-edges)
-                                   (fx+ (test-o1-scaling)
-                                        (fx+ (test-out-of-order-ack-and-reopen)
-                                             (test-caps-boundary-and-data-demo)))))))))
+                                   (fx+ (test-outbox-word-bytes)
+                                        (fx+ (test-o1-scaling)
+                                             (fx+ (test-out-of-order-ack-and-reopen)
+                                                  (test-caps-boundary-and-data-demo))))))))))
     (if (fx= fails 0)
       (progn (print "[PASS] test_data_outbox (pure --caps none + O(1) scaling + OOO ACK reopen + data_demo)") 0)
       (progn (print-err (cat "[FAIL] test_data_outbox: " (str fails) " failures")) 1))))

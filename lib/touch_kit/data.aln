@@ -84,20 +84,20 @@
                  (if (fx> last-tx 0) (QUERY-READY) (QUERY-IDLE)) (querystate-status q))))
       (make-querystate (querystate-store-id q) (querystate-query-id q) (fx+ (querystate-req-seq q) 1)
         nil last-tx st (querystate-data q) (querystate-error q))))
-
-  ;; Validate client_op_id (1..64 B with no NUL, < 0x20 controls, or 0x7F).
-  (def- op-id-clean? ((s str) (i i64) (n i64)) -> bool
-    (if (fx>= i n) t (let ((b (byte s i))) (if (or (fx< b 32) (fx= b 127)) nil (op-id-clean? s (fx+ i 1) n)))))
-  (def outbox-op-id-valid? ((s str)) -> bool
-    (let ((n (len s))) (and (fx>= n 1) (fx<= n 64) (op-id-clean? s 0 n))))
-
+  ;; Validate short IDs and the word scanner's tail without a word-length check per byte.
+  (def- id-tail? ((s str) (i i64) (n i64)) -> bool
+    (if (fx>= i n) t (let ((b (byte s i))) (if (or (fx< b 32) (fx= b 127)) nil (id-tail? s (fx+ i 1) n)))))
+  ;; SWAR per byte: xor 0x7f targets DEL, subtract 0x20/0x01 flags controls/zero, mask 0x80 tests borrows; high bytes stay legal.
+  (def- id-word? ((s str) (i i64) (n i64)) -> bool (if (fx< (fx- n i) 7) (id-tail? s i n)
+    (let* ((x (bytes-u56-at s i)) (y (fxxor x 35887507618889599))) (if (not (fx= (fxand (fxor (fxand (fx- x 9042521604759584) (fxxor x -1)) (fxand (fx- y 282578800148737) (fxxor y -1))) 36170086419038336) 0)) nil (id-word? s (fx+ i 7) n)))))
+  ;; Dispatch short IDs with the same two length guards as before, reserving words for 7..64 bytes.
+  (def outbox-op-id-valid? ((s str)) -> bool (let ((n (len s))) (cond ((fx< n 1) nil) ((fx< n 7) (id-tail? s 0 n)) ((fx<= n 64) (id-word? s 0 n)) (t nil))))
   ;; Shared 11-field OutboxState constructor for init and ack. Enqueue and load build the state
   ;; directly, because an 11-argument call costs more than the code it would share on those paths.
   (def- mk-ob ((pbi (map str i64)) (nodes (map i64 PendNode)) (hd i64) (tl i64) (nseq i64) (max-p i64)
                (ad (map str i64)) (ao (map i64 str)) (ah i64) (at-idx i64) (max-d i64)) -> OutboxState
     (if (fx< max-p -1) (mk-ob pbi nodes hd tl nseq 0 ad ao ah at-idx max-d)
       (make-outboxstate pbi nodes hd tl nseq max-p ad ao ah at-idx max-d)))
-
   ;; Initialize an empty OutboxState with custom or default (256 pending, 1024 dedup) limits.
   (def outbox-init-caps ((max-pend i64) (max-dedup i64)) -> OutboxState
     (mk-ob (map) (map) 0 0 1 (p/am-clamp-i64 max-pend 1 (OUTBOX-MAX-PENDING))
@@ -134,7 +134,7 @@
                               (outboxstate-acked-order ob) (outboxstate-ack-head ob) (outboxstate-ack-tail ob)
                               (outboxstate-max-dedup-history ob)) op))))))))
   ;; Unlink seq from pend-nodes and push op-id into bounded FIFO acked dedup ring in one OutboxState alloc.
-  (def- unlink-and-record-ack ((ob OutboxState) (op-id str) (seq i64) (nd PendNode)) -> OutboxState
+  (def- ack-ob ((ob OutboxState) (op-id str) (seq i64) (nd PendNode)) -> OutboxState
     (let* ((pr (pendnode-prev nd)) (nx (pendnode-next nd)) (n0 (map-del (outboxstate-pend-nodes ob) seq))
            (n1 (if (fx= pr 0) n0 (let ((pn (map-get n0 pr)))
                  (if (null pn) n0 (map-put n0 pr (make-pendnode (pendnode-op pn) (pendnode-prev pn) nx))))))
@@ -156,7 +156,7 @@
       (let ((seq (map-get (outboxstate-pending-by-id ob) op-id)))
         (if (null seq) (OutboxNotFound ob)
           (let ((nd (map-get (outboxstate-pend-nodes ob) seq)))
-            (if (null nd) (OutboxNotFound ob) (OutboxAckOk (unlink-and-record-ack ob op-id seq nd) (pendnode-op nd))))))))
+            (if (null nd) (OutboxNotFound ob) (OutboxAckOk (ack-ob ob op-id seq nd) (pendnode-op nd))))))))
 
   ;; Traverse live pend-nodes from pend-head in exact FIFO order in O(k) time (0 history scans).
   (def- drain-loop ((nodes (map i64 PendNode)) (cur i64) (rem i64) (acc (list OutboxOp))) -> (list OutboxOp)
@@ -194,14 +194,14 @@
   (def- val-i64 ((v dbt/DbVal)) -> i64 (match v ((dbt/DbInt n) n) (_ 0)))
   (def- cursor-row ((sync-cursor str) (last-seq i64) (ack-seq i64)) -> dbt/DbRow
     (dbt/make-dbrow 1 (vec (dbt/DbInt 1) (dbt/DbText sync-cursor) (dbt/DbInt last-seq) (dbt/DbInt ack-seq))))
-  (def- read-cursor-meta ((tx st/DbTxn)) -> (pair st/DbTxn (pair i64 i64))
+  (def- cur-meta ((tx st/DbTxn)) -> (pair st/DbTxn (pair i64 i64))
     (match (st/db-txn-get tx (CURSOR-TABLE-ID) 1)
       ((res/Err _) (cons tx (cons 0 0)))
       ((res/Ok pr) (let ((vs (dbt/dbrow-vals (cdr pr)))) (cons (car pr) (cons (val-i64 (at vs 2)) (val-i64 (at vs 3))))))))
 
   ;; Stage outbox row + strictly monotonic last_seq cursor update atomically into one pure DbTxn.
   (def outbox-stage-txn ((tx st/DbTxn) (op OutboxOp) (sync-cursor str)) -> (res/Result st/DbTxn dbt/DbErr)
-    (let* ((seq (outboxop-seq op)) (cm (read-cursor-meta tx))
+    (let* ((seq (outboxop-seq op)) (cm (cur-meta tx))
            (lseq (if (fx> seq (car (cdr cm))) seq (car (cdr cm))))
            (row (dbt/make-dbrow seq (vec (dbt/DbInt seq) (dbt/DbText (outboxop-client-op-id op))
                   (dbt/DbInt (outboxop-table-id op)) (dbt/DbInt (outboxop-pk op))
@@ -212,7 +212,7 @@
 
   ;; Stage acked outbox delete + bounded tk_acked row (<=1024) + monotonic last_seq cursor in one pure DbTxn.
   (def outbox-stage-ack-txn ((tx st/DbTxn) (op OutboxOp) (sync-cursor str)) -> (res/Result st/DbTxn dbt/DbErr)
-    (let* ((seq (outboxop-seq op)) (cm (read-cursor-meta tx))
+    (let* ((seq (outboxop-seq op)) (cm (cur-meta tx))
            (lseq (if (fx> seq (car (cdr cm))) seq (car (cdr cm))))
            (nack (fx+ (cdr (cdr cm)) 1)))
       (match (st/db-txn-del (car cm) (OUTBOX-TABLE-ID) seq)
@@ -228,28 +228,28 @@
               (st/db-txn-put tx3 (CURSOR-TABLE-ID) (cursor-row sync-cursor lseq nack)))))))))
 
   ;; Build pending HAMT + doubly-linked nodes from ascending-PK rows (2 map-puts/row, no map-get, no OutboxState allocs).
-  (def- load-pend-loop ((rows (list dbt/DbRow)) (pbi (!map str i64)) (nodes (!map i64 PendNode)) (hd i64) (prev i64)
+  (def- load-pend ((rows (list dbt/DbRow)) (pbi (!map str i64)) (nodes (!map i64 PendNode)) (hd i64) (prev i64)
                         (acked (list dbt/DbRow)) (nseq-min i64)) -> OutboxState
     (if (null rows)
       (let* ((nseq0 (if (fx= prev 0) 1 (fx+ prev 1))) (nseq (if (fx> nseq-min nseq0) nseq-min nseq0)))
         (if (null acked) (make-outboxstate pbi nodes hd prev nseq (OUTBOX-MAX-PENDING) (map) (map) 1 1 (OUTBOX-MAX-DEDUP-HISTORY))
-          (load-acked-loop acked pbi nodes hd prev nseq (map) (map) 1 1)))
+          (load-ack acked pbi nodes hd prev nseq (map) (map) 1 1)))
       (let* ((vs (dbt/dbrow-vals (car rows))) (rest (cdr rows))
              (seq (val-i64 (at vs 0))) (oid (val-str (at vs 1)))
              (nx (if (null rest) 0 (val-i64 (at (dbt/dbrow-vals (car rest)) 0))))
              (op (make-outboxop seq oid (val-i64 (at vs 2)) (val-i64 (at vs 3)) (val-str (at vs 4)) (val-str (at vs 5)))))
-        (load-pend-loop rest (map-put pbi oid seq) (map-put nodes seq (make-pendnode op prev nx))
+        (load-pend rest (map-put pbi oid seq) (map-put nodes seq (make-pendnode op prev nx))
                         (if (fx= prev 0) seq hd) seq acked nseq-min))))
 
   ;; Build bounded acked dedup ring directly into maps, allocating the single final OutboxState at termination.
-  (def- load-acked-loop ((rows (list dbt/DbRow)) (pbi (!map str i64)) (nodes (!map i64 PendNode)) (hd i64) (tl i64)
-                         (nseq i64) (ad (map str i64)) (ao (map i64 str)) (ah i64) (at-idx i64)) -> OutboxState
+  (def- load-ack ((rows (list dbt/DbRow)) (pbi (!map str i64)) (nodes (!map i64 PendNode)) (hd i64) (tl i64)
+                         (nseq i64) (ad (!map str i64)) (ao (!map i64 str)) (ah i64) (at-idx i64)) -> OutboxState
     (if (null rows)
       (make-outboxstate pbi nodes hd tl nseq (OUTBOX-MAX-PENDING) ad ao ah at-idx (OUTBOX-MAX-DEDUP-HISTORY))
       (let* ((oid (val-str (at (dbt/dbrow-vals (car rows)) 1))) (ev? (fx>= (len ad) (OUTBOX-MAX-DEDUP-HISTORY)))
              (old (if ev? (map-get ao ah) nil))
-             (ad1 (if (null old) ad (map-del ad old))) (ao1 (if ev? (map-del ao ah) ao)))
-        (load-acked-loop (cdr rows) pbi nodes hd tl nseq (map-put ad1 oid at-idx) (map-put ao1 at-idx oid)
+             ((ad1 (!map str i64)) (if (null old) ad (map-del ad old))) ((ao1 (!map i64 str)) (if ev? (map-del ao ah) ao)))
+        (load-ack (cdr rows) pbi nodes hd tl nseq (map-put ad1 oid at-idx) (map-put ao1 at-idx oid)
                          (if ev? (fx+ ah 1) ah) (fx+ at-idx 1)))))
 
   ;; Reconstruct (OutboxState . sync-cursor) purely from a recovered db.store/DbSnap (monotonic next_seq + acked dedup).
@@ -257,5 +257,5 @@
     (let ((cpr (match (st/db-snap-get snap (CURSOR-TABLE-ID) 1)
                  ((res/Err _) (cons 1 ""))
                  ((res/Ok crow) (let ((vs (dbt/dbrow-vals crow))) (cons (fx+ (val-i64 (at vs 2)) 1) (val-str (at vs 1))))))))
-      (cons (load-pend-loop (st/db-snap-all-rows snap (OUTBOX-TABLE-ID)) (map) (map) 0 0
+      (cons (load-pend (st/db-snap-all-rows snap (OUTBOX-TABLE-ID)) (map) (map) 0 0
                             (st/db-snap-all-rows snap (ACKED-TABLE-ID)) (car cpr)) (cdr cpr)))))
