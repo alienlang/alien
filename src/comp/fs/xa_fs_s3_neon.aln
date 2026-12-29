@@ -34,7 +34,7 @@
   (case op
     (v128-i32x4->f32x4 '(v128-f32 v128-i32))
     ((v128-f32x4->i32x4 v128-f32x4->i32x4-raw) '(v128-i32 v128-f32))
-    ((v128-smmla-i8->i32 v128-smmla-i8mm v128-relaxed-dot-add-i8-i7->i32) '(v128-i32 v128-i32 v128-u8 v128-u8))
+    ((v128-smmla-i8->i32 v128-smmla-i8mm v128-relaxed-dot-add-i8-i7->i32 v128-relaxed-dot-i8x16-i7x16-add) '(v128-i32 v128-i32 v128-u8 v128-u8))
     (v128-relaxed-dot-i8-i7->i16 '(v128-i16 v128-u8 v128-u8))
     (v128-fma-f32 '(v128-f32 v128-f32 v128-f32 v128-f32))
     (v128-fma-f64 '(v128-f64 v128-f64 v128-f64 v128-f64))
@@ -46,6 +46,21 @@
      '(v128-i16 v128-u8))
     ((v128-bf16x4->f32x4 v128-f16x4->f32x4) '(v128-f32 v128-i16))
     ((v128-f32x4->bf16x4 v128-f32x4->f16x4) '(v128-i16 v128-f32))
+    (v128-i32x4-shuffle '(v128-i32 v128-i32 v128-i32 (imm 7) (imm 7) (imm 7) (imm 7)))
+    (v128-i64x2-shuffle '(v128-i64 v128-i64 v128-i64 (imm 3) (imm 3)))
+    (v128-i32x4-make '(v128-i32 i64 i64 i64 i64))
+    (v128-i64x2-make '(v128-i64 i64 i64))
+    (v128-any-true '(i64 v128-i32))
+    (v128-bitselect '(v128-i32 v128-i32 v128-i32 v128-i32))
+    (v128-andnot '(v128-i32 v128-i32 v128-i32))
+    (v128-i32x4-dot-i16x8 '(v128-i32 v128-i16 v128-i16))
+    (v128-i32x4-extadd-pairwise-i16x8 '(v128-i32 v128-i16))
+    (v128-i16x8-extadd-pairwise-i8x16 '(v128-i16 v128-u8))
+    (v128-pack-i16->i8 '(v128-u8 v128-i16 v128-i16))
+    (v128-pack-i32->u16 '(v128-i16 v128-i32 v128-i32))
+    ((v128-widen-lo-u16->u32 v128-widen-hi-u16->u32) '(v128-i32 v128-i16))
+    (v128-i32x4-trunc-sat-f32x4 '(v128-i32 v128-f32))
+    (load-v128-zero-64 '(v128-f32 v128-f32))
     (else (let ((row (xa-s3-nx-src-row op))) (if (null row) (xa-s3-neon-int-signature (xa-s3-nx-alias op)) (cons (nth 0 row) (nth 1 row)))))))
 
 ;; Recognize the new forms in both Typed Alien-S expansion and the FP/SIMD source audit.
@@ -58,14 +73,27 @@
     (xa-s3-neon-expand-args (cdr xs) (cdr tys) env fs op
       (cons (if (pairp (car tys)) (xa-v3-imm (car xs) (nth 1 (car tys)) op) (xa-v3-arg (car xs) (car tys) env fs op)) acc))))
 
+;; Expand one scalar `i64` operand of a constructor form.
+(def- xa-s3-neon-scalar-args (xs env fs op acc)
+  (if (null xs) (reverse acc)
+    (xa-s3-neon-scalar-args (cdr xs) env fs op (cons (xa-air-rt-s-expr (car xs) 'i64 env fs) acc))))
+
+;; Expand the scalar-constructor forms, which take `i64` operands rather than vectors.
+(def- xa-s3-neon-expand-scalars (x env fs op sig)
+  (if (not (fx= (xa-list-len x) (xa-list-len sig)))
+    (error (cat "Alien-S: wrong arity for " (str op)))
+    (cons (car sig) (cons 'vneon (cons op (xa-s3-neon-scalar-args (cdr x) env fs op nil))))))
+
 ;; Keep target selection in the routine lowerer, where the canonical target is available.
 (def xa-s3-neon-expand (x env fs)
-  (let* ((op (xa-s3-nx-alias (car x))) (sig (xa-s3-neon-signature op)) (row (xa-s3-nx-src-row op)) (n (xa-list-len sig)) (imm-p (not (null (nth 2 row)))))
+  (let* ((op (car x)) (aop (xa-s3-nx-alias op)) (sig (xa-s3-neon-signature aop)) (row (xa-s3-nx-src-row aop)) (n (xa-list-len sig)) (imm-p (not (null (nth 2 row)))))
     (cond
-      ((fx> (xa-s3-nx-chk-bit op) 0) (xa-s3-nx-expand-chk op (xa-list-len x) env))
+      ((eq op 'load-v128-zero-64) (xa-s3-load64-expand x env fs))
+      ((or (eq op 'v128-i32x4-make) (eq op 'v128-i64x2-make)) (xa-s3-neon-expand-scalars x env fs op sig))
+      ((fx> (xa-s3-nx-chk-bit aop) 0) (xa-s3-nx-expand-chk aop (xa-list-len x) env))
       ((not (fx= (xa-list-len x) (if imm-p (fx+ n 1) n))) (error (cat "Alien-S: wrong arity for " (str op))))
       (t (cons (car sig)
-           (cons 'vneon (cons (if imm-p (list op (xa-s3-nx-imm op (nth n x) (nth 2 row) (nth 3 row))) op)
+           (cons 'vneon (cons (if imm-p (list aop (xa-s3-nx-imm aop (nth n x) (nth 2 row) (nth 3 row))) aop)
                           (xa-s3-neon-expand-args (cdr x) (cdr sig) env fs op nil))))))))
 
 ;; Embed an already evaluated, typed AIR operand in a generated routine expression.
@@ -242,10 +270,136 @@
            (vxor (vneon v128-f32x4->i32x4-raw x)
                  (vbitcast (vec i32 4) (vgt x (vbitcast (vec f32 4) (vbcast (vec i32 4) 1325400063))))))))
 
+
+;; Select lane `k` of the `a`/`b` concatenation from four `i32` selectors, inserting into `acc`.
+(def- xa-s3-neon-shuf32 (a b s0 s1 s2 s3 k acc)
+  (if (fx= k 4) acc
+    (let ((s (cond ((fx= k 0) s0) ((fx= k 1) s1) ((fx= k 2) s2) (t s3))))
+      (xa-s3-neon-shuf32 a b s0 s1 s2 s3 (fx+ k 1)
+        (list 'vinsert '(vec i32 4) acc k (list 'sext 'i64 (list 'vget 'i32 (if (fx< s 4) a b) (fxand s 3))))))))
+
+;; Select lane `k` of two `i64` lanes viewed as four `i32` halves, inserting into `acc`.
+(def- xa-s3-neon-shuf64 (a b s0 s1 k acc)
+  (if (fx= k 4) acc
+    (let* ((s (if (fx< k 2) s0 s1)) (src (if (fx< s 2) a b))
+           (lane (fx+ (fx* (fxand s 1) 2) (fxand k 1))))
+      (xa-s3-neon-shuf64 a b s0 s1 (fx+ k 1)
+        (list 'vinsert '(vec i32 4) acc k (list 'sext 'i64 (list 'vget 'i32 (list 'vbitcast '(vec i32 4) src) lane)))))))
+
+;; Insert four `i64` scalars into a zero `i32` vector.
+(def- xa-s3-neon-make32 (a b c d k acc)
+  (if (fx= k 4) acc
+    (xa-s3-neon-make32 a b c d (fx+ k 1)
+      (list 'vinsert '(vec i32 4) acc k (cond ((fx= k 0) a) ((fx= k 1) b) ((fx= k 2) c) (t d))))))
+
+;; Low or high 32 bits of scalar `a` as an `i64` value for a `v.insert`.
+(def- xa-s3-neon-make-half (a hi-p) (list 'and (if hi-p (list 'shr a 32) a) 4294967295))
+
+;; Saturating clamp of an `i32` lane to `[0, 65535]` through `f32`, which represents these values exactly
+;; (every in-range integer is exact in `f32`).
+(def- xa-s3-neon-clamp-u16 (a)
+  (list 'vneon 'v128-f32x4->i32x4
+    (list 'vmin
+      (list 'vmax
+        (list 'vneon 'v128-i32x4->f32x4 a)
+        (list 'vbcast '(vec f32 4) 0.0))
+      (list 'vbcast '(vec f32 4) 65535.0))))
+
+;; One saturated unsigned 16-bit lane pair of `a` (already clamped) at i32 lane `k`: the low value from lane `k` and
+;; the high from lane `k + 1` of the same packed vector.
+(def- xa-s3-neon-pack-u16-pair (a k)
+  (list 'sext 'i64 (list 'or (list 'and (list 'vget 'i32 a k) 65535) (list 'shl (list 'and (list 'vget 'i32 a (+ k 1)) 65535) 16))))
+
+;; Pack `a`/`b` into eight unsigned 16 lanes through scalar halfword assembly.
+(def- xa-s3-neon-pack-u16 (a b k acc)
+  (if (fx= k 4) (list 'vbitcast '(vec i16 8) acc)
+    (xa-s3-neon-pack-u16 a b (fx+ k 1) (list 'vinsert '(vec i32 4) acc k (xa-s3-neon-pack-u16-pair (if (< k 2) a b) (if (< k 2) (fx* k 2) (fx* (- k 2) 2)))))))
+
+;; Saturating narrow of `i16` lanes to `i8` lanes: clamp each lane to `-128..127` with lane max/min, bias it by
+;; `+128` so it is inside the public packer's exact `[0, 255]` range, pack unsigned, then flip the top bit back.
+(def- xa-s3-neon-pack-s8 (a b)
+  (list 'vxor (list 'vpacku8
+      (list 'vneon 'v128-i16x8-add
+        (list 'vneon 'v128-i16x8-min
+          (list 'vneon 'v128-i16x8-max a (list 'vbcast '(vec i16 8) -128))
+          (list 'vbcast '(vec i16 8) 127))
+        (list 'vbcast '(vec i16 8) 128))
+      (list 'vneon 'v128-i16x8-add
+        (list 'vneon 'v128-i16x8-min
+          (list 'vneon 'v128-i16x8-max b (list 'vbcast '(vec i16 8) -128))
+          (list 'vbcast '(vec i16 8) 127))
+        (list 'vbcast '(vec i16 8) 128)))
+    (list 'vbcast '(vec i8 16) -128)))
+
+;; Truncating saturating `f32` to `i32` lane per lane as exact integer decomposition of the lane's bit pattern:
+;; freestanding AIR has no `ftrunc`, `cvtps2dq`/`cvttps2dq` round or return the `0x80000000` sentinel instead of
+;; saturating, so x86-64/AArch64 use this portable form while wasm32 emits the `i32x4.trunc_sat_f32x4_s`
+;; instruction. With sign `s`, exponent `e` and fraction `f`, the value is `(f | 2^23) * 2^(e-150)`; NaN
+;; (e=255, f/=0) gives 0, a shift of 8 or more saturates to the sign's bound (e=255 covers +/-inf), and smaller
+;; shifts are exact because the 24-bit significand shifts by at most 7. The result is an i64, the scalar form
+;; `v.insert` takes into a `vec i32 4` (as in `xa-s3-neon-shuf32`).
+(def- xa-s3-neon-trunc-lane (v k)
+  (list 'vneon-bind 'b (list 'and (list 'sext 'i64 (list 'vget 'i32 (list 'vbitcast '(vec i32 4) v) k)) 4294967295)
+    (list 'vneon-bind 'e (list 'and (list 'shr 'b 23) 255)
+      (list 'vneon-bind 'f (list 'and 'b 8388607)
+        (list 'vneon-bind 'sh (list '- 'e 150)
+          (list 'vneon-bind 'sig (list 'or 'f 8388608)
+            (list 'vneon-bind 'mag
+              (list 'select (list '>= 'sh 0) (list 'shl 'sig 'sh)
+                (list 'shr 'sig (list 'select (list '>= (list '- 0 'sh) 24) 24 (list '- 0 'sh))))
+              (list 'select (list 'and (list '== 'e 255) (list '!= 'f 0)) 0
+                (list 'select (list '>= 'sh 8)
+                  (list 'select (list '!= (list 'and 'b 2147483648) 0) -2147483648 2147483647)
+                  (list 'select (list '!= (list 'and 'b 2147483648) 0) (list '- 0 'mag) 'mag))))))))))
+
+;; Assemble the four truncated lanes into an `i32` vector.
+(def- xa-s3-neon-trunc-sat (v k acc)
+  (if (fx= k 4) acc
+    (xa-s3-neon-trunc-sat v (fx+ k 1) (list 'vinsert '(vec i32 4) acc k (xa-s3-neon-trunc-lane v k)))))
+
 ;; Use ordinary scalar and vector AIR to implement the parts without a native lowering.
 (def- xa-s3-neon-portable (op vals)
   (let ((v (xa-s3-neon-value (car vals))) (zero '(vzero (vec i32 4))))
     (case op
+      (v128-i32x4-shuffle (xa-s3-neon-shuf32 v (xa-s3-neon-value (nth 1 vals))
+                            (xa-air-v-op-arg1 (car (nth 2 vals))) (xa-air-v-op-arg1 (car (nth 3 vals)))
+                            (xa-air-v-op-arg1 (car (nth 4 vals))) (xa-air-v-op-arg1 (car (nth 5 vals))) 0 zero))
+      (v128-i64x2-shuffle (list 'vbitcast '(vec i64 2)
+                          (xa-s3-neon-shuf64 v (xa-s3-neon-value (nth 1 vals))
+                            (xa-air-v-op-arg1 (car (nth 2 vals))) (xa-air-v-op-arg1 (car (nth 3 vals))) 0 '(vzero (vec i32 4)))))
+      (v128-i32x4-make (xa-s3-neon-make32 (xa-s3-neon-value (car vals)) (xa-s3-neon-value (nth 1 vals))
+                          (xa-s3-neon-value (nth 2 vals)) (xa-s3-neon-value (nth 3 vals)) 0 zero))
+      (v128-i64x2-make (list 'vbitcast '(vec i64 2)
+                       (xa-s3-neon-make32 (xa-s3-neon-make-half (xa-s3-neon-value (car vals)) nil)
+                                          (xa-s3-neon-make-half (xa-s3-neon-value (car vals)) t)
+                                          (xa-s3-neon-make-half (xa-s3-neon-value (nth 1 vals)) nil)
+                                          (xa-s3-neon-make-half (xa-s3-neon-value (nth 1 vals)) t) 0 '(vzero (vec i32 4)))))
+      (v128-any-true (list 'select
+                     (list '== (list 'or (xa-s3-neon-lane 'i32 v 0) (xa-s3-neon-lane 'i32 v 1)
+                                      (xa-s3-neon-lane 'i32 v 2) (xa-s3-neon-lane 'i32 v 3)) 0) 0 1))
+      (v128-bitselect
+       (let ((m (xa-s3-neon-value (nth 2 vals))) (ones (list 'vbcast '(vec i32 4) -1)))
+         (list 'vor (list 'vand v m) (list 'vand (xa-s3-neon-value (nth 1 vals)) (list 'vxor m ones)))))
+      (v128-andnot (list 'vand v (list 'vxor (xa-s3-neon-value (nth 1 vals)) (list 'vbcast '(vec i32 4) -1))))
+      (v128-i32x4-dot-i16x8 (list 'vneon 'v128-i32x4-addp
+                              (list 'vmulllo '(vec i32 4) v (xa-s3-neon-value (nth 1 vals)))
+                              (list 'vmullhi '(vec i32 4) v (xa-s3-neon-value (nth 1 vals)))))
+      (v128-i32x4-extadd-pairwise-i16x8 (xa-s3-neon-pair-sums (list 'vneon 'v128-widen-lo-i16->i32 v) (list 'vneon 'v128-widen-hi-i16->i32 v)))
+      (v128-i16x8-extadd-pairwise-i8x16
+       (list 'vpacks16
+         (xa-s3-neon-pair-sums (list 'vneon 'v128-widen-lo-i16->i32 (list 'vneon 'v128-widen-lo-i8->i16 v))
+                                (list 'vneon 'v128-widen-hi-i16->i32 (list 'vneon 'v128-widen-lo-i8->i16 v)))
+         (xa-s3-neon-pair-sums (list 'vneon 'v128-widen-lo-i16->i32 (list 'vneon 'v128-widen-hi-i8->i16 v))
+                                (list 'vneon 'v128-widen-hi-i16->i32 (list 'vneon 'v128-widen-hi-i8->i16 v)))))
+      (v128-pack-i16->i8 (xa-s3-neon-pack-s8 v (xa-s3-neon-value (nth 1 vals))))
+      ;; Bind each clamped operand once: splicing the clamp tree into every lane pair would recompute it
+      ;; once per pair (8 copies of the clamp), so the packer reads the bound symbols instead.
+      (v128-pack-i32->u16 (list 'vneon-bind 'ca (xa-s3-neon-clamp-u16 v)
+                         (list 'vneon-bind 'cb (xa-s3-neon-clamp-u16 (xa-s3-neon-value (nth 1 vals)))
+                           (xa-s3-neon-pack-u16 'ca 'cb 0 zero))))
+      (v128-widen-lo-u16->u32 (xa-s3-neon-unpack 'vunpacklo '(vec i32 4) v '(vzero (vec i16 8))))
+      (v128-widen-hi-u16->u32 (xa-s3-neon-unpack 'vunpackhi '(vec i32 4) v '(vzero (vec i16 8))))
+      (v128-i32x4-trunc-sat-f32x4 (xa-s3-neon-trunc-sat v 0 '(vzero (vec i32 4))))
       ((v128-fma-f32 v128-fma-f64)
        (list 'vadd v (list 'vmul (xa-s3-neon-value (nth 1 vals)) (xa-s3-neon-value (nth 2 vals)))))
       (v128-udot-u8->i32
@@ -308,16 +462,40 @@
       ((and (eq tgt 'x64) (or (equal base "min") (equal base "max"))) nil)
       (t (cons (cond ((equal base "eq") "v.cmpeq") ((equal base "gt") "v.cmpgt") (t (cat "v." base))) lt-p)))))
 
+
+;; Wasm32 SIMD128 `v.neon` kind of a ML-mobile completion op, or nil when `tgt` needs the portable form.
+(def- xa-s3-neon-ml-wasm-kind (op)
+  (case op
+    (v128-i32x4-dot-i16x8 "dot.i16") (v128-any-true "any")
+    (v128-i32x4-extadd-pairwise-i16x8 "extadd.w") (v128-i16x8-extadd-pairwise-i8x16 "extadd.h")
+    (v128-andnot "andnot") (v128-bitselect "bitselect") (v128-pack-i16->i8 "pack.s8")
+    (v128-pack-i32->u16 "pack.u16")
+    (v128-widen-lo-u16->u32 "extend.lo.u16")
+    (v128-widen-hi-u16->u32 "extend.hi.u16") (else nil)))
+
+;; AIR operands of a ML-mobile completion op under its Wasm32 kind, in source order.
+(def- xa-s3-neon-ml-wasm-args (op vals)
+  (cond
+    ((eq op 'v128-bitselect) (list (car (car vals)) (car (nth 1 vals)) (car (nth 2 vals))))
+    ((or (eq op 'v128-any-true) (eq op 'v128-i32x4-extadd-pairwise-i16x8)
+         (eq op 'v128-i16x8-extadd-pairwise-i8x16) (eq op 'v128-widen-lo-u16->u32) (eq op 'v128-widen-hi-u16->u32))
+     (list (car (car vals))))
+    (t (list (car (car vals)) (car (nth 1 vals))))))
+
 ;; Lower an integer lane operation or lane conversion that `tgt` has as one AIR operation, or return nil.
 (def- xa-s3-neon-lane-op (op vals ty tgt st)
   (let* ((a (car (car vals))) (b (car (nth 1 vals)))
          (cvt (case op (v128-i32x4->f32x4 "s32.f32") (v128-f32x4->i32x4-raw "f32.s32")
-                       (v128-f32x4->i32x4 (if (eq tgt 'x64) nil "f32.s32")) (else nil)))
-         (n (if (null cvt) (xa-s3-neon-int-native op (car (xa-s3-neon-signature op)) tgt) nil)))
+                       (v128-f32x4->i32x4 (if (eq tgt 'x64) nil "f32.s32"))
+                       (v128-i32x4-trunc-sat-f32x4 (if (eq tgt 'w32) "f32.s32.trunc" nil)) (else nil)))
+         (ml (cond ((eq tgt 'w32) (xa-s3-neon-ml-wasm-kind op)) (t nil)))
+         (n (if (and (null cvt) (null ml)) (xa-s3-neon-int-native op (car (xa-s3-neon-signature op)) tgt) nil)))
     (cond
       ((not (null cvt)) (xa-air-rt-emit1 "ne_" ty "v.neon" (list (list 'imm-sym cvt) a) st))
+      ((not (null ml))
+       (xa-air-rt-emit1 "ne_" ty "v.neon" (cons (list 'imm-sym ml) (xa-s3-neon-ml-wasm-args op vals)) st))
       ((and (eq tgt 'w32) (eq op 'v128-relaxed-dot-i8-i7->i16)) (xa-air-rt-emit1 "ne_" ty "v.neon" (list '(imm-sym "rdot.i16") a b) st))
-      ((and (eq tgt 'w32) (eq op 'v128-relaxed-dot-add-i8-i7->i32))
+      ((and (eq tgt 'w32) (or (eq op 'v128-relaxed-dot-add-i8-i7->i32) (eq op 'v128-relaxed-dot-i8x16-i7x16-add)))
        (xa-air-rt-emit1 "ne_" ty "v.neon" (list '(imm-sym "rdot.i32") a b (car (nth 2 vals))) st))
       ((null n) nil)
       (t (let ((x (if (cdr n) b a)) (y (if (cdr n) a b)))
@@ -394,7 +572,18 @@
     ((equal kind "rdot.i16") '((vec "i16" 8) (vec "i8" 16) (vec "i8" 16)))
     ((equal kind "s32.f32") '((vec "f32" 4) (vec "i32" 4)))
     ((equal kind "f32.s32") '((vec "i32" 4) (vec "f32" 4)))
+    ((equal kind "f32.s32.trunc") '((vec "i32" 4) (vec "f32" 4)))
     ((equal kind "addp.i32") '((vec "i32" 4) (vec "i32" 4) (vec "i32" 4)))
+    ((equal kind "dot.i16") '((vec "i32" 4) (vec "i16" 8) (vec "i16" 8)))
+    ((equal kind "any") '("i64" (vec "i32" 4)))
+    ((equal kind "andnot") '((vec "i32" 4) (vec "i32" 4) (vec "i32" 4)))
+    ((equal kind "bitselect") '((vec "i32" 4) (vec "i32" 4) (vec "i32" 4) (vec "i32" 4)))
+    ((equal kind "pack.s8") '((vec "i8" 16) (vec "i16" 8) (vec "i16" 8)))
+    ((equal kind "pack.u16") '((vec "i16" 8) (vec "i32" 4) (vec "i32" 4)))
+    ((equal kind "extadd.w") '((vec "i32" 4) (vec "i16" 8)))
+    ((equal kind "extadd.h") '((vec "i16" 8) (vec "i8" 16)))
+    ((equal kind "extend.lo.u16") '((vec "i32" 4) (vec "i16" 8)))
+    ((equal kind "extend.hi.u16") '((vec "i32" 4) (vec "i16" 8)))
     ((xa-set-has kind " shl.i16 ashr.i16 lshr.i16 ") '((vec "i16" 8) (vec "i16" 8) (imm 0 15)))
     ((xa-set-has kind " shl.i32 ashr.i32 lshr.i32 ") '((vec "i32" 4) (vec "i32" 4) (imm 0 31)))
     ((equal kind "ugt.i8") '((vec "i8" 16) (vec "i8" 16) (vec "i8" 16)))
@@ -506,7 +695,9 @@
   (xa-be-wasm-str-case kind
     ("ugt.i8" 40) ("ugt.i16" 50) ("ugt.i32" 60) ("umin.i16" 151) ("umax.i16" 153) ("umin.i32" 183) ("umax.i32" 185)
     ("shl.i16" 139) ("ashr.i16" 140) ("lshr.i16" 141) ("shl.i32" 171) ("ashr.i32" 172) ("lshr.i32" 173)
-    ("s32.f32" 250) ("f32.s32" 248) ("rdot.i16" 274) ("rdot.i32" 275)
+    ("s32.f32" 250) ("f32.s32" 248) ("rdot.i16" 274) ("rdot.i32" 275) ("f32.s32.trunc" 248)
+    ("dot.i16" 186) ("any" 83) ("andnot" 79) ("bitselect" 82) ("pack.s8" 101)
+    ("pack.u16" 134) ("extadd.w" 126) ("extadd.h" 124) ("extend.lo.u16" 169) ("extend.hi.u16" 170)
     (else (error (cat "freestanding wasm32-none: no instruction for v.neon " kind)))))
 
 ;; Lower one `v.neon` operation. `i32x4.relaxed_dot_i8x16_i7x16_add_s` takes its accumulator last.
@@ -518,8 +709,12 @@
            (a2 (cond ((null b) (if (equal kind "f32.s32") (xa-obj-wasm-simd 106 a1) a1))
                      ((eq (xa-air-v-op-tag b) 'imm-i) (xa-obj-wasm-i32-const (xa-air-v-op-arg1 b) a1))
                      (t (xa-fs-wasm-push-op b 123 fx a1))))
-           (a3 (if rot (xa-fs-wasm-push-op (nth 1 args) 123 fx a2) a2)))
-      (xa-fs-wasm-set-dst d0 123 fx (xa-obj-wasm-simd code a3)))))
+           (a3 (cond (rot (xa-fs-wasm-push-op (nth 1 args) 123 fx a2))
+                     ((equal kind "bitselect") (xa-fs-wasm-push-op (nth 3 args) 123 fx a2))
+                     (t a2))))
+      (if (equal kind "any")
+        (xa-fs-wasm-set-dst d0 126 fx (cons 173 (xa-obj-wasm-simd code a3)))
+        (xa-fs-wasm-set-dst d0 123 fx (xa-obj-wasm-simd code a3))))))
 
 ;; x86-64 immediates above 255 select SSE2 forms that share an instruction shape with an immediate-operand opcode, so
 ;; every register table that knows the opcode stays exact. `221` (`shufps d, s, imm`) with `256 + opc` is `66 0F opc`,
@@ -646,7 +841,7 @@
     ((null stk) nil)
     ((pairp (car stk)) (xa-s3-neon-gate-scan (cons (car (car stk)) (cons (cdr (car stk)) (cdr stk)))))
     ((case (car stk)
-       ((i8mm wasm-relaxed-simd v128-smmla-i8->i32 v128-smmla-i8mm v128-f32x4->i32x4-raw v128-relaxed-dot-i8-i7->i16 v128-relaxed-dot-add-i8-i7->i32) t)
+       ((i8mm wasm-relaxed-simd v128-smmla-i8->i32 v128-smmla-i8mm v128-f32x4->i32x4-raw v128-relaxed-dot-i8-i7->i16 v128-relaxed-dot-add-i8-i7->i32 v128-relaxed-dot-i8x16-i7x16-add) t)
        (else nil)) t)
     (t (xa-s3-neon-gate-scan (cdr stk)))))
 
@@ -686,7 +881,7 @@
     (case x
       (v128-smmla-i8->i32 (if (xa-air-rt-in-list-p 'i8mm feats) 'v128-smmla-i8mm x))
       ((v128-smmla-i8mm v128-f32x4->i32x4-raw) (error (cat "Alien-S: unsupported operation " (str x))))
-      ((v128-relaxed-dot-i8-i7->i16 v128-relaxed-dot-add-i8-i7->i32)
+      ((v128-relaxed-dot-i8-i7->i16 v128-relaxed-dot-add-i8-i7->i32 v128-relaxed-dot-i8x16-i7x16-add)
        (cond ((not wasm-p) (error (cat "Alien-S: " (str x) " requires wasm32-none")))
              ((xa-air-rt-in-list-p 'relaxed feats) x)
              (t (error (cat "Alien-S: " (str x) " requires --wasm-relaxed-simd")))))
@@ -722,6 +917,108 @@
                (xa-be-a64-e4 (if unsigned 'v-umull2-h8 'v-smull2-h8) q1 ra rb) (xa-be-a64-e3 pair-mn rc q1)))
          (s3 (if in-dst s2 (xa-be-a64-v-put dst rc fr s2))))
     (if tight (->> s3 (xa-be-a64-e5 'ldp-q-off q0 q1 31 0) (xa-be-a64-e4 'add-i 31 31 32)) s3)))
+
+;;; ============================================================================
+;;; 1b. Partial 64-bit vector memory
+;;; ============================================================================
+;;; `(load-v128-zero-64 buf idx)` reads the 8 little-endian bytes at element index `idx` into the low two `f32` lanes of
+;;; a zero vector (so lane 0 gets the bytes at `idx..idx+3`); `(put-v128-store64-lane! buf idx v)` stores the low 64
+;;; bits of `v` (lanes 0..1) back at `buf[idx]`. A `(slice T)` buffer indexes by element; a `(ptr T)` buffer indexes in
+;;; elements of `T` as well, so its byte offset is `idx * size(T)` -- matching `load-v128`/`put-v128!`. The whole 8-byte
+;;; range is bounds-checked before any store (fail closed on a partial range: nothing is written when the index is
+;;; negative or trailing), and the index expression is evaluated exactly once into a temporary. `T` is `u8` or `f32`.
+
+;; Element byte size of a `(slice|ptr u8|f32)` binding for the 64-bit memory forms.
+(def- xa-s3-load64-scale (b ptr-p)
+  (let ((elem (if ptr-p (nth 4 b) (xa-air-rt-s-slice-elem b))))
+    (if (or (eq elem 'u8) (eq elem 'f32)) (if (eq elem 'f32) 4 1)
+      (error "Alien-S: load-v128-zero-64/put-v128-store64-lane! requires (slice|ptr u8|f32)"))))
+
+;; Span (in elements of `scale` bytes) and overflow-safe largest starting index of one 64-bit access: the byte offset
+;; `idx * scale` and `+ 8` stay below 2^63, matching the whole-vector bound (2^60 elements of 8 bytes).
+(def- xa-s3-load64-span (scale) (/ 8 scale))
+(def- xa-s3-load64-max-ix (scale) (- 1152921504606846976 (xa-s3-load64-span scale)))
+
+;; Combine two `f32` sources into lanes 0 and 1 of a zero vector; used by both load forms below.
+(def- xa-s3-load64-from-two (lo hi)
+  (list 'vinsert '(vec f32 4) (list 'vinsert '(vec f32 4) '(vzero (vec f32 4)) 0 lo) 1 hi))
+
+;; Expand `(load-v128-zero-64 buf idx)`: the slice form loads two `f32` lanes via `xa-s-load-fp`, and the pointer
+;; form is one unaligned 8-byte load (`xa-s-ptr-load-v12864`, guarded before scaling), all under one `vneon-bind` of
+;; the index so it evaluates exactly once.
+(def xa-s3-load64-expand (x env fs)
+  (if (not (fx= (xa-list-len x) 3)) (error "Alien-S: load-v128-zero-64 expects (load-v128-zero-64 buffer index)")
+    (let* ((b (xa-air-rt-s-binding (nth 1 x) env)) (ptr-p (and (pairp b) (eq (car b) 'ptr)))
+           (_ok (if (and (pairp b) (not (eq (car b) 'const-table))) t (error "Alien-S: load-v128-zero-64 expects a slice or pointer")))
+           (scale (xa-s3-load64-scale b ptr-p))
+           (idx (xa-air-rt-s-expr (nth 2 x) 'i64 env fs)))
+      (cons 'v128-f32
+        (list 'vneon-bind 'i idx
+          (cond
+            ((not ptr-p)
+             (xa-s3-load64-from-two
+               (list 'xa-s-load-fp "f32" scale 'both (nth 0 b) (nth 1 b) 'i)
+               (list 'xa-s-load-fp "f32" scale 'both (nth 0 b) (nth 1 b) (list '+ 'i (/ 4 scale)))))
+            (t
+             ;; One unaligned 8-byte load: the byte index is formed inside `xa-s3-ptr-load64-rt`,
+             ;; which guards the element index `i` against the overflow-safe largest index before
+             ;; scaling it by 4 (check before shifting, exactly as the store form does).
+             (list 'vneon-bind 'w (list 'xa-s-ptr-load-v12864 scale (nth 1 b) (nth 3 b) 'i)
+               (list 'vbitcast '(vec f32 4)
+                 (list 'vinsert '(vec i32 4)
+                   (list 'vinsert '(vec i32 4) '(vzero (vec i32 4)) 0 (list 'and 'w 4294967295))
+                   1 (list 'and (list 'shr 'w 32) 4294967295)))))))))))
+
+;; Expand `(put-v128-store64-lane! buf idx v)`: store the low 64 bits of `v` at `buf[idx]`.
+(def xa-s3-store64-expand (x env fs brk)
+  (if (not (fx= (xa-list-len x) 4)) (error "Alien-S: put-v128-store64-lane! expects (put-v128-store64-lane! buffer index value)")
+    (let* ((b (xa-air-rt-s-binding (nth 1 x) env)) (ptr-p (and (pairp b) (eq (car b) 'ptr)))
+           (_ok (if (and (pairp b) (not (eq (car b) 'const-table))) t (error "Alien-S: put-v128-store64-lane! expects a mutable slice or pointer")))
+           (elem (if ptr-p (nth 4 b) (xa-air-rt-s-slice-elem b)))
+           (_eok (if (or (eq elem 'u8) (eq elem 'f32)) t (error "Alien-S: put-v128-store64-lane! requires (slice|ptr u8|f32 mut)")))
+           (_m (if (nth 2 b) t (error "Alien-S: put-v128-store64-lane! requires a mutable slice or pointer")))
+           (scale (if (eq elem 'f32) 4 1))
+           (idx (xa-air-rt-s-expr (nth 2 x) 'i64 env fs))
+           (val (xa-v3-arg (nth 3 x) 'v128-f32 env fs 'put-v128-store64-lane!)))
+      (list (if ptr-p (list 'xa-s-ptr-put-v12864 scale (nth 1 b) (nth 3 b) idx val)
+                             (list 'xa-s-put-v12864 scale 'both (nth 0 b) (nth 1 b) idx val)) fs nil brk))))
+
+;; Guard the full 8-byte range of a slice store before any store: a negative or trailing index traps with zero bytes
+;; written, matching `put-v128!` (which guards the whole vector). The per-store guards then pass.
+(def xa-s3-store64-rt (scale mode ptr len idx val st)
+  (let* ((span (xa-s3-load64-span scale))
+         (stg (xa-air-rt-s-guarded (xa-air-rt-s-idx-specs mode len idx span) st))
+         (e0 (xa-air-rt-emit1 "s6a_" "f32" "v.extract" (list (xa-air-top "f32") val (xa-air-iop 0)) stg))
+         (e1 (xa-air-rt-emit1 "s6b_" "f32" "v.extract" (list (xa-air-top "f32") val (xa-air-iop 1)) (cdr e0)))
+         (ia (xa-air-rt-emit1 "s6i_" "i64" "l.add" (list idx (xa-air-iop (/ 4 scale))) (cdr e1))))
+    (xa-air-rt-s-put-fp "f32" scale mode ptr len idx (car (car e0))
+      (xa-air-rt-s-put-fp "f32" scale mode ptr len (car (car ia)) (car (car e1)) (cdr ia)))))
+
+;; Guard the full range of a pointer load before any load, with the same overflow-safe largest index as the pointer
+;; store below: null base traps, and `idx` past that largest index traps instead of wrapping the address. The element
+;; index is checked before it is scaled to a byte index, so a huge `f32` index cannot wrap to a small byte offset.
+(def xa-s3-ptr-load64-rt (scale ptr base idx st)
+  (let* ((stg (xa-air-rt-s-guarded (list (list "l.eq" base (xa-air-iop 0)) (list "l.ugt" idx (xa-air-iop (xa-s3-load64-max-ix scale)))) st))
+         (bi (if (= scale 1) (cons (cons idx "i64") stg)
+                 (xa-air-rt-emit1 "s6i_" "i64" "l.shl" (list idx (xa-air-iop 2)) stg))))
+    (xa-air-rt-s-ptr-load-w8 ptr base (car (car bi)) (cdr bi))))
+
+;; Guard the full range of a pointer store before any store: null base traps, and `idx` past the overflow-safe largest
+;; index traps instead of wrapping the address (the pointer form has no length). The guarded store is one unaligned
+;; 8-byte store of the two lanes composed as an i64 (byte index `idx` for `u8`, `4 * idx` for `f32`).
+(def xa-s3-ptr-store64-rt (scale ptr base idx val st)
+  (let* ((stg (xa-air-rt-s-guarded (list (list "l.eq" base (xa-air-iop 0)) (list "l.ugt" idx (xa-air-iop (xa-s3-load64-max-ix scale)))) st))
+         (e0 (xa-air-rt-emit1 "s6a_" "f32" "v.extract" (list (xa-air-top "f32") val (xa-air-iop 0)) stg))
+         (e1 (xa-air-rt-emit1 "s6b_" "f32" "v.extract" (list (xa-air-top "f32") val (xa-air-iop 1)) (cdr e0)))
+         (b0 (xa-air-rt-emit1 "s6v_" "i32" "l.bitcast" (list (xa-air-top "i32") (car (car e0))) (cdr e1)))
+         (b1 (xa-air-rt-emit1 "s6w_" "i32" "l.bitcast" (list (xa-air-top "i32") (car (car e1))) (cdr b0)))
+         (z0 (xa-air-rt-emit1 "s6z_" "i64" "l.zext" (list (xa-air-top "i64") (car (car b0))) (cdr b1)))
+         (z1 (xa-air-rt-emit1 "s6x_" "i64" "l.zext" (list (xa-air-top "i64") (car (car b1))) (cdr z0)))
+         (h1 (xa-air-rt-emit1 "s6h_" "i64" "l.shl" (list (car (car z1)) (xa-air-iop 32)) (cdr z1)))
+         (v (xa-air-rt-emit1 "s6o_" "i64" "l.or" (list (car (car z0)) (car (car h1))) (cdr h1)))
+         (bi (if (= scale 1) (cons (cons idx "i64") (cdr v))
+                 (xa-air-rt-emit1 "s6i_" "i64" "l.shl" (list idx (xa-air-iop 2)) (cdr v)))))
+    (xa-air-rt-s-ptr-put-w8 ptr base (car (car bi)) (car (car v)) (cdr bi))))
 
 ;;; ============================================================================
 ;;; 2. AArch64 Pairwise, Shift, Multiply-Accumulate & Lane Operations

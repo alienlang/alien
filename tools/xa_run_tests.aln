@@ -1639,6 +1639,7 @@
     (xrt-cmd-job "alien-s-native-f32" "" (xrt-aln-script repo "tests/multi_target/freestanding/alien_s_native_f32_test.aln" nil) env wd 180)
     (xrt-cmd-job "alien-s-neon-ml" "" (xrt-aln-script repo "tests/multi_target/alien_s/als_neon_bf16_simd_test.aln" nil) env wd 180)
     (xrt-cmd-job "alien-s-neon-v2" "" (xrt-aln-script repo "tests/multi_target/alien_s/als_neon_v2_test.aln" nil) env wd 180)
+    (xrt-cmd-job "alien-s-v128-ml-ops" "" (xrt-aln-script repo "tests/multi_target/alien_s/als_v128_ml_ops_test.aln" nil) env wd 180)
     (xrt-cmd-job "alien-s-s3-v128-licm" "" (xrt-aln-script repo "tests/multi_target/alien_s_s3_v128_licm_test.aln" nil) env wd 180)
     (xrt-cmd-job "alien-s-v512" "" (xrt-aln-script repo "tests/multi_target/alien_s/als_v512_simd_test.aln" nil) env wd 180)
     (xrt-cmd-job "alien-s-v512-bf16" "" (xrt-aln-script repo "tests/multi_target/alien_s/als_v512_bf16_test.aln" nil) env wd 180)

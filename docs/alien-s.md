@@ -1251,6 +1251,26 @@ Both freestanding bare-metal compilation and direct mechanized Lean 4 extraction
         `(v128-relaxed-dot-i8-i7->i16 a b)` and `(v128-relaxed-dot-add-i8-i7->i32 acc a b)`. The result is
         engine-dependent when a byte of `b` has its top bit set. The object records the `relaxed-simd` feature, and a
         leaf with `(attrs wasm-relaxed-simd)` does not compile without the flag.
+      - ML-mobile completion ops, on every target: `(v128-i32x4-shuffle a b s0 s1 s2 s3)` and
+        `(v128-i64x2-shuffle a b s0 s1)` permute lanes with compile-time selectors: lane `j` of the result is lane
+        `sj` of the 8-lane `a`-then-`b` concatenation (`s0`..`s3` each `0..7`; the `i64x2` selectors each `0..3`);
+        `(v128-i32x4-make x0 x1 x2 x3)` and `(v128-i64x2-make x0 x1)` build vectors from scalars;
+        `(v128-any-true a)` returns one when any lane is non-zero; `(v128-bitselect a b m)` selects *per bit*,
+        computing `(a & m) | (b & ~m)`; `(v128-andnot a b)` computes `a & ~b`;
+        `(v128-i32x4-dot-i16x8 a b)` dots adjacent *signed* `i16` pairs;
+        `(v128-i32x4-extadd-pairwise-i16x8 a)` (signed) and `(v128-i16x8-extadd-pairwise-i8x16 a)` (signed)
+        extend and add adjacent pairs; `(v128-pack-i16->i8 a b)` saturating-narrows `i16` to signed `i8`, and
+        `(v128-pack-i32->u16 a b)` saturating-narrows `i32` to unsigned `u16`; `v128-widen-{lo,hi}-u16->u32`
+        zero-extends halves; `(v128-i32x4-trunc-sat-f32x4 a)` saturating-truncates `f32` toward zero to `i32`
+        (NaN to 0, out-of-range to the nearest `i32` extreme). Partial 64-bit memory uses `load-v128-zero-64`
+        and `put-v128-store64-lane!`, which accept `(slice u8)`, `(slice f32)`, `(ptr u8)` and `(ptr f32)` buffers
+        (the store also requires a mutable buffer, `(slice T mut)` or `(ptr T mut)`), index by element, and check
+        the full 8-byte range before any load or store: a null pointer base, a negative element index, or an
+        element index above the overflow-safe largest index (`2^60 - 8/size(T)`, so the scaled byte offset plus 8
+        stays below `2^60`) traps with no bytes read or written. The element index is checked before it is scaled
+        to bytes, so a huge index cannot wrap to a small offset. `load-v128-zero-64` zeroes the upper 64 bits
+        (lanes 2..3); `put-v128-store64-lane!` stores only the low 64 bits (lanes 0..1). The relaxed alias
+        `(v128-relaxed-dot-i8x16-i7x16-add acc a b)` requires `--wasm-relaxed-simd` on `wasm32-none`.
       - Integer lanes: `v128-<i8x16|i16x8|i32x4>-<add|sub|min|max|eq|gt|lt>`,
         `v128-<i16x8|i32x4>-<mul|shl|ashr|lshr>`, `v128-i32x4-addp`, unsigned `v128-<u8x16|u16x8|u32x4>-<gt|lt>` and
         `v128-<u16x8|u32x4>-<min|max>`. Arithmetic wraps, comparisons give all-ones or all-zeros lanes, and a shift
