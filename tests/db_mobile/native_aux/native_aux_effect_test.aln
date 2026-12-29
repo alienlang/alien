@@ -113,9 +113,16 @@
       (cat "vec/export-commit-fail " engine commit " => -16 reserved=0")
       (cat "vec/export-short " engine " close-fd(12) => -2 reserved=0"))))
 
+;; Exactly one callback for each valid pair, with its trimmed bytes and unchanged generation.
+(def- expected-hints () -> (list str)
+  (list "hint/plain hint(2:ok,3:q:1,-42) => 0" "hint/trimmed hint(2:ok,3:q:1,-42) => 0"
+        "hint/no-store => -1" "hint/no-tag => -1"
+        "hint/empty-store-prefix => -1" "hint/empty-tag-prefix => -1"))
+
 ;; Match the case driver's order on both targets.
 (def- expected () -> (list str)
-  (append (expected-sync) (append (expected-mapping) (append (expected-heap) (expected-export)))))
+  (append (expected-hints)
+          (append (expected-sync) (append (expected-mapping) (append (expected-heap) (expected-export))))))
 
 ;; Point at the first missing, unexpected or reordered trace line.
 (def- compare-trace ((want (list str)) (got (list str))) -> bool !io

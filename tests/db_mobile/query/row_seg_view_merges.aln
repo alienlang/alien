@@ -90,7 +90,7 @@
                       (equal (vv/vblkresult-corrupt-id hit) (rsv/rowsegview-id (lazy-view z)))))
          (:check (vv/vv-cache-block-verified-p vw (vv/vblkresult-vcache hit) 2)))
         (and (not (vv/vv-cache-block-verified-p vw (vv/vblkresult-vcache hit) 3))
-             (merge-to-boundary-ok) (columns-ok) (skip-limit-ok) (delta-keys-ok)))))
+             (merge-to-boundary-ok) (columns-ok) (key-last-ok) (skip-limit-ok) (delta-keys-ok)))))
 
   ;; Row 1 ends exactly at the end of block 0. A merge that hides row 2 must not touch the damaged block 1.
   (def- merge-to-boundary-ok () -> bool
@@ -185,6 +185,28 @@
            (refused-p 4 (dbt/DbText "ab") 0 "") (refused-p 5 (dbt/DbBytes "ab") 0 "")
            (kept-p 4 (dbt/DbBytes "abcd")) (refused-p 4 (dbt/DbBytes "abcde") 0 "")
            (kept-p 5 (dbt/DbText "abcd")) (refused-p 5 (dbt/DbText "abcde") 0 ""))))
+
+  ;; Bulk-copy a row with the key in its last column. A signaling NaN or a mismatched stored key is
+  ;; corruption.
+  (def- key-last-ok () -> bool
+    (let* ((cols (list (col "score" 'f64 nil) (col "id" 'i64 nil)))
+           (u (val/col-limit-none))
+           (tbl (val/make-mobiletable (dbt/make-tableschema 1 "scores" 1 "id" cols nil 'local)
+                                      (vec 1 2) (vec u u) (val/SyncLocal) nil 0))
+           (adsc (adsc-of tbl))
+           (pay (v2-of adsc 1 (list (dbt/make-dbrow 7 (vec (dbt/DbReal 1.0) (dbt/DbInt 7))))))
+           (dir (bytes-u32-at pay 12))
+           (data (bytes-u32-at pay (bytes-u32-at pay (fx+ dir 16)))))
+      (check-steps
+        (((res/Ok good) (rsv/row-seg-open-view pay))
+         ((res/Ok snan) (rsv/row-seg-open-view (patch pay (fx+ data 3) (u32s (list 1 2146435072)))))
+         ((res/Ok wrong) (rsv/row-seg-open-view (patch pay (fx+ data 12) (bytes-u32 8)))))
+        (let ((merge (lambda ((view rsv/RowSegView)) -> (res/Result str cd/CodecErr)
+                       (rsv/row-seg-encode-merged adsc
+                                                  (list (rsv/make-rowsegsrc 1 view (map) (map)))))))
+          (and (ok= (merge good) pay)
+               (bad-record-p (merge snan))
+               (bad-record-p (merge wrong)))))))
 
   ;; Rows 2 and 3 of 4 are deleted. A scan that may skip both returns rows 1 and 4. One that may
   ;; skip a single row stops with no rows at all, although it had read row 1. Each row takes 17 of

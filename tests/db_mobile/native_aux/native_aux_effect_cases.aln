@@ -1,6 +1,7 @@
 ;;; !io hosts record actual callback order on stdout for the runner to compare with its oracle.
 
 (import aux_obs :as aux)
+(import aux_bridge :as br)
 (import aux_sync :as sy)
 (import aux_vec :as vc)
 (import native_aux_fixtures :as fx)
@@ -323,8 +324,31 @@
                  (lambda ((_s vc/VecState) (_id i64) (_cap i64)) -> vc/VecEngineReply
                    (vc/make-vecenginereply 0 t 85 nil (fx/rep 66 84))))))
 
+;; Record each delivered hint, including the exact byte lengths and generation.
+(def- trace-hint ((s str) (q str) (g i64)) -> i64 !io
+  (trace-call (cat "hint(" (str (len s)) ":" s "," (str (len q)) ":" q "," (str g) ")"))
+  0)
+
+;; Print the status on the same line as any synchronous callback.
+(def- hint-case ((label str) (store (? str)) (tag (? str))) -> i64 !io
+  (write-stdout label)
+  (let ((status (br/bridge-emit-hint store tag -42 trace-hint)))
+    (print (cat " => " (str status)))
+    status))
+
+;; The same callback sees both valid prefixes and never sees an absent or empty prefix.
+(def- hint-cases () -> i64 !io
+  (let* ((nul (bytes-byte 0)) (store (cat "ok" nul "/")) (tag (cat "q:1" nul "..")))
+    (hint-case "hint/plain" "ok" "q:1")
+    (hint-case "hint/trimmed" store tag)
+    (hint-case "hint/no-store" nil tag)
+    (hint-case "hint/no-tag" store nil)
+    (hint-case "hint/empty-store-prefix" (cat nul "ok") tag)
+    (hint-case "hint/empty-tag-prefix" store (cat nul "q:1"))))
+
 ;; Run both !io host specializations on native and WASI.
 (def xa-cli-main () -> i64 !io
+  (hint-cases)
   (sync-cases)
   (let* ((mapped (mapping-cases))
          (heap (heap-cases))
