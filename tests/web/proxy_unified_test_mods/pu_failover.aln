@@ -1,0 +1,93 @@
+;;; tests/web/proxy_unified_test_mods/pu_failover.aln -- Live reverse proxy round-robin and circuit failover checks.
+;;; Topic module of tests/web/server/proxy_unified_test.aln.
+
+(module proxy_unified_test_mods.pu_failover
+  (export test-live-proxy-failover)
+
+  (import result :as res)
+  (import acr_net :as net)
+  (import web.types :as wt)
+  (import web.server :as srv)
+  (import web.proxy :as proxy)
+  (import proxy_unified_test_mods.pu_common :only (chk need))
+  (import proxy_unified_test_mods.pu_loopback :only (raw-http-get-all start-backend))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 3. Live ACR Test: Reverse Proxy to 2 Real Backends + Circuit Failover
+  ;; ---------------------------------------------------------------------------
+
+  ;; Poll until a stopped backend's TCP port refuses new connections (max tries x 50 ms).
+  (def- wait-port-closed ((port i64) (tries i64)) -> bool (!io !actors)
+    (if (fx<= tries 0)
+      nil
+      (let ((fd (net/acr-tcp-connect-opt "127.0.0.1" port 200)))
+        (if (null fd)
+          t
+          (progn
+            (net/acr-tcp-close fd)
+            (recv-match ((:after 50) (wait-port-closed port (fx- tries 1)))))))))
+
+  ;; Live loopback test: reverse proxy round-robins across 2 real backends, then trips circuit on backend 1 stop -> backend 2.
+  (def test-live-proxy-failover () -> i64 (!io !fs-ro !actors)
+    (let* ((b1 (start-backend "B1"))
+           (b2 (start-backend "B2"))
+           (p1 (srv/web-server-port b1))
+           (p2 (srv/web-server-port b2))
+           (ccfg (proxy/make-circuitcfg 1 15000 1000 3000 (wt/WEB-DEFAULT-BODY-BYTES)))
+           (tcfg (proxy/trusted-proxy-private-cfg 4))
+           (pool (match (proxy/proxy-pool-start
+                          (list (proxy/upstream-target-new "127.0.0.1" p1 1)
+                                (proxy/upstream-target-new "127.0.0.1" p2 1))
+                          (proxy/LbRoundRobin) ccfg)
+                   ((res/Ok pl) pl)
+                   ((res/Err e) (error e))))
+           (proxy-opts (srv/make-webserveropts 1 100 5000 5000 5000 (wt/WEB-DEFAULT-BODY-BYTES)
+                         (wt/default-socket-budget) (map)))
+           (psrv (match (srv/web-server-start-opts 0
+                          (lambda ((req wt/WebReq) (_env wt/ReqEnv)) -> wt/WebResp
+                            (proxy/proxy-pool-forward pool req tcfg ccfg "edge-gw"))
+                          proxy-opts)
+                   ((res/Ok s) s)
+                   ((res/Err e) (error e))))
+           (pp (srv/web-server-port psrv))
+           (wire "GET /hello HTTP/1.1\r\nHost: public.test\r\nConnection: close, X-Custom-Hop\r\nX-Custom-Hop: secret\r\n\r\n")
+           ;; 1. Round-robin alternates cleanly between B1 and B2 with hop-by-hop stripped & Via attached.
+           (r1 (raw-http-get-all pp wire))
+           (r2 (raw-http-get-all pp wire))
+           (r3 (raw-http-get-all pp wire))
+           ;; 2. Stop backend 1 and wait until its port is closed.
+           (_st1 (srv/web-server-stop b1))
+           (closed1 (wait-port-closed p1 40))
+           ;; Next request hits B2 (cursor=1), next hits B1 -> 502 & trips circuit (threshold=1).
+           (r4 (raw-http-get-all pp wire))
+           (r5 (raw-http-get-all pp wire))
+           (snap1 (need "pool snapshot after trip" (proxy/proxy-pool-snapshot pool)))
+           ;; Subsequent requests MUST skip open-circuit B1 and route 100% cleanly to B2!
+           (r6 (raw-http-get-all pp wire))
+           (r7 (raw-http-get-all pp wire))
+           ;; 3. Stop backend 2 too -> next request trips B2, then pool returns 503 Service Unavailable!
+           (_st2 (srv/web-server-stop b2))
+           (closed2 (wait-port-closed p2 40))
+           (r8 (raw-http-get-all pp wire))
+           (r9 (raw-http-get-all pp wire)))
+      (srv/web-server-stop psrv)
+      (proxy/proxy-pool-stop pool)
+      (chk "live-proxy-rr-1-b1" (and (fx>= (string-find r1 "200 OK" 0) 0)
+                                     (fx>= (string-find r1 "backend=B1|path=/hello" 0) 0)
+                                     (fx>= (string-find r1 "|via=1.1 edge-gw|hop=none" 0) 0)))
+      (chk "live-proxy-rr-2-b2" (and (fx>= (string-find r2 "200 OK" 0) 0)
+                                     (fx>= (string-find r2 "backend=B2|path=/hello" 0) 0)))
+      (chk "live-proxy-rr-3-b1" (fx>= (string-find r3 "backend=B1" 0) 0))
+      (chk "live-proxy-b1-stopped" closed1)
+      (chk "live-proxy-r4-b2" (fx>= (string-find r4 "backend=B2" 0) 0))
+      (chk "live-proxy-r5-b1-502" (fx>= (string-find r5 "502 Bad Gateway" 0) 0))
+      (chk "live-proxy-b1-circuit-open" (not (proxy/upstreamtarget-healthy (pvec-ref snap1 0))))
+      (chk "live-proxy-b2-still-healthy" (proxy/upstreamtarget-healthy (pvec-ref snap1 1)))
+      (chk "live-proxy-failover-r6-b2" (and (fx>= (string-find r6 "200 OK" 0) 0)
+                                            (fx>= (string-find r6 "backend=B2" 0) 0)))
+      (chk "live-proxy-failover-r7-b2" (and (fx>= (string-find r7 "200 OK" 0) 0)
+                                            (fx>= (string-find r7 "backend=B2" 0) 0)))
+      (chk "live-proxy-b2-stopped" closed2)
+      (chk "live-proxy-r8-502" (fx>= (string-find r8 "502 Bad Gateway" 0) 0))
+      (chk "live-proxy-all-open-503" (fx>= (string-find r9 "503 Service Unavailable" 0) 0))
+      13)))

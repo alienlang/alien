@@ -1,0 +1,197 @@
+;;; tests/web/proxy_unified_test_mods/pu_unified.aln -- Live unified TLS H1/H2 + QUIC H3 server and host validation checks.
+;;; Topic module of tests/web/server/proxy_unified_test.aln.
+
+(module proxy_unified_test_mods.pu_unified
+  (export unified-test-router unified-test-dispatch test-live-unified-server test-live-unified-cleartext test-unified-host-validation)
+
+  (import result :as res)
+  (import acr_net :as net)
+  (import acr_tls :as tls)
+  (import acr_grpc_tls :as gt)
+  (import acr_h2 :as h2)
+  (import acr_h3 :as h3)
+  (import web.types :as wt)
+  (import web.router :as wr)
+  (import web.h3_server :as h3s)
+  (import web.unified :as uni)
+  (import proxy_unified_test_mods.pu_common :only (chk need))
+  (import proxy_unified_test_mods.pu_loopback :only (raw-http-get-all))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 5. Live ACR Test: Single-Port Unified TLS (H1 + H2) + QUIC H3 + Drain Stop
+  ;; ---------------------------------------------------------------------------
+
+  ;; Count open socket descriptors in /proc/self/fd for FD-leak verification.
+  (def- count-sockets ((names (list str)) (acc i64)) -> i64 !fs-ro
+    (if (null names)
+      acc
+      (let ((l (sys-readlink (cat "/proc/self/fd/" (car names)))))
+        (count-sockets (cdr names) (if (and (stringp l) (fx>= (string-find l "socket:" 0) 0)) (fx+ acc 1) acc)))))
+
+  ;; Current number of open socket descriptors in this process.
+  (def- sock-count () -> i64 !fs-ro
+    (count-sockets (sys-readdir "/proc/self/fd") 0))
+
+  ;; Poll up to tries x 100 ms until open socket count drops to <= want.
+  (def- await-socks ((want i64) (tries i64)) -> i64 (!io !actors !fs-ro)
+    (let ((n (sock-count)))
+      (if (or (fx<= n want) (fx<= tries 0))
+        n
+        (recv-match ((:after 100) (await-socks want (fx- tries 1)))))))
+
+  ;; Read full TLS HTTP/1.1 response (Connection: close) into one string under deadline.
+  (def- tls-h1-read-all ((conn tls/TLSConnection) (acc (list str)) (dl-ns i64)) -> str !io
+    (let ((rem (fx/ (fx- dl-ns (net/acr-monotonic-ns)) 1000000)))
+      (if (fx<= rem 0)
+        (progn (tls/acr-tls-close conn) (if (null acc) "" (bytes-concat (reverse acc))))
+        (let ((rd (tls/acr-tls-read conn rem)))
+          (if (or (null rd) (null (cdr rd)) (not (stringp (cdr rd))) (fx= (len (cdr rd)) 0))
+            (progn
+              (if (not (null rd)) (tls/acr-tls-close (car rd)) nil)
+              (if (null acc) "" (bytes-concat (reverse acc))))
+            (tls-h1-read-all (car rd) (cons (cdr rd) acc) dl-ns))))))
+
+  ;; Issue one pinned TLS HTTP/1.1 GET request and return raw response wire bytes.
+  (def- tls-h1-get ((port i64) (pin str) (path str)) -> str (!io !fs-ro)
+    (let* ((conn (need "tls h1 connect"
+                   (tls/acr-tls-connect-opts "127.0.0.1" port "localhost" (map 'pin pin 'alpn "http/1.1"))))
+           (c1 (need "tls h1 write"
+                 (tls/acr-tls-write conn (cat "GET " path " HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")))))
+      (tls-h1-read-all c1 nil (fx+ (net/acr-monotonic-ns) 5000000000))))
+
+  ;; Shared compiled Router used across HTTP/1.1, HTTP/2, and HTTP/3 in unified server tests.
+  (def unified-test-router () -> wr/Router
+    (match (wr/router-build
+             (list (wr/make-routespec "GET" "/api/items/:id<i64>" 1)
+                   (wr/make-routespec "GET" "/custom-alt" 2)))
+      ((res/Ok r) r)
+      ((res/Err e) (error (wt/web-err-msg e)))))
+
+  ;; Shared unified dispatch function served identically over H1, H2, and H3.
+  (def unified-test-dispatch ((id i64) (req wt/WebReq) (_env wt/ReqEnv)) -> wt/WebResp
+    (let ((pname (match (wt/webreq-proto req)
+                   ((wt/ProtoH1) "h1")
+                   ((wt/ProtoH2) "h2")
+                   ((wt/ProtoH3) "h3")
+                   (_ "other"))))
+      (cond
+        ((fx= id 1)
+         (let ((v (wt/req-param-get req "id")))
+           (wt/resp-json 200 (cat "{\"proto\":\"" pname "\",\"id\":" (if (null v) "0" v) "}"))))
+        (t
+         (wt/resp-with-header (wt/resp-text 200 (cat "custom:" pname)) "Alt-Svc" "h3=\":9443\"; ma=60")))))
+
+  ;; Live single-port unified server: serves same Router over TLS H1, TLS H2, AND UDP H3 on the exact same port,
+  ;; injects Alt-Svc without clobbering custom Alt-Svc, and shuts down cleanly via unified-server-drain-stop with 0 leaked FDs.
+  (def test-live-unified-server () -> i64 (!io !fs-ro !actors !try)
+    (let* ((socks0 (sock-count))
+           (ck (tls/acr-tls-self-signed-cert))
+           (cert (car ck))
+           (key (cdr ck))
+           (pub (need "cert pubkey" (tls/acr-tls-cert-pubkey cert)))
+           (cfg (uni/make-unifiedservercfg "127.0.0.1" 0 1 t t nil cert key "" 3600
+                  (wt/WEB-DEFAULT-BODY-BYTES) 32 32 10000 nil))
+           (router (unified-test-router))
+           (uh (match (uni/unified-server-start cfg router unified-test-dispatch)
+                 ((res/Ok h) h)
+                 ((res/Err e) (error (cat "unified-server-start failed: " e)))))
+           (port (uni/unified-server-port uh))
+           (h3-pub (uni/unified-server-h3-pub uh))
+           (want-alt (cat "h3=\":" (str port) "\"; ma=3600"))
+           ;; 1. TLS HTTP/1.1 over TCP on port: routed JSON + Alt-Svc + non-clobbered custom Alt-Svc!
+           (h1-item (tls-h1-get port pub "/api/items/42"))
+           (h1-custom (tls-h1-get port pub "/custom-alt"))
+           (h1-405 (tls-h1-get port pub "/missing"))
+           ;; 2. TLS HTTP/2 over TCP on the EXACT SAME port: routed JSON + Alt-Svc + non-clobbered custom Alt-Svc!
+           (tconn (need "tls h2 connect"
+                    (tls/acr-tls-connect-opts "127.0.0.1" port "localhost" (map 'pin pub 'alpn "h2"))))
+           (h2sp (need "tls h2 split" (gt/tls-split tconn)))
+           (h2tr (car h2sp))
+           (h2cl (need "h2 client" (h2/acr-h2-connect-transport h2tr "localhost" "https")))
+           (h2-r1 (h2/acr-h2-request h2cl "GET" "/api/items/77" (map) ""))
+           (h2-r2 (h2/acr-h2-request h2cl "GET" "/custom-alt" (map) ""))
+           (_h2c (h2/acr-h2-close h2cl))
+           ;; 3. QUIC HTTP/3 over UDP on the EXACT SAME port: routed JSON + non-clobbered custom Alt-Svc!
+           (h3cl (need "h3 connect" (h3s/h3-client-connect "127.0.0.1" port h3-pub 5000)))
+           (h3-r1 (need "h3 item" (h3s/h3-client-get h3cl "/api/items/99" 5000)))
+           (h3-r2 (need "h3 custom" (h3s/h3-client-get h3cl "/custom-alt" 5000)))
+           (h3-r404 (need "h3 404" (h3s/h3-client-get h3cl "/nope" 5000)))
+           (_h3c (h3s/h3-client-close h3cl))
+           ;; 4. Graceful drain stop shuts down both TCP (H1/H2) and UDP (H3) cleanly without leaking FDs.
+           (stopped (uni/unified-server-drain-stop uh 3000))
+           (socks1 (await-socks socks0 40)))
+      (chk "uni-port-positive" (fx> port 0))
+      (chk "uni-shared-ed25519-pub" (equal h3-pub pub))
+      (chk "uni-h1-routed-json" (and (fx>= (string-find h1-item "200 OK" 0) 0)
+                                     (fx>= (string-find h1-item "{\"proto\":\"h1\",\"id\":42}" 0) 0)))
+      (chk "uni-h1-alt-svc-injected" (fx>= (string-find h1-item (cat "alt-svc: " want-alt) 0) 0))
+      (chk "uni-h1-custom-alt-svc-preserved" (and (fx>= (string-find h1-custom "h3=\":9443\"; ma=60" 0) 0)
+                                                  (fx< (string-find h1-custom want-alt 0) 0)))
+      (chk "uni-h1-404" (fx>= (string-find h1-405 "404 Not Found" 0) 0))
+      (chk "uni-h2-routed-and-alt-svc"
+        (match h2-r1
+          ((h2/H2Ok st hdrs body _ _)
+           (and (fx= st 200) (equal body "{\"proto\":\"h2\",\"id\":77}")
+                (equal (get-or hdrs "alt-svc" "") want-alt)))
+          (_ nil)))
+      (chk "uni-h2-custom-alt-svc-preserved"
+        (match h2-r2
+          ((h2/H2Ok st hdrs body _ _)
+           (and (fx= st 200) (equal body "custom:h2")
+                (equal (get-or hdrs "alt-svc" "") "h3=\":9443\"; ma=60")))
+          (_ nil)))
+      (chk "uni-h3-same-port-routed"
+        (and (fx= (h3/h3response-status h3-r1) 200)
+             (equal (h3/h3response-body h3-r1) "{\"proto\":\"h3\",\"id\":99}")
+             (equal (h3/h3-header-get (h3/h3response-headers h3-r1) "alt-svc") want-alt)))
+      (chk "uni-h3-custom-alt-svc-preserved"
+        (and (fx= (h3/h3response-status h3-r2) 200)
+             (equal (h3/h3response-body h3-r2) "custom:h3")
+             (equal (h3/h3-header-get (h3/h3response-headers h3-r2) "alt-svc") "h3=\":9443\"; ma=60")))
+      (chk "uni-h3-404" (fx= (h3/h3response-status h3-r404) 404))
+      (chk "uni-drain-stop-ok" stopped)
+      (chk "uni-zero-leaked-fds" (fx<= socks1 socks0))
+      13))
+
+  ;; Live cleartext HTTP/1.1 fallback mode test for unified server.
+  (def test-live-unified-cleartext () -> i64 (!io !fs-ro !actors !try)
+    (let* ((cfg (uni/unified-default-cleartext-cfg 0))
+           (router (unified-test-router))
+           (uh (match (uni/unified-server-start cfg router unified-test-dispatch)
+                 ((res/Ok h) h)
+                 ((res/Err e) (error (cat "cleartext unified start failed: " e)))))
+           (port (uni/unified-server-port uh))
+           (resp (raw-http-get-all port "GET /api/items/123 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"))
+           (stopped (uni/unified-server-drain-stop uh 2000)))
+      (chk "uni-clear-200" (and (fx>= (string-find resp "200 OK" 0) 0)
+                                (fx>= (string-find resp "{\"proto\":\"h1\",\"id\":123}" 0) 0)))
+      (chk "uni-clear-no-alt-svc" (fx< (string-find resp "alt-svc:" 0) 0))
+      (chk "uni-clear-stop" stopped)
+      3))
+
+  ;; MEDIUM-3 regressions: strict IP-literal host validation and TCP/UDP bind address parity.
+  (def test-unified-host-validation () -> i64
+    (let* ((mk (lambda ((host str) (port i64) (en-tls bool) (en-h3 bool) (en-clr bool)) -> uni/UnifiedServerCfg
+                 (uni/make-unifiedservercfg host port 1 en-tls en-h3 en-clr
+                   (if en-tls "c" "") (if en-tls "k" "") "" 3600 (wt/WEB-DEFAULT-BODY-BYTES) 32 32 10000 nil)))
+           (r-dns (uni/unified-validate-cfg (funcall mk "localhost" 8443 nil nil t)))
+           (r-hp (uni/unified-validate-cfg (funcall mk "127.0.0.1:8443" 8443 nil nil t)))
+           (r-br (uni/unified-validate-cfg (funcall mk "[::1]" 8443 nil t nil)))
+           (r-empty (uni/unified-validate-cfg (funcall mk "" 8443 nil nil t)))
+           (r-tcp-10 (uni/unified-validate-cfg (funcall mk "10.0.0.5" 8443 t t nil)))
+           (r-tcp-0000-p0 (uni/unified-validate-cfg (funcall mk "0.0.0.0" 0 t t nil)))
+           (r-tcp-0000-ok (uni/unified-validate-cfg (funcall mk "0.0.0.0" 8443 t t nil)))
+           (r-tcp-lo-p0 (uni/unified-validate-cfg (funcall mk "127.0.0.1" 0 t t nil)))
+           (r-h3-only-ip (uni/unified-validate-cfg (funcall mk "10.0.0.5" 0 nil t nil)))
+           (r-h3-only-v6 (uni/unified-validate-cfg (funcall mk "::1" 0 nil t nil))))
+      (chk "uni-host-reject-dns" (res/err-p r-dns))
+      (chk "uni-host-reject-host-port" (res/err-p r-hp))
+      (chk "uni-host-reject-bracketed" (res/err-p r-br))
+      (chk "uni-host-reject-empty" (res/err-p r-empty))
+      (chk "uni-host-reject-tcp-10" (res/err-p r-tcp-10))
+      (chk "uni-host-reject-tcp-0000-port0" (res/err-p r-tcp-0000-p0))
+      (chk "uni-host-accept-tcp-0000-explicit" (res/ok-p r-tcp-0000-ok))
+      (chk "uni-host-accept-tcp-loopback-port0" (res/ok-p r-tcp-lo-p0))
+      (chk "uni-host-accept-h3-only-v4" (res/ok-p r-h3-only-ip))
+      (chk "uni-host-accept-h3-only-v6" (res/ok-p r-h3-only-v6))
+      10)))

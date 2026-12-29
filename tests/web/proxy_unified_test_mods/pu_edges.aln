@@ -1,0 +1,89 @@
+;;; tests/web/proxy_unified_test_mods/pu_edges.aln -- Live proxy-forward-http1 timeout, chunked, oversize and TRACE edge checks.
+;;; Topic module of tests/web/server/proxy_unified_test.aln.
+
+(module proxy_unified_test_mods.pu_edges
+  (export test-live-proxy-edges)
+
+  (import result :as res)
+  (import acr_net :as net)
+  (import web.types :as wt)
+  (import web.proxy :as proxy)
+  (import proxy_unified_test_mods.pu_common :only (chk need mk-req hdr-val))
+  (import proxy_unified_test_mods.pu_chunks :only (test-live-proxy-chunk-caps test-live-proxy-chunk-fast-paths))
+  (import proxy_unified_test_mods.pu_status_line :only (test-live-proxy-interim-1xx))
+
+  ;; Live edge tests for proxy-forward-http1: 504 timeout, chunked decoding + hop strip, oversize body 502, hostile
+  ;; chunked upstreams, and interim 1xx responses.
+  (def test-live-proxy-edges () -> i64 (!io !actors)
+    (let* ((tcfg (proxy/trusted-proxy-private-cfg 4))
+           (req (mk-req (wt/ProtoH1) "127.0.0.1" "edge.test" nil))
+           ;; 1. Silent TCP listener -> proxy-forward-http1 hits read deadline -> 504 Gateway Timeout!
+           (lp-tmo (need "tmo listen" (net/acr-tcp-listen-opt 0)))
+           (lfd-tmo (car lp-tmo))
+           (p-tmo (cdr lp-tmo))
+           (_a1 (spawn (lambda ()
+                         (let ((cfd (net/acr-tcp-accept-opt lfd-tmo 2000)))
+                           (if (not (null cfd))
+                             (progn (recv-match ((:after 600) nil)) (net/acr-tcp-close cfd))
+                             nil)
+                           (net/acr-tcp-close lfd-tmo)))
+                       nil))
+           (r-504 (proxy/proxy-forward-http1 req (proxy/upstream-target-new "127.0.0.1" p-tmo 1) tcfg
+                    (proxy/make-circuitcfg 2 5000 1000 150 4096) "gw"))
+           ;; 2. Raw chunked upstream response with hop-by-hop Connection: X-Drop -> decoded cleanly & hop stripped!
+           (lp-ch (need "chunk listen" (net/acr-tcp-listen-opt 0)))
+           (lfd-ch (car lp-ch))
+           (p-ch (cdr lp-ch))
+           (_a2 (spawn (lambda ()
+                         (let ((cfd (net/acr-tcp-accept-opt lfd-ch 2000)))
+                           (if (not (null cfd))
+                             (progn
+                               (net/acr-tcp-read-opt cfd 4096 1000)
+                               (net/acr-tcp-write-opt cfd
+                                 "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nTransfer-Encoding: chunked\r\nConnection: close, X-Drop\r\nX-Drop: bye\r\nX-Keep: ok\r\n\r\n5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n"
+                                 2000)
+                               (net/acr-tcp-close cfd))
+                             nil)
+                           (net/acr-tcp-close lfd-ch)))
+                       nil))
+           (r-ch (proxy/proxy-forward-http1 req (proxy/upstream-target-new "127.0.0.1" p-ch 1) tcfg
+                   (proxy/make-circuitcfg 2 5000 1000 2000 4096) "gw"))
+           ;; 3. Oversize upstream body (> max-body=4 bytes) -> fail-closed 502 Bad Gateway!
+           (lp-big (need "big listen" (net/acr-tcp-listen-opt 0)))
+           (lfd-big (car lp-big))
+           (p-big (cdr lp-big))
+           (_a3 (spawn (lambda ()
+                         (let ((cfd (net/acr-tcp-accept-opt lfd-big 2000)))
+                           (if (not (null cfd))
+                             (progn
+                               (net/acr-tcp-read-opt cfd 4096 1000)
+                               (net/acr-tcp-write-opt cfd
+                                 "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 10\r\nConnection: close\r\n\r\n0123456789"
+                                 2000)
+                               (net/acr-tcp-close cfd))
+                             nil)
+                           (net/acr-tcp-close lfd-big)))
+                       nil))
+           (r-big (proxy/proxy-forward-http1 req (proxy/upstream-target-new "127.0.0.1" p-big 1) tcfg
+                    (proxy/make-circuitcfg 2 5000 1000 2000 4) "gw"))
+           ;; 4. TRACE request rejected fail-closed with 405 before touching upstream!
+           (req-tr (wt/make-webreq (wt/ProtoH1) "TRACE" "/" "" "edge.test" nil #() (wt/ReqEmpty) "127.0.0.1" "" 0 ""))
+           (r-tr (proxy/proxy-forward-http1 req-tr (proxy/upstream-target-new "127.0.0.1" 1 1) tcfg
+                   (proxy/default-circuit-cfg) "gw"))
+           ;; 5. Hostile chunked upstreams (chunk/extension budgets, size-line grammar) fail closed with 502, buffered
+           ;;    empty and single-chunk bodies match the general decoder, and interim 1xx responses are skipped.
+           (n-caps (fx+ (test-live-proxy-chunk-caps)
+                     (fx+ (test-live-proxy-chunk-fast-paths) (test-live-proxy-interim-1xx)))))
+      (chk "proxy-edge-timeout-504" (match r-504 ((res/Err st) (fx= st 504)) (_ nil)))
+      (chk "proxy-edge-chunked-ok"
+        (match r-ch
+          ((res/Ok resp)
+           (and (fx= (wt/webresp-status resp) 200)
+                (equal (match (wt/webresp-body resp) ((wt/RespBytes b) b) (_ "")) "hello world")
+                (equal (hdr-val (wt/webresp-headers resp) "x-keep") "ok")
+                (equal (hdr-val (wt/webresp-headers resp) "x-drop") "")
+                (equal (hdr-val (wt/webresp-headers resp) "transfer-encoding") "")))
+          (_ nil)))
+      (chk "proxy-edge-oversize-502" (match r-big ((res/Err st) (fx= st 502)) (_ nil)))
+      (chk "proxy-edge-trace-405" (match r-tr ((res/Err st) (fx= st 405)) (_ nil)))
+      (fx+ 4 n-caps))))

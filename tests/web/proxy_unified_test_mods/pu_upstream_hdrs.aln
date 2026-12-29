@@ -1,0 +1,171 @@
+;;; tests/web/proxy_unified_test_mods/pu_upstream_hdrs.aln -- Hop-by-hop stripping and upstream header order checks.
+;;; Topic module of tests/web/server/proxy_unified_test.aln.
+
+(module proxy_unified_test_mods.pu_upstream_hdrs
+  (export test-hop-by-hop-and-prep test-upstream-header-order-pure)
+
+  (import web.types :as wt)
+  (import web.proxy :as proxy)
+  (import proxy_unified_test_mods.pu_common :only (chk mk-req hdr-val))
+
+  ;; Verify RFC 9110 7.6.1 hop-by-hop stripping (including Connection-nominated headers) and sanitized upstream headers.
+  (def test-hop-by-hop-and-prep () -> i64
+    (let* ((raw-hs (list (cons "Connection" "keep-alive, X-Custom-Hop, X-Secret-Hop")
+                         (cons "Keep-Alive" "timeout=5")
+                         (cons "Proxy-Authenticate" "Basic")
+                         (cons "Proxy-Authorization" "Basic abc")
+                         (cons "Proxy-Connection" "keep-alive")
+                         (cons "TE" "trailers")
+                         (cons "Trailer" "X-Checksum")
+                         (cons "Transfer-Encoding" "chunked")
+                         (cons "Upgrade" "h2c")
+                         (cons "X-Custom-Hop" "drop-me")
+                         (cons "x-secret-hop" "drop-me-too")
+                         (cons "X-End-To-End" "keep-me")
+                         (cons "X-Crlf-Bad" "bad\r\nX-Inject: 1")
+                         (cons "Via" "1.1 edge-a")))
+           (stripped (proxy/proxy-strip-hop-by-hop raw-hs))
+           (cfg (proxy/trusted-proxy-private-cfg 4))
+           (req (mk-req (wt/ProtoH1) "198.51.100.77" "api.test"
+                  (cons (cons "X-Forwarded-For" "spoofed\r\n1.2.3.4") raw-hs)))
+           (up-hs (proxy/proxy-prepare-upstream-headers req cfg "gw1")))
+      (chk "strip-connection" (equal (hdr-val stripped "connection") ""))
+      (chk "strip-keep-alive" (equal (hdr-val stripped "keep-alive") ""))
+      (chk "strip-proxy-auth" (equal (hdr-val stripped "proxy-authorization") ""))
+      (chk "strip-proxy-authenticate" (equal (hdr-val stripped "proxy-authenticate") ""))
+      (chk "strip-proxy-conn" (equal (hdr-val stripped "proxy-connection") ""))
+      (chk "strip-te" (equal (hdr-val stripped "te") ""))
+      (chk "strip-trailer" (equal (hdr-val stripped "trailer") ""))
+      (chk "strip-te-enc" (equal (hdr-val stripped "transfer-encoding") ""))
+      (chk "strip-upgrade" (equal (hdr-val stripped "upgrade") ""))
+      (chk "strip-conn-nominated-1" (equal (hdr-val stripped "x-custom-hop") ""))
+      (chk "strip-conn-nominated-2" (equal (hdr-val stripped "x-secret-hop") ""))
+      (chk "keep-end-to-end" (equal (hdr-val stripped "x-end-to-end") "keep-me"))
+      (chk "prep-drops-crlf" (equal (hdr-val up-hs "x-crlf-bad") ""))
+      (chk "prep-replaces-untrusted-xff" (equal (hdr-val up-hs "x-forwarded-for") "198.51.100.77"))
+      (chk "prep-sets-xfp" (equal (hdr-val up-hs "x-forwarded-proto") "http"))
+      (chk "prep-sets-xfh" (equal (hdr-val up-hs "x-forwarded-host") "api.test"))
+      (chk "prep-appends-via" (equal (hdr-val up-hs "via") "1.1 edge-a, 1.1 gw1"))
+      17))
+
+  ;; Pin the complete upstream header list in wire order: surviving end-to-end headers in request
+  ;; order, then x-forwarded-for (when present), x-forwarded-proto, x-forwarded-host (when present),
+  ;; and via last. Covers zero, one and several base headers, duplicates, missing forwarded headers,
+  ;; an existing Via chain, hop-by-hop headers removed between survivors, and a trusted relay where
+  ;; the outgoing x-forwarded-for keeps prior tokens in wire order before the peer.
+  (def test-upstream-header-order-pure () -> i64
+    (let* ((cfg (proxy/trusted-proxy-private-cfg 4))
+           (up0 (proxy/proxy-prepare-upstream-headers
+                  (mk-req (wt/ProtoH1) "198.51.100.1:5000" "api.test"
+                    (list (cons "Host" "api.test") (cons "Connection" "keep-alive")))
+                  cfg "gw"))
+           (up1 (proxy/proxy-prepare-upstream-headers
+                  (mk-req (wt/ProtoH1) "198.51.100.1:5000" "api.test"
+                    (list (cons "User-Agent" "Mozilla/5.0") (cons "Host" "api.test")))
+                  cfg "gw"))
+           (up2 (proxy/proxy-prepare-upstream-headers
+                  (mk-req (wt/ProtoH1) "198.51.100.1:5000" "api.test"
+                    (list (cons "User-Agent" "Mozilla/5.0") (cons "Accept" "text/html")
+                          (cons "X-Custom" "yes") (cons "Host" "api.test")))
+                  cfg "gw"))
+           (up3 (proxy/proxy-prepare-upstream-headers
+                  (mk-req (wt/ProtoH1) "198.51.100.1:5000" "api.test"
+                    (list (cons "X-Multi" "one") (cons "User-Agent" "Mozilla/5.0")
+                          (cons "X-Multi" "two") (cons "Host" "api.test")))
+                  cfg "gw"))
+           (up4 (proxy/proxy-prepare-upstream-headers
+                  (mk-req (wt/ProtoH1) "bad-peer" "api.test"
+                    (list (cons "User-Agent" "Mozilla/5.0") (cons "Accept" "text/html")))
+                  cfg "gw"))
+           (up5 (proxy/proxy-prepare-upstream-headers
+                  (mk-req (wt/ProtoH1) "198.51.100.1:5000" ""
+                    (list (cons "User-Agent" "Mozilla/5.0")))
+                  cfg "gw"))
+           (up6 (proxy/proxy-prepare-upstream-headers
+                  (mk-req (wt/ProtoH1) "bad-peer" ""
+                    (list (cons "User-Agent" "Mozilla/5.0") (cons "Accept" "text/html")))
+                  cfg "gw"))
+           (up7 (proxy/proxy-prepare-upstream-headers
+                  (mk-req (wt/ProtoH1) "198.51.100.1:5000" "api.test"
+                    (list (cons "Via" "1.1 edge-a") (cons "User-Agent" "Mozilla/5.0")
+                          (cons "Via" "1.1 edge-b") (cons "Host" "api.test")))
+                  cfg "gw"))
+           (up8 (proxy/proxy-prepare-upstream-headers
+                  (mk-req (wt/ProtoH1) "198.51.100.1:5000" "api.test"
+                    (list (cons "X-A" "1") (cons "Keep-Alive" "timeout=5")
+                          (cons "X-B" "2") (cons "Connection" "keep-alive, X-Gone")
+                          (cons "X-Gone" "drop") (cons "X-C" "3")
+                          (cons "Transfer-Encoding" "chunked") (cons "Host" "api.test")
+                          (cons "Upgrade" "h2c")))
+                  cfg "gw"))
+           (up9 (proxy/proxy-prepare-upstream-headers
+                  (mk-req (wt/ProtoH1) "127.0.0.1:5000" "internal:8080"
+                    (list (cons "X-Forwarded-For" "203.0.113.5, 10.0.0.9")
+                          (cons "X-Forwarded-Proto" "https")
+                          (cons "X-Forwarded-Host" "api.example.com")
+                          (cons "User-Agent" "Mozilla/5.0") (cons "Host" "internal:8080")))
+                  cfg "gw")))
+      (chk "order-zero-base"
+        (equal up0 (list (cons "x-forwarded-for" "198.51.100.1")
+                         (cons "x-forwarded-proto" "http")
+                         (cons "x-forwarded-host" "api.test")
+                         (cons "via" "1.1 gw"))))
+      (chk "order-one-base"
+        (equal up1 (list (cons "User-Agent" "Mozilla/5.0")
+                         (cons "x-forwarded-for" "198.51.100.1")
+                         (cons "x-forwarded-proto" "http")
+                         (cons "x-forwarded-host" "api.test")
+                         (cons "via" "1.1 gw"))))
+      (chk "order-several-base"
+        (equal up2 (list (cons "User-Agent" "Mozilla/5.0")
+                         (cons "Accept" "text/html")
+                         (cons "X-Custom" "yes")
+                         (cons "x-forwarded-for" "198.51.100.1")
+                         (cons "x-forwarded-proto" "http")
+                         (cons "x-forwarded-host" "api.test")
+                         (cons "via" "1.1 gw"))))
+      (chk "order-duplicate-base"
+        (equal up3 (list (cons "X-Multi" "one")
+                         (cons "User-Agent" "Mozilla/5.0")
+                         (cons "X-Multi" "two")
+                         (cons "x-forwarded-for" "198.51.100.1")
+                         (cons "x-forwarded-proto" "http")
+                         (cons "x-forwarded-host" "api.test")
+                         (cons "via" "1.1 gw"))))
+      (chk "order-no-xff-with-xfh"
+        (equal up4 (list (cons "User-Agent" "Mozilla/5.0")
+                         (cons "Accept" "text/html")
+                         (cons "x-forwarded-proto" "http")
+                         (cons "x-forwarded-host" "api.test")
+                         (cons "via" "1.1 gw"))))
+      (chk "order-xff-no-xfh"
+        (equal up5 (list (cons "User-Agent" "Mozilla/5.0")
+                         (cons "x-forwarded-for" "198.51.100.1")
+                         (cons "x-forwarded-proto" "http")
+                         (cons "via" "1.1 gw"))))
+      (chk "order-no-xff-no-xfh"
+        (equal up6 (list (cons "User-Agent" "Mozilla/5.0")
+                         (cons "Accept" "text/html")
+                         (cons "x-forwarded-proto" "http")
+                         (cons "via" "1.1 gw"))))
+      (chk "order-via-chain-last"
+        (equal up7 (list (cons "User-Agent" "Mozilla/5.0")
+                         (cons "x-forwarded-for" "198.51.100.1")
+                         (cons "x-forwarded-proto" "http")
+                         (cons "x-forwarded-host" "api.test")
+                         (cons "via" "1.1 edge-a, 1.1 edge-b, 1.1 gw"))))
+      (chk "order-hop-by-hop-between"
+        (equal up8 (list (cons "X-A" "1")
+                         (cons "X-B" "2")
+                         (cons "X-C" "3")
+                         (cons "x-forwarded-for" "198.51.100.1")
+                         (cons "x-forwarded-proto" "http")
+                         (cons "x-forwarded-host" "api.test")
+                         (cons "via" "1.1 gw"))))
+      (chk "order-trusted-relay"
+        (equal up9 (list (cons "User-Agent" "Mozilla/5.0")
+                         (cons "x-forwarded-for" "203.0.113.5, 10.0.0.9, 127.0.0.1")
+                         (cons "x-forwarded-proto" "https")
+                         (cons "x-forwarded-host" "api.example.com")
+                         (cons "via" "1.1 gw"))))
+      10)))

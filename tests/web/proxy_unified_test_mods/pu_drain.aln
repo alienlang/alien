@@ -1,0 +1,128 @@
+;;; tests/web/proxy_unified_test_mods/pu_drain.aln -- Live drain coordinator and shutdown ordering checks.
+;;; Topic module of tests/web/server/proxy_unified_test.aln.
+
+(module proxy_unified_test_mods.pu_drain
+  (export test-live-drain-coord test-shutdown-order-and-drain)
+
+  (import result :as res)
+  (import acr_net :as net)
+  (import web.types :as wt)
+  (import web.proxy :as proxy)
+  (import web.unified :as uni)
+  (import proxy_unified_test_mods.pu_common :only (chk need mk-req hdr-val))
+  (import proxy_unified_test_mods.pu_unified :only (unified-test-router unified-test-dispatch))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 4. Live ACR Test: Graceful Drain Coordinator (In-Flight Completes, New -> 503)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Signals coordinating the concurrent drain test actors.
+  (data DrainTestMsg
+    (DtEntered)
+    (DtRelease)
+    (DtDone (ok bool)))
+
+  ;; Live test: in-flight request completes while draining, new requests get 503, bounded timeout never hangs.
+  (def test-live-drain-coord () -> i64 (!io !actors !try)
+    (let* ((dc (proxy/drain-coord-start 1))
+           ((main-pid (pid DrainTestMsg)) (self))
+           (worker (spawn (lambda ()
+                            (let ((resp (proxy/drain-handle-req dc
+                                          (lambda ((_req wt/WebReq) (_env wt/ReqEnv)) -> wt/WebResp
+                                            (send main-pid (DtEntered))
+                                            (recv-match
+                                              ((DtRelease) (wt/resp-text 200 "completed-in-flight"))
+                                              ((:after 5000) (wt/resp-text 500 "timeout"))))
+                                          (mk-req (wt/ProtoH1) "127.0.0.1" "x" nil)
+                                          (wt/make-reqenv 0 0 "" nil "" ""))))
+                              (send main-pid (DtDone (fx= (wt/webresp-status resp) 200)))))
+                          nil))
+           ;; Wait until slow-handler is inside the in-flight region.
+           (entered (recv-match ((DtEntered) t) ((:after 3000) nil)))
+           (st-mid (need "drain status mid" (proxy/drain-status dc)))
+           ;; Start draining in a sibling actor so we can verify new req rejection while drain waits!
+           (drainer (spawn (lambda ()
+                             (let ((ok (proxy/drain-begin-and-wait dc 3000)))
+                               (send main-pid (DtDone ok))))
+                           nil)))
+      ;; Give drainer a moment to register DrainBegin on dc.
+      (recv-match ((:after 80) nil))
+      (let* ((st-draining (need "drain status draining" (proxy/drain-status dc)))
+             ;; New request while draining MUST get nil from drain-enter-req and 503 + Connection: close from wrapper!
+             (new-admit (proxy/drain-enter-req dc))
+             (r503 (proxy/drain-handle-req dc
+                     (lambda ((_req wt/WebReq) (_env wt/ReqEnv)) -> wt/WebResp (wt/resp-text 200 "should-not-run"))
+                     (mk-req (wt/ProtoH1) "127.0.0.1" "x" nil)
+                     (wt/make-reqenv 0 0 "" nil "" "")))
+             ;; Release the in-flight worker -> both worker and drainer finish immediately!
+             (_rel (send worker (DtRelease)))
+             (d1 (recv-match ((DtDone ok) ok) ((:after 3000) nil)))
+             (d2 (recv-match ((DtDone ok) ok) ((:after 3000) nil)))
+             (st-end (need "drain status end" (proxy/drain-status dc)))
+             ;; Reload generation increments gen and re-admits traffic.
+             (st-rel (need "drain reload" (proxy/drain-reload-gen dc)))
+             (gen2 (proxy/drain-enter-req dc))
+             ;; Bounded timeout test: while holding gen2, drain-begin-and-wait with 120ms MUST return nil (never hang!).
+             (tmo-res (proxy/drain-begin-and-wait dc 120))
+             (_lv (proxy/drain-leave-req dc))
+             (_stop (proxy/drain-coord-stop dc)))
+        (chk "drain-worker-entered" entered)
+        (chk "drain-inflight-1" (fx= (proxy/drainstatus-in-flight st-mid) 1))
+        (chk "drain-flag-true" (proxy/drainstatus-draining st-draining))
+        (chk "drain-rejects-new-nil" (null new-admit))
+        (chk "drain-wrapper-503" (fx= (wt/webresp-status r503) 503))
+        (chk "drain-wrapper-conn-close" (equal (hdr-val (wt/webresp-headers r503) "connection") "close"))
+        (chk "drain-worker-and-waiter-ok" (and d1 d2))
+        (chk "drain-inflight-0-after" (fx= (proxy/drainstatus-in-flight st-end) 0))
+        (chk "drain-reload-gen-2" (and (fx= (proxy/drainstatus-generation st-rel) 2)
+                                       (not (proxy/drainstatus-draining st-rel))))
+        (chk "drain-admits-after-reload" (equal gen2 2))
+        (chk "drain-bounded-timeout-returns-nil" (not tmo-res))
+        11)))
+
+  ;; Enter and leave DrainCoord n times on the same PID to exercise single-monitor reuse and cached meta.
+  (def- repeat-drain-cycles ((dc proxy/DrainCoord) (n i64) (want-meta str)) -> bool (!io !actors)
+    (if (fx<= n 0)
+      t
+      (let ((ent (proxy/drain-enter-req-meta dc)))
+        (if (or (null ent) (not (equal (cdr ent) want-meta)))
+          nil
+          (progn
+            (proxy/drain-leave-req dc)
+            (repeat-drain-cycles dc (fx- n 1) want-meta))))))
+
+  ;; MEDIUM-4 regressions: DrainCoord single-monitor reuse, cached meta, fast post-stop 503 (zero 5s+2s stall),
+  ;; and acceptor-first shutdown ordering (TCP port already closed when unified-server-drain-stop returns).
+  (def test-shutdown-order-and-drain () -> i64 (!io !fs-ro !actors !try)
+    (let* ((dc (proxy/drain-coord-start 1))
+           (_set (proxy/drain-set-meta dc "h3=\":8443\"; ma=60"))
+           (cycles-ok (repeat-drain-cycles dc 25 "h3=\":8443\"; ma=60"))
+           (st-after (need "drain status after cycles" (proxy/drain-status dc)))
+           (_stop-dc (proxy/drain-coord-stop dc))
+           ;; Post-stop drain-enter-req-meta MUST return nil immediately (no 5s stall!).
+           (t0 (net/acr-monotonic-ns))
+           (post-ent (proxy/drain-enter-req-meta dc))
+           (el-ms (fx/ (fx- (net/acr-monotonic-ns) t0) 1000000))
+           ;; Unified server stop: acceptors MUST have exited before unified-server-drain-stop returns!
+           (cfg (uni/unified-default-cleartext-cfg 0))
+           (router (unified-test-router))
+           (uh (match (uni/unified-server-start cfg router unified-test-dispatch)
+                 ((res/Ok h) h)
+                 ((res/Err e) (error (cat "shutdown-order start failed: " e)))))
+           (port (uni/unified-server-port uh))
+           (uh-dc (uni/unified-server-drain-coord uh))
+           (stopped (uni/unified-server-drain-stop uh 2000))
+           ;; Immediately after unified-server-drain-stop returns, TCP connect MUST fail (acceptors already exited!)
+           ;; AND DrainCoord MUST already be stopped (fast nil, zero 5s stall!).
+           (fd-after (net/acr-tcp-connect-opt "127.0.0.1" port 150))
+           (_cl (if (null fd-after) nil (net/acr-tcp-close fd-after)))
+           (t1 (net/acr-monotonic-ns))
+           (dc-after (proxy/drain-enter-req uh-dc))
+           (el2-ms (fx/ (fx- (net/acr-monotonic-ns) t1) 1000000)))
+      (chk "drain-25-cycles-cached-meta-ok" cycles-ok)
+      (chk "drain-inflight-0-after-cycles" (fx= (proxy/drainstatus-in-flight st-after) 0))
+      (chk "drain-stopped-fast-nil" (and (null post-ent) (fx< el-ms 500)))
+      (chk "uni-shutdown-order-stopped" stopped)
+      (chk "uni-acceptors-closed-before-return" (null fd-after))
+      (chk "uni-drain-stopped-fast-after" (and (null dc-after) (fx< el2-ms 500)))
+      6)))

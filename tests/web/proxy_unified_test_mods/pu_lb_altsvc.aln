@@ -1,0 +1,93 @@
+;;; tests/web/proxy_unified_test_mods/pu_lb_altsvc.aln -- Load balancing, passive circuit breaker and Alt-Svc checks.
+;;; Topic module of tests/web/server/proxy_unified_test.aln.
+
+(module proxy_unified_test_mods.pu_lb_altsvc
+  (export test-lb-and-circuit-pure test-alt-svc-pure)
+
+  (import result :as res)
+  (import web.types :as wt)
+  (import web.proxy :as proxy)
+  (import web.unified :as uni)
+  (import proxy_unified_test_mods.pu_common :only (chk hdr-val))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 2. Pure Unit Tests: Load Balancing, Passive Circuit Breaker & Alt-Svc
+  ;; ---------------------------------------------------------------------------
+
+  ;; Verify round-robin, least-conns, circuit trip, cooldown skip, and half-open recovery.
+  (def test-lb-and-circuit-pure () -> i64
+    (let* ((t0 (proxy/upstream-target-new "127.0.0.1" 9001 1))
+           (t1 (proxy/upstream-target-new "127.0.0.1" 9002 1))
+           (t2 (proxy/upstream-target-new "127.0.0.1" 9003 1))
+           (pv0 (pvec-push (pvec-push (pvec-push (pvec-empty) t0) t1) t2))
+           (r0 (proxy/proxy-select-target pv0 (proxy/LbRoundRobin) 0 1000))
+           (r1 (proxy/proxy-select-target pv0 (proxy/LbRoundRobin) (cdr r0) 1000))
+           (r2 (proxy/proxy-select-target pv0 (proxy/LbRoundRobin) (cdr r1) 1000))
+           (r3 (proxy/proxy-select-target pv0 (proxy/LbRoundRobin) (cdr r2) 1000))
+           ;; Least-conns: t0 has 3 conns, t1 has 1 conn, t2 has 2 conns -> picks t1.
+           (pv-lc (pvec-set (pvec-set (pvec-set pv0 0 (proxy/make-upstreamtarget "127.0.0.1" 9001 1 t 3 0 0))
+                              1 (proxy/make-upstreamtarget "127.0.0.1" 9002 1 t 1 0 0))
+                    2 (proxy/make-upstreamtarget "127.0.0.1" 9003 1 t 2 0 0)))
+           (lc0 (proxy/proxy-select-target pv-lc (proxy/LbLeastConns) 0 1000))
+           ;; Circuit breaker: 2 failures trip t0 with 5000ms cooldown.
+           (f1 (proxy/upstream-record-failure (proxy/upstream-acquire-conn t0) 2 5000 1000))
+           (f2 (proxy/upstream-record-failure (proxy/upstream-acquire-conn f1) 2 5000 1050))
+           (pv-open (pvec-set pv0 0 f2))
+           (skip-res (proxy/proxy-select-target pv-open (proxy/LbRoundRobin) 0 3000))
+           ;; At now=6050 (>= open-until 6050), half-open probe selects t0 again; while probe is in flight (conns=1), second req skips t0!
+           (half-res (proxy/proxy-select-target pv-open (proxy/LbRoundRobin) 0 6050))
+           (f2-probing (proxy/upstream-acquire-conn f2))
+           (pv-probing (pvec-set pv0 0 f2-probing))
+           (no-herd (proxy/proxy-select-target pv-probing (proxy/LbRoundRobin) 0 6050))
+           ;; Success on half-open closes circuit and resets failures.
+           (recov (proxy/upstream-record-success f2-probing))
+           ;; Failure during half-open immediately re-opens circuit.
+           (retrip (proxy/upstream-record-failure f2-probing 2 5000 6050))
+           ;; 61-bit timestamp + cooldown saturates at i61-max instead of wrapping negative and wedging open forever.
+           (sat-f (proxy/upstream-record-failure t0 1 10000 1152921504606846970))
+           ;; Weighted least-conns uses exact product so large conns*weight never wraps 61-bit negative.
+           (pv-big (pvec-push (pvec-push (pvec-empty) (proxy/make-upstreamtarget "127.0.0.1" 9001 1 t 1000000000 0 0))
+                              (proxy/make-upstreamtarget "127.0.0.1" 9002 2000000000 t 10 0 0)))
+           (lc-big (proxy/proxy-select-target pv-big (proxy/LbLeastConns) 0 1000)))
+      (chk "rr-0" (equal (car r0) 0))
+      (chk "rr-1" (equal (car r1) 1))
+      (chk "rr-2" (equal (car r2) 2))
+      (chk "rr-wrap-0" (equal (car r3) 0))
+      (chk "lc-picks-lowest-1" (equal (car lc0) 1))
+      (chk "cb-1-fail-still-healthy" (proxy/upstreamtarget-healthy f1))
+      (chk "cb-2-fail-opens" (not (proxy/upstreamtarget-healthy f2)))
+      (chk "cb-open-until" (fx= (proxy/upstreamtarget-open-until-ms f2) 6050))
+      (chk "cb-unavailable-during-cooldown" (not (proxy/upstream-target-available-p f2 6049)))
+      (chk "cb-skip-open-picks-1" (equal (car skip-res) 1))
+      (chk "cb-half-open-at-expiry" (equal (car half-res) 0))
+      (chk "cb-half-open-single-probe-no-herd" (equal (car no-herd) 1))
+      (chk "cb-success-recovers" (and (proxy/upstreamtarget-healthy recov) (fx= (proxy/upstreamtarget-failures recov) 0)
+                                      (fx= (proxy/upstreamtarget-open-until-ms recov) 0)))
+      (chk "cb-half-open-fail-reopens" (and (not (proxy/upstreamtarget-healthy retrip))
+                                            (fx= (proxy/upstreamtarget-open-until-ms retrip) 11050)))
+      (chk "cb-open-until-saturates-i61max" (and (fx= (proxy/upstreamtarget-open-until-ms sat-f) 1152921504606846975)
+                                                 (proxy/upstream-target-available-p sat-f 1152921504606846975)))
+      (chk "lc-weighted-no-i61-mul-wrap" (equal (car lc-big) 1))
+      16))
+
+  ;; Verify Alt-Svc formatting, bounds, and non-clobbering behavior when caller explicitly sets Alt-Svc.
+  (def test-alt-svc-pure () -> i64
+    (let* ((ok1 (uni/unified-alt-svc-header 8443 3600))
+           (ok2 (uni/unified-alt-svc-header 443 0))
+           (bad-p0 (uni/unified-alt-svc-header 0 3600))
+           (bad-pmax (uni/unified-alt-svc-header 65536 3600))
+           (bad-ma-neg (uni/unified-alt-svc-header 443 -1))
+           (bad-ma-big (uni/unified-alt-svc-header 443 2147483648))
+           (r0 (wt/resp-text 200 "hi"))
+           (r-inj (uni/unified-maybe-add-alt-svc r0 "h3=\":8443\"; ma=3600"))
+           (r-custom (wt/resp-with-header r0 "Alt-Svc" "h3=\":9443\"; ma=60"))
+           (r-keep (uni/unified-maybe-add-alt-svc r-custom "h3=\":8443\"; ma=3600")))
+      (chk "alt-svc-format" (match ok1 ((res/Ok s) (equal s "h3=\":8443\"; ma=3600")) (_ nil)))
+      (chk "alt-svc-ma-0" (match ok2 ((res/Ok s) (equal s "h3=\":443\"; ma=0")) (_ nil)))
+      (chk "alt-svc-port-0-err" (res/err-p bad-p0))
+      (chk "alt-svc-port-65536-err" (res/err-p bad-pmax))
+      (chk "alt-svc-ma-neg-err" (res/err-p bad-ma-neg))
+      (chk "alt-svc-ma-big-err" (res/err-p bad-ma-big))
+      (chk "alt-svc-injected" (equal (hdr-val (wt/webresp-headers r-inj) "alt-svc") "h3=\":8443\"; ma=3600"))
+      (chk "alt-svc-never-clobbers" (equal (hdr-val (wt/webresp-headers r-keep) "alt-svc") "h3=\":9443\"; ma=60"))
+      8)))

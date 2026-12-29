@@ -1,0 +1,146 @@
+;;; tests/web/proxy_unified_test_mods/pu_trust.aln -- CIDR parsing, anti-spoofing and trusted X-Forwarded-For walk checks.
+;;; Topic module of tests/web/server/proxy_unified_test.aln.
+
+(module proxy_unified_test_mods.pu_trust
+  (export test-ip-cidr-pure test-untrusted-spoofing test-trusted-xff-walk)
+
+  (import result :as res)
+  (import web.types :as wt)
+  (import web.proxy :as proxy)
+  (import proxy_unified_test_mods.pu_common :only (chk mk-req))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 1. Pure Unit Tests: Trusted-Proxy Extraction, Anti-Spoofing & Validation
+  ;; ---------------------------------------------------------------------------
+
+  ;; Verify CIDR parsing, IPv4/IPv6 strict validation, and private allowlist membership.
+  (def test-ip-cidr-pure () -> i64
+    (let ((cfg (proxy/trusted-proxy-private-cfg 4)))
+      (chk "v4-valid" (proxy/ip-valid-p "203.0.113.42"))
+      (chk "v4-octal-reject" (not (proxy/ip-valid-p "010.0.0.1")))
+      (chk "v4-oob-reject" (not (proxy/ip-valid-p "256.0.0.1")))
+      (chk "v4-crlf-reject" (not (proxy/ip-valid-p "1.2.3.4\r\n")))
+      (chk "v4-space-reject" (not (proxy/ip-valid-p "1.2.3.4 ")))
+      (chk "v6-loopback-valid" (proxy/ip-valid-p "::1"))
+      (chk "v6-full-valid" (proxy/ip-valid-p "2001:db8::1"))
+      (chk "v6-bad-double-reject" (not (proxy/ip-valid-p "2001::db8::1")))
+      (chk "v6-zone-reject" (not (proxy/ip-valid-p "fe80::1%eth0")))
+      (chk "trusted-loopback" (proxy/ip-trusted-p "127.0.0.1" cfg))
+      (chk "trusted-10" (proxy/ip-trusted-p "10.25.30.40" cfg))
+      (chk "trusted-172-16" (proxy/ip-trusted-p "172.16.0.1" cfg))
+      (chk "trusted-172-31" (proxy/ip-trusted-p "172.31.255.254" cfg))
+      (chk "untrusted-172-32" (not (proxy/ip-trusted-p "172.32.0.1" cfg)))
+      (chk "trusted-192-168" (proxy/ip-trusted-p "192.168.1.9" cfg))
+      (chk "trusted-v6-loopback" (proxy/ip-trusted-p "::1" cfg))
+      (chk "untrusted-public" (not (proxy/ip-trusted-p "198.51.100.7" cfg)))
+      (chk "bad-cidr-err" (res/err-p (proxy/ip-cidr-parse "10.0.0.0/33")))
+      (chk "bad-max-hops-err" (res/err-p (proxy/trusted-proxy-cfg-build (list "127.0.0.1/32") -1)))
+      19))
+
+  ;; Verify untrusted peers ignore ALL forwarded headers completely (anti-spoofing).
+  (def test-untrusted-spoofing () -> i64
+    (let* ((cfg (proxy/trusted-proxy-private-cfg 4))
+           (req (mk-req (wt/ProtoH1) "198.51.100.99:44321" "app.example.com"
+                  (list (cons "X-Forwarded-For" "127.0.0.1, 10.0.0.1")
+                        (cons "X-Forwarded-Proto" "https")
+                        (cons "X-Forwarded-Host" "evil.attacker.test")
+                        (cons "Forwarded" "for=1.1.1.1;proto=https;host=spoof.test"))))
+           (ci (proxy/proxy-extract-client req cfg)))
+      (chk "untrusted-flag-nil" (not (proxy/clientinfo-trusted-p ci)))
+      (chk "untrusted-uses-peer-ip" (equal (proxy/clientinfo-client-ip ci) "198.51.100.99"))
+      (chk "untrusted-ignores-xfp" (equal (proxy/clientinfo-proto ci) "http"))
+      (chk "untrusted-ignores-xfh" (equal (proxy/clientinfo-host ci) "app.example.com"))
+      4))
+
+  ;; Verify trusted right-to-left X-Forwarded-For multi-hop walk, max-hops cap, Forwarded, and bad-input fail-closed.
+  (def test-trusted-xff-walk () -> i64
+    (let* ((cfg (proxy/trusted-proxy-private-cfg 3))
+           (cfg1 (proxy/trusted-proxy-private-cfg 1))
+           ;; Clean trusted chain: every proxy hop (127.0.0.1, 172.16.1.2, 10.0.0.9) is trusted up to client 203.0.113.5.
+           (r-multi (mk-req (wt/ProtoH1) "127.0.0.1:5000" "internal:8080"
+                      (list (cons "X-Forwarded-For" "203.0.113.5, 10.0.0.9, 172.16.1.2")
+                            (cons "X-Forwarded-Proto" "HTTPS")
+                            (cons "X-Forwarded-Host" "api.example.com:8443"))))
+           (ci-multi (proxy/proxy-extract-client r-multi cfg))
+           ;; Direct trusted edge hop (no XFF intermediary): XFP and XFH are honored.
+           (r-direct (mk-req (wt/ProtoH1) "10.0.0.5" "internal:8080"
+                       (list (cons "X-Forwarded-Proto" "https")
+                             (cons "X-Forwarded-Host" "edge.example.com"))))
+           (ci-direct (proxy/proxy-extract-client r-direct cfg))
+           ;; Spoofed / untrusted intermediary hop left of client: XFP & XFH MUST be rejected (anti-Host-poisoning!).
+           (r-spoof (mk-req (wt/ProtoH1) "127.0.0.1:5000" "internal:8080"
+                      (list (cons "X-Forwarded-For" "8.8.8.8, 203.0.113.5, 10.0.0.9, 172.16.1.2")
+                            (cons "X-Forwarded-Proto" "HTTPS")
+                            (cons "X-Forwarded-Host" "evil.attacker.test"))))
+           (ci-spoof (proxy/proxy-extract-client r-spoof cfg))
+           ;; Truncated max-hops walk (unverified hops remain): XFP & XFH MUST be rejected.
+           (r-cap (mk-req (wt/ProtoH1) "127.0.0.1" "internal"
+                    (list (cons "X-Forwarded-For" "203.0.113.5, 10.0.0.9, 172.16.1.2")
+                          (cons "X-Forwarded-Proto" "https")
+                          (cons "X-Forwarded-Host" "spoof-cap.test"))))
+           (ci-cap (proxy/proxy-extract-client r-cap cfg1))
+           (r-bad (mk-req (wt/ProtoH1) "127.0.0.1" "safe.example.com"
+                    (list (cons "X-Forwarded-For" "203.0.113.5, bad\r\ninject")
+                          (cons "X-Forwarded-Proto" "javascript")
+                          (cons "X-Forwarded-Host" "evil.com\r\nX-Hdr: 1"))))
+           (ci-bad (proxy/proxy-extract-client r-bad cfg))
+           (r-bad-host2 (mk-req (wt/ProtoH1) "10.0.0.2" "safe.example.com"
+                          (list (cons "X-Forwarded-Host" "user@evil.com/path"))))
+           (ci-bh2 (proxy/proxy-extract-client r-bad-host2 cfg))
+           (r-fwd (mk-req (wt/ProtoH1) "127.0.0.1" "internal"
+                    (list (cons "Forwarded" "for=\"[2001:db8::42]:443\";proto=https;host=\"[2001:db8::42]:8443\", for=10.0.0.7"))))
+           (ci-fwd (proxy/proxy-extract-client r-fwd cfg))
+           ;; IPv4-mapped IPv6 intermediate trusted proxy is unwrapped consistently with ip-trusted-p.
+           (r-mapped (mk-req (wt/ProtoH1) "127.0.0.1" "internal"
+                       (list (cons "X-Forwarded-For" "203.0.113.5, ::ffff:10.0.0.9")
+                             (cons "X-Forwarded-Proto" "https")
+                             (cons "X-Forwarded-Host" "mapped.example.com"))))
+           (ci-mapped (proxy/proxy-extract-client r-mapped cfg))
+           ;; Quoted ';' or ',' inside RFC 7239 Forwarded parameters must not smuggle host=/proto=/for=.
+           (r-fwd-qsemi (mk-req (wt/ProtoH1) "127.0.0.1" "safe.example.com"
+                          (list (cons "Forwarded" "by=\"edge;host=evil.test;x=1\";for=203.0.113.5"))))
+           (ci-fwd-qsemi (proxy/proxy-extract-client r-fwd-qsemi cfg))
+           (r-fwd-qcomma (mk-req (wt/ProtoH1) "127.0.0.1" "safe.example.com"
+                           (list (cons "Forwarded" "ext=\"a,for=10.0.0.1;proto=https,b\";for=203.0.113.5"))))
+           (ci-fwd-qcomma (proxy/proxy-extract-client r-fwd-qcomma cfg))
+           (r-fwd-dup (mk-req (wt/ProtoH1) "127.0.0.1" "safe.example.com"
+                        (list (cons "Forwarded" "for=203.0.113.5;host=good.test;host=evil.test"))))
+           (ci-fwd-dup (proxy/proxy-extract-client r-fwd-dup cfg))
+           (r-fwd-unterm (mk-req (wt/ProtoH1) "127.0.0.1" "safe.example.com"
+                           (list (cons "Forwarded" "for=\"203.0.113.5;proto=https"))))
+           (ci-fwd-unterm (proxy/proxy-extract-client r-fwd-unterm cfg)))
+      (chk "multi-trusted-p" (proxy/clientinfo-trusted-p ci-multi))
+      (chk "multi-rtl-stops-first-untrusted" (equal (proxy/clientinfo-client-ip ci-multi) "203.0.113.5"))
+      (chk "multi-xfp-https" (equal (proxy/clientinfo-proto ci-multi) "https"))
+      (chk "multi-xfh-valid" (equal (proxy/clientinfo-host ci-multi) "api.example.com:8443"))
+      (chk "direct-edge-xfp-https" (equal (proxy/clientinfo-proto ci-direct) "https"))
+      (chk "direct-edge-xfh-valid" (equal (proxy/clientinfo-host ci-direct) "edge.example.com"))
+      (chk "spoof-hop-extracts-client-ip" (equal (proxy/clientinfo-client-ip ci-spoof) "203.0.113.5"))
+      (chk "spoof-hop-rejects-xfp" (equal (proxy/clientinfo-proto ci-spoof) "http"))
+      (chk "spoof-hop-rejects-xfh" (equal (proxy/clientinfo-host ci-spoof) "internal:8080"))
+      (chk "max-hops-1-stops" (equal (proxy/clientinfo-client-ip ci-cap) "172.16.1.2"))
+      (chk "max-hops-1-rejects-xfp" (equal (proxy/clientinfo-proto ci-cap) "http"))
+      (chk "max-hops-1-rejects-xfh" (equal (proxy/clientinfo-host ci-cap) "internal"))
+      (chk "crlf-xff-fail-closed" (equal (proxy/clientinfo-client-ip ci-bad) "127.0.0.1"))
+      (chk "bad-xfp-fallback" (equal (proxy/clientinfo-proto ci-bad) "http"))
+      (chk "crlf-xfh-fallback" (equal (proxy/clientinfo-host ci-bad) "safe.example.com"))
+      (chk "userinfo-path-xfh-fallback" (equal (proxy/clientinfo-host ci-bh2) "safe.example.com"))
+      (chk "rfc7239-fwd-ipv6" (equal (proxy/clientinfo-client-ip ci-fwd) "2001:db8::42"))
+      (chk "rfc7239-fwd-proto" (equal (proxy/clientinfo-proto ci-fwd) "https"))
+      (chk "rfc7239-fwd-host" (equal (proxy/clientinfo-host ci-fwd) "[2001:db8::42]:8443"))
+      (chk "mapped-v6-proxy-walk-client" (equal (proxy/clientinfo-client-ip ci-mapped) "203.0.113.5"))
+      (chk "mapped-v6-proxy-walk-proto" (equal (proxy/clientinfo-proto ci-mapped) "https"))
+      (chk "mapped-v6-proxy-walk-host" (equal (proxy/clientinfo-host ci-mapped) "mapped.example.com"))
+      (chk "fwd-quoted-semi-no-host-spoof" (equal (proxy/clientinfo-host ci-fwd-qsemi) "safe.example.com"))
+      (chk "fwd-quoted-semi-keeps-for" (equal (proxy/clientinfo-client-ip ci-fwd-qsemi) "203.0.113.5"))
+      (chk "fwd-quoted-comma-no-proto-spoof" (equal (proxy/clientinfo-proto ci-fwd-qcomma) "http"))
+      (chk "fwd-quoted-comma-keeps-for" (equal (proxy/clientinfo-client-ip ci-fwd-qcomma) "203.0.113.5"))
+      (chk "fwd-dup-host-fail-closed" (equal (proxy/clientinfo-host ci-fwd-dup) "safe.example.com"))
+      (chk "fwd-unterminated-quote-fail-closed"
+        (and (equal (proxy/clientinfo-client-ip ci-fwd-unterm) "127.0.0.1")
+             (equal (proxy/clientinfo-proto ci-fwd-unterm) "http")))
+      (chk "auth-valid-ipv6" (proxy/proxy-valid-authority-p "[::1]:8443"))
+      (chk "auth-reject-port0" (not (proxy/proxy-valid-authority-p "a.test:0")))
+      (chk "auth-reject-port65536" (not (proxy/proxy-valid-authority-p "a.test:65536")))
+      (chk "auth-reject-leading-zero-port" (not (proxy/proxy-valid-authority-p "a.test:080")))
+      32)))
