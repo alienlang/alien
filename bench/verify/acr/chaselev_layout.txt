@@ -214,9 +214,9 @@ rt_acr_lib_drain_nur_mags NurMag+8 store arg:tc [<4]x16 x1 unix
 rt_acr_lib_drain_old_mags OldMag load arg:tc [<6]x16 x1 unix
 rt_acr_lib_drain_old_mags OldMag store arg:tc [<6]x16 x1 unix
 rt_acr_lib_drain_old_mags OldMag+8 store arg:tc [<6]x16 x1 unix
-rt_acr_lib_shutdown_poisoned frees &rt_lib_lifecycle_lock without holding it x1 android-a64,apple,object-a64,object-x64
-rt_acr_lib_shutdown_poisoned frees &rt_lib_lifecycle_lock x2 android-a64,apple,object-a64,object-x64
-rt_acr_lib_shutdown_poisoned takes &rt_lib_lifecycle_lock x1 android-a64,apple,object-a64,object-x64
+rt_acr_lib_shutdown_poisoned frees &rt_lib_lifecycle_lock without holding it x1 ios-a64,ios-sim-a64
+rt_acr_lib_shutdown_poisoned frees &rt_lib_lifecycle_lock x2 ios-a64,ios-sim-a64
+rt_acr_lib_shutdown_poisoned takes &rt_lib_lifecycle_lock x1 ios-a64,ios-sim-a64
 rt_acr_lib_stop_threads calls rt_acr_lib_drain_nur_mags tc=[[&acr_lib_thr_tab]+24]|[[&acr_lib_thr_tab]+40]|[[&acr_lib_thr_tab]+56]|[[&acr_lib_thr_tab]+72]|[[&acr_lib_thr_tab]+8]|[[&acr_lib_thr_tab][*]] x1 android-a64,darwin-a64,object-x64(lib) ios-a64,ios-sim-a64
 rt_acr_lib_stop_threads calls rt_acr_lib_drain_old_mags tc=[[&acr_lib_thr_tab]+24]|[[&acr_lib_thr_tab]+40]|[[&acr_lib_thr_tab]+56]|[[&acr_lib_thr_tab]+72]|[[&acr_lib_thr_tab]+8]|[[&acr_lib_thr_tab][*]] x1 android-a64,darwin-a64,object-x64(lib) ios-a64,ios-sim-a64
 rt_acr_mlane_append_chain calls rt_acr_mbox_append_imm_locked with no lock seen x1 unix
@@ -972,6 +972,9 @@ rt_acr_worker_entry takes arg:w x17 unix(!cleanup)
 rt_acr_worker_entry takes arg:w x18 unix(cleanup)
 rt_acr_worker_entry takes arg:w+176 x1 linux(no-reactor)
 rt_fatal_str calls rt_win_bt_save x1 windows
+rt_lib_fork_lock frees arg:a without holding it x1 android-a64,darwin-a64,object-a64,object-x64
+rt_lib_fork_lock frees arg:a x1 android-a64,darwin-a64,object-a64,object-x64
+rt_lib_fork_lock takes arg:a x1 android-a64,darwin-a64,object-a64,object-x64
 rt_w1s_rem_try_grow WinLedger eq tc x1 windows
 rt_w1s_rem_try_grow WinLedger load tc x1 windows
 rt_w1s_rem_try_grow WinLedger+32 eq 0 x2 windows
