@@ -232,6 +232,7 @@
           (_ nil)))
       (chk "pkce-verify-ok" (auth/pkce-verify-s256 rfc-v rfc-c))
       (chk "pkce-verify-wrong" (not (auth/pkce-verify-s256 rfc-v "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cN")))
+      (chk "pkce-reject-0" (not (auth/pkce-verifier-valid-p "")))
       (chk "pkce-reject-42" (not (auth/pkce-verifier-valid-p too-short)))
       (chk "pkce-reject-bad-char" (match (auth/pkce-code-challenge-s256 bad-char) ((res/Err _) t) (_ nil)))
       (chk "pkce-accept-128" (auth/pkce-verifier-valid-p v128))
