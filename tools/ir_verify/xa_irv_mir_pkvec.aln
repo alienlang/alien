@@ -397,7 +397,7 @@
 ;;; xav-xc-tc15-p) and `x19..x22` on AArch64. C and the callback trampoline keep them in frames the collector never scans
 ;;; and put the old values back on return. xav-xc-finish runs last, on a dump that every other check accepted:
 ;;;   1. a function whose AIR-L makes such a call declares, and its prologue writes (when that count is known), a count of
-;;;      at least one GC slot per root register, and at each GC call a counted slot may hold each root register;
+;;;      at least one GC slot per root register, and at each GC call a counted slot holds an exact copy of each root;
 ;;;   2. after a C call each root register is stale until it gets a value that is not from before the call: a load from a
 ;;;      word that was a counted slot during the call, a constant, a call result, a load through a fresh pointer, or a
 ;;;      number the collector ignores. A stale root register is read by nothing and reaches no call, trap or exit;
@@ -406,12 +406,14 @@
 ;;;   4. in every function, no word outside the counted slots holds a caller's root register at a GC call, or once the
 ;;;      function has installed a catch handler, at any call or trap;
 ;;;   5. AIR-H and AIR-L agree on the C calls (xav-xc-hmod-err).
-;;; Rules 1, 2 and 4 are one forward may-analysis over registers, vector registers and stack words. A state is
+;;; Rules 1, 2 and 4 share a forward analysis: provenance is may, exact copies are must. A state is
 ;;; `#(adr cls dflt cnt flags konst hs fmask)`:
 ;;;   0 adr    register -> entry-sp-relative address it holds, or xav-xc-unk for an unknown frame address
 ;;;   1 cls    location -> class, a set of bits that describe the word there. May: 1, 2, 4, 8 the caller's value of root register
 ;;;            0..3; 16 a value from before a C call; 128 a number made by a left shift of a word that may be an address, and
-;;;            256 such a number from before a C call, which a right shift turns back into 16. On every path: 32 the code
+;;;            256 such a number from before a C call, which a right shift turns back into 16. Must: bits 9..12 prove an
+;;;            exact, unmodified copy of root 0..3 on every incoming path. No shift cancellation or bit-width inference
+;;;            creates these facts: truncation at bit 64, even after a mask, cannot prove an exact save. On every path: 32 the code
 ;;;            word of a closure; 64 a number, which no collection moves (the last three only in C re-entry functions).
 ;;;            Locations: GPR `0..31`, vector register `32..63`, 64 a word at an unknown frame address, a stack word its
 ;;;            address minus 1000000
@@ -448,17 +450,21 @@
           (t (put st1 1 (put m k c))))))
 
 ;; Class of a word computed from words of classes `a` and `b` (64 for none): it may be what either may be, and is a number
-;; when both are; and of the join of two paths, which also keeps a closure code word.
+;; when both are. Computation never proves an exact root. A path join intersects exact-root and closure facts.
 (def- xav-xc-u ((a i64) (b i64)) -> i64 (fxor (fxand (fxor a b) 415) (fxand (fxand a b) 64)))
-(def- xav-xc-u2 ((a i64) (b i64)) -> i64 (fxor (fxand (fxor a b) 415) (fxand (fxand a b) 96)))
+(def- xav-xc-u2 ((a i64) (b i64)) -> i64 (fxor (fxand (fxor a b) 415) (fxand (fxand a b) 7776)))
 
-;; Class of the result of an operation other than a plain copy, sum or mask on a word of class `c`: as `c`, but a left-shifted
-;; word may be the address again.
+;; A computed or partial word keeps may-provenance, never exact-root facts. A left-shifted word may be an address again.
 (def- xav-xc-unshift ((c i64)) -> i64
   (if (fx= (fxand c 128) 0) (fxand c 479) (fxor (fxand c 31) (if (fx= (fxand c 256) 0) 0 16))))
-;; Class of a word of class `c` shifted left by at least 3: its tag bits are 0, so the collector takes it for a number.
+;; A left shift clears the tag, not provenance. Even a masked number derived from a root must stay derived through
+;; later operations. Never cancel shifts or infer that bits lost at the native 64-bit boundary were zero.
 (def- xav-xc-shl ((c i64)) -> i64
-  (cond ((not (fx= (fxand c 64) 0)) (fxand c 479)) ((fx= (fxand c 16) 0) 192) (t 448)))
+  (cond
+    ((not (fx= (fxand c 415) 0))
+     (fxor (fxand c 15) (if (fx= (fxand c 272) 0) 192 448)))
+    ((not (fx= (fxand c 64) 0)) 64)
+    (t 192)))
 
 ;; Union (xav-xc-u) of `acc` and the classes of the locations `k + bit` for the bits of `m`.
 (def- xav-xc-cls-mask ((st vec) (m i64) (k i64) (acc i64)) -> i64
@@ -481,7 +487,11 @@
   (if (fx= a (xav-xc-unk))
     (map-fold (lambda ((acc i64) (k i64) (c i64)) -> i64 (if (or (fx< k 0) (fx= k 64)) (fxor acc (fxand (xav-xc-unshift c) 31)) acc)) (at st 2) (at st 1))
     (let ((c (xav-xc-load-words st (fxand a -8) hi (fxor 96 (xav-xc-cls st 64)))))
-      (if (and (fx= (fxand a 7) 0) (fx= (fxand (fx- hi a) 7) 0)) c (xav-xc-unshift c)))))
+      (cond
+        ((and (fx= (fxand a 7) 0) (fx= (fx- hi a) 8) (fx= (xav-xc-cls st 64) 0))
+         (xav-xc-cls st (fx- a 1000000)))
+        ((and (fx= (fxand a 7) 0) (fx= (fxand (fx- hi a) 7) 0)) c)
+        (t (xav-xc-unshift c))))))
 (def- xav-xc-load-words ((st vec) (w i64) (hi i64) (acc i64)) -> i64
   (if (fx>= w hi) acc (xav-xc-load-words st (fx+ w 8) hi (xav-xc-u2 acc (xav-xc-cls st (fx- w 1000000))))))
 
@@ -546,10 +556,12 @@
 
 ;;; ---- Catch handlers, jump tables and functions that never collect ----
 
-;; True when `ins` takes the address of a local label (block map `l2b`) other than the entry block, which only the installation
-;; of a catch handler needs. The entry is a function pointer: both verifiers refuse a catch record that names it as handler.
-(def xav-xc-catch-ins-p ((x64 bool) (ins list) (l2b xai-str-int-map)) -> bool
-  (and (if x64 (fx= (car ins) 15) (or (eq (car ins) 'adr-lbl) (eq (car ins) 'adr-lbl-add))) (fx> (get-or l2b (xav-lbl-key (xav-i2 ins)) 0) 0)))
+;; True when `ins` takes a local label's address, except the function's own entry label `nm`. A leading align32 puts
+;; that entry in block 1 on AArch64. Never exempt another label by block index: genuine handlers must stay tracked.
+;; Both verifiers separately refuse a catch record that names the function entry as its handler.
+(def xav-xc-catch-ins-p ((x64 bool) (ins list) (l2b xai-str-int-map) (nm str)) -> bool
+  (and (if x64 (fx= (car ins) 15) (or (eq (car ins) 'adr-lbl) (eq (car ins) 'adr-lbl-add)))
+       (has l2b (xav-lbl-key (xav-i2 ins))) (not (equal (xav-lbl-key (xav-i2 ins)) (xav-lbl-key nm)))))
 
 ;; Jump tables `((label target...) ...)` of MIR entry `fe`, and those tables that the indirect jump at `i` through register
 ;; `r` dispatches on (nil when it is no dispatch on a table with local targets only).
@@ -568,16 +580,16 @@
   (case (car ins) ((7 8 9) (xav-i1 ins)) ((5 6) (xav-i2 ins)) (else nil)))
 
 ;; What x86-64 instructions `i..n-1` of one function may collect, as xav-a64-gc-scan-nogc: `(values gc-p callees)`.
-(def- xav-xc-x64-scan ((imap vec) (i i64) (n i64) (l2b xai-str-int-map) (jt list) (known xai-str-set) (tbls any) (cs list)) -> (values bool list)
+(def- xav-xc-x64-scan ((imap vec) (i i64) (n i64) (l2b xai-str-int-map) (jt list) (known xai-str-set) (tbls any) (cs list) (nm str)) -> (values bool list)
   (if (fx>= i n)
     (values nil cs)
     (let* ((ins (at imap i)) (op (car ins)) (tgt (xav-xc-x64-xfer-lbl ins)) (fn (if (stringp tgt) (xav-norm-callee-fn tgt) nil)))
       (cond
-        ((or (fx= op 59) (xav-xc-catch-ins-p t ins l2b) (and (fx= op 60) (not (xav-xc-jtbl-p t imap i (xav-i1 ins) jt l2b)))) (values t cs))
-        ((or (null tgt) (and (not (fx= op 9)) (has l2b (xav-lbl-key tgt)))) (xav-xc-x64-scan imap (fx+ i 1) n l2b jt known tbls cs))
+        ((or (fx= op 59) (xav-xc-catch-ins-p t ins l2b nm) (and (fx= op 60) (not (xav-xc-jtbl-p t imap i (xav-i1 ins) jt l2b)))) (values t cs))
+        ((or (null tgt) (and (not (fx= op 9)) (has l2b (xav-lbl-key tgt)))) (xav-xc-x64-scan imap (fx+ i 1) n l2b jt known tbls cs nm))
         ((not (stringp tgt)) (values t cs))
-        ((xav-xc-x64-nogc-p tgt (map) tbls) (xav-xc-x64-scan imap (fx+ i 1) n l2b jt known tbls cs))
-        ((has known fn) (xav-xc-x64-scan imap (fx+ i 1) n l2b jt known tbls (cons fn cs)))
+        ((xav-xc-x64-nogc-p tgt (map) tbls) (xav-xc-x64-scan imap (fx+ i 1) n l2b jt known tbls cs nm))
+        ((has known fn) (xav-xc-x64-scan imap (fx+ i 1) n l2b jt known tbls (cons fn cs) nm))
         (t (values t cs))))))
 
 ;; True when an x86-64 call of `tgt` never collects: a trap, a strict-noalloc routine or tsan hook, a declared extern leaf
@@ -592,7 +604,7 @@
   (let* ((known (xav-a64-gc-known-set fents (map)))
          (e (xav-list-fold (lambda (acc fe) -> any
                              (let* ((nm (nth 0 fe)) (ix (xav-xc-x64-index fe icache)) (imap (nth 1 ix)))
-                               (bind (gc cs) (xav-xc-x64-scan imap 0 (vec-len imap) (nth 4 ix) (xav-xc-jtbls fe) known tbls nil)
+                               (bind (gc cs) (xav-xc-x64-scan imap 0 (vec-len imap) (nth 4 ix) (xav-xc-jtbls fe) known tbls nil nm)
                                  (cons (if gc (cons nm (car acc)) (car acc)) (xav-a64-gc-rev-add cs nm (cdr acc))))))
               (cons nil (map)) fents)))
     (xav-a64-gc-comp (map-keys known) (xav-a64-gc-close (car e) (cdr e) (map)) (map))))
@@ -602,7 +614,7 @@
 ;;; ---- One instruction ----
 
 ;; `st` after x86-64 `ins`, no call or jump, of a function with blocks `l2b`.
-(def- xav-xc-x64-step ((st vec) (ins list) (l2b xai-str-int-map)) -> vec
+(def- xav-xc-x64-step ((st vec) (ins list) (l2b xai-str-int-map) (nm str)) -> vec
   (let* ((op (car ins)) (sp (get-or (at st 0) 4 (xav-xc-unk))))
     (case op
       ((0 10 13 21 28 51 71 75 150) st)
@@ -622,12 +634,12 @@
                (t (xav-xc-set-adr s1 d (xav-xc-adr+ a (if (fx= op 11) k (fx- 0 k))))))))
       (14 (let ((d (xav-i1 ins)) (b (xav-i2 ins)))
             (xav-xc-set-adr (xav-xc-set-cls st d (fxand (xav-xc-cls st b) 479)) d (xav-xc-adr+ (get-or (at st 0) b nil) (xav-i3 ins)))))
-      (15 (xav-xc-set-adr (xav-xc-set-cls (xav-xc-catch st t ins l2b sp) (xav-i1 ins) 64) (xav-i1 ins) nil))
+      (15 (xav-xc-set-adr (xav-xc-set-cls (xav-xc-catch st t ins l2b sp nm) (xav-i1 ins) 64) (xav-i1 ins) nil))
       (else (xav-xc-x64-gen st ins op)))))
 
 ;; `st` after `ins`, which may take the address of a catch handler that resumes at stack pointer `sp`.
-(def- xav-xc-catch ((st vec) (x64 bool) (ins list) (l2b xai-str-int-map) (sp i64)) -> vec
-  (if (not (xav-xc-catch-ins-p x64 ins l2b))
+(def- xav-xc-catch ((st vec) (x64 bool) (ins list) (l2b xai-str-int-map) (sp i64) (nm str)) -> vec
+  (if (not (xav-xc-catch-ins-p x64 ins l2b nm))
     st
     (let ((b (get l2b (xav-lbl-key (xav-i2 ins)))) (hs (at st 6)))
       (put (put st 4 (fxor (at st 4) 1)) 6 (put hs b (if (fx= (get-or hs b sp) sp) sp (xav-xc-unk)))))))
@@ -638,7 +650,8 @@
   (cond
     ((fx= heap 1) (fxand c 31))
     ((or (fx= heap 2) (fx= op 53) (fx= op 93) (fx= op 141)) 64)
-    ((and (fx= op 31) (fx>= (xav-i2 ins) 0) (fx< (xav-i2 ins) 4096)) 64)
+    ((and (fx= op 31) (fx>= (xav-i2 ins) 0) (fx< (xav-i2 ins) 4096))
+     (fxor 64 (if (fx= (xav-i2 ins) 0) 0 (fxand c 15))))
     ((and (fx= op 34) (fx>= (xav-i2 ins) 3)) (xav-xc-shl c))
     ((or (fx= op 16) (fx= op 70)) 0)
     (t (case op ((2 23 24 25 26 27 31 32 33 34 61 62 76 77 148 163) c) (else (xav-xc-unshift c))))))
@@ -653,7 +666,8 @@
              (hi (xav-xc-adr+ a width)) (st-p (or (fx= mk 3) (fx= mk 4) (fx= mk 5) (fx= mk 7)))
              (ld (if (or (null a) (and st-p (not (fx= mk 4)) (not (fx= mk 7)))) 96 (xav-xc-load st a hi)))
              (rc (xav-xc-cls-mask st xr 32 (xav-xc-cls-mask st (if (null a) rm (fxand rm (fxxor (xav-bit base) -1))) 0 64)))
-             (c (xav-xc-x64-res ins op (xav-xc-u ld rc) (cond ((or (fx= mk 0) (not (null a))) 0) ((fx>= width 8) 1) (t 2))))
+             (c (if (and (fx= op 2) (not (null a)) (fx= width 8)) ld
+                  (xav-xc-x64-res ins op (xav-xc-u ld rc) (cond ((or (fx= mk 0) (not (null a))) 0) ((fx>= width 8) 1) (t 2)))))
              (clo (cond ((not (fx= op 2)) 0) ((null a) (if (fx= disp 4) 32 0)) (t (fxand ld 32))))
              (s1 (if (and st-p (not (null a)))
                    (xav-xc-store-cnt (xav-xc-store st a hi (if (fx= op 3) (xav-xc-cls st (xav-i3 ins)) (xav-xc-u ld rc))) 5 a hi (if (fx= op 142) (xav-i3 ins) -1))
@@ -663,7 +677,7 @@
 
 ;; `st` after AArch64 `ins`, no call or jump, of a function with blocks `l2b`. Register 31 is sp as a base and in moves and
 ;; immediate adds, and zero as a stored or loaded value.
-(def- xav-xc-a64-step ((st vec) (ins list) (l2b xai-str-int-map)) -> vec
+(def- xav-xc-a64-step ((st vec) (ins list) (l2b xai-str-int-map) (nm str)) -> vec
   (let ((op (car ins)))
     (case op
       ((lbl cmp-i cmp-r tst-bm brk) st)
@@ -692,7 +706,7 @@
            (xav-xc-konst (xav-xc-set-adr (xav-xc-set-cls st d (if (eq op 'mov-rr) c (fxand c 479))) d (xav-xc-adr+ a n)) d -1))))
       (movz (xav-xc-konst (xav-xc-set-adr (xav-xc-set-cls st (xav-i1 ins) 64) (xav-i1 ins) nil) (xav-i1 ins) (if (equal (xav-i3 ins) 0) (xav-i2 ins) -1)))
       ((adr-lbl adr-lbl-add)
-       (xav-xc-konst (xav-xc-set-adr (xav-xc-set-cls (xav-xc-catch st nil ins l2b (get-or (at st 0) 31 (xav-xc-unk))) (xav-i1 ins) 64) (xav-i1 ins) nil)
+       (xav-xc-konst (xav-xc-set-adr (xav-xc-set-cls (xav-xc-catch st nil ins l2b (get-or (at st 0) 31 (xav-xc-unk)) nm) (xav-i1 ins) 64) (xav-i1 ins) nil)
          (xav-i1 ins) -1))
       (else (xav-xc-a64-gen st ins op)))))
 
@@ -721,7 +735,7 @@
     ((fx= heap 1) (fxand c 31))
     ((or (fx= heap 2) (eq op 'svc) (eq op 'fcvtzs-xd)) 64)
     ((eq op 'adr-ldr-x) 0)
-    ((and (eq op 'and-bm) (equal (xav-i3 ins) 0) (fx< (xav-i4 ins) 12)) 64)
+    ((and (eq op 'and-bm) (equal (xav-i3 ins) 0) (fx< (xav-i4 ins) 12)) (fxor 64 (fxand c 15)))
     ((and (eq op 'ubfm) (xav-a64-gc-ubfm-fix-p (xav-i3 ins) (xav-i4 ins))) (xav-xc-shl c))
     (t (case op ((add-r sub-r orr-r eor-r and-r bic-r orn-r and-bm orr-bm eor-bm adds-i subs-i adds-i12 subs-i12 adds-r subs-r adc movk movn
                   csel csinc csinv csneg cset neg-r mvn-r add-r-lsl sub-r-lsl orr-r-lsl eor-r-lsl and-r-lsl add-ext sub-ext) c)
@@ -770,7 +784,8 @@
 ;; of the call, which are numbers.
 (def- xav-xc-post-c ((st vec) (x64 bool) (fp i64) (stale i64) (saved i64)) -> vec
   (let* ((h (xav-xc-hdr st fp)) (n (if (or (null h) (fx< (at st 3) 0)) 0 (at st 3)))
-         (old (lambda ((c i64)) -> i64 (if (fx= (fxand c 128) 0) (fxand c 479) (fxor (fxand c 479) 256))))
+         ;; Counted exact copies move with the collector and still match the current root after a reload.
+         (old (lambda ((c i64)) -> i64 (if (fx= (fxand c 128) 0) (fxand c 8159) (fxor (fxand c 479) 256))))
          (s0 (xav-xc-set-mask-cls (put (put (put st 1 (map)) 2 16) 5 (map)) stale 0 16))
          (s1 (map-fold (lambda ((s vec) (k i64) (c i64)) -> vec
                          (if (and (not (fx= (fxand c 64) 0)) (or (fx< k 0) (and (fx< k 32) (not (fx= (fxand saved (xav-bit k)) 0)))))
@@ -795,18 +810,20 @@
                          (if (or (fx< k 0) (fx= k 64)) s
                            (let ((b (if (fx< k 32) (xav-bit k) 0)))
                              (xav-xc-set-cls s k
-                               (fxor (fxand c (if (fx= (fxand saved b) 0) 479 511))
+                               (fxor (fxor (fxand c (if (fx= (fxand saved b) 0) 479 511))
+                                           (if (fx= (fxand (fxand saved rmask) b) 0) 0 (fxand c 7680)))
                                      (if (and gc (fx= (fxand rmask b) 0) (not (fx= (fxand c 15) 0))) 16 0))))))
                s0 (at st 1))))
     (if keep s1
       (xav-xc-set-cls (xav-xc-set-cls (xav-xc-set-mask s1 ret 0 0 nil) 32 0) 0
         (if (or (xav-rt-i64-unbox-p tgt) (xav-rt-fx-ret-p tgt) (and (stringp tgt) (xav-str-starts-with-p tgt "rt_ffi_val_to_"))) 64 0)))))
 
-;; Index in `roots` of the first root register with no copy in a counted slot of `st` that is current, or -1.
+;; Index in `roots` of the first root with no current must-exact copy in a counted slot, or -1.
+;; May-provenance and numeric/shifted classes never contribute to save coverage.
 (def- xav-xc-unsaved ((st vec) (fp i64) (nr i64)) -> i64
   (let ((m (map-fold (lambda ((acc i64) (k i64) (c i64)) -> i64
-                       (if (and (fx< k 0) (fx= (fxand c 16) 0) (not (fx= (fxand c 15) 0)) (xav-xc-counted-p st fp (fx+ k 1000000)))
-                         (fxor acc (fxand c 15)) acc))
+                       (if (and (fx< k 0) (fx= (fxand c 16) 0) (xav-xc-counted-p st fp (fx+ k 1000000)))
+                         (fxor acc (fxand (fxshr c 9) 15)) acc))
              0 (at st 1))))
     (xav-xc-low-bit (fxand (fxxor m 15) (fx- (fxshl 1 nr) 1)) 0)))
 (def- xav-xc-low-bit ((m i64) (i i64)) -> i64 (cond ((fx= m 0) -1) ((fx= (fxand m 1) 0) (xav-xc-low-bit (fxshr m 1) (fx+ i 1))) (t i)))
@@ -890,7 +907,7 @@
       (cond
         ((not (equal err "")) (values (cat "@" (str i) ": R4 violation: " err) nil ac))
         ((fx= k 0)
-         (let* ((s1 (if x64 (xav-xc-x64-step st ins (at cx 3)) (xav-xc-a64-step st ins (at cx 3)))) (n (at s1 3)) (p (at ac 1)))
+         (let* ((s1 (if x64 (xav-xc-x64-step st ins (at cx 3) (at cx 1)) (xav-xc-a64-step st ins (at cx 3) (at cx 1)))) (n (at s1 3)) (p (at ac 1)))
            (xav-xc-blk cx b (fx+ i 1) e s1 edges
              (if (and (fx< (at st 3) 0) (fx>= n 0) (or (fx< p 0) (fx< n p))) (put ac 1 n) ac))))
         ((fx>= k 6) (values "" edges ac))
@@ -938,7 +955,8 @@
          (imap (nth (if x64 1 0) ix)) (bmap (nth (if x64 2 1) ix)) (nb (vec-len bmap)) (sp (if x64 4 31)) (k (xav-list-len roots))
          (rmask (xav-list-fold (lambda ((m i64) (r i64)) -> i64 (fxor m (xav-bit r))) 0 roots))
          (cx (vec x64 nm imap (nth (if x64 4 3) ix) roots ent nogc sn tbls (xav-xc-jtbls fe) rmask bmap nb))
-         (cls (car (xav-list-fold (lambda (a (r i64)) -> any (cons (put (car a) r (cdr a)) (fx* 2 (cdr a)))) (cons (map) 1) roots)))
+         (cls (car (xav-list-fold (lambda (a (r i64)) -> any
+                                   (cons (put (car a) r (fxor (cdr a) (fxshl (cdr a) 9))) (fx* 2 (cdr a)))) (cons (map) 1) roots)))
          (st0 (vec (put (map) sp 0) cls 0 -1 (if (null ent) 0 4) (map) (map) (xav-bit sp))))
     (if (fx= nb 0)
       ""

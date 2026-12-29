@@ -36,6 +36,12 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   or a second object for its public entry points. It works on ELF64, Mach-O64 and Wasm32, and `--emit-header` declares the same
   visibility. `--verify-ir` now also checks that a `--hidden` object exports only the leaves declared default. Modules that
   don't use the attribute compile to the same bytes.
+- `alien-ir-verify` keeps GC root provenance through partial shifts and masks on x86-64 and AArch64, so a reconstructed
+  root cannot hide in an uncounted stack slot across a collecting call. Exact root copies are separate must-facts:
+  masks, shifts, multiply, partial loads and mixed-path joins cannot count as saves in C re-entry functions, even
+  when a mask precedes a shift that reaches or crosses bit 64. AArch64 functions with a leading `align32` may
+  take their own entry address without being mistaken for catch handlers. The verifier also recognizes the exact
+  arities of four ACR descriptor I/O wrappers; the builtin-table regression audit has no drift.
 - The AlienDB guide lists the known problems of the `ALNR` cluster and of TCP Raft. Acknowledged writes can be lost
   after a failover, a membership change, a move whose `MIG_COMMIT` reply gets lost, a stale read in a transaction or a
   failed disk write. Clusters with one replica for each shard are affected by the move and the stale reads. A Raft

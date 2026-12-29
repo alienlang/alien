@@ -2167,6 +2167,7 @@
 ;; exempt from the GC rules, a root register left stale on some path to each kind of use and exit, roots of a tc-r15
 ;; dump, and ordinary functions keeping a root in an uncounted slot across a GC call, modified or not.
 (def- xav-xc-x64-neg-rows () -> list
+  (append (xav-xc-shift-rows t)
   (let ((w64 '(tgt-win64)))
     (list
       (list "zero-slot-no-call" nil 'c_fn 0 '((12 4 8) epi) (xav-xc-why-few 0 3))
@@ -2227,7 +2228,7 @@
         "R4 violation: C re-entry function leaves callee-saved GC root reg r15 unsaved in a counted GC slot at call rt_b_cons")
       (list "uncounted-rbx" nil nil 0 '((12 4 24) (3 5 -16 3) (4 3 8) cc (2 3 5 -16) epi) (xav-xc-why-out "rbx"))
       (list "uncounted-r14-unmodified" nil nil 0 '((12 4 24) (3 5 -16 14) cc (2 14 5 -16) epi) (xav-xc-why-out "r14"))
-      (list "uncounted-r15" nil nil 0 '((12 4 24) (3 5 -16 15) (4 15 8) cc (2 15 5 -16) epi) (xav-xc-why-out "r15")))))
+      (list "uncounted-r15" nil nil 0 '((12 4 24) (3 5 -16 15) (4 15 8) cc (2 15 5 -16) epi) (xav-xc-why-out "r15"))))))
 
 ;; Positive x86-64 rows. `emit-*` hold what the compiler emits for two C calls around an allocation, without the FFI
 ;; frame chain and heap-pointer words that only privileged code may write. The rest: a C call in an unreachable block
@@ -2289,6 +2290,7 @@
 
 ;; Negative AArch64 rows, as xav-xc-x64-neg-rows.
 (def- xav-xc-a64-neg-rows () -> list
+  (append (xav-xc-shift-rows nil)
   (list
     (list "zero-slot-no-call" nil 'c_fn 0 '(hdr0 epi) (xav-xc-why-few 0 4))
     (list "no-header-no-call" nil 'c_fn 0 '(epi) (xav-xc-why-few 0 4))
@@ -2334,7 +2336,7 @@
     (list "catch-trap-bl" nil nil 0 (xav-xc-a64-catch-body '(hdr0) '((cbz 0 9) (bl "rt_prim_oob") (brk 0) (lbl 9))) (xav-xc-why-catch))
     (list "uncounted-x19-unmodified" nil nil 0 '(hdr0 (stur-x 19 29 -24) cc (ldur-x 19 29 -24) epi) (xav-xc-why-out "x19"))
     (list "uncounted-x22-below" nil nil 1 '((stur-x 16 29 -8) (movz 17 7 0) (stur-x 17 29 -16) (stur-x 22 29 -24) cc (ldur-x 22 29 -24) epi)
-      (xav-xc-why-out "x22"))))
+      (xav-xc-why-out "x22")))))
 
 ;; Positive AArch64 rows, as xav-xc-x64-pos-rows; `emit` has the paired saves and reloads of the compiler.
 (def- xav-xc-a64-pos-rows () -> list
@@ -2493,6 +2495,43 @@
       (list "own-entry-catch" (funcall h-fn (funcall ctch (list own (if x64 '(4 0 8) '(movz 0 7 0)) 'len)))
         (cat "R4 violation: callee-saved GC root reg " reg " saved outside the counted GC slots at call rt_b_len under a catch handler")))))
 
+;; Root bits survive partial shifts and masks, even when the current tag looks numeric. Each row saves the result in
+;; an uncounted slot before a collecting call. Counts outside 0..63 are separately refused by the MIR schema.
+(def- xav-xc-shift-rows ((x64 bool)) -> list
+  (let* ((shifts (if x64
+                   '(("shl-shr3" (34 0 3) (35 0 3)) ("shl-sar3" (34 0 3) (36 0 3))
+                     ("shl3" (34 0 3)) ("shr3" (35 0 3)) ("sar3" (36 0 3))
+                     ("shl63" (34 0 63)) ("shl64" (34 0 64)) ("shl67-shr3" (34 0 67) (35 0 3))
+                     ("mask-shl-shr3" (31 0 -8) (34 0 3) (35 0 3)) ("partial-mask" (31 0 4095)))
+                   '(("lsl-lsr3" (ubfm 3 3 61 60) (ubfm 3 3 3 63))
+                     ("lsl-asr3" (ubfm 3 3 61 60) (sbfm 3 3 3 63))
+                     ("lsl3" (ubfm 3 3 61 60)) ("lsr3" (ubfm 3 3 3 63)) ("asr3" (sbfm 3 3 3 63))
+                     ("lsl63" (ubfm 3 3 1 0)) ("sbfiz3" (sbfm 3 3 61 60))
+                     ("mask-lsl-lsr3" (and-bm 3 3 61 60) (ubfm 3 3 61 60) (ubfm 3 3 3 63))
+                     ("partial-mask" (and-bm 3 3 0 11)))))
+         (calls (if x64 '("rt_b_substring" "rt_b_xa_try") '("rt_b_xa_try"))))
+    (xav-list-fold
+      (lambda ((acc list) (callee str)) -> list
+        (xav-list-fold
+          (lambda ((a list) (sh list)) -> list
+            (cons (list (cat "root-" (car sh) "-" callee) nil nil 0
+                    (append (if x64 '((12 4 24) (1 0 3)) '((stur-x 16 29 -8) (mov-rr 3 19)))
+                      (append (cdr sh)
+                        (append (if x64 '((3 5 -16 0) (4 7 7) (4 6 7) (4 2 7)) '((stur-x 3 29 -24) (movz 0 7 0)))
+                          (list (list (if x64 9 'bl) callee) 'epi))))
+                    (if (and x64 (or (equal (car sh) "shl64") (equal (car sh) "shl67-shr3")))
+                      "shift immediate out of 0..63"
+                      (cat "R4 violation: callee-saved GC root reg " (if x64 "rbx" "x19")
+                           " saved outside the counted GC slots at call " callee))) a))
+          acc shifts))
+      nil calls)))
+
+;; Prepend align32 to the first AArch64 function, keeping its entry label and every catch label unchanged.
+(def- xav-xc-align-dump ((d list)) -> list
+  (let* ((fs (nth 4 d)) (f (car fs)) (f1 (append (list (nth 0 f) (nth 1 f) (nth 2 f) (nth 3 f))
+                                        (cons (cons '(align32) (nth 4 f)) (cdr (cdr (cdr (cdr (cdr f)))))))))
+    (append (list (nth 0 d) (nth 1 d) (nth 2 d) (nth 3 d)) (cons (cons f1 (cdr fs)) (cdr (cdr (cdr (cdr (cdr d)))))))))
+
 ;; Dumps `(name dump want)` for either target that need more than one body: AIR-L blocks of xav-xc-reach-rows, an AIR-H call that
 ;; AIR-L dropped, a frame whose prologue writes fewer slots than its metadata claims, and `xfn_xc` keeping a caller's
 ;; root register in an uncounted slot around a call of a function that collects without a plain call: through a tail or
@@ -2518,7 +2557,12 @@
         (list "airh-same-calls" (xav-xc-dump x64 md dead dead (xav-xc-quiet x64 k k)) "")
         (list "own-callee-case" (xav-xc-dump x64 md nil (append (xav-xc-c-mod nil 'xfn_Helper nil 1) '((func xfn_Helper ((a val)) -> (val) (attrs) (block entry ((a val)) (ret a)))))
                                  (xav-xc-case-mir x64)) (xav-xc-why-name "xfn_helper")))
-      (append (append (xav-xc-two-catch-cases x64 md) (append (xav-xc-own-entry-cases x64 md) r1))
+      (append (append (xav-xc-two-catch-cases x64 md)
+                (append (if x64 nil
+                          (xav-list-fold (lambda ((acc list) r) -> list
+                                           (cons (list (cat "align32-" (car r)) (xav-xc-align-dump (nth 1 r)) (nth 2 r)) acc))
+                            nil (xav-xc-own-entry-cases nil md)))
+                  (append (xav-xc-own-entry-cases x64 md) r1)))
         (xav-list-fold (lambda ((acc list) b) -> list
                          (cons (list (car b)
                                  (xav-xc-dump x64 md nil nil
@@ -2633,12 +2677,82 @@
         (xav-xc-callee-neg-rows))
       (xav-xc-x64-neg-rows))))
 
+;; A shifted root in its counted slot is not an exact root save, even if execution loops or traps after the GC call.
+(def- xav-xc-counted-shift-dump ((x64 bool) (shift i64)) -> list
+  (xav-xc-counted-derived-dump x64
+    (list (if x64 (list 34 0 shift) (list 'ubfm 3 3 (fx- 64 shift) (fx- 63 shift))))))
+
+;; Shared C re-entry frame for computed-root repros; an empty `ops` list is an exact-copy positive control.
+(def- xav-xc-counted-derived-dump ((x64 bool) (ops list)) -> list
+  (list (if x64 'xa-air-mir-dump 'xa-air-a64-mir-dump) "air" nil
+    '(air-module m (func xfn_t ((a val)) -> (val) (attrs)
+       (block entry ((a val)) (call.ext (sym rt_b_cons) (i 0) (i 1)) (ret a))))
+    (list (if x64
+            (list "xfn_t" 3 80 t
+              (append '((0 "xfn_t") (18 5) (1 5 4) (20 3) (1 0 3))
+                (append ops
+                  '((18 0) (18 14) (18 15) (12 4 16) (4 7 8) (4 6 7) (9 "rt_b_cons")
+                    (0 5) (7 5) (1 4 5) (19 5) (21)))))
+            (list "xfn_t" 4 64 t
+              (append '((lbl "xfn_t") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 48)
+                        (movz 16 4 0) (stur-x 16 29 -8) (mov-rr 3 19))
+                (append ops
+                  '((stur-x 3 29 -16) (stp-off 21 20 29 -4) (stur-x 22 29 -40)
+                    (movz 0 7 0) (movz 1 7 0) (bl "rt_b_cons") (ldur-x 19 29 -16)
+                    (ldp-off 21 20 29 -4) (ldur-x 22 29 -40) (bl "rt_prim_oob") (brk 0)
+                    (mov-rr 31 29) (ldp-post 29 30 31 2) (ret)))))))))
+
+;; Computed roots must not count as exact saves: masks before shifts, lossy cancellations, multiply, and recombined pieces.
+;; The mask/shift boundary twins place the mask's high bit at bit 63 and past bit 63; neither proves an exact root.
+(def- xav-xc-counted-derived-rows ((x64 bool)) -> list
+  (if x64
+    '(("and4095-shl3" ((31 0 4095) (34 0 3)))
+      ("and7-shl3" ((31 0 7) (34 0 3)))
+      ("shl3-imul" ((34 0 3) (37 0 0)))
+      ("shl40-shr40" ((34 0 40) (35 0 40)))
+      ("shl4-shr4" ((34 0 4) (35 0 4)))
+      ("shl60-shr60" ((34 0 60) (35 0 60)))
+      ("two-pieces" ((1 1 3) (31 0 7) (31 1 4088) (32 0 1) (34 0 3)))
+      ("mask-high-bit63" ((31 0 4095) (34 0 52)))
+      ("mask-past-bit63" ((31 0 4095) (34 0 53)))
+      ("mask-shift64" ((31 0 4095) (34 0 64)))
+      ("copy" ((34 0 4) (35 0 4) (1 1 0) (1 0 1)))
+      ("mixed-path" ((10 7 7) (5 "e" 1) (34 0 4) (35 0 4) (0 1))))
+    '(("and4095-lsl3" ((and-bm 3 3 0 11) (ubfm 3 3 61 60)))
+      ("and7-lsl3" ((and-bm 3 3 0 2) (ubfm 3 3 61 60)))
+      ("lsl3-lsr3-mask" ((ubfm 3 3 61 60) (ubfm 3 3 3 63) (and-bm 3 3 61 60)))
+      ("lsl3-mul" ((ubfm 3 3 61 60) (mul 3 3 3)))
+      ("mask-high-bit63" ((and-bm 3 3 0 11) (ubfm 3 3 12 11)))
+      ("mask-past-bit63" ((and-bm 3 3 0 11) (ubfm 3 3 11 10)))
+      ("mask-shift64" ((and-bm 3 3 0 11) (ubfm 3 3 64 63)))
+      ("copy" ((ubfm 3 3 61 60) (mov-rr 4 3) (mov-rr 3 4))))))
+
+;; Expand the computed-root rows for the x86-64 negative suite or its exact diagnostic expectations.
+(def- xav-xc-counted-derived-cases ((expected bool)) -> list
+  (xav-list-fold (lambda ((acc list) r) -> list
+                   (cons (cons (cat "air-mir-neg-xc-derived-" (car r))
+                           (if expected
+                             (if (equal (car r) "mask-shift64") "shift immediate out of 0..63"
+                               "R4 violation: C re-entry function leaves callee-saved GC root reg rbx unsaved in a counted GC slot at call rt_b_cons")
+                             (xav-xc-counted-derived-dump t (nth 1 r)))) acc))
+    nil (xav-xc-counted-derived-rows t)))
+
+;; Expand the AArch64 computed-root rows with an R4 diagnostic (or an operand error for shift count 64).
+(def- xav-xc-counted-derived-a64 () -> list
+  (xav-list-fold (lambda ((acc list) r) -> list
+                   (cons (list (cat "a64-neg-xc-derived-" (car r)) nil (xav-xc-counted-derived-dump nil (nth 1 r))
+                           (if (equal (car r) "mask-shift64") "invalid bitfield operand"
+                             "R4 violation: C re-entry function leaves callee-saved GC root reg x19 unsaved in a counted GC slot at call rt_b_cons")) acc))
+    nil (xav-xc-counted-derived-rows nil)))
+
 ;; Negative x86-64 C re-entry fixtures: one dropped root save per root and form, a root saved below the counted slots, and
 ;; a dropped `r15` save under each string-spelled C call and under one that opens a block with a parameter `call.ext`.
 (def- xav-air-neg-xc-root-cases () -> list
-  (list
+  (append (xav-xc-counted-derived-cases nil) (list
     (xav-xc-x64-str-case "ext" 'str-ext) (xav-xc-x64-str-case "ind" 'str-ind)
     (xav-xc-x64-str-case "void" 'str-void) (xav-xc-x64-str-case "upper" 'str-upper)
+    (cons "air-mir-neg-xc-root-counted-shl3-loop" (xav-xc-counted-shift-dump t 3))
+    (cons "air-mir-neg-xc-root-counted-shl63-loop" (xav-xc-counted-shift-dump t 63))
     (cons "air-mir-neg-xc-root-first-r15"
       (xav-xc-x64-dump "neg" '(first call.ext) 2 '((18 3) (18 14) (12 4 16)) '((2 14 5 -24) (2 3 5 -16))))
     (cons "air-mir-neg-xc-root-ext-r15"
@@ -2648,12 +2762,14 @@
     (cons "air-mir-neg-xc-root-void-r14"
       (xav-xc-x64-dump "neg" 'void 2 '((18 3) (18 15) (12 4 16)) '((2 15 5 -24) (2 3 5 -16))))
     (cons "air-mir-neg-xc-root-raw-area-r14"
-      (xav-xc-x64-dump "neg" 'ext 2 '((18 3) (18 15) (18 14) (12 4 8)) '((2 15 5 -24) (2 3 5 -16))))))
+      (xav-xc-x64-dump "neg" 'ext 2 '((18 3) (18 15) (18 14) (12 4 8)) '((2 15 5 -24) (2 3 5 -16)))))))
 
 ;; Expected rejection reasons of xav-air-neg-xc-root-cases.
 (def- xav-air-neg-xc-root-expected () -> xai-str-pair-list
   (let ((m "R4 violation: C re-entry function leaves callee-saved GC root reg "))
-    (list (cons "air-mir-neg-xc-root-first-r15" (cat m "r15 unsaved in a counted GC slot at call rt_b_cons"))
+    (append (xav-xc-counted-derived-cases t) (list (cons "air-mir-neg-xc-root-counted-shl3-loop" (cat m "rbx unsaved in a counted GC slot at call rt_b_cons"))
+          (cons "air-mir-neg-xc-root-counted-shl63-loop" (cat m "rbx unsaved in a counted GC slot at call rt_b_cons"))
+          (cons "air-mir-neg-xc-root-first-r15" (cat m "r15 unsaved in a counted GC slot at call rt_b_cons"))
           (cons "air-mir-neg-xc-root-ext-r15" (cat m "r15 unsaved in a counted GC slot at call rt_b_cons"))
           (cons "air-mir-neg-xc-root-ind-rbx" (cat m "rbx unsaved in a counted GC slot at call rt_b_cons"))
           (cons "air-mir-neg-xc-root-void-r14" (cat m "r14 unsaved in a counted GC slot at call rt_b_cons"))
@@ -2661,7 +2777,7 @@
           (cons "air-mir-neg-xc-root-str-ext-r15" (cat m "r15 unsaved in a counted GC slot at call rt_b_cons"))
           (cons "air-mir-neg-xc-root-str-ind-r15" (cat m "r15 unsaved in a counted GC slot at call rt_b_cons"))
           (cons "air-mir-neg-xc-root-str-void-r15" (cat m "r15 unsaved in a counted GC slot at call rt_b_cons"))
-          (cons "air-mir-neg-xc-root-str-upper-r15" (cat m "r15 unsaved in a counted GC slot at call rt_b_cons")))))
+          (cons "air-mir-neg-xc-root-str-upper-r15" (cat m "r15 unsaved in a counted GC slot at call rt_b_cons"))))))
 
 ;; Positive x86-64 C re-entry fixtures: the rows of xav-xc-x64-pos-rows, an uncounted save around a callee that never
 ;; collects, all three roots counted, and functions saving none of them that make a nogc `call.ext.raw` or only name a
@@ -2678,6 +2794,8 @@
         (cons "air-mir-pos-xc-catch-counted"
           (xav-xc-catch-dump "pos" 3 '((18 3) (18 14) (18 15) (12 4 8)) '((10 7 7) (5 "e" "rt_prim_oob") (4 7 7) (9 "rt_b_len"))))
         (cons "air-mir-pos-xc-callee-nogc" (xav-xc-callee-dump "pos" (xav-xc-callee-pos-body)))
+        (cons "air-mir-pos-xc-exact-copy-loop" (xav-xc-counted-derived-dump t '((1 1 0) (1 0 1))))
+        (cons "air-mir-pos-xc-exact-path-join-loop" (xav-xc-counted-derived-dump t '((10 7 7) (5 "e" 1) (1 0 3) (0 1))))
         (cons "air-mir-pos-xc-root-ext-all"
           (xav-xc-x64-dump "pos" 'ext 3 '((18 3) (18 14) (18 15) (12 4 16)) '((2 15 5 -32) (2 14 5 -24) (2 3 5 -16))))
         (cons "air-mir-pos-xc-root-raw-none" (xav-xc-x64-dump "pos" 'raw 0 '((12 4 8)) nil))))
@@ -2699,12 +2817,16 @@
   (let ((m "R4 violation: C re-entry function leaves callee-saved GC root reg ")
         (s3 '((stp-off 19 16 29 -2) (stp-off 21 20 29 -4) (movz 16 7 0) (stur-x 16 29 -40)))
         (r3 '((ldp-off 21 20 29 -4) (ldur-x 19 29 -16))))
-    (append
+    (append (xav-xc-counted-derived-a64) (append
       (xav-list-fold (lambda ((acc list) r) -> list (cons (list (cat "a64-neg-xc-" (car r)) nil (xav-xc-a64-row r) (nth 5 r)) acc))
         (xav-list-fold (lambda ((acc list) r) -> list (if (equal (nth 2 r) "") acc (cons (list (cat "a64-neg-xc-" (car r)) nil (nth 1 r) (nth 2 r)) acc)))
           nil (xav-xc-mod-cases nil "air"))
         (xav-xc-a64-neg-rows))
      (list
+      (list "a64-neg-xc-root-counted-lsl3-trap" nil (xav-xc-counted-shift-dump nil 3)
+        (cat m "x19 unsaved in a counted GC slot at call rt_b_cons"))
+      (list "a64-neg-xc-root-counted-lsl63-trap" nil (xav-xc-counted-shift-dump nil 63)
+        (cat m "x19 unsaved in a counted GC slot at call rt_b_cons"))
       (list "a64-neg-xc-root-ext-x22" nil (xav-xc-a64-dump 'ext 4 s3 r3) (cat m "x22 unsaved in a counted GC slot at call rt_b_cons"))
       (list "a64-neg-xc-root-first-x22" nil (xav-xc-a64-dump '(first call.ext) 4 s3 r3)
         (cat m "x22 unsaved in a counted GC slot at call rt_b_cons"))
@@ -2723,7 +2845,7 @@
       (list "a64-neg-xc-root-raw-area-x21" nil
         (xav-xc-a64-dump 'void 3 '((stp-off 19 16 29 -2) (stp-off 22 20 29 -4) (stur-x 21 29 -48))
           '((ldp-off 22 20 29 -4) (ldur-x 21 29 -48) (ldur-x 19 29 -16)))
-        (cat m "x21 unsaved in a counted GC slot at call rt_b_cons"))))))
+        (cat m "x21 unsaved in a counted GC slot at call rt_b_cons")))))))
 
 ;; Positive AArch64 C re-entry fixtures `(name also-b dump)`: xav-xc-a64-pos-rows, all four roots counted, and functions
 ;; leaving `x22` out that make a nogc `call.ext.raw` or only name a value after a re-entrant opcode (xav-xc-name-kinds).
@@ -2738,6 +2860,7 @@
             nil (xav-xc-mod-cases nil "air"))
           (xav-xc-a64-pos-rows))
        (list
+        (list "a64-pos-xc-exact-copy-trap" nil (xav-xc-counted-derived-dump nil '((mov-rr 4 3) (mov-rr 3 4))))
         (list "a64-pos-xc-root-ext-all" nil
           (xav-xc-a64-dump 'ext 4 '((stp-off 19 16 29 -2) (stp-off 21 20 29 -4) (stur-x 22 29 -40))
             '((ldp-off 21 20 29 -4) (ldur-x 22 29 -40) (ldur-x 19 29 -16))))
