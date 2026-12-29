@@ -1567,14 +1567,12 @@
            (job (xrt-cmd-job (at spec 0) "" (xrt-aln-script repo (at spec 1) (at spec 2)) env-pairs cwd tmo)))
       (xrt-lib-cmd-jobs-tmo repo env-pairs cwd (cdr specs) tmo (cons job acc)))))
 
-(def- xrt-lib-cmd-jobs ((repo str) env-pairs cwd (specs (list exp-manifest/XrtLibJobSpec)) (acc (list xrt-job))) -> (list xrt-job) (xrt-lib-cmd-jobs-tmo repo env-pairs cwd specs nil acc))
-
 ;; Add the library compression gates after the regular test wave.
 (def xrt-compression-jobs (cfg)
   (let* ((repo (get cfg "repo"))
          (wd (if (get cfg "need-cd") repo nil))
          (env (list (cons "PATH" (get cfg "script-path")))))
-    (xrt-lib-cmd-jobs repo env wd (exp-manifest/xrt-compression-manifest) nil)))
+    (xrt-lib-cmd-jobs-tmo repo env wd (exp-manifest/xrt-compression-manifest) nil nil)))
 ;; List the Alien-S, library and late codegen gates, the second part of xrt-mt-ml-jobs, in submission order.
 (def- xrt-mt-alien-s-lib-jobs (repo env wd)
   (list
@@ -1845,31 +1843,33 @@
       (xrt-mk-job 'tcp-check "tcp-wire-and-mailbox-cap (aarch64)" "" (vec repo need-cd script-path "tests/act_tcp_check.aln" "aarch64"))
       (xrt-mk-job 'tcp-check "tcp-handshake-negative-auth" "" (vec repo need-cd script-path "tests/act_auth_check.aln" "x86-64"))
       (xrt-mk-job 'tcp-check "tcp-handshake-negative-auth (aarch64)" "" (vec repo need-cd script-path "tests/act_auth_check.aln" "aarch64"))
-      (xrt-mk-job 'temp-cmd "actor-oom-isolation" ""
-        (vec repo need-cd "actoom" (xrt-aln-script repo "tests/act2_oom_check.aln" nil)
-             (list (cons "PATH" script-path) (cons "TARGET" "x86-64"))))
-      (xrt-mk-job 'temp-cmd "actor-oom-isolation (aarch64)" ""
-        (vec repo need-cd "actoom" (xrt-aln-script repo "tests/act2_oom_check.aln" nil)
-             (list (cons "PATH" script-path) (cons "TARGET" "aarch64"))))
+      (xrt-temp-cmd-job "actor-oom-isolation" repo need-cd "actoom" (xrt-aln-script repo "tests/act2_oom_check.aln" nil)
+        (list (cons "PATH" script-path) (cons "TARGET" "x86-64")))
+      (xrt-temp-cmd-job "actor-oom-isolation (aarch64)" repo need-cd "actoom" (xrt-aln-script repo "tests/act2_oom_check.aln" nil)
+        (list (cons "PATH" script-path) (cons "TARGET" "aarch64")))
     (xrt-cmd-job "alien-s-num-selftest" "" (xrt-aln-script repo "tests/alien_s/run_alien_s_num_selftest.aln" (list "--use-compiler" "build/alien-compiler"))
       env-s wd nil)
     (xrt-cmd-job "alien-s-lean-extract" "" (list (sh/path-join repo "build/alien-run") "--lib-dir" "lib" "--lib-dir" "bench/verify"
                                             "tests/alien_s/run_alien_s_lean_extract_test.aln")
       env-s wd 1200)
-    (xrt-mk-job 'temp-cmd "air-m5b-selftest" ""
-      (vec repo need-cd "air-m5b" (xrt-aln-script repo "tests/air/run_air_m5b_selftest.aln" nil) env-m5b)))
+    (xrt-temp-cmd-job "air-m5b-selftest" repo need-cd "air-m5b" (xrt-aln-script repo "tests/air/run_air_m5b_selftest.aln" nil) env-m5b))
     (xrt-wave1-core-opt-jobs repo need-cd env-s))))
+
+(def- xrt-temp-cmd-job (label repo need-cd prefix argv env) -> xrt-job
+  (xrt-mk-job 'temp-cmd label "" (vec repo need-cd prefix argv env)))
 
 ;; Build `'temp-cmd` runner jobs from `#(label prefix script-path)` specs in deterministic order.
 (def- xrt-temp-aln-jobs ((specs (list (tuple str str str))) (repo str) (need-cd bool) (env-s any) (acc (list xrt-job))) -> (list xrt-job)
   (if (null specs) (reverse acc)
     (let ((sp (car specs)))
       (xrt-temp-aln-jobs (cdr specs) repo need-cd env-s
-        (cons (xrt-mk-job 'temp-cmd (at sp 0) "" (vec repo need-cd (at sp 1) (xrt-aln-script repo (at sp 2) nil) env-s)) acc)))))
+        (cons (xrt-temp-cmd-job (at sp 0) repo need-cd (at sp 1) (xrt-aln-script repo (at sp 2) nil) env-s) acc)))))
 
 ;; Build Wave 1 jobs; the macro runner compiles and executes "tests/compiler/macros/macro_memo_soundness_test.aln".
 (def- xrt-wave1-core-tail-jobs ((repo str) (need-cd bool) (env-s any)) -> (list xrt-job)
-  (cons (xrt-mk-job 'temp-cmd "umac-image-binding-memo-selftest" "" (vec repo need-cd "umacimg" (xrt-aln-script repo "tests/compiler/run_umac_batch_image_test.aln" (list "--case" "tests/compiler/macros/macro_memo_soundness_test.aln")) env-s)) (xrt-temp-aln-jobs
+  (cons (xrt-temp-cmd-job "umac-image-binding-memo-selftest" repo need-cd "umacimg"
+          (xrt-aln-script repo "tests/compiler/run_umac_batch_image_test.aln" (list "--case" "tests/compiler/macros/macro_memo_soundness_test.aln")) env-s)
+    (xrt-temp-aln-jobs
     (list
       #("cap-unknown-bit-failclosed" "capzero" "tests/compiler/caps/cap_unknown_bit_failclosed_test.aln") #("w13-rodata-mask-bce-nhr" "w13bce" "tests/compiler/loops/w13_rodata_mask_bce_nhr_test.aln")
       #("w14-bmi2-bzhi-dsb-sub" "w14bzhi" "tests/compiler/codegen/w14_bmi2_bzhi_dsb_sub_test.aln")
@@ -1960,12 +1960,10 @@
       (xrt-cmd-job "alien-run --self-test" "" (list "build/alien-run" "--self-test") env-s wd nil)
       (xrt-cmd-job "alien-air-eval --self-test" "" (list "build/alien-air-eval" "--self-test") env-s wd nil)
       (xrt-cmd-job "tooling-harness-check" "" (xrt-aln-script repo "tests/tooling/tooling_harness_check.aln" nil) env-s wd nil)
-      (xrt-mk-job 'temp-cmd "node-auth-negative" ""
-        (vec repo need-cd "nodeauth" (xrt-sh-script "tests/node_auth_check.sh" nil)
-             (list (cons "PATH" script-path) (cons "TARGET" "x86-64"))))
-      (xrt-mk-job 'temp-cmd "node-auth-negative (aarch64)" ""
-        (vec repo need-cd "nodeauth" (xrt-sh-script "tests/node_auth_check.sh" nil)
-             (list (cons "PATH" script-path) (cons "TARGET" "aarch64"))))
+      (xrt-temp-cmd-job "node-auth-negative" repo need-cd "nodeauth" (xrt-sh-script "tests/node_auth_check.sh" nil)
+        (list (cons "PATH" script-path) (cons "TARGET" "x86-64")))
+      (xrt-temp-cmd-job "node-auth-negative (aarch64)" repo need-cd "nodeauth" (xrt-sh-script "tests/node_auth_check.sh" nil)
+        (list (cons "PATH" script-path) (cons "TARGET" "aarch64")))
       (xrt-mk-job 'assemble-atomicity "assemble-atomicity" "" (vec repo (get cfg "make") aug-path))
       (xrt-mk-job 'stage0-map "stage0-map-vs-vm" "" repo)
       (xrt-mk-job 'stage0-vm "stage0_vm --self-test" "" (vec repo (get cfg "cc") aug-path))
@@ -2013,7 +2011,7 @@
          (fmt-files (xrt-fmt-check-files repo)))
     (append (xrt-wave1-core-jobs repo need-cd wd self-exe script-path env-s env-m5b)
             (append (xrt-wave1-core-tail-jobs repo need-cd env-s)
-                    (append (xrt-lib-cmd-jobs repo env-s wd (exp-manifest/xrt-wave1-lib-jobs) nil)
+                    (append (xrt-lib-cmd-jobs-tmo repo env-s wd (exp-manifest/xrt-wave1-lib-jobs) nil nil)
                             (xrt-wave1-tool-jobs cfg repo need-cd wd aug-path script-path env-s irv-log fmt-files))))))
 
 ;; Build the Wave 2 heavy suite job list (alien-test, alien-lean, alien-fuzz) with per-suite sub-job counts and a fresh cookie.
@@ -2838,7 +2836,7 @@
          (cmd (xrt-cmd-job "url" "" argv nil nil nil))
          (clear (lambda (job) (equal (at (xrt-exec-job-safe job) 1) "<>\n"))))
     (xrt-st-check (and (clear cmd) (clear (xrt-mk-job 'owned "url" "" (vec "/" nil 20 argv "")))
-                       (clear (xrt-mk-job 'temp-cmd "url" "" (vec "/" t "url" argv nil)))
+                       (clear (xrt-temp-cmd-job "url" "/" t "url" argv nil))
                        (equal (at (car (xrt-jobs-to-sh-specs (list cmd) nil)) 2) (list (cons "DEBUGINFOD_URLS" ""))))
       "case13 a child must get an empty DEBUGINFOD_URLS" f3)))
 
