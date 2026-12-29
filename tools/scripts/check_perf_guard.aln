@@ -1336,7 +1336,8 @@
       ((and (not (equal mi-raw "")) (or (equal mi-c "") (not (safe-file-p mi-c))))
        (fail-early o argv (cat "--mini-file does not name an existing readable file: " mi-raw)))
       ((and (get o "heavy") (not (equal (get o "mode") "full"))) (fail-early o argv "--heavy needs --full"))
-      ((get o "self-test") (let ((r1 (pgst/self-test)) (r2 (pgtst/self-test))) (if (and (fx= r1 0) (fx= r2 0)) 0 2)))
+      ((get o "self-test") (let ((r1 (pgst/self-test)) (r2 (pgtst/self-test))) (if (and (fx= r1 0) (fx= r2 0)) (progn (print "[PASS] check_perf_guard --self-test") 0)
+                                   (progn (print (cat "[FAIL] check_perf_guard --self-test: " (str r1) " in selftest.aln, " (str r2) " in tradeoff_selftest.aln. They are the `[FAIL]` lines above, apart from sample reports with a metric name and numbers")) 2))))
       ((get o "score-tradeoff") (run-score-tradeoff o)) ((not (equal (get o "compare-base") "")) (let ((tr (xa-try (lambda () -> i64
                            (pgr/compare-reports (get o "compare-base") (get o "compare-head"))))))
          (cond ((not (eq (at tr 0) 'ok)) (fail-early o argv (cat "compare-reports error: " (str (at tr 1)))))

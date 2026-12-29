@@ -5728,11 +5728,11 @@ PERF_GUARD_BASE ?= origin/main
 PERF_GUARD_RATCHET = $(if $(filter 1,$(RATCHET)),--ratchet)
 PERF_GUARD_STRICT = $(if $(filter 1,$(RATCHET)),,--strict-profile)
 check-perf-guard: build/alien-compiler build/alien build/alien-run build/alien-eval build/alien-ir-verify
-	@set -eu; $(SCRIPT_CACHE_SH); st=$$(PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tools/scripts/check_perf_guard.aln --self-test 2>&1) || { printf '%s\n' "$$st"; exit 2; }; \
+	@set -eu; $(SCRIPT_CACHE_SH); st=$$(PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tools/scripts/check_perf_guard.aln --self-test 2>&1) || { printf '%s\n' "$$st"; exit 2; }; printf '%s\n' "$$st" | grep '^ *\[SKIP\]' || true; \
 	PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tools/scripts/check_perf_guard.aln --full --heavy $(PERF_GUARD_STRICT) $(PERF_GUARD_RATCHET) $(PERF_GUARD_ARGS)
 
 check-perf-guard-quick: build/alien-compiler build/alien build/alien-run build/alien-eval build/alien-ir-verify
-	@set -eu; $(SCRIPT_CACHE_SH); st=$$(PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tools/scripts/check_perf_guard.aln --self-test 2>&1) || { printf '%s\n' "$$st"; exit 2; }; \
+	@set -eu; $(SCRIPT_CACHE_SH); st=$$(PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tools/scripts/check_perf_guard.aln --self-test 2>&1) || { printf '%s\n' "$$st"; exit 2; }; printf '%s\n' "$$st" | grep '^ *\[SKIP\]' || true; \
 	PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tools/scripts/check_perf_guard.aln --quick $(PERF_GUARD_STRICT) $(PERF_GUARD_RATCHET) $(PERF_GUARD_ARGS)
 
 check-perf-guard-diff: build/alien-compiler build/alien build/alien-run
