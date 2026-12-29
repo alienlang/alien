@@ -363,6 +363,30 @@
           "long title is sanitized and midnight is a valid exclusive end")
     4))
 
+;; Counters at the fixnum limit must not abort rejecting a sample or firing a timer or alarm.
+(def- test-clock-counter-limits () -> i64
+  (let* ((max-i64 1152921504606846975)
+         (empty (cal/engine-init 0 0))
+         (sw (cal/clockcalengine-stopwatch empty))
+         (alarm (cal/make-Alarm 1 0 1 (cal/MASK-EVERYDAY) t nil nil 0 nil 0 0 max-i64 "Alarm"))
+         (timer (cal/make-CountdownTimer 2 "Timer" 60000 60000 t nil max-i64))
+         (st (cal/make-ClockCalEngine t 0 0 0 0 max-i64 3 (vec alarm) (vec timer) sw (vec)))
+         (regress (cal/engine-tick st 0 -1152921504606846976))
+         (bad-epoch (cal/engine-tick st max-i64 1))
+         (due (cal/engine-tick st 60000 max-i64))
+         (fired (at (cal/clockcalengine-alarms due) 0))
+         (expired (at (cal/clockcalengine-timers due) 0)))
+    (need (equal regress st) "saturated rejection count does not abort on a regressive tick")
+    (need (and (= (cal/clockcalengine-last-epoch-ms bad-epoch) 0)
+               (= (cal/clockcalengine-rejected-regressions bad-epoch) max-i64)
+               (= (cal/countdowntimer-remaining-ms (at (cal/clockcalengine-timers bad-epoch) 0)) 59999))
+          "oversize wall clock is rejected while monotonic time advances")
+    (need (= (cal/clockcalengine-last-mono-ms due) (cal/MAX-TS-MS)) "oversize monotonic time is clamped")
+    (need (and (cal/alarm-ringing fired) (= (cal/alarm-fire-count fired) max-i64)) "alarm fire count saturates")
+    (need (and (cal/countdowntimer-completed expired) (= (cal/countdowntimer-fire-count expired) max-i64))
+          "timer fire count saturates")
+    5))
+
 ;; Add n overlapping recurring and one-off events around March 2026.
 (def- add-mixed-events ((st cal/ClockCalEngine) (i i64) (n i64)) -> cal/ClockCalEngine
   (if (fx>= i n) st
@@ -443,7 +467,8 @@
          (ci (test-id-exhaustion))
          (cc (test-candidate-conflict))
          (cv (test-event-inputs))
-         (tot (+ c1 c2 c3 c4 c5 cx cb ci cc cv)))
+         (cl (test-clock-counter-limits))
+         (tot (+ c1 c2 c3 c4 c5 cx cb ci cc cv cl)))
     (progn
       (print (cat "OS_CALENDAR_TESTS_PASSED checks=" (str tot)))
       (print "ALL_TESTS_PASSED")
