@@ -270,6 +270,36 @@
   (print "[PASS] verb dispatch: all three verbs, arity and error propagation")
   0)
 
+;; Check an exact error code and message, not the code alone.
+(def- check-err-msg ((r (pair sym any)) (code str) (want str) (msg str))
+  (check-err r code msg)
+  (check (equal (rt/rterr-msg (cdr r)) want) (cat msg ": message")))
+
+;; The byte just past each digit range is not a digit, and a frame of exactly the
+;; size cap encodes and decodes. One byte more does not encode, and no longer
+;; string exists for the decoder to refuse, because the cap is the string limit itself.
+(def- test-size-and-digit-edges () -> i64 !io
+  (check (= (value (w/parse-i64-strict "19") "19") 19) "last decimal digit")
+  (check-err-msg (w/parse-i64-strict "1:") "ERR_INVALID_ARG" "invalid or out-of-range i64"
+                 "colon after a decimal digit")
+  (check-err-msg (w/parse-u64-strict "1:") "ERR_INVALID_ARG" "invalid or out-of-range u64"
+                 "colon in an unsigned decimal")
+  (check (= (value (w/parse-u64-strict "0x9") "0x9") 9) "hex nine")
+  (check (= (value (w/parse-u64-strict "0xa") "0xa") 10) "first hex letter")
+  (check-err-msg (w/parse-u64-strict "0x@") "ERR_INVALID_ARG" "invalid or out-of-range u64"
+                 "at sign below the hex letters")
+  (let* ((payload (s/repeat "x" 67108839))
+         (frame (value (w/wire-encode-frame 7 9 "V" payload) "frame of exactly the cap"))
+         (decoded (value (w/wire-decode-frame frame) "decode a frame of exactly the cap")))
+    (check (fx= (len frame) 67108864) "a frame of exactly the cap keeps its length")
+    (check (and (equal (w/wireframe-verb decoded) "V")
+                (equal (w/wireframe-payload decoded) payload))
+           "a frame of exactly the cap decodes whole")
+    (check-err-msg (w/wire-encode-frame 7 9 "V" (cat payload "x")) "ERR_INVALID_ARG"
+                   "invalid frame size" "one byte past the cap does not encode"))
+  (print "[PASS] digit ranges and the exact frame size cap")
+  0)
+
 ;; Run the standalone suite against the production module and registry.
 (def main () -> i64 (!ffi !dyn !io)
   (test-f64)
@@ -278,5 +308,6 @@
   (test-frames)
   (test-json)
   (test-verbs)
+  (test-size-and-digit-edges)
   (print "[PASS] test_io_wire_codec")
   0)

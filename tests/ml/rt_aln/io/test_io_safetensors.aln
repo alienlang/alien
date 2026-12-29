@@ -649,6 +649,60 @@
     (check! (eq (car r) 'err) "object as metadata value refused"))
   t)
 
+;; One index entry per shard, newest first for the caller to reverse.
+(def- shard-entries ((i i64) (n i64) (acc (list str))) -> (list str)
+  (if (fx= i n) acc
+    (shard-entries (fx+ i 1) n (cons (cat "\"t" (str i) "\":\"s" (str i) "\"") acc))))
+
+;; An index that sends its first n tensors to n different shards.
+(def- shard-index ((n i64)) -> str
+  (cat "{\"weight_map\":{" (string-join (reverse (shard-entries 0 n nil)) ",") "}}"))
+
+;; The shard count and shard name ceilings, a NUL at the very start of a tensor
+;; name, and a rank-eight shape spelled on a save.
+(def- test-boundaries! ((e Env)) -> bool (!ffi !dyn)
+  (let* ((full (io/parse-st-index (shard-index 256)))
+         (past (io/parse-st-index (shard-index 257)))
+         (name255 (bytes-concat (rep "a" 255 nil)))
+         (fits (io/parse-st-index (cat "{\"weight_map\":{\"q\":\"" name255 "\"}}")))
+         (long (io/parse-st-index (cat "{\"weight_map\":{\"q\":\"" name255 "a\"}}")))
+         (tensor "{\"dtype\":\"U8\",\"shape\":[4],\"data_offsets\":[0,4]}")
+         (nul (io/parse-st-header (cat "{\"\\u0000x\":" tensor "}") 4)))
+    (check! (eq (car full) 'ok) "256 shards fit an index")
+    (check-eq! (list (length (car (cdr full))) (car (cdr (cdr full)))) (list 256 (cons "t0" 0))
+               "256 shards keep their names and order")
+    (check-eq! (nth 255 (cdr (cdr full))) (cons "t255" 255) "the last tensor maps to the last shard")
+    (check-eq! (let ((names (car (cdr full)))) (list (nth 0 names) (nth 1 names) (nth 254 names) (nth 255 names)))
+               (list "s0" "s1" "s254" "s255")
+               "shard numbers stand for the right file names at both ends")
+    (check-eq! (nth 256 (cdr (cdr (io/parse-st-index (cat (sub (shard-index 256) 0 (fx- (len (shard-index 256)) 2)) ",\"z\":\"s255\"}}")))))
+               (cons "z" 255) "a further tensor may use the last shard")
+    (check! (and (eq (car past) 'err) (equal (rt/rterr-code (cdr past)) "ERR_INVALID_ARG")
+                 (equal (rt/rterr-msg (cdr past)) "too many shards in weight_map"))
+            "a 257th shard does not fit an index")
+    (check! (and (eq (car fits) 'ok) (equal (car (cdr fits)) (list name255)))
+            "a shard name of 255 bytes fits")
+    (check! (and (eq (car long) 'err) (equal (rt/rterr-code (cdr long)) "ERR_INVALID_ARG")
+                 (equal (rt/rterr-msg (cdr long)) "unsafe or invalid shard filename in weight_map"))
+            "a shard name of 256 bytes does not fit")
+    (check! (eq (car (io/parse-st-header (cat "{\"x\":" tensor "}") 4)) 'ok) "a plain tensor name fits")
+    (check! (and (eq (car nul) 'err) (equal (rt/rterr-code (cdr nul)) "ERR_INVALID_ARG")
+                 (equal (rt/rterr-msg (cdr nul))
+                        "tensor name is longer than 4096 bytes or holds U+0000"))
+            "a NUL at the start of a tensor name is still a NUL")
+    (let* ((h (slot! e (rt/DT-U8) (list 6) "abcdef"))
+           (w (ok! e "ST_SAVE_BEGIN" (list (p e "rank.safetensors")))))
+      (check-eq! (ok! e "ST_SAVE_ADD" (list w "r:1x1x1x1x1x1x1x6" h)) ""
+                 "a saved shape may have eight dimensions")
+      (check-eq! (call! e "ST_SAVE_ADD" (list w "s:1x1x1x1x1x1x1x1x6" h)) (rt/err-val "ERR_INVALID_ARG" "rank exceeds 8")
+                 "a saved shape may not have nine dimensions")
+      (ok! e "ST_SAVE_COMMIT" (list w))
+      (let ((f (head (ok! e "ST_OPEN" (list (p e "rank.safetensors"))))))
+        (check-eq! (ok! e "ST_LIST" (list f "0" "9")) "1 1 0:r:U8:1x1x1x1x1x1x1x6:6"
+                   "the file holds the accepted shape in full, and nothing of the refused one")
+        (ok! e "ST_CLOSE" (list f)))
+      (free! e h))))
+
 ;; Run the file tests in a private directory under /tmp, which the guard allows.
 (def- suite! ((dir str)) -> i64 (!io !ffi !dyn !fs !fs-ro)
   (let* ((cr (io/register-safetensors-context! (rt/verb-registry-new)))
@@ -657,6 +711,7 @@
     (check-eq! (length (rt/verb-names (env-reg e))) 14 "registered verbs")
     (test-round-trip! e)
     (test-uncovered! e)
+    (test-boundaries! e)
     (test-save-batches! e)
     (test-slices! e)
     (test-hostile! e)

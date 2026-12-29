@@ -489,6 +489,41 @@
                   (s/starts-with (k/session-tail st) " active_handles=0 active_bytes=0 "))))
          (r/check "sessions end" (and (k/session-end st) (not (k/session-end none)))))))))
 
+;; True when one smart resize gives exactly the height and width named.
+(def- resize-is ((h i64) (w i64) (lo i64) (hi i64) (x i64) (y i64)) -> bool
+  (equal (m/media-smart-resize h w lo hi) (cons x y)))
+
+;; True when this float statistic id is refused with the exact error.
+(def- stat-refused? ((st k/RtState) (id str)) -> bool !ffi
+  (let ((r (call st "DIFFUSION_GET_STAT_F64" (list "3" id))))
+    (and (equal (r/code-of r) "ERR_INVALID_ARG") (equal (k/rterr-msg (cdr r)) (cat "DIFFUSION_GET_STAT_F64: argument stat_id is outside 100..107: " id)))))
+
+;; Smart-resize edges the single verb row cannot see, plus both ends of the
+;; diffusion float statistic ids. Budgets are in pixels of the rounded image.
+(def- boundary-checks ((st k/RtState)) -> i64 !ffi
+  (+ (r/check "a resize tie above an odd multiple rounds up to even" (resize-is 42 28 1 1000000 56 28))
+     (r/check "a resize tie above an even multiple stays" (resize-is 70 28 1 1000000 56 28))
+     (r/check "an aspect ratio of 200 fits and 201 does not, tall or wide"
+       (and (resize-is 200 1 1 1000000 28 28) (resize-is 201 1 1 1000000 -1 -1)
+            (resize-is 1 200 1 1000000 28 28) (resize-is 1 201 1 1000000 -1 -1)))
+     (r/check "an aspect ratio of 200.5 does not fit, tall or wide"
+       (and (resize-is 401 2 1 1000000 -1 -1) (resize-is 2 401 1 1000000 -1 -1)))
+     (r/check "equal pixel budgets fit and crossed budgets do not"
+       (and (resize-is 28 28 100 100 28 28) (resize-is 28 28 100 99 -1 -1)))
+     (r/check "784 pixels need no upscale and 785 do"
+       (and (resize-is 40 28 784 1000000 28 28) (resize-is 40 28 785 1000000 56 28)))
+     (r/check "a rounded image at the ceiling stays, and one pixel less scales from the original"
+       (and (resize-is 70 15 1 1568 56 28) (resize-is 70 15 1 1567 84 28)
+            (resize-is 15 70 1 1568 28 56) (resize-is 15 70 1 1567 28 84)))
+     (r/check "float statistic 100 is the first one"
+       (and (equal (call st "DIFFUSION_GET_STAT_F64" '("3" "100"))
+                   (cons 'ok "ad_ffi_get_stat_f64: 3 100"))
+            (stat-refused? st "99")))
+     (r/check "float statistic 107 is the last one"
+       (and (equal (call st "DIFFUSION_GET_STAT_F64" '("3" "107"))
+                   (cons 'ok "ad_ffi_get_stat_f64: 3 107"))
+            (stat-refused? st "108")))))
+
 ;; Runs the whole suite and prints one summary line.
 (def xa-cli-main () -> i64 (!io !ffi)
   (let* ((st (session "cuda")) (ts (r/slots-of st (tensors) (map)))
@@ -503,7 +538,7 @@
             (fx+ (check-rows st ts rows 0)
             (fx+ (check-accepted st ts rows (accepted) 0)
             (fx+ (check-refused st ts (refused) 0)
-            (fx+ (check-slots st (slot-verbs) 0) (fx+ (state-checks st ts) (fx+ (contract-checks) (table-checks))))))))))))
+            (fx+ (check-slots st (slot-verbs) 0) (fx+ (state-checks st ts) (fx+ (contract-checks) (fx+ (table-checks) (boundary-checks st)))))))))))))
          (bent (r/bend-rows st ts rows (loose) (lambda ((v str) (a (list str))) -> any (call st v a)) 0)))
     (print (cat "[OK] submods_media_serve: " (str n) " checks over 134 hand-written verb rows, " (str bent) " bent calls refused"))
     0))
