@@ -1090,16 +1090,19 @@
                (= (f64->f32-bits (sp-max x 2 0 2 -1.0)) 2147483648)))))))
 
 ;; Slices of eight elements accept a range that ends at the last one, and reject one that starts before the first, ends
-;; past the last, or overflows when its start and length are added.
+;; past the last, or overflows when its start and length are added. An empty slice at the end is valid, past the end is not.
 (def- row-args-p ((x int)) -> bool !ffi
   (let ((err (k-err-arg)) (big 9223372036854775807) (bits (f64->f32-bits -5.0)))
     (and (= (sp-finite x 8 7 1) (k-ok)) (= (sp-finite x 8 -1 1) err) (= (sp-finite x 8 8 1) err)
+         (= (sp-finite x 8 8 0) (k-ok)) (= (sp-finite x 8 9 0) err)
          (= (sp-finite x 8 big 1) err) (= (sp-finite x 8 1 big) err) (= (sp-finite x 8 0 -1) err) (= (sp-finite x -1 0 0) err)
          (= (sp-unary x 8 0 4 4 1) (k-ok)) (= (sp-unary x 8 0 5 4 1) err) (= (sp-unary x 8 5 0 4 0) err)
+         (= (sp-unary x 8 8 8 0 0) (k-ok)) (= (sp-unary x 8 9 8 0 0) err)
          (= (sp-unary x 8 -1 4 4 1) err) (= (sp-unary x 8 0 big 4 1) err)
          (= (sp-pad x 8 0 2 4 1 1 0) (k-ok)) (= (sp-pad x 8 0 2 4 1 2 1) err) (= (sp-pad x 8 0 2 4 2 0 1) err)
          (= (sp-pad x 8 0 2 4 0 2 0) err) (= (sp-pad x 8 0 2 -1 1 1 0) err) (= (sp-pad x 8 0 2 4 big 1 0) err)
          (= (sp-mag x 8 0 4 2) (k-ok)) (= (sp-mag x 8 0 7 2) err) (= (sp-mag x 8 5 0 2) err) (= (sp-mag x 8 0 0 big) err)
+         (= (sp-mag x 8 8 8 0) (k-ok)) (= (sp-mag x 8 9 8 0) err)
          (= (sp-scale x 8 4 4 0.0) (k-ok)) (= (sp-scale x 8 5 4 0.0) err) (= (sp-scale x 8 -1 4 0.0) err)
          (= (f64->f32-bits (sp-max x 8 5 4 -5.0)) bits) (= (f64->f32-bits (sp-max x 8 -1 4 -5.0)) bits)
          (= (sp-tw x -1) err) (= (sp-tw x 799) err))))
@@ -1471,14 +1474,46 @@
                        (fa-boundary-nonuniform-128 q k v o g packed sums))))
           (fc/xfree x) ok)))))
 
+;; Empty unary/magnitude calls must reach the native leaf, not the diff parser's nonempty guard.
+;; A sentinel, including NaN, must remain bit-identical because zero elements are read or written.
+(def- empty-leaves-p ((x int)) -> bool (!ffi !io)
+  (ffi-write-i32 x 0 2143289344)
+  (let* ((checks (list (= (sp-mag x 1 0 0 0) 0)
+                       (= (sp-unary x 1 0 0 0 0) 0)
+                       (= (sp-unary x 1 0 0 0 1) 0)))
+         (ok (and (car checks) (cadr checks) (nth 2 checks) (= (ffi-read-u32 x 0) 2143289344))))
+    (if ok (print (cat "[PASS] speech empty native leaves: " (str (len checks)) " executed MAGNITUDE/RELU/SIGMOID calls")) nil)
+    ok))
+
+;; Decode LSTM with no views so only its room preflight sees the joined input and hidden size.
+;; Both sides have enough real backing storage, so a weakened bound produces status 0, not a trap.
+;; The 2047+2 case kills x+1 instead of x+hid: x+1 alone would accept it.
+(def- lstm-room-p ((x int)) -> bool (!ffi !io)
+  (let ((plan (ffi-ptr-add x 8192)) (op (ffi-ptr-add x 8256)))
+    (ffi-memset x 0 8440)
+    (ffi-write-i32 plan 16 29) (ffi-write-i32 plan 48 2047) (ffi-write-i32 plan 52 1)
+    (let ((at-edge (sp-next op 184 0 plan 0 0 x 2049 x 0 0 1)))
+      (ffi-memset op 0 184)
+      (ffi-write-i32 plan 48 2048)
+      (let ((past-edge (sp-next op 184 0 plan 0 0 x 2049 x 0 0 1)))
+        (ffi-memset op 0 184)
+        (ffi-write-i32 plan 48 2047) (ffi-write-i32 plan 52 2)
+        (let* ((refused (sp-next op 184 0 plan 0 0 x 2049 x 0 0 1))
+               (ok (and (= at-edge 0) (= past-edge 1) (= refused 1))))
+          (if ok (print "[PASS] speech LSTM native room: 2047+1 accepted, 2048+1 rejected, 2047+2 rejected") nil)
+          ok)))))
+
 ;; Use real backing storage for a full frame and check the scalar return bits without float equality.
 (def- cmd-leaf-checks () -> i64 (!io !ffi)
   (let* ((x (fc/xalloc 18432)) (ok (not (= x 0)))
          (records-ok (and ok (op-records-p x)))
          (args-ok (and ok (leaf-args-p x))) (mel-ok (and ok (mel-zero-p x)))
-         (fa-ok (and ok (fa-args-p x))) (bnd-ok (fa-boundary-p)))
+         (fa-ok (and ok (fa-args-p x))) (bnd-ok (fa-boundary-p))
+         (empty-ok (and ok (empty-leaves-p x))) (room-ok (and ok (lstm-room-p x))))
     (fc/xfree x)
-    (cond ((not args-ok) (print-err "[FAIL] speech direct slice or chunk bounds") 1)
+    (cond ((not empty-ok) (print-err "[FAIL] speech empty native leaves") 1)
+          ((not room-ok) (print-err "[FAIL] speech LSTM native room") 1)
+          ((not args-ok) (print-err "[FAIL] speech direct slice or chunk bounds") 1)
           ((not mel-ok) (print-err "[FAIL] speech direct mel_max signed zero / NaN") 1)
           ((not records-ok) 1)
           ((not fa-ok) (print-err "[FAIL] speech direct full attention slice, geometry or nonfinite check") 1)
