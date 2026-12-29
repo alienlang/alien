@@ -241,6 +241,7 @@
       (check "tmo launch fallback" (= 6000000000 (p/plan-tmo-ns 0 5000)))
       (check "tmo clamp" (= 2592001000000000 (p/plan-tmo-ns 9999999999 0)))
       (check "tmo negatives default" (= 61000000000 (p/plan-tmo-ns -1 -1)))
+      (check "why absent bytes precede absent mask" (= 1 (p/plan-pg-info-why 1 0 0)))
       (check "why graph off" (= 0 (p/plan-pg-info-why 0 1 1)))
       (check "why no bytes" (= 1 (p/plan-pg-info-why 1 0 1)))
       (check "why no mask" (= 2 (p/plan-pg-info-why 1 1 0)))

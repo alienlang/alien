@@ -391,6 +391,7 @@
     (check "dtype codes" (and (fx= (d/DT-F32) 0) (fx= (d/DT-U8) 9) (equal (d/arg-dtype "bf16") 8) (null (d/arg-dtype "f8"))))
     (same "u64 tokens" (list (d/arg-u64 "18446744073709551615") (d/arg-u64 "18446744073709551616") (d/arg-u64 "-1") (d/arg-u64 ""))
       (list 18446744073709551615 nil nil nil))
+    (same "eight shape dimensions" (d/arg-shape "1x2x3x4x5x6x7x8") (cons 'ok (list 1 2 3 4 5 6 7 8)))
     (same "shape tokens" (list (d/arg-shape "s") (d/arg-shape "2x3") (d/arg-shape "2x") (d/arg-shape ""))
       (list (cons 'ok nil) (cons 'ok (list 2 3)) nil nil))
     (same "escapes" (list (d/arg-str "a%23b") (d/arg-str "a%2") (d/arg-str "%00") (d/arg-str "%zz")) (list "a#b" nil nil nil))))

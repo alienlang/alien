@@ -761,7 +761,14 @@
        (ok (and (= (s/step-status clean) 0) (get (s/step-state clean) 'closed)) "session close retires group and buffers"))))
 (def- layout () -> int
   (let ((p (c/preflight 15 81 9223372036854775807 3 8 1)) (r (c/setup-record 0 3 t "/alien-hr-test")))
-    (+ (ok (and (= (len p) 32) (= (c/read-le p 0 4) 15) (= (c/read-le p 4 4) 81) (= (c/read-le p 8 8) 9223372036854775807)
+    (+ (ok (= (s/step-status
+           (s/attach-group (s/step-value (s/open-session (s/new-registry) (up) nil 0 (map) 0))
+             1 0 (comm) 255 256 'ring 100 t nil)) 0) "world 256 admits its last rank")
+       (let* ((st (s/step-value (s/open-session (s/new-registry) (up) nil 0 (map) 0)))
+              (r (s/attach-group st 1 0 (comm) 255 257 'ring 100 t nil)))
+         (ok (and (= (s/step-status r) (s/invalid)) (equal (s/step-state r) st))
+             "world 257 is invalid and leaves the session unchanged"))
+       (ok (and (= (len p) 32) (= (c/read-le p 0 4) 15) (= (c/read-le p 4 4) 81) (= (c/read-le p 8 8) 9223372036854775807)
                 (= (c/read-le p 16 8) 3) (= (c/read-le p 24 4) 8) (= (c/read-le p 28 4) 1)) "C preflight byte ABI")
        (ok (and (= (len r) 256) (equal (sub r 0 4) "HHR1") (= (c/read-le r 12 4) 3)
                 (equal (c/setup-name r) "/alien-hr-test") (not (c/shm-name? "/alien-hr-/test"))) "C setup record ABI")
