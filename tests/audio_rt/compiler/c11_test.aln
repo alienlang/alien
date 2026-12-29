@@ -82,6 +82,145 @@
       ((fe/f32-bits (car (car (sc/schedout-outs rf)))) 1069547521)
       ((fe/f32-bits (car (car (sc/schedout-outs ru)))) 1069547522))))
 
+
+(def- t-prototypes () -> bool
+  (let* ((pf (gk/gain-mix-program "adsp_gain_mix" t))
+         (pu (gk/gain-mix-program "adsp_gain_mix_u" nil))
+         (rf (c11/emit-c11 pf))
+         (ru (c11/emit-c11 pu))
+         (rh (c11/emit-c11-header pf)))
+    (and (must-ok rf (lambda ((src str)) -> bool
+              (and (has-all src
+                (list "ADSP_HIDDEN uint32_t adsp_gain_mix_abi_version(void) { return ADSP_ABI_VERSION; }"
+                      "ADSP_HIDDEN uint64_t adsp_gain_mix_layout_hash(void) { return ADSP_LAYOUT_HASH; }"
+                      "ADSP_HIDDEN uint32_t adsp_gain_mix_slab_bytes(void) { return ADSP_SLAB_BYTES; }"
+                      "ADSP_HIDDEN uint32_t adsp_gain_mix_slab_align(void) { return ADSP_SLAB_ALIGN; }"
+                      "ADSP_HIDDEN uint32_t adsp_gain_mix_max_frames(void) { return ADSP_MAX_FRAMES; }"
+                      "ADSP_HIDDEN uint32_t adsp_gain_mix_channels_in(void) { return ADSP_CHANS_IN; }"
+                      "ADSP_HIDDEN uint32_t adsp_gain_mix_channels_out(void) { return ADSP_CHANS_OUT; }"
+                      "ADSP_HIDDEN uint32_t adsp_gain_mix_latency_frames(void) { return ADSP_LATENCY; }"
+                      "ADSP_HIDDEN uint32_t adsp_gain_mix_ring_capacity(void) { return ADSP_RING_CAP; }"
+                      "ADSP_HIDDEN int32_t adsp_gain_mix_init(void *slab, uint32_t sample_rate) {"
+                      "ADSP_HIDDEN int32_t adsp_gain_mix_param_set(void *slab, uint32_t id, double value) {"
+                      "ADSP_HIDDEN int32_t adsp_gain_mix_table_set(void *slab, uint32_t table_id, const float *data, uint32_t n) {"
+                      "ADSP_HIDDEN int32_t adsp_gain_mix_bank_set(void *slab, uint32_t bank_id, const double *coeffs, uint32_t n) {"
+                      "ADSP_HIDDEN int32_t adsp_gain_mix_prefault(const void *slab) {"
+                      "ADSP_HIDDEN int32_t adsp_gain_mix_position(const void *slab, uint32_t *pos) {"
+                      "ADSP_HIDDEN int32_t adsp_gain_mix_ring_push_n(void *slab, const struct adsp_event *evs, uint32_t n) {"
+                      "ADSP_HIDDEN int32_t adsp_gain_mix_process(void *slab, const float *const *in, float *const *out, uint32_t frames) {"
+                      "ADSP_HIDDEN int32_t adsp_gain_mix_process_interleaved(void *slab, const float *in, float *out, uint32_t frames) {"))
+                   (has-none src
+                    (list "ADSP_HIDDEN uint64_t adsp_gain_mix_abi_version"
+                          "ADSP_HIDDEN uint32_t adsp_gain_mix_layout_hash"
+                          "ADSP_HIDDEN uint64_t adsp_gain_mix_slab_bytes"
+                          "_init(void *slab, uint64_t sample_rate" "_init(void *slab, int32_t sample_rate"
+                          "_param_set(void *slab, uint64_t id" "_param_set(void *slab, uint32_t id, float value"
+                          "_table_set(void *slab, uint32_t table_id, float *data" "_table_set(void *slab, uint32_t table_id, const float *data, uint64_t n"
+                          "_bank_set(void *slab, uint32_t bank_id, double *coeffs" "_bank_set(void *slab, uint32_t bank_id, const double *coeffs, uint64_t n"
+                          "_prefault(void *slab" "_position(void *slab" "_position(const void *slab, uint64_t *pos"
+                          "_ring_push_n(void *slab, struct adsp_event *evs" "_ring_push_n(void *slab, const struct adsp_event *evs, uint64_t n"
+                          "_process(void *slab, float **in" "_process(void *slab, const float *const *in, float *const *out, uint64_t frames"
+                          "_process_interleaved(void *slab, float *in" "_process_interleaved(void *slab, const float *in, float *out, uint64_t frames")))))
+         (must-ok ru (lambda ((src str)) -> bool
+              (and (has-all src
+                (list "ADSP_HIDDEN int32_t adsp_gain_mix_u_process(void *slab, const float *const *in, float *const *out, uint32_t frames) {"
+                      "ADSP_HIDDEN int32_t adsp_gain_mix_u_process_interleaved(void *slab, const float *in, float *out, uint32_t frames) {"
+                      ") + (((in_p2)"))
+                   (has-none src (list "_process(void *slab, const float *const *in, float *const *out, uint64_t frames")))))
+         (must-ok rh (lambda ((hdr str)) -> bool
+              (and (has-all hdr
+                (list "uint32_t adsp_gain_mix_abi_version(void);"
+                      "uint64_t adsp_gain_mix_layout_hash(void);"
+                      "uint32_t adsp_gain_mix_slab_bytes(void);"
+                      "uint32_t adsp_gain_mix_slab_align(void);"
+                      "uint32_t adsp_gain_mix_max_frames(void);"
+                      "uint32_t adsp_gain_mix_channels_in(void);"
+                      "uint32_t adsp_gain_mix_channels_out(void);"
+                      "uint32_t adsp_gain_mix_latency_frames(void);"
+                      "uint32_t adsp_gain_mix_ring_capacity(void);"
+                      "int32_t  adsp_gain_mix_init(void *slab, uint32_t sample_rate);"
+                      "int32_t  adsp_gain_mix_param_set(void *slab, uint32_t id, double value);"
+                      "int32_t  adsp_gain_mix_table_set(void *slab, uint32_t table_id, const float *data, uint32_t n);"
+                      "int32_t  adsp_gain_mix_bank_set(void *slab, uint32_t bank_id, const double *coeffs, uint32_t n);"
+                      "int32_t  adsp_gain_mix_prefault(const void *slab);"
+                      "int32_t  adsp_gain_mix_position(const void *slab, uint32_t *pos);"
+                      "int32_t  adsp_gain_mix_ring_push_n(void *slab, const struct adsp_event *evs, uint32_t n);"
+                      "int32_t  adsp_gain_mix_process(void *slab, const float *const *in, float *const *out, uint32_t frames);"
+                      "int32_t  adsp_gain_mix_process_interleaved(void *slab, const float *in, float *out, uint32_t frames);"))
+                   (has-none hdr
+                    (list "adsp_gain_mix_process(void *slab, const float *const *in, float *const *out, uint64_t frames);"
+                          "adsp_gain_mix_process_interleaved(void *slab, const float *in, float *out, uint64_t frames);"))))))))
+
+
+(def- t-details () -> bool
+  (let ((pf (gk/gain-mix-program "adsp_gain_mix" t)))
+    (must-ok (c11/emit-c11 pf) (lambda ((src str)) -> bool
+      (and (has-all src
+        (list "#define ADSP_ABI_VERSION 1u\n"
+              "#define ADSP_SLAB_BYTES 5888u\n"
+              "#define ADSP_SLAB_ALIGN 128u\n"
+              "#define ADSP_MAX_FRAMES 128u\n"
+              "#define ADSP_CHANS_IN 4u\n"
+              "#define ADSP_CHANS_OUT 2u\n"
+              "#define ADSP_RING_CAP 64u\n"
+              "#define ADSP_RING_MASK 63u\n"
+              "#define ADSP_BUDGET_E 16u\n"
+              "#define ADSP_GROUP_G 8u\n"
+              "#define ADSP_HDR_MAGIC 1347634241u\n"
+              "_Static_assert(sizeof(float) == 4 && sizeof(double) == 8"
+              "_Alignof(struct adsp_event) == 8"
+              "if ((sb & 1ull) == 0ull)"
+              "adsp_rd_u32(b, 0u) != ADSP_HDR_MAGIC"
+              "adsp_rd_u32(b, 4u) != 1u"
+              "(value != value) ? df : (value < lo) ? lo : (value > hi) ? hi : value;"
+              "adsp_at_load_acq(slab, 128u)"
+              "adsp_at_load_rlx(slab, 256u)"
+              "adsp_at_load_acq((const uint8_t *)slab, 260u)"
+              "o += 4096u"
+              "* 4u); (void)v__37_h_95_0"))
+       (has-none src
+        (list "#define ADSP_ABI_VERSION 2u"
+              "if ((sb & 1ull) == 1ull)"
+              "adsp_rd_u32(b, 0u) != 0u"
+              "adsp_rd_u32(b, 4u) != 2u"
+              "o += 8192u"
+              "adsp_at_load_acq(slab, 129u)"
+              "FP_CONTRACT ON"))
+       ;; Exact helper bodies (note: parameter names reflect current C11 emitter spelling).
+       (has src "for (size_t i = 0; i < n; i++) { p[i] = 0u;")
+       (has src "return (x < lo) ? lo : (x > hi) ? hi : x;")
+       (has src "int32_t dd = adsp_clamp32(d, wrote ? 0 : 1, wrote ? (cap - 1) : cap);")
+       (has src "uint32_t slot = ((uint32_t)cur - (uint32_t)dd) & (uint32_t)(cap - 1);"))))))
+
+
+(def- rich-program () -> sc/Program
+  (let* ((k (ir/make-kernel "rich" 16 1 1 (list 48000) 4 4 2 nil 16384
+              (list (ir/make-region "st" (ir/EF32) 8 16 (ir/KScratch) "n")
+                    (ir/make-region "q15" (ir/EI16) 8 16 (ir/KTable) "")
+                    (ir/make-region "q15s" (ir/EI16) 8 16 (ir/KScratch) "n"))
+              (list (ir/make-step "n" (ir/SKFrame) 1 1
+                      (list (ir/SLet "p" (ir/TI32) (ir/XIdx (ir/IConst 5)))
+                            (ir/SLet "a" (ir/TF32) (ir/XFBin (ir/FSub) (ir/TF32) (ir/XIn 0) (ir/XF32 1065353216)))
+                            (ir/SLet "v" (ir/TI32) (ir/XLoad (ir/TI32) "q15" (ir/IConst 0)))
+                            (ir/SStore (ir/TI32) "q15s" (ir/IConst 1) (ir/XInt (ir/TI32) 7))
+                            (ir/SStore (ir/TF32) "st" (ir/IMask 2 (ir/IVar "p")) (ir/XVar "a"))
+                            (ir/SOut 0 (ir/XFBin (ir/FAdd) (ir/TF32) (ir/XVar "a") (ir/XVar "a"))))))))
+         (p (sc/program-build k 0 nil nil nil nil (list (list (sc/WireIn 0))) (list (sc/WireOut 0 0)) nil nil nil)))
+    p))
+
+(def- t-rich-emit () -> bool
+  (must-ok (c11/emit-c11 (rich-program)) (lambda ((src str)) -> bool
+    ;; Exact mask expression and i16 load/store stride (note: local names reflect current emitter spelling).
+    (and (has-all src
+      (list "adsp_rd_i16(slab,"
+            ") * 2u));"
+            "adsp_wr_i16(slab,"
+            " * 2u, (int16_t)(((int32_t)7)));"
+            "((int32_t)((uint32_t)(v_p) & 3u))"
+            " - (adsp_u32_to_f32"
+            ") + (v_a)"))
+         (has-none src (list "| 3u" "((int32_t)((uint32_t)(v_p) & 7u))"))))))
+
 ;; Entry point: returns 0 when all groups pass.
 (def main () -> i64
-  (first-fail (list (t-emit-basic) (t-gain-semantics)) 1))
+  (first-fail (list (t-emit-basic) (t-gain-semantics) (t-prototypes) (t-details) (t-rich-emit)) 1))
