@@ -705,7 +705,11 @@
                 (:has-all "compact direct-native Compose: lazy-row Column elides fillMaxSize while children keep fillMaxWidth"
                   "items(count = 3, key = { _i -> _i })"
                   "androidx.compose.foundation.layout.Column(modifier = Modifier)"
-                  "modifier = Modifier.fillMaxWidth().height(20.dp), style = androidx.compose.ui.text.TextStyle(")))
+                  "modifier = Modifier.fillMaxWidth().height(20.dp), style = androidx.compose.ui.text.TextStyle(")
+                (:both "compact direct-native Compose: constant sum is one literal and simple helper arguments need no local"
+                  ("val _st = remember { DashDirectState(3L, true, DashKernel.directStr(0)) }"
+                   "BasicText(text = (DashKernel.directStr(1) + ((_v0 + 1L)).toString()), ")
+                  ("run { val _v" "(1L + 2L)"))))
            (itxt-src (lines!
                        "(struct State (n i64))" "(def init () -> State (make-State 0))"
                        "(def update ((s State) (e Event)) (cons (make-State (+ (State-n s) 1)) nil))"
@@ -735,7 +739,9 @@
            (_ (check-subs! tac-sw (:has-all "compact direct-native Swift: center row-root text alignment" ".multilineTextAlignment(.center)" ".frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)")))
            (_ (check-subs! tar-sw (:has-all "compact direct-native Swift: trailing row-root text alignment" ".multilineTextAlignment(.trailing)" ".frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)")))
            (_ (check-subs! pxd-sw (:has-all "compact direct-native Swift: PixDyn preserves state and dynamic count" "public struct PixDynDirectState" "ForEach(0..<Swift.Int(_v0), id: \\.self)")))
-           (_ (check-subs! dash-sw (:has-all "compact direct-native Swift: Dash preserves state and Group" "public struct DashDirectState" "ForEach(0..<3, id: \\.self)" "Group {\n"))))
+           (_ (check-subs! dash-sw (:has-all "compact direct-native Swift: Dash preserves state and Group" "public struct DashDirectState" "ForEach(0..<3, id: \\.self)" "Group {\n"
+                "self._st = DashDirectState(f0: Swift.Int64(3), f1: true, f2: \"Dash\")"
+                "Text(verbatim: Swift.String(\"Item \\(Swift.String((_v0 + Swift.Int64(1))))\"))"))))
       (if (and (not (null kotlinc)) (not (null java-bin)))
         (progn
           (run-direct-dash-jvm-harness (cat work-dir "/w3_compact_kt") dash-kt dash-ui kotlinc java-bin "compact DirectView harness")

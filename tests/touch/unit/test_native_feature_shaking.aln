@@ -2,7 +2,8 @@
 ;;; tests/touch/unit/test_native_feature_shaking.aln -- Which presentation hosts the SwiftUI and Compose emitters keep.
 ;;; It compares emitted source text, so it needs no swiftc or kotlinc. The examples must drop the hosts of kinds that no
 ;;; page can have, and small apps check that a kind is kept whenever a page could have it. It also runs programs that
-;;; define `cat` and other builtins again, which must still get the whole Kotlin runtime core.
+;;; define `cat` and other builtins again, which must still get the whole Kotlin runtime core, and checks every reserved
+;;; Swift and Kotlin word, and that programs with their own `byte`, `equal` or `bytes-concat` still reject them as names.
 
 (import touch.aot_kotlin :as kt)
 (import touch.aot_kotlin_rt :as krt)
@@ -189,6 +190,99 @@
           (cat "alien-eval " (car defs) "wrong Kotlin runtime core"))
         (check-shadowed dir (cdr defs))))))
 
+;; Every reserved Swift word, in lines that are independent of the table in the library.
+(def- swift-ref () -> (list str)
+  (s/split-ws (string-join
+    (list "associatedtype class deinit enum extension fileprivate func import init inout internal let open operator"
+          "private precedencegroup protocol public rethrows static struct subscript typealias var break case catch"
+          "continue default defer do else fallthrough for guard if in repeat return throw switch where while as false"
+          "is nil self Self super throws true try Any Type Protocol actor async await some any borrowing consuming"
+          "nonisolated isolated sending Swift SwiftUI Foundation State View Text Button Image Color List Pair String"
+          "Error Result Unit Int Int64 UInt8 UInt32 UInt64 Bool Double Array Set Dictionary Optional Sendable Equatable"
+          "Hashable Identifiable Observable MainActor Spacer VStack HStack ZStack ScrollView TextField Toggle AlienVal"
+          "AlienVNode AlienBytes AlienUtf8String AlienList AlienPair AlienVec AlienStruct RevisionSnapshot AmStatus") " ")))
+
+;; Every reserved Kotlin word, in lines that are independent of the table in the library.
+(def- kotlin-ref () -> (list str)
+  (s/split-ws (string-join
+    (list "as break class continue do else false for fun if in interface is null object package return super this throw"
+          "true try typealias typeof val var when while by catch constructor delegate dynamic field file finally get"
+          "import init param property receiver set setparam value where abstract actual annotation companion const"
+          "crossinline data enum expect external final infix inline inner internal lateinit noinline open operator out"
+          "override private protected public reified sealed suspend tailrec vararg it assert boolean byte case char"
+          "default double extends float goto implements instanceof int long native new short static strictfp switch"
+          "synchronized throws transient void volatile yield record permits non equals hashCode toString copy"
+          "component1 component2 Kotlin Android State View Text Button Image Color List Pair String Error Result Any"
+          "Unit Long Int Boolean ByteArray Array MutableList Map Set Spacer Box Column Row LazyColumn Switch"
+          "OutlinedTextField AlienVal AlienVNode AlienBytes AlienUtf8String AlienList AlienPair AlienVec AlienStruct"
+          "RevisionSnapshot AmStatus") " ")))
+
+;; Check that a name is reserved on each platform exactly when that platform's reference list has it.
+(def- check-names ((names (list str)) (sw-ref (list str)) (kt-ref (list str))) -> i64
+  (if (null names) 0
+    (let ((w (car names)))
+      (progn (check (eq (nc/swift-reserved? w) (nc/str-in-list? w sw-ref)) (cat "Swift reserved word: '" w "'"))
+        (check (eq (nc/kotlin-reserved? w) (nc/str-in-list? w kt-ref)) (cat "Kotlin reserved word: '" w "'"))
+        (check-names (cdr names) sw-ref kt-ref)))))
+
+;; The names next to each word of ws: one byte less at either end, one more, another case, and with spaces.
+(def- near-names ((ws (list str)) (acc (list str))) -> (list str)
+  (if (null ws) acc
+    (let* ((w (car ws)) (n (len w)))
+      (near-names (cdr ws)
+        (append (list w (sub w 0 (fx- n 1)) (sub w 1 n) (cat w "x") (cat "x" w) (cat w " ") (cat " " w)
+                      (string-downcase w) (if (null (cdr ws)) (cat w " " w) (cat w " " (car (cdr ws))))) acc)))))
+
+;; Check both reserved-word tables on all their words and on the names next to them.
+(def- check-reserved () -> i64
+  (let ((sw-ref (swift-ref)) (kt-ref (kotlin-ref)))
+    (progn (check (and (fx= (len sw-ref) 115) (fx= (len kt-ref) 151)) "reference word counts")
+      (check-names (list "" " " "  " "Demo" "aNameThatIsLongerThanEveryReservedWord") sw-ref kt-ref)
+      (check-names (near-names sw-ref nil) sw-ref kt-ref) (check-names (near-names kt-ref nil) sw-ref kt-ref))))
+
+;; Definitions that hide a builtin from every module of the program that holds them. The `byte` returns the next code
+;; for a space and for a to y only, so the character checks on a name still accept it.
+(def- hiding-defs () -> (list str)
+  (list "(def bytes-concat (xs) \"\")\n" "(def string-find (s pat i) -1)\n"
+    "(def bytes-concat (xs) \"\")\n(def string-find (s pat i) -1)\n(def bytes-cat (a b) \"\")\n"
+    "(def byte (s i) (let ((c (char-code-at s i))) (if (or (fx= c 32) (and (fx>= c 97) (fx< c 122))) (fx+ c 1) c)))\n"
+    "(def equal (a b) nil)\n"))
+
+;; A program that starts with defs and prints how the library judges reserved and free names.
+(def- names-src ((defs str)) -> str
+  (cat "(import touch.aot_native_common :as nc)\n" defs
+    "(def say ((r nc/ValRes)) -> i64 !io (progn (print (match r ((nc/ValOk) \"ok\") ((nc/ValErr c m) m))) 0))\n"
+    "(def ask ((w str)) -> i64 !io\n"
+    "  (progn (print (if (nc/swift-reserved? w) \"swift\" \"-\")) (print (if (nc/kotlin-reserved? w) \"kotlin\" \"-\")) 0))\n"
+    "(def main () -> i64 !io (progn (ask \"class\") (ask \"func\") (ask \"fun\") (ask \"RevisionSnapshot\") (ask \"clas\")\n"
+    "  (say (nc/validate-package-name \"com.class\")) (say (nc/validate-package-name \"com.example\"))\n"
+    "  (say (nc/validate-app-name \"String\")) (say (nc/validate-app-name \"Demo\")) 0))\n"))
+
+;; What every program of names-src must print.
+(def- names-want () -> str
+  (cat "swift\nkotlin\nswift\n-\n-\nkotlin\nswift\nkotlin\n-\n-\nreserved keyword in package segment: class\nok\n"
+    "app-name collides with reserved identifier: String\nok\n0\n"))
+
+;; Run argv, check that it exits with 0, and return what it prints.
+(def- names-out ((argv (list str)) (label str)) -> str !exec
+  (let ((r (sh/exec-cmd argv ""))) (progn (check (= (at r 0) 0) (cat label ": " (at r 2))) (at r 1))))
+
+;; Build src at each level of opts, and check what the program prints.
+(def- check-names-levels ((src str) (bin str) (defs str) (opts (list str))) -> i64 !exec
+  (if (null opts) 0
+    (let ((label (cat (car opts) " " defs)))
+      (progn (names-out (list "build/alien" "--lib-dir" "lib" (car opts) "--file" src "--bin" bin) label)
+        (check (equal (names-out (list bin "--call" "main") label) (names-want)) (cat label "wrong reserved names"))
+        (check-names-levels src bin defs (cdr opts))))))
+
+;; Check the reserved names in a program for each entry of all, at three optimization levels.
+(def- check-hidden ((dir str) (all (list str))) -> i64 (!fs !exec !try)
+  (if (null all) 0
+    (let ((src (sh/path-join dir "names.aln")))
+      (progn (check (sh/write-atomic src (names-src (car all)) 420) "write names.aln")
+        (check-names-levels src (sh/path-join dir "names") (car all) (list "-O1" "-O2" "-Os"))
+        (check-hidden dir (cdr all))))))
+
 ;; Run every check, and stop at the first one that fails.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
   (progn (check-probes (fallback-probes)) (check-call-index -1) (check-call-index 1)
@@ -198,4 +292,6 @@
         "non-vec, depth >12, nil, tuple length !=4, constant kind outside 1..3, view vec length <2, vnode page, other expression"))
     (print "[PASS] native feature shaking: presentation hosts of the examples, pages from helpers and unknown kinds")
     (sh/with-temp-dir "kotlin-rt-shadow" (lambda ((dir str)) (check-shadowed dir (shadow-defs))))
-    (print "[PASS] Kotlin runtime core in programs that define cat, list, cons, append and bytes-concat again") 0))
+    (print "[PASS] Kotlin runtime core in programs that define cat, list, cons, append and bytes-concat again")
+    (check-reserved) (sh/with-temp-dir "reserved-names" (lambda ((dir str)) (check-hidden dir (hiding-defs))))
+    (print "[PASS] reserved Swift and Kotlin words, also in programs that define byte, equal, bytes-concat or string-find again") 0))
