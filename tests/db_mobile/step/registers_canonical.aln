@@ -31,8 +31,27 @@
                                (fxor (fxshl (bytes-u32be-at h 8) 24)
                                      (fxshr (bytes-u32be-at h 12) 8))))))
 
+  ;; SHA-256 over RDGC, tid=1, pk=7, absent liveness, then col 2 (true@9/3) and col 5 (-2@10/4).
+  (def- cell-column-order-p () -> bool
+    (let* ((a (rg/make-cellreg (rg/make-regver 9 3) (rg/CellValVal (dbt/DbBool t))))
+           (b (rg/make-cellreg (rg/make-regver 10 4) (rg/CellValVal (dbt/DbInt -2))))
+           (live (rg/livereg-bottom)) (want (rg/make-rowdigest 322721546845478836 271104664686476618))
+           (reverse-wire (rg/make-rowdigest 1107030958618129882 438091667013008142))
+           (forward (rg/cell-row-digest 1 (rg/make-cellrow 7 live (put (put (map) 2 a) 5 b))))
+           (backward (rg/cell-row-digest 1 (rg/make-cellrow 7 live (put (put (map) 5 b) 2 a)))))
+      (and (rg/digest-eq forward want) (rg/digest-eq backward want)
+           (not (rg/digest-eq forward reverse-wire)))))
+
+  ;; SHA-256 over RDGR, tid=1, pk=7, ver 9/3, the alive tag, count 2, then the tuple (true, -2) in
+  ;; column order.
+  (def- tuple-column-order-p () -> bool
+    (rg/digest-eq (rg/row-gran-digest 1 (rg/make-rowgranrow 7 (rg/make-regver 9 3)
+                                         (rg/RowRegAlive (vec (dbt/DbBool t) (dbt/DbInt -2)))))
+                  (rg/make-rowdigest 317460561824312944 137148991035202734)))
+
   ;; Group 14: the exact canonical bytes of each value type, as the design lists them, and the digest
-  ;; of a row that holds the value. The digests come from an independent SHA-256.
+  ;; of a row that holds the value. Rows of two columns pin the column order. The digests come from
+  ;; an independent SHA-256.
   (def g-canonical-bytes () -> bool
     (let* ((same (lambda ((d rg/RowDigest) (hi i64) (lo i64)) -> bool
                    (rg/digest-eq d (rg/make-rowdigest hi lo))))
@@ -67,7 +86,8 @@
         (same (rg/cell-row-digest 7 (canon-row (rg/CellValErased)))
               882831308122482012 694315721814709928)
         ;; A whole row counts its values without trailing nulls, and keeps the null before a value.
-        (same (rg/row-gran-digest 7 (alive-row 5 ver tuple)) 242321745454422275 577320654486102190))))
+        (same (rg/row-gran-digest 7 (alive-row 5 ver tuple)) 242321745454422275 577320654486102190)
+        (cell-column-order-p) (tuple-column-order-p))))
 
   ;; True iff every value beats all values before it at an equal version, from either side of a join.
   (def- ascending-p ((below (list dbt/DbVal)) (above (list dbt/DbVal))) -> bool

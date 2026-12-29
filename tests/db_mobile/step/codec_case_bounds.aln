@@ -64,10 +64,19 @@
            (ok-with (dec-row max-cols (sub vals 0 max-cols)) (lambda (vs) (fx= (vec-len vs) max-cols)))
            (err= (dec-row over vals) 3))))
 
+  ;; Canonical booleans accept only 0 and 1, including when preceded by a null column.
+  (def- bool-bytes-p ((b i64)) -> bool
+    (or (fx> b 255)
+        (let ((row (dec-row 2 (cat (bytes-byte 0) (bytes-byte 3) (bytes-byte b)))))
+          (and (if (fx<= b 1)
+                 (ok-with row (lambda (vs) (equal vs (vec (dbt/DbNull) (dbt/DbBool (fx= b 1))))))
+                 (err= row 3))
+               (bool-bytes-p (fx+ b 1))))))
+
   ;; A row payload must hold exactly its columns: valid rows decode; missing values, trailing bytes and a bad last value fail.
   (def- row-ends-ok () -> bool
     (let* ((b0 (bytes-byte 0)) (tru (cat (bytes-byte 3) (bytes-byte 1))) (bad-bool (cat (bytes-byte 3) (bytes-byte 2))))
-      (and (row-count-bounds-ok) (ok-with (dec-row 1 b0) (lambda (vs) (equal vs (vec (dbt/DbNull)))))
+      (and (row-count-bounds-ok) (bool-bytes-p 0) (ok-with (dec-row 1 b0) (lambda (vs) (equal vs (vec (dbt/DbNull)))))
            (ok-with (dec-row 2 (cat b0 tru)) (lambda (vs) (equal vs (vec (dbt/DbNull) (dbt/DbBool t)))))
            (all-of (list (cons 1 "") (cons 2 b0) (cons 1 (cat b0 b0)) (cons 2 (cat b0 tru b0))
                          (cons 2 (cat b0 (bytes-byte 9))) (cons 2 (cat b0 bad-bool)))

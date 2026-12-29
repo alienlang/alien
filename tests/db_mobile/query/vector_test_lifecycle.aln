@@ -101,21 +101,27 @@
          ((res/Err _) (res/Err (vc/VecBadSegment)))
          ((res/Ok vw) (vc/vec-sidecar-from-mapped-view vw 4194304))))))
 
-  ;; A quarter of a mapped shard may be tombstoned. One more row makes the rebuild materialize it.
-  (def- mapped-rebuild-boundary-p () -> bool
-    (with-ok ((heap (range-sidecar (vc/MetricL2) 4))
+  ;; Exactly one quarter tombstoned leaves the shard mapped. One more deletion materializes it.
+  ;; The rule is strict, more than 1/4 or (fx> (fx* oc 4) n), and stands twice in
+  ;; lib/db_mobile/vector_mods/vector.aln: shards-need-rebuild-loop reports that a rebuild is due, and
+  ;; vec-rebuild-shards-checked decides whether to materialize the mapped shard.
+  (def- mapped-rebuild-boundary-p ((n i64) (quarter i64)) -> bool
+    (with-ok ((heap (range-sidecar (vc/MetricL2) n))
               (mapped (as-mapped (vc/vec-promote-delta heap))))
-      (let* ((at25 (vc/vec-delete mapped 1)) (over25 (vc/vec-delete at25 2)))
+      (let* ((next (fx+ quarter 1)) (at25 (del-vec-range 1 quarter mapped))
+             (over25 (vc/vec-delete at25 next)))
         (and (not (vc/vec-sidecar-shard-needs-rebuild-p at25))
              (with-ok ((kept (vc/vec-rebuild-shards-checked at25 nil)))
                (and (vc/vec-sidecar-has-mapped-p (car kept)) (null (cdr kept))
-                    (fx= (vc/vec-sidecar-live-count (car kept)) 3)
-                    (not (null (get-vec-ok (car kept) 4)))))
+                    (fx= (vc/vec-sidecar-live-count (car kept)) (fx- n quarter))
+                    (not (null (get-vec-ok (car kept) n)))))
              (vc/vec-sidecar-shard-needs-rebuild-p over25)
              (with-ok ((done (vc/vec-rebuild-shards-checked over25 nil)))
                (and (not (vc/vec-sidecar-has-mapped-p (car done)))
-                    (fx= (vc/vec-sidecar-live-count (car done)) 2)
-                    (null (get-vec-ok (car done) 1)) (not (null (get-vec-ok (car done) 3)))))))))
+                    (fx= (vc/vec-sidecar-live-count (car done)) (fx- n next))
+                    (null (get-vec-ok (car done) 1)) (null (get-vec-ok (car done) next))
+                    (not (null (get-vec-ok (car done) (fx+ next 1))))
+                    (not (null (get-vec-ok (car done) n)))))))))
 
   ;; Add wide rows whose first lane is the PK, so the shards stay distinct.
   (def- insert-wide ((vs vc/VecSidecar) (i i64) (n i64) (lanes (vec f64)))
@@ -155,4 +161,6 @@
                    (s4096 (overwrite-pk1-n 0 4096 s0))
                    (s4097 (vc/vec-put s4096 1 (vec 4096.0 1.0 0.0 0.0) (vc/make-vectoken 1 4096))))
            (and (not (vc/vec-sidecar-needs-promote-p s4096)) (vc/vec-sidecar-needs-promote-p s4097)))
-         (rebuild-steps-p) (mapped-rebuild-boundary-p) (merge-at-cap-p))))
+         (rebuild-steps-p) (mapped-rebuild-boundary-p 4 1)
+         ;; Exactly 2 of 8 tombstones keep the mapped shard, since 2 * 4 > 8 is false; 3 of 8 rebuild it.
+         (mapped-rebuild-boundary-p 8 2) (merge-at-cap-p))))

@@ -25,12 +25,13 @@
   ;; Store ids, query tags, and hint emission.
   (def g-bridge () -> bool
     (checks
-      (bridge-bytes (1 t))
+      (bridge-bytes (0 t))
       (br/bridge-validate-store-id (nil -1) ("" -1) ((fx/rep 97 64) 0) ((fx/rep 97 65) -1)
                                    ((cat "caf" (cat (bytes-byte 195) (bytes-byte 169))) -1)
                                    ((cat "ok" (cat (bytes-byte 0) "///")) 0))
       (br/bridge-query-tag-valid-p (".a:b_c-d." t) ("a..b" nil) (".." nil) ((fx/rep 97 64) t)
-                                   ((fx/rep 97 65) nil) (nil nil))
+                                   ((fx/rep 97 65) nil) (nil nil) ("" nil)
+                                   ((cat "q:1" (bytes-byte 0) "..") t))
       (br/bridge-emit-hint ("store-1" "q:1" 42 nil 0)
                            ("store-1" "q:1" 42
                             (lambda ((s str) (q str) (g i64)) -> i64

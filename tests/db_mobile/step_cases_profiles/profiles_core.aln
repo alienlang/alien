@@ -158,11 +158,11 @@
     (let ((sel (fx/c-call st (wire/select-manifest manifest ""))))
       (cdr (fx/c-call (car sel) (wire/begin-open 1 nil (sg/DUR-CLASS-TERM) 67108864 handle)))))
 
-  ;; The same with an explicit verification policy, 0 to 3, and the default segment format.
-  (def- begin-verified-open ((st core/CoreState) (manifest str) (verify i64)) -> pr/Msg
+  ;; The same with an explicit verification policy, 0 to 3, and segment format, 0 to 2.
+  (def- begin-extended-open ((st core/CoreState) (manifest str) (verify i64) (sf i64)) -> pr/Msg
     (let ((body (vec (pr/MvInt 1) (pr/MvBool nil) (pr/MvBool t) (pr/MvInt (sg/DUR-CLASS-TERM))
                      (pr/MvInt 67108864) (pr/MvInt 1048576) (pr/MvInt 3)
-                     (pr/MvInt verify) (pr/MvInt 0))))
+                     (pr/MvInt verify) (pr/MvInt sf))))
       (cdr (fx/run-steps fx/c-call st (wire/select-manifest manifest "")
              (list (wire/request (pr/OP-OPEN-BEGIN) (pr/MvList body)))))))
 
@@ -176,8 +176,8 @@
            (c-ob-rej (begin-core-open c0 (fx/list-bytes (cdr ck1) 4) 2))
            (f4 (car (fx/f-call f3 (wire/maintain (list 27 1))))) (ck2 (fx/f-call f4 (wire/checkpoint 2)))
            (c-ob-ok (begin-core-open c0 (fx/list-bytes (cdr ck2) 4) 3))
-           (verified (lambda ((n i64)) -> pr/Msg
-                       (begin-verified-open c0 (fx/list-bytes (cdr ck2) 4) n)))
+           (extended (lambda ((verify i64) (sf i64)) -> pr/Msg
+                       (begin-extended-open c0 (fx/list-bytes (cdr ck2) 4) verify sf)))
            (c-ready (car (fx/c-call c0 (wire/create-notes 0 (sg/DUR-MODE-NONE) (sg/DUR-CLASS-NONE) 7 "salt0001" 1))))
            (r-nosrch (fx/c-call c-ready (search "a" 5 nil)))
            (r-novec (fx/c-call c-ready (wire/request (pr/OP-VECTOR-SEARCH) (pr/MvNull))))
@@ -186,9 +186,11 @@
            (r-after-poll (fx/c-call (car r-pf) (wire/request (pr/OP-POLL) (pr/MvNull)))))
       (and (fx/check-status "man-vec-rej" c-ob-rej (sc/STATUS-UNSUPPORTED-PROFILE))
            (fx/check-ok "man-clean-ok" c-ob-ok)
-           (fx/check-ok "last verification policy" (funcall verified 3))
-           (fx/check-status "unknown verification policy" (funcall verified 4)
+           (fx/check-ok "last verification policy" (funcall extended 3 0))
+           (fx/check-status "unknown verification policy" (funcall extended 4 0)
              (sc/STATUS-BAD-REQUEST))
+           (fx/check-ok "segment format 2" (funcall extended 0 2))
+           (fx/check-status "segment format 3" (funcall extended 0 3) (sc/STATUS-BAD-REQUEST))
            (fx/check-status "nosrch" (cdr r-nosrch) (sc/STATUS-UNSUPPORTED-PROFILE))
            (fx/check-status "novec" (cdr r-novec) (sc/STATUS-UNSUPPORTED-PROFILE))
            (fx/chk "pf-ok" (and (wire/ok (cdr r-pf)) (fx/list-bool (cdr r-pf) 0)))

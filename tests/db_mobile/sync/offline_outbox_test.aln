@@ -233,7 +233,11 @@
 (def- wins? ((hi str) (lo str)) -> bool
   (let ((a (mo/make-lwwentry (f/stamp 1) hi)) (b (mo/make-lwwentry (f/stamp 1) lo)))
     (and (equal (mo/lww-entry-join a b) a) (equal (mo/lww-entry-join b a) a))))
-(def- ties () -> bool (and (wins? "aaaaabaa" "aaaaaaab") (wins? "aa" "a")))
+;; At byte 5 of an eight-byte block, 0x80 outranks 0x7f even when the tail orders the other way.
+(def- ties () -> bool
+  (and (wins? "aaaaabaa" "aaaaaaab") (wins? "aa" "a")
+       (wins? (cat "aaaaa" (f/one 127) "aa") (cat "aaaaa" (f/one 126) "zz"))
+       (wins? (cat "aaaaa" (f/one 128) "aa") (cat "aaaaa" (f/one 127) "zz"))))
 ;; Names are checked eight bytes at a time: '~' passes and DEL fails. A leading ':' fails too.
 (def- name-edges () -> bool
   (let ((want "offline-outbox: bad arg: device-id: 1..40 printable ASCII bytes, no ':'"))
