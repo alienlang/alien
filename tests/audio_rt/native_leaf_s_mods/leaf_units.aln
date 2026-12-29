@@ -5,6 +5,7 @@
   (import audio_rt_host_helpers :only (probe-sanitizer))
   (import audio_rt_pool_helpers :only (SubJob SubRes pool-results))
   (import sh :as sh)
+  (import clap.clap_adapter_build :only (adapter-command))
   (import str :as s)
   (import valgrind_support :as vgs)
 
@@ -42,10 +43,12 @@
   (def- leaf-spec ((root str) (wd str) (target str) (f (vec str))) -> SubJob !exec
     (let* ((name (at f 0)) (obj (cat wd "/" name ".o")))
       (vec name
-           (append (list (sh/path-join root "build/alien") "--alien-s" "--hidden" "--allow-fp-simd"
-                         "-O2" "--verify-ir" "--target" target "--file" (sh/path-join root (at f 1))
-                         "--out-obj" obj "--emit-header" (cat wd "/" name ".h"))
-                   (if (equal name "adsp_swap_rack_leaf_s") (list "--allow-extern-c") nil))
+           (if (equal name "adsp_clap_adapter_s")
+             (adapter-command root target (sh/path-join root (at f 1)) obj (cat wd "/" name ".h"))
+             (append (list (sh/path-join root "build/alien") "--alien-s" "--hidden" "--allow-fp-simd"
+                           "--emit-leaf-sigs" "-O2" "--verify-ir" "--target" target "--file" (sh/path-join root (at f 1))
+                           "--out-obj" obj "--emit-header" (cat wd "/" name ".h"))
+                     (if (equal name "adsp_swap_rack_leaf_s") (list "--allow-extern-c") nil)))
            nil nil nil)))
 
   ;; Pool specs for every leaf file, ids in order.

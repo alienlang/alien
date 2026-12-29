@@ -3,11 +3,11 @@
 ;;; allocation, event decode and descriptor packing already live in `lib/audio_rt/adsp_native_leaf_s.aln`
 ;;; and `ext/audio_rt/native/adsp_plugin_leaf_s.aln`; this module owns what was left between those leaves:
 ;;; count and channel bounds, voice push scheduling with its atomic mask updates, dirty slots, event
-;;; scheduling, suffix planning, and extension and port classification. C keeps the vtable and host
-;;; callbacks, allocation, the active-context and dirty-mask atomics, buffer copies, and text conversion.
+;;; scheduling, suffix planning, and extension and port classification. The callback policy in
+;;; adsp_clap_adapter_s.als calls these leaves to implement rendering, flushing, and state transfers.
 ;;; Objects compile with `--alien-s --hidden -O2 --verify-ir`, and the verifier inside `--verify-ir` runs
-;;; its strict unprivileged policy. `--emit-header adsp_clap_leaf_s.h` generates the only C declaration;
-;;; default `_WIN32` builds use the inline copies in the adapter header. Records are named layouts read with
+;;; its strict unprivileged policy. `--emit-header adsp_clap_leaf_s.h` generates the C declarations.
+;;; The adapter uses these objects on every target. Records are named layouts read with
 ;;; `field-get`, not `(ptr S)` or `field-at`, because the Windows COFF target rejects those two.
 
 ;; `struct adsp_note_map` from `adsp_abi.h`: where each voice's parameters sit in the kernel's id space.

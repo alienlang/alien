@@ -1,7 +1,8 @@
 ;;; tests/audio_rt/native_leaf_s_mods/win32_checks.aln -- Win32 inline fallback and strict-aliasing checks.
 
 (module native_leaf_s_mods.win32_checks
-  (export run-win32-alias-smoke run-win32-fallback-check)
+  (export run-win32-alias-smoke run-win32-mixed-check)
+  (import bridges.leaf_suite_helpers :only (map-l))
   (import audio_rt_host_helpers :only (find-tool probe-sanitizer expose-i64-inlines))
   (import sh :as sh)
   (import str :as s)
@@ -64,8 +65,8 @@ int main(void)
                          (progn (print-err (cat "[FAIL] _WIN32 strict-aliasing smoke: exit " (str (at run 0)) "\n" (at run 2))) -1))))))))
       (progn (print "[SKIP] native_leaf_s_test (_WIN32 strict-aliasing smoke): gcc not found") 1)))
 
-  ;; Link the real _WIN32 inline bodies at -O2 with UBSan when available; only linkage changes.
-  (def run-win32-fallback-check ((cc str) (inc str) (wd str) (driver str) (probe str)) -> i64 (!io !exec)
+  ;; Link the _WIN32 inline bodies and migrated CLAP leaves with UBSan when available.
+  (def- run-win32-fallback-check ((cc str) (inc str) (wd str) (driver str) (probe str) (native-leaf str)) -> i64 (!io !exec)
     (let* ((bin (sh/path-join wd "win32_fallback_unit"))
            (ub-fl (list "-g" "-fsanitize=undefined" "-fno-sanitize-recover=undefined" "-fno-omit-frame-pointer"))
            (has-ub (probe-sanitizer cc wd "win32" ub-fl probe))
@@ -74,7 +75,7 @@ int main(void)
            (pp (sh/exec-cmd (append (list cc) (header-flags inc wd t) (list "-E" "-x" "c" "/dev/null")) ""))
            (source (if (fx= (at pp 0) 0) (expose-i64-inlines (at pp 1) (inline-names (signature-pins))) nil))
            (cr (if (null source) (list 1 "" (cat "cannot expose Win32 header functions: " (at pp 2)))
-                   (sh/exec-cmd (append opts flags (list "-x" "cpp-output" "-" "-x" "none" driver "-lm" "-o" bin)) source))))
+                   (sh/exec-cmd (append opts flags (list "-x" "cpp-output" "-" "-x" "none" driver native-leaf "-lm" "-o" bin)) source))))
       (cond ((not (fx= (at cr 0) 0)) (print-err (cat "[FAIL] _WIN32 fallback build:\n" (at cr 2))) -1)
             (t (let ((r (sh/exec-env (list (cons "ADSP_NATIVE_LEAF_EXACT_FIXTURES" "0")) (list bin) "")))
                  (cond ((or (not (fx= (at r 0) 0)) (not (equal (s/trim (at r 1)) "WIN32_LEAF_OK")))
@@ -82,4 +83,18 @@ int main(void)
                        (has-ub (print "[OK] native_leaf_s_test (_WIN32 fallback wraparound + UBSan)") 0)
                        (t (print "[OK] native_leaf_s_test (_WIN32 fallback wraparound)")
                           (print "[SKIP] native_leaf_s_test (_WIN32 fallback UBSan): sanitizer runtime unavailable") 1)))))))
+
+  ;; Localize the native symbols that the _WIN32 headers still provide inline.
+  (def run-win32-mixed-check ((cc str) (inc str) (wd str) (driver str) (probe str) (target str)) -> i64 (!io !exec)
+    (if-some (copy (or (find-tool "llvm-objcopy") (find-tool "objcopy")))
+      (let* ((from (sh/path-join wd "adsp_native_link_s.o"))
+             (to (sh/path-join wd "adsp_native_win_fixture.o"))
+             (prefix (if (s/contains target "-apple-") "_" ""))
+             (args (map-l (lambda ((name str)) -> str (cat "--localize-symbol=" prefix name))
+                          (inline-names (signature-pins))))
+             (r (sh/exec-cmd (append (list copy) args (list from to)) "")))
+        (if (fx= (at r 0) 0)
+          (run-win32-fallback-check cc inc wd driver probe to)
+          (progn (print-err (cat "[FAIL] native_leaf_s_test (Win32 fixture symbols): " (at r 2))) -1)))
+      (progn (print "[SKIP] native_leaf_s_test (Win32 fixture symbols): objcopy not found") 1)))
 )

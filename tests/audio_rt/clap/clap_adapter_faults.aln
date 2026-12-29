@@ -1,0 +1,148 @@
+;;; Faults planted in the live CLAP adapter or its portable policy, one per private object.
+(module clap.clap_adapter_faults
+  (export faults abi-faults plant-fault)
+  (import bridges.leaf_suite_helpers :only (plant-once bad))
+
+  ;; Behavioral witnesses exercised by the recording host.
+  (def faults () -> (list (list str))
+    (list
+      (list "shadow-replay" ".c"
+        "adsp_s_clap_apply_shadow(VIEW(io), PARAMS(ad), VIEW(ad->pt), -1);\n  adsp_s_clap_zero_gates"
+        "adsp_s_clap_apply_shadow(VIEW(io), PARAMS(ad), VIEW(ad->pt), 0);\n  adsp_s_clap_zero_gates")
+      (list "mono-stereo" ".c"
+        "{NULL, CLAP_PORT_MONO, CLAP_PORT_STEREO}"
+        "{NULL, CLAP_PORT_STEREO, CLAP_PORT_MONO}")
+      (list "activation-guard" ".c"
+        "!adsp_s_clap_activate_ok(ctx->channels_in, ctx->channels_out, ctx->max_frames) ||"
+        "false ||")
+      (list "scratch-split" ".c"
+        "ctx->channels_out ? ctx->out_ptrs : NULL"
+        "ctx->channels_out ? (ctx->channels_in ? ctx->in_ptrs : ctx->out_ptrs) : NULL")
+      (list "failed-init" ".c"
+        "vt->init(ctx->slab, sr) != ADSP_OK ||"
+        "(vt->init(ctx->slab, sr), false) ||")
+      (list "last-voice-gate" ".als"
+        "(while (< voice 64)" "(while (< voice 63)" "gate zeroed for voice 63")
+      (list "parameter-value-bound" ".als"
+        "(if (u>= slot count)" "(if (u> slot count)" "reject unknown ID with 64 parameters")
+      (list "missing-header" ".als"
+        "(if (= address 0) (return -1))"
+        "(if (= address 0) (return 4294967295))")
+      (list "batch-entry" ".als"
+        "(ptr-put-u64! meta 0 group)"
+        "(ptr-put-u64! meta 0 (bit-or group (load-u64 push 24)))")
+      (list "volume" ".als"
+        "matched (load-u64 fields 16) time"
+        "matched 0 time")
+      (list "set-dirty" ".c"
+        "atomic_fetch_or_explicit(&ad->param_dirty_mask, UINT64_C(1) << slot, memory_order_release);"
+        "(void)slot;")
+      (list "flush-dirty" ".als"
+        "(if (>= slot 0) (set! dirty (bit-or dirty (shl 1 slot))))"
+        "(if (>= slot 0) (set! dirty 0))")
+      (list "flush-kind" ".als"
+        "(and (= (field-get ClapEventHeader type header 0) 5)\n                     (= (call-leaf decode address fields) 1))"
+        "(>= (call-leaf decode address fields) 1)")
+      (list "store-raw" ".als"
+        "(call-leaf adsp_s_clap_param_store_slot params pt slot bits)\n    (return slot)"
+        "(atomic-store-rel-u64! pt (* slot 8) bits)\n    (return slot)")
+      (list "load-dirty" ".als"
+        "(if (!= dirty 0) (call-leaf adsp_clap_invoke io 5 dirty 0 0))"
+        "(if (!= dirty 0) (call-leaf adsp_clap_invoke io 5 0 0 0))")
+      (list "refused-dirty" ".als"
+        "(progn (call-leaf adsp_clap_invoke io 5 dirty 0 0) (break))"
+        "(progn (call-leaf adsp_clap_invoke io 5 0 0 0) (break))")
+      (list "refused-dirty-slot" ".als"
+        "(progn (call-leaf adsp_clap_invoke io 5 dirty 0 0) (break))"
+        "(progn (call-leaf adsp_clap_invoke io 5 (bit-and dirty (- dirty 1)) 0 0) (break))")
+      (list "refused-dirty-remainder" ".als"
+        "(progn (call-leaf adsp_clap_invoke io 5 dirty 0 0) (break))"
+        "(progn (call-leaf adsp_clap_invoke io 5 (shl 1 slot) 0 0) (break))")
+      (list "refused-single" ".als"
+        "(set! rc (call-leaf adsp_clap_invoke io 3 (slice-addr batch) n 0))"
+        "(progn (set! rc (call-leaf adsp_clap_invoke io 3 (slice-addr batch) n 0)) (if (and (= mode 0) (= n 1)) (set! rc 0)))")
+      (list "refused-drain" ".als"
+        "(set! rc (call-leaf adsp_clap_invoke io 3 (slice-addr batch) n 0))"
+        "(progn (set! rc (call-leaf adsp_clap_invoke io 3 (slice-addr batch) n 0)) (if (= mode 2) (set! rc 0)))")
+      (list "ring-capacity" ".c"
+        "ctx->ring_cap = vt->ring_capacity();"
+        "ctx->ring_cap = 16;")
+      (list "prefix-capacity" ".als"
+        "(prefix i64 (if (> count 256) 256 count))"
+        "(prefix i64 (if (> count 255) 255 count))")
+      (list "reset-voices" ".c"
+        "ad->vt.init(ctx->slab, ctx->sample_rate);\n  adsp_s_clap_voices_reset(VIEW(ctx->voices));"
+        "ad->vt.init(ctx->slab, ctx->sample_rate);")
+      (list "dirty-position" ".als"
+        "batch 0 (load-u32 params offset) position bits"
+        "batch 0 (load-u32 params offset) 0 bits")
+      (list "input-buffer" ".c"
+        "!valid_audio(ctx->channels_in, io.inputs) || "
+        "")
+      (list "suffix-overflow" ".als"
+        "(!= (shr plan 32) 0)"
+        "(< plan 0)")
+      (list "suffix-every-voice" ".als"
+        "(load-u32 map 0) 4294967295 -1"
+        "(load-u32 map 0) 4294967295 10")
+      (list "suffix-choke" ".als"
+        "(or (= type 1) (= type 2))"
+        "(= type 1)")
+      (list "silent-mask" ".c"
+        ".outputs = ctx->channels_out && proc->audio_outputs_count ? proc->audio_outputs : NULL,"
+        ".outputs = proc->audio_outputs_count ? proc->audio_outputs : NULL,")
+      (list "create-scalars" ".als"
+        "(if (or (!= abi 1) (> np 64) (and (> np 0) (= params 0))) (return 0))"
+        "(if (< np 0) (return 0))")
+      (list "create-voices" ".als"
+        "(<= (load-u32 notes 0) 64)"
+        "(>= (load-u32 notes 0) 0)")
+      (list "write-offset" ".als"
+        "(+ (slice-addr buffer) offset)"
+        "(+ (slice-addr buffer) (if (= op 8) 0 offset))")
+      (list "read-header-offset" ".als"
+        "(+ (slice-addr buffer) offset)"
+        "(+ (slice-addr buffer) (if (and (= op 9) (= size 12)) 0 offset))")
+      (list "read-payload-offset" ".als"
+        "(+ (slice-addr buffer) offset)"
+        "(+ (slice-addr buffer) (if (and (= op 9) (> size 12)) 0 offset))")))
+
+  ;; Import declarations whose register slots or link signatures differ from their owners.
+  (def abi-faults () -> (list (list str))
+    (list
+      (list "abi-effect-op" ".als"
+        "adsp_clap_invoke ((io (slice u8 mut)) (op i64)"
+        "adsp_clap_invoke ((io (slice u8 mut)) (op u64)")
+      (list "abi-decoder-mut" ".als"
+        "adsp_s_plg_clap_ev_decode ((event (slice u8)) (out (slice u8 mut)))"
+        "adsp_s_plg_clap_ev_decode ((event (slice u8 mut)) (out (slice u8 mut)))")
+      (list "abi-midi-rate" ".als"
+        "(hz f64) (rate i64) (dt i64)"
+        "(hz f64) (rate f64) (dt i64)")
+      (list "abi-midi-result" ".als"
+        "(rate i64) (dt i64)) -> f64"
+        "(rate i64) (dt i64)) -> f32")
+      (list "abi-param-table" ".als"
+        "adsp_s_clap_find_param_slot ((pt (slice u8))"
+        "adsp_s_clap_find_param_slot ((pt (slice u8 mut))")
+      (list "abi-note-values" ".als"
+        "(values (ptr u64)) (voice_time i64)"
+        "(values (ptr u64 mut)) (voice_time i64)")
+      (list "abi-cast-time" ".als"
+        "(time i64) (frames i64) (chunk i64)"
+        "(time u64) (frames i64) (chunk i64)")
+      (list "abi-state-result" ".als"
+        "(count i64) (expected i64)) -> i64"
+        "(count i64) (expected i64)) -> u32")
+      (list "abi-queue-mut" ".als"
+        "(times (slice u8)) (queue (slice u8 mut))"
+        "(times (slice u8)) (queue (slice u8))")
+      (list "abi-parameter-bits" ".als"
+        "(slot i64) (bits i64)) -> i64)\n(extern-leaf"
+        "(slot i64) (bits u64)) -> i64)\n(extern-leaf")))
+
+  ;; Require an unambiguous edit; a disappeared anchor must fail the suite.
+  (def plant-fault ((source str) (path str) (fault (list str))) -> bool (!io !fs)
+    (if-some (changed (plant-once source (at fault 2) (at fault 3)))
+      (progn (write-file path changed) t)
+      (bad (cat "[FAIL] CLAP fault anchor: " (at fault 0))))))

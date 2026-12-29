@@ -9,7 +9,7 @@
 (import clap_host_driver_mods.ffi)
 (import clap_host_driver_mods.kernel :only (write-vtable))
 (import clap_host_driver_mods.describe :only (describe))
-(import clap_host_driver_mods.cases_a :only (ports refused-shapes replay wide-output widest-shape silent-kernel descriptors))
+(import clap_host_driver_mods.cases_a :only (ports refused-shapes replay wide-output widest-shape silent-kernel descriptors full-descriptor))
 (import clap_host_driver_mods.cases_b :only (chunked-events notes drain-and-reset))
 (import clap_host_driver_mods.streams :only (flush-and-save load-and-reset))
 
@@ -25,6 +25,7 @@
     (widest-shape h)
     (silent-kernel h)
     (descriptors h)
+    (full-descriptor h)
     (chunked-events h)
     (notes h)
     (drain-and-reset h)

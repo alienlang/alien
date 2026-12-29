@@ -11,6 +11,7 @@
 (import sh :as sh)
 (import str :as s)
 (import audio_rt_host_helpers :only (find-tool repo-root host-alien-target))
+(import clap.clap_adapter_build :only (adapter-flags adapter-source))
 (import audio_rt_pool_helpers :only (Job Done pool-by-label result-of all-passed))
 (import bridges.leaf_suite_helpers :only (alien-s-cmd driver-cmd c-cmd in-dir map-l count-p bad))
 
@@ -28,9 +29,11 @@
 (def- uaf () -> (list Run)
   (list (plain) (run "asan" "all" "AddressSanitizer: heap-use-after-free") (run "tsan" "all" "WARNING: ThreadSanitizer: ")))
 
-;; Faults of the walk over the retired list, which reads the same in both files.
+;; Faults of the walk over the retired list. Match each shim's spelling of the same check.
 (def- walk-faults ((shim str)) -> (list Fault)
-  (let ((check "if (!adsp_gate_close_and_wait(&r->gate, 0u)) { link = &r->retired_next; continue; }"))
+  (let ((check (if (equal shim "clap")
+                   "if (!adsp_gate_close_and_wait(&r->gate, 0u)) {\n      link = &r->retired_next;\n      continue;\n    }"
+                   "if (!adsp_gate_close_and_wait(&r->gate, 0u)) { link = &r->retired_next; continue; }")))
     (list
       (fault shim "busy context freed" check "" "" (uaf))
       (fault shim "idle context kept" check "" "{ link = &r->retired_next; continue; }" (list (plain) (leak)))
@@ -50,17 +53,17 @@
 ;; The destroy loops as they shipped, then one fault for each release destroy makes and each owner it has to keep.
 (def- faults () -> (list Fault)
   (append (list
-      (fault "clap" "shipped loop" "  for (struct adsp_active_ctx **link" "if (!ad->retired_list) free(ad);"
+      (fault "clap" "shipped loop" "  for (struct adsp_active_ctx **link" "if (!ad->retired_list)\n    free(ad);"
            "  for (struct adsp_active_ctx *r = ad->retired_list, *nxt; r; r = nxt) { nxt = r->retired_next; free(r); }\n  free(ad);"
            (cons (run "asan" "late" "LeakSanitizer: detected memory leaks") (uaf)))
       (fault "wasapi" "shipped loop" "  for (struct adsp_wasapi_active_ctx **link" "adsp_slab_free(r, sizeof(*r), 0);\n  }"
            "  for (struct adsp_wasapi_active_ctx *r = sh->retired_list, *nxt; r; r = nxt) {\n    nxt = r->retired_next; adsp_slab_free(r, sizeof(*r), 0);\n  }\n  sh->retired_list = NULL;"
            (cons (run "asan" "late" "LeakSanitizer: detected memory leaks") (uaf)))
-      (fault "clap" "adapter freed under a callback" "if (!ad->retired_list) free(ad);" "" "free(ad);" (uaf))
-      (fault "clap" "adapter kept" "if (!ad->retired_list) free(ad);" "" "" (list (plain) (leak)))
-      (fault "clap" "buffers kept" "adsp_ctx_release(r); free(r);" "" "free(r);" (list (plain) (leak)))
-      (fault "clap" "context kept" "adsp_ctx_release(r); free(r);" "" "adsp_ctx_release(r);" (list (plain) (leak)))
-      (fault "clap" "slab freed twice" "ctx->slab_mlocked); ctx->slab = NULL;" "" "ctx->slab_mlocked);" (list (plain) (double)))
+      (fault "clap" "adapter freed under a callback" "if (!ad->retired_list)\n    free(ad);" "" "free(ad);" (uaf))
+      (fault "clap" "adapter kept" "if (!ad->retired_list)\n    free(ad);" "" "" (list (plain) (leak)))
+      (fault "clap" "buffers kept" "release(r);\n    free(r);" "" "free(r);" (list (plain) (leak)))
+      (fault "clap" "context kept" "release(r);\n    free(r);" "" "release(r);" (list (plain) (leak)))
+      (fault "clap" "slab freed twice" "ctx->slab = NULL;" "" "" (list (plain) (double)))
       (fault "clap" "input scratch freed twice" "ctx->in_scratch_mem = NULL;" "" "" (list (plain) (double)))
       (fault "clap" "output scratch freed twice" "ctx->out_scratch_mem = NULL;" "" "" (list (plain) (double)))
       (fault "clap" "stop ignores its timeout" "ad->quiesce_timeout_ns) == 1)" "" "ad->quiesce_timeout_ns) >= 0)" (uaf))
@@ -93,15 +96,26 @@
 ;; copy whose atomics ThreadSanitizer can see.
 (def- leaf-job ((root str) (dir str) (tgt str) (path str) (out str) (flags (list str))) -> Job
   (cons (cat "compile " out)
-        (alien-s-cmd root (append (list "--hidden" "-O2" "--verify-ir") flags) tgt (sh/path-join root path)
+        (alien-s-cmd root (append (list "--hidden" "-O2" "--verify-ir" "--emit-leaf-sigs") flags) tgt (sh/path-join root path)
                      (sh/path-join dir (cat out ".o")) (list "--emit-header" (sh/path-join dir (cat out ".h"))))))
+;; Give TSan a policy object whose atomic accesses are visible to the sanitizer.
+(def- policy-job ((root str) (dir str) (tgt str) (tsan bool)) -> Job
+  (let ((out (if tsan "adsp_clap_adapter_s_tsan" "adsp_clap_adapter_s")))
+    (cons (cat "compile " out)
+          (alien-s-cmd root (append (list "-O2" "--verify-ir") (adapter-flags tgt)) tgt
+                       (adapter-source root) (sh/path-join dir (cat out ".o"))
+                       (if tsan (list "--tsan-atomics")
+                         (list "--emit-header" (sh/path-join dir (cat out ".h"))))))))
+
 (def- leaf-jobs ((root str) (dir str) (tgt str)) -> (list Job)
   (list (leaf-job root dir tgt "lib/audio_rt/adsp_native_leaf_s.aln" "adsp_native_leaf_s" nil)
         (leaf-job root dir tgt "ext/audio_rt/native/adsp_native_core_leaf_s.als" "adsp_native_core_leaf_s" (list "--allow-fp-simd"))
         (leaf-job root dir tgt "ext/audio_rt/native/adsp_native_core_leaf_s.als" "adsp_native_core_leaf_s_tsan" (list "--allow-fp-simd" "--tsan-atomics"))
         (leaf-job root dir tgt "ext/audio_rt/native/adsp_plugin_leaf_s.aln" "adsp_plugin_leaf_s" (list "--allow-fp-simd"))
         (leaf-job root dir tgt "ext/audio_rt/clap/adsp_clap_leaf_s.aln" "adsp_clap_leaf_s" nil)
-        (leaf-job root dir tgt "ext/audio_rt/windows/adsp_wasapi_leaf_s.als" "adsp_wasapi_leaf_s" nil)))
+        (leaf-job root dir tgt "ext/audio_rt/windows/adsp_wasapi_leaf_s.als" "adsp_wasapi_leaf_s" nil)
+        (policy-job root dir tgt nil)
+        (policy-job root dir tgt t)))
 
 ;; The driver, its bridge, and the bridge's atomics in both forms.
 (def- alien-jobs ((root str) (dir str) (tgt str)) -> (list Job)
@@ -138,7 +152,8 @@
     (cons (cat "link " bin)
           (append (cons cc (mode-flags mode))
                   (in-dir dir (list "driver.o" "bridge.o" (cat "atomics" x) (cat "gate-" mode ".o") (cat "fifo-" mode ".o") clap wasapi
-                                    "adsp_native_leaf_s.o" (cat "adsp_native_core_leaf_s" x) "adsp_plugin_leaf_s.o" "adsp_clap_leaf_s.o" "adsp_wasapi_leaf_s.o"))
+                                    "adsp_native_leaf_s.o" (cat "adsp_native_core_leaf_s" x) "adsp_plugin_leaf_s.o" "adsp_clap_leaf_s.o"
+                                    (cat "adsp_clap_adapter_s" x) "adsp_wasapi_leaf_s.o"))
                   (list "-pthread" "-lm" "-o" (sh/path-join dir bin))))))
 (def- live-link ((cc str) (dir str) (mode str)) -> Job
   (link-job cc dir mode (cat "clap-" mode ".o") (cat "wasapi-" mode ".o") (cat "live-" mode)))

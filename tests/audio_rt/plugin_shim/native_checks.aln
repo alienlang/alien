@@ -23,12 +23,12 @@
       (if (equal tgt "")
         nil
         (let* ((obj (sh/path-join tmp "adsp_native_leaf_s.o"))
-               (r (sh/exec-cmd (list (sh/path-join root "build/alien") "--alien-s" "--hidden" "-O2" "--verify-ir"
+               (r (sh/exec-cmd (list (sh/path-join root "build/alien") "--alien-s" "--hidden" "--emit-leaf-sigs" "-O2" "--verify-ir"
                                      "--target" tgt
                                      "--file" (sh/path-join root "lib/audio_rt/adsp_native_leaf_s.aln")
                                      "--out-obj" obj "--emit-header" (sh/path-join tmp "adsp_native_leaf_s.h"))
                                ""))
-               (rc (sh/exec-cmd (list (sh/path-join root "build/alien") "--alien-s" "--hidden" "--allow-fp-simd" "-O2" "--verify-ir"
+               (rc (sh/exec-cmd (list (sh/path-join root "build/alien") "--alien-s" "--hidden" "--allow-fp-simd" "--emit-leaf-sigs" "-O2" "--verify-ir"
                                       "--target" tgt
                                       "--file" (sh/path-join root "ext/audio_rt/native/adsp_native_core_leaf_s.als")
                                       "--out-obj" (sh/path-join tmp "adsp_native_core_leaf_s.o")
@@ -45,7 +45,7 @@
       (if (equal tgt "")
         nil
         (let* ((obj (sh/path-join tmp "adsp_clap_leaf_s.o"))
-               (r (sh/exec-cmd (list (sh/path-join root "build/alien") "--alien-s" "--hidden" "-O2" "--verify-ir"
+               (r (sh/exec-cmd (list (sh/path-join root "build/alien") "--alien-s" "--hidden" "--emit-leaf-sigs" "-O2" "--verify-ir"
                                      "--target" tgt "--file" (sh/path-join root "ext/audio_rt/clap/adsp_clap_leaf_s.aln")
                                      "--out-obj" obj "--emit-header" (sh/path-join tmp "adsp_clap_leaf_s.h")) "")))
           (if (fx= (at r 0) 0)
@@ -56,7 +56,7 @@
   (def- plg-syms-hidden-p ((lines (list str)) (seen i64)) -> bool
     (cond
       ((null lines) (fx= seen 25))
-      ((s/contains (car lines) "adsp_s_plg_")
+      ((and (s/contains (car lines) "adsp_s_plg_") (s/contains (car lines) " FUNC "))
        (if (and (s/contains (car lines) "HIDDEN") (not (s/contains (car lines) "DEFAULT")))
          (plg-syms-hidden-p (cdr lines) (fx+ seen 1))
          nil))
@@ -311,7 +311,7 @@
                (a64 (sh/path-join tmp "adsp_plugin_leaf_s_a64.o"))
                (mac (sh/path-join tmp "adsp_plugin_leaf_s_mac.o"))
                (al (sh/path-join root "build/alien"))
-               (r1 (sh/exec-cmd (list al "--alien-s" "--hidden" "--allow-fp-simd" "-O2" "--verify-ir" "--target" tgt "--file" src "--out-obj" obj
+               (r1 (sh/exec-cmd (list al "--alien-s" "--hidden" "--allow-fp-simd" "--emit-leaf-sigs" "-O2" "--verify-ir" "--target" tgt "--file" src "--out-obj" obj
                                      "--emit-header" (sh/path-join tmp "adsp_plugin_leaf_s.h") "--emit-struct-defs") ""))
                (r2 (sh/exec-cmd (list al "--alien-s" "--hidden" "--allow-fp-simd" "-O2" "--verify-ir" "--target" "aarch64-linux" "--file" src "--out-obj" a64) ""))
                (r3 (sh/exec-cmd (list al "--alien-s" "--hidden" "--allow-fp-simd" "-O2" "--verify-ir" "--target" "aarch64-apple-darwin" "--file" src "--out-obj" mac) ""))
