@@ -7,6 +7,7 @@
 (import rt_metal_host_scenarios :as sc)
 (import rt_metal_host_whitebox :as wb)
 (import rt_metal_host_boundaries :as bd)
+(import rt_metal_host_edges :as edge)
 
 ;; Run all 12 Metal host suites sequentially, short-circuiting on first failure.
 (def- run-all-suites ((qp str) (f16p str) (f32p str) (vadp str) (sp (vec int)) (cbox int)) -> i64 (!io !fs !ffi)
@@ -31,7 +32,9 @@
       (progn (print-err "usage: rt_metal_host <q_pkg> <f16mat_pkg> <f32log_pkg> <vad_pkg>") 2)
       (let* ((sp (ma/make-str-pool))
              (cbox (ma/make-create-box))
-             (rc (run-all-suites (nth 1 args) (nth 2 args) (nth 3 args) (nth 4 args) sp cbox)))
+             (rc (if (edge/check-edges)
+                   (run-all-suites (nth 1 args) (nth 2 args) (nth 3 args) (nth 4 args) sp cbox)
+                   1)))
         (ma/reset-all-hooks cbox)
         (ma/set-create-cb (ffi-null-ptr) (ffi-null-ptr))
         (fc/xfree cbox)
@@ -41,6 +44,6 @@
             (print (cat "[PASS] rt_metal_host: all 12 Step 4/9/10 qualification, profile policy, "
                         "cross-profile, device-binding, speech-non-text, 9-term envelope, "
                         "maxBufferLength, footprint, cmd-err, white-box plan/init & "
-                        "freestanding leaf boundary suites passed"))
+                        "freestanding leaf boundary suites and exact-end/tile/unsigned edge checks passed"))
             0)
           1)))))

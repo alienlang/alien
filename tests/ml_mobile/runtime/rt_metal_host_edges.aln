@@ -1,0 +1,123 @@
+;;; Exact-end, unsigned and tile-boundary checks against the shipped Metal leaves.
+
+(module rt_metal_host_edges
+  (import rt_ffi_common :as fc)
+  (import rt_metal_host_abi :as ma)
+  (export check-edges)
+
+  ;; Report the boundary and both values, rather than hiding a mismatch behind a suite boolean.
+  (def- expect ((label str) (want int) (got int)) -> bool !io
+    (if (= want got) t
+      (progn (print-err (cat "[FAIL] metal edge " label ": want " (str want) ", got " (str got))) nil)))
+
+  ;; Check poison across the complete output, including memory outside the advertised slice.
+  (def- poison-p ((p int) (i i64) (n i64)) -> bool !ffi
+    (or (fx>= i n) (and (fx= (ffi-read-u8 p i) 165) (poison-p p (fx+ i 1) n))))
+
+  ;; The 48-bit allowance is inclusive; footprint ordering and subtraction are unsigned 64-bit.
+  (def- check-footprint () -> bool (!io !ffi)
+    (let* ((limit (expect "48-bit allowance equality" 0 (ma/e3-fp-over 281474976710655 0 0 281474976710655)))
+           (split (expect "48-bit split allowance equality" 0 (ma/e3-fp-over 281474976710654 1 0 0)))
+           (over (expect "48-bit allowance overflow" 1 (ma/e3-fp-over 281474976710655 1 0 0)))
+           (cross (expect "unsigned footprint crossing sign bit" 1
+                          (ma/e3-fp-over 63 0 9223372036854775776 -9223372036854775776)))
+           (equal (expect "unsigned footprint exact delta" 0
+                          (ma/e3-fp-over 64 0 9223372036854775776 -9223372036854775776)))
+           (down (expect "unsigned footprint decrease" 0
+                         (ma/e3-fp-over 0 0 -1 0))))
+      (and limit split over cross equal down)))
+
+  ;; A complete view and buffer record ending at the slice limit must be accepted, even at an unaligned offset.
+  ;; One-byte-short inputs must reject without touching any output or its trailing guard.
+  (def- check-buffer-ends ((views int) (mp int) (io int)) -> bool (!io !ffi)
+    (ffi-memset views 0 64) (ffi-memset mp 0 96)
+    (ffi-write-u64 views 8 3) (ffi-write-i32 views 16 12)
+    (ffi-write-u16 mp 8 1) (ffi-write-u64 mp 24 5)
+    (ffi-memset io 165 32) (ffi-write-u64 io 0 64) (ffi-write-u64 io 8 0)
+    (let* ((view (expect "view record exact end" 1 (ma/e3-buf-view views 32 mp 96 io 24)))
+           (off (expect "unaligned view resolved offset" 72 (ffi-read-u64 io 0)))
+           (stride (expect "view resolved stride" 12 (ffi-read-u64 io 8)))
+           (_ (ffi-write-u64 io 0 64)) (_ (ffi-write-u64 io 8 0))
+           (buf (expect "buffer record exact end" 1 (ma/e3-buf-view views 64 mp 48 io 24)))
+           (guard (expect "buffer output trailing guard" 1 (if (poison-p (+ io 16) 0 16) 1 0)))
+           (_ (ffi-memset io 165 32)) (_ (ffi-write-u64 io 0 64)) (_ (ffi-write-u64 io 8 0))
+           (short-v (expect "view record one byte short" 0 (ma/e3-buf-view views 31 mp 96 io 24)))
+           (short-b (expect "buffer record one byte short" 0 (ma/e3-buf-view views 64 mp 47 io 24)))
+           (unchanged (and (= (ffi-read-u64 io 0) 64) (= (ffi-read-u64 io 8) 0) (poison-p (+ io 16) 0 16))))
+      (and view off stride buf guard short-v short-b
+           (expect "short view output unchanged" 1 (if unchanged 1 0)))))
+
+  ;; Count tiles independently by quotient and nonzero remainder, without the production shift-and-bias recipe.
+  (def- tiles ((n i64) (width i64)) -> i64
+    (fx+ (fx/ n width) (if (fx= (fxmod n width) 0) 0 1)))
+
+  ;; Check the packet produced by both passes for one decode or prefill shape, with a trailing output guard.
+  (def- check-shape ((views int) (mp int) (ten int) (dsc int) (rows i64) (cols i64)) -> bool (!io !ffi)
+    (ffi-write-i32 views 24 cols) (ffi-memset dsc 0 328) (ffi-memset (+ dsc 328) 165 8)
+    (ffi-write-u64 dsc 144 4096) (ffi-write-u64 dsc 160 64) (ffi-write-i32 dsc 224 rows)
+    (ffi-write-u16 dsc 264 6) (ffi-write-i32 dsc 276 1) (ffi-write-i32 dsc 280 1)
+    (let* ((label (cat "MATMUL rows=" (str rows) " cols=" (str cols)))
+           (p1 (expect (cat label " pass1") 1 (ma/e3-op-p1 views 64 mp 48 dsc 328)))
+           (p2 (expect (cat label " pass2") 1 (ma/e3-op-p2 views 64 ten 96 dsc 328)))
+           (pipe (expect (cat label " pipeline") (if (fx= rows 1) 4 5) (ffi-read-u32 dsc 232)))
+           (gx (expect (cat label " gx") (tiles cols (if (fx= rows 1) 16 32)) (ffi-read-u32 dsc 236)))
+           (gy (expect (cat label " gy") (if (fx= rows 1) 1 (tiles rows 32)) (ffi-read-u32 dsc 240)))
+           (tx (expect (cat label " threads") 128 (ffi-read-u32 dsc 244)))
+           (guard (expect (cat label " trailing guard") 1 (if (poison-p (+ dsc 328) 0 8) 1 0))))
+      (and p1 p2 pipe gx gy tx guard)))
+
+  ;; Visit both sides of each 16-column and 32-row/column tile boundary, not only the old 33-by-64 shape.
+  (def- check-columns ((views int) (mp int) (ten int) (dsc int) (rows i64) (cols (list i64))) -> bool (!io !ffi)
+    (or (null cols) (and (check-shape views mp ten dsc rows (car cols))
+                        (check-columns views mp ten dsc rows (cdr cols)))))
+
+  ;; Decode has one row; prefill includes exact multiples and each neighboring row count.
+  (def- check-rows ((views int) (mp int) (ten int) (dsc int) (rows (list i64))) -> bool (!io !ffi)
+    (or (null rows) (and (check-columns views mp ten dsc (car rows) (list 15 16 17 31 32 33 63 64 65))
+                        (check-rows views mp ten dsc (cdr rows)))))
+
+  ;; Use one tensor, one span and a complete buffer view, so the grid tests cannot fail on unrelated admission checks.
+  (def- check-grids ((views int) (mp int) (ten int) (dsc int)) -> bool (!io !ffi)
+    (ffi-memset views 0 64) (ffi-memset mp 0 96) (ffi-memset ten 0 96)
+    (ffi-write-i32 views 0 2147483648) (ffi-write-i32 views 32 0)
+    (ffi-write-u64 views 40 16) (ffi-write-i32 views 48 128)
+    (ffi-write-u16 mp 8 1) (ffi-write-u64 mp 24 256)
+    (ffi-write-i32 ten 0 1) (ffi-write-i32 ten 4 1) (ffi-write-u16 ten 20 8)
+    (ffi-write-i32 ten 32 32) (ffi-write-u64 ten 48 512) (ffi-write-u64 ten 80 512)
+    (check-rows views mp ten dsc (list 1 2 31 32 33 63 64 65)))
+
+  ;; Every strict-profile witness lane is independently necessary. Corrupt one binary32 word, then restore it.
+  (def- check-strict-lanes ((qe int) (ou int) (lanes (list (pair i64 i64)))) -> bool (!io !ffi)
+    (if (null lanes) t
+      (let* ((lane (car lanes)) (_ (ffi-write-i32 ou (car lane) (fxxor (cdr lane) 1)))
+             (ok (expect (cat "STRICT witness lane " (str (fx/ (car lane) 4))) 0 (ma/e3-ftz-probe qe 120 ou 48)))
+             (_ (ffi-write-i32 ou (car lane) (cdr lane))))
+        (and ok (check-strict-lanes qe ou (cdr lanes))))))
+
+  ;; The Class-2 witness is a binary32 register value: ignore its upper bits but never ignore a low-bit mismatch.
+  (def- check-witnesses ((qe int) (ou int)) -> bool (!io !ffi)
+    (ffi-memset qe 0 120) (ffi-write-i32 qe 48 1) (ffi-memset ou 0 48)
+    (ffi-write-i32 ou 0 8388608) (ffi-write-i32 ou 4 8388608) (ffi-write-i32 ou 8 8388608)
+    (ffi-write-i32 ou 12 2151677952) (ffi-write-i32 ou 16 2147483649)
+    (ffi-write-i32 ou 28 1065353216) (ffi-write-i32 ou 32 8388609)
+    (ffi-write-i32 ou 40 1) (ffi-write-i32 ou 44 1)
+    (let* ((valid (expect "STRICT witness positive control" 1 (ma/e3-ftz-probe qe 120 ou 48)))
+           (lanes (check-strict-lanes qe ou
+                    (list (cons 0 8388608) (cons 4 8388608) (cons 8 8388608) (cons 12 2151677952)
+                          (cons 16 2147483649) (cons 28 1065353216) (cons 32 8388609) (cons 40 1) (cons 44 1))))
+           (width (expect "Class-2 binary32 upper register bits" 1 (ma/e3-c2-mul qe 120 7314866176)))
+           (low (expect "Class-2 binary32 low-bit mismatch" 0 (ma/e3-c2-mul qe 120 7314866177))))
+      (and valid lanes width low)))
+
+  ;; Allocate bounded physical buffers once and release them even when a production mismatch is found.
+  (def check-edges () -> bool (!io !ffi)
+    (let* ((views (fc/xalloc 64)) (mp (fc/xalloc 96)) (ten (fc/xalloc 96)) (dsc (fc/xalloc 336))
+           (io (fc/xalloc 32)) (qe (fc/xalloc 120)) (ou (fc/xalloc 48))
+           (allocated (not (or (= views 0) (= mp 0) (= ten 0) (= dsc 0) (= io 0) (= qe 0) (= ou 0))))
+           (ok (if allocated
+                 (let* ((fp (check-footprint)) (buf (check-buffer-ends views mp io))
+                        (grid (check-grids views mp ten dsc)) (witness (check-witnesses qe ou)))
+                   (and fp buf grid witness))
+                 (expect "fixture allocation" 1 0))))
+      (fc/xfree ou) (fc/xfree qe) (fc/xfree io) (fc/xfree dsc) (fc/xfree ten) (fc/xfree mp) (fc/xfree views)
+      ok)))
