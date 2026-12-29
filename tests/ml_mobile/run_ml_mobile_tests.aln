@@ -90,6 +90,7 @@
            (list "runtime:")))
     ((equal id "packer")
      (list (list "planner, bf16/f16") (list "lib_mlm adversarial:") (list "models.json schema") (list "gguf negatives")
+           (list "packer rt adv")
            (list "real-layout llama 3.2 pack") (list "layout0 == layout1 parity" "packer native e2e")
            (list "ffi handle-table" "packer native e2e") (list "ml_mobile.rt alien ffi e2e" "packer native e2e")
            (list "size_report") (list "packer:")))
