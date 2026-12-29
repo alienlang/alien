@@ -325,28 +325,11 @@
         (sh/dirname (if (car rp) (cdr rp) sp)))
       nil)))
 
-;; Resolves the default --root lazily, preferring dirs with bench/results.json (CWD, ALIEN_SCRIPT_PATH, then argv[0]), else README+benchmarks, else CWD.
+;; Resolves the default --root, preferring dirs with bench/results.json (CWD, ALIEN_SCRIPT_PATH, then argv[0]), else README+benchmarks, else CWD.
 (def- find-default-root () (!io !fs-ro !exec !try)
-  (let* ((cwd (sys-getcwd))
-         (r1 (walk-up-results-root cwd)))
-    (if (not (null r1))
-      r1
-      (let* ((script-dir (resolved-script-dir))
-             (r2 (walk-up-results-root script-dir)))
-        (if (not (null r2))
-          r2
-          (let* ((bin-dir (resolved-argv0-dir))
-                 (r3 (walk-up-results-root bin-dir)))
-            (if (not (null r3))
-              r3
-              (let ((r4 (walk-up-repo cwd)))
-                (if (not (null r4))
-                  r4
-                  (let ((r5 (walk-up-repo script-dir)))
-                    (if (not (null r5))
-                      r5
-                      (let ((r6 (walk-up-repo bin-dir)))
-                        (if (not (null r6)) r6 cwd)))))))))))))
+  (let* ((cwd (sys-getcwd)) (script-dir (resolved-script-dir)) (bin-dir (resolved-argv0-dir)))
+    (or (walk-up-results-root cwd) (walk-up-results-root script-dir) (walk-up-results-root bin-dir)
+        (walk-up-repo cwd) (walk-up-repo script-dir) (walk-up-repo bin-dir) cwd)))
 
 ;; Resolves path p canonically via fs_safe/realpath-m, returning (ok . canon) or (err . msg).
 (def- resolve-path-strict (p) (!fs-ro !try)
@@ -704,50 +687,21 @@
       0
       (run-chart-script root scr-p "A100/H100/B300 ML/RecSys/Tabular" nil quiet check-mode))))
 
-;; Sync the 6 stdlib & Lean verifiability charts, failing closed on partial state.
-(def- sync-stdlib-verif-svgs (root check-mode quiet) (!io !fs-ro !exec !try)
-  (let* ((script (sh/path-join root "bench/gen_stdlib_verif_charts.aln"))
-         (st-p (sh/path-join root "bench/stdlib_summary.json"))
-         (vr-p (sh/path-join root "bench/verify/verif_results.json"))
-         (has-s (try-file-p script))
-         (has-st (try-file-p st-p))
-         (has-vr (try-file-p vr-p)))
-    (cond
-      ((and (not has-s) (not has-st))
-       (progn
-         (if (not quiet)
-           (print "[SKIP] stdlib/verif SVG sync: missing gen_stdlib_verif_charts.aln and stdlib_summary.json under --root")
-           nil)
-         0))
-      ((not has-s)
-       (progn (print-err (cat "ERROR: stdlib/verif chart generator missing: " script)) 1))
-      ((not has-st) (progn (print-err (cat "ERROR: stdlib summary results missing: " st-p)) 1))
-      ((not has-vr) (progn (print-err (cat "ERROR: verifiability results missing: " vr-p)) 1))
-      (t
-       (run-chart-script root script "stdlib/verif"
-         "[OK] all 6 stdlib & verifiability SVG charts are up to date" quiet check-mode)))))
+;; The first of needs, pairs of a name and a path, that is not there under root, as text, or nil.
+(def- missing-input (root needs) (!fs-ro !try)
+  (cond ((null needs) nil)
+        ((try-file-p (sh/path-join root (cdr (car needs)))) (missing-input root (cdr needs)))
+        (t (cat (car (car needs)) " missing: " (sh/path-join root (cdr (car needs)))))))
 
-;; Sync the two Touch clean AOT size charts, failing closed on partial state.
-(def- sync-touch-clean-aot-svgs (root check-mode quiet) (!io !fs-ro !exec !try)
-  (let* ((script (sh/path-join root "bench/touch/gen_clean_aot_chart.aln"))
-         (res-p (sh/path-join root "bench/touch/results_clean_aot_compile.json"))
-         (has-s (try-file-p script))
-         (has-r (try-file-p res-p)))
+;; Sync the charts of a generator that must be there with all its inputs. Only a root without it and its first input is skipped.
+(def- sync-required-charts (root script label needs ok skip check-mode quiet) (!io !fs-ro !exec !try)
+  (let ((gap (missing-input root (cons (cons (cat label " chart generator") script) needs))))
     (cond
-      ((and (not has-s) (not has-r))
-       (progn
-         (if (not quiet)
-           (print "[SKIP] touch clean AOT SVG sync: missing gen_clean_aot_chart.aln and results_clean_aot_compile.json under --root")
-           nil)
-         0))
-      ((not has-s)
-       (progn (print-err (cat "ERROR: Touch clean AOT chart generator missing: " script)) 1))
-      ((not has-r)
-       (progn (print-err (cat "ERROR: Touch clean AOT results missing: " res-p)) 1))
-      (t
-       (run-chart-script root script "Touch clean AOT"
-         (cons 'fixed "[OK] both Touch clean AOT size SVGs are up to date") quiet
-         check-mode)))))
+      ((null gap) (run-chart-script root (sh/path-join root script) label ok quiet check-mode))
+      ((and (not (null (missing-input root (list (cons "" script))))) (not (null (missing-input root (list (car needs))))))
+       (if (not quiet) (print (cat "[SKIP] " skip " under --root")) nil)
+       0)
+      (t (print-err (cat "ERROR: " gap)) 1))))
 
 ;; Runs a sequence of simple chart-sync specs, stopping at the first non-zero exit code.
 (def- sync-simple-charts (root specs check-mode quiet) (!io !fs-ro !exec !try)
@@ -835,9 +789,15 @@
                                (rc3 (if (fx= rc2 0) (sync-simple-charts root pre-charts
                                                       check-mode quiet) rc2))
                                (rc4 (if (fx= rc3 0)
-                                      (sync-touch-clean-aot-svgs root check-mode quiet) rc3))
+                                      (sync-required-charts root "bench/touch/gen_clean_aot_chart.aln" "Touch clean AOT"
+                                        (list (cons "Touch clean AOT results" "bench/touch/results_clean_aot_compile.json"))
+                                        (cons 'fixed "[OK] both Touch clean AOT size SVGs are up to date")
+                                        "touch clean AOT SVG sync: missing gen_clean_aot_chart.aln and results_clean_aot_compile.json" check-mode quiet) rc3))
                                (rc5 (if (fx= rc4 0)
-                                      (sync-stdlib-verif-svgs root check-mode quiet) rc4)))
+                                      (sync-required-charts root "bench/gen_stdlib_verif_charts.aln" "stdlib/verif"
+                                        (list (cons "stdlib summary results" "bench/stdlib_summary.json") (cons "verifiability results" "bench/verify/verif_results.json"))
+                                        "[OK] all 6 stdlib & verifiability SVG charts are up to date"
+                                        "stdlib/verif SVG sync: missing gen_stdlib_verif_charts.aln and stdlib_summary.json" check-mode quiet) rc4)))
                           (if (fx= rc5 0) (sync-simple-charts root post-charts check-mode
                                             quiet) rc5))))))))))))))
 
@@ -855,27 +815,37 @@
         (resolve-opt-specs root opts (cdr defs)
           (cons (vec (at d 0) (cdr rr) (not (null raw-opt)) (at d 3)) acc))))))
 
+;; The optional JSON inputs: #(key flag default-rel label what).
+(def- opt-defs () -> (list any)
+  (list
+    (vec "verif" "verify-results" "bench/verify/verif_results.json" "verification results" "verification results JSON")
+    (vec "conc" "conc-results" "bench/acr/conc_bench/results.json" "concurrency results" "ACR concurrency results JSON")
+    (vec "ml" "ml-results" "bench/ml/results/cpu/results.json" "ML results" "Alien-ML benchmark results JSON")
+    (vec "db" "db-results" "bench/db/results.json" "DB results" "AlienDB benchmark results JSON")
+    (vec "web" "web-results" "bench/web/results.json" "Web results" "AlienWeb benchmark results JSON")
+    (vec "dw" "dw-results" "bench/dw/results.json" "DW results" "AlienDW benchmark results JSON")
+    (vec "ml_a100" "ml-a100-results" "bench/ml/results/results_a100_infer.json" "A100 ML results" "Alien-ML A100 inference results JSON")
+    (vec "ml_multigpu" "ml-multigpu-results" "bench/ml/results/results_a100_multigpu.json" "A100 multi-GPU ML results" "Alien-ML 4xA100 multi-GPU results JSON")
+    (vec "os" "os-results" "bench/alien_os/results/results.json" "AlienOS results" "AlienOS core benchmark results JSON")
+    (vec "os_kvm" "os-kvm-results" "bench/alien_os/results/kvm_md_results.json" "AlienOS KVM results" "AlienOS /dev/kvm benchmark results JSON")
+    (vec "os_density" "os-density-results" "bench/alien_os/results/density_results.json" "AlienOS density results" "AlienOS density benchmark results JSON")
+    (vec "web_te" "web-te-results" "bench/web/techempower/results.json" "AlienWeb TechEmpower results" "AlienWeb TechEmpower results JSON")
+    (vec "web_mvc" "web-mvc-results" "bench/web/mvc/results.json" "AlienMVC results" "AlienMVC benchmark results JSON")
+    (vec "crypto" "crypto-results" "bench/crypto/results.json" "Crypto results" "Crypto benchmark results JSON")))
+;; The flags of these inputs, before the flags `rest`.
+(def- input-flags (defs rest)
+  (if (null defs) rest
+    (cons (list (at (car defs) 1) 'str nil nil (cat "Path to " (at (car defs) 4) " (the default file is optional)")) (input-flags (cdr defs) rest))))
+
 ;; Standalone CLI entrypoint for tools/scripts/update-bench-docs.aln.
 (def xa-cli-main () (!io !fs !exec !try)
-  (let* ((specs (list
-                  (list "root" 'str nil nil "Repository root directory (default: auto-detected repo root)")
-                  (list "results" 'str nil nil "Path to bench/results.json")
-                  (list "verify-results" 'str nil nil "Path to verification results JSON (the default file is optional)")
-                  (list "conc-results" 'str nil nil "Path to ACR concurrency results JSON (the default file is optional)")
-                  (list "ml-results" 'str nil nil "Path to Alien-ML benchmark results JSON (the default file is optional)")
-                  (list "db-results" 'str nil nil "Path to AlienDB benchmark results JSON (the default file is optional)")
-                  (list "web-results" 'str nil nil "Path to AlienWeb benchmark results JSON (the default file is optional)")
-                  (list "dw-results" 'str nil nil "Path to AlienDW benchmark results JSON (the default file is optional)")
-                  (list "ml-a100-results" 'str nil nil "Path to Alien-ML A100 inference results JSON (the default file is optional)")
-                  (list "ml-multigpu-results" 'str nil nil "Path to Alien-ML 4xA100 multi-GPU results JSON (the default file is optional)")
-                  (list "os-results" 'str nil nil "Path to AlienOS core benchmark results JSON (the default file is optional)")
-                  (list "os-kvm-results" 'str nil nil "Path to AlienOS /dev/kvm benchmark results JSON (the default file is optional)")
-                  (list "os-density-results" 'str nil nil "Path to AlienOS density benchmark results JSON (the default file is optional)")
-                  (list "web-te-results" 'str nil nil "Path to AlienWeb TechEmpower results JSON (the default file is optional)")
-                  (list "web-mvc-results" 'str nil nil "Path to AlienMVC benchmark results JSON (the default file is optional)")
-                  (list "crypto-results" 'str nil nil "Path to Crypto benchmark results JSON (the default file is optional)")
-                  (list "check" 'flag nil nil "Exit 0 if all SVGs and Markdown marker blocks are up to date; exit 1 if stale")
-                  (list "quiet" 'flag nil nil "Suppress routine status output")))
+  (let* ((specs (append (list
+                          (list "root" 'str nil nil "Repository root directory (default: auto-detected repo root)")
+                          (list "results" 'str nil nil "Path to bench/results.json"))
+                  (input-flags (opt-defs)
+                    (list
+                      (list "check" 'flag nil nil "Exit 0 if all SVGs and Markdown marker blocks are up to date; exit 1 if stale")
+                      (list "quiet" 'flag nil nil "Suppress routine status output")))))
          (parsed (cli/parse-args (cdr (sys-argv)) specs)))
     (if (not (cli/ok-p parsed))
       (progn
@@ -903,23 +873,7 @@
                                  (sh/path-join root "bench/results.json")
                                  (get opts "results")))
                       (res-r (resolve-path-strict raw-res))
-                      (opt-defs
-                        (list
-                          (vec "verif" "verify-results" "bench/verify/verif_results.json" "verification results")
-                          (vec "conc" "conc-results" "bench/acr/conc_bench/results.json" "concurrency results")
-                          (vec "ml" "ml-results" "bench/ml/results/cpu/results.json" "ML results")
-                          (vec "db" "db-results" "bench/db/results.json" "DB results")
-                          (vec "web" "web-results" "bench/web/results.json" "Web results")
-                          (vec "dw" "dw-results" "bench/dw/results.json" "DW results")
-                          (vec "ml_a100" "ml-a100-results" "bench/ml/results/results_a100_infer.json" "A100 ML results")
-                          (vec "ml_multigpu" "ml-multigpu-results" "bench/ml/results/results_a100_multigpu.json" "A100 multi-GPU ML results")
-                          (vec "os" "os-results" "bench/alien_os/results/results.json" "AlienOS results")
-                          (vec "os_kvm" "os-kvm-results" "bench/alien_os/results/kvm_md_results.json" "AlienOS KVM results")
-                          (vec "os_density" "os-density-results" "bench/alien_os/results/density_results.json" "AlienOS density results")
-                          (vec "web_te" "web-te-results" "bench/web/techempower/results.json" "AlienWeb TechEmpower results")
-                          (vec "web_mvc" "web-mvc-results" "bench/web/mvc/results.json" "AlienMVC results")
-                          (vec "crypto" "crypto-results" "bench/crypto/results.json" "Crypto results")))
-                      (opts-r (resolve-opt-specs root opts opt-defs nil)))
+                      (opts-r (resolve-opt-specs root opts (opt-defs) nil)))
                  (cond
                    ((not (eq (car res-r) 'ok)) (progn (print-err (cat "ERROR: " (cdr res-r))) 1))
                    ((not (eq (car opts-r) 'ok)) (progn (print-err (cat "ERROR: " (cdr opts-r))) 1))
