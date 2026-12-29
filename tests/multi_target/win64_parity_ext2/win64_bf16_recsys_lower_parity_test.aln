@@ -1,0 +1,279 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
+;;; 71 rows in two fixtures, 49 for ml.bf16_fuse and 22 for ml.recsys_auto_lower. An independent Python program
+;;; derived the expected values from the member expression renderer and the kernel parameter builder, the
+;;; ln-bwd-pk split/key/grid/args formulas, and IEEE bit packing. The suite compares each row at -O1 and
+;;; -O2 on Linux and Win64.
+;;; Rules held by rows:
+;;;   half-dt: bf16 and f16 are half and f32, f64, i32, u8, bool and a string are not
+;;;   wide-dt: bf16, f16 and f32 widen to f32 while f64 and i32 keep their kind
+;;;   any-half-out: empty extras accept half only for bf16 and f16; stored f32/f64/i64/i32 entries with no half
+;;;     give none, and one half entry gives half even when late
+;;;   member-expr-lane: unary neg and abs, binary add, mul and max, where on f32 and on bf16, the cast shapes
+;;;     and silu render to the reference form
+;;;   chained-members: neg, add, mul and cast over (m . i) codes render to the reference form
+;;;   compare-where: eq on f32 inputs and lt on bf16 inputs give bool; where on bf16 over a chained member
+;;;     renders to the reference form; i32 casts render both ways
+;;;   kernel-ast: parameter and block descriptors for one rank-2 i64 case and one rank-1 i32 case with a constant
+;;;   recsys-plain-swish: [16,384] bf16 plain and [16,256] f16 swish LayerNorm backward matches carry dtype,
+;;;     pre-silu bit, rows, cols, f32-rounded eps bits and dw and db pairing
+;;;   recsys-fields: shape, dtype, op path and ID index of dx, dy, x, w, dw and db for both matches
+;;;   recsys-launch: ln-bwd-pk splits, Stage 1 key and grid, Stage 2 key and grid, and Stage 1 and Stage 2
+;;;     KERNEL_LAUNCH arguments for both matches
+;;;   recsys-empty-nil-zero: empty outputs give no groups; nil ctx over a real VJP gives no groups; a zero
+;;;     tensor gives no match
+;;;   recsys-dtype: an f32 outer cast over the valid bf16 8x128 da gives no match and the dtype guard is false;
+;;;     flipping that guard flips the row
+;;;   recsys-cols-eps-accept: cols 64 gives no groups; eps above f32 max gives no groups and eps at f32 max
+;;;     gives one group; the valid [8,128] bf16 VJP gives a match
+;;; All other rules of these modules are only sampled; a fault in them can pass.
+
+(import mt_test_helpers :only (tally3-check))
+(import pe :as pe)
+(import result :as res)
+(import sh :as sh)
+(import str :as s)
+(import win64_parity_harness :as h)
+
+;; One program for each module.
+(def- programs () -> (list str) (list "bf16fuse" "recsyslower"))
+
+;; Fixture directory of this suite.
+(def- fix () -> str "tests/multi_target/fixtures/win64_bf16_recsys_lower_parity")
+
+;; Both fixtures print values and fail on a wrong one.
+(def- capped ((bs (list h/Build))) -> (list h/Build)
+  (h/with-more bs (h/make-more "" (list "--caps" "io,try") nil nil 0)))
+
+;; One job for each build, with its own output files. Windows programs start through Wine.
+(def- jobs ((env h/Env) (bs (list h/Build)) (vars h/Vars) (runner (list str))) -> (list h/Job)
+  (if (null bs) nil
+    (let ((b (car bs)))
+      (cons (vec vars 60 (h/file-of env b ".run") (append runner (list (h/file-of env b ".exe"))))
+        (jobs env (cdr bs) vars runner)))))
+
+;; Sorted lowercased import names, duplicates retained, for the exact allowlist check.
+(def- import-names ((dlls (vec pe/PeImportDll)) (i i64) (acc (list str))) -> (list str)
+  (if (fx= i (len dlls)) (s/sort-strings acc)
+    (import-names dlls (fx+ i 1) (cons (string-downcase (pe/peimportdll-name (at dlls i))) acc))))
+
+;; True when the PE imports exactly kernel32.dll and ws2_32.dll.
+(def- dlls-ok? ((image str)) -> bool !io
+  (match (pe/pe-parse image)
+    ((res/Err _) nil)
+    ((res/Ok f)
+     (let ((names (import-names (pe/pefile-imports f) 0 nil)))
+       (if (equal names (list "kernel32.dll" "ws2_32.dll")) t
+         (progn (print (cat "    observed imports: " (str names))) nil))))))
+
+;; Refuse any DLL beyond the exact allowlist before launching Wine.
+(def- check-dlls ((st (list i64)) (env h/Env) (bs (list h/Build))) -> (list i64) (!io !fs-ro !try)
+  (if (null bs) st
+    (let* ((b (car bs)) (ok (dlls-ok? (sh-file-of env b))))
+      (check-dlls (tally3-check st (cat (h/label b) " imports exactly kernel32.dll and ws2_32.dll") ok) env (cdr bs)))))
+
+;; PE bytes of one linked build (kept separate so the DLL check reads one file per build).
+(def- sh-file-of ((env h/Env) (b h/Build)) -> str (!fs-ro !try)
+  (sh/read-file-or (h/file-of env b ".exe") ""))
+
+;; Split text on '\n', dropping the empty element left by the final newline.
+(def- split-lines ((text str)) -> (list str)
+  (let ((xs (s/split-str text "\n")))
+    (if (and (pairp xs) (equal (car (reverse xs)) "")) (reverse (cdr (reverse xs))) xs)))
+
+;; Expected line for one row pair.
+(def- want-line ((row (pair str str))) -> str (cat (car row) "=" (cdr row)))
+
+;; Expected ordered rows for bf (independent Python oracle, duplicated here for the outer checker).
+(def- bf-want () -> (list (pair str str))
+  (list
+    (cons "bf-half-bf16" "1")
+    (cons "bf-half-f16" "1")
+    (cons "bf-half-f32" "0")
+    (cons "bf-half-f64" "0")
+    (cons "bf-half-i32" "0")
+    (cons "bf-half-u8" "0")
+    (cons "bf-half-bool" "0")
+    (cons "bf-half-str" "0")
+    (cons "bf-wide-bf16" "f32")
+    (cons "bf-wide-f16" "f32")
+    (cons "bf-wide-f32" "f32")
+    (cons "bf-wide-f64" "f64")
+    (cons "bf-wide-i32" "i32")
+    (cons "bf-any-bf16-empty" "1")
+    (cons "bf-any-f16-empty" "1")
+    (cons "bf-any-f32-empty" "0")
+    (cons "bf-any-i32-empty" "0")
+    (cons "bf-any-f32-none" "0")
+    (cons "bf-any-f32-bf16" "1")
+    (cons "bf-any-f32-f16" "1")
+    (cons "bf-any-i32-bf16" "1")
+    (cons "bf-any-f32-late" "1")
+    (cons "bf-expr-neg-bf16" "(bf16-u32-to-f32 (f32-to-bf16-u32 (neg a0_0)))")
+    (cons "bf-expr-abs-f16" "(f16-u32-to-f32 (f32-to-f16-u32 (abs a0_1)))")
+    (cons "bf-expr-add-f32" "(+ a0_0 a1_0)")
+    (cons "bf-expr-mul-bf16" "(bf16-u32-to-f32 (f32-to-bf16-u32 (* a0_0 a1_0)))")
+    (cons "bf-expr-max-f32" "(max a0_1 a1_1)")
+    (cons "bf-expr-where-f32" "(if a0_0 a1_0 k2)")
+    (cons "bf-expr-cast-f32-bf16" "a0_0")
+    (cons "bf-expr-cast-bf16-f32" "(bf16-u32-to-f32 (f32-to-bf16-u32 a0_0))")
+    (cons "bf-expr-cast-bf16-f16" "(bf16-u32-to-f32 (f32-to-bf16-u32 a0_0))")
+    (cons "bf-expr-cast-f32-f32" "a0_0")
+    (cons "bf-expr-cast-bf16-bf16" "a0_0")
+    (cons "bf-expr-silu-f32" "(* a0_0 (if (>= a0_0 0.0) (/ 1.0 (+ 1.0 (exp2-approx (* (neg a0_0) 1.4426950408889634)))) (let ((sl_e f32 (exp2-approx (* a0_0 1.4426950408889634)))) (/ sl_e (+ 1.0 sl_e)))))")
+    (cons "bf-kernel-params" "((l0 (slice f32 global)) (out (slice u32 global mut)) (n i64) (d1 i64))")
+    (cons "bf-kernel-block" "(:block (128 1 1))")
+    (cons "bf-kernel-f16-params" "((l0 (slice u32 global)) (l1 (slice f32 global)) (out (slice u32 global mut)) (n i64) (k0 f32))")
+    (cons "bf-expr-chain-neg-m0" "(neg v0_0)")
+    (cons "bf-expr-chain-add-m0l1" "(+ v0_0 a1_0)")
+    (cons "bf-expr-chain-mul-m0m1" "(bf16-u32-to-f32 (f32-to-bf16-u32 (* v0_1 v1_1)))")
+    (cons "bf-expr-chain-cast-m0" "v0_0")
+    (cons "bf-expr-eq-bool" "(= a0_0 a1_0)")
+    (cons "bf-expr-lt-bool" "(< a0_0 a1_0)")
+    (cons "bf-expr-where-bf16" "(if a0_0 a1_0 k2)")
+    (cons "bf-expr-where-chain-m0" "(if v0_0 a1_0 k2)")
+    (cons "bf-expr-cast-bf16-i32" "(bf16-u32-to-f32 (f32-to-bf16-u32 (cast f32 a0_0)))")
+    (cons "bf-expr-cast-i32-bf16" "(cast i32 a0_0)")
+    (cons "bf-expr-cast-f16-i32" "(f16-u32-to-f32 (f32-to-f16-u32 (cast f32 a0_0)))")
+    (cons "bf-kernel-f16-block" "(:block (64 1 1))")
+    ))
+
+;; Expected ordered rows for rl (independent Python oracle, duplicated here for the outer checker).
+(def- rl-want () -> (list (pair str str))
+  (list
+    (cons "rl-plain-count" "1")
+    (cons "rl-plain-cold" "bf16:0:16:384:2147483648,1055193269:1:1")
+    (cons "rl-plain-spec" "2|alien_pk_ln_bwd_w32_bf16_c384|2,1,1|alien_pk_dwdb_s2|12,1,1")
+    (cons "rl-plain-args" "r:bf16:dy|r:bf16:x|r:bf16:w|w:bf16:dx|w:f32:pdw|w:f32:pdb|s:u32:16|s:u32:384|s:u32:8|s:f32:0x3727c5ac#r:f32:pdw|r:f32:pdb|w:f32:dw|w:f32:db|s:u32:384|s:u32:2")
+    (cons "rl-swish-count" "1")
+    (cons "rl-swish-cold" "f16:1:16:256:2147483648,1055193269:1:1")
+    (cons "rl-swish-spec" "2|alien_pk_swish_ln_bwd_w32_f16_c256|2,1,1|alien_pk_dwdb_s2|8,1,1")
+    (cons "rl-swish-args" "r:f16:dy|r:f16:x|r:f16:w|w:f16:dx|w:f32:pdw|w:f32:pdb|s:u32:16|s:u32:256|s:u32:8|s:f32:0x3727c5ac#r:f32:pdw|r:f32:pdb|w:f32:dw|w:f32:db|s:u32:256|s:u32:2")
+    (cons "rl-empty-groups" "0")
+    (cons "rl-nil-ctx-groups" "0")
+    (cons "rl-match-zeros" "1")
+    (cons "rl-match-f32" "1")
+    (cons "rl-match-cols64" "1")
+    (cons "rl-groups-cols64" "0")
+    (cons "rl-groups-f32" "0")
+    (cons "rl-groups-inf" "0")
+    (cons "rl-plain-fields" "dx=(16 384):bf16:cast>add>add|dy=(16 384):bf16:fill>none>none|x=(16 384):bf16:tag-leaf>none>none|w=(384):bf16:tag-leaf>none>none|dw=(384):bf16:cast>sum>mul|db=(384):bf16:cast>sum>cast")
+    (cons "rl-plain-ids" "dx=4|dy=3|x=6|w=7|dw=8|db=9")
+    (cons "rl-swish-fields" "dx=(16 256):f16:mul>cast>add|dy=(16 256):f16:fill>none>none|x=(16 256):f16:tag-leaf>none>none|w=(256):f16:tag-leaf>none>none|dw=(256):f16:cast>sum>mul|db=(256):f16:cast>sum>cast")
+    (cons "rl-swish-ids" "dx=4|dy=3|x=6|w=7|dw=8|db=9")
+    (cons "rl-match-accept" "0")
+    (cons "rl-groups-eps-max" "1")
+    ))
+
+;; Expected ordered rows for a program name (outer copy of the fixture vectors).
+(def- rows-for ((name str)) -> (list (pair str str))
+  (cond
+    ((equal name "bf16fuse") (bf-want))
+    ((equal name "recsyslower") (rl-want))
+    (t (error (cat "unknown fixture name: " name)))))
+
+;; True when the expected table itself repeats a label.
+(def- want-dup? ((rows (list (pair str str))) (seen (map str bool))) -> bool
+  (cond
+    ((null rows) nil)
+    ((has seen (car (car rows))) t)
+    (t (want-dup? (cdr rows) (put seen (car (car rows)) t)))))
+
+;; Walk got lines against want rows positionally; returns "" when exactly equal.
+(def- check-pos ((got (list str)) (want (list (pair str str))) (i i64)) -> str
+  (if (null want) ""
+    (let ((line (car got)) (w (car want)))
+      (if (not (equal line (want-line w)))
+        (cat "row " (str i) ": got=" line " want=" (want-line w))
+        (check-pos (cdr got) (cdr want) (fx+ i 1))))))
+
+;; The real ordered checker: length, order, duplicates and values must all match.
+;; Returns "" when text is exactly the expected ordered table plus completion.
+(def- check-ordered ((text str) (want (list (pair str str)))) -> str
+  (cond
+    ((want-dup? want (map)) "duplicate label in expected table")
+    ((not (s/ends-with text "\ncomplete\n")) "missing trailing complete line")
+    (t (let* ((lines (split-lines (sub text 0 (fx- (len text) 9)))))
+         (if (not (fx= (length lines) (length want)))
+           (cat "length mismatch: got " (str (length lines)) " expected " (str (length want)))
+           (check-pos lines want 0))))))
+
+;; Four separate negative self-tests on the real ordered checker, plus one good case.
+;; Each calls check-ordered directly and must fail; an always-true checker fails here.
+(def- self-want () -> (list (pair str str)) (list (cons "a" "1") (cons "b" "2")))
+
+;; Good table passes.
+(def- self-good? () -> bool (equal (check-ordered "a=1\nb=2\ncomplete\n" (self-want)) ""))
+
+;; Duplicate labels in the expected table fail.
+(def- self-dup? () -> bool
+  (not (equal (check-ordered "a=1\nb=2\ncomplete\n" (list (cons "a" "1") (cons "a" "2"))) "")))
+
+;; A missing row fails on length.
+(def- self-miss? () -> bool
+  (not (equal (check-ordered "a=1\ncomplete\n" (self-want)) "")))
+
+;; A wrong value fails positionally.
+(def- self-wrong? () -> bool
+  (not (equal (check-ordered "a=1\nb=9\ncomplete\n" (self-want)) "")))
+
+;; Out-of-order rows fail positionally.
+(def- self-order? () -> bool
+  (not (equal (check-ordered "b=2\na=1\ncomplete\n" (self-want)) "")))
+
+;; True when the expected table for one program is duplicate-free.
+(def- expected-ok? ((name str)) -> bool
+  (not (want-dup? (rows-for name) (map))))
+
+;; Check exit code, empty stderr, exact ordered table, byte equality with the Linux -O1
+;; reference, and tampering refusal for one build. Only a clean Linux -O1 output becomes
+;; a reference, so a failed one also fails the other builds of its program.
+(def- outputs ((st (list i64)) (bs (list h/Build)) (rs (list h/Run)) (refs (map str str))) -> (list i64) !io
+  (if (null bs) st
+    (let* ((b (car bs)) (r (car rs)) (out (at r 1)) (name (h/label b)) (key (h/title b))
+           (clean (and (fx= (at r 0) 0) (equal (at r 2) "")))
+           (reference (and (not (h/build-win b)) (equal (h/build-opt b) "-O1")))
+           (ordered (if (fx= (at r 0) 0) (check-ordered out (rows-for key)) "skipped"))
+           (st1 (h/check-run st (cat name " passes every named check") r))
+           (st2 (tally3-check st1 (cat name " writes no stderr") (equal (at r 2) "")))
+           (st3 (tally3-check st2 (cat name " gives the exact ordered table") (equal ordered "")))
+           (same (h/same? (if reference out (get-or refs key "")) out))
+           (st4 (tally3-check st3 (cat name " gives byte-identical complete output") (and clean same)))
+           (st5 (tally3-check st4 (cat name " refuses all transcript tampering") (h/tampering-refused? out))))
+      (if (and (fx= (at r 0) 0) (not (equal ordered ""))) (print (cat "    ordered table error: " ordered)) nil)
+      (outputs st5 (cdr bs) (cdr rs) (if (and reference clean same (equal ordered "")) (put refs key out) refs)))))
+
+;; Run one Windows program alone first, because it sets up the new prefix that the others share.
+(def- run-windows ((env h/Env) (tools h/Tools) (n i64) (wins (list h/Build))) -> (list h/Run) (!io !fs-ro !exec !actors !try)
+  (if (null wins) nil
+    (let ((first (h/run-files env n (jobs env (list (car wins)) (h/wine-vars env tools) (list (h/tools-runner tools))))))
+      (append first (h/run-files env n (jobs env (cdr wins) (h/wine-vars env tools) (list (h/tools-runner tools))))))))
+
+;; Compile all eight builds, link the Windows ones, and run what the tools allow.
+;; Linking needs a linker and no prior failure; Wine needs a linker, a runner and no
+;; prior failure. Without a linker the suite skips Windows cleanly; without a runner
+;; it still links and checks DLLs but skips only execution; any compile, link or DLL
+;; failure fails closed without starting Wine on unverified programs.
+(def- suite ((env h/Env) (tools h/Tools)) -> (list i64) (!io !fs !fs-ro !exec !actors !try)
+  (let* ((names (programs))
+         (linux (capped (append (h/builds names "-O1" nil) (h/builds names "-O2" nil))))
+         (wins (capped (append (h/builds names "-O1" t) (h/builds names "-O2" t)))) (all (append linux wins))
+         (st (h/check-compiled (list 0 0 0) env all (h/compile-all env (fix) all)))
+         (self (tally3-check st "ordered checker accepts the good table" (self-good?)))
+         (self (tally3-check self "ordered checker refuses a duplicate label" (self-dup?)))
+         (self (tally3-check self "ordered checker refuses a missing row" (self-miss?)))
+         (self (tally3-check self "ordered checker refuses a wrong value" (self-wrong?)))
+         (self (tally3-check self "ordered checker refuses out-of-order rows" (self-order?)))
+         (self2 (tally3-check self "expected tables have no duplicate labels" (and (expected-ok? "bf16fuse") (expected-ok? "recsyslower"))))
+         (linked (if (or (fx> (nth 1 self2) 0) (not (equal (h/tools-no-linker tools) ""))) self2
+                   (check-dlls (h/link-all self2 env wins tools) env wins)))
+         (runnable (if (and (fx= (nth 1 linked) 0) (equal (h/tools-no-linker tools) "") (equal (h/tools-no-runner tools) "")) wins nil))
+         (linux-runs (h/run-files env (h/compilers) (jobs env linux nil nil)))
+         (win-runs (run-windows env tools (h/compilers) runnable)))
+    (outputs linked (append linux runnable) (append linux-runs win-runs) (map))))
+
+;; Refuse a Wine prefix of the caller. The budget leaves the harness time to stop Wine.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (let ((args (cdr (sys-argv))))
+    (if (and (or (null args) (equal args (list "--no-skip"))) (not (equal (sh/getenv-or "WINEPREFIX" "") "")))
+      (progn (print-err "[FAIL] win64_bf16_recsys_lower_parity: unset WINEPREFIX to let the harness own a private prefix") 1)
+      (h/suite-main "win64_bf16_recsys_lower_parity" args 520 suite))))

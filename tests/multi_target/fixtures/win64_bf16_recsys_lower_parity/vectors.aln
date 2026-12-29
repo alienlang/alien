@@ -1,0 +1,108 @@
+;;; tests/multi_target/fixtures/win64_bf16_recsys_lower_parity/vectors.aln -- Python-derived references for the bf16/recsys suite.
+;;; Every value below is recomputed by an independent Python program (descriptor port of
+;;; bf16_member-expr-lane and the kernel parameter builder, ln-bwd-pk split/key/grid/args
+;;; formulas, and IEEE bit packing). No value is copied from Alien output.
+(module vectors
+  (export want rows-for)
+
+  ;; Ordered (label . value) rows per program, used by the outer ordered checker.
+  (def rows-for ((name str)) -> (list (pair str str))
+    (cond
+      ((equal name "bf16fuse") (bf-rows))
+      ((equal name "recsyslower") (rl-rows))
+      (t (error (cat "unknown fixture name: " name)))))
+
+  ;; Reference text of a label. An unknown label is an error, never an empty reference.
+  (def want ((label str)) -> str
+    (let ((rows (rows-for (if (or (s-starts-with label "bf-") (s-starts-with label "bf16")) "bf16fuse" "recsyslower"))))
+      (want-in rows label)))
+
+  ;; Lookup one label in an ordered row list.
+  (def- want-in ((rows (list (pair str str))) (label str)) -> str
+    (cond
+      ((null rows) (error (cat "unknown label: " label)))
+      ((equal (car (car rows)) label) (cdr (car rows)))
+      (t (want-in (cdr rows) label))))
+
+  ;; True when s starts with p (small wrapper to avoid importing str here twice).
+  (def- s-starts-with ((s str) (p str)) -> bool
+    (and (fx<= (len p) (len s)) (equal (sub s 0 (len p)) p)))
+
+  ;; bf16fuse rows in print order (49 rows).
+  (def- bf-rows () -> (list (pair str str))
+    (list
+      (cons "bf-half-bf16" "1")
+      (cons "bf-half-f16" "1")
+      (cons "bf-half-f32" "0")
+      (cons "bf-half-f64" "0")
+      (cons "bf-half-i32" "0")
+      (cons "bf-half-u8" "0")
+      (cons "bf-half-bool" "0")
+      (cons "bf-half-str" "0")
+      (cons "bf-wide-bf16" "f32")
+      (cons "bf-wide-f16" "f32")
+      (cons "bf-wide-f32" "f32")
+      (cons "bf-wide-f64" "f64")
+      (cons "bf-wide-i32" "i32")
+      (cons "bf-any-bf16-empty" "1")
+      (cons "bf-any-f16-empty" "1")
+      (cons "bf-any-f32-empty" "0")
+      (cons "bf-any-i32-empty" "0")
+      (cons "bf-any-f32-none" "0")
+      (cons "bf-any-f32-bf16" "1")
+      (cons "bf-any-f32-f16" "1")
+      (cons "bf-any-i32-bf16" "1")
+      (cons "bf-any-f32-late" "1")
+      (cons "bf-expr-neg-bf16" "(bf16-u32-to-f32 (f32-to-bf16-u32 (neg a0_0)))")
+      (cons "bf-expr-abs-f16" "(f16-u32-to-f32 (f32-to-f16-u32 (abs a0_1)))")
+      (cons "bf-expr-add-f32" "(+ a0_0 a1_0)")
+      (cons "bf-expr-mul-bf16" "(bf16-u32-to-f32 (f32-to-bf16-u32 (* a0_0 a1_0)))")
+      (cons "bf-expr-max-f32" "(max a0_1 a1_1)")
+      (cons "bf-expr-where-f32" "(if a0_0 a1_0 k2)")
+      (cons "bf-expr-cast-f32-bf16" "a0_0")
+      (cons "bf-expr-cast-bf16-f32" "(bf16-u32-to-f32 (f32-to-bf16-u32 a0_0))")
+      (cons "bf-expr-cast-bf16-f16" "(bf16-u32-to-f32 (f32-to-bf16-u32 a0_0))")
+      (cons "bf-expr-cast-f32-f32" "a0_0")
+      (cons "bf-expr-cast-bf16-bf16" "a0_0")
+      (cons "bf-expr-silu-f32" "(* a0_0 (if (>= a0_0 0.0) (/ 1.0 (+ 1.0 (exp2-approx (* (neg a0_0) 1.4426950408889634)))) (let ((sl_e f32 (exp2-approx (* a0_0 1.4426950408889634)))) (/ sl_e (+ 1.0 sl_e)))))")
+      (cons "bf-kernel-params" "((l0 (slice f32 global)) (out (slice u32 global mut)) (n i64) (d1 i64))")
+      (cons "bf-kernel-block" "(:block (128 1 1))")
+      (cons "bf-kernel-f16-params" "((l0 (slice u32 global)) (l1 (slice f32 global)) (out (slice u32 global mut)) (n i64) (k0 f32))")
+      (cons "bf-expr-chain-neg-m0" "(neg v0_0)")
+      (cons "bf-expr-chain-add-m0l1" "(+ v0_0 a1_0)")
+      (cons "bf-expr-chain-mul-m0m1" "(bf16-u32-to-f32 (f32-to-bf16-u32 (* v0_1 v1_1)))")
+      (cons "bf-expr-chain-cast-m0" "v0_0")
+      (cons "bf-expr-eq-bool" "(= a0_0 a1_0)")
+      (cons "bf-expr-lt-bool" "(< a0_0 a1_0)")
+      (cons "bf-expr-where-bf16" "(if a0_0 a1_0 k2)")
+      (cons "bf-expr-where-chain-m0" "(if v0_0 a1_0 k2)")
+      (cons "bf-expr-cast-bf16-i32" "(bf16-u32-to-f32 (f32-to-bf16-u32 (cast f32 a0_0)))")
+      (cons "bf-expr-cast-i32-bf16" "(cast i32 a0_0)")
+      (cons "bf-expr-cast-f16-i32" "(f16-u32-to-f32 (f32-to-f16-u32 (cast f32 a0_0)))")
+      (cons "bf-kernel-f16-block" "(:block (64 1 1))")))
+
+  ;; recsyslower rows in print order (22 rows).
+  (def- rl-rows () -> (list (pair str str))
+    (list
+      (cons "rl-plain-count" "1")
+      (cons "rl-plain-cold" "bf16:0:16:384:2147483648,1055193269:1:1")
+      (cons "rl-plain-spec" "2|alien_pk_ln_bwd_w32_bf16_c384|2,1,1|alien_pk_dwdb_s2|12,1,1")
+      (cons "rl-plain-args" "r:bf16:dy|r:bf16:x|r:bf16:w|w:bf16:dx|w:f32:pdw|w:f32:pdb|s:u32:16|s:u32:384|s:u32:8|s:f32:0x3727c5ac#r:f32:pdw|r:f32:pdb|w:f32:dw|w:f32:db|s:u32:384|s:u32:2")
+      (cons "rl-swish-count" "1")
+      (cons "rl-swish-cold" "f16:1:16:256:2147483648,1055193269:1:1")
+      (cons "rl-swish-spec" "2|alien_pk_swish_ln_bwd_w32_f16_c256|2,1,1|alien_pk_dwdb_s2|8,1,1")
+      (cons "rl-swish-args" "r:f16:dy|r:f16:x|r:f16:w|w:f16:dx|w:f32:pdw|w:f32:pdb|s:u32:16|s:u32:256|s:u32:8|s:f32:0x3727c5ac#r:f32:pdw|r:f32:pdb|w:f32:dw|w:f32:db|s:u32:256|s:u32:2")
+      (cons "rl-empty-groups" "0")
+      (cons "rl-nil-ctx-groups" "0")
+      (cons "rl-match-zeros" "1")
+      (cons "rl-match-f32" "1")
+      (cons "rl-match-cols64" "1")
+      (cons "rl-groups-cols64" "0")
+      (cons "rl-groups-f32" "0")
+      (cons "rl-groups-inf" "0")
+      (cons "rl-plain-fields" "dx=(16 384):bf16:cast>add>add|dy=(16 384):bf16:fill>none>none|x=(16 384):bf16:tag-leaf>none>none|w=(384):bf16:tag-leaf>none>none|dw=(384):bf16:cast>sum>mul|db=(384):bf16:cast>sum>cast")
+      (cons "rl-plain-ids" "dx=4|dy=3|x=6|w=7|dw=8|db=9")
+      (cons "rl-swish-fields" "dx=(16 256):f16:mul>cast>add|dy=(16 256):f16:fill>none>none|x=(16 256):f16:tag-leaf>none>none|w=(256):f16:tag-leaf>none>none|dw=(256):f16:cast>sum>mul|db=(256):f16:cast>sum>cast")
+      (cons "rl-swish-ids" "dx=4|dy=3|x=6|w=7|dw=8|db=9")
+      (cons "rl-match-accept" "0")
+      (cons "rl-groups-eps-max" "1"))))
