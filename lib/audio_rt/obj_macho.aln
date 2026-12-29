@@ -174,11 +174,25 @@
       (let ((desc (rel-before-p (car xs) (cadr xs))))
         (if (ordered-relocs-p (cdr xs) desc) (if desc xs (reverse xs)) (merge-sort-rel xs)))))
 
+  ;; Validated names are unique, so monotone exported symbols need at most one reversal.
+  (def- ordered-syms-p ((xs (list oe/ObjSym)) (asc bool)) -> bool
+    (or (null (cdr xs))
+        (and (equal asc (sym-before-p (car xs) (cadr xs))) (ordered-syms-p (cdr xs) asc))))
+
+  ;; Avoid merge-run garbage for the common declaration-ordered ABI while retaining O(n log n) worst case.
+  (def- ordered-syms ((xs (list oe/ObjSym))) -> (list oe/ObjSym)
+    (if (or (null xs) (null (cdr xs))) xs
+      (let ((asc (sym-before-p (car xs) (cadr xs))))
+        (if (ordered-syms-p (cdr xs) asc) (if asc xs (reverse xs)) (sort-sym xs)))))
+
+  ;; Freeze outside the recursive writer to allow reuse of the dead builder's backing storage.
+  (def- finish-str ((sb !strbuf)) -> str (strbuf-to-str sb))
+
   ;; Compute string offsets by walking the same underscore-prefixed entries as the symbol table.
   (def- emit-strtab ((sb !strbuf) (syms (list oe/ObjSym)) (i i64) (indexed bool) (idxs (map str i64)))
       -> (values str (map str i64))
     (if (null syms)
-      (let ((end (oc/align-up (strbuf-len sb) 8))) (values (strbuf-to-str (oc/pad-to! sb end)) idxs))
+      (let ((end (oc/align-up (strbuf-len sb) 8))) (values (finish-str (oc/pad-to! sb end)) idxs))
       (let ((nm (oe/objsym-name (car syms))))
         (emit-strtab (-> sb (strbuf-push-byte! 95) (strbuf-push-str! nm) (strbuf-push-byte! 0))
                      (cdr syms) (fx+ i 1) indexed (if indexed (map-put idxs nm i) idxs)))))
@@ -247,7 +261,7 @@
         (res/Err (cat "obj_macho: " err))
         (let* ((sp (oe/split-object-symbols syms nil nil))
                (locs (reverse (car sp)))
-               (glbs (sort-sym (cdr sp)))
+               (glbs (ordered-syms (cdr sp)))
                (ordered (append locs glbs)) (nloc (len locs))
                (nglb (len glbs))
                (nsym (fx+ nloc nglb))

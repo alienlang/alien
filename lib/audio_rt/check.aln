@@ -420,10 +420,13 @@
   (def- kernel-lines ((sts (list ir/Step)) (acc (list str))) -> (list str)
     (if (null sts) acc (kernel-lines (cdr sts) (ih/used-delays-stmts (ir/step-body (car sts)) acc))))
 
-  ;; Every structure violation of one step: typing and the dialect, the permission table, scratch dominance, and definite assignment of the outputs.
+  ;; Every structure violation of one step, using the kernel-wide delay primitive set.
   (def step-check ((k ir/Kernel) (st ir/Step)) -> (list str)
-    (let* ((c (make-ctx k st (cat (ir/step-node st) " (" (ir/stepkind-name (ir/step-kind st)) " step)")
-                        (kernel-lines (ir/kernel-steps k) nil)))
+    (step-check-lines k st (kernel-lines (ir/kernel-steps k) nil)))
+
+  ;; Share the delay scan across kernel checks without changing diagnostic order or port-limit precedence.
+  (def- step-check-lines ((k ir/Kernel) (st ir/Step) (lines (list str))) -> (list str)
+    (let* ((c (make-ctx k st (cat (ir/step-node st) " (" (ir/stepkind-name (ir/step-kind st)) " step)") lines))
            (fl (flow c nil (make-facts nil nil nil) (ir/step-body st) (stmts-types c nil (ir/step-body st) nil)))
            (vs (cdr fl)) (outs (ir/step-outs st)))
       (reverse
@@ -436,9 +439,15 @@
                    (if (fx< miss 0) vs
                      (note-msg c (cat "output port " (str miss) " is not written on every path") vs))))))))
 
-  ;; Every structure violation of every step of a kernel, in order.
-  (def kernel-check-violations ((k ir/Kernel)) -> (list str) (all-steps k (ir/kernel-steps k) nil))
+  ;; Every structure violation of every step of a kernel, in order, with one kernel-wide delay scan.
+  (def kernel-check-violations ((k ir/Kernel)) -> (list str)
+    (all-steps k (ir/kernel-steps k) (kernel-lines (ir/kernel-steps k) nil) nil))
 
-  ;; Accumulate the violations of steps.
-  (def- all-steps ((k ir/Kernel) (sts (list ir/Step)) (acc (list str))) -> (list str)
-    (if (null sts) acc (all-steps k (cdr sts) (append acc (step-check k (car sts)))))))
+  ;; Prepend one step's diagnostics in reverse instead of copying the growing kernel prefix.
+  (def- reverse-notes ((xs (list str)) (acc (list str))) -> (list str)
+    (if (null xs) acc (reverse-notes (cdr xs) (cons (car xs) acc))))
+
+  ;; Accumulate diagnostics in O(steps + violations), then restore their exact public order once.
+  (def- all-steps ((k ir/Kernel) (sts (list ir/Step)) (lines (list str)) (acc (list str))) -> (list str)
+    (if (null sts) (reverse acc)
+      (all-steps k (cdr sts) lines (reverse-notes (step-check-lines k (car sts) lines) acc)))))
