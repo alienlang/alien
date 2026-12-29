@@ -266,12 +266,106 @@
                      "sync-cursor-advance still triggers resync on db-gen regression at max fixnum")))
     (+ f1 (+ f2 (+ f3 (+ f4 (+ f5 (+ f6 (+ f7 (+ f7b (+ f8 (+ f9 (+ f10 (+ f11 (+ f12 (+ f13 (+ f14 (+ f15 (+ f16 (+ f17 f18))))))))))))))))))))
 
+;; D203-R2 targeted checks for the shared single-pass JSON object scanner and non-ASCII UTF-8 scan path.
+(def- test-one-pass-json-scanner () -> i64 !io
+  (let* ((f1 (check (match (mvc/parse-mvc-sse-frame
+                             "event: mvc-op\ndata: {\"ch\":\"c\",\"seq\":01,\"gen\":1,\"a\":\"u\",\"t\":\"x\",\"h\":\"ok\"}\n\n")
+                      ((mvc/SyncInvalid m) (equal m "missing seq"))
+                      (_ nil))
+                    "mvc-op rejects leading zero 01 in seq"))
+         (f2 (check (match (mvc/parse-mvc-sse-frame
+                             "event: mvc-op\ndata: {\"ch\":\"c\",\"seq\":0,\"gen\":0,\"a\":\"u\",\"t\":\"x\",\"h\":\"ok\"}\n\n")
+                      ((mvc/SyncOp _ sq gn _ _ _) (and (= sq 0) (= gn 0)))
+                      (_ nil))
+                    "mvc-op accepts exact zero seq and gen"))
+         (f3 (check (match (mvc/parse-mvc-sse-frame
+                             "event: mvc-resync\ndata: {\"ch\":\"r\",\"min_seq\":01}\n\n")
+                      ((mvc/SyncInvalid m) (equal m "missing min_seq"))
+                      (_ nil))
+                    "mvc-resync rejects leading zero 01 in min_seq"))
+         (f4 (check (match (mvc/decode-alienpic-delta "{\"k\":\"c\",\"p\":01,\"u\":9,\"v\":1,\"b\":\"ok\"}")
+                      ((res/None) t)
+                      (_ nil))
+                    "decode-alienpic-delta rejects leading zero 01 in p"))
+         (f5 (check (match (mvc/parse-mvc-sse-frame
+                             "event: mvc-resync\ndata: {\"ch_extra\":\"no\",\"ch\":\"r\",\"min_seq_x\":9,\"min_seq\":7}\n\n")
+                      ((mvc/SyncResync ch ms) (and (equal ch "r") (= ms 7)))
+                      (_ nil))
+                    "mvc-resync enforces exact key match over prefix matches"))
+         (f6 (check (match (mvc/parse-mvc-sse-frame
+                             "event: mvc-resync\ndata: {\"\\u0063h\":\"r\",\"min_seq\":7}\n\n")
+                      ((mvc/SyncInvalid m) (equal m "missing ch"))
+                      (_ nil))
+                    "mvc-resync rejects escaped key \\u0063h"))
+         (f7 (check (match (mvc/parse-mvc-sse-frame
+                             "event: mvc-resync\ndata: {\"ch\":\"r\",\"\\u006din_seq\":7}\n\n")
+                      ((mvc/SyncInvalid m) (equal m "missing min_seq"))
+                      (_ nil))
+                    "mvc-resync rejects escaped key \\u006din_seq"))
+         (f8 (check (match (mvc/parse-mvc-sse-frame
+                             "event: mvc-op\ndata: {\"h\":\"\\x41\",\"ch\":\"c\",\"seq\":1,\"gen\":1,\"a\":\"u\",\"t\":\"x\"}\n\n")
+                      ((mvc/SyncInvalid m) (equal m "missing h"))
+                      (_ nil))
+                    "scanner resumes after bad string escape and reports missing h"))
+         (f9 (check (match (mvc/parse-mvc-sse-frame
+                             "event: mvc-op\ndata: {\"ch\":\"\\x41\",\"seq\":1,\"gen\":1,\"a\":\"u\",\"t\":\"x\",\"h\":\"ok\",\"ch\":\"dup\"}\n\n")
+                      ((mvc/SyncInvalid m) (equal m "missing ch"))
+                      (_ nil))
+                    "first-key-wins keeps invalid ch after bad escape"))
+         (f10 (check (match (mvc/parse-mvc-sse-frame
+                              "event: mvc-op\ndata: {\"gen\":01,\"ch\":\"c\",\"seq\":1,\"a\":\"u\",\"t\":\"x\",\"h\":\"ok\"}\n\n")
+                       ((mvc/SyncInvalid m) (equal m "missing gen"))
+                       (_ nil))
+                     "scanner resumes after bad integer and reports missing gen"))
+         (f11 (check (match (mvc/parse-mvc-sse-frame
+                              "event: mvc-op\ndata: {\"ch\":\"first\",\"ch\":\"second\",\"seq\":5,\"seq\":99,\"gen\":2,\"gen\":8,\"a\":\"u\",\"t\":\"x\",\"h\":\"ok\"}\n\n")
+                       ((mvc/SyncOp ch sq gn _ _ _) (and (equal ch "first") (= sq 5) (= gn 2)))
+                       (_ nil))
+                     "mvc-op preserves first-key-wins on duplicate keys"))
+         (f12 (check (match (mvc/parse-mvc-sse-frame
+                              "event: mvc-op\ndata: {\"seq\":01,\"seq\":5,\"ch\":\"c\",\"gen\":1,\"a\":\"u\",\"t\":\"x\",\"h\":\"ok\"}\n\n")
+                       ((mvc/SyncInvalid m) (equal m "missing seq"))
+                       (_ nil))
+                     "mvc-op keeps first invalid duplicate seq"))
+         (f13 (check (match (mvc/parse-mvc-sse-frame
+                              "event: mvc-resync\ndata: {\"ch\":\"r1\",\"ch\":\"r2\",\"min_seq\":3,\"min_seq\":9}\n\n")
+                       ((mvc/SyncResync ch ms) (and (equal ch "r1") (= ms 3)))
+                       (_ nil))
+                     "mvc-resync preserves first-key-wins on duplicate keys"))
+         (f14 (check (match (mvc/decode-alienpic-delta
+                              "{\"k\":\"like\",\"k\":\"comment\",\"p\":7,\"p\":8,\"u\":9,\"v\":1,\"b\":\"a\",\"b\":\"z\"}")
+                       ((res/Some d) (and (equal (mvc/alienpicdelta-kind d) "like")
+                                          (= (mvc/alienpicdelta-photo-id d) 7)
+                                          (equal (mvc/alienpicdelta-body d) "a")))
+                       (_ nil))
+                     "decode-alienpic-delta preserves first-key-wins on duplicate keys"))
+         (f15 (check (match (mvc/parse-mvc-sse-frame
+                              "event: mvc-op\ndata: {\"h\":\"ok\",\"t\":\"x\",\"a\":\"u\",\"gen\":3,\"seq\":2,\"ch\":\"rev\"}\n\n")
+                       ((mvc/SyncOp ch sq gn act tgt h)
+                        (and (equal ch "rev") (= sq 2) (= gn 3)
+                             (equal act "u") (equal tgt "x") (equal h "ok")))
+                       (_ nil))
+                     "scanner visits all fields regardless of key order"))
+         (f16 (check (match (mvc/parse-mvc-sse-frame
+                              (cat "event: mvc-op\ndata: {\"ch\":\"c\",\"seq\":1,\"gen\":1,\"a\":\"u\",\"t\":\"x\",\"h\":\"日本"
+                                   (bytes-byte 0) "語\"}\n\n"))
+                       ((mvc/SyncInvalid m) (equal m "embedded nul byte"))
+                       (_ nil))
+                     "has-nul rejects embedded NUL inside UTF-8 payload"))
+         (utf8-body "日本語 Привет café 😀")
+         (f17 (check (delta-round-trip? utf8-body)
+                     "decode-alienpic-delta round-trips Japanese, Cyrillic, French, and emoji UTF-8"))
+         (f18 (check (equal (op-h utf8-body) utf8-body)
+                     "parse-mvc-sse-frame round-trips Japanese, Cyrillic, French, and emoji UTF-8")))
+    (+ f1 (+ f2 (+ f3 (+ f4 (+ f5 (+ f6 (+ f7 (+ f8 (+ f9 (+ f10 (+ f11 (+ f12 (+ f13 (+ f14 (+ f15 (+ f16 (+ f17 f18)))))))))))))))))))
+
 ;; Entry point invoked by run_touch_tests.aln --call main.
 (def main () -> i64 !io
   (let ((fails (+ (test-shared-schema-and-changeset)
                  (+ (test-before-actions)
                    (+ (test-routes) (+ (test-view-macro)
-                     (+ (test-sse-json-escapes) (+ (test-sse-large-frames) (test-w21c-mvc-hardening)))))))))
+                     (+ (test-sse-json-escapes) (+ (test-sse-large-frames)
+                       (+ (test-w21c-mvc-hardening) (test-one-pass-json-scanner))))))))))
     (if (= fails 0)
       (progn (print "[PASS] test_touch_mvc: unified mvc.{core,changeset,schema} + routes + view DSL verified") 0)
       (error (cat "[FAIL] test_touch_mvc: " (cat (str fails) " failure(s)"))))))
