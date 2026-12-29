@@ -898,6 +898,9 @@
     ;; last X row (bytes 1200..1215) lands inside L, so a check that probes only the
     ;; first rows of X would wrongly accept.
     (must! (= (invoke api 1 (vec (ffi-ptr-add base 1200) 4096 base 4096 6 100 4 4)) -1) "TRSM overlap last X row")
+    ;; X row 0 starts in unused padding of L row 0 (element 12, byte 48) and extends into
+    ;; L row 1 (element 16, byte 64): requires probing candidate row k+1, not only k.
+    (must! (= (invoke api 1 (vec base 4096 (ffi-ptr-add base 48) 4096 16 16 3 8)) -1) "TRSM overlap padding into row k+1")
     ;; Blocked LU: one 8x8 stride-8 buffer holding two disjoint 4x4 blocks side by
     ;; side (L at byte 0, X at byte 16) sharing one leading dimension: legal.
     (must! (= (invoke api 1 (vec base 4096 (ffi-ptr-add base 16) 4096 8 8 4 4)) 0) "TRSM blocked LU side by side")
