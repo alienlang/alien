@@ -129,10 +129,12 @@
       (fx+ (fx+ x 808464432) (fx* (fxand (fxshr (fx+ x 101058054) 4) 16843009) 7))))
 
   ;; Advance width (1/1000 em) of the glyph for a Unicode code point in a standard font, or -1 when the font has no
-  ;; glyph for it.
+  ;; glyph for it. The Latin fonts start with every code point from 32 to 126 in order, so ASCII needs no search.
   (def glyph-width ((i i64) (cp i64)) -> i64
-    (let* ((cps (font-cps i))
-           (k (if (fx= (fxand cp -65536) 0) (bisect cps (hex-key cp) 0 (fxshr (len cps) 2)) -1)))
+    (let* ((cps (font-cps i)) (latin (not (or (fx= i 12) (fx= i 13))))
+           (k (cond ((and latin (fx>= cp 32) (fx< cp 127)) (fx- cp 32))
+                    ((or (not (fx= (fxand cp -65536) 0)) (and latin (fx< cp 32))) -1)
+                    (t (bisect cps (hex-key cp) 0 (fxshr (len cps) 2))))))
       (if (fx< k 0) k (width-at (font-widths i) k))))
 
   ;; Builds the 256 per-code widths of a font under an encoding table (see pdf_enc/enc-table): -1 marks codes

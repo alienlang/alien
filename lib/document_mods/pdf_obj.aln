@@ -249,60 +249,55 @@
            (let ((fv (f64/ (f64 val) (pow10-f64 (fxand meta 31)))))
              (values (PReal (if (fx= (fxand meta 32) 0) fv (f64- 0.0 fv))) p))))
         (t (parse-num-fallback s i n)))))
-  ;; Zero-spill 6-arg single-pass number scanner: flags packs neg(0)|signed(1)|allow-ref(2); avoids double scan-reg-raw pass.
-  (def- parse-num-scan ((s str) (i i64) (p i64) (n i64) (val i64) (flags i64)) -> (values Obj i64)
-    (let ((k (fx+ i (fxand (fxshr flags 1) 1))))
-      (if (fx>= p n)
-        (if (fx> p k) (values (PInt (if (fx= (fxand flags 1) 1) (fx- val) val)) p) (values (PInt 0) p))
-        (let* ((c (byte s p)) (d (fx- c 48)))
-          (cond
-            ((and (fx>= d 0) (fx<= d 9))
-             (if (fx< (fx- p k) 15)
-               (parse-num-scan s i (fx+ p 1) n (fx+ (fx* val 10) d) flags)
-               (parse-num-fallback s i n)))
-            ((fx= c 46)
-             (if (fx< (fx- p k) 15)
-               (parse-frac-scan s i (fx+ p 1) n val
-                 (fxor (if (fx> p k) 64 0) (fxor (if (fx= (fxand flags 1) 1) 32 0) (if (fx> k i) 128 0))))
-               (parse-num-fallback s i n)))
-            ((or (fx= c 32) (fx= c 10) (not (fx= (byte (classes) c) 114)))
-             (cond
-               ((fx<= p k) (values (PInt 0) p))
-               ((and (fx>= flags 4) (fx= k i) (fx<= (fx- p i) 10)) (maybe-ref s p n val))
-               (t (values (PInt (if (fx= (fxand flags 1) 1) (fx- val) val)) p))))
-            (t (parse-num-fallback s i n)))))))
-  ;; Single-pass entry for a token at i known to begin with digit, '+', '-', or '.'.
-  (def- parse-num-at ((s str) (i i64) (n i64) (c i64) (allow-ref bool)) -> (values Obj i64)
-    (let ((ar (if allow-ref 4 0)))
+  ;; Single-pass scanner of a signed number whose sign is at i: val holds the digits s[i+1..p), neg is true for '-'.
+  (def- parse-num-scan ((s str) (i i64) (p i64) (n i64) (val i64) (neg bool)) -> (values Obj i64)
+    (let* ((c (if (fx< p n) (byte s p) 32)) (d (fx- c 48)) (k (fx- (fx- p i) 1)))
       (cond
-        ((and (fx>= c 48) (fx<= c 57)) (parse-num-scan s i (fx+ i 1) n (fx- c 48) ar))
-        ((fx= c 45) (parse-num-scan s i (fx+ i 1) n 0 (fxor ar 3)))
-        ((fx= c 43) (parse-num-scan s i (fx+ i 1) n 0 (fxor ar 2)))
-        (t (parse-frac-scan s i (fx+ i 1) n 0 0)))))
+        ((and (fx>= d 0) (fx<= d 9) (fx< k 15)) (parse-num-scan s i (fx+ p 1) n (fx+ (fx* val 10) d) neg))
+        ((and (fx= c 46) (fx< k 15)) (parse-frac-scan s i (fx+ p 1) n val (fx+ (if (fx> k 0) 192 128) (if neg 32 0))))
+        ((and (not (fx= c 32)) (not (fx= c 10)) (fx= (byte (classes) c) 114)) (parse-num-fallback s i n))
+        (t (values (PInt (if neg (fx- val) val)) p)))))
+  ;; Single-pass scanner of a token that began with a digit at i: val holds the digits s[i..p).
+  (def- parse-uint-scan ((s str) (i i64) (p i64) (n i64) (val i64) (allow-ref bool)) -> (values Obj i64)
+    (let* ((c (if (fx< p n) (byte s p) 32)) (d (fx- c 48)))
+      (cond
+        ((and (fx>= d 0) (fx<= d 9) (fx< (fx- p i) 15)) (parse-uint-scan s i (fx+ p 1) n (fx+ (fx* val 10) d) allow-ref))
+        ((and (fx= c 46) (fx< (fx- p i) 15)) (parse-frac-scan s i (fx+ p 1) n val 64))
+        ((and (not (fx= c 32)) (not (fx= c 10)) (fx= (byte (classes) c) 114)) (parse-num-fallback s i n))
+        ((and allow-ref (fx<= (fx- p i) 10)) (maybe-ref s p n val))
+        (t (values (PInt val) p)))))
   ;; Interned standard font resource names /F1../F9 (zero sub heap allocation on content-stream Tf operands).
   (def- intern-font-name ((b1 i64)) -> str
     (case b1 ((49) "F1") ((50) "F2") ((51) "F3") ((52) "F4") ((53) "F5") ((54) "F6") ((55) "F7") ((56) "F8") (else "F9")))
-  ;; Unchecked name parser for validated 0 <= i <= n <= (len s); inline 1..2-byte plain & /F1../F9 fast paths.
+  ;; First offset in s[i..n) that holds a '#' or no regular byte. Each step skips the letters, digits and + , - . : ; _ of one
+  ;; word (by their low seven bits: every byte from 128 on is regular too), then looks at the byte after them (one loop on
+  ;; purpose: split loops each pay for a versioned entry at -O2).
+  (def- name-end ((s str) (i i64) (n i64)) -> i64
+    (let ((j (if (fx<= (fx+ i 8) n)
+               (let* ((x (u64-and (bytes-u64-at s i) (scan/swar8-u64 127))) (l (u64-or x (scan/swar8-u64 32)))
+                      (word (u64-or (u64-or (u64-xor (u64+ l (scan/swar8-u64 31)) (u64+ l (scan/swar8-u64 5)))
+                                            (u64-xor (u64+ x (scan/swar8-u64 80)) (u64+ x (scan/swar8-u64 68))))
+                                    (u64-or (u64-xor (u64+ x (scan/swar8-u64 85)) (u64+ x (scan/swar8-u64 81)))
+                                            (u64-not (u64+ (u64-xor x (scan/swar8-u64 95)) (scan/swar8-u64 127))))))
+                      (bad (u64-and (u64-not word) (scan/swar8-u64 128))))
+                 (if (u64= bad (u64-or 0 0)) (fx+ i 8) (fx+ i (scan/swar8-hit bad))))
+               i)))
+      (if (and (fx< j n) (let ((b (byte s j))) (and (fx= (byte (classes) b) 114) (not (fx= b 35))))) (name-end s (fx+ j 1) n) j)))
+  ;; The name body at i and its end, for validated 0 <= i <= n <= (len s): one pass over the bytes, /F1../F9 interned, '#' escapes decoded apart.
+  (def- name-body ((s str) (i i64) (n i64)) -> (values str i64)
+    (let ((e (name-end s i n)))
+      (cond
+        ((and (fx< e n) (fx= (byte s e) 35)) (let ((j (scan-reg-raw s e n))) (values (name-decode s i j (strbuf-new (fx- j i))) j)))
+        ((and (fx= (fx- e i) 2) (fx= (byte s i) 70) (fx>= (byte s (fx+ i 1)) 49) (fx<= (byte s (fx+ i 1)) 57))
+         (values (intern-font-name (byte s (fx+ i 1))) e))
+        (t (values (sub s i e) e)))))
+  ;; name-body as a PName.
   (def- parse-name-raw ((s str) (i i64) (n i64)) -> (values Obj i64)
-    (if (fx>= i n) (values (PName "") n)
-      (let ((b0 (byte s i)))
-        (cond
-          ((not (fx= (byte (classes) b0) 114)) (values (PName "") i))
-          ((and (not (fx= b0 35))
-                (let ((i1 (fx+ i 1))) (or (fx>= i1 n) (let ((b (byte s i1))) (or (fx= b 32) (fx= b 10) (not (fx= (byte (classes) b) 114)))))))
-           (values (PName (sub s i (fx+ i 1))) (fx+ i 1)))
-          ((and (not (fx= b0 35)) (not (fx= (byte s (fx+ i 1)) 35))
-                (let ((i2 (fx+ i 2))) (or (fx>= i2 n) (let ((b (byte s i2))) (or (fx= b 32) (fx= b 10) (not (fx= (byte (classes) b) 114)))))))
-           (let ((b1 (byte s (fx+ i 1))))
-             (values (PName (if (and (fx= b0 70) (fx>= b1 49) (fx<= b1 57)) (intern-font-name b1) (sub s i (fx+ i 2)))) (fx+ i 2))))
-          (t (let ((j (scan-reg-raw s i n)))
-               (if (fx< (bytes-find-byte-in s i j 35) 0)
-                 (values (PName (sub s i j)) j)
-                 (values (PName (name-decode s i j (strbuf-new (fx- j i)))) j))))))))
+    (bind ((v str) (e i64)) (name-body s i n) (values (PName v) e)))
   ;; Parses a name whose body starts at i (just after the slash), clamping bounds to [0, len s].
   (def parse-name-at ((s str) (i i64) (n i64)) -> (values Obj i64)
     (let* ((slen (len s)) (lim-n (if (fx> n slen) slen n)))
-      (if (fx< i 0) (values (PName "") 0) (parse-name-raw s i lim-n))))
+      (if (or (fx< i 0) (fx>= i lim-n)) (values (PName "") (if (fx< i 0) 0 lim-n)) (parse-name-raw s i lim-n))))
   ;; Octal escape: up to three digits starting at i; returns the byte value (low 8 bits) and the next offset.
   (def- octal-esc ((s str) (i i64) (n i64) (k i64) (acc i64)) -> (values i64 i64)
     (if (and (fx< k 3) (fx< i n) (fx>= (byte s i) 48) (fx<= (byte s i) 55))
@@ -390,10 +385,8 @@
                                       (strbuf-new (if (fx>= close i) (fx+ (fxshr (fx- close i) 1) 1) 128)))))
           (hex-loop s (fx+ i (fx* 2 (strbuf-len sb))) lim-n -1 sb)))))
   ;; Values
-  ;; Reads an unsigned integer token of at most 10 digits at i (after whitespace); returns its value and end, or -1.
-  (def- uint-at ((s str) (i i64) (n i64)) -> (values i64 i64)
-    (let ((p (skip-ws-raw s i n))) (uint-digits s p n p 0)))
-  ;; One bounded pass over the digits; a regular non-digit makes the entire token invalid.
+  ;; Reads an unsigned integer token of at most 10 digits at p; returns its value and end, or -1. One bounded pass over the
+  ;; digits; a regular non-digit makes the entire token invalid.
   (def- uint-digits ((s str) (p i64) (n i64) (start i64) (v i64)) -> (values i64 i64)
     (if (fx>= p n) (if (fx> p start) (values v p) (values -1 start))
       (let ((b (byte s p)))
@@ -402,18 +395,23 @@
                  (uint-digits s (fx+ p 1) n start (fx+ (fx* v 10) (fx- b 48)))))
               ((and (fx> p start) (not (regular? b))) (values v p))
               (t (values -1 start))))))
-  ;; After an integer at [i, j), detects an indirect reference "G R" that ends within 64 bytes (pypdf only peeks 20);
-  ;; returns the PRef and its end, or the PInt, fast-exiting on immediate delimiters.
+  ;; After an integer num ending at j, detects an indirect reference "G R" that ends within 64 bytes (pypdf only peeks 20);
+  ;; returns the PRef and its end, or the PInt. A delimiter at j, one space and then a byte that starts no number, and the
+  ;; bytes " 0 R" settle it here.
   (def- maybe-ref ((s str) (j i64) (n i64) (num i64)) -> (values Obj i64)
-    (if (or (fx>= j n) (let ((bj (byte s j))) (and (fx> bj 32) (not (fx= bj 37)))))
-      (values (PInt num) j)
-      (let ((w (if (fx< (fx- n j) 64) n (fx+ j 64))))
-        (bind ((g i64) (k i64)) (uint-at s j w)
-          (if (fx< g 0) (values (PInt num) j)
-            (let ((p (skip-ws-raw s k w)))
-              (if (and (fx< p w) (fx= (byte s p) 82) (or (fx= (fx+ p 1) n) (not (regular? (byte s (fx+ p 1))))))
-                (values (PRef num g) (fx+ p 1))
-                (values (PInt num) j))))))))
+    (let* ((b (if (fx< j n) (byte s j) 33)) (c (if (and (fx= b 32) (fx< (fx+ j 1) n)) (byte s (fx+ j 1)) b)))
+      (cond
+        ((and (fx> c 32) (not (fx= c 37)) (or (fx< c 48) (fx> c 57))) (values (PInt num) j))
+        ((and (fx< (fx+ j 4) n) (fx= (bytes-u32-at s j) 1377841184) (not (regular? (byte s (fx+ j 4))))) (values (PRef num 0) (fx+ j 4)))
+        (t (ref-slow s j n num)))))
+  ;; maybe-ref for any whitespace and comments around G.
+  (def- ref-slow ((s str) (j i64) (n i64) (num i64)) -> (values Obj i64)
+    (let ((w (if (fx< (fx- n j) 64) n (fx+ j 64))))
+      (bind ((g i64) (k i64)) (let ((p0 (skip-ws-raw s j w))) (uint-digits s p0 w p0 0))
+        (let ((p (if (fx< g 0) w (skip-ws-raw s k w))))
+          (if (and (fx< p w) (fx= (byte s p) 82) (or (fx= (fx+ p 1) n) (not (regular? (byte s (fx+ p 1))))))
+            (values (PRef num g) (fx+ p 1))
+            (values (PInt num) j))))))
   ;; Interned string for frequent 1-2 byte PDF content-stream operators (single POp allocation site cuts 3.8 KB code/Wasm bloat).
   (def- intern-op-str ((s str) (i i64) (j i64)) -> str
     (let ((ln (fx- j i)))
@@ -428,88 +426,118 @@
            ((25970) "re") ((26482) "rg") ((18258) "RG") ((28003) "cm") ((30548) "Tw") ((27988) "Tm")
            ((17492) "TD") ((28484) "Do") ((29543) "gs") ((10836) "T*") ((25428) "Tc") (else (sub s i j))))
         (t (sub s i j)))))
-  (def- intern-op ((s str) (i i64) (j i64)) -> Obj (POp (intern-op-str s i j)))
-  ;; Parses a bare token: number (single-pass via parse-num-at), true/false/null, or a keyword (POp).
-  (def- parse-atom-mode ((s str) (i i64) (n i64) (allow-ref bool)) -> (values Obj i64)
-    (let ((c (byte s i)))
-      (if (or (and (fx>= c 48) (fx<= c 57)) (fx= c 45) (fx= c 43) (fx= c 46))
-        (parse-num-at s i n c allow-ref)
-        (let ((j (scan-reg-raw s i n)))
-          (if (fx= j i)
-            (values (PErr "pdf: unexpected delimiter") i)
-            (let ((ln (fx- j i)))
-              (cond
-                ((and (fx= ln 4) (string-eq-at s i "true")) (values (PBool t) j))
-                ((and (fx= ln 5) (string-eq-at s i "false")) (values (PBool nil) j))
-                ((and (fx= ln 4) (string-eq-at s i "null")) (values (PNull) j))
-                (t (values (intern-op s i j) j)))))))))
+  ;; Parses a bare token that starts with no digit: a signed or point number, true/false/null, or a keyword (POp).
+  (def- parse-atom ((s str) (i i64) (n i64) (c i64)) -> (values Obj i64)
+    (cond
+      ((or (fx= c 45) (fx= c 43)) (parse-num-scan s i (fx+ i 1) n 0 (fx= c 45)))
+      ((fx= c 46) (parse-frac-scan s i (fx+ i 1) n 0 0))
+      (t
+       (let* ((j (scan-reg-raw s i n)) (ln (fx- j i)))
+         (values
+           (cond
+             ((fx= ln 0) (PErr "pdf: unexpected delimiter"))
+             ((and (fx= ln 4) (string-eq-at s i "true")) (PBool t))
+             ((and (fx= ln 5) (string-eq-at s i "false")) (PBool nil))
+             ((and (fx= ln 4) (string-eq-at s i "null")) (PNull))
+             (t (POp (sub s i j))))
+           j)))))
   ;; True for objects that may not appear as array elements or dictionary values.
   (def- bad-member? ((o Obj)) -> bool (match o ((POp _) t) ((PErr _) t) (_ nil)))
+  ;; The parse failure for such an object o in an array or as a dictionary value.
+  (def- member-err ((o Obj) (in-array bool)) -> Obj
+    (match o
+      ((POp w) (PErr (if in-array (cat "pdf: unexpected keyword in array: " (clip w)) "pdf: invalid dictionary value")))
+      (_ o)))
   ;; Per-object container element cap derived from limits-max-objects (clamped to 4096..262144).
   (def- elem-cap ((lim Limits)) -> i64
     (let ((m (limits-max-objects lim)))
       (cond ((fx< m 4096) 4096) ((fx> m 262144) 262144) (t m))))
-  ;; Explicit heap frame for O(1)-stack container parsing under Wasm32 --wasm-no-tail-call.
+  ;; skip-ws-raw with the two common cases inline: a token after one space, or right at i.
+  (defmacro skip1 (s i n)
+    `(let ((c# (if (fx< ,i ,n) (byte ,s ,i) 0)))
+       (if (fx= c# 32)
+         (let ((e# (if (fx< (fx+ ,i 1) ,n) (byte ,s (fx+ ,i 1)) 0)))
+           (if (and (fx> e# 32) (not (fx= e# 37))) (fx+ ,i 1) (skip-ws-raw ,s ,i ,n)))
+         (if (and (fx> c# 32) (not (fx= c# 37))) ,i (skip-ws-raw ,s ,i ,n)))))
+  ;; An outer container suspended while an inner one is open: an array's elements, or a dictionary's entries and the key
+  ;; that waits for the inner container as its value (newest first).
   (data ParseFrame
     (PFArr (acc (list Obj)))
-    (PFDictKey (acc (list (pair str Obj))))
-    (PFDictVal (key str) (acc (list (pair str Obj)))))
-  ;; Unified self-tail-recursive container parser (phase: 0=read value, 1=deliver val, 2=step top container; uses validated raw scanners).
-  (def- parse-val-loop ((s str) (i i64) (n i64) (depth i64) (max-d i64) (rem i64)
-                        (st (list ParseFrame)) (phase i64) (val Obj) (allow-ref bool)) -> (values Obj i64)
+    (PFDict (key str) (acc (list (pair str Obj)))))
+  ;; One value that is not a container at p, whose first byte is b (a hex string, never "<<").
+  (def- parse-scalar ((s str) (p i64) (n i64) (b i64) (allow-ref bool)) -> (values Obj i64)
     (cond
-      ((fx= phase 0)
-       (let ((p (skip-ws-raw s i n)))
-         (if (fx>= p n) (values (PErr "pdf: unexpected end of data") n)
-           (case (byte s p)
-             ((47) (bind ((o Obj) (q i64)) (parse-name-raw s (fx+ p 1) n)
-                     (parse-val-loop s q n depth max-d rem st 1 o allow-ref)))
-             ((40) (bind ((o Obj) (q i64)) (parse-lit-raw s (fx+ p 1) n)
-                     (parse-val-loop s q n depth max-d rem st 1 o allow-ref)))
-             ((60) (if (and (fx< (fx+ p 1) n) (fx= (byte s (fx+ p 1)) 60))
-                     (if (fx>= depth max-d) (values (PErr "pdf: nesting too deep") p)
-                       (parse-val-loop s (fx+ p 2) n (fx+ depth 1) max-d rem (cons (PFDictKey nil) st) 2 val allow-ref))
-                     (bind ((o Obj) (q i64)) (parse-hex-at s (fx+ p 1) n)
-                       (parse-val-loop s q n depth max-d rem st 1 o allow-ref))))
-             ((91) (if (fx>= depth max-d) (values (PErr "pdf: nesting too deep") p)
-                     (parse-val-loop s (fx+ p 1) n (fx+ depth 1) max-d rem (cons (PFArr nil) st) 2 val allow-ref)))
-             ((41 62 93 123 125) (values (PErr "pdf: unexpected delimiter") p))
-             (else (bind ((o Obj) (q i64)) (parse-atom-mode s p n allow-ref)
-                     (parse-val-loop s q n depth max-d rem st 1 o allow-ref)))))))
-      ((fx= phase 1)
-       (if (null st)
-         (values val i)
-         (match (car st)
-           ((PFArr acc)
-            (match val
-              ((PErr _) (values val i))
-              ((POp w) (values (PErr (cat "pdf: unexpected keyword in array: " (clip w))) i))
-              (_ (parse-val-loop s i n depth max-d rem (cons (PFArr (cons val acc)) (cdr st)) 2 val allow-ref))))
-           ((PFDictVal key acc)
-            (if (bad-member? val)
-              (values (if (err? val) val (PErr "pdf: invalid dictionary value")) i)
-              (parse-val-loop s i n depth max-d rem (cons (PFDictKey (cons (cons key val) acc)) (cdr st)) 2 val allow-ref)))
-           ((PFDictKey _) (values (PErr "pdf: internal parser state") i)))))
-      (t
-       (let ((p (skip-ws-raw s i n)))
-         (match (car st)
-           ((PFArr acc)
-            (cond
-              ((fx>= p n) (values (PErr "pdf: unterminated array") n))
-              ((fx= (byte s p) 93)
-               (parse-val-loop s (fx+ p 1) n (fx- depth 1) max-d rem (cdr st) 1 (PArr (apply vec (reverse acc))) allow-ref))
-              ((fx<= rem 0) (values (PErr "pdf: container exceeds element limit") p))
-              (t (parse-val-loop s p n depth max-d (fx- rem 1) st 0 val allow-ref))))
-           ((PFDictKey acc)
-            (cond
-              ((fx>= p n) (values (PErr "pdf: unterminated dictionary") n))
-              ((and (fx= (byte s p) 62) (fx< (fx+ p 1) n) (fx= (byte s (fx+ p 1)) 62))
-               (parse-val-loop s (fx+ p 2) n (fx- depth 1) max-d rem (cdr st) 1 (PDict (reverse acc)) allow-ref))
-              ((not (fx= (byte s p) 47)) (values (PErr "pdf: dictionary key is not a name") p))
-              ((fx<= rem 0) (values (PErr "pdf: container exceeds element limit") p))
-              (t (bind ((k Obj) (q i64)) (parse-name-raw s (fx+ p 1) n)
-                   (parse-val-loop s q n depth max-d (fx- rem 1) (cons (PFDictVal (obj-name k) acc) (cdr st)) 0 val allow-ref)))))
-           ((PFDictVal _ _) (values (PErr "pdf: internal parser state") p)))))))
+      ((fx= b 47) (parse-name-raw s (fx+ p 1) n))
+      ((and (fx>= b 48) (fx<= b 57)) (parse-uint-scan s p (fx+ p 1) n (fx- b 48) allow-ref))
+      ((fx= b 40) (parse-lit-raw s (fx+ p 1) n))
+      ((fx= b 60) (parse-hex-at s (fx+ p 1) n))
+      (t (parse-atom s p n b))))
+  ;; Start of the run of digits that ends just before p.
+  (def- digits-start ((s str) (p i64)) -> i64
+    (if (and (fx> p 0) (fx>= (byte s (fx- p 1)) 48) (fx<= (byte s (fx- p 1)) 57)) (digits-start s (fx- p 1)) p))
+  ;; White-space byte that may separate two tokens of num-run (SP, LF or CR).
+  (defmacro sep? (b) `(or (fx= ,b 32) (fx= ,b 10) (fx= ,b 13)))
+  ;; Reads array elements that are unsigned integers and references with one white-space byte between tokens, so that no
+  ;; integer is read twice to look for "G R". v is the integer whose digits end at p and a the one before it when it may still
+  ;; be the object number of a reference, else -1. Returns the elements, the offset past them and the element budget left. At
+  ;; any other spacing, a leading zero or an eleventh digit a lone v is finished by parse-uint-scan from where its digits
+  ;; stop, while a goes back to the caller (and v with it, unless a point shows that v is a real).
+  (def- num-run ((s str) (p i64) (n i64) (xs (list Obj)) (rem i64) (a i64) (v i64)) -> (values (list Obj) i64 i64)
+    (let ((b (if (fx< p n) (byte s p) 0)))
+      (if (and (fx>= b 48) (fx<= b 57) (fx> v 0) (fx< v 1000000000)) (num-run s (fx+ p 1) n xs rem a (fx+ (fx* v 10) (fx- b 48)))
+        (let* ((c (if (and (sep? b) (fx< (fx+ p 1) n)) (byte s (fx+ p 1)) 0)) (dig (and (fx>= c 48) (fx<= c 57))))
+          (cond
+            ((and dig (fx> rem 2))
+             (num-run s (fx+ p 2) n (if (fx< a 0) xs (cons (PInt a) xs)) (if (fx< a 0) rem (fx- rem 1)) v (fx- c 48)))
+            ((and (fx= c 82) (fx>= a 0) (fx< (fx+ p 2) n) (not (regular? (byte s (fx+ p 2)))))
+             (let* ((q (fx+ p 2)) (ys (cons (PRef a v) xs)) (e (if (and (fx< (fx+ q 1) n) (sep? (byte s q))) (fx- (byte s (fx+ q 1)) 48) -1)))
+               (if (and (fx>= e 0) (fx<= e 9) (fx> rem 3)) (num-run s (fx+ q 2) n ys (fx- rem 1) -1 e) (values ys q (fx- rem 1)))))
+            ;; Before "]" or a token of another kind both integers are plain; before a point only a is.
+            ((and (fx> rem 1) (or (fx= b 93) (and (fx> c 32) (not dig) (not (fx= c 37)) (not (fx= c 82)))))
+             (if (fx< a 0) (values (cons (PInt v) xs) p (fx- rem 1)) (values (cons (PInt v) (cons (PInt a) xs)) p (fx- rem 2))))
+            (t (let ((q (digits-start s p)))
+                 (cond ((fx< a 0) (bind ((o Obj) (e i64)) (parse-uint-scan s q p n v t) (values (cons o xs) e (fx- rem 1))))
+                       ((fx= b 46) (values (cons (PInt a) xs) q (fx- rem 1)))
+                       (t (values xs (digits-start s (fx- q 1)) rem))))))))))
+  ;; Container parser, one self-recursive loop (O(1) stack without tail calls). The innermost open container lives in the
+  ;; arguments, so an element costs one cell; only nesting allocates a frame on st. mode is 0 in an array (elements xs), 1
+  ;; at a dictionary key and 2 at the value of key (entries kv); room is how many more levels may open, rem how many elements.
+  (def- parse-val-loop ((s str) (i i64) (n i64) (mode i64) (room i64) (rem i64) (allow-ref bool)
+                        (key str) (xs (list Obj)) (kv (list (pair str Obj))) (st (list ParseFrame))) -> (values Obj i64)
+    (let* ((p (skip1 s i n)) (b (if (fx< p n) (byte s p) -1)))
+      (cond
+        ((fx< b 0) (values (PErr (case mode ((0) "pdf: unterminated array") ((1) "pdf: unterminated dictionary") (else "pdf: unexpected end of data"))) n))
+        ((if (fx= mode 0) (fx= b 93) (and (fx= mode 1) (fx= b 62) (fx< (fx+ p 1) n) (fx= (byte s (fx+ p 1)) 62)))
+         (let ((v (if (fx= mode 0) (PArr (apply vec (reverse xs))) (PDict (reverse kv)))) (q (fx+ p (fx+ mode 1))))
+           (if (null st) (values v q)
+             (match (car st)
+               ((PFArr acc) (parse-val-loop s q n 0 (fx+ room 1) rem allow-ref key (cons v acc) nil (cdr st)))
+               ((PFDict k acc) (parse-val-loop s q n 1 (fx+ room 1) rem allow-ref k nil (cons (cons k v) acc) (cdr st)))))))
+        ((and (fx= mode 1) (not (fx= b 47))) (values (PErr "pdf: dictionary key is not a name") p))
+        ((and (fx< mode 2) (fx<= rem 0)) (values (PErr "pdf: container exceeds element limit") p))
+        ((fx= mode 1)
+         (bind ((k str) (q i64)) (name-body s (fx+ p 1) n)
+           (parse-val-loop s q n 2 room (fx- rem 1) allow-ref k nil kv st)))
+        ((or (fx= b 91) (and (fx= b 60) (fx< (fx+ p 1) n) (fx= (byte s (fx+ p 1)) 60)))
+         (if (fx<= room 0) (values (PErr "pdf: nesting too deep") p)
+           (let ((inner (if (fx= b 91) 0 1)))
+             (parse-val-loop s (fx+ p (fx+ inner 1)) n inner (fx- room 1) (if (fx= mode 0) (fx- rem 1) rem) allow-ref ""
+                             nil nil (cons (if (fx= mode 0) (PFArr xs) (PFDict key kv)) st)))))
+        (t
+         (bind ((ys (list Obj)) (r i64) (left i64))
+               (if (and (fx= mode 0) allow-ref (fx>= b 48) (fx<= b 57)) (num-run s (fx+ p 1) n xs rem -1 (fx- b 48)) (values xs p rem))
+           (if (fx> r p) (parse-val-loop s r n 0 room left allow-ref key ys nil st)
+             (bind ((o Obj) (q i64)) (parse-scalar s p n b allow-ref)
+               (cond
+                 ;; Names and digits (bytes 47..57) always parse to a member.
+                 ((and (or (fx< b 47) (fx> b 57)) (bad-member? o)) (values (member-err o (fx= mode 0)) q))
+                 ((fx= mode 0) (parse-val-loop s q n 0 room (fx- rem 1) allow-ref key (cons o xs) nil st))
+                 (t (parse-val-loop s q n 1 room rem allow-ref key nil (cons (cons key o) kv) st))))))))))
+  ;; Opens the container at p ("[" or "<<") at nesting depth depth.
+  (def- parse-container ((s str) (p i64) (n i64) (depth i64) (lim Limits) (allow-ref bool)) -> (values Obj i64)
+    (let ((room (fx- (limits-max-depth lim) depth)) (mode (if (fx= (byte s p) 91) 0 1)))
+      (if (fx<= room 0) (values (PErr "pdf: nesting too deep") p)
+        (parse-val-loop s (fx+ p (fx+ mode 1)) n mode (fx- room 1) (elem-cap lim) allow-ref "" nil nil nil))))
   ;; Parses one object (allow-ref=t) or content-stream object (allow-ref=nil, direct zero-hop dispatch without double c1 load).
   (def parse-value ((s str) (i i64) (n i64) (depth i64) (lim Limits)) -> (values Obj i64) (parse-value-mode s i n depth lim t))
   (def parse-content-value ((s str) (i i64) (n i64) (depth i64) (lim Limits)) -> (values Obj i64)
@@ -523,11 +551,18 @@
                        (cond ((or (fx= c1 32) (fx= c1 10)) (values (PInt d0) i1))
                              ((fx= c1 46) (parse-cfrac-fast s i (fx+ i 2) lim-n d0))
                              ((and (fx>= c1 48) (fx<= c1 57)) (parse-cnum2-fast s i (fx+ i 2) lim-n (fx+ (fx* d0 10) (fx- c1 48))))
-                             (t (parse-num-scan s i i1 lim-n d0 0)))))))
+                             (t (parse-uint-scan s i i1 lim-n d0 nil)))))))
                 ((fx= b 40) (parse-lit-raw s (fx+ i 1) lim-n))
                 ((fx= b 47) (parse-name-raw s (fx+ i 1) lim-n))
-                ((fx= b 45) (parse-num-scan s i (fx+ i 1) lim-n 0 3))
-                (t (parse-value-mode s i lim-n depth lim nil)))))))
+                ((fx= b 45) (parse-num-scan s i (fx+ i 1) lim-n 0 t))
+                (t (parse-content-word s i lim-n depth lim b)))))))
+  ;; parse-content-value for any other first byte b: a one- or two-byte token that starts with a letter is always an operator,
+  ;; never true, false or null. The unreachable self-call keeps this out of the number path's frame.
+  (def- parse-content-word ((s str) (i i64) (n i64) (depth i64) (lim Limits) (b i64)) -> (values Obj i64)
+    (if (fx< b 0) (parse-content-word s i n depth lim b)
+      (let ((j (if (and (fx>= (fxor b 32) 97) (fx<= (fxor b 32) 122)) (scan-reg-raw s i n) (fx+ i 3))))
+        (if (fx<= (fx- j i) 2) (values (POp (intern-op-str s i j)) j)
+          (parse-value-mode s i n depth lim nil)))))
   ;; Fast content-stream decimal tail right after '.' at q (allow-ref=nil): inline 1..3 fractional digits followed by SP/LF.
   (def- parse-cfrac-fast ((s str) (p i64) (q i64) (n i64) (iv i64)) -> (values Obj i64)
     (if (fx>= (fx+ q 1) n) (parse-frac-scan s p q n iv 64)
@@ -552,8 +587,8 @@
                  (if (fx>= p3 n) (values (PInt v3) p3)
                    (let ((c3 (byte s p3)))
                      (cond ((or (fx= c3 32) (fx= c3 10)) (values (PInt v3) p3))
-                           ((fx= c3 46) (parse-cfrac-fast s p (fx+ p3 1) n v3)) (t (parse-num-scan s p p3 n v3 0)))))))
-              (t (parse-num-scan s p p2 n v2 0))))))
+                           ((fx= c3 46) (parse-cfrac-fast s p (fx+ p3 1) n v3)) (t (parse-uint-scan s p p3 n v3 nil)))))))
+              (t (parse-uint-scan s p p2 n v2 nil))))))
   ;; Shared top-level value parser parameterized by allow-ref (guards negative i, clamps n, avoids double byte load).
   (def- parse-value-mode ((s str) (i i64) (n i64) (depth i64) (lim Limits) (allow-ref bool)) -> (values Obj i64)
     (let* ((slen (len s)) (lim-n (if (fx> n slen) slen n)))
@@ -561,18 +596,9 @@
         (let ((p (if (and (fx< i lim-n) (let ((b0 (byte s i))) (and (fx> b0 32) (not (fx= b0 37))))) i (skip-ws-raw s i lim-n))))
           (if (fx>= p lim-n) (values (PErr "pdf: unexpected end of data") lim-n)
             (let ((b (byte s p)))
-              (cond
-                ((and (fx>= b 48) (fx<= b 57)) (parse-num-scan s p (fx+ p 1) lim-n (fx- b 48) (if allow-ref 4 0)))
-                ((or (fx= b 45) (fx= b 43) (fx= b 46)) (parse-num-at s p lim-n b allow-ref))
-                ((fx= b 47) (parse-name-raw s (fx+ p 1) lim-n))
-                ((fx= b 40) (parse-lit-raw s (fx+ p 1) lim-n))
-                ((fx= b 60)
-                 (if (and (fx< (fx+ p 1) lim-n) (fx= (byte s (fx+ p 1)) 60))
-                   (parse-val-loop s p lim-n depth (limits-max-depth lim) (elem-cap lim) nil 0 (PNull) allow-ref)
-                   (parse-hex-at s (fx+ p 1) lim-n)))
-                ((fx= b 91) (parse-val-loop s p lim-n depth (limits-max-depth lim) (elem-cap lim) nil 0 (PNull) allow-ref))
-                ((or (fx= b 41) (fx= b 62) (fx= b 93) (fx= b 123) (fx= b 125)) (values (PErr "pdf: unexpected delimiter") p))
-                (t (parse-atom-mode s p lim-n allow-ref)))))))))
+              (if (or (fx= b 91) (and (fx= b 60) (fx< (fx+ p 1) lim-n) (fx= (byte s (fx+ p 1)) 60)))
+                (parse-container s p lim-n depth lim allow-ref)
+                (parse-scalar s p lim-n b allow-ref))))))))
   ;; Parses exactly one object from a whole string (trailing whitespace and comments allowed).
   (def parse-object ((s str)) -> (r/Result Obj str)
     (bind ((o Obj) (p i64)) (parse-value s 0 (len s) 0 (default-limits))
@@ -582,12 +608,13 @@
         (_ (if (fx< (skip-ws s p (len s)) (len s)) (r/Err "pdf: trailing data after object") (r/Ok o))))))
   ;; Dictionary lookup and numeric/name coercion helpers (without resolving indirect references).
   (def- clip ((w str)) -> str (if (fx> (len w) 32) (cat (sub w 0 32) "...") w))
-  (def- kv-find ((kv (list (pair str Obj))) (key str)) -> (? Obj)
-    (cond ((null kv) nil) ((equal (car (car kv)) key) (cdr (car kv))) (t (kv-find (cdr kv) key))))
-  ;; Association-list entries of a dictionary or stream; unreachable (fx< 1 0) self-call blocks multi-site inlining.
-  (def- entries ((o Obj)) -> (list (pair str Obj))
-    (if (fx< 1 0) (entries o) (match o ((PDict kv) kv) ((PStream kv _) kv) (_ nil))))
-  (def dict-get ((o Obj) (key str)) -> (? Obj) (kv-find (entries o) key))
+  ;; Value of the first entry of kv whose key is key (n bytes long), or nil; other lengths are skipped without a compare.
+  (def- kv-find ((kv (list (pair str Obj))) (key str) (n i64)) -> (? Obj)
+    (if (null kv) nil
+      (let ((k (car (car kv)))) (if (and (fx= (len k) n) (equal k key)) (cdr (car kv)) (kv-find (cdr kv) key n)))))
+  ;; The value of key in a dictionary or stream (first occurrence), or nil.
+  (def dict-get ((o Obj) (key str)) -> (? Obj)
+    (match o ((PDict kv) (kv-find kv key (len key))) ((PStream kv _) (kv-find kv key (len key))) (_ nil)))
   ;; Looks up key in o (returning PNull when absent); unreachable (fx< (len key) 0) self-call blocks multi-site inlining.
   (def dict-get-or-null ((o Obj) (key str)) -> Obj
     (if (fx< (len key) 0) (dict-get-or-null o key)
@@ -717,14 +744,16 @@
   (def- name-into ((sb !strbuf) (s str) (i i64)) -> !strbuf (name-into-n sb s i (len s)))
   ;; The escaped form of a name, including the leading slash.
   (def escape-name ((s str)) -> str (strbuf-to-str (name-into (strbuf-push-byte! (strbuf-new (fx+ (len s) 8)) 47) s 0)))
-  ;; End of the run of bytes at or after i that need no escape (anything >= 32 except '(', ')', '\\'; fuses '(' & ')' via w|1==41).
+  ;; End of the run of bytes at or after i that need no escape (anything >= 32 except '(', ')', '\\'). A lane of the mask is
+  ;; set for a byte below 32, one that is 0 or 1 after xor with '(', and a backslash; a subtraction only borrows out of a lane
+  ;; that is a hit itself, so the first hit is exact.
   (def- plain-end ((s str) (i i64) (n i64)) -> i64
     (cond
       ((fx<= (fx+ i 8) n)
-       (let* ((w (bytes-u64-at s i))
-              (h (scan/swar8-u64 128))
-              (lt32 (u64-and (u64-and (u64-not (u64- (u64-or w h) (scan/swar8-u64 32))) (u64-not w)) h))
-              (spec (u64-or lt32 (u64-and (u64-or (hz8 (u64-or w (scan/swar8-u64 1)) 41) (hz8 w 92)) h))))
+       (let* ((w (bytes-u64-at s i)) (x (u64-xor w (scan/swar8-u64 40)))
+              (spec (u64-and (u64-or (u64-and (u64- w (scan/swar8-u64 32)) (u64-not w))
+                                     (u64-or (u64-and (u64- x (scan/swar8-u64 2)) (u64-not x)) (hz8 w 92)))
+                             (scan/swar8-u64 128))))
          (if (u64= spec (u64-or 0 0)) (plain-end s (fx+ i 8) n) (fx+ i (scan/swar8-hit spec)))))
       ((and (fx< i n) (let ((b (byte s i))) (and (fx>= b 32) (not (fx= b 40)) (not (fx= b 41)) (not (fx= b 92)))))
        (plain-end s (fx+ i 1) n))

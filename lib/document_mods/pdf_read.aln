@@ -978,10 +978,11 @@
   (def- mres ((d Doc) (m (map i64 po/Obj)) (o po/Obj) (k i64)) -> (values po/Obj (map i64 po/Obj))
     (match o
       ((po/PRef num _)
-       (cond ((has m num) (values (get-or m num (po/PNull)) m))
+       (let ((hit (get m num))) (cond
+             ((not (null hit)) (values hit m))
              ((fx> k 32) (values (perr "pdf: reference chain too long") m))
              (t (bind ((v po/Obj) (m2 (map i64 po/Obj))) (mres d m (load-as d num t) (fx+ k 1))
-                  (values v (put m2 num v))))))
+                  (values v (put m2 num v)))))))
       ((po/PStream kv _) (values (po/PDict kv) m))
       (_ (values o m))))
 
@@ -995,8 +996,10 @@
   ;; Collects the resolved numbers of xs from element i on.
   (def- rect-loop ((d Doc) (m (map i64 po/Obj)) (xs (vec po/Obj)) (i i64) (acc (list f64))) -> (values (vec f64) (map i64 po/Obj))
     (if (fx>= i (len xs)) (values (apply vec (reverse acc)) m)
-      (bind ((v po/Obj) (m1 (map i64 po/Obj))) (mres d m (at xs i) 0)
-        (rect-loop d m1 xs (fx+ i 1) (cons (po/obj-num v 0.0) acc)))))
+      (let ((e (at xs i)))
+        (if (fx< (ref-num e) 0) (rect-loop d m xs (fx+ i 1) (cons (po/obj-num e 0.0) acc))
+          (bind ((v po/Obj) (m1 (map i64 po/Obj))) (mres d m e 0)
+            (rect-loop d m1 xs (fx+ i 1) (cons (po/obj-num v 0.0) acc)))))))
 
   ;; Memoized destination page (at most 8 nested /D dictionaries) using lazy O(1) page-index state pi.
   (def- dest-m ((d Doc) (ps (vec Page)) (pi PageIdx) (m (map i64 po/Obj)) (dest po/Obj) (k i64))
@@ -1011,9 +1014,9 @@
   ;; Resolves an annotation's /A action into a compact (URI . GoTo-D) summary cached at negative keys in m so large shared action dicts scan once.
   (def- action-summary-m ((d Doc) (m (map i64 po/Obj)) (araw (? po/Obj))) -> (values str po/Obj (map i64 po/Obj))
     (if (null araw) (values "" (po/PNull) m)
-      (let ((anum (ref-num araw)) (ak (fx- -1 (ref-num araw))))
-        (if (and (fx>= anum 0) (has m ak))
-          (match (get-or m ak (po/PNull))
+      (let* ((anum (ref-num araw)) (ak (fx- -1 anum)) (hit (if (fx>= anum 0) (get m ak) nil)))
+        (if (not (null hit))
+          (match hit
             ((po/PStream kv u) (values u (if (null kv) (po/PNull) (cdr (car kv))) m))
             (_ (values "" (po/PNull) m)))
           (bind ((act po/Obj) (m1 (map i64 po/Obj))) (mres d m araw 0)
@@ -1023,14 +1026,31 @@
                      (m3 (if (fx>= anum 0) (put m2 ak (po/PStream (list (cons "D" gd)) us)) m2)))
                 (values us gd m3))))))))
 
-  ;; Builds one Annot record from resolved dictionary a, memoizing indirect /A, /URI, /Rect and /Dest objects in m.
-  (def- build-annot-m ((d Doc) (ps (vec Page)) (pi PageIdx) (m (map i64 po/Obj)) (a po/Obj))
+  ;; Annotation entry read by annot-keys: 1 /A, 2 /Rect, 3 /Dest, 4 /Subtype, 0 any other key.
+  (def- annot-key ((k str)) -> i64
+    (case (len k) ((1) (if (fx= (byte k 0) 65) 1 0)) ((4) (cond ((equal k "Rect") 2) ((equal k "Dest") 3) (t 0))) ((7) (if (equal k "Subtype") 4 0)) (else 0)))
+
+  ;; The /A, /Rect, /Dest and /Subtype values of the annotation entries kv in one pass (nil when absent; the first of a
+  ;; repeated key counts).
+  (def- annot-keys ((kv (list (pair str po/Obj))) (act (? po/Obj)) (rect (? po/Obj)) (dest (? po/Obj)) (sub-type (? po/Obj)))
+      -> (values (? po/Obj) (? po/Obj) (? po/Obj) (? po/Obj))
+    (if (null kv) (values act rect dest sub-type)
+      (let ((k (annot-key (car (car kv)))) (v (cdr (car kv))) (rest (cdr kv)))
+        (cond ((and (fx= k 1) (null act)) (annot-keys rest v rect dest sub-type))
+              ((and (fx= k 2) (null rect)) (annot-keys rest act v dest sub-type))
+              ((and (fx= k 3) (null dest)) (annot-keys rest act rect v sub-type))
+              ((and (fx= k 4) (null sub-type)) (annot-keys rest act rect dest v))
+              (t (annot-keys rest act rect dest sub-type))))))
+
+  ;; Builds one Annot record from the entries kv of an annotation, memoizing indirect /A, /URI, /Rect and /Dest objects in m.
+  (def- build-annot-m ((d Doc) (ps (vec Page)) (pi PageIdx) (m (map i64 po/Obj)) (kv (list (pair str po/Obj))))
       -> (values Annot PageIdx (map i64 po/Obj))
-    (bind ((us str) (gd po/Obj) (m1 (map i64 po/Obj))) (action-summary-m d m (po/dict-get a "A"))
-      (bind ((rc (vec f64)) (m2 (map i64 po/Obj))) (rect-m d m1 (po/dict-get-or-null a "Rect"))
-        (let ((dst (let ((dv (po/dict-get a "Dest"))) (if (null dv) gd dv))))
-          (bind ((dp i64) (pi2 PageIdx) (m3 (map i64 po/Obj))) (dest-m d ps pi m2 dst 0)
-            (values (make-annot (po/dict-name a "Subtype" "") rc us dp) pi2 m3))))))
+    (bind ((act (? po/Obj)) (rect (? po/Obj)) (dest (? po/Obj)) (sub-type (? po/Obj))) (annot-keys kv nil nil nil nil)
+      (bind ((us str) (gd po/Obj) (m1 (map i64 po/Obj))) (action-summary-m d m act)
+        (bind ((rc (vec f64)) (m2 (map i64 po/Obj))) (if (null rect) (values (vec 0.0 0.0 0.0 0.0) m1) (rect-m d m1 rect))
+          (bind ((dp i64) (pi2 PageIdx) (m3 (map i64 po/Obj)))
+                (match (if (null dest) gd dest) ((po/PNull) (values -1 pi m2)) (dst (dest-m d ps pi m2 dst 0)))
+            (values (make-annot (if (null sub-type) "" (po/obj-name sub-type)) rc us dp) pi2 m3))))))
 
   ;; Scans a page's /Annots under budget n: every visited entry is charged, an entry reference already resolved is skipped, and every indirect object resolves at most once per document through the memo carried by prev.
   (def page-annots-scan ((d Doc) (ps (vec Page)) (p Page) (n i64) (prev AnnotScan)) -> AnnotScan
@@ -1054,8 +1074,8 @@
           (scan-loop d ps pi xs (fx+ i 1) stop m acc)
           (bind ((a po/Obj) (m1 (map i64 po/Obj))) (mres d m e 0)
             (match a
-              ((po/PDict _)
-               (bind ((ann Annot) (pi2 PageIdx) (m2 (map i64 po/Obj))) (build-annot-m d ps pi m1 a)
+              ((po/PDict kv)
+               (bind ((ann Annot) (pi2 PageIdx) (m2 (map i64 po/Obj))) (build-annot-m d ps pi m1 kv)
                  (scan-loop d ps pi2 xs (fx+ i 1) stop m2 (cons ann acc))))
               (_ (scan-loop d ps pi xs (fx+ i 1) stop m1 acc))))))))
 
@@ -1089,9 +1109,8 @@
       (match act-raw
         ((po/PNull) (values "" m am))
         ((po/PRef anum _)
-         (if (has am anum)
-           (values (get-or am anum "") m am)
-           (bind ((us str) (m1 (map i64 po/Obj))) (action-uri d m act-raw) (values us m1 (put am anum us)))))
+         (let ((hit (get am anum))) (if (not (null hit)) (values hit m am)
+           (bind ((us str) (m1 (map i64 po/Obj))) (action-uri d m act-raw) (values us m1 (put am anum us))))))
         (_ (bind ((us str) (m1 (map i64 po/Obj))) (action-uri d m act-raw) (values us m1 am))))))
 
   ;; Entry loop of page-link-uris-scan over xs[i, stop), collecting at most max-links non-empty /URI strings.
@@ -1113,8 +1132,8 @@
     (if (or (fx>= i (len xs)) (fx>= i cap)) (reverse acc)
       (bind ((a po/Obj) (m1 (map i64 po/Obj))) (mres d m (at xs i) 0)
         (match a
-          ((po/PDict _)
-           (bind ((ann Annot) (pi2 PageIdx) (m2 (map i64 po/Obj))) (build-annot-m d ps pi m1 a)
+          ((po/PDict kv)
+           (bind ((ann Annot) (pi2 PageIdx) (m2 (map i64 po/Obj))) (build-annot-m d ps pi m1 kv)
              (annots-loop d ps pi2 xs (fx+ i 1) cap m2 (cons ann acc))))
           (_ (annots-loop d ps pi xs (fx+ i 1) cap m1 acc))))))
 

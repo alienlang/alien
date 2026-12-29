@@ -157,6 +157,17 @@
   (def- hex-run ((s str) (i i64) (k i64) (acc i64)) -> i64
     (if (fx<= k 0) acc (hex-run s (fx+ i 1) (fx- k 1) (fxor (fxshl acc 4) (po/hex-val (byte s i))))))
 
+  ;; The value of the token "<HHHH>" whose "<" is at q, or negative for a token of any other shape. The four digits are
+  ;; checked and converted in one word (d: 0..9, c: a letter folded to lower case; no lane carries into the next).
+  (def- hex4-at ((s str) (q i64) (n i64)) -> i64
+    (if (or (fx> 6 (fx- n q)) (not (fx= (byte s (fx+ q 5)) 62))) -1
+      (let* ((w (bytes-u32be-at s (fx+ q 1))) (d (fxand w 2139062143)) (c (fxor d 538976288))
+             (ok (fxor (fxxor (fx+ d 1347440720) (fx+ d 1179010630)) (fxxor (fx+ c 522133279) (fx+ c 421075225))))
+             (v (fx+ (fxand w 252645135) (fx* 9 (fxand (fxshr w 6) 16843009)))))
+        (if (fx= (fxand (fxand ok (fxxor w 4294967295)) 2155905152) 2155905152)
+          (fxor (fxor (fxand (fxshr v 12) 61440) (fxand (fxshr v 8) 3840)) (fxor (fxand (fxshr v 4) 240) (fxand v 15)))
+          -1))))
+
   ;; Reads the next CMap token, skipping names/numbers/dicts with zero substring allocation on keywords. '[' lists
   ;; at most 256 entries through cmap-arr (so arrays of 0..256 entries behave exactly like main, with zero extra
   ;; cost); a 257th entry yields CArrMore carrying those 256 entries and the exact offset of the 257th, so the
@@ -166,7 +177,7 @@
       (cond
         ((fx>= q n) (values (CEnd) n))
         ((and (fx= (byte s q) 60) (fx< (fx+ q 1) n) (not (fx= (byte s (fx+ q 1)) 60)))
-         (let ((c (if (and (fx<= 6 (fx- n q)) (fx= (byte s (fx+ q 5)) 62)) (hex-run s (fx+ q 1) 4 0) -1)))
+         (let ((c (hex4-at s q n)))
            (if (fx>= c 0) (values (CCode c) (fx+ q 6))
              (bind ((o po/Obj) (q2 i64)) (po/parse-hex-at s (fx+ q 1) n)
                (match o ((po/PStr v) (values (CHex v) q2)) (_ (values (CKw 0) (fx+ q 1))))))))
@@ -190,10 +201,13 @@
            ((fx<= rem 0) (cmap-arr s (bfarr-skip-hex s (fx+ q 1) n) 0 acc lst))
            ((fx<= lst 0) (cons (CArrMore (reverse acc)) q))
            (t
-            (bind ((o po/Obj) (q2 i64)) (po/parse-hex-at s (fx+ q 1) n)
-              (match o
-                ((po/PStr v) (cmap-arr s q2 (fx- rem 1) (cons v acc) (fx- lst 1)))
-                (_ (cmap-arr s q2 rem acc lst)))))))
+            (let ((c (hex4-at s q n)))
+              (if (fx>= c 0)
+                (cmap-arr s (fx+ q 6) (fx- rem 1) (cons (cat (bytes-byte (fxshr c 8)) (bytes-byte (fxand c 255))) acc) (fx- lst 1))
+                (bind ((o po/Obj) (q2 i64)) (po/parse-hex-at s (fx+ q 1) n)
+                  (match o
+                    ((po/PStr v) (cmap-arr s q2 (fx- rem 1) (cons v acc) (fx- lst 1)))
+                    (_ (cmap-arr s q2 rem acc lst)))))))))
         (t (cmap-arr s (fx+ q 1) rem acc lst)))))
 
   ;; Maps the codes [a, stop) to consecutive bfrange destinations: the code points from c on, wrapped to 16 bits, for a
@@ -709,20 +723,22 @@
         ((and (font-ascii-id f) (fx<= n lim) (fx= (scan-printable s 0 n) n)) s)
         (t (dec1 (font-dec f) (font-ascii-id f) s 0 (sb-chunk n) nil lim)))))
 
+  ;; Length of a table string through a typed parameter, which keeps the generic length call out of dec1.
+  (def- str-len ((v str)) -> i64 (len v))
+
   ;; Simple-font decode loop: strict <= 4 KiB !strbuf chunks + 8B SWAR printable ASCII bulk copies (O(n) sandbox mode-2).
   (def- dec1 ((tb (vec str)) (aid bool) (s str) (i i64) (sb !strbuf) (chunks (list str)) (rem i64)) -> (? str)
     (let ((n (len s)) (sbl (strbuf-len sb)))
       (if (fx>= i n)
         (finish-chunks sb chunks)
-        (let* ((room (fx- 4096 sbl))
-               (end (if (fx> (fx- n i) room) (fx+ i room) n))
-               (p (if (and aid (fx> room 0)) (scan-printable s i end) i)))
+        (let ((p (if (and aid (fx< sbl 4096)) (scan-printable s i (if (fx> (fx- n i) (fx- 4096 sbl)) (fx+ i (fx- 4096 sbl)) n)) i)))
           (if (fx> p i)
             (if (fx> (fx- p i) (fx- rem sbl)) nil (dec1 tb aid s p (strbuf-push-slice! sb s i p) chunks rem))
-            (let* ((v (at tb (byte s i))) (vl (len v)) (nlen (fx+ sbl vl)))
+            (let* ((v (at tb (byte s i))) (vl (str-len v)) (nlen (fx+ sbl vl)))
               (cond
                 ((fx> nlen rem) nil)
-                ((fx<= nlen 4096) (dec1 tb aid s (fx+ i 1) (strbuf-push-str! sb v) chunks rem))
+                ((fx<= nlen 4096)
+                 (dec1 tb aid s (fx+ i 1) (if (fx= vl 1) (strbuf-push-byte! sb (byte v 0)) (strbuf-push-str! sb v)) chunks rem))
                 ((fx> sbl 0) (dec1 tb aid s i (sb-chunk (fx- n i)) (cons (strbuf-to-str sb) chunks) (fx- rem sbl)))
                 (t (dec1 tb aid s (fx+ i 1) sb (cons v chunks) (fx- rem vl))))))))))
 
