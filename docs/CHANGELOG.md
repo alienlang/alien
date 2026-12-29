@@ -61,6 +61,8 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   `dlsym` doesn't find a function, and a `calloc` during a lookup gets a block of its own size or fails. As in the C version,
   the DW-GPU gate doesn't intercept `free` or `realloc` on such a block, so `dlsym` must not pass one to them. The diffusion
   audit takes its blocks back.
+- `--verify-ir` accepts a leaf that reads the CPU flags (`x64-rdflags`) and passes them on while a caller keeps a static address in its
+  frame. It took the flags for that address and refused the K4 density guest. A static address that is read back is still refused.
 - The AlienDB guide says that `db.storage` can't take a checkpoint of more than 64 MiB, which can be 15 MiB of text in
   small rows, and that such a database doesn't open again after a crash in the middle of a WAL write. It shows how to
   read the complete transactions from it. The database design points to the known problems of change streams and
