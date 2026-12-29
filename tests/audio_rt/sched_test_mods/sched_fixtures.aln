@@ -1,0 +1,120 @@
+;;; tests/audio_rt/sched_test_mods/sched_fixtures.aln -- shared fixtures and validation helpers for sched_test.aln.
+
+(module sched_test_mods.sched_fixtures
+  (export reg bare-step frame variant variant-of badp viol-has same32 same32-list rich-program letf ld0 fstep multi)
+  (import audio_rt.ir :as ir)
+  (import audio_rt.f32_exact :as fe)
+  (import audio_rt.eval :as ev)
+  (import audio_rt.sched :as sc)
+  (import audio_rt_test_helpers :only (any-has))
+
+  ;; A 16-byte-aligned region, which is the alignment every fixture here uses.
+  (def reg ((nm str) (e ir/Elem) (n i64) (k ir/RKind) (owner str)) -> ir/Region (ir/make-region nm e n 16 k owner))
+
+  ;; Small single-step kernel for recurrence and event-kind validation.
+  (def bare-step ((nm str) (n i64) (inputs (list sc/Wire)) (co i64) (work i64) (kind ir/StepKind)
+                   (rs (list ir/Region)) (body (list ir/Stmt))) -> sc/Program
+    (let ((ci (len inputs)))
+      (sc/program-build
+        (ir/make-kernel nm n ci co (list 48000) 4 4 2 nil work rs (list (ir/make-step "n" kind ci co body)))
+        0 nil nil nil nil (list inputs) (if (fx= co 0) nil (list (sc/WireOut 0 0))) nil nil nil)))
+
+  ;; An eight-frame kernel with one frame step "n", nin inputs, and one output wired to output 0.
+  (def frame ((nm str) (nin i64) (rs (list ir/Region)) (ss (list ir/Stmt))) -> sc/Program
+    (bare-step nm 8 (if (fx= nin 0) nil (list (sc/WireIn 0))) 1 20000 (ir/SKFrame) rs ss))
+
+  ;; Copy a program with zero latency and no custom events, replacing the fields a mutant names.
+  (def variant ((p sc/Program) (k ir/Kernel) (params (list sc/ParamSpec)) (banks (list sc/BankSpec))
+                 (wires (list (list sc/Wire))) (io-out str) (bufs (list (pair i64 (list str))))) -> sc/Program
+    (sc/make-program k (sc/program-layout p) 0 params (sc/program-tables p) banks (sc/program-delays p) wires
+                     (sc/program-out-wires p) (sc/program-resets p) (sc/program-consts p) nil (sc/program-io-in p) io-out
+                     (sc/program-ring p) (sc/program-event-stage p) (sc/program-stats p) (sc/program-sched p) bufs))
+
+  ;; Copy a program while keeping its output region and block buffers.
+  (def variant-of ((p sc/Program) (k ir/Kernel) (params (list sc/ParamSpec)) (banks (list sc/BankSpec))
+                    (wires (list (list sc/Wire)))) -> sc/Program
+    (variant p k params banks wires (sc/program-io-out p) (sc/program-block-bufs p)))
+
+  ;; True when validation rejects a program.
+  (def badp ((p sc/Program)) -> bool (not (null (sc/program-violations p))))
+
+  ;; True when validation rejects a program for the named reason.
+  (def viol-has ((p sc/Program) (txt str)) -> bool (any-has (sc/program-violations p) txt))
+
+  ;; True when two f32 values (as f64) have identical binary32 bit patterns.
+  (def same32 ((a f64) (b f64)) -> bool (fx= (fe/f32-bits a) (fe/f32-bits b)))
+
+  ;; True when two lists of f32 values match bit for bit.
+  (def same32-list ((xs (list f64)) (ys (list f64))) -> bool
+    (cond ((and (null xs) (null ys)) t)
+          ((or (null xs) (null ys)) nil)
+          (t (and (same32 (car xs) (car ys)) (same32-list (cdr xs) (cdr ys))))))
+
+  ;; Build a rich test Program with 2 params, 1 mirrored table, 1 biquad bank (non-identity log_to_phys),
+  ;; 1 delay line, 1 frame step, 1 block step (B=4, guarded accumulator), and 1 control step (P=3).
+  (def rich-program ((partial-bank bool)) -> sc/Program
+    (let* ((f32 (ir/TF32)) (i32 (ir/TI32))
+           (regs (list (reg "pr" (ir/EF32) 2 (ir/KParam) "")
+                       (reg "tb" (ir/EF32) 6 (ir/KTable) "")
+                       (reg "ba" (ir/EF32) 5 (ir/KBank) "")
+                       (reg "bt" (ir/EF32) 5 (ir/KBank) "")
+                       (reg "bp" (ir/EF32) 5 (ir/KBank) "")
+                       (reg "bs" (ir/EF32) 5 (ir/KStage) "")
+                       (reg "dl" (ir/EF32) 4 (ir/KState) "n0")
+                       (reg "st0" (ir/EF32) 2 (ir/KState) "n0")
+                       (reg "blk_acc" (ir/EF32) 1 (ir/KState) "nb")
+                       (reg "ctl_cnt" (ir/EI32) 1 (ir/KState) "nc")))
+           ;; Frame step: reads delay(2) before write, mixes with in0 * param[0] + bank_active[phys(0)] + table[4].
+           (s0 (ir/make-step "n0" (ir/SKFrame) 1 1
+                             (list (ir/SLet "d" f32 (ir/XDelayRead "dl" (ir/XInt i32 2)))
+                                   (ir/SDelayWrite "dl" (ir/XIn 0))
+                                   (ir/SLet "g" f32 (ir/XLoad f32 "pr" (ir/IConst 0)))
+                                   (ir/SLet "b0" f32 (ir/XLoad f32 "ba" (ir/IConst 4)))
+                                   (ir/SLet "t0" f32 (ir/XLoad f32 "tb" (ir/IConst 4)))
+                                   (ir/SLet "y" f32
+                                            (ir/XFBin (ir/FAdd) f32
+                                              (ir/XFBin (ir/FAdd) f32 (ir/XFBin (ir/FMul) f32 (ir/XIn 0) (ir/XVar "g")) (ir/XVar "d"))
+                                              (ir/XFBin (ir/FAdd) f32 (ir/XVar "b0") (ir/XVar "t0"))))
+                                   (ir/SStore f32 "st0" (ir/IConst 0) (ir/XGuard f32 (ir/XVar "y") (ir/XF32 0)))
+                                   (ir/SOut 0 (ir/XVar "y")))))
+           ;; Block step (B = 4): guarded running sum into blk_acc[0].
+           (s1 (ir/make-step "nb" (ir/SKBlock 4) 1 0
+                             (list (ir/SLet "s" f32 (ir/XLoad f32 "blk_acc" (ir/IConst 0)))
+                                   (ir/SFor "j" 4
+                                     (list (ir/SSet "s" (ir/XGuard f32 (ir/XFBin (ir/FAdd) f32 (ir/XVar "s") (ir/XBlockIn 0 (ir/IVar "j")))
+                                                                   (ir/XF32 0)))))
+                                   (ir/SStore f32 "blk_acc" (ir/IConst 0) (ir/XVar "s")))))
+           ;; Control step (P = 3): increments ctl_cnt[0].
+           (s2 (ir/make-step "nc" (ir/SKControl 3) 0 0
+                             (list (ir/SStore i32 "ctl_cnt" (ir/IConst 0)
+                                              (ir/XIBin (ir/IAddW) i32 (ir/XLoad i32 "ctl_cnt" (ir/IConst 0)) (ir/XInt i32 1))))))
+           (k (ir/make-kernel "rich_k" 64 1 1 (list 48000) 4 12 8 nil 65536 regs (list s0 s1 s2)))
+           (params (list (sc/make-paramspec 0 "g0" "pr" 0 -2.0 2.0 1.0 t 0.0)
+                         (sc/make-paramspec 1 "pole" "pr" 1 -0.99 0.99 0.5 t 1.0)))
+           (tables (list (sc/make-tablespec 0 "wav" "tb" 4 2 (list 0.25 0.5 0.75 1.0))))
+           ;; Logical-to-physical reversed: logical 0 -> phys 4, ..., logical 4 -> phys 0.
+           (banks (list (sc/make-bankspec 0 "eq" "ba" "bt" "bp" "bs" 5 5 partial-bank 100.0 0.001 t
+                                          (list 4 3 2 1 0) (list 1.0 0.0 0.0 0.0 0.0) (list "st0") 0 0)))
+           (delays (list (sc/make-delayspec "dl" "n0")))
+           (sws (list (list (sc/WireIn 0)) (list (sc/WireOut 0 0)) nil))
+           (ows (list (sc/WireOut 0 0)))
+           (resets (list (sc/make-resetinit "st0" (list (ev/VF 0.125) (ev/VF 0.25))))))
+      (sc/program-build k 2 params tables banks delays sws ows resets nil nil)))
+
+  ;; An f32 local, and slot 0 of an f32 region.
+  (def letf ((nm str) (e ir/Expr)) -> ir/Stmt (ir/SLet nm (ir/TF32) e))
+
+  (def ld0 ((rn str)) -> ir/Expr (ir/XLoad (ir/TF32) rn (ir/IConst 0)))
+
+  ;; A frame step of node "n" with nin inputs and nout outputs.
+  (def fstep ((nin i64) (nout i64) (ss (list ir/Stmt))) -> ir/Step (ir/make-step "n" (ir/SKFrame) nin nout ss))
+
+  ;; An eight-frame mono program over several steps, wired to output 0 of step 0, with ring 4, E = 4, and G = 2.
+  (def multi ((nm str) (rs (list ir/Region)) (sts (list ir/Step)) (ds (list str)) (wires (list (list sc/Wire)))) -> sc/Program
+    (sc/program-build (ir/make-kernel nm 8 1 1 (list 48000) 4 4 2 nil 40000 rs sts)
+                      0 nil nil nil (map-delays ds nil) wires (list (sc/WireOut 0 0)) nil nil nil))
+
+  ;; Delay declarations of node "n" for the named lines.
+  (def- map-delays ((ds (list str)) (acc (list sc/DelaySpec))) -> (list sc/DelaySpec)
+    (if (null ds) (reverse acc) (map-delays (cdr ds) (cons (sc/make-delayspec (car ds) "n") acc))))
+)

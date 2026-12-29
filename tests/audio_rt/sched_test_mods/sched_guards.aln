@@ -1,0 +1,174 @@
+;;; tests/audio_rt/sched_test_mods/sched_guards.aln -- recurrence-guard bypass and edge checks for sched_test.aln.
+
+(module sched_test_mods.sched_guards
+  (export t-guard-bypasses t-guard-bypasses-2 t-bank-wrap-guard t-two-trips t-guard-edges)
+  (import audio_rt.ir :as ir)
+  (import audio_rt.sched :as sc)
+  (import sched_test_mods.sched_fixtures :only (frame reg viol-has letf ld0 fstep multi))
+
+  ;; Group 6: adversarial recurrence-guard bypass regressions (KScratch cycle/BitsIF laundering and SLet/XSelect BitsFI).
+  (def t-guard-bypasses () -> bool
+    (let* ((f32 (ir/TF32)) (i32 (ir/TI32))
+           (sc-cyc (frame "gb1" 1 (list (reg "s" (ir/EF32) 1 (ir/KState) "n")
+                             (reg "tmp" (ir/EF32) 1 (ir/KScratch) "n")) (list (ir/SStore f32 "tmp" (ir/IConst 0)
+                                       (ir/XFBin (ir/FAdd) f32 (ir/XLoad f32 "s" (ir/IConst 0)) (ir/XIn 0)))
+                                     (ir/SStore f32 "s" (ir/IConst 0) (ir/XLoad f32 "tmp" (ir/IConst 0)))
+                                     (ir/SOut 0 (ir/XLoad f32 "s" (ir/IConst 0))))))
+           (sc-bif (frame "gb2" 0 (list (reg "si" (ir/EI32) 1 (ir/KState) "n")
+                             (reg "ti" (ir/EI32) 1 (ir/KScratch) "n")) (list (ir/SStore i32 "ti" (ir/IConst 0) (ir/XLoad i32 "si" (ir/IConst 0)))
+                                     (ir/SOut 0 (ir/XCvt (ir/BitsIF) i32 f32 (ir/XLoad i32 "ti" (ir/IConst 0)))))))
+           (let-bfi (frame "gb3" 1 (list (reg "si" (ir/EI32) 1 (ir/KState) "n")) (list (ir/SLet "f" f32
+                                        (ir/XFBin (ir/FAdd) f32
+                                          (ir/XGuard f32
+                                            (ir/XCvt (ir/BitsIF) i32 f32 (ir/XLoad i32 "si" (ir/IConst 0)))
+                                            (ir/XF32 0))
+                                          (ir/XIn 0)))
+                                      (ir/SLet "b" i32 (ir/XCvt (ir/BitsFI) f32 i32 (ir/XFUn (ir/FCanon) f32 (ir/XVar "f"))))
+                                      (ir/SStore i32 "si" (ir/IConst 0) (ir/XVar "b"))
+                                      (ir/SOut 0 (ir/XVar "f")))))
+           (ok-bfi (frame "gb4" 1 (list (reg "si" (ir/EI32) 1 (ir/KState) "n")) (list (ir/SLet "f" f32
+                                       (ir/XGuard f32
+                                         (ir/XFBin (ir/FAdd) f32
+                                           (ir/XGuard f32
+                                             (ir/XCvt (ir/BitsIF) i32 f32 (ir/XLoad i32 "si" (ir/IConst 0)))
+                                             (ir/XF32 0))
+                                           (ir/XIn 0))
+                                         (ir/XF32 0)))
+                                     (ir/SLet "b" i32 (ir/XCvt (ir/BitsFI) f32 i32 (ir/XFUn (ir/FCanon) f32 (ir/XVar "f"))))
+                                     (ir/SStore i32 "si" (ir/IConst 0) (ir/XVar "b"))
+                                     (ir/SOut 0 (ir/XVar "f"))))))
+      (and (viol-has sc-cyc "unguarded write to cyclic float state")
+           (viol-has sc-bif "state-dependent BitsIF")
+           (viol-has let-bfi "unguarded write to cyclic float state")
+           (null (sc/program-violations ok-bfi)))))
+
+  ;; A mono frame program with the recurrence-test layout and limits.
+  (def- frame1 ((nm str) (rs (list ir/Region)) (ss (list ir/Stmt))) -> sc/Program
+    (frame nm 1 rs ss))
+
+  ;; Group 7: a loop-indexed scratch sweep rewrites one element per iteration, so a read ahead of the sweep sees
+  ;; earlier values (s := 15 * (s + in) through tmp; state bits reaching BitsIF); XHadd, XIdx, and persistent integer
+  ;; words (same-invocation and cross-invocation) carry raw float bits.
+  (def t-guard-bypasses-2 () -> bool
+    (let* ((f32 (ir/TF32)) (i32 (ir/TI32)) (v4 (ir/TF32x4))
+           (fr (list (reg "s" (ir/EF32) 1 (ir/KState) "n")
+                     (reg "tmp" (ir/EF32) 16 (ir/KScratch) "n")))
+           (fill (ir/SFor "i" 16 (list (ir/SStore f32 "tmp" (ir/IVar "i")
+                                         (ir/XFBin (ir/FAdd) f32 (ir/XLoad f32 "s" (ir/IConst 0)) (ir/XIn 0))))))
+           (rd (ir/SSet "acc" (ir/XFBin (ir/FAdd) f32 (ir/XVar "acc") (ir/XLoad f32 "tmp" (ir/IConst 15)))))
+           (sweep (lambda ((w ir/Stmt) (g bool)) -> sc/Program
+                    (frame1 "gb5" fr (list fill (ir/SLet "acc" f32 (ir/XF32 0)) (ir/SFor "j" 16 (list w rd))
+                                           (ir/SStore f32 "s" (ir/IConst 0)
+                                                      (if g (ir/XGuard f32 (ir/XVar "acc") (ir/XF32 0)) (ir/XVar "acc")))
+                                           (ir/SOut 0 (ir/XVar "acc"))))))
+           (w1 (ir/SStore f32 "tmp" (ir/IVar "j") (ir/XF32 0)))
+           (vec (frame1 "gb6" fr (list fill (ir/SLet "acc" f32 (ir/XF32 0))
+                                       (ir/SFor "j" 4 (list (ir/SStore v4 "tmp" (ir/IMulc 4 (ir/IVar "j")) (ir/XSplat v4 (ir/XF32 0)))
+                                                            rd))
+                                       (ir/SStore f32 "s" (ir/IConst 0) (ir/XVar "acc")) (ir/SOut 0 (ir/XVar "acc")))))
+           (ir2 (list (reg "si" (ir/EI32) 1 (ir/KState) "n") (reg "ti" (ir/EI32) 16 (ir/KScratch) "n")))
+           (bif (frame1 "gb7" ir2
+                  (list (ir/SFor "i" 16 (list (ir/SStore i32 "ti" (ir/IVar "i") (ir/XLoad i32 "si" (ir/IConst 0)))))
+                        (ir/SLet "a" i32 (ir/XInt i32 0))
+                        (ir/SFor "j" 16 (list (ir/SStore i32 "ti" (ir/IVar "j") (ir/XInt i32 0))
+                                              (ir/SSet "a" (ir/XIBin (ir/IOr) i32 (ir/XVar "a") (ir/XLoad i32 "ti" (ir/IConst 15))))))
+                        (ir/SOut 0 (ir/XCvt (ir/BitsIF) i32 f32 (ir/XVar "a"))))))
+           (f-let (ir/SLet "f" f32 (ir/XFBin (ir/FAdd) f32
+                                     (ir/XGuard f32 (ir/XCvt (ir/BitsIF) i32 f32 (ir/XLoad i32 "si" (ir/IConst 0))) (ir/XF32 0))
+                                     (ir/XIn 0))))
+           (enc (ir/XCvt (ir/BitsFI) f32 i32 (ir/XFUn (ir/FCanon) f32 (ir/XVar "f"))))
+           (hadd (frame1 "gb8" ir2 (list f-let (ir/SStore i32 "si" (ir/IConst 0) (ir/XHadd (ir/TI32x4) (ir/XSplat (ir/TI32x4) enc)))
+                                         (ir/SOut 0 (ir/XVar "f")))))
+           (idx (frame1 "gb9" ir2 (list f-let (ir/SLet "b" i32 enc)
+                                        (ir/SStore i32 "si" (ir/IConst 0) (ir/XIdx (ir/IClamp -2147483648 2147483647 (ir/IVar "b"))))
+                                        (ir/SOut 0 (ir/XVar "f")))))
+           (pr2 (list (reg "sa" (ir/EI32) 1 (ir/KState) "n") (reg "sb" (ir/EI32) 1 (ir/KState) "n")))
+           (in-mul (ir/XFBin (ir/FMul) f32 (ir/XIn 0) (ir/XF32 2122317824)))
+           (sa-raw (ir/SStore i32 "sa" (ir/IConst 0) (ir/XCvt (ir/BitsFI) f32 i32 (ir/XFUn (ir/FCanon) f32 in-mul))))
+           (sa-ok (ir/SStore i32 "sa" (ir/IConst 0)
+                             (ir/XCvt (ir/BitsFI) f32 i32 (ir/XFUn (ir/FCanon) f32 (ir/XGuard f32 in-mul (ir/XF32 0))))))
+           (sb-cp (ir/SIf (ir/XFCmp (ir/FLt) f32 (ir/XIn 0) (ir/XF32 0))
+                          (list (ir/SStore i32 "sb" (ir/IConst 0) (ir/XLoad i32 "sa" (ir/IConst 0)))) nil))
+           (p-same (frame1 "gb10" pr2 (list sa-raw sb-cp (ir/SOut 0 (ir/XF32 0)))))
+           (p-cross (frame1 "gb11" pr2 (list sb-cp sa-raw (ir/SOut 0 (ir/XF32 0)))))
+           (p-ok (frame1 "gb12" pr2 (list sa-ok sb-cp (ir/SOut 0 (ir/XF32 0))))))
+      (and (viol-has (funcall sweep w1 nil) "unguarded write to cyclic float state")
+           (null (sc/program-violations (funcall sweep w1 t)))
+           (viol-has vec "unguarded write to cyclic float state")
+           (viol-has bif "state-dependent BitsIF")
+           (viol-has hadd "unguarded write to cyclic float state")
+           (viol-has idx "unguarded write to cyclic float state")
+           (viol-has p-same "unguarded write to cyclic float state")
+           (viol-has p-cross "unguarded write to cyclic float state")
+           (null (sc/program-violations p-ok)))))
+
+  ;; Group 8: partial bank unit validation rejects 61-bit base + unit-size wraparound past bank size.
+  (def t-bank-wrap-guard () -> bool
+    (let* ((k (ir/make-kernel "bw" 8 1 1 (list 48000) 4 16 8 nil 20000
+                              (list (reg "bk" (ir/EF32) 4 (ir/KBank) "n"))
+                              (list (ir/make-step "n" (ir/SKFrame) 1 1 (list (ir/SOut 0 (ir/XIn 0)))))))
+           (bs (sc/make-bankspec 0 "bk" "ba" "bt" "bp" "bs" 1152921504606846975 4 t 10.0 0.0 nil nil nil nil 0 0))
+           (p (sc/program-build k 0 nil nil (list bs) nil (list (list (sc/WireIn 0))) (list (sc/WireOut 0 0)) nil nil nil))
+           (b0 1152921504606846972)
+           (evs (list (sc/make-event 3 1 0 0 5 0.0)
+                      (sc/make-event 4 2 b0 0 0 0.0)
+                      (sc/make-event 4 2 (fx+ b0 1) 0 0 0.0)
+                      (sc/make-event 4 2 (fx+ b0 2) 0 0 0.0)
+                      (sc/make-event 4 2 (fx+ b0 3) 0 0 0.0))))
+      (not (sc/validate-batch p evs))))
+
+  ;; Group 12: a delay order walk repeats a loop body exactly when it can run twice, and a value two iterations old is
+  ;; still tracked by the guards.
+  (def t-two-trips () -> bool
+    (let* ((f32 (ir/TF32)) (zero (ir/XF32 0)) (ln (list (reg "d1" (ir/EF32) 4 (ir/KState) "n")))
+           (lt0 (ir/XFCmp (ir/FLt) f32 (ir/XIn 0) zero))
+           (body (list (ir/SSet "a" (ir/XDelayRead "d1" (ir/XInt (ir/TI32) 1))) (ir/SDelayWrite "d1" zero)))
+           (walk (lambda ((lp ir/Stmt)) -> bool
+                   (viol-has (multi "dw" ln (list (fstep 1 1 (list (letf "a" zero) lp (ir/SOut 0 zero)))) (list "d1")
+                                    (list (list (sc/WireIn 0))))
+                             "mixed read/write order")))
+           (age (lambda ((n i64)) -> sc/Program
+                  (frame1 "ag" (list (reg "s" (ir/EF32) 1 (ir/KState) "n"))
+                          (list (letf "a" zero) (letf "b" zero)
+                                (ir/SFor "i" n (list (ir/SSet "a" (ir/XVar "b")) (ir/SSet "b" (ld0 "s"))))
+                                (ir/SStore f32 "s" (ir/IConst 0) (ir/XFBin (ir/FAdd) f32 (ir/XVar "a") (ir/XIn 0)))
+                                (ir/SOut 0 zero))))))
+      (and (not (funcall walk (ir/SFor "i" 1 body))) (funcall walk (ir/SFor "i" 2 body))
+           (not (funcall walk (ir/SLoopExit "i" 1 lt0 body))) (funcall walk (ir/SLoopExit "i" 2 lt0 body))
+           (null (sc/program-violations (funcall age 1)))
+           (viol-has (funcall age 2) "unguarded write to cyclic float state"))))
+
+  ;; Group 13: guards need finite resets and must cover both arms of a select, and self-dependence is seen through step
+  ;; wires, partial and short stores, and conditional delay writes.
+  (def t-guard-edges () -> bool
+    (let* ((f32 (ir/TF32)) (msg "unguarded write to cyclic float state")
+           (sum (ir/XFBin (ir/FAdd) f32 (ld0 "s") (ir/XIn 0)))
+           (lt0 (ir/XFCmp (ir/FLt) f32 (ir/XIn 0) (ir/XF32 0)))
+           (grd (lambda ((bits i64)) -> ir/Expr (ir/XGuard f32 sum (ir/XF32 bits))))
+           (out (ir/SOut 0 (ir/XIn 0)))
+           (st (lambda ((n i64) (s ir/Stmt)) -> sc/Program (frame1 "ge" (list (reg "s" (ir/EF32) n (ir/KState) "n")) (list s out))))
+           (put (lambda ((v ir/Expr)) -> ir/Stmt (ir/SStore f32 "s" (ir/IConst 0) v)))
+           (fill (lambda ((n i64)) -> ir/Stmt (ir/SFor "i" n (list (ir/SStore f32 "s" (ir/IVar "i") (ir/XIn 0))))))
+           ;; Step 0 sends s over a wire to step 1, which stores it back.
+           (loop2 (lambda ((v ir/Expr)) -> sc/Program
+                    (multi "gw" (list (reg "s" (ir/EF32) 1 (ir/KState) "n"))
+                           (list (fstep 0 1 (list (ir/SOut 0 (ld0 "s")))) (fstep 1 0 (list (funcall put v))))
+                           nil (list nil (list (sc/WireOut 0 0))))))
+           (dbl (ir/XFBin (ir/FAdd) f32 (ir/XIn 0) (ir/XIn 0)))
+           (dly (lambda ((s ir/Stmt)) -> sc/Program
+                  (multi "gd" (list (reg "s" (ir/EF32) 4 (ir/KState) "n")) (list (fstep 1 1 (list s out))) (list "s")
+                         (list (list (sc/WireIn 0))))))
+           (dw (ir/SDelayWrite "s" (ir/XIn 0))))
+      (and (null (sc/program-violations (funcall st 1 (funcall put (funcall grd 0)))))
+           (viol-has (funcall st 1 (funcall put (funcall grd 2139095040))) msg)
+           (null (sc/program-violations (funcall st 1 (funcall put (ir/XSelect f32 lt0 (funcall grd 0) (funcall grd 0))))))
+           (viol-has (funcall st 1 (funcall put (ir/XSelect f32 lt0 (funcall grd 0) sum))) msg)
+           (null (sc/program-violations (funcall st 1 (funcall put (ir/XIn 0)))))
+           (viol-has (funcall st 2 (funcall put (ir/XIn 0))) msg)
+           (null (sc/program-violations (funcall st 4 (funcall fill 4))))
+           (viol-has (funcall st 4 (funcall fill 3)) msg)
+           (null (sc/program-violations (funcall loop2 (ir/XGuard f32 dbl (ir/XF32 0)))))
+           (viol-has (funcall loop2 dbl) msg)
+           (null (sc/program-violations (funcall dly dw)))
+           (viol-has (funcall dly (ir/SIf lt0 (list dw) nil)) msg))))
+)

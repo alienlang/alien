@@ -1,0 +1,125 @@
+;;; tests/audio_rt/sched_test_mods/sched_regressions.aln -- work-ceiling and recurrence regressions for sched_test.aln.
+
+(module sched_test_mods.sched_regressions
+  (export t-regressions)
+  (import audio_rt.ir :as ir)
+  (import audio_rt.sched :as sc)
+  (import audio_rt.eval :as ev)
+  (import audio_rt_test_helpers :only (rep-f))
+  (import audio_rt_ref_helpers :only (start mono channel))
+  (import sched_test_mods.sched_fixtures :only (rich-program reg bare-step frame variant badp viol-has same32-list))
+
+  ;; Helper: list `0 .. n - 1`.
+  (def- iota ((i i64) (n i64) (acc (list i64))) -> (list i64)
+    (if (fx>= i n) (reverse acc) (iota (fx+ i 1) n (cons i acc))))
+
+  ;; Helper: `n` pass-through `WireIn i` wires.
+  (def- wire-ins ((i i64) (n i64) (acc (list sc/Wire))) -> (list sc/Wire)
+    (if (fx>= i n) (reverse acc) (wire-ins (fx+ i 1) n (cons (sc/WireIn i) acc))))
+
+  ;; Group 5: review regressions covering program-derived work ceilings, exact f32 initializers, counter bounds,
+  ;; aliased template/block storage, unsupported SKEvent/custom events, recurrence guards (self-loop, cross-region,
+  ;; conditional write, 3-iteration loop chain, state BitsIF) + finite recovery, and 64-bit stats.
+  (def t-regressions () -> bool
+    (let* ((f32 (ir/TF32)) (i32 (ir/TI32))
+           (rp (rich-program t))
+           (k0 (sc/program-kernel rp))
+           ;; 1. Large partial bank (1024 coeffs) and 64-ch kernel must fail tight ceiling under derived costs.
+           (k-64 (ir/make-kernel "ch64" 16 64 64 (list 48000) 4 4 2 nil 1000 nil nil))
+           (p-64 (sc/program-build k-64 0 nil nil nil nil nil (wire-ins 0 64 nil) nil nil nil))
+           (bregs (list (reg "ba" (ir/EF32) 1024 (ir/KBank) "")
+                        (reg "bt" (ir/EF32) 1024 (ir/KBank) "")
+                        (reg "bp" (ir/EF32) 1024 (ir/KBank) "")
+                        (reg "bs" (ir/EF32) 1024 (ir/KStage) "")))
+           (k-bk (ir/make-kernel "bigbk" 1 0 0 (list 48000) 4 2 2 nil 1000 bregs nil))
+           (p-bk (sc/program-build k-bk 0 nil nil
+                   (list (sc/make-bankspec 0 "b" "ba" "bt" "bp" "bs" 1024 1 t 10.0 0.0 nil (iota 0 1024 nil)
+                                           (rep-f 1024 0.0 nil) nil 0 0))
+                   nil nil nil nil nil nil))
+           ;; 1b. Bank with large 65536-f32 state-region reset (262144 bytes) must fail tight ceiling 1000!
+           (rregs (list (reg "ba" (ir/EF32) 5 (ir/KBank) "")
+                        (reg "bt" (ir/EF32) 5 (ir/KBank) "")
+                        (reg "bp" (ir/EF32) 5 (ir/KBank) "")
+                        (reg "bs" (ir/EF32) 5 (ir/KStage) "")
+                        (reg "bigst" (ir/EF32) 65536 (ir/KState) "flt")))
+           (k-bkr (ir/make-kernel "bigrst" 1 0 0 (list 48000) 4 6 6 nil 1000 rregs nil))
+           (p-bkr (sc/program-build k-bkr 0 nil nil
+                    (list (sc/make-bankspec 0 "b" "ba" "bt" "bp" "bs" 5 5 t 10.0 0.001 t (list 0 1 2 3 4)
+                                            (list 1.0 0.0 0.0 0.0 0.0) (list "bigst") 0 0))
+                    nil nil nil nil nil nil))
+           ;; 2. Exact f32 check rejects non-f32 0.1 and f32-overflowing 1e39 in EF32 ResetInit / ConstInit.
+           (k-rc (ir/make-kernel "rc" 4 0 0 (list 48000) 4 4 2 nil 10000
+                   (list (reg "s" (ir/EF32) 1 (ir/KState) "n")
+                         (reg "c" (ir/EF32) 1 (ir/KConst) "")) nil))
+           (bad-r01 (sc/program-build k-rc 0 nil nil nil nil nil nil
+                      (list (sc/make-resetinit "s" (list (ev/VF 0.1))))
+                      (list (sc/make-constinit "c" (list (ev/VF 1.0)))) nil))
+           (bad-rinf (sc/program-build k-rc 0 nil nil nil nil nil nil
+                       (list (sc/make-resetinit "s" (list (ev/VF 1.0e39))))
+                       (list (sc/make-constinit "c" (list (ev/VF 1.0)))) nil))
+           (bad-c01 (sc/program-build k-rc 0 nil nil nil nil nil nil nil
+                      (list (sc/make-constinit "c" (list (ev/VF 0.1)))) nil))
+           ;; 3. Control periods > INT32_MAX (2^31 and 2^32) and SKEvent rejected.
+           (bad-per1 (bare-step "bp1" 4 nil 0 10000 (ir/SKControl 2147483648) nil nil))
+           (bad-per2 (bare-step "bp2" 4 nil 0 10000 (ir/SKControl 4294967296) nil nil))
+           (bad-evst (bare-step "bev" 4 nil 0 10000 (ir/SKEvent) nil nil))
+           ;; 4. Aliased io-in == io-out and aliased block buffers rejected.
+           (bad-io (variant rp k0 (sc/program-params rp) (sc/program-banks rp) (sc/program-step-wires rp) (sc/program-io-in rp) (sc/program-block-bufs rp)))
+           (k-2b (ir/make-kernel "b2" 8 1 0 (list 48000) 4 4 2 nil 20000 nil
+                   (list (ir/make-step "n" (ir/SKBlock 4) 2 0 nil))))
+           (p-2b (sc/program-build k-2b 0 nil nil nil nil (list (list (sc/WireIn 0) (sc/WireIn 0))) nil nil nil nil))
+           (bad-bb (sc/make-program (sc/program-kernel p-2b) (sc/program-layout p-2b) 0 nil nil nil nil
+                     (sc/program-step-wires p-2b) nil nil nil nil (sc/program-io-in p-2b) ""
+                     (sc/program-ring p-2b) (sc/program-event-stage p-2b) (sc/program-stats p-2b)
+                     (sc/program-sched p-2b) (list (cons 0 (list "_adsp_blk_0_0" "_adsp_blk_0_0")))))
+           ;; 5. Recurrence guards: unguarded self-loop, cross-region cycle, conditional write, and state BitsIF rejected.
+           (bad-cyc (frame "ug1" 1 (list (reg "s" (ir/EF32) 1 (ir/KState) "n")) (list (ir/SLet "u" f32 (ir/XFBin (ir/FAdd) f32 (ir/XLoad f32 "s" (ir/IConst 0)) (ir/XIn 0)))
+                                      (ir/SStore f32 "s" (ir/IConst 0) (ir/XVar "u"))
+                                      (ir/SOut 0 (ir/XVar "u")))))
+           (bad-xcyc (frame "ug2" 1 (list (reg "a" (ir/EF32) 1 (ir/KState) "n")
+                               (reg "b" (ir/EF32) 1 (ir/KState) "n")) (list (ir/SLet "av" f32 (ir/XLoad f32 "a" (ir/IConst 0)))
+                                       (ir/SLet "bv" f32 (ir/XLoad f32 "b" (ir/IConst 0)))
+                                       (ir/SStore f32 "a" (ir/IConst 0) (ir/XFBin (ir/FAdd) f32 (ir/XVar "bv") (ir/XIn 0)))
+                                       (ir/SStore f32 "b" (ir/IConst 0) (ir/XVar "av"))
+                                       (ir/SOut 0 (ir/XVar "av")))))
+           (bad-bif (frame "ug3" 0 (list (reg "si" (ir/EI32) 1 (ir/KState) "n")) (list (ir/SOut 0 (ir/XCvt (ir/BitsIF) i32 f32 (ir/XLoad i32 "si" (ir/IConst 0)))))))
+           (bad-cond (frame "ug4" 1 (list (reg "s" (ir/EF32) 1 (ir/KState) "n")) (list (ir/SIf (ir/XFCmp (ir/FLt) f32 (ir/XF32 0) (ir/XIn 0))
+                                         (list (ir/SStore f32 "s" (ir/IConst 0) (ir/XIn 0))) nil)
+                                       (ir/SOut 0 (ir/XLoad f32 "s" (ir/IConst 0))))))
+           (bad-loop3 (frame "ug5" 0 (list (reg "s" (ir/EF32) 1 (ir/KState) "n")) (list (ir/SLet "a" f32 (ir/XF32 0)) (ir/SLet "b" f32 (ir/XF32 0)) (ir/SLet "c" f32 (ir/XF32 0))
+                                        (ir/SFor "i" 3
+                                          (list (ir/SSet "a" (ir/XVar "b")) (ir/SSet "b" (ir/XVar "c"))
+                                                (ir/SSet "c" (ir/XLoad f32 "s" (ir/IConst 0)))))
+                                        (ir/SStore f32 "s" (ir/IConst 0) (ir/XFBin (ir/FMul) f32 (ir/XVar "a") (ir/XF32 1073741824)))
+                                        (ir/SOut 0 (ir/XVar "a")))))
+           ;; 6. Independent finite recovery test on a guarded accumulator: +Inf resets to 0.0, next 0.5 outputs 0.5!
+           (ok-rec (frame "grec" 1 (list (reg "s" (ir/EF32) 1 (ir/KState) "n")) (list (ir/SLet "u" f32 (ir/XGuard f32 (ir/XFBin (ir/FAdd) f32 (ir/XLoad f32 "s" (ir/IConst 0)) (ir/XIn 0))
+                                                                 (ir/XF32 0)))
+                                     (ir/SStore f32 "s" (ir/IConst 0) (ir/XVar "u"))
+                                     (ir/SOut 0 (ir/XVar "u")))))
+           (rec-st0 (start ok-rec 48000))
+           (rec-out (channel (mono ok-rec rec-st0 (list (f64/ 1.0 0.0) 0.5 0.25) 3) 0))
+           ;; 7. 64-bit stats wrap test: seed STAT-REJECTED-CALLS to 2^60 - 1, trigger 1 rejection -> 2^60 (not -2^60!).
+           (st-big (sc/schedstate-with-stats (start rp 48000)
+                     (vec 1152921504606846975 0 0 0 0)))
+           (st-big2 (sc/schedout-state (sc/sched-process rp st-big nil 99))))
+      (and (badp p-64)
+           (badp p-bk)
+           (badp p-bkr)
+           (badp bad-r01)
+           (badp bad-rinf)
+           (badp bad-c01)
+           (badp bad-per1)
+           (badp bad-per2)
+           (badp bad-evst)
+           (badp bad-io)
+           (badp bad-bb)
+           (viol-has bad-cyc "unguarded write to cyclic float state")
+           (viol-has bad-xcyc "unguarded write to cyclic float state")
+           (viol-has bad-bif "state-dependent BitsIF")
+           (viol-has bad-cond "unguarded write to cyclic float state")
+           (viol-has bad-loop3 "unguarded write to cyclic float state")
+           (null (sc/program-violations ok-rec))
+           (same32-list rec-out (list 0.0 0.5 0.75))
+           (= (vec-ref (sc/schedstate-stats st-big2) (sc/STAT-REJECTED-CALLS)) 1152921504606846976))))
+)

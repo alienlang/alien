@@ -1,0 +1,161 @@
+;;; tests/audio_rt/sched_test_mods/sched_runtime.aln -- runtime limits, constants and template checks for sched_test.aln.
+
+(module sched_test_mods.sched_runtime
+  (export t-runtime-limits t-bank-table-custom t-const-walls t-template-exact t-clamp-bank-edges)
+  (import audio_rt.ir :as ir)
+  (import audio_rt.sched :as sc)
+  (import audio_rt.eval :as ev)
+  (import audio_rt.f32_exact :as fe)
+  (import audio_rt.work :as wk)
+  (import audio_rt.gain_kernel :as gk)
+  (import audio_rt_test_helpers :only (rep-f))
+  (import audio_rt_ref_helpers :only (start))
+  (import sched_test_mods.sched_fixtures :only (rich-program bare-step same32 variant-of viol-has reg))
+
+  ;; A PARAM_GROUP of n records at frame wh that sets parameter 0 to v n - 1 times.
+  (def- param-group ((n i64) (wh i64) (v f64)) -> (list sc/Event)
+    (cons (sc/make-event 2 1 0 wh n 0.0) (param-members (fx- n 1) wh v nil)))
+
+  ;; n PARAM members at frame wh, each setting parameter 0 to v.
+  (def- param-members ((n i64) (wh i64) (v f64) (acc (list sc/Event))) -> (list sc/Event)
+    (if (fx<= n 0) acc (param-members (fx- n 1) wh v (cons (sc/make-event 1 2 0 wh 0 v) acc))))
+
+  ;; Element i of f32 region rn in a scheduler state, or NaN.
+  (def- slot ((st sc/SchedState) (rn str) (i i64)) -> f64
+    (if-some (v (ev/slab-get (sc/schedstate-slab st) rn))
+      (match (vec-ref v i) ((ev/VF x) x) (_ (f64/ 0.0 0.0)))
+      (f64/ 0.0 0.0)))
+
+  ;; Group 14: low parameter clamping, a full ring, groups that exceed the rest of the drain budget, group members with a
+  ;; foreign timestamp or parameter, misaligned bank units, and a short second input channel.
+  (def t-runtime-limits () -> bool
+    (let* ((rp (rich-program t)) (st0 (start rp 48000))
+           (push (lambda ((st sc/SchedState) (evs (list sc/Event))) -> (pair i64 sc/SchedState) (sc/sched-ring-push-n rp st evs)))
+           (f1 (funcall push st0 (param-group 8 0 0.5)))
+           (f2 (funcall push (cdr f1) (param-group 8 0 0.25)))
+           (f3 (funcall push (cdr f2) (list (sc/make-event 1 0 0 0 0 1.0))))
+           ;; E = 12 admits the first group of 8 and leaves the second for the next call.
+           (r1 (sc/sched-process rp (cdr f2) (list (list 0.0)) 1)) (s1 (sc/schedout-state r1))
+           (s2 (sc/schedout-state (sc/sched-process rp s1 (list (list 0.0)) 1)))
+           (pair-of (lambda ((wh i64) (id i64)) -> i64
+                      (car (funcall push st0 (list (sc/make-event 2 1 0 3 2 0.0) (sc/make-event 1 2 id wh 0 0.5))))))
+           (pb (sc/program-build (ir/make-kernel "bu" 8 1 1 (list 48000) 4 16 8 nil 20000 nil nil) 0 nil nil
+                                 (list (sc/make-bankspec 0 "bk" "ba" "bt" "bp" "bs" 12 4 t 10.0 0.0 nil nil nil nil 0 0))
+                                 nil nil nil nil nil nil))
+           (coef (lambda ((id i64)) -> sc/Event (sc/make-event 4 2 id 0 0 0.0)))
+           (unit (lambda ((b i64)) -> bool
+                   (sc/validate-batch pb (list (sc/make-event 3 1 0 0 5 0.0) (funcall coef b) (funcall coef (fx+ b 1))
+                                               (funcall coef (fx+ b 2)) (funcall coef (fx+ b 3))))))
+           (p2 (bare-step "ch2" 8 (list (sc/WireIn 0) (sc/WireIn 1)) 1 20000 (ir/SKFrame) nil (list (ir/SOut 0 (ir/XIn 1)))))
+           ;; Custom kind 16 accepts targets below 4.
+           (cu (sc/program-build (sc/program-kernel rp) 0 (sc/program-params rp) nil nil nil nil nil nil nil (list (cons 16 4))))
+           (single (lambda ((q sc/Program) (kd i64) (tg i64)) -> bool (sc/validate-batch q (list (sc/make-event kd 0 tg 0 0 0.0)))))
+           (head (lambda ((kd i64) (tg i64) (n i64)) -> bool (sc/validate-batch rp (list (sc/make-event kd 1 tg 0 n 0.0)))))
+           ;; Groups of 8 and 4 use the whole budget of 12.
+           (f4 (funcall push (cdr f1) (param-group 4 0 0.25)))
+           (s4 (sc/schedout-state (sc/sched-process rp (cdr f4) (list (list 0.0)) 1)))
+           ;; A group takes only its own records, so the single event stamped one frame later must wait.
+           (f5 (funcall push (cdr (funcall push st0 (param-group 2 0 0.5))) (list (sc/make-event 1 0 0 1 0 1.5))))
+           (s5 (sc/schedout-state (sc/sched-process rp (cdr f5) (list (list 0.0)) 1)))
+           (two (lambda ((b (list f64))) -> i64
+                  (sc/schedout-status (sc/sched-process p2 (start p2 48000) (list (list 1.0 2.0) b) 2)))))
+      (and (same32 (slot (cdr (sc/sched-param-set rp st0 0 -99.0)) "pr" 0) -2.0)
+           (fx= (car f1) (sc/ADSP-OK)) (fx= (car f2) (sc/ADSP-OK)) (fx= (car f3) (sc/ADSP-ERR-FULL))
+           (fx= (sc/schedstate-prod (cdr f3)) 16)
+           (fx= (sc/schedstate-cons s1) 8) (same32 (slot s1 "pr" 0) 0.5)
+           (fx= (sc/schedstate-cons s2) 16) (same32 (slot s2 "pr" 0) 0.25)
+           (fx= (sc/schedstate-cons s4) 12) (same32 (slot s4 "pr" 0) 0.25)
+           (fx= (sc/schedstate-cons s5) 2) (same32 (slot s5 "pr" 0) 0.5)
+           (fx= (sc/schedout-status (sc/sched-process rp st0 (list (rep-f 64 0.0 nil)) 64)) (sc/ADSP-OK))
+           (fx= (car (sc/sched-param-set rp st0 2 0.0)) (sc/ADSP-ERR-ARG))
+           (fx= (car (sc/sched-param-set rp st0 -1 0.0)) (sc/ADSP-ERR-ARG))
+           (fx= (car (sc/sched-table-set rp st0 1 (rep-f 4 0.0 nil))) (sc/ADSP-ERR-ARG))
+           (fx= (car (sc/sched-bank-set rp st0 1 (rep-f 5 0.0 nil))) (sc/ADSP-ERR-ARG))
+           (funcall single rp 1 1) (not (funcall single rp 1 2)) (not (funcall single rp 16 0))
+           (funcall single cu 16 0) (funcall single cu 16 3) (not (funcall single cu 16 4))
+           (funcall head 2 0 1) (not (funcall head 2 0 0)) (not (funcall head 3 1 1)) (not (funcall head 3 0 1))
+           (fx= (funcall pair-of 3 1) (sc/ADSP-OK))
+           (fx= (funcall pair-of 4 1) (sc/ADSP-ERR-MALFORMED))
+           (fx= (funcall pair-of 3 2) (sc/ADSP-ERR-MALFORMED))
+           (funcall unit 4) (not (funcall unit 2))
+           (fx= (funcall two (list 3.0 4.0)) (sc/ADSP-OK))
+           (fx= (funcall two (list 3.0)) (sc/ADSP-ERR-ARG)))))
+
+  ;; Group 15: a zero bank magnitude bound and a unit stability margin are refused, a table
+  ;; image shorter than its declared length is refused, and a custom event kind with no
+  ;; declaration is refused.
+  (def t-bank-table-custom () -> bool
+    (let* ((rp (rich-program t)) (k0 (sc/program-kernel rp)) (ps (sc/program-params rp)) (sws (sc/program-step-wires rp))
+           (bmag (lambda ((mb f64) (mg f64) (biquad bool)) -> sc/Program
+                   (variant-of rp k0 ps (list (sc/make-bankspec 0 "eq" "ba" "bt" "bp" "bs" 5 5 t mb mg biquad
+                                               (list 4 3 2 1 0) (list 0.0 0.0 0.0 0.0 0.0) (list "st0") 0 0)) sws)))
+           (cu (sc/program-build (sc/program-kernel rp) 0 (sc/program-params rp) nil nil nil nil nil nil nil (list (cons 16 4))))
+           (single (lambda ((q sc/Program) (kd i64) (tg i64)) -> bool (sc/validate-batch q (list (sc/make-event kd 0 tg 0 0 0.0))))))
+      (and (viol-has (funcall bmag 0.0 0.001 t) "bank validation")
+           (viol-has (funcall bmag 100.0 1.0 nil) "bank validation")
+           (null (sc/program-violations (funcall bmag 100.0 0.001 t)))
+           (viol-has (sc/program-build (ir/make-kernel "tb2" 4 0 0 (list 48000) 4 4 2 nil 40000
+                                           (list (reg "tt" (ir/EF32) 4 (ir/KTable) "")) nil)
+                                       0 nil (list (sc/make-tablespec 0 "t" "tt" 4 0 (list 1.0 2.0)))
+                                       nil nil nil nil nil nil nil)
+                     "defaults length must be 0 or length")
+           (not (funcall single cu 17 0))
+           (funcall single cu 16 3)
+           (not (funcall single cu 16 4)))))
+
+  ;; Group 16: ABI and stats constants are pinned to their literal wire values, not just to each other.
+  (def t-const-walls () -> bool
+    (and (fx= (sc/ABI-VERSION) 1)
+         (fx= (sc/ADSP-OK) 0)
+         (fx= (sc/ADSP-ERR-SLAB) -1)
+         (fx= (sc/ADSP-ERR-ARG) -2)
+         (fx= (sc/ADSP-ERR-FULL) -3)
+         (fx= (sc/ADSP-ERR-MALFORMED) -4)
+         (fx= (sc/ADSP-ERR-UNSTABLE) -5)
+         (fx= (sc/EV-FLAG-SINGLE) 0)
+         (fx= (sc/EV-FLAG-HEAD) 1)
+         (fx= (sc/EV-FLAG-MEMBER) 2)
+         (fx= (sc/EV-PARAM) 1)
+         (fx= (sc/EV-PARAM-GROUP) 2)
+         (fx= (sc/EV-BANK) 3)
+         (fx= (sc/EV-BANK-COEF) 4)
+         (fx= (sc/EV-CUSTOM-BASE) 16)
+         (fx= (sc/STAT-REJECTED-CALLS) 0)
+         (fx= (sc/STAT-MALFORMED-EVENTS) 1)
+         (fx= (sc/STAT-LATE-EVENTS) 2)
+         (fx= (sc/STAT-REJECTED-BANKS) 3)
+         (fx= (sc/STAT-DROPPED-EVENTS) 4)
+         (fx= (sc/STAT-COUNT) 5)))
+
+  ;; Group 17: program-derived template costs are exact for a fused gain-mix frame program and a
+  ;; bare block step; both shapes have no delays, block ports, control steps, banks, or cross-fades,
+  ;; so off-by-one faults in those terms are not caught here.
+  (def t-template-exact () -> bool
+    (let* ((tm-gain (sc/sched-template-costs (gk/gain-mix-program "gm_f" t)))
+           (tm-bare (sc/sched-template-costs (bare-step "pd" 4 nil 0 10000 (ir/SKBlock 4) nil nil))))
+      (and (= (wk/template-a-seg tm-gain) 28)
+           (= (wk/template-k-seg tm-gain) 32)
+           (= (wk/template-ev tm-gain) 80)
+           (= (wk/template-fixed tm-gain) 152)
+           (= (wk/template-a-seg tm-bare) 17)
+           (= (wk/template-k-seg tm-bare) 36)
+           (= (wk/template-ev tm-bare) 56)
+           (= (wk/template-fixed tm-bare) 128))))
+
+  ;; Group 18: clamp rounds to f32 and maps NaN to the default, and zero bounds and unit margin are rejected.
+  (def t-clamp-bank-edges () -> bool
+    (let* ((ps (sc/make-paramspec 0 "g" "pr" 0 -10.0 10.0 0.5 t 0.0))
+           (ps64 (sc/make-paramspec 0 "g" "pr" 0 -10.0 10.0 0.5 nil 0.0))
+           (b-ok (sc/make-bankspec 0 "b" "ba" "bt" "bp" "bs" 5 5 t 10.0 0.5 nil nil nil nil 0 0))
+           (b-mag0 (sc/make-bankspec 0 "b" "ba" "bt" "bp" "bs" 5 5 t 0.0 0.5 nil nil nil nil 0 0))
+           (b-mg1 (sc/make-bankspec 0 "b" "ba" "bt" "bp" "bs" 5 5 t 10.0 1.0 nil nil nil nil 0 0))
+           (z5 (list 0.0 0.0 0.0 0.0 0.0)))
+      (and (f64= (sc/clamp-param ps 0.1) (fe/f32-round 0.1))
+           (f64= (sc/clamp-param ps64 0.1) 0.1)
+           (same32 (sc/clamp-param ps (f64/ 0.0 0.0)) 0.5)
+           (same32 (sc/clamp-param ps -99.0) -10.0)
+           (same32 (sc/clamp-param ps 99.0) 10.0)
+           (sc/validate-bank-f32 b-ok z5)
+           (not (sc/validate-bank-f32 b-mag0 z5))
+           (not (sc/validate-bank-f32 b-mg1 z5)))))
+)

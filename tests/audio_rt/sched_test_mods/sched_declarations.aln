@@ -1,0 +1,158 @@
+;;; tests/audio_rt/sched_test_mods/sched_declarations.aln -- header, storage and delay declaration checks for sched_test.aln.
+
+(module sched_test_mods.sched_declarations
+  (export t-declarations t-header-limits t-storage)
+  (import audio_rt.ir :as ir)
+  (import audio_rt.sched :as sc)
+  (import audio_rt.eval :as ev)
+  (import sched_test_mods.sched_fixtures :only (rich-program variant variant-of viol-has reg bare-step letf fstep multi))
+
+  ;; The rich program's kernel with event budget e, group bound g, and frame step node nm.
+  (def- rich-kernel ((e i64) (g i64) (nm str)) -> ir/Kernel
+    (let* ((k (sc/program-kernel (rich-program t))) (sts (ir/kernel-steps k)) (s0 (car sts)))
+      (ir/make-kernel "rich_k" 64 1 1 (list 48000) 4 e g nil 65536 (ir/kernel-regions k)
+                      (cons (ir/make-step nm (ir/SKFrame) 1 1 (ir/step-body s0)) (cdr sts)))))
+
+  ;; Group 9: header budgets, step wires, and parameter declarations just outside their rules are refused by name.
+  (def t-declarations () -> bool
+    (let* ((rp (rich-program t)) (k0 (sc/program-kernel rp)) (ps (sc/program-params rp)) (bs (sc/program-banks rp))
+           (sws (sc/program-step-wires rp))
+           (kv (lambda ((k ir/Kernel)) -> sc/Program (variant-of rp k ps bs sws)))
+           (wv (lambda ((w0 (list sc/Wire)) (w1 (list sc/Wire))) -> sc/Program (variant-of rp k0 ps bs (list w0 w1 nil))))
+           (in0 (list (sc/WireIn 0))) (out0 (list (sc/WireOut 0 0)))
+           (p1 (sc/make-paramspec 1 "b" "pr" 1 -1.0 1.0 0.5 t 0.0))
+           (pv (lambda ((idx i64) (hi f64) (d f64)) -> sc/Program
+                 (variant-of rp k0 (list (sc/make-paramspec 0 "a" "pr" idx -1.0 hi d t 0.0) p1) bs sws)))
+           (bad-wire "invalid or non-topological wire"))
+      (and (null (sc/program-violations (funcall kv (rich-kernel 12 8 "n0"))))
+           (not (viol-has (funcall kv (rich-kernel 16 16 "n0")) "ring_log2 must be in 4 .. 12"))
+           (viol-has (funcall kv (rich-kernel 17 8 "n0")) "ring_log2 must be in 4 .. 12")
+           (viol-has (funcall kv (rich-kernel 12 13 "n0")) "ring_log2 must be in 4 .. 12")
+           (not (viol-has (funcall kv (rich-kernel 12 1 "n0")) "ring_log2 must be in 4 .. 12"))
+           (viol-has (funcall kv (rich-kernel 12 0 "n0")) "ring_log2 must be in 4 .. 12")
+           (viol-has (funcall kv (rich-kernel 12 8 "_sched")) "reserved scheduler node name")
+           (viol-has (sc/program-build k0 -1 nil nil nil nil nil nil nil nil nil) "latency_frames must be in")
+           (viol-has (sc/program-build k0 0 nil nil nil nil nil nil nil nil (list (cons 16 1))) "custom event kinds are not enabled")
+           (null (sc/program-violations (funcall wv in0 out0)))
+           (viol-has (funcall wv (list (sc/WireIn 1)) out0) bad-wire)
+           (viol-has (funcall wv (list (sc/WireIn -1)) out0) bad-wire)
+           (viol-has (funcall wv in0 (list (sc/WireOut 0 1))) bad-wire)
+           (viol-has (funcall wv nil out0) "wire count must equal 1")
+           ;; Output 0 may not come from a block step, even one that declares an output port.
+           (viol-has (bare-step "bw" 8 in0 1 20000 (ir/SKBlock 4) nil nil) bad-wire)
+           (null (sc/program-violations (funcall pv 0 1.0 1.0)))
+           (viol-has (funcall pv 0 1.0 1.5) "default outside [lo, hi]")
+           (viol-has (funcall pv 1 1.0 0.5) "duplicate storage slot")
+           (viol-has (funcall pv 2 1.0 0.5) "index out of range"))))
+
+  ;; True when the programs from mk are refused for the named reason just outside lo .. hi and not at either end.
+  (def- edge ((mk (fn (i64) sc/Program)) (lo i64) (hi i64) (txt str)) -> bool
+    (and (viol-has (funcall mk (fx- lo 1)) txt) (not (viol-has (funcall mk lo) txt))
+         (not (viol-has (funcall mk hi) txt)) (viol-has (funcall mk (fx+ hi 1)) txt)))
+
+  ;; A program with no steps and the given header fields.
+  (def- header ((nm str) (mf i64) (ci i64) (co i64) (rate i64) (rl i64) (lat i64)) -> sc/Program
+    (sc/program-build (ir/make-kernel nm mf ci co (list rate) rl 4 2 nil 40000 nil nil) lat nil nil nil nil nil nil nil nil nil))
+
+  ;; A program with one empty periodic step.
+  (def- periodic ((kind ir/StepKind)) -> sc/Program (bare-step "pd" 4 nil 0 10000 kind nil nil))
+
+  ;; A program with one table of n samples and mirror m over a region of cnt elements.
+  (def- tabled ((n i64) (m i64) (cnt i64)) -> sc/Program
+    (sc/program-build (ir/make-kernel "tb" 4 0 0 (list 48000) 4 4 2 nil 40000 (list (reg "t" (ir/EF32) cnt (ir/KTable) "")) nil)
+                      0 nil (list (sc/make-tablespec 0 "t" "t" n m nil)) nil nil nil nil nil nil nil))
+
+  ;; Group 10: numeric header limits, identifiers, periods, table shapes, and block buffer owners hold at both ends.
+  (def t-header-limits () -> bool
+    (let* ((name-bad (lambda ((nm str)) -> bool
+                       (viol-has (header nm 8 1 1 48000 4 0) "kernel name must be a C identifier")))
+           (per "every block/control period must be in 1 .. 2^31 - 1")
+           (tab "region count must equal length + mirror")
+           (rp (rich-program t))
+           (bufs (lambda ((si i64)) -> bool
+                   (viol-has (variant rp (sc/program-kernel rp) (sc/program-params rp) (sc/program-banks rp) (sc/program-step-wires rp)
+                                      (sc/program-io-out rp) (cons (cons si nil) (sc/program-block-bufs rp)))
+                             "is duplicate or not an SKBlock"))))
+      (and (edge (lambda ((n i64)) -> sc/Program (header "h" n 1 1 48000 4 0)) 1 4096 "max_frames must be in")
+           (edge (lambda ((n i64)) -> sc/Program (header "h" 8 n 1 48000 4 0)) 0 64 "channel counts must be in")
+           (edge (lambda ((n i64)) -> sc/Program (header "h" 8 1 n 48000 4 0)) 0 64 "channel counts must be in")
+           (edge (lambda ((n i64)) -> sc/Program (header "h" 8 1 1 n 4 0)) 1 384000 "rates must be non-empty")
+           (edge (lambda ((n i64)) -> sc/Program (header "h" 8 1 1 48000 n 0)) 4 12 "ring_log2 must be in 4 .. 12")
+           (edge (lambda ((n i64)) -> sc/Program (header "h" 8 1 1 48000 4 n)) 0 4294967295 "latency_frames must be in")
+           (edge (lambda ((n i64)) -> sc/Program (periodic (ir/SKBlock n))) 1 2147483647 per)
+           (edge (lambda ((n i64)) -> sc/Program (periodic (ir/SKControl n))) 1 2147483647 per)
+           (not (funcall name-bad "azAZ_09")) (funcall name-bad "") (funcall name-bad "0a") (funcall name-bad "_adsp_i_")
+           (equal (sc/program-io-in (header "h" 8 0 1 48000 4 0)) "") (equal (sc/program-io-out (header "h" 8 1 0 48000 4 0)) "")
+           (not (viol-has (tabled 4 0 4) tab)) (not (viol-has (tabled 4 4 8) tab)) (viol-has (tabled 4 5 9) tab)
+           (viol-has (tabled 0 0 0) tab)
+           (funcall bufs 0) (funcall bufs 1) (funcall bufs 3)
+           (null (sc/program-violations (sc/program-build (ir/make-kernel "b0" 8 1 0 (list 48000) 4 4 2 nil 20000 nil
+                                                                          (list (ir/make-step "n" (ir/SKBlock 4) 1 0 nil)))
+                                                          0 nil nil nil nil (list (list (sc/WireIn 0))) nil nil nil nil))))))
+
+  ;; Two five-coefficient banks over disjoint regions, resetting the named state regions; the first bank's target
+  ;; region and physical order are chosen by the caller.
+  (def- two-banks ((tgt str) (l2p (list i64)) (sa str) (sb str)) -> sc/Program
+    (let* ((bk (lambda ((id i64) (pre str) (tg str) (lp (list i64)) (s str)) -> sc/BankSpec
+                 (sc/make-bankspec id pre (cat pre "a") tg (cat pre "p") (cat pre "s") 5 5 t 10.0 0.001 t lp
+                                   (list 1.0 0.0 0.0 0.0 0.0) (list s) 0 0)))
+           (rs (lambda ((pre str)) -> (list ir/Region)
+                 (list (reg (cat pre "a") (ir/EF32) 5 (ir/KBank) "") (reg (cat pre "t") (ir/EF32) 5 (ir/KBank) "")
+                       (reg (cat pre "p") (ir/EF32) 5 (ir/KBank) "") (reg (cat pre "s") (ir/EF32) 5 (ir/KStage) ""))))
+           (regs (append (funcall rs "x") (append (funcall rs "y") (list (reg "s1" (ir/EF32) 1 (ir/KState) "n")
+                                                                         (reg "s2" (ir/EF32) 1 (ir/KState) "n"))))))
+      (sc/program-build (ir/make-kernel "tb" 8 0 0 (list 48000) 4 6 6 nil 40000 regs nil) 0 nil nil
+                        (list (funcall bk 0 "x" tgt l2p sa) (funcall bk 1 "y" "yt" (list 0 1 2 3 4) sb))
+                        nil nil nil nil nil nil)))
+
+  ;; Group 11: bank regions, bank order, initial images, and delay declarations are refused by name, and a delay write is
+  ;; remembered across every later step.
+  (def t-storage () -> bool
+    (let* ((id5 (list 0 1 2 3 4))
+           (rs (list (reg "s" (ir/EF32) 2 (ir/KState) "n") (reg "c" (ir/EF32) 1 (ir/KConst) "")))
+           (init (lambda ((rst (list sc/ResetInit)) (cts (list sc/ConstInit))) -> sc/Program
+                   (sc/program-build (ir/make-kernel "in" 4 0 0 (list 48000) 4 4 2 nil 10000 rs nil) 0 nil nil nil nil nil nil
+                                     rst cts nil)))
+           (c1 (list (sc/make-constinit "c" (list (ev/VF 1.0)))))
+           (sized (lambda ((n i64) (u i64)) -> bool
+                    (viol-has (sc/program-build (ir/make-kernel "sz" 4 0 0 (list 48000) 4 4 4 nil 10000 nil nil) 0 nil nil
+                                                (list (sc/make-bankspec 0 "b" "ba" "bt" "bp" "bs" n u t 1.0 0.0 nil nil nil nil 0 0))
+                                                nil nil nil nil nil nil)
+                              "size must be a positive multiple of unit_size")))
+           (dls (list (reg "d1" (ir/EF32) 4 (ir/KState) "n") (reg "d2" (ir/EF32) 4 (ir/KState) "n")
+                      (reg "d3" (ir/EF32) 3 (ir/KState) "n")))
+           ;; Whether value v fits a one-element reset image of element type el.
+           (fits (lambda ((el ir/Elem) (v int)) -> bool
+                   (not (viol-has (sc/program-build (ir/make-kernel "ri" 4 0 0 (list 48000) 4 4 2 nil 10000
+                                                                    (list (reg "s" el 1 (ir/KState) "n")) nil)
+                                                    0 nil nil nil nil nil nil (list (sc/make-resetinit "s" (list (ev/VI v)))) nil nil)
+                                  "invalid or non-finite reset value"))))
+           (w (lambda ((ln str)) -> ir/Stmt (ir/SDelayWrite ln (ir/XF32 0))))
+           (rd (letf "a" (ir/XDelayRead "d1" (ir/XInt (ir/TI32) 1))))
+           (out (ir/SOut 0 (ir/XF32 0)))
+           (three (lambda ((a (list ir/Stmt)) (b (list ir/Stmt)) (c (list ir/Stmt)) (ds (list str))) -> sc/Program
+                    (multi "d3" dls (list (fstep 0 1 (cons out a)) (fstep 0 0 b) (fstep 0 0 c)) ds (list nil nil nil))))
+           (two (list "d1" "d2")))
+      (and (null (sc/program-violations (two-banks "xt" (list 4 3 2 1 0) "s1" "s2")))
+           (viol-has (two-banks "xa" id5 "s1" "s2") "bank regions must be distinct")
+           (viol-has (two-banks "xt" (list 0 0 2 3 4) "s1" "s2") "log_to_phys is not a bijection")
+           (viol-has (two-banks "xt" (list 0 1 2 3 5) "s1" "s2") "log_to_phys is not a bijection")
+           (viol-has (two-banks "xt" id5 "s1" "s1") "state_regions must be disjoint across banks")
+           (not (funcall sized 4 2)) (funcall sized 0 2) (funcall sized 4 3)
+           (null (sc/program-violations (funcall init (list (sc/make-resetinit "s" (list (ev/VF 0.5) (ev/VF 0.25)))) c1)))
+           (viol-has (funcall init (list (sc/make-resetinit "s" (list (ev/VF 0.5)))) c1) "value count mismatch")
+           (viol-has (funcall init (list (sc/make-resetinit "_adsp_sched" (list (ev/VI 1)))) c1) "must target a node KState region")
+           (viol-has (funcall init nil nil) "const region 'c' has no ConstInit data")
+           (null (sc/program-violations (funcall three (list rd) (list (funcall w "d1")) (list (funcall w "d2")) two)))
+           (viol-has (funcall three (list (funcall w "d1")) (list (funcall w "d2")) (list rd) two) "after an earlier step wrote it")
+           (viol-has (funcall three (list rd) nil nil (list "d2")) "delay line 'd1' is used in a step but not declared")
+           (viol-has (funcall three nil nil nil (list "d3")) "capacity must be a positive power of two")
+           (viol-has (multi "d0" (list (reg "d0" (ir/EF32) 0 (ir/KState) "n")) (list (fstep 0 1 (list out))) (list "d0") (list nil))
+                     "capacity must be a positive power of two")
+           (funcall fits (ir/EI16) 32767) (funcall fits (ir/EI16) -32768)
+           (not (funcall fits (ir/EI16) 32768)) (not (funcall fits (ir/EI16) -32769))
+           (funcall fits (ir/EI32) 2147483647) (funcall fits (ir/EI32) -2147483648)
+           (not (funcall fits (ir/EI32) 2147483648)) (not (funcall fits (ir/EI32) -2147483649))
+           (funcall fits (ir/EI64) 9223372036854775807) (funcall fits (ir/EI64) -9223372036854775808)
+           (not (funcall fits (ir/EI64) 9223372036854775808)) (not (funcall fits (ir/EI64) -9223372036854775809)))))
+)
