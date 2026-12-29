@@ -129,22 +129,59 @@
   ;; bit 7 up = 1 + the word index of the latest label, which peepholes must not cross.
   ;; fix-mask: homes (bit 0..5 = x23..x28, bit 6+s = slot s) whose value passed a fixnum tag check
   ;; on every path to this point. Homes are immutable, so a branch only has to restore the mask.
-  (struct FnEmit
-    (words-rev (list i64))
-    (wlen i64)
+  ;; The state is split in two halves, so that an update copies only the half that it changes.
+  ;; This one changes rarely: registers, slots, relocations and the module pool.
+  (struct EmitRegs
     (base-widx i64)
     (next-lbl i64)
-    (labels (map i64 i64))
-    (lfix (list LocalFixup))
-    (fcalls (list FnCallFixup))
     (trelocs (list TextReloc))
     (cur-slot i64)
     (max-slot i64)
     (reg-mask i64)
     (used-regs i64)
+    (pool ModPool))
+
+  ;; The half that changes with almost every instruction.
+  (struct EmitCode
+    (words-rev (list i64))
+    (wlen i64)
+    (labels (map i64 i64))
+    (lfix (list LocalFixup))
+    (fcalls (list FnCallFixup))
     (cold-flags i64)
     (fix-mask i64)
-    (pool ModPool))
+    (regs EmitRegs))
+
+  (type FnEmit EmitCode)
+
+  ;; Build a state from its fields in their public order.
+  (def make-fnemit ((words-rev (list i64)) (wlen i64) (base-widx i64) (next-lbl i64) (labels (map i64 i64))
+                    (lfix (list LocalFixup)) (fcalls (list FnCallFixup)) (trelocs (list TextReloc))
+                    (cur-slot i64) (max-slot i64) (reg-mask i64) (used-regs i64) (cold-flags i64) (fix-mask i64)
+                    (pool ModPool)) -> FnEmit
+    (make-emitcode words-rev wlen labels lfix fcalls cold-flags fix-mask
+                   (make-emitregs base-widx next-lbl trelocs cur-slot max-slot reg-mask used-regs pool)))
+
+  ;; Field readers of the two halves.
+  (def fnemit-words-rev ((st FnEmit)) -> (list i64) (emitcode-words-rev st))
+  (def fnemit-wlen ((st FnEmit)) -> i64 (emitcode-wlen st))
+  (def fnemit-labels ((st FnEmit)) -> (map i64 i64) (emitcode-labels st))
+  (def fnemit-lfix ((st FnEmit)) -> (list LocalFixup) (emitcode-lfix st))
+  (def fnemit-fcalls ((st FnEmit)) -> (list FnCallFixup) (emitcode-fcalls st))
+  (def fnemit-cold-flags ((st FnEmit)) -> i64 (emitcode-cold-flags st))
+  (def fnemit-fix-mask ((st FnEmit)) -> i64 (emitcode-fix-mask st))
+  (def fnemit-base-widx ((st FnEmit)) -> i64 (emitregs-base-widx (emitcode-regs st)))
+  (def fnemit-next-lbl ((st FnEmit)) -> i64 (emitregs-next-lbl (emitcode-regs st)))
+  (def fnemit-trelocs ((st FnEmit)) -> (list TextReloc) (emitregs-trelocs (emitcode-regs st)))
+  (def fnemit-cur-slot ((st FnEmit)) -> i64 (emitregs-cur-slot (emitcode-regs st)))
+  (def fnemit-max-slot ((st FnEmit)) -> i64 (emitregs-max-slot (emitcode-regs st)))
+  (def fnemit-reg-mask ((st FnEmit)) -> i64 (emitregs-reg-mask (emitcode-regs st)))
+  (def fnemit-used-regs ((st FnEmit)) -> i64 (emitregs-used-regs (emitcode-regs st)))
+  (def fnemit-pool ((st FnEmit)) -> ModPool (emitregs-pool (emitcode-regs st)))
+
+  ;; Replace the fixnum proofs, without a copy when they stay the same.
+  (def fnemit-with-fix-mask ((st FnEmit) (mask i64)) -> FnEmit
+    (if (= mask (emitcode-fix-mask st)) st (emitcode-with-fix-mask st mask)))
 
   (data LowRes
     (LowOk (st FnEmit))
@@ -154,45 +191,33 @@
   ;; FnEmit low-level helpers, register allocator & cold-stub marking
   ;; ---------------------------------------------------------------------------
 
-  ;; Single-allocation FnEmit updater macro validating keys at macro-expansion time and evaluating st once.
-  (defmacro upd-fe (st &rest kvs)
-    (let* ((fields '(words-rev wlen base-widx next-lbl labels lfix fcalls trelocs
-                     cur-slot max-slot reg-mask used-regs cold-flags fix-mask pool))
-           (parse (lambda (self xs acc)
-                    (cond
-                      ((null xs) acc)
-                      ((not (pairp (cdr xs))) (error "upd-fe: odd key-value arguments"))
-                      (t
-                       (let ((k (car xs)))
-                         (cond
-                           ((not (symbolp k)) (error (cat "upd-fe: non-symbol field key " (format-sexp k))))
-                           ((null (member k fields)) (error (cat "upd-fe: unknown field " (str k))))
-                           ((has acc k) (error (cat "upd-fe: duplicate field " (str k))))
-                           (t (funcall self self (cddr xs) (put acc k (cadr xs))))))))))
-           (m (funcall parse parse kvs (map)))
-           (direct (and (symbolp st) (not (eq st t))))
-           (sv (if direct st `st#))
-           (mk (lambda (self fs)
-                 (if (null fs) nil
-                   (let ((f (car fs)))
-                     (cons (if (has m f) (get m f) (list (sym (cat "fnemit-" (str f))) sv))
-                           (funcall self self (cdr fs)))))))
-           (body (cons 'make-fnemit (funcall mk mk fields))))
-      (if direct body `(let ((,sv ,st)) ,body))))
+  ;; Append one word together with the fixup lists that describe it.
+  (def- push-word ((st FnEmit) (w i64) (lfix (list LocalFixup)) (fcalls (list FnCallFixup))) -> FnEmit
+    (make-emitcode (cons w (emitcode-words-rev st)) (+ (emitcode-wlen st) 1) (emitcode-labels st) lfix fcalls
+                   (emitcode-cold-flags st) (emitcode-fix-mask st) (emitcode-regs st)))
+
+  ;; Replace the pending words and their count.
+  (def- with-words ((st FnEmit) (rev (list i64)) (n i64)) -> FnEmit
+    (make-emitcode rev n (emitcode-labels st) (emitcode-lfix st) (emitcode-fcalls st)
+                   (emitcode-cold-flags st) (emitcode-fix-mask st) (emitcode-regs st)))
 
   (def emit-w ((st FnEmit) (w i64)) -> FnEmit
-    (upd-fe st words-rev (cons w (fnemit-words-rev st)) wlen (+ (fnemit-wlen st) 1)))
+    (push-word st w (emitcode-lfix st) (emitcode-fcalls st)))
+
+  ;; Append two words with one state update.
+  (def- emit-w2 ((st FnEmit) (a i64) (b i64)) -> FnEmit
+    (with-words st (cons b (cons a (emitcode-words-rev st))) (+ (emitcode-wlen st) 2)))
 
   ;; Reverse incoming words onto the pending instruction list before rebuilding the emitter state.
   (def- emit-ws-loop ((st FnEmit) (ws (list i64)) (rev (list i64)) (n i64)) -> FnEmit
     (if (null ws)
-      (upd-fe st words-rev rev wlen n)
+      (with-words st rev n)
       (emit-ws-loop st (cdr ws) (cons (car ws) rev) (+ n 1))))
 
   ;; Append an instruction sequence in its original order.
   (def emit-ws ((st FnEmit) (ws (list i64))) -> FnEmit
     (if (null ws) st
-      (emit-ws-loop st ws (fnemit-words-rev st) (fnemit-wlen st))))
+      (emit-ws-loop st ws (emitcode-words-rev st) (emitcode-wlen st))))
 
   (def emit-imm64 ((st FnEmit) (rd i64) (v i64)) -> FnEmit
     (emit-ws st (enc/encode-imm64-words rd v)))
@@ -200,31 +225,32 @@
   (def emit-fixnum ((st FnEmit) (rd i64) (v i64)) -> FnEmit
     (emit-ws st (enc/encode-fixnum-words rd v)))
 
+  ;; Note that a shared trap jump is needed. Only the first mark of each kind changes the state.
   (def mark-cold ((st FnEmit) (bit i64)) -> FnEmit
-    (fnemit-with-cold-flags st (fxor (fnemit-cold-flags st) bit)))
+    (let* ((old (emitcode-cold-flags st)) (new (fxor old bit)))
+      (if (= new old) st (emitcode-with-cold-flags st new))))
 
   (def alloc-lbl ((st FnEmit)) -> (pair FnEmit i64)
-    (let ((id (fnemit-next-lbl st)))
-      (cons (fnemit-with-next-lbl st (+ id 1)) id)))
+    (let* ((rs (emitcode-regs st)) (id (emitregs-next-lbl rs)))
+      (cons (emitcode-with-regs st (emitregs-with-next-lbl rs (+ id 1))) id)))
 
   ;; Bind lbl to the next instruction and note its word index above the cold-flag bits.
   (def bind-lbl ((st FnEmit) (lbl i64)) -> FnEmit
-    (let ((n (fnemit-wlen st)))
-      (upd-fe st labels (put (fnemit-labels st) lbl n)
-              cold-flags (fxor (fxand (fnemit-cold-flags st) 127) (fxshl (+ n 1) 7)))))
+    (let ((n (emitcode-wlen st)))
+      (make-emitcode (emitcode-words-rev st) n (put (emitcode-labels st) lbl n)
+                     (emitcode-lfix st) (emitcode-fcalls st)
+                     (fxor (fxand (emitcode-cold-flags st) 127) (fxshl (+ n 1) 7))
+                     (emitcode-fix-mask st) (emitcode-regs st))))
 
-  ;; True when a jump can land on the next instruction, so it must not rely on the previous one.
-  (def- label-here? ((st FnEmit)) -> bool
-    (= (fxshr (fnemit-cold-flags st) 7) (+ (fnemit-wlen st) 1)))
-
-  ;; The previous instruction word, or 0.
+  ;; The previous instruction word, or 0 when a peephole must not rely on it: at the start, and
+  ;; where a jump can land on the next instruction.
   (def- prev-word ((st FnEmit)) -> i64
-    (let ((ws (fnemit-words-rev st))) (if (null ws) 0 (car ws))))
+    (let ((ws (emitcode-words-rev st)))
+      (if (or (null ws) (= (fxshr (emitcode-cold-flags st) 7) (+ (emitcode-wlen st) 1))) 0 (car ws))))
 
-  ;; Record a local fixup and reserve its instruction slot in one state update.
+  ;; Record a local fixup and reserve its instruction with a NOP, which apply-patches looks for.
   (def emit-lfix ((st FnEmit) (fx LocalFixup)) -> FnEmit
-    (upd-fe st words-rev (cons (enc/ins-nop) (fnemit-words-rev st))
-            wlen (+ (fnemit-wlen st) 1) lfix (cons fx (fnemit-lfix st))))
+    (push-word st (enc/ins-nop) (cons fx (emitcode-lfix st)) (emitcode-fcalls st)))
 
   (def emit-b ((st FnEmit) (lbl i64)) -> FnEmit
     (emit-lfix st (FixB (fnemit-wlen st) lbl)))
@@ -242,12 +268,22 @@
   (def emit-exit-adr ((st FnEmit)) -> FnEmit
     (emit-lfix st (FixAdr (fnemit-wlen st) 21 1)))
 
+  ;; Replace the slot and register allocation, without a copy when nothing changes.
+  (def- with-alloc ((st FnEmit) (slot i64) (max-slot i64) (mask i64) (used i64)) -> FnEmit
+    (let ((rs (emitcode-regs st)))
+      (if (and (= slot (emitregs-cur-slot rs)) (= mask (emitregs-reg-mask rs))
+               (= max-slot (emitregs-max-slot rs)) (= used (emitregs-used-regs rs)))
+        st
+        (emitcode-with-regs st
+          (make-emitregs (emitregs-base-widx rs) (emitregs-next-lbl rs) (emitregs-trelocs rs)
+                         slot max-slot mask used (emitregs-pool rs))))))
+
   (def set-slot ((st FnEmit) (s i64)) -> FnEmit
-    (let ((ms (if (> s (fnemit-max-slot st)) s (fnemit-max-slot st))))
-      (upd-fe st cur-slot s max-slot ms)))
+    (let ((ms (fnemit-max-slot st)))
+      (with-alloc st s (if (> s ms) s ms) (fnemit-reg-mask st) (fnemit-used-regs st))))
 
   (def restore-scope ((st FnEmit) (saved-slot i64) (saved-mask i64)) -> FnEmit
-    (upd-fe st cur-slot saved-slot reg-mask saved-mask))
+    (with-alloc st saved-slot (fnemit-max-slot st) saved-mask (fnemit-used-regs st)))
 
   (def alloc-slots ((st FnEmit) (n i64)) -> (pair FnEmit i64)
     (let ((base (fnemit-cur-slot st)))
@@ -285,8 +321,8 @@
     (let ((bit (first-free-reg (fnemit-reg-mask st) 0)))
       (if (>= bit 0)
         (let ((m (fxshl 1 bit)) (loc (LocReg (+ 23 bit))))
-          (cons (clear-fix (upd-fe st reg-mask (fxor (fnemit-reg-mask st) m)
-                                      used-regs (fxor (fnemit-used-regs st) m)) loc)
+          (cons (clear-fix (with-alloc st (fnemit-cur-slot st) (fnemit-max-slot st) (fxor (fnemit-reg-mask st) m)
+                                       (fxor (fnemit-used-regs st) m)) loc)
                 loc))
         (let* ((ar (alloc-slots st 1)) (loc (LocStack (cdr ar))))
           (cons (clear-fix (car ar) loc) loc)))))
@@ -295,17 +331,24 @@
   ;; register: this is its 8-byte-scaled offset from SP.
   (def slot-word ((s i64)) -> i64 (+ s 2))
 
+  ;; The LDP that joins prev, when that is a load of a neighbor of SP word w into another register
+  ;; than rd, with a load of w into rd. Otherwise 0. 0xF94003E0 is LDR Xt, [SP, #imm].
+  (def- join-loads ((prev i64) (rd i64) (w i64)) -> i64
+    (if (not (= (fxand prev 4290773984) 4181722080)) 0
+      (let ((pt (fxand prev 31)) (pw (fxand (fxshr prev 10) 4095)))
+        (cond ((= pt rd) 0)
+              ((and (= (+ pw 1) w) (<= pw 63)) (enc/ins-ldp pt rd 31 pw))
+              ((and (= (+ w 1) pw) (<= w 63)) (enc/ins-ldp rd pt 31 w))
+              (t 0)))))
+
   ;; Load rd from the SP word w. Straight after its own store the value is still in rd, and a
-  ;; load straight after that of a neighbor word becomes one LDP (0xF94003E0: LDR Xt, [SP, #imm]).
+  ;; load straight after that of a neighbor word becomes one LDP.
   (def- emit-load-near ((st FnEmit) (rd i64) (w i64)) -> FnEmit
-    (let* ((prev (prev-word st)) (pt (fxand prev 31)) (pw (fxand (fxshr prev 10) 4095)) (lo (if (< pw w) pw w)))
+    (let* ((prev (prev-word st)) (both (join-loads prev rd w)))
       (cond
-        ((and (= prev (enc/ins-str-x rd 31 w)) (not (label-here? st))) st)
-        ((and (= (fxand prev 4290773984) 4181722080) (not (= pt rd)) (<= lo 63) (= (+ pw w) (+ lo lo 1))
-              (not (label-here? st)))
-         (upd-fe st words-rev (cons (if (= lo pw) (enc/ins-ldp pt rd 31 lo) (enc/ins-ldp rd pt 31 lo))
-                                    (cdr (fnemit-words-rev st)))))
-        (t (emit-w st (enc/ins-ldr-x rd 31 w))))))
+        ((= prev (enc/ins-str-x rd 31 w)) st)
+        ((= both 0) (emit-w st (enc/ins-ldr-x rd 31 w)))
+        (t (with-words st (cons both (cdr (emitcode-words-rev st))) (emitcode-wlen st))))))
 
   (def emit-load-slot ((st FnEmit) (rd i64) (s i64)) -> FnEmit
     (if (< (slot-word s) 4096)
@@ -324,7 +367,7 @@
   (def emit-load-loc ((st FnEmit) (rd i64) (loc VarLoc)) -> FnEmit
     (match loc
       ((LocReg r)
-       (if (or (= rd r) (and (= (prev-word st) (enc/ins-mov r rd)) (not (label-here? st)))) st
+       (if (or (= rd r) (= (prev-word st) (enc/ins-mov r rd))) st
          (emit-w st (enc/ins-mov rd r))))
       ((LocStack s) (emit-load-slot st rd s))))
 
@@ -383,10 +426,12 @@
                 idx)))))
 
   ;; Replace the module constant pool inside FnEmit st.
-  (def with-pool ((st FnEmit) (mp ModPool)) -> FnEmit (fnemit-with-pool st mp))
+  (def with-pool ((st FnEmit) (mp ModPool)) -> FnEmit
+    (emitcode-with-regs st (emitregs-with-pool (emitcode-regs st) mp)))
 
   (def push-treloc ((st FnEmit) (tr TextReloc)) -> FnEmit
-    (fnemit-with-trelocs st (cons tr (fnemit-trelocs st))))
+    (let ((rs (emitcode-regs st)))
+      (emitcode-with-regs st (emitregs-with-trelocs rs (cons tr (emitregs-trelocs rs))))))
 
   (def emit-call-ext ((st FnEmit) (name str)) -> FnEmit
     (let* ((ir (pool-intern-ext (fnemit-pool st) name))
@@ -397,10 +442,8 @@
 
   ;; Reserve one branch slot and record its target in one state update.
   (def- emit-fn-branch ((st FnEmit) (fn-idx i64) (w i64) (jump bool)) -> FnEmit
-    (let* ((n (fnemit-wlen st))
-           (fix (make-fncallfixup n fn-idx jump)))
-      (upd-fe st words-rev (cons w (fnemit-words-rev st))
-              wlen (+ n 1) fcalls (cons fix (fnemit-fcalls st)))))
+    (push-word st w (emitcode-lfix st)
+               (cons (make-fncallfixup (emitcode-wlen st) fn-idx jump) (emitcode-fcalls st))))
 
   ;; Tail exit to a function or stub that returns to our caller.
   (def emit-jump-fn ((st FnEmit) (fn-idx i64)) -> FnEmit
@@ -446,13 +489,13 @@
                           (t 0)))
            (shift (if (= pattern 0) k (+ k 3)))
            (s2 (if (= pattern 0) (emit-imm64 st 10 (car magic))
-                 (emit-w (emit-w st pattern) (enc/ins-add-imm 10 10 1))))
+                 (emit-w2 st pattern (enc/ins-add-imm 10 10 1))))
            (s3 (emit-w s2 (enc/ins-smulh 11 r 10)))
            (s4 (if (= shift 0) s3 (emit-w s3 (enc/ins-asr-imm 11 11 shift))))
-           (s5 (emit-w s4 (enc/ins-sub-asr63 11 11 r))))
+           (round (enc/ins-sub-asr63 11 11 r)))
       (if is-mod
-        (emit-w (emit-fixnum s5 10 d) (enc/ins-msub 0 11 10 r))
-        (emit-w s5 (enc/ins-lsl3 0 11)))))
+        (emit-w (emit-fixnum (emit-w s4 round) 10 d) (enc/ins-msub 0 11 10 r))
+        (emit-w2 s4 round (enc/ins-lsl3 0 11)))))
 
   ;; A virtual callee entry needs the caller's depth snapshot in x22.
   (def has-inline-entry? ((st FnEmit)) -> bool
@@ -462,9 +505,7 @@
   ;; reservation would incorrectly trap on untaken calls or before argument traps.
   ;; The leaf has no MIR calls, so the callee's increment need not be stored.
   (def emit-inline-entry ((st FnEmit)) -> FnEmit
-    (let* ((s0 (mark-cold st 32))
-           (s1 (emit-w s0 (enc/ins-ldr-x 9 19 11)))
-           (s2 (emit-w s1 (enc/ins-subs-imm 9 9 1)))
+    (let* ((s2 (emit-w2 (mark-cold st 32) (enc/ins-ldr-x 9 19 11) (enc/ins-subs-imm 9 9 1)))
            (s3 (emit-bcond s2 (enc/cc-le) 6))
            (s4 (emit-w s3 (enc/ins-str-x 9 19 11))))
       ;; w22 is the admitted caller depth minus 256, so zero means no room.
@@ -472,23 +513,22 @@
 
   ;; Unconditional trap to code.
   (def emit-trap ((st FnEmit) (code i64)) -> FnEmit
-    (cond
-      ((= code (p/AM-ERR-INVALID)) (emit-jump-fn st (stubs/STUB-INVALID)))
-      ((= code (p/AM-ERR-OVERFLOW)) (emit-jump-fn st (stubs/STUB-OVERFLOW)))
-      ((= code (p/AM-ERR-DIV-ZERO)) (emit-jump-fn st (stubs/STUB-DIV-ZERO)))
-      (t (emit-jump-fn (emit-imm64 st 9 code) (stubs/STUB-TRAP)))))
+    (let ((sid (cond ((= code (p/AM-ERR-INVALID)) (stubs/STUB-INVALID))
+                     ((= code (p/AM-ERR-OVERFLOW)) (stubs/STUB-OVERFLOW))
+                     ((= code (p/AM-ERR-DIV-ZERO)) (stubs/STUB-DIV-ZERO))
+                     (t (stubs/STUB-TRAP)))))
+      (emit-jump-fn (if (= sid (stubs/STUB-TRAP)) (emit-imm64 st 9 code) st) sid)))
 
   ;; Convert 0/1 in x0 to AM_FALSE(9)/AM_TRUE(17). Every caller supplies
   ;; exactly CSET's 0/1 or a bool stub's masked 0/1, so no mask is needed.
   (def emit-bool-box ((st FnEmit)) -> FnEmit
-    (emit-w (emit-w st (enc/ins-lsl3 0 0)) (enc/ins-add-imm 0 0 9)))
+    (emit-w2 st (enc/ins-lsl3 0 0) (enc/ins-add-imm 0 0 9)))
 
   ;; 3-insn CCMP test of register r: branches to lbl iff r is falsy, that is AM_NIL(1) or
   ;; AM_FALSE(9), or iff it is anything else when falsy is nil.
   (def emit-br-bool ((st FnEmit) (r i64) (lbl i64) (falsy bool)) -> FnEmit
-    (let* ((s1 (emit-w st (enc/ins-cmp-imm r 1)))
-           (s2 (emit-w s1 (enc/ins-ccmp-imm r 9 4 (enc/cc-ne)))))
-      (emit-bcond s2 (if falsy (enc/cc-eq) (enc/cc-ne)) lbl)))
+    (emit-bcond (emit-w2 st (enc/ins-cmp-imm r 1) (enc/ins-ccmp-imm r 9 4 (enc/cc-ne)))
+                (if falsy (enc/cc-eq) (enc/cc-ne)) lbl))
 
   ;; ---------------------------------------------------------------------------
 
@@ -532,12 +572,10 @@
   ;; Frames past 504 B (up to the 4096 B guard) use sub sp and address the save area through x9.
   (def emit-pro-frame ((st FnEmit) (frame-bytes i64) (slots-bytes i64) (regs (list i64))) -> FnEmit
     (if (<= frame-bytes 504)
-      (let* ((s1 (emit-w st (enc/ins-stp-pre 29 30 31 (- 0 (/ frame-bytes 8)))))
-             (s2 (emit-w s1 (enc/ins-add-imm 29 31 0))))
+      (let ((s2 (emit-w2 st (enc/ins-stp-pre 29 30 31 (- 0 (/ frame-bytes 8))) (enc/ins-add-imm 29 31 0))))
         (emit-saved-regs s2 regs 31 (+ 2 (/ slots-bytes 8)) nil))
-      (let* ((s1 (emit-w (emit-sp-adj st frame-bytes t) (enc/ins-stp 29 30 31 0)))
-             (s2 (emit-save-base (emit-w s1 (enc/ins-add-imm 29 31 0)) slots-bytes)))
-        (emit-saved-regs s2 regs 9 0 nil))))
+      (let ((s1 (emit-w2 (emit-sp-adj st frame-bytes t) (enc/ins-stp 29 30 31 0) (enc/ins-add-imm 29 31 0))))
+        (emit-saved-regs (emit-save-base s1 slots-bytes) regs 9 0 nil))))
 
   ;; Restore exactly what emit-pro-frame saved and release the frame.
   (def emit-epi-frame ((st FnEmit) (frame-bytes i64) (slots-bytes i64) (regs (list i64))) -> FnEmit
@@ -547,33 +585,42 @@
       (let ((s1 (emit-saved-regs (emit-save-base st slots-bytes) regs 9 0 t)))
         (emit-sp-adj (emit-w s1 (enc/ins-ldp 29 30 31 0)) frame-bytes nil))))
 
-  ;; Bind each (label . stub) to one jump: B.cond and CBZ reach only 2^18 words, and B reaches
+  ;; Bind a used trap label to one jump: B.cond and CBZ reach only 2^18 words, and B reaches
   ;; the whole module. The jump of an earlier function serves again while it is close enough.
-  (def- emit-trap-jumps ((st FnEmit) (arms (list (pair i64 i64)))) -> FnEmit
-    (if (null arms) st
-      (let* ((lbl (car (car arms))) (mp (fnemit-pool st)) (base (fnemit-base-widx st))
+  (def- emit-trap-jump ((st FnEmit) (use bool) (lbl i64) (sid i64)) -> FnEmit
+    (if (not use) st
+      (let* ((mp (fnemit-pool st)) (base (fnemit-base-widx st))
              (here (+ base (fnemit-wlen st))) (at (get-or (modpool-tails mp) lbl -1)))
-        (emit-trap-jumps
-          (if (and (>= at 0) (<= (- here at) 262144))
-            (fnemit-with-labels st (put (fnemit-labels st) lbl (- at base)))
-            (emit-jump-fn (bind-lbl (with-pool st (modpool-with-tails mp (put (modpool-tails mp) lbl here))) lbl)
-                          (cdr (car arms))))
-          (cdr arms)))))
+        (if (and (>= at 0) (<= (- here at) 262144))
+          (emitcode-with-labels st (put (fnemit-labels st) lbl (- at base)))
+          (emit-jump-fn (bind-lbl (with-pool st (modpool-with-tails mp (put (modpool-tails mp) lbl here))) lbl) sid)))))
 
   ;; Emit the referenced trap jumps after the function's return.
   (def emit-cold-stubs ((st FnEmit) (flags i64) (has-tail bool)) -> FnEmit
-    (let* ((on (lambda ((bit i64)) -> bool (not (= (fxand flags bit) 0))))
-           (arm (lambda ((use bool) (lbl i64) (sid i64)) -> (list (pair i64 i64)) (if use (list (cons lbl sid)) nil))))
-      (emit-trap-jumps st
-        (append (funcall arm (funcall on 2) 4 (stubs/STUB-INVALID))
-                (append (funcall arm (funcall on 4) 5 (stubs/STUB-OVERFLOW))
-                        (append (funcall arm (funcall on 8) 10 (stubs/STUB-DIV-ZERO))
-                                (append (funcall arm (or has-tail (funcall on 32)) 6 (stubs/STUB-FUEL))
-                                        (append (funcall arm (funcall on 32) 11 (stubs/STUB-STACK))
-                                                (funcall arm (funcall on 64) 12 (stubs/STUB-WORK))))))))))
+    (let* ((inline (not (= (fxand flags 32) 0)))
+           (s1 (emit-trap-jump st (not (= (fxand flags 2) 0)) 4 (stubs/STUB-INVALID)))
+           (s2 (emit-trap-jump s1 (not (= (fxand flags 4) 0)) 5 (stubs/STUB-OVERFLOW)))
+           (s3 (emit-trap-jump s2 (not (= (fxand flags 8) 0)) 10 (stubs/STUB-DIV-ZERO)))
+           (s4 (emit-trap-jump s3 (or has-tail inline) 6 (stubs/STUB-FUEL)))
+           (s5 (emit-trap-jump s4 inline 11 (stubs/STUB-STACK))))
+      (emit-trap-jump s5 (not (= (fxand flags 64) 0)) 12 (stubs/STUB-WORK))))
 
-  (def- disp-in-range? ((d i64) (lo i64) (hi i64)) -> bool
-    (and (>= d lo) (<= d hi)))
+  ;; Word distance from wi to the target of id, or a value past every branch range when it has none.
+  (def- target-disp ((targets (map i64 i64)) (id i64) (wi i64)) -> i64
+    (let ((at (get targets id)))
+      (if (null at) (no-target) (- at wi))))
+
+  ;; The distance that target-disp returns for an id without a target.
+  (def- no-target () -> i64 288230376151711744)
+
+  ;; True when a signed branch field with the range [-lim, lim) holds d.
+  (def- disp-in-range? ((d i64) (lim i64)) -> bool
+    (and (>= d (- 0 lim)) (< d lim)))
+
+  ;; Explain a displacement that does not fit: a missing target or one that is too far away.
+  (def- disp-err ((d i64) (id i64) (missing str) (far str)) -> (res/Result (map i64 i64) str)
+    (res/Err (if (= d (no-target)) (cat "aot_arm64: missing " missing ": " (str id))
+               (cat "aot_arm64: " far " displacement out of range: " (str d)))))
 
   ;; Checked local-fixup patcher: rejects missing labels & out-of-range signed branch displacements.
   (def build-lfix-map-checked ((fxs (list LocalFixup)) (lbls (map i64 i64))
@@ -582,40 +629,30 @@
       (res/Ok acc)
       (match (car fxs)
         ((FixB wi lbl)
-         (if (not (has lbls lbl))
-           (res/Err (cat "aot_arm64: missing B target label: " (str lbl)))
-           (let ((d (- (get lbls lbl) wi)))
-             (if (disp-in-range? d -33554432 33554431)
-               (build-lfix-map-checked (cdr fxs) lbls (put acc wi (enc/ins-b d)))
-               (res/Err (cat "aot_arm64: B branch displacement out of range: " (str d)))))))
+         (let ((d (target-disp lbls lbl wi)))
+           (if (disp-in-range? d 33554432)
+             (build-lfix-map-checked (cdr fxs) lbls (put acc wi (enc/ins-b d)))
+             (disp-err d lbl "B target label" "B branch"))))
         ((FixBCond wi cc lbl)
-         (if (not (has lbls lbl))
-           (res/Err (cat "aot_arm64: missing B.cond target label: " (str lbl)))
-           (let ((d (- (get lbls lbl) wi)))
-             (if (disp-in-range? d -262144 262143)
-               (build-lfix-map-checked (cdr fxs) lbls (put acc wi (enc/ins-bcond cc d)))
-               (res/Err (cat "aot_arm64: B.cond branch displacement out of range: " (str d)))))))
+         (let ((d (target-disp lbls lbl wi)))
+           (if (disp-in-range? d 262144)
+             (build-lfix-map-checked (cdr fxs) lbls (put acc wi (enc/ins-bcond cc d)))
+             (disp-err d lbl "B.cond target label" "B.cond branch"))))
         ((FixCbz wi r is64 lbl)
-         (if (not (has lbls lbl))
-           (res/Err (cat "aot_arm64: missing CBZ target label: " (str lbl)))
-           (let ((d (- (get lbls lbl) wi)))
-             (if (disp-in-range? d -262144 262143)
-               (build-lfix-map-checked (cdr fxs) lbls (put acc wi (enc/ins-cbz r is64 d)))
-               (res/Err (cat "aot_arm64: CBZ branch displacement out of range: " (str d)))))))
+         (let ((d (target-disp lbls lbl wi)))
+           (if (disp-in-range? d 262144)
+             (build-lfix-map-checked (cdr fxs) lbls (put acc wi (enc/ins-cbz r is64 d)))
+             (disp-err d lbl "CBZ target label" "CBZ branch"))))
         ((FixCbnz wi r is64 lbl)
-         (if (not (has lbls lbl))
-           (res/Err (cat "aot_arm64: missing CBNZ target label: " (str lbl)))
-           (let ((d (- (get lbls lbl) wi)))
-             (if (disp-in-range? d -262144 262143)
-               (build-lfix-map-checked (cdr fxs) lbls (put acc wi (enc/ins-cbnz r is64 d)))
-               (res/Err (cat "aot_arm64: CBNZ branch displacement out of range: " (str d)))))))
+         (let ((d (target-disp lbls lbl wi)))
+           (if (disp-in-range? d 262144)
+             (build-lfix-map-checked (cdr fxs) lbls (put acc wi (enc/ins-cbnz r is64 d)))
+             (disp-err d lbl "CBNZ target label" "CBNZ branch"))))
         ((FixAdr wi r lbl)
-         (if (not (has lbls lbl))
-           (res/Err (cat "aot_arm64: missing ADR target label: " (str lbl)))
-           (let ((d (- (get lbls lbl) wi)))
-             (if (disp-in-range? d -262144 262143)
-               (build-lfix-map-checked (cdr fxs) lbls (put acc wi (enc/ins-adr r d)))
-               (res/Err (cat "aot_arm64: ADR displacement out of range: " (str d))))))))))
+         (let ((d (target-disp lbls lbl wi)))
+           (if (disp-in-range? d 262144)
+             (build-lfix-map-checked (cdr fxs) lbls (put acc wi (enc/ins-adr r d)))
+             (disp-err d lbl "ADR target label" "ADR")))))))
 
   (def build-lfix-map ((fxs (list LocalFixup)) (lbls (map i64 i64))
                         (acc (map i64 i64))) -> (map i64 i64)
@@ -623,11 +660,13 @@
       ((res/Ok m) m)
       ((res/Err msg) (error msg))))
 
+  ;; Fill in the words that emit-lfix reserved. Every one of them is a NOP, so no other word
+  ;; needs a lookup.
   (def apply-patches ((ws (list i64)) (i i64) (pm (map i64 i64)) (acc (list i64))) -> (list i64)
     (if (null ws)
       (reverse acc)
-      (let ((hit (get pm i)))
-        (apply-patches (cdr ws) (+ i 1) pm (cons (if (null hit) (car ws) hit) acc)))))
+      (let ((w (car ws)))
+        (apply-patches (cdr ws) (+ i 1) pm (cons (if (= w (enc/ins-nop)) (get-or pm i w) w) acc)))))
 
   (def shift-trelocs ((rs (list TextReloc)) (byte-delta i64) (acc (list TextReloc))) -> (list TextReloc)
     (if (null rs)
@@ -661,7 +700,7 @@
     (pool ModPool))
 
   (def merge-shifted-labels ((lm (map i64 i64)) (delta i64) (dst (map i64 i64))) -> (map i64 i64)
-    (merge-lbl-keys (map-keys lm) lm delta dst))
+    (map-fold (lambda ((acc (map i64 i64)) (k i64) (at i64)) -> (map i64 i64) (put acc k (+ at delta))) dst lm))
 
   (def merge-lbl-keys ((ks (list i64)) (lm (map i64 i64)) (delta i64) (dst (map i64 i64))) -> (map i64 i64)
     (if (null ks)
@@ -692,45 +731,33 @@
   (def emit-vtable-wrapper ((kind i64) (target-fn i64) (n-strs i64) (arena-bytes i64)
                              (base-widx i64) (mp ModPool)) -> ChunkOut
     (let* ((s0 (make-fnemit nil 0 base-widx 10 (map) nil nil nil 0 0 0 0 0 0 mp))
-           ;; Canonical 64B frame: [sp+0]=fp/lr, [sp+16]=x19/x20, [sp+32]=out_ptr, [sp+40]=err(i32)
-           (s1 (emit-w s0 (enc/ins-stp-pre 29 30 31 -8)))
-           (s2 (emit-w s1 (enc/ins-add-imm 29 31 0)))
-           (s4 (emit-w s2 (enc/ins-stp 19 20 31 2)))
            (out-reg (cond ((= kind 0) 1) ((= kind 1) 3) ((= kind 2) 2) ((= kind 3) 4) (t 3)))
-           (s5 (emit-w s4 (enc/ins-mov 19 0)))
-           (s6 (emit-w s5 (enc/ins-str-x out-reg 31 4)))
-           (s7 (emit-w s6 (enc/ins-add-imm 20 31 40)))
-           (s8 (emit-w s7 (enc/ins-str-w 31 31 10)))
-           (s10 (if (and (= kind 0) (> n-strs 0))
-                  (let* ((t1 (emit-w s8 (enc/ins-mov 0 19)))
-                         (t2 (emit-imm64 t1 1 n-strs))
-                         (t3 (emit-imm64 t2 2 arena-bytes))
-                         (t4 (emit-call-ext t3 "am_rt_const_str_reserve")))
-                    (emit-cbnz t4 0 nil 1))
-                  s8))
+           ;; Canonical 64B frame: [sp+0]=fp/lr, [sp+16]=x19/x20, [sp+32]=out_ptr, [sp+40]=err(i32)
+           (s1 (emit-ws s0 (list (enc/ins-stp-pre 29 30 31 -8) (enc/ins-add-imm 29 31 0) (enc/ins-stp 19 20 31 2)
+                                 (enc/ins-mov 19 0) (enc/ins-str-x out-reg 31 4) (enc/ins-add-imm 20 31 40)
+                                 (enc/ins-str-w 31 31 10))))
+           (s2 (if (and (= kind 0) (> n-strs 0))
+                 (let ((t1 (emit-imm64 (emit-w s1 (enc/ins-mov 0 19)) 1 n-strs)))
+                   (emit-cbnz (emit-call-ext (emit-imm64 t1 2 arena-bytes) "am_rt_const_str_reserve") 0 nil 1))
+                 s1))
            ;; x1..xN already hold the args; render-row boxes its two raw indices.
-           (s12 (if (= kind 3)
-                  (emit-w (emit-w s10 (enc/ins-lsl3 2 2)) (enc/ins-lsl3 3 3))
-                  s10))
-           (s14 (emit-call-fn s12 target-fn))
-           (s15 (emit-w s14 (enc/ins-ldrsw 9 31 10)))
-           (s16 (emit-cbnz s15 9 nil 2))
-           (s16b (emit-w s16 (enc/ins-ldrsw 9 19 27)))
-           (s16c (emit-cbnz s16b 9 nil 2))
-           (s17 (emit-w (emit-w s16c (enc/ins-ldr-x 10 31 4)) (enc/ins-str-x 0 10 0)))
-           (s18 (bind-lbl s17 2))
-           (s19 (emit-w s18 (enc/ins-mov 0 9)))
-           (s20 (bind-lbl s19 1))
-           (s22 (emit-w s20 (enc/ins-ldp 19 20 31 2)))
-           (s23 (emit-w s22 (enc/ins-ldp-post 29 30 31 8)))
-           (s24 (emit-w s23 (enc/ins-ret 30)))
-           (pm (build-lfix-map (fnemit-lfix s24) (fnemit-labels s24) (map)))
-           (patched (apply-patches (reverse (fnemit-words-rev s24)) 0 pm nil)))
+           (s3 (if (= kind 3) (emit-w2 s2 (enc/ins-lsl3 2 2) (enc/ins-lsl3 3 3)) s2))
+           ;; Leave with *err or a sticky ctx->trap in x9, else store the result and return 0.
+           (s4 (emit-cbnz (emit-w (emit-call-fn s3 target-fn) (enc/ins-ldrsw 9 31 10)) 9 nil 2))
+           (s5 (emit-cbnz (emit-w s4 (enc/ins-ldrsw 9 19 27)) 9 nil 2))
+           (s6 (bind-lbl (emit-w2 s5 (enc/ins-ldr-x 10 31 4) (enc/ins-str-x 0 10 0)) 2))
+           (s7 (emit-ws (bind-lbl (emit-w s6 (enc/ins-mov 0 9)) 1)
+                         (list (enc/ins-ldp 19 20 31 2) (enc/ins-ldp-post 29 30 31 8) (enc/ins-ret 30))))
+           (pm (build-lfix-map (fnemit-lfix s7) (fnemit-labels s7) (map)))
+           (patched (apply-patches (reverse (fnemit-words-rev s7)) 0 pm nil)))
       (make-chunkout patched
-                     (shift-fcalls (fnemit-fcalls s24) base-widx nil)
-                     (shift-trelocs (fnemit-trelocs s24) (* base-widx 4) nil)
-                     (fnemit-pool s24))))
+                     (shift-fcalls (fnemit-fcalls s7) base-widx nil)
+                     (shift-trelocs (fnemit-trelocs s7) (* base-widx 4) nil)
+                     (fnemit-pool s7))))
 
+  ;; Record the B or BL that covers the distance d from word wi.
+  (def- put-branch ((acc (map i64 i64)) (wi i64) (d i64) (jump bool)) -> (map i64 i64)
+    (put acc wi (if jump (enc/ins-b d) (enc/ins-bl d))))
 
   (def build-fcall-map-checked ((fcs (list FnCallFixup)) (fn-offs (map i64 i64))
                                 (acc (map i64 i64))) -> (res/Result (map i64 i64) str)
@@ -738,14 +765,10 @@
       (res/Ok acc)
       (let* ((fc (car fcs))
              (wi (fncallfixup-widx fc))
-             (fid (fncallfixup-fn-idx fc)))
-        (if (not (has fn-offs fid))
-          (res/Err (cat "aot_arm64: missing BL call target: " (str fid)))
-          (let ((d (- (get fn-offs fid) wi)))
-            (if (disp-in-range? d -33554432 33554431)
-              (build-fcall-map-checked (cdr fcs) fn-offs
-                (put acc wi (if (fncallfixup-jump fc) (enc/ins-b d) (enc/ins-bl d))))
-              (res/Err (cat "aot_arm64: BL call displacement out of range: " (str d)))))))))
+             (d (target-disp fn-offs (fncallfixup-fn-idx fc) wi)))
+        (if (disp-in-range? d 33554432)
+          (build-fcall-map-checked (cdr fcs) fn-offs (put-branch acc wi d (fncallfixup-jump fc)))
+          (disp-err d (fncallfixup-fn-idx fc) "BL call target" "BL call")))))
 
   (def build-fcall-map ((fcs (list FnCallFixup)) (fn-offs (map i64 i64))
                          (acc (map i64 i64))) -> (map i64 i64)
@@ -760,41 +783,40 @@
       (res/Ok acc)
       (let* ((sc (car scs))
              (wi (stubs/stubcall-widx sc))
-             (tid (stubs/stubcall-target sc)))
-        (if (not (has fn-offs tid))
-          (res/Err (cat "aot_arm64: missing stub target: " (str tid)))
-          (let ((d (- (get fn-offs tid) wi)))
-            (if (disp-in-range? d -33554432 33554431)
-              (build-scall-map-checked (cdr scs) fn-offs
-                                       (put acc wi (if (stubs/stubcall-is-jump sc)
-                                                     (enc/ins-b d) (enc/ins-bl d))))
-              (res/Err (cat "aot_arm64: stub branch displacement out of range: " (str d)))))))))
+             (d (target-disp fn-offs (stubs/stubcall-target sc) wi)))
+        (if (disp-in-range? d 33554432)
+          (build-scall-map-checked (cdr scs) fn-offs (put-branch acc wi d (stubs/stubcall-is-jump sc)))
+          (disp-err d (stubs/stubcall-target sc) "stub target" "stub branch")))))
 
   ;; Stubs the functions call, plus everything those stubs need.
   (def collect-used-stubs ((fcs (list FnCallFixup)) (acc (map i64 i64))) -> (map i64 i64)
     (if (null fcs)
       acc
       (let ((id (fncallfixup-fn-idx (car fcs))))
-        (collect-used-stubs (cdr fcs) (if (< id 0) (stubs/stub-closure (list id) acc) acc)))))
+        (collect-used-stubs (cdr fcs) (if (and (< id 0) (not (has acc id))) (stubs/stub-closure (list id) acc) acc)))))
+
+  ;; The relocation of a stub at byte offset off; sym-idx is the external symbol of a call.
+  (def- stub-treloc ((kind stubs/StubRelocKind) (off i64) (sym-idx i64)) -> TextReloc
+    (match kind
+      ((stubs/SRCallExt) (TRCallExt off sym-idx))
+      ((stubs/SRAdrpCstrTab) (TRAdrpCstrTab off))
+      ((stubs/SRAddCstrTab) (TRAddCstrTab off))
+      ((stubs/SRAdrpCstrBlob) (TRAdrpCstrBlob off))
+      ((stubs/SRAddCstrBlob) (TRAddCstrBlob off))
+      ((stubs/SRAdrpKvecTab) (TRAdrpKvecTab off))
+      ((stubs/SRAddKvecTab) (TRAddKvecTab off))
+      ((stubs/SRAdrpKvecBlob) (TRAdrpKvecBlob off))
+      ((stubs/SRAddKvecBlob) (TRAddKvecBlob off))))
 
   (def intern-stub-relocs ((srs (list stubs/StubReloc)) (base-w i64) (mp ModPool)
                             (tr-acc (list TextReloc))) -> (pair ModPool (list TextReloc))
     (if (null srs)
       (cons mp tr-acc)
       (let* ((sr (car srs))
-             (off (* (+ base-w (stubs/stubreloc-widx sr)) 4)))
-        (match (stubs/stubreloc-kind sr)
-          ((stubs/SRCallExt)
-           (let ((ir (pool-intern-ext mp (stubs/stubreloc-sym sr))))
-             (intern-stub-relocs (cdr srs) base-w (car ir) (cons (TRCallExt off (cdr ir)) tr-acc))))
-          ((stubs/SRAdrpCstrTab) (intern-stub-relocs (cdr srs) base-w mp (cons (TRAdrpCstrTab off) tr-acc)))
-          ((stubs/SRAddCstrTab) (intern-stub-relocs (cdr srs) base-w mp (cons (TRAddCstrTab off) tr-acc)))
-          ((stubs/SRAdrpCstrBlob) (intern-stub-relocs (cdr srs) base-w mp (cons (TRAdrpCstrBlob off) tr-acc)))
-          ((stubs/SRAddCstrBlob) (intern-stub-relocs (cdr srs) base-w mp (cons (TRAddCstrBlob off) tr-acc)))
-          ((stubs/SRAdrpKvecTab) (intern-stub-relocs (cdr srs) base-w mp (cons (TRAdrpKvecTab off) tr-acc)))
-          ((stubs/SRAddKvecTab) (intern-stub-relocs (cdr srs) base-w mp (cons (TRAddKvecTab off) tr-acc)))
-          ((stubs/SRAdrpKvecBlob) (intern-stub-relocs (cdr srs) base-w mp (cons (TRAdrpKvecBlob off) tr-acc)))
-          ((stubs/SRAddKvecBlob) (intern-stub-relocs (cdr srs) base-w mp (cons (TRAddKvecBlob off) tr-acc)))))))
+             (kind (stubs/stubreloc-kind sr))
+             (ir (match kind ((stubs/SRCallExt) (pool-intern-ext mp (stubs/stubreloc-sym sr))) (_ (cons mp 0)))))
+        (intern-stub-relocs (cdr srs) base-w (car ir)
+          (cons (stub-treloc kind (* (+ base-w (stubs/stubreloc-widx sr)) 4) (cdr ir)) tr-acc)))))
 
   (def- shift-scalls ((scs (list stubs/StubCall)) (wdelta i64)
                       (acc (list stubs/StubCall))) -> (list stubs/StubCall)
