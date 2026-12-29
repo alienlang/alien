@@ -1,0 +1,154 @@
+;;; tests/ml/runtime_leaves/session_drivers/w8f_session_driver.aln
+;;; Module loading of the skinny GEMM kernels and the refusals of the AWQ and pretraining dispatchers inside the production library
+;;; (ext/ml/alien_ml_rt_lib.c), with a CUDA driver that exists only here. m18_w8f_shampoo_pretrain_fs_test.aln builds it, passes the
+;;; bridge table, runs it as it is and under Memcheck, and pins the number of checks.
+
+(import w18_pure_drivers.driver_kit :as k)
+(import session_drivers.session :as s)
+
+;; ---- The driver ----
+
+;; Tally 0 counts unloads, 1 has bit n when module n is live, 2 is the number of modules made so far, 3 makes loads fail when it is 1,
+;; and 4 says how the lookup of the rotary kernel fails: 0 not, 1 with a status, 2 with a null handle.
+(def- unloads () -> int !ffi (k/tally 0))
+(def- live-set () -> int !ffi (k/tally 1))
+;; Handle of module n. Kernels are 4096 past the handle of their module.
+(def- module-handle ((n int)) -> int (s/fake-handle (+ 256 n)))
+;; Number of the module with handle m, which must be loaded now, not unloaded before or never made.
+(def- live! ((what str) (m int)) -> int !ffi
+  (let ((n (/ (- m (module-handle 0)) 65536)))
+    (k/hook-chk! (cat what " of a live module")
+      (and (> n 0) (<= n (k/tally 2)) (= m (module-handle n)) (= (mod (u64-shr (live-set) n) 2) 1)))
+    n))
+
+;; cuModuleLoadDataEx.
+(def- on-load ((out int) (image int) (n i64) (keys int) (vals int)) -> i64 !ffi
+  (k/hook-chk! "module image without options" (and (not (= image 0)) (fx= n 0) (= keys 0) (= vals 0)))
+  (let ((new (k/tally! 2 (+ (k/tally 2) 1))))
+    (ffi-write-u64 out 0 (module-handle new))
+    (if (= (k/tally 3) 1) 999 (progn (k/tally! 1 (+ (live-set) (u64-shl 1 new))) 0))))
+;; cuModuleGetFunction.
+(def- on-function ((out int) (m int) (name int)) -> i64 !ffi
+  (live! "kernel" m)
+  (let ((mode (if (equal (k/cstr-at name 64) "alien_sk_rope_qkv_bshd") (k/tally 4) 0)))
+    (ffi-write-u64 out 0 (if (= mode 0) (+ m 4096) 0))
+    (if (= mode 1) 500 0)))
+;; cuModuleUnload.
+(def- on-unload ((m int)) -> i64 !ffi
+  (k/tally! 1 (- (live-set) (u64-shl 1 (live! "unload" m))))
+  (k/tally! 0 (+ (unloads) 1))
+  0)
+;; cuDeviceGetAttribute, which answers 8, and cuFuncSetAttribute.
+(def- on-attribute ((out int) (_attr i64) (_dev i64)) -> i64 !ffi (progn (ffi-write-i32 out 0 8) 0))
+(def- on-set-attribute ((f int) (_attr i64) (_v i64)) -> i64 !ffi (progn (live! "attribute" (- f 4096)) 0))
+
+;; A session on an A100 with that driver.
+(def- fake-session () -> int !ffi
+  (let ((st (s/new "RtState")))
+    (k/copy! (+ st (s/small "RtState.sm_arch")) (k/cstr "sm_80") 6)
+    (s/object st "RtState"
+      (list "is_cuda" 1 "cu.loaded" 1 "cu.is_mock" 0
+            "cu.cuModuleLoadDataEx" (ffi-callback on-load ((out c-ptr) (image c-ptr) (n u32) (keys c-ptr) (vals c-ptr)) -> i32)
+            "cu.cuModuleGetFunction" (ffi-callback on-function ((out c-ptr) (m c-ptr) (name c-ptr)) -> i32)
+            "cu.cuModuleUnload" (ffi-callback on-unload ((m c-ptr)) -> i32)
+            "cu.cuDeviceGetAttribute" (ffi-callback on-attribute ((out c-ptr) (attr i32) (dev i32)) -> i32)
+            "cu.cuFuncSetAttribute" (ffi-callback on-set-attribute ((f c-ptr) (attr i32) (v i32)) -> i32)))))
+
+;; ---- Failed loads of the SwiGLU module ----
+
+;; Tries to load it while the load fails or not and the rotary kernel fails in this way. There must be no context, unloaded unloads,
+;; no module but the first one, which has the session's other kernels, and this load error. Clears the error for the next try.
+(def- check-load ((st int) (what str) (fail i64) (mode i64) (unloaded i64) (err i64)) -> bool !ffi
+  (k/tally! 0 0) (k/tally! 3 fail) (k/tally! 4 mode)
+  (k/chk! (cat what " gives no context") (= (call-c-fn (c-fn (c-ptr) -> c-ptr) (s/static "rt_sk_swiglu_ctx") st) 0))
+  (k/chk! (cat what " unloads what it loaded, once") (and (= (unloads) unloaded) (= (live-set) 2)))
+  (let ((cx (s/field st "RtState.cu.skinny")))
+    (k/chk! (cat what " leaves no module and says why")
+      (and (not (= cx 0)) (= (s/field cx "RtSkinnyCtx.mod_swiglu") 0) (= (k/signed32 (s/field cx "RtSkinnyCtx.swiglu_load_error")) err)))
+    (s/field! cx "RtSkinnyCtx.swiglu_load_error" 0)))
+
+;; ---- Refusals ----
+
+;; An array of pointers to the words.
+(def- argv ((ws (list str))) -> int !ffi (k/i64s (k/listing (lambda ((i i64)) -> any (k/cstr (nth i ws))) (len ws))))
+
+;; The call f with fresh code and error buffers must return want. A refusal, -1, must leave this message and an error code.
+(def- answers! ((what str) (want i64) (msg str) (f (fn (int int) i64 !ffi))) -> bool !ffi
+  (k/scope
+    (let* ((code (s/text-block 64)) (err (s/text-block 256)) (rc (f code err)))
+      (k/chk! (cat what " returned " (str rc)) (fx= rc want))
+      (if (fx= want -1)
+        (progn (k/chk! (cat what " has an error code") (> (len (s/text code 64)) 0))
+               (let ((got (s/text err 256))) (k/chk! (cat what " said: " got) (equal got msg))))
+        (k/chk! (cat what " wrote no error") (and (s/undefined? code 64) (s/undefined? err 256)))))))
+
+;; Sends words, whose third is the verb, to dispatcher fn.
+(def- dispatch ((fn str) (st int) (verb str) (ws (list str)) (code int) (err int)) -> i64 !ffi
+  (call-c-fn (c-fn (c-ptr c-ptr c-ptr i32 c-ptr u64 c-ptr c-ptr u64) -> i32) (s/static fn)
+             st (k/cstr verb) (argv ws) (len ws) (s/text-block 64) 64 code err 256))
+;; An AWQ line with these arguments must be refused with this message.
+(def- refused! ((st int) (verb str) (args (list str)) (msg str)) -> bool !ffi
+  (answers! verb -1 msg
+    (lambda ((code int) (err int)) -> i64 (dispatch "rt_cuda_awq_try_dispatch" st verb (append (list "V1" "1" verb) args) code err))))
+
+;; n copies of the word w.
+(def- copies ((w str) (n i64)) -> (list str) (if (fx= n 0) nil (cons w (copies w (fx- n 1)))))
+
+;; Lines with missing or bad arguments, outside and inside a graph capture.
+(def- check-lines ((st int)) -> bool !ffi
+  (refused! st "AWQ_LOAD_SAFETENSORS_AWQ" nil "AWQ_LOAD_SAFETENSORS: invalid fid/destinations/prefix count")
+  (refused! st "AWQ_LOAD_SAFETENSORS_AWQ_SLICED" nil "AWQ_LOAD_SAFETENSORS_AWQ_SLICED expects fid pk so zo 128 tok1 [..tok8]")
+  (refused! st "AWQ_LOAD_SYMGPTQ_W4" nil "AWQ_LOAD_SYMGPTQ_W4 expects fid packed scales tok1 [..tok8]")
+  (refused! st "AWQ_PLAN" nil "AWQ_PLAN expects 3 args")
+  (refused! st "AWQ_W4_GEMM" nil "AWQ_W4_GEMM expects 14 args")
+  (refused! st "AWQ_PREPARE" '("x") "AWQ_PREPARE expects 0 args")
+  (s/field! st "RtState.cu.is_capturing" 1)
+  (refused! st "AWQ_LOAD_SAFETENSORS_AWQ" nil "AWQ_LOAD_SAFETENSORS is not allowed during CUDA Graph capture")
+  (refused! st "AWQ_LOAD_SAFETENSORS_AWQ_SLICED" nil "AWQ_LOAD_SAFETENSORS_AWQ_SLICED outside capture")
+  (refused! st "AWQ_LOAD_SYMGPTQ_W4" nil "AWQ_LOAD_SYMGPTQ_W4 outside capture")
+  (refused! st "AWQ_LOAD_SYMGPTQ_MOE_W4" (copies "0" 12) "AWQ_LOAD_SYMGPTQ_MOE_W4 outside capture")
+  (s/field! st "RtState.cu.is_capturing" 0)
+  (refused! st "AWQ_REPACK_AWQ" (copies "bad" 10)
+            "AWQ_REPACK_AWQ expects qw qz sc packed sc_out z_out N(%8) K(%128) g(128) row_off(%8)")
+  (refused! st "AWQ_REPACK_GPTQ" (copies "bad" 13)
+            (cat "AWQ_REPACK_GPTQ expects qw qz sc g_idx|0 packed sc_out z_out perm_out|0 N(%8) K(%128) g(128) zbias(0|1) "
+                 "row_off(%8)"))
+  (answers! "a verb of another family" 0 ""
+    (lambda ((code int) (err int)) -> i64 (dispatch "rt_cuda_pretrain_try_dispatch" st "RL_WARMUP" '("V1" "1" "AWQ_PREPARE") code err))))
+
+;; The loaders themselves refuse a device without the kernels. The first two are one function with a mode.
+(def- check-loaders ((st int)) -> bool !ffi
+  (s/field! st "RtState.cu.is_mock" 1)
+  (k/each (r '((0 "AWQ_LOAD_SAFETENSORS requires an sm_80+ CUDA device") (3 "AWQ_LOAD_SAFETENSORS_AWQ_SLICED requires sm_80+ CUDA")))
+    (answers! "safetensors loader" -1 (str (nth 1 r))
+      (lambda ((code int) (err int)) -> i64
+        (call-c-fn (c-fn (c-ptr i32 c-ptr i32 c-ptr c-ptr u64) -> i32) (s/static "rt_awq_load_safetensors") st (nth 0 r) (argv '("x")) 0 code err 256))))
+  (answers! "symmetric GPTQ loader" -1 "AWQ_LOAD_SYMGPTQ_W4 requires sm_80+ CUDA"
+    (lambda ((code int) (err int)) -> i64
+      (call-c-fn (c-fn (c-ptr c-ptr i32 c-ptr c-ptr u64) -> i32) (s/static "rt_awq_load_symgptq_w4") st (argv '("x")) 0 code err 256)))
+  (answers! "expert loader" -1 "AWQ_LOAD_SYMGPTQ_MOE_W4 requires sm_80+ CUDA"
+    (lambda ((code int) (err int)) -> i64
+      (call-c-fn (c-fn (c-ptr c-ptr c-ptr c-ptr u64) -> i32) (s/static "rt_awq_load_symgptq_moe_w4") st (argv (copies "0" 12)) code err 256)))
+  (s/field! st "RtState.cu.is_mock" 0))
+
+;; Frees what the runtime allocated for the session: its safetensors table, if any, and its skinny GEMM context.
+(def- release! ((st int)) -> bool !ffi
+  (let ((files (call-c-fn (c-fn (c-ptr) -> c-ptr) (s/static "rt_st_side_take") st)))
+    (if (= files 0) nil (k/take-back! files))
+    (k/take-back! (s/field st "RtState.cu.skinny"))
+    t))
+
+;; Usage: w8f_session_driver <bridge table>
+(def main () -> i64 (!io !ffi !fs-ro)
+  (k/scope
+    (s/open!)
+    (let ((st (fake-session)))
+      (check-load st "a lookup that fails" 0 1 1 500)
+      (check-load st "a load that fails" 1 0 0 999)
+      (check-load st "a lookup without a kernel" 0 2 1 -3)
+      (check-lines st)
+      (check-loaders st)
+      (release! st)))
+  (k/chk! "every block freed" (fx= (k/live-blocks) 0))
+  (print (cat "W8F_SESSION_OK checks=" (str (k/checks))))
+  0)

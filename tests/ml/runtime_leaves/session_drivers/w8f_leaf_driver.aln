@@ -1,0 +1,298 @@
+;;; tests/ml/runtime_leaves/session_drivers/w8f_leaf_driver.aln
+;;; Checks the 42 exports of rt_w8f_shampoo_pretrain_leaves_{a,b,c}.aln through their C ABI, then calls all of them with random
+;;; operands and lengths. Every slice is a block of its own with exactly the length that the leaf is told, and an output block is
+;;; undefined until the leaf writes it. Checks with addresses or handles run with low ones and with ones whose top byte is 0xb4.
+;;; m18_w8f_shampoo_pretrain_fs_test.aln builds it, runs it as it is and under Memcheck, and pins the number of checks.
+
+(import w18_pure_drivers.driver_kit :as k)
+(import w46_pure_drivers.leaf_abi :as a)
+
+;; b is a block, passed as address and length, and i an integer.
+(a/leaves "w8f_sh_" (sid-grow-plan iii) (sid-compact biiiib) (state-lookup biiii) (state-alloc-plan bii) (state-publish biib)
+          (state-sweep biiib) (check-session iiii) (check-tensor-flags iiii) (pack-adam-opts bib) (adam-launch-count ii)
+          (pack-shampoo-opts bb) (cu-ensure-check iiiiii))
+(a/leaves "w8f_swl_" (retired-grow-plan iii) (scratch-plan bb) (slot-check-flags ii) (cpu-plan bb) (amax-merge bi) (clamp-amax-u32 i)
+          (bwd-cuda-plan bb))
+(a/leaves "w8f_sk_" (reclaim-pools bbbbbbbb) (km-sweep-slots bbbbb) (reset-km-plans bi) (km-build-plan iiiiib) (prefill-plan bb))
+(a/leaves "w8f_pt_" (classify-verb bib) (part-manage bbbbbbb) (lt-cache-find biibb) (lt-tune-plan b) (lt-best-score bi)
+          (find-optim-state biiii) (emb-hist-push-plan bii) (launch-grid-plan iiiib))
+(a/leaves "w8f_awq_" (classify-verb bi awq-verb) (pread-partition iib) (pipe-chunk-plan iiiiib) (parse-slot-off bb) (fill-ident-perm bi)
+          (st-batch-plan biiiibbb) (sym-row-off iiiiiib) (gemm-launch-plan bib) (repack-slice-plan iiib) (moe-expert-offs bb))
+
+;; ---- Blocks ----
+
+;; Stores each (byte offset, 64-bit value) of rows in p and returns p.
+(def- fields! ((p int) (rows (list (list int)))) -> int !ffi
+  (k/each (r rows) (a/word! (+ p (car r)) 0 (cadr r)))
+  p)
+;; n zero bytes with those values.
+(def- record ((n i64) (rows (list (list int)))) -> int !ffi (fields! (k/zbuf n) rows))
+;; An undefined block of eight words, as most leaves return.
+(def- out8 () -> int !ffi (k/buf 64))
+;; The result of a leaf that filled out, followed by the first n words of out.
+(def- with-words ((rc int) (out int) (n i64)) -> (list int) !ffi (cons rc (a/words out 0 n)))
+;; -1 as an unsigned word.
+(def- none () -> int (k/u64max))
+;; INT64_MAX.
+(def- top () -> int (k/imax))
+
+;; ---- Shampoo and Adam state ----
+
+;; Growth plans, launch counts and flags, as (what got want).
+(def- check-shampoo-scalars () -> bool !ffi
+  (let ((eighth (/ (top) 8)))
+    (a/same! "table growth" (list (sid-grow-plan 0 0 16) (sid-grow-plan 3 4 16) (sid-grow-plan 4 4 16)) '(4 0 8))
+    (a/same! "table growth refused" (list (sid-grow-plan 5 4 16) (sid-grow-plan 0 0 0) (sid-grow-plan eighth eighth 16)) '(-1 -1 -1))
+    (a/same! "session" (list (check-session 0 0 0 0) (check-session 1 0 0 0) (check-session 0 1 0 0) (check-session 0 1 1 1)) '(0 1 2 3))
+    (a/same! "tensor flags"
+      (list (check-tensor-flags 0 0 1 4) (check-tensor-flags 1 0 0 4) (check-tensor-flags 16 0 1 4) (check-tensor-flags 0 0 0 0)) '(0 1 5 6))
+    (a/same! "Adam launches"
+      (list (adam-launch-count 0 1) (adam-launch-count 16 0) (adam-launch-count 256 1) (adam-launch-count 257 1)) '(0 1 2 3))
+    (a/same! "CUDA needs"
+      (list (cu-ensure-check 1 1 1 2047 0 -1) (cu-ensure-check 1 1 1 2047 1 -1) (cu-ensure-check 1 1 1 2046 0 0)
+            (cu-ensure-check 1 1 1 2047 1 7) (cu-ensure-check 1 1 1 2047 1 8)) '(0 3 2 3 0))))
+
+;; Takes the entries of one session out of a table of (session, pointer) rows, one pointer per call.
+(def- check-compact ((base int)) -> bool !ffi
+  (let* ((at (lambda ((n i64)) -> int (+ base n))) (t0 (k/i64s (list 10 (at 161) 20 (at 178) 10 (at 195)))) (out (k/buf 16)))
+    (a/same! "first removed entry" (with-words (sid-compact t0 3 16 10 8 out) out 2) (list 2 1 (at 161)))
+    (a/same! "second removed entry" (with-words (sid-compact t0 2 16 10 8 out) out 2) (list 1 1 (at 195)))
+    (a/same! "kept entry" (a/words t0 0 2) (list 20 (at 178)))
+    (a/same! "pointer offset past the row" (sid-compact t0 1 16 20 (top) out) 0)))
+
+;; Publishes the state init in slot i with its pointer set to p.
+(def- publish ((st int) (i i64) (init int) (p int)) -> int !ffi (progn (a/word! init 6 p) (state-publish st 6 i init)))
+
+;; State slots of 56 bytes: allocation, publication, lookup, and a sweep of five entries with room for two pointers a call.
+(def- check-states ((base int)) -> bool !ffi
+  (let* ((st (k/zbuf 336)) (init (record 56 '((8 77) (16 9)))) (out (k/buf 32)) (handle (fxor (fxshl 9 16) 3))
+         (sweep (lambda ((from int)) -> int (state-sweep st 6 from 77 out))))
+    (a/same! "free slot" (list (state-alloc-plan (k/buf 0) 0 0) (state-alloc-plan st 6 0) (state-alloc-plan st 6 (- (a/bit 40) 1))) '(-32 0 -2))
+    (a/same! "published" (list (publish st 2 init (+ base 4660)) (ffi-read-u8 st 112)) '(0 1))
+    (a/same! "lookup" (list (state-lookup st 6 2 77 handle) (state-lookup st 6 2 78 handle)) '(2 -1))
+    (k/each ((i i64) '(0 1 2 4 5)) (a/same! "published for the sweep" (publish st i init (+ base 4096 i)) 0))
+    (a/same! "first sweep" (with-words (sweep 0) out 4) (list 2 2 2 (+ base 4096) (+ base 4097)))
+    (a/same! "second sweep" (with-words (sweep (a/word out 1)) out 4) (list 2 2 5 (+ base 4098) (+ base 4100)))
+    (a/same! "last sweep" (with-words (sweep (a/word out 1)) out 3) (list 1 1 6 (+ base 4101)))
+    (a/same! "sweep from nowhere" (list (sweep -1) (sweep 7)) '(-1 -1))))
+
+;; A block of the bytes 1 to n.
+(def- counted ((n i64)) -> int !ffi (let ((p (k/buf n))) (k/times (i 0 n) (ffi-write-u8 p i (fx+ i 1))) p))
+
+;; Optimizer options are copied; the older 40 bytes of Adam get a zero word.
+(def- check-options () -> bool !ffi
+  (let ((old (counted 40)) (new (counted 48)) (sh (counted 28)) (d1 (k/buf 48)) (d2 (k/buf 48)) (d3 (k/buf 28)))
+    (k/chk! "old Adam options" (and (= (pack-adam-opts old 0 d1) 0) (k/same-bytes? old d1 40) (= (a/word d1 5) 0)))
+    (k/chk! "new Adam options" (and (= (pack-adam-opts new 1 d2) 0) (k/same-bytes? new d2 48)))
+    (k/chk! "Shampoo options" (and (= (pack-shampoo-opts sh d3) 0) (k/same-bytes? sh d3 28)))))
+
+;; ---- Swish and layer norm ----
+
+(def- check-swish () -> bool !ffi
+  (let ((o (out8)) (io (k/i64s '(100 1 1 200 0 1 1 0))) (ci (k/i64s '(1 4 16 3 2147483648 63 0 0))) (bi (k/i64s '(0 8 1 1 1 1 1 4)))
+        (am (k/u32s '(100))) (inf-bits (a/hx "7f800000")) (two (a/hx "40000000")))
+    (a/same! "retired blocks" (list (retired-grow-plan 2 4 2) (retired-grow-plan 4 4 2) (retired-grow-plan (- (top) 1) 4 2)) '(0 8 -1))
+    (a/same! "scratch that retires a block" (with-words (scratch-plan io o) o 3) '(1 800 1 0))
+    (k/w! io 4 1)
+    (a/same! "scratch in a capture" (scratch-plan io (out8)) -1)
+    (a/same! "slot flags" (list (slot-check-flags 16 1) (slot-check-flags 1 0) (slot-check-flags 16 0)) '(0 1 2))
+    (a/same! "CPU plan" (with-words (cpu-plan ci o) o 3) '(0 127 64 128))
+    (k/w! ci 1 0)
+    (a/same! "CPU plan of no rows" (cpu-plan ci (out8)) 2)
+    (a/same! "smaller maximum" (list (amax-merge am 50) (k/w32 am 0)) '(0 100))
+    (a/same! "larger maximum" (list (amax-merge am two) (k/w32 am 0)) (list 1 two))
+    (a/same! "clamped maximum" (list (clamp-amax-u32 inf-bits) (clamp-amax-u32 42)) (list (a/hx "7f7fffff") 42))
+    (a/same! "backward plan of no rows" (with-words (bwd-cuda-plan bi o) o 2) '(1 1 1))
+    (k/w! bi 0 -1)
+    (a/same! "negative rows" (bwd-cuda-plan bi (out8)) -3)
+    (k/w! bi 0 4) (k/w! bi 1 -1)
+    (a/same! "negative width" (bwd-cuda-plan bi (out8)) -3)
+    (k/w! bi 1 8) (k/w! bi 7 0)
+    (a/same! "backward launch" (with-words (bwd-cuda-plan bi o) o 1) '(2 1))))
+
+;; ---- Skinny GEMM pools ----
+
+;; Size, first and second offset of a row, as the pool leaves take them.
+(def- row-shape () -> int (+ 32 (* 8 (a/bit 32))))
+
+;; Buffers of dead graphs and streams go to the spare pool. Row 0 of the graph buffers and entry 0 of the streams are dead.
+(def- check-reclaim ((base int) (cg int)) -> bool !ffi
+  (let ((gb (record 80 (list '(0 5) '(8 99) (list 24 (+ base (a/hx "dead1"))) '(40 6) '(48 77) (list 64 (+ base (a/hx "beef2"))))))
+        (eb (record 32 (list (list 0 (+ base 81)) (list 8 (+ base 225)) (list 16 (+ base 82)) (list 24 (+ base 226)))))
+        (sp (k/zbuf 1024)) (io (k/i64s (list 2 2 0 1 (row-shape) 0 0 0))))
+    (fields! cg '((192 1) (200 77)))
+    (a/same! "reclaimed pools" (with-words (reclaim-pools gb (k/zbuf 48) eb (k/zbuf 16) sp cg (k/i64s (list (+ base 82))) io) io 6) '(0 1 1 2 1 0 2))
+    (a/same! "spare buffers" (a/words sp 0 2) (list (+ base (a/hx "dead1")) (+ base 225)))))
+
+;; Compact K matrices whose slot is gone are freed, and the plans of one are reset.
+(def- check-matrices ((base int)) -> bool !ffi
+  (let* ((km (record 96 (list '(0 1) '(8 11) '(16 3) (list 24 (+ base 256)) (list 32 (+ base 512)) '(48 2) '(56 22) '(64 3)
+                              (list 72 (+ base 768)) (list 80 (+ base 1024)))))
+         (kk (k/zbuf 96)) (slots (record 896 (list '(448 1) '(456 22) (list 552 (+ base 768))))) (freed (k/zbuf 16))
+         (io (k/i64s '(2 1 3 -1 4 0 0 0))) (far (k/i64s (list 1 1 3 -1 (a/bit 56) 0 0 0))) (plans (record 224 '((12 3) (124 4)))) (o (out8)))
+    (a/same! "swept matrices" (append (with-words (km-sweep-slots km kk slots freed io) io 2) (a/words freed 0 1)) (list 0 1 1 (+ base 512)))
+    (a/same! "slot table past the end" (km-sweep-slots km kk slots freed far) -1)
+    (a/same! "reset plans" (list (reset-km-plans plans 2) (k/w32 plans 3) (k/w32 plans 31)) '(1 0 4))
+    (a/same! "matrix worth building" (with-words (km-build-plan 0 0 64 64 (a/bit 33) o) o 1) '(1 16384))
+    (a/same! "matrix not worth building" (km-build-plan 0 0 64 64 (a/bit 32) (out8)) 0)
+    (a/same! "prefill plan" (with-words (prefill-plan (k/i64s '(5 2 0 256 3 2000000000 28 0)) o) o 6) '(0 1 3 3 15 200000000 500000000))))
+
+;; ---- Pretraining verbs ----
+
+;; Verbs with their number of tokens, numbered from 1.
+(def- pretrain-verbs () -> (list (pair str i64))
+  '(("PT_LT_GEMM" . 16) ("PT_LN_BWD" . 14) ("PT_NORM_EXPORT" . 5) ("PT_NORM_DUMMY" . 6) ("PT_SUMSQ" . 6) ("PT_INIT" . 13)
+    ("PT_ROPE_TABLE" . 8) ("PT_COPY" . 6) ("PT_NORM_BWD" . 16) ("PT_XENT" . 11) ("PT_AR_RANGE" . 9) ("PT_RESOURCES" . 3)
+    ("PT_PREPARE" . 3) ("PT_STREAM_FORK" . 3) ("PT_STREAM_USE" . 4) ("PT_STREAM_JOIN" . 3) ("PT_ROPE_GQA_FWD" . 14)
+    ("PT_ROPE_GQA_BWD" . 14) ("PT_EMB_HIST_PUSH" . 8) ("PT_EMB_LAZY_CATCHUP" . 20) ("PT_EMB_LAZY_STEP" . 20)
+    ("PT_EMB_LAZY_FLUSH" . 16) ("PT_EMB_HIST_STEPS" . 4)))
+;; Number of verb nm with n tokens.
+(def- pretrain-verb ((nm str) (n i64)) -> int !ffi (classify-verb (k/bytes-of nm) n (k/zbuf 64)))
+
+;; Each verb with its own number of tokens and with 99, and two names that are no verb.
+(def- check-pretrain-verbs () -> bool !ffi
+  (k/times (i 0 23)
+    (let ((v (nth i (pretrain-verbs))))
+      (a/same! (car v) (list (pretrain-verb (car v) (cdr v)) (pretrain-verb (car v) 99)) (list (fx+ i 1) -2))))
+  (a/same! "no pretraining verb" (list (pretrain-verb "OTHER" 3) (pretrain-verb "PT_NOPE" 3)) '(0 -1)))
+
+;; A partition without a buffer asks for one, and one with a buffer hands it out. cg is the graph table of check-reclaim.
+(def- check-partitions ((base int) (cg int)) -> bool !ffi
+  (let* ((part (k/zbuf 1280)) (gret (k/zbuf 256)) (gu (k/zbuf 512)) (sl (k/zbuf 32)) (ofr (k/zbuf 512))
+         (io (k/i64s (list 0 0 2457 0 (row-shape) 0 0 0))) (manage (lambda () -> int (part-manage part gret gu cg sl ofr io))))
+    (a/same! "partition to allocate" (list (manage) (a/word io 0) (a/word io 2)) '(3 0 1))
+    (fields! part (list (list 8 (+ base 51966))))
+    (fields! io (list '(0 1) '(8 0) '(16 2457) '(24 1) (list 32 (row-shape))))
+    (a/same! "partition in use" (list (manage) (a/word io 1)) (list 1 (+ base 51966)))))
+
+;; Key of a cached product: m, n, k, both transposes, the three leading dimensions, then type and compute type.
+(def- product-key ((ta i64) (tb i64) (lda i64) (ldb i64) (ldc i64)) -> (list i64) (list 17 29 43 ta tb lda ldb ldc 8 1 0 0))
+
+;; Looks key up in the entries of 64 bytes at p, of which there should be four.
+(def- find-product ((p int) (key (list i64)) (out int)) -> int !ffi (lt-cache-find p 4 64 (k/i32s key) out))
+
+;; A query without leading dimensions finds the entry that was stored with the packed ones, for each pair of transposes.
+(def- check-product-cache () -> bool !ffi
+  (let ((entries (k/zbuf 256)) (o (k/buf 64)))
+    (k/times (c 0 4)
+      (let ((ta (fxand c 1)) (tb (fxshr c 1)) (row (+ entries (fx* 64 c))))
+        (fields! row (list (list 0 (fx+ 10 c))))
+        (k/copy! (+ row 8) (k/i32s (product-key ta tb (if (fx= ta 1) 17 43) (if (fx= tb 1) 43 29) 29)) 48)))
+    (k/times (c 0 4)
+      (fields! o (list (list 0 (none)) (list 8 (none))))
+      (a/same! "packed product" (with-words (find-product entries (product-key (fxand c 1) (fxshr c 1) 0 0 0) o) o 1) (list 0 c)))
+    (a/same! "other leading dimension" (with-words (find-product entries (product-key 0 0 99 0 0) o) o 2) (list 0 (none) 0))
+    (fields! o '((0 0) (8 0)))
+    (a/same! "truncated cache" (with-words (find-product (k/copy! (k/buf 8) entries 8) (product-key 0 0 99 0 0) o) o 2) (list -1 (none) (none)))))
+
+(def- check-pretrain-plans () -> bool !ffi
+  (let ((ti (k/i64s '(12 0 1000 1000 1000 0 0 0))) (ost (k/i64s '(11 22 33 44))) (hi (k/i64s '(1 2 100 200 16 100 200 0))) (o (out8))
+        (tile (fxshl 216 15)))
+    (a/same! "candidates of a small product" (lt-tune-plan ti) 4)
+    (k/w! ti 2 100000)
+    (a/same! "candidates of a large product" (lt-tune-plan ti) 6)
+    (a/same! "best of an infinity, two scores and a NaN" (lt-best-score (k/f32s (list (k/inf) 2.5 -0.5 (k/nan))) 4) 2)
+    (a/same! "optimizer state" (list (find-optim-state ost 4 8 0 33) (find-optim-state ost 4 8 0 99) (find-optim-state ost 4 8 (top) 33)) '(2 -1 -1))
+    (a/same! "history push" (list (emb-hist-push-plan hi 16 0) (emb-hist-push-plan hi 3 0)) '(0 -1))
+    (k/w! hi 1 (top))
+    (a/same! "history at the last step" (emb-hist-push-plan hi 16 0) -2)
+    (k/w! hi 0 0)
+    (a/same! "history past the last step" (emb-hist-push-plan hi 16 (top)) -3)
+    (a/same! "grid of blocks" (with-words (launch-grid-plan 0 500 512 216 o) o 2) '(0 216 2))
+    (a/same! "grid of tiles" (with-words (launch-grid-plan 1 500 216 432 o) o 3) (list 0 432 tile (fx+ tile 3456)))))
+
+;; ---- AWQ loaders ----
+
+;; Verbs with their number of arguments, numbered from 1.
+(def- awq-verbs () -> (list (pair str i64))
+  '(("AWQ_PREPARE" . 0) ("AWQ_PLAN" . 3) ("AWQ_REPACK_AWQ" . 10) ("AWQ_REPACK_GPTQ" . 13) ("AWQ_LOAD_SAFETENSORS_AWQ" . 6)
+    ("AWQ_LOAD_SAFETENSORS_AWQ_SLICED" . 6) ("AWQ_LOAD_SAFETENSORS_GPTQ" . 8) ("AWQ_LOAD_SYMGPTQ_W4" . 4)
+    ("AWQ_LOAD_SYMGPTQ_MOE_W4" . 12) ("AWQ_W4_GEMM" . 14) ("AWQ_W4_DEQUANT" . 7) ("AWQ_QKNORM_ROPE_KV_WRITE_FP8" . 17)
+    ("AWQ_TRIM_SCRATCH" . 0)))
+
+;; Number of AWQ verb nm with n arguments.
+(def- verb-of ((nm str) (n i64)) -> int !ffi (awq-verb (k/bytes-of nm) n))
+
+(def- check-awq-parsing () -> bool !ffi
+  (let ((o (out8)) (off (lambda ((s str) (n i64)) -> (list int) (let ((p (out8))) (with-words (parse-slot-off (k/bytes-of s) p) p n)))) (perm (k/buf 32)))
+    (k/times (i 0 13) (let ((v (nth i (awq-verbs)))) (a/same! (car v) (verb-of (car v) (cdr v)) (fx+ i 1))))
+    (a/same! "no AWQ verb" (list (verb-of "AWQ_PLAN" 2) (verb-of "AWQ_NOPE" 0) (verb-of "FOO" 0)) '(-1 -2 0))
+    (a/same! "slot with offset" (off "123+45" 3) '(1 1 123 45))
+    (a/same! "offset without slot" (off "0+5" 0) '(0))
+    (a/same! "plain slot" (off "99" 2) '(1 0 99))
+    (a/same! "identity" (cons (fill-ident-perm perm 8) (k/listing (lambda ((i i64)) -> any (k/i32-at perm i)) 8)) '(0 0 1 2 3 4 5 6 7))
+    (a/same! "pipelined chunk" (with-words (pipe-chunk-plan 1000 100 500 0 256 o) o 3) '(1 100 256 256))
+    (a/same! "chunk past the file" (pipe-chunk-plan 1000 900 500 0 256 (out8)) -1)))
+
+;; Reads of a file in up to four parts of three words each: buffer offset, file offset and length.
+(def- check-reads () -> bool !ffi
+  (let* ((jobs (k/buf 96)) (m 1048576) (length-of (lambda ((i i64)) -> int (a/word jobs (fx+ (fx* 3 i) 2)))))
+    (a/same! "one read" (with-words (pread-partition 1024 64 jobs) jobs 3) '(1 0 64 1024))
+    (a/same! "four reads" (list (pread-partition (fx* 8 m) 128 jobs) (a/word jobs 9)) (list 4 (fx* 6 m)))
+    (a/same! "reads of INT64_MAX bytes"
+      (list (pread-partition (top) 0 jobs) (+ (length-of 0) (length-of 1) (length-of 2) (length-of 3))) (list 4 (top)))))
+
+;; Batches of projections: rows, columns, then the bytes of weights, zeros and scales. A destination is an address, elements, bytes,
+;; offset and type.
+(def- check-batches ((base int)) -> bool !ffi
+  (let* ((one '(16 256 2048 32 64 0)) (in (k/i64s (append one one))) (o (out8)) (rows (k/buf 64)) (big (k/i64s (list 16 (fx* 65536 128) 0 0 0 0)))
+         (dst (k/i64s (list (+ base 65536) 1024 4096 0 259 (+ base 131072) 64 256 0 256 (+ base 196608) 64 64 0 265 0 0 0 0 0))))
+    (a/same! "batch" (append (with-words (st-batch-plan in 2 0 128 0 dst o rows) o 3) (a/words rows 4 1)) '(0 32 256 2 16))
+    (k/times (mode 0 4) (a/same! "65536 groups" (st-batch-plan big 1 mode 128 0 dst (out8) (k/buf 64)) -3))
+    (k/w! dst 0 (- (none) 15))
+    (a/same! "destination that wraps" (st-batch-plan in 2 0 128 0 dst (out8) (k/buf 64)) -1)))
+
+(def- check-awq-plans ((base int)) -> bool !ffi
+  (let* ((o (out8)) (off (k/buf 8)) (gi (k/i64s (list 4 (+ base 4096) 8 (+ base 8192) 4 (+ base 12288) 2 512)))
+         (wrap (k/i64s (list 0 (- (none) 15) 0 0 0 (+ base 12288) 0 128))) (launch (lambda ((p int) (n int)) -> int (gemm-launch-plan p n (out8)))))
+    (a/same! "row offset" (with-words (sym-row-off 100 3 40 8 16 500 off) off 1) '(1 228))
+    (a/same! "row offset past the shard" (sym-row-off 100 3 40 8 300 500 (k/buf 8)) 0)
+    (a/same! "product launch" (with-words (gemm-launch-plan gi 16 o) o 6) (list 0 (+ base 4112) (+ base 8200) (+ base 12292) 1024 2 2))
+    (a/same! "input that wraps" (launch wrap 16) -1)
+    (k/w! gi 7 (a/bit 40))
+    (a/same! "permutation grid past 32 bits" (launch gi 16) -1)
+    (k/w! gi 7 512)
+    (a/same! "group sum grid past 32 bits" (launch gi (a/bit 36)) -1)
+    (a/same! "repacked slice" (with-words (repack-slice-plan 64 256 256 o) o 3) '(1 32 8192 2))
+    (a/same! "misaligned slices"
+      (list (repack-slice-plan 10 256 256 (out8)) (repack-slice-plan 64 136 256 (out8)) (repack-slice-plan 64 256 0 (out8))) '(0 0 0))
+    (a/same! "expert offsets" (with-words (moe-expert-offs (k/i64s '(2 100 50 20 10 128 256 0)) o) o 5) '(0 800 400 40 20 256))))
+
+;; ---- Random calls ----
+
+;; A random block with a random length: often negative, empty, one byte or full, and else anything up to cap.
+(def- blk ((cap i64)) -> int !ffi
+  (k/claiming (case (k/below64 9) ((0) -1) ((1) (k/imin)) ((2) 0) ((3) 1) ((4) cap) (else (k/below64 (fx+ cap 1))))))
+
+;; Calls the 42 leaves once with random words and blocks, and ignores what they return.
+(def- random-round () -> any !ffi
+  (let ((a (k/next-i64)) (b (k/next-i64)) (c (k/next-i64)) (d (k/next-i64)) (e (k/next-i64)) (f (k/next-i64)))
+    (sid-grow-plan a b c) (sid-compact (blk 2048) a b c d (blk 512)) (state-lookup (blk 2048) a b c d) (state-alloc-plan (blk 2048) a b)
+    (state-publish (blk 2048) a b (blk 2048)) (state-sweep (blk 2048) a b c (blk 512)) (check-session a b c d) (check-tensor-flags a b c d)
+    (pack-adam-opts (blk 2048) a (blk 512)) (adam-launch-count a b) (pack-shampoo-opts (blk 2048) (blk 512)) (cu-ensure-check a b c d e f)
+    (retired-grow-plan a b c) (scratch-plan (blk 2048) (blk 512)) (slot-check-flags a b) (cpu-plan (blk 2048) (blk 512))
+    (amax-merge (blk 512) a) (clamp-amax-u32 a) (bwd-cuda-plan (blk 2048) (blk 512))
+    (reclaim-pools (blk 2048) (blk 2048) (blk 2048) (blk 2048) (blk 2048) (blk 10000) (blk 1024) (blk 512))
+    (km-sweep-slots (blk 2048) (blk 2048) (blk 10000) (blk 1024) (blk 512)) (reset-km-plans (blk 2048) a) (km-build-plan a b c d e (blk 512))
+    (prefill-plan (blk 2048) (blk 512)) (classify-verb (blk 64) a (blk 512))
+    (part-manage (blk 2048) (blk 2048) (blk 2048) (blk 10000) (blk 2048) (blk 1024) (blk 512)) (lt-cache-find (blk 2048) a b (blk 2048) (blk 512))
+    (lt-tune-plan (blk 2048)) (lt-best-score (blk 2048) a) (find-optim-state (blk 2048) a b c d) (emb-hist-push-plan (blk 2048) a b)
+    (launch-grid-plan a b c d (blk 512)) (awq-verb (blk 64) a) (pread-partition a b (blk 512)) (pipe-chunk-plan a b c d e (blk 512))
+    (parse-slot-off (blk 64) (blk 512)) (fill-ident-perm (blk 512) a) (st-batch-plan (blk 2048) a b c d (blk 2048) (blk 1024) (blk 512))
+    (sym-row-off a b c d e f (blk 512)) (gemm-launch-plan (blk 2048) a (blk 512)) (repack-slice-plan a b c (blk 512))
+    (moe-expert-offs (blk 2048) (blk 512))))
+
+;; Every group in turn, then 200 random rounds.
+(def main () -> i64 (!io !ffi)
+  (k/scope (check-shampoo-scalars) (check-options) (check-swish) (check-pretrain-verbs) (check-product-cache) (check-pretrain-plans)
+           (check-awq-parsing) (check-reads))
+  (k/each (base (list 0 (a/tag)))
+    (k/scope
+      (let ((cg (k/zbuf 8256)))
+        (check-compact base) (check-states base) (check-reclaim base cg) (check-matrices base) (check-partitions base cg)
+        (check-batches base) (check-awq-plans base))))
+  (k/seed64! (a/hx "8f123456789abcde"))
+  (k/times (i 0 200) (k/scope (random-round)))
+  (k/chk! "every block freed" (fx= (k/live-blocks) 0))
+  (print (cat "W8F_LEAVES_OK checks=" (str (k/checks))))
+  0)

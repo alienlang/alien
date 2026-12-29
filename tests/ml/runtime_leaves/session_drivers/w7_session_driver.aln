@@ -1,0 +1,379 @@
+;;; tests/ml/runtime_leaves/session_drivers/w7_session_driver.aln
+;;; Feature preprocessing, DLPack imports and plan policy inside the production library (ext/ml/alien_ml_rt_lib.c), which the suite
+;;; compiles with trapping UBSan. m18_w7_dlpack_feat_fs_test.aln builds it, passes the bridge table and pins the number of checks.
+
+(import w18_pure_drivers.driver_kit :as k)
+(import w46_pure_drivers.leaf_abi :as a)
+(import session_drivers.session :as s)
+
+(extern-c x-create "alien_ml_ffi_create" ((backend c-str) (threads i32)) -> c-ptr)
+(extern-c x-destroy "alien_ml_ffi_destroy" ((h c-ptr)) -> i32)
+(extern-c x-upload "alien_ml_ffi_upload" ((h c-ptr) (dt i32) (src c-ptr) (n i64) (out c-ptr)) -> i32)
+(extern-c x-upload-f32 "alien_ml_ffi_upload_f32" ((h c-ptr) (src c-ptr) (n i64) (out c-ptr)) -> i32)
+(extern-c x-import "alien_ml_dlpack_from_dlpack" ((h c-ptr) (mt c-ptr) (own i32) (out c-ptr)) -> i32)
+(extern-c x-wrap "alien_ml_dlpack_wrap_cuda" ((h c-ptr) (dt i32) (dev u64) (n i64) (out c-ptr)) -> i32)
+(extern-c x-load-ptx "alien_ml_dlpack_load_ptx"
+          ((h c-ptr) (nm c-str) (bx u32) (by u32) (bz u32) (shared u32) (ptx c-str) (n u64) (out c-ptr)) -> i32)
+(extern-c l-pack "w7fp_slice_pack_range"
+          ((lens c-ptr) (ln i64) (vals c-ptr) (vn i64) (out c-ptr) (on i64) (rows i64) (from i64) (to i64) (at-dst u64) (at-src u64) (nv u64))
+          -> i64)
+(extern-c l-quantiles "w7fp_quantiles_extract"
+          ((in c-ptr) (in-n i64) (tmp c-ptr) (tn i64) (scr c-ptr) (sn i64) (hist c-ptr) (hn i64) (n i64) (q i64) (daz i64)) -> i64)
+(extern-c l-evict "w7dl_pool_evict_to_cap"
+          ((pool c-ptr) (pn i64) (n i64) (bytes i64) (cap i64) (held i64) (out c-ptr) (on i64) (meta c-ptr) (mn i64)) -> i64)
+(extern-c c-unsetenv "unsetenv" ((nm c-str)) -> i32)
+(extern-c c-setround "fesetround" ((mode i32)) -> i32)
+(extern-c c-clear "feclearexcept" ((mask i32)) -> i32)
+(extern-c c-dlsym "dlsym" ((lib c-ptr) (nm c-str)) -> c-ptr)
+(extern-c c-getenv "fegetenv" ((env c-ptr)) -> i32)
+(extern-c c-setenv "fesetenv" ((env c-ptr)) -> i32)
+(extern-c c-signal "signal" ((sig i32) (handler c-ptr)) -> c-ptr)
+(extern-c c-fork "fork" () -> i32)
+(extern-c c-waitpid "waitpid" ((pid i32) (status c-ptr) (options i32)) -> i32)
+(extern-c c-exit "_exit" ((status i32)) -> void)
+(extern-c c-mmap "mmap" ((at c-ptr) (n u64) (prot i32) (flags i32) (fd i32) (off i64)) -> c-ptr)
+(extern-c c-munmap "munmap" ((at c-ptr) (n u64)) -> i32)
+
+;; ---- Graph patch policy on a session whose driver is this file ----
+
+;; Tally 0 counts waits for the stream, tally 1 is their status, and tally 2 counts every other driver call.
+(def- stream () -> int (s/fake-handle 1))
+;; cuStreamSynchronize.
+(def- on-sync ((st int)) -> int !ffi
+  (k/hook-chk! "wait for the session's stream" (= st (stream)))
+  (k/tally! 0 (+ (k/tally 0) 1))
+  (k/tally 1))
+;; Graph, copy and free calls, none of which the policy may make here.
+(def- on-other () -> i64 !ffi (progn (k/tally! 2 (+ (k/tally 2) 1)) 0))
+(def- on-one ((_a int)) -> i64 !ffi (on-other))
+(def- on-two ((_a int) (_b int)) -> i64 !ffi (on-other))
+(def- on-capture ((_s int) (_mode i64)) -> i64 !ffi (on-other))
+(def- on-three ((_a int) (_b int) (_c int)) -> i64 !ffi (on-other))
+(def- on-copy ((_d int) (_s int) (_n int) (_st int)) -> i64 !ffi (on-other))
+
+;; A CUDA session with those functions.
+(def- fake-session () -> int !ffi
+  (let ((one (ffi-callback on-one ((a c-ptr)) -> i32)) (two (ffi-callback on-two ((a c-ptr) (b c-ptr)) -> i32)))
+    (s/object (s/new "RtState") "RtState"
+      (list "is_cuda" 1 "is_inproc" 1 "cu.loaded" 1 "cu.stream" (stream)
+            "cu.cuStreamSynchronize" (ffi-callback on-sync ((st c-ptr)) -> i32)
+            "cu.cuStreamBeginCapture_v2" (ffi-callback on-capture ((st c-ptr) (mode i32)) -> i32)
+            "cu.cuStreamEndCapture" two "cu.cuGraphLaunch" two "cu.cuGraphDestroy" one "cu.cuGraphExecDestroy" one "cu.cuMemFree_v2" one
+            "cu.cuGraphInstantiateWithFlags" (ffi-callback on-three ((a c-ptr) (b c-ptr) (c u64)) -> i32)
+            "cu.cuMemcpyDtoDAsync_v2" (ffi-callback on-copy ((d c-ptr) (src c-ptr) (n u64) (st c-ptr)) -> i32)))))
+
+;; dlp_apply_plan_policy for a run that asks for patching: (status . whether the run uses the graph).
+(def- apply-policy ((st int) (pl int) (scratch int)) -> (pair i64 i64) !ffi
+  (k/scope
+    (let* ((use (k/zbuf 1))
+           (rc (call-c-fn (c-fn (c-ptr c-ptr c-ptr i32 u32 c-ptr) -> i32) (s/static "dlp_apply_plan_policy")
+                          st pl scratch 0 (s/small "RT_DLPACK_RUN_CG_PATCH") use)))
+      (cons rc (ffi-read-u8 use 0)))))
+
+;; A plan of one fill with the given fields set.
+(def- fill-plan ((xs (list any))) -> int !ffi
+  (let ((op (s/object (s/new "RtPlanOp") "RtPlanOp" (list "kind" (s/word "POP_FILL")))))
+    (s/object (s/new "RtCompiledPlan") "RtCompiledPlan" (append (list "n_ops" 1 "ops" op) xs))))
+
+;; A fresh plan is patched and released. One with a graph in flight is not, when the wait for that graph fails: the session is
+;; poisoned before any flag changes.
+(def- check-patch-policy () -> bool !ffi
+  (k/each ((nm str) '("PATCH" "RAPH" "BIND" "BATCH_COPY" "PATCH_RELEASE"))
+    (c-unsetenv (cat (if (equal nm "RAPH") "ALIEN_ML_PLAN_CG" "ALIEN_ML_PLAN_CG_") nm)))
+  (k/scope
+    (let* ((st (fake-session)) (scratch (s/new "RtDlpackScratch")) (flag (lambda ((pl int) (nm str)) -> int (s/field pl (cat "RtCompiledPlan." nm))))
+           (fresh (fill-plan nil)) (r (apply-policy st fresh scratch)))
+      (k/chk! "patch policy of a fresh plan"
+        (and (equal r (cons 0 1)) (= (flag fresh "cgraph_enable") 1) (= (flag fresh "cg_patch_enable") 1) (= (flag fresh "cg_patch_release") 1)))
+      (k/chk! "a fresh plan needs no driver call" (and (= (k/tally 0) 0) (= (k/tally 2) 0)))
+      (k/tally! 1 (s/word "CUDA_ERROR_UNKNOWN"))
+      (let* ((busy (fill-plan (list "cgraph_enable" 1 "cg_captured" 1 "cg_exec" (s/fake-handle 2) "cg_async_pending" 1 "cg_async_stream" (stream))))
+             (q (apply-policy st busy scratch)))
+        (k/chk! "patch policy after a failed wait"
+          (and (= (car q) (s/constant "RT_FFI_E_POISONED")) (= (flag busy "cg_patch_enable") 0) (= (flag busy "cg_patch_release") 0)))
+        (k/chk! "one wait, then the graph was left alone, not destroyed" (and (= (k/tally 0) 1) (= (k/tally 2) 0) (= (flag busy "cg_exec") 0)))))))
+
+;; ---- Requests to the feature preprocessing verbs ----
+
+;; What a verb answered: whether it worked, the handle of its result, and its error code.
+(struct Answer (ok bool) (handle int) (code str))
+
+;; An array of pointers to the words.
+(def- argv ((ws (list str))) -> int !ffi (k/i64s (k/listing (lambda ((i i64)) -> any (k/cstr (nth i ws))) (len ws))))
+
+;; fp_exec on the words ws in state st. The same call runs before, between and after: enter just before it, leave just after.
+(def- run-verb ((st int) (ws (list str)) (enter (fn () any !ffi)) (leave (fn () any !ffi))) -> Answer !ffi
+  (k/scope
+    (let* ((out (k/zbuf 8)) (code (s/text-block 64)) (msg (s/text-block 256)) (args (argv ws)) (exec (s/static "fp_exec"))
+           (r (s/object (s/new "FpRpc") "FpRpc" (list "st" st "out" out "code" code "err" msg "errsz" 256))))
+      (enter)
+      (let ((ok (fx= (call-c-fn (c-fn (c-ptr c-ptr i32) -> u8) exec r args (len ws)) 1)))
+        (leave)
+        (if ok
+          (progn (k/chk! "no error text of a verb that worked" (and (s/undefined? code 64) (s/undefined? msg 256)))
+                 (make-answer t (ffi-read-u64 out 0) ""))
+          (progn (k/chk! "error text of a refused verb" (> (len (s/text msg 256)) 0))
+                 (make-answer nil (ffi-read-u64 out 0) (s/text code 64))))))))
+
+;; Nothing to do around a call.
+(def- idle () -> any !ffi nil)
+;; run-verb with nothing around it.
+(def- ask ((st int) (ws (list str))) -> Answer !ffi (run-verb st ws idle idle))
+;; run-verb while the unit rounds as mode says, which is a C constant.
+(def- ask-rounded ((st int) (mode i64) (ws (list str))) -> Answer !ffi
+  (let ((nearest (s/small "FE_TONEAREST")))
+    (run-verb st ws (lambda () -> any (k/hook-chk! "set the rounding mode" (fx= (c-setround mode) 0)))
+              (lambda () -> any (k/hook-chk! "round to nearest again" (fx= (c-setround nearest) 0))))))
+
+;; True for a refusal with code ERR_INVALID_ARG.
+(def- invalid? ((a Answer)) -> bool (and (not (answer-ok a)) (equal (answer-code a) "ERR_INVALID_ARG")))
+;; True for a result.
+(def- served? ((a Answer)) -> bool (and (answer-ok a) (not (= (answer-handle a) 0))))
+
+;; Locks session h and returns its state.
+(def- enter! ((h int)) -> int !ffi
+  (k/scope
+    (let ((cell (k/zbuf 8)))
+      (k/chk! "session entered" (fx= (call-c-fn (c-fn (c-ptr u8 c-ptr) -> i32) (s/static "ffi_enter") h 0 cell) 0))
+      (ffi-read-u64 cell 0))))
+;; Unlocks it.
+(def- leave! () -> bool !ffi (k/chk! "session left" (fx= (call-c-fn (c-fn (i32) -> i32) (s/static "ffi_leave") 0) 0)))
+;; (with-state h st body ...): runs the body with st as the state of session h, which is locked meanwhile.
+(defmacro with-state (h st &rest body) `(let* ((,st (enter! ,h)) (r# (progn ,@body))) (leave!) r#))
+
+;; Uploads n elements at p of the type whose C constant is dt, floats through the entry point of their own. Returns the handle as text.
+(def- upload! ((h int) (dt str) (p int) (n i64)) -> str !ffi
+  (k/scope
+    (let* ((out (k/zbuf 8)) (rc (if (equal dt "DT_F32") (x-upload-f32 h p n out) (x-upload h (s/small dt) p n out))))
+      (k/chk! "upload" (and (fx= rc 0) (not (= (ffi-read-u64 out 0) 0))))
+      (str (ffi-read-u64 out 0)))))
+
+;; The slot of handle v in state st.
+(def- slot-of ((st int) (v int)) -> int !ffi
+  (let ((p (call-c-fn (c-fn (c-ptr u64) -> c-ptr) (s/static "rt_lookup_handle") st v))) (k/chk! "live handle" (not (= p 0))) p))
+;; Address of the values of a result.
+(def- values-of ((st int) (a Answer)) -> int !ffi (s/field (slot-of st (answer-handle a)) "RtSlot.host_ptr"))
+;; True when the result has exactly the 32-bit words ws.
+(def- holds-words? ((st int) (a Answer) (ws (list i64))) -> bool !ffi
+  (and (= (s/field (slot-of st (answer-handle a)) "RtSlot.numel") (len ws)) (k/same-bytes? (values-of st a) (k/u32s ws) (fx* 4 (len ws)))))
+
+;; ---- Hardware floating point ----
+
+;; Statistics of 4096 zeros and one 1 follow the caller's rounding mode. The expected weight and moment are divided and multiplied
+;; here in that mode; their operands come from memory, so the compiler can't fold them.
+(def- check-rounding ((st int) (stats (list str))) -> bool !ffi
+  (let* ((down (s/small "FE_DOWNWARD")) (near (ask-rounded st (s/small "FE_TONEAREST") stats)) (low (ask-rounded st down stats))
+         (in (k/f64s (list 1.0 4097.0 4096.0))) (want (k/buf 16)))
+    (k/chk! "statistics" (and (served? near) (served? low)))
+    (k/chk! "round down" (fx= (c-setround down) 0))
+    (ffi-write-f64 want 0 (f64/ (ffi-read-f64 in 0) (ffi-read-f64 in 8)))
+    (ffi-write-f64 want 8 (f64* (ffi-read-f64 in 16) (ffi-read-f64 want 0)))
+    (k/chk! "round to nearest" (fx= (c-setround (s/small "FE_TONEAREST")) 0))
+    (let ((got (values-of st low)))
+      (k/chk! "mean rounded down" (= (ffi-read-u64 got 8) (ffi-read-u64 want 0)))
+      (k/chk! "mean rounded to nearest differs" (not (= (ffi-read-u64 got 8) (ffi-read-u64 (values-of st near) 8))))
+      (k/chk! "second moment rounded down" (= (ffi-read-u64 got 16) (ffi-read-u64 want 8))))))
+
+;; feenableexcept of glibc, or 0 on a host without it.
+(def- trapping () -> int !ffi (c-dlsym 0 "feenableexcept"))
+
+;; The child of check-inexact: statistics of the 4097 floats at arr in a session of its own, with inexact results trapping when
+;; trap. Leaves with 2 or 3 when the setup fails and 0 when nothing trapped.
+(def- inexact-child! ((arr int) (trap bool)) -> bool !ffi
+  (let* ((st (s/object (s/new "RtState") "RtState" (list "pool.initialized" 1 "pool.nthreads" 1))) (out (k/zbuf 8)) (msg (s/text-block 256))
+         (slot (call-c-fn (c-fn (c-ptr i32 i64 u8 c-ptr c-ptr u64) -> i32) (s/static "rt_alloc_slot_ex") st (s/small "DT_F32") 4097 0 out msg 256)))
+    (if (fx< slot 0) (c-exit 3) nil)
+    (k/copy! (s/field (slot-of st (ffi-read-u64 out 0)) "RtSlot.host_ptr") arr 16388)
+    (c-signal (s/small "SIGFPE") 0)
+    (let ((mask (s/small "FE_INEXACT")) (all (s/small "FE_ALL_EXCEPT")))
+      (run-verb st (list "DENSE_STATS" (str (ffi-read-u64 out 0)))
+                (lambda () -> any (progn (c-clear all) (if trap (call-c-fn (c-fn (i32) -> i32) (trapping) mask) nil))) (lambda () -> any (c-exit 0))))
+    (c-exit 2)
+    nil))
+
+;; The statistics raise the inexact exception like the hardware does: a child that traps it dies of SIGFPE, one that doesn't ends.
+(def- check-inexact ((arr int)) -> bool !ffi
+  (k/each (trap (list nil t))
+    (let ((pid (c-fork)) (status (k/buf 4)))
+      (if (fx= pid 0) (inexact-child! arr trap) nil)
+      (k/chk! "child started and ended" (and (fx> pid 0) (fx= (c-waitpid pid status 0) pid)))
+      (k/chk! (if trap "SIGFPE of the trapping child" "end of the other child")
+        (if trap (fx= (fxand (ffi-read-i32 status 0) 127) (s/small "SIGFPE")) (fx= (ffi-read-i32 status 0) 0))))))
+
+;; The environment with the bits set added to MXCSR and the bits clear taken away. Keeps the old one in env.
+(def- change-csr! ((env int) (set i64) (clear i64)) -> bool !ffi
+  (k/scope
+    (let* ((n (s/small "sizeof(fenv_t)")) (new (k/buf n)) (csr (s/small "fenv_t.__mxcsr")))
+      (k/hook-chk! "read the environment" (fx= (c-getenv env) 0))
+      (k/copy! new env n)
+      (let ((v (ffi-read-u32 env csr))) (ffi-write-i32 new csr (fxor (fx- v (fxand v clear)) set)))
+      (k/hook-chk! "set MXCSR" (fx= (c-setenv new) 0)))))
+;; run-verb with such an MXCSR (x86-64 only). Tally 3 then has the exception flags that the call left.
+(def- ask-csr ((st int) (set i64) (clear i64) (ws (list str))) -> Answer !ffi
+  (let* ((n (s/small "sizeof(fenv_t)")) (csr (s/small "fenv_t.__mxcsr")) (env (k/buf n)) (after (k/buf n)))
+    (run-verb st ws (lambda () -> any (change-csr! env set clear))
+              (lambda () -> any
+                (progn
+                  (k/hook-chk! "restore the environment" (and (fx= (c-getenv after) 0) (fx= (c-setenv env) 0)))
+                  (k/tally! 3 (fxand (ffi-read-u32 after csr) (a/hx "3f"))))))))
+;; MXCSR bit that reads subnormals as zero, its six exception flags, and the mask of the denormal exception.
+(def- daz () -> i64 (a/hx "40"))
+(def- flags () -> i64 (a/hx "3f"))
+(def- denormal-mask () -> i64 (a/hx "100"))
+
+;; Quantile boundaries of two subnormals, 0 and 1: with subnormals read as zero there are two values, else four. The check for that
+;; mode raises no exception flag, not even with the denormal exception unmasked.
+(def- check-quantiles-daz ((h int)) -> bool !ffi
+  (let* ((sub (upload! h "DT_F32" (k/u32s (list (a/hx "80000001") 0 1 (a/hx "3f800000"))) 4)) (plain (k/f32s (list 1.0 2.0 3.0 4.0)))
+         (norm (upload! h "DT_F32" plain 4)))
+    (with-state h st
+      (let ((zero (ask-csr st (daz) 0 (list "QUANTILE_BOUNDARIES" sub "5"))) (kept (ask-csr st 0 (daz) (list "QUANTILE_BOUNDARIES" sub "5"))))
+        (k/chk! "quantiles with subnormals" (and (served? zero) (served? kept)))
+        (k/chk! "subnormals read as zero" (holds-words? st zero (list 0 (a/hx "3f800000"))))
+        (k/chk! "subnormals kept" (holds-words? st kept (list (a/hx "80000001") 0 1 (a/hx "3f800000")))))
+      (k/each ((clear i64) (list (flags) (fx+ (flags) (denormal-mask))))
+        (let ((a (ask-csr st 0 clear (list "QUANTILE_BOUNDARIES" norm "5"))))
+          (k/chk! "no exception flag" (and (served? a) (= (k/tally 3) 0)))
+          (k/chk! "normal values" (and (= (s/field (slot-of st (answer-handle a)) "RtSlot.numel") 4) (k/same-bytes? (values-of st a) plain 16))))))))
+
+;; Every floating-point check on one CPU session.
+(def- check-hardware-fp ((x86 bool)) -> bool (!io !ffi)
+  (k/scope
+    (let* ((h (x-create "cpu" 0)) (_h (k/chk! "session" (not (= h 0)))) (arr (k/zbuf 16388)) (_one (k/f32! arr 4096 1.0))
+           (stats (list "DENSE_STATS" (upload! h "DT_F32" arr 4097))) (x (upload! h "DT_F32" (k/f32s (list 0.5)) 1))
+           (big (bits->f64 (a/hx "7fefffffffffffff")))
+           (tiny (upload! h "RT_FFI_F64" (k/f64s (list 0.0 -1.0 1.0 0.0 1.0 0.0 1.0 (k/dbl-true-min))) 8))
+           (wide (upload! h "RT_FFI_F64" (k/f64s (list 0.0 -1.0 1.0 0.0 2.0 (f64- 0.0 big) big 1.0)) 8)))
+      (with-state h st
+        (check-rounding st stats)
+        (if (= (trapping) 0) (print "[SKIP] trapped inexact results: no feenableexcept") (check-inexact arr))
+        ;; A subnormal divisor is refused when the unit reads subnormals as zero, and works otherwise.
+        (if x86 (k/chk! "transform with a divisor read as zero" (invalid? (ask-csr st (daz) 0 (list "DENSE_TRANSFORM" tiny x)))) nil)
+        (k/chk! "transform with a subnormal divisor" (served? (ask st (list "DENSE_TRANSFORM" tiny x))))
+        (k/chk! "range of all doubles, rounded down" (served? (ask-rounded st (s/small "FE_DOWNWARD") (list "DENSE_TRANSFORM" wide x))))
+        (k/chk! "range of all doubles, rounded to nearest" (invalid? (ask st (list "DENSE_TRANSFORM" wide x)))))
+      (if x86 (check-quantiles-daz h) nil)
+      (k/chk! "session ended" (fx= (x-destroy h) 0)))))
+
+;; ---- DLPack imports and poisoned sessions ----
+
+;; RT_FFI_E_INVAL. The bridge table can't give it, since -1 stands for a missing name there.
+(def- invalid () -> i64 -1)
+
+;; A result cell that holds v before the call, and after it when f returns status rc: checks what the cell has then.
+(def- gives! ((what str) (v int) (rc int) (want int) (f (fn (int) i64 !ffi))) -> bool !ffi
+  (k/scope
+    (let* ((out (k/i64s (list v))) (got (f out)))
+      (k/chk! what (and (= got rc) (= (ffi-read-u64 out 0) want))))))
+
+;; Imports with a bad rank, an offset that wraps, and one that doesn't, for a plain and for a tagged address.
+(def- check-imports ((h int)) -> int !ffi
+  (let ((mt (s/new "RtDLManagedTensor")) (T "RtDLManagedTensor"))
+    (s/field! mt "RtDLManagedTensor.dl_tensor.ndim" -1)
+    (gives! "import with a negative rank" (a/hx "deadbeef") (invalid) (a/hx "deadbeef") (lambda ((out int)) -> i64 (x-import 0 mt 0 out)))
+    (s/object mt T (list "dl_tensor.device.device_type" (s/word "RT_FFI_DEVICE_CPU") "dl_tensor.ndim" 1 "dl_tensor.dtype.code" 2
+                         "dl_tensor.dtype.bits" 32 "dl_tensor.dtype.lanes" 1 "dl_tensor.shape" (k/i64s (list 0))))
+    (k/each ((base int) (list (a/hx "1000") (s/fake-handle 1)))
+      (s/object mt T (list "dl_tensor.data" base "dl_tensor.byte_offset" (a/hx "40")))
+      (let ((out (k/zbuf 8)))
+        (k/chk! "import with an offset" (and (fx= (x-import h mt 0 out) 0) (not (= (ffi-read-u64 out 0) 0))))
+        (with-state h st
+          (k/chk! "address of the import" (= (s/field (slot-of st (ffi-read-u64 out 0)) "RtSlot.host_ptr") (+ base (a/hx "40"))))))
+      (s/field! mt "RtDLManagedTensor.dl_tensor.byte_offset" (k/u64max))
+      (gives! "import past the address space" 123 (invalid) 0 (lambda ((out int)) -> i64 (x-import h mt 0 out))))
+    (s/field! mt "RtDLManagedTensor.dl_tensor.byte_offset" 0)
+    mt))
+
+;; fp_verb on the zero-terminated text at p.
+(def- verb? ((p int)) -> bool !ffi (not (fx= (call-c-fn (c-fn (c-ptr) -> u8) (s/static "fp_verb") p) 0)))
+
+;; A slice of 4096 short rows starts no thread pool, a transform whose column handle is stale is refused, and so is a verb of 4 MB.
+(def- check-requests ((h int)) -> bool !ffi
+  (let* ((offs (k/zbuf (fx* 8 4097))) (_last (k/w! offs 4096 1)) (v (upload! h "RT_FFI_I64" (k/i64s (list 7)) 1)) (o (upload! h "RT_FFI_I64" offs 4097))
+         (cfg (upload! h "RT_FFI_F64" (k/f64s (list 0.0 5.0 1.0 0.0 0.0 0.0 1.0 1e-6 0.0 0.0 1.0 0.0 0.0 0.0 1.0 1e-6)) 16))
+         (col (upload! h "DT_F32" (k/f32s (list 1.0 2.0 3.0 4.0)) 4)) (n (fx* 4 1048576)) (big (k/dirty (fx+ n 1) 65)))
+    (ffi-write-u8 big n 0)
+    (with-state h st
+      (let ((idle? (lambda () -> bool (= (s/field st "RtState.pool.initialized") 0))))
+        (k/chk! "no thread pool yet" (idle?))
+        (k/chk! "slice of short rows" (answer-ok (ask st (list "LIST_SLICE" v o "1" "0" "1"))))
+        (k/chk! "still no thread pool" (idle?)))
+      (k/chk! "transform with bounds in the wrong order" (invalid? (ask st (list "DENSE_TRANSFORM" cfg col "99999999"))))
+      (k/chk! "verb of 4 MB" (not (verb? big)))
+      (s/field! st "RtState.poisoned" 1))))
+
+;; Imports, requests, and calls on the session once it is poisoned, each of which clears its result.
+(def- check-session () -> bool !ffi
+  (k/scope
+    (let* ((h (x-create "cpu" 0)) (_h (k/chk! "session" (not (= h 0)))) (mt (check-imports h)) (f32 (s/small "DT_F32")) (dead (s/constant "RT_FFI_E_POISONED")))
+      (check-requests h)
+      (k/each ((dev int) (list (a/hx "1000") (s/fake-handle 1)))
+        (gives! "wrap in a poisoned session" 777 dead 0 (lambda ((out int)) -> i64 (x-wrap h f32 dev 4 out))))
+      (gives! "import into a poisoned session" 777 dead 0 (lambda ((out int)) -> i64 (x-import h mt 0 out)))
+      (let ((kid (k/i32s (list 99))))
+        (k/chk! "kernel in a poisoned session"
+          (and (= (x-load-ptx h "k" 1 1 1 0 "p" 1 kid) dead) (fx= (k/i32-at kid 0) 0))))
+      (k/chk! "session ended" (fx= (x-destroy h) 0)))))
+
+;; ---- Large inputs of the leaves ----
+
+;; n bytes of zeroed memory that are only backed once touched, or 0.
+(def- sparse ((n i64)) -> int !ffi
+  (let ((p (c-mmap 0 n (fx+ (s/small "PROT_READ") (s/small "PROT_WRITE"))
+                   (fx+ (s/small "MAP_PRIVATE") (fx+ (s/small "MAP_ANONYMOUS") (s/small "MAP_NORESERVE"))) -1 0)))
+    (if (= p (k/u64max)) 0 p)))
+
+;; Packs the last eight rows of 2^28 + 8.
+(def- check-pack () -> bool (!io !ffi)
+  (let* ((from (fxshl 1 28)) (n (fx+ from 8)) (ln (fx* 8 n)) (pn (fx* 8 (fx+ n 9))) (lens (sparse ln)) (out (sparse pn)))
+    (if (or (= lens 0) (= out 0)) (progn (print "[SKIP] rows past 2^28: no address space for 4 GiB") nil)
+      (k/scope
+        (k/times (i from n) (k/w! lens i 1))
+        (k/chk! "rows past 2^28" (= (l-pack lens ln (k/i64s (list 10 20 30 40 50 60 70 80)) 64 out pn n from n 0 0 8) 1))
+        (k/times (i 0 8) (k/chk! "offset of a row past 2^28" (= (k/w out (fx+ from (fx+ i 1))) (fx+ i 1))))))
+    (k/chk! "unmapped" (and (or (= lens 0) (fx= (c-munmap lens ln) 0)) (or (= out 0) (fx= (c-munmap out pn) 0))))))
+
+;; Quantiles of 4096 floats with NaNs, infinities and subnormals among them.
+(def- check-quantiles () -> bool !ffi
+  (k/scope
+    (let* ((in (k/buf 16384)) (tmp (k/buf 16384)) (scr (k/buf 16384)) (hist (k/buf 8192))
+           (extract (lambda ((q i64)) -> int (l-quantiles in 16384 tmp 16384 scr 16384 hist 8192 4096 q 0))))
+      (k/times (i 0 4096)
+        (k/w32! in i (cond ((fx= (fxmod i 97) 0) (a/hx "7fc00000")) ((fx= (fxmod i 89) 0) (a/hx "7f800000")) (t (f64->f32-bits (f64* (f64 (fx- i 2048)) 0.25))))))
+      (k/w32! in 1 (a/hx "80000000"))
+      (k/f32! in 2 1e-42)
+      (k/f32! in 3 -1e-42)
+      (k/chk! "one quantile has no boundary" (= (extract 1) 0))
+      (k/chk! "16 quantiles have 15 boundaries" (= (extract 16) 15))
+      (k/times (i 1 15) (k/chk! "boundaries ascend" (f64< (ffi-read-f32 tmp (fx* 4 (fx- i 1))) (ffi-read-f32 tmp (fx* 4 i))))))))
+
+;; Evicts a pool of 20480 blocks to half its bytes, then all of it.
+(def- check-pool () -> bool !ffi
+  (k/scope
+    (let* ((n 20480) (row (s/small "sizeof(CudaPoolEntry)")) (at-bytes (s/small "CudaPoolEntry.alloc_bytes")) (at-ptr (s/small "CudaPoolEntry.dev_ptr"))
+           (pool (k/zbuf (fx* n row))) (out (k/zbuf (fx* 8 n))) (meta (k/zbuf 16)))
+      (k/tally! 4 0)
+      (k/times (i 0 n)
+        (let ((bytes (fx* 4096 (fx+ (fxmod i 512) 1))) (p (+ pool (fx* i row))))
+          (ffi-write-u64 p at-bytes bytes)
+          (ffi-write-u64 p at-ptr (+ (s/fake-handle 1) (fx* 256 i)))
+          (k/tally! 4 (+ (k/tally 4) bytes))))
+      (let* ((total (k/tally 4)) (half (/ total 2)) (evict (lambda ((k0 int) (held int) (cap int)) -> int
+                                                             (l-evict pool (fx* n row) k0 held cap 0 out (fx* 8 n) meta 16))))
+        (k/chk! "pool cut to half" (and (> (evict n total half) 0) (<= (ffi-read-u64 meta 8) half)))
+        (k/chk! "pool emptied" (and (> (evict (ffi-read-u64 meta 0) (ffi-read-u64 meta 8) 0) 0) (k/same-words? meta (list 0 0))))))))
+
+;; Usage: w7_session_driver <bridge table> <mode>. Mode x86 runs everything, plain leaves out what only x86-64 has, and memory leaves
+;; out what Memcheck can't follow: hardware floating point and 4 GiB of address space.
+(def main () -> i64 (!io !ffi !fs-ro)
+  (let ((mode (nth 2 (sys-argv))))
+    (k/scope
+      (s/open!)
+      (check-patch-policy)
+      (if (equal mode "memory") nil (progn (check-hardware-fp (equal mode "x86")) (check-pack)))
+      (check-session)
+      (check-quantiles)
+      (check-pool))
+    (k/chk! "every block freed" (fx= (k/live-blocks) 0))
+    (print (cat "W7_SESSION_OK mode=" mode " checks=" (str (k/checks))))
+    0))

@@ -1,0 +1,50 @@
+;;; tests/ml/runtime_leaves/session_drivers/session.aln
+;;; Private state of the C runtime by name, for the session drivers in this directory: objects, static functions, rounding modes
+;;; and text that the runtime writes. Names come from the bridge table that build.aln writes for each driver.
+
+(module session_drivers.session
+  (import w18_pure_drivers.driver_kit :as k)
+  (import w46_pure_drivers.leaf_abi :as a)
+  (import bridge_access :only (rd wr!))
+  (export open! word small constant new object field field! static text text-block undefined? fake-handle)
+
+  (extern-c x-open "bridge_open" ((table c-ptr)) -> i64)
+  (extern-c x-word "bridge_k" ((nm c-str)) -> u64)
+  (extern-c c-strnlen "strnlen" ((p c-ptr) (n u64)) -> u64)
+
+  ;; Loads the bridge table that the first argument names. It lives as long as the scope around this call.
+  (def open! () -> bool (!io !ffi !fs-ro)
+    (let ((av (sys-argv)))
+      (k/chk! "bridge table loaded" (and (fx> (len av) 1) (> (x-open (k/bytes-of (read-file (nth 1 av)))) 0)))))
+
+  ;; Unsigned value of entry nm. A callback may ask too, so a missing name ends the process.
+  (def word ((nm str)) -> int !ffi
+    (let ((v (x-word nm))) (if (= v (k/u64max)) (k/hook-chk! (cat "the bridge table has " nm) nil) nil) v))
+  ;; Entry nm that is a constant, offset or size below 2^60.
+  (def small ((nm str)) -> i64 !ffi (let ((v (word nm))) (if (fixnump v) v (error (cat nm " is not below 2^60")))))
+  ;; Value of a C constant, which may be negative.
+  (def constant ((nm str)) -> int !ffi (let ((v (word nm))) (if (< v 9223372036854775808) v (- v 18446744073709551616))))
+  ;; Address of a function that is static in the runtime.
+  (def static ((nm str)) -> int !ffi (word (cat "fn:" nm)))
+  ;; A zeroed object of C type ty.
+  (def new ((ty str)) -> int !ffi (k/zbuf (small (cat "sizeof(" ty ")"))))
+  ;; Unsigned value of field "Type.path" of the object at p, and the same field set to v.
+  (def field ((p int) (nm str)) -> int !ffi (rd (+ p (word nm)) (word (cat nm "#"))))
+  (def field! ((p int) (nm str) (v int)) -> bool !ffi (wr! (+ p (word nm)) (word (cat nm "#")) v))
+  ;; Sets the fields of type ty that alternate with their values in xs. Returns p.
+  (def object ((p int) (ty str) (xs (list any))) -> int !ffi
+    (if (null xs) p (progn (field! p (cat ty "." (car xs)) (cadr xs)) (object p ty (cddr xs)))))
+
+  ;; The byte that fills a text buffer before a call, so that a missing terminator shows.
+  (def- filler () -> i64 (a/hx "5a"))
+  ;; A text buffer of n bytes that nobody has written yet.
+  (def text-block ((n i64)) -> int !ffi (k/dirty n (filler)))
+  ;; Whether nobody has written the n bytes at p since.
+  (def undefined? ((p int) (n i64)) -> bool !ffi (k/filled? p (filler) 0 n))
+  ;; The text at p, which must end within the n bytes of its buffer.
+  (def text ((p int) (n i64)) -> str !ffi
+    (k/chk! "terminated text" (< (c-strnlen p n) n))
+    (k/cstr-at p n))
+
+  ;; Handle or address number n of a stand-in driver. Its top byte is an ARM64 tag, so an address that loses a bit is found out.
+  (def fake-handle ((n int)) -> int (+ (a/hx "b400000000000000") (* (a/hx "10000") n))))

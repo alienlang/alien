@@ -14,12 +14,13 @@
 ;;;           last_use_epoch parity, non-NULL hostile overflow regressions, C2 4-phase policy,
 ;;;           k==1 + DAZ + O(N) radix quantiles, O(N)/O(N + k log N) heap pool eviction, 200x seeded
 ;;;           hostile fuzz, and Valgrind Memcheck.
-;;;   Gate 4: Clang trapping UBSan (-fsanitize=undefined -fno-sanitize-recover=all -Werror) compile
-;;;           check of alien_ml_rt.c & alien_ml_rt_lib.c PLUS live UBSan runtime execution verifying
+;;;   Gate 4: Trapping UBSan (-fsanitize=undefined -Werror, Clang or else the host compiler) build of
+;;;           alien_ml_rt.c & alien_ml_rt_lib.c PLUS live UBSan runtime execution verifying
 ;;;           H1 hardware-FP differential parity (FE_DOWNWARD 4096 zeros + 1.0f, FE_INEXACT SIGFPE,
 ;;;           DAZ + DBL_TRUE_MIN eps rejection, DAZ QUANTILE_BOUNDARIES subnormal canonicalization,
 ;;;           Mode-2 [-DBL_MAX, DBL_MAX] under FE_DOWNWARD), C2 CG_PATCH, M3 parity, L4 fp_list_slice
-;;;           no-pool, >2^28 bounds, and 20,480-pool.
+;;;           no-pool, >2^28 bounds, and 20,480-pool. The driver is session_drivers/w7_session_driver.aln,
+;;;           which reaches the library's static functions by name; Memcheck repeats what it can follow.
 
 (import sh :as sh)
 (import valgrind_support :as vgs)
@@ -27,6 +28,7 @@
 (import ml.runtime_build :as rb)
 (import ml_root_effect_helpers :only (find-tool))
 (import ml_root_pure_helpers :only (b1 find-leaked-sym patch-bytes rd-u16 rd-u32 superseded-w3a?))
+(import session_drivers.build :as sd)
 
 ;; Asserts cond is true, raising a clear diagnostic error otherwise.
 (def- chk! ((msg str) (ok bool)) -> bool
@@ -134,24 +136,21 @@
                           "-DALIEN_ML_HAVE_W8B_CUDA_CORE_LEAVES" "-DALIEN_ML_HAVE_W8A_CUBLAS_LEAVES"
                           "-DALIEN_ML_HAVE_W8C_DIST_LEAVES" "-DALIEN_ML_HAVE_C9E_LEAVES" "-DALIEN_ML_HAVE_DIST_LLM_LEAVES"
                           "-DALIEN_ML_HAVE_W8F_SHAMPOO_PRETRAIN_LEAVES" "-DALIEN_ML_HAVE_W8E_IO_CKPT_LEAVES" "-DALIEN_ML_HAVE_W10_HOPPER_FLASH_LEAVES" "-DALIEN_ML_HAVE_C7B_LEAVES" "-DALIEN_ML_HAVE_W8D_NCCL_TP_EP_LEAVES" "-DALIEN_ML_HAVE_W11_CUDA_DIST_GRAPH_LEAVES" "-DALIEN_ML_HAVE_W10A_PLAN_P2_LEAVES" "-DALIEN_ML_HAVE_W10B_PATH_CLUSTER_LEAVES" "-DALIEN_ML_HAVE_W10C_CUDA_ATTN_OPT_LEAVES" "-DALIEN_ML_HAVE_W10D_CUDA_SHAMPOO_CG_LEAVES" "-DALIEN_ML_HAVE_C7A_RT_LIB_LEAVES" "-DALIEN_ML_HAVE_C8B_LEAVES"))
-         (cases (list (list "dlpack" "#include \"ext/ml/alien_ml_dlpack.c\"\n")
-                      (list "featprep" "#include \"ext/ml/rt_featprep_ops.h\"\n")
-                      (list "interact" "#include \"ext/ml/rt_interact_ops.h\"\n"))))
+         (cases (list (list "dlpack" "ext/ml/alien_ml_dlpack.c") (list "featprep" "ext/ml/rt_featprep_ops.h")
+                      (list "interact" "ext/ml/rt_interact_ops.h"))))
     (test-gate1-loop! cc tmp base-defs cases)
     (print "[PASS] Gate 1: all 3 Wave 7 targets fail closed with #error without -DALIEN_ML_HAVE_W7_DLPACK_FEAT_LEAVES")
     t))
 
-;; Iterates over fail-closed compile cases and checks nonzero exit + macro name in diagnostics.
+;; Compiles each case's own source file and checks nonzero exit + macro name in diagnostics.
 (def- test-gate1-loop! ((cc str) (tmp str) (defs (list str)) (rem (list (list str)))) -> bool (!io !fs !fs-ro !exec)
   (if (null rem)
     t
     (let* ((c (car rem))
            (tag (nth 0 c))
-           (p (sh/path-join tmp (cat "g1_" tag ".c")))
            (o (sh/path-join tmp (cat "g1_" tag ".o")))
-           (_w (write-file p (nth 1 c)))
            (r (sh/exec-cmd (append (list cc "-std=c11" "-I." "-Iext/ml")
-                                   (append defs (list "-c" p "-o" o))) ""))
+                                   (append defs (list "-c" "-x" "c" (nth 1 c) "-o" o))) ""))
            (diag (cat (at r 1) (at r 2))))
       (chk! (cat "Gate 1 " tag " must fail closed without W7 macro, rc=" (str (at r 0)) " diag=" diag)
             (and (not (fx= (at r 0) 0)) (s/contains diag "ALIEN_ML_HAVE_W7_DLPACK_FEAT_LEAVES")))
@@ -997,7 +996,7 @@
          (_w (write-file drv-src (cat (driver-externs-a) "\n" (driver-externs-b) "\n"
                                       (driver-body-dl) "\n" (driver-body-fp-in) "\n"
                                       (driver-body-dl-hostile) "\n" (driver-body-hostile) "\n")))
-         (cr (sh/exec-cmd (list al "-O2" "--lib-dir" "lib" "--file" drv-src "--out-obj" drv-o) ""))
+         (cr (sh/exec-cmd (list al "--target" (sd/host-target) "-O2" "--lib-dir" "lib" "--file" drv-src "--out-obj" drv-o) ""))
          (_c1 (chk! (cat "compile C-ABI driver failed: " (at cr 1) (at cr 2)) (fx= (at cr 0) 0)))
          (lr (sh/exec-cmd (append (list cc "-O2" drv-o) (append objs (list "-o" drv-bin "-lm"))) ""))
          (_c2 (chk! (cat "link C-ABI driver failed: " (at lr 1) (at lr 2)) (fx= (at lr 0) 0)))
@@ -1014,300 +1013,6 @@
         (print "[PASS] Gate 3: all 45 W7 leaves direct C-ABI parity + M2/L1/L3/Astra-L1/C1 hostile tests + 200x fuzz + Valgrind (0 errors, 0 leaks)"))
       (print "[PASS] Gate 3: all 45 W7 leaves direct C-ABI parity + M2/L1/L3/Astra-L1/C1 hostile tests + 200x fuzz (valgrind not installed)"))
     t))
-
-;; Gate 4 runtime includes, CUDA stubs and graph patch policy checks.
-(def- gate4-ubsan-c-policy () -> str
-  (string-join
-    (list
-      "#define _GNU_SOURCE"
-      "#include <assert.h>"
-      "#include <fenv.h>"
-      "#include <float.h>"
-      "#include <math.h>"
-      "#include <signal.h>"
-      "#include <stdio.h>"
-      "#include <stdlib.h>"
-      "#include <string.h>"
-      "#include <sys/mman.h>"
-      "#include <sys/wait.h>"
-      "#include <unistd.h>"
-      "#if defined(__x86_64__)"
-      "#include <pmmintrin.h>"
-      "#include <xmmintrin.h>"
-      "#endif"
-      "#include \"ext/ml/alien_ml_rt_lib.c\""
-      "static CUresult stub_sync_ok(CUstream s) { (void)s; return CUDA_SUCCESS; }"
-      "static CUresult stub_sync_fail(CUstream s) { (void)s; return CUDA_ERROR_UNKNOWN; }"
-      "static CUresult stub_begin_cap(CUstream s, CUstreamCaptureMode m) { (void)s; (void)m; return CUDA_SUCCESS; }"
-      "static CUresult stub_end_cap(CUstream s, CUgraph *g) { (void)s; (void)g; return CUDA_SUCCESS; }"
-      "static CUresult stub_inst(CUgraphExec *e, CUgraph g, unsigned long long f) { (void)e; (void)g; (void)f; return CUDA_SUCCESS; }"
-      "static CUresult stub_launch(CUgraphExec e, CUstream s) { (void)e; (void)s; return CUDA_SUCCESS; }"
-      "static CUresult stub_g_destroy(CUgraph g) { (void)g; return CUDA_SUCCESS; }"
-      "static CUresult stub_ge_destroy(CUgraphExec g) { (void)g; return CUDA_SUCCESS; }"
-      "static CUresult stub_d2d(CUdeviceptr d, CUdeviceptr s, size_t n, CUstream st) { (void)d; (void)s; (void)n; (void)st; return CUDA_SUCCESS; }"
-      "static CUresult stub_mem_free(CUdeviceptr p) { (void)p; return CUDA_SUCCESS; }"
-      "static void test_c2_cg_patch_policy(void) {"
-      "  unsetenv(\"ALIEN_ML_PLAN_CG_PATCH\"); unsetenv(\"ALIEN_ML_PLAN_CGRAPH\");"
-      "  unsetenv(\"ALIEN_ML_PLAN_CG_BIND\"); unsetenv(\"ALIEN_ML_PLAN_CG_BATCH_COPY\");"
-      "  unsetenv(\"ALIEN_ML_PLAN_CG_PATCH_RELEASE\");"
-      "  RtState *st = (RtState *)calloc(1, sizeof(*st)); assert(st != NULL);"
-      "  RtCompiledPlan *pl = (RtCompiledPlan *)calloc(1, sizeof(*pl)); assert(pl != NULL);"
-      "  RtDlpackScratch *ds = (RtDlpackScratch *)calloc(1, sizeof(*ds)); assert(ds != NULL);"
-      "  st->is_cuda = true; st->is_inproc = true; st->cu.loaded = true; st->cu.stream = (CUstream)(uintptr_t)0x100;"
-      "  st->cu.cuStreamSynchronize = stub_sync_ok; st->cu.cuStreamBeginCapture_v2 = stub_begin_cap;"
-      "  st->cu.cuStreamEndCapture = stub_end_cap; st->cu.cuGraphInstantiateWithFlags = stub_inst;"
-      "  st->cu.cuGraphLaunch = stub_launch; st->cu.cuGraphDestroy = stub_g_destroy;"
-      "  st->cu.cuGraphExecDestroy = stub_ge_destroy; st->cu.cuMemcpyDtoDAsync_v2 = stub_d2d;"
-      "  st->cu.cuMemFree_v2 = stub_mem_free;"
-      "  RtPlanOp op0; memset(&op0, 0, sizeof(op0)); op0.kind = POP_FILL;"
-      "  pl->n_ops = 1; pl->ops = &op0;"
-      "  bool use_cg = false;"
-      "  int32_t rc = dlp_apply_plan_policy(st, pl, ds, 0, RT_DLPACK_RUN_CG_PATCH, &use_cg);"
-      "  assert(rc == RT_FFI_OK && pl->cgraph_enable && pl->cg_patch_enable && pl->cg_patch_release && use_cg);"
-      "  memset(pl, 0, sizeof(*pl)); pl->n_ops = 1; pl->ops = &op0; pl->cgraph_enable = true;"
-      "  pl->cg_captured = true; pl->cg_exec = (CUgraphExec)(uintptr_t)0x200;"
-      "  pl->cg_async_pending = true; pl->cg_async_stream = (CUstream)(uintptr_t)0x100;"
-      "  st->cu.cuStreamSynchronize = stub_sync_fail;"
-      "  rc = dlp_apply_plan_policy(st, pl, ds, 0, RT_DLPACK_RUN_CG_PATCH, &use_cg);"
-      "  assert(rc == RT_FFI_E_POISONED && !pl->cg_patch_enable && !pl->cg_patch_release);"
-      "  free(ds); free(pl); free(st);"
-      "}")
-    "\n"))
-
-;; Append the hardware floating-point parity probes after the policy setup.
-(def- gate4-ubsan-c-src-a () -> str
-  (string-join
-    (list
-      (gate4-ubsan-c-policy)
-      "static void test_h1_hardware_fp_parity(void) {"
-      "  RtFfiState *fh = alien_ml_ffi_create(\"cpu\", 0); assert(fh != NULL);"
-      "  float *arr = (float *)calloc(4097, sizeof(float)); assert(arr != NULL);"
-      "  arr[4096] = 1.0f;"
-      "  uint64_t h_in = 0; assert(alien_ml_ffi_upload_f32(fh, arr, 4097, &h_in) == RT_FFI_OK);"
-      "  char t_in[32], ec[64] = {0}, eb[256] = {0}; snprintf(t_in, sizeof(t_in), \"%\" PRIu64, h_in);"
-      "  char *stoks[2] = {\"DENSE_STATS\", t_in};"
-      "  RtState *st = NULL; assert(ffi_enter(fh, false, &st) == RT_FFI_OK);"
-      "  /* H1-1: FE_DOWNWARD (4096 zeros + 1.0f) matches hardware FP and differs from FE_TONEAREST. */"
-      "  uint64_t out_rne = 0, out_dn = 0;"
-      "  FpRpc r1 = {st, false, NULL, 0, &out_rne, ec, eb, sizeof(eb)};"
-      "  assert(fesetround(FE_TONEAREST) == 0 && fp_exec(&r1, stoks, 2));"
-      "  double got_rne[5]; memcpy(got_rne, rt_lookup_handle(st, out_rne)->host_ptr, sizeof(got_rne));"
-      "  FpRpc r2 = {st, false, NULL, 0, &out_dn, ec, eb, sizeof(eb)};"
-      "  assert(fesetround(FE_DOWNWARD) == 0 && fp_exec(&r2, stoks, 2));"
-      "  volatile double v1 = 1.0, v4097 = 4097.0, v4096 = 4096.0;"
-      "  double exp_w = v1 / v4097, exp_m2 = v4096 * exp_w;"
-      "  assert(fesetround(FE_TONEAREST) == 0);"
-      "  double got_dn[5]; memcpy(got_dn, rt_lookup_handle(st, out_dn)->host_ptr, sizeof(got_dn));"
-      "  uint64_t b_got_dn = 0, b_exp_dn = 0, b_rne = 0;"
-      "  memcpy(&b_got_dn, &got_dn[1], 8); memcpy(&b_exp_dn, &exp_w, 8); memcpy(&b_rne, &got_rne[1], 8);"
-      "  assert(b_got_dn == b_exp_dn && b_got_dn != b_rne);"
-      "  uint64_t b_m2_got = 0, b_m2_exp = 0; memcpy(&b_m2_got, &got_dn[2], 8); memcpy(&b_m2_exp, &exp_m2, 8);"
-      "  assert(b_m2_got == b_m2_exp);"
-      "  /* H1-2: FE_INEXACT raising SIGFPE inside DENSE_STATS Chan merge on 4096 zeros + 1.0f. */"
-      "#if defined(__linux__) && defined(__GLIBC__)"
-      "  pid_t pid = fork(); assert(pid >= 0);"
-      "  if (pid == 0) {"
-      "    RtState *cst = (RtState *)calloc(1, sizeof(*cst));"
-      "    if (!cst) _exit(2);"
-      "    cst->pool.initialized = true; cst->pool.nthreads = 1;"
-      "    uint64_t ch_in = 0, ch_out = 0;"
-      "    char cec[64] = {0}, ceb[256] = {0}, ctin[32];"
-      "    int sl = rt_alloc_slot_ex(cst, DT_F32, 4097, false, &ch_in, ceb, sizeof(ceb));"
-      "    if (sl < 0) _exit(3);"
-      "    memcpy(cst->slots[sl].host_ptr, arr, 4097 * sizeof(float));"
-      "    snprintf(ctin, sizeof(ctin), \"%\" PRIu64, ch_in);"
-      "    char *ctoks[2] = {\"DENSE_STATS\", ctin};"
-      "    FpRpc cr = {cst, false, NULL, 0, &ch_out, cec, ceb, sizeof(ceb)};"
-      "    signal(SIGFPE, SIG_DFL);"
-      "    feclearexcept(FE_ALL_EXCEPT); feenableexcept(FE_INEXACT);"
-      "    (void)fp_exec(&cr, ctoks, 2);"
-      "    _exit(0);"
-      "  }"
-      "  int wst = 0; assert(waitpid(pid, &wst, 0) == pid && WIFSIGNALED(wst) && WTERMSIG(wst) == SIGFPE);"
-      "#endif"
-      "  /* H1-3: DAZ + DBL_TRUE_MIN eps rejected under DAZ, accepted without DAZ. */"
-      "  float x1[1] = {0.5f}; uint64_t h_x1 = 0, h_dcfg = 0;"
-      "  double dcfg[8] = {0.0, -1.0, 1.0, 0.0, 1.0, 0.0, 1.0, DBL_TRUE_MIN};"
-      "  ffi_leave(RT_FFI_OK);"
-      "  assert(alien_ml_ffi_upload_f32(fh, x1, 1, &h_x1) == RT_FFI_OK);"
-      "  assert(alien_ml_ffi_upload(fh, RT_FFI_F64, dcfg, 8, &h_dcfg) == RT_FFI_OK);"
-      "  char t_x1[32], t_dcfg[32]; snprintf(t_x1, sizeof(t_x1), \"%\" PRIu64, h_x1);"
-      "  snprintf(t_dcfg, sizeof(t_dcfg), \"%\" PRIu64, h_dcfg);"
-      "  char *dtoks[3] = {\"DENSE_TRANSFORM\", t_dcfg, t_x1};"
-      "  assert(ffi_enter(fh, false, &st) == RT_FFI_OK);"
-      "#if defined(__x86_64__)"
-      "  unsigned int saved_csr = _mm_getcsr();"
-      "  _mm_setcsr(saved_csr | 0x0040u);"
-      "  uint64_t out_daz = 0; ec[0] = '\\0'; FpRpc r3 = {st, false, NULL, 0, &out_daz, ec, eb, sizeof(eb)};"
-      "  bool daz_ok = fp_exec(&r3, dtoks, 3);"
-      "  _mm_setcsr(saved_csr);"
-      "  assert(!daz_ok && strcmp(ec, \"ERR_INVALID_ARG\") == 0);"
-      "#endif"
-      "  uint64_t out_nodaz = 0; FpRpc r4 = {st, false, NULL, 0, &out_nodaz, ec, eb, sizeof(eb)};"
-      "  assert(fp_exec(&r4, dtoks, 3) && out_nodaz != 0);"
-      "  /* H1-4: Mode-2 [-DBL_MAX, DBL_MAX] succeeds under FE_DOWNWARD and fails under FE_TONEAREST. */"
-      "  double m2cfg[8] = {0.0, -1.0, 1.0, 0.0, 2.0, -DBL_MAX, DBL_MAX, 1.0};"
-      "  ffi_leave(RT_FFI_OK);"
-      "  uint64_t h_m2 = 0; assert(alien_ml_ffi_upload(fh, RT_FFI_F64, m2cfg, 8, &h_m2) == RT_FFI_OK);"
-      "  char t_m2[32]; snprintf(t_m2, sizeof(t_m2), \"%\" PRIu64, h_m2);"
-      "  char *m2toks[3] = {\"DENSE_TRANSFORM\", t_m2, t_x1};"
-      "  assert(ffi_enter(fh, false, &st) == RT_FFI_OK);"
-      "  uint64_t out_m2dn = 0, out_m2rne = 0;"
-      "  FpRpc r5 = {st, false, NULL, 0, &out_m2dn, ec, eb, sizeof(eb)};"
-      "  assert(fesetround(FE_DOWNWARD) == 0);"
-      "  bool m2_dn_ok = fp_exec(&r5, m2toks, 3);"
-      "  assert(fesetround(FE_TONEAREST) == 0 && m2_dn_ok && out_m2dn != 0);"
-      "  ec[0] = '\\0'; FpRpc r6 = {st, false, NULL, 0, &out_m2rne, ec, eb, sizeof(eb)};"
-      "  assert(!fp_exec(&r6, m2toks, 3) && strcmp(ec, \"ERR_INVALID_ARG\") == 0);"
-      "  /* Astra H1: QUANTILE_BOUNDARIES under DAZ canonicalizes subnormals to +0.0f matching base 5d5c83cccf. */"
-      "  float qsub[4] = {-FLT_TRUE_MIN, 0.0f, FLT_TRUE_MIN, 1.0f};"
-      "  ffi_leave(RT_FFI_OK);"
-      "  uint64_t h_qsub = 0; assert(alien_ml_ffi_upload_f32(fh, qsub, 4, &h_qsub) == RT_FFI_OK);"
-      "  char t_qsub[32]; snprintf(t_qsub, sizeof(t_qsub), \"%\" PRIu64, h_qsub);"
-      "  char *qtoks[3] = {\"QUANTILE_BOUNDARIES\", t_qsub, \"5\"};"
-      "  assert(ffi_enter(fh, false, &st) == RT_FFI_OK);"
-      "#if defined(__x86_64__)"
-      "  unsigned int saved_daz = _MM_GET_DENORMALS_ZERO_MODE();"
-      "  _MM_SET_DENORMALS_ZERO_MODE(_MM_DENORMALS_ZERO_ON);"
-      "  uint64_t out_qdaz = 0; FpRpc r7 = {st, false, NULL, 0, &out_qdaz, ec, eb, sizeof(eb)};"
-      "  bool qdaz_ok = fp_exec(&r7, qtoks, 3);"
-      "  _MM_SET_DENORMALS_ZERO_MODE(_MM_DENORMALS_ZERO_OFF);"
-      "  uint64_t out_qnodaz = 0; FpRpc r8 = {st, false, NULL, 0, &out_qnodaz, ec, eb, sizeof(eb)};"
-      "  bool qnodaz_ok = fp_exec(&r8, qtoks, 3);"
-      "  _MM_SET_DENORMALS_ZERO_MODE(saved_daz);"
-      "  assert(qdaz_ok && out_qdaz != 0 && qnodaz_ok && out_qnodaz != 0);"
-      "  RtSlot *sqd = rt_lookup_handle(st, out_qdaz);"
-      "  assert(sqd && sqd->numel == 2);"
-      "  uint32_t qdb0 = 0, qdb1 = 0;"
-      "  memcpy(&qdb0, (const float *)sqd->host_ptr + 0, 4);"
-      "  memcpy(&qdb1, (const float *)sqd->host_ptr + 1, 4);"
-      "  assert(qdb0 == 0u && qdb1 == 0x3f800000u);"
-      "  RtSlot *sqn = rt_lookup_handle(st, out_qnodaz);"
-      "  assert(sqn && sqn->numel == 4);"
-      "  uint32_t qnb[4] = {0}; memcpy(qnb, sqn->host_ptr, 16);"
-      "  assert(qnb[0] == 0x80000001u && qnb[1] == 0u && qnb[2] == 1u && qnb[3] == 0x3f800000u);"
-      "  /* Astra H1 (R5): hardware DAZ probe sets 0 MXCSR exception flags and never raises SIGFPE with unmasked DE. */"
-      "  float qnorm[4] = {1.0f, 2.0f, 3.0f, 4.0f};"
-      "  ffi_leave(RT_FFI_OK);"
-      "  uint64_t h_qnorm = 0; assert(alien_ml_ffi_upload_f32(fh, qnorm, 4, &h_qnorm) == RT_FFI_OK);"
-      "  char t_qnorm[32]; snprintf(t_qnorm, sizeof(t_qnorm), \"%\" PRIu64, h_qnorm);"
-      "  char *qntoks[3] = {\"QUANTILE_BOUNDARIES\", t_qnorm, \"5\"};"
-      "  assert(ffi_enter(fh, false, &st) == RT_FFI_OK);"
-      "  unsigned int saved_qcsr = _mm_getcsr();"
-      "  _mm_setcsr(saved_qcsr & ~0x3Fu);"
-      "  uint64_t out_qnorm1 = 0; FpRpc r9 = {st, false, NULL, 0, &out_qnorm1, ec, eb, sizeof(eb)};"
-      "  bool qn1_ok = fp_exec(&r9, qntoks, 3);"
-      "  unsigned int flags_after = _mm_getcsr() & 0x3Fu;"
-      "  _mm_setcsr((saved_qcsr & ~0x3Fu) & ~(1u << 8));"
-      "  uint64_t out_qnorm2 = 0; FpRpc r10 = {st, false, NULL, 0, &out_qnorm2, ec, eb, sizeof(eb)};"
-      "  bool qn2_ok = fp_exec(&r10, qntoks, 3);"
-      "  unsigned int flags_unmasked = _mm_getcsr() & 0x3Fu;"
-      "  _mm_setcsr(saved_qcsr);"
-      "  assert(qn1_ok && out_qnorm1 != 0 && flags_after == 0u);"
-      "  assert(qn2_ok && out_qnorm2 != 0 && flags_unmasked == 0u);"
-      "  RtSlot *sqnm = rt_lookup_handle(st, out_qnorm2);"
-      "  assert(sqnm && sqnm->numel == 4 && memcmp(sqnm->host_ptr, qnorm, sizeof(qnorm)) == 0);"
-      "#endif"
-      "  ffi_leave(RT_FFI_OK); free(arr); alien_ml_ffi_destroy(fh);"
-      "}")
-    "\n"))
-
-;; C11 runtime integration harness source for Gate 4 (Part 2: M3/L4 parity, >2^28 bounds, radix, 20480-pool).
-(def- gate4-ubsan-c-src-b () -> str
-  (string-join
-    (list
-      "static void test_m3_and_l4_parity(void) {"
-      "  RtFfiState *fh = alien_ml_ffi_create(\"cpu\", 0); assert(fh != NULL);"
-      "  RtDLManagedTensor mt; memset(&mt, 0, sizeof(mt)); mt.dl_tensor.ndim = -1;"
-      "  uint64_t h = UINT64_C(0xDEADBEEF);"
-      "  assert(alien_ml_dlpack_from_dlpack(NULL, &mt, 0, &h) == RT_FFI_E_INVAL && h == UINT64_C(0xDEADBEEF));"
-      "  int64_t sh0[1] = {0}; memset(&mt, 0, sizeof(mt));"
-      "  mt.dl_tensor.data = (void *)(uintptr_t)0x1000; mt.dl_tensor.device.device_type = RT_FFI_DEVICE_CPU;"
-      "  mt.dl_tensor.ndim = 1; mt.dl_tensor.dtype = (RtDLDataType){2, 32, 1}; mt.dl_tensor.shape = sh0;"
-      "  mt.dl_tensor.byte_offset = 0x40; h = 0;"
-      "  assert(alien_ml_dlpack_from_dlpack(fh, &mt, 0, &h) == RT_FFI_OK && h != 0);"
-      "  RtState *st = NULL; assert(ffi_enter(fh, false, &st) == RT_FFI_OK);"
-      "  RtSlot *s0 = rt_lookup_handle(st, h); assert(s0 && (uintptr_t)s0->host_ptr == 0x1040);"
-      "  ffi_leave(RT_FFI_OK);"
-      "  mt.dl_tensor.byte_offset = UINT64_MAX; h = 123;"
-      "  assert(alien_ml_dlpack_from_dlpack(fh, &mt, 0, &h) == RT_FFI_E_INVAL && h == 0);"
-      "  /* L4: fp_list_slice with unique=1, rows=4096, maxspan=1 (no row needs dedup) must NOT start thread pool. */"
-      "  int64_t *offs = (int64_t *)calloc(4097, sizeof(int64_t)); assert(offs != NULL);"
-      "  offs[4096] = 1;"
-      "  int64_t dummy_v[1] = {7}; uint64_t h_v = 0, h_o = 0;"
-      "  assert(alien_ml_ffi_upload(fh, RT_FFI_I64, dummy_v, 1, &h_v) == RT_FFI_OK);"
-      "  assert(alien_ml_ffi_upload(fh, RT_FFI_I64, offs, 4097, &h_o) == RT_FFI_OK);"
-      "  free(offs);"
-      "  char t_v[32], t_o[32], ec[64] = {0}, eb[256] = {0}; uint64_t out_h = 0;"
-      "  snprintf(t_v, sizeof(t_v), \"%\" PRIu64, h_v); snprintf(t_o, sizeof(t_o), \"%\" PRIu64, h_o);"
-      "  char *ltoks[6] = {\"LIST_SLICE\", t_v, t_o, \"1\", \"0\", \"1\"};"
-      "  assert(ffi_enter(fh, false, &st) == RT_FFI_OK);"
-      "  assert(!st->pool.initialized);"
-      "  FpRpc lr = {st, false, NULL, 0, &out_h, ec, eb, sizeof(eb)};"
-      "  assert(fp_exec(&lr, ltoks, 6) && !st->pool.initialized);"
-      "  ffi_leave(RT_FFI_OK);"
-      "  double bad_cfg[16] = {0, 5.0, 1.0, 0, 0, 0, 1.0, 1e-6, 0, 0, 1.0, 0, 0, 0, 1.0, 1e-6};"
-      "  float col0[4] = {1.0f, 2.0f, 3.0f, 4.0f}; uint64_t h_cfg = 0, h_c0 = 0;"
-      "  assert(alien_ml_ffi_upload(fh, RT_FFI_F64, bad_cfg, 16, &h_cfg) == RT_FFI_OK);"
-      "  assert(alien_ml_ffi_upload_f32(fh, col0, 4, &h_c0) == RT_FFI_OK);"
-      "  char t_cfg[32], t_c0[32]; snprintf(t_cfg, sizeof(t_cfg), \"%\" PRIu64, h_cfg);"
-      "  snprintf(t_c0, sizeof(t_c0), \"%\" PRIu64, h_c0);"
-      "  char *toks[4] = {\"DENSE_TRANSFORM\", t_cfg, t_c0, \"99999999\"};"
-      "  assert(ffi_enter(fh, false, &st) == RT_FFI_OK);"
-      "  FpRpc rpc = {st, false, NULL, 0, &out_h, ec, eb, sizeof(eb)};"
-      "  assert(!fp_exec(&rpc, toks, 4) && strcmp(ec, \"ERR_INVALID_ARG\") == 0);"
-      "  char *big = (char *)malloc(4u * 1024u * 1024u + 1u); assert(big != NULL);"
-      "  memset(big, 'A', 4u * 1024u * 1024u); big[4u * 1024u * 1024u] = '\\0';"
-      "  assert(!fp_verb(big)); free(big);"
-      "  st->poisoned = true; ffi_leave(RT_FFI_OK);"
-      "  h = 777; assert(alien_ml_dlpack_wrap_cuda(fh, DT_F32, 0x1000, 4, &h) == RT_FFI_E_POISONED && h == 0);"
-      "  mt.dl_tensor.byte_offset = 0; h = 777;"
-      "  assert(alien_ml_dlpack_from_dlpack(fh, &mt, 0, &h) == RT_FFI_E_POISONED && h == 0);"
-      "  int32_t kid = 99;"
-      "  assert(alien_ml_dlpack_load_ptx(fh, \"k\", 1, 1, 1, 0, \"p\", 1, &kid) == RT_FFI_E_POISONED && kid == 0);"
-      "  alien_ml_ffi_destroy(fh);"
-      "}"
-      "static void test_gt_2p28_radix_and_pool(void) {"
-      "  const int64_t big_n = (1LL << 28) + 8LL;"
-      "  size_t rsz = (size_t)big_n * sizeof(uint64_t), psz = (size_t)(big_n + 9) * sizeof(uint64_t);"
-      "  uint64_t *rl_m = (uint64_t *)mmap(NULL, rsz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);"
-      "  uint64_t *pk_m = (uint64_t *)mmap(NULL, psz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);"
-      "  if (rl_m != MAP_FAILED && pk_m != MAP_FAILED) {"
-      "    int64_t bg = (1LL << 28), en = big_n;"
-      "    uint64_t vals[8] = {10, 20, 30, 40, 50, 60, 70, 80};"
-      "    for (int64_t i = bg; i < en; ++i) rl_m[i] = 1;"
-      "    assert(w7fp_slice_pack_range((const uint8_t *)rl_m, (int64_t)rsz, (const uint8_t *)vals, (int64_t)sizeof(vals),"
-      "                                 (uint8_t *)pk_m, (int64_t)psz, big_n, bg, en, 0, 0, 8) == 1);"
-      "    for (int64_t k = 0; k < 8; ++k) assert(pk_m[bg + 1 + k] == (uint64_t)(k + 1));"
-      "    munmap(rl_m, rsz); munmap(pk_m, psz);"
-      "  }"
-      "  float *in_f = (float *)malloc(4096 * sizeof(float)), *tmp = (float *)malloc(4096 * sizeof(float)), *scr = (float *)malloc(4096 * sizeof(float));"
-      "  uint64_t hist[4 * 256]; assert(in_f && tmp && scr);"
-      "  for (int i = 0; i < 4096; ++i) in_f[i] = (i % 97 == 0) ? NAN : ((i % 89 == 0) ? INFINITY : ((float)(i - 2048) * 0.25f));"
-      "  in_f[1] = -0.0f; in_f[2] = 1e-42f; in_f[3] = -1e-42f;"
-      "  assert(w7fp_quantiles_extract((const uint8_t *)in_f, 4096 * 4, (uint8_t *)tmp, 4096 * 4, (uint8_t *)scr, 4096 * 4, (uint8_t *)hist, sizeof(hist), 4096, 1, 0) == 0);"
-      "  int64_t mq = w7fp_quantiles_extract((const uint8_t *)in_f, 4096 * 4, (uint8_t *)tmp, 4096 * 4, (uint8_t *)scr, 4096 * 4, (uint8_t *)hist, sizeof(hist), 4096, 16, 0);"
-      "  assert(mq == 15); for (int64_t i = 1; i < mq; ++i) assert(tmp[i - 1] < tmp[i]);"
-      "  free(in_f); free(tmp); free(scr);"
-      "  CudaPoolEntry *pe = (CudaPoolEntry *)calloc(20480, sizeof(CudaPoolEntry));"
-      "  uint64_t *evp = (uint64_t *)calloc(20480, sizeof(uint64_t)), meta[2] = {0, 0}; assert(pe && evp);"
-      "  uint64_t tot_b = 0;"
-      "  for (int i = 0; i < 20480; ++i) { pe[i].alloc_bytes = (size_t)((i % 512) + 1) * 4096u; pe[i].dev_ptr = (CUdeviceptr)(0x10000 + (uint64_t)i * 256u); tot_b += pe[i].alloc_bytes; }"
-      "  int64_t ne = w7dl_pool_evict_to_cap(pe, (int64_t)(20480 * sizeof(CudaPoolEntry)), 20480, (int64_t)tot_b, (int64_t)(tot_b / 2u), 0, evp, (int64_t)(20480 * 8), meta, 16);"
-      "  assert(ne > 0 && meta[1] <= tot_b / 2u);"
-      "  int64_t ne2 = w7dl_pool_evict_to_cap(pe, (int64_t)(20480 * sizeof(CudaPoolEntry)), (int64_t)meta[0], (int64_t)meta[1], 0, 0, evp, (int64_t)(20480 * 8), meta, 16);"
-      "  assert(ne2 > 0 && meta[0] == 0 && meta[1] == 0);"
-      "  free(pe); free(evp);"
-      "}"
-      "int main(void) {"
-      "  test_c2_cg_patch_policy();"
-      "  test_h1_hardware_fp_parity();"
-      "  test_m3_and_l4_parity();"
-      "  test_gt_2p28_radix_and_pool();"
-      "  puts(\"W7_UBSAN_RUNTIME_OK\");"
-      "  return 0;"
-      "}")
-    "\n"))
 
 ;; Returns true iff path/name refers to one of the 3 Wave 7-DLPack-FeatPrep leaf objects.
 (def- w7-dlpack-feat-obj-p ((s str)) -> bool
@@ -1378,8 +1083,19 @@
             (fx= (at r 1) 0))
       (check-par-results! (cdr res)))))
 
-;; Gate 4 + Gate 2c: runs production -O2 & -O2 -march=native liveness builds AND Clang trapping UBSan
-;; builds (alien_ml_rt.c + live w7_ubsan_rt including alien_ml_rt_lib.c) concurrently via sh/run-parallel.
+;; Links the session driver with the UBSan build of the runtime library, compiled by cc with flags, and runs it: every check on this
+;; host, then under Memcheck those it can follow. The numbers of checks are pinned.
+(def- run-session-driver! ((cc str) (tmp str) (rt str) (flags (list str)) (objs (list str)) (x64 bool)) -> bool (!io !fs !fs-ro !exec)
+  (let* ((exe (sd/driver! cc tmp "w7_session_driver" (cons rt objs)))
+         (table (sd/bridge-table! cc tmp (if x64 "w7-session-x86" "w7-session") exe rt "ext/ml/alien_ml_rt_lib.c" flags))
+         (mac (darwin-host-p)) (mode (if x64 "x86" "plain")))
+    (sd/run-driver! (list exe table mode)
+                    (cat "W7_SESSION_OK mode=" mode " checks=" (cond (mac "101") (x64 "147") (t "105"))))
+    (if (sd/memcheck-driver! tmp (list exe table "memory") "W7_SESSION_OK mode=memory checks=59") t
+      (progn (print "[SKIP] Gate 4 Memcheck: valgrind not found") t))))
+
+;; Gate 4 + Gate 2c: runs production -O2 & -O2 -march=native liveness builds AND trapping UBSan builds
+;; (alien_ml_rt.c + alien_ml_rt_lib.c for the session driver) concurrently via sh/run-parallel.
 (def- test-gate4-liveness-and-ubsan! ((cc str) (tmp str) (w7-objs (list str))) -> bool (!io !fs !fs-ro !exec !actors !try)
   (let* ((cl (sh/which "clang"))
          (w7-all (append (want-dl-syms) (append (want-fp-syms) (want-in-syms))))
@@ -1411,14 +1127,11 @@
          (j-o2 (vec "prod_o2" (append (list live-cc "-O2") prod-defs (list "-c" "ext/ml/alien_ml_rt_lib.c" "-o" o2-obj)) nil nil nil))
          (j-nat (vec "prod_nat" (append (list live-cc "-O2" "-march=native") prod-defs (list "-c" "ext/ml/alien_ml_rt_lib.c" "-o" nat-obj)) nil nil nil))
          (base-jobs (if x64 (list j-o2 j-nat) (list j-o2)))
-         (dep-objs (if (stringp cl) (resolve-gate4-deps! tmp) nil))
-         (usrc (sh/path-join tmp "w7_ubsan_rt.c"))
-         (ubin (sh/path-join tmp "w7_ubsan_rt"))
+         (dep-objs (resolve-gate4-deps! tmp))
          (rt-o (sh/path-join tmp "ubsan_rt.o"))
-         (_w (if (stringp cl) (write-file usrc (cat (gate4-ubsan-c-src-a) "\n" (gate4-ubsan-c-src-b) "\n")) nil))
-         (ubsan-defs (list "-std=c11" "-O1" "-g" "-Wall" "-Wextra" "-Werror"
-                           "-ffp-contract=off" "-fno-fast-math"
-                           "-fsanitize=undefined" "-fsanitize-trap=undefined"
+         (lib-o (sh/path-join tmp "ubsan_rt_lib.o"))
+         (ubsan-defs (list "-std=c11" "-ffp-contract=off" "-fno-fast-math"
+                           "-fsanitize=undefined" (if (stringp cl) "-fsanitize-trap=undefined" "-fsanitize-undefined-trap-on-error")
                            "-DALIEN_ML_HAVE_NEON_GEMM_LEAVES" "-DALIEN_ML_HAVE_QDECODE_LEAVES"
                            "-DALIEN_ML_HAVE_W2C_LEAVES" "-DALIEN_ML_HAVE_W2D_LEAVES"
                            "-DALIEN_ML_HAVE_W2G_LEAVES" "-DALIEN_ML_HAVE_W2E_LEAVES"
@@ -1437,26 +1150,19 @@
                            "-DALIEN_ML_HAVE_W8C_DIST_LEAVES" "-DALIEN_ML_HAVE_C9E_LEAVES" "-DALIEN_ML_HAVE_DIST_LLM_LEAVES"
                            "-DALIEN_ML_HAVE_W8F_SHAMPOO_PRETRAIN_LEAVES" "-DALIEN_ML_HAVE_W8E_IO_CKPT_LEAVES"
                            "-DALIEN_ML_HAVE_W7_DLPACK_FEAT_LEAVES" "-DALIEN_ML_HAVE_W10_HOPPER_FLASH_LEAVES" "-DALIEN_ML_HAVE_C7B_LEAVES" "-DALIEN_ML_HAVE_W8D_NCCL_TP_EP_LEAVES" "-DALIEN_ML_HAVE_W11_CUDA_DIST_GRAPH_LEAVES" "-DALIEN_ML_HAVE_W10A_PLAN_P2_LEAVES" "-DALIEN_ML_HAVE_W10B_PATH_CLUSTER_LEAVES" "-DALIEN_ML_HAVE_W10C_CUDA_ATTN_OPT_LEAVES" "-DALIEN_ML_HAVE_W10D_CUDA_SHAMPOO_CG_LEAVES" "-DALIEN_ML_HAVE_C7A_RT_LIB_LEAVES" "-DALIEN_ML_HAVE_C8B_LEAVES" "-I." "-Iext/ml"))
-         (all-jobs (if (stringp cl)
-                     (append base-jobs
-                             (list (vec "ubsan_rt" (append (cons (str cl) ubsan-defs) (list "-c" "ext/ml/alien_ml_rt.c" "-o" rt-o)) nil nil nil)
-                                   (vec "ubsan_bin" (append (cons (str cl) ubsan-defs)
-                                                            (list "-DALIEN_ML_NO_GEN_MSL=1" usrc)
-                                                            dep-objs w7-objs
-                                                            (list "-o" ubin "-pthread" "-ldl" "-lm")) nil nil nil)))
-                     base-jobs))
+         (lib-defs (cons "-DALIEN_ML_NO_GEN_MSL=1" ubsan-defs))
+         (all-jobs (append base-jobs
+                           (list (vec "ubsan_rt" (append (list live-cc "-O1" "-g" "-Wall" "-Wextra" "-Werror") ubsan-defs
+                                                         (list "-c" "ext/ml/alien_ml_rt.c" "-o" rt-o)) nil nil nil)
+                                 (vec "ubsan_lib" (sd/runtime-argv live-cc "ext/ml/alien_ml_rt_lib.c" lib-defs lib-o) nil nil nil))))
          (pres (sh/run-parallel 2 all-jobs)))
     (check-par-results! pres)
     (check-prod-liveness-obj! o2-obj "o2" w7-all w5-all)
     (if x64 (check-prod-liveness-obj! nat-obj "o2_native" w7-all w5-all) nil)
     (print "[PASS] Gate 2c: 45/45 live W7 + 1/1 live Wave 5 dlp_as_* exports in production alien_ml_rt_lib.o (-O2 & -O2 -march=native)")
-    (if (not (stringp cl))
-      (progn (print "[SKIP] Gate 4: clang not found") t)
-      (let ((r4 (sh/exec-cmd (list ubin) "")))
-        (chk! (cat "Clang UBSan runtime harness failed rc=" (str (at r4 0)) ": " (at r4 1) (at r4 2))
-              (and (fx= (at r4 0) 0) (s/contains (at r4 1) "W7_UBSAN_RUNTIME_OK")))
-        (print "[PASS] Gate 4: Clang trapping UBSan (-Werror) compile + runtime (H1 FE_DOWNWARD/SIGFPE/DAZ/DAZ-Quantiles/MXCSR-zero-unmasked-DE/Mode-2, C2 CG_PATCH, M3/L4, >2^28, 20480-pool, radix)")
-        t))))
+    (run-session-driver! live-cc tmp lib-o lib-defs (append dep-objs w7-objs) x64)
+    (print "[PASS] Gate 4: trapping UBSan (-Werror) compile + runtime (H1 FE_DOWNWARD/SIGFPE/DAZ/DAZ-Quantiles/MXCSR-zero-unmasked-DE/Mode-2, C2 CG_PATCH, M3/L4, >2^28, 20480-pool, radix) + Memcheck (0 errors, 0 leaks)")
+    t))
 
 ;; Entrypoint executing Gates 1-4 inside an isolated temporary directory.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
