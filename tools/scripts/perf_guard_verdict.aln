@@ -1,7 +1,7 @@
 ;;; tools/scripts/perf_guard_verdict.aln -- Schema v3 budgets, two-gate verdicts, budget-diff and CAS ratcheting.
 (module perf_guard_verdict
   (export category-names metric-cat advisory-p advisory-row-p host-metric-p mt-par-rss-p max-tol default-tol default-floor tol-raw-of tol-of floor-of row-floor
-          mul-div limit-of tighten-below delta-bp fmt-bp median row-limit budget-of profile-metrics load-budgets budgets-from-text validate-budgets emit-budgets
+          mul-div limit-of tighten-below delta-bp median row-limit budget-of profile-metrics load-budgets budgets-from-text validate-budgets emit-budgets
           build-rows make-row scale-budget scale-limit median-scale-id mc-t1-p verdict-at gate1-limit ratchet-value load-baseline-map baseline-mode-of baseline-pc-lib-os-solo-p check-baseline-coverage baseline-examples-scope-err has-ext-loc-metric-p shared-ext-loc-metric-p baseline-ext-scope-err
           check-budget-diff check-budget-diff-files check-workloads check-workloads-meta check-workloads-complete check-orphans strict-check
           ratchet ratchet-filtered rows-still-pass-p cas-tools-ok-p maybe-ratchet scan-cat-reg-strs empty-cat-bkts catalog-reg-enrolls-id-p catalog-scan-self-test
@@ -91,9 +91,6 @@
   (def delta-bp ((value i64) (budget i64)) -> i64 (let* ((d (fx- value budget)) (ad (if (fx< d 0) (fx- 0 d) d))
            (m (cond ((fx<= budget 0) 0) ((fx> (fx/ ad budget) 100000) 1000000000) ((fx< ad 100000000000000) (fx/ (fx* ad 10000) budget))
                 ((fx>= budget 10000) (fx/ ad (fx/ budget 10000))) (t (fx* (fx/ ad budget) 10000))))) (if (fx< d 0) (fx- 0 m) m)))
-  ;; Formats basis points as a signed two-decimal percentage string such as "+4.25%".
-  (def fmt-bp ((bp i64)) -> str (let* ((neg (fx< bp 0)) (a (if neg (fx- 0 bp) bp)) (fr (fxmod a 100)))
-      (cat (if neg "-" "+") (str (fx/ a 100)) "." (if (fx< fr 10) "0" "") (str fr) "%")))
   ;; Swaps two indices inside an affine `!i64-vec` in place.
   (def- i64-swap ((v !i64-vec) (i i64) (j i64)) -> !i64-vec (if (fx= i j) v (let* ((a (at v i)) (b (at v j)) ((v1 !i64-vec) (i64-vec-set v i b)))
         (i64-vec-set v1 j a))))

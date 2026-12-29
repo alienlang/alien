@@ -514,15 +514,34 @@
   ;; Builds a synthetic config map for test-solo-stage2.
   (def- mk-stage2-cfg ((td str) (work str) (comp str) (rss-h str) (tb str) (cs (list any))) -> any (map "root" td "work" work "compiler" comp "stage2" t "reps" 3
          "perf" nil "perf-full" nil "perf-bin" "" "rss-helper" rss-h "taskset-bin" tb "cpus" cs "timeout-secs" 30))
-  ;; What a CPU mask does here, asked once for each of `cpus`: 'works when every child of `taskset -c CPU` reports just that CPU, 'ignored when one reports
-  ;; something else, 'none when the probe fails, or without taskset or a CPU. Says [SKIP] with the reason, so that nobody takes the pinning for checked.
+  ;; True when each of `rs`, the parts between the commas of a CPU list as in /proc/self/status, is a number or a range such as `0-3`.
+  (def- cpu-list-p ((rs (list str))) -> bool
+    (or (null rs) (let ((ns (s/split-char (car rs) 45))) (and (fx<= (len ns) 2) (ascii-digits-only-p (car ns)) (ascii-digits-only-p (car (reverse ns))) (cpu-list-p (cdr rs))))))
+  ;; What `taskset -c cpu` did to a child: #(state why). The list is the last line, so a notice before it does no harm.
+  (def- probe-pin ((tbin str) (cpu i64)) -> (vec any) !exec
+    (let* ((r (sh/exec-cmd (list tbin "-c" (str cpu) "/usr/bin/env" "-i" "PATH=/usr/bin:/bin" "awk" "/^Cpus_allowed_list:/{print $2}" "/proc/self/status") ""))
+           (ls (s/split-lines (s/trim (at r 1)))) (seen (if (null ls) "" (s/trim (car (reverse ls))))) (cmd (cat "`taskset -c " (str cpu) "` ")))
+      (cond ((not (fx= (at r 0) 0)) (vec 'none (cat cmd "failed (exit " (str (at r 0)) "): " (s/trim (at r 2)))))
+            ((not (cpu-list-p (s/split-char seen 44))) (vec 'none (cat cmd "ran, but the CPUs of its child can not be read")))
+            ((equal seen (str cpu)) (vec 'works ""))
+            (t (vec 'ignored (cat cmd "has no effect on this host, the child may still use CPUs " seen ", so only the environment of pinned runs is checked"))))))
+  ;; What a CPU mask does here. Each of `cpus` is asked, and the worst answer counts: 'none (a probe failed, or there is no taskset or CPU), 'ignored, 'works.
+  ;; Says [SKIP] with the reason unless it works, so that nobody takes the pinning for checked.
   (def- pin-state ((tbin str) (cpus (list i64))) -> sym (!io !exec)
     (if (or (equal tbin "") (null cpus)) 'none
-      (let* ((c (str (car cpus))) (r (sh/exec-cmd (list tbin "-c" c "/usr/bin/env" "-i" "PATH=/usr/bin:/bin" "awk" "/^Cpus_allowed_list:/{print $2}" "/proc/self/status") "")) (seen (s/trim (at r 1)))
-             (say (lambda ((why str)) -> bool (progn (print (cat "[SKIP] perf_guard CPU pinning: `taskset -c " c "` " why)) t))))
-        (cond ((or (not (fx= (at r 0) 0)) (equal seen "")) (say (cat "failed (exit " (str (at r 0)) "): " (s/trim (at r 2)))) 'none)
-              ((not (equal seen c)) (say (cat "has no effect on this host, the child may still use CPUs " seen ", so only the environment of pinned runs is checked")) 'ignored)
-              ((null (cdr cpus)) 'works) (t (pin-state tbin (cdr cpus)))))))
+      (let ((w (worst-pin tbin cpus (vec 'works "")))) (progn (if (eq (at w 0) 'works) nil (print (cat "[SKIP] perf_guard CPU pinning: " (at w 1)))) (at w 0)))))
+  (def- worst-pin ((tbin str) (cpus (list i64)) (w (vec any))) -> (vec any) !exec
+    (if (null cpus) w
+      (let ((p (probe-pin tbin (car cpus)))) (worst-pin tbin (cdr cpus) (if (or (eq (at w 0) 'works) (and (eq (at w 0) 'ignored) (eq (at p 0) 'none))) p w)))))
+  ;; Asks a `taskset` that gives one kind of answer for each CPU number: a notice and the right CPU, other CPUs, and six that are of no use.
+  (def- test-probe-pin ((f i64)) -> i64 (!io !fs-ro !fs !exec !try)
+    (sh/with-temp-dir "pg-taskset-" (lambda ((td str)) -> i64
+      (let* ((fake (sh/path-join td "taskset")) (state (lambda ((cpu i64)) -> str (str (at (probe-pin fake cpu) 0))))
+             (_w (sh/write-atomic fake "#!/bin/sh\ncase $2 in 1) echo note; echo 1;; 2) echo 0-3,8;; 3) echo --;; 4) echo 1-;; 5) echo 1,,2;; 6) echo 1-2-3;; 8) echo 8; exit 1;; esac\n" nil))
+             (_c (sh/exec-cmd (list "chmod" "755" fake) "")) (got (string-join (list (state 1) (state 2) (state 3) (state 4) (state 5) (state 6) (state 7) (state 8)) " ")))
+        (st-check (equal got "works ignored none none none none none none") (cat "probe-pin takes only a CPU list for an answer of taskset: " got) f)))))
+  ;; Words for a case about pinned runs: `yes` where a mask works, else that the CPU is not checked.
+  (def- pin-words ((pin sym) (yes str)) -> str (if (eq pin 'works) yes "(CPU not checked on this host)"))
   (def- first-cpus ((cpus (list i64)) (n i64)) -> (list i64) (if (or (null cpus) (fx= n 0)) nil (cons (car cpus) (first-cpus (cdr cpus) (fx- n 1)))))
   ;; True when a stub logged all 7 single-compile-env vars, and the CPU `cpu` alone where a mask works.
   (def- env-line-p ((ln str) (cpu i64) (pin sym)) -> bool (if (eq pin 'works) (equal ln (cat "1:1:1:1:1:1:1|" (str cpu))) (s/starts-with ln "1:1:1:1:1:1:1|")))
@@ -606,7 +625,7 @@
                (ok-trp (and (fx= (at rp 2) 1) (not (equal (at rp 3) "")) (sh/file-p trp) (equal (read-file trp) "1\n")))
                (ok-trd (and (fx= (at rd 2) 2) (not (equal (at rd 3) "")) (sh/file-p trd) (equal (read-file trd) "1\n2\n"))) (_rm (sh/rm-rf td)))
           (->> f1 (st-check (and o1 o2 o3 (null (get (at r3 0) "errors")) ok-tr3 (env-line-p env-line cpu pin) ns-ok)
-                      "run-stage2-solo executes 3 sequential reps pinned to an allowed CPU with all 7 single-compile-env vars and valid .ns timing")
+                      (cat "run-stage2-solo executes 3 sequential reps " (pin-words pin "pinned to an allowed CPU") " with all 7 single-compile-env vars and valid .ns timing"))
             (st-check (and (null (get (at r1 0) "errors")) ok-tr1 ok-trf ok-trt ok-trj ok-trp ok-trd)
                       "run-stage2-solo runs 1 rep without RSS helper and stops early on rep-1 rc, missing/malformed RSS, incomplete 4-PMU, or rep-2 mismatch"))))))
   ;; Builds a synthetic stage2-phase config map using verdict.aln's tol-of / floor-of / limit-of / tighten-below.
@@ -734,7 +753,7 @@
                            (equal (at rr 4) "solo") (equal (at rr 3) "") (equal tr-r "1\n2\n3\n")
                            (equal (at rb 4) "solo") (equal (at rb 3) "") (equal tr-b "1\n2\n3\n")
                            (equal (at ru 4) "solo") (equal (at ru 3) "") (equal tr-u "1\n2\n3\n"))
-                      "run-stage2-phase pins 3-core to 3 distinct CPUs with single-compile-env and routes --ratchet/--baseline/unbudgeted straight to solo")
+                      (cat "run-stage2-phase runs 3-core " (pin-words pin "pinned to 3 distinct CPUs") " with single-compile-env and routes --ratchet/--baseline/unbudgeted straight to solo"))
             (st-check (and (equal (at rf 4) "solo-confirm") (equal (at rf 3) "") (fx= ln-f 6) (env-line-p solo-el (nth 0 c3) pin)
                            (equal (at ri 4) "solo-confirm") (equal (at ri 3) "") (fx= ln-i 6)
                            (equal (at rc 4) "solo-confirm") (not (equal (at rc 3) "")) (fx= ln-c 4) cleaned-ok ro-ok
@@ -876,7 +895,7 @@
                            (equal (reverse (get (get st-cw "samples") pc-id)) (list 84100 85428 84104)) (null (get st-cw "notes")) (trace-ok-p tr-ok exp-tr-ok pin)
                            (fx= (len (get st-emp "errors")) 1) (trace-ok-p tr-emp (cat (exp-line 1) "\n") pin)
                            (fx= (len (get st-mis "errors")) 1) (trace-ok-p tr-mis (cat (exp-line 1) "\n" (exp-line 2) "\n") pin))
-                      "run-and-absorb-solo-rss writes Phase-3 pc_lib_os.o, enforces CPU pinning, chronological notes, confirm-walls reps 2..3, and O(1) early-stop"))))))
+                      (cat "run-and-absorb-solo-rss writes Phase-3 pc_lib_os.o, " (pin-words pin "enforces CPU pinning") ", chronological notes, confirm-walls reps 2..3, and O(1) early-stop")))))))
   ;; True when any string in list xs contains substr sub.
   (def- any-str-contains-p ((xs (list any)) (sub str)) -> bool (cond ((null xs) nil) ((and (stringp (car xs)) (s/contains (car xs) sub)) t)
       (t (any-str-contains-p (cdr xs) sub))))
@@ -1679,5 +1698,5 @@
         (->> f (st-check ok "safe-json-out-p blocks bench/multicore/floors.json (direct, parse-error fail-early, and symlink) in isolated temp cwd without mutating it")))))
   ;; Runs all self-test suites and returns total failure count.
   (def self-test () -> i64 (!io !fs-ro !fs !exec !actors !try)
-    (let* ((tbin (sh/which "taskset")) (pin (pin-state (if (stringp tbin) tbin "") (first-cpus (pgm/all-phys-cpus) 3))) (f (test-floors-json-out-guard (test-als-first-class-support (test-size-tiers (test-o2-pareto-summary (test-repo-bloat (test-mt-par-rss (test-bisect-awfy (test-frozen-workloads (test-solo-rss-compiles pin (test-stage2-bimodal pin (test-phase1-and-mode-compat (test-stage2-phase pin (test-solo-stage2 pin (test-anti-bloat (test-fail-closed-pins (test-fail-closed (test-cgroup-probe (test-budget-diff (test-verdict (test-formats (test-parse 0)))))))))))))))))))))))
+    (let* ((tbin (sh/which "taskset")) (pin (pin-state (if (stringp tbin) tbin "") (first-cpus (pgm/all-phys-cpus) 3))) (f (test-probe-pin (test-floors-json-out-guard (test-als-first-class-support (test-size-tiers (test-o2-pareto-summary (test-repo-bloat (test-mt-par-rss (test-bisect-awfy (test-frozen-workloads (test-solo-rss-compiles pin (test-stage2-bimodal pin (test-phase1-and-mode-compat (test-stage2-phase pin (test-solo-stage2 pin (test-anti-bloat (test-fail-closed-pins (test-fail-closed (test-cgroup-probe (test-budget-diff (test-verdict (test-formats (test-parse 0))))))))))))))))))))))))
       (print (if (fx= f 0) "check_perf_guard self-test: ALL PASSED" (cat "check_perf_guard self-test: " (str f) " FAILED"))) f)) )

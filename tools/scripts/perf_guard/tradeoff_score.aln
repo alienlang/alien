@@ -211,9 +211,6 @@
   ;; True when `verdict.aln` treats metric `k` as non-blocking WARN/INFO (wall_us, cycles, branch_misses, size.tests.loc, info.*, mt-par-rss).
   (def- non-blocking-cat-p ((k str)) -> bool (let ((c (pgv/metric-cat k))) (or (s/starts-with k "info.") (equal c "info") (equal c "wall") (equal c "cycles")
           (equal c "branch_misses") (pgv/advisory-p k) (pgv/mt-par-rss-p k))))
-  ;; Unwraps `bench_history.aln --check --json` `debt_bank` envelope when present, returning the normalized Debt-Bank map.
-  (def- unwrap-debt-in ((debt-in any)) -> any (cond ((and (mapp debt-in) (has debt-in "debt_bank") (mapp (get debt-in "debt_bank"))) (get debt-in "debt_bank"))
-      ((mapp debt-in) debt-in) (t (make-map))))
   ;; ===========================================================================
   ;; Step 0, Step 1, Universal Final Gate Check, Step 2, and Step 3
   ;; ===========================================================================

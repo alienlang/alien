@@ -3,7 +3,7 @@
 (module perf_guard.formats
   (export out-path file-sha256 magic-bytes count-lines alien-src-ext-p rt-tmpl-shard-p generated-src-p le le64
           elf-rel-p elf-segments elf-sections elf-entry seg-violations has-seg-type exec-range load-aligned-p seg-sum sec-sum secs-valid-p segs-valid-p
-          rel-valid-p rel-breakdown exec-breakdown elf-breakdown elf-sym-names macho-valid-p macho-breakdown coff-valid-p coff-breakdown wasm-valid-p wasm-breakdown
+          rel-valid-p elf-breakdown macho-valid-p macho-breakdown coff-valid-p coff-breakdown wasm-valid-p wasm-breakdown
           emit-valid-p output-valid-p codec-leak-syms check-codec-shake-leaks check-file-caps scan-aln-paths sum-shard-bytes rt-templates-bytes disasm-bad-count
           split-nul find-dir-arg try-lstat lstat-reg-p lstat-dir-p)
   (import sh :as sh)
@@ -105,10 +105,6 @@
   (def exec-range ((segs (list any)) (entry i64)) -> any (cond ((or (null segs) (fx< entry 0)) nil)
       ((let ((sg (car segs))) (and (fx= (at sg 0) 1) (fx= (fxand (at sg 1) 1) 1) (fx>= entry (at sg 5)) (fx< entry (fx+ (at sg 5) (at sg 2)))))
        (let ((sg (car segs))) (vec (fx+ (at sg 4) (fx- entry (at sg 5))) (fx+ (at sg 4) (at sg 2))))) (t (exec-range (cdr segs) entry))))
-  ;; Legacy 3-bucket #(text data bss) breakdown for ELF executables from PT_LOAD segments, or nil.
-  (def exec-breakdown ((segs (list any))) -> any (if (null segs) nil (vec (seg-sum segs 1 0 0) (seg-sum segs 2 1 0) (seg-sum segs 2 2 0))))
-  ;; Legacy 3-bucket #(text data bss) breakdown for ELF relocatable objects from sections, or nil.
-  (def rel-breakdown ((secs (list any))) -> any (if (null secs) nil (vec (sec-sum secs 1 0) (sec-sum secs 2 0) (sec-sum secs 3 0))))
   ;; True when b is a well-formed ELF64 relocatable object with valid shstrndx and non-empty code.
   (def rel-valid-p ((b str)) -> bool (and (elf-rel-p b) (fx>= (le64 b 40) 64) (fx< (le b 62 2) (le b 60 2))
          (pairp (elf-sections b)) (fx> (sec-sum (elf-sections b) 1 0) 0)))
@@ -160,8 +156,6 @@
       (let* ((shoff (le64 b 40)) (shent (le b 58 2)) (shnum (le b 60 2)))
         (if (or (fx< shoff 64) (fx< shent 64) (fx= shnum 0) (fx> (fx+ shoff (fx* shent shnum)) (len b))) nil
           (elf-symtab-scan b shoff shent shnum 0 defined-only nil)))))
-  ;; Extracts all defined and referenced symbol names directly from ELF64 SHT_SYMTAB without external tools.
-  (def elf-sym-names ((b str)) -> (list str) (elf-sym-names-opt b nil))
   ;; ===========================================================================
   ;; Mach-O64 validation and section breakdown
   ;; ===========================================================================
