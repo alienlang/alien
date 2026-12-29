@@ -8,7 +8,7 @@
     db-colseg->dw-stripe db-colseg->dw-stripe-opts db-snap->dw-table-fast db-cdc-events->dw-tx
     db-cdc-events->dw-tx-for-table HtapView make-htapview htapview-p htapview-table-id htapview-source-id
     htapview-incarnation htapview-base-snap-tx htapview-dw-table htapview-pending-cdc-rows htapview-pending-dels
-    htapview-last-tx-id htap-open htap-open-grid stripes-ascend-p htap-apply-cdc-tx htap-compact htap-materialize-dw htap-query-sum-by-group
+    htapview-last-tx-id htap-open htap-open-grid stripes-ascend-p htap-compact-grid htap-apply-cdc-tx htap-compact htap-materialize-dw htap-query-sum-by-group
     htap-query-count-where HtapReply HtapAck HtapAggRes HtapCountRes HtapSnapRes HtapErr HtapCmd HtapPushCdc
     HtapQueryAgg HtapQueryCount HtapGetSnap HtapStop htap-actor-start htap-actor-push-cdc htap-actor-query-agg
     htap-actor-query-count htap-actor-get-snap htap-actor-stop)
@@ -477,6 +477,111 @@
         (let ((ltx (htapview-last-tx-id view)))
            (res/Ok (make-htapview (htapview-table-id view) (htapview-source-id view)
                                   (htapview-incarnation view) ltx tbl nil (pvec-empty) ltx))))))
+
+  ;; Row i of chunk ch, columns [c..n).
+  (def- chunk-row ((sc dws/DwSchema) (ch dwc/DwChunk) (i i64) (c i64) (n i64) (acc (pvec dws/DwVal))) -> (pvec dws/DwVal)
+    (if (fx>= c n) acc (chunk-row sc ch i (fx+ c 1) n (pvec-push acc (dwc/dw-col-val-at (col-type sc c) (chunk-col ch c) i)))))
+
+  ;; Rows [0..i] of chunk ch in front of acc.
+  (def- chunk-rows ((sc dws/DwSchema) (ch dwc/DwChunk) (i i64) (acc (list (pvec dws/DwVal)))) -> (list (pvec dws/DwVal))
+    (if (fx< i 0) acc (chunk-rows sc ch (fx- i 1) (cons (chunk-row sc ch i 0 (dws/dw-schema-col-count sc) (pvec-empty)) acc))))
+
+  ;; Primary key of row r, in column c.
+  (def- row-pk ((r (pvec dws/DwVal)) (c i64)) -> i64 (match (pvec-ref r c) ((dws/DwValI64 x) x) (_ 0)))
+
+
+  ;; What a change leaves for its key: the new row, or nil for a deleted one.
+  (type Changes (list (pair i64 (? (pvec dws/DwVal)))))
+
+  ;; Add rows to m under their keys in column c.
+  (def- put-rows ((rows (list (pvec dws/DwVal))) (c i64) (m (map i64 (? (pvec dws/DwVal))))) -> (map i64 (? (pvec dws/DwVal)))
+    (if (null rows) m (put-rows (cdr rows) c (put m (row-pk (car rows) c) (car rows)))))
+
+  ;; Add the deleted keys ks to m.
+  (def- put-gone ((ks (list i64)) (m (map i64 (? (pvec dws/DwVal))))) -> (map i64 (? (pvec dws/DwVal)))
+    (if (null ks) m (put-gone (cdr ks) (put m (car ks) nil))))
+
+  ;; The entries of m under the keys ks, in their order.
+  (def- changes-of ((ks (list i64)) (m (map i64 (? (pvec dws/DwVal)))) (acc Changes)) -> Changes
+    (if (null ks) (reverse acc) (changes-of (cdr ks) m (cons (cons (car ks) (get m (car ks))) acc))))
+
+  ;; A table under construction: whole stripes sts, whole chunks chs of the next stripe, and n < 2,048 rows for the next chunk, last one first.
+  (struct Grid (sts (pvec dwc/DwStripe)) (chs (pvec dwc/DwChunk)) (rows (list (pvec dws/DwVal))) (n i64) (changes Changes))
+
+  ;; Close the stripe of g when it is full, or when force is set and it has a chunk.
+  (def- grid-stripe ((sbbf-t i64-vec) (sc dws/DwSchema) (g Grid) (force bool)) -> Grid
+    (let ((k (pvec-len (grid-chs g))))
+      (if (or (fx= k 32) (and force (fx> k 0)))
+        (make-grid (pvec-push (grid-sts g) (dwc/dw-stripe-from-chunks sbbf-t sc (grid-chs g) 4)) (pvec-empty) (grid-rows g) (grid-n g) (grid-changes g))
+        g)))
+
+  ;; Add chunk ch to g, which has no open rows.
+  (def- grid-chunk ((sbbf-t i64-vec) (sc dws/DwSchema) (g Grid) (ch dwc/DwChunk)) -> Grid
+    (grid-stripe sbbf-t sc (make-grid (grid-sts g) (pvec-push (grid-chs g) ch) nil 0 (grid-changes g)) nil))
+
+  ;; Make a chunk of the open rows of g.
+  (def- grid-close-rows ((sbbf-t i64-vec) (sc dws/DwSchema) (g Grid)) -> Grid
+    (if (fx= (grid-n g) 0)
+      g
+      (let ((t1 (dwc/dw-build-table-from-rows sbbf-t sc (dws/dw-pvec-from-list (reverse (grid-rows g))) 0)))
+        (grid-chunk sbbf-t sc g (pvec-ref (dwc/dwstripe-chunks (pvec-ref (dwc/dwtable-stripes t1) 0)) 0)))))
+
+  ;; Merge rows, in ascending order of their keys in column c, with the changes of g up to the last of them, or with all changes
+  ;; when end is set. n rows are open in out, last one first.
+  (def- grid-merge ((sbbf-t i64-vec) (sc dws/DwSchema) (c i64) (end bool) (rows (list (pvec dws/DwVal))) (ch Changes)
+                    (out (list (pvec dws/DwVal))) (n i64) (g Grid)) -> Grid
+    (cond
+      ((fx= n 2048)
+       (grid-merge sbbf-t sc c end rows ch nil 0 (grid-close-rows sbbf-t sc (make-grid (grid-sts g) (grid-chs g) out n ch))))
+      ((and (null rows) (or (null ch) (not end))) (make-grid (grid-sts g) (grid-chs g) out n ch))
+      ((and (pairp ch) (or (null rows) (fx<= (car (car ch)) (row-pk (car rows) c))))
+       (let ((r (cdr (car ch))) (rest (if (and (pairp rows) (fx= (car (car ch)) (row-pk (car rows) c))) (cdr rows) rows)))
+         (if (null r)
+           (grid-merge sbbf-t sc c end rest (cdr ch) out n g)
+           (grid-merge sbbf-t sc c end rest (cdr ch) (cons r out) (fx+ n 1) g))))
+      (t (grid-merge sbbf-t sc c end (cdr rows) ch (cons (car rows) out) (fx+ n 1) g))))
+
+  ;; Does the next change of g come after key last, and is no row open? Then full blocks up to last can be taken as they are.
+  (def- grid-clear-p ((g Grid) (last i64)) -> bool
+    (and (fx= (grid-n g) 0) (or (null (grid-changes g)) (fx> (car (car (grid-changes g))) last))))
+
+  ;; Merge chunks [i..n) of a stripe into g. A full chunk without changes is kept, not unpacked.
+  (def- grid-chunks ((sbbf-t i64-vec) (sc dws/DwSchema) (c i64) (chs (pvec dwc/DwChunk)) (i i64) (n i64) (g Grid)) -> Grid
+    (if (fx>= i n)
+      g
+      (let* ((ch (pvec-ref chs i)) (k (dwc/dwchunk-rows ch)))
+        (grid-chunks sbbf-t sc c chs (fx+ i 1) n
+                     (if (and (fx= k 2048) (grid-clear-p g (last-pk ch c)))
+                       (grid-chunk sbbf-t sc g ch)
+                       (grid-merge sbbf-t sc c nil (chunk-rows sc ch (fx- k 1) nil) (grid-changes g) (grid-rows g) (grid-n g) g))))))
+
+  ;; Merge stripes [i..n) into g. A full stripe without changes is kept.
+  (def- grid-stripes ((sbbf-t i64-vec) (sc dws/DwSchema) (c i64) (sts (pvec dwc/DwStripe)) (i i64) (n i64) (g Grid)) -> Grid
+    (if (fx>= i n)
+      g
+      (let* ((st (pvec-ref sts i)) (chs (dwc/dwstripe-chunks st)) (k (pvec-len chs)))
+        (grid-stripes sbbf-t sc c sts (fx+ i 1) n
+                      (if (and (fx= (dwc/dwstripe-rows st) 65536) (fx= k 32) (fx= (pvec-len (grid-chs g)) 0)
+                               (grid-clear-p g (last-pk (pvec-ref chs 31) c)))
+                        (make-grid (pvec-push (grid-sts g) st) (pvec-empty) nil 0 (grid-changes g))
+                        (grid-chunks sbbf-t sc c chs 0 k g))))))
+
+  ;; Compact view like htap-compact, but into the stripes that htap-open-grid builds for a snapshot with the same rows. The encoder of the files
+  ;; takes no other chunks. The rows of the base table must be in ascending order of their keys, as they are after htap-open-grid
+  ;; and after this. A deleted row, or a new one in the middle, moves all rows behind it, so the chunks from there on are built again.
+  (def htap-compact-grid ((view HtapView)) -> (res/Result HtapView dws/DwErr)
+    (let* ((p-rows (htapview-pending-cdc-rows view)) (dels (htapview-pending-dels view)) (base (htapview-dw-table view))
+           (sc (dwc/dwtable-schema base)) (c (pk-col-idx sc)) (sts (dwc/dwtable-stripes base)) (ltx (htapview-last-tx-id view)))
+      (if (and (null p-rows) (fx= (pvec-len dels) 0))
+        (res/Ok view)
+        (try-ok ((live (dwb/dw-cdc-merge-on-read sc p-rows dels)))
+          (let* ((gone (collect-suppressed-i64-pks dels (htapview-base-snap-tx view) 0 (pvec-len dels) nil)) (m (put-rows live c (put-gone gone (map))))
+                 (chs (changes-of (map-keys m) m nil)) (sbbf-t (dws/dw-sbbf-make-table))
+                 (g (grid-stripes sbbf-t sc c sts 0 (pvec-len sts) (make-grid (pvec-empty) (pvec-empty) nil 0 chs)))
+                 (g2 (grid-merge sbbf-t sc c t nil (grid-changes g) (grid-rows g) (grid-n g) g))
+                 (g3 (grid-stripe sbbf-t sc (grid-close-rows sbbf-t sc g2) t)))
+            (res/Ok (make-htapview (htapview-table-id view) (htapview-source-id view) (htapview-incarnation view) ltx
+                                   (dwc/dw-table-from-stripes sc (grid-sts g3)) nil (pvec-empty) ltx)))))))
 
   ;; == 4. Vectorized Analytical Queries on HtapView (AlienDW Execution Engine) ==
 

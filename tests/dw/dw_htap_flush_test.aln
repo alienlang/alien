@@ -1,0 +1,127 @@
+;;; tests/dw/dw_htap_flush_test.aln -- A flush of the durable HTAP table after updates, deletes and inserts in tables of any size.
+;;; The encoder of the files takes only full chunks of 2,048 rows before the last one of a stripe. A flush must keep that, and it must leave
+;;; exactly the files that a start from the changed database would write.
+;;;   build/alien --lib-dir lib --lib-dir tests/dw --strict-types -O2 --file tests/dw/dw_htap_flush_test.aln --run main
+
+(import result :as res)
+(import db.types :as dbt)
+(import db.store :as st)
+(import db.dw_bridge :as br)
+(import dw.schema :as sc)
+(import dw.column :as c)
+(import dw.format :as f)
+(import dw.storage :as ds)
+(import dw.aql :as aql)
+(import dw.db_cdc_actor :as cdc)
+(import dw_test_helpers :as th)
+
+(def- chk ((name str) (ok bool)) -> bool !io (progn (print (cat (if ok "[PASS] " "[FAIL] ") name)) ok))
+(def- all-ok ((oks (list bool))) -> bool (or (null oks) (and (car oks) (all-ok (cdr oks)))))
+(def- ok-snap ((r (res/Result st/DbSnap dbt/DbErr))) -> st/DbSnap (match r ((res/Ok x) x) ((res/Err e) (error (dbt/db-err-msg e)))))
+
+;; Row with key k and contents made from v. The key is the second column, and three columns can be NULL.
+(def- row ((k i64) (v i64)) -> dbt/DbRow
+  (dbt/make-dbrow k (vec (dbt/DbInt v) (dbt/DbInt k) (if (fx= (fxmod v 3) 0) (dbt/DbNull) (dbt/DbInt (fx- 5 v))) (dbt/DbReal (f64 v)) (dbt/DbBool (fx= (fxand v 1) 0))
+                         (if (fx= (fxmod v 5) 0) (dbt/DbNull) (dbt/DbText (cat "t" (str v)))) (if (fx= (fxmod v 7) 0) (dbt/DbNull) (dbt/DbBytes (bytes-u64 v))))))
+(def- with-tx ((x st/DbSnap) (tx i64)) -> st/DbSnap (st/make-dbsnap (st/dbsnap-db-uuid x) tx tx (st/dbsnap-tables x) (st/dbsnap-name-to-id x)))
+;; Rows i to n have the keys 2i - 1000, so there is room between them.
+(def- key ((i i64)) -> i64 (fx- (fx* i 2) 1000))
+(def- fill ((x st/DbSnap) (i i64) (n i64)) -> st/DbSnap (if (fx> i n) x (fill (ok-snap (st/db-snap-put x 1 (row (key i) (fx+ i 1)))) (fx+ i 1) n)))
+(def- base ((n i64)) -> st/DbSnap
+  (with-tx (fill (ok-snap (st/db-create-table (st/db-empty-snap "0123456789abcdef")
+                            (dbt/make-tableschema 1 "t" 1 "id" (list (dbt/make-coldef "v" 'i64 nil "") (dbt/make-coldef "id" 'i64 nil "") (dbt/make-coldef "n" 'i64 t "") (dbt/make-coldef "r" 'f64 nil "")
+                                                                     (dbt/make-coldef "b" 'bool nil "") (dbt/make-coldef "s" 'text t "") (dbt/make-coldef "y" 'bytes t "")) nil 'full))) 1 n) 11))
+
+;; One transaction of changes (key . v). A v of 0 deletes the key.
+(def- ops ((cs (list (pair i64 i64)))) -> (list st/TxnOp)
+  (if (null cs) nil (cons (if (fx= (cdr (car cs)) 0) (st/TxnDel 1 (car (car cs))) (st/TxnPut 1 (car (car cs)) (row (car (car cs)) (cdr (car cs))))) (ops (cdr cs)))))
+(def- apply-db ((x st/DbSnap) (cs (list (pair i64 i64)))) -> st/DbSnap
+  (if (null cs) x (apply-db (if (fx= (cdr (car cs)) 0) (match (st/db-snap-del x 1 (car (car cs))) ((res/Ok y) y) ((res/Err _) x)) (ok-snap (st/db-snap-put x 1 (row (car (car cs)) (cdr (car cs)))))) (cdr cs))))
+(def- next-db ((x st/DbSnap) (cs (list (pair i64 i64)))) -> st/DbSnap (with-tx (apply-db x cs) (fx+ (st/dbsnap-tx-id x) 1)))
+
+(def- ok-view ((r (res/Result br/HtapView sc/DwErr))) -> br/HtapView (match r ((res/Ok v) v) ((res/Err e) (error (sc/dw-err-msg e)))))
+(def- encode ((s sc/DwSchema) (sts (pvec c/DwStripe)) (i i64) (n i64) (acc (list str))) -> (list str)
+  (if (fx>= i n) (reverse acc)
+    (encode s sts (fx+ i 1) n (cons (match (f/dw-stripe-encode-codec s (pvec-ref sts i) (f/CODEC-NONE)) ((res/Ok b) b) ((res/Err e) (cat "refused " (str i) " " (sc/dw-err-msg e) (str n)))) acc))))
+(def- files ((v br/HtapView)) -> (list str) (let* ((t1 (br/htapview-dw-table v)) (sts (c/dwtable-stripes t1))) (encode (c/dwtable-schema t1) sts 0 (pvec-len sts) nil)))
+(def- same-as-start-p ((v br/HtapView) (x st/DbSnap)) -> bool
+  (let* ((w (ok-view (br/htap-open-grid x 1))) (a (files v)) (b (files w)))
+    (and (equal a b) (not (and (pairp a) (string-prefix-p "refused" (car a)))) (fx= (c/dwtable-total-rows (br/htapview-dw-table v)) (c/dwtable-total-rows (br/htapview-dw-table w))))))
+(def- string-prefix-p ((p str) (x str)) -> bool (and (fx>= (len x) (len p)) (equal (sub x 0 (len p)) p)))
+
+;; Apply the transactions txs, compacting after each when each is set and once at the end otherwise. The result must be that of a start.
+(def- run ((v br/HtapView) (x st/DbSnap) (txs (list (list (pair i64 i64)))) (each bool)) -> bool
+  (if (null txs)
+    (same-as-start-p (ok-view (br/htap-compact-grid v)) x)
+    (let* ((tx (st/dbsnap-tx-id x)) (v1 (ok-view (br/htap-apply-cdc-tx v (br/db-cdc-events->dw-tx-for-table tx (fx+ tx 1) 1 (ops (car txs)))))) (y (next-db x (car txs))))
+      (if each
+        (let ((v2 (ok-view (br/htap-compact-grid v1)))) (and (same-as-start-p v2 y) (run v2 y (cdr txs) each)))
+        (run v1 y (cdr txs) each)))))
+(def- ones ((cs (list (pair i64 i64)))) -> (list (list (pair i64 i64))) (if (null cs) nil (cons (list (car cs)) (ones (cdr cs)))))
+
+;; Deletes of rows i to n.
+(def- gone ((i i64) (n i64)) -> (list (pair i64 i64)) (if (fx> i n) nil (cons (cons (key i) 0) (gone (fx+ i 1) n))))
+
+;; Tables of n rows: first, last and middle row changed, removed, a row between two others, one behind and one before all.
+(def- edges ((n i64)) -> bool !io
+  (let* ((x (base n)) (v (ok-view (br/htap-open-grid x 1))) (m (fx+ (fx/ n 2) 1)))
+    (chk (cat (str n) " rows: a change at each place gives the files of a start")
+         (all-ok (list (run v x (list (list (cons (key 1) 9))) t) (run v x (list (list (cons (key n) 9))) t) (run v x (list (list (cons (key m) 9))) t) (run v x (list (list (cons (key 1) 0))) t)
+                       (run v x (list (list (cons (key n) 0))) t) (run v x (list (list (cons (key m) 0))) t) (run v x (list (list (cons (fx+ (key m) 1) 9))) t) (run v x (list (list (cons (key (fx+ n 1)) 9))) t)
+                       (run v x (list (list (cons -5000 9))) t) (run v x (list (list (cons (fx+ (key 1) 1) 9) (cons (key n) 0))) t))))))
+
+;; The same key more than once, in one transaction and over several, compacted once and each time.
+(def- repeats () -> bool !io
+  (let* ((x (base 2049)) (v (ok-view (br/htap-open-grid x 1))) (k (key 5)) (new (fx+ k 1))
+         (txs (list (list (cons k 9) (cons k 10)) (list (cons k 0)) (list (cons k 11) (cons new 12)) (list (cons new 0) (cons new 13)) (list (cons new 0) (cons 77777 0)) (list (cons k 0) (cons k 14)))))
+    (chk "a key changed, deleted and added again" (and (run v x txs t) (run v x txs nil)))))
+
+(def- emptied () -> bool !io
+  (let* ((x (base 2050)) (v (ok-view (br/htap-open-grid x 1))) (x0 (base 0)) (v0 (ok-view (br/htap-open-grid x0 1))))
+    (chk "a whole chunk deleted, all rows deleted and filled again, a table that starts empty"
+         (and (run v x (list (gone 1 2048)) t) (run v x (list (gone 1 2050) (list (cons 3 4)) (list (cons 1 8))) t) (run v x (list (gone 1 2050) (list (cons 3 4))) nil) (run v0 x0 (list (list (cons 3 4)) (list (cons 3 0))) t)))))
+
+;; Pseudo-random changes, k transactions of up to 40 rows each.
+(def- rnd ((s i64)) -> i64 (fxand (fx+ (fx* s 1103515245) 12345) 2147483647))
+(def- changes ((s i64) (k i64) (span i64)) -> (list (pair i64 i64))
+  (if (fx<= k 0) nil (let* ((a (rnd s)) (b (rnd a))) (cons (cons (fx- (fxmod (fx/ a 8) span) 1010) (if (fx= (fxmod (fx/ b 16) 3) 0) 0 (fx+ 1 (fxmod (fx/ b 64) 1000)))) (changes b (fx- k 1) span)))))
+(def- batches ((s i64) (k i64) (span i64)) -> (list (list (pair i64 i64)))
+  (if (fx<= k 0) nil (cons (changes s (fx+ 1 (fxmod (fx/ s 32) 40)) span) (batches (rnd (fx+ s 7)) (fx- k 1) span))))
+(def- random ((s i64) (n i64) (k i64)) -> bool !io
+  (let* ((x (base n)) (v (ok-view (br/htap-open-grid x 1))) (txs (batches (rnd s) k (fx+ (fx* n 2) 40))))
+    (chk (cat (str n) " rows, " (str k) " random transactions") (and (run v x txs t) (run v x txs nil)))))
+
+(def- on-disk ((w str)) -> str (!io !fs !fs-ro !try)
+  (th/rows-str (aql/dwaqlresult-rows (th/ok-or-err (aql/dw-aql-query (sc/dw-default-config) (put (map) "t" (th/ok-or-err (ds/dw-open-table (cat w "/t") (f/LOCK-MODE-M2)))) "(query :from t :select ((count *) (sum v) (sum id)))"))) ""))
+(def- version ((w str)) -> i64 (!fs !fs-ro !try) (f/dwmanifest-version (th/ok-or-err (ds/dw-open-head-manifest (cat w "/t") (f/LOCK-MODE-M2)))))
+(def- push-all ((a (pid cdc/DwHtapCmd)) (x st/DbSnap) (txs (list (list (pair i64 i64)))) (errs str)) -> (pair st/DbSnap str) (!io !fs-ro !actors)
+  (if (null txs) (cons x errs)
+    (let ((tx (st/dbsnap-tx-id x)))
+      (push-all a (next-db x (car txs)) (cdr txs)
+                (match (cdc/dw-htap-durable-push-tx a (br/db-cdc-events->dw-tx-for-table tx (fx+ tx 1) 1 (ops (car txs)))) ((res/Ok _) errs) ((res/Err e) (cat errs e "; ")))))))
+
+;; The durable actor of a table of n rows: five commits that begin with a change of row 5, a flush, and a reader of the files. The next start from
+;; the database finds nothing to write. fresh is a second table that a start writes from the same database.
+(def- durable ((w0 str) (n i64) (v i64) (every i64)) -> bool (!io !fs !fs-ro !try !actors)
+  (let* ((w (cat w0 "/" (str n) "-" (str v) "-" (str every))) (fresh (cat w "-fresh")) (_w (sys-mkdir w)) (_f (sys-mkdir fresh)) (x (base n)) (txs (list (list (cons (key 5) v)) (list (cons 900001 3)) (list (cons 900002 4)) (list (cons (key 6) 0)) (list (cons 900003 5)))))
+    (match (cdc/dw-htap-durable-start w "t" x 1 7 1 every)
+      ((res/Err e) (chk (cat "start: " (sc/dw-err-msg e)) nil))
+      ((res/Ok a)
+       (let* ((r (push-all a x txs "")) (fl (match (cdc/dw-htap-durable-flush a) ((res/Ok k) (if (fx= k (version w)) "" "another version")) ((res/Err e) e))) (_s (cdc/dw-htap-durable-stop a)) (got (on-disk w)) (ver (version w))
+              (_n (cdc/dw-htap-durable-stop (th/ok-or-err (cdc/dw-htap-durable-start fresh "t" (car r) 1 7 1 0)))) (_a (cdc/dw-htap-durable-stop (th/ok-or-err (cdc/dw-htap-durable-start w "t" (car r) 1 7 1 0)))))
+         (chk (cat (str n) " rows, row 5 " (if (fx= v 0) "deleted" "updated") ", flush-every " (str every) ": the files follow, and the next start writes nothing")
+              (and (equal (cdr r) "") (equal fl "") (equal got (on-disk fresh)) (fx= ver (version w)) (res/ok-p (ds/dw-verify-table! (cat w "/t"))))))))))
+
+;; Run f in its own directory. A raised error is a failure of this case only.
+(def- (in-dir !e) ((name str) (f (fn (str) bool !e))) -> bool (!io !fs-ro !exec !try !e)
+  (let* ((r (sys-exec (list "mktemp" "-d" "-t" "dw-htap-flush-XXXXXX") "")) (out (at r 1)) (i (string-find out "\n" 0)) (w (if (fx< i 0) out (sub out 0 i))))
+    (if (or (not (fx= (at r 0) 0)) (equal w "")) (chk (cat name ": scratch directory") nil)
+      (let* ((tr (xa-try (lambda () (funcall f w)))) (_rm (sys-exec (list "rm" "-rf" "--" w) "")))
+        (if (eq (at tr 0) 'ok) (at tr 1) (chk (cat name " raised: " (str (at tr 1))) nil))))))
+
+(def main () -> i64 (!io !fs !fs-ro !exec !try !actors)
+  (let* ((a (all-ok (list (edges 1) (edges 2047) (edges 2048) (edges 2049) (edges 4096) (edges 65536) (edges 65537)))) (b (repeats)) (d (emptied))
+         (e (all-ok (list (random 1 60 40) (random 2 2060 20) (random 3 6200 12) (random 4 65600 3))))
+         (g (in-dir "durable" (lambda ((w str)) -> bool
+              (all-ok (list (durable w 100 9 0) (durable w 2049 9 0) (durable w 2049 9 1) (durable w 2049 9 3) (durable w 2049 0 0) (durable w 2049 0 1) (durable w 2049 0 3) (durable w 65537 9 1) (durable w 65537 0 0)))))))
+    (if (and a b d e g) (progn (print "DW_HTAP_FLUSH_OK ALL_TESTS_PASSED") 0) (progn (print "DW_HTAP_FLUSH FAILED") 1))))

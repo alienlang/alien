@@ -114,7 +114,7 @@
     (if (fx= (htapdurablest-pending-txs dst) 0)
       (res/Ok dst)
       (let ((v0 (htapdurablest-view dst)))
-        (match (dbdw/htap-compact v0)
+        (match (dbdw/htap-compact-grid v0)
           ((res/Err e) (res/Err (err-str e)))
           ((res/Ok v1)
            (let* ((tbl (dbdw/htapview-dw-table v1))

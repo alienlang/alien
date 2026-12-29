@@ -205,9 +205,11 @@ The checked-in modules under [`lib/dw/`](../lib/dw/) split cleanly between a pur
   - [`lib/dw/db_cdc_actor.aln`](../lib/dw/db_cdc_actor.aln) *(`!actors !fs`)*: Reactive ACR AlienDB-to-AlienDW live HTAP CDC actor with transaction-framed delete vectors and compaction.
     - After a start of `dw-htap-durable-start` the files have the rows of the snapshot, also when the database was restored and has other rows under the same transaction number.
       Until that start, other readers of the files see the old rows.
-    - A start encodes the table and compares it with the files. It writes the whole table, as one new version, only when they differ. The first start after a flush does that once, because a
-      flush leaves the same rows in other stripes. When the disk is full or read-only, the start compares the rows instead, and goes on with a line on stderr if they are equal.
+    - A start encodes the table and compares it with the files. It writes the whole table, as one new version, only when they differ. A flush leaves the files that a start would write,
+      so an ordinary restart writes nothing. When the disk is full or read-only, the start compares the rows instead, and goes on with a line on stderr if they are equal.
       A table that still has delete vectors is refused then; it starts again when the disk can be written.
+    - A flush writes the whole table as one new version. A change of a row or a new row at the end builds one chunk of 2,048 rows again; a deleted row, or a new one in the middle, all chunks behind it.
+      With many such changes in a large table, choose a higher `flush-every`.
     - One actor owns a table. When a second one writes the same table, the next flush of the first fails with a conflict.
     - The table remembers `source-id` and `incarnation`, not which database it came from. A different database with the same two numbers, the same schema and a transaction number that is not lower
       replaces the rows without a warning. Give each database its own `source-id` or its own warehouse directory.
