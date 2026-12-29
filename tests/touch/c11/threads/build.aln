@@ -3,7 +3,50 @@
 ;;; functions that a leaf imports have no signature symbol, which only an Alien-S module can define, so a second, relocatable
 ;;; link defines those symbols. Any C program can then link OUT.o.
 
+(import ml.cabi_harness :as ch)
 (import sh :as sh)
+(import str :as s)
+
+;; Return the compiler word after an optional ccache/sccache launcher.
+(def- driver-word ((argv (list str))) -> str
+  (if (null argv)
+    ""
+    (let ((b (sh/basename (car argv))))
+      (if (and (or (equal b "ccache") (equal b "sccache"))
+               (pairp (cdr argv))
+               (not (s/starts-with (cadr argv) "-")))
+        (cadr argv)
+        (car argv)))))
+
+;; Reject tool basenames that are not a C compiler driver.
+(def- bad-c-driver-name? ((path str)) -> bool
+  (let ((b (sh/basename path)))
+    (or (s/contains b "++")
+        (s/starts-with b "clang-cl") (s/starts-with b "clang-format")
+        (s/starts-with b "clang-tidy") (s/starts-with b "clang-check")
+        (s/starts-with b "clang-cpp"))))
+
+;; True when argv invokes a real Clang C compiler driver (defines __clang__ for -x c).
+(def- clang-c-driver? ((argv (list str))) -> bool (!exec !try)
+  (if (or (null argv) (bad-c-driver-name? (driver-word argv)))
+    nil
+    (let ((r (sh/exec-timeout 15 (list (cons "LC_ALL" "C") (cons "LANGUAGE" ""))
+                              (append argv (list "-dM" "-E" "-x" "c" "-")) "")))
+      (and (fx= (at r 0) 0)
+           (member "#define __clang__ 1" (s/split-lines (at r 1)))
+           t))))
+
+;; Resolve linker driver honoring non-empty $CLANG (verified Clang C driver) -> $CC -> verified PATH clang -> PATH gcc.
+(def- resolve-cc () -> (list str) (!fs-ro !exec !try)
+  (cond
+    ((fx> (len (s/trim (or (sh/getenv "CLANG") ""))) 0)
+     (let ((c (ch/compiler-command "CLANG" nil)))
+       (if (clang-c-driver? c) c
+         (error (cat "CLANG is not a Clang C compiler driver: " (s/join-nonempty c " "))))))
+    ((stringp (sh/getenv "CC")) (ch/cc-command))
+    (t
+     (let ((c (ch/compiler-command "" (list "clang"))))
+       (if (clang-c-driver? c) c (ch/compiler-command "" (list "gcc")))))))
 
 ;; Index just past the C identifier that starts at i.
 (def- name-end ((o str) (i i64)) -> i64
@@ -19,9 +62,10 @@
         (cons (if apple (cat "-Wl,-alias,_" leaf ",_" name) (cat "-Wl,--defsym=" name "=" leaf)) (signature-flags o e leaf apple))))))
 
 ;; Compile, then link. The first leaf of each file with a public name stands for every signature symbol.
-(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec)
-  (let* ((args (cdr (sys-argv))) (name (if (= (len args) 2) (car args) "")) (cc (or (sh/sys-which "clang") (sh/sys-which "gcc")))
-         (os (at (sh/exec-cmd (list "uname" "-sm") "") 1))
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((args (cdr (sys-argv))) (name (if (= (len args) 2) (car args) "")) (cc (resolve-cc))
+         (un (sh/exec-cmd (list "uname" "-sm") ""))
+         (os (if (fx= (at un 0) 0) (at un 1) (error (cat "uname -sm failed: " (at un 2)))))
          (arm (>= (string-find os "aarch64" 0) 0)) (apple (= (string-find os "Darwin arm64" 0) 0))
          (leaf (if (equal name "owner") "am_t_off_owner" "")))
     (cond
@@ -32,6 +76,6 @@
                (built (sh/exec-cmd (list "build/alien" "--alien-s" "--target" (cond (apple "aarch64-apple-darwin") (arm "aarch64-linux") (t "x86-64-linux")) "-O2"
                                          "--file" (cat "tests/touch/c11/threads/" name ".als") "--out-obj" raw) ""))
                (linked (if (= (at built 0) 0)
-                         (sh/exec-cmd (append (list cc "-r" "-nostdlib") (signature-flags (read-file raw) 0 leaf apple) (list raw "-o" out)) "")
+                         (sh/exec-cmd (append cc (append (list "-r" "-nostdlib") (signature-flags (read-file raw) 0 leaf apple) (list raw "-o" out))) "")
                          built)))
           (if (= (at linked 0) 0) 0 (progn (print-err (cat (at linked 1) (at linked 2))) 1)))))))

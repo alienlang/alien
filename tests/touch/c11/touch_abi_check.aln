@@ -74,7 +74,8 @@
 (def- abi-source () -> str "tests/touch/touch_test_abi.c")
 (def- cc-exec ((cc str) (flags (list str)) (args (list str)) (stdin str)) -> any !exec
   (sh/exec-env (list (cons "LC_ALL" "C") (cons "LANGUAGE" ""))
-    (append (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-Iext/touch/core" "-Iext/touch/ios") flags args)
+    (append (list cc "-fdiagnostics-color=never" "-std=c11" "-Wall" "-Wextra" "-Werror"
+                  "-Iext/touch/core" "-Iext/touch/ios") flags args)
     stdin))
 (def- run-cc ((cc str) (flags (list str)) (mutant (? str))) -> any !exec
   (cc-exec cc flags (if mutant (list "-x" "c" "-") (list (abi-source))) (or mutant "")))
@@ -85,7 +86,23 @@
 (def- full-a64 () -> (list str)
   (list "-DAM_TEST_WITH_IOS" "-DAM_TEST_WITH_ANIM" "-DAM_TEST_WITH_POSIX"))
 (def- phase0 () -> (list str) (list "-DAM_TEST_ONLY_PHASE0"))
-(def- is-clang? ((cc str)) -> bool (s/contains cc "clang"))
+;; Reject tool basenames that are not a C compiler driver.
+(def- bad-c-driver-name? ((path str)) -> bool
+  (let ((b (sh/basename path)))
+    (or (s/contains b "++")
+        (s/starts-with b "clang-cl") (s/starts-with b "clang-format")
+        (s/starts-with b "clang-tidy") (s/starts-with b "clang-check")
+        (s/starts-with b "clang-cpp"))))
+
+;; True when cc is a real Clang C compiler driver (defines __clang__ for -x c).
+(def- is-clang? ((cc str)) -> bool !exec
+  (if (bad-c-driver-name? cc)
+    nil
+    (let ((r (sh/exec-env (list (cons "LC_ALL" "C") (cons "LANGUAGE" ""))
+                          (list cc "-dM" "-E" "-x" "c" "-") "")))
+      (and (fx= (at r 0) 0)
+           (member "#define __clang__ 1" (s/split-lines (at r 1)))
+           t))))
 (def- free-host-flags () -> (list str)
   (list "-DAM_NO_HOST_ALLOC" "-DALIEN_TOUCH_AOT_ONLY" "-ffreestanding" "-fno-builtin" "-ffunction-sections"
         "-fdata-sections" "-O2" "-include" "am_runtime.h" "-include" "am_aot_rt.h"))
@@ -146,10 +163,46 @@
           ((equal (at a 1) (at b 1)) nil)
           (t (list "am_runtime.h, am_aot_rt.h and the headers they include differ between this mode and -nostdlibinc")))))
 
+;; True when s contains an ESC [ CSI introducer.
+(def- has-csi? ((s str) (i i64) (n i64)) -> bool
+  (cond
+    ((fx>= (fx+ i 1) n) nil)
+    ((and (fx= (byte s i) 27) (fx= (byte s (fx+ i 1)) 91)) t)
+    (t (has-csi? s (fx+ i 1) n))))
+
+;; Advance past CSI parameter/intermediate bytes (0x20..0x3f) and one final byte (0x40..0x7e).
+(def- skip-csi ((s str) (i i64) (n i64)) -> i64
+  (if (fx>= i n)
+    n
+    (let ((b (byte s i)))
+      (cond ((and (fx>= b 32) (fx<= b 63)) (skip-csi s (fx+ i 1) n))
+            ((and (fx>= b 64) (fx<= b 126)) (fx+ i 1))
+            (t i)))))
+
+;; Copy s without ANSI CSI escape sequences into sb in O(N) time.
+(def- strip-ansi-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str sb)
+    (let ((b (byte s i)))
+      (if (and (fx= b 27) (fx< (fx+ i 1) n) (fx= (byte s (fx+ i 1)) 91))
+        (strip-ansi-loop s (skip-csi s (fx+ i 2) n) n sb)
+        (strip-ansi-loop s (fx+ i 1) n (strbuf-push-byte! sb b))))))
+
+;; Strip ANSI CSI sequences when present, returning s unchanged otherwise.
+(def- strip-ansi ((s str)) -> str
+  (if (has-csi? s 0 (len s))
+    (strip-ansi-loop s 0 (len s) (strbuf-new (len s)))
+    s))
+
+;; Build an ANSI CSI sequence ESC [ code for negative-control testing.
+(def- esc-csi ((code str)) -> str
+  (let (((sb !strbuf) (strbuf-new 8)))
+    (strbuf-to-str (strbuf-push-str! (strbuf-push-byte! (strbuf-push-byte! sb 27) 91) code))))
+
 ;; True when a diagnostic line reports the failed static assertion for label.
 (def- assert-line? ((lines (list str)) (unquoted str) (quoted str)) -> bool
   (if (null lines) nil
-    (let ((line (s/trim (car lines))))
+    (let ((line (s/trim (strip-ansi (car lines)))))
       (or (and (s/contains line ": error: static assertion failed")
                (or (s/ends-with line unquoted) (s/ends-with line quoted)))
           (assert-line? (cdr lines) unquoted quoted)))))
@@ -160,7 +213,9 @@
 ;; The freestanding build the parity drivers link: clang targets AArch64 (stub shadows on Linux, -arch arm64 on macOS), gcc the host.
 (def- check-freestanding ((cc str) (fs (list any)) (only-facts bool) (bad i64)) -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((clang (is-clang? cc))
-         (darwin (and clang (equal (s/trim (at (sh/exec-cmd (list "uname" "-s") "") 1)) "Darwin")))
+         (un (if clang (sh/exec-cmd (list "uname" "-s") "") (vec 0 "" "")))
+         (darwin (and clang (if (fx= (at un 0) 0) (equal (s/trim (at un 1)) "Darwin")
+                              (error (cat "touch_abi_check: uname -s failed: " (at un 2))))))
          (what (cat " (" cc ", " (if clang "freestanding AArch64" "freestanding host") ")"))
          (needs (append (if clang (list (cons "__aarch64__" "1")) nil)
                         (list (cons "__STDC_HOSTED__" "0") (cons "AM_NO_HOST_ALLOC" "1") (cons "ALIEN_TOUCH_AOT_ONLY" "1"))))
@@ -173,7 +228,8 @@
                            (darwin (append (list "-arch" "arm64" "-mno-outline-atomics") (free-host-flags)))
                            (t (append (list "--target=aarch64-linux-gnu" "-mno-outline-atomics") (free-host-flags)))))
                (flags (if (or (not clang) darwin) base
-                        (progn (sh/mkdir-p (cat dir "/bits")) (sh/mkdir-p (cat dir "/gnu"))
+                        (progn (if (not (sh/mkdir-p (cat dir "/bits"))) (error (cat "cannot create " dir "/bits")) nil)
+                               (if (not (sh/mkdir-p (cat dir "/gnu"))) (error (cat "cannot create " dir "/gnu")) nil)
                                (write-file (cat dir "/bits/wordsize.h") "") (write-file (cat dir "/gnu/stubs.h") "")
                                (append base (append (list "-isystem" dir "-D__WORDSIZE=64") ma))))))
           (+ bad (report (cat "the " (str (len fs)) " facts of the Touch ABI table are asserted where they apply" what)
@@ -223,6 +279,12 @@
     (nil "set_prop_i32, 64, i32 (*)(void *, u32, u16, i32)" "set_prop_i32, 64, i32 (*)(void *, u32, u32, i32)"
      "AMUIKitOps.set_prop_i32")))
 
+;; True when a diagnostic line reports a failed static assertion containing label.
+(def- assert-contains? ((lines (list str)) (label str)) -> bool
+  (if (null lines) nil
+    (let ((line (s/trim (strip-ansi (car lines)))))
+      (or (and (s/contains line ": error: static assertion failed") (s/contains line label))
+          (assert-contains? (cdr lines) label)))))
 ;; Return the labels of mutations the compiler missed or rejected for the wrong reason.
 (def- accepted ((cc str) (ds (list any)) (source str)) -> (list any) !exec
   (if (null ds)
@@ -230,7 +292,7 @@
     (let* ((d (car ds)) (flags (car d)) (label (nth 3 d))
            (r (compile cc (if (equal flags (phase0)) flags (append (full) flags)) (changed source (nth 1 d) (nth 2 d))))
            (rest (accepted cc (cdr ds) source)))
-      (if (and (not (fx= (at r 0) 0)) (s/contains (at r 2) label)) rest (cons label rest)))))
+      (if (and (not (fx= (at r 0) 0)) (assert-contains? (s/split-lines (at r 2)) label)) rest (cons label rest)))))
 
 ;; Look up the table row used by a negative control, and optionally change its condition.
 (def- named ((n str) (xs (list any))) -> any
@@ -275,6 +337,13 @@
             (cons "condition too narrow" (misplaced (struct-facts (under (named "AmNativeServiceArgs" (nth 0 tb)) 'dev)) 1 release))
             (cons "condition too wide" (misplaced (list (fn-fact (under start nil))) 1 release))
             (cons "misspelled call" (misspelled-call-fails?))
+            (cons "ANSI-colored static assertion"
+              (let ((colored (cat (esc-csi "1m") "<stdin>:1:1: " (esc-csi "0m") (esc-csi "01;31m") (esc-csi "K")
+                                  "error: " (esc-csi "m") (esc-csi "K") (esc-csi "1m")
+                                  "static assertion failed: AmApp.turn.token" (esc-csi "0m") "\n")))
+                (and (assert-failed? (vec 1 "" colored) "AmApp.turn.token")
+                     (assert-contains? (s/split-lines colored) "AmApp.turn.token")
+                     (not (assert-failed? (vec 1 "" colored) "AmApp.has_tree")))))
             (cons "absent function in a dev build" (eq (at (xa-try (lambda () -> int (built-fn "am_x" 0 3 0))) 0) 'err))
             (cons "absent helper" (eq (at (xa-try (lambda () -> int (built-fn "am_x" 0 0 3))) 0) 'err))
             (cons "function that a release build leaves out" (= (built-fn "am_x" 0 3 1) 0))))))

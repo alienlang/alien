@@ -35,9 +35,13 @@
     (if (fx= (at r 0) 0) (at r 1)
       (error (cat (s/join-nonempty argv " ") "\nexited " (str (at r 0)) "\n" (at r 1) (at r 2))))))
 
-;; Run up to 8 of these compilers at a time. Each must succeed.
+;; Maximum parallel worker count for sh/run-parallel, clamped to 1..16.
+(def- jobs () -> i64 !exec
+  (let ((n (sh/nproc))) (cond ((fx< n 1) 4) ((fx> n 16) 16) (t n))))
+
+;; Run up to (jobs) compilers or linkers at a time. Each must succeed.
 (def- built! ((cmds (list (list str)))) -> i64 (!io !fs-ro !exec !actors !try)
-  (built-all! cmds (sh/run-parallel 8 (specs-of cmds))))
+  (built-all! cmds (sh/run-parallel (jobs) (specs-of cmds))))
 (def- specs-of ((cmds (list (list str)))) -> any
   (if (null cmds) nil (cons (vec (car cmds) (car cmds) nil nil 120) (specs-of (cdr cmds)))))
 (def- built-all! ((cmds (list (list str))) (rs any)) -> i64
@@ -45,6 +49,10 @@
     (let ((r (car rs)))
       (if (fx= (at r 1) 0) (built-all! (cdr cmds) (cdr rs))
         (error (cat (s/join-nonempty (car cmds) " ") "\nexited " (str (at r 1)) "\n" (at r 2) (at r 3)))))))
+
+;; Run specs in parallel up to (jobs) workers and return results in submission order.
+(def- run-par ((specs any)) -> any (!io !fs-ro !exec !actors !try)
+  (sh/run-parallel (jobs) specs))
 
 ;; The compiler of a Typed Alien-S file for arch.
 (def- leaf ((src str) (obj str) (arch str) (opt str) (flags (list str))) -> (list str)
@@ -124,17 +132,46 @@
       (write-file src (edited (read-file (at f 0)) (at f 1) (at f 2)))
       (cons (leaf-cmd (at f 0) src (cat src ".o") l) (plant dir l (cdr xs) (fx+ n 1))))))
 
-;; Link each fault into the driver and run its case. A compile error or a failure on plain addresses is not a catch.
-(def- check-faults ((dir str) (l leg) (objs (list str)) (xs (list fault)) (n i64)) -> i64 (!io !fs !exec !try)
+;; Prepare an isolated run directory containing tagged_app.ambc and cases, returning its path.
+(def- prep-run-dir ((rdir str) (app-bytes str) (cases (list str))) -> str !fs
+  (if (not (sh/mkdir-p rdir)) (error (cat "cannot create " rdir)) nil)
+  (write-file (cat rdir "/tagged_app.ambc") app-bytes)
+  (write-file (cat rdir "/cases") (cat (s/join-nonempty cases "\n") "\n"))
+  rdir)
+
+;; Build one parallel run spec executing bin inside its isolated run directory rdir.
+(def- run-spec ((id str) (rdir str) (l leg) (bin str)) -> any
+  (vec id (append (at l 5) (list bin)) nil rdir 120))
+
+;; Check that a faulted driver exited cleanly via fc/require! on the tagged run after plain passed.
+(def- fault-caught? ((case-name str) (rc i64) (out str) (err str)) -> bool
+  (and (fx= rc 1)
+       (equal (s/trim out) (cat "plain " case-name "\ntagged " case-name))
+       (s/starts-with (s/trim err) "FATAL: ")))
+
+;; Validate fault results in submission order. A crash, timeout, or failure on plain addresses is not a catch.
+(def- check-fault-results ((l leg) (xs (list fault)) (rs any)) -> i64 !io
   (if (null xs) 0
-    (let* ((f (car xs)) (fault-objs (swap objs (obj-of dir (at f 0)) (cat (fault-src dir n) ".o")))
-           (r (run-linked dir "fault" l fault-objs (list (at f 3)))))
-      (if (and (not (fx= (at r 0) 0)) (s/ends-with (s/trim (at r 1)) (cat "\ntagged " (at f 3))))
+    (let ((f (car xs)) (r (car rs)))
+      (if (fault-caught? (at f 3) (at r 1) (at r 2) (at r 3))
         (print (cat "[PASS] test_arm64_tagged_heap " (at l 0) ": caught a sign check in " (sh/basename (at f 0)) ": "
-                    (car (s/split-lines (cat (s/trim (at r 2)) "\n")))))
-        (error (cat (at l 0) ": sign check in " (at f 0) " not caught in case " (at f 3) ", exit " (str (at r 0)) "\n"
-                    (at f 2) "\n" (at r 1) (at r 2))))
-      (check-faults dir l objs (cdr xs) (fx+ n 1)))))
+                    (car (s/split-lines (cat (s/trim (at r 3)) "\n")))))
+        (error (cat (at l 0) ": sign check in " (at f 0) " not caught in case " (at f 3) ", exit " (str (at r 1)) "\n"
+                    (at f 2) "\n" (at r 2) (at r 3))))
+      (check-fault-results l (cdr xs) (cdr rs)))))
+
+;; Build link commands and isolated run specs for all leaf faults.
+(def- fault-link-cmds ((dir str) (l leg) (objs (list str)) (xs (list fault)) (n i64)) -> (list (list str))
+  (if (null xs) nil
+    (let* ((f (car xs)) (fault-objs (swap objs (obj-of dir (at f 0)) (cat (fault-src dir n) ".o")))
+           (bin (cat dir "/fault-" (str n))))
+      (cons (append (at l 4) (append fault-objs (list "-o" bin)))
+            (fault-link-cmds dir l objs (cdr xs) (fx+ n 1))))))
+(def- fault-run-specs ((dir str) (app-bytes str) (l leg) (xs (list fault)) (n i64)) -> any !fs
+  (if (null xs) nil
+    (let* ((f (car xs)) (rdir (prep-run-dir (cat dir "/run-fault-" (str n)) app-bytes (list (at f 3)))))
+      (cons (run-spec (cat "fault-" (str n)) rdir l (cat dir "/fault-" (str n)))
+            (fault-run-specs dir app-bytes l (cdr xs) (fx+ n 1))))))
 
 ;; Write the probe in dir and give its compiler.
 (def- probe-cmd ((dir str) (arch str)) -> (list str) (!fs !fs-ro)
@@ -143,10 +180,14 @@
     (leaf src (obj-of dir "probe") arch "-O2"
           (list "--allow-static-mut" "--verify-ir" "--emit-leaf-sigs" "--allow-extern-leaf" (probe-allow fs)))))
 
+;; Command to relocatable-link one driver obj so its Android leaf calls go to the probe.
+(def- probe-link-cmd ((l leg) (obj str) (out str)) -> (list str)
+  (append (at l 7) (list obj "-o" out)))
+
 ;; Link the driver obj alone, so that its calls of the Android leaves go to the probe, and give the new object.
 (def- probed ((l leg) (obj str)) -> str (!exec !try)
   (let ((out (cat obj ".probed")))
-    (checked (append (at l 7) (list obj "-o" out)))
+    (checked (probe-link-cmd l obj out))
     out))
 
 ;; Check the counts of a passed run, and that the check can fail.
@@ -167,25 +208,42 @@
                   (edited (read-file (cat (here) "tagged_android.aln")) (at (car xs) 0) (at (car xs) 1)))
       (cons (driver-cmd lib (cat lib "driver.o") (at l 1)) (plant-drivers dir l (cdr xs) (fx+ n 1))))))
 
-;; Each edited driver runs the cases of the Android leaves. It must pass its own checks and leave exactly its gap in the counts.
-(def- check-drivers ((dir str) (l leg) (objs (list str)) (xs (list (tuple str str str))) (n i64)) -> i64
-    (!io !fs !fs-ro !exec !try)
+;; Build probe-link commands, final link commands, and run specs for all edited drivers.
+(def- driver-probe-cmds ((dir str) (l leg) (xs (list (tuple str str str))) (n i64)) -> (list (list str))
+  (if (null xs) nil
+    (let ((obj (cat dir "/driver-" (str n) "/driver.o")))
+      (cons (probe-link-cmd l obj (cat obj ".probed"))
+            (driver-probe-cmds dir l (cdr xs) (fx+ n 1))))))
+(def- driver-link-cmds ((dir str) (l leg) (objs (list str)) (xs (list (tuple str str str))) (n i64)) -> (list (list str))
+  (if (null xs) nil
+    (let* ((own (cat (obj-of dir (car (driver-srcs))) ".probed"))
+           (new (cat dir "/driver-" (str n) "/driver.o.probed"))
+           (bin (cat dir "/driver-fault-" (str n))))
+      (cons (append (at l 4) (append (swap objs own new) (list "-o" bin)))
+            (driver-link-cmds dir l objs (cdr xs) (fx+ n 1))))))
+(def- driver-run-specs ((dir str) (app-bytes str) (l leg) (xs (list (tuple str str str))) (n i64)) -> any !fs
+  (if (null xs) nil
+    (let ((rdir (prep-run-dir (cat dir "/run-driver-" (str n)) app-bytes (android-cases))))
+      (cons (run-spec (cat "driver-" (str n)) rdir l (cat dir "/driver-fault-" (str n)))
+            (driver-run-specs dir app-bytes l (cdr xs) (fx+ n 1))))))
+
+;; Validate edited driver results in submission order. Each must pass its own checks and leave only its expected gap.
+(def- check-driver-results ((l leg) (xs (list (tuple str str str))) (rs any)) -> i64 (!io !fs-ro)
   (if (null xs) 0
-    (let* ((want (at (car xs) 2)) (own (cat (obj-of dir (car (driver-srcs))) ".probed")) (fs (functions))
-           (new (probed l (cat dir "/driver-" (str n) "/driver.o")))
-           (r (run-linked dir "driver-fault" l (swap objs own new) (android-cases))))
-      (if (not (passed? r))
-        (error (cat (at l 0) ": the driver for \"" want "\" exited " (str (at r 0)) "\n" (at r 1) (at r 2))) nil)
-      (let ((got (gaps fs (rows-of (at r 1) "coverage tagged " (len fs)))))
+    (let* ((want (at (car xs) 2)) (r (car rs)) (res (vec (at r 1) (at r 2) (at r 3))) (fs (functions)))
+      (if (not (passed? res))
+        (error (cat (at l 0) ": the driver for \"" want "\" exited " (str (at r 1)) "\n" (at r 2) (at r 3))) nil)
+      (let ((got (gaps fs (rows-of (at r 2) "coverage tagged " (len fs)))))
         (if (equal got (list want)) (print (cat "[PASS] test_arm64_tagged_heap " (at l 0) " coverage: caught " want))
           (error (cat (at l 0) ": want the gap \"" want "\", got \"" (s/join-nonempty got "; ") "\""))))
-      (check-drivers dir l objs (cdr xs) (fx+ n 1)))))
+      (check-driver-results l (cdr xs) (cdr rs)))))
 
-;; Build and run the driver one way, then plant the faults.
+;; Build and run the driver one way, then plant and run all driver and leaf faults in parallel.
 (def- run-leg ((root str) (l leg)) -> i64 (!io !fs !fs-ro !exec !actors !try)
-  (let ((dir (cat root "/" (at l 1) (at l 2))) (srcs (leaves)) (cs (c-files)))
-    (if (not (sh/mkdir-p dir)) (error (cat "cannot create " dir)) nil)
-    (write-file (cat dir "/tagged_app.ambc") (read-file (cat root "/tagged_app.ambc")))
+  (let ((dir (cat root "/" (at l 1) (at l 2))) (srcs (leaves)) (cs (c-files))
+        (app-bytes (read-file (cat root "/tagged_app.ambc")))
+        (dfs (driver-faults)) (lfs (faults)))
+    (prep-run-dir dir app-bytes (cases))
     (built! (cons (probe-cmd dir (at l 1)) (append (driver-cmds dir (at l 1)) (append (leaf-cmds dir l srcs) (c-cmds dir l cs)))))
     (let* ((own (cons (probed l (obj-of dir (car (driver-srcs)))) (objs-of dir (cons "probe" (cdr (driver-srcs))))))
            (objs (append own (append (at l 6) (append (objs-of dir srcs) (objs-of dir cs)))))
@@ -195,9 +253,20 @@
       (print (cat "[PASS] test_arm64_tagged_heap " (at l 0) ": " (str (len srcs)) " leaves, "
                   (s/replace-all (car (reverse (s/split-lines (s/trim (at r 1))))) "[PASS] tagged_driver: " "")))
       (check-counts! l (at r 1))
-      (built! (append (plant-drivers dir l (driver-faults) 0) (plant dir l (faults) 0)))
-      (check-drivers dir l objs (driver-faults) 0)
-      (check-faults dir l objs (faults) 0))))
+      (built! (append (plant-drivers dir l dfs 0) (plant dir l lfs 0)))
+      (built! (driver-probe-cmds dir l dfs 0))
+      (built! (append (driver-link-cmds dir l objs dfs 0) (fault-link-cmds dir l objs lfs 0)))
+      (let* ((all-specs (append (driver-run-specs dir app-bytes l dfs 0) (fault-run-specs dir app-bytes l lfs 0)))
+             (all-rs (run-par all-specs))
+             (nd (len dfs)))
+        (check-driver-results l dfs (take-first all-rs nd))
+        (check-fault-results l lfs (drop-first all-rs nd))))))
+
+;; Take or drop the first n elements of a list.
+(def- take-first ((xs any) (n i64)) -> any
+  (if (or (fx<= n 0) (null xs)) nil (cons (car xs) (take-first (cdr xs) (fx- n 1)))))
+(def- drop-first ((xs any) (n i64)) -> any
+  (if (or (fx<= n 0) (null xs)) xs (drop-first (cdr xs) (fx- n 1))))
 
 ;; Compile a file that only one way to build needs, and give its object.
 (def- aux ((src str) (obj str) (arch str) (flags (list str))) -> str (!exec !try)
@@ -214,11 +283,10 @@
                     (list "--allow-static-mut" "--allow-syscall" "--trap-mode" "inline" "--verify-ir"))))
        (append cc (append (list "-r" "-nostdlib") (probe-wraps "-Wl," (functions))))))
 
-;; The AArch64 leg without a C library. am_runtime.c includes stdlib.h for calloc and free only, and passes free by address,
-;; so a file with just those two declarations replaces it. The driver looks up the x86-64 signal handlers with dlsym, and getenv of
-;; a64_process.als, which gives null, says that there are none.
-(def- a64-leg ((root str) (opt str) (clang (list str)) (ld str) (qemu str)) -> leg (!fs !fs-ro !exec !try)
-  (let ((inc (cat root "/include")) (csrc (cat root "/a64_calloc.als")))
+;; Prepare the shared AArch64 freestanding support objects once in root/a64-aux.
+(def- build-a64-aux ((root str)) -> (list str) (!io !fs !fs-ro !exec !actors !try)
+  (let ((aux-dir (cat root "/a64-aux")) (inc (cat root "/a64-aux/include")) (csrc (cat root "/a64-aux/a64_calloc.als"))
+        (proc (cat root "/a64-aux/process.o")) (cal (cat root "/a64-aux/calloc.o")) (mem (cat root "/a64-aux/mem.o")))
     (if (not (sh/mkdir-p inc)) (error (cat "cannot create " inc)) nil)
     (write-file (cat inc "/stdlib.h") "void *calloc(__SIZE_TYPE__, __SIZE_TYPE__);
 void free(void *);
@@ -232,31 +300,133 @@ void free(void *);
 "
            "    (return (if (and (< p 0) (> p -4096)) 0 p))))
 "))
+    (built! (list (leaf "tests/touch/leaf_s/pure_drivers/native/a64_process.als" proc "aarch64" "-O2"
+                        (list "--allow-syscall" "--verify-ir"))
+                  (leaf csrc cal "aarch64" "-O2" (list "--allow-syscall" "--verify-ir"))
+                  (leaf "tests/ml_mobile/harness/rt_freestanding_mem.aln" mem "aarch64" "-O2" (list "--verify-ir"))))
+    (list aux-dir inc proc cal mem)))
+
+;; The AArch64 leg without a C library. am_runtime.c includes stdlib.h for calloc and free only, and passes free by address,
+;; so a file with just those two declarations replaces it. The driver looks up the x86-64 signal handlers with dlsym, and getenv of
+;; a64_process.als, which gives null, says that there are none.
+(def- a64-leg ((opt str) (clang (list str)) (ld str) (qemu str) (aux-info (list str))) -> leg !fs-ro
+  (let ((inc (nth 1 aux-info)) (aobjs (cddr aux-info)))
     (vec (cat "aarch64 qemu-aarch64 " opt) "aarch64" opt
          (append clang (list "--target=aarch64-linux-gnu" "-std=c11" "-ffreestanding" "-fno-builtin" "-mno-outline-atomics"
                              "-ffunction-sections" "-Wall" "-Wextra" "-Werror" "-isystem" inc "-DAM_HOST_ALLOC" "-Iext/touch/core"))
          (append (list ld "-static" "--gc-sections" "-e" "main" "--defsym=memset=hx_fill" "--defsym=memcmp=hx_compare"
                        "--defsym=dlsym=getenv" "--defsym=sigaction=getenv")
                  (append (wraps "") (probe-names "" (functions))))
-         (list qemu)
-         (list (aux "tests/touch/leaf_s/pure_drivers/native/a64_process.als" (cat root "/process.o") "aarch64"
-                    (list "--allow-syscall" "--verify-ir"))
-               (aux csrc (cat root "/calloc.o") "aarch64" (list "--allow-syscall" "--verify-ir"))
-               (aux "tests/ml_mobile/harness/rt_freestanding_mem.aln" (cat root "/mem.o") "aarch64" (list "--verify-ir")))
+         (list qemu) aobjs
          (append (list ld "-r") (probe-wraps "" (functions))))))
 
-;; The ld.lld that the shell finds, as leaf_obj_audit.aln looks up its tools, or nil.
-(def- find-lld () -> (? str) !exec
-  (let ((r (sh/exec-cmd (list "sh" "-c" "command -v ld.lld") "")))
-    (if (fx= (at r 0) 0) (s/trim (at r 1)) nil)))
+;; Return the compiler word after an optional ccache/sccache launcher.
+(def- driver-word ((argv (list str))) -> str
+  (if (null argv)
+    ""
+    (let ((b (sh/basename (car argv))))
+      (if (and (or (equal b "ccache") (equal b "sccache"))
+               (pairp (cdr argv))
+               (not (s/starts-with (cadr argv) "-")))
+        (cadr argv)
+        (car argv)))))
 
-;; Run the AArch64 program, or name the tool that is missing. Returns the number of skips.
-(def- run-a64 ((root str)) -> i64 (!io !fs !fs-ro !exec !actors !try)
-  (let ((qemu (sh/find-qemu-aarch64)) (clang (ch/compiler-command "" (list "clang"))) (ld (find-lld)))
-    (cond ((null qemu) (print "[SKIP] test_arm64_tagged_heap: qemu-aarch64 not found") 1)
-          ((null clang) (print "[SKIP] test_arm64_tagged_heap: clang not found") 1)
-          ((null ld) (print "[SKIP] test_arm64_tagged_heap: ld.lld not found") 1)
-          (t (run-leg root (a64-leg root "-O2" clang ld qemu)) (run-leg root (a64-leg root "-Os" clang ld qemu)) 0))))
+;; Extract the bare compiler executable (preserving an optional ccache/sccache prefix) without host flags.
+(def- bare-driver ((argv (list str))) -> (list str)
+  (if (null argv)
+    nil
+    (let ((b (sh/basename (car argv))))
+      (if (and (or (equal b "ccache") (equal b "sccache"))
+               (pairp (cdr argv))
+               (not (s/starts-with (cadr argv) "-")))
+        (list (car argv) (cadr argv))
+        (list (car argv))))))
+
+;; Reject tool basenames that are not a C compiler driver.
+(def- bad-c-driver-name? ((path str)) -> bool
+  (let ((b (sh/basename path)))
+    (or (s/contains b "++")
+        (s/starts-with b "clang-cl") (s/starts-with b "clang-format")
+        (s/starts-with b "clang-tidy") (s/starts-with b "clang-check")
+        (s/starts-with b "clang-cpp"))))
+
+;; Generous per-command timeout in seconds for compiler driver probes on cold or loaded hosts.
+(def- probe-timeout-secs () -> i64 60)
+
+;; True when sh/exec-timeout status rc indicates timeout termination (SIGTERM 124/143 or SIGKILL 137).
+(def- probe-timed-out? ((rc i64)) -> bool
+  (or (fx= rc 124) (fx= rc 137) (fx= rc 143)))
+
+;; Format the first trimmed diagnostic line from stderr when non-empty.
+(def- first-err-line ((err str)) -> str
+  (let ((t-err (s/trim err)))
+    (if (equal t-err "") "" (cat " (" (car (s/split-lines (cat t-err "\n"))) ")"))))
+
+;; Probe whether argv is a Clang C compiler driver with a working freestanding AArch64 target.
+;; Returns "" on success, or an explicit failure reason ("probe timed out", "not a Clang C driver...",
+;; or "no AArch64 target...").
+(def- probe-clang-a64 ((argv (list str))) -> str (!fs-ro !exec !try)
+  (if (or (null argv) (bad-c-driver-name? (driver-word argv)))
+    "not a Clang C driver"
+    (let* ((secs (probe-timeout-secs))
+           (env (list (cons "LC_ALL" "C") (cons "LANGUAGE" "")))
+           (a64 (sh/exec-timeout secs env
+                  (append argv (list "--target=aarch64-linux-gnu" "-ffreestanding" "-Werror"
+                                     "-S" "-o" "/dev/null" "-x" "c" "-"))
+                  "#if !defined(__clang__) || !defined(__aarch64__)\n#error no aarch64\n#endif\ntypedef int am_probe_t;\n")))
+      (cond
+        ((fx= (at a64 0) 0) "")
+        ((probe-timed-out? (at a64 0)) "probe timed out")
+        (t
+         (let ((pp (sh/exec-timeout secs env (append argv (list "-dM" "-E" "-x" "c" "-")) "")))
+           (cond
+             ((probe-timed-out? (at pp 0)) "probe timed out")
+             ((and (fx= (at pp 0) 0) (member "#define __clang__ 1" (s/split-lines (at pp 1))))
+              (cat "no AArch64 target" (first-err-line (at a64 2))))
+             (t (cat "not a Clang C driver" (first-err-line (at pp 2)))))))))))
+
+;; Validate explicit non-empty $CLANG up front so invalid overrides fail closed even without qemu-aarch64.
+(def- resolve-explicit-clang () -> (list str) (!fs-ro !exec !try)
+  (if (fx= (len (s/trim (or (sh/getenv "CLANG") ""))) 0)
+    nil
+    (let* ((c (ch/compiler-command "CLANG" nil))
+           (why (probe-clang-a64 c)))
+      (if (equal why "")
+        c
+        (error (cat "CLANG (" (s/join-nonempty c " ") ") is unusable for AArch64: " why))))))
+
+;; Locate ld.lld beside the selected clang first, then via PATH.
+(def- find-lld ((clang (list str))) -> (? str) (!fs-ro !exec !try)
+  (let* ((drv (if (null clang) nil (ch/resolve-exe-path (driver-word clang))))
+         (sib (if (null drv) nil (ch/resolve-exe-path (sh/path-join (sh/dirname drv) "ld.lld")))))
+    (if (not (null sib)) sib (ch/resolve-exe-path "ld.lld"))))
+
+;; Run the AArch64 program, or name the tool that is missing. Validate explicit $CLANG even without qemu-aarch64,
+;; and fail closed when qemu-aarch64, ld.lld, and a PATH clang are all present yet PATH clang fails the AArch64 probe.
+(def- run-a64 ((root str) (cc (list str))) -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (let* ((exp-clang (resolve-explicit-clang))
+         (qemu (sh/find-qemu-aarch64)))
+    (if (null qemu)
+      (progn (print "[SKIP] test_arm64_tagged_heap: qemu-aarch64 not found") 1)
+      (let* ((from-cc (if (null exp-clang) (bare-driver cc) nil))
+             (cc-why (if (null from-cc) "none" (probe-clang-a64 from-cc)))
+             (cc-ok (and (not (null from-cc)) (equal cc-why "")))
+             (path-clang (if (or (not (null exp-clang)) cc-ok) nil (ch/compiler-command "" (list "clang"))))
+             (cand (cond ((not (null exp-clang)) exp-clang) (cc-ok from-cc) (t path-clang))))
+        (if (null cand)
+          (progn (print "[SKIP] test_arm64_tagged_heap: clang not found") 1)
+          (let ((ld (find-lld cand)))
+            (if (null ld)
+              (progn (print "[SKIP] test_arm64_tagged_heap: ld.lld not found") 1)
+              (let ((why (cond ((or (not (null exp-clang)) cc-ok) "")
+                               ((equal cand from-cc) cc-why)
+                               (t (probe-clang-a64 cand)))))
+                (if (not (equal why ""))
+                  (error (cat "clang on PATH (" (s/join-nonempty cand " ") ") is unusable for AArch64: " why))
+                  (let ((aux-info (build-a64-aux root)))
+                    (run-leg root (a64-leg "-O2" cand ld qemu aux-info))
+                    (run-leg root (a64-leg "-Os" cand ld qemu aux-info))
+                    0))))))))))
 
 ;; Both kinds of leg need the compiled app. The host leg needs Linux on x86-64 or arm64 and a C compiler.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
@@ -272,6 +442,6 @@ void free(void *);
                                (cat (here) "tagged_app.aln") (cat root "/tagged_app.ambc"))))
              (_ (if host (run-leg root (host-leg root arch cc))
                   (print "[SKIP] test_arm64_tagged_heap host: Linux on x86-64 or arm64 and a C compiler required")))
-             (skips (fx+ (if host 0 1) (run-a64 root))))
+             (skips (fx+ (if host 0 1) (run-a64 root cc))))
         (print (if (fx= skips 0) "[PASS] test_arm64_tagged_heap" "[PASS-WITH-SKIPS] test_arm64_tagged_heap"))
         0))))
