@@ -135,24 +135,17 @@
 ;; Gate 2: FE_INVALID | FE_OVERFLOW trapping daemon
 ;; ---------------------------------------------------------------------------
 
-;; Source of a daemon that traps FE_INVALID and FE_OVERFLOW before its own main runs.
-(def- trap-wrapper-src () -> str
-  (cat "#define main rt_daemon_main\n#include \"alien_ml_rt.c\"\n#undef main\n#include <fenv.h>\n"
-       "int feenableexcept(int);\nint main(int argc, char **argv) {\n"
-       "    feenableexcept(FE_INVALID | FE_OVERFLOW);\n"
-       "    return rt_daemon_main(argc, argv);\n}\n"))
-
-;; Builds the trapping daemon with cc into dir and returns its path.
+;; Builds the trapping daemon with cc into dir via tests/ml/core/fptrap_build.aln (zero embedded C).
 (def- build-trap-daemon! ((cc str) (dir str) (tag str)) -> str (!fs !fs-ro !exec)
-  (let* ((src (sh/path-join dir (cat "rt_fptrap_" tag ".c")))
+  (let* ((ar (if (sh/exec-p "build/alien-run") "build/alien-run" (or (sh/which "alien-run") (error "alien-run not found"))))
          (out (sh/path-join dir (cat "alien-ml-rt-fptrap-" tag)))
-         (_w (write-file src (trap-wrapper-src)))
          (w2f (rb/w2-leaf-flags "." dir))
-         (rc (sh/exec-cmd (append (list cc "-std=c11" "-O3" "-march=native" "-ffp-contract=off" "-fno-fast-math"
-                                        "-Wall" "-Wextra" "-Werror" "-I" (sh/abs-path "ext/ml") src)
-                                  (append w2f (list "-o" out "-pthread" "-ldl" "-lm")))
+         (rc (sh/exec-cmd (append (list ar "--lib-dir" "lib" "--lib-dir" "tests/ml/w31_pure_drivers"
+                                        "tests/ml/core/fptrap_build.aln" dir out
+                                        "FE_INVALID,FE_OVERFLOW" cc "--")
+                                  w2f)
                           "")))
-    (assert-true (cat "trapping daemon build (" cc "): " (at rc 2)) (fx= (at rc 0) 0))
+    (assert-true (cat "trapping daemon build (" cc "): " (at rc 1) (at rc 2)) (fx= (at rc 0) 0))
     out))
 
 ;; Frees every handle in hs.
@@ -296,63 +289,22 @@
     (print (cat "  [PASS] " tag " " name ": no FE_INVALID / FE_OVERFLOW, bit-identical output"))
     t))
 
-;; Razor-thin C boundary shim exposing the two static internal kernel paths and feenableexcept.
-(def- r16-fptrap-shim-src () -> str
-  (cat "#define _GNU_SOURCE\n"
-       "#define main rt_daemon_main\n"
-       "#include \"alien_ml_rt.c\"\n"
-       "#undef main\n"
-       "#include <fenv.h>\n"
-       "int feenableexcept(int);\n"
-       "int32_t r16_shim_arm_traps(void) { return feenableexcept(FE_INVALID | FE_OVERFLOW); }\n"
-       "int64_t r16_shim_pq_ksub(void) { return (int64_t)RT_ANN_PQ_KSUB; }\n"
-       "void r16_shim_adc_pad(const uint8_t *codes, const float *lut, float *out) {\n"
-       "#if defined(__AVX512F__)\n"
-       "  __m512 acc = _mm512_setzero_ps();\n"
-       "  __mmask16 k = rt_ann_blk_mask(1, 0);\n"
-       "  for (int m = 0; m < 2; ++m) {\n"
-       "    __m512i idx = _mm512_cvtepu8_epi32(_mm_loadu_si128((const __m128i *)(const void *)(codes + m * 16)));\n"
-       "    acc = rt_ann_adc_step(acc, idx, lut + m * RT_ANN_PQ_KSUB, k);\n"
-       "  }\n"
-       "  _mm512_storeu_ps(out, acc);\n"
-       "#else\n"
-       "  rt_ann_adc16(codes, lut, 2, 1, 0.0f, out);\n"
-       "#endif\n"
-       "}\n"
-       "void r16_shim_tbe_quant_fwd(const uint8_t *q, const float *params, const int64_t *idx, float *dst, int64_t D) {\n"
-       "  RtTbeQuantFwdCtx c;\n"
-       "  memset(&c, 0, sizeof(c));\n"
-       "  c.q_data = q; c.q_params = params; c.out = dst;\n"
-       "  c.B = 1; c.T = 1; c.D = D; c.q_stride = D; c.bits = 8;\n"
-       "  rt_tbe_quant_fwd_one_bag(&c, idx, NULL, 0, 0, 1, -1, dst);\n"
-       "}\n"))
-
-;; Compiles the Pure-Alien FP-trap driver once into a relocatable object for linking across ISA tiers.
-(def- build-fptrap-aln-obj! ((tmpdir str)) -> str (!io !fs !fs-ro !exec)
-  (let* ((al (if (sh/exec-p "build/alien") "build/alien" (or (sh/which "alien") (error "alien not found"))))
-         (obj (sh/path-join tmpdir "m12_opus_r16_fptrap_driver.o"))
-         (r (sh/exec-cmd (list al "-O2" "--lib-dir" "lib"
-                               "--file" "tests/ml/fixtures/m12_opus_r16_fptrap_driver.aln"
-                               "--out-obj" obj) "")))
-    (assert-true (cat "compile m12_opus_r16_fptrap_driver.aln: " (at r 2)) (fx= (at r 0) 0))
-    obj))
-
-;; Links tests/ml/fixtures/m12_opus_r16_fptrap_driver.aln with the thin C shim under `cc` and `extra` flags
-;; and runs it: the IVF-PQ ADC padding lanes and TBE_QUANT_FWD max_prod guard must raise no FP traps.
-(def- check-fptrap-driver! ((cc str) (tag str) (extra (list str)) (tmpdir str) (aln-obj str)) -> bool
+;; Builds and runs tests/ml/fixtures/m12_opus_r16_fptrap_driver.aln directly against alien_ml_rt.c
+;; under `cc` and `extra` flags via tests/ml/core/r16_fptrap_build.aln (zero embedded C):
+;; the IVF-PQ ADC padding lanes and TBE_QUANT_FWD max_prod guard must raise no FP traps.
+(def- check-fptrap-driver! ((cc str) (tag str) (extra (list str)) (tmpdir str)) -> bool
   (!io !fs !fs-ro !exec)
-  (let* ((shim-c (sh/path-join tmpdir "r16_fptrap_shim.c"))
-         (_ws (if (sh/file-p shim-c) nil (write-file shim-c (r16-fptrap-shim-src))))
-         (out (sh/path-join tmpdir (cat "fptrap_driver_" tag)))
+  (let* ((ar (if (sh/exec-p "build/alien-run") "build/alien-run" (or (sh/which "alien-run") (error "alien-run not found"))))
+         (tdir (sh/path-join tmpdir (cat "fptrap_tier_" tag)))
+         (_mk (sh/mkdir-p tdir))
+         (out (sh/path-join tdir (cat "fptrap_driver_" tag)))
          (w2f (rb/w2-leaf-flags "." tmpdir))
-         (argv (append (list cc "-std=c11")
-                       (append extra
-                               (append (list "-ffp-contract=off" "-fno-fast-math" "-Wall" "-Wextra" "-Werror"
-                                             "-I" (sh/abs-path "ext/ml")
-                                             shim-c aln-obj)
-                                       (append w2f (list "-o" out "-pthread" "-ldl" "-lm"))))))
+         (argv (append (list ar "--lib-dir" "lib" "--lib-dir" "tests/ml/ffi"
+                             "--lib-dir" "tests/ml/w31_pure_drivers"
+                             "tests/ml/core/r16_fptrap_build.aln" tdir out cc "--")
+                       (append extra (cons "--" w2f))))
          (br (sh/exec-cmd argv ""))
-         (_b (assert-true (cat "fptrap driver build (" tag "): " (at br 2)) (fx= (at br 0) 0)))
+         (_b (assert-true (cat "fptrap driver build (" tag "): " (at br 1) (at br 2)) (fx= (at br 0) 0)))
          (rr (sh/exec-cmd (list out) "")))
     (assert-true (cat "fptrap driver " tag " exits 0 (rc=" (str (at rr 0)) ")") (fx= (at rr 0) 0))
     (assert-true (cat "fptrap driver " tag " prints its marker")
@@ -466,14 +418,13 @@
                              (nclang (if (null clang-opt)
                                        0
                                        (gate2-probes! ns (build-trap-daemon! clang-opt tmpdir "clang") "clang")))
-                             (fptrap-obj (build-fptrap-aln-obj! tmpdir))
-                             (_d1 (check-fptrap-driver! gcc "gcc-native" (list "-O3" "-march=native") tmpdir fptrap-obj))
+                             (_d1 (check-fptrap-driver! gcc "gcc-native" (list "-O3" "-march=native") tmpdir))
                              (_d2 (check-fptrap-driver! gcc "gcc-vnni-no-dq"
-                                    (list "-O2" "-mavx512f" "-mavx512bw" "-mavx512vnni" "-mno-avx512dq") tmpdir fptrap-obj))
-                             (_d3 (check-fptrap-driver! gcc "gcc-scalar" (list "-O2" "-mno-avx512f" "-mno-avx2") tmpdir fptrap-obj))
+                                    (list "-O2" "-mavx512f" "-mavx512bw" "-mavx512vnni" "-mno-avx512dq") tmpdir))
+                             (_d3 (check-fptrap-driver! gcc "gcc-scalar" (list "-O2" "-mno-avx512f" "-mno-avx2") tmpdir))
                              (_d4 (if (null clang-opt)
                                     nil
-                                    (check-fptrap-driver! clang-opt "clang-native" (list "-O3" "-march=native") tmpdir fptrap-obj)))
+                                    (check-fptrap-driver! clang-opt "clang-native" (list "-O3" "-march=native") tmpdir)))
                              (_p2 (print (cat "  [OK] Gate 2 passed: " (str (fx+ ngcc nclang))
                                               " FP-trap probes + 3-4 driver tiers clean under "
                                               (if (null clang-opt) "GCC" "GCC and Clang") " AVX-512")))

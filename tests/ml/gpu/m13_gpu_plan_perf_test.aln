@@ -574,71 +574,27 @@
 (def- cc-bin () -> str (!exec !fs-ro)
   (let ((c (sh/which "cc"))) (if (stringp c) c "cc")))
 
-;; Minimal C shim exposing only the 4 internal compiled-in runtime hooks needed by m13_gpu_plan_perf_cabi_test.aln.
-(def- perf-harness-shim-src () -> str
-  (string-join
-    (list
-      "#include \"alien_ml_rt_lib.c\""
-      "int32_t gpp_is_cuda(void) { return (g_ffi_live && g_ffi_live->is_cuda) ? 1 : 0; }"
-      "int32_t gpp_is_poisoned(void) { return (g_ffi_live && g_ffi_live->poisoned) ? 1 : 0; }"
-      "int32_t gpp_rewrite_dup_out(int64_t id) {"
-      "  RtCompiledPlan *pl = rt_plan_lookup(g_ffi_live, (int)id);"
-      "  int *o = (pl && pl->n_outputs == 1) ? (int *)realloc(pl->out_regs, 2 * sizeof(int)) : NULL;"
-      "  if (!o) return 0;"
-      "  o[1] = o[0]; pl->out_regs = o; pl->n_outputs = 2; return 1;"
-      "}"
-      "int32_t gpp_topk_accepts(int32_t cuda, int64_t n, uint64_t xa, int64_t k, uint64_t ia, char *eb, uint64_t cap) {"
-      "  static RtState st; st.is_cuda = (cuda != 0);"
-      "  RtSlot x, i; memset(&x, 0, sizeof(x)); memset(&i, 0, sizeof(i));"
-      "  x.in_use = true; x.is_cuda = (cuda != 0); x.dtype = DT_F32; x.numel = n; x.nbytes = (size_t)n * rt_dtype_size(DT_F32);"
-      "  i.in_use = true; i.is_cuda = (cuda != 0); i.dtype = DT_I64; i.numel = k; i.nbytes = (size_t)k * rt_dtype_size(DT_I64);"
-      "  if (cuda) { x.dev_ptr = (CUdeviceptr)xa; i.dev_ptr = (CUdeviceptr)ia; }"
-      "  else { x.host_ptr = (void *)(uintptr_t)xa; i.host_ptr = (void *)(uintptr_t)ia; }"
-      "  char ec[64]; ec[0] = '\\0'; if (eb && cap > 0) eb[0] = '\\0';"
-      "  return rt_topk_check(&st, &x, 1, n, k, &i, ec, eb, (size_t)cap) ? 1 : 0;"
-      "}")
-    "\n"))
-
-;; Builds tests/ml/ffi/shared_callers/m13_gpu_plan_perf_cabi_test.aln + minimal compiled-in runtime shim as dir/name with cc and extra flags.
-;; Splits leaf flags into -D defines (want-def=t) or .o paths (want-def=nil).
-(def- split-w2-flags ((xs (list str)) (want-def bool) (acc (list str))) -> (list str)
-  (if (null xs)
-    (reverse acc)
-    (let* ((x (car xs)) (is-d (s/starts-with x "-D")))
-      (split-w2-flags (cdr xs) want-def (if (eq is-d want-def) (cons x acc) acc)))))
-
+;; Builds tests/ml/ffi/shared_callers/m13_gpu_plan_perf_cabi_test.aln directly against alien_ml_rt_lib.c
+;; via tests/ml/ffi/shared_callers/m13_gpp_build.aln (zero embedded C) as dir/name with cc and extra flags.
 (def- perf-harness! ((dir str) (cc str) (name str) (flags (list str))) -> str (!io !fs !fs-ro !exec)
   (let* ((ar (let ((w (if (sh/exec-p "build/alien-run") "build/alien-run" (sh/which "alien-run")))) (if (stringp w) w (error "alien-run not found"))))
-         (alien (if (sh/exec-p "build/alien") "build/alien" (or (sh/which "alien") "build/alien")))
          (pdir (sh/realpath dir))
+         (hdir (sh/path-join pdir (cat name "_build")))
+         (_mk (sh/mkdir-p hdir))
          (ov (sh/exec-env (list (cons "TMPDIR" pdir))
                           (list ar "--lib-dir" "lib" "--lib-dir" "ext/ml/kernels" "ext/ml/kernels/emit_ml_ptx.aln" "--out-dir" pdir) ""))
          (_ov (check (cat "emit PTX overlays (" name "): " (at ov 2)) (fx= 0 (at ov 0))))
          (lr (sh/exec-cmd (list ar "--lib-dir" "lib" "ext/ml/build_rt_lib_leaves.aln" "--out-dir" pdir) ""))
          (_lr (check (cat "compile freestanding rt_lib leaves (" name "): " (at lr 2)) (fx= 0 (at lr 0))))
-         (shim-c (sh/path-join pdir (cat name "_shim.c")))
-         (shim-o (sh/path-join pdir (cat name "_shim.o")))
-         (cabi-o (sh/path-join pdir (cat name "_cabi.o")))
          (bin (sh/path-join pdir name))
          (w2r (rb/emit-ptx-overlays-into "." pdir "w2+w4"))
          (_w2 (check (cat "build W2+W4 leaves: " (str (cdr w2r))) (eq (car w2r) 'ok)))
-         (w2f (cdr w2r))
-         (w2-defs (split-w2-flags w2f t nil))
-         (w2-objs (split-w2-flags w2f nil nil))
-         (_ws (write-file shim-c (perf-harness-shim-src)))
-         (rs (sh/exec-cmd (append (cons cc flags)
-                                  (append (list "-std=c11" "-Wall" "-Wextra" "-Werror" "-DALIEN_ML_HAVE_GENERATED_PTX")
-                                          (append w2-defs (list (cat "-I" pdir) "-Iext/ml" "-c" shim-c "-o" shim-o)))) ""))
-         (_rs (check (cat "build shim " name ": " (s/trunc (at rs 2) 3000 "...")) (fx= 0 (at rs 0))))
-         (ra (sh/exec-cmd (list alien "-O2" "--lib-dir" "lib" "--file"
-                                "tests/ml/ffi/shared_callers/m13_gpu_plan_perf_cabi_test.aln" "--out-obj" cabi-o) ""))
-         (_ra (check (cat "build cabi " name ": " (s/trunc (cat (at ra 1) (at ra 2)) 3000 "...")) (fx= 0 (at ra 0))))
-         (rl (sh/exec-cmd (append (cons cc flags)
-                                  (append (list cabi-o shim-o
-                                                (sh/path-join pdir "rt_dlpack_leaves.o")
-                                                (sh/path-join pdir "rt_dw_stream_leaves.o"))
-                                          (append w2-objs (list "-o" bin "-pthread" "-ldl" "-lm")))) "")))
-    (check (cat "link " name ": " (s/trunc (at rl 2) 3000 "...")) (fx= 0 (at rl 0)))
+         (argv (append (list ar "--lib-dir" "lib" "--lib-dir" "tests/ml/ffi"
+                             "--lib-dir" "tests/ml/w31_pure_drivers"
+                             "tests/ml/ffi/shared_callers/m13_gpp_build.aln" hdir pdir bin cc "--")
+                       (append flags (cons "--" (cdr w2r)))))
+         (rb-res (sh/exec-cmd argv "")))
+    (check (cat "build harness " name ": " (s/trunc (cat (at rb-res 1) (at rb-res 2)) 3000 "...")) (fx= 0 (at rb-res 0)))
     bin))
 
 ;; TOPK_F32 overlap check on synthetic CPU and CUDA slot pairs (integer address ranges, including ranges
@@ -1121,24 +1077,19 @@
                               (list ar "--lib-dir" "lib" "--lib-dir" "ext/ml/kernels" "ext/ml/kernels/emit_ml_ptx.aln"
                                     "--out-dir" pdir "--only" "plan-ops") ""))
              (_ov (check (cat "emit plan-ops PTX overlay: " (at ov 2)) (fx= 0 (at ov 0))))
-             (src (sh/path-join pdir "ptx_extract.c"))
-             (bin (sh/path-join pdir "ptx_extract"))
              (ptx (sh/path-join pdir "plan_recsys.ptx"))
-             (_w (sh/write-atomic src (cat "#define RT_CUDA_PLAN_OPS_PTX_ONLY 1\n#include \"rt_common.h\"\n"
-                                           "#include <stdio.h>\n#include \"rt_cuda_plan_ops.h\"\n"
-                                           "int main(void) { fputs(RT_CUDA_PLAN_RECSYS_PTX, stdout); return 0; }\n") 384))
              (w2c (rb/emit-ptx-overlays-into "." pdir "common"))
              (_w2c (check (cat "build common leaf: " (str (cdr w2c))) (eq (car w2c) 'ok)))
              (w9c (rb/emit-ptx-overlays-into "." pdir "w9c"))
              (_w9c (check (cat "build w9c leaf: " (str (cdr w9c))) (eq (car w9c) 'ok)))
-             (b (sh/exec-cmd (append (list cc "-O0" "-Wno-unused-function" "-DALIEN_ML_HAVE_GENERATED_PTX"
-                                           (cat "-I" pdir) "-Iext/ml" src)
-                                     (append (cdr w2c) (append (cdr w9c) (list "-o" bin "-lm")))) ""))
-             (_b (check (cat "compile PTX extractor: " (at b 2)) (fx= 0 (at b 0))))
-             (r (sh/exec-cmd (list bin) ""))
-             (_o (sh/write-atomic ptx (at r 1) 384))
-             (n (count-sub (at r 1) ".visible .entry" 0 0)))
-        (check "alien_topk_f32_radix is in the plan module" (s/contains (at r 1) ".visible .entry alien_topk_f32_radix("))
+             (b (sh/exec-cmd (append (list ar "--lib-dir" "lib" "--lib-dir" "tests/ml/ffi"
+                                           "--lib-dir" "tests/ml/w31_pure_drivers"
+                                           "tests/ml/gpu/ptx_extract/m13_ptx_extract.aln" pdir ptx cc "--")
+                                     (append (cdr w2c) (cdr w9c))) ""))
+             (_b (check (cat "extract plan PTX: " (at b 1) (at b 2)) (fx= 0 (at b 0))))
+             (ptx-txt (read-file ptx))
+             (n (count-sub ptx-txt ".visible .entry" 0 0)))
+        (check "alien_topk_f32_radix is in the plan module" (s/contains ptx-txt ".visible .entry alien_topk_f32_radix("))
         (ptxas-arch! ptxas ptx dir "sm_80" n nil)
         (ptxas-arch! ptxas ptx dir "sm_86" n nil)
         (ptxas-arch! ptxas ptx dir "sm_90" n nil)

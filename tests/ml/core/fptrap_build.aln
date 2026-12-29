@@ -1,0 +1,89 @@
+;;; tests/ml/core/fptrap_build.aln -- Pure-Alien builder for FP-trapping ML runtime daemons.
+;;; Resolves FE_* macro constants from <fenv.h> via c_macros.aln, generates a tiny Typed
+;;; Alien-S mask leaf, compiles tests/ml/core/fptrap_daemon_entry.aln and ext/ml/alien_ml_rt.c
+;;; (-Dmain=rt_daemon_main), and links them with zero embedded C.
+;;;
+;;; Usage:
+;;;   alien-run --lib-dir lib --lib-dir tests/ml/w31_pure_drivers tests/ml/core/fptrap_build.aln \
+;;;     <dir> <out> <FE_A,FE_B,...> <cc> -- <w2_flags...>
+
+(import sh :as sh)
+(import str :as s)
+(import c_macros :as cm)
+
+;; Runs argv and returns stdout, raising on non-zero exit.
+(def- must-run! ((what str) (argv (list str))) -> str !exec
+  (let ((r (sh/exec-cmd argv "")))
+    (if (fx= (at r 0) 0)
+      (at r 1)
+      (error (cat what " failed (rc=" (str (at r 0)) "): " (at r 1) (at r 2))))))
+
+;; Returns the Alien --target triple matching this host.
+(def- host-target () -> str !exec
+  (let ((u (s/trim (must-run! "uname" (list "uname" "-sm")))))
+    (cond
+      ((equal u "Linux x86_64") "x86-64-linux")
+      ((equal u "Linux aarch64") "aarch64-linux")
+      ((equal u "Darwin arm64") "aarch64-apple-darwin")
+      (t (error (cat "no Alien target for host " u))))))
+
+;; Bitwise OR of all comma-separated FE_* macro names resolved from ms.
+(def- resolve-mask ((ms (map str str)) (names (list str)) (acc i64)) -> i64
+  (if (null names)
+    acc
+    (let* ((nm (s/trim (car names)))
+           (v (cm/macro-int ms (lambda ((_n str)) -> (? int) nil) nm))
+           (iv (if (null v) nil (s/parse-int-strict (str v)))))
+      (if (null iv)
+        (error (cat "fptrap_build: integer macro not found in <fenv.h>: " nm))
+        (resolve-mask ms (cdr names) (fxor acc iv))))))
+
+;; Returns words before "--" (after=nil) or after "--" (after=t).
+(def- split-sep ((xs (list str)) (after bool)) -> (list str)
+  (cond
+    ((null xs) nil)
+    ((equal (car xs) "--") (if after (cdr xs) nil))
+    (after (split-sep (cdr xs) t))
+    (t (cons (car xs) (split-sep (cdr xs) nil)))))
+
+;; Splits leaf flags into non-object flags (objs=nil) or .o paths (objs=t).
+(def- leaf-flags ((flags (list str)) (objs bool)) -> (list str)
+  (cond
+    ((null flags) nil)
+    ((eq (s/ends-with (car flags) ".o") objs) (cons (car flags) (leaf-flags (cdr flags) objs)))
+    (t (leaf-flags (cdr flags) objs))))
+
+;; Builds the trapping daemon into out using cc, macro list spec, and leaf flags w2f.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((av (cdr (sys-argv)))
+         (dir (nth 0 av))
+         (out (nth 1 av))
+         (spec (nth 2 av))
+         (cc (nth 3 av))
+         (w2f (split-sep av t))
+         (alien (if (sh/exec-p "build/alien") "build/alien" (or (sh/which "alien") (error "alien not found"))))
+         (tgt (host-target))
+         (macro-txt (must-run! "list <fenv.h> macros" (list cc "-include" "fenv.h" "-E" "-dM" "-x" "c" "/dev/null")))
+         (ms (cm/read-macros (s/split-lines macro-txt) (map)))
+         (mask (resolve-mask ms (s/split-char spec 44) 0))
+         (tag (sh/basename out))
+         (mask-als (sh/path-join dir (cat tag "_mask.als")))
+         (mask-o (sh/path-join dir (cat tag "_mask.o")))
+         (entry-o (sh/path-join dir (cat tag "_entry.o")))
+         (rt-o (sh/path-join dir (cat tag "_rt.o")))
+         (w2-defs (leaf-flags w2f nil))
+         (w2-objs (leaf-flags w2f t)))
+    (write-file mask-als (cat "(def r16_fptrap_mask () -> i64 (return " (str mask) "))\n"))
+    (must-run! "compile fptrap mask leaf"
+      (list alien "--target" tgt "-O2" "--verify-ir" "--file" mask-als "--out-obj" mask-o))
+    (must-run! "compile fptrap daemon entry"
+      (list alien "--target" tgt "-O2" "--lib-dir" "lib"
+            "--file" "tests/ml/core/fptrap_daemon_entry.aln" "--out-obj" entry-o))
+    (must-run! (cat "compile alien_ml_rt.c (" cc ")")
+      (append (list cc "-std=c11" "-O3" "-march=native" "-ffp-contract=off" "-fno-fast-math"
+                    "-Wall" "-Wextra" "-Werror" "-Dmain=alien_ml_rt_daemon_main" "-I" (sh/abs-path "ext/ml"))
+              (append w2-defs (list "-c" "ext/ml/alien_ml_rt.c" "-o" rt-o))))
+    (must-run! (cat "link trapping daemon (" cc ")")
+      (append (list cc "-O3" "-march=native" entry-o mask-o rt-o)
+              (append w2-objs (list "-o" out "-pthread" "-ldl" "-lm"))))
+    0))

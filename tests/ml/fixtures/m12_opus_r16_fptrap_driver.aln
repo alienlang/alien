@@ -1,81 +1,167 @@
 ;;; tests/ml/fixtures/m12_opus_r16_fptrap_driver.aln -- Pure-Alien FE_INVALID | FE_OVERFLOW probes
-;;; for IVF-PQ ADC padding lanes and TBE_QUANT_FWD max_prod guard (retires m12_opus_r16_fptrap_driver.c).
+;;; for IVF-PQ ADC padding lanes and TBE_QUANT_FWD max_prod guard (zero embedded C).
+;;; Calls the real static rt_ann_search_ivf_worker and rt_tbe_quant_fwd_worker in alien_ml_rt.c
+;;; via DWARF-4 layouts (w50_c / c_struct) and symbol addresses (runtime_probe.addresses).
 
+(import cuda_leaves.w50_pure_drivers.c_struct :as c)
+(import w18_pure_drivers.driver_kit :as k)
+(import runtime_probe.addresses :as a)
+(import w50_c :as rt)
+
+(extern-c c-malloc "malloc" ((n u64)) -> c-ptr)
 (extern-c c-calloc "calloc" ((n u64) (sz u64)) -> c-ptr)
 (extern-c c-free "free" ((p c-ptr)) -> void)
-(extern-c r16-arm-traps "r16_shim_arm_traps" () -> i32)
-(extern-c r16-pq-ksub "r16_shim_pq_ksub" () -> i64)
-(extern-c r16-adc-pad "r16_shim_adc_pad" ((codes c-ptr) (lut c-ptr) (out c-ptr)) -> void)
-(extern-c r16-tbe-quant "r16_shim_tbe_quant_fwd" ((q c-ptr) (params c-ptr) (idx c-ptr) (dst c-ptr) (d i64)) -> void)
+(extern-c c-feenable "feenableexcept" ((mask i32)) -> i32)
 
-;; Fails closed on allocation failure.
-(def- alloc! ((n i64) (sz i64)) -> int (!io !ffi)
+;; Checked malloc (no zero-fill).
+(def- malloc! ((n i64)) -> int !ffi
+  (let ((p (c-malloc n)))
+    (if (= p 0) (error "r16 malloc failed") p)))
+
+;; Checked calloc (zero-filled to match C memset(&ctx, 0, sizeof(ctx))).
+(def- calloc! ((n i64) (sz i64)) -> int !ffi
   (let ((p (c-calloc n sz)))
     (if (= p 0) (error "r16 calloc failed") p)))
 
-;; Initializes one sub-quantizer LUT row with code-0 overflow bait and code-1 zero.
-(def- init-lut! ((lut int) (ksub i64) (m i64)) -> nil !ffi
+;; Fills n bytes at p with byte value v.
+(def- fill-bytes! ((p int) (i i64) (n i64) (v i64)) -> nil !ffi
+  (if (fx>= i n)
+    nil
+    (progn (ffi-write-u8 p i v) (fill-bytes! p (fx+ i 1) n v))))
+
+;; Allocates an exact-sized output buffer poisoned with 0xa5 so unwritten bytes are caught.
+(def- poison-alloc! ((n i64)) -> int !ffi
+  (let ((p (malloc! n)))
+    (fill-bytes! p 0 n 165)
+    p))
+
+;; Initializes one sub-quantizer codebook T16 block: code 0 overflows when summed across m=0,1; code 1 is 0.0f.
+(def- init-cb-t16! ((cb int) (ksub i64) (m i64)) -> nil !ffi
   (if (fx>= m 2)
     nil
     (let ((base (fx* (fx* m ksub) 4)))
-      (ffi-write-f32 lut base 1.96e38)
-      (ffi-write-f32 lut (fx+ base 4) 0.0)
-      (init-lut! lut ksub (fx+ m 1)))))
+      (ffi-write-f32 cb base 1.96e38)
+      (ffi-write-f32 cb (fx+ base 4) 0.0)
+      (init-cb-t16! cb ksub (fx+ m 1)))))
 
-;; IVF-PQ ADC with one live lane out of sixteen; returns 0 iff out[0] == 0.0f.
+;; Builds a minimal RtSlot pointing to host i64 buffer ptr with n elements.
+(def- make-i64-slot! ((ptr int) (n i64)) -> int !ffi
+  (let ((s (calloc! 1 (c/size "RtSlot"))))
+    (c/put! s "RtSlot.in_use" 1)
+    (c/put! s "RtSlot.dtype" (c/enum "DT_I64"))
+    (c/put! s "RtSlot.numel" n)
+    (c/put! s "RtSlot.nbytes" (fx* n 8))
+    (c/put! s "RtSlot.host_ptr" ptr)
+    s))
+
+;; IVF-PQ ADC with 1 live lane out of 16 via the real rt_ann_search_ivf_worker; returns 0 iff out_d[0] == +-0.0f and id == 7.
 (def- probe-adc-pad! () -> i64 (!io !ffi)
-  (let* ((ksub (r16-pq-ksub))
-         (lut (alloc! (fx* 2 ksub) 4))
-         (codes (alloc! 32 1))
-         (out (alloc! 16 4)))
-    (init-lut! lut ksub 0)
+  (let* ((ksub (c/enum "RT_ANN_PQ_KSUB"))
+         (cb-t16 (calloc! (fx* 2 ksub) 4))
+         (cent (calloc! 2 4))
+         (cent-t16 (calloc! 32 4))
+         (codes (calloc! 32 1))
+         (ids (calloc! 16 8))
+         (q (malloc! 8))
+         (out-d (poison-alloc! 4))
+         (out-l (poison-alloc! 8))
+         (lst (calloc! 1 (c/size "RtAnnList")))
+         (ix (calloc! 1 (c/size "RtAnnIndex")))
+         (ctx (calloc! 1 (c/size "RtAnnSearchCtx"))))
+    (init-cb-t16! cb-t16 ksub 0)
     (ffi-write-u8 codes 0 1)
     (ffi-write-u8 codes 16 1)
-    (r16-adc-pad codes lut out)
-    (let* ((bits (ffi-read-u32 out 0))
-           (ok (fx= (fxand bits 2147483647) 0)))
-      (c-free out)
-      (c-free codes)
-      (c-free lut)
+    (ffi-write-i64 ids 0 7)
+    (ffi-write-f32 q 0 1.0)
+    (ffi-write-f32 q 4 1.0)
+    (c/put! lst "RtAnnList.n" 1)
+    (c/put! lst "RtAnnList.cap" 16)
+    (c/put! lst "RtAnnList.codes" codes)
+    (c/put! lst "RtAnnList.ids" ids)
+    (c/put! ix "RtAnnIndex.in_use" 1)
+    (c/put! ix "RtAnnIndex.type" (c/enum "RT_ANN_IVF_PQ"))
+    (c/put! ix "RtAnnIndex.metric" (c/enum "RT_ANN_IP"))
+    (c/put! ix "RtAnnIndex.d" 2)
+    (c/put! ix "RtAnnIndex.trained" 1)
+    (c/put! ix "RtAnnIndex.nlist" 1)
+    (c/put! ix "RtAnnIndex.centroids" cent)
+    (c/put! ix "RtAnnIndex.cent_t16" cent-t16)
+    (c/put! ix "RtAnnIndex.lists" lst)
+    (c/put! ix "RtAnnIndex.pq_m" 2)
+    (c/put! ix "RtAnnIndex.pq_nbits" 8)
+    (c/put! ix "RtAnnIndex.pq_dsub" 1)
+    (c/put! ix "RtAnnIndex.cb_t16" cb-t16)
+    (c/put! ctx "RtAnnSearchCtx.ix" ix)
+    (c/put! ctx "RtAnnSearchCtx.q" q)
+    (c/put! ctx "RtAnnSearchCtx.nq" 1)
+    (c/put! ctx "RtAnnSearchCtx.k" 1)
+    (c/put! ctx "RtAnnSearchCtx.nprobe" 1)
+    (c/put! ctx "RtAnnSearchCtx.out_d" out-d)
+    (c/put! ctx "RtAnnSearchCtx.out_l" out-l)
+    (rt/rt_ann_search_ivf_worker ctx 0 1)
+    (let* ((oom (c/get ctx "RtAnnSearchCtx.oom"))
+           (bits (ffi-read-u32 out-d 0))
+           (id (ffi-read-i64 out-l 0))
+           (ok (and (fx= oom 0) (fx= id 7) (fx= (fxand bits 2147483647) 0))))
+      (c-free ctx) (c-free ix) (c-free lst)
+      (c-free out-l) (c-free out-d) (c-free q)
+      (c-free ids) (c-free codes) (c-free cent-t16) (c-free cent) (c-free cb-t16)
       (if ok 0 1))))
-
-;; Fills D bytes of q with 128.
-(def- fill-u8! ((p int) (i i64) (n i64) (v i64)) -> nil !ffi
-  (if (fx>= i n)
-    nil
-    (progn (ffi-write-u8 p i v) (fill-u8! p (fx+ i 1) n v))))
 
 ;; TBE_QUANT_FWD over an extreme finite row whose range forces the double-precision path.
 (def- probe-max-prod! () -> i64 (!io !ffi)
   (let* ((d 17)
-         (q (alloc! d 1))
-         (params (alloc! 2 4))
-         (dst (alloc! d 4))
-         (idx (alloc! 1 8))
+         (q (malloc! d))
+         (params (malloc! 8))
+         (dst (poison-alloc! (fx* d 4)))
+         (ro-buf (malloc! 16))
+         (idx-buf (malloc! 8))
+         (bo-buf (malloc! 16))
          (scale (f64/ 6.0e38 255.0)))
-    (fill-u8! q 0 d 128)
+    (fill-bytes! q 0 d 128)
     (ffi-write-f32 params 0 scale)
     (ffi-write-f32 params 4 -3.0e38)
-    (ffi-write-i64 idx 0 0)
-    (r16-tbe-quant q params idx dst d)
-    ;; Check isfinite(dst[0]) via IEEE-754 exponent bits (safe under armed FP traps).
-    (let* ((bits (ffi-read-u32 dst 0))
-           (exp (fxand bits 2139095040))
-           (ok (not (fx= exp 2139095040))))
-      (c-free idx)
-      (c-free dst)
-      (c-free params)
-      (c-free q)
-      (if ok 0 1))))
+    (ffi-write-i64 ro-buf 0 0)
+    (ffi-write-i64 ro-buf 8 1)
+    (ffi-write-i64 idx-buf 0 0)
+    (ffi-write-i64 bo-buf 0 0)
+    (ffi-write-i64 bo-buf 8 1)
+    (let* ((ro (make-i64-slot! ro-buf 2))
+           (idx (make-i64-slot! idx-buf 1))
+           (bo (make-i64-slot! bo-buf 2))
+           (ctx (calloc! 1 (c/size "RtTbeQuantFwdCtx"))))
+      (c/put! ctx "RtTbeQuantFwdCtx.q_data" q)
+      (c/put! ctx "RtTbeQuantFwdCtx.q_params" params)
+      (c/put! ctx "RtTbeQuantFwdCtx.row_offs" ro)
+      (c/put! ctx "RtTbeQuantFwdCtx.indices" idx)
+      (c/put! ctx "RtTbeQuantFwdCtx.bag_offs" bo)
+      (c/put! ctx "RtTbeQuantFwdCtx.out" dst)
+      (c/put! ctx "RtTbeQuantFwdCtx.B" 1)
+      (c/put! ctx "RtTbeQuantFwdCtx.T" 1)
+      (c/put! ctx "RtTbeQuantFwdCtx.D" d)
+      (c/put! ctx "RtTbeQuantFwdCtx.q_stride" d)
+      (c/put! ctx "RtTbeQuantFwdCtx.bits" 8)
+      (rt/rt_tbe_quant_fwd_worker ctx 0 1)
+      ;; Check isfinite(dst[0]) via IEEE-754 exponent bits (safe under armed FP traps).
+      (let* ((bits (ffi-read-u32 dst 0))
+             (exp (fxand bits 2139095040))
+             (ok (not (fx= exp 2139095040))))
+        (c-free ctx) (c-free bo) (c-free idx) (c-free ro)
+        (c-free bo-buf) (c-free idx-buf) (c-free ro-buf)
+        (c-free dst) (c-free params) (c-free q)
+        (if ok 0 1)))))
 
 ;; Arms FE_INVALID | FE_OVERFLOW trapping and runs both probes.
-(def main () -> i64 (!io !ffi)
-  (if (fx< (r16-arm-traps) 0)
-    (progn (print "FAIL arm_traps") 1)
-    (let ((rc1 (probe-adc-pad!)))
-      (if (not (fx= rc1 0))
-        (progn (print "FAIL adc_pad") rc1)
-        (let ((rc2 (probe-max-prod!)))
-          (if (not (fx= rc2 0))
-            (progn (print "FAIL max_prod") rc2)
-            (progn (print "M12_OPUS_R16_FPTRAP_DRIVER_OK") 0)))))))
+(def main () -> i64 (!io !fs-ro !ffi)
+  (k/scope
+    (a/load-addresses!)
+    (let ((mask (fxor (c/enum "FE_INVALID") (c/enum "FE_OVERFLOW"))))
+      (if (fx< (c-feenable mask) 0)
+        (progn (print "FAIL arm_traps") 1)
+        (let ((rc1 (probe-adc-pad!)))
+          (if (not (fx= rc1 0))
+            (progn (print "FAIL adc_pad") rc1)
+            (let ((rc2 (probe-max-prod!)))
+              (if (not (fx= rc2 0))
+                (progn (print "FAIL max_prod") rc2)
+                (progn (print "M12_OPUS_R16_FPTRAP_DRIVER_OK") 0)))))))))

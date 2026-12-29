@@ -1,0 +1,48 @@
+;;; tests/ml/core/fptrap_daemon_entry.aln -- Pure-Alien FP-trapping daemon entry wrapper.
+;;; Calls feenableexcept(mask) with mask supplied by the generated Typed Alien-S leaf
+;;; r16_fptrap_mask (resolved from <fenv.h> via c_macros.aln), forwards (sys-argv) to
+;;; rt_daemon_main(argc, argv), frees the argv copy, and returns the daemon exit code.
+
+(extern-c c-malloc "malloc" ((n u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
+(extern-c c-feenable "feenableexcept" ((mask i32)) -> i32)
+(extern-c c-rt-main "alien_ml_rt_daemon_main" ((argc i32) (argv c-ptr)) -> i32)
+(extern-c c-mask "r16_fptrap_mask" () -> i32)
+
+;; Checked malloc wrapper (no zero-fill: every byte is written before use).
+(def- malloc! ((n i64)) -> int !ffi
+  (let ((p (c-malloc n)))
+    (if (= p 0) (error "fptrap_daemon_entry: malloc failed") p)))
+
+;; Copies each string in args into an exact-sized NUL-terminated buffer and stores its pointer in argv.
+(def- fill-argv! ((argv int) (args (list str)) (i i64)) -> nil !ffi
+  (if (null args)
+    (ffi-write-u64 argv (fx* i 8) 0)
+    (let* ((s (car args))
+           (n (len s))
+           (buf (malloc! (fx+ n 1))))
+      (ffi-write-bytes buf n s)
+      (ffi-write-u8 buf n 0)
+      (ffi-write-u64 argv (fx* i 8) buf)
+      (fill-argv! argv (cdr args) (fx+ i 1)))))
+
+;; Frees argv[0..argc-1] and argv itself.
+(def- free-argv! ((argv int) (i i64) (argc i64)) -> nil !ffi
+  (if (fx>= i argc)
+    (c-free argv)
+    (progn
+      (c-free (ffi-read-u64 argv (fx* i 8)))
+      (free-argv! argv (fx+ i 1) argc))))
+
+;; Enables FP traps for r16_fptrap_mask() and invokes rt_daemon_main(argc, argv).
+(def main () -> i64 (!io !ffi)
+  (let ((mask (c-mask)))
+    (if (fx< (c-feenable mask) 0)
+      (progn (print-err "fptrap_daemon_entry: feenableexcept failed") 125)
+      (let* ((args (sys-argv))
+             (argc (length args))
+             (argv (malloc! (fx* (fx+ argc 1) 8))))
+        (fill-argv! argv args 0)
+        (let ((rc (c-rt-main argc argv)))
+          (free-argv! argv 0 argc)
+          rc)))))

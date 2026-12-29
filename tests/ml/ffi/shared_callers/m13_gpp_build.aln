@@ -1,0 +1,82 @@
+;;; tests/ml/ffi/shared_callers/m13_gpp_build.aln -- Pure-Alien builder for m13_gpu_plan_perf_cabi_test.aln.
+;;; Compiles ext/ml/alien_ml_rt_lib.c directly (zero shim C), extracts DWARF-4 layouts and the
+;;; rt_topk_check signature via dwarf_reader.aln and c_macros.aln, compiles c_bridge.als and
+;;; m13_gpu_plan_perf_cabi_test.aln, links everything, and writes the .addresses symbol table.
+;;;
+;;; Usage:
+;;;   alien-run --lib-dir lib --lib-dir tests/ml/ffi --lib-dir tests/ml/w31_pure_drivers \
+;;;     tests/ml/ffi/shared_callers/m13_gpp_build.aln <hdir> <pdir> <out-bin> <cc> -- <cc-flags...> -- <w2-flags...>
+
+(import sh :as sh)
+(import str :as s)
+(import runtime_probe.c_module :as c)
+
+;; Returns the Alien --target triple matching this host.
+(def- host-target () -> str !exec
+  (let ((u (s/trim (c/must-run! "uname" (list "uname" "-sm")))))
+    (cond
+      ((equal u "Linux x86_64") "x86-64-linux")
+      ((equal u "Linux aarch64") "aarch64-linux")
+      ((equal u "Darwin arm64") "aarch64-apple-darwin")
+      (t (error (cat "no Alien target for host " u))))))
+
+;; Splits argv on "--" delimiters into a list of word lists.
+(def- split-groups ((xs (list str)) (cur (list str)) (acc (list (list str)))) -> (list (list str))
+  (cond
+    ((null xs) (reverse (cons (reverse cur) acc)))
+    ((equal (car xs) "--") (split-groups (cdr xs) nil (cons (reverse cur) acc)))
+    (t (split-groups (cdr xs) (cons (car xs) cur) acc))))
+
+;; Builds m13_gpu_plan_perf_cabi_test.aln directly against alien_ml_rt_lib.c with zero embedded C.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((groups (split-groups (cdr (sys-argv)) nil nil))
+         (head (nth 0 groups))
+         (flags (nth 1 groups))
+         (w2f (nth 2 groups))
+         (hdir (nth 0 head))
+         (pdir (nth 1 head))
+         (bin (nth 2 head))
+         (cc (nth 3 head))
+         (alien (if (sh/exec-p "build/alien") "build/alien" (or (sh/which "alien") (error "alien not found"))))
+         (clang? (s/contains (c/must-run! "compiler version" (list cc "--version")) "clang"))
+         (keep-flags (if clang? (list "-fno-inline") (list "-fkeep-static-functions")))
+         (tgt (host-target))
+         (w2-defs (c/leaf-flags w2f nil))
+         (w2-objs (c/leaf-flags w2f t))
+         (rt-o (sh/path-join hdir "rt_lib.o"))
+         (bridge-o (sh/path-join hdir "c_bridge.o"))
+         (state-o (sh/path-join hdir "driver_state.o"))
+         (cabi-o (sh/path-join hdir "m13_cabi.o"))
+         (base-flags (append (cons cc flags)
+                             (append (append (list "-std=c11" "-Wall" "-Wextra" "-Werror"
+                                                "-gdwarf-4" "-fno-eliminate-unused-debug-types") keep-flags)
+                                     (cons "-DALIEN_ML_HAVE_GENERATED_PTX"
+                                           (append w2-defs (list (cat "-I" pdir) "-Iext/ml"))))))
+         (listing (c/must-run! "list alien_ml_rt_lib.c macros"
+                    (append base-flags (list "-E" "-dM" "ext/ml/alien_ml_rt_lib.c"))))
+         (structs (list "RtState" "RtSlot" "RtCompiledPlan"))
+         (consts (list "DT_F32" "DT_I64"))
+         (fns (list "rt_topk_check"))
+         (sym-names (list "g_ffi_live" "rt_topk_check"))
+         (rt-leaves (list (sh/path-join pdir "rt_dlpack_leaves.o")
+                          (sh/path-join pdir "rt_dw_stream_leaves.o"))))
+    (c/must-run! (cat "compile alien_ml_rt_lib.c (" cc ")")
+      (append base-flags (list "-c" "ext/ml/alien_ml_rt_lib.c" "-o" rt-o)))
+    (c/write-runtime-module! (sh/path-join hdir "w50_c.aln") (list cc) tgt rt-o (append rt-leaves w2-objs)
+                             listing structs consts fns nil)
+    (c/must-run! "compile c_bridge.als"
+      (list alien "--target" tgt "--allow-static-mut" "--allow-fp-simd" "-O2" "--verify-ir"
+            "--file" "tests/ml/w31_pure_drivers/c_bridge.als" "--out-obj" bridge-o))
+    (c/must-run! "compile driver_state.als"
+      (list alien "--target" tgt "--allow-static-mut" "--allow-fp-simd" "-O2" "--verify-ir"
+            "--file" "tests/ml/runtime_leaves/w18_pure_drivers/driver_state.als" "--out-obj" state-o))
+    (c/must-run! "compile m13_gpu_plan_perf_cabi_test.aln"
+      (list alien "--target" tgt "-O2" "--lib-dir" "lib" "--lib-dir" "tests/ml/ffi"
+            "--lib-dir" "tests/ml/runtime_leaves" "--lib-dir" hdir
+            "--file" "tests/ml/ffi/shared_callers/m13_gpu_plan_perf_cabi_test.aln" "--out-obj" cabi-o))
+    (c/must-run! (cat "link " bin)
+      (append (cons cc flags)
+              (append (list cabi-o bridge-o state-o rt-o)
+                      (append rt-leaves (append w2-objs (list "-o" bin "-rdynamic" "-pthread" "-ldl" "-lm"))))))
+    (c/write-addresses! bin sym-names)
+    0))

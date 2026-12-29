@@ -882,20 +882,17 @@
     (print (cat "  [OK] Gate 13c: drain failure via " label " returns the corrected engine; every free attempted, 0 live handles"))
     t))
 
-;; Writes and builds (with cc) the runtime with FE_INVALID | FE_OVERFLOW | FE_DIVBYZERO trapping
-;; enabled in main.
+;; Builds (with cc) the runtime with FE_INVALID | FE_OVERFLOW | FE_DIVBYZERO trapping
+;; enabled via tests/ml/core/fptrap_build.aln (pure Alien + Typed Alien-S, zero embedded C).
 (def- build-trap-daemon! ((tmpdir str) (cc (? str)) (tag str)) -> str (!io !fs !fs-ro !exec !try)
-  (let* ((src (sh/path-join tmpdir "rt_trap.c"))
+  (let* ((ar (if (sh/exec-p "build/alien-run") "build/alien-run" (or (sh/which "alien-run") (error "alien-run not found"))))
          (out (sh/path-join tmpdir (cat "rt_trap_" tag)))
-         (_w (write-file src (cat "#define main rt_daemon_main\n#include \"alien_ml_rt.c\"\n#undef main\n#include <fenv.h>\n"
-                                  "int feenableexcept(int);\nint main(int argc, char **argv) {\n"
-                                  "    feenableexcept(FE_INVALID | FE_OVERFLOW | FE_DIVBYZERO);\n"
-                                  "    return rt_daemon_main(argc, argv);\n}\n")))
          (w2f (rb/w2-leaf-flags "." tmpdir))
-         (rc (sh/exec-cmd (append (list cc "-std=c11" "-O3" "-march=native" "-ffp-contract=off" "-fno-fast-math"
-                                        "-Wall" "-Wextra" "-Werror" "-I" (sh/abs-path "ext/ml") src)
-                                  (append w2f (list "-o" out "-pthread" "-ldl" "-lm"))) "")))
-    (if (fx= (at rc 0) 0) out (error (cat "trap daemon build failed: " (at rc 2))))))
+         (rc (sh/exec-cmd (append (list ar "--lib-dir" "lib" "--lib-dir" "tests/ml/w31_pure_drivers"
+                                        "tests/ml/core/fptrap_build.aln" tmpdir out
+                                        "FE_INVALID,FE_OVERFLOW,FE_DIVBYZERO" (str cc) "--")
+                                  w2f) "")))
+    (if (fx= (at rc 0) 0) out (error (cat "trap daemon build failed: " (at rc 1) (at rc 2))))))
 
 ;; Checks op on the trapping daemon ts against the normal daemon sess: bitwise equal on the 16-lane body
 ;; xs (edge values at 6..10) and the masked tail, with the libm limits on the edge lanes.
