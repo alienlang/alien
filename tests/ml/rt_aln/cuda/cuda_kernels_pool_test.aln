@@ -871,6 +871,53 @@
     (ck "session counter never wraps" (and (= last 9223372036854775807) (= exhausted 0) (= again 0)
       (err r "ERR_CUDA" 1) (equal (operands r 'session-id) '(0)) (null (called r 'primary-retain))))))
 
+;; Integer limits of the pool. Bad arguments are refused before any driver call. The last three
+;; checks answer a driver reply: an unlisted launch code, CC minor 10, a misaligned pointer.
+;; C accepts names of up to 127 bytes and this module 128, so a name of 128 bytes has no row.
+(def- repeat-str ((n int) (s str)) -> str
+  (if (<= n 0) "" (cat s (repeat-str (- n 1) s))))
+(def- bound-checks ((ids int)) -> int !ffi
+  (let* ((f (closed-fixture ids))
+         (wide-ordinal (p/open! f 2147483648))
+         (o (two-streams ids))
+         (zero-budget (p/set-grid-budget o 0))
+         (wide-budget (p/set-grid-budget o 18446744073709551616))
+         (park-a (p/alloc-dev! o 256))
+         (park (ok (p/free-dev! (ok park-a) (allocation park-a))))
+         (neg-trim (p/trim-pool! (ok park) -1))
+         (long-name (p/kernel-load! o "fixture-ptx" (repeat-str 129 "x")))
+         (ok-name (p/kernel-load! (next o) "fixture-ptx" (repeat-str 127 "y")))
+         (empty-name (p/kernel-load! (next o) "fixture-ptx" ""))
+         (empty-ptx (p/kernel-load! (next o) "" "plain"))
+         (g (load o "plain")) (fn (val g))
+         (a (p/alloc-dev! (ok g) 256))
+         (sp (view a (allocation a) 0 16))
+         (args (list (p/buffer-arg sp nil) (p/scalar-arg 1)))
+         (unlisted (fire (one-fault (ok a) 'launch -1 705 0) fn (side) 0 args nil))
+         (retry (fire (next unlisted) fn (side) 0 args nil))
+         (minor (p/open! (one-fault f 'device-attr 76 0 10) 0))
+         (au (p/alloc-dev! o 256))
+         (misaligned (p/alloc-dev! (one-fault (ok au) 'mem-alloc -1 0 (+ (val au) 1)) 256)))
+    (+ (ck "ordinal above i32 refused before driver"
+         (and (err wide-ordinal "ERR_INVALID_ARG" 0) (no-call-p wide-ordinal)))
+       (ck "zero and 2^64 grid budgets refused"
+         (and (err zero-budget "ERR_INVALID_ARG" 0) (no-call-p zero-budget)
+              (err wide-budget "ERR_INVALID_ARG" 0) (no-call-p wide-budget)))
+       (ck "negative trim target refused"
+         (and (err neg-trim "ERR_INVALID_ARG" 0) (no-call-p neg-trim)))
+       (ck "overlong and empty names refused, 127 bytes accepted"
+         (and (err long-name "ERR_INVALID_ARG" 0) (no-call-p long-name)
+              (ok-p ok-name)
+              (err empty-name "ERR_INVALID_ARG" 0) (no-call-p empty-name)
+              (err empty-ptx "ERR_INVALID_ARG" 0) (no-call-p empty-ptx)))
+       (ck "unlisted launch code stays recoverable"
+         (and (err unlisted "ERR_CUDA" 705) (not (p/Session-poisoned (session unlisted)))
+              (ok-p retry)))
+       (ck "CC minor 10 fails closed"
+         (and (err minor "ERR_CUDA" 0) (null (called minor 'primary-retain))))
+       (ck "misaligned driver pointer quarantined"
+         (and (err misaligned "ERR_CUDA" 0) (p/Session-poisoned (session misaligned)))))))
+
 ;; Runner-discovered CLI and native ELF modes execute the same checks.
 (def xa-cli-main () -> int (!io !ffi)
   (let* ((ids (ffi-alloc-buf 8)) (init (ffi-write-i64 ids 0 0))
@@ -880,7 +927,7 @@
                (duplicate-checks ids) (idle-duplicate-checks ids) (size-end-checks ids)
                (authoritative-buffer-checks ids) (reopened-session-checks ids)
                (concurrent-session-checks ids) (reuse-fence-checks ids) (mock-checks ids)
-               (fatal-checks ids) (counter-checks))))
+               (fatal-checks ids) (counter-checks) (bound-checks ids))))
     (ffi-free-buf ids 8)
     (print (cat "CUDA_KERNELS_POOL_PASS checks=" (str n)))
     0))
