@@ -1,0 +1,149 @@
+#!/usr/bin/env alien-run
+;;; tools/scripts/pre_push/gate-pool-test.aln -- Self-test of gate_pool.aln with failing, hanging and killed jobs, callers and guards.
+;;; The live cases start this program again as `--toy KIND`, which runs a few small jobs under a guard. Each case has a random
+;;; mark in its environment. In the end no process may carry a mark, and no scratch directory may be left.
+;;; Usage: tools/scripts/pre_push/gate-pool-test.aln
+(import sh :as sh)
+(import str :as s)
+(import gate_pool :as gp)
+
+;; Count one check and print it when it failed.
+(def- check ((ok bool) (label str) (detail str) (fails i64)) -> i64 !io
+  (if ok fails (progn (print (cat "[FAIL] gate-pool: " label (if (equal detail "") "" (cat "\n" detail)))) (fx+ fails 1))))
+
+;; ---- Results of a group ----
+
+;; Cases of `gp/judge`: #(label given-cases exit-code why lines problems).
+(def- judge-cases () -> (list any)
+  (let ((ab (list "a" "b")))
+    (list
+      (vec "all cases passed" ab 0 "" (list "ok a" "ok b") nil)
+      (vec "a failed case is named" ab 1 "" (list "no a" "| no b" "| ok c" "ok b") (list "failed: a"))
+      (vec "a case that did not run is named" ab 0 "" (list "ok a") (list "not run: b"))
+      (vec "a job without any result names all its cases" ab 1 "has no result" nil (list "has no result" "not run: a" "not run: b"))
+      (vec "a killed job names what it did not reach" ab 137 "ended by signal 9" (list "ok a") (list "ended by signal 9" "not run: b"))
+      (vec "failures before a time limit are kept" ab 137 "timed out after 1 s" (list "no a") (list "failed: a" "timed out after 1 s" "not run: b"))
+      (vec "another order of the cases fails" ab 0 "" (list "ok b" "ok a") (list "expected the result of `a`, got that of `b`"))
+      (vec "a case too many fails" ab 0 "" (list "ok a" "ok b" "ok c") (list "not a case of this group: c"))
+      (vec "exit code 0 with a failed case fails twice" ab 0 "" (list "ok a" "no b") (list "failed: b" "exit code 0"))
+      (vec "exit code 1 without a failed case fails" ab 1 "" (list "ok a" "ok b") (list "exit code 1"))
+      (vec "so does another exit code" ab 2 "" (list "ok a" "no b") (list "failed: b" "exit code 2"))
+      (vec "a job without cases needs exit code 0" nil 3 "" (list "text") (list "exit code 3")))))
+(def- check-judge ((cs (list any)) (fails i64)) -> i64 !io
+  (if (null cs) fails
+    (let* ((c (car cs)) (got (gp/judge (at c 1) (gp/make-end (at c 2) (at c 3) (at c 4) 1))))
+      (check-judge (cdr cs) (check (equal got (at c 5)) (at c 0) (string-join got "\n") fails)))))
+
+;; ---- Process numbers ----
+
+;; Write the two files of a process in a made-up /proc: number, name, state, parent, session, start time and SigIgn mask.
+(def- put-proc ((proc str) (pid i64) (name str) (state str) (ppid i64) (session i64) (start i64) (ign str)) -> bool !fs
+  (let ((d (cat proc "/" (str pid))))
+    (sh/mkdir-p d)
+    (write-file (cat d "/stat") (cat (str pid) " (" name ") " state " " (str ppid) " 1 " (str session) " 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 " (str start) " 0 0\n"))
+    (write-file (cat d "/status") (cat "Name:\tx\nSigBlk:\t0000000000000001\nSigIgn:\t" ign "\nSigCgt:\t0000000000000001\n"))
+    t))
+
+(def- pid-list ((ps (list any))) -> str (if (null ps) "" (cat (str (gp/proc-pid (car ps))) " " (pid-list (cdr ps)))))
+
+;; Process of a made-up stat row.
+(def- proc-of ((pid i64) (start i64)) -> any
+  (gp/parse-stat (cat (str pid) " (x) S 1 1 1 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 " (str start) " 0 0")))
+
+(def- check-callers ((dir str) (fails i64)) -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((p (cat dir "/proc")) (no "0000000000000000") (hup "0000000000001001")
+         (_1 (put-proc p 40 "gate" "S" 30 5 400 no)) (_2 (put-proc p 30 "sh (a) b" "S" 20 5 300 no)) (_3 (put-proc p 20 "make" "S" 10 5 200 no)) (_4 (put-proc p 10 "login" "S" 1 4 100 no))
+         (up (gp/callers-of p "40")) (live (lambda () -> bool (gp/callers-live-p p up)))
+         (f1 (check (equal (pid-list up) "30 20 ") "the callers end at another session" (pid-list up) fails))
+         (f2 (check (live) "running callers are alive" "" f1))
+         (_5 (put-proc p 30 "sleep" "R" 20 5 300 no)) (f3 (check (live) "a caller that execs another program is still the same" "" f2))
+         (_6 (put-proc p 20 "make" "S" 10 5 999 no)) (f4 (check (not (live)) "a later process with the number of a caller is not the caller" "" f3))
+         (_7 (put-proc p 20 "make" "Z" 10 5 200 no)) (f5 (check (not (live)) "a caller that was killed and not collected yet is gone" "" f4))
+         (_8 (sh/rm-rf (cat p "/20"))) (f6 (check (not (live)) "a caller without a row is gone" "" f5))
+         (_9 (put-proc p 40 "gate" "S" 30 5 400 hup)) (_a (put-proc p 30 "sh" "S" 20 5 300 hup)) (_b (put-proc p 20 "bash" "S" 10 5 200 no)))
+    (check (equal (pid-list (gp/callers-of p "40")) "30 ") "a run under nohup may outlive the shell that started it" "" f6)))
+
+(def- check-numbers ((fails i64)) -> i64 !io
+  (let ((r (gp/split-found (list (proc-of 5 100) (proc-of 6 100) (proc-of 7 100)) (list (proc-of 5 100) (proc-of 6 200)))))
+    (check (and (equal (car r) (list 5)) (equal (cdr r) (list 6 7))) "only a process that still is the marked one is killed, and the others go on" (str r) fails)))
+
+;; ---- Toy runs ----
+
+;; Jobs of a toy run. `$READY` is a file by which a job says that it and its children run.
+(def- toy-jobs ((kind str)) -> (list any)
+  (let* ((job (lambda ((name str) (secs i64) (text str)) -> any (gp/make-job name (list "/bin/sh" "-c" text) (list (cons "JOB" name)) secs)))
+         (away "{ if command -v setsid >/dev/null; then setsid sleep 300 & fi; }; ") (hold "echo up > \"$READY\"; while :; do sleep 0.1; done"))
+    (cond
+      ((equal kind "mixed")
+       (list (job "good" 60 "echo one; echo \"two $JOB\"; echo three >&2") (job "bad" 60 "echo why; exit 3") (job "killed" 60 "echo began; kill -s KILL $$")
+             (job "hung" 3 (cat "trap '' TERM; echo waits; " away " while :; do sleep 0.1; done")) (job "mute" 60 "exec >&- 2>&-; sleep 300")
+             (job "leaves" 60 "sleep 300 >/dev/null 2>&1 & echo left") (job "stdin" 60 "read -r x || echo no input")))
+      ((equal kind "short") (list (job "good" 60 "echo up > \"$READY\"; sleep 1; echo slept")))
+      ((equal kind "kill-guard") (list (job "one" 60 (cat away "kill -s KILL \"$PPID\"; " hold)) (job "two" 60 (cat away hold))))
+      ((equal kind "kill-both") (list (job "one" 60 "kill -s KILL $(cut -d ' ' -f 4 \"/proc/$PPID/stat\") \"$PPID\"; sleep 300") (job "two" 60 "trap '' HUP INT TERM; sleep 300")))
+      (t (list (job "one" 60 (cat away hold)) (job "two" 60 (cat away "trap '' HUP INT TERM; " hold)))))))
+
+(def- print-ends ((jobs (list any)) (done (map str any))) -> i64 !io
+  (if (null jobs) 0
+    (let ((e (get-or done (gp/job-name (car jobs)) (gp/make-end 1 "has no result" nil 0))))
+      (print (cat (gp/job-name (car jobs)) ": " (str (gp/end-rc e)) " [" (gp/end-why e) "] " (string-join (gp/end-lines e) ",")))
+      (print-ends (cdr jobs) done))))
+
+(def- toy ((pool any) (kind str)) -> (? i64) (!io !fs-ro !exec !actors !try)
+  (let* ((jobs (toy-jobs kind)) (done (gp/run-jobs pool jobs))) (if (null done) nil (print-ends jobs done))))
+
+;; Live cases: #(label shell-text exit-code-or-nil phrases), with a fifth field when nobody is left to remove the directory. `$PROG` is this program. A death case signals its own group, or the
+;; shell $$ that becomes the caller, as soon as the toy job runs. Nothing in it signals a number that could be free.
+(def- live-cases () -> (list any)
+  (let ((when-up "(until [ -s \"$READY\" ]; do sleep 0.05; done; "))
+    (list
+      (vec "jobs that pass, fail, hang, die, go silent and leave a child behind" "\"$PROG\" --toy mixed" 0
+           (list "good: 0 [] one,two good,three\n" "bad: 3 [] why\n" "killed: 137 [ended by signal 9] began\n" "hung: 137 [timed out after 3 s] waits\n" "mute: 137 [ended by signal 9] \n" "leaves: 0 [] left\n" "stdin: 0 [] no input\n"))
+      (vec "a caller further up that execs another program does not stop the run"
+           "\"$PROG\" --toy short > \"$DIR/out\" 2>&1 & until [ -s \"$READY\" ]; do sleep 0.05; done; exec /bin/sh -c 'until grep -q : \"$DIR/out\"; do sleep 0.05; done; cat \"$DIR/out\"'" 0 (list "good: 0 [] slept\n"))
+      (vec "Ctrl-C" (cat when-up "kill -s INT 0) & \"$PROG\" --toy long") nil nil)
+      (vec "SIGTERM to the caller" (cat when-up "kill -s TERM $$) & exec \"$PROG\" --toy long") nil nil)
+      (vec "SIGKILL to the caller" (cat when-up "kill -s KILL $$) & exec \"$PROG\" --toy long") nil nil)
+      (vec "SIGKILL to a shell that execs and then starts the caller"
+           (cat when-up "kill -s KILL $$) & exec /usr/bin/env /bin/sh -c '\"$PROG\" --toy long; true'") nil (list "[FAIL] stopped, because a calling process is gone\n"))
+      (vec "SIGKILL to the guard" "\"$PROG\" --toy kill-guard" 137 (list "[FAIL] the guard was ended by signal 9\n"))
+      (vec "SIGKILL to the caller and the guard" "\"$PROG\" --toy kill-both" 137 nil 'left))))
+
+;; One `sh/run-parallel` job for each live case, with a directory and a mark of its own.
+(def- live-jobs ((cs (list any)) (dir str) (mark str) (i i64)) -> (list any) (!io !fs)
+  (if (null cs) nil
+    (let ((d (cat dir "/case" (str i))))
+      (sh/mkdir-p (cat d "/tmp"))
+      (cons (vec i (list "/bin/sh" "-c" (at (car cs) 1))
+                 (list (cons "PROG" (car (sys-argv))) (cons "DIR" d) (cons "READY" (cat d "/ready")) (cons "TMPDIR" (cat d "/tmp")) (cons "POOL_TEST_MARK" mark)) nil 60)
+        (live-jobs (cdr cs) dir mark (fx+ i 1))))))
+
+(def- all-in-p ((out str) (xs (list str))) -> bool (or (null xs) (and (s/contains out (car xs)) (all-in-p out (cdr xs)))))
+
+;; Wait up to 10 s until the directory of a case is empty.
+(def- emptied-p ((d str) (tries i64)) -> bool (!fs-ro !exec)
+  (cond ((null (sys-readdir d)) t) ((fx= tries 0) nil) (t (sh/exec-cmd (list "/bin/sh" "-c" "sleep 0.1") "") (emptied-p d (fx- tries 1)))))
+(def- check-live ((cs (list any)) (rs (list any)) (dir str) (fails i64)) -> i64 (!io !fs-ro !exec)
+  (if (null cs) fails
+    (let* ((c (car cs)) (r (car rs)) (out (cat (at r 2) (at r 3))) (d (cat dir "/case" (str (at r 0)) "/tmp"))
+           (f1 (check (and (or (null (at c 2)) (fx= (at r 1) (at c 2))) (all-in-p out (at c 3))) (at c 0) (cat "exit " (str (at r 1)) "\n" out) fails)))
+      (check-live (cdr cs) (cdr rs) dir (check (or (fx> (len c) 4) (emptied-p d 100)) (cat (at c 0) ": the scratch directory is removed") "" f1)))))
+
+;; Wait up to 10 s until no process carries the mark.
+(def- none-left-p ((mark str) (tries i64)) -> bool (!fs-ro !exec !try)
+  (cond ((null (gp/find-marked mark)) t) ((fx= tries 0) nil) (t (sh/exec-cmd (list "/bin/sh" "-c" "sleep 0.1") "") (none-left-p mark (fx- tries 1)))))
+
+(def- self-test ((dir str)) -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (let* ((mark (cat "mark-" (sh/rand-hex 16))) (live (if (null (sys-lstat "/proc/self/stat")) (progn (print "  [SKIP] live gate-pool cases: /proc not found") nil) (live-cases)))
+         (f1 (check-numbers (check-callers dir (check-judge (judge-cases) 0)))) (rs (if (null live) nil (sh/run-parallel 8 (live-jobs live dir mark 0)))) (f2 (check-live live rs dir f1)) (f3 (check (none-left-p mark 100) "no process outlives its run" "" f2)))
+    (print (if (fx= f3 0) (cat "[PASS] gate-pool self-test: " (str (len (judge-cases))) " verdicts, 8 checks of process numbers, " (str (len live)) " live cases") (cat "[FAIL] gate-pool self-test: " (str f3) " failed")))
+    (if (fx= f3 0) 0 1)))
+
+;; Command line entry point. `--toy` and `--guard` are the caller and the guard of a toy run.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (let ((a (cdr (sys-argv))))
+    (cond
+      ((null a) (sh/with-temp-dir "gate-pool-test" (lambda ((dir str)) -> i64 (self-test dir))))
+      ((and (equal (car a) "--toy") (fx= (len a) 2)) (gp/call "toy-" (cdr a)))
+      ((and (equal (car a) "--guard") (fx= (len a) 4)) (gp/guarded (nth 1 a) (nth 2 a) 4 (lambda ((pool any)) -> (? i64) (toy pool (nth 3 a)))))
+      (t (print-err "Usage: gate-pool-test.aln") 2))))

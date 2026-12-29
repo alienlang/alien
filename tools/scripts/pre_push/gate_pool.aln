@@ -1,0 +1,284 @@
+;;; tools/scripts/pre_push/gate_pool.aln -- Runs named jobs side by side under a guard, for gate-test.aln and its own test.
+;;; Three kinds of process take part, all of them the same program:
+;;;   caller   runs `call`. It starts the guard and passes on what the guard prints. It is what Ctrl-C reaches.
+;;;   guard    runs `guarded`. It has a process group of its own, so Ctrl-C spares it. It starts the jobs, keeps their time
+;;;            limits, and owns the scratch directory. When its input ends, because the caller closed it or died from any
+;;;            signal, or when a process further up the chain of callers is gone, it ends the jobs and removes the directory.
+;;;   job      is the leader of a process group. A small shell beside it waits on a pipe from the guard. If the guard dies,
+;;;            that shell kills its own group, and the caller removes the directory.
+;;; Process numbers are used again, so none is trusted on its own:
+;;;   - The group of a job is killed through its `proc-spawn-pgrp` handle, which is void once the leader has been collected.
+;;;   - Only what left its group, such as a child of timeout(1), is killed by number. It carries the id of the run in its
+;;;     environment. It is stopped first, and killed only if it still has that id and its start time. A stopped process
+;;;     cannot end by itself, so its number stays taken. Anything else that was stopped goes on.
+;;;     So a stranger that takes the number of an ended process just before the stop pauses for a moment and is never killed.
+;;;     This is accepted, because a signal can only be aimed at a number, and a short pause does the stranger no harm.
+;;;     Only a guard that is killed in that moment leaves it stopped.
+;;;   - A caller is known by its number and start time. A shell that execs another program keeps both.
+;;; The chain of callers ends at a process of another session, or one that does not ignore SIGHUP although this run does.
+;;; So `nohup` and `setsid` let a run outlive the shell that started it. Without /proc (macOS) the guard watches only its
+;;; input, and a process that left its group is not found.
+;;; What can outlive a run: a process that left its group and also cleared its environment, because nothing marks it any more.
+;;; When caller and guard are both killed with SIGKILL, every process that left its group, and the directory.
+;;; Ctrl-Z stops only the caller and the programs above it. The guard and the jobs go on, and their report waits for the caller.
+
+(module gate_pool
+  (import sh :as sh)
+  (import str :as s)
+  (export find-marked call guarded run-jobs make-job make-end judge job-name proc-pid callers-of callers-live-p split-found parse-stat
+          end-rc end-why end-lines end-ms pool-id pool-scratch run-variable)
+
+  ;; Number, parent, session and start time (clock ticks since boot) of a process, and whether it has ended.
+  (struct Proc (pid i64) (ppid i64) (session i64) (start i64) (dead bool))
+  (type Procs (list Proc))
+
+  ;; A job: name, command, environment changes and time limit in seconds.
+  (type EnvPairs (list (pair str (? str))))
+  (struct Job (name str) (argv (list str)) (env EnvPairs) (secs i64))
+
+  ;; End of a job: exit code, "" or why it has no result of its own, output lines and duration in ms.
+  (struct End (rc i64) (why str) (lines (list str)) (ms i64))
+
+  ;; A job at work: handle, start and limit in ms, and when it was killed for its limit (0: it was not).
+  (struct Live (job Job) (handle i64) (start i64) (killed i64))
+
+  ;; What the guard knows: id of the run, scratch directory, chain of callers, and number of jobs at once.
+  (struct Pool (id str) (scratch str) (callers Procs) (width i64))
+
+  ;; Environment variable that holds the ids of all runs a process belongs to. A run inside another one adds its own.
+  (def run-variable () -> str "ALIEN_GATE_POOL_RUN")
+
+  (def- now-ms () -> i64 !io (fx/ (sys-time-ns) 1000000))
+
+  ;; ---- Processes ----
+
+  ;; Text of a file, or "" when it cannot be read, as when its process has ended.
+  (def- slurp ((path str)) -> str (!fs-ro !try)
+    (let ((r (xa-try (lambda () -> str (read-file path))))) (if (eq (at r 0) 'ok) (at r 1) "")))
+
+  ;; Index of the last ')' of x at or before i, or -1.
+  (def- last-close ((x str) (i i64)) -> i64 (if (or (fx< i 0) (fx= (byte x i) 41)) i (last-close x (fx- i 1))))
+
+  ;; Number in field i, or -1.
+  (def- num ((fs (list str)) (i i64)) -> i64 (or (s/parse-int-strict (nth i fs)) -1))
+
+  ;; Parse the text of /proc/PID/stat, or nil. A program name may hold spaces and ')', so the fields start after the last
+  ;; one. A zombie has ended, unless other threads of it still run.
+  (def parse-stat ((row str)) -> (? Proc)
+    (let* ((close (last-close row (fx- (len row) 1))) (f (if (fx< close 0) nil (s/split-ws (sub row (fx+ close 1) (len row))))))
+      (if (fx< (len f) 20) nil
+        (make-proc (num (s/split-ws row) 0) (num f 1) (num f 3) (num f 19)
+                   (or (equal (car f) "X") (and (equal (car f) "Z") (fx<= (num f 17) 1)))))))
+
+  (def- proc-row ((proc str) (pid str)) -> (? Proc) (!fs-ro !try) (parse-stat (slurp (cat proc "/" pid "/stat"))))
+
+  ;; True while p itself runs, and not a later process with its number.
+  (def- live-p ((proc str) (p Proc)) -> bool (!fs-ro !try)
+    (let ((q (proc-row proc (str (proc-pid p))))) (and (not (null q)) (fx= (proc-start q) (proc-start p)) (not (proc-dead q)))))
+
+  (def callers-live-p ((proc str) (ps Procs)) -> bool (!fs-ro !try)
+    (or (null ps) (and (live-p proc (car ps)) (callers-live-p proc (cdr ps)))))
+
+  ;; True when the status text of a process says that it ignores SIGHUP, the lowest bit of the SigIgn mask.
+  (def- ignores-hup-p ((status str)) -> bool
+    (let* ((i (string-find status "\nSigIgn:" 0)) (e (if (fx< i 0) -1 (string-find status "\n" (fx+ i 1)))))
+      (and (fx> e 0) (s/contains "13579bdf" (sub status (fx- e 1) e)))))
+
+  ;; Callers of process `pid`, nearest first, as far as they share its session and its way with SIGHUP.
+  (def callers-of ((proc str) (pid str)) -> Procs (!fs-ro !try)
+    (let ((me (proc-row proc pid)))
+      (if (null me) nil (climb proc (proc-ppid me) (proc-session me) (ignores-hup-p (slurp (cat proc "/" pid "/status"))) nil))))
+  (def- climb ((proc str) (pid i64) (session i64) (hup bool) (acc Procs)) -> Procs (!fs-ro !try)
+    (let ((p (if (fx> pid 1) (proc-row proc (str pid)) nil)))
+      (if (or (null p) (not (fx= (proc-session p) session)) (not (eq hup (ignores-hup-p (slurp (cat proc "/" (str pid) "/status"))))))
+        (reverse acc)
+        (climb proc (proc-ppid p) session hup (cons p acc)))))
+
+  ;; Processes of /proc whose environment names the run `id`.
+  (def- marked ((id str) (names (list str)) (acc Procs)) -> Procs (!fs-ro !try)
+    (if (null names) acc
+      (let* ((n (car names)) (p (if (and (s/digits-p n) (s/contains (slurp (cat "/proc/" n "/environ")) id)) (proc-row "/proc" n) nil)))
+        (marked id (cdr names) (if (or (null p) (proc-dead p)) acc (cons p acc))))))
+  (def find-marked ((id str)) -> Procs (!fs-ro !try)
+    (let ((r (xa-try (lambda () -> any (sys-readdir "/proc"))))) (if (and (eq (at r 0) 'ok) (pairp (at r 1))) (marked id (at r 1) nil) nil)))
+
+  ;; Start times by number.
+  (def- starts ((ps Procs) (m (map i64 i64))) -> (map i64 i64) (if (null ps) m (starts (cdr ps) (put m (proc-pid (car ps)) (proc-start (car ps))))))
+
+  ;; Divide the processes `before`, which got SIGSTOP, by what a second look (`after`) says of them: those that may be
+  ;; killed, and those whose number has passed on to another process, which must go on.
+  (def split-found ((before Procs) (after Procs)) -> (pair (list i64) (list i64)) (split-loop before (starts after (make-map)) nil nil))
+  (def- split-loop ((ps Procs) (after (map i64 i64)) (kill (list i64)) (go (list i64))) -> (pair (list i64) (list i64))
+    (if (null ps) (cons (reverse kill) (reverse go))
+      (let ((pid (proc-pid (car ps))))
+        (if (fx= (get-or after pid -1) (proc-start (car ps)))
+          (split-loop (cdr ps) after (cons pid kill) go)
+          (split-loop (cdr ps) after kill (cons pid go))))))
+
+  (def- pids ((ps Procs)) -> (list i64) (if (null ps) nil (cons (proc-pid (car ps)) (pids (cdr ps)))))
+  (def- strs ((xs (list i64))) -> (list str) (if (null xs) nil (cons (str (car xs)) (strs (cdr xs)))))
+  (def- signal ((name str) (xs (list i64))) -> bool !exec
+    (or (null xs)
+        (progn (sys-exec (append (list "/bin/sh" "-c" "for p do kill -s \"$0\" \"$p\"; done 2>/dev/null" name) (strs xs)) "") t)))
+
+  ;; End every process that names the run `id`, and return true when none is left. All are stopped before the second look, so
+  ;; none of them can start another one unseen.
+  (def- sweep ((id str) (tries i64)) -> bool (!fs-ro !exec !try)
+    (let ((ps (find-marked id)))
+      (cond
+        ((null ps) t)
+        ((fx= tries 0) nil)
+        (t
+         (let* ((_stop (signal "STOP" (pids ps))) (parts (split-found ps (find-marked id))))
+           (signal "CONT" (cdr parts))
+           (signal "KILL" (car parts))
+           (sys-exec (list "/bin/sh" "-c" "sleep 0.02") "")
+           (sweep id (fx- tries 1)))))))
+
+  ;; ---- Jobs ----
+
+  ;; Shell text that turns into the job "$@" with both outputs in one pipe. The shell beside it reads from the guard until the
+  ;; pipe ends, and then kills the group that it is in itself, which needs no number.
+  (def- tether () -> str
+    (cat "exec 3<&0 </dev/null 2>&1\n(trap '' HUP INT TERM; read -r _ <&3; kill -s KILL 0) >/dev/null 2>&1 &\nexec 3<&-\nexec \"$@\""))
+
+  ;; Arguments of env(1) for changes: options that unset, then assignments.
+  (def- env-args ((env EnvPairs) (unsets (list str)) (sets (list str))) -> (list str)
+    (if (null env)
+      (append unsets (reverse sets))
+      (let* ((k (car (car env))) (v (cdr (car env))))
+        (if (null v) (env-args (cdr env) (cons "-u" (cons k unsets)) sets) (env-args (cdr env) unsets (cons (cat k "=" v) sets))))))
+
+  ;; Name of a job inside its run, as the environment of its processes holds it. The final dot keeps `a` apart from `ab`.
+  (def- job-id ((id str) (name str)) -> str (cat id "/" name "."))
+
+  ;; Actor that sends each output line of a job to the main loop, and then that the output has ended.
+  (def- reader ((parent any) (name str) (h i64)) -> any (!exec !actors !try)
+    (let* ((r (xa-try (lambda () -> any (proc-read-line h)))) (ok (eq (at r 0) 'ok)))
+      (if (and ok (not (null (at r 1))))
+        (progn (send parent (vec 'line name (at r 1))) (reader parent name h))
+        (progn (if ok nil (send parent (vec 'line name (cat "cannot read the output: " (str (at r 1)))))) (send parent (vec 'eof name))))))
+
+  (def- start-job ((pool Pool) (j Job)) -> Live (!io !exec !actors !try)
+    (let* ((outer (sh/getenv-or (run-variable) "")) (mark (cat (run-variable) "=" outer " " (job-id (pool-id pool) (job-name j))))
+           (h (proc-spawn-pgrp (append (cons "/usr/bin/env" (env-args (job-env j) nil nil)) (append (list mark "/bin/sh" "-c" (tether) "job") (job-argv j))))))
+      (spawn reader (list (self) (job-name j) h))
+      (make-live j h (now-ms) 0)))
+
+  ;; Seconds that a killed job has to close its output. Only a process that left its group and cannot be found holds it open.
+  (def- drain-ms () -> i64 5000)
+
+  ;; Kill each job whose limit has passed, and give up on the output of those killed before.
+  (def- check-limits ((pool Pool) (names (list str)) (live (map str Live)) (out (map str (list str))) (done (map str End)))
+      -> (pair (map str Live) (map str End)) (!io !fs-ro !exec !try)
+    (if (null names) (cons live done)
+      (let* ((n (car names)) (l (get live n)) (t (now-ms)) (age (fx- t (live-start l))))
+        (cond
+          ((and (fx= (live-killed l) 0) (fx>= age (fx* 1000 (job-secs (live-job l)))))
+           (proc-kill-pgrp (live-handle l))
+           (sweep (job-id (pool-id pool) n) 100)
+           (check-limits pool (cdr names) (put live n (make-live (live-job l) (live-handle l) (live-start l) t)) out done))
+          ((and (fx> (live-killed l) 0) (fx> (fx- t (live-killed l)) (drain-ms)))
+           (check-limits pool (cdr names) (del live n) out (put done n (make-end 137 (over l) (reverse (get-or out n nil)) age))))
+          (t (check-limits pool (cdr names) live out done))))))
+  (def- over ((l Live)) -> str (cat "timed out after " (str (job-secs (live-job l))) " s"))
+
+  ;; End of a job whose output has ended. When its leader still runs, it closed its output itself and is killed.
+  (def- finish ((l Live) (lines (list str))) -> End (!io !exec)
+    (let* ((h (live-handle l)) (_k (proc-kill-pgrp h)) (rc (proc-wait h)))
+      (make-end rc (cond ((fx> (live-killed l) 0) (over l)) ((fx> rc 128) (cat "ended by signal " (str (fx- rc 128)))) (t ""))
+                (reverse lines) (fx- (now-ms) (live-start l)))))
+
+  (def- kill-all ((names (list str)) (live (map str Live))) -> bool !exec
+    (or (null names) (progn (proc-kill-pgrp (live-handle (get live (car names)))) (kill-all (cdr names) live))))
+
+  ;; Run the jobs, as many at once as the pool allows, and return their ends by name. Names must differ. Returns nil after
+  ;; killing all jobs when a caller is gone.
+  (def run-jobs ((pool Pool) (jobs (list Job))) -> (? (map str End)) (!io !fs-ro !exec !actors !try)
+    (pump pool jobs (make-map) (make-map) (make-map) 0))
+  (def- pump ((pool Pool) (queue (list Job)) (live (map str Live)) (out (map str (list str))) (done (map str End)) (looked i64)) -> (? (map str End)) (!io !fs-ro !exec !actors !try)
+    (cond
+      ((and (pairp queue) (fx< (map-len live) (pool-width pool)))
+       (pump pool (cdr queue) (put live (job-name (car queue)) (start-job pool (car queue))) out done looked))
+      ((fx= (map-len live) 0) done)
+      ((fx>= (fx- (now-ms) looked) 200)
+       (if (callers-live-p "/proc" (pool-callers pool))
+         (let ((r (check-limits pool (map-keys live) live out done))) (pump pool queue (car r) out (cdr r) (now-ms)))
+         (stop live)))
+      (t
+       (let* ((ev (recv-match ((vec 'gone) (vec 'gone "" "")) ((vec 'line n x) (vec 'line n x)) ((vec 'eof n) (vec 'eof n "")) ((:after 200) (vec 'tick "" ""))))
+              (n (at ev 1)))
+         (cond
+           ((eq (at ev 0) 'gone) (stop live))
+           ((or (eq (at ev 0) 'tick) (not (has live n))) (pump pool queue live out done looked))
+           ((eq (at ev 0) 'line) (pump pool queue live (put out n (cons (at ev 2) (get-or out n nil))) done looked))
+           (t (pump pool queue (del live n) out (put done n (finish (get live n) (get-or out n nil))) looked)))))))
+  (def- stop ((live (map str Live))) -> (? (map str End)) !exec (progn (kill-all (map-keys live) live) nil))
+
+  ;; ---- Caller and guard ----
+
+  ;; Remove the scratch directory and return true when it is gone.
+  (def- remove-scratch ((dir str)) -> bool (!fs-ro !exec)
+    (or (null (sys-lstat dir))
+        (progn (sys-exec (list "/bin/sh" "-c" "chmod -R u+rwx \"$0\" 2>/dev/null; exec rm -rf \"$0\"" dir) "") (null (sys-lstat dir)))))
+
+  ;; End whatever is left of the run and remove its directory. Returns what could not be done, or "".
+  (def- clean-up ((id str) (scratch str)) -> str (!fs-ro !exec !try)
+    (let* ((ended (sweep id 200)) (gone (remove-scratch scratch)))
+      (cond ((not ended) "cannot end all processes of this run") ((not gone) (cat "cannot remove " scratch)) (t ""))))
+
+  ;; Actor that tells the guard when its input ends.
+  (def- watch-input ((parent any)) -> any (!io !actors) (if (null (read-line)) (send parent (vec 'gone)) (watch-input parent)))
+
+  ;; Body of the guard: make the directory `scratch`, give `work` a pool, clean up and return the exit code. `work` returns
+  ;; nil when `run-jobs` did, and prints its own report otherwise.
+  (def (guarded !e) ((id str) (scratch str) (width i64) (work (fn (Pool) (? i64) !e))) -> i64 (!io !fs !fs-ro !exec !actors !try !e)
+    (if (not (fx= (fd-mkdirat -100 scratch 448) 0))
+      (progn (print (cat "[FAIL] cannot make the scratch directory " scratch)) 1)
+      (let* ((_w (spawn watch-input (list (self)))) (pool (make-pool id scratch (callers-of "/proc" "self") width))
+             (r (xa-try (lambda () -> (? i64) (work pool)))) (left (clean-up id scratch))
+             (_e (cond ((not (eq (at r 0) 'ok)) (print (cat "[FAIL] " (str (at r 1))))) ((null (at r 1)) (print "[FAIL] stopped, because a calling process is gone")) (t nil)))
+             (_l (if (equal left "") nil (print (cat "[FAIL] " left)))))
+        (if (and (eq (at r 0) 'ok) (equal left "")) (or (at r 1) 1) 1))))
+
+  (def- pass-on ((h i64)) -> bool (!io !exec) (let ((x (proc-read-line h))) (or (null x) (progn (print x) (pass-on h)))))
+
+  ;; Run this program again as `ARGV0 --guard ID SCRATCH ARGS...` in a process group of its own, print what it prints and return
+  ;; its exit code. The directory gets a name here, so that it can be removed when the guard is killed.
+  (def call ((prefix str) (args (list str))) -> i64 (!io !fs-ro !exec !try)
+    (let* ((id (cat "run-" (sh/rand-hex 16))) (tmp (sh/getenv-or "TMPDIR" "")) (scratch (sh/abs-path (sh/path-join (if (equal tmp "") "/tmp" tmp) (cat prefix id))))
+           (h (proc-spawn-pgrp (append (list (car (sys-argv)) "--guard" id scratch) args))) (_out (pass-on h)) (rc (proc-wait h))
+           (left (clean-up id scratch)))
+      (if (fx> rc 128) (print (cat "[FAIL] the guard was ended by signal " (str (fx- rc 128)))) nil)
+      (if (equal left "") rc (progn (print (cat "[FAIL] " left)) 1))))
+
+  ;; ---- Results of a group of cases ----
+
+  ;; Labels of the `ok LABEL` and `no LABEL` lines when `tag` is "", or only of those that start with `tag`.
+  (def- labels-of ((tag str) (ls (list str)) (acc (list str))) -> (list str)
+    (cond
+      ((null ls) (reverse acc))
+      ((if (equal tag "") (or (s/starts-with (car ls) "ok ") (s/starts-with (car ls) "no ")) (s/starts-with (car ls) tag))
+       (labels-of tag (cdr ls) (cons (sub (car ls) 3 (len (car ls))) acc)))
+      (t (labels-of tag (cdr ls) acc))))
+
+  ;; `tag` in front of each of xs, before acc.
+  (def- tagged ((tag str) (xs (list str)) (acc (list str))) -> (list str) (if (null xs) acc (cons (cat tag (car xs)) (tagged tag (cdr xs) acc))))
+
+  ;; Compare the labels that a job reported with those it was given.
+  (def- compare ((want (list str)) (got (list str))) -> (list str)
+    (cond
+      ((null got) (tagged "not run: " want nil))
+      ((null want) (tagged "not a case of this group: " got nil))
+      ((equal (car want) (car got)) (compare (cdr want) (cdr got)))
+      (t (list (cat "expected the result of `" (car want) "`, got that of `" (car got) "`")))))
+
+  ;; What is wrong with the end of a job that was given the cases `labels`, or nil. For each case in order it prints `ok LABEL`
+  ;; or `no LABEL`, then `| TEXT` lines about that case. It exits with 1 when a case failed, else with 0.
+  (def judge ((labels (list str)) (e End)) -> (list str)
+    (let* ((bad (labels-of "no " (end-lines e) nil)) (rest (compare labels (labels-of "" (end-lines e) nil))))
+      (tagged "failed: " bad
+        (cond
+          ((not (equal (end-why e) "")) (cons (end-why e) rest))
+          ((not (fx= (end-rc e) (if (null bad) 0 1))) (cons (cat "exit code " (str (end-rc e))) rest))
+          (t rest))))))
