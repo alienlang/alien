@@ -337,9 +337,9 @@
          "export async function boot(){ return new AlienWebHost(); }\n"
          "if(meta(\"alien-wasm\"))boot().catch((e)=>console.error(e));\n"))
 
-  ;; Assert whitespace byte `ws` before a regex brace falls back fail-closed while fallback mangler still renames useCodec.
+  ;; Assert whitespace byte `ws` before a regex brace falls back fail-closed and the desynced brace slashes decline all renaming.
   (def need-ws-regex-fb ((ws str) (host str) (msg str)) -> i64
     (let ((fb (slim-with (cat "function f() {\n  const r =" ws "/{/;\n}\nfunction myGlob() { return 2; }\nfunction g() {\n  const r =" ws "/}/;\n}\n" (slim-gest)) (slim-rec) host)))
       (need-slim-fb fb msg)
-      (need (not (s/contains fb "useCodec")) "slim fallback mangler must preserve regex state across FF/VT/NBSP so downstream imports stay renamed")
+      (need (and (s/contains fb "function useCodec(v)") (s/contains fb "function gestOk(x)") (not (s/contains fb "function $"))) "slim fallback mangler must decline every rename across FF/VT/NBSP regex braces")
       0)))

@@ -52,5 +52,6 @@
   (test-template-and-hazard-regressions)
   (test-lex-window-pins)
   (test-update-bit-and-opt-member)
+  (test-mangle-fail-closed-regressions)
   (print "[PASS] test_web_bundle: constant folding, root-preserving tree-shaking, ASI-safe JS/CSS minifier & fail-closed gates PASS")
   0)

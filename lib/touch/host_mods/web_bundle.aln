@@ -305,8 +305,8 @@
                (cond
                  ((fx= nxt 47) (scan-unsafe-mangle src n (wlex/skip-line-cmt src (fx+ i 2)) cands filt bits bad prev-c kw ctrl-depth after-ctrl tern dstack))
                  ((fx= nxt 42) (scan-unsafe-mangle src n (wlex/skip-blk-cmt src (fx+ i 2)) cands filt bits bad prev-c kw ctrl-depth after-ctrl tern dstack))
-                 ((wlex/kw-regex? prev-c kw after-ctrl)
-                  (scan-unsafe-mangle src n (wlex/scan-regex-end src (fx+ i 1) nil) cands filt bits bad 1 0 ctrl-depth nil tern dstack))
+                 ((or (fx= prev-c 125) (fx= prev-c 2) (wlex/kw-regex? prev-c kw after-ctrl))
+                  (if (or (fx= prev-c 125) (fx= prev-c 2)) cands (scan-unsafe-mangle src n (wlex/scan-regex-end src (fx+ i 1) nil) cands filt bits bad 1 0 ctrl-depth nil tern dstack)))
                  (t (scan-unsafe-mangle src n (fx+ i 1) cands filt bits bad c 0 ctrl-depth nil tern dstack)))))
             (52
              (let ((nxt (byte-or0 src (fx+ i 1) n))
@@ -321,7 +321,7 @@
           ((55 57)
            (scan-unsafe-mangle src n (fx+ i 1) cands filt bits bad c 0 (if (and (fx= c 41) (fx> ctrl-depth 0)) (fx- ctrl-depth 1) ctrl-depth)
                                (and (fx= c 41) (fx= ctrl-depth 1)) (if (null dstack) 0 (fxand (car dstack) 268435455)) (if (null dstack) nil (cdr dstack))))
-          (else (scan-unsafe-mangle src n (fx+ i 1) cands filt bits bad (if (fx< c 128) c 97) 0 ctrl-depth nil tern dstack))))))
+          (else (scan-unsafe-mangle src n (fx+ i 1) cands filt bits bad (if (and (or (fx= c 43) (fx= c 45)) (fx> i 0) (fx= (byte src (fx- i 1)) c)) 2 (if (fx< c 128) c 97)) 0 ctrl-depth nil tern dstack))))))
   ;; Depth inside a control header after "(": it grows only once a control keyword opened the outermost one.
   (def- paren-depth ((d i64) (kw i64)) -> i64
     (cond ((fx> d 0) (fx+ d 1)) ((wlex/kw-ctrl? kw) 1) (t 0)))
@@ -406,8 +406,8 @@
                ((or (fx= nxt 47) (fx= nxt 42))
                 (rename-idents-lex src n (if (fx= nxt 47) (wlex/skip-line-cmt src (fx+ i 2)) (wlex/skip-blk-cmt src (fx+ i 2))) from rmap filt
                                    prev-c kw ctrl-depth after-ctrl sb))
-               ((wlex/kw-regex? prev-c kw after-ctrl)
-                (rename-idents-lex src n (wlex/scan-regex-end src (fx+ i 1) nil) from rmap filt 1 0 ctrl-depth nil sb))
+               ((or (fx= prev-c 125) (fx= prev-c 2) (wlex/kw-regex? prev-c kw after-ctrl))
+                (if (or (fx= prev-c 125) (fx= prev-c 2)) src (rename-idents-lex src n (wlex/scan-regex-end src (fx+ i 1) nil) from rmap filt 1 0 ctrl-depth nil sb)))
                (t (rename-idents-lex src n (fx+ i 1) from rmap filt c 0 ctrl-depth nil sb)))))
           (54 (rename-idents-lex src n (fx+ i 1) from rmap filt c 0 (if (fx= c 40) (paren-depth ctrl-depth kw) ctrl-depth) nil sb))
           (55
@@ -416,16 +416,16 @@
           (else
            (let ((w (if (fx< c 128) 0 (wlex/unicode-ws-len src i))))
              (if (fx> w 0) (rename-idents-lex src n (fx+ i w) from rmap filt prev-c kw ctrl-depth after-ctrl sb)
-               (rename-idents-lex src n (fx+ i 1) from rmap filt (if (fx< c 128) c 97) 0 ctrl-depth nil sb))))))))
+               (rename-idents-lex src n (fx+ i 1) from rmap filt (if (and (or (fx= c 43) (fx= c 45)) (fx> i 0) (fx= (byte src (fx- i 1)) c)) 2 (if (fx< c 128) c 97)) 0 ctrl-depth nil sb))))))))
   ;; Strip only original ES `import ...` statements (provenance-exact, never matching user `const {...}=_p;` code).
   (def- strip-es-import-lines ((lines (list str)) (in-tmpl bool) (acc (list str))) -> (list str)
     (if (null lines) (reverse acc)
       (let* ((raw (car lines)) (nxt-t (tmpl-after raw in-tmpl)))
         (strip-es-import-lines (cdr lines) nxt-t
           (if (and (not in-tmpl) (str-starts-with (str-trim raw) "import ")) acc (cons raw acc))))))
-  ;; Mangle safe internal slim-bundle exports to short 2-char aliases while preserving public and unsafe names.
+  ;; Mangle safe internal slim exports to 2-char aliases, preserving public and unsafe names. A non-comment '/' after '}' or sentinel 2 ('++'/'--', including contiguous triples like '+++'), or any whole-word 'eval' or raw '\u{'/'\u006'/'\u0076' escape (even in strings/comments), declines all renaming.
   (def- mangle-slim-internal ((js str) (user-bodies str) (cands (list str)) (bad0 (map str bool))) -> str
-    (if (null cands) js
+    (if (or (null cands) (contains-word? user-bodies "eval" 0) (str-contains user-bodies "\\u{") (str-contains user-bodies "\\u006") (str-contains user-bodies "\\u0076")) js
       (let* ((cset (list-to-set cands (map)))
              (bad (scan-unsafe-mangle user-bodies (len user-bodies) 0 cset (wlex/name-filter cands) (first-byte-bits cands 0) bad0 0 0 0 nil 0 nil))
              (rmap (build-mangle-map (reverse cands) bad (used-aliases js 0 36 (used-aliases js 0 95 (map))) 0 (map))))
