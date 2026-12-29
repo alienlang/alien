@@ -100,6 +100,20 @@
   (reject (rt/verb-dispatch reg st "NPY_INFO" (list path)) code (cat label " (info)"))
   (reject (rt/verb-dispatch reg st "NPY_LOAD" (list path)) code (cat label " (load)")))
 
+;; Like bad-npy, but pins the exact error message as the caller-visible diagnostic too.
+;; resp is checked err before its message is read, so an accepted file fails on the guard.
+(def- bad-npy-detail ((reg rt/VerbRegistry) (st rt/RtState) (path str) (wire str) (code str) (want str) (label str)) -> i64 (!ffi !dyn !fs)
+  (write-file path wire)
+  (let ((info (rt/verb-dispatch reg st "NPY_INFO" (list path))) (load (rt/verb-dispatch reg st "NPY_LOAD" (list path))))
+    (if (eq (car info) 'err)
+      (progn (check code (rt/rterr-code (cdr info)) (cat label " (info)"))
+             (check want (rt/rterr-msg (cdr info)) (cat label " (info detail)")))
+      (error (cat label " (info): unexpectedly accepted")))
+    (if (eq (car load) 'err)
+      (progn (check code (rt/rterr-code (cdr load)) (cat label " (load)"))
+             (check want (rt/rterr-msg (cdr load)) (cat label " (load detail)")))
+      (error (cat label " (load): unexpectedly accepted")))))
+
 ;; Verify independent legacy headers and malformed metadata/payload boundaries.
 (def- test-headers ((reg rt/VerbRegistry) (st rt/RtState) (path str)) -> i64 (!ffi !dyn !fs)
   (let* ((good (npy-fixture "{\"shape\": (1,), \"descr\": '|u1', \"fortran_order\": False}" "a" 1 16))
@@ -123,6 +137,13 @@
              "ERR_FORMAT" "duplicate descr")
     (bad-npy reg st path (cat (sub good 0 (fx- n 2)) " a") "ERR_FORMAT" "missing header newline")
     (bad-npy reg st path (npy-fixture (dict-text "|u1" "False" "(1,)") "a" 4 64) "ERR_FORMAT" "unsupported major NPY version")
+    (write-file path (npy-header-size (dict-text "|u1" "False" "(1,)") "a" 2 1048576))
+    (check-tensor! st (need (rt/verb-dispatch reg st "NPY_LOAD" (list path)) "header at limit") (rt/DT-U8) (list 1) "a")
+    (bad-npy-detail reg st path (npy-header-size (dict-text "|u1" "False" "(1,)") "a" 2 1048577) "ERR_FORMAT" "invalid NPY header length" "header past limit")
+    (bad-npy-detail reg st path (npy-fixture (dict-text "|u1" "False" "(1152921504606846975,)") "" 2 64) "ERR_FORMAT" "NPY payload size mismatch" "max limit shape gives payload mismatch not shape error")
+    (bad-npy-detail reg st path (sub good 0 (fx- n 1)) "ERR_FORMAT" "NPY payload size mismatch" "payload mismatch detail")
+    (bad-npy-detail reg st path (npy-fixture (dict-text "|u1" "False" "(-1,)") "" 1 64) "ERR_SHAPE" "invalid NPY shape tuple" "shape tuple detail")
+    (bad-npy-detail reg st path (npy-fixture (dict-text "|O" "False" "()") "" 1 64) "ERR_DTYPE" "unsupported NPY descriptor or byte order" "descriptor detail")
     (let ((wire (cat (bytes-byte 147) "NUMPY" (bytes-byte 2) (bytes-byte 0) (bytes-u32 0) "abcd")))
       (write-file path wire)
       (let ((resp (rt/verb-dispatch reg st "NPY_INFO" (list path))))
