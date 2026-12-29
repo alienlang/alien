@@ -53,14 +53,61 @@
          (cat "Java native methods " (str fns) " do not match the JNI bridge exports " (str exports)))
         (t ""))))
 
-  ;; Compare the Java declarations with the bridge source. This needs no build tool, so it runs on every host.
-  ;; A renamed and a deleted nativeGlDestroy declaration must both be reported.
+  ;; Strip /* ... */ block comments from Java source text (unclosed comment drops the remainder).
+  (def- strip-block-comments ((src str)) -> str
+    (let ((p (string-find src "/*" 0)))
+      (if (fx< p 0)
+        src
+        (let ((q (string-find src "*/" (fx+ p 2))))
+          (if (fx< q 0)
+            (sub src 0 p)
+            (cat (sub src 0 p) " " (strip-block-comments (sub src (fx+ q 2) (len src)))))))))
+
+  ;; Strip single-line comments beginning with mark from every line.
+  (def- strip-line-comments ((lines (list str)) (mark str) (acc str)) -> str
+    (if (null lines)
+      acc
+      (let* ((ln (car lines))
+             (p (string-find ln mark 0))
+             (clean (if (fx< p 0) ln (sub ln 0 p))))
+        (strip-line-comments (cdr lines) mark (cat acc clean "\n")))))
+
+  ;; Return "" when the comment-stripped AGDL opcode size table and bounds match in both Alien and Java sources.
+  (def- opcode-table-error ((agdl-src str) (java-src str)) -> str
+    (let* ((agdl-code (strip-line-comments (s/split-lines agdl-src) ";" ""))
+           (java-code (strip-line-comments (s/split-lines (strip-block-comments java-src)) "//" ""))
+           (tbl "0x5359750876720"))
+      (cond
+        ((not (s/contains agdl-code (cat "(shr " tbl " (* op 4))")))
+         "ag_agdl_s.aln live code is missing the pinned AGDL opcode size table")
+        ((not (and (s/contains java-code (cat "(" tbl "L >>> (op * 4))"))
+                   (s/contains java-code "* 4")
+                   (s/contains java-code "op > 12")
+                   (s/contains java-code "b > 128")
+                   (s/contains java-code "24 +")))
+         "AlienGamesActivity.java live code opcode size table does not match ag_agdl_cmd_bytes")
+        (t ""))))
+
+  ;; Compare the Java declarations and AGDL opcode size table against the Alien sources. Runs on every host.
+  ;; Renamed or deleted nativeGlDestroy declarations and opcode table drift must all be reported.
   (def check-android-jni () -> bool !fs-ro
     (let* ((java (java-bridge-source))
            (exports (bridge-exports (s/split-lines (read-file "ext/game/android/jni/alien_game_jni.aln")) nil))
+           (agdl-src (read-file "ext/game/native/ag_agdl_s.aln"))
+           (tbl "0x5359750876720")
+           (bad-tbl "0x5359750876730")
            (decl "static native void nativeGlDestroy(long handle);")
-           (err (jni-parity-error java exports)))
+           (err (jni-parity-error java exports))
+           (tbl-err (opcode-table-error agdl-src java))
+           (java-drift (cat "// (" tbl "L >>> (op * 4))\n/* (" tbl "L >>> (op * 4)) */\n"
+                            (s/replace-all java tbl bad-tbl)))
+           (agdl-drift (cat ";; (shr " tbl " (* op 4))\n" (s/replace-all agdl-src tbl bad-tbl))))
       (chk (equal err "") err)
+      (chk (equal tbl-err "") tbl-err)
+      (chk (not (equal (opcode-table-error agdl-src java-drift) ""))
+           "the opcode table check must reject Java table drift even when the old expression stays in comments")
+      (chk (not (equal (opcode-table-error agdl-drift java) ""))
+           "the opcode table check must reject Alien table drift even when the old expression stays in comments")
       (chk (s/contains (jni-parity-error (s/replace-all java decl "static native void nativeGlDispose(long handle);") exports)
                        "do not match")
            "the JNI parity check must report a renamed nativeGlDestroy")
