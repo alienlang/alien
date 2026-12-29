@@ -650,7 +650,7 @@
          (if (null ccs)
            0
            (run "Touch ABI layouts and live declarations, with negative controls"
-             (append (list "build/alien-run" "--lib-dir" "lib" "tests/touch/c11/touch_abi_check.aln") ccs)))
+             (append (list "build/alien-run" "--lib-dir" "lib" "--lib-dir" "tests/touch" "tests/touch/c11/touch_abi_check.aln") ccs)))
          (if (null gcc)
            (progn (print "[SKIP] C11 -Werror gcc: gcc not found") 0)
            (+ (warning-loop gcc nil (warning-units) obj 0)

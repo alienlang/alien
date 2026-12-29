@@ -112,12 +112,25 @@
         (check-byte (+ f 1))
         (error (cat "layout flags: byte " (str f)))))))
 
+;; Emit all host helper bodies, including the hosted memory path, under both compilers.
+(def- check-object ((cc str) (flags (list str))) -> i64 !exec
+  (progn
+    (inspect cc "host header object"
+      (append flags (list "-O2" "-Dstatic=" "-Dinline=" "-include" "ext/touch/core/am_aot_rt.h"
+                          "-x" "c" "-c" "/dev/null" "-o" "/dev/null")) "")
+    (inspect cc "freestanding host header object"
+      (append flags (list "-O2" "-ffreestanding" "-DAM_NO_HOST_ALLOC" "-Dstatic=" "-Dinline="
+                          "-include" "ext/touch/core/am_aot_rt.h" "-x" "c" "-c" "/dev/null" "-o" "/dev/null")) "")
+    0))
+
 ;; Pin the surviving C ABI and test layout flags through the shipped Pure Alien implementation.
 (def xa-cli-main () -> i64 (!io !exec !fs-ro)
   (let ((args (cdr (sys-argv))))
     (if (not (= (len args) 1)) (error "usage: str_prefix_header.aln CLANG"))
     (if (not (equal (header-facts (car args)) '("7" "1" "9" "17" "1" "60" "59" "1")))
       (error "AmVal or AmLayoutStyle C ABI facts changed"))
+    (check-object (car args) (list "-fsanitize=undefined" "-fsanitize-trap=undefined"))
+    (check-object "gcc" nil)
     (check-byte 0)
     (print "[PASS] header facts and shipped layout flags: all 256 bytes")
     0))

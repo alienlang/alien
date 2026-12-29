@@ -89,7 +89,7 @@
          (bridge (abi/objects nil (host-target) dir))
          (threaded (abi/objects (list "pthread") (host-target) dir))
          (rc (run-stages
-               (list (list "./build/alien-run" "--lib-dir" "lib" "tests/touch/c11/touch_abi_check.aln" "--facts" cc)
+               (list (list "./build/alien-run" "--lib-dir" "lib" "--lib-dir" "tests/touch" "tests/touch/c11/touch_abi_check.aln" "--facts" cc)
                      (leaf-build "lib/touch/am_core_leaf_s.aln" core-o)
                      (leaf-build "lib/touch/am_core_aot_leaf_s.aln" aot-o)
                      (leaf-build "lib/touch/am_core_reload_leaf_s.aln" rl-o)
