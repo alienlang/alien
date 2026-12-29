@@ -45,6 +45,12 @@
     (if (null (cdr ps)) cur (cat "(+ " cur " " (bit-label-loop (cdr ps)) ")"))))
 ;; Build "r=<bitmask>" label expression.
 (def- bit-label ((ps (list (pair str str)))) -> str (cat "(str-cat \"r=\" (int->str " (bit-label-loop ps) "))"))
+;; Build bitmask sum expression using direct (if <cond> <val> 0) so <cond> lowers in condition position.
+(def- cond-bit-label-loop ((ps (list (pair str str)))) -> str
+  (let ((cur (cat "(if " (car (car ps)) " " (cdr (car ps)) " 0)")))
+    (if (null (cdr ps)) cur (cat "(+ " cur " " (cond-bit-label-loop (cdr ps)) ")"))))
+(def- cond-bit-label ((ps (list (pair str str)))) -> str
+  (cat "(str-cat \"r=\" (int->str " (cond-bit-label-loop ps) "))"))
 
 ;; Build canonical adversarial fixture source wrapping expr on handler-1 tap.
 (def- adv-src ((a str) (b str) (defs str) (expr str)) -> str
@@ -187,6 +193,170 @@
       (make-AdvCase "prefix_prefix_type" "7" "0" defs "(if (str-starts-with? \"7\" a) \"r=Y\" \"r=N\")" 2 -1 "")
       (make-AdvCase "prefix_work_left" "118" "18568" defs work 2 2 "r=118")
       (make-AdvCase "prefix_work_spent" "118" "18768" defs work 2 -5 ""))))
+
+;; Build depth-d nested if/let/and/or expression around leaf string for bool-val-expr-d? boundary checks.
+(def- mk-d219-nested ((d i64) (leaf str)) -> str
+  (if (fx<= d 0) leaf
+    (let ((m (fxmod d 4)))
+      (cond ((fx= m 0) (cat "(if (= a 0) " (mk-d219-nested (fx- d 1) leaf) " false)"))
+            ((fx= m 1) (cat "(let ((z a)) " (mk-d219-nested (fx- d 1) leaf) ")"))
+            ((fx= m 2) (cat "(and (= b 7) " (mk-d219-nested (fx- d 1) leaf) ")"))
+            (t (cat "(or (= b 0) " (mk-d219-nested (fx- d 1) leaf) ")"))))))
+
+;; Build a non-tail sticky-error case where op1 traps with exact AM_ERR_INVALID (-1) and null patch
+;; (am_wasm_step returns only an int32 status code, no error string), while op2 calls am_rt_str_from_int (rt_ok resets *err).
+(def- d219-err-case ((name str) (op-expr str)) -> AdvCase
+  (make-AdvCase name "123" "7" "" (cat "(let ((rhs (str-cat (State-label s) \"\"))) " op-expr ")") 2 -1 ""))
+
+;; Differential VM-vs-Wasm32-AOT cases for D200 Low #1: bool/cond/val logic, tag preds,
+;; bool-val-expr-d? boundaries, non-tail sticky error checks, and scratch-local classes.
+(def- adv-cases-d219 () -> (list AdvCase)
+  (let* ((bool-defs (cat "(def- bit ((c bool) (v i64)) -> i64 (if c v 0))\n"
+                         "(def- dyn-nil ((k i64)) (if (= k 0) nil k))\n"
+                         "(def- dyn-false ((k i64)) (if (= k 0) false k))\n"
+                         "(def- dyn-zero ((k i64)) -> i64 (- k k))\n"
+                         "(def- dyn-empty ((k i64) (s str)) -> str (if (= k 0) \"\" s))\n"
+                         "(def- dyn-int ((k i64)) -> i64 (+ k 42))\n"
+                         "(def- dyn-bool ((k i64)) -> bool (= k 0))\n"))
+         (tag-defs (cat bool-defs "(struct Pt (x i64) (y i64))\n"
+                        "(def- pick-st ((k i64)) (if (= k 0) (make-Pt 1 2) (vec 1 2)))\n"
+                        "(def- pick-vc ((k i64)) (if (= k 0) (vec 1 2) (make-Pt 1 2)))\n"
+                        "(def- pick-pr ((k i64)) (if (= k 0) (cons 1 2) (vec 1 2)))\n"
+                        "(def- pick-sr ((k i64) (s str)) (if (= k 0) s 0))\n"
+                        "(def- pick-in ((k i64)) (if (= k 0) 0 nil))\n"
+                        "(def- pick-nl ((k i64)) (if (= k 0) nil 0))\n"))
+         (sc-defs (cat "(struct S6 (f0 i64) (f1 i64) (f2 i64) (f3 i64) (f4 i64) (f5 i64))\n"
+                       "(struct S7 (f0 i64) (f1 i64) (f2 i64) (f3 i64) (f4 i64) (f5 i64) (f6 i64))\n"
+                       "(def- leaf0 ((x i64)) -> i64 (+ x 5))\n"
+                       "(def- divp2 ((x i64)) -> i64 (/ x 8))\n"
+                       "(def- mk-s6 ((x i64)) -> S6 (make-S6 x (+ x 1) (+ x 2) (+ x 3) (+ x 4) (+ x 5)))\n"
+                       "(def- mk-s7 ((x i64)) -> S7 (make-S7 x (+ x 1) (+ x 2) (+ x 3) (+ x 4) (+ x 5) (+ x 6)))\n"
+                       "(def- my-vslice ((v (vec i64)) (lo i64) (hi i64)) -> (vec i64) (vec-slice v lo hi))\n"
+                       "(def- my-sslice ((s str) (lo i64) (hi i64)) -> str (str-slice-bytes s lo hi))\n"
+                       "(def- mk-v9 ((x i64)) -> (vec i64) (vec x (+ x 1) (+ x 2) (+ x 3) (+ x 4) (+ x 5) (+ x 6) (+ x 7) (+ x 8)))\n"))
+         (d1b (mk-d219-nested 1 "(dyn-bool a)"))
+         (d6b (mk-d219-nested 6 "(dyn-bool a)"))
+         (d12b (mk-d219-nested 12 "(dyn-bool a)"))
+         (d6c (mk-d219-nested 6 "(= a 0)"))
+         (d7c (mk-d219-nested 7 "(= a 0)"))
+         (d1i (mk-d219-nested 1 "(dyn-int a)"))
+         (d6i (mk-d219-nested 6 "(dyn-int a)"))
+         (d7i (mk-d219-nested 7 "(dyn-int a)"))
+         (d12i (mk-d219-nested 12 "(dyn-int a)")))
+    (list
+      (make-AdvCase "d219_or_cond_logic" "0" "7" bool-defs
+        (cat "(let ((nl (dyn-nil a)) (fl (dyn-false a)) (z (dyn-zero a)) (em (dyn-empty a (State-label s))) "
+             "(n (dyn-int a)) (bt (dyn-bool a)) (bf (dyn-bool b))) "
+             (cond-bit-label (list
+               (cons "(or bt nl)" "1") (cons "(or nl bt)" "2") (cons "(or nl n)" "4")
+               (cons "(or z nl)" "8") (cons "(or em nl)" "16") (cons "(or fl z)" "32")
+               (cons "(not (or nl fl nl))" "64") (cons "(or nl fl bt)" "128")
+               (cons "(or n (/ 1 0))" "256") (cons "(not (or bf nl fl))" "512"))) ")")
+        2 2 "r=1023")
+      (make-AdvCase "d219_and_not_cond_logic" "0" "7" bool-defs
+        (cat "(let ((nl (dyn-nil a)) (fl (dyn-false a)) (z (dyn-zero a)) (em (dyn-empty a (State-label s))) "
+             "(n (dyn-int a)) (bt (dyn-bool a)) (bf (dyn-bool b))) "
+             (cond-bit-label (list
+               (cons "(and bt bt)" "1") (cons "(not (and nl bt))" "2") (cons "(and z em)" "4")
+               (cons "(not (and fl bt))" "8") (cons "(not (and n nl bt))" "16")
+               (cons "(and bt z em)" "32") (cons "(not (and fl (/ 1 0)))" "64")
+               (cons "(not nl)" "128") (cons "(not fl)" "256") (cons "(not (not z))" "512")
+               (cons "(not (not em))" "1024") (cons "(not (not n))" "2048")
+               (cons "(not (not bt))" "4096") (cons "(not (not (not bf)))" "8192")
+               (cons "(not (not (not (not nil))))" "16384"))) ")")
+        2 2 "r=16383")
+      (make-AdvCase "d219_or_val_logic" "0" "7" bool-defs
+        (cat "(let ((nl (dyn-nil a)) (fl (dyn-false a)) (z (dyn-zero a)) (em (dyn-empty a (State-label s))) "
+             "(n (dyn-int a)) (bt (dyn-bool a)) (bf (dyn-bool b))) "
+             (bit-label (list
+               (cons "(and (= (or z 99) 0) (not (= (or z 99) t)))" "1")
+               (cons "(str-eq (or em \"fb\") \"\")" "2")
+               (cons "(= (or nl 42) 42)" "4")
+               (cons "(= (or fl 42) 42)" "8")
+               (cons "(and (= (or nl fl) false) (not (nilp (or nl fl))))" "16")
+               (cons "(nilp (or fl nl))" "32")
+               (cons "(and (= (or n 99) 42) (not (= (or n 99) t)))" "64")
+               (cons "(and (= (or bt 99) t) (= (or bf 99) 99))" "128")
+               (cons "(= (or n (/ 1 0)) 42)" "256"))) ")")
+        2 2 "r=511")
+      (make-AdvCase "d219_and_not_val_logic" "0" "7" bool-defs
+        (cat "(let ((nl (dyn-nil a)) (fl (dyn-false a)) (z (dyn-zero a)) (em (dyn-empty a (State-label s))) "
+             "(n (dyn-int a)) (bt (dyn-bool a)) (bf (dyn-bool b))) "
+             (bit-label (list
+               (cons "(= (and z 42) 42)" "1")
+               (cons "(str-eq (and em \"ok\") \"ok\")" "2")
+               (cons "(nilp (and nl 42))" "4")
+               (cons "(and (= (and fl 42) false) (not (nilp (and fl 42))))" "8")
+               (cons "(nilp (and n nl 99))" "16")
+               (cons "(= (and n z 99) 99)" "32")
+               (cons "(and (= (and bt 42) 42) (= (and bf 42) false))" "64")
+               (cons "(and (= (not nl) t) (= (not fl) t) (= (not z) false) (= (not em) false) (= (not n) false) (= (not bt) false))" "128")
+               (cons "(and (= (not (not nl)) false) (= (not (not fl)) false) (= (not (not z)) t) (= (not (not em)) t) (= (not (not n)) t) (= (not (not bt)) t))" "256")
+               (cons "(nilp (and nl (/ 1 0)))" "512"))) ")")
+        2 2 "r=1023")
+      (make-AdvCase "d219_tag_preds_cond" "0" "0" tag-defs
+        (cat "(let ((st (pick-st a)) (vc (pick-vc a)) (pr (pick-pr a)) "
+             "(sr (pick-sr a (State-label s))) (in (pick-in a)) (nl (pick-nl a))) "
+             (cond-bit-label (list
+               (cons "(structp st)" "1") (cons "(not (vecp st))" "2") (cons "(not (pairp st))" "4")
+               (cons "(vecp vc)" "8") (cons "(not (structp vc))" "16")
+               (cons "(pairp pr)" "32") (cons "(not (structp pr))" "64")
+               (cons "(strp sr)" "128") (cons "(not (structp sr))" "256")
+               (cons "(intp in)" "512") (cons "(not (nilp in))" "1024")
+               (cons "(nilp nl)" "2048") (cons "(not (structp nl))" "4096")
+               (cons "(and (= (structp st) t) (= (structp vc) false) (= (vecp vc) t))" "8192"))) ")")
+        2 2 "r=16383")
+      (make-AdvCase "d219_bool_val_expr_depth" "0" "7" bool-defs
+        (bit-label (list
+          (cons (cat "(if " d1b " t false)") "1")
+          (cons (cat "(if " d6b " t false)") "2")
+          (cons (cat "(if " d12b " t false)") "4")
+          (cons (cat "(if " d1i " t false)") "8")
+          (cons (cat "(if " d6i " t false)") "16")
+          (cons (cat "(if " d7i " t false)") "32")
+          (cons (cat "(if " d12i " t false)") "64")
+          (cons "(if (if (= a 0) (dyn-int a) false) t false)" "128")
+          (cons "(if (let ((x (dyn-int a))) x) t false)" "256")
+          (cons "(= (and (if (= a 0) (dyn-int a) false) 99) 99)" "512")
+          (cons "(= (and (let ((x (dyn-zero a))) x) 99) 99)" "1024")
+          (cons "(= (or (if (= a 0) (dyn-int a) false) 99) 42)" "2048")
+          (cons "(= (or (let ((x (dyn-int a))) x) 99) 42)" "4096")
+          (cons "(= (and (and (dyn-bool a) (dyn-int a)) 99) 99)" "8192")
+          (cons "(= (or (or (dyn-bool b) (dyn-int a)) 99) 42)" "16384")
+          (cons (cat "(= (and " d12i " 99) 99)") "32768")
+          (cons (cat "(if " d6c " t false)") "65536")
+          (cons (cat "(if " d7c " t false)") "131072")
+          (cons (cat "(= (and " d6c " 99) 99)") "262144")
+          (cons (cat "(= (and " d7c " 99) 99)") "524288")))
+        2 2 "r=1048575")
+      (make-AdvCase "d219_bool_val_expr_depth_false" "1" "1" bool-defs
+        (bit-label (list
+          (cons (cat "(if " d6c " false t)") "1")
+          (cons (cat "(if " d7c " false t)") "2")
+          (cons (cat "(= (and " d6c " 99) false)") "4")
+          (cons (cat "(= (and " d7c " 99) false)") "8")
+          (cons (cat "(= (or " d6c " 99) 99)") "16")
+          (cons (cat "(= (or " d7c " 99) 99)") "32")))
+        2 2 "r=63")
+      (d219-err-case "d219_err_eq_val_cstr" "(progn (str-eq a \"x\") (str-cat \"r=\" (int->str b)))")
+      (d219-err-case "d219_err_eq_val_dyn" "(progn (str-eq a rhs) (str-cat \"r=\" (int->str b)))")
+      (d219-err-case "d219_err_eq_cond_cstr" "(if (str-eq a \"x\") \"r=Y\" (str-cat \"r=\" (int->str b)))")
+      (d219-err-case "d219_err_eq_cond_dyn" "(if (str-eq a rhs) \"r=Y\" (str-cat \"r=\" (int->str b)))")
+      (d219-err-case "d219_err_byte_len" "(progn (str-byte-len a) (str-cat \"r=\" (int->str b)))")
+      (d219-err-case "d219_err_codepoints" "(progn (str-codepoints a) (str-cat \"r=\" (int->str b)))")
+      (d219-err-case "d219_err_vec_len" "(progn (vec-len a) (str-cat \"r=\" (int->str b)))")
+      (d219-err-case "d219_err_slice" "(progn (str-slice-bytes a 0 1) (str-cat \"r=\" (int->str b)))")
+      (d219-err-case "d219_err_tag_of" "(progn (ev-kind a) (str-cat \"r=\" (int->str b)))")
+      (make-AdvCase "d219_scratch_classes" "17" "1" sc-defs
+        (cat "(let* ((l0 (leaf0 a)) (dp (divp2 a)) (s6 (mk-s6 a)) (s7 (mk-s7 a)) "
+             "(v9 (mk-v9 a)) (vs (my-vslice v9 2 6)) (ss (my-sslice (State-label s) 1 4))) "
+             "(str-cat (str-cat \"r=\" ss) (str-cat \"/\" (int->str "
+             "(+ (+ l0 dp) (+ (+ (S6-f0 s6) (S6-f5 s6)) "
+             "(+ (+ (S7-f0 s7) (+ (S7-f3 s7) (S7-f6 s7))) "
+             "(+ (vec-len vs) (+ (vec-get vs 0) (vec-get vs 3))))))))))")
+        2 2 "r=ead/168")
+      (make-AdvCase "d219_vec_slice_err" "1" "2" sc-defs
+        "(let ((v (vec 10 20 30))) (progn (my-vslice v b a) (str-cat \"r=\" (int->str b))))" 2 -1 ""))))
 
 ;; Build Layout v2 dynamic pack-layout-flags fixture source.
 (def- lv2-src ((next-bad str)) -> str
@@ -363,7 +533,7 @@
 (def- run-suite ((node-bin str) (art-dir str)) -> i64 (!io !fs !fs-ro !exec !try)
   (sh/with-temp-dir "touch-wasm32-aot-adv"
     (lambda ((dir str)) -> i64
-      (let* ((adv-all (append (adv-cases-a) (append (adv-cases-b) (adv-cases-prefix)))) (adv-cmds (compile-adv-cmds dir adv-all nil))
+      (let* ((adv-all (append (adv-cases-a) (append (adv-cases-b) (append (adv-cases-prefix) (adv-cases-d219))))) (adv-cmds (compile-adv-cmds dir adv-all nil))
              (_ (verify-cli-emitters dir art-dir))
              (live-defs "(def- count-chars ((s str)) -> i64 (str-codepoints s))")
              (dead-pfx (cat dir "/dead")) (live-pfx (cat dir "/live")) (fz-pfx (cat dir "/fuel_zero")) (tf-pfx (cat dir "/w19d_tail_fuel1"))
