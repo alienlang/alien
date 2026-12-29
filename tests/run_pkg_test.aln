@@ -6840,6 +6840,14 @@
     ;; the hostile + mutation-fuzz suite with live Go/Node oracles in every mode and on AArch64, and http2_checked
     ;; conformance on x86-64, AArch64, and Wasm32 compact.
     (sec "http2" '((rat run-pdf-compiles ("http.hpack_huff" "http.hpack" "http.http2_frame" "http.http2_fields" "http.http2" "websocket"))
+      (ra run-modes "http2 hostile header lockout, SETTINGS role and flow-control boundaries"
+        "tests/stdlib/net/http2/hardening_test.aln" strict "ALL_TESTS_PASSED HTTP2_HARDENING_OK" all)
+      (rat run-pure-a64 "http2_hardening" "tests/stdlib/net/http2/hardening_test.aln")
+      (rat run-pure-wasm32-compact "http2_hardening" "tests/stdlib/net/http2/hardening_test.aln")
+      (r run-marker-check "http2 connection feed -O2 --fail-on-opt-fallback"
+        (alien "-O2" "--check-only" "--strict-types" "--caps" "io" "--lib-dir" "lib"
+          "--file" "bench/h2_ws/conn_driver.aln" "--fail-on-opt-fallback"
+          "--opt-notes-fn" "http.http2/feed-loop,http.http2/on-frame-open") nil nil)
       (ra run-opt-fallback-dual "http.hpack_huff" "lib/http/hpack_huff.aln")
       (ra run-opt-fallback-dual "http.hpack" "lib/http/hpack.aln")
       (ra run-opt-fallback-dual "h2_ws_test" "tests/stdlib/net/h2_ws_test.aln")
