@@ -925,6 +925,8 @@
     (must! (fx= (patch-raw pu (make-psize 1 4 6 (fx+ dm 1)) b huge d huge) -1) "unpatchify huge patch must fail")
     (must! (fx= (patch-raw pf (make-psize 1 0 6 (fx+ dm 1)) b huge d huge) -1) "patchify huge patch empty must fail")
     (must! (fx= (patch-raw pu (make-psize 0 4 6 (fx+ dm 1)) b huge d huge) -1) "unpatchify huge patch empty must fail")
+    (must! (fx= (patch-raw pf (make-psize 0 dm 0 2) b huge d huge) 0) "patchify h at limit empty must pass")
+    (must! (fx= (patch-raw pu (make-psize 0 dm 0 2) b huge d huge) 0) "unpatchify h at limit empty must pass")
     ;; Empty images return 0 cleanly with valid pointers, and still reject null/negative lengths.
     (must! (fx= (resize-raw a (make-rsize 0 5 5 4 6) b 0 d 0 k 42) 0) "resize c=0 must return 0")
     (must! (fx= (resize-raw a (make-rsize 1 0 5 0 6) b 0 d 0 k 42) 0) "resize h=0 empty must return 0")
