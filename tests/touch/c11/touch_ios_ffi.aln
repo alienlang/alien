@@ -102,7 +102,7 @@
   (extern-c r-ios-mgen "am_ios_host_measure_env_gen" ((h c-ptr)) -> u32)
   (extern-c r-ios-root-id "am_ios_host_root_id" ((h c-ptr)) -> u32)
   (extern-c r-ios-live-count "am_ios_host_live_count" ((h c-ptr)) -> u32)
-  (extern-c r-https-url-valid "am_t_https_url_valid" ((s c-ptr) (n u64)) -> i32)
+  (extern-c r-https-url-valid "am_https_url_valid" ((s c-ptr) (n i64)) -> i64)
   (extern-c r-validate-native-svc-json "am_t_validate_native_svc_json"
     ((svc c-ptr) (js c-ptr) (n u64) (out c-ptr)) -> i32)
 
