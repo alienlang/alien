@@ -935,11 +935,13 @@
 
 ;; Checks the lane helpers of the Makefile alone, in the empty directory $1 for the checkout $2. A stand-in or an
 ;; overridden helper sends the signal at the exact place, so no case depends on timing. Each case prints what the shell
-;; wrote, its status, whether its background processes ended and how many files it left.
+;; wrote, its status, whether its background processes ended and how many files it left. The cases run in bash, because
+;; /bin/sh is bash on macOS, the only system that uses the helpers. An sh that refuses `set -m` without a terminal, such
+;; as the one of Ubuntu 24.04, would start no process group for a lane.
 (def- mh-lane-helper-shell () -> str
   (cat "set -eu; d=$1; mkdir -p \"$d/tmp\" \"$d/bin\"; export TMPDIR=\"$d/tmp\" LANES_GRACE=1; unset GITHUB_ACTIONS; "
        "make -s -C \"$2\" HOST_OS=Darwin HOST_ARCH=arm64 lanes-sh > \"$d/sh\"; printf '%s\\n' '#!/bin/sh' 'exit 1' > \"$d/bin/ps\"; chmod 755 \"$d/bin/ps\"; "
-       "t() { : > \"$d/pids\"; rc=0; sh -euc \"$(cat \"$d/sh\"); $2\" _ \"$d/pids\" > \"$d/out\" 2>&1 || rc=$?; echo \"$1: rc=$rc files=$(ls \"$d/tmp\" | wc -l | tr -d ' ')\"; "
+       "t() { : > \"$d/pids\"; rc=0; bash --posix -euc \"$(cat \"$d/sh\"); $2\" _ \"$d/pids\" > \"$d/out\" 2>&1 || rc=$?; echo \"$1: rc=$rc files=$(ls \"$d/tmp\" | wc -l | tr -d ' ')\"; "
        "grep -v 'Killed\\|Terminated' \"$d/out\" || :; for q in $(cat \"$d/pids\"); do case $(ps -o stat= -p \"$q\") in ''|Z*) echo ended;; *) echo alive; kill -9 \"$q\";; esac; done; }; "
        "hang='echo partial; sleep 300 & echo $! >> \"$0\"; wait'; export hang; "
        ;; The signal arrives after the lane started and before its process id is noted.
@@ -1048,9 +1050,10 @@
              (s0a (mh-stand-ins (cat tmp "/stages") (mh-common tmp (list 0 0 0) macos) macos
                     "Darwin compiler stages: one compile only on equal bytes of the object and the binary it came from, else three"
                     (mh-stage-shell) (mh-stage-want)))
-             (s0 (mh-stand-ins (cat tmp "/helpers") s0a macos
-                    "lane helpers: a signal at any point loses no lane and no log, and a lane leaves no process behind"
-                    (mh-lane-helper-shell) (mh-lane-helper-want)))
+             (lh "lane helpers: a signal at any point loses no lane and no log, and a lane leaves no process behind")
+             (s0 (if (and (not macos) (null (sh/which "bash")))
+                   (tally3-skip-reason s0a lh "bash not found")
+                   (mh-stand-ins (cat tmp "/helpers") s0a macos lh (mh-lane-helper-shell) (mh-lane-helper-want))))
              (s1 (mh-stand-ins (cat tmp "/lanes") s0 macos
                     "test-darwin-full runs every check once, keeps each status and log, and ends all of them on a cancel"
                     (mh-lane-shell) (mh-lane-want)))
