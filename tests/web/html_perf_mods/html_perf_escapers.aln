@@ -1,0 +1,188 @@
+;;; Escaper, word and URL gate equivalence groups.
+
+(module html_perf_mods.html_perf_escapers
+  (import web.html :as wh)
+  (import web.html_escape :as whe)
+  (import web_unit_helpers :only (chk))
+  (import html_perf_mods.html_perf_kit :only (all-bytes bs filler rand-str ref-attr ref-href ref-text rep-str utf8-sample))
+  (export edge-cases url-cases random-cases test-escapers
+          test-escaper-words test-attr-linear-scaling test-url-schemes test-urls)
+
+
+  ;; Hand-picked edge cases: empty, every special alone/doubled/alternating, UTF-8, controls, XSS payloads, long spans.
+  (def edge-cases () -> (list str)
+    (list "" "&" "<" ">" "\"" "'" "&&" "<<>>" "a&b<c>d\"e'f" "&<>\"'" "x&y" "&x" "x&"
+          "plain ascii text" (utf8-sample) "tab\tnew\nline\rcr" (cat "del" (bs (list 127)) "byte")
+          "<script>alert(1)</script>" "\"><img src=x onerror=alert(1)>" "'-alert(1)-'" "</title><script>x</script>"
+          "javascript:alert(1)" "java\tscript:alert(1)" "JaVaScRiPt:alert(1)" "data:text/html,<b>x</b>"
+          "User <301> & \"quote\" 'x'" (rep-str "abcdefgh" 1250 (strbuf-new 10000))
+          (rep-str "&<" 500 (strbuf-new 4500)) (cat (rep-str "z" 4095 (strbuf-new 4096)) "&")
+          (cat "<" (rep-str "q" 63 (strbuf-new 64))) (all-bytes 0 (strbuf-new 256))))
+
+  ;; URL edge cases for the href gate.
+  (def url-cases () -> (list str)
+    (list "" "https://example.com/u/1" "HTTPS://EXAMPLE.COM/" "http://x.test/a?b=1&c=<2>" "mailto:a@b.test"
+          "/local/path" "/" "//evil.test/x" "/\\evil.test" "./rel" "../up" "#frag" "?q=1&r='x'"
+          "javascript:alert(1)" "java\tscript:alert(1)" "JAVASCRIPT:alert(1)" " javascript:alert(1)"
+          "data:text/html,x" "vbscript:x" (cat "https://ex.test/" (bs (list 127))) "https://ex.test/a\\b" (cat "https://ex.test/" (bs (list 0)))
+          (cat "https://ex.test/" (utf8-sample)) "https://ex.test/\"onmouseover=x" "https://ex.test/'><svg>" "relative/path"
+          (cat "https://example.com/" (rep-str "abc" 400 (strbuf-new 1200)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 1. Escapers versus the byte-at-a-time references
+  ;; ---------------------------------------------------------------------------
+
+  ;; Every string in xs escapes identically through the fast and reference text/attribute escapers.
+  (def- escapes-match-p ((xs (list str))) -> bool
+    (if (null xs)
+      t
+      (let ((s (car xs)))
+        (and (chk (cat "text-escape: " (wh/html-escape-text s)) (equal (wh/html-escape-text s) (ref-text s)))
+             (chk (cat "attr-escape: " (wh/html-escape-attr s)) (equal (wh/html-escape-attr s) (ref-attr s)))
+             (chk "strbuf-text" (equal (strbuf-to-str (wh/strbuf-push-html-text! (strbuf-new 0) s)) (ref-text s)))
+             (escapes-match-p (cdr xs))))))
+
+  ;; Random strings over a special-heavy alphabet and over all 256 bytes, n strings of growing length.
+  (def random-cases ((i i64) (n i64) (acc (list str))) -> (list str)
+    (if (fx>= i n)
+      acc
+      (random-cases (fx+ i 1) n
+        (cons (rand-str (cat "ab&<>\"' \t" (bs (list 127 195 169)) "z0") (fx+ i 7) (fx* i 3) (strbuf-new 8))
+              (cons (rand-str (all-bytes 0 (strbuf-new 256)) (fx+ i 99) (fx* i 5) (strbuf-new 8)) acc)))))
+
+  ;; Escapers: edge cases plus 400 random strings.
+  (def test-escapers () -> bool
+    (and (escapes-match-p (edge-cases))
+         (escapes-match-p (random-cases 0 200 nil))
+         (chk "clean-identity" (equal (wh/html-escape-text "hello world") "hello world"))
+         (chk "all-five" (equal (wh/html-escape-text "&<>\"'") "&amp;&lt;&gt;&quot;&#x27;"))))
+
+  ;; Strings of every length 0..23 with byte c at every position (and once more at the end), covering each 7-byte
+  ;; word offset, the overlapped tail re-read and the output-word spill of the word-at-a-time escaper.
+  (def- placed-cases ((c str) (n i64) (pos i64) (acc (list str))) -> (list str)
+    (cond
+      ((fx> n 23) acc)
+      ((fx> pos n) (placed-cases c (fx+ n 1) 0 acc))
+      (t
+       (let ((s (cat (filler pos) c (filler (fx- n pos)))))
+         (placed-cases c n (fx+ pos 1) (cons s (cons (cat s c) acc)))))))
+
+  ;; Clean runs of 0..40 bytes between specials, so bulk-copied word runs (3+ clean words) start and end at every
+  ;; alignment and after every pending output-word length.
+  (def- run-cases ((k i64) (acc (list str))) -> (list str)
+    (if (fx> k 40)
+      acc
+      (run-cases (fx+ k 1)
+        (cons (cat "<" (filler k) "&" (filler (fx+ k 3)) "\"")
+              (cons (cat (filler k) "#" (filler k) "'" (filler (fx* k 2)))
+                    (cons (cat "&quot;" (filler k) "#" (rep-str "#" (fxmod k 9) (strbuf-new 8)) (filler k)) acc))))))
+
+  ;; SIMD boundary cases (15/16/17/23/24/25/31/32/33/63/64/65 B) covering UTF-8 skip fallback, NUL, C0, DEL,
+  ;; backslash, "#", and leading/trailing/adjacent HTML specials in all relative orders.
+  (def- simd-boundary-cases () -> (list str)
+    (let ((u8 (rep-str (bs (list 195 169)) 6 (strbuf-new 16)))
+          (del (bs (list 127)))
+          (nul (bs (list 0)))
+          (c0 (bs (list 1 9 31))))
+      (list (cat nul (filler 40)) (cat del (filler 40)) (cat (filler 31) nul) (cat (filler 31) del)
+            (cat (filler 32) nul) (cat (filler 32) del) (cat (filler 63) "<") (cat (filler 64) ">")
+            (cat (filler 65) "&") (cat u8 (filler 32)) (cat u8 (filler 32) nul (filler 8) del)
+            (cat u8 (filler 32) del (filler 8) nul) (cat (filler 20) u8 del "<" c0 u8 (filler 20))
+            (cat (filler 15) "&#<'\"" (filler 15)) (cat (filler 16) "\"'&<>" (filler 16))
+            (cat (filler 24) "<>&\"'" (filler 24)) (cat (filler 32) "####" del "####" c0 "####<" (filler 32))
+            (cat (rep-str "\\" 6 (strbuf-new 8)) (filler 40) del)
+            (cat (rep-str "\\" 6 (strbuf-new 8)) (filler 40) nul))))
+
+  ;; Word-at-a-time and SIMD escaper corner cases: every special, NUL, DEL, and "#" at every position of short
+  ;; strings, clean runs of every length, SIMD boundary spans, and appends after existing builder content.
+  (def test-escaper-words () -> bool
+    (and (escapes-match-p (placed-cases "&" 0 0 nil))
+         (escapes-match-p (placed-cases "<" 0 0 nil))
+         (escapes-match-p (placed-cases ">" 0 0 nil))
+         (escapes-match-p (placed-cases "\"" 0 0 nil))
+         (escapes-match-p (placed-cases "'" 0 0 nil))
+         (escapes-match-p (placed-cases "#" 0 0 nil))
+         (escapes-match-p (placed-cases (bs (list 0)) 0 0 nil))
+         (escapes-match-p (placed-cases (bs (list 127)) 0 0 nil))
+         (escapes-match-p (placed-cases (bs (list 195 169)) 0 0 nil))
+         (escapes-match-p (run-cases 0 nil))
+         (escapes-match-p (simd-boundary-cases))
+         (chk "hash-only" (equal (wh/html-escape-text "########") "########"))
+         (chk "after-prefix"
+              (equal (strbuf-to-str (wh/strbuf-push-html-text! (strbuf-push-str! (strbuf-new 4) "pre:") "a<b"))
+                     "pre:a&lt;b"))))
+
+  ;; Linear-scaling regression for dense DEL (0x7F) and C0 (<= 31) attribute spans (64 KB and 512 KB, plus UTF-8 SWAR fallback).
+  (def test-attr-linear-scaling () -> bool
+    (let* ((a32 "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+           (del-blk (rep-str (cat "a" (bs (list 127))) 32 (strbuf-new 64)))
+           (c0-blk (rep-str (cat "a" (bs (list 1))) 32 (strbuf-new 64)))
+           (alt-blk (rep-str (cat "a" (bs (list 127)) "b" (bs (list 1))) 16 (strbuf-new 64)))
+           (ab32 (rep-str "ab" 16 (strbuf-new 32)))
+           (u8-ch (bs (list 195 169)))
+           (u8-blk (rep-str u8-ch 16 (strbuf-new 32)))
+           (u8-del-blk (rep-str (cat u8-ch (bs (list 127))) 16 (strbuf-new 48)))
+           (u8-c0-blk (rep-str (cat u8-ch (bs (list 1))) 16 (strbuf-new 48)))
+           (del-64k (rep-str del-blk 1024 (strbuf-new 65536)))
+           (del-512k (rep-str del-blk 8192 (strbuf-new 524288)))
+           (c0-64k (rep-str c0-blk 1024 (strbuf-new 65536)))
+           (c0-512k (rep-str c0-blk 8192 (strbuf-new 524288)))
+           (want-32k (rep-str a32 1024 (strbuf-new 32768)))
+           (want-256k (rep-str a32 8192 (strbuf-new 262144)))
+           (u8-del-64k (rep-str u8-del-blk 1366 (strbuf-new 65568)))
+           (u8-c0-64k (rep-str u8-c0-blk 1366 (strbuf-new 65568)))
+           (want-u8 (rep-str u8-blk 1366 (strbuf-new 43712)))
+           (alt-64k (cat (rep-str alt-blk 1024 (strbuf-new 65536)) "<"))
+           (want-alt (cat (rep-str ab32 1024 (strbuf-new 32768)) "&lt;")))
+      (and (chk "attr-del-64k" (equal (wh/html-escape-attr del-64k) want-32k))
+           (chk "attr-del-512k" (equal (wh/html-escape-attr del-512k) want-256k))
+           (chk "sb-attr-del-512k" (equal (strbuf-to-str (wh/strbuf-push-html-attr! (strbuf-new 262144) del-512k)) want-256k))
+           (chk "uid-del-64k" (equal (strbuf-to-str (whe/strbuf-push-user-id! (strbuf-new 32770) del-64k)) (cat "u-" want-32k)))
+           (chk "attr-c0-64k" (equal (wh/html-escape-attr c0-64k) want-32k))
+           (chk "attr-c0-512k" (equal (wh/html-escape-attr c0-512k) want-256k))
+           (chk "sb-attr-c0-512k" (equal (strbuf-to-str (wh/strbuf-push-html-attr! (strbuf-new 262144) c0-512k)) want-256k))
+           (chk "attr-u8-del-64k" (equal (wh/html-escape-attr u8-del-64k) want-u8))
+           (chk "attr-u8-c0-64k" (equal (wh/html-escape-attr u8-c0-64k) want-u8))
+           (chk "attr-alt-special-64k" (equal (wh/html-escape-attr alt-64k) want-alt)))))
+
+  ;; Scheme word compares and SIMD URL boundary checks (UTF-8 skips + DEL/C0/backslash + "#" + specials).
+  (def test-url-schemes () -> bool
+    (let ((u8 (rep-str (bs (list 195 169)) 6 (strbuf-new 16)))
+          (del (bs (list 127)))
+          (nul (bs (list 0))))
+      (urls-match-p (list "http" "http:" "http:/" "http://" "https" "https:" "https:/" "https://" "https:/x"
+                          "http:/x" "httpx://y" "httpsx://y" "http//x" "https//x" "hTtp://x" "HTTPS://x"
+                          "http://x" "https://x" "http:///" "https:///" "mailto:" "MAILTO:x"
+                          (cat "https://example.com/" u8 "/" (filler 32) "#frag&a=1")
+                          (cat "https://example.com/" u8 "/" (filler 32) del)
+                          (cat "https://example.com/" u8 "/" (filler 32) nul)
+                          (cat "https://example.com/" u8 "/" (filler 32) "\\x")))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 2. URL gate versus html-safe-url + attribute escaping
+  ;; ---------------------------------------------------------------------------
+
+  ;; Every URL renders as href exactly like the reference gate.
+  (def- urls-match-p ((us (list str))) -> bool
+    (if (null us)
+      t
+      (let* ((u (car us))
+             (got (strbuf-to-str (wh/strbuf-push-safe-url! (strbuf-new 0) u)))
+             (tree (wh/html-render (wh/h-el 'a (list (wh/AUrl 'href u)) nil))))
+        (and (chk (cat "safe-url: " got) (equal got (ref-href u)))
+             (chk (cat "tree-href: " tree) (equal tree (cat "<a href=\"" (ref-href u) "\"></a>")))
+             (urls-match-p (cdr us))))))
+
+  ;; Prefix every string in xs with p (order is not significant).
+  (def- prefix-all ((p str) (xs (list str)) (acc (list str))) -> (list str)
+    (if (null xs) acc (prefix-all p (cdr xs) (cons (cat p (car xs)) acc))))
+
+  ;; URL gate cases, including javascript: blocking and random URLs with an https:// prefix.
+  (def test-urls () -> bool
+    (and (urls-match-p (url-cases))
+         (urls-match-p (prefix-all "https://e.test/" (random-cases 0 120 nil) nil))
+         (chk "js-blocked" (equal (strbuf-to-str (wh/strbuf-push-safe-url! (strbuf-new 0) "javascript:alert(1)"))
+                                  "#blocked-url"))
+         (chk "tab-js-blocked" (equal (strbuf-to-str (wh/strbuf-push-safe-url! (strbuf-new 0) "java\tscript:x"))
+                                      "#blocked-url"))))
+)

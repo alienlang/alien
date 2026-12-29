@@ -1,0 +1,235 @@
+;;; Decode, AMEV and gzip fixture chain for the dispatch codec.
+
+(module host_wire.slice_w_host_ops_d_chain
+  (export command-gz-sizes)
+  (import web_bridge :as b)
+  (import host_wire.slice_w_host_ops_d_amef_https :only (command-https))
+
+
+  ;; Build command decode batch for the browser boundary.
+  (def- command-decode-batch () -> any
+    (b/s-if2
+      (b/jeq (b/rp (list "c" "op")) "decode_batch")
+      (list
+        (b/s-ignore
+          (b/jinvoke
+            (b/r "result")
+            "push"
+            (b/jlist
+              (list
+                (b/jinvoke
+                  (b/r "decodeBatch")
+                  (b/jundef)
+                  (b/jlist (list (b/jinvoke (b/r "fromHex") (b/jundef) (b/jlist (list (b/rp (list "c" "hex")))))))))))))
+      (list
+        (b/s-if2
+          (b/jeq (b/rp (list "c" "op")) "parse_nat")
+          (list
+            (b/s-ignore
+              (b/jinvoke
+                (b/r "result")
+                "push"
+                (b/jlist
+                  (list
+                    (b/jobj
+                      (list (vec "status" (b/rp (list (b/jinvoke (b/r "P") "parseNativePayload" (b/jlist (list (b/rp (list "c" "pl"))))) "status"))))))))))
+          (list
+            (b/s-if2
+              (b/jeq (b/rp (list "c" "op")) "svc_vec")
+              (list
+                (b/s-let "calls" (b/jvec))
+                (b/s-let "nav"
+                  (b/jobj
+                    (list
+                      (vec "userActivation" (b/jobj (list (vec "isActive" (b/jt)))))
+                      (vec "share" (b/jalambda (list "o") nil (b/jinvoke (b/r "calls") "push" (b/jlist (list (b/r "o"))))))
+                      (vec "clipboard"
+                        (b/jobj (list (vec "writeText" (b/jalambda (list "t") nil (b/jinvoke (b/r "calls") "push" (b/jlist (list (b/r "t"))))))))))))
+                (b/s-let "reg"
+                  (b/jinvoke
+                    (b/r "N")
+                    "installStandardServices"
+                    (b/jlist
+                      (list
+                        (b/jconstruct (b/rp (list "N" "AlienWebNativeRegistry")) (b/jvec))
+                        (b/jobj (list (vec "navigator" (b/r "nav")) (vec "document" (b/jconstruct (b/r "FakeDoc") (b/jvec)))))))))
+                (b/s-await "awaited6782"
+                  (b/jinvoke
+                    (b/r "N")
+                    "dispatchNative"
+                    (b/jlist
+                      (list
+                        (b/r "reg")
+                        (b/jcat (list "" (b/sstr (b/rp (list "c" "svc"))) "\n" (b/sstr (b/rp (list "c" "body"))) ""))
+                        (b/jconstruct (b/rp (list "G" "ActivationPermit")) (b/jvec))
+                        (b/r "nav")))))
+                (b/s-let "r" (b/r "awaited6782"))
+                (b/s-ignore
+                  (b/jinvoke
+                    (b/r "result")
+                    "push"
+                    (b/jlist
+                      (list
+                        (b/jobj
+                          (list
+                            (vec "val"
+                              (b/jcond
+                                (b/jinvoke (b/r "N") "validateServiceBody" (b/jlist (list (b/rp (list "c" "svc")) (b/rp (list "c" "body")))))
+                                0
+                                -26))
+                            (vec "disp" (b/rp (list "r" "status")))
+                            (vec "calls" (b/rp (list "calls" "length"))))))))))
+              (list (command-https))))))))
+
+  ;; Build command amev vec for the browser boundary.
+  (def- command-amev-vec () -> any
+    (b/s-if2
+      (b/jeq (b/rp (list "c" "op")) "amev_vec")
+      (list
+        (b/s-let "b" (b/jinvoke (b/r "fromHex") (b/jundef) (b/jlist (list (b/rp (list "c" "hex"))))))
+        (b/s-let "d" (b/jinvoke (b/r "P") "decodeEv" (b/jlist (list (b/r "b") (b/rp (list "c" "prof"))))))
+        (b/s-let "r" (b/jobj (list (vec "status" (b/rp (list "d" "status"))) (vec "rec" (b/jor (list (b/rp (list "d" "rec")) (b/jn)))))))
+        (b/s-if
+          (b/rp (list "d" "rec"))
+          (list
+            (b/s-set
+              (list "r")
+              "reenc"
+              (b/jinvoke (b/r "toHex") (b/jundef) (b/jlist (list (b/jinvoke (b/r "P") "encodeEv" (b/jlist (list (b/rp (list "d" "rec")))))))))
+            (b/s-set
+              (list "r")
+              "reencU"
+              (b/jcond
+                (b/jne (b/rp (list "c" "arg1_u")) (b/jundef))
+                (b/jinvoke
+                  (b/r "toHex")
+                  (b/jundef)
+                  (b/jlist
+                    (list
+                      (b/jinvoke
+                        (b/r "P")
+                        "encodeEv"
+                        (b/jlist (list (b/jspread (list (b/rp (list "d" "rec")) (b/jobj (list (vec "arg1" (b/rp (list "c" "arg1_u")))))))))))))
+                (b/rp (list "r" "reenc"))))
+            (b/s-set (list "r") "pfx" (b/jinvoke (b/r "P") "pinchFx" (b/jlist (list (b/rp (list "d" "rec" "arg1"))))))
+            (b/s-set (list "r") "pvx" (b/jinvoke (b/r "P") "panVx" (b/jlist (list (b/rp (list "d" "rec" "arg1"))))))
+            (b/s-set (list "r") "pvy" (b/jinvoke (b/r "P") "panVy" (b/jlist (list (b/rp (list "d" "rec" "arg1"))))))
+            (b/s-if
+              (b/jne (b/rp (list "c" "vx")) (b/jundef))
+              (list (b/s-set (list "r") "packed" (b/jinvoke (b/r "P") "packVel" (b/jlist (list (b/rp (list "c" "vx")) (b/rp (list "c" "vy"))))))))))
+        (b/s-ignore (b/jinvoke (b/r "result") "push" (b/jlist (list (b/r "r"))))))
+      (list
+        (b/s-if2
+          (b/jeq (b/rp (list "c" "op")) "encode_ev")
+          (list
+            (b/s-ignore
+              (b/jinvoke
+                (b/r "result")
+                "push"
+                (b/jlist
+                  (list
+                    (b/jobj
+                      (list
+                        (vec "hex"
+                          (b/jinvoke (b/r "toHex") (b/jundef) (b/jlist (list (b/jinvoke (b/r "P") "encodeEv" (b/jlist (list (b/rp (list "c" "rec"))))))))))))))))
+          (list
+            (b/s-if2
+              (b/jeq (b/rp (list "c" "op")) "encode_ev_batch")
+              (list
+                (b/s-ignore
+                  (b/jinvoke
+                    (b/r "result")
+                    "push"
+                    (b/jlist
+                      (list
+                        (b/jobj
+                          (list
+                            (vec "hex"
+                              (b/jinvoke
+                                (b/r "toHex")
+                                (b/jundef)
+                                (b/jlist
+                                  (list
+                                    (b/jinvoke
+                                      (b/r "P")
+                                      "encodeEvBatch"
+                                      (b/jlist (list (b/rp (list "c" "flags")) (b/rp (list "c" "ep")) (b/rp (list "c" "seq")) (b/rp (list "c" "recs"))))))))))))))))
+              (list (command-decode-batch))))))))
+
+  ;; Build command gz sizes for the browser boundary.
+  (def command-gz-sizes () -> any
+    (b/s-if2
+      (b/jeq (b/rp (list "c" "op")) "gz_sizes")
+      (list
+        (b/s-ignore
+          (b/jinvoke
+            (b/r "result")
+            "push"
+            (b/jlist
+              (list
+                (b/jobj
+                  (list
+                    (vec "nodeMajor"
+                      (b/jinvoke
+                        (b/r "parseInt")
+                        (b/jundef)
+                        (b/jlist (list (b/rp (list (b/jinvoke (b/rp (list "process" "versions" "node")) "split" (b/jlist (list "."))) 0)) 10))))
+                    (vec "files"
+                      (b/jinvoke
+                        (b/rp (list "c" "paths"))
+                        "map"
+                        (b/jlist
+                          (list
+                            (b/jlambda
+                              (list "p")
+                              (list (b/s-let "b" (b/jinvoke (b/r "readFileSync") (b/jundef) (b/jlist (list (b/r "p"))))))
+                              (b/jobj
+                                (list
+                                  (vec "raw" (b/rp (list "b" "length")))
+                                  (vec "gz9"
+                                    (b/rp (list (b/jinvoke (b/r "zlib") "gzipSync" (b/jlist (list (b/r "b") (b/jobj (list (vec "level" 9)))))) "length")))
+                                  (vec "gz6"
+                                    (b/rp (list (b/jinvoke (b/r "zlib") "gzipSync" (b/jlist (list (b/r "b") (b/jobj (list (vec "level" 6)))))) "length")))))))))))))))))
+      (list
+        (b/s-if2
+          (b/jeq (b/rp (list "c" "op")) "am_ids")
+          (list
+            (b/s-ignore
+              (b/jinvoke
+                (b/r "result")
+                "push"
+                (b/jlist
+                  (list
+                    (b/jinvoke
+                      (b/r "Object")
+                      "fromEntries"
+                      (b/jlist
+                        (list
+                          (b/jinvoke
+                            (b/rp (list "c" "ks"))
+                            "map"
+                            (b/jlist
+                              (list
+                                (b/jlambda
+                                  (list "k")
+                                  nil
+                                  (b/jlist
+                                    (list
+                                      (b/r "k")
+                                      (b/jcond (b/jin (b/r "k") (b/rp (list "P" "AM"))) (b/rp (list "P" "AM" (b/r "k"))) (b/rp (list "P" (b/r "k"))))))))))))))))))
+          (list
+            (b/s-if2
+              (b/jeq (b/rp (list "c" "op")) "trs")
+              (list
+                (b/s-ignore
+                  (b/jinvoke
+                    (b/r "result")
+                    "push"
+                    (b/jlist
+                      (list
+                        (b/jobj
+                          (list
+                            (vec "inv" (b/jinvoke (b/r "P") "trsInvert" (b/jarray-cat (list (b/rp (list "c" "invArgs"))))))
+                            (vec "css" (b/jinvoke (b/r "P") "cssTransform" (b/jarray-cat (list (b/rp (list "c" "cssArgs")))))))))))))
+              (list (command-amev-vec))))))))
+)

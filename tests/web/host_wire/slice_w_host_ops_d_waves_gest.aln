@@ -1,0 +1,225 @@
+;;; Wave and gesture aggregation fixtures for the dispatch codec.
+
+(module host_wire.slice_w_host_ops_d_waves_gest
+  (export command-gest-2)
+  (import web_bridge :as b)
+  (import host_wire.slice_w_host_ops_d_gest_nat :only (command-gest command-nat-reg command-nat-reg-2))
+  (import host_wire.slice_w_host_ops_d_nat_meas :only (command-meas command-nat-reg-3 command-nat-reg-4))
+  (import host_wire.slice_w_host_ops_d_meas_waves :only (command-meas-2 command-waves-extra command-waves-extra-2))
+  (import host_wire.slice_w_host_ops_d_waves_a :only (command-waves-extra-3 command-waves-extra-4 command-waves-extra-5))
+  (import host_wire.slice_w_host_ops_d_waves_b :only (command-waves-extra-6 command-waves-extra-7 command-waves-extra-8))
+
+
+  ;; Build command waves extra 9 for the browser boundary.
+  (def- command-waves-extra-9 () -> any
+    (list
+      (b/s-set
+        (list "hF")
+        "complete"
+        (b/jlambda (list "id" "_e" "s2") nil (b/jinvoke (b/r "doneC") "push" (b/jlist (list (b/jlist (list (b/r "id") (b/r "s2"))))))))
+      (b/s-ignore (b/jinvoke (b/r "hF") "dispatch" (b/jlist (list (b/jn)))))
+      (b/s-await "awaited9780" (b/jinvoke (b/r "Promise") "resolve" (b/jvec)))
+      (b/s-ignore (b/r "awaited9780"))
+      (b/s-await "awaited9785" (b/jinvoke (b/r "Promise") "resolve" (b/jvec)))
+      (b/s-ignore (b/r "awaited9785"))
+      (b/s-let "inv0" (b/jinvoke (b/r "P") "trsInvert" (b/jlist (list 100 80 0 0 0 0 10 20))))
+      (b/s-let "deepN" (b/jconstruct (b/r "Map") (b/jvec)))
+      (b/s-for "i" 1
+        (b/jadd 260 1)
+        (list
+          (b/s-ignore
+            (b/jinvoke
+              (b/r "deepN")
+              "set"
+              (b/jlist
+                (list
+                  (b/r "i")
+                  (b/jobj
+                    (list (vec "id" (b/r "i")) (vec "parent" (b/jcond (b/jeq (b/r "i") 1) 0 (b/jsub (b/r "i") 1))) (vec "p" (b/jobj (list (vec 23 16))))))))))))
+      (b/s-let "hSc" (b/jinvoke (b/r "Object") "create" (b/jlist (list (b/rp (list "H" "AlienWebHost" "prototype"))))))
+      (b/s-set (list "hSc") "node" (b/jlambda (list "id") nil (b/jinvoke (b/r "deepN") "get" (b/jlist (list (b/r "id"))))))
+      (b/s-let "pinvD" (b/jinvoke (b/jinvoke (b/r "hSc") "parentInv" (b/jlist (list 260))) (b/jundef) (b/jlist (list 160 -160))))
+      (b/s-let "gcP"
+        (b/jconstruct
+          (b/rp (list "G" "GestureController"))
+          (b/jlist
+            (list
+              (b/jobj
+                (list
+                  (vec "mount" (b/jn))
+                  (vec "bound" (b/jlambda (list "_i" "k") nil (b/jcond (b/jeq (b/r "k") 16) 1 0)))
+                  (vec "epoch" (b/jlambda nil nil 1))
+                  (vec "transform" (b/jlambda nil nil (b/jlist (list 0 0 0 256))))
+                  (vec "parentInv" (b/jlambda nil nil (b/jlambda (list "x" "y") nil (b/jlist (list (b/r "x") (b/r "y"))))))
+                  (vec "local" (b/jlambda (list "_i" "x" "y") nil (b/jlist (list (b/r "x") (b/r "y")))))
+                  (vec "gesture" (b/jfn nil nil (b/jundef)))
+                  (vec "emitContinuous" (b/jfn nil nil (b/jundef)))
+                  (vec "emitDirect" (b/jfn nil nil (b/jundef)))))
+              (b/jobj (list (vec "now" (b/jlambda nil nil 100))))))))
+      (b/s-let "elP" (b/jobj (list (vec "amG" (b/jconstruct (b/r "Map") (b/jvec))))))
+      (b/s-ignore
+        (b/jinvoke
+          (b/r "gcP")
+          "down"
+          (b/jlist
+            (list
+              (b/jobj (list (vec "pointerId" 1) (vec "pointerType" "touch") (vec "clientX" 10) (vec "clientY" 10) (vec "target" (b/r "elP"))))
+              5
+              (b/r "elP")))))
+      (b/s-ignore
+        (b/jinvoke
+          (b/r "gcP")
+          "down"
+          (b/jlist
+            (list
+              (b/jobj (list (vec "pointerId" 2) (vec "pointerType" "touch") (vec "clientX" 90) (vec "clientY" 90) (vec "target" (b/r "elP"))))
+              5
+              (b/r "elP")))))))
+
+  ;; Build command waves extra 10 for the browser boundary.
+  (def- command-waves-extra-10 () -> any
+    (list
+      (b/s-ignore
+        (b/jinvoke
+          (b/r "result")
+          "push"
+          (b/jlist
+            (list
+              (b/jobj
+                (list
+                  (vec "destN" (b/r "destN"))
+                  (vec "rafN" (b/r "rafN"))
+                  (vec "nanCount" (b/r "nanCount"))
+                  (vec "handoff" (b/r "handoff"))
+                  (vec "stale" (b/r "stale"))
+                  (vec "ledSize" (b/r "ledSize"))
+                  (vec "paste" (b/r "paste"))
+                  (vec "lp" (b/jlist (list (b/r "t1") (b/r "t2") (b/r "t3"))))
+                  (vec "amGClr" (b/r "amGClr"))
+                  (vec "panKind" (b/r "panKind"))
+                  (vec "dupFired" (b/r "dupFired"))
+                  (vec "dupSize" (b/r "dupSize"))
+                  (vec "p3Kind" (b/r "p3Kind"))
+                  (vec "p3Size" (b/r "p3Size"))
+                  (vec "has13" (b/r "has13"))
+                  (vec "wMax" (b/jlist (list (b/rp (list "wMax" "arg0")) (b/rp (list "wMax" "arg1")) (b/rp (list "wMax" "arg2")) (b/r "kMax"))))
+                  (vec "recMaxArg0" (b/r "recMaxArg0"))
+                  (vec "wMin" (b/r "wMin"))
+                  (vec "kMin" (b/r "kMin"))
+                  (vec "recMinArg0" (b/r "recMinArg0"))
+                  (vec "badTypesHits" (b/r "badTypesHits"))
+                  (vec "writeRet" (b/r "writeRet"))
+                  (vec "writeByte3" (b/r "writeByte3"))
+                  (vec "drop" (b/r "drop"))
+                  (vec "liveT" (b/r "liveT"))
+                  (vec "liveF" (b/r "liveF"))
+                  (vec "doneC" (b/r "doneC"))
+                  (vec "inv0" (b/r "inv0"))
+                  (vec "packNaN" (b/jinvoke (b/r "P") "packVel" (b/jlist (list (b/jnan) (b/jinf 1)))))
+                  (vec "evInfLen"
+                    (b/rp
+                      (list
+                        (b/jinvoke
+                          (b/r "P")
+                          "encodeEv"
+                          (b/jlist
+                            (list
+                              (b/jobj (list (vec "kind" 16) (vec "target" 1) (vec "handler" 1) (vec "arg0" (b/jinf 1)) (vec "arg1" 0) (vec "arg2" 0))))))
+                        "length")))
+                  (vec "pinvFin" (b/jinvoke (b/r "Number") "isFinite" (b/jlist (list (b/rp (list "pinvD" 0))))))
+                  (vec "pinvAbs" (b/jinvoke (b/r "Math") "abs" (b/jlist (list (b/rp (list "pinvD" 0))))))
+                  (vec "q4Max" (b/rp (list "P" "AM" "AM_Q4_COORD_MAX")))
+                  (vec "elPSize" (b/rp (list "elP" "amG" "size")))
+                  (vec "elPHas2" (b/jinvoke (b/rp (list "elP" "amG")) "has" (b/jlist (list 2))))))))))))
+
+  ;; Build command gest 2 for the browser boundary.
+  (def command-gest-2 () -> any
+    (b/s-if2
+      (b/jeq (b/rp (list "c" "kind")) "gest")
+      (list
+        (b/s-let "a" (b/jinvoke (b/r "G") "ledgerAdd" (b/jlist (list (b/rp (list "G" "EMPTY_LEDGER")) 1 15))))
+        (b/s-let "b" (b/jinvoke (b/r "G") "ledgerAdd" (b/jlist (list (b/r "a") 2 16))))
+        (b/s-let "cc" (b/jinvoke (b/r "G") "ledgerRemove" (b/jlist (list (b/r "b") 1 15))))
+        (b/s-let "nav" (b/jobj (list (vec "userActivation" (b/jobj (list (vec "isActive" (b/jt))))))))
+        (b/s-let "p1"
+          (b/jinvoke
+            (b/r "G")
+            "issuePermit"
+            (b/jlist (list (b/jobj (list (vec "isTrusted" (b/jt)) (vec "type" "touchend") (vec "eventPhase" 2))) (b/jmap nil)))))
+        (b/s-let "p2" (b/jconstruct (b/rp (list "G" "ActivationPermit")) (b/jvec)))
+        (b/s-ignore (b/jinvoke (b/r "p2") "revoke" (b/jvec)))
+        (b/s-let "cq" (b/jvec))
+        (b/s-let "cfs" (b/jvec))
+        (b/s-let "co"
+          (b/jconstruct
+            (b/rp (list "G" "Coalescer"))
+            (b/jlist
+              (list
+                (b/jlambda (list "q") nil (b/jinvoke (b/r "cq") "push" (b/jlist (list (b/r "q")))))
+                (b/jlambda (list "f") nil (b/jinvoke (b/r "cfs") "push" (b/jlist (list (b/r "f")))))))))
+        (b/s-ignore (b/jinvoke (b/r "co") "push" (b/jlist (list (b/jobj (list (vec "kind" 15) (vec "target" 1) (vec "arg4" 0)))))))
+        (b/s-ignore (b/jinvoke (b/r "co") "push" (b/jlist (list (b/jobj (list (vec "kind" 15) (vec "target" 1) (vec "arg4" 1) (vec "arg0" 300)))))))
+        (b/s-ignore (b/jinvoke (b/r "co") "push" (b/jlist (list (b/jobj (list (vec "kind" 16) (vec "target" 2) (vec "arg4" 1)))))))
+        (b/s-ignore (b/jinvoke (b/r "co") "push" (b/jlist (list (b/jobj (list (vec "kind" 15) (vec "target" 1) (vec "arg4" 1) (vec "arg0" 400)))))))
+        (b/s-ignore (b/jinvoke (b/r "co") "push" (b/jlist (list (b/jobj (list (vec "kind" 15) (vec "target" 1) (vec "arg4" 2)))))))
+        (b/s-ignore (b/jinvoke (b/r "cfs") 0 (b/jvec)))
+        (b/s-ignore (b/jinvoke (b/r "result") "push" (command-gest))))
+      (list
+        (b/s-if2
+          (b/jeq (b/rp (list "c" "kind")) "nat_reg")
+          (append (command-nat-reg) (command-nat-reg-2) (command-nat-reg-3) (command-nat-reg-4))
+          (list
+            (b/s-if2
+              (b/jeq (b/rp (list "c" "kind")) "meas")
+              (append (command-meas) (command-meas-2))
+              (list
+                (b/s-if2
+                  (b/jeq (b/rp (list "c" "kind")) "scroll_sheet")
+                  (list
+                    (b/s-let "ml" (b/jsub (b/jmul 6000000 16) (b/jmul 800 16)))
+                    (b/s-let "mp" (b/jsub 4194304 800))
+                    (b/s-let "mid" (b/jinvoke (b/r "R") "fwdScroll" (b/jlist (list (b/jdiv (b/r "ml") 2) (b/r "ml") (b/r "mp")))))
+                    (b/s-let "g0" (b/jinvoke (b/r "R") "sheetGeometry" (b/jlist (list (b/jobj (list (vec "hQ4" 12800) (vec "safeTopQ4" 752))) 0))))
+                    (b/s-ignore
+                      (b/jinvoke
+                        (b/r "result")
+                        "push"
+                        (b/jlist
+                          (list
+                            (b/jobj
+                              (list
+                                (vec "s10k" (b/jinvoke (b/r "R") "sentinelPx" (b/jlist (list (b/jmul (b/jmul 10000 340) 16)))))
+                                (vec "sMax" (b/jinvoke (b/r "R") "sentinelPx" (b/jlist (list (b/jmul 6000000 16)))))
+                                (vec "maxC" (b/rp (list "R" "AM_WEB_MAX_SENTINEL_PX")))
+                                (vec "ml" (b/r "ml"))
+                                (vec "mp" (b/r "mp"))
+                                (vec "f0" (b/jinvoke (b/r "R") "fwdScroll" (b/jlist (list 0 (b/r "ml") (b/r "mp")))))
+                                (vec "fm" (b/jinvoke (b/r "R") "fwdScroll" (b/jlist (list (b/r "ml") (b/r "ml") (b/r "mp")))))
+                                (vec "fz" (b/jinvoke (b/r "R") "fwdScroll" (b/jlist (list 5 0 100))))
+                                (vec "ibVal" (b/jinvoke (b/r "R") "invScroll" (b/jlist (list (b/jsub (b/r "mp") 0.6) (b/r "ml") (b/r "mp") 1))))
+                                (vec "i0" (b/jinvoke (b/r "R") "invScroll" (b/jlist (list 0 (b/r "ml") (b/r "mp") 1))))
+                                (vec "imidVal" (b/jinvoke (b/r "R") "invScroll" (b/jlist (list (b/r "mid") (b/r "ml") (b/r "mp") 1))))
+                                (vec "iz" (b/jinvoke (b/r "R") "invScroll" (b/jlist (list 10 0 0 1))))
+                                (vec "g0h" (b/rp (list "g0" "height")))
+                                (vec "g1h"
+                                  (b/rp
+                                    (list
+                                      (b/jinvoke (b/r "R") "sheetGeometry" (b/jlist (list (b/jobj (list (vec "hQ4" 12800) (vec "safeTopQ4" 752))) 1)))
+                                      "height")))
+                                (vec "g0l" (b/rp (list "g0" "large")))
+                                (vec "sp" (b/jinvoke (b/r "R") "springEasing" (b/jlist (list 2)))))))))))
+                  (list
+                    (b/s-if
+                      (b/jeq (b/rp (list "c" "kind")) "waves_extra")
+                      (append
+                        (command-waves-extra)
+                        (command-waves-extra-2)
+                        (command-waves-extra-3)
+                        (command-waves-extra-4)
+                        (command-waves-extra-5)
+                        (command-waves-extra-6)
+                        (command-waves-extra-7)
+                        (command-waves-extra-8)
+                        (command-waves-extra-9)
+                        (command-waves-extra-10))))))))))))
+)

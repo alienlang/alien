@@ -1,0 +1,109 @@
+;;; Streaming cap, bounded escaping and alternate URL groups.
+
+(module html_perf_mods.html_perf_caps
+  (import web.html :as wh)
+  (import web.html_escape :as whe)
+  (import web_unit_helpers :only (chk))
+  (import html_perf_mods.html_perf_escapers :only (edge-cases random-cases url-cases))
+  (import html_perf_mods.html_perf_kit :only (bs dbl))
+  (export test-caps)
+
+
+  ;; ---------------------------------------------------------------------------
+  ;; 7. Streaming 16 MiB cap, bounded escaping, one-time alternate URL and overflow-free row budget
+  ;; ---------------------------------------------------------------------------
+
+  ;; Every string in xs has html-escaped-len equal to its escaped length, and escaping html-safe-url of it (the
+  ;; one-time alternate URL and the exact URL count) equals strbuf-push-safe-url!.
+  (def- escaped-len-match-p ((xs (list str))) -> bool
+    (or (null xs)
+        (let ((s (car xs)))
+          (and (chk (cat "escaped-len: " s) (fx= (whe/html-escaped-len s) (len (wh/html-escape-text s))))
+               (chk (cat "url-escaped-len: " s)
+                 (equal (wh/html-escape-text (wh/html-safe-url s)) (strbuf-to-str (wh/strbuf-push-safe-url! (strbuf-new 0) s))))
+               (escaped-len-match-p (cdr xs))))))
+
+  ;; A 1-row affine table whose title, cell text, link label or link url (by mode 0..3) is the oversized string q,
+  ;; followed by more steps that must keep the poisoned document empty.
+  (def- affine-over ((q str) (mode i64)) -> str
+    (let* (((tb wh/HtmlTableBuf) (wh/html-title-end! (wh/html-title-text! (wh/html-table-begin 64) (if (fx= mode 0) q "T"))))
+           ((c0 wh/HtmlCellBuf) (wh/html-cell-int! (wh/html-table-row-begin! tb) 7))
+           ((c1 wh/HtmlCellBuf) (cond ((fx= mode 1) (wh/html-cell-text! c0 q))
+                                      ((fx= mode 2) (wh/html-cell-link! c0 "https://e.test/" q))
+                                      ((fx= mode 3) (wh/html-cell-link! c0 (cat "https://e.test/" q) "go"))
+                                      (t c0)))
+           ((c2 wh/HtmlCellBuf) (wh/html-cell-text! (wh/html-cell-next! c1) "ok"))
+           ((c3 wh/HtmlCellBuf) (wh/html-cell-digits! (wh/html-cell-next-row! c2) (wh/html-digits 42) 42)))
+      (wh/safehtml-bytes (wh/html-table-finish! (wh/html-cell-end-row! c3)))))
+
+  ;; Escape bounded by max-bytes into a "PFX" buffer: the escaped text when it fits, else "" (the emptied buffer).
+  (def- bounded-esc ((s str) (max-bytes i64)) -> str
+    (strbuf-to-str (whe/strbuf-push-html-escaped-bounded! (strbuf-push-str! (strbuf-new 8) "PFX") s max-bytes)))
+
+  ;; Sol #2 / #3 and Neon #3 regressions plus the exact bounded-escape boundaries.
+  (def test-caps () -> bool
+    (let* ((q (dbl "\"" 24))
+           (p16 (dbl "a" 24))
+           (long-bad (cat "https://e.test/" (dbl "a" 18) (bs (list 9))))
+           (fat (dbl "<" 17))
+           (ok-pfx (wh/html-safe-url-int-prefix "https://e.test/u/"))
+           (sb-huge (whe/strbuf-push-id-table-rows! (strbuf-push-str! (strbuf-new 64) "<tr><td>") 2000000000000 0 fat "b"
+                      "https://e.test/" 0 "" "</td></tr><tr><td>" "</td></tr>" 16777216))
+           (sb-small (whe/strbuf-push-id-table-rows! (strbuf-push-str! (strbuf-new 64) "<tr><td>") 2000000000000 0 "a" "b"
+                       "https://e.test/" 0 "" "</td></tr><tr><td>" "</td></tr>" 65536))
+           (alt-long (wh/html-render-id-table-safe "Alt" nil 0 40000 "a" "b" "https://e.test/" 1 long-bad "x"))
+           (alt-short (wh/html-render-id-table-safe "Alt" nil 0 40000 "a" "b" "https://e.test/" 1 "javascript:x" "x"))
+           (alt3-long (wh/html-render-id-table-safe "Alt" nil 0 40000 "a" "b" "https://e.test/" 3 long-bad "x"))
+           (alt3-short (wh/html-render-id-table-safe "Alt" nil 0 40000 "a" "b" "https://e.test/" 3 "javascript:x" "x")))
+      (and (escaped-len-match-p (edge-cases))
+           (escaped-len-match-p (random-cases 0 120 nil))
+           (escaped-len-match-p (url-cases))
+           ;; Exact boundaries: "PFX" + "&lt;&gt;" is 11 bytes; the 6x worst case of 1000 clean bytes (6000) misses a
+           ;; 1003-byte cap, so the exact count decides; an emptied buffer stays empty.
+           (chk "bounded-fits-exact" (equal (bounded-esc "<>" 11) "PFX&lt;&gt;"))
+           (chk "bounded-over-by-1" (equal (bounded-esc "<>" 10) ""))
+           (chk "bounded-exact-count" (fx= (len (bounded-esc (dbl "a" 10) 1027)) 1027))
+           (chk "bounded-exact-count-over" (equal (bounded-esc (dbl "a" 10) 1026) ""))
+           (chk "bounded-empty-sticky" (equal (strbuf-to-str (whe/strbuf-push-html-escaped-bounded! (strbuf-new 8) "x" 100)) ""))
+           (chk "escape-text-bounded" (and (equal (whe/html-escape-text-bounded "a<b" 6) "a&lt;b")
+                                           (null (whe/html-escape-text-bounded "a<b" 5))))
+           ;; Sol #2: a 16 MiB string of '"' (96 MiB escaped) as title, link label or name is the empty document
+           ;; without raising the 64 MiB string error; a 16 MiB clean name overflows too, and a 48 MiB '"' title (288 MiB
+           ;; escaped, past the 256 MiB strbuf limit) is rejected before any buffer grows.
+           (chk "cap-id-title-16m-quotes" (equal (wh/safehtml-bytes (wh/html-render-id-table-safe q nil 0 1 "a" "b" "https://e.test/" 0 "" "x")) ""))
+           (chk "cap-id-title-48m-quotes-no-buffer" (equal (wh/safehtml-bytes (wh/html-render-id-table-safe (cat q q q) nil 0 0 "a" "b" "/u/" 0 "" "x")) ""))
+           (chk "cap-id-label-16m-quotes" (equal (wh/safehtml-bytes (wh/html-render-id-table-safe "T" nil 0 1 "a" "b" "https://e.test/" 0 "" q)) ""))
+           (chk "cap-id-name-16m-quotes" (equal (wh/safehtml-bytes (wh/html-render-id-table-safe "T" nil 0 1 q "b" "https://e.test/" 0 "" "x")) ""))
+           (chk "cap-id-name-16m-clean" (equal (wh/safehtml-bytes (wh/html-render-id-table-safe "T" nil 0 2 p16 "b" "/u/" 3 "" "x")) ""))
+           (chk "cap-id-pfx-16m-quotes" (equal (wh/safehtml-bytes (wh/html-render-id-table-safe "T" nil 0 1 "a" "b" (cat "/" q) 0 "" "x")) ""))
+           ;; The deferred html-render-table-page-safe bounds its escaped title and link text the same way.
+           (chk "cap-page-title-16m-quotes"
+             (equal (wh/safehtml-bytes (wh/html-render-table-page-safe q 0 1 (lambda ((i i64)) -> str "a") (lambda ((i i64)) -> str "/u") "x")) ""))
+           (chk "cap-page-label-16m-quotes"
+             (equal (wh/safehtml-bytes (wh/html-render-table-page-safe "T" 0 1 (lambda ((i i64)) -> str "a") (lambda ((i i64)) -> str "/u") q)) ""))
+           (chk "cap-id-alt-16m-quotes-blocked"
+             (let ((b (wh/safehtml-bytes (wh/html-render-id-table-safe "T" nil 0 2 "a" "b" "https://e.test/" 1 q "x"))))
+               (and (fx> (len b) 0) (fx>= (string-find b "\"#blocked-url\"" 0) 0))))
+           (chk "cap-affine-title-16m-quotes" (equal (affine-over q 0) ""))
+           (chk "cap-affine-cell-16m-quotes" (equal (affine-over q 1) ""))
+           (chk "cap-affine-label-16m-quotes" (equal (affine-over q 2) ""))
+           (chk "cap-affine-url-16m-quotes" (equal (affine-over q 3) ""))
+           (chk "cap-affine-pfx-label-16m-quotes"
+             (and (not (null ok-pfx))
+                  (equal (wh/safehtml-bytes (wh/html-table-finish! (wh/html-cell-end-row!
+                           (wh/html-cell-link-pfx! (wh/html-table-row-begin! (wh/html-title-end! (wh/html-table-begin 64)))
+                             ok-pfx (wh/html-digits 5) 5 q))))
+                         "")))
+           (chk "cap-affine-pfx-16m-quotes-rejected" (null (wh/html-safe-url-int-prefix (cat "/" q))))
+           (chk "cap-affine-small-unchanged"
+             (equal (affine-over "" 9) (cat "<!doctype html><html><head><title>T</title></head><body><table><tbody>"
+                                            "<tr><td>7</td><td>ok</td></tr><tr><td>42</td></tr></tbody></table></body></html>")))
+           ;; Neon #3: 2 * 10^12 rows never take the static fast path through a wrapped 61-bit rows * row-max product
+           ;; (a 131072-byte '<' name puts row-max near 800000); the checked loop stops at the cap and empties sb.
+           (chk "rows-2e12-fat-row-overflow-free" (fx= (strbuf-len sb-huge) 0))
+           (chk "rows-2e12-small-row-overflow-free" (fx= (strbuf-len sb-small) 0))
+           ;; Sol #3: a 256 KiB rejected alternate URL on every row (and every 3rd row) of 40,000 rows is validated
+           ;; once and renders exactly like a short rejected URL.
+           (chk "alt-url-once-stride-1" (and (fx> (wh/safehtml-byte-len alt-long) 0) (equal (wh/safehtml-bytes alt-long) (wh/safehtml-bytes alt-short))))
+           (chk "alt-url-once-stride-3" (and (fx> (wh/safehtml-byte-len alt3-long) 0) (equal (wh/safehtml-bytes alt3-long) (wh/safehtml-bytes alt3-short)))))))
+)

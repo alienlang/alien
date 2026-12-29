@@ -1,0 +1,174 @@
+;;; Native registry and measurement fixtures for the dispatch codec.
+
+(module host_wire.slice_w_host_ops_d_nat_meas
+  (export command-nat-reg-3 command-nat-reg-4 command-meas)
+  (import web_bridge :as b)
+
+
+  ;; Build command nat reg 3 for the browser boundary.
+  (def command-nat-reg-3 () -> any
+    (list
+      (b/s-await "awaited7721"
+        (b/jinvoke
+          (b/r "runS")
+          (b/jundef)
+          (b/jlist
+            (list "native.open_url" "{\"url\":\"https://example.com\"}" (b/jobj (list (vec "userActivation" (b/jobj (list (vec "isActive" (b/jf)))))))))))
+      (b/s-let "errMap"
+        (b/jlist
+          (list
+            (b/r "awaited7634")
+            (b/r "awaited7642")
+            (b/r "awaited7650")
+            (b/r "awaited7658")
+            (b/r "awaited7667")
+            (b/r "awaited7673")
+            (b/r "awaited7684")
+            (b/r "awaited7696")
+            (b/r "awaited7702")
+            (b/r "awaited7708")
+            (b/r "awaited7714")
+            (b/r "awaited7721"))))
+      (b/s-let "anchor" (b/rp (list "doc" "clicked" 0)))
+      (b/s-let "protoVals" (b/jvec))
+      (b/s-each "k"
+        (b/jlist (list "__proto__" "constructor" "toString" "valueOf" "hasOwnProperty"))
+        (list
+          (b/s-ignore
+            (b/jinvoke
+              (b/r "protoVals")
+              "push"
+              (b/jlist
+                (list
+                  (b/jinvoke
+                    (b/r "N")
+                    "validateServiceBody"
+                    (b/jlist (list "native.share" (b/jcat (list "{\"" (b/sstr (b/r "k")) "\":\"e\",\"text\":\"ok\"}")))))
+                  (b/jinvoke
+                    (b/r "N")
+                    "validateServiceBody"
+                    (b/jlist (list "native.clipboard" (b/jcat (list "{\"" (b/sstr (b/r "k")) "\":\"e\",\"text\":\"ok\"}")))))
+                  (b/jinvoke
+                    (b/r "N")
+                    "validateServiceBody"
+                    (b/jlist (list "native.open_url" (b/jcat (list "{\"" (b/sstr (b/r "k")) "\":\"e\",\"url\":\"https://example.com\"}")))))
+                  (b/jinvoke (b/r "N") "validateServiceBody" (b/jlist (list (b/r "k") "{\"text\":\"ok\"}")))))))))
+      (b/s-let "protoShared" 0)
+      (b/s-let "pReg"
+        (b/jinvoke
+          (b/r "N")
+          "installStandardServices"
+          (b/jlist
+            (list
+              (b/jconstruct (b/rp (list "N" "AlienWebNativeRegistry")) (b/jvec))
+              (b/jobj
+                (list
+                  (vec "navigator"
+                    (b/jobj
+                      (list
+                        (vec "share" (b/jalambda nil (list (b/s-sync (list (b/s-mut "protoShared" (b/jadd (b/r "protoShared") 1))))) (b/jundef))))))))))))
+      (b/s-await "awaited7800"
+        (b/jinvoke
+          (b/r "N")
+          "dispatchNative"
+          (b/jlist
+            (list
+              (b/r "pReg")
+              "native.share\n{\"constructor\":\"evil\",\"text\":\"ok\"}"
+              (b/jconstruct (b/rp (list "G" "ActivationPermit")) (b/jvec))
+              (b/jobj (list (vec "userActivation" (b/jobj (list (vec "isActive" (b/jt)))))))))))
+      (b/s-let "protoDisp" (b/rp (list "awaited7800" "status")))))
+
+  ;; Build command nat reg 4 for the browser boundary.
+  (def command-nat-reg-4 () -> any
+    (list
+      (b/s-ignore
+        (b/jinvoke
+          (b/r "result")
+          "push"
+          (b/jlist
+            (list
+              (b/jobj
+                (list
+                  (vec "hasA" (b/jnot (b/jnot (b/jinvoke (b/r "a") "effect" (b/jlist (list "x.y"))))))
+                  (vec "hasB" (b/jnot (b/jnot (b/jinvoke (b/r "b") "effect" (b/jlist (list "x.y"))))))
+                  (vec "hasUnreg" (b/jnot (b/jnot (b/jinvoke (b/r "a") "view" (b/jlist (list "alienpic.world_card"))))))
+                  (vec "badThrows" (b/r "badThrows"))
+                  (vec "effFrozen" (b/jinvoke (b/r "Object") "isFrozen" (b/jlist (list (b/jinvoke (b/r "a") "effect" (b/jlist (list "x.y")))))))
+                  (vec "effActSens" (b/rp (list (b/jinvoke (b/r "a") "effect" (b/jlist (list "x.y"))) "activationSensitive")))
+                  (vec "errMap" (b/r "errMap"))
+                  (vec "anc"
+                    (b/jobj
+                      (list
+                        (vec "href" (b/rp (list "anchor" "href")))
+                        (vec "tgt" (b/rp (list "anchor" "target")))
+                        (vec "rel" (b/rp (list "anchor" "rel")))
+                        (vec "det" (b/jeq (b/rp (list "anchor" "parentNode")) (b/jn))))))
+                  (vec "protoVals" (b/r "protoVals"))
+                  (vec "protoDisp" (b/r "protoDisp"))
+                  (vec "protoShared" (b/r "protoShared"))
+                  (vec "okVal" (b/jinvoke (b/r "N") "validateServiceBody" (b/jlist (list "native.share" "{\"text\":\"ok\"}"))))
+                  (vec "nul"
+                    (b/jlist
+                      (list
+                        (b/jinvoke (b/r "N") "scanFlatJson" (b/jlist (list "{\"text\":\"a\\u0000b\"}")))
+                        (b/jinvoke (b/r "N") "scanFlatJson" (b/jlist (list "{\"a\\u0000b\":\"ok\"}")))
+                        (b/jinvoke (b/r "N") "validateServiceBody" (b/jlist (list "native.clipboard" "{\"text\":\"hello\\u0000world\"}"))))))))))))))
+
+  ;; Build command meas for the browser boundary.
+  (def command-meas () -> any
+    (list
+      (b/s-let "fam" (b/utf8of (b/hex "f09f91a8e2808df09f91a9e2808df09f91a7")))
+      (b/s-ignore
+        (b/jinvoke (b/r "m") "measureAmmq" (b/jlist (list (b/jinvoke (b/r "fromHex") (b/jundef) (b/jlist (list (b/rp (list "c" "ammqHex"))))) 1))))
+      (b/s-let "pin" (b/jinvoke (b/r "m") "planFor" (b/jlist (list 10 "hello world" 224 400 0 1536))))
+      (b/s-let "pin2" (b/jinvoke (b/r "m") "planFor" (b/jlist (list 10 "hello world" 224 400 0 1536))))
+      (b/s-let "fr" (b/jinvoke (b/r "m") "planFor" (b/jlist (list 11 "hello world" 224 400 0 768))))
+      (b/s-ignore (b/jinvoke (b/r "m") "unpin" (b/jlist (list 10))))
+      (b/s-let "mqs" (b/jvec))
+      (b/s-let "fl" (b/jmap nil))
+      (b/s-let "win"
+        (b/jobj
+          (list
+            (vec "devicePixelRatio" 1)
+            (vec "matchMedia"
+              (b/jlambda
+                (list "q")
+                (list
+                  (b/s-let "o"
+                    (b/jobj
+                      (list
+                        (vec "q" (b/r "q"))
+                        (vec "l" (b/jn))
+                        (vec "addEventListener" (b/jlambda (list "_t" "f") nil (b/jset (b/r "o") "l" (b/r "f"))))
+                        (vec "removeEventListener"
+                          (b/jlambda (list "_t" "f") nil (b/jset (b/r "o") "off" (b/jeq (b/r "f") (b/rp (list "o" "l")))))))))
+                  (b/s-ignore (b/jinvoke (b/r "mqs") "push" (b/jlist (list (b/r "o"))))))
+                (b/r "o"))))))
+      (b/s-let "doc"
+        (b/jobj
+          (list
+            (vec "fonts"
+              (b/jobj
+                (list
+                  (vec "ready" (b/jinvoke (b/r "Promise") "resolve" (b/jvec)))
+                  (vec "addEventListener" (b/jlambda (list "t" "f") nil (b/jset (b/r "fl") (b/r "t") (b/r "f"))))
+                  (vec "removeEventListener" (b/jfn nil nil (b/jundef)))))))))
+      (b/s-let "why" (b/jvec))
+      (b/s-let "stop"
+        (b/jinvoke
+          (b/r "M")
+          "watchMeasureEnv"
+          (b/jlist
+            (list
+              (b/jlambda (list "w") nil (b/jinvoke (b/r "why") "push" (b/jlist (list (b/r "w")))))
+              (b/jobj (list (vec "win" (b/r "win")) (vec "doc" (b/r "doc"))))))))
+      (b/s-await "awaited8048" (b/jinvoke (b/r "tick") (b/jundef) (b/jvec)))
+      (b/s-ignore (b/r "awaited8048"))
+      (b/s-set (list "win") "devicePixelRatio" 2)
+      (b/s-ignore (b/jinvoke (b/rp (list "mqs" 0)) "l" (b/jvec)))
+      (b/s-ignore (b/jinvoke (b/r "fl") "loadingdone" (b/jvec)))
+      (b/s-ignore (b/jinvoke (b/r "stop") (b/jundef) (b/jvec)))
+      (b/s-ignore (b/jinvoke (b/rp (list "mqs" 1)) "l" (b/jvec)))
+      (b/s-ignore (b/jinvoke (b/r "fl") "loadingdone" (b/jvec)))))
+)

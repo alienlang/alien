@@ -200,7 +200,7 @@
   (let* ((driver (cat "set -eu\n"
                    "command -v mktemp >/dev/null; command -v rm >/dev/null; test -x ./build/alien\n"
                    "dir=$(mktemp -d); trap 'rm -rf -- \"$dir\"' EXIT\n"
-                   "./build/alien --strict-types --caps none --lib-dir lib \"$1\" "
+                   "./build/alien --strict-types --caps none --lib-dir lib --lib-dir tests/web \"$1\" "
                    "--file tests/web/pure/html_perf_test.aln --out-elf \"$dir/probe\" >&2\n"
                    "for n in 0 1 2 3 4 5; do\n"
                    "  out=$(\"$dir/probe\" --gc-stats --call alloc-probe --int-arg \"$n\" 2>&1)\n"

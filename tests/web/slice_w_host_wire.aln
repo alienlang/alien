@@ -250,6 +250,28 @@
   ;; Prefix each filename with dir/.
   (def- prefix-dir ((dir str) (fs (list str)) (acc (list str))) -> (list str)
     (if (null fs) (reverse acc) (prefix-dir dir (cdr fs) (cons (sh/path-join dir (car fs)) acc))))
+  ;; Keep bare names in ents that end in .aln and name a regular file under hw-dir, prefixing each with hw-dir.
+  (def- aln-files-in ((hw-dir str) (ents (list str)) (acc (list str))) -> (list str) !fs-ro
+    (if (null ents) (reverse acc)
+      (let ((nm (car ents)))
+        (if (and (s/ends-with nm ".aln") (sh/file-p (sh/path-join hw-dir nm)))
+          (aln-files-in hw-dir (cdr ents) (cons (sh/path-join hw-dir nm) acc))
+          (aln-files-in hw-dir (cdr ents) acc)))))
+  ;; Require every path in req to appear in found so missing or unreadable host_wire fails closed.
+  (def- require-paths ((req (list str)) (found (list str))) -> bool
+    (if (null req) t
+      (and (chk (if (member (car req) found) t nil) (cat "host_wire hygiene missing required file: " (car req)))
+           (require-paths (cdr req) found))))
+  ;; List every direct regular .aln file in tests/web/host_wire and fail closed if the folder is missing,
+  ;; unreadable, empty, or missing any of the four base slice_w_host_ops_{a,b,c,d}.aln files.
+  (def- host-wire-paths ((root str)) -> (list str) !fs-ro
+    (let* ((hw-dir (sh/path-join root "tests/web/host_wire"))
+           (found (s/sort-strings (aln-files-in hw-dir (sys-readdir hw-dir) nil)))
+           (req (prefix-dir hw-dir (list "slice_w_host_ops_a.aln" "slice_w_host_ops_b.aln"
+                                         "slice_w_host_ops_c.aln" "slice_w_host_ops_d.aln") nil)))
+      (chk (fx>= (len found) 12) (cat "host_wire hygiene expected >= 12 .aln files in " hw-dir ", found " (str (len found))))
+      (require-paths req found)
+      found))
   ;; Run all 5 Section 10 static gates, counting each gate passed dynamically, and return (passed-count . size-lines).
   (def run-static-gates ((node-bin str) (root str)) -> (pair i64 (list str)) (!io !fs-ro !exec)
     (let* ((web (sh/path-join root "ext/touch/web"))
@@ -261,9 +283,8 @@
            (hyg-paths (append (prefix-dir web all nil)
                               (prefix-dir (sh/path-join root "tests/web")
                                 (list "slice_w_host_shim.mjs" "web_test_helpers.aln"
-                                      "host_wire/slice_w_host_ops_a.aln" "host_wire/slice_w_host_ops_b.aln"
-                                      "host_wire/slice_w_host_ops_c.aln" "host_wire/slice_w_host_ops_d.aln"
-                                      "slice_w_host_wire.aln" "slice_w_host_dev_sw.aln" "slice_w_host_dev_sw_mods/modal_scroll.aln" "slice_w_host_dev_sw_mods/dev_core.aln" "slice_w_host_dev_sw_mods/dev_recovery_a.aln" "slice_w_host_dev_sw_mods/dev_recovery_b.aln" "slice_w_host_dev_sw_mods/sw.aln" "slice_w_host_test.aln") nil)))
+                                      "slice_w_host_wire.aln" "slice_w_host_dev_sw.aln" "slice_w_host_dev_sw_mods/modal_scroll.aln" "slice_w_host_dev_sw_mods/dev_core.aln" "slice_w_host_dev_sw_mods/dev_recovery_a.aln" "slice_w_host_dev_sw_mods/dev_recovery_b.aln" "slice_w_host_dev_sw_mods/sw.aln" "slice_w_host_test.aln") nil)
+                              (host-wire-paths root)))
            (sz-paths (append (prefix-dir web core nil) (prefix-dir web shell-fs nil)))
            (sz-r (at (run-shim node-bin (list (cat "{\"op\":\"gz_sizes\",\"paths\":" (j/encode (h/slist-to-vec sz-paths (vec))) "}"))) 0))
            (sz-vec (j/jget-vec sz-r "files" (vec)))

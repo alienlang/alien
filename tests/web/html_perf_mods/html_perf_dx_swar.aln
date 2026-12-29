@@ -1,0 +1,148 @@
+;;; Direct program adversarial, SWAR and affine table groups.
+
+(module html_perf_mods.html_perf_dx_swar
+  (import result :as res)
+  (import web.html :as wh)
+  (import web.html_escape :as whe)
+  (import web_unit_helpers :only (chk))
+  (import html_perf_mods.html_perf_kit :only (dx-a dx-nest-run dx-o dx-run fold id-table-eq-p pc rand-str ref-text rep-str))
+  (export test-dx-adversarial test-swar-and-id-table)
+
+
+  ;; Embed refusal/acceptance on a pending start tag, out-of-range attribute operands outside a pending tag and the
+  ;; repeat nesting cap all match the builder fold (or fail closed to the empty document).
+  (def test-dx-adversarial () -> bool
+    (let* ((root (wh/html-sb-finish (wh/html-sb-close (wh/html-sb-open (wh/html-builder-new) 'html))))
+           (frag (wh/html-sb-finish (wh/html-sb-text (wh/html-sb-open (wh/html-builder-new) 'span) "ok")))
+           (br (wh/html-sb-open (wh/html-builder-new) 'br))
+           (div (wh/html-sb-open (wh/html-builder-new) 'div))
+           (p1 (cat (dx-o 'br) "m#" (dx-a 'class 0) "e"))
+           (p2 (cat (dx-o 'div) "m#" (dx-a 'class 0) "s" (pc (wh/html-prog-attr-code 'title)) "#$y" "t$" "c"))
+           (p3 (cat (dx-o 'div) "m#m$" (dx-a 'class 0) "e"))
+           (oob (cat (dx-o 'div) "e" (dx-a 'class 0) "c"))
+           (two (vec "x" "hi")))
+      (and
+        (chk "dx-refused-embed-keeps-pending-br"
+          (and (equal (dx-run p1 (vec "x") (vec (wh/DxDoc root))) "<br class=\"x\">")
+               (equal (fold (wh/html-sb-end-open (wh/html-sb-attr (wh/html-sb-embed br root) 'class "x"))) "<br class=\"x\">")))
+        (chk "dx-accepted-embed-seals-pending-br"
+          (equal (dx-run p1 (vec "x") (vec (wh/DxDoc frag)))
+                 (fold (wh/html-sb-end-open (wh/html-sb-attr (wh/html-sb-embed br frag) 'class "x")))))
+        (chk "dx-refused-embed-pending-div"
+          (equal (dx-run p2 two (vec (wh/DxDoc root)))
+                 (fold (wh/html-sb-close (wh/html-sb-text (wh/html-sb-attr (wh/html-sb-attr (wh/html-sb-embed div root) 'class "x")
+                                                                           'title "y") "hi")))))
+        (chk "dx-accepted-embed-pending-div"
+          (equal (dx-run p2 two (vec (wh/DxDoc frag)))
+                 (fold (wh/html-sb-close (wh/html-sb-text (wh/html-sb-attr (wh/html-sb-attr (wh/html-sb-embed div frag) 'class "x")
+                                                                           'title "y") "hi")))))
+        (chk "dx-refused-then-accepted-embed"
+          (equal (dx-run p3 two (vec (wh/DxDoc root) (wh/DxDoc frag)))
+                 (fold (wh/html-sb-end-open (wh/html-sb-attr (wh/html-sb-embed (wh/html-sb-embed div root) frag) 'class "x")))))
+        (chk "dx-close-after-embed-on-void-fails-closed" (equal (dx-run (cat (dx-o 'br) "m#c") (vec) (vec (wh/DxDoc frag))) ""))
+        (chk "dx-close-after-embed-on-pending-div"
+          (equal (dx-run (cat (dx-o 'div) "m#c") (vec) (vec (wh/DxDoc frag))) (fold (wh/html-sb-close (wh/html-sb-embed div frag)))))
+        (chk "dx-oob-attr-outside-pending-tag-fails-closed"
+          (and (equal (dx-run oob (vec) (vec)) "") (equal (fold (wh/html-sb-run (wh/html-builder-new) oob (vec))) "")))
+        (chk "dx-in-range-attr-outside-pending-tag" (equal (dx-run oob (vec "x") (vec)) "<div></div>"))
+        (chk "dx-128-nested-repeats" (equal (dx-nest-run 128) "x"))
+        (chk "dx-129-nested-repeats-fail-closed" (equal (dx-nest-run 129) ""))
+        (chk "dx-140-nested-repeats-fail-closed" (equal (dx-nest-run 140) "")))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 6. SWAR short-span escaper, i64-digit-word, html-render-id-table-safe & affine builder
+  ;; ---------------------------------------------------------------------------
+
+  ;; Check strbuf-push-html-text! and html-escape-text against byte-at-a-time ref-text (with non-empty prefix).
+  (def- swar-one-p ((s str)) -> bool
+    (let ((want (ref-text s)))
+      (and (equal (strbuf-to-str (wh/strbuf-push-html-text! (strbuf-push-str! (strbuf-new 4) "PFX") s)) (cat "PFX" want))
+           (equal (wh/html-escape-text s) want))))
+
+  ;; Single special byte k (0..4) placed at every position p (0..n-1) in a clean string of length n.
+  (def- swar-singles-p ((n i64) (p i64) (k i64)) -> bool
+    (cond
+      ((fx>= p n) t)
+      ((fx>= k 5) (swar-singles-p n (fx+ p 1) 0))
+      (t (let* ((clean "abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghij")
+                (s (cat (sub clean 0 p) (sub "\"&'<>" k (fx+ k 1)) (sub clean 0 (fx- n (fx+ p 1))))))
+           (and (swar-one-p s) (swar-singles-p n p (fx+ k 1)))))))
+
+  ;; Seeded random strings of length n with dense/sparse specials, controls and high bytes.
+  (def- swar-rand-p ((n i64) (j i64)) -> bool
+    (if (fx>= j 8) t
+      (let* ((a "\"&'<>ab09 \t=/")
+             (s (rand-str a (fx+ (fx* n 97) (fx+ j 13)) n (strbuf-new (fx+ n 1)))))
+        (and (swar-one-p s) (swar-rand-p n (fx+ j 1))))))
+
+  ;; Exhaustive SWAR differential across lengths 0..40 plus 63/64/127/128.
+  (def- swar-lens-p ((n i64)) -> bool
+    (if (fx> n 40)
+      (and (swar-singles-p 63 0 0) (swar-singles-p 64 0 0) (swar-rand-p 127 0) (swar-rand-p 128 0))
+      (and (swar-one-p (rep-str "a" n (strbuf-new (fx+ n 1))))
+           (swar-singles-p n 0 0) (swar-rand-p n 0) (swar-lens-p (fx+ n 1)))))
+
+  ;; Verify strbuf-push-i64-fast! and i64-digit-word across [lo..hi].
+  (def- i64-fast-range-p ((v i64) (hi i64)) -> bool
+    (let* ((want (str v))
+           (got (strbuf-to-str (whe/strbuf-push-i64-fast! (strbuf-new 2) v)))
+           (d (whe/i64-digit-word v))
+           (d-ok (if (and (fx>= v 0) (fx< v 10000))
+                   (and (fx>= d 0) (equal (strbuf-to-str (whe/strbuf-push-digit-word! (strbuf-new 2) d)) want))
+                   (fx= d -1))))
+      (and (equal got want) d-ok (if (fx>= v hi) t (i64-fast-range-p (fx+ v 1) hi)))))
+
+  ;; Build a 2-row table via the affine SafeHtml streaming table builder (zero raw HTML).
+  (def- affine-table-ok-p () -> bool
+    (let* ((upfx (wh/html-safe-url-int-prefix "https://ex.test/u/"))
+           (bad1 (wh/html-safe-url-int-prefix "javascript:alert("))
+           (bad2 (wh/html-safe-url-int-prefix "//evil.test/"))
+           ((tb0 wh/HtmlTableBuf) (wh/html-title-end! (wh/html-title-int! (wh/html-title-text! (wh/html-table-begin 512) "T<") 7)))
+           ((c0 wh/HtmlCellBuf) (wh/html-table-row-begin! tb0))
+           (d0 (wh/html-digits 42))
+           ((c1 wh/HtmlCellBuf) (wh/html-cell-next! (wh/html-cell-digits! c0 d0 42)))
+           ((c2 wh/HtmlCellBuf) (wh/html-cell-next! (wh/html-cell-text! c1 "A & <B>")))
+           ((c3 wh/HtmlCellBuf) (if (null upfx) c2 (wh/html-cell-link-pfx! c2 upfx d0 42 "go<1>")))
+           ((c4 wh/HtmlCellBuf) (wh/html-cell-next! (wh/html-cell-int! (wh/html-cell-next-row! c3) 10005)))
+           ((c5 wh/HtmlCellBuf) (wh/html-cell-next! (wh/html-cell-text! c4 "\"x\"'y'")))
+           ((tb1 wh/HtmlTableBuf) (wh/html-cell-end-row! (wh/html-cell-link! c5 "java\tscript:alert(1)" "bad")))
+           (doc (wh/html-table-finish! tb1))
+           ((eb wh/HtmlTableBuf) (wh/html-title-end! (wh/html-title-text! (wh/html-table-begin 64) "Empty")))
+           (edoc (wh/html-table-finish! eb))
+           (want (cat "<!doctype html><html><head><title>T&lt;7</title></head><body><table><tbody>"
+                      "<tr><td>42</td><td>A &amp; &lt;B&gt;</td><td><a href=\"https://ex.test/u/42\">go&lt;1&gt;</a></td></tr>"
+                      "<tr><td>10005</td><td>&quot;x&quot;&#x27;y&#x27;</td><td><a href=\"#blocked-url\">bad</a></td></tr>"
+                      "</tbody></table></body></html>")))
+      (and (chk "affine-pfx-ok" (not (null upfx)))
+           (chk "affine-pfx-reject-js" (null bad1))
+           (chk "affine-pfx-reject-proto-rel" (null bad2))
+           (chk "affine-table-bytes" (equal (wh/safehtml-bytes doc) want))
+           (chk "affine-empty-bytes" (equal (wh/safehtml-bytes edoc)
+                                       "<!doctype html><html><head><title>Empty</title></head><body><table><tbody></tbody></table></body></html>")))))
+
+  ;; SWAR escaper, i64-digit-word, direct-streaming ID table, 16 MiB cap, metadata and affine builder checks.
+  (def test-swar-and-id-table () -> bool
+    (let* ((w4-100 (wh/html-render-id-table-safe "Page " 100 10000 100
+                     "User <" "> & \"quote\" 'x'" "https://example.com/u/" 8 "java\tscript:alert(1)" "profile"))
+           (over (wh/html-render-id-table-safe "Big" nil 0 500000 "a" "b" "https://e.test/" 0 "" "x"))
+           (frag-res (wh/safehtml-to-fragment w4-100))
+           (emb-res (wh/html-sb-embed-checked (wh/html-sb-open (wh/html-builder-new) 'div) w4-100)))
+      (and (chk "swar-exhaustive-0..40+63+64+128" (swar-lens-p 0))
+           (chk "i64-fast-range--100..10200" (i64-fast-range-p -100 10200))
+           (chk "i64-fast-61bit-edges" (and (i64-fast-range-p 1152921504606846970 1152921504606846975)
+                                            (i64-fast-range-p -1152921504606846975 -1152921504606846970)))
+           (id-table-eq-p "w4-pg0" "Page " 0 0 100 "User <" "> & \"quote\" 'x'" "https://example.com/u/" 8 "java\tscript:alert(1)" "profile")
+           (id-table-eq-p "w4-pg100" "Page " 100 10000 100 "User <" "> & \"quote\" 'x'" "https://example.com/u/" 8 "java\tscript:alert(1)" "profile")
+           (id-table-eq-p "w4-pg150" "Page " 150 15000 100 "User <" "> & \"quote\" 'x'" "https://example.com/u/" 8 "java\tscript:alert(1)" "profile")
+           (id-table-eq-p "zero-rows" "Empty <x>" nil 0 0 "a" "b" "https://e.test/" 8 "javascript:x" "go")
+           (id-table-eq-p "neg-rows" "Neg" -7 0 -3 "a" "b" "https://e.test/" 0 "" "go")
+           (id-table-eq-p "stride-0" "Uniform " 5 -10 12 "<" ">" "https://e.test/?a=1&u=" 0 "" "view & go")
+           (id-table-eq-p "stride-1" "AllAlt" nil 0 4 "p" "q" "https://e.test/" 1 "javascript:alert(1)" "x")
+           (id-table-eq-p "stride-3" "Mod3" nil 998 9 "\"" "'" "/u/" 3 "https://ok.test/a&b" "<b>k</b>")
+           (id-table-eq-p "unsafe-pfx" "</title><script>" 1 0 5 "a" "b" "javascript:alert(" 0 "" "x")
+           (id-table-eq-p "proto-rel-pfx" "P" nil 0 5 "a" "b" "//evil.test/" 2 "/ok" "x")
+           (chk "id-tbl-over-16m-empty" (and (equal (wh/safehtml-bytes over) "") (fx= (wh/safehtml-byte-len over) 0)))
+           (chk "id-tbl-meta-refuses-fragment" (match frag-res ((res/Err _) t) (_ nil)))
+           (chk "id-tbl-meta-refuses-embed-doc-root" (match emb-res ((res/Err _) t) (_ nil)))
+           (affine-table-ok-p))))
+)

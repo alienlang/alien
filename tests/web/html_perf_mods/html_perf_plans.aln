@@ -1,0 +1,130 @@
+;;; ID table plan exhaustive and oracle sweep groups.
+
+(module html_perf_mods.html_perf_plans
+  (import result :as res)
+  (import web.html :as wh)
+  (import web_unit_helpers :only (chk))
+  (import html_perf_mods.html_perf_kit :only (bs dbl id-table-eq-p))
+  (import html_perf_mods.html_perf_tables :only (w4-doc))
+  (export test-id-table-plan-exhaustive oracle-sweep-bases)
+
+
+  ;; Exhaustive differential parity of html-render-id-table-plan-safe vs html-render-id-table-safe across decimal
+  ;; width boundaries, counts, alt-strides, title-ids, XSS/unsafe URLs, unused inputs, and tight 16 MiB caps.
+  (def- plan-diff-counts ((p wh/IdTablePlan) (tpre str) (npre str) (npost str) (upfx str) (astr i64) (aurl str)
+                          (ltxt str) (tid (? i64)) (base i64) (cs (list i64))) -> bool
+    (if (null cs)
+      t
+      (let* ((cnt (car cs))
+             (d1 (wh/html-render-id-table-safe tpre tid base cnt npre npost upfx astr aurl ltxt))
+             (d2 (wh/html-render-id-table-plan-safe p tid base cnt)))
+        (and (chk (cat "plan-diff-b" (str base) "-c" (str cnt) "-s" (str astr))
+               (and (equal (wh/safehtml-bytes d2) (wh/safehtml-bytes d1))
+                    (fx= (wh/safehtml-byte-len d2) (wh/safehtml-byte-len d1))))
+             (plan-diff-counts p tpre npre npost upfx astr aurl ltxt tid base (cdr cs))))))
+
+  (def- plan-diff-bases ((p wh/IdTablePlan) (tpre str) (npre str) (npost str) (upfx str) (astr i64) (aurl str)
+                         (ltxt str) (tid (? i64)) (bs (list i64)) (cs (list i64))) -> bool
+    (if (null bs)
+      t
+      (and (plan-diff-counts p tpre npre npost upfx astr aurl ltxt tid (car bs) cs)
+           (plan-diff-bases p tpre npre npost upfx astr aurl ltxt tid (cdr bs) cs))))
+
+  (def- plan-diff-strides ((tpre str) (npre str) (npost str) (upfx str) (aurl str) (ltxt str)
+                           (ss (list i64)) (bs (list i64)) (cs (list i64))) -> bool
+    (if (null ss)
+      t
+      (let* ((astr (car ss))
+             (p (wh/html-compile-id-table-plan tpre npre npost upfx astr aurl ltxt)))
+        (and (chk (cat "plan-ok-s" (str astr)) (wh/id-table-plan-ok-p p))
+             (plan-diff-bases p tpre npre npost upfx astr aurl ltxt 0 bs cs)
+             (plan-diff-strides tpre npre npost upfx aurl ltxt (cdr ss) bs cs)))))
+
+  (def- plan-diff-tids ((p wh/IdTablePlan) (tpre str) (npre str) (npost str) (upfx str) (astr i64) (aurl str)
+                        (ltxt str) (tids (list (? i64)))) -> bool
+    (if (null tids)
+      t
+      (let ((tid (car tids)))
+        (and (plan-diff-counts p tpre npre npost upfx astr aurl ltxt tid 995 (list -1 0 1 2 8 15 100))
+             (plan-diff-tids p tpre npre npost upfx astr aurl ltxt (cdr tids))))))
+
+  (def test-id-table-plan-exhaustive () -> bool
+    (let* ((tpre "Page <script>&\"' ")
+           (npre "User <")
+           (npost "> & \"quote\" 'x'")
+           (upfx "https://example.com/u/?a=1&id=")
+           (aurl "java\tscript:alert(1)")
+           (ltxt "go <&\"'>")
+           (bases (list -5 0 8 95 995 9995 100000))
+           (counts (list -1 0 1 2 7 8 9 15 16 17 99 100 101))
+           (strides (list -1 0 1 2 3 7 8 129))
+           (p-w4 (wh/html-compile-id-table-plan "Page " npre npost "https://example.com/u/" 8 aurl "profile"))
+           (p-bad-js (wh/html-compile-id-table-plan "P" "a" "b" "javascript:alert(1)" 3 "http://x\\y" "go"))
+           (p-bad-ctl (wh/html-compile-id-table-plan "P" "a" "b" (cat "/u/" (bs (list 7))) 2 (cat "https://e.test/" (bs (list 127))) "go"))
+           (p-bad-bs (wh/html-compile-id-table-plan "P" "a" "b" "http://x\\y" 0 "" "go"))
+           (q4 (dbl "\"" 22))
+           (amp4 (cat "/" (dbl "&" 22)))
+           (a16-tight (dbl "a" 23))
+           (p-ov-title (wh/html-compile-id-table-plan q4 "a" "b" "/u/" 0 "" "go"))
+           (p-ov-link (wh/html-compile-id-table-plan "P" "a" "b" "/u/" 0 "" q4))
+           (p-ov-name (wh/html-compile-id-table-plan "P" q4 "b" "/u/" 0 "" "go"))
+           (p-ov-pfx0 (wh/html-compile-id-table-plan "P" "a" "b" amp4 0 "/ok" "go"))
+           (p-ov-pfx1 (wh/html-compile-id-table-plan "P" "a" "b" amp4 1 "/ok" "go"))
+           (p-ov-pfx2 (wh/html-compile-id-table-plan "P" "a" "b" amp4 2 "/ok" "go"))
+           (p-ov-alt (wh/html-compile-id-table-plan "P" "a" "b" "/u/" 2 amp4 "go"))
+           (p-tight (wh/html-compile-id-table-plan a16-tight "a" "b" "/u/" 2 "/ok" "go"))
+           (w4-doc (wh/html-render-id-table-plan-safe p-w4 42 4200 100)))
+      (and (plan-diff-strides tpre npre npost upfx aurl ltxt strides bases counts)
+           (plan-diff-tids p-w4 "Page " npre npost "https://example.com/u/" 8 aurl "profile" (list nil 0 -42 999999))
+           ;; i64 overflow boundary: base = 1152921504606846970, count up to 6 (max uid = 1152921504606846975 = FX-MAX).
+           (plan-diff-counts p-w4 "Page " npre npost "https://example.com/u/" 8 aurl "profile" 7 1152921504606846970 (list 0 1 2 5 6))
+           ;; Unsafe url-pfx / alt-url parity (including javascript:, backslash, C0, DEL).
+           (plan-diff-counts p-bad-js "P" "a" "b" "javascript:alert(1)" 3 "http://x\\y" "go" nil -2 (list 0 1 2 5 10))
+           (plan-diff-counts p-bad-ctl "P" "a" "b" (cat "/u/" (bs (list 7))) 2 (cat "https://e.test/" (bs (list 127))) "go" 9 99 (list 0 1 2 6))
+           (plan-diff-counts p-bad-bs "P" "a" "b" "http://x\\y" 0 "" "go" 1 1000 (list 0 1 4))
+           ;; Invalid / oversized plans: id-table-plan-ok-p and exact unused-input parity vs html-render-id-table-safe.
+           (chk "plan-ov-title-not-ok" (not (wh/id-table-plan-ok-p p-ov-title)))
+           (chk "plan-ov-link-not-ok" (not (wh/id-table-plan-ok-p p-ov-link)))
+           (chk "plan-ov-name-not-ok" (not (wh/id-table-plan-ok-p p-ov-name)))
+           (chk "plan-ov-pfx0-not-ok" (not (wh/id-table-plan-ok-p p-ov-pfx0)))
+           (chk "plan-ov-pfx1-ok" (wh/id-table-plan-ok-p p-ov-pfx1))
+           (chk "plan-ov-pfx2-not-ok" (not (wh/id-table-plan-ok-p p-ov-pfx2)))
+           (chk "plan-ov-alt-not-ok" (not (wh/id-table-plan-ok-p p-ov-alt)))
+           (plan-diff-counts p-ov-title q4 "a" "b" "/u/" 0 "" "go" nil 0 (list 0 1))
+           (plan-diff-counts p-ov-link "P" "a" "b" "/u/" 0 "" q4 7 0 (list 0 1))
+           (plan-diff-counts p-ov-name "P" q4 "b" "/u/" 0 "" "go" 7 0 (list 0 1))
+           (plan-diff-counts p-ov-pfx0 "P" "a" "b" amp4 0 "/ok" "go" nil 0 (list 0 1 2))
+           (plan-diff-counts p-ov-pfx1 "P" "a" "b" amp4 1 "/ok" "go" nil 0 (list 0 1 3))
+           (plan-diff-counts p-ov-pfx2 "P" "a" "b" amp4 2 "/ok" "go" nil 0 (list 0 1 2))
+           (plan-diff-counts p-ov-alt "P" "a" "b" "/u/" 2 amp4 "go" nil 0 (list 0 1 2))
+           ;; Tight 16 MiB cap: 8 MiB title leaves ~8 MiB room (~50k rows fit, 200k fails closed to empty).
+           (chk "plan-tight-100-fits" (equal (wh/safehtml-bytes (wh/html-render-id-table-plan-safe p-tight 1 0 100))
+                                             (wh/safehtml-bytes (wh/html-render-id-table-safe a16-tight 1 0 100 "a" "b" "/u/" 2 "/ok" "go"))))
+           (chk "plan-tight-over-empty" (and (equal (wh/safehtml-bytes (wh/html-render-id-table-plan-safe p-tight 1 0 200000)) "")
+                                             (equal (wh/safehtml-bytes (wh/html-render-id-table-safe a16-tight 1 0 200000 "a" "b" "/u/" 2 "/ok" "go")) "")))
+           (chk "plan-over-420k-empty" (equal (wh/safehtml-bytes (wh/html-render-id-table-plan-safe p-w4 0 0 500000)) ""))
+           ;; SafeHtml doc-root metadata parity (refuses fragment conversion and embedding).
+           (chk "plan-meta-refuses-fragment" (match (wh/safehtml-to-fragment w4-doc) ((res/Err _) t) (_ nil)))
+           (chk "plan-meta-refuses-embed" (match (wh/html-sb-embed-checked (wh/html-sb-open (wh/html-builder-new) 'div) w4-doc)
+                                            ((res/Err _) t) (_ nil))))))
+
+  ;; Independent html-render-table-page-safe oracle sweep across starts x counts x strides.
+  (def- oracle-sweep-strides ((b i64) (c i64) (ss (list i64))) -> bool
+    (if (null ss) t
+      (let ((s (car ss)))
+        (and (id-table-eq-p (cat "orc-b" (str b) "-c" (str c) "-s" (str s))
+               "P" b b c "a<" ">b" "/u/" s "/alt" "go")
+             (oracle-sweep-strides b c (cdr ss))))))
+
+  ;; Run oracle-sweep-strides for base b across every row count in cs.
+  (def- oracle-sweep-counts ((b i64) (cs (list i64)) (ss (list i64))) -> bool
+    (if (null cs) t
+      (and (oracle-sweep-strides b (car cs) ss)
+           (oracle-sweep-counts b (cdr cs) ss))))
+
+  ;; Run oracle-sweep-counts across every starting base ID in bs.
+  (def oracle-sweep-bases ((bs (list i64)) (cs (list i64)) (ss (list i64))) -> bool
+    (if (null bs) t
+      (and (oracle-sweep-counts (car bs) cs ss)
+           (oracle-sweep-bases (cdr bs) cs ss))))
+)
