@@ -5,11 +5,10 @@ import AlienMediaCore
 final class AlienMediaTests: XCTestCase {
     private static let tinyPng = Data(base64Encoded: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==")!
     private static let minimalGif = Data([0x47, 0x49, 0x46, 0x38, 0x39, 0x61, 4, 0, 3, 0, 0, 0, 0, 0x3b])
-    private static let minimalBmp: Data = {
-        var b = [UInt8](repeating: 0, count: 54)
-        b[0] = 0x42; b[1] = 0x4d; b[2] = 54; b[10] = 54; b[14] = 40; b[18] = 2; b[22] = 2; b[26] = 1; b[28] = 24
-        return Data(b)
-    }()
+    private static let minimalBmp = Data(
+        ([0x42, 0x4d, 54, 0, 0, 0, 0, 0, 0, 0, 54, 0, 0, 0,
+          40, 0, 0, 0, 2, 0, 0, 0, 2, 0, 0, 0, 1, 0, 24] as [UInt8])
+            + [UInt8](repeating: 0, count: 25))
     private static let minimalProgressiveJpeg = Data([
         0xff, 0xd8, 0xff, 0xc2, 0, 17, 8, 0, 6, 0, 10, 3, 1, 17, 0, 2, 17, 1, 3, 17, 1, 0xff, 0xd9
     ])
@@ -18,15 +17,14 @@ final class AlienMediaTests: XCTestCase {
         0x56, 0x50, 0x38, 0x58, 10, 0, 0, 0, 2, 0, 0, 0, 4, 0, 0, 3, 0, 0
     ])
 
-    private static let expectedProfile: String = {
+    private static let isDecodeOnlyProfile: Bool = {
         if let env = ProcessInfo.processInfo.environment["AMM_TEST_PROFILE"]?.lowercased(),
-           env == "decode" || env == "full" { return env }
+           env == "decode" || env == "full" { return env == "decode" }
         do {
             _ = try AlienMedia.encode(pixels: Data([0, 0, 0, 255]), width: 1, height: 1, pixelFormat: .rgba8, format: .png)
-            return "full"
-        } catch AlienMediaError.profileDisabled { return "decode" } catch { return "full" }
+            return false
+        } catch AlienMediaError.profileDisabled { return true } catch { return false }
     }()
-    private static var isDecodeOnlyProfile: Bool { expectedProfile == "decode" }
 
     private static func expectErr(_ ctx: String, _ match: @escaping (AlienMediaError) -> Bool, _ body: () throws -> Any) {
         XCTAssertThrowsError(try body()) { err in
@@ -50,11 +48,18 @@ final class AlienMediaTests: XCTestCase {
         expectErr(ctx, { if case .invalidArg(let m) = $0 { !nonEmpty || !m.isEmpty } else { false } }, body)
     }
 
+    /// In the decode-only profile, checks that a full-profile call rejects both inputs, then reports to skip.
+    private static func needFullProfile(_ ctx: String, _ call: (Data) throws -> Any) -> Bool {
+        guard isDecodeOnlyProfile else { return true }
+        for (tag, data) in [("tinyPng", tinyPng), ("empty", Data())] {
+            expectProfileDisabled("\(ctx) \(tag)") { try call(data) }
+        }
+        return false
+    }
+
     /// Packed pixels in row order, with one channel array per (x, y).
     private static func pixels(_ w: Int, _ h: Int, _ pixel: (Int, Int) -> [UInt8]) -> Data {
-        var data = Data()
-        for y in 0..<h { for x in 0..<w { data.append(contentsOf: pixel(x, y)) } }
-        return data
+        Data((0..<h).flatMap { y in (0..<w).flatMap { x in pixel(x, y) } })
     }
 
     /// The typed helpers of one metadata value: presence of ICC, EXIF and XMP, then the derived fields.
@@ -74,15 +79,15 @@ final class AlienMediaTests: XCTestCase {
             tiff += [UInt8(truncatingIfNeeded: preview.count), UInt8(preview.count >> 8), 0, 0, 0, 0, 0, 0]
             tiff += preview
         }
-        let segs: [(UInt8, [UInt8], [UInt8])] = [
-            (0xe2, Array("ICC_PROFILE".utf8) + [0, 1, 1], [UInt8](repeating: 0x41, count: 16)),
-            (0xe1, Array("http://ns.adobe.com/xap/1.0/".utf8) + [0], Array("<x:xmpmeta/>".utf8)),
-            (0xe1, Array("Exif".utf8) + [0, 0], tiff),
+        let segs: [(UInt8, [UInt8])] = [
+            (0xe2, Array("ICC_PROFILE".utf8) + [0, 1, 1] + [UInt8](repeating: 0x41, count: 16)),
+            (0xe1, Array("http://ns.adobe.com/xap/1.0/".utf8) + [0] + Array("<x:xmpmeta/>".utf8)),
+            (0xe1, Array("Exif".utf8) + [0, 0] + tiff),
         ]
         var out = Data([0xff, 0xd8])
-        for (m, h, p) in segs {
-            let n = 2 + h.count + p.count
-            out.append(contentsOf: [0xff, m, UInt8((n >> 8) & 0xff), UInt8(n & 0xff)] + h + p)
+        for (m, body) in segs {
+            let n = 2 + body.count
+            out.append(contentsOf: [0xff, m, UInt8((n >> 8) & 0xff), UInt8(n & 0xff)] + body)
         }
         out.append(jpg.dropFirst(2))
         return out
@@ -100,7 +105,7 @@ final class AlienMediaTests: XCTestCase {
         XCTAssertEqual(img.channels, 4)
         XCTAssertEqual(img.pixelFormat, .rgba8)
         XCTAssertEqual(img.pixels.count, 4)
-        var badLim = AlienMedia.defaultLimits()
+        var badLim = lim
         badLim.struct_size = 0
         Self.expectInvalidArg("decode bad struct_size") { try AlienMedia.decode(Self.tinyPng, limits: badLim) }
         if !Self.isDecodeOnlyProfile {
@@ -130,11 +135,7 @@ final class AlienMediaTests: XCTestCase {
     }
 
     func testProbeContainers() throws {
-        if Self.isDecodeOnlyProfile {
-            Self.expectProfileDisabled("probe tinyPng") { try AlienMedia.probe(Self.tinyPng) }
-            Self.expectProfileDisabled("probe empty") { try AlienMedia.probe(Data()) }
-            return
-        }
+        guard Self.needFullProfile("probe", AlienMedia.probe) else { return }
         // Every field of every container, not just the ones that differ.
         let cases: [(Data, AlienMediaProbe)] = [
             (Self.tinyPng, AlienMediaProbe(format: .png, width: 1, height: 1, channels: 4, bitDepth: 8,
@@ -152,11 +153,9 @@ final class AlienMediaTests: XCTestCase {
     }
 
     func testDecodeRegionMatchesFullDecodeAndRejectsOOB() throws {
-        if Self.isDecodeOnlyProfile {
-            Self.expectProfileDisabled("region tinyPng") { try AlienMedia.decodeRegion(Self.tinyPng, x: 0, y: 0, width: 1, height: 1) }
-            Self.expectProfileDisabled("region empty") { try AlienMedia.decodeRegion(Data(), x: 0, y: 0, width: 1, height: 1) }
-            return
-        }
+        guard Self.needFullProfile("region", {
+            try AlienMedia.decodeRegion($0, x: 0, y: 0, width: 1, height: 1)
+        }) else { return }
         let (w, h) = (8, 4)
         let rgba = Self.pixels(w, h) { x, y in
             [UInt8((x * 31) & 0xff), UInt8((y * 63) & 0xff), UInt8(((x + y) * 19) & 0xff), 255]
@@ -164,17 +163,12 @@ final class AlienMediaTests: XCTestCase {
         let encodedPng = try AlienMedia.encode(pixels: rgba, width: w, height: h, pixelFormat: .rgba8, format: .png)
         let full = try AlienMedia.decode(encodedPng)
         let reg = try AlienMedia.decodeRegion(encodedPng, x: 2, y: 1, width: 5, height: 3)
-        XCTAssertEqual(reg.width, 5)
-        XCTAssertEqual(reg.height, 3)
-        XCTAssertEqual(reg.channels, 4)
-        XCTAssertEqual(reg.pixelFormat, .rgba8)
-        XCTAssertEqual(reg.orientation, 1)
-        XCTAssertFalse(reg.orientationApplied)
-        XCTAssertEqual(reg.pixels.count, 5 * 3 * 4)
         // Each region row is the five pixels from x=2 of the same row of the full decode.
         var want = Data()
         for y in 1...3 { want.append(full.pixels[((y * w + 2) * 4)..<((y * w + 7) * 4)]) }
-        XCTAssertEqual(reg.pixels, want)
+        XCTAssertEqual(reg, AlienDecodedImage(
+            pixels: want, width: 5, height: 3, channels: 4,
+            pixelFormat: .rgba8, orientation: 1, orientationApplied: false))
         Self.expectInvalidArg("OOB region") { try AlienMedia.decodeRegion(encodedPng, x: 8, y: 0, width: 1, height: 1) }
         var tight = AlienMedia.defaultLimits()
         tight.max_output_bytes = 59
@@ -184,15 +178,9 @@ final class AlienMediaTests: XCTestCase {
     }
 
     func testExtractMetaIccExifXmp() throws {
-        if Self.isDecodeOnlyProfile {
-            Self.expectProfileDisabled("meta tinyPng") { try AlienMedia.extractMeta(Self.tinyPng) }
-            Self.expectProfileDisabled("meta empty") { try AlienMedia.extractMeta(Data()) }
-            return
-        }
+        guard Self.needFullProfile("meta", AlienMedia.extractMeta) else { return }
         let plain = try AlienMedia.extractMeta(Self.tinyPng)
-        XCTAssertNil(plain.icc)
-        XCTAssertNil(plain.exif)
-        XCTAssertNil(plain.xmp)
+        XCTAssertEqual(plain, AlienMediaMeta(icc: nil, exif: nil, xmp: nil))
         Self.checkMetaHelpers(plain, has: [false, false, false], total: 0, xmp: nil, orientation: 1)
 
         let rgb = Data([10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120])
@@ -207,8 +195,11 @@ final class AlienMediaTests: XCTestCase {
     }
 
     func testAlienMediaMetaTypedHelpers() {
-        let empty = AlienMediaMeta(icc: nil, exif: nil, xmp: nil)
-        Self.checkMetaHelpers(empty, has: [false, false, false], total: 0, xmp: nil, orientation: 1)
+        let empties = [AlienMediaMeta(icc: nil, exif: nil, xmp: nil),
+                       AlienMediaMeta(icc: Data(), exif: Data(), xmp: Data())]
+        for empty in empties {
+            Self.checkMetaHelpers(empty, has: [false, false, false], total: 0, xmp: nil, orientation: 1)
+        }
 
         let beExif = Data([0x4d, 0x4d, 0, 42, 0, 0, 0, 8, 0, 1, 1, 0x12, 0, 3, 0, 0, 0, 1, 0, 8, 0, 0, 0, 0, 0, 0])
         let pop = AlienMediaMeta(icc: Data([1, 2, 3]), exif: beExif, xmp: Data("<x:xmpmeta/>".utf8))
@@ -234,10 +225,9 @@ final class AlienMediaTests: XCTestCase {
     }
 
     func testDecodeThumbnail() throws {
-        if Self.isDecodeOnlyProfile {
-            Self.expectProfileDisabled("thumbnail") { try AlienMedia.decodeThumbnail(Self.tinyPng, maxWidth: 16, maxHeight: 16) }
-            return
-        }
+        guard Self.needFullProfile("thumbnail", {
+            try AlienMedia.decodeThumbnail($0, maxWidth: 16, maxHeight: 16)
+        }) else { return }
         let (w, h) = (16, 12)
         let rgb = Self.pixels(w, h) { x, y in [UInt8((x * 15) & 0xff), UInt8((y * 20) & 0xff), 128] }
         let jpg = try AlienMedia.encode(pixels: rgb, width: w, height: h, pixelFormat: .rgb8, format: .jpeg, quality: 90)
