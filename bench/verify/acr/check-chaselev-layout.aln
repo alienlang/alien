@@ -33,6 +33,7 @@
 ;;; - a condition on the base: rt_acr_deliver_msg uses a worker picked by index only where `w == cur_w`;
 ;;; - a lock that a routine returns or finds in a table, one that the caller of a routine holds, and one that is taken on some
 ;;;   ways only and told by a result. `with no lock seen` is a question for the reader there, not a finding;
+;;; - a lock that a routine takes or frees as an argument says, such as rt_lib_fork_lock: for its caller, nothing happens to the lock;
 ;;; - whether a lock is the right one: `with no lock seen` needs a way without any. A routine named _locked is taken to hold its
 ;;;   lock: a call that it makes of another such routine that uses a context has a row, but the row never asks about the lock;
 ;;; - that a routine does not return, as one that ends the program. The check takes it that each call returns;
