@@ -1,0 +1,144 @@
+;;; Fake DOM, bundle fetch, and Wasm memory and traffic instrumentation.
+(module playground.pages_instrumented_dom
+  (export ui-setup ui-slots el elv txt cls fire-x fire set-el find-under walk-el)
+  (import playground.pages_steps :only (arr bind-step call-step cb ex ex2 ja jq jqs ref refs s-call step))
+  (import playground.pages_instrumented_dsl :only (invk-x invk rfx set-at when-do bump))
+
+  ;; Fake-DOM setAttribute reflecting class, value, id, and boolean disabled / checked / hidden attributes onto the
+  ;; element's properties, as a browser does.
+  (def- ui-set-attr () -> str
+    (let ((k (ref "k"))
+          (v (ref "v"))
+          (self (arr (jq "$this"))))
+      (cb nil (list "k" "v")
+          (list (call-step "" (list "$this" "attrs" "set") k (ex "str" v))
+                (when-do (ex2 "eq" k (jq "class")) (list (step "set" self (jq "className") v)))
+                (when-do (ex2 "includes" (ja (jqs (list "disabled" "checked" "hidden") nil)) k)
+                         (list (step "set" self k "true")))
+                (when-do (ex2 "includes" (ja (jqs (list "value" "id") nil)) k) (list (step "set" self k v))))
+          "null" nil)))
+
+  ;; Expression creating a fake-DOM element for tag expression tg in namespace expression ns via env factory mkEl.
+  (def- mk-el ((tg str) (ns str)) -> str
+    (invk (ref "mkEl") "" (list tg ns)))
+
+  ;; Global fake document: createElement throws for tag failTag (an injected layout failure), SVG nodes keep their
+  ;; namespace, text nodes are inert, and ids resolve from the shell root.
+  (def- ui-document () -> str
+    (let ((tg (ref "t")))
+      (cat "{\"createElement\":"
+           (cb nil (list "t")
+               (list (when-do (ex2 "eq" tg (ref "failTag"))
+                              (list (step "throw" (jq "injected layout failure")))))
+               (mk-el tg (jq "")) nil)
+           ",\"createElementNS\":" (cb nil (list "ns" "t") nil (mk-el tg (ref "ns")) nil)
+           ",\"createTextNode\":" (cb nil (list "t") nil (cat "{\"textContent\":" tg "}") nil)
+           ",\"getElementById\":"
+           (cb nil (list "id") nil (invk (ref "shell") "findById" (list (ref "id"))) nil)
+           "}")))
+
+  ;; Global fake fetch serving bundle files from wd by basename (the manifest JSON and Wasm bytes).
+  (def- ui-fetch ((wd str)) -> str
+    (let ((p (invk (ref "path") "join"
+                   (list (jq wd) (invk (ref "path") "basename" (list (ex "str" (ref "u"))))))))
+      (cb t (list "u") (list (step "read" (jq "raw") p (jq "bin")))
+          (cat "{\"ok\":true,\"status\":200,\"json\":" (cb t nil nil (ex "parse" (ex "utf8of" (ref "raw"))) nil)
+               ",\"arrayBuffer\":" (cb t nil nil (ref "raw" "buffer") nil) "}")
+          nil)))
+
+  ;; WebAssembly.Instance stand-in for the UI run: playground cores are recorded in cores, and each function export
+  ;; scans linear memory for the io.probe canary at entry and adds pg_step_json input bytes to io.stepBytes.
+  (def- ui-instance () -> str
+    (let* ((fun (ref "kv" "1"))
+           (probe (ref "io" "probe"))
+           (mem (invk (ref "Buffer") "from" (list (ref "e" "memory" "buffer"))))
+           (scan (when-do (ex2 "and" probe (invk mem "includes" (list probe))) (list (bump "io" "hits" "1"))))
+           (count (when-do (ex2 "eq" (ref "kv" "0") (jq "pg_step_json"))
+                           (list (bump "io" "stepBytes" (ref "$args" "1")))))
+           (wrap (cb nil nil (list scan count) (invk-x fun "" (ref "$args")) t))
+           (entry (ex "cond" (arr (ex2 "eq" (ex "typeof" fun) (jq "function")) (arr (ref "kv" "0") wrap) (ref "kv")))))
+      (cb nil (list "m" "i")
+          (list (step "new" (jq "inst") (arr (jq "RI")) (arr (ref "m") (ref "i")))
+                (bind-step "e" (ref "inst" "exports"))
+                (when-do (ex2 "eq" (ex "typeof" (ref "e" "pg_view_json")) (jq "function"))
+                         (list (step "push" (jq "cores") (ref "e"))
+                               (step "def_prop" (arr (jq "inst")) (jq "exports") (ex "fromEnt"
+                                             (ex "map" (arr (ex "entries" (ref "e")) (jq "kv") entry)))))))
+          (ref "inst") nil)))
+
+  ;; Fake-DOM textContent getter, as a browser computes it: own text followed by every child's text, in order.
+  (def- ui-text-get () -> str
+    (let ((kids (ex "map" (arr (ref "$this" "children") (jq "c") (ref "c" "textContent")))))
+      (cb nil nil nil (ex2 "cat" (ref "$this" "_text") (ex "cat" kids)) nil)))
+
+  ;; Steps: install the fake DOM (a reflecting FakeEl prototype with browser textContent concatenation, browser-exact
+  ;; tagName case, and the shell root), the probing WebAssembly.Instance, and the bundle-serving fetch.
+  (def ui-setup ((wd str)) -> (list str)
+    (list (step "mk" (jq "fe0") (jq "fake_el") "{}") (bind-step "FE" (ref "fe0" "constructor"))
+          (call-step "P" (list "Object" "create") (ref "FE" "prototype"))
+          (set-at (list "P") "setAttribute" (ui-set-attr))
+          (call-step "td" (list "Object" "getOwnPropertyDescriptor") (ref "FE" "prototype") (jq "textContent"))
+          (call-step "" (list "Object" "defineProperty") (ref "P") (jq "textContent") (ex2 "spread" (ref "td") (cat "{\"get\":" (ui-text-get) "}")))
+          (bind-step "mkEl" (cb nil (list "t" "ns")
+                        (list (step "new" (jq "n") (arr (jq "FE")) (arr (ref "t") "null"))
+                              (call-step "" (list "Object" "setPrototypeOf") (ref "n") (ref "P"))
+                              (set-at (list "n") "ns" (ex2 "nullish" (ref "ns") (jq "")))
+                              (set-at (list "n") "tagName"
+                                      (ex "cond" (arr (ref "n" "ns") (ref "t") (invk (ref "t") "toUpperCase" nil)))))
+                        (ref "n") nil))
+          (bind-step "shell" (mk-el (jq "div") (jq ""))) (bind-step "failTag" (jq "main"))
+          (bind-step "cores" "[]") (bind-step "io" "{\"probe\":null,\"hits\":0,\"stepBytes\":0}")
+          (bind-step "fetch0" (ref "global" "fetch"))
+          (set-at (list "global" "WebAssembly") "Instance" (ui-instance))
+          (set-at (list "global") "document" (ui-document))
+          (set-at (list "global") "fetch" (ui-fetch wd))))
+
+  ;; Steps creating fake-DOM div slot<i> for each id of ids.
+  (def- slot-steps ((ids (list str)) (i i64) (acc (list str))) -> (list str)
+    (if (null ids)
+      (reverse acc)
+      (let ((v (cat "slot" (str i))))
+        (slot-steps (cdr ids) (fx+ i 1)
+                    (cons (call-step "" (list v "setAttribute") (jq "id") (jq (car ids)))
+                          (cons (bind-step v (mk-el (jq "div") (jq ""))) acc))))))
+
+  ;; Steps: give the shell root fresh index.html mount slots (pg-top, error-banner, pg-main).
+  (def ui-slots () -> (list str)
+    (append (slot-steps (list "pg-top" "error-banner" "pg-main") 0 nil)
+            (list (s-call "" (list "shell" "replaceChildren") (refs (list "slot0" "slot1" "slot2") nil)))))
+
+  ;; Expression: the fake-DOM element with id.
+  (def el ((id str)) -> str
+    (invk (ref "shell") "findById" (list (jq id))))
+
+  ;; Expression: property path props of the fake-DOM element with id.
+  (def elv ((id str) (props (list str))) -> str
+    (rfx (el id) props))
+
+  ;; Expression: the text of the fake-DOM element with id.
+  (def txt ((id str)) -> str
+    (elv id (list "textContent")))
+
+  ;; Expression: the class of the fake-DOM element with id.
+  (def cls ((id str)) -> str
+    (elv id (list "className")))
+
+  ;; Expression dispatching event type on the element with id (each listener awaited in turn).
+  (def fire-x ((id str) (type str)) -> str
+    (invk (el id) "dispatchAsync" (list (jq type))))
+
+  ;; Step: await dispatching event type on the element with id.
+  (def fire ((id str) (type str)) -> str
+    (step "await" (jq "") (fire-x id type)))
+
+  ;; Step: set property k of the element with id to raw JSON value v.
+  (def set-el ((id str) (k str) (v str)) -> str
+    (step "set" (arr (el id)) (jq k) v))
+
+  ;; Expression: the first node under the element with id (depth-first, via env walk list w) whose property k is v.
+  (def find-under ((w str) (k str) (v str)) -> str
+    (ex "find" (arr (ref w) (jq "x") (ex2 "eq" (ref "x" k) (jq v)))))
+
+  ;; Steps binding env walk list w to the depth-first nodes under the element with id.
+  (def walk-el ((w str) (id str)) -> str
+    (step "mk" (jq w) (jq "walk") (cat "{\"root\":" (el id) "}"))))

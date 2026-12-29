@@ -1,0 +1,141 @@
+;;; Faulty Wasm core hooks, overlapping spans, and malformed step scenarios.
+(module playground.pages_instrumented_faults
+  (export dsl-faulty)
+  (import playground.pages_steps :only (alien-code arr bind-step call-step cb ex ex2 ja jq jqs ref rf-opt s-out s-try step))
+  (import playground.pages_instrumented_dsl :only (invk-x invk set-at when-do bump))
+
+  ;; Step: return x from the enclosing callback when expression c holds.
+  (def- ret-if ((c str) (x str)) -> str
+    (when-do c (list (step "return" x))))
+
+  ;; Expression: the code of try result tv when it threw a bundle AlienDBError (instanceof-checked via alien-code, else
+  ;; "not-alien-db-error"), or its raw message when msg.
+  (def- raw-of ((tv str) (msg bool)) -> str
+    (if msg (rf-opt (list tv "raw" "message") t) (alien-code tv)))
+
+  ;; Step: call fn without awaiting it, so only a synchronous throw is caught into as (a returned Promise is ok).
+  (def- s-try-sync ((as str) (fn (list str)) (args (list str))) -> str
+    (step "sync" (arr (s-try as fn args))))
+
+  ;; Steps: call fn without awaiting it (as <as>0), then await the value it returned, binding {ok, v} or the caught
+  ;; rejection to as.
+  (def- s-try-async ((as str) (fn (list str)) (args (list str))) -> (list str)
+    (list (s-try-sync (cat as "0") fn args) (step "try_await" (jq as) (rf-opt (list (cat as "0") "v") t))))
+
+  ;; Expression: true when the s-try-async call as returned a real Promise instead of throwing synchronously.
+  (def- promise-p ((as str)) -> str
+    (let ((v (rf-opt (list (cat as "0") "v") t)))
+      (ex2 "and" (ref (cat as "0") "ok") (ex2 "instof" v (ref "global" "Promise")))))
+
+  ;; Expression: true when faulty-core hook mode seen.mode is m and expression c holds.
+  (def- mode-and ((m str) (c str)) -> str
+    (ex2 "and" (ex2 "eq" (ref "seen" "mode") (jq m)) c))
+
+  ;; Expression: a real alloc of n bytes on the raw core exports e, as a Number.
+  (def- raw-alloc ((n str)) -> str
+    (ex "num" (invk (ref "e") "alien_wasm_alloc" (list n))))
+
+  ;; Faulty alien_wasm_alloc hook keyed by seen.mode: in (record the 128 KiB scratch input span), big (spans over
+  ;; 256 KiB alias seen.bad), tmp (over 1 MB fail, over 128 KiB alias seen.bad), same (one shared 1 MiB block).
+  (def- faulty-alloc () -> str
+    (let ((n (ref "n"))
+          (bad (ref "seen" "bad")))
+      (cb nil (list "n")
+          (list (when-do (mode-and "in" (ex2 "eq" n "131072"))
+                         (list (set-at (list "seen") "inPtr" (raw-alloc n))
+                               (step "return" (ref "seen" "inPtr"))))
+                (ret-if (mode-and "big" (ex2 "gt" n "262144")) bad) (ret-if (mode-and "tmp" (ex2 "gt" n "1000000")) "0")
+                (ret-if (mode-and "tmp" (ex2 "gt" n "131072")) bad)
+                (when-do (mode-and "same" (ex2 "eq" (ref "seen" "scratch") "0"))
+                         (list (set-at (list "seen") "scratch" (raw-alloc "1048576"))))
+                (ret-if (mode-and "same" "true") (ref "seen" "scratch")))
+          (raw-alloc n) nil)))
+
+  ;; Faulty alien_wasm_free hook: frees of seen.bad are only counted; all others reach the real allocator.
+  (def- faulty-free () -> str
+    (cb nil (list "p" "n")
+        (list (when-do (ex2 "eq" (ref "p") (ref "seen" "bad"))
+                       (list (bump "seen" "frees" "1") (step "return" "null"))))
+        (invk (ref "e") "alien_wasm_free" (list (ref "p") (ref "n"))) nil))
+
+  ;; Faulty pg_step_json hook: writes the scripted reply seen.out (when non-null) into the output span instead.
+  (def- faulty-step () -> str
+    (let ((span (arr (ref "e" "memory" "buffer") (ref "o") (ref "cap"))))
+      (cb nil (list "i" "n" "o" "cap")
+          (list (when-do (ex2 "ne" (ref "seen" "out") "null")
+                         (list (step "new" (jq "te") (arr (jq "TextEncoder")) "[]")
+                               (step "new" (jq "u") (arr (jq "Uint8Array")) span)
+                               (call-step "w" (list "te" "encodeInto") (ref "seen" "out") (ref "u"))
+                               (step "return" (ref "w" "written")))))
+          (invk-x (ref "e") "pg_step_json" (ref "$args")) nil)))
+
+  ;; WebAssembly.Instance stand-in for the faulty-core scenarios: a real instance (raw exports kept as seen.e) whose
+  ;; exports carry the alloc / free / view-count / scripted-step hooks.
+  (def- faulty-instance () -> str
+    (let ((view (cb nil nil (list (bump "seen" "renders" "1")) (invk-x (ref "e") "pg_view_json" (ref "$args"))
+                    nil)))
+      (cb nil (list "m" "i")
+          (list (step "new" (jq "inst") (arr (jq "RI")) (arr (ref "m") (ref "i")))
+                (bind-step "e" (ref "inst" "exports")) (set-at (list "seen") "e" (ref "e"))
+                (step "def_prop" (arr (jq "inst")) (jq "exports") (ex2 "spread" (ref "e") (cat "{\"alien_wasm_alloc\":" (faulty-alloc) ",\"alien_wasm_free\":" (faulty-free)
+                                             ",\"pg_view_json\":" view ",\"pg_step_json\":" (faulty-step) "}"))))
+          (ref "inst") nil)))
+
+  ;; Raw JSON args of a fresh Uint8Array over the 16 poisoned bytes at seen.bad of the latest core's memory.
+  (def- bad-span () -> str
+    (arr (ref "seen" "e" "memory" "buffer") (ref "seen" "bad") "16"))
+
+  ;; Steps: re-instantiate the core recording its scratch input span, aim seen.bad at expression bad ("alloc" for a
+  ;; fresh 16 MiB block), switch the alloc hook to mode, and poison the 16 bytes at seen.bad with 0xa5.
+  (def- alias-setup ((bad str) (mode str)) -> (list str)
+    (list (set-at (list "seen") "mode" (jq "in")) (call-step "" (list "app" "initPlaygroundCore") (ref "core"))
+          (if (equal bad "alloc")
+            (call-step "bb" (list "seen" "e" "alien_wasm_alloc") "16777216")
+            (bind-step "bb" bad))
+          (set-at (list "seen") "bad" (ex "num" (ref "bb"))) (set-at (list "seen") "mode" (jq mode))
+          (step "new" (jq "sp") (arr (jq "Uint8Array")) (bad-span))
+          (call-step "" (list "sp" "fill") "165")))
+
+  ;; Steps: try a tel view over an n-byte pad, emitting under k [code, message, renders, frees, core kept, poisoned
+  ;; span untouched].
+  (def- alias-try ((k str) (n str)) -> (list str)
+    (list (s-try-sync "at" (list "app" "playgroundView")
+                      (list (jq "tel") (cat "{\"pad\":" (ex2 "rep" (jq "x") n) "}")))
+          (call-step "hk" (list "app" "hasPlaygroundCore"))
+          (step "new" (jq "sp") (arr (jq "Uint8Array")) (bad-span))
+          (s-out k
+                 (arr (raw-of "at" nil) (raw-of "at" t) (ref "seen" "renders") (ref "seen" "frees") (ref "hk") (ex "not"
+                               (ex "some" (arr (ref "sp") (jq "b") (ex2 "ne" (ref "b") "165"))))))))
+
+  ;; Faulty cores: mixed / unknown-op / malformed step shapes reject (as a Promise) with AlienDBErrors, overlapping
+  ;; temp / scratch spans throw synchronously and stay untouched (never written, wiped, freed, or rendered) while the
+  ;; faulty core is dropped, and a thrown null op is rejected as is.
+  (def dsl-faulty () -> (list str)
+    (let ((shapes (list "{\"s\":{},\"op\":{\"o\":\"now\"},\"done\":{}}" "{\"s\":{},\"op\":{\"o\":\"nope\"}}"
+                        "{\"done\":1}" "[]"))
+          (in-ptr (ref "seen" "inPtr")))
+      (append
+        (list (bind-step "seen" (cat "{\"mode\":\"\",\"bad\":-1,\"inPtr\":0,\"renders\":0,\"frees\":0,"
+                                               "\"out\":null,\"scratch\":0,\"e\":null}"))
+              (bind-step "shapes" "[]") (set-at (list "global" "WebAssembly") "Instance" (faulty-instance))
+              (call-step "" (list "app" "initPlaygroundCore") (ref "core"))
+              (step "each" (jq "so") (ja (jqs shapes nil)) (ja (append (list (set-at (list "seen") "out" (ref "so")))
+                                    (s-try-async "sr" (list "app" "runPlan")
+                                                 (list (jq "scan") "{}" (cat "{\"now\":" (cb nil nil nil "0" nil) "}")
+                                                       "{}"))
+                                    (list (step "push" (jq "shapes") (ex "cond" (arr (promise-p "sr") (raw-of "sr" nil) (jq "sync-throw"))))))))
+              (set-at (list "seen") "out" "null") (s-out "step-shapes" (ref "shapes")))
+        (alias-setup "alloc" "big") (alias-try "alias-big" "300000")
+        (alias-setup (ex2 "add" in-ptr "65536") "big") (alias-try "alias-tail" "30000")
+        (alias-setup (ex2 "add" in-ptr "64") "tmp") (alias-try "alias-tmp" "140000")
+        (list (set-at (list "seen") "mode" (jq "same"))
+              (s-try-sync "ai" (list "app" "initPlaygroundCore") (list (ref "core")))
+              (s-out "alias-init" (arr (raw-of "ai" nil) (raw-of "ai" t)))
+              (set-at (list "global" "WebAssembly") "Instance" (ref "RI"))
+              (call-step "" (list "app" "ensurePlaygroundCoreLoaded") (cat "{\"bytes\":" (ref "core") ",\"expectedMeta\":"
+                                 (ref "mf" "modules" "playground_core") "}")))
+        (s-try-async "tn" (list "app" "runPlan")
+                     (list (jq "tamper") "{}"
+                           (cat "{\"topen\":" (cb t nil (list (step "throw_val" "null")) "null" nil) "}") "{}"))
+        (list (s-out "throw-null"
+                     (arr (promise-p "tn") (ref "tn" "ok") (ex "isNull" (rf-opt (list "tn" "raw") t)))))))))

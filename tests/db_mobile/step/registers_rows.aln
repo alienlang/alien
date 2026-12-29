@@ -1,0 +1,129 @@
+;;; Row-granularity joins and validation, digest vectors, and radix key mixing.
+(module step.registers_rows
+  (export g-row-gran-and-mix)
+  (import db.types :as dbt)
+  (import db_mobile.validate :as val)
+  (import db_mobile.registers :as rg)
+  (import step.registers_fixtures :only (all-of err= alive-cells ok-i64 is-pos-zero-val-p mk-tbl4))
+
+  ;; An alive row-granularity row over a non-key tuple.
+  (def- alive-row ((pk i64) (ver rg/RegVer) (vals (vec dbt/DbVal))) -> rg/RowGranRow
+    (rg/make-rowgranrow pk ver (rg/RowRegAlive vals)))
+
+  ;; Build a SyncRow MobileTable with NON-FIRST primary key (pk-idx = 1): (name:str<=32 not null, id:i64, note:str<=32?).
+  (def- mk-row-tbl-pk1 () -> val/MobileTable
+    (let* ((c0 (dbt/make-coldef "name" 'str nil "")) (c1 (dbt/make-coldef "id" 'i64 nil ""))
+           (c2 (dbt/make-coldef "note" 'str t "")) (sc (dbt/make-tableschema 1 "pk1" 1 "id" (list c0 c1 c2) nil 'row))
+           (cids (vec-set (vec-set (vec 1 0 0) 1 2) 2 3))
+           (lims (vec-set (vec-set (vec (val/col-limit-bytes 32) (val/col-limit-none) (val/col-limit-none)) 1
+                                   (val/col-limit-int-range -1000 1000)) 2 (val/col-limit-bytes 32))))
+      (val/make-mobiletable sc cids lims (val/SyncRow) nil 0)))
+
+  ;; Structural equality on RowGranRow (verifies pk, version, alive/deleted tag, and digest).
+  (def- rowgran-eq-p ((a rg/RowGranRow) (b rg/RowGranRow)) -> bool
+    (and (fx= (rg/rowgranrow-pk a) (rg/rowgranrow-pk b))
+         (fx= (rg/regver-cmp (rg/rowgranrow-ver a) (rg/rowgranrow-ver b)) 0)
+         (eq (match (rg/rowgranrow-val a) ((rg/RowRegDeleted) t) ((rg/RowRegAlive _) nil))
+             (match (rg/rowgranrow-val b) ((rg/RowRegDeleted) t) ((rg/RowRegAlive _) nil)))
+         (rg/digest-eq (rg/row-gran-digest 1 a) (rg/row-gran-digest 1 b))))
+
+  ;; Reconstruct (hi31, lo30) from all 16 radix digits of mk (100% tail-recursive).
+  (def- reconstruct-from-digits ((mk rg/MixedKey) (lvl i64) (hi i64) (lo i64)) -> rg/MixedKey
+    (cond ((fx> lvl 15) (rg/make-mixedkey hi lo))
+      ((fx<= lvl 6)
+       (let ((d (rg/mixedkey-digit mk lvl)))
+         (reconstruct-from-digits mk (fx+ lvl 1) (fxor hi (fxshl d (fx- 27 (fxshl lvl 2)))) lo)))
+      ((fx= lvl 7)
+       (let ((d (rg/mixedkey-digit mk 7)))
+         (reconstruct-from-digits mk 8 (fxor hi (fxshr d 1)) (fxor lo (fxshl (fxand d 1) 29)))))
+      ((fx<= lvl 14)
+       (let ((d (rg/mixedkey-digit mk lvl)))
+         (reconstruct-from-digits mk (fx+ lvl 1) hi (fxor lo (fxshl d (fx- 25 (fxshl (fx- lvl 8) 2)))))))
+      (t (reconstruct-from-digits mk 16 hi (fxor lo (rg/mixedkey-digit mk 15))))))
+
+  ;; Verify unmix-pk(mix-pk(pk)) == pk and 16-level digit reconstruction for every pk in xs (tail-rec).
+  (def- check-mix-list ((xs (list i64))) -> bool
+    (if (null xs) t
+      (let* ((pk (car xs)) (mk (rg/mix-pk pk)) (rec (reconstruct-from-digits mk 0 0 0)))
+        (if (and (fx= (rg/unmix-pk mk) pk) (fx= (rg/mixedkey-cmp mk rec) 0) (fx= (rg/mixedkey-digit mk -1) -1)
+                 (fx= (rg/mixedkey-digit mk 16) -1)) (check-mix-list (cdr xs)) nil))))
+
+  ;; Group 5: Non-key RowGranRow tuples (incl. pk-idx=1!), -0.0 commutativity, SHA-256 golden, and mix-pk golden.
+  (def g-row-gran-and-mix () -> bool
+    (let* ((tbl (mk-tbl4 (val/SyncRow) 'row)) (tbl-cell (mk-tbl4 (val/SyncCell) 'cell)) (tbl-pk1 (mk-row-tbl-pk1))
+           (v1 (rg/make-regver (ok-i64 (rg/hlc-pack (rg/make-hlc 100 0))) 1))
+           (v2 (rg/make-regver (ok-i64 (rg/hlc-pack (rg/make-hlc 200 0))) 1)) (neg-z (f64* -1.0 0.0))
+           ;; Conforming NON-KEY tuples for tbl (id, name, score, note) -> [name] or [name, DbNull, DbNull]:
+           (nk1 (vec (dbt/DbText "hi"))) (nk3 (vec (dbt/DbText "hi") (dbt/DbNull) (dbt/DbNull)))
+           (nk-zz (vec (dbt/DbText "zz")))
+           ;; Type-valid over-wide tuple (length 4 > nc - 1 = 3: valid prefix [DbText "hi", DbNull, DbNull, DbNull])!
+           (nk-over (vec (dbt/DbText "hi") (dbt/DbNull) (dbt/DbNull) (dbt/DbNull)))
+           ;; Wrong-type tuple (DbInt in str col 1) and empty tuple (missing required non-null col 1):
+           (nk-badty (vec (dbt/DbInt 99))) (nk-empty (vec-make 0 (dbt/DbNull)))
+           ;; Signed-zero tuples for equal-version join commutativity:
+           (nk-negz (vec-set (vec (dbt/DbText "hi") (dbt/DbNull)) 1 (dbt/DbReal neg-z)))
+           (nk-posz (vec-set (vec (dbt/DbText "hi") (dbt/DbNull)) 1 (dbt/DbReal 0.0)))
+           ;; Padded-vs-unpadded associativity triple at equal version v2 (kills removing trimmed-len):
+           (nk-zpad (vec (dbt/DbText "z") (dbt/DbNull))) (nk-z (vec (dbt/DbText "z")))
+           (nk-y1 (vec-set (vec (dbt/DbText "y") (dbt/DbNull)) 1 (dbt/DbReal 1.0))) (rz-pad (alive-row 5 v2 nk-zpad))
+           (rz-sh (alive-row 5 v2 nk-z)) (ry-1 (alive-row 5 v2 nk-y1)) (ra (alive-row 5 v2 nk1))
+           (ra3 (alive-row 5 v2 nk3)) (rb (alive-row 5 v2 nk-zz)) (rd (rg/make-rowgranrow 5 v2 (rg/RowRegDeleted)))
+           (rbot (alive-row 1 (rg/regver-bottom) nk1)) (rold (alive-row 5 v1 nk1)) (r-negz (alive-row 5 v2 nk-negz))
+           (r-posz (alive-row 5 v2 nk-posz)) (d-rgold (rg/row-gran-digest 1 ra)) (d-rdel (rg/row-gran-digest 1 rd))
+           (d-rbot (rg/row-gran-digest 1 rbot)) (mk42 (rg/mix-pk 42))
+           (pks (list (dbt/DB-I61-MIN) -999999999999 -1 0 1 42 123456789 (dbt/DB-I61-MAX))))
+      (and (rowgran-eq-p (rg/row-gran-join ra rb) (rg/row-gran-join rb ra))
+           (rowgran-eq-p (rg/row-gran-join (rg/row-gran-join ra rb) rd) (rg/row-gran-join ra (rg/row-gran-join rb rd)))
+           (rowgran-eq-p (rg/row-gran-join ra ra) ra)
+           ;; Directly verify "zz" beats "hi" on equal version v2:
+           (match (rg/rowgranrow-val (rg/row-gran-join ra rb))
+             ((rg/RowRegAlive vs) (match (vec-ref vs 0) ((dbt/DbText s) (equal s "zz")) (_ nil)))
+             (_ nil))
+           ;; Directly verify trailing-null trimming makes join(ra, ra3) & join(ra3, ra) same vec-len (1)
+           ;; AND preserves strict P1 associativity across padded vs unpadded equal-version tuples!
+           (match (rg/rowgranrow-val (rg/row-gran-join ra3 ra)) ((rg/RowRegAlive vs) (fx= (vec-len vs) 1)) (_ nil))
+           (rowgran-eq-p (rg/row-gran-join (rg/row-gran-join rz-pad rz-sh) ry-1)
+             (rg/row-gran-join rz-pad (rg/row-gran-join rz-sh ry-1)))
+           (rowgran-eq-p (rg/row-gran-join rz-pad ry-1) (rg/row-gran-join rz-sh ry-1))
+           ;; Verify BOTH orders (ra, rd) AND (rd, ra) return RowRegDeleted!
+           (match (rg/rowgranrow-val (rg/row-gran-join ra rd)) ((rg/RowRegDeleted) t) (_ nil))
+           (match (rg/rowgranrow-val (rg/row-gran-join rd ra)) ((rg/RowRegDeleted) t) (_ nil))
+           (null (rg/row-gran-read tbl (rg/row-gran-join ra rd))) (null (rg/row-gran-read tbl rbot))
+           (not (null (rg/row-gran-read tbl (rg/row-gran-join rold ra))))
+           ;; Direct read-path normalization of raw -0.0 -> +0.0:
+           (let ((rd-z (rg/row-gran-read tbl r-negz)))
+             (and (not (null rd-z)) (is-pos-zero-val-p (vec-ref (dbt/dbrow-vals rd-z) 2))))
+           ;; Equal-version -0.0 vs +0.0 join returns bit-exact +0.0 in BOTH orders!
+           (match (rg/rowgranrow-val (rg/row-gran-join r-negz r-posz))
+             ((rg/RowRegAlive vs) (is-pos-zero-val-p (vec-ref vs 1)))
+             (_ nil)) (match (rg/rowgranrow-val (rg/row-gran-join r-posz r-negz))
+                        ((rg/RowRegAlive vs) (is-pos-zero-val-p (vec-ref vs 1)))
+                        (_ nil)) (fx= (rg/rowdigest-hi60 d-rgold) 475462131866294070)
+           (fx= (rg/rowdigest-lo60 d-rgold) 455770100675061108) (fx= (rg/rowdigest-hi60 d-rdel) 370915028583101545)
+           (fx= (rg/rowdigest-lo60 d-rdel) 461417875592046195) (fx= (rg/rowdigest-hi60 d-rbot) 108463868941763309)
+           (fx= (rg/rowdigest-lo60 d-rbot) 267186272496106105) (rg/digest-eq d-rgold (rg/row-gran-digest 1 ra3))
+           (not (rg/digest-eq d-rgold (rg/row-gran-digest 2 ra)))
+           (rg/digest-eq (rg/digest-xor d-rgold d-rgold) (rg/rowdigest-zero)) (err= (rg/row-gran-validate tbl ra) 0)
+           (err= (rg/row-gran-validate tbl ra3) 0) (err= (rg/row-gran-validate tbl rd) 0)
+           (err= (rg/row-gran-validate tbl-cell rd) 4)
+           ;; Non-first PK (pk-idx = 1): [DbText "hi"] expands to [DbText "hi", DbInt 5, DbNull]!
+           (err= (rg/row-gran-validate tbl-pk1 ra) 0)
+           (let ((r1 (rg/row-gran-read tbl-pk1 ra)))
+             (and (not (null r1)) (match (vec-ref (dbt/dbrow-vals r1) 0) ((dbt/DbText s) (equal s "hi")) (_ nil))
+                  (match (vec-ref (dbt/dbrow-vals r1) 1) ((dbt/DbInt k) (fx= k 5)) (_ nil))
+                  (match (vec-ref (dbt/dbrow-vals r1) 2) ((dbt/DbNull) t) (_ nil))))
+           ;; Type-valid over-wide tuple (len 4 > nc-1 = 3) rejected by BOTH validate (5) AND read (nil)!
+           (err= (rg/row-gran-validate tbl (alive-row 5 v2 nk-over)) 5)
+           (null (rg/row-gran-read tbl (alive-row 5 v2 nk-over)))
+           ;; Wrong type, empty missing non-null, bad PK domain, bottom/rep0 ver, & raw -0.0 rejected (5)!
+           (all-of (list (alive-row 5 v2 nk-badty) (alive-row 5 v2 nk-empty)
+                         (rg/make-rowgranrow 9999 v2 (rg/RowRegDeleted))
+                         (rg/make-rowgranrow 5 (rg/make-regver 100 0) (rg/RowRegDeleted)))
+             (lambda (row) (err= (rg/row-gran-validate tbl row) 5))) (err= (rg/row-gran-validate tbl rbot) 5)
+           (err= (rg/row-gran-validate tbl r-negz) 5)
+           ;; Forged MobileTable with short col-limits or out-of-range pk-idx must fail closed (no OOB)!
+           (let* ((mt-bad (val/make-mobiletable (val/mobiletable-schema tbl) (val/mobiletable-col-ids tbl) (vec)
+                            (val/SyncCell) nil 0)) (cr-bad (alive-cells 1 (rg/make-regver 100 1) (map))))
+             (and (err= (rg/cell-row-validate-pk mt-bad 0 cr-bad) 5) (err= (rg/row-gran-validate-pk mt-bad 0 ra) 5)
+                  (null (rg/row-gran-read-pk tbl -1 ra)) (null (rg/row-gran-read-pk tbl 99 ra))))
+           (fx= (rg/mixedkey-hi31 mk42) 766491888) (fx= (rg/mixedkey-lo30 mk42) 63841826) (check-mix-list pks)))))

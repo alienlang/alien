@@ -1,0 +1,28 @@
+;;; Reusable expression and step builders for instrumented scenarios.
+(module playground.pages_instrumented_dsl
+  (export invk-x invk rfx set-at when-do bump)
+  (import playground.pages_steps :only (arr ex ja jq jqs ref step))
+
+  ;; Expression invoking key k of target expression tgt over raw JSON args expression args (k "" calls tgt itself).
+  (def invk-x ((tgt str) (k str) (args str)) -> str
+    (ex "invoke" (arr tgt (if (equal k "") "{\"$undef\":1}" (jq k)) args)))
+
+  ;; Expression invoking key k of target expression tgt with raw JSON args (k "" calls tgt itself).
+  (def invk ((tgt str) (k str) (args (list str))) -> str
+    (invk-x tgt k (ja args)))
+
+  ;; Expression reading property path props from the value of raw JSON expression head.
+  (def rfx ((head str) (props (list str))) -> str
+    (cat "{\"$r\":" (ja (cons head (jqs props nil))) "}"))
+
+  ;; Step: set property k of the object at env path p to raw JSON value v.
+  (def set-at ((p (list str)) (k str) (v str)) -> str
+    (step "set" (ja (jqs p nil)) (jq k) v))
+
+  ;; Step: run raw JSON steps body when expression c holds.
+  (def when-do ((c str) (body (list str))) -> str
+    (step "if" c (ja body)))
+
+  ;; Step: bump numeric property k of env object o by raw JSON delta d.
+  (def bump ((o str) (k str) (d str)) -> str
+    (step "ignore" (ex "propInc" (arr (ref o) (jq k) d)))))
