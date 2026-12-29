@@ -322,6 +322,13 @@
              (audit? pinned (vec-make 6 64) 64 pl)))
       (check "pinning never shrinks a longer interval"
         (ranges-are? (must (a/arena-pin-outputs (vec (rng 0 9)) (vec 0) 3)) (list (vec 0 9)) 0))
+      (check "pinning at the definition op is accepted and one before is not"
+        (let* ((rs (vec (rng 5 6) (rng 2 3)))
+               (ok (a/arena-pin-outputs rs (vec 0) 5)))
+          (and (e/rt-ok? ok)
+               (if (e/rt-ok? ok) (ranges-are? (cdr ok) (list (vec 5 6) (vec 2 3)) 0) nil)
+               (err-is? (a/arena-pin-outputs rs (vec 0) 4) 'pin-before-def)
+               (ranges-are? rs (list (vec 5 6) (vec 2 3)) 0))))
       (check "pinning a dead output is rejected"
         (err-is? (a/arena-pin-outputs (vec (rng -1 -1)) (vec 0) 4) 'dead-output))
       (check "pinning past the slots is rejected"
@@ -364,6 +371,18 @@
              (err-is? (a/pack-arena-intervals one (vec 64) -64) 'bad-alignment)
              (err-is? (a/pack-arena-intervals one (vec 64) 96) 'bad-alignment)
              (err-is? (a/pack-arena-intervals one (vec 64) 2097152) 'bad-alignment)))
+      (check "alignment of exactly 1048576 packs and the next power does not"
+        (let* ((rs (vec (rng 3 4) (rng 5 5))) (sizes (vec 65 64))
+               (ok (a/pack-arena-intervals rs sizes 1048576)))
+          (and (e/rt-ok? ok)
+               (if (e/rt-ok? ok)
+                 (and (= (a/arenalayout-total-bytes (cdr ok)) 1048576)
+                      (equal (a/arenalayout-offsets (cdr ok)) (vec 0 0))
+                      (= (a/arenalayout-peak-live-slots (cdr ok)) 1))
+                 nil)
+               (err-is? (a/pack-arena-intervals rs sizes 2097152) 'bad-alignment)
+               (ranges-are? rs (list (vec 3 4) (vec 5 5)) 0)
+               (equal sizes (vec 65 64)))))
       (check "backwards, poisoned, and absurd intervals are rejected"
         (and (err-is? (a/pack-arena-intervals (vec (rng 3 1)) (vec 64) 64) 'bad-interval)
              (err-is? (a/pack-arena-intervals (vec (rng -1 3)) (vec 64) 64) 'bad-interval)
@@ -772,6 +791,19 @@
       (err-is? (a/make-plan-sig (vec (a/make-planinput 1 (vec 2 -1) 8 1 64))) 'negative-dimension))
     (check "rank past eight is rejected"
       (err-is? (a/make-plan-sig (vec (a/make-planinput 1 (vec-make 9 1) 4 1 64))) 'rank-too-large))
+    (check "rank of exactly eight is accepted and nine is not"
+      (let* ((shape (vec 2 3 5 7 11 13 17 19))
+             (inputs (vec (a/make-planinput 3 shape 9699690 5 64) (input-b)))
+             (ok (a/make-plan-sig inputs)))
+        (and (e/rt-ok? ok)
+             (if (e/rt-ok? ok)
+               (and (a/plan-sig-equal? (cdr ok) (cdr ok))
+                    (= (vec-len (a/plansig-inputs (cdr ok))) 2))
+               nil)
+             (err-is? (a/make-plan-sig (vec (a/make-planinput 3 (vec-append shape (vec 23)) 223092870 5 64)))
+               'rank-too-large)
+             (equal shape (vec 2 3 5 7 11 13 17 19))
+             (= (a/planinput-nbytes (vec-ref inputs 0)) 9699690))))
     (check "negative and absurd byte counts are rejected"
       (and (err-is? (a/make-plan-sig (vec (a/make-planinput 1 (vec 2) -1 1 64))) 'bad-nbytes)
            (err-is? (a/make-plan-sig (vec (a/make-planinput 1 (vec 2) (+ (a/arena-max-bytes) 1) 1 64)))
