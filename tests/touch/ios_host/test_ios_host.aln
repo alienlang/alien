@@ -3,7 +3,7 @@
 ;;;
 ;;; - The host is Typed Alien-S.
 ;;; - join_host.aln makes the host's source, with probe_leaves.als and other test leaves at its end. The C engine is the real one.
-;;; - Planted faults run eight at a time, each in a process of its own that calls this script again as `fault DIR N`.
+;;; - Planted faults run fanout-jobs at a time, each in a process of its own that calls the prebuilt binary again as `fault DIR CC N`.
 ;;; - HOST_ONLY=anim_probe runs that probe and its faults alone, without the iOS objects.
 ;;; - Each planted fault changes one shipped file and must fail a named check, use a freed object, or end the process with a signal.
 ;;;   A compile error does not count.
@@ -156,8 +156,8 @@
   (if (null xs) "" (cat (run-exe exe (cat "HOST_APP=" (bytecode tmp (car xs)))) (live exe tmp (cdr xs)))))
 ;; Next to the shared objects, or in the folder above for the process of a planted fault.
 (def- bytecode ((tmp str) (app str)) -> str !exec (cat (sh/getenv-or "HOST_AMBC" tmp) "/" (base app) ".ambc"))
-(def- emit-apps ((tmp str) (xs (list str))) -> i64 !exec
-  (if (null xs) 0 (progn (command (list "timeout" "120" "build/alien-run" "--lib-dir" "lib" "examples/touch/emit_bytecode.aln" (car xs) (bytecode tmp (car xs)))) (emit-apps tmp (cdr xs)))))
+(def- emit-apps ((ebin str) (tmp str) (xs (list str))) -> i64 !exec
+  (if (null xs) 0 (progn (command (list "timeout" "120" ebin (car xs) (bytecode tmp (car xs)))) (emit-apps ebin tmp (cdr xs)))))
 (def- sweeps ((exe str) (kinds (list str))) -> str !exec (if (null kinds) "" (cat (run-exe exe (cat "HOST_SWEEP=" (car kinds))) (sweeps exe (cdr kinds)))))
 (def- kinds-of ((probe str)) -> (list str) (if (s/ends-with probe "_ends") (list "clear") (list "nil" "alloc" "clear" "gone")))
 
@@ -472,18 +472,48 @@
   (if (equal file "host_symbols.als") (replaced shared "/host_symbols.als.o" (leaf dir (list "--allow-extern-c") (cat dir "/host_symbols.als"))) shared))
 (def- replaced ((xs (list str)) (end str) (o0 str)) -> (list str)
   (if (null xs) nil (cons (if (s/ends-with (car xs) end) o0 (car xs)) (replaced (cdr xs) end o0))))
-;; Each fault runs in a process of its own, 12 at a time: this script again, with `fault DIR CC INDEX`. DIR has the probes, and the names of the shared
-;; objects in objects.txt. Prints the faults that nothing caught, and returns their number.
-(def- run-faults ((cc str) (tmp str) (shared (list str)) (fs (list str))) -> i64 (!exec !fs !io !try)
+;; Fan-out width for probe/fault legs: host CPUs clamped to 1..12, further
+;; bounded by ALIEN_TOUCH_TEST_JOBS 1..4 when set, so small CI runners never
+;; run 12 heavy legs at once.
+(def- fanout-jobs () -> str !exec
+  (let* ((n (sh/nproc))
+         (cap (cond ((< n 1) 1) ((> n 12) 12) (t n)))
+         (j (sh/getenv "ALIEN_TOUCH_TEST_JOBS"))
+         (want (cond ((null j) cap) ((equal j "1") 1) ((equal j "2") 2) ((equal j "3") 3) ((equal j "4") 4) (t cap))))
+    (str (if (< want cap) want cap))))
+
+;; Compile this script once per run so every probe/fault leg reuses one binary
+;; in its own fresh OS process instead of recompiling the runner hundreds of
+;; times. Returns "" (with an explicit [FAIL]) when the binary does not build.
+(def- prebuild-self ((tmp str)) -> str (!io !exec !fs-ro)
+  (let* ((bin (cat tmp "/test_ios_host_bin"))
+         (r (sh/exec-cmd (list "timeout" "120" "build/alien" "--lib-dir" "lib" "--lib-dir" (test-dir)
+                               "--file" (cat (test-dir) "/test_ios_host.aln") "--bin" bin) "")))
+    (if (and (= (at r 0) 0) (sh/file-p bin)) bin
+      (progn (print-err (cat "[FAIL] iOS host self-binary prebuild (rc=" (str (at r 0)) "): " (at r 2))) ""))))
+
+;; Compile the shared bytecode emitter once per run instead of once per app.
+;; Returns "" (with an explicit [FAIL]) when the tool does not build.
+(def- prebuild-emit ((tmp str)) -> str (!io !exec !fs-ro)
+  (let* ((bin (cat tmp "/emit-bytecode"))
+         (r (sh/exec-cmd (list "timeout" "120" "build/alien" "--lib-dir" "lib"
+                               "--file" "examples/touch/emit_bytecode.aln" "--bin" bin) "")))
+    (if (and (= (at r 0) 0) (sh/file-p bin)) bin
+      (progn (print-err (cat "[FAIL] iOS host emit-binary prebuild (rc=" (str (at r 0)) "): " (at r 2))) ""))))
+
+;; Each fault runs in a process of its own, fanout-jobs at a time: the prebuilt
+;; binary again, with `fault DIR CC INDEX`. DIR has the probes, and the names of the
+;; shared objects in objects.txt. Prints the faults that nothing caught, and returns their number.
+(def- run-faults ((bin str) (cc str) (tmp str) (shared (list str)) (fs (list str))) -> i64 (!exec !fs !io !try)
   (sh/write-atomic (cat tmp "/objects.txt") (line-each shared) 420)
-  (let* ((r (again tmp (list "fault" tmp cc) fs))
+  (let* ((r (again bin tmp (list "fault" tmp cc) fs))
          (got (at r 1)) (caught (count-of got "[CAUGHT]")) (missed (- (len fs) caught)))
     (if (= missed 0) nil (print (cat (s/replace-all got "[CAUGHT]\n" "") (at r 2))))
     missed))
-;; Runs this script again for each line, 12 at a time, with the words of the line behind args. xargs without a line would run it once.
-(def- again ((tmp str) (args (list str)) (xs (list str))) -> (tuple i64 str str) !exec
+;; Runs the prebuilt binary again for each line, fanout-jobs at a time, with the words of the line behind args. xargs without a line would run it once.
+(def- again ((bin str) (tmp str) (args (list str)) (xs (list str))) -> (tuple i64 str str) !exec
   (if (null xs) (vec 0 "" "")
-    (sh/exec-cmd (append (list "env" (cat "HOST_AMBC=" tmp) "xargs" "-P" "12" "-L" "1" "build/alien-run" "--lib-dir" "lib" "--lib-dir" (test-dir) (cat (test-dir) "/test_ios_host.aln")) args)
+    (sh/exec-cmd (append (list "env" (cat "HOST_AMBC=" tmp) "xargs" "-P" (fanout-jobs) "-L" "1" bin) args)
     (line-each xs))))
 (def- line-each ((xs (list str))) -> str (if (null xs) "" (cat (car xs) "\n" (line-each (cdr xs)))))
 (def- numbers ((i i64) (n i64) (acc (list str))) -> str (if (= i n) (bytes-concat acc) (numbers (+ i 1) n (cons (cat (str i) "\n") acc))))
@@ -738,11 +768,11 @@
   (cond ((or (null fs) (equal one "")) fs) ((equal (at (car fs) 0) one) (cons (car fs) (faults-of (cdr fs) one))) (t (faults-of (cdr fs) one))))
 (def- host-of ((tmp str) (level str) (probe str)) -> str (cat tmp (if (part-b-p probe) "/part-b" "/host") level ".o"))
 ;; Every probe at both levels, each in a process of its own like the planted faults: `probe DIR CC LEVEL NAME`. Returns how many failed.
-(def- run-both ((cc str) (tmp str) (shared (list str)) (ps (list str))) -> i64 (!exec !fs !fs-ro !io !try)
+(def- run-both ((bin str) (cc str) (tmp str) (shared (list str)) (ps (list str))) -> i64 (!exec !fs !fs-ro !io !try)
   (sh/write-atomic (cat tmp "/objects.txt") (line-each shared) 420)
   (map-each (lambda ((level str)) -> str
               (cat (host-object (host-dir) level (cat tmp "/host" level ".o") nil) (host-object (host-dir) level (cat tmp "/part-b" level ".o") t))) (list "-O2" "-Os"))
-  (let* ((r (again tmp (list "probe" tmp cc) (append (tagged "-O2" ps) (tagged "-Os" ps)))) (bad (- (* 2 (len ps)) (count-of (at r 1) "[OK]"))))
+  (let* ((r (again bin tmp (list "probe" tmp cc) (append (tagged "-O2" ps) (tagged "-Os" ps)))) (bad (- (* 2 (len ps)) (count-of (at r 1) "[OK]"))))
     (print (cat (at r 1) (if (= bad 0) "" (at r 2))))
     bad))
 (def- map-each ((f (fn (str) str (!exec !fs !fs-ro !try))) (xs (list str))) -> i64 (!exec !fs !fs-ro !try) (if (null xs) 0 (progn (f (car xs)) (map-each f (cdr xs)))))
@@ -756,11 +786,27 @@
 (def- chosen ((xs (list str)) (p i64) (i i64)) -> (list str)
   (cond ((null xs) nil) ((or (= p -1) (= (+ 2 (mod i 2)) p)) (cons (car xs) (chosen (cdr xs) p (+ i 1)))) (t (chosen (cdr xs) p (+ i 1)))))
 (def- run-all ((cc str) (ld (? str)) (tmp str)) -> i64 (!io !exec !fs !fs-ro !try)
-  (let* ((one (sh/getenv-or "HOST_ONLY" "")) (ps (if (equal one "") (probes) (list one))) (shared (build-shared cc tmp)) (_e (emit-apps tmp (apps))) (_p (probe-objects tmp ps))
-         (first (or (equal (part) "") (equal (part) "1"))) (whole (and first (equal one "")))
-         (probed (if first (+ (+ (rules) (symbols-ok tmp shared)) (run-both cc tmp shared ps)) 0))
-         (_i (if whole (+ (ios-object tmp "aarch64-apple-ios" "ios" ld) (ios-object tmp "aarch64-apple-ios-sim" "ios-simulator" ld)) 0))
-         (dev (if whole (+ (forms tmp ld (sh/which "llvm-ar")) (shell-forms cc tmp)) 0)) (bad (+ probed dev)) (fs (in-part (len (faults-of (all-faults) one)))) (missed (run-faults cc tmp shared fs)))
+  (let* ((bin (prebuild-self tmp))
+         (ebin (if (equal bin "") "" (prebuild-emit tmp)))
+         (pre-ok (and (not (equal bin "")) (not (equal ebin ""))))
+         (one (sh/getenv-or "HOST_ONLY" ""))
+         (ps (if (equal one "") (probes) (list one)))
+         (shared (if pre-ok (build-shared cc tmp) nil))
+         (_e (if pre-ok (emit-apps ebin tmp (apps)) 1))
+         (_p (if pre-ok (probe-objects tmp ps) 1))
+         (first (or (equal (part) "") (equal (part) "1")))
+         (whole (and first (equal one "")))
+         (probed
+           (cond
+             ((and first pre-ok)
+              (+ (+ (rules) (symbols-ok tmp shared)) (run-both bin cc tmp shared ps)))
+             (pre-ok 0)
+             (t 1)))
+         (_i (if (and whole pre-ok) (+ (ios-object tmp "aarch64-apple-ios" "ios" ld) (ios-object tmp "aarch64-apple-ios-sim" "ios-simulator" ld)) 0))
+         (dev (if (and whole pre-ok) (+ (forms tmp ld (sh/which "llvm-ar")) (shell-forms cc tmp)) 0))
+         (bad (+ probed dev))
+         (fs (in-part (len (faults-of (all-faults) one))))
+         (missed (if pre-ok (run-faults bin cc tmp shared fs) (len fs))))
     (if (null ld) (print "[SKIP] iOS link: ld64.lld not found") nil)
     (print "[SKIP] live UIKit run: needs a Mac with Xcode")
     (print (if (= (+ bad missed) 0) (cat "[PASS-WITH-SKIPS] test_ios_host (" (str (len ps)) " probes at two levels, " (str (len fs)) " planted faults caught)")

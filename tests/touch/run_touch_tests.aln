@@ -1925,12 +1925,7 @@
              (_ (write-file bad-aln bad-src))
              (_ (write-file dyn-ok-aln dyn-ok-src))
              (_ (write-file dyn-bad-aln dyn-bad-src))
-             (e1 (run "Emit w13b wrap fixture" (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "examples/touch/emit_bytecode.aln" wrap-aln wrap-bc)))
-             (e2 (run "Emit w13b rtl fixture" (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "examples/touch/emit_bytecode.aln" rtl-aln rtl-bc)))
-             (e3 (run "Emit w13b vstack fixture" (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "examples/touch/emit_bytecode.aln" vs-aln vs-bc)))
-             (e4 (run "Emit w13b bad-flags fixture" (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "examples/touch/emit_bytecode.aln" bad-aln bad-bc)))
-             (e5 (run "Emit w13b dyn-ok fixture" (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "examples/touch/emit_bytecode.aln" dyn-ok-aln dyn-ok-bc)))
-             (e6 (run "Emit w13b dyn-bad fixture" (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "examples/touch/emit_bytecode.aln" dyn-bad-aln dyn-bad-bc)))
+             (e-all (emit-w13b-fixtures dir))
              (lv2e-o (cat dir "/layout_v2_e2e.o"))
              (e7 (build-aln-obj "Wave 13B Layout v2 E2E" "tests/touch/c11/test_layout_v2_e2e.aln" "ffi,io,fs-ro,try" lv2e-o))
              (srcs (append (core-link dir) (append (ios-adapter dir) (list lv2e-o "tests/touch/touch_test_abi.c"))))
@@ -1939,10 +1934,10 @@
                     (run "Compile Wave 13B Layout v2 E2E + AMBS gate"
                       (append cpp (append srcs (list "-lpthread" "-lm" "-o" bin))))
                     1))
-             (r (if (= (+ e1 (+ e2 (+ e3 (+ e4 (+ e5 (+ e6 (+ e7 cmp))))))) 0)
+             (r (if (= (+ e-all (+ e7 cmp)) 0)
                   (run "Wave 13B Layout v2 E2E + AMBS host gate" (list bin wrap-bc rtl-bc vs-bc bad-bc dyn-ok-bc dyn-bad-bc))
                   1)))
-        (+ e1 (+ e2 (+ e3 (+ e4 (+ e5 (+ e6 (+ e7 (+ cmp r))))))))))))
+        (+ e-all (+ e7 (+ cmp r)))))))
 
 ;; Delegate the consolidated AlienPic Studio v11/v12 E2E showcase to examples/alienpic/studio/studio_runner.aln.
 (def- studio-bridge-suite ((dir str)) -> i64 (!io !exec)
@@ -2087,14 +2082,15 @@
                     (c11-sanitize dir "Wave 14C VarList + Primitives E2E C11" "vlp" defs
                                   (append srcs (list "-lpthread")))
                     1))
-             (a11y (run "Wave 14C touch_cli a11y-lint on counter.aln"
-                     (list "build/alien-run" "--no-cache" "--lib-dir" "lib"
-                           "examples/touch/touch_cli.aln" "a11y-lint" "--strict"
-                           "examples/touch/counter.aln")))
-             (a11y-ap (run "Wave 15B touch_cli a11y-lint --strict on AlienPic 2.1"
-                        (list "build/alien-run" "--no-cache" "--lib-dir" "lib"
-                              "examples/touch/touch_cli.aln" "a11y-lint" "--strict"
-                              "examples/alienpic/alienpic.aln"))))
+             (tcli (ensure-touch-cli-bin dir))
+             (a11y (if (equal tcli "") 1
+                     (run "Wave 14C touch_cli a11y-lint on counter.aln"
+                       (list tcli "a11y-lint" "--strict"
+                             "examples/touch/counter.aln"))))
+             (a11y-ap (if (equal tcli "") 1
+                        (run "Wave 15B touch_cli a11y-lint --strict on AlienPic 2.1"
+                          (list tcli "a11y-lint" "--strict"
+                                "examples/alienpic/alienpic.aln")))))
         (+ cmp (+ r (+ san (+ a11y a11y-ap))))))))
 
 ;; Wave 22E live behavioral parity gate for Direct ARM64 STUB-MK-STRUCT1..3 & STUB-MK-VEC1..3 under qemu-aarch64.

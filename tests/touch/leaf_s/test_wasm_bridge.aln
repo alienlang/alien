@@ -52,18 +52,28 @@
     0))
 
 ;; Use the production builder for untouched and mutated sources.
-(def- build-one ((web str) (out str) (mode str) (options (list str))) -> (tuple i64 str str) !exec
-  (sh/exec-cmd (append (list "build/alien-run" "--no-cache" "--lib-dir" "lib" (cat web "/build_wasm.aln")
+(def- build-one ((bin str) (web str) (out str) (mode str) (options (list str))) -> (tuple i64 str str) !exec
+  (sh/exec-cmd (append (list "timeout" "-k" "5" "120" "env" (cat "ALIEN_SCRIPT_PATH=" web "/build_wasm.aln") bin
                     (if (equal mode "aot") "--aot-core" (cat "--" mode)) "--out-dir" out) options) ""))
 
 ;; Only an explicit missing-tool exit from the builder can skip the runtime test.
-(def- build-ok ((web str) (out str) (mode str)) -> bool (!exec !io)
-  (let ((r (build-one web out mode nil)))
+(def- build-ok ((bin str) (web str) (out str) (mode str)) -> bool (!exec !io)
+  (let ((r (build-one bin web out mode nil)))
     (cond
       ((= (at r 0) 0) (print (s/trim (at r 1))) t)
       ((and (= (at r 0) 1) (s/contains (at r 2) "[SKIP] Wasm build: "))
        (print (s/trim (at r 2))) nil)
-      (t (error (cat "Wasm " mode " build failed: " (at r 1) (at r 2)))))))
+      (t (error (cat "[FAIL] Wasm " mode " build failed (rc=" (str (at r 0)) "): " (at r 1) (at r 2)))))))
+
+;; Compile the Wasm builder tool once per run so every production and
+;; mutant build reuses one binary instead of recompiling the builder dozens
+;; of times. Returns "" (with an explicit [FAIL]) when it does not build.
+(def- prebuild-builder ((tmp str) (web str)) -> str (!io !exec !fs-ro)
+  (let* ((bin (cat tmp "/build-wasm-bin"))
+         (r (sh/exec-cmd (list "timeout" "120" "build/alien" "--lib-dir" "lib"
+                               "--file" (cat web "/build_wasm.aln") "--bin" bin) "")))
+    (if (and (= (at r 0) 0) (sh/file-p bin)) bin
+      (progn (print-err (cat "[FAIL] Wasm builder prebuild (rc=" (str (at r 0)) "): " (at r 2))) ""))))
 
 ;; Generate deterministic counter and effects bytecode fixtures with the standard emitter.
 (def- fixtures ((tmp str)) -> (list str) (!fs !exec)
@@ -168,7 +178,7 @@
     web))
 
 ;; Count a fault only when a verified, linkable mutant fails a parity assertion with the reserved exit code.
-(def- plant ((path str) (out str) (normal str) (node str) (bc (list str)) (m (tuple str str i64 str str))) -> i64 (!fs !fs-ro !io !exec)
+(def- plant ((bin str) (path str) (out str) (normal str) (node str) (bc (list str)) (m (tuple str str i64 str str))) -> i64 (!fs !fs-ro !io !exec)
   (let* ((file (cat path "/" (at (sources) (at m 2))))
          (original (read-file file))
          (text (at m 3))
@@ -182,10 +192,10 @@
                        "(set! rc (s-aot" "(static-set! active 0)\n      (set! rc (s-aot")
         mutated)))
     ;; The three correct engines above are built as shipped. A faulty one needs no size search.
-    (let* ((build (build-one path out (at m 1) (list "--test-no-search")))
+    (let* ((build (build-one bin path out (at m 1) (list "--test-no-search")))
            (_ (write-file file original)))
       (if (not (= (at build 0) 0))
-        (error (cat "Mutation failed to build " (at m 0) ": " (at build 1) (at build 2))) nil)
+        (error (cat "[FAIL] Mutation failed to build " (at m 0) " (rc=" (str (at build 0)) "): " (at build 1) (at build 2))) nil)
       (let ((rc (cond
                   ((s/starts-with (at m 0) "random seed ") (trace/seeds node (cat out "/alien_touch_vm.wasm") (car bc)))
                   ((equal (at m 0) "step reads bytecode buffer") (trace/probe node out normal (car bc) nil))
@@ -201,10 +211,10 @@
           (error (cat "Mutation was not detected by parity checks " (at m 0))))))))
 
 ;; Replay faults serially in the private tree so no two builds can see each other's edits.
-(def- plant-all ((path str) (out str) (normal str) (node str) (bc (list str)) (ms (list (tuple str str i64 str str))))
+(def- plant-all ((bin str) (path str) (out str) (normal str) (node str) (bc (list str)) (ms (list (tuple str str i64 str str))))
   -> i64 (!fs !fs-ro !io !exec)
   (if (null ms) 0
-    (progn (plant path out normal node bc (car ms)) (plant-all path out normal node bc (cdr ms)))))
+    (progn (plant bin path out normal node bc (car ms)) (plant-all bin path out normal node bc (cdr ms)))))
 
 ;; Resolve an executable named by the environment, as the production builder does.
 (def- env-exe ((name str)) -> (? str) (!fs-ro !exec)
@@ -236,8 +246,11 @@
 (def- parity ((tmp str) (node str)) -> i64 (!fs !fs-ro !io !exec)
   (let* ((out (cat tmp "/normal"))
          (web "ext/touch/web")
-         (ref (sh/getenv-or "ALIEN_TOUCH_WASM_REFERENCE_DIR" "")))
-    (if (not (and (build-ok web out "release") (build-ok web out "dev") (build-ok web out "aot"))) 0
+         (ref (sh/getenv-or "ALIEN_TOUCH_WASM_REFERENCE_DIR" ""))
+         (bin (prebuild-builder tmp web))
+         (bok (not (equal bin "")))
+         (built (if bok (and (build-ok bin web out "release") (build-ok bin web out "dev") (build-ok bin web out "aot")) nil)))
+    (if (not built) (if bok 0 1)
       (let* ((bc (fixtures tmp))
              (check (lambda ((mode str)) -> i64
                       (let ((rc (trace/run node out bc mode ref)))
@@ -249,7 +262,7 @@
              (path (mutation-tree (or (sh/cwd) ".") (cat tmp "/variants"))))
         (admission-table tmp node)
         (let ((ms (mutations)))
-          (plant-all path (cat tmp "/mutants") out node bc ms)
+          (plant-all bin path (cat tmp "/mutants") out node bc ms)
           (print (cat "[PASS] Wasm bridge parity and " (str (len ms)) " detected source mutations")))
         0))))
 

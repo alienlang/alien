@@ -305,10 +305,25 @@
       (and (> (count-needle cc "\"command\":" 0 0) 0)
            (= (count-needle cc " -mno-outline-atomics " 0 0) (count-needle cc "\"command\":" 0 0)))))
 
-  ;; Run touch_cli with argv `args` from the repository root (paths passed positionally, never interpolated).
-  (def- run-cli ((root str) (args (list str))) -> (tuple i64 str str) !exec
-    (sh/exec-cmd (append (list "sh" "-c" "cd \"$1\" && shift && exec \"$@\"" "sh" root "build/alien-run" "--lib-dir" "lib"
-                               "examples/touch/touch_cli.aln") args) ""))
+  ;; Compile examples/touch/touch_cli.aln once per packaging run; "" (with an
+  ;; explicit [FAIL]) when the shared CLI does not build.
+  (def- prebuild-touch-cli ((wd str)) -> str (!io !exec !fs-ro)
+    (let* ((bin (sh/path-join wd "touch-cli-bin"))
+           (r (sh/exec-cmd (list "timeout" "120" "build/alien" "--lib-dir" "lib" "-O2" "--file" "examples/touch/touch_cli.aln" "--bin" bin) "")))
+      (if (and (= (at r 0) 0) (sh/file-p bin)) bin
+        (progn (print-err (cat "[FAIL] test_android_leaf_s touch_cli prebuild (rc=" (str (at r 0)) "): " (at r 2))) ""))))
+
+  ;; First value of name in an env pair list, or "" when absent.
+  (def- env-lookup ((env (list (pair str str))) (name str)) -> str
+    (cond
+      ((null env) "")
+      ((equal (car (car env)) name) (cdr (car env)))
+      (t (env-lookup (cdr env) name))))
+
+  ;; Run the prebuilt touch_cli binary with argv `args` from the repository root
+  ;; (paths passed positionally, never interpolated).
+  (def- run-cli ((bin str) (root str) (args (list str))) -> (tuple i64 str str) !exec
+    (sh/exec-cmd (append (list "sh" "-c" "cd \"$1\" && shift && exec \"$@\"" "sh" root bin) args) ""))
 
   ;; First line of ls starting with prefix ("" when absent).
   (def- line-with ((ls (list str)) (prefix str)) -> str
@@ -323,9 +338,9 @@
 
   ;; `touch_cli pack --target android` (Android Studio export): the arm64-only CMake compiles
   ;; the hosted JNI object with the hidden leaf. Link them without an NDK and accept only the hosted pthread imports.
-  (def- check-studio-export ((root str) (wd str) (re str)) -> i64 (!io !fs !fs-ro !exec)
+  (def- check-studio-export ((bin str) (root str) (wd str) (re str)) -> i64 (!io !fs !fs-ro !exec)
     (let* ((out (sh/path-join wd "studio"))
-           (pk (run-cli root (list "pack" "examples/touch/pulse_feed.aln" "--target" "android" "--out" out
+           (pk (run-cli bin root (list "pack" "examples/touch/pulse_feed.aln" "--target" "android" "--out" out
                                    "--name" "LeafWire")))
            (main (sh/path-join out "android/src/main"))
            (cm-path (sh/path-join main "cpp/CMakeLists.txt"))
@@ -469,13 +484,13 @@
                              "by ANDROID_ABI and by CMAKE_ANDROID_ARCH_ABI"))))))))
 
   ;; With a real SDK 35/NDK/JDK, build a debug `android-apk` and audit its libalien_touch_jni.so in APK mode.
-  (def- check-apk-export ((root str) (wd str) (re str)) -> i64 (!io !fs-ro !exec)
+  (def- check-apk-export ((bin str) (root str) (wd str) (re str)) -> i64 (!io !fs-ro !exec)
     (let ((uz (alh/find-tool "unzip")))
       (if (or (equal (sh/getenv-or "ANDROID_HOME" "") "") (equal (sh/getenv-or "ANDROID_NDK_HOME" "") "")
               (equal (sh/getenv-or "JAVA_HOME" "") "") (null uz))
         (log-skip "(android-apk and full Studio NDK DSO links): SDK 35/NDK/JDK env or unzip missing")
         (let* ((out (sh/path-join wd "apk"))
-               (b (run-cli root (list "build" "examples/touch/pulse_feed.aln" "--target" "android-apk" "--out" out)))
+               (b (run-cli bin root (list "build" "examples/touch/pulse_feed.aln" "--target" "android-apk" "--out" out)))
                (x (if (= (at b 0) 0)
                     (sh/exec-cmd (list uz "-o" (sh/path-join out "app.apk") "lib/arm64-v8a/libalien_touch_jni.so"
                                        "-d" out) "") b)))
@@ -539,7 +554,7 @@
   ;; flags added.
   (def- fake-apk-run ((root str) (env (list (pair str str))) (wrap (list str)) (flags (list str)) (out str)) -> (tuple i64 str str) !exec
     (sh/exec-env env (append (list "sh" "-c" "cd \"$1\" && shift && exec \"$@\"" "sh" root)
-                             (append wrap (append (list "build/alien-run" "--lib-dir" "lib" "examples/touch/touch_cli.aln" "build"
+                             (append wrap (append (list (env-lookup env "TOUCH_CLI_BIN") "build"
                                                         "examples/touch/pulse_feed.aln" "--target" "android-apk" "--out" out) flags))) ""))
 
   ;; One release APK build of PulseFeed into out, with the stand-in toolchain in env.
@@ -817,9 +832,10 @@
   ;; The second build puts a directory where the unstripped library belongs, beside an APK from an earlier
   ;; release, and that APK has to survive untouched. So it must when the archive holds a compressed library, which
   ;; the stand-in zipalign -c accepts, as the real one does.
-  (def- check-fake-apk ((root str) (wd str)) -> i64 (!io !fs !fs-ro !exec)
+  (def- check-fake-apk ((bin str) (root str) (wd str)) -> i64 (!io !fs !fs-ro !exec)
     (let* ((base (sh/path-join wd "fake-android"))
-           (fenv (fake-android-env base))
+           (fenv0 (fake-android-env base))
+           (fenv (if (null fenv0) nil (append fenv0 (list (cons "TOUCH_CLI_BIN" bin)))))
            (out (sh/path-join base "out"))
            (out2 (sh/path-join base "out-blocked"))
            (log-p (sh/path-join base "tools.log"))
@@ -884,9 +900,11 @@
 
   ;; touch_cli wiring gate: export audit table, source wiring, Studio CMake probe, and the SDK-gated APK link.
   (def run-cli-checks ((root str) (wd str) (re str)) -> i64 (!io !fs !fs-ro !exec)
-    (chain-ok! (check-publish-operation-parser) (check-export-audit-cases) (check-studio-symbol-cases) (check-cli-wiring root)
-               (check-studio-export root wd re) (check-studio-cmake-abi wd) (check-fake-apk root wd) (check-apk-jar wd)
-               (check-apk-export root wd re)))
+    (let ((bin (prebuild-touch-cli wd)))
+      (if (equal bin "") (log-fail "test_android_leaf_s touch_cli prebuild failed")
+        (chain-ok! (check-publish-operation-parser) (check-export-audit-cases) (check-studio-symbol-cases) (check-cli-wiring root)
+               (check-studio-export bin root wd re) (check-studio-cmake-abi wd) (check-fake-apk bin root wd) (check-apk-jar wd)
+               (check-apk-export bin root wd re)))))
 
   ;; Empty placeholder file wd/name for a prebuilt CMake input; returns `-D<var>=<path>`, plus leaf-obj table builder.
   (def- prebuilt-arg ((wd str) (var str) (name str)) -> str !fs

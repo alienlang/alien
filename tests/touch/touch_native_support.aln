@@ -8,6 +8,7 @@
   (import touch.ios_build :as ib)
   (export core-srcs java-srcs run run-to-line valgrind audit-no-reload audit-object cross-loop find-clang ios-asan ios-asan-to-line
           layout-leaf-build core-leaf-objs anim-obj core-link core-rel-link release-srcs aot-only-srcs
+          ensure-emit-bin emit-w13b-fixtures ensure-touch-cli-bin with-timeout-120
           jni-core-link jni-core-rel-link ios-adapter find-java-bin parent-dir c11-warning-gate ubsan-valgrind
           build-aln-obj find-clang-tool dbm-host-alien-target
           resolve-host-cc resolve-clang resolve-llvm-tool resolve-lld
@@ -646,7 +647,8 @@
   (def c11-warning-gate ((dir str)) -> i64 (!io !exec !fs-ro)
     (let* ((obj (cat dir "/warn.o")) (gcc (sh/sys-which "gcc")) (clang (find-clang))
            (ccs (append (if (null gcc) nil (list gcc)) (if (null clang) nil (list clang)))))
-      (+ (if (null ccs)
+      (+ (napi-addon-check dir)
+         (if (null ccs)
            0
            (run "Touch ABI table and assertions, with negative controls"
              (append (list "build/alien-run" "--lib-dir" "lib" "tests/touch/c11/touch_abi_check.aln") ccs)))
@@ -658,6 +660,77 @@
            (progn (print "[SKIP] C11 -Werror clang: clang not found") 0)
            (+ (warning-loop clang nil (warning-units) obj 0)
               (warning-loop clang (list "-DALIEN_TOUCH_RELEASE") (warning-units) obj 0))))))
+
+  ;; Compile the Typed Alien-S N-API benchmark addon warning-free for the host
+  ;; target, with the same flags its build uses; returns failures.
+  (def- napi-addon-check ((dir str)) -> i64 (!io !exec)
+    (run "Typed Alien-S N-API addon compiles warning-free"
+      (list "build/alien" "--alien-s" "--allow-extern-c" "--allow-static-mut" "--hidden"
+            "--target" (dbm-host-alien-target) "-O2" "--verify-ir"
+            "--file" "bench/touch/napi/am_napi_addon.als" "--out-obj" (cat dir "/napi_addon.o"))))
+
+  ;; Prefix a 120 s timeout when a timeout binary is available; without one
+  ;; the command runs unmodified so hosts without timeout still work.
+  (def with-timeout-120 ((argv (list str))) -> (list str) (!fs-ro !exec)
+    (let ((to (sh/find-timeout)))
+      (if (null to) argv (append (list to "120") argv))))
+
+  ;; A fresh private mktemp child of the caller dir for one prebuild, so a
+  ;; binary left by an earlier run is never reused; "" when mktemp fails.
+  (def- prebuild-dir ((dir str) (stem str)) -> str (!io !exec)
+    (let* ((mkr (sh/exec-cmd (list "mktemp" "-d" "--" (cat dir "/" stem ".XXXXXX")) ""))
+           (fresh (s/trim (at mkr 1))))
+      (if (or (not (= (at mkr 0) 0)) (equal fresh "")) "" fresh)))
+
+  ;; Compile examples/touch/emit_bytecode.aln into a fresh private build dir
+  ;; per call and return its path, or "" (with an explicit [FAIL]) when the
+  ;; shared tool does not build; a broken source always fails the run.
+  (def ensure-emit-bin ((dir str)) -> str (!io !exec !fs-ro)
+    (let ((bindir (prebuild-dir dir "touch-prebuild")))
+      (if (equal bindir "")
+        (progn (print-err "[FAIL] emit tool build dir (mktemp failed)") "")
+        (let* ((eb (cat bindir "/emit-bytecode"))
+               (r (sh/exec-cmd (with-timeout-120
+                                 (list "build/alien" "--lib-dir" "lib" "--file" "examples/touch/emit_bytecode.aln" "--bin" eb)) "")))
+          (if (and (= (at r 0) 0) (sh/file-p eb)) eb
+            (progn (print-err (cat "[FAIL] emit tool prebuild (rc=" (str (at r 0)) "): " (at r 2))) ""))))))
+
+  ;; Compile examples/touch/touch_cli.aln into a fresh private build dir per
+  ;; call and return its path, or "" (with an explicit [FAIL]) when the
+  ;; shared CLI does not build; a broken source always fails the run.
+  (def ensure-touch-cli-bin ((dir str)) -> str (!io !exec !fs-ro)
+    (let ((bindir (prebuild-dir dir "touch-prebuild")))
+      (if (equal bindir "")
+        (progn (print-err "[FAIL] touch_cli build dir (mktemp failed)") "")
+        (let* ((bin (cat bindir "/touch-cli-bin"))
+               (r (sh/exec-cmd (with-timeout-120
+                                 (list "build/alien" "--lib-dir" "lib" "-O2" "--file" "examples/touch/touch_cli.aln" "--bin" bin)) "")))
+          (if (and (= (at r 0) 0) (sh/file-p bin)) bin
+            (progn (print-err (cat "[FAIL] touch_cli prebuild (rc=" (str (at r 0)) "): " (at r 2))) ""))))))
+
+  ;; Fail one Wave 13B fixture row explicitly when the shared emitter did not build.
+  (def- emit-prebuild-fails ((rows (list (vec str))) (fails i64)) -> i64 !io
+    (if (null rows) fails
+      (progn (print-err (cat "[FAIL] " (at (car rows) 0) " (emit tool prebuild failed)"))
+             (emit-prebuild-fails (cdr rows) (+ fails 1)))))
+
+  ;; Emit every fixture row serially with the shared emitter binary.
+  (def- emit-rows ((eb str) (rows (list (vec str))) (fails i64)) -> i64 (!io !exec !fs-ro)
+    (if (null rows) fails
+      (emit-rows eb (cdr rows) (+ fails (run (at (car rows) 0) (with-timeout-120 (list eb (at (car rows) 1) (at (car rows) 2))))))))
+
+  ;; Emit the six Wave 13B layout fixtures with a prebuilt emitter binary under
+  ;; the historical per-fixture labels; a failed tool build fails every fixture
+  ;; explicitly instead of running any of them.
+  (def emit-w13b-fixtures ((dir str)) -> i64 (!io !exec !fs !fs-ro)
+    (let* ((eb (ensure-emit-bin dir))
+           (rows (list (vec "Emit w13b wrap fixture" (cat dir "/w13b_wrap.aln") (cat dir "/w13b_wrap.ambc"))
+                       (vec "Emit w13b rtl fixture" (cat dir "/w13b_rtl.aln") (cat dir "/w13b_rtl.ambc"))
+                       (vec "Emit w13b vstack fixture" (cat dir "/w13b_vstack.aln") (cat dir "/w13b_vstack.ambc"))
+                       (vec "Emit w13b bad-flags fixture" (cat dir "/w13b_bad.aln") (cat dir "/w13b_bad.ambc"))
+                       (vec "Emit w13b dyn-ok fixture" (cat dir "/w13b_dyn_ok.aln") (cat dir "/w13b_dyn_ok.ambc"))
+                       (vec "Emit w13b dyn-bad fixture" (cat dir "/w13b_dyn_bad.aln") (cat dir "/w13b_dyn_bad.ambc")))))
+      (if (equal eb "") (emit-prebuild-fails rows 0) (emit-rows eb rows 0))))
 
   ;; Build one C test program under trapping UBSan (no sanitizer runtime needed),
   ;; run it, then run the same binary under Valgrind; returns failures.
