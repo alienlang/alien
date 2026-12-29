@@ -12,6 +12,7 @@
 (import data.columnar_wire :as w)
 (import compress.zstd_fse_frame :as zf)
 (import result :as r)
+(import parquet_hybrid_test :as ht)
 
 ;; Repeats a byte string n times.
 (def- repeat-byte ((x str) (n i64) (out str)) -> str (if (fx= n 0) out (repeat-byte x (fx- n 1) (cat out x))))
@@ -229,6 +230,6 @@
          (tb (bomb-time (bomb-inputs) snappy 5 999999999999))
          (text (cat " plain_ms=" (str (fx/ tp 1000000)) " snappy_ms=" (str (fx/ ts 1000000)) " bombs_us=" (str (fx/ tb 1000)))))
     (cat (if (and (fx> (len plain) 0) (fx> (len snappy) 0) (fx>= tp 0) (fx>= ts 0) (fx>= tb 0)
-                  (fx< tp 120000000) (fx< ts 400000000) (fx< tb 25000000) (oversize-ok?) (hybrid-step-scale-ok?))
+                  (fx< tp 120000000) (fx< ts 400000000) (fx< tb 25000000) (oversize-ok?) (hybrid-step-scale-ok?) (ht/check))
            "PARQUET_SCALE_OK" "FAIL: parquet scale or bomb guard")
          text)))
