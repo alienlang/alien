@@ -1686,8 +1686,7 @@
 
 ;; Common runtime headers staged for both native packaging targets.
 (def- pack-core-headers () -> (list str)
-  (list "ext/touch/core/am_ambp_stream.h" "ext/touch/core/am_anim.h"
-        "ext/touch/core/am_aot_rt.h" "ext/touch/core/am_arena.h"
+  (list "ext/touch/core/am_anim.h" "ext/touch/core/am_aot_rt.h" "ext/touch/core/am_arena.h"
         "ext/touch/core/am_layout_v2.h" "ext/touch/core/am_mem.h"
         "ext/touch/core/am_primitives.h" "ext/touch/core/am_protocol.h"
         "ext/touch/core/am_runtime.h"))

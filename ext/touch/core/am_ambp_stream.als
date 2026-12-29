@@ -1,5 +1,5 @@
 ;;; Exact freestanding C ABI for AMBS v2 reassembly and monotonic host admission.
-;;; Caller-owned pointers must name live spans, as in am_ambp_stream.h. No GC or C veneer.
+;;; Caller-owned pointers must name live spans. Native hosts borrow opaque storage; no GC or C veneer.
 
 (struct-layout AmbsReader
   (dst c-ptr) (dst_cap u32) (dst_used u32) (view_epoch u32) (frame_seq u32)
@@ -9,6 +9,11 @@
   (reader AmbsReader) (dst c-ptr) (dst_cap u32) (applied_epoch u32) (applied_seq u32)
   (inflight_epoch u32) (inflight_seq u32) (has_applied u8) (has_inflight u8)
   (chunk0_full_reset u8) (pad u8))
+
+;; Layout of the wire envelope, used only for compile-time size queries.
+(struct-layout AmbsChunkHeader
+  (magic u32) (version u16) (flags u16) (epoch u32) (seq u32)
+  (index u16) (chunks u16) (ops u32) (payload u32))
 
 ;; Wire chunks can be unaligned. Typed Alien-S pointer loads/stores are unaligned and exact width.
 (def- half-address ((a i64)) -> (values (ptr u16 mut) (ptr u16)) (return (values a a)))
@@ -86,14 +91,14 @@
 (def- admit-chunk ((s (ptr u8 mut)) (size i64) (c (ptr u8)) (n i64)) -> i64
   (if (ptr-null? s) (return -1))
   (let ((rc i64 -1))
-    (if (and (not (ptr-null? c)) (>= n 28))
+    (if (and (not (ptr-null? c)) (>= n (sizeof AmbsChunkHeader)))
       (let* ((span i64 (call-leaf get8 c 16)) (chunks i64 (bit-and span 0xffffffff))
              (idx i64 (bit-and chunks 0xffff)) (total i64 (shr chunks 16))
              (chunk-ops i64 (shr span 32)) (payload i64 (call-leaf get4 c 24)) (head i64 (call-leaf get8 c 0)))
         ;; After removing the expected CONTINUES bit, only FULL_RESET on chunk 0 may remain.
         (if (and (= (shl head 16) 0x000253424d410000) (< idx total) (<= total 64)
                  (u<= (bit-xor (shr head 48) (if (< (+ idx 1) total) 2 0)) (if (= idx 0) 1 0))
-                 (<= chunk-ops 65536) (= payload (- n 28)))
+                 (<= chunk-ops 65536) (= payload (- n (sizeof AmbsChunkHeader))))
           (let ((id i64 (call-leaf get8 c 8)))
             (if (>= size (sizeof AmbsGate))
               (let ((order i64 (call-leaf ambs-order id (call-leaf get8 s (offsetof AmbsGate inflight_epoch))
@@ -197,9 +202,10 @@
 (def- feed ((r (ptr u8 mut)) (size i64) (chunk (ptr u8)) (n u32)) -> i32
   (let ((off i64 (call-leaf admit-chunk r size chunk n)))
     (if (< off 0) (return off))
-    (if (!= n 28)
+    (if (!= n (sizeof AmbsChunkHeader))
       (let* ((dst c-ptr (call-leaf word r 0 (offsetof AmbsReader dst_cap)))
-             (d c-ptr (+ dst off)) (src c-ptr (+ (ptr-addr chunk) 28)) (count i64 (- n 28)))
+             (d c-ptr (+ dst off)) (src c-ptr (+ (ptr-addr chunk) (sizeof AmbsChunkHeader)))
+             (count i64 (- n (sizeof AmbsChunkHeader))))
         (let-mv ((out (ptr u8 mut)) (out8 (ptr u64 mut))) (call-leaf copy-out d)
           (let-mv ((in (ptr u8)) (in8 (ptr u64))) (call-leaf copy-in src)
             (let ((i i64 0))
@@ -248,6 +254,21 @@
   (call-leaf put4 g (offsetof AmbsReader dst_cap) cap)
   (call-leaf store g (offsetof AmbsGate dst) (offsetof AmbsReader dst_cap) (ptr-addr dst))
   (call-leaf put4 g (offsetof AmbsGate dst_cap) cap)
+  (return 0))
+
+;; Opaque hosts query storage size (0), attach a buffer (1), read used bytes (2), or query the chunk header size (3).
+;; An attachment changes only the four pointer/capacity fields, even during an in-flight frame.
+(def am_ambs_gate_storage ((g (ptr u8 mut)) (dst (ptr u8 mut)) (cap u32) (op u32)) -> usize
+  (if (= op 0) (return (sizeof AmbsGate)))
+  (if (= op 3) (return (sizeof AmbsChunkHeader)))
+  (if (ptr-null? g) (return 0))
+  (if (= op 2) (return (call-leaf get4 g (offsetof AmbsReader dst_used))))
+  (if (and (= op 1) (or (= cap 0) (not (ptr-null? dst))))
+    (progn
+      (call-leaf store g 0 (offsetof AmbsReader dst_cap) (ptr-addr dst))
+      (call-leaf put4 g (offsetof AmbsReader dst_cap) cap)
+      (call-leaf store g (offsetof AmbsGate dst) (offsetof AmbsReader dst_cap) (ptr-addr dst))
+      (call-leaf put4 g (offsetof AmbsGate dst_cap) cap)))
   (return 0))
 
 ;; Parse and bind exactly the supplied patch extent, publishing only on successful admission.

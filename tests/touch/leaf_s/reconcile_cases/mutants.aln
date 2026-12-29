@@ -5,8 +5,8 @@
   (import str :as s)
   (import leaf_obj_audit :as oa)
   (import reconcile_cases.mutant_table :as mt)
-  (import reconcile_cases.abi :only (layouts drift))
-  (import reconcile_cases.support :only (source stream-source run records stream-pins codec gc-flag skip))
+  (import reconcile_cases.abi :only (layouts drift stream-drift))
+  (import reconcile_cases.support :only (source stream-source run records stream-records codec gc-flag skip))
   (export fixtures mutants faults)
 
   ;; Minimal little-endian field of `n` bytes for the synthetic audit fixtures.
@@ -130,14 +130,15 @@
       (t
        (let* ((runs (mt/run-mutants))
               (ambs (if clang (append (stream-mutants (append (mt/ambs-feed-mutants) (mt/ambs-gate-mutants)))
-                                      (mt/ambs-header-mutants)) nil))
+                                      (mt/ambs-header-mutants)
+                                      (list (vec 129 "(ops u32) (payload u32))" "(ops u32) (payload u32) (extra u32))"))) nil))
               (src (read-file (source))) (c (s/join-nonempty cc " "))
               (a (jobs c target (cat dir "/run") src runs 0 (cat dir "/run_cases.o")))
               (b (jobs (cat c " " (gc-flag target)) target (cat dir "/ambs")
                        (read-file (stream-source)) ambs 0 (cat (codec dir target nil) " " dir "/driver-" target ".o")))
               (n (killed (sh/run-parallel 8 (append a b)) (append runs ambs) 0)))
-         (if (not (= n (if clang 295 194))) (error (cat "mutant count: " (str n))))
-         (print (if clang "[PASS] reconcile exact-exit mutants: 295/295 (194 reconciler + 95 AMBS + 6 AMBP header guards)"
+         (if (not (= n (if clang 296 194))) (error (cat "mutant count: " (str n))))
+         (print (if clang "[PASS] reconcile exact-exit mutants: 296/296 (194 reconciler + 96 AMBS + 6 AMBP header guards)"
                   "[PASS] reconcile exact-exit mutants: 194/194 reconciler"))
          (if clang 0 (skip "reconcile AMBS mutants" "clang"))))))
 
@@ -146,7 +147,7 @@
   (def- fault-job ((clang (list str)) (dir str) (tgt str) (f (tuple str str str str)) (idx i64))
     -> (tuple str (list str) (list (pair str str)) str i64) (!fs !fs-ro !exec)
     (let* ((file (at f 0)) (core "ext/touch/core/") (src (read-file (cat core file))) (d (cat dir "/fault-" tgt "-" (str idx)))
-           (leaf (equal (cat core file) (source))) (h (fault-header dir tgt f idx)))
+           (leaf (equal (cat core file) (source))) (h (fault-header dir tgt f idx)) (input (if leaf core d)))
       (if (not (and (sh/mkdir-p d) (= (len (s/split-str src (at f 1))) 2))) (error (cat "fault anchor: " (at f 1))))
       (if leaf 0 (progn (sh/exec-cmd (list "sh" "-c" (cat "cp " core "*.[ch] " d)) "") 0))
       (write-file (cat d "/" file) (s/replace-all src (at f 1) (at f 2)))
@@ -155,8 +156,9 @@
                  (cat (if (not leaf) ""
                         (cat "build/alien --alien-s --hidden --target " tgt " -O2 --emit-struct-defs --emit-header " h
                              " --file " d "/" file " --out-obj " d "/leaf.o || exit 90; "))
-                      (s/join-nonempty (records clang tgt (if leaf core d) h (stream-header dir tgt)) " ")
-                      " > " d "/layouts 2> " d "/log; test $? -le 1 || { cat " d "/log; exit 91; }"))
+                      (s/join-nonempty (records clang tgt input h) " ")
+                      " > " d "/layouts 2> " d "/log; test $? -le 1 || { cat " d "/log; exit 91; }; "
+                      (s/join-nonempty (stream-records clang tgt input (stream-header dir tgt)) " ") " >> " d "/layouts"))
            nil (or (sh/cwd) ".") 30)))
 
   ;; The header of the leaf that a fault job uses: its own if the fault is in the leaf.
@@ -184,10 +186,10 @@
   (def- plant ((clang (list str)) (dir str) (tgt str) (fs (list (tuple str str str str)))) -> bool
         (!io !exec !fs !fs-ro !actors !try)
     (all-found (sh/run-parallel 8 (fault-jobs clang dir tgt fs 0)) dir tgt fs 0))
-  ;; The stream header is unchanged by the C-side and reconciliation-leaf faults above.
+  ;; Canonical emitted stream declarations for jobs that mutate another record.
   (def- stream-header ((dir str) (tgt str)) -> str (cat dir "/am_ambp_stream_" tgt ".h"))
 
-  ;; Plant each layout fault on the production stream source, then demand a named static assertion failure.
+  ;; Plant each leaf-side stream layout fault and demand a named mismatch with the unmodified C header.
   (def- plant-stream ((clang (list str)) (dir str) (tgt str) (src str) (fs (list (tuple str str str)))) -> i64
         (!io !exec !fs !fs-ro)
     (if (null fs) 0
@@ -196,10 +198,11 @@
         (write-file (cat stem ".als") (s/replace-all src (at f 0) (at f 1)))
         (run (list "build/alien" "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir" "--emit-struct-defs"
                    "--emit-header" h "--file" (cat stem ".als") "--out-obj" (cat stem ".o")) 0)
-        (let ((r (sh/exec-cmd (stream-pins clang tgt h) "")))
-          (if (not (and (= (at r 0) 1) (s/contains (at r 2) "static assertion failed") (s/contains (at r 2) (at f 2))))
-            (error (cat "stream layout fault not rejected on " tgt ": " (at f 0) "\n" (at r 2)))))
-        (print (cat "[PASS] AM_LAYOUT_PINS " tgt " rejected " (at f 2)))
+        (let* ((abi (layouts (run (stream-records clang tgt "ext/touch/core" h) 0)))
+               (bad (stream-drift abi (read-file h) tgt)))
+          (if (not (member (at f 2) bad))
+            (error (cat "stream layout fault not rejected on " tgt ": " (at f 0) "\n" (s/join-nonempty bad ", ")))))
+        (print (cat "[PASS] stream ABI " tgt " rejected " (at f 2)))
         (plant-stream clang dir tgt src (cdr fs)))))
 
   ;; Retain the existing record faults and exercise the stream's own header on both native widths and Wasm32.

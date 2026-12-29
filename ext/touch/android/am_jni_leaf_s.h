@@ -1,6 +1,7 @@
 /* Private prototypes of `lib/touch/am_jni_leaf_s.aln`. Keep them out of `libalien_touch_jni.so`. */
 #ifndef AM_JNI_LEAF_S_H
 #define AM_JNI_LEAF_S_H
+#include <stddef.h>
 #include <stdint.h>
 #ifdef ALIEN_TOUCH_ANDROID_SHIM
 /* One mock JNI table for off-NDK builds and tests. Never use on ART. */
@@ -87,6 +88,18 @@ AM_JNI_LEAF_HIDDEN int64_t am_jni_s_protocol(int64_t op, int64_t kind, int64_t a
 AM_JNI_LEAF_HIDDEN int64_t am_jni_s_anim_op(int64_t mode, int64_t a, int64_t b, int64_t c);
 AM_JNI_LEAF_HIDDEN int64_t am_jni_s_pack_v2(uint8_t *dst_base, int64_t dst_len, const uint8_t *src_base, int64_t src_len, int64_t n);
 AM_JNI_LEAF_HIDDEN int64_t am_jni_s_sticky_op(uint8_t *secs_base, int64_t secs_len, const int64_t *ids, const int64_t *tops, const int64_t *heights, int64_t *meta);
+
+/* Storage operations: size, attach buffer, bytes used, chunk header size. */
+enum { AM_AMBS_STORAGE_SIZE, AM_AMBS_STORAGE_ATTACH, AM_AMBS_STORAGE_USED, AM_AMBS_CHUNK_HEADER_SIZE };
+AM_JNI_LEAF_HIDDEN size_t am_ambs_gate_storage(uint8_t *g, uint8_t *dst, uint32_t cap, uint32_t op);
+AM_JNI_LEAF_HIDDEN int am_ambs_gate_init(uint8_t *g, uint8_t *dst, uint32_t cap);
+AM_JNI_LEAF_HIDDEN int am_ambs_gate_admit_direct(const uint8_t *g, const uint8_t *bp, size_t len, uint32_t *epoch, uint32_t *seq);
+AM_JNI_LEAF_HIDDEN int am_ambs_gate_feed_chunk(uint8_t *g, const uint8_t *chunk, uint32_t len,
+                                               const uint8_t **bp, uint32_t *bp_len, uint32_t *epoch, uint32_t *seq);
+AM_JNI_LEAF_HIDDEN int am_ambs_gate_commit_direct(uint8_t *g, uint32_t epoch, uint32_t seq);
+AM_JNI_LEAF_HIDDEN int am_ambs_gate_commit_ambs(uint8_t *g, uint32_t epoch, uint32_t seq);
+AM_JNI_LEAF_HIDDEN void am_ambs_gate_abort_inflight(uint8_t *g);
+AM_JNI_LEAF_HIDDEN uint32_t am_ambs_reader_is_complete(const uint8_t *r);
 #ifdef __cplusplus
 }
 #endif
@@ -97,7 +110,6 @@ AM_JNI_LEAF_HIDDEN int64_t am_jni_s_sticky_op(uint8_t *secs_base, int64_t secs_l
 #include "am_runtime.h"
 #include "am_anim.h"
 #include "am_primitives.h"
-#include "am_ambp_stream.h"
 #include "am_layout_v2.h"
 _Static_assert(AM_BP_SET_PROP_I32 == 8 && AM_BP_BIND_EVENT == 11 && AM_BP_SET_FRAME == 12 && AM_BP_LIST_WINDOW == 13 &&
     AM_BP_SCROLL_TO == 14 && AM_BP_SCROLL_RESTORE == 15 && AM_VIEW_SCROLL_VIEW == 8 && AM_VIEW_LAZY_LIST == 9 &&
@@ -130,7 +142,7 @@ typedef struct {
   uint64_t owner_tid;
   AmApp *app;
   AmAnimEngine *anim;
-  AmAmbsHostGate *ambs_gate;
+  uint8_t *ambs_gate;
   uint8_t *ambs_buf;
   AmVarList varlist;
   int32_t *varlist_heights;
