@@ -1,0 +1,174 @@
+(module desktop_e2e_asserts_mods.common
+  (export gm gv chk-bvec chk-empty-vec chk-snap-tuple chk-rej-ordered rgb-eq verify-g1-sol chk-g2-rows chk-g2-deep chk-all-str check-g3-workers check-g11i-rows chk-g11-nav chk-g11-bad-urls check-g12-presets check-g15-rows-loop verify-journey)
+  (import sjson :as j)
+  (import str :as s)
+  (import web_test_helpers :as h)
+  (import desktop_e2e_static :as st)
+
+  ;; Shorthand to fetch sub-map key from JSON map m.
+  (def gm ((m (map str any)) (k str)) -> (map str any) (j/jget-map m k (map)))
+  ;; Shorthand to fetch sub-vector key from JSON map m.
+  (def gv ((m (map str any)) (k str)) -> (vec any) (j/jget-vec m k (vec)))
+  ;; Assert every element of JSON vector xs is strictly boolean want and len == want-len.
+  (def- chk-bvec-loop ((xs (vec any)) (want-sym any) (i i64) (lbl str)) -> bool
+    (if (fx>= i (len xs)) t
+      (progn
+        (h/chk (eq (at xs i) want-sym) (cat lbl "[" (str i) "] strict boolean mismatch"))
+        (chk-bvec-loop xs want-sym (fx+ i 1) lbl))))
+  ;; Assert JSON vector xs has exact length n and every element strictly matches want.
+  (def chk-bvec ((xs (vec any)) (want bool) (n i64) (lbl str)) -> bool
+    (h/chk-eq-i (len xs) n (cat lbl " length"))
+    (chk-bvec-loop xs (if want '__sjson_true '__sjson_false) 0 lbl))
+  ;; Assert key exists in JSON map m as an actual empty JSON array (never absent or non-array).
+  (def chk-empty-vec ((m (map str any)) (k str) (lbl str)) -> bool
+    (h/chk (and (has m k) (vecp (get m k)) (fx= (len (get m k)) 0)) (cat lbl " expected empty JSON array")))
+  ;; Assert snap tuple [ok, x, y, w, h] has strict JSON true and 4 exact JSON integer coordinates.
+  (def chk-snap-tuple ((xs (vec any)) (wx i64) (wy i64) (ww i64) (wh i64) (lbl str)) -> bool
+    (h/chk (and (fx= (len xs) 5) (eq (at xs 0) '__sjson_true)
+                (integerp (at xs 1)) (fx= (int (at xs 1)) wx)
+                (integerp (at xs 2)) (fx= (int (at xs 2)) wy)
+                (integerp (at xs 3)) (fx= (int (at xs 3)) ww)
+                (integerp (at xs 4)) (fx= (int (at xs 4)) wh)) lbl))
+  ;; Assert rejection sub-map rejected with error matching /prefix.*needle/ (ordered substrings).
+  (def chk-rej-ordered ((m (map str any)) (pref str) (needle str) (lbl str)) -> bool
+    (let* ((err (j/jget-str m "err" ""))
+           (p0 (string-find err pref 0))
+           (p1 (if (fx< p0 0) -1 (string-find err needle (fx+ p0 (len pref))))))
+      (h/chk (and (h/jbool-false m "ok") (fx>= p0 0) (fx>= p1 0))
+             (cat lbl " expected /" pref ".*" needle "/, got: " err))))
+  ;; True when two 3-element RGB JSON vectors are byte-identical.
+  (def rgb-eq ((a (vec any)) (b (vec any))) -> bool
+    (and (fx= (len a) 3) (fx= (len b) 3)
+         (fx= (int (at a 0)) (int (at b 0)))
+         (fx= (int (at a 1)) (int (at b 1)))
+         (fx= (int (at a 2)) (int (at b 2)))))
+  ;; Verify Group 1 sub-sections Sol A/B/C/D and badBytes rejection.
+  (def verify-g1-sol ((r (map str any))) -> bool
+    (let ((sa (gm r "solA")) (sb (gm r "solB")) (sc (gm r "solC")) (sd (gm r "solD")) (bb (gm r "badBytes")))
+      (h/chk-bools sa (list "fr" "sa" "cl" "ml" "cUp" "mUp") nil "g1.solA")
+      (h/chk-bools sb (list "u1" "ack1" "c1" "m1" "c2" "m2" "rcLk" "u2" "ovO" "cSame" "mSame") nil "g1.solB")
+      (h/chk-ints sb (list (cons "ls1" 3) (cons "lsLk" 2) (cons "lsR" 1)) "g1.solB")
+      (h/chk-strs sb (list (cons "f1" "OK") (cons "f2" "OK") (cons "ov0" "launcher") (cons "skRep" "OK") (cons "ovR" "launcher")) "g1.solB")
+      (h/chk-bools sc (list "wgB" "wgI" "wgMOk" "wgMp" "wgU1" "ack" "cUp" "mUp" "rcWg" "wgU2") nil "g1.solC")
+      (h/chk-ints sc (list (cons "ls0" 1) (cons "ls1" 3) (cons "lsWg" 2) (cons "lsWg2" 1)) "g1.solC")
+      (h/chk-strs sc (list (cons "wgQ" "ERR_STATE")) "g1.solC")
+      (h/chk-bools sd (list "ulOk" "rcNs" "snU" "ovOk" "pr1" "pr2") nil "g1.solD")
+      (h/chk-ints sd (list (cons "ulLs" 4) (cons "lsNs" 2)) "g1.solD")
+      (h/chk-strs sd (list (cons "pendN0" "neutral") (cons "snSk" "OK") (cons "pendN1" "none") (cons "gapAct" "ERR_STATE")) "g1.solD")
+      (h/chk (h/rejected-with bb "Uint8Array or ArrayBuffer") "g1.badBytes must reject with Uint8Array or ArrayBuffer")))
+  ;; Assert every row in Group 2 inspector rows has no cid or passphrase fields.
+  (def chk-g2-rows ((xs (vec any)) (i i64)) -> bool
+    (if (fx>= i (len xs)) t
+      (progn (h/chk-bools (at xs i) nil (list "hasCid" "hasPass") (cat "g2.rows[" (str i) "]"))
+             (chk-g2-rows xs (fx+ i 1)))))
+  ;; Assert every entry in Group 2 deep-nesting vector rejected with ERR_ARG and committed=true.
+  (def chk-g2-deep ((xs (vec any)) (i i64) (lbl str)) -> bool
+    (if (fx>= i (len xs)) t
+      (let ((e (at xs i)) (el (cat lbl "[" (str i) "]")))
+        (h/chk-strs e (list (cons "st" "ERR_ARG")) el)
+        (h/chk-bools e (list "com") nil el)
+        (chk-g2-deep xs (fx+ i 1) lbl))))
+  ;; Assert every element in string vector xs equals expected string want.
+  (def chk-all-str ((xs (vec any)) (i i64) (want str) (lbl str)) -> bool
+    (if (fx>= i (len xs)) t
+      (let ((v (at xs i)))
+        (h/chk (and (stringp v) (equal (str v) want)) (cat lbl "[" (str i) "] expected " want))
+        (chk-all-str xs (fx+ i 1) want lbl))))
+  ;; Verify every production worker schema entry in Group 3.
+  (def check-g3-workers ((xs (vec any)) (i i64)) -> bool
+    (if (fx>= i (len xs)) t
+      (let ((w (at xs i)))
+        (h/chk-bools w (list "cidOk" "ok") nil (cat "g3.w[" (str i) "]"))
+        (h/chk-svec (gv w "imps") (list "port_exec" "port_read" "port_wait") 0 (cat "g3.w[" (str i) "].imps"))
+        (check-g3-workers xs (fx+ i 1)))))
+  ;; Verify every mid-await SAK rollback row in Group 11i.
+  (def check-g11i-rows ((xs (vec any)) (i i64)) -> bool
+    (if (fx>= i (len xs)) t
+      (let ((row (at xs i)))
+        (h/chk-ints row (list (cons "uLs" 1)) (cat "g11.i[" (str i) "]"))
+        (h/chk-bools row (list "sOk" "rolled" "stSame") (list "ok") (cat "g11.i[" (str i) "]"))
+        (h/chk-strs row (list (cons "sk" "OK") (cons "code" "ERR_STATE")) (cat "g11.i[" (str i) "]"))
+        (check-g11i-rows xs (fx+ i 1)))))
+  ;; Verify Group 11 browser valid navigation observations in Pure Alien.
+  (def chk-g11-nav ((xs (vec any)) (urls (list str)) (i i64)) -> bool
+    (if (null urls) (h/chk-eq-i i (len xs) "g11.navRes length")
+      (let ((e (at xs i)) (el (cat "g11.navRes[" (str i) "]")))
+        (h/chk-bools e (list "ok") nil el)
+        (h/chk-strs e (list (cons "url" (car urls))) el)
+        (chk-g11-nav xs (cdr urls) (fx+ i 1)))))
+  ;; Verify Group 11 browser TabPolicy bad-URL rejection observations in Pure Alien.
+  (def chk-g11-bad-urls ((xs (vec any)) (i i64)) -> bool
+    (if (fx>= i (len xs)) t
+      (let ((e (at xs i)) (el (cat "g11.badUrls[" (str i) "]")))
+        (h/chk-bools e nil (list "vOk" "nrOk") el)
+        (h/chk-strs e (list (cons "code" "ERR_POLICY") (cons "url" "alien://os/proofs")) el)
+        (h/chk (s/contains (j/jget-str e "err" "") "TabPolicy") (cat el ".err must mention TabPolicy"))
+        (chk-g11-bad-urls xs (fx+ i 1)))))
+  ;; Verify every rendered V16 preset row in Group 12.
+  (def check-g12-presets ((xs (vec any)) (i i64)) -> bool
+    (if (fx>= i (len xs)) t
+      (let ((p (at xs i)))
+        (h/chk-bools p (list "ok" "aud" "pat") nil (cat "g12.p[" (str i) "]"))
+        (h/chk-ints p (list (cons "len" 256000)) (cat "g12.p[" (str i) "]"))
+        (h/chk (fx> (j/jget-int p "nz" 0) 100) (cat "g12.p[" (str i) "] blank RGBA"))
+        (check-g12-presets xs (fx+ i 1)))))
+  ;; Verify one raw Group 15 fuzz observation row in Pure Alien; returns t when all per-step invariants hold.
+  (def- check-g15-row ((row (map str any)) (i i64) (base-cnt i64)) -> bool
+    (let ((k (j/jget-int row "k" -1)) (lbl (cat "g15.step[" (str i) "]")))
+      (h/chk-eq-i k (fxmod i 6) (cat lbl ".k"))
+      (h/chk-bools row (list "tk") nil lbl)
+      (cond
+        ((fx= k 0)
+         (let ((odd (j/jget-int row "odd" -1)))
+           (h/chk-eq-i odd (fxmod (fx/ i 6) 2) (cat lbl ".odd"))
+           (h/chk-ints row (list (cons "cnt" base-cnt)) lbl)
+           (h/chk-strs row (list (cons "st" (if (fx= odd 0) "OK" "ERR_STATE"))) lbl)))
+        ((fx= k 1)
+         (h/chk-strs row (list (cons "c1" "ERR_PERM") (cons "c2" "ERR_PERM")) lbl))
+        ((fx= k 2)
+         (h/chk-bools row nil (list "biOk" "sqOk") lbl))
+        ((fx= k 3)
+         (let ((stg (j/jget-str row "stage" "")) (odd (j/jget-int row "odd" -1)))
+           (h/chk-eq-i odd (fxmod (fx/ i 6) 2) (cat lbl ".odd"))
+           (h/chk-bools row nil (list "spOk" "ok" "cc") lbl)
+           (h/chk (or (equal stg "wire") (equal stg "verify")) (cat lbl ".stage=" stg))
+           (if (fx= odd 1)
+             (progn (h/chk (s/starts-with (j/jget-str row "code" "") "ERR_") (cat lbl ".code"))
+                    (h/chk-ints row (list (cons "appsLen" 0)) lbl))
+             t)))
+        ((fx= k 4)
+         (h/chk-eq-i (j/jget-int row "fi" -1) (fxmod (fx/ i 6) 4) (cat lbl ".fi"))
+         (h/chk (fx< (j/jget-int row "rc" 0) 0) (cat lbl ".rc < 0")))
+        (t
+         (let ((rcb (j/jget-int row "rcB" 0)))
+           (h/chk (or (fx< rcb 0) (h/jstr-eq row "rCode" "ERR_PERM")) (cat lbl ".rcB/rCode"))
+           (h/chk-bools row nil (list "apOk" "pol" "pwn") lbl)
+           (h/chk (s/starts-with (j/jget-str row "apCode" "") "ERR_") (cat lbl ".apCode"))
+           (h/chk (not (h/jstr-eq row "appSt" "OK")) (cat lbl ".appSt")))))))
+  ;; Verify all 120 raw Group 15 fuzz observation rows in Pure Alien.
+  (def check-g15-rows-loop ((rows (vec any)) (i i64) (base-cnt i64)) -> bool
+    (if (fx>= i (len rows)) t
+      (progn (check-g15-row (at rows i) i base-cnt) (check-g15-rows-loop rows (fx+ i 1) base-cnt))))
+  ;; Verify one Chromium interactive journey object (desktop or mobile).
+  (def verify-journey ((jr (map str any))) -> bool
+    (let ((lbl (j/jget-str jr "label" "journey")) (ld (gm jr "ld")) (ab (gm jr "atkB"))
+          (vb (gm jr "v16B")) (s5 (gm jr "s5")) (s6 (gm jr "s6")) (s7 (gm jr "s7")))
+      (h/chk-strs jr (list (cons "prodMut" "undefined") (cons "prodAtk" "undefined") (cons "aosd1" (st/EXPECTED_AOSD1))
+                           (cons "cls1" "lock") (cons "cls2" "ordinary") (cons "earlyMode" "consent_cam")
+                           (cons "brUrlEnd" "alien://os/caps") (cons "syOv" "none")) lbl)
+      (h/chk-ints jr (list (cons "ls1" 0) (cons "ls2" 1) (cons "syDrop" 2)) lbl)
+      (h/chk (fx>= (j/jget-int jr "inpDelta" 0) 2) (cat lbl ".inpDelta >= 2"))
+      (h/chk-bools jr (list "bootOk" "lk1" "q1" "unlRepaint" "fTileOk" "fRepaint" "dragFocus" "dragMoved" "dragClamp" "redCam" "hudMatch" "hudQ")
+                      (list "lk2" "earlyCam" "hudHid" "syLk") lbl)
+      (h/chk-bools ld (list "ah" "vh") nil (cat lbl ".ld"))
+      (h/chk-strs ld (list (cons "ae" "false") (cons "ve" "false")) (cat lbl ".ld"))
+      (h/chk-bools ab (list "q") (list "hid" "ov") (cat lbl ".atkB"))
+      (h/chk-bools vb (list "q") (list "hid" "ov") (cat lbl ".v16B"))
+      (h/chk-ints s5 (list (cons "ls" 2)) (cat lbl ".s5"))
+      (h/chk-bools s5 (list "lk" "ah" "vh" "repaint") (list "cam") (cat lbl ".s5"))
+      (h/chk-strs s5 (list (cons "cls" "lock") (cons "ae" "false") (cons "ve" "false")) (cat lbl ".s5"))
+      (h/chk-ints s6 (list (cons "ls" 1)) (cat lbl ".s6")) (h/chk-bools s6 nil (list "lk") (cat lbl ".s6"))
+      (h/chk-strs s6 (list (cons "cls" "ordinary")) (cat lbl ".s6"))
+      (h/chk-ints s7 (list (cons "ls" 2)) (cat lbl ".s7")) (h/chk-bools s7 (list "lk" "red") nil (cat lbl ".s7"))
+      (chk-empty-vec jr "errs" (cat lbl ".errs"))))
+)

@@ -1,0 +1,105 @@
+(module deploy_oss_mk
+  (export test-idempotent-record test-partial-clone test-mk-equivalence test-mk-crlf test-mk-coverage)
+  (import sh :as sh)
+  (import str :as s)
+  (import deploy_oss_common :only (chk base-env git-r git! put-file! commit! deploy outs has-str-p drop-empty worktree-count all-under-p))
+  (import deploy_oss_setup :only (link-bins! push-main!))
+
+  ;; Verifies an idempotent skip on a docs-only descendant records the STAMPED source commit and satisfies the CI acceptance rule
+  ;; (deployed is an ancestor of HEAD with an identical input fingerprint).
+  (def test-idempotent-record ((root str) (work str) (bare str) (fails i64)) -> i64 (!io !fs !fs-ro !exec !try)
+    (let* ((stamped (s/trim (sub (git! bare (list "show" "refs/heads/gh-pages:playground/BUILD_SHA.txt")) 90 130)))
+           (d (progn (put-file! work "docs/notes.md" "notes docs-only D\n") (commit! work "docs-only D"))) (_p (push-main! work))
+           (f (sh/path-join (sh/dirname work) "deployed_skip.txt")) (r (deploy root work (list "--write-deployed-sha" f)))
+           (dep (s/trim (sh/read-file-or f ""))) (anc (git-r work (list "merge-base" "--is-ancestor" dep d)))
+           (fd (s/trim (at (deploy root work (list "--print-sha" "--ref" dep)) 1))) (fh (s/trim (at (deploy root work (list "--print-sha" "--ref" d)) 1))))
+      (->> fails
+           (chk (and (fx= (at r 0) 0) (s/contains (at r 1) "skipping deploy") (equal dep stamped) (not (equal dep d)))
+                "idempotent skip: --write-deployed-sha records the stamped source commit, not the un-deployed docs-only descendant")
+           (chk (and (fx= (at anc 0) 0) (equal fd fh) (fx= (len fd) 64))
+                "idempotent skip: CI acceptance (stamped commit is an ancestor with an identical input fingerprint) holds"))))
+  ;; True when `GIT_NO_LAZY_FETCH=1 git cat-file -e <spec>` fails in dir (object still absent locally).
+  (def- absent-p ((dir str) (spec str)) -> bool !exec
+    (not (fx= (at (sh/exec-in-dir dir (append (base-env) (list (cons "GIT_NO_LAZY_FETCH" "1"))) (list "git" "cat-file" "-e" spec) "") 0) 0)))
+  ;; Clones bare into tmp/name with a partial-clone filter (no checkout).
+  (def- partial-clone! ((tmp str) (bare str) (name str) (filter str)) -> str !exec
+    (let ((dir (sh/path-join tmp name))) (git! tmp (list "clone" "-q" "--no-checkout" (cat "--filter=" filter) (cat "file://" bare) dir)) dir))
+  ;; Verifies --no-fetch never lazily fetches in partial clones: `--check` and `--dry-run` on `blob:none`, `--print-sha` on
+  ;; `tree:0` all fail closed and leave the missing objects absent; prints [SKIP] on Git < 2.44 (no GIT_NO_LAZY_FETCH).
+  (def test-partial-clone ((root str) (tmp str) (bare str) (fails i64)) -> i64 (!io !fs !fs-ro !exec !try)
+    (if (not (fx= (at (git-r tmp (list "--no-lazy-fetch" "version")) 0) 0))
+      (progn (print "[SKIP] deploy_oss_playground_test partial-clone --no-fetch checks: git < 2.44 (no --no-lazy-fetch)") fails)
+      (let* ((_c0 (git! bare (list "config" "uploadpack.allowfilter" "true")))
+             (pc (partial-clone! tmp bare "partial" "blob:none"))
+             (_l (and (sh/mkdir-p (sh/path-join pc "build")) (link-bins! root pc (list "alien-compiler" "alien" "alien-run"))))
+             (stamp (git! pc (list "rev-parse" "refs/remotes/origin/gh-pages:playground/BUILD_SHA.txt")))
+             (app (git! pc (list "rev-parse" "HEAD:examples/alienpic/playground/app.aln")))
+             (miss0 (and (absent-p pc stamp) (absent-p pc app)))
+             (rc (deploy root pc (list "--check" "--no-fetch"))) (rd (deploy root pc (list "--dry-run" "--no-fetch" "--force")))
+             (rd2 (deploy root pc (list "--dry-run" "--no-fetch")))
+             (miss1 (and (absent-p pc stamp) (absent-p pc app)))
+             (tc (partial-clone! tmp bare "treeless" "tree:0"))
+             (tree (s/trim (at (sh/exec-in-dir tc (append (base-env) (list (cons "GIT_NO_LAZY_FETCH" "1"))) (list "git" "log" "-1" "--format=%T" "HEAD") "") 1)))
+             (tmiss0 (absent-p tc tree))
+             (rt (deploy root tc (list "--print-sha" "--no-fetch"))) (tmiss (absent-p tc tree)))
+        (->> fails
+             (chk (and miss0 (fx= (at rc 0) 1) miss1)
+                  "partial clone (blob:none): --check --no-fetch fails closed and never lazily fetches BUILD_SHA.txt")
+             (chk (and (not (fx= (at rd2 0) 0)) (s/contains (at rd2 1) "git archive snapshot failed") miss1
+                       (fx= (worktree-count pc) 1))
+                  "partial clone (blob:none): --dry-run --no-fetch fails closed at the snapshot without lazily fetching blobs")
+             (chk (and (fx= (at rd 0) 2) (s/contains (at rd 2) "--force only applies to deploy mode")) "partial clone: --dry-run --force stays a usage error")
+             (chk (and tmiss0 (not (fx= (at rt 0) 0)) (s/contains (at rt 1) "no tracked playground inputs") tmiss)
+                  "partial clone (tree:0): --print-sha --no-fetch fails closed and never lazily fetches trees")))))
+  ;; Verifies the real Makefile expands CLI_MODULES / RUN_MODULES identically via GNU make and the Pure-Alien fallback parser
+  ;; (prints [SKIP] when make is absent); MAKEFLAGS-style variables are scrubbed so an outer make cannot skew the comparison.
+  (def test-mk-equivalence ((root str) (fails i64)) -> i64 (!io !fs-ro !exec !try)
+    (let ((mk (sh/sys-which "make")))
+      (if (null mk) (progn (print "[SKIP] deploy_oss_playground_test GNU make equivalence: make not found") fails)
+        (let* ((env (list (cons "MAKEFLAGS" nil) (cons "MFLAGS" nil) (cons "MAKEFILES" nil) (cons "MAKELEVEL" nil) (cons "GNUMAKEFLAGS" nil)))
+               (g (sh/exec-in-dir root env (list mk "-s" "--no-print-directory" "-C" root "--eval"
+                                                 "pg-print-mods:\n\t@echo $(CLI_MODULES)\n\t@echo $(RUN_MODULES)" "pg-print-mods") ""))
+               (a (deploy root root (list "--print-mk-modules"))))
+          (chk (and (fx= (at g 0) 0) (fx= (at a 0) 0) (equal (at g 1) (at a 1)) (s/contains (at a 1) "tools/xa_cli.aln"))
+               "real Makefile: GNU make and the Pure-Alien fallback parser expand CLI_MODULES / RUN_MODULES identically" fails)))))
+  ;; Verifies a file-based CRLF Makefile (`# comment\r\n`) makes `--print-mk-modules` fail closed (the raw `\r` is checked
+  ;; before line splitting), while the LF-only version parses.
+  (def test-mk-crlf ((root str) (work str) (fails i64)) -> i64 (!io !fs !fs-ro !exec !try)
+    (let* ((base "CLI_MODULES := tools/xa_cli.aln\nRUN_MODULES := tools/xa_run.aln\n")
+           (_c (put-file! work "Makefile" (cat base "# comment" (s/hex-to-bytes "0d") "\n"))) (rc (deploy root work (list "--print-mk-modules")))
+           (_l (put-file! work "Makefile" (cat base "# comment\n"))) (rl (deploy root work (list "--print-mk-modules")))
+           (_d (sh/rm-rf (sh/path-join work "Makefile"))))
+      (->> fails
+           (chk (and (fx= (at rc 0) 1) (s/contains (at rc 1) "not unambiguously parseable")) "Makefile file with a CRLF comment line fails closed (--print-mk-modules)")
+           (chk (and (fx= (at rl 0) 0) (s/contains (at rl 1) "tools/xa_cli.aln")) "the same Makefile with LF-only lines parses"))))
+  ;; Verifies every real CLI_MODULES / RUN_MODULES path is snapshotted and watched (`--print-mk-modules` enforces both and
+  ;; the test re-checks the watched side against `--print-inputs`), and that unwatched or `..` modules fail closed on both
+  ;; `--print-mk-modules` and snapshot `--dry-run` (`assemble-snap-modules`).
+  (def test-mk-coverage ((root str) (work str) (fails i64)) -> i64 (!io !fs !fs-ro !exec !try)
+    (let* ((r (deploy root root (list "--print-mk-modules"))) (mods (s/split-ws (at r 1)))
+           (ins (drop-empty (s/split-lines (at (deploy root root (list "--print-inputs")) 1)) nil))
+           (_m (put-file! work "Makefile" (cat "CLI_MODULES := tools/elsewhere/x.aln tools/xa_cli.aln\n"
+                                               "RUN_MODULES := tools/xa_run.aln\n")))
+           (rb (deploy root work (list "--print-mk-modules")))
+           (_t (put-file! work "Makefile" (cat "COMPILER_MODULES := src/xa_stub.aln\n"
+                                               "CLI_MODULES := tools/common/../../tests/web/sample.aln tools/xa_cli.aln\n"
+                                               "RUN_MODULES := tools/xa_run.aln\n")))
+           (rt (deploy root work (list "--print-mk-modules")))
+           (_s (put-file! work "src/xa_stub.aln" "(def stub () 0)\n"))
+           (_c (commit! work "traversal Makefile snapshot test"))
+           (rdr (deploy root work (list "--dry-run" "--no-fetch"))))
+      (->> fails
+           (chk (and (fx= (at r 0) 0) (has-str-p mods "tools/common/xa_make_scan.aln") (all-under-p mods ins))
+                "real Makefile: every CLI_MODULES / RUN_MODULES path is under the build snapshot AND watched inputs")
+           (chk (and (fx= (at rb 0) 1)
+                     (s/contains (at rb 1) "tools/elsewhere/x.aln is outside the build snapshot or watched inputs"))
+                "a Makefile module outside the snapshot / watched inputs fails closed (--print-mk-modules)")
+           (chk (and (fx= (at rt 0) 1)
+                     (s/contains (at rt 1) "tools/common/../../tests/web/sample.aln is outside the build snapshot"))
+                "a `..` traversal module path cannot bypass the prefix check (--print-mk-modules exits 1)")
+           (chk (and (fx= (at rdr 0) 1)
+                     (s/contains (outs rdr)
+                                 (cat "snapshot toolchain: module tools/common/../../tests/web/sample.aln"
+                                      " is outside the build snapshot or watched inputs")))
+                "a `..` traversal module path fails closed in snapshot `--dry-run` before assembly"))))
+)
