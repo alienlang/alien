@@ -147,14 +147,16 @@
         (if (and (fx> needed 0) (or (fx= d 1) (= (ffi-read-i64 strides off) needed)))
           (fx* needed d) 0))))
 
-  ;; Check offset, alignment and integer addition before binding the foreign data pointer.
+  ;; Empty tensors bind 0 without reading the pointer. A slot holds addresses below 2^60, so a higher one, such as
+  ;; a tagged ARM64 address, gets its own text. The span must end below 2^60 too.
   (def- data-view ((tensor int) (dt i64) (dims (list i64)) (nb i64)) -> (pair sym any) !ffi
     (if (fx= nb 0) (rt/ok-val (make-dlview dt dims 0))
-      (let* ((base (ffi-read-ptr tensor 0)) (off (ffi-read-u64 tensor 40))
-             (ptr (+ base off)) (width (rt/dtype-size dt)))
-        (if (and (fixnump ptr) (> base 0) (<= nb (fx- (slot-limit) ptr)) (= (mod ptr width) 0))
-          (rt/ok-val (make-dlview dt dims ptr))
-          (rt/err-val "ERR_INVALID_ARG" "invalid DLPack data span or alignment")))))
+      (let* ((base (ffi-read-ptr tensor 0)) (ptr (+ base (ffi-read-u64 tensor 40))))
+        (cond
+          ((not (fixnump ptr)) (rt/err-val "ERR_INVALID_ARG" "tensor address exceeds 60 bits"))
+          ((and (> base 0) (<= nb (fx- (slot-limit) ptr)) (= (mod ptr (rt/dtype-size dt)) 0))
+           (rt/ok-val (make-dlview dt dims ptr)))
+          (t (rt/err-val "ERR_INVALID_ARG" "invalid DLPack data span or alignment"))))))
 
   ;; Check device, dtype, compact shape and byte count before touching an RtState slot.
   (def- read-tensor ((tensor int)) -> (pair sym any) !ffi
