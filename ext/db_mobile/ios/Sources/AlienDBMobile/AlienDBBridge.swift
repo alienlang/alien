@@ -46,17 +46,14 @@ public final class AlienDBBridgeEmitter: @unchecked Sendable {
 
     /// Validate a bridge store-id with the native validator: 1..64 bytes of the database-name charset [A-Za-z0-9_-].
     public static func validateStoreId(_ storeId: String) throws {
-        guard storeId.isAccepted(by: { adm_bridge_validate_store_id($0) == Int32(ADM_OK) }) else {
-            throw AlienDBError.invalidBridgeStoreId(storeId)
-        }
+        let accepted = storeId.isAccepted(by: { adm_bridge_validate_store_id($0) == Int32(ADM_OK) })
+        try AlienDBError.require(accepted, .invalidBridgeStoreId(storeId))
     }
 
     /// Validate a bridge query-tag with the native validator: 1..64 bytes of [A-Za-z0-9_.:-] without "..", the
     /// identifier rules of lib/touch/bridges.aln.
     public static func validateQueryTag(_ queryTag: String) throws {
-        guard queryTag.isAccepted(by: adm_bridge_query_tag_valid) else {
-            throw AlienDBError.badArg
-        }
+        try AlienDBError.require(queryTag.isAccepted(by: adm_bridge_query_tag_valid), .badArg)
     }
 
     /// Build the flat 3-key JSON descriptor matching lib/touch/bridges.aln bridge-db-spec.

@@ -231,14 +231,10 @@ public struct AlienDBSearchDef: Sendable, Equatable, Hashable {
 
     /// Validate and convert to canonical OP-OPEN-DEFS ADMP value list.
     public func toValue() throws -> AlienDBValue {
-        _ = try AlienDBIntegerLimits.validate(tableId)
-        _ = try AlienDBIntegerLimits.validate(defVersion)
-        _ = try AlienDBIntegerLimits.validate(rankCol)
+        for bound in [tableId, defVersion, rankCol] { try AlienDBIntegerLimits.validate(bound) }
         guard tableId >= 1, defVersion >= 1,
               !fields.isEmpty, fields.count <= Self.maxFields,
-              (!hasRank || rankCol >= 0) else {
-            throw AlienDBError.badArg
-        }
+              (!hasRank || rankCol >= 0) else { throw AlienDBError.badArg }
         var seenCols: Set<Int64> = []
         seenCols.reserveCapacity(fields.count)
         let fieldVals: [AlienDBValue] = try fields.map { field in
@@ -247,9 +243,7 @@ public struct AlienDBSearchDef: Sendable, Equatable, Hashable {
                   field.weight.isFinite,
                   field.weight >= 0.0,
                   field.weight <= Self.maxFieldWeight,
-                  seenCols.insert(field.colIndex).inserted else {
-                throw AlienDBError.badArg
-            }
+                  seenCols.insert(field.colIndex).inserted else { throw AlienDBError.badArg }
             return .list([.int(field.colIndex), .real(field.weight)])
         }
         return .list([
@@ -265,11 +259,11 @@ public struct AlienDBSearchDef: Sendable, Equatable, Hashable {
     /// Encode a list of SearchDefs into raw ADMP MvList bytes for AdmOpenOpts.open_defs_mv.
     public static func encodeOpenDefs(_ defs: [AlienDBSearchDef]) throws -> Data {
         guard !defs.isEmpty else { return Data() }
-        guard defs.count <= AlienDBCodec.maxListItems else { throw AlienDBError.badArg }
+        try AlienDBError.require(defs.count <= AlienDBCodec.maxListItems, .badArg)
         var seenTables: Set<Int64> = []
         seenTables.reserveCapacity(defs.count)
         let encodedDefs = try defs.map { sd in
-            guard seenTables.insert(sd.tableId).inserted else { throw AlienDBError.badArg }
+            try AlienDBError.require(seenTables.insert(sd.tableId).inserted, .badArg)
             return try sd.toValue()
         }
         return try AlienDBCodec.encodeValue(.list(encodedDefs))
@@ -460,25 +454,25 @@ public enum AlienDBCodec {
 
     /// Encode one ADMQ v1 request envelope with CRC32C trailer.
     public static func encodeRequest(opCode: UInt32, body: AlienDBValue) throws -> Data {
-        try encodeRequest(opCode: opCode, body: body, limit: maxBodyBytes)
+        try encodeRequest(opCode: opCode, limit: maxBodyBytes) { try $0.append(body, depth: 1) }
     }
 
     // The original ADMQValue API reports an individual oversized blob, or the full envelope size.
     internal static func encodeLegacyRequest(opCode: UInt32, body: ADMQValue) throws -> Data {
-        try encodeRequest(opCode: opCode, body: body, limit: nil)
+        try encodeRequest(opCode: opCode, limit: nil) { try $0.append(legacy: body, depth: 1) }
     }
 
-    private static func encodeRequest<V: EncodableValue>(opCode: UInt32, body: V, limit: Int?) throws -> Data {
+    private static func encodeRequest(
+        opCode: UInt32, limit: Int?, _ appendBody: (inout Encoder) throws -> Void
+    ) throws -> Data {
         var encoder = Encoder(limit: limit)
         encoder.out.appendLE(admqMagic)
         encoder.out.appendLE(version)
         encoder.out.appendLE(UInt32(0))
         encoder.out.appendLE(opCode)
-        try encoder.append(body, depth: 1)
+        try appendBody(&encoder)
         let total = encoder.out.count + trailerBytes
-        guard total <= AlienDB.maxRequestBytes else {
-            throw AlienDBError.requestTooLarge(total)
-        }
+        try AlienDBError.require(total <= AlienDB.maxRequestBytes, .requestTooLarge(total))
         encoder.out.withUnsafeMutableBytes { bytes in
             adm_put_le32(bytes.bindMemory(to: UInt8.self).baseAddress!.advanced(by: 8), UInt32(total))
         }
@@ -488,9 +482,7 @@ public enum AlienDBCodec {
 
     /// Decode one ADMR v1 response envelope, validating magic, version, total length, and CRC32C.
     public static func decodeResponse(_ data: Data) throws -> (status: UInt32, body: AlienDBValue) {
-        guard (minMessageBytes...AlienDB.maxResponseBytes).contains(data.count) else {
-            throw AlienDBError.badRecord
-        }
+        try AlienDBError.require((minMessageBytes...AlienDB.maxResponseBytes).contains(data.count), .badRecord)
         return try data.withUnsafeBytes { raw in
             let bytes = raw.bindMemory(to: UInt8.self)
             let base = bytes.baseAddress!
@@ -541,9 +533,7 @@ public enum AlienDBCodec {
 
     /// The values of a successful answer: a list of `count` values, or of any length for nil.
     internal static func decodeFields(_ data: Data, count: Int?) throws -> [AlienDBValue] {
-        guard let items = try decodeOkBody(data).asList, count == nil || items.count == count else {
-            throw AlienDBError.badRecord
-        }
+        guard let items = try decodeOkBody(data).asList, count == nil || items.count == count else { throw AlienDBError.badRecord }
         return items
     }
 
@@ -572,9 +562,7 @@ public enum AlienDBCodec {
     /// Decode the [pk, score] pairs of a search.
     internal static func decodeHits<T>(_ val: AlienDBValue, _ make: (Int64, Double) -> T) throws -> [T] {
         try decodeList(val) { hit in
-            guard let pair = hit.asList, pair.count == 2, let pk = pair[0].asInt, let score = pair[1].asReal else {
-                return nil
-            }
+            guard let pair = hit.asList, pair.count == 2, let pk = pair[0].asInt, let score = pair[1].asReal else { return nil }
             return make(pk, score)
         }
     }
@@ -605,15 +593,17 @@ public enum AlienDBCodec {
             remaining = room - size - (reserveOnly ? 0 : payload)
         }
 
+        // Append a tag and count. A list's count is checked here, before any of its items is visited.
         private mutating func appendLength(_ tag: ADMPTag, _ count: Int) throws {
+            guard tag != .list || count <= maxListItems else { throw AlienDBError.badArg }
             try charge(5, payload: count, reserveOnly: tag == .list)
             out.append(tag.rawValue)
             out.appendLE(UInt32(count))
         }
 
-        mutating func append<V: EncodableValue>(_ value: V, depth: Int) throws {
+        mutating func append(_ value: AlienDBValue, depth: Int) throws {
             guard depth <= maxDepth else { throw AlienDBError.nestingTooDeep }
-            switch value.wireValue {
+            switch value {
             case .null:
                 try charge(1)
                 out.append(ADMPTag.null.rawValue)
@@ -637,11 +627,25 @@ public enum AlienDBCodec {
                 try appendLength(.bytes, bytes.count)
                 out.append(bytes)
             case let .list(items):
-                guard items.count <= maxListItems else { throw AlienDBError.badArg }
                 try appendLength(.list, items.count)
-                for item in items {
-                    try append(item, depth: depth + 1)
-                }
+                for item in items { try append(item, depth: depth + 1) }
+            }
+        }
+
+        // Walk a legacy tree in place: only scalars are converted, one at a time, so an oversized or too deep list
+        // fails before its items are read and the first error in encoding order wins.
+        mutating func append(legacy value: ADMQValue, depth: Int) throws {
+            switch value {
+            case .null: try append(.null, depth: depth)
+            case let .bool(flag): try append(.bool(flag), depth: depth)
+            case let .int64(num): try append(.int(num), depth: depth)
+            case let .double(dbl): try append(.real(dbl), depth: depth)
+            case let .string(str): try append(.string(str), depth: depth)
+            case let .bytes(bytes): try append(.bytes(bytes), depth: depth)
+            case let .list(items):
+                guard depth <= maxDepth else { throw AlienDBError.nestingTooDeep }
+                try appendLength(.list, items.count)
+                for item in items { try append(legacy: item, depth: depth + 1) }
             }
         }
     }
@@ -710,43 +714,6 @@ private extension Data {
     mutating func appendLE<T: FixedWidthInteger>(_ value: T) {
         var bytes = value.littleEndian
         Swift.withUnsafeBytes(of: &bytes) { append(contentsOf: $0) }
-    }
-}
-
-// A shallow view lets both public value types share one traversal and its depth checks.
-private protocol EncodableValue {
-    var wireValue: WireValue<Self> { get }
-}
-
-private enum WireValue<V> {
-    case null, bool(Bool), int(Int64), real(Double), string(String), bytes(Data), list([V])
-}
-
-extension AlienDBValue: EncodableValue {
-    fileprivate var wireValue: WireValue<AlienDBValue> {
-        switch self {
-        case .null: return .null
-        case let .bool(value): return .bool(value)
-        case let .int(value): return .int(value)
-        case let .real(value): return .real(value)
-        case let .string(value): return .string(value)
-        case let .bytes(value): return .bytes(value)
-        case let .list(values): return .list(values)
-        }
-    }
-}
-
-extension ADMQValue: EncodableValue {
-    fileprivate var wireValue: WireValue<ADMQValue> {
-        switch self {
-        case .null: return .null
-        case let .bool(value): return .bool(value)
-        case let .int64(value): return .int(value)
-        case let .double(value): return .real(value)
-        case let .string(value): return .string(value)
-        case let .bytes(value): return .bytes(value)
-        case let .list(values): return .list(values)
-        }
     }
 }
 

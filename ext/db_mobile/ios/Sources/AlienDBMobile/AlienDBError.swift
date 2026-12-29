@@ -46,9 +46,7 @@ public enum AlienDBIntegerLimits {
     /// Validate that an Int64 fits Alien's signed 61-bit fixnum range before ADMQ encoding.
     @discardableResult
     public static func validate(_ value: Int64) throws -> Int64 {
-        guard value >= minSigned61 && value <= maxSigned61 else {
-            throw AlienDBError.integerOutOfRange(value)
-        }
+        try AlienDBError.require(value >= minSigned61 && value <= maxSigned61, .integerOutOfRange(value))
         return value
     }
 }
@@ -94,37 +92,45 @@ public enum AlienDBError: Error, Equatable, Sendable, CustomStringConvertible {
     /// Map a negative C AdmStatus code to a typed Swift error.
     public static func fromStatus(_ code: Int32) -> AlienDBError {
         switch code {
-        case Int32(ADM_ERR_BAD_ARG): return .badArg
-        case Int32(ADM_ERR_BAD_RECORD): return .badRecord
-        case Int32(ADM_ERR_NOT_FOUND): return .notFound
-        case Int32(ADM_ERR_EXISTS): return .exists
-        case Int32(ADM_ERR_LOCKED): return .locked
-        case Int32(ADM_ERR_CORRUPT): return .corrupt
-        case Int32(ADM_ERR_PERSIST_FAILED): return .persistFailed
-        case Int32(ADM_ERR_DURABILITY_UNAVAILABLE): return .durabilityUnavailable
-        case Int32(ADM_ERR_DURABILITY_DEGRADED): return .durabilityDegraded
-        case Int32(ADM_ERR_QUOTA_FULL): return .quotaFull
-        case Int32(ADM_ERR_CAPACITY_EXCEEDED): return .capacityExceeded
-        case Int32(ADM_ERR_UNSUPPORTED_PLATFORM): return .unsupportedPlatform
-        case Int32(ADM_ERR_POISONED): return .poisoned
-        case Int32(ADM_ERR_UNKNOWN_OUTCOME): return .unknownOutcome
-        case Int32(ADM_ERR_DURABILITY_LOST): return .durabilityLost(fromLsn: 0, toLsn: 0)
-        case Int32(ADM_ERR_IO): return .io
         case Int32(ADM_ERR_UNSUPPORTED_PROFILE):
             return .unsupportedProfile
-        case Int32(ADM_ERR_AUTH_FAILED): return .authFailed
-        case Int32(ADM_ERR_WRONG_KEY): return .wrongKey
-        case Int32(ADM_ERR_BUSY): return .busy
-        case Int32(ADM_ERR_UNMAP_FAILED): return .unmapFailed
-        default: return .unknownStatus(code)
+        default:
+            return knownStatuses[code] ?? .unknownStatus(code)
         }
     }
 
+    /// Every other C AdmStatus code with a dedicated Swift case.
+    private static let knownStatuses: [Int32: AlienDBError] = [
+        Int32(ADM_ERR_BAD_ARG): .badArg,
+        Int32(ADM_ERR_BAD_RECORD): .badRecord,
+        Int32(ADM_ERR_NOT_FOUND): .notFound,
+        Int32(ADM_ERR_EXISTS): .exists,
+        Int32(ADM_ERR_LOCKED): .locked,
+        Int32(ADM_ERR_CORRUPT): .corrupt,
+        Int32(ADM_ERR_PERSIST_FAILED): .persistFailed,
+        Int32(ADM_ERR_DURABILITY_UNAVAILABLE): .durabilityUnavailable,
+        Int32(ADM_ERR_DURABILITY_DEGRADED): .durabilityDegraded,
+        Int32(ADM_ERR_QUOTA_FULL): .quotaFull,
+        Int32(ADM_ERR_CAPACITY_EXCEEDED): .capacityExceeded,
+        Int32(ADM_ERR_UNSUPPORTED_PLATFORM): .unsupportedPlatform,
+        Int32(ADM_ERR_POISONED): .poisoned,
+        Int32(ADM_ERR_UNKNOWN_OUTCOME): .unknownOutcome,
+        Int32(ADM_ERR_DURABILITY_LOST): .durabilityLost(fromLsn: 0, toLsn: 0),
+        Int32(ADM_ERR_IO): .io,
+        Int32(ADM_ERR_AUTH_FAILED): .authFailed,
+        Int32(ADM_ERR_WRONG_KEY): .wrongKey,
+        Int32(ADM_ERR_BUSY): .busy,
+        Int32(ADM_ERR_UNMAP_FAILED): .unmapFailed,
+    ]
+
     /// Throw a typed error whenever a C AdmStatus return code is non-zero.
     internal static func throwIfError(_ code: Int32) throws {
-        guard code == Int32(ADM_OK) else {
-            throw AlienDBError.fromStatus(code)
-        }
+        try require(code == Int32(ADM_OK), fromStatus(code))
+    }
+
+    /// Throw `error`, built only on failure, unless `ok` holds.
+    internal static func require(_ ok: Bool, _ error: @autoclosure () -> AlienDBError) throws {
+        guard ok else { throw error() }
     }
 
     public var description: String {
