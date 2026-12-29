@@ -276,6 +276,12 @@
       (progn (print "[PASS] test_touch_mvc: unified mvc.{core,changeset,schema} + routes + view DSL verified") 0)
       (error (cat "[FAIL] test_touch_mvc: " (cat (str fails) " failure(s)"))))))
 
-;; Standalone alien-run must execute the same gate as the consolidated --call main runner.
+;; Top-level macro calls bypassed alien-run's missing-entrypoint check; explicitly run the suite.
+;; Accept only script mode or --call main, preserving the compiled runner's final result line.
 (def xa-cli-main () -> i64 !io
-  (main))
+  (let ((args (cdr (sys-argv))))
+    (if (or (null args) (equal args (list "--call" "main")))
+      (let ((rc (main)))
+        (print (str rc))
+        rc)
+      (progn (print-err "[FAIL] test_touch_mvc: expected no arguments or --call main") 1))))

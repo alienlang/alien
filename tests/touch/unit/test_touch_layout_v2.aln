@@ -265,7 +265,9 @@
 ;; and assert every single case matches its exact parent-446f08414f golden rect hash bit-for-bit.
 (def- check-wrap-cases ((case-i i64) (total i64) (seed i64) (hashes i64-vec)) -> i64 !io
   (if (>= case-i total)
-    (check-wrap-exact-modes)
+    (progn
+      (need (and (= case-i 48) (= total 48) (= (len hashes) 48)) "all 48 golden flex-wrap cases were checked")
+      (check-wrap-exact-modes))
     (let* ((s1 (lcg-next seed))
            (n (+ 1 (mod s1 10)))
            (s2 (lcg-next s1))
@@ -307,8 +309,8 @@
     (reverse acc)
     (mk-ui-children (+ idx 1) is-col (cdr its) (cons (mk-ui-child idx is-col (car its)) acc))))
 
-;; Verify every child's (x, y, w, h) from touch.layout matches lv/flex-wrap-layout in NOWRAP mode.
-(def- cmp-layout-rects ((lns (list lay/LayoutNode)) (rs (list lv/FlexWrapRect)) (label str)) -> i64 !io
+;; Compare the already size-checked NOWRAP lists, preserving exact per-child frame checks.
+(def- cmp-layout-rects-loop ((lns (list lay/LayoutNode)) (rs (list lv/FlexWrapRect)) (label str)) -> i64 !io
   (if (null lns)
     (need (null rs) (cat label ": rect count matches"))
     (let* ((f (lay/layoutnode-frame (car lns)))
@@ -318,7 +320,12 @@
                  (= (lay/frame-w-q4 f) (lv/flexwraprect-w r))
                  (= (lay/frame-h-q4 f) (lv/flexwraprect-h r)))
             (cat label ": NOWRAP rect matches touch.layout kernel"))
-      (cmp-layout-rects (cdr lns) (cdr rs) label))))
+      (cmp-layout-rects-loop (cdr lns) (cdr rs) label))))
+
+;; Both solvers must return all three input children; equal empty or truncated lists are not parity.
+(def- cmp-layout-rects ((lns (list lay/LayoutNode)) (rs (list lv/FlexWrapRect)) (label str)) -> i64 !io
+  (need (and (= (len lns) 3) (= (len rs) 3)) (cat label ": all three children are present"))
+  (cmp-layout-rects-loop lns rs label))
 
 ;; Sweep NOWRAP HSTACK and VSTACK layouts across all 6 justify-content modes (0..5), gaps,
 ;; flex-grow, and flex-shrink, verifying bit-exact equivalence between lv/flex-wrap-layout and touch.layout.

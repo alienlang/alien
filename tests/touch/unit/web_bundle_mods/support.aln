@@ -11,7 +11,7 @@
          need-proto-preserve need-w24b-gest slim-proto min-am-codec slim-codec slim-meas slim-nat slim-nat-0
          slim-gest slim-rec slim-with need-tap-unfolded need-gest need-cls need-rw rep-sb need-slim-fb
          need-slim-fb-gest need-slim-fb-post need-slim-fb-host need-same-line-alias mk-slim-host
-         need-ws-regex-fb)
+         need-ws-regex-fb test-subs-guards)
 
   ;; Assert condition holds or raise a test error.
   (def need ((ok bool) (msg str)) -> bool
@@ -182,9 +182,26 @@
   ;; Scan escaped identifier across full string s via wbl/scan-ident-escape-end.
   (def esc-all ((s str)) -> i64 (wbl/scan-ident-escape-end s 0 (len s)))
 
-  ;; Assert `out` contains every substring in `has` and none in `no`.
+  ;; Require at least one pattern and reject every empty-string needle before comparing substrings.
+  (def- subs-ok? ((out str) (has (list str)) (no (list str))) -> bool
+    (and (or (not (null has)) (not (null no)))
+         (all-substrs? out has t) (all-substrs? out no nil)))
+
+  ;; Fail closed on erased or empty-string assertion tables as well as mismatching substrings.
   (def need-subs ((out str) (has (list str)) (no (list str)) (msg str)) -> bool
-    (need (and (all-substrs? out has t) (all-substrs? out no nil)) msg))
+    (need (subs-ok? out has no) msg))
+
+  ;; Pin positive/negative-only tables and empty needles at both the head and tail of each list.
+  (def test-subs-guards () -> bool
+    (need (and (subs-ok? "abc" (list "a") nil)
+               (subs-ok? "abc" nil (list "z"))
+               (not (subs-ok? "abc" nil nil))
+               (not (subs-ok? "abc" (list "") nil))
+               (not (subs-ok? "abc" (list "a" "") nil))
+               (not (subs-ok? "abc" nil (list "")))
+               (not (subs-ok? "abc" nil (list "z" "")))
+               (not (subs-ok? "abc" (list "a" "") (list "z"))))
+          "substring tables require non-empty patterns"))
 
   ;; Assert wb/minify-glue-js output contains every pattern in pats.
   (def need-min-js-has ((src str) (pats (list str)) (msg str)) -> bool
@@ -245,10 +262,11 @@
   (def slim-with ((gest str) (rec str) (host str)) -> str
     (wb/bundle-core-js-slim (slim-proto) (slim-codec) (slim-meas) (slim-nat) gest rec host))
 
-  ;; Check every substring in `needles` is present (want=t) or absent (want=nil) in `out`.
+  ;; Reject empty-string needles before checking presence (want=t) or absence (want=nil).
   (def- all-substrs? ((out str) (needles (list str)) (want bool)) -> bool
     (cond
       ((null needles) t)
+      ((= (len (car needles)) 0) nil)
       ((eq (s/contains out (car needles)) want) (all-substrs? out (cdr needles) want))
       (t nil)))
 
