@@ -270,48 +270,65 @@
          (let ((j (bytes-skip-ws s i)))
            (if (fx< j n) (r/Err (cat "trailing data after JSON value at byte " (str j))) (r/Ok v)))))))
 
+  ;; Aborts with the 64 MiB string-length error (JSON-RPC -32603) when n exceeds 64 MiB.
+  (def- sb-lim ((n i64)) -> i64 (if (fx> n 67108864) (error "String length limit exceeded (limit 67108864 bytes)\n") n))
+  ;; Aborts with the 64 MiB string-length error when out + extra exceeds 64 MiB.
+  (def- sb-chk! ((out !strbuf) (extra i64)) -> !strbuf (let ((_ (sb-lim (fx+ (strbuf-len out) extra)))) out))
+  ;; Writes the JSON-escaped bytes of s[i..n) directly into out (invalid UTF-8 bytes become U+FFFD).
+  (def- sb-jsl! ((out !strbuf) (s str) (i i64) (n i64)) -> !strbuf
+    (let* ((j (scan/scan-plain s i n)) (d (fx- j i))
+           ((o1 !strbuf) (if (fx<= d 0) out (strbuf-push-slice! (sb-chk! out d) s i j))))
+      (if (fx>= j n) (sb-chk! o1 1)
+        (let* ((b (byte s j)) (w (cond ((fx= b 34) 8796) ((fx= b 92) 23644) ((fx= b 10) 28252) ((fx= b 13) 29276) ((fx= b 9) 29788) (t 0)))
+               ((o2 !strbuf) (sb-chk! o1 (if (fx> w 0) 2 (if (fx< b 32) 6 3))))
+               ((o3 !strbuf) (cond ((fx> w 0) (strbuf-push-u16! o2 w))
+                 ((fx< b 32) (let ((hi (fxshr b 4)) (lo (fxand b 15)))
+                   (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-u16! (strbuf-push-u16! o2 30044) 12336)
+                     (if (fx< hi 10) (fx+ 48 hi) (fx+ 55 hi))) (if (fx< lo 10) (fx+ 48 lo) (fx+ 55 lo)))))
+                 (t (strbuf-push-byte! (strbuf-push-u16! o2 49135) 189)))))
+          (sb-jsl! o3 s (fx+ j 1) n)))))
+  ;; Writes s as a JSON string literal (with surrounding quotes) directly into out.
+  (def- sb-js! ((out !strbuf) (s str)) -> !strbuf (strbuf-push-byte! (sb-jsl! (strbuf-push-byte! out 34) s 0 (len s)) 34))
   ;; Serializes s as a JSON string literal (always valid UTF-8).
-  (def json-quote ((s str)) -> str
-    (let ((n (len s)))
-      (if (fx= (scan/scan-plain s 0 n) n) (cat "\"" s "\"") (cat-rev (cons "\"" (jq-loop s 0 n (list "\"") 0))))))
-
+  (def json-quote ((s str)) -> str (let ((n (len s))) (if (fx= (scan/scan-plain s 0 n) n) (cat "\"" s "\"") (strbuf-to-str (sb-js! (strbuf-new (min-i (fx+ n 16) 67108864)) s)))))
+  ;; Cut at most 2,048 bytes past i without splitting a valid UTF-8 scalar (checks <=3 continuation bytes; keeps e on 4+ in a row).
+  (def- je-cut ((s str) (i i64) (e i64) (k i64)) -> i64 (let ((p (fx- e k))) (cond ((or (fx>= e (len s)) (fx<= p i)) e) ((not (fx= (fxand (byte s p) 192) 128)) p) ((fx>= k 3) e) (t (je-cut s i e (fx+ k 1))))))
+  ;; Encodes s[i..n) plus closing quote into (acc . tot) in 2,048-byte input windows so the temporary !strbuf stays in the nursery.
+  (def- je-jsl ((s str) (i i64) (n i64) (acc (list str)) (tot i64)) -> (pair (list str) i64)
+    (let* ((j (scan/scan-plain s i n)) (d (fx- j i)))
+      (cond ((fx>= j n) (cons (cons "\"" (cond ((fx<= d 0) acc) ((fx= i 0) (cons s acc)) (t (cons (sub s i n) acc)))) (sb-lim (fx+ tot (fx+ d 1)))))
+        ((fx>= d 2048) (je-jsl s j n (cons (sub s i j) acc) (sb-lim (fx+ tot d))))
+        (t (let* ((e (je-cut s i (min-i (fx+ i 2048) n) 0)) (c (strbuf-to-str (sb-jsl! (strbuf-new 2048) s i e)))) (je-jsl s e n (cons c acc) (sb-lim (fx+ tot (len c)))))))))
   ;; Worklist frame for O(1)-stack JSON serialization on Wasm32 --wasm-no-tail-call.
-  (data JEncStep
-    (JEVal (j Json))
-    (JEArr (xs (list Json)) (first bool))
-    (JEObj (kvs (list (pair str Json))) (first bool))
-    (JELit (s str)))
-
-  ;; Drains JSON encoding frames onto the reversed fragment list acc in O(1) call stack.
-  (def- jenc-work ((stk (list JEncStep)) (acc (list str))) -> (list str)
-    (if (null stk)
-      acc
-      (let ((rest (cdr stk)))
-        (match (car stk)
-          ((JELit s) (jenc-work rest (cons s acc)))
-          ((JEVal j)
-           (match j
-             ((JNull) (jenc-work rest (cons "null" acc)))
-             ((JBool b) (jenc-work rest (cons (if b "true" "false") acc)))
-             ((JInt n) (jenc-work rest (cons (str n) acc)))
-             ((JNum raw) (jenc-work rest (cons raw acc)))
-             ((JStr s) (jenc-work rest (cons (json-quote s) acc)))
-             ((JArr xs) (jenc-work (cons (JEArr xs t) (cons (JELit "]") rest)) (cons "[" acc)))
-             ((JObj kvs) (jenc-work (cons (JEObj kvs t) (cons (JELit "}") rest)) (cons "{" acc)))))
-          ((JEArr xs first)
-           (if (null xs)
-             (jenc-work rest acc)
-             (jenc-work (cons (JEVal (car xs)) (cons (JEArr (cdr xs) nil) rest)) (if first acc (cons "," acc)))))
-          ((JEObj kvs first)
-           (if (null kvs)
-             (jenc-work rest acc)
-             (let ((kv (car kvs)))
-               (jenc-work (cons (JEVal (cdr kv)) (cons (JEObj (cdr kvs) nil) rest))
-                 (cons ":" (cons (json-quote (car kv)) (if first acc (cons "," acc))))))))))))
-
+  (data JEncStep (JEVal (j Json)) (JEArr (xs (list Json)) (first bool)) (JEObj (kvs (list (pair str Json))) (first bool)))
+  ;; Pure step computing the next worklist for a JSON array/object entry (keeps !strbuf loop pwf-clean at -O2).
+  (def- je-pv ((v Json) (rest (list JEncStep))) -> (list JEncStep) (match v ((JArr xs) (if (null xs) rest (cons (JEArr xs t) rest))) ((JObj kvs) (if (null kvs) rest (cons (JEObj kvs t) rest))) (_ rest)))
+  ;; Drains JSON frames into out, flushing the 14,336-byte !strbuf into acc and routing strings, keys and raw numbers of at least 1,024 bytes through acc.
+  (def- je-sb! ((out !strbuf) (stk (list JEncStep)) (acc (list str)) (tot i64)) -> str
+    (let ((ol (strbuf-len out)))
+      (cond ((null stk) (let ((_ (sb-lim (fx+ tot ol)))) (if (null acc) (strbuf-to-str out) (cat-rev (if (fx> ol 0) (cons (strbuf-to-str out) acc) acc)))))
+        ((fx>= ol 14336) (je-sb! (strbuf-new 16384) stk (cons (strbuf-to-str out) acc) (sb-lim (fx+ tot ol))))
+        (t (let* (((o0 !strbuf) (sb-chk! out tot)) (rest (cdr stk))) (match (car stk)
+             ((JEVal j) (match j
+               ((JArr xs) (if (null xs) (je-sb! (strbuf-push-u16! o0 23899) rest acc tot) (je-sb! (strbuf-push-byte! o0 91) (je-pv j rest) acc tot)))
+               ((JObj kvs) (if (null kvs) (je-sb! (strbuf-push-u16! o0 32123) rest acc tot) (je-sb! (strbuf-push-byte! o0 123) (je-pv j rest) acc tot)))
+               ((JNull) (je-sb! (strbuf-push-str! o0 "null") rest acc tot)) ((JBool b) (je-sb! (strbuf-push-str! o0 (if b "true" "false")) rest acc tot))
+               ((JInt n) (je-sb! (strbuf-push-i64! o0 n) rest acc tot))
+               ((JNum raw) (if (fx< (len raw) 1024) (je-sb! (strbuf-push-str! o0 raw) rest acc tot)
+                 (je-sb! (strbuf-new 64) rest (cons raw (cons (strbuf-to-str o0) acc)) (sb-lim (fx+ tot (fx+ ol (len raw)))))))
+               ((JStr s) (if (fx< (len s) 1024) (je-sb! (sb-js! o0 s) rest acc tot)
+                 (let ((p (je-jsl s 0 (len s) (cons (strbuf-to-str (strbuf-push-byte! o0 34)) acc) (sb-lim (fx+ tot (fx+ ol 1))))))
+                   (je-sb! (strbuf-new 64) rest (car p) (cdr p)))))))
+             ((JEArr xs first) (if (null xs) (je-sb! (strbuf-push-byte! o0 93) rest acc tot)
+               (je-sb! (if first o0 (strbuf-push-byte! o0 44)) (cons (JEVal (car xs)) (cons (JEArr (cdr xs) nil) rest)) acc tot)))
+             ((JEObj kvs first) (if (null kvs) (je-sb! (strbuf-push-byte! o0 125) rest acc tot)
+               (let* ((kv (car kvs)) (k (car kv)) (nx (cons (JEVal (cdr kv)) (cons (JEObj (cdr kvs) nil) rest)))
+                      ((o1 !strbuf) (if first o0 (strbuf-push-byte! o0 44))) (l1 (strbuf-len o1)))
+                 (if (fx< (len k) 1024) (je-sb! (strbuf-push-byte! (sb-js! o1 k) 58) nx acc tot)
+                   (let ((p (je-jsl k 0 (len k) (cons (strbuf-to-str (strbuf-push-byte! o1 34)) acc) (sb-lim (fx+ tot (fx+ l1 1))))))
+                     (je-sb! (strbuf-push-byte! (strbuf-new 64) 58) nx (car p) (cdr p)))))))))))))
   ;; Serializes a JSON value on one line in O(1) call stack.
-  (def json-encode ((j Json)) -> str
-    (cat-rev (jenc-work (list (JEVal j)) nil)))
+  (def json-encode ((j Json)) -> str (match j ((JNull) "null") ((JBool b) (if b "true" "false")) ((JInt n) (str n)) ((JNum raw) raw) ((JStr s) (json-quote s)) (_ (je-sb! (strbuf-new 64) (list (JEVal j)) nil 0))))
 
   ;; First member value named k in an object's member list.
   (def- assoc-json ((kvs (list (pair str Json))) (k str)) -> (r/Option Json)
@@ -1035,11 +1052,9 @@
   ;; Success response body.
   (def- response ((id Json) (result Json)) -> str
     (json-encode (json-obj "jsonrpc" (JStr "2.0") "id" id "result" result)))
-
   ;; Error response body (id null when the request id is unknown).
   (def error-response ((id Json) (code i64) (msg str)) -> str
     (json-encode (json-obj "jsonrpc" (JStr "2.0") "id" id "error" (json-obj "code" (JInt code) "message" (JStr msg)))))
-
   ;; Notification body.
   (def- notification ((method str) (params Json)) -> str
     (json-encode (json-obj "jsonrpc" (JStr "2.0") "method" (JStr method) "params" params)))
@@ -1054,6 +1069,19 @@
          ((r/Some (JNum x)) (JNum x))
          (_ (JNull))))
       (_ (JNull))))
+
+  ;; Writes a JSON-RPC success response envelope prefix directly around an upcoming result.
+  (def- sb-rp! ((out !strbuf) (id Json)) -> !strbuf
+    (let* (((o0 !strbuf) (strbuf-push-str! out "{\"jsonrpc\":\"2.0\",\"id\":"))
+           ((o1 !strbuf) (match id ((JStr s) (sb-js! o0 s)) ((JInt n) (strbuf-push-i64! o0 n))
+                           ((JNum raw) (strbuf-push-str! o0 raw)) (_ (strbuf-push-str! o0 "null")))))
+      (strbuf-push-str! o1 ",\"result\":")))
+  ;; Writes an LSP Range object for two (line . character) pairs directly into out.
+  (def- sb-rg! ((out !strbuf) (s (pair i64 i64)) (e (pair i64 i64))) -> !strbuf
+    (let* (((o1 !strbuf) (strbuf-push-i64! (strbuf-push-str! out "{\"start\":{\"line\":") (car s)))
+           ((o2 !strbuf) (strbuf-push-i64! (strbuf-push-str! o1 ",\"character\":") (cdr s)))
+           ((o3 !strbuf) (strbuf-push-i64! (strbuf-push-str! o2 "},\"end\":{\"line\":") (car e))))
+      (strbuf-push-u16! (strbuf-push-i64! (strbuf-push-str! o3 ",\"character\":") (cdr e)) 32125)))
 
   ;; LSP Position object.
   (def- pos-json ((p (pair i64 i64))) -> Json
@@ -1324,16 +1352,11 @@
                  (if run-chk (append loads (list (CCheck (doc-uri d) (doc-ver d) (doc-path d) (doc-text d)))) loads))))
 
   ;; Step without output.
-  (def- st-none ((srv Server)) -> Step
-    (make-step srv "" nil nil))
-
+  (def- st-none ((srv Server)) -> Step (make-step srv "" nil nil))
   ;; Step answering a request.
-  (def- st-resp ((srv Server) (id Json) (result Json)) -> Step
-    (make-step srv (response id result) nil nil))
-
+  (def- st-resp ((srv Server) (id Json) (result Json)) -> Step (make-step srv (response id result) nil nil))
   ;; Step answering a request with an error.
-  (def- st-err ((srv Server) (id Json) (code i64) (msg str)) -> Step
-    (make-step srv (error-response id code msg) nil nil))
+  (def- st-err ((srv Server) (id Json) (code i64) (msg str)) -> Step (make-step srv (error-response id code msg) nil nil))
 
   ;; Out of a step: the response (if any) followed by notifications.
   (def- step-out ((st Step)) -> Out
@@ -1380,32 +1403,19 @@
         ((not (equal rp "")) rp)
         (t (match (jget p "workspaceFolders") ((r/Some (JArr xs)) (if (null xs) "" (uri-dir (jget-str (car xs) "uri" "") windows))) (_ ""))))))
 
-  ;; InitializeResult with the server capabilities.
-  (def- init-result ((enc i64)) -> Json
-    (json-obj "capabilities"
-              (json-obj "positionEncoding" (JStr (enc-name enc))
-                        "textDocumentSync" (json-obj "openClose" (JBool t) "change" (JInt 1)
-                                                     "save" (json-obj "includeText" (JBool nil)))
-                        "documentSymbolProvider" (JBool t)
-                        "workspaceSymbolProvider" (JBool t)
-                        "hoverProvider" (JBool t)
-                        "definitionProvider" (JBool t)
-                        "referencesProvider" (JBool t)
-                        "completionProvider" (json-obj "triggerCharacters" (JArr (list (JStr "/") (JStr "(")))
-                                                       "resolveProvider" (JBool nil))
-                        "documentFormattingProvider" (JBool t))
-              "serverInfo" (json-obj "name" (JStr "alien-lsp") "version" (JStr "0.1.0"))))
-
   ;; initialize: negotiates the position encoding and records the root and initializationOptions.
   (def- on-initialize ((srv Server) (id Json) (p Json)) -> Step
     (let* ((enc (choose-enc (jmember (jmember (jmember p "capabilities") "general") "positionEncodings")))
            (opts (jmember p "initializationOptions"))
-           (lib-opt (abs-path-u (jget-str opts "libDir" "") (server-windows srv)))
            (srv2 (make-server 1 enc (server-docs srv) (server-mods srv) (server-missing srv) (server-bdocs srv) (init-root p (server-windows srv))
-                              lib-opt
+                              (abs-path-u (jget-str opts "libDir" "") (server-windows srv))
                               (server-lib srv) (jget-bool opts "strictTypes" nil) (safe-caps (jget-str opts "caps" ""))
-                              (jget-bool opts "checkOnChange" t) (server-dir srv) (server-windows srv))))
-      (st-resp srv2 id (init-result enc))))
+                              (jget-bool opts "checkOnChange" t) (server-dir srv) (server-windows srv)))
+           ((o0 !strbuf) (strbuf-push-str! (strbuf-push-str! (sb-rp! (strbuf-new 384) id) "{\"capabilities\":{\"positionEncoding\":\"") (enc-name enc)))
+           ((o1 !strbuf) (strbuf-push-str! o0 "\",\"textDocumentSync\":{\"openClose\":true,\"change\":1,\"save\":{\"includeText\":false}},\"documentSymbolProvider\":true,\"workspaceSymbolProvider\":true,\"hoverProvider\":true,"))
+           ((o2 !strbuf) (strbuf-push-str! o1 "\"definitionProvider\":true,\"referencesProvider\":true,\"completionProvider\":{\"triggerCharacters\":[\"/\",\"(\"],\"resolveProvider\":false},"))
+           ((o3 !strbuf) (strbuf-push-str! o2 "\"documentFormattingProvider\":true},\"serverInfo\":{\"name\":\"alien-lsp\",\"version\":\"0.1.0\"}}}")))
+      (make-step srv2 (strbuf-to-str (sb-chk! o3 0)) nil nil)))
 
   ;; textDocument/didOpen.
   (def- on-did-open ((srv Server) (p Json)) -> Step
@@ -1701,64 +1711,61 @@
                                         (if (equal (bdoc-kind b) "keyword") "4" "3"))))
           (_ acc)))))
 
-  ;; CompletionItem objects (at most limit), replacing the prefix range.
-  (def- cand-items ((cs (list Cand)) (rg Json) (limit i64) (acc (list Json))) -> (list Json)
-    (if (or (null cs) (fx<= limit 0))
-      (reverse acc)
-      (let ((c (car cs)))
-        (cand-items (cdr cs) rg (fx- limit 1)
-          (cons (jo (append (list (kv "label" (JStr (cand-label c))) (kv "kind" (JInt (cand-kind c))) (kv "detail" (JStr (cand-detail c))))
-                            (if (fx> (len (cand-doc c)) 0) (list (kv "documentation" (markdown (cand-doc c)))) nil)
-                            (list (kv "sortText" (JStr (cat (cand-group c) (cand-label c))))
-                                  (kv "textEdit" (json-obj "range" rg "newText" (JStr (cand-label c)))))))
-                acc)))))
+  ;; Writes CompletionItem objects (at most limit) directly into out, replacing the pre-encoded range string rg.
+  (def- sb-ci! ((out !strbuf) (cs (list Cand)) (rg str) (limit i64) (first bool)) -> !strbuf
+    (if (or (null cs) (fx<= limit 0)) (strbuf-push-byte! (sb-chk! out 3) 93)
+      (let* (((o0 !strbuf) (sb-chk! out 0)) (c (car cs)) (lbl (cand-label c)) (doc (cand-doc c))
+             ((o1 !strbuf) (sb-js! (strbuf-push-str! (if first o0 (strbuf-push-byte! o0 44)) "{\"label\":") lbl))
+             ((o2 !strbuf) (sb-js! (strbuf-push-str! (strbuf-push-i64! (strbuf-push-str! o1 ",\"kind\":") (cand-kind c)) ",\"detail\":") (cand-detail c)))
+             ((o3 !strbuf) (if (fx> (len doc) 0) (strbuf-push-byte! (sb-js! (strbuf-push-str! o2 ",\"documentation\":{\"kind\":\"markdown\",\"value\":") doc) 125) o2))
+             ((o4 !strbuf) (strbuf-push-byte! (sb-jsl! (strbuf-push-str! (strbuf-push-str! o3 ",\"sortText\":\"") (cand-group c)) lbl 0 (len lbl)) 34)))
+        (sb-ci! (strbuf-push-u16! (sb-js! (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! o4 ",\"textEdit\":{\"range\":") rg) ",\"newText\":") lbl) 32125) (cdr cs) rg (fx- limit 1) nil))))
 
   ;; textDocument/completion: locals, document definitions, imported definitions, builtins and keywords.
   (def- on-completion ((srv Server) (id Json) (p Json)) -> Step
-    (if (not (tdp-ok-p p))
-      (bad-tdp srv id)
-      (match (doc-pos srv p)
-        ((r/Some dp)
-         (let* ((d (car dp))
-                (off (cdr dp))
-                (text (doc-text d))
-                (ps (prefix-start text off))
-                (pfx (string-downcase (sub text ps off)))
-                (idx (doc-idx d))
-                (locals (match (form-at (index-forms idx) off) ((r/Some f) (locals-at f (patctx-fn (make-patctx (index-names idx) (server-for srv d) (index-imps idx))) off 0 nil)) (_ nil)))
-                (acc0 (cons (map) nil))
-                (acc1 (cands-locals locals pfx acc0))
-                (acc2 (cands-defs (names-defs (index-names idx) (map-keys (index-names idx)) nil) "" "1" pfx acc1))
-                (acc3 (cands-imports (server-for srv d) (index-imps idx) pfx acc2))
-                (acc4 (cands-bdocs (server-bdocs srv) (map-keys (server-bdocs srv)) pfx acc3))
-                (cs (reverse (cdr acc4)))
-                (limit 300))
-           (st-resp srv id (json-obj "isIncomplete" (JBool (fx> (length cs) limit))
-                                     "items" (JArr (cand-items cs (range-json text (doc-ls d) ps off (server-enc srv)) limit nil))))))
-        (_ (st-resp srv id (json-obj "isIncomplete" (JBool nil) "items" (JArr nil)))))))
+    (if (not (tdp-ok-p p)) (bad-tdp srv id)
+      (let (((o0 !strbuf) (strbuf-push-str! (sb-rp! (strbuf-new 256) id) "{\"isIncomplete\":")))
+        (match (doc-pos srv p)
+          ((r/Some dp)
+           (let* ((d (car dp)) (off (cdr dp)) (text (doc-text d)) (ps (prefix-start text off))
+                  (pfx (string-downcase (sub text ps off))) (idx (doc-idx d))
+                  (locals (match (form-at (index-forms idx) off) ((r/Some f) (locals-at f (patctx-fn (make-patctx (index-names idx) (server-for srv d) (index-imps idx))) off 0 nil)) (_ nil)))
+                  (acc1 (cands-locals locals pfx (cons (map) nil)))
+                  (acc2 (cands-defs (names-defs (index-names idx) (map-keys (index-names idx)) nil) "" "1" pfx acc1))
+                  (acc3 (cands-imports (server-for srv d) (index-imps idx) pfx acc2))
+                  (cs (reverse (cdr (cands-bdocs (server-bdocs srv) (map-keys (server-bdocs srv)) pfx acc3))))
+                  (limit 300)
+                  (rg (strbuf-to-str (sb-rg! (strbuf-new 64) (offset-to-pos text (doc-ls d) ps (server-enc srv)) (offset-to-pos text (doc-ls d) off (server-enc srv)))))
+                  ((o1 !strbuf) (strbuf-push-str! (strbuf-push-str! o0 (if (fx> (length cs) limit) "true" "false")) ",\"items\":[")))
+             (make-step srv (strbuf-to-str (strbuf-push-u16! (sb-ci! o1 cs rg limit t) 32125)) nil nil)))
+          (_ (make-step srv (strbuf-to-str (strbuf-push-u16! (sb-ci! (strbuf-push-str! (strbuf-push-str! o0 "false") ",\"items\":[") nil "" 0 t) 32125)) nil nil))))))
 
-  ;; DocumentSymbols of the named definitions and the cursor after them (one cursor walks the tree in source order).
-  (def- doc-symbols ((text str) (ls (vec i64)) (enc i64) (st (pair i64 (pair i64 i64))) (ds (list Def)) (acc (list Json)))
-    -> (pair (list Json) (pair i64 (pair i64 i64)))
+  ;; Helper emitting one DocumentSymbol object body (without closing '}') after its span positions are computed.
+  (def- ds-em! ((out !strbuf) (d Def) (s (pair i64 i64)) (ns (pair i64 i64)) (ne (pair i64 i64)) (e (pair i64 i64)) (first bool)) -> !strbuf
+    (let* (((o1 !strbuf) (sb-js! (strbuf-push-str! (if first out (strbuf-push-byte! out 44)) "{\"name\":") (def-name d)))
+           ((o2 !strbuf) (sb-js! (strbuf-push-str! o1 ",\"detail\":") (clip (def-sig d) 200)))
+           ((o3 !strbuf) (sb-rg! (strbuf-push-str! (strbuf-push-i64! (strbuf-push-str! o2 ",\"kind\":") (def-sk d)) ",\"range\":") s e)))
+      (sb-rg! (strbuf-push-str! o3 ",\"selectionRange\":") ns ne)))
+  ;; Writes DocumentSymbols of the named definitions directly into out, keeping a single source-order cursor.
+  (def- sb-ds! ((out !strbuf) (text str) (ls (vec i64)) (enc i64) (st (pair i64 (pair i64 i64))) (ds (list Def)) (first bool)) -> !strbuf
     (cond
-      ((null ds) (cons (reverse acc) st))
-      ((fx= (len (def-name (car ds))) 0) (doc-symbols text ls enc st (cdr ds) acc))
-      (t (let* ((d (car ds)) (s (span-pos-step text ls (def-s d) enc st)) (ns (span-pos-step text ls (def-ns d) enc s))
-                (ne (span-pos-step text ls (def-ne d) enc ns)) (ks (doc-symbols text ls enc ne (def-kids d) nil))
-                (e (span-pos-step text ls (def-e d) enc (cdr ks))))
-           (doc-symbols text ls enc e (cdr ds)
-             (cons (jo (append (list (kv "name" (JStr (def-name d))) (kv "detail" (JStr (clip (def-sig d) 200))) (kv "kind" (JInt (def-sk d)))
-                                     (kv "range" (json-obj "start" (pos-json (cdr s)) "end" (pos-json (cdr e))))
-                                     (kv "selectionRange" (json-obj "start" (pos-json (cdr ns)) "end" (pos-json (cdr ne)))))
-                               (if (null (def-kids d)) nil (list (kv "children" (JArr (car ks)))))))
-                   acc))))))
+      ((null ds) (sb-chk! out 2))
+      ((fx= (len (def-name (car ds))) 0) (sb-ds! out text ls enc st (cdr ds) first))
+      (t (let* (((o0 !strbuf) (sb-chk! out 0)) (d (car ds)) (s (span-pos-step text ls (def-s d) enc st))
+                (ns (span-pos-step text ls (def-ns d) enc s)) (ne (span-pos-step text ls (def-ne d) enc ns))
+                (e (span-pos-step text ls (def-e d) enc ne)) (kids (def-kids d))
+                ((o1 !strbuf) (ds-em! o0 d (cdr s) (cdr ns) (cdr ne) (cdr e) first))
+                ((o2 !strbuf) (if (null kids) (strbuf-push-byte! o1 125) (strbuf-push-u16! (sb-ds! (strbuf-push-str! o1 ",\"children\":[") text ls enc ne kids t) 32093))))
+           (sb-ds! o2 text ls enc e (cdr ds) nil)))))
 
   ;; textDocument/documentSymbol.
   (def- on-doc-symbol ((srv Server) (id Json) (p Json)) -> Step
     (if (not (json-str-p (jget (jmember p "textDocument") "uri")))
       (st-err srv id -32602 "Invalid params: expected textDocument.uri")
       (match (doc-get srv (jget-str (jmember p "textDocument") "uri" ""))
-        ((r/Some d) (st-resp srv id (JArr (car (doc-symbols (doc-text d) (doc-ls d) (server-enc srv) (cons 0 (cons 0 0)) (index-defs (doc-idx d)) nil)))))
+        ((r/Some d)
+         (let (((o0 !strbuf) (sb-ds! (strbuf-push-byte! (sb-rp! (strbuf-new 256) id) 91) (doc-text d) (doc-ls d) (server-enc srv) (cons 0 (cons 0 0)) (index-defs (doc-idx d)) t)))
+           (make-step srv (strbuf-to-str (strbuf-push-u16! o0 32093)) nil nil)))
         (_ (st-resp srv id (JNull))))))
 
   ;; Flattens a definition tree (children after parents), skipping imports.
@@ -1970,17 +1977,12 @@
   (def oneshot-json ((uri str) (text str)) -> str
     (let* ((ls (line-starts text))
            (idx (index-text-ls text ls))
-           (err (index-err idx)))
-      (json-encode
-        (json-obj "uri" (JStr uri) "forms" (JInt (index-nforms idx))
-                  "error" (if (fx= (len err) 0)
-                            (JNull)
-                            (json-obj "message" (JStr err)
-                                      "range" (range-json text ls (index-err-at idx) (min-i (fx+ (index-err-at idx) 1) (len text)) 16)))
-                  "readerAgrees" (JBool (fx= (len (index-agree idx)) 0))
-                  "module" (JStr (index-mod idx))
-                  "imports" (JArr (imports-json (index-imps idx) nil))
-                  "symbols" (JArr (car (doc-symbols text ls 16 (cons 0 (cons 0 0)) (index-defs idx) nil)))))))
+           (err (index-err idx))
+           (head (json-encode (json-obj "uri" (JStr uri) "forms" (JInt (index-nforms idx))
+                   "error" (if (fx= (len err) 0) (JNull) (json-obj "message" (JStr err) "range" (range-json text ls (index-err-at idx) (min-i (fx+ (index-err-at idx) 1) (len text)) 16)))
+                   "readerAgrees" (JBool (fx= (len (index-agree idx)) 0)) "module" (JStr (index-mod idx)) "imports" (JArr (imports-json (index-imps idx) nil)))))
+           (syms (strbuf-to-str (strbuf-push-byte! (sb-ds! (strbuf-push-byte! (strbuf-new 256) 91) text ls 16 (cons 0 (cons 0 0)) (index-defs idx) t) 93))))
+      (cat (sub head 0 (fx- (len head) 1)) ",\"symbols\":" syms "}")))
 
   ;; Import summaries.
   (def- imports-json ((imps (list Imp)) (acc (list Json))) -> (list Json)

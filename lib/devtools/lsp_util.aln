@@ -9,7 +9,7 @@
   (import json_scan :as scan)
   (import path :as path)
   (export digit-p min-i max-i clamp starts-with ends-with has-sub cat-rev collapse-top trim strip-cr clip collapse-ws
-          utf8-enc split-lf str-member hex4 scan-digits uint-val jq-loop body-cap header-cap tchars-p ctl-in-p
+          utf8-enc split-lf str-member hex4 scan-digits uint-val body-cap header-cap tchars-p ctl-in-p
           parse-clen charset-ok-p glued-clen find-clen clen-at-p ctype-at-p hskip-clen hskip-line-hcl cr-trim-end
           split-on ls-lf ls-any line-of line-content-end units walk-units pct-loop dot-seg-p pct-enc-loop
           mod-name-loop dot-split delim-end delim-info unescape unescape-at comment-end docblock first-line json-line between dir-of
@@ -219,28 +219,6 @@
   ;; Decimal value of the digits s[i..e) (at most 18 digits).
   (def uint-val ((s str) (i i64) (e i64) (acc i64)) -> i64
     (if (fx>= i e) acc (uint-val s (fx+ i 1) e (fx+ (fx* acc 10) (fx- (byte s i) 48)))))
-
-  ;; Escape text for one special byte b inside a JSON string.
-  (def- jesc-text ((b i64)) -> str
-    (cond
-      ((fx= b 34) "\\\"")
-      ((fx= b 92) "\\\\")
-      ((fx= b 10) "\\n")
-      ((fx= b 13) "\\r")
-      ((fx= b 9) "\\t")
-      ((fx< b 32) (hex2 "\\u00" b))
-      (t (utf8-enc 65533))))
-
-  ;; Appends the JSON-escaped bytes of s[i..n) to acc; invalid UTF-8 bytes become U+FFFD, collapsing every 64 runs.
-  (def jq-loop ((s str) (i i64) (n i64) (acc (list str)) (k i64)) -> (list str)
-    (let* ((j (scan/scan-plain s i n))
-           (run (fx> j i))
-           (acc1 (if run (cons (sub s i j) acc) acc)))
-      (if (fx>= j n)
-        acc1
-        (let ((acc2 (cons (jesc-text (byte s j)) acc1))
-              (k1 (fx+ k (if run 2 1))))
-          (if (fx< k1 64) (jq-loop s (fx+ j 1) n acc2 k1) (jq-loop s (fx+ j 1) n (collapse-top acc2 k1 nil) 0))))))
 
   ;; Largest accepted Content-Length (32 MiB); larger bodies are refused before any buffering.
   (def body-cap () -> i64 33554432)

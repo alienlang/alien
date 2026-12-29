@@ -1603,6 +1603,215 @@
       (check-int (cat "uses in two spellings of " client) 2 (resp-arr-len (ask s3 (funcall refs "false"))))
       (check-int (cat "symbols in two spellings of " client) 1 (resp-arr-len (ask s3 syms))))))
 
+;; Generates n top-level definitions named pfx0..pfx(n-1) separated by newlines.
+(def- gen-defs ((i i64) (n i64) (pfx str) (acc (list str))) -> str
+  (if (fx>= i n) (string-join (reverse acc) "\n")
+    (gen-defs (fx+ i 1) n pfx (cons (cat "(def " pfx (str i) " () -> i64 " (str i) ")") acc))))
+
+;; Framed request with a string JSON-RPC id.
+(def- req-s ((id str) (method str) (params str)) -> str
+  (lsp/frame-encode (cat "{\"jsonrpc\":\"2.0\",\"id\":" (lsp/json-quote id) ",\"method\":\"" method "\",\"params\":" params "}")))
+
+;; Completion response length and isIncomplete flag for a document with n defs matching pfx.
+(def- cmp-limit-ok ((srv lsp/Server) (uri str) (n i64) (want-len i64) (want-inc bool)) -> bool
+  (let* ((src (cat (gen-defs 0 n "zbq" nil) "\n(def call () -> i64 zbq)\n"))
+         (s1 (lsp/out-srv (lsp/session-run srv (open-doc uri src))))
+         (cm (ask s1 (req 10 "textDocument/completion" (tdp uri n 21)))))
+    (and (check (cat "cmp limit parses n=" (str n)) (match (lsp/json-parse cm) ((r/Ok _) t) (_ nil)))
+         (check-int (cat "cmp limit count n=" (str n)) want-len
+                    (match (lsp/json-parse cm) ((r/Ok j) (match (lsp/jget (lsp/jmember j "result") "items") ((r/Some (lsp/JArr xs)) (length xs)) (_ -1))) (_ -1)))
+         (check-has (cat "cmp limit isIncomplete n=" (str n)) cm (if want-inc "\"isIncomplete\":true" "\"isIncomplete\":false")))))
+
+;; Chunked JObj encoding of s must equal the whole-string json-quote reference.
+(def- check-chunked ((label str) (s str)) -> bool
+  (check-eq label (cat "{\"a\":" (lsp/json-quote s) "}") (lsp/json-encode (lsp/JObj (list (cons "a" (lsp/JStr s)))))))
+
+;; Chunked JArr encoding of s must equal the whole-string json-quote reference.
+(def- check-chunked-arr ((label str) (s str)) -> bool
+  (check-eq label (cat "[" (lsp/json-quote s) "]") (lsp/json-encode (lsp/JArr (list (lsp/JStr s))))))
+
+;; Chunked JObj key encoding must equal the whole-string json-quote reference.
+(def- check-chunked-key ((label str) (k str)) -> bool
+  (check-eq label (cat "{" (lsp/json-quote k) ":1}") (lsp/json-encode (lsp/JObj (list (cons k (lsp/JInt 1)))))))
+
+;; Offsets k..hi for one byte-width chunked against the whole-string reference.
+(def- chunked-k-loop ((ch str) (label str) (k i64) (hi i64)) -> bool
+  (if (fx> k hi) t
+    (and (check-chunked (cat label " k=" (str k)) (cat "\n" (th/rep "a" k) ch (th/rep "b" 200)))
+         (chunked-k-loop ch label (fx+ k 1) hi))))
+
+;; Every offset around both 2,048-byte cuts for 2/3/4-byte scalars, invalid bytes, keys and 41 KiB French text.
+(def- test-chunked-utf8 () -> bool
+  (let* ((e2 (th/fixture-bytes (list 195 169)))
+         (e3 (th/fixture-bytes (list 226 130 172)))
+         (e4 (th/fixture-bytes (list 240 159 152 128)))
+         (bad-ff (bytes-byte 255))
+         (bad-80 (bytes-byte 128))
+         (bad-trunc (th/fixture-bytes (list 195)))
+         (fr (cat "\n" (th/rep (cat "caf" e2 " th") 7000) (th/rep "x" 50))))
+    (and (chunked-k-loop e2 "utf8-2B first-cut" 2040 2050)
+         (chunked-k-loop e3 "utf8-3B first-cut" 2040 2050)
+         (chunked-k-loop e4 "utf8-4B first-cut" 2040 2050)
+         (chunked-k-loop bad-ff "utf8-badFF first-cut" 2045 2047)
+         (chunked-k-loop bad-80 "utf8-bad80 first-cut" 2045 2047)
+         (chunked-k-loop bad-trunc "utf8-badTrunc first-cut" 2045 2047)
+         (chunked-k-loop e2 "utf8-2B second-cut" 4090 4100)
+         (chunked-k-loop e3 "utf8-3B second-cut" 4090 4100)
+         (chunked-k-loop e4 "utf8-4B second-cut" 4090 4100)
+         (chunked-k-loop bad-ff "utf8-badFF second-cut" 4094 4096)
+         (check-chunked-key "utf8-2B key" (cat "\n" (th/rep "a" 2046) e2 (th/rep "b" 100)))
+         (check-chunked-key "utf8-3B key" (cat "\n" (th/rep "a" 2045) e3 (th/rep "b" 100)))
+         (check-chunked-key "utf8-4B key" (cat "\n" (th/rep "a" 2044) e4 (th/rep "b" 100)))
+         (check-chunked "utf8 french 41KiB" fr)
+         (check-chunked-arr "utf8 french 41KiB arr" fr)
+         (check-chunked "utf8 invalid mix" (cat "\n" (th/rep "a" 2043) bad-ff (th/rep "b" 10) bad-80 (th/rep "c" 100))))))
+
+;; Long continuation-byte (0x80) runs after valid 2/3/4-byte scalars must preserve them and match json-quote.
+(def- test-chunked-cont-runs () -> bool
+  (let* ((e2 (th/fixture-bytes (list 195 169)))
+         (e3 (th/fixture-bytes (list 226 130 172)))
+         (e4 (th/fixture-bytes (list 240 159 152 128)))
+         (c80 (bytes-byte 128))
+         (r2046 (th/rep c80 2046))
+         (r2047 (th/rep c80 2047))
+         (r2048 (th/rep c80 2048))
+         (r5000 (th/rep c80 5000))
+         (r65k (th/rep c80 65536))
+         (mod-src (cat "(module cafemod (export cafefn)\n;; caf" e2 (th/rep c80 3000) "\n(def cafefn () -> i64 1))\n"))
+         (use-src "(import cafemod)\n(def run () -> i64 (cafemod/cafefn))\n")
+         (srv0 (lsp/out-srv (lsp/session-run (lsp/server-new) (req 1 "initialize" "{}"))))
+         (srv1 (lsp/server-add-module (lsp/out-srv (lsp/session-run srv0 (open-doc "file:///u8.aln" use-src))) "cafemod" "/lib/cafemod.aln" mod-src))
+         (hov (ask srv1 (req 2 "textDocument/hover" (tdp "file:///u8.aln" 1 28)))))
+    (and (check-chunked "cont-run 2B + 2046" (cat e2 r2046))
+         (check-chunked "cont-run 2B + 2047" (cat e2 r2047))
+         (check-chunked-arr "cont-run 2B + 2047 arr" (cat e2 r2047))
+         (check-chunked-key "cont-run 2B + 2047 key" (cat e2 r2047))
+         (check-chunked "cont-run 2B + 2048" (cat e2 r2048))
+         (check-chunked "cont-run 2B + 5000" (cat e2 r5000))
+         (check-chunked "cont-run 3B + 2047" (cat e3 r2047))
+         (check-chunked-arr "cont-run 3B + 5000 arr" (cat e3 r5000))
+         (check-chunked "cont-run 4B + 2047" (cat e4 r2047))
+         (check-chunked-arr "cont-run 4B + 5000 arr" (cat e4 r5000))
+         (check-chunked "cont-run 2B straddle 2044" (cat (th/rep "a" 2044) e2 r2047))
+         (check-chunked "cont-run 2B straddle 2045" (cat (th/rep "a" 2045) e2 r2047))
+         (check-chunked "cont-run 2B straddle 2046" (cat (th/rep "a" 2046) e2 r2047))
+         (check-chunked "cont-run 3B straddle 2044" (cat (th/rep "a" 2044) e3 r2047))
+         (check-chunked "cont-run 3B straddle 2045" (cat (th/rep "a" 2045) e3 r2047))
+         (check-chunked "cont-run 4B straddle 2043" (cat (th/rep "a" 2043) e4 r2047))
+         (check-chunked "cont-run 4B straddle 2044" (cat (th/rep "a" 2044) e4 r2047))
+         (check-chunked "cont-run 4B straddle 2045" (cat (th/rep "a" 2045) e4 r2047))
+         (check-chunked-arr "cont-run 65536 arr" (cat e2 r65k))
+         (check-has "cont-run hover keeps cafe" hov (cat "caf" e2)))))
+
+;; Long segmented strings span several cuts so a dropped chunk changes the output.
+(def- test-chunked-pieces () -> bool
+  (let* ((seg (cat "\n" (th/rep "A" 1500) (th/rep "B" 1500) (th/rep "C" 1500) (th/rep "D" 1500) "TAIL-98765"))
+         (esc (cat "\n" (th/rep (cat "x" (bytes-byte 1) "y\"") 1200)))
+         (mix (cat "\n" (th/rep "p" 1023) (th/rep "q" 1024) (th/rep "r" 2047) (th/rep "s" 300))))
+    (and (check-chunked "pieces segments" seg)
+         (check-chunked-arr "pieces segments arr" seg)
+         (check-chunked "pieces escapes" esc)
+         (check-chunked-arr "pieces escapes arr" esc)
+         (check-chunked "pieces mix" mix)
+         (check-has "pieces tail kept" (lsp/json-encode (lsp/JObj (list (cons "a" (lsp/JStr seg))))) "TAIL-98765"))))
+
+;; Raw number in JObj/JArr must equal its exact source text.
+(def- check-raw ((label str) (raw str)) -> bool
+  (and (check-eq (cat label " obj") (cat "{\"n\":" raw "}") (lsp/json-encode (lsp/JObj (list (cons "n" (lsp/JNum raw))))))
+       (check-eq (cat label " arr") (cat "[" raw "]") (lsp/json-encode (lsp/JArr (list (lsp/JNum raw)))))))
+
+;; Raw numbers at and past the 1,024-byte flush threshold keep their exact source text.
+(def- test-chunked-rawnum () -> bool
+  (and (check-raw "raw 1023" (th/rep "9" 1023))
+       (check-raw "raw 1024" (th/rep "9" 1024))
+       (check-raw "raw 1025" (cat "1" (th/rep "0" 1024)))
+       (check-raw "raw 2048" (th/rep "7" 2048))
+       (check-raw "raw 5000" (cat "3" (th/rep "1" 4999)))))
+
+;; Targeted regression tests for direct strbuf JSON emitters, escaping, and R2 planted-fault guards.
+(def- test-sb-json-emitters () -> bool
+  (let* ((bad-utf8 (cat "a" (bytes-byte 255) "b"))
+         (ctl (cat (bytes-byte 1) (bytes-byte 10) (bytes-byte 13) (bytes-byte 9) (bytes-byte 31) "\"\\"))
+         (want-ctl "\"\\u0001\\n\\r\\t\\u001F\\\"\\\\\"")
+         (ctl-hex (cat (bytes-byte 11) (bytes-byte 12) (bytes-byte 14) (bytes-byte 15)
+                       (bytes-byte 26) (bytes-byte 27) (bytes-byte 28) (bytes-byte 29) (bytes-byte 30) (bytes-byte 31)))
+         (want-ctl-hex "\"\\u000B\\u000C\\u000E\\u000F\\u001A\\u001B\\u001C\\u001D\\u001E\\u001F\"")
+         (srv-u8 (lsp/out-srv (lsp/session-run (lsp/server-new) (req 1 "initialize" "{\"capabilities\":{\"general\":{\"positionEncodings\":[\"utf-8\"]}}}"))))
+         (init-u32 (lsp/out-msgs (lsp/session-run (lsp/server-new) (req-s "init-1" "initialize" "{\"capabilities\":{\"general\":{\"positionEncodings\":[\"utf-32\"]}}}"))))
+         (src ";; 🌍 \"doc\"\r\n(struct Box (x i64))\r\n(def |a\"b| ((x i64)) -> i64 x)\r\n")
+         (s1 (lsp/out-srv (lsp/session-run srv-u8 (open-doc "file:///e.aln" src))))
+         (ds (ask s1 (req 2 "textDocument/documentSymbol" "{\"textDocument\":{\"uri\":\"file:///e.aln\"}}")))
+         (ds-sid (ask s1 (req-s "r\"2" "textDocument/documentSymbol" "{\"textDocument\":{\"uri\":\"file:///e.aln\"}}")))
+         (cm-miss (ask s1 (req 3 "textDocument/completion" (tdp "file:///missing.aln" 0 0))))
+         (cm-miss-sid (ask s1 (req-s "cm-miss" "textDocument/completion" (tdp "file:///missing.aln" 0 0))))
+         (cm-hit (ask s1 (req-s "cm-hit" "textDocument/completion" (tdp "file:///e.aln" 2 12))))
+         (err-sid (ask s1 (req-s "err-9" "textDocument/documentSymbol" "{}")))
+         (os-ok (lsp/oneshot-json "file:///e.aln" src))
+         (os-err (lsp/oneshot-json "file:///bad.aln" "(def x"))
+         (un-src "(def || () -> i64 1)\n(def ok () -> i64 2)\n(struct U (|| i64) (a i64))\n")
+         (s-un (lsp/out-srv (lsp/session-run srv-u8 (open-doc "file:///u.aln" un-src))))
+         (ds-un (ask s-un (req 5 "textDocument/documentSymbol" "{\"textDocument\":{\"uri\":\"file:///u.aln\"}}")))
+         (os-un (lsp/oneshot-json "file:///u.aln" un-src))
+         (sg-src "(def zz_def () -> i64 1)\n(def use ((zz_loc i64)) -> i64 zz_)\n")
+         (s-sg (lsp/out-srv (lsp/session-run srv-u8 (open-doc "file:///sg.aln" sg-src))))
+         (cm-sg (ask s-sg (req 6 "textDocument/completion" (tdp "file:///sg.aln" 1 34))))
+         (bi-src "(def fn ((x str)) -> i64 len)\n(def fn2 ((x i64)) -> i64 con)\n")
+         (s-bi (lsp/out-srv (lsp/session-run srv-u8 (open-doc "file:///bi.aln" bi-src))))
+         (cm-bi (ask s-bi (req 7 "textDocument/completion" (tdp "file:///bi.aln" 0 28))))
+         (cm-kw (ask s-bi (req 8 "textDocument/completion" (tdp "file:///bi.aln" 1 29))))
+         (imp-mod "(module zimp (export zz_imp) (def zz_imp () -> i64 1))\n")
+         (imp-src "(import zimp :as zm)\n(import zimp)\n(def run () -> i64 zz_)\n")
+         (s-imp (lsp/server-add-module (lsp/out-srv (lsp/session-run srv-u8 (open-doc "file:///imp.aln" imp-src))) "zimp" "/lib/zimp.aln" imp-mod))
+         (cm-imp (ask s-imp (req 9 "textDocument/completion" (tdp "file:///imp.aln" 2 23))))
+         (imp-as-src "(import zimp :as zm)\n(def run () -> i64 zm/zz_)\n")
+         (s-imp-as (lsp/server-add-module (lsp/out-srv (lsp/session-run srv-u8 (open-doc "file:///imp_as.aln" imp-as-src))) "zimp" "/lib/zimp.aln" imp-mod))
+         (cm-imp-as (ask s-imp-as (req 10 "textDocument/completion" (tdp "file:///imp_as.aln" 1 26)))))
+    (and
+      (check-eq "sb-jsl! control+quote+slash escapes (uppercase)" want-ctl (lsp/json-quote ctl))
+      (check-eq "sb-jsl! all hex-letter control chars uppercase" want-ctl-hex (lsp/json-quote ctl-hex))
+      (check-eq "sb-jsl! invalid UTF-8 -> U+FFFD" (cat "\"a" (bytes-byte 239) (bytes-byte 191) (bytes-byte 189) "b\"") (lsp/json-quote bad-utf8))
+      (check-eq "json-encode top-level plain JStr" "\"plain\"" (lsp/json-encode (lsp/JStr "plain")))
+      (check-eq "json-encode top-level escaped JStr" want-ctl (lsp/json-encode (lsp/JStr ctl)))
+      (check-eq "json-encode top-level JBool false" "false" (lsp/json-encode (lsp/JBool nil)))
+      (check-eq "json-encode top-level JBool true" "true" (lsp/json-encode (lsp/JBool t)))
+      (check-eq "je-sb! empty containers + scalars + false" "{\"a\":[],\"b\":{},\"c\":-42,\"d\":true,\"f\":false,\"e\":null}"
+                (lsp/json-encode (lsp/JObj (list (cons "a" (lsp/JArr nil)) (cons "b" (lsp/JObj nil))
+                                                 (cons "c" (lsp/JInt -42)) (cons "d" (lsp/JBool t))
+                                                 (cons "f" (lsp/JBool nil)) (cons "e" (lsp/JNull))))))
+      (check-has "on-initialize utf-32 valid json" (car init-u32) "\"positionEncoding\":\"utf-32\"")
+      (check-has "on-initialize preserves string id" (car init-u32) "\"id\":\"init-1\"")
+      (check "on-initialize parses as valid json" (match (lsp/json-parse (car init-u32)) ((r/Ok _) t) (_ nil)))
+      (check "on-doc-symbol nested parses as valid json" (match (lsp/json-parse ds) ((r/Ok _) t) (_ nil)))
+      (check-has "on-doc-symbol preserves escaped string id" ds-sid "\"id\":\"r\\\"2\"")
+      (check-has "on-doc-symbol nested children" ds "\"children\":[{\"name\":\"x\"")
+      (check-has "on-doc-symbol escaped bar symbol" ds "\"name\":\"a\\\"b\"")
+      (check "on-doc-symbol unnamed first def parses" (match (lsp/json-parse ds-un) ((r/Ok _) t) (_ nil)))
+      (check "on-doc-symbol unnamed first def no leading comma" (not (th/contains? ds-un "[,{")))
+      (check-has "on-doc-symbol unnamed first child no leading comma" ds-un "\"children\":[{\"name\":\"a\"")
+      (check "oneshot-json unnamed first def parses" (match (lsp/json-parse os-un) ((r/Ok _) t) (_ nil)))
+      (check "oneshot-json unnamed first def no leading comma" (not (th/contains? os-un "[,{")))
+      (check-eq "on-completion missing doc envelope"
+                "{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"isIncomplete\":false,\"items\":[]}}" cm-miss)
+      (check-has "on-completion missing doc preserves string id" cm-miss-sid "\"id\":\"cm-miss\"")
+      (check-has "on-completion hit preserves string id" cm-hit "\"id\":\"cm-hit\"")
+      (check-has "error-response preserves string id" err-sid "\"id\":\"err-9\"")
+      (check "on-completion hit parses as valid json" (match (lsp/json-parse cm-hit) ((r/Ok _) t) (_ nil)))
+      (check-has "on-completion hit textEdit" cm-hit "\"textEdit\":{\"range\":")
+      (check-has "on-completion sort group local=0" cm-sg "\"sortText\":\"0zz_loc\"")
+      (check-has "on-completion sort group docdef=1" cm-sg "\"sortText\":\"1zz_def\"")
+      (check-has "on-completion sort group import unaliased=2" cm-imp "\"sortText\":\"2zz_imp\"")
+      (check-has "on-completion sort group import aliased=2" cm-imp-as "\"sortText\":\"2zm/zz_imp\"")
+      (check-has "on-completion sort group import mod/sym=2" cm-imp "\"sortText\":\"2zimp/zz_imp\"")
+      (check-has "on-completion sort group keyword=4" cm-kw "\"sortText\":\"4cond\"")
+      (check "on-completion sort group builtin=3" (th/contains? cm-bi "\"sortText\":\"3"))
+      (cmp-limit-ok srv-u8 "file:///l299.aln" 299 299 nil)
+      (cmp-limit-ok srv-u8 "file:///l300.aln" 300 300 nil)
+      (cmp-limit-ok srv-u8 "file:///l301.aln" 301 300 t)
+      (check "oneshot-json ok parses" (match (lsp/json-parse os-ok) ((r/Ok _) t) (_ nil)))
+      (check-has "oneshot-json ok readerAgrees" os-ok "\"readerAgrees\":true")
+      (check "oneshot-json err parses" (match (lsp/json-parse os-err) ((r/Ok _) t) (_ nil)))
+      (check-has "oneshot-json err message" os-err "\"error\":{\"message\":"))))
+
 ;; Letter case of a drive or server never splits a file in two.
 (def- test-windows-spellings () -> bool
   (and (key-session "file:///c%3A/w" "c:/w" "C:/w")
@@ -1618,7 +1827,7 @@
            (test-hostile-pos-framer-and-doccap) (test-shared-module-uri-rebind) (test-unaliased-qualified-and-only)
            (completion-many-exports 4000) (test-export-visibility) (test-data-derived)
            (test-windows-uris) (test-posix-uris) (test-windows-paths) (test-windows-parents) (test-windows-keys) (test-windows-session)
-           (test-windows-spellings)
+           (test-windows-spellings) (test-sb-json-emitters) (test-chunked-utf8) (test-chunked-cont-runs) (test-chunked-pieces) (test-chunked-rawnum)
            (check-eq "check argv"
                      "alien --json --lib-dir /l --strict-types --caps none --file /f.aln --emit-air --out /dev/null"
                      (string-join (lsp/check-argv "alien" "/l" "/f.aln" t "none") " ")))
