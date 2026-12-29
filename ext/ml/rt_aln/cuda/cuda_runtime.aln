@@ -156,11 +156,13 @@
     (= (+ (* (session-id s) 4294967296) (session-next s)) 18446744073709551615))
 
   ;; Attach external tensor metadata without touching a driver, issuing a session-qualified token.
-  ;; Unknown dtype codes are refused without creating a live buffer. The refused handle is -1,
-  ;; never 0, because 0 is the sentinel for an omitted optional operand. The next token 2^64-1 is
-  ;; refused the same way, without advancing the session, so no live handle ever serializes to it.
+  ;; Unknown dtype codes, negative counts, and ranges whose address plus byte count exceeds
+  ;; 2^64 are refused without creating a live buffer. The refused handle is -1, never 0, because
+  ;; 0 is the sentinel for an omitted optional operand. The next token 2^64-1 is refused the same
+  ;; way, without advancing the session, so no live handle ever serializes to it.
   (def register-buffer ((s Session) (addr int) (count int) (dt int) (data str)) -> (tuple Session Buffer)
-    (if (or (= (dtype-bytes dt) 0) (token-exhausted? s))
+    (if (or (= (dtype-bytes dt) 0) (token-exhausted? s) (< count 0)
+            (not (range-ok? addr (* count (dtype-bytes dt)))))
       (vec s (make-buffer -1 (session-id s) addr count 0 dt 1 0 -1 data))
       (let* ((h (+ (* (session-id s) 4294967296) (session-next s)))
              (b (make-buffer h (session-id s) addr count (* count (dtype-bytes dt)) dt 1 0 -1 data)))

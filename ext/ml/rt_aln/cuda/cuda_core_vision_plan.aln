@@ -1538,8 +1538,9 @@
       (if last (bytes-concat (reverse a)) (stored-blocks raw e n a))))
 
   ;; Uncompressed 8-bit RGB PNG of a w x h image, or nil when the image is empty or short.
+  ;; The capacity product uses exact int arithmetic so large 61-bit fixnum sides cannot wrap.
   (def png-rgb ((rgb str) (w i64) (h i64)) -> (? str)
-    (if (or (fx<= w 0) (fx<= h 0) (fx< (len rgb) (fx* 3 (fx* w h))))
+    (if (or (fx<= w 0) (fx<= h 0) (< (len rgb) (* 3 (* w h))))
       nil
       (let* ((raw (strbuf-to-str (png-raw rgb (fx* 3 w) 0 h (strbuf-new (fx+ 16 (fx* h (fx+ 1 (fx* 3 w)))))))) (n (len raw)))
         (cat (be32 2303741511) (be32 218765834) (png-chunk "IHDR" (cat (be32 w) (be32 h) (bytes-byte 8) (bytes-byte 2) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0)))
@@ -1676,9 +1677,11 @@
            (cs (strbuf-to-str (lzw-run ix 1 n (byte ix 0) 1 1 9 258 (i64-vec-make 8192 0) (strbuf-push-byte! (strbuf-new (fx+ n 64)) 0)))))
       (cat (raw (list 33 249 4 4)) (le16 delay) (raw (list 0 0 44 0 0 0 0)) (le16 w) (le16 h) (raw (list 0 8)) (sub-blocks cs 0 (len cs) nil))))
 
-  ;; Looping GIF89a of f frames of h x w RGB pixels with one 256-color palette, or nil when the frames are empty.
+  ;; Looping GIF89a of f frames of h x w RGB pixels with one 256-color palette, or nil when the frames are
+  ;; empty, short, or wider than the 16-bit sides the header carries. As in png-rgb, the capacity
+  ;; product stays in exact int, because the fx form wrapped and let a short string through.
   (def gif-encode ((rgb str) (f i64) (h i64) (w i64) (delay i64)) -> (? str)
-    (if (or (fx<= f 0) (fx<= h 0) (fx<= w 0) (fx< (len rgb) (fx* 3 (fx* f (fx* h w)))))
+    (if (or (fx<= f 0) (fx<= h 0) (fx<= w 0) (fx> h 65535) (fx> w 65535) (< (len rgb) (* 3 (* f (* h w)))))
       nil
       (let* ((npx (fx* f (fx* h w))) (step (fx+ (fx/ npx 600000) 1)) (ns (fx/ npx step))
              (bs (median-cut (list (gif-box (gif-sample rgb step 0 ns (i64-vec-make ns 0)))) 1)) (p0 (bytes-concat (map-list box-rgb bs))) (pal (cat p0 (zeros (fx- 768 (len p0))))))
@@ -2919,10 +2922,13 @@
            (t (make-outplan 0 on nil 'plan-recsys what
                             (one 'plan-recsys (+ (if us 8 6) (if bwd 1 0)) (if us b (grid on 256 nil)) 1 256 (if us sm 0) (append (map-list p-t ts) (list (p-o 0)) (map-list p-q d))))))))))
 
-  ;; Grid of a pooled table lookup of nb bags of width dd: (block-x blocks-x blocks-y), or nil when too large.
+  ;; Grid of a pooled table lookup of nb bags of width dd: (block-x blocks-x blocks-y rows), or nil when a
+  ;; size is negative or the grid exceeds hardware limits. Roundups use exact int arithmetic.
   (def bag-grid ((nb int) (dd int)) -> any
-    (let* ((x (cond ((>= dd 256) 256) ((= dd 0) 32) (t (* 32 (div-up dd 32))))) (y (let ((q (/ 256 x))) (if (= q 0) 1 q))) (gx (if (= nb 0) 0 (div-up nb y))) (gy (if (= dd 0) 0 (div-up dd x))))
-      (if (or (> gx (i32-max)) (> gy 65535)) nil (list x gx gy y))))
+    (if (or (< nb 0) (< dd 0))
+      nil
+      (let* ((x (cond ((>= dd 256) 256) ((= dd 0) 32) (t (* 32 (div-up dd 32))))) (y (let ((q (/ 256 x))) (if (= q 0) 1 q))) (gx (if (= nb 0) 0 (div-up nb y))) (gy (if (= dd 0) 0 (div-up dd x))))
+        (if (or (> gx (i32-max)) (> gy 65535)) nil (list x gx gy y)))))
 
   ;; Checks the row offsets, indices, bag offsets and weights of a pooled lookup; nil when usable.
   (def csr-err ((what str) (ts (list any)) (b int) (nt int)) -> any
