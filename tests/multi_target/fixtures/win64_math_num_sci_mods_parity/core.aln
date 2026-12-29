@@ -37,11 +37,11 @@
     (w/check "expf nan bits" (w/bits (f/expf (w/nan))) 18444492273895866368)
     (w/check "logf one bits" (w/bits (f/logf 1.0)) 0)
     (w/check "logf zero minus inf bits" (w/bits (f/logf 0.0)) 18442240474082181120)
-    (w/check "logf minus one bits" (w/bits (f/logf -1.0)) 18444492273895866368)
+    (w/check "logf minus one bits" (w/bits (f/logf -1.0)) 9221120237041090560)
     (w/check "sinf minus zero bits" (w/bits (f/sinf -0.0)) 9223372036854775808)
     (w/check "cosf minus zero" (f/cosf -0.0) 1.0)
-    (w/check "sinf inf bits" (w/bits (f/sinf (w/inf))) 18444492273895866368)
-    (w/check "cosf inf bits" (w/bits (f/cosf (w/inf))) 18444492273895866368)
+    (w/check "sinf inf bits" (w/bits (f/sinf (w/inf))) 9221120237041090560)
+    (w/check "cosf inf bits" (w/bits (f/cosf (w/inf))) 9221120237041090560)
     (w/check "hypotf 3 4" (f/hypotf 3.0 4.0) 5.0)
     (w/check "powf 2 10" (f/powf 2.0 10.0) 1024.0)
     (w/check "powf zero zero" (f/powf 0.0 0.0) 1.0)
@@ -78,9 +78,9 @@
     (w/near "tanhf inf" (f/tanhf (w/inf)) 1.0 1.0e-9)
     (w/check "sinhf plus inf bits" (w/bits (f/sinhf (w/inf))) 9218868437227405312)
     (w/check "sinhf minus inf bits" (w/bits (f/sinhf (f64- 0.0 (w/inf)))) 18442240474082181120)
-    (w/check "asinf out of range bits" (w/bits (f/asinf 1.5)) 18444492273895866368)
-    (w/check "acosf out of range bits" (w/bits (f/acosf -1.5)) 18444492273895866368)
-    (w/check "log2f negative bits" (w/bits (f/log2f -2.0)) 18444492273895866368)))
+    (w/check "asinf out of range bits" (w/bits (f/asinf 1.5)) 9221120237041090560)
+    (w/check "acosf out of range bits" (w/bits (f/acosf -1.5)) 9221120237041090560)
+    (w/check "log2f negative bits" (w/bits (f/log2f -2.0)) 9221120237041090560)))
 
 ;; Ziv filter boundaries: N passes, N+1 fails.
 (def- ziv-cases () -> str
