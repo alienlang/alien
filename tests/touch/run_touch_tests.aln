@@ -1562,6 +1562,15 @@
                    1)))
         (+ f1 (+ f2 (+ f3 (+ f4 (+ f5 f6)))))))))
 
+;; Forward successful children's skip lines using the same prefix as collect-skips-lines.
+(def- surface-regress-skips ((lines (list str)) (skipped bool)) -> bool !io
+  (if (null lines)
+    skipped
+    (let ((line (s/trim (car lines))))
+      (if (s/starts-with line "[SKIP]")
+        (progn (print line) (surface-regress-skips (cdr lines) t))
+        (surface-regress-skips (cdr lines) skipped)))))
+
 ;; Compile and run a pure/host AlienTouch regression with explicit capability flags and exact final return value check.
 (def- alien-regress-checked ((dir str) (label str) (name str) (caps str) (want-ret str)) -> i64 (!io !fs-ro !exec)
   (let* ((_ (print (cat "\n=== " label " ===")))
@@ -1586,8 +1595,8 @@
             (print-err (cat out "
 " (at rr 2)))
             1)
-          (progn
-            (print (cat "[PASS] " label))
+          (let ((skipped (surface-regress-skips lines nil)))
+            (print (cat (if skipped "[PASS-WITH-SKIPS] " "[PASS] ") label))
             0))))))
 
 ;; Run MVC offline-sync and benchmark-chart AlienTouch suites with exact capability and return-value checks.

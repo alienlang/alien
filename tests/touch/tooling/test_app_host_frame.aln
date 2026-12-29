@@ -7,6 +7,40 @@
 
 (import sh :as sh)
 
+;; Resolve a checked executable path or tool name, accepting only a successful Clang version probe.
+(def- clang-command ((name str)) -> (? str) (!exec !fs-ro)
+  (let ((hit (if (>= (string-find name "/" 0) 0)
+               (if (sh/safe-exe-p name) name nil)
+               (sh/which name))))
+    (if (null hit)
+      nil
+      (let ((r (sh/exec-cmd (list hit "--version") "")))
+        (if (and (= (at r 0) 0)
+                 (or (>= (string-find (at r 1) "clang" 0) 0) (>= (string-find (at r 2) "clang" 0) 0)))
+          hit nil)))))
+
+;; sh/which prefers system directories. If it finds a non-Clang executable,
+;; check absolute PATH entries too, each with the same safe executable check.
+(def- clang-on-path ((name str) (path str) (start i64)) -> (? str) (!exec !fs-ro)
+  (if (>= start (len path))
+    nil
+    (let* ((colon (string-find path ":" start))
+           (end (if (< colon 0) (len path) colon))
+           (hit (if (and (< start end) (= (byte path start) 47))
+                  (clang-command (cat (sub path start end) "/" name))
+                  nil)))
+      (if (null hit) (clang-on-path name path (+ end 1)) hit))))
+
+;; Prefer CLANG, then a Clang CC, then clang or a Clang cc; never use GCC for the ABI AST check.
+(def- find-clang () -> (? str) (!exec !fs-ro)
+  (let ((path (sh/getenv-or "PATH" "")))
+    (or (clang-command (sh/getenv-or "CLANG" ""))
+        (clang-command (sh/getenv-or "CC" ""))
+        (clang-command "clang")
+        (clang-on-path "clang" path 0)
+        (clang-command "cc")
+        (clang-on-path "cc" path 0))))
+
 ;; Runtime leaves the engine links, in the parity suite's order.
 (def- leaves () -> (list (vec str))
   (list (vec "am_core_leaf_s" "lib/touch/am_core_leaf_s.aln" "-O2")
@@ -171,18 +205,21 @@
     (if (= (at r 0) 0) (at r 1) "")))
 
 ;; Check the live app layout before compiling the Alien slab-address boundary.
-(def- build-boundary ((dir str) (out str) (target str)) -> i64 (!exec !fs !io)
+(def- build-boundary ((dir str) (out str) (target str) (cc str)) -> i64 (!exec !fs !io)
   (let* ((prog (cat dir "/build_app_abi.aln"))
          (_ (write-file prog
               (cat "(import bench_abi :as abi)\n"
                    "(import sh :as sh)\n"
                    "(def xa-cli-main () -> i64 (!io !exec !fs-ro)\n"
-                   "  (if (abi/check-app \"cc\" nil)\n"
-                   "    (at (sh/exec-cmd (abi/slab-argv \"build/alien\" (nth 2 (sys-argv)) (cadr (sys-argv))) \"\") 0) 1))\n"))))
-    (ok! (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "--lib-dir" "bench/touch" prog out target)
+                   "  (if (and (= (len (sys-argv)) 4) (not (equal (nth 3 (sys-argv)) \"\")))\n"
+                   "    (if (abi/check-app (nth 3 (sys-argv)) nil)\n"
+                   "      (at (sh/exec-cmd (abi/slab-argv \"build/alien\" (nth 2 (sys-argv)) (cadr (sys-argv))) \"\") 0) 1)\n"
+                   "    (progn (print-err \"[FAIL] App-only benchmark host ABI: missing Clang argument\") 1)))\n"))))
+    (ok! (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "--lib-dir" "bench/touch" prog out target cc)
       "check app ABI and compile app_abi.o")))
 
-(def main () -> i64 (!fs !fs-ro !io !exec !try)
+;; Run the live frame and ABI checks with the same preflighted Clang path.
+(def- run-frame ((cc str)) -> i64 (!fs !fs-ro !io !exec !try)
   (sh/with-temp-dir "app-host-frame"
     (lambda ((dir str)) -> i64
       (let* ((arch (at (sh/exec-cmd (list "uname" "-m") "") 1))
@@ -196,14 +233,15 @@
              (bin (cat dir "/frame_test"))
              (host (cat dir "/app_first_frame.o"))
              (abi (cat dir "/app_abi.o"))
-             (h (+ (ok! (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "--lib-dir" "bench/touch"
+             (h (+ (ok! (list "env" (cat "CLANG=" cc) "build/alien-run" "--no-cache"
+                              "--lib-dir" "lib" "--lib-dir" "bench/touch"
                               "bench/touch/bench_abi.aln" "--fast") "pure ABI fast checks")
-                   (build-boundary dir abi tgt)
+                   (build-boundary dir abi tgt cc)
                    (ok! (list "build/alien" "--lib-dir" "lib" "--strict-types" "--caps" "ffi,io" "--target" tgt "-O2"
                               "--verify-ir" "--file" "bench/touch/app_first_frame.aln" "--out-obj" host)
                         "compile app_first_frame.aln")))
              (c (if (and (= e 0) (= h 0) (= (cdr ls) 0))
-                  (ok! (append (list "cc" "-std=c11" "-O2" "-Iext/touch/core" "-Wall" "-Wextra" "-Werror"
+                  (ok! (append (list cc "-std=c11" "-O2" "-Iext/touch/core" "-Wall" "-Wextra" "-Werror"
                                      host abi app
                                      "ext/touch/core/am_ambp_stream.c" "ext/touch/core/am_codec.c"
                                      "ext/touch/core/am_reload.c" "ext/touch/core/am_runtime.c"
@@ -214,8 +252,20 @@
              (r (if (= c 0) (sh/exec-cmd (list bin "--check") "") (vec 1 "" "")))
              (want (host-packet (at r 1)))
              (got (swift-packet (generated-swift-host dir) 0 nil)))
-        (if (and (= c 0) (= (at r 0) 0) (> (len want) 0) (equal got want) (reader-ok))
+        (if (and (= c 0) (= (at r 0) 0) (> (len want) 0) (equal got want))
           (progn (print (cat "[PASS] test_app_host_frame: " (str (len want))
                              " mount bytes identical in the Alien host and generated Swift, " (at r 1))) 0)
           (progn (print-err (cat "[FAIL] test_app_host_frame host=" (str want) " swift=" (str got)
-                                 " reader=" (str (reader-ok)) " " (at r 1) (at r 2))) 1))))))
+                                 " " (at r 1) (at r 2)))
+                 (error "App-only benchmark host live ABI/frame check failed")))))))
+
+;; Keep packet reader checks mandatory on every host; only the live ABI/frame leg requires Clang.
+(def main () -> i64 (!fs !fs-ro !io !exec !try)
+  (if (not (reader-ok))
+    (progn (print-err "[FAIL] App-only benchmark host packet reader")
+           (error "App-only benchmark host packet reader failed"))
+    (let ((cc (find-clang)))
+      (print "[PASS] App-only benchmark host packet reader")
+      (if (null cc)
+        (progn (print "[SKIP] App-only benchmark host live ABI/frame check (clang not found)") 0)
+        (run-frame cc)))))
