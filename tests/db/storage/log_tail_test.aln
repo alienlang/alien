@@ -4,6 +4,7 @@
 ;;;    log, an end that is not its end, nothing to cut, or no regular file: an error, and nothing changes, with sync and without.
 ;;; 2. The file is new each time, with mode 0600 whatever the log and the umask are, and never on another file system than the log. Whatever stands at a name stays as it is: a whole copy, a
 ;;;    part of one, a link, a folder, a pipe. After 1,000 names it is an error. A strange name of the log is one word.
+;;;    In a container, where the device of the log can differ, the mount decides.
 ;;;    tail-copies lists the files of this kind in a folder.
 ;;; 3. The bytes can't be kept: the log stays as it is, and nothing of the file is left.
 ;;; 4. Under strace, every read, write, sync and cut fails once and is the moment of a kill once: the bytes are in the log, or whole in the
@@ -87,6 +88,25 @@
   (let* ((_f (fresh dir "tail")) (p (cat dir "/a b\n%c.log")) (_w (write-file p "headtail")) (r (cut-at p 4 8)) (k (text-of (cat p ".cut-4"))))
     (chk (cat "an odd name: " (show r)) (and (says-part (show r) "4 bytes at 4 of a%20b%0A%25c.log. No") (says-part (show r) "The bytes are in a%20b%0A%25c.log.cut-4") (says-part k "ADBX1 a%20b%0A%25c.log 4 4 ")))))
 
+;; Two mounts, in namespaces of their own. cover: the log is in the lower layer of an overlay whose upper layer is on another file system,
+;; as in a container: its device differs from that of a new file beside it, but it is the same mount, and the end is kept and cut.
+;; alone: the log alone is mounted into the folder from another file system: nothing is kept there. blind: also without /proc, which
+;; tells the mounts.
+(def- MOUNT-SCRIPT () -> str "set -e; p=$1; far=$2; how=$3; exe=$4; mkdir -p \"$far/low\" \"$p/up\" \"$p/work\" \"$p/at\"; printf headtail > \"$far/low/x.log\"
+if [ $how = cover ]; then mount -t overlay overlay -o \"lowerdir=$far/low,upperdir=$p/up,workdir=$p/work,userxattr\" \"$p/at\"
+else : > \"$p/at/x.log\"; mount --bind \"$far/low/x.log\" \"$p/at/x.log\"; fi
+if [ $how = blind ]; then mount -t tmpfs none /proc; fi
+\"$exe\" --call child-cut --args \"(\\\"$p/at/x.log\\\")\"; stat -c %s \"$p/at/x.log\"; ls \"$p/at\"")
+(def- unshared ((script str) (dir str) (far str) (how str)) -> (pair i64 str) (!fs-ro !exec !io)
+  (let ((r (sys-exec (list "unshare" "-rm" "/bin/sh" "-c" script "sh" dir (cat far ".d") how (car (sys-argv))) ""))) (cons (car r) (cat (nth 1 r) (nth 2 r)))))
+(def- mounts ((dir str) (how str)) -> bool (!io !fs !fs-ro !try !exec)
+  (let* ((_f (fresh dir "tail")) (far (far-file dir (list "/dev/shm" "/tmp" "/var/tmp" "."))) (can (match (res/from-try (xa-try (lambda () -> i64 (car (unshared "true" dir far how))))) ((res/Ok rc) (fx= rc 0)) ((res/Err _) nil))))
+    (if (or (equal far "") (not can)) (progn (if (equal far "") nil (sys-unlink far)) (print (cat "[SKIP] log_tail_test, mount " how ": no user namespace, or no other file system")) t)
+      (let* ((r (unshared (MOUNT-SCRIPT) dir far how)) (out (cdr r)) (_d (sh/rm-rf (cat far ".d"))) (_u (sys-unlink far)))
+        (if (and (not (fx= (car r) 0)) (not (says-part out "says "))) (progn (print (cat "[SKIP] log_tail_test, mount " how ": " out)) t)
+          (chk (cat "mount " how ": " out)
+            (if (equal how "cover") (and (says-part out "says cut 4 bytes at 4 of x.log. ") (says-part out "\n4\nx.log\nx.log.cut-4\n"))
+              (and (says-part out "did not cut, 4 bytes at 4 of x.log: its folder is on another file system. ") (says-part out "\n8\nx.log\n") (not (says-part out "x.log.cut-4"))))))))))
 ;; A log name of 255 bytes has no room for that of a copy; one of 249 has, for the first.
 (def- long-name ((dir str)) -> bool (!io !fs !fs-ro !try !exec)
   (let* ((_f (fresh dir "tail")) (p (cat dir "/" (bytes-from-tvec (u8-vec-make 255 97) 0 255))) (q (cat dir "/" (bytes-from-tvec (u8-vec-make 249 98) 0 249))) (_w (write-file p "headtail")) (_v (write-file q "headtail")) (r (show (cut-at p 4 8))) (r2 (cut-at q 4 8)))
@@ -211,5 +231,5 @@
 (def main () -> str (!io !fs !fs-ro !try !exec)
   (let ((ok (sh/with-temp-dir "alien_log_tail"
               (lambda ((root str)) -> bool
-                (let ((dir (cat root "/d"))) (and (sizes dir (list 1 2 4095 1048575 1048576 1048577 3000000)) (wrong-args dir) (names dir) (odd-name dir) (umask-case dir "077") (umask-case dir "0400") (umask-case dir "0777") (elsewhere dir) (long-name dir) (listed dir) (modes dir (list "600" "640" "644" "666" "755")) (strange dir) (stuck dir) (faults dir)))))))
+                (let ((dir (cat root "/d"))) (and (sizes dir (list 1 2 4095 1048575 1048576 1048577 3000000)) (wrong-args dir) (names dir) (odd-name dir) (umask-case dir "077") (umask-case dir "0400") (umask-case dir "0777") (elsewhere dir) (mounts dir "cover") (mounts dir "alone") (mounts dir "blind") (long-name dir) (listed dir) (modes dir (list "600" "640" "644" "666" "755")) (strange dir) (stuck dir) (faults dir)))))))
     (if ok "LOG_TAIL_OK" (error "log_tail_test: FAILED (see the [FAIL] line above)"))))
