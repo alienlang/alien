@@ -282,6 +282,9 @@ build/alien --alien-s --hidden -O2 --verify-ir --target <target> \
 build/alien --alien-s --hidden --allow-fp-simd -O2 --verify-ir --target <target> \
   --file ext/audio_rt/native/adsp_native_core_leaf_s.als \
   --out-obj <out>/adsp_native_core_leaf_s.o --emit-header <out>/adsp_native_core_leaf_s.h
+# The hot-swap rack is a leaf object too. It needs both leaves above and adsp_gate.c.
+build/alien --alien-s --hidden --allow-extern-c --allow-fp-simd -O2 --verify-ir --target <target> \
+  --file ext/audio_rt/native/adsp_swap_rack_leaf_s.als --out-obj <out>/adsp_swap_rack_leaf_s.o
 # Include --emit-leaf-sigs when linking the Android or CoreAudio core or duplex leaf with the shared shim leaf.
 build/alien --alien-s --hidden --allow-fp-simd --emit-leaf-sigs -O2 --verify-ir --target <target> \
   --file ext/audio_rt/native/adsp_shim_leaf_s.aln \
@@ -413,7 +416,8 @@ timings are development measurements of a test tool.
 
 - **Lock-free callback gate, SPSC FIFOs & hot-swap rack
   (`ext/audio_rt/native/adsp_{gate,fifo,swap_rack}.{h,c}` + `lib/audio_rt/adsp_native_leaf_s.aln` +
-  [`adsp_native_core_leaf_s.als`](../ext/audio_rt/native/adsp_native_core_leaf_s.als))**:
+  [`adsp_native_core_leaf_s.als`](../ext/audio_rt/native/adsp_native_core_leaf_s.als) +
+  [`adsp_swap_rack_leaf_s.als`](../ext/audio_rt/native/adsp_swap_rack_leaf_s.als))**:
   single-word atomic `B | C | GAP` gate guaranteeing zero slab access after close-and-wait, single-producer
   pause/resume handshake, cache-line-padded SPSC audio FIFOs, and dual-slot lock-free hot-swap rack (`C11` &
   `C++17`). The core leaves own FIFO occupancy and publication, clock conversion, stats extremes,
@@ -423,6 +427,16 @@ timings are development measurements of a test tool.
   with their generated headers as shown above (0 UND, hidden visibility for 0 PLT `JUMP_SLOT`
   entries in shared plugins). For ThreadSanitizer, build the core module with `--tsan-atomics`.
   Windows uses the C fallback unless `ADSP_USE_WIN64_COFF_OBJ` is defined.
+
+  The whole rack is Typed Alien-S outside Windows. `adsp_swap_rack_leaf_s.o` exports the 11 functions
+  of `adsp_swap_rack.h` with default visibility. It calls the kernels through their vtables, and
+  `adsp_gate.c`, both leaf objects and libc as C functions. A ThreadSanitizer build adds `--tsan-atomics`.
+  A host that runs under the Linux interposer enters its callback scope itself. With a kernel that
+  does nothing, a 64-frame stereo block takes about 11 ns against 9 to 11 ns for the C it replaced on
+  shared x86-64, pushing one event 16 ns against 10 to 11 ns, and a warm commit with the block that
+  takes it 22 ns against 15 to 16 ns. `adsp_swap_rack.c` has code only for Windows, where C calls and
+  callbacks have no COFF support yet. The core suite runs 16,000 random operations on both and requires the
+  same statuses, kernel calls, rack state and output bits.
 
   The FIFO plan leaf acquires the peer index and computes up to two contiguous spans. C copies
   the samples with `memcpy`, which lets AddressSanitizer and ThreadSanitizer see every byte. A

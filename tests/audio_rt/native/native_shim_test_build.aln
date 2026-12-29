@@ -60,11 +60,13 @@
     (if (null names) nil (cons (cat "--globalize-symbol=adsp_" (car names)) (globalize-flags (cdr names)))))
 
   ;; Build modes of the suite with their flags. The timed ones bound the commit latency, and the interposer mode also links
-  ;; and preloads `so`.
+  ;; and preloads `so` and runs the rack in the interposer's callback scope.
   (type Modes (list (pair str (list str))))
   (def timed-modes ((tmp str) (so str)) -> Modes
     (list (cons "ubsan_trap" (list "-g" "-fsanitize=undefined" "-fsanitize-trap=undefined"))
-          (cons "rt_interpose" (list "-DADSP_USE_RT_INTERPOSE" "-Wl,--no-as-needed" so (cat "-Wl,-rpath," tmp)))))
+          (cons "rt_interpose" (list "-DADSP_USE_RT_INTERPOSE" "-Wl,--no-as-needed" so (cat "-Wl,-rpath," tmp)
+                                     (sh/path-join tmp "rack_scope_s.o") "-Wl,--wrap=adsp_swap_rack_process"
+                                     "-Wl,--defsym=__wrap_adsp_swap_rack_process=adsp_test_rack_process_in_scope"))))
 
   ;; Compiler flags of the two sanitizers that need a runtime library.
   (def- sanitizer-flags ((tag str)) -> (list str)
@@ -97,8 +99,9 @@
                            (list (obj "native_shim_driver.o") (obj "adsp_native_leaf_s.o") (obj "adsp_shim_leaf_s.o")
                                  (obj "adsp_coreaudio_core_leaf_s.o") (obj "adsp_aaudio_core_leaf_s.o") (obj "audio_test_cb_s.o")
                                  (obj "adsp_aaudio_duplex_leaf_s.o") (obj (cat "adsp_native_core_leaf_s" tsan))
+                                 (obj (cat "adsp_swap_rack_leaf_s" tsan))
                                  (obj "nsb_bridge.o") (obj (cat "audio_bridge_atomic" tsan)) (obj (cat "adsp_coreaudio_duplex_leaf_s" tsan))
-                                 (src "native/adsp_gate.c") (src "native/adsp_fifo.c") (src "native/adsp_swap_rack.c")
+                                 (src "native/adsp_gate.c") (src "native/adsp_fifo.c")
                                  (src "apple/adsp_coreaudio_core.c") (src "apple/adsp_coreaudio_duplex.c")
                                  (src "android/adsp_aaudio_core.c") (src "android/adsp_aaudio_duplex.c")
                                  (inlines-obj tmp tag) ksrc "-pthread" "-lm"))

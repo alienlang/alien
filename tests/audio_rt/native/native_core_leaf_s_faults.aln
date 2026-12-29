@@ -5,6 +5,7 @@
   (import str :as s)
   (import audio_rt_host_helpers :only (find-tool))
   (import native.native_core_leaf_s_host :only (ok compile-leaf compile-driver run-driver plant-fault))
+  (import native.native_core_leaf_s_rack :only (build-fallback))
   (import native.native_core_leaf_s_driver_state :only (driver-common))
   (import native.native_core_leaf_s_driver_wrapper :only (driver-fifo-abi))
   (export mutants run-mutants wrapper-srcs run-wrapper c-mutants run-c-mutants check-order)
@@ -87,11 +88,11 @@
                (run-driver cc dir tag (list (sh/path-join dir "core_driver.o") (sh/path-join dir "register_probe.o") obj) (at m 1))
                (run-mutants cc root dir tgt src (cdr ms))))))
 
-  ;; Existing C wrappers are compiled as production inputs, with one override for a mutation.
-  (def wrapper-srcs ((root str) (which str) (path str)) -> (list str)
+  ;; The C wrappers and the object of one rack, with one override for a mutation.
+  (def wrapper-srcs ((root str) (which str) (path str) (rack str)) -> (list str)
     (list (if (equal which "fifo") path (sh/path-join root "ext/audio_rt/native/adsp_fifo.c"))
           (if (equal which "gate") path (sh/path-join root "ext/audio_rt/native/adsp_gate.c"))
-          (if (equal which "swap") path (sh/path-join root "ext/audio_rt/native/adsp_swap_rack.c"))))
+          rack))
 
   ;; Compile the wrapper translation units and link them to the Alien callback driver.
   (def run-wrapper ((cc str) (root str) (dir str) (tag str) (srcs (list str)) (expected str)) -> bool (!io !exec)
@@ -102,7 +103,7 @@
                                  (sh/path-join dir "native_host.o") "-pthread" "-lm")))
       expected))
 
-  ;; Planted wrapper faults use minimal edits to temporary copies of the actual C units.
+  ;; Planted wrapper faults use minimal edits to temporary copies of the actual C units. The rack's are in the Windows file.
   (def c-mutants () -> (list (vec str))
     (list (vec "producer-release-bit" "producer release" "leaf"
                "(if (= op 1) -2 -3)" "(if (= op 1) -3 -3)")
@@ -128,18 +129,19 @@
       (cond ((equal h "Linux aarch64") "aarch64-linux") ((equal h "Darwin arm64") "aarch64-apple-darwin") (t "x86-64-linux"))))
 
   ;; Require the corresponding assertion from the wrapper, rather than any nonzero exit.
-  (def run-c-mutants ((cc str) (root str) (dir str) (ms (list (vec str)))) -> bool (!io !fs !fs-ro !exec)
+  (def run-c-mutants ((cc str) (root str) (dir str) (rack str) (ms (list (vec str)))) -> bool (!io !fs !fs-ro !exec)
     (or (null ms)
-        (let* ((m (car ms)) (tag (at m 0)) (which (at m 2))
-               (unit (if (equal which "swap") "swap_rack" which))
-               (src (read-file (sh/path-join root (if (equal which "leaf") "ext/audio_rt/native/adsp_native_core_leaf_s.als" (cat "ext/audio_rt/native/adsp_" unit ".c")))))
-               (path (sh/path-join dir (cat tag (if (equal which "leaf") ".als" ".c")))))
+        (let* ((m (car ms)) (tag (at m 0)) (which (at m 2)) (swap (equal which "swap")) (leaf (equal which "leaf"))
+               (unit (if swap "swap_rack" which))
+               (src (read-file (sh/path-join root (if leaf "ext/audio_rt/native/adsp_native_core_leaf_s.als" (cat "ext/audio_rt/native/adsp_" unit ".c")))))
+               (path (sh/path-join dir (cat tag (if leaf ".als" ".c")))) (obj (sh/path-join dir "rack_c_mutant.o")))
           (and (plant-fault src path (at m 3) (at m 4) tag)
-               (if (equal which "leaf")
+               (if leaf
                    (and (compile-leaf root path (host-tgt) nil (sh/path-join dir "fifo_mutant.o") (sh/path-join dir "fifo_mutant.h"))
-                        (run-wrapper cc root dir tag (wrapper-srcs root "" "") (at m 1)))
-                   (run-wrapper cc root dir tag (wrapper-srcs root which path) (at m 1)))
-               (run-c-mutants cc root dir (cdr ms))))))
+                        (run-wrapper cc root dir tag (wrapper-srcs root "" "" rack) (at m 1)))
+                   (and (or (not swap) (build-fallback cc root path obj))
+                        (run-wrapper cc root dir tag (wrapper-srcs root which path (if swap obj rack)) (at m 1))))
+               (run-c-mutants cc root dir rack (cdr ms))))))
 
   ;; Probe TSan with an Alien executable so the probe shares the driver's link path.
   (def- tsan-ok-p ((clang str) (root str) (dir str) (tgt str)) -> bool (!io !fs !exec)

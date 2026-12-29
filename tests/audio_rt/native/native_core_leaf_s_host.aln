@@ -4,7 +4,7 @@
   (import sh :as sh)
   (import str :as s)
   (import audio_rt_host_helpers :only (find-tool))
-  (export ok compile-leaf compile-driver run-driver plant-fault build-leaves compile-register-probe)
+  (export ok compile-leaf compile-driver run-driver plant-fault plant-once build-leaves compile-register-probe)
 
   ;; Run a command, reporting its output when it fails.
   (def ok ((what str) (cmd (list str))) -> bool (!io !exec)
@@ -89,6 +89,12 @@
       (if (equal mutated src)
           (progn (print-err (cat "[FAIL] native_core_leaf_s_test mutation anchor missing for " tag)) nil)
           (progn (write-file out mutated) t))))
+
+  ;; `src` with the one occurrence of `old` replaced, or nil when it is gone or not unique.
+  (def plant-once ((src str) (old str) (new str)) -> (? str)
+    (let ((p (string-find src old 0)))
+      (if (or (fx< p 0) (fx>= (string-find src old (fx+ p 1)) 0)) nil
+        (cat (sub src 0 p) new (sub src (fx+ p (len old)) (len src))))))
 
   ;; Compile all original target configurations and check the host and Android ELF symbol tables.
   (def build-leaves ((root str) (dir str) (tgt str) (leaf str)) -> bool (!io !exec)

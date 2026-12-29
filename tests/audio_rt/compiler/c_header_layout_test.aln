@@ -4,6 +4,7 @@
 
 (import bridges.c_header_layout :as layout)
 (import compiler.c_header_layout_parse :as chl-p)
+(import compiler.c_header_layout_rack :only (check-rack-abi))
 (import audio_rt_host_helpers :as chl-host)
 (import sh :as chl-sh)
 (import str :as chl-str)
@@ -45,7 +46,7 @@
                                "--file" (chl-sh/path-join root source)
                                "--out-obj" (chl-sh/path-join dir (cat name ".o"))
                                "--emit-header" (chl-sh/path-join dir (cat name ".h")))
-                         (cond ((equal name "adsp_coreaudio_core_leaf_s") (cdr (chl-host/ca-core-leaf-flags))) ((equal name "adsp_aaudio_core_leaf_s") (chl-host/aa-core-leaf-flags)) (t nil)))))
+                         (cond ((equal name "adsp_coreaudio_core_leaf_s") (cdr (chl-host/ca-core-leaf-flags))) ((equal name "adsp_aaudio_core_leaf_s") (chl-host/aa-core-leaf-flags)) ((equal name "adsp_swap_rack_leaf_s") (list "--allow-extern-c")) (t nil)))))
       (chl-header-specs root dir (cdr sources) (cons (chl-pool-spec source source argv) acc)))))
 
 ;; Compile the four audio C objects in one pool, then link the same objects in a second pool.
@@ -58,7 +59,7 @@
     (pool-check chl-mk chl-check link-specs)
     (chl-object-reads dir specs nil)))
 
-;; Compile specs for the four audio objects.
+;; Compile specs for the four audio objects. The rack's C file has code only for Windows, but calls no Windows API.
 (def- chl-object-compile-specs ((cc str) (root str) (dir str)
                                (specs (list (pair str str))) (acc (list (vec any)))) -> (list (vec any))
   (if (null specs)
@@ -68,7 +69,9 @@
            (obj (chl-sh/path-join dir (cat stem ".o"))))
       (chl-object-compile-specs cc root dir (cdr specs)
                                 (cons (chl-pool-spec stem source
-                                                     (layout/compile-argv cc source obj (list "-std=c11" "-fPIC" (cat "-I" dir))))
+                                                     (layout/compile-argv cc source obj
+                                                       (append (if (equal stem "adsp_swap_rack") (list "-D_WIN32") nil)
+                                                               (list "-std=c11" "-fPIC" (cat "-I" dir)))))
                                       acc)))))
 
 ;; Link specs for the four audio objects.
@@ -420,7 +423,7 @@
   (chl-generate-headers root dir
     (list "lib/audio_rt/adsp_native_leaf_s.aln" "ext/audio_rt/native/adsp_native_core_leaf_s.als"
           "ext/audio_rt/native/adsp_shim_leaf_s.aln" "ext/audio_rt/android/adsp_aaudio_core_leaf_s.als"
-          "ext/audio_rt/apple/adsp_coreaudio_core_leaf_s.als"))
+          "ext/audio_rt/apple/adsp_coreaudio_core_leaf_s.als" "ext/audio_rt/native/adsp_swap_rack_leaf_s.als"))
   (let* ((objects (chl-test-objects cc root dir
                                   (list (cons "android" "adsp_aaudio_core") (cons "apple" "adsp_coreaudio_core")
                                         (cons "native" "adsp_gate") (cons "native" "adsp_swap_rack"))))
@@ -450,6 +453,8 @@
     (layout/assert-struct-size rack "adsp_swap_rack" 496)
     (layout/assert-field-offset rack "adsp_swap_rack" "prod_gate.word" 452)
     (layout/assert-field-type rack "adsp_swap_rack" "slots" "struct adsp_swap_slot[2]")
+    (print (cat "c_header_layout swap rack (" producer "): leaf matches the C headers, "
+                (str (check-rack-abi cc root dir)) " planted declaration faults refused"))
     (chl-check-dwarf-fixtures cc dir)
     (chl-check-packed-bitfield cc dir producer)
     (chl-check-bit-offset-forms cc dir)

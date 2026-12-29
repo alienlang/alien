@@ -64,6 +64,7 @@
            (_c (if (not (fx= (at c99 0) 0)) (error (cat "--emit-header C99:\n" (at c99 2)))))
            (leaf-objs (build-unit-leaves root wd target
                        (list (vec "adsp_native_core_leaf_s" "ext/audio_rt/native/adsp_native_core_leaf_s.als")
+                             (vec "adsp_swap_rack_leaf_s" "ext/audio_rt/native/adsp_swap_rack_leaf_s.als")
                              (vec "adsp_plugin_leaf_s" "ext/audio_rt/native/adsp_plugin_leaf_s.aln")
                              (vec "adsp_clap_leaf_s" "ext/audio_rt/clap/adsp_clap_leaf_s.aln"))))
            (drv (build-driver-objs root wd target))
@@ -76,7 +77,7 @@
                          (t -1)))
            (inputs (append (list native worker ctx (cat wd "/adsp_leaf_" target ".o")
                                  (sh/path-join inc "native/adsp_fifo.c") (sh/path-join inc "native/adsp_gate.c")
-                                 (sh/path-join inc "native/adsp_swap_rack.c") (sh/path-join inc "clap/adsp_clap_adapter.c")) leaf-objs))
+                                 (sh/path-join inc "clap/adsp_clap_adapter.c")) leaf-objs))
            (rc-posix (run-linked-unit cc inc wd inputs probe))
            (rc-win (run-win32-fallback-check cc inc wd win probe))
            (rc-alias (run-win32-alias-smoke inc wd))
