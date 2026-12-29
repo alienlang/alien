@@ -18,32 +18,12 @@ extern "C" {
 
 #define AM_ANIM_MAX_SLOTS 64U
 #define AM_ANIM_INVALID_SLOT 0xFFFFU
-#define AM_ANIM_DECEL_NORMAL 0.998
-#define AM_ANIM_DECEL_FAST 0.990
-#define AM_ANIM_RUBBER_COEFF 0.55
 /* Rest thresholds for position and speed. */
 #define AM_ANIM_DEFAULT_POS_EPS 0.01
 #define AM_ANIM_DEFAULT_VEL_EPS 0.01
-#define AM_ANIM_HERO_POS_EPS 0.001
-#define AM_ANIM_HERO_VEL_EPS 0.001
 
 /* Fixed-point output: 1/16 for lengths and angles, 1/256 for opacity, scale and progress. */
 typedef enum { AM_ANIM_FMT_Q4 = 0, AM_ANIM_FMT_Q8 = 1 } AmAnimValueFormat;
-
-/* The AmPropId values of am_protocol.h, and targets that only animations have. */
-typedef enum {
-    AM_ANIM_PROP_RADIUS_Q4 = 5,
-    AM_ANIM_PROP_OPACITY_Q8 = 8,
-    AM_ANIM_PROP_SCALE_Q8 = 23,
-    AM_ANIM_PROP_TRANSLATE_X_Q4 = 24,
-    AM_ANIM_PROP_TRANSLATE_Y_Q4 = 25,
-    AM_ANIM_PROP_ROTATE_Q4 = 26,
-    AM_ANIM_PROP_SCROLL_X_Q4 = 30,
-    AM_ANIM_PROP_SCROLL_Y_Q4 = 31,
-    AM_ANIM_PROP_HERO_PROGRESS_Q8 = 32
-} AmAnimPropKind;
-
-typedef enum { AM_SPRING_SNAPPY = 0, AM_SPRING_BOUNCY = 1, AM_SPRING_GENTLE = 2, AM_SPRING_STIFF = 3 } AmSpringPreset;
 
 /* A handle travels as slot | generation << 16 in one integer register. Native ABIs pass this struct that way, but
  * wasm32 passes it by address, so there a handle is the integer. */
@@ -51,7 +31,6 @@ typedef enum { AM_SPRING_SNAPPY = 0, AM_SPRING_BOUNCY = 1, AM_SPRING_GENTLE = 2,
 typedef int64_t AmAnimHandle;
 #else
 typedef struct { uint16_t slot, generation; } AmAnimHandle;
-#define AM_ANIM_INVALID_HANDLE ((AmAnimHandle){ AM_ANIM_INVALID_SLOT, 0U })
 #endif
 
 /* k > 0, c >= 0, m > 0 and rest thresholds >= 0. */
