@@ -832,7 +832,10 @@
               (fmt-sample-case tie nil nil 1.0 0 1.1 0.0 1.0 1 0 0 0)
               (fmt-sample-case tie nil nil 1.0 0 1.0 1.1 1.0 1 0 0 0)
               (fmt-sample-case tie nil nil 1.0 0 1.0 0.0 0.9 1 0 0 0)
-              (fmt-sample-case tie nil nil 1.0 0 1.0 0.0 10.1 1 0 0 0)))
+              (fmt-sample-case tie nil nil 1.0 0 1.0 0.0 10.1 1 0 0 0)
+              ;; Adversarial min-p equality boundary
+              (fmt-sample-case (list 1.0 1.0 0.0) nil nil 1.0 0 1.0 1.0 1.0 42 99 0 0)
+              (fmt-sample-case (list 1.0 1.0 0.0) nil nil 1.0 0 1.0 1.0 1.0 1 0 0 0)))
            (swept (append (sweep-sample (car r1) 0 15) (append (sweep-sample (car r2) 15 15) (sweep-sample (car r3) 30
                15))))
            (all (append fixed swept))
