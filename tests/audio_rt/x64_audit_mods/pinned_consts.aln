@@ -11,11 +11,24 @@
   (import x64_audit_mods.patch :only (patch-rodata with-elf neg-elf must-accept))
 
   ;; Flip one constant word only and require its own pinned-constant diagnostic, not another pool or binding error.
+  ;; All 19 pinned constants have a control: every word of both abs constants, plus one word of each of the
+  ;; other 17, so dropping any one pinned entry loses that entry's own diagnostic and fails here.
   (def t-pinned-constant-lanes () -> bool
     (let ((p (kw1/w1-gain-mix t)))
       (with-elf (ex64/emit-x64-elf p) (lambda ((bs str) (obj od/DecObj)) -> bool
-        (let ((f32 (sym-of obj "Lx64_abs_f32")) (f64 (sym-of obj "Lx64_abs_f64")))
-          (if (or (null f32) (null f64)) nil
+        (let ((f32 (sym-of obj "Lx64_abs_f32")) (f64 (sym-of obj "Lx64_abs_f64"))
+              (n32 (sym-of obj "Lx64_neg_f32")) (q32 (sym-of obj "Lx64_qnan_f32"))
+              (sub (sym-of obj "Lx64_sub_bias")) (spn (sym-of obj "Lx64_span_f32"))
+              (spm (sym-of obj "Lx64_span_m1_f32")) (fl32 (sym-of obj "Lx64_flush_f32"))
+              (e32 (sym-of obj "Lx64_exp_f32")) (n64 (sym-of obj "Lx64_neg_f64"))
+              (q64 (sym-of obj "Lx64_qnan_f64")) (fl64 (sym-of obj "Lx64_flush_f64"))
+              (e64 (sym-of obj "Lx64_exp_f64")) (o16 (sym-of obj "Lx64_ones_i16"))
+              (mx (sym-of obj "Lx64_mxcsr_1f80")) (p32 (sym-of obj "Lx64_f32_2p31"))
+              (m32 (sym-of obj "Lx64_f32_m2p31")) (p64 (sym-of obj "Lx64_f64_2p31"))
+              (m64 (sym-of obj "Lx64_f64_m2p31")))
+          (if (or (null f32) (null f64) (null n32) (null q32) (null sub) (null spn) (null spm)
+                  (null fl32) (null e32) (null n64) (null q64) (null fl64) (null e64) (null o16)
+                  (null mx) (null p32) (null m32) (null p64) (null m64)) nil
             (let ((word (lambda ((s od/DecSym) (off i64) (why str)) -> bool
                           (let* ((at (fx+ (od/decsym-val s) off))
                                  (old (u32-at (od/decobj-rodata obj) at)))
@@ -26,4 +39,21 @@
                      (0) (4) (8) (12) (16) (20) (24) (28))
                    (bool-cases (lambda ((off i64)) -> bool
                                  (funcall word f64 off "pinned 2x64 constant bit mismatch for Lx64_abs_f64"))
-                     (0) (4) (8) (12)))))))))))
+                     (0) (4) (8) (12))
+                   (funcall word n32 0 "pinned 8x32 constant bit mismatch for Lx64_neg_f32")
+                   (funcall word q32 0 "pinned 8x32 constant bit mismatch for Lx64_qnan_f32")
+                   (funcall word sub 0 "pinned 8x32 constant bit mismatch for Lx64_sub_bias")
+                   (funcall word spn 0 "pinned 8x32 constant bit mismatch for Lx64_span_f32")
+                   (funcall word spm 0 "pinned 8x32 constant bit mismatch for Lx64_span_m1_f32")
+                   (funcall word fl32 0 "pinned 8x32 constant bit mismatch for Lx64_flush_f32")
+                   (funcall word e32 0 "pinned 8x32 constant bit mismatch for Lx64_exp_f32")
+                   (funcall word n64 0 "pinned 2x64 constant bit mismatch for Lx64_neg_f64")
+                   (funcall word q64 0 "pinned 2x64 constant bit mismatch for Lx64_qnan_f64")
+                   (funcall word fl64 0 "pinned 2x64 constant bit mismatch for Lx64_flush_f64")
+                   (funcall word e64 0 "pinned 2x64 constant bit mismatch for Lx64_exp_f64")
+                   (funcall word o16 0 "pinned 4x32 constant bit mismatch for Lx64_ones_i16")
+                   (funcall word mx 0 "pinned constant bit mismatch for Lx64_mxcsr_1f80")
+                   (funcall word p32 0 "pinned constant bit mismatch for Lx64_f32_2p31")
+                   (funcall word m32 0 "pinned constant bit mismatch for Lx64_f32_m2p31")
+                   (funcall word p64 0 "pinned 2x64 constant bit mismatch for Lx64_f64_2p31")
+                   (funcall word m64 0 "pinned 2x64 constant bit mismatch for Lx64_f64_m2p31"))))))))))
