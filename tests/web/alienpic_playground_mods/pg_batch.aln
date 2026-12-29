@@ -1,0 +1,168 @@
+;;; tests/web/alienpic_playground_mods/pg_batch.aln -- pure-Alien E2E scenario groups for tests/web/alienpic_playground_e2e_test.aln.
+
+(module alienpic_playground_mods.pg_batch
+  (import sjson :as j)
+  (import sh :as sh)
+  (import alienpic_playground_mods.pg_fuzz :only (gen-alnm-fuzz-loop gen-db-fuzz-loop gen-nested-ctes gen-wh-fuzz-loop join-range))
+  (import alienpic_playground_mods.pg_kit_json :only (decode-json jmap-at jstr-at to-jvec))
+  (import alienpic_playground_mods.pg_kit_wasm :only (build-synthetic-os-wasm-b64 read-u32-le repeat-str rewrite-alnm-meta-b64 wrap-nested))
+  (import alienpic_playground_mods.pg_macros :only (jmap))
+  (export build-shim-batch wh-specs)
+
+
+  ;; Local wrapper around sjson/json-bool for hygienic macro expansions.
+  (def- jbool ((b bool)) -> any (j/json-bool b))
+
+
+  ;; Build one Warehouse query spec map from (aql) or (aql full); fail closed on bad arity.
+  (def- m-wh-spec-row (row)
+    (cond
+      ((or (not (pairp row)) (null row)) (error "wh-specs: each row must be (aql) or (aql full)"))
+      ((null (cdr row)) (list 'jmap "aql" (car row) "full" '(jbool nil)))
+      ((null (cdr (cdr row))) (list 'jmap "aql" (car row) "full" (list 'jbool (car (cdr row)))))
+      (t (error "wh-specs: row arity must be 1 or 2"))))
+
+
+  ;; Compile all rows of wh-specs in O(N).
+  (def- m-wh-spec-rows (rows acc)
+    (if (null rows) (reverse acc) (m-wh-spec-rows (cdr rows) (cons (m-wh-spec-row (car rows)) acc))))
+
+
+  ;; Build a vector of Warehouse query descriptor maps from non-empty (aql [full]) rows.
+  (defmacro wh-specs (&rest rows)
+    (if (null rows) (error "wh-specs: expected at least one query row") `(vec ,@(m-wh-spec-rows rows nil))))
+
+
+  ;; ---------------------------------------------------------------------------
+  ;; 5. Build Full JSON Request Batch for alienpic_pg_ops_{a,b}.aln / desktop_e2e_shim.mjs
+  ;; ---------------------------------------------------------------------------
+
+  ;; Build Group 10 Warehouse query descriptor vector (positive + adversarial guards).
+  (def- wh-query-specs () -> (vec any)
+    (let* ((q1 "(query :from users_dim :select (user_id) :limit 1)")
+           (ej "((inner users_dim :on (= engagement_events.user_id users_dim.user_id)))")
+           (mk-cte1 (lambda ((k i64)) -> str (cat "(c" (str k) " " q1 ")")))
+           (mk-col (lambda ((k i64)) -> str (cat "(as user_id c" (str k) ")"))))
+      (wh-specs
+        ("(query :from engagement_events :group (creator_world) :select ((as (count *) exposures) (as (sum engaged) eng)) :order ((desc exposures)) :limit 6)")
+        ((cat "(query :from engagement_events :join " ej " :group (home_world) :select ((as (count *) n) (as (sum engaged) eng)) :limit 6)"))
+        ("SELECT creator_world, COUNT(*) FROM engagement_events GROUP BY creator_world")
+        ("(render-sql :postgres (query :from engagement_events :where (= creator_world \"Europa\") :select (event_id post_id) :limit 5))")
+        ("(query :from engagement_events :join ((inner account_events :on (= engagement_events.user_id account_events.user_id))) :where false :select (creator_world))")
+        ("(query :from users_dim :join ((inner engagement_events :on (= users_dim.user_id engagement_events.user_id))) :select (home_world))")
+        ("(query :from engagement_events :join () :join ((inner users_dim :on (= engagement_events.creator_world users_dim.home_world))) :select (creator_world))")
+        ("(query :from users_dim :from engagement_events :select (creator_world))")
+        ("(query :from engagement_events :select ((as (length (concat creator_world creator_world)) n)) :limit 5)")
+        ("(query :from engagement_events :where (> (length (concat creator_world creator_world)) 0) :select (creator_world) :limit 5)")
+        ("(query :from engagement_events :select ((as (sum (length (concat creator_world creator_world))) x)))")
+        ((cat "(with ((world_stats (query :from engagement_events :group (creator_world) :having (> exposures 100) "
+              ":select ((as (count *) exposures) (as (sum engaged) engaged_cnt))))) "
+              "(query :from world_stats :select (creator_world exposures engaged_cnt) "
+              ":window ((as (rank :order ((desc engaged_cnt))) eng_rank)) :order ((asc eng_rank))))"))
+        ("(union (query :from engagement_events :select (creator_world) :distinct true :limit 6) (query :from users_dim :select (home_world) :distinct true :limit 6))")
+        ((cat "(with ((users_dim (query :from engagement_events :select (user_id creator_world)))) (query :from engagement_events :join " ej " :select (creator_world)))"))
+        ("(with ((c1 (query :from users_dim :select (user_id))) (C1 (query :from users_dim :select (user_id)))) (query :from c1 :select (user_id)))")
+        ((cat "(with ((j1 (query :from engagement_events :join " ej " :select (engagement_events.user_id handle)))) "
+              "(query :from j1 :join ((inner users_dim :on (= j1.user_id users_dim.user_id))) :select (handle)))"))
+        ("(union-all (query :from engagement_events :select (user_id)) (query :from engagement_events :select (user_id)))" t)
+        ((cat (repeat-str "(union " 7) q1 (repeat-str (cat " " q1 ")") 7)))
+        ("(query :from engagement_events :select (event_id engaged) :window ((as (sum engaged :rows (-1 0)) rsum)))" t)
+        ((cat "(union (query :from engagement_events :join " ej " :where false :select (handle) :limit 5) "
+              "(query :from account_events :join ((inner users_dim :on (= account_events.user_id users_dim.user_id))) :select (handle) :limit 5))"))
+        ((cat "(with (" (join-range 1 3 1 mk-cte1 (strbuf-new 256)) ") "
+              "(with ((c4 (query :from c1 :select (user_id))) (c5 (query :from c2 :select (user_id)))) (query :from c5 :select (user_id))))"))
+        ((cat "(with ((wide (query :from engagement_events :select (user_id " (join-range 2 20 2 mk-col (strbuf-new 256))
+              ") :limit 5))) (query :from wide :join ((inner users_dim :on (= wide.user_id users_dim.user_id)))))"))
+        ((cat "(query :from engagement_events :where (and" (repeat-str " (>= engaged 0)" 40) ") :select ((as (count *) n)))"))
+        ((cat "(query :from engagement_events :where (and" (repeat-str " (>= engaged 0)" 200) ") :select ((as (count *) n)))"))
+        ("(query :from engagement_events :select ((as (* 1e200 1e200) inf_v)) :limit 1)"))))
+
+
+  ;; Build core_redteam command map for Groups 2..9.
+  (def- build-cmd-core () -> (map str any)
+    (let ((adv-be (cat "(config :rate-limit-cap 500)\n"
+                       "(def blow (s n) (if (<= n 0) s (blow (cat s s) (- n 1))))\n"
+                       "(route \"GET\" \"/api/boom\" (blow \"AAAAAAAA\" 20))\n"
+                       "(route \"GET\" \"/api/eq\" (json-obj \"same\" (= 1 1) \"diff_type\" (= 1 \"1\") \"diff_list\" (= (list 1) (list 2))))\n")))
+      (jmap "op" "core_redteam" "badUiSrc" "(def broken ("
+            "dupRouteSrc" "(route \"GET\" \"/api/feed\" (json-obj \"x\" 1))"
+            "jpegBytes" (vec 255 216 255 224 0 16 74 70 73 70 128 254 255 217)
+            "xssCaption" "Probe <script>alert(1)</script> photo" "rawSql" "SELECT * FROM posts"
+            "updAql" "(update posts :set ((likes 7777)) :where (= id 99))"
+            "selAql" "(query :from posts :select (id world likes) :where (= id 99))"
+            "grpAql" "(query :from posts :group (world) :select ((as (count *) posts) (as (sum likes) total_likes)) :order ((desc total_likes)))"
+            "rendAql" "(render-sql :postgres (query :from posts :select (id world) :where (= world \"Europa\") :limit 5))"
+            "ddlAql" "(render-ddl :sqlite posts)"
+            "wideAndAql" (cat "(query :from posts :select (id) :where (and" (repeat-str " (= id 99)" 2000) "))")
+            "deepRecSrc" "(def f () (+ 1 (f))) (route \"GET\" \"/api/deep-rec\" (f))"
+            "tailRecSrc" "(def loop0 () (loop0)) (route \"GET\" \"/api/tail-rec\" (loop0))"
+            "deepNestedSrc" (cat "(route \"GET\" \"/api/deep-let\" " (wrap-nested "(let ((x 1)) " "42" ")" 80)
+                                 ") (route \"GET\" \"/api/deep-cond\" " (wrap-nested "(cond (t " "42" "))" 80)
+                                 ") (route \"GET\" \"/api/mul-ovf\" (* 1000000000000 1000000000000))"
+                                 " (route \"GET\" \"/api/neg-ovf\" (- -1152921504606846976))")
+            "delAql" "(delete posts :where (= id 99))"
+            "negAqls" (vec "(delete posts :wher (= id 1))" "(delete posts :where (or))"
+                           "(query :from posts :group (world) :select (nope (count *)))"
+                           "(query :from posts :where (= id 1152921504606846976))"
+                           "(update posts :set ((id 999)) :where (= id 1))"
+                           "(update posts :set ((likes \"oops\")) :where (= id 1))"
+                           "(query :from posts :select (id) :where (= nope 1))")
+            "likePrefixAql" "(query :from posts :select (world) :where (like world \"Euro%\") :limit 3)"
+            "likeNoMatchAql" "(query :from posts :select (world) :where (like world \"ropa%\") :limit 3)"
+            "advBeSrc" adv-be
+            "packInput" (jmap "id" 3000000 "world_idx" -1 "likes" 5 "photo" "bad\"path"
+                              "author" (repeat-str "a\"\\" 500) "caption" "ok")
+            "hlAln" "(config :like-step 10) ;; live\n(def hi () \"ok\")"
+            "hlAql" "(query :from posts :where (= world \"Europa\") :limit 10) ;; aql")))
+
+
+  ;; Build the complete 5-op config vector for alienpic_pg_ops_a / alienpic_pg_ops_b.
+  (def build-shim-batch ((dist str) (packs (map str any)) (parity (map str any)) (ood-prompts (list str))) -> (vec any) !fs-ro
+    (let* ((db-atoms (vec "(" ")" ":from" ":where" ":select" ":order-by" ":limit" ":join" "posts" "users" "follows"
+                          "id" "likes" "caption" "planet" "author" "999999999999" "-1" "\"'; DROP TABLE posts; --\""
+                          "(count *)" "(sum likes)" "true" "false" "nil" "unknown_col" "(concat caption caption)"
+                          "(drop-table posts)" "(exec \"rm -rf /\")" (strbuf-to-str (strbuf-push-byte! (strbuf-new 1) 0)) "(((())))"))
+           (db-f (gen-db-fuzz-loop 1370079454 0 250 db-atoms nil))
+           (mk-cte5 (lambda ((k i64)) -> str (cat "(c" (str k) " (query :from users_dim :select (user_id) :limit 5))")))
+           (mk-col (lambda ((k i64)) -> str (cat "(as user_id c" (str k) ")")))
+           (wh-adv (vec (cat "(with (" (join-range 1 5 1 mk-cte5 (strbuf-new 384)) ") (query :from c1 :select (user_id)))")
+                        (cat "(query :from users_dim :select (" (join-range 0 25 0 mk-col (strbuf-new 256)) ") :limit 2)")
+                        (gen-nested-ctes (list "a" "b" "c" "d" "e" "f" "g"))
+                        "SELECT creator_world, COUNT(*) FROM engagement_events GROUP BY creator_world"))
+           (wh-atoms (vec "(" ")" "query" "with" "union-all" "intersect" "except" "render-sql" "explain" "tables"
+                          ":from" ":join" ":where" ":group-by" ":select" ":order-by" ":limit" ":distinct"
+                          "engagement_events" "account_events" "users_dim" "creator_world" "user_id" "engaged"
+                          "(count *)" "(row-number :over (:partition-by (creator_world) :order-by ((user_id desc))))"
+                          "(concat creator_world creator_world)"
+                          "((inner account_events :on (= engagement_events.user_id account_events.user_id)))"
+                          "((inner users_dim :on (= engagement_events.creator_world users_dim.home_world)))"
+                          "999999" "-7" "\"bad\"" "true" "false"))
+           (wh-f (gen-wh-fuzz-loop (car db-f) 0 150 wh-adv wh-atoms nil))
+           (alnm-f (gen-alnm-fuzz-loop (car wh-f) 0 100 nil))
+           (rec-raw (read-file (sh/path-join (sh/path-join dist "packs") (jstr-at (jmap-at packs "recsys_pretrained") "file"))))
+           (meta-m (decode-json (sub rec-raw 44 (fx+ 44 (read-u32-le rec-raw 20))) "recsys_pretrained metadata must parse"))
+           (cmd-wh (jmap "op" "warehouse" "queries" (wh-query-specs) "fuzzAqls" (to-jvec (cdr wh-f))
+                         "deltaRow" (jmap "event_id" 999001 "user_id" 1 "post_id" 24 "creator_world" "Europa" "user_world" "Europa"
+                                          "event_type" "like" "hour_of_day" 20 "post_age_hr" 1 "author_pop" 90 "caption_len" 50
+                                          "prior_likes" 65 "prior_comments" 2 "engaged" 1 "saved" 0 "future_viral" 0 "ts_sec" 1796550100)
+                         "siblingRow" (jmap "user_id" 1 "event_type" "login" "device" "mobile" "session_sec" 45 "ts_sec" 1796550200)))
+           (cmd-ml (jmap "op" "ml_llm" "parity" parity "oodPrompts" (to-jvec ood-prompts) "alnmFuzz" (to-jvec (cdr alnm-f))
+                         "gateATids" (vec 85 58 32 115 104 111 119 32 101 117 114 111 112 97 32 112)
+                         "mlCfgs" (vec "(model :arch \"bogus\")" "(ml-model (:arch \"mlp\") (:hidden-dims (8)) (:lr 1e-3))"
+                                       "(ml-model (:arch \"mlp\") (:hidden-dims (8)) (:lr +0.035))"
+                                       "(ml-model (:arch \"linear\") (:hidden-dims ())) (unknown)"
+                                       "(ml-model (:lr 0.01) (:lr 0.05))" "(ml-model (:lr 1e-39))")
+                         "gateBCases" (vec (vec "dcnv2_sgd" "(ml-model (:arch \"dcnv2\") (:cross-layers 2) (:hidden-dims (12 6)))" "sgd" 1e-6)
+                                           (vec "dcnv2_adamw" "(ml-model (:arch \"dcnv2\") (:cross-layers 2) (:hidden-dims (12 6)))" "adamw" 5e-4)
+                                           (vec "mlp_adamw" "(ml-model (:arch \"mlp\") (:hidden-dims (10 6)))" "adamw" 5e-4)
+                                           (vec "linear_sgd" "(ml-model (:arch \"linear\") (:hidden-dims ()))" "sgd" 1e-6))
+                         "badInDimB64" (rewrite-alnm-meta-b64 rec-raw (j/encode (put meta-m "eng_cfg" (put (jmap-at meta-m "eng_cfg") "in_dim" 9))))
+                         "badMaskB64" (rewrite-alnm-meta-b64 rec-raw (j/encode (put meta-m "feat_mask" (vec 2 1 1 1 1 1 1 1))))
+                         "goodMetaRewriteB64" (rewrite-alnm-meta-b64 rec-raw (j/encode meta-m))))
+           (cmd-os (jmap "op" "dom_framed_os"
+                         "roAqls" (vec "(query :from posts :where (= caption \"a)b;c\"))" "(tables) (delete posts)"
+                                       "(query1 :from posts)" "SELECT * FROM posts")))
+           (cmd-hd (jmap "op" "hardening_fuzz" "persistTrapWasmB64" (build-synthetic-os-wasm-b64 t)
+                         "transientTrapWasmB64" (build-synthetic-os-wasm-b64 nil) "dbFuzzAqls" (to-jvec (cdr db-f)))))
+      (vec (build-cmd-core) cmd-wh cmd-ml cmd-os cmd-hd)))
+)

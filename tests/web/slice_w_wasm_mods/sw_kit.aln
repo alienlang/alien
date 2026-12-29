@@ -1,0 +1,143 @@
+;;; tests/web/slice_w_wasm_mods/sw_kit.aln -- Slice W Wasm ABI checks for tests/web/slice_w_wasm_test.aln.
+
+(module slice_w_wasm_mods.sw_kit
+  (import slice_w_host_wire :as w)
+  (import sjson :as j)
+  (import str :as s)
+  (export BAD-U32 BUSY EFFECTS IDLE INVALID MEASURE NO-CODE OOM PATCH PENDING STACK UNINIT bytes-of chk chk-eq-i chk-eq-s chk-rej chk-tier-bufs chk-until-patch hex-to-bytes le16 le32 make-ambp make-ambs-chunk make-amev make-identity-amdp rd16 rd32 sh-quote token-gt-u32-p)
+
+
+  ;; Protocol/ABI integer constants: turn states & error codes.
+  (def UNINIT () -> i64 0)
+
+  ;; Initialized with no bytecode loaded (AM_TURN_NO_CODE).
+  (def NO-CODE () -> i64 1)
+
+  ;; Ready for next event turn (AM_TURN_IDLE).
+  (def IDLE () -> i64 2)
+
+  ;; Awaiting host text measurements (AM_TURN_MEASURE).
+  (def MEASURE () -> i64 3)
+
+  ;; Patch ready for commit or abort (AM_TURN_PATCH).
+  (def PATCH () -> i64 4)
+
+  ;; Invalid argument or illegal state error (AM_ERR_INVALID).
+  (def INVALID () -> i64 -1)
+
+  ;; Call-stack overflow error (AM_ERR_STACK).
+  (def STACK () -> i64 -6)
+
+  ;; Out-of-memory error (AM_ERR_OOM).
+  (def OOM () -> i64 -7)
+
+  ;; Turn already pending error (AM_ERR_PENDING).
+  (def PENDING () -> i64 -16)
+
+  ;; Unacknowledged effects blocking turn error (AM_ERR_EFFECTS).
+  (def EFFECTS () -> i64 -17)
+
+  ;; Re-entrant transport busy error (AM_ERR_BUSY).
+  (def BUSY () -> i64 -21)
+
+  ;; Out-of-range u32 sentinel value (0xffffffff).
+  (def BAD-U32 () -> i64 4294967295)
+
+
+  ;; Forward assertion and binary helpers to shared slice_w_host_wire module.
+  (def chk ((c bool) (m str)) -> bool (w/chk c m))
+
+  ;; Assert exact integer equality.
+  (def chk-eq-i ((g i64) (wt i64) (m str)) -> bool (w/chk-eq-i g wt m))
+
+  ;; Assert exact string equality.
+  (def chk-eq-s ((g str) (wt str) (m str)) -> bool (w/chk-eq-s g wt m))
+
+  ;; Single-quote string for POSIX /bin/sh.
+  (def sh-quote ((x str)) -> str (w/sh-quote x))
+
+  ;; Build raw byte string from list of bytes.
+  (def bytes-of ((xs (list i64))) -> str (w/bytes-of xs))
+
+  ;; Encode LE u16/u32/u64 and read LE u16/u32 / decode hex via shared module.
+  (def le16 ((v i64)) -> str (w/le16 v))
+
+  ;; Encode LE u32.
+  (def le32 ((v i64)) -> str (w/le32 v))
+
+  ;; Encode LE u64.
+  (def- le64 ((v i64)) -> str (w/le64 v))
+
+  ;; Read LE u16.
+  (def rd16 ((b str) (o i64)) -> i64 (w/rd16 b o))
+
+  ;; Read LE u32.
+  (def rd32 ((b str) (o i64)) -> i64 (w/rd32 b o))
+
+  ;; Decode hex string to raw bytes.
+  (def hex-to-bytes ((h str)) -> str (w/hex-to-bytes h))
+
+
+  ;; Assert a rejection entry returned exact error code want and preserved Wasm state snapshot.
+  (def chk-rej ((r any) (want i64) (label str)) -> bool
+    (chk-eq-i (j/jget-int r "rc" 0) want label)
+    (chk (j/jget-bool r "same" nil) (cat label " mutated Wasm state")))
+
+
+  ;; Assert until_patch result satisfied all PATCH_PENDING invariants and return raw AMBP bytes.
+  (def chk-until-patch ((up any) (label str)) -> str
+    (let* ((o (j/jget-map up "out" (map))) (bs (hex-to-bytes (j/jget-str up "patchHex" ""))))
+      (chk-eq-i (j/jget-int up "st" 0) 2 (cat label " status == 2"))
+      (chk-eq-i (j/jget-int o "status" 0) 2 (cat label " out.status == 2"))
+      (chk-eq-i (j/jget-int o "flags" 0) 1 (cat label " out.flags == 1"))
+      (chk (token-gt-u32-p (j/jget-str o "token" "")) (cat label " token > u32"))
+      (chk-eq-i (j/jget-int up "ts" -1) (PATCH) (cat label " ts == PATCH"))
+      (chk-eq-s (sub bs 0 4) "AMBP" (cat label " AMBP magic"))
+      (chk-eq-i (rd16 bs 4) 1 (cat label " AMBP version == 1"))
+      bs))
+
+
+  ;; Assert BC/AMEV/AMMR staging buffers for a tier are in-bounds and mutually non-overlapping.
+  (def chk-tier-bufs ((st any) (want-bc i64) (label str)) -> bool
+    (let* ((mem (j/jget-int st "mem" 0)) (ps (j/jget-vec st "ptrs" (vec))) (cs (j/jget-vec st "caps" (vec)))
+           (p0 (at ps 0)) (c0 (at cs 0)) (p1 (at ps 1)) (c1 (at cs 1)) (p2 (at ps 2)) (c2 (at cs 2)))
+      (chk-eq-i c0 want-bc (cat label " BC cap"))
+      (chk (and (fx> p0 0) (fx> c0 0) (fx<= (fx+ p0 c0) mem) (fx> p1 0) (fx> c1 0) (fx<= (fx+ p1 c1) mem)
+                (fx> p2 0) (fx> c2 0) (fx<= (fx+ p2 c2) mem)) (cat label " buffer bounds"))
+      (chk (and (or (fx<= (fx+ p0 c0) p1) (fx<= (fx+ p1 c1) p0))
+                (or (fx<= (fx+ p0 c0) p2) (fx<= (fx+ p2 c2) p0))
+                (or (fx<= (fx+ p1 c1) p2) (fx<= (fx+ p2 c2) p1))) (cat label " non-overlap"))))
+
+
+  ;; Parse BigInt decimal token string "<digits>n" and verify > 0xffffffff.
+  (def token-gt-u32-p ((tok-s str)) -> bool
+    (let* ((n (len tok-s)) (ds (if (and (fx> n 1) (s/ends-with tok-s "n")) (sub tok-s 0 (fx- n 1)) tok-s)))
+      (> (int ds) 4294967295)))
+
+
+  ;; Construct an AMEV batch (empty when kind=0, 64B viewport/event when kind!=0).
+  (def make-amev ((kind i64) (ve i64) (fs i64) (flags i64) (gen i64)
+                   (node-id i64) (handler i64) (arg0 i64) (arg3 i64) (str-pl str)) -> str
+    (let ((hdr (cat "AMEV" (le16 1) (le16 flags) (le32 ve) (le32 fs) (le32 (if (fx= kind 0) 0 1)))))
+      (if (fx= kind 0) hdr
+        (cat hdr (bytes-of (list kind 0)) (le16 (len str-pl)) (le32 node-id) (le32 handler) (le32 0)
+             (le64 (if (fx= kind 1) 16 arg0)) (le32 (if (fx= kind 1) 5000 0)) (le32 (if (fx= kind 1) 10000 0))
+             (le32 (if (fx= kind 1) 0 arg3)) (le32 0) (le32 (if (fx= kind 1) gen 0)) str-pl))))
+
+
+  ;; Construct a 20-byte empty AMBP header packet.
+  (def make-ambp ((flags i64) (epoch i64) (seq i64)) -> str
+    (cat "AMBP" (le16 1) (le16 flags) (le32 epoch) (le32 seq) (le32 0)))
+
+
+  ;; Construct an AMBS v2 chunk envelope wrapping payload bytes.
+  (def make-ambs-chunk ((flags i64) (epoch i64) (seq i64) (idx i64) (total i64) (payload str)) -> str
+    (cat "AMBS" (le16 2) (le16 flags) (le32 epoch) (le32 seq) (le16 idx) (le16 total) (le32 0) (le32 (len payload)) payload))
+
+
+  ;; Construct an 84-byte identity AMDP delta for counter AMBC bytes.
+  (def make-identity-amdp ((counter str) (flip-byte bool)) -> str
+    (let* ((hash (sub counter (fx- (len counter) 32) (len counter)))
+           (body (cat "AMDP" (le16 1) (le16 0) hash hash (s/repeat (bytes-byte 0) 12))))
+      (if flip-byte (cat (sub body 0 50) (bytes-byte (fxxor (byte body 50) 1)) (sub body 51 (len body))) body)))
+)

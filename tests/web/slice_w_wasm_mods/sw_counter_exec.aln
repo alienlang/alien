@@ -1,0 +1,184 @@
+;;; tests/web/slice_w_wasm_mods/sw_counter_exec.aln -- Slice W Wasm ABI checks for tests/web/slice_w_wasm_test.aln.
+
+(module slice_w_wasm_mods.sw_counter_exec
+  (import sjson :as j)
+  (import slice_w_wasm_mods.sw_counter_cmds :only (c-call c-stage chk-empty-out illegal-specs run-shim spec-cmds verify-rejects))
+  (import slice_w_wasm_mods.sw_kit :only (BAD-U32 IDLE INVALID MEASURE NO-CODE PATCH UNINIT chk chk-eq-i chk-rej chk-tier-bufs chk-until-patch make-amev rd16 rd32 token-gt-u32-p))
+  (export exercise-counter)
+
+
+  ;; Exercise full counter ABI state machine (UNINIT -> NO_CODE -> IDLE -> MEASURE -> PATCH -> IDLE + stale + dev hot_reload).
+  ;; Returns first AMBP patch raw bytes.
+  (def exercise-counter ((node-bin str) (wasm-path str) (counter str) (dev bool) (profile i64)) -> str !exec
+    (let* ((b (BAD-U32))
+           (ill-uninit (illegal-specs (UNINIT) dev))
+           (ill-nocode (illegal-specs (NO-CODE) dev))
+           (ill-idle (illegal-specs (IDLE) dev))
+           (ill-meas (illegal-specs (MEASURE) dev))
+           (ill-patch (illegal-specs (PATCH) dev))
+           (ev-hole (make-amev 10 0 0 0 1 0 0 0 0 ""))
+           (ev-vp (make-amev 1 0 0 0 1 0 0 0 0 ""))
+           (ev-stale (make-amev 0 0 0 0 1 0 0 0 0 ""))
+           (c1 (append
+                 (list (cat "{\"op\":\"inst\",\"path\":" (j/encode wasm-path) "}")
+                       "{\"op\":\"state\"}"
+                       (c-call "init" (vec b 0 0) t)
+                       (c-call "init" (vec 3 0 0) t)
+                       (c-call "init" (vec 258 0 0) t)
+                       (c-call "init" (vec profile 0 b) t))
+                 (append (spec-cmds ill-uninit nil)
+                   (append
+                     (list (c-call "init" (vec profile 0 0) nil)
+                           "{\"op\":\"state\"}"
+                           (c-call "load_bytecode" (vec 0) nil)
+                           "{\"op\":\"state\"}"
+                           (c-call "load_bytecode" (vec "$CAP0_1") t))
+                     (append (spec-cmds ill-nocode nil)
+                       (append
+                         (list (c-stage 0 counter)
+                               (c-call "load_bytecode" (vec (len counter)) nil)
+                               "{\"op\":\"state\"}"
+                               (c-call "step" (vec 0) nil)
+                               "{\"op\":\"state\"}"
+                               (c-stage 1 ev-hole)
+                               (c-call "step" (vec (len ev-hole)) nil)
+                               "{\"op\":\"state\"}"
+                               (c-call "emit_recovery_reset" (vec) t)
+                               (c-call "step" (vec "$CAP1_1") t))
+                         (append (spec-cmds ill-idle nil)
+                           (append
+                             (list (c-stage 1 ev-vp)
+                                   (c-call "step" (vec (len ev-vp)) nil)
+                                   "{\"op\":\"state\"}")
+                             (append (spec-cmds ill-meas nil)
+                               (append
+                                 (list "{\"op\":\"measure_reply\",\"save\":true}"
+                                       (c-call "abort" (vec "$TOK" b) t)
+                                       (c-call "provide_measures" (vec "$TOK_LO" b) t)
+                                       (c-call "provide_measures" (vec "$TOK" "$CAP2_1") t)
+                                       (c-call "provide_measures" (vec "$TOK" 0) nil)
+                                       "{\"op\":\"state\"}"
+                                       "{\"op\":\"measure_reply\",\"corruptMeta0\":true}"
+                                       (c-call "provide_measures" (vec "$TOK" "$MEAS_LEN") nil)
+                                       "{\"op\":\"state\"}"
+                                       "{\"op\":\"measure_reply\",\"corruptMeta0\":false}"
+                                       (c-call "provide_measures" (vec "$TOK" "$MEAS_LEN") nil)
+                                       (cat "{\"op\":\"until_patch\",\"status\":\"$LAST\",\"prof\":" (str profile) "}"))
+                                 (append (spec-cmds ill-patch nil)
+                                   (append
+                                     (list (c-call "commit" (vec "$TOK_LO") t)
+                                           (c-call "abort" (vec "$TOK_FLIP" 1) t)
+                                           (c-call "abort" (vec "$TOK" b) t)
+                                           (c-call "commit" (vec "$TOK") nil)
+                                           "{\"op\":\"state\"}"
+                                           (c-call "commit" (vec "$TOK") t)
+                                           (c-call "read_effects" (vec) nil)
+                                           "{\"op\":\"state\"}"
+                                           (c-stage 1 ev-stale)
+                                           (c-call "step" (vec (len ev-stale)) nil)
+                                           (cat "{\"op\":\"until_patch\",\"status\":\"$LAST\",\"prof\":" (str profile) "}")
+                                           (c-call "commit" (vec "$TOK") nil)
+                                           "{\"op\":\"state\"}"
+                                           (c-stage 1 ev-stale)
+                                           (c-call "step" (vec (len ev-stale)) nil)
+                                           "{\"op\":\"state\"}"
+                                           (c-call "emit_recovery_reset" (vec) nil)
+                                           (cat "{\"op\":\"until_patch\",\"status\":\"$LAST\",\"prof\":" (str profile) "}")
+                                           (c-call "abort" (vec "$TOK" 2) nil)
+                                           "{\"op\":\"state\"}")
+                                     (if dev
+                                       (list (c-call "hot_reload" (vec "$CAP0_1" 0) t)
+                                             (c-call "hot_reload" (vec (len counter) "$CAP1_1") t)
+                                             (c-call "hot_reload" (vec 0 0) nil)
+                                             "{\"op\":\"state\"}"
+                                             (c-stage 0 counter)
+                                             (c-call "hot_reload" (vec (len counter) 0) nil)
+                                             (cat "{\"op\":\"until_patch\",\"status\":\"$LAST\",\"prof\":" (str profile) "}")
+                                             (c-call "commit" (vec "$TOK") nil)
+                                             "{\"op\":\"state\"}")
+                                       nil)))))))))))))
+           (res (run-shim node-bin c1)))
+      (verify-counter-res res dev ill-uninit ill-nocode ill-idle ill-meas ill-patch)))
+
+
+  ;; Assert all state-machine transitions and illegal-call rejections for exercise-counter; returns first AMBP bytes.
+  (def- verify-counter-res ((res (vec any)) (dev bool) (ill-uninit (list (pair str i64)))
+                            (ill-nocode (list (pair str i64))) (ill-idle (list (pair str i64)))
+                            (ill-meas (list (pair str i64))) (ill-patch (list (pair str i64)))) -> str
+    (let* ((_ (chk-eq-i (j/jget-int (at res 1) "ts" -1) (UNINIT) "turn_state UNINIT"))
+           (_ (chk-rej (at res 2) (INVALID) "init bad prof"))
+           (_ (chk-rej (at res 3) (INVALID) "init UI+1"))
+           (_ (chk-rej (at res 4) (INVALID) "init UI+256"))
+           (_ (chk-rej (at res 5) (INVALID) "init bad tier"))
+           (i1 (verify-rejects ill-uninit res 6 "UNINIT"))
+           (_ (chk-eq-i (j/jget-int (at res i1) "rc" -1) 0 "init ok"))
+           (st1 (at res (fx+ i1 1)))
+           (_ (chk-eq-i (j/jget-int st1 "mem" 0) (fx* (if dev 23 22) 65536) "tier0 pages"))
+           (_ (chk-tier-bufs st1 32768 "counter tier0"))
+           (_ (chk-eq-i (j/jget-int st1 "ts" -1) (NO-CODE) "NO_CODE"))
+           (_ (chk (fx< (j/jget-int (at res (fx+ i1 2)) "rc" 0) 0) "load_bytecode(0) < 0"))
+           (_ (chk-rej (at res (fx+ i1 4)) (INVALID) "load_bytecode cap+1"))
+           (i2 (verify-rejects ill-nocode res (fx+ i1 5) "NO_CODE"))
+           (_ (chk-eq-i (j/jget-int (at res (fx+ i2 1)) "rc" -1) 0 "load counter"))
+           (_ (chk-eq-i (j/jget-int (at res (fx+ i2 2)) "ts" -1) (IDLE) "IDLE"))
+           (_ (chk-eq-i (j/jget-int (at res (fx+ i2 3)) "rc" 0) (INVALID) "step(0)"))
+           (_ (chk-empty-out (j/jget-map (at res (fx+ i2 4)) "out" (map)) (INVALID) "step(0) out"))
+           (_ (chk-eq-i (j/jget-int (at res (fx+ i2 6)) "rc" 0) (INVALID) "hole 10"))
+           (_ (chk-rej (at res (fx+ i2 8)) (INVALID) "recovery pre-tree"))
+           (_ (chk-rej (at res (fx+ i2 9)) (INVALID) "step cap+1"))
+           (i3 (verify-rejects ill-idle res (fx+ i2 10) "IDLE"))
+           (_ (chk-eq-i (j/jget-int (at res (fx+ i3 1)) "rc" 0) 1 "vp step -> MEASURE"))
+           (stm (at res (fx+ i3 2)))
+           (_ (chk-eq-i (j/jget-int stm "ts" -1) (MEASURE) "MEASURE"))
+           (_ (chk-eq-i (j/jget-int (j/jget-map stm "out" (map)) "flags" 0) 2 "measure flags=2"))
+           (_ (chk (token-gt-u32-p (j/jget-str (j/jget-map stm "out" (map)) "token" "")) "measure token > u32"))
+           (i4 (verify-rejects ill-meas res (fx+ i3 3) "MEASURE"))
+           (_ (chk-rej (at res (fx+ i4 1)) (INVALID) "meas abort bad reason"))
+           (_ (chk-rej (at res (fx+ i4 2)) (INVALID) "meas provide trunc token"))
+           (_ (chk-rej (at res (fx+ i4 3)) (INVALID) "meas provide over-cap"))
+           (_ (chk-eq-i (j/jget-int (at res (fx+ i4 4)) "rc" 0) (INVALID) "provide_measures(0)"))
+           (_ (chk-eq-i (j/jget-int (at res (fx+ i4 7)) "rc" 0) -15 "corrupt meta0 -> -15"))
+           (first-bytes (chk-until-patch (at res (fx+ i4 11)) "first patch"))
+           (_ (chk-eq-i (rd16 first-bytes 6) 1 "FULL_RESET flag"))
+           (i5 (verify-rejects ill-patch res (fx+ i4 12) "PATCH"))
+           (_ (chk-rej (at res i5) (INVALID) "patch commit $TOK_LO"))
+           (_ (chk-rej (at res (fx+ i5 1)) (INVALID) "patch abort $TOK_FLIP"))
+           (_ (chk-rej (at res (fx+ i5 2)) (INVALID) "patch abort bad reason"))
+           (_ (chk-eq-i (j/jget-int (at res (fx+ i5 3)) "rc" -1) 0 "commit first"))
+           (st-c1 (at res (fx+ i5 4)))
+           (_ (chk-eq-i (j/jget-int st-c1 "ts" -1) (IDLE) "ts IDLE after commit"))
+           (_ (chk-empty-out (j/jget-map st-c1 "out" (map)) 0 "out empty after commit"))
+           (_ (chk-eq-i (j/jget-int st-c1 "fs" -1) (rd32 first-bytes 12) "committed_frame_seq"))
+           (_ (chk-eq-i (j/jget-int st-c1 "ve" -1) (rd32 first-bytes 8) "committed_view_epoch"))
+           (_ (chk-rej (at res (fx+ i5 5)) (INVALID) "stale commit replay"))
+           (_ (chk-empty-out (j/jget-map (at res (fx+ i5 7)) "out" (map)) 0 "read_effects empty"))
+           (rec-bytes (chk-until-patch (at res (fx+ i5 10)) "stale recovery"))
+           (_ (chk-eq-i (rd16 rec-bytes 6) 1 "stale recovery FULL_RESET"))
+           (st-rec (at res (fx+ i5 12)))
+           (_ (chk-eq-i (j/jget-int st-rec "ts" -1) (IDLE) "ts IDLE after recovery commit"))
+           (_ (chk-empty-out (j/jget-map st-rec "out" (map)) 0 "out empty after recovery commit"))
+           (seq1 (j/jget-int st-rec "fs" -1))
+           (_ (chk-eq-i (j/jget-int (at res (fx+ i5 14)) "rc" -1) 0 "second stale noop"))
+           (_ (chk-eq-i (j/jget-int (at res (fx+ i5 15)) "fs" -1) seq1 "seq unchanged"))
+           (_ (chk-until-patch (at res (fx+ i5 17)) "emit_recovery_reset"))
+           (_ (chk-eq-i (j/jget-int (at res (fx+ i5 18)) "rc" -1) 0 "abort recovery"))
+           (st-ab (at res (fx+ i5 19)))
+           (_ (chk-eq-i (j/jget-int st-ab "ts" -1) (IDLE) "ts IDLE after abort"))
+           (_ (chk-eq-i (j/jget-int st-ab "fs" -1) seq1 "seq unchanged after abort")))
+      (if dev
+        (let* ((d0 (fx+ i5 20))
+               (ep0 (j/jget-int st-ab "ce" -1))
+               (up-hr (at res (fx+ d0 6)))
+               (st-hr (at res (fx+ d0 8))))
+          (chk-rej (at res d0) (INVALID) "hr bc cap+1")
+          (chk-rej (at res (fx+ d0 1)) (INVALID) "hr amev cap+1")
+          (chk (fx< (j/jget-int (at res (fx+ d0 2)) "rc" 0) 0) "hr(0,0) < 0")
+          (chk-eq-i (j/jget-int (at res (fx+ d0 3)) "ce" -1) ep0 "epoch unchanged after failed hot_reload")
+          (chk-until-patch up-hr "hot_reload patch")
+          (chk-eq-i (j/jget-int (j/jget-map up-hr "out" (map)) "meta1" -1) (fx+ ep0 1) "hr meta1 == epoch+1")
+          (chk-eq-i (j/jget-int st-hr "ts" -1) (IDLE) "ts IDLE after hr commit")
+          (chk-empty-out (j/jget-map st-hr "out" (map)) 0 "out empty after hr commit")
+          (chk-eq-i (j/jget-int st-hr "ce" -1) (fx+ ep0 1) "committed_code_epoch++")
+          first-bytes)
+        first-bytes)))
+)

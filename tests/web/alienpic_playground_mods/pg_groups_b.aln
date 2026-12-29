@@ -1,0 +1,157 @@
+;;; tests/web/alienpic_playground_mods/pg_groups_b.aln -- pure-Alien E2E scenario groups for tests/web/alienpic_playground_e2e_test.aln.
+
+(module alienpic_playground_mods.pg_groups_b
+  (import sjson :as j)
+  (import sh :as sh)
+  (import str :as s)
+  (import alienpic_playground_mods.pg_kit_json :only (chk decode-b64 decode-json f64-abs jeq-i jeq-s jf64-at jfalse jge-i jgt-i jhas-s jint-at jle-i jlt-i jmap-at jnull-p jpfx-s jrej-at jstr-at jtrue jvall-i jvec-at jvge jvhas jvlen rejected-ci vec-every-i))
+  (import alienpic_playground_mods.pg_macros :only (chk-json chk-json* jmap))
+  (export verify-group-11 verify-group-12)
+
+
+  ;; ---------------------------------------------------------------------------
+  ;; 8. Pure-Alien Assertions & Native Oracles for Groups 11 & 12 (ML & LLM)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Invoke native_oracle.aln --ml-parity on decoded pack, request JSON, and step(s) JSON; return decoded JSON map.
+  (def- run-ml-oracle-cmd ((ar str) (ldir str) (orac str) (td str) (stem str) (pack-b64 str) (req-json str) (steps-json str) (lbl str)) -> (map str any) (!io !fs !exec !try)
+    (let* ((pk-p (sh/path-join td (cat "pk_" stem ".alnm")))
+           (rq-p (sh/path-join td (cat "req_" stem ".json")))
+           (st-p (sh/path-join td (cat "step_" stem ".json")))
+           (_ (write-file pk-p (decode-b64 pack-b64 (cat lbl " base64 decode failed"))))
+           (_ (write-file rq-p req-json))
+           (_ (write-file st-p steps-json))
+           (r (sh/exec-cmd (list ar "--lib-dir" ldir orac "--ml-parity" pk-p rq-p st-p) ""))
+           (_ (chk (fx= (at r 0) 0) (cat lbl " native oracle failed: " (at r 2)))))
+      (decode-json (s/trim (at r 1)) (cat lbl " JSON parse failed"))))
+
+
+  ;; Loop over 4 single-step Gate B cases invoking native_oracle.aln --ml-parity.
+  (def- run-gate-b-loop ((ar str) (ldir str) (orac str) (td str) (cases (vec any)) (i i64) (ms f64) (ma f64)) -> (pair f64 f64) (!io !fs !exec !try)
+    (if (fx>= i (len cases)) (cons ms ma)
+      (let* ((c (at cases i)) (tag (jstr-at c "tag")) (opt (jstr-at c "opt"))
+             (_ (chk-json c (cat "Gate B Wasm step failed: " tag) (:t "initOk" "stepOk")))
+             (o (run-ml-oracle-cmd ar ldir orac td tag (jstr-at c "pack_b64")
+                  (j/encode (jmap-at c "req")) (j/encode (jmap-at c "step")) (cat "Gate B (" tag ")")))
+             (ld (jf64-at o "max_loss_diff" 1.0)) (wd (jf64-at o "max_weight_diff" 1.0)))
+        (chk (and (jtrue o "ok") (f64< ld 1e-6) (f64< wd (jf64-at c "wTol" 1e-6)))
+             (cat "Gate B " tag " parity drift: loss=" (str ld) " w=" (str wd)))
+        (run-gate-b-loop ar ldir orac td cases (fx+ i 1)
+          (if (and (equal opt "sgd") (f64> wd ms)) wd ms)
+          (if (and (not (equal opt "sgd")) (f64> wd ma)) wd ma)))))
+
+
+  ;; Run native_oracle.aln --ml-parity on all 4 Gate B single-step cases + 3-step stateful AdamW.
+  (def- run-gate-b-native ((root str) (gate-b (vec any)) (multi (map str any))) -> (pair f64 f64) (!io !fs !fs-ro !exec !try)
+    (let ((ar (sh/path-join root "build/alien-run")) (orac (sh/path-join root "examples/alienpic/playground/native_oracle.aln"))
+          (ldir (sh/path-join root "lib")))
+      (if (not (and (sh/file-p ar) (sh/file-p orac)))
+        (progn (print "[SKIP] Gate B native ML parity: build/alien-run not found") (cons 0.0 0.0))
+        (sh/with-temp-dir "alienpic-gateb"
+          (lambda ((td str)) -> (pair f64 f64)
+            (let* ((acc (run-gate-b-loop ar ldir orac td gate-b 0 0.0 0.0))
+                   (mo (run-ml-oracle-cmd ar ldir orac td "multi" (jstr-at multi "pack_b64")
+                         (j/encode (jmap-at multi "req")) (j/encode (jvec-at multi "steps")) "Gate B 3-step"))
+                   (ml (jf64-at mo "max_loss_diff" 1.0)) (mw (jf64-at mo "max_weight_diff" 1.0)))
+              (chk (and (jtrue mo "ok") (jeq-i mo "steps" 3) (f64< ml 1e-6) (f64< mw 5e-4))
+                   (cat "Stateful 3-step AdamW parity failed: loss=" (str ml) " w=" (str mw)))
+              (cons (car acc) (if (f64> mw (cdr acc)) mw (cdr acc)))))))))
+
+
+  ;; Verify Group 11 Alien-ML RecSys checks including Gate B native parity.
+  (def verify-group-11 ((root str) (r (map str any)) (parity (map str any))) -> bool (!io !fs !fs-ro !exec !try)
+    (let* ((se (jmap-at r "sealedEval"))
+           (e-auc (jf64-at se "eng_auc" 0.0)) (be-auc (jf64-at se "base_eng_auc" 1.0))
+           (v-auc (jf64-at se "vir_auc" 0.0)) (bv-auc (jf64-at se "base_vir_auc" 1.0))
+           (cfgs (jvec-at r "cfgChecks")) (multi (jmap-at r "multi")) (msteps (jvec-at multi "steps"))
+           (got-sc (jvec-at (jmap-at r "scLive") "scores")) (exp-sc (jvec-at parity "expected_scores")))
+      (chk-json* r
+        ("Sealed ALNM1 / AUC baseline check failed"
+         (:t "validRec" "sealedSplitOk") (:f "badAlnmOk" "sealedValOk") (:sub "sealedEval" (:t "ok"))
+         (:expr (f64> e-auc (f64+ be-auc 0.05)) (f64> v-auc (f64+ bv-auc 0.05))))
+        ("Embargo split or exact 480-row starter split failed"
+         (:t "mlSplitOk" "mlSplit480Ok") (:eq-i "mlSplit480TrainLen" 480)
+         (:expr (fx< (fx+ (jint-at r "mlTrainLen") (jint-at r "mlValLen")) (jint-at r "mlTotal"))))
+        ("ML config parsing or non-finite/bad-post fail-closed checks failed"
+         (:f "badEvalOk" "badTrainOk" "badScore1" "badScore2")
+         (:expr (jtrue (at cfgs 0) "ok") (jfalse (at cfgs 1) "ok") (jtrue (at cfgs 2) "ok")
+                (f64< (f64-abs (f64- (jf64-at (at cfgs 2) "lr" 0.0) 0.001)) 1e-9)
+                (jtrue (at cfgs 3) "ok") (jfalse (at cfgs 4) "ok") (jfalse (at cfgs 5) "ok") (jtrue (at cfgs 6) "ok")))
+        ("Box-Muller sanity or linear browser AdamW step failed"
+         (:t "initBoxOk" "initLinOk" "trStepOk") (:gt-i "negOdd" 200 "posOdd" 200)
+         (:expr (f64< (f64-abs (jf64-at r "meanAll" 1.0)) (f64* 0.25 (jf64-at r "stdAll" 0.0)))
+                (f64> (jf64-at r "trEngLoss" 0.0) 0.0))))
+      (chk-json multi "Stateful 3-step AdamW Wasm step sequence failed" (:t "initOk")
+        (:expr (jtrue (at msteps 0) "ok") (jeq-i (at msteps 0) "step" 1) (fx> (len (jstr-at (at msteps 0) "opt_state_b64")) 20)
+               (jtrue (at msteps 1) "ok") (jeq-i (at msteps 1) "step" 2) (jtrue (at msteps 2) "ok") (jeq-i (at msteps 2) "step" 3)))
+      (let ((gb (run-gate-b-native root (jvec-at r "gateB") multi)))
+        (chk-json r "ML M20/M21/M22/L2 negative & boundary regressions failed"
+          (:sub "negMl" (:t "bigPriorsOk" "goodMetaRewriteOk")
+            (:f "badPriors1" "badPriors2" "nonBin" "badOptSt" "logitOvf" "negSgd" "bigSgd" "oobFeat" "badInDimOk" "badMaskOk")))
+        (chk-json r "10-candidate feature parity or candidates=1 canonical caption_len failed"
+          (:t "prefChk" "candsOk") (:ge-i "candsLen" 20) (:gt-i "candsNow" 0) (:sub "scLive" (:t "ok"))
+          (:expr (vec-every-i exp-sc 0
+                   (lambda ((i i64) (ev any)) -> bool
+                     (chk (f64< (f64-abs (f64- (jf64-at (at got-sc i) "score" -999.0) (jf64-at ev "score" 999.0))) 1e-5)
+                          (cat "Feature parity drift at post #" (str i)))))
+                 (vec-every-i (jvec-at r "candsSample") 0
+                   (lambda ((_i i64) (p any)) -> bool
+                     (chk (and (f64> (jf64-at p "pop" 0.0) 0.0) (fx< (j/jget-int p "clen" 99999) (jint-at p "capLen")))
+                          "candidates=1 author_pop / canonical caption_len invariant failed")))))
+        (print (cat "[PASS] 11. Alien-ML RecSys (sealed eng_auc=" (str e-auc) " vs " (str be-auc)
+                    ", vir_auc=" (str v-auc) " vs " (str bv-auc)
+                    ", Gate B sgd=" (str (car gb)) " adamw=" (str (cdr gb)) " + parity)"))
+        t)))
+
+
+  ;; Check that every expected key/value in exp-args matches parsed JSON map p.
+  (def- ood-args-match ((p (map str any)) (exp-args (map str any)) (ks (list str))) -> bool
+    (if (null ks) t
+      (let ((k (car ks)))
+        (if (and (has p k) (equal (j/encode (get p k)) (j/encode (get exp-args k))))
+          (ood-args-match p exp-args (cdr ks)) nil))))
+
+
+  ;; Score 30-prompt OOD benchmark (paraphrases vs abstentions); returns (p-hit . a-hit).
+  (def- score-ood-loop ((tcs (vec any)) (res (vec any)) (i i64) (ph i64) (ah i64)) -> (pair i64 i64)
+    (if (fx>= i (len tcs)) (cons ph ah)
+      (let* ((tc (at tcs i)) (gr (at res i))
+             (exp-tool (jstr-at tc "expected_tool")) (exp-args (jmap-at tc "expected_args"))
+             (dec (j/decode (s/trim (jstr-at gr "text"))))
+             (ok (and (jeq-s gr "status" "complete") (eq (car dec) 'ok) (mapp (cdr dec))
+                      (jeq-s (cdr dec) "tool" exp-tool) (ood-args-match (cdr dec) exp-args (map-keys exp-args)))))
+        (if (equal exp-tool "unknown")
+          (score-ood-loop tcs res (fx+ i 1) ph (if ok (fx+ ah 1) ah))
+          (score-ood-loop tcs res (fx+ i 1) (if ok (fx+ ph 1) ph) ah)))))
+
+
+  ;; Verify Group 12 Mini-GPT Gate A native parity, 30-prompt OOD gate, & Confirm token security.
+  (def verify-group-12 ((root str) (dist str) (packs (map str any)) (r (map str any)) (ood-tcs (vec any))) -> bool (!io !fs !fs-ro !exec !try)
+    (let* ((ga (jmap-at r "gateAEval")) (logits (jvec-at ga "logits"))
+           (_ (chk-json r "LLM pack validation or Gate A eval shape failed"
+                (:t "validLlm") (:f "badLlmOk") (:sub "gateAEval" (:t "ok") (:eq-i "positions" 16))
+                (:expr (fx= (len logits) (fx* 16 (jint-at ga "vocab_size"))))))
+           (ar (sh/path-join root "build/alien-run")) (orac (sh/path-join root "examples/alienpic/playground/native_oracle.aln"))
+           (_ (chk (and (sh/file-p ar) (sh/file-p orac)) "Gate A native oracle requires build/alien-run and native_oracle.aln"))
+           (llm-pk (sh/path-join (sh/path-join dist "packs") (jstr-at (jmap-at packs "alienpic_agent_llm_q8") "file")))
+           (tids (vec 85 58 32 115 104 111 119 32 101 117 114 111 112 97 32 112))
+           (mad (sh/with-temp-dir "alienpic-gatea"
+                  (lambda ((td str)) -> f64
+                    (let* ((jp (sh/path-join td "wasm_logits.json"))
+                           (_ (write-file jp (j/encode (jmap "token_ids" tids "logits" logits))))
+                           (gr (sh/exec-cmd (list ar "--lib-dir" (sh/path-join root "lib") orac "--llm-parity" llm-pk jp) ""))
+                           (_ (chk (fx= (at gr 0) 0) (cat "Gate A native oracle failed: " (at gr 2))))
+                           (go (decode-json (s/trim (at gr 1)) "Gate A JSON parse failed"))
+                           (diff (jf64-at go "max_abs_diff" 1.0)))
+                      (chk (and (jtrue go "ok") (f64< diff 1e-4)) (cat "Gate A cross-target KV-cache parity failed: " (str diff)))
+                      diff))))
+           (ood (score-ood-loop ood-tcs (jvec-at r "oodRes") 0 0 0)))
+      (chk (fx>= (car ood) 17) (cat "OOD paraphrase gate failed: " (str (car ood)) "/20"))
+      (chk (fx>= (cdr ood) 9) (cat "OOD abstention gate failed: " (str (cdr ood)) "/10"))
+      (chk-json r "Agentic Confirm token security checks failed"
+        (:t "vLikeOk" "tokOk" "execOk") (:f "vTruncOk" "vDropOk" "tokTamp" "tokGen" "tokRep" "execStaleOk")
+        (:eq-s "vLikeKind" "mutating") (:eq-i "execStatus" 200))
+      (print (cat "[PASS] 12. Mini-GPT Agentic LLM (Gate A=" (str mad) ", OOD=" (str (car ood)) "/20 paraphrases + "
+                  (str (cdr ood)) "/10 abstentions, Confirm token security)"))
+      t))
+)

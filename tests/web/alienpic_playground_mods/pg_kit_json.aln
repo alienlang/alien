@@ -1,0 +1,199 @@
+;;; tests/web/alienpic_playground_mods/pg_kit_json.aln -- pure-Alien E2E scenario groups for tests/web/alienpic_playground_e2e_test.aln.
+
+(module alienpic_playground_mods.pg_kit_json
+  (import base64 :as b64)
+  (import result :as res)
+  (import sjson :as j)
+  (import sh :as sh)
+  (import str :as s)
+  (export chk contains-any decode-b64 decode-json f64-abs find-root jeq-i jeq-s jf64-at jfalse jge-i jgt-i jhas-s jint-at jle-i jlt-i jmap-at jnull-p jpfx-s jrej-at jstr-at jtrue jvall-i jvec-at jvge jvhas jvlen rejected-ci sql-has-rank-over-p sql-has-with-p str-has-p to-jvec vec-every-i vec-pluck-str)
+
+
+  ;; ---------------------------------------------------------------------------
+  ;; 1. Core String, JSON, Collection & Wasm Binary Helpers
+  ;; ---------------------------------------------------------------------------
+
+  ;; True when byte c is an ASCII identifier byte [A-Za-z0-9_].
+  (def- alnum-byte-p ((c i64)) -> bool
+    (or (and (fx>= c 48) (fx<= c 57)) (and (fx>= c 65) (fx<= c 90)) (and (fx>= c 97) (fx<= c 122)) (fx= c 95)))
+
+
+  ;; Skip ASCII whitespace starting at i in s.
+  (def- skip-ws-at ((s str) (i i64)) -> i64
+    (if (fx>= i (len s)) i
+      (let ((c (byte s i)))
+        (if (or (fx= c 32) (fx= c 9) (fx= c 10) (fx= c 13)) (skip-ws-at s (fx+ i 1)) i))))
+
+
+  ;; True when string s matches SQL word boundary WITH\b (case-insensitive).
+  (def sql-has-with-p ((s str) (pos i64)) -> bool
+    (let* ((lo (string-downcase s)) (p (string-find lo "with" pos)))
+      (if (fx< p 0) nil
+        (let ((end (fx+ p 4)))
+          (if (and (or (fx= p 0) (not (alnum-byte-p (byte lo (fx- p 1)))))
+                   (or (fx>= end (len lo)) (not (alnum-byte-p (byte lo end)))))
+            t (sql-has-with-p lo (fx+ p 1)))))))
+
+
+  ;; True when string s matches RANK()\s+OVER (case-insensitive).
+  (def sql-has-rank-over-p ((s str) (pos i64)) -> bool
+    (let* ((lo (string-downcase s)) (p (string-find lo "rank()" pos)))
+      (if (fx< p 0) nil
+        (let* ((after (fx+ p 6)) (q (skip-ws-at lo after)))
+          (if (and (fx> q after) (string-eq-at lo q "over")) t (sql-has-rank-over-p lo (fx+ p 1)))))))
+
+
+  ;; Raise a descriptive error when ok is false.
+  (def chk ((ok bool) (msg str)) -> bool (if ok t (error (cat "[FAIL] " msg))))
+
+
+  ;; Return the absolute value of finite f64 x.
+  (def f64-abs ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
+
+
+  ;; Local wrapper around str/contains for hygienic macro expansions.
+  (def str-has-p ((hay str) (needle str)) -> bool (s/contains hay needle))
+
+
+  ;; Decode strict RFC 8259 JSON string or raise with msg.
+  (def decode-json ((raw str) (msg str)) -> any
+    (let ((r (j/decode raw))) (if (eq (car r) 'ok) (cdr r) (error (cat "[FAIL] " msg ": " (str (cdr r)))))))
+
+
+  ;; Decode canonical base64 string or raise with msg.
+  (def decode-b64 ((s str) (msg str)) -> str
+    (let ((r (b64/base64-decode s))) (if (res/ok-p r) (res/ok-val r) (error (cat "[FAIL] " msg)))))
+
+
+  ;; Fill mutable vector v starting at index i from list xs in O(N).
+  (def- fill-jvec ((xs (list any)) (i i64) (v (!vec any))) -> (vec any)
+    (if (null xs) v (fill-jvec (cdr xs) (fx+ i 1) (put v i (car xs)))))
+
+
+  ;; Convert list xs to a JSON-encodable vector in O(N).
+  (def to-jvec ((xs (list any))) -> (vec any)
+    (if (null xs) (vec) (fill-jvec xs 0 (vec-make (len xs) nil))))
+
+
+  ;; Return nested JSON map at key k in m, or empty map when absent.
+  (def jmap-at ((m (map str any)) (k str)) -> (map str any) (j/jget-map m k (map)))
+
+
+  ;; Return nested JSON vector at key k in m, or empty vector when absent.
+  (def jvec-at ((m (map str any)) (k str)) -> (vec any) (j/jget-vec m k (vec)))
+
+
+  ;; Return JSON string at key k in m, or empty string when absent.
+  (def jstr-at ((m (map str any)) (k str)) -> str (j/jget-str m k ""))
+
+
+  ;; Return JSON exact integer at key k in m, or 0 when absent.
+  (def jint-at ((m (map str any)) (k str)) -> i64 (j/jget-int m k 0))
+
+
+  ;; Return finite JSON f64 at key k in m, or default d when absent.
+  (def jf64-at ((m (map str any)) (k str) (d f64)) -> f64 (j/jget-f64 m k d))
+
+
+  ;; True when JSON map m has key k with strict JSON boolean true.
+  (def jtrue ((m (map str any)) (k str)) -> bool (and (mapp m) (has m k) (eq (get m k) '__sjson_true)))
+
+
+  ;; True when JSON map m has key k with strict JSON boolean false.
+  (def jfalse ((m (map str any)) (k str)) -> bool (and (mapp m) (has m k) (eq (get m k) '__sjson_false)))
+
+
+  ;; True when JSON map m has key k with strict JSON null.
+  (def jnull-p ((m (map str any)) (k str)) -> bool (and (mapp m) (has m k) (j/json-null-p (get m k))))
+
+
+  ;; True when JSON map m has exact integer at key k equal to w.
+  (def jeq-i ((m (map str any)) (k str) (w i64)) -> bool (and (mapp m) (has m k) (numberp (get m k)) (fx= (int (get m k)) w)))
+
+
+  ;; True when JSON map m has exact integer at key k >= lo.
+  (def jge-i ((m (map str any)) (k str) (lo i64)) -> bool (and (mapp m) (has m k) (numberp (get m k)) (fx>= (int (get m k)) lo)))
+
+
+  ;; True when JSON map m has exact integer at key k > lo.
+  (def jgt-i ((m (map str any)) (k str) (lo i64)) -> bool (and (mapp m) (has m k) (numberp (get m k)) (fx> (int (get m k)) lo)))
+
+
+  ;; True when JSON map m has exact integer at key k <= hi.
+  (def jle-i ((m (map str any)) (k str) (hi i64)) -> bool (and (mapp m) (has m k) (numberp (get m k)) (fx<= (int (get m k)) hi)))
+
+
+  ;; True when JSON map m has exact integer at key k < hi.
+  (def jlt-i ((m (map str any)) (k str) (hi i64)) -> bool (and (mapp m) (has m k) (numberp (get m k)) (fx< (int (get m k)) hi)))
+
+
+  ;; True when JSON map m has string at key k equal to w.
+  (def jeq-s ((m (map str any)) (k str) (w str)) -> bool (and (mapp m) (has m k) (stringp (get m k)) (equal (str (get m k)) w)))
+
+
+  ;; True when JSON string at key k in m contains substring sub.
+  (def jhas-s ((m (map str any)) (k str) (sub str)) -> bool (s/contains (jstr-at m k) sub))
+
+
+  ;; True when JSON string at key k in m starts with prefix pfx.
+  (def jpfx-s ((m (map str any)) (k str) (pfx str)) -> bool (s/starts-with (jstr-at m k) pfx))
+
+
+  ;; True when try-call/try-async result object rejected with error containing sub (case-insensitive).
+  (def rejected-ci ((obj (map str any)) (sub str)) -> bool
+    (and (jfalse obj "ok") (s/contains (string-downcase (jstr-at obj "err")) (string-downcase sub))))
+
+
+  ;; True when nested sub-map at key k in m rejected with error containing sub (case-insensitive).
+  (def jrej-at ((m (map str any)) (k str) (sub str)) -> bool (rejected-ci (jmap-at m k) sub))
+
+
+  ;; True when JSON vector at key k in m has exact length w.
+  (def jvlen ((m (map str any)) (k str) (w i64)) -> bool (fx= (len (jvec-at m k)) w))
+
+
+  ;; True when JSON vector at key k in m has length >= lo.
+  (def jvge ((m (map str any)) (k str) (lo i64)) -> bool (fx>= (len (jvec-at m k)) lo))
+
+
+  ;; True when every integer entry in JSON vector at key k in m equals w.
+  (def jvall-i ((m (map str any)) (k str) (w i64)) -> bool
+    (vec-every-i (jvec-at m k) 0 (lambda ((_i i64) (v any)) -> bool (fx= (int v) w))))
+
+
+  ;; True when JSON vector at key k in m contains every string in wants.
+  (def jvhas ((m (map str any)) (k str) (wants (list str))) -> bool (vec-has-all-str (jvec-at m k) wants))
+
+
+  ;; True when pred holds for every (index, element) in JSON vector xs in O(N).
+  (def vec-every-i ((xs (vec any)) (i i64) (pred (fn (i64 any) bool))) -> bool
+    (cond ((fx>= i (len xs)) t) ((pred i (at xs i)) (vec-every-i xs (fx+ i 1) pred)) (t nil)))
+
+
+  ;; True when JSON vector xs contains an entry equal to want.
+  (def- vec-has-str ((xs (vec any)) (want str) (i i64)) -> bool
+    (cond ((fx>= i (len xs)) nil) ((equal (str (at xs i)) want) t) (t (vec-has-str xs want (fx+ i 1)))))
+
+
+  ;; True when JSON vector xs contains every string in wants.
+  (def- vec-has-all-str ((xs (vec any)) (wants (list str))) -> bool
+    (cond ((null wants) t) ((vec-has-str xs (car wants) 0) (vec-has-all-str xs (cdr wants))) (t nil)))
+
+
+  ;; Collect string field key from every JSON map element in xs in O(N).
+  (def vec-pluck-str ((xs (vec any)) (key str) (i i64) (acc (list str))) -> (list str)
+    (if (fx>= i (len xs)) (reverse acc) (vec-pluck-str xs key (fx+ i 1) (cons (jstr-at (at xs i) key) acc))))
+
+
+  ;; True when string haystack contains any substring in needles.
+  (def contains-any ((hay str) (needles (list str))) -> bool
+    (cond ((null needles) nil) ((s/contains hay (car needles)) t) (t (contains-any hay (cdr needles)))))
+
+
+  ;; Locate Alien checkout root containing examples/alienpic/playground/native_oracle.aln.
+  (def find-root ((dir (? str))) -> (? str) !fs-ro
+    (cond
+      ((or (null dir) (equal dir "")) nil)
+      ((sh/file-p (sh/path-join dir "examples/alienpic/playground/native_oracle.aln")) dir)
+      (t (let ((p (sh/dirname dir))) (if (or (equal p dir) (equal p "")) nil (find-root p))))))
+)

@@ -1,0 +1,185 @@
+;;; tests/web/alienpic_playground_mods/pg_groups_c.aln -- pure-Alien E2E scenario groups for tests/web/alienpic_playground_e2e_test.aln.
+
+(module alienpic_playground_mods.pg_groups_c
+  (import sjson :as j)
+  (import sh :as sh)
+  (import str :as s)
+  (import alienpic_playground_mods.pg_groups_a :only (jrows-cell0))
+  (import alienpic_playground_mods.pg_kit_json :only (chk decode-json jeq-i jeq-s jfalse jge-i jgt-i jhas-s jint-at jle-i jlt-i jmap-at jnull-p jpfx-s jrej-at jstr-at jtrue jvall-i jvec-at jvge jvhas jvlen rejected-ci vec-every-i vec-pluck-str))
+  (import alienpic_playground_mods.pg_macros :only (chk-json chk-json*))
+  (export verify-group-16 verify-group-17 verify-groups-13-to-15)
+
+
+  ;; ---------------------------------------------------------------------------
+  ;; 9. Pure-Alien Assertions for Groups 13, 14, 15, 16, and 17
+  ;; ---------------------------------------------------------------------------
+
+  ;; Verify Groups 13, 14, and 15 results from dom_framed_os.
+  (def verify-groups-13-to-15 ((r (map str any))) -> bool !io
+    (let ((ro-chk (jvec-at r "roAqlChecks")) (prot (jvec-at r "protCrashes")))
+      (chk-json r "Group 13 SVG charts or framed read-only lockout failed"
+        (:eq-s "funnelTag" "SVG" "mlCurveTag" "SVG")
+        (:eq-i "framedWrites" 0 "fGet" 200 "fAqlRo" 200 "fLike" 403 "fIns" 403 "fInsCmt" 403 "fInsBytes" 403 "fSess" 403)
+        (:f "fSetBe" "fAgent") (:rej "fReset" "read-only" "fPackLoad" "read-only"))
+      (print "[PASS] 13. Alien brand SVGs, dual themes, SVG charts, Worker CSP & framed read-only lockout verified")
+      (chk-json* r
+        ("Group 14 OS boot, CAS VFS, or AI one-shot security failed"
+         (:sub "snap0" (:eq-i "boot_id" 1 "domCount" 10 "dbEpoch" 1) (:eq-s "dbState" "RUNNING" "aiState" "RUNNING") (:t "hasUi"))
+         (:eq-s "rightsFmt" "RW---G-- (35)") (:eq-i "likeExecStatus" 200)
+         (:t "uiStatOk" "casOk" "casReadHas" "likeExecOk" "draftExecOk") (:f "vfsTrav" "vfsEtcRo" "vfsPacksRo" "likeReplayOk")
+         (:sub "casConflict" (:f "ok") (:pfx-s "error" "ERR_CAS")) (:sub "aiSec" (:t "ok")))
+        ("Group 14 revocation, restoreDefaults, slot revoke, or isReadOnlyAql failed"
+         (:t "revDbOk" "revVfsOk" "revDwOk" "crashRevOk" "restoredOk" "revSlotOk" "slotRestoredOk" "cancelOk")
+         (:f "revSetBe" "vfsAfterSlotRev" "cancelExecOk")
+         (:eq-i "revLikeStatus" 403 "revAfterCrash" 403 "bootAfterRestore" 2 "likeAfterRestore" 200 "bootAfterSlotRestore" 2)
+         (:gt-i "wbVfsSlotLen" 0 "slotAfterRestoreLen" 0) (:eq-s "slotAfterRev" "") (:rej-any "revReset" "err_" "cap_denied")
+         (:expr (eq (at ro-chk 0) '__sjson_true) (eq (at ro-chk 1) '__sjson_false)
+                (eq (at ro-chk 2) '__sjson_false) (eq (at ro-chk 3) '__sjson_false)))
+        ("Group 14 framed_ro sticky reboot or AlienOS UI smoke failed"
+         (:sub "fOs" (:t "ro1" "rbOk" "ro2") (:f "vfs1" "yield1" "crash1" "reboot1" "restore1" "vfs2"))
+         (:has-s "uiBadge" "AlienOS b2") (:eq-i "uiHealthLen" 5))
+        ("Group 14 H1 per-domain capability gating or H2 boot-bound approval failed"
+         (:sub "h1"
+           (:t "aiSlot" "h1AiRevOk" "aiDwSlot" "h1WhAi1" "h1WhRevOk" "h1WhWb" "uiSlot" "uiRevOk" "h1RestoreOk")
+           (:eq-i "h1AiGet1" 200 "h1AiAql1" 200 "h1AiGet2" 403 "h1AiAql2" 403 "h1WbGet" 200 "h1Typo" 403 "uiLikeDenied" 403)
+           (:rej "h1WhAi2" "err_revoked" "h1WhEmpty" "err_unknown_domain" "h1WhNull" "err_unknown_domain"
+                 "h1WhBogus" "err_unknown_domain" "h1WhProto" "err_unknown_domain"))
+         (:sub "h2" (:t "h2RbOk") (:f "h2PostLike" "h2PostDraft"))))
+      (print "[PASS] 14. AlienOS stateful kernel governance, CAS VFS, AI one-shot caps, per-domain gating, boot-bound approvals, op_revoked, framed_ro sticky reboot & UI verified")
+      (chk-json r "Group 15 2-phase linear IPC or live multi-domain crash/respawn failed"
+        (:sub "uam" (:t "ok") (:has-s "output" "ERR_MOVED"))
+        (:sub "postMoveRead" (:f "ok") (:pfx-s "error" "ERR_MOVED"))
+        (:t "abortTriggered" "xferOk" "releasedOk" "discardCalled" "wbDwRevOk" "osWhRestoreOk" "mlCrashOk" "dbCrashOk" "hasPost25" "aiCrashOk")
+        (:f "staleAiExecOk")
+        (:eq-i "detachedLen" 0 "stagedBytes" 8 "feedAfterCrashStatus" 200 "aiGenAfter" 2
+               "observedMlNewGen" (fx+ (jint-at r "mlCrashBefore") 1) "dbGenAfter" (fx+ (jint-at r "dbGenBefore") 1))
+        (:ge-i "uploadsAfter" 1) (:vlen "protCrashes" 5)
+        (:rej "abortRes" "simulated pre-detach throw")
+        (:rej-any "quarRes" "err_stale" "err_quarantined") (:rej-any "wbDwDenied" "err_revoked" "cap_denied")
+        (:expr (vec-every-i prot 0
+                 (lambda ((i i64) (p any)) -> bool
+                   (chk (and (jfalse p "ok") (jpfx-s p "error" "ERR_NOT_CRASHABLE"))
+                        (cat "Protected domain crash #" (str i) " must fail ERR_NOT_CRASHABLE"))))
+               (fx= (j/jget-int r "txAfter" -1) (j/jget-int r "txBefore" -2))))
+      (print "[PASS] 15. AlienOS 2-phase linear IPC (ERR_MOVED + detached ArrayBuffer) & live multi-domain crash/respawn verified")
+      t))
+
+
+  ;; Verify Group 16 Wasm32 host hardening, trap recovery, and Trusted Types policies.
+  (def verify-group-16 ((r (map str any))) -> bool !io
+    (let ((cs (jvec-at r "cstr")))
+      (chk-json* r
+        ("Group 16 assertWasmRegion / assertDisjointRegions / readWasmCString failed"
+         (:sub "rOk" (:t "ok")) (:sub "dAdj" (:t "ok"))
+         (:rej "rNull" "out of bounds" "rNeg" "out of bounds" "rOob" "out of bounds" "rHi" "out of bounds" "dOvl" "overlapping")
+         (:expr (equal (str (at cs 0)) "ALIEN") (equal (str (at cs 1)) "") (equal (str (at cs 2)) "")))
+        ("Group 16 createStatelessWasmCaller adversarial scenarios failed"
+         (:eq-i "ok1" 42 "ok2" 42 "trapFree" 0 "trapInst" 1 "oobInst" 2 "ovlInst" 3 "rszInst" 4 "rcInst" 5 "oomMem" 0)
+         (:sub "trapR" (:f "ok") (:eq-s "name" "RuntimeError"))
+         (:rej "oobR" "out of bounds" "ovlR" "overlapping" "rszR" "invalid resize cap" "rcR" "output length out of bounds"
+               "cap0R" "invalid initcap" "capBigR" "invalid initcap" "oomR" "transient oom"))
+        ("Group 16 synthetic OS Wasm persistent/transient trap recovery failed"
+         (:t "pValid" "tValid" "pFaulted" "tRo") (:f "tBootFault") (:eq-i "tBoot1" 1 "tBoot2" 2)
+         (:sub "pCall" (:f "ok" "recovered")) (:sub "tRec" (:f "ok" "faulted") (:t "recovered"))
+         (:sub "tStats" (:eq-i "trapRecoveryCount" 1) (:f "kernelFaulted")) (:sub "tAfter" (:t "ok")))
+        ("Group 16 real alien_os.wasm f3/f4/f5/f6/f6b/f7 trap recovery failed"
+         (:sub "realTrap"
+           (:t "f3Rev" "f3Vfs" "f5Slot" "f5Rev" "f5Rb" "f5AfterRb" "f6Der" "f6Rev" "f6Db"
+               "f6bCrash" "f6bSlot" "f6bRev" "f4Latch" "f4Ro" "f4VfsR")
+           (:f "f3Fault" "f3Db" "f5Pre" "f5Post" "f6bRead" "f7Db" "f4Db" "f4VfsW") (:eq-i "f7Boot" 2)
+           (:sub "f3" (:f "ok" "faulted") (:t "recovered")) (:sub "f5" (:f "ok") (:t "recovered"))
+           (:sub "f6" (:t "recovered")) (:sub "f6b" (:t "recovered"))
+           (:sub "f7" (:t "ok")) (:sub "f4" (:f "ok" "faulted") (:t "recovered"))))
+        ("Group 16 Trusted Types policy enforcement failed"
+         (:sub "tt"
+           (:sub "okW" (:eq-s "__tt" "alien-pg-worker" "url" "https://alienlang.github.io/alien/playground/playground_wh_worker.mjs"))
+           (:sub "safeDoc" (:eq-s "__tt" "alien-pg-ssr" "html" "<!doctype html><html><body>Safe</body></html>"))
+           (:rej "badOrigin" "origin mismatch" "badCred" "credentials rejected" "badProto" "protocol rejected"
+                 "badDir" "unauthorized worker" "badQuery" "query/hash rejected" "badName" "unauthorized worker"
+                 "badHtml" "<!doctype html>" "badSand" "non-sandboxed" "badTag" "non-sandboxed")
+           (:vhas "policies" "alien-pg-worker" "alien-pg-ssr"))))
+      (print "[PASS] 16. Uniform Wasm32 host hardening (pointer bounds/overlap/resize-cap/trap recovery) & Trusted Types verified")
+      t))
+
+
+  ;; Recursively compare two decoded JSON vectors element-by-element.
+  (def- json-vec-eq ((a (vec any)) (b (vec any)) (i i64)) -> bool
+    (cond ((fx>= i (len a)) t) ((json-eq (at a i) (at b i)) (json-vec-eq a b (fx+ i 1))) (t nil)))
+
+
+  ;; Structural JSON value equality (matching JS assert.deepEqual for ints, floats, strings, bools, nulls, arrays).
+  (def- json-eq ((a any) (b any)) -> bool
+    (cond
+      ((and (vecp a) (vecp b)) (and (fx= (len a) (len b)) (json-vec-eq a b 0)))
+      ((and (or (numberp a) (f64p a)) (or (numberp b) (f64p b)))
+       (f64= (if (f64p a) a (f64 a)) (if (f64p b) b (f64 b))))
+      (t (equal a b))))
+
+
+  ;; Compare each native_oracle.aln output line against Wasm32 rows2k via structural JSON equality.
+  (def- check-diff-oracle-lines ((lines (list str)) (presets (vec any)) (i i64)) -> bool
+    (if (null lines) t
+      (let ((nv (decode-json (car lines) (cat "Native oracle JSON parse failed at #" (str i)))))
+        (chk (json-eq (jvec-at (at presets i) "rows2k") nv)
+             (cat "Native vs Wasm32 differential mismatch on WAREHOUSE_PRESETS[" (str i) "]"))
+        (check-diff-oracle-lines (cdr lines) presets (fx+ i 1)))))
+
+
+  ;; Run Group 17(d) Native vs Wasm32 differential oracle across all WAREHOUSE_PRESETS.
+  (def- verify-native-diff-oracle ((root str) (dist str) (packs (map str any)) (presets (vec any))) -> bool (!io !fs-ro !exec !try)
+    (let ((ar (sh/path-join root "build/alien-run")) (orac (sh/path-join root "examples/alienpic/playground/native_oracle.aln")))
+      (if (not (and (sh/file-p ar) (sh/file-p orac))) t
+        (let* ((_ (chk (fx>= (len presets) 5) "Expected >= 5 canonical WAREHOUSE_PRESETS for differential oracle"))
+               (pk-dir (sh/path-join dist "packs"))
+               (up (sh/path-join pk-dir (jstr-at (jmap-at packs "users_dim_200") "file")))
+               (ap (sh/path-join pk-dir (jstr-at (jmap-at packs "account_events_500") "file")))
+               (ep (sh/path-join pk-dir (jstr-at (jmap-at packs "engagement_events_1500") "file")))
+               (r (sh/exec-cmd (append (list ar "--lib-dir" (sh/path-join root "lib") orac up ap ep)
+                                       (vec-pluck-str presets "aql" 0 nil)) ""))
+               (_ (chk (fx= (at r 0) 0) (cat "Native differential oracle failed: " (at r 2))))
+               (lines (s/split-lines (s/trim (at r 1)))))
+          (chk (fx= (len lines) (len presets)) "Native oracle must output one row-array per preset")
+          (check-diff-oracle-lines lines presets 0)))))
+
+
+  ;; Verify Group 17 (500-case fuzz, native differential oracle, #pg1 shareable permalinks, R2 cache non-poisoning).
+  (def verify-group-17 ((root str) (dist str) (packs (map str any)) (r-wh (map str any)) (r-ml (map str any)) (r-hd (map str any))) -> bool (!io !fs-ro !exec !try)
+    (let* ((pre-c (str (get r-hd "dbPreCount"))) (fbools (jvec-at r-wh "fuzzBools"))
+           (sh (jmap-at r-hd "share")) (eh (jstr-at sh "encH")) (bl (j/jget-int sh "bombLen" -1))
+           (wh-r1 (jvec-at r-wh "whHit1Rows")) (lg1 (jstr-at r-ml "lg1Text")))
+      (chk-json r-hd "250-case DB AQL fuzz must leave DB healthy & preserve row count"
+        (:eq-i "dbFuzzOkCount" 250) (:expr (fx> (len pre-c) 0) (equal (str (get r-hd "dbPostCount")) pre-c)))
+      (chk (fx= (len fbools) 150) "expected 150 WH fuzz results")
+      (vec-every-i fbools 0
+        (lambda ((i i64) (v any)) -> bool
+          (let ((iv (int v)))
+            (chk (fx>= iv 0) (cat "WH fuzz #" (str i) " must return JSON object with boolean ok"))
+            (if (fx< i 4) (chk (fx= iv 0) (cat "WH adversarial guard case #" (str i) " must fail closed")) t))))
+      (chk-json r-wh "Warehouse must remain healthy after 150-case AQL fuzz"
+        (:sub "whPostFuzz" (:t "ok")) (:expr (fx= (jrows-cell0 (jmap-at r-wh "whPostFuzz")) 200)))
+      (chk-json r-ml "100-case ALNM1 fuzz must reject fail-closed and leave ml/llm healthy"
+        (:t "mlPostFuzz" "llmPostFuzz") (:vlen "alnmFuzzOk" 100)
+        (:expr (vec-every-i (jvec-at r-ml "alnmFuzzOk") 0 (lambda ((_i i64) (v any)) -> bool (eq v '__sjson_false)))))
+      (verify-native-diff-oracle root dist packs (jvec-at r-wh "presetResults"))
+      (chk-json sh "Group 17(e) #pg1/#pg1z shareable permalink checks failed"
+        (:null "unlH") (:t "shipDecEq") (:eq-s "shipHashPfx" "#pg1z=") (:le-i "shipHashLen" 24576)
+        (:sub "decH" (:eq-i "v" 1)
+          (:eq-s "tab" "wh" "ws" "split"
+                 "wh" "(query :from engagement_events :group-by (creator_world) :select (creator_world (as (count *) n)) :order-by ((n desc)))"))
+        (:sub "shErrs" (:rej "tab" "invalid share tab" "key" "unknown share key" "size" "exceeds"
+                             "b64a" "invalid base64url" "b64b" "invalid base64url"))
+        (:sub "uiDec" (:eq-i "v" 1) (:eq-s "tab" "ui" "ws" "playground" "ui" ";; custom ui share test\n"))
+        (:expr (or (s/starts-with eh "#pg1=") (s/starts-with eh "#pg1z="))
+               (fx= (len (map-keys (jmap-at sh "decH"))) 4) (fx= (len (map-keys (jmap-at sh "uiDec"))) 4)))
+      (if (fx>= bl 0)
+        (chk-json sh "Zip-bomb DoS test must reject >32768 B decompressed payload"
+          (:lt-i "bombLen" 256) (:rej "bombRes" "exceeds 32768 b cap")) t)
+      (chk-json r-wh "Group 17(f) R2 exact-key cache invalidation & non-poisoning failed"
+        (:t "whHit1Ok" "whStillOk") (:f "whBadOk") (:vge "whHit1Rows" 1)
+        (:expr (equal (j/encode (jvec-at r-wh "whHit2Rows")) (j/encode wh-r1))
+               (jtrue r-ml "lg1Ok") (jtrue r-ml "lgBOk") (jfalse r-ml "lgBadOk")
+               (not (equal (jstr-at r-ml "lgBText") lg1))
+               (equal (jstr-at r-ml "lg2Text") lg1) (equal (jstr-at r-ml "lgStillText") lg1)))
+      (print "[PASS] 17. 500-case deterministic PRNG fuzz, Native-vs-Wasm32 differential oracle & #pg1 shareable permalinks verified")
+      t))
+)

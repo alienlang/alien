@@ -1,0 +1,110 @@
+;;; tests/web/slice_w_wasm_mods/sw_ambc_modes.aln -- Slice W Wasm ABI checks for tests/web/slice_w_wasm_test.aln.
+
+(module slice_w_wasm_mods.sw_ambc_modes
+  (import touch.bc_emit :as bc)
+  (import sjson :as j)
+  (import sh :as sh)
+  (import str :as s)
+  (import slice_w_wasm_mods.sw_aot :only (check-aot-gate check-exports prefix-exports))
+  (import slice_w_wasm_mods.sw_audit :only (check-audit-rejections ))
+  (import slice_w_wasm_mods.sw_bridge :only (exercise-bridge))
+  (import slice_w_wasm_mods.sw_counter_cmds :only (run-shim))
+  (import slice_w_wasm_mods.sw_counter_exec :only (exercise-counter))
+  (import slice_w_wasm_mods.sw_font_reload :only (check-production-font-turn check-stale-host-reload))
+  (import slice_w_wasm_mods.sw_kit :only (chk chk-eq-i))
+  (import slice_w_wasm_mods.sw_profile_lifecycle :only (exercise-lifecycle-depth-effects exercise-profile-events))
+  (import slice_w_wasm_mods.sw_tape_animation :only (exercise-anim-ambs-varlist exercise-tape))
+  (import slice_w_wasm_mods.sw_toolchain_parity :only (check-bundled-toolchain))
+  (import slice_w_wasm_mods.sw_wasm_tools :only (limit-memory))
+  (export emit-ambc run-mode tree-source)
+
+
+  ;; Build recursive tree VNode source with calls recursion frames + outer wrapper layers.
+  (def- tree-wrap ((expr str) (outer i64)) -> str
+    (if (fx<= outer 0)
+      expr
+      (tree-wrap (cat "(v-vstack " (str (fx+ 300 (fx- outer 1))) " st (vec " expr "))") (fx- outer 1))))
+
+
+  ;; Build depth test AlienTouch source.
+  (def tree-source ((calls i64) (outer i64)) -> str
+    (cat "(def init () -> i64 0)\n(def update ((s i64) (ev Event)) (cons s nil))\n"
+         "(def- chain ((n i64) (st Style)) (if (= n 1) (v-spacer 1 st) (v-vstack n st (vec (chain (- n 1) st)))))\n"
+         "(def view ((s i64)) (let ((st (default-style))) " (tree-wrap (cat "(chain " (str calls) " st)") outer) "))\n"))
+
+
+  ;; Compile AlienTouch source to AMBC bytes and write to tmp/<name>.ambc.
+  (def emit-ambc ((tmp str) (name str) (src str)) -> str !fs
+    (match (bc/bc-compile-src src)
+      ((bc/BcErr code msg) (error (cat "bc-compile-src " name " (" (str code) "): " msg)))
+      ((bc/BcOk b) (progn (write-file (cat tmp "/" name ".ambc") b) b))))
+
+
+  ;; Extract integer after key= from build_wasm.aln output line.
+  (def- parse-metric ((log str) (key str)) -> i64
+    (let* ((p (string-find log key 0))
+           (_ (chk (fx>= p 0) (cat "missing metric " key " in: " log)))
+           (s0 (fx+ p (len key)))
+           (sp (string-find log " " s0)))
+      (int (sub log s0 (if (fx< sp 0) (len log) sp)))))
+
+
+  ;; Expected sorted Wasm export list (37 base + memory, plus 7 dev exports when dev=true).
+  (def- expected-export-names ((dev bool)) -> (list str)
+    (let ((base (list "init" "destroy" "turn_state" "instance_gen" "out_ptr" "buf_ptr" "buf_cap"
+                      "load_bytecode" "step" "provide_measures" "commit" "abort" "emit_recovery_reset"
+                      "read_effects" "ack_effects" "committed_view_epoch" "committed_code_epoch" "committed_frame_seq"
+                      "anim_start_spring" "anim_retarget_spring" "anim_cancel" "anim_active_count" "anim_tick" "anim_out_ptr"
+                      "ambs_admit_direct" "ambs_commit_direct" "ambs_feed" "ambs_commit" "ambs_abort"
+                      "varlist_out_ptr" "varlist_init" "varlist_set_height_anchored" "varlist_window"
+                      "prim_sticky_header" "prim_pull_step" "prim_sheet_step" "prim_swipe_step"))
+          (devs (list "hot_reload" "hot_reload_live" "apply_delta" "apply_delta_unverified" "tape_start" "tape_stop" "tape_count" "tape_replay_reload")))
+      (s/sort-strings (cons "memory" (prefix-exports (if dev (append base devs) base) nil)))))
+
+
+  ;; Run all checks for one build mode (release or dev), returning first AMBP patch bytes or "" if toolchain skipped.
+  (def run-mode ((node-bin str) (tmp str) (dev bool) (counter str) (dbl str) (trap-bc str)
+                  (effects str) (edge str) (tree257 str) (vm257 str)) -> str (!io !fs !fs-ro !exec)
+    (let* ((r-bld (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" "ext/touch/web/build_wasm.aln"
+                                     (if dev "--dev" "--release") "--out-dir" tmp) ""))
+           (log (at r-bld 1))
+           (comb (cat log "\n" (at r-bld 2)))
+           (wpath (cat tmp "/" (if dev "alien_touch_vm_dev.wasm" "alien_touch_vm.wasm"))))
+      (if (and (fx= (at r-bld 0) 0) (or (s/contains comb "[SKIP]") (not (sh/file-p wpath))))
+        ""
+        (let* ((_ (chk-eq-i (at r-bld 0) 0 (cat "build_wasm failed: " (at r-bld 2))))
+               (bytes (read-file wpath))
+               (raw-m (parse-metric log "raw="))
+               (gz-m (parse-metric log "gzip="))
+               (stk-m (parse-metric log "stack="))
+               (lim-b (if dev 61440 49152)))
+          (if (not dev)
+            (chk (and (not (s/contains bytes "hot_reload")) (not (s/contains bytes "tape_"))
+                      (not (s/contains bytes "apply_delta"))) "release retains dev symbol")
+            t)
+          (chk-eq-i raw-m (len bytes) "reported raw == file size")
+          (chk (fx<= gz-m lim-b) "reported gzip budget")
+          (chk (and (fx> stk-m 0) (fx<= stk-m 196608)) "stack <= 192 KiB")
+          (let ((meta (at (run-shim node-bin (list (cat "{\"op\":\"meta\",\"path\":" (j/encode wpath) "}"))) 0)))
+            (chk (fx>= (j/jget-int meta "nodeMajor" 0) 22) "Node >= 22 required")
+            (chk (fx<= (j/jget-int meta "gz6" 9999999) lim-b) "gzip-6 budget")
+            (chk-eq-i (j/jget-int meta "imps" -1) 0 "0 Wasm imports")
+            (check-exports (j/jget-vec meta "exps" (vec)) (expected-export-names dev) 0))
+          (let* ((first (exercise-counter node-bin wpath counter dev 0))
+                 (_ (exercise-profile-events node-bin wpath counter 0))
+                 (_ (exercise-counter node-bin wpath counter dev 2))
+                 (_ (exercise-profile-events node-bin wpath counter 2))
+                 (_ (exercise-profile-events node-bin wpath counter 1))
+                 (lim-p (cat tmp (if dev "/lim_dev.wasm" "/lim_rel.wasm")))
+                 (_ (write-file lim-p (limit-memory bytes 0)))
+                 (_ (exercise-lifecycle-depth-effects node-bin wpath lim-p effects edge tree257 vm257 dev))
+                 (_ (exercise-anim-ambs-varlist node-bin wpath))
+                 (_ (exercise-bridge node-bin tmp wpath bytes counter effects dev)))
+            (if dev
+              (progn (exercise-tape node-bin wpath counter dbl trap-bc)
+                (check-stale-host-reload node-bin wpath counter (read-file (cat tmp "/counter-text.ambc")))
+                (check-production-font-turn node-bin wpath counter))
+              (progn (check-audit-rejections node-bin tmp bytes) (check-aot-gate node-bin tmp) (check-bundled-toolchain tmp)))
+            (print (s/trim log))
+            first)))))
+)

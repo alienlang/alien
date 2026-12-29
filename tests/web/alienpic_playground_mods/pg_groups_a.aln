@@ -1,0 +1,151 @@
+;;; tests/web/alienpic_playground_mods/pg_groups_a.aln -- pure-Alien E2E scenario groups for tests/web/alienpic_playground_e2e_test.aln.
+
+(module alienpic_playground_mods.pg_groups_a
+  (import sjson :as j)
+  (import str :as s)
+  (import alienpic_playground_mods.pg_kit_json :only (chk jeq-i jeq-s jf64-at jfalse jge-i jgt-i jhas-s jint-at jle-i jlt-i jmap-at jnull-p jpfx-s jrej-at jstr-at jtrue jvall-i jvec-at jvge jvhas jvlen rejected-ci sql-has-rank-over-p sql-has-with-p vec-every-i))
+  (import alienpic_playground_mods.pg_macros :only (chk-json chk-json*))
+  (export jrows-cell0 verify-group-10 verify-groups-2-to-6 verify-groups-7-to-9)
+
+
+  ;; ---------------------------------------------------------------------------
+  ;; 6. Pure-Alien Assertions for Groups 2..9
+  ;; ---------------------------------------------------------------------------
+
+  ;; Verify Groups 2, 3, 4, 5, and 6 results from core_redteam.
+  (def verify-groups-2-to-6 ((r (map str any))) -> bool !io
+    (let ((lc (jint-at r "likeCount")) (b0 (jint-at r "firstLikeBefore"))
+          (b1 (jint-at r "firstLikeAfter")) (ssr (jstr-at r "ssrBody")))
+      (print "[PASS] 2. Instantiated compiler.wasm + backend.wasm + seeded AlienDB (ADBM/ADBC/ADBW)")
+      (chk-json r "host.start must return 0" (:eq-i "startRc" 0))
+      (chk-json r "AlienPic Live header must render" (:ge-i "initLiveCnt" 1))
+      (chk (and (fx>= lc 1) (fx> b0 0)) "Expected positive integer likes on hydrated cards")
+      (chk (fx= b1 (fx+ b0 1)) "Clicking Like button must persist +1 in AlienDB and refresh DOM")
+      (chk (fx> (jint-at r "walAfterClick") (jint-at r "walBeforeClick")) "Clicking Like must append ADBW v1 WAL")
+      (print (cat "[PASS] 3. Live AlienPic Wasm VM hydrated " (str lc) " visible cards & UI click persisted Like (" (str b0) " -> " (str b1) ")"))
+      (chk-json r "Cyberpunk preset must transform palette & title" (:has-s "cyberUi" "100991487" "cyberUi" "NEON::ALIENPIC"))
+      (chk-json r "UI compile must succeed" (:t "c0Ok" "c1Ok"))
+      (chk (equal (j/jget-str r "c1Hash" "a") (j/jget-str r "c0Hash" "b")) "Theme/title edit must preserve AMSD v1 State schema hash")
+      (chk-json r "hotReload must apply title and preserve feed state" (:ge-i "hrRc" 0 "neonCnt" 1) (:eq-i "likeBtnsAfterHr" lc))
+      (chk-json r "Bad UI compile must fail cleanly keeping VM READY"
+        (:f "cBadOk") (:eq-s "vmStateAfterBad" "READY") (:expr (fx> (len (jstr-at r "cBadErr")) 0)))
+      (chk-json r "Changed State struct must change AMSD schema hash"
+        (:t "cNewOk") (:expr (not (equal (jstr-at r "cNewHash") (jstr-at r "c0Hash")))))
+      (print (cat "[PASS] 4. Web Code Editor live UI compile (" (str (jf64-at r "c1Ms" 0.0)) " ms) + hotReload preserved state + error/schema checks"))
+      (chk-json r "Superlikes preset must set like_step=10" (:sub "chkSuper" (:t "ok") (:eq-i "like_step" 10)))
+      (chk-json r "Edited :caption-prefix must apply immediately" (:pfx-s "topCap0" "[TOP] "))
+      (chk (fx>= (j/jget-int r "topLikes0" -1) (jint-at r "topLikes1")) "Edited :default-sort top-likes must sort descending")
+      (chk-json r "Edited :like-step 10 must increment by +10" (:eq-i "likeStatus" 200 "likeBodyLikes" (fx+ (jint-at r "likesBefore") 10)))
+      (chk-json r "Auth enforcement, leaderboard route, and duplicate route conflict check failed"
+        (:t "chkAuthOk") (:f "chkBadOk") (:eq-i "rejStatus" 401 "okAuthStatus" 200 "lbStatus" 200) (:eq-s "lbMode" "auth-enforced"))
+      (print "[PASS] 5. Live backend.aln hot-editing (:like-step, sort, prefix, JWT+CSRF, custom routes, conflict check)")
+      (chk-json r "Multipart upload must return 201" (:eq-i "upStatus" 201))
+      (chk-json r "Uploaded JPEG must be stored in media store" (:eq-s "storedUrlPfx" "data:image/jpeg;base64,"))
+      (chk-json r "Binary JPEG bytes must round-trip bit-for-bit" (:eq-s "decodedHex" "ffd8ffe000104a46494680feffd9"))
+      (chk-json r "SafeHtml SSR must escape <script>"
+        (:eq-i "ssrStatus" 200) (:expr (s/contains ssr "&lt;script&gt;alert(1)&lt;/script&gt;") (not (s/contains ssr "<script>"))))
+      (print (cat "[PASS] 6. Bit-exact binary RFC 7578 multipart upload (post #" (str (j/jget-int r "newPostId" -1)) ") + XSS-safe SafeHtml SSR"))
+      t))
+
+
+  ;; Verify Groups 7, 8, and 9 results from core_redteam.
+  (def verify-groups-7-to-9 ((r (map str any))) -> bool !io
+    (let* ((sel-b (jmap-at (jmap-at r "selReload") "body"))
+           (sel-rows (jvec-at sel-b "rows"))
+           (lp-rows (jvec-at r "likePrefixRows")))
+      (chk-json* r
+        ("(tables) must return >= 4 tables" (:sub "showT" (:sub "body" (:t "ok") (:vge "rows" 4))))
+        ("Raw SQL must be rejected with AlienQL policy error"
+         (:sub "rawSql" (:eq-i "status" 400)
+           (:expr (s/contains (string-downcase (jstr-at (jmap-at (jmap-at r "rawSql") "body") "error")) "alienql"))))
+        ("AQL insert + update affected=1"
+         (:sub "ins" (:sub "body" (:t "ok") (:eq-i "affected" 1)))
+         (:sub "upd" (:sub "body" (:t "ok") (:eq-i "affected" 1)))))
+      (chk-json sel-b "ADBM+ADBC+ADBW WAL replay must survive simulated browser reload with rendered_sql"
+        (:t "ok") (:has-s "rendered_sql" "SELECT") (:vlen "rows" 1)
+        (:expr (equal (str (at (at sel-rows 0) 1)) "Europa") (equal (str (at (at sel-rows 0) 2)) "7777")))
+      (chk-json* r
+        ("Grouped AQL, render-sql, render-ddl, and 2000-clause wide (and ...) failed"
+         (:sub "grpRes" (:sub "body" (:t "ok") (:vlen "rows" 6)))
+         (:sub "rendRes" (:sub "body" (:t "ok") (:has-s "rendered_sql" "$1")))
+         (:sub "ddlRes" (:sub "body" (:t "ok") (:has-s "rendered_sql" "CREATE TABLE")))
+         (:sub "wideRes" (:sub "body" (:t "ok") (:vlen "rows" 1))))
+        ("Stack-safety depth limits and 61-bit integer overflow guards failed"
+         (:t "recChkOk" "tailChkOk" "deepChkOk")
+         (:ge-i "recStatus" 400 "tailStatus" 400 "deepLetStatus" 400 "deepCondStatus" 400 "mulOvfStatus" 400 "negOvfStatus" 400)
+         (:has-s "recBody" "depth limit" "tailBody" "depth limit" "deepLetBody" "depth limit"
+                 "deepCondBody" "depth limit" "mulOvfBody" "integer overflow" "negOvfBody" "integer overflow"))
+        ("AQL delete + WAL compaction + checkpoint reload failed"
+         (:sub "delRes" (:sub "body" (:t "ok") (:eq-i "affected" 1)))
+         (:t "hasBundle") (:eq-i "compactStatus" 201 "compactedWalLen" 36)
+         (:expr (fx= (j/jget-int r "postCheckId" -1) (j/jget-int r "newPostId" -2)))))
+      (print "[PASS] 7. Interactive AlienDB AlienQL (AQL) + render-only SQL export + ADBM/ADBC/ADBW WAL replay & compaction verified")
+      (chk-json* r
+        ("Group 8a/8b large upload resize + 4 concurrent mutex likes failed"
+         (:eq-i "bigUpStatus" 201 "bigStoredLen" (j/jget-int r "bigExpectedLen" -1) "pAfter" (fx+ (jint-at r "pBefore") 4))
+         (:vlen "concStatuses" 4) (:vall-i "concStatuses" 200))
+        ("Group 8c/8d strict auth on AQL/custom POST + fail-closed negative AQL + LIKE anchoring failed"
+         (:t "strictChkOk") (:eq-i "dmlUnauth" 401 "customUnauth" 401 "authedCustomStatus" 200 "likeNoMatchLen" 0)
+         (:eq-s "authedCustomUser" "@nova") (:vlen "negAqlStatuses" 7) (:vall-i "negAqlStatuses" 400)
+         (:expr (fx> (len lp-rows) 0) (vec-every-i lp-rows 0 (lambda ((_i i64) (row any)) -> bool (equal (str (at row 0)) "Europa")))))
+        ("Group 8e string cap, structural eq, 404/429, and safe event packing failed"
+         (:t "advChkOk" "rlChkOk") (:eq-i "boomStatus" 500 "orphanBm" 404 "orphanCm" 404 "rlStatus" 429)
+         (:sub "eqRes" (:t "same") (:f "diff_type" "diff_list"))
+         (:sub "packed" (:ge-i "a0" 2000000 "a1" 0) (:lt-i "a0" 3000000 "a1" 2147483648)
+           (:expr (not (s/contains (jstr-at (jmap-at r "packed") "str") "\""))))))
+      (print "[PASS] 8. Adversarial red-team regressions (1MB upload, mutex, AQL/auth/OOM/rate-limit/packing) passed")
+      (chk-json r "Group 9 syntax highlighter classes missing"
+        (:vhas "alnClasses" "tok-kw" "tok-key" "tok-num" "tok-cmt" "tok-str")
+        (:vhas "aqlClasses" "tok-kw" "tok-key" "tok-str" "tok-cmt"))
+      (print "[PASS] 9. Zero-innerHTML Alien & AlienQL syntax highlighter verified")
+      t))
+
+
+  ;; ---------------------------------------------------------------------------
+  ;; 7. Pure-Alien Assertions for Group 10 (AlienDW + Watchdog + Epoch Fencing)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Verify all expected-false query indices in qs returned ok=false.
+  (def- check-wh-neg-indices ((qs (vec any)) (idxs (list i64))) -> bool
+    (if (null idxs) t
+      (progn (chk (jfalse (at qs (car idxs)) "ok") (cat "WH adversarial query #" (str (car idxs)) " must fail closed"))
+             (check-wh-neg-indices qs (cdr idxs)))))
+
+
+  ;; Extract integer cell rows[0][0] from JSON map m's "rows" vector.
+  (def jrows-cell0 ((m (map str any))) -> i64 (int (at (at (jvec-at m "rows") 0) 0)))
+
+
+  ;; Verify Group 10 Warehouse 50K scan, Wave 9 AlienQL & DwPlan guards, watchdog respawn, & resetEpoch fencing.
+  (def verify-group-10 ((r (map str any))) -> bool !io
+    (let* ((qs (jvec-at r "qResults")) (q11 (at qs 11)) (q23-err (jstr-at (at qs 23) "err")))
+      (chk-json r "50,200-row scan verification failed"
+        (:sub "sum50k" (:t "ok") (:eq-i "users_rows" 200 "account_rows" 10000 "engagement_rows" 40000) (:vlen "funnel" 6)))
+      (vec-every-i (jvec-at r "presetResults") 0
+        (lambda ((_i i64) (p any)) -> bool
+          (chk-json p (cat "Warehouse preset failed: " (jstr-at p "key"))
+            (:t "ok2k" "ok50k") (:gt-i "rows50kLen" 0 "rsql50kLen" 0) (:vge "rows2k" 1)
+            (:expr (fx> (len (jstr-at p "rsql2k")) 0)))))
+      (chk-json (at qs 0) "WH funnel, join, and render-sql queries failed"
+        (:t "ok") (:eq-i "rowsLen" 6) (:has-s "rsql" "SELECT")
+        (:expr (jtrue (at qs 1) "ok") (jeq-i (at qs 1) "rowsLen" 6) (jtrue (at qs 3) "ok") (jhas-s (at qs 3) "rsql" "$1")))
+      (check-wh-neg-indices qs (list 2 4 5 6 7 8 9 10 13 14 15 16 17 18 19 20 21 23))
+      (chk-json q11 "Wave 8/9 CTE+Window, distinct+union, M9/M14 AST cap/Inf->null, or badDw CRC check failed"
+        (:t "ok") (:ge-i "rowsLen" 2) (:vhas "cols" "eng_rank")
+        (:expr (fx= (int (at (jvec-at q11 "row0") 3)) 1)
+               (sql-has-with-p (jstr-at q11 "rsql") 0) (sql-has-rank-over-p (jstr-at q11 "rsql") 0)
+               (jtrue (at qs 12) "ok") (jge-i (at qs 12) "rowsLen" 2) (jtrue (at qs 22) "ok")
+               (or (s/contains (string-downcase q23-err) "complexity") (s/contains q23-err "512"))
+               (jtrue (at qs 24) "ok") (j/json-null-p (at (jvec-at (at qs 24) "row0") 0)) (jfalse r "badDwOk")))
+      (chk-json r "WH client watchdog, stale workerGen, resetEpoch fencing, or sibling stateRev failed"
+        (:eq-i "deltaCount1" 1 "whSpawnCount" 2 "epochAfterLate" 2) (:le-i "alwaysHangSpawns" 3)
+        (:sub "qRespawn" (:t "ok")) (:sub "qClean" (:t "ok"))
+        (:sub "resetState" (:eq-i "resetEpoch" 2 "deltaCount" 0))
+        (:rej "lateReset" "aborted") (:rej-any "failRes" "timed out" "deadline")
+        (:expr (fx= (jrows-cell0 (jmap-at r "qRespawn")) 1501)
+               (equal (str (at (jvec-at (jmap-at r "qClean") "cols") 0)) "n")
+               (fx= (jrows-cell0 (jmap-at r "qAfterReset")) 1500)
+               (fx= (jrows-cell0 (jmap-at r "qSibling")) 501)))
+      (print "[PASS] 10. AlienDW 50K scan, Wave 9 AlienQL (CTE/Window/Distinct/SetOp) & DwPlan guards, render-only SQL export, delta capture, watchdog respawn & resetEpoch fencing")
+      t))
+)

@@ -1,0 +1,121 @@
+;;; tests/web/slice_w_wasm_mods/sw_wasm_tools.aln -- Slice W Wasm ABI checks for tests/web/slice_w_wasm_test.aln.
+
+(module slice_w_wasm_mods.sw_wasm_tools
+  (import web_test_helpers :as h)
+  (import slice_w_wasm_mods.sw_kit :only (bytes-of chk chk-eq-i))
+  (export debug-function-id enc-uleb export-entry find-section limit-memory read-uleb replace-body replace-section self-call skip-bodies)
+
+
+  ;; ---------------------------------------------------------------------------
+  ;; 2. Pure-Alien Wasm binary mutators for audit-rejection & memory-limit tests
+  ;; ---------------------------------------------------------------------------
+
+  ;; Read ULEB128 integer at buf[p].
+  (def read-uleb ((buf str) (p i64)) -> (pair i64 i64) (h/read-uleb buf p))
+
+
+  ;; Encode non-negative integer v as ULEB128 bytes.
+  (def- enc-uleb-loop ((v i64) (sb !strbuf)) -> str
+    (if (fx< v 128)
+      (strbuf-to-str (strbuf-push-byte! sb v))
+      (enc-uleb-loop (fxshr v 7) (strbuf-push-byte! sb (fxor (fxand v 127) 128)))))
+
+
+  ;; Encode integer v as ULEB128.
+  (def enc-uleb ((v i64)) -> str
+    (enc-uleb-loop v (strbuf-new 5)))
+
+
+  ;; Locate Wasm section id returning (vec sec-start payload-start payload-end).
+  (def- find-sec-loop ((buf str) (p i64) (n i64) (id i64)) -> (vec i64)
+    (if (fx>= p n)
+      (error (cat "expected section " (str id)))
+      (let* ((rl (read-uleb buf (fx+ p 1)))
+             (first (cdr rl))
+             (end (fx+ first (car rl))))
+        (if (fx= (byte buf p) id)
+          (vec p first end)
+          (find-sec-loop buf end n id)))))
+
+
+  ;; Locate Wasm section id in buf.
+  (def find-section ((buf str) (id i64)) -> (vec i64)
+    (find-sec-loop buf 8 (len buf) id))
+
+
+  ;; Replace Wasm section id payload with body.
+  (def replace-section ((buf str) (id i64) (body str)) -> str
+    (let ((s (find-section buf id)))
+      (cat (sub buf 0 (at s 0)) (cat (bytes-byte id) (cat (enc-uleb (len body)) (cat body (sub buf (at s 2) (len buf))))))))
+
+
+  ;; Cap the Wasm memory maximum at `pages`, or at the minimum when `pages` is 0 (forces OOM on grow).
+  (def limit-memory ((buf str) (pages i64)) -> str
+    (let* ((s (find-section buf 5))
+           (first (at s 1))
+           (rm (read-uleb buf (fx+ first 2)))
+           (minp (car rm)))
+      (chk-eq-i (byte buf first) 1 "memory count 1")
+      (chk-eq-i (byte buf (fx+ first 1)) 0 "memory flags 0")
+      (chk (fx< minp 128) "min pages < 128")
+      (cat (sub buf 0 (at s 0)) (cat (bytes-of (list 5 4 1 1 minp (if (fx= pages 0) minp pages))) (sub buf (at s 2) (len buf))))))
+
+
+  ;; Find export entry by name in Export section (id 7), returning (vec idx idx-at idx-end).
+  (def- find-export-loop ((buf str) (p i64) (cnt i64) (name str)) -> (vec i64)
+    (if (fx<= cnt 0) (error (cat "missing export " name))
+      (let* ((rn (read-uleb buf p)) (start (cdr rn)) (idx-at (fx+ (fx+ start (car rn)) 1)) (ri (read-uleb buf idx-at)))
+        (if (equal (sub buf start (fx+ start (car rn))) name) (vec (car ri) idx-at (cdr ri)) (find-export-loop buf (cdr ri) (fx- cnt 1) name)))))
+
+  ;; Find export entry by name.
+  (def export-entry ((buf str) (name str)) -> (vec i64)
+    (let* ((s (find-section buf 7)) (rc (read-uleb buf (at s 1)))) (find-export-loop buf (cdr rc) (car rc) name)))
+
+  ;; Skip id function bodies inside Code section and return offset of body id.
+  (def skip-bodies ((buf str) (p i64) (id i64)) -> i64
+    (if (fx<= id 0) p (let ((rl (read-uleb buf p))) (skip-bodies buf (fx+ (cdr rl) (car rl)) (fx- id 1)))))
+
+  ;; Replace function body id inside Wasm Code section (id 10).
+  (def replace-body ((buf str) (id i64) (body str)) -> str
+    (let* ((s (find-section buf 10)) (code (at s 1)) (ce (at s 2))
+           (p (skip-bodies buf (cdr (read-uleb buf code)) id)) (rl (read-uleb buf p)))
+      (replace-section buf 10 (cat (sub buf code p) (enc-uleb (len body)) body (sub buf (fx+ (cdr rl) (car rl)) ce)))))
+
+  ;; Find custom "name" section function index by linked function name.
+  (def- find-name-sec ((buf str) (p i64) (n i64)) -> (pair i64 i64)
+    (if (fx>= p n) (error "missing custom name section")
+      (let* ((rl (read-uleb buf (fx+ p 1))) (st (cdr rl)) (en (fx+ st (car rl))))
+        (if (fx= (byte buf p) 0)
+          (let ((rn (read-uleb buf st))) (if (equal (sub buf (cdr rn) (fx+ (cdr rn) (car rn))) "name") (cons (fx+ (cdr rn) (car rn)) en) (find-name-sec buf en n)))
+          (find-name-sec buf en n)))))
+
+  ;; Scan name subsection 1 entries for exact function name.
+  (def- scan-name-sub1 ((buf str) (p i64) (cnt i64) (name str)) -> i64
+    (if (fx<= cnt 0) -1
+      (let* ((ri (read-uleb buf p)) (rs (read-uleb buf (cdr ri))) (t0 (cdr rs)) (en (fx+ t0 (car rs))))
+        (if (equal (sub buf t0 en) name) (car ri) (scan-name-sub1 buf en (fx- cnt 1) name)))))
+
+  ;; Walk name subsections for function name.
+  (def- debug-fn-id-loop ((buf str) (p i64) (end i64) (name str)) -> i64
+    (if (fx>= p end) (error (cat "missing linked function name " name))
+      (let* ((rl (read-uleb buf (fx+ p 1))) (st (cdr rl)) (se (fx+ st (car rl))))
+        (if (fx= (byte buf p) 1)
+          (let* ((rc (read-uleb buf st)) (hit (scan-name-sub1 buf (cdr rc) (car rc) name)))
+            (if (fx>= hit 0) hit (debug-fn-id-loop buf se end name)))
+          (debug-fn-id-loop buf se end name)))))
+
+  ;; Return function index of linked name in custom "name" section.
+  (def debug-function-id ((buf str) (name str)) -> i64
+    (let ((sp (find-name-sec buf 8 (len buf)))) (debug-fn-id-loop buf (car sp) (cdr sp) name)))
+
+
+
+
+  ;; Build minimal Wasm function body forwarding arity params to `call id`.
+  (def- self-call-args ((i i64) (arity i64) (acc str)) -> str
+    (if (fx>= i arity) acc (self-call-args (fx+ i 1) arity (cat acc (bytes-byte 32) (enc-uleb i)))))
+
+  ;; Build Wasm function body calling function id with arity local.gets.
+  (def self-call ((id i64) (arity i64)) -> str
+    (cat (bytes-byte 0) (self-call-args 0 arity "") (bytes-byte 16) (enc-uleb id) (bytes-byte 11)))
+)

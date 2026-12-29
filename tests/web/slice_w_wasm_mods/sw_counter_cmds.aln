@@ -1,0 +1,60 @@
+;;; tests/web/slice_w_wasm_mods/sw_counter_cmds.aln -- Slice W Wasm ABI checks for tests/web/slice_w_wasm_test.aln.
+
+(module slice_w_wasm_mods.sw_counter_cmds
+  (import sjson :as j)
+  (import str :as s)
+  (import slice_w_wasm_ops :as ops)
+  (import slice_w_wasm_mods.sw_kit :only (BAD-U32 BUSY IDLE INVALID MEASURE NO-CODE PATCH PENDING UNINIT chk chk-eq-i chk-eq-s))
+  (export c-call c-stage chk-empty-out illegal-specs run-shim spec-cmds verify-rejects)
+
+  ;; Invoke tests/web/desktop_e2e_shim.mjs via slice_w_wasm_ops with JSON command array.
+  (def run-shim ((node-bin str) (cmds (list str))) -> (vec any) !exec
+    (ops/run-sw-cmds node-bin cmds))
+
+  ;; Build JSON call command with optional snapshot immutability check.
+  (def c-call ((fn str) (args (vec any)) (chk-snap bool)) -> str
+    (cat "{\"op\":\"call\",\"fn\":" (j/encode fn) ",\"args\":" (j/encode args) ",\"chk\":" (if chk-snap "true" "false") "}"))
+
+  ;; Build JSON stage command from raw bytes.
+  (def c-stage ((kind i64) (raw str)) -> str
+    (cat "{\"op\":\"stage\",\"kind\":" (str kind) ",\"hex\":" (j/encode (s/bytes-to-hex raw)) "}"))
+
+  ;; Build list of illegal-call commands + expected statuses for a given turn state.
+  (def illegal-specs ((state i64) (dev bool)) -> (list (pair str i64))
+    (let* ((pend (or (fx= state (MEASURE)) (fx= state (PATCH)))) (rerr (if pend (PENDING) (INVALID))) (b (BAD-U32))
+           (l1 (if (not (fx= state (UNINIT))) (list (cons (c-call "init" (vec b 0 b) t) (BUSY))) nil))
+           (l2 (if (not (fx= state (NO-CODE))) (list (cons (c-call "load_bytecode" (vec b) t) (if (fx= state (UNINIT)) (INVALID) (BUSY)))) nil))
+           (l3 (if (not (fx= state (IDLE)))
+                 (append (list (cons (c-call "step" (vec b) t) rerr) (cons (c-call "emit_recovery_reset" (vec) t) rerr)
+                               (cons (c-call "read_effects" (vec) t) rerr) (cons (c-call "ack_effects" (vec) t) rerr))
+                         (if dev (list (cons (c-call "hot_reload" (vec b b) t) rerr) (cons (c-call "hot_reload_live" (vec b b 0) t) rerr)
+                                       (cons (c-call "apply_delta" (vec b b) t) rerr) (cons (c-call "tape_start" (vec) t) rerr)
+                                       (cons (c-call "tape_replay_reload" (vec b 0) t) rerr)) nil)) nil))
+           (l4 (if (not (fx= state (MEASURE))) (list (cons (c-call "provide_measures" (vec "0n" b) t) (INVALID))) nil))
+           (l5 (if (not (fx= state (PATCH))) (list (cons (c-call "commit" (vec "0n") t) (INVALID))) nil))
+           (l6 (if (not pend) (list (cons (c-call "abort" (vec "0n" b) t) (INVALID))) nil)))
+      (append l1 (append l2 (append l3 (append l4 (append l5 l6)))))))
+
+  ;; Extract command strings from (cmd . want-rc) list.
+  (def spec-cmds ((xs (list (pair str i64))) (acc (list str))) -> (list str)
+    (if (null xs) (reverse acc) (spec-cmds (cdr xs) (cons (car (car xs)) acc))))
+
+  ;; Verify all (cmd . want-rc) responses starting at idx in res, returning next idx.
+  (def verify-rejects ((xs (list (pair str i64))) (res (vec any)) (idx i64) (label str)) -> i64
+    (if (null xs) idx
+      (let ((r (at res idx)))
+        (chk-eq-i (j/jget-int r "rc" -999) (cdr (car xs)) (cat label " reject rc"))
+        (chk (j/jget-bool r "same" nil) (cat label " reject must not mutate snapshot"))
+        (verify-rejects (cdr xs) res (fx+ idx 1) label))))
+
+
+  ;; Assert AmWasmOut struct is empty with exact status.
+  (def chk-empty-out ((o any) (want-st i64) (label str)) -> bool
+    (chk-eq-i (j/jget-int o "status" -999) want-st (cat label " out.status"))
+    (chk-eq-i (j/jget-int o "flags" -1) 0 (cat label " out.flags"))
+    (chk-eq-s (j/jget-str o "token" "") "0n" (cat label " out.token"))
+    (chk-eq-i (j/jget-int o "ptr" -1) 0 (cat label " out.ptr"))
+    (chk-eq-i (j/jget-int o "len" -1) 0 (cat label " out.len"))
+    (chk-eq-i (j/jget-int o "meta0" -1) 0 (cat label " out.meta0"))
+    (chk-eq-i (j/jget-int o "meta1" -1) 0 (cat label " out.meta1")))
+)
