@@ -1,6 +1,7 @@
 ;; One-shot setup, ordered voting, peer mappings, and the device epoch protocol.
 (module dist_oneshot_graph_channel
   (import dist_oneshot_graph_state :as s)
+  (import dist_oneshot_plan :as p)
   (export setup close-channel channel-mode submit final-barrier channel-info os-wait-ms completion signal-abort)
 
   ;; Setup inputs (including the transport preference) are host agreement results.
@@ -9,9 +10,8 @@
   (struct Setup (pg int) (group s/Group) (transport int) (bytes int) (geom vec)
     (region int) (multicast int) (ctl int) (host int) (hctl int) (peers map) (undo list))
 
-  ;; Device arithmetic follows the double-buffered native layout. Host has
-  ;; separate reduced chunks and flags for a second shot.
-  (def- align ((x int) (n int)) -> int (* (/ (+ x (- n 1)) n) n))
+  ;; Align shares the C os_as_align_sz leaf; geometry inputs never wrap u64.
+  (def- align ((x int) (n int)) -> int (p/plan-align-sz x n))
 
   ;; {slot, flag offset, chunk, reduced offset, second flags, mapped bytes, nonce offset}.
   (def- geometry ((w int) (b int) (tr int)) -> vec
@@ -219,8 +219,7 @@
                              (pg int) (g s/Group) (cs list)) -> s/Step !e
     (if (null cs) (s/make-Step st (s/unsupported) nil)
       (let* ((tr (car cs)) (w (len (s/group-members g)))
-             (b (if (and (not (= tr 4)) (>= (s/group-mask g) 4))
-                  (s/imin 65536 (s/group-limit g)) (s/group-limit g)))
+             (b (p/plan-fallback-bytes tr (s/group-mask g) (s/group-limit g)))
              (c (make-Setup pg g tr b (geometry w b tr) 0 0 0 0 0 (make-map) nil))
              (r (try-channel d (keep st c) c)))
         (cond
@@ -285,7 +284,8 @@
     (if (= count 0) (s/make-Step st 0 nil)
       (let ((stream (s/engine-stream st)))
         (if (= mode 0)
-          (s/call-driver d st 'nccl-collective (vec stream (s/group-comm g) op src dst in-bytes out-bytes count dt meta))
+          (s/call-driver d st 'nccl-collective (vec stream (s/group-comm g) op src dst in-bytes
+            out-bytes count dt meta))
           (let* ((ch (map-get (s/engine-channels st) pg))
                  (plan (vec op src dst in-bytes out-bytes count dt meta mode (s/engine-cap st)))
                  (ops (if (= mode 2) '(os-stage os-publish os-reduce os-republish os-consume os-retire)

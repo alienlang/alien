@@ -1,0 +1,189 @@
+;;; Pure-Alien one-shot host agreement and schedule planner (--caps none).
+;;; Owns the host-side decisions that precede channel setup: transport masks,
+;;; multimem probe caps, per-group byte/mask/two thresholds, engine defaults,
+;;; fallback cuts, block counts, eligibility, timeouts and PG-info reasons.
+;;; Geometry, candidate order and engine channel modes stay in
+;;; dist_oneshot_graph_channel; this module never duplicates them.
+
+(module dist_oneshot_plan
+  (import dist_oneshot_graph_state :as s)
+  (export plan-parse-mask plan-mm-probe-caps plan-cfg-bytes plan-req-mask plan-req-two
+    plan-engine-default plan-fallback-bytes plan-align-sz plan-blocks plan-ts-blocks
+    plan-eligible plan-twoshot plan-tmo-ns plan-pg-info-why plan-after-needed)
+
+  ;; Normalized view of a 64-bit word for unsigned compares (C u<= / u>).
+  (def- u64v ((x int)) -> int
+    (if (< x 0) (+ x (s/u64-end)) x))
+
+  ;; Unsigned view reduced modulo 2**64, for size/pointer arithmetic that C
+  ;; performs in uint64_t (align, block counts). Inputs are C i64 values.
+  (def- umod ((x int)) -> int
+    (mod (u64v x) (s/u64-end)))
+
+  ;; Signed i64 view of a u64 word (two's complement), for align results.
+  (def- u2s ((u int)) -> int
+    (let ((m (mod u (s/u64-end))))
+      (if (>= m 9223372036854775808) (- m (s/u64-end)) m)))
+
+  ;; True when bit is set in the 64-bit word x (bit is a power of two).
+  (def- ubit? ((x int) (bit int)) -> bool
+    (= (mod (/ (u64v x) bit) 2) 1))
+
+  ;; Full 64-bit bitwise AND of the i64 words a and b, C bit-and parity.
+  (def- and64-go ((x int) (y int) (i int) (p int) (acc int)) -> int
+    (if (= i 64) acc
+      (and64-go (/ x 2) (/ y 2) (+ i 1) (* p 2)
+        (+ acc (if (and (= (mod x 2) 1) (= (mod y 2) 1)) p 0)))))
+
+  ;; C os_as_parse_mask: empty and auto advertise all, unknown advertises none.
+  (def plan-parse-mask ((v any)) -> int
+    (cond
+      ((or (null v) (equal v "") (equal v "auto") (eq v 'auto)) 7)
+      ((or (equal v "host") (eq v 'host)) 1)
+      ((or (equal v "p2p") (eq v 'p2p)) 2)
+      ((or (equal v "multimem") (eq v 'multimem)) 4)
+      (t 0)))
+
+  ;; C os_as_mm_probe_caps: returns [avail has-posix has-fabric out-mask out-bytes].
+  (def plan-mm-probe-caps ((dis int) (syms int) (maj int) (mc int) (vmm int) (sms int)
+                           (hp int) (hf int) (exp int) (em int) (eb int)) -> vec
+    (let* ((ok (and (= dis 0) (not (= syms 0)) (>= maj 10) (not (= mc 0))
+                 (not (= vmm 0)) (>= sms 64) (or (not (= hp 0)) (not (= hf 0)))))
+           (avail (if ok 1 0))
+           (has-p (if (and ok (not (= hp 0))) 1 0))
+           (has-f (if (and ok (not (= hf 0))) 1 0))
+           (em2 (if (= avail 0) (if (ubit? em 4) (- em 4) em) em))
+           (eb2 (if (and (= avail 1) (= exp 0) (ubit? em 4)) 524288 eb)))
+      (vec avail has-p has-f em2 eb2)))
+
+  ;; C os_as_cfg_bytes: this rank threshold from env and per-group override.
+  (def plan-cfg-bytes ((enabled int) (is-nccl int) (w int) (env-bytes int) (env-exp int)
+                       (env-mask int) (ovr int) (req-bytes int) (req-mask int)) -> int
+    (cond
+      ((or (= enabled 0) (= is-nccl 0) (< w 2) (> w 8)) 0)
+      ((and (not (= ovr 0)) (>= req-bytes 0))
+       (if (> req-bytes (s/os-limit)) (s/os-limit) req-bytes))
+      ((and (= env-exp 0) (not (= ovr 0)) (>= req-mask 0) (not (ubit? req-mask 4)) (> env-bytes 65536))
+       65536)
+      (t env-bytes)))
+
+  ;; C os_as_req_mask: the mask this rank advertises for the exchange header.
+  (def plan-req-mask ((enabled int) (env-mask int) (ovr int) (req-mask int)) -> int
+    (cond
+      ((= enabled 0) 0)
+      ((and (not (= ovr 0)) (>= req-mask 0))
+       (u2s (and64-go (umod req-mask) (umod env-mask) 0 1 0)))
+      (t env-mask)))
+
+  ;; Wave 6 default crossover by world size, as in C os_ts_default_bytes.
+  (def- ts-default ((w int)) -> int
+    (cond
+      ((>= w 8) 4096)
+      ((>= w 6) 16384)
+      ((>= w 3) 32768)
+      (t 0)))
+
+  ;; C os_as_req_two: advertised two-shot crossover (0 when disabled).
+  (def plan-req-two ((req-bytes int) (req-mask int) (ts-mod-ok int) (w int)
+                     (ts-ovr int) (ts-req int) (ts-env-set int) (ts-env-bytes int)) -> int
+    (cond
+      ((or (= req-bytes 0) (not (ubit? req-mask 1)) (= ts-mod-ok 0) (< w 3))
+       0)
+      ((and (not (= ts-ovr 0)) (>= ts-req 0))
+       (if (> ts-req (+ (s/os-limit) 1)) (+ (s/os-limit) 1) ts-req))
+      ((not (= ts-env-set 0)) ts-env-bytes)
+      (t (ts-default w))))
+
+  ;; C os_as_engine_default: adopt engine bytes only with no env/override/tried.
+  (def plan-engine-default ((pg int) (bytes int) (env-set int) (ovr int) (tried int)) -> int
+    (cond
+      ((or (< pg 0) (>= pg 16) (<= bytes 0) (not (= env-set 0)) (not (= ovr 0)) (not (= tried 0)))
+       -1)
+      ((> bytes (s/os-limit)) (s/os-limit))
+      (t bytes)))
+
+  ;; C os_as_fallback_bytes: non-multimem fallback keeps the 64 KiB cut.
+  (def plan-fallback-bytes ((transport int) (mask int) (cur int)) -> int
+    (if (and (not (= transport 4)) (ubit? mask 4) (> cur 65536)) 65536 cur))
+
+  ;; C os_as_align_sz: u64-unsigned align of n to g, -1 on u64 wrap.
+  (def plan-align-sz ((n int) (g int)) -> int
+    (let ((nu (umod n)) (gu (umod g)))
+      (if (<= gu 1) n
+        (let ((gm1 (- gu 1)))
+          (if (> nu (- (s/u64-end) gu)) -1
+            (u2s (* (/ (mod (+ nu gm1) (s/u64-end)) gu) gu)))))))
+
+  ;; C os_as_blocks: pure block count of a one-shot or multimem launch.
+  (def plan-blocks ((transport int) (bytes int)) -> int
+    (cond
+      ((= bytes 0) 1)
+      ((= transport 4)
+       (cond
+         ((<= (umod bytes) 16384) 1)
+         ((<= (umod bytes) 65536) 4)
+         ((<= (umod bytes) 262144) 16)
+         (t 32)))
+      (t
+       (let* ((ub (umod bytes))
+              (nb (/ ub 4096))
+              (cap (if (= transport 2) (if (>= ub 65536) 32 8) 16))
+              (nb (if (< nb 1) 1 nb))
+              (nb (if (> nb cap) cap nb)))
+         nb))))
+
+  ;; C os_as_ts_blocks: pure block count of a two-shot launch.
+  (def plan-ts-blocks ((bytes int) (ts-cap int)) -> int
+    (let* ((nb (/ (umod bytes) 16384))
+           (cap (if (not (= ts-cap 0)) ts-cap 32))
+           (nb (if (< nb 1) 1 nb))
+           (nb (if (> nb cap) cap nb)))
+      nb))
+
+  ;; C os_as_eligible: captured all-reduce takes the one-shot kernel.
+  (def plan-eligible ((ready int) (transport int) (chan-bytes int) (bytes int)
+                      (dtype int) (red-op int) (in-ptr int) (out-ptr int)) -> bool
+    (cond
+      ((or (= ready 0) (= bytes 0) (> (u64v bytes) (u64v chan-bytes))) nil)
+      ((and (not (= dtype 0)) (not (= dtype 8))) nil)
+      ((and (not (= red-op 0)) (not (= red-op 2))) nil)
+      ((and (= transport 4) (= dtype 0) (= red-op 2)) nil)
+      ((not (= (mod (u64v in-ptr) 16) 0)) nil)
+      ((not (= (mod (u64v out-ptr) 16) 0)) nil)
+      (t t)))
+
+  ;; C os_as_twoshot: one-shot-eligible all-reduce takes two-shot kernel.
+  (def plan-twoshot ((ready int) (transport int) (chan-bytes int) (bytes int) (chan-w int)
+                     (cslot int) (ts-loaded int) (two int)) -> bool
+    (cond
+      ((or (= ready 0) (not (= transport 1)) (< chan-w 3) (> chan-w 8)
+           (<= cslot 0) (> (u64v cslot) 1073741824) (= ts-loaded 0)
+           (= two 0) (< (u64v bytes) (u64v two)) (not (= (mod (u64v bytes) 16) 0))
+           (> (u64v bytes) (u64v chan-bytes)) (> (u64v bytes) 1073741824)) nil)
+      ((<= (/ (u64v bytes) 16) (* chan-w (/ cslot 16))) t)
+      (t nil)))
+
+  ;; C os_as_tmo_ns: device spin deadline with launch-wait fallback.
+  (def plan-tmo-ns ((dg-ms int) (launch-ms int)) -> int
+    (let* ((tmo (if (<= dg-ms 0) launch-ms dg-ms))
+           (tmo (if (<= tmo 0) 60000 tmo))
+           (tmo (if (> tmo 2592000000) 2592000000 tmo)))
+      (* (+ tmo 1000) 1000000)))
+
+  ;; C os_as_pg_info_why: 0 graph-off, 1 off-or-hosts-differ, 2 mismatch, 3 pending.
+  (def plan-pg-info-why ((graph-ok int) (os-bytes int) (os-mask int)) -> int
+    (cond
+      ((not (= graph-ok 1)) 0)
+      ((= os-bytes 0) 1)
+      ((= os-mask 0) 2)
+      (t 3)))
+
+  ;; C os_as_after_exchange_needed: exchange completed, graph eligible, no try yet.
+  (def plan-after-needed ((pg int) (aborted int) (has-comm int) (op int) (graph-ok int)
+                          (os-bytes int) (os-mask int) (w int) (capturing int) (tried int)) -> bool
+    (cond
+      ((or (< pg 0) (>= pg 16) (not (= aborted 0)) (= has-comm 0)) nil)
+      ((or (= op 20) (= op 21) (= op 22)) nil)
+      ((or (not (= graph-ok 1)) (= os-bytes 0) (= os-mask 0) (< w 2) (> w 8)
+           (not (= capturing 0)) (not (= tried 0))) nil)
+      (t t))))
