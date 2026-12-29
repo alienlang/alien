@@ -1,4 +1,6 @@
-;;; Groups 21 to 23: segments with a valid CRC but a wrong directory, duplicate keys or raw words out of bounds.
+;;; Groups 21 to 23 and 32: segments with a valid CRC but a wrong directory, duplicate keys,
+;;; raw words out of bounds, a primary key beyond the first column, or a lazy empty table
+;;; whose only offset has moved.
 
 (module query.row_seg_view_forged
   (import result :as res)
@@ -8,9 +10,11 @@
   (import db_mobile.codec :as cd)
   (import db_mobile.verified_view :as vv)
   (import db_mobile.row_seg_view :as rsv)
-  (import query.row_seg_view_checks :only (check-steps ok= bad-record-p ok-str u32s patch))
+  (import query.row_seg_view_checks :only (expect check-steps all-of ok= bad-record-p ok-str
+      u32s patch))
   (import query.row_seg_view_fixtures :only (col table mk-tbl2 mk-row2 adsc-of v2-of rows-hdr))
-  (export g-unknown-directory-table g-lazy-duplicate-keys g-raw-bounds)
+  (import query.row_seg_view_lazy :only (lazy-view tags-v2 lazy-open))
+  (export g-unknown-directory-table g-lazy-duplicate-keys g-raw-bounds g-raw-columns-and-empty-lazy)
 
   ;; Group 21: reject a CRC-valid directory entry for table 1 when the schema contains only table 2.
   (def g-unknown-directory-table () -> bool
@@ -86,7 +90,9 @@
            (:check (equal (sub mbytes (fx+ mo0 off) (fx+ mo0 (fx+ off 8))) word)))
           (ok= (rsv/row-seg-get mvw 3 2) row2)))))
 
-  ;; Group 23: both raw-row encoders accept the ends of the i61 range and of the column range, refuse one step beyond, and refuse -0.0.
+  ;; Group 23: both raw-row encoders accept the ends of the i61 range and of the column
+  ;; range, refuse one step beyond, and refuse -0.0 and infinity beside the largest finite
+  ;; real.
   (def g-raw-bounds () -> bool
     (let ((none (val/col-limit-none)) (lim (val/col-limit-int-range -5 9)) (ones 4294967295))
       (and (bound-p none 12 4026531840 0 t)       ; -2^60
@@ -98,4 +104,83 @@
            (bound-p lim 12 0 9 t)                 ; the maximum, 9
            (bound-p lim 12 0 10 nil)              ; 10
            (bound-p none 21 0 0 t)                ; 0.0
-           (bound-p none 21 2147483648 0 nil)))))  ; -0.0
+           (bound-p none 21 2147483648 0 nil)     ; -0.0
+           (bound-p none 21 2146435071 ones t)    ; the largest finite real
+           (bound-p none 21 2146435072 0 nil)))) ; infinity, the next exponent
+
+  ;; The direct point reply for the only row of a table, or a bad payload when the table is absent.
+  (def- get-span ((vw rsv/RowSegView) (tid i64) (pk i64)) -> (res/Result str cd/CodecErr)
+    (let ((td (rsv/row-seg-find-table vw tid)))
+      (if (null td)
+        (res/Err (cd/CodecBadPayload))
+        (rsv/row-seg-encode-get-at-span vw tid pk (rsv/rowsegtabledir-data-start td)
+                                        (rsv/rowsegtabledir-data-end td) (vv/vv-cache-new 1)))))
+
+  ;; Merge the only table of vw with an overlay.
+  (def- merge-one ((adsc str) (tid i64) (vw rsv/RowSegView) (delta (map i64 dbt/DbRow)))
+      -> (res/Result str cd/CodecErr)
+    (rsv/row-seg-encode-merged adsc (list (rsv/make-rowsegsrc tid vw delta (map)))))
+
+  ;; Bytes may hold zero and 255 without taking the text fallback. A stored bool byte of 2
+  ;; is corruption, and the point reply and both merges must refuse it rather than invent
+  ;; a third bool.
+  (def- raw-bool-bytes-ok () -> bool
+    (check-steps
+      ((:let ((none (val/col-limit-none)) (blob (cat (bytes-byte 0) (bytes-byte 255) "a"))
+              (adsc (adsc-of (table 3 "raw"
+                                    (list (col "flag" 'bool nil) (col "blob" 'bytes t))
+                                    (vec 1 2 3) (vec none none none))))
+              (row (dbt/make-dbrow 1 (vec (dbt/DbInt 1) (dbt/DbBool t) (dbt/DbBytes blob))))
+              (row2 (dbt/make-dbrow 2 (vec (dbt/DbInt 2) (dbt/DbBool nil) (dbt/DbNull))))
+              (raw (v2-of adsc 3 (list row)))))
+       ((res/Ok vw) (rsv/row-seg-open-view raw))
+       (:let ((td (rsv/row-seg-find-table vw 3))
+              (o0 (if (null td) 0 (rsv/rowsegtabledir-data-start td)))))
+       ;; The reply ends with the true tag, the bytes tag, the length and the blob itself.
+       (:check (expect (res/Ok body) (get-span vw 3 1)
+                 (and (fx= (len body) 43) (fx= (at body 34) 2) (fx= (at body 35) 6)
+                      (fx= (bytes-u32-at body 36) 3) (equal (sub body 40 43) blob))))
+       (:check (and (ok= (rsv/row-seg-get vw 3 1) row) (ok= (merge-one adsc 3 vw (map)) raw)))
+       ;; The bool byte sits 12 bytes into the row, after the count, key and bool tag.
+       ((res/Ok forged) (rsv/row-seg-open-view (patch raw (fx+ o0 12) (bytes-byte 2)))))
+      (all-of (list (get-span forged 3 1) (merge-one adsc 3 forged (map))
+                    (merge-one adsc 3 forged (put (map) 2 row2)))
+        (lambda (r) (bad-record-p r)))))
+
+  ;; The primary key need not come first. The reply must check the key column, not the
+  ;; integer before it, and a row whose first integer happens to equal the directory key
+  ;; still fails when its key column does not.
+  (def- shifted-pk-ok () -> bool
+    (check-steps
+      ((:let ((none (val/col-limit-none))
+              (mt (val/make-mobiletable
+                    (dbt/make-tableschema 4 "shifted" 1 "id"
+                      (list (col "n" 'i64 nil) (col "id" 'i64 nil) (col "tag" 'str nil)) nil 'local)
+                    (vec 1 2 3) (vec none none none) (val/SyncLocal) nil 0))
+              (adsc (adsc-of mt))
+              (row (dbt/make-dbrow 10 (vec (dbt/DbInt 7) (dbt/DbInt 10) (dbt/DbText "x"))))
+              (bad (dbt/make-dbrow 10 (vec (dbt/DbInt 10) (dbt/DbInt 11) (dbt/DbText "x"))))
+              (raw (v2-of adsc 4 (list row)))))
+       ((res/Ok vw) (rsv/row-seg-open-view raw))
+       (:check (and (ok= (rsv/row-seg-get vw 4 10) row) (res/ok-p (get-span vw 4 10))
+                    (not (equal (ok-str (get-span vw 4 10)) ""))
+                    (ok= (merge-one adsc 4 vw (map)) raw)))
+       ((res/Ok forged) (rsv/row-seg-open-view (v2-of adsc 4 (list bad)))))
+      (and (bad-record-p (get-span forged 4 10)) (bad-record-p (rsv/row-seg-get forged 4 10))
+           (bad-record-p (merge-one adsc 4 forged (map))))))
+
+  ;; A lazy open still checks an empty table, because its only offset must be both ends of
+  ;; its data. The valid segment opens with that table present, while moving the offset by
+  ;; one byte refuses the whole segment.
+  (def- lazy-empty-ok () -> bool
+    (let* ((pay (tags-v2 nil)) (dir (bytes-u32-at pay 12)) (offs (bytes-u32-at pay (fx+ dir 16)))
+           (z (lazy-open pay nil)))
+      (if (null z)
+        nil
+        (and (fx= (vec-len (rsv/rowsegview-tables (lazy-view z))) 1)
+             (fx= (rsv/rowsegtabledir-nrows (vec-ref (rsv/rowsegview-tables (lazy-view z)) 0)) 0)
+             (null (lazy-open (patch pay offs (bytes-u32 (fx+ (bytes-u32-at pay offs) 1))) nil))))))
+
+  ;; Group 32: raw bytes and bool columns, a shifted primary key, and the lazy empty-table endpoint.
+  (def g-raw-columns-and-empty-lazy () -> bool
+    (and (raw-bool-bytes-ok) (shifted-pk-ok) (lazy-empty-ok))))

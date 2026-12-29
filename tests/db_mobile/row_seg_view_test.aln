@@ -6,12 +6,13 @@
 
 (import query.row_seg_view_format :only (g-v2-roundtrip-lookup g-v1-compat-and-engine g-overlay-range-merge
     g-hostile-forged))
-(import query.row_seg_view_budgets :only (g-hostile-schema-and-budgets))
+(import query.row_seg_view_budgets :only (g-hostile-schema-and-budgets g-exact-budgets))
 (import query.row_seg_view_encode :only (g-m5-fused-ckpt-and-wal-parity g-multi-chunk-ckpt-stack g-zero-table-adrs-v2
     g-v2-text-boundaries))
 (import query.row_seg_view_widths :only (wide-segment-ok tiny-reopen-ok))
 (import query.row_seg_view_lifecycle :only (lifecycle-ok wide-first-ok sparse-ok))
-(import query.row_seg_view_forged :only (g-unknown-directory-table g-lazy-duplicate-keys g-raw-bounds))
+(import query.row_seg_view_forged :only (g-unknown-directory-table g-lazy-duplicate-keys
+    g-raw-bounds g-raw-columns-and-empty-lazy))
 (import query.row_seg_view_merges :only (g-merge-across-blocks g-merge-corrupt-blocks g-merge-progress))
 (import query.row_seg_view_merge_forged :only (g-sweep-order g-merge-forged-spans g-merge-forged-order
     g-merge-span-limits))
@@ -42,4 +43,6 @@
     (g-raw-bounds)
     ;; 24 to 30: checkpoint merges and sweeps of lazy segments, across blocks, over damaged blocks and forged arrays.
     (g-merge-across-blocks) (g-merge-corrupt-blocks) (g-sweep-order) (g-merge-forged-spans)
-    (g-merge-forged-order) (g-merge-progress) (g-merge-span-limits)))
+    (g-merge-forged-order) (g-merge-progress) (g-merge-span-limits)
+    ;; 31 and 32: exact budgets, raw columns and the lazy empty-table endpoint.
+    (g-exact-budgets) (g-raw-columns-and-empty-lazy)))
