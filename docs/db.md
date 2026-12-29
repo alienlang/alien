@@ -678,8 +678,6 @@ no safe way yet.
 TCP Raft (`db.acr_raft_tcp`):
 - **Size limits:** a cluster takes at most 100,000 rows, and no node makes snapshots. Once the log is full, at 224 MiB, it
   [can only be read](#the-size-limits-of-a-raft-cluster).
-- **Lagging nodes:** a node that is behind by more than 4 MiB in its next 64 entries never catches up, and its elections
-  push the leader out again and again.
 
 The embedded database, its WAL and the single-node server don't use this replication code.
 
@@ -688,9 +686,10 @@ The embedded database, its WAL and the single-node server don't use this replica
 [`acr_raft_tcp.aln`](../lib/db/acr_mods/acr_raft_tcp.aln) runs each Raft replica in an independent OS process over loopback `127.0.0.1` TCP sockets ([`lib/acr_mods/acr_net.aln`](../lib/acr_mods/acr_net.aln)) with:
 - Length-prefixed CRC32C-framed RPCs (`<= 4 MiB`), monotonic deadlines, and fail-closed `fdatasync` persistence of `raft_meta.bin` (`term`, `voted_for`, `applied_idx`) and `raft_log.bin` before granting votes or acknowledging `AppendEntries`.
 - Defined behavior on disk errors: a node never acknowledges, votes or counts an entry that isn't on its disk (see below).
+- A follower that is behind gets the missing entries in requests of at most 64 entries, whose payload is at most 4 MiB (the frame has 8 bytes more). The leader refuses a row that wouldn't fit into a request of its own (more than 4,194,214 encoded bytes) with `RAFT-ST-ERR`, before it is in the log. Older versions took up to 69 bytes more. An entry with such a row is sent alone, in a request that is longer by as much; its sender and its receiver both have to run this version.
 - Content-CRC32C-verified `SnapReq` snapshot installation and Raft Section 6.4 ReadIndex linearizable reads.
 - Tested end-to-end in [`tests/db/distributed/raft_tcp_test.aln`](../tests/db/distributed/raft_tcp_test.aln) with real `SIGKILL` (`kill -9`) leader termination (**~327 ms** failover election, **~78 ms** restarted-leader catch-up to byte-identical CRC32C state).
-- Disk faults and damaged files are tested on real processes in [`raft_tcp_disk_test.aln`](../tests/db/distributed/raft_tcp_disk_test.aln), and the size limits in [`raft_tcp_limit_test.aln`](../tests/db/distributed/raft_tcp_limit_test.aln).
+- Disk faults and damaged files are tested on real processes in [`raft_tcp_disk_test.aln`](../tests/db/distributed/raft_tcp_disk_test.aln), the size limits in [`raft_tcp_limit_test.aln`](../tests/db/distributed/raft_tcp_limit_test.aln), and large rows and nodes that are far behind in [`raft_tcp_request_test.aln`](../tests/db/distributed/raft_tcp_request_test.aln).
 
 #### What a node does when its disk fails
 

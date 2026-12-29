@@ -1,4 +1,4 @@
-;;; tests/db/distributed/raft_tcp_disk_helpers.aln -- Real Raft node processes for raft_tcp_disk_test and raft_tcp_limit_test
+;;; tests/db/distributed/raft_tcp_disk_helpers.aln -- Real Raft node processes for the raft_tcp_{disk,limit,request}_test suites
 ;;; A node is a child of the test: the same binary, started with --node-id. Faults come from outside, without root:
 ;;;   A short or refused write: `prlimit` lowers the file-size limit of the running node, which ignores SIGXFSZ.
 ;;;   A failed fdatasync: the file is a link to /dev/null, which takes every write and refuses fdatasync.
@@ -218,11 +218,11 @@
 
   ;; The frame of entry r as raft_log.bin has it.
   (def frame ((r rtcp/RaftLogRec)) -> str
-    (let ((rb (rtcp/raftlogrec-row-bytes r)))
-      (match (rtcp/raft-tcp-encode-frame
-               (bytes-concat (list (i61 (rtcp/raftlogrec-term r)) (i61 (rtcp/raftlogrec-index r)) (bytes-byte (rtcp/raftlogrec-op-kind r))
-                                   (i61 (rtcp/raftlogrec-tid r)) (i61 (rtcp/raftlogrec-pk r)) (dbt/enc-u32 (len rb)) rb)))
-        ((res/Ok b) b) ((res/Err e) (error e)))))
+    (let* ((rb (rtcp/raftlogrec-row-bytes r))
+           (pay (bytes-concat (list (i61 (rtcp/raftlogrec-term r)) (i61 (rtcp/raftlogrec-index r)) (bytes-byte (rtcp/raftlogrec-op-kind r))
+                                    (i61 (rtcp/raftlogrec-tid r)) (i61 (rtcp/raftlogrec-pk r)) (dbt/enc-u32 (len rb)) rb)))
+           (n (len pay)) (b (lambda ((k i64)) -> str (bytes-byte (fxand (fxshr n k) 255)))))
+      (bytes-concat (list (b 24) (b 16) (b 8) (b 0) pay (dbt/enc-u32 (dbt/crc32c pay))))))
 
   ;; raft_meta.bin of a node in term tm without a vote or a snapshot, which has applied entry applied.
   (def meta-bytes ((tm i64) (applied i64)) -> str

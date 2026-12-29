@@ -1,0 +1,106 @@
+;;; tests/db/distributed/raft_tcp_request_test.aln -- What one request between real Raft nodes holds: large rows, a follower far behind
+;;; Run with:
+;;;   build/alien --acr -O2 --lib-dir lib --file tests/db/distributed/raft_tcp_request_test.aln --run main
+;;; To run single cases: build with --out-elf <file>, then <file> --call main -- <case> <case>.
+
+(import result :as res)
+(import acr_net :as net)
+(import db.acr_raft_tcp :as rtcp)
+(import raft_tcp_disk_helpers :only (node-pid Ctx ctx-dir ctx-ports chk must-sh nap must-start kill9 call status seen
+                                     row-bytes put-rec recs ae doubled text-3m limit term-of long-wal made-log
+                                     leader-of puts all-rows others three seen3 dec peer acked run-case child-p
+                                     finish))
+
+;; Rows lo..hi with text tx, written one after the other: how many are acknowledged.
+(def- big-puts ((c Ctx) (lo i64) (hi i64) (tx str)) -> i64 (!io !actors)
+  (if (fx> lo hi) 0 (let ((ok (big-put c lo tx 0))) (fx+ (if ok 1 0) (big-puts c (fx+ lo 1) hi tx)))))
+
+;; Write row k with tx, trying the nodes in turn at most 60 times: t when it is acknowledged.
+(def- big-put ((c Ctx) (k i64) (tx str) (tries i64)) -> bool (!io !actors)
+  (cond ((fx= tries 60) nil)
+        ((eq (acked (at (ctx-ports c) (fxmod tries 3)) (rtcp/ClientPut 1 k (row-bytes k tx))) 'done) t)
+        (t (let ((_ (nap 50))) (big-put c k tx (fx+ tries 1))))))
+
+;; The term of the leader among ids, or 0.
+(def- leader-term ((c Ctx) (ids (list i64))) -> i64 (!io !actors) (let ((l (leader-of c ids 200))) (if (fx< l 0) 0 (term-of (at (ctx-ports c) l)))))
+
+;; A follower misses 64 rows of 1.1 MiB, more than one request between nodes and more than one string can hold. It catches
+;; up, and the cluster is quiet then. Before the limit in bytes it got nothing, and the term rose by about 50 meanwhile.
+(def- case-far-behind ((c Ctx)) -> bool (!io !fs !fs-ro !exec !try !actors)
+  (let* ((t3 (three c)) (ns (car t3)) (l (cdr t3)) (f (car (others l))) (_k (kill9 (at ns f)))
+         (k (big-puts c 101 164 (sub (text-3m) 0 1153434))) (t1 (leader-term c (others f))) (n (must-start c f))
+         (ok (all-rows c (list 0 1 2) 69 600)) (t2 (leader-term c (list 0 1 2))) (_w (nap 2000)) (t3b (leader-term c (list 0 1 2)))
+         (c1 (chk (cat "far behind: the follower gets all " (str k) " large rows (" (seen (at (ctx-ports c) f)) "), and the term goes from " (str t1) " to " (str t2) ", and to " (str t3b) " in the next 2 s")
+                  (and (fx= k 64) ok (fx> t2 0) (fx<= (fx- t2 t1) 20) (fx<= (fx- t3b t2) 5))))
+         (_e (progn (kill9 n) (kill9 (at ns l)) (kill9 (at ns (car (cdr (others l))))))))
+    c1))
+
+;; The largest row that a client can write is written on every node. One byte more is refused before it is in the log, and
+;; the cluster goes on.
+(def- case-largest-row ((c Ctx)) -> bool (!io !fs !fs-ro !exec !try !actors)
+  (let* ((ns (vec (must-start c 0) (must-start c 1) (must-start c 2))) (_l (leader-of c (list 0 1 2) 200)) (tx (text-4m)) (fits (text-for 4194214 1))
+         (a (big-puts c 1 1 (sub tx 0 fits))) (_w (all-rows c (list 0 1 2) 1 200)) (e (refusal c 2 (sub tx 0 (fx+ fits 1)) 40)) (b (puts c 0 3 5)) (s (all-rows c (list 0 1 2) 4 200))
+         (c1 (chk (cat "largest row: it is written on every node, one byte more is refused (status " (str e) "), and the cluster goes on, " (seen3 c))
+                  (and (fx= a 1) (fx= e (rtcp/RAFT-ST-ERR)) (fx= b 3) s))) (_e (progn (kill9 (at ns 0)) (kill9 (at ns 1)) (kill9 (at ns 2)))))
+    c1))
+
+;; 4 MiB of text.
+(def- text-4m () -> str (doubled "abcd" 20))
+
+;; The length of the text with which row k has n encoded bytes.
+(def- text-for ((n i64) (k i64)) -> i64 (fx- n (len (row-bytes k ""))))
+
+;; The leader's status for row k with tx, asked again when the node isn't the leader or doesn't answer.
+(def- refusal ((c Ctx) (k i64) (tx str) (tries i64)) -> i64 (!io !actors)
+  (let ((r (match (call (at (ctx-ports c) (fxmod tries 3)) (rtcp/ClientPut 1 k (row-bytes k tx))) ((rtcp/ClientResp st _ _) st) (_ -1))))
+    (if (or (fx= tries 0) (not (or (fx= r -1) (fx= r (rtcp/RAFT-ST-NOT-LEADER))))) r (let ((_ (nap 50))) (refusal c k tx (fx- tries 1))))))
+
+;; An older leader took rows of up to 4,194,283 bytes, which with their entry are 69 bytes longer than a request. Such an
+;; entry is in the log of node 0 only, and node 2 is down: node 1 gets it, and the two go on.
+(def- case-old-entry ((c Ctx)) -> bool (!io !fs !fs-ro !exec !try !actors)
+  (let* ((_s (long-wal c 1 1 "x")) (big (sub (text-4m) 0 (text-for 4194283 1000))) (_f (made-log c 5 big 0)) (_c (must-sh "cp -a \"$1/node_0\" \"$1/node_1\"" (ctx-dir c))) (_g (made-log c 6 big 0))
+         (a (must-start c 0)) (b (must-start c 1)) (ok (all-rows c (list 0 1) 6 200)) (l (leader-of c (list 0 1) 200)) (t1 (leader-term c (list 0 1))) (k (puts c (if (fx< l 0) 0 l) 11 13)) (s (all-rows c (list 0 1) 9 200)) (t2 (leader-term c (list 0 1)))
+         (c1 (chk (cat "entry of an older version that is longer than a request: the other node gets it, and 3 more rows are written (" (str k) "), " (seen (at (ctx-ports c) 0)) "; " (seen (at (ctx-ports c) 1)) "; term " (str t1) " to " (str t2))
+                  (and ok (fx= k 3) s (fx> t1 0) (fx<= t1 115) (fx<= (fx- t2 t1) 10)))) (_e (progn (kill9 a) (kill9 b))))
+    c1))
+
+;; Actor: a peer on port p that grants every vote. It has no entries, so it refuses each request until the leader sends from
+;; the first entry on, and then tells `to` how many entries came in that one. It ends 10 s later.
+(def- empty-peer ((p i64) (to (pid i64))) -> bool (!io !actors)
+  (match (net/acr-tcp-listen-opt p) (l (if (null l) (error "tcp listen failed") (empty-peer-loop (car l) to (fx+ (net/acr-monotonic-ns) 10000000000))))))
+
+;; Serve one connection after the other until end.
+(def- empty-peer-loop ((l i64) (to (pid i64)) (end i64)) -> bool (!io !actors)
+  (if (fx> (net/acr-monotonic-ns) end) (net/acr-tcp-close l)
+    (let ((h (net/acr-tcp-accept-opt l 50)))
+      (progn
+        (if (null h) t
+          (let* ((_a (match (rtcp/raft-tcp-read-frame h 1000)
+                       ((res/Ok (rtcp/RVReq tm _ _ _)) (rtcp/raft-tcp-write-frame h (rtcp/RVResp tm t 1) 400))
+                       ((res/Ok (rtcp/AEReq tm _ prev _ _ rnd es)) (if (fx= prev 0) (progn (send to (length es)) nil) (rtcp/raft-tcp-write-frame h (rtcp/AEResp tm nil 0 1 rnd) 400)))
+                       (_ nil))))
+            (net/acr-tcp-close h)))
+        (empty-peer-loop l to end)))))
+
+;; The first eight entries fill a request to the last byte: the leader sends just these eight in one, though a ninth is
+;; small. Its number of open files stays the same while none of its requests gets an answer.
+(def- case-one-request ((c Ctx)) -> bool (!io !fs !fs-ro !exec !try !actors)
+  (let* ((n (must-start c 0)) (p (at (ctx-ports c) 0)) (small (recs 1 5 "x")) (used (fx+ 53 (fx* 8 37))) (r1 (len (row-bytes 1 "x"))) (left (fx- (rtcp/RAFT-TCP-MAX-FRAME) (fx+ used (fx* 5 r1)))) (third (fx/ left 3))
+         (rec (lambda ((i i64) (m i64)) -> rtcp/RaftLogRec (rtcp/make-raftlogrec 100 i (rtcp/RAFT-OP-PUT) 1 i (row-bytes i (sub (text-4m) 0 (text-for m i))))))
+         (a (ae p 1000 0 0 (append small (list (rec 6 third) (rec 7 third) (rec 8 (fx- left (fx* 2 third))))))) (b (ae p 2000 8 0 (list (put-rec 100 9 "x"))))
+         (_p (progn (spawn empty-peer (list (at (ctx-ports c) 1) (self))) (spawn empty-peer (list (at (ctx-ports c) 2) (self))))) (m (recv-timeout 9000)) (got (if (null m) -1 (cdr m)))
+         (c1 (chk (cat "one request: eight entries of 4 MiB together go in one (" (str got) ")") (and (eq a 'yes) (eq b 'yes) (fx= got 8))))
+         (files (lambda () -> i64 (dec (must-sh "ls /proc/$1/fd | wc -l" (node-pid n))))) (f1 (files)) (_w (nap 4000)) (f2 (files))
+         (c2 (chk (cat "one request: the leader closes every connection (" (str f1) " open files, " (str f2) " four seconds later)") (and (fx> f1 0) (fx<= f2 (fx+ f1 3))))) (_k (kill9 n)))
+    (and c1 c2)))
+
+;; Every case, in order.
+(def- cases ((base str)) -> (list bool) (!io !fs !fs-ro !exec !try !actors)
+  (list (run-case base "far-behind" case-far-behind) (run-case base "largest-row" case-largest-row) (run-case base "old-entry" case-old-entry)
+        (run-case base "one-request" case-one-request)))
+
+;; Entry point: a child node with --node-id, else the cases.
+(def main () -> i64 (!io !fs !fs-ro !exec !try !actors)
+  (if (child-p)
+    (rtcp/raft-tcp-node-main (cli-args))
+    (let ((base (must-sh "mktemp -d -t raft-request.XXXXXXXX" ""))) (finish base (cases base) "ALL RAFT REQUEST CASES PASSED" "raft_tcp_request_test: a case failed"))))

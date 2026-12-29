@@ -140,6 +140,11 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   code in one module could slow down a loop in another: ten new helpers in the CSS selector cost the HTML5 parser its
   fast path. The search now covers every helper. The CI gate for the HTML5 hot loops passes again.
 - The database design points to the known problems of change streams and rejoins.
+- **A TCP Raft follower that is far behind catches up:** `db.acr_raft_tcp` put up to 64 entries in one request, whatever their size, and
+  requests over 4 MiB are never sent. A follower that had missed that much got nothing at all, not even a heartbeat, and its
+  elections pushed the leader out again and again. Requests are now limited in bytes too, and the leader refuses a row that
+  can't fit into one. Older versions took rows that were up to 69 bytes too long. An entry with such a row is sent too, once
+  both nodes run this version.
 - **A TCP Raft node with more than 64 MiB of rows:** a status request joined all rows into one string for their checksum. That
   raised, and the node answered nothing any more. The checksum is now computed row by row, with the same value.
 - **A row limit for TCP Raft clusters:** at 100,000 rows, one write of a new row was committed and could never be applied. From then
@@ -191,8 +196,7 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   ([details](db.md#on-disk-format--offline-salvage)). `WalDb`, `db.pitr` backups and AlienMVC still have the old limit.
 - The AlienDB guide lists the known problems of the `ALNR` cluster and of TCP Raft. Acknowledged writes can be lost
   after a failover, a membership change, a move whose `MIG_COMMIT` reply gets lost or a stale read in a transaction.
-  Clusters with one replica for each shard are affected by the move and the stale reads. A Raft node whose next 64
-  missing entries are over 4 MiB never catches up. The guide gives advice only where a test has shown that it works, and no longer promises
+  Clusters with one replica for each shard are affected by the move and the stale reads. The guide gives advice only where a test has shown that it works, and no longer promises
   exactly-once change streams.
 - Removed the seven unreachable `DL-CLEAR`..`DL-DRAW-TEXT` opcode constants from `lib/os/ui_mods/raster_2d.aln` (they were shadowed by the case-insensitively equal `dl-clear`..`dl-draw-text` builder functions).
 - **A killed ACR actor's cleanup no longer waits behind another actor beside an idle worker:** when a file job ended just as
