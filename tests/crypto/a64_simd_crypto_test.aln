@@ -12,7 +12,7 @@
 ;;; at a branch target comes from its predecessors, and at each instruction the rows must give that CFA and those saved registers.
 ;;; The walk knows the instructions that these leaves use and refuses any other by name, so a leaf with a new one needs a line in
 ;;; `writes-first` or `classify-mn`. A leaf must save x19..x28 and d8..d15 before it writes them, and must not store over a save
-;;; that it still needs or free it. Not covered: stores through registers other than sp. The AES-GCM leaves and
+;;; that it still needs or free it, nor store outside its frame. Not covered: stores through registers other than sp. The AES-GCM leaves and
 ;;; rt_aead_chacha20_avx2 store single bytes at [sp, xN] while d8..d15 are saved; the compiler gives them no rows for d8..d15, and
 ;;; the walk lets these stores pass there.
 ;;; Checked are .eh_frame and .debug_frame of ELF objects (as objdump or readelf prints them, without their CIE), .debug_frame of
@@ -296,7 +296,8 @@
 (def- names-sp ((toks (list str))) -> bool
   (and (not (null toks)) (or (member (s/trim (car toks)) (list "sp" "wsp")) (names-sp (cdr toks)))))
 
-;; The instructions of these leaves that write their first operand and nothing else.
+;; The instructions of these leaves that write their first operand and nothing else. `mov` and `fmov` to `v8.d[1]` leave d8 alone;
+;; a write to any other element of a register counts as a write to its low half.
 (def- writes-first () -> (list str)
   (list "adc" "adcs" "add" "adds" "adr" "adrp" "aese" "aesmc" "and" "bcax" "csel" "dup" "eor" "eor3" "ext" "fmov" "lsl" "lsr" "mov"
         "movi" "movk" "mul" "mvn" "neg" "orr" "pmull" "pmull2" "rax1" "rbit" "rev" "rev32" "rev64" "ror" "sha256h" "sha256h2"
@@ -306,8 +307,10 @@
 ;; Classify one of the known loads and stores, which have one or two registers and one address.
 ;;   `'sp-st`   a store to the frame: the 8-byte saves `((dwreg . off) ...)` and the bytes `(off . len)` that it writes
 ;;   `'sp-ld`   an 8-byte load from the frame into callee-saved registers `((dwreg . off) ...)`
-;;   `'sp-odd`  a frame access of another width that names callee-saved registers: these, and its bytes `(off . len)`
-;;   `'sp-idx`  a store at `[sp, xN]`
+;;   `'sp-odd`  a load of another width into callee-saved registers: these, and its bytes `(off . len)`
+;;   `'sp-odst` an `stp`, `str` or `stur` of them of another width, which could be meant as a save: the same. The other stores, such
+;;              as `strb`, only read their registers.
+;;   `'sp-idx`  a store at `[sp, xN]`: the bytes that it writes
 ;;   `'plain`   any other: the callee-saved registers that it writes
 (def- classify-mem ((pc i64) (mn str) (ops str)) -> (list any)
   (let* ((st-p (s/starts-with mn "st")) (regs (pre-bracket-regs ops)) (mem (parse-sp-mem ops)) (named (cs-regs regs))
@@ -318,8 +321,8 @@
       ((or (member 29 named) (member 30 named)) (bad "unexpected x29/x30 memory op"))
       ((eq mem 'wb) (bad "unexpected sp writeback"))
       ((and (eq mem 'idx) (pairp named)) (bad "indexed [sp] callee-save access"))
-      ((and (eq mem 'idx) st-p) (list pc 'sp-idx 0 0))
-      ((and (fixnump mem) (pairp named) (not (fx= w 8))) (list pc 'sp-odd named (cons mem (fx* w (len regs)))))
+      ((and (eq mem 'idx) st-p) (list pc 'sp-idx (fx* w (len regs)) 0))
+      ((and (fixnump mem) (pairp named) (not (fx= w 8)) (or (not st-p) (member mn (list "stp" "str" "stur")))) (list pc (if st-p 'sp-odst 'sp-odd) named (cons mem (fx* w (len regs)))))
       ((and (fixnump mem) st-p)
        (list pc 'sp-st (if (member mn (list "stp" "str" "stur")) (collect-cs-ops regs mem nil) nil) (cons mem (fx* w (len regs)))))
       ((and (fixnump mem) (pairp named)) (list pc 'sp-ld (collect-cs-ops regs mem nil) 0))
@@ -344,7 +347,7 @@
       ((member mn (list "cmp" "tst")) (list pc 'plain nil 0))
       ((member mn (list "ldp" "ldr" "ldur" "ldrb" "ldrh" "stp" "stnp" "str" "stur" "sttr" "strb" "sturb" "strh" "sturh"))
        (classify-mem pc mn ops))
-      ((and (member mn (writes-first)) (known-regs (list (car toks)))) (list pc 'plain (cs-regs (list (car toks))) 0))
+      ((and (member mn (writes-first)) (known-regs (list (car toks)))) (list pc 'plain (if (and (member mn (list "mov" "fmov")) (s/starts-with ops "v") (s/ends-with (car toks) ".d[1]")) nil (cs-regs (list (car toks)))) 0))
       (t (list pc 'bad (cat "instruction that the walk does not know: " mn " " ops) 0)))))
 
 ;; Extract symbol header name and start address from `<hex> <<name>>:`, or `nil`.
@@ -383,7 +386,7 @@
       ((not (s/starts-with t0 "DW_CFA_")) nil)
       ((s/starts-with t0 "DW_CFA_advance_loc")
        (let ((p (string-find t0 " to " 0)))
-         (if (fx>= p 0) (list 'adv (parse-hex (sub t0 (fx+ p 4) (len t0)))) nil)))
+         (if (fx>= p 0) (list 'adv (parse-hex (sub t0 (fx+ p 4) (len t0)))) (list 'other t0))))
       ((s/starts-with t0 "DW_CFA_def_cfa:")
        (let* ((r (parse-cfa-reg t0))
               (pl (string-find t0 "+" 0))
@@ -391,15 +394,15 @@
               (v (cond ((fx>= pl 0) (parse-dec-at t0 (fx+ pl 1) (len t0) 0 nil))
                        ((fx>= of 0) (parse-dec-at t0 (fx+ of 4) (len t0) 0 nil))
                        (t -1))))
-         (if (and (fx>= r 0) (fx>= v 0)) (list 'cfa r v) nil)))
+         (if (and (fx>= r 0) (fx>= v 0)) (list 'cfa r v) (list 'other t0))))
       ((or (s/starts-with t0 "DW_CFA_offset:") (s/starts-with t0 "DW_CFA_offset_extended:"))
        (let* ((r (parse-cfa-reg t0))
               (mn (string-find t0 "-" 0))
               (v (if (fx>= mn 0) (parse-dec-at t0 (fx+ mn 1) (len t0) 0 nil) -1)))
-         (if (and (fx>= r 0) (fx> v 0)) (list 'off r v) nil)))
+         (if (and (fx>= r 0) (fx> v 0)) (list 'off r v) (list 'other t0))))
       ((or (s/starts-with t0 "DW_CFA_restore:") (s/starts-with t0 "DW_CFA_restore_extended:"))
        (let ((r (parse-cfa-reg t0)))
-         (if (fx>= r 0) (list 'res r) nil)))
+         (if (fx>= r 0) (list 'res r) (list 'other t0))))
       ((equal t0 "DW_CFA_nop") nil)
       (t (list 'other t0)))))
 
@@ -441,7 +444,7 @@
                  (index-fdes-loop (cdr lines) sec cur-lo cur-hi (if (null op) cur-ops (cons op cur-ops)) dm em))))))))))
 
 ;; Evaluate parsed FDE `ops` within `[lo, hi)` up to `target-pc`, returning `#(cfa-reg cfa-off saved-map)` or `#(-1 -1 (map))`
-;; when `target-pc` lies outside `[lo, hi)`, an advance moves backward or past `hi`, or a row uses another instruction.
+;; when `target-pc` lies outside `[lo, hi)` or an advance moves backward or past `hi`.
 (def- eval-fde-at ((ops (list any)) (target-pc i64) (lo i64) (hi i64) (loc i64) (creg i64) (coff i64) (sv any)) -> (vec any)
   (cond
     ((or (fx< target-pc lo) (fx>= target-pc hi)) (vec -1 -1 (map)))
@@ -456,7 +459,6 @@
               ((fx> npc target-pc) (vec creg coff sv))
               (t (eval-fde-at (cdr ops) target-pc lo hi npc creg coff sv)))))
          ((fx> loc target-pc) (vec creg coff sv))
-         ((eq k 'other) (vec -1 -1 (map)))
          ((eq k 'cfa) (eval-fde-at (cdr ops) target-pc lo hi loc (nth 1 op) (nth 2 op) sv))
          ((eq k 'off) (eval-fde-at (cdr ops) target-pc lo hi loc creg coff (put sv (nth 1 op) (nth 2 op))))
          ((eq k 'res) (eval-fde-at (cdr ops) target-pc lo hi loc creg coff (del sv (nth 1 op))))
@@ -582,6 +584,8 @@
          ((fx< cfa a1) (vec nil (cat "negative CFA after add sp at pc=" (str pc)) pend mc ever sret chg))
          ((fx>= hit 0) (vec nil (cat "add sp frees the live save slot of reg" (str hit) " at pc=" (str pc)) pend mc ever sret chg))
          (t (walk-leaf-dis rest lo hi fde-ops pend (cons (fx- cfa a1) sv) mc ever sret chg check-p gpr-only-p)))))
+    ((and (or (eq k 'sp-st) (eq k 'sp-odst)) (or (fx< (car a2) 0) (fx> (fx+ (car a2) (cdr a2)) cfa)))
+     (vec nil (cat "store outside the frame of " (str cfa) " bytes at pc=" (str pc)) pend mc ever sret chg))
     ((eq k 'sp-st)
      (let* ((hit (hit-slot (all-cs-dwregs) sv cfa (car a2) (cdr a2)))
             (r (if (fx>= hit 0) nil (step-ref-saves a1 cfa sv ever))))
@@ -589,12 +593,12 @@
          ((fx>= hit 0) (vec nil (cat "store over the live save slot of reg" (str hit) " at pc=" (str pc)) pend mc ever sret chg))
          ((null r) (vec nil (cat "invalid callee-save store at pc=" (str pc)) pend mc ever sret chg))
          (t (walk-leaf-dis rest lo hi fde-ops pend (cons cfa (car r)) mc (cdr r) sret chg check-p gpr-only-p)))))
-    ((and (eq k 'sp-odd) (fx>= (first-unsaved a1 sv) 0))
+    ((and (or (eq k 'sp-odd) (eq k 'sp-odst)) (fx>= (first-unsaved a1 sv) 0))
      (vec nil (cat "frame access of unsaved reg" (str (first-unsaved a1 sv)) " in other than 8 bytes at pc=" (str pc)) pend mc ever sret chg))
-    ((and (eq k 'sp-odd) (fx>= (hit-slot (all-cs-dwregs) sv cfa (car a2) (cdr a2)) 0))
+    ((and (or (eq k 'sp-odd) (eq k 'sp-odst)) (fx>= (hit-slot (all-cs-dwregs) sv cfa (car a2) (cdr a2)) 0))
      (vec nil (cat "access of other than 8 bytes at the live save slot of reg" (str (hit-slot (all-cs-dwregs) sv cfa (car a2) (cdr a2)))
                    " at pc=" (str pc)) pend mc ever sret chg))
-    ((and (eq k 'sp-idx) (fx>= (first-saved (row-dwregs gpr-only-p) sv) 0))
+    ((and (eq k 'sp-idx) (fx>= (first-saved (row-dwregs (and gpr-only-p (fx= a1 1))) sv) 0))
      (vec nil (cat "store at a variable offset from sp with live saves at pc=" (str pc)) pend mc ever sret chg))
     ((and (eq k 'plain) (fx>= (first-unsaved a1 sv) 0))
      (vec nil (cat "write to unsaved reg" (str (first-unsaved a1 sv)) " at pc=" (str pc)) pend mc ever sret chg))
@@ -627,6 +631,10 @@
 (def- pairs-to-map ((pairs (list (pair i64 i64))) (m any)) -> any
   (if (null pairs) m (pairs-to-map (cdr pairs) (put m (caar pairs) (cdar pairs)))))
 
+;; The first line among `ops` with an instruction that `parse-fde-op` does not know, or "".
+(def- unknown-row ((ops (list any))) -> str
+  (cond ((null ops) "") ((eq (car (car ops)) 'other) (cadr (car ops))) (t (unknown-row (cdr ops)))))
+
 ;; Verify one leaf `(sym max-cfa expected-saves [gpr-only-p])` in `dis-map` and `fde-map`, requiring the FDE `[lo, hi)`
 ;; span to cover every instruction of `sym` through `end-pc`. Returns `""` on success or error text.
 (def- check-one-leaf-cfi ((label str) (dis-map any) (fde-map any) (spec (list any))) -> str
@@ -644,9 +652,10 @@
           (cat label " " sym ": missing FDE at pc=" (str lo))
           (let ((end-pc (fx+ (nth 0 (car (reverse insns))) 4))
                 (fde-hi (car fde)))
-            (if (not (fx= fde-hi end-pc))
-              (cat label " " sym ": FDE end " (str fde-hi) " != symbol end " (str end-pc))
-              (let ((res (verify-leaf-fde-fix insns lo fde-hi (cdr fde) (map) (map) 6 gpr-only-p)))
+            (cond
+              ((not (fx= fde-hi end-pc)) (cat label " " sym ": FDE end " (str fde-hi) " != symbol end " (str end-pc)))
+              ((not (equal (unknown-row (cdr fde)) "")) (cat label " " sym ": row that the check does not know: " (unknown-row (cdr fde))))
+              (t (let ((res (verify-leaf-fde-fix insns lo fde-hi (cdr fde) (map) (map) 6 gpr-only-p)))
                 (cond
                   ((not (at res 0)) (cat label " " sym ": " (at res 1)))
                   ((not (at res 5)) (cat label " " sym ": no ret reached"))
@@ -654,7 +663,7 @@
                    (cat label " " sym ": max CFA " (str (at res 3)) " != expected " (str want-cfa)))
                   ((not (saved-maps-eq-loop (row-dwregs gpr-only-p) (at res 4) want-sv))
                    (cat label " " sym ": saved registers" (saves-text (row-dwregs gpr-only-p) (at res 4)) " != expected" (saves-text (row-dwregs gpr-only-p) want-sv)))
-                  (t ""))))))))))
+                  (t "")))))))))))
 
 ;; Verify all leaf specs in `specs` against `dis-map` and `fde-map`, failing on the first mismatch. Returns their names.
 (def- check-all-leaves-cfi ((label str) (dis-map any) (fde-map any) (specs (list any))) -> (list str) !try
@@ -723,6 +732,14 @@
       (if (and (s/contains got (nth 4 c)) (not (and (equal d1 dis) (equal f1 fde))))
         (selftest-cases dis fde spec (cdr cases))
         (error (cat "a64_simd_crypto: leaf CFI verifier selftest: want \"" (nth 4 c) "\", got \"" got "\""))))))
+
+;; Each of `insns` in place of the instruction `at0` of a good leaf must leave it good.
+(def- selftest-good ((dis str) (fde str) (spec (list any)) (at0 str) (insns (list str))) -> bool !try
+  (if (null insns)
+    t
+    (let ((got (selftest-one (s/replace-all dis at0 (car insns)) fde spec)))
+      (if (equal got "") (selftest-good dis fde spec at0 (cdr insns))
+        (error (cat "a64_simd_crypto: leaf CFI verifier selftest: \"" (car insns) "\" refused: " got))))))
 
 ;; Self-test the verifier on a leaf with an interior `nop`, a second saved pair, a block after `ret` that only a branch enters, and
 ;; a trailing `nop`: it must accept the leaf and refuse each planted fault with the message for that fault.
@@ -800,12 +817,18 @@
         (list "mov\tv8.16b, v1.16b" "mul\tv10.4s, v0.4s, v1.4s" "" "" "write to unsaved reg74 at pc=4148")
         (list "xzr, [sp]" "xzr, [sp, #32]" "" "" "store over the live save slot of reg22 at pc=4120")
         (list "stp\txzr, xzr, [sp]" "stnp\tx0, x1, [sp, #40]" "" "" "store over the live save slot of reg26 at pc=4120")
-        (list "stp\txzr, xzr, [sp]" "stur\tq0, [sp, #49]" "" "" "store over the live save slot of reg72 at pc=4120")
+        (list "stp\txzr, xzr, [sp]" "stur\tq0, [sp, #48]" "" "" "store over the live save slot of reg72 at pc=4120")
         (list "stp\txzr, xzr, [sp]" "strb\twzr, [sp, #63]" "" "" "store over the live save slot of reg73 at pc=4120")
         (list "stp\txzr, xzr, [sp]" "str\txzr, [sp, x2]" "" "" "store at a variable offset from sp with live saves at pc=4120")
         (list "stp\txzr, xzr, [sp]" "ldr\tx22, [sp, x2]" "" "" "indexed [sp] callee-save access")
         (list "stp\txzr, xzr, [sp]" "str\tx30, [x1]" "" "" "unexpected x29/x30 memory op")
         (list "stp\txzr, xzr, [sp]" "ldr\tw22, [sp, #32]" "" "" "access of other than 8 bytes at the live save slot of reg22 at pc=4120")
+        (list "stp\txzr, xzr, [sp]" "strb\tw19, [sp, #39]" "" "" "store over the live save slot of reg22 at pc=4120")
+        (list "stp\txzr, xzr, [sp]" "str\tw19, [sp, #20]" "" "" "frame access of unsaved reg19 in other than 8 bytes at pc=4120")
+        (list "stp\txzr, xzr, [sp]" "ldrb\tw19, [sp, #20]" "" "" "frame access of unsaved reg19 in other than 8 bytes at pc=4120")
+        (list "stp\txzr, xzr, [sp]" "mov\tv10.d[0], x0" "" "" "write to unsaved reg74 at pc=4120")
+        (list "stp\txzr, xzr, [sp]" "eor\tv10.d[1], v0.16b, v1.16b" "" "" "write to unsaved reg74 at pc=4120")
+        (list "stp\txzr, xzr, [sp]" "mov\tx19.d[1], x0" "" "" "write to unsaved reg19 at pc=4120")
         (list "stp\txzr, xzr, [sp]" "str\tq12, [sp]" "" "" "frame access of unsaved reg76 in other than 8 bytes at pc=4120")
         (list "stp\txzr, xzr, [sp]" "add\tsp, sp, #0x40" "" "" "add sp frees the live save slot of reg22 at pc=4120")
         (list "stp\txzr, xzr, [sp]" "mov\tx9, sp" "" "" "sp used outside the frame model: mov x9, sp")
@@ -818,15 +841,47 @@
         (list "stp\txzr, xzr, [sp]" "ldr\tz8, [x0]" "" "" "does not know: ldr z8, [x0]")
         (list "stp\txzr, xzr, [sp]" "paciasp" "" "" "does not know: paciasp")
         (list "\tret" "\tret\tx1" "" "" "does not know: ret x1")
-        (list "" "" "  DW_CFA_restore: reg26\n" "  DW_CFA_restore: reg26\n  DW_CFA_undefined: reg27\n" "FDE mismatch at pc=4140")))
-    ;; The same leaf without rows for its FP saves, as the AES-GCM leaves have them: it passes, and a rule for d10 does not.
+        (list "" "" "  DW_CFA_restore: reg26\n" "  DW_CFA_restore: reg26\n  DW_CFA_undefined: reg27\n" "row that the check does not know: DW_CFA_undefined: reg27")
+        (list "" "" after-ret (cat after-ret "  DW_CFA_advance_loc: 12 to 0x1040\n  DW_CFA_undefined: reg27\n") "row that the check does not know: DW_CFA_undefined: reg27")
+        (list "" "" "  DW_CFA_restore: reg26\n" "  DW_CFA_restore: reg26\n  DW_CFA_offset: r27 (x27) at cfa+0\n" "row that the check does not know: DW_CFA_offset: r27 (x27) at cfa+0")))
+    ;; These only read an unsaved register, or change the upper half of one.
+    (selftest-good dis-ok fde-ok spec "stp\txzr, xzr, [sp]"
+      (list "stnp\tw19, w20, [sp, #24]" "strb\tw19, [sp, #20]" "sturb\tw19, [sp, #21]" "strh\tw19, [sp, #22]" "sturh\tw19, [sp, #23]" "sttr\tw19, [sp, #24]"
+            "mov\tv10.d[1], x0" "fmov\tv11.d[1], x1"))
+    (frame-selftest)
+    ;; The same leaf without rows for its FP saves, as the AES-GCM leaves have them: it passes, also with a store of one byte at
+    ;; [sp, x4], but not with a wider one or with a rule for d10.
     (let* ((s (swap2 dis-ok "x22, x26" "x2, x3" "mov\tx22, x0" "mov\tx2, x0"))
            (cfa-only (string-join (keep-lines (s/split-lines fde-ok) nil) "\n"))
            (spec1 (list "syn_leaf" 64 nil t))
-           (r0 (selftest-one s cfa-only spec1))
+           (idx (lambda ((insn str)) -> str (selftest-one (s/replace-all s "stp\txzr, xzr, [sp]" insn) cfa-only spec1)))
+           (r0 (cat (selftest-one s cfa-only spec1) (idx "strb\tw3, [sp, x4]")))
+           (r2 (idx "strh\tw3, [sp, x4]"))
            (r1 (selftest-one s (s/replace-all cfa-only "  DW_CFA_advance_loc: 4 to 0x1004\n" "  DW_CFA_offset_extended: reg74 -8\n  DW_CFA_advance_loc: 4 to 0x1004\n") spec1)))
-      (or (and (equal r0 "") (s/contains r1 "FDE mismatch at pc=4096: expected CFA=sp+0 saves none, got reg31+0 saves 74@cfa-8"))
-          (error (cat "a64_simd_crypto: leaf CFI verifier selftest of a leaf without FP rows: \"" r0 "\", \"" r1 "\""))))))
+      (or (and (equal r0 "") (s/contains r1 "FDE mismatch at pc=4096: expected CFA=sp+0 saves none, got reg31+0 saves 74@cfa-8")
+               (s/contains r2 "store at a variable offset from sp with live saves at pc=4120"))
+          (error (cat "a64_simd_crypto: leaf CFI verifier selftest of a leaf without FP rows: \"" r0 "\", \"" r1 "\", \"" r2 "\""))))))
+
+;; Self-test the bounds of the frame, which is 16 bytes at the `stp` and 32 at the `str` of this leaf.
+(def- frame-selftest () -> bool !try
+  (let* ((stp0 "stp\txzr, xzr, [sp]") (str0 "str\txzr, [sp]") (spec (list "syn_leaf" 32 nil))
+         (dis (string-join (list "0000000000001000 <syn_leaf>:" "    1000: d10043ff \tsub\tsp, sp, #0x10" (cat "    1004: a9007fff \t" stp0)
+                                 "    1008: d10043ff \tsub\tsp, sp, #0x10" (cat "    100c: f90003ff \t" str0)
+                                 "    1010: 910083ff \tadd\tsp, sp, #0x20" "    1014: d65f03c0 \tret") "\n"))
+         (fde (string-join (list ".eh_frame contents:" "00000018 0000002c 0000001c FDE cie=00000000 pc=00001000...00001018"
+                                 "  DW_CFA_advance_loc: 4 to 0x1004" "  DW_CFA_def_cfa: reg31 +16" "  DW_CFA_advance_loc: 8 to 0x100c"
+                                 "  DW_CFA_def_cfa: reg31 +32" "  DW_CFA_advance_loc: 8 to 0x1014" "  DW_CFA_def_cfa: reg31 +0") "\n"))
+         (out (lambda ((i str) (at0 str) (n str)) -> (list str) (list at0 i "" "" (cat "store outside the frame of " n " bytes")))))
+    (selftest-good dis fde spec stp0
+      (list stp0 "strb\tw19, [sp, #15]" "strh\tw19, [sp, #14]" "sttr\tw19, [sp, #12]" "stnp\tw19, w20, [sp, #8]" "str\tq0, [sp]" "stp\tx0, x1, [sp]"
+            "ldr\tx0, [sp, #16]"))
+    (selftest-good dis fde spec str0 (list "strb\tw19, [sp, #31]" "stp\tq0, q1, [sp]" "stur\tx0, [sp, #24]"))
+    (selftest-cases dis fde spec
+      (list (out "strb\tw19, [sp, #16]" stp0 "16") (out "strh\tw19, [sp, #15]" stp0 "16") (out "sttr\tw19, [sp, #13]" stp0 "16")
+            (out "stnp\tw19, w20, [sp, #12]" stp0 "16") (out "stp\tx0, x1, [sp, #8]" stp0 "16") (out "str\tq0, [sp, #16]" stp0 "16")
+            (out "stp\tq0, q1, [sp]" stp0 "16") (out "stp\tx19, x20, [sp, #8]" stp0 "16") (out "str\tw19, [sp, #16]" stp0 "16")
+            (out "sturb\tw19, [sp, #-1]" stp0 "16") (out "stp\tx0, x1, [sp, #-8]" stp0 "16")
+            (out "strb\tw19, [sp, #32]" str0 "32") (out "sturb\tw19, [sp, #-1]" str0 "32")))))
 
 ;; `txt` with `a1` replaced by `b1` and `a2` by `b2`.
 (def- swap2 ((txt str) (a1 str) (b1 str) (a2 str) (b2 str)) -> str (s/replace-all (s/replace-all txt a1 b1) a2 b2))
@@ -881,12 +936,14 @@
 ;; leaves need no other instruction, so any other one is an error.
 (def- decode-cfa ((b str) (i i64) (end i64) (loc i64) (acc (list any))) -> (list any) !try
   (if (fx>= i end)
-    (if (fx= i end) (reverse acc) (error "a64_simd_crypto leaf CFI: a Mach-O FDE ends inside an instruction"))
+    (reverse acc)
     (let* ((o (byte b i)) (hi (fxshr o 6)) (lo (fxand o 63))
            (go (lambda ((n i64)) -> (list any) (decode-cfa b (fx+ i n) end loc acc)))
            (adv (lambda ((n i64) (d i64)) -> (list any)
                   (decode-cfa b (fx+ i n) end (fx+ loc (fx* 4 d)) (cons (list 'adv (fx+ loc (fx* 4 d))) acc)))))
       (cond
+        ((fx> (fx+ i (cond ((fx= o 2) 2) ((fx= o 3) 3) ((fx= o 4) 5) (t 1))) end)
+         (error "a64_simd_crypto leaf CFI: a Mach-O FDE ends inside an instruction"))
         ((fx= hi 1) (adv 1 lo))
         ((fx= hi 2) (let ((v (uleb-at b (fx+ i 1) end 0 0))) (decode-cfa b (cdr v) end loc (cons (list 'off lo (fx* 8 (car v))) acc))))
         ((fx= hi 3) (decode-cfa b (fx+ i 1) end loc (cons (list 'res lo) acc)))
@@ -902,13 +959,18 @@
         (t (error (cat "a64_simd_crypto leaf CFI: unexpected DW_CFA opcode " (str o))))))))
 
 ;; `#(address file-offset size number relocations-offset relocations)` of section `name` of the 64-bit Mach-O object `b`, or nil.
-;; Its one segment command is first, and sections are numbered from 1.
+;; Its one segment command is first, and sections are numbered from 1. The section must have the right segment name, an address and a
+;; size below 4 GiB, and its bytes and relocations inside the file.
 (def- macho-sec ((b str) (name str) (i i64)) -> any
   (let ((h (fx+ 104 (fx* 80 i))))
     (cond
       ((or (fx< (len b) 184) (not (fx= (bytes-u32-at b 0) 4277009103)) (not (fx= (bytes-u32-at b 32) 25))) nil)
       ((fx>= i (bytes-u32-at b 96)) nil)
-      ((and (string-eq-at b h name) (fx= (byte b (fx+ h (len name))) 0))
+      ((and (string-eq-at b h (cat name (bytes-byte 0)))
+            (string-eq-at b (fx+ h 16) (cat (if (equal name "__debug_frame") "__DWARF" "__TEXT") (bytes-byte 0)))
+            (fx= (bytes-u32-at b (fx+ h 36)) 0) (fx= (bytes-u32-at b (fx+ h 44)) 0)
+            (fx<= (fx+ (bytes-u32-at b (fx+ h 48)) (bytes-u32-at b (fx+ h 40))) (len b))
+            (fx<= (fx+ (bytes-u32-at b (fx+ h 56)) (fx* 8 (bytes-u32-at b (fx+ h 60)))) (len b)))
        (vec (bytes-u32-at b (fx+ h 32)) (bytes-u32-at b (fx+ h 48)) (bytes-u32-at b (fx+ h 40)) (fx+ i 1)
             (bytes-u32-at b (fx+ h 56)) (bytes-u32-at b (fx+ h 60))))
       (t (macho-sec b name (fx+ i 1))))))
@@ -937,7 +999,7 @@
              (id (if (fx> nxt end) 0 (bytes-u32-at b (fx+ p 4)))) (q (fx+ p 8))
              (rel (if eh (fx- want (fx+ (at sec 0) (fx- q off))) want)))
         (cond
-          ((or (fx> nxt end) (fx< nxt (fx+ p 24))) (bad "broken record"))
+          ((or (fx> nxt end) (fx< nxt (fx+ p (if (and eh (not (fx= id 0))) 25 24)))) (bad "broken record"))
           ((or (fx= id (if eh 0 4294967295)) (not (fx= (bytes-u32-at b q) (fxand rel 4294967295))))
            (macho-fdes b sec eh text-no want nxt acc))
           ((not (fx= (bytes-u32-at b (fx+ q 4)) (if (fx< rel 0) 4294967295 0))) (bad "wrong high half of the start"))
@@ -1017,7 +1079,8 @@
   (let* ((tx (macho-sec b "__text" 0)) (fr (macho-sec b "__debug_frame" 0)) (off (at fr 1)) (sym (nth 0 spec))
          (code (words-bytes (insn-words (cdr (get dis sym)) nil) nil)) (p (macho-code b "selftest" tx sym code))
          (f (car (car (macho-fdes b fr nil (at tx 3) (fx+ (at tx 0) (fx- p (at tx 1))) off nil))))
-         (r (fx+ (at fr 4) (fx* 8 (reloc-index b fr (fx- (fx+ f 8) off) 0)))))
+         (r (fx+ (at fr 4) (fx* 8 (reloc-index b fr (fx- (fx+ f 8) off) 0))))
+         (th (fx+ 24 (fx* 80 (at tx 3)))) (fh (fx+ 24 (fx* 80 (at fr 3)))))
     (macho-cases b dis spec
       (list (list (fx+ f 4) 12345 "it does not point to the expected CIE")
             (list (fx+ off 16) 7687 "it does not point to the expected CIE")
@@ -1029,12 +1092,34 @@
             (list r (fx- (fx+ f 16) off) "its start is not relocated against __text alone")
             (list r 4 "relocation in its CIE")
             (list f 4294967280 "broken record")
+            (list (fx+ th 16) 1464098655 "no code, __text or __debug_frame")
+            (list (fx+ fh 16) 1163157343 "no code, __text or __debug_frame")
+            (list (fx+ th 36) 1 "no code, __text or __debug_frame")
+            (list (fx+ fh 44) 1 "no code, __text or __debug_frame")
+            (list (fx+ th 40) (len b) "no code, __text or __debug_frame")
+            (list (fx+ fh 40) (len b) "no code, __text or __debug_frame")
+            (list (fx+ fh 60) (len b) "no code, __text or __debug_frame")
             (list p 3573751839 "the ELF code is not in __text")))
-    ;; A second copy of the code and of its FDE, and code that does not start on a word.
+    ;; A second FDE for the leaf, without rows, in place of the first one in the section.
+    (let* ((g (fx+ off 24)) (n (fx- (bytes-u32-at b g) 8))
+           (b2 (string-join (list (sub b 0 (fx+ g 8)) (word-bytes (fx+ (at tx 0) (fx- p (at tx 1)))) (s/repeat (bytes-byte 0) n) (sub b (fx+ (fx+ g 12) n) (len b))) ""))
+           (r1 (xa-try (lambda () (check-macho-leaf-cfi b2 "__debug_frame" "selftest" dis (list spec))))))
+      (if (s/contains (str (at r1 1)) "2 FDEs instead of 1") t (error (cat "a64_simd_crypto: Mach-O selftest: second FDE: " (str (at r1 1))))))
+    ;; A second copy of the code, and code that does not start on a word.
     (let ((r2 (xa-try (lambda () (macho-code (string-join (list code code) "") "selftest" (vec 0 0 (fx* 2 (len code)) 1 0 0) sym code))))
           (r3 (xa-try (lambda () (macho-code (string-join (list "xy" code) "") "selftest" (vec 0 0 (fx+ 2 (len code)) 1 0 0) sym code)))))
       (or (and (s/contains (str (at r2 1)) "more than once") (s/contains (str (at r3 1)) "not on a word"))
-          (error "a64_simd_crypto: Mach-O selftest: a second or a shifted copy of the code passed")))))
+          (error "a64_simd_crypto: Mach-O selftest: a second or a shifted copy of the code passed")))
+    ;; An FDE in `__eh_frame`, and the operand of an advance of 1, 2 or 4 bytes, that would end after the last byte of the file.
+    (let ((r4 (xa-try (lambda () (macho-fdes (words-bytes (list 20 4 4294967288 4294967295 4 0) nil) (vec 0 0 24 2 0 0) t 1 0 0 nil)))))
+      (or (and (s/contains (str (at r4 1)) "Mach-O FDE at 0: broken record") (short-operand 2 0) (short-operand 3 1) (short-operand 4 3))
+          (error (cat "a64_simd_crypto: Mach-O selftest: short record: " (str (at r4 1))))))))
+
+;; Rows that end in advance `op` with `n` bytes of its operand, one less than it needs, must fail with the message for that.
+(def- short-operand ((op i64) (n i64)) -> bool !try
+  (let* ((b (string-join (list (bytes-byte 65) (bytes-byte op) (s/repeat (bytes-byte 0) n)) "")) (r (xa-try (lambda () (decode-cfa b 0 (len b) 0 nil)))))
+    (or (s/contains (str (at r 1)) "a Mach-O FDE ends inside an instruction")
+        (error (cat "a64_simd_crypto: Mach-O selftest: short operand of " (str op) ": " (str (at r 1)))))))
 
 ;; Index of the relocation of section `sec` at offset `want`, from the `i`th on, or the number of relocations.
 (def- reloc-index ((b str) (sec any) (want i64) (i i64)) -> i64
