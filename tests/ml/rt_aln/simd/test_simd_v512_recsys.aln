@@ -1,0 +1,1727 @@
+;;; Pure-Alien C-ABI parity, guard-page, overlap, fetestexcept and mutation coverage for simd_v512_recsys.als (58 planted faults).
+;;; Auto-discovered and linked by tests/ml/run_ml_tests.aln rt_aln (extern-c requires --link-exe).
+;;; Builds and independently IR-verifies -O1/-O2 objects, then runs active and forced-fallback children.
+;;; Numerical oracles and fault tests are Alien; the opt-in benchmark is 100% Pure Alien with zero
+;;; embedded C source and no C compiler invocations. Timing uses sys-time-ns and parked cpu.thread_pool
+;;; workers created once before timing, so thread creation is excluded from steady-state samples.
+;;; ALIEN_V512_RECSYS_BENCH=1 enables the honest 1T/8T median benchmark; ALIEN_RECSYS_FAULTS=0 disables
+;;; planted-fault replay.
+
+(import cpu.thread_pool :as tp)
+(import ml.cabi_harness :as ch)
+(import sh :as sh)
+(import str :as s)
+
+(extern-c c-malloc "malloc" ((n u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
+(extern-c c-calloc "calloc" ((n u64) (sz u64)) -> c-ptr)
+(extern-c c-dlopen "dlopen" ((p c-str) (f i32)) -> c-ptr)
+(extern-c c-dlsym "dlsym" ((h c-ptr) (s c-str)) -> c-ptr)
+(extern-c c-dlclose "dlclose" ((h c-ptr)) -> i32)
+(extern-c c-sysconf "sysconf" ((key i32)) -> i64)
+(extern-c c-mmap "mmap" ((p c-ptr) (n u64) (prot i32) (flags i32) (fd i32) (off i64)) -> c-ptr)
+(extern-c c-mprotect "mprotect" ((p c-ptr) (n u64) (prot i32)) -> i32)
+(extern-c c-munmap "munmap" ((p c-ptr) (n u64)) -> i32)
+(extern-c c-feclearexcept "feclearexcept" ((flag i32)) -> i32)
+(extern-c c-fetestexcept "fetestexcept" ((flag i32)) -> i32)
+(extern-c c-feenableexcept "feenableexcept" ((flag i32)) -> i32)
+(extern-c c-fedisableexcept "fedisableexcept" ((flag i32)) -> i32)
+(extern-c c-setenv "setenv" ((name c-str) (val c-str) (overwrite i32)) -> i32)
+(extern-c c-unsetenv "unsetenv" ((name c-str)) -> i32)
+
+;; Resolved public kernel entry points.
+(struct Api (dcn i64) (interact i64) (clip i64) (overlap i64) (has i64))
+
+;; Stops at the exact violated contract.
+(def- must! ((ok bool) (label str)) -> i64
+  (if ok 0 (error (cat "test_simd_v512_recsys: " label))))
+
+;; Executes argv, preserving both streams and requiring success.
+(def- step! ((argv (list str))) -> str (!exec !io)
+  (let ((r (sh/exec-cmd argv "")))
+    (must! (= (at r 0) 0) (cat "command failed: " (at r 1) (at r 2)))
+    (cat (at r 1) (at r 2))))
+
+;; Source path is public and relative to the repository root.
+(def- source () -> str "ext/ml/rt_aln/cpu/simd/simd_v512_recsys.als")
+
+;; Resolves a mandatory symbol from an opened shared object.
+(def- sym ((h i64) (name str)) -> i64 !ffi
+  (let ((p (c-dlsym h name))) (must! (not (= p 0)) (cat "missing " name)) p))
+
+;; Loads the complete public ABI.
+(def- api ((h i64)) -> Api !ffi
+  (make-api (sym h "v512_dcn_cross_f32") (sym h "v512_dot_interact_f32")
+            (sym h "v512_feat_clip_zscore_f32") (sym h "v512_recsys_check_overlap")
+            (sym h "v512_recsys_has_avx512")))
+
+;; Invokes the DCN cross-layer kernel.
+(def- dcn! ((a Api) (rows i64) (d i64) (y i64) (x i64) (x0 i64) (w i64) (bias i64)) -> i64 !ffi
+  (call-c-fn (c-fn (i64 i64 c-ptr c-ptr c-ptr c-ptr c-ptr) -> i64)
+             (api-dcn a) rows d y x x0 w bias))
+
+;; Invokes the DLRM pairwise interaction kernel.
+(def- interact! ((a Api) (rows i64) (flds i64) (d i64) (y i64) (e i64)) -> i64 !ffi
+  (call-c-fn (c-fn (i64 i64 i64 c-ptr c-ptr) -> i64) (api-interact a) rows flds d y e))
+
+;; Invokes the interaction kernel with fake/wrapping addresses held as boxed u64 ints (fixnum -4 would
+;; trap in rt_ffi_val_to_u64). Real buffers widen from i64 to int.
+(def- interact-fake! ((a Api) (rows i64) (flds i64) (d i64) (y int) (e int)) -> i64 !ffi
+  (call-c-fn (c-fn (i64 i64 i64 c-ptr c-ptr) -> i64) (api-interact a) rows flds d y e))
+
+;; Invokes the DCN kernel with fake/wrapping addresses held as boxed u64 ints; real buffers widen to int.
+(def- dcn-fake! ((a Api) (rows i64) (d i64) (y int) (x int) (x0 int) (w int) (bias int)) -> i64 !ffi
+  (call-c-fn (c-fn (i64 i64 c-ptr c-ptr c-ptr c-ptr c-ptr) -> i64)
+             (api-dcn a) rows d y x x0 w bias))
+
+;; Invokes the fused clamp + z-score kernel.
+(def- clip! ((a Api) (n i64) (y i64) (x i64) (mean i64) (isd i64) (lo f64) (hi f64)) -> i64 !ffi
+  (call-c-fn (c-fn (i64 c-ptr c-ptr c-ptr c-ptr f32 f32) -> i64) (api-clip a) n y x mean isd lo hi))
+
+;; Invokes the clip kernel with fake/wrapping addresses held as boxed u64 ints; real buffers widen to int.
+(def- clip-fake! ((a Api) (n i64) (y int) (x int) (mean int) (isd int) (lo f64) (hi f64)) -> i64 !ffi
+  (call-c-fn (c-fn (i64 c-ptr c-ptr c-ptr c-ptr f32 f32) -> i64) (api-clip a) n y x mean isd lo hi))
+
+;; Invokes the exported unsigned byte-range checker.
+(def- overlap ((a Api) (p int) (pn int) (q int) (qn int)) -> i64 !ffi
+  (call-c-fn (c-fn (u64 u64 u64 u64) -> i64) (api-overlap a) p pn q qn))
+
+;; Allocates an exact-size live span, including a non-null address for empty work.
+(def- buf ((n i64)) -> i64 !ffi
+  (let ((p (c-malloc (if (fx> n 0) n 1)))) (must! (not (= p 0)) "malloc") p))
+
+;; Frees all owned allocations, using an explicit tail loop rather than an unused map.
+(def- free-all! ((ps (list i64))) -> i64 !ffi
+  (if (null ps) 0 (progn (c-free (car ps)) (free-all! (cdr ps)))))
+
+;; Reads the exact f32 bit pattern at element i.
+(def- bits ((p i64) (i i64)) -> i64 !ffi (ffi-read-u32 p (fx* i 4)))
+;; Stores exact IEEE bits through halfword writes, preserving signaling NaNs and signed zeros.
+(def- put-bits! ((p i64) (off i64) (b i64)) -> i64 !ffi
+  (ffi-write-u16 p off (fxand b 65535))
+  (ffi-write-u16 p (fx+ off 2) (fxshr b 16)) 0)
+
+;; Reads an f32 operand widened exactly to f64.
+(def- val ((p i64) (i i64)) -> f64 !ffi (ffi-read-f32 p (fx* i 4)))
+;; Writes a scalar f32 operand, with one rounding step.
+(def- put! ((p i64) (i i64) (v f64)) -> i64 !ffi (progn (ffi-write-f32 p (fx* i 4) v) 0))
+
+;; Absolute f64 difference; NaNs are deliberately not hidden.
+(def- absf ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
+;; Worst-gap fails closed on any NaN, including the accumulator itself.
+(def- worst-gap ((a f64) (b f64)) -> f64
+  (cond
+    ((not (and (f64= a a) (f64= b b))) (f64/ 1.0 0.0))
+    ((f64> a b) a)
+    (t b)))
+;; Classifies a NaN bit pattern without floating comparisons or payload changes.
+(def- nan-bits? ((b i64)) -> bool (fx> (fxand b 2147483647) 2139095040))
+;; Classifies an infinity bit pattern.
+(def- inf-bits? ((b i64)) -> bool (fx= (fxand b 2147483647) 2139095040))
+
+;; f64 min with second-operand-on-NaN semantics (matches f32-min/v512-min on exact operands).
+(def- f64min ((a f64) (b f64)) -> f64 (if (f64< a b) a b))
+;; f64 max with second-operand-on-NaN semantics (matches f32-max/v512-max on exact operands).
+(def- f64max ((a f64) (b f64)) -> f64 (if (f64> a b) a b))
+
+;; Fills bounded, finite, deterministic inputs: values in [-2, 2) with no symmetry.
+(def- fill! ((p i64) (i i64) (n i64) (seed i64)) -> i64 !ffi
+  (if (fx>= i n) 0
+    (progn
+      (put! p i (f64/ (f64 (fx- (fxmod (fx+ (fx* i 7919) (fx* seed 371)) 4093) 2046)) 1024.0))
+      (fill! p (fx+ i 1) n seed))))
+
+;; Source of the independent hardware probe: a raw CPUID check never routed through the kernel under test
+;; (so the has-avx512 inversion mutant stays visible). The suite compiles it once to probe.so.
+(def- probe-source () -> str "(def probe_has512 () -> i64 (return (if (cpu-has-avx512) 1 0)))")
+
+;; True when the kernel CPUID probe reports hardware AVX-512F. A fresh copy of the independent probe `so`
+;; is dlopened with ALIEN_NO_AVX512 unset so its one-time probe runs unmasked (never /proc/cpuinfo, which
+;; still shows AVX-512 under qemu Haswell). False when the probe cannot run. Never errors.
+(def- hw-has-avx512 ((so str)) -> bool (!ffi !exec !try)
+  (let ((saved (sh/getenv "ALIEN_NO_AVX512"))
+        (probe-so (cat so ".probe-cpuid")))
+    (progn
+      (c-unsetenv "ALIEN_NO_AVX512")
+      (let ((cp (sh/exec-cmd (list "cp" so probe-so) "")))
+        (if (not (= (at cp 0) 0))
+          (error "test_simd_v512_recsys: CPU probe copy failed")
+          0))
+      (let ((res (xa-try (lambda () -> i64
+                           (let ((h (c-dlopen probe-so 2)))
+                             (if (= h 0) -99
+                               (let ((q (c-dlsym h "probe_has512")))
+                                 (if (= q 0)
+                                   (progn (c-dlclose h) -98)
+                                   (let ((h2 (call-c-fn (c-fn () -> i64) q)))
+                                     (c-dlclose h) h2)))))))))
+        (sh/exec-cmd (list "rm" "-f" probe-so) "")
+        (if (null saved) (c-unsetenv "ALIEN_NO_AVX512") (c-setenv "ALIEN_NO_AVX512" saved 1))
+        (cond
+          ((not (eq (at res 0) 'ok))
+           (error "test_simd_v512_recsys: CPU probe failed"))
+          ((fx= (at res 1) -99)
+           (error "test_simd_v512_recsys: CPU probe failed to load"))
+          ((fx= (at res 1) -98)
+           (error "test_simd_v512_recsys: CPU probe missing symbol"))
+          (t (fx= (at res 1) 1)))))))
+
+;; True when the process runs under Valgrind, whose emulation masks AVX-512 CPUID bits.
+(def- under-valgrind? () -> bool (!fs-ro !try)
+  (if (not (sh/file-p "/proc/self/maps")) nil
+    (let ((r (xa-try (lambda () -> str (read-file "/proc/self/maps")))))
+      (if (and (eq (at r 0) 'ok) (stringp (at r 1))) (s/contains (at r 1) "valgrind") nil))))
+
+;; Fills finite inputs with a full 23-bit mantissa (magnitudes in [0.5, 2.0)), so rounding is exercised.
+(def- fill-bits! ((p i64) (i i64) (n i64) (seed i64)) -> i64 !ffi
+  (if (fx>= i n) 0
+    (let* ((s1 (fxand (fx+ (fx* (fx+ seed i) 1664525) 1013904223) 2147483647))
+           (s2 (fxand (fx+ (fx* s1 1664525) 1013904223) 2147483647))
+           (mant (fxand (fxshr s1 8) 8388607))
+           (exp (fx+ 126 (fxand (fxshr s2 20) 1)))
+           (sign (fxshl (fxand (fxshr s2 30) 1) 31))
+           (bits (fx+ (fx+ sign (fxshl exp 23)) mant)))
+      (put-bits! p (fx* i 4) bits)
+      (fill-bits! p (fx+ i 1) n seed))))
+
+;; Zero-fills n f32 elements at p.
+(def- zero-fill! ((p i64) (i i64) (n i64)) -> i64 !ffi
+  (if (fx>= i n) 0
+    (progn (ffi-write-f32 p (fx* i 4) 0.0) (zero-fill! p (fx+ i 1) n))))
+
+;; f64 dot of `d` elements of row at offset `ro` in x against row at offset `wo` in w, plus absolute products.
+(def- dot-ref ((x i64) (ro i64) (w i64) (wo i64) (d i64) (i i64) (s f64) (m f64)) -> (pair f64 f64) !ffi
+  (if (fx>= i d) (cons s m)
+    (let ((v (f64* (val x (fx+ ro i)) (val w (fx+ wo i)))))
+      (dot-ref x ro w wo d (fx+ i 1) (f64+ s v) (f64+ m (absf v))))))
+
+;; True when elements [i, n) of `p` all equal `v`.
+(def- all= ((p i64) (i i64) (n i64) (v f64)) -> bool !ffi
+  (cond ((fx>= i n) t)
+        ((f64= (val p i) v) (all= p (fx+ i 1) n v))
+        (t nil)))
+
+;; ---- DCN accuracy ----
+
+;; Worst magnitude-normalized DCN error over [b, rows) rows of `d` elements.
+(def- dcn-err ((y i64) (x i64) (x0 i64) (w i64) (bias i64) (rows i64) (d i64) (b i64) (err f64)) -> f64 !ffi
+  (if (fx>= b rows) err
+    (let* ((dt (dot-ref x (fx* b d) w 0 d 0 0.0 0.0)) (s (car dt)) (mag (cdr dt)) (off (fx* b d)))
+      (dcn-err y x x0 w bias rows d (fx+ b 1)
+               (dcn-err-row y x x0 bias dt off d 0 err)))))
+
+;; Worst magnitude-normalized DCN error over one row's elements.
+(def- dcn-err-row ((y i64) (x i64) (x0 i64) (bias i64) (dt (pair f64 f64)) (off i64) (d i64) (j i64) (err f64)) -> f64 !ffi
+  (if (fx>= j d) err
+    (let* ((s (car dt)) (sm (cdr dt)) (a0 (val x0 (fx+ off j)))
+           (want (f64+ (f64+ (f64* a0 s) (val bias j)) (val x (fx+ off j))))
+           (mag (f64+ (f64+ (f64* (absf a0) (f64+ sm 0.0)) (absf (val bias j))) (absf (val x (fx+ off j)))))
+           (got (val y (fx+ off j)))
+           (dd (absf (f64- got want)))
+           (e (if (f64= dd 0.0) 0.0 (f64/ dd (f64max mag 1.0e-30)))))
+      (dcn-err-row y x x0 bias dt off d (fx+ j 1) (worst-gap err e)))))
+
+;; Runs one DCN shape on exact-size unaligned buffers, in place or not, and returns the worst error.
+;; mode 1 aliases y with x and mode 2 with x0; both take references from pre-call snapshots.
+(def- dcn-case ((a Api) (rows i64) (d i64) (mode i64)) -> f64 !ffi
+  (let* ((total (fx* rows d)) (bytes (fx* total 4))
+         (x0b (buf (fx+ bytes 4))) (x0 (ffi-ptr-add x0b 4))
+         (xb (buf (fx+ bytes 4))) (x (ffi-ptr-add xb 4))
+         (yb (buf (fx+ bytes 4))) (y (ffi-ptr-add yb 4))
+         (rb (buf bytes)) (rx (buf bytes))
+         (wb (buf (fx+ (fx* d 4) 4))) (w (ffi-ptr-add wb 4))
+         (bb (buf (fx+ (fx* d 4) 4))) (bias (ffi-ptr-add bb 4)))
+    (fill! x 0 total 11)
+    (fill! x0 0 total 13)
+    (fill! w 0 d 17)
+    (fill! bias 0 d 19)
+    (ffi-memcpy rx x bytes)
+    (ffi-memcpy rb x0 bytes)
+    (let* ((yy (cond ((fx= mode 1) x) ((fx= mode 2) x0) (t y)))
+           (rc (dcn! a rows d yy x x0 w bias)))
+      (must! (fx= rc 0) "DCN valid call")
+      (let ((err (dcn-err yy rx rb w bias rows d 0 0.0)))
+        (free-all! (list x0b xb yb rb rx wb bb))
+        err))))
+
+;; ---- Dot interaction accuracy ----
+
+;; Worst magnitude-normalized interaction error over [i, flds) fields of one row.
+(def- interact-err-i ((y i64) (e i64) (flds i64) (d i64) (ro i64) (yo i64) (i i64) (err f64)) -> f64 !ffi
+  (if (fx>= i flds) err
+    (interact-err-i y e flds d ro yo (fx+ i 1)
+                    (interact-err-j y e flds d ro yo i (fx+ i 1) err))))
+
+;; Worst magnitude-normalized interaction error over [j, flds) partners of field i in one row.
+(def- interact-err-j ((y i64) (e i64) (flds i64) (d i64) (ro i64) (yo i64) (i i64) (j i64) (err f64)) -> f64 !ffi
+  (cond
+    ((fx>= j flds) err)
+    ((fx= d 0) (interact-err-j y e flds d ro yo i (fx+ j 1) err))
+    (t
+     (let* ((dt (dot-ref e (fx+ ro (fx* i d)) e (fx+ ro (fx* j d)) d 0 0.0 0.0))
+           (t (+ (- (* i flds) (/ (* i (+ i 1)) 2)) (- (- j i) 1)))
+           (got (val y (fx+ yo t)))
+           (dd (absf (f64- got (car dt))))
+           (ee (if (f64= dd 0.0) 0.0 (f64/ dd (f64max (cdr dt) 1.0e-30)))))
+      (interact-err-j y e flds d ro yo i (fx+ j 1) (worst-gap err ee))))))
+
+;; Worst magnitude-normalized interaction error over [b, rows) rows.
+(def- interact-err-rows ((y i64) (e i64) (rows i64) (flds i64) (d i64) (b i64) (err f64)) -> f64 !ffi
+  (if (fx>= b rows) err
+    (interact-err-rows y e rows flds d (fx+ b 1)
+                       (interact-err-i y e flds d (fx* b (* flds d))
+                                       (fx* b (/ (* flds (- flds 1)) 2)) 0 err))))
+
+;; Runs one interaction shape on exact-size unaligned buffers and returns the worst error.
+(def- interact-case ((a Api) (rows i64) (flds i64) (d i64)) -> f64 !ffi
+  (let* ((etotal (fx* (fx* rows flds) d)) (pairs (/ (* flds (- flds 1)) 2)) (ytotal (fx* rows pairs))
+         (eb (buf (fx+ (fx* etotal 4) 4))) (e (ffi-ptr-add eb 4))
+         (yb (buf (fx+ (fx* ytotal 4) 4))) (y (ffi-ptr-add yb 4)))
+    (fill! e 0 etotal 23)
+    (must! (fx= (interact! a rows flds d y e) 0) "interaction valid call")
+    (let ((err (interact-err-rows y e rows flds d 0 0.0)))
+      (free-all! (list eb yb))
+      err)))
+
+;; ---- Clip + z-score accuracy ----
+
+;; Worst clip error over [i, n) elements against the f64 oracle. NaN/Inf classes compare by kind; finite
+;; values compare magnitude-normalized; exact zeros must stay zero.
+(def- clip-err ((y i64) (x i64) (mean i64) (isd i64) (lo f64) (hi f64) (i i64) (n i64) (err f64)) -> f64 !ffi
+  (if (fx>= i n) err
+    (let* ((c (f64max (f64min (val x i) hi) lo))
+           (want (f64* (f64- c (val mean i)) (val isd i)))
+           (got (val y i))
+           (gb (bits y i))
+           (e (cond ((not (f64= want want))
+                     (if (nan-bits? gb) 0.0 (f64/ 1.0 0.0)))
+                    ((not (f64= got got)) (f64/ 1.0 0.0))
+                    ((f64= want (f64/ 1.0 0.0))
+                     (if (fx= gb 2139095040) 0.0 (f64/ 1.0 0.0)))
+                    ((f64= want (f64/ -1.0 0.0))
+                     (if (fx= gb 4286578688) 0.0 (f64/ 1.0 0.0)))
+                    ((f64= want 0.0)
+                     (if (f64= got 0.0) 0.0 (f64/ 1.0 0.0)))
+                    (t
+                     (let* ((dd (absf (f64- got want)))
+                            (mag (f64max (absf want) 1.0e-30)))
+                       (if (f64= dd 0.0) 0.0 (f64/ dd mag)))))))
+      (clip-err y x mean isd lo hi (fx+ i 1) n (worst-gap err e)))))
+
+;; Runs one clip shape on exact-size unaligned buffers, in place or not, and returns the worst error.
+;; mode 1 aliases y with x; the oracle reads x from a pre-call snapshot.
+(def- clip-case ((a Api) (n i64) (lo f64) (hi f64) (mode i64)) -> f64 !ffi
+  (let* ((bytes (fx* n 4))
+         (xb (buf (fx+ bytes 4))) (x (ffi-ptr-add xb 4))
+         (rx (buf bytes))
+         (mb (buf (fx+ bytes 4))) (mean (ffi-ptr-add mb 4))
+         (ib (buf (fx+ bytes 4))) (isd (ffi-ptr-add ib 4))
+         (yb (buf (fx+ bytes 4))) (y (ffi-ptr-add yb 4)))
+    (fill! x 0 n 29)
+    (fill! mean 0 n 31)
+    (fill! isd 0 n 37)
+    (ffi-memcpy rx x bytes)
+    (let* ((yy (if (fx= mode 1) x y))
+           (rc (clip! a n yy x mean isd lo hi)))
+      (must! (fx= rc 0) "clip valid call")
+      (let ((err (clip-err yy rx mean isd lo hi 0 n 0.0)))
+        (free-all! (list xb rx mb ib yb))
+        err))))
+
+;; ---- Rejected arguments ----
+
+;; Rejects bad arguments before empty work and before any output changes.
+(def- rejected! ((a Api)) -> i64 !ffi
+  (let* ((p (buf 4064)) (q (buf 4064)) (r (buf 4064)) (s (buf 4064)) (t (buf 4064))
+         (nan (f64/ 0.0 0.0)))
+    (put! t 0 19.0)
+    (fill! p 0 1016 401) (fill! q 0 1016 403) (fill! r 0 1016 409) (fill! s 0 1016 411)
+    (must! (and (= (dcn! a -1 17 t p q r s) -1) (= (dcn! a 1 -17 t p q r s) -1)
+                (= (dcn! a 1073741825 1 t p q r s) -1) (= (dcn! a 1 1073741825 t p q r s) -1)
+                (= (dcn! a 65536 65536 t p q r s) -1)
+                (= (dcn! a 0 0 0 p q r s) -1) (= (dcn! a 0 0 t 0 q r s) -1)
+                (= (dcn! a 0 0 t p 0 r s) -1) (= (dcn! a 0 0 t p q 0 s) -1)
+                (= (dcn! a 0 0 t p q r 0) -1)
+                (= (dcn! a 0 17 0 p q r s) -1)
+                (= (dcn! a 1 17 (ffi-ptr-add p 4) p q r s) -1)
+                (= (dcn! a 1 17 (ffi-ptr-add r 4) p q r s) -1)
+                (= (dcn! a 1 17 t p q (ffi-ptr-add t 4) s) -1)
+                (= (dcn! a 1 17 t p q r (ffi-ptr-add t 4)) -1)
+                (= (dcn! a 0 0 t p q r s) 0) (= (dcn! a 1 0 t p q r s) 0)
+                (= (dcn! a 1073741824 0 t p q r s) 0)) "DCN rejected args")
+    (must! (and (= (interact! a -1 4 17 t p) -1) (= (interact! a 1 -4 17 t p) -1)
+                (= (interact! a 1 4 -17 t p) -1) (= (interact! a 1073741825 4 17 t p) -1)
+                (= (interact! a 1 1073741825 17 t p) -1) (= (interact! a 1 4 1073741825 t p) -1)
+                (= (interact! a 65536 65536 65536 t p) -1)
+                (= (interact! a 0 0 0 0 p) -1) (= (interact! a 0 0 0 t 0) -1)
+                (= (interact! a 0 4 17 0 p) -1)
+                (= (interact! a 1 4 17 (ffi-ptr-add p 4) p) -1)
+                (= (interact! a 1 4 17 p p) -1)
+                (= (interact! a 0 0 0 t p) 0) (= (interact! a 1 0 0 t p) 0)
+                (= (interact! a 1 1 17 t p) 0) (= (interact! a 1073741824 0 0 t p) 0)) "interaction rejected args")
+    (must! (and (= (clip! a -1 t p q r 0.0 0.0) -1) (= (clip! a 1073741825 t p q r 0.0 0.0) -1)
+                (= (clip! a 0 0 p q r 0.0 0.0) -1) (= (clip! a 0 t 0 q r 0.0 0.0) -1)
+                (= (clip! a 0 t p 0 r 0.0 0.0) -1) (= (clip! a 0 t p q 0 0.0 0.0) -1)
+                (= (clip! a 17 t p q r 2.0 1.0) -1) (= (clip! a 0 t p q r 2.0 1.0) -1)
+                (= (clip! a 17 t p q r nan 1.0) -1) (= (clip! a 17 t p q r -1.0 nan) -1)
+                (= (clip! a 17 (ffi-ptr-add p 4) p q r 0.0 0.0) -1)
+                (= (clip! a 17 t p (ffi-ptr-add t 4) r 0.0 0.0) -1)
+                (= (clip! a 17 t p q (ffi-ptr-add t 4) 0.0 0.0) -1)
+                (= (clip! a 0 t p q r 0.0 0.0) 0)) "clip rejected args")
+    (must! (f64= (val t 0) 19.0) "invalid calls wrote output")
+    (must! (and (= (overlap a 100 4 104 4) 0) (= (overlap a 100 5 104 4) 1)
+                (= (overlap a (u64- 0 16) 8 (u64- 0 12) 8) 1)
+                (= (overlap a (u64- 0 16) 8 16 8) 0)
+                (= (overlap a (u64- (u64-shl 1 63) 8) 24 (u64+ (u64-shl 1 63) 8) 8) 1)
+                (= (overlap a (u64- 0 4) 8 0 8) -1)
+                (= (overlap a 0 0 0 1) 0)
+                ;; Last-byte-only overlap in both directions, and spans past 2^32 bytes.
+                (= (overlap a 100 20 116 4) 1) (= (overlap a 116 4 100 20) 1)
+                (= (overlap a 0 4294967297 4294967296 1) 1)
+                (= (overlap a 4294967296 1 0 4294967297) 1)
+                (= (overlap a 4294967280 20 4294967296 8) 1)
+                (= (overlap a 4294967296 8 4294967280 20) 1)
+                (= (overlap a 4294967296 8 4294967296 8) 1)
+                (= (overlap a 0 4294967296 4294967296 8) 0)) "unsigned overlap")
+    (must! (f64> (worst-gap 0.0 nan) 1.0e6) "worst-gap hid NaN")
+    (must! (and ;; Multi-row last-element-only overlaps: source-before-output and output-before-source.
+                (= (dcn! a 3 17 (ffi-ptr-add p 200) p q r s) -1)
+                (= (dcn! a 3 17 p (ffi-ptr-add p 200) q r s) -1)
+                ;; y versus x0 last element, both directions (catches removal of the y-vs-x0 check).
+                (= (dcn! a 3 17 (ffi-ptr-add q 200) p q r s) -1)
+                (= (dcn! a 3 17 q p (ffi-ptr-add q 200) r s) -1)
+                ;; y versus w / bias last element.
+                (= (dcn! a 3 17 (ffi-ptr-add r 64) p q r s) -1)
+                (= (dcn! a 3 17 (ffi-ptr-add s 64) p q r s) -1)
+                ;; y versus w, both directions: y-tail first (8 shrunk-y mutant must fail), then operand-tail.
+                (= (dcn! a 3 17 p q t (ffi-ptr-add p 200) s) -1)
+                (= (dcn! a 3 17 (ffi-ptr-add p 64) q t p s) -1)
+                ;; y versus bias, both directions.
+                (= (dcn! a 3 17 p q t s (ffi-ptr-add p 200)) -1)
+                (= (dcn! a 3 17 (ffi-ptr-add p 64) q t s p) -1)
+                ;; Interaction last-element overlap, source-before-output and output-before-source.
+                (= (interact! a 2 5 17 (ffi-ptr-add p 676) p) -1)
+                (= (interact! a 2 5 17 p (ffi-ptr-add p 76)) -1)
+                ;; Clip last-element overlap, both directions.
+                (= (clip! a 257 (ffi-ptr-add p 1024) p q r 0.0 0.0) -1)
+                (= (clip! a 257 p (ffi-ptr-add p 1024) q r 0.0 0.0) -1)
+                ;; y versus mean, both directions (8 shrunk-span mutants must fail).
+                (= (clip! a 257 p q (ffi-ptr-add p 1024) s 0.0 0.0) -1)
+                (= (clip! a 257 (ffi-ptr-add p 1024) q p s 0.0 0.0) -1)
+                ;; y versus isd, both directions.
+                (= (clip! a 257 p q s (ffi-ptr-add p 1024) 0.0 0.0) -1)
+                (= (clip! a 257 (ffi-ptr-add p 1024) q s p 0.0 0.0) -1)
+                ;; Multi-row disjoint controls must still succeed (only the last byte touches above).
+                (= (overlap a 0 204 204 4) 0) (= (overlap a 204 4 0 204) 0)
+                (= (dcn! a 3 17 (ffi-ptr-add p 204) p q r s) 0)
+                (= (dcn! a 3 17 p q t (ffi-ptr-add p 204) s) 0)
+                (= (dcn! a 3 17 p q t s (ffi-ptr-add p 204)) 0)
+                (= (clip! a 257 p q (ffi-ptr-add p 1028) s 0.0 0.0) 0)
+                (= (clip! a 257 p q s (ffi-ptr-add p 1028) 0.0 0.0) 0)
+                (= (interact! a 2 5 17 (ffi-ptr-add p 680) p) 0)) "multi-row last-element overlap")
+    (free-all! (list p q r s t))))
+
+;; ---- NaN/Inf and signed-zero fixtures ----
+
+;; Checks one clip element against the expected f64 value (exact bits; NaN matches any payload class).
+(def- clip-bit-check! ((a Api) (x f64) (mean f64) (isd f64) (lo f64) (hi f64) (want f64)) -> i64 !ffi
+  (let ((xb (buf 4)) (mb (buf 4)) (ib (buf 4)) (yb (buf 4)))
+    (put! xb 0 x) (put! mb 0 mean) (put! ib 0 isd)
+    (must! (fx= (clip! a 1 yb xb mb ib lo hi) 0) "special clip call")
+    (let ((got (bits yb 0)))
+      (must! (if (f64= want want)
+                 (fx= got (f64->f32-bits want))
+                 (nan-bits? got))
+             (cat "special clip got=" (str got) " want=" (str want))))
+    (free-all! (list xb mb ib yb))))
+
+;; Exercises NaN clamp/mean/isd classes, infinities, and the signed-zero ties of min/max.
+(def- specials-clip! ((a Api)) -> i64 !ffi
+  (let ((nan (f64/ 0.0 0.0)) (pinf (f64/ 1.0 0.0)) (ninf (f64/ -1.0 0.0)))
+    (clip-bit-check! a nan 0.5 2.0 -1.0 3.0 5.0) ;; clamp(NaN, -1, 3) = 3 -> (3 - 0.5) * 2
+    (clip-bit-check! a pinf 0.5 2.0 -1.0 3.0 5.0) ;; clamp(+Inf) = hi
+    (clip-bit-check! a ninf 0.5 2.0 -1.0 3.0 -3.0) ;; clamp(-Inf) = lo -> (-1 - 0.5) * 2
+    (clip-bit-check! a 1.0 nan 2.0 -1.0 3.0 nan) ;; NaN mean propagates
+    (clip-bit-check! a 1.0 0.5 pinf -1.0 3.0 pinf) ;; 0.5 * Inf = +Inf
+    (clip-bit-check! a 5.0 0.5 pinf -3.0 2.0 pinf) ;; clamp -> 2, (2 - 0.5) * Inf = +Inf
+    (clip-bit-check! a -1.0 -0.5 pinf -3.0 2.0 ninf) ;; (-1 + 0.5) * Inf = -Inf
+    (clip-bit-check! a 5.0 0.0 nan -1.0 6.0 nan) ;; NaN isd propagates
+    (clip-bit-check! a -0.0 -0.0 1.0 -0.0 0.0 0.0) ;; clamp(-0) = -0; -0 - -0 = +0
+    (clip-bit-check! a 0.0 -0.0 1.0 -0.0 0.0 0.0)
+    0))
+
+;; Wide clip specials on the AVX-512 path (n = 33): NaN in the tail must clamp to hi, so swapped
+;; min/max operands or a wrong clip order fail here even though n = 1 now takes the narrow scalar path.
+(def- specials-clip-wide! ((a Api)) -> i64 !ffi
+  (let* ((n 33) (bytes (fx* n 4))
+         (xb (buf bytes)) (x (ffi-ptr-add xb 0)) (mb (buf bytes)) (mean (ffi-ptr-add mb 0))
+         (ib (buf bytes)) (isd (ffi-ptr-add ib 0)) (yb (buf bytes)) (y (ffi-ptr-add yb 0))
+         (nan (f64/ 0.0 0.0)) (want (f64->f32-bits 5.0)))
+    (fill-const! x 0 n 1.0) (fill-const! mean 0 n 0.5) (fill-const! isd 0 n 2.0)
+    (put! x 0 nan) (put! x 8 nan) (put! x 16 nan) (put! x 32 nan)
+    (must! (fx= (clip! a n y x mean isd -1.0 3.0) 0) "wide special clip call")
+    (must! (fx= (bits y 0) want) "wide block clamp(NaN) must be hi")
+    (must! (fx= (bits y 8) want) "wide block clamp(NaN) must be hi")
+    (must! (fx= (bits y 16) want) "wide tail clamp(NaN) must be hi")
+    (must! (fx= (bits y 32) want) "wide tail clamp(NaN) must be hi")
+    (free-all! (list xb mb ib yb)) 0))
+
+;; Builds a 1 x d DCN with a single distinguished lane and checks NaN/Inf propagation classes.
+(def- specials-dcn! ((a Api)) -> i64 !ffi
+  (let* ((d 17) (bytes (fx* d 4))
+         (xb (buf bytes)) (x (ffi-ptr-add xb 0)) (x0b (buf bytes)) (x0 (ffi-ptr-add x0b 0))
+         (wb (buf bytes)) (w (ffi-ptr-add wb 0)) (bb (buf bytes)) (bias (ffi-ptr-add bb 0))
+         (yb (buf bytes)) (y (ffi-ptr-add yb 0))
+         (nan (f64/ 0.0 0.0)) (pinf (f64/ 1.0 0.0)))
+    (fill! x 0 d 41) (fill! x0 0 d 43) (fill! w 0 d 47) (fill! bias 0 d 53)
+    (put! w 3 nan)
+    (must! (fx= (dcn! a 1 d y x x0 w bias) 0) "DCN NaN call")
+    (must! (nan-bits? (bits y 0)) "DCN NaN dot must propagate")
+    (fill! w 0 d 47)
+    (put! x 0 pinf)
+    (put! w 0 1.0)
+    (put! x0 0 1.0)
+    (put! x0 1 0.0)
+    (must! (fx= (dcn! a 1 d y x x0 w bias) 0) "DCN Inf call")
+    (must! (inf-bits? (bits y 0)) "DCN Inf dot * 1 must be Inf")
+    (must! (nan-bits? (bits y 1)) "DCN 0 * Inf must be NaN")
+    (free-all! (list xb x0b wb bb yb))))
+
+;; Checks that pairwise dots propagate NaN from any field embedding.
+(def- specials-interact! ((a Api)) -> i64 !ffi
+  (let* ((eb (buf 36)) (e (ffi-ptr-add eb 0)) (yb (buf 12)) (y (ffi-ptr-add yb 0))
+        (nan (f64/ 0.0 0.0)))
+    (fill! e 0 9 59)
+    (put! e 4 nan)
+    (must! (fx= (interact! a 1 3 3 y e) 0) "interaction NaN call")
+    (must! (and (nan-bits? (bits y 0)) (nan-bits? (bits y 2))) "pairs with NaN field must be NaN")
+    (must! (not (nan-bits? (bits y 1))) "pair without NaN field must stay finite")
+    (free-all! (list eb yb))))
+
+;; ---- Guard pages ----
+
+;; Allocates eleven data/guard page pairs using the host page size, not a hardcoded 4096.
+(def- guards! ((a Api)) -> i64 !ffi
+  (let* ((page (c-sysconf 30)) (len (fx* page 44)) (p (c-mmap 0 len 3 34 -1 0)))
+    (must! (and (fx> page 0) (not (= p -1)) (not (= p 0))) "sysconf/mmap")
+    (protect! p page 0)
+    (guard-sweep! a p page (list 0 1 15 16 17 31 32 33))
+    (must! (= (c-munmap p len) 0) "munmap") 0))
+
+;; Protects each odd page and propagates every system-call error.
+(def- protect! ((p i64) (page i64) (i i64)) -> i64 !ffi
+  (if (fx>= i 22) 0
+    (progn (must! (= (c-mprotect (ffi-ptr-add p (fx* (fx+ (fx* i 2) 1) page)) page 0) 0) "mprotect")
+           (protect! p page (fx+ i 1)))))
+
+;; Places every operand and destination at data-page ends, so any unmasked tail access faults.
+(def- guard-sweep! ((a Api) (p i64) (page i64) (ns (list i64))) -> i64 !ffi
+  (if (null ns) 0
+    (let* ((n (car ns)) (bytes (fx* n 4))
+           ;; Data page k starts at p + 2k*page and ends at p + (2k+1)*page; each operand ends at
+           ;; its page end so one unmasked tail load or store lands on PROT_NONE.
+           (x (ffi-ptr-add p (fx- page bytes)))
+           (x0 (ffi-ptr-add p (fx- (fx* page 3) bytes)))
+           (w (ffi-ptr-add p (fx- (fx* page 5) bytes)))
+           (bias (ffi-ptr-add p (fx- (fx* page 7) bytes)))
+           (y (ffi-ptr-add p (fx- (fx* page 9) bytes)))
+           (cx (ffi-ptr-add p (fx- (fx* page 11) bytes)))
+           (mean (ffi-ptr-add p (fx- (fx* page 13) bytes)))
+           (isd (ffi-ptr-add p (fx- (fx* page 15) bytes)))
+           (cy (ffi-ptr-add p (fx- (fx* page 17) bytes)))
+           (ebytes (fx* (fx* 3 n) 4))
+           (e (ffi-ptr-add p (fx- (fx* page 19) ebytes)))
+           (yy (ffi-ptr-add p (fx- (fx* page 21) 12)))
+           (xd (buf bytes)) (x0d (buf bytes)) (wd (buf bytes)) (bd (buf bytes)) (yd (buf bytes)))
+      (fill! x 0 n 3) (fill! x0 0 n 4) (fill! w 0 n 5) (fill! bias 0 n 6)
+      (must! (fx= (dcn! a 1 n y x x0 w bias) 0) "guard DCN")
+      (fill! xd 0 n 3) (fill! x0d 0 n 4) (fill! wd 0 n 5) (fill! bd 0 n 6)
+      (must! (fx= (dcn! a 1 n yd xd x0d wd bd) 0) "guard DCN ref")
+      (fill! cx 0 n 3) (fill! mean 0 n 4) (fill! isd 0 n 5)
+      (must! (fx= (clip! a n cy cx mean isd -1.0 1.0) 0) "guard clip")
+      (fill! e 0 (fx* 3 n) 7)
+      (must! (fx= (interact! a 1 3 n yy e) 0) "guard interact")
+      (free-all! (list xd x0d wd bd yd))
+      (guard-sweep! a p page (cdr ns)))))
+
+;; ---- fetestexcept: masked tails must never raise spurious FP exceptions ----
+
+;; Clears FP exceptions, runs `call`, and requires no FE_INVALID/FE_OVERFLOW/FE_DIVBYZERO afterwards.
+(def- fe-check! ((label str) (call (fn () i64 !ffi))) -> i64 !ffi
+  (c-feclearexcept 63)
+  (must! (fx= (call) 0) (cat label " rc"))
+  (let ((flags (c-fetestexcept 63)))
+    (must! (fx= (fxand flags 13) 0) (cat label " raised FE_INVALID/FE_OVERFLOW/FE_DIVBYZERO (" (str flags) ")"))
+    0))
+
+;; Clears FP exceptions, runs `call`, and requires exactly `want` (of FE_ALL=63) afterwards.
+;; Under Valgrind only the return code is checked (MXCSR exception flags are not modeled there; the
+;; callers still pin every output bit exactly).
+(def- fe-check-flags! ((label str) (call (fn () i64 !ffi)) (want i64)) -> i64 (!ffi !fs-ro !try)
+  (c-feclearexcept 63)
+  (must! (fx= (call) 0) (cat label " rc"))
+  (let ((flags (c-fetestexcept 63)))
+    (must! (if (under-valgrind?) t (fx= (fxand flags 63) want)) (cat label " flags=" (str flags) " want=" (str want)))
+    0))
+
+;; Runs every kernel on masked-tail shapes with finite data under fetestexcept.
+(def- fetestexcepts! ((a Api)) -> i64 !ffi
+  (let* ((n 257) (rows 3) (flds 9) (bytes (fx* (fx* (fx* 3 9) 257) 4))
+         (x (buf bytes)) (x0 (buf bytes)) (y (buf bytes))
+         (w (buf (fx* 257 4))) (bias (buf (fx* 257 4)))
+         (e (buf bytes))
+         (mean (buf bytes)) (isd (buf bytes))
+         (x257 (buf (fx* 257 4))) (m257 (buf (fx* 257 4))) (i257 (buf (fx* 257 4))) (y257 (buf (fx* 257 4))))
+    (fill! x 0 (fx* rows 257) 61) (fill! x0 0 (fx* rows 257) 67)
+    (fill! w 0 257 71) (fill! bias 0 257 73)
+    (fill! e 0 (fx* (fx* rows flds) 257) 79)
+    (fill! mean 0 (fx* rows 257) 83) (fill! isd 0 (fx* rows 257) 89)
+    (fill! x257 0 257 97) (fill! m257 0 257 101) (fill! i257 0 257 103)
+    (fe-check! "DCN 3x257" (lambda () (dcn! a rows 257 y x x0 w bias)))
+    (fe-check! "DCN 3x15" (lambda () (dcn! a 3 15 y x x0 w bias)))
+    (fe-check! "DCN 3x17" (lambda () (dcn! a 3 17 y x x0 w bias)))
+    (fe-check! "interaction 3x9x257" (lambda () (interact! a rows flds 257 y e)))
+    (fe-check! "interaction 3x9x17" (lambda () (interact! a rows flds 17 y e)))
+    (fe-check! "clip 257" (lambda () (clip! a 257 y257 x257 m257 i257 -1.0 1.0)))
+    (fe-check! "clip 15" (lambda () (clip! a 15 y257 x257 m257 i257 -1.0 1.0)))
+    (fe-check! "clip 16" (lambda () (clip! a 16 y257 x257 m257 i257 -1.0 1.0)))
+    (free-all! (list x x0 y w bias e mean isd x257 m257 i257 y257))))
+
+;; ---- H1/M2 exact regressions and M4 sentinel checks ----
+
+;; Fills n f32 elements at p with the constant v.
+(def- fill-const! ((p i64) (i i64) (n i64) (v f64)) -> i64 !ffi
+  (if (fx>= i n) 0
+    (progn (put! p i v) (fill-const! p (fx+ i 1) n v))))
+
+;; Requires elements [0, n) of p to be exactly +0.0 (bits 0).
+(def- check-zero-bits! ((p i64) (i i64) (n i64)) -> i64 !ffi
+  (if (fx>= i n) 0
+    (progn (must! (fx= (bits p i) 0) "expected exact +0.0")
+           (check-zero-bits! p (fx+ i 1) n))))
+
+;; One interact exactness case: row0 holds ps padded with zeros, row1 holds ones; the single pair dot
+;; must be exact +0.0 with no FP exceptions.
+(def- h1-interact! ((a Api) (ps (list f64)) (d i64)) -> i64 !ffi
+  (let* ((eb (buf (fx* (fx* 2 d) 4))) (e (ffi-ptr-add eb 0))
+         (yb (buf 4)) (y (ffi-ptr-add yb 0)))
+    (zero-fill! e 0 (fx* 2 d))
+    (put! e 0 (nth 0 ps)) (put! e 1 (nth 1 ps)) (put! e 2 (nth 2 ps)) (put! e 3 (nth 3 ps))
+    (fill-const! (ffi-ptr-add e (fx* d 4)) 0 d 1.0)
+    (put! y 0 7.0)
+    (fe-check! "H1 interact dot" (lambda () (interact! a 1 2 d y e)))
+    (must! (fx= (bits y 0) 0) "H1 interact dot must be exact 0.0")
+    (free-all! (list eb yb)) 0))
+
+;; One DCN exactness case: x holds ps padded with zeros, w and x0 hold ones, bias holds the negated x;
+;; every output must be exact +0.0 with no FP exceptions.
+(def- h1-dcn! ((a Api) (ps (list f64)) (d i64)) -> i64 !ffi
+  (let* ((xb (buf (fx* d 4))) (x (ffi-ptr-add xb 0))
+         (wb (buf (fx* d 4))) (w (ffi-ptr-add wb 0))
+         (x0b (buf (fx* d 4))) (x0 (ffi-ptr-add x0b 0))
+         (bb (buf (fx* d 4))) (bias (ffi-ptr-add bb 0))
+         (yb (buf (fx* d 4))) (y (ffi-ptr-add yb 0)))
+    (zero-fill! x 0 d) (zero-fill! bias 0 d)
+    (put! x 0 (nth 0 ps)) (put! x 1 (nth 1 ps)) (put! x 2 (nth 2 ps)) (put! x 3 (nth 3 ps))
+    (put! bias 0 (f64- 0.0 (nth 0 ps))) (put! bias 1 (f64- 0.0 (nth 1 ps)))
+    (put! bias 2 (f64- 0.0 (nth 2 ps))) (put! bias 3 (f64- 0.0 (nth 3 ps)))
+    (fill-const! w 0 d 1.0) (fill-const! x0 0 d 1.0) (fill-const! y 0 d 7.0)
+    (fe-check! "H1 DCN cross" (lambda () (dcn! a 1 d y x x0 w bias)))
+    (check-zero-bits! y 0 d)
+    (free-all! (list xb wb x0b bb yb)) 0))
+
+;; Both cancelling patterns on both narrow and wide widths, for the active arm and the fallback arm.
+(def- h1-checks! ((a Api)) -> i64 (!ffi !io)
+  (let ((alt (list 2.0e38 -2.0e38 2.0e38 -2.0e38))
+        (blk (list 2.0e38 2.0e38 -2.0e38 -2.0e38)))
+    (h1-interact! a alt 4) (h1-interact! a blk 4)
+    (h1-interact! a alt 33) (h1-interact! a blk 33)
+    (h1-dcn! a alt 4) (h1-dcn! a blk 4)
+    (h1-dcn! a alt 33) (h1-dcn! a blk 33)
+    (print "[PASS] H1 cancelling 2e38 dots exact 0.0 with fetestexcept==0") 0))
+
+;; Dot interaction with d == 0 must zero-fill every output entry and return 0.
+(def- m2-interact-d0! ((a Api)) -> i64 !ffi
+  (let* ((yb (buf 24)) (y (ffi-ptr-add yb 0)) (eb (buf 4)) (e (ffi-ptr-add eb 0)))
+    (fill-const! y 0 6 19.0)
+    (must! (fx= (interact! a 2 3 0 y e) 0) "M2 d=0 call")
+    (check-zero-bits! y 0 6)
+    (fill-const! y 0 1 19.0)
+    (must! (fx= (interact! a 1 2 0 y e) 0) "M2 d=0 one pair")
+    (check-zero-bits! y 0 1)
+    (must! (fx= (interact! a 1 3 0 y e) 0) "M2 d=0 three pairs")
+    (check-zero-bits! y 0 3)
+    (free-all! (list yb eb)) 0))
+
+;; Fills padding elements [n, n+pad) of p with +Inf bits.
+(def- pad-inf! ((p i64) (i i64) (n i64) (pad i64)) -> i64 !ffi
+  (if (fx>= i (fx+ n pad)) 0
+    (progn (put-bits! p (fx* i 4) 2139095040) (pad-inf! p (fx+ i 1) n pad))))
+
+;; Requires padding elements [n, n+pad) of p to still hold +Inf (masked stores must not touch them).
+(def- check-pad-inf! ((p i64) (i i64) (n i64) (pad i64)) -> i64 !ffi
+  (if (fx>= i (fx+ n pad)) 0
+    (progn (must! (fx= (bits p i) 2139095040) "masked store wrote past n")
+           (check-pad-inf! p (fx+ i 1) n pad))))
+
+;; Infinite sentinels past n must never leak into masked tails: outputs and FE flags are checked, and the
+;; masked stores must leave the padding untouched. Unmasked tail loads change outputs or raise FP flags.
+(def- sentinel-inf! ((a Api)) -> i64 !ffi
+  (let* ((n 17) (pad 16) (tot (fx+ n pad)) (bytes (fx* tot 4))
+         (xb (buf bytes)) (x (ffi-ptr-add xb 0)) (mb (buf bytes)) (mean (ffi-ptr-add mb 0))
+         (ib (buf bytes)) (isd (ffi-ptr-add ib 0)) (yb (buf bytes)) (y (ffi-ptr-add yb 0))
+         (x0b (buf bytes)) (x0 (ffi-ptr-add x0b 0)) (wb (buf bytes)) (w (ffi-ptr-add wb 0))
+         (bb (buf bytes)) (bias (ffi-ptr-add bb 0)))
+    (fill! x 0 n 211) (fill! mean 0 n 223) (fill! isd 0 n 227)
+    (fill! x0 0 n 229) (fill! w 0 n 233) (fill! bias 0 n 239)
+    (pad-inf! x n n pad) (pad-inf! mean n n pad) (pad-inf! isd n n pad)
+    (pad-inf! x0 n n pad) (pad-inf! w n n pad) (pad-inf! bias n n pad)
+    (pad-inf! y n n pad)
+    (fill-const! y 0 n 7.0)
+    (fe-check! "clip Inf tail" (lambda () (clip! a n y x mean isd -1.0 1.0)))
+    (check-pad-inf! y n n pad)
+    (must! (f64< (clip-err y x mean isd -1.0 1.0 0 n 0.0) 1.0e-5) "clip Inf-tail output")
+    (fill-const! y 0 n 7.0)
+    (fe-check! "DCN Inf tail" (lambda () (dcn! a 1 n y x x0 w bias)))
+    (check-pad-inf! y n n pad)
+    (must! (f64< (dcn-err y x x0 w bias 1 n 0 0.0) 1.0e-5) "DCN Inf-tail output")
+    (free-all! (list xb mb ib yb x0b wb bb)) 0))
+
+;; ---- M2 cross-layer trigger (bit-identical single-rounding agreement on both arms) ----
+
+;; d=32 sparse row: x[0]=2e19 with w=1 gives s=2e19 exactly on both arms; x0[0]=2e19 and bias[0]=-3e38.
+;; y[0] must be the correctly rounded 1e38 in both arms with fetestexcept(13)==0. Exact bits are checked
+;; against the f64 oracle (exact f64 product plus bias, then one f32 rounding on each path).
+(def- m2-cross-trigger! ((a Api)) -> i64 !ffi
+  (let* ((d 32) (bytes (fx* d 4))
+         (xb (buf bytes)) (x (ffi-ptr-add xb 0)) (x0b (buf bytes)) (x0 (ffi-ptr-add x0b 0))
+         (wb (buf bytes)) (w (ffi-ptr-add wb 0)) (bb (buf bytes)) (bias (ffi-ptr-add bb 0))
+         (yb (buf bytes)) (y (ffi-ptr-add yb 0)))
+    (zero-fill! x 0 d) (zero-fill! x0 0 d) (zero-fill! bias 0 d) (zero-fill! y 0 d)
+    (fill-const! w 0 d 1.0)
+    (put! x 0 2.0e19) (put! x0 0 2.0e19) (put! bias 0 -3.0e38)
+    (put! y 0 7.0)
+    (fe-check! "M2 cross 1e38 trigger" (lambda () (dcn! a 1 d y x x0 w bias)))
+    (let* ((b (val x 0)) (m (val bias 0))
+           (want (f64->f32-bits (f64+ (f64+ (f64* b b) m) b))))
+      (must! (fx= (bits y 0) want) "M2 trigger bit-identity with f64 oracle")
+      (must! (not (inf-bits? (bits y 0))) "M2 trigger must be finite 1e38"))
+    (check-zero-bits! (ffi-ptr-add y 4) 0 31)
+    (free-all! (list xb x0b wb bb yb)) 0))
+
+;; ---- M1 cross-row two-step identity (same tmp rounding and same f32 add on both arms) ----
+
+;; Fixed independent constants pin the two-step DCN triggers below (no kernel-shaped oracle).
+
+;; d=32 sparse row with s=1 (lane0 gives s, w[1]=0 masks trigger x from the dot). Lane1 is trigger1:
+;; x0*s=2e38, bias=2e38, x=-2e38 -> tmp=+Inf (overflow) then +Inf + -2e38 = +Inf. Both arms must give
+;; +Inf bits with flags 40 (FE_OVERFLOW|FE_INEXACT) bit-for-bit and flag-for-flag.
+(def- m1-trig1! ((a Api)) -> i64 (!ffi !fs-ro !try)
+  (let* ((d 32) (bytes (fx* d 4))
+         (xb (buf bytes)) (x (ffi-ptr-add xb 0)) (x0b (buf bytes)) (x0 (ffi-ptr-add x0b 0))
+         (wb (buf bytes)) (w (ffi-ptr-add wb 0)) (bb (buf bytes)) (bias (ffi-ptr-add bb 0))
+         (yb (buf bytes)) (y (ffi-ptr-add yb 0)))
+    (zero-fill! x 0 d) (zero-fill! x0 0 d) (zero-fill! bias 0 d) (zero-fill! y 0 d)
+    (fill-const! w 0 d 1.0)
+    (put! w 1 0.0)
+    (put! x 0 1.0)
+    (put! x 1 -2.0e38)
+    (put! x0 1 2.0e38)
+    (put! bias 1 2.0e38)
+    (fe-check-flags! "M1 trig1 Inf" (lambda () (dcn! a 1 d y x x0 w bias)) 40)
+    (must! (fx= (bits y 1) 2139095040) "M1 trig1 must be +Inf")
+    (free-all! (list xb x0b wb bb yb)) 0))
+
+;; Lane1 is trigger2: s=1, x0=1, bias=2^-24, x=-1 -> tmp = f32(1 + 2^-24) = 1.0 (inexact) then 1.0 + -1 = +0.0.
+;; Both arms must give +0.0 bits with flags 32 (FE_INEXACT) bit-for-bit and flag-for-flag.
+(def- m1-trig2! ((a Api)) -> i64 (!ffi !fs-ro !try)
+  (let* ((d 32) (bytes (fx* d 4))
+         (xb (buf bytes)) (x (ffi-ptr-add xb 0)) (x0b (buf bytes)) (x0 (ffi-ptr-add x0b 0))
+         (wb (buf bytes)) (w (ffi-ptr-add wb 0)) (bb (buf bytes)) (bias (ffi-ptr-add bb 0))
+         (yb (buf bytes)) (y (ffi-ptr-add yb 0)))
+    (zero-fill! x 0 d) (zero-fill! x0 0 d) (zero-fill! bias 0 d) (zero-fill! y 0 d)
+    (fill-const! w 0 d 1.0)
+    (put! w 1 0.0)
+    (put! x 0 1.0)
+    (put! x 1 -1.0)
+    (put! x0 1 1.0)
+    (put! bias 1 5.960464477539063e-08)
+    (fe-check-flags! "M1 trig2 zero" (lambda () (dcn! a 1 d y x x0 w bias)) 32)
+    (must! (fx= (bits y 1) 0) "M1 trig2 must be +0.0")
+    (free-all! (list xb x0b wb bb yb)) 0))
+
+;; ---- M2 quiet-NaN screen (integer prescan must not raise FE_INVALID on either arm) ----
+
+;; Quiet NaN (0x7fc00000) in a wide dot must propagate as quiet NaN with fetestexcept(FE_INVALID)==0,
+;; even with the FE_INVALID trap unmasked (feenableexcept). Run under both arms via check-library!.
+(def- qnan-screen! ((a Api)) -> i64 !ffi
+  (let* ((d 32) (bytes (fx* d 4))
+         (xb (buf bytes)) (x (ffi-ptr-add xb 0)) (x0b (buf bytes)) (x0 (ffi-ptr-add x0b 0))
+         (wb (buf bytes)) (w (ffi-ptr-add wb 0)) (bb (buf bytes)) (bias (ffi-ptr-add bb 0))
+         (yb (buf bytes)) (y (ffi-ptr-add yb 0))
+         (eb (buf (fx* 2 bytes))) (e (ffi-ptr-add eb 0)) (eb2 (buf (fx* 2 bytes))) (e2 (ffi-ptr-add eb2 0))
+         (ib (buf 4)) (iy (ffi-ptr-add ib 0)))
+    (fill-const! x 0 d 1.0) (fill-const! x0 0 d 1.0) (fill-const! w 0 d 1.0) (fill-const! bias 0 d 0.0)
+    (fill-const! y 0 d 0.0) (zero-fill! e 0 (fx* 2 d)) (zero-fill! e2 0 (fx* 2 d))
+    (put-bits! (ffi-ptr-add w 0) 0 2143289344)
+    (fill-const! (ffi-ptr-add e (fx* d 4)) 0 d 1.0)
+    (put! e 5 1.0)
+    (put-bits! (ffi-ptr-add e 20) 0 2143289344)
+    (put! iy 0 0.0)
+    (let ((saved-trap (c-feenableexcept 1)))
+    (c-feclearexcept 63)
+    (must! (fx= (dcn! a 1 d y x x0 w bias) 0) "QNaN DCN call under trap")
+    (let ((flags (c-fetestexcept 63)))
+      (must! (nan-bits? (bits y 0)) "QNaN DCN must propagate")
+      (must! (fx= (fxand flags 1) 0) (cat "QNaN DCN raised FE_INVALID (" (str flags) ")")))
+    (c-feclearexcept 63)
+    (must! (fx= (interact! a 1 2 d iy e) 0) "QNaN interact call under trap")
+    (let ((flags2 (c-fetestexcept 63)))
+      (must! (nan-bits? (bits iy 0)) "QNaN interact must propagate")
+      (must! (fx= (fxand flags2 1) 0) (cat "QNaN interact raised FE_INVALID (" (str flags2) ")")))
+    (if (fx= (fxand saved-trap 1) 0) (c-fedisableexcept 1) (c-feenableexcept 1))
+    (c-feclearexcept 63)
+    (free-all! (list xb x0b wb bb yb eb eb2 ib)) 0)))
+
+;; ---- M4 guard-exact witnesses (exact-zero bits distinguish f64 from f32 dot) ----
+
+;; Fills d elements at p with +v for (i mod m) < m/2 else -v.
+(def- fill-pat! ((p i64) (i i64) (d i64) (m i64) (v f64)) -> i64 !ffi
+  (if (fx>= i d) 0
+    (progn (put! p i (if (fx< (fxmod i m) (fx/ m 2)) v (f64- 0.0 v)))
+           (fill-pat! p (fx+ i 1) d m v))))
+
+;; Exact-zero dot witness: two fields of d balanced +/-v and constant +v must give exact 0.0 bits on the
+;; f64 path. The d=1024 bound (Ea+Eb+clog2 = 382) lies in the threshold-mutant window (378, 382], and the
+;; d=2048 bound (383) exceeds it, separating the threshold mutant from the dropped-clog2 mutant.
+(def- guard-dot-zero! ((a Api) (d i64) (m i64) (v f64)) -> i64 !ffi
+  (let* ((eb (buf (fx* (fx* 2 d) 4))) (e (ffi-ptr-add eb 0)) (yb (buf 4)) (y (ffi-ptr-add yb 0)))
+    (fill-pat! e 0 d m v)
+    (fill-const! (ffi-ptr-add e (fx* d 4)) 0 d v)
+    (put! y 0 7.0)
+    (fe-check! "guard exact-zero dot" (lambda () (interact! a 1 2 d y e)))
+    (must! (fx= (bits y 0) 0) "guard witness dot must be exact 0.0 (f64 path)")
+    (free-all! (list eb yb)) 0))
+
+;; ---- M3 lane-group witnesses (single product 4e38 overflows f32, exact zero needs f64) ----
+
+;; Fills lanes [lo, hi) of field0 (offset ro) with alternating +/-v starting with +v, field1 with +v.
+(def- lane-fill-pair! ((e i64) (d i64) (ro i64) (lo i64) (hi i64) (v f64) (i i64)) -> i64 !ffi
+  (if (fx>= i hi) 0
+    (progn
+      (let ((sgn (if (fx= (fxmod (fx- i lo) 2) 0) v (f64- 0.0 v))))
+        (put! e (fx+ ro i) sgn)
+        (put! e (fx+ (fx+ ro d) i) v))
+      (lane-fill-pair! e d ro lo hi v (fx+ i 1)))))
+
+;; Second 16 lanes only (16..31) at d=32, plus single-block d=16, tails d=19/35, negative b, lane7/15.
+;; Each must give exact 0.0 via f64 with no FP exceptions; any guard skipping that group overflows f32.
+(def- lane-witnesses! ((a Api)) -> i64 !ffi
+  (let* ((v 2.0e19)
+         (eb (buf 512)) (e (ffi-ptr-add eb 0)) (yb (buf 4)) (y (ffi-ptr-add yb 0)))
+    (zero-fill! e 0 64)
+    (lane-fill-pair! e 32 0 16 32 v 16)
+    (put! y 0 7.0)
+    (fe-check! "M3 second16" (lambda () (interact! a 1 2 32 y e)))
+    (must! (fx= (bits y 0) 0) "M3 second16 must be exact 0.0")
+    (zero-fill! e 0 32)
+    (lane-fill-pair! e 16 0 0 16 v 0)
+    (put! y 0 7.0)
+    (fe-check! "M3 single16" (lambda () (interact! a 1 2 16 y e)))
+    (must! (fx= (bits y 0) 0) "M3 single16 must be exact 0.0")
+    (zero-fill! e 0 38)
+    (lane-fill-pair! e 19 0 16 18 v 16)
+    (put! y 0 7.0)
+    (fe-check! "M3 tail19" (lambda () (interact! a 1 2 19 y e)))
+    (must! (fx= (bits y 0) 0) "M3 tail19 must be exact 0.0")
+    (zero-fill! e 0 70)
+    (lane-fill-pair! e 35 0 32 34 v 32)
+    (put! y 0 7.0)
+    (fe-check! "M3 tail35" (lambda () (interact! a 1 2 35 y e)))
+    (must! (fx= (bits y 0) 0) "M3 tail35 must be exact 0.0")
+    (zero-fill! e 0 64)
+    (lane-fill-pair! e 32 0 0 16 v 0)
+    (fill-const! (ffi-ptr-add e 128) 0 16 (f64- 0.0 v))
+    (put! y 0 7.0)
+    (fe-check! "M3 negB" (lambda () (interact! a 1 2 32 y e)))
+    (must! (fx= (bits y 0) 0) "M3 negB must be exact 0.0")
+    (zero-fill! e 0 64)
+    (put! e 7 v) (put! e 15 (f64- 0.0 v))
+    (put! e (fx+ 32 7) v) (put! e (fx+ 32 15) v)
+    (put! y 0 7.0)
+    (fe-check! "M3 lane7" (lambda () (interact! a 1 2 32 y e)))
+    (must! (fx= (bits y 0) 0) "M3 lane7 must be exact 0.0")
+    (zero-fill! e 0 96)
+    (lane-fill-pair! e 48 0 32 48 v 32)
+    (put! y 0 7.0)
+    (fe-check! "M3 single48" (lambda () (interact! a 1 2 48 y e)))
+    (must! (fx= (bits y 0) 0) "M3 single48 must be exact 0.0")
+    (free-all! (list eb yb)) 0))
+
+;; Infinite x in the last tail element (d=17 and d=19): output must be +Inf with no FP exceptions.
+(def- lane-inf-tail! ((a Api)) -> i64 !ffi
+  (let* ((eb (buf 304)) (e (ffi-ptr-add eb 0)) (yb (buf 4)) (y (ffi-ptr-add yb 0))
+         (pinf (f64/ 1.0 0.0)))
+    (zero-fill! e 0 76)
+    (put! e 16 pinf)
+    (put! e (fx+ 17 16) 1.0)
+    (put! y 0 0.0)
+    (fe-check! "M3 InfTail17" (lambda () (interact! a 1 2 17 y e)))
+    (must! (fx= (bits y 0) 2139095040) "M3 InfTail17 must be +Inf")
+    (zero-fill! e 0 76)
+    (put! e 18 pinf)
+    (put! e (fx+ 19 18) 1.0)
+    (put! y 0 0.0)
+    (fe-check! "M3 InfTail19" (lambda () (interact! a 1 2 19 y e)))
+    (must! (fx= (bits y 0) 2139095040) "M3 InfTail19 must be +Inf")
+    (free-all! (list eb yb)) 0))
+
+;; Clip with lo=hi=+Inf and unmasked-tail padding: every output must be +Inf with no FP flags and
+;; padding past n must stay +Inf (masked stores never touch it).
+(def- clip-inf-bounds! ((a Api)) -> i64 !ffi
+  (let* ((n 17) (pad 16) (tot (fx+ n pad)) (bytes (fx* tot 4))
+         (xb (buf bytes)) (x (ffi-ptr-add xb 0)) (mb (buf bytes)) (mean (ffi-ptr-add mb 0))
+         (ib (buf bytes)) (isd (ffi-ptr-add ib 0)) (yb (buf bytes)) (y (ffi-ptr-add yb 0))
+         (pinf (f64/ 1.0 0.0)))
+    (fill! x 0 n 113) (fill-const! mean 0 n 0.0) (fill-const! isd 0 n 1.0)
+    (pad-inf! x n n pad) (pad-inf! mean n n pad) (pad-inf! isd n n pad) (pad-inf! y n n pad)
+    (fill-const! y 0 n 7.0)
+    (fe-check! "M3 clip Inf bounds" (lambda () (clip! a n y x mean isd pinf pinf)))
+    (check-pad-inf! y n n pad)
+    (must! (f64< (clip-err y x mean isd pinf pinf 0 n 0.0) 1.0e-5) "M3 clip Inf-bounds output")
+    (free-all! (list xb mb ib yb)) 0))
+
+;; ---- M4 clip associativity witness ((c - mean) * isd versus c*isd - mean*isd) ----
+
+;; x sits at the clamp bound, mean is epsilon away, and isd is huge: (c - mean) * isd is exact-ish while
+;; c*isd - mean*isd loses the difference to f32 rounding, so the reassociated form fails the 1e-5 check.
+(def- clip-assoc-check! ((a Api)) -> i64 !ffi
+  (let* ((n 33) (bytes (fx* n 4))
+         (xb (buf bytes)) (x (ffi-ptr-add xb 0)) (mb (buf bytes)) (mean (ffi-ptr-add mb 0))
+         (ib (buf bytes)) (isd (ffi-ptr-add ib 0)) (yb (buf bytes)) (y (ffi-ptr-add yb 0)))
+    (fill-const! x 0 n 1.0) (fill-const! mean 0 n 0.9999) (fill-const! isd 0 n 10000.0)
+    (must! (fx= (clip! a n y x mean isd -1.0 2.0) 0) "clip assoc call")
+    (must! (f64< (clip-err y x mean isd -1.0 2.0 0 n 0.0) 1.0e-5) "clip (c-mean)*isd associativity")
+    (free-all! (list xb mb ib yb)) 0))
+
+;; ---- M4 direct cross-arm bit-identity for clip (same expected bits in both children) ----
+
+;; Recomputes every output with two explicit f64->f32 roundings (exact sim of the two kernel roundings)
+;; and requires bit identity. Run in both children, this pins AVX-512 and scalar to identical bits.
+(def- clip-bit-identity-loop! ((y i64) (x i64) (mean i64) (isd i64) (lo f64) (hi f64) (i i64) (n i64)) -> i64 !ffi
+  (if (fx>= i n) 0
+    (let* ((c (f64max (f64min (val x i) hi) lo))
+           (e1 (f32-bits->f64 (f64->f32-bits (f64- c (val mean i)))))
+           (e2 (f32-bits->f64 (f64->f32-bits (f64* e1 (val isd i))))))
+      (must! (fx= (bits y i) (f64->f32-bits e2)) "clip bit identity")
+      (clip-bit-identity-loop! y x mean isd lo hi (fx+ i 1) n))))
+
+;; Full-mantissa clip on a tail-crossing width, with bit-exact expectations.
+(def- clip-bit-identity! ((a Api)) -> i64 !ffi
+  (let* ((n 257) (bytes (fx* n 4))
+         (xb (buf bytes)) (x (ffi-ptr-add xb 0)) (mb (buf bytes)) (mean (ffi-ptr-add mb 0))
+         (ib (buf bytes)) (isd (ffi-ptr-add ib 0)) (yb (buf bytes)) (y (ffi-ptr-add yb 0)))
+    (fill-bits! x 0 n 347) (fill-bits! mean 0 n 349) (fill-bits! isd 0 n 353)
+    (must! (fx= (clip! a n y x mean isd -1.0 1.0) 0) "clip bit-identity call")
+    (clip-bit-identity-loop! y x mean isd -1.0 1.0 0 n)
+    (free-all! (list xb mb ib yb)) 0))
+
+;; ---- Full-mantissa accuracy ----
+
+;; One DCN shape on full-mantissa inputs, checked against the f64 oracle.
+(def- dcn-case-bits ((a Api) (rows i64) (d i64)) -> f64 !ffi
+  (let* ((total (fx* rows d)) (bytes (fx* total 4))
+         (x0b (buf bytes)) (x0 (ffi-ptr-add x0b 0))
+         (xb (buf bytes)) (x (ffi-ptr-add xb 0))
+         (yb (buf bytes)) (y (ffi-ptr-add yb 0))
+         (wb (buf (fx* d 4))) (w (ffi-ptr-add wb 0))
+         (bb (buf (fx* d 4))) (bias (ffi-ptr-add bb 0))
+         (rx (buf bytes)) (rb (buf bytes)))
+    (fill-bits! x 0 total 301) (fill-bits! x0 0 total 307)
+    (fill-bits! w 0 d 311) (fill-bits! bias 0 d 313)
+    (ffi-memcpy rx x bytes) (ffi-memcpy rb x0 bytes)
+    (must! (fx= (dcn! a rows d y x x0 w bias) 0) "DCN bits valid call")
+    (let ((err (dcn-err y rx rb w bias rows d 0 0.0)))
+      (free-all! (list x0b xb yb wb bb rx rb)) err)))
+
+;; One clip shape on full-mantissa inputs, checked against the f64 oracle.
+(def- clip-case-bits ((a Api) (n i64)) -> f64 !ffi
+  (let* ((bytes (fx* n 4))
+         (xb (buf bytes)) (x (ffi-ptr-add xb 0))
+         (mb (buf bytes)) (mean (ffi-ptr-add mb 0))
+         (ib (buf bytes)) (isd (ffi-ptr-add ib 0))
+         (yb (buf bytes)) (y (ffi-ptr-add yb 0)))
+    (fill-bits! x 0 n 317) (fill-bits! mean 0 n 319) (fill-bits! isd 0 n 323)
+    (must! (fx= (clip! a n y x mean isd -1.0 1.0) 0) "clip bits valid call")
+    (let ((err (clip-err y x mean isd -1.0 1.0 0 n 0.0)))
+      (free-all! (list xb mb ib yb)) err)))
+
+;; One interaction shape on full-mantissa inputs, checked against the f64 oracle.
+(def- interact-case-bits ((a Api) (rows i64) (flds i64) (d i64)) -> f64 !ffi
+  (let* ((etotal (fx* (fx* rows flds) d)) (pairs (/ (* flds (- flds 1)) 2)) (ytotal (fx* rows pairs))
+         (eb (buf (fx* etotal 4))) (e (ffi-ptr-add eb 0))
+         (yb (buf (fx* ytotal 4))) (y (ffi-ptr-add yb 0)))
+    (fill-bits! e 0 etotal 331)
+    (must! (fx= (interact! a rows flds d y e) 0) "interaction bits valid call")
+    (let ((err (interact-err-rows y e rows flds d 0 0.0)))
+      (free-all! (list eb yb)) err)))
+
+;; Full-mantissa sweep over tail-crossing widths; the exact k/1024 fixtures must not hide rounding errors.
+(def- bits-checks! ((a Api)) -> f64 !ffi
+  (let ((e (worst-gap (dcn-case-bits a 3 33) (worst-gap (dcn-case-bits a 2 257) (dcn-case-bits a 1 1025)))))
+    (must! (f64< e 1.0e-5) "DCN full-mantissa accuracy")
+    (let ((e2 (worst-gap (clip-case-bits a 101) (worst-gap (clip-case-bits a 257) (clip-case-bits a 1025)))))
+      (must! (f64< e2 1.0e-5) "clip full-mantissa accuracy")
+      (let ((e3 (worst-gap (interact-case-bits a 2 5 33) (worst-gap (interact-case-bits a 2 9 257) 0.0))))
+        (must! (f64< e3 1.0e-5) "interaction full-mantissa accuracy")
+        (worst-gap e (worst-gap e2 e3))))))
+
+;; ---- Sweeps ----
+
+;; Worst DCN error over every (rows, d) pair and every mode (fresh, in-place x, in-place x0).
+(def- dcn-sweep ((a Api) (rs (list i64)) (ds (list i64)) (err f64)) -> f64 !ffi
+  (cond
+    ((null rs) err)
+    ((null ds) (dcn-sweep a (cdr rs) (list 0 1 15 16 17 18 47 64 257) err))
+    (t (let* ((best (dcn-case a (car rs) (car ds) 0))
+              (b1 (dcn-case a (car rs) (car ds) 1))
+              (b2 (dcn-case a (car rs) (car ds) 2)))
+         (dcn-sweep a rs (cdr ds) (worst-gap err (worst-gap best (worst-gap b1 b2))))))))
+
+;; Worst clip error over every n and both modes, at two bound pairs.
+(def- clip-sweep ((a Api) (ns (list i64)) (err f64)) -> f64 !ffi
+  (if (null ns) err
+    (let* ((n (car ns))
+           (e1 (clip-case a n -1.0 1.0 0))
+           (e2 (clip-case a n -1.0 1.0 1))
+           (e3 (clip-case a n -100.0 100.0 0)))
+      (clip-sweep a (cdr ns) (worst-gap err (worst-gap e1 (worst-gap e2 e3)))))))
+
+;; Worst interaction error over every (rows, flds, d) triple.
+(def- interact-sweep ((a Api) (fs (list i64)) (ds (list i64)) (err f64)) -> f64 !ffi
+  (cond
+    ((null fs) err)
+    ((null ds) (interact-sweep a (cdr fs) (list 0 1 15 16 17 18 47 64 257) err))
+    (t (interact-sweep a fs (cdr ds)
+                       (worst-gap err (interact-case a 2 (car fs) (car ds)))))))
+
+;; ---- Round-5 H1-H4 + L3/L4 exact regressions ----
+
+;; H1: wrapping pairs product and just-above-limit shapes must return -1 before any write; small d==0 still zero-fills.
+;; H3: pairs cap is independent of rows, so rows=0 with large flds still returns -1.
+;; M1: batch rows*pairs cap where each row fits but rows*pairs exceeds 2^30.
+(def- h1-pairs-checks! ((a Api)) -> i64 !ffi
+  (let* ((yb (buf 64)) (y (ffi-ptr-add yb 0)) (eb (buf 64)) (e (ffi-ptr-add eb 0)))
+    (fill-const! y 0 4 19.0)
+    (must! (fx= (interact! a 906637960 1073673696 0 y e) -1) "H1 wrapping product must be -1")
+    (must! (fx= (interact! a 1 65536 0 y e) -1) "H1 just-above-limit pairs must be -1")
+    (must! (fx= (interact! a 1 65536 17 y e) -1) "H1 above-limit with d>0 must be -1")
+    (must! (fx= (interact! a 0 46342 0 y e) -1) "H3 rows=0 large pairs must be -1")
+    (must! (fx= (interact! a 2 32769 0 y e) -1) "M1 batch rows*pairs exceeds cap must be -1")
+    (must! (f64= (val y 0) 19.0) "H1 rejected call wrote output")
+    (fill-const! y 0 6 19.0)
+    (must! (fx= (interact! a 2 3 0 y e) 0) "H1 valid d=0 call")
+    (check-zero-bits! y 0 6)
+    (free-all! (list yb eb)) 0))
+
+;; H2 + L4: wraparound is checked before empty-range shortcuts, in both orders, including identical pointers.
+(def- h2-wrap-checks! ((a Api)) -> i64 !ffi
+  (let* ((eb (buf 64)) (e (ffi-ptr-add eb 0)))
+    (must! (fx= (overlap a (u64- 0 4) 4 0 0) -1) "H2 wrap+empty must be -1")
+    (must! (fx= (overlap a 0 0 (u64- 0 4) 4) -1) "H2 empty+wrap must be -1")
+    (must! (fx= (overlap a (u64- 0 4) 4 (u64- 0 4) 4) -1) "L4 identical wrapping ptr must be -1")
+    (must! (fx= (overlap a (u64- 0 16) 32 (u64- 0 16) 32) -1) "L4 identical wide wrap must be -1")
+    (must! (fx= (overlap a 0 0 0 0) 0) "H2 empty/empty stays 0")
+    (must! (fx= (interact-fake! a 1 2 0 (u64- 0 4) e) -1) "H2 interact wrap y must be -1")
+    (must! (fx= (interact-fake! a 1 2 0 (u64- 0 4) (u64- 0 4)) -1) "L4 interact identical wrap must be -1")
+    (must! (fx= (dcn-fake! a 1 1 (u64- 0 4) (u64- 0 4) e e e) -1) "L4 dcn identical wrap must be -1")
+    (must! (fx= (clip-fake! a 1 (u64- 0 4) (u64- 0 4) e e 0.0 0.0) -1) "L4 clip identical wrap must be -1")
+    (must! (fx= (dcn-fake! a 1 1 (u64- 0 4) e e e e) -1) "H2 dcn wrap y must be -1")
+    (must! (fx= (clip-fake! a 1 (u64- 0 4) e e e 0.0 0.0) -1) "H2 clip wrap y must be -1")
+    (free-all! (list eb)) 0))
+
+;; H3: scalar DCN fused step differs from single-rounded wide by at most 1 ulp on tmp plus a possible
+;; subnormal underflow flag on the wide arm alone. Both sparse triggers use fixed independent constants.
+(def- h3-triggers! ((a Api) (has i64)) -> i64 (!ffi !fs-ro !try)
+  (let* ((d 16) (bytes (fx* d 4))
+         (xb (buf bytes)) (x (ffi-ptr-add xb 0)) (x0b (buf bytes)) (x0 (ffi-ptr-add x0b 0))
+         (wb (buf bytes)) (w (ffi-ptr-add wb 0)) (bb (buf bytes)) (bias (ffi-ptr-add bb 0))
+         (yb (buf bytes)) (y (ffi-ptr-add yb 0)))
+    (zero-fill! x 0 d) (zero-fill! x0 0 d) (zero-fill! w 0 d) (zero-fill! bias 0 d)
+    (put-bits! x 0 1065355264)
+    (put-bits! w 0 1065353216)
+    (put-bits! x0 4 1065355264)
+    (put-bits! bias 4 562036736)
+    (put-bits! x 4 0)
+    (fill-const! y 0 d 7.0)
+    (fe-check-flags! "H3 trig1 one-ulp" (lambda () (dcn! a 1 d y x x0 w bias)) 32)
+    (must! (fx= (bits y 1) (if (fx= has 1) 1065357313 1065357312)) "H3 trig1 arm bits 1-ulp from wide truth")
+    (zero-fill! x 0 d) (zero-fill! x0 0 d) (zero-fill! w 0 d) (zero-fill! bias 0 d)
+    (put-bits! x 0 226492416)
+    (put-bits! w 0 1065353216)
+    (put-bits! x0 4 142606336)
+    (put-bits! bias 4 512)
+    (fill-const! y 0 d 7.0)
+    (fe-check-flags! "H3 trig2 underflow" (lambda () (dcn! a 1 d y x x0 w bias)) (if (fx= has 1) 48 32))
+    (must! (fx= (bits y 1) 512) "H3 trig2 bits subnormal 2^-140 both arms")
+    (free-all! (list xb x0b wb bb yb)) 0))
+
+;; H1 masked subnormal: rows=1, flds=2, d=32 with 2^-75 in lanes 0-1 of both rows plus 1.0 in lane 2 of
+;; the first row defeats the per-row max screen. Wide gives 0 with flags 48 versus 0x00000001 with flags 0
+;; on scalar. Absolute error is one subnormal quantum (2^-149) within the documented bound d*2^-126.
+(def- h1-mask! ((a Api) (has i64)) -> i64 (!ffi !fs-ro !try)
+  (let* ((eb (buf 256)) (e (ffi-ptr-add eb 0)) (yb (buf 4)) (y (ffi-ptr-add yb 0)))
+    (zero-fill! e 0 64)
+    (put-bits! e 0 436207616) (put-bits! e 4 436207616)
+    (put! e 2 1.0)
+    (put-bits! e 128 436207616) (put-bits! e 132 436207616)
+    (put! y 0 7.0)
+    (fe-check-flags! "H1 masked subnormal" (lambda () (interact! a 1 2 32 y e)) (if (fx= has 1) 48 0))
+    (must! (fx= (bits y 0) (if (fx= has 1) 0 1)) "H1 masked bits wide 0 scalar 1")
+    (must! (fx<= (fx- 1 (bits y 0)) 268435456) "H1 within d*2^-126 bound")
+    (free-all! (list eb yb)) 0))
+
+;; H2 final-add contract: the <= 1 ULP bound is for tmp before the final + x. Two fixed triggers pin y:
+;; cancel gives +0 wide versus 2^-23 scalar; overflow edge gives FLT_MAX wide versus +Inf scalar.
+(def- h2-finaladd! ((a Api) (has i64)) -> i64 (!ffi !fs-ro !try)
+  (let* ((d 16) (bytes (fx* d 4))
+         (xb (buf bytes)) (x (ffi-ptr-add xb 0)) (x0b (buf bytes)) (x0 (ffi-ptr-add x0b 0))
+         (wb (buf bytes)) (w (ffi-ptr-add wb 0)) (bb (buf bytes)) (bias (ffi-ptr-add bb 0))
+         (yb (buf bytes)) (y (ffi-ptr-add yb 0)))
+    (zero-fill! x 0 d) (zero-fill! x0 0 d) (zero-fill! w 0 d) (zero-fill! bias 0 d)
+    (put-bits! x 0 1065353216)
+    (put-bits! w 0 1065353217)
+    (put-bits! w 4 0)
+    (put-bits! x 4 3217031169)
+    (put-bits! x0 4 1069547520)
+    (put-bits! bias 4 2709520384)
+    (fill-const! y 0 d 7.0)
+    (fe-check-flags! "H2 cancel" (lambda () (dcn! a 1 d y x x0 w bias)) 32)
+    (must! (fx= (bits y 1) (if (fx= has 1) 0 872415232)) "H2 cancel wide +0 scalar 2^-23")
+    (zero-fill! x 0 d) (zero-fill! x0 0 d) (zero-fill! w 0 d) (zero-fill! bias 0 d)
+    (put-bits! x 0 1603374592)
+    (put-bits! w 0 1065353216)
+    (put-bits! w 4 0)
+    (put-bits! x 4 0)
+    (put-bits! x0 4 1600200704)
+    (put-bits! bias 4 3212836864)
+    (fill-const! y 0 d 7.0)
+    (fe-check-flags! "H2 overflow" (lambda () (dcn! a 1 d y x x0 w bias)) (if (fx= has 1) 32 40))
+    (must! (fx= (bits y 1) (if (fx= has 1) 2139095039 2139095040)) "H2 overflow wide FLT_MAX scalar Inf")
+    (free-all! (list xb x0b wb bb yb)) 0))
+
+;; Fills n f32 elements at p with constant bits.
+(def- fill-const-bits! ((p i64) (i i64) (n i64) (b i64)) -> i64 !ffi
+  (if (fx>= i n) 0
+    (progn (put-bits! p (fx* i 4) b) (fill-const-bits! p (fx+ i 1) n b))))
+
+;; H4: tiny 2^-75 dots route to f64; two products give exact min-subnormal 0x00000001 with 0 flags,
+;; 2048 products give exact 2^-139 (bits 1024) with 0 flags.
+(def- h4-tiny-dots! ((a Api)) -> i64 (!ffi !fs-ro !try)
+  (let* ((eb (buf 256)) (e (ffi-ptr-add eb 0)) (yb (buf 4)) (y (ffi-ptr-add yb 0)))
+    (zero-fill! e 0 64)
+    (put-bits! e 0 436207616) (put-bits! e 4 436207616)
+    (put-bits! e 128 436207616) (put-bits! e 132 436207616)
+    (put! y 0 7.0)
+    (fe-check-flags! "H4 tiny pair" (lambda () (interact! a 1 2 32 y e)) 0)
+    (must! (fx= (bits y 0) 1) "H4 2^-75 pair must be 0x00000001")
+    (free-all! (list eb yb)) 0))
+
+;; H4 wide: 2048 x 2^-75 x 2^-75 products sum to 2^-139.
+(def- h4-tiny-2048! ((a Api)) -> i64 (!ffi !fs-ro !try)
+  (let* ((eb (buf 16384)) (e (ffi-ptr-add eb 0)) (yb (buf 4)) (y (ffi-ptr-add yb 0)))
+    (fill-const-bits! e 0 4096 436207616)
+    (put! y 0 7.0)
+    (fe-check-flags! "H4 tiny 2048" (lambda () (interact! a 1 2 2048 y e)) 0)
+    (must! (fx= (bits y 0) 1024) "H4 2048 tiny sum must be 2^-139 bits 1024")
+    (free-all! (list eb yb)) 0))
+
+;; H1 uniform tiny (no masking element): rows=1, flds=2, d=32 with every element 2^-66 * (1 + 2^-10)
+;; (bits 511713280) stays on f32 because Ea+Eb+clog2(32) = 127, so the wide arm loses the low bits of
+;; the subnormal sum (bits 4202496 versus the exact f64 sum bits 4202500) with flags 48 while the scalar
+;; arm stays exact. Uniform 2^-67 at the same width (Ea+Eb+clog2(32) = 125) is the first f64-routed
+;; magnitude: both arms give the exact 2^-129 (bits 1048576) with flags 0.
+(def- h1-uniform-tiny! ((a Api) (has i64)) -> i64 (!ffi !fs-ro !try)
+  (let* ((eb (buf 256)) (e (ffi-ptr-add eb 0)) (yb (buf 4)) (y (ffi-ptr-add yb 0)))
+    (fill-const-bits! e 0 64 511713280)
+    (put! y 0 7.0)
+    (fe-check-flags! "H1 uniform tiny" (lambda () (interact! a 1 2 32 y e)) (if (fx= has 1) 48 0))
+    (must! (fx= (bits y 0) (if (fx= has 1) 4202496 4202500)) "H1 uniform tiny bits wide 4202496 scalar 4202500")
+    (fill-const-bits! e 0 64 503316480)
+    (put! y 0 7.0)
+    (fe-check-flags! "H1 uniform 2^-67" (lambda () (interact! a 1 2 32 y e)) 0)
+    (must! (fx= (bits y 0) 1048576) "H1 uniform 2^-67 must be exact 2^-129 bits 1048576 on both arms")
+    (free-all! (list eb yb)) 0))
+
+;; L3: finite DCN inputs can give NaN via 0 * Inf when the dot overflows to Inf (x = 3e38, x0 = 0).
+(def- finite-nan! ((a Api)) -> i64 !ffi
+  (let* ((d 16) (bytes (fx* d 4))
+         (xb (buf bytes)) (x (ffi-ptr-add xb 0)) (x0b (buf bytes)) (x0 (ffi-ptr-add x0b 0))
+         (wb (buf bytes)) (w (ffi-ptr-add wb 0)) (bb (buf bytes)) (bias (ffi-ptr-add bb 0))
+         (yb (buf bytes)) (y (ffi-ptr-add yb 0)))
+    (zero-fill! x 0 d) (zero-fill! x0 0 d) (zero-fill! bias 0 d)
+    (fill-const! w 0 d 1.0)
+    (put! x 0 3.0e38) (put! x 1 3.0e38)
+    (fill-const! y 0 d 7.0)
+    (must! (fx= (dcn! a 1 d y x x0 w bias) 0) "L3 finite NaN call")
+    (must! (nan-bits? (bits y 0)) "L3 finite 3e38 dot Inf * 0 must be NaN")
+    (free-all! (list xb x0b wb bb yb)) 0))
+
+;; L4: the tail broadcast s must stay masked; with s == Inf, an unmasked tail lane computes 0 * Inf and
+;; raises FE_INVALID while the masked tail stays quiet. Active lanes stay 1 * Inf (exact, no INVALID).
+(def- tail-vs-flags! ((a Api)) -> i64 !ffi
+  (let* ((d 17) (bytes (fx* d 4))
+         (xb (buf bytes)) (x (ffi-ptr-add xb 0)) (x0b (buf bytes)) (x0 (ffi-ptr-add x0b 0))
+         (wb (buf bytes)) (w (ffi-ptr-add wb 0)) (bb (buf bytes)) (bias (ffi-ptr-add bb 0))
+         (yb (buf bytes)) (y (ffi-ptr-add yb 0)))
+    (zero-fill! x 0 d) (zero-fill! bias 0 d) (fill-const! x0 0 d 1.0) (fill-const! w 0 d 1.0)
+    (put! x 0 3.0e38) (put! x 1 3.0e38)
+    (fill-const! y 0 d 7.0)
+    (c-feclearexcept 63)
+    (must! (fx= (dcn! a 1 d y x x0 w bias) 0) "L4 tail-vs call")
+    (let ((flags (c-fetestexcept 63)))
+      (must! (fx= (fxand flags 1) 0) (cat "L4 tail masked s raised FE_INVALID (" (str flags) ")"))
+      (must! (inf-bits? (bits y 0)) "L4 active 1*Inf must be Inf"))
+    (free-all! (list xb x0b wb bb yb)) 0))
+
+;; Runs all accuracy checks against one freshly loaded library, checking forced-fallback dispatch too.
+;; Expected dispatch is (and hw-has-avx512 (not forced)): has must be 0 when ALIEN_NO_AVX512=1 or under
+;; Valgrind, else exactly (if (hw-has-avx512 so) 1 0) where hw is the kernel CPUID probe with
+;; ALIEN_NO_AVX512 unset (never /proc/cpuinfo). [SKIP] is printed at column 1 only when the probe
+;; reports no hardware AVX-512; a forced fallback on an AVX-512 host prints no [SKIP].
+(def- check-library! ((so str)) -> i64 (!ffi !io !exec !fs-ro !try)
+  (let ((h (c-dlopen so 2)))
+    (must! (not (= h 0)) "dlopen")
+    (let* ((a (api h))
+           (has (call-c-fn (c-fn () -> i64) (api-has a)))
+           (off (equal (sh/getenv "ALIEN_NO_AVX512") "1"))
+           (pso (sh/getenv "ALIEN_V512_PROBE_SO"))
+           (hw (hw-has-avx512 (if (stringp pso) pso so)))
+           (skip? (and (fx= has 0) (not hw))))
+      (if skip? (print "[SKIP] simd_v512_recsys: AVX-512 unavailable, running scalar fallback checks") 0)
+      (must!
+        (cond
+          ((under-valgrind?) (fx= has 0))
+          (off (fx= has 0))
+          (t (fx= has (if hw 1 0))))
+        "active/fallback CPU dispatch follows (and hw-has-avx512 (not forced))")
+      (rejected! a)
+      (must! (f64< (dcn-sweep a (list 0 1 3) (list 0 1 15 16 17 18 47 64 257) 0.0) 1.0e-5) "DCN accuracy")
+      (print "[PASS] DCN v1 cross-layer accuracy and contracts")
+      (must! (f64< (interact-sweep a (list 0 1 2 3 5 9 17) (list 0 1 15 16 17 18 47 64 257) 0.0) 1.0e-5) "interaction accuracy")
+      (print "[PASS] DLRM pairwise dot-interaction accuracy")
+      (must! (f64< (clip-sweep a (list 0 1 15 16 17 31 32 33 64 257 1025) 0.0) 1.0e-5) "clip accuracy")
+      (print "[PASS] fused clamp + z-score accuracy and in-place")
+      (specials-clip! a)
+      (specials-clip-wide! a)
+      (specials-dcn! a)
+      (specials-interact! a)
+      (print "[PASS] NaN/Inf and signed-zero classes")
+      (h1-checks! a)
+      (h1-pairs-checks! a)
+      (h2-wrap-checks! a)
+      (h3-triggers! a has)
+      (h1-mask! a has)
+      (h1-uniform-tiny! a has)
+      (h2-finaladd! a has)
+      (h4-tiny-dots! a)
+      (h4-tiny-2048! a)
+      (finite-nan! a)
+      (tail-vs-flags! a)
+      (print "[PASS] Round-6 exact: pairs wrap, pointer wrap, DCN 1-ulp/underflow, masked subnormal, uniform tiny, DCN final-add, tiny dots, finite NaN, tail s")
+      (m2-interact-d0! a)
+      (print "[PASS] M2 dot interaction d==0 zero-fill")
+      (bits-checks! a)
+      (print "[PASS] full-mantissa accuracy")
+      (sentinel-inf! a)
+      (print "[PASS] Inf sentinels past n never leak into masked tails")
+      (m2-cross-trigger! a)
+      (print "[PASS] M2 x0*s+bias single-rounding trigger bit-identical (FMA vs f64)")
+      (m1-trig1! a) (m1-trig2! a)
+      (print "[PASS] M1 cross-row two-step triggers bit-identical with identical FP flags (Inf/0.0)")
+      (qnan-screen! a)
+      (print "[PASS] M2 quiet-NaN screen propagates with fetestexcept(FE_INVALID)==0 under trap")
+      (lane-witnesses! a) (lane-inf-tail! a) (clip-inf-bounds! a)
+      (print "[PASS] M3 lane-group witnesses: second16/single16/tails/negB/lane7/InfTail/clipInfBounds")
+      (guard-dot-zero! a 1024 64 9.2e17)
+      (guard-dot-zero! a 2048 64 9.2e17)
+      (print "[PASS] M4 guard windows: exact-zero f64 dots at bounds 382/383")
+      (clip-assoc-check! a)
+      (print "[PASS] M4 clip (c-mean)*isd associativity")
+      (clip-bit-identity! a)
+      (print "[PASS] M4 clip bit-identical across arms (double-rounding sim)")
+      (fetestexcepts! a)
+      (print "[PASS] fetestexcept: no spurious FE_INVALID/FE_OVERFLOW/FE_DIVBYZERO on masked tails")
+      (guards! a)
+      (print (cat "[PASS] v512 recsys accuracy, invalid args, overlaps, guard pages: "
+                  (if (= has 1) "AVX-512" "fallback"))))
+    (must! (= (c-dlclose h) 0) "dlclose")
+    0))
+
+;; Compiles and binds an object to its machine IR at the selected optimization level, then links a closed shared object.
+(def- compile! ((alien str) (cc (list str)) (src str) (stem str) (opt str)) -> str (!exec !io)
+  (let ((obj (cat stem ".o")) (mir (cat stem ".mir")) (so (cat stem ".so"))
+        (irv (or (sh/getenv "ALIEN_IR_VERIFY_BIN") "build/alien-ir-verify")))
+    (print (step! (list alien "--file" src "--target" "x86-64-linux" opt "--allow-fp-simd" "--verify-ir"
+                       "--ir-verify-bin" irv "--out-obj" obj "--emit-mir" mir "--emit-header" (cat stem ".h"))))
+    (print (step! (list irv "--target" "x86-64-linux" "--strict-unpriv" "--allow-fp-simd" "--air-file" mir "--obj-file" obj)))
+    (step! (append cc (list "-shared" "-Wl,-z,defs" obj "-o" so)))
+    so))
+
+;; Runs an isolated accuracy child with exact exit-status and printed-marker checks.
+(def- child! ((so str) (off bool) (probe-so str)) -> i64 (!exec !io)
+  (let* ((cmd (list "env" (cat "ALIEN_V512_SO=" so) (cat "ALIEN_V512_PROBE_SO=" probe-so) (cat "ALIEN_NO_AVX512=" (if off "1" "0"))
+                    (car (sys-argv))))
+         (out (step! cmd)))
+    (must! (s/contains out "[PASS] v512 recsys") "accuracy child missing result")
+    (print out) 0))
+
+;; Source mutations each change exactly one production property and must compile before the oracle catches them.
+;; The third slot picks the child arm that catches it: "on" for AVX-512-only code, "off" for scalar-only code.
+(def- faults () -> (list (list str))
+  (list
+    (list "dcn-row-add" "(v512-add-f32 (v512-fmadd-f32 (v512-loadu-f32 x0 (+ xb0 j)) vs (v512-loadu-f32 bias j))" "(v512-sub-f32 (v512-fmadd-f32 (v512-loadu-f32 x0 (+ xb0 j)) vs (v512-loadu-f32 bias j))" "on")
+    (list "dcn-row-fmadd" "(v512-fmadd-f32 (v512-loadu-f32 x0 (+ xb0 j)) vs (v512-loadu-f32 bias j))" "(v512-mul-f32 (v512-loadu-f32 x0 (+ xb0 j)) vs)" "on")
+    (list "dot-fmadd" "(set! acc (v512-fmadd-f32 (v512-loadu-f32 a (+ ao i)) (v512-loadu-f32 b (+ bo i)) acc))" "(set! acc (v512-mul-f32 (v512-loadu-f32 a (+ ao i)) (v512-loadu-f32 b (+ bo i))))" "on")
+    (list "dot-tail-mask" "(let ((k i64 (- (shl 1 (- n i)) 1)))\n        (set! acc (v512-fmadd-f32 (v512-maskz-loadu-f32 k a (+ ao i)) (v512-maskz-loadu-f32 k b (+ bo i)) acc)))" "(let ((k i64 (- (shl 1 (- n (+ i 1))) 1)))\n        (set! acc (v512-fmadd-f32 (v512-maskz-loadu-f32 k a (+ ao i)) (v512-maskz-loadu-f32 k b (+ bo i)) acc)))" "on")
+    (list "dot-reduce" "(v512-reduce-add-f32 acc)" "(v512-reduce-max-f32 acc)" "on")
+    (list "clip-clamp" "(v512-max-f32 (v512-min-f32 (v512-loadu-f32 x i) vhi) vlo)" "(v512-max-f32 (v512-min-f32 (v512-loadu-f32 x i) vlo) vhi)" "on")
+    (list "clip-sub" "(v512-sub-f32 (v512-max-f32 (v512-min-f32 (v512-loadu-f32 x i) vhi) vlo) (v512-loadu-f32 mean i))" "(v512-add-f32 (v512-max-f32 (v512-min-f32 (v512-loadu-f32 x i) vhi) vlo) (v512-loadu-f32 mean i))" "on")
+    (list "clip-mul" "(v512-loadu-f32 mean i))\n          (v512-loadu-f32 isd i)))" "(v512-loadu-f32 mean i))\n          (v512-loadu-f32 mean i)))" "on")
+    (list "dcn-tail-store" "(v512-mask-storeu-f32! k y (+ yb j)" "(v512-mask-storeu-f32! 1 y (+ yb j)" "on")
+    (list "clip-tail-store" "(v512-mask-storeu-f32! k y i" "(v512-mask-storeu-f32! 1 y i" "on")
+    (list "dcn-bias-shift" "(v512-loadu-f32 bias j)" "(v512-loadu-f32 bias (+ j 16))" "on")
+    (list "interact-512-dot" "(call-leaf v512-rc-dot-512 e (+ e0 (* i d)) e (+ e0 (* j d)) d)" "(call-leaf v512-rc-dot-512 e (+ e0 (* i d)) e (+ e0 (* (- j 1) d)) d)" "on")
+    (list "overlap-signed" "(u< a (+ b bn))" "(< a (+ b bn))" "on")
+    (list "overlap-adjacent" "(u< b (+ a an))" "(u<= b (+ a an))" "on")
+    (list "overlap-wrap" "(u< (+ a an) a)" "(u< (+ a an) b)" "on")
+    (list "validation-lo-gt" "(= (f32-gt lo hi) 1)" "(= (f32-gt hi lo) 1)" "on")
+    (list "validation-null-clip" "(= (ptr-addr mean) 0)" "(= (ptr-addr x) 0)" "on")
+    (list "validation-null-dcn" "(= (ptr-addr x0) 0)" "(= (ptr-addr w) 0)" "on")
+    (list "dim-cap" "(> rows 1073741824)" "(> rows 1073741823)" "on")
+    (list "has-avx512" "(if (cpu-has-avx512) 1 0)" "(if (cpu-has-avx512) 0 1)" "on")
+    (list "dcn-ok-alias" "(= (call-leaf v512-rc-ok-alias ya xa bytes) 0)" "(= (call-leaf v512-rc-ok-disjoint ya bytes xa bytes) 0)" "on")
+    (list "dcn-scalar-bias" "(load-f32 bias j)" "(load-f32 x0 (+ xb0 j))" "off")
+    (list "scalar-wide-dot" "(f64* (f32->f64 (load-f32 a (+ ao i))) (f32->f64 (load-f32 b (+ bo i))))" "(f64+ (f32->f64 (load-f32 a (+ ao i))) (f32->f64 (load-f32 b (+ bo i))))" "on")
+    (list "interact-scalar-dot" "(call-leaf v512-rc-dot-scalar e (+ e0 (* i d)) e (+ e0 (* j d)) d)" "(call-leaf v512-rc-dot-scalar e (+ e0 (* i d)) e (+ e0 (* (- j 1) d)) d)" "off")
+    (list "clip-scalar-mul" "(f32* (f32- (f32-max (f32-min (load-f32 x i) hi) lo) (load-f32 mean i)) (load-f32 isd i))" "(f32+ (f32- (f32-max (f32-min (load-f32 x i) hi) lo) (load-f32 mean i)) (load-f32 isd i))" "off")
+    (list "clip-scalar-clamp" "(f32-min (load-f32 x i) hi)" "(f32-min (load-f32 x i) lo)" "off")
+    (list "clip-min-swap" "(v512-min-f32 (v512-loadu-f32 x i) vhi)" "(v512-min-f32 vhi (v512-loadu-f32 x i))" "on")
+    (list "clip-order" "(v512-sub-f32 (v512-max-f32 (v512-min-f32 (v512-loadu-f32 x i) vhi) vlo) (v512-loadu-f32 mean i))" "(v512-sub-f32 (v512-max-f32 (v512-min-f32 (v512-sub-f32 (v512-loadu-f32 x i) (v512-loadu-f32 mean i)) vhi) vlo) (v512-loadu-f32 mean i))" "on")
+    (list "dot-unmasked-load" "(set! acc (v512-fmadd-f32 (v512-maskz-loadu-f32 k a (+ ao i)) (v512-maskz-loadu-f32 k b (+ bo i)) acc))" "(set! acc (v512-fmadd-f32 (v512-loadu-f32 a (+ ao i)) (v512-loadu-f32 b (+ bo i)) acc))" "on")
+    (list "clip-unmasked-load" "(v512-maskz-loadu-f32 k mean i)" "(v512-loadu-f32 mean i)" "on")
+    (list "clip-scalar-min-swap" "(f32-min (load-f32 x i) hi)" "(f32-min hi (load-f32 x i))" "off")
+    (list "clip-scalar-order" "(f32- (f32-max (f32-min (load-f32 x i) hi) lo) (load-f32 mean i))" "(f32- (f32-max (f32-min (f32- (load-f32 x i) (load-f32 mean i)) hi) lo) (load-f32 mean i))" "off")
+    (list "guard-threshold" "(> tot 378)" "(> tot 382)" "on")
+    (list "guard-clog2-drop" "(+ (+ ea eb) (call-leaf v512-rc-clog2 n))" "(+ (+ ea eb) 0)" "on")
+    (list "dcn-y-w-shrink" "(call-leaf v512-rc-ok-disjoint ya bytes wa dbytes)" "(call-leaf v512-rc-ok-disjoint ya (- bytes 4) wa dbytes)" "on")
+    (list "dcn-w-shrink" "(call-leaf v512-rc-ok-disjoint ya bytes wa dbytes)" "(call-leaf v512-rc-ok-disjoint ya bytes wa (- dbytes 4))" "on")
+    (list "dcn-y-bias-shrink" "(call-leaf v512-rc-ok-disjoint ya bytes ba dbytes)" "(call-leaf v512-rc-ok-disjoint ya (- bytes 4) ba dbytes)" "on")
+    (list "dcn-bias-shrink" "(call-leaf v512-rc-ok-disjoint ya bytes ba dbytes)" "(call-leaf v512-rc-ok-disjoint ya bytes ba (- dbytes 4))" "on")
+    (list "clip-y-mean-shrink" "(call-leaf v512-rc-ok-disjoint ya bytes ma bytes)" "(call-leaf v512-rc-ok-disjoint ya (- bytes 4) ma bytes)" "on")
+    (list "clip-mean-shrink" "(call-leaf v512-rc-ok-disjoint ya bytes ma bytes)" "(call-leaf v512-rc-ok-disjoint ya bytes ma (- bytes 4))" "on")
+    (list "clip-y-isd-shrink" "(call-leaf v512-rc-ok-disjoint ya bytes ia bytes)" "(call-leaf v512-rc-ok-disjoint ya (- bytes 4) ia bytes)" "on")
+    (list "clip-isd-shrink" "(call-leaf v512-rc-ok-disjoint ya bytes ia bytes)" "(call-leaf v512-rc-ok-disjoint ya bytes ia (- bytes 4))" "on")
+    (list "dcn-unmasked-x0" "(v512-maskz-loadu-f32 k x0 (+ xb0 j))" "(v512-loadu-f32 x0 (+ xb0 j))" "on")
+    (list "clip-unmasked-isd" "(v512-maskz-loadu-f32 k isd i)" "(v512-loadu-f32 isd i)" "on")
+    (list "clip-assoc" "(v512-mul-f32\n          (v512-sub-f32 (v512-max-f32 (v512-min-f32 (v512-loadu-f32 x i) vhi) vlo) (v512-loadu-f32 mean i))\n          (v512-loadu-f32 isd i))" "(v512-sub-f32 (v512-mul-f32 (v512-max-f32 (v512-min-f32 (v512-loadu-f32 x i) vhi) vlo) (v512-loadu-f32 isd i)) (v512-mul-f32 (v512-loadu-f32 mean i) (v512-loadu-f32 isd i)))" "on")
+    (list "clip-scalar-assoc" "(f32* (f32- (f32-max (f32-min (load-f32 x i) hi) lo) (load-f32 mean i)) (load-f32 isd i))" "(f32- (f32* (f32-max (f32-min (load-f32 x i) hi) lo) (load-f32 isd i)) (f32* (load-f32 mean i) (load-f32 isd i)))" "off")
+    (list "guard-second16-skip" "(v512-loadu-f32 a (+ ao (+ i 16)))" "(v512-loadu-f32 a (+ ao i))" "on")
+    (list "guard-single-zero" "(let* ((a0 f32x16 (v512-loadu-f32 a (+ ao i))) (b0 f32x16 (v512-loadu-f32 b (+ bo i))))" "(let* ((a0 f32x16 (v512-setzero-f32)) (b0 f32x16 (v512-setzero-f32)))" "on")
+    (list "guard-tail-zero" "(v512-maskz-loadu-f32 k a (+ ao i))" "(v512-setzero-f32)" "on")
+    (list "guard-sign-neg" "(set! mb (v512-max-f32 mb (v512-cast-i512->f32 (v512-and-i512 (v512-and-i512 (v512-cast-f32->i512 b0) absm) expm))))" "(set! mb (v512-max-f32 mb b0))" "on")
+    (list "guard-lane0-only" "(v512-loadu-f32 a (+ ao i))" "(v512-maskz-loadu-f32 1 a (+ ao i))" "on")
+    (list "dot-tail-zero" "(set! acc (v512-fmadd-f32 (v512-maskz-loadu-f32 k a (+ ao i)) (v512-maskz-loadu-f32 k b (+ bo i)) acc))" "(set! acc (v512-fmadd-f32 (v512-setzero-f32) (v512-setzero-f32) acc))" "on")
+    (list "validation-lo-eq" "(= (f32-gt lo hi) 1)" "(or (= (f32-gt lo hi) 1) (= (f32-eq lo hi) 1))" "on")
+    (list "clip-tail-store0" "(v512-mask-storeu-f32! k y i" "(v512-mask-storeu-f32! 0 y i" "on")
+    (list "dcn-unmasked-bias" "(v512-maskz-loadu-f32 k bias j)" "(v512-loadu-f32 bias j)" "on")
+    (list "overlap-empty-first" "(if (or (u< (+ a an) a) (u< (+ b bn) b))\n    (return -1))\n  (if (or (= an 0) (= bn 0))\n    (return 0))" "(if (or (= an 0) (= bn 0))\n    (return 0))\n  (if (or (u< (+ a an) a) (u< (+ b bn) b))\n    (return -1))" "on")
+    (list "guard-underflow-drop" "(if (or (> tot 378) (< tot 127))" "(if (> tot 378)" "on")
+    (list "dcn-tail-vs" "(v512-maskz-mov-f32 k vs)" "vs" "on")))
+
+;; Applies one checked, first-occurrence replacement without altering the tracked production source.
+(def- mutate ((src str) (old str) (new str)) -> str
+  (let ((i (string-find src old 0)))
+    (must! (fx>= i 0) (cat "missing fault target " old))
+    (cat (sub src 0 i) new (sub src (fx+ i (len old)) (len src)))))
+
+;; Length of a faults list.
+(def- faults-len ((fs (list (list str)))) -> i64
+  (if (null fs) 0 (fx+ 1 (faults-len (cdr fs)))))
+
+;; Count of scalar/shared faults (arm "off") which always run even without hardware AVX-512.
+(def- faults-off-count ((fs (list (list str)))) -> i64
+  (cond ((null fs) 0)
+        ((equal (nth 3 (car fs)) "off") (fx+ 1 (faults-off-count (cdr fs))))
+        (t (faults-off-count (cdr fs)))))
+
+;; True only when `out` shows a genuine check failure: a LispError carrying the suite marker, with no
+;; setup failure. A child that never tested anything (a renamed export reporting "missing <name>", a
+;; failed load reporting "dlopen", or probe/setup failures reporting "CPU probe", "command failed" or
+;; "malloc") or that died from an unexpected signal (SIGTERM rc=143 included) is not a catch.
+(def- genuine-check-failure? ((out str)) -> bool
+  (and (s/contains out "LispError:")
+       (s/contains out "test_simd_v512_recsys:")
+       (not (s/contains out "missing "))
+       (not (s/contains out "dlopen"))
+       (not (s/contains out "CPU probe"))
+       (not (s/contains out "command failed"))
+       (not (s/contains out "malloc"))))
+
+;; Signal number a fault explicitly expects (its name contains "sigsegv", "sigfpe", ...), else 0.
+(def- fault-expected-signal ((name str)) -> i64
+  (cond ((fx>= (string-find name "sigsegv" 0) 0) 11)
+        ((fx>= (string-find name "sigfpe" 0) 0) 8)
+        ((fx>= (string-find name "sigabrt" 0) 0) 6)
+        ((fx>= (string-find name "sigbus" 0) 0) 7)
+        ((fx>= (string-find name "sigill" 0) 0) 4)
+        ((fx>= (string-find name "sigterm" 0) 0) 15)
+        (t 0)))
+
+;; True when the child died from a signal that counts as catching the fault: SIGSEGV or SIGFPE (the
+;; mutant crashes the program, e.g. raising FE_INVALID under an unmasked trap in the quiet-NaN screen
+;; after the first [PASS] lines), or the signal the fault name explicitly expects. Any other signal
+;; (SIGTERM rc=143, SIGKILL rc=137, ...) or a death before any [PASS] line (dlopen/symbol setup) is
+;; not a catch, so a child killed from outside can never count as catching a planted fault.
+(def- signal-caught? ((rc i64) (name str) (out str)) -> bool
+  (let ((exp (fault-expected-signal name)))
+    (and (or (fx= rc 139) (fx= rc 136)
+             (and (fx> exp 0) (fx= rc (fx+ 128 exp))))
+         (s/contains out "[PASS]")
+         (not (s/contains out "missing "))
+         (not (s/contains out "dlopen"))
+         (not (s/contains out "CPU probe"))
+         (not (s/contains out "command failed")))))
+
+;; Runs every independently compiled mutant in its arm's child and requires a genuine numerical/contract
+;; check failure (LispError with the suite marker and no setup/missing-symbol/dlopen evidence), or the
+;; single signal the fault explicitly names. AVX-512-only mutants (arm "on") are skipped when hardware
+;; lacks AVX-512 ((and hw (not forced)) false); scalar/shared mutants (arm "off") always run.
+(def- fault-sweep! ((alien str) (cc (list str)) (dir str) (src str) (fs (list (list str))) (i i64) (hw bool)) -> i64 (!exec !io !fs)
+  (if (null fs) i
+    (let* ((f (car fs)))
+      (if (and (equal (nth 3 f) "on") (not hw))
+        (progn (print (cat "[SKIP] planted fault " (car f) ": AVX-512 unavailable"))
+               (fault-sweep! alien cc dir src (cdr fs) i hw))
+        (let* ((stem (cat dir "/fault" (str i))) (path (cat stem ".als")))
+          (write-file path (mutate src (nth 1 f) (nth 2 f)))
+          (let* ((so (compile! alien cc path stem "-O2"))
+                 (r (sh/exec-timeout 60 nil (list "env" (cat "ALIEN_V512_SO=" so)
+                                         (cat "ALIEN_V512_PROBE_SO=" (cat dir "/probe.so"))
+                                         (cat "ALIEN_NO_AVX512=" (if (equal (nth 3 f) "off") "1" "0"))
+                                         (car (sys-argv))) "")))
+            (let* ((out (cat (at r 1) (at r 2))) (rc (at r 0)))
+              (must! (or (and (fx= rc 1) (genuine-check-failure? out))
+                         (signal-caught? rc (car f) out))
+                     (cat "uncaught planted fault " (car f) " rc=" (str rc))))
+            (print (cat "[PASS] caught planted fault " (car f))))
+          (fault-sweep! alien cc dir src (cdr fs) (fx+ i 1) hw))))))
+
+;; ---- Pure-Alien benchmark (ALIEN_V512_RECSYS_BENCH=1) ----
+
+;; First /proc/cpuinfo line starting with prefix, or "" when absent.
+(def- cpuinfo-line ((prefix str) (lines (list str))) -> str
+  (cond ((null lines) "")
+        ((s/starts-with (car lines) prefix) (car lines))
+        (t (cpuinfo-line prefix (cdr lines)))))
+
+;; Level 0 of flag-keyed CPU description, or "" when unreadable.
+(def- cpuinfo-field ((prefix str)) -> str (!fs-ro !try)
+  (let ((t (xa-try (lambda () -> str (read-file "/proc/cpuinfo")))))
+    (if (and (eq (at t 0) 'ok) (stringp (at t 1)))
+      (cpuinfo-line prefix (s/split-lines (at t 1)))
+      "")))
+
+;; Count the set bits of n bytes at p.
+(def- bench-count-bits ((p i64) (i i64) (n i64) (cur i64) (acc i64)) -> i64 !ffi
+  (cond ((fx> cur 0) (bench-count-bits p i n (fxand cur (fx- cur 1)) (fx+ acc 1)))
+        ((fx>= i n) acc)
+        (t (bench-count-bits p (fx+ i 1) n (ffi-read-u8 p i) acc))))
+
+;; CPUs in this process affinity mask, or 0 when unknown.
+(def- bench-affinity-count () -> i64 !ffi
+  (let ((f (c-dlsym 0 "sched_getaffinity")) (mask (c-calloc 1 128)))
+    (if (or (= f 0) (= mask 0))
+      (progn (c-free mask) 0)
+      (let* ((rc (call-c-fn (c-fn (i32 u64 c-ptr) -> i32) f 0 128 mask))
+             (n (if (fx= rc 0) (bench-count-bits mask 0 128 0 0) 0)))
+        (c-free mask) n))))
+
+;; Tries to pin the process to CPUs 0..7 and verifies by read-back. Never errors.
+(def- bench-try-pin8 () -> bool !ffi
+  (let ((set-fn (c-dlsym 0 "sched_setaffinity")) (get-fn (c-dlsym 0 "sched_getaffinity"))
+        (mask (c-calloc 1 128)))
+    (if (or (= set-fn 0) (= get-fn 0) (= mask 0))
+      (progn (c-free mask) nil)
+      (progn (ffi-write-u8 mask 0 255)
+             (let* ((rc (call-c-fn (c-fn (i32 u64 c-ptr) -> i32) set-fn 0 128 mask))
+                    (back (call-c-fn (c-fn (i32 u64 c-ptr) -> i32) get-fn 0 128 mask))
+                    (n (if (fx= back 0) (bench-count-bits mask 0 128 0 0) -1)))
+               (c-free mask)
+               (and (fx= rc 0) (fx= n 8)))))))
+
+;; Insert x into an ascending list of samples.
+(def- bench-insert-ns ((x i64) (xs (list i64))) -> (list i64)
+  (if (or (null xs) (fx<= x (car xs))) (cons x xs)
+    (cons (car xs) (bench-insert-ns x (cdr xs)))))
+
+;; Median of five ascending nanosecond samples.
+(def- bench-median ((xs (list i64))) -> i64 (nth 2 xs))
+
+;; Runs one pool dispatch k times.
+(def- bench-repeat! ((pool tp/CpuPool) (total i64) (grain i64) (body any) (k i64)) -> i64 (!actors !ffi !try !dyn !io)
+  (if (fx= k 0) 0
+    (progn (let ((r (tp/cpu-parallel-for! pool total grain body)))
+             (must! (eq (car r) 'ok) "bench dispatch failed"))
+           (bench-repeat! pool total grain body (fx- k 1)))))
+
+;; Times k repeats in nanoseconds; pool creation stays outside the timer.
+(def- bench-sample! ((pool tp/CpuPool) (total i64) (grain i64) (body any) (k i64)) -> i64 (!actors !ffi !try !dyn !io)
+  (let ((t0 (sys-time-ns)))
+    (bench-repeat! pool total grain body k)
+    (fx- (sys-time-ns) t0)))
+
+;; Fills and outlines one bench case: verify every arm against the f64 oracle before timing, then
+;; interleave five 1T and five 8T samples (20 steady-state calls each) and print medians.
+(def- bench-rounds! ((p1 tp/CpuPool) (p8 tp/CpuPool) (total i64) (grain i64) (body any)
+                     (i i64) (xs1 (list i64)) (xs8 (list i64))) -> (pair (list i64) (list i64)) (!actors !ffi !try !dyn !io)
+  (cond
+    ((fx= i 10) (cons xs1 xs8))
+    ((fx= (fxand i 1) 0)
+     (bench-rounds! p1 p8 total grain body (fx+ i 1)
+                    (bench-insert-ns (bench-sample! p1 total grain body 20) xs1) xs8))
+    (t
+     (bench-rounds! p1 p8 total grain body (fx+ i 1)
+                    xs1 (bench-insert-ns (bench-sample! p8 total grain body 20) xs8)))))
+
+;; Requires elements [0, n) of ref and out to be bit-identical.
+(def- bench-equal! ((ref i64) (out i64) (i i64) (n i64)) -> i64 !ffi
+  (if (fx>= i n) 0
+    (progn (must! (fx= (bits ref i) (bits out i)) "bench 8T differs from 1T")
+           (bench-equal! ref out (fx+ i 1) n))))
+
+;; Prints one median report line: bytes/ns is GB/s and flops/ns is GFLOP/s.
+(def- bench-report! ((label str) (has i64) (width i64) (xs (list i64)) (bytes i64) (flops i64)) -> i64 !io
+  (let* ((ns (bench-median xs))
+         (g (f64/ (f64 bytes) (f64 ns))) (f (f64/ (f64 flops) (f64 ns)))
+         (ms (f64/ (f64 ns) 1000000.0)))
+    (print (cat "[BENCH] has=" (str has) " " (str width) "T " label " " (str g) " GB/s " (str f)
+                " GFLOP/s " (str ms) " ms useful-bytes median5")) 0))
+
+;; DCN bench case: every buffer is initialized and every output is verified before timing.
+(def- bench-dcn-case! ((a Api) (p1 tp/CpuPool) (p8 tp/CpuPool) (has i64) (label str)
+                       (rows i64) (d i64) (workset i64)) -> i64 (!io !actors !ffi !try !dyn)
+  (let* ((n (fx* rows d))
+         (bytes (fx* n 4))
+         (dbytes (fx* d 4))
+         (useful (fx+ (fx* 3 bytes) (fx* 2 dbytes)))
+         (xb (buf bytes))
+         (x (ffi-ptr-add xb 0))
+         (x0b (buf bytes))
+         (x0 (ffi-ptr-add x0b 0))
+         (yb (buf bytes))
+         (y (ffi-ptr-add yb 0))
+         (ref (buf bytes))
+         (wb (buf dbytes))
+         (w (ffi-ptr-add wb 0))
+         (bb (buf dbytes))
+         (bias (ffi-ptr-add bb 0))
+         (flops (fx* n 5))
+         (grain (if (fx< (fx/ rows 8) 1) 1 (fx/ rows 8)))
+         (body
+           (lambda ((lo i64) (hi i64))
+             (let* ((ch (fx- hi lo))
+                    (off (fx* (fx* lo d) 4))
+                    (rc (dcn! a ch d (ffi-ptr-add y off) (ffi-ptr-add x off) (ffi-ptr-add x0 off) w bias)))
+               (if (fx= rc 0) 0 (error "bench DCN chunk"))))))
+    (fill! x 0 n 401)
+    (fill! x0 0 n 403)
+    (fill! w 0 d 409)
+    (fill! bias 0 d 411)
+    (must! (fx= (dcn! a rows d y x x0 w bias) 0) "bench DCN verify call")
+    (must! (f64< (dcn-err y x x0 w bias rows d 0 0.0) 1.0e-5) "bench DCN output")
+    (ffi-memcpy ref y bytes)
+    (bench-repeat! p8 rows grain body 1)
+    (bench-equal! ref y 0 n)
+    (bench-repeat! p1 rows grain body 1)
+    (let ((times (bench-rounds! p1 p8 rows grain body 0 nil nil)))
+      (bench-report! (cat label " rows=" (str rows) " d=" (str d) " workset=" (str workset)) has 1 (car times) (fx* useful 20) (fx* flops 20))
+      (bench-report! (cat label " rows=" (str rows) " d=" (str d) " workset=" (str workset)) has (tp/cpu-pool-threads p8) (cdr times) (fx* useful 20) (fx* flops 20)))
+    (free-all! (list xb x0b yb ref wb bb))
+    0))
+
+;; Interaction bench case: every buffer is initialized and every output is verified before timing.
+(def- bench-interact-case! ((a Api) (p1 tp/CpuPool) (p8 tp/CpuPool) (has i64) (label str)
+                            (rows i64) (flds i64) (d i64) (workset i64)) -> i64 (!io !actors !ffi !try !dyn)
+  (let* ((pairs (/ (* flds (- flds 1)) 2))
+         (etotal (fx* (fx* rows flds) d))
+         (ytotal (fx* rows pairs))
+         (ebytes (fx* etotal 4))
+         (ybytes (fx* ytotal 4))
+         (useful (fx+ ebytes ybytes))
+         (eb (buf ebytes))
+         (e (ffi-ptr-add eb 0))
+         (yb (buf ybytes))
+         (y (ffi-ptr-add yb 0))
+         (ref (buf ybytes))
+         (flops (fx* 2 (fx* (fx* rows pairs) d)))
+         (grain (if (fx< (fx/ rows 8) 1) 1 (fx/ rows 8)))
+         (body
+           (lambda ((lo i64) (hi i64))
+             (let* ((ch (fx- hi lo))
+                    (eoff (fx* (fx* lo flds) (fx* d 4)))
+                    (yoff (fx* (fx* lo pairs) 4))
+                    (rc (interact! a ch flds d (ffi-ptr-add y yoff) (ffi-ptr-add e eoff))))
+               (if (fx= rc 0) 0 (error "bench interact chunk"))))))
+    (fill! e 0 etotal 419)
+    (must! (fx= (interact! a rows flds d y e) 0) "bench interact verify call")
+    (must! (f64< (interact-err-rows y e rows flds d 0 0.0) 1.0e-5) "bench interact output")
+    (ffi-memcpy ref y ybytes)
+    (bench-repeat! p8 rows grain body 1)
+    (bench-equal! ref y 0 ytotal)
+    (bench-repeat! p1 rows grain body 1)
+    (let ((times (bench-rounds! p1 p8 rows grain body 0 nil nil)))
+      (bench-report! (cat label " rows=" (str rows) " flds=" (str flds) " d=" (str d) " workset=" (str workset)) has 1 (car times) (fx* useful 20) (fx* flops 20))
+      (bench-report! (cat label " rows=" (str rows) " flds=" (str flds) " d=" (str d) " workset=" (str workset)) has (tp/cpu-pool-threads p8) (cdr times) (fx* useful 20) (fx* flops 20)))
+    (free-all! (list eb yb ref))
+    0))
+
+;; Clip bench case: mean and scale are initialized and every output is verified before timing.
+(def- bench-clip-case! ((a Api) (p1 tp/CpuPool) (p8 tp/CpuPool) (has i64) (label str)
+                        (n i64) (workset i64)) -> i64 (!io !actors !ffi !try !dyn)
+  (let* ((bytes (fx* n 4))
+         (useful (fx* n 16))
+         (xb (buf bytes))
+         (x (ffi-ptr-add xb 0))
+         (mb (buf bytes))
+         (mean (ffi-ptr-add mb 0))
+         (ib (buf bytes))
+         (isd (ffi-ptr-add ib 0))
+         (yb (buf bytes))
+         (y (ffi-ptr-add yb 0))
+         (ref (buf bytes))
+         (grain (if (fx< (fx/ n 8) 1) 1 (fx/ n 8)))
+         (body
+           (lambda ((lo i64) (hi i64))
+             (let* ((ch (fx- hi lo))
+                    (off (fx* lo 4))
+                    (rc (clip! a ch (ffi-ptr-add y off) (ffi-ptr-add x off) (ffi-ptr-add mean off) (ffi-ptr-add isd off) -1.0 1.0)))
+               (if (fx= rc 0) 0 (error "bench clip chunk"))))))
+    (fill! x 0 n 421)
+    (fill! mean 0 n 423)
+    (fill! isd 0 n 427)
+    (must! (fx= (clip! a n y x mean isd -1.0 1.0) 0) "bench clip verify call")
+    (must! (f64< (clip-err y x mean isd -1.0 1.0 0 n 0.0) 1.0e-5) "bench clip output")
+    (ffi-memcpy ref y bytes)
+    (bench-repeat! p8 n grain body 1)
+    (bench-equal! ref y 0 n)
+    (bench-repeat! p1 n grain body 1)
+    (let ((times (bench-rounds! p1 p8 n grain body 0 nil nil)))
+      (bench-report! (cat label " n=" (str n) " workset=" (str workset)) has 1 (car times) (fx* useful 20) 0)
+      (bench-report! (cat label " n=" (str n) " workset=" (str workset)) has (tp/cpu-pool-threads p8) (cdr times) (fx* useful 20) 0))
+    (free-all! (list xb mb ib yb ref))
+    0))
+
+;; Pure-Alien benchmark driver: pools are created once before timing, so creation is excluded.
+(def- bench-library! ((so str)) -> i64 (!io !actors !ffi !try !dyn !fs-ro)
+  (let ((h (c-dlopen so 2)))
+    (must! (not (= h 0)) "bench dlopen")
+    (let* ((a (api h)) (has (call-c-fn (c-fn () -> i64) (api-has a))))
+      (print (cat "[BENCH] CPU " (cpuinfo-field "model name")))
+      (print (cat "[BENCH] " (cpuinfo-field "flags")))
+      (print "[BENCH] opt=-O2 useful-bytes rule DCN=(3*n+2*d)*4 interact=(rows*F*d+rows*P)*4 clip=n*16")
+      (if (bench-try-pin8) (print "[BENCH] pinned to 8 CPUs")
+        (print "[BENCH] unpinned (host did not enforce CPU affinity)"))
+      (let* ((p1 (tp/cpu-pool-create 1)) (p8 (tp/cpu-pool-create 8)))
+        (bench-dcn-case! a p1 p8 has "DCN-cache" 1024 128 1573888)
+        (bench-dcn-case! a p1 p8 has "DCN-dram" 32768 256 100665344)
+        (bench-dcn-case! a p1 p8 has "DCN-narrow" 4096 4 196640)
+        (bench-interact-case! a p1 p8 has "interact-cache" 256 8 32 290816)
+        (bench-interact-case! a p1 p8 has "interact-dram" 4096 16 64 18743296)
+        (bench-interact-case! a p1 p8 has "interact-8x128" 256 8 128 1077248)
+        (bench-clip-case! a p1 p8 has "clip-cache" 131072 2097152)
+        (bench-clip-case! a p1 p8 has "clip-dram" 4194304 67108864)
+        (tp/cpu-pool-destroy! p8)
+        (tp/cpu-pool-destroy! p1))
+      (must! (= (c-dlclose h) 0) "bench dlclose") 0)))
+
+;; Runs an accuracy child under an explicit ALIEN_NO_AVX512 assignment (or unset) and requires PASS.
+(def- child-env! ((so str) (assign (? str)) (probe-so str)) -> i64 (!exec !io !ffi !fs-ro !try)
+  (let* ((cmd (if (null assign)
+                (list "env" "-u" "ALIEN_NO_AVX512" (cat "ALIEN_V512_SO=" so) (cat "ALIEN_V512_PROBE_SO=" probe-so) (car (sys-argv)))
+                (list "env" (cat "ALIEN_V512_SO=" so) (cat "ALIEN_V512_PROBE_SO=" probe-so) (cat "ALIEN_NO_AVX512=" assign) (car (sys-argv)))))
+         (out (step! cmd)))
+    (must! (s/contains out "[PASS] v512 recsys") "env accuracy child missing result")
+    (must!
+      (if (hw-has-avx512 probe-so)
+        (not (s/contains out "[SKIP] simd_v512_recsys"))
+        t)
+      "env child printed SKIP on AVX-512 host")
+    (print out)
+    0))
+
+;; Runs the benchmark child under one arm and requires BENCH medians.
+(def- bench-child! ((so str) (off bool) (probe-so str)) -> i64 (!exec !io)
+  (let* ((cmd (list "env" (cat "ALIEN_V512_SO=" so) (cat "ALIEN_V512_PROBE_SO=" probe-so) "ALIEN_V512_BENCH=1"
+                    (cat "ALIEN_NO_AVX512=" (if off "1" "0")) (car (sys-argv))))
+         (out (step! cmd)))
+    (must! (s/contains out "[BENCH]") "bench child missing medians")
+    (print out) 0))
+
+;; Runs the full two-mode build matrix, planted faults and optional live bandwidth measurements.
+(def- suite! ((alien str) (cc (list str)) (dir str)) -> i64 (!exec !io !ffi !fs !fs-ro !try)
+  (let* ((o1 (cat dir "/o1")) (o2 (cat dir "/o2"))
+         (s1 (compile! alien cc (source) o1 "-O1")) (s2 (compile! alien cc (source) o2 "-O2"))
+         (probe-src (cat dir "/probe.als")) (probe-stem (cat dir "/probe")))
+    (write-file probe-src (probe-source))
+    (let ((probe-so (compile! alien cc probe-src probe-stem "-O2")))
+    (child! s1 nil probe-so) (child! s1 t probe-so) (child! s2 nil probe-so) (child! s2 t probe-so)
+    (child-env! s2 nil probe-so) (child-env! s2 "" probe-so) (child-env! s2 "custom" probe-so)
+    (if (equal (sh/getenv "ALIEN_RECSYS_FAULTS") "0") (print "planted faults disabled")
+      (let* ((fs-list (faults)) (hw-probe (hw-has-avx512 probe-so))
+             (caught (fault-sweep! alien cc dir (read-file (source)) fs-list 0 hw-probe))
+             (total (faults-len fs-list)) (off-n (faults-off-count fs-list)))
+        (must! (if hw-probe (fx= caught total) (fx= caught off-n)) "planted fault count mismatch")
+        (print (cat "[PASS] planted faults caught " (str caught) "/" (str total)
+                    (if hw-probe "" " (AVX-512-only skipped on non-AVX-512 hardware)")))))
+    (if (equal (sh/getenv "ALIEN_V512_RECSYS_BENCH") "1")
+      (progn (bench-child! s2 nil probe-so) (bench-child! s2 t probe-so))
+      (print "benchmark off (ALIEN_V512_RECSYS_BENCH!=1)"))
+    (print "[PASS] simd_v512_recsys ALL PASS") 0)))
+
+;; Restores the caller's exact ALIEN_NO_AVX512 environment value after the suite.
+(def- restore-env! ((saved any)) -> i64 !ffi
+  (cond
+    ((null saved) (c-unsetenv "ALIEN_NO_AVX512"))
+    ((= (c-setenv "ALIEN_NO_AVX512" saved 1) 0) 0)
+    (t -1)))
+
+;; Mutates ALIEN_NO_AVX512 through every class and requires exact restoration each time.
+(def- env-restore-sweep! ((saved-test (? str)) (rest (list (? str)))) -> i64 (!ffi !exec)
+  (progn
+    (if (null saved-test) (c-unsetenv "ALIEN_NO_AVX512") (c-setenv "ALIEN_NO_AVX512" saved-test 1))
+    (must! (equal (sh/getenv "ALIEN_NO_AVX512") saved-test) "env set")
+    (must! (fx= (restore-env! "mutated") 0) "env mutate")
+    (must! (equal (sh/getenv "ALIEN_NO_AVX512") "mutated") "env mutated")
+    (must! (fx= (restore-env! saved-test) 0) "env restore")
+    (must! (equal (sh/getenv "ALIEN_NO_AVX512") saved-test) "env restored exactly")
+    (if (null rest) 0 (env-restore-sweep! (car rest) (cdr rest)))))
+
+;; Runner auto-discovery entry; accuracy-only children avoid recursive builds and mutation runs.
+(def main () -> i64 (!exec !io !ffi !fs !fs-ro !actors !try !dyn)
+  (let ((so (sh/getenv "ALIEN_V512_SO")) (alien (or (sh/getenv "ALIEN") "build/alien")) (cc (ch/cc-command)))
+    (cond ((stringp so) (check-library! so)
+               (if (equal (sh/getenv "ALIEN_V512_BENCH") "1") (bench-library! so) 0))
+          ((null cc) (print "[SKIP-SUITE] simd_v512_recsys: C linker not found") 0)
+          ((not (sh/exec-p alien)) (print "[SKIP-SUITE] simd_v512_recsys: compiler not found") 0)
+          (t (let ((saved (sh/getenv "ALIEN_NO_AVX512")))
+               (sh/with-temp-dir "v512-recsys" (lambda ((dir str)) -> i64 (suite! alien cc dir)))
+               (must! (fx= (restore-env! saved) 0) "restore ALIEN_NO_AVX512")
+               (must! (equal (sh/getenv "ALIEN_NO_AVX512") saved) "ALIEN_NO_AVX512 changed")
+               (env-restore-sweep! nil (list "" "0" "1" "custom"))
+               (must! (fx= (restore-env! saved) 0) "restore ALIEN_NO_AVX512 after sweep")
+               (must! (equal (sh/getenv "ALIEN_NO_AVX512") saved) "ALIEN_NO_AVX512 changed after sweep")
+               (print "[PASS] ALIEN_NO_AVX512 mutated and restored exactly for unset, empty, 0, 1, custom")
+               (print (cat "[PASS] ALIEN_NO_AVX512 saved/restored exactly: " (if (null saved) "(unset)" saved)))
+               0)))))
+
