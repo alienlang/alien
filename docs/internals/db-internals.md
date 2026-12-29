@@ -8,7 +8,7 @@ This appendix covers the module inventory, Lean 4 and ChaosDisk verification, an
 
 ## 2. Module Map
 
-The main AlienDB library under `lib/db/` has **65 modules** (50 at the top level, 15 in the topic folders `embed_mods/`, `acr_mods/` and `log_mods/`) and two distributed helpers, [`protocol_guard`](../../lib/db/dist_mods/protocol_guard.aln) and [`shard_move`](../../lib/db/dist_mods/shard_move.aln) (`43,781 LOC` in total; the largest files are `acr_dist_alnr_node.aln` at `2,000 LOC` and `vector.aln` at `1,858 LOC`, both within the `2,000 LOC` cap), split cleanly between a pure `--caps none --strict-types` core and thin host/ACR shells.
+The main AlienDB library under `lib/db/` has **65 modules** (50 at the top level, 15 in the topic folders `embed_mods/`, `acr_mods/` and `log_mods/`) and two distributed helpers, [`protocol_guard`](../../lib/db/dist_mods/protocol_guard.aln) and [`shard_move`](../../lib/db/dist_mods/shard_move.aln) (`43,789 LOC` in total; the largest files are `acr_dist_alnr_node.aln` at `2,000 LOC` and `vector.aln` at `1,858 LOC`, both within the `2,000 LOC` cap), split cleanly between a pure `--caps none --strict-types` core and thin host/ACR shells.
 
 - **Strict build and format gate:** targets all 65 modules with `--strict-types -O2` and `alien-fmt --check`. The distributed helpers are built as imported dependencies:
   - ACR modules build with `--acr` (with `acr_dist_alnr`, `acr_dist_aql_alnr`, `acr_dist_aql_join`, and `acr_dist_stream` built as `--acr` ELFs for `!exec`).
@@ -19,7 +19,7 @@ The main AlienDB library under `lib/db/` has **65 modules** (50 at the top level
 
 AlienDB splits its 65 modules into two strict profiles so nothing outside the core is linked unless your program imports it:
 
-- **Core / lite** (28 modules, 18,052 LOC)
+- **Core / lite** (28 modules, 18,060 LOC)
   - **Engine & AQL:** `types`, `btree`, `cidx`, `store`, `dense`, `dsl`, `ssi`, `aql`, `aql_opt`
   - **Storage & pager:** `wal`, `wal_fast`, `log_tail`, `storage`, `pager`, `pager_wb`, `pager_gap`, `pager_inline`, `pager_mmap`, `pager_schema`, `pitr`
   - **Embedding & network:** `embed_c`, `embed_reactive`, `embed_reactive_core`, `embed_wasm_accounts`, `embed_lite_core`, `embed_lite_wasm`, `embed_lite_c`, `acr_alnr_srv`
@@ -51,7 +51,7 @@ AlienDB splits its 65 modules into two strict profiles so nothing outside the co
   - Keeps the bytes that an open cuts off a log in a synced file beside it (`<log>.cut-<offset>`), cuts only after that, and builds the text for the caller. It knows nothing of the format of a log, so any open of a log can use it. No open calls it yet.
   - The first line of the file is `ADBX1 <log> <offset> <bytes> <crc32c>`, filled up with blanks; the bytes follow. That line is written last, when the bytes and the name of the file are on the disk. A copy is whole only when the line has exactly this form, fits the name of the file and the number of bytes behind it, and has their checksum.
   - Each call writes a new file with mode 0600 under the next free name. Nothing here reads, uses or removes a file that is there. After 1,000 of them for one place the open only reads, until somebody removes some, under the lock of the store. An open that is killed after the cut has told nobody, so the opens of a store also report the copies that lie there (`tail-copies`).
-  - It is for the stores of this library: the header of the module lists what a caller has to hold, first of all the exclusive lock of its store from before it read the log. The folder has to be on the file system of the log; a copy on another device is refused.
+  - It is for the stores of this library: the header of the module lists what a caller has to hold, first of all the exclusive lock of its store from before it read the log. The folder has to be on the file system of the log; a copy that is neither on its device nor in its mount is refused. (In a container a log that came with the image can have another device than a new file beside it.)
   - On macOS and iOS `fsync` leaves data in the cache of the drive. There a copy that the caller asked for with `TailSynced` is safe when the process or the system ends, not when the power fails, and `TailPowerSafe` is refused.
 - **[`db.wal_fast`](../../lib/db/wal_fast.aln)** (`!fs !fs-ro !try`)
   - Opt-in fixed-width integer KV WAL, not a replacement for relational `WalDb`. One writer owns a preallocated affine buffer combining reusable frame scratch with a dense index. Its file format is separate from the relational WAL.

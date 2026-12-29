@@ -7,7 +7,8 @@
 ;;;    tail-keep until the new log is the current one.
 ;;; 2. fd is the open file through which it read the log. No other thread or process uses it, or writes the log, meanwhile.
 ;;; 3. path names that file, and is no link: the copy goes into the folder of path. The folder is on the file system of the log, so that both
-;;;    last equally long. A log that is mounted by itself into another folder breaks this. The call refuses a copy on another device.
+;;;    last equally long. A log that is mounted by itself into another folder breaks this. The call refuses a copy that is neither on the device
+;;;    of the log nor in its mount.
 ;;; 4. off is the end of the last whole commit that it read, and end the length of the log at that time.
 ;;; 5. After an error it only reads: it doesn't write or remove the log, starts no new one, makes no other one current, and shows no
 ;;;    more than it has read. After an error of tail-cut it doesn't read the log again either: the cut may be done.
@@ -86,11 +87,18 @@
               (_ (done "can't sync the folder" (if sync (fd-fsync-dir (dir-of path)) 0))) (h (res/Ok (line path off end crc))) (_ (need (fx= (fd-pwrite out h 0) (len h)) cant)))
         (done unsynced (if sync (fd-fsync out) 0)))))
 
-  ;; Before the new file out gets the bytes: it is on the device of the log fd, and its user can read it whatever the umask is.
-  (def- usable ((fd i64) (out i64) (name str)) -> (res/Result i64 str) (!fs !fs-ro)
+  ;; Before the new file out gets the bytes: it is where the log fd is, and its user can read it whatever the umask is.
+  (def- usable ((fd i64) (out i64) (name str)) -> (res/Result i64 str) (!fs !fs-ro !try)
     (let* ((m (fd-fchmod out 384)) (a (fd-fstat fd)) (b (fd-fstat out)))
       (steps ((_ (done (cat "can't set the mode of " name) m)) (_ (need (and (vecp a) (vecp b)) (cat "can't look at it and " name))))
-        (need (equal (at a 0) (at b 0)) "its folder is on another file system"))))
+        (need (or (equal (at a 0) (at b 0)) (same-mount? fd out)) "its folder is on another file system"))))
+  ;; True when Linux says that both are open in the same mount. In a container (overlayfs) a log that came with the image can have
+  ;; another device than a new file beside it. nil when there is no such answer.
+  (def- same-mount? ((a i64) (b i64)) -> bool (!fs-ro !try) (let ((x (mount-of a))) (and (not (equal x "")) (equal x (mount-of b)))))
+  (def- mount-of ((fd i64)) -> str (!fs-ro !try)
+    (match (res/from-try (xa-try (lambda () -> str (read-file (cat "/proc/self/fdinfo/" (str fd))))))
+      ((res/Err _) "")
+      ((res/Ok s) (let* ((i (string-find s "mnt_id:" 0)) (j (if (fx< i 0) -1 (string-find s "\n" i)))) (if (fx< j 0) "" (sub s i j))))))
 
   ;; The first free name for the copy, with the new file: (path . descriptor), or below 0 why there is none.
   (def- new-file ((path str) (off i64) (i i64)) -> (pair str i64) !fs
