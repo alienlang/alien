@@ -1147,7 +1147,7 @@
   (def- (label-ok? a) ((label a)) -> bool
     (if (not (stringp label)) nil
       (let* ((s (str label)) (n (len s)))
-        (or (eq s "CERTIFICATE")
+        (or (equal s "CERTIFICATE")
             (and (fx= n 11) (u64= (bytes-u64-at s 0) 4848483754602284355) (fx= (bytes-u32-at s 7) 1163149635))
             (and (between? n 1 128) (label-run? s 0 n t))))))
   ;; Bounded SIMD scan for byte ch in s[i, n), returning n when absent.
@@ -1204,7 +1204,7 @@
            (ep (if (null bytes) -1 (pem-end-pos start (len bytes))))
            (ep2 (if (fx>= ep 0) (fx+ ep (len ending)) -1)))
       (cond
-        ((and (not (null bytes)) (fx>= ep 0) (eq label "CERTIFICATE") (pem-cert-end? s ep n))
+        ((and (not (null bytes)) (fx>= ep 0) (equal label "CERTIFICATE") (pem-cert-end? s ep n))
          (values (vec 'pem-block label bytes) (after-line s (fx+ ep 25) n)))
         ((and (not (null bytes)) (fx>= ep 0) (fx<= ep2 n) (string-eq-at s ep ending)
               (or (fx= ep2 n) (fx= (byte s ep2) 10) (fx= (byte s ep2) 13)))
@@ -1263,7 +1263,7 @@
     (if (pem-block? v) (r/Some (slot v 2)) (r/None)))
   ;; Canonically encode a strict PEM label and binary payload with 64-column Base64 directly into one !strbuf.
   (def (pem-encode a c) ((label a) (raw c)) -> (r/Option str)
-    (let ((cert? (eq label "CERTIFICATE")))
+    (let ((cert? (equal label "CERTIFICATE")))
       (if (and (or cert? (and (stringp label) (label-ok? label))) (stringp raw) (fx<= (len raw) 16777216))
         (let* (((ls str) (cast label))
                ((rs str) (cast raw))
