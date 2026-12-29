@@ -1526,6 +1526,45 @@
        (ck "other verbs are left alone" (let ((r (ask (quiet o) "DIST_ABORT_EPOCH")))
                                           (and (fx= (k/WireReply-status r) 0)
                                             (null (Mock-log (world (k/WireReply-outcome r))))))))))
+
+;; The writing side of the shard limit: a phantom 32 GiB tensor stages, and one
+;; more byte does not. The older check adds 13 bytes, so it cannot see a 1-byte move.
+(def- written-payload-limit-p () -> bool
+  (let* ((o (staged (boot nil nil nil))) (m (world o)) (n 34359738368) (p 1099511627776)
+         (m (Mock-with-mem m (put (put (Mock-mem m) p (make-Region n "" 'phantom))
+                                (+ p n) (make-Region 1 "" 'phantom))))
+         (o (c/tensor-put (with-world o m) (c/make-Tensor (h 11) 9 n n nil nil p 0)))
+         (o (c/tensor-put o (c/make-Tensor (h 12) 9 1 1 nil nil (+ p n) 0)))
+         (r (ask o "CKPT_ASYNC_ADD 1 all 32779")) (q (k/WireReply-outcome r))
+         (sg (c/Session-staging (sess q))))
+    (and (fx= (k/WireReply-status r) 1) sg (= (c/Staging-total sg) n)
+      (fails q "CKPT_ASYNC_ADD 1 more 32780"
+             "ERR_INVALID_ARG CKPT_ASYNC_ADD: checkpoint byte size exceeds limit"))))
+
+;; Wire, staging, capture and shard limits at their last accepted values, with the
+;; exact refusal or the other route one step past each one.
+(def- exact-limit-checks () -> i64
+  (+ (ck "limit unsigned token of 24 digits"
+       (and (equal (k/WireReply-payload (ask (boot nil nil nil) (cat "CKPT_ASYNC_INIT " (fill "0" 21) "100"))) "100 0")
+            (fails (boot nil nil nil) (cat "CKPT_ASYNC_INIT " (fill "0" 22) "100") (bad-args))))
+     (ck "limit signed token of 24 digits"
+       (and (equal (k/WireReply-payload (ask (boot nil nil nil) (cat "CKPT_ASYNC_BEGIN g.ckpt 1 " (fill "0" 24) " 1"))) "1")
+            (fails (boot nil nil nil) (cat "CKPT_ASYNC_BEGIN g.ckpt 1 " (fill "0" 25) " 1") (bad-args))))
+     (ck "limit pinned buffer of 16 GiB"
+       (and (equal (k/WireReply-payload (ask (boot t t t) "CKPT_ASYNC_INIT 17179869184")) "17179869184 1")
+            (fails (boot t t t) "CKPT_ASYNC_INIT 17179869185"
+                   "ERR_INVALID_ARG CKPT_ASYNC_INIT pinned_bytes exceeds limit")))
+     (ck "limit capture status 908"
+       (and (equal (err (ask (fault (boot t t t) 'cuda 'capture-state 0 908 0) "CKPT_ASYNC_STAT"))
+                   "ERR_INVALID_ARG CKPT_ASYNC_STAT is not allowed during CUDA Graph capture")
+            (equal (err (ask (fault (boot t t t) 'cuda 'capture-state 0 909 0) "CKPT_ASYNC_STAT"))
+                   "ERR_CUDA failed to query CUDA capture state")))
+     (ck "limit shard payload of 32 GiB"
+       (and (header-is (f/make-Header 2 1 34359738368 5 0 1 1) 34359738560 0)
+            (header-is (f/make-Header 2 1 34359738369 5 0 1 1) 34359738561 1)))
+     (ck "limit staged payload of 32 GiB" (written-payload-limit-p))
+     (ck "limit empty descriptor still needs a known dtype"
+       (and (index-is (desc 9 0 0 0 0 0) 0 0) (index-is (desc 10 0 0 0 0 0) 0 2)))))
 ;; Sum every group. alien-run and native builds print the same count.
 (def main () -> i64 !try
   (+ (format-checks) (transcript-checks) (mode-checks) (trace-checks) (window-checks) (double-checks)
@@ -1535,6 +1574,6 @@
                                                   2 nil)) (capture-checks) (owner-checks) (address-checks)
      (load-checks "device" (boot t t t) t) (load-checks "device without async" (boot t nil t) t)
     (load-checks "host" (boot nil nil nil) nil) (open-checks) (hook-checks) (policy-checks) (teardown-checks)
-    (limit-checks)
+    (limit-checks) (exact-limit-checks)
      (sweep-checks)))
 (def xa-cli-main () -> any (!io !try) (print (cat "CUDA_ASYNC_CKPT_TEST_PASS checks=" (str (main)))))
