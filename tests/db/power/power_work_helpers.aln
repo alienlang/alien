@@ -1,0 +1,290 @@
+;;; tests/db/power/power_work_helpers.aln -- The twelve ways into lib/db that power_fail_test drives: a run of numbered
+;;; commits, and what a process finds after it opens the store again.
+;;;
+;;; Commit i writes the rows (keys path i), each with the value i, and the common row, which every commit writes over. A run
+;;; says "try i" before a commit, "ack i" after an answer without an error, and any other line for an error. After an error it tries the next commit on the
+;;; same handle, then closes it and opens the store again.
+
+(module power_work_helpers
+  (import result :as res)
+  (import db.types :as dbt)
+  (import db.store :as st)
+  (import db.wal :as wal)
+  (import db.storage :as disk)
+  (import db.wal_fast :as wf)
+  (import db.pager :as pg)
+  (import db.pager_schema :as ps)
+  (import db.pager_vacuum :as pv)
+  (export PATHS keys group atomic? work Seen seen-err seen-vals seen-rows look)
+
+  ;; Name of each path, in the order of the case list: the one that takes longest starts first.
+  ;; pager       db.pager, 16 frames                       pager-evict  8 frames; each commit changes all leaves, so that
+  ;; pager-wb    the write buffer of db.pager                           pages are written back in the middle of a commit
+  ;; vacuum      db.pager with pager-vacuum                schema       db.pager_schema with vacuum
+  ;; schema-evict  db.pager_schema with 8 frames; each commit changes all index leaves and writes over row 0
+  ;; disk        db.storage in tier 2                      disk-batch   the same, three transactions under one sync
+  ;; waldb       WalDb, WalSyncAlways, 9,000 bytes a row   waldb-small  the same, a few bytes a row
+  ;; fast        db.wal_fast in FastSync                   fast-group   100 records under one wal-fast-flush
+  (def PATHS () -> (list str)
+    (list "schema-evict" "schema" "pager-evict" "pager" "pager-wb" "vacuum" "disk" "disk-batch" "waldb" "waldb-small" "fast" "fast-group"))
+
+  (def- pager? ((path str)) -> bool (not (null (member path (list "pager" "pager-evict" "pager-wb" "vacuum")))))
+  (def- disk? ((path str)) -> bool (or (equal path "disk") (equal path "disk-batch")))
+  (def- fast? ((path str)) -> bool (or (equal path "fast") (equal path "fast-group")))
+
+  ;; Commits that one sync acknowledges together.
+  (def group ((path str)) -> i64 (if (equal path "disk-batch") 3 1))
+
+  ;; True when a commit is there as a whole or not at all, acknowledged or not. The pager may write rows of an unfinished
+  ;; commit, and each record of wal_fast stands for itself.
+  (def atomic? ((path str)) -> bool (or (disk? path) (equal path "waldb") (equal path "waldb-small")))
+
+  ;; The rows that only commit i writes, and the common row last, if there is one.
+  (def keys ((path str) (i i64)) -> (list i64)
+    (cond ((equal path "pager-evict") (keys-from i 20 200 (list (COMMON))))
+          ((equal path "schema-evict") (keys-from i 20 130 (list 0)))
+          ((pager? path) (keys-from (fx* (fxmod (fx* i 37) 101) 1000) 1 60 (list (COMMON))))
+          ((equal path "schema") (keys-from (fx* i 1000) 1 60 (list (COMMON))))
+          ((disk? path) (keys-from (fx* i 1000) 1 10 (list (COMMON))))
+          ((equal path "fast") (list i (FAST-COMMON))) ((equal path "fast-group") (keys-from (fx* i 100) 1 100 (list (FAST-COMMON))))
+          (t (list i))))
+  (def- keys-from ((a i64) (step i64) (n i64) (acc (list i64))) -> (list i64)
+    (if (fx= n 0) acc (keys-from a step (fx- n 1) (cons (fx+ a (fx* step (fx- n 1))) acc))))
+  (def- COMMON () -> i64 999999999)
+  (def- FAST-SLOTS () -> i64 2000)
+  (def- FAST-COMMON () -> i64 (fx- (FAST-SLOTS) 1))
+
+  ;; What a process finds: "" or why the store does not open, the value of each row asked for (-1: no such row, -2: other
+  ;; bytes), and the number of rows in the store.
+  (struct Seen (err str) (vals (list i64)) (rows i64))
+
+  (def- say ((s str)) -> bool !io (write-stdout (cat s "\n")))
+  (def- say-try ((i i64)) -> bool !io (say (cat "try " (str i))))
+  (def- say-acks ((i i64) (k i64)) -> bool !io (if (fx= k 0) t (progn (say (cat "ack " (str i))) (say-acks (fx+ i 1) (fx- k 1)))))
+  (def- say-end ((rc i64)) -> i64 !io (progn (if (fx= rc 0) nil (say (cat "close " (str rc)))) rc))
+  (def- say-err ((i i64) (why str)) -> bool !io (say (cat "err " (str i) " " why)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; db.pager
+  ;; ---------------------------------------------------------------------------
+
+  (def- pg-open ((path str) (dir str)) -> !i64-vec (!fs !fs-ro !try)
+    (cond ((equal path "pager-wb") (pg/pager-open-wb dir 64 1 400)) ((equal path "pager-evict") (pg/pager-open dir 8 1)) (t (pg/pager-open dir 16 1))))
+  (def- pg-err ((s &i64-vec)) -> i64 (i64-vec-ref s (pg/pager-ix-err)))
+  (def- pg-puts ((s !i64-vec) (ks (list i64)) (i i64)) -> !i64-vec (!fs !fs-ro !try)
+    (if (null ks) s (pg-puts (pg/pager-put s (car ks) i) (cdr ks) i)))
+  (def- pg-commit ((s !i64-vec) (path str) (i i64)) -> !i64-vec (!fs !fs-ro !try) (pg/pager-commit (pg-puts s (keys path i) i)))
+  ;; A vacuum that fails keeps the store as it was and says why in a register.
+  (def- say-vacuum ((s !i64-vec)) -> !i64-vec !io (let* ((ok (i64-vec-ref s (pg/pager-ix-found))) (e (i64-vec-ref s (pg/pager-ix-val))) (_ (if (fx= ok 1) t (say (cat "vacuum " (str e)))))) s))
+  (def- pg-care ((s !i64-vec) (path str) (i i64)) -> !i64-vec (!fs !fs-ro !try !io)
+    (cond ((not (fx= (fxmod i 7) 0)) s) ((and (equal path "vacuum") (fx= (fxmod i 14) 0)) (say-vacuum (pv/pager-vacuum s))) (t (pg/pager-checkpoint s))))
+
+  ;; Commits i..n. An error of a checkpoint shows at the next commit.
+  (def- pg-work ((s !i64-vec) (path str) (dir str) (i i64) (n i64) (bad i64)) -> i64 (!fs !fs-ro !try !io)
+    (cond ((fx> i n) (say-end (pg/pager-close s)))
+          ((fx> bad 5) (pg/pager-crash-close s))
+          ((and (fx> bad 0) (not (fx= (pg-err s) 0))) (let ((_ (pg/pager-crash-close s)) (_s (say "open failed"))) (pg-work (pg-open path dir) path dir i n (fx+ bad 1))))
+          (t (let* ((_ (say-try i)) ((s1 !i64-vec) (pg-commit s path i)) (e (pg-err s1)))
+               (if (fx= e 0) (let ((_a (say-acks i 1))) (pg-work (pg-care s1 path i) path dir (fx+ i 1) n bad))
+                 (let ((_e (say-err i (str e)))) (pg-stay s1 path dir (fx+ i 1) n (fx+ bad 1))))))))
+  ;; One commit on a handle that has reported an error, then a new one.
+  (def- pg-stay ((s !i64-vec) (path str) (dir str) (i i64) (n i64) (bad i64)) -> i64 (!fs !fs-ro !try !io)
+    (let* ((_ (say-try i)) ((s1 !i64-vec) (pg-commit s path i)) (_a (if (fx= (pg-err s1) 0) (say-acks i 1) (say-err i "again")))
+           (_c (pg/pager-crash-close s1)))
+      (pg-work (pg-open path dir) path dir (fx+ i 1) n bad)))
+
+  ;; Read the rows ks, then commit i (0: nothing) and read again. The write buffer counts its rows when a checkpoint merges them.
+  (def- pg-look ((s !i64-vec) (path str) (all (list i64)) (ks (list i64)) (i i64) (acc (list i64))) -> (list Seen) (!fs !fs-ro !try)
+    (cond ((not (fx= (pg-err s) 0)) (let* ((e (pg-err s)) (_ (pg/pager-crash-close s))) (list (make-seen (cat "error " (str e)) nil 0))))
+          ((not (null ks))
+           (let* (((s1 !i64-vec) (pg/pager-get s (car ks))) (v (if (fx= (i64-vec-ref s1 (pg/pager-ix-found)) 1) (i64-vec-ref s1 (pg/pager-ix-val)) -1)))
+             (pg-look s1 path all (cdr ks) i (cons v acc))))
+          (t (let* (((s1 !i64-vec) (if (equal path "pager-wb") (pg/pager-checkpoint s) s)) (e (pg-err s1)) (seen (make-seen "" (reverse acc) (i64-vec-ref s1 (pg/pager-ix-rows)))))
+               (cond ((not (fx= e 0)) (let ((_ (pg/pager-crash-close s1))) (list (make-seen (cat "checkpoint error " (str e)) nil 0))))
+                     ((fx= i 0) (let ((_ (pg/pager-crash-close s1))) (list seen)))
+                     (t (cons seen (pg-look (pg-commit s1 path i) path all all 0 nil))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; db.pager_schema
+  ;; ---------------------------------------------------------------------------
+
+  (def- ps-open ((path str) (dir str)) -> !i64-vec (!fs !fs-ro !try) (ps/pschema-open dir (list (ps/make-pcol "v" 'i64) (ps/make-pcol "s" 'str)) (if (equal path "schema") 32 8) 1))
+  (def- ps-text ((k i64) (v i64)) -> str (cat "row " (str k) " of " (str v) " with some text that fills the page"))
+  (def- ps-rows ((ks (list i64)) (i i64) (acc (list dbt/DbRow))) -> (vec dbt/DbRow)
+    (if (null ks) (apply vec acc) (ps-rows (cdr ks) i (cons (dbt/make-dbrow (car ks) (vec (dbt/DbInt i) (dbt/DbText (ps-text (car ks) i)))) acc))))
+  (def- ps-err ((s &i64-vec)) -> i64 (let ((a (i64-vec-ref s (ps/pschema-ix-err)))) (if (fx= a 0) (i64-vec-ref s (pg/pager-ix-err)) a)))
+  (def- ps-puts ((s !i64-vec) (path str) (i i64)) -> !i64-vec (!fs !fs-ro !try) (ps/pschema-put-batch s (ps-rows (keys path i) i nil)))
+  (def- ps-commit ((s !i64-vec) (path str) (i i64)) -> !i64-vec (!fs !fs-ro !try) (ps/pschema-commit (ps-puts s path i)))
+  (def- ps-care ((s !i64-vec) (i i64)) -> !i64-vec (!fs !fs-ro !try !io)
+    (cond ((not (fx= (fxmod i 7) 0)) s) ((fx= (fxmod i 14) 0) (say-vacuum (pv/pschema-vacuum s))) (t (ps/pschema-checkpoint s))))
+  (def- ps-work ((s !i64-vec) (path str) (dir str) (i i64) (n i64) (bad i64)) -> i64 (!fs !fs-ro !try !io)
+    (cond ((fx> i n) (say-end (ps/pschema-close s)))
+          ((fx> bad 5) (ps/pschema-crash-close s))
+          ((and (fx> bad 0) (not (fx= (ps-err s) 0))) (let ((_ (ps/pschema-crash-close s)) (_s (say "open failed"))) (ps-work (ps-open path dir) path dir i n (fx+ bad 1))))
+          ((fx= i n)
+           (let* ((_ (say-try i)) (rc (ps/pschema-close (ps-puts s path i))) (_a (if (fx= rc 0) (say-acks i 1) (say-err i (str rc))))) (if (fx= rc 0) 0 (ps-work (ps-open path dir) path dir (fx+ i 1) n bad))))
+          (t (let* ((_ (say-try i)) ((s1 !i64-vec) (ps-commit s path i)) (e (ps-err s1)))
+               (if (fx= e 0) (let ((_a (say-acks i 1))) (ps-work (ps-care s1 i) path dir (fx+ i 1) n bad))
+                 (let ((_e (say-err i (str e)))) (ps-stay s1 path dir (fx+ i 1) n (fx+ bad 1))))))))
+  ;; pschema-close makes the last commit.
+  ;; As pg-stay, but the handle is closed as an application does it, with pschema-close.
+  (def- ps-stay ((s !i64-vec) (path str) (dir str) (i i64) (n i64) (bad i64)) -> i64 (!fs !fs-ro !try !io)
+    (let* ((_ (say-try i)) ((s1 !i64-vec) (ps-commit s path i)) (_a (if (fx= (ps-err s1) 0) (say-acks i 1) (say-err i "again"))) (_c (ps/pschema-close s1)))
+      (ps-work (ps-open path dir) path dir (fx+ i 1) n bad)))
+  (def- ps-val ((r (? dbt/DbRow)) (k i64)) -> i64
+    (if (null r) -1 (match (at (dbt/dbrow-vals r) 0) ((dbt/DbInt v) (if (equal (at (dbt/dbrow-vals r) 1) (dbt/DbText (ps-text k v))) v -2)) (_ -2))))
+  (def- ps-look ((s !i64-vec) (path str) (all (list i64)) (ks (list i64)) (i i64) (acc (list i64))) -> (list Seen) (!fs !fs-ro !try)
+    (cond ((not (fx= (ps-err s) 0)) (let* ((e (ps-err s)) (_ (ps/pschema-crash-close s))) (list (make-seen (cat "error " (str e)) nil 0))))
+          ((not (null ks))
+           (let* (((s1 !i64-vec) (ps/pschema-get s (car ks))) (r (if (fx= (i64-vec-ref s1 (ps/pschema-ix-found)) 1) (ps/pschema-cur-row s1 (car ks)) nil)))
+             (ps-look s1 path all (cdr ks) i (cons (ps-val r (car ks)) acc))))
+          (t (let ((seen (make-seen "" (reverse acc) (i64-vec-ref s (pg/pager-ix-rows)))))
+               (if (fx= i 0) (let ((_ (ps/pschema-crash-close s))) (list seen)) (cons seen (ps-look (ps-commit s path i) path all all 0 nil)))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; db.storage and WalDb: tables with an id, a number and a text
+  ;; ---------------------------------------------------------------------------
+
+  (type Body (fn (st/DbTxn) (res/Result (pair st/DbTxn bool) dbt/DbErr)))
+  (def- schema () -> dbt/TableSchema
+    (dbt/make-tableschema 1 "t" 1 "id" (list (dbt/make-coldef "id" 'i64 nil "") (dbt/make-coldef "v" 'i64 nil "") (dbt/make-coldef "s" 'str nil "")) nil 'full))
+  (def- text ((n i64) (s str)) -> str (if (fx>= (len s) n) (sub s 0 n) (text n (cat s s))))
+  (def- row ((k i64) (v i64) (n i64)) -> dbt/DbRow (dbt/make-dbrow k (vec (dbt/DbInt k) (dbt/DbInt v) (dbt/DbText (text n (cat "of " (str v) " "))))))
+  (def- why ((e dbt/DbErr)) -> str (dbt/db-err-msg e))
+  (def- snap-val ((s st/DbSnap) (k i64) (n i64)) -> i64
+    (match (st/db-snap-get s 1 k) ((res/Err _) -1)
+      ((res/Ok r) (match (at (dbt/dbrow-vals r) 1) ((dbt/DbInt v) (if (equal (dbt/dbrow-vals r) (dbt/dbrow-vals (row k v n))) v -2)) (_ -2)))))
+  (def- snap-vals ((s st/DbSnap) (ks (list i64)) (n i64) (acc (list i64))) -> (list i64)
+    (if (null ks) (reverse acc) (snap-vals s (cdr ks) n (cons (snap-val s (car ks) n) acc))))
+  (def- snap-seen ((s st/DbSnap) (ks (list i64)) (n i64)) -> Seen (make-seen "" (snap-vals s ks n nil) (st/db-snap-count s 1)))
+
+  (def- table-body () -> Body
+    (lambda ((x st/DbTxn)) -> (res/Result (pair st/DbTxn bool) dbt/DbErr)
+      (match (st/db-txn-create-table x (schema)) ((res/Ok y) (res/Ok (cons y t))) ((res/Err e) (res/Err e)))))
+  (def- body ((i i64)) -> Body
+    (lambda ((x st/DbTxn)) -> (res/Result (pair st/DbTxn bool) dbt/DbErr)
+      (match (txn-puts x (keys "disk" i) i) ((res/Ok y) (res/Ok (cons y t))) ((res/Err e) (res/Err e)))))
+  (def- txn-puts ((x st/DbTxn) (ks (list i64)) (i i64)) -> (res/Result st/DbTxn dbt/DbErr)
+    (if (null ks) (res/Ok x) (match (st/db-txn-put x 1 (row (car ks) i 20)) ((res/Err e) (res/Err e)) ((res/Ok y) (txn-puts y (cdr ks) i)))))
+
+  ;; Open the database, or make it when there is no MANIFEST; then make the table when it is not there.
+  (def- dk-open ((dir str)) -> (res/Result disk/DiskDb str) (!fs !fs-ro !try)
+    (match (if (null (sys-lstat (cat dir "/MANIFEST"))) (disk/disk-db-create dir "0123456789abcdef" (disk/DurableTier2Sync) 0 0)
+             (disk/disk-db-open-mode dir 0 0 (disk/DurableTier2Sync)))
+      ((res/Err e) (res/Err (why e)))
+      ((res/Ok d) (match (st/db-table-by-id (disk/diskdb-snap d) 1) ((res/Ok _) (res/Ok d))
+                    ((res/Err _) (match (disk/disk-db-exec-txn-checked d (table-body)) ((disk/DiskTxnOk d2 _) (res/Ok d2))
+                                   ((disk/DiskTxnErr d2 e) (progn (disk/disk-db-close d2) (res/Err (why e))))))))))
+  ;; Commit i, or the group of three from i on: the handle, and "" or the error.
+  (def- dk-commit ((d disk/DiskDb) (path str) (i i64)) -> (pair disk/DiskDb str) (!fs !fs-ro !try)
+    (if (fx= (group path) 1)
+      (match (disk/disk-db-exec-txn-checked d (body i)) ((disk/DiskTxnOk d2 _) (cons d2 "")) ((disk/DiskTxnErr d2 e) (cons d2 (cat "error: " (why e)))))
+      (match (disk/disk-db-exec-batch-checked d (list (body i) (body (fx+ i 1)) (body (fx+ i 2))))
+        ((disk/DiskTxnOk d2 _) (cons d2 "")) ((disk/DiskTxnErr d2 e) (cons d2 (cat "error: " (why e)))))))
+  (def- dk-again ((path str) (dir str) (i i64) (n i64) (bad i64)) -> i64 (!fs !fs-ro !try !io)
+    (if (fx> bad 5) 1
+      (match (dk-open dir) ((res/Err e) (progn (say (cat "closed " e)) (dk-again path dir i n (fx+ bad 1)))) ((res/Ok d) (dk-work d path dir i n bad)))))
+  (def- dk-work ((d disk/DiskDb) (path str) (dir str) (i i64) (n i64) (bad i64)) -> i64 (!fs !fs-ro !try !io)
+    (if (fx> i n) (progn (disk/disk-db-close d) 0)
+      (let* ((g (group path)) (_ (say-try (fx+ i (fx- g 1)))) (r (dk-commit d path i)))
+        (if (equal (cdr r) "") (progn (say-acks i g) (dk-care (car r) path dir (fx+ i g) n bad (fx< (fxmod i 7) g)))
+          (let* ((_e (say-err i (cdr r))) (j (fx+ i g)) (_t (say-try (fx+ j (fx- g 1)))) (r2 (dk-commit (car r) path j))
+                 (_a (if (equal (cdr r2) "") (say-acks j g) (say-err j "again"))) (_c (disk/disk-db-close (car r2))))
+            (dk-again path dir (fx+ j g) n (fx+ bad 1)))))))
+  (def- dk-care ((d disk/DiskDb) (path str) (dir str) (i i64) (n i64) (bad i64) (now bool)) -> i64 (!fs !fs-ro !try !io)
+    (if (not now) (dk-work d path dir i n bad)
+      (match (disk/disk-db-checkpoint d)
+        ((res/Err e) (progn (say (cat "checkpoint " (why e))) (dk-work d path dir i n bad)))
+        ((res/Ok d2) (if (disk/diskdb-fenced-p d2) (progn (say "checkpoint fenced") (disk/disk-db-close d2) (dk-again path dir i n (fx+ bad 1))) (dk-work d2 path dir i n bad))))))
+  (def- dk-look ((path str) (dir str) (ks (list i64)) (i i64)) -> (list Seen) (!fs !fs-ro !try)
+    (match (dk-open dir) ((res/Err e) (list (make-seen e nil 0)))
+      ((res/Ok d) (let* ((a (snap-seen (disk/diskdb-snap d) ks 20)) (r (dk-commit d path i)) (b (snap-seen (disk/diskdb-snap (car r)) ks 20)) (_ (disk/disk-db-close (car r))))
+                    (list a (if (equal (cdr r) "") b (make-seen (cdr r) nil 0)))))))
+
+  (def- wd-size ((path str)) -> i64 (if (equal path "waldb") 9000 20))
+  (def- wd-open ((dir str)) -> (res/Result wal/WalDb str) (!fs !fs-ro !try)
+    (match (if (null (sys-lstat (cat dir "/MANIFEST"))) (wal/wal-db-create dir "0123456789abcdef" (wal/WalSyncAlways) 0) (wal/wal-db-open dir (wal/WalSyncAlways) 0))
+      ((res/Err e) (res/Err (why e)))
+      ((res/Ok d) (match (st/db-table-by-id (wal/waldb-snap d) 1) ((res/Ok _) (res/Ok d))
+                    ((res/Err _) (match (wal/wal-db-create-table d (schema)) ((res/Ok d2) (res/Ok d2)) ((res/Err e) (progn (wal/wal-db-close d) (res/Err (why e))))))))))
+  (def- wd-commit ((d wal/WalDb) (path str) (i i64)) -> (pair wal/WalDb str) (!fs !fs-ro !try)
+    (match (wal/wal-db-put-row-checked d 1 (row i i (wd-size path)) nil) ((wal/WalDbOk d2) (cons d2 "")) ((wal/WalDbErr d2 e) (cons d2 (cat "error: " (why e))))))
+  (def- wd-again ((path str) (dir str) (i i64) (n i64) (bad i64)) -> i64 (!fs !fs-ro !try !io)
+    (if (fx> bad 5) 1
+      (match (wd-open dir) ((res/Err e) (progn (say (cat "closed " e)) (wd-again path dir i n (fx+ bad 1)))) ((res/Ok d) (wd-work d path dir i n bad)))))
+  (def- wd-work ((d wal/WalDb) (path str) (dir str) (i i64) (n i64) (bad i64)) -> i64 (!fs !fs-ro !try !io)
+    (if (fx> i n) (match (wal/wal-db-close d) ((res/Ok _) 0) ((res/Err _) (say-end 1)))
+      (let* ((_ (say-try i)) (r (wd-commit d path i)))
+        (cond ((not (equal (cdr r) ""))
+               (let* ((_e (say-err i (cdr r))) (_t (say-try (fx+ i 1))) (r2 (wd-commit (car r) path (fx+ i 1)))
+                      (_a (if (equal (cdr r2) "") (say-acks (fx+ i 1) 1) (say-err (fx+ i 1) "again"))) (_c (wal/wal-db-close (car r2))))
+                 (wd-again path dir (fx+ i 2) n (fx+ bad 1))))
+              ((progn (say-acks i 1) (not (fx= (fxmod i 7) 0))) (wd-work (car r) path dir (fx+ i 1) n bad))
+              (t (match (wal/wal-db-checkpoint-checked (car r)) ((wal/WalDbOk d2) (wd-work d2 path dir (fx+ i 1) n bad))
+                   ((wal/WalDbErr d2 e) (progn (say (cat "checkpoint " (why e))) (wal/wal-db-close d2) (wd-again path dir (fx+ i 1) n (fx+ bad 1))))))))))
+  (def- wd-look ((path str) (dir str) (ks (list i64)) (i i64)) -> (list Seen) (!fs !fs-ro !try)
+    (match (wd-open dir) ((res/Err e) (list (make-seen e nil 0)))
+      ((res/Ok d) (let* ((n (wd-size path)) (a (snap-seen (wal/waldb-snap d) ks n)) (r (wd-commit d path i)) (b (snap-seen (wal/waldb-snap (car r)) ks n)) (c (match (wal/wal-db-close (car r)) ((res/Ok _) "") ((res/Err e) (cat "close: " (why e))))))
+                    (list a (cond ((not (equal (cdr r) "")) (make-seen (cdr r) nil 0)) ((equal c "") b) (t (make-seen c nil 0))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; db.wal_fast: errors raise, and the state of the handle is lost with them
+  ;; ---------------------------------------------------------------------------
+
+  (def- fast-mode ((path str)) -> wf/WalFastMode (if (equal path "fast") (wf/FastSync) (wf/FastBuffered)))
+  ;; Open the log, or make it when there is no file. A log that is refused is not replaced.
+  (def- fast-open ((path str) (dir str)) -> (? wf/WalFastLog) (!fs !fs-ro !try)
+    (if (null (sys-lstat (cat dir "/fast.adbw"))) (wf/wal-fast-create dir (FAST-SLOTS) (fast-mode path)) (wf/wal-fast-open dir (FAST-SLOTS) (fast-mode path))))
+  ;; The second of the three values of a row; the third is -1 - i.
+  (def- fast-b ((k i64) (i i64)) -> i64 (fx+ (fx* k 1000003) i))
+  (def- fast-puts ((log wf/WalFastLog) (buf !u8-vec) (ks (list i64)) (i i64)) -> !u8-vec (!fs !fs-ro)
+    (if (null ks) buf (fast-puts log (wf/wal-fast-put log buf (car ks) i (fast-b (car ks) i) (fx- -1 i)) (cdr ks) i)))
+  (def- fast-commit ((log wf/WalFastLog) (buf !u8-vec) (path str) (i i64)) -> !u8-vec (!fs !fs-ro)
+    (let (((b !u8-vec) (fast-puts log buf (keys path i) i))) (if (equal path "fast") b (wf/wal-fast-flush log b t))))
+  (def- fast-loop ((log wf/WalFastLog) (buf !u8-vec) (path str) (i i64) (n i64)) -> i64 (!fs !fs-ro !try !io)
+    (if (fx> i n) (say-end (wf/wal-fast-close log buf))
+      (let* ((_ (say-try i)) ((b !u8-vec) (fast-commit log buf path i)) (_a (say-acks i 1)))
+        (if (not (fx= (fxmod i 7) 0)) (fast-loop log b path (fx+ i 1) n)
+          (let ((l2 (wf/wal-fast-checkpoint log b))) (if (null l2) (error "checkpoint failed") (fast-loop l2 (wf/wal-fast-state l2) path (fx+ i 1) n)))))))
+  (def- fast-last ((log wf/WalFastLog) (buf &u8-vec)) -> i64 (!fs !fs-ro) (bind (ok v _b _c) (wf/wal-fast-get log buf (FAST-COMMON)) (if ok v 0)))
+  ;; Go on behind the last commit in the log.
+  (def- fast-start ((log wf/WalFastLog) (buf !u8-vec) (path str) (n i64)) -> i64 (!fs !fs-ro !try !io)
+    (let ((i (fx+ 1 (fast-last log buf)))) (fast-loop log buf path i n)))
+  (def- fast-work ((path str) (dir str) (n i64) (bad i64)) -> i64 (!fs !fs-ro !try !io)
+    (let ((l (if (fx> bad 5) nil (fast-open path dir))))
+      (cond ((fx> bad 5) 1) ((null l) (progn (say "closed") (fast-work path dir n (fx+ bad 1))))
+            (t (match (res/from-try (xa-try (lambda () -> i64 (fast-start l (wf/wal-fast-state l) path n)))) ((res/Ok v) v)
+                 ((res/Err e) (progn (say (cat "failed " e)) (fast-stay l path n) (wf/wal-fast-abort l) (fast-work path dir n (fx+ bad 1)))))))))
+  ;; One commit on a log that has raised. It must raise again.
+  (def- fast-stay ((l wf/WalFastLog) (path str) (n i64)) -> bool (!fs !fs-ro !try !io)
+    (let ((_ (say-try n)))
+      (match (res/from-try (xa-try (lambda () -> i64 (let (((b !u8-vec) (fast-commit l (wf/wal-fast-state l) path n))) (len b)))))
+        ((res/Ok _) (say-acks n 1)) ((res/Err _) (say "failed again")))))
+  (def- fast-vals ((log wf/WalFastLog) (buf &u8-vec) (ks (list i64)) (acc (list i64))) -> (list i64) (!fs !fs-ro)
+    (if (null ks) (reverse acc) (fast-vals log buf (cdr ks) (cons (bind (ok v b c) (wf/wal-fast-get log buf (car ks)) (cond ((not ok) -1) ((and (fx= b (fast-b (car ks) v)) (fx= c (fx- -1 v))) v) (t -2))) acc))))
+  (def- fast-rows ((log wf/WalFastLog) (buf &u8-vec) (k i64) (n i64)) -> i64 (!fs !fs-ro)
+    (if (fx>= k (FAST-SLOTS)) n (fast-rows log buf (fx+ k 1) (bind (ok _v _b _c) (wf/wal-fast-get log buf k) (if ok (fx+ n 1) n)))))
+  (def- fast-seen ((log wf/WalFastLog) (buf &u8-vec) (ks (list i64))) -> Seen (!fs !fs-ro) (make-seen "" (fast-vals log buf ks nil) (fast-rows log buf 0 0)))
+  (def- fast-look ((path str) (dir str) (ks (list i64)) (i i64)) -> (list Seen) (!fs !fs-ro !try)
+    (let ((l (fast-open path dir)))
+      (if (null l) (list (make-seen "does not open" nil 0))
+        (let* (((b !u8-vec) (wf/wal-fast-state l)) (x (fast-seen l b ks)) ((b2 !u8-vec) (fast-commit l b path i)) (y (fast-seen l b2 ks)) (_ (wf/wal-fast-close l b2)))
+          (list x y)))))
+
+  ;; ---------------------------------------------------------------------------
+
+  ;; Commits 1..n of path in the empty folder dir.
+  (def work ((path str) (dir str) (n i64)) -> i64 (!fs !fs-ro !try !io)
+    (cond ((pager? path) (pg-work (pg-open path dir) path dir 1 n 0))
+          ((or (equal path "schema") (equal path "schema-evict")) (ps-work (ps-open path dir) path dir 1 n 0))
+          ((disk? path) (dk-again path dir 1 n 0))
+          ((fast? path) (fast-work path dir n 0))
+          (t (wd-again path dir 1 n 0))))
+
+  ;; Open the store in dir as the application does, which makes a new one where there is none. Read the rows ks, commit i
+  ;; (or the group from i on) and read them again: one or two results. An error that raises is a result too.
+  (def look ((path str) (dir str) (ks (list i64)) (i i64)) -> (list Seen) (!fs !fs-ro !try)
+    (match (res/from-try (xa-try (lambda () -> (list Seen)
+                                   (cond ((pager? path) (pg-look (pg-open path dir) path ks ks i nil)) ((or (equal path "schema") (equal path "schema-evict")) (ps-look (ps-open path dir) path ks ks i nil))
+                                         ((disk? path) (dk-look path dir ks i)) ((fast? path) (fast-look path dir ks i)) (t (wd-look path dir ks i))))))
+      ((res/Ok r) r) ((res/Err e) (list (make-seen (cat "raised " e) nil 0))))))

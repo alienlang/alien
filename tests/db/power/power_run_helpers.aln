@@ -1,0 +1,835 @@
+;;; tests/db/power/power_run_helpers.aln -- Acknowledged commits after a power failure, for twelve ways into lib/db.
+;;; power_fail_test.aln runs this, and power_fail_acr_test.aln runs it with the actor runtime.
+;;;
+;;; Each way does 15 commits, with a checkpoint after every seventh, under strace. From the recorded calls power_disk_helpers
+;;; builds the files as a disk may hold them when the power fails, power_work_helpers opens the store on them, and it must open,
+;;; show every acknowledged commit and nothing that was never written, and take one more commit. Three parts for each way:
+;;; - power: the power fails before each sync and after each acknowledged commit. Of what is not synced there is nothing, only
+;;;   the new length of the files, all, or a part: the last write, whole files, 4 KB blocks, 512-byte sectors, or 16-byte
+;;;   pieces of the meta pages of pager.db.
+;;; - a failed sync: every fdatasync and fsync of the run fails once with EIO. The program has to get an error before its next
+;;;   acknowledged commit. It tries one more commit on the same handle, opens the store again and goes on. Then the power
+;;;   fails: before each sync up to the next acknowledged commit, so while
+;;;   the open is at work (nothing, lengths, all or parts of what is not synced), and after each
+;;;   later acknowledged commit and at the end (nothing, lengths or all). The pages of the failed sync count as clean and not
+;;;   written, as ext4 and XFS document it. This is a model: no device failed here.
+;;; - an open: every write, sync, cut and rename in the store fails once while a store with a log is opened and gets one more
+;;;   commit. That has to be reported or made up for, and the next open has to find everything, also after a power failure.
+;;;
+;;; CASES is closed, and says what is lost, not only that something is. A call that is not in it fails the test, and so does an
+;;; entry without such a call, another loss than the known one, and a loss that is gone (a repair: write ""). A failure prints
+;;; a command that repeats its state. The seed is fixed; "seed N" runs others, "events PATH CALL NUMBER" shows a run, and
+;;; "deep" (minutes, not in the suite) lets a second sync fail too.
+;;; It needs strace and fails without it. About 12 s with 4 jobs in /dev/shm; without /dev/shm it uses TMPDIR, where the real
+;;; syncs of a disk can take longer than the limit of a part (100 s).
+;;;
+;;; NOT COVERED: db.pager and db.pager_schema with sync other than 1 or without a log (pager-nowal), db.storage in tier 1, the
+;;; buffered modes of WalDb and of wal_fast except up to a flush with sync, writes that wal_fast still holds when it is closed,
+;;; two processes, io_uring (it is switched off for the recording), real devices.
+;;;
+;;; Faults that were planted in lib/db, one at a time. Each fails the test:
+;;; - db.pager: no sync of the log at a commit, or its result ignored; a short write of the log taken as good; a page written
+;;;   before its log record (only pager-evict shows it); the log emptied before the meta page is written; the result of the
+;;;   sync of the pages, of the meta page or of the folder ignored at a checkpoint; a wrong row count in the replay.
+;;; - db.pager_schema and db.pager_vacuum: heap.dat not synced before the log, or its result ignored; schema.aps or
+;;;   pager.db.vac not synced.
+;;; - db.storage: no sync at a commit or at a batch, or its result ignored; no fence after an error (the commit after the error
+;;;   shows it); no sync of the folder at a checkpoint, or its result ignored.
+;;; - WalDb: no sync at a commit; no sync of the folder at a checkpoint, or its result ignored.
+;;; - db.wal_fast: no sync, or its result ignored; no sync of the new log or of the folder at a checkpoint, or its result
+;;;   ignored; the log deleted after a failed sync of the folder; no checksum test; a value that is lost in the replay.
+;;; Not noticed: pager-vacuum without its own sync of the folder. It loses nothing, because the open that follows it syncs the
+;;; folder before the next commit. Weak: a missing fence in WalDb or in a flush of wal_fast shows only while the file stays open,
+;;; and only because a known loss goes away: the next commit writes over the lost page.
+
+(module power_run_helpers
+  (import power_disk_helpers :as d)
+  (import power_work_helpers :as w)
+  (import db.wal :as wal)
+  (import result :as res)
+  (import sh :as sh)
+  (import str :as s)
+  (export cli)
+
+  (def- COMMITS () -> i64 15)
+  (def- FIXED-SEED () -> i64 20261228)
+
+  ;; One case: the path; "power" for the states of a run without a failed sync, a call and the file whose sync fails once, or
+  ;; "an open" and the call that fails; what is lost or wrong, in the words of what-of ("" for nothing); then the reason, and
+  ;; what brings the case back.
+  (type Case (tuple str str str str))
+  (def- PAGES () -> str "after a failed sync of pager.db, replay-page of db.pager skips the pages that it reads from memory, and the log is emptied. Back when it writes them again")
+  (def- HEAP () -> str "pschema-close commits the index of rows that did not reach heap.dat, after an error and when its own sync fails. Back when it drops them")
+  (def- LATE () -> str "a full pool or log buffer lets the pager write and sync log records in the middle of a transaction, before heap.dat is synced. A row of an acknowledged commit that it writes over is lost. Back when heap.dat is synced before the log")
+  (def- LOG () -> str "the next open reads the lost part of the log from memory and appends behind the hole. Back when the open writes the log again")
+  (def- LOG-CUT () -> str "recovery writes pages for records of the log that it reads only from memory. A second power failure then leaves the pages of half a commit. Back when it writes the log again first")
+  (def- ABOVE () -> str "the open ignores it: a new store could lose its own folder. The states here take that folder as synced. Back when it is an error for a new folder")
+  (def- NAMES () -> str "after a failed sync of the folder the next open does not sync it again. Back when it does")
+  (def- FIRST-OPEN () -> str "a power failure inside the first open leaves a pager.db that is neither blank nor valid, and it never opens again. No row is lost. Back when it is made anew")
+  (def- EARLY () -> str "the causes of the same path further on, and for db.pager also a first open that the power cut. Nothing is acknowledged yet. Back with those")
+  (def- NEW-EPOCH () -> str "not a loss: when a file can not be made durable again, the open goes on in a new epoch, which needs nothing from it")
+  (def- BY-DESIGN () -> str "not a fault: section 4.2 of alien-db-design.md, a frame with a bad checksum behind the synced end is for the operator")
+
+  (def- CASES () -> (list Case)
+    (list (vec "schema-evict" "a failed sync, then a cut before the first acknowledged commit" "4 NOT OPENED: error 27, 182 wrong row count #92560e0039e8" (EARLY))
+          (vec "schema-evict" "an open, fdatasync" "4: 3 wrong row count #55522d15e569" (LOG-CUT))
+          (vec "schema-evict" "an open, fsync" "" "") (vec "schema-evict" "an open, ftruncate" "" "")
+          (vec "schema-evict" "an open, pwrite64" "2: 3 wrong row count #55522d15e569" (LOG-CUT))
+          (vec "schema-evict" "fdatasync heap.dat" (cat "1: 42 wrong row count #7d32028630dd; 2: 39 wrong row count #2d927231f695; 3: 36 wrong row count #c825fbd482b5; "
+             "4: 33 wrong row count #d35e452297b8; 5: 30 wrong row count #33b7cd7b093b; 6: 27 wrong row count #778b211f2fd9; "
+             "7: 24 wrong row count #db6ae471d35d; 9: 21 wrong row count #7e21297fa7e1; 10: 18 wrong row count #91f2a2e17037; "
+             "11: 15 wrong row count #775a431fb3df; 12: 12 wrong row count #0bacb2b443c4; 13: 9 wrong row count #858ccbd1725b; "
+             "14: 6 wrong row count #6d566c848694; 15: 3 common row lost #7ade4b632a10; 17: 3 common row lost #0f0195399055") (LATE))
+          (vec "schema-evict" "fdatasync heap.dat, then a cut before the next acknowledged commit" (cat "1: 161 common row lost, 5 wrong row count #29e4319b0eb7; 2: 160 common row lost, 6 wrong row count #86a7ed19d292; "
+             "3: 160 common row lost, 4 wrong row count #1d9af988e99a; 4: 160 common row lost, 3 wrong row count #6b48732f6b3f; "
+             "5: 161 common row lost, 5 wrong row count #f7a5a8812a85; 6: 164 common row lost, 3 wrong row count #803e418fa6d4; "
+             "8: 161 common row lost, 3 wrong row count #f8a44065d721; 9: 162 common row lost, 3 wrong row count #a6ad0802e81f; "
+             "10: 159 common row lost, 5 wrong row count #6746aac96478; 11: 153 common row lost, 28 wrong row count #9878687c0069; "
+             "12: 154 common row lost, 28 wrong row count #64c0292666bf; 13: 156 common row lost, 76 wrong row count #94e55dd54c8f; "
+             "14: 198 common row lost #b1235842e2ba; 16: 184 common row lost #a547e220c6f9") (LATE))
+          (vec "schema-evict" "fdatasync pager.db" "7: 3 lose 8-14 (21) #cd40679ebbe4; 13: 3 wrong row count #c37b31d045a5" (PAGES))
+          (vec "schema-evict" "fdatasync pager.db, then a cut before the next acknowledged commit" (cat "1: 57 NOT OPENED: error 27 #2200a8522af9; 3: 64 lose 8-14 (448) #064459a0c3b6; 9: 65 wrong row count #ce7e8c13bb91") (LOG-CUT))
+          (vec "schema-evict" "fdatasync pager.db.vac" "" "")
+          (vec "schema-evict" "fdatasync pager.db.vac, then a cut before the next acknowledged commit" "1: 10 common row lost, 6 wrong row count #1a50413ba5ad" (LATE))
+          (vec "schema-evict" "fdatasync pager.wal" "" "")
+          (vec "schema-evict" "fdatasync pager.wal, then a cut before the next acknowledged commit" (cat "1: 11 lose 1 (11) #72e2d95726eb; 2: 16 wrong row count #b01a2b0db789; "
+             "3: 1 lose 1-3 (3), 13 NOT OPENED: error 27, 1 wrong row count #e83ea5dfd042; "
+             "4: 2 lose 1-4 (8), 14 wrong row count #e1585395c534; 5: 4 lose 1-5 (20), 11 NOT OPENED: error 27 #648467752a75; "
+             "6: 5 lose 1-6 (30), 13 wrong row count #7ec71e693a8c; 8: 3 lose 1-7 (21), 16 NOT OPENED: error 27 #94ae3e58ae54; "
+             "9: 4 lose 1-8 (32), 15 wrong row count #a02330d972c1; 10: 1 lose 1-9 (9), 19 NOT OPENED: error 27 #3c1bf42011a3; "
+             "11: 6 lose 1-10 (60), 14 wrong row count #347494d172ba; 12: 2 lose 1-11 (22), 10 NOT OPENED: error 27 #0784d22d1a2c; "
+             "13: 6 lose 1-12 (72), 9 common row lost, 17 wrong row count #95e06d067e96; "
+             "14: 7 lose 1-13 (84), 30 common row lost, 19 wrong row count #7bc3b750d1d8; "
+             "15: 3 lose 1-13 (39), 17 NOT OPENED: error 27 #1ee50f8bec61; "
+             "19: 4 NOT OPENED: error 27, 20 wrong row count #cf30c44c0690") (LOG-CUT))
+          (vec "schema-evict" "fdatasync schema.aps.tmp" "" "") (vec "schema-evict" "fsync ." "" "")
+          (vec "schema-evict" "fsync ., then a cut before the next acknowledged commit" "" "")
+          (vec "schema-evict" "fsync above" "a failed sync is not reported" (ABOVE))
+          (vec "schema-evict" "fsync above, then a cut before the next acknowledged commit" "" "")
+          (vec "schema-evict" "power" "6 common row lost, 4 wrong row count #c505701fcf42" (LATE))
+          (vec "schema-evict" "power, before the first commit" "4 NOT OPENED: error 27 #c0c4dc194b4a" (FIRST-OPEN))
+          (vec "schema" "a failed sync, then a cut before the first acknowledged commit" "4 NOT OPENED: error 27, 182 wrong row count #adcce6ea3cf3" (EARLY))
+          (vec "schema" "an open, fdatasync" "4: 3 lose 3-4 (6) #af05f4a60477" (LOG-CUT))
+          (vec "schema" "an open, fsync" "" "") (vec "schema" "an open, ftruncate" "" "")
+          (vec "schema" "an open, pwrite64" "2: 3 lose 3-4 (6) #af05f4a60477" (LOG-CUT))
+          (vec "schema" "fdatasync heap.dat" (cat "1: 42 wrong row count #6932a379143f; 2: 39 wrong row count #a1d3e819eda3; 3: 36 wrong row count #ec3d631f39a0; "
+             "4: 33 wrong row count #4b9e9936b8ef; 5: 30 wrong row count #fbaac7e23f51; 6: 27 wrong row count #103a2c8059ef; "
+             "7: 24 wrong row count #0a1870ad8687; 9: 21 wrong row count #372bd81a8186; 10: 18 wrong row count #af868f692efc; "
+             "11: 15 wrong row count #3be38c7e1850; 12: 12 wrong row count #9d5130d65c13; 13: 9 wrong row count #9a5b7ee12828; "
+             "14: 6 wrong row count #3a524449c7dd; 15: 3 common row lost #3b62dc7d63b9; 17: 3 common row lost #11d65d1a9376") (HEAP))
+          (vec "schema" "fdatasync heap.dat, then a cut before the next acknowledged commit" (cat "1: 162 common row lost, 4 wrong row count #0bc5af511c6b; 2: 160 common row lost, 7 wrong row count #70c6b4d2a7e0; "
+             "3: 160 common row lost, 4 wrong row count #eff8df575fa2; 4: 164 common row lost, 5 wrong row count #cb7178378b93; "
+             "5: 166 common row lost, 4 wrong row count #717e0a6ffc46; 6: 162 common row lost, 3 wrong row count #8475f18c5898; "
+             "8: 159 common row lost, 6 wrong row count #9590e57f2802; 9: 160 common row lost, 7 wrong row count #296ae0d41af7; "
+             "10: 161 common row lost, 5 wrong row count #b96aec0db026; 11: 160 common row lost, 6 wrong row count #a4957fa5a930; "
+             "12: 160 common row lost, 4 wrong row count #24b00e0ae8f3; 13: 160 common row lost, 57 wrong row count #bea4b3b70ee7; "
+             "14: 186 common row lost #263d19036d7d; 16: 187 common row lost #126d6ab50622") (HEAP))
+          (vec "schema" "fdatasync pager.db" "7: 3 lose 8-14 (21) #1257dc1466ac; 13: 3 wrong row count #b1a414131555" (PAGES))
+          (vec "schema" "fdatasync pager.db, then a cut before the next acknowledged commit" (cat "1: 55 NOT OPENED: error 27 #b9c0b54d35d0; 3: 64 lose 8-14 (448) #6ca263536b64; 9: 65 wrong row count #3e8d71678b18") (LOG-CUT))
+          (vec "schema" "fdatasync pager.db.vac" "" "")
+          (vec "schema" "fdatasync pager.db.vac, then a cut before the next acknowledged commit" "" "")
+          (vec "schema" "fdatasync pager.wal" "" "")
+          (vec "schema" "fdatasync pager.wal, then a cut before the next acknowledged commit" (cat "1: 13 wrong row count #16e3093c4d9a; 2: 15 wrong row count #748d22aeed07; 3: 8 wrong row count #bd09dc734a72; "
+             "4: 11 lose 3-4 (22) #ba6d1404ee89; 5: 8 wrong row count #219104427453; "
+             "6: 3 lose 3-4 (6), 12 wrong row count #114c6dd97b72; "
+             "8: 3 lose 4 (3), 4 NOT OPENED: error 27, 9 wrong row count #81f2bb8bf992; 9: 22 NOT OPENED: error 27 #1f51b2543fc2; "
+             "10: 13 wrong row count #9b7d7d9c57f0; 11: 6 lose 7-8 (12), 15 wrong row count #a17f72d81ade; "
+             "12: 3 lose 8 (3), 11 wrong row count #a1654c1b0a0a; 13: 2 lose 8-9,11-12 (8), 16 NOT OPENED: error 27 #2db08187c148; "
+             "14: 21 wrong row count #aaa1c899b9a4; 18: 3 lose 11 (3), 4 NOT OPENED: error 27, 15 wrong row count #31ad42277baf") (LOG-CUT))
+          (vec "schema" "fdatasync schema.aps.tmp" "" "") (vec "schema" "fsync ." "" "")
+          (vec "schema" "fsync ., then a cut before the next acknowledged commit" "" "")
+          (vec "schema" "fsync above" "a failed sync is not reported" (ABOVE))
+          (vec "schema" "fsync above, then a cut before the next acknowledged commit" "" "") (vec "schema" "power" "" "")
+          (vec "schema" "power, before the first commit" "4 NOT OPENED: error 27 #c0c4dc194b4a" (FIRST-OPEN))
+          (vec "pager-evict" "a failed sync, then a cut before the first acknowledged commit" "4 NOT OPENED: error 2, 16 wrong row count #f177fc6d54a3" (EARLY))
+          (vec "pager-evict" "an open, fdatasync" "4: 3 wrong row count #0db625648bb8" (LOG-CUT))
+          (vec "pager-evict" "an open, fsync" "" "") (vec "pager-evict" "an open, ftruncate" "" "")
+          (vec "pager-evict" "an open, pwrite64" "2: 3 wrong row count #0db625648bb8" (LOG-CUT))
+          (vec "pager-evict" "fdatasync pager.db" "7: 3 lose 8-14 (21) #88b65c32676f" (PAGES))
+          (vec "pager-evict" "fdatasync pager.db, then a cut before the next acknowledged commit" "1: 37 NOT OPENED: error 2 #621e70b6c34d; 3: 63 lose 8-14 (441) #d1d387f3230a" (LOG-CUT))
+          (vec "pager-evict" "fdatasync pager.wal" "" "")
+          (vec "pager-evict" "fdatasync pager.wal, then a cut before the next acknowledged commit" (cat "1: 17 lose 1 (17) #5d81972544a0; 2: 1 lose 1-2 (2), 17 NOT OPENED: error 6 #3d0713907189; "
+             "3: 2 lose 1-3 (6), 14 NOT OPENED: error 6 #556fb9a84c83; 4: 7 lose 1-4 (28), 11 wrong row count #7a14edd29a21; "
+             "5: 3 lose 1-5 (15), 12 NOT OPENED: error 6 #715bac8ba296; 6: 3 lose 1-6 (18), 10 NOT OPENED: error 6 #5e8ee5e6e2f6; "
+             "8: 4 lose 1-7 (28), 4 NOT OPENED: error 2, 15 wrong row count #b4c1fd33dabc; "
+             "9: 4 lose 1-8 (32), 6 wrong row count #3d8a558ed0ce; 10: 12 NOT OPENED: error 6 #ad4f6bfdeaa5; "
+             "11: 7 lose 1-9 (59), 13 wrong row count #f9147004b38f; 12: 1 lose 1-9 (9), 19 NOT OPENED: error 6 #5161f11c15bf; "
+             "13: 2 lose 1-10 (13), 12 NOT OPENED: error 6 #bc4b3e719d82; 14: 6 lose 1-10 (60), 9 wrong row count #7339873c8537; "
+             "15: 1 lose 1-11 (11), 6 NOT OPENED: error 6, 3 wrong row count #a1813e3f4438; "
+             "16: 3 lose 1-11 (33), 9 NOT OPENED: error 6 #cfe726f88e5a; 17: 5 lose 3-7 (25), 14 wrong row count #3bc35a8843e7; "
+             "18: 3 lose 1-12 (36), 12 NOT OPENED: error 6 #7ca281e1d91f; 19: 15 wrong row count #2422c9d7ccfb; "
+             "20: 4 lose 1-13 (28), 16 wrong row count #eb6816ca640d; 21: 4 lose 1-13 (52), 14 wrong row count #502b32bea6ae; "
+             "23: 4 lose 1-14 (55), 4 NOT OPENED: error 2, 10 wrong row count #c2d8bbca57bd; "
+             "24: 2 lose 1-14 (28), 4 NOT OPENED: error 2, 14 wrong row count #21b75cc25272") (LOG-CUT))
+          (vec "pager-evict" "fsync ." "" "") (vec "pager-evict" "fsync ., then a cut before the next acknowledged commit" "" "")
+          (vec "pager-evict" "fsync above" "a failed sync is not reported" (ABOVE))
+          (vec "pager-evict" "power" "" "")
+          (vec "pager-evict" "power, before the first commit" "4 NOT OPENED: error 2 #5fa137c52f9d" (FIRST-OPEN))
+          (vec "pager" "a failed sync, then a cut before the first acknowledged commit" "3 NOT OPENED: error 2, 17 wrong row count #9398410bcb28" (EARLY))
+          (vec "pager" "an open, fdatasync" "4: 3 lose 2,4 (6) #681ce7a31c0b" (LOG-CUT))
+          (vec "pager" "an open, fsync" "" "") (vec "pager" "an open, ftruncate" "" "")
+          (vec "pager" "an open, pwrite64" "2: 3 lose 2,4 (6) #681ce7a31c0b" (LOG-CUT))
+          (vec "pager" "fdatasync pager.db" "7: 3 lose 8-14 (21) #96a3abd2f324" (PAGES))
+          (vec "pager" "fdatasync pager.db, then a cut before the next acknowledged commit" "1: 38 NOT OPENED: error 2 #5adceb7b3030; 3: 63 lose 8-14 (441) #cc051d2044d5" (LOG-CUT))
+          (vec "pager" "fdatasync pager.wal" "" "")
+          (vec "pager" "fdatasync pager.wal, then a cut before the next acknowledged commit" (cat "1: 16 wrong row count #b98a5cf1e52d; 2: 13 wrong row count #8c58e7631e72; 3: 9 wrong row count #e190567763c2; "
+             "4: 13 lose 2,4 (26) #66107a5d5667; 5: 14 wrong row count #090ecfeda1ec; 6: 13 wrong row count #2ce564977c66; "
+             "8: 3 lose 4 (3), 4 NOT OPENED: error 2, 18 wrong row count #1c2d656379d6; 9: 14 NOT OPENED: error 6 #e6935978d86c; "
+             "10: 5 lose 4,7 (10), 17 wrong row count #783ea1fd72a3; 11: 15 wrong row count #1eec9491ffe5; "
+             "12: 6 lose 7,9 (10), 8 wrong row count #d4492d012e7c; 13: 21 NOT OPENED: error 6 #d659bb8257bc; "
+             "14: 6 lose 1,7,9-10 (18), 15 wrong row count #fd16096d23b5; "
+             "16: 3 lose 7 (3), 4 NOT OPENED: error 2, 11 wrong row count #97a889b16f58") (LOG-CUT))
+          (vec "pager" "fsync ." "" "") (vec "pager" "fsync ., then a cut before the next acknowledged commit" "" "")
+          (vec "pager" "fsync above" "a failed sync is not reported" (ABOVE))
+          (vec "pager" "power" "" "")
+          (vec "pager" "power, before the first commit" "4 NOT OPENED: error 2 #5fa137c52f9d" (FIRST-OPEN))
+          (vec "pager-wb" "a failed sync, then a cut before the first acknowledged commit" "3 NOT OPENED: error 4 #17606e7f8035" (EARLY))
+          (vec "pager-wb" "an open, fdatasync" "3: 3 NOT OPENED: error 4 #0ccb8389b1ad; 4: 3 NOT OPENED: error 4 #2c7687c87c6d" (LOG-CUT))
+          (vec "pager-wb" "an open, fsync" "" "") (vec "pager-wb" "an open, ftruncate" "" "")
+          (vec "pager-wb" "an open, pwrite64" "2: 3 NOT OPENED: error 4 #62600a91d75a; 3: 3 NOT OPENED: error 4 #2c7687c87c6d" (LOG-CUT))
+          (vec "pager-wb" "fdatasync pager.db" "5: 15 NOT OPENED: error 2 #ef26d1ef2489; 7: 3 lose 8-14 (21) #72d8ba365bfd" (PAGES))
+          (vec "pager-wb" "fdatasync pager.db, then a cut before the next acknowledged commit" "1: 41 NOT OPENED: error 2 #d7078ad448a7; 3: 63 lose 8-14 (441) #bb7fbc902607" (LOG-CUT))
+          (vec "pager-wb" "fdatasync pager.wal" "" "")
+          (vec "pager-wb" "fdatasync pager.wal, then a cut before the next acknowledged commit" (cat "1: 30 NOT OPENED: error 4 #f838cbf64f3f; 2: 1 NOT OPENED: error 4 #c37c24bdae39; "
+             "3: 27 NOT OPENED: error 4 #5a246bbe0f5c; 4: 28 NOT OPENED: error 4 #0b73014c5118; "
+             "5: 1 NOT OPENED: error 4 #cbcf935bb12f; 6: 26 NOT OPENED: error 4 #f0c3d1d6cbe4; "
+             "7: 4 NOT OPENED: error 2, 16 wrong row count #99e9bda65dd1; 10: 24 NOT OPENED: error 4 #14053ff64326; "
+             "12: 23 NOT OPENED: error 4 #69f15e0d257f; 13: 25 NOT OPENED: error 4 #340b81e0eeba; "
+             "15: 29 NOT OPENED: error 4 #736ace036900; "
+             "16: 2 lose 1-2,4-5,7 (8), 4 NOT OPENED: error 2, 16 NOT OPENED: error 6 #52a7c6927c4c") (LOG-CUT))
+          (vec "pager-wb" "fsync ." "" "") (vec "pager-wb" "fsync ., then a cut before the next acknowledged commit" "" "")
+          (vec "pager-wb" "fsync above" "a failed sync is not reported" (ABOVE))
+          (vec "pager-wb" "power" "" "")
+          (vec "pager-wb" "power, before the first commit" "4 NOT OPENED: error 2 #5fa137c52f9d" (FIRST-OPEN))
+          (vec "vacuum" "a failed sync, then a cut before the first acknowledged commit" "3 NOT OPENED: error 2, 17 wrong row count #9398410bcb28" (EARLY))
+          (vec "vacuum" "an open, fdatasync" "4: 3 lose 2,4 (6) #681ce7a31c0b" (LOG-CUT))
+          (vec "vacuum" "an open, fsync" "" "") (vec "vacuum" "an open, ftruncate" "" "")
+          (vec "vacuum" "an open, pwrite64" "2: 3 lose 2,4 (6) #681ce7a31c0b" (LOG-CUT))
+          (vec "vacuum" "fdatasync pager.db" "7: 3 lose 8-14 (21) #96a3abd2f324" (PAGES))
+          (vec "vacuum" "fdatasync pager.db, then a cut before the next acknowledged commit" "1: 38 NOT OPENED: error 2 #5adceb7b3030; 3: 63 lose 8-14 (441) #cc051d2044d5" (LOG-CUT))
+          (vec "vacuum" "fdatasync pager.db.vac" "" "")
+          (vec "vacuum" "fdatasync pager.db.vac, then a cut before the next acknowledged commit" "" "")
+          (vec "vacuum" "fdatasync pager.wal" "" "")
+          (vec "vacuum" "fdatasync pager.wal, then a cut before the next acknowledged commit" (cat "1: 16 wrong row count #b98a5cf1e52d; 2: 13 wrong row count #8c58e7631e72; 3: 9 wrong row count #e190567763c2; "
+             "4: 13 lose 2,4 (26) #66107a5d5667; 5: 14 wrong row count #090ecfeda1ec; 6: 13 wrong row count #2ce564977c66; "
+             "8: 3 lose 4 (3), 4 NOT OPENED: error 2, 18 wrong row count #1c2d656379d6; 9: 14 NOT OPENED: error 6 #e6935978d86c; "
+             "10: 5 lose 4,7 (10), 17 wrong row count #783ea1fd72a3; 11: 15 wrong row count #1eec9491ffe5; "
+             "12: 6 lose 7,9 (10), 8 wrong row count #d4492d012e7c; 13: 21 NOT OPENED: error 6 #d659bb8257bc; "
+             "14: 6 lose 1,7,9-10 (18), 15 wrong row count #fd16096d23b5; "
+             "17: 2 lose 4 (2), 4 NOT OPENED: error 2, 15 wrong row count #0c076d7a77d4") (LOG-CUT))
+          (vec "vacuum" "fsync ." "" "") (vec "vacuum" "fsync ., then a cut before the next acknowledged commit" "" "")
+          (vec "vacuum" "fsync above" "a failed sync is not reported" (ABOVE))
+          (vec "vacuum" "fsync above, then a cut before the next acknowledged commit" "" "") (vec "vacuum" "power" "" "")
+          (vec "vacuum" "power, before the first commit" "4 NOT OPENED: error 2 #5fa137c52f9d" (FIRST-OPEN))
+          (vec "disk" "a failed sync, then a cut before the first acknowledged commit" "" "")
+          (vec "disk" "an open on a full disk" "" "") (vec "disk" "an open, fdatasync" "" "") (vec "disk" "an open, pwrite64" "" "")
+          (vec "disk" "fdatasync MANIFEST.tmp" "" "")
+          (vec "disk" "fdatasync MANIFEST.tmp, then a cut before the next acknowledged commit" "" "")
+          (vec "disk" "fdatasync ckpt.N.adbc" "" "")
+          (vec "disk" "fdatasync ckpt.N.adbc, then a cut before the next acknowledged commit" "" "")
+          (vec "disk" "fdatasync wal.N.adbw" (cat "5: 9 NOT OPENED: corrupt-wal@2810: frame header_crc32c mismatch #ca05cdd4e117; "
+             "9: 18 NOT OPENED: corrupt-wal@8118: frame header_crc32c mismatch #e8963073a29d; "
+             "14: 6 NOT OPENED: corrupt-wal@4017: frame header_crc32c mismatch #0cbb4fbaf7af") (LOG))
+          (vec "disk" "fdatasync wal.N.adbw, then a cut before the next acknowledged commit" "" "")
+          (vec "disk" "fsync ." "2: 14 lose 1-7 (56) #9155c408f782; 4: 14 lose 8-14 (56) #c18fa2608f12; 6: 4 lose 15 (4) #41f6e0bee8e9" (NAMES))
+          (vec "disk" "fsync ., then a cut before the next acknowledged commit" "" "")
+          (vec "disk" "fsync above" "a failed sync is not reported" (ABOVE))
+          (vec "disk" "power" "" "") (vec "disk" "power, before the first commit" "" "")
+          (vec "disk" "power, refused by design" "refused by design" (BY-DESIGN))
+          (vec "disk-batch" "a failed sync, then a cut before the first acknowledged commit" "" "")
+          (vec "disk-batch" "an open on a full disk" "" "") (vec "disk-batch" "an open, fdatasync" "" "")
+          (vec "disk-batch" "an open, write" "" "") (vec "disk-batch" "fdatasync MANIFEST.tmp" "" "")
+          (vec "disk-batch" "fdatasync MANIFEST.tmp, then a cut before the next acknowledged commit" "" "")
+          (vec "disk-batch" "fdatasync ckpt.N.adbc" "" "")
+          (vec "disk-batch" "fdatasync ckpt.N.adbc, then a cut before the next acknowledged commit" "" "")
+          (vec "disk-batch" "fdatasync wal.N.adbw" (cat "3: 9 NOT OPENED: corrupt-wal@156: frame header_crc32c mismatch #c22eaeefe06e; "
+             "6: 12 NOT OPENED: corrupt-wal@4017: frame header_crc32c mismatch #cc7f8c7163f3") (LOG))
+          (vec "disk-batch" "fdatasync wal.N.adbw, then a cut before the next acknowledged commit" "" "")
+          (vec "disk-batch" "fsync ." "2: 6 lose 1-3 (12) #49162e9a3953; 4: 12 lose 4-9 (42) #78b472b6f46f; 6: 14 lose 10-15 (54) #7129adc52a5d" (NAMES))
+          (vec "disk-batch" "fsync ., then a cut before the next acknowledged commit" "" "")
+          (vec "disk-batch" "fsync above" "a failed sync is not reported" (ABOVE))
+          (vec "disk-batch" "power" "" "") (vec "disk-batch" "power, before the first commit" "" "")
+          (vec "disk-batch" "power, refused by design" "refused by design" (BY-DESIGN))
+          (vec "waldb" "a failed sync, then a cut before the first acknowledged commit" "" "")
+          (vec "waldb" "an open on a full disk" "" "")
+          (vec "waldb" "an open, fdatasync" "2: 3 NOT OPENED: corrupt-wal@36532: frame header_crc32c mismatch #7a333b9d18da" (LOG))
+          (vec "waldb" "an open, pwrite64" "" "") (vec "waldb" "fdatasync MANIFEST.tmp" "" "")
+          (vec "waldb" "fdatasync MANIFEST.tmp, then a cut before the next acknowledged commit" "" "")
+          (vec "waldb" "fdatasync ckpt.N.adbc" "" "")
+          (vec "waldb" "fdatasync ckpt.N.adbc, then a cut before the next acknowledged commit" "" "")
+          (vec "waldb" "fdatasync wal.N.adbw" (cat "3: 15 NOT OPENED: corrupt-wal@156: frame header_crc32c mismatch #9612966163f4; "
+             "4: 12 NOT OPENED: corrupt-wal@9250: frame header_crc32c mismatch #95b01aa7d572; "
+             "5: 9 NOT OPENED: corrupt-wal@18344: frame header_crc32c mismatch #acc4112a5989; "
+             "6: 6 NOT OPENED: corrupt-wal@27438: frame header_crc32c mismatch #77d4ce7d9392; "
+             "7: 3 NOT OPENED: corrupt-wal@36532: frame header_crc32c mismatch #7e60bd9fab22; "
+             "8: 21 NOT OPENED: corrupt-wal@45626: frame header_crc32c mismatch #a2f048cd32e8; "
+             "9: 18 NOT OPENED: corrupt-wal@54720: frame header_crc32c mismatch #9420db37f569; "
+             "12: 15 NOT OPENED: corrupt-wal@36: frame header_crc32c mismatch #d0055a104b3d; "
+             "13: 12 NOT OPENED: corrupt-wal@9130: frame header_crc32c mismatch #ace94bbc4386; "
+             "14: 9 NOT OPENED: corrupt-wal@18224: frame header_crc32c mismatch #938e0e0f8a85; "
+             "15: 6 NOT OPENED: corrupt-wal@27318: frame header_crc32c mismatch #229698a12f38; "
+             "16: 3 NOT OPENED: corrupt-wal@36412: frame header_crc32c mismatch #d9905f8e5675; "
+             "17: 6 NOT OPENED: corrupt-wal@45506: frame header_crc32c mismatch #5bb10c82872c") (LOG))
+          (vec "waldb" "fdatasync wal.N.adbw, then a cut before the next acknowledged commit" "" "")
+          (vec "waldb" "fsync ." "2: 14 lose 1-7 (56) #130971e560c2; 4: 14 lose 8-14 (56) #94e6e64d10a6; 6: 4 lose 15 (4) #992c0f19096f" (NAMES))
+          (vec "waldb" "fsync ., then a cut before the next acknowledged commit" "" "") (vec "waldb" "power" "" "")
+          (vec "waldb" "power, before the first commit" "" "")
+          (vec "waldb" "power, refused by design" "refused by design" (BY-DESIGN))
+          (vec "waldb-small" "a failed sync, then a cut before the first acknowledged commit" "" "")
+          (vec "waldb-small" "an open on a full disk" "" "") (vec "waldb-small" "an open, fdatasync" "" "")
+          (vec "waldb-small" "an open, pwrite64" "" "") (vec "waldb-small" "fdatasync MANIFEST.tmp" "" "")
+          (vec "waldb-small" "fdatasync MANIFEST.tmp, then a cut before the next acknowledged commit" "" "")
+          (vec "waldb-small" "fdatasync ckpt.N.adbc" "" "")
+          (vec "waldb-small" "fdatasync ckpt.N.adbc, then a cut before the next acknowledged commit" "" "")
+          (vec "waldb-small" "fdatasync wal.N.adbw" "" "")
+          (vec "waldb-small" "fdatasync wal.N.adbw, then a cut before the next acknowledged commit" "" "")
+          (vec "waldb-small" "fsync ." "2: 14 lose 1-7 (56) #fe13ab78c24c; 4: 14 lose 8-14 (56) #e058dab56e0c; 6: 4 lose 15 (4) #894732ab48c8" (NAMES))
+          (vec "waldb-small" "fsync ., then a cut before the next acknowledged commit" "" "") (vec "waldb-small" "power" "" "")
+          (vec "waldb-small" "power, before the first commit" "" "")
+          (vec "waldb-small" "power, refused by design" "refused by design" (BY-DESIGN))
+          (vec "fast" "a failed sync, then a cut before the first acknowledged commit" "16 NOT OPENED: does not open #82c61773e6b5" (EARLY))
+          (vec "fast" "an open on a full disk" "" "")
+          (vec "fast" "an open, fdatasync" "1: 2 NOT OPENED: does not open #e0f73401a405" (LOG))
+          (vec "fast" "an open, pwrite64" "" "") (vec "fast" "fdatasync fast.adbw" "" "")
+          (vec "fast" "fdatasync fast.adbw, then a cut before the next acknowledged commit" (cat "1: 5 NOT OPENED: does not open #1786420016b9; 2: 5 NOT OPENED: does not open #29a52b775670; "
+             "3: 7 NOT OPENED: does not open #e2dd0120fd8f; 4: 7 NOT OPENED: does not open #1467cb1412b0; "
+             "5: 1 NOT OPENED: does not open #ed864070e569; 6: 5 NOT OPENED: does not open #5bf92050f1ca; "
+             "7: 1 NOT OPENED: does not open #185c7bac8458; 8: 8 NOT OPENED: does not open #b34911f02561; "
+             "9: 5 NOT OPENED: does not open #5f6a704a6a1c; 10: 4 NOT OPENED: does not open #ee2029c7e702; "
+             "11: 4 NOT OPENED: does not open #8ed752b45ae6; 12: 5 NOT OPENED: does not open #53392ea7daaf; "
+             "14: 7 NOT OPENED: does not open #291b35f15705; 15: 9 NOT OPENED: does not open #2a9c79a6d5c1; "
+             "16: 8 NOT OPENED: does not open #af3b6072fb51; 17: 4 NOT OPENED: does not open #0be5a52ae885; "
+             "18: 2 NOT OPENED: does not open #5e14c55e2000; 19: 4 NOT OPENED: does not open #ce97b81f299f; "
+             "20: 6 NOT OPENED: does not open #105778cf60f2; 21: 3 NOT OPENED: does not open #12c0ab65238f; "
+             "22: 3 NOT OPENED: does not open #641f51e7afae; 23: 4 NOT OPENED: does not open #55ee51c5c46c; "
+             "24: 2 NOT OPENED: does not open #bb43703845ef; 25: 5 NOT OPENED: does not open #1f0b03ec04f7; "
+             "26: 7 NOT OPENED: does not open #880776cfc6a9; 27: 4 NOT OPENED: does not open #e075e247078b; "
+             "29: 2 NOT OPENED: does not open #49353b9f377f") (LOG))
+          (vec "fast" "fdatasync fast.adbw.tmp" "" "")
+          (vec "fast" "fdatasync fast.adbw.tmp, then a cut before the next acknowledged commit" "" "")
+          (vec "fast" "fsync ." "2: 14 lose 8-14 (56) #3b3fc7ee951b; 3: 4 lose 15 (4) #18ca977fe033" (NAMES))
+          (vec "fast" "fsync ., then a cut before the next acknowledged commit" "" "") (vec "fast" "power" "" "")
+          (vec "fast" "power, before the first commit" "" "")
+          (vec "fast-group" "a failed sync, then a cut before the first acknowledged commit" "" "")
+          (vec "fast-group" "an open on a full disk" "" "") (vec "fast-group" "an open, fdatasync" "" "")
+          (vec "fast-group" "an open, pwrite64" "" "")
+          (vec "fast-group" "fdatasync fast.adbw" (cat "1: 18 lose 2-7 (63) #d4ce5fb97285; 2: 15 lose 3-7 (45) #6f09ad2872e5; 3: 12 lose 4-7 (30) #61c0cf5c5854; "
+             "4: 9 lose 5-7 (18) #0641245419ff; 5: 6 lose 6-7 (9) #3856a44c631e; 6: 3 lose 7 (3) #4a1fd5b6b95e; "
+             "7: 21 lose 8-14 (84) #c0f7700fb729; 9: 18 lose 9-14 (63) #4df7140b1ed3; 10: 15 lose 10-14 (45) #c679dd49b801; "
+             "11: 12 lose 11-14 (30) #cb550bcee853; 12: 9 lose 12-14 (18) #b58b82404780; 13: 6 lose 13-14 (9) #413709564304; "
+             "14: 3 lose 14 (3) #727782413b59; 15: 6 lose 15 (6) #ca9f005b07dd") (LOG))
+          (vec "fast-group" "fdatasync fast.adbw, then a cut before the next acknowledged commit" "" "")
+          (vec "fast-group" "fdatasync fast.adbw.tmp" "" "")
+          (vec "fast-group" "fdatasync fast.adbw.tmp, then a cut before the next acknowledged commit" "" "")
+          (vec "fast-group" "fsync ." "2: 14 lose 8-14 (56) #0a909779ea11; 3: 4 lose 15 (4) #73c862bd8d84" (NAMES))
+          (vec "fast-group" "fsync ., then a cut before the next acknowledged commit" "" "") (vec "fast-group" "power" "" "")
+          (vec "fast-group" "power, before the first commit" "" "")))
+
+  ;; ---------------------------------------------------------------------------
+  ;; What the store must show
+  ;; ---------------------------------------------------------------------------
+
+  (def- count-vals ((vs (list i64)) (n i64)) -> i64 (if (null vs) n (count-vals (cdr vs) (if (fx= (car vs) -1) n (fx+ n 1)))))
+  (def- take-n ((xs (list i64)) (n i64)) -> (list i64) (if (or (fx<= n 0) (null xs)) nil (cons (car xs) (take-n (cdr xs) (fx- n 1)))))
+  (def- drop-n ((xs (list i64)) (n i64)) -> (list i64) (if (or (fx<= n 0) (null xs)) xs (drop-n (cdr xs) (fx- n 1))))
+  (def- all-are ((vs (list i64)) (v i64)) -> bool (or (null vs) (and (fx= (car vs) v) (all-are (cdr vs) v))))
+  (def- all-or-none ((vs (list i64)) (v i64)) -> bool (or (null vs) (and (or (fx= (car vs) v) (fx= (car vs) -1)) (all-or-none (cdr vs) v))))
+
+  ;; True when each commit has a row that all commits write over, at the end of its keys.
+  (def- common? ((path str)) -> bool (equal (take-n (reverse (w/keys path 1)) 1) (take-n (reverse (w/keys path 2)) 1)))
+  (def- own ((path str) (i i64)) -> (list i64) (let ((ks (w/keys path i))) (if (common? path) (reverse (cdr (reverse ks))) ks)))
+  ;; The keys that a look asks for: the rows of the commits 1..n, then the common row.
+  (def- asked ((path str) (n i64)) -> (list i64) (append (asked-from path 1 n) (if (common? path) (take-n (reverse (w/keys path 1)) 1) nil)))
+  (def- asked-from ((path str) (i i64) (n i64)) -> (list i64) (if (fx> i n) nil (append (own path i) (asked-from path (fx+ i 1) n))))
+
+  ;; "" or what is wrong. Commits in acks must be there; those up to tried may be there, as a whole when the path promises it;
+  ;; those after it may not. top is the last commit that is there as a whole.
+  (def- judge ((path str) (acks (list i64)) (tried i64) (vs (list i64)) (i i64) (n i64) (top i64)) -> str
+    (if (fx> i n) (judge-common path (if (null acks) 0 (max-of acks 0)) tried vs top)
+      (let* ((k (len (own path i))) (mine (take-n vs k)) (whole (all-are mine i)) (none (all-are mine -1)))
+        (cond ((and (not (null (member i acks))) (not whole)) (cat "commit " (str i) " was acknowledged, but " (if none "it is lost" "a part of it is lost")))
+              ((and (fx> i tried) (not none)) (cat "a row of commit " (str i) ", which was never written, is there"))
+              ((not (all-or-none mine i)) (cat "a row of commit " (str i) " has a value that was never written"))
+              ((and (w/atomic? path) (not whole) (not none)) (cat "a part of commit " (str i) " is there"))
+              (t (judge path acks tried (drop-n vs k) (fx+ i 1) n (if whole i top)))))))
+  (def- max-of ((xs (list i64)) (m i64)) -> i64 (if (null xs) m (max-of (cdr xs) (if (fx> (car xs) m) (car xs) m))))
+  (def- judge-common ((path str) (last i64) (tried i64) (vs (list i64)) (top i64)) -> str
+    (if (null vs) ""
+      (let ((v (car vs)))
+        (cond ((or (and (fx> last 0) (fx< v last)) (fx> v tried) (fx= v 0) (fx< v -1)) (cat "the common row has the value " (str v) ", commit " (str last) " was acknowledged"))
+              ((and (w/atomic? path) (not (fx= v (if (fx= top 0) -1 top)))) (cat "the common row has the value " (str v) ", the last commit there is " (str top)))
+              (t "")))))
+
+  ;; "" or what is wrong with what a process sees after the power failure and after the commits that follow it.
+  (def- verdict ((path str) (acks (list i64)) (tried i64) (n i64) (seen (list w/Seen))) -> str
+    (let* ((a (car seen)) (b (if (null (cdr seen)) a (car (cdr seen)))))
+      (cond ((not (equal (w/seen-err a) "")) (cat "NOT OPENED: " (w/seen-err a)))
+            (t (let ((bad (judge path acks tried (w/seen-vals a) 1 n 0)))
+                 (cond ((not (equal bad "")) bad)
+                       ((not (fx= (w/seen-rows a) (count-vals (w/seen-vals a) 0))) (cat "wrong row count: the store counts " (str (w/seen-rows a)) " rows, but " (str (count-vals (w/seen-vals a) 0)) " are known"))
+                       ((null (cdr seen)) "no second look")
+                       ((not (equal (w/seen-err b) "")) (cat "the next commit fails: " (w/seen-err b)))
+                       (t (let ((bad2 (judge path (append (range (fx+ tried 1) n) (still path (w/seen-vals a) 1 tried)) n (w/seen-vals b) 1 n 0)))
+                            (cond ((not (equal bad2 "")) (cat "after one more commit: " bad2))
+                                  ((not (fx= (w/seen-rows b) (count-vals (w/seen-vals b) 0))) (cat "wrong row count after one more commit: the store counts " (str (w/seen-rows b)) " rows, but " (str (count-vals (w/seen-vals b) 0)) " are known"))
+                                  (t ""))))))))))
+  (def- range ((a i64) (z i64)) -> (list i64) (if (fx> a z) nil (cons a (range (fx+ a 1) z))))
+  ;; The commits 1..n that vs shows as a whole.
+  (def- still ((path str) (vs (list i64)) (i i64) (n i64)) -> (list i64)
+    (if (fx> i n) nil (let* ((k (len (own path i))) (r (still path (drop-n vs k) (fx+ i 1) n))) (if (all-are (take-n vs k) i) (cons i r) r))))
+
+  ;; True when why is the refusal of db.storage or WalDb that section 4.2 of alien-db-design.md asks for: a frame with a bad
+  ;; checksum behind everything that is synced. Recovery can't tell it from damage to an acknowledged commit, so an operator
+  ;; has to decide. In front of the synced end it would be a fault. The log is the one of the epoch that MANIFEST names in this
+  ;; state, and lens says how much of that very file is synced.
+  (def- refused-by-design? ((x d/Disk) (files (list (pair str str))) (lens (list (pair str i64))) (why str)) -> bool
+    (let ((mf (assoc "MANIFEST" files)))
+      (and (not (null mf)) (d/pending-p x nil)
+           (match (wal/manifest-decode (cdr mf)) ((res/Ok m) (let ((l (assoc (cat "wal." (str (wal/manifest-epoch m)) ".adbw") lens))) (and (not (null l)) (behind? (cdr l) why)))) (_ nil)))))
+  (def- by-design? ((bs (list Bad))) -> bool (and (not (null bs)) (s/contains (bad-why (car bs)) "(by design)")))
+  (def- behind? ((end i64) (why str)) -> bool
+    (let ((p (string-find why "corrupt-wal@" 0)))
+      (and (fx>= p 0) (s/starts-with why "NOT OPENED: ") (s/contains why "_crc32c mismatch") (fx>= (leading-num why (fx+ p 12) 0) end))))
+  (def- leading-num ((x str) (p i64) (n i64)) -> i64
+    (if (or (fx>= p (len x)) (fx< (byte x p) 48) (fx> (byte x p) 57)) n (leading-num x (fx+ p 1) (fx+ (fx* n 10) (fx- (byte x p) 48)))))
+
+  ;; The acknowledged commits that vs, for the commits 1..n, does not show as a whole.
+  (def- missing ((path str) (acks (list i64)) (vs (list i64)) (i i64) (n i64)) -> (list i64)
+    (if (fx> i n) nil
+      (let* ((k (len (own path i))) (r (missing path acks (drop-n vs k) (fx+ i 1) n))) (if (and (not (null (member i acks))) (not (all-are (take-n vs k) i))) (cons i r) r))))
+  (def- lost-in ((path str) (acks (list i64)) (n i64) (seen (list w/Seen))) -> (list i64)
+    (if (null seen) nil
+      (let ((a (if (equal (w/seen-err (car seen)) "") (missing path acks (w/seen-vals (car seen)) 1 n) nil))) (if (null a) (lost-in path acks n (cdr seen)) a))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Recording
+  ;; ---------------------------------------------------------------------------
+
+  ;; The command that starts this program again. alien-run builds a program that takes its arguments as they are; the one that
+  ;; alien --run builds, which the --acr suite is, wants to know what to call.
+  (def- again-with ((args (list str))) -> (list str) (!io !fs-ro)
+    (append (if (equal (car (cdr (append (sys-argv) (list "")))) "--call") (list (self-exe) "--call" "xa-cli-main" "--") (list (self-exe))) args))
+  (def- self-exe () -> str !fs-ro (or (sys-readlink "/proc/self/exe") "/proc/self/exe"))
+  (def- fresh ((dir str)) -> str (!fs !fs-ro)
+    (let ((_ (if (null (sys-lstat dir)) nil (empty dir (sys-readdir dir))))) (progn (if (null (sys-lstat dir)) (sys-mkdir dir) nil) dir)))
+  (def- empty ((dir str) (names (list str))) -> bool !fs (if (null names) t (progn (sys-unlink (cat dir "/" (car names))) (empty dir (cdr names)))))
+
+  ;; The events of one run in dir. With k over 0, call number k of the sync call fails with EIO; 3007 stands for call 7 and
+  ;; the third call after it. io_uring is off, because strace
+  ;; does not see what a ring writes.
+  (def- record ((path str) (dir str) (call str) (k i64)) -> (list d/Ev) (!io !fs !fs-ro !exec)
+    (let* ((log (cat dir ".log")) (_ (fresh dir)) (r (traced path dir log call k (list "work" path dir))))
+      (if (fx= (car r) 0) (d/parse-trace (take-file log) dir)
+        (error (cat "the run of " path " ends with status " (str (car r)) ": " (nth 1 r) (nth 2 r))))))
+  ;; A log is large, so it goes as soon as it is read.
+  (def- take-file ((path str)) -> str (!fs !fs-ro) (let ((x (read-file path))) (progn (sys-unlink path) x)))
+  ;; This program with the arguments args under strace, which writes to log. With the actor runtime an actor does the work, so
+  ;; writes, syncs and renames run on three threads. One worker for each lane keeps all calls of one name on one thread,
+  ;; because strace counts "call number k" for each thread.
+  (def- traced ((path str) (dir str) (log str) (call str) (k i64) (args (list str))) -> (list any) (!io !fs-ro !exec)
+    (sys-exec (append (cons "env" (cons "ALIEN_ACR_DIRTY_WORKERS=1" (d/strace-args log)))
+                      (append (if (fx= k 0) nil (list "-e" (cat "inject=" call ":error=EIO:when=" (if (fx< k 1000) (str k) (let ((a (fxmod k 1000)) (d (fx/ k 1000))) (cat (str a) ".." (str (fx+ a d)) "+" (str d))))))) (again-with args))) ""))
+
+  (def- write-files ((dir str) (fs (list (pair str str)))) -> bool !fs
+    (if (null fs) t (progn (bytes-write-file (cdr (car fs)) (cat dir "/" (car (car fs))) 420) (write-files dir (cdr fs)))))
+  (def- same-files ((dir str) (fs (list (pair str str)))) -> bool !fs-ro
+    (or (null fs) (and (equal (read-file (cat dir "/" (car (car fs)))) (cdr (car fs))) (same-files dir (cdr fs)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; States
+  ;; ---------------------------------------------------------------------------
+
+  ;; A bad state: what is wrong, the acknowledged commits that are lost, a line that repeats it, and a key for the state: what the
+  ;; workload was told and the bytes of all files.
+  (struct Bad (why str) (lost (list i64)) (line str) (key str))
+  ;; One entry for each state of a run without a failed sync, for each failed sync or for each failed call of an open: the case,
+  ;; and its bad states.
+  (type Entry (pair str (list Bad)))
+  ;; Nothing, or what is wrong when the power fails at disk x in the way kind.
+  (def- fail-here ((path str) (dir str) (x d/Disk) (kind str) (seed i64)) -> (list Bad) (!fs !fs-ro !try)
+    (fail-files path dir x (d/image x kind seed) (d/image-lens x kind seed)))
+  (def- fail-files ((path str) (dir str) (x d/Disk) (files (list (pair str str))) (lens (list (pair str i64)))) -> (list Bad) (!fs !fs-ro !try)
+    (let* ((tried (d/disk-tried x)) (n (fx+ tried (w/group path))) (_ (write-files (fresh dir) files))
+           (seen (w/look path dir (asked path n) (fx+ tried 1))) (why (s/replace-all (verdict path (d/disk-acks x) tried n seen) dir "DIR")))
+      (if (equal why "") nil (list (make-bad (if (refused-by-design? x files lens why) (cat why " (by design)") why) (lost-in path (d/disk-acks x) n seen) "" (state-of x files lens))))))
+  ;; The key of a state: the commits tried and acknowledged, and for every file its name, how much of it is synced, and SHA-256
+  ;; of its bytes. No CRC32C here: that of a file which ends with its own CRC32C, as every MANIFEST, is always the same number.
+  (def- state-of ((x d/Disk) (files (list (pair str str))) (lens (list (pair str i64)))) -> str
+    (cat (str (d/disk-tried x)) " " (ranges (reverse (d/disk-acks x)) "") (file-sums files lens)))
+  (def- file-sums ((fs (list (pair str str))) (lens (list (pair str i64)))) -> str
+    (if (null fs) "" (let ((l (assoc (car (car fs)) lens))) (cat " " (car (car fs)) " " (str (if (null l) -1 (cdr l))) " " (short-sum (cdr (car fs))) (file-sums (cdr fs) lens)))))
+  ;; The first 12 of the 64 hex digits of SHA-256.
+  (def- short-sum ((x str)) -> str (s/replace-all (sub (d/hex (sha256 x)) 0 24) "\\x" ""))
+
+  ;; A failed sync has to be reported: an error line comes before the next acknowledged commit, and before the end. open is t
+  ;; after a failed sync that was not reported yet.
+  (def- unreported ((path str) (es (list d/Ev)) (call str) (k i64) (open bool)) -> (list Bad)
+    (let ((bad (lambda () -> (list Bad) (list (make-bad "a failed sync is not reported" nil (cat path ", " call " number " (str k) " fails, and no error is reported before the next acknowledged commit") "")))))
+      (if (null es) (if open (bad) nil)
+        (let ((x (d/says (car es)))) (cond ((failed? (car es)) (unreported path (cdr es) call k t)) ((and open (equal x "ack")) (bad)) (t (unreported path (cdr es) call k (and open (not (equal x "error"))))))))))
+  ;; The number of the event after e, which has the number i.
+  (def- next ((x d/Disk) (e d/Ev) (i i64)) -> i64 (if (equal (d/show-ev x e) "") i (fx+ i 1)))
+  (def- sync? ((e d/Ev)) -> bool (or (equal (d/ev-call e) "fdatasync") (equal (d/ev-call e) "fsync")))
+  ;; True for a sync of the store, not of a folder above it.
+  (def- store-sync? ((x d/Disk) (e d/Ev)) -> bool (and (sync? e) (not (equal (d/target x e) "above"))))
+  (def- case-of ((x d/Disk) (e d/Ev)) -> str (cat (d/ev-call e) " " (d/target x e)))
+
+  ;; A line that says what is wrong and how to repeat it.
+  (def- line-for ((path str) (call str) (k i64) (i i64) (kind str) (seed i64) (why str)) -> str
+    (cat path ", " (if (fx= k 0) "no failed sync" (cat call " number " (str k) " fails")) ", power failure at event " (str i) ", " kind ": " why
+         "\n    repeat: power_fail_test.aln one " path " " call " " (str k) " " (str i) " " kind " " (str seed)))
+
+  ;; Power failures of a run without a failed sync: before each sync and after each acknowledged commit, in each way. The disk
+  ;; at the end, and one entry for each state.
+  (def- walk ((path str) (dir str) (x d/Disk) (es (list d/Ev)) (i i64) (seed i64) (acc (list Entry))) -> (pair d/Disk (list Entry)) (!fs !fs-ro !try)
+    (if (null es) (cons x acc)
+      (let* ((y (d/disk-step x (car es))) (ack (not (fx= (len (d/disk-acks x)) (len (d/disk-acks y))))) (z (if ack y x)))
+        (walk path dir y (cdr es) (next x (car es) i) seed
+              (if (or ack (store-sync? x (car es))) (if (d/pending-p z nil) (again path dir z i seed 3 (kinds path dir z i (d/KINDS) seed acc)) (kinds path dir z i (list "none") seed acc)) acc)))))
+  ;; The kinds that take a random part, n times more.
+  (def- again ((path str) (dir str) (x d/Disk) (i i64) (seed i64) (n i64) (acc (list Entry))) -> (list Entry) (!fs !fs-ro !try)
+    (if (fx= n 0) acc (again path dir x i seed (fx- n 1) (kinds path dir x i (list "b4096" "b512" "b16") (d/mix seed n) acc))))
+  (def- kinds ((path str) (dir str) (x d/Disk) (i i64) (ks (list str)) (seed i64) (acc (list Entry))) -> (list Entry) (!fs !fs-ro !try)
+    (cond ((null ks) acc)
+          ((and (equal (car ks) "b16") (not (d/pending-p x t))) (kinds path dir x i (cdr ks) seed acc))
+          (t (kinds path dir x i (cdr ks) seed (cons (let ((bad (bad-states path dir x i (list (car ks)) "none" 0 seed))) (cons (power-case x bad) bad)) acc)))))
+  (def- power-case ((x d/Disk) (bad (list Bad))) -> str
+    (cond ((fx= (d/disk-tried x) 0) "power, before the first commit") ((by-design? bad) "power, refused by design") (t "power")))
+
+  ;; Power failures after a sync that failed: after each later acknowledged commit and at the end, with none or all of what is
+  ;; not synced, or only the new lengths.
+  (def- walk-failed ((path str) (dir str) (x d/Disk) (es (list d/Ev)) (i i64) (call str) (k i64) (seed i64) (name str) (acc (list Bad))) -> Entry (!fs !fs-ro !try)
+    (if (null es) (cons name (if (equal name "") acc (append (bad-states path dir x i (list "none" "size" "all") call k seed) acc)))
+      (let* ((e (car es)) (y (d/disk-step x e)) (name1 (if (and (equal name "") (failed? e)) (case-of x e) name))
+             (ack (and (not (equal name "")) (not (fx= (len (d/disk-acks x)) (len (d/disk-acks y)))))))
+        (walk-failed path dir y (cdr es) (next x e i) call k seed name1 (if ack (append (bad-states path dir y i (list "none" "size" "all") call k seed) acc) acc)))))
+  ;; The kinds ks at disk x. One that makes the same files as the one before it, equally synced, has the same result.
+  (def- bad-states ((path str) (dir str) (x d/Disk) (i i64) (ks (list str)) (call str) (k i64) (seed i64)) -> (list Bad) (!fs !fs-ro !try)
+    (kinds-of path dir x i ks call k seed nil nil nil))
+  (def- kinds-of ((path str) (dir str) (x d/Disk) (i i64) (ks (list str)) (call str) (k i64) (seed i64) (files (list (pair str str))) (lens (list (pair str i64))) (was (list Bad))) -> (list Bad) (!fs !fs-ro !try)
+    (if (null ks) nil
+      (let* ((z (d/mix seed (d/state-key x))) (_ (note dir (line-for path call k i (car ks) z "the process ended here"))) (now (d/image x (car ks) z)) (nl (d/image-lens x (car ks) z))
+             (bad (if (and (not (null files)) (equal now files) (equal nl lens)) was (fail-files path (cat dir "/look") x now nl))) (more (kinds-of path dir x i (cdr ks) call k seed now nl bad)))
+        (if (null bad) more (cons (make-bad (bad-why (car bad)) (bad-lost (car bad)) (line-for path call k i (car ks) z (bad-why (car bad))) (bad-key (car bad))) more)))))
+
+  ;; The power fails while the next open is at work: before each sync between the failed one (then on is t) and the next
+  ;; acknowledged commit, with none, all or some parts of what is not synced.
+  (def- walk-cut ((path str) (dir str) (x d/Disk) (es (list d/Ev)) (i i64) (call str) (k i64) (seed i64) (on bool) (acc (list Bad))) -> (list Bad) (!fs !fs-ro !try)
+    (if (null es) acc
+      (let* ((e (car es)) (y (d/disk-step x e)) (acc1 (if (and on (store-sync? x e)) (append (cut-here path dir x i call k seed 3) acc) acc)))
+        (if (and on (not (fx= (len (d/disk-acks x)) (len (d/disk-acks y))))) acc1
+          (walk-cut path dir y (cdr es) (next x e i) call k seed (or on (failed? e)) acc1)))))
+  ;; True when the failed sync comes before the first acknowledged commit.
+  (def- early? ((es (list d/Ev))) -> bool (and (not (null es)) (or (failed? (car es)) (and (not (equal (d/says (car es)) "ack")) (early? (cdr es))))))
+  (def- failed? ((e d/Ev)) -> bool (and (sync? e) (fx< (d/ev-rc e) 0)))
+  (def- cut-here ((path str) (dir str) (x d/Disk) (i i64) (call str) (k i64) (seed i64) (n i64)) -> (list Bad) (!fs !fs-ro !try)
+    (if (or (fx< n 0) (and (fx< n 3) (not (d/pending-p x nil)))) nil
+      (append (no-design (bad-states path dir x i (cond ((not (d/pending-p x nil)) (list "none" "size" "all")) ((fx= n 3) (list "none" "size" "all" "last" "files" "b4096" "b512")) (t (list "files" "b4096" "b512"))) call k (d/mix seed n)))
+              (cut-here path dir x i call k seed (fx- n 1)))))
+  (def- no-design ((bs (list Bad))) -> (list Bad) (cond ((null bs) nil) ((by-design? (list (car bs))) (no-design (cdr bs))) (t (cons (car bs) (no-design (cdr bs))))))
+
+  ;; What the test is doing, for the case that a look ends the process.
+  (def- note ((dir str) (line str)) -> bool !fs (progn (bytes-write-file line (cat dir "/now") 420) t))
+
+  ;; Every sync of the run fails once: the case of each, and "" or its first bad state.
+  (def- syncs ((path str) (dir str) (call str) (k i64) (n i64) (seed i64) (acc (list Entry))) -> (list Entry) (!io !fs !fs-ro !try !exec)
+    (if (fx> k n) acc
+      (syncs path dir call (fx+ k 1) n seed (sync-fails path dir call k seed acc))))
+  (def- sync-fails ((path str) (dir str) (call str) (k i64) (seed i64) (acc (list Entry))) -> (list Entry) (!io !fs !fs-ro !try !exec)
+    (let* ((run (cat dir "/run")) (es (record path run call k)) (r (walk-failed path dir (d/disk-new run) es 0 call k seed "" nil)) (c (walk-cut path dir (d/disk-new run) es 0 call k seed nil nil)))
+      (if (not (or (fx= (failures es 0) 1) (and (fx> k 1000) (fx= (failures es 0) 2)))) (error (cat path ": " call " number " (str k) ": " (str (failures es 0)) " syncs failed"))
+        (cons (cons (car r) (append (unreported path es call k nil) (cdr r))) (cons (cons (if (early? es) "a failed sync, then a cut before the first acknowledged commit" (cat (car r) ", then a cut before the next acknowledged commit")) c) acc)))))
+  (def- failures ((es (list d/Ev)) (n i64)) -> i64 (if (null es) n (failures (cdr es) (if (failed? (car es)) (fx+ n 1) n))))
+  ;; Two syncs of the run fail: number k, and one of the next eight of the same call.
+  (def- pairs ((path str) (dir str) (call str) (k i64) (n i64) (d i64) (seed i64) (acc (list Entry))) -> (list Entry) (!io !fs !fs-ro !try !exec)
+    (cond ((fx> k n) acc) ((fx> d 8) (pairs path dir call (fx+ k 1) n 1 seed acc))
+          (t (pairs path dir call k n (fx+ d 1) seed (sync-fails path dir call (fx+ k (fx* 1000 d)) seed acc)))))
+  ;; Every write, sync, cut and rename fails once while a store with a log is opened, read and given one more commit. The
+  ;; process has to report it, or to make up for it, which CASES has to know. In both cases the next open has to find every commit that was
+  ;; acknowledged before, also when the power fails at the end of the process; and if it reported nothing, its own commit too.
+  ;; x is the disk after the fifth or sixth commit, base the calls without a fault.
+  ;; before is the disk ahead of the last sync of that commit: the same again as if that sync had failed, and nobody had
+  ;; acknowledged the commit.
+  (def- opens ((path str) (dir str) (before d/Disk) (x d/Disk) (calls (list str)) (k i64) (base (list d/Ev)) (acc (list Entry))) -> (list Entry) (!io !fs !fs-ro !try !exec)
+    (cond ((null calls) acc)
+          ((fx> k (count-calls base (car calls) 0)) (opens path dir before x (cdr calls) 1 base acc))
+          ((above? (d/disk-new (cat dir "/look")) base (car calls) k) (opens path dir before x calls (fx+ k 1) base acc))
+          (t (opens path dir before x calls (fx+ k 1) base (cons (cons (cat "an open, " (car calls)) (one-open path dir before x (car calls) k)) acc)))))
+  (def- one-open ((path str) (dir str) (before d/Disk) (x d/Disk) (call str) (k i64)) -> (list Bad) (!io !fs !fs-ro !try !exec)
+    (let* ((r (look-run path dir x call k)) (silent (s/contains (nth 1 r) "no error")) (said (or silent (s/contains (nth 1 r) "an error"))) (look (cat dir "/look"))
+           (es (d/parse-trace (take-file (cat dir "/look.log")) look)) (front (cat path ", " call " number " (str k) " of an open fails" (if silent " and is not reported" "") ": ")))
+      ;; Only the program's own word counts: one that was killed has reported nothing.
+      (if (not (and (fx= (car r) 0) said (fx= (count-failed es call 0) 1)))
+        (named-bad (list (make-bad (cat "the program ends with status " (str (car r)) (if said "" ", without a word") ", " (str (count-failed es call 0)) " calls failed") nil "" "")) front)
+        (let* ((files (d/image x "all" 0)) (g (w/group path)) (tried (fx+ (d/disk-tried x) g)) (n (fx+ tried g)) (more (if silent (range (fx+ (d/disk-tried x) 1) tried) nil)) (acks (append more (d/disk-acks x)))
+               (y (steps (d/disk-with look files files tried acks) es)) (z (steps (d/disk-with look files (d/image before "none" 0) tried (append more (d/disk-acks before))) es))
+               (seen (w/look path look (asked path n) (fx+ tried 1))) (why (s/replace-all (verdict path acks tried n seen) look "DIR")))
+          (append (cond ((not (equal why "")) (named-bad (list (make-bad why (lost-in path acks n seen) "" "")) front)) (silent (named-bad (list (make-bad "not reported" nil "" "")) front)) (t nil))
+                  (append (named-bad (at-the-end path dir y (list "none" "size" "all")) front) (named-bad (at-the-end path dir z (list "none" "size" "all")) front)))))))
+  (def- at-the-end ((path str) (dir str) (y d/Disk) (ks (list str))) -> (list Bad) (!fs !fs-ro !try)
+    (if (null ks) nil (append (fail-here path (cat dir "/look2") y (car ks) 0) (at-the-end path dir y (cdr ks)))))
+  (def- count-failed ((es (list d/Ev)) (call str) (n i64)) -> i64 (if (null es) n (count-failed (cdr es) call (if (and (equal (d/ev-call (car es)) call) (fx< (d/ev-rc (car es)) 0)) (fx+ n 1) n))))
+  (def- named-bad ((bs (list Bad)) (front str)) -> (list Bad) (if (null bs) nil (cons (make-bad (bad-why (car bs)) (bad-lost (car bs)) (cat front (bad-why (car bs))) (bad-key (car bs))) (named-bad (cdr bs) front))))
+  ;; True when call number k is a sync of a folder above the store, or writes to the standard output.
+  (def- above? ((x d/Disk) (es (list d/Ev)) (call str) (k i64)) -> bool
+    (and (not (null es))
+      (cond
+        ((not (equal (d/ev-call (car es)) call))
+         (above? (d/disk-step x (car es)) (cdr es) call k))
+        ((fx= k 1) (or (fx= (d/ev-fd (car es)) 1) (and (sync? (car es)) (not (store-sync? x (car es))))))
+        (t (above? (d/disk-step x (car es)) (cdr es) call (fx- k 1))))))
+  ;; A process that looks at the files of x, with call number k failing (0: none).
+  (def- look-run ((path str) (dir str) (x d/Disk) (call str) (k i64)) -> (list any) (!io !fs !fs-ro !exec)
+    (let ((_ (write-files (fresh (cat dir "/look")) (d/image x "all" 0)))) (traced path (cat dir "/look") (cat dir "/look.log") call k (list "look" path (cat dir "/look") (str (d/disk-tried x))))))
+  ;; Every write says that the disk is full. A store that wrote nothing at an open must still open, so that it can be read. The
+  ;; pager writes pages when it recovers, so it may refuse. A batch of db.storage is one write in append mode. In wal_fast the commit after the open raises its own error.
+  (def- full-disk ((path str) (dir str) (x d/Disk)) -> (list Entry) (!io !fs !fs-ro !exec)
+    (if (not (null (member path (list "pager" "pager-evict" "pager-wb" "vacuum" "schema" "schema-evict")))) nil
+      (let ((r (progn (write-files (fresh (cat dir "/look")) (d/image x "all" 0))
+                 (sys-exec (append (d/strace-args (cat dir "/look.log")) (append (list "-e" (if (equal path "disk-batch") "inject=write:error=ENOSPC:when=1" "inject=pwrite64:error=ENOSPC")) (again-with (list "look" path (cat dir "/look") (str (d/disk-tried x)))))) ""))))
+        (list (cons "an open on a full disk" (if (and (fx= (car r) 0) (s/contains (nth 1 r) "it opens") (fx> (count-failed (d/parse-trace (take-file (cat dir "/look.log")) (cat dir "/look")) (if (equal path "disk-batch") "write" "pwrite64") 0) 0)) nil (list (make-bad "does not open" nil (cat path " does not open on a full disk: " (nth 1 r) (nth 2 r)) ""))))))))
+  (def- look-part ((path str) (dir str) (tried i64)) -> i64 (!io !fs !fs-ro !try)
+    (let ((seen (w/look path dir (asked path tried) (fx+ tried 1))))
+      (progn (print (if (or (s/starts-with (w/seen-err (car seen)) "raised fast WAL ") (and (equal (w/seen-err (car seen)) "") (equal (judge path (range 1 tried) tried (w/seen-vals (car seen)) 1 tried 0) ""))) "it opens" (cat "it does not open or lacks rows: " (w/seen-err (car seen))))) (print (if (all-good seen) "no error" "an error")) 0)))
+  (def- all-good ((seen (list w/Seen))) -> bool (or (null seen) (and (equal (w/seen-err (car seen)) "") (all-good (cdr seen)))))
+  ;; The disk ahead of the last sync before that commit is acknowledged.
+  (def- disk-before ((last d/Disk) (x d/Disk) (es (list d/Ev)) (z i64)) -> d/Disk
+    (if (or (null es) (and (not (null (d/disk-acks x))) (fx>= (car (d/disk-acks x)) z))) last (disk-before (if (store-sync? x (car es)) x last) (d/disk-step x (car es)) (cdr es) z)))
+  ;; The disk after the first acknowledged commit from number z on.
+  (def- disk-at ((x d/Disk) (es (list d/Ev)) (z i64)) -> d/Disk (if (or (null es) (and (not (null (d/disk-acks x))) (fx>= (car (d/disk-acks x)) z))) x (disk-at (d/disk-step x (car es)) (cdr es) z)))
+  (def- count-calls ((es (list d/Ev)) (call str) (n i64)) -> i64
+    (if (null es) n (count-calls (cdr es) call (if (equal (d/ev-call (car es)) call) (fx+ n 1) n))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; The closed list of cases
+  ;; ---------------------------------------------------------------------------
+
+  (def- names-of ((rs (list Entry)) (acc (list str))) -> (list str)
+    (if (null rs) (s/sort-strings acc) (names-of (cdr rs) (if (null (member (car (car rs)) acc)) (cons (car (car rs)) acc) acc))))
+  (def- listed ((path str) (cs (list Case)) (power bool) (acc (list str))) -> (list str)
+    (cond ((null cs) (s/sort-strings acc))
+          ((and (equal (at (car cs) 0) path) (eq power (s/starts-with (at (car cs) 1) "power"))) (listed path (cdr cs) power (cons (at (car cs) 1) acc)))
+          (t (listed path (cdr cs) power acc))))
+  ;; The case of path and name, or one with the number -1.
+  (def- find-case ((path str) (name str) (cs (list Case))) -> Case
+    (cond ((null cs) (vec path name "?" "")) ((and (equal (at (car cs) 0) path) (equal (at (car cs) 1) name)) (car cs)) (t (find-case path name (cdr cs)))))
+  (def- total ((rs (list Entry)) (name str) (n i64)) -> i64 (if (null rs) n (total (cdr rs) name (if (equal (car (car rs)) name) (fx+ n 1) n))))
+  (def- bad-of ((rs (list Entry)) (name str) (acc (list Bad))) -> (list Bad) (if (null rs) acc (bad-of (cdr rs) name (if (equal (car (car rs)) name) (append (cdr (car rs)) acc) acc))))
+  (def- print-some ((xs (list Bad)) (n i64)) -> bool !io (if (or (null xs) (fx= n 0)) t (progn (print (cat "  " (bad-line (car xs)))) (print-some (cdr xs) (fx- n 1)))))
+
+  ;; What is lost in a case, in words: for each failed sync with a bad state its number among those of the case, then how many
+  ;; states lose which commits (and how many commits that is, over all states), or how many show what else. A case of a run without
+  ;; a failed sync is one group. CASES has this text, so a new loss next to a known one shows.
+  ;; The hex digits behind # are a checksum over the states, each with what it loses, so a new loss doesn't hide behind an old one.
+  ;; Two cases have no numbers: refusals by design, each of which is checked by itself, and the folders above the store: how
+  ;; many are synced depends on where it lies.
+  (def- what-of ((rs (list Entry)) (name str) (power bool)) -> str
+    (cond ((or (s/contains name "by design") (s/contains name "above")) (no-counts (s/sort-strings (other-texts (bad-of rs name nil))) (losers (bad-of rs name nil))))
+          ((or power (s/starts-with name "a failed sync")) (groups (bad-of rs name nil))) (t (what-each rs name 1 ""))))
+  (def- no-counts ((xs (list str)) (l (list Bad))) -> str
+    (cond ((not (null l)) (cat "lost " (ranges (sort-uniq (lost-all l)) ""))) ((null xs) "") (t (let ((r (no-counts (drop-strs xs (same-front xs (car xs) 0)) nil))) (cat (car xs) (if (equal r "") "" (cat ", " r)))))))
+  (def- what-each ((rs (list Entry)) (name str) (i i64) (acc str)) -> str
+    (cond ((null rs) acc) ((not (equal (car (car rs)) name)) (what-each (cdr rs) name i acc)) ((null (cdr (car rs))) (what-each (cdr rs) name (fx+ i 1) acc))
+          (t (what-each (cdr rs) name (fx+ i 1) (cat acc (if (equal acc "") "" "; ") (str i) ": " (groups (cdr (car rs))))))))
+  (def- groups ((bs (list Bad))) -> str
+    (let* ((l (losers bs)) (all (lost-all l)) (a (if (null l) "" (cat (str (len l)) " lose " (ranges (sort-uniq all) "") " (" (str (len all)) ")")))
+           (o (others (s/sort-strings (other-texts bs)) "")) (x (string-join (s/sort-strings (state-texts bs)) "\n")))
+      (cat a (if (or (equal a "") (equal o "")) "" ", ") o (if (equal x "") "" (cat " #" (short-sum x))))))
+  ;; Each state that has a key, with what is lost or wrong in it.
+  (def- state-texts ((bs (list Bad))) -> (list str)
+    (cond ((null bs) nil) ((equal (bad-key (car bs)) "") (state-texts (cdr bs))) (t (cons (cat (bad-key (car bs)) ": " (ranges (bad-lost (car bs)) "") " " (bad-why (car bs))) (state-texts (cdr bs))))))
+  (def- losers ((bs (list Bad))) -> (list Bad) (cond ((null bs) nil) ((null (bad-lost (car bs))) (losers (cdr bs))) (t (cons (car bs) (losers (cdr bs))))))
+  (def- lost-all ((bs (list Bad))) -> (list i64) (if (null bs) nil (append (bad-lost (car bs)) (lost-all (cdr bs)))))
+  (def- other-texts ((bs (list Bad))) -> (list str)
+    (cond ((null bs) nil) ((not (null (bad-lost (car bs)))) (other-texts (cdr bs)))
+          (t (cons (let ((w (bad-why (car bs)))) (cond ((s/contains w "(by design)") "refused by design") ((s/starts-with w "NOT OPENED") w) ((s/starts-with w "wrong row count") "wrong row count") ((s/contains w "the common row has") "common row lost") (t (d/no-numbers w)))) (other-texts (cdr bs))))))
+  ;; Equal texts of a sorted list with their number.
+  (def- others ((xs (list str)) (acc str)) -> str
+    (if (null xs) acc (let ((n (same-front xs (car xs) 0))) (others (drop-strs xs n) (cat acc (if (equal acc "") "" ", ") (str n) " " (car xs))))))
+  (def- same-front ((xs (list str)) (x str) (n i64)) -> i64 (if (or (null xs) (not (equal (car xs) x))) n (same-front (cdr xs) x (fx+ n 1))))
+  (def- drop-strs ((xs (list str)) (n i64)) -> (list str) (if (fx<= n 0) xs (drop-strs (cdr xs) (fx- n 1))))
+  (def- sort-uniq ((xs (list i64))) -> (list i64) (uniq-from xs 0 (max-of xs 0)))
+  (def- uniq-from ((xs (list i64)) (i i64) (z i64)) -> (list i64) (cond ((fx> i z) nil) ((null (member i xs)) (uniq-from xs (fx+ i 1) z)) (t (cons i (uniq-from xs (fx+ i 1) z)))))
+  (def- ranges ((xs (list i64)) (acc str)) -> str
+    (if (null xs) acc
+      (let* ((n (run-length xs 1)) (a (car xs))) (ranges (drop-n xs n) (cat acc (if (equal acc "") "" ",") (str a) (if (fx= n 1) "" (cat "-" (str (fx+ a (fx- n 1))))))))))
+  (def- run-length ((xs (list i64)) (n i64)) -> i64 (if (or (null (cdr xs)) (not (fx= (car (cdr xs)) (fx+ (car xs) 1)))) n (run-length (cdr xs) (fx+ n 1))))
+  (def- count-bad ((rs (list Entry)) (name str) (n i64)) -> i64 (if (null rs) n (count-bad (cdr rs) name (if (and (equal (car (car rs)) name) (not (null (cdr (car rs))))) (fx+ n 1) n))))
+
+  ;; The number of cases that differ from the list. Some states depend on the seed; with another seed than FIXED-SEED, and with
+  ;; two failed syncs, only the cases without a known loss count (exact is nil).
+  (def- compare ((path str) (rs (list Entry)) (names (list str)) (exact bool) (wrong i64)) -> i64 !io
+    (if (null names) wrong
+      (let* ((name (car names)) (c (find-case path name (CASES))) (n (count-bad rs name 0)) (all (total rs name 0)) (what (what-of rs name (s/starts-with name "power")))
+             (is (cat path ", " name ": " (str n) " of " (str all) " bad" (if (equal what "") "" (cat " = " what)))) (want (at c 2))
+             (why (cond ((equal want "?") "this case is not in CASES")
+                        ((and (not (equal want "")) (not exact)) "")
+                        ((fx= all 0) "this case is in CASES, but the run has no such call")
+                        ((equal want what) (if (and (not (equal what "")) (equal (at c 3) "")) "CASES gives no reason" ""))
+                        ((equal want "") "CASES has no loss here: a new fault")
+                        ((equal what "") (cat "CASES has a loss here. Bring the case back with \"\". It waited for: " (at c 3)))
+                        (t (cat "CASES has another loss here: " want ". A new fault, or a part of a repair: " (at c 3))))))
+        (if (equal why "") (progn (print (cat "ok " is (if (fx= n 0) "" (cat " | known: " (at c 3))))) (compare path rs (cdr names) exact wrong))
+          (progn (print (cat "[FAIL] " is " | " why)) (print-some (bad-of rs name nil) 3) (compare path rs (cdr names) exact (fx+ wrong 1)))))))
+  (def- with-listed ((names (list str)) (more (list str))) -> (list str)
+    (cond ((null more) names) ((null (member (car more) names)) (with-listed (cons (car more) names) (cdr more))) (t (with-listed names (cdr more)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; The model itself, on small logs
+  ;; ---------------------------------------------------------------------------
+
+  ;; A log for the store /s with the file f (fd 4, "old..." synced), then the lines more. $f and $s stand for the path of the
+  ;; file and of the store in hex, and an fd is written 4<$f>.
+  (def- small-log ((more (list str))) -> str
+    (string-join (map-lines (append (list "7 openat(AT_FDCWD<$r>, \"$s\", O_RDONLY|O_CLOEXEC) = 3<$s>" "7 openat(AT_FDCWD<$r>, \"$f\", O_RDWR|O_CREAT|O_CLOEXEC, 0644) = 4<$f>"
+                                          (cat "7 pwrite64(4<$f>, \"" (d/hex "old") "\", 3, 0) = 3") "7 fdatasync(4<$f>) = 0" "7 fsync(3<$s>) = 0") more)) "\n"))
+  (def- map-lines ((xs (list str))) -> (list str)
+    (if (null xs) nil (cons (s/replace-all (s/replace-all (s/replace-all (car xs) "$f" (d/hex "/s/f")) "$s" (d/hex "/s")) "$r" (d/hex "/")) (map-lines (cdr xs)))))
+  (def- after-log ((more (list str))) -> d/Disk (steps (d/disk-new "/s") (d/parse-trace (small-log more) "/s")))
+  (def- steps ((x d/Disk) (es (list d/Ev))) -> d/Disk (if (null es) x (steps (d/disk-step x (car es)) (cdr es))))
+  (def- holds ((label str) (more (list str)) (kind str) (want str)) -> i64 (!io !try)
+    (match (res/from-try (xa-try (lambda () -> str (let ((fs (d/image (after-log more) kind 1))) (if (null fs) "no file" (cdr (car fs)))))))
+      ((res/Ok got) (if (equal got want) 0 (progn (print (cat "[FAIL] model, " label ": the disk holds " (d/hex got) ", not " (d/hex want))) 1)))
+      ((res/Err e) (progn (print (cat "[FAIL] model, " label ": " e)) 1))))
+  (def- refuses ((label str) (more (list str))) -> i64 (!io !try)
+    (match (res/from-try (xa-try (lambda () -> bool (d/pending-p (after-log more) nil))))
+      ((res/Err e) (if (s/contains e "does not know this call") 0 (progn (print (cat "[FAIL] model, " label ": " e)) 1)))
+      ((res/Ok _) (progn (print (cat "[FAIL] model, " label ": the call passes")) 1))))
+  (def- synced ((label str) (more (list str)) (kind str) (want i64)) -> i64 !io
+    (let ((got (cdr (car (d/image-lens (after-log more) kind 1))))) (if (fx= got want) 0 (progn (print (cat "[FAIL] model, " label ": " (str got) " bytes are synced, not " (str want))) 1))))
+  (def- put-line ((x str) (off i64)) -> str (cat "7 pwrite64(4<$f>, \"" (d/hex x) "\", " (str (len x)) ", " (str off) ") = " (str (len x))))
+  (def- model-part () -> i64 (!io !try)
+    (let* ((bad-sync "7 fdatasync(4<$f>) = -1 EIO (Input/output error) (INJECTED)") (good "7 fdatasync(4<$f>) = 0") (z (bytes-byte 0))
+           (n (fx+ (holds "a synced write" (list (put-line "new" 0) good) "none" "new")
+               (fx+ (holds "a failed sync loses the page, also for the next sync" (list (put-line "new" 0) bad-sync good) "none" "old")
+                (fx+ (holds "a cut to the same length brings no lost page back" (list (put-line "new" 0) bad-sync "7 ftruncate(4<$f>, 3) = 0" good) "none" "old")
+                 (fx+ (holds "a new write brings the whole page back" (list (put-line "new" 0) bad-sync (put-line "X" 1) good) "none" "nXw")
+                  (fx+ (holds "the length without the byte" (list (put-line "4" 3)) "size" (cat "old" z))
+                   (fx+ (holds "a lost byte behind the end, with the length" (list (put-line "4" 3) bad-sync good) "none" (cat "old" z))
+                    (fx+ (holds "a write that ends while the sync of another thread runs" (list "8 fdatasync(4<$f> <unfinished ...>" (put-line "new" 0) "8 <... fdatasync resumed>) = 0") "none" "old")
+                         (holds "a write in two lines" (list (cat "8 pwrite64(4<$f>, \"" (d/hex "new") "\", 3, 0 <unfinished ...>") "7 getpid() = 7" "8 <... pwrite64 resumed>) = 3" good) "none" "new")))))))))
+           (m (fx+ (refuses "openat relative to the folder" (list (cat "7 openat(3<$s>, \"" (d/hex "g") "\", O_RDWR|O_CREAT, 0644) = 5<$s" (d/hex "/g") ">")))
+               (fx+ (refuses "O_DIRECT" (list "7 openat(AT_FDCWD<$r>, \"$f\", O_RDWR|O_DIRECT) = 5<$f>"))
+                (fx+ (refuses "a hole" (list "7 fallocate(4<$f>, FALLOC_FL_KEEP_SIZE|FALLOC_FL_PUNCH_HOLE, 0, 3) = 0"))
+                 (fx+ (refuses "fallocate with a new length" (list "7 fallocate(4<$f>, 0, 0, 30) = 0"))
+                  (fx+ (refuses "dup" (list "7 dup(4<$f>) = 5<$f>"))
+                   (fx+ (refuses "a shared mapping made writable" (list "7 mmap(NULL, 4096, PROT_READ, MAP_SHARED, 4<$f>, 0) = 0x7f0000001000" "7 mprotect(0x7f0000001000, 4096, PROT_READ|PROT_WRITE) = 0"))
+                    (fx+ (refuses "a writable mapping" (list "7 mmap(NULL, 4096, PROT_READ|PROT_WRITE, MAP_SHARED, 4<$f>, 0) = 0x7f0000001000"))
+                     (fx+ (refuses "write at the file position" (list (cat "7 write(4<$f>, \"" (d/hex "x") "\", 1) = 1")))
+                      (fx+ (refuses "a second process" (list "7 clone(child_stack=NULL, flags=CLONE_CHILD_SETTID|SIGCHLD) = 9"))
+                       (fx+ (refuses "a rename out of the store" (list (cat "7 renameat(AT_FDCWD<$r>, \"$f\", AT_FDCWD<$r>, \"" (d/hex "/other") "\") = 0")))
+                            (refuses "sendfile" (list "7 sendfile(4<$f>, 5<$f>, NULL, 3) = 3")))))))))))))
+           (c (fx+ (holds "the length after a cut, without the old bytes" (list "7 ftruncate(4<$f>, 0) = 0" "7 ftruncate(4<$f>, 4) = 0") "size" (cat z z z z))
+                (fx+ (holds "a cut that is not synced" (list "7 ftruncate(4<$f>, 1) = 0") "none" "old")
+                 (fx+ (holds "a lost page behind a cut" (list "7 ftruncate(4<$f>, 0) = 0" (put-line "new" 0) bad-sync good) "none" (cat z z z))
+                      (holds "the last write needs the cut before it" (list "7 ftruncate(4<$f>, 0) = 0" (put-line "n" 0)) "last" "n")))))
+           (cut0 "7 ftruncate(4<$f>, 0) = 0")
+           (l (fx+ (synced "a cut that the state does not have" (list cut0) "none" 3) (fx+ (synced "a cut that it has" (list cut0) "size" 0) (synced "a longer file" (list (put-line "1234" 0)) "all" 3))))
+           (u (let ((a (after-log (list (put-line "n" 0)))) (b (after-log (list (put-line "new" 0) good (put-line "n" 0)))))
+                (if (or (not (fx= (d/state-key a) (d/state-key b))) (equal (state-of a (d/image a "none" 1) nil) (state-of b (d/image b "none" 1) nil))) (progn (print "[FAIL] model: states with other bytes have the same key") 1) 0)))
+           (mf (lambda ((epoch i64)) -> str (state-of (d/disk-new "/s") (list (cons "MANIFEST" (match (wal/manifest-encode (wal/make-manifest "0123456789abcdef" epoch 0 0)) ((res/Ok b) b) ((res/Err _) "no manifest")))) nil)))
+           (wl (lambda ((n i64)) -> str (state-of (d/disk-new "/s") (list (cons "wal.6.adbw" (cat "0123456789abcdef0123456789abcdef" "0123456789abcdef0123456789abcdef" "tail"))) (list (cons "wal.6.adbw" n)))))
+           (v (if (or (equal (mf 6) (mf 7)) (equal (wl 68) (wl 36)) (not (equal (mf 6) (mf 6)))) (progn (print "[FAIL] model: two manifests, or a log synced to 68 and to 36 bytes, have the same key") 1) 0))
+           (sum (fx+ v (fx+ u (fx+ l (fx+ c (fx+ n m)))))))
+      (progn (if (fx= sum 0) (print "ok model: 19 small states, 11 unknown calls") nil) sum)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; The programs: one path in one of two parts, a single state, and all
+  ;; ---------------------------------------------------------------------------
+
+  (def- power-part ((path str) (dir str) (seed i64)) -> i64 (!io !fs !fs-ro !try !exec)
+    (let* ((run (cat dir "/run")) (es (record path run "" 0)) (r (walk path dir (d/disk-new run) es 0 seed nil)) (x (car r)) (rs (cdr r)))
+      (cond ((not (equal (reverse (d/disk-acks x)) (range 1 (COMMITS)))) (progn (print (cat "[FAIL] " path ": the run acknowledges " (str (reverse (d/disk-acks x))))) 1))
+            ((not (and (equal (s/sort-strings (sys-readdir run)) (file-names (d/cached x))) (same-files run (d/cached x))))
+             (progn (print (cat "[FAIL] " path ": the files of the model differ from the files of the run")) 1))
+            (t (compare path rs (with-listed (names-of rs nil) (listed path (CASES) t nil)) (fx= seed (FIXED-SEED)) 0)))))
+  (def- file-names ((fs (list (pair str str)))) -> (list str) (if (null fs) nil (cons (car (car fs)) (file-names (cdr fs)))))
+  (def- sync-part ((path str) (dir str) (seed i64)) -> i64 (!io !fs !fs-ro !try !exec)
+    (let* ((run (cat dir "/run")) (es (record path run "" 0))
+           (x (disk-at (d/disk-new run) es 5)) (before (disk-before (d/disk-new run) (d/disk-new run) es 5)) (r0 (look-run path dir x "" 0)) (base (d/parse-trace (take-file (cat dir "/look.log")) (cat dir "/look")))
+           (rs (reverse (syncs path dir "fsync" 1 (count-calls es "fsync" 0) seed (syncs path dir "fdatasync" 1 (count-calls es "fdatasync" 0) seed nil))))
+           (os (append (full-disk path dir x) (opens path dir before x (list "pwrite64" "write" "fdatasync" "fsync" "ftruncate" "renameat") 1 base nil))))
+      (if (not (and (fx= (car r0) 0) (s/contains (nth 1 r0) "no error"))) (progn (print (cat "[FAIL] " path ": the open without a fault reports " (nth 1 r0) (nth 2 r0))) 1)
+        (compare path (append (reverse os) rs) (with-listed (names-of (append os rs) nil) (listed path (CASES) nil nil)) (fx= seed (FIXED-SEED)) 0))))
+  (def- deep-part ((path str) (dir str) (seed i64)) -> i64 (!io !fs !fs-ro !try !exec)
+    (let* ((run (cat dir "/run")) (es (record path run "" 0))
+           (rs (pairs path dir "fsync" 1 (count-calls es "fsync" 0) 1 seed (pairs path dir "fdatasync" 1 (count-calls es "fdatasync" 0) 1 seed nil))))
+      (compare path rs (names-of rs nil) nil 0)))
+
+  ;; One state again: the verdict.
+  (def- replay-to ((x d/Disk) (es (list d/Ev)) (i i64) (z i64)) -> d/Disk
+    (cond ((or (null es) (fx> i z)) x)
+          ((and (fx= i z) (store-sync? x (car es))) x)
+          (t (replay-to (d/disk-step x (car es)) (cdr es) (next x (car es) i) z))))
+  (def- one ((dir str) (path str) (call str) (k i64) (i i64) (kind str) (seed i64)) -> i64 (!io !fs !fs-ro !try !exec)
+    (let* ((run (cat dir "/run")) (x (replay-to (d/disk-new run) (record path run call k) 0 i)) (bad (fail-here path (cat dir "/look") x kind seed)) (why (if (null bad) "" (cat (bad-why (car bad)) (if (null (bad-lost (car bad))) "" (cat ", lost: " (ranges (bad-lost (car bad)) "")))))))
+      (print (cat "acknowledged " (str (reverse (d/disk-acks x))) ", begun " (str (d/disk-tried x)) "\n" (if (equal why "") "good" (cat "[FAIL] " why))))
+      (if (equal why "") 0 1)))
+
+  ;; The events of a run that touch the store, one line each: number, call, file, offset or length, bytes, result.
+  (def- events ((x d/Disk) (es (list d/Ev)) (i i64)) -> i64 !io
+    (if (null es) 0
+      (let ((line (d/show-ev x (car es)))) (progn (if (equal line "") nil (print (cat (str i) " " line))) (events (d/disk-step x (car es)) (cdr es) (next x (car es) i))))))
+
+  (type Env (list (pair str str)))
+  (type Job (tuple str (list str) Env str i64))
+  (type Done (tuple str i64 str str i64))
+  (def- jobs ((dir str) (seed i64) (deep bool) (paths (list str))) -> (list Job) (!io !fs !fs-ro)
+    (if (null paths) nil
+      (let ((job (lambda ((part str)) -> Job (let ((sub-dir (cat dir "/" part "-" (car paths)))) (progn (sys-mkdir sub-dir) (vec sub-dir (again-with (list part (car paths) sub-dir (str seed))) nil "/" (if deep 3000 100)))))))
+        (if deep (cons (job "deep") (jobs dir seed deep (cdr paths))) (cons (job "syncs") (cons (job "power") (jobs dir seed deep (cdr paths))))))))
+  (def- report ((rs (list Done)) (bad i64)) -> i64 (!io !fs-ro)
+    (if (null rs) bad
+      (let* ((r (car rs)) (rc (at r 1)))
+        (progn (if (equal (at r 2) "") nil (print (s/rstrip-nl (at r 2))))
+               (if (or (fx= rc 0) (s/contains (at r 2) "[FAIL]")) nil
+                 (print (cat "[FAIL] " (sh/basename (at r 0)) " ends with status " (str rc) ": " (at r 3) (if (null (sys-lstat (cat (at r 0) "/now"))) "" (cat "\n  " (read-file (cat (at r 0) "/now")))))))
+               (report (cdr rs) (if (fx= rc 0) bad (fx+ bad 1)))))))
+
+  (def- strange ((cs (list Case))) -> (list str)
+    (cond ((null cs) nil) ((null (member (at (car cs) 0) (w/PATHS))) (cons (at (car cs) 0) (strange (cdr cs)))) (t (strange (cdr cs)))))
+  ;; The folder for the files: in memory, because a store syncs often, or else TMPDIR.
+  (def- place () -> str !fs-ro (if (null (sys-stat "/dev/shm")) "" "/dev/shm"))
+  ;; With the actor runtime writes, syncs and renames have to come from three threads, or the suite shows nothing new.
+  (def- three-threads ((dir str)) -> i64 (!io !fs !fs-ro !exec)
+    (let* ((_ (fresh dir)) (r (traced "disk" dir (cat dir ".log") "" 0 (list "work" "disk" dir))) (x (take-file (cat dir ".log"))) (a (thread-of x "pwrite64")) (b (thread-of x "fdatasync")) (c (thread-of x "renameat")))
+      (if (and (fx= (car r) 0) (fx> a 0) (fx> b 0) (fx> c 0) (not (fx= a b)) (not (fx= b c)) (not (fx= a c))) (progn (empty dir (sys-readdir dir)) 0)
+        (progn (print (cat "[FAIL] writes, syncs and renames run on the threads " (str a) ", " (str b) " and " (str c) ", not on three")) 1))))
+  (def- thread-of ((log str) (call str)) -> i64
+    (let ((p (string-find log (cat " " call "(") 0))) (if (fx< p 0) 0 (leading-num (sub log (line-start log p) p) 0 0))))
+  (def- line-start ((x str) (p i64)) -> i64 (if (or (fx<= p 0) (fx= (byte x (fx- p 1)) 10)) p (line-start x (fx- p 1))))
+  (def- traces? () -> bool !exec
+    (fx= 0 (car (sys-exec (list "strace" "-qq" "-o" "/dev/null" "-e" "trace=openat,io_uring_setup" "-e" "inject=io_uring_setup:error=ENOSYS" "/bin/true") ""))))
+
+  (def- all ((seed i64) (deep bool) (acr bool)) -> i64 (!io !fs !fs-ro !try !exec !actors)
+    (cond ((not (traces?)) (print "[FAIL] power_fail_test needs strace, and strace is missing or may not trace a child here. Install it (apt-get install strace). The test does not skip.") 1)
+          ((not (null (strange (CASES)))) (print (cat "[FAIL] CASES names a path that is not in PATHS: " (str (strange (CASES))))) 1)
+          (t (let* ((_ (print (cat "power_fail_test: seed " (str seed))))
+                    (m (model-part)) (bad (sh/with-temp-dir-in (place) "alien_power"
+                           (lambda ((dir str)) -> i64 (fx+ (if acr (three-threads (cat dir "/run")) 0) (report (sh/run-parallel 4 (jobs dir seed deep (w/PATHS))) (if (fx= m 0) 0 1)))))))
+               (print (if (fx= bad 0) "power_fail_test: PASSED" (cat "power_fail_test: FAILED, " (str bad) " parts")))
+               (if (fx= bad 0) 0 1)))))
+
+  ;; The commits of a path, or with tried from 0 on a look at its store, done by an actor of its own.
+  (def- in-actor ((path str) (dir str) (tried i64)) -> i64 (!io !fs !fs-ro !try !actors)
+    (let* ((_ (spawn worker (list (self) path dir tried))) (r (recv))) (if (fixnump r) 0 (error (cat "the worker ended: " (str r))))))
+  (def- worker ((parent any) (path str) (dir str) (tried i64)) -> i64 (!io !fs !fs-ro !try !actors)
+    (match (res/from-try (xa-try (lambda () -> i64 (if (fx< tried 0) (w/work path dir (COMMITS)) (look-part path dir tried)))))
+      ((res/Ok v) (let ((_ (send parent v))) 0)) ((res/Err e) (let ((_ (send parent e))) 1))))
+  (def- num ((x str)) -> i64 (let ((v (s/parse-int-strict x))) (if (null v) (error (cat "not a number: " x)) v)))
+  (def- given ((a (list str))) -> (list str) (cond ((null a) nil) ((not (equal (car a) "--call")) a) (t (behind-dashes a))))
+  (def- behind-dashes ((a (list str))) -> (list str) (cond ((null a) nil) ((equal (car a) "--") (cdr a)) (t (behind-dashes (cdr a)))))
+  ;; The whole program: its exit status.
+  (def cli ((acr bool)) -> i64 (!io !fs !fs-ro !try !exec !actors)
+    (let* ((a (given (cdr (sys-argv)))) (n (len a)) (c (if (fx= n 0) "" (car a))))
+      (cond ((fx= n 0) (all (FIXED-SEED) nil acr))
+            ((and (equal c "deep") (fx= n 1)) (all (FIXED-SEED) t acr))
+            ((and (equal c "seed") (fx= n 2)) (all (num (nth 1 a)) nil acr))
+            ((and (equal c "work") (fx= n 3)) (in-actor (nth 1 a) (nth 2 a) -1) 0)
+            ((and (equal c "look") (fx= n 4)) (in-actor (nth 1 a) (nth 2 a) (num (nth 3 a))))
+            ((and (equal c "power") (fx= n 4)) (power-part (nth 1 a) (nth 2 a) (num (nth 3 a))))
+            ((and (equal c "syncs") (fx= n 4)) (sync-part (nth 1 a) (nth 2 a) (num (nth 3 a))))
+            ((and (equal c "deep") (fx= n 4)) (deep-part (nth 1 a) (nth 2 a) (num (nth 3 a))))
+            ((and (equal c "events") (fx= n 4)) (sh/with-temp-dir-in (place) "alien_power" (lambda ((dir str)) -> i64 (events (d/disk-new (cat (fresh (cat dir "/one")) "/run")) (record (nth 1 a) (cat dir "/one/run") (nth 2 a) (num (nth 3 a))) 0))))
+            ((and (equal c "one") (fx= n 7)) (sh/with-temp-dir-in (place) "alien_power" (lambda ((dir str)) -> i64 (one (fresh (cat dir "/one")) (nth 1 a) (nth 2 a) (num (nth 3 a)) (num (nth 4 a)) (nth 5 a) (num (nth 6 a))))))
+            (t (print "usage: power_fail_test.aln [seed N | deep | one PATH CALL NUMBER EVENT KIND SEED | events PATH CALL NUMBER], NUMBER 0 for no failed sync") 2)))))
