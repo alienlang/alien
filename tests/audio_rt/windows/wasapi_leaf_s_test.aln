@@ -257,7 +257,8 @@
         (compile-leaf root src tgt "-O2" short (cat short ".h"))
         (must "link short block" (link (cat short ".o")))
         (let ((r (sh/exec-cmd (list bin) "")))
-          (or (and (not (fx= (at r 0) 0)) (s/contains (at r 2) "heap-buffer-overflow"))
+          (or (and (not (fx= (at r 0) 0)) (s/contains (at r 2) "AddressSanitizer: heap-buffer-overflow")
+                   (progn (print "[OK] wasapi_leaf_s_test (AddressSanitizer: short block heap-buffer-overflow)") t))
               (error (cat "[FAIL] wasapi_leaf_s_test: short sample memory went unnoticed:\n" (at r 2)))))))))
 
 ;; MinGW command that links the three C files and `extra` into `w`/`dll`.
@@ -273,7 +274,7 @@
           (progn (compile-leaf root (sh/path-join root (at d 0)) tgt "-O2" (sh/path-join dir (at d 1))
                                (sh/path-join dir (at d 2))) t))
         (list (vec "lib/audio_rt/adsp_native_leaf_s.aln" "native" "adsp_native_leaf_s.h")
-              (vec "ext/audio_rt/native/adsp_native_core_leaf_s.aln" "core" "adsp_native_core_leaf_s.h")
+              (vec "ext/audio_rt/native/adsp_native_core_leaf_s.als" "core" "adsp_native_core_leaf_s.h")
               (vec (leaf-src) "wasapi" "adsp_wasapi_leaf_s.h"))))
 
 ;; Real PE links with COFF leaves and with the C copies, where omitting the WASAPI object must fail.

@@ -10,6 +10,7 @@
 (import native.native_core_leaf_s_driver_wrapper :only (wrapper-driver))
 (import native.native_core_leaf_s_faults :only (mutants run-mutants wrapper-srcs run-wrapper c-mutants run-c-mutants
     check-order))
+(import native.native_core_leaf_s_abi :only (check-abi))
 (import native.native_core_leaf_s_windows :only (check-windows))
 
 ;; Host target for the object the harness links, or "" when this host can't run one.
@@ -19,8 +20,9 @@
 
 ;; Build, audit and test the real leaves, wrappers and planted faults.
 (def- run-in ((cc str) (root str) (dir str) (tgt str)) -> i64 (!io !fs !fs-ro !exec)
-  (let ((leaf (sh/path-join root "ext/audio_rt/native/adsp_native_core_leaf_s.aln")))
+  (let ((leaf (sh/path-join root "ext/audio_rt/native/adsp_native_core_leaf_s.als")))
     (if (and (build-leaves root dir tgt leaf)
+             (check-abi cc root dir tgt leaf)
              (compile-register-probe cc root dir tgt)
              (compile-driver root dir tgt "core_driver" nil (core-driver))
              (compile-driver root dir tgt "wrap_driver" nil (wrapper-driver tgt))
@@ -31,7 +33,7 @@
              (run-mutants cc root dir tgt (read-file leaf) (mutants))
              (run-c-mutants cc root dir (c-mutants))
              (check-order root dir tgt leaf))
-        (progn (print "[OK] native_core_leaf_s_test (4 verified targets; 14 leaf and 8 wrapper mutants rejected)") 0)
+        (progn (print "[OK] native_core_leaf_s_test (5 verified targets; 14 leaf and 10 integration mutants rejected)") 0)
         (progn (print-err "[FAIL] native_core_leaf_s_test") 1))))
 
 ;; Entry point for the effectful audio_rt runner.

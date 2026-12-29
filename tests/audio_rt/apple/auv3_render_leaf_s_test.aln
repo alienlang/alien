@@ -305,7 +305,7 @@
          (probed (sh/path-join dir "probed.aln"))
          (probed-src (cat (read-file transfer) (view-probes)))
          (native (sh/path-join root "lib/audio_rt/adsp_native_leaf_s.aln"))
-         (core (sh/path-join root "ext/audio_rt/native/adsp_native_core_leaf_s.aln"))
+         (core (sh/path-join root "ext/audio_rt/native/adsp_native_core_leaf_s.als"))
          (audio (sh/path-join root "ext/audio_rt"))
          (kill (lambda ((kind str) (faults (list (vec str)))) -> bool
                  (kill-mutants root dir target probed-src "transfer" "adsp_auv3_render_leaf_s" kind

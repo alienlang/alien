@@ -174,7 +174,7 @@
                       ((equal name "adsp_shim_leaf_s.aln") (list "--allow-fp-simd" "--emit-leaf-sigs"))
                       ((equal name "adsp_aaudio_core_leaf_s.als") (aa-core-leaf-flags))
                       ((equal name "adsp_coreaudio_core_leaf_s.als") (ca-core-leaf-flags))
-                      ((member name (list "adsp_coreaudio_host_leaf_s.aln" "adsp_native_core_leaf_s.aln")) (list "--allow-fp-simd"))
+                      ((member name (list "adsp_coreaudio_host_leaf_s.aln" "adsp_native_core_leaf_s.als")) (list "--allow-fp-simd"))
                       (t nil)))
          (r (sh/exec-cmd (append (list (sh/path-join root "build/alien") "--alien-s" "--hidden" "-O2" "--verify-ir" "--target" tgt)
                                  flags options (list "--file" (sh/path-join root src) "--out-obj" out "--emit-header" header)) "")))
@@ -190,7 +190,7 @@
                       ((equal name "adsp_shim_leaf_s.aln") (list "--allow-fp-simd" "--emit-leaf-sigs"))
                       ((equal name "adsp_aaudio_core_leaf_s.als") (aa-core-leaf-flags))
                       ((equal name "adsp_coreaudio_core_leaf_s.als") (ca-core-leaf-flags))
-                      ((member name (list "adsp_coreaudio_host_leaf_s.aln" "adsp_native_core_leaf_s.aln")) (list "--allow-fp-simd"))
+                      ((member name (list "adsp_coreaudio_host_leaf_s.aln" "adsp_native_core_leaf_s.als")) (list "--allow-fp-simd"))
                       (t nil))))
     (append (list (sh/path-join root "build/alien") "--alien-s" "--hidden" "-O2" "--verify-ir" "--target" tgt)
             flags options (list "--file" (sh/path-join root src) "--out-obj" out "--emit-header" header))))
@@ -224,7 +224,7 @@
 
 ;; Leaf modules of the native gate.
 (def- gate-leaves () -> (list str)
-  (list "lib/audio_rt/adsp_native_leaf_s.aln" "ext/audio_rt/native/adsp_native_core_leaf_s.aln" "ext/audio_rt/native/adsp_shim_leaf_s.aln"))
+  (list "lib/audio_rt/adsp_native_leaf_s.aln" "ext/audio_rt/native/adsp_native_core_leaf_s.als" "ext/audio_rt/native/adsp_shim_leaf_s.aln"))
 ;; The smoke leaves, then the sampler record of the backtrace checks.
 (def- smoke-leaf () -> str "tests/audio_rt/compiler/a64_smoke_s.aln")
 (def- smoke-state () -> str "tests/audio_rt/bridges/a64_smoke_state.als")
@@ -580,10 +580,11 @@
         "adsp_s_smoke_regs_arm" "adsp_s_smoke_verdict" "adsp_s_smoke_dump" "adsp_s_smoke_energy1" "adsp_s_smoke_energy2"
         "adsp_s_smoke_w3_arg" "adsp_s_smoke_bt_arm" "adsp_s_smoke_bt_sample" "adsp_s_smoke_bt_more" "adsp_s_smoke_bt_ok"))
 
-;; Expected 11 hidden Typed Alien-S leaves in `ext/audio_rt/native/adsp_native_core_leaf_s.aln`.
+;; Expected 15 hidden Typed Alien-S leaves in `ext/audio_rt/native/adsp_native_core_leaf_s.als`.
 (def- core-leaf-expected-syms () -> (list str)
   (list "adsp_s_core_fifo_avail" "adsp_s_core_fifo_clear" "adsp_s_core_monotonic_ns" "adsp_s_core_stats_record"
-        "adsp_s_core_producer_try_enter" "adsp_s_core_swap_u32_move" "adsp_s_core_swap_slot_begin"
+        "adsp_s_core_producer_try_enter" "adsp_s_core_producer_update" "adsp_s_core_wait_step"
+        "adsp_s_core_fifo_plan" "adsp_s_core_fifo_commit" "adsp_s_core_swap_u32_move" "adsp_s_core_swap_slot_begin"
         "adsp_s_core_swap_abort" "adsp_s_core_swap_push_fanout" "adsp_s_core_swap_blend" "adsp_s_core_swap_proc_begin"))
 
 ;; Return first `readelf -sW` line exposing a non-HIDDEN (`DEFAULT`/`PROTECTED`) `adsp_s_*` symbol, or "".

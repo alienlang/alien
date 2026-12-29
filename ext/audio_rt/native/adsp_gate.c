@@ -25,23 +25,9 @@
 #include <sys/mman.h>
 #include <time.h>
 #endif
-#define SIZE(t, a) sizeof(struct adsp_##t) == a##_SIZEOF
-#define STAT(f) && ADSP_OFFSET(shim_stats, f, adspshimstats_OFF_##f)
-#define VT(f) && ADSP_OFFSET(kernel_vtable, f, adspkernelvtable_OFF_##f)
-_Static_assert(sizeof(struct adsp_shim_stats) == 96 && _Alignof(struct adsp_shim_stats) == 8 &&
+_Static_assert(ADSP_SHIM_LAYOUT && _Alignof(struct adsp_shim_stats) == 8 &&
   ADSP_OFFSET(shim_stats, min_callback_frames, 88) && ADSP_OFFSET(shim_stats, max_callback_frames, 92) &&
-  sizeof(struct adsp_kernel_vtable) == 144 && sizeof(struct adsp_gate) == 12 && sizeof(struct adsp_producer_gate) == 4 &&
-  ADSP_ABI_VERSION_V1 == 1u && ADSP_KERNEL_MAX_FRAMES_CEIL == 4096u && ADSP_DEFAULT_H_MAX == 4096u
-#if !defined(_WIN32) || defined(ADSP_USE_WIN64_COFF_OBJ)
-  && SIZE(shim_stats, adspshimstats) STAT(callbacks_admitted) STAT(callbacks_rejected_unready) STAT(callbacks_rejected_closed)
-  STAT(callbacks_rejected_held) STAT(callbacks_oversized) STAT(callbacks_bad_buffers) STAT(chunk_errors) STAT(ts_discontinuities)
-  STAT(gap_frames_marked) STAT(frames_rendered) STAT(restarts) STAT(min_callback_frames) STAT(max_callback_frames)
-  && SIZE(kernel_vtable, adspkernelvtable) VT(abi_version) VT(layout_hash) VT(slab_bytes) VT(slab_align) VT(max_frames) VT(channels_in) VT(channels_out)
-  VT(latency_frames) VT(ring_capacity) VT(init) VT(param_set) VT(table_set) VT(bank_set) VT(prefault)
-  VT(position) VT(ring_push_n) VT(process) VT(process_interleaved)
-  && SIZE(producer_gate, adspproducergate) && ADSP_OFFSET(producer_gate, word, adspproducergate_OFF_word)
-#endif
-  , "adsp_gate ABI mismatch");
+  sizeof(struct adsp_producer_gate) == 4 && ADSP_PROD_ACTIVE == 1u && ADSP_PROD_PAUSE_REQ == 2u, "adsp_gate ABI mismatch");
 void adsp_shim_stats_init(struct adsp_shim_stats *st) { if (st) adsp_s_shim_stats_init((uint8_t *)st, sizeof(*st)); }
 void adsp_shim_stats_record_frames(struct adsp_shim_stats *st, uint32_t frames) { if (st) adsp_s_core_stats_record((uint8_t *)st, sizeof(*st), frames); }
 uint64_t adsp_monotonic_ns(void) {
@@ -55,10 +41,15 @@ uint64_t adsp_monotonic_ns(void) {
 #endif
 }
 static int adsp_wait_bit_clear(uint32_t *word, uint32_t set_bit, uint32_t wait_bit, uint64_t timeout_ns) {
-  if ((__atomic_fetch_or(word, set_bit, __ATOMIC_ACQ_REL) & wait_bit) == 0u) return 1;
+#if defined(_WIN32) && !defined(ADSP_USE_WIN64_COFF_OBJ)
+#define WAIT_STEP(first) (((first ? __atomic_fetch_or(word, set_bit, __ATOMIC_ACQ_REL) : __atomic_load_n(word, __ATOMIC_ACQUIRE)) & wait_bit) == 0u)
+#else
+#define WAIT_STEP(first) adsp_s_core_wait_step(word, set_bit, wait_bit, first)
+#endif
+  if (WAIT_STEP(1)) return 1;
   uint64_t start = adsp_monotonic_ns();
   for (uint32_t iter = 0u;; iter++) {
-    if ((__atomic_load_n(word, __ATOMIC_ACQUIRE) & wait_bit) == 0u) return 1;
+    if (WAIT_STEP(0)) return 1;
     int64_t step = adsp_s_wait_backoff_ns((int64_t)start, (int64_t)adsp_monotonic_ns(), (int64_t)timeout_ns, iter);
     if (step <= 0) return 0;
 #ifdef _WIN32
@@ -71,11 +62,16 @@ static int adsp_wait_bit_clear(uint32_t *word, uint32_t set_bit, uint32_t wait_b
   }
 }
 int adsp_gate_close_and_wait(struct adsp_gate *g, uint64_t timeout_ns) { return g ? adsp_wait_bit_clear(&g->word, ADSP_GATE_C, ADSP_GATE_B, timeout_ns) : 0; }
-void adsp_producer_gate_init(struct adsp_producer_gate *pg) { if (pg) __atomic_store_n(&pg->word, 0u, __ATOMIC_RELAXED); }
+#if defined(_WIN32) && !defined(ADSP_USE_WIN64_COFF_OBJ)
+#define PRODUCER_UPDATE(pg, op) ((op) == 0 ? (void)__atomic_store_n(&(pg)->word, 0u, __ATOMIC_RELAXED) : (void)__atomic_fetch_and(&(pg)->word, (op) == 1 ? ~ADSP_PROD_ACTIVE : ~ADSP_PROD_PAUSE_REQ, __ATOMIC_RELEASE))
+#else
+#define PRODUCER_UPDATE(pg, op) adsp_s_core_producer_update((uint8_t *)(pg), sizeof(*(pg)), op)
+#endif
+void adsp_producer_gate_init(struct adsp_producer_gate *pg) { if (pg) PRODUCER_UPDATE(pg, 0); }
 int adsp_producer_try_enter(struct adsp_producer_gate *pg) { return pg ? (int)adsp_s_core_producer_try_enter((uint8_t *)pg, sizeof(*pg)) : 0; }
-void adsp_producer_leave(struct adsp_producer_gate *pg) { if (pg) __atomic_fetch_and(&pg->word, ~ADSP_PROD_ACTIVE, __ATOMIC_RELEASE); }
+void adsp_producer_leave(struct adsp_producer_gate *pg) { if (pg) PRODUCER_UPDATE(pg, 1); }
 int adsp_producer_pause_and_wait(struct adsp_producer_gate *pg, uint64_t t) { return pg ? adsp_wait_bit_clear(&pg->word, ADSP_PROD_PAUSE_REQ, ADSP_PROD_ACTIVE, t) : 0; }
-void adsp_producer_resume(struct adsp_producer_gate *pg) { if (pg) __atomic_fetch_and(&pg->word, ~ADSP_PROD_PAUSE_REQ, __ATOMIC_RELEASE); }
+void adsp_producer_resume(struct adsp_producer_gate *pg) { if (pg) PRODUCER_UPDATE(pg, 2); }
 int adsp_validate_kernel_vtable(const struct adsp_kernel_vtable *vt, uint32_t h_max) {
   if (!vt || !adsp_s_vtable_ptrs_ok((const uint8_t *)vt, sizeof(*vt), h_max)) return 0;
   if (vt->abi_version() != ADSP_ABI_VERSION_V1) return 0;

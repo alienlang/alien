@@ -57,7 +57,7 @@
                 (alien-s-cmd root (list "--hidden" "-O2" "--allow-static-mut" "--verify-ir") tgt
                              (sh/path-join src "audio_bridge_atomic_s.aln") (sh/path-join dir "slot.o") nil))
           (leaf-job root dir tgt "lib/audio_rt/adsp_native_leaf_s.aln" "adsp_native_leaf_s" nil)
-          (leaf-job root dir tgt "ext/audio_rt/native/adsp_native_core_leaf_s.aln" "adsp_native_core_leaf_s" t)
+          (leaf-job root dir tgt "ext/audio_rt/native/adsp_native_core_leaf_s.als" "adsp_native_core_leaf_s" t)
           (leaf-job root dir tgt "ext/audio_rt/native/adsp_plugin_leaf_s.aln" "adsp_plugin_leaf_s" t)
           (leaf-job root dir tgt "ext/audio_rt/clap/adsp_clap_leaf_s.aln" "adsp_clap_leaf_s" nil))))
 

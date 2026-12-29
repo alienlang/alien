@@ -1,13 +1,6 @@
-;;; Typed Alien-S plain-state leaves for the native FIFO, gate clock, and hot-swap rack
-;;; (`ext/audio_rt/native/adsp_native_core_leaf_s.aln`; zero GC, zero libc, zero UND).
-;;; Compiled via `--alien-s --hidden --allow-fp-simd -O2 --verify-ir`, whose independent
-;;; verifier runs `--strict-unpriv`; `--emit-header` generates the only C declaration.
-;;; The C boundaries keep function-pointer calls, allocation, OS calls, the FIFO sample copies
-;;; (so a race detector instruments them as ordinary memcpy), and the atomics that
-;;; sit directly beside those points. Self-contained atomic operations live here with their
-;;; original C11 memory orders, and the race suites link a --tsan-atomics build of this same
-;;; module so ThreadSanitizer still sees every one of them. Struct offsets are pinned by
-;;; _Static_assert in the C file that passes each struct.
+;;; Native audio state, atomic publication and FIFO planning in zero-GC Typed Alien-S.
+;;; Host boundaries retain OS/allocation/vtable calls and the objectless Windows fallback.
+;;; native_core_leaf_s_test checks layouts, signatures, reference parity and mutation rejection.
 
 ;; The public FIFO aligns each index to 128 bytes. Describe the padding explicitly
 ;; so the plain-data layout can address those fields through the flattened slice ABI.
@@ -333,3 +326,41 @@
             (progn (field-put! SwapRack xfade_total r 0 (field-get SwapRack req_xfade_frames r 0)) (field-put! SwapRack xfade_pos r 0 0) (set! st 2)))
           (set! st prev))))
     (return (bit-or st (shl act 32)))))
+
+;; Acquire the peer index and plan a transfer without touching sample memory.
+;; The ring wraps to offset zero in the second span; the external block advances by len0.
+(def adsp_s_core_fifo_plan ((f (slice u8)) (ext (ptr f32)) (nf u32) (pop u32) (spans (ptr i64 mut))) -> i64
+  (if (or (slice-null? f) (< (len f) (sizeof NativeFifo)) (= nf 0)
+          (and (= pop 0) (ptr-null? ext)) (ptr-null? spans)) (return 0))
+  (let* ((buf i64 (field-get NativeFifo buf f 0))
+         (wr i64 (if (= pop 0) (atomic-load-u32 f (offsetof NativeFifo wr_idx) :relaxed)
+                              (atomic-load-u32 f (offsetof NativeFifo wr_idx) :acquire)))
+         (rd i64 (if (= pop 0) (atomic-load-u32 f (offsetof NativeFifo rd_idx) :acquire)
+                              (atomic-load-u32 f (offsetof NativeFifo rd_idx) :relaxed)))
+         (cap i64 (field-get NativeFifo cap_frames f 0)) (ch i64 (field-get NativeFifo chans f 0))
+         (used i64 (bit-and (- wr rd) 4294967295))
+         (avail i64 (if (= pop 0) (- cap used) used))
+         (take i64 (if (< nf avail) nf avail)) (idx i64 (if (= pop 0) wr rd))
+         (start i64 (bit-and idx (field-get NativeFifo mask f 0))))
+    (if (or (= buf 0) (< cap 2) (< ch 1) (> ch 32) (> used cap) (= take 0) (>= start cap)) (return 0))
+    (let ((first i64 (if (< (- cap start) take) (- cap start) take)))
+      (ptr-put-i64! spans 0 (* start ch))
+      (ptr-put-i64! spans 1 (* first ch))
+      (ptr-put-i64! spans 2 (* (- take first) ch))
+      (return (bit-or take (shl (+ idx take) 32))))))
+
+;; Publish only after C has copied or discarded both spans.
+(def adsp_s_core_fifo_commit ((owner (ptr u32 mut)) (next u32)) -> void
+  (atomic-store-u32! owner 0 next :release))
+
+;; Initialize, leave or resume a producer without changing unrelated handshake bits.
+(def adsp_s_core_producer_update ((pg (slice u8 mut)) (op u32)) -> void
+  (if (or (slice-null? pg) (< (len pg) (sizeof ProducerGate))) (return))
+  (if (= op 0) (atomic-store-u32! pg (offsetof ProducerGate word) 0 :relaxed)
+      (atomic-fetch-and-u32! pg (offsetof ProducerGate word) (if (= op 1) -2 -3) :release)))
+
+;; Set the close/pause request once, then acquire-poll the active bit on later steps.
+(def adsp_s_core_wait_step ((word (ptr u32 mut)) (set_bit u32) (wait_bit u32) (first u32)) -> i32
+  (if (ptr-null? word) (return 0))
+  (return (if (= (bit-and (if (= first 0) (atomic-load-u32 word 0 :acquire)
+                                         (atomic-fetch-or-u32! word 0 set_bit :acq-rel)) wait_bit) 0) 1 0)))

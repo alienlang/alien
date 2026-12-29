@@ -1,0 +1,173 @@
+;;; Source-derived native layouts and ABI checks; no executable C implementation is emitted.
+(module native.native_core_leaf_s_abi
+  (import sh :as sh)
+  (import str :as s)
+  (import audio_rt_host_helpers :only (find-tool))
+  (import native.native_core_leaf_s_host :only (compile-leaf plant-fault))
+  (export check-abi)
+
+  ;; Pair every field touched by the leaves with its public C declaration.
+  (def- records () -> (list (tuple str str str (list str)))
+    (list (vec "nativefifo" "adspspscfifo" "adsp_spsc_fifo" (list "buf" "cap_frames" "chans" "mask" "wr_idx" "rd_idx"))
+          (vec "shimstats" "adspshimstats" "adsp_shim_stats" (list "callbacks_admitted" "callbacks_rejected_unready"
+            "callbacks_rejected_closed" "callbacks_rejected_held" "callbacks_oversized" "callbacks_bad_buffers"
+            "chunk_errors" "ts_discontinuities" "gap_frames_marked" "frames_rendered" "restarts"
+            "min_callback_frames" "max_callback_frames"))
+          (vec "producergate" "adspproducergate" "adsp_producer_gate" (list "word"))
+          (vec "kernelvtable" "adspkernelvtable" "adsp_kernel_vtable" (list "abi_version" "layout_hash" "slab_bytes" "slab_align"
+            "max_frames" "channels_in" "channels_out" "latency_frames" "ring_capacity" "init" "param_set"
+            "table_set" "bank_set" "prefault" "position" "ring_push_n" "process" "process_interleaved"))))
+
+  ;; A declaration assertion reports a distinct marker, also used for mutation rejection.
+  (def- assertion ((expr str)) -> str (cat "_Static_assert(" expr ", \"native source ABI\");\n"))
+
+  ;; Compare offsets, widths, and scalar types. Pointer slots are u64 in the leaf layouts.
+  (def- fields ((a str) (c str) (xs (list str))) -> str
+    (if (null xs) ""
+      (let* ((f (car xs)) (af (cat "((" a " *)0)->" f)) (cf (cat "((struct " c " *)0)->" f)))
+        (cat (assertion (cat "offsetof(" a ", " f ") == offsetof(struct " c ", " f ")"))
+             (assertion (cat "sizeof(" af ") == sizeof(" cf ")"))
+             (if (or (equal c "adsp_kernel_vtable") (equal f "buf")) ""
+               (assertion (cat "__builtin_types_compatible_p(__typeof__(" af "), __typeof__(" cf "))")))
+             (fields a c (cdr xs))))))
+
+  ;; Both shipped leaf headers independently describe the four public records.
+  (def- layout ((a str) (c str) (xs (list str))) -> str
+    (cat (assertion (cat "sizeof(" a ") == sizeof(struct " c ")")) (fields a c xs)))
+
+  ;; Use only generated declarations for leaf offsets, widths and types.
+  (def- layouts ((xs (list (tuple str str str (list str))))) -> str
+    (if (null xs) ""
+      (let ((r (car xs)))
+        (cat (layout (at r 0) (at r 2) (at r 3)) (layout (at r 1) (at r 2) (at r 3))
+             (layouts (cdr xs))))))
+
+  ;; Pin every exported C adapter and the new leaf prototypes, including signedness and const.
+  (def- prototypes () -> (list (pair str str))
+    (list (cons "adsp_fifo_init" "int (*)(struct adsp_spsc_fifo *, float *, uint32_t, uint32_t)")
+          (cons "adsp_fifo_reset" "void (*)(struct adsp_spsc_fifo *)")
+          (cons "adsp_fifo_avail_read" "uint32_t (*)(const struct adsp_spsc_fifo *)")
+          (cons "adsp_fifo_avail_write" "uint32_t (*)(const struct adsp_spsc_fifo *)")
+          (cons "adsp_fifo_push" "uint32_t (*)(struct adsp_spsc_fifo *, const float *, uint32_t)")
+          (cons "adsp_fifo_pop" "uint32_t (*)(struct adsp_spsc_fifo *, float *, uint32_t)")
+          (cons "adsp_shim_stats_init" "void (*)(struct adsp_shim_stats *)")
+          (cons "adsp_shim_stats_record_frames" "void (*)(struct adsp_shim_stats *, uint32_t)")
+          (cons "adsp_monotonic_ns" "uint64_t (*)(void)")
+          (cons "adsp_gate_close_and_wait" "int (*)(struct adsp_gate *, uint64_t)")
+          (cons "adsp_producer_gate_init" "void (*)(struct adsp_producer_gate *)")
+          (cons "adsp_producer_try_enter" "int (*)(struct adsp_producer_gate *)")
+          (cons "adsp_producer_leave" "void (*)(struct adsp_producer_gate *)")
+          (cons "adsp_producer_pause_and_wait" "int (*)(struct adsp_producer_gate *, uint64_t)")
+          (cons "adsp_producer_resume" "void (*)(struct adsp_producer_gate *)")
+          (cons "adsp_validate_kernel_vtable" "int (*)(const struct adsp_kernel_vtable *, uint32_t)")
+          (cons "adsp_slab_alloc" "void *(*)(uint32_t, uint32_t, int *)")
+          (cons "adsp_slab_free" "void (*)(void *, uint32_t, int)")
+          (cons "adsp_s_core_fifo_plan" "int64_t (*)(const uint8_t *, int64_t, const float *, uint32_t, uint32_t, int64_t *)")
+          (cons "adsp_s_core_fifo_commit" "void (*)(uint32_t *, uint32_t)")
+          (cons "adsp_s_core_producer_update" "void (*)(uint8_t *, int64_t, uint32_t)")
+          (cons "adsp_s_core_wait_step" "int32_t (*)(uint32_t *, uint32_t, uint32_t, uint32_t)")))
+
+  ;; Use C's type relation on declarations, preserving pointee and result types.
+  (def- signatures ((xs (list (pair str str)))) -> str
+    (if (null xs) "" (cat (assertion (cat "__builtin_types_compatible_p(__typeof__(&" (car (car xs)) "), "
+                                         (cdr (car xs)) ")")) (signatures (cdr xs)))))
+
+  ;; Source-derived record checks plus the original host ABI constants and alignments.
+  (def- declarations () -> str
+    (cat "#include \"adsp_fifo.h\"\n#include \"adsp_gate.h\"\n#include \"source_core.h\"\n#include \"source_native.h\"\n"
+         (layouts (records)) (signatures (prototypes))
+         (assertion "__builtin_types_compatible_p(__typeof__(((struct adsp_kernel_vtable *)0)->abi_version), uint32_t (*)(void))")
+         (assertion "_Alignof(struct adsp_spsc_fifo) == 128 && _Alignof(struct adsp_shim_stats) == 8")
+         (assertion "sizeof(struct adsp_gate) == 12 && offsetof(struct adsp_gate, word) == 0 && offsetof(struct adsp_gate, ready) == 4 && offsetof(struct adsp_gate, ever_opened) == 8")
+         (assertion "ADSP_ABI_VERSION_V1 == 1 && ADSP_KERNEL_MAX_FRAMES_CEIL == 4096 && ADSP_DEFAULT_H_MAX == 4096 && ADSP_PROD_ACTIVE == 1 && ADSP_PROD_PAUSE_REQ == 2")
+         (assertion "__builtin_types_compatible_p(__typeof__(((struct adsp_spsc_fifo *)0)->buf), float *)")))
+
+  ;; Compile declarations only against a selected copy of the source headers.
+  (def- compile-declarations ((cc str) (dir str) (inc str)) -> (vec any) !exec
+    (sh/exec-cmd (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" (cat "-I" inc) (cat "-I" dir)
+                      "-fsyntax-only" "-x" "c" "-") (declarations)))
+
+  ;; Independent changes to real C declarations must fail for an ABI assertion.
+  (def- mutations () -> (list (tuple str str str))
+    (list (vec "fifo" "float *buf;" "double *buf;")
+          (vec "fifo" "uint32_t chans;" "uint64_t chans;")
+          (vec "fifo" "uint32_t rd_idx;" "int32_t rd_idx;")
+          (vec "gate" "uint32_t (*abi_version)(void);" "uint64_t (*abi_version)(void);")
+          (vec "gate" "#define ADSP_PROD_ACTIVE    (1u << 0)" "#define ADSP_PROD_ACTIVE    (1u << 2)")
+          (vec "fifo" "ADSP_FIFO_ALIGN128 uint32_t wr_idx;" "uint32_t wr_idx;")
+          (vec "fifo" "uint32_t adsp_fifo_pop(" "uint64_t adsp_fifo_pop(")
+          (vec "fifo" "const float *src, uint32_t n_frames" "float *src, uint32_t n_frames")
+          (vec "fifo" "float *backing, uint32_t cap_frames" "double *backing, uint32_t cap_frames")
+          (vec "gate" "uint32_t min_callback_frames;" "uint64_t min_callback_frames;")
+          (vec "gate" "uint32_t ready;" "uint64_t ready;")
+          (vec "gate" "int adsp_producer_try_enter(" "uint32_t adsp_producer_try_enter(")
+          (vec "gate" "struct adsp_gate *g, uint64_t timeout_ns);" "struct adsp_gate *g, uint32_t timeout_ns);")))
+
+  ;; Shadow only the selected header; the baseline is compiled again with each independent fault.
+  (def- reject-mutations ((cc str) (root str) (dir str) (inc str) (xs (list (tuple str str str)))) -> bool (!io !fs !fs-ro !exec)
+    (or (null xs)
+        (let* ((m (car xs)) (name (cat "adsp_" (at m 0) ".h")) (out (sh/path-join inc name))
+               (src (read-file (sh/path-join root (cat "ext/audio_rt/native/" name)))))
+          (and (plant-fault src out (at m 1) (at m 2) name)
+               (let* ((r (compile-declarations cc dir inc))
+                      (rejected (and (not (fx= (at r 0) 0)) (s/contains (at r 2) "native source ABI"))))
+                 (write-file out src)
+                 (if rejected (reject-mutations cc root dir inc (cdr xs))
+                   (progn (print-err (cat "[FAIL] native declaration mutant survived: " (at m 1) "\n" (at r 2))) nil)))))))
+
+  ;; The core module must preserve physical layout and C ABI signatures.
+  (def- leaf-mutations () -> (list (pair str str))
+    (list (cons "(chans u32)" "(chans u64)") (cons "(mask u32)" "(mask i32)") (cons "(cap_frames u32)" "(cap_frames u64)")
+          (cons "(min_callback_frames u32)" "(min_callback_frames u64)")
+          (cons "(max_callback_frames u32)" "(max_callback_frames u64)")
+          (cons "(word u32)" "(word u64)") (cons "(nf u32)" "(nf u64)")
+          (cons "(pop u32)" "(pop u64)") (cons "(set_bit u32)" "(set_bit u64)")))
+
+  ;; Pin each shared layout in the original native leaf as well.
+  (def- native-mutations () -> (list (pair str str))
+    (list (cons "(wr_idx u32 :align 128)" "(wr_idx u32 :align 64)")
+          (cons "(abi_version u64) (layout_hash u64)" "(layout_hash u64) (abi_version u64)")
+          (cons "(callbacks_admitted u64) (callbacks_rejected_unready u64)" "(callbacks_rejected_unready u64) (callbacks_admitted u64)")
+          (cons "AdspProducerGate (word u32)" "AdspProducerGate (word i32)")))
+
+  ;; Regenerate each mutant's declarations from Alien-S; compilation failure is not a mutation kill.
+  (def- reject-leaf-mutations ((cc str) (root str) (dir str) (inc str) (tgt str) (src str) (header str)
+                               (xs (list (pair str str)))) -> bool (!io !fs !exec)
+    (or (null xs)
+        (let* ((path (sh/path-join dir "abi_mutant.als")) (hdr (sh/path-join dir header))
+               (good (read-file hdr)) (m (car xs)))
+          (and (plant-fault src path (car m) (cdr m) "Alien-S declaration")
+               (compile-leaf root path tgt (list "--emit-struct-defs") (sh/path-join dir "abi_mutant.o") hdr)
+               (let* ((r (compile-declarations cc dir inc))
+                      (rejected (and (not (fx= (at r 0) 0)) (s/contains (at r 2) "native source ABI"))))
+                 (write-file hdr good)
+                 (if rejected (reject-leaf-mutations cc root dir inc tgt src header (cdr xs))
+                   (progn (print-err (cat "[FAIL] Alien-S declaration mutant survived: " (car m) "\n" (at r 2))) nil)))))))
+
+  ;; Compile the production adapter with altered packing. Diagnose the layout assertion itself.
+  (def- check-packed-fifo ((root str) (dir str)) -> bool (!io !exec)
+    (if-some (clang (find-tool "clang"))
+      (let ((r (sh/exec-cmd (list clang "-std=c11" "-fpack-struct=16" (cat "-I" dir) "-fsyntax-only"
+                               (sh/path-join root "ext/audio_rt/native/adsp_fifo.c")) "")))
+        (or (and (not (fx= (at r 0) 0)) (s/contains (at r 2) "FIFO ABI mismatch"))
+            (progn (print-err (cat "[FAIL] packed FIFO missed production layout assertion:\n" (at r 2))) nil)))
+      (progn (print "[SKIP] native source ABI (packed FIFO): Clang not found") t)))
+
+  ;; Compare both generated leaf headers with the C declarations and reject mutations.
+  (def check-abi ((cc str) (root str) (dir str) (tgt str) (leaf str)) -> bool (!io !fs !fs-ro !exec)
+    (let* ((inc (sh/path-join dir "abi/native")) (base (sh/path-join dir "abi"))
+           (native (sh/path-join root "lib/audio_rt/adsp_native_leaf_s.aln")))
+      (and (sh/mkdir-p inc)
+           (compile-leaf root leaf tgt (list "--emit-struct-defs") (sh/path-join dir "source_core.o") (sh/path-join dir "source_core.h"))
+           (compile-leaf root native tgt (list "--emit-struct-defs") (sh/path-join dir "source_native.o") (sh/path-join dir "source_native.h"))
+           (progn
+             (write-file (sh/path-join base "adsp_abi.h") (read-file (sh/path-join root "ext/audio_rt/adsp_abi.h")))
+             (write-file (sh/path-join inc "adsp_gate.h") (read-file (sh/path-join root "ext/audio_rt/native/adsp_gate.h")))
+             (write-file (sh/path-join inc "adsp_fifo.h") (read-file (sh/path-join root "ext/audio_rt/native/adsp_fifo.h")))
+             (let ((r (compile-declarations cc dir inc)))
+               (or (fx= (at r 0) 0) (progn (print-err (at r 2)) nil))))
+           (reject-mutations cc root dir inc (mutations))
+           (reject-leaf-mutations cc root dir inc tgt (read-file leaf) "source_core.h" (leaf-mutations))
+           (reject-leaf-mutations cc root dir inc tgt (read-file native) "source_native.h" (native-mutations))
+           (check-packed-fifo root dir)
+           (progn (print "[OK] native source ABI: 4 records and 38 fields in each leaf header; declaration and packing mutants rejected") t)))))
