@@ -171,7 +171,7 @@
 (def- xab-x64-mem ((ins list)) -> any
   (let* ((op (car ins)) (sib (xav-sd-x64-sib ins)))
     (cond
-      ((or (equal op 18) (equal op 20)) (list (vec 1 4 -1 1 -8 8 nil))) ((equal op 19) (list (vec 0 4 -1 1 0 8 t)))
+      ((or (equal op 18) (equal op 20) (equal op 425)) (list (vec 1 4 -1 1 -8 8 nil))) ((equal op 19) (list (vec 0 4 -1 1 0 8 t)))
       ((not (null (member op '(54 55 243 244 430 431 436 438 477)))) 'unk)
       ((not (null sib))
        (list (vec (cond ((equal (nth 5 sib) -1) 0) ((equal op 190) 2) (t 1)) (nth 0 sib) (nth 1 sib) (xav-sd-pow2 (nth 2 sib)) (nth 3 sib) (nth 4 sib) (or (equal op 44) (equal op 187)))))
@@ -235,7 +235,7 @@
     (cond ((fx= g 0) st) ((and (vecp r) (or (equal (at r 1) 'sign) (equal (at r 1) 'abi-scan))) (xav-sd-cc st (vec (at r 0) (at r 1) g)))
           (t (xav-sd-cc st (vec -1 'abi-undefined g))))))
 ;; Flags that x86-64 `ins` sets whatever they were before. A shift or rotation by 0 sets none, nor is the count in `cl` known. A
-;; flag that the instruction leaves undefined, such as ZF after `imul`, may keep its old value and is not listed.
+;; flag that the processor leaves undefined is not listed; `xab-flag-undef` makes it unset even after a prior compare.
 (def- xab-flag-defs ((ins list)) -> i64
   (let* ((op (car ins)) (k (if (and (fx>= (xav-list-len ins) 3) (fixnump (nth 2 ins))) (nth 2 ins) 0)) (c (case op ((285 286 137) (fxand k 31)) (else (fxand k 63)))))
     (case op
@@ -247,8 +247,19 @@
       ((34 35 36 285 286) (cond ((fx= c 0) 0) ((fx= c 1) 31) (t 15))) ((137 183) (cond ((fx= c 0) 0) ((fx= c 1) 17) (t 1)))
       ((37 63 64 77 283 284) 17) ((78 139) 4) (189 5) (263 1) (392 29)
       (else 0))))
-;; Flags that some path to `st` has not set since the entry, a call or a `syscall`, which only `pushfq` asks for. Bits 8 to 12 of the
-;; state's flag word hold them, so a join unites them.
+;; Flags that the processor may leave undefined, independent of defined operand bits. A masked zero count preserves flags;
+;; variable-count shifts may execute a count greater than one, so OF is undefined unless the count is known to be 0 or 1.
+(def- xab-flag-undef ((st vec) (ins list)) -> i64
+  (let* ((op (car ins)) (w (case op ((137 285 286) 32) (else 64)))
+         (k (case op ((57 58 67) (xav-sd-const (xav-sd-get st 1)))
+              (else (if (and (fx>= (xav-list-len ins) 3) (fixnump (nth 2 ins))) (nth 2 ins) nil))))
+         (c (if (fixnump k) (fxand k (fx- w 1)) -1)))
+    (case op
+      ((65 66 238 433 434) 31) ((37 63 64 77 283 284) 14) ((78 139) 27) ((189 263) 26) (392 2)
+      ((34 35 36 57 58 67 137 183 285 286) (if (or (fx= c 0) (fx= c 1)) 0 16))
+      (else 0))))
+;; Flags that some path to `st` has not set since entry/call/syscall, or that an instruction leaves processor-undefined.
+;; Only `pushfq` asks for this set. Bits 8 to 12 of the state's flag word hold it, so a join unites it.
 (def- xab-unset ((st vec)) -> i64 (fxand (fxshr (at st 4) 8) 31))
 ;; `st` with that set `u`.
 (def- xab-with-unset ((st vec) (u i64)) -> vec
@@ -441,12 +452,12 @@
          (out (lambda ((s vec) (fg i64)) -> (pair any str)
                 (if (not x64) (cons s "")
                   (let ((kp (fx- 31 (xab-flag-defs ins))))
-                    (cons (xab-with-unset (xab-with-garb (xab-keep-scan s sc ins) (fxor fg (fxand (fxand (xab-cc-garb sc) kp) (fx- 31 fg)))) (if (equal op 53) 31 (fxand (xab-unset sc) kp))) "")))))
+                    (cons (xab-with-unset (xab-with-garb (xab-keep-scan s sc ins) (fxor fg (fxand (fxand (xab-cc-garb sc) kp) (fx- 31 fg)))) (if (equal op 53) 31 (fxor (fxand (xab-unset sc) kp) (xab-flag-undef sc ins)))) "")))))
          (ms (cond ((not gs) nil) (x64 (xab-x64-mem ins)) (t (xab-a64-mem ins)))))
     (cond
       ((and gs (if (eq ms 'unk) (xab-any-frame-p st rm 0) (xab-load-bad-p st ms)))
        (cons nil (cat (xav-sd-where ctx) "load of a stack slot reads the undefined upper half of a 32-bit C value")))
-      ((and x64 (equal op 425) (not (fx= (fxand (xab-unset sc) (xab-flag-uses ins)) 0))) (cons nil (cat (xav-sd-where ctx) "pushfq copies a flag that is not set after the function entry, a call or a syscall")))
+      ((and x64 (equal op 425) (not (fx= (fxand (xab-unset sc) (xab-flag-uses ins)) 0))) (cons nil (cat (xav-sd-where ctx) "pushfq copies a flag that is not set after the function entry, a call or a syscall, or is processor-undefined")))
       ((and x64 (not (fx= (fxand (xab-cc-garb sc) (xab-flag-uses ins)) 0))) (cons nil (cat (xav-sd-where ctx) (if (equal op 425) "pushfq copies a flag that" "condition") " depends on the undefined upper half of a 32-bit C value")))
       ((eq o 'bad) (cons nil (cat (xav-sd-where ctx) "instruction reads the undefined upper half of a 32-bit C value")))
       ((fixnump o)
@@ -456,7 +467,8 @@
       (t
        (let* ((mv (or (equal op (if x64 1 'mov-rr)) (equal op (if x64 3 'str-x)) (equal op (if x64 18 'stur-x)) (eq op 'stp-off) (eq op 'stp-pre)))
               (s0 (if (or mv (fx= gm 0)) st (xab-plain st gm 0)))
-              (r (if x64 (xav-sd-x64-step s0 ins (map) ctx) (xav-sd-a64-step s0 ins (map) ctx)))
+              ;; `pushfq` stores a defined, untracked integer, not a copy of the old stack top.
+              (r (cond ((and x64 (equal op 425)) (xav-sd-push s0 nil ctx)) (x64 (xav-sd-x64-step s0 ins (map) ctx)) (t (xav-sd-a64-step s0 ins (map) ctx))))
               (s1a (if (equal (cdr r) "") (car r) (xab-havoc st ins x64))) (s1 (if gs (xab-keep-slots s1a st ms) s1a)) (sr (if (and (eq op 'fmov-xd) (pairp prev) (eq (car prev) 'addv-8b) (equal (nth 1 prev) (nth 2 ins))) (cons (nth 1 ins) (xav-sd-iv 0 255 nil))
                        (let ((df (xab-diff-range s0 ins insts idx x64))) (if (null df) (xab-extra-range (if (equal op 76) sc s0) ins x64) df))))
               ;; An instruction that ignores undefined bits does not define them in its source.
