@@ -6,7 +6,10 @@
 ;;; pending entry, order-dependent merges), H3 insert runs coalesced past max-op-bytes (merges and state frames that
 ;;; fail under the sender's own limits), H4 a queued causality-breaking op silently dropped when its origin arrives,
 ;;; H5 max-elements charging duplicate pending inserts and pending deletes, M6 binary merges ignoring
-;;; max-output-bytes, and M7 overlong LEB128 fields accepted by the wire decoder. Every group failed on the reviewed
+;;; max-output-bytes, and M7 overlong LEB128 fields accepted by the wire decoder. Later groups cover R8-R21 review
+;;; rounds (tag8/SIMD lanes, u16 wb/wovl overflow at ser 65534, batch split storms, lamport/origin edge cases), the
+;;; rope SWAR/odd-flush and history groups, and the W16 fast-path guards plus their planted-fault killers. Every
+;;; group failed on the reviewed
 ;;; revision. Returns "ALL_TESTS_PASSED <n> checks ROPECRDT_REGRESS_OK" or raises with the failed checks.
 
 (import result :as r)
@@ -1776,6 +1779,155 @@
       (th/ck "queued ops with equal stamps apply in seq order" "crdt: op breaks causality (stamp not above its origin or target)"
         (outcome (rga/rga-merge no-queue (okd (rga/rga-apply-ops (doc 4) (list (rga/RgaIns 5 3 9 0 "v") (rga/RgaIns 5 2 9 0 "t"))))))))))
 
+
+;; W16: guards for per-block layout hoists (skip-in-w m16, widen-loop inline, compact/index/digest/check m16 carry),
+;; tag-eq48 small-lane skips, and the UTF-8 SWAR head. Each case fails if any lane, decode formula, or guard diverges.
+(def- t-w16-fastpaths ((tl th/Tally)) -> th/Tally
+  (let* ((doc8 (ins (doc 1) 0 (th/rep "a" 48)))
+         (doc16 (ins (doc 15) 0 (th/rep "b" 48)))
+         (doc32 (ins (doc 20) 0 (th/rep "c" 48)))
+         (docm (pasted 15 600000 "m" 600))
+         (docw (pasted 20 0 "w" 600)))
+    (->> tl
+      (th/ckb "w16 text of a full 8B block is exact" (equal (rga/rga-text doc8) (th/rep "a" 48)))
+      (th/ckb "w16 deletes at every SIMD lane boundary hit exactly"
+        (let ((d (ins (doc 1) 0 (th/rep "z" 600))))
+          (equal (rga/rga-text (deld d 0 1)) (th/rep "z" 599))))
+      (th/ckb "w16 wide blocks pass rga-check and 48-char spread deletes"
+        (and (null (rga/rga-check doc32)) (null (rga/rga-check docw))
+             (equal (rga/rga-text (deld docw 100 200)) (cat (th/rep "w" 100) (th/rep "w" 300)))))
+      (th/ckb "w16 m16 blocks keep exact text through split and delete"
+        (and (null (rga/rga-check docm))
+             (equal (rga/rga-text (deld (ins docm 17 "XY") 0 1))
+                    (cat (th/rep "m" 16) "XY" (th/rep "m" 583)))))
+      (th/ckb "w16 high-lamport paste converts to medium layout with exact text"
+        (let ((d (pasted 3 3000000 "abc" 1)))
+          (and (null (rga/rga-check d))
+               (equal (rga/rga-text (ins d 0 "h")) "habc")
+               (equal (rga/rga-text (ins d 3 "h")) "abch"))))
+      (th/ckb "w16 utf8 ascii swar boundaries accept and reject exactly"
+        (and (match (rga/rga-insert (doc 1) 0 (cat (bytes-byte 192) (bytes-byte 128))) ((r/Ok _v) nil) ((r/Err _e) t))
+             (match (rga/rga-insert (doc 1) 0 (cat (bytes-byte 237) (bytes-byte 160) (bytes-byte 128))) ((r/Ok _v) nil) ((r/Err _e) t))
+             (match (rga/rga-insert (doc 1) 0 (cat (bytes-byte 226) (bytes-byte 130))) ((r/Ok _v) nil) ((r/Err _e) t))
+             (match (rga/rga-insert (doc 1) 0 (cat (bytes-byte 244) (bytes-byte 144) (bytes-byte 128) (bytes-byte 128))) ((r/Ok _v) nil) ((r/Err _e) t))
+             (equal (rga/rga-text (ins (doc 1) 0 "abcd")) "abcd")
+             (equal (rga/rga-text (ins (doc 1) 0 (cat "abc" (bytes-byte 195) (bytes-byte 169)))) (cat "abc" (bytes-byte 195) (bytes-byte 169)))
+             (equal (rga/rga-text (ins (doc 1) 0 (cat "a" (bytes-byte 226) (bytes-byte 130) (bytes-byte 172) "b"))) (cat "a" (bytes-byte 226) (bytes-byte 130) (bytes-byte 172) "b"))
+             (equal (rga/rga-text (ins (doc 1) 0 (cat (bytes-byte 240) (bytes-byte 159) (bytes-byte 152) (bytes-byte 128) "w"))) (cat (bytes-byte 240) (bytes-byte 159) (bytes-byte 152) (bytes-byte 128) "w"))))
+      (th/ckb "w16 churn over m16 and wide blocks places every char exactly"
+        (let* ((d0 (pasted 15 600000 "m" 600)) (t0 (rga/rga-text d0)))
+          (equal (rga/rga-text (deld (ins d0 17 "Q") 17 1)) t0)))
+      (th/ckb "w16 m16 insert-delete round trips at 7 spots restore the text exactly"
+        (let* ((d0 (pasted 15 600000 "m" 600)) (t0 (rga/rga-text d0)))
+          (and (equal (rga/rga-text (deld (ins d0 0 "Q") 0 1)) t0)
+               (equal (rga/rga-text (deld (ins d0 1 "Q") 1 1)) t0)
+               (equal (rga/rga-text (deld (ins d0 47 "Q") 47 1)) t0)
+               (equal (rga/rga-text (deld (ins d0 48 "Q") 48 1)) t0)
+               (equal (rga/rga-text (deld (ins d0 300 "Q") 300 1)) t0)
+               (equal (rga/rga-text (deld (ins d0 599 "Q") 599 1)) t0)
+               (equal (rga/rga-text (deld (ins d0 600 "Q") 600 1)) t0))))
+      (th/ckb "w16 wide insert-delete round trips restore the text exactly"
+        (let* ((d0 (pasted 20 0 "w" 600)) (t0 (rga/rga-text d0)))
+          (and (equal (rga/rga-text (deld (ins d0 0 "Q") 0 1)) t0)
+               (equal (rga/rga-text (deld (ins d0 150 "Q") 150 1)) t0)
+               (equal (rga/rga-text (deld (ins d0 600 "Q") 600 1)) t0))))
+      (th/ckb "w16 m16 placement scan orders by lamport not codepoint"
+        (let* ((big (cat (bytes-byte 243) (bytes-byte 191) (bytes-byte 191) (bytes-byte 191)))
+               (d0 (pasted 15 600000 big 10)) (t0 (rga/rga-text d0))
+               (d1 (okd (rga/rga-apply-op d0 (rga/RgaIns 3 1 800000 0 "Q")))))
+          (and (null (rga/rga-check d1))
+               (equal (rga/rga-text d1) (cat "Q" t0))
+               (equal (rga/rga-text (deld d1 0 1)) t0))))
+      (th/ckb "w16 m16 key ordering beats codepoint ordering under insert"
+        (let* ((big (cat (bytes-byte 243) (bytes-byte 191) (bytes-byte 191) (bytes-byte 191)))
+               (d0 (pasted 15 600000 big 10)) (t0 (rga/rga-text d0)))
+          (equal (rga/rga-text (deld (ins d0 1 "Q") 1 1)) t0)))
+      (th/ckb "w16 m16 placement with high codepoints survives merges"
+        (let* ((big (cat (bytes-byte 243) (bytes-byte 191) (bytes-byte 191) (bytes-byte 191)))
+               (a (ins (pasted 15 600000 big 10) 1 "Q")) (b (doc 8)))
+          (and (null (rga/rga-check a))
+               (equal (rga/rga-text (merged b a)) (rga/rga-text (merged a b))))))
+      (th/ckb "w16 mixed 8B/m16/32B merges converge to one digest"
+        (let ((m1 (merged (merged doc8 docm) docw)) (m2 (merged (merged docw docm) doc8)))
+          (and (null (rga/rga-check m1)) (equal (rga/rga-text m1) (rga/rga-text m2))
+               (equal (rga/rga-digest m1) (rga/rga-digest m2)))))
+      (th/ckb "w16 wide prepend and random inserts stay exact under churn"
+        (let* ((a (ins (doc 21) 0 (th/rep "p" 200)))
+               (b (ins a 0 "q"))
+               (c (ins b 100 "mid")))
+          (and (null (rga/rga-check c))
+               (equal (rga/rga-len c) 204)
+               (equal (rga/rga-text (deld c 0 1)) (cat (th/rep "p" 99) "mid" (th/rep "p" 101)))))))))
+
+;; Builds a 1-element compact block at serial ser for replica r, seq s (tag8 + c8 element).
+(def- mk-c8-1blk-r ((ser i64) (r i64) (s i64)) -> u8-vec
+  (let* (((b0 !u8-vec) (u8-vec-make 64 0))
+         ((b1 !u8-vec) (u8-vec-set-u32 (u8-vec-set-u32 b0 0 (fxshl ser 1)) 4 1))
+         (id0 (rf/id-c24 r s)))
+    (rf/write-elem-c8 (rf/fill-tags-run b1 8 9 id0) 56 id0 s 65)))
+
+;; Builds a 2-element 16B medium block at serial ser with elements (r,s1),(r,s2) and lamports l1,l2.
+(def- mk-m16-2blk ((ser i64) (r i64) (s1 i64) (s2 i64) (l1 i64) (l2 i64)) -> u8-vec
+  (let* (((b0 !u8-vec) (u8-vec-make 40 0))
+         ((b1 !u8-vec) (u8-vec-set-u32 (u8-vec-set-u32 b0 0 (fxor (fxshl ser 1) 1)) 4 2))
+         ((b2 !u8-vec) (u8-vec-set-u32 (u8-vec-set-u32 b1 8 (fxor (fxshl r 24) s1)) 12 2147483648))
+         ((b3 !u8-vec) (u8-vec-set-u32 (u8-vec-set-u32 b2 16 l1) 20 65))
+         ((b4 !u8-vec) (u8-vec-set-u32 (u8-vec-set-u32 b3 24 (fxor (fxshl r 24) s2)) 28 2147483648))
+         ((b5 !u8-vec) (u8-vec-set-u32 (u8-vec-set-u32 b4 32 l2) 36 66)))
+    b5))
+
+;; W16 fault killers: each check below is proven to fail under one planted mutation of lib/store/crdt_rga_fast.aln
+;; ((a) a dropped byte of the 4-byte ASCII SWAR mask, (b) pk >= 0 weakened to pk > 0, (c) the m16 layout flag lost
+;; at serials >= 65534, (d) the m16 layout flag lost in the other-replicas (whi) branch of compact-wb-loop,
+;; (e) a wrong replica shift in skip-in-w) and to pass with the fault reverted.
+(def- t-w16-faultkills ((tl th/Tally)) -> th/Tally
+  (let* ((b48 (mk-tag8-48-blk (u8-vec-set-u32 (u8-vec-set-u32 (u8-vec-make (fx+ 56 (fxshl 48 3)) 0) 0 (fxshl 10 1)) 4 48) 0))
+         (so1 (rf/batch-split-compute (vec (i32-vec-make 1 10)) (map) (i64-vec-make 1 0) 0 b48 0 10 11 1 1 800 900 1 (mk-pid 1 1) 0 64))
+         (so2 (rf/batch-split-compute (vec (i32-vec-make 1 10)) (map) (i64-vec-make 1 0) 0 b48 0 10 11 40 1 800 900 1 (mk-pid 1 1) 0 64))
+         (p10 (rf/bsplitout-p0 so1)) (p20 (rf/bsplitout-p0 so2)) (p21 (rf/bsplitout-p1 so2)))
+    (->> tl
+      (th/ckb "w16 SWAR head refuses a lone continuation byte in every one of its 4 positions (and next window)"
+        (and (match (rga/rga-insert (doc 1) 0 (cat "a" (bytes-byte 128) "bc")) ((r/Ok _v) nil) ((r/Err _e) t))
+             (match (rga/rga-insert (doc 1) 0 (cat "ab" (bytes-byte 128) "c")) ((r/Ok _v) nil) ((r/Err _e) t))
+             (match (rga/rga-insert (doc 1) 0 (cat "abc" (bytes-byte 128))) ((r/Ok _v) nil) ((r/Err _e) t))
+             (match (rga/rga-insert (doc 1) 0 (cat (bytes-byte 128) "abc")) ((r/Ok _v) nil) ((r/Err _e) t))
+             (match (rga/rga-insert (doc 1) 0 (cat "abcda" (bytes-byte 128) "bc")) ((r/Ok _v) nil) ((r/Err _e) t))
+             (equal (rga/rga-text (ins (doc 1) 0 "abcd")) "abcd")
+             (equal (rga/rga-text (ins (doc 1) 0 (cat "a" (bytes-byte 195) (bytes-byte 169) "b"))) (cat "a" (bytes-byte 195) (bytes-byte 169) "b"))))
+      (th/ckb "w16 packed NUL (pk = 0) splits a full 48-block through both arms with exact NUL elements"
+        (and (fx= (u8-vec-u32-at p10 4) 25) (fx= (fxand (u8-vec-u32-at p10 0) 1) 0)
+             (fx= (rf/blk-cp-raw p10 nil 1) 0)
+             (fx= (u8-vec-u32-at p20 4) 25) (fx= (fxand (u8-vec-u32-at p20 0) 1) 0)
+             (fx= (rf/blk-cp-raw p21 nil 15) 0)))
+      (th/ckb "w16 m16 layout flag survives compaction at serials >= 65534 (wovl pins ser and slot)"
+        (let* ((dum (mk-c8-1blk-r 0 5 1)) (m16 (mk-m16-2blk 65535 1 1 2 900 901))
+               (bufs (vec-set (vec-make 65537 dum) 65535 m16))
+               (e8 (u8-vec-make 0 0)) (ev (vec))
+               (co (rf/compact-wb-all bufs (i64-vec-make 65537 0) 65534 65537 2 0 6 0 0 0 e8 e8 e8 e8 ev ev ev ev (map)))
+               (wovl (rf/compactout-wovl co))
+               (w0 (map-get wovl (mk-pid 1 1))) (w1 (map-get wovl (mk-pid 1 2))))
+          (and (not (null w0)) (fx= w0 (fxshl 65535 7))
+               (not (null w1)) (fx= w1 (fx+ (fxshl 65535 7) 1)))))
+      (th/ckb "w16 m16 layout flag survives the other-replicas compact branch (whi pins both slots)"
+        (let* ((dum (mk-c8-1blk 0 1)) (m16 (mk-m16-2blk 1 9 1 2 900 901))
+               (bufs (vec-set (vec-make 3 dum) 1 m16))
+               (e8 (u8-vec-make 0 0)) (ev (vec))
+               (co (rf/compact-wb-all bufs (i64-vec-make 3 0) 0 3 2 0 6 0 0 0 e8 e8 e8 e8 ev ev ev ev (map)))
+               (whi (rf/compactout-whi co))
+               (pg (map-get whi (rf/page-key (mk-pid 9 1)))))
+          (and (not (null pg))
+               (fx= (i32-vec-ref pg (rf/page-slot (mk-pid 9 1))) (fxshl 1 7))
+               (fx= (i32-vec-ref pg (rf/page-slot (mk-pid 9 2))) (fx+ (fxshl 1 7) 1)))))
+      (th/ckb "w16 skip-in-w replica shift is exact (same lamport, replica decides the slot)"
+        (let ((mb (mk-m16-2blk 0 1 1 2 150 151)))
+          (and (fx= (rf/skip-in-blk mb 0 150 2 (fxor (fxshl 150 24) 2)) 0)
+               (fx= (rf/skip-in-blk mb 0 149 2 (fxor (fxshl 149 24) 2)) 2))))
+      (th/ckb "w16 skip-in-w shift-28 fault is killed (stored replica 5 beats target replica 2 at one lamport)"
+        (let ((mb (mk-m16-2blk 0 5 1 2 150 150)))
+          (and (fx= (rf/skip-in-blk mb 0 150 2 (fxor (fxshl 150 24) 2)) 2)
+               (fx= (rf/skip-in-blk mb 0 150 2 (fxor (fxshl 150 24) 6)) 0)
+               (fx= (rf/skip-in-blk mb 0 150 2 (fxor (fxshl 150 24) 5)) 0)))))))
+
 ;; Runs every regression group.
 (def main () -> str
   (let ((tl (->> (th/make-tally 0 nil) (t-c1) (t-c2) (t-h3) (t-h4) (t-h5) (t-m6) (t-m7) (t-r8) (t-r9) (t-r10)
@@ -1784,7 +1936,7 @@
               (t-r17-rslot-neg-and-wasm-split-storm) (t-r18-compact12-dlog2-bidir) (t-r19-wovl-chain-and-long-delete)
               (t-r20-cmax64-u56-plan-and-lcbvis-old) (t-swar-ll-u64-even-odd) (t-rga-boundary-and-odd-flush)
               (t-r21-simd-tag8-u16wb-lbsp) (t-lbsp-readonly-and-precedence) (t-wave7n-rope-swar-cmov-boundaries) (t-rope-single-descent-indexes)
-              (t-history-order) (t-replay-local-inserts) (t-history-walk))))
+              (t-history-order) (t-replay-local-inserts) (t-history-walk) (t-w16-fastpaths) (t-w16-faultkills))))
     (if (null (th/tally-fails tl))
       (cat "ALL_TESTS_PASSED " (str (th/tally-n tl)) " checks ROPECRDT_REGRESS_OK")
       (error (cat "FAIL: " (format-sexp (reverse (th/tally-fails tl))))))))
