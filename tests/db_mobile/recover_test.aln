@@ -709,6 +709,83 @@
           (equal (rc/close-and-append-log logs (car row) new-log nil)
                  (list (log-at 1 1 5) (log-at 2 6 (cdr row)) new-log)))))))
 
+;; Group 19: checkpoint replaces rows and registers while retaining genesis and both search
+;; segments. A mapped row view keeps its old file out of the deletion list.
+(def- g-checkpoint-segment-split () -> bool
+  (let* ((gen (sg/make-segentry (sg/SEG-KIND-GENESIS) "genesis.adms" 128 1 0 0 0))
+         (rows (sg/make-segentry (sg/SEG-KIND-ROWS) "seg-2-0.adms" 256 2 5 0 0))
+         (regs (sg/make-segentry (sg/SEG-KIND-REGISTERS) "seg-2-1.adms" 144 3 5 0 0))
+         (search (sg/make-segentry (sg/SEG-KIND-SEARCH) "seg-1-0.adms" 512 4 3 1 1))
+         (delta (sg/make-segentry (sg/SEG-KIND-SEARCH-DEL) "seg-2-2.adms" 96 5 5 1 1))
+         (segs (list gen rows search regs delta)))
+    (bind (kept obsolete bytes) (rc/split-replaced-segs segs nil nil 0)
+      (and (equal kept (list gen search delta))
+           (equal obsolete (list "seg-2-0.adms" "seg-2-1.adms"))
+           (fx= bytes 400)
+           (equal (rc/filter-obs-keep-rows (list "log-1.adml" "seg-2-0.adms" "seg-2-1.adms")
+                                          segs nil)
+                  (list "log-1.adml" "seg-2-1.adms"))))))
+
+;; Group 20: closed logs with the same start as their successor may have padding after the header.
+;; For an active log, an unknown size can rely on a scan, but zero bytes is a known short file.
+(def- g-replay-end-empty-logs () -> bool
+  (let* ((l1 (log-at 1 6 0)) (l2 (log-at 2 6 0))
+         (gs (seg-entry (sg/SEG-KIND-GENESIS) "genesis.adms" (mk-genesis-seg 2 2 1048576 1) 0 0 0))
+         (m (manifest 1 (fp32 42) 1 5 5 2 nil (list gs) (list l1 l2)))
+         (one (manifest 1 (fp32 42) 1 5 5 2 nil (list gs) (list l2)))
+         (h1 (mk-log 1 "SALT0001" 6 5)) (h2 (mk-log 2 "SALT0002" 6 5))
+         (padded (cat h1 "padding"))
+         (bare (put (map) 2 (len h2)))
+         (files (put (map) "log-2.adml" h2))
+         (r (must (rc/replay-log-chain m (put files "log-1.adml" padded) 1)))
+         (r-one (must (rc/replay-log-chain one files 1))))
+    (and (not (rc/replayresult-any-tail-ended r))
+         (fx= (rc/manifest-replay-end m r (put bare 1 (len h1))) 5)
+         (fx= (rc/manifest-replay-end m r (put bare 1 (len padded))) 5)
+         (fx= (rc/manifest-replay-end one r-one bare) 5)
+         (fx= (rc/manifest-replay-end one r-one (map)) 5)
+         (fx= (rc/manifest-replay-end one r-one (put (map) 2 0)) -1))))
+
+;; Group 21: an ADMG heap budget of one decodes, but zero in the same field is corrupt.
+(def- g-genesis-min-budget () -> bool
+  (let ((p (must (rc/genesis-payload-encode (rc/make-genesisparams 2 2 1 1 "schema")))))
+    (and (ok-with (rc/genesis-payload-decode p)
+           (lambda (g) (fx= (rc/genesisparams-heap-budget g) 1)))
+         (err= (rc/genesis-payload-decode (set-b p 12 0)) 7))))
+
+;; Group 22: a replayed frame or a scanned end can independently raise the required LSN.
+(def- g-replay-end-sources () -> bool
+  (let* ((le (log-at 1 6 0))
+         (gs (seg-entry (sg/SEG-KIND-GENESIS) "genesis.adms" (mk-genesis-seg 2 2 1048576 1) 0 0 0))
+         (m (manifest 1 (fp32 42) 1 5 5 1 nil (list gs) (list le)))
+         (b (mk-log 1 "SALT0001" 6 6))
+         (full (must (rc/replay-log-chain m (put (map) "log-1.adml" b) 1)))
+         (start (list (rc/make-closedlog le 5)))
+         (sizes (put (map) 1 (len b)))
+         ;; An unknown size with the log scanned lets the frame be the only evidence past LSN 5.
+         (frames (rc/make-replayresult (rc/replayresult-frames full) 5 start nil))
+         (scan (rc/make-replayresult nil 5 (list (rc/make-closedlog le 6)) nil))
+         (base (rc/make-replayresult nil 5 start nil)))
+    (and (fx= (rc/manifest-replay-end m full sizes) 6)
+         (fx= (rc/manifest-replay-end m base (map)) 5)
+         (fx= (rc/manifest-replay-end m frames (map)) 6)
+         (fx= (rc/manifest-replay-end m scan sizes) 6)
+         (fx= (rc/manifest-replay-end m base sizes) -1))))
+
+;; Group 23: the highest u60 log sequence is legal for a higher-log check, and its successor is not.
+(def- g-higher-log-seq () -> bool
+  (let* ((max-seq (dbt/DB-U60-MAX)) (b (mk-log max-seq "SALTMAX!" 1 0)))
+    (and (fx= (len b) (lg/ADML-HEADER-BYTES))
+         (err= (rc/check-higher-unlisted-log b max-seq) 0)
+         (err= (rc/check-higher-unlisted-log b (fx+ max-seq 1)) 1))))
+
+;; Group 24: the replaceable byte sum can reach the u60 ceiling exactly.
+(def- g-replaceable-byte-limit () -> bool
+  (let* ((max-bytes (dbt/DB-U60-MAX))
+         (rows (sg/make-segentry (sg/SEG-KIND-ROWS) "seg-1-0.adms" 128 1 5 0 0)))
+    (and (fx= (rc/sum-replaceable-segs (list rows) (fx- max-bytes 128)) max-bytes)
+         (fx= (rc/sum-replaceable-segs (list rows) (fx- max-bytes 127)) -1))))
+
 ;; Return 0 when all groups pass, else the 1-based index of the first failing group.
 (def main () -> i64
   (run-groups (list g-basics g-select-inspect g-verify-segs g-replay-open-end
@@ -716,4 +793,6 @@
                     g-non-rows-damage g-wide-opcode g-seg-declared-length
                     g-sealed-outer-trailer g-genesis-decode-len g-foreign-log-name
                     g-higher-log-limit g-owned-ckpt-id g-new-log-above-active
-                    g-rotation-recorded-end) 1))
+                    g-rotation-recorded-end g-checkpoint-segment-split g-replay-end-empty-logs
+                    g-genesis-min-budget g-replay-end-sources g-higher-log-seq
+                    g-replaceable-byte-limit) 1))
