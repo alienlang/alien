@@ -2587,11 +2587,11 @@
           "    needs: [changes]" "    if: needs.changes.outputs.code == 'true'" "    timeout-minutes: *" "    steps:"))
 
   ;; Accepted SHA-256 digests of the `changes` job without the blank and comment lines outside its scripts. It decides
-  ;; whether the other two jobs run at all. Rotate like `ci-step-digests`. With the first entry a docs push to main can
-  ;; take docs-fast. Remove it once the workflow carries the second one, which runs the full matrix on every push.
+  ;; whether the other two jobs run at all. Rotate like `ci-step-digests`. Remove the first entry once the workflow
+  ;; carries the second one, which ends a silent git fetch of the checkout. Both run the full matrix on every push.
   (def- ci-changes-digests () -> (list str)
-    (list "a2a546e6c9f81342af47f57edc113ee6bd24fc8bf084b9c29472aaae7c283278"
-          "1de52db3401c88cc10a0451a628815de528134f74b31cc630b421489e619ff09"))
+    (list "1de52db3401c88cc10a0451a628815de528134f74b31cc630b421489e619ff09"
+          "6df73337c857a11bb0dc1fab80c4240e08b313863d02f087c0cca023f2e6d1ce"))
 
   ;; True iff every byte of x from i is a lowercase letter, a digit, `.` or `-`.
   (def- plain-value-p ((x str) (i i64)) -> bool
@@ -2974,8 +2974,10 @@
   (def- ci-prov-gate-head () -> str "      - name: Pin newest green main ancestor & run provenance ratchet + extraction gate")
 
   ;; Accepted SHA-256 digests of the prefix steps of `lean-provenance-gate` (checkout, host tools, download, unpack).
+  ;; Remove the first entry once the workflow carries the second one, which ends a silent git fetch of the checkout.
   (def- ci-prov-gate-prefix-digests () -> (list str)
-    (list "502338b299d0c00bfd671685a67b1e020d8fb23e8ae6d7589ae6b9dcd19ab952"))
+    (list "502338b299d0c00bfd671685a67b1e020d8fb23e8ae6d7589ae6b9dcd19ab952"
+          "e9bdfcd427c7a2f614b220a9aa54d31db895c9fe74276552307904d6184610f0"))
 
   ;; Accepted SHA-256 digests of the direct newest-green-ancestor + provenance ratchet + extraction-drift step of `lean-provenance-gate`.
   (def- ci-prov-gate-tail-digests () -> (list str)
