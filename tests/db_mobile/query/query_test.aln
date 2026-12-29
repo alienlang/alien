@@ -169,6 +169,9 @@
         (qr/QPredOr (qr/QPredEq 2 ten) (qr/QPredIsNull 2))
         (aql/AqlOr (aql/AqlEq 2 ten) (aql/AqlIsNull 2))
         (list 1 5))
+      ;; Unknown OR false stays unknown for the row with a NULL category.
+      (make-PredicateCase (qr/QPredOr (qr/QPredEq 1 a) (qr/QPredEq 2 ten))
+                          (aql/AqlOr (aql/AqlEq 1 a) (aql/AqlEq 2 ten)) (list 1 3 6))
       (make-PredicateCase (qr/QPredNe 3 (dbt/DbInt 5)) (aql/AqlNe 3 (dbt/DbInt 5)) (list 1 2 3 5 6)))))
 
 ;; Common ample budget used by the filter, sort and aggregate fixtures.
@@ -351,6 +354,135 @@
                                ((run (qr/PageOffset sid 0 1)) 0)
                                ((run (qr/PageOffset sid 0 -1)) 1)))))))))
 
+;; Item pk with category and score, for the sort and page fixtures.
+(def- scored ((pk i64) (category (? str)) (score (? i64))) -> cd/WriteOp
+  (item pk category score nil nil))
+
+;; Item writes for PKs from pk on with these scores, in list order.
+(def- scored-ops ((scores (list (? i64))) (pk i64) (acc (list cd/WriteOp))) -> (list cd/WriteOp)
+  (if (null scores) (reverse acc)
+    (scored-ops (cdr scores) (fx+ pk 1) (cons (scored pk "x" (car scores)) acc))))
+
+;; First n PKs after the first off.
+(def- pk-slice ((pks (list i64)) (off i64) (n i64)) -> (list i64)
+  (cond ((or (null pks) (fx<= n 0)) nil) ((fx> off 0) (pk-slice (cdr pks) (fx- off 1) n))
+        (t (cons (car pks) (pk-slice (cdr pks) 0 (fx- n 1))))))
+
+;; A scan sorted by keys equals the independent AQL order, as a whole and as a page of lim rows
+;; behind off. The page also has the right next key and says whether rows remain.
+(def- sorted-page-p ((snap en/DbSnap) (keys (list qr/SortKey)) (order (list (pair i64 bool)))
+                     (off i64) (lim i64)) -> bool
+  (let* ((sid (qr/make-snapid 1 1)) (big (generous))
+         (want (vecs-pks (aql/aql-order-by (fixture-vecs snap sid big) order) nil))
+         (pks (pk-slice want off lim))
+         (run (lambda ((page qr/PageSpec)) -> (res/Result qr/QryResult qr/QryErr)
+                (qr/qry-exec snap sid 1 (qr/AccScan) (qr/QPredTrue) keys nil page big))))
+    (with-ok ((all (run (qr/PageAll 0))) (r (run (qr/PageOffset sid off lim))))
+      (and (pks-are all want) (not (qr/qryresult-has-more all)) (pks-are r pks)
+           (equal (qr/qryresult-has-more r) (fx< (fx+ off lim) (len want)))
+           (or (null pks) (fx= (qr/qryresult-next-pk r) (nth (fx- (len pks) 1) pks)))))))
+
+;; One score list sorted by score in both directions, and by score within a constant category.
+(def- scores-sort-p ((scores (list (? i64)))) -> bool
+  (let ((snap (items-snap (scored-ops scores 1 nil))) (pk (cons 0 nil)))
+    (and (not (null snap))
+         (sorted-page-p snap (list (qr/make-sortkey 2 nil nil)) (list (cons 2 nil) pk) 1 1)
+         (sorted-page-p snap (list (qr/make-sortkey 2 t t)) (list (cons 2 t) pk) 0 2)
+         (sorted-page-p snap (list (qr/make-sortkey 1 t t) (qr/make-sortkey 2 nil nil))
+                        (list (cons 1 t) (cons 2 nil) pk) 0 (len scores)))))
+
+;; Up to three rows are placed without a merge, so cover each of their orders. Eight rows can count
+;; as a run that is already in order, which one row out of place, a tie or a NULL must end or keep
+;; correctly.
+(def- small-sorts-p () -> bool
+  (all-cases-p
+    (list (list 1) (list 2 1)
+          (list 1 2 3) (list 1 3 2) (list 2 1 3) (list 2 3 1) (list 3 1 2) (list 3 2 1)
+          (list 3 1 4 2) (list 5 4 3 2 1) (list 2 7 1 6 3 5 4)
+          (list 1 2 3 4 5 6 7 8) (list 8 7 6 5 4 3 2 1) (list 1 2 3 4 5 6 8 7)
+          (list 8 7 6 5 4 3 1 2) (list 2 1 3 4 5 6 7 8) (list 5 5 5 5 5 5 5 5)
+          (list nil nil 3 4 5 5 7 8) (list 8 7 6 5 5 3 nil nil))
+    scores-sort-p))
+
+;; Writes for PKs pk down to 1 with scattered scores that tie in groups. Every ninth is NULL.
+(def- scattered-ops ((pk i64) (acc (list cd/WriteOp))) -> (list cd/WriteOp)
+  (if (fx<= pk 0) acc
+    (let ((h (fxmod (fx* pk 7919) 97)))
+      (scattered-ops (fx- pk 1)
+        (cons (scored pk (if (fx< h 40) "a" "b") (if (fx= (fxmod pk 9) 0) nil h)) acc)))))
+
+;; A page of less than a quarter of the table selects its rows. Check it with ties and NULLs on the
+;; cut, around that limit and with pages of more rows than are left, against the full order.
+(def- page-selection-p () -> bool
+  (let ((snap (items-snap (scattered-ops 300 nil))) (pk (cons 0 nil)))
+    (and (not (null snap))
+         (all-cases-p
+           (list (cons 0 1) (cons 0 3) (cons 0 20) (cons 5 4) (cons 40 30) (cons 0 74) (cons 0 75)
+                 (cons 60 20) (cons 290 7) (cons 295 9) (cons 400 3))
+           (lambda ((page (pair i64 i64))) -> bool
+             (let ((off (car page)) (lim (cdr page)) (score (qr/make-sortkey 2 nil nil)))
+               (and (sorted-page-p snap (list score) (list (cons 2 nil) pk) off lim)
+                    (sorted-page-p snap (list (qr/make-sortkey 0 t nil)) (list (cons 0 t)) off lim)
+                    (sorted-page-p snap (list (qr/make-sortkey 1 nil nil) (qr/make-sortkey 2 t t))
+                                   (list (cons 1 nil) (cons 2 t) pk) off lim))))))))
+
+;; Writes and integer literals for single PKs, in front of acc.
+(def- lone-ops ((pks (list i64)) (acc (list cd/WriteOp))) -> (list cd/WriteOp)
+  (if (null pks) acc (lone-ops (cdr pks) (cons (scored (car pks) nil 1) acc))))
+(def- int-lits ((ns (list i64)) (acc (list dbt/DbVal))) -> (list dbt/DbVal)
+  (if (null ns) acc (int-lits (cdr ns) (cons (dbt/DbInt (car ns)) acc))))
+
+;; A scan reads dense chunks and single rows in one ascending PK order, on both sides of zero and
+;; with keys between two chunks.
+(def- scan-order-p () -> bool
+  (let* ((lone (list -900 -1 64 200 9000)) (sid (qr/make-snapid 1 1))
+         (snap (items-snap (lone-ops lone (scattered-ops 40 nil))))
+         (some (qr/QPredIn 0 (int-lits lone (list (dbt/DbInt 40))))))
+    (and (not (null snap))
+         (with-ok ((r (unpaged snap sid 1 (qr/AccScan) (qr/QPredTrue) (list 0) (generous)))
+                   (f (unpaged snap sid 1 (qr/AccScan) some (list 0) (generous))))
+           (and (fx= (len (qr/qryresult-rows r)) 45)
+                (equal (pk-slice (row-pks (qr/qryresult-rows r) nil) 0 4) (list -900 -1 1 2))
+                (equal (pk-slice (row-pks (qr/qryresult-rows r) nil) 41 9) (list 40 64 200 9000))
+                (pks-are f (list -900 -1 40 64 200 9000)))))))
+
+;; Each group sums its rows in ascending PK order. The first group overflows on its second row,
+;; although the opposite order would stay in range. The second keeps its compensated sum.
+(def- group-order-p () -> bool
+  (let ((snap (items-snap (list (item 1 "a" (dbt/DB-I61-MAX) 1.0e16 nil) (item 2 "b" 5 2.0 nil)
+                                (item 3 "a" 1 1.0 nil) (item 4 "b" 6 -0.5 nil)
+                                (item 5 "a" -1 -1.0e16 nil))))
+        (sid (qr/make-snapid 1 1)))
+    (and (not (null snap))
+         (let ((run (lambda ((op qr/AggOp)) -> (res/Result qr/GroupResult qr/QryErr)
+                      (qr/qry-exec-group snap sid 1 (qr/AccScan) (qr/QPredTrue) 1 (list op)
+                                         (generous)))))
+           (and (code-is (run (qr/AggSumInt 2)) 4)
+                (with-ok ((r (run (qr/AggSumReal 3))))
+                  (let ((gs (qr/groupresult-groups r)))
+                    (and (fx= (len gs) 2) (equal (qr/grouprow-key (car gs)) (dbt/DbText "a"))
+                         (equal (qr/grouprow-values (car gs)) (list (dbt/DbReal 1.0)))
+                         (equal (qr/grouprow-values (cadr gs)) (list (dbt/DbReal 1.5)))))))))))
+
+;; Unknown OR true is true, also in a range, which filters its rows after it reads them. NOT costs
+;; one unit of plan work and one per row. A literal may take exactly the work that is left.
+(def- predicate-plan-p ((snap en/DbSnap)) -> bool
+  (let* ((sid (qr/make-snapid 1 1)) (big (generous)) (range (qr/AccPkRange 2 6))
+         (empty (items-snap nil))
+         (either (qr/QPredOr (qr/QPredEq 1 (dbt/DbText "a")) (qr/QPredEq 2 (dbt/DbInt 20))))
+         (leaf (qr/QPredIsNull 1)) (abc (qr/QPredEq 1 (dbt/DbText "abc"))))
+    (and (not (null empty))
+         (with-ok ((r (unpaged snap sid 1 range either (list 0) big))
+                   (s (unpaged snap sid 1 (qr/AccScan) either (list 0) big))
+                   (one (unpaged snap sid 1 (qr/AccPk 4) leaf nil big))
+                   (inv (unpaged snap sid 1 (qr/AccPk 4) (qr/QPredNot leaf) nil big)))
+           (and (pks-are r (list 3 4 6)) (pks-are s (list 1 3 4 6)) (pks-are one (list 4))
+                (pks-are inv nil)
+                (fx= (fx- (qr/qryresult-work-charged inv) (qr/qryresult-work-charged one)) 2)))
+         (chk-codes
+           ((unpaged empty sid 1 (qr/AccScan) abc nil (qr/make-qrybudget 4 1000 10)) 0)
+           ((unpaged empty sid 1 (qr/AccScan) abc nil (qr/make-qrybudget 3 1000 10)) 5)))))
+
 ;; Verify each ordered group key and its integer sum in the second output column.
 (def- group-sums-p ((gs (list qr/GroupRow)) (want (list (pair dbt/DbVal i64)))) -> bool
   (if (null want) (null gs)
@@ -365,7 +497,9 @@
          (snap-num (items-snap
                      (list (item 1 "neu" 1 1.0e16 nil) (item 2 "neu" 1 1.0 nil) (item 3 "neu" 1 -1.0e16 nil)
                            (item 4 "ov" (dbt/DB-I61-MAX) 1.0e308 nil) (item 5 "ov" 1 1.0e308 nil)
-                           (item 6 "nz" 0 -5.0e-324 nil) (item 7 "nz" 0 0.0 nil))))
+                           (item 6 "nz" 0 -5.0e-324 nil) (item 7 "nz" 0 0.0 nil)
+                           (item 8 "max" 1 8.988465674311575e307 nil)
+                           (item 9 "max" 1 -1.7976931348623157e308 nil))))
          (snap-empty (items-snap nil)))
     (and (not (null snap-num)) (not (null snap-empty)) (not (null all-vecs))
          (with-ok ((a3 (scan-agg snap sid 3 (qr/QPredTrue) (list (qr/AggSumInt 1) (qr/AggSumReal 2) (qr/AggAvg 1)) big)))
@@ -383,6 +517,10 @@
          (with-ok ((an (scan-agg snap-num sid 1 (qr/QPredEq 1 (dbt/DbText "neu")) (list (qr/AggSumReal 3) (qr/AggAvg 3)) big)))
            (and (equal (car (qr/aggresult-values an)) (dbt/DbReal 1.0))
                 (equal (nth 1 (qr/aggresult-values an)) (dbt/DbReal (f64/ 1.0 3.0)))))
+         ;; A finite sum with the largest double must not overflow in its compensation.
+         (with-ok ((am (scan-agg snap-num sid 1 (qr/QPredEq 1 (dbt/DbText "max"))
+                                 (list (qr/AggSumReal 3)) big)))
+           (equal (qr/aggresult-values am) (list (dbt/DbReal -8.988465674311584e307))))
          ;; Both integer aggregators and the real sum must report numeric overflow.
          (all-cases-p (list (qr/AggSumInt 2) (qr/AggAvg 2) (qr/AggSumReal 3))
                       (lambda ((op qr/AggOp)) -> bool
@@ -549,6 +687,11 @@
       ((not (null-sort-ties-p)) 12)
       ((not (null-desc-order-p snap)) 13)
       ((not (negative-page-p)) 14)
+      ((not (small-sorts-p)) 15)
+      ((not (page-selection-p)) 16)
+      ((not (scan-order-p)) 17)
+      ((not (group-order-p)) 18)
+      ((not (predicate-plan-p snap)) 19)
       ((not (g-aggregates-oracle-and-budgets snap)) 3)
       ((not (all-cases-p (list 1 20635 65536) (lambda ((w i64)) -> bool (range-width-ok w)))) 4)
       (t 0))))
