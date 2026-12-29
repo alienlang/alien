@@ -1,0 +1,984 @@
+;;; tests/stdlib/checked/http/content_disp_checked_test.aln -- RFC 6266 / RFC 8187 / RFC 7578
+;;; Content-Disposition validator, iterator, filename decoder and canonical emitter
+;;; (`--caps none --strict-types`). Every row runs at offset 0 and inside hostile
+;;; surroundings, so a read outside the span changes a result. In wire text `{hh}` is
+;;; one byte in hex.
+
+(import content_disp_checked :as cd)
+
+;; Stop with a message that names the failed check.
+(def- need ((ok bool) (what str)) -> bool
+  (if ok t (error (cat "content_disp_checked_test failed: " what))))
+
+;; True when every row passed (a failed row has already raised).
+(def- all-true ((xs (list bool))) -> bool
+  (cond ((null xs) t) ((car xs) (all-true (cdr xs))) (t nil)))
+
+;; Value of a lowercase hex digit.
+(def- nib ((c i64)) -> i64
+  (if (fx< c 58) (fx- c 48) (fx- c 87)))
+
+;; Bytes that wire text `s[i..)` stands for.
+(def- wire-len ((s str) (i i64) (n i64)) -> i64
+  (if (fx>= i (len s)) n (wire-len s (fx+ i (if (fx= (byte s i) 123) 4 1)) (fx+ n 1))))
+
+;; Write wire text `s[i..)` to `out` from `wp` on.
+(def- wire-put ((out !u8-vec) (wp i64) (s str) (i i64)) -> !u8-vec
+  (cond
+    ((fx>= i (len s)) out)
+    ((fx= (byte s i) 123)
+     (wire-put (u8-vec-set out wp (fx+ (fx* 16 (nib (byte s (fx+ i 1)))) (nib (byte s (fx+ i 2)))))
+       (fx+ wp 1) s (fx+ i 4)))
+    (t (wire-put (u8-vec-set out wp (byte s i)) (fx+ wp 1) s (fx+ i 1)))))
+
+;; Bytes of wire text.
+(def- wire ((s str)) -> !u8-vec
+  (wire-put (u8-vec-make (wire-len s 0 0) 0) 0 s 0))
+
+;; True when `b[p..e)` equals `w[i..)`.
+(def- same-bytes? ((b &u8-vec) (p i64) (e i64) (w &u8-vec) (i i64)) -> bool
+  (cond
+    ((fx>= p e) (fx= i (u8-vec-len w)))
+    ((or (fx>= i (u8-vec-len w)) (not (fx= (u8-vec-ref b p) (u8-vec-ref w i)))) nil)
+    (t (same-bytes? b (fx+ p 1) e w (fx+ i 1)))))
+
+;; True when `b[p..e)` holds only `v`.
+(def- all-bytes? ((b &u8-vec) (p i64) (e i64) (v i64)) -> bool
+  (cond ((fx>= p e) t) ((fx= (u8-vec-ref b p) v) (all-bytes? b (fx+ p 1) e v)) (t nil)))
+
+;; Slot `i` as text; the offset slots of `mask` are made relative to `base` unless -1.
+(def- slot-text ((m &i64-vec) (i i64) (mask i64) (base i64)) -> str
+  (let ((v (i64-vec-ref m i)))
+    (str (if (and (fx>= v 0) (fx= (fxand (fxshr mask i) 1) 1)) (fx- v base) v))))
+
+;; Slots `i..n` as text separated by spaces.
+(def- slots ((m &i64-vec) (i i64) (n i64) (mask i64) (base i64)) -> str
+  (if (fx= (fx+ i 1) n) (slot-text m i mask base)
+    (cat (slot-text m i mask base) " " (slots m (fx+ i 1) n mask base))))
+
+;; Every parameter from cursor `p` on, as the iterator reports it (slots 0..5).
+(def- walk ((b &u8-vec) (p i64) (e i64) (flags i64) (base i64) (acc str)) -> str
+  (let* (((o !i64-vec) (cd/cdisp-next-param-into b p e flags (i64-vec-make 9 77))) (rc (cd/cdisp-param-rc o)))
+    (cond
+      ((not (fx= (i64-vec-ref o 8) 77)) "tail slot written")
+      ((fx= rc 0) (if (equal (slots o 0 8 0 0) (cat "-1 0 -1 0 0 0 " (str e) " 0")) acc "bad end record"))
+      ((fx< rc 0) (cat acc "!" (str rc)))
+      (t (walk b (i64-vec-ref o 6) e flags base (cat acc (if (equal acc "") "" ",") (slots o 0 6 5 base)))))))
+
+;; True when the emitter and the decoder leave a 256-byte destination, with ample room, untouched.
+(def- untouched? ((b &u8-vec) (s i64) (e i64) (flags i64) (ml i64) (mp i64) (m &i64-vec)) -> bool
+  (let* (((d1 !u8-vec) (cd/cdisp-emit-canonical-into (u8-vec-make 256 170) 0 256 b s e flags ml mp))
+         ((d2 !u8-vec) (cd/cdisp-decode-filename-into d1 0 256 b m)))
+    (all-bytes? d2 0 256 170)))
+
+;; Status, error offset and all other slots of a refused span; slots 12 and 13 must keep 55.
+;; Nothing may be written for it, however large the destination is.
+(def- refused? ((b &u8-vec) (s i64) (e i64) (flags i64) (ml i64) (mp i64) (rc i64) (off i64)) -> bool
+  (let* (((m !i64-vec) (cd/cdisp-validate-into b s e flags ml mp (i64-vec-make 14 55))))
+    (and (equal (slots m 0 14 0 0) (cat (str rc) " " (str off) " 0 -1 0 0 -1 0 -1 0 -1 0 55 55"))
+         (fx= (cd/cdisp-canonical-size b s e flags ml mp) rc)
+         (fx= (cd/cdisp-decode-filename-check b m 0 0) -1)
+         (untouched? b s e flags ml mp m))))
+
+;; Text placed before a row, chosen to complete or break it if it were read.
+(def- befores () -> (list str) (list "" "Z;a=" "\"" " " "\\"))
+
+;; Text placed after a row, chosen to complete or break it if it were read.
+(def- afters () -> (list str) (list "" "\"" "=q" ";a=b" "'b" "41" " " "{80}" "*=UTF-8''x"))
+
+;; Run one refused row in the surroundings `ps` and `qs`.
+(def- bad-in ((rc i64) (off i64) (flags i64) (text str) (ps (list str)) (qs (list str))) -> bool
+  (cond
+    ((null ps) t)
+    ((null qs) (bad-in rc off flags text (cdr ps) (afters)))
+    (t
+     (let* ((s (wire-len (car ps) 0 0)) (e (fx+ s (wire-len text 0 0)))
+            (b (wire (cat (car ps) text (car qs)))))
+       (and (need (refused? b s e flags 4096 64 rc (fx+ s off)) (cat text " in " (car ps) " .. " (car qs)))
+            (bad-in rc off flags text ps (cdr qs)))))))
+
+;; A refused row: status, offset inside the row, flags, wire text.
+(def- bad ((rc i64) (off i64) (flags i64) (text str)) -> bool
+  (bad-in rc off flags text (befores) (afters)))
+
+;; Decoded filename as expected, with exact room and with one byte less.
+(def- decode-ok? ((b &u8-vec) (m &i64-vec) (want str)) -> bool
+  (if (equal want "none")
+    (let* (((d !u8-vec) (cd/cdisp-decode-filename-into (u8-vec-make 9 170) 0 9 b m)))
+      (and (fx= (cd/cdisp-decode-filename-check b m 0 9) -13) (all-bytes? d 0 9 170)))
+    (let* ((w (wire want)) (n (u8-vec-len w)) (z (fx+ n 5))
+           ((d !u8-vec) (cd/cdisp-decode-filename-into (u8-vec-make z 170) 3 (fx+ n 3) b m))
+           ((x !u8-vec) (cd/cdisp-decode-filename-into (u8-vec-make z 170) 3 (fx+ n 2) b m)))
+      (and (fx= (cd/cdisp-decode-filename-check b m 3 (fx+ n 3)) n)
+           (fx= (cd/cdisp-decode-filename-check b m 3 (fx+ n 2)) (if (fx= n 0) -1 -14))
+           (same-bytes? d 3 (fx+ n 3) w 0) (all-bytes? d 0 3 170) (all-bytes? d (fx+ n 3) z 170)
+           (all-bytes? x 0 z 170)))))
+
+;; Canonical bytes as expected, with exact room and with one byte less.
+(def- emit-ok? ((b &u8-vec) (s i64) (e i64) (flags i64) (want str)) -> bool
+  (let* ((w (wire want)) (n (u8-vec-len w)) (z (fx+ n 5))
+         ((d !u8-vec) (cd/cdisp-emit-canonical-into (u8-vec-make z 170) 3 (fx+ n 3) b s e flags 4096 64))
+         ((x !u8-vec) (cd/cdisp-emit-canonical-into (u8-vec-make z 170) 3 (fx+ n 2) b s e flags 4096 64)))
+    (and (fx= (cd/cdisp-canonical-size b s e flags 4096 64) n)
+         (fx= (cd/cdisp-emit-canonical-check b s e flags 4096 64 3 (fx+ n 3)) n)
+         (fx= (cd/cdisp-emit-canonical-check b s e flags 4096 64 3 (fx+ n 2)) -14)
+         (same-bytes? d 3 (fx+ n 3) w 0) (all-bytes? d 0 3 170) (all-bytes? d (fx+ n 3) z 170)
+         (all-bytes? x 0 z 170))))
+
+;; Run one accepted row in the surroundings `ps` and `qs`.
+(def- ok-in ((flags i64) (text str) (meta str) (params str) (name str) (canon str)
+             (ps (list str)) (qs (list str))) -> bool
+  (cond
+    ((null ps) t)
+    ((null qs) (ok-in flags text meta params name canon (cdr ps) (afters)))
+    (t
+     (let* ((s (wire-len (car ps) 0 0)) (e (fx+ s (wire-len text 0 0)))
+            (b (wire (cat (car ps) text (car qs))))
+            ((m !i64-vec) (cd/cdisp-validate-into b s e flags 4096 64 (i64-vec-make 14 55)))
+            (first (fx+ (cd/cdisp-meta-type-off m) (cd/cdisp-meta-type-len m)))
+            (what (cat text " in " (car ps) " .. " (car qs))))
+       (and (need (equal (slots m 0 14 328 s) (cat "0 -1 " meta " 55 55")) (cat "metadata of " what " is " (slots m 0 14 328 s)))
+            (need (equal (walk b first e flags s "") params) (cat "parameters of " what))
+            (need (decode-ok? b m name) (cat "filename of " what))
+            (need (emit-ok? b s e flags canon) (cat "canonical form of " what))
+            (ok-in flags text meta params name canon ps (cdr qs)))))))
+
+;; An accepted row: flags, wire text, metadata slots 2..11, iterator slots 0..5 of every
+;; parameter, decoded filename ("none" if absent) and canonical form. The canonical form
+;; must validate with the same flags and be its own canonical form.
+(def- ok ((flags i64) (text str) (meta str) (params str) (name str) (canon str)) -> bool
+  (let* ((c (wire canon)))
+    (and (ok-in flags text meta params name canon (befores) (afters))
+         (need (emit-ok? c 0 (u8-vec-len c) flags canon) (cat "stable canonical form of " text)))))
+
+;; Types, outer OWS and plain filenames.
+(def- valid-1 () -> bool
+  (all-true
+    (list
+      (ok 0 "inline"
+        "1 0 6 0 -1 0 -1 0 -1 0" ""
+        "none" "inline")
+      (ok 0 "ATTACHMENT"
+        "2 0 10 0 -1 0 -1 0 -1 0" ""
+        "none" "attachment")
+      (ok 15 "aTtAcHmEnT"
+        "2 0 10 0 -1 0 -1 0 -1 64" ""
+        "none" "attachment")
+      (ok 2 "Form-Data; Name=x"
+        "3 0 9 1 -1 0 -1 0 -1 0" "11 4 16 1 0 0"
+        "none" "form-data; name=\"x\"")
+      (ok 26 "form-data;name=\"f\"; filename=\"a b.txt\""
+        "3 0 9 2 30 7 -1 0 7 74" "10 4 16 1 1 0,20 8 30 7 1 0"
+        "a b.txt" "form-data; name=\"f\"; filename=\"a b.txt\"")
+      (ok 4 "form-data;name=q"
+        "3 0 9 1 -1 0 -1 0 -1 0" "10 4 15 1 0 0"
+        "none" "form-data; name=\"q\"")
+      (ok 4 "x-Foo!#$%&'*+-.^_`|~09; q=1"
+        "4 0 22 1 -1 0 -1 0 -1 0" "24 1 26 1 0 0"
+        "none" "x-foo!#$%&'*+-.^_`|~09; q=\"1\"")
+      (ok 4 "inlin"
+        "4 0 5 0 -1 0 -1 0 -1 0" ""
+        "none" "inlin")
+      (ok 1 "inline{09}"
+        "1 0 6 0 -1 0 -1 0 -1 1" ""
+        "none" "inline")
+      (ok 1 " {09}inline ;{09} a=b {09}"
+        "1 2 6 1 -1 0 -1 0 -1 1" "12 1 14 1 0 0"
+        "none" "inline; a=\"b\"")
+      (ok 9 "inline"
+        "1 0 6 0 -1 0 -1 0 -1 64" ""
+        "none" "inline")
+      (ok 0 "attachment; filename=example.html"
+        "2 0 10 1 21 12 -1 0 12 2" "12 8 21 12 0 0"
+        "example.html" "attachment; filename=\"example.html\"")
+      (ok 24 "attachment; filename=\"EURO rates\"; filename*=utf-8''%e2%82%ac%20rates"
+        "2 0 10 2 22 10 52 17 9 94" "12 8 22 10 1 0,35 9 45 24 0 1"
+        "{e2}{82}{ac} rates" "attachment; filename=\"EURO rates\"; filename*=UTF-8''%E2%82%AC%20rates")
+      (ok 0 "attachment; FileName*=UTF-8'en-GB'a%2Fb; FILENAME=\"q\\\"\\\\\\x{09}{e9}\""
+        "2 0 10 2 51 9 34 5 3 30" "12 9 22 17 0 1,41 8 51 9 1 0"
+        "a/b" "attachment; filename*=UTF-8'en-gb'a%2Fb; filename=\"q\\\"\\\\x{09}{e9}\"")
+      (ok 8 "inline;filename=\"\\\"a\\\"\""
+        "1 0 6 1 17 5 -1 0 3 74" "7 8 17 5 1 0"
+        "\"a\"" "inline; filename=\"\\\"a\\\"\""))))
+
+;; Quoted, extended and empty filenames under both safety policies.
+(def- valid-2 () -> bool
+  (all-true
+    (list
+      (ok 8 "inline;filename=..."
+        "1 0 6 1 16 3 -1 0 3 66" "7 8 16 3 0 0"
+        "..." "inline; filename=\"...\"")
+      (ok 8 "inline;filename=\"...\""
+        "1 0 6 1 17 3 -1 0 3 74" "7 8 17 3 1 0"
+        "..." "inline; filename=\"...\"")
+      (ok 8 "inline;filename*=UTF-8''..."
+        "1 0 6 1 -1 0 24 3 3 84" "7 9 17 10 0 1"
+        "..." "inline; filename*=UTF-8''...")
+      (ok 8 "inline;filename=.a"
+        "1 0 6 1 16 2 -1 0 2 66" "7 8 16 2 0 0"
+        ".a" "inline; filename=\".a\"")
+      (ok 8 "inline;filename=a."
+        "1 0 6 1 16 2 -1 0 2 66" "7 8 16 2 0 0"
+        "a." "inline; filename=\"a.\"")
+      (ok 8 "inline;filename=\".\\\"\""
+        "1 0 6 1 17 3 -1 0 2 74" "7 8 17 3 1 0"
+        ".\"" "inline; filename=\".\\\"\"")
+      (ok 8 "inline;filename*=ISO-8859-1''.%2E%2e"
+        "1 0 6 1 -1 0 29 7 3 100" "7 9 17 19 0 1"
+        "..." "inline; filename*=UTF-8''...")
+      (ok 0 "inline;filename=\"\""
+        "1 0 6 1 17 0 -1 0 0 10" "7 8 17 0 1 0"
+        "" "inline; filename=\"\"")
+      (ok 0 "inline;filename*=UTF-8''"
+        "1 0 6 1 -1 0 24 0 0 20" "7 9 17 7 0 1"
+        "" "inline; filename*=UTF-8''")
+      (ok 0 "inline;filename=.."
+        "1 0 6 1 16 2 -1 0 2 2" "7 8 16 2 0 0"
+        ".." "inline; filename=\"..\"")
+      (ok 0 "inline;filename*=utf-8''%2e%2e%2f%00%5C"
+        "1 0 6 1 -1 0 24 15 5 20" "7 9 17 22 0 1"
+        "../{00}\\" "inline; filename*=UTF-8''..%2F%00%5C")
+      (ok 8 "inline;x=\"../\\\\\";y*=utf-8''%00%2f"
+        "1 0 6 2 -1 0 -1 0 -1 64" "7 1 10 5 1 0,17 2 20 13 0 1"
+        "none" "inline; x=\"../\\\\\"; y*=UTF-8''%00%2F")
+      (ok 8 "inline;filename=%2e%2e%2f"
+        "1 0 6 1 16 9 -1 0 9 66" "7 8 16 9 0 0"
+        "%2e%2e%2f" "inline; filename=\"%2e%2e%2f\"")
+      (ok 8 "inline;filename=\"%2f\""
+        "1 0 6 1 17 3 -1 0 3 74" "7 8 17 3 1 0"
+        "%2f" "inline; filename=\"%2f\"")
+      (ok 24 "inline;filename*=iso-8859-1'EN'%A3%a3%ff%80A%7e%25"
+        "1 0 6 1 -1 0 31 19 7 100" "7 9 17 33 0 1"
+        "{a3}{a3}{ff}{80}A~%" "inline; filename*=UTF-8'en'%C2%A3%C2%A3%C3%BF%C2%80A~%25"))))
+
+;; Continuations, other parameters and canonical charsets.
+(def- valid-3 () -> bool
+  (all-true
+    (list
+      (ok 0 "inline;filename*=Iso-8859-1'abcdefgh-12345678-x'"
+        "1 0 6 1 -1 0 48 0 0 36" "7 9 17 31 0 1"
+        "" "inline; filename*=UTF-8'abcdefgh-12345678-x'")
+      (ok 8 "inline;filename=\"{80}{ff}~ !\""
+        "1 0 6 1 17 5 -1 0 5 74" "7 8 17 5 1 0"
+        "{80}{ff}~ !" "inline; filename=\"{80}{ff}~ !\"")
+      (ok 8 "inline;filename*0=a;filename*1=b;filename0=c"
+        "1 0 6 3 -1 0 -1 0 -1 64" "7 10 18 1 0 0,20 10 31 1 0 0,33 9 43 1 0 0"
+        "none" "inline; filename*0=\"a\"; filename*1=\"b\"; filename0=\"c\"")
+      (ok 8 "inline;filename*0*=UTF-8''%2f"
+        "1 0 6 1 -1 0 -1 0 -1 64" "7 11 19 10 0 1"
+        "none" "inline; filename*0*=UTF-8''%2F")
+      (ok 8 "inline;filename**=UTF-8''%2f;filename*=UTF-8''x"
+        "1 0 6 2 -1 0 46 1 1 84" "7 10 18 10 0 1,29 9 39 8 0 1"
+        "x" "inline; filename**=UTF-8''%2F; filename*=UTF-8''x")
+      (ok 0 "inline;a^=1;a~=2;A=3;!=4"
+        "1 0 6 4 -1 0 -1 0 -1 0" "7 2 10 1 0 0,12 2 15 1 0 0,17 1 19 1 0 0,21 1 23 1 0 0"
+        "none" "inline; a^=\"1\"; a~=\"2\"; a=\"3\"; !=\"4\"")
+      (ok 0 "inline;aZ=1;aY=2;az*=UTF-8''x"
+        "1 0 6 3 -1 0 -1 0 -1 0" "7 2 10 1 0 0,12 2 15 1 0 0,17 3 21 8 0 1"
+        "none" "inline; az=\"1\"; ay=\"2\"; az*=UTF-8''x")
+      (ok 0 "inline;a=\";b=c\\\";a=d\";b=\"\""
+        "1 0 6 2 -1 0 -1 0 -1 0" "7 1 10 10 1 0,22 1 25 0 1 0"
+        "none" "inline; a=\";b=c\\\";a=d\"; b=\"\"")
+      (ok 0 "inline;filename*=UTF-8''!#$&+-.^_`|~%2a%27%25%28%5B%0f%F0%9f%98%80"
+        "1 0 6 1 -1 0 24 42 22 20" "7 9 17 49 0 1"
+        "!#$&+-.^_`|~*'%([{0f}{f0}{9f}{98}{80}" "inline; filename*=UTF-8''!#$&+-.^_`|~%2A%27%25%28%5B%0F%F0%9F%98%80")
+      (ok 2 "inline;name*=UTF-8''a"
+        "1 0 6 1 -1 0 -1 0 -1 0" "7 5 13 8 0 1"
+        "none" "inline; name*=UTF-8''a")
+      (ok 4 "form-datax"
+        "4 0 10 0 -1 0 -1 0 -1 0" ""
+        "none" "form-datax")
+      (ok 4 "x-foo;a*=UTF-8''b"
+        "4 0 5 1 -1 0 -1 0 -1 0" "6 2 9 8 0 1"
+        "none" "x-foo; a*=UTF-8''b")
+      (ok 2 "form-data;name=x;a!=y"
+        "3 0 9 2 -1 0 -1 0 -1 0" "10 4 15 1 0 0,17 2 20 1 0 0"
+        "none" "form-data; name=\"x\"; a!=\"y\"")
+      (ok 8 "inline;xilename=a;xilename*=UTF-8''b"
+        "1 0 6 2 -1 0 -1 0 -1 64" "7 8 16 1 0 0,18 9 28 8 0 1"
+        "none" "inline; xilename=\"a\"; xilename*=UTF-8''b")
+      (ok 0 "inline;filename=\"a\"{09};{09}filename*=utf-8'x-1a'b"
+        "1 0 6 2 17 1 43 1 1 30" "7 8 17 1 1 0,22 9 32 12 0 1"
+        "b" "inline; filename=\"a\"; filename*=UTF-8'x-1a'b"))))
+
+;; Names that pass the safety flag, form-data names that `multipart_checked` refuses, and
+;; ISO-8859-1 input that leaves as UTF-8.
+(def- valid-4 () -> bool
+  (all-true
+    (list
+      (ok 8 "inline;filename=\" {20} \""
+        "1 0 6 1 17 3 -1 0 3 74" "7 8 17 3 1 0"
+        "   " "inline; filename=\"   \"")
+      (ok 8 "inline;filename*=UTF-8''%20"
+        "1 0 6 1 -1 0 24 3 1 84" "7 9 17 10 0 1"
+        " " "inline; filename*=UTF-8''%20")
+      (ok 8 "inline;filename=\"{80}{9f}\""
+        "1 0 6 1 17 2 -1 0 2 74" "7 8 17 2 1 0"
+        "{80}{9f}" "inline; filename=\"{80}{9f}\"")
+      (ok 8 "inline;filename*=UTF-8''%C2%80%c2%9f"
+        "1 0 6 1 -1 0 24 12 4 84" "7 9 17 19 0 1"
+        "{c2}{80}{c2}{9f}" "inline; filename*=UTF-8''%C2%80%C2%9F")
+      (ok 8 "inline;filename*=iso-8859-1''%80%9F"
+        "1 0 6 1 -1 0 29 6 2 100" "7 9 17 18 0 1"
+        "{80}{9f}" "inline; filename*=UTF-8''%C2%80%C2%9F")
+      (ok 0 "inline;t*=ISO-8859-1'de'%fcber;filename=x"
+        "1 0 6 2 40 1 -1 0 1 2" "7 2 10 20 0 1,31 8 40 1 0 0"
+        "x" "inline; t*=UTF-8'de'%C3%BCber; filename=\"x\"")
+      (ok 8 "inline;filename=\"a..b:c\""
+        "1 0 6 1 17 6 -1 0 6 74" "7 8 17 6 1 0"
+        "a..b:c" "inline; filename=\"a..b:c\"")
+      (ok 2 "form-data;name=\"\";x=\"\\y\""
+        "3 0 9 2 -1 0 -1 0 -1 0" "10 4 16 0 1 0,18 1 21 2 1 0"
+        "none" "form-data; name=\"\"; x=\"y\""))))
+
+;; Codes -2..-7: empty value, OWS, type, separator, name and "=".
+(def- errors-1 () -> bool
+  (all-true
+    (list
+      (bad -2 0 0 "")
+      (bad -2 0 1 "")
+      (bad -2 2 1 " {09}")
+      (bad -3 0 0 " ")
+      (bad -3 0 0 "{09}inline")
+      (bad -3 0 30 " inline")
+      (bad -3 6 0 "inline ")
+      (bad -3 6 30 "inline{09} ")
+      (bad -3 10 0 "inline;a=b ")
+      (bad -3 12 0 "inline;a=\"b\"{09}")
+      (bad -3 25 16 "inline;filename*=UTF-8''a ")
+      (bad -4 0 5 ";a=b")
+      (bad -4 0 5 "\"inline\"")
+      (bad -4 0 0 "form-data;name=a")
+      (bad -4 0 25 "form-data;name=a")
+      (bad -4 0 0 "inlin")
+      (bad -4 0 3 "xnline")
+      (bad -4 0 3 "xttachment")
+      (bad -4 0 3 "xorm-data;name=a")
+      (bad -4 0 3 "inlinex")
+      (bad -4 0 3 "attachmen")
+      (bad -4 0 27 "x")
+      (bad -4 0 4 "{80}")
+      (bad -5 7 0 "inline x")
+      (bad -5 6 0 "inline,a=b")
+      (bad -5 6 0 "inline/x")
+      (bad -5 6 0 "inline{00}")
+      (bad -5 12 0 "inline;a=\"b\"c")
+      (bad -5 13 0 "inline;a=\"b\" c=d")
+      (bad -5 11 0 "inline;a=b c=d")
+      (bad -5 11 1 "inline;a=b{09}{00}")
+      (bad -5 6 0 "inline=a")
+      (bad -6 7 0 "inline;")
+      (bad -6 8 1 "inline; ")
+      (bad -6 7 0 "inline;;a=b")
+      (bad -6 8 0 "inline; ;a=b")
+      (bad -6 11 0 "inline;a=b;")
+      (bad -6 13 1 "inline;a=b; {09}")
+      (bad -6 7 0 "inline;=b")
+      (bad -6 7 0 "inline;\"a\"=b")
+      (bad -6 7 0 "inline;*=UTF-8''a")
+      (bad -6 7 0 "inline;*")
+      (bad -6 7 0 "inline;{00}=b")
+      (bad -6 17 2 "form-data;name=a;filename*=UTF-8''a")
+      (bad -6 10 2 "form-data;name*=UTF-8''a")
+      (bad -6 10 4 "form-data;filename**=x")
+      (bad -7 8 0 "inline;a")
+      (bad -7 8 1 "inline;a ")
+      (bad -7 8 0 "inline;a =b")
+      (bad -7 8 0 "inline;a;b=c")
+      (bad -7 8 0 "inline;a/=b")
+      (bad -7 8 0 "inline;a>b")
+      (bad -7 15 8 "inline;filename")
+      (bad -7 13 0 "inline;ab=1;a")
+      (bad -7 9 0 "inline;a*")
+      (bad -7 10 0 "inline;a**")
+      (bad -7 9 0 "inline;**"))))
+
+;; Codes -8 and -9: plain and extended value syntax.
+(def- errors-2 () -> bool
+  (all-true
+    (list
+      (bad -8 9 0 "inline;a=")
+      (bad -8 9 0 "inline;a= b")
+      (bad -8 9 0 "inline;a=;b=c")
+      (bad -8 10 0 "inline;a=b/c")
+      (bad -8 10 0 "inline;a=b\"c\"")
+      (bad -8 9 0 "inline;a={80}")
+      (bad -8 10 0 "inline;a=b,c")
+      (bad -8 10 0 "inline;a=b{00}")
+      (bad -8 16 8 "inline;filename=")
+      (bad -8 16 8 "inline;filename=/etc")
+      (bad -8 17 8 "inline;filename=a/b")
+      (bad -8 18 8 "inline;filename=..\\a")
+      (bad -8 10 0 "inline;a=\"")
+      (bad -8 11 0 "inline;a=\"b")
+      (bad -8 12 0 "inline;a=\"b\\")
+      (bad -8 13 0 "inline;a=\"b\\\"")
+      (bad -8 11 0 "inline;a=\"b{0a}c\"")
+      (bad -8 11 0 "inline;a=\"b{0d}{0a}c\"")
+      (bad -8 10 0 "inline;a=\"{00}\"")
+      (bad -8 10 0 "inline;a=\"{7f}\"")
+      (bad -8 11 0 "inline;a=\"\\{0a}\"")
+      (bad -8 11 0 "inline;a=\"\\{7f}\"")
+      (bad -8 18 8 "inline;filename=\"\\{00}\"")
+      (bad -8 18 8 "inline;filename=\"\\")
+      (bad -8 19 0 "inline;filename=\"a/")
+      (bad -8 19 8 "inline;filename=\"..")
+      (bad -8 18 8 "inline;FILENAME=..@")
+      (bad -9 10 0 "inline;a*=")
+      (bad -9 10 0 "inline;a*=b")
+      (bad -9 10 0 "inline;a*=\"UTF-8''b\"")
+      (bad -9 10 0 "inline;a*=UTF-8")
+      (bad -9 16 0 "inline;a*=UTF-8'")
+      (bad -9 18 0 "inline;a*=UTF-8'en")
+      (bad -9 18 0 "inline;a*=UTF-8'en;b=c")
+      (bad -9 10 0 "inline;a*=UTF-7''b")
+      (bad -9 10 0 "inline;a*=xTF-8''b")
+      (bad -9 10 0 "inline;a*=xSO-8859-1''b")
+      (bad -9 10 0 "inline;a*=UTF8''b")
+      (bad -9 10 0 "inline;a*=UTF-88''b")
+      (bad -9 10 0 "inline;a*=''b")
+      (bad -9 10 0 "inline;a*=iso-8859-15''b")
+      (bad -9 10 0 "inline;a*=iso-8859-2''b")
+      (bad -9 10 0 "inline;a*=us-ascii''b")
+      (bad -9 16 0 "inline;a*=UTF-8'1'b")
+      (bad -9 16 0 "inline;a*=UTF-8'-en'b")
+      (bad -9 19 0 "inline;a*=UTF-8'en-'b")
+      (bad -9 19 0 "inline;a*=UTF-8'en--x'b")
+      (bad -9 24 0 "inline;a*=UTF-8'abcdefghi'b")
+      (bad -9 26 0 "inline;a*=UTF-8'a-123456789'b")
+      (bad -9 17 0 "inline;a*=UTF-8'a1'b")
+      (bad -9 17 0 "inline;a*=UTF-8'e_n'b")
+      (bad -9 18 0 "inline;a*=UTF-8'en 'b")
+      (bad -9 17 0 "inline;a*=UTF-8''%")
+      (bad -9 17 0 "inline;a*=UTF-8''%4")
+      (bad -9 17 0 "inline;a*=UTF-8''%4;b=c")
+      (bad -9 18 0 "inline;a*=UTF-8''a%4g")
+      (bad -9 17 0 "inline;a*=UTF-8''%g4")
+      (bad -9 17 0 "inline;a*=UTF-8''%4G")
+      (bad -9 18 0 "inline;a*=UTF-8''a'b")
+      (bad -9 18 0 "inline;a*=UTF-8''a*b")
+      (bad -9 18 0 "inline;a*=UTF-8''a{00}")
+      (bad -9 18 0 "inline;a*=UTF-8''a/b")
+      (bad -9 18 0 "inline;a*=UTF-8''a\"b")
+      (bad -9 17 0 "inline;a*=UTF-8''{c3}{a9}")
+      (bad -9 25 8 "inline;filename*=UTF-8''a/b")
+      (bad -9 27 8 "inline;filename*=UTF-8''%c3/")
+      (bad -9 22 0 "inline;a*=ISO-8859-1''{e9}"))))
+
+;; Codes -10..-13: UTF-8, duplicates, unsafe names and missing names.
+(def- errors-3 () -> bool
+  (all-true
+    (list
+      (bad -10 17 0 "inline;a*=UTF-8''%80")
+      (bad -10 18 0 "inline;a*=UTF-8''a%c0%af")
+      (bad -10 17 0 "inline;a*=UTF-8''%C1%BF")
+      (bad -10 20 0 "inline;a*=UTF-8''%c3")
+      (bad -10 20 0 "inline;a*=UTF-8''%c3;b=c")
+      (bad -10 20 0 "inline;a*=UTF-8''%c3a")
+      (bad -10 20 0 "inline;a*=UTF-8''%c3%c3")
+      (bad -10 20 0 "inline;a*=UTF-8''%e0%9f%bf")
+      (bad -10 20 0 "inline;a*=UTF-8''%ed%a0%80")
+      (bad -10 20 0 "inline;a*=UTF-8''%ed%bf%bf")
+      (bad -10 23 0 "inline;a*=UTF-8''%e2%82")
+      (bad -10 23 0 "inline;a*=UTF-8''%e2%82%41")
+      (bad -10 23 0 "inline;a*=UTF-8''%e2%82%c0")
+      (bad -10 20 0 "inline;a*=UTF-8''%f0%8f%bf%bf")
+      (bad -10 20 0 "inline;a*=UTF-8''%f4%90%80%80")
+      (bad -10 17 0 "inline;a*=UTF-8''%f5%80%80%80")
+      (bad -10 17 0 "inline;a*=UTF-8''%ff")
+      (bad -10 26 0 "inline;a*=UTF-8''%f0%90%80")
+      (bad -10 24 8 "inline;filename*=UTF-8''%c0%ae%c0%ae%c0%af")
+      (bad -10 27 8 "inline;filename*=UTF-8''%c3%2f")
+      (bad -10 20 1 "inline;a*=UTF-8''%c3 ")
+      (bad -11 19 0 "inline;filename=a; FILENAME=b")
+      (bad -11 15 0 "inline;a=1;b=2;a")
+      (bad -11 21 0 "inline;a=1;b=\";\";c=3;B=\"")
+      (bad -11 26 8 "inline;filename*=UTF-8''a;Filename*=ISO-8859-1''b")
+      (bad -11 17 2 "form-data;name=a;name=b")
+      (bad -11 23 0 "inline;a=\"x;\\\";b=\";b=1;B=2")
+      (bad -11 13 0 "inline;aZz=1;Azz=2")
+      (bad -12 19 8 "inline;filename=\"../etc/passwd\"")
+      (bad -12 18 8 "inline;filename=\"a/b\"")
+      (bad -12 18 8 "inline;filename=\"a\\b\"")
+      (bad -12 18 8 "inline;filename=\"a\\\\b\"")
+      (bad -12 17 8 "inline;filename=\"\\/\"")
+      (bad -12 19 8 "inline;filename=\"C:\\\\x\"")
+      (bad -12 18 8 "inline;filename=\"a{09}\"")
+      (bad -12 17 8 "inline;filename=\"\\{09}\"")
+      (bad -12 16 8 "inline;filename=.")
+      (bad -12 16 8 "inline;filename=..;a=b")
+      (bad -12 17 8 "inline;filename=\"\"")
+      (bad -12 17 8 "inline;filename=\".\"")
+      (bad -12 17 8 "inline;filename=\"..\";;")
+      (bad -12 24 8 "inline;filename*=UTF-8''")
+      (bad -12 26 8 "inline;filename*=UTF-8'en'.")
+      (bad -12 24 8 "inline;filename*=UTF-8''%2e%2E")
+      (bad -12 24 8 "inline;filename*=UTF-8''.%2e")
+      (bad -12 29 8 "inline;filename*=ISO-8859-1''..")
+      (bad -12 26 8 "inline;filename*=UTF-8''..%2f")
+      (bad -12 25 8 "inline;filename*=UTF-8''a%2Fb")
+      (bad -12 24 8 "inline;filename*=UTF-8''%5c")
+      (bad -12 24 8 "inline;filename*=UTF-8''%00")
+      (bad -12 25 8 "inline;filename*=UTF-8''a%0d%0a")
+      (bad -12 24 8 "inline;filename*=UTF-8''%1f")
+      (bad -12 24 8 "inline;filename*=UTF-8''%7F")
+      (bad -12 29 8 "inline;filename*=ISO-8859-1''%2f")
+      (bad -12 36 8 "inline;filename=ok;filename*=UTF-8''..")
+      (bad -12 16 8 "inline;filename=..;filename*=UTF-8''ok")
+      (bad -13 6 16 "inline")
+      (bad -13 24 16 "attachment;name=filename")
+      (bad -13 19 16 "inline;filename*0=a")
+      (bad -13 28 16 "inline;xfilename=a;filenam=b")
+      (bad -13 16 18 "form-data;name=a")
+      (bad -13 9 2 "form-data")
+      (bad -13 20 18 "form-data;filename=a")
+      (bad -13 15 4 "form-data;nam=a")
+      (bad -13 16 2 "form-data;xame=a")
+      (bad -13 8 17 " inline "))))
+
+;; Status of wire text under `flags` with roomy limits.
+(def- status ((text str) (flags i64)) -> i64
+  (let* ((b (wire text)))
+    (cd/cdisp-validate b 0 (u8-vec-len b) flags 4096 64)))
+
+;; Status of `buf` with byte `at` replaced by `v`.
+(def- status-with ((buf !u8-vec) (at i64) (v i64) (flags i64)) -> i64
+  (let* (((b !u8-vec) (u8-vec-set buf at v)))
+    (cd/cdisp-validate b 0 (u8-vec-len b) flags 4096 64)))
+
+;; True when byte `v` is one of the bytes of `set`, or in 128..255 if `high`.
+(def- in-set? ((v i64) (set str) (i i64) (high bool)) -> bool
+  (cond
+    ((and high (fx>= v 128)) t)
+    ((fx>= i (len set)) nil)
+    ((fx= (byte set i) v) t)
+    (t (in-set? v set (fx+ i 1) high))))
+
+;; Put every byte value at index `at` of `text`; exactly the bytes of the set are accepted.
+(def- sweep ((text str) (at i64) (flags i64) (set str) (high bool) (v i64)) -> bool
+  (cond
+    ((fx> v 255) t)
+    ((equal (fx= (status-with (wire text) at v flags) 0) (in-set? v set 0 high))
+     (sweep text at flags set high (fx+ v 1)))
+    (t (need nil (cat "byte " (str v) " at " (str at) " of " text)))))
+
+;; Letters and digits.
+(def- alnum () -> str "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz")
+
+;; All 256 byte values in every lexical position, against sets written out here.
+(def- byte-classes () -> bool
+  (let* ((attr (cat (alnum) "!#$&+-.^_`|~"))
+         (tchar (cat attr "*'%"))
+         (plain (cat (alnum) "\t !#$%&'()*+,-./:;<=>?@[]^_`{|}~"))
+         (safe (cat (alnum) " !#$%&'()*+,-.:;<=>?@[]^_`{|}~")))
+    (and (sweep "aXc" 1 4 tchar nil 0)
+         (sweep "inline;aXc=d" 8 0 tchar nil 0)
+         (sweep "inline;aXc" 8 0 "=" nil 0)
+         (sweep "Xinline" 0 1 "\t " nil 0)
+         (sweep "inlineX" 6 1 "\t " nil 0)
+         (sweep "inlineX;a=b" 6 0 "\t " nil 0)
+         (sweep "inline;Xa=b" 7 0 (cat "\t " tchar) nil 0)
+         (sweep "inline;a=bX" 10 1 (cat "\t " tchar) nil 0)
+         (sweep "inline;a=\"b\"X" 12 1 "\t " nil 0)
+         (sweep "inline;a=\"b\"X;c=d" 12 0 "\t " nil 0)
+         (sweep "inline;a*=UTF-8''bX" 18 1 (cat "\t " attr) nil 0)
+         (sweep "inlineXa=b" 6 0 ";" nil 0)
+         (sweep "inline;a=bXc" 10 0 tchar nil 0)
+         (sweep "inline;a=\"bXc\"" 11 0 (cat plain "\\") t 0)
+         (sweep "inline;a=\"\\X\"" 11 0 (cat plain "\\\"") t 0)
+         (sweep "inline;filename=\"bXc\"" 18 8 safe t 0)
+         (sweep "inline;filename=\"\\X\"" 18 8 "\"" nil 0)
+         (sweep "inline;a*=UTF-8''aXc" 18 0 attr nil 0)
+         (sweep "inline;a*=UTF-8''%X1" 18 0 "01234567" nil 0)
+         (sweep "inline;a*=UTF-8''%1X" 19 0 "0123456789abcdefABCDEF" nil 0)
+         (sweep "inline;a*=ISO-8859-1''%X1" 23 0 "0123456789abcdefABCDEF" nil 0)
+         (sweep "inline;a*=UTF-8'X'c" 16 0 (sub (alnum) 10 62) nil 0)
+         (sweep "inline;a*=UTF-8'aXc'c" 17 0 (cat (sub (alnum) 10 62) "-") nil 0)
+         (sweep "inline;a*=UTF-8'a-Xc'c" 18 0 (alnum) nil 0))))
+
+;; Uppercase hex digit character.
+(def- hexc ((v i64)) -> i64
+  (byte "0123456789ABCDEF" v))
+
+;; Put "%XX" for `v` at `p`.
+(def- put-pct ((b !u8-vec) (p i64) (v i64)) -> !u8-vec
+  (u8-vec-set (u8-vec-set (u8-vec-set b p 37) (fx+ p 1) (hexc (fxshr v 4))) (fx+ p 2) (hexc (fxand v 15))))
+
+;; True when an ISO-8859-1 `filename*` with the bytes "a" and `v` leaves as UTF-8: the canonical
+;; form declares UTF-8 and decodes to "a" and the code point `v` in one or two bytes.
+(def- latin1-out? ((b &u8-vec) (e i64) (v i64)) -> bool
+  (let* ((n (cd/cdisp-canonical-size b 0 e 0 99 9))
+         ((c !u8-vec) (cd/cdisp-emit-canonical-into (u8-vec-make n 0) 0 n b 0 e 0 99 9))
+         ((m !i64-vec) (cd/cdisp-validate-into c 0 n 0 99 9 (cd/cdisp-meta-new)))
+         ((d !u8-vec) (cd/cdisp-decode-filename-into (u8-vec-make 3 0) 0 3 c m))
+         (lead (cond ((fx< v 128) 0) ((fx< v 192) 194) (t 195))))
+    (and (same-bytes? c 0 26 (wire "inline; filename*=UTF-8''a") 0)
+         (fx= (cd/cdisp-meta-flags-seen m) 20)
+         (fx= (cd/cdisp-meta-fname-decoded-len m) (if (fx= lead 0) 2 3))
+         (fx= (u8-vec-ref d 1) (if (fx= lead 0) v lead))
+         (fx= (u8-vec-ref d 2) (cond ((fx= lead 0) 0) ((fx= lead 194) v) (t (fx- v 64)))))))
+
+;; `max-len` limits the input only: 35 bytes of ISO-8859-1 under `max-len` 35 leave as 37 bytes
+;; of UTF-8 in a 37-byte window, a 36-byte window has no room, and `max-len` 34 refuses the input.
+(def- output-over-max-len () -> bool
+  (let* ((b (wire "inline;filename*=ISO-8859-1''%E9%FF")) (w (wire "inline; filename*=UTF-8''%C3%A9%C3%BF"))
+         (f (cd/FLAG-SAFE-FILENAME))
+         ((d !u8-vec) (cd/cdisp-emit-canonical-into (u8-vec-make 37 170) 0 37 b 0 35 f 35 9))
+         ((x !u8-vec) (cd/cdisp-emit-canonical-into (u8-vec-make 37 170) 0 36 b 0 35 f 35 9)))
+    (and (need (and (fx= (u8-vec-len b) 35) (fx= (u8-vec-len w) 37)) "expansion row lengths")
+         (need (and (fx= (cd/cdisp-canonical-size b 0 35 f 35 9) 37)
+                    (fx= (cd/cdisp-emit-canonical-check b 0 35 f 35 9 0 37) 37) (same-bytes? d 0 37 w 0))
+               "output longer than max-len")
+         (need (and (fx= (cd/cdisp-emit-canonical-check b 0 35 f 35 9 0 36) -14) (all-bytes? x 0 37 170))
+               "expansion one byte short")
+         (need (refused? b 0 35 f 34 9 -14 34) "expansion input over max-len"))))
+
+;; Every "%XX" in an ISO-8859-1 filename: exact byte decoded, unsafe ones refused by flag 8,
+;; and the same character emitted as UTF-8.
+(def- latin1-bytes ((v i64)) -> bool
+  (if (fx> v 255) t
+    (let* (((b !u8-vec) (put-pct (wire "inline;filename*=ISO-8859-1''a%00") 30 v))
+           ((m !i64-vec) (cd/cdisp-validate-into b 0 33 0 99 9 (cd/cdisp-meta-new)))
+           ((d !u8-vec) (cd/cdisp-decode-filename-into (u8-vec-make 2 0) 0 2 b m))
+           (unsafe (or (fx< v 32) (fx= v 127) (fx= v 47) (fx= v 92))))
+      (and (need (and (fx= (u8-vec-ref d 0) 97) (fx= (u8-vec-ref d 1) v)) (cat "decoded " (str v)))
+           (need (fx= (cd/cdisp-validate b 0 33 8 99 9) (if unsafe -12 0)) (cat "safe " (str v)))
+           (need (latin1-out? b 33 v) (cat "ISO-8859-1 to UTF-8 " (str v)))
+           (latin1-bytes (fx+ v 1))))))
+
+;; Reference verdict for the bytes b1, b2 and `n` times 0x80, by code point arithmetic.
+(def- utf8-ref ((b1 i64) (b2 i64) (n i64)) -> bool
+  (let* ((cont (fx= (fxshr b2 6) 2)) (low (fxand b2 63)))
+    (cond
+      ((fx< b1 128)
+       (or (and (fx< b2 128) (fx= n 0)) (and (fx>= b2 194) (fx<= b2 223) (fx= n 1))
+           (and (fx>= b2 225) (fx<= b2 239) (fx= n 2))))
+      ((not cont) nil)
+      ((fx= (fxshr b1 5) 6) (and (fx= n 0) (fx>= (fxand b1 31) 2)))
+      ((fx= (fxshr b1 4) 14)
+       (let ((cp (fx+ (fx* (fxand b1 15) 4096) (fx* low 64))))
+         (and (fx= n 1) (fx>= cp 2048) (not (fx= (fxshr cp 11) 27)))))
+      ((fx= (fxshr b1 3) 30)
+       (let ((cp (fx+ (fx* (fxand b1 7) 262144) (fx* low 4096))))
+         (and (fx= n 2) (fx>= cp 65536) (fx<= cp 1114111))))
+      (t nil))))
+
+;; All 65,536 leading byte pairs with 0, 1 and 2 more continuation bytes.
+(def- utf8-pairs ((b !u8-vec) (v i64) (n i64)) -> bool
+  (cond
+    ((fx> n 2) t)
+    ((fx> v 65535) (utf8-pairs b 0 (fx+ n 1)))
+    (t
+     (let* ((b1 (fxshr v 8)) (b2 (fxand v 255))
+            ((x !u8-vec) (put-pct (put-pct b 17 b1) 20 b2)))
+       (if (equal (fx= (cd/cdisp-canonical-size x 0 (fx+ 23 (fx* n 3)) 0 99 9) -10) (utf8-ref b1 b2 n))
+         (need nil (cat "utf-8 " (str b1) " " (str b2) " +" (str n)))
+         (utf8-pairs x (fx+ v 1) n))))))
+
+;; All 12 metadata accessors in slot order.
+(def- accessors ((m &i64-vec)) -> (list i64)
+  (list (cd/cdisp-meta-rc m) (cd/cdisp-meta-err-off m) (cd/cdisp-meta-kind m) (cd/cdisp-meta-type-off m)
+        (cd/cdisp-meta-type-len m) (cd/cdisp-meta-param-count m) (cd/cdisp-meta-fname-off m) (cd/cdisp-meta-fname-len m)
+        (cd/cdisp-meta-fname-star-off m) (cd/cdisp-meta-fname-star-len m) (cd/cdisp-meta-fname-decoded-len m)
+        (cd/cdisp-meta-flags-seen m)))
+
+;; Bounds, flags, limits, vector lengths and extreme integers.
+(def- arguments () -> bool
+  (let* ((b (wire "inline;a=b;c=d")) (lo -1152921504606846976) (hi 1152921504606846975)
+         ((short !i64-vec) (cd/cdisp-validate-into b 0 6 0 99 9 (i64-vec-make 11 7)))
+         ((reuse !i64-vec) (cd/cdisp-validate-into b 0 6 32 99 9
+                             (cd/cdisp-validate-into b 0 14 0 99 9 (cd/cdisp-meta-new)))))
+    (and (need (and (refused? b lo 14 0 99 9 -1 0) (refused? b -1 14 0 99 9 -1 0) (refused? b 0 15 0 99 9 -1 0)
+                    (refused? b 0 hi 0 99 9 -1 0) (refused? b 7 6 0 99 9 -1 0) (refused? b 15 15 0 99 9 -1 0)
+                    (refused? b 0 lo 0 99 9 -1 0) (refused? b lo hi 0 99 9 -1 0)) "span")
+         (need (and (refused? b 0 14 32 99 9 -1 0) (refused? b 0 14 -1 99 9 -1 0)
+                    (refused? b 0 14 hi 99 9 -1 0) (refused? b 0 14 64 99 9 -1 0) (refused? b 0 14 lo 99 9 -1 0)) "flags")
+         (need (and (refused? b 0 14 0 -1 9 -1 0) (refused? b 0 14 0 lo 9 -1 0) (refused? b 0 14 0 99 -1 -1 0)
+                    (refused? b 0 14 0 99 lo -1 0) (refused? b 3 3 0 -1 9 -1 0) (refused? b 0 14 0 99 65 -1 0)
+                    (refused? b 0 14 0 99 hi -1 0) (fx= (cd/cdisp-validate b 0 14 0 99 64) 0)) "limits")
+         (need (and (refused? b 0 14 0 13 9 -14 13) (refused? b 0 6 0 0 9 -14 0) (refused? b 2 14 0 3 9 -14 5)
+                    (refused? b 3 3 0 0 0 -2 3) (refused? b 14 14 31 0 0 -2 14)
+                    (refused? (wire "abcdefghinline;;") 8 14 0 5 0 -14 13)
+                    (fx= (cd/cdisp-validate (wire "abcdefghinline;;") 8 14 0 6 0) 0) (fx= (cd/cdisp-validate b 0 14 0 14 2) 0) (fx= (cd/cdisp-validate b 0 14 31 hi 64) -13)) "max-len")
+         (need (and (refused? (wire "@@@@") 0 4 0 3 9 -14 3) (refused? (wire "    ") 0 4 0 3 9 -14 3)
+                    (refused? (wire "@@@@") 0 4 0 4 9 -4 0) (refused? (wire "@@@@") 0 4 32 3 9 -1 0)
+                    (refused? (wire "@@@@") 0 4 0 3 65 -1 0)) "arguments before input")
+         (need (and (refused? b 0 14 0 99 1 -14 11) (refused? b 0 14 0 99 0 -14 7) (refused? b 0 11 0 99 1 -6 11)
+                    (fx= (cd/cdisp-validate b 0 6 0 99 0) 0)
+                    (refused? (wire "form-data;a*=b") 0 14 2 99 0 -14 10)) "max-params")
+         (need (and (equal (slots short 0 11 0 0) "7 7 7 7 7 7 7 7 7 7 7")
+                    (equal (accessors short) (list -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1 -1))
+                    (fx= (cd/cdisp-decode-filename-check b short 0 9) -1)) "short metadata")
+         (need (equal (slots reuse 0 12 0 0) "-1 0 0 -1 0 0 -1 0 -1 0 -1 0") "reused metadata")
+         (need (and (cd/cdisp-valid? b 0 14 0 99 9) (not (cd/cdisp-valid? b 0 11 0 99 9))) "wrappers"))))
+
+;; Constants, constructors, one accessor per slot, and status words outside the contract.
+(def- records () -> bool
+  (let* ((big 4611686018427387904)
+         ((m !i64-vec) (cd/cdisp-validate-into (wire " attachment;filename=ab;filename*=UTF-8''%41bcd") 0 47 1 99 9
+                         (cd/cdisp-meta-new)))
+         ((n !i64-vec) (cd/cdisp-meta-new)) ((p !i64-vec) (cd/cdisp-param-new)))
+    (and (need (equal (slots m 0 12 0 0) "0 -1 2 1 10 2 21 2 41 6 4 23") (cat "record " (slots m 0 12 0 0)))
+         (need (equal (accessors m) (list 0 -1 2 1 10 2 21 2 41 6 4 23)) "accessors")
+         (need (and (fx= (i64-vec-len n) (cd/cdisp-meta-len)) (fx= (cd/cdisp-meta-len) 12) (fx= (cd/cdisp-meta-rc n) -1)
+                    (fx= (i64-vec-len p) (cd/cdisp-param-len)) (fx= (cd/cdisp-param-len) 8) (fx= (cd/cdisp-param-rc p) -1))
+               "constructors")
+         (need (and (fx= (cd/cdisp-meta-rc (i64-vec-make 12 1)) -1) (fx= (cd/cdisp-meta-rc (i64-vec-make 12 -14)) -14)
+                    (fx= (cd/cdisp-meta-rc (i64-vec-make 12 -15)) -1) (fx= (cd/cdisp-meta-rc (i64-vec-make 12 big)) -1)
+                    (fx= (cd/cdisp-meta-rc (i64-vec-make 12 (- 0 big))) -1)
+                    (fx= (cd/cdisp-meta-rc (i64-vec-make 11 0)) -1)
+                    (fx= (cd/cdisp-meta-err-off (i64-vec-make 12 big)) -1)
+                    (fx= (cd/cdisp-meta-err-off (i64-vec-make 12 1152921504606846975)) 1152921504606846975)
+                    (fx= (cd/cdisp-meta-err-off (i64-vec-make 12 1152921504606846976)) -1)
+                    (fx= (cd/cdisp-meta-err-off (i64-vec-make 12 -1152921504606846976)) -1152921504606846976)) "metadata range")
+         (need (and (fx= (cd/cdisp-param-rc (i64-vec-make 8 1)) 1) (fx= (cd/cdisp-param-rc (i64-vec-make 8 2)) -1)
+                    (fx= (cd/cdisp-param-rc (i64-vec-make 8 0)) 0) (fx= (cd/cdisp-param-rc (i64-vec-make 7 0)) -1)
+                    (fx= (cd/cdisp-param-rc (i64-vec-make 8 -14)) -14) (fx= (cd/cdisp-param-rc (i64-vec-make 8 -15)) -1)
+                    (fx= (cd/cdisp-param-rc (i64-vec-make 8 big)) -1)) "iterator range")
+         (need (equal (list (cd/FLAG-NONE) (cd/FLAG-ALLOW-OWS) (cd/FLAG-ALLOW-FORM-DATA) (cd/FLAG-ALLOW-EXT-TYPE)
+                            (cd/FLAG-SAFE-FILENAME) (cd/FLAG-REQUIRE-FILENAME)) (list 0 1 2 4 8 16)) "flags")
+         (need (equal (list (cd/SEEN-OUTER-OWS) (cd/SEEN-FILENAME) (cd/SEEN-FILENAME-STAR) (cd/SEEN-QUOTED-FILENAME)
+                            (cd/SEEN-UTF8) (cd/SEEN-LATIN1) (cd/SEEN-SAFE)) (list 1 2 4 8 16 32 64)) "seen bits"))))
+
+;; Iterator record after one step from `p` of wire text, all 9 slots (the last must stay 77).
+(def- step ((text str) (p i64) (e i64) (flags i64)) -> str
+  (let* ((b (wire text)) ((o !i64-vec) (cd/cdisp-next-param-into b p e flags (i64-vec-make 9 77))))
+    (slots o 0 9 0 0)))
+
+;; Iterator errors, bounds and flags; it checks one parameter and never looks back.
+(def- iterator () -> bool
+  (let* (((o !i64-vec) (cd/cdisp-next-param-into (wire ";a=b") 0 4 0 (i64-vec-make 7 5))))
+    (and (need (equal (slots o 0 7 0 0) "5 5 5 5 5 5 5") "short iterator vector")
+         (need (equal (step ";a=b;c" 0 6 0) "1 1 3 1 0 0 4 1 77") "step one")
+         (need (equal (step ";a=b;c" 4 6 0) "-1 0 -1 0 0 0 6 -7 77") "step two")
+         (need (equal (step ";a=b;a*=utf-8''" 4 15 31) "5 2 8 7 0 1 15 1 77") "extended step")
+         (need (equal (step ";a=\"b\" " 0 7 0) "1 1 4 1 1 0 6 1 77") "quoted step")
+         (need (equal (step ";a=\"b\" " 6 7 0) "-1 0 -1 0 0 0 6 -3 77") "trailing OWS refused")
+         (need (equal (step ";a=\"b\" " 6 7 1) "-1 0 -1 0 0 0 7 0 77") "trailing OWS allowed")
+         (need (equal (step ";filename=.." 0 12 7) "1 8 10 2 0 0 12 1 77") "policy off")
+         (need (equal (step ";filename=.." 0 12 8) "-1 0 -1 0 0 0 10 -12 77") "policy on")
+         (need (equal (step "inline" 0 6 0) "-1 0 -1 0 0 0 0 -5 77") "not at a cursor")
+         (need (equal (step ";a=b" -1 4 0) "-1 0 -1 0 0 0 0 -1 77") "negative cursor")
+         (need (equal (step ";a=b" -1152921504606846976 4 0) "-1 0 -1 0 0 0 0 -1 77") "lowest cursor")
+         (need (equal (step ";a=b" 0 5 0) "-1 0 -1 0 0 0 0 -1 77") "end past buffer")
+         (need (equal (step ";a=b" 4 3 0) "-1 0 -1 0 0 0 0 -1 77") "end before cursor")
+         (need (equal (step ";a=b" 0 4 32) "-1 0 -1 0 0 0 0 -1 77") "unknown flag")
+         (need (equal (step ";a=b" 4 4 0) "-1 0 -1 0 0 0 4 0 77") "end of input"))))
+
+;; Decode with slot `i` of good metadata set to `v`; returns the check result, or 99 if the
+;; destination changed although the check refused.
+(def- decode-forged ((text str) (i i64) (v i64)) -> i64
+  (let* ((b (wire text))
+         ((m !i64-vec) (i64-vec-set (cd/cdisp-validate-into b 0 (u8-vec-len b) 8 99 9 (cd/cdisp-meta-new)) i v))
+         (r (cd/cdisp-decode-filename-check b m 0 40))
+         ((d !u8-vec) (cd/cdisp-decode-filename-into (u8-vec-make 40 170) 0 40 b m)))
+    (if (and (fx< r 0) (not (all-bytes? d 0 40 170))) 99 r)))
+
+;; Decode metadata of `text` against the bytes of `other`.
+(def- decode-stale ((text str) (other str)) -> i64
+  (let* ((b (wire text)) ((m !i64-vec) (cd/cdisp-validate-into b 0 (u8-vec-len b) 8 99 9 (cd/cdisp-meta-new))))
+    (cd/cdisp-decode-filename-check (wire other) m 0 40)))
+
+;; Decode a value checked without the safety flag after slot 11 is set to `seen`.
+(def- decode-unsafe ((text str) (seen i64)) -> i64
+  (let* ((b (wire text))
+         ((m !i64-vec) (i64-vec-set (cd/cdisp-validate-into b 0 (u8-vec-len b) 0 99 9 (cd/cdisp-meta-new)) 11 seen)))
+    (cd/cdisp-decode-filename-check b m 0 40)))
+
+;; Decode an empty `filename*` whose offset slot is `off`; any offset inside the buffer will do.
+(def- decode-empty ((off i64)) -> i64
+  (let* ((b (wire "inline;filename*=UTF-8''"))
+         ((m !i64-vec) (i64-vec-set (cd/cdisp-validate-into b 0 24 0 99 9 (cd/cdisp-meta-new)) 8 off)))
+    (cd/cdisp-decode-filename-check b m 0 9)))
+
+;; What the header leaves to the caller: metadata is trusted, so a changed parameter name goes
+;; unseen and a cleared `SEEN-SAFE` bit drops the filename policy, which otherwise applies again.
+(def- decoder-contract () -> bool
+  (and (need (and (fx= (decode-stale "inline;filename=abc" "inline;xilename=abc") 3)
+                  (fx= (decode-stale "inline;filename*=UTF-8''abc" "inline;xilename*=UTF-8''abc") 3)) "trusted name")
+       (need (and (fx= (decode-unsafe "inline;filename=\"a/\"" 74) -1) (fx= (decode-unsafe "inline;filename=\"a/\"" 10) 2)
+                  (fx= (decode-unsafe "inline;filename=.." 66) -1) (fx= (decode-unsafe "inline;filename=.." 2) 2)
+                  (fx= (decode-unsafe "inline;filename*=UTF-8''a%2f" 84) -1)
+                  (fx= (decode-unsafe "inline;filename*=UTF-8''a%2f" 20) 2)) "recorded policy")))
+
+;; Whatever the slots hold, the decoder stays inside its spans and decodes only text that still
+;; fits the recorded kind, length and policy. Room is judged first.
+(def- decoder-guards () -> bool
+  (let* ((q "inline;filename=\"ab\"") (k "inline;filename=abc") (x "inline;filename*=UTF-8''%41b") (lo -1152921504606846976))
+    (and (need (and (fx= (decode-forged q 1 -1) 2) (fx= (decode-forged k 1 -1) 3) (fx= (decode-forged x 1 -1) 2)) "honest")
+         (need (and (fx= (decode-forged q 0 -5) -1) (fx= (decode-forged q 0 1) -1)) "status slot")
+         (need (and (fx= (decode-forged q 6 -1) -1) (fx= (decode-forged q 6 18) -1) (fx= (decode-forged q 6 lo) -1)
+                    (fx= (decode-forged q 6 21) -1) (fx= (decode-forged q 6 1152921504606846975) -1)
+                    (fx= (decode-forged x 8 -1) -1) (fx= (decode-forged x 8 25) -1)) "offset slots")
+         (need (and (fx= (decode-forged q 7 -1) -1) (fx= (decode-forged q 7 1) -1) (fx= (decode-forged q 7 3) -1)
+                    (fx= (decode-forged q 7 4) -1) (fx= (decode-forged k 7 4) -1) (fx= (decode-forged x 9 3) -1)
+                    (fx= (decode-forged x 9 5) -1)) "length slots")
+         (need (and (fx= (decode-forged q 10 1) -1) (fx= (decode-forged q 10 -1) -1) (fx= (decode-forged q 10 41) -14)
+                    (fx= (decode-forged x 10 3) -1)) "decoded length slot")
+         (need (and (fx= (decode-forged q 11 0) -13) (fx= (decode-forged q 11 -1) -1) (fx= (decode-forged q 11 128) -1)
+                    (fx= (decode-forged q 11 138) -1) (fx= (decode-forged q 11 8) -13)
+                    (fx= (decode-forged k 11 -126) -1) (fx= (decode-forged x 11 -1) -1) (fx= (decode-forged x 11 127) 2)) "flags slot")
+         (need (and (fx= (decode-empty 24) 0) (fx= (decode-empty 0) 0) (fx= (decode-empty -5) -1) (fx= (decode-empty -1) -1) (fx= (decode-empty 25) -1)) "empty span")
+         (need (and (fx= (decode-stale q "inline;filename=\"cd\"") 2) (fx= (decode-stale q "inline;filename=\"a/\"") -1)
+                    (fx= (decode-stale q "inline;filename=\"..\"") -1) (fx= (decode-stale q "inline;filename=\"\\\"\"") -1)
+                    (fx= (decode-stale q "inline;filename=\"ab") -1) (fx= (decode-stale q "inline;filename=\"abc") -1) (fx= (decode-stale k "inline;filename=a;c") -1)
+                    (fx= (decode-stale k "inline;filename=ab") -1) (fx= (decode-stale x "inline;filename*=UTF-8''%2fb") -1)
+                    (fx= (decode-stale x "inline;filename*=UTF-8''%c3b") -1)
+                    (fx= (decode-stale "inline;filename*=ISO-8859-1''%41b" "inline;filename*=ISO-8859-1''%c3b") 2)) "stale metadata"))))
+
+;; Decode into and emit into the window `[wp, dlen)` of an 8-byte buffer; 0 when both are
+;; refused and leave it untouched.
+(def- window ((wp i64) (dlen i64)) -> i64
+  (let* ((b (wire "inline;filename=ab")) ((m !i64-vec) (cd/cdisp-validate-into b 0 18 0 99 9 (cd/cdisp-meta-new)))
+         ((d !u8-vec) (cd/cdisp-decode-filename-into (u8-vec-make 8 170) wp dlen b m))
+         ((e !u8-vec) (cd/cdisp-emit-canonical-into (u8-vec-make 8 170) wp dlen b 0 6 0 99 9)))
+    (fx+ (if (all-bytes? d 0 8 170) 0 1) (if (all-bytes? e 0 8 170) 0 2))))
+
+;; Destination windows: refused before the input is read, exact fit and one byte short.
+(def- windows () -> bool
+  (let* ((b (wire "inline;filename=ab")) (junk (wire "@")) (lo -1152921504606846976) (hi 1152921504606846975)
+         ((m !i64-vec) (cd/cdisp-validate-into b 0 18 0 99 9 (cd/cdisp-meta-new))))
+    (and (need (and (fx= (window 0 8) 3) (fx= (window 2 8) 3) (fx= (window 3 8) 1) (fx= (window 6 8) 1) (fx= (window 7 8) 0)
+                    (fx= (window 8 8) 0) (fx= (window 0 6) 3) (fx= (window 0 5) 1) (fx= (window 0 2) 1) (fx= (window 0 1) 0)
+                    (fx= (window -1 8) 0) (fx= (window 9 8) 0) (fx= (window 9 9) 0) (fx= (window 0 9) 0) (fx= (window 5 4) 0)
+                    (fx= (window lo 8) 0) (fx= (window 0 lo) 0) (fx= (window 0 -1) 0) (fx= (window -1 -1) 0)
+                    (fx= (window 0 hi) 0) (fx= (window hi 8) 0) (fx= (window hi hi) 0)) "windows")
+         (need (and (fx= (cd/cdisp-decode-filename-check b m -1 8) -1) (fx= (cd/cdisp-decode-filename-check b m 9 8) -1)
+                    (fx= (cd/cdisp-decode-filename-check b m lo 8) -1) (fx= (cd/cdisp-decode-filename-check b m 8 8) -14)
+                    (fx= (cd/cdisp-decode-filename-check b m 6 8) 2) (fx= (cd/cdisp-decode-filename-check junk m 7 8) -14)
+                    (fx= (cd/cdisp-decode-filename-check junk m 6 8) -1)) "decode check")
+         (need (and (fx= (cd/cdisp-emit-canonical-check junk 0 1 0 99 9 -1 8) -1)
+                    (fx= (cd/cdisp-emit-canonical-check junk 0 1 0 99 9 9 8) -1)
+                    (fx= (cd/cdisp-emit-canonical-check junk 0 1 0 99 9 0 0) -4)
+                    (fx= (cd/cdisp-emit-canonical-check b 0 18 0 99 9 0 20) -14)
+                    (fx= (cd/cdisp-emit-canonical-check b 0 18 0 99 9 0 21) 21)
+                    (fx= (cd/cdisp-emit-canonical-check b 0 18 0 17 9 0 21) -14)
+                    (fx= (cd/cdisp-emit-canonical-check b 0 18 0 99 0 0 21) -14)
+                    (fx= (cd/cdisp-emit-canonical-check b 0 18 0 99 1 lo 21) -1)) "emit check"))))
+
+;; The message of every status from `rc` down, then the one for unknown codes.
+(def- messages ((rc i64) (want (list str))) -> bool
+  (cond
+    ((null want) t)
+    ((equal (cd/cdisp-err-msg rc) (cat "content-disposition: " (car want))) (messages (fx- rc 1) (cdr want)))
+    (t (need nil (cat "message " (str rc))))))
+
+;; Expected messages for 0, -1..-14 and -15.
+(def- message-texts () -> (list str)
+  (list "ok" "invalid bounds, flags, limits, metadata or window" "empty value" "leading or trailing whitespace"
+        "malformed or disallowed disposition type" "expected ';'" "missing or disallowed parameter name"
+        "expected '=' after parameter name" "malformed token or quoted-string" "malformed extended value"
+        "invalid UTF-8 in extended value" "duplicate parameter" "unsafe filename" "required parameter missing"
+        "limit exceeded or no room" "unknown status"))
+
+;; Lengths of the messages for `rc` and every status above it up to 0, added to `acc`.
+(def- msg-lens ((rc i64) (acc i64)) -> i64
+  (if (fx> rc 0) acc (msg-lens (fx+ rc 1) (fx+ acc (len (cd/cdisp-err-msg rc))))))
+
+;; One round over every allocation-free function, on accepted, refused and extreme input.
+(def- probe ((n i64) (b &u8-vec) (x &u8-vec) (foreign &i64-vec) (meta !i64-vec) (out !i64-vec) (dst !u8-vec)
+             (acc i64)) -> i64
+  (if (fx= n 0) acc
+    (let* ((e (u8-vec-len b)) (z (u8-vec-len dst))
+           ((m1 !i64-vec) (cd/cdisp-validate-into b -1152921504606846976 e 31 4096 64 meta))
+           (a1 (cd/cdisp-meta-rc m1))
+           ((m2 !i64-vec) (cd/cdisp-validate-into x 0 (u8-vec-len x) 31 4096 64 m1))
+           (a2 (fx+ (cd/cdisp-meta-rc m2) (cd/cdisp-meta-err-off m2)))
+           ((m3 !i64-vec) (cd/cdisp-validate-into b 0 e 31 4096 64 m2))
+           (cur (fx+ (cd/cdisp-meta-type-off m3) (cd/cdisp-meta-type-len m3)))
+           ((o1 !i64-vec) (cd/cdisp-next-param-into b cur e 9 out))
+           ((o2 !i64-vec) (cd/cdisp-next-param-into b (i64-vec-ref o1 6) e 9 o1))
+           (a3 (fx+ (cd/cdisp-param-rc o2) (fx+ (cd/cdisp-meta-kind m3) (cd/cdisp-meta-param-count m3))))
+           (a4 (fx+ (cd/cdisp-meta-fname-off m3) (fx+ (cd/cdisp-meta-fname-len m3) (cd/cdisp-meta-fname-star-off m3))))
+           (a5 (fx+ (cd/cdisp-meta-fname-star-len m3) (fx+ (cd/cdisp-meta-fname-decoded-len m3) (cd/cdisp-meta-flags-seen m3))))
+           (a6 (fx+ (cd/cdisp-decode-filename-check b m3 0 z) (cd/cdisp-canonical-size b 0 e 31 4096 64)))
+           (a7 (fx+ (cd/cdisp-emit-canonical-check b 0 e 31 4096 64 0 z) (cd/cdisp-emit-canonical-check b 0 e 31 4096 64 0 9)))
+           ((d1 !u8-vec) (cd/cdisp-decode-filename-into dst 0 z b m3))
+           ((d2 !u8-vec) (cd/cdisp-emit-canonical-into d1 0 z b 0 e 31 4096 64))
+           ((d3 !u8-vec) (cd/cdisp-emit-canonical-into d2 -1152921504606846976 z b 0 e 31 4096 64))
+           (a8 (fx+ (fx+ (msg-lens -15 0) (cd/cdisp-meta-rc foreign)) (fx+ (cd/cdisp-meta-err-off foreign) (cd/cdisp-param-rc foreign)))))
+      (probe (fx- n 1) b x foreign m3 o2 d3
+        (fx+ acc (fx+ (fx+ (fx+ a1 a2) (fx+ a3 a4)) (fx+ (fx+ a5 a6) (fx+ a7 a8))))))))
+
+;; Run `n` rounds on buffers made once; the runner compares ALLOC_BYTES for 0 and 2000 rounds.
+(def- run-probe ((n i64)) -> i64
+  (probe n (wire "attachment ; filename=\"a\\\"b {e9}\";FILENAME*=utf-8'en'%e2%82%ac.txt; t*=iso-8859-1''a%e9 ")
+    (wire "attachment; filename=\"a\"; filename*=UTF-8''..%2fetc") (i64-vec-make 12 4611686018427387904)
+    (cd/cdisp-meta-new) (cd/cdisp-param-new) (u8-vec-make 128 0) 0))
+
+;; Sum of every status, size and slot that one probe round reads.
+(def- probe-sum () -> i64 1121)
+
+;; Put `n` copies of wire text `unit` between `pre` and `post`.
+(def- repeat ((pre str) (unit str) (n i64) (post str)) -> !u8-vec
+  (let* ((a (wire-len pre 0 0)) (w (wire-len unit 0 0)))
+    (wire-put (repeat-put (wire-put (u8-vec-make (fx+ (fx+ a (fx* n w)) (wire-len post 0 0)) 0) 0 pre 0) a unit w n)
+      (fx+ a (fx* n w)) post 0)))
+
+;; Write `n` copies of `unit`, `w` bytes each, from `wp` on.
+(def- repeat-put ((o !u8-vec) (wp i64) (unit str) (w i64) (n i64)) -> !u8-vec
+  (if (fx= n 0) o (repeat-put (wire-put o wp unit 0) (fx+ wp w) unit w (fx- n 1))))
+
+;; Status, decoded filename length and canonical size of `b`; the last two are also written out
+;; and the canonical form must validate and be its own canonical size.
+(def- long ((b &u8-vec) (flags i64)) -> str
+  (let* ((e (u8-vec-len b)) ((m !i64-vec) (cd/cdisp-validate-into b 0 e flags 99999 64 (cd/cdisp-meta-new)))
+         (rc (cd/cdisp-meta-rc m)) (dn (cd/cdisp-meta-fname-decoded-len m)))
+    (if (fx< rc 0) (cat (str rc) " at " (str (cd/cdisp-meta-err-off m)))
+      (let* ((k (if (fx< dn 0) 0 dn)) (n (cd/cdisp-canonical-size b 0 e flags 99999 64))
+             ((d !u8-vec) (cd/cdisp-decode-filename-into (u8-vec-make (fx+ k 1) 0) 0 k b m))
+             ((c !u8-vec) (cd/cdisp-emit-canonical-into (u8-vec-make n 0) 0 n b 0 e flags 99999 64)))
+        (if (and (fx= (cd/cdisp-canonical-size c 0 n flags 99999 64) n) (or (fx< k 1) (not (fx= (u8-vec-ref d (fx- k 1)) 0))))
+          (cat (str dn) " " (str n)) "bad canonical form")))))
+
+;; Every scanning and writing loop over 5000 elements, 64 and 65 parameters, and 5000 rounds of
+;; every function: a call chain in place of a loop would exhaust the compact Wasm32 stack.
+(def- stress () -> bool
+  (let* ((n 5000))
+    (and (need (equal (long (repeat "" " " n "inline") 1) "-1 6") "5000 blanks")
+         (need (equal (long (repeat "inline" "\t" n ";a=b") 0) "-1 13") "5000 blanks before a separator")
+         (need (equal (long (repeat "" "A" n "") 4) "-1 5000") "5000-byte type")
+         (need (equal (long (repeat "inline;filename=" "a" n "") 8) "5000 5019") "5000-byte token")
+         (need (equal (long (repeat "inline;filename=\"" "\\\"" n "\"") 8) "5000 10019") "5000 escapes")
+         (need (equal (long (repeat "inline;filename*=UTF-8''" "%c3%A9" n "") 8) "10000 30025") "5000 UTF-8 characters")
+         (need (equal (long (repeat "inline;filename*=ISO-8859-1''" "%e9" n "") 8) "5000 30025") "5000 ISO-8859-1 bytes")
+         (need (equal (long (repeat "inline;a*=UTF-8'" "x-" n "x'") 0) "-1 10019") "5000 subtags")
+         (need (equal (long (repeat (cat (long-name n) "=1;") "b" n "=1") 0) "-1 10018") "5000-byte names that differ")
+         (need (equal (long (repeat (cat (long-name n) "=1;") "A" n "") 0) "-11 at 5010") "5000-byte duplicate name")
+         (need (equal (long (many 64) 0) "-1 646") "64 parameters")
+         (need (equal (long (many 65) 0) "-14 at 455") "65 parameters")
+         (need (fx= (run-probe n) (fx* n (probe-sum))) "5000 rounds"))))
+
+;; "inline;" and a name of `n` times "a", as wire text.
+(def- long-name ((n i64)) -> str
+  (cat "inline;" (string-join (copies "a" n nil) "")))
+
+;; `n` copies of `s`.
+(def- copies ((s str) (n i64) (acc (list str))) -> (list str)
+  (if (fx= n 0) acc (copies s (fx- n 1) (cons s acc))))
+
+;; "inline" with `n` parameters named "x00", "x01" and so on.
+(def- many ((n i64)) -> !u8-vec
+  (many-put (repeat "inline" ";x00=ab" n "") 0 n))
+
+;; Number parameter `i` and the ones after it.
+(def- many-put ((o !u8-vec) (i i64) (n i64)) -> !u8-vec
+  (if (fx= i n) o
+    (let ((p (fx+ 6 (fx* i 7))))
+      (many-put (u8-vec-set (u8-vec-set o (fx+ p 2) (fx+ 48 (fxshr i 3))) (fx+ p 3) (fx+ 48 (fxand i 7))) (fx+ i 1) n))))
+
+;; Baseline of the allocation probe: setup only.
+(def gc-probe-0 () -> str
+  (if (fx= (run-probe 0) 0) "CONTENT_DISP_GC_OK" "CONTENT_DISP_GC_BAD"))
+
+;; Allocation probe with 2000 rounds.
+(def gc-probe-2000 () -> str
+  (if (fx= (run-probe 2000) (fx* 2000 (probe-sum))) "CONTENT_DISP_GC_OK" "CONTENT_DISP_GC_BAD"))
+
+;; Run every group and print the pass marker.
+(def main () -> str
+  (if (and (valid-1) (valid-2) (valid-3) (valid-4) (errors-1) (errors-2) (errors-3) (byte-classes) (latin1-bytes 0) (output-over-max-len)
+           (utf8-pairs (wire "inline;a*=UTF-8''%00%00%80%80") 0 0) (arguments) (records) (iterator)
+           (decoder-guards) (decoder-contract) (windows) (stress) (messages 0 (message-texts)) (messages 1 (list "unknown status")) (need (fx= (run-probe 1) (probe-sum)) (cat "probe sum " (str (run-probe 1)))) (fx= (status "inline" 0) 0))
+    "CONTENT_DISP_CHECKED_OK ALL_TESTS_PASSED"
+    (error "content_disp_checked_test: a group returned nil")))
