@@ -757,7 +757,7 @@
            (copy-libs src-lib dst-lib (cdr names)))))
 
 ;; JNI shard stubs for the miniature checkout, which requires shards 0 through 7 in every listing.
-;; Stub k reports the shard and item count of its line in `ends`, such as "3/8 items=29".
+;; Stub k reports the shard and item count of its line in `ends`, such as "3/8 items=38".
 (def- write-jni-stubs ((mdir str) (ends (list str)) (k i64)) -> bool (!fs !try)
   (or (null ends)
       (and (write-file (sh/path-join mdir (cat "jni_leaf/jni_leaf_s_" (str k) "_test.aln"))
@@ -766,7 +766,7 @@
 
 ;; The eight shard endings in order, 235 items in all, with the last three replaced by `tail`.
 (def- jni-ends ((tail (list str))) -> (list str)
-  (append (list "0/8 items=29" "1/8 items=29" "2/8 items=29" "3/8 items=29" "4/8 items=29") tail))
+  (append (list "0/8 items=6" "1/8 items=38" "2/8 items=38" "3/8 items=38" "4/8 items=38") tail))
 
 ;; Exit code of the JNI folder of the miniature checkout when its eight stubs end as given.
 (def- jni-rc ((mini str) (argv (list str)) (ends (list str))) -> i64 (!io !fs !fs-ro !exec !try)
@@ -774,28 +774,31 @@
     (at (sh/exec-in-dir mini (list (cons "DB_MOBILE_NO_WASM" nil)) argv nil) 0)
     -1))
 
-;; Engine shard stubs for the miniature checkout, which requires every wired shard of each engine
-;; suite in every listing. Stub k of a suite reports the text of its line in `ends`, such as
+;; Shard stubs <prefix><k>_test.aln for the miniature checkout, which requires every wired shard of
+;; each suite in every listing. Stub k of a suite reports the text of its line in `ends`, such as
 ;; "c_core_test 3/8 items=4".
-(def- write-engine-stubs ((mdir str) (label str) (ends (list str)) (k i64)) -> bool (!fs !try)
+(def- write-shard-stubs ((mdir str) (prefix str) (ends (list str)) (k i64)) -> bool (!fs !try)
   (or (null ends)
-      (and (write-file (sh/path-join mdir (cat "engine_shards/" label "_" (str k) "_test.aln"))
+      (and (write-file (sh/path-join mdir (cat prefix (str k) "_test.aln"))
                        (script-suite (cat "(progn (print \"[SHARD] " (car ends) "\") (print 0) 0)")))
-           (write-engine-stubs mdir label (cdr ends) (fx+ k 1)))))
+           (write-shard-stubs mdir prefix (cdr ends) (fx+ k 1)))))
 
-;; The shard lines of each suite in order, 31 and 13 items in all, with the last one replaced by `tail`.
-(def- c-core-ends ((tail str)) -> (list str)
-  (list "c_core_test 0/8 items=4" "c_core_test 1/8 items=4" "c_core_test 2/8 items=4" "c_core_test 3/8 items=4"
-        "c_core_test 4/8 items=4" "c_core_test 5/8 items=4" "c_core_test 6/8 items=4" tail))
-(def- seal-ends ((tail str)) -> (list str)
-  (list "seal_sdk_e2e_test 0/6 items=3" "seal_sdk_e2e_test 1/6 items=2" "seal_sdk_e2e_test 2/6 items=2"
-        "seal_sdk_e2e_test 3/6 items=2" "seal_sdk_e2e_test 4/6 items=2" tail))
+;; The stubs of an engine suite, whose files are named after its label.
+(def- write-engine-stubs ((mdir str) (label str) (ends (list str)) (k i64)) -> bool (!fs !try)
+  (write-shard-stubs mdir (cat "engine_shards/" label "_") ends k))
 
 ;; The shard lines from k on of a suite with n shards, whose item counts are `items`.
 (def- shard-ends ((label str) (n i64) (items (list i64)) (k i64)) -> (list str)
   (if (null items) nil
     (cons (cat label " " (str k) "/" (str n) " items=" (str (car items)))
           (shard-ends label n (cdr items) (fx+ k 1)))))
+
+;; The shard lines of each suite in order, 31 and 13 items in all when the last one, `tail`,
+;; reports 2.
+(def- c-core-ends ((tail str)) -> (list str)
+  (append (shard-ends "c_core_test" 8 (list 5 3 6 4 1 5 5) 0) (list tail)))
+(def- seal-ends ((tail str)) -> (list str)
+  (append (shard-ends "seal_sdk_e2e_test" 6 (list 3 2 2 2 2) 0) (list tail)))
 
 ;; Write the stubs of the POSIX leaf suite, 15 items when the last shard reports 1, and of the
 ;; packaged consumer suite, 19 when it reports 2.
@@ -814,22 +817,64 @@
       (at (sh/exec-in-dir mini (list (cons "DB_MOBILE_NO_WASM" nil)) argv nil) 0)
       -1)))
 
+;; Every sharded suite as #(file prefix, label, item count of each shard).
+(def- sharded-rows () -> (list (vec any))
+  (list (vec "engine_shards/c_core_test_" "c_core_test" (list 5 3 6 4 1 5 5 2))
+        (vec "engine_shards/seal_sdk_e2e_test_" "seal_sdk_e2e_test" (list 3 2 2 2 2 2))
+        (vec "engine_shards/posix_leaf_s_test_" "posix_leaf_s_test" (list 1 2 1 1 2 2 2 2 1 1))
+        (vec "engine_shards/packaged_consumer_smoke_test_" "packaged_consumer_smoke_test"
+             (list 7 2 1 1 1 1 2 2 2))
+        (vec "jni_leaf/jni_leaf_s_" "jni_leaf_s_test" (list 6 38 38 38 38 37 37 3))))
+
+;; Give shard 0 of one suite an item too many and shard 1 one too few, which leaves the total right.
+;; Either shard alone and both together must fail with the pinned count. Restores the right counts,
+;; with which shard 0 alone must pass. Every check runs and reports, even after a failed one.
+(def- wrong-count-case ((mini str) (argv (list str)) (row (vec any))) -> bool
+    (!io !fs !fs-ro !exec !try)
+  (let* ((label (at row 1)) (items (at row 2)) (n (len items)) (a (car items)) (b (cadr items))
+         (file (sh/basename (at row 0))) (mdir (sh/path-join mini "tests/db_mobile"))
+         (check (lambda ((what str) (ok bool)) -> bool (chk (cat label " " what) ok)))
+         (write (lambda ((xs (list i64))) -> bool
+                  (write-shard-stubs mdir (at row 0) (shard-ends label n xs 0) 0)))
+         (run (lambda ((k str)) -> (vec any)
+                (sh/exec-in-dir mini (list (cons "DB_MOBILE_NO_WASM" nil))
+                                (append argv (list "--filter" (cat file k))) nil)))
+         (refused (lambda ((r (vec any)) (k i64) (want i64)) -> bool
+                    (and (fx= (at r 0) 1)
+                         (contains-p (at r 1) (cat " didn't complete exactly shard " (str k) "/" (str n)
+                                                   " with " (str want) " items")))))
+         (made (check "wrong counts written" (write (cons (fx+ a 1) (cons (fx- b 1) (cddr items))))))
+         (more (check "shard 0 alone with an extra item fails" (refused (run "0_") 0 a)))
+         (less (check "shard 1 alone with a missing item fails" (refused (run "1_") 1 b)))
+         (both (check "extra item can't hide a missing one in a full run" (refused (run "") 0 a)))
+         (right (check "shard 0 alone with its own count passes"
+                       (and (write items) (fx= (at (run "0_") 0) 0)))))
+    (and made more less both right)))
+
+;; Try every sharded suite, also after one failed.
+(def- wrong-count-cases ((mini str) (argv (list str)) (rows (list (vec any)))) -> bool
+    (!io !fs !fs-ro !exec !try)
+  (or (null rows)
+      (let* ((ok (wrong-count-case mini argv (car rows)))
+             (rest (wrong-count-cases mini argv (cdr rows))))
+        (and ok rest))))
+
 ;; The completion records of the engine suites are checked apart, and the folder must hold exactly
 ;; the wired files. Every case after the first one breaks one thing. Leaves the folder as the first
 ;; case has it.
 (def- engine-shard-cases ((mini str) (argv (list str))) -> bool (!io !fs !fs-ro !exec !try)
-  (let* ((c-ok "c_core_test 7/8 items=3") (s-ok "seal_sdk_e2e_test 5/6 items=2")
+  (let* ((c-ok "c_core_test 7/8 items=2") (s-ok "seal_sdk_e2e_test 5/6 items=2")
          (mdir (sh/path-join mini "tests/db_mobile"))
          (last (sh/path-join mini "tests/db_mobile/engine_shards/c_core_test_7_test.aln"))
          (extra (sh/path-join mini "tests/db_mobile/engine_shards/c_core_test_8_test.aln"))
          (moved (sh/path-join mini "c_core_test_7_test.aln"))
          (run (lambda ((c str) (s str)) -> i64 (engine-rc mini argv c s))))
     (and (chk "engine shards with 31 and 13 items pass" (fx= (run c-ok s-ok) 0))
-         (chk "a missing C core item fails" (fx= (run "c_core_test 7/8 items=2" s-ok) 1))
+         (chk "a missing C core item fails" (fx= (run "c_core_test 7/8 items=1" s-ok) 1))
          (chk "a missing seal item fails" (fx= (run c-ok "seal_sdk_e2e_test 5/6 items=1") 1))
          (chk "an extra seal item can't hide a missing C core item"
-              (fx= (run "c_core_test 7/8 items=2" "seal_sdk_e2e_test 5/6 items=3") 1))
-         (chk "a C core file that ran another shard fails" (fx= (run "c_core_test 6/8 items=3" s-ok) 1))
+              (fx= (run "c_core_test 7/8 items=1" "seal_sdk_e2e_test 5/6 items=3") 1))
+         (chk "a C core file that ran another shard fails" (fx= (run "c_core_test 6/8 items=2" s-ok) 1))
          (chk "a C core file that ran the whole suite fails" (fx= (run "c_core_test 0/1 items=31" s-ok) 1))
          (chk "a seal file that ran the other suite fails" (fx= (run c-ok "c_core_test 5/6 items=2") 1))
          (chk "an engine shard without a completion record fails" (fx= (run "" s-ok) 1))
@@ -863,10 +908,12 @@
              (libs (list "cli.aln" "sh.aln" "str.aln" "testkit.aln"))
              (mtools (sh/path-join mini "tools/scripts"))
              (made (and (sh/mkdir-p (sh/path-join mdir "engine_shards"))
-                        (write-engine-stubs mdir "c_core_test" (c-core-ends "c_core_test 7/8 items=3") 0)
+                        (write-engine-stubs mdir "c_core_test" (c-core-ends "c_core_test 7/8 items=2") 0)
                         (write-engine-stubs mdir "seal_sdk_e2e_test" (seal-ends "seal_sdk_e2e_test 5/6 items=2") 0)
                         (write-posix-stubs mdir 1) (write-packaged-stubs mdir 2)
-                        (sh/mkdir-p (sh/path-join mdir "jni_leaf")) (write-jni-stubs mdir (jni-ends (list "5/8 items=29" "6/8 items=29" "7/8 items=32")) 0) (sh/mkdir-p mdir) (sh/mkdir-p mlib) (sh/mkdir-p mtools)
+                        (sh/mkdir-p (sh/path-join mdir "jni_leaf"))
+                        (write-jni-stubs mdir (jni-ends (list "5/8 items=37" "6/8 items=37" "7/8 items=3")) 0)
+                        (sh/mkdir-p mdir) (sh/mkdir-p mlib) (sh/mkdir-p mtools)
                         (fx= (at (sh/exec-cmd (list (or ln "ln") "-s" (sh/path-join root "build")
                                                     (sh/path-join mini "build")) nil) 0) 0)
                         (copy-libs (sh/path-join root "lib") mlib libs)
@@ -890,10 +937,10 @@
              (r-env (run-mini unset (list "--no-wasm" "--filter" "c_env" "--jobs" "2")))
              (r-clear (run-mini (list (cons "DB_MOBILE_NO_WASM" "1")) (list "--filter" "d_env_unset" "--jobs" "2")))
              (r-fail (run-mini unset (list "--filter" "b_bad" "--jobs" "2")))
-             (jni-args (list (sh/path-join mini "build/alien-run") "--lib-dir" mlib "--lib-dir" mtools runner
-                             "--no-wasm" "--filter" "jni_leaf_s_" "--jobs" "4"))
-             (engine-args (list (sh/path-join mini "build/alien-run") "--lib-dir" mlib "--lib-dir" mtools runner
-                                "--no-wasm" "--filter" "_test_" "--jobs" "4"))
+             (shard-args (list (sh/path-join mini "build/alien-run") "--lib-dir" mlib "--lib-dir" mtools runner
+                               "--no-wasm" "--jobs" "4"))
+             (jni-args (append shard-args (list "--filter" "jni_leaf_s_")))
+             (engine-args (append shard-args (list "--filter" "_test_")))
              ;; Four of these and 235 sum to 235 modulo 2^61.
              (big "576460752303423488"))
         (and (chk "mini checkout created" made)
@@ -909,13 +956,16 @@
                   (and (fx= (at r-clear 0) 0)
                        (contains-p (at r-clear 1) "AlienDB Mobile summary: 1 passed, 0 failed")))
              (chk "JNI shards 0 to 7 with 235 items pass"
-                  (fx= (jni-rc mini jni-args (jni-ends (list "5/8 items=29" "6/8 items=29" "7/8 items=32"))) 0))
+                  (fx= (jni-rc mini jni-args (jni-ends (list "5/8 items=37" "6/8 items=37" "7/8 items=3"))) 0))
              (chk "a JNI file that ran another shard fails"
-                  (fx= (jni-rc mini jni-args (jni-ends (list "5/8 items=29" "6/8 items=29" "6/8 items=32"))) 1))
-             (chk "a missing JNI item fails" (fx= (jni-rc mini jni-args (jni-ends (list "5/8 items=29" "6/8 items=29" "7/8 items=31"))) 1))
+                  (fx= (jni-rc mini jni-args (jni-ends (list "5/8 items=37" "6/8 items=37" "6/8 items=3"))) 1))
+             (chk "a missing JNI item fails"
+                  (fx= (jni-rc mini jni-args (jni-ends (list "5/8 items=37" "6/8 items=37" "7/8 items=2"))) 1))
              (chk "JNI counts that wrap around to 235 fail"
-                  (fx= (jni-rc mini jni-args (list (cat "0/8 items=" big) (cat "1/8 items=" big) (cat "2/8 items=" big) (cat "3/8 items=" big)
-                                     "4/8 items=29" "5/8 items=29" "6/8 items=29" "7/8 items=148")) 1))
+                  (fx= (jni-rc mini jni-args
+                               (list (cat "0/8 items=" big) (cat "1/8 items=" big) (cat "2/8 items=" big) (cat "3/8 items=" big)
+                                     "4/8 items=38" "5/8 items=37" "6/8 items=37" "7/8 items=123")) 1))
+             (wrong-count-cases mini shard-args (sharded-rows))
              (engine-shard-cases mini engine-args)
              (chk "native failure skips wasm pass"
                   (and (fx= (at r-fail 0) 1)

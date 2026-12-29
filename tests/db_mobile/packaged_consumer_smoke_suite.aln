@@ -309,9 +309,11 @@
           (job "xcf-fmt" (list fmt "--check" (sh/path-join root (xcf-script))))
           (job "so-fmt" (list fmt "--check" (sh/path-join root (so-script)))))))
 
-;; Command lines that the build scripts must refuse.
-(def- script-reject-jobs ((root str)) -> (list (vec any))
-  (list (job "xcf-bad-out" (script-argv root (xcf-script) (list "--out" "/tmp/not-an-xcf")))
+;; Command lines that the build scripts must refuse. The bad output path is in the shard's own work
+;; directory wd, so shards beside each other never name the same file.
+(def- script-reject-jobs ((root str) (wd str)) -> (list (vec any))
+  (list (job "xcf-bad-out"
+             (script-argv root (xcf-script) (list "--out" (sh/path-join wd "not-an-xcf"))))
         (job "xcf-bad-empty" (script-argv root (xcf-script) (list "--out" "")))
         (job "xcf-bad-pos" (script-argv root (xcf-script) (list "extra-pos")))
         (job "so-bad-api" (script-argv root (so-script) (list "--api" "notanumber")))
@@ -1016,7 +1018,8 @@
   (if (not (member? "ios-files" items)) (make-map)
     (let* ((root (sh/realpath root0))
            (runs1 (run-jobs w (append (web-codec-jobs root wd node) (script-jobs root0) (wire-jobs root0)) (make-map))))
-      (run-jobs w (append (script-reject-jobs root0) (web-golden-jobs root wd node runs1)) runs1))))
+      (run-jobs w (append (script-reject-jobs root0 wd) (web-golden-jobs root wd node runs1))
+                runs1))))
 
 ;; Print the completion record or the failure of a shard and return its status.
 (def- finish ((r (pair i64 str))) -> i64 !io

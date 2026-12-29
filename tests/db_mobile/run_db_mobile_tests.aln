@@ -80,6 +80,20 @@
         (make-Sharded "engine_shards" "packaged_consumer_smoke_test" "packaged_consumer_smoke_test_" 9 19)
         (make-Sharded "jni_leaf" "jni_leaf_s_test" "jni_leaf_s_" 8 235)))
 
+;; The item count of each shard of a suite, in shard order. Moving an item to another shard in the
+;; suite's plan must change them. A label without counts fails every shard.
+(def- shard-counts ((label str)) -> (list i64)
+  (cond ((equal label "c_core_test") (list 5 3 6 4 1 5 5 2))
+        ((equal label "seal_sdk_e2e_test") (list 3 2 2 2 2 2))
+        ((equal label "posix_leaf_s_test") (list 1 2 1 1 2 2 2 2 1 1))
+        ((equal label "packaged_consumer_smoke_test") (list 7 2 1 1 1 1 2 2 2))
+        ((equal label "jni_leaf_s_test") (list 6 38 38 38 38 37 37 3))
+        (t nil)))
+
+;; The count of shard k in the list, or 0 when it has none.
+(def- pinned-count ((items (list i64)) (k i64)) -> i64
+  (cond ((null items) 0) ((fx= k 0) (car items)) (t (pinned-count (cdr items) (fx- k 1)))))
+
 ;; The sharded suites of one folder.
 (def- folder-shards ((xs (list Sharded)) (folder str)) -> (list Sharded)
   (cond ((null xs) nil)
@@ -92,23 +106,24 @@
         ((s/starts-with (at (car rs) 0) prefix) (cons (car rs) (shard-results (cdr rs) prefix)))
         (t (shard-results (cdr rs) prefix))))
 
-;; Items a child completed, or -1 unless its one final shard line says exactly the shard its file name
-;; promises. File names alone can't prove which k/n really ran. A count above the pinned total is
-;; refused here, so the sum over the children can't wrap around.
+;; Items a child completed, or -1 unless its one shard line names exactly the shard its file name
+;; promises and that shard's pinned count. File names alone can't prove which k/n really ran, and a
+;; sum can't show that one shard did too much and another too little, or judge a filtered run.
 (def- child-items ((sd Sharded) (r (vec str))) -> i64 !io
-  (let* ((name (at r 0)) (lines (shard-lines (s/split-lines (at r 1)))) (at-k (len (Sharded-prefix sd)))
+  (let* ((name (at r 0)) (lines (shard-lines (s/split-lines (at r 1))))
+         (label (Sharded-label sd)) (at-k (len (Sharded-prefix sd)))
          (k (if (and (s/ends-with name "_test.aln") (fx= (len name) (fx+ at-k 10))) (sub name at-k (fx+ at-k 1)) ""))
-         (prefix (cat "[SHARD] " (Sharded-label sd) " " k "/" (str (Sharded-n sd)) " items="))
-         (count (if (and (fx= (len lines) 1) (s/digits-p k) (s/starts-with (car lines) prefix))
-                  (sub (car lines) (len prefix) (len (car lines))) ""))
-         (n (if (and (s/digits-p count) (fx<= (len count) 3)) (or (s/parse-pos-int count) 0) 0)))
-    (if (and (fx>= n 1) (fx<= n (Sharded-total sd)))
-      n
-      (progn (print (cat "[FAIL] AlienDB Mobile: " name " didn't complete exactly shard " k "/" (str (Sharded-n sd))
-                         " with 1 to " (str (Sharded-total sd)) " items")) -1))))
+         (want (if (s/digits-p k) (pinned-count (shard-counts label) (or (s/parse-pos-int k) 0)) 0))
+         (shard (cat k "/" (str (Sharded-n sd))))
+         (line (cat "[SHARD] " label " " shard " items=" (str want))))
+    (if (and (fx>= want 1) (fx= (len lines) 1) (equal (car lines) line))
+      want
+      (progn (print (cat "[FAIL] AlienDB Mobile: " name " didn't complete exactly shard " shard
+                         " with " (str want) " items")) -1))))
 
-;; Check every child of one sharded suite that ran, and the pinned total when all of them did. An empty
-;; list is the generic runner's explicit skip for a missing timeout, which it already reported.
+;; Check every child of one sharded suite that ran. When all of them did, the pinned counts must
+;; also add up to the pinned total. An empty list is the generic runner's explicit skip for a
+;; missing timeout, which it already reported.
 (def- check-shards ((sd Sharded) (rs (list (vec str))) (count i64) (total i64)) -> i64 !io
   (cond ((null rs)
          (if (and (fx= count (Sharded-n sd)) (not (fx= total (Sharded-total sd))))
