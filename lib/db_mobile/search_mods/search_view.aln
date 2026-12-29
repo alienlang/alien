@@ -15,7 +15,7 @@
     cseg-with-delete cseg-find-pk cseg-find-p12 cseg-doc-terms-list cseg-doc-has-prefix-p cseg-doc-norms-vec
     cseg-posting-tfs-at cseg-posting-fmask-at cseg-term-live-df cseg-binsearch-ord
     cseg-build-from-rows cseg-build-from-stream cseg-encode-valid-p cseg-admf-payload-upper
-    cseg-add-slice-pks cseg-add-slice-pks-restricted cseg-add-range-pks cseg-add-range-pks-restricted
+    cseg-add-slice-pks cseg-add-range-pks
     cseg-matches-single cseg-matches-two-tok cseg-matches-multi
     cseg-srank-p12 cseg-bm25-single-prefix cseg-bm25-two-tok-p12 cseg-bm25-two-tok-p3
     cseg-bm25-exact-single cseg-cmp-ord-rank cseg-encode-sections
@@ -1881,17 +1881,6 @@
           (cseg-add-slice-pks ords (fx+ i 1) hi pks del acc)
           (cseg-add-slice-pks ords (fx+ i 1) hi pks del (put acc (i64-vec-ref pks ord) t))))))
 
-  ;; Add live PKs from `ords[i..hi)` restricted to `allow` without boxed materialization (tail-rec).
-  (def cseg-add-slice-pks-restricted ((ords i32-vec) (i i64) (hi i64) (pks i64-vec) (del (map i64 bool))
-                                      (allow (map i64 bool)) (acc (map i64 bool))) -> (map i64 bool)
-    (if (fx>= i hi)
-      acc
-      (let ((ord (i32-vec-ref ords i)))
-        (if (has del ord)
-          (cseg-add-slice-pks-restricted ords (fx+ i 1) hi pks del allow acc)
-          (let ((pk (i64-vec-ref pks ord)))
-            (cseg-add-slice-pks-restricted ords (fx+ i 1) hi pks del allow (if (has allow pk) (put acc pk t) acc)))))))
-
   ;; Add live PKs across term range `[ti..hi)` in `cs` (zero boxed materialization, tail-rec).
   (def cseg-add-range-pks ((cs CompactSeg) (ti i64) (hi i64) (acc (map i64 bool))) -> (map i64 bool)
     (if (fx>= ti hi)
@@ -1901,18 +1890,6 @@
                             (cseg-add-slice-pks (compactseg-post-ords cs) (i32-vec-ref po ti)
                                                 (i32-vec-ref po (fx+ ti 1)) (compactseg-doc-pks cs)
                                                 (compactseg-deleted cs) acc)))))
-
-  ;; Add live PKs across term range `[ti..hi)` in `cs` restricted to `allow` (tail-rec).
-  (def cseg-add-range-pks-restricted ((cs CompactSeg) (ti i64) (hi i64) (allow (map i64 bool))
-                                      (acc (map i64 bool))) -> (map i64 bool)
-    (if (fx>= ti hi)
-      acc
-      (let ((po (compactseg-post-off cs)))
-        (cseg-add-range-pks-restricted cs (fx+ ti 1) hi allow
-                                       (cseg-add-slice-pks-restricted (compactseg-post-ords cs) (i32-vec-ref po ti)
-                                                                      (i32-vec-ref po (fx+ ti 1))
-                                                                      (compactseg-doc-pks cs) (compactseg-deleted cs)
-                                                                      allow acc)))))
 
   ;; Sum conservative upper-bound term-block & posting bytes across `[ti..nt)` on CSR arrays (tail-rec).
   (def- cseg-terms-bytes-ub ((terms (vec str)) (poff i32-vec) (ti i64) (nt i64) (nf i64) (acc i64)) -> i64

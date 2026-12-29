@@ -30,6 +30,7 @@
     search-seg-view-pref12-count search-seg-view-rank-has-col search-seg-view-rank-desc
     search-seg-view-doc-raw search-seg-view-doc-pk search-seg-view-find-pk search-seg-view-bounds-ok-p
     search-seg-view-find-term search-seg-view-find-term-inplace search-seg-view-term-at
+    search-seg-view-next-term
     search-seg-view-prefix-range search-seg-view-posting-tfs search-seg-view-posting-ords
     search-seg-view-pref12-postings search-seg-view-pref12-top200
     search-seg-view-posting-del-count search-seg-view-check-del-complete
@@ -38,7 +39,7 @@
     search-seg-unwrap-adms-ext search-seg-unwrap-adms-preverified-ext search-seg-unwrap-adms
     search-del-unwrap-adms-ext search-del-unwrap-adms
     mseg-is-deleted-p mseg-live-count mseg-term-live-df mseg-doc-terms mseg-with-delete
-    mseg-add-exact-pks mseg-add-pref12-pks mseg-add-range-pks mseg-add-range-pks-restricted
+    mseg-add-exact-pks mseg-add-pref12-pks mseg-add-range-pks
     mseg-take-k-pref12 mseg-take-k-exact mseg-take-k-prefix
     mseg-full-del-map mseg-full-adj-map mseg-collect-all-tfs mseg-reopen-stats mseg-reopen-stats-single
     doc-stride pad4-len uvarint-hdr-len utf8-count-cps common-prefix-len)
@@ -1559,23 +1560,30 @@
                (ov-a (map-get-or ov-adj tm 0)))
           (fx- (terminfo-df ti) (fx+ base-a ov-a))))))
 
+  ;; Decode dictionary entry ti after its predecessor `prev`, which ends at `pos` in a block of `ecnt` entries; the first entry
+  ;; of a block needs none of the three. Returns the entry (nil if damaged), its term, its end and the entry count of its block.
+  (def search-seg-view-next-term ((v SearchSegView) (ti i64) (pos i64) (ecnt i64) (prev str))
+      -> (values (? TermInfo) str i64 i64)
+    (let ((j (fxmod ti (ADMF-BLOCK-SIZE))))
+      (bind (ok start cnt)
+            (if (fx= j 0) (blk-scan-span v (fx/ ti (ADMF-BLOCK-SIZE))) (values t pos ecnt))
+        (if (or (not ok) (fx>= j cnt))
+          (values nil "" 0 0)
+          (bind (info tm nxt)
+                (decode-blk-entry (searchsegview-raw v) (searchsegview-crc v) start
+                                  (searchsegview-block-index-off v) j ti prev)
+            (values info tm nxt cnt))))))
+
   ;; Decode each front-coded entry once while finding the terms of a document.
   (def- mseg-doc-terms-loop ((v SearchSegView) (ord i64) (ti i64) (nt i64) (pos i64) (ecnt i64)
                             (prev str) (acc (list str))) -> (list str)
     (if (fx>= ti nt)
       (reverse acc)
-      (let ((j (fxmod ti (ADMF-BLOCK-SIZE))))
-        (bind (ok start cnt)
-              (if (fx= j 0) (blk-scan-span v (fx/ ti (ADMF-BLOCK-SIZE))) (values t pos ecnt))
-          (if (or (not ok) (fx>= j cnt))
-            (reverse acc)
-            (bind (info tm nxt)
-                  (decode-blk-entry (searchsegview-raw v) (searchsegview-crc v) start
-                                    (searchsegview-block-index-off v) j ti prev)
-              (if (null info)
-                (reverse acc)
-                (mseg-doc-terms-loop v ord (fx+ ti 1) nt nxt cnt tm
-                                     (if (null (search-seg-view-posting-tfs v info ord)) acc (cons tm acc))))))))))
+      (bind (info tm nxt cnt) (search-seg-view-next-term v ti pos ecnt prev)
+        (if (null info)
+          (reverse acc)
+          (mseg-doc-terms-loop v ord (fx+ ti 1) nt nxt cnt tm
+                               (if (null (search-seg-view-posting-tfs v info ord)) acc (cons tm acc)))))))
 
   ;; Return distinct terms belonging to ordinal ord in SearchSegView v.
   (def mseg-doc-terms ((v SearchSegView) (ord i64)) -> (list str)
@@ -1597,17 +1605,6 @@
           (mseg-add-ords att ov-del (cdr ords) acc)
           (mseg-add-ords att ov-del (cdr ords)
                          (put acc (search-seg-view-doc-pk (searchsegattached-view att) ord) t))))))
-
-  ;; Add live PKs from ordinal list ords restricted to allow into acc (100% tail-recursive).
-  (def- mseg-add-ords-restricted ((att SearchSegAttached) (ov-del (map i64 bool)) (ords (list i64))
-                                  (allow (map i64 bool)) (acc (map i64 bool))) -> (map i64 bool)
-    (if (null ords)
-      acc
-      (let ((ord (car ords)))
-        (if (mseg-is-deleted-p att ov-del ord)
-          (mseg-add-ords-restricted att ov-del (cdr ords) allow acc)
-          (let ((pk (search-seg-view-doc-pk (searchsegattached-view att) ord)))
-            (mseg-add-ords-restricted att ov-del (cdr ords) allow (if (has allow pk) (put acc pk t) acc)))))))
 
   ;; Collect live PKs matching exact term tm from SegMapped into acc.
   (def mseg-add-exact-pks ((att SearchSegAttached) (ov-del (map i64 bool)) (tm str)
@@ -1633,20 +1630,6 @@
           acc
           (mseg-add-range-pks att ov-del (fx+ ti 1) hi
                               (mseg-add-ords att ov-del (search-seg-view-posting-ords v (cdr pr)) acc))))))
-
-  ;; Collect live PKs across term range [ti..hi) restricted to allow from SegMapped into acc (tail-rec).
-  (def mseg-add-range-pks-restricted ((att SearchSegAttached) (ov-del (map i64 bool)) (ti i64) (hi i64)
-                                      (allow (map i64 bool)) (acc (map i64 bool))) -> (map i64 bool)
-    (if (fx>= ti hi)
-      acc
-      (let* ((v (searchsegattached-view att))
-             (pr (search-seg-view-term-at v ti)))
-        (if (null pr)
-          acc
-          (mseg-add-range-pks-restricted att ov-del (fx+ ti 1) hi allow
-                                         (mseg-add-ords-restricted att ov-del
-                                                                   (search-seg-view-posting-ords v (cdr pr))
-                                                                   allow acc))))))
 
   ;; Take at most k live ascending PKs from ordinal list ords (100% tail-recursive).
   (def- mseg-take-k-ords ((att SearchSegAttached) (ov-del (map i64 bool)) (ords (list i64)) (k i64)

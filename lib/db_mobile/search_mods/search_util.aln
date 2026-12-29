@@ -18,7 +18,8 @@
     sums-to-avgs ascii-lower-space-p scan-ascii-tok-end scan-tok-k56 count-ascii-toks popcount32 bitset-count
     collect-stream-rows heap-sift-down! heap-build! heap-scan-top! heap-sort-asc! heap-top-k64! hp-unpack-ords! build-top200-32!
     merge-sort-by sort-term-pairs gallop-i32-lb select-topk-by push-zeros! push-uvarint! uvarint-hdr-len push-i61!
-    ensure-tvec-cap! ensure-i64-cap!)
+    ensure-tvec-cap! ensure-i64-cap!
+    cand-pos cand-lb fill-cands tab-make ord-hash cand-tab flag-ord flag-delta flag-slice read-uv read-tfs)
 
   ;; Compare bytes over `[i..m)`, using the length difference only if all shared bytes match.
   (def- str-cmp-tail ((a str) (b str) (i i64) (m i64) (d i64)) -> i64
@@ -421,13 +422,13 @@
         (sum-range-terms (cdr sr) (fx+ acc (if (fx> (cdr r) (car r)) (fx- (cdr r) (car r)) 0))))))
 
   ;; Conservative retained byte size of one SearchCache entry (strings + delta-terms + PKs + 72 B/seg-range + hdr).
-  (def cache-est-bytes ((init-ts (list str)) (last-pref str) (base-pks (list i64))
+  (def cache-est-bytes ((init-ts (list str)) (last-pref str) (base-n i64)
                         (seg-ranges (list (pair i64 (pair i64 i64)))) (d-terms (list str))) -> i64
     (fx+ 128
          (fx+ (str-list-bytes init-ts 0)
               (fx+ (str-list-bytes d-terms 0)
                    (fx+ (fx+ 24 (len last-pref))
-                        (fx+ (fx* (len base-pks) 24) (fx* (len seg-ranges) 72)))))))
+                        (fx+ (fx* base-n 24) (fx* (len seg-ranges) 72)))))))
 
   ;; True iff x is a finite f64.
   (def f64-finite-p ((x f64)) -> bool (and (f64= x x) (f64= (f64- x x) 0.0)))
@@ -1135,4 +1136,75 @@
                 (values i 0)
                 (let ((m (u64-and (u64-and w (u64- (u64-shl 1 sh) 1)) 72057594037927935)))
                   (values (fx+ i k) (if (fixnump m) m 0))))
-              (values (scan-ascii-tok-end s (fx+ i (fx+ k 1)) n) 0))))))))
+              (values (scan-ascii-tok-end s (fx+ i (fx+ k 1)) n) 0)))))))
+
+  ;; Position in the candidate list of the located candidate `e`, which is `(ordinal << 30) + position`.
+  (def cand-pos ((e i64)) -> i64 (fxand e 1073741823))
+
+  ;; Smallest index in `es[lo..hi)` that is >= `key`, tried first at lo (100% tail-recursive).
+  (def cand-lb ((es i64-vec) (key i64) (lo i64) (hi i64)) -> i64
+    (if (or (fx>= lo hi) (fx>= (i64-vec-ref es lo) key))
+      lo
+      (let ((mid (fxshr (fx+ (fx+ lo 1) hi) 1)))
+        (if (and (fx< mid hi) (fx< (i64-vec-ref es mid) key)) (cand-lb es key (fx+ mid 1) hi) (cand-lb es key (fx+ lo 1) mid)))))
+
+  ;; Copy the list `es` into `out[i..]` (100% tail-recursive).
+  (def fill-cands ((es (list i64)) (i i64) (out !i64-vec)) -> i64-vec
+    (if (null es) out (fill-cands (cdr es) (fx+ i 1) (i64-vec-set out i (car es)))))
+
+  ;; Empty hash table for n candidates. Its size is a power of two from `m` on that is at least 2n, and a free slot has -1
+  ;; (100% tail-recursive).
+  (def tab-make ((n i64) (m i64)) -> !i64-vec (if (fx>= m (fx* n 2)) (i64-vec-make m -1) (tab-make n (fx* m 2))))
+
+  ;; Hash of an ordinal.
+  (def ord-hash ((o i64)) -> i64 (fxshr (fx* o 40503) 7))
+
+  ;; Put the candidates `es[j..)` into the hash table `at`: the first one at slot `h` or behind it, or at its hash if `h` is -1
+  ;; (100% tail-recursive).
+  (def cand-tab ((es i64-vec) (j i64) (h i64) (at !i64-vec)) -> i64-vec
+    (if (fx>= j (i64-vec-len es))
+      at
+      (let* ((e (i64-vec-ref es j)) (i (fxand (if (fx< h 0) (ord-hash (fxshr e 30)) h) (fx- (i64-vec-len at) 1))))
+        (if (fx< (i64-vec-ref at i) 0) (cand-tab es (fx+ j 1) -1 (i64-vec-set at i e)) (cand-tab es j (fx+ i 1) at)))))
+
+  ;; Flag the candidate with ordinal `o`, if the hash table `at` has it at slot `h` or behind it (100% tail-recursive).
+  (def flag-ord ((best !f64-vec) (at i64-vec) (o i64) (h i64)) -> !f64-vec
+    (let ((e (i64-vec-ref at (fxand h (fx- (i64-vec-len at) 1)))))
+      (cond
+        ((fx< e 0) best)
+        ((fx= (fxshr e 30) o) (f64-vec-set best (cand-pos e) 1.0))
+        (t (flag-ord best at o (fx+ h 1))))))
+
+  ;; Flag the candidates in `at` with the ordinals `os` (100% tail-recursive).
+  (def- flag-list ((best !f64-vec) (os (list i64)) (at i64-vec)) -> !f64-vec
+    (if (null os) best (flag-list (let ((o (car os))) (flag-ord best at o (ord-hash o))) (cdr os) at)))
+
+  ;; Flag the candidates in `at` that have one of the delta terms `ts` (100% tail-recursive).
+  (def flag-delta ((best !f64-vec) (inv (map str (list i64))) (ts (list str)) (at i64-vec)) -> !f64-vec
+    (if (null ts) best (flag-delta (flag-list best (get inv (car ts)) at) inv (cdr ts) at)))
+
+  ;; Flag the candidates in `at` that are in the postings `po[i..hi)` (100% tail-recursive).
+  (def flag-slice ((best !f64-vec) (po i32-vec) (i i64) (hi i64) (at i64-vec)) -> !f64-vec
+    (if (fx>= i hi) best (flag-slice (let ((o (i32-vec-ref po i))) (flag-ord best at o (ord-hash o))) po (fx+ i 1) hi at)))
+
+  ;; Canonical u32 LEB128 varint at raw[pos..end) as `(next-pos << 32) + value`, -1 if malformed. Offsets fit: a segment is at
+  ;; most 64 MiB (100% tail-recursive).
+  (def read-uv ((raw ext-bytes) (pos i64) (end i64) (sh i64) (acc i64)) -> i64
+    (if (or (fx>= pos end) (fx> sh 28))
+      -1
+      (let* ((b (ext-bytes-u8-at raw pos)) (v (fxor acc (fxshl (fxand b 127) sh))))
+        (cond
+          ((fx>= b 128) (read-uv raw (fx+ pos 1) end (fx+ sh 7) v))
+          ((or (fx> v 4294967295) (and (fx> sh 0) (fx= b 0))) -1)
+          (t (fx+ (fxshl (fx+ pos 1) 32) v))))))
+
+  ;; Read the TFs of the fields in mask `fm` into `out`, or skip them if `out` is empty; next-pos is -1 if malformed (tail-rec).
+  (def read-tfs ((raw ext-bytes) (pos i64) (end i64) (fm i64) (f i64) (out (!vec i64))) -> (values (vec i64) i64)
+    (cond
+      ((fx= fm 0) (values out pos))
+      ((fx= (fxand fm 1) 0) (read-tfs raw pos end (fxshr fm 1) (fx+ f 1) out))
+      (t (let ((r (read-uv raw pos end 0 0)))
+           (if (fx< r 0)
+             (values out -1)
+             (read-tfs raw (fxshr r 32) end (fxshr fm 1) (fx+ f 1)
+                       (if (fx< f (vec-len out)) (vec-set out f (fx+ (fxand r 4294967295) 1)) out))))))))
