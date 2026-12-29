@@ -375,9 +375,7 @@ public actor AlienDB {
             }
         }
         try AlienDBError.throwIfError(status)
-        guard let validShell = createdShell else {
-            throw AlienDBError.io
-        }
+        guard let validShell = createdShell else { throw AlienDBError.io }
         self.shell = validShell
         return validShell
     }
@@ -471,9 +469,7 @@ public actor AlienDB {
         var outDegraded: Int32 = 0
         let status = try name.withCString { try call(s, $0, &newHandle, &outWritable, &outDegraded) }
         try AlienDBError.throwIfError(status)
-        guard let opened = newHandle else {
-            throw AlienDBError.io
-        }
+        guard let opened = newHandle else { throw AlienDBError.io }
         self.handle = opened
         _ = durabilityHub.takeLastLoss()
 
@@ -648,12 +644,19 @@ public actor AlienDB {
         try AlienDBCodec.decodeFields(exec(AlienDBCodec.encodeRequest(opCode: op.rawValue, body: body)), count: count)
     }
 
-    /// Run one sync request with durable persistence and return the `count` values of its answer.
-    private func syncDurable(_ op: AlienDBOpcode, _ body: [AlienDBValue], count: Int) throws -> [AlienDBValue] {
+    /// Encode a durable request before checking the handle, then decode its typed answer.
+    private func execDurable(
+        _ op: AlienDBOpcode, _ body: [AlienDBValue], count: Int,
+        _ call: (OpaquePointer, UnsafePointer<UInt8>?, Int, UnsafeMutablePointer<UInt8>?, Int, UnsafeMutablePointer<Int>) -> Int32
+    ) throws -> [AlienDBValue] {
         let request = try AlienDBCodec.encodeRequest(opCode: op.rawValue, body: .list(body))
         let h = try requireHandle()
-        let raw = try respond(to: request, reportLoss: true) { adm_db_sync_step_durable(h, $0, $1, $2, $3, $4) }
+        let raw = try respond(to: request, reportLoss: true) { call(h, $0, $1, $2, $3, $4) }
         return try AlienDBCodec.decodeFields(raw, count: count)
+    }
+
+    private func syncDurable(_ op: AlienDBOpcode, _ body: [AlienDBValue], count: Int) throws -> [AlienDBValue] {
+        try execDurable(op, body, count: count) { adm_db_sync_step_durable($0, $1, $2, $3, $4, $5) }
     }
 
     private func sampleFreeBytesInt64() -> Int64 {
@@ -680,13 +683,10 @@ public actor AlienDB {
     ) async throws -> AlienDBWriteResult {
         guard !ops.isEmpty else { throw AlienDBError.badArg }
         var body: [AlienDBValue] = [.list(ops.map { $0.toValue() }), .int(sampleFreeBytesInt64())]
-        if physicalTimeMs > 0 {
-            body.append(.int(physicalTimeMs))
+        if physicalTimeMs > 0 { body.append(.int(physicalTimeMs)) }
+        let items = try execDurable(.write, body, count: 3) { h, request, count, out, capacity, length in
+            adm_db_write_raw(h, request, count, flush ? 1 : 0, out, capacity, length)
         }
-        let request = try AlienDBCodec.encodeRequest(opCode: AlienDBOpcode.write.rawValue, body: .list(body))
-        let h = try requireHandle()
-        let raw = try respond(to: request, reportLoss: true) { adm_db_write_raw(h, $0, $1, flush ? 1 : 0, $2, $3, $4) }
-        let items = try AlienDBCodec.decodeFields(raw, count: 3)
         return AlienDBWriteResult(
             publishedLsn: try items.field(0, \.asInt),
             durableFrontier: try items.field(1, \.asInt),
