@@ -17,6 +17,7 @@
   (test-local-const-shadow-a)
   (test-local-const-shadow-b)
   (test-local-const-shadow-c)
+  (test-scan-shortcut-pins)
   (test-pure-str-helpers)
   (test-w24b-bundler)
   (test-slim-scope-hoist-and-asi)
