@@ -1,0 +1,93 @@
+;;; tests/acr/codegen/t_acr_o2_refine_poll.aln -- preemption polls in loop headers that begin with a type refinement
+;;; At -O2, LICM moves the load and the tag test of a loop-invariant struct field in front of the loop. The rest of the
+;;; field's type check stays in the loop header, which then begins with an `h.refine`. AIR allows that instruction only in
+;;; front of a block's other instructions, so the `--acr` preemption poll of the header goes behind it (as in
+;;; `scan-u8-8-gt` of lib/dw/aql_exec_mods/aql_exec_par_ext.aln). Every loop is checked against a reference that reads
+;;; single bytes, while the struct fields are fresh heap objects and allocating actors force preemption and GC.
+;;; Run: alien --acr -O2 --strict-types --lib-dir lib --file tests/acr/codegen/t_acr_o2_refine_poll.aln
+
+;; Two byte buffers whose types the scans check in their loop headers.
+(struct U8x2 (u0 u8-vec) (u1 u8-vec))
+
+;; Abort the test with label unless ok holds.
+(def- check ((label str) (ok bool)) -> bool
+  (if ok t (error (cat "t_acr_o2_refine_poll FAIL: " label))))
+
+;; First j <= lim, in steps of 4, at which one of the four buffers has a nonzero u32; past lim when none has.
+(def- scan-u32 ((a U8x2) (b U8x2) (j i64) (lim i64)) -> i64
+  (let ((need (fx+ lim 4))
+        (a0 (u8x2-u0 a))
+        (a1 (u8x2-u1 a))
+        (b0 (u8x2-u0 b))
+        (b1 (u8x2-u1 b)))
+    (cond
+      ((or (fx> j lim) (fx< (u8-vec-len a0) need) (fx< (u8-vec-len a1) need) (fx< (u8-vec-len b0) need)
+           (fx< (u8-vec-len b1) need))
+       j)
+      ((fx= (fx+ (fx+ (u8-vec-u32-at a0 j) (u8-vec-u32-at a1 j)) (fx+ (u8-vec-u32-at b0 j) (u8-vec-u32-at b1 j))) 0)
+       (scan-u32 a b (fx+ j 4) lim))
+      (t j))))
+
+;; scan-u32 over one pair, with a call that allocates in the loop body.
+(def- scan-alloc ((a U8x2) (j i64) (lim i64) (acc (list i64))) -> i64
+  (let ((need (fx+ lim 4))
+        (a0 (u8x2-u0 a))
+        (a1 (u8x2-u1 a)))
+    (cond
+      ((or (fx> j lim) (fx< (u8-vec-len a0) need) (fx< (u8-vec-len a1) need))
+       (fx+ j (fx* 0 (len acc))))
+      ((fx= (fx+ (u8-vec-u32-at a0 j) (u8-vec-u32-at a1 j)) 0)
+       (scan-alloc a (fx+ j 4) lim (if (fx= (fxand j 127) 0) nil (cons j acc))))
+      (t j))))
+
+;; Reference: first j, in steps of 4, whose four bytes from byte i of v are not all zero; n when none are.
+(def- first-hit ((v u8-vec) (i i64) (n i64)) -> i64
+  (cond ((fx>= i n) n) ((fx= (u8-vec-ref v i) 0) (first-hit v (fx+ i 1) n)) (t (fx- i (fxand i 3)))))
+
+;; A fresh n-byte buffer that is zero except for byte k.
+(def- buf ((n i64) (k i64)) -> u8-vec (u8-vec-set (u8-vec-make n 0) k 1))
+
+;; Whether each scan of n-byte buffers stops at byte k when only the buffer it reads there, one after the other, has one.
+(def- scans-ok ((n i64) (k i64)) -> bool
+  (let* ((z (u8-vec-make n 0)) (h (buf n k)) (none (make-u8x2 z z)) (lim (fx- n 4)) (want (first-hit h 0 n)))
+    (and (fx= (scan-u32 (make-u8x2 h z) none 0 lim) want)
+         (fx= (scan-u32 (make-u8x2 z h) none 0 lim) want)
+         (fx= (scan-u32 none (make-u8x2 h z) 0 lim) want)
+         (fx= (scan-u32 none (make-u8x2 z h) 0 lim) want)
+         (fx= (scan-u32 none none 0 lim) n)
+         (fx= (scan-u32 none none 0 (fx+ lim 1)) 0)
+         (fx= (scan-alloc (make-u8x2 z h) 0 lim nil) want)
+         (fx= (scan-alloc none 0 lim nil) n))))
+
+;; scans-ok over reps positions of the nonzero byte; false on the first mismatch.
+(def- reps-ok ((n i64) (reps i64) (ok bool)) -> bool
+  (if (or (fx<= reps 0) (not ok)) ok (reps-ok n (fx- reps 1) (scans-ok n (fxmod (fx* reps 397) n)))))
+
+;; Allocates garbage for rounds iterations so the scheduler preempts and the GC runs alongside the scans.
+(def- churn ((rounds i64) (acc (list i64))) -> i64
+  (if (fx<= rounds 0) (len acc) (churn (fx- rounds 1) (if (fx= (fxand rounds 255) 0) nil (cons rounds acc)))))
+
+;; Collect k worker results.
+(def- collect ((k i64) (ok bool)) -> bool !actors
+  (if (fx<= k 0)
+    ok
+    (recv-match
+      ((list (quote done) r) (collect (fx- k 1) (and ok (if r t nil))))
+      ((:after 60000) nil))))
+
+;; Spawn k scanning actors, which report to parent, and k allocating ones.
+(def- spawn-all ((parent (pid (list (or sym bool)))) (k i64) (i i64)) -> i64 !actors
+  (if (fx>= i k)
+    k
+    (progn
+      (spawn (lambda () (send parent (list (quote done) (reps-ok (fx+ 1024 (fx* i 64)) 300 t)))) nil)
+      (spawn (lambda () (churn 200000 nil)) nil)
+      (spawn-all parent k (fx+ i 1)))))
+
+;; Entry point.
+(def xa-cli-main () -> i64 (!io !actors)
+  (let* ((_a (check "scans of one actor" (reps-ok 4096 20 t)))
+         (k (spawn-all (self) 6 0))
+         (_b (check "parallel scans under preemption" (collect k t))))
+    (print "PASS t_acr_o2_refine_poll")
+    0))

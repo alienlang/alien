@@ -633,6 +633,52 @@
       (xa-acr-st-assert (fx> (car dt-cv) 0) "-O2 dead-trampoline program returned 0 funcs")
       (cons cv stats))))
 
+;; Op names of insts[i..n) of one block, space-separated in order; a runtime call is named by its callee.
+(def- xa-acr-st-op-names (insts (i i64) (n i64) acc)
+  (if (fx>= i n)
+    acc
+    (let* ((ins (xa-air-v-inst-at insts i)) (op (str (xa-air-inst-op ins))))
+      (xa-acr-st-op-names insts (fx+ i 1) n
+        (cat acc (if (equal op "call.rt") (xa-air-v-callee-name (xa-air-inst-args ins)) op) " ")))))
+
+;; Everything that preemption inserts into a block (the entry and cycle-header polls and the rematerialized foreign
+;; pointers) goes after the block's leading `h.refine` instructions: AIR rejects an `h.refine` behind any other
+;; instruction. The entry poll also stays behind `l.clo.self`, and a header poll in front of the pointer copies.
+(def- xa-acr-st-refine-prefix () !try
+  (let* ((src (cat "(air-module m_acr_refine\n"
+                   "  (func f ((v val) (a i64) (n i64)) -> (i64)\n"
+                   "    (attrs (effects read write alloc move hp trap div) (caps ffi))\n"
+                   "    (block entry ((v val) (a i64) (n i64))\n"
+                   "      (= (r0 val) (h.refine v (fact (tag 5))))\n"
+                   "      (= (s0 val) (l.clo.self))\n"
+                   "      (= (p ptr) (l.i64.to.ptr a) (cap ffi))\n"
+                   "      (jump hdr (i 0) (i 0)))\n"
+                   "    (block hdr ((i i64) (acc i64))\n"
+                   "      (= (r1 val) (h.refine v (fact (tag 5))))\n"
+                   "      (= (r2 val) (h.refine v (fact (tag 5))))\n"
+                   "      (= (x i8) (l.loadx (type i8) p i (i 1) (i 0)))\n"
+                   "      (= (c b1) (l.lt i n))\n"
+                   "      (br c body done))\n"
+                   "    (block body ()\n"
+                   "      (= (r3 val) (h.refine v (fact (tag 5))))\n"
+                   "      (= (y i8) (l.loadx (type i8) p i (i 1) (i 1)))\n"
+                   "      (= (z i64) (l.zext (type i64) y))\n"
+                   "      (= (acc1 i64) (l.add acc z))\n"
+                   "      (= (i1 i64) (l.add i (i 1)))\n"
+                   "      (jump hdr i1 acc1))\n"
+                   "    (block done ()\n"
+                   "      (= (w i64) (l.zext (type i64) x))\n"
+                   "      (= (q i64) (l.add acc w))\n"
+                   "      (ret q))))\n"))
+         (pr (xa-air-parse-str src))
+         (_p (xa-acr-st-assert (not (xa-air-err-p pr)) "refine-prefix module does not parse"))
+         (_v (xa-acr-st-assert (car (xa-air-verify-mod-opts (cdr pr) nil)) "refine-prefix module is not valid AIR"))
+         (blks (xa-air-fn-blocks (car (xa-air-mod-funcs (nth 0 (xa-acr-audit-and-rewrite-mod (cdr pr) nil nil t))))))
+         (ops (lambda (b) (let ((is (xa-air-blk-insts (xa-air-v-blk-at blks b)))) (xa-acr-st-op-names is 0 (xa-air-v-ninsts is) "")))))
+    (xa-acr-st-assert (equal (ops 0) "h.refine l.clo.self rt_acr_poll l.i64.to.ptr ") "entry poll order after h.refine and l.clo.self")
+    (xa-acr-st-assert (equal (ops 1) "h.refine h.refine rt_acr_poll l.i64.to.ptr l.loadx l.lt ") "cycle-header poll and pointer copy order after h.refine")
+    (xa-acr-st-assert (equal (ops 2) "h.refine l.i64.to.ptr l.loadx l.zext l.add l.add ") "pointer copy order after h.refine")))
+
 ;; Check cycle-header safety, exact path lengths and post-RA CFG acceptance and rejection.
 (def- xa-acr-st-cfg-cases () !try
   ;; 4. Synthetic raw-ptr cycle-header parameter must fail closed!
@@ -992,6 +1038,7 @@
   (let* ((r (xa-acr-st-rewrite-program))
          (cv (car r))
          (stats (cdr r)))
+    (xa-acr-st-refine-prefix)
     (xa-acr-st-cfg-cases)
     (xa-acr-c-st-dbg-cfg-cases)
     (xa-acr-st-jtbl-move-cases)
