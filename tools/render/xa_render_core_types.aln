@@ -238,6 +238,43 @@
 
 ;; ---- Wave-T11 pipeline glue: desugaring, numeric pass, collision-free synthesized names ----
 
+;; Collect only this scope's export clauses. Nil means no clause; an empty map means `(export)`.
+;; Export names are literal, and nested modules never contribute to their parent.
+(def- xar-def-export-set (forms exps)
+  (if (not (pairp forms))
+    exps
+    (let ((f (car forms)))
+      (xar-def-export-set (cdr forms)
+        (if (and (pairp f) (eq (car f) 'export) (xar-proper-list-p f))
+          (xar-def-export-items (cdr f) (if (null exps) (map) exps))
+          exps)))))
+
+;; Insert case-folded literal symbol exports, including the ordinary function name `*`.
+(def- xar-def-export-items (xs exps)
+  (if (null xs)
+    exps
+    (let ((x (car xs)))
+      (xar-def-export-items (cdr xs)
+        (if (symbolp x)
+          (let ((nm (string-downcase (str x))))
+            (put exps nm t))
+          exps)))))
+
+;; Enter a module with its own export policy in renderer state, never in the program AST.
+;; The dedicated integer key cannot collide with source names, which the prescan stores as strings
+;; even for escaped symbols. Immutable state restores the parent policy on return.
+(def- xar-def-scope-stbl (stbl body)
+  (put (if (null stbl) (map) stbl) -1 (xar-def-export-set body nil)))
+
+;; Only declaration emitters consult the current scope's policy. Macros are never local functions;
+;; without an explicit module export clause, retain the original declaration head's visibility.
+(def- xar-def-local-p (f stbl) -> bool
+  (let ((exps (if (null stbl) nil (get stbl -1))))
+    (and (xar-np-def-p f)
+         (if (null exps)
+           (xar-str-eq2 (str (car f)) "def-" "defun-local")
+           (not (has exps (xar-np-def-name f)))))))
+
 ;; Prepare a program for one target: desugar default methods, route `int`/`num` arithmetic through
 ;; checked helpers, and return `(values forms info)`, where `info` maps `norms` (user names), `ui` /
 ;; `un` (whether `int` / `num` types appear) and `helpers` (checked helpers called) read off the AST.

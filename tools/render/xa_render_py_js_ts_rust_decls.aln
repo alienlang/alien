@@ -1623,6 +1623,7 @@
   (let* ((mname (str (cadr form)))
          (mlow (string-downcase mname))
          (body (cddr form))
+         (stbl (xar-def-scope-stbl stbl body))
          (menv0 (xar-env-with-mod (xar-env-with-used (xar-env-empty-s lang stbl) (xar-env-used env)) mlow (map) (map)))
          (menv (xar-env-seed-top-defs-in body menv0 stbl lang))
          (bstr (xar-render-top-loop-env body stbl lang annotate menv docmap doc-pfx 0 nil)))
@@ -2022,7 +2023,7 @@
                (fx>= flen 3)
                (xar-fn-hdr-p (cadr f)))
           (xar-render-defun-env f
-            (xar-str-eq2 hn "defun-local" "def-")
+            (xar-def-local-p f stbl)
             env
             stbl
             lang))

@@ -695,10 +695,13 @@
 (def- xar-super-kw-p (x) -> bool
   (and (symbolp x) (equal (string-downcase (str x)) ":super")))
 
-;; Recognize a renderer-internal `(:alien-... ...)` marker entry, which is never a trait method.
+;; Recognize existing trait markers, not declaration visibility: visibility lives only in state.
+;; The source name `:alien-visibility` must remain an ordinary call in every source annotation.
 (def xar-t11-marker-p (d) -> bool
   (and (pairp d) (symbolp (car d))
-       (let ((s (str (car d)))) (and (fx> (len s) 7) (equal (sub s 0 7) ":alien-")))))
+       (let ((s (str (car d))))
+         (and (not (equal s ":alien-visibility"))
+              (fx> (len s) 7) (equal (sub s 0 7) ":alien-")))))
 
 ;; Declaration-shaped view `(m (params) -> R)` of a default method, so signature consumers treat
 ;; defaulted and required methods alike.

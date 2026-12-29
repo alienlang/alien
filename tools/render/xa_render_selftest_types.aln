@@ -1830,7 +1830,428 @@
   (let ((d (cat td "/" sub)))
     (progn (sys-mkdir d) d)))
 
-;; Dispatch one numbered self-test case (1..53) in an isolated temp directory for `--st-case` worker subprocesses.
+;; Return the public declaration and private declaration markers of the existing review projection.
+;; Go, C++, Python and JS retain source-compatible names and represent privacy with local comments.
+(def- xar-st-vis-markers ((lang str) (in-mod bool))
+  (let ((nm (if (and in-mod (xar-str-eq2 lang "py" "js")) "m__" "")))
+    (cond
+      ((equal lang "py") (values (cat "def " nm "f(") (cat "# local\ndef " nm "g(") (cat "# local\ndef " nm "f(")))
+      ((equal lang "js") (values (cat "function " nm "f(") (cat "// local\nfunction " nm "g(") (cat "// local\nfunction " nm "f(")))
+      ((equal lang "ts") (values "export function f(" (if in-mod "// local\n  function g(" "// local\nfunction g(") "export function g("))
+      ((equal lang "rust") (values "pub fn f(" (if in-mod "// local\n    fn g(" "// local\nfn g(") "pub fn g("))
+      ((equal lang "go") (values "func f(" "// local\nfunc g(" "// local\nfunc f("))
+      ((equal lang "cpp") (values "[[nodiscard]] AlVal f(" "// local\n[[nodiscard]] AlVal g(" "// local\n[[nodiscard]] AlVal f("))
+      ((equal lang "erl") (values "-export([f/0])." "% local\ng(" "g/0"))
+      ((equal lang "swift")
+       (values (if in-mod "static func f(" "func f(") (if in-mod "private static func g(" "private func g(")
+               (if in-mod "private static func f(" "private func f(")))
+      (t (values "fun f(" "private fun g(" "private fun f(")))))
+
+;; Check positive and negative declaration markers, not an export comment that could pass alone.
+(def- xar-st-vis-output-p ((out str) (lang str) (in-mod bool)) -> bool
+  (let ((clean (xar-strip-blk-cmts out)))
+    (bind (pub priv bad) (xar-st-vis-markers lang in-mod)
+      (and (xar-str-contains-p clean pub) (xar-str-contains-p clean priv)
+           (not (xar-str-contains-p clean bad))))))
+
+;; Render the exact module and top-level discriminators through the public source API.
+(def- xar-st-vis-one ((lang str)) -> bool !io
+  (let* ((msrc "(module m (export f) (def- f () 1) (def g () 2))")
+         (tsrc "(def f () 1) (def- g () 2)")
+         (mp (xar-parse-lisp msrc))
+         (tp (xar-parse-lisp tsrc))
+         (mout (xar-st-m-rs msrc (cdr mp) lang nil))
+         (tout (xar-st-m-rs tsrc (cdr tp) lang nil))
+         (mok (and (car mp) (xar-st-vis-output-p mout lang t)))
+         (tok (and (car tp) (xar-st-vis-output-p tout lang nil)))
+         (a (xar-st-report (cat "def-export-module-" lang) mok "exported def- f public; unexported def g private"))
+         (b (xar-st-report (cat "def-export-top-" lang) tok "top-level def f public; def- g private")))
+    (and a b)))
+
+;; Check actual declaration and visibility tokens for an arbitrary zero-argument module function.
+;; Comment-based review projections must have the local marker immediately beside the declaration.
+(def- xar-st-vis-named-p (out lang nm pub) -> bool
+  (let* ((pfx (if (xar-str-eq2 lang "py" "js") "m__" ""))
+         (decl (cond ((equal lang "py") (cat "def " pfx nm "("))
+                     ((equal lang "js") (cat "function " pfx nm "("))
+                     ((equal lang "ts") (cat "function " nm "("))
+                     ((equal lang "rust") (cat "fn " nm "("))
+                     ((equal lang "go") (cat "func " nm "("))
+                     ((equal lang "cpp") (cat "[[nodiscard]] AlVal " nm "("))
+                     ((equal lang "erl") (cat nm "("))
+                     ((equal lang "swift") (cat "static func " nm "("))
+                     (t (cat "fun " nm "("))))
+         (priv (cond ((equal lang "py") (cat "# local\n" decl))
+                     ((equal lang "erl") (cat "% local\n" decl))
+                     ((xar-str-eq2 lang "swift" "kotlin") (cat "private " decl))
+                     ((equal lang "ts") (cat "// local\n  " decl))
+                     ((equal lang "rust") (cat "// local\n    " decl))
+                     (t (cat "// local\n" decl))))
+         (public (cond ((equal lang "ts") (cat "export " decl))
+                       ((equal lang "rust") (cat "pub " decl))
+                       ((equal lang "erl") (cat nm "/0"))
+                       (t decl))))
+    (if pub
+      (and (xar-str-contains-p out public) (not (xar-str-contains-p out priv)))
+      (and (xar-str-contains-p out priv)
+           (if (or (xar-str-eq2 lang "ts" "rust") (equal lang "erl"))
+             (not (xar-str-contains-p out public)) t)))))
+
+;; Render through the public source API, not the visibility helper under test.
+(def- xar-st-vis-render (src lang ann) -> str
+  (xar-st-m-rs src (cdr (xar-parse-lisp src)) lang ann))
+
+;; Annotation heads retain source spelling while visibility follows the explicit export policy.
+(def- xar-st-vis-annotate-p (lang) -> bool
+  (let* ((src "(module m (export f) (def- f () 1) (def g () 2))")
+         (out (xar-st-vis-render src lang t))
+         (duplicates (xar-st-vis-render "(module p (export f) (def- f () 1)) (module q (export f) (def f () 1))" lang t))
+         (pfx (cond ((equal lang "py") "# Alien: ") ((equal lang "erl") "% Alien: ") (t "// Alien: "))))
+    (and (xar-has-all duplicates (cat pfx "(def- f ") (cat pfx "(def f "))
+         (xar-has-all out (cat pfx "(def- f ") (cat pfx "(def g "))
+         (not (xar-str-contains-p out (cat pfx "(def f ")))
+         (not (xar-str-contains-p out (cat pfx "(def- g ")))
+         (xar-st-vis-output-p out lang t))))
+
+;; Empty exports make every function private; `*` is literal, and separate clauses merge.
+(def- xar-st-vis-rule-p (lang rule) -> bool
+  (let* ((src (case rule
+                (empty "(module m (export) (def f () 1) (def g () 2))")
+                (star "(module m (export *) (def h () 1))")
+                (all "(module m (export :all) (def f () 1) (def- g () 2))")
+                (merge "(module m (export a) (def- a () 1) (export b) (def- b () 2) (def c () 3))")))
+         (out (xar-st-vis-render src lang nil)))
+    (case rule
+      (empty (and (xar-st-vis-named-p out lang "f" nil) (xar-st-vis-named-p out lang "g" nil)))
+      (star (xar-st-vis-named-p out lang "h" nil))
+      (all (and (xar-st-vis-named-p out lang "f" nil) (xar-st-vis-named-p out lang "g" nil)))
+      (merge (and (xar-st-vis-named-p out lang "a" t) (xar-st-vis-named-p out lang "b" t)
+                  (xar-st-vis-named-p out lang "c" nil))))))
+
+;; User macros named `defn` are ordinary calls, never builtin declaration aliases.
+(def- xar-st-vis-user-defn-p (lang) -> bool
+  (let* ((src "(defmacro defn (name params body) (list 'def name params body)) (defn f (x) x)")
+         (forms (cdr (xar-parse-lisp src)))
+         (out (xar-st-vis-render src lang nil))
+         (msrc (cat "(module m (export f) " src ")"))
+         (mforms (cdr (xar-parse-lisp msrc)))
+         (mout (xar-st-vis-render msrc lang nil))
+         (decl (cond ((equal lang "py") "def m__f(") ((equal lang "js") "function m__f(")
+                     ((equal lang "ts") "function f(") ((equal lang "rust") "fn f(")
+                     ((equal lang "go") "func m__f(") ((equal lang "cpp") "AlVal f(")
+                     ((equal lang "erl") "m__f(X)") ((equal lang "swift") "func f(") (t "fun f("))))
+    (and (not (xar-def-local-p (car forms) nil))
+         (not (xar-def-local-p (car (cddr (car mforms)))
+                (xar-def-scope-stbl nil (cddr (car mforms)))))
+         (not (xar-np-def-p (cadr forms)))
+         (not (xar-str-contains-p mout decl))
+         (not (xar-str-contains-p out (cond ((equal lang "py") "def f(")
+                   ((equal lang "js") "function f(") ((equal lang "ts") "function f(")
+                   ((equal lang "rust") "fn f(") ((equal lang "go") "func f(")
+                   ((equal lang "cpp") "AlVal f(") ((equal lang "erl") "f(X)")
+                   ((equal lang "swift") "func f(") (t "fun f(")))))))
+
+;; Real legacy definition heads agree with canonical ones; late exports still set visibility.
+(def- xar-st-vis-edges ((lang str)) -> bool
+  (let* ((canon "(module m (export f) (def f () 1) (def- g () 2))")
+         (legacy "(module m (export f) (defun-local f () 1) (defun g () 2))")
+         (late "(module m (def- f () 1) (export) (def g () 2) (export f))")
+         (base (xar-st-vis-render canon lang nil)))
+    (and (xar-st-vis-output-p base lang t)
+         (equal base (xar-st-vis-render legacy lang nil))
+         (xar-st-vis-output-p (xar-st-vis-render late lang nil) lang t))))
+
+;; Exercise all nine foreign targets even after a failure so mutation diagnostics identify each one.
+(def- xar-st-vis-langs (langs ok) -> bool !io
+  (if (null langs)
+    ok
+    (let* ((lang (car langs))
+           (a (xar-st-vis-one lang))
+           (b (xar-st-report (cat "def-export-edges-" lang) (xar-st-vis-edges lang) "real legacy heads and late exports"))
+           (c (xar-st-report (cat "def-export-annotate-" lang) (xar-st-vis-annotate-p lang) "original source heads; actual public/private visibility"))
+           (d (xar-st-report (cat "def-export-user-defn-" lang) (xar-st-vis-user-defn-p lang) "user defn is not a builtin definition"))
+           (e (xar-st-report (cat "def-export-empty-" lang) (xar-st-vis-rule-p lang 'empty) "empty exports: f and g private"))
+           (f (xar-st-report (cat "def-export-star-" lang) (xar-st-vis-rule-p lang 'star) "literal star: h private"))
+           (g (xar-st-report (cat "def-export-merge-" lang) (xar-st-vis-rule-p lang 'merge) "merged exports: a/b public, c private"))
+           (h (xar-st-report (cat "def-export-all-" lang) (xar-st-vis-rule-p lang 'all) "literal :all does not export f or g"))
+           (i (xar-st-report (cat "def-export-two-default-" lang) (xar-st-vis-two-default-p lang) "each original annotation is attached to the exact function"))
+           (j (xar-st-report (cat "def-export-source-call-" lang) (xar-st-vis-source-call-p lang) "source visibility-named calls and macro kind survive"))
+           (k (xar-st-report (cat "def-export-ast-walk-" lang) (xar-st-vis-ast-walk-p lang) "no synthetic names, suffixes or public/private prototypes"))
+           (l (xar-st-report (cat "def-export-members-" lang) (xar-st-vis-members-p lang) "trait/impl members and forwarders remain public"))
+           (m (xar-st-report (cat "def-export-nested-render-" lang) (xar-st-vis-nested-p lang) "nested modules never inherit parent exports"))
+           (n (xar-st-report (cat "def-export-macro-render-" lang) (xar-st-vis-macro-p lang) "unexported module macro never becomes local")))
+      (xar-st-vis-langs (cdr langs) (and ok a b c d e f g h i j k l m n)))))
+
+;; Source calls with the old property spelling are ordinary code, including in macros.
+;; Exercise the exact program as well as an explicitly exported module and a private-named call.
+(def- xar-st-vis-source-call-p (lang) -> bool
+  (let* ((src "(def :alien-visibility (x) x) (def f () !io (:alien-visibility (note 1)) 7)")
+         (out (xar-st-vis-render src lang t))
+         (mout (xar-st-vis-render (cat "(module m (export f) " src ")") lang t))
+         (mac (xar-st-vis-render "(defmacro mac (x) (:alien-visibility private) x)" lang t))
+         (pcall (xar-st-vis-render "(def f () (:alien-visibility private) 7)" lang t))
+         (nm (if (or (xar-str-eq2 lang "py" "rust") (xar-str-eq2 lang "erl" "cpp"))
+               "_alien_visibility" "_alienVisibility")))
+    (and (xar-has-all out (cat nm "(") "note("
+           "Alien: (def f nil !io (:alien-visibility (note 1)) 7)")
+         (xar-has-all mout (cat nm "(") "note(" "(:alien-visibility (note 1))")
+         (xar-st-vis-named-p mout lang "f" t)
+         (not (xar-str-contains-p out "local\n"))
+         (xar-has-all mac (cat nm "(") "(:alien-visibility private)")
+         (not (xar-str-contains-p mac "local\n"))
+         (not (xar-str-contains-p mac "private fun mac("))
+         (not (xar-str-contains-p mac "private static func mac("))
+         (if (or (equal lang "go") (xar-str-eq2 lang "swift" "kotlin"))
+           (xar-str-contains-p mac "// macro") t)
+         (xar-str-contains-p pcall "(:alien-visibility private)")
+         (not (xar-str-contains-p pcall "local\n"))
+         (not (xar-str-contains-p pcall "private fun f("))
+         (not (xar-str-contains-p pcall "private static func f(")))))
+
+;; The exact collision name follows an earlier declaration's export policy. No source calls
+;; reference public/private, so C++ must not invent forward declarations for either function.
+(def- xar-st-vis-ast-walk-p (lang) -> bool
+  (let* ((src (cat "(module m (export f) (def f () 1) (def _alien-visibility () 7)"
+                   " (def public () 1) (def private () 2))"))
+         (out (xar-st-vis-render src lang t))
+         (nm (if (or (xar-str-eq2 lang "py" "rust") (xar-str-eq2 lang "erl" "cpp"))
+               "_alien_visibility" "_alienVisibility")))
+    (and (xar-str-contains-p out (cat nm "("))
+         (not (xar-str-contains-p out (cat nm "_2")))
+         (not (xar-str-contains-p out ":alien-visibility"))
+         (if (equal lang "cpp")
+           (and (not (xar-str-contains-p out "AlVal public_();"))
+                (not (xar-str-contains-p out "AlVal private_();"))) t))))
+
+;; Raw declaration data and trait/impl members cannot inherit a module's export set. Nested module
+;; export policies are independent; generic headers and contracts survive without any rewriting.
+(def- xar-st-vis-scope-p () -> bool
+  (let* ((src (cat "(module m (export f) (def- (f a) ((x a)) -> a (requires t) x)"
+                   " (def g () '(defn keep () 1))"
+                   " (module n (export g) (def f () 1) (def- g () 2))"
+                   " (trait (T a) (def h ((x a)) x))"
+                   " (impl (T i64) (def- h ((x i64)) x)))"
+                   " (export g) (def f () 1) (def- g () 2)"))
+         (p (xar-parse-lisp src)) (forms (cdr p))
+         (body (cddr (car forms))) (ms (xar-def-scope-stbl nil body))
+         (nb (cddr (nth 3 body))) (ns (xar-def-scope-stbl ms nb))
+         (macro (list 'defmacro 'f nil 1)))
+    (and (car p) (equal forms (cdr (xar-parse-lisp src)))
+         (not (xar-def-local-p (nth 1 body) ms)) (xar-def-local-p (nth 2 body) ms)
+         (xar-def-local-p (nth 1 nb) ns) (not (xar-def-local-p (nth 2 nb) ns))
+         (not (xar-def-local-p macro ms))
+         (not (xar-def-local-p (nth 2 forms) nil)) (xar-def-local-p (nth 3 forms) nil))))
+
+;; Compact Alien and Alien-H remain source views: keep private declaration spellings and exports,
+;; rather than changing the source interface into a foreign-language declaration policy.
+(def- xar-st-vis-source-p () -> bool
+  (let* ((src "(module m (export f) (def- f () 1) (def- g () 2))")
+         (p (xar-parse-lisp src))
+         (cmp (xar-st-m-rs src (cdr p) "compact" nil))
+         (ah (xar-st-m-rs src (cdr p) "alien-h" nil)))
+    (and (car p) (xar-has-all cmp "(export f)" "(def- f" "(def- g")
+         (xar-has-all ah "export { f };" "fn f()" "fn g()")
+         (not (xar-str-contains-p ah "pub fn g")))))
+
+;; Skip indentation only, so nested source annotations are checked as well as flat ones.
+(def- xar-st-vis-line-start (out i end) -> i64
+  (if (and (fx< i end) (or (fx= (at out i) 32) (fx= (at out i) 9)))
+    (xar-st-vis-line-start out (fx+ i 1) end) i))
+
+;; Trim output lines for target-independent adjacency checks without altering comment contents.
+(def- xar-st-vis-lines (out i acc)
+  (if (fx>= i (len out))
+    (reverse acc)
+    (let* ((nl (bytes-find-byte out i 10)) (end (if (fx< nl 0) (len out) nl)))
+      (xar-st-vis-lines out (fx+ end 1) (cons (xar-trim (sub out (xar-st-vis-line-start out i end) end)) acc)))))
+
+;; Exact two-default-name reproducer: the original def- has no source annotation, whereas the
+;; original def does, even though the export policies reverse their target visibility.
+(def- xar-st-vis-two-default-p (lang) -> bool
+  (let* ((src (cat "(module m1 (export a-default-x) (def- a-default-x () 1) (def mid1 () 10)) "
+                   "(module m2 (export other) (def other () 30) (def b-default-y () 2))"))
+         (out (string-join (xar-st-vis-lines (xar-st-vis-render src lang t) 0 nil) "\n"))
+         (pfx (cond ((equal lang "py") "#") ((equal lang "erl") "%") (t "//")))
+         (flat (or (xar-str-eq2 lang "py" "js") (xar-str-eq2 lang "go" "erl")))
+         (mid (if flat "m1__mid1" "mid1"))
+         (other (if flat "m2__other" "other"))
+         (bn (if (or (xar-str-eq2 lang "py" "rust") (xar-str-eq2 lang "erl" "cpp")) "b_default_y" "bDefaultY"))
+         (bname (if flat (cat "m2__" bn) bn))
+         (decl (cond ((equal lang "py") "def ") ((xar-str-eq2 lang "js" "ts") "function ")
+                     ((equal lang "rust") "fn ") ((equal lang "go") "func ")
+                     ((equal lang "cpp") "[[nodiscard]] AlVal ") ((equal lang "erl") "")
+                     ((equal lang "swift") "static func ") (t "fun ")))
+         (priv (if (xar-str-eq2 lang "swift" "kotlin") "private " (cat pfx " local\n")))
+         (pub (cond ((equal lang "ts") "export ") ((equal lang "rust") "pub ") (t "")))
+         (comments (xar-st-vis-comments out lang)))
+    (and (equal (len comments) (if (equal lang "erl") 3 7))
+         (not (xar-str-contains-p out (cat pfx " Alien: (def- a-default-x")))
+         (xar-str-contains-p out (cat pfx " Alien: (def mid1 nil 10)\n" priv decl mid "("))
+         (xar-str-contains-p out (cat pfx " Alien: (def other nil 30)\n" pub decl other "("))
+         (xar-str-contains-p out (cat pfx " Alien: (def b-default-y nil 2)\n" priv decl bname "(")))))
+
+;; Extract source annotations only. This is a test oracle, never a positional output rewrite.
+(def- xar-st-vis-comments (out lang)
+  (let ((pfx (cond ((equal lang "py") "# Alien: ") ((equal lang "erl") "% Alien: ") (t "// Alien: "))))
+    (xar-filter (xar-st-vis-lines out 0 nil) (lambda (s) (string-eq-at s 0 pfx)))))
+
+;; Build an original-head baseline with no module export policy. Ignore module/export annotations
+;; in this internal comparison because removing clauses changes those two source forms themselves.
+(def- xar-st-vis-without-exports (forms)
+  (xar-map-list (xar-filter forms (lambda (f) (not (and (pairp f) (eq (car f) 'export)))))
+    (lambda ((f any)) (if (and (pairp f) (eq (car f) 'module))
+                  (cons (car f) (cons (cadr f) (xar-st-vis-without-exports (cddr f)))) f))))
+
+;; Select all non-policy source comments, retaining duplicates and the target's original ordering.
+(def- xar-st-vis-decl-comments (out lang)
+  (xar-filter (xar-st-vis-comments out lang)
+    (lambda (s) (not (or (xar-str-contains-p s "Alien: (module ") (xar-str-contains-p s "Alien: (export "))))))
+
+;; Execute both CLI modes on a real library file, and compare every non-policy source comment to
+;; an independently rendered original-head baseline. No optional tools or golden fixtures are needed.
+(def- xar-st-vis-library-one (file lang exe) -> bool (!io !fs !exec)
+  (let* ((src (read-file file)) (p (xar-parse-lisp src))
+         (ann (sys-exec (list exe "--lang" lang "--annotate" file) ""))
+         (plain (sys-exec (list exe "--lang" lang file) ""))
+         (baseforms (xar-st-vis-without-exports (cdr p))))
+    (bind (base _nf _nt _nl _lines)
+        (xar-render-program-with-cases baseforms lang t (xar-scan-decl-cases src) (map))
+      (let ((ok (and (car p) (fx= (car ann) 0) (fx= (car plain) 0)
+                     (equal (xar-st-vis-decl-comments (cadr ann) lang) (xar-st-vis-decl-comments base lang))
+                     (null (xar-st-vis-comments (cadr plain) lang)))))
+        (xar-st-report (cat "def-export-library-" lang "-" file) ok
+          (cat "annotate rc=" (str (car ann)) "; plain rc=" (str (car plain)) "; original-head comments match"))))))
+
+;; Run every real-library/target pair even if an earlier pair fails.
+(def- xar-st-vis-libraries (files langs all-langs exe td ok) -> bool (!io !fs !exec)
+  (cond ((null files) ok)
+        ((null langs) (xar-st-vis-libraries (cdr files) all-langs all-langs exe td ok))
+        ((not (xar-regular-file-p (car files)))
+         (progn
+           (xar-skip (car files) "def-export-library" (cat td "/x"))
+           (xar-st-vis-libraries (cdr files) all-langs all-langs exe td ok)))
+        (t (let ((one (xar-st-vis-library-one (car files) (car langs) exe)))
+             (xar-st-vis-libraries files (cdr langs) all-langs exe td (and ok one))))))
+
+;; Discard only blank lines and export-clause comments for independent declaration comparisons.
+(def- xar-st-vis-policy-lines (out)
+  (xar-filter (xar-st-vis-lines out 0 nil)
+    (lambda (s) (not (or (equal s "") (string-eq-at s 0 "# export:")
+                        (string-eq-at s 0 "// export:"))))))
+
+;; Trait in t, impl in m: both the impl member and the trait forwarder must stay public.
+(def- xar-st-vis-members-src () -> str
+  (cat "(module t (export Show) (trait (Show a) (def show ((x a)) -> str)))"
+       " (module m (export f) (import t)"
+       " (impl (Show i64) (def show ((x i64)) -> str (str x))) (def f (x) x))"))
+
+;; Compare actual target declarations with a no-policy source, not the policy predicate under test.
+(def- xar-st-vis-members-p (lang) -> bool
+  (let* ((src (xar-st-vis-members-src)) (forms (cdr (xar-parse-lisp src)))
+         (out (xar-st-vis-render src lang nil)))
+    (bind (base _nf _nt _nl _lines)
+        (xar-render-program-with-cases (xar-st-vis-without-exports forms) lang nil (map) (map))
+      (and (equal (xar-st-vis-policy-lines out) (xar-st-vis-policy-lines base))
+           (if (equal lang "erl")
+             (xar-str-contains-p out "-export([m__t_show_i64_show/1, t__show/1, m__f/1]).") t)))))
+
+;; Neither an export-less child nor a child with its own clause may inherit the parent's policy.
+(def- xar-st-vis-nested-p (lang) -> bool
+  (let* ((body (cat "(def f () 1) (module n (def g () 2) (def- h () 3))"
+                    " (module q (export g) (def f () 4) (def- g () 5))"))
+         (out (xar-st-vis-render (cat "(module m (export f) " body ")") lang nil))
+         (base (xar-st-vis-render (cat "(module m " body ")") lang nil)))
+    (equal (xar-st-vis-policy-lines out) (xar-st-vis-policy-lines base))))
+
+;; Check the rendered unexported macro in an explicit-export module, including private keywords.
+(def- xar-st-vis-macro-p (lang) -> bool
+  (let* ((body "(def f () 1) (defmacro mac (x) x)")
+         (out (xar-st-vis-render (cat "(module m (export f) " body ")") lang nil))
+         (base (xar-st-vis-render (cat "(module m " body ")") lang nil)))
+    (equal (xar-st-vis-policy-lines out) (xar-st-vis-policy-lines base))))
+
+;; The policy key is an integer, never a source-name string. Bare -1 reads as a number; escaped -1
+;; reads as a symbol but its prescan key is the string "-1", distinct even after case folding.
+(def- xar-st-vis-key-p () -> bool
+  (let* ((p (xar-parse-lisp "(struct -1 (a i64)) (struct |-1| (a i64))"))
+         (forms (cdr p)) (bare (cadr (car forms))) (escaped (cadr (cadr forms)))
+         (st (xar-def-scope-stbl (put (put (map) "__def_exports" '("a")) "-1" '("a"))
+               (cdr (xar-parse-lisp "(export f)")))))
+    (and (car p) (not (symbolp bare)) (symbolp escaped) (equal (str escaped) "-1")
+         (not (equal (str escaped) -1)) (equal (get st "__def_exports") '("a"))
+         (equal (get st "-1") '("a")) (has (get st -1) "f"))))
+
+;; Verify the field binding is present in the real match, not only the struct declaration.
+(def- xar-st-vis-field-p (out lang) -> bool
+  (cond ((equal lang "py") (xar-str-contains-p out "DefExports(a):"))
+          ((equal lang "js") (xar-str-contains-p out "const a = __xar_m.a;"))
+          ((equal lang "ts") (xar-str-contains-p out "const a = __xar_m.a;"))
+          ((equal lang "rust") (xar-str-contains-p out "DefExports { a } =>"))
+          ((equal lang "go") (xar-str-contains-p out "a :="))
+          ((equal lang "erl") (xar-str-contains-p out "{a = A} -> A;"))
+          ((equal lang "cpp") (xar-str-contains-p out "const auto a = xar_v->a;"))
+          ((equal lang "swift") (xar-str-contains-p out "let a = __match.a"))
+          (t (xar-str-contains-p out "val a = x.a"))))
+
+;; CLI calls catch a renderer failure per language, so a collision cannot abort the nine-target loop.
+(def- xar-st-vis-collision-one (lang exe td) -> bool (!io !fs !exec)
+  (let* ((top (sys-exec (list exe "--lang" lang (cat td "/collision-top.aln")) ""))
+         (mod (sys-exec (list exe "--lang" lang (cat td "/collision-mod.aln")) ""))
+         (match-out (sys-exec (list exe "--lang" lang (cat td "/collision-match.aln")) ""))
+         (a (xar-st-report (cat "def-export-collision-top-" lang) (fx= (car top) 0) "user struct __def_exports renders without Expected map"))
+         (b (xar-st-report (cat "def-export-collision-mod-" lang)
+              (and (fx= (car mod) 0) (xar-st-vis-field-p (cadr mod) lang))
+              "module struct __def_exports and match retain the field a binding"))
+         (c (xar-st-report (cat "def-export-collision-bind-" lang)
+              (and (fx= (car match-out) 0) (xar-st-vis-field-p (cadr match-out) lang))
+              "module match retains the struct field a binding")))
+    (and a b c)))
+
+;; Exercise both struct scopes and a top-level struct used by an explicit-export module.
+(def- xar-st-vis-collisions (langs exe td ok) -> bool (!io !fs !exec)
+  (if (null langs) ok
+    (let ((one (xar-st-vis-collision-one (car langs) exe td)))
+      (xar-st-vis-collisions (cdr langs) exe td (and ok one)))))
+
+;; Real library impl exports are asserted byte-for-byte, not merely by counting functions.
+(def- xar-st-vis-num-cast (exe td) -> bool (!io !fs !exec)
+  (if (not (or (xar-regular-file-p "lib/ml/num_cast.aln")
+               (xar-regular-file-p (cat (sub exe 0 (xar-last-slash-loop exe 0 (len exe) -1)) "/../lib/ml/num_cast.aln"))))
+    (progn (xar-skip "lib/ml/num_cast.aln" "def-export-library" (cat td "/x")) t)
+  (let* ((rel "lib/ml/num_cast.aln")
+         (sl (xar-last-slash-loop exe 0 (len exe) -1))
+         (file (if (xar-regular-file-p rel) rel (cat (sub exe 0 sl) "/../" rel)))
+         (r (sys-exec (list exe "--lang" "erl" file) "")))
+    (xar-st-report "def-export-num-cast-erl"
+      (and (fx= (car r) 0)
+           (xar-str-contains-p (cadr r)
+             (cat "-export([cast_vec_f32vec_f64vec/1, cast_vec_f64vec_f32vec/1, "
+                  "cast_vec_i32vec_i64vec/1, cast_vec_i64vec_i32vec/1, cast_vec_i64vec_f64vec/1]).")))
+      "all five impl members remain exported"))))
+
+;; Visibility and real-library CLI regressions are wired into the existing self-test worker pool.
+(def- xar-st-def-export (td) -> bool (!io !fs !exec)
+  (let* ((langs (list "py" "js" "ts" "rust" "go" "erl" "cpp" "swift" "kotlin"))
+         (argv0 (car (sys-argv)))
+         (exe (if (and (stringp argv0) (fx>= (string-find argv0 "/" 0) 0)) argv0 "/proc/self/exe"))
+         (_top (write-file (cat td "/collision-top.aln") "(struct __def_exports (a i64)) (def f () 1)"))
+         (_mod (write-file (cat td "/collision-mod.aln")
+                 (cat "(module m (export f) (struct __def_exports (a i64))"
+                      " (def f ((x __def_exports)) (match x ((__def_exports a) a) (_ 99))))")))
+         (_match (write-file (cat td "/collision-match.aln")
+                   (cat "(struct __def_exports (a i64)) (module m (export f)"
+                        " (def f ((x __def_exports)) (match x ((__def_exports a) a) (_ 99))))")))
+         (a (xar-st-vis-langs langs t))
+         (b (xar-st-report "def-export-scope" (xar-st-vis-scope-p) "nested policies, quoted data, generics/contracts, trait/impl declarations"))
+         (c (xar-st-report "def-export-source-views" (xar-st-vis-source-p) "compact and Alien-H retain source visibility"))
+         (d (xar-st-vis-libraries (list "lib/browser/limits.aln" "lib/browser/sec_url.aln"
+                  "lib/document_mods/html5.aln" "lib/document_mods/svg.aln" "lib/graphics_mods/raster_path.aln") langs langs exe td t))
+         (e (xar-st-report "def-export-key" (xar-st-vis-key-p) "dedicated non-string key is unreachable by source names"))
+         (f (xar-st-vis-collisions langs exe td t))
+         (g (xar-st-vis-num-cast exe td)))
+    (and a b c d e f g)))
+
+;; Dispatch one numbered self-test case (1..54) in an isolated temp directory for `--st-case` worker subprocesses.
 ;; Cases 50 and 51 also carry the multi-tool t21c and t21b borrow suites so they run in the worker pool.
 (def xar-st-run-one (idx td) (!io !fs !exec !try)
   (case idx
@@ -1895,6 +2316,7 @@
           (and a b)))
     (52 (xar-st-t18 td))
     (53 (xar-st-alien-h td))
+    (54 (xar-st-def-export td))
     (else nil)))
 
 ;; Actor worker loop that executes assigned self-test case indices in isolated `--st-case` subprocesses and reports exit status and output to the coordinator.
@@ -1989,7 +2411,7 @@
     ((fx= nskip 0) "ALL PASSED")
     (t (cat "PASSED WITH " (str nskip) (if (fx= nskip 1) " SKIP" " SKIPS")))))
 
-;; Orchestrate all 53 `--self-test` pool cases on 6 `--st-case` workers, merge the root and per-case skip logs,
+;; Orchestrate all 54 `--self-test` pool cases on 6 `--st-case` workers, merge the root and per-case skip logs,
 ;; print the summary and elapsed time, clean up the temp dir, and return exit code 0 (no failures) or 1.
 (def xar-run-self-test () (!io !fs !exec !actors !try)
   (let ((td (xar-make-temp-dir)))
@@ -2004,11 +2426,11 @@
              (self-exe (if (and (stringp argv0) (fx>= (string-find argv0 "/" 0) 0)) argv0 "/proc/self/exe"))
              ;; LPT order: the multi-tool suites (52 t18, 51 kotlin+t18c, 50 swift+t21c, 15 float-literals) first,
              ;; then node+py tests, then instant tests
-             (order (list 52 51 50 15 46 49 45 41 40 42 43 44 38 39 37 35 36 48 47 32 33 34 6 10 12 16 21 22 28 29 30 31 3 2 20 14 8 9 4 19 1 7 13 17 18 23 24 25 26 27 5 11 53))
+             (order (list 52 51 50 15 46 49 45 41 40 42 43 44 38 39 37 35 36 48 47 32 33 34 6 10 12 16 21 22 28 29 30 31 3 2 20 14 8 9 4 19 1 7 13 17 18 23 24 25 26 27 5 11 53 54))
              (pids (xar-st-spawn-workers (self) self-exe td 6 nil)))
         (bind (rem pend active) (xar-st-dispatch-init pids order 0 (map))
           (let ((rmap (xar-st-pool-loop rem pend 6 (map) active)))
-            (bind (all-ok nskip0) (xar-st-collect 1 53 td rmap t 0)
+            (bind (all-ok nskip0) (xar-st-collect 1 54 td rmap t 0)
               (let ((ms (xar-format-ms (- (sys-time-ns) t0)))
                     (nskip (fx+ nskip0 (xar-skip-count td))))
                 (print (cat "SUMMARY: " (if all-ok "all checks PASS" "FAIL present")

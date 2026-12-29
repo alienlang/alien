@@ -1180,14 +1180,14 @@
            (and (eq (car f) 'defmacro) (symbolp (cadr f))))))
 
 ;; Extract the raw name and kind tag of a `def`/`defmacro` form, or `nil`.
-(def xar-cpp-fn-form-info (f)
+(def xar-cpp-fn-form-info (f stbl)
   (if (not (xar-cpp-is-fn-or-macro-p f))
     (values nil nil)
     (let ((hn (car f)))
       (if (eq hn 'defmacro)
         (values (str (cadr f)) "macro")
         (bind (_fsym fraw _tps) (xar-split-fn-hdr (cadr f))
-          (values fraw (if (or (eq hn 'def-) (eq hn 'defun-local)) "local" "pub")))))))
+          (values fraw (if (xar-def-local-p f stbl) "local" "pub")))))))
 
 ;; Emit `struct Name;` forward declarations for surviving structs in `forms` right before function prototypes.
 (def xar-cpp-collect-struct-fwds-loop (forms idx last-ty env stbl acc)
@@ -1221,7 +1221,7 @@
                            (or (eq (car f) 'export) (eq (car f) 'import))))
            (kw (xar-env-kw env))
            (cm (xar-env-curmod env)))
-      (bind (fraw ktag) (xar-cpp-fn-form-info f)
+      (bind (fraw ktag) (xar-cpp-fn-form-info f stbl)
         (let* ((cn (if (null fraw) nil (xar-cpp-fn-name-for fraw cm kw)))
                (is-surv (if (null fraw) t (equal (get last-val cn) idx)))
                (needs-fwd (and (not (null fraw)) is-surv (has seen-refs fraw)))
@@ -1595,7 +1595,7 @@
               (flen (xar-proper-list-len f)))
           (cond
             ((xar-cpp-is-fn-or-macro-p f)
-             (bind (fraw _kt) (xar-cpp-fn-form-info f)
+             (bind (fraw _kt) (xar-cpp-fn-form-info f stbl)
                (let ((cn (xar-cpp-fn-name-for fraw cm kw)))
                  (xar-cpp-scope-last-defs rem (fx+ idx 1) env stbl (put last-val cn idx) last-ty all-tys (put raw-vals fraw t)))))
             ((and (equal hn "defvar") (fx>= flen 2) (symbolp (cadr f)))
@@ -1620,7 +1620,7 @@
           (rem (cdr forms)))
       (cond
         ((xar-cpp-is-fn-or-macro-p f)
-         (bind (fraw _kt) (xar-cpp-fn-form-info f)
+         (bind (fraw _kt) (xar-cpp-fn-form-info f nil)
            (xar-cpp-mod-local-vals rem (put acc fraw t))))
         ((and (pairp f) (symbolp (car f)) (eq (car f) 'defvar) (pairp (cdr f)) (symbolp (cadr f)))
          (xar-cpp-mod-local-vals rem (put acc (str (cadr f)) t)))
@@ -1791,7 +1791,8 @@
 
 ;; Render the Pass 1 (type/import/export) half of a split `(module ...)` and return saved state for its Pass 2 half.
 (def xar-cpp-render-module-p1 (form env stbl annotate docmap doc-pfx)
-  (let* ((mname (str (cadr form)))
+  (let* ((stbl (xar-def-scope-stbl stbl (cddr form)))
+         (mname (str (cadr form)))
          (mlow (string-downcase mname))
          (kw (xar-env-kw env))
          (ns (xar-cpp-fmt-mod-path mname kw))
@@ -1947,7 +1948,7 @@
     (let ((f (car body))
           (kw (xar-env-kw menv))
           (cm (xar-env-curmod menv)))
-      (bind (fraw ktag) (xar-cpp-fn-form-info f)
+      (bind (fraw ktag) (xar-cpp-fn-form-info f stbl)
         (let* ((is-surv (and (not (null fraw)) (equal (get last-val (xar-cpp-fn-name-for fraw cm kw)) idx)))
                (proto (if (and is-surv (has want-refs fraw))
                         (xar-cpp-render-defun-proto f ktag menv stbl)
@@ -1967,7 +1968,8 @@
                (body (at st 1))
                (menv1 (at st 2))
                (mlast-val (at st 3))
-               (protos (xar-cpp-collect-mod-needed-protos body 0 mlast-val want-refs menv1 stbl nil))
+               (protos (xar-cpp-collect-mod-needed-protos body 0 mlast-val want-refs menv1
+                         (xar-def-scope-stbl stbl body) nil))
                (blk (if (fx= (len protos) 0)
                       ""
                       (cat "namespace " ns " {\n" protos "}  // namespace " ns "\n\n")))
@@ -1982,6 +1984,7 @@
 (def xar-cpp-render-module-p2 (mstate stbl annotate docmap)
   (let* ((ns (at mstate 0))
          (body (at mstate 1))
+         (stbl (xar-def-scope-stbl stbl body))
          (menv1 (at mstate 2))
          (mlast-val (at mstate 3))
          (mp2 (at mstate 4))
@@ -2016,7 +2019,7 @@
            (xar-cpp-render-pass2 rem last-val split-states stbl annotate env docmap doc-pfx
              (cons code (cons doc (cons ann acc))))))
         ((xar-cpp-is-fn-or-macro-p f)
-         (bind (fraw ktag) (xar-cpp-fn-form-info f)
+         (bind (fraw ktag) (xar-cpp-fn-form-info f stbl)
            (let ((cn (xar-cpp-fn-name-for fraw cm kw)))
              (if (not (equal (get last-val cn) idx))
                (xar-cpp-render-pass2 rem last-val split-states stbl annotate env docmap doc-pfx acc)
@@ -2082,7 +2085,8 @@
 
 ;; Render a `(module ...)` block as a C++20 `namespace mod::path { ... }  // namespace mod::path` block.
 (def xar-cpp-render-module-env (form env stbl annotate docmap doc-pfx)
-  (let* ((mname (str (cadr form)))
+  (let* ((stbl (xar-def-scope-stbl stbl (cddr form)))
+         (mname (str (cadr form)))
          (mlow (string-downcase mname))
          (kw (xar-env-kw env))
          (ns (xar-cpp-fmt-mod-path mname kw))

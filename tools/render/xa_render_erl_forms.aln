@@ -541,7 +541,7 @@
                            (xar-fn-hdr-p (cadr f)))
                       (and (equal hn "defmacro") (symbolp (cadr f)))))
              (let ((code (xar-erl-render-defun f
-                           (xar-str-eq2 hn "def-" "defun-local")
+                           (xar-def-local-p f stbl)
                            (equal hn "defmacro")
                            env stbl doc annotate)))
                (xar-erl-render-forms-loop rem env stbl docs doc-pfx pos-pfx nidx annotate rec-acc type-acc (cons code fn-acc) top-acc)))
@@ -603,7 +603,7 @@
                     (mhdr (cat doc "% module " (xar-sanitize-comment mraw nil) "\n\n"))
                     (menv (xar-erl-env-with-mod env mlow (map) (map))))
                (bind (r1 t1 f1 top1)
-                   (xar-erl-render-forms-loop (cddr f) menv stbl docs cpfx pcpfx 0 annotate
+                   (xar-erl-render-forms-loop (cddr f) menv (xar-def-scope-stbl stbl (cddr f)) docs cpfx pcpfx 0 annotate
                      rec-acc type-acc (cons mhdr fn-acc) top-acc)
                  (xar-erl-render-forms-loop rem env stbl docs doc-pfx pos-pfx nidx annotate r1 t1 f1 top1))))
             (t
