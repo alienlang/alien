@@ -42,7 +42,7 @@
 
 ;; Exported token span lookup: returns packed ((blob_off + toff) | (tlen << 32)) or -1 on bad arg.
 (def ampk_tok_e9_token_span ((ctx (slice u8)) (sec (slice u8)) (token i64)) -> i64
-  (if (or (slice-null? sec) (< (len ctx) (sizeof TokCtx)) (< token 0) (< (len sec) 8)) (return -1))
+  (if (or (slice-null? sec) (slice-null? ctx) (< (len ctx) (sizeof TokCtx)) (< token 0) (< (len sec) 8)) (return -1))
   (if (u>= token (field-get TokCtx vocab ctx 0)) (return -1))
   (let ((te i64 (+ (field-get TokCtx tok_tab_off ctx 0) (* token 12)))
         (blob-off i64 (field-get TokCtx blob_off ctx 0)))
@@ -185,7 +185,7 @@
                            (rank_bmp (slice u8 mut)) (trie_mem (slice u8 mut))
                            (ctx (slice u8 mut))) -> i64
   (if (or (slice-null? sec) (< (len sec) 32)) (return 1))
-  (if (or (slice-null? meta) (< (len meta) 512) (< (len ctx) (sizeof TokCtx)))
+  (if (or (slice-null? meta) (slice-null? ctx) (< (len meta) 512) (< (len ctx) (sizeof TokCtx)))
     (return 2))
   (slice-sub byte-tok ctx (offsetof TokCtx byte_tok) 1024)
   (let ((fam i64 (load-u32 sec 0))
@@ -330,7 +330,7 @@
 ;; Exported in-place bounded-stack MSD radix vocab index builder. Stores and returns n >= 0, or returns -1 if skipped.
 (def ampk_tok_e9_build_vocab_idx ((sec (slice u8)) (ctx (slice u8 mut))
                                   (buf (slice u8 mut)) (stk (slice u8 mut))) -> i64
-  (if (< (len ctx) (sizeof TokCtx)) (return -1))
+  (if (or (slice-null? ctx) (< (len ctx) (sizeof TokCtx))) (return -1))
   (field-put! TokCtx vocab_idx_len ctx 0 0)
   (if (or (slice-null? sec) (slice-null? buf) (< (len sec) 12) (< (len buf) 4) (< (len stk) 384))
     (return -1))

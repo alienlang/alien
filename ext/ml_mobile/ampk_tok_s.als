@@ -26,7 +26,7 @@
 ;; Bit 0 of flags matches all special tokens. User-defined ones always match.
 (def ampk_tok_s_encode ((ctx (slice u8)) (sec (slice u8)) (trie (slice u8)) (vidx (slice u8))
                         (scratch (slice u8 mut)) (text (slice u8)) (out (slice u8 mut)) (flags i64)) -> i64
-  (if (or (< (len ctx) (sizeof TokCtx)) (u> (len text) 65536)) (return -1))
+  (if (or (slice-null? ctx) (< (len ctx) (sizeof TokCtx)) (u> (len text) 65536)) (return -1))
   (let* ((cap i64 (shr (len out) 2)) (end i64 (len text)) (wo i64 (if (< cap end) 0 1))
          (parse i64 (if (= (field-get TokCtx specials ctx 0) 0) 0 (bit-and flags 1)))
          (scan i64 (bit-or parse (field-get TokCtx has_user_defined ctx 0))))
