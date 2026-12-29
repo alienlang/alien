@@ -17,6 +17,10 @@
 (def combined-out (res)
   (cat (at res 1) (at res 2)))
 
+;; True for root, who can read files and folders of any mode.
+(def- root-user-p () -> bool !exec
+  (fx= (at (sh/exec-cmd (list "/bin/sh" "-c" "[ \"$(id -u)\" -eq 0 ]") "") 0) 0))
+
 ;; Print [PASS] or [FAIL] for one named check and accumulate the running failure count.
 (def chk (ok label fail) !io
   (if ok
@@ -2725,7 +2729,7 @@
          ;; An empty subdir is invisible to `find ! -type d`, so a chmod 000 one isolates find traversal failure; it is
          ;; restored (chmod 755) and removed right after, and skipped as root (root bypasses directory permissions).
          (locked (sh/path-join d0 "docs/assets/locked"))
-         (root-p (fx= (at (sh/exec-cmd (list "/bin/sh" "-c" "[ \"$(id -u)\" -eq 0 ]") "") 0) 0))
+         (root-p (root-user-p))
          (empty-ok (progn (sh/mkdir-p locked) (fresh-root-exact-p d0 ubd-want)))
          (neg-locked (if root-p nil
                        (progn (sh/exec-cmd (list "chmod" "000" locked) "")
@@ -3270,14 +3274,21 @@
          (r-fifo-shard (hyg-tv-swap repo cmd env-base p "mkfifo \"$1\""))
          (r-sym-pin (hyg-tv-swap repo cmd env-base pr "ln -s \"$2\" \"$1\""))
          (r-sym-dir (hyg-tv-swap repo cmd env-base pd "ln -s \"$2\" \"$1\""))
-         (r-unr-pin (hyg-tv-mode repo cmd env-base pr "000" "644"))
-         (r-unr-shard (hyg-tv-mode repo cmd env-base p "000" "644"))
-         (r-unr-dir (hyg-tv-mode repo cmd env-base pd "000" "755"))
+         (root-p (root-user-p))
+         (r-unr-pin (if root-p nil (hyg-tv-mode repo cmd env-base pr "000" "644")))
+         (r-unr-shard (if root-p nil (hyg-tv-mode repo cmd env-base p "000" "644")))
+         (r-unr-dir (if root-p nil (hyg-tv-mode repo cmd env-base pd "000" "755")))
          (r-sc (hyg-tv-sc-call repo cmd env-base))
          (r-clean (sh/exec-in-dir repo env-base cmd ""))
          (bad-err (at r-bad 2))
          (fault-pos (string-find bad-err (cat "got=" hash) 0))
-         (note-pos (string-find bad-err "needs the review that the TV pins stand for, not only a new hash" 0)))
+         (note-pos (string-find bad-err "needs the review that the TV pins stand for, not only a new hash" 0))
+         (f1 (if root-p
+               (progn (print "[SKIP] TV hygiene unreadable pin file, shard and folder: running as root") fail)
+               (chk (and (fx= (at r-unr-pin 0) 1) (s/contains (at r-unr-pin 2) rel)
+                         (fx= (at r-unr-shard 0) 1) (s/contains (at r-unr-shard 2) core)
+                         (fx= (at r-unr-dir 0) 1) (s/contains (at r-unr-dir 2) dir-rel))
+                    "TV hygiene catches an unreadable pin file, shard and folder" fail))))
     (chk (and (fx= (at r-clean 0) 0)
               (fx= (at r-extra 0) 1) (s/contains (at r-extra 2) "tmpl_extra.aln: shard has no pin")
               (fx= (at r-missing 0) 1) (s/contains (at r-missing 2) "tmpl_core.aln: pin names no file")
@@ -3301,11 +3312,8 @@
               (fx= (at r-fifo-shard 0) 1) (s/contains (at r-fifo-shard 2) "FIFO") (s/contains (at r-fifo-shard 2) core)
               (fx= (at r-sym-pin 0) 1) (s/contains (at r-sym-pin 2) "symlink") (s/contains (at r-sym-pin 2) rel)
               (fx= (at r-sym-dir 0) 1) (s/contains (at r-sym-dir 2) "symlink") (s/contains (at r-sym-dir 2) dir-rel)
-              (fx= (at r-unr-pin 0) 1) (s/contains (at r-unr-pin 2) rel)
-              (fx= (at r-unr-shard 0) 1) (s/contains (at r-unr-shard 2) core)
-              (fx= (at r-unr-dir 0) 1) (s/contains (at r-unr-dir 2) dir-rel)
               (fx= (at r-sc 0) 1) (s/contains (at r-sc 2) "internal fault controls failed"))
-         "TV hygiene catches pin, def, module, three-way, kind, unreadable and self-check faults; matching tree passes" fail)))
+         "TV hygiene catches pin, def, module, three-way, kind and self-check faults; matching tree passes" f1)))
 
 ;; Append one definition to the copy of the real Makefile, run the gate, and restore the copy.
 (def- hyg-mk-append (repo cmd env-base extra) -> (vec any) (!io !fs !exec !try)
@@ -4086,6 +4094,18 @@
                  (cons "suite path must not contain '..': " (list args (sh/path-join d "../mtci_list/args_test.aln")))))
          "run-mt-ci refuses a malformed list of suites" f6)))
 
+;; Verify that an empty list after `--` is refused although the folder has a suite, and that the same call without that `--`
+;; still searches the folder.
+(def- run-mt-ci-empty-list-checks ((alien-run str) (tdir str) (env-base (list (pair str str))) (fail i64)) -> i64 (!io !fs !exec)
+  (let* ((d (sh/path-join tdir "mtci_empty")) (_m (sh/mkdir-p d))
+         (one (mt-ci-put-suite d "one_test.aln" "(def xa-cli-main () -> i64 0)"))
+         (cmd (list alien-run "--lib-dir" "lib" "tools/scripts/run-mt-ci.aln" "--" "--dir" d "--jobs" "1" "--verbose"))
+         (r-search (sh/exec-env env-base cmd ""))
+         (r-empty (sh/exec-env env-base (append cmd (list "--")) "")))
+    (chk (and (fx= (at r-search 0) 0) (s/contains (at r-search 1) (cat "[PASS] " one " ")) (s/contains (at r-search 1) "PASS=1 FAIL=0")
+              (fx= (at r-empty 0) 2) (equal (at r-empty 1) "") (s/contains (at r-empty 2) "the list of suites after -- is empty"))
+         "run-mt-ci refuses an empty list of suites and searches a folder only without a list" fail)))
+
 ;; Pin the complete Darwin recipe independently of the Makefile: path, unchanged limit and exact suite arguments, in
 ;; dispatch order. The final two entries run serially. This list also creates real fixture files, not symlinked test folders.
 (def- mt-ci-recipe () -> (list (tuple str i64 (list str)))
@@ -4134,8 +4154,8 @@
 (def- mt-ci-recipe-order ((xs (list (tuple str i64 (list str))))) -> str
   (if (null xs) "" (cat (sh/basename (at (car xs) 0)) "\n" (mt-ci-recipe-order (cdr xs)))))
 
-;; Exercise the search for a timer with a private copy of sh whose system-folder probe does not see `timeout`, a home without
-;; tools and a PATH of one folder. No production test hook is needed, and the checked runner, paths and children are real.
+;; Exercise the search for a timer with a private copy of sh whose system-folder probe sees no `timeout` or `gtimeout`, a home
+;; without tools and a PATH of one folder. No production test hook is needed, and the checked runner, paths and children are real.
 (def- run-mt-ci-timer-checks ((alien-run str) (tdir str) (env-base (list (pair str str))) (fail i64)) -> i64 (!io !fs !exec)
   (let* ((d (sh/path-join tdir "mtci_timer")) (bin (sh/path-join d "bin")) (timer (sh/path-join bin "timeout"))
          (_m (progn (sh/mkdir-p (sh/path-join d "lib")) (sh/mkdir-p bin) (sh/chmod "755" d) (sh/chmod "755" bin)))
@@ -4143,7 +4163,7 @@
          (src (read-file "lib/sh.aln"))
          (one (mt-ci-put-suite d "one_test.aln" "(def xa-cli-main () -> i64 !io (progn (print (cat \"CHILD_STARTED=\" (string-join (cdr (sys-argv)) \",\") \";\")) 0))"))
          (slow (mt-ci-put-suite d "slow_test.aln" "(def xa-cli-main () -> i64 !exec (progn (sys-exec (list \"sleep\" \"60\") \"\") 0))"))
-         (_w (write-file (sh/path-join d "lib/sh.aln") (s/replace-all src needle (cat "\"[ \\\"$1\\\" != timeout ]||exit 1;" (sub needle 1 (len needle))))))
+         (_w (write-file (sh/path-join d "lib/sh.aln") (s/replace-all src needle (cat "\"case \\\"$1\\\" in timeout|gtimeout)exit 1;;esac;" (sub needle 1 (len needle))))))
          (env (append env-base (list (cons "HOME" d) (cons "PATH" bin))))
          (cmd (list alien-run "--lib-dir" (sh/path-join d "lib") "--lib-dir" "lib" "tools/scripts/run-mt-ci.aln" "--" "--verbose" "--"
                     "77s" one "--one" "2s" slow))
@@ -4346,7 +4366,8 @@
                     (s/contains (at r-stat 1) "4/4 suites")
                     (and (not (fx= (at r-stat 0) 0)) (s/contains (combined-out r-stat) "cannot stat")))
                   "run-mt-ci fails on a folder whose entries cannot be classified" f4))
-         (f5l (run-mt-ci-list-checks alien-run tdir env-base (run-mt-ci-topic-check alien-run tdir env-base f5)))
+         (f5l (run-mt-ci-empty-list-checks alien-run tdir env-base
+                (run-mt-ci-list-checks alien-run tdir env-base (run-mt-ci-topic-check alien-run tdir env-base f5))))
          (f6 (run-mt-make-jobs-checks tdir env-base
                (run-mt-ci-file-id-checks alien-run tdir env-base
                  (run-mt-ci-timer-checks alien-run tdir env-base (run-mt-ci-stub-checks tdir env-base f5l))))))

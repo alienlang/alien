@@ -460,11 +460,11 @@
   (let ((a (cdr (sys-argv))))
     (if (and (not (null a)) (equal (car a) "--")) (cdr a) a)))
 
-;; Split words at the first `--` into (options . listed-words).
+;; Split words at the first `--` into (options . rest). The rest starts with that `--`, so nil means that there is none.
 (def- split-words ((ws (list str)) (acc (list str))) -> (pair (list str) (list str))
   (cond
     ((null ws) (cons (reverse acc) nil))
-    ((equal (car ws) "--") (cons (reverse acc) (cdr ws)))
+    ((equal (car ws) "--") (cons (reverse acc) ws))
     (t (split-words (cdr ws) (cons (car ws) acc)))))
 
 ;; CLI entry point for parallel multi-target CI execution.
@@ -480,7 +480,9 @@
              (tsecs (get opts "timeout"))
              (sh-pair (parse-shard-spec (get opts "shard")))
              (listed (cond ((null (cdr args)) (cons "" nil))
-                           ((<= tsecs (max-secs)) (parse-listed (cdr args) tsecs nil (make-map) nil))
+                           ;; A caller whose list comes out empty must not get a search of --dir instead.
+                           ((null (cddr args)) (cons "the list of suites after -- is empty" nil))
+                           ((<= tsecs (max-secs)) (parse-listed (cddr args) tsecs nil (make-map) nil))
                            (t (cons "--timeout is too large" nil)))))
         (cond
           ((not (null (get-or opts "_pos" nil)))
