@@ -1,0 +1,88 @@
+;;; Exercise job timing, queue keys, and reader cache generations.
+(import mvc.repo_fast :as repo)
+(import str :as s)
+
+;; Print the full lease diagnostic, or an empty field when accepted.
+(def- lease ((name str) (now i64) (duration i64) (limit i64)) -> any !io
+  (print (cat name "=" (or (repo/job-lease-error now duration limit) ""))))
+
+;; Keep the clock, duration, and supplied maximum independent at each boundary.
+(def- leases () -> any !io
+  (let ((last 1152921504606846975))
+    (progn
+      (lease "duration-negative" 37 -1 19)
+      (lease "duration-zero" 37 0 19)
+      (lease "duration-min" 37 1 19)
+      (lease "duration-min-plus" 37 2 19)
+      (lease "duration-max-minus" 37 18 19)
+      (lease "duration-max" 37 19 19)
+      (lease "duration-max-plus" 37 20 19)
+      (lease "duration-far-above" 37 21 19)
+      (lease "clock-negative" -1 7 19)
+      (lease "clock-zero" 0 7 19)
+      (lease "clock-positive" 1 7 19)
+      (lease "sum-below" (fx- last 8) 7 19)
+      (lease "sum-at" (fx- last 8) 8 19)
+      (lease "sum-above" (fx- last 8) 9 19)
+      (lease "sum-far-above" (fx- last 8) 10 19)
+      (lease "duration-error-first" -1 0 19)
+      (lease "wide-max" 37 1099511627776 1099511627776)
+      (lease "wide-max-plus" 37 1099511627777 1099511627776))))
+
+;; Emit decimal values for deadline and retry calculations.
+(def- integer-row ((name str) (n i64)) -> any !io
+  (print (cat name "=" (str n))))
+
+;; Sample deadline saturation and the backoff fallback, doubling and cap.
+(def- timing () -> any !io
+  (let ((clock 1152921504606846964))
+    (progn
+      (integer-row "deadline-below" (repo/job-deadline-ms clock 10))
+      (integer-row "deadline-at" (repo/job-deadline-ms clock 11))
+      (integer-row "deadline-above" (repo/job-deadline-ms clock 12))
+      (integer-row "deadline-negative-clock" (repo/job-deadline-ms -7 13))
+      (integer-row "backoff-default-negative" (repo/job-backoff-ms -1 3))
+      (integer-row "backoff-default-zero" (repo/job-backoff-ms 0 3))
+      (integer-row "backoff-min" (repo/job-backoff-ms 1 3))
+      (integer-row "backoff-min-plus" (repo/job-backoff-ms 2 3))
+      (integer-row "backoff-attempt-zero" (repo/job-backoff-ms 17 0))
+      (integer-row "backoff-double" (repo/job-backoff-ms 17 4))
+      (integer-row "backoff-below-cap" (repo/job-backoff-ms 37499 3))
+      (integer-row "backoff-at-cap" (repo/job-backoff-ms 37500 3))
+      (integer-row "backoff-above-cap" (repo/job-backoff-ms 37501 3))
+      (integer-row "backoff-high-attempt" (repo/job-backoff-ms 17 20)))))
+
+;; Encode each chunk without combining adjacent bytes.
+(def- hex-chunks ((chunks (list str)) (acc (list str))) -> (list str)
+  (if (null chunks) (reverse acc)
+    (hex-chunks (cdr chunks) (cons (s/bytes-to-hex (car chunks)) acc))))
+
+;; Preserve chunk boundaries and actual bytes, including an empty chunk list on a miss.
+(def- chunks-row ((name str) (chunks (? (list str)))) -> any !io
+  (print (cat name "=" (if (null chunks) "miss" (string-join (hex-chunks chunks nil) ",")))))
+
+;; Probe key ordering and generation changes with distinct stored byte sequences.
+(def- cache-and-keys () -> any !io
+  (let* ((source "A0!b1?C2.d3:E4")
+         (key (repo/read-cache-key-get 13 29))
+         (other (repo/read-cache-key-get 29 13))
+         (chunks (repo/read-cache-slice-chunks source 5 17))
+         (c0 (repo/read-cache-empty 43))
+         (c1 (repo/read-cache-put c0 43 key chunks (len source)))
+         (c2 (repo/read-cache-put c1 43 other (list "re" "PLY") (len "rePLY"))))
+    (progn
+      (print (cat "queue-negative=" (repo/job-q-key "queue-A" -9)))
+      (print (cat "queue-time=" (repo/job-q-key "queue-A" 92731)))
+      (print (cat "queue-largest=" (repo/job-q-key "queue-B" 1152921504606846975)))
+      (chunks-row "slice" chunks)
+      (chunks-row "empty" (repo/read-cache-get c0 43 key))
+      (chunks-row "stored" (repo/read-cache-get c2 43 key))
+      (chunks-row "other-key" (repo/read-cache-get c2 43 other))
+      (chunks-row "unknown-key" (repo/read-cache-get c2 43 (repo/read-cache-key-get 13 30)))
+      (chunks-row "wrong-generation" (repo/read-cache-get c2 44 key))
+      (chunks-row "reset-same" (repo/read-cache-get (repo/read-cache-reset c2 43) 43 key))
+      (chunks-row "reset-next" (repo/read-cache-get (repo/read-cache-reset c2 44) 44 key)))))
+
+;; Emit the job and reader-cache transcript.
+(def xa-cli-main () -> i64 !io
+  (progn (leases) (timing) (cache-and-keys) (print "complete") 0))

@@ -239,6 +239,7 @@
     "win64_exec_wire_gpu_math_parity_test.aln"
     "win64_vault_pq_v2_access_parity_test.aln"
     "win64_cidr_checked_semver_checked_parity_test.aln"
+    "win64_repo_fast_web_bundle_lex_parity_test.aln"
     "win64_flac_meta_media_geom_parity_test.aln"
     "win64_hex_checked_content_range_checked_parity_test.aln"
     "win64_bzip2_bwt_zstd_fse_parity_test.aln"
