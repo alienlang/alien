@@ -7,6 +7,7 @@
 (import result :as res)
 (import dns_checked :as dc)
 (import dns :as dns)
+(import checked_tables.rows :only (wrong-row wrong-buffer wrong-check all-texts from behind rep same-bytes?))
 
 ;; Convert an Alien byte string to a `u8-vec`.
 (def- str->u8 ((s str)) -> u8-vec
@@ -478,6 +479,184 @@
           (if (fx= mode 3) (fx+ m3 1) m3))
         nil))))
 
+;; Limits and edges. The answers come from RFC 1035, RFC 4034 and RFC 6891 and, where a row says so, from the module's own
+;; rules. The limits on bytes, questions, records and hops are arguments.
+
+;; The answer of dns-read-name for the bytes xs after a 12-byte header, from byte 12 + at-pos: length, next, hops,
+;; error.
+(def- name-after-header ((xs (list i64)) (at-pos i64) (max-hops i64) (ptr bool) (fwd bool)) -> (list i64)
+  (let* ((b (u8-from-list (rep 0 12 xs))) (n (u8-vec-len b)) (r (dc/dns-read-name b (fx+ 12 at-pos) n n max-hops ptr
+      fwd)))
+    (list (dc/dnsnameres-wire-len r) (dc/dnsnameres-next r) (dc/dnsnameres-hops r) (dc/dnsnameres-err r))))
+
+;; A name of three labels of 63 bytes and one of n, before tail.
+(def- long-name ((n i64) (tail (list i64))) -> (list i64)
+  (cons 63 (rep 97 63 (cons 63 (rep 97 63 (cons 63 (rep 97 63 (cons n (rep 97 n (cons 0 tail))))))))))
+
+;; Every field of an OPT answer.
+(def- opt-fields ((r dc/DnsOptRes)) -> (list i64)
+  (list (dc/dnsoptres-udp-size r) (dc/dnsoptres-ext-rcode r) (dc/dnsoptres-version r) (if (dc/dnsoptres-dnssec-ok r) 1
+      0)
+        (dc/dnsoptres-z-flags r) (dc/dnsoptres-n-opts r) (dc/dnsoptres-next r) (dc/dnsoptres-err r)))
+
+;; Every field of a message answer.
+(def- msg-fields ((r dc/DnsMsgScanRes)) -> (list i64)
+  (list (dc/dnsmsgscanres-qd r) (dc/dnsmsgscanres-an r) (dc/dnsmsgscanres-ns r) (dc/dnsmsgscanres-ar r)
+        (dc/dnsmsgscanres-used-name-bytes r) (dc/dnsmsgscanres-opt-count r) (dc/dnsmsgscanres-next r)
+        (dc/dnsmsgscanres-err r)))
+
+;; The answer of dns-validate-rdata for a whole buffer.
+(def- rdata ((rtype i64) (xs (list i64))) -> i64
+  (let* ((b (u8-from-list xs)) (n (u8-vec-len b))) (dc/dns-validate-rdata b rtype 0 n n 5 nil)))
+
+;; Headers with at most 17 bytes and one question.
+(def- edge-headers-with-at-most-17-bytes-and-one-question () -> str
+  (wrong-row
+    (list
+      (vec "a header has 12 bytes" (rep 0 11 nil) -1)
+      (vec "a message over the limit of 17 bytes" (rep 0 18 nil) -2)
+      (vec "the Z bit is reserved" (append (list 0 1 0 64) (rep 0 8 nil)) -3)
+      (vec "RA is no reserved bit" (append (list 0 1 0 128) (rep 0 8 nil)) 12)
+      (vec "AD, CD and the response code are no reserved bits" (append (list 0 1 0 63) (rep 0 8 nil)) 12)
+      (vec "a question takes at least 5 bytes" (append (list 0 1 0 0 0 1) (rep 0 10 nil)) -4)
+      (vec "one shortest question" (append (list 0 1 0 0 0 1) (rep 0 11 nil)) 12))
+    (lambda ((b u8-vec) (s i64)) -> i64 (from s (dc/dnshdrres-next (dc/dns-read-header-checked b s (u8-vec-len b) 17 1 0 t))))))
+
+;; Questions.
+(def- edge-questions () -> str
+  (wrong-row
+    (list
+      (vec "a question without its class" (list 0 0 1) -1)
+      (vec "a class of one byte" (list 0 0 1 0) -1)
+      (vec "the shortest question" (list 0 0 1 0 1) 0)
+      (vec "a name of 255 bytes"
+        (append (list 63)
+          (rep 97 63
+            (append (list 63)
+              (rep 97 63 (append (list 63) (rep 97 63 (append (list 61) (rep 97 61 (list 0 0 1 0 1)))))))))
+        0)
+      (vec "a name of 256 bytes is too long"
+        (append (list 63)
+          (rep 97 63
+            (append (list 63)
+              (rep 97 63 (append (list 63) (rep 97 63 (append (list 62) (rep 97 62 (list 0 0 1 0 1)))))))))
+        -7))
+    (lambda ((b u8-vec) (s i64)) -> i64 (dc/dnsquestionres-err (dc/dns-read-question b s (u8-vec-len b) (u8-vec-len b) 16 nil)))))
+
+;; Whole messages.
+(def- edge-whole-messages () -> str
+  (wrong-buffer
+    (list
+      (vec "a pointer into the header" (list 0 1 1 0 0 1 0 0 0 0 0 0 192 11 0 1 0 1) -4)
+      (vec "a message without a full header" (rep 0 11 nil) -1)
+      (vec "a header and one question" (list 0 1 1 0 0 1 0 0 0 0 0 0 0 0 1 0 1) 0))
+    (lambda ((b u8-vec)) -> i64 (dc/dnsmsgscanres-err (dc/dns-validate-message-default b)))))
+
+;; The remaining edges, one check each.
+(def- edge-checks () -> str
+  (wrong-check
+    (list
+      (cons "a pointer to byte 11 is inside the header"
+        (equal (name-after-header (list 192 11) 0 5 t nil) (list 0 -1 0 -4)))
+      (cons "a pointer to the end of the message"
+        (equal (name-after-header (list 192 14) 0 5 t t) (list 0 -1 0 -4)))
+      (cons "a pointer goes back" (equal (name-after-header (list 192 14 0) 0 5 t nil) (list 0 -1 0 -5)))
+      (cons "no hop is allowed" (equal (name-after-header (list 0 192 12) 1 0 t nil) (list 0 -1 0 -6)))
+      (cons "one hop is allowed" (equal (name-after-header (list 0 192 12) 1 1 t nil) (list 1 15 1 0)))
+      (cons "a pointer to itself, even without a hop left"
+        (equal (name-after-header (list 192 12) 0 0 t t) (list 0 -1 0 -5)))
+      (cons "two pointers in a circle" (equal (name-after-header (list 192 14 192 12) 0 16 t t) (list 0 -1 1 -5)))
+      (cons "four pointers in a circle"
+        (equal (name-after-header (list 192 14 192 16 192 18 192 12) 0 16 t t) (list 0 -1 3 -5)))
+      (cons "a name of 255 bytes behind three pointers"
+        (equal (name-after-header (long-name 61 (list 192 12 193 11 193 13)) 259 5 t nil) (list 255 273 3 0)))
+      (cons "a name of 256 bytes behind three pointers is too long"
+        (equal (name-after-header (long-name 62 (list 192 12 193 12 193 14)) 260 5 t nil) (list 0 -1 3 -7)))
+      (cons "no pointer in an uncompressed name"
+        (equal (name-after-header (list 192 12) 0 16 nil t) (list 0 -1 0 -3)))
+      (cons "a header of 11 bytes is cut off"
+        (and (fx= (dc/dnshdrres-next (dc/dns-read-header (u8-vec-make 11 0) 0 11)) -1)
+             (fx= (dc/dnshdrres-next (dc/dns-read-header (u8-vec-make 12 0) 0 12)) 12)))
+      (cons "a question takes 5 bytes and a record 11"
+        (let ((b (u8-from-list (append (list 0 1 0 0 0 1 0 1) (rep 0 20 nil)))))
+          (and (fx= (dc/dnshdrres-next (dc/dns-read-header-checked b 0 27 100 1 1 t)) -4)
+               (fx= (dc/dnshdrres-next (dc/dns-read-header-checked b 0 28 100 1 1 t)) 12))))
+      (cons "an empty span is no name"
+        (and (not (dc/dns-uncomp-name-valid? (u8-from-list nil) 0 0))
+             (dc/dns-uncomp-name-valid? (u8-from-list (list 0)) 0 1)))
+      (cons "an uncompressed name has at most 255 bytes"
+        (dc/dns-uncomp-name-valid?
+          (u8-from-list
+            (append (list 63)
+              (rep 97 63
+                (append (list 63)
+                  (rep 97 63 (append (list 63) (rep 97 63 (append (list 61) (rep 97 61 (list 0)))))))))) 0 255))
+      (cons "a header fits into 12 bytes"
+        (same-bytes? (dc/dns-write-header (u8-vec-make 12 170) 0 1 256 1 0 0 0) (list 0 1 1 0 0 1 0 0 0 0 0 0) 0))
+      (cons "a header is not written into 11 bytes"
+        (same-bytes? (dc/dns-write-header (u8-vec-make 11 170) 0 1 256 1 0 0 0) (rep 170 11 nil) 0))
+      (cons "type 65536 and an empty name write nothing"
+        (and (same-bytes? (dc/dns-write-question (u8-vec-make 5 170) 0 (u8-from-list (list 0)) 0 1 65536 1)
+               (rep 170 5 nil) 0)
+             (same-bytes? (dc/dns-write-question (u8-vec-make 5 170) 0 (u8-from-list (list 0)) 0 0 1 1)
+               (rep 170 5 nil) 0)))
+      (cons "65536 bytes of data and an empty name write nothing"
+        (and (same-bytes? (dc/dns-write-rr-hdr (u8-vec-make 11 170) 0 (u8-from-list (list 0)) 0 1 1 1 300 65536)
+               (rep 170 11 nil) 0)
+             (same-bytes? (dc/dns-write-rr-hdr (u8-vec-make 11 170) 0 (u8-from-list (list 0)) 0 0 1 1 300 4)
+               (rep 170 11 nil) 0)))
+      (cons "the module writes types up to 65535, the end of 16 bits, whether in use or not"
+        (same-bytes? (dc/dns-write-question (u8-vec-make 5 170) 0 (u8-from-list (list 0)) 0 1 65535 1)
+          (list 0 255 255 0 1) 0))
+      (cons "65535 bytes of data can be announced"
+        (same-bytes? (dc/dns-write-rr-hdr (u8-vec-make 11 170) 0 (u8-from-list (list 0)) 0 1 1 1 300 65535)
+          (list 0 0 1 0 1 0 0 1 44 255 255) 0))
+      (cons "OPT belongs into the additional section"
+        (equal (opt-fields (dc/dns-validate-opt-rr (u8-from-list nil) 1 1232 0 0 0 nil nil))
+          (list 0 0 0 0 0 0 -1 -10)))
+      (cons "the module refuses a second OPT record"
+        (equal (opt-fields (dc/dns-validate-opt-rr (u8-from-list nil) 1 1232 0 0 0 t t))
+          (list 0 0 0 0 0 0 -1 -11)))
+      (cons "one OPT record in the additional section"
+        (let ((r (dc/dns-validate-opt-rr (u8-from-list nil) 1 1232 0 0 0 t nil))) (fx= (dc/dnsoptres-err r) 0)))
+      (cons "an A record has 4 bytes"
+        (and (fx= (rdata 1 (list 192 0 2 1)) 0) (fx< (rdata 1 (list 192 0 2 1 0 0)) 0)))
+      (cons "nothing follows the name of an NS record"
+        (and (fx= (rdata 2 (list 0)) 1) (fx< (rdata 2 (list 0 0)) 0)))
+      (cons "the name of an MX record follows 2 bytes" (fx= (rdata 15 (list 0 10 0)) 1))
+      (cons "20 bytes follow the names of an SOA record"
+        (and (fx= (rdata 6 (rep 0 22 nil)) 2) (fx< (rdata 6 (rep 0 23 nil)) 0)))
+      (cons "the signer of an RRSIG follows 18 bytes, the signature follows the signer"
+        (fx= (rdata 46 (rep 0 19 (list 1 2 3 4))) 1))
+      (cons "the signer of an RRSIG is not compressed"
+        (let ((b (u8-from-list (rep 0 31 (list 192 12))))) (fx< (dc/dns-validate-rdata b 46 13 33 33 5 nil) 0)))
+      (cons "a message over the limit"
+        (equal (msg-fields (dc/dns-validate-message (u8-vec-make 18 0) 17 64 512 16 32768 nil nil nil))
+          (list 0 0 0 0 0 0 -1 -2)))
+      (cons "a message of 11 bytes"
+        (equal (msg-fields (dc/dns-validate-message-default (u8-vec-make 11 0))) (list 0 0 0 0 0 0 -1 -1))))))
+
+;; Offsets above 0 in functions that no table asks.
+(def- edge-offsets () -> str
+  (wrong-check
+    (list
+      (cons "an uncompressed name starts at its offset"
+        (dc/dns-uncomp-name-valid? (behind 10 (list 3 97 98 99 0)) 10 15))
+      (cons "the name of a question is read at its offset"
+        (same-bytes? (dc/dns-write-question (u8-vec-make 7 170) 0 (behind 2 (list 1 97 0)) 2 3 1 1) (list 1 97 0 0 1 0 1) 0))
+      (cons "the name of a record is read at its offset"
+        (same-bytes? (dc/dns-write-rr-hdr (u8-vec-make 13 170) 0 (behind 2 (list 1 97 0)) 2 3 1 1 300 4)
+          (list 1 97 0 0 1 0 1 0 0 1 44 0 4) 0))
+      (cons "the options of an OPT record start at their offset"
+        (equal (opt-fields (dc/dns-validate-opt-rr (behind 10 (list 0 3 0 1 9)) 1 1232 0 10 5 t nil))
+          (list 1232 0 0 0 0 1 15 0))))))
+
+;; The first wrong edge, or "".
+(def- wrong-edge () -> str
+  (all-texts
+    (list (edge-headers-with-at-most-17-bytes-and-one-question) (edge-questions) (edge-whole-messages)
+          (edge-checks) (edge-offsets))))
+
 (def- test-fuzz-parity () -> bool
   (let* ((q (res/ok-val (dns/dns-make-query 4660 "www.example.com" (dns/dns-type-a) (dns/dns-class-in))))
          (rr-a (res/ok-val (dns/dns-rr "www.example.com" 1 1 300 (res/ok-val (dns/dns-rdata-a "93.184.216.34")))))
@@ -495,4 +674,5 @@
     ((not (test-nsec-and-svcb)) (error "dns_checked_test: NSEC bitmaps & SVCB/HTTPS failed"))
     ((not (test-deep-chains)) (error "dns_checked_test: deep chains failed"))
     ((not (test-fuzz-parity)) (error "dns_checked_test: fuzz differential parity failed"))
+    ((not (equal (wrong-edge) "")) (error (cat "dns_checked_test: " (wrong-edge))))
     (t "DNS_CHECKED_OK ALL_TESTS_PASSED")))

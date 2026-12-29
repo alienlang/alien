@@ -7,6 +7,7 @@
 
 (import result :as res)
 (import uri_checked :as uri)
+(import checked_tables.rows :only (wrong-row wrong-check all-texts shifted same-bytes? slots? yes))
 
 ;; Convert ASCII string into `u8-vec` (tail-recursive).
 (def- str-to-u8-loop ((out !u8-vec) (s str) (i i64) (n i64)) -> !u8-vec
@@ -163,6 +164,94 @@
     meta
     (spin-into (fx+ i 1) buf (uri/uri-validate-into buf 0 (u8-vec-len buf) 31 63 4096 meta))))
 
+;; Limits and edges. The answers come from RFC 3986 and, where a row says so, from the URL standard of the WHATWG or from
+;; the module's own rules. The flags, among them that for canonical escapes, and the schemes that are allowed are arguments.
+
+;; URIs with the flag for canonical escapes, by scheme. RFC 3986 only recommends upper case (2.1).
+(def- edge-uris-with-canonical-escapes-by-scheme () -> str
+  (wrong-row
+    (list
+      (vec "escapes in upper case" (list 104 116 116 112 58 47 47 97 46 99 111 109 47 37 48 70) 1)
+      (vec "a second digit in lower case" (list 104 116 116 112 58 47 47 97 46 99 111 109 47 37 48 102) -5)
+      (vec "a first digit in lower case" (list 104 116 116 112 58 47 47 97 46 99 111 109 47 37 97 70) -5)
+      (vec "no underscore in a scheme" (list 104 95 112 58 47 47 97 46 99 111 109 47) -2)
+      (vec "the module refuses a host that ends in a number for the WHATWG, such as 0X, unless it is a dotted address" (list 104 116 116 112 58 47 47 48 88 47) -8))
+    (lambda ((b u8-vec) (s i64)) -> i64 (uri/uri-validate b s (fx- (u8-vec-len b) s) 4 63 4096))))
+
+;; IPv6 addresses.
+(def- edge-ipv6-addresses () -> str
+  (wrong-row
+    (list
+      (vec "the empty address" (list 58 58) 1)
+      (vec "three colons" (list 58 58 58) 0)
+      (vec "two colons in front of two groups" (list 58 58 97 58 98) 1)
+      (vec "two colons in front of a 9" (list 58 58 57) 1)
+      (vec "eight groups" (list 49 58 50 58 51 58 52 58 53 58 54 58 55 58 56) 1)
+      (vec "seven groups" (list 49 58 50 58 51 58 52 58 53 58 54 58 55) 0)
+      (vec "nine groups" (list 49 58 50 58 51 58 52 58 53 58 54 58 55 58 56 58 57) 0)
+      (vec "one colon in front" (list 58 49) 0)
+      (vec "one colon in front of two groups" (list 58 49 58 58) 0))
+    (lambda ((b u8-vec) (s i64)) -> i64 (yes (uri/uri-ipv6-valid? b s (u8-vec-len b))))))
+
+;; The remaining edges, one check each.
+(def- edge-checks () -> str
+  (wrong-check
+    (list
+      (cons "every kind of scheme character" (fx= (val "aAzZ09+-.:b" 0 63) 6))
+      (cons "no neighbor of a scheme character"
+        (and (fx< (val "h@p:b" 0 63) 0) (fx< (val "h[p:b" 0 63) 0) (fx< (val "h`p:b" 0 63) 0)
+             (fx< (val "h{p:b" 0 63) 0) (fx< (val "h/p:b" 0 63) 0) (fx< (val "h,p:b" 0 63) 0)
+             (fx< (val "h*p:b" 0 63) 0)))
+      (cons "g is no hex digit" (and (fx= (val "http://a.com/%0f" 0 63) 1) (fx= (val "http://a.com/%0g" 0 63) -4)))
+      (cons "the strict preset refuses user names"
+        (let ((b (u8-str "http://u@a.com/"))) (fx= (uri/uri-validate-strict b 0 (u8-vec-len b) 63 4096) -6)))
+      (cons "an origin without a port"
+        (fx=
+          (uri/uri-encode-origin-check (u8-str "https") (u8-str "a.com") -1 (u8-str "/") nil (u8-of nil) nil
+            (u8-of nil) 0 63 100 0) 14))
+      (cons "mask 8 permits wss only"
+        (and (fx= (val "wss://a.com/" 0 8) 4) (fx= (val "ftp://a.com/" 0 8) -13) (fx= (uri/uri-scheme-mask 4) 8)))
+      (cons "mask 32 permits other schemes only"
+        (and (fx= (val "urn:a:b" 0 32) 6) (fx= (val "http://a.com/" 0 32) -13) (fx= (uri/uri-scheme-mask 6) 32)))
+      (cons "the strict preset refuses fragments"
+        (let ((b (u8-str "http://a.com/#f"))) (fx= (uri/uri-validate-strict b 0 (u8-vec-len b) 63 4096) -14)))
+      (cons "http is scheme 1 and valid"
+        (let ((b (u8-str "http://a.com/"))) (uri/uri-valid? b 0 (u8-vec-len b) 0 63 4096)))
+      (cons "an empty fragment starts after the number sign"
+        (let* ((b (u8-str "http://a.com/p#"))
+               ((m !i64-vec) (uri/uri-validate-into b 0 15 0 63 4096 (uri/uri-meta-new))))
+          (and (fx= (i64-vec-ref m 10) 15) (fx= (i64-vec-ref m 11) 15))))
+      (cons "port 65536 is refused, as by the WHATWG"
+        (fx=
+          (uri/uri-encode-origin-check (u8-str "https") (u8-str "a.com") 65536 (u8-str "/") nil (u8-of nil) nil
+            (u8-of nil) 0 63 100 0) -9))
+      (cons "a new result buffer is cleared"
+        (let (((m !i64-vec) (uri/uri-meta-new))) (and (fx= (i64-vec-len m) 12) (slots? m 0 -1))))
+      (cons "a URI starts at its offset"
+        (let ((b (shifted 10 (u8-str "http://a.com/"))))
+          (and (fx= (uri/uri-validate-strict b 10 13 63 4096) 1) (uri/uri-valid? b 10 13 0 63 4096)
+               (res/ok-p (uri/uri-validate-checked b 10 13 0 63 4096)))))
+      (cons "text to escape starts at its offset"
+        (let ((b (u8-of (list 97 97 32 32))))
+          (and (fx= (uri/uri-pct-encoded-len b 2 2) 6) (fx= (uri/uri-pct-encode-check b 2 2 8 2) 6)
+               (same-bytes? (uri/uri-pct-encode-into b 2 2 (u8-vec-make 8 170) 2) (list 170 170 37 50 48 37 50 48) 0)
+               (match (uri/uri-pct-encode-checked b 2 2) ((res/Ok e) (fx= (u8-vec-len e) 6)) ((res/Err _) nil)))))
+      (cons "escaped text has to fit behind the offset"
+        (fx= (uri/uri-pct-encode-check (u8-of (list 32 32)) 0 2 7 2) -5))
+      (cons "an origin is written at its offset, if it fits there"
+        (and (same-bytes?
+               (uri/uri-encode-origin-into (u8-str "https") (u8-str "a.com") -1 (u8-str "/") nil (u8-of nil) nil
+                 (u8-of nil) 0 63 (u8-vec-make 16 170) 2) (list 170 170 104 116 116 112 115 58 47 47 97 46 99 111 109 47) 0)
+             (fx= (uri/uri-encode-origin-check (u8-str "https") (u8-str "a.com") -1 (u8-str "/") nil (u8-of nil) nil
+                    (u8-of nil) 0 63 15 2) -1)))
+      (cons "an error clears the result buffer"
+        (let (((m !i64-vec) (uri/uri-validate-into (u8-of nil) 0 0 0 63 4096 (i64-vec-make 12 7))))
+          (and (fx< (i64-vec-ref m 0) 0) (slots? m 1 -1)))))))
+
+;; The first wrong edge, or "".
+(def- wrong-edge () -> str
+  (all-texts (list (edge-uris-with-canonical-escapes-by-scheme) (edge-ipv6-addresses) (edge-checks))))
+
 (def- test-encoders-overflow-and-into () -> bool
   (let* ((raw (u8-str "a b/c~-._09!"))
          (pr (uri/uri-pct-encode-checked raw 0 (u8-vec-len raw)))
@@ -228,4 +317,5 @@
     ((not (test-hosts-ports-and-ssrf)) (error "uri_checked_test: hosts/ports/ssrf failed"))
     ((not (test-pct-traversal-qf)) (error "uri_checked_test: pct/traversal/qf failed"))
     ((not (test-encoders-overflow-and-into)) (error "uri_checked_test: encoders/overflow/into failed"))
+    ((not (equal (wrong-edge) "")) (error (cat "uri_checked_test: " (wrong-edge))))
     (t "URI_CHECKED_OK ALL_TESTS_PASSED")))
