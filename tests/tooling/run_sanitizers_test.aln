@@ -52,8 +52,7 @@
 ;; The ml_mobile executor units plus the FP-environment bridge (docs/ALIEN-ML-MOBILE-DESIGN.md); the
 ;; callback frame ampk_fenv.c is compiled on its own, as in production.
 (def- mlm-srcs ((wd str)) -> (list str)
-  (list "ext/ml_mobile/ampk_tier_neon.c"
-        "ext/ml_mobile/ampk_cpu.c" (sh/path-join wd "mlm_fenv_hostile.o")))
+  (list "ext/ml_mobile/ampk_cpu.c" (sh/path-join wd "mlm_fenv_hostile.o")))
 
 ;; The hostile register writer is shared by all sanitizer tiers.
 (def- mlm-fenv-hostile-spec ((wd str)) -> any !exec
@@ -65,12 +64,10 @@
                "--out-obj" (sh/path-join wd "mlm_fenv_hostile.o"))
          nil nil 300)))
 
-;; An ml_mobile unit's architecture flags on this host, matching Makefile's MLM_ISA / MLM_ISA_DOTPROD / MLM_ISA_I8MM.
+;; An ml_mobile unit's architecture flags on this host, matching Makefile's MLM_ISA / MLM_ISA_I8MM.
 (def- mlm-isa ((feat str)) -> (list str) (!io !exec)
   (let ((m (s/trim (at (sh/exec-cmd (list "uname" "-m") "") 1)))
-        (march (cond ((equal feat "i8mm") "-march=armv8.2-a+dotprod+i8mm")
-                     ((equal feat "dotprod") "-march=armv8.2-a+dotprod")
-                     (t "-march=armv8-a"))))
+        (march (if (equal feat "i8mm") "-march=armv8.2-a+dotprod+i8mm" "-march=armv8-a")))
     (cond
       ((equal m "aarch64") (list march))
       ((equal m "arm64") (list "-mcpu=generic" march))
@@ -149,8 +146,7 @@
 ;; (Section 10.2).
 (def- mlm-rt-common-srcs ((wd str)) -> (list str)
   (append (mlm-validator-srcs wd)
-    (list "ext/ml_mobile/ampk_tier_neon.c"
-          "ext/ml_mobile/ampk_cpu.c"
+    (list "ext/ml_mobile/ampk_cpu.c"
           "ext/ml_mobile/ampk_ops_text.c"
           "ext/ml_mobile/ampk_run.c" "ext/ml_mobile/ampk_tok.c" "ext/ml_mobile/ampk_pool.c")))
 
@@ -545,11 +541,6 @@
                    "ext/ml_mobile/ampk_fenv.c"
                                                                                       "-o" (art wd t0 "ampk_fenv.o")))))
                nil nil 300)
-          (vec (cat (tier-name t0) " ml_mobile ampk_tier_dotprod.o")
-               (append (tier-base t0) (append (mlm-flags) (append (mlm-isa "dotprod") (list "-c"
-                   "ext/ml_mobile/ampk_tier_neon.c"
-                                  "-o" (art wd t0 "ampk_tier_dotprod.o")))))
-               nil nil 300)
           (alien-s-leaf-job (cat (tier-name t0) " touch am_core_leaf_s.o") "lib/touch/am_core_leaf_s.aln"
                             (art wd t0 "am_core_leaf_s.o"))
           (alien-s-leaf-job (cat (tier-name t0) " touch am_core_aot_leaf_s.o") "lib/touch/am_core_aot_leaf_s.aln"
@@ -920,7 +911,7 @@
                                                      (sh/path-join wd "mlm_xxh64_native.o")
                                                      (sh/path-join wd "mlm_ampk_run_s.o")
                                                      (sh/path-join wd (cat "mlm_" stem ".o")) (art wd t0 "ampk_fenv.o")
-                                                     (art wd t0 "ampk_tier_dotprod.o") (art wd t0 "ampk_tier_i8mm.o")
+                                                     (art wd t0 "ampk_tier_i8mm.o")
                                                      "-pthread" "-lm" "-o" (art wd t0 (cat "ampk_" stem))))))))
        nil nil 300))
 
@@ -977,7 +968,6 @@
                                         (list (sh/path-join wd "mlm_cpu_tiers.o")
                                               (sh/path-join wd "mlm_rt_fenv_test.o")
                                   (art wd t0 "ampk_fenv.o")
-                                  (art wd t0 "ampk_tier_dotprod.o")
                                   (art wd t0 "ampk_tier_i8mm.o")
                                   "-pthread" "-lm" "-o" (art wd t0 "ampk_fenv_test"))))))
                               nil nil 300)

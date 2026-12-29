@@ -282,8 +282,7 @@
 
 ;; Runtime C sources linked with rt_metal_host.
 (def- runtime-c-units () -> (list str)
-  (list "ext/ml_mobile/ampk_tier_neon.c"
-        "ext/ml_mobile/ampk_cpu.c"
+  (list "ext/ml_mobile/ampk_cpu.c"
         "ext/ml_mobile/ampk_ops_text.c"
         "ext/ml_mobile/ampk_run.c" "ext/ml_mobile/ampk_tok.c" "ext/ml_mobile/ampk_pool.c"))
 
@@ -404,21 +403,17 @@
   -> (pair bool (list str)) (!io !fs !fs-ro !exec)
   (let* ((is-mac (equal (car (tc/host-os-arch)) "Darwin")) (tgt (tc/host-alien-target))
          (base (append (tc/base-flags) (cons opt (append (tc/host-isa nil) extra))))
-         (fenv-o (cat dir "/fenv_" tag ".o")) (dp-o (cat dir "/dp_" tag ".o")) (i8-o (cat dir "/i8_" tag ".o")) (ap-o (cat dir "/ap_" tag ".o"))
+         (fenv-o (cat dir "/fenv_" tag ".o")) (i8-o (cat dir "/i8_" tag ".o")) (ap-o (cat dir "/ap_" tag ".o"))
          (mtl-native (cat dir "/metal_runtime_" tag ".o"))
          (c0 (shader/build-test-object tgt "" (cat dir "/metal_runtime.metal") mtl-native (input-of "metal-vectors")))
          (c1 (if (fx= (at c0 0) 0)
                (sh/exec-cmd (cons cc (append base (list "-frounding-math" "-c"
                                                         "ext/ml_mobile/ampk_fenv.c" "-o" fenv-o))) "")
                c0))
-         (c2 (if (fx= (at c1 0) 0)
-               (sh/exec-cmd (cons cc (append (tc/base-flags) (cons opt (append (tc/host-isa-feat "dotprod") (append extra
-                                             (list "-c" "ext/ml_mobile/ampk_tier_neon.c" "-o" dp-o)))))) "")
-               c1))
-         (c3 (if (fx= (at c2 0) 0)
+         (c3 (if (fx= (at c1 0) 0)
                (sh/exec-cmd (cons cc (append (tc/base-flags) (cons opt (append (tc/host-isa-feat "i8mm") (append extra
                                              (list "-c" "ext/ml_mobile/ampk_tier_i8mm.c" "-o" i8-o)))))) "")
-               c2))
+               c1))
          (c4 (if (and is-mac (fx= (at c3 0) 0))
                (sh/exec-cmd (cons cc (append extra (list opt "-fno-objc-arc" "-fobjc-abi-version=2" "-Wall" "-Wextra" "-Werror"
                                                          "-c" "ext/ml_mobile/ampk_apple.m" "-o" ap-o))) "")
@@ -429,7 +424,7 @@
     (if (car ro)
       (cons t (append (cdr ro) (shader/with-cpu-objects tgt "" dir (tc/open-native-objs shared-dir) (cat shared-dir "/math_e10_native.o")
                                                         (cat shared-dir "/ampk_scalar_s.o"))
-                      (list mtl-native dp-o i8-o fenv-o) mac-objs))
+                      (list mtl-native i8-o fenv-o) mac-objs))
       ro)))
 
 ;; Send the calls of each name to mlm_wrap_<name>, because Alien-S reserves names that start with two underscores.

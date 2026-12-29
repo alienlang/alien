@@ -1,16 +1,27 @@
 #!/usr/bin/env alien-run
-;;; Build the portable scalar leaf. AArch64 adds the NEON binary32 leaves, and hosted ELF64 the relocated table.
+;;; Build the portable scalar leaf. AArch64 adds the leaves of the NEON and DotProd tiers, and hosted ELF64 the relocated
+;;; table.
 
 (import sh :as sh)
 (import str :as s)
 
-;; Compile with the same verification and visibility on each target.
+;; Compile with the same verification and visibility on each target. A call chain may use 768 stack bytes in all, which the
+;; stack ceiling of the I8MM tier (Section 7.1) counts for the DotProd leaves it calls.
 (def- build ((src str) (target str) (out str) (opts (list str))) -> i64 (!io !exec)
   (let ((r (sh/exec-cmd (append (list "build/alien" "--alien-s" "--allow-fp-simd" "--hidden" "-Os"
-                                      "--verify-ir" "--file" src "--target" target "--out-obj" out)
+                                      "--verify-ir" "--max-stack-bytes" "768" "--file" src "--target" target "--out-obj" out)
                                 opts) "")))
     (if (not (= (at r 0) 0)) (print-err (cat (at r 1) (at r 2))))
     (at r 0)))
+
+;; The leaves of both AArch64 tiers. The DotProd ones declare that contract, so only they contain SDOT, and runtime dispatch
+;; keeps them off a CPU without the extension. The NEON tier is a copy without it that takes the cheaper baseline dot.
+(def- a64-leaves () -> str !fs-ro
+  (let* ((dir "ext/ml_mobile/neon/") (dots (read-file (cat dir "ampk_neon_dot_s.als")))
+         (neon (s/replace-all (s/replace-all (s/replace-all dots " (attrs a64-dotprod)" "") "_dotprod" "_neon")
+                              "v128-sdot-i8->i32" "v128-sdot-pairs-i8->i32")))
+    (cat (read-file (cat dir "ampk_neon_fp_s.als")) neon (read-file (cat dir "ampk_neon_rows8_s.als")) dots
+         (read-file (cat dir "ampk_neon_sdot_s.als")))))
 
 ;; Pointer-table leaf references are resolved within a single Alien-S compilation unit.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
@@ -26,7 +37,7 @@
         (lambda ((dir str))
           (let ((unit (sh/path-join dir "scalar.als")))
             (write-file unit (cat (read-file src)
-                                  (if a64 (read-file "ext/ml_mobile/neon/ampk_neon_fp_s.als") "")
+                                  (if a64 (a64-leaves) "")
                                   (if table (read-file "ext/ml_mobile/ampk_tier_scalar_s.als") "")))
             (build unit (cond (elf-a64 "aarch64-linux") (elf-x64 "x86-64-linux") (t target)) out opts))))
       (build src target out opts))))

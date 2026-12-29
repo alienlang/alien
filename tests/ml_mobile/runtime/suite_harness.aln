@@ -39,15 +39,13 @@
 
   ;; Runtime C sources for native builds.
   (def- runtime-c-units () -> (list str)
-    (list "ext/ml_mobile/ampk_tier_neon.c"
-          "ext/ml_mobile/ampk_cpu.c"
+    (list "ext/ml_mobile/ampk_cpu.c"
           "ext/ml_mobile/ampk_ops_text.c"
           "ext/ml_mobile/ampk_run.c" "ext/ml_mobile/ampk_tok.c" "ext/ml_mobile/ampk_pool.c"))
 
   ;; Freestanding C units for AArch64 static E2E build.
   (def- a64-c-units () -> (list str)
-    (list "ext/ml_mobile/ampk_tier_neon.c"
-          "ext/ml_mobile/ampk_cpu.c"
+    (list "ext/ml_mobile/ampk_cpu.c"
           "ext/ml_mobile/ampk_ops_text.c"
           "ext/ml_mobile/ampk_run.c" "ext/ml_mobile/ampk_tok.c"))
 
@@ -60,19 +58,14 @@
         (progn (print-err (cat "[FAIL] " (cat label (cat " object build: " (cat (at r 1) (at r 2)))))) ""))))
 
   ;; Compile the host tier and floating-point environment inputs for one configuration.
-  (def- build-rt-aux ((cc str) (opt str) (extra (list str)) (base (list str)) (fenv-o str) (dp-o str) (i8-o str))
+  (def- build-rt-aux ((cc str) (opt str) (extra (list str)) (base (list str)) (fenv-o str) (i8-o str))
     -> (tuple i64 str str) (!io !fs-ro !exec)
     (let* ((c1 (sh/exec-cmd (cons cc (append base (list "-frounding-math" "-c" "ext/ml_mobile/ampk_fenv.c" "-o" fenv-o)))
                ""))
-           (c2 (if (fx= (at c1 0) 0)
-                 (sh/exec-cmd (cons cc (append (tc/prod-flags) (cons opt (append (tc/host-isa-feat "dotprod") (append
-                     extra
-                                               (list "-c" "ext/ml_mobile/ampk_tier_neon.c" "-o" dp-o)))))) "")
-                 c1))
-           (c2b (if (fx= (at c2 0) 0)
+           (c2b (if (fx= (at c1 0) 0)
                   (sh/exec-cmd (cons cc (append (tc/prod-flags) (cons opt (append (tc/host-isa-feat "i8mm") (append extra
                                                 (list "-c" "ext/ml_mobile/ampk_tier_i8mm.c" "-o" i8-o)))))) "")
-                  c2)))
+                  c1)))
       c2b))
 
   ;; Build an Alien runtime harness binary reading open-native objects from open-dir and writing outputs into dir.
@@ -82,10 +75,9 @@
     -> (pair bool str) (!io !fs-ro !exec)
     (let* ((base (append (tc/prod-flags) (cons opt (append (tc/host-isa nil) extra))))
            (fenv-o (cat dir (cat "/afenv_" (cat tag ".o"))))
-           (dp-o (cat dir (cat "/adp_" (cat tag ".o"))))
            (i8-o (cat dir (cat "/ai8_" (cat tag ".o"))))
            (bin (cat dir (cat "/rt_al_" tag)))
-           (c2b (build-rt-aux cc opt extra base fenv-o dp-o i8-o))
+           (c2b (build-rt-aux cc opt extra base fenv-o i8-o))
            (base-srcs (append (runtime-c-units) extra-link))
            (srcs (if (null wrap)
                    base-srcs
@@ -93,7 +85,7 @@
                                        (list (tc/counters-obj (cdr wrap) (tc/host-alien-target) dir))))))
            (c3 (if (fx= (at c2b 0) 0)
                  (sh/exec-cmd (cons cc (append base (append srcs
-                                    (append (cons aobj (append (tc/open-native-objs open-dir) (list dp-o i8-o fenv-o)))
+                                    (append (cons aobj (append (tc/open-native-objs open-dir) (list i8-o fenv-o)))
                                         (append (tc/host-link-libs) (list "-o" bin)))))) "")
                  c2b)))
       (if (fx= (at c3 0) 0)
@@ -308,10 +300,10 @@
                             (tc/skip "text-ops: unsupported host target for Alien native object link")))))
         (let* ((flags (append (tc/prod-flags) (tc/host-isa nil)))
                (objs (compile-rt-objs cc flags (runtime-c-units) dir nil))
-               (dp (cat dir "/adp_clang_o2.o")) (i8 (cat dir "/ai8_clang_o2.o"))
+               (i8 (cat dir "/ai8_clang_o2.o"))
                (fenv (cat dir "/afenv_clang_o2.o"))
-               (c (build-rt-aux cc "-O2" nil (cons "-O2" flags) fenv dp i8))
-               (aux (append (tc/open-native-objs open-dir) (list dp i8 fenv))))
+               (c (build-rt-aux cc "-O2" nil (cons "-O2" flags) fenv i8))
+               (aux (append (tc/open-native-objs open-dir) (list i8 fenv))))
           (if (or (null objs) (fx= (len rt-mod) 0) (not (fx= (at c 0) 0)))
             (progn (print-err (cat "[FAIL] runtime shared C object build failed: " (at c 2))) 1)
             (let* ((fbin (build-one-alien-bin "rt_ffi_e2e" cc tgt (list "--caps" "ffi,io") e2e-src
@@ -566,23 +558,16 @@
          (let* ((tgt (list "--target=aarch64-linux-gnu" "-march=armv8-a" "-ffreestanding" "-nostdlibinc"
              "-fno-stack-protector" "-O2"))
                 (fenv (cat dir "/a64_rt_fenv.o"))
-                (dp (cat dir "/a64_rt_dp.o"))
                 (i8 (cat dir "/a64_rt_i8.o"))
                 (bin (cat dir "/a64_rt_test"))
                 (c1 (sh/exec-cmd (cons cl (append (tc/prod-flags) (append tgt (list "-frounding-math" "-c"
                     "ext/ml_mobile/ampk_fenv.c" "-o" fenv)))) ""))
-                (c2 (if (fx= (at c1 0) 0)
-                      (sh/exec-cmd (cons cl (append (tc/prod-flags) (list "--target=aarch64-linux-gnu"
-                          "-march=armv8.2-a+dotprod"
-                                                    "-ffreestanding" "-nostdlibinc" "-fno-stack-protector" "-O2"
-                                                    "-c" "ext/ml_mobile/ampk_tier_neon.c" "-o" dp))) "")
-                      c1))
-                (c2b (if (fx= (at c2 0) 0)
+                (c2b (if (fx= (at c1 0) 0)
                        (sh/exec-cmd (cons cl (append (tc/prod-flags) (list "--target=aarch64-linux-gnu"
                            "-march=armv8.2-a+dotprod+i8mm"
                                                      "-ffreestanding" "-nostdlibinc" "-fno-stack-protector" "-O2"
                                                      "-c" "ext/ml_mobile/ampk_tier_i8mm.c" "-o" i8))) "")
-                       c2))
+                       c1))
                 (alno (cat dir "/a64_rt_aln.o"))
                 (c2c (if (fx= (at c2b 0) 0)
                        (sh/exec-cmd (list "build/alien" "--lib-dir" "lib" "-Os" "--strict-types" "--verify-ir"
@@ -601,7 +586,7 @@
                       (let ((tail (append (cdr e10r) (tc/nolibc-objs mem-src io-src dir)
                                           (tc/runtime-leaves open-native-src "aarch64-linux" dir nil)
                                           (list (cp/probe "math" dir) (tc/fenv-obj fenv-src "aarch64-linux" dir)
-                                                alno mobj m3obj dp i8 fenv "-o" bin))))
+                                                alno mobj m3obj i8 fenv "-o" bin))))
                         (sh/exec-cmd (cons cl (append (tc/prod-flags)
                                                       (append tgt (list "-nostdlib" "-static" (cat "--ld-path=" lld))
                                                               (append (a64-c-units) tail)))) ""))
@@ -774,13 +759,13 @@
     (let* ((obj (compile-alien-obj "open on iOS" "ffi,io,fs" main (cat dir "/rt_open_apple.o") tgt)) (os (cat dir "/open_ios_s.o"))
            (b (sh/exec-cmd (list "build/alien" "--alien-s" "-Os" "--hidden" "--emit-leaf-sigs" "--allow-extern-c" "--target" tgt
                                  "--file" "ext/ml_mobile/open/ampk_open_ios_s.als" "--out-obj" os) ""))
-           (bin (cat dir "/rt_open_apple")) (dp (cat dir "/adp.o")) (i8 (cat dir "/ai8.o")) (fenv (cat dir "/afenv.o"))
+           (bin (cat dir "/rt_open_apple")) (i8 (cat dir "/ai8.o")) (fenv (cat dir "/afenv.o"))
            (x (if (fx= (at b 0) 0)
-                (build-rt-aux cl "-O2" nil (append (tc/prod-flags) (list "-O2") (tc/host-isa nil)) fenv dp i8) b))
+                (build-rt-aux cl "-O2" nil (append (tc/prod-flags) (list "-O2") (tc/host-isa nil)) fenv i8) b))
            (r (if (fx= (at x 0) 0)
                 (sh/exec-cmd (cons cl (append (tc/prod-flags) (tc/host-isa nil) (runtime-c-units)
                                               (list obj os (tc/leaf-obj services tgt dir (list "--allow-static-mut"))
-                                                    dp i8 fenv)
+                                                    i8 fenv)
                                               (drop-obj (tc/open-native-objs roots) "/ampk_open_os_s.o")
                                               (wrap-flags (list "open" "fcntl" "fstat" "mmap"))
                                               (tc/host-link-libs) (list "-o" bin))) "") x)))

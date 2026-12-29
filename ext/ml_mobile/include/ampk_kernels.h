@@ -35,6 +35,7 @@ extern const ampk_tier ampk_tier_scalar, ampk_tier_neon, ampk_tier_dotprod, ampk
     ampk_dot_qa8_l1_mt_fn ampk_dot_##Q##_l1_mt_a8_32_##S, ampk_dot_##Q##_l2_a8_32_##S
 #define AMPK_DECL_QK(Q, S) ampk_dot_qa8_fn ampk_dot_##Q##_a8_256_##S; ampk_dot_qa8_l3_fn ampk_dot_##Q##_l3_a8_256_##S; ampk_dot_qk_mt_fn ampk_dot_##Q##_mt_a8_256_##S
 AMPK_DECL_Q(q8_0, scalar); AMPK_DECL_Q(q4_0, scalar); AMPK_DECL_QK(q4_k, scalar); AMPK_DECL_QK(q6_k, scalar);
+AMPK_DECL_Q(q8_0, neon); AMPK_DECL_Q(q4_0, neon); AMPK_DECL_QK(q4_k, neon); AMPK_DECL_QK(q6_k, neon);
 AMPK_DECL_Q(q8_0, dotprod); AMPK_DECL_Q(q4_0, dotprod); AMPK_DECL_QK(q4_k, dotprod); AMPK_DECL_QK(q6_k, dotprod); AMPK_DECL_Q(q8_0, wasm);
 #undef AMPK_DECL_Q
 #undef AMPK_DECL_QK

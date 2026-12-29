@@ -10,7 +10,7 @@
   (import mlm_test_common :as tc)
   (import mlm_test_common :only (find-clang run-defs))
   (import kernel_builds.common :only (units unit-name base-flags mk-flags fails-of skip))
-  (import kernel_builds.objects :only (decode-insn scan-objs find-a64-objdump reassemblable))
+  (import kernel_builds.objects :only (decode-insn ref-names scan-objs find-a64-objdump reassemblable))
 
   ;; The flags Sections 5.1 and 7.1 require of the Makefile, as (condition name required words).
   (def required-flags () -> (list (list any))
@@ -18,10 +18,8 @@
         "-Werror"))
           (list "" "MLM_COLD_FLAGS" (list "-Oz"))
           (list "aarch64" "MLM_ISA" (list "-march=armv8-a" "-mno-outline-atomics"))
-          (list "aarch64" "MLM_ISA_DOTPROD" (list "-march=armv8.2-a+dotprod" "-mno-outline-atomics"))
           (list "aarch64" "MLM_ISA_I8MM" (list "-march=armv8.2-a+dotprod+i8mm" "-mno-outline-atomics"))
           (list "arm64" "MLM_ISA" (list "-mcpu=generic" "-march=armv8-a"))
-          (list "arm64" "MLM_ISA_DOTPROD" (list "-mcpu=generic" "-march=armv8.2-a+dotprod"))
           (list "arm64" "MLM_ISA_I8MM" (list "-mcpu=generic" "-march=armv8.2-a+dotprod+i8mm"))))
 
   ;; True when some word is a machine flag (-march, -mcpu, -mfma and the like).
@@ -210,7 +208,8 @@
               (t (fold-su-lines (cdr ls) mc (fx+ nc sz) q4 (fx+ cnt 1)))))))))
 
   ;; Verify -fstack-usage .su call-chain ceiling: all-static, i8mm (max-core + non-core <= 8192, non-core <= 4096
-  ;; so wrapper+single+dotprod <= 4096+4096 = 8192 unconditionally, q4_0 <= 768), and non-i8mm tiers total <= 4096.
+  ;; and q4_0 <= 768), and non-i8mm tiers total <= 4096. A DotProd leaf that the i8mm tier calls uses at most 768 bytes, which
+  ;; the compiler certifies in build_scalar.aln, so that chain stays below 8192 as well.
   (def- check-su-file ((su-path str) (is-i8mm bool) (label str)) -> i64 (!io !fs-ro)
     (let* ((r (fold-su-lines (s/split-lines (if (sh/file-p su-path) (read-file su-path) "")) 0 0 0 0))
            (bad (car r)) (mc (car (cdr r))) (nc (car (cdr (cdr r)))) (q4 (cdr (cdr (cdr r)))) (chain (fx+ mc nc)))
@@ -660,7 +659,11 @@
             "decoded scan of the AArch64 objects: no AArch64 disassembler (set LLVM_OBJDUMP or put llvm-objdump on PATH)")
         (let* ((macho-ok (macho-od-p cl od dir))
                (tgts (a64-targets))
-               (scan (isa-matrix jobs (if macho-ok tgts (list (car tgts) (cadr tgts))) cl od opts (fx* (len (units)) (len opts)) dir))
+               (units-scan (isa-matrix jobs (if macho-ok tgts (list (car tgts) (cadr tgts))) cl od opts (fx* (len (units)) (len opts)) dir))
+               (scan (tc/add-results units-scan
+                       (tc/add-results (dotprod-canary cl od macho-ok dir)
+                                       (typed-tier-scans od (append (list "aarch64-none" "aarch64-linux") (if macho-ok
+                                         (list "aarch64-apple-darwin" "aarch64-apple-ios") nil)) dir))))
                (fails (if macho-ok scan
                         (tc/add-results scan
                           (tc/add-results
@@ -671,8 +674,8 @@
                         (cat (if macho-ok "linux, android, macos, ios" "linux, android")
                              (cat ") at " (cat (string-join opts " ")
                                     (cat ": every decoded instruction reassembles with only its unit's features, no"
-                                         " denylisted instruction or raw encoding, and the DotProd entry points use"
-                                         " sdot"))))))
+                                         " denylisted instruction or raw encoding, and the I8MM entry points use"
+                                         " smmla"))))))
             nil)
           fails))))
 
@@ -692,9 +695,8 @@
                  "a unit failed to compile")))
              (bad (or (not (equal (cdr r) "")) (fx> (car r) 0)))
              (allow (if (fx= built 0) (allowlist-units cl od tgt sub-dir (units)) (cons 0 0)))
-             (dp (if (and (fx= built 0) (not (s/contains (car (cdr tgt)) "apple")))
-                   (fx+ (dotprod-uses-sdot od (cat sub-dir "/ampk_tier_dotprod.c.o"))
-                        (i8mm-uses-smmla od (cat sub-dir "/ampk_tier_i8mm.c.o")))
+             (i8 (if (and (fx= built 0) (not (s/contains (car (cdr tgt)) "apple")))
+                   (i8mm-uses-smmla od (cat sub-dir "/ampk_tier_i8mm.c.o"))
                    0)))
         (if bad
           (print-err (cat "[FAIL] decoded scan of the AArch64 objects " (cat (car tgt) (cat " " (cat (car opts) (cat ": "
@@ -702,7 +704,7 @@
                           (cat (str (car r)) " forbidden instructions") (cdr r))))))))
           nil)
         (let ((rest (cross-scan-opts cl od tgt (cdr opts) dir)))
-          (cons (fx+ (car allow) (car rest)) (tc/add-results (fx+ (if bad 1 0) (fx+ (cdr allow) dp)) (cdr rest)))))))
+          (cons (fx+ (car allow) (car rest)) (tc/add-results (fx+ (if bad 1 0) (fx+ (cdr allow) i8)) (cdr rest)))))))
 
   ;; The allowlist check of decoded objects: each unit's disassembly, reassembled with exactly baseline ARMv8-A plus
   ;; the unit's features, must assemble (an optional instruction such as crc32b fails, whatever its mnemonic).
@@ -740,22 +742,6 @@
       (in (function-lines (cdr lines) name t (cons (car lines) acc)))
       (t (function-lines (cdr lines) name nil acc))))
 
-  ;; Names a function calls/tail-calls via direct bl/b <sym> or ELF/Mach-O call/jump relocations (-dr).
-  (def- bl-targets ((raw (list str))) -> (list str)
-    (if (null raw)
-      nil
-      (let* ((ln (car raw)) (ws (s/split-ws ln)) (t1 (decode-insn ln))
-             (lt (string-find t1 "<" 0)) (gt (string-find t1 ">" 0))
-             (rel (and (pairp ws) (pairp (cdr ws)) (pairp (cdr (cdr ws)))
-                       (or (s/contains (cadr ws) "CALL26") (s/contains (cadr ws) "JUMP26") (s/contains (cadr ws)
-                           "BRANCH26"))))
-             (nm (cond (rel (car (cdr (cdr ws))))
-                       ((and (or (s/starts-with t1 "bl ") (s/starts-with t1 "b ")) (fx>= lt 0) (fx> gt lt)) (sub t1 (fx+
-                           lt 1) gt))
-                       (t ""))))
-        (if (or (equal nm "") (s/contains nm "+") (s/contains nm "-")) (bl-targets (cdr raw)) (cons nm (bl-targets (cdr
-            raw)))))))
-
   ;; Transitive DFS counting mnemonic mnem reachable from worklist of intra-object functions (handles -O0 two-hop chains).
   (def- mnem-reach-dfs ((ls (list str)) (work (list str)) (seen (list str)) (mnem str)) -> i64
     (cond
@@ -763,20 +749,101 @@
       ((ka/has-word seen (car work)) (mnem-reach-dfs ls (cdr work) seen mnem))
       (t (let* ((nm (car work)) (raw (function-lines ls nm nil nil))
                 (here (ka/count-insns (map-decoded raw) (list mnem)))
-                (next (append (bl-targets raw) (cdr work))))
+                (next (append (ref-names raw) (cdr work))))
            (fx+ here (mnem-reach-dfs ls next (cons nm seen) mnem))))))
 
-  ;; Each DotProd dot entry point reaches sdot; returns the failure count.
-  (def- dotprod-uses-sdot ((od str) (obj str)) -> i64 (!io !exec)
-    (let* ((ls (s/split-lines (at (sh/exec-cmd (list od "-dr" obj) "") 1)))
-           (fns (list "ampk_dot_q8_0_a8_32_dotprod" "ampk_dot_q4_0_a8_32_dotprod"
-                      "ampk_dot_q8_0_l1_a8_32_dotprod" "ampk_dot_q8_0_l1_mt_a8_32_dotprod"
-                      "ampk_dot_q4_0_l1_a8_32_dotprod" "ampk_dot_q4_0_l1_mt_a8_32_dotprod"
-                      "ampk_dot_q8_0_l2_a8_32_dotprod" "ampk_dot_q4_0_l2_a8_32_dotprod"
-                      "ampk_dot_q4_k_a8_256_dotprod" "ampk_dot_q4_k_l3_a8_256_dotprod"
-                      "ampk_dot_q6_k_a8_256_dotprod" "ampk_dot_q6_k_l3_a8_256_dotprod"
-                      "ampk_dot_q4_k_4r_a8_256_dotprod" "ampk_dot_q6_k_4r_a8_256_dotprod")))
-      (check-fn-mnem ls fns "sdot" "DotProd")))
+  ;; The dot entry points that the NEON and DotProd tiers have in common, without the tier suffix.
+  (def- tier-dots () -> (list str)
+    (list "ampk_dot_q8_0_a8_32_" "ampk_dot_q4_0_a8_32_" "ampk_dot_q8_0_l1_a8_32_" "ampk_dot_q8_0_l1_mt_a8_32_"
+          "ampk_dot_q4_0_l1_a8_32_" "ampk_dot_q4_0_l1_mt_a8_32_" "ampk_dot_q8_0_l2_a8_32_" "ampk_dot_q4_0_l2_a8_32_"
+          "ampk_dot_q4_k_a8_256_" "ampk_dot_q4_k_l3_a8_256_" "ampk_dot_q4_k_mt_a8_256_"
+          "ampk_dot_q6_k_a8_256_" "ampk_dot_q6_k_l3_a8_256_" "ampk_dot_q6_k_mt_a8_256_"))
+
+  ;; The names xs with a prefix. Mach-O adds an underscore to every exported name.
+  (def- with-prefix ((prefix str) (xs (list str))) -> (list str)
+    (if (null xs) nil (cons (cat prefix (car xs)) (with-prefix prefix (cdr xs)))))
+
+  ;; The names xs with a suffix.
+  (def- with-suffix ((xs (list str)) (suffix str)) -> (list str)
+    (if (null xs) nil (cons (cat (car xs) suffix) (with-suffix (cdr xs) suffix))))
+
+  ;; Both tiers are leaves of one object, which may hold SDOT because of the DotProd ones. Its forbidden instructions are
+  ;; those of a baseline unit outside a DotProd leaf. Each DotProd dot reaches sdot, and each NEON one reaches smull and
+  ;; is unable to reach sdot. Returns the failure count.
+  (def- typed-tier-scan ((od str) (target str) (dir str)) -> i64 (!io !fs-ro !exec)
+    (let* ((name (cat "ampk_scalar_" target ".o")) (obj (cat dir "/" name))
+           (b (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" "ext/ml_mobile/build_scalar.aln" target obj) ""))
+           (r (if (fx= (at b 0) 0) (scan-objs od dir (list name) t 0) (cons 0 (cat (at b 1) (at b 2))))))
+      (if (or (fx> (car r) 0) (not (equal (cdr r) "")))
+        (progn (print-err (cat "[FAIL] decoded scan of the NEON and DotProd leaves for " target ": "
+                               (if (equal (cdr r) "") (cat (str (car r)) " forbidden instructions") (cdr r)))) 1)
+        (let* ((ls (s/split-lines (at (sh/exec-cmd (list od "-dr" obj) "") 1)))
+               (dots (with-prefix (if (s/contains target "apple") "_" "") (tier-dots)))
+               (neon (with-suffix dots "neon"))
+               (dp (with-suffix (append dots (with-prefix (if (s/contains target "apple") "_" "")
+                     (list "ampk_dot_q8_0_4r_a8_32_" "ampk_dot_q4_k_4r_a8_256_" "ampk_dot_q6_k_4r_a8_256_"))) "dotprod"))
+               (leaks (mnem-reach-dfs ls neon nil "sdot"))
+               (fails (fx+ (fx+ (check-fn-mnem ls dp "sdot" "DotProd") (check-fn-mnem ls neon "smull" "NEON")) (if (fx> leaks 0) 1 0))))
+          (if (fx> leaks 0) (print-err (cat "[FAIL] a NEON entry point reaches sdot for " target)) nil)
+          (if (fx= fails 0)
+            (print (cat "[PASS] decoded scan of the NEON and DotProd leaves for " target ": 0 forbidden instructions, "
+                        (str (len dp)) " DotProd entry points reach sdot and " (str (len neon)) " NEON ones cannot")) nil)
+          fails))))
+
+  ;; The scan of the NEON and DotProd leaves for each target. Returns the failure count.
+  (def- typed-tier-scans ((od str) (targets (list str)) (dir str)) -> i64 (!io !fs-ro !exec)
+    (if (null targets) 0
+      (let ((here (typed-tier-scan od (car targets) dir)))
+        (tc/add-results here (typed-tier-scans od (cdr targets) dir)))))
+
+  ;; Assembly for a DotProd leaf that uses two private helpers with SDOT, then more. The nop comes first because Clang puts
+  ;; its own Mach-O label ltmp0 on the first instruction, and objdump would print that name for the leaf.
+  (def- dotprod-asm ((more str)) -> str
+    (cat "    .text\n    nop\n    .globl _f_dotprod\n    .p2align 2\n_f_dotprod:\n    bl l_xa_1\n    ret\n"
+         "l_xa_1:\n    sdot v0.4s, v1.16b, v2.16b\n    b l_xa_2\n"
+         "l_xa_2:\n    sdot v0.4s, v1.16b, v2.16b\n    ret\n" more))
+
+  ;; Faults for the DotProd rule, each with one more function: (what holds the fault . assembly).
+  (def- dotprod-faults () -> (list (pair str str))
+    (list (cons "a baseline leaf" "_f_neon:\n    sdot v0.4s, v1.16b, v2.16b\n    ret\n")
+          (cons "a private helper of a baseline leaf" "_f_neon:\n    bl l_xa_3\n    ret\nl_xa_3:\n    sdot v0.4s, v1.16b, v2.16b\n    ret\n")
+          (cons "a private helper that both tiers share" "_f_neon:\n    bl l_xa_2\n    ret\n")
+          (cons "a private helper without a caller" "l_xa_3:\n    sdot v0.4s, v1.16b, v2.16b\n    ret\n")))
+
+  ;; Assemble text for triple and count its forbidden instructions, or return -1 when a step fails. Mach-O objects of the
+  ;; Alien compiler are split at symbols, which leaves every call to a relocation, so the canary is split as well.
+  (def- count-asm-bad ((cl str) (od str) (triple str) (text str) (dir str)) -> i64 (!io !fs !fs-ro !exec)
+    (let* ((src (cat dir "/canary-dotprod.s")) (_ (write-file src (cat text (if (s/contains triple "apple") "    .subsections_via_symbols\n" ""))))
+           (c (sh/exec-cmd (list cl (cat "--target=" triple) "-mcpu=generic" "-march=armv8.2-a+dotprod" "-c" src "-o" (cat src ".o")) ""))
+           (r (if (fx= (at c 0) 0) (scan-objs od dir (list "canary-dotprod.s.o") t 0) (cons 0 (at c 2)))))
+      (if (equal (cdr r) "") (car r) (progn (print-err (cdr r)) -1))))
+
+  ;; Require each fault to add exactly one forbidden instruction for triple. Returns the failure count.
+  (def- check-dotprod-faults ((cl str) (od str) (triple str) (faults (list (pair str str))) (dir str)) -> i64 (!io !fs !fs-ro !exec)
+    (if (null faults) 0
+      (let ((n (count-asm-bad cl od triple (dotprod-asm (cdr (car faults))) dir)))
+        (if (fx= n 1) nil
+          (print-err (cat "[FAIL] DotProd canary for " triple ": sdot in " (car (car faults)) " counts " (str n) ", want 1")))
+        (fx+ (if (fx= n 1) 0 1) (check-dotprod-faults cl od triple (cdr faults) dir)))))
+
+  ;; Run the DotProd canary for each triple: the leaf and its private helpers pass, and every fault fails.
+  (def- dotprod-canaries ((cl str) (od str) (triples (list str)) (dir str)) -> i64 (!io !fs !fs-ro !exec)
+    (if (null triples) 0
+      (let* ((clean (count-asm-bad cl od (car triples) (dotprod-asm "") dir))
+             (faults (check-dotprod-faults cl od (car triples) (dotprod-faults) dir)))
+        (if (fx= clean 0) nil
+          (print-err (cat "[FAIL] DotProd canary for " (car triples) ": the DotProd leaf counts " (str clean) ", want 0")))
+        (fx+ (fx+ (if (fx= clean 0) 0 1) faults) (dotprod-canaries cl od (cdr triples) dir)))))
+
+  ;; Prove on ELF and Mach-O objects that sdot is only allowed in a DotProd leaf and in helpers that no baseline function
+  ;; reaches. Returns the failure count.
+  (def- dotprod-canary ((cl str) (od str) (macho-ok bool) (dir str)) -> i64 (!io !fs !fs-ro !exec)
+    (let* ((triples (cons "aarch64-linux-gnu" (if macho-ok (list "arm64-apple-macos11" "arm64-apple-ios15") nil)))
+           (fails (dotprod-canaries cl od triples dir)))
+      (if (fx= fails 0)
+        (print (cat "[PASS] DotProd canary (" (string-join triples ", ") "): a DotProd leaf and its private helpers pass, and sdot in "
+                    (str (len (dotprod-faults))) " kinds of baseline code is flagged")) nil)
+      fails))
 
   ;; Each I8MM Layout-2 and 4-row Q4_K/Q6_K prefill entry point reaches smmla; returns the failure count.
   (def- i8mm-uses-smmla ((od str) (obj str)) -> i64 (!io !exec)

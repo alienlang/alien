@@ -8,7 +8,6 @@
 #error "ampk_tier_i8mm.c needs -march=armv8.2-a+dotprod+i8mm"
 #endif
 
-#define AMPK_NEON_HELPERS_ONLY 1
 #include "ampk_neon_impl.h"
 
 AMPK_NEON_INLINE void i8mm_zip_2x8(int8x16_t a, int8x16_t b, int8x16_t *lo, int8x16_t *hi) {

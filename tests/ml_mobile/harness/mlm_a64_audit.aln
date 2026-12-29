@@ -8,11 +8,9 @@
   (import mlm_test_common :as tc)
 
   ;; The production architecture flags of a unit with these features on a HOST_ARCH condition, read from the
-  ;; Makefile: MLM_ISA for baseline units, MLM_ISA_DOTPROD for DotProd, and MLM_ISA_I8MM for I8MM (Section 7.1).
+  ;; Makefile: MLM_ISA for baseline units and MLM_ISA_I8MM for I8MM (Section 7.1).
   (def unit-isa ((cnd str) (feat str)) -> (list str) !fs-ro
-    (tc/mk-flags cnd (cond ((equal feat "dotprod+i8mm") "MLM_ISA_I8MM")
-                           ((equal feat "dotprod") "MLM_ISA_DOTPROD")
-                           (t "MLM_ISA"))))
+    (tc/mk-flags cnd (if (equal feat "dotprod+i8mm") "MLM_ISA_I8MM" "MLM_ISA")))
 
   ;; Audit ampk_run.c with its vision driver, as the archive ships it.
   (def run-defines ((path str)) -> (list str)

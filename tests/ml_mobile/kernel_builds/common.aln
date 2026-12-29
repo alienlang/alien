@@ -8,11 +8,9 @@
   (import mlm_c_probes :as cp)
   (import mlm_test_common :as tc)
 
-  ;; The executor units with the AArch64 features their dispatch allows beyond baseline ARMv8-A ("" for none). The
-  ;; NEON source builds two units, one per -march.
+  ;; The executor units with the AArch64 features their dispatch allows beyond baseline ARMv8-A ("" for none).
   (def units () -> (list (pair str str))
-    (list (cons "ext/ml_mobile/ampk_tier_neon.c" "")
-          (cons "ext/ml_mobile/ampk_tier_neon.c" "dotprod") (cons "ext/ml_mobile/ampk_tier_i8mm.c" "dotprod+i8mm")
+    (list (cons "ext/ml_mobile/ampk_tier_i8mm.c" "dotprod+i8mm")
           (cons "ext/ml_mobile/ampk_tier_wasm.c" "")
           (cons "ext/ml_mobile/ampk_cpu.c" "")
           (cons "ext/ml_mobile/ampk_ops_text.c" "")
@@ -30,7 +28,6 @@
   (def unit-name ((u (pair str str))) -> str
     (let ((base (sh/basename (car u))))
       (cond ((equal (cdr u) "relaxed") "ampk_tier_wasm_relaxed.c")
-            ((and (equal (cdr u) "dotprod") (equal base "ampk_tier_neon.c")) "ampk_tier_dotprod.c")
             (t base))))
 
   ;; The production flags every build uses (the Makefile's MLM_CFLAGS, Section 5.1) plus the include paths.
@@ -115,7 +112,8 @@
     (cond ((null a) nil) ((ka/has-word b (car a)) t) (t (lists-overlap-p (cdr a) b))))
 
   ;; The cold units must be exactly the Makefile's cold units, disjoint from hot MLM_UNITS, built by
-  ;; the audited cold rule, and the DotProd/I8MM units must use MLM_ISA_DOTPROD / MLM_ISA_I8MM (Section 7.1).
+  ;; the audited cold rule, and the I8MM unit must use MLM_ISA_I8MM (Section 7.1). The scalar object must keep the
+  ;; 768-byte stack limit that the I8MM tier counts for a DotProd leaf it calls.
   (def- check-cold-units () -> i64 (!io !fs-ro)
     (let ((cold (mk-flags "" "MLM_COLD_UNITS"))
           (hot (mk-flags "" "MLM_UNITS"))
@@ -133,7 +131,6 @@
                          "\t\t\t$(if $(DARWIN_HOST),--minos $(MACOS_MINOS),) --file \"$$src\" \\\n"
                          "\t\t\t--out-obj $(MLM_BUILD)/$${u%_*}_native.o || exit 1; \\\n"
                          "\tdone"))
-          (dp-rule "$(CC) $(MLM_CFLAGS) $(MLM_ISA_DOTPROD) -I$(MLM_DIR) -I$(MLM_DIR)/include -c $(MLM_DIR)/ampk_tier_neon.c -o $(MLM_BUILD)/ampk_tier_dotprod.o\n")
           (i8-rule "$(CC) $(MLM_CFLAGS) $(MLM_ISA_I8MM) -I$(MLM_DIR) -I$(MLM_DIR)/include -c $(MLM_DIR)/ampk_tier_i8mm.c"))
       (cond
         ((not (equal cold want))
@@ -147,8 +144,9 @@
                   (s/contains mk "$(MLM_BUILD)/ampk_tok_s.als: $(MLM_TOK_SRCS)\n\tmkdir -p $(@D)\n\tcat $(MLM_TOK_SRCS) > $@\n")
                   (s/contains mk wt-rule)))
          (print-err "[FAIL] unit lists: missing verified tokenizer or integer XXH64 build") 1)
-        ((not (s/contains mk dp-rule)) (print-err "[FAIL] unit lists: Makefile lacks audited DotProd rule") 1)
         ((not (s/contains mk i8-rule)) (print-err "[FAIL] unit lists: Makefile lacks audited I8MM rule") 1)
+        ((not (s/contains (read-file "ext/ml_mobile/build_scalar.aln") "\"--max-stack-bytes\" \"768\""))
+         (print-err "[FAIL] unit lists: build_scalar.aln does not limit its call chains to 768 stack bytes") 1)
         ((lists-overlap-p hot cold) (print-err "[FAIL] unit lists: MLM_UNITS and MLM_COLD_UNITS overlap") 1)
         (t 0))))
 
