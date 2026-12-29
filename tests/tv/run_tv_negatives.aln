@@ -948,11 +948,20 @@
                  (mk-r7-conv-src lean-bin olean-d cv-d) "R7 converter test failed")))
     ;; 3. R7-PA-L4 matched positive controls: `--wasm-compact --lib`, `--wasm-no-eh --lib`, and x86-64 select!
     (with-paths! td ((p-cmp "r7_cmp.aln") (w-cmp "r7_cmp.wasm") (p-noeh "r7_noeh.aln")
-                     (w-noeh "r7_noeh.wasm") (p-sel "r7_sel.aln") (e-sel "r7_sel.elf"))
+                     (w-noeh "r7_noeh.wasm") (p-sel "r7_sel.aln") (e-sel "r7_sel.elf")
+                     (p-mul "tag_mul.aln") (w-mul "tag_mul.wasm") (w-mulc "tag_mul_compact.wasm"))
       (must-wasm-tv-compile alien-tv lean-bin p-cmp
         "(def calc ((a i64) (b i64)) -> i64 (fx+ (fxshl a 2) b))\n(export-c \"calc\" calc ((a i64) (b i64)) -> i64)\n"
         w-cmp (list "--wasm-compact" "--lib")
         "[POS R7-L4-compact-lib] --wasm-compact --lib export-c certified exit 0" "R7-L4 compact-lib failed")
+      ;; An argument that is multiplied after a bare `x & 7` test: Stage 3 has to know that its tag is 0 to match `x * 3`
+      ;; with `(x >> 3) * 24`. Without that fact `mula` is refused, and `mulb` with `--wasm-compact`.
+      (let ((mul-src (cat "(def mula ((a i64) (b i64)) -> i64 (fx+ (fx* a 3) b))\n(def mulb ((a i64) (b i64)) -> i64 (fx+ a (fx* b 3)))\n"
+                          "(export-c \"mula\" mula ((a i64) (b i64)) -> i64)\n(export-c \"mulb\" mulb ((a i64) (b i64)) -> i64)\n")))
+        (must-wasm-tv-compile alien-tv lean-bin p-mul mul-src w-mul (list "--lib")
+          "[POS tag-fact-lib] --lib multiplied arguments certified exit 0" "tag-fact lib failed")
+        (must-wasm-tv-compile alien-tv lean-bin p-mul mul-src w-mulc (list "--wasm-compact" "--lib")
+          "[POS tag-fact-compact-lib] --wasm-compact --lib multiplied arguments certified exit 0" "tag-fact compact-lib failed"))
       (must-wasm-tv-compile alien-tv lean-bin p-noeh
         "(def sumr ((n i64)) -> i64 (if (fx<= n 0) 0 (fx+ n (sumr (fx- n 1)))))\n(export-c \"sumr\" sumr ((n i64)) -> i64)\n"
         w-noeh (list "--wasm-no-eh" "--lib")

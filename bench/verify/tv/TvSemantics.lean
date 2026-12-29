@@ -4778,6 +4778,8 @@ def extractAnd7? : SymExpr → Option SymExpr
   | .bin .bitAnd (.const k) x => if k == 7 then some x else none
   | _ => none
 
+/-- The facts after a branch on `cond` went `taken`. Wasm code also branches on `x & 7` itself, without a comparison:
+    if that branch is not taken, `x & 7` is 0. -/
 def addCondFacts (cond : SymExpr) (taken : Bool) (facts : List SymExpr) : List SymExpr :=
   match cond with
   | .bin .eq a (.const k) =>
@@ -4788,7 +4790,7 @@ def addCondFacts (cond : SymExpr) (taken : Bool) (facts : List SymExpr) : List S
       if !taken && k == 0 then match extractAnd7? a with | some x => x :: facts | none => facts else facts
   | .bin .ne (.const k) a =>
       if !taken && k == 0 then match extractAnd7? a with | some x => x :: facts | none => facts else facts
-  | _ => facts
+  | _ => if taken then facts else match extractAnd7? cond with | some x => x :: facts | none => facts
 
 private theorem extractAnd7_sound (slots effEnv : Nat → Option Int64) (a x : SymExpr)
     (hext : extractAnd7? a = some x) (hz : evalSym slots effEnv a = some 0) :
@@ -4865,7 +4867,12 @@ theorem addCondFacts_sound (slots effEnv : Nat → Option Int64) (cond : SymExpr
                   exact (beq_iff_eq.mp heq).symm.trans htk.2
               subst hva; exact hPush x (extractAnd7_sound slots effEnv a x hext ha)
     · exact hf
-  · exact hf
+  · cases taken with
+    | true => exact hf
+    | false =>
+        have hz : cv = 0 := by simpa using ht
+        subst hz; simp only [Bool.false_eq_true, ite_false]; cases hext : extractAnd7? cond with
+        | none => exact hf | some x => exact hPush x (extractAnd7_sound slots effEnv cond x hext hc)
 
 /-- Canonical acyclic cutpoint-to-cutpoint symbolic decision tree shared across Stage 1, Stage 2, and Stage 3! -/
 inductive SymTree where
@@ -5660,14 +5667,14 @@ theorem addCondFacts_fresh (k : Nat) (cond : SymExpr) (taken : Bool) (facts : Li
       · cases he
     · cases he
   unfold addCondFacts
-  split <;> first | exact hf | (
+  split <;> (
     split
-    · cases he : extractAnd7? _ with
+    all_goals first | exact hf | (
+      cases he : extractAnd7? _ with
       | none => exact hf | some x =>
           intro e hm; cases hm with
-          | head => first | exact hExt _ x he hc.1 | exact hExt _ x he hc.2
-          | tail _ ht => exact hf e ht
-    · exact hf)
+          | head => first | exact hExt _ x he hc.1 | exact hExt _ x he hc.2 | exact hExt _ x he hc
+          | tail _ ht => exact hf e ht))
 
 /-- Definedness & freshness predicate along the taken execution path of a pure/ite/trap callee tree! -/
 def PureTreeDef (slots effEnv : Nat → Option Int64) (k : Nat) : SymTree → Prop
