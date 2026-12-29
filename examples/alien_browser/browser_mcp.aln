@@ -1,0 +1,149 @@
+;;; examples/alien_browser/browser_mcp.aln -- Thin read-only stdio JSONL MCP server for AlienBrowser
+;;; Uses static capabilities (!io !fs-ro !try): zero file writes, zero network, zero subprocesses, zero JS exec.
+;;; All protocol logic and rendering execute in pure browser_mcp_core.aln.
+;;; Build: build/alien --lib-dir lib --lib-dir examples/alien_browser -O2 --file examples/alien_browser/browser_mcp.aln --bin /tmp/ab_mcp
+;;; Run:   /tmp/ab_mcp --call main
+
+(import result :as res)
+(import browser_mcp_core :as mcp)
+
+;; Maximum bytes accepted for one JSON-RPC request line on stdin (1 MiB).
+(def- max-line-bytes () -> i64 1048576)
+
+;; Static fallback JSON-RPC error emitted when stdin read or framing fails unexpectedly.
+(def- static-err ((msg str)) -> str
+  (cat "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32603,\"message\":\"" msg "\"}}"))
+
+;; Write one JSON-RPC response line to stdout, logging transport failures to stderr only.
+(def- write-resp-line ((line str)) -> bool (!io !try)
+  (let ((wr (xa-try (lambda () (write-stdout (cat line "\n"))))))
+    (if (eq (at wr 0) 'ok)
+      t
+      (progn (print-err "browser-mcp: stdout write failed") nil))))
+
+;; Read a validated regular local file bounded by max-bytes (rejects symlinks, dirs, devices, and oversized files).
+(def- read-bounded-file ((path str) (max-bytes i64)) -> (res/Result str str) (!fs-ro !try)
+  (match (mcp/mcp-validate-path path)
+    ((res/Err e) (res/Err e))
+    ((res/Ok clean-path)
+     (let ((sr (xa-try (lambda () (sys-lstat clean-path)))))
+       (cond
+         ((not (eq (at sr 0) 'ok)) (res/Err "file stat failed"))
+         ((null (at sr 1)) (res/Err "file not found"))
+         (t
+          (let* ((st (at sr 1))
+                 (fsize (int (nth 0 st)))
+                 (mode (int (nth 2 st))))
+            (cond
+              ((not (fx= (fxand mode 61440) 32768)) (res/Err "path must refer to a regular non-symlink file"))
+              ((or (fx< fsize 0) (fx> fsize max-bytes)) (res/Err "file exceeds maxBytes limit"))
+              (t
+               (let ((rr (xa-try (lambda () (read-file clean-path)))))
+                 (cond
+                   ((not (eq (at rr 0) 'ok)) (res/Err "file read failed"))
+                   ((not (stringp (at rr 1))) (res/Err "file read returned non-string"))
+                   ((fx> (len (str (at rr 1))) max-bytes) (res/Err "file grew past maxBytes limit"))
+                   (t (res/Ok (str (at rr 1)))))))))))))))
+
+;; Run one validated ToolReq against bounded local file bytes and measure duration in microseconds.
+(def- run-tool-req ((req mcp/ToolReq)) -> mcp/ToolResp (!io !fs-ro !try)
+  (let ((t0 (sys-time-ns)))
+    (match (read-bounded-file (mcp/toolreq-path req) (mcp/toolreq-max-bytes req))
+      ((res/Err e) (mcp/make-toolresp nil e))
+      ((res/Ok src)
+       (let* ((t1 (sys-time-ns))
+              (us (/ (- t1 t0) 1000))
+              (er (xa-try (lambda () (mcp/mcp-exec-tool-bytes req src us)))))
+         (if (eq (at er 0) 'ok)
+           (at er 1)
+           (mcp/make-toolresp nil "internal tool execution error")))))))
+
+;; Trim a single trailing CR byte so CRLF-delimited stdio clients work cleanly.
+(def- trim-cr ((line str)) -> str
+  (let ((n (len line)))
+    (if (and (fx> n 0) (fx= (byte line (fx- n 1)) 13)) (sub line 0 (fx- n 1)) line)))
+
+;; True when line contains only ASCII whitespace characters.
+(def- blank-line? ((s str) (i i64) (n i64)) -> bool
+  (if (fx>= i n)
+    t
+    (let ((b (byte s i)))
+      (if (or (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 13))
+        (blank-line? s (fx+ i 1) n)
+        nil))))
+
+;; Process one newline-delimited JSON-RPC line; notifications and responses emit nothing.
+(def- process-line ((raw str)) -> bool (!io !fs-ro !try)
+  (let ((line (trim-cr raw)))
+    (cond
+      ((fx> (len line) (max-line-bytes))
+       (write-resp-line "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32600,\"message\":\"request line exceeds 1 MiB limit\"}}"))
+      ((blank-line? line 0 (len line)) t)
+      (t
+       (let ((hr (xa-try (lambda () (mcp/mcp-handle-line line run-tool-req)))))
+         (cond
+           ((not (eq (at hr 0) 'ok))
+            (progn (print-err "browser-mcp: internal request failure")
+                   (write-resp-line (static-err "internal server error"))))
+           ((stringp (at hr 1)) (write-resp-line (str (at hr 1))))
+           (t t)))))))
+
+;; Append chunk[i..end) into linear !strbuf in O(end - i).
+(def- push-u8-range! ((sb !strbuf) (chunk u8-vec) (i i64) (end i64)) -> !strbuf
+  (if (fx>= i end)
+    sb
+    (push-u8-range! (strbuf-push-byte! sb (u8-vec-ref chunk i)) chunk (fx+ i 1) end)))
+
+;; Consume complete lines from chunk, discarding oversized lines in O(1) memory until the next LF.
+(def- consume-chunk ((chunk u8-vec) (pos i64) (clen i64) (sb !strbuf) (discard bool)) -> i64 (!io !fs-ro !try)
+  (if (fx>= pos clen)
+    (read-loop sb discard)
+    (let ((nl (u8-vec-find chunk 10 pos)))
+      (if (fx< nl 0)
+        (let ((rem (fx- clen pos)))
+          (if (or discard (fx> (fx+ (strbuf-len sb) rem) (max-line-bytes)))
+            (read-loop (strbuf-clear! sb) t)
+            (read-loop (push-u8-range! sb chunk pos clen) nil)))
+        (let ((seg-len (fx- nl pos)))
+          (if (or discard (fx> (fx+ (strbuf-len sb) seg-len) (max-line-bytes)))
+            (if (write-resp-line "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32600,\"message\":\"request line exceeds 1 MiB limit\"}}")
+              (consume-chunk chunk (fx+ nl 1) clen (strbuf-clear! sb) nil)
+              1)
+            (let* (((sb1 !strbuf) (push-u8-range! sb chunk pos nl))
+                   (ok (process-line (strbuf-to-str sb1))))
+              (if ok
+                (consume-chunk chunk (fx+ nl 1) clen (strbuf-new 256) nil)
+                1))))))))
+
+;; Read bounded 64 KiB raw stdin chunks and dispatch line-delimited JSON-RPC frames.
+(def- read-loop ((sb !strbuf) (discard bool)) -> i64 (!io !fs-ro !try)
+  (let ((rr (xa-try (lambda () (sys-fd-read-bytes 0 65536)))))
+    (if (not (eq (at rr 0) 'ok))
+      (progn (print-err "browser-mcp: stdin read error")
+             (write-resp-line (static-err "stdin read error"))
+             1)
+      (let* ((chunk (at rr 1))
+             (clen (u8-vec-len chunk)))
+        (if (fx= clen 0)
+          (cond
+            (discard
+             (if (write-resp-line "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32600,\"message\":\"request line exceeds 1 MiB limit\"}}")
+               0
+               1))
+            ((fx> (strbuf-len sb) 0)
+             (if (process-line (strbuf-to-str sb)) 0 1))
+            (t 0))
+          (consume-chunk chunk 0 clen sb discard))))))
+
+;; Check whether CLI argv requests usage help.
+(def- has-help? ((xs (list str))) -> bool
+  (cond
+    ((null xs) nil)
+    ((or (equal (car xs) "--help") (equal (car xs) "-h")) t)
+    (t (has-help? (cdr xs)))))
+
+;; Entry point serving MCP JSON-RPC 2.0 over stdio until EOF.
+(def main () -> i64 (!io !fs-ro !try)
+  (if (has-help? (cdr (sys-argv)))
+    (progn (print-err "Usage: browser_mcp [--help] (serves read-only MCP JSON-RPC 2.0 over stdio)") 0)
+    (read-loop (strbuf-new 256) nil)))

@@ -1,0 +1,224 @@
+;;; tests/browser/js/test_browser_mcp.aln -- Pure tests for AlienBrowser MCP protocol & Tier-2 preview
+;;; Run with:
+;;;   build/alien --lib-dir lib --lib-dir examples/alien_browser -O2 --strict-types --file tests/browser/js/test_browser_mcp.aln --run main
+;;;   build/alien --lib-dir lib --lib-dir examples/alien_browser -O1 --check-contracts --strict-types --file tests/browser/js/test_browser_mcp.aln --run main
+
+(import result :as res)
+(import json :as json)
+(import browser.verify_sec :as vs)
+(import browser.sec_url :as u)
+(import browser.aml_ast :as ast)
+(import browser.aml_bin :as ab)
+(import browser.sec_validate :as sv)
+(import browser.browser :as br)
+(import browser_mcp_core :as mcp)
+
+;; Sample pure Tier-0 AML document used across all 5 MCP tool tests.
+(def- sample-aml () -> str
+  "(aml 1
+     (head
+       (title \"MCP AML Fixture\")
+       (meta (lang \"en\") (desc \"Fixture for AlienBrowser MCP\"))
+       (caps none)
+       (theme
+         (token bg #0e1116)
+         (token fg #e6edf3)
+         (style root (bg @bg) (fg @fg) (pad 16px) (gap 8px))))
+     (view
+       (page :style root
+         (h1 \"AlienBrowser MCP\")
+         (p \"Deterministic read-only rendering without network fetches.\")
+         (btn :bg #238636 :fg #ffffff \"Inspect\"))))")
+
+;; Sample realistic HTML5 document with relative links, local img, external img, script, and javascript link.
+(def- sample-html5 () -> str
+  "<!doctype html>
+<html lang=\"en\"><head><title>HTML5 Fixture</title>
+<style>body{color:#111;background:#fff}h1{font-size:20px}</style>
+<script>window.evil=true;</script></head>
+<body>
+<a href=\"#main\">Skip link</a>
+<nav><a href=\"/docs.html\">Docs</a><a href=\"javascript:alert(1)\">Bad</a><a href=\"https://example.org/\">Ext</a></nav>
+<main id=\"main\">
+<h1>Benchmark Overview</h1>
+<img src=\"/mark.svg\" width=\"24\" height=\"24\" alt=\"Logo\">
+<img src=\"https://cdn.example.net/banner.png\" alt=\"Banner\">
+<p>Zero network preview renders static HTML5 content safely.</p>
+</main></body></html>")
+
+;; Return true when needle occurs anywhere inside hay.
+(def- has-sub? ((hay str) (needle str)) -> bool
+  (fx>= (string-find hay needle 0) 0))
+
+;; Pure in-memory tool dispatcher mapping virtual fixture paths to AML, HTML5, or PDF bytes.
+(def- run-fixture ((req mcp/ToolReq)) -> mcp/ToolResp
+  (let ((p (mcp/toolreq-path req)))
+    (cond
+      ((equal p "fixture/page.aml") (mcp/mcp-exec-tool-bytes req (sample-aml) 42))
+      ((equal p "fixture/page.html") (mcp/mcp-exec-tool-bytes req (sample-html5) 73))
+      ((equal p "fixture/bad.pdf") (mcp/mcp-exec-tool-bytes req "NOT_A_PDF" 10))
+      (t (mcp/make-toolresp nil (cat "missing fixture: " p))))))
+
+;; Invoke mcp-handle-line and assert non-nil string response.
+(def- call-mcp ((line str)) -> str
+  (let ((r (mcp/mcp-handle-line line run-fixture)))
+    (if (stringp r) (str r) "")))
+
+;; Extract inner text string from an MCP tools/call JSON-RPC response, or "" on failure.
+(def- tool-text ((resp-json str)) -> str
+  (let ((pr (json/parse-unique resp-json)))
+    (if (not (car pr))
+      ""
+      (let* ((obj (cdr pr))
+             (res (get obj "result"))
+             (cnt (if (mapp res) (get res "content") nil))
+             (el (if (and (vecp cnt) (fx> (len cnt) 0)) (at cnt 0) nil)))
+        (if (mapp el) (json/json-get-str el "text" "") "")))))
+
+;; Return true when an MCP tools/call JSON-RPC response carries isError: true.
+(def- tool-is-err? ((resp-json str)) -> bool
+  (let ((pr (json/parse-unique resp-json)))
+    (if (not (car pr))
+      nil
+      (let ((res (get (cdr pr) "result")))
+        (and (mapp res) (json/json-true-p (get res "isError")))))))
+
+;; Return JSON-RPC error code from resp-json, or 0 if not an error envelope.
+(def- rpc-err-code ((resp-json str)) -> i64
+  (let ((pr (json/parse-unique resp-json)))
+    (if (not (car pr))
+      0
+      (let ((err (get (cdr pr) "error")))
+        (if (mapp err) (json/json-get-int err "code" 0) 0)))))
+
+;; Update (pass . fail) tally for one assertion.
+(def- chk ((tally (pair i64 i64)) (ok bool) (label str)) -> (pair i64 i64) !io
+  (if ok
+    (progn (print (cat "[PASS] " label "\n")) (cons (fx+ (car tally) 1) (cdr tally)))
+    (progn (print (cat "[FAIL] " label "\n")) (cons (car tally) (fx+ (cdr tally) 1)))))
+
+;; Test initialize negotiation, ping, server/discover, tools/list, and notifications.
+(def- test-protocol ((t0 (pair i64 i64))) -> (pair i64 i64) !io
+  (let* ((i1 (call-mcp "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2026-07-28\",\"capabilities\":{},\"clientInfo\":{\"name\":\"t\",\"version\":\"1\"}}}"))
+         (i2 (call-mcp "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\"}}"))
+         (i3 (call-mcp "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\"}}"))
+         (i4 (call-mcp "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-03-26\"}}"))
+         (i5 (call-mcp "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"1999-01-01\"}}"))
+         (pg (call-mcp "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"ping\"}"))
+         (dc (call-mcp "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"server/discover\"}"))
+         (tl (call-mcp "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"tools/list\"}"))
+         (nt (mcp/mcp-handle-line "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}" run-fixture))
+         (rp (mcp/mcp-handle-line "{\"jsonrpc\":\"2.0\",\"id\":9,\"result\":{}}" run-fixture))
+         (t1 (chk t0 (has-sub? i1 "\"protocolVersion\":\"2026-07-28\"") "init 2026-07-28"))
+         (t2 (chk t1 (has-sub? i2 "\"protocolVersion\":\"2025-11-25\"") "init 2025-11-25"))
+         (t3 (chk t2 (has-sub? i3 "\"protocolVersion\":\"2025-06-18\"") "init 2025-06-18"))
+         (t4 (chk t3 (has-sub? i4 "\"protocolVersion\":\"2025-03-26\"") "init 2025-03-26"))
+         (t5 (chk t4 (has-sub? i5 "\"protocolVersion\":\"2026-07-28\"") "init fallback default"))
+         (t6 (chk t5 (has-sub? pg "\"result\":{}") "ping ok"))
+         (t7 (chk t6 (and (has-sub? dc "\"supportedProtocolVersions\"") (has-sub? dc "\"browser_render\"")) "server/discover"))
+         (t8 (chk t7 (and (has-sub? tl "\"browser_render\"") (has-sub? tl "\"browser_a11y\"")
+                          (has-sub? tl "\"browser_reader\"") (has-sub? tl "\"browser_find\"")
+                          (has-sub? tl "\"browser_devtools\"") (has-sub? tl "\"readOnlyHint\":true")) "tools/list 5 read-only"))
+         (t9 (chk t8 (null nt) "notification emits nil"))
+         (t10 (chk t9 (null rp) "response emits nil")))
+    t10))
+
+;; Test malformed JSON, invalid requests, unknown method, unknown tool, path traversal, and invalid args.
+(def- test-errors ((t0 (pair i64 i64))) -> (pair i64 i64) !io
+  (let* ((e-bad (call-mcp "{broken"))
+         (e-dup (call-mcp "{\"jsonrpc\":\"2.0\",\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}"))
+         (e-ver (call-mcp "{\"jsonrpc\":\"1.0\",\"id\":1,\"method\":\"ping\"}"))
+         (e-bat (call-mcp "[{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}]"))
+         (e-nid (call-mcp "{\"jsonrpc\":\"2.0\",\"id\":null,\"method\":\"ping\"}"))
+         (e-um (call-mcp "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"nope/method\"}"))
+         (e-ut (call-mcp "{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"tools/call\",\"params\":{\"name\":\"bad_tool\",\"arguments\":{}}}"))
+         (e-tr1 (call-mcp "{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"tools/call\",\"params\":{\"name\":\"browser_render\",\"arguments\":{\"path\":\"../secret.aml\"}}}"))
+         (e-tr2 (call-mcp "{\"jsonrpc\":\"2.0\",\"id\":13,\"method\":\"tools/call\",\"params\":{\"name\":\"browser_render\",\"arguments\":{\"path\":\"a/../b.aml\"}}}"))
+         (e-tr3 (call-mcp "{\"jsonrpc\":\"2.0\",\"id\":14,\"method\":\"tools/call\",\"params\":{\"name\":\"browser_render\",\"arguments\":{\"path\":\"-evil.aml\"}}}"))
+         (e-tr4 (call-mcp "{\"jsonrpc\":\"2.0\",\"id\":15,\"method\":\"tools/call\",\"params\":{\"name\":\"browser_render\",\"arguments\":{\"path\":\"a\\\\b.aml\"}}}"))
+         (e-w0 (call-mcp "{\"jsonrpc\":\"2.0\",\"id\":16,\"method\":\"tools/call\",\"params\":{\"name\":\"browser_render\",\"arguments\":{\"path\":\"fixture/page.aml\",\"width\":0}}}"))
+         (e-q0 (call-mcp "{\"jsonrpc\":\"2.0\",\"id\":17,\"method\":\"tools/call\",\"params\":{\"name\":\"browser_find\",\"arguments\":{\"path\":\"fixture/page.aml\",\"query\":\"\"}}}"))
+         (e-pdf (call-mcp "{\"jsonrpc\":\"2.0\",\"id\":18,\"method\":\"tools/call\",\"params\":{\"name\":\"browser_render\",\"arguments\":{\"path\":\"fixture/bad.pdf\"}}}"))
+         (t1 (chk t0 (fx= (rpc-err-code e-bad) -32700) "malformed JSON -> -32700"))
+         (t2 (chk t1 (fx= (rpc-err-code e-dup) -32700) "duplicate key -> -32700"))
+         (t3 (chk t2 (fx= (rpc-err-code e-ver) -32600) "bad jsonrpc version -> -32600"))
+         (t4 (chk t3 (fx= (rpc-err-code e-bat) -32600) "batch array rejected -> -32600"))
+         (t5 (chk t4 (fx= (rpc-err-code e-nid) -32600) "null id rejected -> -32600"))
+         (t6 (chk t5 (fx= (rpc-err-code e-um) -32601) "unknown method -> -32601"))
+         (t7 (chk t6 (and (tool-is-err? e-ut) (has-sub? (tool-text e-ut) "Unknown tool")) "unknown tool -> isError true"))
+         (t8 (chk t7 (and (tool-is-err? e-tr1) (tool-is-err? e-tr2) (tool-is-err? e-tr3) (tool-is-err? e-tr4)) "traversal/flag/backslash rejected"))
+         (t9 (chk t8 (and (tool-is-err? e-w0) (tool-is-err? e-q0) (tool-is-err? e-pdf)) "bad width/query/pdf rejected")))
+    t9))
+
+;; Test all 5 tools on pure AML fixture plus truncation behavior.
+(def- test-aml-tools ((t0 (pair i64 i64))) -> (pair i64 i64) !io
+  (let* ((r-ren (call-mcp "{\"jsonrpc\":\"2.0\",\"id\":20,\"method\":\"tools/call\",\"params\":{\"name\":\"browser_render\",\"arguments\":{\"path\":\"fixture/page.aml\"}}}"))
+         (r-a11 (call-mcp "{\"jsonrpc\":\"2.0\",\"id\":21,\"method\":\"tools/call\",\"params\":{\"name\":\"browser_a11y\",\"arguments\":{\"path\":\"fixture/page.aml\"}}}"))
+         (r-rdr (call-mcp "{\"jsonrpc\":\"2.0\",\"id\":22,\"method\":\"tools/call\",\"params\":{\"name\":\"browser_reader\",\"arguments\":{\"path\":\"fixture/page.aml\"}}}"))
+         (r-fnd (call-mcp "{\"jsonrpc\":\"2.0\",\"id\":23,\"method\":\"tools/call\",\"params\":{\"name\":\"browser_find\",\"arguments\":{\"path\":\"fixture/page.aml\",\"query\":\"network\",\"wholeWord\":true}}}"))
+         (r-dev (call-mcp "{\"jsonrpc\":\"2.0\",\"id\":24,\"method\":\"tools/call\",\"params\":{\"name\":\"browser_devtools\",\"arguments\":{\"path\":\"fixture/page.aml\"}}}"))
+         (r-trn (call-mcp "{\"jsonrpc\":\"2.0\",\"id\":25,\"method\":\"tools/call\",\"params\":{\"name\":\"browser_reader\",\"arguments\":{\"path\":\"fixture/page.aml\",\"maxOutputBytes\":256}}}"))
+         (t1 (chk t0 (and (not (tool-is-err? r-ren)) (has-sub? (tool-text r-ren) "\"security_tier\":0")
+                          (has-sub? (tool-text r-ren) "\"no_auto_fetch\":true") (has-sub? (tool-text r-ren) "\"tile_count\":6")) "AML browser_render"))
+         (t2 (chk t1 (and (not (tool-is-err? r-a11)) (has-sub? (tool-text r-a11) "heading") (has-sub? (tool-text r-a11) "button")) "AML browser_a11y"))
+         (t3 (chk t2 (and (not (tool-is-err? r-rdr)) (has-sub? (tool-text r-rdr) "\"word_count\":")) "AML browser_reader"))
+         (t4 (chk t3 (and (not (tool-is-err? r-fnd)) (has-sub? (tool-text r-fnd) "\"match_count\":1")) "AML browser_find"))
+         (t5 (chk t4 (and (not (tool-is-err? r-dev)) (has-sub? (tool-text r-dev) "\"kind\":\"aml\"") (has-sub? (tool-text r-dev) "\"security\":")) "AML browser_devtools"))
+         (t6 (chk t5 (and (not (tool-is-err? r-trn)) (has-sub? (tool-text r-trn) "\"truncated\":true")) "AML reader truncation")))
+    t6))
+
+;; Test all 5 tools on HTML5 fixture: Tier-2 denied by default, allowed with allowTier2Preview: true.
+(def- test-html5-tier2 ((t0 (pair i64 i64))) -> (pair i64 i64) !io
+  (let* ((d-ren (call-mcp "{\"jsonrpc\":\"2.0\",\"id\":30,\"method\":\"tools/call\",\"params\":{\"name\":\"browser_render\",\"arguments\":{\"path\":\"fixture/page.html\"}}}"))
+         (d-a11 (call-mcp "{\"jsonrpc\":\"2.0\",\"id\":31,\"method\":\"tools/call\",\"params\":{\"name\":\"browser_a11y\",\"arguments\":{\"path\":\"fixture/page.html\"}}}"))
+         (d-rdr (call-mcp "{\"jsonrpc\":\"2.0\",\"id\":32,\"method\":\"tools/call\",\"params\":{\"name\":\"browser_reader\",\"arguments\":{\"path\":\"fixture/page.html\"}}}"))
+         (d-fnd (call-mcp "{\"jsonrpc\":\"2.0\",\"id\":33,\"method\":\"tools/call\",\"params\":{\"name\":\"browser_find\",\"arguments\":{\"path\":\"fixture/page.html\",\"query\":\"preview\"}}}"))
+         (d-dev (call-mcp "{\"jsonrpc\":\"2.0\",\"id\":34,\"method\":\"tools/call\",\"params\":{\"name\":\"browser_devtools\",\"arguments\":{\"path\":\"fixture/page.html\"}}}"))
+         (a-ren (call-mcp "{\"jsonrpc\":\"2.0\",\"id\":40,\"method\":\"tools/call\",\"params\":{\"name\":\"browser_render\",\"arguments\":{\"path\":\"fixture/page.html\",\"allowTier2Preview\":true}}}"))
+         (a-a11 (call-mcp "{\"jsonrpc\":\"2.0\",\"id\":41,\"method\":\"tools/call\",\"params\":{\"name\":\"browser_a11y\",\"arguments\":{\"path\":\"fixture/page.html\",\"allowTier2Preview\":true}}}"))
+         (a-rdr (call-mcp "{\"jsonrpc\":\"2.0\",\"id\":42,\"method\":\"tools/call\",\"params\":{\"name\":\"browser_reader\",\"arguments\":{\"path\":\"fixture/page.html\",\"allowTier2Preview\":true}}}"))
+         (a-fnd (call-mcp "{\"jsonrpc\":\"2.0\",\"id\":43,\"method\":\"tools/call\",\"params\":{\"name\":\"browser_find\",\"arguments\":{\"path\":\"fixture/page.html\",\"query\":\"benchmark\",\"allowTier2Preview\":true}}}"))
+         (a-dev (call-mcp "{\"jsonrpc\":\"2.0\",\"id\":44,\"method\":\"tools/call\",\"params\":{\"name\":\"browser_devtools\",\"arguments\":{\"path\":\"fixture/page.html\",\"allowTier2Preview\":true}}}"))
+         (t1 (chk t0 (and (tool-is-err? d-ren) (tool-is-err? d-a11) (tool-is-err? d-rdr) (tool-is-err? d-fnd) (tool-is-err? d-dev))
+                  "HTML5 denied by default on all 5 tools"))
+         (t2 (chk t1 (and (not (tool-is-err? a-ren)) (has-sub? (tool-text a-ren) "\"security_tier\":2")
+                          (has-sub? (tool-text a-ren) "\"network_fetched\":false") (has-sub? (tool-text a-ren) "\"js_executed\":false"))
+                  "HTML5 allowTier2Preview render"))
+         (t3 (chk t2 (and (not (tool-is-err? a-a11)) (has-sub? (tool-text a-a11) "Benchmark Overview")) "HTML5 allowTier2Preview a11y"))
+         (t4 (chk t3 (and (not (tool-is-err? a-rdr)) (has-sub? (tool-text a-rdr) "Zero network preview")) "HTML5 allowTier2Preview reader"))
+         (t5 (chk t4 (and (not (tool-is-err? a-fnd)) (has-sub? (tool-text a-fnd) "\"match_count\":1")) "HTML5 allowTier2Preview find"))
+         (t6 (chk t5 (and (not (tool-is-err? a-dev)) (has-sub? (tool-text a-dev) "\"kind\":\"html\"")
+                          (has-sub? (tool-text a-dev) "\"scripts_ran\":0")) "HTML5 allowTier2Preview devtools")))
+    t6))
+
+;; Verify Tier-2 preview sanitizer still fails closed on hostile inline SVG external refs.
+(def- test-svg-still-blocked ((t0 (pair i64 i64))) -> (pair i64 i64) !io
+  (let* ((orig (u/make-origin (vs/SCHEME-HTTPS) "https" "alien.invalid" 443 nil))
+         (apol (sv/audit-default-policy))
+         (svg-nd (ast/make-amlnode (ast/NK-SVG) 0 0 (ast/SENTINEL-ACTION-NONE) "<svg><script>alert(1)</script></svg>" 0 0 nil nil))
+         (js-ln (ast/make-amlnode (ast/NK-LINK) 0 0 (ast/SENTINEL-ACTION-NONE) "javascript:alert(1)" 0 0 nil nil))
+         (root (ast/make-amlnode (ast/NK-PAGE) 0 0 (ast/SENTINEL-ACTION-NONE) "" 0 0 nil (list svg-nd js-ln)))
+         (caps (ast/make-capmanifest 5 0 (list ":same-origin") (list ":same-origin") nil nil))
+         (doc (ast/make-amldoc 1 (ast/make-amlmeta "bad" "en" "bad") caps (vec (ast/default-computed-style)) root nil 2))
+         (san (mcp/mcp-tier2-preview-doc doc orig apol))
+         (blocked (match (ab/aml-encode-bin san 2)
+                    ((res/Err _) t)
+                    ((res/Ok bin)
+                     (match (br/browser-load-amlb bin orig apol 320 200 255 nil)
+                       ((res/Err _) t)
+                       ((res/Ok _) nil)))))
+         (san-ln (car (cdr (ast/amlnode-children (ast/amldoc-root san))))))
+    (chk (chk t0 blocked "Tier-2 preview still blocks SVG script")
+         (fx= (ast/amlnode-kind san-ln) (ast/NK-SPAN))
+         "javascript link neutralized to NK-SPAN")))
+
+;; Entry point running all AlienBrowser MCP protocol, security, and Tier-2 preview checks.
+(def main () -> i64 !io
+  (let* ((t0 (cons 0 0))
+         (t1 (test-protocol t0))
+         (t2 (test-errors t1))
+         (t3 (test-aml-tools t2))
+         (t4 (test-html5-tier2 t3))
+         (t5 (test-svg-still-blocked t4)))
+    (print (cat "test_browser_mcp: " (str (car t5)) " passed, " (str (cdr t5)) " failed\n"))
+    (if (fx= (cdr t5) 0) 0 1)))
