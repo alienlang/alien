@@ -403,6 +403,9 @@
 ;;;         and control-char rejection, DoS budgets, absolute error offsets) and canonical unquoted
 ;;;         section / key-value emitters (--strict-types --caps none, -O2 --fail-on-opt-fallback,
 ;;;         AArch64 -O2 under qemu-aarch64, and Wasm32 compact).
+;;;   base64_checked base64_checked strict RFC 4648 Base64, Base64url and Base32 validator, exact-size decoder and
+;;;         canonical encoder, with parity against base64 on every text of up to 5 characters over 8 bytes (same
+;;;         modes as ini_checked), --check-contracts at -O1 and -O2, and an exact 0 B allocation gate over 10,000 rounds.
 ;;;   yaml_checked yaml_checked YAML 1.2 lexical and block/flow structure validator with fixed resource bounds and
 ;;;         canonical double-quoted scalar emitter (--strict-types --caps none, -O2 --fail-on-opt-fallback,
 ;;;         AArch64 -O2 under qemu-aarch64, and Wasm32 compact).
@@ -1974,6 +1977,7 @@
     ((equal name "parquet_checked") '(("13600" "gc-probe-small") ("1360000" "gc-probe-large")))
     ((equal name "pdf_checked") '(("329" "gc-probe-warm") ("3290329" "gc-probe-hot")))
     ((equal name "jpeg_checked") '(("146" "probe-zero-alloc-1") ("146000" "probe-zero-alloc-1000")))
+    ((equal name "base64_checked") '(("\"BASE64_CHECKED_ALLOC_OK\"" "gc-probe-0") ("\"BASE64_CHECKED_ALLOC_OK\"" "gc-probe-10000")))
     (t (let ((row (checked-codec-spec name
                     '(("gzip_checked" "95" "949905") ("zstd_checked" "266" "2659734")
                       ("bzip2_checked" "136" "1384865") ("xz_checked" "116" "1159884")
@@ -2161,6 +2165,27 @@
 (def- run-checked-codec ((repo-dir str) (alien str) (tmp-dir str) (name str) (file str) (marker str)
                          (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs !fs-ro !exec !try)
   (run-checked-codec-wasm repo-dir alien tmp-dir name file marker nil tally))
+
+;; Build a checked codec suite at -O2 and require gc-probe-0 and gc-probe-10000, whose setups are identical, to report
+;; the same ALLOC_BYTES under GC64K: the exact match is the evidence for 0 B per round.
+(def- run-checked-codec-alloc ((repo-dir str) (alien str) (tmp-dir str) (name str) (file str) (marker str)
+                               (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
+  (let* ((bin (sh/path-join tmp-dir (cat name "_alloc")))
+         (t1 (run-marker-check repo-dir (cat name " zero-alloc build -O2")
+               (list alien "-O2" "--strict-types" "--caps" "none" "--lib-dir" "lib" "--file" file "--bin" bin)
+               nil nil tally)))
+    (if (not (sh/file-p bin)) t1
+      (let* ((r0 (sh/exec-timeout 60 nil (list bin "--gc-size" "65536" "--gc-stats" "--call" "gc-probe-0") ""))
+             (o0 (cat (at r0 1) (at r0 2)))
+             (rn (sh/exec-timeout 60 nil (list bin "--gc-size" "65536" "--gc-stats" "--call" "gc-probe-10000") ""))
+             (on (cat (at rn 1) (at rn 2)))
+             (a0 (stat-figure o0 "ALLOC_BYTES="))
+             (an (stat-figure on "ALLOC_BYTES="))
+             (ok (and (fx= (at r0 0) 0) (fx= (at rn 0) 0) (s/contains o0 marker) (s/contains on marker)
+                      (fx> a0 0) (fx= an a0))))
+        (print (cat (if ok "[PASS] " "[FAIL] ") name " 0 vs 10000 rounds GC64K zero-alloc: alloc0=" (str a0)
+                    ", alloc10000=" (str an)))
+        (if ok (cons (fx+ (car t1) 1) (cdr t1)) (cons (car t1) (fx+ (cdr t1) 1)))))))
 
 ;; Checked codec suites shared by their parent section and their own `<name>` section: (name test-file marker).
 (def- checked-codec-specs () -> (list (list str))
@@ -6916,6 +6941,12 @@
     (sec "json_checked" '((rat run-checked-codec "json_checked" "tests/stdlib/checked/json_checked_test.aln" "JSON_CHECKED_OK ALL_TESTS_PASSED")))
     ;; Section ini_checked: strict INI / .env conformance on x86-64, AArch64, and Wasm32 compact.
     (sec "ini_checked" '((rat run-checked-codec "ini_checked" "tests/stdlib/checked/ini_checked_test.aln" "INI_CHECKED_OK ALL_TESTS_PASSED")))
+    ;; Section base64_checked: strict Base64, Base64url and Base32 conformance on x86-64, AArch64, and Wasm32 compact, then
+    ;; runtime contract checks and the exact zero-allocation gate.
+    (sec "base64_checked" '((rat run-checked-codec "base64_checked" "tests/stdlib/checked/base64_checked_test.aln" "BASE64_CHECKED_OK ALL_TESTS_PASSED")
+      (ra run-modes "base64_checked --strict-types --caps none --check-contracts" "tests/stdlib/checked/base64_checked_test.aln"
+        ("--strict-types" "--caps" "none" "--check-contracts") "BASE64_CHECKED_OK ALL_TESTS_PASSED" (o1 o2))
+      (rat run-checked-codec-alloc "base64_checked" "tests/stdlib/checked/base64_checked_test.aln" "BASE64_CHECKED_ALLOC_OK")))
     ;; Section peg: zero-caps strict compiles of text.peg_syntax/text.peg_opt/text.peg_fast/text.peg_vm/text.peg,
     ;; dual-target --opt-notes --fail-on-opt-fallback, deterministic self-hosting/JSON-oracle/LR suite,
     ;; FastPlan optimization & security regressions (x86-64/AArch64/Wasm32 compact with --verify-ir & strict marker checks),
@@ -7456,7 +7487,7 @@
            (list "sqlite" "git" "flatbuffers" "arrow"
     "pdf" "fft" "linalg" "autodiff" "ann" "stats" "trees" "binfmt" "bpe" "audio"
     "tsdb" "search" "xlsx" "raster" "x509" "automata" "raft" "ropecrdt" "tls13" "http2"
-    "jwt" "url_checked" "ssh_checked" "elf_checked" "pe_checked" "macho_checked" "ogg_checked" "mp4_checked" "pcap_checked" "net_pkt_checked" "rtp_rtcp_checked" "brotli" "brotli_checked" "tiff_checked" "pgwire_checked" "mqtt_checked" "parquet_checked" "ebml_checked" "pdf_checked" "resp_checked" "arrow_ipc_checked" "yaml_checked" "toml_checked" "csv_checked" "mysql_checked" "jpeg_checked" "xml_checked" "flatbuffers_checked" "ini_checked" "json_checked" "graphql_checked" "peg"
+    "jwt" "url_checked" "ssh_checked" "elf_checked" "pe_checked" "macho_checked" "ogg_checked" "mp4_checked" "pcap_checked" "net_pkt_checked" "rtp_rtcp_checked" "brotli" "brotli_checked" "tiff_checked" "pgwire_checked" "mqtt_checked" "parquet_checked" "ebml_checked" "pdf_checked" "resp_checked" "arrow_ipc_checked" "yaml_checked" "toml_checked" "csv_checked" "mysql_checked" "jpeg_checked" "xml_checked" "flatbuffers_checked" "ini_checked" "json_checked" "graphql_checked" "base64_checked" "peg"
     "scicomp" "vision" "pathfind" "cas" "dsp" "html5" "jsonschema" "datalog" "vector" "textidx"
     "audio_rt" "cose_checked" "multipart_checked" "tar_checked" "zip_checked" "wav_checked" "bmp_checked" "zstd_checked" "flac_checked" "ttf_checked"
     "snappy_checked" "sqlite_checked" "sexp_checked" "stack_depth" "os_svc" "os_ui" "diag_json" "proc_group" "image_qa"))))))
@@ -7551,7 +7582,7 @@
    (append (media-sections)
            (list "automata" "raft" "cryptoproto"
     "ropecrdt" "tls13" "http2" "jwt" "url_checked" "ssh_checked" "elf_checked" "pe_checked" "macho_checked" "ogg_checked" "mp4_checked"
-    "pcap_checked" "net_pkt_checked" "rtp_rtcp_checked" "brotli_checked" "tiff_checked" "pgwire_checked" "mqtt_checked" "parquet_checked" "ebml_checked" "pdf_checked" "resp_checked" "arrow_ipc_checked" "yaml_checked" "toml_checked" "csv_checked" "mysql_checked" "peg" "scicomp" "vision" "pathfind" "cas" "dsp" "html5" "jsonschema" "xml_checked" "flatbuffers_checked" "ini_checked" "json_checked" "graphql_checked" "datalog"
+    "pcap_checked" "net_pkt_checked" "rtp_rtcp_checked" "brotli_checked" "tiff_checked" "pgwire_checked" "mqtt_checked" "parquet_checked" "ebml_checked" "pdf_checked" "resp_checked" "arrow_ipc_checked" "yaml_checked" "toml_checked" "csv_checked" "mysql_checked" "peg" "scicomp" "vision" "pathfind" "cas" "dsp" "html5" "jsonschema" "xml_checked" "flatbuffers_checked" "ini_checked" "json_checked" "graphql_checked" "base64_checked" "datalog"
     "vector" "audio_rt" "cose_checked" "multipart_checked" "tar_checked" "zip_checked" "bmp_checked" "sexp_checked" "os_svc" "os_ui" "diag_json" "proc_group" "image_qa"))))))
 
 ;; Expand umbrella aliases ("all", "crypto", "dw", "media") and split suites into individual section names,

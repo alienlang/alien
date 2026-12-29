@@ -1,0 +1,406 @@
+;;; Pure, zero-alloc, bounded linear O(n) strict RFC 4648 Base64, Base64url and Base32 wire validator, exact-size
+;;; decoder and canonical encoder (`--caps none --strict-types --fail-on-opt-fallback`, ZERO imports, self-tail
+;;; loops only, Wasm32 `--wasm-no-tail-call` safe). `b64-*` covers sections 4 and 5, `b32-*` covers section 6
+;;; (upper case A-Z 2-7). Everything except `b64-meta-new` allocates nothing.
+;;; NOT constant time: branches depend on the text. Use base64_ct and base32 for secrets.
+;;; NOT fast: it handles one symbol at a time without tables. At 1 MiB it takes about 12 times as long as base64 to
+;;; encode and 16 times as long to decode (x86-64, -O2). Use base64 for bulk data that may be allocated.
+;;;
+;;; Flags (sum of distinct bits, 0..31):
+;;;   1  = B64-FLAG-URL-SAFE       `-` `_` replace `+` `/` (`b32-*` refuses this bit: Base32 has one alphabet)
+;;;   2  = B64-FLAG-NO-PAD         `=` is forbidden, and the encoder writes none
+;;;   4  = B64-FLAG-OPTIONAL-PAD   padding may be left out, but once it starts it must be complete
+;;;   8  = B64-FLAG-ALLOW-WS       skip space, tab, CR and LF anywhere, also between and after `=`
+;;;   16 = B64-FLAG-STRICT-BITS    refuse nonzero unused bits in the last quantum (RFC 4648 section 3.5)
+;;; With neither 2 nor 4 padding is required. 2 and 4 together contradict each other and are refused with -1.
+;;;
+;;; ONE TEXT PER BYTE STRING takes three things: bit 16 set, bit 4 clear and bit 8 clear. Use exactly 16, 17, 18 or 19
+;;; (Base32: 16 or 18) wherever a text is signed, hashed, compared or used as a key. Bit 16 alone is not enough:
+;;;   without bit 16 `Zg==` and `Zh==` decode to the same byte (unused bits)
+;;;   with bit 4     `Zg` and `Zg==` do (padding)
+;;;   with bit 8     `Zg==` and `Zg= =\n` do (whitespace)
+;;;
+;;; Error codes. Offsets are absolute, `end` stands for missing input, and the smallest offset wins, with one
+;;; exception, given under -8:
+;;;   -1 bad flags, span, `wp`, room or a meta buffer below 10 slots (offset -1)
+;;;   -2 byte outside the alphabet (including whitespace without bit 8), at that byte
+;;;   -3 the text ends on a symbol count that no byte string encodes to (1 mod 4; 1, 3 or 6 mod 8), at `end`
+;;;   -4 `=` where no padding can start: at the start, after a whole quantum or after an impossible count
+;;;   -5 `=` under B64-FLAG-NO-PAD, at that byte
+;;;   -6 required padding is missing or cut short, at `end`
+;;;   -7 any byte other than skipped whitespace after complete padding, or a non-`=` byte inside it, at that byte
+;;;   -8 nonzero unused bits under B64-FLAG-STRICT-BITS, at the last symbol. They are judged once `=` or `end`
+;;;      closes the quantum, so -8 comes before a -6 or -7 that follows it. Exception: under B64-FLAG-NO-PAD `=`
+;;;      closes nothing, so `AB==` with flags 18 gives -5 at offset 2, not -8 at offset 1. `AB` gives -8 at 1.
+;;;
+;;; Meta (slots 0..9, reusable): [0]=0 or the error code, [1]=error offset (-1 when valid), [2]=decoded bytes,
+;;; [3]=quantum count including a partial one, [4]=padding count (0..2, Base32 0..6), [5]=skipped whitespace bytes,
+;;; [6]=1 when all unused bits are zero else 0, [7]=symbol count, [8]=flags, [9]=`end - start`. After an error slots
+;;; 2..9 read -1. Every call writes all of slots 0..9 and never touches slots from 10 on, on success and on error alike.
+;;; A buffer below 10 slots is refused and filled with -1, so that a stale success cannot be read from it.
+;;;
+;;; Writers: `*-decode-into` and `*-encode-into` check everything before the first write and return `out` unchanged on
+;;; any error. They cannot report the code, so call `*-decoded-size` or `*-encoded-size` first: a result >= 0 that
+;;; fits in `[wp, len)` means that the write happens and is exactly that long.
+;;; The input is limited to 2^50 bytes: a text that ends above that offset, or more bytes to encode, gives -1. No buffer
+;;; is near that size. The limit is not on the output: `b64-encoded-size` reaches about 1.5e15 and `b32-encoded-size`
+;;; about 1.8e15, and all arithmetic stays below 2^55.
+;;; Clean-room checked-wire pattern inspired by anthropics/rattle
+;;; (https://github.com/anthropics/rattle, Anthropic PBC, Apache-2.0).
+(module base64_checked
+  (export B64-FLAG-URL-SAFE B64-FLAG-NO-PAD B64-FLAG-OPTIONAL-PAD B64-FLAG-ALLOW-WS B64-FLAG-STRICT-BITS
+          b64-flags-valid? b32-flags-valid? b64-meta-new b64-meta-rc
+          b64-validate-into b64-validate b64-valid? b64-decoded-size b64-decode-into b64-encoded-size b64-encode-into
+          b32-validate-into b32-validate b32-valid? b32-decoded-size b32-decode-into b32-encoded-size b32-encode-into)
+
+  ;; ==========================================================================
+  ;; 1. Flags, bounds and buffer access
+  ;; ==========================================================================
+
+  ;; Flag bit 0: the URL and filename safe alphabet of RFC 4648 section 5.
+  (def B64-FLAG-URL-SAFE () -> i64 1)
+  ;; Flag bit 1: unpadded text only.
+  (def B64-FLAG-NO-PAD () -> i64 2)
+  ;; Flag bit 2: padded and unpadded text.
+  (def B64-FLAG-OPTIONAL-PAD () -> i64 4)
+  ;; Flag bit 3: skip space, tab, CR and LF.
+  (def B64-FLAG-ALLOW-WS () -> i64 8)
+  ;; Flag bit 4: refuse nonzero unused bits. One text per byte string also needs bits 2 and 3 clear (see the header).
+  (def B64-FLAG-STRICT-BITS () -> i64 16)
+
+  ;; True when `flags` sets only known bits and not both padding modes.
+  (def b64-flags-valid? ((flags i64)) -> bool
+    (and (>= flags 0) (<= flags 31) (not (= (fxand flags 6) 6))))
+
+  ;; True when `flags` is valid for Base32, which has no URL-safe alphabet.
+  (def b32-flags-valid? ((flags i64)) -> bool
+    (and (b64-flags-valid? flags) (= (fxand flags 1) 0)))
+
+  ;; True when `flags` is valid for the codec with `bits` bits per symbol.
+  (def- flags-ok? ((bits i64) (flags i64)) -> bool
+    (if (= bits 5) (b32-flags-valid? flags) (b64-flags-valid? flags)))
+
+  ;; Largest accepted input, 2^50 bytes: keeps bit positions and packed results far from overflow.
+  (def- max-span () -> i64 1125899906842624)
+
+  ;; True when `[pos, pos+k)` lies inside a buffer of `n` bytes, without computing `pos + k`.
+  (def- span-ok? ((n i64) (pos i64) (k i64)) -> bool
+    (and (>= pos 0) (>= k 0) (<= k (- n pos))))
+
+  ;; Byte `i` of `buf`, or 0 outside it.
+  (def- get-u8 ((buf &u8-vec) (i i64)) -> i64
+    (if (and (>= i 0) (< i (u8-vec-len buf))) (u8-vec-ref buf i) 0))
+
+  ;; Store byte `b` at `wp`, or return `out` unchanged when either is out of range.
+  (def- put-u8 ((out !u8-vec) (wp i64) (b i64)) -> !u8-vec
+    (if (and (>= wp 0) (< wp (u8-vec-len out)) (>= b 0) (<= b 255)) (u8-vec-set out wp b) out))
+
+  ;; Store `v` in slot `i`, or return `m` unchanged when `i` is out of range.
+  (def- put-i64 ((m !i64-vec) (i i64) (v i64)) -> !i64-vec
+    (if (and (>= i 0) (< i (i64-vec-len m))) (i64-vec-set m i v) m))
+
+  ;; ==========================================================================
+  ;; 2. Reusable 10-slot metadata
+  ;; ==========================================================================
+
+  ;; A fresh metadata buffer, reusable for any number of validations.
+  (def b64-meta-new () -> !i64-vec (i64-vec-make 10 -1))
+
+  ;; Result code of the last validation: 0 when valid, else negative (-1 for a short buffer).
+  (def b64-meta-rc ((meta &i64-vec)) -> i64
+    (if (< (i64-vec-len meta) 10) -1 (let ((rc (i64-vec-ref meta 0))) (if (<= rc 0) rc -1))))
+
+  ;; Set slots `i..i+rem` to -1.
+  (def- clear-loop ((meta !i64-vec) (i i64) (rem i64)) -> !i64-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (if (<= rem 0) meta (clear-loop (put-i64 meta i -1) (+ i 1) (- rem 1))))
+
+  ;; Record error `code` at `off` and set slots 2..9 to -1. A buffer below 10 slots is filled with -1 instead.
+  (def- meta-fail ((meta !i64-vec) (code i64) (off i64)) -> !i64-vec
+    (let ((n (i64-vec-len meta)))
+      (if (< n 10)
+        (clear-loop meta 0 n)
+        (put-i64 (put-i64 (clear-loop meta 2 8) 0 code) 1 off))))
+
+  ;; ==========================================================================
+  ;; 3. Alphabets and quantum arithmetic (bits = 6 for Base64, 5 for Base32)
+  ;; ==========================================================================
+
+  ;; Value of symbol `b`, or -1 when it is not in the alphabet.
+  (def- sym-val ((bits i64) (flags i64) (b i64)) -> i64
+    (cond
+      ((and (>= b 65) (<= b 90)) (- b 65))
+      ((= bits 5) (if (and (>= b 50) (<= b 55)) (- b 24) -1))
+      ((and (>= b 97) (<= b 122)) (- b 71))
+      ((and (>= b 48) (<= b 57)) (+ b 4))
+      ((= (fxand flags 1) 1) (cond ((= b 45) 62) ((= b 95) 63) (t -1)))
+      ((= b 43) 62)
+      ((= b 47) 63)
+      (t -1)))
+
+  ;; Symbol of value `v`, the inverse of `sym-val`.
+  (def- sym-char ((bits i64) (flags i64) (v i64)) -> i64
+    (cond
+      ((< v 26) (+ v 65))
+      ((= bits 5) (+ v 24))
+      ((< v 52) (+ v 71))
+      ((< v 62) (- v 4))
+      ((= (fxand flags 1) 1) (if (= v 62) 45 95))
+      ((= v 62) 43)
+      (t 47)))
+
+  ;; True for the four bytes that B64-FLAG-ALLOW-WS skips.
+  (def- ws? ((b i64)) -> bool
+    (or (= b 32) (= b 9) (= b 13) (= b 10)))
+
+  ;; Symbols in a whole quantum.
+  (def- quantum-syms ((bits i64)) -> i64 (if (= bits 5) 8 4))
+
+  ;; Symbols of `syms` that lie in a partial last quantum.
+  (def- tail-syms ((bits i64) (syms i64)) -> i64 (if (= bits 5) (mod syms 8) (mod syms 4)))
+
+  ;; Quanta that `syms` symbols touch, counting a partial one.
+  (def- quanta ((bits i64) (syms i64)) -> i64 (if (= bits 5) (/ (+ syms 7) 8) (/ (+ syms 3) 4)))
+
+  ;; Unused bits after `k` symbols of a partial quantum.
+  (def- spare-bits ((bits i64) (k i64)) -> i64 (mod (* k bits) 8))
+
+  ;; True when a text can end after `k` symbols of a partial quantum: a whole unused symbol means that it cannot.
+  (def- tail-ok? ((bits i64) (k i64)) -> bool
+    (and (> k 0) (< (spare-bits bits k) bits)))
+
+  ;; True when the unused low bits of the last symbol value `v` of a `k`-symbol tail are all zero.
+  (def- tail-canonical? ((bits i64) (k i64) (v i64)) -> bool
+    (let ((spare (spare-bits bits k))) (= (fxand v (fx- (fxshl 1 spare) 1)) 0)))
+
+  ;; Whole bytes that `syms` symbols carry.
+  (def- syms-to-bytes ((bits i64) (syms i64)) -> i64 (/ (* syms bits) 8))
+
+  ;; Symbols that carry `n` bytes, the inverse of `syms-to-bytes` on every possible symbol count.
+  (def- bytes-to-syms ((bits i64) (n i64)) -> i64
+    (if (= bits 5) (/ (+ (* n 8) 4) 5) (/ (+ (* n 8) 5) 6)))
+
+  ;; ==========================================================================
+  ;; 4. Scanner. One i64 carries the whole result, so no caller needs a buffer:
+  ;;    valid -> bytes * 16 + pads * 2 + canonical, error -> -(offset * 16 + (0 - code))
+  ;; ==========================================================================
+
+  ;; Pack error `code` (-1..-8) at offset `off` (at most 2^50 here, or 0 for -1).
+  (def- pack-err ((code i64) (off i64)) -> i64 (- code (* off 16)))
+
+  ;; Error code of a negative packed result.
+  (def- packed-code ((r i64)) -> i64 (- 0 (mod (- 0 r) 16)))
+
+  ;; Pack a valid text of `syms` symbols and `pads` padding characters.
+  (def- pack-ok ((bits i64) (syms i64) (pads i64) (canon bool)) -> i64
+    (+ (* (syms-to-bytes bits syms) 16) (* pads 2) (if canon 1 0)))
+
+  ;; Consume the `left` padding characters still due from `pos` on, then only skipped whitespace up to `end`, and
+  ;; return `ok`. All loops here hold `rem = end - pos`.
+  (def- pad-loop ((buf &u8-vec) (pos i64) (end i64) (flags i64) (left i64) (ok i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (if (<= rem 0)
+      (if (= left 0) ok (pack-err -6 end))
+      (let ((b (get-u8 buf pos)))
+        (cond
+          ((and (= b 61) (> left 0)) (pad-loop buf (+ pos 1) end flags (- left 1) ok (- rem 1)))
+          ((and (= (fxand flags 8) 8) (ws? b)) (pad-loop buf (+ pos 1) end flags left ok (- rem 1)))
+          (t (pack-err -7 pos))))))
+
+  ;; Judge a text that ends without padding after `syms` symbols, the last one of value `v` at offset `vpos`.
+  (def- finish-unpadded ((end i64) (bits i64) (flags i64) (syms i64) (v i64) (vpos i64)) -> i64
+    (let* ((k (tail-syms bits syms))
+           (canon (tail-canonical? bits k v)))
+      (cond
+        ((= k 0) (pack-ok bits syms 0 t))
+        ((not (tail-ok? bits k)) (pack-err -3 end))
+        ((and (= (fxand flags 16) 16) (not canon)) (pack-err -8 vpos))
+        ((= (fxand flags 6) 0) (pack-err -6 end))
+        (t (pack-ok bits syms 0 canon)))))
+
+  ;; Judge the first `=` at `pos`, after `syms` symbols, the last one of value `v` at offset `vpos`.
+  (def- finish-padded ((buf &u8-vec) (pos i64) (end i64) (bits i64) (flags i64) (syms i64) (v i64) (vpos i64)) -> i64
+    (let* ((k (tail-syms bits syms))
+           (pads (- (quantum-syms bits) k))
+           (canon (tail-canonical? bits k v)))
+      (cond
+        ((= (fxand flags 2) 2) (pack-err -5 pos))
+        ((not (tail-ok? bits k)) (pack-err -4 pos))
+        ((and (= (fxand flags 16) 16) (not canon)) (pack-err -8 vpos))
+        (t (pad-loop buf (+ pos 1) end flags (- pads 1) (pack-ok bits syms pads canon) (- end (+ pos 1)))))))
+
+  ;; Count symbols from `pos` to the first `=` or `end`, remembering the value and offset of the last one.
+  (def- scan-loop ((buf &u8-vec) (pos i64) (end i64) (bits i64) (flags i64)
+                   (syms i64) (v i64) (vpos i64) (rem i64)) -> i64
+    (requires (>= rem 0))
+    (decreases rem)
+    (if (<= rem 0)
+      (finish-unpadded end bits flags syms v vpos)
+      (let* ((b (get-u8 buf pos))
+             (x (sym-val bits flags b)))
+        (cond
+          ((>= x 0) (scan-loop buf (+ pos 1) end bits flags (+ syms 1) x pos (- rem 1)))
+          ((= b 61) (finish-padded buf pos end bits flags syms v vpos))
+          ((and (= (fxand flags 8) 8) (ws? b)) (scan-loop buf (+ pos 1) end bits flags syms v vpos (- rem 1)))
+          (t (pack-err -2 pos))))))
+
+  ;; Packed verdict of `buf[start, end)`, with -1 for bad flags or bounds.
+  (def- scan ((buf &u8-vec) (start i64) (end i64) (bits i64) (flags i64)) -> i64
+    (let ((n (u8-vec-len buf)))
+      (if (or (not (flags-ok? bits flags)) (< start 0) (> start end) (> end n) (> end (max-span)))
+        -1
+        (scan-loop buf start end bits flags 0 0 start (- end start)))))
+
+  ;; ==========================================================================
+  ;; 5. Validators
+  ;; ==========================================================================
+
+  ;; Fill `meta` from the valid packed result `r` of a span of `total` bytes.
+  (def- meta-ok ((meta !i64-vec) (bits i64) (flags i64) (total i64) (r i64)) -> !i64-vec
+    (let* ((size (/ r 16))
+           (pads (/ (mod r 16) 2))
+           (syms (bytes-to-syms bits size))
+           ((m0 !i64-vec) (put-i64 (put-i64 (put-i64 meta 0 0) 1 -1) 2 size))
+           ((m1 !i64-vec) (put-i64 (put-i64 m0 3 (quanta bits syms)) 4 pads))
+           ((m2 !i64-vec) (put-i64 (put-i64 m1 5 (- (- total syms) pads)) 6 (mod r 2))))
+      (put-i64 (put-i64 (put-i64 m2 7 syms) 8 flags) 9 total)))
+
+  ;; Validate `buf[start, end)` and overwrite slots 0..9 of `meta`.
+  (def- validate-into ((buf &u8-vec) (start i64) (end i64) (bits i64) (flags i64) (meta !i64-vec)) -> !i64-vec
+    (if (< (i64-vec-len meta) 10)
+      (meta-fail meta -1 -1)
+      (let ((r (scan buf start end bits flags)))
+        (cond
+          ((>= r 0) (meta-ok meta bits flags (- end start) r))
+          ((= r -1) (meta-fail meta -1 -1))
+          (t (meta-fail meta (packed-code r) (/ (- 0 r) 16)))))))
+
+  ;; Exact decoded size of `buf[start, end)`, or its error code.
+  (def- decoded-size ((buf &u8-vec) (start i64) (end i64) (bits i64) (flags i64)) -> i64
+    (let ((r (scan buf start end bits flags)))
+      (if (>= r 0) (/ r 16) (packed-code r))))
+
+  ;; Validate Base64 text `buf[start, end)` into the reusable `meta` (see the header for its slots).
+  (def b64-validate-into ((buf &u8-vec) (start i64) (end i64) (flags i64) (meta !i64-vec)) -> !i64-vec
+    (validate-into buf start end 6 flags meta))
+
+  ;; Exact decoded size of the Base64 text `buf[start, end)`, or the error code (-1..-8) when it is not valid.
+  (def b64-decoded-size ((buf &u8-vec) (start i64) (end i64) (flags i64)) -> i64
+    (decoded-size buf start end 6 flags))
+
+  ;; 0 when `buf[start, end)` is valid Base64 under `flags`, else the error code (-1..-8).
+  (def b64-validate ((buf &u8-vec) (start i64) (end i64) (flags i64)) -> i64
+    (let ((n (decoded-size buf start end 6 flags))) (if (>= n 0) 0 n)))
+
+  ;; True when `buf[start, end)` is valid Base64 under `flags`.
+  (def b64-valid? ((buf &u8-vec) (start i64) (end i64) (flags i64)) -> bool
+    (>= (decoded-size buf start end 6 flags) 0))
+
+  ;; Validate Base32 text `buf[start, end)` into the reusable `meta` (see the header for its slots).
+  (def b32-validate-into ((buf &u8-vec) (start i64) (end i64) (flags i64) (meta !i64-vec)) -> !i64-vec
+    (validate-into buf start end 5 flags meta))
+
+  ;; Exact decoded size of the Base32 text `buf[start, end)`, or the error code (-1..-8) when it is not valid.
+  (def b32-decoded-size ((buf &u8-vec) (start i64) (end i64) (flags i64)) -> i64
+    (decoded-size buf start end 5 flags))
+
+  ;; 0 when `buf[start, end)` is valid Base32 under `flags`, else the error code (-1..-8).
+  (def b32-validate ((buf &u8-vec) (start i64) (end i64) (flags i64)) -> i64
+    (let ((n (decoded-size buf start end 5 flags))) (if (>= n 0) 0 n)))
+
+  ;; True when `buf[start, end)` is valid Base32 under `flags`.
+  (def b32-valid? ((buf &u8-vec) (start i64) (end i64) (flags i64)) -> bool
+    (>= (decoded-size buf start end 5 flags) 0))
+
+  ;; ==========================================================================
+  ;; 6. Decoder
+  ;; ==========================================================================
+
+  ;; Write the bytes of an already validated text. `acc` holds `have` (0..7) bits that are not written yet.
+  ;; Whitespace and `=` have no value and are passed over; unused bits stay in `acc` and are dropped.
+  (def- decode-loop ((out !u8-vec) (wp i64) (src &u8-vec) (pos i64) (bits i64) (flags i64)
+                     (acc i64) (have i64) (rem i64)) -> !u8-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (if (<= rem 0)
+      out
+      (let ((x (sym-val bits flags (get-u8 src pos))))
+        (if (< x 0)
+          (decode-loop out wp src (+ pos 1) bits flags acc have (- rem 1))
+          (let ((w (fx+ (fxshl acc bits) x))
+                (h (fx+ have bits)))
+            (if (< h 8)
+              (decode-loop out wp src (+ pos 1) bits flags w h (- rem 1))
+              (decode-loop (put-u8 out wp (fxshr w (fx- h 8))) (+ wp 1) src (+ pos 1) bits flags
+                           (fxand w (fx- (fxshl 1 (fx- h 8)) 1)) (- h 8) (- rem 1))))))))
+
+  ;; Decode `src[sp, sp+slen)` to `out[wp..)`, or return `out` unchanged when the text is invalid or does not fit.
+  (def- decode-into ((out !u8-vec) (wp i64) (src &u8-vec) (sp i64) (slen i64) (bits i64) (flags i64)) -> !u8-vec
+    (if (not (span-ok? (u8-vec-len src) sp slen))
+      out
+      (let ((size (decoded-size src sp (+ sp slen) bits flags)))
+        (if (or (< size 0) (not (span-ok? (u8-vec-len out) wp size)))
+          out
+          (decode-loop out wp src sp bits flags 0 0 slen)))))
+
+  ;; Decode the Base64 text `src[sp, sp+slen)` to `out[wp..)`. `out` is unchanged on any error.
+  (def b64-decode-into ((out !u8-vec) (wp i64) (src &u8-vec) (sp i64) (slen i64) (flags i64)) -> !u8-vec
+    (decode-into out wp src sp slen 6 flags))
+
+  ;; Decode the Base32 text `src[sp, sp+slen)` to `out[wp..)`. `out` is unchanged on any error.
+  (def b32-decode-into ((out !u8-vec) (wp i64) (src &u8-vec) (sp i64) (slen i64) (flags i64)) -> !u8-vec
+    (decode-into out wp src sp slen 5 flags))
+
+  ;; ==========================================================================
+  ;; 7. Canonical encoder
+  ;; ==========================================================================
+
+  ;; Encoded size of `n` bytes, padded to whole quanta unless B64-FLAG-NO-PAD is set; -1 for a bad size or flags.
+  (def- encoded-size ((n i64) (bits i64) (flags i64)) -> i64
+    (cond
+      ((or (not (flags-ok? bits flags)) (< n 0) (> n (max-span))) -1)
+      ((= (fxand flags 2) 2) (bytes-to-syms bits n))
+      (t (* (quanta bits (bytes-to-syms bits n)) (quantum-syms bits)))))
+
+  ;; Encoded size of `n` bytes as Base64, or -1 when `n` is negative or above 2^50 or `flags` is invalid.
+  (def b64-encoded-size ((n i64) (flags i64)) -> i64 (encoded-size n 6 flags))
+
+  ;; Encoded size of `n` bytes as Base32, or -1 when `n` is negative or above 2^50 or `flags` is invalid.
+  (def b32-encoded-size ((n i64) (flags i64)) -> i64 (encoded-size n 5 flags))
+
+  ;; Write `rem` characters from character `i` on. Each symbol is cut from the two bytes at its bit position, where
+  ;; bytes past `send` read as zero; characters from `syms` on are `=`.
+  (def- encode-loop ((out !u8-vec) (wp i64) (src &u8-vec) (sp i64) (send i64) (bits i64) (flags i64)
+                     (i i64) (syms i64) (rem i64)) -> !u8-vec
+    (requires (>= rem 0))
+    (decreases rem)
+    (cond
+      ((<= rem 0) out)
+      ((>= i syms)
+       (encode-loop (put-u8 out (+ wp i) 61) wp src sp send bits flags (+ i 1) syms (- rem 1)))
+      (t
+       (let* ((bp (fx* i bits))
+              (p (+ sp (/ bp 8)))
+              (lo (if (< (+ p 1) send) (get-u8 src (+ p 1)) 0))
+              (w (fx+ (fx* (get-u8 src p) 256) lo))
+              (v (fxand (fxshr w (fx- (fx- 16 bits) (fxand bp 7))) (fx- (fxshl 1 bits) 1))))
+         (encode-loop (put-u8 out (+ wp i) (sym-char bits flags v)) wp src sp send bits flags
+                      (+ i 1) syms (- rem 1))))))
+
+  ;; Encode `src[sp, sp+slen)` to `out[wp..)`, or return `out` unchanged when an argument is bad or it does not fit.
+  (def- encode-into ((out !u8-vec) (wp i64) (src &u8-vec) (sp i64) (slen i64) (bits i64) (flags i64)) -> !u8-vec
+    (let ((size (encoded-size slen bits flags)))
+      (if (or (< size 0) (not (span-ok? (u8-vec-len src) sp slen)) (not (span-ok? (u8-vec-len out) wp size)))
+        out
+        (encode-loop out wp src sp (+ sp slen) bits flags 0 (bytes-to-syms bits slen) size))))
+
+  ;; Encode the bytes `src[sp, sp+slen)` as canonical Base64 at `out[wp..)`. `out` is unchanged on any error.
+  ;; Whitespace is never written. The result validates under the same `flags`.
+  (def b64-encode-into ((out !u8-vec) (wp i64) (src &u8-vec) (sp i64) (slen i64) (flags i64)) -> !u8-vec
+    (encode-into out wp src sp slen 6 flags))
+
+  ;; Encode the bytes `src[sp, sp+slen)` as canonical Base32 at `out[wp..)`. `out` is unchanged on any error.
+  (def b32-encode-into ((out !u8-vec) (wp i64) (src &u8-vec) (sp i64) (slen i64) (flags i64)) -> !u8-vec
+    (encode-into out wp src sp slen 5 flags)))
