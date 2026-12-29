@@ -548,39 +548,37 @@
       (drop-muts (cdr rows) tid hash lo hi
         (if (in-p (dan-route-key hash (dbt/dbrow-pk (car rows))) lo hi) acc (cons (MDel tid (dbt/dbrow-pk (car rows))) acc)))))
 
-  ;; The move that a request to open it at group gid names (lo, hi, id, group of the other side), gid being on the side of role.
+  ;; The move that a request to open it at group gid names, gid being on the side of role; else an error.
   (def- opening ((b str) (gid i64) (role i64)) -> mv/MoveJob
-    (let* ((peer (dan-rd-i61 b 24)) (from (fx= role (mv/MOVE-SOURCE))) (j (mv/make-movejob (dan-rd-i61 b 16) (if from gid peer) (if from peer gid) (dan-rd-i61 b 0) (dan-rd-i61 b 8))))
-      (mv/move-job-at (mv/move-job-bytes j) 0)))
+    (let ((j (mv/move-job-at b 0)))
+      (if (fx= gid (if (fx= role (mv/MOVE-SOURCE)) (mv/movejob-src j) (mv/movejob-dst j))) j (error "ALNR cluster: move of another group"))))
   ;; Empty mutation: a repeated request is answered 0 only by a majority that holds its result.
   (def- plan-again ((payload str)) -> Plan (PlanTxn nil nil payload nil))
   ;; Deletes of the KV and document rows outside [lo, hi].
   (def- drop-both ((snap st/DbSnap) (hash bool) (lo i64) (hi i64)) -> (list Mut)
     (drop-muts (all-rows snap 3) 3 hash lo hi (drop-muts (all-rows snap 1) 1 hash lo hi nil)))
   ;; Mutations that decide move j at its source and close it.
-  (def- close-muts ((j mv/MoveJob) (committed bool)) -> (list Mut) (list (MDel 4 0) (MPut 4 (mv/move-decision-row j committed))))
+  (def- close-muts ((snap st/DbSnap) (j mv/MoveJob) (committed bool)) -> (list Mut) (list (MDel 4 0) (MPut 4 (mv/move-decision-row snap j committed))))
 
   ;; DROP: the source of the open move gives the frozen interval away for good; replies the rows dropped (-1 when repeated).
   (def- plan-drop ((snap st/DbSnap) (gid i64) (hash bool) (b str)) -> Plan
-    (let* ((j (mv/move-job-at b 0)) (m (own-of snap)) (d (if (fx= (mv/movejob-src j) gid) (mv/move-decision snap j) 2)))
+    (let* ((j (mv/move-job-at b 0)) (m (own-of snap)) (d (if (fx= (mv/movejob-src j) gid) (mv/move-decision snap j) -1)))
       (cond ((fx= d 1) (plan-again (dan-i61 -1)))
             ((not (mv/move-is-p (mv/move-open snap) j (mv/MOVE-SOURCE) gid)) (PlanReply (if (fx= d 0) 1 2) ""))
             (t (let* ((r (mv/move-rest (own-lo m) (own-hi m) (mv/movejob-lo j) (mv/movejob-hi j))) (ms (drop-both snap hash (car r) (cdr r))))
-                 (PlanTxn (append (close-muts j t) ms) (own-with m (car r) (cdr r) 1 0) (dan-i61 (len ms)) t))))))
+                 (PlanTxn (append (close-muts snap j t) ms) (own-with m (car r) (cdr r) 1 0) (dan-i61 (len ms)) t))))))
 
   ;; MIG_ABORT: record that move j is aborted, so that late messages of it are refused. A frozen source thaws only on proof that no
   ;; commit exists or can come (move-abort-proved-p), else MOVE-FROZEN; this is the only place that thaws one. The destination deletes
-  ;; the staged rows, also those of an older version without a record, and waits for MIG_CLOSE. When another move has the id
-  ;; here, nothing of j is here or can come: 0 with the byte MOVE-USED, in a write of its own, so that a majority says it.
+  ;; the staged rows, also those of an older version without a record, and waits for MIG_CLOSE.
   (def- plan-mig-abort ((snap st/DbSnap) (gid i64) (hash bool) (b str)) -> Plan
     (let* ((j (mv/move-job-at b 0)) (lo (mv/movejob-lo j)) (hi (mv/movejob-hi j)) (m (own-of snap)) (d (mv/move-decision snap j)) (o (mv/move-open snap))
            (dst (or (mv/move-is-p o j (mv/MOVE-DEST) gid) (and (fx= (mv/movejob-dst j) gid) (null o) (freeze-p m) (fx= (own-flo m) lo) (fx= (own-fhi m) hi) (not (edge-p m lo hi)))))
-           (no (MPut 4 (mv/move-decision-row j nil))) (thaw (own-with m (own-lo m) (own-hi m) 1 0)))
+           (no (MPut 4 (mv/move-decision-row snap j nil))) (thaw (own-with m (own-lo m) (own-hi m) 1 0)))
       (cond ((not (or (fx= (mv/movejob-src j) gid) (fx= (mv/movejob-dst j) gid))) (PlanReply 2 ""))
-            ((fx= d 1) (PlanReply 3 "")) ((fx= d 0) (plan-again "")) ((fx= d 2) (plan-again (bytes-byte (mv/MOVE-USED))))
+            ((fx= d 1) (PlanReply 3 "")) ((fx= d 0) (plan-again ""))
             (dst (PlanTxn (cons no (drop-both snap hash (own-lo m) (own-hi m))) thaw "" t))
-            ((mv/move-is-p o j (mv/MOVE-SOURCE) gid) (if (mv/move-abort-proved-p b) (PlanTxn (close-muts j nil) thaw "" t) (PlanReply (mv/MOVE-FROZEN) "")))
-            ((and (not (null o)) (fx= (mv/shardmove-id o) (mv/movejob-id j))) (plan-again (bytes-byte (mv/MOVE-USED))))
+            ((mv/move-is-p o j (mv/MOVE-SOURCE) gid) (if (mv/move-abort-proved-p b) (PlanTxn (close-muts snap j nil) thaw "" t) (PlanReply (mv/MOVE-FROZEN) "")))
             (t (PlanTxn (list no) nil "" nil)))))
 
   ;; MIG_CLOSE: the destination forgets a decided move once the source has dropped or thawed the interval.
@@ -610,21 +608,21 @@
   (def- adjacent-p ((m Own) (lo i64) (hi i64)) -> bool
     (and (fx<= lo hi) (or (fx> (own-lo m) (own-hi m)) (fx= (fx+ hi 1) (own-lo m)) (fx= (fx+ (own-hi m) 1) lo))))
 
-  ;; 0 when a request of move j in this role may go on, 1 when its id is decided, 3 when another one is open here.
+  ;; 0 when a request of move j in this role may go on, 1 when it is decided, 3 when another one is open here.
   (def- move-status ((snap st/DbSnap) (m Own) (j mv/MoveJob) (role i64) (gid i64)) -> i64
     (let ((o (mv/move-open snap)))
       (cond ((fx>= (mv/move-decision snap j) 0) 1) ((null o) (if (freeze-p m) 3 0)) ((mv/move-is-p o j role gid) 0) (t 3))))
   ;; Mutation that opens move j in this role, or none when it is open.
   (def- open-muts ((snap st/DbSnap) (role i64) (j mv/MoveJob)) -> (list Mut)
     (if (null (mv/move-open snap))
-      (list (MPut 4 (mv/move-open-row (mv/make-shardmove (mv/movejob-id j) role (mv/movejob-lo j) (mv/movejob-hi j) (if (fx= role (mv/MOVE-SOURCE)) (mv/movejob-dst j) (mv/movejob-src j)))))) nil))
+      (list (MPut 4 (mv/move-open-row (mv/make-shardmove role j)))) nil))
 
   ;; IMPORT_PAGE stages incoming rows while freezing (hiding) the incoming interval; the first one opens the move.
   (def- plan-import-page ((snap st/DbSnap) (gid i64) (hash bool) (b str)) -> Plan
     (let* ((j (opening b gid (mv/MOVE-DEST))) (lo (mv/movejob-lo j)) (hi (mv/movejob-hi j)) (m (own-of snap)) (st (move-status snap m j (mv/MOVE-DEST) gid)))
       (cond ((fx> st 0) (PlanReply st ""))
             ((not (adjacent-p m lo hi)) (PlanReply 2 ""))
-            (t (PlanTxn (append (open-muts snap (mv/MOVE-DEST) j) (dec-page snap b 36 (rd-u32 b 32) hash (cons lo hi) nil)) (own-with m (own-lo m) (own-hi m) lo hi) "" t)))))
+            (t (PlanTxn (append (open-muts snap (mv/MOVE-DEST) j) (dec-page snap b 52 (rd-u32 b 48) hash (cons lo hi) nil)) (own-with m (own-lo m) (own-hi m) lo hi) "" t)))))
 
   ;; (rows . KV value sum) of tables 1 and 3 restricted to route keys in [lo, hi].
   (def- interval-sum ((snap st/DbSnap) (hash bool) (lo i64) (hi i64)) -> (pair i64 i64)
@@ -650,12 +648,12 @@
   ;; MIG_COMMIT decides the move: if the destination holds exactly the rows and KV sum of the frozen source, it owns the
   ;; interval from here on, and keeps the record until MIG_CLOSE. Repeated: 0 again; with rows -1 it confirms, never commits.
   (def- plan-mig-commit ((snap st/DbSnap) (gid i64) (hash bool) (b str)) -> Plan
-    (let* ((j (mv/move-job-at b 0)) (lo (mv/movejob-lo j)) (hi (mv/movejob-hi j)) (want (cons (dan-rd-i61 b 40) (dan-rd-i61 b 48)))
-           (m (own-of snap)) (d (if (fx= (mv/movejob-dst j) gid) (mv/move-decision snap j) 2)))
+    (let* ((j (mv/move-job-at b 0)) (lo (mv/movejob-lo j)) (hi (mv/movejob-hi j)) (want (cons (dan-rd-i61 b 48) (dan-rd-i61 b 56)))
+           (m (own-of snap)) (d (if (fx= (mv/movejob-dst j) gid) (mv/move-decision snap j) -1)))
       (cond ((fx= d 1) (plan-again "")) ((fx= d 0) (PlanReply 1 ""))
             ((not (mv/move-is-p (mv/move-open snap) j (mv/MOVE-DEST) gid)) (PlanReply 2 ""))
             ((not (equal (interval-sum snap hash lo hi) want)) (PlanReply 3 ""))
-            (t (let ((u (mv/move-union (own-lo m) (own-hi m) lo hi))) (PlanTxn (list (MPut 4 (mv/move-decision-row j t))) (own-with m (car u) (cdr u) 1 0) "" t))))))
+            (t (let ((u (mv/move-union (own-lo m) (own-hi m) lo hi))) (PlanTxn (list (MPut 4 (mv/move-decision-row snap j t))) (own-with m (car u) (cdr u) 1 0) "" t))))))
 
   ;; Deletes of every row of tables tids (snapshot install wipe of tables 1..4 and the membership table 6).
   (def- wipe-muts ((snap st/DbSnap) (tids (list i64)) (acc (list Mut))) -> (list Mut)
@@ -752,7 +750,7 @@
           ((fx= op 54) (plan-mig-commit snap gid hash b))
           ((fx= op 55) (plan-mig-abort snap gid hash b))
           ((fx= op 74) (plan-mig-close snap gid b))
-          ((fx= op 73) (plan-again (move-info snap)))
+          ((fx= op 73) (plan-again (move-info snap gid)))
           ((fx= op 61) (plan-install snap b))
           ((fx= op 62) (plan-member snap t b))
           ((fx= op 63) (plan-member snap nil b))
@@ -841,10 +839,9 @@
                  (dan-i61 (st/db-snap-count snap 2)) (dan-i61 (st/db-snap-count snap 3))))))
   ;; MOVE_INFO: the open move, or a freeze that an older version left without a record. The question is a write that changes nothing,
   ;; so its answer rests on followers that acknowledged it just now, not on sessions that may be dead.
-  (def- move-info ((snap st/DbSnap)) -> str
-    (let* ((m (own-of snap)) (o (mv/move-open snap))
-           (x (cond ((not (null o)) o) ((freeze-p m) (mv/make-shardmove 0 (mv/MOVE-LEGACY) (own-flo m) (own-fhi m) -1)) (t (mv/make-shardmove 0 0 1 0 -1)))))
-      (cat (bytes-byte (mv/shardmove-role x)) (dan-i61 (mv/shardmove-id x)) (dan-i61 (mv/shardmove-lo x)) (dan-i61 (mv/shardmove-hi x)) (dan-i61 (mv/shardmove-peer x)))))
+  (def- move-info ((snap st/DbSnap) (gid i64)) -> str
+    (let* ((m (own-of snap)) (o (mv/move-open snap)) (old (and (null o) (freeze-p m))) (none (mv/make-movejob (mv/MOVE-NO-ID) gid -1 (if old (own-flo m) 1) (if old (own-fhi m) 0))))
+      (cat (bytes-byte (if (null o) (if old (mv/MOVE-LEGACY) 0) (mv/shardmove-role o))) (mv/move-job-bytes (if (null o) none (mv/shardmove-job o))))))
   ;; Non-search reads served on any role.
   (def- read-op ((snap st/DbSnap) (gid i64) (hash bool) (primary bool) (op i64) (b str)) -> str
     (cond ((fx= op 2) (read-get snap hash b))
@@ -1323,11 +1320,10 @@
   ;; tracker); delta mode pages the tracked keys once the interval is frozen. Status 3 when tracking was lost or belongs
   ;; to another move.
   (def- do-page ((s NodeSt) (b str)) -> (pair NodeSt str)
-    (let* ((lo (dan-rd-i61 b 0)) (hi (dan-rd-i61 b 8)) (delta (fx= (byte b 16) 1)) (tid (byte b 17)) (cur (dan-rd-i61 b 18))
-           (lim (page-cap (rd-u32 b 26))) (begin (fx= (byte b 30) 1)) (snap (snap-of s)) (m (own-of snap)) (a (nodest-aux s))
-           (j (opening (cat (sub b 0 16) (sub b 31 47)) (nodest-gid s) (mv/MOVE-SOURCE))) (tracked (and (not (null (aux-mjob a))) (equal (aux-mjob a) j))))
+    (let* ((j (opening b (nodest-gid s) (mv/MOVE-SOURCE))) (lo (mv/movejob-lo j)) (hi (mv/movejob-hi j)) (delta (fx= (byte b 48) 1)) (tid (byte b 49)) (cur (dan-rd-i61 b 50))
+           (lim (page-cap (rd-u32 b 58))) (begin (fx= (byte b 62) 1)) (snap (snap-of s)) (m (own-of snap)) (a (nodest-aux s)) (tracked (and (not (null (aux-mjob a))) (equal (aux-mjob a) j))))
       (cond ((not (nodest-primary s)) (cons s (reply 8 "")))
-            ((or (not (fx= (len b) 47)) (not (edge-p m lo hi))) (cons s (reply 2 "")))
+            ((or (not (fx= (len b) 63)) (not (edge-p m lo hi))) (cons s (reply 2 "")))
             (delta (if (and tracked (fx= (own-flo m) lo) (fx= (own-fhi m) hi))
                      (cons s (delta-reply snap (map-keys (aux-dirty a)) (aux-dirty a) cur lim (make-page 0 0 nil))) (cons s (reply 3 ""))))
             ((or (freeze-p m) (not (null (mv/move-open snap))) (eq begin tracked)) (cons s (reply 3 "")))

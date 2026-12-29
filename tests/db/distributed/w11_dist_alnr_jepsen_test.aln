@@ -324,7 +324,7 @@
 (def- vsum ((xs (list (pair i64 i64))) (acc i64)) -> i64 (if (null xs) acc (vsum (cdr xs) (fx+ acc (cdr (car xs))))))
 
 ;; Phase 3: online shard split and merge over live TCP while a writer keeps writing into the moved interval.
-(def- migrate ((cl da/DanCluster) (s da/DanSess) (docs (list (tuple i64 f32-vec str))) (n i64)) -> da/DanSess (!io !actors !try)
+(def- migrate ((cl da/DanCluster) (s da/DanSess) (docs (list (tuple i64 f32-vec str))) (n i64)) -> da/DanSess (!io !fs-ro !actors !try)
   (let* ((_w (spawn (lambda ((sd (list i64)) (p (pid CMsg))) -> i64 (put-client sd 904 400 p)) (list (da/dancluster-seeds cl) (self))))
          (_n (nap 60))
          (sp (da/dist-alnr-split s 1 4 400000))
@@ -359,7 +359,7 @@
 
 ;; Verify stale-routing-view clients commit on same-txid retry across online split (old secondary re-prepared)
 ;; and merge into adjacent shard (old secondary becomes single-group COMMIT_LA target).
-(def- stale-reroute-phase ((cl da/DanCluster) (s0 da/DanSess)) -> da/DanSess (!io !actors !try)
+(def- stale-reroute-phase ((cl da/DanCluster) (s0 da/DanSess)) -> da/DanSess (!io !fs-ro !actors !try)
   (let* ((seeds (da/dancluster-seeds cl))
          (ka 460001) (kb 600001) (ke 460002) (kf 600002)
          (s1 (car (da/dist-alnr-put s0 ka 1000)))
@@ -394,7 +394,7 @@
     (car gf)))
 
 ;; Cluster A: range mode, 4 shards + 1 spare, durable fdatasync tier.
-(def- cluster-a ((exe str) (base str)) -> bool (!io !actors !try !exec)
+(def- cluster-a ((exe str) (base str)) -> bool (!io !fs-ro !actors !try !exec)
   (let* ((cl (must (da/dist-alnr-launch exe (cat base "/a") 4 1 1 0 nil 1048575)))
          (s (da/dist-alnr-session (da/dancluster-seeds cl) nil 899))
          (_l (check "launched 5 independent shard processes on loopback TCP" (fx= (len (da/dancluster-procs cl)) 5)))

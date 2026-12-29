@@ -153,7 +153,7 @@
       (vec-miss (car v) docs (fx+ q 1) (fx- left 1) (if (equal (pks (cdr v)) (pks (da/dist-alnr-oracle-vec docs qv 10))) bad (fx+ bad 1))))))
 
 ;; Run a paged move and report it; returns the session and (rows, sum, pages, bytes).
-(def- paged ((s da/DanSess) (label str) (src i64) (dst i64) (lo i64) (hi i64)) -> (pair da/DanSess (tuple i64 i64 i64 i64)) (!io !actors)
+(def- paged ((s da/DanSess) (label str) (src i64) (dst i64) (lo i64) (hi i64)) -> (pair da/DanSess (tuple i64 i64 i64 i64)) (!io !fs-ro !actors)
   (let* ((m (da/dist-alnr-move-paged s src dst lo hi (dn/dan-page-limit))) (v (must (cdr m)))
          (_ (check (cat label ": " (str (at v 0)) " rows (KV sum " (str (at v 1)) ") in " (str (at v 2)) " pages, "
                      (str (at v 3)) " bytes > 2 MiB with exact checksum")
@@ -162,7 +162,7 @@
 
 ;; Phase 1: > 2 MiB of documents and rows split away and merged back in 256 KiB cursor pages while a KV writer
 ;; and a document writer keep writing into the moved interval.
-(def- move-phase ((exe str) (base str)) -> bool (!io !actors !try !exec)
+(def- move-phase ((exe str) (base str)) -> bool (!io !fs-ro !actors !try !exec)
   (let* ((cl (must (da/dist-alnr-launch exe (cat base "/m") 2 1 1 0 nil 1048575)))
          (seeds (da/dancluster-seeds cl)) (s (seed (da/dist-alnr-session seeds nil 1201) 0 64))
          (d (big-docs s 600000 0 600 nil))
@@ -1391,7 +1391,7 @@
 ;; still routes to group 0. A reaper sees attempt 1 on group 1 and aborts it at group 0; its
 ;; ABORT reaches group 1 either before (before = t, testing tag-scoped fence non-poisoning) or
 ;; after (before = nil) attempt 2's PREPARE. Attempt 2 must commit cleanly with SUM 64000.
-(def- late-abort-phase ((exe str) (base str) (before bool)) -> bool (!io !actors !try !exec)
+(def- late-abort-phase ((exe str) (base str) (before bool)) -> bool (!io !fs-ro !actors !try !exec)
   (let* ((dir (cat base (if before "/tb" "/t")))
          (cl (must (da/dist-alnr-launch exe dir 2 1 1 0 nil 1048575)))
          (p0 (port-of cl 0)) (p1 (port-of cl 1)) (p2 (port-of cl 2))
