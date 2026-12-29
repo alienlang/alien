@@ -61,8 +61,6 @@
                 (err= (lv/live-subscribe r0 nil nil 0 "res") 1)
                 (all-of (list (vec 0 0) (vec 2147483648 0) (vec 1 -1))
                   (lambda (row) (err= (lv/live-subscribe r0 (list (at row 0)) nil (at row 1) "res") 1)))
-                (err= (lv/live-subscribe r0 nil (list 0) 0 "res") 1)
-                (err= (lv/live-subscribe r0 nil (list 2147483648) 0 "res") 1)
                 (err= (lv/live-subscribe r0 ids65 nil 0 "res") 1) (err= (lv/live-subscribe r0 nil ids65 0 "res") 1)
                 (err= (lv/live-subscribe r0 ids5000 nil 0 "res") 1)
                 ;; Exact raw duplicate-flood bound (1024 accepted, 1025 rejected) for BOTH tids & structs,
@@ -227,7 +225,7 @@
          (eq (lv/live-invalidate-tables dirty 5 (list 4)) dirty) (eq (lv/live-invalidate-struct dirty 4 7) dirty)
          (not (eq (lv/live-invalidate-tables dirty 6 (list 4)) dirty)))))
 
-;; Group 7: publication at LSN 0 still dirties, the largest structure ID still
+;; Group 7: publication at LSN 0 still dirties, a high structure ID still
 ;; invalidates, and the closing and full fences win over bad arguments.
 ;; Each refused case sits beside a valid control with its exact error code.
 (def- g-mutation-gaps () -> bool
@@ -349,8 +347,28 @@
                 (equal (lv/closeresult-dropped-ids (must (lv/live-finish-close hit)))
                        (list 1 2)))))))
 
+;; Subscribe to a structure ID and verify that publishing it dirties the subscription.
+(def- struct-target-invalidates-p ((reg lv/LiveRegistry) (id i64)) -> bool
+  (match (lv/live-subscribe reg nil (list id) 1 "a")
+    ((res/Ok sub)
+     (equal (lv/live-dirty-ids (lv/live-invalidate-struct (lv/subresult-registry sub) 2 id))
+            (list (lv/subresult-id sub))))
+    ((res/Err _) nil)))
+
+;; Group 12: structure targets use the manifest's positive u32 range.
+(def- g-struct-id-bounds () -> bool
+  (let* ((r (must (lv/live-empty 1)))
+         (above-i32 (struct-target-invalidates-p r 2147483648))
+         (max-u32 (struct-target-invalidates-p r 4294967295))
+         (subscribed (one-sub nil (list 1))))
+    (and (all-of (list 0 -1 4294967296)
+           (lambda (id)
+             (and (err= (lv/live-subscribe r nil (list id) 1 "a") 1)
+                  (eq (lv/live-invalidate-struct subscribed 2 id) subscribed))))
+         above-i32 max-u32)))
+
 ;; Return 0 when all groups pass, else 1-based failing group index.
 (def main () -> i64
   (run-groups (list g-sub-bounds g-invalidate-dedup g-invalidate-after-deliver g-close-fence
                     g-visible-bytes g-noop-invalidate g-mutation-gaps
-                    g-wide-write g-repeated-targets g-negative-targets g-order-limit-close) 1))
+                    g-wide-write g-repeated-targets g-negative-targets g-order-limit-close g-struct-id-bounds) 1))
