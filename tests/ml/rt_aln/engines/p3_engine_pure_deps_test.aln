@@ -47,7 +47,7 @@
     ("dw_gpu" "../hopper/h100_cu_driver.c" "alien_dw_gpu_cuda.h" "dw_abi_types.h" "dw_guards.h"
               "../kernels/rt_core_mods/rt_c9d_dw_arena_guards_leaves.aln"
               "tests/ml/ffi/cuda_leaves/dw_host_whitebox_test.aln")
-    ("embed" "../hopper/h100_cu_driver.c" "tests/cuda_stubs/ae_cuda_host_stub.c")
+    ("embed" "../hopper/h100_cu_driver.c")
     ("fsm" "../hopper/h100_cu_driver.c")
     ("hopper" "h100_cu_driver.c" "alien_h100_batch1.h" "alien_h100_batch2.h")
     ("moe" "../hopper/h100_cu_driver.c" "alien_moe_cuda.h" "$(BENCH_DIR)/test_zero_alloc.c"

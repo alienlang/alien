@@ -2,13 +2,27 @@
 ;;;
 ;;; Links the zero-UND ae_cuda_host_stub_fs.o directly and checks ae_stub_fs_atoi (glibc atoi == (int)strtol: 64-bit
 ;;; saturation, then 32-bit truncation) and the HBM tag parse of ae_stub_fs_init (glibc strtoull: ULLONG_MAX on ERANGE,
-;;; negation wrapping mod 2^64) against the glibc results, plus the NULL-engine guards. Fail-fast: first mismatch exits 1.
+;;; negation wrapping mod 2^64) against the glibc results, plus the NULL-engine guards. Two overlapping submits of one lease
+;;; must keep their own batch index. Through libalien_embed_cuda_stub.so, an empty marker name must leave errno alone.
+;;; Fail-fast: first mismatch exits 1.
 
 (extern-c fs-atoi "ae_stub_fs_atoi" ((s c-str)) -> i32)
 (extern-c fs-init "ae_stub_fs_init"
   ((eng c-ptr) (profile u32) (mt u32) (ms u32) (q c-ptr) (item c-ptr) (pat c-ptr) (delay c-ptr) (expect c-ptr)
    (hbm c-str)) -> i32)
 (extern-c fs-buf-bytes "ae_stub_fs_buf_bytes" ((eng c-ptr) (k u32) (mi u32)) -> u64)
+(extern-c fs-begin "ae_stub_fs_submit_begin" ((eng c-ptr) (sid u32) (gen u64) (nseqs u32)) -> i64)
+(extern-c fs-delay "ae_stub_fs_batch_delay" ((eng c-ptr) (bidx u32)) -> i32)
+(extern-c fs-finish "ae_stub_fs_submit_finish" ((eng c-ptr) (sid u32) (bidx u32)) -> i32)
+(extern-c ffi-create "ae_ffi_create_preset"
+  ((prof u32) (prec u32) (mt u32) (ms u32) (mi u32) (flags u32) (out c-ptr)) -> i32)
+(extern-c ffi-acquire "ae_ffi_acquire_slot" ((eng c-ptr) (out-sg c-ptr) (out-p9 c-ptr)) -> i32)
+(extern-c ffi-submit "ae_ffi_submit_slot"
+  ((eng c-ptr) (sid u32) (gen u64) (nseqs u32) (ntok u32) (nimg u32) (flags u32) (rgb u64)) -> i32)
+(extern-c ffi-destroy "ae_ffi_destroy" ((eng c-ptr)) -> void)
+(extern-c x-setenv "setenv" ((k c-str) (v c-str) (over i32)) -> i32)
+(extern-c x-unsetenv "unsetenv" ((k c-str)) -> i32)
+(extern-c x-errno "__errno_location" () -> c-ptr)
 (extern-c x-calloc "calloc" ((n u64) (sz u64)) -> c-ptr)
 (extern-c x-free "free" ((p c-ptr)) -> void)
 
@@ -34,6 +48,38 @@
 (def- chk-hbm ((s str) (want int)) -> i64 (!io !ffi)
   (chk (u64= (hbm-of s) want) (cat "strtoull(\"" s "\") want " (str want) " got " (str (hbm-of s)))))
 
+;; Creates an engine that delays batch 0 by 1 ms and wants two sequences in batch 1, and passes it to f with slot 0 acquired.
+(def- with-lease ((f (fn (int int) i64 (!io !ffi)))) -> i64 (!io !ffi)
+  (let ((out (x-calloc 1 96)))
+    (x-setenv "AE_STUB_SUBMIT_DELAY_MS" "1" 1)
+    (x-setenv "AE_STUB_EXPECT_BATCH1_MIN_SEQS" "2" 1)
+    (chk (fx= (ffi-create 2 1 64 4 0 0 out) 0) "create")
+    (let ((eng (ffi-read-ptr out 0)))
+      (chk (fx= (ffi-acquire eng (u64+ out 8) (u64+ out 24)) 0) "acquire")
+      (let ((n (f eng (ffi-read-u64 out 16))))
+        (ffi-destroy eng)
+        (x-free out)
+        (x-unsetenv "AE_STUB_SUBMIT_DELAY_MS")
+        (x-unsetenv "AE_STUB_EXPECT_BATCH1_MIN_SEQS")
+        n))))
+
+;; A second submit of the same lease begins and fails while the first is between begin and finish.
+(def- chk-overlap ((eng int) (gen int)) -> i64 (!io !ffi)
+  (let* ((a (fs-begin eng 0 gen 1)) (b (fs-begin eng 0 gen 1)))
+    (+ (chk (and (fx= a 0) (fx= b 1)) "each submit gets its own batch index")
+       (chk (and (fx= (fs-delay eng a) 1) (fx= (fs-delay eng b) 0)) "only batch 0 is delayed")
+       (chk (and (fx= (fs-finish eng 0 b) -1) (fx= (ffi-read-u32 eng 128) 1)) "batch 1 fails and leaves the slot filling")
+       (chk (and (fx= (fs-finish eng 0 a) 0) (fx= (ffi-read-u32 eng 128) 2)) "batch 0 still succeeds"))))
+
+;; An empty marker name is never opened, so a delayed submit leaves errno at 0.
+(def- chk-empty-marker ((eng int) (gen int)) -> i64 (!io !ffi)
+  (let ((en (x-errno)))
+    (x-setenv "AE_STUB_BATCH0_MARKER" "" 1)
+    (ffi-write-i32 en 0 0)
+    (let* ((rc (ffi-submit eng 0 gen 1 1 0 0 0)) (e (ffi-read-i32 en 0)))
+      (x-unsetenv "AE_STUB_BATCH0_MARKER")
+      (chk (and (fx= rc 0) (fx= e 0)) (cat "empty marker: rc " (str rc) " errno " (str e))))))
+
 ;; Runs every case and returns the assertion count.
 (def- run-all () -> i64 (!io !ffi)
   (+ (chk-atoi "0" 0) (chk-atoi "42" 42) (chk-atoi "-42" -42) (chk-atoi "  +7x" 7) (chk-atoi "" 0) (chk-atoi "abc" 0)
@@ -46,7 +92,9 @@
      (chk-hbm "-18446744073709551616" (U64_MAX)) (chk-hbm "99999999999999999999" (U64_MAX))
      (chk-hbm "  +5" 5) (chk-hbm "1844674407370955161" 1844674407370955161)
      (chk (fx= (fs-init 0 1 0 0 0 0 0 0 0 "1") -1) "init(NULL engine) rejected")
-     (chk (u64= (fs-buf-bytes 0 0 8) 0) "buf_bytes(NULL engine) == 0")))
+     (chk (u64= (fs-buf-bytes 0 0 8) 0) "buf_bytes(NULL engine) == 0")
+     (chk (fx= (fs-begin 0 0 1 1) -7) "submit_begin(NULL engine) rejected")
+     (with-lease chk-overlap) (with-lease chk-empty-marker)))
 
 ;; Entry point: exits 0 iff every assertion passed.
 (def xa-cli-main () -> i64 (!io !ffi)
