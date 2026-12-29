@@ -1,0 +1,120 @@
+;;; tests/web/alienpic_e2e_ops_mods/ap_e2e_db_fakes.aln -- Fake alienpic_db core helpers and hardening cases.
+
+(module alienpic_e2e_ops_mods.ap_e2e_db_fakes
+  (export fake-core step-db-hardening-fakes)
+
+  (import web_bridge :as b)
+
+  ;; Fake alienpic_db core over a real 2-page memory behind a real instantiateAlienPicDb handle <as>D (h.core swapped):
+  ;; alloc pops ptrs, free logs [ptr,size] into <as>F (or runs free-fn), and alienpic_db_call bumps <as>N, writes
+  ;; payload at the output pointer, then returns ret (or runs call-fn).
+  (def fake-core ((as str) (ptrs (list any)) (payload any) (ret any) (call-fn any) (free-fn any)) -> (list any)
+    (let* ((mem (cat as "M"))
+           (body (list (b/s-inc (cat as "N") 1)
+                       (b/s-new "_v" (list "Uint8Array") (list (b/rp (list mem "buffer")) (b/r "op")))
+                       (b/s-call0 (list "_v" "set") (list payload))))
+           (free-log (b/jfn (list "p" "n") (list (b/s-push (cat as "F") (b/jlist (list (b/r "p") (b/r "n")))))
+                            (b/jundef))))
+      (list
+        (b/s-new mem (list "WebAssembly" "Memory") (list (b/jmap (list (cons "initial" 2)))))
+        (b/s-let (cat as "F") (b/jvec))
+        (b/s-let (cat as "P") (b/jlist ptrs))
+        (b/s-let (cat as "N") 0)
+        (b/s-let as (b/jmap (list
+          (cons "memory" (b/r mem))
+          (cons "alien_wasm_alloc" (b/jfn (list "n") (list (b/s-call "_p" (list (cat as "P") "shift") nil)) (b/r "_p")))
+          (cons "alien_wasm_free" (if (null free-fn) free-log free-fn))
+          (cons "alienpic_db_call"
+                (if (null call-fn) (b/jfn (list "ip" "il" "op" "oc") body ret) call-fn)))))
+        (b/s-call (cat as "D") (list "dbm" "instantiateAlienPicDb") (list (b/r "dbBytes")))
+        (b/s-set (list (cat as "D") "h") "core" (b/r as)))))
+
+  ;; True when any byte of fake core as's memory is non-zero (spans not wiped).
+  (def- mem-dirty ((as str)) -> any
+    (b/jsome (b/u8 (b/rp (list (cat as "M") "buffer"))) "x" (b/jne (b/r "x") 0)))
+
+  ;; Outputs for one fake-core case: try result, error text, frees log, dirty memory, core kept, fn call count.
+  (def- fake-outs ((k str) (as str) (res str)) -> (list any)
+    (list (cons (cat k "Ok") (b/rp (list res "ok"))) (cons (cat k "Err") (b/jor (list (b/ropt (list res "err")) "")))
+          (cons (cat k "Frees") (b/r (cat as "F"))) (cons (cat k "Dirty") (mem-dirty as))
+          (cons (cat k "Kept") (b/jeq (b/rp (list (cat as "D") "h" "core")) (b/r as)))
+          (cons (cat k "Calls") (b/r (cat as "N")))))
+
+  ;; One fake-core case k: build core _f<k> answering payload (ret = its length), then try handle method m on args.
+  (def- fake-case ((k str) (ptrs (list any)) (payload any) (m str) (args (list any))) -> (list any)
+    (let ((as (cat "_f" k)))
+      (append (fake-core as ptrs payload (b/jlen payload) nil nil)
+              (list (b/s-try (cat "_r" k) (list (cat as "D") m) args)))))
+
+  ;; Malformed-result payloads (each must drop the core): event arity, non-finite status, null photo row,
+  ;; non-finite hit score, events on a rejected effect, an out-of-range event op, bad state shapes, a fractional
+  ;; pointer, a rejected effect carrying state:false, and a core asking to resize twice with a strictly growing
+  ;; request (spare pointers let a missing single-retry guard reach a third call).
+  (def- shape-cases () -> (list any)
+    (append
+      (fake-case "f" (list 1024 4096) (b/utf8 "{\"status\":0,\"detail\":\"x\",\"ev\":[[1,2,0]]}") "bridge"
+                 (list "" "{}"))
+      (fake-case "g" (list 1024 4096) (b/utf8 "{\"status\":1e999,\"detail\":\"x\",\"ev\":[]}") "bridge" (list "" "{}"))
+      (fake-case "p" (list 1024 4096) (b/utf8 "[null]") "photos" (list "" 0 5))
+      (fake-case "s" (list 1024 4096)
+                 (b/utf8 (cat "{\"ok\":true,\"count\":1,\"hits\":[{\"id\":1,\"world\":0,\"creator\":0,"
+                              "\"title\":\"x\",\"score_milli\":1e999}]}"))
+                 "search" (list "" "x" 12))
+      (fake-case "t" (list 1024 4096) (b/utf8 "{\"status\":-26,\"detail\":\"\",\"ev\":[[1,2,0,\"\"]]}") "bridge"
+                 (list "" "{}"))
+      (fake-case "u" (list 1024 4096) (b/utf8 "{\"status\":0,\"detail\":\"\",\"ev\":[[9,2,0,\"\"]]}") "bridge"
+                 (list "" "{}"))
+      (fake-case "v" (list 1024 4096) (b/utf8 (state-json "00" 1 1)) "open" (list ""))
+      (fake-case "w" (list 1024 4096) (b/utf8 (state-json "0g" 1 1)) "open" (list ""))
+      (fake-case "y" (list 1024 4096) (b/utf8 (state-json "00" 1 2)) "open" (list ""))
+      (fake-case "q" (list 1024 4096)
+                 (b/utf8 (cat "{\"ok\":false,\"error\":\"e\",\"count\":0,\"hits\":[{\"id\":1,\"world\":0,"
+                              "\"creator\":0,\"title\":\"x\",\"score_milli\":1}]}"))
+                 "search" (list "" "x" 12))
+      (fake-case "j" (list 1024 4096) (b/utf8 "{\"status\":-26,\"detail\":\"x\",\"ev\":[]}") "bridge" (list "" "{}"))
+      (fake-case "k" (list 1024.5 4096) (b/utf8 "{}") "open" (list ""))
+      (fake-case "h" (list 1024 4096) (b/utf8 "{\"status\":-26,\"detail\":\"\",\"ev\":[],\"state\":false}") "bridge"
+                 (list "" "{}"))
+      (fake-core "_fm" (list 1024 4096 8192 12288 16384 20480) (b/utf8 "{}")
+                 (b/jcond (b/jeq (b/r "_fmN") 1) -70001 -80001) nil nil)
+      (list (b/s-try "_rm" (list "_fmD" "bridge") (list "" "{}")))))
+
+  ;; Minimal hydrated-state reply: wal_hex hex over 1 WAL byte at tx, closed by a [5,ev-tx,24,""] marker.
+  (def- state-json ((hex str) (tx i64) (ev-tx i64)) -> str
+    (cat "{\"ok\":true,\"tx\":" (str tx) ",\"wal_bytes\":1,\"photos\":24,\"sync_merges\":0,\"likes\":[],"
+         "\"unlikes\":[],\"saved\":[],\"follows\":[],\"comments\":[],\"wal_hex\":\"" hex "\",\"label\":\"x\","
+         "\"ev\":[[5," (str ev-tx) ",24,\"\"]]}"))
+
+  ;; Bridge hardening over fake cores: success wipe+free, invalid UTF-8, aliased spans, OOB span overlapping the
+  ;; input, trap + reboot, bad length, free trap, malformed shapes, and one output resize.
+  (def step-db-hardening-fakes () -> (list any)
+    (let* ((okj "{\"status\":0,\"detail\":\"ok\",\"ev\":[[1,2,0,\"x\"]]}")
+           (ok-pl (b/utf8 okj)) (ok-ret (b/jlen (b/utf8 okj))))
+      (append
+        (fake-case "a" (list 1024 4096) ok-pl "bridge" (list "" "{}"))
+        (fake-case "b" (list 1024 4096) (b/u8 (b/jlist (list 195 40))) "open" (list ""))
+        (fake-case "c" (list 1024 1030) ok-pl "bridge" (list "" "{}"))
+        (fake-case "o" (list 131000 130990) ok-pl "open" (list ""))
+        (fake-core "_fd" (list 1024 4096) ok-pl ok-ret (b/jthrow-fn "boom" "RuntimeError") nil)
+        (list (b/s-try "_rd" (list "_fdD" "bridge") (list "" "{}"))
+              (b/s-try "_rd2" (list "_fdD" "open") (list "")))
+        (fake-core "_fe" (list 1024 4096) ok-pl (b/jinf 1) nil nil)
+        (list (b/s-try "_re" (list "_feD" "open") (list "")))
+        (fake-core "_fx" (list 1024 4096) ok-pl ok-ret nil (b/jthrow-fn "free boom" "RuntimeError"))
+        (list (b/s-try "_rx" (list "_fxD" "bridge") (list "" "{}")))
+        (shape-cases)
+        (fake-core "_fr" (list 1024 4096 8192 12288) ok-pl (b/jcond (b/jeq (b/r "_frN") 1) -70001 ok-ret) nil nil)
+        (list (b/s-try "_rr" (list "_frD" "bridge") (list "" "{}"))
+              (b/s-outs (append
+                (list (cons "ok" (b/jt)) (cons "aStatus" (b/jnullish (b/ropt (list "_ra" "v" "status")) -1))
+                      (cons "dRecov" (b/jor (list (b/ropt (list "_rd2" "v" "ok")) (b/jf))))
+                      (cons "rStatus" (b/jnullish (b/ropt (list "_rr" "v" "status")) -1)))
+                (fake-outs "a" "_fa" "_ra") (fake-outs "b" "_fb" "_rb") (fake-outs "c" "_fc" "_rc")
+                (fake-outs "o" "_fo" "_ro") (fake-outs "d" "_fd" "_rd") (fake-outs "e" "_fe" "_re")
+                (fake-outs "x" "_fx" "_rx") (fake-outs "f" "_ff" "_rf") (fake-outs "g" "_fg" "_rg")
+                (fake-outs "p" "_fp" "_rp") (fake-outs "s" "_fs" "_rs") (fake-outs "t" "_ft" "_rt")
+                (fake-outs "u" "_fu" "_ru") (fake-outs "v" "_fv" "_rv") (fake-outs "w" "_fw" "_rw")
+                (fake-outs "y" "_fy" "_ry") (fake-outs "q" "_fq" "_rq") (fake-outs "j" "_fj" "_rj")
+                (fake-outs "k" "_fk" "_rk") (fake-outs "h" "_fh" "_rh") (fake-outs "m" "_fm" "_rm")
+                (fake-outs "r" "_fr" "_rr")))))))
+)

@@ -1,0 +1,117 @@
+;;; tests/web/alienpic_e2e_ops_mods/ap_e2e_flows_a.aln -- Init steps and Flows 0..27 for alienpic_e2e_ops.
+
+(module alienpic_e2e_ops_mods.ap_e2e_flows_a
+  (export build-ap-init flows-part-a)
+
+  (import sh :as sh)
+  (import web_bridge :as b)
+  (import alienpic_e2e_ops_mods.ap_e2e_common :only (flush-steps snap-out find-node-by-bind img-tf-steps step-tap-btn step-enq step-fire-timers step-nav-pop))
+  (import alienpic_e2e_ops_mods.ap_e2e_gestures :only (step-touch-photo-wc step-lightbox))
+
+  ;; Build init steps loading AlienPic web/touch/db modules and instantiating the AOT host.
+  (def build-ap-init ((vdir str) (assets-rel str)) -> (list any)
+    (list
+      (b/s-imp "apw" (sh/path-join vdir "alienpic_web.mjs"))
+      (b/s-imp "atw" (sh/path-join vdir "alien_touch_web.mjs"))
+      (b/s-imp "dbm" (sh/path-join vdir "db.mjs"))
+      (b/s-read "coreBytes" (sh/path-join vdir "alien_touch_core.wasm") "bin")
+      (b/s-read "appBytes" (sh/path-join vdir "alienpic.aot.wasm") "bin")
+      (b/s-read "dbBytes" (sh/path-join vdir "alienpic_db.wasm") "bin")
+      (b/s-call "wasm" (list "apw" "instantiateAlienPicAot") (list (b/r "coreBytes") (b/r "appBytes")))
+      (b/s-mk "env" "fake_env" (b/jmap nil))
+      (b/s-let "rafQ" (b/jvec)) (b/s-let "timerQ" (b/jvec)) (b/s-let "faults" (b/jvec))
+      (b/s-new "meas" (list "atw" "TextMeasurer")
+               (list (b/jmap (list (cons "ctx" (b/jmap (list (cons "font" "") (cons "measureText" (b/jfn (list "s") nil (b/jmap (list (cons "width" (b/jmul (b/jlen (b/r "s")) 7.5)))))))))
+                                   (cons "segmenter" (b/rp (list "env" "fakeSeg")))))))
+      (b/s-call "host" (list "apw" "createAlienPicHost")
+                (list (b/jmap (list
+                  (cons "wasm" (b/r "wasm")) (cons "mount" (b/rp (list "env" "mount")))
+                  (cons "win" (b/rp (list "env" "win"))) (cons "doc" (b/rp (list "env" "doc")))
+                  (cons "navigator" (b/rp (list "env" "nav"))) (cons "history" (b/rp (list "env" "history")))
+                  (cons "assetBase" assets-rel) (cons "measurer" (b/r "meas"))
+                  (cons "raf" (b/jfn (list "fn") (list (b/s-push "rafQ" (b/r "fn"))) (b/jlen (b/r "rafQ"))))
+                  (cons "timers" (b/jmap (list
+                    (cons "setTimeout" (b/jfn (list "fn" "ms")
+                                         (list (b/s-let "_tid" (b/jadd (b/jlen (b/r "timerQ")) 1))
+                                               (b/s-push "timerQ" (b/jmap (list (cons "id" (b/r "_tid")) (cons "fn" (b/r "fn")) (cons "ms" (b/r "ms")) (cons "done" (b/jf))))))
+                                         (b/r "_tid")))
+                    (cons "clearTimeout" (b/jfn nil nil (b/jundef))))))))))
+      (b/s-set "host" "onFault" (b/jpush-fn "faults"))
+      (b/s-let "dbSess" (b/jn)) (b/s-let "heldSaveBtn" (b/jn))
+      (b/s-mk "dbLS" "mock_ls" (b/jmap nil))))
+
+  ;; Build Flows 0..27 (boot through device_shell).
+  (def flows-part-a ((alien-txt str) (fire-txt str)) -> (list any)
+    (list
+      ;; 0: boot
+      (append (list (b/s-call "_rc" (list "host" "start") (list (b/u8 0)))
+                    (b/s-wasm-val "_cv" (b/r "coreBytes")) (b/s-wasm-val "_av" (b/r "appBytes")))
+              (flush-steps 0)
+              (snap-out (b/rp (list "env" "mount")) "full" (list (cons "rc" (b/r "_rc")) (cons "coreValid" (b/r "_cv")) (cons "appValid" (b/r "_av")))))
+      ;; 1..4: Light, Mars, Refresh, fire_timers
+      (step-tap-btn "Light" 1 -1 nil 0 "full")
+      (step-tap-btn "Mars" 5 -1 nil 0 "full")
+      (step-tap-btn "Refresh" 2 -1 nil 0 "full")
+      (step-fire-timers)
+      ;; 5: inspect_node 400001
+      (append (find-node-by-bind "_ent" 2 400001 -1 -1 -1)
+              (img-tf-steps "_tf" (b/ropt (list "_ent" 1 "el")))
+              (list (b/s-outs (list (cons "ok" (b/jt)) (cons "found" (b/sbool (b/r "_ent")))
+                                    (cons "b" (b/jor (list (b/ropt (list "_ent" 1 "node" "b")) (b/jmap nil)))) (cons "imgTf" (b/r "_tf"))))))
+      ;; 6..10: like, fire_timers, pinch start/update/end
+      (step-enq -1 2 100001 -1 -1 2 -1 0 0 0 0 nil 0 "full")
+      (step-fire-timers)
+      (step-enq -1 2 400001 -1 -1 15 300001 256 2400 1200 0 nil 0 "full")
+      (step-enq -1 2 400001 -1 -1 15 300001 512 2400 1200 1 nil 0 "full")
+      (step-enq -1 2 400001 -1 -1 15 300001 512 2400 1200 2 nil 0 "full")
+      ;; 11..15: touch_photo_and_wc, reactions, comment input, Post
+      (step-touch-photo-wc)
+      (step-tap-btn alien-txt 30 -1 nil 0 "full")
+      (step-tap-btn fire-txt 31 -1 nil 0 "full")
+      (step-enq 6 4 28 -1 -1 4 28 0 2 0 0 "Epic Martian rover sunset!" 0 "full")
+      (step-tap-btn "Post" 29 -1 nil 0 "full")
+      ;; 16: click_wc_save
+      (append (list (b/s-let "_bef" (b/jor (list (b/ropt (list "heldSaveBtn" "textContent")) "")))
+                    (b/s-if (b/r "heldSaveBtn") (append (list (b/s-call0 (list "heldSaveBtn" "dispatchEvent") (list (b/jmap (list (cons "type" "click") (cons "isTrusted" (b/jt))))))) (flush-steps 0))))
+              (snap-out (b/rp (list "env" "mount")) "full" (list (cons "beforeSave" (b/r "_bef")) (cons "afterSave" (b/jor (list (b/ropt (list "heldSaveBtn" "textContent")) ""))))))
+      ;; 17..20: lightbox, Share, Copy Link, Profile
+      (step-lightbox)
+      (step-tap-btn "Share" 21 -1 t 0 "full")
+      (step-tap-btn "Copy Link" 22 -1 t 0 "full")
+      (step-tap-btn "Profile: @xen" 51 -1 nil 0 "full")
+      ;; 21: profile_layer_imgs
+      (list (b/s-let "_l1" (b/rp (list "host" "rec" "layers" 1)))
+            (b/s-mk "_wl" "walk" (b/jmap (list (cons "root" (b/r "_l1")))))
+            (b/s-let "_imgs" (b/jmap-arr (b/jfilter (b/r "_wl") "e" (b/jeq (b/rp (list "e" "tagName")) "IMG")) "e"
+                               (b/jor (list (b/ropt (list "e" "src")) (b/jraw "")))))
+            (b/s-let "_imgs2" (b/jvec))
+            (b/s-each "_im" (b/jfilter (b/r "_wl") "e" (b/jeq (b/rp (list "e" "tagName")) "IMG"))
+              (list (b/s-call "_as" (list "_im" "attrs" "get") (list "src"))
+                    (b/s-push "_imgs2" (b/jor (list (b/r "_as") (b/rp (list "_im" "src")) "")))))
+            (b/s-outs (list (cons "ok" (b/jt)) (cons "imgs" (b/r "_imgs2")))))
+      ;; 22..26: avatar tap, Follow on layer 1, photo 400013, nav_pop x2
+      (step-enq 7 2 51 -1 -1 2 51 0 0 0 0 nil 0 "full")
+      (step-tap-btn "Follow" 40 1 nil 0 "full")
+      (step-enq -1 2 400013 -1 -1 2 400013 0 0 0 0 nil 0 "full")
+      (step-nav-pop "meta")
+      (step-nav-pop "full")
+      ;; 27: device_shell
+      (list (b/s-let "_sw" 0)
+            (b/s-call "_sh" (list "apw" "installDeviceShell")
+                      (list (b/jmap (list (cons "doc" (b/rp (list "env" "doc")))
+                                          (cons "win" (b/jmap (list (cons "innerWidth" 1024) (cons "location" (b/jmap (list (cons "search" "")))))))
+                                          (cons "mount" (b/rp (list "env" "mount")))
+                                          (cons "onSwitch" (b/jinc-fn "_sw"))))))
+            (b/s-let "_is" (b/rp (list "_sh" "stage" "dataset" "amPlatform")))
+            (b/s-let "_im" (b/rp (list "env" "mount" "dataset" "amPlatform")))
+            (b/s-mk "_wl" "walk" (b/jmap (list (cons "root" (b/rp (list "_sh" "stage"))))))
+            (b/s-let "_ab" (b/jfind (b/r "_wl") "e" (b/jand (list (b/jeq (b/rp (list "e" "tagName")) "BUTTON") (b/jeq (b/ropt (list "e" "dataset" "os")) "android")))))
+            (b/s-call0 (list "_ab" "dispatchEvent") (list (b/jmap (list (cons "type" "click")))))
+            (b/s-let "_as" (b/rp (list "_sh" "stage" "dataset" "amPlatform")))
+            (b/s-let "_am" (b/rp (list "env" "mount" "dataset" "amPlatform")))
+            (b/s-call "_ar" (list "_ab" "getAttribute") (list "aria-pressed"))
+            (b/s-call0 (list "_sh" "setMode") (list "full"))
+            (b/s-outs (list (cons "ok" (b/jt)) (cons "initStage" (b/r "_is")) (cons "initMount" (b/r "_im"))
+                            (cons "andStage" (b/r "_as")) (cons "andMount" (b/r "_am")) (cons "aria" (b/r "_ar"))
+                            (cons "fullStage" (b/rp (list "_sh" "stage" "dataset" "amPlatform"))) (cons "switches" (b/r "_sw")))))))
+)

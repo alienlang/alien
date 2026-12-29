@@ -1,0 +1,118 @@
+;;; tests/web/alienpic_e2e_ops_mods/ap_e2e_common.aln -- Shared step builders and strings for alienpic_e2e_ops.
+
+(module alienpic_e2e_ops_mods.ap_e2e_common
+  (export flush-steps snap-out find-node-by-el find-node-by-bind img-tf-steps
+          step-tap-btn step-enq step-fire-timers step-nav-pop typed-comment aql-body)
+
+  (import web_bridge :as b)
+
+  ;; Flush async microtasks, RAF queue, and host.drain().
+  (def flush-steps ((ms i64)) -> (list any)
+    (list
+      (b/s-sleep ms)
+      (b/s-while (b/jgt (b/jlen (b/r "rafQ")) 0)
+        (list (b/s-call "rfn" (list "rafQ" "shift") nil)
+              (b/s-call0 "rfn" nil)
+              (b/s-sleep 0)))
+      (b/s-call0 (list "host" "drain") nil)
+      (b/s-sleep 0)))
+
+  ;; Collect a FakeDOM snapshot via node_bridge dom_snap helper and merge into output.
+  (def snap-out ((root-expr any) (want str) (extra-pairs (list any))) -> (list any)
+    (list
+      (b/s-mk "sn" "dom_snap" (b/jmap (list (cons "root" root-expr) (cons "host" (b/r "host")) (cons "faults" (b/r "faults")) (cons "want" want))))
+      (b/s-out-merge (b/r "sn"))
+      (b/s-outs (cons (cons "ok" (b/jt)) extra-pairs))))
+
+  ;; Find first [id, rec] in host.rec.els matching pred on variable "ent" (ent[0]=id, ent[1]=rec, node via committed).
+  (def find-node-by-el ((as str) (el-expr any)) -> any
+    (b/s-let as (b/jfind (b/jentries (b/rp (list "host" "rec" "els"))) "ent"
+                  (b/jeq (b/rp (list "ent" 1 "el")) el-expr))))
+
+  ;; Find first [id, rec] whose committed node matches pred over (id, rec, node).
+  (def find-node-by-bind ((as str) (bk i64) (bv any) (bmin i64) (bmax i64) (nk i64)) -> (list any)
+    (let* ((bk-s (str bk))
+           (v-expr (b/jor (list (b/ropt (list "ent" 1 "node" "b" bk-s)) 0)))
+           (b-pred (if (fx>= bmin 0)
+                     (b/jand (list (b/jge v-expr bmin) (b/jlt v-expr bmax)))
+                     (b/jeq v-expr bv)))
+           (k-pred (if (fx>= nk 0) (b/jeq (b/ropt (list "ent" 1 "node" "kind")) nk) (b/jt))))
+      (list
+        (b/s-let "ents" (b/jmap-arr (b/jentries (b/rp (list "host" "rec" "els"))) "p"
+                          (b/jlist (list (b/rp (list "p" 0))
+                                         (b/jspread (list (b/rp (list "p" 1))
+                                                          (b/jmap (list (cons "node" (b/jraw (b/jn)))))))))))
+        (b/s-each "e" (b/r "ents")
+          (list (b/s-call "nd" (list "host" "rec" "committed" "nodes" "get") (list (b/rp (list "e" 0))))
+                (b/s-set (list "e" 1) "node" (b/r "nd"))))
+        (b/s-let as (b/jfind (b/r "ents") "ent" (b/jand (list k-pred b-pred)))))))
+
+  ;; Find first IMG descendant inside el-expr and store its transform in as.
+  (def img-tf-steps ((as str) (el-expr any)) -> (list any)
+    (list
+      (b/s-mk "_wl" "walk" (b/jmap (list (cons "root" el-expr))))
+      (b/s-let "_im" (b/jfind (b/r "_wl") "x" (b/jeq (b/rp (list "x" "tagName")) "IMG")))
+      (b/s-let as (b/jor (list (b/ropt (list "_im" "style" "transform")) "")))))
+
+  ;; Step sequence for tap_btn on env.mount (or layer index >= 0).
+  (def step-tap-btn ((txt str) (hid i64) (layer i64) (direct bool) (wait-ms i64) (want str)) -> (list any)
+    (let* ((rt (if (fx>= layer 0) (b/rp (list "host" "rec" "layers" layer)) (b/rp (list "env" "mount"))))
+           (rt-out (if (fx>= layer 0) (b/jor (list (b/rp (list "host" "rec" "layers" layer)) (b/rp (list "env" "mount")))) (b/rp (list "env" "mount"))))
+           (hid-expr (if (fx>= hid 0) hid (b/jor (list (b/ropt (list "_nd" "b" "2")) 0)))))
+      (append
+        (list
+          (b/s-mk "_wl" "walk" (b/jmap (list (cons "root" rt))))
+          (b/s-let "_btn" (b/jfind (b/r "_wl") "e" (b/jand (list (b/jeq (b/rp (list "e" "tagName")) "BUTTON") (b/jinc (b/rp (list "e" "textContent")) txt)))))
+          (find-node-by-el "_ent" (b/r "_btn"))
+          (b/s-call "_nd" (list "host" "rec" "committed" "nodes" "get") (list (b/rp (list "_ent" 0))))
+          (b/s-call "_ep" (list "host" "epoch") nil)
+          (b/s-let "_ev" (b/jmap (list (cons "kind" 2) (cons "target" (b/rp (list "_ent" 0))) (cons "handler" hid-expr) (cons "arg3" (b/r "_ep"))))))
+        (if direct
+          (append (list (b/s-call0 (list "host" "emitDirect") (list (b/r "_ev") (b/jmap (list (cons "type" "pointerup") (cons "isTrusted" (b/jt)) (cons "eventPhase" 2))))))
+                  (flush-steps 10))
+          (append (list (b/s-call0 (list "host" "enqueue") (list (b/r "_ev"))))
+                  (flush-steps wait-ms)
+                  (if (fx> wait-ms 0) (flush-steps 0) nil)))
+        (snap-out rt-out want (list (cons "shared" (b/jslice (b/rp (list "env" "shared")) 0 (b/jundef)))
+                                    (cons "copied" (b/jslice (b/rp (list "env" "copied")) 0 (b/jundef))))))))
+
+  ;; Step sequence for enq_by_bind.
+  (def step-enq ((nk i64) (bk i64) (bv i64) (bmin i64) (bmax i64) (kind i64) (hid i64) (a0 i64) (a1 i64) (a2 i64) (a4 i64) (sv (? str)) (wait-ms i64) (want str)) -> (list any)
+    (let* ((bk-s (str bk))
+           (hid-expr (if (fx>= hid 0) hid (b/rp (list "_ent" 1 "node" "b" bk-s))))
+           (ev-ps (list (cons "kind" kind) (cons "target" (b/rp (list "_ent" 0))) (cons "handler" hid-expr)
+                        (cons "arg0" a0) (cons "arg1" a1) (cons "arg2" a2) (cons "arg3" (b/r "_ep")) (cons "arg4" a4)))
+           (ev-all (if (null sv) ev-ps (append ev-ps (list (cons "str" sv))))))
+      (append
+        (find-node-by-bind "_ent" bk bv bmin bmax nk)
+        (list (b/s-call "_ep" (list "host" "epoch") nil)
+              (b/s-call0 (list "host" "enqueue") (list (b/jmap ev-all))))
+        (flush-steps wait-ms)
+        (if (fx> wait-ms 0) (flush-steps 0) nil)
+        (img-tf-steps "_tf" (b/rp (list "_ent" 1 "el")))
+        (snap-out (b/rp (list "env" "mount")) want (list (cons "hid" hid-expr) (cons "imgTf" (b/r "_tf")))))))
+
+  ;; Step sequence for fire_timers.
+  (def step-fire-timers () -> (list any)
+    (append
+      (list (b/s-each "_t" (b/r "timerQ")
+              (list (b/s-if (b/jnot (b/rp (list "_t" "done")))
+                      (list (b/s-set "_t" "done" (b/jt))
+                            (b/s-call0 (list "_t" "fn") nil))))))
+      (flush-steps 0)
+      (snap-out (b/rp (list "env" "mount")) "full" nil)))
+
+  ;; Step sequence for nav_pop.
+  (def step-nav-pop ((want str)) -> (list any)
+    (append
+      (list (b/s-call "_ep" (list "host" "epoch") nil)
+            (b/s-call0 (list "host" "enqueue") (list (b/jmap (list (cons "kind" 7) (cons "target" 0) (cons "handler" 0) (cons "arg3" (b/r "_ep")))))))
+      (flush-steps 0)
+      (snap-out (b/rp (list "env" "mount")) want nil)))
+
+  ;; A comment that would end the JSON string of a request and add a like of photo 9, if a host parsed it.
+  (def typed-comment () -> str (cat "Sheet comment caf" (bytes-byte 195) (bytes-byte 169) "\",\"query\":\"like:9:1"))
+
+  ;; Flat touch.bridge.db.v1 body for alienpic_main/aql with raw JSON query value q.
+  (def aql-body ((q str)) -> str (cat "{\"store\":\"alienpic_main\",\"mode\":\"aql\",\"query\":" q "}"))
+)

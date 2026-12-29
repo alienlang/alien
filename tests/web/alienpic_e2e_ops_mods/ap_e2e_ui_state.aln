@@ -1,0 +1,125 @@
+;;; tests/web/alienpic_e2e_ops_mods/ap_e2e_ui_state.aln -- Viewport/keyboard and transition step builders.
+
+(module alienpic_e2e_ops_mods.ap_e2e_ui_state
+  (export step-viewport-kbd step-transitions)
+
+  (import web_bridge :as b)
+  (import alienpic_e2e_ops_mods.ap_e2e_common :only (flush-steps find-node-by-bind))
+
+  ;; Step sequence for viewport_kbd.
+  (def step-viewport-kbd () -> (list any)
+    (append
+      (list
+        (b/s-set (list "env" "mount") "clientWidth" 375) (b/s-set (list "env" "mount") "clientHeight" 812)
+        (b/s-set (list "env" "win") "innerWidth" 980) (b/s-set (list "env" "win") "innerHeight" 1400)
+        (b/s-call0 (list "host" "viewport") nil))
+      (flush-steps 0)
+      (list
+        (b/s-call "_rn0" (list "host" "rec" "committed" "nodes" "get") (list (b/rp (list "host" "rec" "committed" "root"))))
+        (b/s-let "_r0" (b/jslice (b/rp (list "_rn0" "f")) 0 (b/jundef))))
+      (find-node-by-bind "_p0" 2 400001 -1 -1 -1)
+      (list (b/s-call "_ep" (list "host" "epoch") nil)
+            (b/s-call0 (list "host" "enqueue") (list (b/jmap (list (cons "kind" 2) (cons "target" (b/rp (list "_p0" 0))) (cons "handler" 400001) (cons "arg3" (b/r "_ep")))))))
+      (flush-steps 0)
+      (list
+        (b/s-let "_lb0" (b/rp (list "host" "rec" "layers" 0)))
+        (b/s-let "_pos" (b/rp (list "_lb0" "style" "position")))
+        (b/s-set (list "env" "mount") "getBoundingClientRect"
+                 (b/jfn nil nil (b/jmap (list (cons "left" 0) (cons "top" 0) (cons "width" (b/rp (list "env" "mount" "clientWidth"))) (cons "height" (b/rp (list "env" "mount" "clientHeight")))))))
+        (b/s-set (list "env" "win") "visualViewport" (b/jmap (list (cons "width" 375) (cons "height" 470) (cons "offsetTop" 0))))
+        (b/s-call0 (list "host" "viewport") nil))
+      (flush-steps 0)
+      (list
+        (b/s-let "_same1" (b/jeq (b/rp (list "host" "rec" "layers" 0)) (b/r "_lb0")))
+        (b/s-call "_rn1" (list "host" "rec" "committed" "nodes" "get") (list (b/rp (list "host" "rec" "committed" "root"))))
+        (b/s-let "_r1" (b/jslice (b/rp (list "_rn1" "f")) 0 (b/jundef)))
+        (b/s-let "_bot1" (b/rp (list "host" "rec" "layers" 0 "style" "bottom")))
+        (b/s-set (list "env" "mount") "clientHeight" 760)
+        (b/s-call0 (list "host" "viewport") nil))
+      (flush-steps 0)
+      (list
+        (b/s-let "_same2" (b/jeq (b/rp (list "host" "rec" "layers" 0)) (b/r "_lb0")))
+        (b/s-let "_bot2" (b/rp (list "host" "rec" "layers" 0 "style" "bottom")))
+        (b/s-set (list "env" "win") "visualViewport" (b/jmap (list (cons "width" 187) (cons "height" 380) (cons "offsetTop" 40) (cons "scale" 2))))
+        (b/s-call0 (list "host" "viewport") nil))
+      (flush-steps 0)
+      (list
+        (b/s-let "_bot3" (b/rp (list "host" "rec" "layers" 0 "style" "bottom")))
+        (b/s-call "_rn3" (list "host" "rec" "committed" "nodes" "get") (list (b/rp (list "host" "rec" "committed" "root"))))
+        (b/s-let "_r3" (b/jslice (b/rp (list "_rn3" "f")) 0 (b/jundef)))
+        (b/s-call "_ep" (list "host" "epoch") nil)
+        (b/s-call0 (list "host" "enqueue") (list (b/jmap (list (cons "kind" 7) (cons "target" 0) (cons "handler" 0) (cons "arg3" (b/r "_ep")))))))
+      (flush-steps 0)
+      (list (b/s-outs (list (cons "ok" (b/jt)) (cons "r0" (b/r "_r0")) (cons "pos" (b/r "_pos")) (cons "same1" (b/r "_same1"))
+                            (cons "r1" (b/r "_r1")) (cons "bot1" (b/r "_bot1")) (cons "same2" (b/r "_same2"))
+                            (cons "bot2" (b/r "_bot2")) (cons "bot3" (b/r "_bot3")) (cons "r3" (b/r "_r3")))))))
+
+  ;; Step sequence for transitions (slide, settle, like, push profile, pop x2, reduced-motion).
+  (def step-transitions () -> (list any)
+    (append
+      (find-node-by-bind "_p0" 2 400001 -1 -1 -1)
+      (list (b/s-call "_ep" (list "host" "epoch") nil)
+            (b/s-call0 (list "host" "enqueue") (list (b/jmap (list (cons "kind" 2) (cons "target" (b/rp (list "_p0" 0))) (cons "handler" 400001) (cons "arg3" (b/r "_ep")))))))
+      (flush-steps 0)
+      (list
+        (b/s-let "_pl" (b/rp (list "host" "rec" "layers" 0)))
+        (b/s-let "_tx0" (b/rp (list "_pl" "dataset" "amTx")))
+        (b/s-let "_cls0" (b/rp (list "_pl" "className")))
+        (b/s-let "_main0" (b/rp (list "host" "rec" "main" "className")))
+        (b/s-call0 (list "_pl" "dispatchEvent") (list (b/jmap (list (cons "type" "animationend")))))
+        (b/s-let "_clsSet" (b/rp (list "_pl" "className"))))
+      (find-node-by-bind "_lk" 2 100001 -1 -1 -1)
+      (list
+        (b/s-let "_lkSame" (b/jt)) (b/s-let "_lkCls" (b/rp (list "_pl" "className")))
+        (b/s-if (b/r "_lk")
+          (append (list (b/s-call "_ep" (list "host" "epoch") nil)
+                        (b/s-call0 (list "host" "enqueue") (list (b/jmap (list (cons "kind" 2) (cons "target" (b/rp (list "_lk" 0))) (cons "handler" 100001) (cons "arg3" (b/r "_ep")))))))
+                  (flush-steps 0)
+                  (list (b/s-let "_lkSame" (b/jeq (b/rp (list "host" "rec" "layers" 0)) (b/r "_pl")))
+                        (b/s-let "_lkCls" (b/rp (list "host" "rec" "layers" 0 "className")))))))
+      (find-node-by-bind "_pb" 2 0 50 62 -1)
+      (list (b/s-call "_ep" (list "host" "epoch") nil)
+            (b/s-call0 (list "host" "enqueue") (list (b/jmap (list (cons "kind" 2) (cons "target" (b/rp (list "_pb" 0))) (cons "handler" (b/rp (list "_pb" 1 "node" "b" "2"))) (cons "arg3" (b/r "_ep")))))))
+      (flush-steps 0)
+      (list
+        (b/s-let "_len2" (b/jlen (b/rp (list "host" "rec" "layers"))))
+        (b/s-let "_sameU" (b/jeq (b/rp (list "host" "rec" "layers" 0)) (b/r "_pl")))
+        (b/s-let "_uCls" (b/rp (list "_pl" "className")))
+        (b/s-let "_l1Tx" (b/rp (list "host" "rec" "layers" 1 "dataset" "amTx")))
+        (b/s-let "_l1Cls" (b/rp (list "host" "rec" "layers" 1 "className")))
+        (b/s-call "_ep" (list "host" "epoch") nil)
+        (b/s-call0 (list "host" "enqueue") (list (b/jmap (list (cons "kind" 7) (cons "target" 0) (cons "handler" 0) (cons "arg3" (b/r "_ep")))))))
+      (flush-steps 0)
+      (list
+        (b/s-let "_len1" (b/jlen (b/rp (list "host" "rec" "layers"))))
+        (b/s-let "_sPop1" (b/jeq (b/rp (list "host" "rec" "layers" 0)) (b/r "_pl")))
+        (b/s-let "_p1Cls" (b/rp (list "_pl" "className")))
+        (b/s-call "_ep" (list "host" "epoch") nil)
+        (b/s-call0 (list "host" "enqueue") (list (b/jmap (list (cons "kind" 7) (cons "target" 0) (cons "handler" 0) (cons "arg3" (b/r "_ep")))))))
+      (flush-steps 0)
+      (list
+        (b/s-let "_len0" (b/jlen (b/rp (list "host" "rec" "layers"))))
+        (b/s-let "_mRest" (b/rp (list "host" "rec" "main" "className")))
+        (b/s-let "_origMM" (b/rp (list "env" "win" "matchMedia")))
+        (b/s-set (list "env" "win") "matchMedia"
+                 (b/jfn (list "q") nil (b/jmap (list (cons "matches" (b/jinc (b/r "q") "prefers-reduced-motion"))
+                                                     (cons "addEventListener" (b/jfn nil nil (b/jundef)))
+                                                     (cons "removeEventListener" (b/jfn nil nil (b/jundef))))))))
+      (find-node-by-bind "_p2" 2 400001 -1 -1 -1)
+      (list (b/s-call "_ep" (list "host" "epoch") nil)
+            (b/s-call0 (list "host" "enqueue") (list (b/jmap (list (cons "kind" 2) (cons "target" (b/rp (list "_p2" 0))) (cons "handler" 400001) (cons "arg3" (b/r "_ep")))))))
+      (flush-steps 0)
+      (list
+        (b/s-let "_rmCls" (b/rp (list "host" "rec" "layers" 0 "className")))
+        (b/s-set (list "env" "win") "matchMedia" (b/r "_origMM"))
+        (b/s-call "_ep" (list "host" "epoch") nil)
+        (b/s-call0 (list "host" "enqueue") (list (b/jmap (list (cons "kind" 7) (cons "target" 0) (cons "handler" 0) (cons "arg3" (b/r "_ep")))))))
+      (flush-steps 0)
+      (list (b/s-outs (list
+        (cons "ok" (b/jt)) (cons "tx0" (b/r "_tx0")) (cons "cls0" (b/r "_cls0")) (cons "main0" (b/r "_main0"))
+        (cons "clsSettled" (b/r "_clsSet")) (cons "likeSame" (b/r "_lkSame")) (cons "likeCls" (b/r "_lkCls"))
+        (cons "len2" (b/r "_len2")) (cons "sameUnder" (b/r "_sameU")) (cons "underCls" (b/r "_uCls"))
+        (cons "l1Tx" (b/r "_l1Tx")) (cons "l1Cls" (b/r "_l1Cls")) (cons "len1" (b/r "_len1"))
+        (cons "samePop1" (b/r "_sPop1")) (cons "pop1Cls" (b/r "_p1Cls")) (cons "len0" (b/r "_len0"))
+        (cons "mainRest" (b/r "_mRest")) (cons "rmCls" (b/r "_rmCls")))))))
+)
