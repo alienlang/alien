@@ -1,0 +1,109 @@
+;;; Stand-ins for what the WGMMA and FP8 entry points call above the CUDA driver: the start of the WGMMA engine, which needs PTX
+;;; that this build does not have, the cuBLASLt engine and the join of an async plan. The runtime has weak definitions of these
+;;; static functions (driver_build.aln), so the ones exported here take their place. Each writes its arguments to the log, or
+;;; checks them where only one value is right: the session, the engine and the sizes of the error buffers.
+
+(module cuda_leaves.w45_pure_drivers.ffi_mock
+  (import w18_pure_drivers.driver_kit :as k)
+  (import cuda_leaves.w50_pure_drivers.c_struct :as c)
+  (import cuda_leaves.w45_pure_drivers.cuda :only (keep-address! kept session kernel loaded-module handle note!))
+  (export plan! message!)
+
+  ;; Tallies of the plans, which are 0 at the start: the calls that must fail, calls that poison the session, and the address of
+  ;; the text that a failing call reports.
+  (def- slot-of ((name sym)) -> i64
+    (cond ((eq name 'join-fails) 16) ((eq name 'join-poisons) 17) ((eq name 'wgmma-init-fails) 18) ((eq name 'fp8-init-fails) 19)
+          ((eq name 'fp8-warm-up-fails) 20) ((eq name 'fp8-gemm-fails) 21) ((eq name 'fp8-gemm-poisons) 22) ((eq name 'message) 23)
+          (t (error "no such plan"))))
+  (def plan! ((name sym) (on i64)) -> int !ffi (k/tally! (slot-of name) on))
+  (def- on? ((name sym)) -> bool !ffi (not (= (k/tally (slot-of name)) 0)))
+
+  ;; Sets the text of failures, which must fit 64 bytes with its NUL.
+  (def message! ((text str)) -> int !ffi (keep-address! (slot-of 'message) (k/cstr text)))
+  (def- fail! ((to int)) -> bool !ffi (let ((p (kept (slot-of 'message)))) (k/copy! to p (k/low32 (k/size p))) nil))
+
+  ;; Every call names the session, those of the FP8 engine also that of the session, and those that report text a buffer of 256
+  ;; bytes for it.
+  (def- on-session! ((st int)) -> bool !ffi (k/hook-chk! "the call is for the session" (= st (session))))
+  (def- on-engine! ((st int) (eng int)) -> bool !ffi
+    (on-session! st)
+    (k/hook-chk! "the call is for the engine of the session" (= eng (c/get st "RtState.cu.fp8_lt_state"))))
+  (def- text-room! ((ez int)) -> bool !ffi (k/hook-chk! "the error buffer has 256 bytes" (= ez 256)))
+
+  (def- poison! ((st int)) -> int !ffi (progn (c/put! st "RtState.poisoned" 1) 0))
+
+  ;; Joining an async plan comes after the check for a poisoned session, so a poisoning one stands for a fault in between.
+  (def- on-join ((st int)) -> bool !ffi
+    (on-session! st)
+    (if (on? 'join-poisons) (poison! st) 0)
+    (not (on? 'join-fails)))
+
+  ;; A started engine without sm_90a kernels on 132 processors, with the kernels of image wgmma in their places.
+  (def- on-wgmma-init ((st int) (ws int) (eb int) (ez int)) -> bool !ffi
+    (on-session! st)
+    (text-room! ez)
+    (note! 'wgmma-init nil)
+    (if (on? 'wgmma-init-fails) (fail! eb)
+      (progn
+        (c/fill! ws "RtSm90WgmmaState" "initialized" 1 "has_sm89" 1 "num_sms" 132 "mod_fb" (loaded-module 0))
+        (k/times (i 0 12) (c/put-at! ws "RtSm90WgmmaState.fn_attn_fb" i (kernel (cat "attention_" (str i)))))
+        (k/times (i 0 5) (c/put-at! ws "RtSm90WgmmaState.fn_ggemm_fb" i (kernel (cat "gemm_" (str i)))))
+        t)))
+
+  (def- on-fp8-init ((st int) (eng int) (eb int) (ez int)) -> bool !ffi
+    (on-engine! st eng)
+    (text-room! ez)
+    (note! 'fp8-init nil)
+    (if (on? 'fp8-init-fails) (fail! eb) (progn (c/put! eng "RtFp8LtEngine.initialized" 1) t)))
+  (def- on-fp8-warm-up ((st int) (eng int) (stream int) (n int) (eb int) (ez int)) -> bool !ffi
+    (on-engine! st eng)
+    (text-room! ez)
+    (note! 'fp8-warm-up (list (if (= stream (c/get st "RtState.cu.stream")) 1 0) n))
+    (if (on? 'fp8-warm-up-fails) (fail! eb) t))
+
+  ;; Every member of the descriptor in order, with floats as their bits: 3 sizes, 9 words, alpha and beta, and 11 addresses.
+  (def- desc-words ((d int)) -> (list int) !ffi
+    (append (words64 (c/at d "RtFp8GemmDesc.m") 3)
+      (append (words32 (c/at d "RtFp8GemmDesc.trans_a") 9)
+        (append (words32 (c/at d "RtFp8GemmDesc.alpha") 2) (words64 (c/at d "RtFp8GemmDesc.a_ptr") 11)))))
+  (def- words64 ((p int) (n i64)) -> (list int) !ffi (if (fx= n 0) nil (cons (ffi-read-u64 p 0) (words64 (+ p 8) (fx- n 1)))))
+  (def- words32 ((p int) (n i64)) -> (list int) !ffi (if (fx= n 0) nil (cons (ffi-read-u32 p 0) (words32 (+ p 4) (fx- n 1)))))
+
+  ;; A failure reports the message as its code.
+  (def- on-fp8-gemm ((st int) (eng int) (d int) (capturing bool) (ec int) (eb int) (ez int)) -> bool !ffi
+    (on-engine! st eng)
+    (text-room! ez)
+    (note! 'fp8-gemm (append (desc-words d) (list (if capturing 1 0))))
+    (if (on? 'fp8-gemm-poisons) (poison! st) 0)
+    (if (on? 'fp8-gemm-fails) (progn (ffi-write-u8 eb 0 0) (fail! ec)) t))
+  (def- on-fp8-free ((st int) (eng int)) -> int !ffi
+    (on-engine! st eng)
+    (note! 'fp8-free nil)
+    (c/put! eng "RtFp8LtEngine.initialized" 0)
+    0)
+
+  ;; Outputs are invalidated after a call: how many operands there are, the mask of those written, and the slot number of each
+  ;; operand, 0 for an absent one.
+  (def- on-invalidate ((st int) (slots int) (hs int) (n i64) (mask i64)) -> int !ffi
+    (on-session! st)
+    (note! 'invalidate (cons n (cons mask (operand-slots st slots hs n))))
+    0)
+
+  ;; Slot numbers of the n handles at hs. Each handle must come with the address of its slot, or with 0 if it is 0.
+  (def- operand-slots ((st int) (slots int) (hs int) (n i64)) -> (list int) !ffi
+    (if (fx= n 0) nil
+      (let* ((h (ffi-read-u64 hs 0)) (i (if (= h 0) 0 (- h (handle 0)))))
+        (k/hook-chk! "a handle comes with its slot"
+          (and (>= i 0) (< i 128)
+               (= (ffi-read-u64 slots 0) (if (= h 0) 0 (c/at st "RtState.slots" (k/low32 i))))))
+        (cons i (operand-slots st (+ slots 8) (+ hs 8) (fx- n 1))))))
+
+  (export-c "bd15_ffi_join_async_if_pending" on-join ((st c-ptr)) -> bool)
+  (export-c "bd15_rt_cuda_sm90a_wgmma_init" on-wgmma-init ((st c-ptr) (ws c-ptr) (eb c-ptr) (ez u64)) -> bool)
+  (export-c "bd15_rt_fp8_lt_engine_init" on-fp8-init ((st c-ptr) (eng c-ptr) (eb c-ptr) (ez u64)) -> bool)
+  (export-c "bd15_rt_fp8_lt_engine_warmup_stream" on-fp8-warm-up
+    ((st c-ptr) (eng c-ptr) (stream c-ptr) (n u64) (eb c-ptr) (ez u64)) -> bool)
+  (export-c "bd15_rt_fp8_lt_gemm_ex_cap" on-fp8-gemm
+    ((st c-ptr) (eng c-ptr) (d c-ptr) (capturing bool) (ec c-ptr) (eb c-ptr) (ez u64)) -> bool)
+  (export-c "bd15_rt_fp8_lt_engine_free" on-fp8-free ((st c-ptr) (eng c-ptr)) -> void)
+  (export-c "bd15_ffi_swish_ln_invalidate_writes" on-invalidate ((st c-ptr) (slots c-ptr) (hs c-ptr) (n u32) (mask u32)) -> void))

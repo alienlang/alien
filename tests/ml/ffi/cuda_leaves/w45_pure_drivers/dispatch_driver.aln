@@ -1,0 +1,20 @@
+;;; Sends all 12 VLM and all 12 MLA verbs to the dispatchers of ext/ml/alien_ml_rt.c, on the CUDA stand-in: once with ordinary
+;;; device addresses and once with tagged ones. The stand-in itself is checked first.
+
+(import w18_pure_drivers.driver_kit :as k)
+(import cuda_leaves.w45_pure_drivers.cuda_checks :only (check-stand-in!))
+(import cuda_leaves.w45_pure_drivers.dispatch :only (open-session! close-session!))
+(import cuda_leaves.w45_pure_drivers.dispatch_vlm :only (test-vlm!))
+(import cuda_leaves.w45_pure_drivers.dispatch_mla :only (test-mla!))
+
+;; Program entry.
+(def main () -> i64 (!io !ffi)
+  (k/each (tagged '(nil t))
+    (check-stand-in! tagged)
+    (k/scope
+      (let ((st (open-session! tagged)))
+        (test-vlm! st)
+        (test-mla! st)
+        (close-session! st))))
+  (print (cat "BD15_GATE3A_OK checks=" (str (k/checks))))
+  0)

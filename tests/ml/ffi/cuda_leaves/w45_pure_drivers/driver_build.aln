@@ -1,0 +1,160 @@
+;;; Builds the drivers of BD15 gates 3A to 3C with GCC and with Clang's trapping UBSan, and runs them, the GCC ones under Memcheck.
+;;;
+;;; The C runtime is compiled as it is, to assembly. Directives at the end of that make the static functions that a driver calls
+;;; global, and those that it replaces weak, so that the linker takes the driver's function of the same name for every call. Alien
+;;; code may not use names that start with rt_, so a driver writes bd15_ in front of all of them and objcopy takes that away.
+;;; Layouts and constants come from the debug information (bind_runtime.aln). No C is written for the drivers.
+
+(module cuda_leaves.w45_pure_drivers.driver_build
+  (import sh :as sh)
+  (import str :as s)
+  (import ml.cabi_harness :as ch)
+  (import cuda_leaves.w50_pure_drivers.driver_build :as db)
+  (export run-gates!)
+
+  ;; A driver: its gate, file and last line.
+  (struct Gate (name str) (file str) (marker str))
+  ;; A C source of the runtime: its name for bind_runtime.aln, its file, the static functions that drivers call and those that
+  ;; they replace, and its drivers.
+  (struct Source (name str) (file str) (called (list str)) (replaced (list str)) (gates (list Gate)))
+  (def- sources () -> (list Source)
+    (list (make-source "dispatch" "ext/ml/alien_ml_rt.c" '("rt_cuda_vlm_try_dispatch" "rt_cuda_mla_try_dispatch" "rt_mx_state")
+                       '("rt_dist_graph_capture_allreduce_ptr")
+                       (list (make-gate "gate3a" "dispatch_driver.aln" "BD15_GATE3A_OK checks=1648")))
+          (make-source "ffi" "ext/ml/alien_ml_rt_lib.c" '("ffi_find_slot" "ffi_wgmma_cleanup_session")
+                       '("ffi_join_async_if_pending" "rt_cuda_sm90a_wgmma_init" "rt_fp8_lt_engine_init"
+                         "rt_fp8_lt_engine_warmup_stream" "rt_fp8_lt_gemm_ex_cap" "rt_fp8_lt_engine_free" "ffi_swish_ln_invalidate_writes")
+                       (list (make-gate "gate3b" "ffi_cpu_driver.aln" "BD15_GATE3B_OK checks=316")
+                             (make-gate "gate3c" "ffi_mock_driver.aln" "BD15_GATE3C_OK checks=1542")))))
+
+  ;; A C compiler: what it stands for in file names, its command, and its extra flags.
+  (struct Compiler (tag str) (cc str) (flags (list str)))
+  (def- compilers () -> (list Compiler) (!io !fs-ro !exec)
+    (append (found "ubsan" "clang" (ch/ubsan-trap-flags)) (found "gcc" "gcc" nil)))
+  (def- found ((tag str) (name str) (flags (list str))) -> (list Compiler) (!io !fs-ro !exec)
+    (let ((cc (sh/which name)))
+      (if (stringp cc) (list (make-compiler tag (str cc) flags))
+        (progn (print (cat "[SKIP] BD15 gates 3A-3C with " name ": " name " not found")) nil))))
+
+  ;; What every step needs: the compiler alien, the runner alien-run, the directory for outputs, flags and leaves of the runtime.
+  (struct Build (alien str) (runner str) (dir str) (flags (list str)) (leaves (list str)))
+  (def- path ((b Build) (name str)) -> str (sh/path-join (build-dir b) name))
+  (def- here () -> str "tests/ml/ffi/cuda_leaves/w45_pure_drivers/")
+
+  ;; Runs argv and returns its output, or raises with it on a nonzero exit.
+  (def- step! ((what str) (argv (list str))) -> str !exec
+    (let ((r (sh/exec-cmd argv "")))
+      (if (fx= (at r 0) 0) (at r 1) (error (cat "m18_bd15 FAIL: " what " (rc=" (str (at r 0)) "): " (at r 1) (at r 2))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; C runtime
+  ;; ---------------------------------------------------------------------------
+
+  ;; File stem of a source with a compiler, and the command that turns the source into out by step. dwarf_reader.aln reads DWARF 4.
+  (def- stem ((b Build) (x Source) (c Compiler)) -> str (path b (cat (source-name x) "_" (compiler-tag c))))
+  (def- command ((b Build) (x Source) (c Compiler) (step (list str)) (out str)) -> (list str)
+    (db/runtime-argv (source-file x) (list (compiler-cc c))
+      (append (list "-O0" "-gdwarf-4" "-fno-eliminate-unused-debug-types") (compiler-flags c)) (build-flags b) step out))
+  (def- assembly-jobs ((b Build) (x Source) (cs (list Compiler))) -> (list any)
+    (if (null cs) nil (cons (command b x (car cs) (list "-S") (cat (stem b x (car cs)) ".s")) (assembly-jobs b x (cdr cs)))))
+
+  ;; Commands that assemble the source for each compiler, after its directives were added.
+  (def- object-jobs! ((b Build) (x Source) (cs (list Compiler))) -> (list any) !fs
+    (if (null cs) nil
+      (let* ((base (stem b x (car cs))) (asm (cat base ".s")))
+        (append-file asm (cat (directives ".globl" (source-called x)) (directives ".weak" (source-replaced x))))
+        (cons (list (compiler-cc (car cs)) "-c" asm "-o" (cat base ".o")) (object-jobs! b x (cdr cs))))))
+  (def- directives ((directive str) (names (list str))) -> str
+    (if (null names) "" (cat "\t" directive "\t" (car names) "\n" (directives directive (cdr names)))))
+
+  ;; Writes module w50_c for the source to a directory of its own and returns that. The debug information needs final addresses,
+  ;; so the object is linked first. That program never runs.
+  (def- bind! ((b Build) (x Source) (c Compiler) (macros str)) -> str !exec
+    (let ((dir (path b (cat (source-name x) "_layout"))) (obj (cat (stem b x c) ".o")) (image (cat (stem b x c) ".linked")))
+      (step! "mkdir" (list "mkdir" "-p" dir))
+      (step! "link for the debug information"
+        (append (list (compiler-cc c) obj "-nostdlib" "-Wl,--unresolved-symbols=ignore-all" "-o" image) (build-leaves b)))
+      (step! "bind_runtime.aln"
+        (list (build-runner b) "--lib-dir" "lib" "--lib-dir" "tests/ml/ffi" "--lib-dir" "tests/ml/w31_pure_drivers"
+              (cat (here) "bind_runtime.aln") (source-name x) image macros (db/target!) (sh/path-join dir "w50_c.aln")))
+      dir))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Alien objects
+  ;; ---------------------------------------------------------------------------
+
+  ;; Compiles a Typed Alien-S file for target with its machine code verified. It may not need any other symbol.
+  (def- leaf-object! ((b Build) (target str) (file str)) -> str !exec
+    (let ((obj (path b (cat (sh/basename file) "." target ".o"))))
+      (step! (cat "compile " file " for " target)
+        (list (build-alien b) "--target" target "--allow-static-mut" "-O2" "--verify-ir" "--file" file "--out-obj" obj))
+      (if (equal (s/trim (step! "nm" (list "nm" "-u" obj))) "") obj (error (cat "m18_bd15 FAIL: " file " has undefined symbols")))))
+  (def- leaf-objects! ((b Build) (target str)) -> (list str) !exec
+    (list (leaf-object! b target (cat (here) "fake_cuda.als"))
+          (leaf-object! b target "tests/ml/runtime_leaves/w18_pure_drivers/driver_state.als")))
+
+  ;; Compiles the driver of a gate against the layout in dir, and gives the functions of the source their names in C.
+  (def- driver-object! ((b Build) (x Source) (g Gate) (dir str)) -> str (!fs-ro !exec !try)
+    (let ((obj (path b (cat (gate-name g) "_alien.o"))) (out (path b (cat (gate-name g) ".o"))))
+      (step! (cat "compile " (gate-file g))
+        (list (build-alien b) "--target" (db/target!) "-O2" "--verify-ir" "--lib-dir" "lib" "--lib-dir"
+              "tests/ml/runtime_leaves" "--lib-dir" "tests/ml/ffi" "--lib-dir" dir "--file" (cat (here) (gate-file g)) "--out-obj" obj))
+      (step! "objcopy" (append (objcopy) (append (renames (append (source-called x) (source-replaced x))) (list obj out))))
+      out))
+  (def- objcopy () -> (list str) (!fs-ro !exec !try) (ch/compiler-command "OBJCOPY" (list "objcopy" "llvm-objcopy")))
+  (def- renames ((names (list str))) -> (list str)
+    (if (null names) nil (cons (cat "--redefine-sym=bd15_" (car names) "=" (car names)) (renames (cdr names)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Runs
+  ;; ---------------------------------------------------------------------------
+
+  ;; Links the driver of a gate with the runtime of each compiler and runs it. The loader binds every symbol at the start.
+  (def- run-gate! ((b Build) (x Source) (g Gate) (objs (list str)) (cs (list Compiler))) -> bool (!io !fs-ro !exec)
+    (or (null cs)
+        (let* ((c (car cs)) (exe (path b (cat (gate-name g) "_" (compiler-tag c)))))
+          (step! (cat "link " exe)
+            (append (list (compiler-cc c) "-o" exe (cat (stem b x c) ".o"))
+                    (append (compiler-flags c) (append objs (append (build-leaves b) (db/link-flags (db/target!)))))))
+          (let ((out (s/trim (step! (cat (gate-name g) " " (compiler-tag c)) (list "env" "LD_BIND_NOW=1" exe)))))
+            (if (equal out (gate-marker g)) t (error (cat "m18_bd15 FAIL: " (gate-name g) ": want " (gate-marker g) ", got " out))))
+          (print (cat "[PASS] " (gate-name g) (if (equal (compiler-tag c) "gcc") " with GCC" " under Clang trapping UBSan")))
+          (if (equal (compiler-tag c) "gcc")
+            (print (if (db/memcheck-driver! (build-dir b) exe (gate-marker g))
+                     (cat "[PASS] " (gate-name g) " under Valgrind Memcheck (0/0)")
+                     (cat "[SKIP] " (gate-name g) " Memcheck: valgrind not found"))))
+          (run-gate! b x g objs (cdr cs)))))
+  (def- run-each! ((b Build) (x Source) (gs (list Gate)) (dir str) (leaves (list str)) (cs (list Compiler))) -> bool
+       (!io !fs-ro !exec !try)
+    (or (null gs)
+        (progn (run-gate! b x (car gs) (cons (driver-object! b x (car gs) dir) leaves) cs) (run-each! b x (cdr gs) dir leaves cs))))
+
+  ;; The gates of gs that names lists.
+  (def- picked ((gs (list Gate)) (names (list str))) -> (list Gate)
+    (cond ((null gs) nil) ((null (member (gate-name (car gs)) names)) (picked (cdr gs) names))
+          (t (cons (car gs) (picked (cdr gs) names)))))
+
+  ;; Builds and runs the gates of one source.
+  (def- run-source! ((b Build) (x Source) (names (list str)) (cs (list Compiler)) (leaves (list str))) -> bool
+       (!io !fs !fs-ro !exec !actors !try)
+    (let ((gs (picked (source-gates x) names)) (macros (path b (cat (source-name x) "_macros.h"))))
+      (if (null gs) t
+        (progn
+          (db/compile-all! (cons (command b x (car cs) (list "-E" "-dM") macros) (assembly-jobs b x cs)))
+          (db/compile-all! (object-jobs! b x cs))
+          (run-each! b x gs (bind! b x (car cs) macros) leaves cs)))))
+  (def- run-sources! ((b Build) (xs (list Source)) (names (list str)) (cs (list Compiler)) (leaves (list str))) -> bool
+       (!io !fs !fs-ro !exec !actors !try)
+    (or (null xs) (progn (run-source! b (car xs) names cs leaves) (run-sources! b (cdr xs) names cs leaves))))
+
+  ;; Runs the named gates with compiler alien and runner alien-run, in directory dir, on the runtime with these flags and leaf
+  ;; objects. The Typed Alien-S files are verified for both Linux targets.
+  (def run-gates! ((names (list str)) (alien str) (runner str) (dir str) (flags (list str)) (leaves (list str))) -> bool
+       (!io !fs !fs-ro !exec !actors !try)
+    (let ((b (make-build alien runner dir flags leaves)) (host (s/trim (at (sh/exec-cmd (list "uname" "-s") "") 1))))
+      (if (not (equal host "Linux"))
+        (progn (print (cat "[SKIP] BD15 gates 3A-3C: ELF host not found, this is " host)) t)
+        (let* ((x86 (leaf-objects! b "x86-64-linux")) (arm (leaf-objects! b "aarch64-linux"))
+               (cs (if (null (objcopy)) (progn (print "[SKIP] BD15 gates 3A-3C: objcopy not found") nil) (compilers))))
+          (print "[PASS] CUDA stand-in passes --verify-ir for x86-64-linux and aarch64-linux, with no undefined symbol")
+          (if (null cs) t (run-sources! b (sources) names cs (if (equal (db/target!) "x86-64-linux") x86 arm))))))))

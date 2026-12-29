@@ -1,0 +1,269 @@
+;;; A session of the runtime on the CUDA stand-in fake_cuda.als: its context, slots and kernels, and the log as text.
+;;;
+;;; The text has one line per call, with a kernel by name, the memory of slot 3 as @3, or as @3+8 from its byte 8 on, and
+;;; other words in decimal. A refused or failed call ends with an arrow and its status.
+
+(module cuda_leaves.w45_pure_drivers.cuda
+  (import w18_pure_drivers.driver_kit :as k)
+  (import cuda_leaves.w50_pure_drivers.c_struct :as c)
+  (import cuda_leaves.w45_pure_drivers.kernels :as ks)
+  (export keep-address! kept open-cuda! close-cuda! attach! session load-image! loaded-module module-gone! kernel slot! slots!
+          handle dev devs forget-slots! fail-launch! fail-copy! capture-query! note! launch faulted take-trace! uploaded)
+
+  (extern-c fk-init "fk_init" ((flags u32)) -> i32)
+  (extern-c fk-device "fk_device" ((out c-ptr) (ordinal i32)) -> i32)
+  (extern-c fk-context "fk_context" ((out c-ptr) (flags u32) (dev i32)) -> i32)
+  (extern-c fk-context-end "fk_context_end" ((ctx u64)) -> i32)
+  (extern-c fk-stream "fk_stream" ((out c-ptr) (flags u32)) -> i32)
+  (extern-c fk-stream-end "fk_stream_end" ((s u64)) -> i32)
+  (extern-c fk-alloc "fk_alloc" ((out c-ptr) (n u64)) -> i32)
+  (extern-c fk-free "fk_free" ((p u64)) -> i32)
+  (extern-c fk-load "fk_load" ((out c-ptr) (image c-ptr) (n u32) (keys c-ptr) (vals c-ptr)) -> i32)
+  (extern-c fk-function "fk_function" ((out c-ptr) (m u64) (name c-ptr)) -> i32)
+  (extern-c fk-unload "fk_unload" ((m u64)) -> i32)
+  (extern-c fk-entry "fk_entry" ((i i64)) -> u64)
+  (extern-c fk-plan "fk_plan" ((what i64) (v i64)) -> i64)
+  (extern-c fk-dirty "fk_dirty" () -> i64)
+  (extern-c fk-note "fk_note" ((op i64) (p c-ptr) (n i64)) -> i64)
+  (extern-c fk-log-size "fk_log_size" () -> i64)
+  (extern-c fk-log-word "fk_log_word" ((i i64)) -> u64)
+  (extern-c fk-log-clear "fk_log_clear" () -> i64)
+  (extern-c fk-upload-word "fk_upload_word" ((k i64) (i i64)) -> i64)
+
+  ;; Address kept in tally i. Pointers and handles are read here and nowhere else, never with k/tally: malloc returns addresses
+  ;; with 0xb4 in the top byte on ARM64 Android. k/tally makes them negative, and a negative number is no pointer argument.
+  (def kept ((i i64)) -> int !ffi (k/address i))
+
+  ;; Keeps address p in tally i and returns p. The same address with the top byte 0xb4 must come back unchanged first, so
+  ;; every host tests that.
+  (def keep-address! ((i i64) (p int)) -> int !ffi
+    (let ((tagged (+ (mod p 72057594037927936) 12970366926827028480)))
+      (k/tally! i tagged)
+      (k/chk! "a tagged address comes back from its tally" (= (kept i) tagged))
+      (k/tally! i p)))
+
+  ;; Tallies: addresses of the tables below, the context, the stream and the session, and the numbers of the tag and of the
+  ;; modules and kernels that were loaded.
+  (def- tables () -> int !ffi (kept 0))
+  (def- context () -> i64 1)
+  (def- stream () -> i64 2)
+  (def- tag () -> i64 3)
+  (def- modules () -> i64 4)
+  (def- kernels () -> i64 5)
+  (def- session-tally () -> i64 6)
+
+  ;; Tables of 128 slot addresses, the slot of each of 256 blocks, 16 modules, and 64 kernels with their number in all-names.
+  (def- block-base () -> i64 128)
+  (def- module-base () -> i64 384)
+  (def- kernel-base () -> i64 400)
+  (def- cell ((i i64)) -> int !ffi (ffi-read-u64 (tables) (fx* 8 i)))
+  (def- cell! ((i i64) (v int)) -> bool !ffi (progn (ffi-write-u64 (tables) (fx* 8 i) v) t))
+
+  ;; Runs a call that must succeed.
+  (def- ok! ((what str) (status i64)) -> bool !ffi (k/chk! (cat what " returned " (str status)) (fx= status 0)))
+
+  ;; The word that f stores through its out pointer.
+  (def- out-word! ((what str) (f (fn (int) i64 !ffi))) -> int !ffi
+    (k/scope (let ((out (k/zbuf 8))) (ok! what (f out)) (ffi-read-u64 out 0))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Session
+  ;; ---------------------------------------------------------------------------
+
+  ;; Starts CUDA with ordinary or tagged handles. The tables belong to the scope around it.
+  (def open-cuda! ((tagged bool)) -> bool !ffi
+    (k/chk! "CUDA starts from its first state" (fx= (fk-dirty) 0))
+    (keep-address! 0 (k/zbuf (fx* 8 512)))
+    (k/tally! (modules) 0)
+    (k/tally! (kernels) 0)
+    (k/tally! (tag) (if tagged 1 0))
+    (k/chk! "plan of the tag" (fx= (fk-plan 0 (if tagged 1 0)) 0))
+    (ok! "cuInit" (fk-init 0))
+    (k/scope (ok! "cuDeviceGet" (fk-device (k/zbuf 4) 0)))
+    (keep-address! (context) (out-word! "cuCtxCreate_v2" (lambda ((out int)) -> i64 (fk-context out 0 0))))
+    (keep-address! (stream) (out-word! "cuStreamCreate" (lambda ((out int)) -> i64 (fk-stream out 0))))
+    (fk-log-clear)
+    t)
+
+  ;; Frees the memory of all slots, the modules that are still loaded, the stream and the context, which must have been the
+  ;; last of them. Then no word of the driver's state may differ from the start of the program.
+  (def close-cuda! () -> bool !ffi
+    (k/times (i 0 128) (if (= (cell i) 0) t (ok! "cuMemFree_v2" (fk-free (cell i)))))
+    (k/times (i 0 (k/low32 (k/tally (modules))))
+      (if (= (cell (fx+ (module-base) i)) 0) t (ok! "cuModuleUnload" (fk-unload (cell (fx+ (module-base) i))))))
+    (ok! "cuStreamDestroy_v2" (fk-stream-end (kept (stream))))
+    (fk-log-clear)
+    (ok! "cuCtxDestroy_v2" (fk-context-end (kept (context))))
+    (k/chk! "the context ends without blocks and modules" (equal (take-trace!) "destroy 0 0\n"))
+    (k/chk! "the end of the last context resets CUDA" (fx= (fk-dirty) 0)))
+
+  ;; Makes st a CUDA session on the stand-in.
+  (def attach! ((st int)) -> int !ffi
+    (keep-address! (session-tally) st)
+    (c/fill! st "RtState" "is_cuda" 1 "cu.loaded" 1 "cu.stream" (kept (stream)) "cu.cuStreamSynchronize" (fk-entry 7)
+             "cu.cuStreamIsCapturing" (fk-entry 8) "cu.cuMemAlloc_v2" (fk-entry 9) "cu.cuMemFree_v2" (fk-entry 10)
+             "cu.cuMemcpyHtoDAsync_v2" (fk-entry 11) "cu.cuMemcpyDtoDAsync_v2" (fk-entry 12)
+             "cu.cuModuleLoadDataEx" (fk-entry 13) "cu.cuModuleGetFunction" (fk-entry 14) "cu.cuModuleUnload" (fk-entry 15)
+             "cu.cuLaunchKernel" (fk-entry 16)))
+
+  ;; The session that attach! made one.
+  (def session () -> int !ffi (kept (session-tally)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Modules
+  ;; ---------------------------------------------------------------------------
+
+  ;; Names of all kernels.
+  (def- all-names () -> (list str)
+    (append (names-of (ks/image-kernels 'vlm))
+      (append (names-of (ks/image-kernels 'd80))
+        (append (names-of (ks/image-kernels 'mla))
+          (append (names-of (ks/image-kernels 'deepseek)) (names-of (ks/image-kernels 'wgmma)))))))
+  (def- names-of ((rows (list (list str)))) -> (list str) (if (null rows) nil (cons (nth 0 (car rows)) (names-of (cdr rows)))))
+  (def- index-of ((name str) (names (list str)) (i i64)) -> i64
+    (cond ((null names) (error (cat "no kernel " name))) ((equal (car names) name) i) (t (index-of name (cdr names) (fx+ i 1)))))
+
+  ;; Loads an image and returns the module.
+  (def load-image! ((image sym)) -> int !ffi
+    (k/scope
+      (let* ((text (k/cstr (ks/image image))) (n (k/low32 (k/tally (modules))))
+             (m (out-word! "cuModuleLoadDataEx" (lambda ((out int)) -> i64 (fk-load out text 0 0 0)))))
+        (cell! (fx+ (module-base) n) m)
+        (k/tally! (modules) (fx+ n 1))
+        (keep-kernels! m (names-of (ks/image-kernels image)))
+        m)))
+  (def- keep-kernels! ((m int) (names (list str))) -> bool !ffi
+    (or (null names)
+        (let ((n (k/low32 (k/tally (kernels)))) (name (k/cstr (car names))))
+          (cell! (fx+ (kernel-base) n) (index-of (car names) (all-names) 0))
+          (k/chk! "kernel handle"
+            (= (out-word! "cuModuleGetFunction" (lambda ((out int)) -> i64 (fk-function out m name))) (kernel-handle n)))
+          (k/tally! (kernels) (fx+ n 1))
+          (keep-kernels! m (cdr names)))))
+
+  ;; Module that was loaded as number n. The runtime has unloaded it itself.
+  (def loaded-module ((n i64)) -> int !ffi (cell (fx+ (module-base) n)))
+  (def module-gone! ((n i64)) -> bool !ffi (cell! (fx+ (module-base) n) 0))
+
+  ;; First address of the handles, and handle of the kernel loaded as number n.
+  (def- low-base () -> int !ffi (if (= (k/tally (tag)) 1) 12970366926827028480 0))
+  (def- kernel-handle ((n i64)) -> int !ffi (+ (low-base) (fx+ 49152 (fx* 16 n))))
+
+  ;; Handle of a loaded kernel.
+  (def kernel ((name str)) -> int !ffi (kernel-handle (loaded-as (index-of name (all-names) 0) 0)))
+  (def- loaded-as ((index i64) (n i64)) -> i64 !ffi
+    (cond ((= n (k/tally (kernels))) (error "kernel is not loaded")) ((= (cell (fx+ (kernel-base) n)) index) n)
+          (t (loaded-as index (fx+ n 1)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Slots
+  ;; ---------------------------------------------------------------------------
+
+  ;; RtDtype and element size.
+  (def- dtype ((name sym)) -> i64
+    (cond ((eq name 'f32) (c/enum "DT_F32")) ((eq name 'i32) (c/enum "DT_I32")) ((eq name 'u32) (c/enum "DT_U32"))
+          ((eq name 'bf16) (c/enum "DT_BF16")) (t (c/enum "DT_U8"))))
+  (def- elem-size ((name sym)) -> i64 (cond ((eq name 'bf16) 2) ((eq name 'u8) 1) (t 4)))
+
+  ;; Handle of slot i in its first generation.
+  (def handle ((i i64)) -> int (fx+ 32768 i))
+
+  ;; Makes slot i a live CUDA slot of numel elements in a new block, or without memory when it has none, and returns its
+  ;; handle. A slot without memory belongs to the caller of the runtime.
+  (def slot! ((st int) (i i64) (dt sym) (numel i64)) -> int !ffi
+    (let* ((s (c/at st "RtState.slots" i)) (bytes (fx* numel (elem-size dt)))
+           (p (if (fx= numel 0) 0 (out-word! "cuMemAlloc_v2" (lambda ((out int)) -> i64 (fk-alloc out bytes))))))
+      (k/chk! "slot is new" (= (cell i) 0))
+      (cell! i p)
+      (if (= p 0) t (cell! (fx+ (block-base) (k/low32 (/ (- p (low-base)) 1048576))) i))
+      (fk-log-clear)
+      (c/fill! (k/fill-byte! s 0 (c/size "RtSlot")) "RtSlot" "in_use" 1 "is_cuda" 1 "is_external" (if (= p 0) 1 0)
+               "dtype" (dtype dt) "numel" numel "dev_ptr" p "nbytes" bytes "alloc_bytes" bytes "gen" 1)
+      (handle i)))
+
+  ;; Slots i, i + 1 and so on of the given (dtype numel).
+  (def slots! ((st int) (i i64) (specs list)) -> (list int) !ffi
+    (if (null specs) nil
+      (let ((h (slot! st i (nth 0 (car specs)) (nth 1 (car specs))))) (cons h (slots! st (fx+ i 1) (cdr specs))))))
+
+  ;; Address of slot i, and of n slots from i on.
+  (def dev ((i i64)) -> int !ffi (cell i))
+  (def devs ((i i64) (n i64)) -> (list int) !ffi (if (fx= n 0) nil (cons (dev i) (devs (fx+ i 1) (fx- n 1)))))
+
+  ;; Takes slots 1 to n from the runtime. Their memory stays until close-cuda!.
+  (def forget-slots! ((st int) (n i64)) -> int !ffi
+    (k/fill-byte! (c/at st "RtState.slots" 1) 0 (fx* n (c/size "RtSlot"))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Faults and log
+  ;; ---------------------------------------------------------------------------
+
+  ;; The nth launch or copy from now on fails, once. A capture query reports state: 0 no capture, 1 one, 2 an error.
+  (def fail-launch! ((n i64)) -> bool !ffi (fx= (fk-plan 1 n) 0))
+  (def fail-copy! ((n i64)) -> bool !ffi (fx= (fk-plan 2 n) 0))
+  (def capture-query! ((state i64)) -> bool !ffi (fx= (fk-plan 3 state) 0))
+
+  ;; Functions of the runtime that a driver replaces, by the number of their records from 32 on.
+  (def- replaced () -> (list sym)
+    '(allreduce wgmma-init fp8-init fp8-warm-up fp8-gemm fp8-free invalidate))
+
+  ;; Records a call of such a function.
+  (def note! ((name sym) (args (list int))) -> bool !ffi
+    (k/scope
+      (let ((p (k/zbuf (fx* 8 (fx+ 1 (len args))))))
+        (put-words! p args)
+        (fk-note (note-number name (replaced) 32) p (len args))))
+    t)
+  (def- note-number ((name sym) (names (list sym)) (n i64)) -> i64
+    (cond ((null names) (error "no such note")) ((eq name (car names)) n) (t (note-number name (cdr names) (fx+ n 1)))))
+  (def- put-words! ((p int) (vs (list int))) -> bool !ffi
+    (or (null vs) (progn (k/w! p 0 (car vs)) (put-words! (+ p 8) (cdr vs)))))
+
+  ;; Text of a word that may be an address.
+  (def- word-text ((v int)) -> str !ffi
+    (let* ((d (- v (low-base))) (n (/ d 1048576)) (slot (if (and (>= n 1) (< n 256)) (cell (fx+ (block-base) (k/low32 n))) 0)))
+      (if (= slot 0) (str v) (cat "@" (str slot) (if (= (mod d 1048576) 0) "" (cat "+" (str (mod d 1048576))))))))
+  (def- words-text ((vs (list int))) -> str !ffi (if (null vs) "" (cat " " (word-text (car vs)) (words-text (cdr vs)))))
+
+  ;; Line of a launch: kernel, grid and block, shared memory and parameters.
+  (def launch ((name str) (geometry (list int)) (shared i64) (args (list int))) -> str !ffi
+    (cat "launch " name (words-text geometry) " smem=" (str shared) (words-text args) "\n"))
+
+  ;; Line of a call as the planned fault leaves it.
+  (def faulted ((line str)) -> str (cat (sub line 0 (fx- (len line) 1)) " -> 700\n"))
+
+  ;; Line of a record.
+  (def- record-text ((op i64) (vs (list int))) -> str !ffi
+    (cond
+      ((fx= op 16) (let ((s (launch (kernel-text (car vs)) (first-words (cdr vs) 6) (k/low32 (nth 7 vs)) (drop-words vs 8))))
+                     (sub s 0 (fx- (len s) 1))))
+      ((fx= op 7) "sync")
+      ((fx= op 8) "query-capture")
+      ((fx= op 4) (cat "destroy" (words-text (cdr vs))))
+      ((fx= op 15) (cat "unload " (str (/ (- (car vs) (+ 32768 (low-base))) 16))))
+      ((fx>= op 32) (cat (str (nth (fx- op 32) (replaced))) (words-text vs)))
+      (t (cat (nth op '("?" "init" "device" "context" "?" "stream" "stream-end" "?" "?" "alloc" "free" "upload" "copy" "load"
+                        "function"))
+              (words-text vs)))))
+  (def- kernel-text ((h int)) -> str !ffi
+    (let ((n (/ (- h (kernel-handle 0)) 16)))
+      (if (and (>= n 0) (< n (k/tally (kernels))) (= h (kernel-handle (k/low32 n))))
+        (nth (k/low32 (cell (fx+ (kernel-base) (k/low32 n)))) (all-names)) (cat "?" (str h)))))
+  (def- first-words ((vs (list int)) (n i64)) -> (list int)
+    (if (or (fx= n 0) (null vs)) nil (cons (car vs) (first-words (cdr vs) (fx- n 1)))))
+  (def- drop-words ((vs (list int)) (n i64)) -> (list int) (if (or (fx= n 0) (null vs)) vs (drop-words (cdr vs) (fx- n 1))))
+
+  ;; Returns the log as text and empties it. No word may be lost.
+  (def take-trace! () -> str !ffi
+    (let ((n (fk-log-size)))
+      (k/chk! "the log is complete" (fx>= n 0))
+      (let ((text (records-text 0 n))) (fk-log-clear) text)))
+  (def- records-text ((i i64) (n i64)) -> str !ffi
+    (if (fx= i n) ""
+      (let* ((op (k/low32 (fk-log-word i))) (status (fk-log-word (fx+ i 1)))
+             (next (fx+ i (fx+ 3 (k/low32 (fk-log-word (fx+ i 2)))))) (text (record-text op (log-words (fx+ i 3) next))))
+        (cat text (if (= status 0) "" (cat " -> " (str status))) "\n" (records-text next n)))))
+  (def- log-words ((i i64) (end i64)) -> (list int) !ffi (if (fx= i end) nil (cons (fk-log-word i) (log-words (fx+ i 1) end))))
+
+  ;; Float i of upload k since the log was emptied.
+  (def uploaded ((k i64) (i i64)) -> f64 !ffi (f32-bits->f64 (fk-upload-word k i))))

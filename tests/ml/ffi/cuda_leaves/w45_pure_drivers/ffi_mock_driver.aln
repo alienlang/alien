@@ -1,0 +1,319 @@
+;;; Calls the WGMMA and FP8 entry points of ext/ml/alien_ml_rt_lib.c on a session that runs on the CUDA stand-in, with the engines
+;;; of ffi_mock.aln: once with ordinary device addresses and once with tagged ones. The WGMMA launches are those of the runtime.
+;;; Each kind of request comes at least twice with other values, so an argument that is lost, fixed or off by one shows in what
+;;; the stand-ins log. Lengths that only a launch grid depends on come from both sides of a step where it grows.
+
+(import w18_pure_drivers.driver_kit :as k)
+(import cuda_leaves.w50_pure_drivers.c_struct :as c)
+(import cuda_leaves.w45_pure_drivers.cuda :only
+        (open-cuda! close-cuda! attach! load-image! module-gone! slot! slots! handle dev forget-slots! fail-launch! capture-query!
+         launch faulted take-trace!))
+(import cuda_leaves.w45_pure_drivers.ffi_mock :only (plan! message!))
+(import cuda_leaves.w45_pure_drivers.ffi_api :only
+        (open-cpu! close! expect! handles! wgmma-prepare attention grouped-gemm fp8-prepare fp8-gemm))
+
+(extern-c rt-find-slot "bd15_ffi_find_slot" ((h c-ptr)) -> c-ptr)
+(extern-c rt-wgmma-cleanup "bd15_ffi_wgmma_cleanup_session" ((st c-ptr) (sid u64) (abandoned bool)) -> void)
+
+(def- float-bits ((x f64)) -> i64 (f64->f32-bits x))
+
+;; An entry point returned rc for want with text in its error, after exactly these calls. Every entry asks first whether the
+;; stream captures.
+(def- result! ((label str) (rc i64) (want sym) (text str) (calls str)) -> bool !ffi
+  (expect! label rc want text)
+  (let ((got (take-trace!)) (all (cat "query-capture\n" calls)))
+    (k/chk! (cat label "\n got: " got "\nwant: " all) (equal got all))))
+
+;; Line of the invalidation after a request with operands in these slots, mask of which it wrote. 0 stands for an absent one.
+(def- invalidated ((mask i64) (slots (list i64))) -> str
+  (cat "invalidate " (str (len slots)) " " (str mask) (numbers slots) "\n"))
+(def- numbers ((xs (list i64))) -> str (if (null xs) "" (cat " " (str (car xs)) (numbers (cdr xs)))))
+
+;; A request is refused for its descriptor, before the session is looked at.
+(def- refused-early! ((label str) (rc i64) (text str)) -> bool !ffi
+  (expect! label rc 'invalid text)
+  (k/chk! (cat label " makes no call") (equal (take-trace!) "")))
+
+;; The session is poisoned; it is made usable again.
+(def- unpoison! ((label str) (st int)) -> bool !ffi
+  (k/chk! (cat label " poisons the session") (= (c/get st "RtState.poisoned") 1))
+  (c/put! st "RtState.poisoned" 0)
+  t)
+
+;; ---------------------------------------------------------------------------
+;; WGMMA
+;; ---------------------------------------------------------------------------
+
+(def- test-wgmma-prepare! ((h int) (st int)) -> bool !ffi
+  (capture-query! 1)
+  (result! "wgmma_prepare during capture" (wgmma-prepare h) 'unsupported "ERR_CAPTURE" "")
+  (capture-query! 0)
+  (plan! 'join-fails 1)
+  (result! "wgmma_prepare after a failed async plan" (wgmma-prepare h) 'poisoned "" "")
+  (plan! 'join-fails 0)
+  (capture-query! 2)
+  (expect! "wgmma_prepare with a failed stream query" (wgmma-prepare h) 'poisoned "")
+  (k/chk! "failed stream query" (equal (take-trace!) "query-capture -> 999\n"))
+  (unpoison! "a failed stream query" st)
+  (capture-query! 0)
+  (plan! 'wgmma-init-fails 1)
+  (message! "mock wg init fail")
+  (result! "wgmma_prepare with a failed start" (wgmma-prepare h) 'cuda "mock wg init fail" "wgmma-init\n")
+  (plan! 'wgmma-init-fails 0)
+  (result! "wgmma_prepare" (wgmma-prepare h) 'ok "" "wgmma-init\n"))
+
+;; E4M3 inputs and bf16 output of 2 sequences, 5 queries of up to 3 in one, 7 keys, 4 query and 2 key heads.
+(def- attention-request! ((st int)) -> int !ffi
+  (handles! (c/new "RtFfiWgmmaJaggedAttnDesc" "B" 2 "total_q" 5 "total_k" 7 "max_q" 3 "H" 4 "H_kv" 2 "head_dim" 64
+                   "mode" (c/enum "RT_FFI_WGMMA_ATTN_SOFTMAX_CAUSAL") "eff_scale" 0.125 "out_scale" 0.75)
+    (slots! st 1 '((u8 1280) (u8 896) (u8 896) (i32 3) (i32 3) (bf16 1280) (f32 20)))))
+
+;; Its launch with tk keys. Kernel 4 is that of E4M3 to bf16 at head size 64. It takes a group for each sequence, head and 64
+;; queries. Its shared memory holds 64 queries of 80 bytes and the 64 values of 48 bytes, or 32 keys of 80, whichever is more, in
+;; multiples of 128 bytes.
+(def- attention-call ((tk i64) (kp int) (vp int)) -> str !ffi
+  (launch "attention_4" '(8 1 1 128 1 1) 8192
+    (list (dev 1) kp vp (dev 4) (dev 5) (dev 6) (dev 7) 2 5 tk 4 2 (float-bits 0.125) (float-bits 0.75) 1)))
+(def- test-attention! ((h int) (st int) (d int)) -> bool !ffi
+  (let ((good (cat (attention-call 7 (dev 2) (dev 3)) (invalidated 96 '(1 2 3 4 5 6 7)))))
+    (result! "attention" (attention h d) 'ok "" good)
+    (capture-query! 1)
+    (result! "captured attention" (attention h d) 'ok "" good)
+    (capture-query! 0)
+    ;; External K and V without elements have no address. The launch gets that of q instead.
+    (c/fill! d "RtFfiWgmmaJaggedAttnDesc" "total_k" 0 "k_h" (slot! st 8 'u8 0) "v_h" (slot! st 9 'u8 0))
+    (let ((empty (attention-call 0 (dev 1) (dev 1))))
+      (result! "attention without keys" (attention h d) 'ok "" (cat empty (invalidated 96 '(1 8 9 4 5 6 7))))
+      (fail-launch! 1)
+      (result! "attention launch failure" (attention h d) 'cuda "launch failed (700)" (faulted empty))
+      (plan! 'join-poisons 1)
+      (fail-launch! 1)
+      (result! "attention launch failure of a poisoned session" (attention h d) 'poisoned "launch failed (700)" (faulted empty))
+      (plan! 'join-poisons 0)
+      (unpoison! "the join" st))))
+
+;; bf16 inputs and output of 3 sequences, 70 queries, 9 keys, 6 query and 3 key heads of size 128, without log-sums. The launch
+;; has a row of groups for every 64 queries of the longest sequence and does not name that length otherwise, so the lengths lie
+;; on both sides of a step: 64 and 65, and the largest that a grid can hold. The shared memory is 64 queries of 272 bytes and the
+;; 128 values of 80 bytes.
+(def- test-query-lengths! ((h int) (st int)) -> bool !ffi
+  (let ((d (c/new "RtFfiWgmmaJaggedAttnDesc" "B" 3 "total_q" 70 "total_k" 9 "H" 6 "H_kv" 3 "head_dim" 128
+                  "mode" (c/enum "RT_FFI_WGMMA_ATTN_HSTU_CAUSAL") "eff_scale" -0.375 "out_scale" 1.5)))
+    (handles! d (slots! st 31 '((bf16 53760) (bf16 3456) (bf16 3456) (i32 4) (i32 4) (bf16 53760))))
+    (k/each (x '((1 1) (64 1) (65 2) (128 2) (129 3) (4194176 65534) (4194177 65535) (4194240 65535)))
+      (c/put! d "RtFfiWgmmaJaggedAttnDesc.max_q" (nth 0 x))
+      (result! (cat "attention with up to " (str (nth 0 x)) " queries") (attention h d) 'ok ""
+               (cat (launch "attention_1" (list 18 (nth 1 x) 1 128 1 1) 27648
+                      (list (dev 31) (dev 32) (dev 33) (dev 34) (dev 35) (dev 36) 0 3 70 9 6 3 (float-bits -0.375)
+                            (float-bits 1.5) 3))
+                    (invalidated 96 '(31 32 33 34 35 36 0)))))
+    (c/put! d "RtFfiWgmmaJaggedAttnDesc.max_q" 4194241)
+    (refused-early! "attention with more queries than a grid holds" (attention h d) "ERR_SHAPE wgmma_jagged_attn_fwd")
+    (c/put! d "RtFfiWgmmaJaggedAttnDesc.max_q" -1)
+    (refused-early! "attention with up to -1 queries" (attention h d) "ERR_INVALID_ARG wgmma_jagged_attn_fwd")
+    (c/put! d "RtFfiWgmmaJaggedAttnDesc.max_q" 0)
+    (result! "attention without queries" (attention h d) 'ok "" "")
+    (c/fill! d "RtFfiWgmmaJaggedAttnDesc" "max_q" 64 "mode" 4)
+    (refused-early! "attention mode 4" (attention h d) "ERR_INVALID_ARG wgmma_jagged_attn_fwd")))
+
+;; E4M3 inputs and output of 4 sequences, 11 queries, 13 keys, 10 query and 5 key heads of size 256. The shared memory is 64
+;; queries of 272 bytes and the 256 values of 48 bytes.
+(def- test-e4m3-attention! ((h int) (st int)) -> bool !ffi
+  (let ((d (c/new "RtFfiWgmmaJaggedAttnDesc" "B" 4 "total_q" 11 "total_k" 13 "max_q" 4 "H" 10 "H_kv" 5 "head_dim" 256
+                  "mode" (c/enum "RT_FFI_WGMMA_ATTN_HSTU_FULL") "eff_scale" 0.625 "out_scale" -2.0)))
+    (handles! d (slots! st 49 '((u8 28160) (u8 16640) (u8 16640) (i32 5) (i32 5) (u8 28160) (f32 110))))
+    (result! "attention with E4M3 output" (attention h d) 'ok ""
+             (cat (launch "attention_11" '(40 1 1 256 1 1) 29696
+                    (append (list (dev 49) (dev 50) (dev 51) (dev 52) (dev 53) (dev 54) (dev 55))
+                            (list 4 11 13 10 5 (float-bits 0.625) (float-bits -2.0) 2)))
+                  (invalidated 96 '(49 50 51 52 53 54 55))))))
+
+;; E4M3 inputs, f32 bias and output, silu.
+(def- gemm-request! ((st int)) -> int !ffi
+  (handles! (c/new "RtFfiWgmmaGroupedGemmDesc" "G" 2 "total_M" 5 "K" 8 "N" 12 "ab_scale" 0.5 "out_inv_scale" 1.25
+                   "epilogue" (c/enum "RT_FFI_WGMMA_EP_SILU"))
+    (slots! st 10 '((u8 40) (u8 192) (i32 3) (f32 24) (f32 2) (f32 60)))))
+
+;; Its launch. Kernel 3 is that of E4M3 to f32, with two groups on each of 132 processors. Without an inner size X and W get the
+;; address of the offsets.
+(def- gemm-call ((x int) (weights int) (inner i64)) -> str !ffi
+  (launch "gemm_3" '(264 1 1 256 1 1) 0
+    (list x weights (dev 12) (dev 13) (dev 14) (dev 15) 2 5 inner 12 (float-bits 0.5) (float-bits 1.25) 2 1)))
+(def- test-grouped-gemm! ((h int) (st int) (d int)) -> bool !ffi
+  (let ((good (cat (gemm-call (dev 10) (dev 11) 8) (invalidated 32 '(10 11 12 13 14 15)))))
+    (result! "grouped GEMM" (grouped-gemm h d) 'ok "" good)
+    (capture-query! 1)
+    (result! "captured grouped GEMM" (grouped-gemm h d) 'ok "" good)
+    (capture-query! 0)
+    (c/fill! d "RtFfiWgmmaGroupedGemmDesc" "K" 0 "x_h" (slot! st 16 'u8 0) "w_h" (slot! st 17 'u8 0))
+    (let ((empty (gemm-call (dev 12) (dev 12) 0)))
+      (result! "grouped GEMM with K = 0" (grouped-gemm h d) 'ok "" (cat empty (invalidated 32 '(16 17 12 13 14 15))))
+      (fail-launch! 1)
+      (result! "grouped GEMM launch failure" (grouped-gemm h d) 'cuda "launch failed (700)" (faulted empty)))
+    (k/chk! "grouped GEMM counts its launches" (= (c/get st "RtState.cu.legacy_gg_fb_launches") 3))))
+
+;; bf16 inputs, bias and output, gelu, and no scale for each group. Kernel 0 is that of bf16 to bf16.
+(def- test-bf16-gemm! ((h int) (st int)) -> bool !ffi
+  (let ((d (c/new "RtFfiWgmmaGroupedGemmDesc" "G" 3 "total_M" 7 "K" 10 "N" 6 "ab_scale" -0.25 "out_inv_scale" 2.0
+                  "epilogue" (c/enum "RT_FFI_WGMMA_EP_GELU")))
+        (hs (slots! st 37 '((bf16 70) (bf16 180) (i32 4) (bf16 18) (bf16 42)))))
+    (handles! d (list (nth 0 hs) (nth 1 hs) (nth 2 hs) (nth 3 hs) 0 (nth 4 hs)))
+    (result! "bf16 grouped GEMM" (grouped-gemm h d) 'ok ""
+             (cat (launch "gemm_0" '(264 1 1 256 1 1) 0
+                    (list (dev 37) (dev 38) (dev 39) (dev 40) 0 (dev 41) 3 7 10 6 (float-bits -0.25) (float-bits 2.0) 3 0))
+                  (invalidated 32 '(37 38 39 40 0 41))))
+    (c/put! d "RtFfiWgmmaGroupedGemmDesc.epilogue" 4)
+    (refused-early! "grouped GEMM epilogue 4" (grouped-gemm h d) "ERR_INVALID_ARG wgmma_grouped_gemm")))
+
+;; ---------------------------------------------------------------------------
+;; FP8
+;; ---------------------------------------------------------------------------
+
+;; Prepare with 4096 bytes when the planned call reports text.
+(def- prepare-fails! ((h int) (failing sym) (text str) (want sym) (calls str)) -> bool !ffi
+  (message! text)
+  (plan! failing 1)
+  (result! (cat "fp8_lt_prepare: " text) (fp8-prepare h 4096) want text calls)
+  (plan! failing 0)
+  t)
+(def- test-fp8-prepare! ((h int) (st int)) -> bool !ffi
+  (capture-query! 1)
+  (result! "fp8_lt_prepare during capture" (fp8-prepare h 4096) 'unsupported "" "")
+  (capture-query! 2)
+  (expect! "fp8_lt_prepare with a failed stream query" (fp8-prepare h 4096) 'poisoned "")
+  (k/chk! "failed stream query" (equal (take-trace!) "query-capture -> 999\n"))
+  (unpoison! "a failed stream query" st)
+  (capture-query! 0)
+  (plan! 'join-fails 1)
+  (result! "fp8_lt_prepare after a failed async plan" (fp8-prepare h 4096) 'poisoned "" "")
+  (plan! 'join-fails 0)
+  (prepare-fails! h 'fp8-init-fails "libcublasLt unavailable on host" 'unsupported "fp8-init\n")
+  (prepare-fails! h 'fp8-init-fails "could not load cuBLASLt shared lib" 'unsupported "fp8-init\n")
+  (prepare-fails! h 'fp8-init-fails "missing cuBLASLt symbol cublasLtMatmul" 'unsupported "fp8-init\n")
+  (prepare-fails! h 'fp8-init-fails "generic cublas error" 'cuda "fp8-init\n")
+  (prepare-fails! h 'fp8-warm-up-fails "cuMemAlloc OOM (CUresult=2)" 'oom "fp8-init\nfp8-warm-up 1 4096\n")
+  (prepare-fails! h 'fp8-warm-up-fails "driver busy" 'cuda "fp8-warm-up 1 4096\n")
+  (result! "fp8_lt_prepare" (fp8-prepare h 4096) 'ok "" "fp8-warm-up 1 4096\n")
+  (refused-early! "fp8_lt_prepare with -1 bytes" (fp8-prepare h -1) "negative scratch_bytes")
+  (result! "fp8_lt_prepare with no bytes" (fp8-prepare h 0) 'ok "" "fp8-warm-up 1 0\n")
+  (result! "fp8_lt_prepare with more than 4 GiB" (fp8-prepare h 4294967297) 'ok "" "fp8-warm-up 1 4294967297\n"))
+
+;; Engine call: sizes, transpositions, dtypes, epilogue, scale mode and accumulation as the words of RtFp8GemmDesc, alpha and
+;; beta, slots of the operands, and whether the stream captures.
+(def- fp8-call ((words (list i64)) (alpha f64) (beta f64) (operands (list i64)) (capturing i64)) -> str
+  (cat "fp8-gemm" (numbers words) (numbers (list (float-bits alpha) (float-bits beta))) (slot-texts operands) " " (str capturing)
+       "\n"))
+(def- slot-texts ((xs (list i64))) -> str
+  (if (null xs) "" (cat (if (fx= (car xs) 0) " 0" (cat " @" (str (car xs)))) (slot-texts (cdr xs)))))
+
+;; M x N x K = 16 x 24 x 32 with E4M3 A, E5M2 B transposed, tensor scales and fast accumulation, bf16 output and bias, and gelu.
+(def- fp8-request! ((st int)) -> int !ffi
+  (slots! st 18 '((u8 512) (u8 768) (bf16 384) (bf16 384) (bf16 24) (f32 1) (f32 1) (f32 1) (f32 16) (u8 384)
+                  (u8 384) (f32 1) (f32 1)))
+  (operands! (c/new "RtFfiFp8LtGemmDesc" "M" 16 "N" 24 "K" 32 "alpha" 1.5 "beta" 0.25 "b_dtype" (c/enum "RT_FFI_FP8_DT_E5M2")
+                    "d_dtype" (c/enum "RT_FFI_FP8_DT_BF16") "bias_dtype" (c/enum "RT_FFI_FP8_DT_BF16")
+                    "epilogue" (c/enum "RT_FFI_FP8_EPI_GELU_BIAS") "scale_mode" (c/enum "RT_FFI_FP8_SCALE_TENSOR")
+                    "trans_b" 1 "fast_accum" 1)
+    '(18 19 20 21 22 23 24 0 0 25 26)))
+
+;; An engine call with its invalidation. D, amax_d and row_amax_d are written, whether the engine succeeds or not.
+(def- fp8-run ((words (list i64)) (alpha f64) (beta f64) (operands (list i64)) (capturing i64)) -> str
+  (cat (fp8-call words alpha beta operands capturing) (invalidated 1544 operands)))
+
+(def- test-fp8-gemm! ((h int) (st int) (d int)) -> bool !ffi
+  (let ((plain (fp8-run '(16 24 32 0 1 0 1 2 4 2 1 1) 1.5 0.0 '(18 19 0 21 0 23 24 0 0 25 26) 0)))
+    (capture-query! 1)
+    (result! "captured FP8 GEMM" (fp8-gemm h d) 'ok ""
+             (fp8-run '(16 24 32 0 1 0 1 2 2 5 1 1) 1.5 0.25 '(18 19 20 21 22 23 24 0 0 25 26) 1))
+    (capture-query! 0)
+    ;; E4M3 output takes the scales of C and D.
+    (c/fill! d "RtFfiFp8LtGemmDesc" "d_dtype" (c/enum "RT_FFI_FP8_DT_E4M3") "alpha" 2.25 "beta" 0.75)
+    (operands! d '(18 19 27 28 22 23 24 29 30 25 26))
+    (result! "FP8 GEMM with E4M3 output" (fp8-gemm h d) 'ok ""
+             (fp8-run '(16 24 32 0 1 0 1 0 2 5 1 1) 2.25 0.75 '(18 19 27 28 22 23 24 29 30 25 26) 0))
+    (test-row-scales! h st)
+    ;; Beta 0 drops C, and an epilogue without bias drops the bias and leaves its dtype at f32.
+    (c/fill! d "RtFfiFp8LtGemmDesc" "d_dtype" (c/enum "RT_FFI_FP8_DT_BF16") "alpha" 1.5 "beta" 0.0
+             "epilogue" (c/enum "RT_FFI_FP8_EPI_RELU"))
+    (operands! d '(18 19 0 21 0 23 24 0 0 25 26))
+    (result! "FP8 GEMM without C and bias" (fp8-gemm h d) 'ok "" plain)
+    ;; Two operands that share memory never reach the engine if one of them is written.
+    (c/put! d "RtFfiFp8LtGemmDesc.amax_d_h" (handle 23))
+    (result! "FP8 GEMM with amax_d over the scale of A" (fp8-gemm h d) 'invalid "overlaps another operand" "")
+    (c/put! d "RtFfiFp8LtGemmDesc.amax_d_h" (handle 25))
+    (plan! 'fp8-gemm-fails 1)
+    (gemm-fails! h d "ERR_CAPTURE" 'unsupported plain)
+    (gemm-fails! h d "BAD_DTYPE" 'dtype plain)
+    (gemm-fails! h d "BAD_ARGS" 'invalid plain)
+    (gemm-fails! h d "BAD_SHAPE" 'invalid plain)
+    (gemm-fails! h d "OVERFLOW" 'invalid plain)
+    (gemm-fails! h d "ERR_CUDA" 'cuda plain)
+    (plan! 'fp8-gemm-poisons 1)
+    (gemm-fails! h d "BAD_ARGS" 'poisoned plain)
+    (unpoison! "a poisoning FP8 GEMM" st)
+    (plan! 'fp8-gemm-poisons 0)
+    (plan! 'fp8-gemm-fails 0)
+    t))
+
+;; 8 x 12 x 20 with E5M2 A transposed, E4M3 B, a scale for each row and column, f32 output and bias, silu, and no maxima.
+(def- test-row-scales! ((h int) (st int)) -> bool !ffi
+  (let ((d (c/new "RtFfiFp8LtGemmDesc" "M" 8 "N" 12 "K" 20 "alpha" -0.5 "beta" 3.0 "a_dtype" (c/enum "RT_FFI_FP8_DT_E5M2")
+                  "d_dtype" (c/enum "RT_FFI_FP8_DT_F32") "bias_dtype" (c/enum "RT_FFI_FP8_DT_F32")
+                  "epilogue" (c/enum "RT_FFI_FP8_EPI_SILU_BIAS") "scale_mode" (c/enum "RT_FFI_FP8_SCALE_ROWWISE") "trans_a" 1)))
+    (slots! st 42 '((u8 160) (u8 240) (f32 96) (f32 96) (f32 12) (f32 8) (f32 12)))
+    (operands! d '(42 43 44 45 46 47 48 0 0 0 0))
+    (result! "FP8 GEMM with row and column scales" (fp8-gemm h d) 'ok ""
+             (fp8-run '(8 12 20 1 0 1 0 4 4 7 2 0) -0.5 3.0 '(42 43 44 45 46 47 48 0 0 0 0) 0))))
+(def- operands! ((d int) (slots (list i64))) -> int !ffi (handles! d (handles-of slots)))
+(def- handles-of ((slots (list i64))) -> (list int)
+  (if (null slots) nil (cons (if (fx= (car slots) 0) 0 (handle (car slots))) (handles-of (cdr slots)))))
+(def- gemm-fails! ((h int) (d int) (code str) (want sym) (calls str)) -> bool !ffi
+  (message! code)
+  (result! (cat "FP8 GEMM failure " code) (fp8-gemm h d) want code calls))
+
+;; ---------------------------------------------------------------------------
+;; Session
+;; ---------------------------------------------------------------------------
+
+;; Ends both engines, the WGMMA one through the runtime, then turns the session back into a CPU one.
+(def- end-cuda! ((st int) (sid int)) -> bool !ffi
+  (forget-slots! st 55)
+  (rt-wgmma-cleanup st sid nil)
+  (k/chk! "WGMMA cleanup unloads its module" (equal (take-trace!) "unload 0\n"))
+  (module-gone! 0)
+  (call-c-fn (c-fn (c-ptr) -> void) (c/get st "RtState.cu.fp8_lt_teardown") st)
+  (k/chk! "FP8 teardown" (equal (take-trace!) "fp8-free\n"))
+  (k/chk! "FP8 engine is gone" (= (c/get st "RtState.cu.fp8_lt_state") 0))
+  (c/fill! st "RtState" "is_cuda" 0 "cu.loaded" 0 "cu.stream" 0)
+  (close-cuda!))
+
+;; A capture may not start an engine, so requests are refused in one until their engine runs.
+(def- test-unprepared! ((h int) (a int) (g int) (f int)) -> bool !ffi
+  (capture-query! 1)
+  (result! "captured attention before wgmma_prepare" (attention h a) 'unsupported "ERR_CAPTURE wgmma" "")
+  (result! "captured grouped GEMM before wgmma_prepare" (grouped-gemm h g) 'unsupported "ERR_CAPTURE wgmma" "")
+  (result! "captured FP8 GEMM before fp8_lt_prepare" (fp8-gemm h f) 'unsupported "ERR_CAPTURE fp8_lt" "")
+  (capture-query! 0))
+
+;; Program entry.
+(def main () -> i64 (!io !ffi)
+  (k/each (tagged '(nil t))
+    (k/scope
+      (let* ((h (open-cpu!)) (ctx (rt-find-slot h)) (st (c/get ctx "FfiCtxSlot.st")))
+        (open-cuda! tagged)
+        (load-image! 'wgmma)
+        (attach! st)
+        (let ((a (attention-request! st)) (g (gemm-request! st)) (f (fp8-request! st)))
+          (test-unprepared! h a g f)
+          (test-wgmma-prepare! h st)
+          (test-attention! h st a)
+          (test-query-lengths! h st)
+          (test-e4m3-attention! h st)
+          (test-grouped-gemm! h st g)
+          (test-bf16-gemm! h st)
+          (test-fp8-prepare! h st)
+          (test-fp8-gemm! h st f))
+        (end-cuda! st (c/get ctx "FfiCtxSlot.session_id"))
+        (close! h))))
+  (print (cat "BD15_GATE3C_OK checks=" (str (k/checks))))
+  0)
