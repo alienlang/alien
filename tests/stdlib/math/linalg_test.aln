@@ -700,6 +700,32 @@
       (assert-true (f64< (rm/f64-abs (f64- (f64-vec-ref xm 1) 1.0)) 1.0e-12) "qr-solve mixed x1")
       t)))
 
+;; Checks both halves and their inverses; the first half of an odd exponent rounds down.
+(def- check-pow2-split ((x f64) (a f64) (b f64)) -> bool
+  (let ((s (lc/pow2-unit-factors x)))
+    (assert-true (and (f64= (at s 0) a) (f64= (at s 1) b)
+                      (f64= (at s 2) (f64/ 1.0 a)) (f64= (at s 3) (f64/ 1.0 b)))
+                 (cat "unit factors and inverses at bits " (str (f64->bits x))))))
+
+;; Covers zero halves, odd splits, full exponent range and exceptional IEEE values.
+(def- test-pow2-scaling () -> bool
+  (check-pow2-split 1.5 1.0 1.0)
+  (check-pow2-split 3.0 0.5 1.0)
+  (check-pow2-split 0.75 1.0 2.0)
+  (check-pow2-split (bits->f64 1) (lc/pow2-f64 537) (lc/pow2-f64 537))
+  (check-pow2-split (bits->f64 2) (lc/pow2-f64 536) (lc/pow2-f64 537))
+  (check-pow2-split (bits->f64 4503599627370495) (lc/pow2-f64 511) (lc/pow2-f64 512))
+  (check-pow2-split (bits->f64 4503599627370496) (lc/pow2-f64 511) (lc/pow2-f64 511))
+  (check-pow2-split (bits->f64 9218868437227405311) (lc/pow2-f64 -512) (lc/pow2-f64 -511))
+  (check-pow2-split 15.0 0.25 0.5)
+  (check-pow2-split 0.1875 2.0 4.0)
+  (check-pow2-split 0.0 1.0 1.0)
+  (check-pow2-split -0.0 1.0 1.0)
+  (check-pow2-split -1.0 1.0 1.0)
+  (check-pow2-split (bits->f64 9218868437227405312) 1.0 1.0)
+  (check-pow2-split (bits->f64 9218868437227405313) 1.0 1.0)
+  (check-pow2-split (bits->f64 18442240474082181120) 1.0 1.0))
+
 ;; Verifies O(1) stack safety on Wasm32 --wasm-no-tail-call for L2-blocked GEMM, tall WY-QR, and blocked LU.
 (def- test-wasm-no-tail-call-stack () -> bool
   (let* ((a (ok-m (la/mat-new 256 257 (f64-vec-make (fx* 256 257) 0.5)) "wasm gemm a"))
@@ -1724,6 +1750,7 @@
 ;; Runs all num.linalg tests and returns ALL_TESTS_PASSED on success.
 (def main () -> str
   (progn
+    (test-pow2-scaling)
     (test-utils)
     (test-norm-inf-order 1)
     (test-vecn-kernels)

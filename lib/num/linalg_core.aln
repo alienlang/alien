@@ -112,26 +112,27 @@
       ((fx> e 0) (pow2-pos-loop e 2.0 1.0))
       (t (pow2-pos-loop (fx- 0 e) 0.5 1.0))))
 
-  ;; Shifts positive finite v into [1.0, 2.0) via exact power-of-two steps, returning exponent e with v * 2^e in [1, 2).
-  (def- find-pow2-exp ((v f64) (e i64)) -> i64
-    (cond
-      ((not (f64< v 1.3407807929942597e+154)) (find-pow2-exp (f64* v 7.458340731200207e-155) (fx- e 512)))
-      ((not (f64< v 4.294967296e+9)) (find-pow2-exp (f64* v 2.3283064365386963e-10) (fx- e 32)))
-      ((not (f64< v 2.0)) (find-pow2-exp (f64* v 0.5) (fx- e 1)))
-      ((f64< v 7.458340731200207e-155) (find-pow2-exp (f64* v 1.3407807929942597e+154) (fx+ e 512)))
-      ((f64< v 2.3283064365386963e-10) (find-pow2-exp (f64* v 4.294967296e+9) (fx+ e 32)))
-      ((f64< v 1.0) (find-pow2-exp (f64* v 2.0) (fx+ e 1)))
-      (t e)))
+  ;; Returns the exponent for scaling a positive finite v into [1, 2).
+  ;; For a subnormal, the leading mantissa bit at k represents 2^(k - 1074), where k = 63 - clz.
+  (def- find-pow2-exp ((v f64)) -> i64
+    (let ((eb (u64-shr (f64->bits v) 52)))
+      (if (u64= eb 0)
+        (fx+ 1011 (i64-clz (f64->bits v)))
+        (let ((k (u64->i64 eb))) (if (fixnump k) (fx- 1023 k) 0)))))
 
   ;; Returns split powers of two mapping a positive finite maximum into [1, 2).
-  ;; The split keeps both multipliers representable even for the smallest subnormal.
+  ;; Each half and its inverse fit a normal exponent; reuse literals when either half is zero.
   (def pow2-unit-factors ((amax f64)) -> (tuple f64 f64 f64 f64)
-    (if (or (not (f64-finite-p amax)) (not (f64> amax 0.0)))
+    (if (not (and (f64> amax 0.0) (f64< amax (f64/ 1.0 0.0))))
       (vec 1.0 1.0 1.0 1.0)
-      (let* ((e (find-pow2-exp amax 0))
-             (e1 (fx/ e 2))
-             (e2 (fx- e e1)))
-        (vec (pow2-f64 e1) (pow2-f64 e2) (pow2-f64 (fx- 0 e1)) (pow2-f64 (fx- 0 e2))))))
+      (let ((e (find-pow2-exp amax)))
+        (cond
+          ((fx= e 0) (vec 1.0 1.0 1.0 1.0))
+          ((fx= e -1) (vec 0.5 1.0 2.0 1.0))
+          ((fx= e 1) (vec 1.0 2.0 1.0 0.5))
+          (t (let* ((e1 (fxshr e 1)) (e2 (fx- e e1)))
+               (vec (bits->f64 (u64-shl (fx+ 1023 e1) 52)) (bits->f64 (u64-shl (fx+ 1023 e2) 52))
+                    (bits->f64 (u64-shl (fx- 1023 e1) 52)) (bits->f64 (u64-shl (fx- 1023 e2) 52)))))))))
 
   ;; Skips scaling in the safe band for kernels that do not need unit-scale input.
   (def pow2-scale-factors ((amax f64)) -> (tuple f64 f64 f64 f64)
@@ -1354,7 +1355,7 @@
                         (let ((bmax (steqr-block-max d e bl bh 0.0)))
                           (if (and (fx= bexp 0) (fin-p bmax) (f64> bmax 0.0)
                                    (or (f64< bmax 1.0e-60) (f64> bmax 1.0e60)))
-                            (let* ((se (find-pow2-exp bmax 0)) (e1 (fx/ se 2)) (e2 (fx- se e1))
+                            (let* ((se (find-pow2-exp bmax)) (e1 (fx/ se 2)) (e2 (fx- se e1))
                                    (s1 (bits->f64 (u64-shl (u64+ e1 1023) 52)))
                                    (s2 (bits->f64 (u64-shl (u64+ e2 1023) 52)))
                                    ((stk1 !i64-vec) (i64-vec-set stk (fx- top 1) se))
