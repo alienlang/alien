@@ -1,0 +1,23 @@
+(module desktop_vault_e2e_mods.wasm
+  (export digits6-p hex64-p wasm-import-count)
+
+  (import str :as s)
+  (import web_test_helpers :as h)
+
+  ;; True when s is exactly 6 ASCII decimal digits.
+  (def digits6-p ((s str)) -> bool (and (fx= (len s) 6) (s/digits-p s)))
+
+  ;; True when s is exactly 64 lowercase hex characters.
+  (def hex64-p ((s str)) -> bool (and (fx= (len s) 64) (h/lower-hex-p s 0 64)))
+
+  ;; Walk Wasm binary sections from offset p and return the import count from Section 2 (0 if absent).
+  (def- wasm-imports-loop ((b str) (p i64) (n i64)) -> i64
+    (if (fx>= p n) 0
+      (let* ((sec-id (byte b p)) (szp (h/read-uleb b (fx+ p 1))) (body (cdr szp)))
+        (if (fx= sec-id 2) (car (h/read-uleb b body)) (wasm-imports-loop b (fx+ body (car szp)) n)))))
+
+  ;; Validate Wasm magic/version header and return total import count.
+  (def wasm-import-count ((b str)) -> i64
+    (h/chk (h/wasm-magic-ok-p b) "invalid Wasm magic/version")
+    (wasm-imports-loop b 8 (len b)))
+)

@@ -1,0 +1,39 @@
+(module desktop_vault_e2e_mods.ui
+  (export check-test-6)
+
+  (import sh :as sh)
+  (import str :as s)
+  (import web_test_helpers :as h)
+
+  ;; Test 6: Responsive AlienKey FMT-COMPACT budgets + 5-tab filter & Kill-All tap routing in isolated temp dir.
+  (def check-test-6 ((root str)) -> bool (!io !fs !fs-ro !exec !try)
+    (sh/with-temp-dir "alien-key-ui"
+      (lambda ((tmp str)) -> bool
+        (let* ((apps-dir (sh/path-join root "examples/alien_os/desktop/apps"))
+               (probe-path (sh/path-join tmp "probe.aln"))
+               (probe (cat "(import os.vault_ui_abi :as vui)\n(import alien_key_app :as ak)\n"
+                           "(def- ok-b ((x any)) -> bool (and (fx<= (ak/alien-key-app-cmd-count x) 48) (fx<= (len (ak/alien-key-app-build-frame x)) 3900)))\n"
+                           "(def main () -> i64\n"
+                           "  (let* ((e1 (vui/make-vaultentrysummary 1 1 0 1 3 \"Studio-5G\" \"\" \"os://wifi/studio-5g\" \"\" nil 0 1000 0))\n"
+                           "         (e2 (vui/make-vaultentrysummary 2 1 0 3 8 \"GitHub\" \"octocat\" \"https://github.com\" \"/session\" t 0 1001 1))\n"
+                           "         (l1 (vui/make-vaultleasesummary 1 13 \"alien-ai\" 2 \"GitHub\" \"https://github.com/session\" 1 0 3 900000 t))\n"
+                           "         (d0 (ak/alien-key-app-new 1280 800)) (d1 (ak/alien-key-app-set-data d0 (list e1 e2) (list l1) nil 2))\n"
+                           "         (d2 (ak/alien-key-app-set-screen d1 (ak/SCREEN-LEASES)))\n"
+                           "         (d3 (ak/alien-key-app-set-consent d1 t \"alien-ai (dom=13)\" \"https://github.com/session\"))\n"
+                           "         (m0 (ak/alien-key-app-new 390 844)) (m1 (ak/alien-key-app-set-data m0 (list e1 e2) (list l1) nil 2))\n"
+                           "         (m3 (ak/alien-key-app-set-consent m1 nil \"alien-ai (dom=13)\" \"https://github.com/session\"))\n"
+                           "         (ok (and (fx= (ak/alienkeyapp-filter (ak/alien-key-app-handle-tap d1 850 760)) (ak/FILTER-SITE))\n"
+                           "                  (null (ak/alienkeyapp-leases (ak/alien-key-app-handle-tap d2 100 710)))\n"
+                           "                  (fx= (ak/alienkeyapp-screen (ak/alien-key-app-handle-tap d3 100 760)) (ak/SCREEN-CONSENT))\n"
+                           "                  (ok-b d0) (ok-b d1) (ok-b d2) (ok-b d3) (ok-b m0) (ok-b m1) (ok-b m3))))\n"
+                           "    (if ok 42 1)))\n")))
+          (write-file (sh/path-join tmp "alien_key_app.aln") (read-file (sh/path-join apps-dir "alien_key_app.aln")))
+          (write-file (sh/path-join tmp "app_ui.aln") (read-file (sh/path-join apps-dir "app_ui.aln")))
+          (write-file probe-path probe)
+          (let ((r (sh/exec-cmd (list (sh/path-join root "build/alien") "--lib-dir" (sh/path-join root "lib")
+                                      "--file" probe-path "--run" "main") "")))
+            (h/chk (and (fx= (at r 0) 0) (s/ends-with (s/trim (at r 1)) "42"))
+                   (cat "FMT-COMPACT budget check failed: " (at r 1) (at r 2)))
+            (print "  [PASS] 6. Responsive AlienKey FMT-COMPACT budgets + 5-tab filter & Kill-All tap routing (1280x800 & 390x844)")
+            t)))))
+)
