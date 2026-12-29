@@ -1,0 +1,37 @@
+;;; Exercise the library's read-only data across GC, trim, detach/reattach and shutdown.
+(extern-c ro-init "test_lib_init" () -> i32)
+(extern-c ro-trim "test_lib_thread_trim" () -> i64)
+(extern-c ro-detach "test_lib_thread_detach" () -> i32)
+(extern-c ro-shutdown "test_lib_shutdown" () -> i32)
+(extern-c ro-work "ro_work" ((iters i32)) -> i64)
+(extern-c ro-crc "ro_crc" ((x i32)) -> i64)
+
+;; Preserve each original C host diagnostic as well as its stage-specific status.
+(def- failed ((code i64) (message str)) -> i64 !io
+  (print-err message)
+  code)
+
+;; Return exactly the original stage-specific failure codes and exact value comparisons.
+(def main () -> i64 (!ffi !io)
+  (if (not (fx= (ro-init) 0))
+    (failed 1 "init1 failed")
+    (let ((r1 (ro-work 200))
+          (c1 (ro-crc 3)))
+      (if (or (fx<= r1 0) (fx= c1 0))
+        (failed 2 "work1 failed")
+        (let* ((trim (ro-trim))
+               (r2 (ro-work 200))
+               (c2 (ro-crc 3)))
+          ;; The header declares i64 bytes reclaimed, or -1, not an i32 status.
+          (if (fx< trim -1) (error "unexpected trim result") nil)
+          (cond
+            ((or (fx<= r1 0) (not (fx= r2 r1)) (not (fx= c2 c1)))
+             (failed 3 (cat "post-trim mismatch r1=" (str r1))))
+            ((not (fx= (ro-detach) 0)) (failed 4 "detach1 failed"))
+            (t
+             (let ((r3 (ro-work 200)) (c3 (ro-crc 3)))
+               (cond
+                 ((or (not (fx= r3 r1)) (not (fx= c3 c1))) (failed 5 "post-detach mismatch"))
+                 ((not (fx= (ro-detach) 0)) (failed 6 "detach2 failed"))
+                 ((not (fx= (ro-shutdown) 0)) (failed 7 "shutdown failed"))
+                 (t (progn (print (cat "RO_LIVE_OK r=" (str r1) " c=" (str c1))) 0)))))))))))

@@ -16,6 +16,7 @@
           resolve-exe-path
           resolve-cc-cmd
           cc-command
+          optional-cc-command
           ubsan-cc-command
           compiler-command
           ubsan-trap-flags
@@ -149,14 +150,24 @@
               (hit (if (fx> (len pv) 0) (probe-path-dirs exe (s/split-str pv ":")) nil)))
          (if (not (null hit)) hit (sh/which exe))))))
 
-  ;; Resolve the first available default C compiler executable from candidate names.
-  (def- find-default-cc ((names (list str))) -> CcRes (!fs-ro !exec !try)
+  ;; Optional host tests search only PATH; explicit paths still use the common resolver.
+  (def- resolve-path-exe ((name str)) -> (? str) (!fs-ro !exec !try)
+    (if (s/contains name "/") (resolve-exe-path name)
+      (let ((hit (probe-path-dirs name (s/split-str (or (sh/getenv "PATH") "") ":"))))
+        (if (null hit) nil (resolve-exe-path hit)))))
+
+  ;; Share the default candidate walk while keeping optional PATH-only lookup separate.
+  (def- find-default-cc-with ((names (list str)) (path-only bool)) -> CcRes (!fs-ro !exec !try)
     (if (null names)
       (CcMissing "cc/gcc/clang not found")
-      (let ((p (resolve-exe-path (car names))))
+      (let ((p (if path-only (resolve-path-exe (car names)) (resolve-exe-path (car names)))))
         (if (not (null p))
           (CcOk (list p))
-          (find-default-cc (cdr names))))))
+          (find-default-cc-with (cdr names) path-only)))))
+
+  ;; Resolve the first available default C compiler executable from candidate names.
+  (def- find-default-cc ((names (list str))) -> CcRes (!fs-ro !exec !try)
+    (find-default-cc-with names nil))
 
   ;; Resolve a configured compiler as argv without interpreting shell expansions.
   (def- resolve-configured-compiler ((key str) (raw str)) -> CcRes (!fs-ro !exec !try)
@@ -190,6 +201,16 @@
   ;; Resolve the normal host C command, honoring CC before cc, GCC, and Clang.
   (def cc-command () -> (list str) (!fs-ro !exec !try)
     (compiler-argv (resolve-cc-cmd "") (stringp (sh/getenv "CC"))))
+
+  ;; Optional host-link tests fall back on absent CC executables, but reject malformed quoting.
+  (def optional-cc-command () -> (list str) (!fs-ro !exec !try)
+    (match (split-shell-words (or (sh/getenv "CC") ""))
+      ((WordsErr msg) (error (cat "invalid CC: " msg)))
+      ((WordsOk ws)
+       (let ((exe (if (null ws) nil (resolve-path-exe (car ws)))))
+         (if (null exe)
+           (compiler-argv (find-default-cc-with (list "cc" "gcc" "clang") t) nil)
+           (cons exe (cdr ws)))))))
 
   ;; Resolve a named override or pick the first executable from an ordered default list.
   (def compiler-command ((key str) (defaults (list str))) -> (list str) (!fs-ro !exec !try)

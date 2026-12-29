@@ -1,0 +1,48 @@
+;;; Compile and verify a pure Alien C-ABI host, then link against an Alien library object.
+(module binary_size.native_driver
+  (export target build compiler find-tool)
+  (import sh :as sh)
+  (import str :as s)
+  (import ml.optional_cc :as cc)
+
+  ;; Keep the suite-facing lookup API while sharing executable resolution.
+  (def find-tool ((name str)) -> (? str) !exec
+    (cc/resolve-exe-path name))
+
+  ;; Share shell-word CC parsing and optional host-compiler fallback with ACR tests.
+  (def compiler () -> (list str) !exec
+    (cc/compiler))
+
+  ;; Select the native object ABI from uname -sm, including Darwin rather than guessing.
+  (def target () -> str (!exec !fs-ro)
+    (let* ((r (sh/exec-cmd '("uname" "-sm") "")) (u (s/trim (at r 1))))
+      (cond
+        ((not (fx= (at r 0) 0)) (error "native driver: uname failed"))
+        ((equal u "Linux x86_64") "x86-64-linux")
+        ((equal u "Linux aarch64") "aarch64-linux")
+        ((equal u "Darwin x86_64") "x86-64-apple-darwin")
+        ((equal u "Darwin arm64") "aarch64-apple-darwin")
+        (t (error (cat "native driver: unsupported host " u))))))
+
+  ;; Mach-O uses ld's alias operation; ELF uses absolute symbol definitions.
+  (def- aliases ((tgt str)) -> (list str)
+    (if (s/contains tgt "apple")
+      (list "-Wl,-alias,_alien_lib_init,_test_lib_init"
+            "-Wl,-alias,_alien_lib_thread_trim,_test_lib_thread_trim"
+            "-Wl,-alias,_alien_lib_thread_detach,_test_lib_thread_detach"
+            "-Wl,-alias,_alien_lib_shutdown,_test_lib_shutdown")
+      (list "-Wl,--defsym,test_lib_init=alien_lib_init"
+            "-Wl,--defsym,test_lib_thread_trim=alien_lib_thread_trim"
+            "-Wl,--defsym,test_lib_thread_detach=alien_lib_thread_detach"
+            "-Wl,--defsym,test_lib_shutdown=alien_lib_shutdown")))
+
+  ;; Keep the link result protocol used by the suites, but never compile embedded C.
+  (def build ((cli str) (cc (list str)) (src str) (lib str) (bin str) (tgt str) (flags (list str)))
+      -> any (!fs-ro !exec)
+    (let* ((obj (cat bin ".o"))
+           (c (sh/exec-cmd (list cli "--file" src "--target" tgt "--verify-ir" "--out-obj" obj) "")))
+      (if (not (fx= (at c 0) 0)) c
+        ;; The compiler reserves alien_lib_* for lifecycle definitions. Linker aliases
+        ;; let the caller name those real entries without bypassing that source rule.
+        (sh/exec-cmd (append cc (append (list "-O2" "-o" bin obj lib "-lm" "-pthread")
+                                       (append (aliases tgt) flags))) "")))))

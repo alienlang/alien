@@ -9,6 +9,7 @@
 (import sh :as sh)
 (import str :as s)
 (import compiler_test_io :only (skip-chk))
+(import binary_size.native_driver :as nd)
 
 ;; Check `ok`, printing `[PASS]` or `[FAIL]` and returning incremented failure count.
 (def- chk ((lbl str) (ok bool) (detail str) (fail i64)) -> i64 !io
@@ -895,7 +896,7 @@
          (oa (sh/path-join wd "lib_a64.o"))
          (oi (sh/path-join wd "lib_ios.o"))
          (ow (sh/path-join wd "lib_win64.obj"))
-         (cx (sh/exec-cmd (list alien "--file" lsrc "-Os" "--lib" "--verify-ir" "--out-obj" ox) ""))
+         (cx (sh/exec-cmd (list alien "--file" lsrc "-Os" "--lib" "--target" (nd/target) "--verify-ir" "--out-obj" ox) ""))
          (ca (sh/exec-cmd (list alien "--file" lsrc "-Os" "--lib" "--target" "aarch64-linux" "--verify-ir" "--out-obj" oa) ""))
          (ci (sh/exec-cmd (list alien "--file" lsrc "-Os" "--lib" "--target" "aarch64-apple-ios" "--verify-ir" "--out-obj" oi) ""))
          (cw (sh/exec-cmd (list alien "--file" lsrc "-Os" "--lib" "--target" "x86_64-pc-windows-msvc" "--verify-ir" "--out-obj" ow) ""))
@@ -904,21 +905,11 @@
                (chk "a64 --lib -Os --verify-ir compiles" (fx= (at ca 0) 0) (at ca 2))
                (chk "iOS arm64 Mach-O --lib -Os --verify-ir compiles" (fx= (at ci 0) 0) (at ci 2))
                (chk "Win64 COFF --lib -Os --verify-ir compiles" (fx= (at cw 0) 0) (at cw 2))))
-         (cc (let ((c0 (sh/which "cc"))) (if (stringp c0) c0 (sh/which "gcc")))))
-    (if (stringp cc)
-      (let* ((cfile (sh/path-join wd "host_sym.c"))
-             (hbin (sh/path-join wd "host_sym"))
-             (_wc (write-file cfile
-                    (cat "#include <stdio.h>\n#include <stdint.h>\n"
-                         "extern int alien_lib_init(void);\n"
-                         "extern void alien_lib_thread_detach(void);\n"
-                         "extern void alien_lib_shutdown(void);\n"
-                         "extern int64_t sym_check(int64_t k);\n"
-                         "int main(void){if(alien_lib_init()!=0)return 2;"
-                         "int64_t a=sym_check(0),b=sym_check(1);"
-                         "alien_lib_thread_detach();alien_lib_shutdown();"
-                         "printf(\"%lld %lld\\n\",(long long)a,(long long)b);return 0;}\n")))
-             (lk (sh/exec-cmd (list cc "-O2" cfile ox "-lpthread" "-lm" "-o" hbin) ""))
+         (cc (nd/compiler)))
+    (if (not (null cc))
+      (let* ((hbin (sh/path-join wd "host_sym"))
+             (lk (nd/build alien cc "tests/compiler/binary_size/symbol_identity_driver.aln"
+                           ox hbin (nd/target) nil))
              (rn (if (fx= (at lk 0) 0) (sh/exec-cmd (list hbin) "") (vec 1 "" "link failed"))))
         (chk "linked x64 --lib -Os symbol eq identity == 111 222"
           (and (fx= (at lk 0) 0) (fx= (at rn 0) 0) (equal (s/trim (at rn 1)) "111 222"))
@@ -947,11 +938,11 @@
          (pa-os (sh/path-join wd "p_a64_os.o"))
          (tx-os (sh/path-join wd "t_x64_os.o"))
          (ta-os (sh/path-join wd "t_a64_os.o"))
-         (cpx2 (sh/exec-cmd (list alien "--file" psrc "-O2" "--out-obj" px-o2) ""))
-         (cpxs (sh/exec-cmd (list alien "--file" psrc "-Os" "--verify-ir" "--out-obj" px-os) ""))
+         (cpx2 (sh/exec-cmd (list alien "--file" psrc "-O2" "--target" (nd/target) "--out-obj" px-o2) ""))
+         (cpxs (sh/exec-cmd (list alien "--file" psrc "-Os" "--target" (nd/target) "--verify-ir" "--out-obj" px-os) ""))
          (cpa2 (sh/exec-cmd (list alien "--file" psrc "-O2" "--target" "aarch64-linux" "--out-obj" pa-o2) ""))
          (cpas (sh/exec-cmd (list alien "--file" psrc "-Os" "--target" "aarch64-linux" "--verify-ir" "--out-obj" pa-os) ""))
-         (ctxs (sh/exec-cmd (list alien "--file" tsrc "-Os" "--verify-ir" "--out-obj" tx-os) ""))
+         (ctxs (sh/exec-cmd (list alien "--file" tsrc "-Os" "--target" (nd/target) "--verify-ir" "--out-obj" tx-os) ""))
          (ctas (sh/exec-cmd (list alien "--file" tsrc "-Os" "--target" "aarch64-linux" "--verify-ir" "--out-obj" ta-os) ""))
          (f0 (chk "probe objects compile + --verify-ir"
                (and (fx= (at cpx2 0) 0) (fx= (at cpxs 0) 0) (fx= (at cpa2 0) 0)

@@ -13,6 +13,7 @@
 ;;;      cold_push lock release against concurrent cold_pop across W=1/4/8, -O1, -O2, GC64K, and qemu-aarch64.
 
 (import acr_test_helpers :as th)
+(import acr_seccomp_helpers :as sc)
 
 ;; Abort with label unless ok holds.
 (def- assert-ok ((label str) (ok bool)) -> bool
@@ -291,113 +292,12 @@
 ;; Phase 3: Live Kernel mmap(4096)->ENOMEM Outage via seccomp-unotify (native)
 ;; ---------------------------------------------------------------------------
 
-;; Header-only C probe verifying kernel headers expose SECCOMP_RET_USER_NOTIF before compiling the helper.
-(def- unotify-header-probe-src () -> str
-  (cat "#include <linux/filter.h>\n"
-       "#include <linux/seccomp.h>\n"
-       "#include <sys/prctl.h>\n"
-       "int probe(void) {\n"
-       "  struct seccomp_notif r; struct seccomp_notif_resp p;\n"
-       "  (void)r; (void)p;\n"
-       "  return SECCOMP_RET_USER_NOTIF + SECCOMP_FILTER_FLAG_NEW_LISTENER + SECCOMP_USER_NOTIF_FLAG_CONTINUE;\n"
-       "}\n"))
-
-;; Minimal C seccomp-unotify supervisor allowing the first N anonymous 4 KiB mmaps, then returning ENOMEM.
-(def- unotify-helper-src () -> str
-  (cat "#define _GNU_SOURCE\n"
-       "#include <errno.h>\n"
-       "#include <linux/filter.h>\n"
-       "#include <linux/seccomp.h>\n"
-       "#include <poll.h>\n"
-       "#include <stddef.h>\n"
-       "#include <stdint.h>\n"
-       "#include <stdio.h>\n"
-       "#include <stdlib.h>\n"
-       "#include <string.h>\n"
-       "#include <sys/ioctl.h>\n"
-       "#include <sys/prctl.h>\n"
-       "#include <sys/socket.h>\n"
-       "#include <sys/syscall.h>\n"
-       "#include <sys/wait.h>\n"
-       "#include <unistd.h>\n"
-       "static int send_fd(int s, int fd) {\n"
-       "  struct msghdr m = {0}; char b[1] = {'x'}; struct iovec iov = {b, 1};\n"
-       "  union { char b[CMSG_SPACE(sizeof(int))]; struct cmsghdr a; } u = {0};\n"
-       "  m.msg_iov = &iov; m.msg_iovlen = 1; m.msg_control = u.b; m.msg_controllen = sizeof(u.b);\n"
-       "  struct cmsghdr *c = CMSG_FIRSTHDR(&m);\n"
-       "  c->cmsg_level = SOL_SOCKET; c->cmsg_type = SCM_RIGHTS; c->cmsg_len = CMSG_LEN(sizeof(int));\n"
-       "  memcpy(CMSG_DATA(c), &fd, sizeof(fd)); return sendmsg(s, &m, 0) < 0 ? -1 : 0;\n"
-       "}\n"
-       "static int recv_fd(int s) {\n"
-       "  struct msghdr m = {0}; char b[1]; struct iovec iov = {b, 1};\n"
-       "  union { char b[CMSG_SPACE(sizeof(int))]; struct cmsghdr a; } u = {0};\n"
-       "  m.msg_iov = &iov; m.msg_iovlen = 1; m.msg_control = u.b; m.msg_controllen = sizeof(u.b);\n"
-       "  if (recvmsg(s, &m, 0) <= 0) return -1;\n"
-       "  struct cmsghdr *c = CMSG_FIRSTHDR(&m);\n"
-       "  if (!c || c->cmsg_len < CMSG_LEN(sizeof(int))) return -1;\n"
-       "  int fd = -1; memcpy(&fd, CMSG_DATA(c), sizeof(fd)); return fd;\n"
-       "}\n"
-       "int main(int argc, char **argv) {\n"
-       "  if (argc < 3) return 2;\n"
-       "  int allow = atoi(argv[1]), sv[2];\n"
-       "  if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) return 90;\n"
-       "  pid_t pid = fork(); if (pid < 0) return 90;\n"
-       "  if (pid == 0) {\n"
-       "    close(sv[0]);\n"
-       "    struct sock_filter f[] = {\n"
-       "      BPF_STMT(BPF_LD|BPF_W|BPF_ABS, offsetof(struct seccomp_data, nr)),\n"
-       "      BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_mmap, 0, 7),\n"
-       "      BPF_STMT(BPF_LD|BPF_W|BPF_ABS, offsetof(struct seccomp_data, args[1])),\n"
-       "      BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, 4096, 0, 5),\n"
-       "      BPF_STMT(BPF_LD|BPF_W|BPF_ABS, offsetof(struct seccomp_data, args[1]) + 4),\n"
-       "      BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, 0, 0, 3),\n"
-       "      BPF_STMT(BPF_LD|BPF_W|BPF_ABS, offsetof(struct seccomp_data, args[3])),\n"
-       "      BPF_JUMP(BPF_JMP|BPF_JSET|BPF_K, 0x20, 0, 1),\n"
-       "      BPF_STMT(BPF_RET|BPF_K, SECCOMP_RET_USER_NOTIF),\n"
-       "      BPF_STMT(BPF_RET|BPF_K, SECCOMP_RET_ALLOW),\n"
-       "    };\n"
-       "    struct sock_fprog p = { 10, f };\n"
-       "    if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0) _exit(91);\n"
-       "    int nfd = (int)syscall(SYS_seccomp, SECCOMP_SET_MODE_FILTER, SECCOMP_FILTER_FLAG_NEW_LISTENER, &p);\n"
-       "    if (nfd < 0) _exit(92);\n"
-       "    if (send_fd(sv[1], nfd) != 0) _exit(93);\n"
-       "    close(nfd); close(sv[1]); execvp(argv[2], argv + 2); _exit(94);\n"
-       "  }\n"
-       "  close(sv[1]); int nfd = recv_fd(sv[0]); close(sv[0]);\n"
-       "  if (nfd < 0) {\n"
-       "    int st = 0;\n"
-       "    if (waitpid(pid, &st, 0) > 0 && WIFEXITED(st)) return WEXITSTATUS(st);\n"
-       "    return 95;\n"
-       "  }\n"
-       "  int seen = 0, denied = 0, st = 0, reaped = 0;\n"
-       "  for (;;) {\n"
-       "    struct pollfd pfd = { .fd = nfd, .events = POLLIN };\n"
-       "    int pr = poll(&pfd, 1, 50);\n"
-       "    if (pr < 0) { if (errno == EINTR) continue; break; }\n"
-       "    if (pr == 0) { if (waitpid(pid, &st, WNOHANG) == pid) { reaped = 1; break; } continue; }\n"
-       "    if ((pfd.revents & POLLHUP) || !(pfd.revents & POLLIN)) break;\n"
-       "    struct seccomp_notif req = {0};\n"
-       "    if (ioctl(nfd, SECCOMP_IOCTL_NOTIF_RECV, &req) != 0) {\n"
-       "      if (errno == EINTR || errno == ENOENT) continue;\n"
-       "      break;\n"
-       "    }\n"
-       "    seen++;\n"
-       "    struct seccomp_notif_resp resp = { .id = req.id };\n"
-       "    if (seen <= allow) resp.flags = SECCOMP_USER_NOTIF_FLAG_CONTINUE;\n"
-       "    else { denied++; resp.error = -ENOMEM; }\n"
-       "    ioctl(nfd, SECCOMP_IOCTL_NOTIF_SEND, &resp);\n"
-       "  }\n"
-       "  close(nfd); if (!reaped) waitpid(pid, &st, 0);\n"
-       "  fprintf(stderr, \"SECCOMP_STATS seen=%d denied=%d\\n\", seen, denied);\n"
-       "  return WIFEXITED(st) ? WEXITSTATUS(st) : 128;\n"
-       "}\n"))
-
 ;; Run one outage child under the seccomp-unotify supervisor; return 0 on pass or 91/92 when seccomp is unavailable.
 (def- run-outage-case ((label str) (helper str) (exe str) (pool-cap str) (max-denied i64)) -> i64 (!io !exec)
   (let* ((r (sys-exec
               (list "/usr/bin/timeout" "120" "/usr/bin/env"
                     "ALIEN_ACR_WORKERS=4" (cat "ALIEN_ACR_POOL_CAP=" pool-cap)
-                    helper "2" exe "--" "--outage")
+                    helper "mmap" "2" exe "--" "--outage")
               ""))
          (rc (nth 0 r))
          (out (nth 1 r))
@@ -421,41 +321,23 @@
               (if (fx= rc 91) "PR_SET_NO_NEW_PRIVS unavailable (rc=91)" "seccomp listener unavailable (rc=92)")))
   "outage=skip")
 
-;; Run Phase 3 live mmap(4096)->ENOMEM outage checks natively when cc and seccomp-unotify are available.
+;; Run Phase 3 with a verified Alien supervisor; no kernel development headers are needed.
+;; Unavailable kernel operations retain statuses 91/92, but a build failure is never skipped.
 (def- phase3-native-outage ((exe str)) -> str (!io !fs !fs-ro !exec !try)
   (if (not (native-linux-p exe))
-    (progn
-      (print "[SKIP] t80 seccomp-unotify outage check: non-native execution")
-      "outage=native-only")
-    (let ((cc (find-bin "cc" (list "/usr/bin/cc" "/usr/bin/gcc" "/usr/local/bin/cc"))))
-      (if (fx= (len cc) 0)
+    (progn (print "[SKIP] t80 seccomp-unotify outage check: non-native execution") "outage=native-only")
+    (let ((cc (sc/compiler)))
+      (if (null cc)
         (progn (print "[SKIP] t80 seccomp-unotify outage check: cc not found") "outage=skip")
-        (let* ((pfx (cat "/tmp/t80_unotify_" (str (sys-time-ns))))
-               (ppath (cat pfx "_probe.c"))
-               (cpath (cat pfx ".c"))
-               (bpath (cat pfx ".bin")))
-          (write-file ppath (unotify-header-probe-src))
-          (let ((pr (sys-exec (list cc "-fsyntax-only" ppath) "")))
-            (sys-unlink ppath)
-            (if (not (fx= (nth 0 pr) 0))
-              (progn
-                (print "[SKIP] t80 seccomp-unotify outage check: kernel headers missing SECCOMP_RET_USER_NOTIF")
-                "outage=skip")
-              (progn
-                (write-file cpath (unotify-helper-src))
-                (let ((cr (sys-exec (list cc "-O2" cpath "-o" bpath) "")))
-                  (sys-unlink cpath)
-                  (assert-ok (cat "compile seccomp-unotify helper rc=" (str (nth 0 cr)) " err=" (nth 2 cr))
-                    (fx= (nth 0 cr) 0))
-                  (let ((tr (xa-try
-                              (lambda () -> str
-                                (let ((r256 (run-outage-case "outage-pool256" bpath exe "256" 64)))
-                                  (if (not (fx= r256 0))
-                                    (skip-unotify r256)
-                                    (let ((r0 (run-outage-case "outage-pool0" bpath exe "0" 128)))
-                                      (if (not (fx= r0 0)) (skip-unotify r0) "outage=pool256+pool0"))))))))
-                    (sys-unlink bpath)
-                    (if (eq (at tr 0) 'ok) (str (at tr 1)) (error (str (at tr 1))))))))))))))
+        (let* ((bpath (sc/build cc (cat "/tmp/t80_unotify_" (str (sys-time-ns)) ".bin")))
+               (tr (xa-try
+                     (lambda () -> str
+                       (let ((r256 (run-outage-case "outage-pool256" bpath exe "256" 64)))
+                         (if (not (fx= r256 0)) (skip-unotify r256)
+                           (let ((r0 (run-outage-case "outage-pool0" bpath exe "0" 128)))
+                             (if (not (fx= r0 0)) (skip-unotify r0) "outage=pool256+pool0"))))))))
+          (sys-unlink bpath)
+          (if (eq (at tr 0) 'ok) (str (at tr 1)) (error (str (at tr 1)))))))))
 
 ;; ---------------------------------------------------------------------------
 ;; Phase 4: In-Process Concurrent Cold-Push vs Cold-Pop Contention

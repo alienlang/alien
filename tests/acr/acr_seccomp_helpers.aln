@@ -1,0 +1,33 @@
+;;; Build the native Alien seccomp supervisor without compiling a C translation unit.
+(module acr_seccomp_helpers
+  (export build compiler)
+  (import ml.optional_cc :as cc)
+
+  ;; Share shell-word CC parsing and optional host-compiler fallback with native drivers.
+  (def compiler () -> (list str) !exec
+    (cc/compiler))
+
+  ;; Linux kernel architecture selects the object ABI, never a hardcoded host default.
+  (def- target () -> str !exec
+    (let* ((r (sys-exec (list "/bin/uname" "-sm") "")) (s (nth 1 r)))
+      (cond
+        ((not (fx= (nth 0 r) 0)) (error "seccomp supervisor: uname failed"))
+        ((fx>= (string-find s "Linux aarch64" 0) 0) "aarch64-linux")
+        ((fx>= (string-find s "Linux x86_64" 0) 0) "x86-64-linux")
+        (t (error "seccomp supervisor: unsupported host")))))
+
+  ;; Verify a native object, link it with the available host linker, and remove the object.
+  (def build ((cc (list str)) (out str)) -> str (!fs !exec)
+    (let* ((obj (cat out ".o"))
+           (cli (cc/resolve-exe-path "./build/alien"))
+           (r (sys-exec (list "/bin/sh" "-c"
+                             "[ -f \"$1\" ] || exit 1; printf '%s/%s' \"$(pwd -P)\" \"$1\""
+                             "_" "tests/acr/acr_seccomp_program.aln") ""))
+           (src (nth 1 r))
+           (_p (if (or (null cli) (not (fx= (nth 0 r) 0))) (error "seccomp supervisor: compiler/source not found") nil))
+           (c (sys-exec (list cli "--file" src
+                             "--target" (target) "--verify-ir" "--out-obj" obj) "")))
+      (if (not (fx= (nth 0 c) 0)) (error (cat "seccomp Alien compile: " (nth 2 c))) nil)
+      (let ((l (sys-exec (append cc (list obj "-pthread" "-lm" "-o" out)) "")))
+        (sys-unlink obj)
+        (if (fx= (nth 0 l) 0) out (error (cat "seccomp Alien link: " (nth 2 l))))))))

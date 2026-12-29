@@ -14,6 +14,7 @@
 (import acr_linear :as lin)
 (import acr_supervisor :as sup)
 (import acr_test_helpers :only (exec-file-p))
+(import acr_seccomp_helpers :as sc)
 
 (type IntPid (pid i64))
 (type IntPidList (list (pid i64)))
@@ -639,85 +640,31 @@
   (assert-ok (cat label " rc=" (str rc) " out=" out " err=" err)
     (and (fx= rc 0) (fx>= (string-find out marker 0) 0))))
 
-;; C source of a minimal seccomp-BPF wrapper returning SECCOMP_RET_ERRNO|err solely for SYS_mremap.
-(def- seccomp-helper-src () -> str
-  (cat "#define _GNU_SOURCE\n"
-       "#include <linux/filter.h>\n"
-       "#include <linux/seccomp.h>\n"
-       "#include <stddef.h>\n"
-       "#include <stdlib.h>\n"
-       "#include <sys/prctl.h>\n"
-       "#include <sys/syscall.h>\n"
-       "#include <unistd.h>\n"
-       "int main(int argc, char **argv) {\n"
-       "  if (argc < 3) return 2;\n"
-       "  int err = atoi(argv[1]);\n"
-       "  struct sock_filter f[] = {\n"
-       "    BPF_STMT(BPF_LD|BPF_W|BPF_ABS, offsetof(struct seccomp_data, nr)),\n"
-       "    BPF_JUMP(BPF_JMP|BPF_JEQ|BPF_K, SYS_mremap, 0, 1),\n"
-       "    BPF_STMT(BPF_RET|BPF_K, SECCOMP_RET_ERRNO | (err & SECCOMP_RET_DATA)),\n"
-       "    BPF_STMT(BPF_RET|BPF_K, SECCOMP_RET_ALLOW),\n"
-       "  };\n"
-       "  struct sock_fprog p = { 4, f };\n"
-       "  if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0) return 91;\n"
-       "  if (syscall(SYS_seccomp, SECCOMP_SET_MODE_FILTER, 0, &p) != 0) return 92;\n"
-       "  execvp(argv[2], argv + 2);\n"
-       "  return 93;\n"
-       "}\n"))
-
-;; True when cc compiles a program that includes only the kernel headers the seccomp helper needs, which tells a host
-;; without <linux/seccomp.h> or <linux/filter.h> (a [SKIP]) apart from a broken helper (a failure).
-(def- seccomp-headers-p ((cc str) (pfx str)) -> bool (!fs !exec)
-  (let* ((cpath (cat pfx "_hdr.c"))
-         (bpath (cat pfx "_hdr.bin"))
-         (_w (write-file cpath "#include <linux/filter.h>\n#include <linux/seccomp.h>\nint main(void) { return 0; }\n"))
-         (r (sys-exec (list cc "-O2" cpath "-o" bpath) "")))
-    (sys-exec (list "rm" "-f" "--" cpath bpath) "")
-    (fx= (nth 0 r) 0)))
-
-;; Run seccomp mremap EPERM/ENOSYS/ENOMEM checks natively when cc is available; prints [SKIP] if skipped. A helper that
-;; fails to compile although cc and the kernel headers work is a failure, never a skip.
+;; Run the same EPERM/ENOSYS/ENOMEM modes through the verified Alien supervisor.
+;; Linux UAPI constants need no development headers; compile errors still fail closed.
 (def- run-native-seccomp-checks ((exe str)) -> str (!io !fs !fs-ro !exec !try)
-  (let ((cc (find-exec "cc" (list "/usr/bin/cc" "/usr/bin/gcc" "/usr/local/bin/cc"))))
-    (if (fx= (len cc) 0)
-      (progn
-        (print "[SKIP] t_r16 seccomp mremap check: cc not found")
-        "seccomp=skip")
-      (let* ((pfx (cat "/tmp/t_r16_seccomp_" (str (sys-time-ns))))
-             (cpath (cat pfx ".c"))
-             (bpath (cat pfx ".bin")))
-        (write-file cpath (seccomp-helper-src))
-        (let ((cr (sys-exec (list cc "-O2" cpath "-o" bpath) "")))
-          (sys-unlink cpath)
-          (if (not (fx= (nth 0 cr) 0))
-            (progn
-              (sys-exec (list "rm" "-f" "--" bpath) "")
-              (if (seccomp-headers-p cc pfx)
-                (error (cat "t_r16 seccomp mremap check: cc built the kernel-header probe but not the helper: " (nth 2 cr)))
-                (print "[SKIP] t_r16 seccomp mremap check: <linux/seccomp.h> or <linux/filter.h> not found"))
-              "seccomp=skip")
-            (let* ((sh-cmd "exec /usr/bin/timeout 120 /usr/bin/env -i PATH=\"$PATH\" HOME=\"$HOME\" TMPDIR=\"${TMPDIR:-/tmp}\" ALIEN_ACR_WORKERS=2 \"$@\"")
-                   (tr (xa-try
-                         (lambda () -> str
-                           (let ((r1 (sys-exec (list "/bin/sh" "-c" sh-cmd "_" bpath "1" exe "--" "--w4g-seccomp-copy") ""))
-                                 (r38 (sys-exec (list "/bin/sh" "-c" sh-cmd "_" bpath "38" exe "--" "--w4g-seccomp-copy") ""))
-                                 (r12 (sys-exec (list "/bin/sh" "-c" sh-cmd "_" bpath "12" exe "--" "--w4g-seccomp-enomem") "")))
-                             (if (or (fx= (nth 0 r1) 91) (fx= (nth 0 r1) 92))
-                               (progn
-                                 (print "[SKIP] t_r16 seccomp mremap check: seccomp filter denied by kernel")
-                                 "seccomp=skip")
-                               (progn
-                                 (assert-exec-marker "seccomp EPERM copy-fallback"
-                                   (nth 0 r1) (nth 1 r1) (nth 2 r1) "W4G-SECCOMP-COPY-OK")
-                                 (assert-exec-marker "seccomp ENOSYS copy-fallback"
-                                   (nth 0 r38) (nth 1 r38) (nth 2 r38) "W4G-SECCOMP-COPY-OK")
-                                 (assert-exec-marker "seccomp ENOMEM catchable-oom"
-                                   (nth 0 r12) (nth 1 r12) (nth 2 r12) "W4G-SECCOMP-ENOMEM-OK")
-                                 "seccomp=EPERM+ENOSYS+ENOMEM")))))))
-              (sys-unlink bpath)
-              (if (eq (at tr 0) 'ok)
-                (str (at tr 1))
-                (error (str (at tr 1)))))))))))
+  (let ((cc (sc/compiler)))
+    (if (null cc)
+      (progn (print "[SKIP] t_r16 seccomp mremap check: cc not found") "seccomp=skip")
+      (let* ((bpath (sc/build cc (cat "/tmp/t_r16_seccomp_" (str (sys-time-ns)) ".bin")))
+             (sh-cmd "exec /usr/bin/timeout 120 /usr/bin/env -i PATH=\"$PATH\" HOME=\"$HOME\" TMPDIR=\"${TMPDIR:-/tmp}\" ALIEN_ACR_WORKERS=2 \"$@\"")
+             (tr (xa-try
+                   (lambda () -> str
+                     (let ((r1 (sys-exec (list "/bin/sh" "-c" sh-cmd "_" bpath "mremap" "1" exe "--" "--w4g-seccomp-copy") ""))
+                           (r38 (sys-exec (list "/bin/sh" "-c" sh-cmd "_" bpath "mremap" "38" exe "--" "--w4g-seccomp-copy") ""))
+                           (r12 (sys-exec (list "/bin/sh" "-c" sh-cmd "_" bpath "mremap" "12" exe "--" "--w4g-seccomp-enomem") "")))
+                       (if (or (fx= (nth 0 r1) 91) (fx= (nth 0 r1) 92))
+                         (progn (print "[SKIP] t_r16 seccomp mremap check: seccomp filter denied by kernel") "seccomp=skip")
+                         (progn
+                           (assert-exec-marker "seccomp EPERM copy-fallback"
+                             (nth 0 r1) (nth 1 r1) (nth 2 r1) "W4G-SECCOMP-COPY-OK")
+                           (assert-exec-marker "seccomp ENOSYS copy-fallback"
+                             (nth 0 r38) (nth 1 r38) (nth 2 r38) "W4G-SECCOMP-COPY-OK")
+                           (assert-exec-marker "seccomp ENOMEM catchable-oom"
+                             (nth 0 r12) (nth 1 r12) (nth 2 r12) "W4G-SECCOMP-ENOMEM-OK")
+                           "seccomp=EPERM+ENOSYS+ENOMEM")))))))
+        (sys-unlink bpath)
+        (if (eq (at tr 0) 'ok) (str (at tr 1)) (error (str (at tr 1))))))))
 
 ;; Dispatch one sub-mode inside a child process.
 (def- run-child-mode ((mode str)) -> i64 (!io !fs-ro !actors !try)

@@ -1,0 +1,227 @@
+;;; Native Linux seccomp fault supervisor, shared by the slab and mremap regressions.
+;;; Linux UAPI layouts below are identical on x86-64 and AArch64. Each kernel output
+;;; has its own exact-sized malloc block; addresses remain unsigned FFI pointers.
+
+(extern-c sc-malloc "malloc" ((n u64)) -> c-ptr)
+(extern-c sc-free "free" ((p c-ptr)) -> void)
+(extern-c sc-call "syscall" ((nr i64) (a c-ptr) (b c-ptr) (c c-ptr) (d c-ptr) (e c-ptr) (f c-ptr)) -> i64)
+(extern-c sc-prctl "prctl" ((op i32) (a u64) (b u64) (c u64) (d u64)) -> i32)
+(extern-c sc-sockets "socketpair" ((domain i32) (kind i32) (protocol i32) (out c-ptr)) -> i32)
+(extern-c sc-fork "fork" () -> i32)
+(extern-c sc-close "close" ((fd i32)) -> i32)
+(extern-c sc-send "sendmsg" ((fd i32) (msg c-ptr) (flags i32)) -> i64)
+(extern-c sc-recv "recvmsg" ((fd i32) (msg c-ptr) (flags i32)) -> i64)
+(extern-c sc-poll "poll" ((fds c-ptr) (n u64) (ms i32)) -> i32)
+(extern-c sc-ioctl "ioctl" ((fd i32) (op u64) (out c-ptr)) -> i32)
+(extern-c sc-wait "waitpid" ((pid i32) (status c-ptr) (options i32)) -> i32)
+(extern-c sc-exec "execvp" ((name c-str) (args c-ptr)) -> i32)
+(extern-c sc-errno "__errno_location" () -> c-ptr)
+(extern-c sc-exit "_exit" ((status i32)) -> void)
+
+;; Allocate undefined bytes, failing before any kernel operation on allocation failure.
+(def- block ((n i64)) -> int !ffi
+  (let ((p (sc-malloc n))) (if (= p 0) (error "seccomp supervisor: malloc") p)))
+
+;; Every owned descriptor must close successfully; do not discard libc return values.
+(def- close-fd ((fd i64)) -> bool !ffi
+  (if (fx= (sc-close fd) 0) t (error "seccomp supervisor: close failed")))
+
+;; Original zero-initialized input structures, never a substitute for an output malloc.
+(def- zeros ((n i64)) -> int !ffi
+  (let ((p (block n))) (ffi-memset p 0 n) p))
+
+;; One sock_filter is code:u16, jt:u8, jf:u8, k:u32, exactly eight bytes.
+(def- bpf! ((p int) (i i64) (code i64) (jt i64) (jf i64) (k i64)) -> bool !ffi
+  (let ((o (fx* i 8)))
+    (ffi-write-u16 p o code)
+    (ffi-write-u8 p (fx+ o 2) jt)
+    (ffi-write-u8 p (fx+ o 3) jf)
+    (ffi-write-i32 p (fx+ o 4) k)
+    t))
+
+;; Exact original filter: anonymous 4096-byte mmap notification, or mremap errno.
+(def- filter! ((p int) (notify bool) (nr i64) (err i64)) -> i64 !ffi
+  (bpf! p 0 32 0 0 0)
+  (if notify
+    (progn
+      (bpf! p 1 21 0 7 nr)
+      (bpf! p 2 32 0 0 24)
+      (bpf! p 3 21 0 5 4096)
+      (bpf! p 4 32 0 0 28)
+      (bpf! p 5 21 0 3 0)
+      (bpf! p 6 32 0 0 40)
+      (bpf! p 7 69 0 1 32)
+      (bpf! p 8 6 0 0 2143289344)
+      (bpf! p 9 6 0 0 2147418112)
+      10)
+    (progn
+      (bpf! p 1 21 0 1 nr)
+      (bpf! p 2 6 0 0 (fxor 327680 (fxand err 65535)))
+      (bpf! p 3 6 0 0 2147418112)
+      4)))
+
+;; Install no-new-privileges and the listener/filter, preserving setup statuses 91/92.
+(def- install ((notify bool) (a64 bool) (err i64)) -> i64 !ffi
+  (let* ((f (block (if notify 80 32)))
+         (p (zeros 16))
+         (nr
+           (cond
+             (notify (if a64 222 9))
+             (a64 216)
+             (t 25)))
+         (n (filter! f notify nr err)))
+    (ffi-write-u16 p 0 n)
+    (ffi-write-u64 p 8 f)
+    (let* ((pr (sc-prctl 38 1 0 0 0))
+           (rc (if (fx= pr 0) (sc-call (if a64 277 317) 1 (if notify 8 0) p 0 0 0) -91)))
+      (sc-free p)
+      (sc-free f)
+      (cond ((not (fx= pr 0)) -91) ((fx< rc 0) -92) (t rc)))))
+
+;; Make a native argv with owned NUL-terminated strings and a final NULL pointer.
+(def- argv! ((p int) (xs (list str)) (i i64)) -> (list int) !ffi
+  (if (null xs)
+    (progn (ffi-write-u64 p (fx* i 8) 0) nil)
+    (let* ((s (car xs)) (q (block (fx+ (len s) 1))))
+      (ffi-write-bytes q (len s) s)
+      (ffi-write-u8 q (len s) 0)
+      (ffi-write-u64 p (fx* i 8) q)
+      (cons q (argv! p (cdr xs) (fx+ i 1))))))
+
+;; Free an explicit list of pointer-valued allocations without signed storage.
+(def- free-all ((ps (list int))) -> bool !ffi
+  (if (null ps) t (progn (sc-free (car ps)) (free-all (cdr ps)))))
+
+;; execvp replaces this image; a failed exec returns the same original status.
+(def- exec-child ((cmd (list str)) (failure i64)) -> i64 !ffi
+  (let* ((v (block (fx* 8 (fx+ (len cmd) 1)))) (strings (argv! v cmd 0))
+         (rc (sc-exec (car cmd) v)))
+    (free-all strings)
+    (sc-free v)
+    (if (fx= rc -1) failure (error "seccomp supervisor: execvp returned success"))))
+
+;; Transfer the listener with SCM_RIGHTS. msghdr=56, iovec=16, CMSG_SPACE(4)=24.
+(def- transfer-fd ((sock i64) (fd i64) (sending bool)) -> i64 !ffi
+  (let* ((m (zeros 56))
+         (v (block 16))
+         (u (zeros 24))
+         (b (block 1)))
+    (ffi-write-u64 v 0 b)
+    (ffi-write-u64 v 8 1)
+    (ffi-write-u64 m 16 v)
+    (ffi-write-u64 m 24 1)
+    (ffi-write-u64 m 32 u)
+    (ffi-write-u64 m 40 24)
+    (if sending
+      (progn
+        (ffi-write-u8 b 0 120)
+        (ffi-write-u64 u 0 20)
+        (ffi-write-i32 u 8 1)
+        (ffi-write-i32 u 12 1)
+        (ffi-write-i32 u 16 fd))
+      nil)
+    (let* ((rc (if sending (sc-send sock m 0) (sc-recv sock m 0)))
+           (result
+             (cond
+               (sending (if (fx< rc 0) -1 0))
+               ((or (fx<= rc 0) (< (ffi-read-u64 m 40) 16) (< (ffi-read-u64 u 0) 20))
+                -1)
+               (t (ffi-read-i32 u 16)))))
+      (free-all (list m v u b))
+      result)))
+
+;; Decode WIFEXITED/WEXITSTATUS without libc macros; signal termination stays 128.
+(def- exit-status ((st i64)) -> i64
+  (if (fx= (fxand st 127) 0) (fxand (fxshr st 8) 255) 128))
+
+;; Poison status before every waitpid, including the WNOHANG poll path.
+(def- wait-child ((pid i64) (st int) (options i64)) -> i64 !ffi
+  (ffi-write-i32 st 0 -1)
+  (sc-wait pid st options))
+
+;; Handle a notification; retry only the original EINTR/ENOENT receive paths.
+(def- respond ((fd i64) (req int) (resp int) (seen i64) (allow i64)) -> i64 !ffi
+  ;; NOTIF_RECV rejects any nonzero input byte with EINVAL, including the output id.
+  ;; This is a mandatory zero-input UAPI contract, identical to the original C.
+  (ffi-memset req 0 80)
+  (let ((rc (sc-ioctl fd 3226476800 req)))
+    (if (not (fx= rc 0))
+      (let ((err (ffi-read-i32 (sc-errno) 0))) (if (or (fx= err 4) (fx= err 2)) 0 -1))
+      (progn
+        (ffi-memset resp 0 24)
+        (ffi-write-u64 resp 0 (ffi-read-u64 req 0))
+        (if (fx<= (fx+ seen 1) allow) (ffi-write-i32 resp 20 1) (ffi-write-i32 resp 16 -12))
+        ;; The original ignored SEND's return because the child may disappear between ioctls.
+        (let ((sent (sc-ioctl fd 3222806785 resp)))
+          (if (or (fx= sent 0) (fx= sent -1)) 1 (error "unexpected ioctl result")))))))
+
+;; Poll the listener and reap the child, preserving seen/denied accounting and HUP rules.
+(def- supervise-loop ((fd i64) (pid i64) (allow i64) (pfd int) (req int) (resp int)
+                      (st int) (seen i64) (denied i64)) -> (list i64) !ffi
+  (ffi-write-i32 pfd 0 fd)
+  (ffi-write-u16 pfd 4 1)
+  (ffi-write-u16 pfd 6 65535)
+  (let ((pr (sc-poll pfd 1 50)))
+    (cond
+      ((fx< pr 0)
+       (if (fx= (ffi-read-i32 (sc-errno) 0) 4)
+         (supervise-loop fd pid allow pfd req resp st seen denied)
+         (list seen denied 0)))
+      ((fx= pr 0)
+       (if (fx= (wait-child pid st 1) pid)
+         (list seen denied 1)
+         (supervise-loop fd pid allow pfd req resp st seen denied)))
+      ((or (not (fx= (fxand (ffi-read-u16 pfd 6) 16) 0)) (fx= (fxand (ffi-read-u16 pfd 6) 1) 0))
+       (list seen denied 0))
+      (t
+       (let ((r (respond fd req resp seen allow)))
+         (if (fx< r 0) (list seen denied 0)
+           (supervise-loop fd pid allow pfd req resp st (fx+ seen r)
+             (fx+ denied (if (and (fx= r 1) (fx>= seen allow)) 1 0)))))))))
+
+;; Parent closes both socket ends and every allocation on all completed paths.
+(def- parent ((sock i64) (pid i64) (allow i64)) -> i64 (!ffi !io)
+  (let* ((fd (transfer-fd sock -1 nil)) (st (block 4)))
+    (close-fd sock)
+    (let ((result (if (fx< fd 0)
+                    (if (and (fx> (wait-child pid st 0) 0) (fx= (fxand (ffi-read-i32 st 0) 127) 0))
+                      (exit-status (ffi-read-i32 st 0)) 95)
+                    (let* ((pfd (block 8)) (req (block 80)) (resp (block 24))
+                           (r (supervise-loop fd pid allow pfd req resp st 0 0)))
+                      (close-fd fd)
+                      (if (and (fx= (nth 2 r) 0) (not (fx= (wait-child pid st 0) pid)))
+                        (error "seccomp supervisor: waitpid failed") nil)
+                      (print-err (cat "SECCOMP_STATS seen=" (str (nth 0 r)) " denied=" (str (nth 1 r))))
+                      (free-all (list pfd req resp))
+                      (exit-status (ffi-read-i32 st 0))))))
+      (sc-free st)
+      result)))
+
+;; Outage child transfers its listener before exec, exactly like the original C helper.
+(def- notify-child ((sock i64) (a64 bool) (cmd (list str))) -> i64 !ffi
+  (let ((fd (install t a64 0)))
+    (cond
+      ((fx< fd 0) (fx- 0 fd))
+      ((not (fx= (transfer-fd sock fd t) 0)) 93)
+      (t (progn (close-fd fd) (close-fd sock) (exec-child cmd 94))))))
+
+;; CLI: mremap ERR EXE ARGS... or mmap ALLOW EXE ARGS..., with original argc error 2.
+(def main () -> i64 (!ffi !io !exec)
+  (let ((args (cdr (sys-argv))))
+    (if (fx< (len args) 3) 2
+      (let* ((notify (equal (car args) "mmap")) (value (int (nth 1 args)))
+             (cmd (cdr (cdr args))) (u (sys-exec (list "/bin/uname" "-m") ""))
+             (a64 (fx>= (string-find (nth 1 u) "aarch64" 0) 0)))
+        (if (not notify)
+          (let ((rc (install nil a64 value))) (if (fx< rc 0) (fx- 0 rc) (exec-child cmd 93)))
+          (let ((sv (block 8)))
+            (ffi-write-i32 sv 0 -1)
+            (ffi-write-i32 sv 4 -1)
+            (if (not (fx= (sc-sockets 1 1 0 sv) 0)) (progn (sc-free sv) 90)
+              (let ((a (ffi-read-i32 sv 0)) (b (ffi-read-i32 sv 4)))
+                (sc-free sv)
+                (let ((pid (sc-fork)))
+                  (cond
+                    ((fx< pid 0) (progn (close-fd a) (close-fd b) 90))
+                    ((fx= pid 0) (progn (close-fd a) (sc-exit (notify-child b a64 cmd)) 94))
+                    (t (progn (close-fd b) (parent a pid value)))))))))))))

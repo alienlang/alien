@@ -63,6 +63,8 @@
           "acr_raft_actors_program"
           "acr_raft_checks"
           "acr_runner_helpers"
+          "acr_seccomp_helpers"
+          "acr_seccomp_program"
           "acr_test_helpers"
           "acr_unit_pool"
           "run-acr-a64-tests"

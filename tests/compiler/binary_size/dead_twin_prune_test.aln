@@ -17,6 +17,7 @@
 (import sh :as sh)
 (import compiler_test_io :only (env-or))
 (import compiler_test_check :only (ck))
+(import binary_size.native_driver :as nd)
 
 ;; Small fixnum loop whose only twin call site the inliners splice into `main`, orphaning the twin.
 (def- fixture-dead-twin () -> str
@@ -124,18 +125,25 @@
 (def- check-lib ((alien str) (wd str)) -> i64 (!io !fs !exec)
   (let* ((src (cat wd "/lib.aln")) (obj (cat wd "/lib.o"))
          (_w (write-file src (fixture-lib)))
-         (c (sh/exec-cmd (list alien "-O2" "--verify-ir" "--lib" "--file" src "--out-obj" obj) ""))
+         (c (sh/exec-cmd (list alien "-O2" "--verify-ir" "--lib" "--file" src "--target" (nd/target) "--out-obj" obj) ""))
          (f0 (ck (and (fx= (at c 0) 0) (s/contains (read-file obj) "dtw_calc"))
                  "export-c symbol survives --lib pruning" (cat (at c 1) (at c 2))))
-         (cc (or (sh/which "cc") (sh/which "gcc"))))
+         (cc (nd/compiler)))
     (cond
       ((fx> f0 0) f0)
       ((null cc) (progn (print "[SKIP] export-c C call: cc not found") 0))
       (t (let* ((csrc (cat wd "/lib.c")) (bin (cat wd "/lib_bin"))
                 (_c (write-file csrc
-                      (cat "#include <stdio.h>\n#include <stdint.h>\nint64_t dtw_calc(int64_t);\n"
-                           "int main(void){printf(\"%lld\\n\",(long long)dtw_calc(10));return 0;}\n")))
-                (l (sh/exec-cmd (list cc csrc obj "-o" bin "-pthread" "-lm") "")))
+                      ;; Deliberate minimal C-ABI consumer: only the external export, not test logic.
+                      (cat "#include <stdio.h>\n"
+                           "#include <stdint.h>\n"
+                           "int64_t dtw_calc(int64_t);\n"
+                           "int main(void) {\n"
+                           "  int64_t answer = dtw_calc(10);\n"
+                           "  printf(\"%lld\\n\", (long long)answer);\n"
+                           "  return 0;\n"
+                           "}\n")))
+                (l (sh/exec-cmd (append cc (list csrc obj "-o" bin "-pthread" "-lm")) "")))
            (if (not (fx= (at l 0) 0))
              (ck nil "export-c C link" (cat (at l 1) (at l 2)))
              (let ((r (sh/exec-cmd (list bin) "")))

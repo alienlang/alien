@@ -8,6 +8,7 @@
 (import str :as s)
 (import compiler_test_util :only (join-lines))
 (import compiler_test_io :only (skip-chk))
+(import binary_size.native_driver :as nd)
 
 ;; Print one PASS/FAIL line and return updated failure count.
 (def- chk ((ok bool) (name str) (detail str) (fail i64)) -> i64 !io
@@ -85,32 +86,6 @@
       "    (fx+ (crc32c-str 0 s 0 (len s)) (byte (sha256 s) 0))))"
       "(export-c \"ro_work\" ro-work-impl ((iters i32)) -> i64)"
       "(export-c \"ro_crc\" ro-crc-impl ((x i32)) -> i64)")))
-
-;; Build the C host source calling ro_work/ro_crc across init, GC stress, thread_trim, thread_detach+reattach, and shutdown.
-(def- c-host-src () -> str
-  (join-lines
-    (list
-      "#include <stdio.h>"
-      "#include <stdint.h>"
-      "#include \"ro_lib.h\""
-      "int main(void) {"
-      "  if (alien_lib_init() != 0) { fprintf(stderr, \"init1 failed\\n\"); return 1; }"
-      "  int64_t r1 = ro_work(200);"
-      "  int64_t c1 = ro_crc(3);"
-      "  if (r1 <= 0 || c1 == 0) { fprintf(stderr, \"work1 failed\\n\"); return 2; }"
-      "  (void)alien_lib_thread_trim();"
-      "  int64_t r2 = ro_work(200);"
-      "  int64_t c2 = ro_crc(3);"
-      "  if (r1 <= 0 || r2 != r1 || c2 != c1) { fprintf(stderr, \"post-trim mismatch r1=%lld\\n\", (long long)r1); return 3; }"
-      "  if (alien_lib_thread_detach() != 0) { fprintf(stderr, \"detach1 failed\\n\"); return 4; }"
-      "  int64_t r3 = ro_work(200);"
-      "  int64_t c3 = ro_crc(3);"
-      "  if (r3 != r1 || c3 != c1) { fprintf(stderr, \"post-detach mismatch\\n\"); return 5; }"
-      "  if (alien_lib_thread_detach() != 0) { fprintf(stderr, \"detach2 failed\\n\"); return 6; }"
-      "  if (alien_lib_shutdown() != 0) { fprintf(stderr, \"shutdown failed\\n\"); return 7; }"
-      "  printf(\"RO_LIVE_OK r=%lld c=%lld\\n\", (long long)r1, (long long)c1);"
-      "  return 0;"
-      "}")))
 
 ;; Parse ELF64 section headers into name -> `#(idx type flags off size align link info addr)`.
 (def- parse-elf-secs ((b str)) -> any
@@ -315,15 +290,14 @@
 (def- check-live-x64-prot-read ((work str) (fail i64)) -> i64 (!io !fs !exec !try)
   (if (not (host-linux-x64-p))
     (skip-chk "x86-64 live PROT_READ .rodata execution" "Linux x86_64 host" fail)
-    (let ((cc (or (sh/sys-which "cc") (sh/sys-which "gcc") (sh/sys-which "clang"))))
+    (let ((cc (nd/compiler)))
       (if (null cc)
         (skip-chk "x86-64 live PROT_READ .rodata execution" "cc" fail)
         (let* ((obj (sh/path-join work "x64_elf.o"))
-               (cpath (sh/path-join work "host.c"))
                (bin (sh/path-join work "host_bin"))
-               (_wc (write-file cpath (c-host-src)))
-               (lr (sh/exec-cmd (list cc "-O2" "-I" work "-o" bin cpath obj "-lm" "-pthread") ""))
-               (f1 (chk (fx= (at lr 0) 0) "x86-64 C host links cleanly against .rodata --lib .o" (at lr 2) fail)))
+               (lr (nd/build "./build/alien" cc "tests/compiler/binary_size/rodata_live_driver.aln"
+                             obj bin (nd/target) nil))
+               (f1 (chk (fx= (at lr 0) 0) "x86-64 Alien host links cleanly against .rodata --lib .o" (at lr 2) fail)))
           (if (not (fx= (at lr 0) 0))
             f1
             (let* ((bin-b (read-file bin))
@@ -344,27 +318,27 @@
                 (cat "x86-64 live PROT_READ execution (init/GC/trim/detach+reattach/shutdown): " (s/trim (at rr 1)))
                 (cat "rc=" (str (at rr 0)) " err=" (at rr 2)) f2))))))))
 
-;; The AArch64 cross gcc when it can also build a static libc program (a bare cross gcc has no target headers), else nil.
-(def- a64-libc-cc ((work str)) -> (? str) (!fs !exec)
-  (let ((acc (sh/sys-which "aarch64-linux-gnu-gcc")) (src (sh/path-join work "cc_probe.c")))
-    (if (null acc)
-      nil
-      (progn
-        (write-file src "#include <stdio.h>\nint main(void) { return puts(\"ok\") < 0; }\n")
-        (if (fx= (at (sh/exec-cmd (list acc "-static" "-o" (sh/path-join work "cc_probe") src) "") 0) 0) acc nil)))))
+;; Probe only external cross-gcc, static libc and qemu; Alien failures belong to the real test.
+(def- a64-libc-cc ((work str) (qemu (? str))) -> (? str) !exec
+  (let ((acc (nd/find-tool "aarch64-linux-gnu-gcc")))
+    (if (or (null acc) (null qemu)) nil
+      (let* ((bin (sh/path-join work "cc_probe"))
+             (cr (sh/exec-cmd (list acc "-x" "c" "-" "-static" "-o" bin "-lm" "-pthread")
+                   "#include <stdio.h>\nint main(void) { return puts(\"A64_LIBC_OK\") < 0; }\n"))
+             (rr (if (fx= (at cr 0) 0) (sh/exec-cmd (list qemu bin) "") cr)))
+        (if (and (fx= (at rr 0) 0) (equal (s/trim (at rr 1)) "A64_LIBC_OK")) acc nil)))))
 
 ;; Optional AArch64 cross-link + qemu-aarch64 live PROT_READ execution (`[SKIP]` when cross-CC/qemu absent).
 (def- check-live-a64-prot-read ((work str) (fail i64)) -> i64 (!io !fs !exec !try)
-  (let ((acc (a64-libc-cc work))
-        (qemu (or (sh/sys-which "qemu-aarch64") (sh/sys-which "qemu-aarch64-static"))))
+  (let* ((qemu (or (nd/find-tool "qemu-aarch64") (nd/find-tool "qemu-aarch64-static")))
+         (acc (a64-libc-cc work qemu)))
     (if (or (null acc) (null qemu))
       (skip-chk "aarch64 live PROT_READ .rodata link+run" "aarch64-linux-gnu-gcc with a target libc/qemu-aarch64" fail)
       (let* ((obj (sh/path-join work "a64_elf.o"))
-             (cpath (sh/path-join work "host.c"))
              (bin (sh/path-join work "host_a64_bin"))
-             (_wc (write-file cpath (c-host-src)))
-             (lr (sh/exec-cmd (list acc "-O2" "-static" "-I" work "-o" bin cpath obj "-lm" "-pthread") ""))
-             (f1 (chk (fx= (at lr 0) 0) "aarch64 C host links cleanly against .rodata --lib .o" (at lr 2) fail)))
+             (lr (nd/build "./build/alien" (list acc) "tests/compiler/binary_size/rodata_live_driver.aln"
+                           obj bin "aarch64-linux" (list "-static")))
+             (f1 (chk (fx= (at lr 0) 0) "aarch64 Alien host links cleanly against .rodata --lib .o" (at lr 2) fail)))
         (if (not (fx= (at lr 0) 0)) f1
           (let* ((f2 (chk (elf-exec-rodata-prot-read-p (read-file bin) 65536)
                        "aarch64 linked binary maps exact .rodata file bytes in non-writable PF_R PT_LOAD (zero 64KiB-page PF_W overlap)" "" f1))
@@ -831,9 +805,14 @@
                         (s/starts-with r14z "(\"KKKKKKKK\"") (s/contains r14z "(\"xstr_a\" data 0 8 obj)")
                         (s/contains r14z "(\"xstr_z\" data 0 0 obj)") (s/contains r14z "(\"xstr_ok\" rodata 0 8 obj)"))
                 "splitter unit: unlabeled suffix stays in .data, zero-size alias pins alias group while moving xstr_ok, suffix addend pins xstr_0" (cat r14a " / " r14b " / " r14z) f13))
-         ;; 15. Strict rt_cli_argc anchor pair: rt_cli_argc without rt_peer_lock or rt_semi_size fails closed
+         )
+    (check-splitter-wide-cases comp work f14)))
+
+;; Check wide relocation/producer cases separately, retaining the accumulated failure count.
+(def- check-splitter-wide-cases ((comp str) (work str) (fail i64)) -> i64 (!io !fs !exec !try)
+  (let* (;; 15. Strict rt_cli_argc anchor pair: rt_cli_argc without rt_peer_lock or rt_semi_size fails closed
          (r15 (run-split-probe comp "(\"x86-64\" \"linux\" \"elf64\" t \"\" 0 0 \"\" \"0123456789abcdef\" 0 nil nil ((\"rt_cli_argc\" data 0 8 obj) (\"xstr_0\" data 8 8 obj)) nil nil)"))
-         (f15 (chk (s/starts-with r15 "(\"\" ") "splitter unit: unmatched rt_cli_argc without rt_peer_lock/rt_semi_size fails closed" r15 f14))
+         (f15 (chk (s/starts-with r15 "(\"\" ") "splitter unit: unmatched rt_cli_argc without rt_peer_lock/rt_semi_size fails closed" r15 fail))
          ;; 16. AArch64 LO12 LDR/STR/STRB, x86-64 RIP-relative width, uncertified whole-bundle rejection, and unknown reloc kind:
          ;; (a) in-span a64-ldst64-lo12 LDR (0xF9400020) preserves mod-16 congruence at rodata@8;
          ;; (b) cross-span 8B a64-ldst64-lo12 LDR on 4B xen_0 pins [0,8) in .data (preserving exact "abc!WXYZ") while xba_df64_0 moves;
@@ -946,13 +925,12 @@
 
 ;; Live `--lib` + C-host real JPEG encode -> decode -> `mi/image-to-frame` (`'rgb8` != `'rgba8-premul`) under PROT_READ `.rodata`.
 (def- check-live-jpeg-rodata ((cli str) (work str) (fail i64)) -> i64 (!io !fs !exec !try)
-  (let ((cc (or (sh/sys-which "gcc") (sh/sys-which "clang"))))
+  (let ((cc (nd/compiler)))
     (if (null cc)
       (skip-chk "x86-64 live JPEG --lib PROT_READ .rodata roundtrip" "gcc/clang" fail)
       (let* ((jsrc (sh/path-join work "ro_jpeg.aln"))
              (jobj (sh/path-join work "ro_jpeg.o"))
              (jhdr (sh/path-join work "ro_jpeg.h"))
-             (jc (sh/path-join work "ro_jpeg_host.c"))
              (jbin (sh/path-join work "ro_jpeg_bin"))
              (_w1 (write-file jsrc
                     (join-lines
@@ -984,23 +962,8 @@
                         "                        (eq (mf/frame-format fr) 'rgb8) (not (eq (mf/frame-format fr) 'rgba8-premul)))"
                         "                 (fx+ (u8-vec-len buf) (u8-vec-ref buf 0)) -4))))))))))"
                         "(export-c \"ro_jpeg_rt\" ro-jpeg-rt () -> i64)"))))
-             (_w2 (write-file jc
-                    (join-lines
-                      (list
-                        "#include <stdio.h>"
-                        "#include <stdint.h>"
-                        "#include \"ro_jpeg.h\""
-                        "int main(void) {"
-                        "  if (alien_lib_init() != 0) return 1;"
-                        "  int64_t r = ro_jpeg_rt();"
-                        "  alien_lib_thread_detach();"
-                        "  alien_lib_shutdown();"
-                        "  if (r < 12288) { fprintf(stderr, \"jpeg_ro fail r=%lld\\n\", (long long)r); return 2; }"
-                        "  printf(\"JPEG_RO_OK r=%lld\\n\", (long long)r);"
-                        "  return 0;"
-                        "}"))))
              (cr (sh/exec-cmd (list cli "--lib" "-O2" "--strict-types" "--strict-c-abi" "--lib-dir" "lib"
-                                    "--emit-header" jhdr "--file" jsrc "--out-obj" jobj) ""))
+                                    "--target" (nd/target) "--emit-header" jhdr "--file" jsrc "--out-obj" jobj) ""))
              (f1 (chk (fx= (at cr 0) 0) "x86-64 live JPEG --lib compiles cleanly with .rodata" (cat (at cr 1) (at cr 2)) fail)))
         (if (not (fx= (at cr 0) 0)) f1
           (let* ((jb (read-file jobj))
@@ -1014,8 +977,9 @@
                                 (fx>= (at jaud 1) 20) (fx= (at jaud 4) 0) has-xp)
                         (cat "x86-64 live JPEG .o places packed xsymp_/xsymn_ run in .rodata (st_shndx=ro, xsymn=" (str (at jaud 1)) " ro=" (str (if (null jro) 0 (at jro 4))) " B)")
                         (cat "bad=" (at jaud 5) " xsymn=" (str (at jaud 1)) " xp=" (str has-xp)) f1))
-                 (lr (sh/exec-cmd (list cc "-O2" "-I" work "-o" jbin jc jobj "-lm" "-pthread") ""))
-                 (f2 (chk (fx= (at lr 0) 0) "x86-64 live JPEG C host links cleanly against .rodata --lib .o" (at lr 2) f1b)))
+                 (lr (nd/build cli cc "tests/compiler/binary_size/rodata_jpeg_driver.aln"
+                               jobj jbin (nd/target) nil))
+                 (f2 (chk (fx= (at lr 0) 0) "x86-64 live JPEG Alien host links cleanly against .rodata --lib .o" (at lr 2) f1b)))
             (if (not (fx= (at lr 0) 0)) f2
               (let* ((pgsz (host-pagesize))
                      (jbin-b (read-file jbin))
