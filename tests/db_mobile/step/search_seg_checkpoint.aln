@@ -4,8 +4,22 @@
   (import result :as res)
   (import db_mobile.search :as srch)
   (import db_mobile.search_seg :as sseg)
+  (import db_mobile.proto :as pr)
+  (import db_mobile.log :as lg)
+  (import db_mobile.segment :as sg)
+  (import db_mobile.recover :as rc)
+  (import db_mobile.admit :as ad)
+  (import db_mobile.engine :as en)
+  (import db_mobile.step_codec :as sc)
   (import step.search_seg_fixtures)
-  (export queries-code g4-reopen-bit-exact-oracle g6-wasm32-scale-stress)
+  (import step_cases.r2_mmap_kit :only (map-list mvl))
+  (import step_cases.r2_mmap_run :as rr)
+  (import step_cases.r2_mmap_run :only (run-code run-body step script item bytes-at maint-op ckpt-op
+      ckpt-cut-op pub-op publish-ops end-op get-op ld docs-tbl create-db put-doc del-row commit-rows frames))
+  (import step_cases.r2_mmap_reopen :as ro)
+  (import step_cases.r2_mmap_sync_cases :only (sdef-fields search-fix))
+  (export queries-code g4-reopen-bit-exact-oracle g6-wasm32-scale-stress
+          g18-checkpoint-over-listed-segs)
 
 
   ;; Keys and exact score bits of hits.
@@ -88,4 +102,158 @@
         (ok m2 607 (sseg/search-index-encode-segs (srch/search-merge-all re)))
         (is 608 (sseg/persistedsearchseg-seg-bytes (car m1)) (sseg/persistedsearchseg-seg-bytes (car m2))
             608 (sseg/persistedsearchseg-del-bytes (car m1)) (sseg/persistedsearchseg-del-bytes (car m2))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Group 18: row checkpoints of a database whose manifest lists search segments
+  ;; ---------------------------------------------------------------------------
+
+  ;; Files of a database, as (name . bytes), and search hits, as (key . score bits).
+  (type FileList (list (pair str str)))
+  (type Hits (list (pair i64 int)))
+
+  ;; The files of fs that manifest m lists as segments, or all others.
+  (def- listed ((m sg/Manifest) (want bool) (fs FileList)) -> FileList
+    (if (null fs) nil
+      (let ((rest (listed m want (cdr fs)))
+            (se (rc/find-seg-by-name (sg/manifest-segs m) (car (car fs)))))
+        (if (eq (null se) want) rest (cons (car fs) rest)))))
+
+  ;; Names of files, and files by name.
+  (def- names ((fs FileList)) -> (list str) (map-list car fs))
+  (def- by-name ((fs FileList) (acc (map str str))) -> (map str str)
+    (if (null fs) acc (by-name (cdr fs) (put acc (car (car fs)) (cdr (car fs))))))
+
+  ;; Register the title index of table 1: from the listed segments of an open, or from the rows.
+  (def- defs-op () -> rr/Op (cons (pr/OP-OPEN-DEFS) (mvl (mvl 1 1 (sdef-fields) t 2 t))))
+  (def- index-op () -> rr/Op (maint-op (mvl 10 1 1 (sdef-fields) t 2 t)))
+
+  ;; Open the files fs with manifest man and the log nm, and publish generation gen.
+  (def- open-files ((man str) (fs FileList) (nm str) (log str) (defs bool) (gen i64))
+      -> rr/Run
+    (script (append (if defs (list (defs-op)) nil)
+                    (append (ro/seg-ops (listed (ro/dec-man "open" man) t fs))
+                            (list (ld nm log t) (end-op gen "OPENSALT") (pub-op gen))))
+            (ro/reopen man t 2 2 nil (append (names fs) (list nm)))))
+
+  ;; The hits in the wire list xs from index i on.
+  (def- wire-hits ((xs (vec pr/Mv)) (i i64)) -> Hits
+    (if (fx>= i (vec-len xs)) nil
+      (let ((h (vec-ref xs i)))
+        (cons (cons (or (sc/mv-as-int (item 0 h)) -1) (f64->bits (or (sc/mv-as-real (item 1 h)) -1.0)))
+              (wire-hits xs (fx+ i 1))))))
+
+  ;; Hits of "quantum". A search that fails gives its negated status as the only key.
+  (def- hits ((r rr/Run)) -> Hits
+    (let* ((s (step (cons (pr/OP-SEARCH) (mvl 1 "quantum" 10 nil nil)) r))
+           (hs (sc/mv-as-list (item 2 (run-body s)))))
+      (if (null hs) (list (cons (fx- 0 (run-code s)) 0)) (wire-hits hs 0))))
+  ;; The result of hits when the search index is unavailable.
+  (def- no-index () -> Hits (list (cons -908 0)))
+
+  ;; Hits in a new database that never had any other row than rows.
+  (def- fresh-hits ((rows (list pr/Mv))) -> Hits
+    (->> (create-db (mvl (docs-tbl)) (sg/DUR-MODE-FULL) 8388608 0 1 "SALTNEW1")
+         (commit-rows rows 1)
+         (step (index-op))
+         (hits)))
+
+  ;; Replace the title of row pk.
+  (def- set-doc ((pk i64) (title str) (score i64)) -> pr/Mv
+    (mvl 2 1 (mvl (:i pk) (mvl (:i pk) (:s title) (:i score)))))
+
+  ;; Flush the index, and replace it by its own export. The checkpoint gate lets such an index pass,
+  ;; although the listed segments do not hold its last changes.
+  (def- reload-index ((r rr/Run)) -> rr/Run
+    (let* ((x (script (list (maint-op (mvl 11 1)) (maint-op (mvl 13 1))) r)) (b (run-body x)))
+      (step (maint-op (mvl 14 1 (item 0 b) (item 1 b) (item 2 b))) x)))
+
+  ;; Bytes that the storage ledger of r expects from deleting files.
+  (def- obsolete-bytes ((r rr/Run)) -> i64
+    (ad/storageledger-known-obsolete-bytes (en/engine-storage-ledger (rr/eng-of r))))
+
+  ;; Status of a one-row write with free bytes of storage.
+  (def- write-code ((free i64) (r rr/Run)) -> i64
+    (run-code (step (cons (pr/OP-WRITE) (mvl (mvl (set-doc 9 "full" 1)) (:i free))) r)))
+  ;; Status of that write at the largest free size that refuses it. It must fail at lo and succeed at hi.
+  (def- edge-code ((lo i64) (hi i64) (r rr/Run)) -> i64
+    (let ((mid (fx/ (fx+ lo hi) 2)))
+      (cond ((fx= mid lo) (write-code lo r))
+            ((fx= (write-code mid r) 0) (edge-code lo mid r))
+            (t (edge-code mid hi r)))))
+
+  ;; One checkpoint: the writes before it, all rows after them, and their keys in the order of the hits.
+  (struct Round (writes (list pr/Mv)) (live (list pr/Mv)) (keys (list i64)))
+
+  ;; The first round deletes row 1, updates row 2 and inserts row 3. The second updates and inserts again.
+  (def- rounds () -> (list Round)
+    (let* ((two (set-doc 2 "quantum beta quantum" 90)) (three (put-doc 3 "quantum gamma delta epsilon zeta" 70))
+           (more (list (set-doc 3 "quantum quantum quantum" 70) (put-doc 4 "quantum" 95))))
+      (list (make-Round (list (del-row 1) two three) (list two three) (list 2 3))
+            (make-Round more (cons two more) (list 3 4 2)))))
+
+  ;; Run the rounds rs in one session r with the files fs, whose next LSN is lsn and next checkpoint is id.
+  ;; After each checkpoint, open the files again. With defs nil the session never registers the index.
+  (def- rounds-code ((rs (list Round)) (id i64) (lsn i64) (defs bool) (fs0 FileList) (r rr/Run)) -> i64
+    (if (null rs) 0
+      (let* ((x (car rs)) (want (fresh-hits (Round-live x)))
+             (seg (lambda ((n i64)) -> str (cat "seg-" (str n) "-0.adms"))) (old (seg (fx- id 1)))
+             (w (commit-rows (Round-writes x) lsn r))
+             (c (step (ckpt-cut-op id (fx+ id 2) (cat "CUTSALT" (str id))) (if defs (reload-index w) w)))
+             (man (bytes-at 4 c)) (nm (cat "log-" (str (fx+ id 2)) ".adml"))
+             (fs (append fs0 (list (cons (seg id) (bytes-at 1 c)))))
+             (cut (fx+ lsn (fx- (len (Round-writes x)) 1))))
+        (steps
+          (is 1801 (map-list car want) (Round-keys x) 1802 (run-code c) 0)
+          (let m (ro/dec-man "moved" man))
+          (is 1803 (sg/manifest-cut-lsn m) cut)
+          ;; An open must accept the new manifest. It lists no search segment of the old cut.
+          (ok n 1804 (rc/verify-segments m (by-name fs (map))))
+          (is 1805 (names (listed m t fs)) (list "genesis.adms" (seg id)))
+          ;; The host unmaps what it deletes, so the segments that this session reads must stay.
+          (let p (script (publish-ops (fx+ id 2)) c))
+          (ok gone 1806 (sc/mv-to-str-list (item 0 (run-body p))))
+          (is 1807 gone (list old (cat "log-" (str (fx+ id 1)) ".adml")) 1808 (hits p) (if defs want (no-index)))
+          ;; Only the named files count as space to gain. Once the host has deleted them, a full disk is
+          ;; full (110). Asking for maintenance (109) would not help.
+          (let freed (fx+ (len (or (get (by-name fs (map)) old) "")) (fx+ (lg/ADML-HEADER-BYTES) (len (frames w)))))
+          (is 1809 (obsolete-bytes p) freed 1810 (edge-code 0 67108864 p) 109)
+          (let d (step (maint-op (mvl 5 (:i freed) nil)) p))
+          (is 1811 (obsolete-bytes d) 0 1812 (write-code 67108864 d) 0 1813 (edge-code 0 67108864 d) 110)
+          ;; The next writable open deletes the others. It has the rows, but no index until one is registered.
+          (ok sum 1814 (rc/inspect-dir m (append (names fs) (list nm)) 64))
+          (is 1815 (rc/inspectsummary-obsolete-files sum) (names (listed m nil fs)))
+          (let o (open-files man fs nm (bytes-at 8 c) t (fx+ id 3)))
+          (is 1816 (run-code o) 0 1817 (hits o) (no-index))
+          (is 1818 (sc/mv-as-bool-tag (item 0 (run-body (step (get-op 1 1) o)))) 0
+              1819 (sc/mv-as-bool-tag (item 0 (run-body (step (get-op 1 2) o)))) 1)
+          (is 1820 (hits (step (index-op) o)) want)
+          (run (rounds-code (cdr rs) (fx+ id 1) (fx+ cut 1) defs fs d))))))
+
+  ;; Open a database with 2 rows and listed search segments at cut 2, and run the rounds.
+  (def- moved-cut-code ((defs bool)) -> i64
+    (let* ((f (search-fix)) (rows (list (put-doc 1 "quantum alpha engine" 50) (put-doc 2 "quantum beta mobile" 90)))
+           (r (open-files (ro/files-man f) (ro/files-segs f) "log-2.adml" (ro/files-log f) defs 3)))
+      (steps
+        (is 1830 (hits r) (if defs (fresh-hits rows) (no-index)))
+        (run (rounds-code (rounds) 2 3 defs (ro/files-segs f) r)))))
+
+  ;; A checkpoint at the same cut keeps the search segments, and an open accepts them.
+  (def- same-cut-code () -> i64
+    (let* ((f (search-fix))
+           (r (open-files (ro/files-man f) (ro/files-segs f) "log-2.adml" (ro/files-log f) t 3)))
+      (steps
+        (let c (step (ckpt-op 2) r))
+        (is 1841 (run-code c) 0)
+        (let m (ro/dec-man "same" (bytes-at 4 c)))
+        (is 1842 (sg/manifest-cut-lsn m) 2)
+        (let fs (append (ro/files-segs f) (list (cons "seg-2-0.adms" (bytes-at 1 c)))))
+        (ok n 1843 (rc/verify-segments m (by-name fs (map))))
+        (is 1844 (names (listed m nil fs)) (list "seg-1-0.adms"))
+        (let p (script (publish-ops 4) c))
+        (is 1845 (obsolete-bytes p) (len (or (get (by-name fs (map)) "seg-1-0.adms") "")) 1846 (hits p) (hits r)))))
+
+  ;; Group 18: the manifest of every checkpoint opens again, search never finds a deleted row, and the
+  ;; storage ledger counts only files that the host is told to delete.
+  (def g18-checkpoint-over-listed-segs () -> i64
+    (steps (run (moved-cut-code t)) (run (moved-cut-code nil)) (run (same-cut-code))))
 )

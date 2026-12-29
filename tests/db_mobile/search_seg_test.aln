@@ -3,6 +3,7 @@
 ;;; Group 2: Zero-copy in-place SearchSegView lookups (pk->ord, doc-at, term, prefix-range, postings, pref12).
 ;;; Group 3: ADMD v1 deletion bitmaps, per-term adjustments, attach, live-df, and 0/partial/all deletes.
 ;;; Group 4: Bit-exact checkpoint + reopen parity against live SearchIndex (incl. depleted top-200, cache, merge).
+;;; Group 18: row checkpoints of a database whose manifest lists search segments.
 ;;; Group 5: Hostile/adversarial post-CRC negative matrix covering every structural guard in ADMF, ADMD, & reopen.
 ;;; Group 6: Multi-block wasm32 scale stress (600 docs, >200 top200 cap + depletion, reopen, merge, determinism).
 ;;; Groups 7 to 16: regressions, open-view and encoder parity, the Lean fixture, and posting slices.
@@ -20,6 +21,7 @@
 (def main () -> i64
   (run-groups
     (list g1-admf-roundtrip-and-adms g2-zero-copy-inplace-view g3-admd-deletes-and-attach g4-reopen-bit-exact-oracle
+          g18-checkpoint-over-listed-segs
           g5a-hostile-admf g5b-hostile-admd-and-reopen g6-wasm32-scale-stress g7-round2-regressions
           g8-open-view-and-compact-encode-parity g9-hostile-view-and-multiblock-m3 g10-search-seg-err-reexports
           g11-lean-admf-fixture-parity g12-m5-fast-reopen-and-prefix g13-wasm-stack-safety g14-forged-struct-bounds

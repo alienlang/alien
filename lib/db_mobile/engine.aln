@@ -1347,7 +1347,8 @@
       (let* ((sbytes (len seg-b)) (scrc (bytes-u32-at seg-b (fx- sbytes (sg/ADMS-TRAILER-BYTES))))
              (sname (sl/dbm-cat3 "seg-" (cd/u60-to-dec ckpt-id) "-0.adms"))
              (new-se (sg/make-segentry (sg/SEG-KIND-ROWS) sname sbytes scrc cut 0 0)))
-        (bind (gen-segs obs-segs obs-seg-bytes) (rc/split-replaced-segs (engine-listed-segs eng) nil nil 0)
+        (bind (gen-segs obs-segs obs-seg-bytes)
+              (rc/split-replaced-segs (engine-listed-segs eng) (not (fx= cut (engine-cut-lsn eng))) nil nil 0)
           (let* ((new-segs (rc/append-seg-end gen-segs new-se nil))
                  (new-vers (sg/seg-vers-update-for-segs new-segs (engine-listed-seg-vers eng) sname eff-fmt))
                  (new-ff (sg/compute-feat-flags new-segs new-vers)))
@@ -1384,7 +1385,6 @@
   ;; Phase 1 of checkpoint using Engine.seg-format (backwards-compatible 3-arg entrypoint).
   (def eng-ckpt-start ((eng Engine) (ckpt-id i64) (free-bytes i64)) -> (res/Result CkptStartResult EngErr)
     (vv/vblkresult-val (ckpt-v2-w eng ckpt-id free-bytes 0 0 "")))
-
   ;; Phase 2 of checkpoint: shell reports the checkpoint segment file settled on disk.
   (def eng-ckpt-seg-written ((eng Engine)) -> (res/Result Engine EngErr)
     (if (engine-poisoned eng) (eng-err (EngPoisoned))
