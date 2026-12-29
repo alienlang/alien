@@ -6,6 +6,11 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- **Plugin and WASAPI teardown with a late callback:** When a stop timed out, `destroy` of the CLAP adapter and of the WASAPI shim
+  freed the retired context even if its callback was still inside, and the CLAP adapter with it. The callback then read freed
+  memory. The slab and the sample buffers were never freed. Now destroy frees each idle retired context with its buffers, and
+  keeps one that is still in use, along with the CLAP adapter. That is a deliberate leak of at most one context for each stop that
+  timed out. The WASAPI shim keeps such a context on `retired_list`, and a second destroy frees it once the callback has returned.
 - **AlienWeb DST stress test takes its FD baseline after the reactor is open:** `dst_stress_20seed_test` failed with
   `alnr-no-fd-leak ... base=4 now=6`. No socket leaked: the two descriptors were the epoll and eventfd that the ACR reactor
   opens when an actor first waits on a socket, and keeps until exit. The warm-up never waited, so its baseline missed them. It now

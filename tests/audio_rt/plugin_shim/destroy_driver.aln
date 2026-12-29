@@ -1,0 +1,216 @@
+;;; tests/audio_rt/plugin_shim/destroy_driver.aln -- Teardown of the CLAP adapter and the WASAPI shim while an audio pthread
+;;; is still inside process(). The stop timeout is 1 ns, so a stop can't wait for a parked thread.
+;;; `plugin_destroy_test.aln` links this program with the real C shims, live or with a planted fault. The ledger in
+;;; destroy_bridge.aln counts every block a shim owns, and AddressSanitizer, LeakSanitizer and ThreadSanitizer check the
+;;; accesses. Usage: `<bin> strict|sanitize <rounds> all|late`, where late runs only the late return. A strict run stops at the first mismatch with exit code 1, before
+;;; the thread can touch freed memory. A sanitize run goes on, so that the sanitizer gets to see it.
+
+(extern-c c-calloc "calloc" ((n u64) (size u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
+(extern-c c-exit "exit" ((rc i32)) -> void)
+(extern-c c-yield "sched_yield" () -> i32)
+(extern-c st-rel "ab_st32_rel" ((p c-ptr) (v i64)) -> i64)
+(extern-c plugin-create "adsp_clap_plugin_create" ((vt c-ptr) (desc c-ptr) (cd c-ptr) (host c-ptr) (timeout u64)) -> c-ptr)
+(extern-c shim-init "adsp_wasapi_init"
+  ((sh c-ptr) (vt c-ptr) (rc c-ptr) (rr c-ptr) (cc c-ptr) (cr c-ptr) (mode u32) (validity u32) (timeout u64)) -> i32)
+(extern-c shim-start "adsp_wasapi_start" ((sh c-ptr) (rate u32)) -> i32)
+(extern-c shim-stop "adsp_wasapi_stop" ((sh c-ptr)) -> i32)
+(extern-c shim-destroy "adsp_wasapi_destroy" ((sh c-ptr)) -> void)
+(extern-c sd-open "sd_open" ((strict i32)) -> c-ptr)
+(extern-c sd-close "sd_close" () -> void)
+(extern-c sd-reset "sd_reset" () -> void)
+(extern-c sd-live "sd_live" () -> i32)
+(extern-c sd-bad "sd_bad" () -> i32)
+(extern-c sd-slab-live "sd_slab_live" ((i i32)) -> i32)
+(extern-c sd-slot "sd_slot" ((i i32) (kind i32) (target c-ptr) (hold i32)) -> c-ptr)
+(extern-c sd-period "sd_period" ((r c-ptr)) -> i32)
+(extern-c sd-spawn "sd_spawn" ((r c-ptr)) -> i32)
+(extern-c sd-join "sd_join" ((r c-ptr)) -> i32)
+(extern-c sd-wait-parked "sd_wait_parked" ((r c-ptr)) -> i32)
+(extern-c sd-wait-done "sd_wait_done" ((r c-ptr)) -> i32)
+
+;; One shim under test: kind (0 CLAP, 1 WASAPI), the plugin or shim, the bridge block and the strict flag.
+(type Rig (vec int))
+(def- kind ((g Rig)) -> i64 (if (= (at g 0) 0) 0 1))
+(def- target ((g Rig)) -> int (at g 1))
+(def- clap? ((g Rig)) -> bool (= (at g 0) 0))
+
+;; Blocks behind one activation with its buffers: CLAP has a context, a slab and two scratch blocks, WASAPI a context, a
+;; slab and one sample block. The CLAP adapter is one more block. The WASAPI shim belongs to its caller.
+(def- parts ((g Rig)) -> i64 (if (clap? g) 4 3))
+(def- owner ((g Rig)) -> i64 (if (clap? g) 1 0))
+
+;; Report a mismatch. A strict run ends here, a sanitize run carries the count on.
+(def- chk ((g Rig) (ok bool) (what str)) -> i64 (!io !ffi)
+  (if ok 0
+    (progn (print-err (cat "MISMATCH " (if (clap? g) "clap " "wasapi ") what))
+           (if (= (at g 3) 1) (c-exit 1)) 1)))
+
+;; Check how many blocks are live, and that none was freed twice.
+(def- expect-live ((g Rig) (want i64) (what str)) -> i64 (!io !ffi)
+  (let ((live (sd-live)) (bad (sd-bad)))
+    (chk g (and (fx= live want) (fx= bad 0))
+         (cat what ": want " (str want) " live blocks, got " (str live) " and " (str bad) " bad frees"))))
+
+;; Create the shim with a 1 ns timeout. The WASAPI struct is a heap block of its own, as an owner would have it.
+(def- make ((block int) (k i64) (strict i64)) -> Rig !ffi
+  (if (fx= k 0) (vec 0 (plugin-create (+ block 64) (+ block 320) (+ block 384) 0 1) block strict)
+    (let ((sh (c-calloc 1 304)))
+      (shim-init sh (+ block 64) (+ block 272) (+ block 288) 0 0 1 0 1)
+      (vec 1 sh block strict))))
+
+(def- start ((g Rig)) -> bool !ffi
+  (let ((p (target g)))
+    (if (clap? g) (call-c-fn (c-fn (c-ptr f64 u32 u32) -> bool) (ffi-read-ptr p 32) p 48000.0 1 64)
+      (fx= (shim-start p 48000) 1))))
+
+;; Stop, and say whether the shim reported that the callback had left. CLAP has no way to tell, so it always agrees.
+(def- stop ((g Rig) (idle bool)) -> bool !ffi
+  (let ((p (target g)))
+    (if (clap? g) (progn (call-c-fn (c-fn (c-ptr) -> void) (ffi-read-ptr p 40) p) t)
+      (fx= (shim-stop p) (if idle 1 0)))))
+(def- destroy ((g Rig)) -> i64 !ffi
+  (let ((p (target g)))
+    (if (clap? g) (call-c-fn (c-fn (c-ptr) -> void) (ffi-read-ptr p 24) p) (shim-destroy p)) 0))
+
+;; Whether the WASAPI shim tells its owner that a context is still in use (`retired_list` at 296).
+(def- held? ((g Rig) (want bool)) -> bool !ffi
+  (or (clap? g) (equal want (not (= (ffi-read-ptr (target g) 296) 0)))))
+
+;; What a finished teardown leaves: no block, no bad free, and a WASAPI struct its owner may free.
+(def- finish ((g Rig) (what str)) -> i64 (!io !ffi)
+  (let ((e (fx+ (expect-live g 0 what) (chk g (held? g nil) (cat what ": nothing retired")))))
+    (if (not (clap? g)) (c-free (target g)))
+    (sd-reset) e))
+
+;; Start slot `i` and park its audio thread inside the kernel.
+(def- enter ((g Rig) (i i64)) -> int (!io !ffi)
+  (let ((r (sd-slot i (kind g) (target g) 1)))
+    (st-rel (+ r 24) 1)
+    (chk g (start g) "start") (chk g (fx= (sd-spawn r) 0) "pthread_create")
+    (chk g (fx= (sd-wait-parked r) 1) "thread parks in the kernel")
+    r))
+
+;; Join slot `i`, whose period must have succeeded with both chunks of its own slab in the output.
+(def- join ((g Rig) (r int) (i i64)) -> i64 (!io !ffi)
+  (let ((joined (sd-join r)) (b (fx* 100 i)) (sample (lambda ((n i64)) -> f64 (ffi-read-f32 r (fx+ 1024 (fx* 4 n))))))
+    (fx+ (chk g (and (fx= joined 0) (fx= (ffi-read-i32 r 12) (if (clap? g) 1 0))) "late period status")
+         (chk g (and (f64= (sample 0) (f64 b)) (f64= (sample 63) (f64 (fx+ b 63)))
+                     (f64= (sample 64) (f64 b)) (f64= (sample 127) (f64 (fx+ b 63)))) "late period samples"))))
+
+;; The stop times out, the callback returns, then destroy runs. The thread isn't joined first, so only the gate orders its
+;; last access before the frees.
+(def- late-return ((g Rig)) -> i64 (!io !ffi)
+  (let* ((r (enter g 0)) (all (fx+ (owner g) (parts g)))
+         (e1 (chk g (stop g nil) "stop times out")) (e2 (expect-live g all "stop with a callback inside")))
+    (st-rel (+ r 4) 1) (sd-wait-done r)
+    (let ((e3 (expect-live g all "late return"))) (destroy g)
+      (let ((e4 (expect-live g 0 "destroy after a late return")) (e5 (join g r 0)))
+        (fx+ (fx+ (fx+ e1 e2) (fx+ e3 e4)) (fx+ e5 (finish g "late return")))))))
+
+;; Destroy runs with the callback still inside, on its own or after a stop that timed out. Everything the callback uses has
+;; to stay, the CLAP adapter too, until it returns. No CLAP host may call destroy again, but here it finds the kept adapter.
+(def- inside ((g Rig) (stop-first bool)) -> i64 (!io !ffi)
+  (let* ((r (enter g 0)) (all (fx+ (owner g) (parts g))) (e1 (if stop-first (chk g (stop g nil) "stop times out") 0)))
+    (destroy g)
+    (let ((e2 (fx+ (expect-live g all "destroy with a callback inside") (chk g (held? g t) "busy context stays listed"))))
+      (st-rel (+ r 4) 1)
+      (let* ((e3 (join g r 0)) (e4 (expect-live g all "return after destroy")))
+        (destroy g)
+        (fx+ (fx+ e1 e2) (fx+ (fx+ e3 e4) (finish g "second destroy")))))))
+
+;; Retire slot `i` after a clean period, which leaves only its context.
+(def- retire-clean ((g Rig) (i i64)) -> i64 (!io !ffi)
+  (let ((r (sd-slot i (kind g) (target g) 0)))
+    (fx+ (chk g (start g) "start between threads")
+         (fx+ (chk g (fx= (sd-period r) (if (clap? g) 1 0)) "clean period") (chk g (stop g t) "clean stop")))))
+
+;; Retire slot `i` through a timeout and a late return, which leaves its context and its buffers.
+(def- retire-late ((g Rig) (i i64)) -> i64 (!io !ffi)
+  (let* ((r (enter g i)) (e (chk g (stop g nil) "stop times out")))
+    (st-rel (+ r 4) 1)
+    (fx+ e (join g r i))))
+
+;; A busy context in the middle of the retired list, with a clean and a late one on each side. Destroy takes the four idle
+;; ones and leaves exactly the busy one.
+(def- flanked ((g Rig)) -> i64 (!io !ffi)
+  (let* ((e1 (fx+ (retire-clean g 0) (retire-late g 1))) (r (enter g 2)) (e2 (chk g (stop g nil) "stop times out"))
+         (e3 (fx+ (retire-late g 3) (retire-clean g 4)))
+         (e4 (expect-live g (fx+ (owner g) (fx+ 2 (fx* 3 (parts g)))) "five retired contexts")))
+    (destroy g)
+    (let ((e5 (fx+ (expect-live g (fx+ (owner g) (parts g)) "destroy around a busy context")
+                   (chk g (and (fx= (sd-slab-live 2) 1) (fx= (sd-slab-live 1) 0) (fx= (sd-slab-live 3) 0)) "only the busy slab stays"))))
+      (st-rel (+ r 4) 1)
+      (let ((e6 (join g r 2)))
+        (destroy g)
+        (fx+ (fx+ (fx+ e1 e2) (fx+ e3 e4)) (fx+ (fx+ e5 e6) (finish g "busy context after its return")))))))
+
+;; Whether exactly the listed slots of the five still have their slab.
+(def- slabs? ((want (list i64)) (i i64)) -> bool !ffi
+  (or (fx= i 5) (and (fx= (sd-slab-live i) (if (null (member i want)) 0 1)) (slabs? want (fx+ i 1)))))
+
+;; Two busy contexts, each between idle ones: idle, busy, idle, busy, idle. The first destroy takes the three idle ones. The
+;; older callback returns first, so the second destroy has to pass the newer busy context to reach it.
+(def- two-busy ((g Rig)) -> i64 (!io !ffi)
+  (let* ((e0 (retire-late g 0)) (r1 (enter g 1)) (e1 (chk g (stop g nil) "first stop times out")) (e2 (retire-late g 2))
+         (r3 (enter g 3)) (e3 (chk g (stop g nil) "second stop times out")) (e4 (retire-late g 4))
+         (e5 (expect-live g (fx+ (owner g) (fx* 5 (parts g))) "two busy contexts between idle ones"))
+         (left (lambda ((want (list i64)) (what str)) -> i64
+                 (destroy g)
+                 (fx+ (expect-live g (fx+ (owner g) (fx* (len want) (parts g))) what)
+                      (chk g (and (slabs? want 0) (held? g t)) (cat what ": only the busy slabs stay")))))
+         (e6 (left (list 1 3) "destroy around two busy contexts")))
+    (st-rel (+ r1 4) 1)
+    (let* ((e7 (join g r1 1)) (e8 (left (list 3) "destroy after the older return")))
+      (st-rel (+ r3 4) 1)
+      (let ((e9 (join g r3 3)))
+        (destroy g)
+        (fx+ (fx+ (fx+ (fx+ e0 e1) (fx+ e2 e3)) (fx+ (fx+ e4 e5) (fx+ e6 e7)))
+             (fx+ (fx+ e8 e9) (finish g "two busy contexts after their return")))))))
+
+;; Restart under a thread that never pauses, so each stop finds it inside or not by chance. The thread is joined before
+;; destroy, as a host has to: its last call may have been turned away at a closed gate, and the gate orders only calls it let in.
+(def- restarts ((g Rig) (n i64)) -> i64 (!io !ffi)
+  (if (fx= n 0) 0
+    (let ((e (chk g (start g) "restart")))
+      (yields n)
+      (if (clap? g) (stop g t) (shim-stop (target g)))
+      (fx+ e (restarts g (fx- n 1))))))
+(def- yields ((n i64)) -> i64 !ffi (if (fx= n 0) 0 (progn (c-yield) (yields (fx- n 1)))))
+(def- churn ((g Rig)) -> i64 (!io !ffi)
+  (let* ((r (sd-slot 0 (kind g) (target g) 2)) (e1 (chk g (fx= (sd-spawn r) 0) "pthread_create")) (e2 (restarts g 12)))
+    (st-rel (+ r 24) 1)
+    (let ((e3 (chk g (fx= (sd-join r) 0) "join")))
+      (destroy g)
+      (fx+ (fx+ e1 e2) (fx+ e3 (finish g "destroy after restarts"))))))
+
+;; Destroy with an idle active context, after a clean retired one, and with nothing started.
+(def- idle ((g Rig)) -> i64 (!io !ffi)
+  (let ((e (retire-clean g 0)))
+    (sd-slot 1 (kind g) (target g) 0) (chk g (start g) "start again") (destroy g)
+    (fx+ e (finish g "idle destroy"))))
+(def- unused ((g Rig)) -> i64 (!io !ffi) (destroy g) (finish g "unused destroy"))
+
+;; Every case on shim kind `k`.
+(def- cases ((c int) (k i64) (strict i64) (late-only bool)) -> i64 (!io !ffi)
+  (let* ((new (lambda () -> Rig (make c k strict))) (late (late-return (new))))
+    (if late-only late
+      (fx+ (fx+ (fx+ late (inside (new) nil)) (fx+ (inside (new) t) (fx+ (flanked (new)) (two-busy (new)))))
+           (fx+ (churn (new)) (fx+ (idle (new)) (unused (new))))))))
+
+;; Repeat every case on both shims, adding up the mismatches.
+(def- rounds ((c int) (strict i64) (late bool) (n i64) (acc i64)) -> i64 (!io !ffi)
+  (if (fx= n 0) acc (rounds c strict late (fx- n 1) (fx+ acc (fx+ (cases c 0 strict late) (cases c 1 strict late))))))
+
+;; The number a digit string spells.
+(def- number ((s str) (i i64) (acc i64)) -> i64
+  (if (fx= i (len s)) acc (number s (fx+ i 1) (fx+ (fx* acc 10) (fx- (byte s i) 48)))))
+
+;; Entry point. The last line shows that no case was cut short.
+(def main () -> i64 (!io !ffi)
+  (let* ((av (sys-argv)) (strict (if (equal (nth 1 av) "strict") 1 0)) (n (number (nth 2 av) 0 0)) (c (sd-open strict)))
+    (if (= c 0) (progn (print-err "destroy_driver: out of memory") 2)
+      (let ((bad (rounds c strict (equal (nth 3 av) "late") n 0)))
+        (sd-close)
+        (print (cat "destroy cases passed: " (str n) " rounds, " (str bad) " mismatches"))
+        (if (fx= bad 0) 0 1)))))

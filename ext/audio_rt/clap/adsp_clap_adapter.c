@@ -205,8 +205,14 @@ static void adsp_clap_deactivate(const clap_plugin_t *plugin) {
 }
 static void adsp_clap_destroy(const clap_plugin_t *plugin) {
   struct adsp_clap_adapter *ad = adsp_ad(plugin); if (!ad) return; adsp_clap_deactivate(plugin);
-  for (struct adsp_active_ctx *r = ad->retired_list, *nxt; r; r = nxt) { nxt = r->retired_next; free(r); }
-  free(ad);
+  for (struct adsp_active_ctx **link = &ad->retired_list, *r; (r = *link) != NULL;) {
+    /* No wait, but an acquire that pairs with the callback's exit. A clean stop has freed the buffers before. */
+    if (!adsp_gate_close_and_wait(&r->gate, 0u)) { link = &r->retired_next; continue; }
+    *link = r->retired_next; adsp_ctx_release(r); free(r);
+  }
+  /* A callback that outlived its stop still uses its context, slab and scratch, and this adapter. Leak them on purpose, at
+   * most one context per timed-out stop: a free would be a use-after-free, and more waiting could hang the host. */
+  if (!ad->retired_list) free(ad);
 }
 static int adsp_alloc_scratch(float **mem, float **ptrs, uint32_t ch, uint32_t max_frames) {
   if (ch == 0u) return 1;
