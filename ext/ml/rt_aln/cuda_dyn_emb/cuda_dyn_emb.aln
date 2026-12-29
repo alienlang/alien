@@ -225,18 +225,19 @@
                            (drv/reply-ok (drv/replace-table s0 h next) (drv/reply-driver g) "") g)))))
           (t (fail s0 d0 "ERR_PARSE" "unknown DYN_EMB verb")))))))
 
-  ;; Check the table handle before parsing any remaining arguments. A valid
-  ;; foreign or stale table capability never reaches a tensor request or CUDA.
+  ;; dispatch! checks arity, then parses every token, then resolves the table handle,
+  ;; then checks the reply capacity. This is the order of C rt_dyn_emb_exec for every
+  ;; verb except CREATE: C checks the CREATE reply capacity before it parses the CREATE
+  ;; arguments, so a CREATE with an argument that does not parse and a reply buffer below
+  ;; 192 bytes returns ERR_RANGE in C and ERR_PARSE here.
   (def- (parse-dispatch! d !e :where (drv/Driver d !e))
       ((s0 drv/Session) (owner int) (d0 d) (verb w/Verb) (tokens (list str)) (reply-cap int)) -> (drv/Reply d) !e
-    (let* ((tag (w/verb-tag verb)) (create (eq tag 'create)) (h (if create nil (w/parse-u64 (car tokens))))
-           (tab (if (null h) nil (drv/find-table s0 h))))
+    (let* ((tag (w/verb-tag verb)) (create (eq tag 'create)) (a (w/parse-args (w/verb-kinds verb) tokens nil)))
       (cond
-        ((and (not create) (null h)) (fail s0 d0 "ERR_PARSE" (w/verb-bad verb)))
-        ((and (not create) (null tab)) (fail s0 d0 "ERR_STALE_HANDLE" "stale DYN_EMB handle"))
-        (t (let ((a (w/parse-args (w/verb-kinds verb) tokens nil)))
+        ((null a) (fail s0 d0 "ERR_PARSE" (w/verb-bad verb)))
+        (t (let* ((h (if create nil (at a 0))) (tab (if create nil (drv/find-table s0 h))))
              (cond
-               ((null a) (fail s0 d0 "ERR_PARSE" (w/verb-bad verb)))
+               ((and (not create) (null tab)) (fail s0 d0 "ERR_STALE_HANDLE" "stale DYN_EMB handle"))
                ((< reply-cap 192) (fail s0 d0 "ERR_RANGE" "DYN_EMB reply buffer too small"))
                (t (execute! s0 owner d0 tag a tab))))))))
 

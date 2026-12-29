@@ -114,6 +114,10 @@
       (check "stale handle error frame" (equal (d/reply-value dead) "ERR 3 0 ERR_STALE_HANDLE stale DYN_EMB handle\n"))
       (check "stale handle never aliases recreated slot" (not (= (parse-h h) (value-h (create (d/reply-session free) "2" "1" "f32" "lru" "0" "0")))))
       (check "reply buffer requires legacy 192 bytes" (equal (msg (rt/dispatch! s1 (owner) m "DYN_EMB_STATS" (list h) 191)) "DYN_EMB reply buffer too small"))
+      (check "reply capacity 192 and 193 accepted" (and (null (d/reply-error (rt/dispatch! s1 (owner) m "DYN_EMB_STATS" (list h) 192)))
+        (null (d/reply-error (rt/dispatch! s1 (owner) m "DYN_EMB_STATS" (list h) 193)))))
+      (check "stale and parse precede reply capacity" (and (equal (code (rt/dispatch! s1 (owner) m "DYN_EMB_STATS" (list "1") 191)) "ERR_STALE_HANDLE")
+        (equal (code (rt/dispatch! s1 (owner) m "DYN_EMB_LOOKUP" (list h "bad" "bad" "bad" "bad") 191)) "ERR_PARSE")))
       (check "arity precedes stale resolution" (equal (msg (op s1 "DYN_EMB_STATS" '("0" "1"))) "DYN_EMB_STATS expects 1 handle"))
       (check "foreign and unknown dynamic verb differ" (and (null (d/reply-value (rt/request! s1 (owner) m "V1 5 PING")))
         (equal (d/reply-value (rt/request! s1 (owner) m "V1 5 DYN_EMB_UNKNOWN")) "ERR 5 0 ERR_PARSE unknown DYN_EMB verb\n")))
@@ -127,9 +131,17 @@
         (f64= (float! (w/parse-f64 "0x1.aP-4")) 0.1015625) (f64= (float! (w/parse-f64 "0x1p-1074")) (bits->f64 1))
         (null (w/parse-f64 "0x1p-1075")) (null (w/parse-f64 "1e")) (null (w/parse-f64 "1e400"))
         (not (null (w/parse-f64 "NaN(tag_1)")))))
+      (check "float 18 byte hex float tokens convert" (and (f64= (float! (w/parse-f64 "0x1p00000000000000")) 1.0)
+        (= (f64->bits (float! (w/parse-f64 "0x1.47ae147ae14p-7"))) 4576918229304087552)))
+      (check "float special words and token signs" (and (null (w/parse-f64 "ixx")) (null (w/parse-f64 "infinityx"))
+        (null (w/parse-f64 "nan[1)")) (null (w/parse-f64 "nan(1)x")) (not (null (w/parse-f64 "nan(ABC)")))
+        (= (f64->bits (float! (w/parse-f64 "-0"))) 9223372036854775808)
+        (null (w/parse-f64 (cat "1" (bytes-byte 0))))))
       (check "create validation precedence" (and (equal (msg (op s0 "DYN_EMB_CREATE" '("1" "1" "bad" "bad" "0" "0"))) "bad DYN_EMB_CREATE args")
         (equal (msg (op s0 "DYN_EMB_CREATE" '("1" "1" "f32" "bad" "0" "0"))) "DYN_EMB_CREATE evict_policy must be lru or lfu")
-        (equal (code (op s0 "DYN_EMB_CREATE" '("1" "1" "f64" "lru" "0" "0"))) "ERR_INVALID_ARG"))))))
+        (equal (code (op s0 "DYN_EMB_CREATE" '("1" "1" "f64" "lru" "0" "0"))) "ERR_INVALID_ARG")
+        (equal (code (op s0 "DYN_EMB_CREATE" '("1" "1" "f32" "lru" "0x7ff0000000000001" "0"))) "ERR_INVALID_ARG")
+        (equal (code (op s0 "DYN_EMB_CREATE" '("1" "1" "f32" "lru" "nan(18446744073709551616)" "0"))) "ERR_INVALID_ARG"))))))
 
 ;; Independently calculated Philox golden words, using high key and seed bits.
 (def- test-philox () -> bool !io
@@ -266,8 +278,16 @@
         (= (d/reply-status poison-r) 700) (silent? poison-r)))
       (check "session ids monotone and packed into table handle" (and (= (+ (d/session-id s0) 1) (d/session-id s1))
         (= (/ h 4398046511104) (d/session-id s0)) (= (/ other 4398046511104) (d/session-id s1)) (not (= h other))))
-      (check "foreign table handle before remaining parse" (and (equal (code cross) "ERR_STALE_HANDLE") (silent? cross)))
-      (check "zero wire handle refused without probing CUDA" (and (equal (code zero) "ERR_STALE_HANDLE") (silent? zero)))
+      ;; C rt_dyn_emb_exec parses every token before resolving the table handle,
+      ;; so a bad tensor token returns ERR_PARSE even for a foreign table.
+      (check "foreign table handle is parsed before remaining args (C ground truth)" (and (equal (code cross) "ERR_PARSE") (silent? cross)))
+      (check "zero wire handle is parsed before remaining args without probing CUDA" (and (equal (code zero) "ERR_PARSE") (silent? zero)))
+      ;; Bad tokens parse first even on a foreign handle, but valid tokens on a
+      ;; foreign table must still refuse as stale, never as another session.
+      (check "foreign table handle with valid tokens is stale" (and (equal (code (op (d/reply-session y) "DYN_EMB_STATS" (list (str h)))) "ERR_STALE_HANDLE")
+        (equal (msg (op (d/reply-session y) "DYN_EMB_LOOKUP" (list (str h) "1" "1" "0" "0"))) "stale DYN_EMB handle")
+        (equal (code (op (d/reply-session x) "DYN_EMB_STATS" (list (str other)))) "ERR_STALE_HANDLE")
+        (equal (code (op (d/reply-session x) "DYN_EMB_STATS" '("0"))) "ERR_STALE_HANDLE")))
       (check "cross-session tensor with same slot is stale without driver calls"
         (let ((tr (d/read-tensor! (car dev1) (owner) m (cdr dev0))))
           (and (not (= (cdr dev0) (cdr dev1))) (equal (code tr) "ERR_STALE_HANDLE") (silent? tr)))))))
@@ -421,7 +441,7 @@
   (if (= (mod (tde/hash64 start) cap) target) start (key-at-bucket (+ start 1) cap target)))
 
 ;; M1: >4M sessions & handles never exhaust the process/session; wrap preserves valid lookup.
-;; M2: kills all 7 Claude R2 mutants:
+;; M2: kills all 7 oracle mutants:
 ;;   (1) no wrap in next-tensor-seq, (2) no wrap in next-table-seq,
 ;;   (3) no full-handle compare in find-tensor, (4) no full-handle compare in table-entry,
 ;;   (5) counter not stored in install-tensor, (6) shift-hole always moves,

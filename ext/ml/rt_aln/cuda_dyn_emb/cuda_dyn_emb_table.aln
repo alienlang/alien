@@ -64,10 +64,12 @@
   (def weight-value ((bits int) (dt int)) -> f64
     (f32-bits->f64 (lane (if (= dt 8) (* bits 65536) bits))))
 
-  ;; Ordered finite values can be narrowed to the configured float range.
+  ;; Finiteness is tested on raw bits only: comparing a nonfinite (possibly
+  ;; signaling NaN) with floating point ops would raise FE_INVALID under armed
+  ;; traps, so no float op may touch x before the exponent mask decides.
   (def finite? ((x f64)) -> bool (u64< (u64-and (f64->bits x) 9223372036854775807) 9218868437227405312))
   (def nonnegative-f32? ((x f64)) -> bool
-    (and (not (f64< x 0.0)) (not (f64> x 3.4028234663852886e38)) (finite? x)))
+    (and (finite? x) (not (f64< x 0.0)) (not (f64> x 3.4028234663852886e38))))
 
   ;; Optimizer state belongs to the row, and is reset on replacement and import.
   (struct Row (key int) (weights (vec int)) (acc f64) (m f32-vec) (v f32-vec)
