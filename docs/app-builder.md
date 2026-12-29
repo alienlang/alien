@@ -149,7 +149,7 @@ See the **[Verified Privacy Guide](privacy.md)** for full details and honest sco
        "(query :from photos :select ((count *) (sum likes-count)))")
      ```
    - **Admin Global Rollups (`mvc-dw-query-admin-aql`)**: gated by trusted `MvcWhConfig.admin-analytics-role` plus the live erased/consent deny fence.
-   - **Durable HTAP Actor (`mvc-dw-durable-start`)**: verifies `.mvc_dw_projection.sha256` on startup (failing closed on missing or mismatched metadata) and fails closed with `dw-drain-pending` while erasure/consent cleanup intents are pending.
+   - **Durable HTAP Actor (`mvc-dw-durable-start`)**: verifies `.mvc_dw_projection.sha256` on startup (failing closed on missing or mismatched metadata) and fails closed with `dw-drain-pending` while erasure/consent cleanup intents are pending. The files follow the snapshot that you pass, so always pass the current one. After a refused push, send the same change again or start the table again ([details](dw.md)).
    - **SQL Export Rendering Only (`mvc-dw-export-sql`)**: renders parameterized PostgreSQL/DuckDB/SQLite strings via `dw.sql_render` for external BI exports (AlienDB and AlienDW execute AQL only).
 
 ---

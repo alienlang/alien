@@ -85,6 +85,9 @@
     (HtapGetStatsT (tok-ns i64) (tok-rnd str) (reply (pid HtapRpcReply)))
     (HtapStopT (tok-ns i64) (tok-rnd str) (reply (pid HtapRpcReply))))
 
+  ;; A transaction that the actor refused, and why.
+  (struct HtapRefused (tx dwb/DwCdcTx) (why str))
+
   ;; Internal mutable actor state threaded tail-recursively across message turns.
   (struct HtapDurableSt
     (warehouse-dir str)
@@ -96,7 +99,8 @@
     (pending-txs i64)
     (flush-every i64)
     (total-flushes i64)
-    (last-ingest-ns i64))
+    (last-ingest-ns i64)
+    (refused (? HtapRefused)))
 
   ;; Join directory and child path.
   (def- pjoin ((a str) (b str)) -> str (cat a "/" b))
@@ -132,7 +136,7 @@
                           (htapdurablest-warehouse-dir dst) tdir v1 src-id inc-id new-ver
                           0 (htapdurablest-flush-every dst)
                           (fx+ (htapdurablest-total-flushes dst) 1)
-                          (htapdurablest-last-ingest-ns dst))))
+                          (htapdurablest-last-ingest-ns dst) nil)))
                ((res/Err e)
                 ;; Reconcile post-rename failure (e.g. fsync-dir error after v_{N+1} landed on disk):
                 ;; if head is now prev_v + 1 with matching (src-id, inc-id, ltx), adopt it cleanly!
@@ -146,7 +150,7 @@
                                (htapdurablest-warehouse-dir dst) tdir v1 src-id inc-id
                                (f/dwmanifest-version hm) 0 (htapdurablest-flush-every dst)
                                (fx+ (htapdurablest-total-flushes dst) 1)
-                               (htapdurablest-last-ingest-ns dst)))
+                               (htapdurablest-last-ingest-ns dst) nil))
                      (res/Err (err-str e))))
                   ((res/Err _) (res/Err (err-str e))))))))))))
 
@@ -154,12 +158,35 @@
   ;; 3. Tail-Recursive Actor Event Loop
   ;; ---------------------------------------------------------------------------
 
-  ;; Process one HtapPushTx command, ignoring idempotent duplicates and rolling back on auto-flush failure.
+  ;; What every call answers while a refused transaction is missing in dst, or nil. A caller could take the next good answer as proof
+  ;; that the change arrived, and AlienMVC would give its number to the next transaction.
+  (def- refusal ((dst HtapDurableSt)) -> (? str)
+    (let ((r (htapdurablest-refused dst)))
+      (if (null r) nil
+        (cat "transaction " (str (dwb/dwcdctx-tx-id (htaprefused-tx r))) " was refused and is missing: " (htaprefused-why r)
+             ". Send it again, or start the table again from the database"))))
+
+  ;; dst with the refused transaction tx.
+  (def- with-refused ((dst HtapDurableSt) (tx dwb/DwCdcTx) (why str)) -> HtapDurableSt
+    (make-htapdurablest (htapdurablest-warehouse-dir dst) (htapdurablest-tdir dst) (htapdurablest-view dst) (htapdurablest-source-id dst)
+                        (htapdurablest-incarnation dst) (htapdurablest-manifest-ver dst) (htapdurablest-pending-txs dst) (htapdurablest-flush-every dst)
+                        (htapdurablest-total-flushes dst) (htapdurablest-last-ingest-ns dst) (make-htaprefused tx why)))
+
+  ;; Process one HtapPushTx command. While a transaction is refused, only that one is taken, or one that is already applied.
   (def- handle-push-tx ((dst HtapDurableSt) (tx dwb/DwCdcTx)) -> (pair HtapDurableSt DwHtapReply) (!fs !fs-ro !io !try)
+    (let ((r (htapdurablest-refused dst)))
+      (if (or (null r) (equal tx (htaprefused-tx r)) (fx<= (dwb/dwcdctx-tx-id tx) (dbdw/htapview-last-tx-id (htapdurablest-view dst))))
+        (push-tx dst tx)
+        (cons dst (HtapErrMsg (or (refusal dst) ""))))))
+
+  ;; Apply tx, ignoring idempotent duplicates and rolling back on auto-flush failure.
+  (def- push-tx ((dst HtapDurableSt) (tx dwb/DwCdcTx)) -> (pair HtapDurableSt DwHtapReply) (!fs !fs-ro !io !try)
     (let* ((t0 (sys-time-ns))
            (prev-tx (dbdw/htapview-last-tx-id (htapdurablest-view dst))))
       (match (dbdw/htap-apply-cdc-tx (htapdurablest-view dst) tx)
-        ((res/Err e) (cons dst (HtapErrMsg (err-str e))))
+        ;; After a gap the caller has to send the transactions in between first, so this one is not missing yet.
+        ((res/Err (s/DwErrCdcGap g)) (cons dst (HtapErrMsg (err-str (s/DwErrCdcGap g)))))
+        ((res/Err e) (cons (with-refused dst tx (err-str e)) (HtapErrMsg (err-str e))))
         ((res/Ok v1)
          (let ((new-tx (dbdw/htapview-last-tx-id v1)))
            (if (fx= new-tx prev-tx)
@@ -177,34 +204,38 @@
                             pt
                             (htapdurablest-flush-every dst)
                             (htapdurablest-total-flushes dst)
-                            dt))
+                            dt nil))
                     (fe (htapdurablest-flush-every dst1)))
                (if (and (fx> fe 0) (fx>= pt fe))
                  (match (flush-durable-m2 dst1)
                    ((res/Err msg)
                     ;; Roll back to dst on auto-flush failure so caller retries never double-apply tx!
-                    (cons dst (HtapErrMsg msg)))
+                    (cons (with-refused dst tx msg) (HtapErrMsg msg)))
                    ((res/Ok dst2)
                     (cons dst2 (HtapOkTx (dbdw/htapview-last-tx-id (htapdurablest-view dst2))))))
                  (cons dst1 (HtapOkTx new-tx))))))))))
 
   ;; Process one HtapFlushNow command, returning updated actor state and manifest version reply.
   (def- handle-flush-now ((dst HtapDurableSt)) -> (pair HtapDurableSt DwHtapReply) (!fs !fs-ro !io !try)
-    (match (flush-durable-m2 dst)
+    (match (if (null (htapdurablest-refused dst)) (flush-durable-m2 dst) (res/Err (or (refusal dst) "")))
       ((res/Err msg) (cons dst (HtapErrMsg msg)))
       ((res/Ok dst2) (cons dst2 (HtapOkVer (htapdurablest-manifest-ver dst2))))))
 
   ;; Execute one merge-on-read GROUP BY SUM query against the live HtapView.
   (def- handle-query-agg ((dst HtapDurableSt) (gcol i64) (vcol i64)) -> DwHtapReply
-    (match (dbdw/htap-query-sum-by-group (htapdurablest-view dst) gcol vcol)
-      ((res/Err e) (HtapErrMsg (err-str e)))
-      ((res/Ok rows) (HtapOkAgg rows))))
+    (let ((no (refusal dst)))
+      (if (not (null no)) (HtapErrMsg no)
+        (match (dbdw/htap-query-sum-by-group (htapdurablest-view dst) gcol vcol)
+          ((res/Err e) (HtapErrMsg (err-str e)))
+          ((res/Ok rows) (HtapOkAgg rows))))))
 
   ;; Execute one merge-on-read filtered COUNT query against the live HtapView.
   (def- handle-query-count ((dst HtapDurableSt) (fcol i64) (lo i64) (hi i64)) -> DwHtapReply
-    (match (dbdw/htap-query-count-where (htapdurablest-view dst) fcol lo hi)
-      ((res/Err e) (HtapErrMsg (err-str e)))
-      ((res/Ok cnt) (HtapOkCnt cnt))))
+    (let ((no (refusal dst)))
+      (if (not (null no)) (HtapErrMsg no)
+        (match (dbdw/htap-query-count-where (htapdurablest-view dst) fcol lo hi)
+          ((res/Err e) (HtapErrMsg (err-str e)))
+          ((res/Ok cnt) (HtapOkCnt cnt))))))
 
   ;; Snapshot current HTAP actor telemetry & durability watermarks into a DwHtapReply.
   (def- handle-get-stats ((dst HtapDurableSt)) -> DwHtapReply
@@ -277,6 +308,8 @@
   ;;   though the actor may still finish the queued operation (ambiguous outcome). Retry behavior:
   ;;   push-tx ignores already-applied transactions (tx_id <= last_tx_id, returning current
   ;;   last_tx_id without bumping pending_txs or re-flushing, and rolls back if auto-flush fails);
+  ;;   after a refused push, other pushes, flush and queries return an error that names the refused
+  ;;   transaction until the same one is accepted (stats and stop still work);
   ;;   flush short-circuits when pending_txs == 0; query-agg/query-count/stats are read-only;
   ;;   stop is terminal and does not auto-flush pending in-memory txs (call flush first for
   ;;   durability before shutdown; once stopped, subsequent RPCs time out cleanly).
@@ -427,7 +460,7 @@
             ((res/Err e) (res/Err e))
             ((res/Ok ver0)
              (let* ((st0 (make-htapdurablest warehouse-dir (pjoin warehouse-dir table-name) view0 source-id incarnation ver0
-                                             0 flush-every 0 0))
+                                             0 flush-every 0 0 nil))
                     (apid (spawn (lambda ((init HtapDurableSt)) -> i64
                                    (htap-durable-loop (self) init))
                                  (list st0))))

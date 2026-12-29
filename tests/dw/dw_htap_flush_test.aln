@@ -13,6 +13,10 @@
 (import dw.storage :as ds)
 (import dw.aql :as aql)
 (import dw.db_cdc_actor :as cdc)
+(import dw.db_bridge :as dwb)
+(import privacy.policy :as pol)
+(import mvc.dw_proj :as pj)
+(import mvc.warehouse :as mw)
 (import dw_test_helpers :as th)
 
 (def- chk ((name str) (ok bool)) -> bool !io (progn (print (cat (if ok "[PASS] " "[FAIL] ") name)) ok))
@@ -46,7 +50,7 @@
 (def- files ((v br/HtapView)) -> (list str) (let* ((t1 (br/htapview-dw-table v)) (sts (c/dwtable-stripes t1))) (encode (c/dwtable-schema t1) sts 0 (pvec-len sts) nil)))
 (def- same-as-start-p ((v br/HtapView) (x st/DbSnap)) -> bool
   (let* ((w (ok-view (br/htap-open-grid x 1))) (a (files v)) (b (files w)))
-    (and (equal a b) (not (and (pairp a) (string-prefix-p "refused" (car a)))) (fx= (c/dwtable-total-rows (br/htapview-dw-table v)) (c/dwtable-total-rows (br/htapview-dw-table w))))))
+    (and (equal a b) (null (br/htapview-pending-cdc-rows v)) (fx= (pvec-len (br/htapview-pending-dels v)) 0) (not (and (pairp a) (string-prefix-p "refused" (car a)))) (fx= (c/dwtable-total-rows (br/htapview-dw-table v)) (c/dwtable-total-rows (br/htapview-dw-table w))))))
 (def- string-prefix-p ((p str) (x str)) -> bool (and (fx>= (len x) (len p)) (equal (sub x 0 (len p)) p)))
 
 ;; Apply the transactions txs, compacting after each when each is set and once at the end otherwise. The result must be that of a start.
@@ -81,6 +85,11 @@
     (chk "a whole chunk deleted, all rows deleted and filled again, a table that starts empty"
          (and (run v x (list (gone 1 2048)) t) (run v x (list (gone 1 2050) (list (cons 3 4)) (list (cons 1 8))) t) (run v x (list (gone 1 2050) (list (cons 3 4))) nil) (run v0 x0 (list (list (cons 3 4)) (list (cons 3 0))) t)))))
 
+;; The first of two full stripes loses exactly one chunk. The second one is full and unchanged, but it can't stay as it is.
+(def- shifted () -> bool !io
+  (let* ((x (base 131073)) (v (ok-view (br/htap-open-grid x 1))))
+    (chk "a chunk deleted in front of a full stripe" (run v x (list (gone 1 2048)) t))))
+
 ;; Pseudo-random changes, k transactions of up to 40 rows each.
 (def- rnd ((s i64)) -> i64 (fxand (fx+ (fx* s 1103515245) 12345) 2147483647))
 (def- changes ((s i64) (k i64) (span i64)) -> (list (pair i64 i64))
@@ -112,6 +121,68 @@
          (chk (cat (str n) " rows, row 5 " (if (fx= v 0) "deleted" "updated") ", flush-every " (str every) ": the files follow, and the next start writes nothing")
               (and (equal (cdr r) "") (equal fl "") (equal got (on-disk fresh)) (fx= ver (version w)) (res/ok-p (ds/dw-verify-table! (cat w "/t"))))))))))
 
+;; Does r refuse, with all of the texts in its message?
+(def- (refuses-p a) ((r (res/Result a str)) (texts (list str))) -> bool (match r ((res/Ok _) nil) ((res/Err e) (all-in e texts))))
+(def- all-in ((e str) (texts (list str))) -> bool (or (null texts) (and (fx>= (string-find e (car texts) 0) 0) (all-in e (cdr texts)))))
+(def- tx-of ((prev i64) (cs (list (pair i64 i64)))) -> dwb/DwCdcTx (br/db-cdc-events->dw-tx-for-table prev (fx+ prev 1) 1 (ops cs)))
+;; Take the lock file away, so that every write fails, or give it back.
+(def- block ((w str)) -> bool !fs (progn (sys-rename (cat w "/t/.commit.flock") (cat w "/lock")) (sys-mkdir (cat w "/t/.commit.flock")) t))
+(def- unblock ((w str)) -> bool !fs (progn (sys-rename (cat w "/t/.commit.flock") (cat w "/dir")) (sys-rename (cat w "/lock") (cat w "/t/.commit.flock")) t))
+
+;; A push that a flush refuses. Until the same transaction is accepted, no other call may look as if nothing were missing.
+(def- refused ((w str)) -> bool (!io !fs !fs-ro !try !actors)
+  (let* ((x (base 100)) (a (th/ok-or-err (cdc/dw-htap-durable-start w "t" x 1 7 1 1))) (one (tx-of 11 (list (cons 900001 3)))) (two (tx-of 12 (list (cons 900002 4)))) (names (list "transaction 12 was refused" "Send it again"))
+         (gap (cdc/dw-htap-durable-push-tx a two)) (first (cdc/dw-htap-durable-query-count a 1 900001 900009)) (_b (block w)) (bad (cdc/dw-htap-durable-push-tx a one)) (next (cdc/dw-htap-durable-push-tx a two))
+         (other (cdc/dw-htap-durable-push-tx a (tx-of 11 (list (cons 900003 5))))) (fl (cdc/dw-htap-durable-flush a)) (cnt (cdc/dw-htap-durable-query-count a 1 900001 900009)) (agg (cdc/dw-htap-durable-query-agg a 1 0)) (st1 (cdc/dw-htap-durable-stats a))
+         (again (cdc/dw-htap-durable-push-tx a one)) (old (cdc/dw-htap-durable-push-tx a (tx-of 10 (list (cons 900004 5))))) (_u (unblock w)) (still (cdc/dw-htap-durable-flush a)) (good (cdc/dw-htap-durable-push-tx a one)) (good2 (cdc/dw-htap-durable-push-tx a two))
+         (fl2 (cdc/dw-htap-durable-flush a)) (cnt2 (cdc/dw-htap-durable-query-count a 1 900001 900009)) (agg2 (cdc/dw-htap-durable-query-agg a 1 0)) (_s (cdc/dw-htap-durable-stop a)))
+    (all-ok (list
+      (chk "a gap refuses only that push" (and (refuses-p gap (list "gap")) (match first ((res/Ok 0) t) (_ nil)) (res/ok-p good)))
+      (chk "after a refused push every push, flush and query names it" (and (refuses-p bad (list "lock")) (refuses-p next names) (refuses-p other names) (refuses-p fl names) (refuses-p cnt names) (refuses-p agg names) (refuses-p still names)))
+      (chk "stats and transactions that are already applied still work" (and (res/ok-p st1) (match old ((res/Ok 11) t) (_ nil))))
+      (chk "the same transaction can be sent again and then all is well" (and (refuses-p again (list "lock")) (res/ok-p good2) (res/ok-p fl2) (match cnt2 ((res/Ok 2) t) (_ nil)) (res/ok-p agg2) (equal (on-disk w) (on-disk-of w (next-db (next-db x (list (cons 900001 3))) (list (cons 900002 4)))))))))))
+;; What the files have when a start writes x in the new directory w/fresh.
+(def- on-disk-of ((w str) (x st/DbSnap)) -> str (!io !fs !fs-ro !try !actors)
+  (let* ((d (cat w "/fresh")) (_m (sys-mkdir d)) (_a (cdc/dw-htap-durable-stop (th/ok-or-err (cdc/dw-htap-durable-start d "t" x 1 7 1 0))))) (on-disk d)))
+
+;; A row that doesn't fit the table is refused for good. The same number with a good row doesn't hide that; only a new start helps.
+(def- invalid ((w str)) -> bool (!io !fs !fs-ro !try !actors)
+  (let* ((x (base 100)) (a (th/ok-or-err (cdc/dw-htap-durable-start w "t" x 1 7 1 0))) (bad (br/db-cdc-events->dw-tx-for-table 11 12 1 (list (st/TxnPut 1 5 (dbt/make-dbrow 5 (vec (dbt/DbInt 5))))))) (r (cdc/dw-htap-durable-push-tx a bad))
+         (fl (cdc/dw-htap-durable-flush a)) (r2 (cdc/dw-htap-durable-push-tx a (tx-of 11 (list (cons 900001 3))))) (_s (cdc/dw-htap-durable-stop a)) (b (th/ok-or-err (cdc/dw-htap-durable-start w "t" x 1 7 1 0))) (r3 (cdc/dw-htap-durable-push-tx b (tx-of 11 (list (cons 900001 3))))) (_s2 (cdc/dw-htap-durable-stop b)))
+    (chk "an invalid transaction is named until the table is started again" (and (refuses-p r (list "column count")) (refuses-p fl (list "transaction 12 was refused")) (refuses-p r2 (list "transaction 12 was refused")) (res/ok-p r3)))))
+
+;; A flush that fails with its changes in memory: nothing is lost, and the next one writes them.
+(def- failed-flush ((w str)) -> bool (!io !fs !fs-ro !try !actors)
+  (let* ((x (base 100)) (a (th/ok-or-err (cdc/dw-htap-durable-start w "t" x 1 7 1 0))) (p (cdc/dw-htap-durable-push-tx a (tx-of 11 (list (cons 900001 3))))) (_b (block w)) (f1 (cdc/dw-htap-durable-flush a)) (f2 (cdc/dw-htap-durable-flush a))
+         (cnt (cdc/dw-htap-durable-query-count a 1 900001 900009)) (_u (unblock w)) (f3 (cdc/dw-htap-durable-flush a)) (_s (cdc/dw-htap-durable-stop a)))
+    (chk "a failed flush keeps its changes, says so each time, and works later"
+         (and (res/ok-p p) (refuses-p f1 (list "lock")) (refuses-p f2 (list "lock")) (match cnt ((res/Ok 1) t) (_ nil)) (res/ok-p f3) (equal (on-disk w) (on-disk-of w (next-db x (list (cons 900001 3)))))))))
+
+;; AlienMVC counts its transactions on its own, from the number of the files. Every column is public and the owner column is v.
+(def- policy () -> pol/PrivacyPolicy
+  (let ((rule (lambda ((n str)) -> pol/FieldPrivacyRule (pol/privacy-rule-new n (pol/VIS-PUBLIC) (fx+ (pol/PURP-CORE) (pol/PURP-ANALYTICS)) 0 nil))))
+    (match (pol/privacy-policy-new "t" 1 "v" (list (rule "v") (rule "id") (rule "n") (rule "r") (rule "b") (rule "s") (rule "y"))) ((res/Ok p) p) ((res/Err e) (error e)))))
+(def- mvc-start ((w str) (x st/DbSnap) (every i64)) -> (res/Result mw/MvcWhDurable str) (!io !fs !fs-ro !try !actors)
+  (match (pj/mvc-dw-derive-schema (st/tabledata-schema (match (st/db-table-by-id x 1) ((res/Ok d) d) ((res/Err e) (error (dbt/db-err-msg e))))) (policy))
+    ((res/Err e) (res/Err e))
+    ((res/Ok spec) (mw/mvc-dw-durable-start w x (policy) spec (lambda ((_u i64)) -> i64 (pol/PURP-ANALYTICS)) (lambda ((_u i64)) -> bool nil) 7 1 every))))
+(def- mvc-push ((a mw/MvcWhDurable) (cs (list (pair i64 i64)))) -> (res/Result mw/MvcWhDurable str) (!io !fs-ro !actors)
+  (mw/mvc-dw-durable-push-ops a (ops cs) (lambda ((_u i64)) -> i64 (pol/PURP-ANALYTICS)) (lambda ((_u i64)) -> bool nil)))
+(def- ok-mvc ((r (res/Result mw/MvcWhDurable str))) -> mw/MvcWhDurable (match r ((res/Ok a) a) ((res/Err e) (error e))))
+
+;; Change, flush, start again with the changed database, change once more, and start with another database, as after a restore.
+(def- mvc-restart ((w str)) -> bool (!io !fs !fs-ro !try !actors)
+  (let* ((x (base 2049)) (c1 (list (cons (key 5) 9))) (c2 (list (cons 900001 3))) (y (next-db x c1)) (z (next-db y c2)) (a1 (ok-mvc (mvc-push (ok-mvc (mvc-start w x 0)) c1))) (f1 (mw/mvc-dw-durable-flush a1)) (_1 (mw/mvc-dw-durable-stop a1)) (v1 (version w))
+         (a2 (ok-mvc (mvc-start w y 1))) (v2 (version w)) (a3 (ok-mvc (mvc-push a2 c2))) (_2 (mw/mvc-dw-durable-stop a3)) (now (on-disk w)) (v3 (version w)) (a4 (ok-mvc (mvc-start w x 0))) (_3 (mw/mvc-dw-durable-stop a4)))
+    (all-ok (list
+      (chk "AlienMVC: a table starts again after a flush, writes nothing, and goes on" (and (res/ok-p f1) (fx= v1 2) (fx= v2 2) (fx= v3 3) (equal now (on-disk-of w z))))
+      (chk "AlienMVC: the table follows the database that it gets" (and (fx= (version w) 4) (equal (on-disk w) (on-disk-of (cat w "/fresh") x))))))))
+;; The handle keeps its number after a refused push, so the next change would take the place of the refused one.
+(def- mvc-refused ((w str)) -> bool (!io !fs !fs-ro !try !actors)
+  (let* ((x (base 100)) (c1 (list (cons (key 5) 9))) (c2 (list (cons 900001 3))) (a (ok-mvc (mvc-start w x 1))) (_b (block w)) (r1 (mvc-push a c1)) (_u (unblock w)) (r2 (mvc-push a c2)) (fl (mw/mvc-dw-durable-flush a)) (a1 (ok-mvc (mvc-push a c1))) (a2 (ok-mvc (mvc-push a1 c2))) (_s (mw/mvc-dw-durable-stop a2)))
+    (chk "AlienMVC: a refused change is not passed over"
+         (and (refuses-p r1 (list "lock")) (refuses-p r2 (list "transaction 1 was refused")) (refuses-p fl (list "transaction 1 was refused")) (equal (on-disk w) (on-disk-of w (next-db (next-db x c1) c2)))))))
+
 ;; Run f in its own directory. A raised error is a failure of this case only.
 (def- (in-dir !e) ((name str) (f (fn (str) bool !e))) -> bool (!io !fs-ro !exec !try !e)
   (let* ((r (sys-exec (list "mktemp" "-d" "-t" "dw-htap-flush-XXXXXX") "")) (out (at r 1)) (i (string-find out "\n" 0)) (w (if (fx< i 0) out (sub out 0 i))))
@@ -120,8 +191,9 @@
         (if (eq (at tr 0) 'ok) (at tr 1) (chk (cat name " raised: " (str (at tr 1))) nil))))))
 
 (def main () -> i64 (!io !fs !fs-ro !exec !try !actors)
-  (let* ((a (all-ok (list (edges 1) (edges 2047) (edges 2048) (edges 2049) (edges 4096) (edges 65536) (edges 65537)))) (b (repeats)) (d (emptied))
+  (let* ((a (all-ok (list (edges 1) (edges 2047) (edges 2048) (edges 2049) (edges 4096) (edges 65536) (edges 65537)))) (b (repeats)) (d (all-ok (list (emptied) (shifted))))
          (e (all-ok (list (random 1 60 40) (random 2 2060 20) (random 3 6200 12) (random 4 65600 3))))
          (g (in-dir "durable" (lambda ((w str)) -> bool
-              (all-ok (list (durable w 100 9 0) (durable w 2049 9 0) (durable w 2049 9 1) (durable w 2049 9 3) (durable w 2049 0 0) (durable w 2049 0 1) (durable w 2049 0 3) (durable w 65537 9 1) (durable w 65537 0 0)))))))
-    (if (and a b d e g) (progn (print "DW_HTAP_FLUSH_OK ALL_TESTS_PASSED") 0) (progn (print "DW_HTAP_FLUSH FAILED") 1))))
+              (all-ok (list (durable w 100 9 0) (durable w 2049 9 0) (durable w 2049 9 1) (durable w 2049 9 3) (durable w 2049 0 0) (durable w 2049 0 1) (durable w 2049 0 3) (durable w 65537 9 1) (durable w 65537 0 0))))))
+         (h (all-ok (list (in-dir "refused" refused) (in-dir "invalid" invalid) (in-dir "failed flush" failed-flush) (in-dir "MVC restart" mvc-restart) (in-dir "MVC refused" mvc-refused)))))
+    (if (and a b d e g h) (progn (print "DW_HTAP_FLUSH_OK ALL_TESTS_PASSED") 0) (progn (print "DW_HTAP_FLUSH FAILED") 1))))

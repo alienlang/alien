@@ -205,7 +205,7 @@
          (hid (pvec-len (f/dwmanifest-deletes (head w)))) (r2 (start-snap w x 1)))
     (chk "a table with a deleted row gets it back" (and (equal r "") (equal c "") (fx= hid 1) (equal r2 "") (equal (on-disk w) "[10,10]") (baseline-p w 3 tx)))))
 
-;; AlienMVC gives every snapshot the number 0, so its starts always find an equal number. v is public and the owner column is id.
+;; AlienMVC takes the number of the files for its snapshot, so its starts always find an equal number. v is public and the owner column is id.
 (def- mvc-start ((w str) (x st/DbSnap)) -> str (!io !fs !fs-ro !try !actors)
   (let* ((rule (lambda ((n str)) -> pol/FieldPrivacyRule (pol/privacy-rule-new n (pol/VIS-PUBLIC) (fx+ (pol/PURP-CORE) (pol/PURP-ANALYTICS)) 0 nil)))
          (p (match (pol/privacy-policy-new "t" 1 "id" (list (rule "id") (rule "v"))) ((res/Ok p) p) ((res/Err e) (error e))))
