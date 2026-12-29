@@ -3410,8 +3410,12 @@ All major subsystem and formal-verification runners support parallel execution a
     files under `ext` and `examples`, one module at a time. A new file must be added to its list. Java and Kotlin see
     `android-35/android.jar` in `$ANDROID_HOME`, or stubs without it. Compose is always a stub, Swift branches for Darwin are
     only parsed, and so are the three files that need UIKit or SwiftUI; `--apple` type-checks those on macOS.
+    `--apple` then compiles the Swift that is generated for the example apps, links their ejected projects for the simulator
+    and builds them as Swift packages ([`tests/touch/aot/generated_swift_test.aln`](../tests/touch/aot/generated_swift_test.aln)).
+    It demands a Mac with Xcode 16 or later, its SDKs for the iOS Simulator and macOS, and `timeout` or `gtimeout`: anything
+    missing is a failure. Without `--apple`, the generated Swift is compiled where these are found and is a `[SKIP]` elsewhere.
   - **Parallelism & Tier Knobs:** `ALIEN_REQUIRE_HOST_COMPILERS=1` fails on a missing `javac`, `kotlinc` or its Compose plugin,
-    `swiftc`, timer or `android.jar` instead of skipping (CI)
+    `swiftc`, timer or `android.jar` instead of skipping (CI), and on a Mac on what the generated Swift needs
 - **`make test-touch-kit`:**
   - **Runner / Behavior:** `tests/touch_kit/run_touch_kit_tests.aln` (AlienTouch Kit opt-in UI & App Services unit, parity, zero-bloat, and Web companion adapter suite)
   - **Parallelism & Tier Knobs:** none

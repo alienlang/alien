@@ -10,7 +10,8 @@
 ;;;   not noticed. Compose and AndroidX are always stubs; the Compose compiler plugin checks where composables are called.
 ;;; - Swift compiles on Linux against module maps for the C headers, so branches for Darwin are only parsed. The module
 ;;;   swift-apple needs UIKit or SwiftUI: on Linux its files are only parsed, and named in [SKIP] lines. With `--apple`,
-;;;   on macOS, the test type-checks just that module with the iOS Simulator SDK.
+;;;   on macOS, the test type-checks just that module with the iOS Simulator SDK, and then compiles the Swift that is
+;;;   generated for the example apps: aot/generated_swift_test.aln, which other hosts skip.
 ;;; - Needs timeout or gtimeout, javac, kotlinc with its lib folder, and swiftc. A missing tool is a [SKIP]. It is a
 ;;;   failure, and so is a missing android.jar or Compose plugin, when ALIEN_REQUIRE_HOST_COMPILERS is 1 or true, as in CI.
 
@@ -429,6 +430,15 @@ func pthread_create(_ thread: UnsafeMutablePointer<pthread_t?>, _ attributes: Un
         ((equal (HostModule-name m) "swift-apple") (run-apple-parse swiftc (files-of "swift-apple") (check-apple)))
         (t (swift-files wd swiftc m))))
 
+;; Compile the generated Swift of the example apps with a script of its own, and show its lines. It has a time limit for
+;; each compile. This one is only for a script that hangs elsewhere.
+(def- generated-swift ((flags (list str))) -> i64 (!io !fs-ro !exec)
+  (let ((r (sh/exec-timeout 2400 nil
+             (append (list "build/alien-run" "--lib-dir" "lib" "--lib-dir" "examples/touch_kit_showcase"
+                           "tests/touch/aot/generated_swift_test.aln") flags) "")))
+    (if (equal (at r 1) "") nil (print (s/trim (at r 1))))
+    (need (fx= (at r 0) 0) (cat "generated Swift of the example apps (rc=" (str (at r 0)) "):\n" (at r 2)))))
+
 ;; Type-check the files of swift-apple with the iOS Simulator SDK, as their two apps build them. Needs xcrun.
 ;; The Touch headers read as development headers in text and as release headers in the module AlienTouchUIKit unless
 ;; ALIEN_TOUCH_DEBUG, ALIEN_TOUCH_RELEASE, or a nonzero DEBUG is set, and Xcode 16 rejects the mix. AlienPic sets
@@ -445,7 +455,8 @@ func pthread_create(_ thread: UnsafeMutablePointer<pthread_t?>, _ attributes: Un
                   (append tc (append touch (list "-Xcc" "-DALIEN_TOUCH_RELEASE=1" (nth 0 files) (nth 1 files)))))
                 (step "SwiftUI bridge and native views with a development host"
                   (append tc (append touch (list "-Xcc" "-DDEBUG=1" (nth 0 files) (nth 1 files)))))
-                (step "AlienGamesMetalApp" (append tc (list (nth 2 files)))))))))
+                (step "AlienGamesMetalApp" (append tc (list (nth 2 files))))
+                (generated-swift (list "--must-run")))))))
 
 ;; ---------------------------------------------------------------------------
 ;; Tools
@@ -506,7 +517,7 @@ func pthread_create(_ thread: UnsafeMutablePointer<pthread_t?>, _ attributes: Un
   (let* ((listed (check-list)) (javac (find-javac)) (swiftc (sh/which "swiftc"))
          (jvm (if (null javac) (fx+ (skipped "javac" "Java files" ".java") (skipped "javac" "Kotlin files" ".kt")) (java-kotlin wd javac)))
          (done (fx+ jvm (if (null swiftc) (skipped "swiftc" "Swift files" ".swift") (all-swift (or (sh/cwd) ".") wd swiftc)))))
-    (fx+ listed (need (fx= done (len (modules))) "not every module was compiled, or something they need failed"))))
+    (+ listed (generated-swift nil) (need (fx= done (len (modules))) "not every module was compiled, or something they need failed"))))
 
 ;; Entry point, from the root of the checkout. Exits with 1 on any failure.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)

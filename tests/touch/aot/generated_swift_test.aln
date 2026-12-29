@@ -1,0 +1,202 @@
+#!/usr/bin/env alien-run
+;;; tests/touch/aot/generated_swift_test.aln -- Compiles the Swift that the generator writes for the example apps with the
+;;; real SwiftUI and UIKit of the iOS Simulator SDK. The parity suite next to it compiles the runtime half on Linux, with
+;;; stand-ins for SwiftUI, so it can't see a view, or a call of the store, that Swift refuses.
+;;;
+;;; - Each app is written by examples/touch/emit_swift.aln, the tool behind `build --target swiftui`, in four forms, with the
+;;;   default profile and policy. The ejected project and its release variant are linked for the simulator with the Swift
+;;;   settings of their project.yml, and built with `swift build` (a debug build) for this Mac, as their README.md says. The single
+;;;   file of codegen mode is checked in Swift 5, for older apps. The single file of the headless runtime becomes a Mac program
+;;;   whose own self-test then runs.
+;;; - Not covered: the packages that codegen and headless mode write into a folder, --no-parity-main, other profiles and
+;;;   policies. XcodeGen and xcodebuild don't run, so nothing tests the rest of project.yml, signing or the app's resources.
+;;; - Needs a Mac with Xcode 16 or later, its SDKs for the iOS Simulator and macOS, and timeout or gtimeout. If one is not
+;;;   there, this prints one [SKIP] line and ends with 0. It is a failure with --must-run, which host_sources_test.aln passes
+;;;   in its --apple mode, and on a Mac with ALIEN_REQUIRE_HOST_COMPILERS=1 (or true). A tool that is there but fails, or
+;;;   takes too long to answer, is always a failure.
+;;;
+;;; Usage: build/alien-run --lib-dir lib --lib-dir examples/touch_kit_showcase tests/touch/aot/generated_swift_test.aln [--must-run]
+
+(import build_web_common :as showcase)
+(import touch_kit.bundle :as bundle)
+(import result :as res)
+(import sh :as sh)
+(import str :as s)
+
+;; An app: the name of its Swift module and its source. "" stands for the TouchKit showcase, which is put together first.
+(type App (pair str str))
+(def- apps () -> (list App)
+  (list (cons "AlienPic" "examples/alienpic/alienpic.aln") (cons "KitShowcase" "")
+        (cons "WidgetGallery" "examples/touch/widget_gallery.aln") (cons "PulseFeed" "examples/touch/pulse_feed.aln")
+        (cons "Counter" "examples/touch/counter.aln") (cons "SpacerApp" "examples/touch/spacer.aln")
+        (cons "StudioApp" "examples/alienpic/studio/studio_app.aln")
+        (cons "BrowserMobile" "examples/alien_browser/mobile/alien_browser_mobile.aln")
+        (cons "NativeFixture" "tests/touch/fixtures/ui_v1_native_fixture.aln")))
+
+;; This Mac: its architecture as Swift spells it, and the module cache that all compiles share.
+(struct Mac (arch str) (cache str))
+
+;; A pooled command as sh/run-parallel takes it: its label, argv, environment, folder and seconds.
+(type Job (tuple str (list str) (? (list (pair str (? str)))) (? str) (? i64)))
+;; What it returns: the label, status, output, messages and milliseconds.
+(type Done (tuple str i64 str str i64))
+
+;; Print a labelled failure and return 1, or 0 when ok holds.
+(def- need ((ok bool) (what str)) -> i64 !io
+  (if ok 0 (progn (print-err (cat "[FAIL] generated_swift_test: " what)) 1)))
+
+;; True when text has one of the words.
+(def- has-any ((text str) (words (list str))) -> bool
+  (and (not (null words)) (or (s/contains text (car words)) (has-any text (cdr words)))))
+
+;; The trimmed output of a command that must work. An error otherwise, also when it takes longer than 2 minutes.
+(def- answer ((argv (list str)) (r (tuple i64 str str))) -> str
+  (if (fx= (at r 0) 0) (s/trim (at r 1))
+    (error (cat "generated_swift_test: `" (s/join-nonempty argv " ") "` failed (rc=" (str (at r 0)) "):\n" (at r 1) (at r 2)))))
+
+;; What xcrun prints for these arguments, or nil when it says that the tool, the SDK or all of Xcode is not installed.
+(def- xcrun ((args (list str))) -> (? str) (!fs-ro !exec)
+  (let* ((argv (cons "/usr/bin/xcrun" args)) (r (sh/exec-timeout 120 nil argv "")))
+    (if (and (or (fx= (at r 0) 1) (fx= (at r 0) 72))
+             (has-any (at r 2) (list "cannot be located" "unable to find utility" "invalid active developer path" "no developer tools were found")))
+      nil (answer argv r))))
+
+;; The number that starts at i in txt, or acc when there is no digit.
+(def- number-at ((txt str) (i i64) (acc i64)) -> i64
+  (let ((d (if (fx< i (len txt)) (fx- (byte txt i) 48) -1)))
+    (if (or (fx< d 0) (fx> d 9)) acc (number-at txt (fx+ i 1) (fx+ (fx* acc 10) d)))))
+
+;; Major version in the text of `swiftc --version`. Another text is an error.
+(def- major ((txt str)) -> i64
+  (let* ((key "Swift version ") (i (s/index-of txt key)) (n (if (fx< i 0) 0 (number-at txt (fx+ i (len key)) 0))))
+    (if (fx> n 0) n (error (cat "generated_swift_test: no version in the output of swiftc --version:\n" txt)))))
+
+;; Find what is missing on a Mac, "" for nothing.
+(def- missing () -> str (!fs-ro !exec)
+  (cond ((null (sh/find-timeout)) "timeout or gtimeout")
+        ((not (sh/exec-p "/usr/bin/xcrun")) "xcrun")
+        ((null (xcrun (list "--sdk" "iphonesimulator" "--show-sdk-path"))) "the iOS Simulator SDK")
+        ((null (xcrun (list "--sdk" "macosx" "--show-sdk-path"))) "the macOS SDK")
+        (t (let ((v (xcrun (list "swiftc" "--version")))) (if (or (null v) (fx< (major v) 6)) "xcrun swiftc 6 or later" "")))))
+
+;; Start of a swiftc command for an SDK, and the system part of its target.
+(def- swiftc ((mac Mac) (sdk str) (system str)) -> (list str)
+  (list "/usr/bin/xcrun" "--sdk" sdk "swiftc" "-target" (cat (Mac-arch mac) "-apple-" system) "-module-cache-path" (Mac-cache mac)))
+
+;; The sources of the modules, one after the other.
+(def- texts ((mods (list (pair str str))) (acc (list str))) -> str
+  (if (null mods) (bytes-concat (reverse acc)) (texts (cdr mods) (cons "\n" (cons (cdr (car mods)) acc)))))
+
+;; Path of an app's source. The showcase is composed of its own file and the TouchKit parts, as its web builds do it.
+(def- source ((wd str) (app App)) -> str (!fs !fs-ro !try)
+  (if (not (equal (cdr app) "")) (cdr app)
+    (match (bundle/kit-compose-mob-modules (read-file "examples/touch_kit_showcase/app.aln")
+             (showcase/load-mob-frags "." (showcase/mob-frag-names) nil))
+      ((res/Err e) (error (cat "generated_swift_test: " (bundle/bundleerr-msg e))))
+      ((res/Ok mods) (let ((p (cat wd "/kit_showcase.aln"))) (write-file p (texts mods nil)) p)))))
+
+;; Write one form of an app to a file or folder. Returns the number of failures.
+(def- emit ((app App) (src str) (out str) (flags (list str))) -> i64 (!io !fs-ro !exec)
+  (let ((r (sh/exec-timeout 300 nil
+             (append (list "build/alien-run" "--lib-dir" "lib" "--lib-dir" "examples/touch" "examples/touch/emit_swift.aln" src
+                           "--app-name" (car app) "--out" out) flags) "")))
+    (need (fx= (at r 0) 0) (cat (car app) " is not generated:\n" (at r 1) (at r 2)))))
+
+;; The two Swift files of an ejected project.
+(def- project-files ((dir str) (name str)) -> (list str)
+  (let ((base (cat dir "/Sources/" name "/" name))) (list (cat base "Generated.swift") (cat base "App.swift"))))
+
+;; What `swift build` reads of a project, one text per file. The resources are an empty folder.
+(def- package ((dir str) (name str)) -> (list str) !fs-ro
+  (let ((files (project-files dir name))) (list (read-file (cat dir "/Package.swift")) (read-file (nth 0 files)) (read-file (nth 1 files)))))
+
+;; The value of a setting in project.yml, without its quotes.
+(def- setting ((yml str) (key str)) -> str
+  (let* ((k (cat "\n    " key ": ")) (i (s/index-of yml k)) (rest (if (fx< i 0) "" (sub yml (fx+ i (len k)) (len yml)))) (end (s/index-of rest "\n")))
+    (if (fx< end 1) (error (cat "generated_swift_test: no " key " in project.yml")) (s/replace-all (sub rest 0 end) "\"" ""))))
+
+;; The commands for an ejected project in dir: link it as an app for the simulator with the settings of project.yml, which Xcode
+;; would turn into these flags, and build its package. SwiftPM alone compiles the branch of App.swift for packages. Its own
+;; sandbox is off, because it can't start inside another one, and the manifest is ours.
+(def- project-jobs ((label str) (mac Mac) (dir str) (name str)) -> (list Job) !fs-ro
+  (let ((yml (read-file (cat dir "/project.yml"))))
+    (list
+      (vec label
+        (append (swiftc mac "iphonesimulator" (cat "ios" (setting yml "iOS") "-simulator"))
+          (append (list "-swift-version" (str (number-at (setting yml "SWIFT_VERSION") 0 0))
+                        (cat "-strict-concurrency=" (setting yml "SWIFT_STRICT_CONCURRENCY"))
+                        "-parse-as-library" "-module-name" name "-o" (cat dir "/app"))
+                  (append (s/split-ws (setting yml "OTHER_SWIFT_FLAGS")) (project-files dir name))))
+        nil nil 600)
+      (vec (cat label " as a package") (list "/usr/bin/xcrun" "--sdk" "macosx" "swift" "build" "--disable-sandbox" "--package-path" dir)
+           (list (cons "NO_COLOR" "1")) nil 600))))
+
+;; Write the four forms of one app, and list the commands that compile them. The package of the release variant is another one
+;; only for an app that needs no store, so the same package is not built twice. Returns the failures and the commands.
+(def- prepare ((wd str) (mac Mac) (app App)) -> (pair i64 (list Job)) (!io !fs !fs-ro !exec !try)
+  (let* ((name (car app)) (d (cat wd "/" name)) (_d (sh/mkdir-p d)) (src (source wd app))
+         (file (cat d "/ui.swift")) (runtime (cat d "/runtime.swift")) (debug (cat d "/debug")) (release (cat d "/release"))
+         (bad (+ (emit app src file nil) (emit app src runtime (list "--headless")) (emit app src debug (list "--mode" "eject"))
+                 (emit app src release (list "--mode" "eject" "--release")))))
+    (if (fx> bad 0) (cons bad nil)
+      (cons 0
+        (append (project-jobs (cat name ", project") mac debug name)
+          (append (let ((jobs (project-jobs (cat name ", release project") mac release name)))
+                    (if (equal (package debug name) (package release name)) (list (car jobs)) jobs))
+            (list (vec (cat name ", one file in Swift 5")
+                    (append (swiftc mac "iphonesimulator" "ios17.0-simulator")
+                      (list "-swift-version" "5" "-parse-as-library" "-typecheck" "-module-name" name file)) nil nil 600)
+                  (vec (cat name ", runtime")
+                    (append (swiftc mac "macosx" "macosx14.0")
+                      (list "-swift-version" "6" "-strict-concurrency=complete" runtime "-o" (cat d "/runtime"))) nil nil 600))))))))
+
+;; Write every app. Returns the failures and all commands in order.
+(def- prepare-all ((wd str) (mac Mac) (xs (list App)) (bad i64) (acc (list Job))) -> (pair i64 (list Job))
+  (!io !fs !fs-ro !exec !try)
+  (if (null xs) (cons bad acc)
+    (let ((r (prepare wd mac (car xs)))) (prepare-all wd mac (cdr xs) (fx+ bad (car r)) (append acc (cdr r))))))
+
+;; The lines that name an error, at most n of them, or all the output when there is none.
+(def- errors ((lines (list str)) (n i64) (acc (list str))) -> str
+  (cond ((or (null lines) (fx<= n 0)) (bytes-concat (reverse acc)))
+        ((has-any (car lines) (list "error: " "Undefined symbols" "\", referenced from:")) (errors (cdr lines) (fx- n 1) (cons "\n" (cons (car lines) acc))))
+        (t (errors (cdr lines) n acc))))
+
+;; Report each result. Returns the number of failures.
+(def- report ((rs (list Done)) (bad i64)) -> i64 !io
+  (if (null rs) bad
+    (let* ((r (car rs)) (ok (fx= (at r 1) 0)) (all (cat (at r 2) (at r 3))) (named (if ok "" (errors (s/split-lines all) 12 nil))))
+      (if ok (print (cat "[PASS] generated_swift_test: " (at r 0))) nil)
+      (report (cdr rs) (fx+ bad (need ok (cat (at r 0) " (rc=" (str (at r 1)) "):\n" (if (equal named "") all named))))))))
+
+;; The commands that run the self-test of each runtime.
+(def- self-tests ((wd str) (xs (list App)) (acc (list Job))) -> (list Job)
+  (if (null xs) (reverse acc)
+    (let ((name (car (car xs))))
+      (self-tests wd (cdr xs) (cons (vec (cat name ", self-test of the runtime") (list (cat wd "/" name "/runtime") "--self-test") nil nil 120) acc)))))
+
+;; A self-test counts only when it says that it ran: without its line, a status of 0 becomes 1.
+(def- confirmed ((rs (list Done)) (xs (list App)) (acc (list Done))) -> (list Done)
+  (if (null rs) (reverse acc)
+    (let* ((r (car rs)) (want (cat "SELF_TEST_OK " (car (car xs)))) (ran (equal (s/trim (at r 2)) want)))
+      (confirmed (cdr rs) (cdr xs)
+        (cons (if (or ran (not (fx= (at r 1) 0))) r (vec (at r 0) 1 (at r 2) (cat (at r 3) "no line `" want "`") (at r 4))) acc)))))
+
+;; Generate, compile and run everything in wd. Returns the number of failures.
+(def- run ((wd str) (arch str)) -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (let* ((all (prepare-all wd (make-Mac arch (cat wd "/modules")) (apps) 0 nil)) (width (let ((n (sh/nproc))) (if (fx> n 6) 6 n)))
+         ((built (list Done)) (sh/run-parallel width (cdr all))) (bad (report built (car all)))
+         ((ran (list Done)) (sh/run-parallel width (self-tests wd (apps) nil))))
+    (report (confirmed ran (apps) nil) bad)))
+
+;; Entry point, from the root of the checkout.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (let ((args (cdr (sys-argv))))
+    (if (or (null args) (equal args (list "--must-run"))) (test args) (progn (print-err "usage: generated_swift_test.aln [--must-run]") 2))))
+
+(def- test ((args (list str))) -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (let* ((uname (list "uname" "-sm")) (host (s/split-ws (answer uname (sh/exec-cmd uname ""))))
+         (mac (equal (car host) "Darwin")) (env (sh/getenv-or "ALIEN_REQUIRE_HOST_COMPILERS" "")) (gone (if mac (missing) "a Mac")))
+    (cond ((equal gone "") (if (fx= (sh/with-temp-dir "generated-swift" (lambda ((wd str)) (run wd (nth 1 host)))) 0) 0 1))
+          ((or args (and mac (or (equal env "1") (equal env "true")))) (need nil (cat "needs " gone)))
+          (t (progn (print (cat "[SKIP] generated_swift_test: the Swift of the example apps needs " gone)) 0)))))
