@@ -57,16 +57,29 @@
       acc
       (a64-reg-hits code (fx+ pos 4) end r (if (a64-uses-reg-p (obj-u32 code pos) r) (fx+ acc 1) acc))))
 
-  ;; Count undefined global ELF64 `.symtab` entries in b starting at so (entry size es, count n).
-  (def- elf-undef-cnt ((b str) (so i64) (es i64) (i i64) (n i64) (uc i64)) -> i64
+  ;; The NUL-terminated name at o in b, or "" when o doesn't start one inside b.
+  (def- obj-cstr ((b str) (o i64)) -> str
+    (let ((e (if (and (fx>= o 0) (fx< o (len b))) (bytes-find-byte b o 0) -1)))
+      (if (fx< e 0) "" (sub b o e))))
+
+  ;; True iff every name of xs is in ys.
+  (def- names-in-p ((xs (list str)) (ys (list str))) -> bool
+    (or (null xs) (and (not (null (member (car xs) ys))) (names-in-p (cdr xs) ys))))
+
+  ;; True iff the undefined names got are exactly want, in any order and without a repeat.
+  (def- undef-exact-p ((got (list str)) (want (list str))) -> bool
+    (and (fx= (len got) (len want)) (names-in-p got want) (names-in-p want got)))
+
+  ;; Names of the undefined global ELF64 `.symtab` entries in b, whose strings start at stro.
+  (def- elf-undef ((b str) (so i64) (es i64) (stro i64) (i i64) (n i64) (acc (list str))) -> (list str)
     (if (fx>= i n)
-      uc
+      acc
       (let* ((e (fx+ so (fx* i es)))
              (no (obj-u32 b e))
              (bind (fxshr (byte b (fx+ e 4)) 4))
              (shndx (obj-u16 b (fx+ e 6)))
              (und (and (fx> no 0) (or (fx= bind 1) (fx= bind 2)) (fx= shndx 0))))
-        (elf-undef-cnt b so es (fx+ i 1) n (if und (fx+ uc 1) uc)))))
+        (elf-undef b so es stro (fx+ i 1) n (if und (cons (obj-cstr b (fx+ stro no)) acc) acc)))))
 
   ;; Find ELF64 section header index by type wty (>0) or `.text` flags (wty==0: SHT_PROGBITS + SHF_EXECINSTR).
   (def- elf-find-sec ((b str) (shoff i64) (shnum i64) (wty i64) (i i64)) -> i64
@@ -79,8 +92,9 @@
           i
           (elf-find-sec b shoff shnum wty (fx+ i 1))))))
 
-  ;; Verify ELF64 Typed Alien-S object has valid header, matching e_machine, 0 UND, and (for AArch64) 0 x18/0 x28.
-  (def verify-leaf-elf ((path str) (want-mach i64)) -> bool !fs-ro
+  ;; Verify ELF64 Typed Alien-S object has valid header, matching e_machine, exactly the undefined names
+  ;; want-und, and (for AArch64) 0 x18/0 x28.
+  (def verify-leaf-elf ((path str) (want-mach i64) (want-und (list str))) -> bool !fs-ro
     (let* ((b (read-file path))
            (ok-h (and (fx>= (len b) 64) (fx= (byte b 0) 127) (fx= (byte b 1) 69)
                       (fx= (byte b 2) 76) (fx= (byte b 3) 70)
@@ -95,48 +109,50 @@
             (let* ((th (fx+ shoff (fx* ti 64))) (toff (obj-u64 b (fx+ th 24))) (tsz (obj-u64 b (fx+ th 32)))
                    (sh (fx+ shoff (fx* si 64))) (so (obj-u64 b (fx+ sh 24)))
                    (ss (obj-u64 b (fx+ sh 32))) (es (obj-u64 b (fx+ sh 56)))
-                   (uc (elf-undef-cnt b so es 0 (/ ss es) 0))
+                   (stro (obj-u64 b (fx+ (fx+ shoff (fx* (obj-u32 b (fx+ sh 40)) 64)) 24)))
+                   (und (elf-undef b so es stro 0 (/ ss es) nil))
                    (a64-ok (or (not (fx= want-mach 183))
                                (and (fx= (a64-reg-hits b toff (fx+ toff tsz) 18 0) 0)
                                     (fx= (a64-reg-hits b toff (fx+ toff tsz) 28 0) 0)))))
-              (and (fx> tsz 0) (fx= uc 0) a64-ok)))))))
+              (and (fx> tsz 0) (undef-exact-p und want-und) a64-ok)))))))
 
-  ;; Count undefined external nlist_64 symbols in Mach-O64 object b.
-  (def- macho-undef-cnt ((b str) (so i64) (i i64) (n i64) (uc i64)) -> i64
+  ;; Names of the undefined external nlist_64 symbols in Mach-O64 object b, whose strings start at stro.
+  (def- macho-undef ((b str) (so i64) (stro i64) (i i64) (n i64) (acc (list str))) -> (list str)
     (if (fx>= i n)
-      uc
+      acc
       (let* ((e (fx+ so (fx* i 16)))
              (nty (byte b (fx+ e 4)))
              (nsc (byte b (fx+ e 5)))
              (und (and (fx= (fxand nty 1) 1) (fx= (fxand nty 14) 0) (fx= nsc 0))))
-        (macho-undef-cnt b so (fx+ i 1) n (if und (fx+ uc 1) uc)))))
+        (macho-undef b so stro (fx+ i 1) n (if und (cons (obj-cstr b (fx+ stro (obj-u32 b e))) acc) acc)))))
 
-  ;; Walk Mach-O64 load commands extracting `#(text-off text-sz bv-plat bv-minos sym-off nsyms)`.
-  (def- macho-lc-info ((b str) (pos i64) (rem i64) (to i64) (ts i64) (bp i64) (bm i64) (so i64) (ns i64)) -> (vec i64)
+  ;; Walk Mach-O64 load commands extracting `#(text-off text-sz bv-plat bv-minos sym-off nsyms str-off)`.
+  (def- macho-lc-info ((b str) (pos i64) (rem i64) (to i64) (ts i64) (bp i64) (bm i64) (so i64) (ns i64) (stro i64)) -> (vec i64)
     (if (fx<= rem 0)
-      (vec to ts bp bm so ns)
+      (vec to ts bp bm so ns stro)
       (let ((cmd (obj-u32 b pos)) (csz (obj-u32 b (fx+ pos 4))))
         (cond
           ((fx= cmd 25)
-           (macho-lc-info b (fx+ pos csz) (fx- rem 1) (obj-u32 b (fx+ pos 120)) (obj-u64 b (fx+ pos 112)) bp bm so ns))
+           (macho-lc-info b (fx+ pos csz) (fx- rem 1) (obj-u32 b (fx+ pos 120)) (obj-u64 b (fx+ pos 112)) bp bm so ns stro))
           ((fx= cmd 50)
-           (macho-lc-info b (fx+ pos csz) (fx- rem 1) to ts (obj-u32 b (fx+ pos 8)) (obj-u32 b (fx+ pos 12)) so ns))
+           (macho-lc-info b (fx+ pos csz) (fx- rem 1) to ts (obj-u32 b (fx+ pos 8)) (obj-u32 b (fx+ pos 12)) so ns stro))
           ((fx= cmd 2)
-           (macho-lc-info b (fx+ pos csz) (fx- rem 1) to ts bp bm (obj-u32 b (fx+ pos 8)) (obj-u32 b (fx+ pos 12))))
-          (t (macho-lc-info b (fx+ pos csz) (fx- rem 1) to ts bp bm so ns))))))
+           (macho-lc-info b (fx+ pos csz) (fx- rem 1) to ts bp bm (obj-u32 b (fx+ pos 8)) (obj-u32 b (fx+ pos 12)) (obj-u32 b (fx+ pos 16))))
+          (t (macho-lc-info b (fx+ pos csz) (fx- rem 1) to ts bp bm so ns stro))))))
 
-  ;; Verify ARM64 Mach-O64 Typed Alien-S object: MH_MAGIC_64, ARM64, LC_BUILD_VERSION, 0 UND, 0 x18, 0 x28.
-  (def verify-leaf-macho ((path str) (want-plat i64) (want-minos i64)) -> bool !fs-ro
+  ;; Verify ARM64 Mach-O64 Typed Alien-S object: MH_MAGIC_64, ARM64, LC_BUILD_VERSION, exactly the
+  ;; undefined names want-und (with Apple's underscore), 0 x18, 0 x28.
+  (def verify-leaf-macho ((path str) (want-plat i64) (want-minos i64) (want-und (list str))) -> bool !fs-ro
     (let* ((b (read-file path))
            (ok-h (and (fx>= (len b) 64) (fx= (obj-u32 b 0) 4277009103)
                       (fx= (obj-u32 b 4) 16777228) (fx= (obj-u32 b 12) 1))))
       (if (not ok-h)
         nil
-        (let* ((info (macho-lc-info b 32 (obj-u32 b 16) -1 0 -1 -1 -1 0))
+        (let* ((info (macho-lc-info b 32 (obj-u32 b 16) -1 0 -1 -1 -1 0 -1))
                (to (at info 0)) (ts (at info 1)) (bp (at info 2)) (bm (at info 3))
-               (so (at info 4)) (ns (at info 5)))
+               (so (at info 4)) (ns (at info 5)) (stro (at info 6)))
           (and (fx> ts 0) (fx= bp want-plat) (fx= bm want-minos) (fx>= so 0) (fx> ns 0)
-               (fx= (macho-undef-cnt b so 0 ns 0) 0)
+               (undef-exact-p (macho-undef b so stro 0 ns nil) want-und)
                (fx= (a64-reg-hits b to (fx+ to ts) 18 0) 0)
                (fx= (a64-reg-hits b to (fx+ to ts) 28 0) 0))))))
 

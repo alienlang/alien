@@ -19,8 +19,9 @@
   (def build-wb-deps ((root str) (wd str) (tgt str)) -> (? str) (!io !fs-ro !exec !actors !try)
     (let* ((alien (sh/path-join root "build/alien"))
            (leaf (lambda ((src str) (obj str)) -> (list str)
-                   (list alien "--alien-s" "--hidden" "--target" tgt "-O2" "--file" (sh/path-join root src)
-                         "--out-obj" (sh/path-join wd obj)))))
+                   (append (list alien "--alien-s" "--hidden" "--target" tgt "-O2" "--file" (sh/path-join root src)
+                                 "--out-obj" (sh/path-join wd obj))
+                           (if (s/contains src "adm_core_leaf_s") (list "--allow-extern-c") nil)))))
       (support/first-bad
         (support/batch wd
           (list (list alien "--target" tgt "--strict-types" "--strict-c-abi" "-O2" "--lib"

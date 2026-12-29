@@ -56,7 +56,7 @@
 ;; Build one Typed Alien-S object under strict verification.
 (def- leaf ((alien str) (target str) (src str) (obj str) (extra (list str))) -> bool (!io !exec)
   (command (append (list alien "--alien-s" "--hidden" "-O2" "--verify-ir" "--target" target "--file" src "--out-obj" obj)
-                   extra)))
+                   (append extra (if (s/contains src "adm_core_leaf_s") (list "--allow-extern-c") nil)))))
 
 ;; Compile production at -O0 and expose just the private functions used by the differential driver.
 ;; -O0 is required because the driver calls static functions directly: higher optimization lets Clang

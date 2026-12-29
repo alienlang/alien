@@ -618,7 +618,7 @@
                                       "--allow-crc32" "--file"
                                       (sh/path-join core-dir "adm_codec_s.als") "--out-obj" hc-o)
                                 ""))
-               (r3 (sh/exec-cmd (list alien "--alien-s" "--hidden" "--target" htgt "-O2" "--file"
+               (r3 (sh/exec-cmd (list alien "--alien-s" "--hidden" "--allow-extern-c" "--target" htgt "-O2" "--file"
                                       (sh/path-join root "lib/db_mobile/adm_core_leaf_s.aln")
                                       "--out-obj" cl-o) ""))
                (r4 (sh/exec-cmd (list alien "--alien-s" "--hidden" "--target" htgt "-O2" "--file"

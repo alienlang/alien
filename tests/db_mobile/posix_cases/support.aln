@@ -15,8 +15,9 @@
 
   ;; Command that compiles Typed Alien-S src for tgt into obj (no header), for leaf mutants and the legacy oracle leaves.
   (def s-obj-argv ((root str) (src str) (tgt str) (obj str)) -> (list str)
-    (list (sh/path-join root "build/alien") "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir"
-          "--file" src "--out-obj" obj))
+    (append (list (sh/path-join root "build/alien") "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir"
+                  "--file" src "--out-obj" obj)
+            (if (s/contains src "adm_core_leaf_s") (list "--allow-extern-c") nil)))
 
   ;; The two legacy oracle objects for tag, in link order.
   (def oracle-objs ((wd str) (tag str)) -> (list str)

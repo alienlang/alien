@@ -33,7 +33,7 @@
               (append (list (sh/path-join root "build/alien") "--target" tgt "-O2") flags
                       (list "--file" (sh/path-join root src) "--out-obj" (sh/path-join wd out))))))
     (list (funcall c (list "--hidden" "--allow-static-mut" "--allow-crc32") (cat core "adm_codec_s.als") "adm_codec_s.o")
-          (funcall c leaf "lib/db_mobile/adm_core_leaf_s.aln" "adm_core_leaf_s.o")
+          (funcall c (append leaf (list "--allow-extern-c")) "lib/db_mobile/adm_core_leaf_s.aln" "adm_core_leaf_s.o")
           (funcall c leaf "lib/db_mobile/adm_store_leaf_s.aln" "adm_store_leaf_s.o")
           (funcall c (append leaf (list "--emit-leaf-sigs")) (cat core "adm_store_posix_leaf_s.aln") "adm_store_posix_leaf_s.o")
           (funcall c leaf (cat core "adm_core_s.aln") "adm_core_s.o")

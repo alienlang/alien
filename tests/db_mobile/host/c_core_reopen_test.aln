@@ -24,7 +24,7 @@
                   (lambda ((n str)) -> (vec any) (vec n lib (cat "lib/db_mobile/profile_" n "_native.aln"))))
             (list (vec "seal" (append lib (list "--lib-prefix" "adm_seal_")) "lib/db_mobile/profile_seal_native.aln")
                   (vec "codec" (append leaf (list "--allow-static-mut" "--allow-crc32")) "ext/db_mobile/core/adm_codec_s.als")
-                  (vec "core_leaf" leaf "lib/db_mobile/adm_core_leaf_s.aln")
+                  (vec "core_leaf" (append leaf (list "--allow-extern-c")) "lib/db_mobile/adm_core_leaf_s.aln")
                   (vec "store_leaf" leaf "lib/db_mobile/adm_store_leaf_s.aln")
                   (vec "posix_leaf" leaf "ext/db_mobile/core/adm_store_posix_leaf_s.aln")
                   (vec "core_s" leaf "ext/db_mobile/core/adm_core_s.aln")

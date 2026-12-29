@@ -70,7 +70,7 @@
        (cons (list "ext_cb_vec_mmap" "vec_commit_locked" "read_exact_fd" "read_retry" "g_vec_pending_bind")
              (list "read=adm_np_read" "alien_ext_bytes_va_reserve=adm_np_va_reserve"
                    "alien_ext_bytes_register=adm_np_register")))
-      ((equal tag "edges") (cons (list "deliver_pump_resp") nil))
+      ((equal tag "edges") (cons nil nil))
       (t (cons (list "open_phase_select" "open_drop_reply") (list "malloc=adm_np_malloc")))))
 
   ;; objcopy flags for syms, each behind prefix.
@@ -131,7 +131,7 @@
                                "-c" c "-o" obj)
                          (append (cons oc (symbol-flags "--globalize-symbol=" (car syms)))
                                  (append (symbol-flags "--redefine-sym=" (cdr syms)) (list obj)))))
-               (sb (list (list (sh/path-join root "build/alien") "--alien-s" "--hidden" "--target" (host-alien-target)
+               (sb (list (list (sh/path-join root "build/alien") "--alien-s" "--hidden" "--allow-extern-c" "--target" (host-alien-target)
                                "-O2" "--file" src "--out-obj" leaf)))
                (core-o (sh/path-join wd "adm_core_leaf_s.o")) (store-o (sh/path-join wd "adm_store_leaf_s.o"))
                ;; The vector host plants this thread's pending binding, which it finds only as a dynamic symbol.
@@ -258,18 +258,20 @@
           (vec "(u> cnt 16) (< dlen (+ 65564" "(u> cnt 15) (< dlen (+ 65564" "97")
           (vec "(u> cnt 16) (< dlen (+ 65564" "(u> cnt 17) (< dlen (+ 65564" "97")
           (vec "(u<= (- op 1) 4)" "(u<= (- op 1) 5)" "98")
-          (vec "(u<= (- op 1) 4)" "(<= (- op 1) 4)" "98")))
+          (vec "(u<= (- op 1) 4)" "(<= (- op 1) 4)" "98")
+          (vec "(if (u> (len src) cap)" "(if (u>= (len src) cap)" "101")
+          (vec "(call-leaf adm_s_host_put (ptr-addr pend) 0) (call-leaf adm_s_host_put (+ (ptr-addr pend) 16) 0)"
+               "" "101")))
 
-  ;; The transport and owner checks of adm_core.c, and what it does with a reply that does not fit.
+  ;; The transport and owner checks of adm_core.c. What the pump does with a reply that does not fit is a
+  ;; leaf's work now, so its two faults sit with the leaf mutants above.
   (def- edges-adapter-mutants () -> (list (vec str))
     (list (vec "(shell->use_r1_direct && enabled)" "enabled" "99")
           (vec "out_gen == NULL) return ADM_ERR_BAD_ARG;\n    if (!shell_check_direct_owner(h->shell))"
                "out_gen == NULL) return ADM_ERR_BAD_ARG;\n    if (!h->shell)" "100")
           (vec "out_gen == NULL) return ADM_ERR_BAD_ARG;\n    if (!shell_check_direct_owner(h->shell))"
                (cat "out_gen == NULL) return ADM_ERR_BAD_ARG;\n"
-                    "    if (!pthread_equal(pthread_self(), h->shell->owner_tid))") "100")
-          (vec "    if (src_len > resp_cap) {" "    if (src_len >= resp_cap) {" "101")
-          (vec "clear_pending_pump_resp(h); *out_resp_len = src_len;" "*out_resp_len = src_len;" "101")))
+                    "    if (!pthread_equal(pthread_self(), h->shell->owner_tid))") "100")))
 
   ;; Run one native policy fixture against the full engine profile and the host leaves that the caller built into wd.
   (def run-native-policy ((root str) (wd str) (cc str) (tag str)) -> i64 (!io !fs !fs-ro !exec)

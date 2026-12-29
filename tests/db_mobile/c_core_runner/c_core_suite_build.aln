@@ -128,10 +128,11 @@
     (if (null ms)
       nil
       (let* ((m (car ms))
-             (rc (sh/exec-cmd (list alien-bin "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir"
-                                    "--emit-header" (sh/path-join wd (at m 3))
-                                    "--file" (sh/path-join root (at m 1))
-                                    "--out-obj" (sh/path-join wd (at m 2))) "")))
+             (rc (sh/exec-cmd (append (list alien-bin "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir"
+                                            "--emit-header" (sh/path-join wd (at m 3))
+                                            "--file" (sh/path-join root (at m 1))
+                                            "--out-obj" (sh/path-join wd (at m 2)))
+                                      (if (equal (at m 0) "core_") (list "--allow-extern-c") nil)) "")))
         (if (fx= (at rc 0) 0) (compile-alien-s-all alien-bin root wd tgt (cdr ms)) (at rc 2)))))
 
   ;; Compile the shipped host codec ext adm_codec_s.als plus adm_{core,store,store_posix}_leaf_s.aln and ext adm_core_s.aln

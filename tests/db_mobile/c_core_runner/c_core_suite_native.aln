@@ -78,7 +78,7 @@
                 (run-leaf-s-so-vis-check root wd cc))))
       (if (fx= r 0)
         (progn (print (cat "[PASS] adm_{core,store,store_posix}_leaf_s + adm_core_s 7-target ELF64+Mach-O64"
-                            " (--verify-ir, 0 UND, 0 x18/x28, strict C99+C11 header compatibility)"))
+                            " (--verify-ir, no UND beside the core leaf libc trio, 0 x18/x28, strict C99+C11 header compatibility)"))
                0)
         1)))
 
@@ -92,10 +92,16 @@
              (obj (sh/path-join wd (cat "leaf7_" pfx tgt ".o")))
              (hargs (if emit-h (list "--emit-header" hdr) nil))
              (cmd (append (list alien "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir")
-                          (append extra (append hargs (list "--file" src "--out-obj" obj)))))
+                          (append extra (append hargs (append (list "--file" src "--out-obj" obj)
+                                                              (if (equal pfx "core_") (list "--allow-extern-c") nil))))))
              (rc (sh/exec-cmd cmd ""))
              (ok (and (fx= (at rc 0) 0)
-                      (if (fx> mver 0) (verify-leaf-macho obj kind mver) (verify-leaf-elf obj kind)))))
+                      ;; Only the core leaf calls C, and only the allocator and memcpy of its host helpers.
+                      (let ((und (if (equal pfx "core_") (list "malloc" "free" "memcpy") nil)))
+                        (if (fx> mver 0)
+                          (verify-leaf-macho obj kind mver
+                                             (if (null und) nil (list "_malloc" "_free" "_memcpy")))
+                          (verify-leaf-elf obj kind und))))))
         (if ok
           (run-leaf-s-specs alien src wd hdr pfx (cdr xs) nil)
           (progn (print-err (cat "[FAIL] adm_leaf_s " pfx tgt ": " (at rc 2))) 1)))))

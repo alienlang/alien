@@ -3,6 +3,7 @@
 (module tagged_ptr_cases.compile
   (export codec-obj leaf ok tbi-obj)
   (import sh :as sh)
+  (import str :as s)
 
 
   ;; Run argv; print a failure under label and return whether it succeeded.
@@ -13,8 +14,9 @@
   ;; Compile one alien-s leaf for tgt at -O2 with the verifier.
   (def leaf ((root str) (tgt str) (file str) (obj str)) -> bool (!io !exec)
     (ok (cat "leaf " file " " tgt)
-        (list (sh/path-join root "build/alien") "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir" "--out-obj" obj "--file"
-              (sh/path-join root file))))
+        (append (list (sh/path-join root "build/alien") "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir" "--out-obj" obj "--file"
+                      (sh/path-join root file))
+                (if (s/contains file "adm_core_leaf_s") (list "--allow-extern-c") nil))))
 
   ;; Compile the x86-64 TBI emulation (static-mut, syscall, inline trap mode) for tgt.
   ;; No --hidden: the handlers must stay visible so the driver can find them through dlsym.

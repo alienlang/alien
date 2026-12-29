@@ -1,0 +1,131 @@
+#!/usr/bin/env alien-run
+;;; tests/db_mobile/native_aux/core_host_leaf_test.aln -- The host helpers of section 11 of adm_core_leaf_s.aln,
+;;; against the exact answers in core_host_leaf_driver.aln and one planted fault at a time.
+;;;
+;;; The driver links the leaf alone beside the shared words, which is the point: the leaf's only C imports
+;;; are malloc, free and memcpy, and objcopy sends the first two to hooks that watch wipes and fail one
+;;; allocation. Each mutant changes one site of one new leaf, and the runner pins the first check it breaks,
+;;; so a crash, a build failure or a fault that lands elsewhere doesn't count as a kill.
+;;;
+;;; Needs a Linux host with a C compiler and objcopy; prints [SKIP] without them.
+
+(import sh :as sh)
+(import str :as s)
+
+;; Checkout root above dir, or nil.
+(def- find-root ((dir (? str))) -> (? str) !fs-ro
+  (cond
+    ((or (null dir) (equal dir "")) nil)
+    ((sh/file-p (sh/path-join dir "lib/db_mobile/adm_core_leaf_s.aln")) dir)
+    (t (let ((p (sh/dirname dir))) (if (or (equal p dir) (equal p "")) nil (find-root p))))))
+
+;; Run argv; print a failure under label and return whether it succeeded.
+(def- ok ((label str) (argv (list str))) -> bool (!io !exec)
+  (let ((r (sh/exec-cmd argv "")))
+    (or (fx= (at r 0) 0) (progn (print-err (cat "[FAIL] core_host_leaf " label ":\n" (at r 1) (at r 2))) nil))))
+
+;; One planted fault per row: the site, what stands there instead, and the first check it must break. The
+;; rows walk the leaves in order, from the read result through delivery, the error reply and rotation to
+;; the checkpoint drop and the poisoned handle.
+(def- mutants () -> (list (vec str))
+  (list (vec "(or (< got minlen) (> got cap))" "(or (<= got minlen) (> got cap))" "1")
+        (vec "(or (< got minlen) (> got cap))" "(or (< got minlen) (>= got cap))" "1")
+        (vec "(> minlen 0)" "(>= minlen 0)" "1")
+        (vec "(<= need 4194304)" "(< need 4194304)" "2")
+        (vec "(>= need 1)" "(> need 1)" "2")
+        (vec "(if (< got cut)" "(if (<= got cut)" "2")
+        (vec "(< c -14)" "(< c -13)" "3")
+        (vec "25522045571895040" "25522045571895041" "3")
+        (vec "(if (u> (len src) cap)" "(if (u>= (len src) cap)" "4")
+        (vec "(call-leaf adm_s_host_put (ptr-addr out) (len src))" "(call-leaf adm_s_host_put (ptr-addr out) cap)" "4")
+        (vec "(and (not (ptr-null? dst)) (!= (len src) 0))" "(and (not (ptr-null? dst)) (= (len src) 0))" "4")
+        (vec "(call-leaf adm_s_host_put (ptr-addr pend) 0) (call-leaf adm_s_host_put (+ (ptr-addr pend) 16) 0)" "" "5")
+        (vec "(ptr-load-u8 pend 25)" "(ptr-load-u8 pend 24)" "5")
+        (vec "(call-leaf adm_s_host_put (+ (ptr-addr pend) 16) (len src))" "(call-leaf adm_s_host_put (+ (ptr-addr pend) 8) (len src))" "5")
+        (vec "(if (not (ptr-null? copy))" "(if (ptr-null? copy)" "5")
+        (vec "(return -11)))\n  (if (and (not (ptr-null? dst))" "(return 0)))\n  (if (and (not (ptr-null? dst))" "5")
+        (vec "2197175160" "2197175161" "7")
+        (vec "(call-leaf adm_s_admq_enc_small msg status 5 0 0)" "(call-leaf adm_s_admq_enc_small msg status 0 0 0)" "7")
+        (vec "(put-u32! msg 17" "(put-u32! msg 16" "7")
+        (vec "(while (< i 17)" "(while (< i 16)" "7")
+        (vec "(u>= offset 8388608)" "(u> offset 8388608)" "8")
+        (vec "(u>= size 8388608)" "(u> size 8388608)" "8")
+        (vec "(if (= writable 0) (return 0))" "(if (= writable 0) (return 1))" "8")
+        (vec "(if (= known 0) (return -1))" "(if (= known 0) (return 0))" "8")
+        (vec "(call-leaf adm_s_host_wipe p (call-leaf adm_s_host_get (ptr-addr fill)))"
+             "(call-leaf adm_s_host_wipe p (call-leaf adm_s_host_get (ptr-addr cap)))" "9")
+        (vec "    (call-leaf adm_s_host_drop p))" "    )" "9")
+        (vec "(call-leaf adm_s_host_put (ptr-addr cap) 0)" "" "9")
+        (vec "(ptr-put-u8! h 425 1)" "(ptr-put-u8! h 424 1)" "10")
+        (vec "(atomic-store-rel-u32! p i 5)" "(atomic-store-rel-u32! p i 4)" "10")
+        (vec "(+ (ptr-addr h) 4764)" "(+ (ptr-addr h) 4768)" "10")))
+
+;; Compile leaf source text src into wd/<tag>.o, send its allocator calls to the driver, link and run.
+;; Returns the run result, or the first build step that failed.
+(def- run-leaf ((root str) (wd str) (cc str) (oc str) (tgt str) (tag str) (src str)) -> (tuple i64 str str) (!fs !exec)
+  (let* ((aln (sh/path-join wd (cat tag ".aln"))) (obj (sh/path-join wd (cat tag ".o"))) (exe (sh/path-join wd tag)))
+    (write-file aln src)
+    (let* ((a (sh/exec-cmd (list (sh/path-join root "build/alien") "--alien-s" "--hidden" "--allow-extern-c"
+                                "--target" tgt "-O2" "--verify-ir" "--file" aln "--out-obj" obj) ""))
+           (b (if (fx= (at a 0) 0)
+                (sh/exec-cmd (list oc "--redefine-sym" "malloc=adm_host_malloc" "--redefine-sym" "free=adm_host_free" obj) "")
+                a))
+           (c (if (fx= (at b 0) 0)
+                (sh/exec-cmd (list cc (sh/path-join wd "driver.o") obj (sh/path-join wd "words.o")
+                                   "-lm" "-pthread" "-o" exe) "")
+                b)))
+      (if (fx= (at c 0) 0) (sh/exec-cmd (list exe) "") c))))
+
+;; Every mutant from i on must break exactly its pinned check. A site that isn't unique fails here, because
+;; replacing it would plant more than the one fault the row names.
+(def- run-mutants ((root str) (wd str) (cc str) (oc str) (tgt str) (src str) (ms (list (vec str))) (i i64)) -> bool
+    (!io !fs !fs-ro !exec)
+  (if (null ms)
+    t
+    (let* ((m (car ms)) (pat (at m 0)) (want (at m 2)))
+      (if (not (fx= (len (s/split-str src pat)) 2))
+        (progn (print-err (cat "[FAIL] core_host_leaf mutant " (str i) " missing or ambiguous anchor: " pat)) nil)
+        (let* ((r (run-leaf root wd cc oc tgt (cat "mut" (str i)) (s/replace-all src pat (at m 1))))
+               (killed (and (fx= (at r 0) 1) (equal (at r 1) (cat "host " want "\n")))))
+          (cond
+            ((not killed)
+             (print-err (cat "[FAIL] core_host_leaf mutant " (str i) " (" pat ") wanted host " want
+                             " with exit 1, got exit " (str (at r 0)) ":\n" (at r 1) (at r 2)))
+             nil)
+            (t (run-mutants root wd cc oc tgt src (cdr ms) (fx+ i 1)))))))))
+
+;; Build the driver and the shared words once, then the leaf as it ships and once per mutant.
+(def- run ((root str) (wd str) (cc str) (oc str)) -> bool (!io !fs !fs-ro !exec)
+  (let* ((arch (s/trim (at (sh/exec-cmd (list "uname" "-m") "") 1)))
+         (tgt (if (equal arch "aarch64") "aarch64-linux" "x86-64-linux"))
+         (alien (sh/path-join root "build/alien"))
+         (src (read-file (sh/path-join root "lib/db_mobile/adm_core_leaf_s.aln"))))
+    (and (ok "driver" (list alien "--target" tgt "--strict-types" "-O2" "--lib-dir" (sh/path-join root "lib")
+                            "--file" (sh/path-join root "tests/db_mobile/native_aux/core_host_leaf_driver.aln")
+                            "--out-obj" (sh/path-join wd "driver.o")))
+         (ok "words" (list alien "--alien-s" "--hidden" "--verify-ir" "--allow-static-mut" "--target" tgt "-O2"
+                           "--file" (sh/path-join root "tests/db_mobile/c_core_wb/wb_words.als")
+                           "--out-obj" (sh/path-join wd "words.o")))
+         (let ((r (run-leaf root wd cc oc tgt "base" src)))
+           (or (and (fx= (at r 0) 0) (equal (at r 1) "host 0\n"))
+               (progn (print-err (cat "[FAIL] core_host_leaf base exit " (str (at r 0)) ":\n" (at r 1) (at r 2))) nil)))
+         (run-mutants root wd cc oc tgt src (mutants) 0)
+         (progn (print (cat "[PASS] core_host_leaf: exact host helpers, " (str (len (mutants))) "/"
+                            (str (len (mutants))) " leaf mutants killed"))
+                t))))
+
+;; Entry point; the runner reads the printed result.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((script (sh/getenv "ALIEN_SCRIPT_PATH"))
+         (root (or (if (null script) nil (find-root (sh/dirname script))) (find-root (sh/cwd))))
+         (cc (or (sh/which "cc") (sh/which "gcc") (sh/which "clang")))
+         (oc (or (sh/sys-which "objcopy") (sh/sys-which "llvm-objcopy")))
+         (os (s/trim (at (sh/exec-cmd (list "uname" "-s") "") 1)))
+         (rc (cond
+               ((null root) (progn (print-err "[FAIL] core_host_leaf: run from the Alien checkout") 1))
+               ((not (equal os "Linux")) (progn (print (cat "[SKIP] core_host_leaf: Linux required (detected " os ")")) 0))
+               ((null cc) (progn (print "[SKIP] core_host_leaf: C linker not found") 0))
+               ((null oc) (progn (print "[SKIP] core_host_leaf: objcopy not found") 0))
+               (t (sh/with-temp-dir "adm-core-host" (lambda ((wd str)) (if (run root wd cc oc) 0 1)))))))
+    (print rc)
+    rc))

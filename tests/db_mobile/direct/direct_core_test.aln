@@ -38,8 +38,9 @@
 
 ;; Compile the old leaf at path into wd/name.
 (def- old-leaf ((root str) (wd str) (tgt str) (path str) (name str)) -> bool (!io !exec)
-  (ok name (list (sh/path-join root "build/alien") "--alien-s" "--target" tgt "--file" (sh/path-join root path)
-             "--out-obj" (sh/path-join wd name))))
+  (ok name (append (list (sh/path-join root "build/alien") "--alien-s" "--target" tgt "--file" (sh/path-join root path)
+                         "--out-obj" (sh/path-join wd name))
+                   (if (s/contains path "adm_core_leaf_s") (list "--allow-extern-c") nil))))
 
 ;; Build one driver, link it with the old leaves, and run it. Its last line must report success. The large nursery keeps
 ;; the megabytes of simulated files out of the old generation.

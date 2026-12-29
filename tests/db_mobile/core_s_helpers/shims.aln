@@ -20,7 +20,7 @@
         (try-cmd (sh/exec-cmd (append cmd (list "-S" src "-o" (cat base ".s"))) "")
                  "persist wipe assembly" nil
           (let ((asm (wb/redirect-all (read-file (cat base ".s"))
-                                      (list (cons "adm_seal_wipe_bytes" "persist_wipe_spy")))))
+                                      (list (cons "adm_seal_wipe_bytes" "persist_wipe_spy") (cons "malloc" "persist_malloc_spy")))))
             (and asm
                  (progn (write-file (cat base ".s") asm) t)
                  (try-cmd (sh/exec-cmd (list cc "-c" (cat base ".s") "-o" (cat base ".o")) "")
@@ -53,6 +53,21 @@
         (progn (print (s/rstrip-nl (at rr 1))) 0)
         (progn (print-err (cat "[FAIL] persist wipe run rc=" (str (at rr 0)) ": " (at rr 1) (at rr 2))) 1))))
 
+  ;; The shard's objects with the core leaf swapped for a copy whose free the driver watches, because the
+  ;; heap drop leaf wipes and frees the checkpoint plaintext itself.
+  (def- spied-objs ((wd str) (oc str)) -> (? (list str)) (!io !exec)
+    (let ((leaf (sh/path-join wd "persist_leaf.o")))
+      (try-cmd (sh/exec-cmd (list oc "--redefine-sym" "free=persist_free_spy"
+                                  (sh/path-join wd "adm_core_leaf_s.o") leaf) "")
+               "persist wipe leaf copy" nil
+        (swap-leaf (host-objs wd) wd leaf))))
+
+  ;; xs with wd's core leaf replaced by leaf.
+  (def- swap-leaf ((xs (list str)) (wd str) (leaf str)) -> (list str)
+    (if (null xs) nil
+      (cons (if (equal (car xs) (sh/path-join wd "adm_core_leaf_s.o")) leaf (car xs))
+            (swap-leaf (cdr xs) wd leaf))))
+
   ;; Keep exact-size driver allocations visible to native instrumentation and reuse the shard's leaf objects.
   (def- run-driver ((root str) (wd str) (cc str) (tgt str)) -> i64 (!io !fs !fs-ro !exec)
     (let* ((san (probe-san cc nil)) (use-cc (at san 0)) (flags (at san 1))
@@ -73,6 +88,6 @@
             (try-cmd (sh/exec-cmd (append (c11-cmd use-cc (sh/path-join root "ext/db_mobile/core") (list "-O1" "-g") flags)
                                 (append (list obj state (cat base ".o")
                                               (sh/path-join root "ext/db_mobile/core/adm_store_posix.c"))
-                                        (append (host-objs wd) (list "-pthread" "-lm" "-o" exe)))) "")
+                                        (append (or (spied-objs wd (or (co/find-objcopy) "objcopy")) nil) (list "-pthread" "-lm" "-o" exe)))) "")
                      "persist wipe link" 1
               (run-exe (at san 2) (list exe (cat base ".txt")) "[PASS] adm_core.c ckpt persist heap wipe"))))))))

@@ -1,4 +1,6 @@
-;;; Probe the initialized checkpoint heap wipe prefix, cancellation, and moved sensitive scratch.
+;;; Probe the initialized checkpoint heap wipe prefix, cancellation, and moved sensitive scratch. The heap
+;;; drop leaf wipes and frees the plaintext itself, so the driver marks the core's allocation of the heap
+;;; and reads the zero prefix back at the leaf's free; the C wipe spy still catches the moved scratch.
 
 (import core_s_helpers.diff_buffers :as b)
 (import adm_test_ffi :as tf)
@@ -8,27 +10,54 @@
 (extern-c persist "ckpt_persist_locked"
   ((h c-ptr) (names c-ptr) (src c-ptr) (sizes c-ptr) (meta c-ptr) (man c-ptr) (flush bool)) -> i32)
 (extern-c real-wipe "adm_seal_wipe_bytes" ((p c-ptr) (n u64)) -> void)
+(extern-c real-malloc "malloc" ((n u64)) -> c-ptr)
+(extern-c real-free "free" ((p c-ptr)) -> void)
 (extern-c cancel "adm_db_request_ckpt_cancel" ((h c-ptr)) -> void)
 (extern-c thread-id "pthread_self" () -> u64)
 
 ;; Every callback runs synchronously on the driver thread; word 1 holds its independently allocated state.
 (def- state () -> int !ffi (tf/word 1))
 
-;; Observe only the heap wipe, excluding the sensitive scratch that moves on the first reply.
+;; The C wipes no longer include the heap, so this spy only notes the sensitive scratch that moves on the
+;; first reply. It still wipes for real.
 (def- wipe-spy ((p int) (size int)) -> i64 !ffi
   (let ((s (state)) (n (if (fixnump size) size (error "wipe size out of range"))))
-    (if (= p (b/slot s 7))
-      (b/put! s 7 0)
-      (progn
-        (b/bump! s 4 t)
-        (b/put! s 5 n)
-        (b/put! s 6 (if (or (= n 0)
-                            (and (= (ffi-read-u8 p 0) 90)
-                                 (b/bytes-equal p (ffi-ptr-add p 1) (- n 1)))) 1 0))))
+    (if (= p (b/slot s 7)) (b/put! s 7 0) 0)
     (real-wipe p n)
     0))
 
 (export-c "persist_wipe_spy" wipe-spy ((p c-ptr) (n u64)) -> i64)
+
+;; malloc of the core: mark an allocation of the heap's own size with A5h and remember the last one, which
+;; is the checkpoint heap. Fresh pages would read as zeros and hide where the wipe stopped.
+(def- malloc-spy ((size int)) -> int !ffi
+  (let* ((s (state)) (p (real-malloc size)))
+    (if (and (not (= p 0)) (= size (b/slot s 3)))
+      (progn (b/fill p 165 (if (fixnump size) size 0)) (b/put! s 8 p))
+      0)
+    p))
+
+(export-c "persist_malloc_spy" malloc-spy ((n u64)) -> c-ptr)
+
+;; Length of the zero prefix of p, stopping at n.
+(def- zero-prefix ((p int) (n int) (i i64)) -> i64 !ffi
+  (if (or (>= i n) (not (fx= (ffi-read-u8 p i) 0))) i (zero-prefix p n (fx+ i 1))))
+
+;; free of the leaf: when the checkpoint heap arrives, record how much of it was wiped and whether the
+;; rest still holds the mark, then really free it.
+(def- free-spy ((p int)) -> i64 !ffi
+  (let ((s (state)))
+    (if (and (not (= p 0)) (= p (b/slot s 8)))
+      (let* ((total (b/slot s 3)) (n (zero-prefix p total 0)))
+        (b/bump! s 4 t)
+        (b/put! s 5 n)
+        (b/put! s 6 (if (or (= n total) (fx= (ffi-read-u8 p n) 165)) 1 0))
+        (b/put! s 8 0))
+      0)
+    (real-free p)
+    0))
+
+(export-c "persist_free_spy" free-spy ((p c-ptr)) -> void)
 
 ;; Stream the same 4096-byte ADMR chunks and request cancellation at the original boundary.
 (def- mock-exec ((eh int) (req int) (rl int) (dst int) (cap int)) -> int !ffi
@@ -58,7 +87,7 @@
                 (chunks i64) (wipe i64) (in-scratch bool)) -> i64 (!ffi !io)
   (b/with-buffers ((shell (en/size e "AdmShell")) (h (en/size e "AdmDbHandle"))
                    (names 192) (sources 24) (sizes 24) (meta 48) (man 8))
-    (b/clear s 64)
+    (b/clear s 128)
     (b/words! s 0 (list h 0 cancel-at total))
     (en/s1! e shell "AdmShell.use_r1_direct" 1)
     (en/s1! e shell "AdmShell.direct_caller_mode" 1)
@@ -95,7 +124,7 @@
 (def main () -> i64 (!ffi !io !fs-ro)
   (let ((args (cdr (sys-argv))))
     (if (null args) 2
-      (b/with-buffers ((s 64))
+      (b/with-buffers ((s 128))
         (tf/set-word! 1 s)
         (let* ((e (en/make-env (en/load-layout (car args)) 0 0 0 0))
                (a (run-case e s 1048576 1 -20 1 4096 nil))
