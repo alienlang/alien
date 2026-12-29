@@ -73,6 +73,7 @@
     ((not (fx= (s-len (cat "s = \"\"\"" (rep "\r\n" 8000000) "\"\"\"")) 7999999)) "FAIL: 8M CRLF ml basic")
     ((not (fx= (s-len (cat "s = '''" (rep "\r\n" 8000000) "'''")) 7999999)) "FAIL: 8M CRLF ml literal")
     ((not (fx= (s-len (cat "s = \"\"\"" (rep "y\\\r\n" 4000000) "\"\"\"")) 4000000)) "FAIL: 4M line-ending backslashes")
+    ((not (and (fx= (fmt-doc-len (cat "#" (rep "x" 16777215)) (toml/default-toml-opts)) 0) (res/ok-p (toml/toml-parse (rep "#" 16777216))) (not (res/ok-p (toml/toml-parse (rep "#" 16777217)))))) "FAIL: default 16 MiB input limit")
     ((not (max-keys-err? (cat "a = [" (rep "0," 8000000) "0]"))) "FAIL: 8M-element array accepted")
     ((not (fx= (fmt-nul-len 5000000) 30000007)) "FAIL: 5M NUL format")
     (t "TOML_MEM_OK")))
