@@ -1,10 +1,11 @@
 ;;; tests/db_mobile/host/packaged_consumer_jni_check.aln -- Check the packaged JNI driver's declarations against C and Kotlin.
 ;;;
-;;; An extern-c or export-c form is trusted by the compiler, so a wrong one would only show as a corrupt argument.
-;;; packaged_consumer_smoke_test.aln feeds this module the preprocessed core and shim headers, AlienDB.kt,
-;;; adm_jni.aln itself and the driver's own sources before it links anything. The bridge is the definition now, so
-;;; Kotlin and the driver are checked against its exports, its core calls against the headers, and the mock hooks
-;;; against the symbols the smoke test renames in its copy.
+;;; An extern-c or export-c form is trusted by the compiler, so a wrong one would only show as a
+;;; corrupt argument. packaged_consumer_smoke_suite.aln feeds this module the preprocessed core and
+;;; shim headers, AlienDB.kt, adm_jni.aln itself and the driver's own sources before it links
+;;; anything. The bridge is the definition now, so Kotlin and the driver are checked against its
+;;; exports, its core calls against the headers, and the mock hooks against the symbols the smoke
+;;; test renames in its copy.
 (module host.packaged_consumer_jni_check
   (import str :as s)
   (import host.packaged_consumer_jni_abi :as a)

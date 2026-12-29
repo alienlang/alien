@@ -1,9 +1,9 @@
-;;; Pure Alien bridge driver for the POSIX store leaves.
-;;; posix_leaf_s_test.aln compiles this to an object and links it with the leaf under test and the two retired
-;;; oracle leaves. The mutant gate relinks the same object against each mutated leaf, so the run order and the
-;;; first mismatch line are part of the contract. Argument --freestanding skips the libc guard pages and the
-;;; strstr oracle, as the freestanding AArch64 build always did; --aarch64 only picks system call numbers for
-;;; the fault handler on a hosted AArch64 host.
+;;; Pure Alien bridge driver for the POSIX store leaves. posix_leaf_s_suite.aln compiles this to an
+;;; object and links it with the leaf under test and the two retired oracle leaves. The mutant gate
+;;; relinks the same object against each mutated leaf, so the run order and the first mismatch line
+;;; are part of the contract. Argument --freestanding skips the libc guard pages and the strstr
+;;; oracle, as the freestanding AArch64 build always did; --aarch64 only picks system call numbers
+;;; for the fault handler on a hosted AArch64 host.
 
 (import posix_pure_drivers.driver_support :as d)
 (import posix_pure_drivers.bridge_w :as w)

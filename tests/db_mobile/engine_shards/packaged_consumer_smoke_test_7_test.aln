@@ -1,0 +1,10 @@
+#!/usr/bin/env alien-run
+;;; tests/db_mobile/engine_shards/packaged_consumer_smoke_test_7_test.aln -- Shard 7 of 9 of
+;;; packaged_consumer_smoke_suite.aln: the full profile for iOS and the core profile for Android.
+;;; Running packaged_consumer_smoke_suite.aln without --shard still does the whole suite in order.
+
+(import engine_shard_wrapper :as w)
+
+;; Entry point: run this shard.
+(def xa-cli-main () -> i64 (!io !fs-ro !exec)
+  (w/run-shard "packaged_consumer_smoke" "packaged_consumer_smoke_test" 7 9))

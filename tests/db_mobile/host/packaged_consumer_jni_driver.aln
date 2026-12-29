@@ -1,11 +1,12 @@
 ;;; tests/db_mobile/host/packaged_consumer_jni_driver.aln -- Ordered checks of the packaged Android JNI bridge.
 ;;;
-;;; Calls the 31 native methods of the compiled ext/db_mobile/android/adm_jni.aln over the mock JVM and mock core of
-;;; packaged_consumer_jni_host.aln. The first failed check ends the process with that check's exit code, and
-;;; packaged_consumer_smoke_test.aln expects one exact code from every bridge mutant. Two of those mutants move a
-;;; teardown scratch use outside the table lock, and the driver reuses the freed slot in that exact instant.
-;;; Compiled with `build/alien --lib --lib-prefix h_`, because the entries also run on foreign threads. The export
-;;; h_main is the C main; its trap mode runs against planted Alien errors, and its tag mode tags the heap on arm64.
+;;; Calls the 31 native methods of the compiled ext/db_mobile/android/adm_jni.aln over the mock JVM
+;;; and mock core of packaged_consumer_jni_host.aln. The first failed check ends the process with
+;;; that check's exit code, and packaged_consumer_smoke_suite.aln expects one exact code from every
+;;; bridge mutant. Two of those mutants move a teardown scratch use outside the table lock, and the
+;;; driver reuses the freed slot in that exact instant. Compiled with `build/alien --lib
+;;; --lib-prefix h_`, because the entries also run on foreign threads. The export h_main is the C
+;;; main; its trap mode runs against planted Alien errors, and its tag mode tags the heap on arm64.
 
 (import host.packaged_consumer_jni_abi :as a)
 (import host.packaged_consumer_jni_host :as m)
@@ -1305,7 +1306,7 @@
 
 ;; ---- Runner ----
 
-;; Golden OP-OPEN-DEFS list of packaged_consumer_smoke_test.aln, in byte form.
+;; Golden OP-OPEN-DEFS list of packaged_consumer_smoke_suite.aln, in byte form.
 (def- golden-defs () -> (list i64)
   (list 7 1 0 0 0 7 6 0 0 0 3 1 0 0 0 0 0 0 0 3 2 0 0 0 0 0 0 0 7 2 0 0 0 7 2 0 0 0 3 1 0 0 0 0 0 0 0 4 0 0 0 0 0 0 4 64
         7 2 0 0 0 3 3 0 0 0 0 0 0 0 4 0 0 0 0 0 0 240 63 2 3 4 0 0 0 0 0 0 0 2))

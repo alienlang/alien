@@ -1,0 +1,160 @@
+#!/usr/bin/env alien-run
+;;; Typed Alien-S POSIX store leaf gate for Linux. Run header parity, hosted and AArch64 leaf cases,
+;;; real-tree whitebox and guarded deletion checks, edition and open-handle replay, and field layout
+;;; checks. The mutant gates require a passing baseline and the exact first failure for each mutant.
+;;; Case implementations live in posix_cases/. All trees live under TMPDIR.
+;;;
+;;; Run without arguments this is the whole suite, in order. The wired
+;;; engine_shards/posix_leaf_s_test_<k>_test.aln suites each ask for one --shard k/10 instead, so
+;;; the directory runner puts them beside each other, each with its own work directory, process
+;;; group and deadline.
+
+(import sh :as sh)
+(import str :as s)
+(import shard_plan :as shard)
+(import posix_leaf_s_mutants :as pm)
+(import posix_cases.support :as support)
+(import posix_cases.leaf :as leaf)
+(import posix_cases.whitebox :as whitebox)
+(import posix_cases.mutants :as mutants)
+(import posix_cases.replay :as replay)
+
+;; Every work item in order with the shard that owns it, weighed by measured CPU time. An item
+;; "<catalog> k/n" kills every n-th mutant of a catalog from the k-th on, and passes the unmutated
+;; suite first. A shard compiles for itself what its items link, because independent processes can't
+;; safely share a work directory.
+(def- plan () -> (list (pair str i64))
+  '(("header" . 1) ("hosted" . 0) ("aarch64" . 1) ("whitebox" . 7) ("delete" . 4)
+    ("leaf 0/2" . 2) ("leaf 1/2" . 3) ("adapter 0/2" . 4) ("adapter 1/2" . 5)
+    ("flow" . 6) ("flow-mutants 0/1" . 6) ("io" . 7) ("io-mutants 0/2" . 8) ("io-mutants 1/2" . 9)
+    ("layout" . 5)))
+
+;; How many shards the wired suites use.
+(def- shard-count () -> i64 10)
+
+;; Everything the suite must do, pinned independently of the assignment above, so that renaming or
+;; dropping an item there fails the coverage check. Each group of slices k/n names every k below n.
+(def- pinned-items () -> (list str)
+  '("header" "hosted" "aarch64" "whitebox" "delete" "leaf 0/2" "leaf 1/2" "adapter 0/2" "adapter 1/2"
+    "flow" "flow-mutants 0/1" "io" "io-mutants 0/2" "io-mutants 1/2" "layout"))
+
+;; Sizes of the mutant catalogs: leaf, adapter, and the leaf and adapter mutants of the flow and io
+;; replays. A catalog that grows or shrinks without saying so here fails the coverage check.
+(def- pinned-sizes () -> (list i64) (list 274 163 42 44 87 77))
+(def- catalog-sizes () -> (list i64)
+  (append (mutants/catalog-sizes)
+          (list (len (pm/flow-leaf-mutants)) (len (pm/flow-c-mutants))
+                (len (pm/file-leaf-mutants)) (len (pm/file-c-mutants)))))
+
+;; One shard's checkout, private work directory, C compiler and Alien target of this host.
+(defstruct Ctx (root str) (wd str) (cc str) (tgt str))
+
+;; Locate the Alien checkout root containing ext/db_mobile/core/adm_types.h.
+(def- find-root ((dir (? str))) -> (? str) !fs-ro
+  (cond
+    ((or (null dir) (equal dir "")) nil)
+    ((sh/file-p (sh/path-join dir "ext/db_mobile/core/adm_types.h")) dir)
+    (t (let ((p (sh/dirname dir)))
+         (if (or (equal p dir) (equal p "")) nil (find-root p))))))
+
+;; Alien --target triple for the Linux host architecture.
+(def- host-alien-target () -> str !exec
+  (let ((arch (s/trim (at (sh/exec-cmd (list "uname" "-m") "") 1))))
+    (if (or (equal arch "aarch64") (equal arch "arm64")) "aarch64-linux" "x86-64-linux")))
+
+;; Turn the number of failures of a check into an item result, 0 or -1.
+(def- passed ((bad i64)) -> i64 (if (fx= bad 0) 0 -1))
+
+;; Item result of a check whose programs, prepared as (error-or-nil . programs), are built and run
+;; together.
+(def- run-programs ((c Ctx) (prep (pair (? str) (list (vec any))))) -> i64 (!io !fs-ro !exec !actors !try)
+  (let ((bad (nth 0 (support/build-runs (Ctx-wd c) (list (cdr prep))))) (err (car prep)))
+    (if err (progn (print-err (cat "[FAIL] posix_leaf_s " err)) -1) (passed bad))))
+
+;; Run f unless preparing what it links failed with err.
+(def- (prepared !e) ((what str) (err (? str)) (f (fn () i64 !e))) -> i64 (!io !e)
+  (if err (progn (print-err (cat "[FAIL] posix_leaf_s " what " compile: " err)) -1) (funcall f)))
+
+;; Run slice sl of one mutant catalog.
+(def- run-slice ((c Ctx) (catalog str) (sl (pair i64 i64))) -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (let ((root (Ctx-root c)) (wd (Ctx-wd c)) (cc (Ctx-cc c)) (tgt (Ctx-tgt c)))
+    (cond
+      ((equal catalog "leaf")
+       (prepared "mutant bridge" (leaf/build-bridge root wd tgt)
+         (lambda () -> i64 (passed (mutants/check-mutants root wd cc tgt sl)))))
+      ((equal catalog "adapter") (passed (mutants/check-zmutants root wd cc tgt sl)))
+      ((equal catalog "flow-mutants")
+       (passed (replay/check-replay-mutants root wd "flow" cc tgt
+                                            (pm/flow-leaf-mutants) (pm/flow-c-mutants) sl)))
+      ((equal catalog "io-mutants")
+       (passed (replay/check-replay-mutants root wd "io" cc tgt
+                                            (pm/file-leaf-mutants) (pm/file-c-mutants) sl)))
+      (t (print-err (cat "[FAIL] posix_leaf_s: unknown mutant catalog " catalog)) -1))))
+
+;; Run one item by name: 0 when it passed, -1 when it failed.
+(def- run-item ((c Ctx) (name str)) -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (let ((root (Ctx-root c)) (wd (Ctx-wd c)) (cc (Ctx-cc c)) (tgt (Ctx-tgt c)))
+    (cond
+      ((equal name "header") (passed (leaf/check-header-parity root wd cc)))
+      ((equal name "hosted") (run-programs c (leaf/hosted-programs root wd tgt)))
+      ((equal name "aarch64") (run-programs c (leaf/a64-programs root wd)))
+      ((equal name "whitebox") (run-programs c (whitebox/whitebox-programs root wd cc tgt)))
+      ((equal name "delete")
+       (prepared "delete oracle" (leaf/build-oracles root wd tgt)
+         (lambda () -> i64 (run-programs c (whitebox/delete-programs root wd cc tgt)))))
+      ((equal name "flow") (passed (replay/check-replay root wd "flow" cc tgt)))
+      ((equal name "io") (passed (replay/check-replay root wd "io" cc tgt)))
+      ((equal name "layout") (passed (whitebox/check-layout root wd cc)))
+      (t (let* ((words (s/split-ws name)) (sl (shard/parse-slice nil (nth 1 words))))
+           (if (null sl)
+             (progn (print-err (cat "[FAIL] posix_leaf_s: unknown work item " name)) -1)
+             (run-slice c (car words) (car sl))))))))
+
+;; Print the completion record or the failure of a shard and return its status.
+(def- finish ((r (pair i64 str))) -> i64 !io
+  (if (fx= (car r) 0) (print (cdr r)) (print-err (cdr r)))
+  (car r))
+
+;; Run shard k of n with step, and report it.
+(def- (run-steps !e) ((k i64) (n i64) (step (fn (str) i64 !e))) -> i64 (!io !e)
+  (finish (shard/run-shard-items "posix_leaf_s_test" (plan) k n step)))
+
+;; Run shard k of n inside wd. The leaf itself must compile even where no C compiler can link it.
+(def- run-shard ((root str) (wd str) (k i64) (n i64)) -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (let* ((tgt (host-alien-target))
+         (cc (or (sh/sys-which "cc") (sh/sys-which "gcc") (sh/sys-which "clang")))
+         (rc (support/compile-leaf root wd tgt "pleaf_host")))
+    (cond
+      ((not (fx= (at rc 0) 0)) (print-err (cat "[FAIL] posix_leaf_s host leaf compile: " (at rc 2))) 1)
+      ((null cc)
+       (print "[SKIP] posix_leaf_s C11 checks: C compiler not found")
+       (run-steps k n (lambda ((name str)) -> i64 1)))
+      (t (let ((c (make-Ctx root wd cc tgt))) (run-steps k n (lambda ((name str)) -> i64 (run-item c name))))))))
+
+;; Overall gate result: 0 on pass (also on a non-Linux [SKIP]), 1 on any failure.
+(def- gate-rc () -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (let* ((script (sh/getenv "ALIEN_SCRIPT_PATH"))
+         (root (or (if (null script) nil (find-root (sh/dirname script))) (find-root (sh/cwd))))
+         (sel (shard/parse-shard (cdr (sys-argv)) (shard-count)))
+         (os-name (s/trim (at (sh/exec-cmd (list "uname" "-s") "") 1))))
+    (cond
+      ((null sel)
+       (print-err "[FAIL] posix_leaf_s_test: usage: posix_leaf_s_suite.aln [--shard k/10] with 0 <= k < 10") 1)
+      ((null root) (print-err "[FAIL] posix_leaf_s_test: run from the Alien checkout") 1)
+      ((not (and (equal (catalog-sizes) (pinned-sizes)) (shard/plan-ok-p (plan) (shard-count) (pinned-items) nil)))
+       (print-err "[FAIL] posix_leaf_s_test: the shards don't cover the pinned items and mutants exactly once") 1)
+      ((not (equal os-name "Linux"))
+       (print (cat "[SKIP] posix_leaf_s_test: Linux host required (" os-name ")"))
+       (run-steps (car sel) (cdr sel) (lambda ((name str)) -> i64 1)))
+      ((not (sh/exec-p (sh/path-join root "build/alien")))
+       (print-err "[FAIL] posix_leaf_s_test: build/alien not found (run make build first)") 1)
+      (t (let ((rc (sh/with-temp-dir "adm-posix-leaf" (lambda ((wd str)) (run-shard root wd (car sel) (cdr sel))))))
+           (if (fx= rc 0) (print "[PASS] posix_leaf_s_test") 0)
+           rc)))))
+
+;; Entry point: Linux hosts only (Apple slices are compile-audited by c_core_suite's 7-target leaf
+;; check); prints the result code last, as tools/scripts/suite_runner.aln requires of script suites.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (let ((rc (gate-rc)))
+    (print rc)
+    rc))

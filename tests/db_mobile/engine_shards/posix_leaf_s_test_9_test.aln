@@ -1,0 +1,9 @@
+#!/usr/bin/env alien-run
+;;; tests/db_mobile/engine_shards/posix_leaf_s_test_9_test.aln -- Shard 9 of 10 of
+;;; posix_leaf_s_suite.aln: slice 1 of 2 of the open-handle replay mutants.
+;;; Running posix_leaf_s_suite.aln without --shard still does the whole suite in order.
+
+(import engine_shard_wrapper :as w)
+
+;; Entry point: run this shard.
+(def xa-cli-main () -> i64 (!io !fs-ro !exec) (w/run-shard "posix_leaf_s" "posix_leaf_s_test" 9 10))
