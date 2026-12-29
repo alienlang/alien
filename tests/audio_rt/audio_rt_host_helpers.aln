@@ -210,7 +210,7 @@
 
   ;; Extra compile flags of adsp_coreaudio_core_leaf_s.als, which takes sample times and calls the shared shim leaves.
   (def ca-core-leaf-flags () -> (list str)
-    (list "--allow-fp-simd" "--allow-extern-leaf"
+    (list "--allow-fp-simd" "--allow-extern-c" "--allow-extern-leaf"
           (s/join-nonempty
             (list "adsp_s_sh_core_cfg_ok:5:gpr:0" "adsp_s_sh_ca_bufs_check:6:gpr:0" "adsp_s_sh_ca_cb_gate:5:gpr:0"
                   "adsp_s_sh_ca_ts_step:5:gpr:1" "adsp_s_sh_core_val_prep:8:gpr:0" "adsp_s_sh_ca_chunk_ptrs:9:gpr:0"
