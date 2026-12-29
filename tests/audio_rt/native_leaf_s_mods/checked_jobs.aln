@@ -1,0 +1,27 @@
+;;; Bounded subprocess stages for the native leaf test.
+
+(module native_leaf_s_mods.checked_jobs
+  (export checked-jobs expect-stdout)
+  (import audio_rt_pool_helpers :only (SubJob SubRes pool-run))
+  (import str :as s)
+
+  ;; Check every status before handing any result to the next stage.
+  (def- check-statuses ((rs (list SubRes))) -> i64
+    (if (null rs) 0
+      (let ((r (car rs)))
+        (if (fx= (at r 1) 0)
+          (check-statuses (cdr rs))
+          (error (cat (at r 0) " rc=" (str (at r 1)) ":\n" (at r 2) (at r 3)))))))
+
+  ;; Join the full wave and fail before any dependent job can run.
+  (def checked-jobs ((jobs (list SubJob))) -> (list SubRes) (!io !fs-ro !exec !actors !try)
+    (let ((rs (pool-run jobs)))
+      (check-statuses rs)
+      rs))
+
+  ;; A zero exit status alone is insufficient for a behavioral test.
+  (def expect-stdout ((r SubRes) (expected str) (label str)) -> i64 !io
+    (if (equal (s/trim (at r 2)) expected)
+      (progn (print (cat "[OK] " label)) 0)
+      (error (cat (at r 0) ": expected " expected ", got:\n" (at r 2) (at r 3)))))
+)
