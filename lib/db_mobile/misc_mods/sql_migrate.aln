@@ -297,11 +297,19 @@
   ;; Integer and string keys are disjoint in the map's key space.
   (type ValueKey (or i64 str))
 
-  ;; Integers already have a canonical immediate key; other known values retain the original string keys.
-  (def- join-key ((v dbt/DbVal)) -> (? ValueKey)
+  ;; Map key of one value. An integer is its own key. A text is too, unless it begins with byte 255,
+  ;; which marks every other key and never occurs in UTF-8.
+  (def- value-key ((v dbt/DbVal)) -> ValueKey
     (match v
       ((dbt/DbInt n) n)
-      (_ (if (unknown-val-p v) nil (dbt/dbval-key-str v)))))
+      ((dbt/DbText s) (if (and (fx> (len s) 0) (fx= (byte s 0) 255)) (marked-key v) s))
+      (_ (marked-key v))))
+
+  ;; The marker in front of the unambiguous string form of v.
+  (def- marked-key ((v dbt/DbVal)) -> str (cat (bytes-byte 255) (dbt/dbval-key-str v)))
+
+  ;; Key of a join cell, or nil for NULL and NaN, which never match.
+  (def- join-key ((v dbt/DbVal)) -> (? ValueKey) (if (unknown-val-p v) nil (value-key v)))
 
   ;; Prepend right rows in reverse scan order so buckets are ready to probe without sorting their keys.
   (def- build-right-hash ((rs (list dbt/DbRow)) (rcol i64)
@@ -369,21 +377,24 @@
   (def- row-col-or-null ((rv (vec dbt/DbVal)) (c i64)) -> dbt/DbVal
     (if (or (fx< c 0) (fx>= c (vec-len rv))) (dbt/DbNull) (vec-ref rv c)))
 
-  ;; Length-prefix each group key component so its bytes cannot be mistaken for another component.
+  ;; Append each group key component with a tag and a fixed or stored length, so its bytes cannot be
+  ;; mistaken for another component.
   (def- build-group-key ((rv (vec dbt/DbVal)) (gcols (list i64)) (sb !strbuf)) -> str
     (if (null gcols)
       (strbuf-to-str sb)
-      (let ((vk (dbt/dbval-key-str (row-col-or-null rv (car gcols)))))
-        (build-group-key rv (cdr gcols) (strbuf-push-str! (strbuf-push-u32! sb (len vk)) vk)))))
+      (build-group-key rv (cdr gcols)
+        (match (row-col-or-null rv (car gcols))
+          ((dbt/DbInt n) (strbuf-push-u64! (strbuf-push-byte! sb 1) (fx+ n 0)))
+          ((dbt/DbText s) (strbuf-push-str! (strbuf-push-u32! (strbuf-push-byte! sb 2) (len s)) s))
+          (v (let ((vk (dbt/dbval-key-str v)))
+               (strbuf-push-str! (strbuf-push-u32! (strbuf-push-byte! sb 3) (len vk)) vk)))))))
 
-  ;; A single column needs no length prefix. Grouping retains NULL and NaN keys.
+  ;; A single column needs no tag or length. Grouping retains NULL and NaN keys.
   (def- group-key ((rv (vec dbt/DbVal)) (gcols (list i64))) -> ValueKey
     (cond
       ((null gcols) "")
-      ((null (cdr gcols))
-       (let ((v (row-col-or-null rv (car gcols))))
-         (match v ((dbt/DbInt n) n) (_ (dbt/dbval-key-str v)))))
-      (t (build-group-key rv gcols (strbuf-new 32)))))
+      ((null (cdr gcols)) (value-key (row-col-or-null rv (car gcols))))
+      (t (build-group-key rv gcols (strbuf-new 64)))))
 
   ;; Save the first row's original key values only when creating a group.
   (def- group-key-values ((rv (vec dbt/DbVal)) (gcols (list i64)) (i i64) (out (!vec dbt/DbVal))) -> (vec dbt/DbVal)
@@ -398,14 +409,14 @@
       (dbt/DbReal (f64+ (f64 n) (f64 x)))
       (dbt/DbInt (fx+ n x))))
 
-  ;; Inline the comparison direction in the row fold.
-  (defmacro fold-extreme (acc value better-p)
-    `(let ((v# ,value))
+  ;; Keep cell c of row if it is known and compares to acc as mask says, with the masks of qr/qry-cmp3.
+  (defmacro fold-extreme (acc row c mask)
+    `(let ((v# (row-col-or-null ,row ,c)))
        (if (unknown-val-p v#)
          ,acc
          (match ,acc
            ((dbt/DbNull) v#)
-           (_ (if (,better-p (dbt/dbval-compare v# ,acc) 0) v# ,acc))))))
+           (_ (if (fx= (qr/qry-cmp3 v# ,acc ,mask) 2) v# ,acc))))))
 
   ;; Fold one aggregate value `acc` with row `rv` according to `SqlAggKind`.
   (def- fold-agg-one ((agg SqlAggKind) (acc dbt/DbVal) (rv (vec dbt/DbVal))) -> dbt/DbVal
@@ -428,16 +439,16 @@
               ((dbt/DbReal f) (dbt/DbReal (val/canonicalize-f64 (f64+ f x))))
               (_ (dbt/DbReal (val/canonicalize-f64 x))))))
          (_ acc)))
-      ((SqlAggMin c) (fold-extreme acc (row-col-or-null rv c) fx<))
-      ((SqlAggMax c) (fold-extreme acc (row-col-or-null rv c) fx>))))
+      ((SqlAggMin c) (fold-extreme acc rv c 1))
+      ((SqlAggMax c) (fold-extreme acc rv c 4))))
 
-  ;; Read previous aggregate lanes directly while writing the next vector. Null initializes a new group.
-  (def- fold-aggs-loop ((aggs (list SqlAggKind)) (i i64) (rv (vec dbt/DbVal))
-                        (prev (? (vec dbt/DbVal))) (out (!vec dbt/DbVal))) -> (vec dbt/DbVal)
+  ;; Fold row rv into the aggregate lanes from slot on. DbNull initializes a new lane.
+  (def- fold-aggs! ((aggs (list SqlAggKind)) (slot i64) (rv (vec dbt/DbVal)) (lanes (!vec dbt/DbVal)))
+      -> (!vec dbt/DbVal)
     (if (null aggs)
-      out
-      (let ((old (if (null prev) (dbt/DbNull) (vec-ref prev i))))
-        (fold-aggs-loop (cdr aggs) (fx+ i 1) rv prev (vec-set out i (fold-agg-one (car aggs) old rv))))))
+      lanes
+      (fold-aggs! (cdr aggs) (fx+ slot 1) rv
+                  (vec-set lanes slot (fold-agg-one (car aggs) (vec-ref lanes slot) rv)))))
 
   ;; Initialize fresh affine aggregate accumulator vector (`DbInt 0` for COUNT, `DbNull` for SUM/MIN/MAX).
   (def- init-aggs-loop ((aggs (list SqlAggKind)) (i i64) (out (!vec dbt/DbVal))) -> (!vec dbt/DbVal)
@@ -446,28 +457,52 @@
       (let ((z (match (car aggs) ((SqlAggCount _) (dbt/DbInt 0)) (_ (dbt/DbNull)))))
         (init-aggs-loop (cdr aggs) (fx+ i 1) (vec-set out i z)))))
 
-  ;; Group rows `rs` by multi-column keys `gcols` and compute `aggs` in O(R * A) time (tail-rec, deterministic key order).
-  (def- group-rows-loop ((rs (list (vec dbt/DbVal))) (gcols (list i64)) (ng i64) (aggs (list SqlAggKind))
-                         (na i64) (gm (!map ValueKey SqlGroupRow)) (ord (list ValueKey))) -> (list SqlGroupRow)
-    (if (null rs)
-      (collect-groups ord gm nil)
-      (let* ((rv (car rs))
-             (ks (group-key rv gcols))
-             (ex (get-or gm ks nil))
-             (prev (if (null ex) nil (sqlgrouprow-aggs ex)))
-             (keys (if (null ex) (group-key-values rv gcols 0 (vec-make ng (dbt/DbNull))) (sqlgrouprow-keys ex)))
-             (out (fold-aggs-loop aggs 0 rv prev (vec-make na (dbt/DbNull)))))
-        (group-rows-loop (cdr rs) gcols ng aggs na (put gm ks (make-sqlgrouprow keys out))
-                         (if (null ex) (cons ks ord) ord)))))
+  ;; Copy n values of src from i on to out from j on.
+  (def- copy-vals! ((src (vec dbt/DbVal)) (i i64) (n i64) (j i64) (out (!vec dbt/DbVal))) -> (!vec dbt/DbVal)
+    (if (fx<= n 0) out (copy-vals! src (fx+ i 1) (fx- n 1) (fx+ j 1) (vec-set out j (vec-ref src i)))))
 
-  ;; Prepend groups from the reverse insertion order to restore first-seen order.
-  (def- collect-groups ((ks (list ValueKey)) (gm (map ValueKey SqlGroupRow)) (acc (list SqlGroupRow))) -> (list SqlGroupRow)
-    (if (null ks) acc (collect-groups (cdr ks) gm (cons (get gm (car ks)) acc))))
+  ;; Lanes with room for `need` values, at least doubled when they have to grow.
+  (def- room-for! ((lanes (!vec dbt/DbVal)) (need i64)) -> (!vec dbt/DbVal)
+    (let ((n (vec-len lanes)))
+      (if (fx<= need n) lanes (copy-vals! lanes 0 n 0 (vec-make (fx* need 2) (dbt/DbNull))))))
+
+  ;; Grouped rows: the key values of the n groups from the last one back, and the aggregates of group g in lanes
+  ;; g * na on.
+  (struct Groups (keys (list (vec dbt/DbVal))) (n i64) (lanes (vec dbt/DbVal)))
+
+  ;; Group rows `rs` by multi-column keys `gcols` and compute `aggs` in O(R * A) time (tail-rec, deterministic key
+  ;; order). Group g of the n groups so far folds in place into lanes g * na on. Without key columns every row belongs
+  ;; to group 0.
+  (def- group-rows-loop ((rs (list (vec dbt/DbVal))) (gcols (list i64)) (ng i64) (aggs (list SqlAggKind))
+                         (na i64) (gm (!map ValueKey i64)) (keys (list (vec dbt/DbVal))) (n i64)
+                         (lanes (!vec dbt/DbVal))) -> Groups
+    (if (null rs)
+      (make-groups keys n lanes)
+      (let* ((rv (car rs)) (k (group-key rv gcols)) (g (if (null gcols) (fx- n 1) (get-or gm k -1))))
+        (if (fx>= g 0)
+          (group-rows-loop (cdr rs) gcols ng aggs na gm keys n (fold-aggs! aggs (fx* g na) rv lanes))
+          (group-rows-loop (cdr rs) gcols ng aggs na (put gm k n)
+                           (cons (group-key-values rv gcols 0 (vec-make ng (dbt/DbNull))) keys) (fx+ n 1)
+                           (fold-aggs! aggs (fx* n na) rv (room-for! lanes (fx* (fx+ n 1) na))))))))
+
+  ;; Prepend the groups from the last one, g, down to restore first-seen order.
+  (def- collect-groups ((keys (list (vec dbt/DbVal))) (g i64) (na i64) (lanes (vec dbt/DbVal)) (acc (list SqlGroupRow)))
+      -> (list SqlGroupRow)
+    (if (null keys)
+      acc
+      (let ((vals (copy-vals! lanes (fx* g na) na 0 (vec-make na (dbt/DbNull)))))
+        (collect-groups (cdr keys) (fx- g 1) na lanes (cons (make-sqlgrouprow (car keys) vals) acc)))))
+
+  ;; Group rows with room for a few groups before the lanes have to grow.
+  (def- group-rows ((rows (list (vec dbt/DbVal))) (gcols (list i64)) (aggs (list SqlAggKind)) (na i64)) -> Groups
+    (group-rows-loop rows gcols (len gcols) aggs na (map) nil 0
+                     (vec-make (fx* na (if (null gcols) 1 16)) (dbt/DbNull))))
 
   ;; Multi-column GROUP BY over arbitrary row tuples `rows`, returning one `SqlGroupRow` per distinct composite key.
   (def group-rows-multi ((rows (list (vec dbt/DbVal))) (gcols (list i64))
                          (aggs (list SqlAggKind))) -> (list SqlGroupRow)
-    (group-rows-loop rows gcols (len gcols) aggs (len aggs) (map) nil))
+    (let* ((na (len aggs)) (gs (group-rows rows gcols aggs na)))
+      (collect-groups (groups-keys gs) (fx- (groups-n gs) 1) na (groups-lanes gs) nil)))
 
   ;; ---------------------------------------------------------------------------
   ;; 3. Lightweight Declarative SQL Parser & Executor over `en/DbSnap`
@@ -625,15 +660,12 @@
        (let ((iv (parse-i64-tok tok t)))
          (if (null iv) nil (dbt/DbInt iv))))))
 
-  ;; Positive masks encode which outcomes of dbval-compare satisfy a predicate.
-  ;; Negative codes test NULL directly. Every ordinary comparison with NULL or NaN is UNKNOWN.
+  ;; Positive masks encode which orders satisfy a predicate, as in qr/qry-cmp3, where every ordinary
+  ;; comparison with NULL is UNKNOWN. Rows and literals hold no NaN. Negative codes test NULL directly.
   (def- eval-where-cmp ((rv (vec dbt/DbVal)) (cidx i64) (op i64) (lit dbt/DbVal)) -> bool
-    (let ((v (vec-ref rv cidx)))
-      (cond
-        ((fx< op 0)
-         (eq (fx= op -1) (match v ((dbt/DbNull) t) (_ nil))))
-        ((or (unknown-val-p v) (unknown-val-p lit)) nil)
-        (t (not (fx= (fxand op (fxshl 1 (fx+ (dbt/dbval-compare v lit) 1))) 0))))))
+    (if (fx< op 0)
+      (eq (fx= op -1) (match (vec-ref rv cidx) ((dbt/DbNull) t) (_ nil)))
+      (fx= (qr/qry-cmp3 (vec-ref rv cidx) lit op) 2)))
 
   ;; Filter rows by conjunctive WHERE predicates (column index, comparison code, literal).
   (def- row-matches-preds ((rv (vec dbt/DbVal)) (ps (list (pair i64 (pair i64 dbt/DbVal))))) -> bool
@@ -658,46 +690,33 @@
       ((row-matches-preds (car rs) ps) (filter-rows (cdr rs) ps (cons (car rs) acc)))
       (t (filter-rows (cdr rs) ps acc))))
 
-  ;; Merge two sorted row lists on `ocol` (`desc` flag) (tail-rec).
-  (def- merge-rows ((a (list (vec dbt/DbVal))) (b (list (vec dbt/DbVal))) (ocol i64) (desc bool)
-                    (acc (list (vec dbt/DbVal)))) -> (list (vec dbt/DbVal))
-    (cond
-      ((null a) (sc/dbm-rev-append acc b))
-      ((null b) (sc/dbm-rev-append acc a))
-      (t
-       (let* ((c (dbt/dbval-compare (vec-ref (car a) ocol) (vec-ref (car b) ocol)))
-              (take-a (if desc (fx>= c 0) (fx<= c 0))))
-         (if take-a
-           (merge-rows (cdr a) b ocol desc (cons (car a) acc))
-           (merge-rows a (cdr b) ocol desc (cons (car b) acc)))))))
+  ;; Number the rows from i on, which breaks ties by input order, and split off those with a real in column col. A SUM
+  ;; column can mix integers and reals, but qr/qry-sort-rows wants one type per column.
+  (def- number-rows ((rs (list (vec dbt/DbVal))) (col i64) (i i64) (others (list dbt/DbRow)) (reals (list dbt/DbRow)))
+      -> (values (list dbt/DbRow) (list dbt/DbRow))
+    (if (null rs)
+      (values others reals)
+      (let ((row (dbt/make-dbrow i (car rs))))
+        (match (vec-ref (car rs) col)
+          ((dbt/DbReal _) (number-rows (cdr rs) col (fx+ i 1) others (cons row reals)))
+          (_ (number-rows (cdr rs) col (fx+ i 1) (cons row others) reals))))))
 
-  ;; Build the first sorted runs two rows at a time, keeping ties in input order.
-  (def- rows-to-runs ((rs (list (vec dbt/DbVal))) (ocol i64) (desc bool)
-                      (acc (list (list (vec dbt/DbVal))))) -> (list (list (vec dbt/DbVal)))
+  ;; First n rows of a followed by b, without their numbers (tail-rec).
+  (def- take-numbered ((a (list dbt/DbRow)) (b (list dbt/DbRow)) (n i64) (acc (list (vec dbt/DbVal))))
+      -> (list (vec dbt/DbVal))
     (cond
-      ((null rs) (reverse acc))
-      ((null (cdr rs)) (reverse (cons rs acc)))
-      (t
-       (let* ((a (car rs)) (b (car (cdr rs)))
-              (c (dbt/dbval-compare (vec-ref a ocol) (vec-ref b ocol)))
-              (take-a (if desc (fx>= c 0) (fx<= c 0))))
-         (rows-to-runs (cdr (cdr rs)) ocol desc (cons (if take-a (list a b) (list b a)) acc))))))
+      ((or (fx<= n 0) (and (null a) (null b))) (reverse acc))
+      ((null a) (take-numbered b nil n acc))
+      (t (take-numbered (cdr a) b (fx- n 1) (cons (dbt/dbrow-vals (car a)) acc)))))
 
-  ;; Pairwise merge of sorted row runs (tail-rec).
-  (def- merge-row-pairs ((runs (list (list (vec dbt/DbVal)))) (ocol i64) (desc bool)
-                         (acc (list (list (vec dbt/DbVal))))) -> (list (list (vec dbt/DbVal)))
-    (cond
-      ((null runs) (reverse acc))
-      ((null (cdr runs)) (reverse (cons (car runs) acc)))
-      (t (merge-row-pairs (cdr (cdr runs)) ocol desc
-                          (cons (merge-rows (car runs) (car (cdr runs)) ocol desc nil) acc)))))
-
-  ;; Sort row runs to single list (tail-rec).
-  (def- sort-row-runs ((runs (list (list (vec dbt/DbVal)))) (ocol i64) (desc bool)) -> (list (vec dbt/DbVal))
-    (cond
-      ((null runs) nil)
-      ((null (cdr runs)) (car runs))
-      (t (sort-row-runs (merge-row-pairs runs ocol desc nil) ocol desc))))
+  ;; First n of the count rows in the stable order of column col. Reals sort above the NULLs and integers beside them.
+  (def- order-rows ((rs (list (vec dbt/DbVal))) (count i64) (col i64) (desc bool) (n i64)) -> (list (vec dbt/DbVal))
+    (bind (others reals) (number-rows rs col 0 nil nil)
+      (let* ((sks (list (qr/make-sortkey col desc desc)))
+             (top (if (fx< n (fx/ count 4)) n 0))
+             (a (qr/qry-sort-rows others sks 1 top))
+             (b (qr/qry-sort-rows reals sks 1 top)))
+        (if desc (take-numbered b a n nil) (take-numbered a b n nil)))))
 
   ;; Take leading `n` rows (tail-rec).
   (def- take-rows ((rs (list (vec dbt/DbVal))) (n i64) (acc (list (vec dbt/DbVal)))) -> (list (vec dbt/DbVal))
@@ -875,23 +894,23 @@
                (build-group-proj-plan (cdr ps) gmap aidx (cons (cons 0 gp) acc)))))
           (t (build-group-proj-plan (cdr ps) gmap (fx+ aidx 1) (cons (cons 1 aidx) acc)))))))
 
-  ;; Project one `SqlGroupRow` strictly in SELECT projection order according to `plan` (tail-rec).
-  (def- proj-group-one ((gr SqlGroupRow) (plan (list (pair i64 i64))) (i i64)
+  ;; Project one group strictly in SELECT projection order according to `plan`, its aggregates from `base` on
+  ;; (tail-rec).
+  (def- proj-group-one ((keys (vec dbt/DbVal)) (lanes (vec dbt/DbVal)) (base i64) (plan (list (pair i64 i64))) (i i64)
                         (out (!vec dbt/DbVal))) -> (vec dbt/DbVal)
     (if (null plan)
       out
       (let* ((it (car plan))
-             (v (if (fx= (car it) 0)
-                  (vec-ref (sqlgrouprow-keys gr) (cdr it))
-                  (vec-ref (sqlgrouprow-aggs gr) (cdr it)))))
-        (proj-group-one gr (cdr plan) (fx+ i 1) (vec-set out i v)))))
+             (v (if (fx= (car it) 0) (vec-ref keys (cdr it)) (vec-ref lanes (fx+ base (cdr it))))))
+        (proj-group-one keys lanes base (cdr plan) (fx+ i 1) (vec-set out i v)))))
 
-  ;; Project all `SqlGroupRow`s strictly in SELECT projection order (tail-rec).
-  (def- proj-group-rows ((gs (list SqlGroupRow)) (plan (list (pair i64 i64))) (np i64)
-                         (acc (list (vec dbt/DbVal)))) -> (list (vec dbt/DbVal))
-    (if (null gs)
-      (reverse acc)
-      (proj-group-rows (cdr gs) plan np (cons (proj-group-one (car gs) plan 0 (vec-make np (dbt/DbNull))) acc))))
+  ;; Project the groups from the last one, whose aggregates begin at `base`, back to the first (tail-rec).
+  (def- proj-group-rows ((keys (list (vec dbt/DbVal))) (lanes (vec dbt/DbVal)) (base i64) (na i64)
+                         (plan (list (pair i64 i64))) (np i64) (acc (list (vec dbt/DbVal)))) -> (list (vec dbt/DbVal))
+    (if (null keys)
+      acc
+      (proj-group-rows (cdr keys) lanes (fx- base na) na plan np
+                       (cons (proj-group-one (car keys) lanes base plan 0 (vec-make np (dbt/DbNull))) acc))))
 
   ;; Convert a `(list str)` to `(vec str)` (tail-rec).
   (def- str-list-to-vec ((xs (list str)) (i i64) (out (!vec str))) -> (vec str)
@@ -925,39 +944,51 @@
       ((fx>= hit 0) -2)
       (t (find-order-col (cdr cols) target (fx+ idx 1) idx (car cols)))))
 
-  ;; Resolve ORDER BY before LIMIT. Use mode 1 for explicit projections, 2 for wildcard columns,
-  ;; and 0 after consuming ORDER BY.
-  (def- finish-order-limit ((rest (list str)) (out-cols (list str)) (rows (list (vec dbt/DbVal))) (mode i64))
+  ;; Parse an optional ORDER BY over the output columns, which come from a wildcard if `star`. Return the column, or -1
+  ;; without a clause, the direction and the remaining tokens.
+  (def- parse-order ((rest (list str)) (out-cols (list str)) (star bool))
+      -> (res/Result (pair i64 (pair bool (list str))) SqlErr)
+    (cond
+      ((not (and (not (null rest)) (not (null (cdr rest)))
+                 (sql-keyword-p (car rest) "ORDER") (sql-keyword-p (car (cdr rest)) "BY")))
+       (res/Ok (cons -1 (cons nil rest))))
+      ((null (cdr (cdr rest))) (res/Err (SqlParseErr)))
+      (t
+       (bind (label after-key) (parse-order-key (cdr (cdr rest)))
+         (let ((ocol (if star (find-col-idx-loop out-cols label 0 -1) (find-order-col out-cols label 0 -1 ""))))
+           (cond
+             ((fx= ocol -2) (res/Err (SqlBadExpr)))
+             ((fx< ocol 0) (res/Err (SqlUnknownCol)))
+             (t
+              (let* ((dir (if (null after-key) "" (car after-key))) (desc (sql-keyword-p dir "DESC")))
+                (res/Ok (cons ocol (cons desc (if (or desc (sql-keyword-p dir "ASC"))
+                                                (cdr after-key) after-key))))))))))))
+
+  ;; Resolve ORDER BY and LIMIT, then sort, cut and only then project the rows. cidxs are the source columns of the
+  ;; output, or nil when the rows already have its shape.
+  (def- finish-rows ((rest (list str)) (out-cols (list str)) (rows (list (vec dbt/DbVal))) (star bool)
+                     (cidxs (list i64)))
       -> (res/Result SqlResult SqlErr)
-    (if (and (not (fx= mode 0)) (not (null rest)) (not (null (cdr rest)))
-             (sql-keyword-p (car rest) "ORDER") (sql-keyword-p (car (cdr rest)) "BY"))
-      (let ((keys (cdr (cdr rest))))
-        (if (null keys)
+    (with-ok order (parse-order rest out-cols star)
+      (let* ((ocol (car order)) (args (cdr (cdr order)))
+             (limited (and (not (null args)) (sql-keyword-p (car args) "LIMIT"))))
+        (if (and limited (null (cdr args)))
           (res/Err (SqlParseErr))
-          (bind (label after-key) (parse-order-key keys)
-            (let ((ocol (if (fx= mode 2)
-                          (find-col-idx-loop out-cols label 0 -1)
-                          (find-order-col out-cols label 0 -1 ""))))
-              (cond
-                ((fx= ocol -2) (res/Err (SqlBadExpr)))
-                ((fx< ocol 0) (res/Err (SqlUnknownCol)))
-                (t
-                 (let* ((desc (and (not (null after-key)) (sql-keyword-p (car after-key) "DESC")))
-                        (tail (if (or desc (and (not (null after-key)) (sql-keyword-p (car after-key) "ASC")))
-                                (cdr after-key) after-key)))
-                   (finish-order-limit tail out-cols (sort-row-runs (rows-to-runs rows ocol desc nil) ocol desc) 0))))))))
-      (let* ((limited (and (not (null rest)) (sql-keyword-p (car rest) "LIMIT")))
-             (args (if limited (cdr rest) rest)))
-        (if (and limited (null args))
-          (res/Err (SqlParseErr))
-          (let* ((limit (if limited (parse-i64-tok (car args) nil) 0))
-                 (tail (if limited (cdr args) args)))
+          (let* ((limit (if limited (parse-i64-tok (car (cdr args)) nil) 0))
+                 (tail (if limited (cdr (cdr args)) args)))
             (cond
               ((null limit) (res/Err (SqlBadExpr)))
               ((and (not (null tail)) (not (and (equal (car tail) ";") (null (cdr tail)))))
                (res/Err (SqlParseErr)))
-              (t (res/Ok (make-sqlresult (str-list-to-vec out-cols 0 (vec-make (len out-cols) ""))
-                                         (if limited (take-rows rows limit nil) rows))))))))))
+              (t
+               (let* ((count (len rows)) (n (if limited limit count))
+                      (kept (cond
+                              ((fx>= ocol 0)
+                               (order-rows rows count (if (null cidxs) ocol (nth ocol cidxs)) (car (cdr order)) n))
+                              ((fx< n count) (take-rows rows n nil))
+                              (t rows))))
+                 (res/Ok (make-sqlresult (str-list-to-vec out-cols 0 (vec-make (len out-cols) ""))
+                                         (if (null cidxs) kept (proj-rows kept cidxs (len cidxs) nil))))))))))))
 
   ;; Project and validate grouped rows, seeding the single implicit group on empty input.
   (def- finish-grouped ((rows (list (vec dbt/DbVal))) (projs (list (pair str (pair i64 i64))))
@@ -966,9 +997,11 @@
     (with-ok plan (build-group-proj-plan projs (if (null gcols) nil (build-gcol-map gcols 0 (map))) 0 nil)
       (let ((out (if (and implicit (null rows))
                    (list (init-aggs-loop aggs 0 (vec-make (len aggs) (dbt/DbNull))))
-                   (proj-group-rows (group-rows-multi rows gcols aggs) plan (len plan) nil))))
+                   (let* ((na (len aggs)) (gs (group-rows rows gcols aggs na)))
+                     (proj-group-rows (groups-keys gs) (groups-lanes gs) (fx* (fx- (groups-n gs) 1) na) na plan
+                                      (len plan) nil)))))
         (if (rows-finite-p out)
-          (finish-order-limit rest (proj-labels projs nil) out 1)
+          (finish-rows rest (proj-labels projs nil) out nil nil)
           (res/Err (SqlBadExpr))))))
 
   ;; Execute parsed FROM / JOIN / WHERE / GROUP BY / SELECT / ORDER BY / LIMIT pipeline over `snap`.
@@ -1043,13 +1076,12 @@
                              (finish-grouped rows1 projs (car gpr) aggs (cdr gpr) nil)))
                           ((not (null aggs)) (finish-grouped rows1 projs nil aggs rest2 t))
                           ((and (not (null projs)) (null (cdr projs)) (fx= (car (cdr (car projs))) -1))
-                           (finish-order-limit rest2 cols rows1 2))
+                           (finish-rows rest2 cols rows1 t nil))
                           (t
                            (let ((cidxs (proj-plain-cidxs projs nil)))
                              (if (null cidxs)
                                (res/Err (SqlBadExpr))
-                               (finish-order-limit rest2 (proj-labels projs nil)
-                                                   (proj-rows rows1 cidxs (len cidxs) nil) 1))))))))))))))))
+                               (finish-rows rest2 (proj-labels projs nil) rows1 nil cidxs))))))))))))))))
 
   ;; Parse and execute a declarative SQL SELECT query (with optional INNER JOIN, WHERE, multi-col GROUP BY,
   ;; COUNT/SUM/MIN/MAX aggregates, ORDER BY, LIMIT) directly over an immutable AlienDB Mobile snapshot `snap`.

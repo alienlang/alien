@@ -5,10 +5,11 @@
 (import result :as res)
 (import db.types :as dbt)
 (import db_mobile.validate :as val)
+(import db_mobile.codec :as cd)
 (import db_mobile.engine :as en)
 (import db_mobile.sql_migrate :as sm)
-(import step.sql_migrate_fixtures :only (expect error-code-p mk-test-tables mk-seeded-engine create
-                                         query-rows-p sql-count-p sql-counts-p sql-error-p))
+(import step.sql_migrate_fixtures :only (expect error-code-p mk-test-tables mk-seeded-engine create commit-ops put-row
+                                         col local-table query-rows-p sql-count-p sql-counts-p sql-error-p))
 (import step.sql_migrate_plans :only (reopen-for-migration add-column nullable-column one-step step
                                       migrate-one-at-a-time apply-resumable plan-complete
                                       complete-progress-p))
@@ -94,6 +95,62 @@
               (query-rows-p snap "SELECT id, region FROM users ORDER BY region DESC" rows
                 (equal rows (list a b c)))))))
 
+;; A SUM column holds reals beside integers once a group overflows. Every integer sorts before every
+;; real, and LIMIT keeps the first rows of that order.
+(def- mixed-sum-order () -> bool
+  (let* ((top (dbt/DbInt (dbt/DB-I61-MAX))) (low (dbt/DbInt (dbt/DB-I61-MIN)))
+         (snap (en/engine-pub-snap
+                 (commit-ops (mk-seeded-engine)
+                   (list (put-row 2 20 (dbt/DbInt 7) top) (put-row 2 21 (dbt/DbInt 7) top)
+                         (put-row 2 22 (dbt/DbInt 8) low) (put-row 2 23 (dbt/DbInt 8) low)
+                         (put-row 2 24 (dbt/DbInt 9) (dbt/DbInt -5))))))
+         (uids (lambda ((ids (list i64))) -> (list (vec dbt/DbVal)) (id-rows ids nil)))
+         (sums "SELECT uid, SUM(amount) FROM orders GROUP BY uid ORDER BY SUM(amount)"))
+    (and (chk "integer sums sort before real sums"
+              (query-rows-p snap sums rows (equal (first-cells rows nil) (funcall uids (list 9 2 1 3 8 7)))))
+         (chk "descending order reverses integer and real sums"
+              (query-rows-p snap (cat sums " DESC LIMIT 4") rows
+                (equal (first-cells rows nil) (funcall uids (list 7 8 1 3)))))
+         (chk "ORDER BY with a small LIMIT keeps the first of the ties"
+              (query-rows-p snap "SELECT uid FROM orders ORDER BY uid LIMIT 1" rows
+                (equal rows (funcall uids (list 1))))))))
+;; ORDER BY on a projected column sorts the source rows by that column, whatever its place in the output.
+;; false sorts and compares below true, and NULL below both.
+(def- late-projection-and-bools () -> bool
+  (let* ((none (val/col-limit-none))
+         (flags (local-table 1 "flags" "id" (vec 1 2 3) (list (col "id" 'i64 nil) (col "up" 'bool t) (col "n" 'i64 nil))
+                             (vec none none none)))
+         (row (lambda ((id i64) (up dbt/DbVal) (n i64)) -> cd/WriteOp (put-row 1 id up (dbt/DbInt n))))
+         (eng (en/createresult-engine (create (list flags) 1 2 "SALT0003" "eng-create-flags")))
+         (snap (en/engine-pub-snap
+                 (commit-ops eng (list (funcall row 1 (dbt/DbBool t) 30) (funcall row 2 (dbt/DbNull) 10)
+                                       (funcall row 3 (dbt/DbBool nil) 20) (funcall row 4 (dbt/DbBool t) 5)))))
+         (ids (lambda ((name str) (sql str) (want (list i64))) -> bool
+                (chk name (query-rows-p snap sql rows (equal (first-cells rows nil) (id-rows want nil)))))))
+    (and (funcall ids "ORDER BY an output column" "SELECT id, n FROM flags ORDER BY n" (list 4 2 3 1))
+         (funcall ids "ORDER BY an output column with LIMIT" "SELECT id, up, n FROM flags ORDER BY n DESC LIMIT 2"
+                  (list 1 3))
+         (funcall ids "NULL, false, true" "SELECT id, up FROM flags ORDER BY up" (list 2 3 1 4))
+         (funcall ids "true, false, NULL" "SELECT id, up FROM flags ORDER BY up DESC" (list 1 4 3 2))
+         (funcall ids "false is below true" "SELECT id FROM flags WHERE up < TRUE" (list 3))
+         (funcall ids "true is above false" "SELECT id FROM flags WHERE up > FALSE" (list 1 4)))))
+;; A text can neither pass for the marked key of another type nor, in a composite key, for its string form.
+(def- marked-keys () -> bool
+  (let ((groups (lambda ((rows (list (vec dbt/DbVal))) (gcols (list i64))) -> i64
+                  (len (sm/group-rows-multi rows gcols (list (sm/SqlAggCount -1))))))
+        (none (dbt/DbNull)) (one (dbt/DbInt 1)))
+    (and (chk "text with the key marker"
+              (fx= (funcall groups (list (vec none) (vec (dbt/DbText (cat (bytes-byte 255) "N:")))
+                                         (vec (dbt/DbText "N:")) (vec (dbt/DbText ""))) (list 0)) 4))
+         (chk "text equal to the string form of NULL"
+              (fx= (funcall groups (list (vec none one) (vec (dbt/DbText "N:") one) (vec one none) (vec one one))
+                                         (list 0 1)) 4)))))
+;; One-cell rows of integers, and the first cell of each row.
+(def- id-rows ((ids (list i64)) (acc (list (vec dbt/DbVal)))) -> (list (vec dbt/DbVal))
+  (if (null ids) (reverse acc) (id-rows (cdr ids) (cons (vec (dbt/DbInt (car ids))) acc))))
+(def- first-cells ((rows (list (vec dbt/DbVal))) (acc (list (vec dbt/DbVal)))) -> (list (vec dbt/DbVal))
+  (if (null rows) (reverse acc) (first-cells (cdr rows) (cons (vec (vec-ref (car rows) 0)) acc))))
+
 ;; Give migration failures distinct result codes to identify regressions and mutation kills.
 (def- migration-resume-tests () -> i64
   (let* ((cr (create (mk-test-tables) 1 2 "SALT0001" "eng-create"))
@@ -130,7 +187,8 @@
     ((not (g7-group-key-distinctness)) 21)
     ((not (g8-where-op-masks)) 22)
     ((not (and (repeated-version) (resumed-range-bounds) (sum-at-i61-min) (sql-limit-and-join)
-               (null-literals) (stable-order)))
+               (null-literals) (stable-order) (mixed-sum-order)
+               (late-projection-and-bools) (marked-keys)))
      24)
     ((not (g9-mutation-gaps)) 30)
     (t (migration-resume-tests))))
