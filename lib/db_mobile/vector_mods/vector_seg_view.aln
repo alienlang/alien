@@ -211,13 +211,6 @@
            (gu (cd/mul-u60 ucap (fx+ m 1))))
       (if (or (fx< g0 0) (fx< gu 0)) -1 (cd/add-u60 g0 gu))))
 
-  ;; Count set bits in an 8-bit integer value.
-  (def- popcount-u8 ((b i64)) -> i64
-    (fx+ (fx+ (fxand b 1) (fxand (fxshr b 1) 1))
-         (fx+ (fx+ (fxand (fxshr b 2) 1) (fxand (fxshr b 3) 1))
-              (fx+ (fx+ (fxand (fxshr b 4) 1) (fxand (fxshr b 5) 1))
-                   (fx+ (fxand (fxshr b 6) 1) (fxand (fxshr b 7) 1))))))
-
   ;; ---------------------------------------------------------------------------
   ;; Upfront Open Validation Helpers (Section 2.2)
   ;; ---------------------------------------------------------------------------
@@ -270,7 +263,7 @@
              (rem (fxand n 7)))
         (if (and is-last (not (fx= rem 0)) (not (fx= (fxshr b rem) 0)))
           (values nil 0)
-          (scan-tomb-str tstr (fx+ bi 1) tbytes n (fx+ cnt (popcount-u8 b)))))))
+          (scan-tomb-str tstr (fx+ bi 1) tbytes n (fx+ cnt (i64-popcnt b)))))))
 
   ;; Verify tombstones + `node_pks` + `sorted_pk_ord` bijection inside one `with-arena` frame (single copy, zero retained heap).
   (def- verify-tomb-and-pks-in-arena ((raw ext-bytes) (toff i64) (tbytes i64)
@@ -467,21 +460,13 @@
       nil
       (ord-deleted-unchecked view ov-bm u)))
 
-  ;; Copy `ov-bm` into a fresh affine `!u8-vec` of identical length (tail-rec).
-  (def- copy-u8-vec ((src u8-vec) (i i64) (n i64) (dst !u8-vec)) -> !u8-vec
-    (if (fx>= i n) dst (copy-u8-vec src (fx+ i 1) n (u8-vec-set dst i (u8-vec-ref src i)))))
-
-  ;; Return a new fixed-size `u8-vec` with overlay tombstone bit `u` set (pure; returns `ov-bm` unchanged if OOB).
+  ;; Toggle overlay tombstone bit `u` persistently. The deletion path only calls this for live rows.
   (def vseg-ov-set ((ov-bm u8-vec) (u i64)) -> u8-vec
     (let ((bi (fxshr u 3))
           (n (u8-vec-len ov-bm)))
       (if (or (fx< u 0) (fx>= bi n))
         ov-bm
-        (let* ((old (u8-vec-ref ov-bm bi))
-               (nb (fxor old (fxshl 1 (fxand u 7)))))
-          (if (fx= old nb)
-            ov-bm
-            (u8-vec-set (copy-u8-vec ov-bm 0 n (u8-vec-make n 0)) bi nb))))))
+        (u8-vec-set ov-bm bi (fxor (u8-vec-ref ov-bm bi) (fxshl 1 (fxand u 7)))))))
 
   ;; Internal unchecked canonical PK read from `node_pks` (caller proved `0 <= u < n_nodes`; certified i61).
   (def- read-node-pk-unchecked ((view VectorSegView) (u i64)) -> i64
