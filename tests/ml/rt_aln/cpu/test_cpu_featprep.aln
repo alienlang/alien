@@ -16,6 +16,7 @@
   (cond
     ((and (null want) (null got)) t)
     ((or (null want) (null got)) (error (cat label ": length mismatch")))
+    ((not (f64= (car got) (car got))) (error (cat label ": expected " (str want) "; got " (str got))))
     ((let ((d (f64- (car want) (car got))))
        (f64> (if (f64< d 0.0) (f64- 0.0 d) d) 1.0e-6))
      (error (cat label ": expected " (str want) "; got " (str got))))
