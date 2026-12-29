@@ -40,8 +40,8 @@
 (extern-c vc-align "adsp_os_media_voice_cap_slab_align" () -> u32)
 (extern-c vc-init "adsp_os_media_voice_cap_init" ((slab c-ptr) (rate u32)) -> i32)
 (extern-c vc-process "adsp_os_media_voice_cap_process" ((slab c-ptr) (in c-ptr) (out c-ptr) (n u32)) -> i32)
-(extern-c l-init "omg_litmus_init" ((ctx c-ptr) (last i64) (min-reads i64)) -> i64)
-(extern-c l-reader "omg_litmus_reader" ((ctx c-ptr)) -> i64)
+(extern-c l-init "omg_litmus_init" ((ctx c-ptr) (shm c-ptr) (tup c-ptr) (last i64) (min-reads i64)) -> i64)
+(extern-c l-reader "omg_litmus_reader" ((ctx c-ptr) (shm c-ptr) (snap c-ptr)) -> i64)
 (extern-c l-load "omg_load_acq" ((p c-ptr) (i i64)) -> i64)
 (extern-c l-store "omg_store_rel" ((p c-ptr) (i i64) (v i64)) -> i64)
 (extern-c start-litmus "omg_start_litmus" ((ctx c-ptr) (th c-ptr)) -> i32)
@@ -353,9 +353,9 @@
 ;; Read snapshots while another thread publishes 80,000 generations.
 (def- t-litmus () -> i64 !ffi
   (let ((ctx (alloc 640 128)) (th (c-calloc 1 8)))
-    (l-init ctx 80000 1000)
+    (l-init ctx ctx (+ ctx 384) 80000 1000)
     (check (fx= (start-litmus ctx th) 0) "start the litmus writer")
-    (let ((verdict (l-reader ctx)))
+    (let ((verdict (l-reader ctx ctx (+ ctx 512))))
       (join th) (c-free th)
       (check (not (fx= verdict 1)) "x86-64 seqlock torn or mixed-generation snapshot")
       (check (fx= verdict 0) "x86-64 litmus had too little overlap"))

@@ -1,0 +1,86 @@
+;;; Direct checks of the media gate's permit and ring setup calls against byte values and the permit model.
+(module studio.os_media_gate_parity_api
+  (export api-cases)
+  (import studio.os_media_gate_parity_fixture :only (World World-expected World-meta World-ring World-send World-shm
+    World-snap buffer-size check identity max-u64 permit-size ring-size))
+  (import studio.os_media_gate_parity_model :only (model-permit))
+
+  ;; Require every byte in [from, to) to equal v.
+  (def- bytes-are ((p int) (from i64) (to i64) (v i64)) -> bool !ffi
+    (or (>= from to) (and (= (ffi-read-u8 p from) v) (bytes-are p (+ from 1) to v))))
+
+  ;; Require 64-bit words from p on to equal the given ones.
+  (def- words-are ((p int) (xs (list int))) -> bool !ffi
+    (or (null xs) (and (= (ffi-read-u64 p 0) (car xs)) (words-are (+ p 8) (cdr xs)))))
+
+  ;; Init zeroes the page, and each publish advances the sequence by two and stores every field.
+  (def- page-cases ((w World)) -> i64 !ffi
+    (let ((shm (World-shm w)) (e (World-expected w)))
+      (identity e 0 0)
+      (ffi-memset shm 165 (permit-size))
+      (permit-init shm)
+      (check (bytes-are shm 0 (permit-size) 0) "permit init" 1)
+      (publish shm e (max-u64) 9 3 5)
+      (check (words-are shm (list 2 7 4 100 200 300 400 (max-u64) 9 3 5)) "permit publish" 2)
+      (publish shm e 11 (max-u64) 0 1)
+      (check (words-are shm (list 4 7 4 100 200 300 400 11 (max-u64) 0 1)) "permit republish" 3)
+      (permit-init 0) (publish 0 e 1 1 1 1) (publish shm 0 1 1 1 1)
+      (check (words-are shm (list 4 7 4 100 200 300 400 11 (max-u64) 0 1)) "null publish" 4)))
+
+  ;; Init clears the counters and slots, stores the permit page, and leaves all padding alone.
+  (def- ring-cases ((w World)) -> i64 !ffi
+    (let ((r (World-ring w)) (shm (World-shm w)))
+      (ffi-memset r 165 (ring-size))
+      (check (and (= (ring-init 0 shm) -1) (= (ring-init r 0) -1) (bytes-are r 0 (ring-size) 165)) "null ring init" 5)
+      (check (= (ring-init r shm) 0) "ring init status" 6)
+      (check (and (bytes-are r 0 8 0) (bytes-are r 128 136 0) (bytes-are r 256 264 0)) "ring counters" 7)
+      (check (and (bytes-are r 8 128 165) (bytes-are r 136 256 165) (bytes-are r 15728 (ring-size) 165)) "ring padding" 8)
+      (check (and (= (ffi-read-ptr r 264) shm) (bytes-are r 272 15728 0)) "ring permit and slots" 9)
+      (check (and (= (occupancy 0) 0) (= (dropped 0) 0) (= (occupancy r) 0)) "empty occupancy" 10)
+      (ffi-write-u64 r 0 9)
+      (check (= (occupancy r) 4) "occupancy cap" 11)
+      (ffi-write-u64 r 0 2) (ffi-write-u64 r 128 (max-u64)) (ffi-write-u64 r 256 (max-u64))
+      (check (and (= (occupancy r) 3) (= (dropped r) (max-u64))) "wrapped occupancy" 12)))
+
+  ;; Compare both permit readers with the model over snapshot buffers that start out poisoned. Counts as one case.
+  (def- read-case ((w World) (m World) (now int) (blk int) (i i64)) -> i64 !ffi
+    (let ((shm (World-shm w)) (e (World-expected w)) (a (World-send w)) (b (World-send m)))
+      (ffi-memset a 165 128) (ffi-memset b 165 128)
+      (check (= (permit-valid shm e now blk a) (model-permit shm e now blk b)) "permit verdict" i)
+      (check (= (compare-bytes a b 128) 0) "permit snapshot" i)
+      (check (= (permit-valid shm e now blk 0) (model-permit shm e now blk 0)) "permit without a snapshot" i)
+      (ffi-memset a 165 128) (ffi-memset b 165 128)
+      (check (= (snapshot shm a) (model-permit shm 0 0 0 b)) "snapshot verdict" i)
+      (check (= (compare-bytes a b 128) 0) "snapshot bytes" i)
+      1))
+
+  ;; Every window of time against one page. The page is republished with one field changed at a time:
+  ;; changes 1 to 6 are tuple fields, 7 to 10 the valid and rail words, 11 an odd sequence, 12 a zero expiry.
+  (def- read-cases ((w World) (m World) (change i64) (t-ix i64) (n i64)) -> i64 !ffi
+    (cond
+      ((= change 13) n)
+      ((= t-ix 9) (read-cases w m (+ change 1) 0 n))
+      (t (let* ((shm (World-shm w)) (e (World-expected w)) (times (vec 0 1 979 980 981 999 1000 1001 (max-u64))))
+           (permit-init shm)
+           (identity e 0 0)
+           (publish shm e (if (= change 12) 0 1000) 6 (case change (7 0) (8 2) (t 1)) (case change (9 0) (10 2) (t 1)))
+           (if (= change 11) (ffi-write-u64 shm 0 3))
+           (identity e change 0)
+           (read-cases w m change (+ t-ix 1)
+             (+ n (sum-each (lambda ((blk int)) -> i64 (read-case w m (at times t-ix) blk (+ (* 100 change) t-ix)))
+                            (list 0 1 20 21 1000 (max-u64)))))))))
+
+  (def- (sum-each !e) ((f (fn (int) i64 !e)) (xs (list int))) -> i64 !e
+    (if (null xs) 0 (+ (f (car xs)) (sum-each f (cdr xs)))))
+
+  ;; Null pages and tuples fail closed without touching the snapshot.
+  (def- null-reads ((w World)) -> i64 !ffi
+    (let ((shm (World-shm w)) (e (World-expected w)) (a (World-send w)))
+      (permit-init shm) (identity e 0 0) (publish shm e 100000 5 1 1)
+      (ffi-memset a 165 128)
+      (check (and (= (permit-valid 0 e 0 1 a) 0) (= (permit-valid shm 0 0 1 a) 0) (= (snapshot 0 a) 0) (= (snapshot shm 0) 0)
+                  (bytes-are a 0 128 165)) "null reads" 13)))
+
+  ;; Run every direct check and return how many permit reads were compared.
+  (def api-cases ((a World) (b World)) -> i64 !ffi
+    (page-cases a) (ring-cases a) (null-reads a) (read-cases a b 0 0 0)))

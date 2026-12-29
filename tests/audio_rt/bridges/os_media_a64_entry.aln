@@ -30,16 +30,19 @@
   (def- on-error ((skip i64)) -> (list Op)
     (list (Word (a/enc-adds-imm 1 (a/REG-ZR) 0 4095 0)) (Word (a/enc-bcond (a/CC-CS) (fx+ skip 1)))))
 
+  ;; Leaf arguments: the block, then its permit page at 0 and the tuple or snapshot at byte off.
+  (def- block-args ((off i64)) -> (list Op) (list (mov 0 19) (mov 1 19) (Word (a/enc-add-imm 1 2 19 off 0))))
+
   ;; The writer thread: run the leaf on its own stack, then end only this thread.
   (def- writer () -> (list Op)
-    (append (list (mov 0 19) (Call 4)) (append (args 0 (list 0)) (syscall 93))))
+    (append (block-args 384) (append (list (Call 4)) (append (args 0 (list 0)) (syscall 93)))))
 
   ;; A failed mmap or clone ends the process with status 3.
   (def- failed () -> (list Op) (append (args 0 (list 3)) (syscall 94)))
 
   ;; The main thread after clone: run the reader and exit with its verdict.
   (def- reader () -> (list Op)
-    (append (list (mov 0 19) (Call 3) (Word (a/enc-add-imm 1 0 0 (pass-status) 0))) (syscall 94)))
+    (append (block-args 512) (append (list (Call 3) (Word (a/enc-add-imm 1 0 0 (pass-status) 0))) (syscall 94))))
 
   ;; Clone with VM, FS, FILES, SIGHAND, THREAD and SYSVSEM (0x50F00) and the top of the mapping as the stack.
   (def- spawn () -> (list Op)
@@ -53,7 +56,7 @@
            (cloned (append (spawn)
                            (append (list (Word (a/enc-cbz 1 0 to-writer)))
                                    (append (on-error (fx+ (len (reader)) (len (writer)))) tail))))
-           (setup (append (list (mov 19 0)) (append (args 1 (list 25000 500)) (list (Call 2)))))
+           (setup (cons (mov 19 0) (append (block-args 384) (append (args 3 (list 25000 500)) (list (Call 2))))))
            (after (append setup cloned))
            (map-args (append (args 0 (list 0 4096 3 34 0 0))
                              (list (Word (a/enc-movk 1 1 1 1)) (Word (a/enc-movn 1 4 0 0))))))

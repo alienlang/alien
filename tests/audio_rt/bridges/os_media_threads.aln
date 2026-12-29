@@ -4,13 +4,13 @@
 ;;; cross threads go through the acquire and release leaves in os_media_litmus_s.als.
 
 (extern-c c-create "pthread_create" ((th c-ptr) (attr c-ptr) (fn c-ptr) (arg c-ptr)) -> i32)
-(extern-c c-writer "omg_litmus_writer" ((ctx c-ptr)) -> i64)
+(extern-c c-writer "omg_litmus_writer" ((ctx c-ptr) (shm c-ptr) (tup c-ptr)) -> i64)
 (extern-c c-load "omg_load_acq" ((p c-ptr) (i i64)) -> i64)
 (extern-c c-store "omg_store_rel" ((p c-ptr) (i i64) (v i64)) -> i64)
 (extern-c c-produce "adsp_os_media_ring_produce" ((ring c-ptr) (tup c-ptr) (src c-ptr) (n u32) (now u64) (block u64)) -> i32)
 
 ;; Run the litmus writer over the shared block.
-(def- litmus ((ctx int)) -> int !ffi (c-writer ctx) 0)
+(def- litmus ((ctx int)) -> int !ffi (c-writer ctx ctx (+ ctx 384)) 0)
 
 ;; Offer one block until the ring takes it. Only a full ring is worth another try, so return its last result.
 (def- offer ((ring int) (tup int) (src int)) -> i64 !ffi
