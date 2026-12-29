@@ -1,0 +1,266 @@
+;;; media_core_leaf_s fixture B: allocator records, contracts and unpacking.
+;;; Covers amm_s_host_alloc_ok, amm_s_host_alloc_size, amm_s_host_alloc_record,
+;;; amm_s_out_contract_ok, amm_s_check_meta_contract, amm_s_unpack_image_meta,
+;;; amm_s_unpack_probe and amm_s_unpack_meta. Expected values are Python-derived;
+;;; rows pin thresholds with neighbours on both sides where reachable; the
+;;; suite header names the comparisons that stay indistinguishable.
+(import rows :as w)
+
+;; C ABI of the leaf.
+(extern-c leaf-allocok "amm_s_host_alloc_ok" ((own c-ptr) (own_len i64) (slot i64) (nbytes i64)) -> i64)
+(extern-c leaf-allocsize "amm_s_host_alloc_size" ((own c-ptr) (own_len i64) (slot i64) (nbytes i64)) -> i64)
+(extern-c leaf-allocation "amm_s_host_alloc_record" ((own c-ptr) (own_len i64) (slot i64) (addr i64) (nbytes i64)) -> i64)
+(extern-c leaf-outok "amm_s_out_contract_ok" ((own c-ptr) (own_len i64) (meta c-ptr) (meta_len i64)) -> i64)
+(extern-c leaf-metaok "amm_s_check_meta_contract" ((mctx c-ptr) (mctx_len i64) (lens c-ptr) (lens_len i64)) -> i64)
+(extern-c leaf-unpackimg "amm_s_unpack_image_meta" ((wire c-ptr) (wire_len i64) (out c-ptr) (out_len i64) (has i64)) -> i64)
+(extern-c leaf-unpackprobe "amm_s_unpack_probe" ((wire c-ptr) (wire_len i64) (out c-ptr) (out_len i64)) -> i64)
+(extern-c leaf-unpackmeta "amm_s_unpack_meta" ((mctx c-ptr) (mctx_len i64) (lens c-ptr) (lens_len i64) (out c-ptr) (out_len i64)) -> i64)
+
+;; Allocate a zeroed ffi buffer.
+(def- alloc ((n i64)) -> i64 !ffi
+  (let ((p (ffi-alloc-buf (if (fx<= n 0) 1 n))))
+    (if (fx> n 0) (ffi-memset p 0 n) nil)
+    p))
+
+;; Fill a buffer with 0xAA.
+(def- fill-aa ((p i64) (n i64)) -> i64 !ffi (if (fx<= n 0) 0 (ffi-memset p 170 n)))
+
+;; Alloc-ok case; the slot pointer is set to ptr.
+(def- alloc-ok-case ((own-len i64) (slot i64) (nbytes i64) (ptr i64) (isnull bool)) -> str !ffi
+  (if isnull (str (leaf-allocok 0 own-len slot nbytes))
+    (let* ((p (alloc own-len)) (_ (if (and (fx>= slot 0) (fx< (fx* slot 8) own-len)) (ffi-write-i64 p (fx* slot 8) ptr) nil)))
+      (str (leaf-allocok p own-len slot nbytes)))))
+
+;; Alloc-ok with tagged slot stated directly so no i64 holds 0xb4... via a parameter.
+(def- alloc-slot-tagged () -> str !ffi
+  (let ((p (alloc 16))) (str (leaf-allocok p 16 -5476377146882523136 10))))
+
+;; Alloc-ok with tagged nbytes stated directly.
+(def- alloc-nbytes-tagged () -> str !ffi
+  (let ((p (alloc 16))) (str (leaf-allocok p 16 0 -5476377146882523136))))
+
+;; Alloc-size case.
+(def- alloc-size-case ((own-len i64) (slot i64) (nbytes i64) (ptr i64) (isnull bool)) -> str !ffi
+  (if isnull (str (leaf-allocsize 0 own-len slot nbytes))
+    (let* ((p (alloc own-len)) (_ (if (and (fx>= slot 0) (fx< (fx* slot 8) own-len)) (ffi-write-i64 p (fx* slot 8) ptr) nil)))
+      (str (leaf-allocsize p own-len slot nbytes)))))
+
+;; Alloc-record case over a zeroed context.
+(def- alloc-rec-case ((own-len i64) (slot i64) (addr i64) (nbytes i64)) -> str !ffi
+  (let* ((p (alloc own-len)) (rc (leaf-allocation p own-len slot addr nbytes)))
+    (cat "rc=" (str rc) "|hex=" (w/hex (ffi-read-str p own-len)))))
+
+;; Alloc-record case whose slot starts filled.
+(def- alloc-rec-filled ((own-len i64) (slot i64) (addr i64) (nbytes i64) (ptr i64)) -> str !ffi
+  (let* ((p (alloc own-len)) (_ (ffi-write-i64 p (fx* slot 8) ptr))
+         (rc (leaf-allocation p own-len slot addr nbytes)))
+    (cat "rc=" (str rc) "|hex=" (w/hex (ffi-read-str p own-len)))))
+
+;; Out-contract case.
+(def- outcontract-case ((buf i64) (lenv i64) (meta20 i64) (ownlen i64) (metalen i64)) -> str !ffi
+  (let* ((own (alloc (if (fx<= ownlen 0) 1 ownlen)))
+         (_ (if (fx>= ownlen 8) (ffi-write-i64 own 0 buf) nil))
+         (_ (if (fx>= ownlen 16) (ffi-write-i64 own 8 lenv) nil))
+         (meta (alloc (if (fx<= metalen 0) 1 metalen)))
+         (_ (if (fx>= metalen 24) (ffi-write-i32 meta 20 meta20) nil)))
+    (str (leaf-outok own ownlen meta metalen))))
+
+;; Write a meta context.
+(def- put-mctx ((p i64) (p0 i64) (p1 i64) (p2 i64) (l0 i64) (l1 i64) (l2 i64)) -> i64 !ffi
+  (progn (ffi-write-i64 p 0 p0) (ffi-write-i64 p 8 p1) (ffi-write-i64 p 16 p2)
+    (ffi-write-i64 p 24 l0) (ffi-write-i64 p 32 l1) (ffi-write-i64 p 40 l2) 0))
+
+;; Write lens wire.
+(def- put-lens ((p i64) (e0 i64) (e1 i64) (e2 i64)) -> i64 !ffi
+  (progn (ffi-write-i32 p 0 e0) (ffi-write-i32 p 4 e1) (ffi-write-i32 p 8 e2) 0))
+
+;; Meta-contract case.
+(def- metacontract-case ((mctx-len i64) (lens-len i64) (p0 i64) (p1 i64) (p2 i64) (l0 i64) (l1 i64) (l2 i64) (e0 i64) (e1 i64) (e2 i64)) -> str !ffi
+  (let* ((m (alloc (if (fx<= mctx-len 0) 1 mctx-len))) (_ (fill-aa m (if (fx<= mctx-len 0) 1 mctx-len)))
+         (_ (if (fx>= mctx-len 48) (put-mctx m p0 p1 p2 l0 l1 l2) nil))
+         (w (alloc (if (fx<= lens-len 0) 1 lens-len))) (_ (fill-aa w (if (fx<= lens-len 0) 1 lens-len)))
+         (_ (if (fx>= lens-len 12) (put-lens w e0 e1 e2) nil)))
+    (str (leaf-metaok m mctx-len w lens-len))))
+
+;; Unpack-image case with an explicit wire.
+(def- unpack-img-case ((ww i64) (hh i64) (ch i64) (pf i64) (ori i64) (outlen i64) (has i64) (wlen i64)) -> str !ffi
+  (let* ((wire (alloc (if (fx<= wlen 0) 1 wlen))) (_ (fill-aa wire (if (fx<= wlen 0) 1 wlen)))
+         (_ (if (fx>= wlen 4) (ffi-write-i32 wire 0 ww) nil))
+         (_ (if (fx>= wlen 8) (ffi-write-i32 wire 4 hh) nil))
+         (_ (if (fx>= wlen 12) (ffi-write-i32 wire 8 ch) nil))
+         (_ (if (fx>= wlen 16) (ffi-write-i32 wire 12 pf) nil))
+         (_ (if (fx>= wlen 20) (ffi-write-i32 wire 16 ori) nil))
+         (out (alloc (if (fx<= outlen 0) 1 outlen))) (_ (fill-aa out (if (fx<= outlen 0) 1 outlen)))
+         (rc (leaf-unpackimg wire wlen out outlen has)))
+    (cat "rc=" (str rc) "|hex=" (w/hex (ffi-read-str out outlen)))))
+
+;; Short-wire unpack-image case.
+(def- unpack-img-short ((outlen i64) (has i64)) -> str !ffi
+  (let* ((wire (alloc 23)) (out (alloc outlen)) (_ (fill-aa out outlen)) (rc (leaf-unpackimg wire 23 out outlen has)))
+    (cat "rc=" (str rc) "|hex=" (w/hex (ffi-read-str out outlen)))))
+
+;; Unpack-probe case.
+(def- unpack-probe-case ((fmt i64) (ww i64) (hh i64) (ch i64) (bd i64) (inter i64) (prog i64) (ori i64) (outlen i64) (wlen i64)) -> str !ffi
+  (let* ((wire (alloc (if (fx<= wlen 0) 1 wlen))) (_ (ffi-write-i32 wire 0 fmt)) (_ (ffi-write-i32 wire 4 ww))
+         (_ (ffi-write-i32 wire 8 hh)) (_ (ffi-write-i32 wire 12 ch)) (_ (ffi-write-i32 wire 16 bd))
+         (_ (ffi-write-i32 wire 20 inter)) (_ (ffi-write-i32 wire 24 prog)) (_ (ffi-write-i32 wire 28 ori))
+         (out (alloc (if (fx<= outlen 0) 1 outlen))) (_ (fill-aa out (if (fx<= outlen 0) 1 outlen)))
+         (rc (leaf-unpackprobe wire wlen out outlen)))
+    (cat "rc=" (str rc) "|hex=" (w/hex (ffi-read-str out outlen)))))
+
+;; Short-wire unpack-probe case.
+(def- unpack-probe-short ((outlen i64)) -> str !ffi
+  (let* ((wire (alloc 31)) (out (alloc outlen)) (_ (fill-aa out outlen)) (rc (leaf-unpackprobe wire 31 out outlen)))
+    (cat "rc=" (str rc) "|hex=" (w/hex (ffi-read-str out outlen)))))
+
+;; Unpack-meta case.
+(def- unpack-meta-case ((p0 i64) (p1 i64) (p2 i64) (l0 i64) (l1 i64) (l2 i64) (e0 i64) (e1 i64) (e2 i64) (outlen i64)) -> str !ffi
+  (let* ((m (alloc 48)) (_ (put-mctx m p0 p1 p2 l0 l1 l2))
+         (w (alloc 16)) (_ (put-lens w e0 e1 e2))
+         (out (alloc (if (fx<= outlen 0) 1 outlen))) (_ (fill-aa out (if (fx<= outlen 0) 1 outlen)))
+         (rc (leaf-unpackmeta m 48 w 16 out outlen)))
+    (cat "rc=" (str rc) "|hex=" (w/hex (ffi-read-str out outlen)))))
+
+;; Rows for fixture B.
+(def- rows-b () -> (list w/Row) !ffi
+  (list
+    (w/row "allocok.alloc-empty" (alloc-ok-case 16 0 0 0 nil))
+    (w/row "allocok.alloc-filled" (alloc-ok-case 16 0 0 99 nil))
+    (w/row "allocok.alloc-slot1" (alloc-ok-case 16 1 10 0 nil))
+    (w/row "allocok.alloc-slotneg" (alloc-ok-case 16 -1 10 0 nil))
+    (w/row "allocok.alloc-nbytesneg" (alloc-ok-case 16 0 -1 0 nil))
+    (w/row "allocok.alloc-nbytes-max" (alloc-ok-case 16 0 268435456 0 nil))
+    (w/row "allocok.alloc-nbytes-max1" (alloc-ok-case 16 0 268435457 0 nil))
+    (w/row "allocok.meta-slot0" (alloc-ok-case 48 0 10 0 nil))
+    (w/row "allocok.meta-slot2" (alloc-ok-case 48 2 20 0 nil))
+    (w/row "allocok.meta-slot3" (alloc-ok-case 48 3 20 0 nil))
+    (w/row "allocok.meta-slotneg" (alloc-ok-case 48 -1 20 0 nil))
+    (w/row "allocok.meta-nbytes0" (alloc-ok-case 48 0 0 0 nil))
+    (w/row "allocok.meta-nbytes1" (alloc-ok-case 48 0 1 0 nil))
+    (w/row "allocok.meta-nbytes-neg" (alloc-ok-case 48 0 -1 0 nil))
+    (w/row "allocok.len24" (alloc-ok-case 24 0 10 0 nil))
+    (w/row "allocok.null" (alloc-ok-case 16 0 10 0 t))
+    (w/row "allocok.meta-filled" (alloc-ok-case 48 1 10 77 nil))
+    (w/row "allocsize.alloc-0" (alloc-size-case 16 0 0 0 nil))
+    (w/row "allocsize.alloc-10" (alloc-size-case 16 0 10 0 nil))
+    (w/row "allocsize.meta-0" (alloc-size-case 48 0 0 0 nil))
+    (w/row "allocsize.meta-10" (alloc-size-case 48 1 10 0 nil))
+    (w/row "allocsize.bad" (alloc-size-case 16 0 10 5 nil))
+    (w/row "allocrec.ok-alloc" (alloc-rec-case 16 0 1000 10))
+    (w/row "allocrec.addr0" (alloc-rec-case 16 0 0 10))
+    (w/row "allocrec.filled" (alloc-rec-filled 16 0 1000 10 5))
+    (w/row "allocrec.meta-ok" (alloc-rec-case 48 1 2000 20))
+    (w/row "allocrec.meta-slot2" (alloc-rec-case 48 2 3000 30))
+    (w/row "allocrec.meta-badslot" (alloc-rec-case 48 3 3000 30))
+    (w/row "allocrec.meta-nbytes0" (alloc-rec-case 48 0 1000 0))
+    (w/row "outcontract.ok" (outcontract-case 100 123 123 16 24))
+    (w/row "outcontract.own-short" (outcontract-case 100 123 123 15 24))
+    (w/row "outcontract.meta-short" (outcontract-case 100 123 123 16 23))
+    (w/row "outcontract.buf0" (outcontract-case 0 123 123 16 24))
+    (w/row "outcontract.len-mismatch" (outcontract-case 100 123 124 16 24))
+    (w/row "outcontract.ok-unequal" (outcontract-case 999 7 7 16 24))
+    (w/row "metacontract.ok-all" (metacontract-case 48 16 10 20 30 5 6 7 5 6 7))
+    (w/row "metacontract.ok-zero" (metacontract-case 48 16 0 0 0 0 0 0 0 0 0))
+    (w/row "metacontract.mctx-short" (metacontract-case 47 16 10 20 30 5 6 7 5 6 7))
+    (w/row "metacontract.lens-short" (metacontract-case 48 15 10 20 30 5 6 7 5 6 7))
+    (w/row "metacontract.exp0-nonnull" (metacontract-case 48 16 10 0 0 5 0 0 0 0 0))
+    (w/row "metacontract.exp-pos-nobuf" (metacontract-case 48 16 0 20 30 5 6 7 5 6 7))
+    (w/row "metacontract.exp-pos-wronglen" (metacontract-case 48 16 10 20 30 5 6 8 5 6 7))
+    (w/row "metacontract.second-slot" (metacontract-case 48 16 10 20 30 5 5 7 5 6 7))
+    (w/row "metacontract.third-slot" (metacontract-case 48 16 10 20 30 5 6 7 5 6 9))
+    (w/row "metacontract.unequal" (metacontract-case 48 16 100 200 300 11 22 33 11 22 33))
+    (w/row "unpackimg.ok-orient" (unpack-img-case 100 200 259 1 131846 48 1 24))
+    (w/row "unpackimg.noorient" (unpack-img-case 100 200 259 1 131846 48 0 24))
+    (w/row "unpackimg.short-wire" (unpack-img-short 48 1))
+    (w/row "unpackimg.short-out" (unpack-img-case 100 200 1 1 1 47 1 24))
+    (w/row "unpackimg.unequal" (unpack-img-case 7 999 517 9 66051 48 1 24))
+    (w/row "unpackimg.orient2" (unpack-img-case 100 200 259 1 131846 48 2 24))
+    (w/row "unpackimg.orient-neg" (unpack-img-case 100 200 259 1 131846 48 -5 24))
+    (w/row "outcontract.ok-longwire" (outcontract-case 100 123 123 16 32))
+    (w/row "metacontract.exp-high" (metacontract-case 48 16 10 0 0 2147483648 0 0 2147483648 0 0))
+    (w/row "allocok.slot-tagged" (alloc-slot-tagged))
+    (w/row "allocok.nbytes-tagged" (alloc-nbytes-tagged))
+    (w/row "unpackprobe.ok" (unpack-probe-case 2 100 200 259 260 261 262 263 24 32))
+    (w/row "unpackprobe.short-wire" (unpack-probe-short 24))
+    (w/row "unpackprobe.short-out" (unpack-probe-case 2 100 200 1 8 0 1 3 23 32))
+    (w/row "unpackprobe.unequal" (unpack-probe-case 9 7 999 511 512 513 514 515 24 32))
+    (w/row "unpackmeta.ok" (unpack-meta-case 100 200 300 11 22 33 11 22 33 56))
+    (w/row "unpackmeta.bad-contract" (unpack-meta-case 0 200 300 11 22 33 11 22 33 56))
+    (w/row "unpackmeta.short-out" (unpack-meta-case 100 200 300 11 22 33 11 22 33 55))
+    (w/row "unpackmeta.unequal" (unpack-meta-case 1000 2000 3000 5 6 7 5 6 7 56))
+    (w/row "outcontract.len-below" (outcontract-case 100 123 122 16 24))
+    ))
+
+;; Put one expected value; the map goes last for the threading form.
+(def- put-want ((label str) (want str) (m (map str str))) -> (map str str) (put m label want))
+
+;; Wants from the Python models, never from running the leaf.
+(def- wants-b () -> (map str str)
+  (->> (map)
+    (put-want "allocok.alloc-empty" "1")
+    (put-want "allocok.alloc-filled" "0")
+    (put-want "allocok.alloc-slot1" "0")
+    (put-want "allocok.alloc-slotneg" "0")
+    (put-want "allocok.alloc-nbytesneg" "0")
+    (put-want "allocok.alloc-nbytes-max" "1")
+    (put-want "allocok.alloc-nbytes-max1" "0")
+    (put-want "allocok.meta-slot0" "1")
+    (put-want "allocok.meta-slot2" "1")
+    (put-want "allocok.meta-slot3" "0")
+    (put-want "allocok.meta-slotneg" "0")
+    (put-want "allocok.meta-nbytes0" "0")
+    (put-want "allocok.meta-nbytes1" "1")
+    (put-want "allocok.meta-nbytes-neg" "0")
+    (put-want "allocok.len24" "0")
+    (put-want "allocok.null" "0")
+    (put-want "allocok.meta-filled" "0")
+    (put-want "allocsize.alloc-0" "1")
+    (put-want "allocsize.alloc-10" "10")
+    (put-want "allocsize.meta-0" "0")
+    (put-want "allocsize.meta-10" "10")
+    (put-want "allocsize.bad" "0")
+    (put-want "allocrec.ok-alloc" "rc=1|hex=16:e8030000000000000a00000000000000")
+    (put-want "allocrec.addr0" "rc=0|hex=16:00000000000000000000000000000000")
+    (put-want "allocrec.filled" "rc=0|hex=16:05000000000000000000000000000000")
+    (put-want "allocrec.meta-ok" "rc=1|hex=48:0000000000000000d0070000000000000000000000000000000000000000000014000000000000000000000000000000")
+    (put-want "allocrec.meta-slot2" "rc=1|hex=48:00000000000000000000000000000000b80b000000000000000000000000000000000000000000001e00000000000000")
+    (put-want "allocrec.meta-badslot" "rc=0|hex=48:000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000")
+    (put-want "allocrec.meta-nbytes0" "rc=0|hex=48:000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000")
+    (put-want "outcontract.ok" "1")
+    (put-want "outcontract.own-short" "0")
+    (put-want "outcontract.meta-short" "0")
+    (put-want "outcontract.buf0" "0")
+    (put-want "outcontract.len-mismatch" "0")
+    (put-want "outcontract.ok-unequal" "1")
+    (put-want "metacontract.ok-all" "1")
+    (put-want "metacontract.ok-zero" "1")
+    (put-want "metacontract.mctx-short" "0")
+    (put-want "metacontract.lens-short" "0")
+    (put-want "metacontract.exp0-nonnull" "0")
+    (put-want "metacontract.exp-pos-nobuf" "0")
+    (put-want "metacontract.exp-pos-wronglen" "0")
+    (put-want "metacontract.second-slot" "0")
+    (put-want "metacontract.third-slot" "0")
+    (put-want "metacontract.unequal" "1")
+    (put-want "unpackimg.ok-orient" "rc=1|hex=48:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa64000000c800000003aaaaaa01000000060300aaaaaaaaaa")
+    (put-want "unpackimg.noorient" "rc=1|hex=48:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa64000000c800000003aaaaaa01000000010000aaaaaaaaaa")
+    (put-want "unpackimg.short-wire" "rc=0|hex=48:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+    (put-want "unpackimg.short-out" "rc=0|hex=47:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+    (put-want "unpackimg.unequal" "rc=1|hex=48:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa07000000e703000005aaaaaa09000000030201aaaaaaaaaa")
+    (put-want "unpackimg.orient2" "rc=1|hex=48:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa64000000c800000003aaaaaa01000000060300aaaaaaaaaa")
+    (put-want "unpackimg.orient-neg" "rc=1|hex=48:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa64000000c800000003aaaaaa01000000060300aaaaaaaaaa")
+    (put-want "outcontract.ok-longwire" "1")
+    (put-want "metacontract.exp-high" "1")
+    (put-want "allocok.slot-tagged" "0")
+    (put-want "allocok.nbytes-tagged" "0")
+    (put-want "unpackprobe.ok" "rc=1|hex=24:aaaaaaaa0200000064000000c80000000304050607aaaaaa")
+    (put-want "unpackprobe.short-wire" "rc=0|hex=24:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+    (put-want "unpackprobe.short-out" "rc=0|hex=23:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+    (put-want "unpackprobe.unequal" "rc=1|hex=24:aaaaaaaa0900000007000000e7030000ff00010203aaaaaa")
+    (put-want "unpackmeta.ok" "rc=1|hex=56:aaaaaaaaaaaaaaaa64000000000000000b00000000000000c80000000000000016000000000000002c010000000000002100000000000000")
+    (put-want "unpackmeta.bad-contract" "rc=0|hex=56:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+    (put-want "unpackmeta.short-out" "rc=0|hex=55:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+    (put-want "unpackmeta.unequal" "rc=1|hex=56:aaaaaaaaaaaaaaaae8030000000000000500000000000000d0070000000000000600000000000000b80b0000000000000700000000000000")
+    (put-want "outcontract.len-below" "0")))
+
+(def xa-cli-main () -> i64 (!io !ffi) (w/finish (rows-b) (wants-b)))

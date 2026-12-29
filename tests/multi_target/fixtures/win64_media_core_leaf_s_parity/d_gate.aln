@@ -1,0 +1,1068 @@
+;;; media_core_leaf_s fixture D: gate, prepare, outcome, publish, TIFF and JNI.
+;;; Covers amm_s_prepare, amm_s_result, amm_s_outcome, amm_s_trap_text,
+;;; amm_s_handback, amm_s_publish, amm_s_format_teardown_err,
+;;; amm_s_shutdown_outcome, amm_s_tiff_exif_orient, amm_s_jni_format_error,
+;;; amm_s_jni_error, amm_s_jni_admit, amm_s_jni_shape, amm_s_jni_command,
+;;; amm_s_jni_check_in_len, amm_s_jni_check_out_span and amm_s_jni_pack.
+;;; Expected values are Python-derived; rows pin thresholds with neighbours
+;;; on both sides where reachable. The suite header names the comparisons
+;;; that stay indistinguishable. Through prepare the gate shadows the
+;;; in-overlap arm of validate_image_op (prep.g5-overlap reaches the gate),
+;;; while the lim-overlap arm stays reachable via prep.img-overlap (input
+;;; apart, limits overlapping output) and is covered directly in fixture C.
+(import rows :as w)
+
+;; C ABI of the leaf.
+(extern-c leaf-prep "amm_s_prepare"
+  ((kind i64) (prof i64) (args c-ptr) (lim c-ptr) (lim_len i64)
+   (wire c-ptr) (wire_len i64) (out c-ptr) (out_len i64) (olen c-ptr)
+   (olen_len i64) (err c-ptr) (err_len i64)) -> i64)
+(extern-c leaf-result "amm_s_result" ((kind i64) (raw i64) (own c-ptr) (own_len i64) (wire c-ptr) (wire_len i64)) -> i64)
+(extern-c leaf-outcome "amm_s_outcome" ((code i64) (err c-ptr) (err_len i64)) -> i64)
+(extern-c leaf-trap "amm_s_trap_text" ((err c-ptr) (err_len i64) (msg c-ptr)) -> i64)
+(extern-c leaf-hb "amm_s_handback" ((why i64) (rc i64) (req c-ptr) (err c-ptr) (err_len i64)) -> i64)
+(extern-c leaf-pub "amm_s_publish"
+  ((kind i64) (rc i64) (raw i64) (own c-ptr) (own_len i64)
+   (wire c-ptr) (wire_len i64) (out c-ptr) (out_len i64) (olen c-ptr)
+   (olen_len i64) (err c-ptr) (err_len i64)) -> i64)
+(extern-c leaf-tear "amm_s_format_teardown_err" ((dst c-ptr) (dst_len i64) (d i64) (s i64)) -> i64)
+(extern-c leaf-shut "amm_s_shutdown_outcome" ((why i64) (d i64) (s i64) (err c-ptr) (err_len i64)) -> i64)
+(extern-c leaf-tiff "amm_s_tiff_exif_orient" ((tiff c-ptr) (tiff_len i64)) -> i64)
+(extern-c leaf-jf "amm_s_jni_format_error" ((dst c-ptr) (dst_len i64) (code i64) (msg c-ptr)) -> i64)
+(extern-c leaf-je "amm_s_jni_error" ((err c-ptr) (err_len i64) (index i64)) -> i64)
+(extern-c leaf-ja "amm_s_jni_admit" ((kind i64) (args c-ptr) (args_len i64) (err c-ptr) (err_len i64)) -> i64)
+(extern-c leaf-js "amm_s_jni_shape" ((tag i64)) -> i64)
+(extern-c leaf-jc "amm_s_jni_command" ((tag i64) (args c-ptr) (args_len i64) (inn i64) (n i64) (lim i64) (out i64) (olen i64) (prof i64) (cmd c-ptr) (cmd_len i64)) -> i64)
+(extern-c leaf-ji "amm_s_jni_check_in_len" ((n i64) (err c-ptr) (err_len i64)) -> i64)
+(extern-c leaf-jo "amm_s_jni_check_out_span" ((src i64) (n i64) (err c-ptr) (err_len i64)) -> i64)
+(extern-c leaf-jp "amm_s_jni_pack" ((kind i64) (rec c-ptr) (rec_len i64) (fields c-ptr) (fields_len i64) (err c-ptr) (err_len i64)) -> i64)
+
+;; Allocate a zeroed ffi buffer.
+(def- alloc ((n i64)) -> i64 !ffi
+  (let ((p (ffi-alloc-buf (if (fx<= n 0) 1 n))))
+    (if (fx> n 0) (ffi-memset p 0 n) nil)
+    p))
+
+;; Fill with 0xAA.
+(def- fill-aa ((p i64) (n i64)) -> i64 !ffi (if (fx<= n 0) 0 (ffi-memset p 170 n)))
+
+;; Copy hex bytes into a fresh buffer.
+(def- buf-of-hex ((hex str)) -> i64 !ffi
+  (let* ((bs (w/raw hex)) (p (alloc (len bs))))
+    (if (fx> (len bs) 0) (ffi-write-bytes p (len bs) bs) nil)
+    p))
+
+;; Hex of the C string in a zeroed error slot of err-len bytes.
+;; Index of the first NUL in the first err-len bytes, or -1 when there is none.
+(def- err-nul ((p i64) (err-len i64) (i i64)) -> i64 !ffi
+  (cond ((fx>= i err-len) -1) ((fx= (ffi-read-u8 p i) 0) i) (t (err-nul p err-len (fx+ i 1)))))
+
+;; Count bytes in [i..n) that differ from the 0x5a pre-fill byte.
+(def- err-tail-bad ((p i64) (i i64) (n i64) (acc i64)) -> i64 !ffi
+  (if (fx>= i n) acc
+    (err-tail-bad p (fx+ i 1) n (if (fx= (ffi-read-u8 p i) 90) acc (fx+ acc 1)))))
+
+;; Hex of a pre-filled (0x5a) error slot: untouched, nonul:<hex>, <hex> (clean 0x5a tail), or <hex>/tail=<hex>.
+(def- err-hex ((p i64) (err-len i64)) -> str !ffi
+  (if (fx<= err-len 0)
+    "len0"
+    (let ((i (err-nul p err-len 0)))
+      (cond
+        ((fx< i 0)
+         (if (fx= (err-tail-bad p 0 err-len 0) 0) "untouched" (cat "nonul:" (w/hex (ffi-read-str p err-len)))))
+        ((fx= (err-tail-bad p (fx+ i 1) err-len 0) 0)
+         (w/hex (ffi-read-str p i)))
+        (t
+         (cat (w/hex (ffi-read-str p i)) "/tail=" (w/hex (ffi-read-str (fx+ p (fx+ i 1)) (fx- err-len (fx+ i 1))))))))))
+
+;; Allocate an error slot filled with 0x5a so a missing or late NUL is visible.
+(def- alloc-err ((n i64)) -> i64 !ffi
+  (let ((p (alloc n))) (if (fx> n 0) (ffi-memset p 90 n) nil) p))
+
+;; Write an AmmLimits record.
+(def- put-limits ((p i64) (ss i64) (mw i64) (mh i64) (mp i64) (mb i64) (mf i64) (mi i64) (mo i64) (ao i64)) -> i64 !ffi
+  (progn (ffi-write-i32 p 0 ss) (ffi-write-i32 p 4 mw) (ffi-write-i32 p 8 mh)
+    (ffi-write-i64 p 16 mp) (ffi-write-i64 p 24 mb) (ffi-write-i32 p 32 mf)
+    (ffi-write-i32 p 36 mi) (ffi-write-i32 p 40 mo) (ffi-write-u8 p 44 ao) 0))
+
+;; Prepare case: args up to 12 words are passed as twelve scalars (unused zero).
+(def- prep-case ((kind i64) (prof i64) (a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64) (a5 i64) (a6 i64) (a7 i64) (a8 i64) (a9 i64) (a10 i64) (a11 i64)
+                 (llen i64) (ss i64) (mw i64) (mh i64) (mp i64) (mb i64) (mf i64) (mi i64) (mo i64) (ao i64)
+                 (outlen i64) (outnull bool) (outss i64) (outdata i64) (outicc i64) (outexif i64) (outxmp i64)) -> str !ffi
+  (let* ((args (alloc 96)) (_ (ffi-write-i64 args 0 a0)) (_ (ffi-write-i64 args 8 a1))
+         (_ (ffi-write-i64 args 16 a2)) (_ (ffi-write-i64 args 24 a3)) (_ (ffi-write-i64 args 32 a4))
+         (_ (ffi-write-i64 args 40 a5)) (_ (ffi-write-i64 args 48 a6)) (_ (ffi-write-i64 args 56 a7))
+         (_ (ffi-write-i64 args 64 a8)) (_ (ffi-write-i64 args 72 a9)) (_ (ffi-write-i64 args 80 a10))
+         (_ (ffi-write-i64 args 88 a11))
+         (lim (alloc (if (fx<= llen 0) 1 llen))) (_ (fill-aa lim (if (fx<= llen 0) 1 llen)))
+         (_ (if (fx>= llen 48) (put-limits lim ss mw mh mp mb mf mi mo ao) nil))
+         (wire (alloc 56)) (_ (fill-aa wire 56))
+         (out (if outnull 0 (alloc (if (fx<= outlen 0) 1 outlen))))
+         (_ (if outnull nil (fill-aa out (if (fx<= outlen 0) 1 outlen))))
+         (_ (if (or outnull (fx< outlen 4) (not (or (fx= kind 2) (fx= kind 7) (fx= kind 9) (fx= kind 6) (fx= kind 8)))) nil (ffi-write-i32 out 0 outss)))
+         (_ (if (or outnull (fx< outlen 16) (not (or (fx= kind 2) (fx= kind 7) (fx= kind 9)))) nil (ffi-write-i64 out 8 outdata)))
+         (_ (if (or outnull (fx< outlen 16) (not (fx= kind 8))) nil (ffi-write-i64 out 8 outicc)))
+         (_ (if (or outnull (fx< outlen 32) (not (fx= kind 8))) nil (ffi-write-i64 out 24 outexif)))
+         (_ (if (or outnull (fx< outlen 48) (not (fx= kind 8))) nil (ffi-write-i64 out 40 outxmp)))
+         (olen (alloc 8)) (_ (fill-aa olen 8))
+         (err (alloc-err 128))
+         (rc (leaf-prep kind prof args lim llen wire 56 out outlen olen 8 err 128)))
+    (cat "rc=" (str rc) "|err=" (err-hex err 128) "|wire=" (w/hex (ffi-read-str wire 56)) "|out=" (if outnull "null" (w/hex (ffi-read-str out outlen))) "|olen=" (w/hex (ffi-read-str olen 8)))))
+
+;; Result case.
+(def- res-case ((kind i64) (raw i64) (own-hex str) (own-len i64) (wire-hex str) (wire-len i64)) -> str !ffi
+  (let* ((own (buf-of-hex own-hex)) (wire (buf-of-hex wire-hex)))
+    (str (leaf-result kind raw own own-len wire wire-len))))
+
+;; Outcome case.
+(def- out-case ((code i64)) -> str !ffi
+  (let* ((err (alloc-err 128)) (rc (leaf-outcome code err 128)))
+    (cat "rc=" (str rc) "|err=" (err-hex err 128))))
+
+;; Trap case.
+(def- trap-case ((msg str) (isnull bool)) -> str !ffi
+  (let* ((err (alloc-err 128))
+         (sp2 (if isnull 0 (let ((p (alloc (fx+ (len msg) 1)))) (progn (ffi-write-bytes p (len msg) msg) (ffi-write-u8 p (len msg) 0) p))))
+         (rc (leaf-trap err 128 sp2)))
+    (cat "rc=" (str rc) "|err=" (err-hex err 128))))
+
+;; Handback case.
+(def- hb-case ((why i64) (rcin i64) (req str) (isnull bool)) -> str !ffi
+  (let* ((err (alloc-err 128))
+         (sp (if isnull 0 (let ((p (alloc (fx+ (len req) 1)))) (progn (ffi-write-bytes p (len req) req) (ffi-write-u8 p (len req) 0) p))))
+         (rc (leaf-hb why rcin sp err 128)))
+    (cat "rc=" (str rc) "|err=" (err-hex err 128))))
+
+;; Publish case.
+(def- pub-case ((kind i64) (rcin i64) (raw i64) (own-hex str) (own-len i64) (wire-hex str) (wire-len i64) (outlen i64)) -> str !ffi
+  (let* ((own (buf-of-hex own-hex)) (wire (buf-of-hex wire-hex))
+         (out (alloc (if (fx<= outlen 0) 1 outlen))) (_ (fill-aa out (if (fx<= outlen 0) 1 outlen)))
+         (olen (alloc 8)) (_ (fill-aa olen 8)) (err (alloc-err 128))
+         (rc (leaf-pub kind rcin raw own own-len wire wire-len out outlen olen 8 err 128)))
+    (cat "rc=" (str rc) "|err=" (err-hex err 128) "|out=" (w/hex (ffi-read-str out outlen)) "|olen=" (w/hex (ffi-read-str olen 8)))))
+
+;; Teardown case.
+(def- tear-case ((d i64) (s i64) (dst-len i64)) -> str !ffi
+  (let* ((dst (alloc-err (if (fx<= dst-len 0) 1 dst-len))) (rc (leaf-tear dst dst-len d s)))
+    (if (fx= rc 0) "rc=0" (cat "rc=" (str rc) "|err=" (err-hex dst dst-len)))))
+
+;; Shutdown case.
+(def- shut-case ((why i64) (d i64) (s i64)) -> str !ffi
+  (let* ((err (alloc-err 128)) (rc (leaf-shut why d s err 128)))
+    (cat "rc=" (str rc) "|err=" (err-hex err 128))))
+
+;; TIFF case.
+(def- tiff-case ((hex str) (isnull bool)) -> str !ffi
+  (if isnull (str (leaf-tiff 0 0))
+    (let* ((p (buf-of-hex hex)) (rc (leaf-tiff p (len (w/raw hex)))))
+      (str rc))))
+
+;; Hex of n copies of entry, for the many-entry TIFF rows.
+(def- repeat-hex ((entry str) (n i64) (acc str)) -> str
+  (if (fx<= n 0) acc (repeat-hex entry (fx- n 1) (cat acc entry))))
+
+;; Hex of a TIFF with cnt non-orientation entries.
+(def- tiff-cnt-hex ((cnt i64) (cnt-hex str)) -> str
+  (cat "49492a0008000000" cnt-hex (repeat-hex "e70303000100000000000000" cnt "") "00000000"))
+
+;; TIFF case over a zero tail of total bytes after prefix, for the large rows.
+(def- tiff-case-pad ((prefix str) (total i64)) -> str !ffi
+  (let* ((bs (w/raw prefix)) (p (alloc total)) (_ (if (fx> (len bs) 0) (ffi-write-bytes p (len bs) bs) nil)) (rc (leaf-tiff p total)))
+    (str rc)))
+
+;; Teardown case whose zero destination must stay untouched.
+(def- tear-case0 () -> str !ffi
+  (let* ((dst (alloc-err 80)) (rc (leaf-tear dst 0 0 0)))
+    (cat "rc=" (str rc) "|dst=" (w/hex (ffi-read-str dst 80)))))
+
+;; JNI format case whose zero destination must stay untouched.
+(def- jf-case0 ((msg str)) -> str !ffi
+  (let* ((dst (alloc-err 64))
+         (sp (let ((p (alloc (fx+ (len msg) 1)))) (progn (ffi-write-bytes p (len msg) msg) (ffi-write-u8 p (len msg) 0) p)))
+         (rc (leaf-jf dst 0 2 sp)))
+    (cat "rc=" (str rc) "|dst=" (w/hex (ffi-read-str dst 64)))))
+
+;; JNI format case.
+(def- jf-case ((dst-len i64) (code i64) (msg str) (isnull bool)) -> str !ffi
+  (let* ((dst (alloc-err (if (fx<= dst-len 0) 1 dst-len)))
+         (sp (if isnull 0 (let ((p (alloc (fx+ (len msg) 1)))) (progn (ffi-write-bytes p (len msg) msg) (ffi-write-u8 p (len msg) 0) p))))
+         (rc (leaf-jf dst dst-len code sp)))
+    (if (fx= rc 0) "rc=0" (cat "rc=" (str rc) "|err=" (err-hex dst dst-len)))))
+
+;; Outcome with a pre-filled error slot.
+(def- out-filled ((code i64)) -> str !ffi
+  (let* ((err (alloc-err 128)) (rc (leaf-outcome code err 128)))
+    (cat "rc=" (str rc) "|err=" (err-hex err 128))))
+
+;; JNI format with a pre-filled destination.
+(def- jf-filled ((dst-len i64) (code i64) (msg str)) -> str !ffi
+  (let* ((dst (alloc-err (if (fx<= dst-len 0) 1 dst-len)))
+         (sp (let ((p (alloc (fx+ (len msg) 1)))) (progn (ffi-write-bytes p (len msg) msg) (ffi-write-u8 p (len msg) 0) p)))
+         (rc (leaf-jf dst dst-len code sp)))
+    (if (fx= rc 0) "rc=0" (cat "rc=" (str rc) "|err=" (err-hex dst dst-len)))))
+
+;; (removed null-destination case: the leaf would fault writing to a null output)
+
+;; JNI error case.
+(def- je-case ((idx i64)) -> str !ffi
+  (let* ((err (alloc-err 128)) (rc (leaf-je err 128 idx)))
+    (cat "rc=" (str rc) "|err=" (err-hex err 128))))
+
+;; JNI error case with explicit error slice length inside a 16-byte 0x5a buffer.
+(def- je-case-len ((idx i64) (err-len i64)) -> str !ffi
+  (let* ((err (alloc-err 16)) (rc (leaf-je err err-len idx)))
+    (cat "rc=" (str rc) "|err=" (err-hex err 16))))
+
+;; JNI admit case.
+(def- ja-case ((kind i64) (argshex str) (args-len i64)) -> str !ffi
+  (let* ((args (buf-of-hex argshex)) (err (alloc-err 128)) (rc (leaf-ja kind args args-len err 128)))
+    (if (fx= rc 0) "rc=0" (cat "rc=" (str rc) "|err=" (err-hex err 128)))))
+
+;; JNI shape case.
+(def- js-case ((tag i64)) -> str !ffi (str (leaf-js tag)))
+
+;; JNI command case.
+(def- jc-case ((tag i64) (a i64) (b i64) (c i64) (d i64) (e i64) (inn i64) (n i64) (lim i64) (out i64) (olen i64) (prof i64) (cmd-len i64) (args-len i64)) -> str !ffi
+  (let* ((args (alloc 20)) (_ (ffi-write-i32 args 0 a)) (_ (ffi-write-i32 args 4 b))
+         (_ (ffi-write-i32 args 8 c)) (_ (ffi-write-i32 args 12 d)) (_ (ffi-write-i32 args 16 e))
+         (cmd (alloc (if (fx<= cmd-len 0) 1 cmd-len))) (_ (fill-aa cmd (if (fx<= cmd-len 0) 1 cmd-len)))
+         (rc (leaf-jc tag args args-len inn n lim out olen prof cmd cmd-len)))
+    (cat "rc=" (str rc) "|cmd=" (w/hex (ffi-read-str cmd cmd-len)))))
+
+;; JNI in-len case.
+(def- ji-case ((n i64)) -> str !ffi
+  (let* ((err (alloc-err 128)) (rc (leaf-ji n err 128)))
+    (if (fx= rc 0) "rc=0" (cat "rc=" (str rc) "|err=" (err-hex err 128)))))
+
+;; JNI out-span case.
+(def- jo-case ((src i64) (n i64)) -> str !ffi
+  (let* ((err (alloc-err 128)) (rc (leaf-jo src n err 128)))
+    (if (fx= rc 0) "rc=0" (cat "rc=" (str rc) "|err=" (err-hex err 128)))))
+
+;; JNI pack case.
+(def- jp-case ((kind i64) (rec-hex str) (rec-len i64) (fields-len i64)) -> str !ffi
+  (let* ((rec (buf-of-hex rec-hex))
+         (fields (alloc (if (fx<= fields-len 0) 1 fields-len)))
+         (_ (fill-aa fields (if (fx<= fields-len 0) 1 fields-len)))
+         (err (alloc-err 128))
+         (rc (leaf-jp kind rec rec-len fields fields-len err 128)))
+    (cond
+      ((fx= rc -1) "rc=-1")
+      ((fx= rc 0)
+       (cat "rc=0|fields=" (w/hex (ffi-read-str fields fields-len))))
+      (t (cat "rc=" (str rc) "|err=" (err-hex err 128))))))
+
+;; Rows rows a of fixture d, split for the 150-line cap.
+(def- rows-d-a () -> (list w/Row) !ffi
+  (list
+    (w/row "prep.g1-null" (prep-case 2 1 1000 100 5000 10000 10 20 0 0 0 0 0 0 48 48 16384 16384 16777216 67108864 64 67108864 67108864 1 48 t 48 0 0 0 0))
+    (w/row "prep.g1-badsize" (prep-case 2 1 1000 100 5000 10000 10 20 0 0 0 0 0 0 48 48 16384 16384 16777216 67108864 64 67108864 67108864 1 48 nil 47 0 0 0 0))
+    (w/row "prep.g1-baddata" (prep-case 2 1 1000 100 5000 10000 10 20 0 0 0 0 0 0 48 48 16384 16384 16777216 67108864 64 67108864 67108864 1 48 nil 48 99 0 0 0))
+    (w/row "prep.g2-region-prof" (prep-case 7 0 1000 100 5000 10000 10 20 0 0 0 0 0 0 48 48 16384 16384 16777216 67108864 64 67108864 67108864 1 48 nil 48 0 0 0 0))
+    (w/row "prep.g3-thumb-prof" (prep-case 9 0 1000 100 5000 10000 100 200 0 0 0 0 0 0 48 48 16384 16384 16777216 67108864 64 67108864 67108864 1 48 nil 48 0 0 0 0))
+    (w/row "prep.g4-thumbdims" (prep-case 9 1 1000 100 5000 10000 0 200 0 0 0 0 0 0 48 48 16384 16384 16777216 67108864 64 67108864 67108864 1 48 nil 48 0 0 0 0))
+    (w/row "prep.g4-thumbdims-h" (prep-case 9 1 1000 100 5000 10000 100 0 0 0 0 0 0 0 48 48 16384 16384 16777216 67108864 64 67108864 67108864 1 48 nil 48 0 0 0 0))
+    (w/row "prep.g12-preview" (prep-case 9 1 1000 100 5000 10000 100 200 2 0 0 0 0 0 48 48 16384 16384 16777216 67108864 64 67108864 67108864 1 48 nil 48 0 0 0 0))
+    (w/row "prep.g5-overlap" (prep-case 2 1 1000 100 5000 1005 10 20 0 0 0 0 0 0 48 48 16384 16384 16777216 67108864 64 67108864 67108864 1 48 nil 48 0 0 0 0))
+    (w/row "prep.g6-orient-null" (prep-case 1 1 1000 100 5000 0 0 0 0 0 0 0 0 0 48 48 16384 16384 16777216 67108864 64 67108864 67108864 1 48 t 48 0 0 0 0))
+    (w/row "prep.g7-camera-prof" (prep-case 4 0 1000 24 4 4 4 4 2 3 2 10 10000 100 48 48 16384 16384 16777216 67108864 64 67108864 67108864 1 48 nil 48 0 0 0 0))
+    (w/row "prep.g8-probe-bad" (prep-case 6 1 1000 100 5000 0 0 0 0 0 0 0 0 0 48 48 16384 16384 16777216 67108864 64 67108864 67108864 1 24 nil 23 0 0 0 0))
+    (w/row "prep.g8-probe-null" (prep-case 6 1 1000 100 5000 0 0 0 0 0 0 0 0 0 48 48 16384 16384 16777216 67108864 64 67108864 67108864 1 24 t 24 0 0 0 0))
+    (w/row "prep.g9-probe-prof" (prep-case 6 0 1000 100 5000 0 0 0 0 0 0 0 0 0 48 48 16384 16384 16777216 67108864 64 67108864 67108864 1 24 nil 24 0 0 0 0))
+    (w/row "prep.g10-meta-bad" (prep-case 8 1 1000 100 5000 0 0 0 0 0 0 0 0 0 48 48 16384 16384 16777216 67108864 64 67108864 67108864 1 56 nil 56 0 1 0 0))
+    (w/row "prep.g10-meta-null" (prep-case 8 1 1000 100 5000 0 0 0 0 0 0 0 0 0 48 48 16384 16384 16777216 67108864 64 67108864 67108864 1 56 t 56 0 0 0 0))
+    (w/row "prep.g11-meta-prof" (prep-case 8 0 1000 100 5000 0 0 0 0 0 0 0 0 0 48 48 16384 16384 16777216 67108864 64 67108864 67108864 1 56 nil 56 0 0 0 0))
+    (w/row "prep.ok-decode" (prep-case 2 1 1000 100 5000 10000 10 20 0 0 0 0 0 0 48 48 16384 16384 16777216 67108864 64 67108864 67108864 1 48 nil 48 0 0 0 0))
+    (w/row "prep.ok-region" (prep-case 7 1 1000 100 5000 10000 10 20 4 0 0 0 0 0 48 48 16384 16384 16777216 67108864 64 67108864 67108864 1 48 nil 48 0 0 0 0))
+    (w/row "prep.ok-thumb" (prep-case 9 1 1000 100 5000 10000 100 200 1 0 0 0 0 0 48 48 16384 16384 16777216 67108864 64 67108864 67108864 1 48 nil 48 0 0 0 0))
+    (w/row "prep.ok-thumb-prev-neg" (prep-case 9 1 1000 100 5000 10000 100 200 -1 0 0 0 0 0 48 48 16384 16384 16777216 67108864 64 67108864 67108864 1 48 nil 48 0 0 0 0))
+    (w/row "prep.ok-orient" (prep-case 1 1 1000 100 5000 0 0 0 0 0 0 0 0 0 48 48 16384 16384 16777216 67108864 64 67108864 67108864 1 48 nil 48 0 0 0 0))
+    (w/row "prep.ok-camera" (prep-case 4 1 1000 24 4 4 4 4 2 3 2 10 10000 100 48 48 16384 16384 16777216 67108864 64 67108864 67108864 1 48 nil 48 0 0 0 0))
+    (w/row "prep.ok-probe" (prep-case 6 1 1000 100 5000 0 0 0 0 0 0 0 0 0 48 48 16384 16384 16777216 67108864 64 67108864 67108864 1 24 nil 24 0 0 0 0))
+    (w/row "prep.ok-meta" (prep-case 8 1 1000 100 5000 0 0 0 0 0 0 0 0 0 48 48 16384 16384 16777216 67108864 64 67108864 67108864 1 56 nil 56 0 0 0 0))
+    (w/row "prep.ok-encode" (prep-case 3 1 1000 10 2 5 1 1 50 5000 10000 20000 1 0 48 48 16384 16384 16777216 67108864 64 67108864 67108864 1 48 nil 48 0 0 0 0))
+    (w/row "prep.img-overlap" (prep-case 2 1 1000 100 10010 10000 10 20 0 0 0 0 0 0 48 48 16384 16384 16777216 67108864 64 67108864 67108864 1 48 nil 48 0 0 0 0))
+    (w/row "prep.img-badlimits" (prep-case 2 1 1000 100 5000 10000 10 20 0 0 0 0 0 0 48 48 0 16384 16777216 67108864 64 67108864 67108864 1 48 nil 48 0 0 0 0))
+    (w/row "prep.img-badflags" (prep-case 2 1 1000 100 5000 10000 0 20 4 0 0 0 0 0 48 48 16384 16384 16777216 67108864 64 67108864 67108864 1 48 nil 48 0 0 0 0))
+    (w/row "prep.img-badspan" (prep-case 2 1 0 100 5000 10000 10 20 0 0 0 0 0 0 48 48 16384 16384 16777216 67108864 64 67108864 67108864 1 48 nil 48 0 0 0 0))
+    (w/row "prep.img-exceeds" (prep-case 2 1 1000 67108865 300000000 200000000 10 20 0 0 0 0 0 0 48 48 16384 16384 16777216 67108864 64 67108864 67108864 1 48 nil 48 0 0 0 0))
+    (w/row "prep.enc-overlap" (prep-case 3 1 1000 10 2 5 1 1 50 5000 10000 10004 1 0 48 48 16384 16384 16777216 67108864 64 67108864 67108864 1 48 nil 48 0 0 0 0))
+    (w/row "prep.enc-null" (prep-case 3 1 1000 10 2 5 1 1 50 5000 0 20000 1 0 48 48 16384 16384 16777216 67108864 64 67108864 67108864 1 48 nil 48 0 0 0 0))
+    (w/row "prep.enc-prof0" (prep-case 3 1 1000 10 2 5 1 1 50 5000 10000 20000 0 0 48 48 16384 16384 16777216 67108864 64 67108864 67108864 1 48 nil 48 0 0 0 0))
+    (w/row "prep.enc-badlimits" (prep-case 3 1 1000 10 2 5 1 1 50 5000 10000 20000 1 0 48 48 0 16384 16777216 67108864 64 67108864 67108864 1 48 nil 48 0 0 0 0))
+    (w/row "prep.enc-dstbad" (prep-case 3 1 1000 10 2 5 1 0 50 5000 10000 20000 1 0 48 48 16384 16384 16777216 67108864 64 67108864 67108864 1 48 nil 48 0 0 0 0))
+    (w/row "prep.enc-pixbad" (prep-case 3 1 1000 10 2 5 0 1 50 5000 10000 20000 1 0 48 48 16384 16384 16777216 67108864 64 67108864 67108864 1 48 nil 48 0 0 0 0))
+    (w/row "prep.enc-rgba" (prep-case 3 1 1000 40 2 5 3 3 50 5000 10000 20000 1 0 48 48 16384 16384 16777216 67108864 64 67108864 67108864 1 48 nil 48 0 0 0 0))
+    (w/row "prep.enc-argbad" (prep-case 3 1 1000 10 2 5 1 1 101 5000 10000 20000 1 0 48 48 16384 16384 16777216 67108864 64 67108864 67108864 1 48 nil 48 0 0 0 0))
+    (w/row "prep.enc-lenbad" (prep-case 3 1 1000 11 2 5 1 1 50 5000 10000 20000 1 0 48 48 16384 16384 16777216 67108864 64 67108864 67108864 1 48 nil 48 0 0 0 0))
+    (w/row "prep.enc-exceeds" (prep-case 3 1 1000 10 2 5 1 1 50 5000 10000 20000 1 0 48 48 1 16384 16777216 67108864 64 67108864 67108864 1 48 nil 48 0 0 0 0))
+    (w/row "prep.cam-argbad" (prep-case 4 1 0 24 4 4 4 4 2 3 2 10 10000 100 48 48 16384 16384 16777216 67108864 64 67108864 67108864 1 48 nil 48 0 0 0 0))
+    (w/row "prep.cam-stride" (prep-case 4 1 1000 24 4 4 3 4 2 3 2 10 10000 100 48 48 16384 16384 16777216 67108864 64 67108864 67108864 1 48 nil 48 0 0 0 0))
+    (w/row "prep.cam-lenbad" (prep-case 4 1 1000 25 4 4 4 4 2 3 2 10 10000 100 48 48 16384 16384 16777216 67108864 64 67108864 67108864 1 48 nil 48 0 0 0 0))
+    (w/row "prep.cam-cap" (prep-case 4 1 1000 24 4 4 4 4 2 3 2 10 10000 23 48 48 16384 16384 16777216 67108864 64 67108864 67108864 1 48 nil 48 0 0 0 0))
+    (w/row "prep.cam-overlap" (prep-case 4 1 1000 24 4 4 4 4 2 3 2 10 1000 100 48 48 16384 16384 16777216 67108864 64 67108864 67108864 1 48 nil 48 0 0 0 0))
+    (w/row "prep.simple-ok1" (prep-case 1 1 1000 100 5000 0 0 0 0 0 0 0 0 0 48 48 16384 16384 16777216 67108864 64 67108864 67108864 1 48 nil 48 0 0 0 0))
+    (w/row "prep.simple-overlap" (prep-case 1 1 1000 100 1005 0 0 0 0 0 0 0 0 0 48 48 16384 16384 16777216 67108864 64 67108864 67108864 1 48 nil 48 0 0 0 0))
+    (w/row "prep.simple-invalid" (prep-case 1 1 0 100 5000 0 0 0 0 0 0 0 0 0 48 48 16384 16384 16777216 67108864 64 67108864 67108864 1 48 nil 48 0 0 0 0))
+    (w/row "prep.simple-exceeds" (prep-case 1 1 1000 67108865 100000000 0 0 0 0 0 0 0 0 0 48 48 16384 16384 16777216 67108864 64 67108864 67108864 1 48 nil 48 0 0 0 0))
+    (w/row "prep.simple-exceeds2" (prep-case 1 1 1000 67108865 300000000 0 0 0 0 0 0 0 0 0 48 48 16384 16384 16777216 67108864 64 67108864 67108864 1 48 nil 48 0 0 0 0))
+    (w/row "prep.simple-ok6" (prep-case 6 1 1000 100 5000 0 0 0 0 0 0 0 0 0 48 48 16384 16384 16777216 67108864 64 67108864 67108864 1 24 nil 24 0 0 0 0))
+    (w/row "prep.simple-overlap6" (prep-case 6 1 1000 100 1005 0 0 0 0 0 0 0 0 0 48 48 16384 16384 16777216 67108864 64 67108864 67108864 1 24 nil 24 0 0 0 0))
+    (w/row "res.k1-ok" (res-case 1 5 "64000000000000007b00000000000000" 16 "00000000000000000000000000000000000000007b000000" 24))
+    (w/row "res.k1-neg" (res-case 1 -3 "64000000000000007b00000000000000" 16 "00000000000000000000000000000000000000007b000000" 24))
+    (w/row "res.k1-pos-out" (res-case 1 99 "64000000000000007b00000000000000" 16 "00000000000000000000000000000000000000007b000000" 24))
+    (w/row "res.k1-raw1" (res-case 1 1 "64000000000000007b00000000000000" 16 "00000000000000000000000000000000000000007b000000" 24))
+    (w/row "res.k2-ok" (res-case 2 1 "64000000000000007b00000000000000" 16 "00000000000000000000000000000000000000007b000000" 24))
+    (w/row "res.k2-bad" (res-case 2 1 "64000000000000007b00000000000000" 16 "00000000000000000000000000000000000000007c000000" 24))
+    (w/row "res.k2-neg" (res-case 2 -5 "64000000000000007b00000000000000" 16 "00000000000000000000000000000000000000007b000000" 24))
+    (w/row "res.k4-ok" (res-case 4 1 "64000000000000007b00000000000000" 16 "00000000000000000000000000000000000000007b000000" 24))
+    (w/row "res.k4-badcontract" (res-case 4 1 "00000000000000007b00000000000000" 16 "00000000000000000000000000000000000000007b000000" 24))
+    (w/row "res.k6-ok" (res-case 6 1 "64000000000000007b00000000000000" 16 "00000000000000000000000000000000000000007b000000" 24))
+    (w/row "res.k6-badcontract" (res-case 6 1 "00000000000000007b00000000000000" 16 "00000000000000000000000000000000000000007b000000" 24))
+    (w/row "res.k8-ok" (res-case 8 1 "0a0000000000000014000000000000001e00000000000000050000000000000006000000000000000700000000000000" 48 "05000000060000000700000000000000" 16))
+    (w/row "res.k8-bad" (res-case 8 1 "000000000000000014000000000000001e00000000000000050000000000000006000000000000000700000000000000" 48 "05000000060000000700000000000000" 16))
+    (w/row "res.k8-neg" (res-case 8 -2 "0a0000000000000014000000000000001e00000000000000050000000000000006000000000000000700000000000000" 48 "05000000060000000700000000000000" 16))
+    (w/row "out.ok" (out-case 0))
+    (w/row "out.1" (out-case 1))
+    (w/row "out.2" (out-case 2))
+    (w/row "out.5" (out-case 5))
+    (w/row "out.6-bad" (out-case 6))
+    (w/row "trap.msg" (trap-case "hello" nil))
+    (w/row "trap.empty" (trap-case "" nil))
+    (w/row "trap.null" (trap-case "hello" t))
+    (w/row "trap.one" (trap-case "a" nil))
+    (w/row "hb.why0" (hb-case 0 42 "oops" nil))
+    (w/row "hb.why1" (hb-case 1 42 "oops" nil))
+    (w/row "hb.why5" (hb-case 5 0 "oops" nil))
+    (w/row "hb.reqnull" (hb-case 0 7 "oops" t))
+    (w/row "hb.reqempty" (hb-case 0 7 "" nil))
+    (w/row "pub.k4" (pub-case 4 33 0 "64000000000000007b00000000000000" 16 "64000000c80000000100000001000000010000007b000000" 24 48))
+    (w/row "pub.k1-ok" (pub-case 1 0 5 "64000000000000007b00000000000000" 16 "000000000000000000000000000000000000000000000000" 24 48))
+    (w/row "pub.k1-fail" (pub-case 1 -3 5 "64000000000000007b00000000000000" 16 "000000000000000000000000000000000000000000000000" 24 48))
+    (w/row "pub.k2-fail" (pub-case 2 -2 0 "64000000000000007b00000000000000" 16 "64000000c80000000100000001000000010000007b000000" 24 48))
+    (w/row "pub.k3-fail" (pub-case 3 -2 0 "64000000000000007b00000000000000" 16 "64000000c80000000100000001000000010000007b000000" 24 48))
+    (w/row "pub.k6-ok" (pub-case 6 0 0 "64000000000000007b00000000000000" 16 "0200000064000000c80000000100000008000000000000000100000003000000" 32 24))
+    (w/row "pub.k6-fail" (pub-case 6 -1 0 "64000000000000007b00000000000000" 16 "0200000064000000c80000000100000008000000000000000100000003000000" 32 24))
+    (w/row "pub.k8-ok" (pub-case 8 0 0 "6400000000000000c8000000000000002c010000000000000b0000000000000016000000000000002100000000000000" 48 "0b000000160000002100000000000000" 16 56))
+    (w/row "pub.k8-bad" (pub-case 8 0 0 "0000000000000000c8000000000000002c010000000000000b0000000000000016000000000000002100000000000000" 48 "0b000000160000002100000000000000" 16 56))
+    (w/row "pub.k2-ok" (pub-case 2 0 0 "64000000000000007b00000000000000" 16 "64000000c80000000301000001000000060302007b000000" 24 48))
+    (w/row "pub.k2-badcontract" (pub-case 2 0 0 "64000000000000007b00000000000000" 16 "64000000c80000000301000001000000060302007c000000" 24 48))
+    (w/row "pub.k3-ok" (pub-case 3 0 0 "64000000000000007b00000000000000" 16 "00000000000000000000000000000000000000007b000000" 24 48))
+    (w/row "pub.k3-badcontract" (pub-case 3 0 0 "00000000000000007b00000000000000" 16 "00000000000000000000000000000000000000007b000000" 24 48))
+    (w/row "pub.k7-ok" (pub-case 7 0 0 "64000000000000007b00000000000000" 16 "64000000c80000000100000001000000010000007b000000" 24 48))
+    (w/row "tear.ok" (tear-case 0 0 128))
+    (w/row "tear.neg" (tear-case -5 3 128))
+    (w/row "tear.small" (tear-case 0 0 79))
+    (w/row "tear.exact80" (tear-case 1 2 80))
+    (w/row "shut.why0" (shut-case 0 0 0))
+    (w/row "shut.why2" (shut-case 2 0 0))
+    (w/row "shut.fail" (shut-case 1 -1 5))
+    (w/row "tiff.null" (tiff-case "" t))
+    (w/row "tiff.short7" (tiff-case "00000000000000" nil))
+    (w/row "tiff.short8" (tiff-case "0000000000000000" nil))
+    (w/row "tiff.le-ok" (tiff-case "49492a00080000000200e7030300010000000000000012010300010000000300000000000000" nil))
+    (w/row "tiff.le-first" (tiff-case "49492a0008000000010012010300010000000500000000000000" nil))
+    (w/row "tiff.be-ok" (tiff-case "4d4d002a00000008000203e70003000000010000000001120003000000010007000000000000" nil))
+    (w/row "tiff.le-val1" (tiff-case "49492a0008000000010012010300010000000100000000000000" nil))
+    (w/row "tiff.le-val8" (tiff-case "49492a0008000000010012010300010000000800000000000000" nil))
+    (w/row "tiff.le-val0" (tiff-case "49492a0008000000010012010300010000000000000000000000" nil))
+    (w/row "tiff.le-val9" (tiff-case "49492a0008000000010012010300010000000900000000000000" nil))
+    (w/row "tiff.le-typ2" (tiff-case "49492a0008000000010012010200010000000300000000000000" nil))
+    (w/row "tiff.le-ecnt0" (tiff-case "49492a0008000000010012010300000000000300000000000000" nil))
+    (w/row "tiff.le-ecnt2" (tiff-case "49492a0008000000010012010300020000000300000000000000" nil))
+    (w/row "tiff.le-notag" (tiff-case "49492a00080000000100e7030300010000000300000000000000" nil))
+    (w/row "tiff.le-ifd7" (tiff-case "49492a0007000000" nil))
+    (w/row "tiff.le-ifd8" (tiff-case "49492a0008000000000000000000" nil))
+    (w/row "tiff.be-ifd8" (tiff-case "4d4d002a00000008000000000000" nil))
+    ))
+
+;; Rows rows b of fixture d, split for the 150-line cap.
+(def- rows-d-b () -> (list w/Row) !ffi
+  (list
+    (w/row "tiff.le-code43" (tiff-case "49492b0008000000010012010300010000000500000000000000" nil))
+    (w/row "tiff.be-code41" (tiff-case "4d4d002900000008000101120003000000010000000700000000" nil))
+    (w/row "tiff.le-cnt256" (tiff-case (tiff-cnt-hex 256 "0001") nil))
+    (w/row "tiff.le-cnt257" (tiff-case (tiff-cnt-hex 257 "0101") nil))
+    (w/row "tiff.le-ifd-max" (tiff-case-pad "49492a00feff0000" 65536))
+    (w/row "tiff.le-ifd-over" (tiff-case "49492a00ffff0000" nil))
+    (w/row "tiff.big-eff" (tiff-case-pad "49492a0008000000010012010300010000000200000000000000" 70020))
+    (w/row "tiff.big-over-eff" (tiff-case-pad "49492a0004000100" 70000))
+    (w/row "tiff.order-bad" (tiff-case "41422a0008000000010012010300010000000500000000000000" nil))
+    (w/row "jni_fmt.small" (jf-case 15 0 (w/raw "68656c6c6f") nil))
+    (w/row "jni_fmt.exact16-empty" (jf-case 16 0 (w/raw "") nil))
+    (w/row "jni_fmt.exact16-msg" (jf-case 16 9 (w/raw "6869") nil))
+    (w/row "jni_fmt.code9" (jf-case 64 9 (w/raw "6869") nil))
+    (w/row "jni_fmt.code10" (jf-case 64 10 (w/raw "6869") nil))
+    (w/row "jni_fmt.codneg" (jf-case 64 -5 (w/raw "6869") nil))
+    (w/row "jni_fmt.null" (jf-case 64 0 (w/raw "6869") t))
+    (w/row "jni_fmt.sanitize" (jf-case 64 2 (w/raw "6101025a7fc280") nil))
+    (w/row "jni_fmt.long" (jf-case 600 0 (w/raw (cat
+      "414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141"
+      "414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141"
+      "414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141"
+      "414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141"
+      "414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141"
+      "414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141"
+      "414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141"
+      "414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141"
+      "414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141"
+      "414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141"
+      )) nil))
+    (w/row "jni_err.1" (je-case 1))
+    (w/row "jni_err.18" (je-case 18))
+    (w/row "jni_err.19-bad" (je-case 19))
+    (w/row "jni_admit.short" (ja-case 7 "00000000000000000000000000000000000000" 19))
+    (w/row "jni_admit.k7-ok" (ja-case 7 "0000000000000000010000000100000000000000" 20))
+    (w/row "jni_admit.k7-neg-a" (ja-case 7 "ffffffff00000000010000000100000000000000" 20))
+    (w/row "jni_admit.k7-neg-b" (ja-case 7 "00000000ffffffff010000000100000000000000" 20))
+    (w/row "jni_admit.k7-c0" (ja-case 7 "0000000000000000000000000100000000000000" 20))
+    (w/row "jni_admit.k7-d0" (ja-case 7 "0000000000000000010000000000000000000000" 20))
+    (w/row "jni_admit.k7-cneg" (ja-case 7 "0000000000000000fbffffff0100000000000000" 20))
+    (w/row "jni_admit.k9-ok" (ja-case 9 "64000000c8000000000000000000000000000000" 20))
+    (w/row "jni_admit.k9-a0" (ja-case 9 "00000000c8000000000000000000000000000000" 20))
+    (w/row "jni_admit.k10-b0" (ja-case 10 "6400000000000000000000000000000000000000" 20))
+    (w/row "jni_admit.k9-a-max" (ja-case 9 "ffff000001000000000000000000000000000000" 20))
+    (w/row "jni_admit.k9-a-over" (ja-case 9 "0000010001000000000000000000000000000000" 20))
+    (w/row "jni_admit.k9-b-over" (ja-case 9 "0100000000000100000000000000000000000000" 20))
+    (w/row "jni_admit.k3-ok" (ja-case 3 "64000000c8000000020000000300000032000000" 20))
+    (w/row "jni_admit.k3-d0" (ja-case 3 "64000000c8000000020000000000000032000000" 20))
+    (w/row "jni_admit.k3-d5" (ja-case 3 "64000000c8000000020000000500000032000000" 20))
+    (w/row "jni_admit.k3-c0" (ja-case 3 "64000000c8000000000000000300000032000000" 20))
+    (w/row "jni_admit.k3-c4" (ja-case 3 "64000000c8000000040000000300000032000000" 20))
+    (w/row "jni_admit.k3-a0" (ja-case 3 "00000000c8000000020000000300000032000000" 20))
+    (w/row "jni_admit.k3-b0" (ja-case 3 "6400000000000000020000000300000032000000" 20))
+    (w/row "jni_admit.k3-e-neg" (ja-case 3 "64000000c80000000200000003000000ffffffff" 20))
+    (w/row "jni_admit.k3-e100" (ja-case 3 "64000000c8000000020000000300000064000000" 20))
+    (w/row "jni_admit.k3-e101" (ja-case 3 "64000000c8000000020000000300000065000000" 20))
+    (w/row "jni_admit.k-other" (ja-case 5 "0000000000000000000000000000000000000000" 20))
+    (w/row "jni_shape.6" (js-case 6))
+    (w/row "jni_shape.3" (js-case 3))
+    (w/row "jni_shape.8" (js-case 8))
+    (w/row "jni_shape.10" (js-case 10))
+    (w/row "jni_shape.0" (js-case 0))
+    (w/row "jni_shape.7" (js-case 7))
+    (w/row "jni_cmd.short-args" (jc-case 3 100 200 2 3 50 1000 50 5000 10000 20000 1 88 19))
+    (w/row "jni_cmd.short-cmd" (jc-case 3 100 200 2 3 50 1000 50 5000 10000 20000 1 87 20))
+    (w/row "jni_cmd.k3" (jc-case 3 100 200 2 3 50 1000 50 5000 10000 20000 1 88 20))
+    (w/row "jni_cmd.k6" (jc-case 6 100 200 2 3 50 1000 50 5000 10000 20000 1 88 20))
+    (w/row "jni_cmd.k8" (jc-case 8 100 200 2 3 50 1000 50 5000 10000 20000 1 88 20))
+    (w/row "jni_cmd.k7" (jc-case 7 100 200 11 22 50 1000 50 5000 10000 20000 1 88 20))
+    (w/row "jni_cmd.k10" (jc-case 10 100 200 33 44 50 1000 50 5000 10000 20000 1 88 20))
+    (w/row "jni_cmd.k-other" (jc-case 5 100 200 2 3 50 1000 50 5000 10000 20000 1 88 20))
+    (w/row "jni_inlen.0" (ji-case 0))
+    (w/row "jni_inlen.neg" (ji-case -5))
+    (w/row "jni_inlen.1" (ji-case 1))
+    (w/row "jni_inlen.max" (ji-case 67108864))
+    (w/row "jni_inlen.over" (ji-case 67108865))
+    (w/row "jni_outspan.ok" (jo-case 1000 10))
+    (w/row "jni_outspan.max" (jo-case 1000 2147483647))
+    (w/row "jni_outspan.over" (jo-case 1000 2147483648))
+    (w/row "jni_outspan.null-len" (jo-case 0 10))
+    (w/row "jni_outspan.null-zero" (jo-case 0 0))
+    (w/row "jni_outspan.null-neg" (jo-case 0 -5))
+    (w/row "jni_pack.probe-ok" (jp-case 6 "180000000200000064000000c80000000108000103000000" 24 32))
+    (w/row "jni_pack.probe-badrec" (jp-case 6 "180000000200000064000000c80000000108000103000000" 23 32))
+    (w/row "jni_pack.probe-badfields" (jp-case 6 "180000000200000064000000c80000000108000103000000" 24 31))
+    (w/row "jni_pack.probe-fmt-over" (jp-case 6 "180000000000008064000000c80000000108000103000000" 24 32))
+    (w/row "jni_pack.probe-w-over" (jp-case 6 "180000000200000000000080c80000000108000103000000" 24 32))
+    (w/row "jni_pack.probe-h-max" (jp-case 6 "180000000200000064000000ffffff7f0108000103000000" 24 32))
+    (w/row "jni_pack.img-ok" (jp-case 5 "30000000000000000000000000000000000000000000000064000000c800000003000000010000000502010000000000" 48 24))
+    (w/row "jni_pack.img-thumb-ok" (jp-case 10 "30000000000000000000000000000000000000000000000064000000c800000003000000010000000502070000000000" 48 28))
+    (w/row "jni_pack.img-badrec" (jp-case 5 "30000000000000000000000000000000000000000000000064000000c800000003000000010000000502010000000000" 47 24))
+    (w/row "jni_pack.img-badfields" (jp-case 5 "30000000000000000000000000000000000000000000000064000000c800000003000000010000000502010000000000" 48 23))
+    (w/row "jni_pack.img-thumb-short" (jp-case 10 "30000000000000000000000000000000000000000000000064000000c800000003000000010000000502070000000000" 48 27))
+    (w/row "jni_pack.img-w-over" (jp-case 5 "30000000000000000000000000000000000000000000000000000080c800000003000000010000000502010000000000" 48 24))
+    (w/row "jni_pack.img-unequal" (jp-case 5 "30000000000000000000000000000000000000000000000007000000e703000009000000080000000502010000000000" 48 24))
+    (w/row "res.k1-raw0" (res-case 1 0 "64000000000000007b00000000000000" 16 "00000000000000000000000000000000000000007b000000" 24))
+    (w/row "res.k1-raw8" (res-case 1 8 "64000000000000007b00000000000000" 16 "00000000000000000000000000000000000000007b000000" 24))
+    (w/row "res.k1-raw9" (res-case 1 9 "64000000000000007b00000000000000" 16 "00000000000000000000000000000000000000007b000000" 24))
+    (w/row "res.k4-neg" (res-case 4 -5 "64000000000000007b00000000000000" 16 "00000000000000000000000000000000000000007b000000" 24))
+    (w/row "res.k6-neg" (res-case 6 -5 "64000000000000007b00000000000000" 16 "00000000000000000000000000000000000000007b000000" 24))
+    (w/row "pub.k7-orient5" (pub-case 7 0 0 "64000000000000007b00000000000000" 16 "64000000c80000000100000001000000050000007b000000" 24 48))
+    (w/row "pub.k9-ok" (pub-case 9 0 0 "64000000000000007b00000000000000" 16 "64000000c80000000301000001000000060302007b000000" 24 48))
+    (w/row "shut.detach1" (shut-case 0 1 0))
+    (w/row "shut.shut5" (shut-case 0 0 5))
+    (w/row "prep.ok-thumb-prev0" (prep-case 9 1 1000 100 5000 10000 100 200 0 0 0 0 0 0 48 48 16384 16384 16777216 67108864 64 67108864 67108864 1 48 nil 48 0 0 0 0))
+    (w/row "jni_fmt.bounds" (jf-case 64 0 (w/raw "1f207e7f") nil))
+    (w/row "jni_fmt.cut" (jf-case 20 0 (w/raw "31323334353637383930") nil))
+    (w/row "jni_admit.k9-bothmax" (ja-case 9 "ffff0000ffff0000000000000000000000000000" 20))
+    (w/row "jni_admit.k3-c3" (ja-case 3 "64000000c8000000030000000100000000000000" 20))
+    (w/row "jni_admit.k3-d1" (ja-case 3 "64000000c8000000020000000100000032000000" 20))
+    (w/row "jni_admit.k3-d4" (ja-case 3 "64000000c8000000020000000400000032000000" 20))
+    (w/row "jni_admit.k3-e0" (ja-case 3 "64000000c8000000020000000300000000000000" 20))
+    (w/row "jni_admit.k9-neg" (ja-case 9 "ffffffffffffffff000000000000000000000000" 20))
+    (w/row "jni_outspan.null-one" (jo-case 0 1))
+    (w/row "jni_pack.probe-h-over" (jp-case 6 "180000000200000064000000000000800108000103000000" 24 32))
+    (w/row "jni_pack.probe-longrec" (jp-case 6 "180000000200000064000000c80000000108000103000000" 25 32))
+    (w/row "jni_pack.img-longrec" (jp-case 5 "30000000000000000000000000000000000000000000000064000000c800000003000000010000000502010000000000" 49 24))
+    (w/row "jni_cmd.emask" (jc-case 3 100 200 2 3 300 1000 50 5000 10000 20000 1 88 20))
+    (w/row "out.filled" (out-filled 1))
+    (w/row "out.filled-ok" (out-filled 0))
+    (w/row "jni_fmt.filled" (jf-filled 64 2 "hi"))
+    (w/row "jni_fmt.zero" (jf-case 0 0 "hi" nil))
+    (w/row "tiff.ix-second" (tiff-case "49582a0008000000010012010300010000000500000000000000" nil))
+    (w/row "tiff.mx-second" (tiff-case "4d58002a00000008000203e70003000000010000000001120003000000010007000000000000" nil))
+    (w/row "jni_pack.img-h-max" (jp-case 5 "30000000000000000000000000000000000000000000000064000000ffffff7f03000000010000000502010000000000" 48 24))
+    (w/row "jni_pack.img-h-over" (jp-case 5 "300000000000000000000000000000000000000000000000640000000000008003000000010000000502010000000000" 48 24))
+    (w/row "jni_pack.img-pf-over" (jp-case 5 "30000000000000000000000000000000000000000000000064000000c800000003000000000000800502010000000000" 48 24))
+    (w/row "jni_cmd.emask200" (jc-case 3 100 200 2 3 200 1000 50 5000 10000 20000 1 88 20))
+    (w/row "jni_admit.k9-a-neg" (ja-case 9 "ffffffffc8000000000000000000000000000000" 20))
+    (w/row "jni_admit.k9-b-neg" (ja-case 9 "64000000ffffffff000000000000000000000000" 20))
+    (w/row "tear.len0" (tear-case0))
+    (w/row "jni_fmt.len0" (jf-case0 "hi"))
+    (w/row "jni_err.len0" (je-case-len 1 0))
+    (w/row "jni_err.short12" (je-case-len 1 12))
+    ))
+
+;; Rows for fixture D.
+(def- rows-d () -> (list w/Row) !ffi
+  (append (rows-d-a) (rows-d-b)))
+
+;; Put one expected value; the map goes last for the threading form.
+(def- put-want ((label str) (want str) (m (map str str))) -> (map str str) (put m label want))
+
+;; Expected values a1 of fixture d, split for the 150-line cap.
+(def- wants-d-a1 ((m (map str str))) -> (map str str)
+  (->> m
+    (put-want "prep.g1-null" (cat
+      "rc=-1|err=62:616d6d3a206f7574206d757374206265206e6f6e2d4e554c4c2c20696e697469616c697a65642c2077697468206f75742d3e6461746"
+      "1203d3d204e554c4c|wire=56:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      "aaaaaaaaaaaaaaaaaa|out=null|olen=8:aaaaaaaaaaaaaaaa"
+    ))
+    (put-want "prep.g1-badsize" (cat
+      "rc=-1|err=62:616d6d3a206f7574206d757374206265206e6f6e2d4e554c4c2c20696e697469616c697a65642c2077697468206f75742d3e6461746"
+      "1203d3d204e554c4c|wire=56:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      "aaaaaaaaaaaaaaaaaa|out=48:2f000000aaaaaaaa0000000000000000aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      "aa|olen=8:aaaaaaaaaaaaaaaa"
+    ))
+    (put-want "prep.g1-baddata" (cat
+      "rc=-1|err=62:616d6d3a206f7574206d757374206265206e6f6e2d4e554c4c2c20696e697469616c697a65642c2077697468206f75742d3e6461746"
+      "1203d3d204e554c4c|wire=56:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      "aaaaaaaaaaaaaaaaaa|out=48:30000000aaaaaaaa6300000000000000aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      "aa|olen=8:aaaaaaaaaaaaaaaa"
+    ))
+    (put-want "prep.g2-region-prof" (cat
+      "rc=-7|err=58:616d6d3a206465636f64655f726567696f6e2064697361626c656420696e20414d4d5f50524f46494c453d3020286465636f64652d6"
+      "f6e6c7929|wire=56:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      "aaaaaaaaaa|out=48:30000000aaaaaaaa0000000000000000aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa|olen="
+      "8:aaaaaaaaaaaaaaaa"
+    ))
+    (put-want "prep.g3-thumb-prof" (cat
+      "rc=-7|err=61:616d6d3a206465636f64655f7468756d626e61696c2064697361626c656420696e20414d4d5f50524f46494c453d3020286465636f6"
+      "4652d6f6e6c7929|wire=56:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      "aaaaaaaaaaaaaaaa|out=48:30000000aaaaaaaa0000000000000000aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      "|olen=8:aaaaaaaaaaaaaaaa"
+    ))
+    (put-want "prep.g4-thumbdims" (cat
+      "rc=-1|err=44:616d6d3a20696e76616c6964206465636f64655f7468756d626e61696c206d61782064696d656e73696f6e73|wire=56:aaaaaaaaaa"
+      "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa|out=48:30000000aa"
+      "aaaaaa0000000000000000aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa|olen=8:aaaaaaaaaaaaaaaa"
+    ))
+    (put-want "prep.g4-thumbdims-h" (cat
+      "rc=-1|err=44:616d6d3a20696e76616c6964206465636f64655f7468756d626e61696c206d61782064696d656e73696f6e73|wire=56:aaaaaaaaaa"
+      "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa|out=48:30000000aa"
+      "aaaaaa0000000000000000aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa|olen=8:aaaaaaaaaaaaaaaa"
+    ))
+    (put-want "prep.g12-preview" (cat
+      "rc=-1|err=44:616d6d3a20696e76616c6964206465636f64655f7468756d626e61696c2070726576696577206f7074696f6e|wire=56:aaaaaaaaaa"
+      "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa|out=48:30000000aa"
+      "aaaaaa0000000000000000aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa|olen=8:aaaaaaaaaaaaaaaa"
+    ))
+    (put-want "prep.g5-overlap" (cat
+      "rc=-1|err=39:616d6d3a206f7665726c617070696e6720696d616765206465636f646520617267756d656e7473|wire=56:aaaaaaaaaaaaaaaaaaaa"
+      "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa|out=48:30000000aaaaaaaa0000"
+      "000000000000aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa|olen=8:aaaaaaaaaaaaaaaa"
+    ))
+    (put-want "prep.g6-orient-null" (cat
+      "rc=-1|err=28:616d6d3a206f75745f6f7269656e746174696f6e206973204e554c4c|wire=56:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa|out=null|olen=8:aaaaaaaaaaaaaaaa"
+    ))
+    (put-want "prep.g7-camera-prof" (cat
+      "rc=-7|err=59:616d6d3a2063616d6572612067726164696e672064697361626c656420696e20414d4d5f50524f46494c453d3020286465636f64652"
+      "d6f6e6c7929|wire=56:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      "aaaaaaaaaaaa|out=48:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa|ole"
+      "n=8:aaaaaaaaaaaaaaaa"
+    ))
+    (put-want "prep.g8-probe-bad" (cat
+      "rc=-1|err=60:616d6d3a206f7574206d757374206265206e6f6e2d4e554c4c20616e6420696e697469616c697a65642076696120616d6d5f70726f6"
+      "2655f696e6974|wire=56:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      "aaaaaaaaaaaaaa|out=24:17000000aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa|olen=8:aaaaaaaaaaaaaaaa"
+    ))
+    (put-want "prep.g8-probe-null" (cat
+      "rc=-1|err=60:616d6d3a206f7574206d757374206265206e6f6e2d4e554c4c20616e6420696e697469616c697a65642076696120616d6d5f70726f6"
+      "2655f696e6974|wire=56:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      "aaaaaaaaaaaaaa|out=null|olen=8:aaaaaaaaaaaaaaaa"
+    ))
+    (put-want "prep.g9-probe-prof" (cat
+      "rc=-7|err=50:616d6d3a2070726f62652064697361626c656420696e20414d4d5f50524f46494c453d3020286465636f64652d6f6e6c7929|wire=5"
+      "6:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa|out=2"
+      "4:18000000aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa|olen=8:aaaaaaaaaaaaaaaa"
+    ))
+    (put-want "prep.g10-meta-bad" (cat
+      "rc=-1|err=68:616d6d3a206f7574206d757374206265206e6f6e2d4e554c4c2c20696e697469616c697a65642c207769746820616c6c206f776e656"
+      "420706f696e74657273204e554c4c|wire=56:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa|out=56:38000000aaaaaaaa0100000000000000aaaaaaaaaaaaaaaa0000000000000000aaaaaaaaaaaaaaaa00"
+      "00000000000000aaaaaaaaaaaaaaaa|olen=8:aaaaaaaaaaaaaaaa"
+    ))
+    (put-want "prep.g10-meta-null" (cat
+      "rc=-1|err=68:616d6d3a206f7574206d757374206265206e6f6e2d4e554c4c2c20696e697469616c697a65642c207769746820616c6c206f776e656"
+      "420706f696e74657273204e554c4c|wire=56:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa|out=null|olen=8:aaaaaaaaaaaaaaaa"
+    ))
+    (put-want "prep.g11-meta-prof" (cat
+      "rc=-7|err=57:616d6d3a20657874726163745f6d6574612064697361626c656420696e20414d4d5f50524f46494c453d3020286465636f64652d6f6"
+      "e6c7929|wire=56:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      "aaaaaaaa|out=56:38000000aaaaaaaa0000000000000000aaaaaaaaaaaaaaaa0000000000000000aaaaaaaaaaaaaaaa0000000000000000aaaaaaaa"
+      "aaaaaaaa|olen=8:aaaaaaaaaaaaaaaa"
+    ))
+    (put-want "prep.ok-decode" (cat
+      "rc=0|err=untouched|wire=56:0040000000000000004000000000000000000001000000000000000400000000400000000000000000000004000000000100"
+      "000000000004|out=48:300000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000|ole"
+      "n=8:aaaaaaaaaaaaaaaa"
+    ))
+    (put-want "prep.ok-region" (cat
+      "rc=0|err=untouched|wire=56:0040000000000000004000000000000000000001000000000000000400000000400000000000000000000004000000000100"
+      "000000000004|out=48:30000000aaaaaaaa0000000000000000aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa|ole"
+      "n=8:aaaaaaaaaaaaaaaa"
+    ))
+    (put-want "prep.ok-thumb" (cat
+      "rc=0|err=untouched|wire=56:0040000000000000004000000000000000000001000000000000000400000000400000000000000000000004000000000100"
+      "000000000004|out=48:30000000aaaaaaaa0000000000000000aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa|ole"
+      "n=8:aaaaaaaaaaaaaaaa"
+    ))
+    (put-want "prep.ok-thumb-prev-neg" (cat
+      "rc=-1|err=44:616d6d3a20696e76616c6964206465636f64655f7468756d626e61696c2070726576696577206f7074696f6e|wire=56:aaaaaaaaaa"
+      "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa|out=48:30000000aa"
+      "aaaaaa0000000000000000aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa|olen=8:aaaaaaaaaaaaaaaa"
+    ))
+    (put-want "prep.ok-orient" (cat
+      "rc=0|err=untouched|wire=56:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      "aaaaaaaaaaaa|out=48:01aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa|ole"
+      "n=8:aaaaaaaaaaaaaaaa"
+    ))
+    (put-want "prep.ok-camera" (cat
+      "rc=24|err=untouched|wire=56:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      "aaaaaaaaaaaaa|out=48:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa|ol"
+      "en=8:aaaaaaaaaaaaaaaa"
+    ))
+    (put-want "prep.ok-probe" (cat
+      "rc=0|err=untouched|wire=56:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      "aaaaaaaaaaaa|out=24:18000000aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa|olen=8:aaaaaaaaaaaaaaaa"
+    ))
+    (put-want "prep.ok-meta" (cat
+      "rc=0|err=untouched|wire=56:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      "aaaaaaaaaaaa|out=56:38000000aaaaaaaa0000000000000000aaaaaaaaaaaaaaaa0000000000000000aaaaaaaaaaaaaaaa0000000000000000aaaa"
+      "aaaaaaaaaaaa|olen=8:aaaaaaaaaaaaaaaa"
+    ))
+    (put-want "prep.ok-encode" (cat
+      "rc=0|err=untouched|wire=56:0040000000000000004000000000000000000001000000000000000400000000400000000000000000000004000000000100"
+      "000000000004|out=48:0000000000000000aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa|ole"
+      "n=8:0000000000000000"
+    ))
+    (put-want "prep.img-overlap" (cat
+      "rc=-1|err=39:616d6d3a206f7665726c617070696e6720696d616765206465636f646520617267756d656e7473|wire=56:aaaaaaaaaaaaaaaaaaaa"
+      "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa|out=48:30000000aaaaaaaa0000"
+      "000000000000aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa|olen=8:aaaaaaaaaaaaaaaa"
+    ))
+    (put-want "prep.img-badlimits" (cat
+      "rc=-1|err=22:616d6d3a20696e76616c696420416d6d4c696d697473|wire=56:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa|out=48:300000000000000000000000000000000000000000000000000000"
+      "000000000000000000000000000000000000000000|olen=8:aaaaaaaaaaaaaaaa"
+    ))
+    ))
+
+;; Expected values a2 of fixture d, split for the 150-line cap.
+(def- wants-d-a2 ((m (map str str))) -> (map str str)
+  (->> m
+    (put-want "prep.img-badflags" (cat
+      "rc=-1|err=37:616d6d3a20696e76616c6964206465636f64655f726567696f6e2064696d656e73696f6e73|wire=56:004000000000000000400000"
+      "0000000000000001000000000000000400000000400000000000000000000004000000000100000000000004|out=48:300000000000000000000000"
+      "000000000000000000000000000000000000000000000000000000000000000000000000|olen=8:aaaaaaaaaaaaaaaa"
+    ))
+    (put-want "prep.img-badspan" (cat
+      "rc=-1|err=23:616d6d3a20696e76616c696420696e707574207370616e|wire=56:0040000000000000004000000000000000000001000000000000"
+      "000400000000400000000000000000000004000000000100000000000004|out=48:3000000000000000000000000000000000000000000000000000"
+      "00000000000000000000000000000000000000000000|olen=8:aaaaaaaaaaaaaaaa"
+    ))
+    (put-want "prep.img-exceeds" (cat
+      "rc=-3|err=81:616d6d3a20696e707574206578636565647320656666656374697665206d61785f696e7075745f627974657320286e6565642036373"
+      "130383836352062797465732c206861766520363731303838363429|wire=56:00400000000000000040000000000000000000010000000000000004"
+      "00000000400000000000000000000004000000000100000000000004|out=48:30000000000000000000000000000000000000000000000000000000"
+      "0000000000000000000000000000000000000000|olen=8:aaaaaaaaaaaaaaaa"
+    ))
+    (put-want "prep.enc-overlap" (cat
+      "rc=-1|err=33:616d6d3a206f7665726c617070696e6720656e636f646520617267756d656e7473|wire=56:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa|out=48:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa|olen=8:aaaaaaaaaaaaaaaa"
+    ))
+    (put-want "prep.enc-null" (cat
+      "rc=-1|err=41:616d6d3a206f75745f62756620616e64206f75745f6c656e206d757374206265206e6f6e2d4e554c4c|wire=56:aaaaaaaaaaaaaaaa"
+      "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa|out=48:0000000000000000"
+      "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa|olen=8:0000000000000000"
+    ))
+    (put-want "prep.enc-prof0" (cat
+      "rc=-7|err=51:616d6d3a20656e636f64652064697361626c656420696e20414d4d5f50524f46494c453d3020286465636f64652d6f6e6c7929|wire"
+      "=56:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa|out"
+      "=48:0000000000000000aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa|olen=8:000000000000"
+      "0000"
+    ))
+    (put-want "prep.enc-badlimits" (cat
+      "rc=-1|err=22:616d6d3a20696e76616c696420416d6d4c696d697473|wire=56:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa|out=48:0000000000000000aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa|olen=8:0000000000000000"
+    ))
+    (put-want "prep.enc-dstbad" (cat
+      "rc=-2|err=45:616d6d3a20756e737570706f727465642064657374696e6174696f6e20636f6e7461696e657220666f726d6174|wire=56:00400000"
+      "00000000004000000000000000000001000000000000000400000000400000000000000000000004000000000100000000000004|out=48:00000000"
+      "00000000aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa|olen=8:0000000000000000"
+    ))
+    (put-want "prep.enc-pixbad" (cat
+      "rc=-1|err=25:616d6d3a20696e76616c696420706978656c20666f726d6174|wire=56:004000000000000000400000000000000000000100000000"
+      "0000000400000000400000000000000000000004000000000100000000000004|out=48:0000000000000000aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa|olen=8:0000000000000000"
+    ))
+    (put-want "prep.enc-rgba" (cat
+      "rc=-1|err=47:616d6d3a205247424138206973206e6f7420737570706f72746564206279204a504547206f7220576562502d565038|wire=56:0040"
+      "000000000000004000000000000000000001000000000000000400000000400000000000000000000004000000000100000000000004|out=48:0000"
+      "000000000000aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa|olen=8:0000000000000000"
+    ))
+    (put-want "prep.enc-argbad" (cat
+      "rc=-1|err=28:616d6d3a20696e76616c696420656e636f646520617267756d656e74|wire=56:004000000000000000400000000000000000000100"
+      "0000000000000400000000400000000000000000000004000000000100000000000004|out=48:0000000000000000aaaaaaaaaaaaaaaaaaaaaaaaaa"
+      "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa|olen=8:0000000000000000"
+    ))
+    (put-want "prep.enc-lenbad" (cat
+      "rc=-1|err=49:616d6d3a20706978656c20627566666572206279746520636f756e74206d69736d61746368206f72206f766572666c6f77|wire=56:"
+      "0040000000000000004000000000000000000001000000000000000400000000400000000000000000000004000000000100000000000004|out=48:"
+      "0000000000000000aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa|olen=8:0000000000000000"
+    ))
+    (put-want "prep.enc-exceeds" (cat
+      "rc=-3|err=32:616d6d3a20696d616765206578636565647320656e636f6465206c696d697473|wire=56:0100000000000000004000000000000000"
+      "000001000000000000000400000000400000000000000000000004000000000100000000000004|out=48:0000000000000000aaaaaaaaaaaaaaaaaa"
+      "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa|olen=8:0000000000000000"
+    ))
+    (put-want "prep.cam-argbad" (cat
+      "rc=-1|err=34:616d6d3a20696e76616c69642063616d65726120677261646520617267756d656e74|wire=56:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa|out=48:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa|olen=8:aaaaaaaaaaaaaaaa"
+    ))
+    (put-want "prep.cam-stride" (cat
+      "rc=-1|err=24:616d6d3a20696e76616c6964204e56323120737472696465|wire=56:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa|out=48:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa|olen=8:aaaaaaaaaaaaaaaa"
+    ))
+    (put-want "prep.cam-lenbad" (cat
+      "rc=-1|err=31:616d6d3a204e56323120627566666572206c656e67746820696e76616c6964|wire=56:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa|out=48:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa|olen=8:aaaaaaaaaaaaaaaa"
+    ))
+    (put-want "prep.cam-cap" (cat
+      "rc=-3|err=63:616d6d3a206f75745f63617020666f72206f75745f7267626120697320746f6f20736d616c6c20286e6565642032342062797465732"
+      "c206861766520323329|wire=56:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      "aaaaaaaaaaaaaaaaaaaa|out=48:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      "aaaa|olen=8:aaaaaaaaaaaaaaaa"
+    ))
+    (put-want "prep.cam-overlap" (cat
+      "rc=-1|err=39:616d6d3a206e76323120616e64206f75745f72676261206d757374206e6f74206f7665726c6170|wire=56:aaaaaaaaaaaaaaaaaaaa"
+      "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa|out=48:aaaaaaaaaaaaaaaaaaaa"
+      "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa|olen=8:aaaaaaaaaaaaaaaa"
+    ))
+    (put-want "prep.simple-ok1" (cat
+      "rc=0|err=untouched|wire=56:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      "aaaaaaaaaaaa|out=48:01aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa|ole"
+      "n=8:aaaaaaaaaaaaaaaa"
+    ))
+    (put-want "prep.simple-overlap" (cat
+      "rc=-1|err=31:616d6d3a206f7665726c617070696e67206578696620617267756d656e7473|wire=56:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa|out=48:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa|olen=8:aaaaaaaaaaaaaaaa"
+    ))
+    (put-want "prep.simple-invalid" (cat
+      "rc=-1|err=23:616d6d3a20696e76616c696420696e707574207370616e|wire=56:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa|out=48:01aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa|olen=8:aaaaaaaaaaaaaaaa"
+    ))
+    (put-want "prep.simple-exceeds" (cat
+      "rc=-3|err=48:616d6d3a20696e7075742065786365656473203634204d694220657869665f6f7269656e746174696f6e206c696d6974|wire=56:aa"
+      "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa|out=48:01"
+      "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa|olen=8:aaaaaaaaaaaaaaaa"
+    ))
+    (put-want "prep.simple-exceeds2" (cat
+      "rc=-3|err=48:616d6d3a20696e7075742065786365656473203634204d694220657869665f6f7269656e746174696f6e206c696d6974|wire=56:aa"
+      "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa|out=48:01"
+      "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa|olen=8:aaaaaaaaaaaaaaaa"
+    ))
+    (put-want "prep.simple-ok6" (cat
+      "rc=0|err=untouched|wire=56:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      "aaaaaaaaaaaa|out=24:18000000aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa|olen=8:aaaaaaaaaaaaaaaa"
+    ))
+    (put-want "prep.simple-overlap6" (cat
+      "rc=-1|err=26:616d6d3a206f7665726c617070696e6720617267756d656e7473|wire=56:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa|out=24:18000000aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      "aa|olen=8:aaaaaaaaaaaaaaaa"
+    ))
+    (put-want "res.k1-ok" "0")
+    (put-want "res.k1-neg" "3")
+    (put-want "res.k1-pos-out" "-1")
+    (put-want "res.k1-raw1" "0")
+    (put-want "res.k2-ok" "0")
+    (put-want "res.k2-bad" "-1")
+    ))
+
+;; Expected values b of fixture d, split for the 150-line cap.
+(def- wants-d-b ((m (map str str))) -> (map str str)
+  (->> m
+    (put-want "res.k2-neg" "5")
+    (put-want "res.k4-ok" "0")
+    (put-want "res.k4-badcontract" "0")
+    (put-want "res.k6-ok" "0")
+    (put-want "res.k6-badcontract" "0")
+    (put-want "res.k8-ok" "0")
+    (put-want "res.k8-bad" "-1")
+    (put-want "res.k8-neg" "2")
+    (put-want "out.ok" "rc=0|err=0:")
+    (put-want "out.1" "rc=8|err=23:616d6d3a2072756e74696d652069732074726170706564")
+    (put-want "out.2" "rc=9|err=25:616d6d3a2072756e74696d65206973207368757420646f776e")
+    (put-want "out.5" "rc=8|err=17:616d6d3a2072756e74696d652074726170")
+    (put-want "out.6-bad" "rc=8|err=untouched")
+    (put-want "trap.msg" "rc=8|err=5:68656c6c6f")
+    (put-want "trap.empty" "rc=8|err=17:616d6d3a2072756e74696d652074726170")
+    (put-want "trap.null" "rc=8|err=17:616d6d3a2072756e74696d652074726170")
+    (put-want "trap.one" "rc=8|err=1:61")
+    (put-want "hb.why0" "rc=42|err=4:6f6f7073")
+    (put-want "hb.why1" "rc=8|err=23:616d6d3a2072756e74696d652069732074726170706564")
+    (put-want "hb.why5" "rc=8|err=17:616d6d3a2072756e74696d652074726170")
+    (put-want "hb.reqnull" "rc=7|err=0:")
+    (put-want "hb.reqempty" "rc=7|err=0:")
+    (put-want "pub.k4" "rc=33|err=untouched|out=48:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa|olen=8:aaaaaaaaaaaaaaaa")
+    (put-want "pub.k1-ok" "rc=0|err=untouched|out=48:05aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa|olen=8:aaaaaaaaaaaaaaaa")
+    (put-want "pub.k1-fail" "rc=-3|err=untouched|out=48:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa|olen=8:aaaaaaaaaaaaaaaa")
+    (put-want "pub.k2-fail" "rc=-2|err=untouched|out=48:300000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000|olen=8:aaaaaaaaaaaaaaaa")
+    (put-want "pub.k3-fail" "rc=-2|err=untouched|out=48:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa|olen=8:aaaaaaaaaaaaaaaa")
+    (put-want "pub.k6-ok" "rc=0|err=untouched|out=24:aaaaaaaa0200000064000000c80000000108000103aaaaaa|olen=8:aaaaaaaaaaaaaaaa")
+    (put-want "pub.k6-fail" "rc=-1|err=untouched|out=24:180000000000000000000000000000000000000000000000|olen=8:aaaaaaaaaaaaaaaa")
+    (put-want "pub.k8-ok" "rc=0|err=untouched|out=56:aaaaaaaaaaaaaaaa64000000000000000b00000000000000c80000000000000016000000000000002c010000000000002100000000000000|olen=8:aaaaaaaaaaaaaaaa")
+    (put-want "pub.k8-bad" (cat
+      "rc=-8|err=49:616d6d3a20696e7465726e616c20657874726163745f6d657461206f7574707574206c656e677468206d69736d61746368|out=56:3"
+      "800000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000|olen=8:a"
+      "aaaaaaaaaaaaaaa"
+    ))
+    (put-want "pub.k2-ok" "rc=0|err=untouched|out=48:aaaaaaaaaaaaaaaa64000000000000007b0000000000000064000000c800000003aaaaaa01000000060300aaaaaaaaaa|olen=8:aaaaaaaaaaaaaaaa")
+    (put-want "pub.k2-badcontract" (cat
+      "rc=-8|err=42:616d6d3a20696e7465726e616c20696d616765206f7574707574206c656e677468206d69736d61746368|out=48:300000000000000"
+      "000000000000000000000000000000000000000000000000000000000000000000000000000000000|olen=8:aaaaaaaaaaaaaaaa"
+    ))
+    (put-want "pub.k3-ok" "rc=0|err=untouched|out=48:6400000000000000aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa|olen=8:7b00000000000000")
+    (put-want "pub.k3-badcontract" (cat
+      "rc=-8|err=43:616d6d3a20696e7465726e616c20656e636f6465206f7574707574206c656e677468206d69736d61746368|out=48:aaaaaaaaaaaaa"
+      "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa|olen=8:aaaaaaaaaaaaaaaa"
+    ))
+    (put-want "pub.k7-ok" "rc=0|err=untouched|out=48:aaaaaaaaaaaaaaaa64000000000000007b0000000000000064000000c800000001aaaaaa01000000010000aaaaaaaaaa|olen=8:aaaaaaaaaaaaaaaa")
+    (put-want "tear.ok" "rc=51|err=51:616d6d3a2072756e74696d652074656172646f776e206661696c656420286465746163683d302c2073687574646f776e3d3029")
+    (put-want "tear.neg" "rc=52|err=52:616d6d3a2072756e74696d652074656172646f776e206661696c656420286465746163683d2d352c2073687574646f776e3d3329")
+    (put-want "tear.small" "rc=0")
+    (put-want "tear.exact80" "rc=51|err=51:616d6d3a2072756e74696d652074656172646f776e206661696c656420286465746163683d312c2073687574646f776e3d3229")
+    (put-want "shut.why0" "rc=0|err=0:")
+    (put-want "shut.why2" "rc=9|err=25:616d6d3a2072756e74696d65206973207368757420646f776e")
+    (put-want "shut.fail" "rc=8|err=52:616d6d3a2072756e74696d652074656172646f776e206661696c656420286465746163683d2d312c2073687574646f776e3d3529")
+    (put-want "tiff.null" "1")
+    (put-want "tiff.short7" "1")
+    (put-want "tiff.short8" "1")
+    (put-want "tiff.le-ok" "3")
+    (put-want "tiff.le-first" "5")
+    (put-want "tiff.be-ok" "7")
+    (put-want "tiff.le-val1" "1")
+    (put-want "tiff.le-val8" "8")
+    (put-want "tiff.le-val0" "1")
+    (put-want "tiff.le-val9" "1")
+    (put-want "tiff.le-typ2" "1")
+    (put-want "tiff.le-ecnt0" "1")
+    (put-want "tiff.le-ecnt2" "1")
+    (put-want "tiff.le-notag" "1")
+    (put-want "tiff.le-ifd7" "1")
+    (put-want "tiff.le-ifd8" "1")
+    (put-want "tiff.be-ifd8" "1")
+    ))
+
+;; Expected values c of fixture d, split for the 150-line cap.
+(def- wants-d-c ((m (map str str))) -> (map str str)
+  (->> m
+    (put-want "tiff.le-code43" "1")
+    (put-want "tiff.be-code41" "1")
+    (put-want "tiff.le-cnt256" "1")
+    (put-want "tiff.le-cnt257" "1")
+    (put-want "tiff.le-ifd-max" "1")
+    (put-want "tiff.le-ifd-over" "1")
+    (put-want "tiff.big-eff" "2")
+    (put-want "tiff.big-over-eff" "1")
+    (put-want "tiff.order-bad" "1")
+    (put-want "jni_fmt.small" "rc=0")
+    (put-want "jni_fmt.exact16-empty" "rc=11|err=11:616d6d5f6572726f723d30")
+    (put-want "jni_fmt.exact16-msg" "rc=15|err=15:616d6d5f6572726f723d393a206869")
+    (put-want "jni_fmt.code9" "rc=15|err=15:616d6d5f6572726f723d393a206869")
+    (put-want "jni_fmt.code10" "rc=15|err=15:616d6d5f6572726f723d383a206869")
+    (put-want "jni_fmt.codneg" "rc=15|err=15:616d6d5f6572726f723d383a206869")
+    (put-want "jni_fmt.null" "rc=11|err=11:616d6d5f6572726f723d30")
+    (put-want "jni_fmt.sanitize" "rc=20|err=20:616d6d5f6572726f723d323a20613f3f5a3f3f3f")
+    (put-want "jni_fmt.long" (cat
+      "rc=513|err=513:616d6d5f6572726f723d303a204141414141414141414141414141414141414141414141414141414141414141414141414141414"
+      "141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414"
+      "141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414"
+      "141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414"
+      "141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414"
+      "141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414"
+      "141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414"
+      "141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414141414"
+      "141414141414141414141414141414141414141414141414141414141414141414141414141414141"
+    ))
+    (put-want "jni_err.1" "rc=-1|err=49:616d6d5f6a6e693a20696e76616c696420726567696f6e20636f6f7264696e61746573206f722064696d656e73696f6e73")
+    (put-want "jni_err.18" "rc=-1|err=40:616d6d5f6a6e693a206f757450726f626538206d7573742068617665206c656e677468203e3d2038")
+    (put-want "jni_err.19-bad" "rc=-8|err=untouched")
+    (put-want "jni_admit.short" "rc=-1|err=untouched")
+    (put-want "jni_admit.k7-ok" "rc=0")
+    (put-want "jni_admit.k7-neg-a" "rc=-1|err=49:616d6d5f6a6e693a20696e76616c696420726567696f6e20636f6f7264696e61746573206f722064696d656e73696f6e73")
+    (put-want "jni_admit.k7-neg-b" "rc=-1|err=49:616d6d5f6a6e693a20696e76616c696420726567696f6e20636f6f7264696e61746573206f722064696d656e73696f6e73")
+    (put-want "jni_admit.k7-c0" "rc=-1|err=49:616d6d5f6a6e693a20696e76616c696420726567696f6e20636f6f7264696e61746573206f722064696d656e73696f6e73")
+    (put-want "jni_admit.k7-d0" "rc=-1|err=49:616d6d5f6a6e693a20696e76616c696420726567696f6e20636f6f7264696e61746573206f722064696d656e73696f6e73")
+    (put-want "jni_admit.k7-cneg" "rc=-1|err=49:616d6d5f6a6e693a20696e76616c696420726567696f6e20636f6f7264696e61746573206f722064696d656e73696f6e73")
+    (put-want "jni_admit.k9-ok" "rc=0")
+    (put-want "jni_admit.k9-a0" "rc=-1|err=41:616d6d5f6a6e693a20696e76616c6964207468756d626e61696c206d61782064696d656e73696f6e73")
+    (put-want "jni_admit.k10-b0" "rc=-1|err=41:616d6d5f6a6e693a20696e76616c6964207468756d626e61696c206d61782064696d656e73696f6e73")
+    (put-want "jni_admit.k9-a-max" "rc=0")
+    (put-want "jni_admit.k9-a-over" "rc=-1|err=41:616d6d5f6a6e693a20696e76616c6964207468756d626e61696c206d61782064696d656e73696f6e73")
+    (put-want "jni_admit.k9-b-over" "rc=-1|err=41:616d6d5f6a6e693a20696e76616c6964207468756d626e61696c206d61782064696d656e73696f6e73")
+    (put-want "jni_admit.k3-ok" "rc=0")
+    (put-want "jni_admit.k3-d0" "rc=-2|err=49:616d6d5f6a6e693a20756e737570706f727465642064657374696e6174696f6e20636f6e7461696e657220666f726d6174")
+    (put-want "jni_admit.k3-d5" "rc=-2|err=49:616d6d5f6a6e693a20756e737570706f727465642064657374696e6174696f6e20636f6e7461696e657220666f726d6174")
+    (put-want "jni_admit.k3-c0" "rc=-1|err=60:616d6d5f6a6e693a20696e76616c696420656e636f64652064696d656e73696f6e732c20706978656c20666f726d61742c206f72207175616c697479")
+    (put-want "jni_admit.k3-c4" "rc=-1|err=60:616d6d5f6a6e693a20696e76616c696420656e636f64652064696d656e73696f6e732c20706978656c20666f726d61742c206f72207175616c697479")
+    (put-want "jni_admit.k3-a0" "rc=-1|err=60:616d6d5f6a6e693a20696e76616c696420656e636f64652064696d656e73696f6e732c20706978656c20666f726d61742c206f72207175616c697479")
+    (put-want "jni_admit.k3-b0" "rc=-1|err=60:616d6d5f6a6e693a20696e76616c696420656e636f64652064696d656e73696f6e732c20706978656c20666f726d61742c206f72207175616c697479")
+    (put-want "jni_admit.k3-e-neg" "rc=-1|err=60:616d6d5f6a6e693a20696e76616c696420656e636f64652064696d656e73696f6e732c20706978656c20666f726d61742c206f72207175616c697479")
+    (put-want "jni_admit.k3-e100" "rc=0")
+    (put-want "jni_admit.k3-e101" "rc=-1|err=60:616d6d5f6a6e693a20696e76616c696420656e636f64652064696d656e73696f6e732c20706978656c20666f726d61742c206f72207175616c697479")
+    (put-want "jni_admit.k-other" "rc=0")
+    (put-want "jni_shape.6" "33")
+    (put-want "jni_shape.3" "2")
+    (put-want "jni_shape.8" "3")
+    (put-want "jni_shape.10" "28")
+    (put-want "jni_shape.0" "24")
+    (put-want "jni_shape.7" "24")
+    (put-want "jni_cmd.short-args" (cat
+      "rc=-1|cmd=88:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    ))
+    (put-want "jni_cmd.short-cmd" (cat
+      "rc=-1|cmd=87:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    ))
+    (put-want "jni_cmd.k3" (cat
+      "rc=3|cmd=88:e80300000000000032000000000000006400000000000000c80000000000000002000000000000000300000000000000320000000000"
+      "000088130000000000001027000000000000204e0000000000000100000000000000"
+    ))
+    (put-want "jni_cmd.k6" (cat
+      "rc=6|cmd=88:e8030000000000003200000000000000102700000000000010270000000000006400000000000000c800000000000000000000000000"
+      "00006400000000000000c800000000000000aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    ))
+    (put-want "jni_cmd.k8" (cat
+      "rc=8|cmd=88:e8030000000000003200000000000000102700000000000010270000000000006400000000000000c800000000000000000000000000"
+      "00006400000000000000c800000000000000aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    ))
+    (put-want "jni_cmd.k7" (cat
+      "rc=7|cmd=88:e8030000000000003200000000000000881300000000000010270000000000000b000000000000001600000000000000040000000000"
+      "00006400000000000000c800000000000000aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    ))
+    (put-want "jni_cmd.k10" (cat
+      "rc=9|cmd=88:e8030000000000003200000000000000881300000000000010270000000000006400000000000000c800000000000000210000000000"
+      "00006400000000000000c800000000000000aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    ))
+    (put-want "jni_cmd.k-other" (cat
+      "rc=5|cmd=88:e8030000000000003200000000000000881300000000000010270000000000006400000000000000c800000000000000000000000000"
+      "00006400000000000000c800000000000000aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    ))
+    (put-want "jni_inlen.0" "rc=-1|err=33:616d6d5f6a6e693a20696e76616c696420696e7075742062797465206172726179")
+    ))
+
+;; Expected values d of fixture d, split for the 150-line cap.
+(def- wants-d-d ((m (map str str))) -> (map str str)
+  (->> m
+    (put-want "jni_inlen.neg" "rc=-1|err=33:616d6d5f6a6e693a20696e76616c696420696e7075742062797465206172726179")
+    (put-want "jni_inlen.1" "rc=0")
+    (put-want "jni_inlen.max" "rc=0")
+    (put-want "jni_inlen.over" "rc=-3|err=35:616d6d5f6a6e693a20696e7075742065786365656473203634204d6942206c696d6974")
+    (put-want "jni_outspan.ok" "rc=0")
+    (put-want "jni_outspan.max" "rc=0")
+    (put-want "jni_outspan.over" "rc=-3|err=39:616d6d5f6a6e693a206f75747075742065786365656473204a564d206172726179206c696d6974")
+    (put-want "jni_outspan.null-len" "rc=-8|err=47:616d6d5f6a6e693a206e756c6c206f7574707574206275666665722077697468206e6f6e7a65726f206c656e677468")
+    (put-want "jni_outspan.null-zero" "rc=0")
+    (put-want "jni_outspan.null-neg" "rc=-3|err=39:616d6d5f6a6e693a206f75747075742065786365656473204a564d206172726179206c696d6974")
+    (put-want "jni_pack.probe-ok" "rc=0|fields=32:0200000064000000c80000000100000008000000000000000100000003000000")
+    (put-want "jni_pack.probe-badrec" "rc=-1")
+    (put-want "jni_pack.probe-badfields" "rc=-1")
+    (put-want "jni_pack.probe-fmt-over" "rc=-3|err=50:616d6d5f6a6e693a2070726f62652064696d656e73696f6e7320657863656564207369676e6564206a696e742072616e6765")
+    (put-want "jni_pack.probe-w-over" "rc=-3|err=50:616d6d5f6a6e693a2070726f62652064696d656e73696f6e7320657863656564207369676e6564206a696e742072616e6765")
+    (put-want "jni_pack.probe-h-max" "rc=0|fields=32:0200000064000000ffffff7f0100000008000000000000000100000003000000")
+    (put-want "jni_pack.img-ok" "rc=0|fields=24:64000000c800000003000000010000000500000002000000")
+    (put-want "jni_pack.img-thumb-ok" "rc=0|fields=28:64000000c80000000300000001000000050000000200000007000000")
+    (put-want "jni_pack.img-badrec" "rc=-1")
+    (put-want "jni_pack.img-badfields" "rc=-1")
+    (put-want "jni_pack.img-thumb-short" "rc=-1")
+    (put-want "jni_pack.img-w-over" "rc=-3|err=51:616d6d5f6a6e693a206465636f646564206d657461646174612065786365656473207369676e6564206a696e742072616e6765")
+    (put-want "jni_pack.img-unequal" "rc=0|fields=24:07000000e703000009000000080000000500000002000000")
+
+    (put-want "res.k1-raw0" "-1")
+    (put-want "res.k1-raw8" "0")
+    (put-want "res.k1-raw9" "-1")
+    (put-want "res.k4-neg" "5")
+    (put-want "res.k6-neg" "5")
+    (put-want "pub.k7-orient5" "rc=0|err=untouched|out=48:aaaaaaaaaaaaaaaa64000000000000007b0000000000000064000000c800000001aaaaaa01000000010000aaaaaaaaaa|olen=8:aaaaaaaaaaaaaaaa")
+    (put-want "pub.k9-ok" "rc=0|err=untouched|out=48:aaaaaaaaaaaaaaaa64000000000000007b0000000000000064000000c800000003aaaaaa01000000060300aaaaaaaaaa|olen=8:aaaaaaaaaaaaaaaa")
+    (put-want "shut.detach1" "rc=8|err=51:616d6d3a2072756e74696d652074656172646f776e206661696c656420286465746163683d312c2073687574646f776e3d3029")
+    (put-want "shut.shut5" "rc=8|err=51:616d6d3a2072756e74696d652074656172646f776e206661696c656420286465746163683d302c2073687574646f776e3d3529")
+    (put-want "prep.ok-thumb-prev0" (cat
+      "rc=0|err=untouched|wire=56:0040000000000000004000000000000000000001000000000000000400000000400000000000000000000004000000000100"
+      "000000000004|out=48:30000000aaaaaaaa0000000000000000aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa|ole"
+      "n=8:aaaaaaaaaaaaaaaa"
+    ))
+    (put-want "jni_fmt.bounds" "rc=17|err=17:616d6d5f6572726f723d303a203f207e3f")
+    (put-want "jni_fmt.cut" "rc=19|err=19:616d6d5f6572726f723d303a20313233343536")
+    (put-want "jni_admit.k9-bothmax" "rc=0")
+    (put-want "jni_admit.k3-c3" "rc=0")
+    (put-want "jni_admit.k3-d1" "rc=0")
+    (put-want "jni_admit.k3-d4" "rc=0")
+    (put-want "jni_admit.k3-e0" "rc=0")
+    (put-want "jni_admit.k9-neg" "rc=-1|err=41:616d6d5f6a6e693a20696e76616c6964207468756d626e61696c206d61782064696d656e73696f6e73")
+    (put-want "jni_outspan.null-one" "rc=-8|err=47:616d6d5f6a6e693a206e756c6c206f7574707574206275666665722077697468206e6f6e7a65726f206c656e677468")
+    (put-want "jni_pack.probe-h-over" "rc=-3|err=50:616d6d5f6a6e693a2070726f62652064696d656e73696f6e7320657863656564207369676e6564206a696e742072616e6765")
+    (put-want "jni_pack.probe-longrec" "rc=-1")
+    (put-want "jni_pack.img-longrec" "rc=-1")
+    (put-want "jni_cmd.emask" (cat
+      "rc=3|cmd=88:e80300000000000032000000000000006400000000000000c800000000000000020000000000000003000000000000002c0000000000"
+      "000088130000000000001027000000000000204e0000000000000100000000000000"
+    ))
+    (put-want "out.filled" "rc=8|err=23:616d6d3a2072756e74696d652069732074726170706564")
+    (put-want "out.filled-ok" "rc=0|err=0:")
+    (put-want "jni_fmt.filled" "rc=15|err=15:616d6d5f6572726f723d323a206869")
+    (put-want "jni_fmt.zero" "rc=0")
+    (put-want "tiff.ix-second" "1")
+    (put-want "tiff.mx-second" "1")
+    (put-want "jni_pack.img-h-max" "rc=0|fields=24:64000000ffffff7f03000000010000000500000002000000")
+    (put-want "jni_pack.img-h-over" "rc=-3|err=51:616d6d5f6a6e693a206465636f646564206d657461646174612065786365656473207369676e6564206a696e742072616e6765")
+    (put-want "jni_pack.img-pf-over" "rc=-3|err=51:616d6d5f6a6e693a206465636f646564206d657461646174612065786365656473207369676e6564206a696e742072616e6765")
+    (put-want "jni_cmd.emask200" (cat
+      "rc=3|cmd=88:e80300000000000032000000000000006400000000000000c800000000000000020000000000000003000000"
+      "00000000c80000000000000088130000000000001027000000000000204e0000000000000100000000000000"
+    ))
+    (put-want "jni_admit.k9-a-neg" "rc=-1|err=41:616d6d5f6a6e693a20696e76616c6964207468756d626e61696c206d61782064696d656e73696f6e73")
+    (put-want "jni_admit.k9-b-neg" "rc=-1|err=41:616d6d5f6a6e693a20696e76616c6964207468756d626e61696c206d61782064696d656e73696f6e73")
+    (put-want "tear.len0" "rc=0|dst=80:5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a")
+    (put-want "jni_fmt.len0" "rc=0|dst=64:5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a")
+    (put-want "jni_err.len0" "rc=-1|err=untouched")
+    (put-want "jni_err.short12" "rc=-1|err=11:616d6d5f6a6e693a20696e")
+    ))
+
+;; Wants from the Python models, never from running the leaf.
+(def- wants-d () -> (map str str)
+  (->> (map) (wants-d-a1) (wants-d-a2) (wants-d-b) (wants-d-c) (wants-d-d)))
+
+(def xa-cli-main () -> i64 (!io !ffi) (w/finish (rows-d) (wants-d)))
