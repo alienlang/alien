@@ -1,0 +1,178 @@
+;;; tests/web/profile_web_mods/pw_standin_exec.aln -- Stand-in executables and wrapper shell scripts.
+
+(module profile_web_mods.pw_standin_exec
+  (export full-spool-script keeper-script stand-in strace-script)
+
+  (import sh :as sh)
+  (import profile_web_mods.pw_common :only (StrList env-value lines nap running-p send! state-of tool! try-read users-of))
+  (import profile_web_mods.pw_standin_core :only (after-dashes await-end await-lines blanks chatter! fake-child field flood-err! install! last-word1 leave-helper! leave-kids! long-ready mode-of noise note! note-reads! option own-dir own-pid own-start park))
+
+  ;; Server: leave processes behind, then act as SERVER says.
+  (def- fake-server ((dir str) (args StrList)) -> i64 (!io !fs !exec !try !actors)
+    (let ((mode (env-value "SERVER")) (alnr (equal (car args) "alnr")))
+      (note! dir "servers" (cat (own-pid) " " (string-join args " ") " workers=" (env-value "ALIEN_ACR_WORKERS")))
+      (if (null (member mode (list "plain" "cut" "chatty" "graceful" "gone"))) (leave-kids! dir mode))
+      (print "starting")
+      (print-err "server warning")
+      (cond
+        ((equal mode "exit") (print "no server today") 3)
+        ((equal mode "silent") (park))
+        ((equal mode "malformed") (print "READY 70000") (park))
+        ;; A malformed line of more than 64 KiB, whole or in pieces that the runner reads one by one, in front of a good line.
+        ((equal mode "whole") (write-stdout (cat (long-ready) "x42\nREADY 42\n")) (park))
+        ((equal mode "split")
+         (write-stdout "REA")
+         (nap 100)
+         (write-stdout (sub (long-ready) 3 (len (long-ready))))
+         (write-stdout "x")
+         (nap 300)
+         (write-stdout "42\n")
+         (nap 100)
+         (write-stdout "READY 42\n")
+         (park))
+        ((equal mode "oversized") (print "READY 4242 4294967296 99") (park))
+        ;; Close stdout behind an unfinished line, but run on for a second, in which no load may start.
+        ((equal mode "cut") (write-stdout "READY 4242") (fd-close 1) (nap 1000) 3)
+        ;; Exit during the load. The untagged helper left in the session then has lost its parent.
+        ((equal mode "gone") (leave-helper! dir "helper") (print "READY 4242") (await-lines (cat dir "/loads") 1 500) 0)
+        ((equal mode "chatty") (note-reads! dir) (chatter! (noise 131072) 64) (print "READY 4242") (park))
+        ((equal mode "graceful")
+         (proc-spawn (list (cat dir "/graceful")))
+         (await-lines (cat dir "/armed") 1 500)
+         (print "READY 4242")
+         (park))
+        (t (print (if alnr "READY 4242 17 99" "READY 4242")) (park)))))
+
+  ;; Load generator: record the arguments, the tracer of the newest server, the bytes that the runner has read and the modes of
+  ;; the private directories, then act as LOAD says.
+  (def- fake-load ((dir str) (args StrList)) -> i64 (!io !fs !exec !try !actors)
+    (let* ((mode (env-value "LOAD"))
+           (reqs (nth 3 args))
+           (server (last-word1 (lines (try-read (cat dir "/servers")) 0 nil)))
+           (tracer (field (cat "/proc/" server "/status") "TracerPid:\t"))
+           (run (env-value "ALIEN_WEB_PROFILE_RUN")))
+      (note! dir "loads" (cat (string-join args " ") " tracer=" tracer))
+      (note! dir "modes" (cat (mode-of (sh/dirname (env-value "TMPDIR"))) " " (mode-of (env-value "TMPDIR"))))
+      (note-reads! dir)
+      (cond
+        ((or (equal mode "fail") (and (equal mode "fail-strace") (equal reqs "100")) (and (equal mode "fail-record") (equal reqs "1500")))
+         (print "partial line")
+         (print-err "load broke")
+         7)
+        ((equal mode "signal") (print "last words") (send! "TERM" (own-pid)) (park))
+        ;; More than a pipe holds, on both streams.
+        ((equal mode "loud") (print (noise 1048576)) (print-err (blanks 1048576)) (print "end") 7)
+        ((equal mode "holder") (leave-helper! dir "stderr") (print "partial line") (print-err "load broke") 7)
+        ;; Run until the server has exited, and then for longer than it takes to look at a process.
+        ((equal mode "outlive") (await-end server 2000) (nap 200) (note! dir "outlived" (if (running-p server) "no" "yes")) (print "done") 0)
+        ((or (equal mode "block") (and (equal mode "block-traced") (not (equal tracer "0")))) (note! dir "busy" run) (park))
+        ;; Name an innocent process with another start time in the list of processes to stop.
+        ((equal mode "plant") (append-file (cat (sh/dirname (env-value "TMPDIR")) "/stopping") (cat (env-value "INNOCENT") " 1\n")) 0)
+        ((equal mode "kill-leader")
+         (leave-helper! dir "helper")
+         (print "mode=w1 total=1 rps=1.0")
+         (let ((st (state-of (own-pid)))) (send! "KILL" (if (null st) "" (cdr st))))
+         (nap 100)
+         0)
+        (t (nap (if (equal mode "slow") 1500 200)) (print (cat "mode=" (car args) " total=1 rps=1.0")) 0))))
+
+  ;; perf: count cycles unless PERF=off, run the command behind "--", and write a profile. PERF also names a step that fails.
+  (def- fake-perf ((dir str) (args StrList)) -> i64 (!io !fs !exec !try !actors)
+    (let ((mode (env-value "PERF")) (out (option args "-o")) (sub-cmd (car args)))
+      (cond
+        ((equal mode sub-cmd) (print "half a profile") (print-err "bad profile") 5)
+        ((equal sub-cmd "script") (if (not (equal mode "empty")) (print (cat "  3 1000 main (" (sh/dirname (option args "-i")) "/bench_web_alien)"))) 0)
+        ((equal sub-cmd "report") (if (not (equal mode "empty")) (print "report 1\n\nreport 2")) 0)
+        ((equal out "")
+         (cond ((equal mode "helper")
+                (proc-spawn (list "/usr/bin/setsid" (cat dir "/forker") "helper"))
+                (await-lines (cat dir "/kids") 1 500))
+               ((equal mode "bare helper") (leave-helper! dir "helper"))
+               ((equal mode "err-flood")
+                (leave-helper! dir "helper")
+                (xa-try (lambda () -> bool (flood-err! (noise 32768) 64)))
+                (park)))
+         (if (equal mode "off") 1 0))
+        (t
+         (let ((r (sys-exec (after-dashes args) "")))
+           (write-file out (cat "fake " sub-cmd " of " (option args "-p") "\n"))
+           (write-stdout (cadr r))
+           (if (not (equal (nth 2 r) "")) (print-err (nth 2 r)))
+           (car r))))))
+
+  ;; Compiler: write a program, unless BUILD names this compiler. A failed one records which helpers still run, and with
+  ;; HELPER=1 leaves one behind. DROP is a file that go deletes, and LOCK is a directory that go makes read-only.
+  (def- fake-compiler ((dir str) (name str) (out str)) -> i64 (!io !fs !exec !try !actors)
+    (cond ((equal (env-value "BUILD") name)
+           (note! dir "helpers" (str (len (users-of (sys-readdir "/proc") (cat dir "/child") nil))))
+           (if (equal (env-value "HELPER") "1") (leave-helper! dir "helper"))
+           (print-err "cannot compile")
+           9)
+          ((not (install! out)) 1)
+          ((not (equal name "go")) 0)
+          (t (if (not (equal (env-value "DROP") "")) (sys-unlink (env-value "DROP")))
+             (if (not (equal (env-value "LOCK") "")) (tool! (list "chmod" "555" (env-value "LOCK"))))
+             0)))
+
+  ;; Runner whose launcher has died: start a watchdog that guards this process and a pid that now names another process.
+  (def- fake-boss ((dir str) (runner str) (innocent str)) -> i64 (!fs-ro !exec !actors)
+    (progn
+      (proc-spawn (list "/usr/bin/setsid" runner "--" "--watchdog" (cat dir "/tmp/w") "temp" (own-pid) (own-start) innocent "1"))
+      (park)))
+
+  ;; Act as the program that a file name stands for, or return nil for the test itself.
+  (def stand-in ((name str) (args StrList)) -> (? i64) (!io !fs !exec !try !actors)
+    (let ((dir (env-value "SCENARIO")))
+      (if (not (null (member name (list "alien" "go" "gcc" "perf"))))
+        (note! dir "tools" (cat (or (sys-readlink "/proc/self/exe") "") " " (car args))))
+      (cond
+        ((equal name "alien") (fake-compiler dir name (option args "--out-elf")))
+        ((or (equal name "go") (equal name "gcc")) (fake-compiler dir name (option args "-o")))
+        ((equal name "perf") (fake-perf dir args))
+        ((equal name "loadgen") (fake-load dir args))
+        ((equal name "bench_web_alien") (fake-server dir (if (equal (car args) "--") (cdr args) args)))
+        ((equal name "bench_web_c") (fake-server dir args))
+        ((equal name "child") (fake-child (if (null args) "bystander" (car args))))
+        ((equal name "forker") (proc-spawn (list (cat (own-dir) "/child") (car args))) 0)
+        ((equal name "boss") (fake-boss dir (car args) (cadr args)))
+        (t nil))))
+
+  ;; Script around the real strace. It records its arguments and fails as TRACE says.
+  (def strace-script () -> str
+    (cat "#!/bin/sh\n"
+         "echo \"$* LC_ALL=$LC_ALL\" >> \"$SCENARIO/tracers\"\n"
+         "case \"$TRACE\" in\n"
+         "late) sleep 1 ;;\n"
+         "never) exec sleep 60 ;;\n"
+         "early) echo 'cannot attach' >&2; exit 3 ;;\n"
+         "deaf) trap '' INT; /usr/bin/strace \"$@\" & wait; exit ;;\n"
+         "status) trap 'kill -INT $!; wait $!; exit 7' INT; /usr/bin/strace \"$@\" & wait; exit ;;\n"
+         "junk0) trap 'kill -INT $!; wait $!; echo \"incomplete: no total\" > \"$7\"; exit 0' INT; /usr/bin/strace \"$@\" & wait; exit ;;\n"
+         "junk130) trap 'kill -INT $!; wait $!; echo \"incomplete: no total\" > \"$7\"; exit 130' INT; /usr/bin/strace \"$@\" & wait; exit ;;\n"
+         "errors) trap 'kill -INT $!; wait $!; /usr/bin/strace -c -o \"$7\" /bin/ls /nope; exit 0' INT; /usr/bin/strace \"$@\" & wait; exit ;;\n"
+         "clean) trap 'kill -INT $!; wait $!; /usr/bin/strace -c -e trace=write -o \"$7\" /bin/echo; exit 130' INT; /usr/bin/strace \"$@\" & wait; exit ;;\n"
+         "lost) exec /usr/bin/strace -qq -f -c -p \"$5\" -o /dev/null ;;\n"
+         "quit) /usr/bin/strace \"$@\" & sleep 0.5; kill -INT $!; wait $!; exit 0 ;;\n"
+         "esac\n"
+         "exec /usr/bin/strace \"$@\"\n"))
+
+  ;; perf whose probe starts a child without a new pipe for its output and exits with status CODE. The child inherits both
+  ;; streams and holds the one that KEEP names open. PREFIX starts it without the tag or in a session of its own.
+  (def keeper-script () -> str
+    (cat "#!/bin/sh\n"
+         "/usr/bin/env $PREFIX \"$SCENARIO/child\" \"$KEEP\" &\n"
+         "while [ ! -s \"$SCENARIO/kids\" ]; do sleep 0.01; done\n"
+         "exit \"$CODE\"\n"))
+
+  ;; Script that mounts a 512 KiB tmpfs for TMPDIR, runs the profiler with a 30 s timeout, records any leftover entries
+  ;; inside the tmpfs, and exits with the profiler's status.
+  (def full-spool-script () -> str
+    (cat "#!/bin/sh\n"
+         "set -eu\n"
+         "mnt=\"$1\"; shift\n"
+         "mount -t tmpfs -o size=512k tmpfs \"$mnt\"\n"
+         "rc=0\n"
+         "TMPDIR=\"$mnt\" /usr/bin/timeout -k 5 30 \"$@\" || rc=$?\n"
+         "ls -A \"$mnt\" > \"$SCENARIO/tiny_left\" 2>&1 || true\n"
+         "exit \"$rc\"\n"))
+)

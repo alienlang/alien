@@ -1,0 +1,67 @@
+;;; tests/web/profile_web_mods/pw_setup.aln -- Module build gates, pure checks, proc checks and scale checks.
+
+(module profile_web_mods.pw_setup
+  (export check-core check-modules check-proc check-scale modules)
+
+  (import sh :as sh)
+  (import profile_web_mods.pw_common :only (StrList chk chk-run has-text tool!))
+  (import profile_web_mods.pw_scenarios :only (Env env-co map-dirs root-p strace-p))
+  (import profile_web_mods.pw_workdir :only (fifo-all! link-all! write-all!))
+
+  ;; ---- Setup ----
+
+  ;; Modules of the runner.
+  (def modules () -> StrList
+    (list "profile_web_core" "profile_web_proc" "profile_web"))
+
+  ;; Compile each module exactly as the release gate does, copy it into the stand-in checkout, and search it for shells and
+  ;; process matchers.
+  (def check-modules ((e Env) (names StrList) (fails i64)) -> i64 (!io !fs !exec)
+    (if (null names)
+      fails
+      (let* ((name (car names))
+             (path (cat "bench/web/" name ".aln"))
+             (text (read-file path))
+             (r (sh/exec-cmd (append (list "build/alien" "--lib-dir" "lib" "--strict-types" "-O2" "--verify-ir" "--file" path
+                                           "--out-elf" (cat (env-co e) "/build/" name))
+                                     (if (equal name "profile_web_core") (list "--caps" "none") nil)) "")))
+        (sh/cp-file path (cat (env-co e) "/" path))
+        (->> fails
+          (chk-run r 0 (list "Built") (cat name " compiles with --strict-types -O2 --verify-ir"))
+          (chk (not (or (has-text text "pgrep") (has-text text "pkill") (has-text text "killall") (has-text text "/bin/sh") (has-text text "\"sh\"")))
+            (cat name " names no shell and no process matcher"))
+          (check-modules e (cdr names))))))
+
+  ;; Run the pure checks with one set of compiler options.
+  (def check-core ((opts StrList) (fails i64)) -> i64 (!io !exec)
+    (chk-run (sh/exec-cmd (append (list "build/alien" "--lib-dir" "lib" "--lib-dir" "bench/web" "--strict-types" "--caps" "none"
+                                        "--file" "tests/web/profile_web_core_checks.aln" "--run" "main") opts) "")
+      0 (list "PASS profile_web_core_checks") (cat "pure checks with " (string-join opts " ")) fails))
+
+  ;; Prepare the directory that profile_web_proc_checks.aln describes, and run it.
+  (def check-proc ((work str) (fails i64)) -> i64 (!io !fs !exec !try)
+    (let* ((dir (cat work "/it's proc")) (link (list "link")))
+      (map-dirs (list (cat dir "/open") (cat dir "/locked") (cat dir "/shut")))
+      (write-all! dir (list "victim") "keep\n")
+      (link-all! (cat dir "/open") link "../victim")
+      (link-all! (cat dir "/locked") link "../victim")
+      (link-all! (cat dir "/shut") link "../victim")
+      (fifo-all! (cat dir "/locked") (list "pipe"))
+      ;; LC_ALL=C as in a run, because the numbers must have a decimal point.
+      (if (strace-p)
+        (progn (sys-exec (list "/usr/bin/env" "LC_ALL=C" "/usr/bin/strace" "-c" "-o" (cat dir "/with_errors") "/bin/ls" "/nope") "")
+               (sys-exec (list "/usr/bin/env" "LC_ALL=C" "/usr/bin/strace" "-c" "-e" "trace=write" "-o" (cat dir "/without_errors") "/bin/echo") "")))
+      (tool! (list "chmod" "555" (cat dir "/locked")))
+      (tool! (list "chmod" "600" (cat dir "/shut")))
+      (let ((r (sh/exec-cmd (list "/usr/bin/env" "LC_ALL=C" (cat "CHECK_DIR=" dir) (cat "ROOT=" (if (root-p) "1" "0")) "build/alien" "--lib-dir" "lib"
+                                  "--lib-dir" "bench/web" "--strict-types" "-O2" "--file" "tests/web/profile_web_proc_checks.aln" "--run" "main") "")))
+        (tool! (list "chmod" "755" (cat dir "/locked") (cat dir "/shut")))
+        (chk-run r 0 (list "PASS profile_web_proc_checks") "files that cannot be replaced, and real summaries of strace" fails))))
+
+  ;; Run the timing checks of the pure module.
+  (def check-scale ((fails i64)) -> i64 (!io !exec)
+    (let ((r (sh/exec-cmd (list "build/alien" "--lib-dir" "lib" "--lib-dir" "bench/web" "--strict-types" "-O2"
+                                "--file" "tests/web/profile_web_core_scale.aln" "--run" "main") "")))
+      (print (cat "    " (at r 1)))
+      (chk-run r 0 (list "PASS profile_web_core_scale") "process trees and line ends take linear time" fails)))
+)

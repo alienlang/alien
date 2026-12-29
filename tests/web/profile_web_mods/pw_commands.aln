@@ -1,0 +1,98 @@
+;;; tests/web/profile_web_mods/pw_commands.aln -- Keeper, loud-output, full-spool, killed-leader and perf-failure checks.
+
+(module profile_web_mods.pw_commands
+  (export check-commands check-perf-failures)
+
+  (import sh :as sh)
+  (import profile_web_mods.pw_common :only (StrList chk chk-run has-text in-order try-read))
+  (import profile_web_mods.pw_standin_core :only (blanks noise script!))
+  (import profile_web_mods.pw_scenarios :only (Env chk-clean chk-fail env-co env-work in-env map-dirs run-in runner scenario stat-only))
+  (import profile_web_mods.pw_standin_exec :only (full-spool-script))
+
+  ;; Run with a perf probe that leaves a process behind which holds KEEP open. The build after it fails and counts the helpers
+  ;; that still run. A runner that waits for the end of a pipe is stopped by timeout(1) after 120 seconds with status 124.
+  (def- chk-keeper ((e Env) (keep str) (prefix str) (code str) (needles StrList) (fails i64)) -> i64 (!io !fs !exec !try !actors)
+    (let* ((name (cat "holds " keep " " code)) (dir (scenario e name)) (t0 (sys-time-ns))
+           (r (run-in e dir (env-co e)
+                (append (list "BUILD=gcc" (cat "KEEP=" keep) (cat "PREFIX=" prefix) (cat "CODE=" code)
+                              (cat "PATH=" (env-work e) "/bin3:" (env-work e) "/bin:/usr/bin:/bin")) (stat-only)) (list "w1")))
+           (ms (/ (- (sys-time-ns) t0) 1000000)))
+      (->> fails
+        (chk-run r 1 (append needles (list "cannot compile" "FAIL: gcc exited with status 9"))
+          (cat "a perf probe that exits " code " while a process holds its " keep " open does not stall the run"))
+        (chk (< ms 60000) (cat "the run took " (str ms) " ms"))
+        (chk (has-text (try-read (cat dir "/kids")) (cat " " keep (if (equal prefix "-i") " untagged\n" " tagged\n"))) "the process was running")
+        (chk (equal (try-read (cat dir "/helpers")) "0\n") "it was stopped before the build")
+        (chk-clean dir name))))
+
+  ;; Commands and servers whose end is not the end of their processes, a command that a signal ends, and a lot of output.
+  (def check-commands ((e Env) (fails i64)) -> i64 (!io !fs !exec !try !actors)
+    (let* ((holder (scenario e "holder"))
+           (gone (scenario e "gone"))
+           (loud (scenario e "loud"))
+           (loud-run (run-in e loud (env-co e) (append (list "LOAD=loud" "PERF=off") (stat-only)) (list "w1")))
+           (skip "[SKIP] perf: hardware counters blocked"))
+      (->> fails
+        (chk-keeper e "stdout" "-i" "0" nil)
+        (chk-keeper e "stderr" "-i" "7" (list skip))
+        (chk-keeper e "stdout" "/usr/bin/setsid" "7" (list skip))
+        (chk-run (run-in e holder (env-co e) (append (list "LOAD=holder" "PERF=off") (stat-only)) (list "w1")) 1
+          (list "FAIL [alien/w1]: the load command exited with status 7\npartial line\nload broke")
+          "a failed load ends the run with its output while a process holds its stderr open")
+        (chk (has-text (try-read (cat holder "/kids")) " stderr untagged\n") "the process was running")
+        (chk-clean holder "process that holds the stderr of a load")
+        (chk-fail e "signal" (append (list "LOAD=signal" "PERF=off") (stat-only))
+          (list "FAIL [alien/w1]: the load command exited with status 143\nlast words") "a load that SIGTERM ends fails the run with 128 plus 15")
+        (chk (and (fx= (at loud-run 0) 1) (in-order (at loud-run 2) 0 (list "exited with status 7\n" (noise 1048576) "\nend\n" (blanks 1048576))))
+          "2 MiB of output of a failed load are complete")
+        (chk-clean loud "output of 2 MiB")
+        (chk-run (run-in e gone (env-co e) (append (list "SERVER=gone" "LOAD=outlive" "PERF=off" "TARGETS=alien") (stat-only)) (list "w1")) 0
+          (list "[loadgen] done") "a run whose server exits during the load ends")
+        (chk (equal (try-read (cat gone "/outlived")) "yes\n") "the load ran for longer than the server")
+        (chk (has-text (try-read (cat gone "/kids")) " helper untagged\n") "the server has left an untagged process in its session")
+        (chk-clean gone "server that exits during the load")
+        (chk-full-spool e)
+        (chk-killed-leader e))))
+
+  ;; A command that floods stderr while spooling onto a full 512 KiB tmpfs must fail promptly rather than deadlock on fd 2.
+  (def- chk-full-spool ((e Env) (fails i64)) -> i64 (!io !fs !exec !try !actors)
+    (let* ((dir (scenario e "full spool"))
+           (mnt (cat dir "/tiny"))
+           (wrap (cat dir "/full_spool.sh"))
+           (t0 (sys-time-ns)))
+      (map-dirs (list mnt))
+      (script! wrap (full-spool-script))
+      (let* ((r (sh/exec-cmd
+                  (in-env e dir (env-co e) (append (list "PERF=err-flood" "TARGETS=alien") (stat-only))
+                    (list "/usr/bin/unshare" "-r" "-m" wrap mnt (runner e) "w1")) ""))
+             (ms (/ (- (sys-time-ns) t0) 1000000)))
+        (->> fails
+          (chk-run r 1 (list "FAIL: cannot save output or status of " "/perf (disk full or leader terminated)")
+            "a full spool on active stderr fails promptly instead of deadlocking")
+          (chk (< ms 15000) (cat "the full-spool run finished in " (str ms) " ms"))
+          (chk (has-text (try-read (cat dir "/kids")) " helper untagged\n") "the flooding probe left an untagged helper running")
+          (chk (equal (try-read (cat dir "/tiny_left")) "") "the tmpfs scratch directory was cleaned up")
+          (chk-clean dir "full spool")))))
+
+  ;; A command that kills its parent leader leaves lead.status absent; run-command must fail with status 1 and clean up.
+  (def- chk-killed-leader ((e Env) (fails i64)) -> i64 (!io !fs !exec !try !actors)
+    (let* ((dir (scenario e "killed leader"))
+           (r (run-in e dir (env-co e) (append (list "SERVER=plain" "LOAD=kill-leader" "PERF=off" "TARGETS=alien") (stat-only)) (list "w1"))))
+      (->> fails
+        (chk-run r 1 (list "FAIL: cannot save output or status of " "/loadgen (disk full or leader terminated)")
+          "a command that kills its leader (missing lead.status) fails the run")
+        (chk (has-text (try-read (cat dir "/kids")) " helper untagged\n") "its untagged helper was running")
+        (chk-clean dir "killed leader"))))
+
+  ;; Failures of perf behind a load that succeeded.
+  (def check-perf-failures ((e Env) (fails i64)) -> i64 (!io !fs !exec !try !actors)
+    (->> fails
+      (chk-fail e "script" (list "PERF=script" "SKIP_STRACE=1" "TARGETS=alien")
+        (list "FAIL [alien/w1]: perf script exited with status 5\nhalf a profile\nbad profile") "a failed perf script fails the run")
+      (chk-fail e "report" (list "PERF=report" "SKIP_STRACE=1" "TARGETS=c")
+        (list "FAIL [c/w1]: perf report exited with status 5\nhalf a profile\nbad profile") "a failed perf report fails the run")
+      (chk-fail e "no samples" (list "PERF=empty" "SKIP_STRACE=1" "TARGETS=alien")
+        (list "FAIL [alien/w1]: perf script printed no samples") "a profile without samples fails the run")
+      (chk-fail e "no report" (list "PERF=empty" "SKIP_STRACE=1" "TARGETS=c")
+        (list "FAIL [c/w1]: no output of perf report") "an empty perf report fails the run")))
+)

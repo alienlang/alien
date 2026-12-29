@@ -1,0 +1,114 @@
+;;; tests/web/profile_web_mods/pw_cli.aln -- CLI option, PATH precedence, odd-dir and outside-checkout checks.
+
+(module profile_web_mods.pw_cli
+  (export check-cli)
+
+  (import sh :as sh)
+  (import profile_web_mods.pw_common :only (StrList chk chk-run entries env-value has-text tool! try-read))
+  (import profile_web_mods.pw_standin_core :only (install! script!))
+  (import profile_web_mods.pw_scenarios :only (Env chk-clean env-co env-work in-env map-dirs root-p run-in runner scenario stat-only))
+  (import profile_web_mods.pw_workdir :only (same-names))
+
+  ;; Command lines that end before anything is built, WORK_DIR, and the search for the checkout and the tools.
+  (def check-cli ((e Env) (fails i64)) -> i64 (!io !fs !exec !try !actors)
+    (let* ((dir (scenario e "cli"))
+           (co (env-co e))
+           (kept (cat dir "/kept"))
+           (r (run-in e dir co (append (list "WORK_DIR=../it's cli/kept" "TARGETS=alien") (stat-only)) (list "w1")))
+           (gone (cat dir "/gone")))
+      (sh/cp-file (runner e) gone)
+      (->> fails
+        (chk-run r 0 (list "== Building benchmark binaries into " kept " ==" "Done. Raw artifacts in: " kept) "a relative WORK_DIR belongs to the caller's directory")
+        (chk (same-names (entries kept) (list "bench_web_alien" "loadgen" "perf_stat_w1_alien.txt" "srv_w1_alien_stat.log"))
+          "WORK_DIR keeps the binaries, profiles and logs, and nothing else")
+        (chk (equal (try-read (cat kept "/srv_w1_alien_stat.log")) "starting\nREADY 4242\nserver warning\n") "the log holds stdout and stderr of the server")
+        (chk (progn (tool! (list "rm" "-f" (cat dir "/tools"))) t) "the record of tools is reset")
+        (chk-run (run-in e dir co nil (list "w1" "w2")) 2 (list "usage: unknown workload: w2 (expected w1, w3, w4, w8a)") "an unknown workload exits 2")
+        (chk-run (run-in e dir co (list "TARGETS=alien go") nil) 2 (list "usage: unknown target in TARGETS: go") "an unknown target exits 2")
+        (chk-run (run-in e dir co (list "TARGETS= \t\n") nil) 2 (list "usage: TARGETS names no server (expected alien, c)") "a blank TARGETS exits 2")
+        (chk-run (run-in e dir co nil (list "--help")) 0 (list "Usage: " "PROFILE_SCALE=3") "--help")
+        (chk-run (run-in e dir co nil (list "--watchdog" "/x" "temp" "1" "1")) 2 (list "") "a watchdog refuses a runner that is not its parent")
+        (chk-run (run-in e dir co (list (cat "PATH=" (env-work e) "/empty")) nil) 0 (list "[SKIP] loadgen: go not found") "without go the run is skipped")
+        (chk (equal (try-read (cat dir "/tools")) "") "none of these runs has started a tool")
+        (chk (equal (try-read (cat dir "/loads")) "w1 4242 64 500 tracer=0\n") "only the WORK_DIR run has sent a load")
+        (chk-run (run-in e dir (cat co "/bench/web") (cons "TARGETS=alien" (stat-only)) (list "w1")) 0 (list "[loadgen] ") "compiled program below the checkout root")
+        (chk-run (run-in e dir "/" (cons "TARGETS=c" (stat-only)) (list "--" "w1")) 0 (list "Target: c" "[loadgen] ") "compiled program of the checkout, started in /")
+        (chk-run (sh/exec-cmd (in-env e dir co (append (list "TARGETS=alien" (cat "DROP=" gone)) (stat-only)) (list gone "w1")) "") 0
+          (list "[loadgen] ") "a program whose file is deleted during the run")
+        (chk (not (sh/exists-p gone)) "its file was deleted")
+        (chk-path-order e dir)
+        (chk-shadowed e dir)
+        (chk-odd-dirs e dir)
+        (chk-outside e dir)
+        (chk-clean dir "command lines"))))
+
+  ;; PATH entries: a directory named go, an empty entry, a relative entry, then an absolute one.
+  (def- chk-path-order ((e Env) (dir str) (fails i64)) -> i64 (!io !fs !exec !try !actors)
+    (progn
+      (map-dirs (list (cat dir "/rel0/go") (cat dir "/rel")))
+      (install! (cat dir "/rel/go"))
+      (tool! (list "rm" "-f" (cat dir "/tools")))
+      (let ((r (run-in e dir (env-co e)
+                 (append (list "TARGETS=c" (cat "PATH=../it's cli/rel0::../it's cli/rel:" (env-work e) "/bin:/usr/bin:/bin")) (stat-only)) (list "w1")))
+            (tools (try-read (cat dir "/tools"))))
+        (->> fails
+          (chk-run r 0 (list "[loadgen] ") "a run with relative PATH entries")
+          (chk (and (has-text tools (cat dir "/rel/go build\n")) (not (has-text tools "/bin/go build"))) "a relative PATH entry in front of an absolute one wins")))))
+
+  ;; Scripts that record their call and fail, under each name.
+  (def- shadow-all! ((dir str) (names StrList)) -> bool (!fs !exec)
+    (or (null names)
+        (and (script! (cat dir "/" (car names)) (cat "#!/bin/sh\necho \"$0\" >> \"$SCENARIO/shadowed\"\nexit 1\n")) (shadow-all! dir (cdr names)))))
+
+  ;; A PATH without the system directories whose first entry has other programs with the names of the tools that control a run.
+  (def- chk-shadowed ((e Env) (dir str) (fails i64)) -> i64 (!io !fs !exec !try !actors)
+    (let ((shadow (cat dir "/shadow")))
+      (map-dirs (list shadow))
+      (shadow-all! shadow (list "env" "kill" "mkdir" "rm" "setsid"))
+      (->> fails
+        (chk-run (run-in e dir (env-co e) (append (list "TARGETS=alien" (cat "PATH=" shadow ":" (env-work e) "/bin")) (stat-only)) (list "w1")) 0
+          (list "[loadgen] ") "a run whose PATH has other tools and no system directory")
+        (chk (not (sh/exists-p (cat dir "/shadowed"))) "none of these tools was started"))))
+
+  ;; Directories with a link loop or without permission: the search for the checkout goes on, and WORK_DIR is named. They are
+  ;; in the stand-in checkout, because TMPDIR can be in another one.
+  (def- chk-odd-dirs ((e Env) (dir str) (fails i64)) -> i64 (!io !fs !exec !try !actors)
+    (let ((loop (cat (env-co e) "/loop")) (shut (cat (env-co e) "/shut")) (no-go (cat "PATH=" (env-work e) "/empty")))
+      (map-dirs (list (cat loop "/bench/web") (cat shut "/bench/web")))
+      (tool! (list "ln" "-s" "profile_web.aln" (cat loop "/bench/web/profile_web.aln")))
+      (tool! (list "ln" "-s" "self" (cat dir "/self")))
+      (tool! (list "chmod" "000" (cat shut "/bench")))
+      (let* ((a (run-in e dir loop (list no-go) nil))
+             (b (run-in e dir shut (list no-go) nil))
+             (c (run-in e dir (env-co e) (list (cat "WORK_DIR=" dir "/self")) nil))
+             (d (run-in e dir (env-co e) (list (cat "WORK_DIR=" shut "/bench/w")) nil))
+             (root (root-p)))
+        (tool! (list "chmod" "700" (cat shut "/bench")))
+        (->> fails
+          (chk-run a 0 (list "[SKIP] loadgen: go not found") "a link loop in place of the program does not end the search for the checkout")
+          (chk-run b 0 (list "[SKIP] loadgen: go not found") "neither does a directory without permission")
+          (chk-run c 1 (list (cat "ERROR: cannot create WORK_DIR " dir "/self")) "a WORK_DIR that is a link loop is named")
+          (chk (or root (and (fx= (at d 0) 1) (has-text (at d 2) (cat "ERROR: cannot create WORK_DIR " shut "/bench/w")))) "a WORK_DIR without permission is named")))))
+
+  ;; True when a directory or one above it is an Alien checkout.
+  (def- in-checkout-p ((dir str)) -> bool !fs-ro
+    (cond ((sh/file-p (sh/path-join dir "bench/web/profile_web.aln")) t) ((equal dir "/") nil) (t (in-checkout-p (sh/dirname dir)))))
+
+  ;; First directory outside all checkouts where a new directory can be made, as that new directory, or nil.
+  (def- outside-dir ((bases StrList)) -> (? str) (!fs-ro !exec)
+    (cond ((null bases) nil)
+          ((or (not (sh/dir-p (car bases))) (in-checkout-p (car bases))) (outside-dir (cdr bases)))
+          (t (let ((r (sys-exec (list "mktemp" "-d" "-p" (car bases) "alien-profile-web-test.XXXXXXXX") "")))
+               (if (fx= (car r) 0) (sub (cadr r) 0 (fx- (len (cadr r)) 1)) (outside-dir (cdr bases)))))))
+
+  ;; A compiled program outside a checkout. TMPDIR itself may be in one.
+  (def- chk-outside ((e Env) (dir str) (fails i64)) -> i64 (!io !fs !exec)
+    (let ((out (outside-dir (list (env-work e) "/dev/shm" "/var/tmp" (env-value "HOME")))))
+      (if (null out)
+        (progn (print "[SKIP] profile_web_test outside a checkout: no such directory is writable") fails)
+        (let ((prog (cat out "/profile_web")))
+          (sh/cp-file (runner e) prog)
+          (let ((r (sh/exec-cmd (in-env e dir "/" nil (list prog "w1")) "")))
+            (tool! (list "rm" "-rf" "--" out))
+            (chk-run r 1 (list "ERROR: bench/web/profile_web.aln not found; run from an Alien checkout") "a compiled program outside a checkout explains itself" fails))))))
+)

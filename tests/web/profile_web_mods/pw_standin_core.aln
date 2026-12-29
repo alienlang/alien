@@ -1,0 +1,154 @@
+;;; tests/web/profile_web_mods/pw_standin_core.aln -- Shared stand-in, /proc and helper-script utilities.
+
+(module profile_web_mods.pw_standin_core
+  (export after-dashes await-end await-line await-lines blanks chatter! fake-child field find-tag flood-err! graceful-script install! last-word1 leave-helper! leave-kids! long-ready mode-of noise note! note-reads! option own-dir own-pid own-start park script! tag-pid)
+
+  (import sh :as sh)
+  (import profile_web_mods.pw_common :only (StrList env-value lines nap running-p try-read))
+
+  ;; ---- Stand-ins ----
+
+  ;; Value behind an option, or "".
+  (def option ((args StrList) (name str)) -> str
+    (cond ((or (null args) (null (cdr args))) "") ((equal (car args) name) (cadr args)) (t (option (cdr args) name))))
+
+  ;; Arguments behind the first "--".
+  (def after-dashes ((args StrList)) -> StrList
+    (cond ((null args) nil) ((equal (car args) "--") (cdr args)) (t (after-dashes (cdr args)))))
+
+  ;; Park until a signal ends the process. The wakeups give a tracer something to count.
+  (def park () -> i64 !actors
+    (progn (nap 50) (park)))
+
+  ;; Install a copy of this program, as a compiler installs its output.
+  (def install! ((path str)) -> bool (!fs-ro !exec)
+    (sh/cp-file (or (sys-readlink "/proc/self/exe") "") path))
+
+  ;; Append a line to a record of the scenario.
+  (def note! ((dir str) (name str) (line str)) -> bool !fs
+    (progn (append-file (cat dir "/" name) (cat line "\n")) t))
+
+  ;; Pid of this process.
+  (def own-pid () -> str !fs-ro
+    (let ((s (read-file "/proc/self/stat"))) (sub s 0 (bytes-find-byte s 0 32))))
+
+  ;; Directory of this program.
+  (def own-dir () -> str !fs-ro
+    (sh/dirname (or (sys-readlink "/proc/self/exe") "")))
+
+  ;; Command that runs a stand-in with an empty environment, so that the run's tag does not reach it.
+  (def- untagged ((opts StrList) (argv StrList)) -> StrList
+    (append (list "/usr/bin/env" "-i") opts argv))
+
+  ;; Record the pid of a process that a program left behind, its role, and whether it carries the tag of the run. A helper
+  ;; closes its output, as daemons do. The roles stdout and stderr hold one of them open.
+  (def fake-child ((role str)) -> i64 (!fs !exec !actors)
+    (progn
+      (if (not (null (member role (list "helper" "stderr")))) (fd-close 1))
+      (if (not (null (member role (list "helper" "stdout")))) (fd-close 2))
+      (note! (own-dir) "kids" (cat (own-pid) " " role (if (equal (env-value "ALIEN_WEB_PROFILE_RUN") "") " untagged" " tagged")))
+      (park)))
+
+  ;; Wait until a record has n lines.
+  (def await-lines ((path str) (n i64) (tries i64)) -> bool (!fs-ro !try !actors)
+    (cond ((fx>= (len (lines (try-read path) 0 nil)) n) t) ((fx<= tries 0) nil) (t (nap 10) (await-lines path n (fx- tries 1)))))
+
+  ;; Leave three processes behind, which share only one trait each with the server: a child in a session of its own, an orphan
+  ;; in the server's session, and a daemon that is an orphan in another session but still carries the tag. The stubborn child
+  ;; ignores SIGTERM, so only the list saved before SIGTERM names it once the server is gone. A server that exits by
+  ;; itself keeps its child in its session, because nothing leads to an untagged process that has lost parent and session.
+  (def leave-kids! ((dir str) (mode str)) -> bool (!fs-ro !exec !try !actors)
+    (let ((n (len (lines (try-read (cat dir "/servers")) 0 nil))) (child (list (cat dir "/child") "child")))
+      (proc-spawn (untagged (if (equal mode "stubborn") (list "--ignore-signal=TERM") nil) (if (equal mode "exit") child (cons "/usr/bin/setsid" child))))
+      (proc-spawn (untagged nil (list (cat dir "/forker") "orphan")))
+      (proc-spawn (list "/usr/bin/setsid" (cat dir "/forker") "daemon"))
+      (await-lines (cat dir "/kids") (fx* n 3) 500)))
+
+  ;; Text of n zero digits for a power of two.
+  (def noise ((n i64)) -> str
+    (if (fx<= n 1) "0" (let ((half (noise (fx/ n 2)))) (cat half half))))
+
+  ;; Print a log of 8 MiB in 64 steps.
+  (def chatter! ((block str) (n i64)) -> bool (!io !actors)
+    (if (fx= n 0) t (progn (print block) (nap 20) (chatter! block (fx- n 1)))))
+
+  ;; Start of a READY line with 128 KiB of blanks.
+  (def long-ready () -> str
+    (cat "READY " (blanks 131072)))
+
+  ;; Text of n blanks, for a power of two.
+  (def blanks ((n i64)) -> str
+    (if (fx<= n 1) " " (let ((half (blanks (fx/ n 2)))) (cat half half))))
+
+  ;; Value behind a key in a file of /proc, or "?".
+  (def field ((path str) (key str)) -> str (!fs-ro !try)
+    (let* ((text (cat "\n" (try-read path))) (p (string-find text (cat "\n" key) 0)) (from (fx+ p (fx+ (len key) 1))))
+      (if (fx< p 0) "?" (sub text from (bytes-find-byte text from 10)))))
+
+  ;; Permission bits of a path itself as a decimal number, or "?".
+  (def mode-of ((path str)) -> str !fs-ro
+    (let ((st (sys-lstat path))) (if (null st) "?" (str (fxand (nth 2 st) 4095)))))
+
+  ;; Record the bytes that the runner has read so far.
+  (def note-reads! ((dir str)) -> bool (!fs !exec !try)
+    (note! dir "reads" (field (cat "/proc/" (tag-pid (env-value "ALIEN_WEB_PROFILE_RUN")) "/io") "rchar: ")))
+
+  ;; First word of the last line, or "".
+  (def last-word1 ((ls StrList)) -> str
+    (cond ((null ls) "") ((null (cdr ls)) (sub (car ls) 0 (bytes-find-byte (car ls) 0 32))) (t (last-word1 (cdr ls)))))
+
+  ;; Leave an orphan with a role in the session of this process, without the tag of the run.
+  (def leave-helper! ((dir str) (role str)) -> bool (!fs-ro !exec !try !actors)
+    (progn (proc-spawn (untagged nil (list (cat dir "/forker") role)))
+           (await-lines (cat dir "/kids") 1 500)))
+
+  ;; Write n copies of block to stderr.
+  (def flood-err! ((block str) (n i64)) -> bool !io
+    (if (fx<= n 0) t (progn (print-err block) (flood-err! block (fx- n 1)))))
+
+  ;; Start time of this process.
+  (def own-start () -> str !fs-ro
+    (let* ((s (read-file "/proc/self/stat")) (close (last-byte s 41 (fx- (len s) 1))))
+      (nth 19 (split-blanks s (fx+ close 2) nil))))
+
+  ;; Index of the last byte c at or before i.
+  (def- last-byte ((s str) (c i64) (i i64)) -> i64
+    (if (or (fx< i 0) (fx= (byte s i) c)) i (last-byte s c (fx- i 1))))
+
+  ;; Words of s from i on.
+  (def- split-blanks ((s str) (i i64) (acc StrList)) -> StrList
+    (let ((p (bytes-find-byte s i 32)))
+      (if (fx< p 0) (reverse (cons (sub s i (len s)) acc)) (split-blanks s (fx+ p 1) (cons (sub s i p) acc)))))
+
+  ;; Child of a server that needs a second to end after SIGTERM and then leaves a note.
+  (def graceful-script ((dir str)) -> str
+    (cat "#!/bin/sh\n"
+         "cd \"" dir "\" || exit 1\n"
+         "trap 'sleep 1; echo saved > graceful.log; exit 0' TERM\n"
+         "echo armed > armed\n"
+         "while :; do sleep 0.05; done\n"))
+
+  ;; Write an executable script.
+  (def script! ((path str) (text str)) -> bool (!fs !exec)
+    (progn (write-file path text) (sh/chmod 493 path)))
+
+  ;; ---- Killed runs ----
+
+  ;; Wait until a file of a scenario has a complete line, and return its first line or "".
+  (def await-line ((path str) (tries i64)) -> str (!fs-ro !try !actors)
+    (let* ((text (try-read path)) (nl (bytes-find-byte text 0 10)))
+      (cond ((fx>= nl 0) (sub text 0 nl)) ((fx<= tries 0) "") (t (nap 20) (await-line path (fx- tries 1))))))
+
+  ;; Wait until a process has ended.
+  (def await-end ((pid str) (tries i64)) -> bool (!fs-ro !try !actors)
+    (cond ((not (running-p pid)) t) ((fx<= tries 0) nil) (t (nap 5) (await-end pid (fx- tries 1)))))
+
+  ;; Runner that a tag names.
+  (def tag-pid ((tag str)) -> str
+    (let ((dot (string-find tag "." 0))) (if (fx< dot 0) "" (sub tag 0 dot))))
+
+  ;; Value of the run's tag in an environment block, or "".
+  (def find-tag ((env str)) -> str
+    (let* ((key "ALIEN_WEB_PROFILE_RUN=") (p (string-find env key 0)))
+      (if (fx< p 0) "" (sub env (fx+ p (len key)) (bytes-find-byte env p 0)))))
+)
