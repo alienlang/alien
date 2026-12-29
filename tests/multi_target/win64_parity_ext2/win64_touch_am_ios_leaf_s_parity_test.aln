@@ -1,0 +1,390 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
+;;; Win64 vs Linux bit-for-bit parity suite for the Typed Alien-S leaf touch.am_ios_leaf_s
+;;; (lib/touch/am_ios_leaf_s.aln, 1978 lines, 30 am_ios_s_* exports) on the landed
+;;; win64_parity_harness. Four freestanding drivers cover 16 exports with Python-derived
+;;; values; each driver prints LABEL=VALUE rows and the harness checks the exact ordered
+;;; table, not only that builds agree. Usage: build/alien-run --lib-dir lib --lib-dir tests/multi_target
+;;;   tests/multi_target/win64_parity_ext2/win64_touch_am_ios_leaf_s_parity_test.aln --no-skip
+;;;
+;;; Covered exports (each has real integer rows in the byte comparison):
+;;; index: am_ios_s_index_get, am_ios_s_index_op, am_ios_s_index_rehash, am_ios_s_grow_cap,
+;;;   am_ios_s_reserve_plan, am_ios_s_sat_add, am_ios_s_modal_tag, am_ios_s_check_present
+;;;   (ios_index, 113 rows).
+;;; node: am_ios_s_children_op, am_ios_s_node_op, am_ios_s_validate_lazy (ios_node, 86 rows).
+;;; proto: am_ios_s_validate_misc, am_ios_s_utf8_ok, am_ios_s_valid_uri (ios_proto, 49 rows).
+;;; tree: am_ios_s_tree_walk, am_ios_s_tree_publish (ios_tree, 64 rows).
+;;; Private helpers (ios_*) are exercised through the covered exports above: append,
+;;;   stage, insert, remove through ios_reorder, raise, plan, prop,
+;;;   frames and publish paths run, and the buffer walks have their count
+;;;   arguments varied (move op 6 has no row).
+;;;
+;;; Not covered:
+;;; am_ios_s_pending_rm: needs a PendingScroll array plus a live id index with valid slots.
+;;; Child arrays with more than 65535 entries.
+;;; Dot segments in routes (mode 1 paths with `.` or `..`).
+;;; Zero-height lazy rows (node_op mode 3 with ih 0).
+;;; Pass-1 opcodes 9 and 10 (reached only through property ops other than 8).
+;;; Tree ops 5 and 9..15, and any k above 10 needing ios_stage.
+;;; Publish tombstones, child array retirement and overlaps beyond one slot.
+;;; Insert phases beyond 0, the borrowed-copy grow for children, and height
+;;;   or raise resumption after growth.
+;;; index_op erase relocation beyond one colliding chain (only ip-erase-collide
+;;;   pins hole closing; other probe patterns are not covered).
+;;; node_op mode 2 scroll range with a nonzero view height (every mode 2 row
+;;;   uses view height 0 in node word 10, so ignoring the height or scrolling
+;;;   past it is not covered).
+;;; validate_lazy refusal paths beyond the pinned bad rows (vl-bad-total,
+;;;   vl-bad-ech, vl-bad-rst, vl-bad-scale, vl-old-null, vl-old-bad); the
+;;;   scroll-coverage and flag-combination refusals they do not reach stay open.
+;;; ios_discard clearing beyond the dense id index case (sparse id removal and
+;;;   field or list entry release are not pinned by a row). tp-disc0 sets all
+;;;   8 id words but only words 0 and 7 are read back, so clearing only some
+;;;   of the 8 words is not covered.
+;;; valid_uri bad characters and label edges beyond the pinned rows (control or
+;;;   space bytes, empty labels, labels above 63 bytes and hyphen ends outside
+;;;   the named rows are not covered).
+;;; Tree move op 6 (tw-remove pins remove op 4 only).
+;;; am_ios_s_pending_op: needs scrolls, extra ack/jump buffers and a meta word block.
+;;; am_ios_s_node_find: needs a full ShadowTree with base address, nodes and id index.
+;;; am_ios_s_node_life: needs nodes, ids, src node and mode-specific a/b fields.
+;;; am_ios_s_pass1_prop: needs a staged ShadowNode, sbuf and op_prop encoding.
+;;; am_ios_s_pass1_scroll: needs node, op_w, nb and flags with op-specific fields.
+;;; am_ios_s_pass2_op: needs cand tree, decoded op and meta block with plan checks.
+;;; am_ios_s_present: needs a PRESENT_STACK byte buffer with depth and title sizes.
+;;; am_ios_s_ammq_op: needs AMMQ/AMMR byte buffers and a 7-word meta block.
+;;; am_ios_s_dl_op: needs a 32896 byte FIFO, route buffer and 4-word meta.
+;;; am_ios_s_amev_write: needs dst, str, hdr and rec blocks with count checks.
+;;; am_ios_s_event_op: needs nodes, ids, aux, str and an 11-word meta block.
+;;; am_ios_s_run: the host engine state machine over a full AmIosHost word block.
+;;; am_ios_s_scroll_state: needs a host block with id index and scroll pending slots.
+;;; This Not covered list names known gaps and may not be exhaustive.
+
+;;; Comparison audit (leaf line -> rows that decide the listed checks on both
+;;;   sides; "A" is the last accepted value and "R" is the first refused value;
+;;;   lines and words not named here are not decided by these rows):
+;;; index_get cap: cap 0 refused (ig-cap0) and cap 1 accepted (ig-cap1-miss);
+;;;   cap -1 refused (ig-cap-neg) and cap 1 accepted; cap 3 refused (ig-cap3, not
+;;;   a power of two) and cap 16 accepted (ig-empty); cap 2147483648 accepted
+;;;   (ig-cap-over, empty miss) and cap 4294967296 refused (ig-cap-refused).
+;;; index_get key: key 0 refused (ig-key0) and key 1 accepted (ig1); key 4294967296
+;;;   refused (ig-key-over) and key 4294967295 accepted (ig-keymax-miss).
+;;; index_get scan: empty slot returns 0 (ig-empty); occupied probe chain that
+;;;   passes another key returns the later value (ig-collide-hit, ig-collide-before)
+;;;   and a missing key behind the chain returns 0 (ig-collide-miss).
+;;; index_op: op 0 get (ip-get0); put new (ip-put1) versus update (ip-upd1);
+;;;   erase hit (ip-erase1) versus erase miss (ip-erase-miss3); bad op (ip-badop3);
+;;;   cap/key guards (ip-cap0, ip-cap3, ip-key0, ip-keyover); upper limit puts
+;;;   (ip-cap-max-put with ig-cap-max-get versus ip-cap-refused-put); cap-1 full put
+;;;   (ip-cap1-put-a versus ip-cap1-full) and hit after full (ig-cap1-a);
+;;;   backward shift across a colliding chain (ip-erase-collide, ig-collide-after
+;;;   versus ig-collide-gone).
+;;; index_rehash: empty source (rehash-empty-src0); two inserts among holes
+;;;   (rehash-16 with rh-get5, rh-get7 readbacks); dst full into cap 1
+;;;   (rehash-full with rh-full5 partial hit and rh-full7 miss); bad dst/src
+;;;   (rehash-bad-dstcap0, rehash-neg-src).
+;;; grow_cap: cur/need/init/max/elem guards (gc-cur-neg, gc-need0, gc-init0,
+;;;   gc-max0, gc-elem0, gc-need-overmax); init versus cur (gc-0-5, gc-32-33);
+;;;   clamp to max (gc-clamp); double versus max jump (gc-jump-max); umulh
+;;;   overflow (gc-overflow); signed-bytes overflow with umulh zero (gc-bytes).
+;;; reserve_plan: cap guards (rp-cap-neg, rp-cap-over); mode 0 need (rp-m0-need-
+;;;   neg, rp-m0-need-over, rp-m0-half-ok, rp-m0-half-over); mode 1 owns and
+;;;   grow (rp-m1-ownsok, rp-m1-noowns, rp-m1-grow); bad mode (rp-badmode).
+;;; sat_add: normal and pinned overflow both sides (sat-normal, sat-max0, sat-
+;;;   max1, sat-min-neg1, sat-zero, sat-neg).
+;;; modal_tag: invalid counts (mt-cnt0, mt-cnt9); valid prefix tags (mt-cnt1,
+;;;   mt-cnt3, mt-cnt8).
+;;; check_present: mode 0/2 found and miss (cp-m0-found9, cp-m0-found7,
+;;;   cp-m0-miss42, cp-m2-found7, cp-m2-miss8); cnt guards (cp-cnt-neg-m0,
+;;;   cp-cnt-neg-m1, cp-cnt9-m0, cp-cnt9-m1, cp-cnt0); mode 1 ok, main hit and
+;;;   duplicate (cp-m1-ok, cp-m1-mainhit, cp-m1-dupsid); bad mode (cp-badmode3).
+;;; children_op: find hit/miss (ch-find-hit, ch-find-miss); insert at mid with
+;;;   every element pinned (ch-insert-mid, ch-ins0..3); bad position with every
+;;;   element pinned unchanged (ch-insert-badpos, ch-bad0..3); remove with
+;;;   elements pinned (ch-remove, ch-rem0..1); failed move pinned unchanged
+;;;   (ch-move-bad, ch-mb0..1); move success with elements pinned (ch-move-ok,
+;;;   ch-move0..2); cnt/mode guards (ch-cnt-over, ch-mode-over).
+;;; node_op mode 1: kind 9 projection (n-proj-9) versus non-9 passthrough
+;;;   (n-proj-not9); mode 2 overflow (n-scroll-over) and the clamp rows with
+;;;   the written target pinned (n-scroll-ok with n-scroll-ty, n-scroll-neg-ok
+;;;   with n-scroll-neg-ty, n-scroll-mid-ok with n-scroll-mid-ty); every mode 2
+;;;   row uses view height 0, so scrolling against a nonzero height is not
+;;;   covered (see Not covered).
+;;; validate_lazy: ok (vl-ok with vl-ty0 at 0); high target clamped to max_s
+;;;   (vl-clamp-hi with vl-clamp-hi-ty at 256); low target clamped to 0
+;;;   (vl-clamp-lo with vl-clamp-lo-ty); mid target kept (vl-mid with vl-mid-ty
+;;;   at 100); null node (vl-null).
+;;; validate_misc: mode 0 zero/short/ones (vm-mode0-zero, vm-mode0-short,
+;;;   vm-mode0-ones); bad mode (vm-badmode5); mode 1 ok/bad (vm-mode1-ok,
+;;;   vm-mode1-bad); mode 2 bad (vm-mode2-bad); mode 3 zero (vm-mode3-zero);
+;;;   mode 4 bad (vm-mode4-bad).
+;;; utf8_ok: ascii both no_nul values (u8-ascii0, u8-ascii1); embedded nul
+;;;   allowed/denied (u8-nul-allow, u8-nul-deny); 2/3/4 byte valid (u8-2byte,
+;;;   u8-3byte, u8-4byte); bad continuation and 0xff (u8-badcont, u8-ff);
+;;;   empty (u8-empty); truncated 2/3/4 byte sequences at the exact boundary
+;;;   (u8-trunc2, u8-trunc3, u8-trunc4, u8-trunc2-nul).
+;;; valid_uri: bundle and https valid (uri-bundle-valid, uri-https-valid);
+;;;   route valid and trailing slash refused (uri-route, uri-route-trailing).
+;;; tree_walk: step 0 with no ops (tw-k0-empty) and steps 1..5 empty (tw-k1-
+;;;   nomodal, tw-k2-empty, tw-k3-empty, tw-k4-empty, tw-k5-empty); bad step
+;;;   (tw-badk6).
+;;; tree_publish: discard (tp-mode0); whole-tree swap of 40 words with distinct
+;;;   live/stage data (tp-mode1-swap with tp-live6, tp-stage6, tp-live39,
+;;;   tp-stage39) and distinct guards (tp-live-guard at 90, tp-stage-guard at
+;;;   165, tp-live-guard2 at 91, tp-stage-guard2 at 166); bad mode and nulls
+;;;   (tp-badmode2, tp-nullstage, tp-nulllive); discard with a dense id index
+;;;   (tp-disc0 with tp-disc-cnt; only id words 0 and 7 are read back by
+;;;   tp-disc-ids0 and tp-disc-ids7, so partial clearing is not covered;
+;;;   plus the tree guard tw-guard).
+;;; Guards: the named index tables, the child array and the named node buffers
+;;;   carry a trailing 0x5a row (ig-guard, idx2-guard, src-guard, dst-guard in
+;;;   ios_index; ch-guard, nd-guard, ot-guard and ln-guard in ios_node; the
+;;;   tree and publish guards above), so a write past the end of one of those
+;;;   buffers changes a row. Other scratch buffers (op staging, id lookup
+;;;   windows and the discard walk areas) have no guard row.
+;;;   The rehash target is pre-filled with dirty value words and rh-dirty
+;;;   pins one untouched value word, so stale bytes cannot leak into a result.
+;;; Limit rows use populated tables: cap 2147483648 is accepted
+;;;   (ig-cap-over) and cap 4294967296 is refused (ig-cap-refused) with the
+;;;   same key and entry at probe word 42, and the put at cap 4294967295 is
+;;;   refused while its entry stays (ip-cap-refused-put with ip-refused-k
+;;;   and ip-refused-v). Key 120085499 probes at word 42 under the 2^32
+;;;   masks and at word 40 under the 2^32-1 masks, inside the guarded table,
+;;;   so removing any index guard changes a row instead of reading an empty
+;;;   table. Two key bounds are unobservable in index_get and stay honest:
+;;;   key 0 is the empty sentinel and a key above 2^32-1 can never equal a
+;;;   32-bit entry, so ig-key0, ig-key-over and ig-keymax-miss pin the
+;;;   boundary without claiming the check alone decides them; the key check
+;;;   is decided by the put rows ip-key0 and ip-keyover. The over-limit
+;;;   conjunct of index_op cannot be isolated because cap_op carries a
+;;;   32-bit cap, so every cap above 2^31 is also not a power of two;
+;;;   ip-cap-refused-put decides the combined guard. grow_cap rows
+;;;   gc-overflow and gc-bytes each reach one overflow check with the other
+;;;   passing, and the elem_sz guard shares its row with the bytes check.
+;;; tree_walk steps pin the listed rows only: step 0 plans ops 1 create
+;;;   (tw-create with tw-create-cnt and tw-create-id), 2 root (tw-setroot with
+;;;   tw-setroot24), 4 remove (tw-remove with tw-remove-kid, tw-remove-cnt and
+;;;   tw-remove-cparent; move op 6 is not covered), 7 insert (tw-insert with
+;;;   tw-insert-kid, tw-insert-parent and tw-insert-cnt), 8 set property on a
+;;;   stored pair (tw-setprop sets kind 8 property 17 to 1234567 with
+;;;   tw-setprop-w6 readback) and 12 frames (tw-k5-frame through step 5,
+;;;   tw-frame writes words 7, 8, 9, 10 and 12 with tw-frame7, tw-frame8,
+;;;   tw-frame9, tw-frame10 and tw-frame12 readbacks plus word 18 bit 0
+;;;   with tw-frame18),
+;;;   and step 1 claims a staged root or refuses a missing one (tw-k1-root,
+;;;   tw-k1-missing), step 2 refuses a bad text kind (tw-k2-vk12), step 3
+;;;   counts live and dead published nodes (tw-k3-live, tw-k3-dead,
+;;;   tw-k3-absent), step 4 returns a nonzero plan (tw-k4-dm1) and step 5
+;;;   returns the frame end (tw-k5-frame). Publish onto an existing base
+;;;   merges one staged node into the committed slot (tp-overlay with
+;;;   tp-overlay-w6 and tp-overlay-commit); the swap and discard paths keep
+;;;   their rows. Sentinel rows pin one word directly behind the valid
+;;;   part of each child array after insert, remove, move and refused end
+;;;   moves (ch-ins-sentinel, ch-rem-sentinel, ch-ml-sentinel,
+;;;   ch-me-sentinel), and the wraparound lookup (ig-wrap) walks slots
+;;;   28, 30, 0 and 2 before it hits.
+
+(import mt_test_helpers :only (tally3-check tally3-skip))
+(import sh :as sh)
+(import str :as s)
+(import win64_parity_harness :as h)
+
+;; Four freestanding programs over the Typed leaf; see fixtures (each is one driver .aln entry point).
+(def- programs () -> (list str) (list "ios_index" "ios_proto" "ios_node" "ios_tree"))
+(def- fixtures () -> str "tests/multi_target/fixtures/win64_touch_am_ios_leaf_s_parity")
+
+;; Labels of a program in the order it prints them.
+(def- label-words ((name str)) -> str
+  (cond
+    ((equal name "ios_index") "ig-empty ig-cap-over ig-cap-refused ip-cap-max-put ig-cap-max-get ip-cap-refused-put ip-refused-k ip-refused-v ig-cap0 ig-cap-neg ig-cap3 ig-cap5 ig-cap1-miss ig-cap2-miss ig-key0 ig-key-over ig-keymax-miss ip-put1 ip-put2 ig1 ig2 ig-miss3 ip-upd1 ig-upd1 ip-get0 ip-erase-miss3 ip-erase1 ig-after-erase1 ig-after-erase2 ip-erase1-again ip-badop3 ip-cap0 ip-cap3 ip-key0 ip-keyover src-put5 src-put7 rehash-16 rh-get5 rh-get7 rh-get-miss rh-dirty rehash-full rh-full5 rh-full7 rehash-empty-src0 rehash-bad-dstcap0 rehash-neg-src gc-cur-neg gc-need0 gc-init0 gc-max0 gc-elem0 gc-need-overmax gc-0-5 gc-32-33 gc-clamp gc-overflow gc-jump-max gc-bytes rp-cap-neg rp-cap-over rp-m0-need-neg rp-m0-need-over rp-m0-half-ok rp-m0-half-over rp-m1-ownsok rp-m1-noowns rp-m1-grow rp-badmode sat-normal sat-max0 sat-max1 sat-min-neg1 sat-zero sat-neg mt-cnt0 mt-cnt9 mt-cnt1 mt-cnt3 mt-cnt8 cp-m0-found9 cp-m0-found7 cp-m0-miss42 cp-cnt-neg-m0 cp-cnt-neg-m1 cp-cnt9-m0 cp-cnt9-m1 cp-cnt0 cp-m2-found7 cp-m2-miss8 cp-m1-ok cp-m1-mainhit cp-m1-dupsid cp-m1-duprid cp-badmode3 ip-cap1-put-a ip-cap1-full ig-cap1-a ip-put-collide ip-put-collide2 ig-collide-before ig-collide-hit ig-collide-miss ip-erase-collide ig-collide-after ig-collide-gone ig-collide-miss2 ig-wrap ig-guard idx2-guard src-guard dst-guard ")
+    ((equal name "ios_node") "ch-find-hit ch-find-miss ch-insert-mid ch-ins0 ch-ins1 ch-ins2 ch-ins3 ch-ins-sentinel ch-insert-badpos ch-bad0 ch-bad1 ch-bad2 ch-bad3 ch-remove ch-rem0 ch-rem1 ch-rem-sentinel ch-move-bad ch-mb0 ch-mb1 ch-move-ok ch-move0 ch-move1 ch-move2 ch-move-left ch-ml0 ch-ml1 ch-ml2 ch-ml-sentinel ch-move-end ch-me-sentinel ch-cnt-over ch-mode-over n-proj-not9 n-proj-9 n-scroll-over n-scroll-ok n-scroll-ty n-scroll-neg-ok n-scroll-neg-ty n-scroll-mid-ok n-scroll-mid-ty n-mode3-ok n-mode3-over n-mode3-hf0 n-mode3-mismatch n-mode4-zero n-mode4-bits n-mode4-plus8 n-mode4-plus16 n-mode5-vk6 n-mode5-vk6-off n-mode5-vk8 n-mode5-vk8-off n-mode5-vk12 n-mode5-vk12-off n-mode5-vk5 n-mode6-bump n-mode6-bump-w15 n-mode6-same n-mode6-vk n-mode7-ok n-mode7-ok-w4 n-mode7-badmode n-mode7-badrole n-mode7-attached vl-ok vl-ty0 vl-clamp-hi vl-clamp-hi-ty vl-clamp-lo vl-clamp-lo-ty vl-mid vl-mid-ty vl-null vl-bad-total vl-bad-ech vl-bad-rst vl-bad-scale vl-old-null vl-old-bad vl-old-ok ch-guard nd-guard ot-guard ln-guard ")
+    ((equal name "ios_proto") "u8-ascii0 u8-ascii1 u8-nul-allow u8-nul-deny u8-2byte u8-badcont u8-3byte u8-4byte u8-ff u8-empty u8-trunc2 u8-trunc3 u8-trunc4 u8-trunc2-nul u8-overlong2 u8-overlong3 u8-surrogate u8-toobig uri-bundle-valid uri-https-valid uri-https-hyphen-ok uri-bundle-upper uri-bundle-hyphen uri-https-onelabel uri-https-upper uri-https-hyphen uri-scheme uri-https-digit-tld uri-route uri-route-trailing vm-mode0-zero vm-mode0-ones vm-mode0-short vm-badmode5 vm-mode1-ok vm-mode1-bad vm-mode2-bad vm-mode3-zero vm-mode4-bad vm-m2-ok vm-m2-hi vm-m2-badmagic vm-m3-ok vm-m3-dec vm-m3-bigsz vm-m3-big vm-m4-ok vm-m4-badword vm-m4-badc ")
+    ((equal name "ios_tree") "tw-k0-empty tw-k1-nomodal tw-k2-empty tw-k3-empty tw-k4-empty tw-k5-empty tw-badk6 tp-mode0 tp-mode1-swap tp-live6 tp-stage6 tp-live39 tp-stage39 tp-live-guard tp-stage-guard tp-live-guard2 tp-stage-guard2 tp-badmode2 tp-nullstage tp-nulllive tw-k0-op3 tw-k1-root tw-k1-missing tw-k2-ok tw-k2-vk12 tw-k3-live tw-k3-dead tw-k3-absent tw-k4-dm0 tw-k4-dm1 tw-k5-frame tw-k5-noframe tp-disc0 tp-disc-cnt tp-disc-ids0 tp-disc-ids7 tw-guard tw-create tw-create-cnt tw-create-id tw-setroot tw-setroot24 tw-insert tw-insert-kid tw-insert-parent tw-insert-cnt tw-remove tw-remove-kid tw-remove-cnt tw-remove-cparent tw-setprop tw-setprop-w6 tw-setprop-missing tw-frame tw-frame7 tw-frame8 tw-frame9 tw-frame10 tw-frame12 tw-frame18 tp-overlay tp-overlay-w6 tp-overlay-commit tp-overlay-id ")
+    (t (error (cat "unknown program " name)))))
+
+;; Whole labels of words.
+(def- labels ((words (list str)) (prefix str)) -> (list str)
+  (cond ((null words) nil)
+    ((s/ends-with (car words) ".") (labels (cdr words) (car words)))
+    (t (cons (cat prefix (car words)) (labels (cdr words) prefix)))))
+
+;; First difference between the row lines of an output and its labels, or "".
+(def- row-fault ((want (list str)) (lines (list str)) (i i64)) -> str
+  (cond ((null want) "")
+    ((null lines) (cat "row " (str i) ": no " (car want)))
+    ((not (s/starts-with (car lines) (cat (car want) "="))) (cat "row " (str i) ": want " (car want) ", got " (car lines)))
+    (t (row-fault (cdr want) (cdr lines) (fx+ i 1)))))
+
+;; Full check: rows in order plus the exact tail "rows <count>", "complete" and end.
+(def- full-fault ((want (list str)) (out str)) -> str
+  (let* ((lines (s/split-char out "\n")) (fault (row-fault want lines 1)))
+    (if (not (equal fault "")) fault
+      (let* ((n (len want)) (total (len lines)))
+        (if (not (equal total (fx+ n 3))) (cat "rows tail: want " (str n) " rows, got " (str total) " lines")
+          (let ((rows-line (nth n lines)) (comp-line (nth (fx+ n 1) lines)) (empty-line (nth (fx+ n 2) lines)))
+            (if (and (equal rows-line (cat "rows " (str n))) (equal comp-line "complete") (equal empty-line "")) "" (cat "rows tail: got " rows-line " complete? " comp-line))))))))
+
+;; True when an output has each row of its program once, in order, and the exact tail.
+(def- all-rows? ((want (list str)) (out str)) -> bool !io
+  (let ((fault (full-fault want out)))
+    (if (equal fault "") t (progn (print (cat "    " fault)) nil))))
+
+;; Negative control: full-fault must refuse out without any one of its lines.
+(def- losses-refused? ((want (list str)) (out str) (pos i64)) -> bool
+  (let ((nl (string-find out "\n" pos)))
+    (or (fx< nl 0)
+      (and (not (equal (full-fault want (cat (sub out 0 pos) (sub out (fx+ nl 1) (len out)))) ""))
+        (losses-refused? want out (fx+ nl 1))))))
+
+;; Negative controls on the real checker: a duplicated row, two swapped rows and a
+;; wrong first label must each be refused.
+(def- plants-refused? ((want (list str)) (out str)) -> bool
+  (let* ((nl0 (string-find out "\n" 0)) (nl1 (string-find out "\n" (fx+ nl0 1)))
+         (first (sub out 0 nl0)) (second (sub out (fx+ nl0 1) nl1)) (rest (sub out (fx+ nl1 1) (len out)))
+         (dup (cat first "\n" first "\n" rest)) (swapped (cat second "\n" first "\n" rest)) (bad (cat "x" (sub out 1 (len out)))))
+    (and (not (equal (full-fault want dup) "")) (not (equal (full-fault want swapped) "")) (not (equal (full-fault want bad) "")))))
+
+;; True when changed copies of out are refused by the byte comparison.
+(def- damage-refused? ((out str)) -> bool !io
+  (let ((nl (string-find out "\n" 0)))
+    (and (h/tampering-refused? out) (not (h/same? out (cat out "x"))) (not (h/same? out "")) (not (h/same? out (if (fx< nl 0) "" (sub out (fx+ nl 1) (len out))))))))
+
+;; All 16 builds (4 programs x 2 opts x 2 targets). Builds carry no extra alien flags;
+;; freestanding flags are baked into the custom compile script below.
+(def- builds ((opt str) (win bool)) -> (list h/Build)
+  (h/with-more (h/builds (programs) opt win) (h/make-more "" nil nil nil 0)))
+
+(def- linux-shim () -> str
+  "#include <stdint.h>\nextern long long leaf_main(long long a0,long long a1,long long a2,long long a3,long long out,long long outcap);\nstatic char a0[65536],a1[65536],a2[65536],a3[65536],outbuf[32768];\nstatic inline unsigned long sys3(long n,long a,long b,long c){register long rax __asm__(\"rax\")=n;register long rdi __asm__(\"rdi\")=a;register long rsi __asm__(\"rsi\")=b;register long rdx __asm__(\"rdx\")=c;__asm__ volatile(\"syscall\"::\"r\"(rax),\"r\"(rdi),\"r\"(rsi),\"r\"(rdx):\"rcx\",\"r11\",\"memory\");return rax;}\nvoid _start(void){long n=leaf_main((long long)(intptr_t)a0,(long long)(intptr_t)a1,(long long)(intptr_t)a2,(long long)(intptr_t)a3,(long long)(intptr_t)outbuf,32768);sys3(1,1,(long)outbuf,n);sys3(60,0,0,0);__builtin_unreachable();}\n")
+(def- win-shim () -> str
+  "#include <stdint.h>\nextern long long leaf_main(long long a0,long long a1,long long a2,long long a3,long long out,long long outcap);\nstatic char a0[65536],a1[65536],a2[65536],a3[65536],outbuf[32768];\nextern void* GetStdHandle(int id);\nextern int WriteFile(void* h, void* b, unsigned n, unsigned* w, void* o);\nint __main(void){ return 0; }\nvoid ___chkstk_ms(void){}\nint main(void){ long long n=leaf_main((long long)(intptr_t)a0,(long long)(intptr_t)a1,(long long)(intptr_t)a2,(long long)(intptr_t)a3,(long long)(intptr_t)outbuf,32768); void* h=GetStdHandle(-11); unsigned w=0; WriteFile(h,outbuf,(unsigned)n,&w,0); return 0; }\n")
+
+;; One shell script per build does the full freestanding build. Every build job owns its
+;; unique shim object so parallel jobs cannot race on one file.
+(def- build-script ((env h/Env) (b h/Build) (tools h/Tools)) -> str
+  (let* ((scratch (h/env-dir env)) (name (h/build-name b)) (opt (h/build-opt b)) (win (h/build-win b))
+         (combined (cat scratch "/combined-" name "-" opt "-" (if win "win64" "linux") ".aln"))
+         (leafobj (cat scratch "/leaf-" name "-" opt "-" (if win "win64" "linux") (if win ".obj" ".o")))
+         (shimobj (cat scratch "/shim-" name "-" opt "-" (if win "win64.obj" "linux.o")))
+         (exepath (h/file-of env b ".exe"))
+         (expectedobj (h/file-of env b ".obj"))
+         (hidden (if win "" " --hidden")))
+    (if win
+      (cat "cat lib/touch/am_ios_leaf_s.aln " (cat (fixtures) "/" name ".aln") " > " combined " && build/alien --alien-s" hidden " " opt " --target win64 --file " combined " --out-obj " leafobj
+           " && x86_64-w64-mingw32-gcc -O2 -ffreestanding -fno-stack-protector -nostdlib -c "
+           scratch "/win-shim.c -o " shimobj
+           " && x86_64-w64-mingw32-ld -r " leafobj " " shimobj " -o " expectedobj)
+      (cat "cat lib/touch/am_ios_leaf_s.aln " (cat (fixtures) "/" name ".aln") " > " combined " && build/alien --alien-s" hidden " " opt " --file " combined " --out-obj " leafobj
+           " && gcc -O2 -ffreestanding -fno-stack-protector -nostdlib -fno-builtin -c "
+           scratch "/linux-shim.c -o " shimobj
+           " && gcc -O2 -ffreestanding -fno-stack-protector -nostdlib -fno-builtin -static "
+           shimobj " " leafobj " -o " exepath " && cp " leafobj " " expectedobj))))
+
+;; Jobs that write the index shims (so the freestanding link can find them).
+(def- shim-jobs ((env h/Env)) -> (list h/Job)
+  (list
+    (vec nil 30 (cat (h/env-dir env) "/linux-shim-c.write") (list "sh" "-c" (cat "cat > " (h/env-dir env) "/linux-shim.c <<'EOS'\n" (linux-shim) "EOS\n")))
+    (vec nil 30 (cat (h/env-dir env) "/win-shim-c.write") (list "sh" "-c" (cat "cat > " (h/env-dir env) "/win-shim.c <<'EOS'\n" (win-shim) "EOS\n")))))
+
+;; Adapt the shell build results to the harness check-compiled shape without expecting hosted --bin output:
+;; each job's base is .cc so .cc.out/.cc.err hold the script output; leaf obj is kept for the COFF check.
+(def- check-builds ((st (list i64)) (bs (list h/Build)) (rs (list h/Run))) -> (list i64) !io
+  (if (null bs) st
+    (let* ((b (car bs)) (r (car rs)) (label (h/label b)))
+      (check-builds (h/check-run st (cat label " compiles (freestanding script rc)") r) (cdr bs) (cdr rs)))))
+
+(def- compile-jobs ((env h/Env) (tools h/Tools) (bs (list h/Build))) -> (list h/Job)
+  (if (null bs) nil
+    (let ((b (car bs)))
+      (cons (vec nil 300 (h/file-of env b ".cc") (list "sh" "-c" (build-script env b tools)))
+            (compile-jobs env tools (cdr bs))))))
+
+;; Run each executable in a bounded job with its own stdout and stderr files.
+(def- jobs ((env h/Env) (bs (list h/Build)) (vars h/Vars) (runner (list str))) -> (list h/Job)
+  (if (null bs) nil
+    (let ((b (car bs)))
+      (cons (vec vars 30 (h/file-of env b ".run") (append runner (list (h/file-of env b ".exe"))))
+        (jobs env (cdr bs) vars runner)))))
+
+;; Check one run against its exact ordered table and, when a reference exists, byte for byte.
+(def- check-one ((st (list i64)) (b h/Build) (r h/Run) (ref str) (baseline bool)) -> (list i64) !io
+  (let* ((label (h/label b)) (got (at r 1)) (want (labels (s/split-ws (label-words (h/build-name b))) ""))
+         (ran (h/check-run st (cat label " passes the known answers") r)) (quiet (equal (at r 2) "")))
+    (if (not quiet) (print-err (at r 2)) nil)
+    (let* ((table (and (fx= (at r 0) 0) quiet (all-rows? want got)))
+           (st1 (tally3-check ran (cat label " has empty stderr") quiet))
+           (st2 (tally3-check st1 (cat label " prints exactly its " (str (len want)) " rows") table))
+           (st3 (tally3-check st2 (cat label " without any one row is refused") (and table (losses-refused? want got 0))))
+           (st4 (tally3-check st3 (cat label " with planted duplicate, swap or wrong label is refused") (and table (plants-refused? want got))))
+           (st5 (tally3-check st4 (cat label " rejects transcript mutations") (and table (damage-refused? got)))))
+      (if baseline st5 (tally3-check st5 (cat label " prints the same bytes") (and table (h/same? ref got)))))))
+
+;; The harness linker with its import libraries links the merged object (h/link-all)
+;; and checks each image, so the script above stops at the relocatable object.
+
+;; Linux plus Windows checks for a build list with a shared reference map.
+(def- check-list ((st (list i64)) (env h/Env) (bs (list h/Build)) (rs (list h/Run)) (refs (map str str)) (baseline bool)) -> (pair (list i64) (map str str)) !io
+  (if (null bs) (cons st refs)
+    (let* ((b (car bs)) (r (car rs)) (want (labels (s/split-ws (label-words (h/build-name b))) ""))
+           (st1 (check-one st b r (if baseline "" (get-or refs (h/title b) "")) baseline)))
+      (check-list st1 env (cdr bs) (cdr rs) (if (and baseline (fx= (nth 1 st1) (nth 1 st))) (put refs (h/title b) (at r 1)) refs) baseline))))
+
+;; Run Windows probes with the harness prefix rules (first process initializes, rest bounded parallel).
+(def- windows ((st (list i64)) (env h/Env) (tools h/Tools) (bs (list h/Build)) (refs (map str str))) -> (list i64) (!io !fs-ro !exec !actors !try)
+  (let* ((work (jobs env bs (h/wine-vars env tools) (list (h/tools-runner tools))))
+         (first-run (h/run-files env 1 (list (car work))))
+         (first-check (check-one st (car bs) (car first-run) (get-or refs (h/title (car bs)) "") nil)))
+    (if (fx> (nth 1 first-check) 0)
+      first-check
+      (let* ((rest (h/run-files env (h/compilers) (cdr work)))
+             (tail (check-list first-check env (cdr bs) rest refs nil)))
+        (car tail)))))
+
+;; MinGW C compiler for the freestanding shim, or "" when PATH has none. The harness
+;; finds the import libraries from the same compiler, but a given library set would
+;; hide a missing compiler, so Windows building is gated on this check too.
+(def- mingw-gcc () -> str !exec
+  (let ((r (sh/exec-cmd (list "/bin/sh" "-c" "command -v x86_64-w64-mingw32-gcc") "")))
+    (if (fx= (at r 0) 0) (s/trim (at r 1)) "")))
+
+;; Why the Windows programs cannot be built, or "" when MinGW and a harness linker are there.
+;; A missing runner is not here: without Wine the programs are still built and linked.
+(def- win-no-tools ((tools h/Tools)) -> str !exec
+  (cond ((equal (mingw-gcc) "") "x86_64-w64-mingw32-gcc")
+        ((not (equal (h/tools-no-linker tools) "")) (h/tools-no-linker tools))
+        (t "")))
+
+;; Compile the freestanding four-variant builds, run Linux references, then Windows via Wine.
+;; Linux runs even when Windows tools are missing; then Windows is a visible skip.
+;; Without the build tools the Windows programs are skipped whole, never failed;
+;; without the runner they are still compiled and linked, and only the run is skipped.
+(def- suite ((env h/Env) (tools h/Tools)) -> (list i64) (!io !fs !fs-ro !exec !actors !try)
+  (let* ((l1 (builds "-O1" nil))
+         (l2 (builds "-O2" nil))
+         (wins (append (builds "-O1" t) (builds "-O2" t)))
+         (linux (append l1 l2)))
+    (h/run-files env (h/compilers) (shim-jobs env))
+    (let ((compiled (check-builds (list 0 0 0) linux (h/run-files env (h/compilers) (compile-jobs env tools linux)))))
+      (if (fx> (nth 1 compiled) 0)
+        compiled
+        (let* ((refs (check-list compiled env l1 (h/run-files env (h/compilers) (jobs env l1 nil nil)) (map) t))
+               (linux2 (check-list (car refs) env l2 (h/run-files env (h/compilers) (jobs env l2 nil nil)) (cdr refs) nil)))
+          (cond
+            ((fx> (nth 1 (car linux2)) 0) (car linux2))
+            ((not (equal (win-no-tools tools) ""))
+             (tally3-skip (car linux2) "building Windows programs" (win-no-tools tools)))
+            (t
+             (let ((wcompiled (check-builds (car linux2) wins (h/run-files env (h/compilers) (compile-jobs env tools wins)))))
+               (if (fx> (nth 1 wcompiled) 0)
+                 wcompiled
+                 (let ((linked (h/link-all wcompiled env wins tools)))
+                   (cond
+                     ((fx> (nth 1 linked) 0) linked)
+                     ((equal (h/tools-runner tools) "")
+                      (tally3-skip linked "running Windows programs" "wine"))
+                     (t (windows linked env tools wins (cdr linux2))))))))))))))
+
+;; Refuse a caller's prefix so the harness always owns teardown when Wine is used.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (if (equal (sh/getenv-or "WINEPREFIX" "") "")
+    (h/suite-main "win64_touch_am_ios_leaf_s_parity" (cdr (sys-argv)) 520 suite)
+    (progn (print-err "[FAIL] win64_touch_am_ios_leaf_s_parity: unset WINEPREFIX for private Wine cleanup") 1)))
