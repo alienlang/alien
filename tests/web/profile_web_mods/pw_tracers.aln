@@ -1,0 +1,118 @@
+;;; tests/web/profile_web_mods/pw_tracers.aln -- strace, system-call audit and live W1 checks.
+
+(module profile_web_mods.pw_tracers
+  (export check-calls check-live check-tracers)
+
+  (import sh :as sh)
+  (import profile_web_mods.pw_common :only (StrList chk chk-run env-value has-text in-order lines try-read))
+  (import profile_web_mods.pw_scenarios :only (Env chk-clean chk-fail env-co env-root env-work in-env perf-p run-in runner scenario stat-only strace-only strace-p))
+
+  ;; A real strace, called directly and through the script that attaches late or fails.
+  (def check-tracers ((e Env) (fails i64)) -> i64 (!io !fs !exec !try !actors)
+    (if (not (strace-p))
+      (progn (print "[SKIP] profile_web_test strace: strace cannot trace here") fails)
+      (let* ((dir (scenario e "tracer"))
+             (late (scenario e "late"))
+             (shapes (scenario e "shapes"))
+             (r (run-in e dir (env-co e) (list "SKIP_PERF_REC=1" "TARGETS=alien" "WORK_DIR=../it's tracer/tmp/w") (list "w1")))
+             (log (try-read (cat dir "/tmp/w/srv_w1_alien_strace.log"))))
+        (->> fails
+          (chk-run r 0 (list "[loadgen] " "--- strace -f -c (w1_alien, measured_reqs=6400) ---" "syscall" "total") "a real strace prints its summary")
+          (chk (traced-second-p (lines (try-read (cat dir "/loads")) 0 nil)) "strace is attached during the load of its pass only")
+          (chk (equal log "starting\nREADY 4242\nserver warning\n") "the log of the traced server is complete")
+          (chk (progn (sh/rm-rf (cat dir "/tmp/w")) t) "strace artifacts removed")
+          (chk-clean dir "strace pass")
+          (chk-run (run-in e late (env-co e) (strace-only e "late") (list "w1")) 0 (list "--- strace -f -c (w1_alien, measured_reqs=6400) ---" " total")
+            "a strace that attaches after a second succeeds")
+          (chk (traced-second-p (lines (try-read (cat late "/loads")) 0 nil)) "the load waits until it is attached")
+          (chk-clean late "late strace")
+          (chk-fail e "load-strace" (cons "LOAD=fail-strace" (strace-only e ""))
+            (list "--- perf stat (w1_alien" "FAIL [alien/w1]: the load command exited with status 7\npartial line\nload broke")
+            "a load that fails only under strace ends the run")
+          (chk-fail e "never" (strace-only e "never") (list "FAIL [alien/w1]: strace did not attach to the server within 5 seconds")
+            "a strace that never attaches fails the run")
+          (chk-fail e "early" (strace-only e "early") (list "cannot attach" "FAIL [alien/w1]: strace exited with status 3 before it attached to the server")
+            "a strace that exits at once fails the run")
+          (chk-fail e "status" (strace-only e "status") (list "FAIL [alien/w1]: strace exited with status 7")
+            "a strace that writes its summary but fails after SIGINT fails the run")
+          (chk-fail e "lost" (strace-only e "lost") (list "FAIL [alien/w1]: strace wrote no complete summary")
+            "a strace without a summary fails the run")
+          (chk-fail e "junk0" (strace-only e "junk0") (list "FAIL [alien/w1]: strace wrote no complete summary")
+            "a strace with status 0 whose output only ends in the word total fails the run")
+          (chk-fail e "junk130" (strace-only e "junk130") (list "FAIL [alien/w1]: strace wrote no complete summary")
+            "so does one with status 130")
+          (chk-run (run-in e shapes (env-co e) (strace-only e "errors") (list "w1")) 0 (list "--- strace -f -c (w1_alien" "calls    errors syscall\n" " total\n")
+            "a real summary with errors succeeds")
+          (chk-run (run-in e shapes (env-co e) (strace-only e "clean") (list "w1")) 0 (list "--- strace -f -c (w1_alien" "calls    errors syscall\n" "           total\n")
+            "a real summary without errors succeeds")
+          (chk-clean shapes "summaries of strace")
+          (chk-fail e "quit" (cons "LOAD=slow" (strace-only e "quit")) (list "FAIL [alien/w1]: strace ended during the load with status 0")
+            "a strace that ends during the load fails the run")
+          (chk-deaf e)))))
+
+  ;; A tracer that ignores SIGINT is stopped after 10 seconds, and its summary does not count.
+  (def- chk-deaf ((e Env) (fails i64)) -> i64 (!io !fs !exec !try !actors)
+    (let* ((t0 (sys-time-ns))
+           (fails2 (chk-fail e "deaf" (strace-only e "deaf") (list "FAIL [alien/w1]: strace exited with status 143") "a strace that ignores SIGINT fails the run" fails))
+           (ms (/ (- (sys-time-ns) t0) 1000000)))
+      (chk (>= ms 10000) (cat "it had 10 seconds to end after SIGINT, the run took " (str ms) " ms") fails2)))
+
+  ;; True when only the second of two loads ran while a tracer was attached.
+  (def- traced-second-p ((loads StrList)) -> bool
+    (and (fx= (len loads) 2) (has-text (car loads) " tracer=0") (not (has-text (cadr loads) " tracer=0")) (not (has-text (cadr loads) " tracer=?"))))
+
+  ;; ---- System calls and the real servers ----
+
+  ;; Lines of a trace that start a shell or a process matcher, or that create or change a file in /tmp outside work.
+  (def- bad-calls ((ls StrList) (work str) (acc StrList)) -> StrList
+    (if (null ls)
+      (reverse acc)
+      (let* ((x (car ls))
+             (start (has-text x "execve("))
+             (tool (or (has-text x "/sh\", [") (has-text x "/bash\", [") (has-text x "/pkill\", [") (has-text x "/pgrep\", [") (has-text x "/killall\", [")))
+             (change (or (has-text x "O_CREAT") (has-text x "mkdir") (has-text x "rename") (has-text x "unlink")))
+             (tmp (and (has-text x "\"/tmp") (not (has-text x work)))))
+        (bad-calls (cdr ls) work (if (or (and start tool) (and change tmp)) (cons x acc) acc)))))
+
+  ;; Trace one complete run with stand-ins.
+  (def check-calls ((e Env) (fails i64)) -> i64 (!io !fs !exec !try !actors)
+    (if (not (strace-p))
+      (progn (print "[SKIP] profile_web_test system calls: strace cannot trace here") fails)
+      (let* ((dir (scenario e "calls"))
+             (trace (cat dir "/trace"))
+             (r (sh/exec-cmd (in-env e dir (env-co e) (stat-only)
+                  (list "/usr/bin/strace" "-f" "-qq" "-s" "4096" "-e" "trace=execve,open,openat,mkdir,mkdirat,rename,renameat,renameat2,unlink,unlinkat"
+                        "-o" trace (runner e) "w1")) ""))
+             (text (try-read trace))
+             (bad (bad-calls (lines text 0 nil) (env-work e) nil)))
+        (if (null bad) nil (print (string-join bad "\n")))
+        (->> fails
+          (chk-run r 0 (list "[loadgen] " "[loadgen] ") "a traced run succeeds")
+          (chk (and (has-text text "/kill\", [") (null bad)) "a run starts no shell and creates nothing in /tmp")
+          (chk (and (in-order text 0 (list "/mkdir\", [\"/usr/bin/mkdir\", " "/kill\", [\"/usr/bin/kill\", " "/rm\", [\"/usr/bin/rm\", "))
+                    (not (or (has-text text "[\"mkdir\"") (has-text text "[\"kill\"") (has-text text "[\"rm\"") (has-text text "[\"setsid\""))))
+            "the tools that control a run are called by their system paths")
+          (chk-clean dir "traced run")))))
+
+  ;; Real W1 run through alien-run on all servers that can be built here, with all passes whose tools work.
+  (def check-live ((e Env) (fails i64)) -> i64 (!io !fs !exec !try !actors)
+    (let ((path (env-value "PATH")) (perf (perf-p)) (strace (strace-p)))
+      (if (null (sh/which "go"))
+        (progn (print "[SKIP] profile_web_test live run: go not found") fails)
+        (let* ((dir (scenario e "live"))
+               (r (sh/exec-cmd (in-env e dir (env-root e) (list (cat "PATH=" path ":/usr/bin:/bin") (if strace "SKIP_STRACE=0" "SKIP_STRACE=1"))
+                    (list "build/alien-run" "--lib-dir" "lib" "bench/web/profile_web.aln" "w1")) "")))
+          (if (not perf) (print "[SKIP] profile_web_test live perf passes: perf cannot count cycles here"))
+          (if (not strace) (print "[SKIP] profile_web_test live strace pass: strace cannot trace here"))
+          (->> fails
+            (chk-run r 0
+              (append
+                (list "Workload: w1 | Target: alien | Clients: 64 x 500 = 32000 reqs" "[loadgen] mode=w1 total=32000 rps=" " checksum=9d384daea609491a "
+                      "[proc/status] VmHWM:\t" "[proc/io] rchar: ")
+                (append (if perf (list "--- perf stat (w1_alien, total_reqs=32000) ---" "cycles:u") nil)
+                  (append (if strace (list "--- strace -f -c (w1_alien, measured_reqs=6400) ---" "sendto" " total\n") nil)
+                          (if perf (list "--- perf record top functions (w1_alien, BTBL-symbolized) ---" "SUMMARY samples=") nil))))
+              "a real W1 run has the documented checksum and every section")
+            (chk (not (or (has-text (at r 1) "user_alien=0.00%") (has-text (at r 1) "alien_rt_acr=0.00%"))) "samples are attributed to Alien code")
+            (chk-clean dir "real run"))))))
+)

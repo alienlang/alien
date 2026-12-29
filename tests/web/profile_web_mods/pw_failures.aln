@@ -1,0 +1,121 @@
+;;; tests/web/profile_web_mods/pw_failures.aln -- Normal-run and server/load/build failure checks.
+
+(module profile_web_mods.pw_failures
+  (export check-failures check-normal)
+
+  (import profile_web_mods.pw_common :only (StrList chk chk-run has-text in-order lines tool! try-read))
+  (import profile_web_mods.pw_standin_core :only (graceful-script script!))
+  (import profile_web_mods.pw_scenarios :only (Env chk-clean chk-fail chk-kids env-co run-in scenario stat-only strace-p traced-path))
+
+  ;; All passes and workloads on both servers. The passes with strace are left out where strace cannot trace.
+  (def check-normal ((e Env) (fails i64)) -> i64 (!io !fs !exec !try !actors)
+    (let* ((dir (scenario e "normal"))
+           (traced (strace-p))
+           (r (run-in e dir (env-co e) (list "PROFILE_SCALE=2" (traced-path e) (if traced "SKIP_STRACE=0" "SKIP_STRACE=1")) (list "w1" "W3" "w8a")))
+           (servers (try-read (cat dir "/servers")))
+           (loads (try-read (cat dir "/loads"))))
+      (->> fails
+        (chk-run r 0
+          (append
+            (list "== Building benchmark binaries into " dir "/tmp/alien-web-profile." "Workload: w1 | Target: alien | Clients: 64 x 500 = 32000 reqs"
+                  "[loadgen] mode=w1 total=1 rps=1.0\n" "[proc/status] VmHWM:\t" "[proc/status] VmRSS:\t" "[proc/status] Threads:\t"
+                  "[proc/status] voluntary_ctxt_switches:\t" "[proc/status] nonvoluntary_ctxt_switches:\t"
+                  "[proc/io] rchar: " "[proc/io] wchar: " "[proc/io] syscr: " "[proc/io] syscw: "
+                  "--- perf stat (w1_alien, total_reqs=32000) ---\nfake stat of ")
+            (if traced (list "--- strace -f -c (w1_alien, measured_reqs=6400) ---\n" " total\n") nil)
+            (list "--- perf record top functions (w1_alien, BTBL-symbolized) ---\nSUMMARY samples=1 user_alien=0.00% alien_rt_acr=100.00%"
+                  "Workload: w1 | Target: c |" "[loadgen] " "--- perf report --stdio --no-children (w1_c) ---\nreport 1\nreport 2\n"
+                  "Workload: w3 | Target: alien | Clients: 32 x 1000 = 32000 reqs" "Workload: w8 | Target: alien |" "Workload: w8 | Target: c |"))
+          "a run with all passes prints every section, and names samples of a program whose path has blanks")
+        (chk (in-order servers 0
+               (append (list " http 0 workers=4\n" " http 0 workers=4\n") (if traced (list " http 0 workers=4\n") nil)
+                 (list " http 0 workers=\n" " alnr 0 workers=4\n" " alnr 0 workers=\n" " kv 0 workers=4\n" " http 0 workers=\n")))
+          "each pass starts a fresh server in the right mode, and Alien with 4 workers")
+        (chk (in-order loads 0
+               (append (list "w1 4242 64 500 ") (if traced (list "w1 4242 64 100 ") nil) (list "w1 4242 64 1000 " "w3 4242 32 1000 17 99 ")
+                 (if traced (list "w3 4242 32 100 17 99 ") nil) (list "w3 4242 32 2000 17 99 " "w8 4242 64 500 ")))
+          "the load generator gets the port, W3 ids and the counts of each pass")
+        (chk (all-equal-p (lines (try-read (cat dir "/modes")) 0 nil) "448 448") "the private directory of a run and its tmp have mode 0700")
+        (chk (tracers-ok-p (lines (try-read (cat dir "/tracers")) 0 nil) (if traced 6 0)) "each server gets one strace, which prints numbers with a decimal point")
+        (chk-kids dir "normal run")
+        (chk-clean dir "normal run"))))
+
+  ;; True for a list of one or more lines that all have the same text.
+  (def- all-equal-p ((ls StrList) (text str)) -> bool
+    (and (not (null ls)) (equal (car ls) text) (or (null (cdr ls)) (all-equal-p (cdr ls) text))))
+
+  ;; True for n records of a tracer that was started as documented.
+  (def- tracers-ok-p ((ls StrList) (n i64)) -> bool
+    (if (null ls) (fx= n 0) (and (in-order (car ls) 0 (list "-qq -f -c -p " " -o " " LC_ALL=C")) (tracers-ok-p (cdr ls) (fx- n 1)))))
+
+  ;; Failures of the load generator, of the server and of a build.
+  (def check-failures ((e Env) (fails i64)) -> i64 (!io !fs !exec !try !actors)
+    (let* ((load (scenario e "load"))
+           (exit (scenario e "exit"))
+           (cut (scenario e "cut"))
+           (stubborn (scenario e "stubborn"))
+           (graceful (scenario e "graceful"))
+           (split (scenario e "split"))
+           (helper (scenario e "helper"))
+           (bare (scenario e "bare helper")))
+      (script! (cat graceful "/graceful") (graceful-script graceful))
+      (->> fails
+        (chk-run (run-in e load (env-co e) (append (list "LOAD=fail" "PERF=off") (stat-only)) (list "w1")) 1
+          (list "[SKIP] perf: hardware counters blocked" "FAIL [alien/w1]: the load command exited with status 7\npartial line\nload broke")
+          "a failed load ends the run with its output")
+        (chk-kids load "failed load")
+        (chk-clean load "failed load")
+        (chk-run (run-in e load (env-co e) (cons "LOAD=fail" (stat-only)) (list "w1")) 1
+          (list "FAIL [alien/w1]: the load command exited with status 7") "a failed load under perf stat ends the run")
+        (chk-clean load "failed load under perf stat")
+        (chk-fail e "load-record" (list "LOAD=fail-record" "SKIP_STRACE=1")
+          (list "--- perf stat (w1_alien" "FAIL [alien/w1]: the load command exited with status 7\npartial line\nload broke")
+          "a load that fails only under perf record ends the run")
+        (chk-run (run-in e exit (env-co e) (cons "SERVER=exit" (stat-only)) (list "w1")) 1
+          (list "FAIL [alien/w1]: server failed to start: the server exited before READY\nstarting\nno server today\nserver warning")
+          "a server that exits before READY fails the run with its log")
+        (chk (equal (try-read (cat exit "/loads")) "") "no load is sent to a server that failed")
+        (chk-clean exit "server that exits")
+        (chk-fail e "silent" (append (list "SERVER=silent" "TARGETS=c") (stat-only))
+          (list "FAIL [c/w1]: server failed to start: no READY line within 10 seconds\nstarting\nserver warning")
+          "a silent server fails the run after 10 seconds")
+        (chk-fail e "malformed" (cons "SERVER=malformed" (stat-only))
+          (list "server failed to start: malformed line: READY 70000") "a malformed READY line fails the run")
+        (chk-run (run-in e cut (env-co e) (cons "SERVER=cut" (stat-only)) (list "w1")) 1
+          (list "server failed to start: the server exited before READY\nstarting\nREADY 4242server warning")
+          "a READY line that ends without a newline is not complete, and the log holds the bytes of the server")
+        (chk (equal (try-read (cat cut "/loads")) "") "no load is sent after a cut READY line")
+        (chk-clean cut "cut READY line")
+        (chk-run (run-in e split (env-co e) (cons "SERVER=whole" (stat-only)) (list "w1")) 1
+          (list "server failed to start: malformed line: READY  " " x42\nstarting\nREADY  ") "a malformed READY line of 128 KiB fails the run")
+        (chk-run (run-in e split (env-co e) (cons "SERVER=split" (stat-only)) (list "w1")) 1
+          (list "server failed to start: malformed line: READY  " " x42\nstarting\nREADY  ") "the same line in pieces fails the run in the same way")
+        (chk (equal (try-read (cat split "/loads")) "") "no load is sent to the port of the next READY line")
+        (chk-clean split "split READY line")
+        (chk-run (run-in e cut (env-co e) (cons "SERVER=oversized" (stat-only)) (list "w3")) 1
+          (list "server failed to start: malformed line: READY 4242 4294967296 99") "a service id above uint32 fails the run")
+        (chk-clean cut "oversized service id")
+        (chk-run (run-in e stubborn (env-co e) (append (list "SERVER=stubborn" "TARGETS=alien") (stat-only)) (list "w1")) 0
+          (list "[loadgen] ") "a run whose server has a child that ignores SIGTERM succeeds")
+        (chk-clean stubborn "child that ignores SIGTERM")
+        (chk-run (run-in e graceful (env-co e) (append (list "SERVER=graceful" "TARGETS=alien") (stat-only)) (list "w1")) 0
+          (list "[loadgen] ") "a run whose server has a child that ends slowly succeeds")
+        (chk (equal (try-read (cat graceful "/graceful.log")) "saved\n") "a child gets time to end after SIGTERM")
+        (chk-clean graceful "child that ends slowly")
+        (chk-run (run-in e helper (env-co e) (cons "PERF=helper" (cons "BUILD=gcc" (stat-only))) (list "w1")) 1
+          (list "cannot compile" "FAIL: gcc exited with status 9") "a failed build ends the run with its output")
+        (chk (equal (try-read (cat helper "/servers")) "") "no server is started after a failed build")
+        (chk (has-text (try-read (cat helper "/kids")) " helper tagged\n") "the perf probe has left a tagged process behind")
+        (chk (equal (try-read (cat helper "/helpers")) "0\n") "it was stopped before the build")
+        (chk-clean helper "failed build after a perf probe")
+        (chk-run (run-in e bare (env-co e) (cons "PERF=bare helper" (cons "BUILD=gcc" (stat-only))) (list "w1")) 1
+          (list "cannot compile" "FAIL: gcc exited with status 9") "a failed build after a perf probe that leaves an untagged process in its session")
+        (chk (has-text (try-read (cat bare "/kids")) " helper untagged\n") "the process was running")
+        (chk (equal (try-read (cat bare "/helpers")) "0\n") "it was stopped before the build")
+        (chk-clean bare "untagged process of a perf probe")
+        (chk (progn (tool! (list "rm" "-f" (cat bare "/kids"))) t) "the record of processes is reset")
+        (chk-run (run-in e bare (env-co e) (append (list "HELPER=1" "BUILD=gcc") (stat-only)) (list "w1")) 1
+          (list "cannot compile" "FAIL: gcc exited with status 9") "a failed build that leaves an untagged process in its session")
+        (chk (has-text (try-read (cat bare "/kids")) " helper untagged\n") "the process was running")
+        (chk-clean bare "untagged process of a build"))))
+)

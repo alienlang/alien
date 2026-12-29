@@ -1,0 +1,93 @@
+;;; tests/web/profile_web_mods/pw_scenarios.aln -- Scenario environment, runner invocation and shared probes.
+
+(module profile_web_mods.pw_scenarios
+  (export Env chk-clean chk-fail chk-kids env-co env-root env-work in-env install-all! kill-all! make-env map-dirs perf-p root-p run-in runner scenario stat-only strace-only strace-p traced-path)
+
+  (import sh :as sh)
+  (import profile_web_mods.pw_common :only (Result StrList chk chk-run clean-p entries has-text send! try-read users-of))
+  (import profile_web_mods.pw_standin_core :only (install!))
+
+  ;; ---- Scenarios ----
+
+  ;; Directories of the test: the checkout under test, private files, and the stand-in checkout.
+  (struct Env (root str) (work str) (co str))
+
+  ;; Directory of a scenario with its TMPDIR and the children of its servers. The name holds a blank and an apostrophe.
+  (def scenario ((e Env) (name str)) -> str (!fs !exec)
+    (let ((dir (cat (env-work e) "/it's " name)))
+      (sh/mkdir-p (cat dir "/tmp"))
+      (install! (cat dir "/child"))
+      (install! (cat dir "/forker"))
+      dir))
+
+  ;; env(1) command that clears the settings of the runner, so the caller's environment cannot change a result.
+  (def in-env ((e Env) (dir str) (cwd str) (settings StrList) (argv StrList)) -> StrList
+    (append (list "/usr/bin/env" "-C" cwd "-u" "ALIEN_SCRIPT_PATH" "-u" "WORK_DIR" "-u" "TARGETS" "-u" "PROFILE_SCALE" "-u" "SKIP_STRACE"
+                  "-u" "SKIP_PERF_REC" "LC_ALL=de_DE.UTF-8" (cat "TMPDIR=" dir "/tmp") (cat "SCENARIO=" dir)
+                  (cat "PATH=" (env-work e) "/bin:/usr/bin:/bin"))
+            settings (list "/usr/bin/timeout" "-k" "5" "120") argv))
+
+  ;; Compiled runner of the stand-in checkout.
+  (def runner ((e Env)) -> str
+    (cat (env-co e) "/build/profile_web"))
+
+  ;; Run the compiled runner in the stand-in checkout.
+  (def run-in ((e Env) (dir str) (cwd str) (settings StrList) (args StrList)) -> Result !exec
+    (sh/exec-cmd (in-env e dir cwd settings (cons (runner e) args)) ""))
+
+  ;; Check that a scenario left nothing behind.
+  (def chk-clean ((dir str) (what str) (fails i64)) -> i64 (!io !fs-ro !try !actors)
+    (let ((ok (clean-p dir 100)))
+      (if ok nil (print (cat "    left: " (format-sexp (entries (cat dir "/tmp"))) " " (format-sexp (users-of (sys-readdir "/proc") dir nil)))))
+      (chk ok (cat what ": no process and no file is left") fails)))
+
+  ;; Settings that leave only the stat pass.
+  (def stat-only () -> StrList
+    (list "SKIP_STRACE=1" "SKIP_PERF_REC=1"))
+
+  ;; PATH whose strace is the script.
+  (def traced-path ((e Env)) -> str
+    (cat "PATH=" (env-work e) "/bin2:" (env-work e) "/bin:/usr/bin:/bin"))
+
+  ;; Settings that leave the stat and strace passes of the Alien server.
+  (def strace-only ((e Env) (mode str)) -> StrList
+    (list "SKIP_PERF_REC=1" "TARGETS=alien" (cat "TRACE=" mode) (traced-path e)))
+
+  ;; Check that the servers of a scenario left all three kinds of processes behind, so that chk-clean proves something.
+  (def chk-kids ((dir str) (what str) (fails i64)) -> i64 (!io !fs-ro !try)
+    (let ((kids (try-read (cat dir "/kids"))))
+      (chk (and (has-text kids " child untagged\n") (has-text kids " orphan untagged\n") (has-text kids " daemon tagged\n"))
+        (cat what ": an untagged child, an untagged session member and a tagged daemon were running") fails)))
+
+  ;; Check that a failed run explains itself with status 1 and leaves nothing behind.
+  (def chk-fail ((e Env) (name str) (settings StrList) (needles StrList) (what str) (fails i64)) -> i64 (!io !fs !exec !try !actors)
+    (let ((dir (scenario e name)))
+      (->> fails
+        (chk-run (run-in e dir (env-co e) settings (list "w1")) 1 needles what)
+        (chk-clean dir name))))
+
+  ;; True for root, whom no permission stops.
+  (def root-p () -> bool !exec
+    (equal (nth 1 (sys-exec (list "id" "-u") "")) "0\n"))
+
+  ;; True when strace can trace a program here.
+  (def strace-p () -> bool (!fs-ro !exec)
+    (and (sh/exec-p "/usr/bin/strace") (fx= (car (sys-exec (list "/usr/bin/strace" "-o" "/dev/null" "/bin/true") "")) 0)))
+
+  ;; True when perf can count cycles here.
+  (def perf-p () -> bool (!fs-ro !exec)
+    (let ((perf (sh/which "perf")))
+      (and (not (null perf)) (fx= (car (sys-exec (list perf "stat" "-e" "cycles" "--" "/bin/true") "")) 0))))
+
+  ;; Install stand-ins under all names.
+  (def install-all! ((dir str) (names StrList)) -> bool (!fs !exec)
+    (or (null names) (and (install! (cat dir "/" (car names))) (install-all! dir (cdr names)))))
+
+  ;; SIGKILL each process.
+  (def kill-all! ((pids StrList)) -> bool !exec
+    (or (null pids) (progn (send! "KILL" (car pids)) (kill-all! (cdr pids)))))
+
+  ;; Create directories.
+  (def map-dirs ((dirs StrList)) -> bool !fs
+    (or (null dirs) (and (sh/mkdir-p (car dirs)) (map-dirs (cdr dirs)))))
+)

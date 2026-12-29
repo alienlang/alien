@@ -1,0 +1,53 @@
+;;; tests/web/profile_web_mods/pw_kills.aln -- Killed-run and recycled-PID checks.
+
+(module profile_web_mods.pw_kills
+  (export check-kills check-recycled)
+
+  (import profile_web_mods.pw_common :only (StrList chk chk-run clean-p has-text running-p send! state-of try-read users-of))
+  (import profile_web_mods.pw_standin_core :only (await-end await-line find-tag install! last-word1 tag-pid))
+  (import profile_web_mods.pw_scenarios :only (Env chk-clean chk-kids env-co env-root env-work in-env run-in runner scenario stat-only strace-p))
+
+  ;; Start the script with alien-run in the stand-in checkout, kill the runner or its launcher during the load (or, with
+  ;; the settings of a teardown, once the server is gone but not its stubborn child), and expect that nothing is left.
+  (def- check-kill ((e Env) (name str) (settings StrList) (victim str) (sig str) (fails i64)) -> i64 (!io !fs !exec !try !actors)
+    (let* ((dir (scenario e name))
+           (load (not (has-text (string-join settings " ") "LOAD=ok")))
+           (h (proc-spawn (in-env e dir (env-work e) (append (stat-only) (cons (cat "ALIEN_SCRIPT_CACHE=" (env-work e) "/cache") settings))
+                (list (cat (env-root e) "/build/alien-run") "--lib-dir" (cat (env-root e) "/lib") (cat (env-co e) "/bench/web/profile_web.aln") "w1"))))
+           (server (last-word1 (list (cat (await-line (cat dir "/servers") 3000) " "))))
+           (run-pid (if load
+                      (tag-pid (await-line (cat dir "/busy") 1500))
+                      (let ((tag (find-tag (try-read (cat "/proc/" server "/environ"))))) (await-end server 3000) (tag-pid tag))))
+           (st (state-of run-pid))
+           (pid (cond ((null st) "") ((equal victim "launcher") (cdr st)) (t run-pid)))
+           (n (len (users-of (sys-readdir "/proc") dir nil)))
+           (sent (send! sig pid))
+           (clean (clean-p dir 200)))
+      (proc-wait h)
+      (->> fails
+        (chk (and sent (fx>= n 4) clean) (cat "SIG" sig " to the " victim " (" name ") leaves none of " (str n) " processes and no file"))
+        (chk-kids dir name))))
+
+  ;; Kill scenarios in order.
+  (def check-kills ((e Env) (fails i64)) -> i64 (!io !fs !exec !try !actors)
+    (->> (if (strace-p) (check-kill e "strace-runner-kill" (list "LOAD=block-traced" "SKIP_STRACE=0") "runner" "KILL" fails) fails)
+      (check-kill e "load-runner-kill" (list "LOAD=block") "runner" "KILL")
+      (check-kill e "load-runner-term" (list "LOAD=block" "PERF=off") "runner" "TERM")
+      (check-kill e "load-launcher-kill" (list "LOAD=block") "launcher" "KILL")
+      (check-kill e "load-launcher-int" (list "LOAD=block") "launcher" "INT")
+      (check-kill e "teardown-runner-kill" (list "LOAD=ok" "SERVER=stubborn" "TARGETS=alien") "runner" "KILL")))
+
+  ;; Pids that were given to another process: one in the list of processes to stop, and one of a launcher. innocent must
+  ;; survive both; run-checks looks at it in the end. A launcher whose pid is recycled has died, so the watchdog ends its run.
+  (def check-recycled ((e Env) (innocent str) (fails i64)) -> i64 (!io !fs !exec !try !actors)
+    (let ((plant (scenario e "plant")) (boss (scenario e "boss")))
+      (install! (cat boss "/boss"))
+      (->> fails
+        (chk-run (run-in e plant (env-co e) (append (list "LOAD=plant" "TARGETS=alien" (cat "INNOCENT=" innocent)) (stat-only)) (list "w1")) 0
+          (list "[loadgen] ") "a run whose list of processes names a recycled pid")
+        (chk-clean plant "recycled pid")
+        (chk (let* ((h (proc-spawn (in-env e boss "/" nil (list (cat boss "/boss") (runner e) innocent)))) (rc (proc-wait h))) (fx= rc 137))
+          "a watchdog ends a run whose launcher's pid belongs to another process")
+        (chk-clean boss "recycled launcher")
+        (chk (running-p innocent) "the process that has these pids now still runs"))))
+)

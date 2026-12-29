@@ -1,0 +1,148 @@
+;;; tests/web/profile_web_mods/pw_workdir.aln -- WORK_DIR link/FIFO/permission, long-log and PATH_MAX checks.
+
+(module profile_web_mods.pw_workdir
+  (export check-locked check-long-log check-long-path check-work-dir fifo-all! link-all! long-path-lengths same-names write-all!)
+
+  (import sh :as sh)
+  (import profile_web_mods.pw_common :only (StrList chk chk-run entries has-text lines tool! try-read users-of))
+  (import profile_web_mods.pw_standin_core :only (noise own-pid own-start))
+  (import profile_web_mods.pw_scenarios :only (Env chk-clean env-co map-dirs root-p run-in scenario stat-only strace-p traced-path))
+
+  ;; ---- WORK_DIR, logs and long paths ----
+
+  ;; Create links to one target.
+  (def link-all! ((dir str) (names StrList) (target str)) -> bool !exec
+    (or (null names) (and (tool! (list "ln" "-s" target (cat dir "/" (car names)))) (link-all! dir (cdr names) target))))
+
+  ;; Create FIFOs.
+  (def fifo-all! ((dir str) (names StrList)) -> bool !exec
+    (or (null names) (and (tool! (list "mkfifo" (cat dir "/" (car names)))) (fifo-all! dir (cdr names)))))
+
+  ;; Write one text to several files.
+  (def write-all! ((dir str) (names StrList) (text str)) -> bool !fs
+    (or (null names) (progn (write-file (cat dir "/" (car names)) text) (write-all! dir (cdr names) text))))
+
+  ;; True when all names are regular files themselves, not links.
+  (def- plain-files-p ((dir str) (names StrList)) -> bool !fs-ro
+    (or (null names)
+        (let ((st (sys-lstat (cat dir "/" (car names))))) (and (not (null st)) (fx= (fxand (nth 2 st) 61440) 32768) (plain-files-p dir (cdr names))))))
+
+  ;; True when all files hold a text.
+  (def- all-hold-p ((dir str) (names StrList) (text str)) -> bool (!fs-ro !try)
+    (or (null names) (and (equal (try-read (cat dir "/" (car names))) text) (all-hold-p dir (cdr names) text))))
+
+  ;; A WORK_DIR of the user that already holds links, FIFOs and files with the names of outputs and of internal files.
+  (def check-work-dir ((e Env) (fails i64)) -> i64 (!io !fs !exec !try !actors)
+    (let* ((dir (scenario e "work"))
+           (w (cat dir "/w"))
+           (internal (list "stopping" "server.pid" "server.pid.new" "stopping.new"))
+           (links (append (list "srv_w1_alien_stat.log" "perf_top_w1_alien.txt" "perf_w1_alien.data" "bench_web_alien" "loadgen" "bench_web_c")
+                    (if (strace-p) (list "strace_w1_alien.txt" "srv_w1_alien_strace.log") nil)))
+           (fifos (list "srv_w1_c_stat.log" "srv_w1_alien_record.log" "perf_stat_w4_alien.txt" "perf_top_w4_alien.txt" "perf_w1_c.data"))
+           (odd (list "perf_stat_w1_alien.txt" "perf_stat_w1_c.txt"))
+           (ready (and (map-dirs (list w)) (write-all! w internal "mine\n") (write-all! dir (list "victim") "keep\n") (link-all! w links "../victim")
+                       (fifo-all! w fifos) (link-all! w (list "perf_stat_w1_alien.txt") "../missing") (link-all! w (list "perf_stat_w1_c.txt") "perf_stat_w1_c.txt")))
+           (r (run-in e dir (env-co e) (list (cat "WORK_DIR=" w) (traced-path e) (if (strace-p) "SKIP_STRACE=0" "SKIP_STRACE=1")) (list "w1" "w4"))))
+      (->> fails
+        (chk ready "links, FIFOs and files are prepared")
+        (chk-run r 0 (list "--- perf stat (w1_alien" "--- perf record top" "--- perf stat (w1_c" "--- perf report" "--- perf stat (w4_alien" "Done.")
+          "a run in a WORK_DIR with links and FIFOs succeeds")
+        (chk (all-hold-p w internal "mine\n") "files named stopping and server.pid in WORK_DIR are not touched")
+        (chk (and (equal (try-read (cat dir "/victim")) "keep\n") (not (sh/exists-p (cat dir "/missing")))) "no output is written through a link")
+        (chk (plain-files-p w (append links (append fifos odd))) "links, dangling links, link loops and FIFOs are replaced by files")
+        (chk (not (has-text (string-join (entries w) " ") "run.")) "the private directory of the run is removed")
+        (chk-clean dir "WORK_DIR with links")
+        (chk-dirs e dir (append (list "srv_w1_alien_stat.log" "perf_stat_w1_alien.txt" "perf_top_w1_alien.txt" "perf_w1_alien.data" "loadgen")
+                          (if (strace-p) (list "strace_w1_alien.txt") nil))))))
+
+  ;; A WORK_DIR with mode 555 from the start, and one that gets this mode during the builds, both with a link in place of an
+  ;; output that can then not be replaced: the run fails, and neither the link nor its target changes. The private directory
+  ;; exists already in the second case, and the run can empty it but not remove it.
+  (def check-locked ((e Env) (fails i64)) -> i64 (!io !fs !exec !try !actors)
+    (if (root-p)
+      (progn (print "[SKIP] profile_web_test WORK_DIR without permission: root may write everywhere") fails)
+      (let* ((dir (scenario e "locked")) (a (cat dir "/a")) (b (cat dir "/b")) (names (list "bench_web_c"))
+             (ready (and (map-dirs (list a b)) (write-all! dir (list "victim") "keep\n") (link-all! a names "../victim") (link-all! b names "../victim")
+                         (tool! (list "chmod" "555" a))))
+             (ra (run-in e dir (env-co e) (cons "TARGETS=c" (cons (cat "WORK_DIR=" a) (stat-only))) (list "w1")))
+             (rb (run-in e dir (env-co e) (append (list "TARGETS=c" (cat "WORK_DIR=" b) (cat "LOCK=" b)) (stat-only)) (list "w1")))
+             (left (string-join (entries b) " "))
+             (links (and (equal (or (sys-readlink (cat a "/bench_web_c")) "") "../victim") (equal (or (sys-readlink (cat b "/bench_web_c")) "") "../victim"))))
+        (tool! (list "chmod" "755" a b))
+        (->> fails
+          (chk ready "a link in a WORK_DIR with mode 555 is prepared")
+          (chk-run ra 1 (list (cat "ERROR: cannot create a directory in " a)) "a WORK_DIR with mode 555 fails the run")
+          (chk-run rb 1 (list (cat "ERROR: cannot replace " b "/bench_web_c")) "a link that cannot be removed any more fails the run")
+          (chk (and links (equal (try-read (cat dir "/victim")) "keep\n") (same-names (entries a) names)) "the links and their target are not touched")
+          (chk (and (has-text left "run.") (no-files-p b (entries b))) "the private directory is empty")
+          (chk (equal (try-read (cat dir "/servers")) "") "no server is started")
+          (chk-clean dir "WORK_DIR without permission")))))
+
+  ;; True when the private directory of a run among the entries of dir is empty.
+  (def- no-files-p ((dir str) (names StrList)) -> bool !fs-ro
+    (or (null names)
+        (and (or (not (has-text (car names) "run.")) (null (entries (cat dir "/" (car names))))) (no-files-p dir (cdr names)))))
+
+  ;; Directories in place of outputs: each run fails and names the path.
+  (def- chk-dirs ((e Env) (dir str) (names StrList) (fails i64)) -> i64 (!io !fs !exec !try !actors)
+    (if (null names)
+      fails
+      (let* ((w (cat dir "/dir " (car names))) (path (cat w "/" (car names))))
+        (map-dirs (list path))
+        (->> fails
+          (chk-run (run-in e dir (env-co e) (list "TARGETS=alien" (cat "WORK_DIR=" w) (traced-path e) (if (strace-p) "SKIP_STRACE=0" "SKIP_STRACE=1")) (list "w1")) 1
+            (list (cat "ERROR: " path " is a directory")) (cat "a directory named " (car names) " is reported"))
+          (chk (and (sh/dir-p path) (not (has-text (string-join (entries w) " ") "run."))) "it is kept, and the private directory is removed")
+          (chk-clean dir (car names))
+          (chk-dirs e dir (cdr names))))))
+
+  ;; A server that prints 8 MiB before READY: the runner reads each byte of the log once.
+  (def check-long-log ((e Env) (fails i64)) -> i64 (!io !fs !exec !try !actors)
+    (let* ((dir (scenario e "log"))
+           (r (run-in e dir (env-co e) (append (list "SERVER=chatty" "PERF=off" "TARGETS=alien" (cat "WORK_DIR=" dir "/w")) (stat-only)) (list "w1")))
+           (size (or (sh/file-size (cat dir "/w/srv_w1_alien_stat.log")) 0))
+           (reads (lines (try-read (cat dir "/reads")) 0 nil))
+           (n (if (fx= (len reads) 2) (- (int (cadr reads)) (int (car reads))) 0)))
+      (->> fails
+        (chk-run r 0 (list "[loadgen] ") "a READY line behind 8 MiB of output is found")
+        (chk (and (>= size 8388608) (>= n size) (<= n (* 2 size))) (cat "the runner has read " (str n) " bytes while it waited, for a log of " (str size)))
+        (chk-clean dir "long log"))))
+
+  ;; Path below dir that is n bytes long.
+  (def- deep-path ((dir str) (n i64)) -> str
+    (let ((left (fx- (fx- n (len dir)) 1)) (name (noise 128)))
+      (if (fx<= left 200) (cat dir "/" (sub (cat name name) 0 left)) (deep-path (cat dir "/" name) n))))
+
+  ;; Pick lengths around Linux's 4095-byte pathname limit. Use this process as a proxy for the runner's tag width, and
+  ;; bracket the inner directory boundaries so a PID or start tick gaining a digit does not erase stage coverage.
+  (def long-path-lengths () -> (list i64) !fs-ro
+    (let* ((max-path 4095)
+           (work-suffix (len "/alien-web-profile.0123456789abcdef"))
+           (run-suffix (len (cat "/run." (own-pid) "." (own-start))))
+           (run-limit (fx- (fx- max-path work-suffix) run-suffix))
+           (work-limit (fx- max-path work-suffix)))
+      (list (fx- run-limit 9) (fx- run-limit 5) (fx- run-limit 2) run-limit
+            (fx- work-limit 2) (fx+ work-limit 3) (fx+ work-limit 10))))
+
+  ;; TMPDIR close to PATH_MAX: the outer directory of a run fits, but an inner one or a file does not.
+  (def check-long-path ((e Env) (ns (list i64)) (fails i64)) -> i64 (!io !fs !exec !try !actors)
+    (if (null ns)
+      fails
+      (let* ((n (car ns)) (dir (scenario e (cat "deep " (str n)))) (deep (deep-path (cat dir "/tmp") n)))
+        (map-dirs (list deep))
+        (let* ((r (run-in e dir (env-co e) (cons (cat "TMPDIR=" deep) (stat-only)) (list "w1")))
+               (ok (and (fx= (len deep) n) (sh/dir-p deep) (fx= (at r 0) 1)
+                        (has-text (at r 2) (cat "ERROR: cannot create a directory in " deep))
+                        (null (entries deep)) (null (users-of (sys-readdir "/proc") dir nil)))))
+          (if ok nil (print (cat "    status " (str (at r 0)) ", left: " (format-sexp (entries deep)) "\n" (at r 1) (at r 2))))
+          (check-long-path e (cdr ns)
+            (chk ok (cat "a TMPDIR of " (str n) " bytes fails the run and stays empty") fails))))))
+
+  ;; True when both lists hold the same names, each once.
+  (def same-names ((xs StrList) (ys StrList)) -> bool
+    (and (fx= (len xs) (len ys)) (all-in xs ys)))
+
+  ;; True when ys holds every name of xs.
+  (def- all-in ((xs StrList) (ys StrList)) -> bool
+    (or (null xs) (and (not (null (member (car xs) ys))) (all-in (cdr xs) ys))))
+)

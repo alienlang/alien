@@ -1,0 +1,101 @@
+;;; tests/web/profile_web_mods/pw_common.aln -- Text, file, check and process helpers.
+
+(module profile_web_mods.pw_common
+  (export Result StrList chk chk-run clean-p entries env-value has-text in-order lines nap running-p send! state-of tool! try-read users-of)
+
+  (import sh :as sh)
+
+  (type StrList (list str))
+
+  (type Result (tuple i64 str str))
+
+  ;; ---- Text and files ----
+
+  ;; True when text holds needle.
+  (def has-text ((text str) (needle str)) -> bool
+    (fx>= (string-find text needle 0) 0))
+
+  ;; True when text holds all needles, each behind the previous one.
+  (def in-order ((text str) (from i64) (needles StrList)) -> bool
+    (or (null needles)
+        (let ((p (string-find text (car needles) from)))
+          (and (fx>= p 0) (in-order text (fx+ p (len (car needles))) (cdr needles))))))
+
+  ;; Lines of a text without empty ones.
+  (def lines ((text str) (i i64) (acc StrList)) -> StrList
+    (if (fx>= i (len text))
+      (reverse acc)
+      (let* ((nl (bytes-find-byte text i 10)) (end (if (fx< nl 0) (len text) nl)))
+        (lines text (fx+ end 1) (if (fx= end i) acc (cons (sub text i end) acc))))))
+
+  ;; Content of a file, or "" when it cannot be read.
+  (def try-read ((path str)) -> str (!fs-ro !try)
+    (let ((r (xa-try (lambda () -> str (read-file path)))))
+      (if (eq (at r 0) 'ok) (at r 1) "")))
+
+  ;; Directory entries without "." and "..".
+  (def entries ((dir str)) -> StrList !fs-ro
+    (drop-dots (sys-readdir dir) nil))
+
+  ;; Run a coreutils command that prepares a scenario.
+  (def tool! ((argv StrList)) -> bool !exec
+    (fx= (car (sys-exec argv "")) 0))
+
+  ;; Remove "." and ".." from a listing.
+  (def- drop-dots ((xs StrList) (acc StrList)) -> StrList
+    (cond ((null xs) acc)
+          ((or (equal (car xs) ".") (equal (car xs) "..")) (drop-dots (cdr xs) acc))
+          (t (drop-dots (cdr xs) (cons (car xs) acc)))))
+
+  ;; Environment value or "".
+  (def env-value ((name str)) -> str !exec
+    (or (sh/getenv name) ""))
+
+  ;; ---- Checks ----
+
+  ;; Print one assertion and return the updated failure count.
+  (def chk ((ok bool) (what str) (fails i64)) -> i64 !io
+    (progn (print (cat (if ok "  [PASS] " "  [FAIL] ") what)) (if ok fails (fx+ fails 1))))
+
+  ;; Check the exit status of a run and texts that its output must hold in this order. Shows the output on failure.
+  (def chk-run ((r Result) (rc i64) (needles StrList) (what str) (fails i64)) -> i64 !io
+    (let ((ok (and (fx= (at r 0) rc) (in-order (cat (at r 1) (at r 2)) 0 needles))))
+      (if ok nil (print (cat "    status " (str (at r 0)) ", expected " (str rc) " and: " (string-join needles " ... ") "\n" (at r 1) (at r 2))))
+      (chk ok what fails)))
+
+  ;; ---- Processes ----
+
+  ;; State letter and parent pid of a process, or nil once it is gone.
+  (def state-of ((pid str)) -> (? (pair str str)) (!fs-ro !try)
+    (let* ((text (if (equal pid "") "" (try-read (cat "/proc/" pid "/status"))))
+           (s (string-find text "\nState:\t" 0))
+           (p (string-find text "\nPPid:\t" 0)))
+      (if (or (fx< s 0) (fx< p 0)) nil (cons (sub text (fx+ s 8) (fx+ s 9)) (sub text (fx+ p 7) (bytes-find-byte text (fx+ p 7) 10))))))
+
+  ;; True while a process runs and is not a zombie.
+  (def running-p ((pid str)) -> bool (!fs-ro !try)
+    (let ((st (state-of pid))) (and (not (null st)) (not (equal (car st) "Z")))))
+
+  ;; Pids of running processes, other than this one, whose command line or environment names a path.
+  (def users-of ((names StrList) (path str) (acc StrList)) -> StrList (!fs-ro !try)
+    (if (null names)
+      acc
+      (let* ((dir (cat "/proc/" (car names)))
+             (digit (and (fx>= (byte (car names) 0) 48) (fx<= (byte (car names) 0) 57)))
+             (hit (and digit (or (has-text (try-read (cat dir "/cmdline")) path) (has-text (try-read (cat dir "/environ")) path)))))
+        (users-of (cdr names) path (if (and hit (running-p (car names))) (cons (car names) acc) acc)))))
+
+  ;; Send a signal to one process. False without a real pid.
+  (def send! ((sig str) (pid str)) -> bool !exec
+    (and (fx> (len pid) 1) (fx= (car (sys-exec (list "kill" "-s" sig pid) "")) 0)))
+
+  ;; Sleep; no message is ever sent to the main actor.
+  (def nap ((ms i64)) -> bool !actors
+    (progn (recv-timeout ms) t))
+
+  ;; Wait up to tries * 50 ms until no process names the scenario directory and its TMPDIR is empty.
+  (def clean-p ((dir str) (tries i64)) -> bool (!fs-ro !try !actors)
+    (cond ((and (null (entries (cat dir "/tmp"))) (null (users-of (sys-readdir "/proc") dir nil))) t)
+          ((fx<= tries 0) nil)
+          (t (nap 50) (clean-p dir (fx- tries 1)))))
+)
