@@ -1031,7 +1031,10 @@
     (let* ((tv (pbtape-tv tp)) (ts (pbtape-tstart tp)) (tlen (pbtape-tlen tp)) (n (i64-vec-len tv)))
       (if (or (fx< ts 0) (fx< tlen ts) (fx> tlen n))
         nil
-        (let ((out (strbuf-to-str (tx-tape-loop sc (pbtape-src tp) tv md ts tlen "" cap nil (strbuf-new 256)))))
+        ;; The text of a whole message is rarely shorter than its bytes, so that much room saves most of the regrowth.
+        (let* ((z (if (fx= ts 7) (len (pbtape-src tp)) 0))
+               (room (fx+ 256 (if (fx> z (fxshr cap 1)) cap (fx+ z (fxshr z 2)))))
+               (out (strbuf-to-str (tx-tape-loop sc (pbtape-src tp) tv md ts tlen "" cap nil (strbuf-new room)))))
           (if (fx= (len out) 1)
             (if (fx= (byte out 0) 1) (res/Err "protobuf: text output exceeds max-bytes") nil)
             (res/Ok out)))))))

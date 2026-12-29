@@ -829,12 +829,12 @@
                (bind ((q2 i64) (b2 i64)) (skip-group s q end n (fx+ depth 1) (deccx-maxd cx) (fx- budget 1))
                  (if (fx< q2 0) (DecErr (code-msg q2)) (dec-msg-loop cx s md q2 end depth b2 msg nil 0 ks)))
                (DecErr (code-msg -11))))
-            (t (let ((fd (field-at md n)) (b1 (fx- budget 1)))
+            (t (let* ((fd (field-at md n)) (b1 (fx- budget 1)) (lab (if (null fd) 0 (pbfielddef-label fd))))
                  (cond
                    ((or (null fd) (not (wire-ok? fd wt)))
                     (bind ((m2 PbMsg) (q2 i64) (b2 i64) (err str)) (dec-unknown cx md s q end b1 msg n wt)
                       (if (fx< q2 0) (DecErr err) (dec-msg-loop cx s md q2 end depth b2 m2 nil 0 ks))))
-                   ((fx= (pbfielddef-label fd) 3)
+                   ((fx= lab 3)
                     (bind ((a i64) (b i64)) (rd-len s q end)
                       (cond
                         ((fx< b 0) (DecErr (code-msg b)))
@@ -848,15 +848,17 @@
                           ((fx< b 0) (DecErr (code-msg b)))
                           ((null smd) (DecErr (cat "protobuf: unknown message type " (clip (pbfielddef-type-name fd)))))
                           ((fx> (fx+ depth 1) (deccx-maxd cx)) (DecErr (code-msg -6)))
-                          ((and (fx= a b) (fx= (pbfielddef-label fd) 2))
+                          ((and (fx= a b) (fx= lab 2))
                            (let ((em (make-pbmsg (pbmsgdef-name smd) nil nil nil 0 0 (map) smd 0)))
                              (bind ((nvok bool) (nvd i64)) (seal-sub vok vd fast em)
                                (dec-msg-loop cx s md b end depth b1 (list-append fd msg (PbMsgV em)) nvok nvd ks))))
                           (t (let* ((base (merge-base fd msg)) (ok0 (or (fx= (pbmsg-seq base) 0) (eq (pbmsg-vmd base) smd))))
                                (dec-msg-loop cx s smd a b (fx+ depth 1) b1 base ok0 (if ok0 (pbmsg-vdepth base) 0)
                                              (cons (DKMsg md fd b end depth msg vok vd fast) ks))))))))
-                   ((and (fx= (pbfielddef-label fd) 2) (fx= wt 2) (packable? (pbfielddef-kind fd)))
-                    (bind ((m2 PbMsg) (q2 i64) (b2 i64) (err str)) (dec-packed-field fd s q end b1 msg)
+                   ((fx= lab 2)
+                    (bind ((m2 PbMsg) (q2 i64) (b2 i64) (err str))
+                          (if (and (fx= wt 2) (packable? (pbfielddef-kind fd))) (dec-packed-field fd s q end b1 msg)
+                            (dec-tagged-field fd s p q end budget msg))
                       (if (fx< q2 0) (DecErr err)
                         (dec-msg-loop cx s md q2 end depth b2 m2 (and fast vok) (if (and fast vok) vd 0) ks))))
                    (t (bind ((v PbVal) (q2 i64)) (dec-scalar (pbfielddef-kind fd) s q end)
@@ -1011,6 +1013,26 @@
              (values items k q budget)
              (packed-loop-gen kind s q end (cons v items) (fx+ k 1) (sat+ c (val-size kind v)) (fx- budget 1)))))))
 
+  ;; Prepends the elements of the run of records from p that repeat the n tag bytes at t to items while the budget
+  ;; lasts, returning (values items size budget next-offset) with a negative offset for a malformed element. Tags of 3
+  ;; or more bytes (field numbers above 2047) end the run after one record.
+  (def- tagged-loop ((kind i64) (s str) (t i64) (n i64) (p i64) (end i64) (items (list PbVal)) (c i64) (budget i64))
+      -> (values (list PbVal) i64 i64 i64)
+    (if (or (fx> n (fx- end p)) (fx< budget 1) (and (fx> n 2) (fx> p t)) (not (fx= (byte s p) (byte s t)))
+            (not (fx= (byte s (fx+ p (fx- n 1))) (byte s (fx+ t (fx- n 1))))))
+      (values items c budget p)
+      (bind ((v PbVal) (q i64)) (dec-scalar kind s (fx+ p n) end)
+        (if (fx< q 0) (values items c budget q)
+          (tagged-loop kind s t n q end (cons v items) (sat+ c (val-size kind v)) (fx- budget 1))))))
+
+  ;; Decodes the run of unpacked records of repeated scalar field fd with the tag s[p..q) (one per budget unit) and
+  ;; stores it at once.
+  (def- dec-tagged-field ((fd PbFieldDef) (s str) (p i64) (q i64) (end i64) (budget i64) (msg PbMsg))
+      -> (values PbMsg i64 i64 str)
+    (bind ((items (list PbVal)) (c i64) (b2 i64) (next i64))
+          (tagged-loop (pbfielddef-kind fd) s p (fx- q p) p end (slot-items msg (pbfielddef-num fd)) 0 budget)
+      (if (fx< next 0) (values msg -1 b2 (code-msg next)) (values (packed-store fd msg items (fx- budget b2) c) next b2 ""))))
+
   ;; Default value of a map field's value (an empty message for message values).
   (def- map-val-default ((fd PbFieldDef)) -> PbVal
     (if (fx= (pbfielddef-kind fd) 11)
@@ -1103,8 +1125,9 @@
       (else sb)))
 
   ;; --- Encoding: an exact size pass (with a size tree only when cached sizes differ), one allocation and an emit pass ---
-  ;; Encoder context: schema, deterministic flag, depth limit, byte cap and whether sizing keeps a size tree.
-  (struct EncCx (schema PbSchema) (det bool) (maxd i64) (cap i64) (tree bool))
+  ;; Encoder context: schema, deterministic flag, depth limit, byte cap, whether sizing keeps a size tree and whether it
+  ;; walks map entries in key order (only an error or a size tree depends on that order).
+  (struct EncCx (schema PbSchema) (det bool) (maxd i64) (cap i64) (tree bool) (ord bool))
 
   ;; Exact size of one message and the size trees of its nested messages in emission order (a list: leaves allocate none).
   (data SzT (SzNode (n i64) (kids (list SzT))))
@@ -1125,9 +1148,33 @@
           ((fixnump step) (values step (slot-of m step)))
           (t (values 0 nil))))
 
-  ;; Map entries in emission order: ascending key order when deterministic, insertion order otherwise.
+  ;; True when string x sorts before y bytewise; both agree below i.
+  (def- str-below? ((x str) (y str) (i i64)) -> bool
+    (cond ((fx>= i (len y)) nil) ((fx>= i (len x)) t)
+          ((fx= (byte x i) (byte y i)) (str-below? x y (fx+ i 1))) (t (fx< (byte x i) (byte y i)))))
+
+  ;; Value of a non-negative integer map key below 2^32, else a negative number.
+  (def- small-key ((k PbVal)) -> i64
+    (let ((n (match k ((PbInt n) n) ((PbLong u) (if (fx= (pbu64-hi u) 0) (pbu64-lo u) -1)) (_ -1)))) n))
+
+  ;; True when map key a surely sorts before b under every key kind (nil for bools and negative or large integers).
+  (def- key-below? ((a PbVal) (b PbVal)) -> bool
+    (match a
+      ((PbStr x) (match b ((PbStr y) (str-below? x y 0)) (_ nil)))
+      (_ (and (fx>= (small-key a) 0) (fx< (small-key a) (small-key b))))))
+
+  ;; True when the keys of entries 0 .. i of d ascend in insertion order up to above, the key of entry i + 1. It starts
+  ;; at the newest entry, where a key added to a sorted map stands.
+  (def- keys-ascend? ((d PbMapData) (i i64) (above PbVal)) -> bool
+    (if (fx< i 0) t
+      (let ((k (pbentry-key (entry-nth d i)))) (and (key-below? k above) (keys-ascend? d (fx- i 1) k)))))
+
+  ;; Map entries in emission order: ascending key order when deterministic (with no sort when the entries were
+  ;; inserted in that order), insertion order otherwise.
   (def- entry-order ((det bool) (d PbMapData)) -> (list PbEntry)
-    (if det (keyed-entries d (map-keys (pbmapdata-index d)) nil) (entries-in-order d)))
+    (let ((last (fx- (pbmapdata-n d) 1)))
+      (if (and det (not (keys-ascend? d (fx- last 1) (pbentry-key (entry-nth d last)))))
+        (keyed-entries d (map-keys (pbmapdata-index d)) nil) (entries-in-order d))))
 
 
   ;; True when a slot holding v (nil for elements) has field fd's shape: elements for a repeated field, a map for a map
@@ -1184,7 +1231,7 @@
                     (match (sz-list md fd (pbslot-items sl) (pbslot-n sl) (enccx-cap cx) kids)
                       ((SzOk (SzNode n kids2)) (values (SWFields md m rest depth (fx+ acc n) kids2) ks))
                       ((SzErr e) (values (SWErr e) nil)))))
-                 ((fx= lab 3) (values (SWEnts md m rest fd (entry-order (enccx-det cx) (mapdata-of v)) depth acc 0 kids) ks))
+                 ((fx= lab 3) (values (SWEnts md m rest fd (entry-order (enccx-ord cx) (mapdata-of v)) depth acc 0 kids) ks))
                  ((fx= kind 11)
                   (bind ((smd (? PbMsgDef)) (sm (? PbMsg)) (err str)) (sz-prep-sub cx md fd v)
                     (if (or (null smd) (null sm)) (values (SWErr err) nil)
@@ -1258,10 +1305,6 @@
                 (if (not ok) (SzErr "")
                   (let ((body (fx+ ksz vsz)) (etag (tag-size (pbfielddef-num fd) 2)))
                     (sz-run cx (SWEnts md m nums fd es depth facc (fx+ eacc (fx+ etag (fx+ (vsize32 body) body))) kids2) tail)))))))))))
-
-  ;; Sizes message m (type md) at depth in O(1) stack.
-  (def- sz-msg ((cx EncCx) (md PbMsgDef) (m PbMsg) (depth i64)) -> SzR
-    (sz-run cx (SWMsg md m depth) nil))
 
   ;; Adds the sizes of unknown records us to acc: -1 for an out-of-range fixed32 value, -2 once past cap.
   (def- unknown-size ((us (list PbField)) (acc i64) (cap i64)) -> i64
@@ -1482,13 +1525,17 @@
         ((and (not (null tp)) (equal (pbmsg-type msg) (pbmsgdef-name md))
               (plan-same? (pbtape-plan tp) (pbschema-fast schema)) (fx<= (pbtape-maxd tp) (pbopts-lim-depth o)))
          (res/Ok (strbuf-to-str (pb-tape-emit (pbtape-src tp) (pbtape-tv tp) (pbtape-tstart tp) (pbtape-tlen tp) (strbuf-new (msg-size msg))))))
-        (t (let ((m (ensure-mat msg)) (cx (make-enccx schema det (pbopts-lim-depth o) (pbopts-lim-bytes o) nil)))
-             (match (sz-msg cx md m 0)
-               ((SzErr e) (if (equal e "")
-                            (let ((tcx (enccx-with-tree cx t)))
-                              (match (sz-msg tcx md m 0) ((SzErr e2) (res/Err e2)) ((SzOk tr) (emit-sized tcx md m tr o))))
-                            (res/Err e)))
-               ((SzOk tr) (emit-sized cx md m tr o))))))))
+        (t (encode-tree (make-enccx schema det (pbopts-lim-depth o) (pbopts-lim-bytes o) nil nil) md (ensure-mat msg) o)))))
+
+  ;; Sizes and emits a message with slots. After an error the size pass runs again in key order for the exact error, and
+  ;; then once more with a size tree when some cached size differs.
+  (def- encode-tree ((cx EncCx) (md PbMsgDef) (m PbMsg) (o PbOpts)) -> (res/Result str str)
+    (match (sz-run cx (SWMsg md m 0) nil)
+      ((SzOk tr) (emit-sized cx md m tr o))
+      ((SzErr e)
+       (cond ((and (enccx-det cx) (not (enccx-ord cx))) (encode-tree (enccx-with-ord cx t) md m o))
+             ((and (equal e "") (not (enccx-tree cx))) (encode-tree (enccx-with-tree cx t) md m o))
+             (t (res/Err e))))))
 
   ;; Emits msg into one buffer of its exact size (the size pass result tr) after the max-bytes check.
   (def- emit-sized ((cx EncCx) (md PbMsgDef) (msg PbMsg) (tr SzT) (o PbOpts)) -> (res/Result str str)
