@@ -41,6 +41,10 @@
 ;;;
 ;;; Sampling scratch is ordered by events, so a runtime changes its session stream only through cuda-llm-select-stream! and calls
 ;;; cuda-llm-graph-replay! before and after each launch of a CUDA Graph. dist-graph-run is exempt: this module calls it and orders it.
+;;; Skinny Lt refusals are per stream, shape and plan kind, capped at 64 entries context-wide. This module forgets
+;;; refusals of a destroyed overlap stream when it closes the Llama-3 engine. Others that destroy a CUDA stream
+;;; handle the skinny path used as its session stream must call cuda-llm-sk-forget-stream before the handle is reused,
+;;; or the new stream will inherit the old refusals and skip cuBLASLt.
 
 (module cuda_llm
   (import cuda_llm_plan :as p)
@@ -49,7 +53,7 @@
           cuda-llm-graph-replay! cuda-llm-select-stream! cuda-llm-teardown!
           cuda-llm-sample-argmax! cuda-llm-topk-fast! cuda-llm-topk-bind!
           cuda-llm-sk-argmax! cuda-llm-sk-gemm! cuda-llm-sk-gemm-f32! cuda-llm-sk-prefill! cuda-llm-sk-rope-qkv! cuda-llm-sk-swiglu!
-          cuda-llm-sk-preinit! cuda-llm-sk-graph-ok-p cuda-llm-sk-info
+          cuda-llm-sk-preinit! cuda-llm-sk-graph-ok-p cuda-llm-sk-info cuda-llm-sk-forget-stream
           cuda-llm-sym-ensure! cuda-llm-sym-gemm! cuda-llm-sym-note! cuda-llm-llama3-mode)
 
   ;; ---- context ----
@@ -1190,7 +1194,7 @@
                         c
                         (st! c 'sk
                              (map 'static (equal (env c "ALIEN_ML_STATIC_WEIGHTS") "1") 'epoch 0 'km nil 'eager nil 'graph nil
-                                  'spare nil 'plans (map))))))
+                                  'spare nil 'refusals nil 'plans (map))))))
                (sk-load d 'skinny-base
                         (list "alien_sk_argmax_p1" "alien_sk_argmax_p2" "alien_sk_bf16_w4" "alien_sk_bf16_w8" "alien_sk_f32")
                         'mod 'fns 'load-error)))))
@@ -1398,6 +1402,13 @@
   ;; True when a graph g may replay: it uses no static weight copy, or one of the current epoch.
   (def (cuda-llm-sk-graph-ok-p rt) ((c (LlmCtx rt)) (g map)) -> bool
     (let ((e (get g 'static-epoch))) (or (null e) (and (not (null (st c 'sk))) (sf c 'sk 'static) (= e (sf c 'sk 'epoch))))))
+
+  ;; Drops every Lt refusal of one destroyed stream, so a stream that reuses the handle may run Lt again. A session
+  ;; that has not used the skinny path yet has no 'sk state, so forgetting is a no-op and must not create it.
+  (def (cuda-llm-sk-forget-stream rt) ((c (LlmCtx rt)) (stream int)) -> (LlmCtx rt)
+    (if (null (st c 'sk))
+      c
+      (sf! c 'sk 'refusals (p/sk-refusal-drop (or (sf c 'sk 'refusals) nil) stream))))
 
   ;; ---- K-major weight copies and the prefill plan cache ----
 
@@ -1809,10 +1820,12 @@
               (if (q f 'poisoned)
                 (fail f "ERR_SESSION_POISONED" "CUDA fault while timing prefill GEMM plans")
                 (sk-prefill-run f key x w y id (p/sk-prefill-route (pf f key 'kind) (sf f 'sk 'static) id)))))))))
-  ;; Runs a cached plan along route act (see sk-prefill-route), rebuilding a lost K-major copy.
+  ;; Runs a cached plan along route act (see sk-prefill-route), rebuilding a lost K-major copy. A refused (stream,
+  ;; shape, kind) returns at once, so it never builds a K-major copy for a shape that will not run.
   (def- (sk-prefill-run rt !e :where (LlmDriver rt !e)) ((c (LlmCtx rt)) (key list) (x int) (w int) (y int) (id int)
                                                          (act i64)) -> (LlmCtx rt) !e
-    (if (fx= act 0)
+    (if (or (fx= act 0)
+            (p/sk-refusal-hit-p (or (sf c 'sk 'refusals) nil) (q c 'stream) key (pf c key 'kind)))
       (give c nil)
       (let* ((use (or (fx= act 2) (fx= act 3))) (old (if use (sk-km-find c id w (nth 1 key) (nth 2 key)) nil))
              (d (if (and use (null old)) (sk-km-build c id w (nth 1 key) (nth 2 key)) (give c old))) (km (ret d)))
@@ -1826,6 +1839,13 @@
                      b
                      (let* ((e (lt-run b ds y (pf b key 'algo) (pf b key 'ws))) (s (ret e)) (f (lt-drop e ds)))
                        (cond ((null s) (give f nil))
+                             ((= s 15)
+                              (give (if (q f 'capturing)
+                                        f
+                                        (sf! f 'sk 'refusals
+                                             (p/sk-refusal-add (or (sf f 'sk 'refusals) nil) (q f 'stream) key
+                                               (pf f key 'kind))))
+                                    nil))
                              ((not (= s 0))
                               (io (fail f "ERR_CUDA" (cat "XFORM_GEMM cuBLASLt plan failed: status: " (str s)))
                                   'mark-graph-failed nil))
@@ -1856,16 +1876,17 @@
                                   (t (sk-km-sweep
                                        (sk-forget-km (sf! (sf! d 'sk 'static nil) 'sk 'epoch (+ 1 (sf d 'sk 'epoch)))
                                          (map-keys (sf d 'sk 'plans))))))))))))))
-  ;; Resets the cached plans that need a K-major copy.
+  ;; Resets the cached plans that need a K-major copy, with their Lt refusals: a retuned plan must run again.
   (def- (sk-forget-km rt) ((c (LlmCtx rt)) (keys list)) -> (LlmCtx rt)
     (if (null keys)
       c
       (sk-forget-km
         (if (p/sk-plan-km-p (pf c (car keys) 'kind))
-          (sf! c 'sk 'plans
-               (put (sf c 'sk 'plans) (car keys)
-                    (put (put (put (put (put (get (sf c 'sk 'plans) (car keys)) 'kind 0) 'tuned nil) 'splitk 0) 'calls 0) 'ws
-                         0)))
+          (sf! (sf! c 'sk 'plans
+                (put (sf c 'sk 'plans) (car keys)
+                  (put (put (put (put (put (get (sf c 'sk 'plans) (car keys)) 'kind 0) 'tuned nil) 'splitk 0) 'calls 0)
+                       'ws 0)))
+               'sk 'refusals (p/sk-refusal-drop-shape (or (sf c 'sk 'refusals) nil) (car keys)))
           c)
         (cdr keys))))
   ;; Releases scratch, copies, events and modules of the skinny engine. Scratch pinned by a graph goes with that graph.
@@ -2944,7 +2965,9 @@
                (g (dfree-all f (get m 'mem))) (h (get m 'logits-h)) (i (if (equal (or h 0) 0) g (io g 'free-tensor (list h))))
                (j (io i 'paged-close (list (get m 'paged-state) (get m 'kvq-state))))
                (k (if (get m 'pp) (io j 'pp-close (list (get m 'pp))) j)))
-          (st! (unload k (get m 'mod)) 'l3 nil)))))
+          (if (and os ok)
+            (cuda-llm-sk-forget-stream (st! (unload k (get m 'mod)) 'l3 nil) os)
+            (st! (unload k (get m 'mod)) 'l3 nil))))))
   ;; Destroys objects with op when live, or defers them while a capture blocks the driver.
   (def- (release-all rt !e :where (LlmDriver rt !e)) ((c (LlmCtx rt)) (xs any) (op any) (live any) (blk any)) -> (LlmCtx rt) !e
     (if (null xs)
