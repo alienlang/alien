@@ -1116,13 +1116,14 @@
   (def semver-max-satisfying ((rq SemVerReq) (vs (list SemVer))) -> (r/Option SemVer)
     (max-sat rq vs (r/None)))
 
-  ;; Scan keeping the best match so far.
+  ;; Only a strictly better candidate needs a range check; equal precedence keeps the first match.
   (def- max-sat ((rq SemVerReq) (vs (list SemVer)) (best (r/Option SemVer))) -> (r/Option SemVer)
     (if (null vs) best
       (let ((v (car vs)))
         (max-sat rq (cdr vs)
-          (if (semver-matches? rq v)
-            (match best ((r/None) (r/Some v)) ((r/Some b) (if (fx> (semver-cmp v b) 0) (r/Some v) best)))
+          (if (and (match best ((r/None) t) ((r/Some b) (fx> (semver-cmp v b) 0)))
+                   (semver-matches? rq v))
+            (r/Some v)
             best)))))
 
   ;; True when some valid version matches (parsing already drops empty sets).
@@ -1579,14 +1580,12 @@
   ;; Requirement text cut to 200 bytes for explanations.
   (def- clip ((s str)) -> str (if (fx> (len s) 200) (cat (sub s 0 200) "...") s))
 
-  ;; The most constrained pending package, its candidates, and updated sets; status 1=solved, 2=budget.
+  ;; The most constrained pending package, its candidates, and updated sets; status 1 means solved.
   (struct Choice (name str) (xs (list CVer)) (n i64) (steps i64) (status i64) (pend Pend))
 
-  ;; Picks the next pending package in O(log N) worst-case (forced k<=1 by byte order, else multi by (k, byte order)).
-  (def- choose ((pend Pend) (cm (map str Cand)) (steps i64) (limit i64)) -> Choice
-    (if (fx> steps limit)
-      (make-choice "" nil -1 steps 2 pend)
-      (let ((f (pend-forced pend)) (m (pend-multi pend)) (cs (pend-counts pend)))
+  ;; Picks in O(log N); callers enter within budget and check the charged pop before interpreting its status.
+  (def- choose ((pend Pend) (cm (map str Cand)) (steps i64)) -> Choice
+    (let ((f (pend-forced pend)) (m (pend-multi pend)) (cs (pend-counts pend)))
         (match f
           ((ANode _ _ _ _ _)
            (let* ((mn (pavl-pop-min f))
@@ -1602,7 +1601,7 @@
                      (nm (avlmin-nm mn))
                      (c (get cm nm)))
                 (make-choice nm (cand-xs c) (cand-n c) (fx+ steps 1) 0
-                             (make-pend (AEmpty) (avlmin-rest mn) (del cs nm) 0))))))))))
+                             (make-pend (AEmpty) (avlmin-rest mn) (del cs nm) 0)))))))))
 
   ;; First dependency of a release that is missing or contradicts the selection, as an explanation.
   (def- dep-conflict ((ds (list DepReq)) (ctx (map str CPkg)) (sel (map str CVer)) (reqs (map str (list DepReq)))) -> str
@@ -1652,9 +1651,9 @@
                       (bt (list BackFrame)) (steps i64) (why str) (limit i64)) -> Out
     (cond
       (pick?
-       (let ((ch (choose pend cm steps limit)))
+       (let ((ch (choose pend cm steps)))
          (cond
-           ((fx= (choice-status ch) 2) (make-out 2 sel (choice-steps ch) why))
+           ((fx> (choice-steps ch) limit) (make-out 2 sel (choice-steps ch) why))
            ((fx= (choice-status ch) 1) (make-out 1 sel (choice-steps ch) why))
            ((fx= (choice-n ch) 0)
             (let* ((nm (choice-name ch))
