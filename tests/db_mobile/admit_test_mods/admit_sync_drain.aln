@@ -1,0 +1,183 @@
+;;; Full-DB fill/drain, delete/shrink, and two-table drain checks for admit_test.aln group 9.
+(module admit_test_mods.admit_sync_drain
+  (import db_mobile.proto :as pr)
+  (import db_mobile.segment :as sg)
+  (import db_mobile.engine :as en)
+  (import db_mobile.step_codec :as sc)
+  (import db_mobile.step_state :as ss)
+  (import db_mobile.step_core :as core)
+  (import step_cases.fixtures :as fx)
+  (import step_cases.wire :as wire)
+  (import admit_test_mods.admit_sync_kit :only (persist-sync sync-bytes-of sync-cap-of min-headroom-for pre-delta-of rep-str put-big-rows big-col-mv big-create-budget drain-rows rows-of))
+  (export check-full-db-delete-shrink)
+
+  ;; Insert 4000B rows until OP-WRITE refuses with cap-err, returning (state . count-inserted).
+  (def- fill-until-full ((st core/CoreState) (pk i64) (val str) (pt i64) (cap-err i64))
+      -> (pair core/CoreState i64)
+    (let ((w (fx/c-call st (wire/timed-write (vec (wire/note-insert pk val 1)) pt))))
+      (if (not (fx= (pr/msg-code (cdr w)) 0))
+        (cons (if (fx= (pr/msg-code (cdr w)) cap-err) (car w) st) (fx- pk 1))
+        (fill-until-full (persist-sync (car w) (fx/list-int (cdr w) 0)) (fx+ pk 1) val (fx+ pt 1) cap-err))))
+
+  ;; Delete rows pk..n one by one, persisting each, returning number of deletes accepted.
+  (def- del-all-rows ((st core/CoreState) (pk i64) (n i64) (pt i64) (ok-acc i64)) -> i64
+    (if (fx> pk n) ok-acc
+      (let ((w (fx/c-call st (wire/timed-write (vec (wire/note-delete pk)) pt))))
+        (if (not (fx= (pr/msg-code (cdr w)) 0))
+          ok-acc
+          (del-all-rows (persist-sync (car w) (fx/list-int (cdr w) 0)) (fx+ pk 1) n (fx+ pt 1) (fx+ ok-acc 1))))))
+
+  ;; Fill a DB with tlen-byte rows until refused, then drain every row one-by-one without reopen.
+  (def- check-fill-drain-one ((gran i64) (budget i64) (tlen i64) (cap-err i64)) -> bool
+    (let* ((gch (fx/ budget 12))
+           (val (rep-str "a" tlen ""))
+           (cf (fx/c-call (fx/core-state) (big-create-budget gran budget gch "saltF009")))
+           (gf (fx/c-call (car cf)
+                 (wire/request (pr/OP-SYNC-CREATE-GROUP) (sc/i64-list-to-mv (list 892 67108864)))))
+           (stf0 (persist-sync (car gf) (fx/list-int (cdr gf) 1)))
+           (fr (fill-until-full stf0 1 val 1000 cap-err))
+           (stf1 (car fr)) (nf (cdr fr))
+           (d1 (fx/c-call stf1 (wire/timed-write (vec (wire/note-delete 1)) 5000)))
+           (dall (del-all-rows stf1 1 nf 5000 0)))
+      (and (fx>= nf 1)
+           (fx= (pr/msg-code (cdr d1)) 0)
+           (fx= dall nf))))
+
+  ;; Verify fill-until-refused -> drain-to-empty (no reopen) across gran in {1,2}, budget, and tlen list.
+  (def- check-fill-drain-matrix ((gran i64) (budget i64) (tlens (list i64)) (cap-err i64)) -> bool
+    (if (null tlens) t
+      (and (check-fill-drain-one gran budget (car tlens) cap-err)
+           (check-fill-drain-matrix gran budget (cdr tlens) cap-err))))
+
+  ;; One table of the two-table database: gran 0 is local, 1 is cell-synced and 2 is row-synced.
+  (def- two-table-mv ((tid i64) (nm str) (gran i64)) -> pr/Mv
+    (pr/MvList (vec (pr/MvInt tid) (pr/MvStr nm) (pr/MvInt 1) (pr/MvStr "id") (pr/MvInt gran) (pr/MvInt 0)
+                    (pr/MvList (vec (big-col-mv 1 "id" 0 nil 0) (big-col-mv 2 "title" 3 nil 4096)
+                                    (big-col-mv 3 "score" 0 t 0))))))
+
+  ;; Write rows pk..hi of table tid one at a time, skipping refused ones; returns (state . number accepted).
+  (def- put-rows ((st core/CoreState) (tid i64) (pk i64) (hi i64) (val str) (n i64)) -> (pair core/CoreState i64)
+    (if (fx> pk hi) (cons st n)
+      (let* ((op (pr/MvList (vec (pr/MvInt 2) (pr/MvInt tid) (wire/note-row-mv pk val 1))))
+             (w (fx/c-call st (wire/timed-write (vec op) 2000))) (ok (fx= (pr/msg-code (cdr w)) 0)))
+        (put-rows (if ok (persist-sync (car w) (fx/list-int (cdr w) 0)) st) tid (fx+ pk 1) hi val (if ok (fx+ n 1) n)))))
+
+  ;; A database in a sync group with table 1 of granularity gran and local table 2.
+  (def- two-table-db ((gran i64) (budget i64)) -> core/CoreState
+    (let* ((cr (fx/c-call (fx/core-state)
+                 (wire/request (pr/OP-CREATE)
+                   (pr/MvList (vec (pr/MvList (vec (two-table-mv 1 "notes" gran) (two-table-mv 2 "local" 0)))
+                                   (pr/MvInt 1) (pr/MvInt (sg/DUR-MODE-FULL)) (pr/MvInt (sg/DUR-CLASS-TERM))
+                                   (pr/MvInt budget) (pr/MvInt (fx/ budget 12)) (pr/MvInt 510)
+                                   (pr/MvBytes "saltF010") (pr/MvInt 43))))))
+           (gp (fx/c-call (car cr)
+                 (wire/request (pr/OP-SYNC-CREATE-GROUP) (sc/i64-list-to-mv (list 893 67108864))))))
+      (persist-sync (car gp) (fx/list-int (cdr gp) 1))))
+
+  ;; Fill only the local table and empty it again, at n budgets step bytes apart. Its deletes need just a chunk copy, so
+  ;; some budgets leave less than that unless it is reserved.
+  (def- check-fill-drain-local ((budget i64) (step i64) (n i64)) -> bool
+    (or (fx= n 0)
+        (let ((full (car (put-rows (two-table-db 2 budget) 2 1 640 "" 0))))
+          (and (fx> (rows-of full 2) 64) (fx< (rows-of full 2) 640) (fx= (rows-of (drain-rows full 2 1 640) 2) 0)
+               (check-fill-drain-local (fx+ budget step) step (fx- n 1))))))
+
+  ;; Fill a synced table, use up the remaining room by growing its rows in place and by filling a local table, then
+  ;; empty both tables. Neither kind of growth may take the room that a delete needs. Nil if either one never happened.
+  (def- check-fill-drain-two ((gran i64) (budget i64) (cap-err i64)) -> bool
+    (let* ((fr (fill-until-full (two-table-db gran budget) 1 (rep-str "a" 20 "") 1000 cap-err))
+           (n (cdr fr)) (g (put-rows (drain-rows (car fr) 1 1 1) 1 2 n (rep-str "g" 60 "") 0))
+           (loc (put-rows (car g) 2 1 100 "" 0))
+           (end (drain-rows (drain-rows (car loc) 1 2 n) 2 1 100)))
+      (and (fx> n 1) (fx> (cdr g) 0) (fx= (rows-of (car loc) 1) (fx- n 1)) (fx> (rows-of (car loc) 2) 0)
+           (fx= (rows-of end 1) 0) (fx= (rows-of end 2) 0))))
+
+  ;; Verify that a full database can be emptied and that a reopened one isn't charged twice for its segment:
+  ;; (1) live 1-row 4000B DB with 6000B total headroom accepts both delete and shrink;
+  ;; (2) reopened 1-row 4000B DB, whose old and new snapshots share one segment, also accepts both at 6000B, refuses
+  ;;     1B below the derived threshold, and releases its charges on publish;
+  ;; (3) databases filled until refused drain row by row without a reopen, for cell and row tables, small and large
+  ;;     texts, two budgets, and with in-place growth and a local table using up the last room.
+  (def check-full-db-delete-shrink ((cap-err i64)) -> bool
+    (let* ((bigA (rep-str "a" 4000 ""))
+           (cr (fx/c-call (fx/core-state) (big-create-budget 1 16777216 1048576 "saltD001")))
+           (gp (fx/c-call (car cr)
+                 (wire/request (pr/OP-SYNC-CREATE-GROUP) (sc/i64-list-to-mv (list 891 67108864)))))
+           (st0 (persist-sync (car gp) (fx/list-int (cdr gp) 1)))
+           (log0 (cat (fx/list-bytes (cdr cr) 1) (fx/list-bytes (cdr gp) 2)))
+           (pr1 (put-big-rows st0 1 1 bigA 1000 log0))
+           (st1 (car pr1)) (log1 (cdr pr1)) (e1 (ss/corestate-eng st1))
+           (ck (fx/c-call st1 (wire/checkpoint 1)))
+           (row-nm (fx/list-str (cdr ck) 0)) (row-b (fx/list-bytes (cdr ck) 1))
+           (reg-nm (fx/list-str (cdr ck) 5)) (reg-b (fx/list-bytes (cdr ck) 6))
+           (ckw (car (fx/c-call (car ck) (wire/written))))
+           (ckp (car (fx/c-call ckw (wire/publish 2))))
+           (rot (fx/c-call ckp (wire/request (pr/OP-MAINTAIN)
+                  (pr/MvList (vec (pr/MvInt 2) (pr/MvInt 2) (pr/MvBytes "saltD002"))))))
+           (log2 (fx/list-bytes (cdr rot) 1)) (man (fx/list-bytes (cdr rot) 4))
+           (r0 (fx/core-state))
+           (r1 (car (fx/c-call r0 (wire/select-manifest man ""))))
+           (r2 (car (fx/c-call r1 (wire/request (pr/OP-OPEN-BEGIN)
+                 (pr/MvList (vec (pr/MvInt 1) (pr/MvBool t) (pr/MvBool t)
+                                 (pr/MvInt (sg/DUR-CLASS-TERM))
+                                 (pr/MvInt 67108864) (pr/MvInt 1048576) (pr/MvInt 44)
+                                 (pr/MvInt 2) (pr/MvInt 2)))))))
+           (r3 (car (fx/c-call r2
+                 (wire/inspect (list "manifest.0" "genesis.adms" row-nm reg-nm
+                                     "log-1.adml" "log-2.adml")))))
+           (r4 (car (fx/c-call r3 (wire/load 0 "genesis.adms" (fx/list-bytes (cdr cr) 0) nil))))
+           (r5 (car (fx/c-call r4 (wire/load 0 row-nm row-b nil))))
+           (r6 (car (fx/c-call r5 (wire/load 0 reg-nm reg-b nil))))
+           (r6b (car (fx/c-call r6 (wire/load 1 "log-1.adml" log1 nil))))
+           (r7 (car (fx/c-call r6b (wire/load 1 "log-2.adml" log2 t))))
+           (r8 (car (fx/c-call r7 (wire/end-open 3 "saltD003"))))
+           (st-r (car (fx/c-call r8 (wire/publish 4))))
+           (er (ss/corestate-eng st-r))
+           (tlens (list 0 1 10 20 4000)))
+      (if (or (null e1) (null er))
+        nil
+        (let* ((live-cap (sync-cap-of e1))
+               (st1-6k (ss/core-state-with-eng st1 (en/eng-with-sync-bytes e1 (fx- live-cap 6000))))
+               (lwd (fx/c-call st1-6k (wire/timed-write (vec (wire/note-delete 1)) 3000)))
+               (lws (fx/c-call st1-6k (wire/timed-write (vec (wire/note-upsert 1 "x" 1)) 3000)))
+               (cap-r (sync-cap-of er))
+               (sb-live (sync-bytes-of st-r))
+               (del-pre (pre-delta-of st-r (vec (wire/note-delete 1))))
+               (shr-pre (pre-delta-of st-r (vec (wire/note-upsert 1 "x" 1))))
+               (del-min (min-headroom-for st-r er cap-r (vec (wire/note-delete 1)) 0 20000))
+               (shr-min (min-headroom-for st-r er cap-r (vec (wire/note-upsert 1 "x" 1)) 0 20000))
+               (st-r-6k (ss/core-state-with-eng st-r (en/eng-with-sync-bytes er (fx- cap-r 6000))))
+               (rwd6 (fx/c-call st-r-6k (wire/timed-write (vec (wire/note-delete 1)) 3000)))
+               (rws6 (fx/c-call st-r-6k (wire/timed-write (vec (wire/note-upsert 1 "x" 1)) 3000)))
+               (base-d (fx- cap-r del-min))
+               (base-s (fx- cap-r shr-min))
+               (wd (fx/c-call (ss/core-state-with-eng st-r (en/eng-with-sync-bytes er base-d))
+                              (wire/timed-write (vec (wire/note-delete 1)) 3000)))
+               (ws (fx/c-call (ss/core-state-with-eng st-r (en/eng-with-sync-bytes er base-s))
+                              (wire/timed-write (vec (wire/note-upsert 1 "x" 1)) 3000)))
+               (wd-lo (fx/c-call (ss/core-state-with-eng st-r (en/eng-with-sync-bytes er (fx+ base-d 1)))
+                                 (wire/timed-write (vec (wire/note-delete 1)) 3000)))
+               (ws-lo (fx/c-call (ss/core-state-with-eng st-r (en/eng-with-sync-bytes er (fx+ base-s 1)))
+                                 (wire/timed-write (vec (wire/note-upsert 1 "x" 1)) 3000)))
+               (pd (persist-sync (car wd) (fx/list-int (cdr wd) 0)))
+               (ps (persist-sync (car ws) (fx/list-int (cdr ws) 0))))
+          (and (fx= (pr/msg-code (cdr lwd)) 0)
+               (fx= (pr/msg-code (cdr lws)) 0)
+               (fx> del-pre 0) (fx< del-pre sb-live) (fx< del-pre 6000)
+               (fx> shr-pre 0) (fx< shr-pre sb-live) (fx< shr-pre 6000)
+               (fx<= del-min 6000) (fx<= shr-min 6000)
+               (fx= (pr/msg-code (cdr rwd6)) 0)
+               (fx= (pr/msg-code (cdr rws6)) 0)
+               (fx= (pr/msg-code (cdr wd)) 0)
+               (fx= (pr/msg-code (cdr ws)) 0)
+               (fx= (pr/msg-code (cdr wd-lo)) cap-err)
+               (fx= (pr/msg-code (cdr ws-lo)) cap-err)
+               (fx< (sync-bytes-of pd) base-d)
+               (fx< (sync-bytes-of ps) base-s)
+               (check-fill-drain-matrix 1 200000 tlens cap-err)
+               (check-fill-drain-matrix 2 200000 tlens cap-err)
+               (check-fill-drain-matrix 1 2097152 tlens cap-err)
+               (check-fill-drain-matrix 2 2097152 tlens cap-err)
+               (check-fill-drain-two 1 200000 cap-err) (check-fill-drain-two 2 200000 cap-err)
+               (check-fill-drain-two 1 203111 cap-err) (check-fill-drain-two 2 203111 cap-err)
+               (check-fill-drain-local 200000 1777 8)))))))

@@ -1,0 +1,139 @@
+;;; Group 9 driver: non-monotonic heap refusal regression for synced writes (admit_test.aln).
+(module admit_test_mods.admit_sync_mono
+  (import db_mobile.proto :as pr)
+  (import db_mobile.segment :as sg)
+  (import db_mobile.engine :as en)
+  (import db_mobile.step_codec :as sc)
+  (import db_mobile.step_state :as ss)
+  (import db_mobile.step_core :as core)
+  (import step_cases.fixtures :as fx)
+  (import step_cases.wire :as wire)
+  (import admit_test_mods.admit_kit :only (all-of))
+  (import admit_test_mods.admit_sync_kit :only (five-notes persist-sync persist-range sync-bytes-of sync-cap-of heap-within-budget-p min-headroom-for pre-delta-of))
+  (import admit_test_mods.admit_sync_drain :only (check-full-db-delete-shrink))
+  (import admit_test_mods.admit_sync_wide :only (check-sparse-drain check-move check-migrate-room check-replay-peak check-format-switch))
+  (import admit_test_mods.admit_sync_peer :only (check-peer-merge-mono check-error-precedence check-cold-cache-preserve))
+  (export g-sync-heap-monotonic)
+
+  ;; Check one rewrite at headroom h: expects status want-code, and if accepted checks both
+  ;; pre-publish sync-bytes delta (proving retained-copy charge) and post-publish delta.
+  (def- rewrite-at-ok ((st1 core/CoreState) (eng1 en/Engine) (cap i64) (h i64) (rows (vec pr/Mv))
+                       (want-code i64) (pre-delta i64) (pub-delta i64)) -> bool
+    (let* ((base-sb (fx- cap h))
+           (st-t (ss/core-state-with-eng st1 (en/eng-with-sync-bytes eng1 base-sb)))
+           (w (fx/c-call st-t (wire/timed-write rows 2000)))
+           (code (pr/msg-code (cdr w))))
+      (and (fx= code want-code)
+           (or (not (fx= want-code 0))
+               (and (fx= (sync-bytes-of (car w)) (fx+ base-sb pre-delta))
+                    (heap-within-budget-p (car w))
+                    (fx= (sync-bytes-of (persist-sync (car w) (fx/list-int (cdr w) 0)))
+                         (fx+ base-sb pub-delta)))))))
+
+  ;; Queue up to n consecutive unpublished rewrites; returns (count . (last-lsn . end-state)),
+  ;; failing immediately with count -1 if any accepted write omits ret-b or exceeds heap budget.
+  (def- queue-rewrites ((st core/CoreState) (n i64) (pt i64) (s1 str) (s2 str) (ret-b i64)
+                        (acc i64) (last-lsn i64)) -> (pair i64 (pair i64 core/CoreState))
+    (if (fx<= n 0)
+      (cons acc (cons last-lsn st))
+      (let* ((prev-sb (sync-bytes-of st))
+             (title (if (fx= (fxand n 1) 0) s1 s2))
+             (w (fx/c-call st (wire/timed-write (five-notes 2 1 title) pt))))
+        (if (not (fx= (pr/msg-code (cdr w)) 0))
+          (cons acc (cons last-lsn st))
+          (let ((st1 (car w)) (lsn (fx/list-int (cdr w) 0)))
+            (if (and (fx= (sync-bytes-of st1) (fx+ prev-sb ret-b)) (heap-within-budget-p st1))
+              (queue-rewrites st1 (fx- n 1) (fx+ pt 1) s1 s2 ret-b (fx+ acc 1) lsn)
+              (cons -1 (cons last-lsn st1))))))))
+
+  ;; True iff dropped-pk list contains (1 . pk).
+  (def- drop-has-p ((drops (list (pair i64 i64))) (pk i64)) -> bool
+    (cond ((null drops) nil)
+          ((and (fx= (car (car drops)) 1) (fx= (cdr (car drops)) pk)) t)
+          (t (drop-has-p (cdr drops) pk))))
+
+  ;; True iff dropped-pk list contains (1 . pk) for every pk in pks.
+  (def- drops-have-p ((drops (list (pair i64 i64))) (pks (list i64))) -> bool
+    (cond ((null pks) t)
+          ((not (drop-has-p drops (car pks))) nil)
+          (t (drops-have-p drops (cdr pks)))))
+
+  ;; Group 8: regression for non-monotonic heap refusal on non-growing synced writes. Verifies:
+  ;; (a) exact pre-publish retained-copy charge (derived from fixture) and post-publish settlement;
+  ;; (b) monotonic derived threshold across same/shrink/grow (no hardcoded byte pins);
+  ;; (c) 6 queued unpublished rewrites stay within heap budget and scale monotonically with headroom;
+  ;; (d) local dropped-key collection (td=t), peer merge (td=nil), cold-cache preservation;
+  ;; (e) M1 full-DB/reopened delete & shrink and M2 error precedence (101/106/108) at zero headroom.
+  (def g-sync-heap-monotonic () -> bool
+    (let* ((cr (fx/c-call (fx/core-state)
+                 (wire/create-notes 1 (sg/DUR-MODE-FULL) (sg/DUR-CLASS-TERM) 501 "saltM001" 19)))
+           (gp (fx/c-call (car cr)
+                 (wire/request (pr/OP-SYNC-CREATE-GROUP) (sc/i64-list-to-mv (list 889 67108864)))))
+           (st0 (persist-sync (car gp) (fx/list-int (cdr gp) 1)))
+           (s50a "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+           (s50b "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+           (s200a (cat (cat s50a s50a) (cat s50a s50a)))
+           (s200b (cat (cat s50b s50b) (cat s50b s50b)))
+           (s195 (sub s200b 0 195))
+           (w1 (fx/c-call st0 (wire/timed-write (five-notes 1 1 s200a) 1000)))
+           (st1 (persist-sync (car w1) (fx/list-int (cdr w1) 0)))
+           (eng1 (ss/corestate-eng st1))
+           (w-same (five-notes 2 1 s200b))
+           (w-shrink (five-notes 2 1 s195))
+           (w-grow (five-notes 1 6 s200a))
+           (ret-same (pre-delta-of st1 w-same))
+           (ret-shrink (pre-delta-of st1 w-shrink))
+           (ret-grow (pre-delta-of st1 w-grow))
+           (cap-err (sc/status-from-eng (en/EngAdmitCapacityExceeded))))
+      (if (null eng1)
+        nil
+        (let* ((cap (sync-cap-of eng1))
+               (t-same (min-headroom-for st1 eng1 cap w-same 0 40000))
+               (t-shrink (min-headroom-for st1 eng1 cap w-shrink 0 40000))
+               (t-grow (min-headroom-for st1 eng1 cap w-grow 0 40000))
+               (q (lambda ((h i64)) -> i64
+                    (car (queue-rewrites (ss/core-state-with-eng st1
+                                           (en/eng-with-sync-bytes eng1 (fx- cap h)))
+                                         6 2000 s200b s200a ret-same 0 0))))
+               (base-q (fx- cap 120000))
+               (q6 (queue-rewrites (ss/core-state-with-eng st1 (en/eng-with-sync-bytes eng1 base-q))
+                                   6 2000 s200b s200a ret-same 0 0))
+               (st-q6 (cdr (cdr q6)))
+               (lsn-last (car (cdr q6)))
+               (p-first (persist-sync st-q6 (fx- lsn-last 5)))
+               (p-all (persist-range p-first (fx- lsn-last 4) lsn-last))
+               (wd (fx/c-call (ss/core-state-with-eng st1
+                                (en/eng-with-sync-bytes eng1 (fx- cap 32768)))
+                              (wire/timed-write w-same 2000)))
+               (pd (persist-sync (car wd) (fx/list-int (cdr wd) 0))))
+          (and (fx> ret-same 0) (fx> ret-shrink 0) (fx> ret-grow 0)
+               (fx< ret-shrink ret-same) (fx<= t-shrink t-same) (fx<= t-same t-grow)
+               (all-of (list 4827 8192 (fx- ret-same 1) ret-same (fx- t-same 1))
+                 (lambda ((h i64)) -> bool (rewrite-at-ok st1 eng1 cap h w-same cap-err 0 0)))
+               (all-of (list t-same (fx+ t-same 1) 32768)
+                 (lambda ((h i64)) -> bool (rewrite-at-ok st1 eng1 cap h w-same 0 ret-same 0)))
+               (all-of (list 4827 8192 ret-shrink (fx- t-shrink 1))
+                 (lambda ((h i64)) -> bool (rewrite-at-ok st1 eng1 cap h w-shrink cap-err 0 0)))
+               (all-of (list t-shrink t-same 32768)
+                 (lambda ((h i64)) -> bool (rewrite-at-ok st1 eng1 cap h w-shrink 0 ret-shrink -25)))
+               (all-of (list 4827 ret-same t-same (fx- t-grow 1))
+                 (lambda ((h i64)) -> bool (rewrite-at-ok st1 eng1 cap h w-grow cap-err 0 0)))
+               (all-of (list t-grow 32768)
+                 (lambda ((h i64)) -> bool
+                   (rewrite-at-ok st1 eng1 cap h w-grow 0 ret-grow 3840)))
+               (fx= (q (fx- t-same 1)) 0) (fx= (q 20000) 1) (fx= (q 40000) 2)
+               (fx= (q 80000) 4) (fx= (q 120000) 6)
+               (fx= (car q6) 6)
+               (fx= (sync-bytes-of st-q6) (fx+ base-q (fx* 6 ret-same)))
+               (fx= (sync-bytes-of p-first) (fx+ base-q (fx* 5 ret-same)))
+               (fx= (sync-bytes-of p-all) base-q)
+               (fx= (pr/msg-code (cdr wd)) 0)
+               (fx= (len (ss/corestate-last-dropped-pks pd)) 5)
+               (drops-have-p (ss/corestate-last-dropped-pks pd) (list 1 2 3 4 5))
+               (check-peer-merge-mono st1 s200b ret-same)
+               (check-cold-cache-preserve cap-err)
+               (check-full-db-delete-shrink cap-err)
+               (check-error-precedence st1 eng1 w-same s200a s200b)
+               (check-sparse-drain 8 229376) (check-sparse-drain 121 229376)
+               (check-move 203 17000 nil) (check-move 21 600 t) (check-replay-peak) (check-migrate-room)
+               (check-format-switch 6950428 424) (check-format-switch 6946428 500)))))))

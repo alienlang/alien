@@ -1,0 +1,137 @@
+;;; Shared synced-engine helpers for admit_test.aln group 9.
+(module admit_test_mods.admit_sync_kit
+  (import result :as res)
+  (import db_mobile.admit :as ad)
+  (import db_mobile.proto :as pr)
+  (import db_mobile.segment :as sg)
+  (import db_mobile.engine :as en)
+  (import db_mobile.step_codec :as sc)
+  (import db_mobile.step_state :as ss)
+  (import db_mobile.step_core :as core)
+  (import step_cases.fixtures :as fx)
+  (import step_cases.wire :as wire)
+  (export five-notes persist-sync persist-range sync-bytes-of sync-cap-of heap-within-budget-p min-headroom-for pre-delta-of rep-str put-big-rows big-col-mv big-create-budget big-create drain-rows rows-of or-bad wide-table-mv wide-db)
+
+  ;; Build five consecutive note writes with identical title text.
+  (def five-notes ((op i64) (pk i64) (title str)) -> (vec pr/Mv)
+    (let ((row (lambda ((off i64)) -> pr/Mv
+                 (pr/MvList (vec (pr/MvInt op) (pr/MvInt 1)
+                                 (wire/note-row-mv (fx+ pk off) title 1))))))
+      (vec (row 0) (row 1) (row 2) (row 3) (row 4))))
+
+  ;; Persist and flush any staged frame (lsn > 0) against CoreState.
+  (def persist-sync ((st core/CoreState) (lsn i64)) -> core/CoreState
+    (if (fx<= lsn 0) st (fx/flush fx/c-call st lsn)))
+
+  ;; Persist and flush LSNs lo..hi in ascending order against CoreState.
+  (def persist-range ((st core/CoreState) (lo i64) (hi i64)) -> core/CoreState
+    (if (fx> lo hi) st (persist-range (persist-sync st lo) (fx+ lo 1) hi)))
+
+  ;; Return HeapLedger.sync-bytes from CoreState, or -1 if uninitialized.
+  (def sync-bytes-of ((st core/CoreState)) -> i64
+    (let ((e (ss/corestate-eng st)))
+      (if (null e) -1 (ad/heapledger-sync-bytes (en/engine-heap-ledger e)))))
+
+  ;; Return usable non-sync sync-heap cap for eng: (budget - gc-headroom) - used-non-sync.
+  (def sync-cap-of ((eng en/Engine)) -> i64
+    (let* ((hl (en/engine-heap-ledger eng))
+           (non-sync (fx+ (fx+ (ad/heapledger-live-bytes hl) (ad/heapledger-retained-snap-bytes hl))
+                          (fx+ (ad/heapledger-shard-peak-bytes hl)
+                               (fx+ (ad/heapledger-query-transient-bytes hl)
+                                    (ad/heapledger-exchange-bytes hl))))))
+      (fx- (fx- (ad/heapledger-budget hl) (ad/heapledger-gc-headroom hl)) non-sync)))
+
+  ;; True iff CoreState's engine heap ledger fits within budget - gc-headroom.
+  (def heap-within-budget-p ((st core/CoreState)) -> bool
+    (let ((e (ss/corestate-eng st)))
+      (if (null e) nil
+        (let ((hl (en/engine-heap-ledger e)))
+          (fx<= (ad/heap-used hl) (fx- (ad/heapledger-budget hl) (ad/heapledger-gc-headroom hl)))))))
+
+  ;; Binary search minimum headroom h in [lo, hi] where rows is accepted (status 0).
+  (def min-headroom-for ((st core/CoreState) (eng en/Engine) (cap i64) (rows (vec pr/Mv))
+                          (lo i64) (hi i64)) -> i64
+    (if (fx>= lo hi) lo
+      (let* ((mid (fx+ lo (fx/ (fx- hi lo) 2)))
+             (st-t (ss/core-state-with-eng st (en/eng-with-sync-bytes eng (fx- cap mid))))
+             (code (pr/msg-code (cdr (fx/c-call st-t (wire/timed-write rows 2000))))))
+        (if (fx= code 0)
+          (min-headroom-for st eng cap rows lo mid)
+          (min-headroom-for st eng cap rows (fx+ mid 1) hi)))))
+
+  ;; Derive pre-publish sync-bytes delta of rows on st with abundant headroom.
+  (def pre-delta-of ((st core/CoreState) (rows (vec pr/Mv))) -> i64
+    (let* ((base (sync-bytes-of st))
+           (w (fx/c-call st (wire/timed-write rows 2000))))
+      (if (fx= (pr/msg-code (cdr w)) 0) (fx- (sync-bytes-of (car w)) base) -1)))
+
+  ;; Repeat string s n times.
+  (def rep-str ((s str) (n i64) (acc str)) -> str
+    (if (fx<= n 0) acc (rep-str s (fx- n 1) (cat acc s))))
+
+  ;; Insert n consecutive 4000-byte notes starting at pk, persisting each and concatenating log bytes.
+  (def put-big-rows ((st core/CoreState) (pk i64) (n i64) (val str) (pt i64) (log-acc str))
+      -> (pair core/CoreState str)
+    (if (fx<= n 0) (cons st log-acc)
+      (let* ((w (fx/c-call st (wire/timed-write (vec (wire/note-insert pk val 1)) pt)))
+             (st1 (persist-sync (car w) (fx/list-int (cdr w) 0))))
+        (put-big-rows st1 (fx+ pk 1) (fx- n 1) val (fx+ pt 1)
+                      (cat log-acc (fx/list-bytes (cdr w) 1))))))
+
+  ;; Build a column descriptor Mv for a synced table with max text length mb.
+  (def big-col-mv ((cid i64) (nm str) (tt i64) (nul bool) (mb i64)) -> pr/Mv
+    (pr/MvList (vec (pr/MvInt cid) (pr/MvStr nm) (pr/MvInt tt) (pr/MvBool nul)
+                    (pr/MvBool (fx> mb 0)) (pr/MvInt mb) (pr/MvBool nil) (pr/MvInt 0) (pr/MvInt 0))))
+
+  ;; Create a 1-table synced DB (gran: 1=cell, 2=row) with configurable heap budget and headroom (4096B titles).
+  (def big-create-budget ((gran i64) (budget i64) (gch i64) (salt str)) -> wire/Request
+    (let ((cols (vec (big-col-mv 1 "id" 0 nil 0) (big-col-mv 2 "title" 3 nil 4096)
+                     (big-col-mv 3 "score" 0 t 0))))
+      (wire/request (pr/OP-CREATE)
+        (pr/MvList (vec (pr/MvList (vec (pr/MvList (vec (pr/MvInt 1) (pr/MvStr "notes") (pr/MvInt 1)
+                                                        (pr/MvStr "id") (pr/MvInt gran) (pr/MvInt 0)
+                                                        (pr/MvList cols)))))
+                        (pr/MvInt 1) (pr/MvInt (sg/DUR-MODE-FULL)) (pr/MvInt (sg/DUR-CLASS-TERM))
+                        (pr/MvInt budget) (pr/MvInt gch) (pr/MvInt 509)
+                        (pr/MvBytes salt) (pr/MvInt 41))))))
+
+  ;; Create a 1-table cell-synced DB allowing 4096-byte titles (for a 2-block ADMS v2 segment).
+  (def big-create () -> wire/Request (big-create-budget 1 16777216 1048576 "saltC009"))
+
+  ;; Delete keys pk..hi of table tid one at a time, passing over keys that were never written.
+  (def drain-rows ((st core/CoreState) (tid i64) (pk i64) (hi i64)) -> core/CoreState
+    (if (fx> pk hi) st
+      (let ((w (fx/c-call st (wire/timed-write (vec (sc/i64-list-to-mv (list 4 tid pk))) 3000))))
+        (drain-rows (if (fx= (pr/msg-code (cdr w)) 0) (persist-sync (car w) (fx/list-int (cdr w) 0)) st)
+                    tid (fx+ pk 1) hi))))
+
+  ;; Published rows of table tid, or -1 without an engine.
+  (def rows-of ((st core/CoreState) (tid i64)) -> i64
+    (let ((e (ss/corestate-eng st)))
+      (if (null e) -1 (en/tablesnap-row-count (get (en/dbsnap-tables (en/engine-pub-snap e)) tid)))))
+
+  ;; An engine result for one with another error type.
+  (def (or-bad a e) ((r (res/Result a e))) -> (res/Result a en/EngErr)
+    (match r ((res/Ok x) (res/Ok x)) ((res/Err _) (res/Err (en/EngBadArg)))))
+
+  ;; Column descriptors 2..n of a wide table: a text column of at most mb bytes, then nullable integers.
+  (def- wide-cols ((i i64) (n i64) (mb i64) (cols (!vec pr/Mv))) -> (vec pr/Mv)
+    (if (fx> i n) cols
+      (wide-cols (fx+ i 1) n mb
+                 (vec-set cols (fx- i 1) (big-col-mv i (cat "c" (str i)) (if (fx= i 2) 3 0) t (if (fx= i 2) mb 0))))))
+
+  ;; Table tid with n columns, all nullable but the key; gran 0 is local and 1 is cell-synced.
+  (def wide-table-mv ((tid i64) (gran i64) (n i64) (mb i64)) -> pr/Mv
+    (pr/MvList (vec (pr/MvInt tid) (pr/MvStr (cat "t" (str tid))) (pr/MvInt 1) (pr/MvStr "id") (pr/MvInt gran)
+                    (pr/MvInt 0) (pr/MvList (wide-cols 2 n mb (vec-make n (big-col-mv 1 "id" 0 nil 0)))))))
+
+  ;; Create message of a database in a sync group with these tables, and its files' bytes so far (genesis . log).
+  (def wide-db ((tables (vec pr/Mv)) (budget i64)) -> (pair core/CoreState (pair str str))
+    (let* ((cr (fx/c-call (fx/core-state)
+                 (wire/request (pr/OP-CREATE)
+                   (pr/MvList (vec (pr/MvList tables) (pr/MvInt 1) (pr/MvInt (sg/DUR-MODE-FULL))
+                                   (pr/MvInt (sg/DUR-CLASS-TERM)) (pr/MvInt budget) (pr/MvInt (fx/ budget 12))
+                                   (pr/MvInt 777) (pr/MvBytes "saltW001") (pr/MvInt 42))))))
+           (gp (fx/c-call (car cr) (wire/request (pr/OP-SYNC-JOIN) (sc/i64-list-to-mv (list 889 67108864))))))
+      (cons (persist-sync (car gp) (fx/list-int (cdr gp) 1))
+            (cons (fx/list-bytes (cdr cr) 0) (cat (fx/list-bytes (cdr cr) 1) (fx/list-bytes (cdr gp) 2)))))))
