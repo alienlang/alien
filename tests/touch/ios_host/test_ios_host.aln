@@ -33,7 +33,6 @@
 (def- command ((argv (list str))) -> str !exec
   (let ((r (sh/exec-cmd argv ""))) (if (= (at r 0) 0) (at r 1) (error (cat (car argv) " failed: " (at r 1) (at r 2))))))
 (def- alien ((args (list str))) -> str !exec (command (append (list "timeout" "120" "build/alien") args)))
-;; The compiler for the host's own files.
 (def- base ((path str)) -> str (let ((i (s/index-of path "/"))) (if (or (null i) (< i 0)) path (base (sub path (+ i 1) (len path))))))
 
 ;; ---- Build ----
