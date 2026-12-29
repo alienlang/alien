@@ -315,6 +315,13 @@ every change.
 - **An update or a delete can fail to reach the files.** The table is stored in chunks of 2,048 rows. When a change makes
   a chunk shorter and another chunk follows it in the same stripe, the flush fails with `non-canonical chunk grid`. A
   stripe that is stored as one chunk isn't affected, nor are changes that only append.
+- **Give it a snapshot without a cached column segment** (`st/db-ensure-col-segment`), also for a restart. With one, a
+  start has written wrong values, and after a restart even a change that only appends can fail. A write that changes the
+  table in AlienDB drops the segment.
+- **The key column has to be the row's own key.** Only a table whose key column is an integer that equals the row's own
+  key in AlienDB (`dbrow-pk`) in every row is free of the following. With any other key an insert, an update or a delete
+  can lose, double or keep a row, or remove a different one, and push and flush can still answer `ok`. The number of rows
+  can be right all the same.
 - **Later answers can hide it.** Depending on `flush-every`, a later push or flush returns `ok`, or even a new version,
   without the failed change. So neither an `ok` nor a higher version proves that the table is complete: a push or a flush
   that has returned an error counts.
@@ -322,10 +329,14 @@ every change.
   directory is refused as "behind". A change to another table of the database is enough for that. While the number is
   still 0, the start succeeds but writes nothing, so a change that failed before is still missing.
 
-**What to do after an error:** start the table from the current snapshot of the database in a new, empty directory, and
-let the readers use that one. This wrote all rows in every case that was tried. A start in the old directory can succeed
-and write nothing, because it takes an equal transaction number for equal rows. To check a directory, read a changed row from it: the version
-and the transaction number can be the same in a complete and an incomplete one.
+**What to do after an error:** start the table from the current snapshot of the database in a new, empty directory. A
+start in the old directory can succeed and write nothing, because it takes an equal transaction number for equal rows.
+Before readers change over, open the written table again and compare all rows and values with the same snapshot, in any
+order, and their number. The version, the transaction number and the count alone can be the same in a complete and an
+incomplete table. For a table of AlienMVC, compare with the rows after its projection, which leaves some owners and fields
+out. **With a key column that isn't the row's own key,** don't send changes to the table at all: start it anew in a new
+directory after each batch of changes. AlienDB stays the source of truth. It can also hold rows that such a start refuses,
+with a key that is null or there twice.
 
 ## 6. Further Reading
 
