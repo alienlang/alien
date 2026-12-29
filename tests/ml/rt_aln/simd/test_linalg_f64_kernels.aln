@@ -1,0 +1,1090 @@
+;;; Compiled C-ABI suite (discovered by tests/ml/run_ml_tests.aln rt_aln).
+;;; Linux x86-64 parity at -O1, -O2 and -Os, with guard pages and f64 oracles.
+;;; Set ALIEN_F64_LINALG_BENCH=1 to opt in to the GFLOP/s rates.
+;;; Every compiler and linker child is bounded by sh/exec-timeout 60.
+
+(import cpu.thread_pool :as tp)
+(import ml.cabi_harness :as ch)
+(import sh :as sh)
+(import str :as s)
+
+(extern-c c-open "dlopen" ((path c-str) (flags i32)) -> c-ptr)
+(extern-c c-sym "dlsym" ((h c-ptr) (name c-str)) -> c-ptr)
+(extern-c c-close "dlclose" ((h c-ptr)) -> i32)
+(extern-c c-mmap "mmap" ((p c-ptr) (n u64) (prot i32) (flags i32) (fd i32) (off i64)) -> c-ptr)
+(extern-c c-sysconf "sysconf" ((key i32)) -> i64)
+(extern-c c-mprotect "mprotect" ((p c-ptr) (n u64) (prot i32)) -> i32)
+(extern-c c-munmap "munmap" ((p c-ptr) (n u64)) -> i32)
+(extern-c c-clear-fp "feclearexcept" ((flags i32)) -> i32)
+(extern-c c-test-fp "fetestexcept" ((flags i32)) -> i32)
+(extern-c c-malloc "malloc" ((n u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
+
+;; Stops the test with the failing property.
+(def- must! ((ok bool) (label str)) -> i64
+  (if ok 0 (error (cat "linalg_f64_kernels: " label))))
+
+;; Resolves one exported kernel from the verified production object.
+(def- entry ((lib i64) (name str)) -> i64 !ffi
+  (let ((p (c-sym lib name)))
+    (must! (not (= p 0)) (cat "missing symbol " name))
+    p))
+
+;; Calls the kernels by index: reflector, triangular solve, MGS, rank-1, overlap.
+;; Integer ABI words plus an f32 payload at the float slots, so validation can pass
+;; synthetic wrapped addresses without dereferencing them. Success is always 0.
+(def- invoke ((api (vec i64)) (op i64) (a (vec int))) -> i64 !ffi
+  (let ((f (at api op)))
+    (cond
+      ((fx= op 0)
+       (call-c-fn (c-fn (i64 i64 i64 i64 i64 i64 i64 i64 i64 f32) -> i64) f
+         (at a 0) (at a 1) (at a 2) (at a 3) (at a 4) (at a 5) (at a 6) (at a 7) (at a 8)
+         (f32-bits->f64 (at a 9))))
+      ((fx= op 1)
+       (call-c-fn (c-fn (i64 i64 i64 i64 i64 i64 i64 i64) -> i64) f
+         (at a 0) (at a 1) (at a 2) (at a 3) (at a 4) (at a 5) (at a 6) (at a 7)))
+      ((fx= op 2)
+       (call-c-fn (c-fn (i64 i64 i64 i64 i64 i64 i64) -> i64) f
+         (at a 0) (at a 1) (at a 2) (at a 3) (at a 4) (at a 5) (at a 6)))
+      ((fx= op 3)
+       (call-c-fn (c-fn (i64 i64 i64 i64 i64 f32 i64 i64 i64 i64) -> i64) f
+         (at a 0) (at a 1) (at a 2) (at a 3) (at a 4) (f32-bits->f64 (at a 5))
+         (at a 6) (at a 7) (at a 8) (at a 9)))
+      (t (call-c-fn (c-fn (i64 i64 i64 i64) -> i64) f (at a 0) (at a 1) (at a 2) (at a 3))))))
+
+;; Visits indices [i, n) for effects only.
+(def- each ((i i64) (n i64) (f (fn (i64) i64 !ffi))) -> i64 !ffi
+  (if (fx>= i n) 0 (progn (funcall f i) (each (fx+ i 1) n f))))
+
+;; Visits the fixture list without discarding a mapped result.
+(def- (each-case a) ((xs (list a)) (f (fn (a) i64 !ffi))) -> i64 !ffi
+  (if (null xs) 0 (progn (funcall f (car xs)) (each-case (cdr xs) f))))
+
+;; Provides one guard page on each side of the storage. Align the logical span
+;; to the right guard for overrun probes, or to the left for underrun probes.
+(def- with-buffers ((pg i64) (right bool) (sizes (list i64)) (ps (vec i64)) (f (fn ((vec i64)) i64 !ffi)))
+    -> i64 (!ffi !try)
+  (if (null sizes) (funcall f ps)
+    (let* ((n (car sizes)) (bytes (fx* 4 (if (= n 0) 1 n))) (span (fx* pg (fx/ (fx+ bytes (fx- pg 1)) pg)))
+           (total (fx+ span (fx* 2 pg))) (base (c-mmap 0 total 0 34 -1 0)))
+      (must! (not (= base -1)) "mmap")
+      (unwind-protect
+        (let ((data (ffi-ptr-add base pg)))
+          (must! (= (c-mprotect data span 3) 0) "mprotect(PROT_READ | PROT_WRITE)")
+          (with-buffers pg right (cdr sizes)
+            (vec-push ps (ffi-ptr-add data (if right (fx- span bytes) 0))) f))
+        (must! (= (c-munmap base total) 0) "munmap")))))
+
+;; Allocates exactly n bytes (or one byte for an empty buffer) beside the guard fixtures.
+(def- buf ((n i64)) -> i64 !ffi
+  (let ((p (c-malloc (if (fx< n 1) 1 n))))
+    (must! (not (= p 0)) "out of memory")
+    p))
+
+;; Stores a word without ever converting a NaN through a floating-point register.
+(def- word! ((p i64) (i i64) (bits i64)) -> i64 !ffi
+  (ffi-write-i32 p (fx* i 4) (if (fx> bits 2147483647) (fx- bits 4294967296) bits))
+  0)
+
+;; Reads the exact f32 bit pattern or widens a finite float for reference arithmetic.
+(def- bits-at ((p i64) (i i64)) -> i64 !ffi (ffi-read-u32 p (fx* i 4)))
+;; Widens a float for the independent f64 reference.
+(def- f32-at ((p i64) (i i64)) -> f64 !ffi (ffi-read-f32 p (fx* i 4)))
+
+;; Generates signed, nonconstant values with a different phase for each operand.
+(def- fixture! ((p i64) (n i64) (seed i64)) -> i64 !ffi
+  (each 0 n (lambda ((i i64)) -> i64
+    (ffi-write-f32 p (fx* i 4) (f64/ (f64 (fx- (fxmod (fx+ (fx* i 37) seed) 251) 125)) 127.0))
+    0)))
+
+;; Rejects unordered differences instead of silently ignoring a NaN in the output.
+(def- worst-gap ((prior f64) (got f64) (want f64)) -> f64
+  (let ((e (f64- got want)))
+    (if (and (f64= e e) (f64= prior prior))
+      (let ((mag (if (f64< e 0.0) (f64- 0.0 e) e))) (if (f64> mag prior) mag prior))
+      (f64/ 1.0 0.0))))
+
+;; Checks every element and stops with the worst absolute error for this operation.
+(def- compare! ((p i64) (i i64) (n i64) (ref (fn (i64) f64 !ffi)) (err f64) (name str)) -> i64 !ffi
+  (if (fx>= i n) (must! (f64< err 1.0e-5) (cat name " absolute gap=" (str err)))
+    (compare! p (fx+ i 1) n ref (worst-gap err (f32-at p i) (funcall ref i)) name)))
+
+;; Dot of m elements: a[i] against b at element step, in f64.
+(def- ddot-s ((a i64) (b i64) (step i64) (i i64) (n i64) (acc f64)) -> f64 !ffi
+  (if (fx>= i n) acc
+    (ddot-s a b step (fx+ i 1) n
+      (f64+ acc (f64* (f32-at a i) (f32-at (ffi-ptr-add b (fx* (fx* i step) 4)) 0))))))
+
+;; ---- Reflector accuracy ----
+
+;; Runs one reflector, checking A, the w scratch and every padding lane against f64.
+(def- hh-case! ((api (vec i64)) (pg i64) (m i64) (n i64) (pad i64) (tau f64)) -> i64 (!ffi !try)
+  (let* ((lda (fx+ n pad)) (span (fx* m lda)) (tau-bits (f64->f32-bits tau))
+         (a0 (buf (fx* (if (= span 0) 1 span) 4))))
+    (with-buffers pg t (list span m n) (vec)
+      (lambda ((ps (vec i64))) -> i64
+        (let ((a (at ps 0)) (v (at ps 1)) (w (at ps 2)))
+          (fixture! a span 11)
+          (fixture! v m 503)
+          (ffi-memset w 165 (fx* 4 n))
+          (ffi-memcpy a0 a (fx* 4 span))
+          (must! (= (invoke api 0 (vec a span m n lda v m w n tau-bits)) 0) "reflector rc")
+          (compare! a 0 span (lambda ((idx i64)) -> f64
+            (let* ((i (fx/ idx lda)) (j (fxmod idx lda)))
+              (if (fx>= j n) (f32-at a0 idx)
+                (f64- (f32-at a0 idx)
+                      (f64* tau (f64* (f32-at v i)
+                        (ddot-s v (ffi-ptr-add a0 (fx* j 4)) lda 0 m 0.0))))))) 0.0 "reflector A")
+          (if (and (fx> m 0) (fx> n 0))
+            (compare! w 0 n (lambda ((j i64)) -> f64
+              (ddot-s v (ffi-ptr-add a0 (fx* j 4)) lda 0 m 0.0)) 0.0 "reflector w")
+            0))))
+    (c-free a0) 0))
+
+;; ---- Triangular solve accuracy ----
+
+;; Runs one unit lower triangular solve in place, checking all of X against f64 substitution.
+(def- trsm-case! ((api (vec i64)) (pg i64) (m i64) (n i64) (pad i64)) -> i64 (!ffi !try)
+  (let* ((ldl (fx+ m pad)) (ldx (fx+ n pad)) (ls (fx* m ldl)) (xs (fx* m ldx))
+         (ref (buf (fx* (if (= xs 0) 1 xs) 8))))
+    (with-buffers pg t (list ls xs) (vec)
+      (lambda ((ps (vec i64))) -> i64
+        (let ((l (at ps 0)) (x (at ps 1)))
+          (ffi-memset l 0 (fx* 4 ls))
+          (each 0 ls (lambda ((idx i64)) -> i64
+            (let ((i (fx/ idx ldl)) (j (fxmod idx ldl)))
+              (word! l idx (cond ((fx< j i) (f64->f32-bits (f64/ (f64 (fx- (fxmod (fx+ idx 7) 21) 10)) 64.0)))
+                                 ((fx= j i) 1065353216)
+                                 (t 0))))
+            0))
+          (fixture! x xs 707)
+          (each 0 xs (lambda ((idx i64)) -> i64 (ffi-write-f64 ref (fx* idx 8) (f32-at x idx)) 0))
+          (each 0 m (lambda ((i i64)) -> i64
+            (each 0 n (lambda ((j i64)) -> i64
+              (each 0 i (lambda ((k i64)) -> i64
+                (ffi-write-f64 ref (fx* (fx+ (fx* i ldx) j) 8)
+                  (f64- (ffi-read-f64 ref (fx* (fx+ (fx* i ldx) j) 8))
+                        (f64* (f32-at l (fx+ (fx* i ldl) k))
+                              (ffi-read-f64 ref (fx* (fx+ (fx* k ldx) j) 8)))))
+                0))
+              0))
+            0))
+          (must! (= (invoke api 1 (vec l ls x xs ldl ldx m n)) 0) "triangular rc")
+          (compare! x 0 xs (lambda ((idx i64)) -> f64 (ffi-read-f64 ref (fx* idx 8))) 0.0 "triangular X"))))
+    (c-free ref) 0))
+
+;; ---- MGS accuracy ----
+
+;; Runs one projection step, checking x against sequential f64 dots.
+(def- mgs-case! ((api (vec i64)) (pg i64) (k i64) (d i64) (pad i64)) -> i64 (!ffi !try)
+  (let* ((ldq (fx+ d pad)) (qs (fx* k ldq)) (xr (buf (fx* (fx+ d 1) 8))))
+    (with-buffers pg t (list qs d) (vec)
+      (lambda ((ps (vec i64))) -> i64
+        (let ((q (at ps 0)) (x (at ps 1)))
+          (fixture! q qs 201)
+          (fixture! x d 409)
+          (each 0 d (lambda ((j i64)) -> i64 (ffi-write-f64 xr (fx* j 8) (f32-at x j)) 0))
+          (each 0 k (lambda ((r i64)) -> i64
+            (let ((row (fx* r ldq)))
+              (ffi-write-f64 xr (fx* d 8) 0.0)
+              (each 0 d (lambda ((j i64)) -> i64
+                (ffi-write-f64 xr (fx* d 8)
+                  (f64+ (ffi-read-f64 xr (fx* d 8))
+                        (f64* (f32-at q (fx+ row j)) (ffi-read-f64 xr (fx* j 8)))))
+                0))
+              (each 0 d (lambda ((j i64)) -> i64
+                ;; The API stores x as f32 between rows, so the oracle rounds the
+                ;; working copy the same way (coef and dot stay in f64).
+                (ffi-write-f64 xr (fx* j 8)
+                  (f32-bits->f64 (f64->f32-bits
+                    (f64- (ffi-read-f64 xr (fx* j 8))
+                          (f64* (ffi-read-f64 xr (fx* d 8)) (f32-at q (fx+ row j)))))))
+                0)))
+            0))
+          (must! (= (invoke api 2 (vec q qs x d ldq k d)) 0) "MGS rc")
+          (compare! x 0 d (lambda ((j i64)) -> f64 (ffi-read-f64 xr (fx* j 8))) 0.0 "MGS x"))))
+    (c-free xr) 0))
+
+;; ---- Rank-1 accuracy ----
+
+;; Runs one rank-1 update, checking A against an f64 outer product (zero rows included).
+(def- ger-case! ((api (vec i64)) (pg i64) (m i64) (n i64) (pad i64) (alpha f64)) -> i64 (!ffi !try)
+  (let* ((lda (fx+ n pad)) (span (fx* m lda)) (alpha-bits (f64->f32-bits alpha))
+         (a0 (buf (fx* (if (= span 0) 1 span) 4))))
+    (with-buffers pg t (list span m n) (vec)
+      (lambda ((ps (vec i64))) -> i64
+        (let ((a (at ps 0)) (x (at ps 1)) (y (at ps 2)))
+          (fixture! a span 31)
+          (fixture! x m 61)
+          (fixture! y n 83)
+          (if (fx> m 3) (word! x 3 0) 0)
+          (if (fx> m 7) (word! x 7 2147483648) 0)
+          (ffi-memcpy a0 a (fx* 4 span))
+          (must! (= (invoke api 3 (vec a span lda m n alpha-bits x m y n)) 0) "rank-1 rc")
+          (compare! a 0 span (lambda ((idx i64)) -> f64
+            (let* ((i (fx/ idx lda)) (j (fxmod idx lda)))
+              (if (fx>= j n) (f32-at a0 idx)
+                (f64+ (f32-at a0 idx)
+                      (f64* alpha (f64* (f32-at x i) (f32-at y j))))))) 0.0 "rank-1 A"))))
+    (c-free a0) 0))
+
+;; A failing call must return -1, including when it advertises empty work.
+(def- reject! ((api (vec i64)) (op i64) (a (vec int)) (i i64) (bad int)) -> i64 !ffi
+  (must! (= (invoke api op (vec-set a i bad)) -1) (cat "reject op=" (str op) " arg=" (str i) " val=" (str bad))))
+
+;; Validates every pointer, capacity, dimension and stride, before empty work.
+(def- validate-args! ((api (vec i64)) (op i64) (a (vec int)) (ptrs (list i64)) (dims (list i64)) (work i64)) -> i64 !ffi
+  (let ((empty (vec-set a work 0)))
+    (must! (= (invoke api op empty) 0) "valid empty work")
+    (each-case ptrs (lambda ((i i64)) -> i64
+      (let ((cap (fx+ i 1)))
+        (reject! api op a i 0) (reject! api op empty i 0)
+        (reject! api op a cap -1) (reject! api op empty cap -1)
+        (reject! api op a cap (- (at a cap) 1))
+        (reject! api op empty cap 4611686018427387904)
+        (reject! api op empty i -4))))
+    (each-case dims (lambda ((i i64)) -> i64
+      (reject! api op a i -1) (reject! api op a i 1073741825)
+      (if (= i work) 0 (progn (reject! api op empty i -1) (reject! api op empty i 1073741825)))))
+    (each-case (cdr ptrs) (lambda ((i i64)) -> i64
+      (reject! api op a i (at a 0))
+      (reject! api op a i (ffi-ptr-add (at a 0) 4))))))
+
+;; Validates every kernel with live buffers and synthetic spans.
+(def- validation! ((api (vec i64)) (pg i64)) -> i64 (!ffi !try)
+  (with-buffers pg t '(64 64 64 64 64 64) (vec)
+    (lambda ((ps (vec i64))) -> i64
+      (let* ((a (at ps 0)) (v (at ps 1)) (w (at ps 2)) (l (at ps 3)) (x (at ps 4)) (q (at ps 5))
+             ;; Baselines use disjoint guard pages and exact capacities, so every reject
+             ;; below varies exactly one argument: no check can mask (or replace) another.
+             (hh (vec a 23 4 5 6 v 4 w 5 1077936128))
+             (tr (vec l 16 x 24 4 6 4 6))
+             (mg (vec q 50 x 16 17 3 16))
+             (ge (vec a 23 6 4 5 1077936128 v 4 w 5)))
+        (ffi-memset a 165 256)
+        (validate-args! api 0 hh '(0 5 7) '(2 3 4) 2)
+        (reject! api 0 hh 4 4) (reject! api 0 hh 4 0)
+        (validate-args! api 1 tr '(0 2) '(4 5 6 7) 6)
+        (reject! api 1 tr 4 3) (reject! api 1 tr 5 5)
+        (validate-args! api 2 mg '(0 2) '(4 5 6) 5)
+        (reject! api 2 mg 4 15)
+        (validate-args! api 3 ge '(0 6 8) '(2 3 4) 3)
+        (reject! api 3 ge 2 4)
+        (must! (= (invoke api 0 (vec a 64 1073741824 5 6 v 4 w 5 1077936128)) -1)
+          "2^30 reflector rows need capacity")))))
+
+;; Exercises unsigned ordering, containment, touching endpoints, wrap and null.
+(def- overlap! ((api (vec i64))) -> i64 !ffi
+  (each-case '((100 8 108 1 0) (100 8 107 1 1) (101 1 100 8 1) (100 8 100 8 1) (108 1 100 8 0)
+               (0 0 100 8 0) (100 8 104 0 0) (0 1 100 8 -1) (100 8 0 1 -1)
+               (-8 7 -2 1 1) (-8 7 4 8 0) (4 8 -8 7 0) (9223372036854775806 4 9223372036854775807 1 1)
+               (-4 4 100 8 -1) (0 0 -4 4 -1))
+    (lambda ((case (list int))) -> i64
+      (let ((a (vec (nth 0 case) (nth 1 case) (nth 2 case) (nth 3 case))))
+        (must! (= (invoke api 4 a) (nth 4 case)) (cat "overlap " (str case)))))))
+
+;; Clears Linux x86-64 FE_ALL_EXCEPT before a kernel call.
+(def- clear-fp! () -> i64 !ffi (must! (= (c-clear-fp 61) 0) "feclearexcept"))
+
+;; Reads flags immediately after the call; the integer ABI does not inspect any floats.
+(def- fp-clean! ((got i64) (label str)) -> i64 !ffi
+  (let ((flags (c-test-fp 13))) ; FE_INVALID | FE_DIVBYZERO | FE_OVERFLOW
+    (must! (= got 0) (cat label " rc"))
+    (must! (= flags 0) (cat label " unexpected FP flags: " (str flags)))))
+
+;; A zero row never poisons finite entries, and inactive lanes never raise flags.
+(def- special! ((api (vec i64)) (pg i64)) -> i64 (!ffi !try)
+  (with-buffers pg t '(2 17 34) (vec)
+    (lambda ((ps (vec i64))) -> i64
+      (let ((x (at ps 0)) (y (at ps 1)) (a (at ps 2)))
+        (each 0 17 (lambda ((j i64)) -> i64 (ffi-write-f32 y (fx* j 4) 1.0) 0))
+        (each 0 34 (lambda ((j i64)) -> i64 (ffi-write-f32 a (fx* j 4) 3.0) 0))
+        (word! x 0 0)                 ;; x[0] = +0.0
+        (word! x 1 1073741824)        ;; x[1] = 2.0
+        (word! y 0 2139095040)        ;; y[0] = +Inf
+        (clear-fp!)
+        (fp-clean! (invoke api 3 (vec a 34 17 2 17 1065353216 x 2 y 17)) "zero rank-1 row with Inf y")
+        (each 0 17 (lambda ((j i64)) -> i64 (must! (= (bits-at a j) 1077936128) "zero row wrote onto the row")))
+        (each 1 17 (lambda ((j i64)) -> i64 (must! (= (bits-at a (fx+ 17 j)) (f64->f32-bits 5.0)) "rank-1 row value")))
+        (must! (= (bits-at a 17) 2139095040) "rank-1 Inf column")
+        (clear-fp!))))
+  (with-buffers pg t '(17 17 17) (vec)
+    (lambda ((ps (vec i64))) -> i64
+      (let ((a (at ps 0)) (x (at ps 1)) (y (at ps 2)))
+        (each 0 17 (lambda ((j i64)) -> i64
+          (ffi-write-f32 x (fx* j 4) 2.0) (ffi-write-f32 y (fx* j 4) 1.0) (ffi-write-f32 a (fx* j 4) 0.0) 0))
+        (clear-fp!)
+        (fp-clean! (invoke api 3 (vec a 17 17 1 17 2139095040 x 17 y 17)) "Inf alpha rank-1")
+        (each 0 17 (lambda ((j i64)) -> i64 (must! (= (bits-at a j) 2139095040) "Inf alpha bits")))
+        (clear-fp!))))
+  (with-buffers pg t '(34 34) (vec)
+    (lambda ((ps (vec i64))) -> i64
+      (let ((l (at ps 0)) (x (at ps 1)))
+        (ffi-memset l 0 136)
+        (word! l 0 1065353216)        ;; L[0,0] = 1
+        (word! l 18 1065353216)       ;; L[1,1] = 1
+        (word! l 17 2139095040)       ;; L[1,0] = +Inf
+        (each 0 34 (lambda ((j i64)) -> i64 (ffi-write-f32 x (fx* j 4) 2.0) 0))
+        (clear-fp!)
+        (fp-clean! (invoke api 1 (vec l 34 x 34 17 17 2 17)) "Inf lower triangular")
+        (each 0 17 (lambda ((j i64)) -> i64 (must! (= (bits-at x j) 1073741824) "triangular row 0")))
+        (each 0 17 (lambda ((j i64)) -> i64 (must! (= (bits-at x (fx+ 17 j)) 4286578688) "triangular -Inf row")))
+        (clear-fp!))))
+  (with-buffers pg t '(17 17) (vec)
+    (lambda ((ps (vec i64))) -> i64
+      (let ((q (at ps 0)) (x (at ps 1)))
+        (each 0 17 (lambda ((j i64)) -> i64 (ffi-write-f32 q (fx* j 4) 1.0) (ffi-write-f32 x (fx* j 4) 1.0e30) 0))
+        (clear-fp!)
+        (fp-clean! (invoke api 2 (vec q 17 x 17 17 1 17)) "large finite MGS")
+        (must! (f64< (f32-at x 0) 0.0) "MGS projected sign")
+        (clear-fp!))))
+  (with-buffers pg t '(34 2 17) (vec)
+    (lambda ((ps (vec i64))) -> i64
+      (let ((a (at ps 0)) (v (at ps 1)) (w (at ps 2)))
+        (each 0 34 (lambda ((j i64)) -> i64 (ffi-write-f32 a (fx* j 4) 1.0) 0))
+        (word! v 0 1065353216) (word! v 1 1073741824)
+        (clear-fp!)
+        (fp-clean! (invoke api 0 (vec a 34 2 17 17 v 2 w 17 2139095040)) "Inf tau reflector")
+        (each 0 34 (lambda ((j i64)) -> i64 (must! (= (bits-at a j) 4286578688) "reflector -Inf")))
+        (each 0 17 (lambda ((j i64)) -> i64 (must! (= (bits-at w j) 1077936128) "reflector w")))
+        (clear-fp!)))))
+
+;; Quiet-NaN sentinel for untouched checks; never converted through a float register.
+(def- sentinel-fill! ((p i64) (n i64)) -> i64 !ffi
+  (each 0 n (lambda ((i i64)) -> i64 (word! p i 2143289345) 0)))
+
+;; Fails unless every element still holds the sentinel.
+(def- sentinel-check! ((p i64) (n i64) (label str)) -> i64 !ffi
+  (each 0 n (lambda ((i i64)) -> i64
+    (must! (= (bits-at p i) 2143289345) (cat label " buffer touched"))
+    0)))
+
+;; One rejection from a valid passing baseline: fill sentinels, spoil one arg, require -1
+;; and every written buffer still equal to the sentinel.
+;; Baseline here uses narrow work, so a passing call always returns 0.
+(def- reject-untouched! ((api (vec i64)) (op i64) (bad (vec int)) (ps (list i64)) (ns (list i64))) -> i64 !ffi
+  (sentinel-fill! (car ps) (car ns))
+  (sentinel-fill! (cadr ps) (cadr ns))
+  (let ((m (if (fx> (len ps) 2) (nth 2 ps) 0)) (mn (if (fx> (len ps) 2) (nth 2 ns) 0)))
+    (if (= m 0) 0 (sentinel-fill! m mn))
+    (must! (= (invoke api op bad) -1) (cat "reject untouched op=" (str op)))
+    (sentinel-check! (car ps) (car ns) "reject")
+    (sentinel-check! (cadr ps) (cadr ns) "reject")
+    (if (= m 0) 0 (sentinel-check! m mn "reject"))
+    0))
+
+;; Sentinel rejection sweep for every kernel, plus empty-plus-wrapping synthetics.
+;; Valid neighbours, short capacities, oversized dims and aliases all return -1 untouched.
+(def- sentinel-validation! ((api (vec i64)) (pg i64)) -> i64 (!ffi !try)
+  (with-buffers pg t '(64 64 64) (vec)
+    (lambda ((ps (vec i64))) -> i64
+      (let ((a (at ps 0)) (v (at ps 1)) (w (at ps 2)))
+        (sentinel-fill! a 64) (sentinel-fill! v 64) (sentinel-fill! w 64)
+        (must! (= (invoke api 0 (vec a 64 4 5 6 v 64 w 64 1077936128)) 0) "sentinel HH valid")
+        (reject-untouched! api 0 (vec 0 64 4 5 6 v 64 w 64 1077936128) (list a v w) (list 64 64 64))
+        (reject-untouched! api 0 (vec a 22 4 5 6 v 64 w 64 1077936128) (list a v w) (list 64 64 64))
+        (reject-untouched! api 0 (vec a 64 4 5 6 v 3 w 64 1077936128) (list a v w) (list 64 64 64))
+        (reject-untouched! api 0 (vec a 64 -1 5 6 v 64 w 64 1077936128) (list a v w) (list 64 64 64))
+        (reject-untouched! api 0 (vec a 64 4 5 4 v 64 w 64 1077936128) (list a v w) (list 64 64 64))
+        (reject-untouched! api 0 (vec a 64 4 5 6 v 64 a 5 1077936128) (list a v w) (list 64 64 64))
+        (reject-untouched! api 0 (vec a 64 4 5 6 v 64 w 4 1077936128) (list a v w) (list 64 64 64))
+        (reject-untouched! api 0 (vec a 64 4 5 6 v 64 v 5 1077936128) (list a v w) (list 64 64 64))
+        (reject-untouched! api 0 (vec -4 1 0 5 6 v 64 w 64 1077936128) (list a v w) (list 64 64 64))
+        0)))
+  (with-buffers pg t '(64 64) (vec)
+    (lambda ((ps (vec i64))) -> i64
+      (let ((l (at ps 0)) (x (at ps 1)))
+        (sentinel-fill! l 64) (sentinel-fill! x 64)
+        (must! (= (invoke api 1 (vec l 64 x 64 4 6 4 6)) 0) "sentinel TRSM valid")
+        (reject-untouched! api 1 (vec 0 64 x 64 4 6 4 6) (list l x) (list 64 64))
+        (reject-untouched! api 1 (vec l 15 x 64 4 6 4 6) (list l x) (list 64 64))
+        (reject-untouched! api 1 (vec l 64 x 23 4 6 4 6) (list l x) (list 64 64))
+        (reject-untouched! api 1 (vec l 64 x 64 4 6 -1 6) (list l x) (list 64 64))
+        (reject-untouched! api 1 (vec l 64 x 64 3 6 4 6) (list l x) (list 64 64))
+        (reject-untouched! api 1 (vec l 64 x 64 4 5 4 6) (list l x) (list 64 64))
+        (reject-untouched! api 1 (vec l 64 l 64 4 6 4 6) (list l x) (list 64 64))
+        (must! (= (invoke api 1 (vec l 64 x 64 4 6 0 6)) 0) "sentinel TRSM empty")
+        (must! (= (invoke api 1 (vec -4 1 x 64 4 6 0 6)) -1) "sentinel TRSM empty wrapping")
+        0)))
+  (with-buffers pg t '(25 5) (vec)
+    (lambda ((ps (vec i64))) -> i64
+      (let ((q (at ps 0)) (x (at ps 1)))
+        (sentinel-fill! q 25) (sentinel-fill! x 5)
+        (must! (= (invoke api 2 (vec q 25 x 5 5 5 5)) 0) "sentinel MGS valid")
+        (reject-untouched! api 2 (vec 0 25 x 5 5 5 5) (list q x) (list 25 5))
+        (reject-untouched! api 2 (vec q 24 x 5 5 5 5) (list q x) (list 25 5))
+        (reject-untouched! api 2 (vec q 25 x 4 5 5 5) (list q x) (list 25 5))
+        (reject-untouched! api 2 (vec q 25 x 5 4 5 5) (list q x) (list 25 5))
+        (reject-untouched! api 2 (vec q 25 q 5 5 5 5) (list q x) (list 25 5))
+        (must! (= (invoke api 2 (vec q 25 x 5 5 0 5)) 0) "sentinel MGS empty")
+        (must! (= (invoke api 2 (vec -4 1 x 5 5 0 5)) -1) "sentinel MGS empty wrapping")
+        0)))
+  (with-buffers pg t '(64 64 64) (vec)
+    (lambda ((ps (vec i64))) -> i64
+      (let ((a (at ps 0)) (x (at ps 1)) (y (at ps 2)))
+        (sentinel-fill! a 64) (sentinel-fill! x 64) (sentinel-fill! y 64)
+        (must! (= (invoke api 3 (vec a 64 6 4 5 1077936128 x 64 y 64)) 0) "sentinel GER valid")
+        (reject-untouched! api 3 (vec 0 64 6 4 5 1077936128 x 64 y 64) (list a x y) (list 64 64 64))
+        (reject-untouched! api 3 (vec a 22 6 4 5 1077936128 x 64 y 64) (list a x y) (list 64 64 64))
+        (reject-untouched! api 3 (vec a 64 6 4 5 1077936128 0 64 y 64) (list a x y) (list 64 64 64))
+        (reject-untouched! api 3 (vec a 64 4 4 5 1077936128 x 64 y 64) (list a x y) (list 64 64 64))
+        (reject-untouched! api 3 (vec a 64 6 4 5 1077936128 x 3 y 64) (list a x y) (list 64 64 64))
+        (reject-untouched! api 3 (vec a 64 6 4 5 1077936128 x 64 y 4) (list a x y) (list 64 64 64))
+        (reject-untouched! api 3 (vec a 64 6 4 5 1077936128 a 64 y 64) (list a x y) (list 64 64 64))
+        (reject-untouched! api 3 (vec a 64 6 4 5 1077936128 x 64 a 64) (list a x y) (list 64 64 64))
+        (must! (= (invoke api 3 (vec -4 1 6 0 5 1077936128 x 64 y 64)) -1) "sentinel GER empty wrapping")
+        0))))
+
+;; Checks last-element overlaps against exactly adjacent spans for the reflector and rank-1.
+(def- matrix-alias! ((api (vec i64))) -> i64 !ffi
+  (let ((base (buf 256)))
+    (sentinel-fill! base 64)
+    (must! (= (invoke api 0 (vec base 64 2 5 6 (ffi-ptr-add base 40) 2 (ffi-ptr-add base 132)
+          5 1077936128)) -1) "HH last-element overlap")
+    (must! (= (invoke api 0 (vec (ffi-ptr-add base 4) 64 2 5 6 base 2 (ffi-ptr-add base 132)
+          5 1077936128)) -1) "HH reverse overlap")
+    (must! (= (invoke api 0 (vec base 64 2 5 6 (ffi-ptr-add base 44) 2 (ffi-ptr-add base 132)
+          5 1077936128)) 0) "HH exact adjacent")
+    (must! (= (invoke api 3 (vec base 64 6 2 5 1077936128 (ffi-ptr-add base 40)
+          2 (ffi-ptr-add base 132) 5)) -1) "GER last-element overlap")
+    (must! (= (invoke api 3 (vec base 64 6 2 5 1077936128 (ffi-ptr-add base 44)
+          2 (ffi-ptr-add base 132) 5)) 0) "GER exact adjacent")
+    (must! (= (invoke api 3 (vec (ffi-ptr-add base 4) 64 6 2 5 1077936128 base 2
+          (ffi-ptr-add base 132) 5)) -1) "GER reverse overlap")
+    (c-free base)
+    0))
+
+;; Narrow and 16-wide sizes give the same computed-in-f64, in-this-order result.
+(def- witness! ((api (vec i64)) (pg i64)) -> i64 (!ffi !try)
+  (with-buffers pg t '(15 1 15) (vec)
+    (lambda ((ps (vec i64))) -> i64
+      (let ((a (at ps 0)) (x (at ps 1)) (y (at ps 2)))
+        (ffi-memset a 0 60)
+        (fixture! x 1 61) (fixture! y 15 83)
+        (must! (= (invoke api 3 (vec a 15 15 1 15 1077936128 x 1 y 15)) 0) "witness narrow rc")
+        (each 0 15 (lambda ((j i64)) -> i64
+          (must! (= (bits-at a j) (f64->f32-bits
+                    (f64* 3.0 (f64* (f32-at x 0) (f32-at (ffi-ptr-add y (fx* j 4)) 0))))) "witness narrow value")
+          0)))))
+  (with-buffers pg t '(16 1 16) (vec)
+    (lambda ((ps (vec i64))) -> i64
+      (let ((a (at ps 0)) (x (at ps 1)) (y (at ps 2)))
+        (ffi-memset a 0 64)
+        (fixture! x 1 61) (fixture! y 16 83)
+        (must! (= (invoke api 3 (vec a 16 16 1 16 1077936128 x 1 y 16)) 0) "witness wide rc")
+        (each 0 16 (lambda ((j i64)) -> i64
+          (must! (= (bits-at a j) (f64->f32-bits
+                    (f64* 3.0 (f64* (f32-at x 0) (f32-at (ffi-ptr-add y (fx* j 4)) 0))))) "witness wide value")
+          0))))))
+
+;; Extreme magnitudes and cancelling dots stay bit-exact against f64 and raise no FP flag.
+(def- extreme! ((api (vec i64)) (pg i64)) -> i64 (!ffi !try)
+  (with-buffers pg t '(16 1 16) (vec)
+    (lambda ((ps (vec i64))) -> i64
+      (let ((a (at ps 0)) (x (at ps 1)) (y (at ps 2)))
+        (ffi-memset a 0 64)
+        (ffi-write-f32 x 0 1.0e20)
+        (each 0 16 (lambda ((j i64)) -> i64 (ffi-write-f32 y (fx* j 4) 1.0) 0))
+        (clear-fp!)
+        (fp-clean! (invoke api 3 (vec a 16 16 1 16 1065353216 x 1 y 16)) "1e20 rank-1")
+        (must! (= (bits-at a 0) (f64->f32-bits (f64* (f32-at x 0) 1.0))) "1e20 bits")
+        (clear-fp!))))
+  (with-buffers pg t '(16 1 16) (vec)
+    (lambda ((ps (vec i64))) -> i64
+      (let ((a (at ps 0)) (x (at ps 1)) (y (at ps 2)))
+        (ffi-memset a 0 64)
+        (ffi-write-f32 x 0 1.0e-25)
+        (each 0 16 (lambda ((j i64)) -> i64 (ffi-write-f32 y (fx* j 4) 1.0e25) 0))
+        (clear-fp!)
+        (fp-clean! (invoke api 3 (vec a 16 16 1 16 1065353216 x 1 y 16)) "tiny rank-1")
+        (must! (= (bits-at a 0) (f64->f32-bits (f64* (f32-at x 0) (f32-at y 0)))) "tiny bits")
+        (clear-fp!))))
+  (with-buffers pg t '(16 1 16) (vec)
+    (lambda ((ps (vec i64))) -> i64
+      (let ((a (at ps 0)) (x (at ps 1)) (y (at ps 2)))
+        (ffi-memset a 0 64)
+        (ffi-write-f32 x 0 1.0e38)
+        (each 0 16 (lambda ((j i64)) -> i64 (ffi-write-f32 y (fx* j 4) 1.0) 0))
+        (clear-fp!)
+        (fp-clean! (invoke api 3 (vec a 16 16 1 16 1065353216 x 1 y 16)) "1e38 rank-1")
+        (must! (= (bits-at a 0) (f64->f32-bits (f32-at x 0))) "1e38 bits")
+        (clear-fp!))))
+  (with-buffers pg t '(48 3 16) (vec)
+    (lambda ((ps (vec i64))) -> i64
+      (let ((a (at ps 0)) (v (at ps 1)) (w (at ps 2)))
+        (ffi-memset a 0 192)
+        (ffi-write-f32 a 0 1.0e8)
+        (ffi-write-f32 a 64 1.0)
+        (ffi-write-f32 a 128 (f64- 0.0 1.0e8))
+        (ffi-write-f32 v 0 1.0) (ffi-write-f32 v 4 1.0) (ffi-write-f32 v 8 1.0)
+        (clear-fp!)
+        (fp-clean! (invoke api 0 (vec a 48 3 16 16 v 3 w 16 1065353216)) "cancelling reflector dot [1e8,1,-1e8]")
+        (must! (= (bits-at w 0) (f64->f32-bits 1.0)) "cancel dot keeps the 1")
+        (clear-fp!))))
+  (with-buffers pg t '(17 17 17) (vec)
+    (lambda ((ps (vec i64))) -> i64
+      (let ((a (at ps 0)) (x (at ps 1)) (y (at ps 2)))
+        (each 0 17 (lambda ((j i64)) -> i64
+          (ffi-write-f32 x (fx* j 4) 1.0) (ffi-write-f32 y (fx* j 4) 1.0) (ffi-write-f32 a (fx* j 4) 0.0) 0))
+        (word! y 0 2143289345)
+        (clear-fp!)
+        (must! (= (invoke api 3 (vec a 17 17 1 17 1065353216 x 1 y 17)) 0) "quiet NaN rc")
+        (must! (= (c-test-fp 13) 0) "quiet NaN flags")
+        (must! (not (f64= (f32-at a 0) (f32-at a 0))) "quiet NaN payload")
+        (must! (= (bits-at a 1) (f64->f32-bits 1.0)) "quiet NaN neighbour")
+        (clear-fp!))))
+  (with-buffers pg t '(20 1 17) (vec)
+    (lambda ((ps (vec i64))) -> i64
+      (let ((a (at ps 0)) (x (at ps 1)) (y (at ps 2)))
+        (each 0 20 (lambda ((j i64)) -> i64 (ffi-write-f32 a (fx* j 4) 7.0) 0))
+        (ffi-write-f32 x 0 2.0)
+        (each 0 17 (lambda ((j i64)) -> i64 (ffi-write-f32 y (fx* j 4) 3.0) 0))
+        (word! a 17 2143289345) (word! a 18 2143289345) (word! a 19 2143289345)
+        (clear-fp!)
+        (must! (= (invoke api 3 (vec a 20 20 1 17 1065353216 x 1 y 17)) 0) "padding rc")
+        (must! (= (c-test-fp 13) 0) "padding flags")
+        (must! (= (bits-at a 17) 2143289345) "padding untouched 0")
+        (must! (= (bits-at a 19) 2143289345) "padding untouched 1")
+        (must! (= (bits-at a 0) (f64->f32-bits 13.0)) "padding neighbour value")
+        (clear-fp!)))))
+
+;; f64 triggers: each case separates an f64 oracle from f32-lane arithmetic and is
+;; checked bit-exactly with clean FP flags. Computed in f64, in this order.
+(def- f64-triggers! ((api (vec i64)) (pg i64)) -> i64 (!ffi !try !dyn)
+  (with-buffers pg t '(64 64) (vec)
+    (lambda ((ps (vec i64))) -> i64
+      (let ((q (at ps 0)) (x (at ps 1)))
+        (each 0 64 (lambda ((j i64)) -> i64
+          (ffi-write-f32 q (fx* j 4) 0.125) (ffi-write-f32 x (fx* j 4) 1.0e38) 0))
+        (clear-fp!)
+        (fp-clean! (invoke api 2 (vec q 64 x 64 64 1 64)) "H1")
+        (each 0 64 (lambda ((j i64)) -> i64 (must! (= (bits-at x j) 0) "H1 zero") 0))
+        (clear-fp!) 0)))
+  (with-buffers pg t '(4 4) (vec)
+    (lambda ((ps (vec i64))) -> i64
+      (let ((q (at ps 0)) (x (at ps 1)))
+        (each 0 4 (lambda ((j i64)) -> i64
+          (ffi-write-f32 q (fx* j 4) 0.5) (ffi-write-f32 x (fx* j 4) 1.0e38) 0))
+        (clear-fp!)
+        (fp-clean! (invoke api 2 (vec q 4 x 4 4 1 4)) "H1 narrow")
+        (each 0 4 (lambda ((j i64)) -> i64 (must! (= (bits-at x j) 0) "H1 narrow zero") 0))
+        (clear-fp!) 0)))
+  (with-buffers pg t '(16 16) (vec)
+    (lambda ((ps (vec i64))) -> i64
+      (let ((q (at ps 0)) (x (at ps 1)))
+        (each 0 16 (lambda ((j i64)) -> i64
+          (ffi-write-f32 q (fx* j 4) 1.0e-20) (ffi-write-f32 x (fx* j 4) 1.0e-20) 0))
+        (clear-fp!)
+        (must! (= (invoke api 2 (vec q 16 x 16 16 1 16)) 0) "H1b")
+        (must! (= (c-test-fp 29) 0) "H1b flags")
+        (each 0 16 (lambda ((j i64)) -> i64
+          (must! (= (bits-at x j) (f64->f32-bits 1.0e-20)) "H1b unchanged") 0))
+        (clear-fp!) 0)))
+  (with-buffers pg t '(9 3) (vec)
+    (lambda ((ps (vec i64))) -> i64
+      (let ((l (at ps 0)) (x (at ps 1)))
+        (ffi-memset l 0 36)
+        (ffi-write-f32 l 0 1.0) (ffi-write-f32 l 16 1.0)
+        (ffi-write-f32 l 24 1000.0) (ffi-write-f32 l 28 (f64- 0.0 1000.0))
+        (ffi-write-f32 l 32 7.0)
+        (ffi-write-f32 x 0 1000.0) (ffi-write-f32 x 4 1000.0)
+        (word! x 2 (f64->f32-bits (f64/ 1.0 512.0)))
+        (clear-fp!)
+        (fp-clean! (invoke api 1 (vec l 9 x 3 3 1 3 1)) "H2")
+        (must! (= (bits-at x 0) (f64->f32-bits 1000.0)) "H2 row 0")
+        (must! (= (bits-at x 2) (f64->f32-bits (f64/ 1.0 512.0))) "H2 exact")
+        (clear-fp!) 0)))
+  (with-buffers pg t '(9 3) (vec)
+    (lambda ((ps (vec i64))) -> i64
+      (let ((l (at ps 0)) (x (at ps 1)))
+        (ffi-memset l 0 36)
+        (ffi-write-f32 l 0 1.0) (ffi-write-f32 l 16 1.0)
+        (ffi-write-f32 l 24 1.0e20) (ffi-write-f32 l 28 (f64- 0.0 1.0e20))
+        (ffi-write-f32 l 32 1.0)
+        (ffi-write-f32 x 0 1.0e20) (ffi-write-f32 x 4 1.0e20) (ffi-write-f32 x 8 0.0)
+        (clear-fp!)
+        (fp-clean! (invoke api 1 (vec l 9 x 3 3 1 3 1)) "H2 growth")
+        (must! (= (bits-at x 2) 0) "H2 growth exact")
+        (clear-fp!) 0)))
+  (with-buffers pg t '(9 48) (vec)
+    (lambda ((ps (vec i64))) -> i64
+      (let ((l (at ps 0)) (x (at ps 1)))
+        (ffi-memset l 0 36)
+        (ffi-write-f32 l 0 1.0) (ffi-write-f32 l 16 1.0)
+        (ffi-write-f32 l 24 1000.0) (ffi-write-f32 l 28 (f64- 0.0 1000.0))
+        (ffi-write-f32 l 32 1.0)
+        (each 0 16 (lambda ((j i64)) -> i64
+          (ffi-write-f32 x (fx* j 4) 1000.0)
+          (ffi-write-f32 x (fx* (fx+ 16 j) 4) 1000.0)
+          (word! x (fx+ 32 j) (f64->f32-bits (f64/ 1.0 512.0))) 0))
+        (clear-fp!)
+        (fp-clean! (invoke api 1 (vec l 9 x 48 3 16 3 16)) "H2 wide")
+        (each 0 16 (lambda ((j i64)) -> i64
+          (must! (= (bits-at x (fx+ 32 j)) (f64->f32-bits (f64/ 1.0 512.0))) "H2 wide exact") 0))
+        (clear-fp!) 0)))
+  (with-buffers pg t '(34 2 17) (vec)
+    (lambda ((ps (vec i64))) -> i64
+      (let ((a (at ps 0)) (v (at ps 1)) (w (at ps 2)))
+        (each 0 34 (lambda ((j i64)) -> i64 (ffi-write-f32 a (fx* j 4) 3.0) 0))
+        (word! a 0 2130706432) (word! a 17 2130706432)
+        (ffi-write-f32 v 0 1.0) (ffi-write-f32 v 4 1.0)
+        (each 0 17 (lambda ((j i64)) -> i64 (word! w j 2143289345) 0))
+        (let ((a0 (buf 136)))
+          (ffi-memcpy a0 a 136)
+          (clear-fp!)
+          (fp-clean! (invoke api 0 (vec a 34 2 17 17 v 2 w 17 0)) "H3")
+          (each 0 34 (lambda ((j i64)) -> i64 (must! (= (bits-at a j) (bits-at a0 j)) "H3 A") 0))
+          (each 0 17 (lambda ((j i64)) -> i64 (must! (= (bits-at w j) 2143289345) "H3 w") 0))
+          (c-free a0) (clear-fp!)) 0)))
+  (with-buffers pg t '(10 2 5) (vec)
+    (lambda ((ps (vec i64))) -> i64
+      (let ((a (at ps 0)) (v (at ps 1)) (w (at ps 2)))
+        (each 0 10 (lambda ((j i64)) -> i64 (ffi-write-f32 a (fx* j 4) 3.0) 0))
+        (word! a 0 2130706432) (word! a 5 2130706432)
+        (ffi-write-f32 v 0 1.0) (ffi-write-f32 v 4 1.0)
+        (each 0 5 (lambda ((j i64)) -> i64 (word! w j 2143289345) 0))
+        (let ((a0 (buf 40)))
+          (ffi-memcpy a0 a 40)
+          (clear-fp!)
+          (fp-clean! (invoke api 0 (vec a 10 2 5 5 v 2 w 5 0)) "H3 narrow")
+          (each 0 10 (lambda ((j i64)) -> i64 (must! (= (bits-at a j) (bits-at a0 j)) "H3 narrow A") 0))
+          (each 0 5 (lambda ((j i64)) -> i64 (must! (= (bits-at w j) 2143289345) "H3 narrow w") 0))
+          (c-free a0) (clear-fp!)) 0)))
+  (with-buffers pg t '(51 3 17) (vec)
+    (lambda ((ps (vec i64))) -> i64
+      (let ((a (at ps 0)) (v (at ps 1)) (w (at ps 2))
+             (h (f64- 1024.0 (f64/ 1.0 16384.0)))
+             (t (f64+ (f64/ 1.0 512.0) (f64/ 1.0 4294967296.0))))
+        (ffi-memset a 0 204)
+        (word! a 0 (f64->f32-bits 1024.0))
+        (word! a 17 (f64->f32-bits (f64- 0.0 1024.0)))
+        (word! a 34 (f64->f32-bits 512.0))
+        (word! v 0 (f64->f32-bits h)) (word! v 1 (f64->f32-bits h))
+        (ffi-write-f32 v 8 1.0)
+        (clear-fp!)
+        (fp-clean! (invoke api 0 (vec a 51 3 17 17 v 3 w 17 (f64->f32-bits t))) "H4")
+        (must! (= (bits-at a 0) (f64->f32-bits (f64- 1024.0 (f64* t (f64* h 512.0))))) "H4 row 0")
+        (must! (= (bits-at a 17) (f64->f32-bits (f64- (f64- 0.0 1024.0) (f64* t (f64* h 512.0))))) "H4 row 1")
+        (must! (= (bits-at a 34) (f64->f32-bits (f64- 512.0 (f64* t 512.0)))) "H4 row 2")
+        (clear-fp!) 0)))
+  (with-buffers pg t '(15 3 5) (vec)
+    (lambda ((ps (vec i64))) -> i64
+      (let ((a (at ps 0)) (v (at ps 1)) (w (at ps 2))
+             (h (f64- 1024.0 (f64/ 1.0 16384.0)))
+             (t (f64+ (f64/ 1.0 512.0) (f64/ 1.0 4294967296.0))))
+        (ffi-memset a 0 60)
+        (word! a 0 (f64->f32-bits 1024.0))
+        (word! a 5 (f64->f32-bits (f64- 0.0 1024.0)))
+        (word! a 10 (f64->f32-bits 512.0))
+        (word! v 0 (f64->f32-bits h)) (word! v 1 (f64->f32-bits h))
+        (ffi-write-f32 v 8 1.0)
+        (clear-fp!)
+        (fp-clean! (invoke api 0 (vec a 15 3 5 5 v 3 w 5 (f64->f32-bits t))) "H4 narrow")
+        (must! (= (bits-at a 0) (f64->f32-bits (f64- 1024.0 (f64* t (f64* h 512.0))))) "H4 narrow row")
+        (clear-fp!) 0)))
+  (with-buffers pg t '(17 1 17) (vec)
+    (lambda ((ps (vec i64))) -> i64
+      (let ((a (at ps 0)) (x (at ps 1)) (y (at ps 2)))
+        (each 0 17 (lambda ((j i64)) -> i64 (word! a j 3212836866) (ffi-write-f32 y (fx* j 4) 1.0) 0))
+        (word! x 0 1065353217)
+        (clear-fp!)
+        (fp-clean! (invoke api 3 (vec a 17 17 1 17 1065353217 x 1 y 17)) "H5")
+        (each 0 17 (lambda ((j i64)) -> i64 (must! (= (bits-at a j) 679477248) "H5 exact") 0))
+        (clear-fp!) 0)))
+  (with-buffers pg t '(5 1 5) (vec)
+    (lambda ((ps (vec i64))) -> i64
+      (let ((a (at ps 0)) (x (at ps 1)) (y (at ps 2)))
+        (each 0 5 (lambda ((j i64)) -> i64 (word! a j 3212836866) (ffi-write-f32 y (fx* j 4) 1.0) 0))
+        (word! x 0 1065353217)
+        (clear-fp!)
+        (fp-clean! (invoke api 3 (vec a 5 5 1 5 1065353217 x 1 y 5)) "H5 narrow")
+        (each 0 5 (lambda ((j i64)) -> i64 (must! (= (bits-at a j) 679477248) "H5 narrow exact") 0))
+        (clear-fp!) 0)))
+  0)
+
+;; H2 counterexamples: the update must use f64 dots, never narrowed f32 reads.
+;; (3e38, 3e38) with v=(1,1) tau=1 gives -3e38 (not -Inf); (2^24,1) gives
+;; (-1,-16777216) (not (0,-16777215)). w still holds the narrowed f32 copy.
+(def- hh-counterexamples! ((api (vec i64)) (pg i64)) -> i64 (!ffi !try)
+  (with-buffers pg t '(2 2 1) (vec)
+    (lambda ((ps (vec i64))) -> i64
+      (let ((a (at ps 0)) (v (at ps 1)) (w (at ps 2)))
+        (ffi-write-f32 a 0 3.0e38) (ffi-write-f32 a 4 3.0e38)
+        (ffi-write-f32 v 0 1.0) (ffi-write-f32 v 4 1.0)
+        (clear-fp!)
+        (must! (= (invoke api 0 (vec a 2 2 1 1 v 2 w 1 1065353216)) 0) "3e38 reflector rc")
+        ;; Narrowing the 6e38 dot to f32 w overflows (only FE_OVERFLOW may raise).
+        (must! (= (fxand (c-test-fp 61) 5) 0) "3e38 flags")
+        (must! (= (bits-at a 0) (f64->f32-bits (f64- 0.0 3.0e38))) "3e38 row 0")
+        (must! (= (bits-at a 1) (f64->f32-bits (f64- 0.0 3.0e38))) "3e38 row 1")
+        (must! (= (bits-at w 0) 2139095040) "3e38 w narrowed")
+        (clear-fp!) 0)))
+  (with-buffers pg t '(2 2 1) (vec)
+    (lambda ((ps (vec i64))) -> i64
+      (let ((a (at ps 0)) (v (at ps 1)) (w (at ps 2)))
+        (ffi-write-f32 a 0 16777216.0) (ffi-write-f32 a 4 1.0)
+        (ffi-write-f32 v 0 1.0) (ffi-write-f32 v 4 1.0)
+        (clear-fp!)
+        (fp-clean! (invoke api 0 (vec a 2 2 1 1 v 2 w 1 1065353216)) "2^24 reflector")
+        (must! (= (bits-at a 0) (f64->f32-bits (f64- 0.0 1.0))) "2^24 row 0")
+        (must! (= (bits-at a 1) (f64->f32-bits (f64- 0.0 16777216.0))) "2^24 row 1")
+        (must! (= (bits-at w 0) (f64->f32-bits 16777216.0)) "2^24 w narrowed")
+        (clear-fp!) 0)))
+  (with-buffers pg t '(16 2 8) (vec)
+    (lambda ((ps (vec i64))) -> i64
+      (let ((a (at ps 0)) (v (at ps 1)) (w (at ps 2)))
+        (each 0 16 (lambda ((j i64)) -> i64 (ffi-write-f32 a (fx* j 4) 3.0e38) 0))
+        (ffi-write-f32 v 0 1.0) (ffi-write-f32 v 4 1.0)
+        (clear-fp!)
+        (must! (= (invoke api 0 (vec a 16 2 8 8 v 2 w 8 1065353216)) 0) "3e38 n=8 rc")
+        (must! (= (fxand (c-test-fp 61) 5) 0) "3e38 n=8 flags")
+        (each 0 8 (lambda ((j i64)) -> i64
+          (must! (= (bits-at a j) (f64->f32-bits (f64- 0.0 3.0e38))) "3e38 n=8 row 0")
+          (must! (= (bits-at a (fx+ 8 j)) (f64->f32-bits (f64- 0.0 3.0e38))) "3e38 n=8 row 1")
+          (must! (= (bits-at w j) 2139095040) "3e38 n=8 w narrowed")
+          0))
+        (clear-fp!) 0)))
+  (with-buffers pg t '(18 2 9) (vec)
+    (lambda ((ps (vec i64))) -> i64
+      (let ((a (at ps 0)) (v (at ps 1)) (w (at ps 2)))
+        (each 0 18 (lambda ((j i64)) -> i64 (ffi-write-f32 a (fx* j 4) 3.0e38) 0))
+        (ffi-write-f32 v 0 1.0) (ffi-write-f32 v 4 1.0)
+        (clear-fp!)
+        (must! (= (invoke api 0 (vec a 18 2 9 9 v 2 w 9 1065353216)) 0) "3e38 n=9 rc")
+        (must! (= (fxand (c-test-fp 61) 5) 0) "3e38 n=9 flags")
+        (each 0 9 (lambda ((j i64)) -> i64
+          (must! (= (bits-at a j) (f64->f32-bits (f64- 0.0 3.0e38))) "3e38 n=9 row 0")
+          (must! (= (bits-at a (fx+ 9 j)) (f64->f32-bits (f64- 0.0 3.0e38))) "3e38 n=9 row 1")
+          (must! (= (bits-at w j) 2139095040) "3e38 n=9 w narrowed")
+          0))
+        (clear-fp!) 0)))
+  (with-buffers pg t '(16 2 8) (vec)
+    (lambda ((ps (vec i64))) -> i64
+      (let ((a (at ps 0)) (v (at ps 1)) (w (at ps 2)))
+        (each 0 8 (lambda ((j i64)) -> i64
+          (ffi-write-f32 a (fx* j 4) 16777216.0)
+          (ffi-write-f32 a (fx* (fx+ 8 j) 4) 1.0) 0))
+        (ffi-write-f32 v 0 1.0) (ffi-write-f32 v 4 1.0)
+        (clear-fp!)
+        (fp-clean! (invoke api 0 (vec a 16 2 8 8 v 2 w 8 1065353216)) "2^24 n=8")
+        (each 0 8 (lambda ((j i64)) -> i64
+          (must! (= (bits-at a j) (f64->f32-bits (f64- 0.0 1.0))) "2^24 n=8 row 0")
+          (must! (= (bits-at a (fx+ 8 j)) (f64->f32-bits (f64- 0.0 16777216.0))) "2^24 n=8 row 1")
+          (must! (= (bits-at w j) (f64->f32-bits 16777216.0)) "2^24 n=8 w narrowed")
+          0))
+        (clear-fp!) 0)))
+  (with-buffers pg t '(18 2 9) (vec)
+    (lambda ((ps (vec i64))) -> i64
+      (let ((a (at ps 0)) (v (at ps 1)) (w (at ps 2)))
+        (each 0 9 (lambda ((j i64)) -> i64
+          (ffi-write-f32 a (fx* j 4) 16777216.0)
+          (ffi-write-f32 a (fx* (fx+ 9 j) 4) 1.0) 0))
+        (ffi-write-f32 v 0 1.0) (ffi-write-f32 v 4 1.0)
+        (clear-fp!)
+        (fp-clean! (invoke api 0 (vec a 18 2 9 9 v 2 w 9 1065353216)) "2^24 n=9")
+        (each 0 9 (lambda ((j i64)) -> i64
+          (must! (= (bits-at a j) (f64->f32-bits (f64- 0.0 1.0))) "2^24 n=9 row 0")
+          (must! (= (bits-at a (fx+ 9 j)) (f64->f32-bits (f64- 0.0 16777216.0))) "2^24 n=9 row 1")
+          (must! (= (bits-at w j) (f64->f32-bits 16777216.0)) "2^24 n=9 w narrowed")
+          0))
+        (clear-fp!) 0))))
+
+;; Zero alpha (both signs) never writes, even with Inf/NaN beside it.
+(def- zero-alpha! ((api (vec i64)) (pg i64)) -> i64 (!ffi !try)
+  (each-case '(0 2147483648)
+    (lambda ((alpha-bits i64)) -> i64
+      (with-buffers pg t '(34 2 17) (vec)
+        (lambda ((ps (vec i64))) -> i64
+          (let ((a (at ps 0)) (x (at ps 1)) (y (at ps 2)))
+            (each 0 34 (lambda ((j i64)) -> i64 (ffi-write-f32 a (fx* j 4) 7.0) 0))
+            (word! x 0 2139095040) (word! x 1 2130706432)
+            (each 0 17 (lambda ((j i64)) -> i64 (word! y j 2139095040) 0))
+            (let ((a0 (buf 136)))
+              (ffi-memcpy a0 a 136)
+              (clear-fp!)
+              (must! (= (invoke api 3 (vec a 34 17 2 17 alpha-bits x 2 y 17)) 0) "zero alpha rc")
+              (must! (= (c-test-fp 13) 0) "zero alpha flags")
+              (each 0 34 (lambda ((j i64)) -> i64
+                (must! (= (bits-at a j) (bits-at a0 j)) "zero alpha A") 0))
+              (c-free a0) (clear-fp!) 0))))
+      0)))
+
+;; Negative-zero tau skips both A and w, even with Inf/NaN beside them.
+(def- zero-tau-neg! ((api (vec i64)) (pg i64)) -> i64 (!ffi !try)
+  (with-buffers pg t '(34 2 17) (vec)
+    (lambda ((ps (vec i64))) -> i64
+      (let ((a (at ps 0)) (v (at ps 1)) (w (at ps 2)))
+        (each 0 34 (lambda ((j i64)) -> i64 (word! a j 2139095040) 0))
+        (word! v 0 2139095040) (word! v 1 2143289345)
+        (each 0 17 (lambda ((j i64)) -> i64 (word! w j 2143289345) 0))
+        (let ((a0 (buf 136)))
+          (ffi-memcpy a0 a 136)
+          (clear-fp!)
+          (must! (= (invoke api 0 (vec a 34 2 17 17 v 2 w 17 2147483648)) 0) "tau -0 rc")
+          (must! (= (c-test-fp 13) 0) "tau -0 flags")
+          (each 0 34 (lambda ((j i64)) -> i64 (must! (= (bits-at a j) (bits-at a0 j)) "tau -0 A") 0))
+          (each 0 17 (lambda ((j i64)) -> i64 (must! (= (bits-at w j) 2143289345) "tau -0 w") 0))
+          (c-free a0) (clear-fp!)) 0))))
+
+;; Garbage in the upper triangle (NaN and 1e30) must not change the result: the dirty
+;; run must be bit-identical to the clean-triangle run, at full chunk width and at a
+;; tail width, so a kernel reading the upper triangle fails here.
+(def- trsm-upper-case! ((api (vec i64)) (pg i64) (m i64) (n i64)) -> i64 (!ffi !try)
+  (let* ((ls (fx* m m)) (xs (fx* m n)) (saved (buf (fx* xs 4))))
+    (with-buffers pg t (list ls xs) (vec)
+      (lambda ((ps (vec i64))) -> i64
+        (let ((l (at ps 0)) (x (at ps 1)))
+          (ffi-memset l 0 (fx* 4 ls))
+          (each 0 m (lambda ((i i64)) -> i64
+            (word! l (fx+ (fx* i m) i) 1065353216)
+            (each 0 i (lambda ((j i64)) -> i64
+              (word! l (fx+ (fx* i m) j) (f64->f32-bits (f64/ (f64 (fx- (fxmod (fx+ i 7) 21) 10)) 64.0)))
+              0))
+            0))
+          (fixture! x xs 29)
+          (must! (= (invoke api 1 (vec l ls x xs m n m n)) 0) "upper clean rc")
+          (ffi-memcpy saved x (fx* 4 xs))
+          (fixture! x xs 29)
+          (each 0 m (lambda ((i i64)) -> i64
+            (each (fx+ i 1) m (lambda ((j i64)) -> i64
+              (word! l (fx+ (fx* i m) j) 2143289345)
+              0))
+            0))
+          (word! l 1 2139095040) (word! l 7 2139095040)
+          (must! (= (invoke api 1 (vec l ls x xs m n m n)) 0) "upper dirty rc")
+          (each 0 xs (lambda ((j i64)) -> i64
+            (must! (= (bits-at x j) (bits-at saved j)) "upper garbage matches clean")
+            0))
+          0)))
+    (c-free saved)
+    0))
+
+(def- trsm-upper-garbage! ((api (vec i64)) (pg i64)) -> i64 (!ffi !try)
+  (trsm-upper-case! api pg 8 8)
+  (trsm-upper-case! api pg 8 9)
+  0)
+
+;; Row 0 of X is never written: a signaling NaN there survives bit-exactly. Writing
+;; row 0 back would quiet the sNaN to 0x7fe00000 and raise FE_INVALID, so this catches
+;; a write-back mutant that a quiet-NaN sentinel would miss.
+(def- trsm-row0! ((api (vec i64)) (pg i64)) -> i64 (!ffi !try)
+  (with-buffers pg t '(25 25) (vec)
+    (lambda ((ps (vec i64))) -> i64
+      (let ((l (at ps 0)) (x (at ps 1)))
+        (ffi-memset l 0 100)
+        (each 0 5 (lambda ((i i64)) -> i64 (word! l (fx+ (fx* i 5) i) 1065353216) 0))
+        (word! l 0 2143289345) (word! l 6 2139095040) (word! l 12 2147483648)
+        (word! l 18 1065353218) (word! l 24 2147483648)
+        (each 0 25 (lambda ((i i64)) -> i64 (word! x i 2141192192) 0))
+        (clear-fp!)
+        (must! (= (invoke api 1 (vec l 25 x 25 5 5 5 5)) 0) "row0 rc")
+        ;; No flag assertion here: reading the sNaN row-0 values as substitution
+        ;; inputs correctly raises FE_INVALID. The bits check below is the signal.
+        (each 0 5 (lambda ((j i64)) -> i64 (must! (= (bits-at x j) 2141192192) "row0 preserved") 0))
+        (clear-fp!) 0))))
+
+;; Overlap probes reaching the last row of L, the last row of X and the last row of Q,
+;; plus blocked-LU legality: disjoint sub-blocks sharing one leading dimension in one
+;; buffer are accepted. All offsets below are byte offsets (ffi-ptr-add is in bytes).
+(def- overlap-rows! ((api (vec i64)) (pg i64)) -> i64 (!ffi !try)
+  (let ((base (buf 16384)))
+    (fixture! base 4096 7)
+    ;; L is 4x4 stride 6 elements (24 bytes) at base, rows at bytes 0,24,48,72.
+    ;; X row 0 only: X at byte 8 with stride 100 elements hits L row 0, rest far away.
+    (must! (= (invoke api 1 (vec base 4096 (ffi-ptr-add base 8) 4096 6 100 4 4)) -1) "TRSM overlap first X row")
+    ;; X first element at byte 72 (start of L row 3): overlap in the last L row.
+    (must! (= (invoke api 1 (vec base 4096 (ffi-ptr-add base 72) 4096 6 100 4 4)) -1) "TRSM overlap last L row")
+    ;; Last X row only: L at byte 1200, X at base with stride 100 elements. Only the
+    ;; last X row (bytes 1200..1215) lands inside L, so a check that probes only the
+    ;; first rows of X would wrongly accept.
+    (must! (= (invoke api 1 (vec (ffi-ptr-add base 1200) 4096 base 4096 6 100 4 4)) -1) "TRSM overlap last X row")
+    ;; Blocked LU: one 8x8 stride-8 buffer holding two disjoint 4x4 blocks side by
+    ;; side (L at byte 0, X at byte 16) sharing one leading dimension: legal.
+    (must! (= (invoke api 1 (vec base 4096 (ffi-ptr-add base 16) 4096 8 8 4 4)) 0) "TRSM blocked LU side by side")
+    ;; Same, stacked: L at byte 0, X at byte 128 (elements 32..): legal.
+    (must! (= (invoke api 1 (vec base 4096 (ffi-ptr-add base 128) 4096 8 8 4 4)) 0) "TRSM blocked LU stacked")
+    ;; X exactly after L storage (byte 88 is one past the last L byte at 87): legal.
+    (must! (= (invoke api 1 (vec base 4096 (ffi-ptr-add base 88) 4096 6 6 4 4)) 0) "TRSM adjacent legal")
+    ;; MGS: x inside Q row 4 (byte 80 is the start of the last of 5 rows, stride 5
+    ;; elements): reject; after Q (byte 100 is one past the last byte): legal.
+    (must! (= (invoke api 2 (vec base 4096 (ffi-ptr-add base 80) 4096 5 5 5)) -1) "MGS overlap in last Q row")
+    (must! (= (invoke api 2 (vec base 4096 (ffi-ptr-add base 100) 4096 5 5 5)) 0) "MGS after Q legal")
+    (c-free base)
+    0))
+
+;; Long (wide) shapes exercise chunk boundaries 7/8/9 and 15/16/17 for every kernel.
+(def- wide! ((api (vec i64)) (pg i64)) -> i64 (!ffi !try)
+  (each-case '(7 8 9 15 16 17 23 31 32 33 63 65)
+    (lambda ((n i64)) -> i64
+      (hh-case! api pg n n 0 0.25)
+      (hh-case! api pg n n 3 0.5)
+      (trsm-case! api pg n n 2)
+      (ger-case! api pg n n 1 0.75)
+      (mgs-case! api pg 2 n 1)
+      (mgs-case! api pg 3 n 1)
+      0)))
+
+;; Loads one shared object and runs the full suite against it.
+(def- check! ((so str) (pg i64)) -> i64 (!ffi !try !dyn)
+  (let ((lib (c-open so 2)))
+    (must! (not (= lib 0)) "dlopen")
+    (unwind-protect
+      (let ((api (vec (entry lib "aln_linalg_householder_apply_left_f32") (entry lib "aln_linalg_trsm_lower_unit_f32")
+                      (entry lib "aln_linalg_mgs_project_f32") (entry lib "aln_linalg_rank1_ger_f32")
+                      (entry lib "aln_linalg_check_overlap"))))
+        (validation! api pg)
+        (sentinel-validation! api pg)
+        (matrix-alias! api)
+        (overlap! api)
+        (overlap-rows! api pg)
+        (special! api pg)
+        (extreme! api pg)
+        (f64-triggers! api pg)
+        (witness! api pg)
+        (hh-counterexamples! api pg)
+        (zero-alpha! api pg)
+        (zero-tau-neg! api pg)
+        (trsm-upper-garbage! api pg)
+        (trsm-row0! api pg)
+        (wide! api pg)
+        (each-case '(0 1 15 16 17 64 129) (lambda ((n i64)) -> i64
+          (hh-case! api pg n n 0 0.25)
+          (hh-case! api pg n n 3 0.5)
+          (trsm-case! api pg n n 2)
+          (ger-case! api pg n n 1 0.75)
+          (ger-case! api pg n (if (= n 0) 17 n) 2 0.5)
+          (mgs-case! api pg 2 n 1)
+          (mgs-case! api pg 3 n 1)
+          (mgs-case! api pg 4 n 1)
+          0)))
+      (must! (= (c-close lib) 0) "dlclose"))))
+
+;; ---- Benchmark ----
+
+;; Formats x with two decimals.
+(def- dec2 ((x f64)) -> str
+  (let ((v (f64->int (f64+ (f64* x 100.0) 0.5))))
+    (cat (str (fx/ v 100)) "." (s/pad-left (str (fxmod v 100)) 2 "0"))))
+
+;; Runs iters TRSM solves on one buffer pair.
+(def- bench-trsm-it ((kern i64) (l i64) (ls i64) (x i64) (xs i64) (ldl i64) (ldx i64)
+                    (n i64) (iters i64) (it i64)) -> i64 !ffi
+  (cond
+    ((fx>= it iters) 1)
+    ((< (call-c-fn (c-fn (i64 i64 i64 i64 i64 i64 i64 i64) -> i64) kern
+           l ls x xs ldl ldx n n) 0)
+     0)
+    (t (bench-trsm-it kern l ls x xs ldl ldx n iters (fx+ it 1)))))
+
+;; Runs iters reflector applies on one buffer triple (counts 2*m*n flops per pass).
+(def- bench-hh-it ((kern i64) (a i64) (span i64) (m i64) (n i64) (lda i64)
+                  (v i64) (w i64) (tau i64) (iters i64) (it i64)) -> i64 !ffi
+  (cond
+    ((fx>= it iters) 1)
+    ((< (call-c-fn (c-fn (i64 i64 i64 i64 i64 i64 i64 i64 i64 f32) -> i64) kern
+           a span m n lda v m w n (f32-bits->f64 tau)) 0)
+     0)
+    (t (bench-hh-it kern a span m n lda v w tau iters (fx+ it 1)))))
+
+;; One timed TRSM call on n x n, returning best-of-5 nanoseconds.
+(def- bench-trsm-rounds ((kern i64) (l i64) (nn i64) (x i64) (n i64) (r i64) (best i64)) -> i64 (!io !ffi !try)
+  (if (fx>= r 5) best
+    (let ((t0 (sys-time-ns)))
+      (must! (= (bench-trsm-it kern l nn x nn n n n 1 0) 1) "bench TRSM call")
+      (let ((ns (fx- (sys-time-ns) t0)))
+        (bench-trsm-rounds kern l nn x n (fx+ r 1) (if (fx< ns best) ns best))))))
+
+(def- bench-trsm ((kern i64) (n i64)) -> i64 (!io !ffi !try)
+  (let* ((nn (fx* n n)) (l (buf (fx* nn 4))) (x (buf (fx* nn 4))))
+    (each 0 nn (lambda ((i i64)) -> i64
+      (ffi-write-f32 l (fx* i 4) 0.01) (ffi-write-f32 x (fx* i 4) 0.5) 0))
+    (each 0 n (lambda ((i i64)) -> i64
+      (ffi-write-f32 l (fx* (fx+ (fx* i n) i) 4) 1.0) 0))
+    (let ((best (bench-trsm-rounds kern l nn x n 0 1000000000000)))
+      (c-free l) (c-free x) best)))
+
+;; One timed reflector call on n x n, returning best-of-5 nanoseconds.
+(def- bench-hh-rounds ((kern i64) (a i64) (nn i64) (n i64) (v i64) (w i64) (r i64) (best i64)) -> i64 (!io !ffi !try)
+  (if (fx>= r 5) best
+    (let ((t0 (sys-time-ns)))
+      (must! (= (bench-hh-it kern a nn n n n v w 1065353216 1 0) 1) "bench HH call")
+      (let ((ns (fx- (sys-time-ns) t0)))
+        (bench-hh-rounds kern a nn n v w (fx+ r 1) (if (fx< ns best) ns best))))))
+
+(def- bench-hh ((kern i64) (n i64)) -> i64 (!io !ffi !try)
+  (let* ((nn (fx* n n)) (a (buf (fx* nn 4))) (v (buf (fx* n 4))) (w (buf (fx* n 4))))
+    (each 0 nn (lambda ((i i64)) -> i64 (ffi-write-f32 a (fx* i 4) 0.01) 0))
+    (each 0 n (lambda ((i i64)) -> i64 (ffi-write-f32 v (fx* i 4) 0.5) 0))
+    (let ((best (bench-hh-rounds kern a nn n v w 0 1000000000000)))
+      (c-free a) (c-free v) (c-free w) best)))
+
+;; Prints one benchmark row (ns measured by the caller).
+(def- bench-report! ((label str) (n i64) (ns i64) (flops i64)) -> i64 !io
+  (print (cat "[BENCH] " label " " (str n) "x" (str n) " " (dec2 (f64/ (f64 flops) (f64 ns))) " GFLOP/s"))
+  0)
+
+;; Runs the TRSM benchmark at one size, per 64/256/1024.
+(def- bench-trsm-row! ((tr i64) (n i64)) -> i64 (!io !ffi !try)
+  (bench-report! "trsm" n (bench-trsm tr n) (fx* (fx* n n) (fx- n 1)))
+  0)
+
+;; Runs the reflector benchmark at one size, per 64/256/1024.
+(def- bench-hh-row! ((hh i64) (n i64)) -> i64 (!io !ffi !try)
+  (bench-report! "householder" n (bench-hh hh n) (fx* (fx* n n) 4))
+  0)
+
+;; Runs the TRSM and reflector benchmarks at 64, 256 and 1024.
+(def- bench! ((so str)) -> i64 (!io !ffi !try !dyn)
+  (let ((lib (c-open so 2)))
+    (must! (not (= lib 0)) "dlopen benchmark")
+    (unwind-protect
+      (let* ((tr (entry lib "aln_linalg_trsm_lower_unit_f32"))
+             (hh (entry lib "aln_linalg_householder_apply_left_f32")))
+        (bench-trsm-row! tr 64) (bench-trsm-row! tr 256) (bench-trsm-row! tr 1024)
+        (bench-hh-row! hh 64) (bench-hh-row! hh 256) (bench-hh-row! hh 1024))
+      (must! (= (c-close lib) 0) "dlclose benchmark"))))
+
+;; Bounded build command with timeout 60; retains full diagnostics on failure.
+(def- step! ((args (list str))) -> i64 !exec
+  (let ((r (sh/exec-timeout 60 nil args "")))
+    (if (= (at r 0) 124)
+      (must! nil (cat (car args) " timed out after 60s: " (at r 1) (at r 2)))
+      (must! (= (at r 0) 0) (cat (car args) ": " (at r 1) (at r 2))))))
+
+;; Runs argv with timeout 60 and returns the ExecResult vec.
+(def- run-out ((args (list str))) -> (vec any) !exec (sh/exec-timeout 60 nil args ""))
+
+;; Compiles a verified kernel object and runs the full suite at one opt level.
+(def- profile! ((alien str) (verifier str) (cc (list str)) (dir str) (opt str) (pg i64))
+    -> i64 (!io !exec !ffi !actors !try !dyn)
+  (let ((obj (cat dir "/linalg.o")) (so (cat dir "/liblinalg.so")))
+    (step! (list alien "--file" "ext/ml/rt_aln/cpu/simd/linalg_f64_kernels.als" "--target" "x86-64-linux"
+                 opt "--allow-fp-simd" "--verify-ir" "--ir-verify-bin" verifier "--out-obj" obj))
+    (step! (append cc (list "-shared" "-Wl,-z,defs" "-o" so obj)))
+    (check! so pg)
+    (print (cat "[PASS] " opt " f64 linalg"))
+    (if (equal (sh/getenv "ALIEN_F64_LINALG_BENCH") "1")
+      (progn (bench! so) 0)
+      (progn (print "[SKIP] benchmark off (ALIEN_F64_LINALG_BENCH=1 required)") 0))))
+
+;; Runs as an opt-in hosted Linux x86-64 ABI suite.
+(def main () -> i64 (!io !exec !ffi !fs !fs-ro !actors !try !dyn)
+  (let ((alien (sh/getenv-or "ALIEN" "build/alien"))
+        (verifier (sh/getenv-or "ALIEN_IR_VERIFY_BIN" "build/alien-ir-verify"))
+        (os (s/trim (at (run-out '("uname" "-s")) 1)))
+        (arch (s/trim (at (run-out '("uname" "-m")) 1))) (cc (ch/cc-command)))
+    (cond
+      ((not (and (equal os "Linux") (equal arch "x86_64"))) (print "[SKIP-SUITE] f64 linalg: requires Linux x86-64") 0)
+      ((null cc) (print "[SKIP-SUITE] f64 linalg: C linker not found") 0)
+      ((not (sh/exec-p alien)) (print (cat "[SKIP-SUITE] f64 linalg: " alien " not found")) 0)
+      ((not (sh/exec-p verifier)) (print (cat "[SKIP-SUITE] f64 linalg: " verifier " not found")) 0)
+      (t
+       (let* ((pg (c-sysconf 30))) ; sysconf(_SC_PAGESIZE) on Linux x86-64
+         (must! (fx> pg 0) "sysconf(_SC_PAGESIZE)")
+         (must! (not (f64< (worst-gap 0.0 (f64/ 0.0 0.0) 1.0) 1.0e-5)) "oracle must reject NaN")
+         (sh/with-temp-dir "f64linalg" (lambda ((dir str)) -> i64
+           (profile! alien verifier cc dir "-O1" pg)
+           (profile! alien verifier cc dir "-O2" pg)
+           (profile! alien verifier cc dir "-Os" pg)))
+         (print "[PASS] linalg_f64_kernels")
+         0)))))
