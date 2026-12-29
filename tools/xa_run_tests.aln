@@ -1649,6 +1649,7 @@
     (xrt-cmd-job "ffi-cstruct-call" "" (xrt-aln-script repo "tests/multi_target/ffi/ffi_cstruct_call_test.aln" nil) env wd 240)
     (xrt-cmd-job "ffi-indirect-cfn-call" "" (xrt-aln-script repo "tests/multi_target/ffi/ffi_indirect_cfn_call_test.aln" nil) env wd 240)
     (xrt-cmd-job "ffi-callback-shared-rt" "" (xrt-aln-script repo "tests/multi_target/ffi/ffi_callback_shared_rt_test.aln" nil) env wd 300)
+    (xrt-cmd-job "lib-otel-throw-unwind" "" (xrt-aln-script repo "tests/multi_target/lib_objects/lib_otel_throw_unwind_test.aln" nil) env wd 300)
     (xrt-cmd-job "lib-defer-cleanup" "" (xrt-aln-script repo "tests/multi_target/lib_objects/lib_defer_cleanup_test.aln" nil) env wd 180)
     (xrt-cmd-job "wave4o2-lvf-bmi2-parity" "" (xrt-aln-script repo "tests/multi_target/codegen/wave4o2_lvf_bmi2_parity_test.aln" nil) env wd 180)
     (xrt-cmd-job "w4p3-a64-neon-splat" "" (xrt-aln-script repo "tests/multi_target/aarch64/w4p3_a64_neon_splat_test.aln" nil) env wd 180)

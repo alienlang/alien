@@ -1915,6 +1915,7 @@
 (def- xa-be-a64-tramp-sh-entry-o2 (specs lib-p tgt-desc lse-p acc)
   (->> acc
     (cons '(lbl "__xa_a64_tramp_entry"))
+    (xa-rev-prepend (if (xa-air-rt-target-otel-p tgt-desc) '((add-i12 17 28 18) (ldr-x 16 17 3624) (str-x 16 9 152) (ldr-x 16 17 3640) (str-x 16 9 160)) nil))
     (xa-be-a64-emit-load-off-onto 'x 10 28 70040 17)
     (xa-be-a64-emit-load-off-onto 'x 16 28 70072 17) (cons '(orr-r 10 10 16))
     (xa-be-a64-emit-load-off-onto 'x 16 28 70064 17) (xa-rev-prepend '((orr-r 10 10 16) (cbnz 10 ".Ltramp_sh_rin") (str-x 31 9 136)))
@@ -1937,7 +1938,6 @@
     (xa-be-a64-emit-store-off-onto 'x 29 28 344 17) (cons '(add-i 16 31 0))
     (xa-be-a64-emit-store-off-onto 'x 16 28 352 17)
     (xa-be-a64-emit-store-off-onto 'x 12 28 360 17)
-    (xa-rev-prepend (if (xa-air-rt-target-otel-p tgt-desc) '((add-i12 17 28 18) (ldr-x 16 17 3624) (str-x 16 9 152) (ldr-x 16 17 3640) (str-x 16 9 160)) nil))
     (xa-rev-prepend
       (if (xa-air-rt-target-otel-p tgt-desc)
         '((ldr-x 9 28 208) (cmp-i 9 0) (bcond "eq" ".Ltramp_sh_cbz") (add-i 10 9 64) (add-i12 11 28 15) (add-i 11 11 1952) (cmp-r 10 11) (bcond "cc" ".Ltramp_sh_cbp") (cmp-r 9 11) (bcond "cs" ".Ltramp_sh_cbn") (add-i12 10 28 16) (add-i 10 10 1120) (b ".Ltramp_sh_cbp") (lbl ".Ltramp_sh_cbn") (add-i12 11 28 17) (cmp-r 10 11))
@@ -2048,6 +2048,7 @@
          (cb-nj (cat ".Ltramp_cbn_" c-sym))
          (cb-push (cat ".Ltramp_cbp_" c-sym))
          (a-f (->> acc
+                (xa-be-a64-tramp-save-otel-onto (xa-air-rt-target-otel-p tgt-desc) base)
                 (xa-be-a64-emit-load-off-onto 'x 9 28 70040 17)
                 (xa-be-a64-emit-load-off-onto 'x 10 28 70072 17)
                 (cons '(orr-r 9 9 10))
@@ -2076,7 +2077,6 @@
                 (xa-cl2 'lbl reent-in) (cons '(movz 16 1 0))
                 (xa-be-a64-emit-store-off-onto 'x 16 31 reent-off 17)
                 (xa-be-a64-tramp-save-tc-opt tc-specs base out-p)
-                (xa-be-a64-tramp-save-otel-onto (xa-air-rt-target-otel-p tgt-desc) base)
                 (xa-be-a64-emit-load-off-onto 'x 16 28 70040 17)
                 (cons '(add-i 16 16 1))
                 (xa-be-a64-emit-store-off-onto 'x 16 28 70040 17))))
