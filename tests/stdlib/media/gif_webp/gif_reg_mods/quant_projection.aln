@@ -1,0 +1,164 @@
+;;; Exact direct-mapping reference for projected GIF palette searches and their boundaries.
+(module gif_webp.gif_reg_mods.quant_projection
+  (export projection-regressions)
+  (import gif_quant :as q)
+
+  ;; Computes the RGB444 key independently of the production bit expression.
+  (def- bucket ((rgb i64)) -> i64
+    (fx+ (fxshr (fxand rgb 255) 4)
+         (fx+ (fx* 16 (fxshr (fxand (fxshr rgb 8) 255) 4)) (fx* 256 (fxshr rgb 20)))))
+
+  ;; Scans every palette entry, preferring seeded representatives, then exact center distance and index.
+  (def- reference-index ((pal i64-vec) (k i64) (i i64) (rep i64) (best i64) (dist i64)) -> i64
+    (if (fx= i 256) (if (fx>= rep 0) rep best)
+      (let* ((v (i64-vec-ref pal i))
+             (dr (fx- (fx+ 8 (fx* 16 (fxmod k 16))) (fxand v 255)))
+             (dg (fx- (fx+ 8 (fx* 16 (fxmod (fx/ k 16) 16))) (fxand (fxshr v 8) 255)))
+             (db (fx- (fx+ 8 (fx* 16 (fx/ k 256))) (fxshr v 16)))
+             (d (fx+ (fx* dr dr) (fx+ (fx* dg dg) (fx* db db)))))
+        (reference-index pal k (fx+ i 1)
+          (if (and (fx< rep 0) (fx= (bucket v) k)) i rep)
+          (if (fx< d dist) i best) (if (fx< d dist) d dist)))))
+
+  ;; Covers all four red bands, 63-to-64 crossing, wide-R and wide-B fallbacks, and transparency.
+  (def- raster ((v !u8-vec) (i i64) (n i64) (shape i64) (seed i64)) -> u8-vec
+    (if (fx>= i n) v
+      (let* ((r0 (fxmod (fx+ i seed) (case shape (0 32) (1 16) (2 63) (3 64) (4 65) (5 256) (6 64) (else 32))))
+             (r (if (fx= shape 4) (fx+ 32 r0) (fx+ (fx* 64 (fxmod seed 4)) r0)))
+             (g (fxand (fx+ (fx* i 13) (fxshr i 4)) 255))
+             (b (fxand (fx+ (fx* i 31) (fxshr i 3)) 255))
+             (rgb (fxor (fxand r 255) (fxor (fxshl (case shape (1 (fxand g 31)) (6 (fxand g 127)) (else g)) 8)
+                                           (fxshl (if (fx= shape 7) (fxmod b 240) b) 16))))
+             (alpha (if (and (fx= (fxand seed 1) 1) (fx= (fxmod i 17) 0)) 0 255)))
+        (raster (u8-vec-set-u32 v (fx* i 4) (fxor rgb (fxshl alpha 24))) (fx+ i 1) n shape seed))))
+
+  ;; Checks all mapped pixels against the exhaustive reference, including representative and distance ties.
+  (def- pixels-ok? ((raw u8-vec) (pal i64-vec) (idx u8-vec) (first i64) (i i64) (n i64)) -> bool
+    (if (fx>= i n) t
+      (let* ((px (u8-vec-u32-at raw (fx* i 4)))
+             (want (if (fx< (fxshr px 24) 128) 0
+                     (reference-index pal (bucket (fxand px 16777215)) first -1 first 200000))))
+        (and (fx= want (u8-vec-ref idx i)) (pixels-ok? raw pal idx first (fx+ i 1) n)))))
+
+  ;; Exercises empty/partial rasters, 255/256/257-pixel lengths and direct widths -1, 0 and 33554431.
+  ;; The largest accepted width is exercised only with an empty raster, avoiding huge dither buffers.
+  (def- cases-ok? ((case-no i64)) -> bool
+    (if (fx>= case-no 128) t
+      (let* ((shape (fxmod case-no 8)) (seed (fx/ case-no 8))
+             (n (case seed (0 0) (1 1) (2 255) (3 256) (4 257) (else 1024)))
+             (raw (raster (u8-vec-make (fx+ (fx* n 4) (fxmod seed 4)) 0) 0 n shape seed))
+             (quant (q/quantize raw (case (fxmod seed 3) (0 0) (1 -1) (else 33554431)) t))
+             (first (if (q/quant-transparent quant) 1 0)))
+        (and (fx= (u8-vec-len (q/quant-indices quant)) n)
+             (pixels-ok? raw (q/quant-palette quant) (q/quant-indices quant) first 0 n)
+             (cases-ok? (fx+ case-no 1))))))
+
+  ;; Forces an unseeded midpoint tie: two frequent representatives straddle the chosen axis equally.
+  (def- tie-raster ((v !u8-vec) (i i64) (axis i64)) -> u8-vec
+    (if (fx>= i 699) v
+      (let* ((j (fx/ (fx- i 190) 2))
+             (r (if (fx< i 190) 24 (fx+ 15 (fxshl (fxshr j 6) 4))))
+             (g (cond ((fx< i 100) (if (fx= axis 1) 0 24))
+                      ((fx< i 190) (if (fx= axis 1) 48 24))
+                      (t (fx+ (if (fx= axis 1) 143 15) (fxshl (fxand j 7) 4)))))
+             (b (cond ((fx< i 100) (if (fx= axis 2) 0 24))
+                      ((fx< i 190) (if (fx= axis 2) 48 24))
+                      (t (fx+ 143 (fxshl (fxand (fxshr j 3) 7) 4)))))
+             (rgb (if (fx= i 698) 1579032 (fxor r (fxor (fxshl g 8) (fxshl b 16))))))
+        (tie-raster (u8-vec-set-u32 v (fx* i 4) (fxor rgb 4278190080)) (fx+ i 1) axis))))
+
+  ;; Ensures equality pruning preserves the lower original index in projected-G and default-axis searches.
+  (def- tie-ok? ((axis i64)) -> bool
+    (let* ((raw (tie-raster (u8-vec-make 2796 0) 0 axis))
+           (quant (q/quantize raw 699 nil)))
+      (and (fx= (u8-vec-ref (q/quant-indices quant) 698) 0)
+           (pixels-ok? raw (q/quant-palette quant) (q/quant-indices quant) 0 0 699))))
+
+  ;; Emits distinct RGB444 centers with four red bins and a full green span, plus optional transparency.
+  (def- admission-raster ((v !u8-vec) (i i64) (n i64)) -> u8-vec
+    (if (fx>= i n) v
+      (let* ((r (fx+ 8 (fxshl (fxand i 3) 4)))
+             (g (fx+ 8 (fxshl (fxand (fxshr i 2) 15) 4)))
+             (b (fx+ 8 (fxshl (fxshr i 6) 4))))
+        (admission-raster (u8-vec-set-u32 v (fx* i 4) (fxor r (fxor (fxshl g 8) (fxor (fxshl b 16) 4278190080))))
+                          (fx+ i 1) n))))
+
+  ;; Checks exact 255/256/257 occupied-bucket boundaries with and without the reserved transparent slot.
+  (def- admission-ok? ((n i64) (trans bool)) -> bool
+    (let* ((total (fx+ n (if trans 1 0)))
+           (raw (admission-raster (u8-vec-make (fx* total 4) 0) 0 n))
+           (quant (q/quantize raw 64 nil)))
+      (and (eq (q/quant-transparent quant) trans)
+           (pixels-ok? raw (q/quant-palette quant) (q/quant-indices quant) (if trans 1 0) 0 total))))
+
+  ;; Builds the binary-boundary adversary: 256 repeated colors and 768 singleton colors, plus transparency.
+  ;; Selected R spans 0..63, G spans only 111..144, and B spans 0..240, so red must remain the search axis.
+  (def- crossing-raster ((v !u8-vec) (i i64)) -> u8-vec
+    (if (fx>= i 1280) v
+      (let* ((j (if (fx< i 512) (fx/ i 2) (fx- i 256)))
+             (r (if (fx< i 512) (case (fx/ j 64) (0 0) (1 16) (2 32) (else 63))
+                    (fx+ 72 (fx* 16 (fx/ (fx- j 256) 64)))))
+             (g (case (fxmod (fx/ j 16) 4) (0 111) (1 112) (2 128) (else 144)))
+             (b (fx+ (if (fx< i 512) 0 8) (fx* 16 (fxmod j 16)))))
+        (crossing-raster (u8-vec-set-u32 v (fx* i 4) (fxor r (fxor (fxshl g 8) (fxor (fxshl b 16) 4278190080))))
+                         (fx+ i 1)))))
+
+  ;; Verifies transparent old-axis mapping, including the green power-of-two crossing.
+  (def- crossing-ok? () -> bool
+    (let* ((raw (crossing-raster (u8-vec-make 5124 0) 0)) (quant (q/quantize raw 16 nil)))
+      (and (q/quant-transparent quant) (pixels-ok? raw (q/quant-palette quant) (q/quant-indices quant) 1 0 1281))))
+
+  ;; Adds one uncompressed scalar Floyd-Steinberg residual to a future pixel, independently of packed lanes.
+  (def- add-error ((err !i32-vec) (i i64) (n i64) (dr i64) (dg i64) (db i64) (weight i64)) -> !i32-vec
+    (if (or (fx< i 0) (fx>= i n)) err
+      (let* ((k (fx* i 3))
+             (r (fx+ (i32-vec-ref err k) (fx* dr weight)))
+             (g (fx+ (i32-vec-ref err (fx+ k 1)) (fx* dg weight)))
+             (b (fx+ (i32-vec-ref err (fx+ k 2)) (fx* db weight))))
+        (i32-vec-set (i32-vec-set (i32-vec-set err k r) (fx+ k 1) g) (fx+ k 2) b))))
+
+  ;; Clamps a scalar corrected channel after signed floor division by sixteen.
+  (def- corrected ((v i64) (e i64)) -> i64
+    (let ((x (fx+ v (fxshr e 4))))
+      (cond
+        ((fx< x 0) 0)
+        ((fx> x 255) 255)
+        (t x))))
+
+  ;; Checks every dithered index with an exhaustive nearest oracle and independent per-pixel error storage.
+  (def- dither-ok? ((raw u8-vec) (pal i64-vec) (idx u8-vec) (first i64) (w i64) (i i64) (err !i32-vec)) -> bool
+    (let ((n (u8-vec-len idx)))
+      (if (fx>= i n) t
+        (let* ((px (u8-vec-u32-at raw (fx* i 4))) (k (fx* i 3))
+               (r (corrected (fxand px 255) (i32-vec-ref err k)))
+               (g (corrected (fxand (fxshr px 8) 255) (i32-vec-ref err (fx+ k 1))))
+               (b (corrected (fxand (fxshr px 16) 255) (i32-vec-ref err (fx+ k 2))))
+               (trans (fx< (fxshr px 24) 128))
+               (want (if trans 0 (reference-index pal (bucket (fxor r (fxor (fxshl g 8) (fxshl b 16)))) first -1 first 200000)))
+               (chosen (i64-vec-ref pal want))
+               (dr (fx- r (fxand chosen 255))) (dg (fx- g (fxand (fxshr chosen 8) 255))) (db (fx- b (fxshr chosen 16)))
+               (x (fxmod i w)))
+          (and (fx= want (u8-vec-ref idx i))
+               (dither-ok? raw pal idx first w (fx+ i 1)
+                 (if trans err
+                   (let* (((e1 !i32-vec) (if (fx< x (fx- w 1)) (add-error err (fx+ i 1) n dr dg db 7) err))
+                          ((e2 !i32-vec) (if (fx> x 0) (add-error e1 (fx- (fx+ i w) 1) n dr dg db 3) e1))
+                          ((e3 !i32-vec) (add-error e2 (fx+ i w) n dr dg db 5)))
+                     (if (fx< x (fx- w 1)) (add-error e3 (fx+ (fx+ i w) 1) n dr dg db 1) e3)))))))))
+
+  ;; Forces narrow-R/wide-G palettes through real dithering at widths 1, 16, 17 and 65, in every red band.
+  (def- dither-cases-ok? ((i i64)) -> bool
+    (if (fx>= i 16) t
+      (let* ((raw (raster (u8-vec-make 4096 0) 0 1024 7 (fx/ i 4)))
+             (w (case (fxmod i 4) (0 1) (1 16) (2 17) (else 65))) (quant (q/quantize raw w t))
+             (first (if (q/quant-transparent quant) 1 0)))
+        (and (dither-ok? raw (q/quant-palette quant) (q/quant-indices quant) first w 0 (i32-vec-make 3072 0))
+             (dither-cases-ok? (fx+ i 1))))))
+
+  ;; Keeps admission boundaries, exhaustive direct/dither oracles, transparent fallback cases and midpoint ties.
+  (def projection-regressions () -> bool
+    (and (cases-ok? 0) (crossing-ok?) (dither-cases-ok? 0)
+         (fx= (u8-vec-len (q/quant-indices (q/quantize (u8-vec-make 0 0) 33554430 t))) 0)
+         (tie-ok? 1) (tie-ok? 2)
+         (admission-ok? 255 nil) (admission-ok? 256 nil) (admission-ok? 257 nil)
+         (admission-ok? 255 t) (admission-ok? 256 t) (admission-ok? 257 t))))

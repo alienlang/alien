@@ -17,6 +17,7 @@
   (import gif_webp.webp_anim :only (vp8l-m2j-anim-regressions))
   (import gif_webp.webp_parallel :only (vp8l-distance-tables webp-par-batch-and-anim-parity
           webp-par-errors-bombs-and-nested webp-par-tight-budgets-and-mutants))
+  (import gif_webp.gif_reg_mods.quant_projection :only (projection-regressions))
   (import gif_webp.oracles_gif :only (gif-encoded-fixture))
   (import gif_webp.oracles_webp :only (webp-encoded-fixture))
 
@@ -51,6 +52,7 @@
       ("FAIL: GIF LZW pixel cap and 256-color quant stack safety" (gif-lzw-cap-and-quant-o1-stack))
       ("FAIL: GIF LZW out-of-range index validation" (gif-lzw-out-of-range-indices))
       ("FAIL: GIF Wave M3B encode/quant regressions" (gif-m3b-enc-quant-regressions))
+      ("FAIL: GIF projected palette exact mapping" (projection-regressions))
       ("FAIL: VP8L transform round trips" (vp8l-roundtrips (list 2 4 16 256 257)))
       ("FAIL: VP8L R5 pixel-stream round trips" (vp8l-r5-roundtrips (list 0 1 2 3)))
       ("FAIL: VP8L 14 predictors" (vp8l-predictors 0 (list 0 90 110 60 100 92 95 100 105 85 90 110 100 100)))
