@@ -2,6 +2,7 @@
 ;;; failed flush after a reboot, and manifest slots that differ from .created in one field.
 
 (module step_cases.store_lifecycle
+  (import result :as res)
   (import db_mobile.store :as st)
   (import step_cases.store_kit :only (steps chk all= perr= fails patch ed1 ed2 mk-slot mk-gen created stable
       fill-quar native-fs create open-rw open-any open-ro destroy degraded-p seed pend dur))
@@ -36,6 +37,24 @@
                  (:check (and (perr= (open-rw proc2 "notes") 8) (degraded-p proc2 "notes"))))
                 (and (equal (st/writefailedrec-boot-id m2) "boot-2")
                      (perr= (open-rw (st/sim-reboot bad t "boot-3") "notes") 0)))))
+
+  ;; A successful flush must leave sibling changes eligible and leave lost deletions blocked until another unlink.
+  (def- scoped-writeback-ok ((fs st/SimFs)) -> bool
+    (steps
+      ((:let seeded (seed fs "notes" (ed1) "old" "durable"))
+       (removed (st/sim-unlink-step seeded "notes" (ed1) "old"))
+       (dirty (st/sim-write removed "notes" (ed2) "new" "sibling"))
+       ((res/Err (cons lost (st/StorePersistFailed)))
+        (st/sim-flush-data (st/sim-set-fail-flush dirty 1) "notes" (ed1) 2))
+       (skipped (st/sim-flush-data (st/sim-crash lost nil) "notes" (ed1) 2))
+       (:check (equal (dur skipped "notes" (ed1) "old") "durable"))
+       (:check (equal (dur skipped "notes" (ed2) "new") ""))
+       (sibling (st/sim-flush-data skipped "notes" (ed2) 2))
+       (:check (equal (dur sibling "notes" (ed2) "new") "sibling"))
+       (retried (st/sim-unlink-step sibling "notes" (ed1) "old"))
+       (done (st/sim-flush-data retried "notes" (ed1) 2)))
+      (and (equal (dur done "notes" (ed1) "old") "")
+           (equal (dur done "notes" (ed2) "new") "sibling"))))
 
   ;; Group 5: name-level lifecycle, edition-scoped flushes, real admn-select, heap-budget check, none zero-flush/probe,
   ;; multi-edition invariants, and lost-writeback hazard.
@@ -86,4 +105,4 @@
                        (perr= (create (st/sim-set-fail-write fs0 1) "notes" (ed1) 2 2) 10)
                        (perr= (create (st/sim-set-fail-write fs0 5) "notes" (ed1) 2 2) 7))))
            (steps ((f1 (create fs0 "notes" (ed1) 2 2)))
-             (and (slot-durability-ok f1) (reboot-mark-ok f1)))))))
+             (and (slot-durability-ok f1) (reboot-mark-ok f1) (scoped-writeback-ok f1)))))))
