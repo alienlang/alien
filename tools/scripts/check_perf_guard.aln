@@ -307,24 +307,23 @@
             (fsync-rss-bins-loop cfg (cdr rs)
               (pgm/add-err st (cat (at r 0) " fsync failed (" p ", errno=" (str (fx- 0 rc)) ")"))
               seen2 acc)))))))
-;; Pre-seeds already-synced C host binaries and flushes remaining RSS scenario binaries (e.g., rt_mem_rss.elf) before Private_Dirty sampling; returns #(clean-rs st').
+;; Pre-seeds already-synced C-ABI host binaries and flushes remaining RSS scenario binaries (e.g., rt_mem_rss.elf) before Private_Dirty sampling; returns #(clean-rs st').
 (def- fsync-rss-bins ((cfg any) (rs (list any)) (st any)) -> (vec any) (!fs)
   (let* ((s0 (make-map))
          (s1 (if (stringp (get cfg "lib-trim-bin")) (put s0 (get cfg "lib-trim-bin") 0) s0))
          (s2 (if (stringp (get cfg "lib-rss-bin")) (put s1 (get cfg "lib-rss-bin") 0) s1)))
     (fsync-rss-bins-loop cfg rs st s2 nil)))
-;; Links a C host binary against an Alien .o object with optional extra C flags; returns #(bin-or-nil st).
-(def- link-c-host ((cfg any) (st any) (obj-name str) (c-rel str) (bin-name str) (extra-cc (list str)) (skip-label str)) -> (vec any) (!io !fs-ro !fs !exec !try)
+;; Builds the driver of host binary bin-name and links it with an Alien --lib .o object; returns #(bin-or-nil st).
+(def- link-als-host ((cfg any) (st any) (obj-name str) (bin-name str) (skip-label str)) -> (vec any) (!io !fs-ro !fs !exec !try)
   (let* ((obj (cat (get cfg "work") "/" obj-name)) (cc (get cfg "cc")) (bin (cat (get cfg "work") "/" bin-name)))
     (cond ((not (and (sh/file-p obj) (fx> (sh/file-size obj) 0))) (vec nil st))
       ((not (stringp cc)) (vec nil (put st "skips" (cons (cat skip-label ": no C compiler (set CC)") (get st "skips")))))
-      (t (let ((r (sh/exec-cmd (append (s/split-ws cc) (append extra-cc (list "-O2" "-o" bin (cat (get cfg "root") "/" c-rel) obj "-lm" "-pthread")))
-                               "")))
-           (if (fx= (at r 0) 0)
+      (t (let ((err (pgm/build-lib-host (get cfg "root") (s/split-ws cc) bin bin-name obj)))
+           (if (equal err "")
              (let ((frc (fsync-file bin)))
                (if (fx= frc 0) (vec bin st)
                  (vec nil (pgm/add-err st (cat bin-name " fsync failed (" bin ", errno=" (str (fx- 0 frc)) ")")))))
-             (vec nil (pgm/add-err st (cat bin-name " link failed: " (pgm/tail-text (at r 2)))))))))))
+             (vec nil (pgm/add-err st (cat bin-name " " (pgm/tail-text err))))))))))
 ;; Measured runtime tasks for repetition rep (plus leafA/leafC when leaf-bin is linked).
 (def- run-tasks ((cfg any) (rep i64)) -> (list any) (let ((base (run-tasks-loop (get cfg "runs") cfg rep nil)))
     (if (get cfg "leaf-bin") (append base (list (make-task cfg 100000 (cat "r:leafA:" (str rep))
@@ -660,7 +659,7 @@
 (def- rss-helper-status ((cfg any) (st any)) -> any (let* ((cids (append (pgc/compile-ids (get cfg "compiles"))
                        (append (if (get cfg "stage2") (list "stage2_self") nil) (pgc/compile-ids (get cfg "devloop-runs")))))
          (sel (pairp (pgc/keep-strs (pgc/rss-compiles) cids nil)))) (cond ((not sel) st)
-      ((equal (get cfg "rss-helper") "failed") (pgm/add-err st "mem.*.max_rss_kb: building maxrss.c failed"))
+      ((equal (get cfg "rss-helper") "failed") (pgm/add-err st "mem.*.max_rss_kb: building maxrss.als failed"))
       ((equal (get cfg "rss-helper") "no-cc") (put st "skips" (cons "mem.*.max_rss_kb: no C compiler (set CC)" (get st "skips")))) (t st))))
 ;; Runs tasks: single-core tasks via dynamic pool, multi-worker ACR tasks solo on 4 dedicated cores.
 (def- run-task-batch ((cfg any) (tasks (list any))) -> any (!io !fs-ro !exec !actors !try)
@@ -682,7 +681,7 @@
            (st2 (pgm/absorb-leaf-v3 cfg (absorb-runs cfg st1 rr (pgc/run-ids (get cfg "runs")) rep) rr rep))) (extra-reps cfg st2 (fx+ rep 1)))))
 ;; Copies all entries from src into dst.
 (def- merge-map-all ((dst any) (src any) (ks (list any))) -> any (if (null ks) dst (merge-map-all (put dst (car ks) (get src (car ks))) src (cdr ks))))
-;; Executes clean isolated phases: (1) measured compiles (Band 2) + non-RSS rep backfill (Band 1) + pinned cost-0 builds (Band 0, only when CPU pinning is active; otherwise build-before-compile barrier), (2) link C hosts & run rep-1..reps runtimes + RSS rep-compiles + RSS scenarios + cachegrind + solo devloop + isolated stage2_self, (3) sizes, formats, and invariants.
+;; Executes clean isolated phases: (1) measured compiles (Band 2) + non-RSS rep backfill (Band 1) + pinned cost-0 builds (Band 0, only when CPU pinning is active; otherwise build-before-compile barrier), (2) link C-ABI hosts & run rep-1..reps runtimes + RSS rep-compiles + RSS scenarios + cachegrind + solo devloop + isolated stage2_self, (3) sizes, formats, and invariants.
 (def- measure-all ((cfg0 any)) -> (vec any) (!io !fs-ro !fs !exec !actors !try)
   (let* ((st0a (rss-helper-status cfg0 (map "samples" (make-map) "errors" nil "skips" nil "notes" nil)))
          (st0b (if (and (get cfg0 "perf") (not (get cfg0 "perf-full"))) (put st0a "skips"
@@ -703,15 +702,13 @@
                         (rc (pgm/run-dynamic-pool cfg0 ct1))) (merge-map-all rc rb (map-keys rb)))))
          (st1a (absorb-compiles cfg0 (link-darwin-rt-bins cfg0 (check-builds cfg0 st0 res1 (get cfg0 "builds")) (get cfg0 "builds")) res1
                                 (pgc/compile-ids par-cs) 1)) (st1 (absorb-phase1-extra cfg0 st1a res1 p1-extra-ids 2))
-         ;; Link C hosts (leaf_call, lib_trim_host, and lib_rss_host) and symlink build/ tools.
+         ;; Link C-ABI hosts (leaf_call, lib_trim_host, and lib_rss_host) and symlink build/ tools.
          (lk-leaf (if (not (null (pgc/find-build (get cfg0 "builds") "leaf")))
-                    (link-c-host cfg0 st1 "rt_leaf.o" "bench/perf_guard/leaf_call.c" "leaf_call" nil "runtime.leaf_cabi")
+                    (link-als-host cfg0 st1 "rt_leaf.o" "leaf_call" "runtime.leaf_cabi")
                     (vec nil st1))) (lk-trim (if (not (null (pgc/find-build (get cfg0 "builds") "lib_trim_mod")))
-                    (link-c-host cfg0 (at lk-leaf 1) "rt_lib_trim_mod.o" "bench/perf_guard/lib_rss_host.c"
-                                 "lib_trim_host" (list "-DTRIM_ONLY") "mem.rss_lib_trim") (vec nil (at lk-leaf 1))))
+                    (link-als-host cfg0 (at lk-leaf 1) "rt_lib_trim_mod.o" "lib_trim_host" "mem.rss_lib_trim") (vec nil (at lk-leaf 1))))
          (lk-rss (if (not (null (pgc/find-build (get cfg0 "builds") "lib_rss_mod")))
-                   (link-c-host cfg0 (at lk-trim 1) "rt_lib_rss_mod.o" "bench/perf_guard/lib_rss_host.c"
-                                "lib_rss_host" nil "mem.rss_jpeg_12mp") (vec nil (at lk-trim 1)))) (_lt (link-tools cfg0 (get cfg0 "runs")))
+                   (link-als-host cfg0 (at lk-trim 1) "rt_lib_rss_mod.o" "lib_rss_host" "mem.rss_jpeg_12mp") (vec nil (at lk-trim 1)))) (_lt (link-tools cfg0 (get cfg0 "runs")))
          (cfg (put (put (put (put cfg0 "p1-nonrss-reps" (pairp p1-nonrss)) "leaf-bin" (at lk-leaf 0))
                         "lib-trim-bin" (at lk-trim 0)) "lib-rss-bin" (at lk-rss 0)))
          ;; Phase 2: rep-1 runtimes, extra reps, RSS scenarios, cachegrind, solo RSS compiles, solo devloop, and stage2_self.

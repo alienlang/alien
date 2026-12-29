@@ -1,0 +1,247 @@
+;;; tests/tooling/perf_guard/perf_guard_hosts_test.aln -- The Typed Alien-S host drivers of the perf guard, built exactly as
+;;; tools/scripts/check_perf_guard.aln builds them: the peak-RSS wrapper maxrss, the leaf call driver and the two library
+;;; RSS hosts. Each driver must report good runs in the format the guard parses and reject every fault planted here, in
+;;; the Alien library it drives, in its own reference code, in the child it measures, and in the /proc file it reads. The
+;;; history ledger and the guard's report must also hash the same files for each RSS host. CC picks the linker driver.
+(import sh :as sh)
+(import str :as s)
+(import bench :as bench)
+(import sjson :as js)
+(import perf_guard.measure :as pgm)
+(import perf_guard.report :as pgr)
+(import bench_history_debt :as bhd)
+
+(type Run (tuple i64 str str))
+
+;; Prepends label and what was seen to fails when ok is false.
+(def- chk ((label str) (ok bool) (seen Run) (fails (list str))) -> (list str)
+  (if ok fails (cons (cat label ": rc=" (str (at seen 0)) " " (format-sexp (at seen 1)) " " (format-sexp (at seen 2))) fails)))
+
+;; Runs argv with empty input.
+(def- run ((argv (list str))) -> Run !exec (sh/exec-cmd argv ""))
+
+;; Replaces the one occurrence of old in text, and raises when there is none so no planted fault can be a no-op.
+(def- plant ((text str) (old str) (new str)) -> str
+  (if (s/contains text old) (s/replace-all text old new) (error (cat "nothing to plant: " old))))
+
+;; True when words ws are "k=<unsigned decimal>" for each k in ks and then exactly rest.
+(def- fields-p ((ws (list str)) (ks (list str)) (rest (list str))) -> bool
+  (cond
+    ((null ks) (equal ws rest))
+    ((null ws) nil)
+    (t (let ((p (cat (car ks) "=")) (w (car ws)))
+         (and (s/starts-with w p) (numberp (s/parse-uint (sub w (len p) (len w)))) (fields-p (cdr ws) (cdr ks) rest))))))
+
+;; True when r exited with rc after printing the one line "<head> k=<n> ... <rest>".
+(def- line-p ((r Run) (rc i64) (head str) (ks (list str)) (rest str)) -> bool
+  (let ((out (at r 1)) (n (len head)))
+    (and (fx= (at r 0) rc) (s/starts-with out (cat head " ")) (s/ends-with out (cat " " rest "\n"))
+         (fx= (len (s/split-lines (s/trim out))) 1) (fields-p (s/split-ws (sub out n (len out))) ks (s/split-ws rest)))))
+
+;; Peak RSS wrapper: exit codes, output file, PATH lookup and a child whose memory is known.
+(def- test-maxrss ((cc (list str)) (tmp str) (f (list str))) -> (list str) (!io !fs-ro !fs !exec !try)
+  (let* ((bin (cat tmp "/maxrss")) (out (cat tmp "/rss")) (err (bench/build-maxrss "." cc bin)))
+    (if (not (equal err ""))
+      (cons (cat "maxrss does not build: " err) f)
+      (let* ((r0 (run (list bin))) (r1 (run (list bin out)))
+             (big (run (list bin out "dd" "if=/dev/zero" "of=/dev/null" "bs=64M" "count=1"))) (big-kb (rss-kb out))
+             (sml (run (list bin out "/bin/sh" "-c" "echo out; echo err >&2; exit 7"))) (sml-kb (rss-kb out))
+             (sig (run (list bin out "/bin/sh" "-c" "kill -9 $$"))) (sig-kb (rss-kb out))
+             (bare (bench/build-maxrss tmp cc (cat tmp "/bare")))
+             (gone (run (list bin out "/no/such/program"))) (dir (run (list bin tmp "/bin/sh" "-c" "echo ran"))))
+        (->> f
+          (chk "maxrss: a root without the sources is a reason and no error" (equal bare (cat "missing source: " tmp "/bench/perf_guard/host_io.als")) (vec 0 bare ""))
+          (chk "maxrss: no arguments are a usage error" (fx= (at r0 0) 125) r0)
+          (chk "maxrss: no program is a usage error" (fx= (at r1 0) 125) r1)
+          (chk (cat "maxrss: 64 MiB child found in PATH, measured " (str big-kb) " KiB")
+               (and (fx= (at big 0) 0) (fx>= big-kb 60000) (fx<= big-kb 140000)) big)
+          (chk (cat "maxrss: status 7 and both streams pass through, measured " (str sml-kb) " KiB")
+               (and (equal sml (vec 7 "out\n" "err\n")) (fx>= sml-kb 0) (fx< sml-kb 60000)) sml)
+          (chk "maxrss: a killed child is 128 plus the signal and still recorded" (and (fx= (at sig 0) 137) (fx>= sig-kb 0)) sig)
+          (chk "maxrss: a missing program is 127" (fx= (at gone 0) 127) gone)
+          (chk "maxrss: an unwritable output is 126 after the child ran" (and (fx= (at dir 0) 126) (equal (at dir 1) "ran\n")) dir))))))
+
+;; The peak that maxrss left in file path, in KiB, or -1 unless the file is one decimal number and a newline.
+(def- rss-kb ((path str)) -> i64 (!fs-ro !exec)
+  (let* ((t0 (read-file path)) (n (s/parse-uint (s/trim t0))))
+    (cond ((not (and (fixnump n) (equal t0 (cat (str n) "\n")))) -1)
+          ((equal (s/trim (at (run (list "uname" "-s")) 1)) "Darwin") (fx/ n 1024))
+          (t n))))
+
+;; Compiles --lib source text src into obj with the guard's flags for the leaf or the RSS modules.
+(def- lib-obj ((src str) (obj str) (flags (list str))) -> str (!fs !exec)
+  (let* ((path (cat obj ".aln")) (_w (write-file path src)) (r (run (append (list "build/alien" "--file" path "-O2" "--lib") (append flags (list "--out-obj" obj))))))
+    (if (fx= (at r 0) 0) obj (error (cat "library build failed: " (at r 1) (at r 2))))))
+
+;; Builds driver name of the checkout at root around library source src, and returns the binary.
+(def- host ((root str) (cc (list str)) (tmp str) (tag str) (name str) (src str)) -> str (!fs !exec)
+  (let* ((bin (cat tmp "/" name "-" tag))
+         (flags (if (equal name "leaf_call") (list "--strict-c-abi" "--strict-types" "--caps" "ffi") (list "--strict-types" "--strict-c-abi" "--lib-dir" "lib")))
+         (err (pgm/build-lib-host root cc bin name (lib-obj src (cat bin "-lib.o") flags))))
+    (if (equal err "") bin (error (cat name " does not build: " err)))))
+
+;; A checkout in which driver source file name has old replaced by new, sharing this one's build directory.
+(def- planted-root ((tmp str) (tag str) (name str) (old str) (new str)) -> str (!fs !fs-ro !exec)
+  (let* ((root (cat tmp "/root-" tag)) (dir (cat root "/bench/perf_guard")) (_m (sh/mkdir-p dir))
+         (_l (run (list "ln" "-s" (sh/abs-path "build") (cat root "/build"))))
+         (_i (write-file (cat dir "/host_io.als") (read-file "bench/perf_guard/host_io.als")))
+         (_d (write-file (cat dir "/" name) (plant (read-file (cat "bench/perf_guard/" name)) old new))))
+    root))
+
+;; One alien-mode run of the leaf driver of root around library source src.
+(def- leaf-run ((root str) (cc (list str)) (tmp str) (tag str) (src str)) -> Run (!fs !exec)
+  (run (list (host root cc tmp tag "leaf_call" src) "1000" "alien")))
+
+;; Leaf driver: both modes, the command line, wrong exports and reference leaves that no longer are the pinned code.
+(def- test-leaf ((cc (list str)) (tmp str) (f (list str))) -> (list str) (!io !fs-ro !fs !exec !try)
+  (let* ((src (read-file "bench/perf_guard/leaf_call.aln")) (good (host "." cc tmp "good" "leaf_call" src))
+         (keys (list "add1_ps" "mix_ps"))
+         (a (run (list good "1000" "alien"))) (c (run (list good "1000" "c"))) (z (run (list good "0" "c")))
+         (u1 (run (list good "1000"))) (u2 (run (list good "-1" "c"))) (u3 (run (list good "10" "cc"))) (u4 (run (list good "10" "alie")))
+         (add (leaf-run "." cc tmp "add" (plant src "(+ x 1)" "(+ x 2)")))
+         (neg (leaf-run "." cc tmp "neg" (plant src "(+ x 1)" "(if (< x 0) 1 (+ x 1))")))
+         (far (leaf-run "." cc tmp "far" (plant src "(+ x 1)" "(if (= x 999) 0 (+ x 1))")))
+         (rot (leaf-run "." cc tmp "rot" (plant src ") 13)" ") 12)")))
+         (mix (leaf-run (planted-root tmp "mix" "leaf_call_host.als" "(let ((x i64 (+ a b)))" "(if (= a 12345) (return 7)) (let ((x i64 (+ a b)))") cc tmp "slow-mix" src))
+         (inc (leaf-run (planted-root tmp "inc" "leaf_call_host.als" "-> i64 (return (+ x 1)))" "-> i64 (if (= x 12345) (return 12346)) (return (+ x 1)))")
+                        cc tmp "slow-add1" src)))
+    (->> f
+      (chk "leaf_call: alien mode" (line-p a 0 "RESULT leaf mode=alien calls=1000" keys "verify=OK") a)
+      (chk "leaf_call: c mode" (line-p c 0 "RESULT leaf mode=c calls=1000" keys "verify=OK") c)
+      (chk "leaf_call: zero calls" (equal z (vec 0 "RESULT leaf mode=c calls=0 add1_ps=0 mix_ps=0 verify=OK\n" "")) z)
+      (chk "leaf_call: missing mode" (fx= (at u1 0) 2) u1)
+      (chk "leaf_call: negative count" (fx= (at u2 0) 2) u2)
+      (chk "leaf_call: longer mode" (fx= (at u3 0) 2) u3)
+      (chk "leaf_call: shorter mode" (fx= (at u4 0) 2) u4)
+      (chk "leaf_call: wrong pg_add1" (equal add (vec 2 "" "")) add)
+      (chk "leaf_call: pg_add1 wrong for negative input" (equal neg (vec 2 "" "")) neg)
+      (chk "leaf_call: pg_add1 wrong inside the timed loop" (equal far (vec 2 "" "")) far)
+      (chk "leaf_call: wrong pg_mix" (equal rot (vec 2 "" "")) rot)
+      (chk "leaf_call: a slower reference mix with the right results" (equal mix (vec 2 "" "")) mix)
+      (chk "leaf_call: a slower reference add1 with the right results" (equal inc (vec 2 "" "")) inc))))
+
+;; Stand-ins for the 12 MP exports: a 3-byte "JPEG", a decode that returns the checksum expected of the real one after the
+;; callback, and the real transient. They let a driver fault show in milliseconds; the guard itself runs the real module.
+(def- jpeg-stub () -> str !fs-ro
+  (cat (read-file "bench/perf_guard/lib_trim_mod.aln")
+       "\n(extern-c host-sample-mid-rss \"pg_sample_mid_rss\" () -> i64)\n"
+       "(extern-c die \"abort\" () -> void)\n"
+       "(def make-jpeg ((p int) (cap int)) -> i64 !ffi (progn (ffi-write-bytes p 3 \"jpg\") 3))\n"
+       "(def decode ((p int) (n int) (w int) (h int)) -> i64 !ffi\n"
+       "  (if (and (equal (ffi-read-str p n) \"jpg\") (= w 1000) (= h 750)) (progn (host-sample-mid-rss) 1695311132) 5))\n"
+       "(export-c \"pg_make_12mp_jpeg\" make-jpeg ((p c-ptr) (cap i64)) -> i64)\n"
+       "(export-c \"pg_decode_resize_12mp\" decode ((p c-ptr) (n i64) (w i64) (h i64)) -> i64)\n"))
+
+;; One jpeg_12mp run of the RSS host around the stand-in library with old replaced by new.
+(def- jpeg-run ((cc (list str)) (tmp str) (tag str) (old str) (new str)) -> Run (!fs-ro !fs !exec)
+  (run (list (host "." cc tmp tag "lib_rss_host" (plant (jpeg-stub) old new)) "jpeg_12mp")))
+
+;; RSS hosts: both scenarios, the command line, and wrong checksums, a missing sample and a failed or killed child.
+(def- test-rss ((cc (list str)) (tmp str) (f (list str))) -> (list str) (!io !fs-ro !fs !exec !try)
+  (let* ((trim (read-file "bench/perf_guard/lib_trim_mod.aln"))
+         (tb (host "." cc tmp "good" "lib_trim_host" trim)) (jb (host "." cc tmp "good" "lib_rss_host" (jpeg-stub)))
+         (tk (list "peak_hwm_kb" "post_exit_rss_kb" "private_dirty_kb")) (jk (list "peak_hwm_kb" "mid_rss_kb" "idle_rss_kb" "private_dirty_kb"))
+         (t0 (run (list tb))) (t1 (run (list tb "lib_trim"))) (t2 (run (list tb "jpeg_12mp")))
+         (peak (pgm/result-field (at t0 1) "peak_hwm_kb")) (rest (pgm/result-field (at t0 1) "post_exit_rss_kb"))
+         (tsum (run (list (host "." cc tmp "sum" "lib_trim_host" (plant trim "s8 13 7" "s8 14 7")))))
+         (j0 (run (list jb "jpeg_12mp"))) (j1 (run (list jb "lib_trim")))
+         (jsum (jpeg-run cc tmp "sum" "1695311132" "1695311133"))
+         (jmid (jpeg-run cc tmp "mid" "(progn (host-sample-mid-rss) 1695311132)" "1695311132"))
+         (none (jpeg-run cc tmp "none" "\"jpg\") 3)" "\"jpg\") 0)")) (over (jpeg-run cc tmp "over" "\"jpg\") 3)" "\"jpg\") 4194305)"))
+         (kill (jpeg-run cc tmp "kill" "(progn (ffi-write-bytes" "(progn (die) (ffi-write-bytes"))
+         (lost (vec 1 "" "lib_rss_host: failed to generate 12MP JPEG in child\n")))
+    (->> f
+      (chk "lib_trim_host: default mode" (line-p t0 0 "RESULT rss_lib_trim" tk "check=536469387 verify=OK") t0)
+      (chk "lib_trim_host: the 48 MiB transient shows in the peak and not in the residue" (and (fx> peak 40000) (fx< peak 100000) (fx< rest 12000)) t0)
+      (chk "lib_trim_host: named mode" (line-p t1 0 "RESULT rss_lib_trim" tk "check=536469387 verify=OK") t1)
+      (chk "lib_trim_host: unknown mode" (equal t2 (vec 2 "" (cat "usage: " tb " <jpeg_12mp|lib_trim>\n"))) t2)
+      (chk "lib_trim_host: wrong checksum" (and (fx= (at tsum 0) 1) (s/ends-with (at tsum 1) " verify=FAIL\n")) tsum)
+      (chk "lib_rss_host: jpeg mode" (line-p j0 0 "RESULT rss_jpeg_12mp" jk "check=1695311132 verify=OK") j0)
+      (chk "lib_rss_host: trim mode" (line-p j1 0 "RESULT rss_lib_trim" tk "check=536469387 verify=OK") j1)
+      (chk "lib_rss_host: wrong checksum" (line-p jsum 1 "RESULT rss_jpeg_12mp" jk "check=1695311133 verify=FAIL") jsum)
+      (chk "lib_rss_host: no mid-call sample" (and (fx= (at jmid 0) 1) (s/contains (at jmid 1) " mid_rss_kb=-1 ") (s/ends-with (at jmid 1) " verify=FAIL\n")) jmid)
+      (chk "lib_rss_host: the encoder makes nothing" (equal none lost) none)
+      (chk "lib_rss_host: the encoder claims more than its buffer" (equal over lost) over)
+      (chk "lib_rss_host: the encoder dies" (equal kill lost) kill))))
+
+;; Text of n supplementary group ids of ten digits, as the kernel prints them.
+(def- groups ((n i64) (acc (list str))) -> str
+  (if (fx= n 0) (bytes-concat acc) (groups (fx- n 1) (cons (cat (str (fx+ 4000000000 n)) " ") acc))))
+
+;; Runs trim host bin in directory dir, where the file named status holds text.
+(def- status-run ((bin str) (dir str) (text str)) -> Run (!fs !exec)
+  (let ((_w (write-file (cat dir "/status") text)))
+    (run (list "/bin/sh" "-c" "cd \"$1\" && exec \"$2\"" "sh" dir bin))))
+
+;; True when r is a verified run that reports a peak of 55555 KiB.
+(def- peak-ok-p ((r Run)) -> bool
+  (and (fx= (at r 0) 0) (fx= (pgm/result-field (at r 1) "peak_hwm_kb") 55555) (s/ends-with (at r 1) " verify=OK\n")))
+
+;; Shifts the peak line over the end of the first 4 KiB that the host reads, one byte per run, and lists the shifts from
+;; k to n that it misread.
+(def- misread-shifts ((bin str) (dir str) (k i64) (n i64) (acc (list str))) -> (list str) (!fs !exec)
+  (if (fx> k n) acc
+    (let ((r (status-run bin dir (cat "Name:\t" (s/repeat "x" (fx- 4089 k)) "\nVmHWM:\t   55555 kB\nVmRSS:\t    1234 kB\n"))))
+      (misread-shifts bin dir (fx+ k 1) n (if (peak-ok-p r) acc (cons (str k) acc))))))
+
+;; /proc/self/status of a process in many groups: a trim host that reads its peak from a file named status instead.
+(def- test-status ((cc (list str)) (tmp str) (f (list str))) -> (list str) (!io !fs-ro !fs !exec !try)
+  (let* ((root (planted-root tmp "status" "lib_trim_host.als" "/proc/self/status" "status"))
+         (bin (sh/abs-path (host root cc tmp "status" "lib_trim_host" (read-file "bench/perf_guard/lib_trim_mod.aln"))))
+         (head (cat "Name:\tVmHWM: 1\nGroups:\t" (groups 1100 nil) "\n"))
+         (far (status-run bin tmp (cat head "VmPeak:\t   99999 kB\nVmHWM:\t   55555 kB\nVmRSS:\t    1234 kB\n")))
+         (cut (status-run bin tmp (cat head "VmHWM:\t   55555")))
+         (none (status-run bin tmp (cat head "VmRSS:\t    1234 kB\n")))
+         (word (status-run bin tmp (cat head "VmHWM:\t   x55555 kB\n")))
+         (bad (misread-shifts bin tmp 0 24 nil))
+         (fail-p (lambda ((r Run)) -> bool (and (fx= (at r 0) 1) (s/contains (at r 1) " peak_hwm_kb=-1 ") (s/ends-with (at r 1) " verify=FAIL\n")))))
+    (->> f
+      (chk "lib_trim_host: the peak behind 12 KB of groups" (and (fx> (len head) 12000) (peak-ok-p far)) far)
+      (chk "lib_trim_host: a number at the end of the file" (peak-ok-p cut) cut)
+      (chk "lib_trim_host: no peak line" (fail-p none) none)
+      (chk "lib_trim_host: no number on the peak line" (fail-p word) word)
+      (chk "lib_trim_host: a peak line across two reads" (null bad) (vec 0 (join bad "") "")))))
+
+;; The pins ws in which path p has another digest, or none when d is "".
+(def- repin ((ws (map str any)) (p str) (d str)) -> (map str any)
+  (if (equal d "") (del ws p) (put ws p d)))
+
+;; Hash of metric id in the history ledger, and in the guard's report, for pins ws.
+(def- ledger-sha ((ws (map str any)) (id str)) -> any (get (bhd/compute-metric-workload-shas (map "workloads" ws) (list id)) id))
+
+;; Pinned paths ps whose digest decides the hash of metric id in the ledger but not in the report, or the reverse.
+(def- split-deps ((ws (map str any)) (id str) (ps (list str)) (acc (list str))) -> (list str)
+  (if (null ps) acc
+    (let* ((w2 (repin ws (car ps) "0")) (a (equal (ledger-sha ws id) (ledger-sha w2 id))) (b (equal (pgr/row-workload-sha id ws) (pgr/row-workload-sha id w2))))
+      (split-deps ws id (cdr ps) (if (eq a b) acc (cons (cat id " " (car ps)) acc))))))
+
+;; Workload hashes of the RSS hosts: the ledger and the report depend on the same files, and on no C pin.
+(def- test-hashes ((f (list str))) -> (list str) !fs-ro
+  (let* ((ws (js/jget-map (cdr (js/decode (read-file "bench/perf_guard/budgets.json"))) "workloads" (map)))
+         (trim "mem.rss_lib_trim.peak_hwm_kb") (jpeg "mem.rss_jpeg_12mp.peak_hwm_kb") (ps (map-keys ws))
+         (c "bench/perf_guard/lib_rss_host.c") (w1 (repin ws c "1")) (w0 (repin ws c ""))
+         (old (repin (repin (repin w1 "bench/perf_guard/host_io.als" "") "bench/perf_guard/lib_trim_host.als" "") "bench/perf_guard/lib_rss_host.als" ""))
+         (same-p (lambda ((id str)) -> bool (and (equal (ledger-sha w1 id) (ledger-sha w0 id)) (equal (pgr/row-workload-sha id w1) (pgr/row-workload-sha id w0)))))
+         (bad (split-deps ws trim ps (split-deps ws jpeg ps nil))))
+    (->> f
+      (chk "hashes: ledger and report depend on the same pins" (null bad) (vec 0 (join bad "") ""))
+      (chk "hashes: a C pin beside the drivers changes nothing" (and (same-p trim) (same-p jpeg)) (vec 0 "" ""))
+      (chk "hashes: a C pin without them counts" (not (equal (ledger-sha old trim) (ledger-sha (repin old c "2") trim))) (vec 0 "" "")))))
+
+;; Joins failure labels.
+(def- join ((xs (list str)) (acc str)) -> str
+  (if (null xs) acc (join (cdr xs) (cat acc (if (equal acc "") "" "\n") (car xs)))))
+
+;; Runs every check from the repository root.
+(def main () -> str (!io !fs-ro !fs !exec !try)
+  (let* ((e (sh/getenv "CC")) (cc (if (and (stringp e) (not (equal e ""))) e (sh/which "cc")))
+         (linux (equal (s/trim (at (run (list "uname" "-s")) 1)) "Linux")))
+    (if (null cc)
+      (progn (print "[SKIP] perf_guard_hosts_test: cc not found") "PERF_GUARD_HOSTS_TESTS_PASSED")
+      (let ((fails (sh/with-temp-dir "alien_pg_hosts"
+                     (lambda ((tmp str)) -> (list str)
+                       (let* ((c (s/split-ws cc)) (f1 (test-leaf c tmp (test-maxrss c tmp (test-hashes nil)))))
+                         (if linux (test-status c tmp (test-rss c tmp f1))
+                           (progn (print "[SKIP] perf_guard_hosts_test RSS hosts: they read Linux /proc") f1)))))))
+        (if (null fails) "PERF_GUARD_HOSTS_TESTS_PASSED"
+          (error (cat "perf_guard_hosts_test failed:\n" (join (reverse fails) ""))))))))

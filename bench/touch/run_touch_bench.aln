@@ -17,6 +17,7 @@
 (import touch.layout_build :as layout-build)
 (import sh :as sh)
 (import str :as s)
+(import bench :as bench)
 (import engine_stats :as st)
 (import bench_abi :as abi)
 (import abi.toolchain :as tc)
@@ -2166,10 +2167,10 @@
     (if (= (at r 0) 0) (int (s/trim (read-file out))) 0)))
 
 ;; Fifty runs must not need twice the memory of one: a mock host kept from every run would take over twenty times as much.
-(def- sc-rss ((clang str) (engine str) (out-dir str)) -> i64 (!io !exec !fs-ro)
+(def- sc-rss ((clang str) (engine str) (out-dir str)) -> i64 (!io !exec !fs !fs-ro)
   (let* ((helper (cat out-dir "/maxrss"))
-         (r (sh/exec-cmd (list clang "-O2" "-o" helper "bench/perf_guard/maxrss.c") nil))
-         (one (if (= (at r 0) 0) (peak-rss helper engine out-dir "1") 0))
+         (err (bench/build-maxrss "." (list clang) helper))
+         (one (if (equal err "") (peak-rss helper engine out-dir "1") 0))
          (fifty (if (> one 0) (peak-rss helper engine out-dir "50") 0)))
     (sc (and (> fifty 0) (< fifty (* 2 one))) (cat "driver w4 end-to-end peak RSS: " (str one) " for 1 run, " (str fifty) " for 50"))))
 

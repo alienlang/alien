@@ -1925,6 +1925,13 @@
         (list "--verify-ir" "--lib-dir" "tools/scripts")
         "CI_SCORE_TESTS_PASSED"
         (all-modes))
+      (run-modes repo-dir
+        alien
+        "perf_guard_hosts --verify-ir"
+        "tests/tooling/perf_guard/perf_guard_hosts_test.aln"
+        (list "--verify-ir" "--lib-dir" "tools/scripts" "--lib-dir" "tools/scripts/history")
+        "PERF_GUARD_HOSTS_TESTS_PASSED"
+        (all-modes))
       (run-multicore-runner repo-dir))))
 
 ;; Builds the regex suite file (reported as label, passing on marker) for AArch64 at -O2 and runs it under

@@ -476,7 +476,7 @@
   (def- read-table ((tb Table) (defs (map str Sx)) (r Rows)) -> Rows
     (if (has defs (table-name tb)) (read-call (table-name tb) defs tb 0 r) r))
 
-  ;; True for a binary name that check_perf_guard.aln does not look up in `runtime-builds`: repository tools and C hosts.
+  ;; True for a binary name that check_perf_guard.aln does not look up in `runtime-builds`: repository tools and C-ABI hosts.
   (def- reserved-bin-p ((bin str)) -> bool (or (starts-p bin "tool:") (equal bin "lib_trim_host") (equal bin "lib_rss_host")))
 
   ;; Source that binary `bin` is really built from, or `""`. When its build row reuses the output of a compile, that
@@ -1202,8 +1202,8 @@
         (st-ok (is d (cat jpeg " " (st-build d "\"hello_x64\"")) "") "two build rows that disagree about reuse")
         (st-ok (is "\"other\"" jpeg "") "binary without a build row")
         (st-ok (is "\"tool:alien-eval\"" (st-build "\"tool:alien-eval\"" "\"\"") "") "repository tool with a build row")
-        (st-ok (is "\"lib_trim_host\"" (st-build "\"lib_trim_host\"" "\"\"") "") "C host lib_trim_host with a build row")
-        (st-ok (is "\"lib_rss_host\"" (st-build "\"lib_rss_host\"" "\"\"") "") "C host lib_rss_host with a build row")
+        (st-ok (is "\"lib_trim_host\"" (st-build "\"lib_trim_host\"" "\"\"") "") "C-ABI host lib_trim_host with a build row")
+        (st-ok (is "\"lib_rss_host\"" (st-build "\"lib_rss_host\"" "\"\"") "") "C-ABI host lib_rss_host with a build row")
         (st-ok (is "(cat \"copy_\" \"kern\")" (cat anon " " jpeg) "") "computed binary name never matches a computed build name")
         (st-ok (is "(cat \"copy_\" \"kern\")" (cat (st-build "\"\"" "\"\"") " " jpeg) "") "computed binary name never matches an empty build name")
         (st-ok (let ((m (at (catalog-sources (st-module (cat "(def- both () -> x (list (vec \"app_dw_x64\" \"q\" \"warm\" \"lib/a.aln\" \"x\" \"elf\" nil)))"

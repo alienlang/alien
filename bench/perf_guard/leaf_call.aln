@@ -1,4 +1,4 @@
-;;; bench/perf_guard/leaf_call.aln -- Leaf C-ABI exports timed by bench/perf_guard/leaf_call.c for the perf guard.
+;;; bench/perf_guard/leaf_call.aln -- Leaf C-ABI exports timed by bench/perf_guard/leaf_call_host.als for the perf guard.
 ;;; Built with the leaf C-ABI flags: -O2 --lib --strict-c-abi --strict-types --caps ffi (docs/ALIEN-LEAF-CABI-DESIGN.md).
 
 ;; Pure integer leaf: the smallest exported call, measuring the export entry and return sequence alone.

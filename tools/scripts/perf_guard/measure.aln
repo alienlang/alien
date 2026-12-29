@@ -3,7 +3,7 @@
 ;;; Provides host capability probes (perf 4-counter PMU, valgrind cachegrind, x86-64/AArch64 host-id,
 ;;; up-to-32 quiet physical CPU selection), multi-counter PMU and Cachegrind parsers, a dynamic per-CPU
 ;;; pinned actor work queue with zero wave barriers, solo unpinned execution, clean env -i isolation,
-;;; and leaf C-ABI absorption. Imports only standard libraries (sh, str) to avoid circular dependencies.
+;;; and leaf C-ABI absorption. Imports only standard libraries (sh, str, bench) to avoid circular dependencies.
 (module perf_guard.measure
   (export perf-ok-p valgrind-ok-p host-id host-id-from host-id-from-darwin host-target host-target-from mem-available-kb combine-mem-headroom-kb cg-avail-from-pair cg-find-root-mount cg-walk-kb cg-lines-avail-kb cgroup-avail-from-text resolve-explicit-cpus
           quiet-cpus select-quiet-cpus settled-quiet-p pick-cpus fill-cores all-phys-cpus parse-cpu-list cpu-syntax-p one-per-core
@@ -15,9 +15,10 @@
           stage2-use-3core-p stage2-needs-solo-confirm-p run-stage2-solo run-stage2-phase run-cachegrind-tasks result-field verified-p gc-field gc-peak-live gc-lines
           find-objdump-for
           scan-uint scan-digits secs-to-us tail-text cold-env single-compile-env par-compile-env warm-env clean-env-argv compile-env-argv
-          build-rss-helper sort-desc add-sample add-err perf-file ns-file rss-file rss-ok-p absorb-leaf-v3)
+          build-rss-helper build-lib-host sort-desc add-sample add-err perf-file ns-file rss-file rss-ok-p absorb-leaf-v3)
   (import sh :as sh)
   (import str :as s)
+  (import bench :as bench)
   ;; ===========================================================================
   ;; Pure Scanning, Sorting, and Result/GC Field Parsers
   ;; ===========================================================================
@@ -459,10 +460,30 @@
   ;; Clean /usr/bin/env -i allowlist prefix for compile and tool tasks (adds isolated HOME=/tmp).
   (def compile-env-argv ((env (list any))) -> (list str) (append (list "/usr/bin/env" "-i" "LC_ALL=C" "LANG=C" "LC_NUMERIC=C" "PATH=/usr/bin:/bin" "HOME=/tmp")
             (env-assigns env nil)))
-  ;; Builds bench/perf_guard/maxrss.c into work/maxrss; returns path, "no-cc", or "failed".
-  (def build-rss-helper ((root str) (work str) (cc any)) -> str (!io !fs-ro !exec !try) (if (not (nonempty-str-p cc)) "no-cc"
-      (let* ((bin (cat work "/maxrss")) (r (sh/exec-cmd (append (s/split-ws cc) (list "-O2" "-o" bin (cat root "/bench/perf_guard/maxrss.c"))) "")))
-        (if (and (fx= (at r 0) 0) (sh/exec-p bin)) bin "failed"))))
+  ;; Builds bench/perf_guard/maxrss.als into work/maxrss; returns path, "no-cc", or "failed".
+  (def build-rss-helper ((root str) (work str) (cc any)) -> str (!io !fs !fs-ro !exec !try) (if (not (nonempty-str-p cc)) "no-cc"
+      (let* ((bin (cat work "/maxrss")) (err (bench/build-maxrss root (s/split-ws cc) bin)))
+        (if (and (equal err "") (sh/exec-p bin)) bin (progn (print (cat "[WARN] maxrss " (tail-text err))) "failed")))))
+  ;; Typed Alien-S driver of each C-ABI host binary: #(entry sources imports renames). The imports are what the driver may
+  ;; call, each with its argument count (docs/alien-s.md, --allow-extern-leaf).
+  (def- als-host-spec ((bin str)) -> (vec any)
+    (let* ((w "write:3:gpr:0:b2,pgh_lib_init:0")
+           (trim-allow (cat w ",pg_transient_48m:0,pgh_thread_trim:0,pgh_thread_detach:0,pgh_lib_shutdown:0,open:2,read:3:gpr:0:b2,close:1:void"
+                            ",pthread_create:4,pthread_join:2"))
+           (init (list "pgh_lib_init=alien_lib_init"))
+           (lib-names (append init (list "pgh_thread_trim=alien_lib_thread_trim" "pgh_thread_detach=alien_lib_thread_detach"
+                                         "pgh_lib_shutdown=alien_lib_shutdown"))))
+      (cond
+        ((equal bin "leaf_call")
+         (vec "leaf_call_main" (list "host_io.als" "leaf_call_host.als") (cat w ",pg_add1:1,pg_mix:2,atol:1,clock_gettime:3:gpr:0:b2") init))
+        ((equal bin "lib_trim_host") (vec "lib_trim_main" (list "host_io.als" "lib_trim_host.als") trim-allow lib-names))
+        (t (vec "lib_rss_main" (list "host_io.als" "lib_trim_host.als" "lib_rss_host.als")
+                (cat trim-allow ",pg_make_12mp_jpeg:2,pg_decode_resize_12mp:4,mmap:6,fork:0,waitpid:3,quick_exit:1:void") lib-names)))))
+  ;; Builds the driver of host binary name (leaf_call, lib_trim_host or lib_rss_host) into bin, linked with the --lib object
+  ;; obj; returns "" or the reason it failed.
+  (def build-lib-host ((root str) (cc (list str)) (bin str) (name str) (obj str)) -> str (!fs !exec)
+    (let ((sp (als-host-spec name)))
+      (bench/build-als-host root cc bin (at sp 0) (at sp 1) (at sp 2) (at sp 3) (list obj))))
   ;; True when cfg carries a built maxrss helper binary path.
   (def rss-ok-p ((cfg any)) -> bool (let ((h (get cfg "rss-helper"))) (and (nonempty-str-p h) (not (equal h "no-cc")) (not (equal h "failed")))))
   ;; Returns the perf stat -e event list string for cfg (4-counter when full PMU is on, else instructions:u).
