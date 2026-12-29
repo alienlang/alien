@@ -3,8 +3,9 @@
 ;;; text as in one thread. The caller names the function of the actor, which takes the pid to answer and the list of its
 ;;; arguments and passes its work to `reply`. A part that raises, ends without a result or runs out of time raises here and fails the check.
 (module devtools.par_check
+  (import sh :as sh)
   (import str :as s)
-  (export deal undeal reply begin finish run each-dealt self-test)
+  (export deal undeal reply begin finish run each-dealt killed-after killed-note self-test)
 
   ;; Actors for one check. With fewer processors they share them, which is slower but gives the same results.
   (def- workers () -> i64 16)
@@ -95,6 +96,16 @@
   (def- with-args ((ps (list (list any))) (args (list any)) (acc (list (list any)))) -> (list (list any))
     (cond ((null ps) (reverse acc)) ((null (car ps)) (reverse acc)) (t (with-args (cdr ps) args (cons (cons (car ps) args) acc)))))
 
+  ;; argv under a time limit of secs seconds. A process left behind would keep every file that it inherited, for example the
+  ;; lock of a push. So the limit sends KILL to the whole process group at once: after TERM `timeout` returns as soon as argv
+  ;; has ended, although a child of argv that ignores TERM still runs. Children in a group of their own are not reached.
+  ;; Without a `timeout` program, as on a plain macOS, there is no limit.
+  (def killed-after ((secs i64) (argv (list str))) -> (list str) (!fs-ro !exec)
+    (let ((tool (sh/find-timeout))) (if (null tool) argv (append (list tool "-s" "KILL" "--" (str secs)) argv))))
+
+  ;; Says what exit code 137 means, and nothing for every other one.
+  (def killed-note ((rc i64)) -> str (if (fx= rc 137) " [killed: time limit or out of memory]" ""))
+
   ;; ---- Self-test ----
 
   ;; The numbers 1 to n.
@@ -129,8 +140,15 @@
     (let* ((p (begin triples-worker (list (list (list 1 2) -1)) 300)) (r (xa-try (lambda () (run waiting-worker (list nil) 600)))))
       (and (eq (at r 0) 'err) (equal (finish p) (list (list 3 6))))))
 
+  ;; True iff the limit of one second also ends a grandchild that ignores TERM. It keeps the output open for 30 s otherwise.
+  (def- group-killed-p () -> bool (!io !fs-ro !exec)
+    (let* ((argv (list "/bin/sh" "-c" "(trap '' TERM; sleep 30) & wait")) (limited (killed-after 1 argv)) (start (sys-time-ns)))
+      (if (equal limited argv)
+        (null (sh/find-timeout))
+        (let ((r (sh/exec-cmd limited ""))) (and (fx= (at r 0) 137) (fx< (fx- (sys-time-ns) start) 15000000000))))))
+
   ;; `(label . ok)` for each case.
-  (def- cases () -> (list any) (!io !actors !try)
+  (def- cases () -> (list any) (!io !fs-ro !exec !actors !try)
     (list (cons "no elements" (and (round-trip-p 0 4) (null (each-dealt triples-worker nil (list -1)))))
           (cons "fewer elements than parts" (round-trip-p 3 4))
           (cons "full and partial rounds" (and (round-trip-p 4 4) (round-trip-p 5 4) (round-trip-p 100 16) (round-trip-p 7 1)))
@@ -142,6 +160,8 @@
           (cons "an end without a result" (raises-p "ended without a result" (lambda () (run silent-worker (list nil) 60000))))
           (cons "the time limit" (raises-p "ran out of time" (lambda () (run waiting-worker (list nil) 100))))
           (cons "a result that came before the time limit" (late-finish-p))
+          (cons "a grandchild that ignores TERM" (group-killed-p))
+          (cons "the note for a killed program" (and (equal (killed-note 1) "") (s/contains (killed-note 137) "time limit")))
           (cons "after a failed run" (equal (each-dealt triples-worker (upto 5 nil) (list -1)) (list 3 6 9 12 15)))))
 
   ;; Count the cases that fail and print their labels.
@@ -151,7 +171,7 @@
           (t (progn (print-err (cat "  [FAIL] parallel checks self-test: " (car (car cs)))) (failing (cdr cs) (fx+ n 1))))))
 
   ;; Exit code of the self-test.
-  (def self-test () -> i64 (!io !actors !try)
+  (def self-test () -> i64 (!io !fs-ro !exec !actors !try)
     (let* ((cs (cases)) (bad (failing cs 0)))
       (if (fx= bad 0)
         (progn (print (cat "[PASS] parallel checks self-test: " (str (length cs)) " cases")) 0)
