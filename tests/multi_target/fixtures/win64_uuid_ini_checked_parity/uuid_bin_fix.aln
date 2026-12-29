@@ -1,0 +1,276 @@
+;;; UUID binary codec parity probe.
+;;; Covers parse-bytes, inspect, version-7 milliseconds and canonical emitters.
+;;; Prints strict LABEL=VALUE rows only. No file I/O, no workers.
+
+;;; Win64 parity fixture helpers: byte vectors, hex, FNV-1a, guards, strict rows.
+(import str :as s)
+
+;; Bytes of a string as a mutable vector.
+(def- u8-from ((dst !u8-vec) (txt str) (i i64)) -> !u8-vec
+  (if (fx>= i (len txt)) dst (u8-from (u8-vec-set dst i (byte txt i)) txt (fx+ i 1))))
+
+;; Bytes of a string as a readable vector.
+(def- u8 ((txt str)) -> u8-vec (u8-from (u8-vec-make (len txt) 0) txt 0))
+
+;; Hex of raw bytes.
+(def- hexs ((txt str)) -> str (s/bytes-to-hex txt))
+
+;; Bytes spelled by hex pairs (inputs built here, not by an encoder).
+(def- unhex-from ((b !strbuf) (txt str) (i i64)) -> !strbuf
+  (if (fx>= i (len txt)) b
+    (let* ((hi (let ((c (byte txt i))) (cond ((fx<= c 57) (fx- c 48)) ((fx<= c 70) (fx- c 55)) (t (fx- c 87)))))
+           (lo (let ((c (byte txt (fx+ i 1)))) (cond ((fx<= c 57) (fx- c 48)) ((fx<= c 70) (fx- c 55)) (t (fx- c 87))))))
+      (unhex-from (strbuf-push-byte! b (fx+ (fxshl hi 4) lo)) txt (fx+ i 2)))))
+
+;; Bytes spelled by a hex literal.
+(def- unhex ((txt str)) -> str (strbuf-to-str (unhex-from (strbuf-new (fxshr (len txt) 1)) txt 0)))
+
+;; FNV-1a 32-bit step.
+(def- fnv-step ((h i64) (b i64)) -> i64
+  (fxand (fx* (fxxor h b) 16777619) 4294967295))
+
+;; Fold of raw string bytes.
+(def- fnv-str-from ((txt str) (i i64) (h i64)) -> i64
+  (if (fx>= i (len txt)) h (fnv-str-from txt (fx+ i 1) (fnv-step h (byte txt i)))))
+
+;; FNV-1a 32 of raw string bytes.
+(def- fnv-str ((txt str)) -> i64 (fnv-str-from txt 0 2166136261))
+
+;; True iff the bytes in `v[i..end)` equal `val`.
+(def- all-u8-eq? ((v &u8-vec) (i i64) (end i64) (val i64)) -> bool
+  (cond
+    ((fx>= i end) t)
+    ((not (fx= (u8-vec-ref v i) val)) nil)
+    (t (all-u8-eq? v (fx+ i 1) end val))))
+
+;; Print one row.
+(def- emit ((label str) (val str)) -> i64 !io
+  (progn (print (cat label "=" val)) 0))
+
+;; All ten metadata slots as colon-joined decimals.
+(def- slots-str ((m &i64-vec)) -> str
+  (cat (str (i64-vec-ref m 0)) ":" (str (i64-vec-ref m 1)) ":" (str (i64-vec-ref m 2)) ":" (str (i64-vec-ref m 3)) ":" (str (i64-vec-ref m 4))
+       ":" (str (i64-vec-ref m 5)) ":" (str (i64-vec-ref m 6)) ":" (str (i64-vec-ref m 7)) ":" (str (i64-vec-ref m 8)) ":" (str (i64-vec-ref m 9))))
+
+(import uuid_checked :as u)
+
+;; Parse check for hex text.
+(def- ub-parsecheck-case ((out-len i64) (wp i64) (hex str) (start i64) (end i64) (flags i64)) -> str
+  (str (u/uuid-parse-bytes-check out-len wp (u8 (unhex hex)) start end flags)))
+
+;; Parse into with guards; refusal calls the real emitter and reports
+;; untouched only when every byte of the sentinel buffer is intact.
+(def- ub-parseinto-case ((hex str) (start i64) (end i64) (flags i64) (wp i64) (out-len i64)) -> str
+  (let* ((src (u8 (unhex hex)))
+         ((dst !u8-vec) (u8-vec-make out-len 90))
+         ((d2 !u8-vec) (u/uuid-parse-bytes-into dst wp src start end flags))
+         (chk (u/uuid-parse-bytes-check out-len wp src start end flags)))
+    (if (fx< chk 0)
+      (cat (str chk) ":" (if (all-u8-eq? d2 0 out-len 90) "untouched" "dirty"))
+      (let* ((pre-ok (all-u8-eq? d2 0 wp 90))
+             (post-ok (all-u8-eq? d2 (fx+ wp 16) out-len 90))
+             (body (bytes-from-tvec d2 wp 16)))
+        (cat "16:" (hexs body) ":" (str (fnv-str body)) ":" (if (and pre-ok post-ok) "guard-ok" "guard-bad"))))))
+
+;; Inspect binary hex with dirty meta.
+(def- ub-inspect-case ((hex str) (start i64) (end i64) (flags i64)) -> str
+  (let* ((v (u8 (unhex hex)))
+         ((m !i64-vec) (i64-vec-make 10 777))
+         ((m2 !i64-vec) (u/uuid-inspect-bytes-into v start end flags m)))
+    (slots-str m2)))
+
+;; Version 7 milliseconds for binary hex.
+(def- ub-v7-case ((hex str) (sp i64)) -> str
+  (str (u/uuid-v7-unix-ms (u8 (unhex hex)) sp)))
+
+;; Emit text as fmt with guards; refusal calls the real emitter into a
+;; sentinel buffer and reports untouched only when every byte is intact.
+(def- ub-emittext-case ((hex str) (start i64) (end i64) (flags i64) (fmt i64) (wp i64) (out-len i64)) -> str
+  (let* ((src (u8 (unhex hex)))
+         ((dst !u8-vec) (u8-vec-make out-len 90))
+         ((d2 !u8-vec) (u/uuid-emit-into dst wp src start end flags fmt))
+         (chk (u/uuid-validate src start end flags)))
+    (if (fx< chk 0)
+      (cat (str chk) ":" (if (all-u8-eq? d2 0 out-len 90) "untouched" "dirty"))
+      (let ((sz (u/uuid-wire-size fmt)))
+        (if (fx< sz 0)
+          (cat (str sz) ":" (if (all-u8-eq? d2 0 out-len 90) "untouched" "dirty"))
+          (let ((todo (u/uuid-emit-check out-len wp fmt)))
+            (if (fx< todo 0)
+              (cat (str todo) ":" (if (all-u8-eq? d2 0 out-len 90) "untouched" "dirty"))
+              (let* ((pre-ok (all-u8-eq? d2 0 wp 90))
+                     (post-ok (all-u8-eq? d2 (fx+ wp sz) out-len 90))
+                     (body (bytes-from-tvec d2 wp sz)))
+                (cat (str sz) ":" (hexs body) ":" (str (fnv-str body)) ":" (if (and pre-ok post-ok) "guard-ok" "guard-bad"))))))))))
+
+;; True iff 16 bytes fit at `sp` in a hex string of `hhex` characters.
+(def- ub-span-ok ((hhex str) (sp i64)) -> bool
+  (and (fx>= sp 0) (fx<= (fx+ sp 16) (fxshr (len hhex) 1))))
+
+;; Emit binary and verify untouched on refusal; calls the real emitter.
+(def- ub-bytes-untouched ((hex str) (sp i64) (fmt i64) (wp i64) (out-len i64) (code str)) -> str
+  (let* ((src (u8 (unhex hex)))
+         ((dst !u8-vec) (u8-vec-make out-len 90))
+         ((d2 !u8-vec) (u/uuid-emit-from-bytes-into dst wp src sp fmt)))
+    (cat code ":" (if (all-u8-eq? d2 0 out-len 90) "untouched" "dirty"))))
+
+;; Emit binary on the success path with guards.
+(def- ub-bytes-ok ((hex str) (sp i64) (fmt i64) (wp i64) (out-len i64)) -> str
+  (let* ((src (u8 (unhex hex)))
+         (sz (u/uuid-wire-size fmt))
+         ((dst !u8-vec) (u8-vec-make out-len 90))
+         ((d2 !u8-vec) (u/uuid-emit-from-bytes-into dst wp src sp fmt))
+         (pre-ok (all-u8-eq? d2 0 wp 90))
+         (post-ok (all-u8-eq? d2 (fx+ wp sz) out-len 90))
+         (body (bytes-from-tvec d2 wp sz)))
+    (cat (str sz) ":" (hexs body) ":" (str (fnv-str body)) ":" (if (and pre-ok post-ok) "guard-ok" "guard-bad"))))
+
+;; Emit binary as fmt with guards, dispatching on oracle check order.
+;; Every refusal path calls the real emitter into a sentinel buffer.
+(def- ub-emitbytes-case ((hex str) (sp i64) (fmt i64) (wp i64) (out-len i64)) -> str
+  (let* ((src (u8 (unhex hex)))
+         (sz (u/uuid-wire-size fmt))
+         (todo (u/uuid-emit-check out-len wp fmt))
+         (span-ok (ub-span-ok hex sp)))
+    (cond
+      ((fx< sz 0) (ub-bytes-untouched hex sp fmt wp out-len (str sz)))
+      ((not span-ok) (ub-bytes-untouched hex sp fmt wp out-len "-1"))
+      ((fx< todo 0) (ub-bytes-untouched hex sp fmt wp out-len (str todo)))
+      (t (ub-bytes-ok hex sp fmt wp out-len)))))
+
+;; Emit from meta into a sentinel buffer on refusal; hex selects success or error meta.
+(def- ub-emitmeta-untouched ((m2 &i64-vec) (fmt i64) (wp i64) (out-len i64) (code str)) -> str
+  (let* (((dst !u8-vec) (u8-vec-make out-len 90))
+         ((d2 !u8-vec) (u/uuid-emit-from-meta-into dst wp m2 fmt)))
+    (cat code ":" (if (all-u8-eq? d2 0 out-len 90) "untouched" "dirty"))))
+
+;; Emit from meta with guards; hex selects success or error meta.
+(def- ub-emitmeta-case ((kind str) (fmt i64) (wp i64) (out-len i64)) -> str
+  (let* ((src (u8 (unhex "30303131323233332d343435352d363637372d383839392d616162626363646465656666")))
+         (bad (u8 (unhex "47473131323233332d343435352d363637372d383839392d616162626363646465656666")))
+         ((m !i64-vec) (i64-vec-make 10 777))
+         ((m2 !i64-vec) (if (equal kind "ok") (u/uuid-validate-into src 0 36 0 m) (u/uuid-validate-into bad 0 36 0 m)))
+         (sz (u/uuid-wire-size fmt)))
+    (if (fx< sz 0)
+      (ub-emitmeta-untouched m2 fmt wp out-len (str sz))
+      (let* (((dst !u8-vec) (u8-vec-make out-len 90))
+             ((d2 !u8-vec) (u/uuid-emit-from-meta-into dst wp m2 fmt))
+             (todo (u/uuid-emit-check out-len wp fmt)))
+        (if (fx< todo 0)
+          (cat (str todo) ":" (if (all-u8-eq? d2 0 out-len 90) "untouched" "dirty"))
+          (let ((rc (u/uuid-meta-rc m2)))
+            (if (fx< rc 0)
+              (cat (str rc) ":" (if (all-u8-eq? d2 0 out-len 90) "untouched" "dirty"))
+              (let* ((pre-ok (all-u8-eq? d2 0 wp 90))
+                     (post-ok (all-u8-eq? d2 (fx+ wp sz) out-len 90))
+                     (body (bytes-from-tvec d2 wp sz)))
+                (cat (str sz) ":" (hexs body) ":" (str (fnv-str body)) ":" (if (and pre-ok post-ok) "guard-ok" "guard-bad"))))))))))
+
+(def- uuid-bin-rows () -> i64 !io
+  (progn
+    (emit "ub.parsecheck.exact" (ub-parsecheck-case 16 0 "30303131323233332d343435352d363637372d383839392d616162626363646465656666" 0 36 0))
+    (emit "ub.parsecheck.short" (ub-parsecheck-case 15 0 "30303131323233332d343435352d363637372d383839392d616162626363646465656666" 0 36 0))
+    (emit "ub.parsecheck.wp4-exact" (ub-parsecheck-case 20 4 "30303131323233332d343435352d363637372d383839392d616162626363646465656666" 0 36 0))
+    (emit "ub.parsecheck.wp4-short" (ub-parsecheck-case 19 4 "30303131323233332d343435352d363637372d383839392d616162626363646465656666" 0 36 0))
+    (emit "ub.parsecheck.negwp" (ub-parsecheck-case 16 -1 "30303131323233332d343435352d363637372d383839392d616162626363646465656666" 0 36 0))
+    (emit "ub.parsecheck.badhex" (ub-parsecheck-case 16 0 "47473131323233332d343435352d363637372d383839392d616162626363646465656666" 0 36 0))
+    (emit "ub.parsecheck.badflags" (ub-parsecheck-case 16 0 "30303131323233332d343435352d363637372d383839392d616162626363646465656666" 0 36 32))
+    (emit "ub.parsecheck.hyph-strict-v0" (ub-parsecheck-case 16 0 "30303131323233332d343435352d303637372d383839392d616162626363646465656666" 0 36 8))
+    (emit "ub.parseinto-ok" (ub-parseinto-case "30303131323233332d343435352d363637372d383839392d616162626363646465656666" 0 36 0 0 18))
+    (emit "ub.parseinto-wp4" (ub-parseinto-case "30303131323233332d343435352d363637372d383839392d616162626363646465656666" 0 36 0 4 22))
+    (emit "ub.parseinto-comp" (ub-parseinto-case "3030313132323333343435353636373738383939616162626363646465656666" 0 32 1 0 18))
+    (emit "ub.parseinto-urn" (ub-parseinto-case "75726e3a757569643a30303131323233332d343435352d363637372d383839392d616162626363646465656666" 0 45 4 2 20))
+    (emit "ub.parseinto-badhex" (ub-parseinto-case "47473131323233332d343435352d363637372d383839392d616162626363646465656666" 0 36 0 0 16))
+    (emit "ub.parseinto-small" (ub-parseinto-case "30303131323233332d343435352d363637372d383839392d616162626363646465656666" 0 36 0 0 15))
+    (emit "ub.inspect-exact" (ub-inspect-case "00112233445566778899aabbccddeeff" 0 16 0))
+    (emit "ub.inspect-v7" (ub-inspect-case "0182a3b45c677abc8def0123456789ab" 0 16 0))
+    (emit "ub.inspect-v4-strict" (ub-inspect-case "9a8b7c6d5e4f4abc8def0123456789ab" 0 16 8))
+    (emit "ub.inspect-v0-strict" (ub-inspect-case "00112233445506778899aabbccddeeff" 0 16 8))
+    (emit "ub.inspect-var0-strict" (ub-inspect-case "00112233445546770899aabbccddeeff" 0 16 8))
+    (emit "ub.inspect-nostrict-v0" (ub-inspect-case "00112233445506778899aabbccddeeff" 0 16 0))
+    (emit "ub.inspect-nil-strict" (ub-inspect-case "00000000000000000000000000000000" 0 16 8))
+    (emit "ub.inspect-max-strict" (ub-inspect-case "ffffffffffffffffffffffffffffffff" 0 16 8))
+    (emit "ub.inspect-short" (ub-inspect-case "00112233445566778899aabbccddeeff" 0 15 0))
+    (emit "ub.inspect-long" (ub-inspect-case "00112233445566778899aabbccddeeff5a" 0 17 0))
+    (emit "ub.inspect-offset" (ub-inspect-case "787800112233445566778899aabbccddeeff7979" 2 18 0))
+    (emit "ub.v7-ok" (ub-v7-case "0182a3b45c677abc8def0123456789ab" 0))
+    (emit "ub.v7-nilv4" (ub-v7-case "9a8b7c6d5e4f4abc8def0123456789ab" 0))
+    (emit "ub.v7-nil" (ub-v7-case "00000000000000000000000000000000" 0))
+    (emit "ub.v7-short" (ub-v7-case "0182a3b45c677abc8def0123456789ab" 1))
+    (emit "ub.v7-offset" (ub-v7-case "78780182a3b45c677abc8def0123456789ab" 2))
+    (emit "ub.v7-oob" (ub-v7-case "0182a3b45c777abc8def0123456789ab" -1))
+    (emit "ub.emit-text.1" (ub-emittext-case "30303131323233332d343435352d363637372d383839392d616162626363646465656666" 0 36 0 1 0 38))
+    (emit "ub.emit-text.2" (ub-emittext-case "30303131323233332d343435352d363637372d383839392d616162626363646465656666" 0 36 0 2 0 34))
+    (emit "ub.emit-text.3" (ub-emittext-case "30303131323233332d343435352d363637372d383839392d616162626363646465656666" 0 36 0 3 0 40))
+    (emit "ub.emit-text.4" (ub-emittext-case "30303131323233332d343435352d363637372d383839392d616162626363646465656666" 0 36 0 4 0 47))
+    (emit "ub.emit-text.9" (ub-emittext-case "30303131323233332d343435352d363637372d383839392d616162626363646465656666" 0 36 0 9 0 38))
+    (emit "ub.emit-text.10" (ub-emittext-case "30303131323233332d343435352d363637372d383839392d616162626363646465656666" 0 36 0 10 0 34))
+    (emit "ub.emit-text.11" (ub-emittext-case "30303131323233332d343435352d363637372d383839392d616162626363646465656666" 0 36 0 11 0 40))
+    (emit "ub.emit-text.12" (ub-emittext-case "30303131323233332d343435352d363637372d383839392d616162626363646465656666" 0 36 0 12 0 47))
+    (emit "ub.emit-text.lower" (ub-emittext-case "41314232433344342d453546362d373839412d424344452d463031323334353637383941" 0 36 0 1 0 38))
+    (emit "ub.emit-text.comp-to-hyph" (ub-emittext-case "3030313132323333343435353636373738383939616162626363646465656666" 0 32 1 1 3 41))
+    (emit "ub.emit-text.badhex" (ub-emittext-case "47473131323233332d343435352d363637372d383839392d616162626363646465656666" 0 36 0 1 0 38))
+    (emit "ub.emit-text.badfmt" (ub-emittext-case "30303131323233332d343435352d363637372d383839392d616162626363646465656666" 0 36 0 0 0 38))
+    (emit "ub.emit-text.small" (ub-emittext-case "30303131323233332d343435352d363637372d383839392d616162626363646465656666" 0 36 0 1 0 35))
+    (emit "ub.emit-bytes.1" (ub-emitbytes-case "00112233445566778899aabbccddeeff" 0 1 0 38))
+    (emit "ub.emit-bytes.2" (ub-emitbytes-case "00112233445566778899aabbccddeeff" 0 2 0 34))
+    (emit "ub.emit-bytes.3" (ub-emitbytes-case "00112233445566778899aabbccddeeff" 0 3 0 40))
+    (emit "ub.emit-bytes.4" (ub-emitbytes-case "00112233445566778899aabbccddeeff" 0 4 0 47))
+    (emit "ub.emit-bytes.9" (ub-emitbytes-case "00112233445566778899aabbccddeeff" 0 9 0 38))
+    (emit "ub.emit-bytes.10" (ub-emitbytes-case "00112233445566778899aabbccddeeff" 0 10 0 34))
+    (emit "ub.emit-bytes.11" (ub-emitbytes-case "00112233445566778899aabbccddeeff" 0 11 0 40))
+    (emit "ub.emit-bytes.12" (ub-emitbytes-case "00112233445566778899aabbccddeeff" 0 12 0 47))
+    (emit "ub.emit-bytes.v7" (ub-emitbytes-case "0182a3b45c677abc8def0123456789ab" 0 1 0 38))
+    (emit "ub.emit-bytes.offset" (ub-emitbytes-case "787800112233445566778899aabbccddeeff" 2 1 4 42))
+    (emit "ub.emit-bytes.wp5" (ub-emitbytes-case "00112233445566778899aabbccddeeff" 0 1 5 43))
+    (emit "ub.emit-bytes.small" (ub-emitbytes-case "00112233445566778899aabbccddeeff" 0 1 0 35))
+    (emit "ub.emit-bytes.badfmt" (ub-emitbytes-case "00112233445566778899aabbccddeeff" 0 5 0 38))
+    (emit "ub.emit-meta.1" (ub-emitmeta-case "ok" 1 0 38))
+    (emit "ub.emit-meta.2" (ub-emitmeta-case "ok" 2 0 34))
+    (emit "ub.emit-meta.3" (ub-emitmeta-case "ok" 3 0 40))
+    (emit "ub.emit-meta.4" (ub-emitmeta-case "ok" 4 0 47))
+    (emit "ub.emit-meta.9" (ub-emitmeta-case "ok" 9 0 38))
+    (emit "ub.emit-meta.10" (ub-emitmeta-case "ok" 10 0 34))
+    (emit "ub.emit-meta.11" (ub-emitmeta-case "ok" 11 0 40))
+    (emit "ub.emit-meta.12" (ub-emitmeta-case "ok" 12 0 47))
+    (emit "ub.emit-meta.wp4" (ub-emitmeta-case "ok" 1 4 42))
+    (emit "ub.emit-meta.badfmt" (ub-emitmeta-case "ok" 0 0 38))
+    (emit "ub.emit-meta.negwp" (ub-emitmeta-case "ok" 1 -1 38))
+    (emit "ub.emit-meta.err" (ub-emitmeta-case "err" 1 0 38))
+    (emit "ub.emit-meta.small" (ub-emitmeta-case "ok" 1 0 35))
+    0))
+;; Short-meta inspect: 9 slots, so length plus slot 0 only (no slots-str).
+(def- ub-shortmeta-case () -> str
+  (let* ((v (u8 (unhex "00112233445566778899aabbccddeeff")))
+         ((m !i64-vec) (i64-vec-set (i64-vec-make 9 777) 0 0))
+         ((m2 !i64-vec) (u/uuid-inspect-bytes-into v 0 16 0 m)))
+    (cat (str (i64-vec-len m2)) ":" (str (i64-vec-ref m2 0)))))
+
+;; Short-meta validate: 9 slots, clears to -1 with rc -1.
+(def- ub-shortmeta-validate-case () -> str
+  (let* ((v (u8 (unhex "30303131323233332d343435352d363637372d383839392d616162626363646465656666")))
+         ((m !i64-vec) (i64-vec-set (i64-vec-make 9 777) 0 0))
+         ((m2 !i64-vec) (u/uuid-validate-into v 0 36 0 m)))
+    (cat (str (i64-vec-len m2)) ":" (str (i64-vec-ref m2 0)))))
+
+(def- uuid-bin-extra () -> i64 !io
+  (progn
+    (emit "ub.shortmeta-inspect" (ub-shortmeta-case))
+    (emit "ub.shortmeta-validate" (ub-shortmeta-validate-case))
+    (emit "ub.shortmeta-rc" (str (u/uuid-meta-rc (i64-vec-set (i64-vec-make 9 -1) 0 0))))
+    (emit "ub.v7-short15" (ub-v7-case "0182a3b45c677abc8def0123456789ab" 1))
+    0))
+;; Gap rows: bad-flags paths, 15-byte spans, variant/version edges.
+(def- uuid-bin-extra2 () -> i64 !io
+  (progn
+    (emit "ub.parseinto-badflags" (ub-parseinto-case "30303131323233332d343435352d363637372d383839392d616162626363646465656666" 0 36 32 0 16))
+    (emit "ub.inspect-badflags" (ub-inspect-case "00112233445566778899aabbccddeeff" 0 16 32))
+    (emit "ub.v7-len15" (ub-v7-case "0182a3b45c677abc8def0123456789" 0))
+    (emit "ub.emit-bytes-len15" (ub-emitbytes-case "00112233445566778899aabbccddee" 0 1 0 38))
+    (emit "ub.inspect-variant1" (ub-inspect-case "0011223344556677800000008899aabb" 0 16 0))
+    (emit "ub.inspect-variant1-strict" (ub-inspect-case "0011223344556677800000008899aabb" 0 16 8))
+    (emit "ub.inspect-version8" (ub-inspect-case "0011223344558877800000008899aabb" 0 16 8))
+    0))
+(def xa-cli-main () -> i64 (!io !exec)
+  (let* ((_1 (uuid-bin-rows)) (_2 (uuid-bin-extra)) (_3 (uuid-bin-extra2)))
+    (progn (print "complete") 0)))
