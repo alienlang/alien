@@ -903,6 +903,37 @@
       (vec "nor staged code" "g reset -q --soft HEAD^" (staged "do") 0 "[PENDING] check-doc-links.aln")
       (vec "deleting the helper fails" "new dl; g rm -q tools/scripts/pre_push/check-doc-links.aln; ci a" (topic "dl") 1 "forbidden deletion of tools/scripts/pre_push/check-doc-links.aln"))))
 
+;; Test hygiene, with a stand-in for the check that reports the lines of hyg.txt. `hy` has it and tests, and `hr` is red already.
+;; `check TEXT` makes the copy in the tree report TEXT and whether it still has the environment of the gate. crash.txt makes it end early.
+(def- hygiene-cases ((root str)) -> (list any)
+  (let* ((h (cat (doc-link-setup root) "H=tools/scripts/check-test-hygiene.aln; "
+                "check() { printf '(import sh :as sh)\n(import str :as s)\n(def xa-cli-main () -> i64 (!io !fs-ro !exec !try)\n  (let ((x (s/trim (sh/read-file-or \"hyg.txt\" \"\"))) (own \"%s\") (key (sh/getenv-or \"ALIEN_TRUSTED_RUN\" \"none\")))\n"
+                "    (cond ((sh/file-p \"crash.txt\") (print-err x) 2)\n          ((not (equal own \"\")) (print-err (cat \"[FAIL] \" own \" \" key)) (print-err \"[FAIL] check-test-hygiene: 1 violation(s)\") 1)\n          ((equal x \"\") (print \"[PASS] check-test-hygiene: ok\") 0)\n"
+                "          (t (print-err x) (print-err \"[FAIL] check-test-hygiene: 1 violation(s)\") 1))))\n' \"$1\" > $H; \"$ALIEN_TRUSTED_FMT\" -i $H; }; "))
+         (u (cat h "base; new dl; mkdir -p tests/compiler tests/acr; echo t > tests/compiler/t.txt; echo '(module acr_fixture_registry)' > tests/acr/acr_fixture_registry.aln; "
+                "check ''; : > hyg.txt; ci hy; g tag -f hy; echo '[FAIL] orphan a' > hyg.txt; ci hr; g tag -f hr; ")))
+    (list
+      (vec "a new finding fails" (cat u "new hy; echo '[FAIL] orphan b' > hyg.txt; ci a") (topic "hy") 1 "[FAIL] test-hygiene: [FAIL] orphan b")
+      (vec "a push without one passes" "new hy; echo x > note; ci a" (topic "hy") 0 "0 violations")
+      (vec "on a red main an old finding only warns" "new hr; echo x > note; ci a" (topic "hr") 0 "[WARN] test-hygiene: already there before this push: [FAIL] orphan a")
+      (vec "a second one beside it fails" "new hr; echo '[FAIL] orphan b' >> hyg.txt; ci a" (topic "hr") 1 "[FAIL] test-hygiene: [FAIL] orphan b")
+      (vec "so does the old one a second time" "new hr; echo '[FAIL] orphan a' >> hyg.txt; ci a" (topic "hr") 1 "[FAIL] test-hygiene: [FAIL] orphan a")
+      (vec "and a line that only looks like the last one of a report" "new hr; echo '[FAIL] check-test-hygiene: self-check' >> hyg.txt; ci a" (topic "hr") 1 "[FAIL] test-hygiene: [FAIL] check-test-hygiene: self-check")
+      (vec "a check that breaks off on main and in the push fails" "new hr; echo > crash.txt; ci b; g tag -f hb; echo x > note; ci a" (topic "hb") 1 "[FAIL] test-hygiene: no complete report, exit code 2")
+      (vec "a base without a report excuses nothing" "new hb; g rm -q crash.txt; ci a" (topic "hb") 1 "[FAIL] test-hygiene: [FAIL] orphan a")
+      (vec "the repair passes" "new hr; : > hyg.txt; ci a" (topic "hr") 0 "0 violations")
+      (vec "staged changes are not judged" "new hy; echo '[FAIL] orphan b' > hyg.txt; g add -A" (staged "hy") 0 "0 violations")
+      (vec "a pull request is" "new hy; echo '[FAIL] orphan b' > hyg.txt; ci a" (to-pr "hy" (skip)) 1 "[FAIL] test-hygiene: [FAIL] orphan b")
+      (vec "the pushed copy judges when the push changes the check" (cat h "new hy; check 'own rule'; ci a") (topic "hy") 1 "[FAIL] test-hygiene: [FAIL] own rule none")
+      (vec "and lets pass what the copy of main refuses" (cat h "new hy; echo '[FAIL] orphan b' > hyg.txt; sed -i 's/hyg.txt/other.txt/' $H; ci a") (topic "hy") 0 "[INFO] test-hygiene: judged by the pushed copy")
+      (vec "but never for a pull request" (cat h "new hy; check 'own rule'; ci a") (to-pr "hy" (skip)) 0 "0 violations")
+      (vec "where a finding of main's copy counts, whatever the branch changed" (cat h "new hy; echo '[FAIL] orphan b' > hyg.txt; sed -i 's/hyg.txt/other.txt/' $H; ci a") (to-pr "hy" (skip)) 1 "[FAIL] test-hygiene: [FAIL] orphan b")
+      (vec "no pushed library runs when the check is unchanged" "new hy; echo '(module sh)' > lib/sh.aln; ci a" (topic "hy") 0 "0 violations")
+      (vec "a check that ends without a report fails" (cat h "new hy; echo '(def xa-cli-main () -> i64 0)' > $H; ci a") (topic "hy") 1 "[FAIL] test-hygiene: no complete report, exit code 0")
+      (vec "removing the tests does not avoid it" "new hy; g rm -rq tests/compiler; echo '[FAIL] orphan b' > hyg.txt; ci a" (topic "hy") 1 "[FAIL] test-hygiene: [FAIL] orphan b")
+      (vec "a broken link and a finding are both named" (cat h "new hy; lower lib; echo '[FAIL] orphan b' > hyg.txt; ci a") (topic "hy") 1 "[FAIL] test-hygiene: [FAIL] orphan b")
+      (vec "an earlier main without the check does not block" "new dl; mkdir -p tests/compiler; echo t > tests/compiler/t.txt; ci a" (topic "dl") 0 "0 violations"))))
+
 ;; Ways around the doc-link check that a review found: trees that Git alters on the way out, paths that a problem line spells in another
 ;; way, links to files outside the main code folders, a silent checker and the merge of a pull request. `dl`, `dd`, `bad` and `good` come from the cases above.
 (def- doc-link-edge-cases ((root str)) -> (list any)
@@ -1226,8 +1257,9 @@
     (vec "function-size" 82 (fn-size-cases))
     (vec "tradeoff" 4 (tradeoff-cases))
     (vec "ci-gate" 17 (gate-cases))
+    (vec "test-hygiene" 20 (hygiene-cases root))
     (vec "launcher" 3 (launch-cases))))
-(def- group-count () -> i64 19)
+(def- group-count () -> i64 20)
 
 ;; One helper check: #(name script arguments phrase). It must exit with 0 and print the phrase.
 (def- helpers () -> (list any)
