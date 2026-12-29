@@ -374,14 +374,22 @@
       ((fe/MECall nm _ args _ _) (push-call-tasks nm args rest))
       ((fe/METrap code) (cons (EtLit (cat "(trap " (str code) ")")) rest))))
 
-  ;; Strictly self-tail-recursive MirExpr string emitter (O(1) stack on Wasm32).
+  ;; Emit scalar expressions directly, avoiding a temporary literal task and a second worklist dispatch.
+  ;; Compound expressions retain the self-tail-recursive O(1)-stack worklist on Wasm32.
   (def- emit-expr-loop ((stk (list EtTask)) (types (list fe/MirTypeDef)) (acc (list str))) -> str
     (if (null stk)
       (bytes-concat (reverse acc))
       (let ((rest (cdr stk)))
         (match (car stk)
           ((EtLit s) (emit-expr-loop rest types (cons s acc)))
-          ((EtExpr e) (emit-expr-loop (expand-emit-expr e types rest) types acc))
+          ((EtExpr e)
+           (match e
+             ((fe/MENil) (emit-expr-loop rest types (cons "nil" acc)))
+             ((fe/MEBool v) (emit-expr-loop rest types (cons (if v "t" "(not t)") acc)))
+             ((fe/MEInt v) (emit-expr-loop rest types (cons (str v) acc)))
+             ((fe/MEStr s) (emit-expr-loop rest types (cons (sx/escape-str-loop s 0 (len s) nil) acc)))
+             ((fe/MEVar nm) (emit-expr-loop rest types (cons nm acc)))
+             (_ (emit-expr-loop (expand-emit-expr e types rest) types acc))))
           ((EtExprs es first)
            (if (null es)
              (emit-expr-loop rest types acc)
