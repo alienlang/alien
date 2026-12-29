@@ -1,0 +1,216 @@
+;;; Exercise the real CPython API, not generated Python or a mock callback ABI.
+;;; Link this driver with libpython and either the old or new adapter shared object.
+(import adv_abi :as a)
+(extern-c native-malloc "malloc" ((size i64)) -> c-ptr)
+(extern-c native-free "free" ((p c-ptr)) -> void)
+(extern-c py-start "Py_Initialize" () -> void)
+(extern-c py-stop "Py_FinalizeEx" () -> i32)
+(extern-c py-module "PyInit__alien_fsm_py" () -> c-ptr)
+(extern-c py-method "PyObject_GetAttrString" ((m c-ptr) (name c-str)) -> c-ptr)
+(extern-c py-tuple "PyTuple_New" ((n i64)) -> c-ptr)
+(extern-c py-set "PyTuple_SetItem" ((p c-ptr) (i i64) (v c-ptr)) -> i32)
+(extern-c py-signed "PyLong_FromLongLong" ((v i64)) -> c-ptr)
+(extern-c py-unsigned "PyLong_FromUnsignedLongLong" ((v u64)) -> c-ptr)
+(extern-c py-address "PyLong_AsVoidPtr" ((p c-ptr)) -> c-ptr)
+(extern-c py-value "PyLong_AsLongLong" ((p c-ptr)) -> i64)
+(extern-c py-call "PyObject_CallObject" ((f c-ptr) (args c-ptr)) -> c-ptr)
+(extern-c py-drop "Py_DecRef" ((p c-ptr)) -> void)
+(extern-c py-clear "PyErr_Clear" () -> void)
+(extern-c py-fetch "PyErr_Fetch" ((ty c-ptr) (value c-ptr) (trace c-ptr)) -> void)
+(extern-c py-str "PyObject_Str" ((p c-ptr)) -> c-ptr)
+(extern-c py-utf8 "PyUnicode_AsUTF8" ((p c-ptr)) -> c-ptr)
+;; The reference calls take c-ptr, because malloc may return an address with bit 63 set.
+(extern-c ref-fill "alien_fsm_fill_bitmask" ((m c-ptr) (out c-ptr) (words i32)) -> i32)
+(extern-c ref-accept "alien_fsm_accept_token" ((m c-ptr) (token i32)) -> i32)
+(extern-c ref-rollback "alien_fsm_rollback" ((m c-ptr) (count i32)) -> i32)
+
+;; Require every non-void API result and report a precise failure location.
+(def- check ((ok bool) (msg str)) -> bool !io
+  (if ok t (error (cat "CPYTHON_ADAPTER_FAIL: " msg))))
+
+;; Only negative test integers use the signed constructor, so every 64-bit address stays unsigned.
+(def- py-int ((v int)) -> int !ffi
+  (if (< v 0) (py-signed v) (py-unsigned v)))
+
+;; Tuple insertion transfers the newly created integer's ownership to CPython.
+(def- tuple-fill ((p int) (xs (list int)) (i i64)) -> bool (!ffi !io)
+  (if (null xs) t
+    (let ((v (py-int (car xs))))
+      (check (not (= v 0)) "Python integer")
+      (check (fx= (py-set p i v) 0) "PyTuple_SetItem")
+      (tuple-fill p (cdr xs) (fx+ i 1)))))
+
+;; Fetch owned exception objects and release all of them after reading the exact error text.
+(def- error-text () -> str (!ffi !io)
+  (let ((ty (ffi-alloc-buf 8)) (value (ffi-alloc-buf 8)) (trace (ffi-alloc-buf 8)))
+    (ffi-write-ptr ty 0 18446744073709551615)
+    (ffi-write-ptr value 0 18446744073709551615)
+    (ffi-write-ptr trace 0 18446744073709551615)
+    (py-fetch ty value trace)
+    (let* ((tp (ffi-read-ptr ty 0)) (vp (ffi-read-ptr value 0)) (bp (ffi-read-ptr trace 0))
+           (text (py-str vp)))
+      (check (not (= tp 0)) "exception type")
+      (check (not (= vp 0)) "exception value")
+      (check (not (= text 0)) "PyObject_Str")
+      (let* ((utf8 (py-utf8 text))
+             (_ok (check (not (= utf8 0)) "PyUnicode_AsUTF8"))
+             (result (ffi-read-cstr utf8 4096)))
+        (py-drop text)
+        (py-drop tp)
+        (py-drop vp)
+        (if (not (= bp 0)) (py-drop bp))
+        (ffi-free-buf ty 8)
+        (ffi-free-buf value 8)
+        (ffi-free-buf trace 8)
+        (if (stringp result) result (error "missing exception text"))))))
+
+;; Both integer return values and exceptions are compared, so NULL can't masquerade as success.
+(def- call-check ((m int) (name str) (xs (list int)) (expected (? str)) (want i64)) -> bool (!ffi !io)
+  (let* ((method (py-method m name))
+         (_m (check (not (= method 0)) (cat "method " name)))
+         (args (py-tuple (len xs)))
+         (_a (check (not (= args 0)) "PyTuple_New"))
+         (_f (tuple-fill args xs 0))
+         (result (py-call method args)))
+    (py-drop args)
+    (py-drop method)
+    (if (stringp expected)
+      (progn
+        (check (= result 0) (cat name " must raise"))
+        (check (equal (error-text) expected) (cat name " exact error")))
+      (progn
+        (check (not (= result 0)) (cat name " must return"))
+        (let ((got (py-value result)))
+          (py-drop result)
+          (check (fx= got want) (cat name " exact return")))))))
+
+;; All wrong arities on either side of FASTCALL's expected argument count.
+(def- arities ((m int) (name str) (arity i64) (n i64) (xs (list int))) -> i64 (!ffi !io)
+  (if (fx> n 6) 0
+    (progn
+      (if (fx= n arity) t
+        (call-check m name xs (cat "expected " (str arity) " args") 0))
+      (fx+ (if (fx= n arity) 0 1) (arities m name arity (fx+ n 1) (cons 0 xs))))))
+
+;; Cover int32 truncation, signed extremes and every forwarding callback with NULL matcher inputs.
+(def- edges ((m int) (xs (list int))) -> i64 (!ffi !io)
+  (if (null xs) 0
+    (let ((n (car xs)))
+      (call-check m "fill_bitmask" (list 0 0 n) nil -1)
+      (call-check m "accept_token" (list 0 n) nil -1)
+      (call-check m "rollback" (list 0 n) nil -1)
+      (fx+ 3 (edges m (cdr xs))))))
+
+;; Deterministic random 64-bit arguments also exercise each C int32 cast.
+(def- random-cases ((m int) (left i64) (seed int)) -> i64 (!ffi !io)
+  (if (fx= left 0) 0
+    (let* ((next (u64+ (u64* seed 6364136223846793005) 1442695040888963407))
+           (signed (if (>= next 9223372036854775808) (- next 18446744073709551616) next)))
+      (edges m (list signed))
+      (fx+ 3 (random-cases m (fx- left 1) next)))))
+
+;; Compare every output byte without preinitializing output storage.
+(def- masks-equal ((got int) (want int) (i i64)) -> bool (!ffi !io)
+  (if (fx= i 40) t
+    (progn
+      (check (fx= (ffi-read-u8 got i) (ffi-read-u8 want i)) "mask byte equality")
+      (masks-equal got want (fx+ i 1)))))
+
+;; Keep two independent matcher states, so forwarding the wrong method or pointer is observable.
+(def- live-actions ((module int) (got int) (ref int) (mask int) (reference-mask int) (left i64)) -> i64 (!ffi !io)
+  (if (fx= left 0) 0
+    (let* ((token (fxmod (fx* left 37) 258))
+           (rollback (fxmod left 4))
+           (fill (ref-fill ref reference-mask 5)))
+      (call-check module "fill_bitmask" (list got mask 5) nil fill)
+      (masks-equal mask reference-mask 0)
+      (call-check module "accept_token" (list got token) nil (ref-accept ref token))
+      (call-check module "rollback" (list got rollback) nil (ref-rollback ref rollback))
+      (fx+ 43 (live-actions module got ref mask reference-mask (fx- left 1))))))
+
+;; C's (int32_t) cast: keep the low 32 bits and sign extend them.
+(def- to-int32 ((n i64)) -> i64
+  (let ((low (fxand n 4294967295)))
+    (if (fx>= low 2147483648) (fx- low 4294967296) low)))
+
+;; Pass each integer to a live matcher through all three callbacks; the reference gets the C int32_t value.
+;; 2^32 + 5 succeeds only when truncated and -2^31 + 5 only when its sign is lost, so a wrong cast changes the result.
+(def- live-signed ((module int) (got int) (ref int) (mask int) (reference-mask int) (xs (list i64))) -> i64 (!ffi !io)
+  (if (null xs) 0
+    (let* ((n (car xs)) (want (to-int32 n)))
+      (call-check module "fill_bitmask" (list got mask n) nil (ref-fill ref reference-mask want))
+      (call-check module "accept_token" (list got n) nil (ref-accept ref want))
+      (call-check module "rollback" (list got n) nil (ref-rollback ref want))
+      (call-check module "fill_bitmask" (list got mask 5) nil (ref-fill ref reference-mask 5))
+      (masks-equal mask reference-mask 0)
+      (fx+ 44 (live-signed module got ref mask reference-mask (cdr xs))))))
+
+;; Replace the top byte with 0xb4. An allocator may already tag its pointers, so adding a tag could pass 64 bits.
+(def- tag-address ((p int)) -> int
+  (u64-or (u64-and p 72057594037927935) 12970366926827028480))
+
+;; Addresses with bit 63 set must reach the library unchanged, which then refuses them like the reference call.
+(def- tagged-addresses ((module int) (got int) (mask int)) -> i64 (!ffi !io)
+  (let* ((matcher (tag-address got)) (out (tag-address mask)) (boxed (py-int matcher)))
+    (check (= (tag-address matcher) matcher) "tagging a tagged address")
+    (check (= (py-address boxed) matcher) "tagged address round trip")
+    (py-drop boxed)
+    (call-check module "fill_bitmask" (list matcher mask 5) nil (ref-fill matcher mask 5))
+    (call-check module "fill_bitmask" (list got out 5) nil (ref-fill got out 5))
+    (call-check module "accept_token" (list matcher 97) nil (ref-accept matcher 97))
+    (call-check module "rollback" (list matcher 1) nil (ref-rollback matcher 1))
+    5))
+
+;; Build a real byte vocabulary and regex grammar, with independent native C-ABI oracle calls.
+(def- live-matcher ((module int)) -> i64 (!ffi !io)
+  (let* ((vocab (a/fsm-make-byte-vocab))
+         (vp (car (cdr vocab)))
+         (grammar (a/fsm-compile-regex vp "[a-z]+" 0))
+         (size (car grammar))
+         (gp (car (cdr (cdr grammar))))
+         (msz (a/fsm-matcher-size 64))
+         (got-storage (a/alloc-aligned64 msz))
+         (ref-storage (a/alloc-aligned64 msz))
+         (got (car (cdr got-storage)))
+         (ref (car (cdr ref-storage)))
+         (mask (native-malloc 40))
+         (reference-mask (native-malloc 40)))
+    (check (fx> size 0) "real regex compile")
+    (check (and (not (= mask 0)) (not (= reference-mask 0))) "exact-size uninitialized masks")
+    (check (fx= (a/fsm-matcher-init got msz vp gp size 64) 0) "matcher init")
+    (check (fx= (a/fsm-matcher-init ref msz vp gp size 64) 0) "reference init")
+    (let* ((actions (live-actions module got ref mask reference-mask 100))
+           (signed (live-signed module got ref mask reference-mask
+                     (list 97 -1 -2 -5 -2147483648 2147483647 2147483648 -2147483649 4294967295
+                           4294967297 -4294967295 4294967301 4294967393 -4294967199 8589934594
+                           -2147483551 -2147483647 -2147483643)))
+           (count (fx+ actions (fx+ signed (tagged-addresses module got mask)))))
+      (native-free mask)
+      (native-free reference-mask)
+      (a/fsm-free-aligned got-storage)
+      (a/fsm-free-aligned ref-storage)
+      (a/fsm-free-aligned (cdr grammar))
+      (a/fsm-free-aligned vocab)
+      count)))
+
+;; Module initialization, exact arities, integer edges, random calls and 5,097 live matcher checks.
+(def main () -> i64 (!ffi !io)
+  (py-start)
+  (let* ((m (py-module))
+         (_m (check (not (= m 0)) "PyInit__alien_fsm_py"))
+         (_i (call-check m "init" nil nil 0))
+         (a (fx+ (arities m "fill_bitmask" 3 0 nil)
+                 (fx+ (arities m "accept_token" 2 0 nil) (arities m "rollback" 2 0 nil))))
+         (e (edges m (list -9223372036854775808 -4294967297 -2147483649 -2147483648 -1
+                          0 2147483647 2147483648 4294967296 9223372036854775807)))
+         (r (random-cases m 1000 17))
+         (live (live-matcher m)))
+    (check (fx= a 18) "arity case count")
+    (check (fx= e 30) "edge case count")
+    (check (fx= r 3000) "random case count")
+    (check (fx= live 5097) "live matcher case count")
+    (py-drop m)
+    (py-clear)
+    (check (fx= (py-stop) 0) "Py_FinalizeEx")
+    (print "CPYTHON_ADAPTER_PASS: init=1 arity=18 edge=30 random=3000 live=5097")
+    0))

@@ -1,0 +1,6 @@
+;; A Rust panic alias and the public abort entry must both stop with the CPU's trap signal.
+(extern-c bounds "panic_bounds_check" () -> void)
+(extern-c abort "alien_rs_panic_abort" () -> void)
+(def main () -> i64 (!ffi !io)
+  (if (fx= (len (sys-argv)) 1) (bounds) (abort))
+  0)

@@ -1,0 +1,135 @@
+#!/usr/bin/env alien-run
+;;; Build the no-GC CPython FASTCALL adapter against the existing FSM library object.
+;;; Usage: build_py.aln OUT_DIR [CC [FSM_OBJECT [PYTHON]]]; no Python headers or C source generation.
+;;; PYTHON defaults to the first python3 in PATH, which is the one that a shell runs.
+;;; A missing tool or a non-ELF host prints [SKIP] and builds nothing. A free-threaded Python is an error.
+
+(import sh :as sh)
+(import str :as s)
+
+;; Fail closed and preserve tool diagnostics at every compile, verification and link step.
+(def- run! ((argv (list str))) -> str !exec
+  (let ((r (sh/exec-cmd argv "")))
+    (if (fx= (at r 0) 0) (at r 1)
+      (error (cat (string-join argv " ") " failed:\n" (at r 1) (at r 2))))))
+
+;; Map the host to an ELF target; nil elsewhere, because objcopy, RELRO and version scripts are ELF tools.
+(def- elf-target ((host str)) -> (? str)
+  (cond
+    ((equal host "Linux x86_64") "x86-64-linux")
+    ((equal host "Linux aarch64") "aarch64-linux")
+    (t nil)))
+
+;; Take a path as given; look up a bare name in the system directories and then in PATH.
+(def- find-tool ((name str)) -> (? str) (!fs-ro !exec)
+  (cond
+    ((not (s/contains name "/")) (sh/which name))
+    ((sh/exec-p name) name)
+    (t nil)))
+
+;; First executable python3 in dirs, or nil. As in a shell, an empty PATH entry is the working directory.
+;; sh/which looks in the system directories first, so it can find another Python than the one the caller runs.
+(def- python-in ((dirs (list str))) -> (? str) (!fs-ro !try)
+  (if (null dirs) nil
+    (let* ((path (cat (if (equal (car dirs) "") "." (car dirs)) "/python3"))
+           ;; An unsearchable directory raises; it is a miss, not an error.
+           (hit (xa-try (lambda () -> bool (and (sh/file-p path) (sys-eaccess-x path))))))
+      (if (and (eq (at hit 0) 'ok) (at hit 1)) path (python-in (cdr dirs))))))
+
+;; The caller's python3, or a bare name that find-tool looks up when PATH has none.
+(def- default-python () -> str (!fs-ro !exec !try)
+  (let ((path (sh/getenv "PATH")))
+    (or (if (null path) nil (python-in (s/split-char path ":"))) "python3")))
+
+;; PyModuleDef in alien_fsm_py.als starts with the 16-byte object head of a GIL build.
+;; The build flag decides this: running a free-threaded build with PYTHON_GIL=1 does not shrink its head.
+(def- python-problem ((python str)) -> (? str) !exec
+  (let ((got (s/trim (run! (list python "-I" "-c"
+                                 "import sysconfig as s; print(int(bool(s.get_config_var('Py_GIL_DISABLED'))), object.__basicsize__)")))))
+    (cond
+      ((equal got "0 16") nil)
+      ((s/starts-with got "1 ")
+       (cat python " is a free-threaded Python; the adapter supports only CPython builds with the GIL"))
+      (t (cat python " has an unsupported object head (Py_GIL_DISABLED, bytes): " got)))))
+
+;; Define each foreign signature that no input object defines. The C ABI boundary was reviewed by hand.
+(def- signatures ((undefined (list str)) (defined str) (acc str)) -> str
+  (if (null undefined) acc
+    (let* ((words (s/split-ws (car undefined)))
+           (name (if (fx= (len words) 2) (nth 1 words) "")))
+      (signatures (cdr undefined) defined
+        (if (and (s/starts-with name "xa_leafsig_") (not (s/contains defined (cat " " name "\n"))))
+          (cat acc "HIDDEN(" name " = 0);\n")
+          acc)))))
+
+;; Export what the C adapter exported: the module entry and the FSM library, but no callback or table.
+(def- export-map () -> str
+  "{\n  global:\n    PyInit__alien_fsm_py;\n    alien_*;\n  local:\n    *;\n};\n")
+
+;; Verify callbacks before objcopy introduces the public runtime and CPython symbol names.
+(def- build-adapter ((root str) (out str) (target str) (cc str) (nm str) (objcopy str) (fsm str)) -> str (!fs-ro !fs !exec)
+  (let* ((alien (cat root "/build/alien"))
+         (irv (cat root "/build/alien-ir-verify"))
+         (source (cat root "/bench/ml/fsm/"))
+         (callbacks (cat out "/callbacks.o"))
+         (module-raw (cat out "/module-raw.o"))
+         (module (cat out "/module.o"))
+         (linked-callbacks (cat out "/callbacks-linked.o"))
+         (script (cat out "/foreign-signatures.ld"))
+         (exports (cat out "/exports.map"))
+         (allowed "PyLong_AsUnsignedLongLong:1,PyLong_AsLong:1,PyLong_FromLong:1,fsm_runtime_init:0:gpr,fsm_fill_bitmask:3:gpr,fsm_accept_token:2:gpr,fsm_rollback:2:gpr,fsm_py_arity_error:1:gpr")
+         (extension (cat out "/_alien_fsm_py.so")))
+    (sh/mkdir-p out)
+    (run! (list alien "--target" target "-O2" "--file" (cat source "alien_fsm_py.als")
+                "--out-obj" callbacks "--allow-static-mut" "--verify-ir" "--ir-verify-bin" irv
+                "--allow-extern-leaf" allowed))
+    ;; The initializer alone imports PyExc_TypeError and module storage; --verify-ir excludes extern-data.
+    (run! (list alien "--target" target "-O2" "--file" (cat source "alien_fsm_py_module.als")
+                "--out-obj" module-raw "--allow-extern-c"))
+    (run! (list objcopy "--redefine-sym" "module-init=PyInit__alien_fsm_py" module-raw module))
+    (run! (list objcopy "--redefine-sym" "fsm_runtime_init=alien_lib_init"
+                "--redefine-sym" "fsm_fill_bitmask=alien_fsm_fill_bitmask"
+                "--redefine-sym" "fsm_accept_token=alien_fsm_accept_token"
+                "--redefine-sym" "fsm_rollback=alien_fsm_rollback" callbacks linked-callbacks))
+    (write-file script (signatures (s/split-lines (run! (list nm "-u" callbacks module fsm)))
+                                   (run! (list nm "--defined-only" callbacks module fsm)) ""))
+    (write-file exports (export-map))
+    ;; The signature script is an ordinary input, which adds to the linker's default layout; -T would replace it.
+    ;; -Xlinker keeps a comma in OUT_DIR intact, unlike -Wl.
+    (run! (list cc "-shared" "-Wl,-z,relro,-z,now" "-Xlinker" "--version-script" "-Xlinker" exports
+                script linked-callbacks module fsm "-lpthread" "-ldl" "-lm" "-o" extension))
+    extension))
+
+;; Check the host, every tool and the Python ABI before the first compile.
+(def- build-or-skip ((root str) (out str) (cc-name str) (fsm str) (python-name str)) -> i64 (!io !fs-ro !fs !exec)
+  (let* ((host (s/trim (run! (list "uname" "-sm"))))
+         (target (elf-target host))
+         (cc (find-tool cc-name))
+         (nm (or (sh/which "nm") (sh/which "llvm-nm")))
+         (objcopy (or (sh/which "objcopy") (sh/which "llvm-objcopy")))
+         (python (find-tool python-name))
+         (missing (cond
+                    ((null target) (cat "needs an x86-64 or AArch64 Linux host with ELF tools, found " host))
+                    ((null cc) (cat cc-name " not found"))
+                    ((null nm) "nm or llvm-nm not found")
+                    ((null objcopy) "objcopy or llvm-objcopy not found")
+                    ((null python) (cat python-name " not found"))
+                    (t nil)))
+         (problem (if (null missing) (python-problem (str python)) nil)))
+    (cond
+      ((stringp missing) (print (cat "[SKIP] CPython adapter: " missing)) 0)
+      ((stringp problem) (print-err (cat "error: " problem)) 1)
+      (t (print (build-adapter root out (str target) (str cc) (str nm) (str objcopy) fsm)) 0))))
+
+;; Resolve paths from the script rather than the caller's working directory.
+(def xa-cli-main () -> i64 (!io !fs-ro !fs !exec !try)
+  (let* ((args (cdr (sys-argv)))
+         (n (len args))
+         (path (sh/getenv-or "ALIEN_SCRIPT_PATH" "bench/ml/fsm/build_py.aln"))
+         (root (sh/abs-path (cat (sh/dirname path) "/../../.."))))
+    (if (or (fx= n 0) (fx> n 4))
+      (progn (print-err "Usage: build_py.aln OUT_DIR [CC [FSM_OBJECT [PYTHON]]]") 2)
+      (build-or-skip root (sh/abs-path (car args))
+        (if (fx>= n 2) (nth 1 args) "cc")
+        (if (fx>= n 3) (sh/abs-path (nth 2 args)) (cat root "/ext/ml/fsm/build/alien_fsm.o"))
+        (if (fx= n 4) (nth 3 args) (default-python))))))

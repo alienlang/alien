@@ -47,6 +47,13 @@
           (if (null ls) "" (s/trim (car ls))))
         ""))))
 
+;; Map the host to its ELF target; nil elsewhere, because the suite reads and links ELF objects.
+(def- elf-target ((host str)) -> (? str)
+  (cond
+    ((equal host "Linux x86_64") "x86-64-linux")
+    ((equal host "Linux aarch64") "aarch64-linux")
+    (t nil)))
+
 ;; Detect host architecture via `uname -m` for benchmark metadata.
 (def- host-arch () -> str (!fs-ro !exec)
   (let ((un (sh/which "uname")))
@@ -193,28 +200,41 @@
       (s/contains sym "slice_index")
       (s/contains sym "panic_bounds_check")))
 
-;; Build C alias declarations mapping each undefined Rust panic symbol to `alien_rs_panic_abort`.
-(def- format-rust-aliases ((syms (list str)) (idx i64) (acc str)) -> str
-  (if (null syms)
-    acc
-    (let ((sym (car syms)))
-      (if (not (rust-panic-sym-p sym))
-        (error (cat "unexpected non-panic undefined symbol in rs_ref.o: " sym))
-        (format-rust-aliases (cdr syms) (fx+ idx 1)
-          (cat acc "void __attribute__((noreturn)) rs_stub_" (str idx)
-               "(void) __asm__(\"" sym "\");\nvoid rs_stub_" (str idx)
-               "(void) { alien_rs_panic_abort(); }\n"))))))
+;; Point each undefined Rust panic symbol, and the public abort entry, at the verified trap leaf at link time.
+(def- rust-panic-aliases ((syms (list str)) (acc (list str))) -> (list str)
+  (cond
+    ((null syms) (cons "-Wl,--defsym=alien_rs_panic_abort=panic_abort" acc))
+    ((not (rust-panic-sym-p (car syms)))
+     (error (cat "unexpected non-panic undefined symbol in rs_ref.o: " (car syms))))
+    (t (rust-panic-aliases (cdr syms) (cons (cat "-Wl,--defsym=" (car syms) "=panic_abort") acc)))))
 
-;; Compile `rs_panic_stub.c` with generated aliases for any undefined Rust bounds-check symbols.
-(def- build-rust-stub ((cc str) (root str) (dir str) (unds (list str))) -> str (!fs !exec)
-  (let* ((hdr (sh/path-join dir "rs_aliases.h"))
-         (stub-c (sh/path-join root "bench/alien_s/rs_panic_stub.c"))
-         (stub-o (sh/path-join dir "rs_stub.o")))
-    (write-file hdr (format-rust-aliases unds 0 ""))
-    (exec-ok "compile rs_panic_stub.c"
-      (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-I" dir
-            "-DRS_PANIC_ALIAS_HEADER=\"rs_aliases.h\"" "-c" stub-c "-o" stub-o))
-    stub-o))
+;; Exit status when the shell convention reports the trap leaf's signal: `ud2` raises SIGILL, `brk` raises SIGTRAP.
+(def- trap-status ((target str)) -> i64
+  (if (equal target "aarch64-linux") 133 132))
+
+;; Compile and verify the trap leaf; return it with the linker aliases for the given Rust panic symbols.
+(def- build-rust-stub ((alien str) (irv str) (root str) (dir str) (target str) (unds (list str))) -> (list str) !exec
+  (let ((stub-o (sh/path-join dir "rs_stub.o")))
+    (exec-ok "compile verified Rust panic stub"
+      (list alien "--file" (sh/path-join root "bench/alien_s/rs_panic_stub.als")
+            "--target" target "-Os" "--out-obj" stub-o "--verify-ir" "--ir-verify-bin" irv))
+    (cons stub-o (rust-panic-aliases unds nil))))
+
+;; Require both the Rust alias and the public abort entry to stop with the trap signal of this CPU.
+(def- check-panic-stub ((alien str) (irv str) (root str) (dir str) (cc str) (target str)) -> bool (!exec !io)
+  (let* ((stub (build-rust-stub alien irv root dir target (list "panic_bounds_check")))
+         (driver (sh/path-join dir "panic_probe.o"))
+         (exe (sh/path-join dir "panic_probe"))
+         (want (trap-status target)))
+    (exec-ok "compile Rust panic probe"
+      (list alien "--file" (sh/path-join root "bench/alien_s/panic_probe.aln")
+            "--target" target "--out-obj" driver "--verify-ir"))
+    (exec-ok "link Rust panic probe" (append (list cc driver) stub (list "-lm" "-ldl" "-pthread" "-o" exe)))
+    (let ((alias (at (sh/exec-cmd (list exe) "") 0))
+          (abort (at (sh/exec-cmd (list exe "--abort") "") 0)))
+      (if (and (fx= alias want) (fx= abort want))
+        (progn (print (cat "Rust panic probe: 2/2 " (if (fx= want 133) "SIGTRAP" "SIGILL") " PASS")) t)
+        (error (cat "Rust panic probe must exit with " (str want) ": alias=" (str alias) " abort=" (str abort)))))))
 
 ;; Parse `BENCH <name> <as_ns> <c_ns> <rs_ns>` and `PARITY 5/5 PASS` lines from harness output.
 (def- parse-harness-lines ((lines (list str)) (parity bool) (rows (map str any))) -> (pair bool (map str any))
@@ -441,7 +461,7 @@
     t))
 
 ;; Compile all available arms, run parity-checked timing harnesses, audit freestanding footprints, and save JSON.
-(def- execute-suite ((root str) (dir str) (out-json str) (rounds i64)) -> i64 (!io !fs-ro !fs !exec !try)
+(def- execute-suite ((root str) (dir str) (out-json str) (rounds i64) (target str)) -> i64 (!io !fs-ro !fs !exec !try)
   (let* ((alien (sh/path-join root "build/alien"))
          (irv (sh/path-join root "build/alien-ir-verify"))
          (leaves-src (sh/path-join root "bench/alien_s/leaves.aln"))
@@ -484,11 +504,15 @@
              (rs-o (car rs-arm))
              (sz-rs (cdr rs-arm))
              (link-cc (if (stringp gcc) gcc clang))
+             (_ (cond
+                  ((not (stringp rustc)) (print "[SKIP] Rust panic probe: rustc not found"))
+                  ((not (stringp link-cc)) (print "[SKIP] Rust panic probe: gcc or clang not found"))
+                  (t (check-panic-stub alien irv root dir link-cc target))))
              (rs-unds (if (mapp sz-rs) (vec-to-list (get sz-rs "undefined_symbols")) nil))
              (loop-src (if (stringp link-cc) (read-file (sh/path-join root "bench/alien_s/bench_loop.als")) ""))
              (rust-objs (if (and (stringp rs-o) (stringp link-cc))
-                          (list (build-loop alien irv dir loop-src "rs_") rs-o
-                                (build-rust-stub link-cc root dir rs-unds))
+                          (cons (build-loop alien irv dir loop-src "rs_")
+                                (cons rs-o (build-rust-stub alien irv root dir target rs-unds)))
                           nil))
              (host-objs (if (stringp link-cc)
                           (progn
@@ -565,9 +589,14 @@
             0)
           (let ((out-json (get vals "out-json"))
                 (rounds (get vals "rounds"))
-                (root (resolve-root)))
-            (if (fx> rounds 64)
-              (progn (print-err "error: --rounds must be <= 64") 2)
-              (sh/with-temp-dir "alien_s_bench"
-                (lambda ((d str)) -> i64
-                  (execute-suite root d out-json rounds))))))))))
+                (root (resolve-root))
+                (host (s/trim (exec-ok "detect host" (list "uname" "-sm")))))
+            (cond
+              ((fx> rounds 64) (print-err "error: --rounds must be <= 64") 2)
+              ((null (elf-target host))
+               (print (cat "[SKIP] Alien-S benchmark: needs an x86-64 or AArch64 Linux host with ELF tools, found " host))
+               0)
+              (t
+               (sh/with-temp-dir "alien_s_bench"
+                 (lambda ((d str)) -> i64
+                   (execute-suite root d out-json rounds (str (elf-target host)))))))))))))
