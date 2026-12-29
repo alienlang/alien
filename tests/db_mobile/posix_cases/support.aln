@@ -81,7 +81,7 @@
   ;; freestanding counts are lower by exactly the guard-page and strstr checks that build has never run.
   (def driver-pass ((tag str) (freestanding bool)) -> str
     (if (equal tag "unit")
-      (cat "[PASS] posix_leaf_s unit+parity+NULL/bounds/overflow (" (if freestanding "220139" "220154") " checks)")
+      (cat "[PASS] posix_leaf_s unit+parity+NULL/bounds/overflow (" (if freestanding "220149" "220164") " checks)")
       (cat "[PASS] posix_leaf_s w12f+w12l+w12s+w12z+w13c+w13h+w13s+w14f+w14s+w14w+w15d+w16e+w16k+w16r+w16x ("
            (if freestanding "2831189 checks, 0 guards" "2831321 checks, 48 guards")
            " vs Alien-generated expectations + pre-W12F/W12L oracles + GC store.aln)")))

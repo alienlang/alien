@@ -13,7 +13,8 @@
 (import query.row_seg_view_lifecycle :only (lifecycle-ok wide-first-ok sparse-ok))
 (import query.row_seg_view_forged :only (g-unknown-directory-table g-lazy-duplicate-keys
     g-raw-bounds g-raw-columns-and-empty-lazy))
-(import query.row_seg_view_merges :only (g-merge-across-blocks g-merge-corrupt-blocks g-merge-progress))
+(import query.row_seg_view_merges :only (g-merge-across-blocks g-merge-corrupt-blocks
+    g-merge-progress g-merge-forged-rows))
 (import query.row_seg_view_merge_forged :only (g-sweep-order g-merge-forged-spans g-merge-forged-order
     g-merge-span-limits))
 
@@ -47,4 +48,6 @@
     ;; 31 and 32: exact budgets, raw columns and the lazy empty-table endpoint.
     (g-exact-budgets) (g-raw-columns-and-empty-lazy)
     ;; 33: the payload sniff and the key order that the encoder requires.
-    (g-mutation-gaps)))
+    (g-mutation-gaps)
+    ;; 34: merges of invalid text and of keys out of order under valid checksums.
+    (g-merge-forged-rows)))

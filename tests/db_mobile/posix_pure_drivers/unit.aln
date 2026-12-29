@@ -442,6 +442,28 @@
         (d/chk st (fx= (d/destroy-actions eds (at c 0) (at c 1) mc (at c 2) act (at c 3)) (at c 4)) (at c 5))
         (act-dims st eds mc act (fx+ i 1))))))
 
+;; Plans of three rows whose last state varies: #(state result action). States 1 and 6 are the ends
+;; of the valid range. One step beyond either end fails the whole plan, and not even the actions of
+;; the two valid rows before it are written.
+(def- act-states ((st int) (eds int) (mc int) (act int) (i i64)) -> i64 (!io !ffi)
+  (let ((k (vec (vec 1 3 8) (vec 5 3 2) (vec 6 3 4) (vec 0 -1 0) (vec 7 -1 0))))
+    (if (fx>= i (len k))
+      0
+      (let ((c (at k i)) (want (d/buf 64)))
+        (d/fill mc 0 6)
+        (put-state eds 0 1)
+        (put-state eds 1 6)
+        (put-state eds 2 (at c 0))
+        (d/fill-a5 act 64)
+        (d/fill-a5 want 64)
+        (if (fx> (at c 1) 0)
+          (progn (ffi-write-u8 want 0 8) (ffi-write-u8 want 1 4) (ffi-write-u8 want 2 (at c 2)))
+          nil)
+        (d/chk st (fx= (leaf-act eds mc act 3) (at c 1)) 263)
+        (d/chk st (fx= (d/same act want 64) 1) 264)
+        (d/free want)
+        (act-states st eds mc act (fx+ i 1))))))
+
 ;; Fixed destroy rows, nulls and every dimension edge.
 (def- t-act-fixed ((st int) (eds int) (mc int) (act int)) -> i64 (!io !ffi)
   (act-seed eds mc 0)
@@ -458,7 +480,8 @@
   (d/chk st (fx= (d/destroy-actions eds 944 1 0 2 act 1) -1) 253)
   (d/chk st (fx= (d/destroy-actions eds 944 1 mc 2 0 1) -1) 254)
   (d/chk st (fx= (d/destroy-actions 0 0 0 mc 0 act 0) -1) 260)
-  (act-dims st eds mc act 0))
+  (act-dims st eds mc act 0)
+  (act-states st eds mc act 0))
 
 ;; The five fixed edition states and their marker bytes.
 (def- act-seed ((eds int) (mc int) (i i64)) -> i64 !ffi

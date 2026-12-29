@@ -16,4 +16,5 @@
 ;; Return 0 when all groups pass, else 1-based failing group index.
 (def main () -> i64
   (run-groups (list g-adsc g-admw g-admm-adrs g-fast-val-and-chunks g-bounds-wrap-guards
-                    g-admm-header-boundaries g-mutation-gaps g-l435-mutation-gaps g-boundary-mutation-gaps) 1))
+                    g-admm-header-boundaries g-mutation-gaps g-l435-mutation-gaps g-boundary-mutation-gaps
+                    g-write-path-gaps) 1))

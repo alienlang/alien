@@ -1,0 +1,124 @@
+;;; Group 11: names with several editions, and names whose second manifest slot decides.
+
+(module step_cases.store_siblings
+  (import result :as res)
+  (import db_mobile.store :as st)
+  (import step_cases.store_kit :only (steps chk all= perr= fails ed1 ed2 mk-slot mk-gen created
+      stable destroying native-fs create open-any open-ro destroy seed drop pend dur))
+  (export g-sibling-editions)
+
+  ;; The edition that holds nothing but garbage.
+  (def- ed3 () -> str "1111111111111111")
+
+  ;; The files that an open leaves behind, whether it succeeds or not.
+  (def- left ((r (res/Result st/SimOpenRes (pair st/SimFs st/StoreErr)))) -> st/SimFs
+    (match r ((res/Ok o) (st/simopenres-fs o)) ((res/Err pr) (car pr))))
+
+  ;; The garbage of edition 3 as programs see it, and as it would survive a power loss.
+  (def- garbage ((fs st/SimFs)) -> str (pend fs "notes" (ed3) "genesis.adms"))
+  (def- garbage-on-disk ((fs st/SimFs)) -> str (dur fs "notes" (ed3) "genesis.adms"))
+
+  ;; Whatever state the live edition is in, a read-only open must leave a garbage sibling alone. The
+  ;; writable open of the same files finishes its work and removes the garbage where it may write.
+  (def- read-only-keeps-garbage-p () -> bool
+    (steps ((f1 (create (native-fs 2 "boot-1") "notes" (ed1) 2 2))
+            (:let fs (seed f1 "notes" (ed3) "genesis.adms" (mk-gen)))
+            (:let unstable (drop fs "notes" (ed1) ".stable"))
+            (:let dying (seed fs "notes" (ed1) ".destroying" (destroying "notes" (ed1) 2 2)))
+            (:let corrupt (drop fs "notes" (ed1) ".created"))
+            (:let two (seed fs "notes" (ed2) ".stable" (stable "notes" (ed2) 2 2)))
+            (:let hidden (st/sim-set-unreadable fs "notes" (ed1) ".stable" t)))
+      (and (all= (lambda ((row (pair st/SimFs i64))) -> bool
+                   (let ((r (open-ro (car row) "notes")))
+                     (and (perr= r (cdr row)) (equal (garbage (left r)) (mk-gen))
+                          (equal (garbage-on-disk (left r)) (mk-gen))))) t
+             (list (cons fs 0) (cons unstable 8) (cons dying 8) (cons corrupt 6) (cons two 6)
+                   (cons hidden 7)))
+           (all= (lambda ((row (pair st/SimFs i64))) -> bool
+                   (let ((r (open-any (car row) "notes")))
+                     (and (perr= r (cdr row)) (equal (garbage (left r)) "")))) t
+             (list (cons fs 0) (cons unstable 0) (cons dying 3))))))
+
+  ;; Two stable editions of one name.
+  (def- two-stable () -> st/SimFs
+    (let* ((put1 (lambda ((fs st/SimFs) (ed str)) -> st/SimFs
+                   (seed (seed fs "notes" ed ".created" (created "notes" ed 2 2))
+                         "notes" ed ".stable" (stable "notes" ed 2 2)))))
+      (put1 (put1 (native-fs 2 "boot-1") (ed1)) (ed2))))
+
+  ;; True iff the destroy of name "notes" succeeds and no edition comes back after a power loss.
+  (def- destroyed-p ((fs st/SimFs)) -> bool
+    (steps ((f (destroy fs "notes")))
+      (and (null (st/sim-editions-for-name f "notes"))
+           (null (st/sim-editions-for-name (st/sim-crash f t) "notes")))))
+
+  ;; Stop after the first creation record is unlinked. Both intents must already be durable, so
+  ;; recovery after either a process crash or a power loss finishes both editions without a live one.
+  (def- mid-destroy-crash-p () -> bool
+    (steps ((f (fails (destroy (st/sim-set-crash-after (two-stable) 6) "notes") 7)))
+      (and (all= (lambda ((ed str)) -> bool
+                   (equal (dur f "notes" ed ".destroying") (destroying "notes" ed 2 2))) t
+             (list (ed1) (ed2)))
+           (not (equal (equal (pend f "notes" (ed1) ".created") "")
+                       (equal (pend f "notes" (ed2) ".created") "")))
+           (all= (lambda ((power-loss bool)) -> bool
+                   (steps ((done (destroy (st/sim-crash f power-loss) "notes")))
+                     (and (perr= (open-ro done "notes") 3)
+                          (null (st/sim-editions-for-name done "notes"))
+                          (null (st/sim-editions-for-name (st/sim-crash done t) "notes"))))) t
+             (list nil t)))))
+
+  ;; Both editions are being destroyed, and one of them has a marker of a failed intent flush. A
+  ;; marker of this boot on either one stops the destroy before it deletes anything. A marker of an
+  ;; earlier boot stops nothing.
+  (def- every-intent-checked-p () -> bool
+    (let* ((md (lambda ((fs st/SimFs) (ed str)) -> st/SimFs
+                 (seed fs "notes" ed ".destroying" (destroying "notes" ed 2 2))))
+           (dying (md (md (two-stable) (ed1)) (ed2))))
+      (all= (lambda ((ed str)) -> bool
+              (steps ((:let mark (lambda ((boot str)) -> st/SimFs
+                                   (seed dying "notes" ed (cat ".intent-failed-" boot) "")))
+                      (f (fails (destroy (mark "boot-1") "notes") 7)))
+                (and (all= (lambda ((e str)) -> bool
+                             (equal (pend f "notes" e ".created") (created "notes" e 2 2))) t
+                       (list (ed1) (ed2)))
+                     (destroyed-p (mark "boot-0"))))) t
+        (list (ed1) (ed2)))))
+
+  ;; An edition with a second log and no records is corrupt, and an adapter of class 1 may destroy
+  ;; it. A slot that can't be read may record class 2, so the same adapter must then refuse and keep
+  ;; the log.
+  (def- unreadable-slot-p () -> bool
+    (let ((fs (seed (native-fs 1 "boot-1") "notes" (ed1) "log-2.adml" "x")))
+      (and (destroyed-p fs)
+           (all= (lambda ((slot str)) -> bool
+                   (steps ((:let hid (st/sim-set-unreadable fs "notes" (ed1) slot t))
+                           (f (fails (destroy hid "notes") 8)))
+                     (equal (pend f "notes" (ed1) "log-2.adml") "x"))) t
+             (list "manifest.0" "manifest.1")))))
+
+  ;; The newer of the two slots is the manifest that must agree with the creation record, and it is
+  ;; the only one when the other is torn.
+  (def- second-slot-p () -> bool
+    (steps ((f1 (create (native-fs 2 "boot-1") "notes" (ed1) 2 2))
+            (:let slots (lambda ((s0 str) (s1 str)) -> st/SimFs
+                          (seed (seed f1 "notes" (ed1) "manifest.0" s0)
+                                "notes" (ed1) "manifest.1" s1)))
+            (:let old (mk-slot 1 2 2 1048576))
+            (:let new (mk-slot 2 2 2 1048576))
+            (:let other (mk-slot 2 2 2 2097152)))
+      (and (perr= (open-any (slots old new) "notes") 0)
+           (perr= (open-any (slots old other) "notes") 6)
+           (perr= (open-any (slots "torn" new) "notes") 0)
+           (perr= (open-any (slots "torn" "torn") "notes") 6))))
+
+  ;; Group 11: every edition and both slots of a name count, whichever comes first.
+  (def g-sibling-editions () -> bool
+    (and (chk "a read-only open keeps the garbage in each tested sibling state"
+              (read-only-keeps-garbage-p))
+         (chk "a destroy removes every edition of the name" (destroyed-p (two-stable)))
+         (chk "a crash during destroy leaves durable intents for every edition" (mid-destroy-crash-p))
+         (chk "a failed intent flush of any edition stops the destroy" (every-intent-checked-p))
+         (chk "an unreadable slot, first or second, asks for the strongest class"
+              (unreadable-slot-p))
+         (chk "the second slot counts when it is newer or the only one" (second-slot-p)))))

@@ -11,6 +11,7 @@
 (import step_cases.store_lifecycle :only (g-sim-core))
 (import step_cases.store_quarantine :only (g-sim-quar-dest))
 (import step_cases.store_crash_matrix :only (g-crash-matrix))
+(import step_cases.store_siblings :only (g-sibling-editions))
 
 ;; Run the listed groups, then the store boundaries. Return 0 or the first failing group index.
 (def- run-groups ((groups (list (fn () bool))) (i i64)) -> i64
@@ -22,4 +23,4 @@
 (def main () -> i64
   (run-groups (list g-errors-validators g-records g-classify-gate g-quar-hcache g-sim-core g-sim-quar-dest
                     g-crash-matrix g-record-boundaries g-mutation-gaps
-                    g-lifecycle-mutation-gaps) 1))
+                    g-lifecycle-mutation-gaps g-sibling-editions) 1))

@@ -1,4 +1,4 @@
-;;; Fast row validation, packed chunks and direct write frames.
+;;; Groups 4 and 10: fast row validation, packed chunks, direct write frames and rows deleted from small chunks.
 
 (module step.codec_case_chunks
   (import result :as res)
@@ -7,7 +7,7 @@
   (import db_mobile.log :as lg)
   (import db_mobile.codec :as cd)
   (import step.codec_case_kit)
-  (export g-fast-val-and-chunks)
+  (export g-fast-val-and-chunks g-write-path-gaps)
 
   ;; Group 4: fast-validate-row-enc-bytes equivalence (+0.0/-0.0/UTF-8) & PackedChunk density/64 KiB bounds.
   (def g-fast-val-and-chunks () -> bool
@@ -71,4 +71,55 @@
                    (and full-ok (fx= (map-len chs) 1) (fx= (map-len sp) 2) (has sp -5) (has sp 200) (not (has sp 0))
                         (fx= chb (cd/CHUNK-VEC-BYTES)) (cd/delta-has sp chs -5) (cd/delta-has sp chs 3)
                         (cd/delta-has sp chs 200) (not (cd/delta-has sp chs 99))
-                        (equal (cd/materialize-delta-map sp chs) rm))))))))
+                        (equal (cd/materialize-delta-map sp chs) rm)))))))
+
+  ;; Give one value to the fast validator of the write path and to the full one, in a column of type
+  ;; ty with limit lim: 1 when both accept it at the same size, 0 when both refuse it, -1 otherwise.
+  (def- both-validators ((ty sym) (lim val/ColLimit) (v dbt/DbVal)) -> i64
+    (let* ((cols (list (dbt/make-coldef "id" 'i64 nil "") (dbt/make-coldef "x" ty nil "")))
+           (lims (vec (val/col-limit-none) lim)) (row (dbt/make-dbrow 1 (vec (dbt/DbInt 1) v)))
+           (mt (val/make-mobiletable (dbt/make-tableschema 1 "one" 1 "id" cols nil 'local) (vec 1 2)
+                 lims (val/SyncLocal) nil 0))
+           (fast (cd/fast-validate-row-enc-bytes cols lims 0 "id" 2 (val/ROW-HEADER-BYTES) row)))
+      (match (val/validate-row-checked mt 0 row)
+        ((res/Ok _) (if (fx= fast (val/row-encoded-size mt row)) 1 -1))
+        ((res/Err _) (if (fx= fast -1) 0 -1)))))
+
+  ;; Both validators take the ends of a range, a limit that is met exactly and the largest finite
+  ;; real. Both refuse the next value, and a value that isn't finite, under both names of the float
+  ;; type.
+  (def- validators-agree () -> bool
+    (let* ((range (val/col-limit-int-range -5 9)) (three (val/col-limit-bytes 3))
+           (int (lambda ((n i64)) -> i64 (both-validators 'i64 range (dbt/DbInt n))))
+           (real (lambda ((ty sym) (x f64)) -> i64
+                   (both-validators ty (val/col-limit-none) (dbt/DbReal x))))
+           (top (bits->f64 9218868437227405311)) (inf (bits->f64 9218868437227405312)))
+      (and (all-of (list -5 9) (lambda (n) (fx= (int n) 1)))
+           (all-of (list -6 10) (lambda (n) (fx= (int n) 0)))
+           (fx= (both-validators 'str three (dbt/DbText "abc")) 1)
+           (fx= (both-validators 'str three (dbt/DbText "abcd")) 0)
+           (fx= (both-validators 'bytes three (dbt/DbBytes "abc")) 1)
+           (fx= (both-validators 'bytes three (dbt/DbBytes "abcd")) 0)
+           (all-of (list 'f64 'real)
+             (lambda (ty)
+               (and (fx= (real ty top) 1) (fx= (real ty (f64- 0.0 top)) 1)
+                    (all-of (list inf (f64- 0.0 inf) (f64/ 0.0 0.0))
+                      (lambda (x) (fx= (real ty x) 0)))))))))
+
+  ;; A chunk with too few rows goes back to the sparse map. An empty slot there is a deleted row, so
+  ;; the old row of its key goes away, while the rows of other chunks stay.
+  (def- sparse-delete-ok () -> bool
+    (let* ((r1 (mk-row2 1 "one")) (r2 (mk-row2 2 "old")) (new2 (mk-row2 2 "new"))
+           (r70 (mk-row2 70 "far"))
+           (delta (put (put (put (map) 1 r1) 2 r2) 70 r70))
+           (after (lambda ((slot1 (? dbt/DbRow)) (live i64)) -> (map i64 dbt/DbRow)
+                    (let (((cv (!vec (? dbt/DbRow)))
+                           (vec-set (vec-set (vec-make 64 nil) 1 slot1) 2 new2)))
+                      (bind (sparse chunks dirty) (cd/flush-open-cid 0 cv nil live 1 delta (map) nil)
+                        (if (and (fx= (map-len chunks) 0) (null dirty)) sparse (map)))))))
+      (and (equal (after r1 2) (put (put (put (map) 1 r1) 2 new2) 70 r70))
+           (equal (after nil 1) (put (put (map) 2 new2) 70 r70)))))
+
+  ;; Group 10: the fast validator against the full one, and rows deleted from a small chunk.
+  (def g-write-path-gaps () -> bool
+    (and (validators-agree) (sparse-delete-ok))))
