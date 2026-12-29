@@ -17,6 +17,7 @@
 
   ;; JS in-memory OPFS directory tree + exclusive Web Locks shim (`mkMem()`) shared by the Node regression probes. As in
   ;; a browser, a file with an open handle refuses a second handle and its own removal. A copy of a tree has no open file.
+  ;; A test may set `mkMem.onWrite` to throw before a write stores a byte, or to return a shorter view to store.
   (def mk-mem-js () -> str
     (cat
       "const mkMem = (root = { kind: 'directory', name: '', ch: new Map() }) => { const held = new Set();\n"
@@ -25,6 +26,7 @@
       "    getSize() { mkMem.onSize?.(f.name, open); return f.sz; }, read(b, o = {}) {\n"
       "      const a = o.at ?? 0, n = Math.min(b.byteLength, Math.max(0, f.sz - a));\n"
       "      new Uint8Array(b.buffer, b.byteOffset, n).set(f.b.subarray(a, a + n)); return n; }, write(b, o = {}) {\n"
+      "      b = mkMem.onWrite?.(f.name, b) ?? b;\n"
       "      const a = o.at ?? 0, s = new Uint8Array(b.buffer, b.byteOffset, b.byteLength), e = a + s.byteLength;\n"
       "      if (e > f.b.byteLength) { const g = new Uint8Array(Math.max(e, f.b.byteLength * 2 || 4096));\n"
       "        g.set(f.b.subarray(0, f.sz)); f.b = g; }\n"
