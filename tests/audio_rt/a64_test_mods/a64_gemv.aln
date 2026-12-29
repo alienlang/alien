@@ -1,0 +1,51 @@
+;;; tests/audio_rt/a64_test_mods/a64_gemv.aln -- dot-product and cross-correlation loop matcher checks for a64_test.aln.
+
+(module a64_test_mods.a64_gemv
+  (export t-w25-gemv-matchers)
+  (import audio_rt.ir :as ir)
+  (import audio_rt.emit_a64_gemv :as gemv)
+  (import audio_rt.a64_buf :as buf)
+  (import audio_rt.a64_regalloc :as ra)
+  (import compiler.check_helpers :only (bool-cases))
+  (import a64_test_mods.a64_fixtures :only (fstep prog0 st-reg check-prog-emit))
+
+  ;; Assign consecutive vector registers starting at `i` to `names`, lowest name first.
+  (def- vec-slots ((names (list str)) (i i64) (m (map str ra/LocSlot))) -> (map str ra/LocSlot)
+    (if (null names) m (vec-slots (cdr names) (fx+ i 1) (map-put m (car names) (ra/make-locslot t i (ir/TF32x4))))))
+
+  ;; Verify W2-5 `try-emit-dot4x4-for` (cross-dot & self-dot) and `try-emit-xcorr4-pair-for` match directly and pass audit.
+  (def t-w25-gemv-matchers () -> bool
+    (let* ((v4 (ir/TF32x4)) (z4 (ir/XSplat v4 (ir/XF32 0)))
+           (regs (list (st-reg "gx" (ir/EF32) 32 "n0") (st-reg "gy" (ir/EF32) 32 "n0") (st-reg "gz" (ir/EF32) 32 "n0")))
+           (ix16 (lambda ((c i64)) -> ir/IExpr (ir/IAdd (ir/IMulc 16 (ir/IVar "k")) (ir/IConst c))))
+           (ix8 (lambda ((c i64)) -> ir/IExpr (ir/IAdd (ir/IMulc 8 (ir/IVar "j")) (ir/IConst c))))
+           (ld (lambda ((nm str) (ix ir/IExpr)) -> ir/Expr (ir/XLoad v4 nm ix)))
+           (fset (lambda ((nm str) (a ir/Expr) (b ir/Expr)) -> ir/Stmt (ir/SSet nm (ir/XFma v4 a b (ir/XVar nm)))))
+           ;; The cross-dot reads gy as the second operand, and the self-dot repeats gx.
+           (dot (lambda ((other str)) -> (list ir/Stmt)
+                  (let ((row (lambda ((nm str) (c i64)) -> ir/Stmt
+                               (fset nm (ld "gx" (funcall ix16 c)) (ld other (funcall ix16 c))))))
+                    (list (row "d0" 0) (row "d1" 4) (row "d2" 8) (row "d3" 12)))))
+           (dot4x4-body (dot "gy"))
+           (dot4x4-self-body (dot "gx"))
+           (xc8-body (list (ir/SLet "x0" v4 (ld "gx" (funcall ix8 0))) (ir/SLet "x1" v4 (ld "gx" (funcall ix8 4)))
+                           (fset "a0" (ir/XVar "x0") (ld "gy" (funcall ix8 0)))
+                           (fset "a1" (ir/XVar "x0") (ld "gz" (funcall ix8 0)))
+                           (fset "b0" (ir/XVar "x1") (ld "gy" (funcall ix8 4)))
+                           (fset "b1" (ir/XVar "x1") (ld "gz" (funcall ix8 4)))))
+           (vadd (lambda ((a ir/Expr) (b ir/Expr)) -> ir/Expr (ir/XFBin (ir/FAdd) v4 a b)))
+           (g-body (list (ir/SLet "d0" v4 z4) (ir/SLet "d1" v4 z4) (ir/SLet "d2" v4 z4) (ir/SLet "d3" v4 z4)
+                         (ir/SLet "a0" v4 z4) (ir/SLet "a1" v4 z4) (ir/SLet "b0" v4 z4) (ir/SLet "b1" v4 z4)
+                         (ir/SFor "k" 2 dot4x4-body) (ir/SFor "k" 2 dot4x4-self-body) (ir/SFor "j" 2 xc8-body)
+                         (ir/SLet "s" v4 (vadd (vadd (vadd (ir/XVar "d0") (ir/XVar "d1"))
+                                                     (vadd (ir/XVar "d2") (ir/XVar "d3")))
+                                               (vadd (vadd (ir/XVar "a0") (ir/XVar "a1"))
+                                                     (vadd (ir/XVar "b0") (ir/XVar "b1")))))
+                         (ir/SOut 0 (ir/XExtract v4 0 (ir/XVar "s")))))
+           (pg (prog0 "adsp_gemv_w25" 16 regs (fstep "n0" 0 g-body)))
+           (env (vec-slots (list "d0" "d1" "d2" "d3" "a0" "a1" "b0" "b1") 16 (map)))
+           (matches (lambda ((vn str) (body (list ir/Stmt))) -> bool
+                      (not (null (gemv/try-emit-gemv-for (buf/buf-new) pg nil env t t vn 2 body
+                                   (lambda ((b buf/A64Buf) (_ix ir/IExpr) (_r i64)) -> buf/A64Buf b)))))))
+      (and (bool-cases matches ("k" dot4x4-body) ("k" dot4x4-self-body) ("j" xc8-body))
+           (check-prog-emit pg)))))

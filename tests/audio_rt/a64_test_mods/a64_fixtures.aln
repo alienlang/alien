@@ -1,0 +1,68 @@
+;;; tests/audio_rt/a64_test_mods/a64_fixtures.aln -- shared IR program builders and emission checks for a64_test.aln.
+
+(module a64_test_mods.a64_fixtures
+  (export fstep frame-prog prog1 prog0 st-reg fadd macho-plat-p elf-ok elf-audit-ok check-prog-emit)
+  (import result :as res)
+  (import audio_rt.ir :as ir)
+  (import audio_rt.sched :as sc)
+  (import audio_rt.obj_elf :as oe)
+  (import audio_rt.obj_macho :as om)
+  (import audio_rt.emit_a64 :as ea)
+  (import audio_rt.a64_audit :as au)
+  (import audio_rt_test_helpers :only (u32-at))
+  (import compiler.check_helpers :only (fields= must-ok))
+
+  ;; Count exported text symbols in `syms`.
+  (def- count-exp ((syms (list oe/ObjSym)) (acc i64)) -> i64
+    (if (null syms) acc
+      (count-exp (cdr syms) (if (oe/objsym-exported (car syms)) (fx+ acc 1) acc))))
+
+  ;; Build one fused frame step.
+  (def fstep ((nm str) (nin i64) (body (list ir/Stmt))) -> ir/Step (ir/make-step nm (ir/SKFrame) nin 1 body))
+
+  ;; Build the standard fused one-step program around `st`, with explicit input wires.
+  (def frame-prog ((nm str) (mf i64) (nin i64) (regs (list ir/Region)) (st ir/Step) (ins (list sc/Wire))) -> sc/Program
+    (sc/program-build (ir/make-kernel nm mf nin 1 (list 48000) 4 8 4 t 16384 regs (list st))
+                      0 nil nil nil nil (list ins) (list (sc/WireOut 0 0)) nil nil nil))
+
+  ;; Build the standard fused program with one wired input.
+  (def prog1 ((nm str) (mf i64) (regs (list ir/Region)) (st ir/Step)) -> sc/Program
+    (frame-prog nm mf 1 regs st (list (sc/WireIn 0))))
+
+  ;; Build the standard fused program with no inputs.
+  (def prog0 ((nm str) (mf i64) (regs (list ir/Region)) (st ir/Step)) -> sc/Program
+    (frame-prog nm mf 0 regs st nil))
+
+  ;; Build a 16-byte-aligned state region.
+  (def st-reg ((nm str) (el ir/Elem) (n i64) (owner str)) -> ir/Region (ir/make-region nm el n 16 (ir/KState) owner))
+
+  ;; Build an f32 addition, the expression shape these fixtures use most.
+  (def fadd ((a ir/Expr) (b ir/Expr)) -> ir/Expr (ir/XFBin (ir/FAdd) (ir/TF32) a b))
+
+  ;; True when a Mach-O result carries exactly this platform and minimum OS at the usual offsets.
+  (def macho-plat-p ((r (res/Result str str)) (plat i64) (minos i64)) -> bool
+    (must-ok r (lambda ((mb str)) -> bool (fields= ((u32-at mb 272) plat) ((u32-at mb 276) minos)))))
+
+  ;; True when the ELF emitter accepts `p`.
+  (def elf-ok ((p sc/Program)) -> bool (res/ok-p (ea/emit-a64-elf p)))
+
+  ;; True when the ELF emitter accepts `p` and the object audit finds no errors.
+  (def elf-audit-ok ((p sc/Program)) -> bool
+    (must-ok (ea/emit-a64-elf p) (lambda ((eb str)) -> bool (null (au/audit-a64-elf p eb)))))
+
+  ;; Verify `p` emits valid A64Parts (18 exported ABI symbols), ELF64 ET_REL, and Mach-O MH_OBJECT
+  ;; across macOS 11.0, iOS 12.0, and iOS 14.0 Simulator freestanding defaults.
+  (def check-prog-emit ((p sc/Program)) -> bool
+    (must-ok (ea/emit-a64-parts p)
+      (lambda ((pt ea/A64Parts)) -> bool
+        (and (fx= (count-exp (ea/a64parts-syms pt) 0) 18)
+             (fx> (len (ea/a64parts-text pt)) 0)
+             (must-ok (ea/emit-a64-elf p)
+               (lambda ((eb str)) -> bool (and (fx>= (len eb) 64) (fx= (byte eb 0) 127) (equal (sub eb 1 4) "ELF"))))
+             (must-ok (ea/emit-a64-macho p (om/PLAT-MACOS))
+               (lambda ((mb str)) -> bool
+                 (and (fx>= (len mb) 392)
+                      (fields= ((u32-at mb 0) 4277009103) ((u32-at mb 272) (om/PLAT-MACOS))
+                               ((u32-at mb 276) (om/MINOS-MACOS-11))))))
+             (macho-plat-p (ea/emit-a64-macho p (om/PLAT-IOS)) (om/PLAT-IOS) (om/MINOS-IOS-12))
+             (macho-plat-p (ea/emit-a64-macho p (om/PLAT-IOSSIM)) (om/PLAT-IOSSIM) (om/MINOS-IOS-14)))))))
