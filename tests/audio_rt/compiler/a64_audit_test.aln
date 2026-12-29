@@ -1163,6 +1163,361 @@
     (and (any-has (au/audit-a64-elf-valid cp eb) "requires the fused")
          (any-has (au/audit-a64-macho-valid cp (om/PLAT-MACOS) eb) "requires the fused")))))
 
+;; ---- Groups 19-25: One negative control per auditor rule, each pinned by its own refusal text ----
+
+;; Assert the ELF64 C11 audit rejects `mut` with a diagnostic containing `want`.
+(def- neg-c11-elf ((p sc/Program) (mut str) (want str)) -> bool
+  (and (fx> (len mut) 64) (any-has (au/audit-a64-c11-elf p mut) want)))
+
+;; Assert the Mach-O C11 audit rejects `mut` with a diagnostic containing `want`.
+(def- neg-c11-macho ((p sc/Program) (mut str) (want str)) -> bool
+  (and (fx> (len mut) 64) (any-has (au/audit-a64-c11-macho p (om/PLAT-MACOS) mut) want)))
+
+;; Replace the first `old-w` inside function `fn` of ELF64 `eb` with `new-w`, or "" when it is absent.
+(def- fn-swap ((eb str) (fn str) (old-w i64) (new-w i64)) -> str
+  (let ((sp (elf-fn-span eb fn))) (if (or (equal eb "") (fx< (car sp) 0)) "" (patch-insn-in eb (car sp) (cdr sp) old-w new-w))))
+
+;; Replace the first `old` in `bs` with the same-length `rep`, or "" when it is absent.
+(def- swap-text ((bs str) (old str) (rep str)) -> str
+  (let ((i (string-find bs old 0))) (if (or (fx< i 0) (not (fx= (len old) (len rep)))) "" (patch-bytes bs i rep))))
+
+;; Flip bits `mask` of the first Mach-O `relocation_info` word of type `ty` among the `n` entries from `p`.
+(def- flip-macho-rel ((mb str) (p i64) (n i64) (ty i64) (mask i64)) -> str
+  (cond ((fx<= n 0) "")
+        ((fx= (fxshr (u32-at mb (fx+ p 4)) 28) ty) (patch-u32 mb (fx+ p 4) (fxxor (u32-at mb (fx+ p 4)) mask)))
+        (t (flip-macho-rel mb (fx+ p 8) (fx- n 1) ty mask))))
+
+;; Group 19: object shell rules of the direct auditor: Mach-O header, sections and relocation flags, `.rodata` symbol
+;; offset, size and uniqueness, and the binding and type of the exported functions.
+(def- t-neg-object-rules ((p sc/Program) (eb str) (mb str)) -> bool
+  (let* ((sy (lambda ((nm str) (delta i64)) -> i64 (fx+ (elf-sym-file-off eb nm) delta)))
+         ;; section_64 #1 (`__text`) starts at byte 104: reloff at +56, nreloc at +60, flags at +64
+         (rel (lambda ((ty i64) (mask i64)) -> str (flip-macho-rel mb (u32-at mb 160) (u32-at mb 164) ty mask)))
+         (sh-stk (elf-shdr-off eb ".note.GNU-stack"))
+         ;; `r_addend` of `.rela.text` entry `i` (24 bytes each, addend at +16) becomes 16
+         (addend (lambda ((i i64)) -> str (patch-u32 eb (fx+ (u32-at eb (fx+ (elf-shdr-off eb ".rela.text") 24)) (fx+ (fx* i 24) 16)) 16)))
+         (pos (lambda ((delta i64) (rep str)) -> str (patch-bytes eb (sy "adsp_feat_a64_position" delta) rep)))
+         (last (sy "adsp_feat_a64_process_interleaved" 16)) (sb (sy "adsp_feat_a64_slab_bytes" 0)) (sa (sy "adsp_feat_a64_slab_align" 0)))
+    (and (bool-cases (lambda ((mut str) (want str)) -> bool (neg-macho p (om/PLAT-MACOS) mut want))
+                     ((patch-u32 mb 24 0) "requires MH_SUBSECTIONS_VIA_SYMBOLS")
+                     ((patch-u32 mb 276 1) "platform/minos/ntools mismatch")
+                     ;; LC_BUILD_VERSION (at 264) becomes LC_VERSION_MIN_MACOSX; LC_DYSYMTAB (at 312) names a wrong first external
+                     ;; symbol, one indirect symbol, one external and one local relocation
+                     ((patch-u32 mb 264 36) "must contain only LC_SEGMENT_64/BUILD_VERSION/SYMTAB/DYSYMTAB")
+                     ((patch-u32 mb 328 (fx+ (u32-at mb 328) 1)) "LC_DYSYMTAB invalid") ((patch-u32 mb 372 1) "contains undef/indirect relocs")
+                     ((patch-u32 mb 380 1) "contains undef/indirect relocs") ((patch-u32 mb 388 1) "contains undef/indirect relocs")
+                     ((patch-u32 mb 168 2214593536) "invalid __TEXT,__text section")
+                     ((patch-u32 mb 248 1024) "invalid __TEXT,__const section")
+                     ;; PAGE21 (3) and PAGEOFF12 (4) entries: r_extern (bit 27), r_length (bits 25-26), r_pcrel (bit 24)
+                     ((rel 3 134217728) "disallowed relocation type/flags") ((rel 4 134217728) "disallowed relocation type/flags")
+                     ((rel 3 33554432) "disallowed relocation type/flags") ((rel 4 67108864) "disallowed relocation type/flags")
+                     ((rel 3 16777216) "disallowed relocation type/flags") ((rel 4 16777216) "disallowed relocation type/flags"))
+         (bool-cases (lambda ((mut str) (want str)) -> bool (neg-elf p mut want))
+                     ;; `.rodata` that is also writable (SHF_WRITE | SHF_ALLOC)
+                     ((patch-u32 eb (fx+ (elf-shdr-off eb ".rodata") 8) 3) ".rodata section flags/alignment invalid")
+                     ;; Both the relocation table and the function audit refuse a nonzero addend, on the ADRP and on the ADD
+                     ((addend 0) "disallowed relocation type/flags") ((addend 0) "non-zero addend at #")
+                     ((addend 1) "disallowed relocation type/flags") ((addend 1) "non-zero addend at #")
+                     ;; A function named like a certified table
+                     ((pos 0 (sub eb (sy "Lconst_ct64" 0) (sy "Lconst_ct64" 4))) "non-rodata symbol collides with .rodata symbol name: Lconst_ct64")
+                     ((patch-u32 eb (sy "Lconst_ct64" 16) 32) ".rodata symbol size mismatch for Lconst_ct64")
+                     ((patch-u32 eb (sy "Ltbl_def_0" 8) 48) ".rodata symbol offset mismatch for Ltbl_def_0")
+                     ((patch-u32 eb (sy "Ltbl_def_0" 0) (u32-at eb (sy "Lconst_ct64" 0))) "duplicate .rodata symbol: Lconst_ct64")
+                     ((patch-byte eb (sy "adsp_feat_a64_process" 4) 2) "unexpected local .text symbol")
+                     ((patch-byte eb (sy "adsp_feat_a64_process" 4) 16) "must be STT_FUNC")
+                     ((pos 6 (byte-str (fx/ (fx- sh-stk (u32-at eb 40)) 64) 1)) "symbol in unexpected section .note.GNU-stack") ((pos 6 (sub (u32-str 65521) 0 2)) "ABS or STAB symbol forbidden")
+                     ((pos 0 (sub eb (sy "adsp_feat_a64_prefault" 0) (sy "adsp_feat_a64_prefault" 4))) "duplicate ABI symbol: adsp_feat_a64_prefault")
+                     ((swap-text eb (cat "_a64_position" (byte-str 0 1)) (cat "_a64_positiom" (byte-str 0 1))) "unexpected exported ABI symbol: adsp_feat_a64_positiom")
+                     ((patch-u32 eb last (fx- (u32-at eb last) 4)) ".text symbols do not cover full section")
+                     ;; `_slab_bytes` takes the first instruction of `_slab_align`: code after its `ret`
+                     ((patch-u32 (patch-u32 (patch-u32 eb (fx+ sb 16) 12) (fx+ sa 8) (fx+ (u32-at eb (fx+ sa 8)) 4)) (fx+ sa 16) 4)
+                      "adsp_feat_a64_slab_bytes: getter body does not return certified constant")
+                     ((patch-u32 eb (fx+ sh-stk 4) 3) "missing non-executable .note.GNU-stack section")))))
+
+;; Group 20: every rule of the C11 object auditor, over the direct objects, which that auditor accepts unchanged.
+(def- t-neg-c11-rules ((p sc/Program) (eb str) (mb str)) -> bool
+  (let* ((sy-pos (elf-sym-file-off eb "adsp_feat_a64_position"))
+         (sh-stk (elf-shdr-off eb ".note.GNU-stack"))
+         (nul (byte-str 0 1)))
+    (and (null (au/audit-a64-c11-elf p eb)) (null (au/audit-a64-c11-macho p (om/PLAT-MACOS) mb))
+         (bool-cases (lambda ((mut str) (want str)) -> bool (neg-c11-elf p mut want))
+                     ((patch-u32 eb (fx+ (elf-shdr-off eb ".text") 8) 7) "writable+executable ELF section: .text")
+                     ((patch-u32 eb (fx+ sh-stk 8) 4) "executable .note.GNU-stack forbidden")
+                     ((swap-text eb (cat ".note.GNU-stack" nul) (cat ".eh_frame" (byte-str 0 7))) "forbidden unwind section in C11 object: .eh_frame")
+                     ((swap-text eb (cat ".note.GNU-stack" nul) (cat ".eh_frame" (byte-str 0 7))) "missing non-executable .note.GNU-stack")
+                     ((patch-bytes eb (fx+ sy-pos 6) (byte-str 0 2)) "undefined symbol forbidden: adsp_feat_a64_position")
+                     ((swap-text eb (cat "_a64_position" nul) (cat "_a64_positiom" nul)) "unexpected external symbol: adsp_feat_a64_positiom")
+                     ((swap-text eb (cat "_a64_position" nul) (cat "_a64_positiom" nul)) "missing required ABI symbol adsp_feat_a64_position")
+                     ((patch-byte eb (fx+ sy-pos 5) 0) "ABI symbol must be hidden: adsp_feat_a64_position")
+                     ((patch-u32 eb (car (elf-fn-span eb "adsp_feat_a64_prefault")) 3556769793) "a64_c11_audit (.text)"))
+         (bool-cases (lambda ((mut str) (want str)) -> bool (neg-c11-macho p mut want))
+                     ((patch-u32 mb 276 1) "LC_BUILD_VERSION platform/minos mismatch")
+                     ((patch-u32 mb 340 1) "LC_DYSYMTAB reports undefined symbols")
+                     ((patch-u32 (patch-bytes mb 200 "__DATA") 248 1024) "executable section outside __TEXT: __DATA,__const")
+                     ((patch-bytes mb 200 "__DATA") "unexpected non-__TEXT section in C11 Mach-O: __DATA,__const")
+                     ((patch-bytes mb 184 "__eh_frame") "forbidden unwind section in C11 Mach-O: __TEXT,__eh_frame")))))
+
+;; Group 21: entry roles. Each object drops one access its ABI entry must make, by same-size instruction swaps.
+(def- t-neg-entry-roles ((p sc/Program) (eb str)) -> bool
+  (let* ((nop (enc/enc-nop)) (sz (lay/layout-slab-bytes (sc/program-layout p)))
+         ;; `ldr w10, [slab, #16]` of the header check becomes the constant it is compared with
+         (no-hdr (lambda ((fn str) (rn i64)) -> str (fn-swap eb fn (enc/enc-ldr-imm 0 10 rn 16) (enc/enc-movz 0 10 sz 0))))
+         (gm (kw1/w1-gain-mix t))
+         (gm-set (fn-swap (must-elf gm) "adsp_w1_gain_mix_param_set" (enc/enc-str-fp-reg 4 4 0 11) nop)))
+    (and (bool-cases (lambda ((mut str) (want str)) -> bool (neg-elf p mut want))
+                     ((fn-swap eb "adsp_feat_a64_init" (enc/enc-str-imm 0 10 0 0) nop) "init body must write magic")
+                     ;; The `cons` release store goes to `prod` a second time
+                     ((fn-swap eb "adsp_feat_a64_init" (enc/enc-add-imm 1 10 0 256 0) (enc/enc-add-imm 1 10 0 128 0)) "init body must write magic")
+                     ((no-hdr "adsp_feat_a64_position" 0) "position body must check header")
+                     ((no-hdr "adsp_feat_a64_prefault" 0) "prefault body does not match certified prefault role")
+                     ((no-hdr "adsp_feat_a64_ring_push_n" 0) "ring_push_n body must check header")
+                     ((no-hdr "adsp_feat_a64_process" 19) "process body does not match certified planar process role")
+                     ((no-hdr "adsp_feat_a64_process_interleaved" 19) "process_interleaved body does not match")
+                     ((fn-swap (fn-swap eb "adsp_feat_a64_table_set" (enc/enc-str-reg 0 12 10 11) nop) "adsp_feat_a64_table_set"
+                               (enc/enc-str-reg 0 12 13 11) nop) "table_set body does not match certified table-set role"))
+         (neg-elf gm (fn-swap gm-set "adsp_w1_gain_mix_param_set" (enc/enc-str-fp-reg 8 3 0 11) nop)
+                  "param_set body does not match certified parameter-set role"))))
+
+;; Replace word `i` of `ws` with `w`.
+(def- set-word ((ws (list i64)) (i i64) (w i64)) -> (list i64)
+  (cond ((null ws) nil) ((fx= i 0) (cons w (cdr ws))) (t (cons (car ws) (set-word (cdr ws) (fx- i 1) w)))))
+
+;; CFG diagnostics of a leaf `ws` whose `.text` relocations are `rels`, with symbol #1 the only certified table.
+(def- rel-errs ((p sc/Program) (ws (list i64)) (rels (list od/DecReloc))) -> (list str)
+  (cfg/cfginfo-errs (cfg/audit-fn-cfg "neg_rel" "_prefault" (insns-bs ws) 0 t rels (map 1 "Lconst_ct64") p)))
+
+;; Group 22: control-flow, relocation-pair, loop-shape, zero-stack and AAPCS64 frame rules on direct instruction lists.
+(def- t-neg-cfg-rules () -> bool
+  (let* ((p (kw1/w1-gain-mix t)) (sp (enc/REG-SP)) (ret (enc/enc-ret 30)) (cc-lo (enc/CC-CC))
+         (pair (lambda ((add i64)) -> (list i64) (list (enc/enc-adrp 10 0) add ret)))
+         (rels (adrp-rels 0 "Lconst_ct64" 1 1))
+         (count (lambda ((cc i64)) -> (list i64)
+                  (list (enc/enc-movz 1 6 0 0) (enc/enc-add-imm 1 6 6 1 0) (enc/enc-subs-imm 1 31 6 4 0) (enc/enc-bcond cc -2) ret)))
+         (std (framed nil)) (two (list (enc/enc-add-imm 1 6 6 1 0) (enc/enc-cbz 1 0 -1) (enc/enc-cbnz 1 6 -2)))
+         (frame (lambda ((sub i64)) -> (list i64) (cons sub (cdr std)))))
+    (and (not (any-has (rel-errs p (pair (enc/enc-add-imm 1 10 10 0 0)) rels) "reloc"))
+         (bool-cases (lambda ((ws (list i64)) (rs (list od/DecReloc)) (want str)) -> bool (any-has (rel-errs p ws rs) want))
+                     ((pair (enc/enc-add-imm 1 10 10 0 0)) (cons (car rels) rels) "duplicate reloc at #0")
+                     ((pair (enc/enc-add-imm 1 10 10 0 0)) nil "unrelocated adrp at #0")
+                     ((pair (enc/enc-add-imm 1 10 9 0 0)) rels "invalid adrp/add relocation pair")
+                     ((pair (enc/enc-add-imm 1 10 10 64 0)) rels "invalid adrp/add relocation pair"))
+         (bool-cases (lambda ((role str) (ws (list i64)) (want str)) -> bool (neg-fn-flow role p ws want))
+                     ("_prefault" (list (enc/enc-ret 1)) "ret must use x30 at insn #0")
+                     ("_prefault" (list (enc/enc-nop)) "function falls off end without ret/b")
+                     ;; `cbz` enters the loop `#1..#3` at #2, past its header
+                     ("_prefault" (list (enc/enc-cbz 1 0 2) (enc/enc-nop) (enc/enc-nop) (enc/enc-cbnz 1 0 -2) ret) "irreducible backward branch")
+                     ("_prefault" (count (enc/CC-LS)) "off-by-one conditional back-edge")
+                     ("_prefault" (list (enc/enc-add-imm 1 6 6 1 0) (enc/enc-cbz 1 0 -1) (enc/enc-cbnz 1 6 -2) ret) "extra backward branch (2)")
+                     ("_position" (count cc-lo) "loop count mismatch (got 1, expected 0)")
+                     ("_prefault" (list (enc/enc-stp-off 1 2 0 0) ret) "zero-stack leaf touches SP or callee-saved reg at #0")
+                     ("_prefault" (list (enc/enc-fmov-s 8 0) ret) "zero-stack leaf touches SP or callee-saved reg at #0")
+                     ("_prefault" (list (enc/enc-ldr-fp-imm 4 8 0 0) ret) "zero-stack leaf touches SP or callee-saved reg at #0")
+                     ("_prefault" (list (enc/enc-movz 1 9 0 0) (enc/enc-ldr-fp-reg 4 15 0 9) ret) "callee-saved reg at #1")
+                     ("_prefault" (list (enc/enc-orr-reg 1 19 31 0) ret) "callee-saved reg at #0") ("_prefault" (list (enc/enc-movz 1 20 0 0) ret) "callee-saved reg at #0")
+                     ("_prefault" (list (enc/enc-add-imm 1 21 0 0 0) ret) "callee-saved reg at #0") ("_prefault" (list (enc/enc-madd 1 9 0 1 22) ret) "callee-saved reg at #0")
+                     ("_prefault" (list (enc/enc-ldar-w 23 0) ret) "callee-saved reg at #0") ("_prefault" (list (enc/enc-mrs-fpcr 24) ret) "callee-saved reg at #0")
+                     ("_process" (frame (enc/enc-sub-imm 1 sp sp 208 0)) "invalid AAPCS64 stack frame size 208")
+                     ("_process" (frame (enc/enc-sub-imm 1 sp sp 232 0)) "invalid AAPCS64 stack frame size 232")
+                     ("_process" (frame (enc/enc-sub-imm 1 sp sp 2 1)) "invalid AAPCS64 stack frame size 8192")
+                     ("_process" (set-word std 11 (enc/enc-stp-d-off 12 13 sp 144)) "callee-saved save template mismatch")
+                     ("_process" (set-word std 15 (enc/enc-orr-reg 1 22 31 3)) "callee-saved save template mismatch")
+                     ("_process" (set-word std 3 (enc/enc-stp-off 19 9 sp 16)) "callee-saved save template mismatch")
+                     ("_process" (set-word std 19 (enc/enc-ldp-d-off 8 10 sp 96)) "invalid or mismatched epilogue")
+                     ("_process" (set-word std 20 (enc/enc-ldp-off 9 10 sp 80)) "invalid or mismatched epilogue")
+                     ("_process" (set-word std 25 (enc/enc-ldp-off 29 9 sp 0)) "invalid or mismatched epilogue")
+                     ("_process" (set-word std 27 (enc/enc-b 0)) "missing ret epilogue")
+                     ;; `_process` may have one header with two back-edges, not two
+                     ("_process" (framed (append two two)) "extra backward branch (2)")
+                     ("_process" (set-word std 26 (enc/enc-add-imm 1 sp sp 208 0)) "invalid or mismatched epilogue")
+                     ("_process" (framed (list (enc/enc-ldp-off 9 10 19 0))) "body illegally modifies sp/x29/x30/pair at #16")
+                     ("_process" (framed (list (enc/enc-ldr-imm 1 30 19 8))) "body illegally modifies sp/x29/x30/pair at #16")
+                     ("_process" (framed (list (enc/enc-ldr-reg 1 30 19 9))) "body illegally modifies sp/x29/x30/pair at #16")
+                     ("_process" (framed (list (enc/enc-ldar-w 30 19))) "body illegally modifies sp/x29/x30/pair at #16")
+                     ("_process" (framed (list (enc/enc-mrs-fpcr 30))) "body illegally modifies sp/x29/x30/pair at #16")
+                     ("_process" (framed (list (enc/enc-sub-imm 1 sp sp 16 0))) "body illegally modifies sp/x29/x30/pair at #16")))))
+
+;; `_process` frame around `b` and a landing `nop`, which branches of `b` out of the body reach.
+(def- landed ((b (list i64))) -> (list i64) (framed (append b (list (enc/enc-nop)))))
+
+;; `landed` body `b` behind the frame admission check of `mf` frames.
+(def- admitted ((mf i64) (b (list i64))) -> (list i64)
+  (landed (append (list (enc/enc-subs-imm 0 31 22 mf 0) (enc/enc-bcond (enc/CC-HI) (fx+ (len b) 1))) b)))
+
+;; Group 23: condition flags, FPCR/FPSR discipline, facts that a register or stack write must drop, and merges.
+(def- t-neg-flow-rules () -> bool
+  (let* ((p (kw1/w1-gain-mix t)) (sp (enc/REG-SP)) (ret (enc/enc-ret 30)) (eq (enc/CC-EQ)) (cs (enc/CC-CS))
+         (mf (ir/kernel-max-frames (sc/program-kernel p)))
+         (adm (lambda ((b (list i64))) -> (list i64) (admitted mf b)))
+         ;; `ldr w10, [x19, r * 4]`, valid only with `r` proven in range
+         (use (lambda ((r i64)) -> (list i64) (list (enc/enc-add-lsl 1 9 19 r 2) (enc/enc-ldr-imm 0 10 9 0))))
+         ;; Save FPCR in x7, then `msr fpcr, x7 & ~mask` for the 32-bit mask `hi:lo`
+         (clean (lambda ((lo i64) (hi i64) (rest (list i64))) -> (list i64)
+                  (append (list (enc/enc-mrs-fpcr 7) (enc/enc-movz 1 11 lo 0) (enc/enc-movk 1 11 hi 1) (enc/enc-bic-reg 1 10 7 11)
+                                (enc/enc-msr-fpcr 10)) rest)))
+         (seg (list (enc/enc-movz 1 23 0 0) (enc/enc-subs-reg 0 31 23 22)))
+         ;; Two paths store widths 8 and 4 (or 4 and 8) at `[sp, #200]` before one 8-byte reload
+         (widths (lambda ((s1 i64) (s2 i64)) -> (list i64)
+                   (landed (append (list (enc/enc-and-imm-mask 1 7 3 4) (enc/enc-cbz 1 0 3) (enc/enc-str-imm s1 7 sp 200) (enc/enc-b 2)
+                                         (enc/enc-str-imm s2 7 sp 200) (enc/enc-ldr-imm 1 5 sp 200)) (use 5))))))
+    (and
+      (null (af-errs "_process" p (landed (append (list (enc/enc-and-imm-mask 1 7 3 4) (enc/enc-str-imm 1 7 sp 200) (enc/enc-ldr-imm 1 5 sp 200)) (use 5)))))
+      (null (af-errs "_param_set" p (clean 48903 1992 (list (enc/enc-msr-fpcr 7) ret))))
+      (bool-cases (lambda ((role str) (ws (list i64)) (want str)) -> bool (neg-fn-flow role p ws want))
+        ("_prefault" (list (enc/enc-subs-imm 1 31 0 0 0) ret) "unused/clobbered compare at block end")
+        ("_prefault" (list (enc/enc-csel 1 9 0 1 eq) ret) "csel without dominating compare")
+        ("_prefault" (list (enc/enc-cset 0 9 eq) ret) "cset without dominating compare")
+        ("_prefault" (list (enc/enc-fcsel-s 0 1 2 eq) ret) "fcsel without dominating compare")
+        ("_prefault" (list (enc/enc-bcond eq 1) ret) "b.cond without dominating compare")
+        ("_param_set" (list (enc/enc-msr-fpsr 9) ret) "msr fpsr with unverified value")
+        ("_param_set" (clean 48903 1992 (list ret)) "return with un-restored caller FPCR")
+        ("_param_set" (clean 1 0 (list ret)) "msr fpcr with unverified/clobbered value")
+        ;; `cbz x7 & 1` proves nothing about the bits that `msr` cleared
+        ("_param_set" (clean 48903 1992 (list (enc/enc-movz 1 12 1 0) (enc/enc-and-reg 1 10 7 12) (enc/enc-cbz 1 10 2) (enc/enc-msr-fpcr 7) ret))
+                      "return with un-restored caller FPCR")
+        ;; x23 and x27 rewritten after the compare that bounded them
+        ("_process" (adm (append seg (list (enc/enc-bcond cs 6) (enc/enc-movz 1 23 65535 0) (enc/enc-sub-reg 0 24 22 23)
+                                           (enc/enc-add-reg 1 9 23 24) (enc/enc-add-lsl 1 10 19 9 2) (enc/enc-ldr-imm 0 11 10 0)))) "unproven")
+        ("_process" (adm (list (enc/enc-movz 1 26 2 0) (enc/enc-movz 1 27 0 0) (enc/enc-subs-reg 0 31 27 26) (enc/enc-bcond cs 6)
+                               (enc/enc-movz 1 27 65535 0) (enc/enc-sub-reg 0 9 26 27) (enc/enc-add-reg 1 10 27 9)
+                               (enc/enc-add-lsl 1 11 19 10 2) (enc/enc-ldr-imm 0 12 11 0))) "unproven")
+        ;; `min(w5, drain_cur)` is not the event-unit bound that `ev_idx + j` needs
+        ("_process" (adm (list (enc/enc-movz 1 26 2 0) (enc/enc-movz 1 27 0 0) (enc/enc-subs-reg 0 31 27 26) (enc/enc-bcond cs 7)
+                               (enc/enc-ldr-imm 0 9 19 256) (enc/enc-subs-reg 0 31 5 9) (enc/enc-csel 0 6 9 5 (enc/CC-HI))
+                               (enc/enc-add-reg 1 10 27 6) (enc/enc-add-lsl 1 11 19 10 2) (enc/enc-ldr-imm 0 12 11 0))) "unproven")
+        ("_process" (adm (list (enc/enc-movz 1 2 0 0) (enc/enc-subs-reg 0 31 2 22) (enc/enc-bcond cs 1))) "mismatched vector remainder base before scalar tail")
+        ;; `sxtw` of a nonzero u32, which may have bit 31 set
+        ("_prefault" (list (enc/enc-ldr-imm 0 5 0 0) (enc/enc-cbz 0 5 4) (enc/enc-sxtw 5 5) (enc/enc-add-reg 1 8 0 5) (enc/enc-ldr-imm 0 9 8 0) ret) "unproven")
+        ;; `csel w24, w5, w24` after comparing w0: the minimum is not over the compared register
+        ("_process" (adm (append seg (list (enc/enc-bcond cs 4) (enc/enc-sub-reg 0 24 22 23) (enc/enc-subs-reg 0 31 0 24)
+                                           (enc/enc-csel 0 24 5 24 (enc/CC-CC))))) "seg_len update computes max or wrong predicate")
+        ;; `pos + frames` without frame admission, and `prod + n` for n past the ring group size
+        ("_process" (landed (list (enc/enc-ldr-imm 0 9 19 260) (enc/enc-add-reg 0 10 9 22) (enc/enc-add-imm 1 11 19 260 0) (enc/enc-stlr-w 10 11)))
+                    "source operand is not pos+frames")
+        ("_ring_push_n" (list (enc/enc-ldr-imm 0 3 0 128) (enc/enc-and-imm-mask 0 2 2 16) (enc/enc-add-reg 0 3 3 2) (enc/enc-add-imm 1 10 0 128 0)
+                              (enc/enc-stlr-w 3 10) ret) "source operand is not prod+n")
+        ;; `cmp w5, #16` bounds the value loaded into w5, not the one stored to its slot afterwards
+        ("_process" (landed (append (list (enc/enc-ldr-imm 0 7 19 16) (enc/enc-str-imm 0 7 sp 200) (enc/enc-ldr-imm 0 5 sp 200)
+                                          (enc/enc-ldr-imm 0 8 19 16) (enc/enc-str-imm 0 8 sp 200) (enc/enc-subs-imm 0 31 5 16 0)
+                                          (enc/enc-bcond cs 4) (enc/enc-ldr-imm 0 6 sp 200)) (use 6))) "unproven")
+        ;; A 4-byte spill reloaded as 8 bytes, and an 8-byte spill overwritten in its upper half
+        ("_process" (landed (append (list (enc/enc-and-imm-mask 0 7 3 4) (enc/enc-str-imm 0 7 sp 200) (enc/enc-ldr-imm 1 5 sp 200)) (use 5))) "unproven")
+        ("_process" (landed (append (list (enc/enc-and-imm-mask 1 7 3 4) (enc/enc-str-imm 1 7 sp 200) (enc/enc-str-imm 0 3 sp 204)
+                                          (enc/enc-ldr-imm 1 5 sp 200)) (use 5))) "unproven")
+        ("_process" (widths 1 0) "unproven") ("_process" (widths 0 1) "unproven")
+        ;; Only one of two merging paths passed frame admission
+        ("_process" (landed (list (enc/enc-cbz 1 0 3) (enc/enc-subs-imm 0 31 22 mf 0) (enc/enc-bcond (enc/CC-HI) 2) (enc/enc-ldr-imm 1 9 1 0)))
+                    "invalid host in-array access")
+        ;; A host index of up to 2^30 elements is past the bound a host pointer may carry
+        ("_table_set" (list (enc/enc-and-imm-mask 1 10 3 30) (enc/enc-add-imm 1 10 10 1 0) (enc/enc-ldr-reg 0 9 2 10) ret) "unproven")))))
+
+;; Flow diagnostics alone, for bodies whose loop count the CFG audit rejects.
+(def- af-errs ((role str) (p sc/Program) (ws (list i64))) -> (list str)
+  (let ((ci (cfg/audit-fn-cfg "ctl" role (insns-bs ws) 0 t nil (map) p)))
+    (av/a64flowres-errs (af/audit-fn-flow "ctl" role ci (map) (map) p))))
+
+;; Slab byte offset of region `nm` in `p`, or -1.
+(def- region-off ((p sc/Program) (nm str)) -> i64
+  (if-some (pl (lay/layout-find (sc/program-layout p) nm))
+    (lay/placed-offset pl)
+    -1))
+
+;; Verdict of the access checker on a 4-byte load at `[sp, #off]` in `_process`. The decoder scales every offset by the
+;; access width, so only a direct call reaches a misaligned one.
+(def- stack-load ((p sc/Program) (off i64)) -> str
+  (av/check-mem-access (av/build-audit-ctx "sp" "_process" p 224 16 (map) (map))
+                       (av/make-BState (vec-make 31 (av/AVTop)) nil nil (av/NZNone) 0 -1 -1 0) t 4 t (av/AVTop) off 17))
+
+;; Group 24: stack, slab, publication-order, host-pointer and header-atomic access rules.
+(def- t-neg-access-rules ((p sc/Program)) -> bool
+  (let* ((sp (enc/REG-SP)) (ret (enc/enc-ret 30)) (mf (ir/kernel-max-frames (sc/program-kernel p)))
+         (adm (lambda ((b (list i64))) -> (list i64) (admitted mf b)))
+         (st (region-off p "st16")) (dl (region-off p "dl0"))
+         (ring (region-off p (sc/program-ring p))) (evs (region-off p (sc/program-event-stage p)))
+         ;; Release-store header word `off` of the slab in `rs` from w3
+         (pub (lambda ((rs i64) (off i64)) -> (list i64) (list (enc/enc-add-imm 1 10 rs off 0) (enc/enc-stlr-w 3 10))))
+         ;; Store w9 at slab offset `off`, directly or through a 0..1 element index
+         (wr (lambda ((rs i64) (off i64)) -> (list i64) (list (enc/enc-str-imm 0 9 rs off))))
+         (wrx (lambda ((rs i64) (off i64)) -> (list i64)
+                (list (enc/enc-and-imm-mask 1 5 5 1) (enc/enc-add-lsl 1 8 rs 5 2) (enc/enc-str-imm 0 9 8 off))))
+         (leaf (lambda ((a (list i64)) (b (list i64))) -> (list i64) (append a (append b (list ret)))))
+         (init-pub (list (enc/enc-movz 0 9 1 0) (enc/enc-str-imm 0 9 0 4)))
+         (atom (lambda ((op i64)) -> (fn (i64) (list i64)) (lambda ((off i64)) -> (list i64) (list (enc/enc-add-imm 1 10 0 off 0) op ret))))
+         (ldar (atom (enc/enc-ldar-w 9 10))) (stlr (atom (enc/enc-stlr-w 1 10))))
+    (and (fx>= st 264) (fx>= dl 264) (fx>= ring 264) (fx>= evs 264)
+      (equal (stack-load p 200) "") (has (stack-load p 202) "out-of-frame or misaligned stack access")
+      (bool-cases (lambda ((role str) (ws (list i64)) (want str)) -> bool (neg-fn-flow role p ws want))
+        ("_process" (landed (list (enc/enc-ldr-imm 0 9 sp 224))) "out-of-frame or misaligned stack access")
+        ;; The caller FPCR at `[sp, #208]` and FPSR at `[sp, #216]`
+        ("_process" (landed (list (enc/enc-str-imm 1 9 sp 208))) "body store overwrites callee-saved/frame/FPCR stack slot")
+        ("_process" (landed (list (enc/enc-str-imm 1 9 sp 216))) "body store overwrites callee-saved/frame/FPCR stack slot")
+        ("_prefault" (list (enc/enc-add-imm 1 8 0 2 0) (enc/enc-ldr-imm 0 9 8 0) ret) "misaligned slab access")
+        ("_ring_push_n" (list (enc/enc-str-imm 0 9 0 128) ret) "plain non-atomic write overlaps header atomic word")
+        ("_process" (landed (wrx 19 256)) "dynamic non-atomic write overlaps header atomic word")
+        ("_init" (leaf init-pub (wr 0 st)) "slab write after HDR_INIT publication in init")
+        ("_init" (leaf init-pub (wrx 0 st)) "dynamic slab write after HDR_INIT publication")
+        ("_ring_push_n" (leaf (pub 0 128) (wr 0 ring)) "ring payload write after prod release in ring_push_n")
+        ("_ring_push_n" (leaf (pub 0 128) (wrx 0 ring)) "ring payload write after prod release at")
+        ("_process" (landed (append (pub 19 256) (wr 19 evs))) "event_stage write after cons release")
+        ("_process" (landed (append (pub 19 256) (wrx 19 evs))) "event_stage write after cons release")
+        ("_process" (landed (append (pub 19 260) (wr 19 st))) "slab write after pos release")
+        ("_process" (landed (append (pub 19 260) (wrx 19 st))) "dynamic slab write after pos release")
+        ("_param_set" (leaf (wr 0 st) nil) "slab write outside permitted entry regions")
+        ("_table_set" (leaf (wr 0 st) nil) "slab write outside permitted entry regions")
+        ("_ring_push_n" (leaf (wr 0 st) nil) "slab write outside permitted entry regions")
+        ("_prefault" (leaf (wr 0 st) nil) "slab write outside permitted entry regions")
+        ("_param_set" (leaf (wrx 0 st) nil) "dynamic slab write outside permitted entry regions")
+        ("_prefault" (list (enc/enc-ldr-imm 0 9 sp 8) ret) "stack access inside zero-stack leaf")
+        ;; A 16-byte load of the delay line on a 4-byte step
+        ("_process" (landed (list (enc/enc-and-imm-mask 1 5 5 2) (enc/enc-add-lsl 1 8 19 5 2) (enc/enc-ldr-fp-imm 16 0 8 dl)))
+                    "unaligned or mask-after-shift delay/history access")
+        ("_position" (list (enc/enc-str-imm 0 9 1 4) ret) "invalid host pos pointer access")
+        ("_table_set" (list (enc/enc-ldr-imm 0 9 2 0) ret) "invalid host table data access")
+        ("_bank_set" (list (enc/enc-movz 1 10 8 0) (enc/enc-str-reg 1 9 2 10) ret) "invalid host bank coeffs access")
+        ("_ring_push_n" (list (enc/enc-ldr-imm 0 9 1 0) ret) "invalid host evs pointer access")
+        ("_process" (landed (list (enc/enc-ldr-imm 1 9 1 0))) "invalid host in-array access")
+        ("_process" (adm (list (enc/enc-ldr-imm 1 9 1 0) (enc/enc-movz 1 11 0 0) (enc/enc-str-fp-reg 4 0 9 11))) "invalid host planar in-channel access")
+        ("_process" (adm (append (cons (enc/enc-ldr-imm 1 9 2 0) (pub 19 260)) (list (enc/enc-movz 1 11 0 0) (enc/enc-str-fp-reg 4 0 9 11))))
+                    "invalid host planar out-channel access")
+        ("_process" (adm (list (enc/enc-ldr-imm 1 9 2 0) (enc/enc-str-fp-imm 4 0 9 0))) "invalid host planar out-channel access")
+        ("_process_interleaved" (adm (append (pub 19 260) (list (enc/enc-movz 1 11 0 0) (enc/enc-str-fp-reg 4 0 2 11)))) "invalid host out-array access")
+        ("_init" (stlr 128) "init stlr prod must store 0") ("_init" (stlr 256) "init stlr cons must store 0")
+        ("_init" (stlr 260) "init stlr pos must store 0") ("_position" (stlr 128) "unauthorized stlr prod in _position")
+        ("_position" (ldar 128) "unauthorized ldar prod in _position") ("_ring_push_n" (stlr 256) "unauthorized stlr cons in _ring_push_n")
+        ("_position" (ldar 256) "unauthorized ldar cons in _position") ("_ring_push_n" (stlr 260) "unauthorized stlr pos in _ring_push_n")
+        ("_ring_push_n" (ldar 260) "unauthorized ldar pos in _ring_push_n")
+        ("_prefault" (list (enc/enc-ldar-w 9 10) ret) "atomic ldar/stlr on unproven address")))))
+
+;; Flow diagnostics of `adrp x10; add x10; b; ret` over a `sz`-byte certified table `sym`.
+(def- ro-errs ((p sc/Program) (role str) (sym str) (sz i64) (b (list i64))) -> (list str)
+  (let ((ci (cfg/audit-fn-cfg "ro" role (insns-bs (append (list (enc/enc-adrp 10 0) (enc/enc-add-imm 1 10 10 0 0)) (append b (list (enc/enc-ret 30)))))
+                              0 t (adrp-rels 0 sym 1 1) (map 1 sym) p)))
+    (append (cfg/cfginfo-errs ci) (av/a64flowres-errs (af/audit-fn-flow "ro" role ci (map sym sz) (map) p)))))
+
+;; Group 25: `.rodata` bounds and alignment, `Lparam_meta` store width, and the bank stage and history regions.
+(def- t-neg-table-rules ((bq sc/Program)) -> bool
+  (let* ((gm (kw1/w1-gain-mix t))
+         (tab (lambda ((sz i64) (b (list i64)) (want str)) -> bool (any-has (ro-errs gm "_position" "Lconst_t" sz b) want)))
+         (ix (lambda ((k i64)) -> (list i64) (list (enc/enc-and-imm-mask 1 5 5 k) (enc/enc-ldr-reg 0 9 10 5))))
+         (meta (lambda ((st i64)) -> (list str) (ro-errs gm "_param_set" "Lparam_meta" 64 (list (enc/enc-ldr-imm 0 8 10 24) st))))
+         (bk (car (sc/program-banks bq)))
+         (stage (region-off bq (sc/bankspec-stage bk))) (hist (region-off bq (sc/bank-xf-hist-region bk)))
+         ;; x8 = slab (in `rs`) + `off`
+         (at-off (lambda ((rs i64) (off i64)) -> (list i64) (list (enc/enc-movz 1 8 off 0) (enc/enc-add-reg 1 8 rs 8)))))
+    (and (null (ro-errs gm "_position" "Lconst_t" 16 (list (enc/enc-ldr-imm 0 9 10 12)))) (null (meta (enc/enc-str-reg 0 9 0 8)))
+         (bool-cases tab (16 (list (enc/enc-ldr-imm 0 9 10 16)) ".rodata read out of bounds of 'Lconst_t'")
+                     (16 (list (enc/enc-add-imm 1 10 10 2 0) (enc/enc-ldr-imm 0 9 10 0)) "misaligned .rodata read of 'Lconst_t'")
+                     (64 (ix 8) "dynamic .rodata read exceeds bounds of 'Lconst_t'") (64 (ix 2) "misaligned dynamic .rodata read of 'Lconst_t'")
+                     (64 (list (enc/enc-and-imm-mask 1 5 5 2) (enc/enc-str-reg 0 9 10 5)) "forbidden write to read-only .rodata 'Lconst_t'"))
+         ;; The certified parameter offset counts from the slab base, not from `slab + 64`
+         (any-has (ro-errs gm "_param_set" "Lparam_meta" 64 (list (enc/enc-ldr-imm 0 8 10 24) (enc/enc-add-imm 1 9 0 64 0) (enc/enc-str-reg 0 11 9 8))) "unproven")
+         (any-has (meta (enc/enc-strh-reg 9 0 8)) "invalid Lparam_meta store width 2")
+         (fx>= stage 264) (fx>= hist 268) (fx< stage 65536) (fx< hist 65536)
+         (neg-fn-flow "_bank_set" bq (append (at-off 0 stage) (list (enc/enc-str-imm 0 9 8 0) (enc/enc-ret 30))) "slab write outside permitted entry regions")
+         ;; Two elements that straddle the start of the crossfade history
+         (neg-fn-flow "_process" bq (landed (append (at-off 19 (fx- hist 4)) (list (enc/enc-and-imm-mask 1 5 5 1) (enc/enc-add-lsl 1 8 8 5 2)
+                                                                                    (enc/enc-ldr-imm 0 9 8 0))))
+                      "dynamic history access out of region bounds"))))
+
 ;; Run all positive audits, closed decoder checks, section 6.5/6.6 negative controls, bomb guards, and A64Bundle checks.
 (def main () -> i64
   (let* ((fp (synth-feature-prog))
@@ -1180,5 +1535,7 @@
             (t-neg-w32-views (kw1/w1-gain-mix t)) (t-neg-protocol-w32 (kw1/w1-gain-mix t))
             (t-neg-h1-ro-const-ranges) (t-3llm-audit-fixes fp fp-e fp-m) (t-r2-3llm-fixes fp fp-e)
             (t-a64-obj-dec-bomb-guards) (t-link-elf-nobits-guards) (t-a64-cfg-chk-dom-linear)
-            (t-neg-far-loop-exit (kw1/w1-gain-mix t)) (t-checked-profile bq-u bq-e))
+            (t-neg-far-loop-exit (kw1/w1-gain-mix t)) (t-checked-profile bq-u bq-e)
+            (t-neg-object-rules fp fp-e fp-m) (t-neg-c11-rules fp fp-e fp-m) (t-neg-entry-roles fp fp-e)
+            (t-neg-cfg-rules) (t-neg-flow-rules) (t-neg-access-rules fp) (t-neg-table-rules bq-f))
       1)))

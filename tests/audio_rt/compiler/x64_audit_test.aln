@@ -20,7 +20,7 @@
 (import audio_rt.emit_x64_rt :as rt)
 (import audio_rt.emit_x64_vec :as vec)
 (import audio_rt.x64_audit :as au)
-(import audio_rt_test_helpers :only (u32-at))
+(import audio_rt_test_helpers :only (u32-at any-has))
 (import compiler.fixture_bytes :only (push-repeat-byte! push-elf-section! push-elf-symbols!))
 (import compiler.check_helpers :only (bool-cases with-ok must-ok bytes-of byte-str patch-bytes patch-u32-le u16-at))
 
@@ -1211,6 +1211,422 @@
                           (lost (fx+ tlen 1)) (lost 4294967295)))
             nil))))))))
 
+;; ---- 14-19: One negative control per auditor rule, each pinned by its own refusal text ----
+
+;; Assert that the direct ELF auditor rejects `bs` with a diagnostic containing `why` ("" marks a failed patch).
+(def- neg-elf ((p sc/Program) (bs str) (why str)) -> bool (and (fx> (len bs) 64) (any-has (au/audit-x64-elf p bs) why)))
+
+;; Assert that the C11 auditor rejects `bs` in `mode` with a diagnostic containing `why`.
+(def- neg-c11 ((p sc/Program) (mode i64) (bs str) (why str)) -> bool
+  (and (fx> (len bs) 64) (any-has (au/audit-x64-c11-elf p bs mode (ir/kernel-name (sc/program-kernel p))) why)))
+
+;; Assert that the Windows object auditor rejects `bs` with a diagnostic containing `why`.
+(def- neg-coff ((p sc/Program) (bs str) (why str)) -> bool (and (fx> (len bs) 64) (any-has (au/audit-x64-coff p bs) why)))
+
+;; Last instruction of the shortest run from `lo` that holds `need` bytes, or -1 past the end of `ins`.
+(def- run-end ((ins (list dec/DecInsn)) (lo i64) (hi i64) (need i64)) -> i64
+  (cond ((fx>= hi (len ins)) -1) ((fx>= (span-bytes ins lo hi) need) hi) (t (run-end ins lo (fx+ hi 1) need))))
+
+;; Bytes `xs` padded with NOPs over whole instructions of `ins` from index `lo`: `(offset . bytes)`, or `(-1 . "")`.
+(def- over-insns ((ins (list dec/DecInsn)) (lo i64) (xs (list i64))) -> (pair i64 str)
+  (let ((hi (if (fx< lo 0) -1 (run-end ins lo lo (len xs)))))
+    (if (fx< hi 0) (cons -1 "") (cons (dec/decinsn-off (nth lo ins)) (padded xs (span-bytes ins lo hi))))))
+
+;; Write `xs` over whole instructions of `ins` from index `lo` in ELF64 `bs`, or "" when they do not fit.
+(def- poke ((bs str) (obj od/DecObj) (ins (list dec/DecInsn)) (lo i64) (xs (list i64))) -> str
+  (let ((w (over-insns ins lo xs))) (if (fx< (car w) 0) "" (patch-text bs obj (car w) (cdr w)))))
+
+;; Index of the first `op` instruction of `ins` past index `min-i` with destination `dst` (-1: any) and immediate `imm`, or -1.
+(def- op-idx ((ins (list dec/DecInsn)) (min-i i64) (op i64) (dst i64) (imm i64)) -> i64
+  (let ((lo (if (fx< min-i (len ins)) (dec/decinsn-off (nth min-i ins)) 0)))
+    (find-idx-ins ins 0 (lambda ((i dec/DecInsn)) -> bool
+                          (and (fx>= (dec/decinsn-off i) lo) (fx= (dec/decinsn-op i) op) (or (fx< dst 0) (fx= (dec/decinsn-dst i) dst))
+                               (fx= (dec/decinsn-imm i) imm))))))
+
+;; Index of the first store of `ins` to `[rbx + disp]`, or -1.
+(def- slab-store-idx ((ins (list dec/DecInsn)) (disp i64)) -> i64
+  (find-idx-ins ins 0 (lambda ((i dec/DecInsn)) -> bool
+                        (and (dec/decinsn-mem-write i) (fx= (dec/decinsn-mem-base i) 3) (fx= (dec/decinsn-mem-disp i) disp)))))
+
+;; Replace the first `old` in `bs` with the same-length `rep`, or "" when it is absent.
+(def- swap-text ((bs str) (old str) (rep str)) -> str
+  (let ((i (string-find bs old 0))) (if (or (fx< i 0) (not (fx= (len old) (len rep)))) "" (patch-bytes bs i rep))))
+
+;; Write `rep` at byte `delta` of the ELF64 symbol-table entry of `nm`, or "" when it is absent.
+(def- patch-sym ((bs str) (obj od/DecObj) (nm str) (delta i64) (rep str)) -> str
+  (let ((s (sym-of obj nm)) (tab (sec-of obj ".symtab")))
+    (if (or (null s) (null tab)) "" (patch-bytes bs (fx+ (od/decsec-off tab) (fx+ (fx* (od/decsym-idx s) 24) delta)) rep))))
+
+;; Write `v` at byte `delta` of the ELF64 section header of `nm`, or "" when it is absent.
+(def- patch-shdr ((bs str) (obj od/DecObj) (nm str) (delta i64) (v i64)) -> str
+  (let ((s (sec-of obj nm))) (if (null s) "" (patch-u32-le bs (sh-field bs (od/decsec-idx s) delta) v))))
+
+;; Index of symbol `nm`, or 0.
+(def- sym-idx ((obj od/DecObj) (nm str)) -> i64 (let ((s (sym-of obj nm))) (if (null s) 0 (od/decsym-idx s))))
+
+;; Decoded body of ELF64 function `nm`, or nil.
+(def- fn-insns ((obj od/DecObj) (nm str) (mode i64)) -> (list dec/DecInsn)
+  (let ((s (sym-of obj nm))) (if (null s) nil (sym-insns (od/decobj-text obj) s mode))))
+
+;; 14. Section, symbol, coverage, constant-pool and relocation rules of the direct ELF64 auditor.
+(def- t-rules-elf-object ((p sc/Program) (bs str) (obj od/DecObj)) -> bool
+  (let* ((f (lambda ((sfx str)) -> str (cat "adsp_w1_gain_mix" sfx))) (pos (f "_position"))
+         (txt (sec-of obj ".text")) (rel (sec-of obj ".rela.text")) (pm (sym-of obj "Lparam_meta"))
+         (pre (fn-insns obj (f "_prefault") (dec/MODE-DIRECT)))
+         (gnu (cat ".note.GNU-stack" (byte-str 0 1))))
+    (if (or (null txt) (null rel) (null pm) (null pre)) nil
+      (bool-cases (lambda ((mut str) (why str)) -> bool (neg-elf p mut why))
+        ((patch-shdr bs obj ".text" 8 7) "writable+executable ELF section: .text")
+        ((patch-shdr bs obj ".text" 8 22) "invalid .text section attributes")
+        ((patch-shdr bs obj ".rodata" 48 16) ".rodata flags or alignment invalid: 16")
+        ((swap-text bs gnu (cat ".note.GNU-stacK" (byte-str 0 1))) "missing non-executable .note.GNU-stack")
+        ((patch-sym bs obj pos 6 (byte-str 0 2)) (cat "forbidden UND symbol: " pos))
+        ((patch-sym bs obj pos 5 (byte-str 0 1)) (cat "global symbol must be STV_HIDDEN: " pos))
+        ((patch-sym bs obj pos 4 (byte-str 16 1)) (cat "global symbol must be STT_FUNC: " pos))
+        ((patch-sym bs obj pos 4 (byte-str 34 1)) (cat "unsupported symbol binding for " pos))
+        ((patch-sym bs obj pos 6 (byte-str 0 2)) "expected exactly 18 global symbols, got 17")
+        ((patch-sym bs obj pos 6 (byte-str 0 2)) (cat "missing exported ABI symbol: " pos))
+        ((patch-sym bs obj "Lparam_meta" 6 (bytes-of (list (od/decobj-text-idx obj) 0))) "local symbol in unexpected section: Lparam_meta")
+        ((patch-sym bs obj (f "_layout_hash") 8 (le32 0)) "overlapping .text symbol span")
+        ((patch-text bs obj (fx- (od/decsec-size txt) 1) (byte-str 1 1)) "non-NOP/INT3 trailing bytes in .text")
+        ((patch-rodata bs obj (fx+ (od/decsym-val pm) 8) (byte-str 255 1)) ".rodata bytes do not match certified constant pool")
+        ;; Global, with the symbol table's first-global index (`sh_info`) moved to match
+        ((patch-shdr (patch-sym bs obj "Lparam_meta" 4 (byte-str 17 1)) obj ".symtab" 44 (sym-idx obj "Lparam_meta")) ".rodata symbol must be STB_LOCAL: Lparam_meta")
+        ((patch-sym bs obj "Lparam_meta" 8 (le32 432)) ".rodata symbol offset mismatch: Lparam_meta")
+        ((patch-sym bs obj "Lparam_meta" 16 (le32 48)) ".rodata symbol size mismatch: Lparam_meta")
+        ((patch-bytes bs (fx+ (od/decsec-off rel) 24) (sub bs (od/decsec-off rel) (fx+ (od/decsec-off rel) 8))) "duplicate relocation at")
+        ((patch-u32-le bs (fx+ (od/decsec-off rel) 8) 4) "forbidden reloc type 4")
+        ((mutate-reloc-sym bs obj "Lparam_meta" (sym-idx obj pos)) (cat "relocation must target .rodata, got " pos))
+        ((mutate-reloc-sym bs obj "Lparam_meta" (sym-idx obj "Lx64_mxcsr_1f80")) "Lx64_mxcsr_1f80 must bind only vldmxcsr")
+        ((mutate-reloc-sym bs obj "Lx64_mxcsr_1f80" (sym-idx obj "Lparam_meta")) "table symbol Lparam_meta must bind only lea")
+        ;; `mov eax, [rcx + 64]` right after `lea rcx, [rip + Lparam_meta]`, a 64-byte table
+        ((poke bs obj pre (fx+ (find-idx-ins pre 0 (op-pred (dec/OP-LEA))) 1) (list 139 65 64)) "table access out of bounds or write on Lparam_meta")
+        ((poke bs obj (fn-insns obj (f "_process") (dec/MODE-DIRECT)) 18 (list 72 141 5 0 0 0 0)) "unrelocated RIP-relative instruction")
+        ((patch-text bs obj 1 (byte-str 2 1)) "_abi_version mov eax, imm32 mismatch")
+        ((patch-text bs obj 25 (byte-str 7 1)) "_layout_hash movabs imm64 mismatch")
+        ((patch-text bs obj 5 (nops 1)) "_abi_version does not end in terminator")
+        ((patch-text bs obj 5 (nops 1)) "getter adsp_w1_gain_mix_abi_version must end with ret")
+        ((patch-text bs obj 0 (bytes-of (list 197 248 119 144 144))) (cat "forbidden FP/VEX instruction in non-FP entry " (f "_abi_version")))))))
+
+;; 15. Constant-binding rules that need particular constants: saturation branches, literals, and `KConst` table order.
+(def- t-rules-elf-constants () -> bool
+  (let ((pi (idiv-test-prog)) (p2 (two-const-prog)) (ps (kw1/w2-svf16 t)))
+    (and
+      (with-elf (ex64/emit-x64-elf pi) (lambda ((bs str) (obj od/DecObj)) -> bool
+        (let* ((ins (fn-insns obj "adsp_idiv_audit_process" (dec/MODE-DIRECT)))
+               (k (fx+ (find-idx-ins ins 0 (lambda ((i dec/DecInsn)) -> bool
+                               (and (fx= (dec/decinsn-op i) (dec/OP-VUCOMI)) (fx= (dec/decinsn-mem-base i) -2)))) 1)) (j (nth k ins)) (m (op-idx ins 0 (dec/OP-CMP) 0 -2147483648)))
+          (and (fx> k 0) (fx= (dec/decinsn-op j) (dec/OP-JCC))
+               ;; Invert the jcc after `vucomiss xmm, [rip + Lx64_f32_2p31]`
+               (neg-elf pi (patch-text bs obj (fx+ (dec/decinsn-off j) 1) (byte-str (fxxor (byte (od/decobj-text obj) (fx+ (dec/decinsn-off j) 1)) 1) 1))
+                        "must bind vucomiss + matching saturation jcc")
+               ;; `cmp eax, INT32_MIN` before `idiv` compares with INT32_MIN + 1
+               (fx> m 0) (neg-elf pi (patch-text bs obj (fx- (fx+ (dec/decinsn-off (nth m ins)) (dec/decinsn-len (nth m ins))) 4) (le32 2147483649))
+                                  "idiv missing dominating forward zero/INT32_MIN guards")
+               (neg-elf pi (mutate-mid-body-ins pi (enc/x-mov-mr (enc/buf-new) 0 (enc/RBX)
+                                                                  (if-some (pl (lay/layout-find (sc/program-layout pi) "pr")) (lay/placed-offset pl) -1) (enc/RAX)))
+                        "into read-only/header/OOB in adsp_idiv_audit_process")))))
+      (with-elf (ex64/emit-x64-elf ps) (lambda ((bs str) (obj od/DecObj)) -> bool
+        (neg-elf ps (mutate-reloc-sym bs obj "Lx64_sub_bias" (sym-idx obj "Lx64_c32_3f800000"))
+                 "float literal Lx64_c32_3f800000 invalid VEX op/width binding")))
+      (with-elf (ex64/emit-x64-elf p2) (lambda ((bs str) (obj od/DecObj)) -> bool
+        (let ((swap (lambda ((fn str)) -> str
+                      (if-some (s (sym-of obj (cat "adsp_two_const" fn)))
+                        (swap-relocs-in bs obj (od/decsym-val s) (fx+ (od/decsym-val s) (od/decsym-size s)) "Lconst_ca" "Lconst_cb") ""))))
+          (and (neg-elf p2 (swap "_prefault") "_prefault Lconst_* relocation order does not match program KConst tables")
+               (neg-elf p2 (swap "_process_interleaved") "_process and _process_interleaved Lconst_* relocation sequences diverge"))))))))
+
+;; 16. Body rules of the direct ELF64 auditor: frame, stack, control flow, slab stores and publication order.
+(def- t-rules-elf-bodies ((p sc/Program) (bs str) (obj od/DecObj)) -> bool
+  (let* ((fi (lambda ((sfx str)) -> (list dec/DecInsn) (fn-insns obj (cat "adsp_w1_gain_mix" sfx) (dec/MODE-DIRECT))))
+         (ip (fi "_process")) (ii (fi "_process_interleaved")) (ir (fi "_ring_push_n")) (ie (fi "_prefault")) (io (fi "_position"))
+         ;; Write into the body of a function, past its prologue and argument moves
+         (pr (lambda ((xs (list i64))) -> str (poke bs obj ip 18 xs)))
+         (rg (lambda ((xs (list i64))) -> str (poke bs obj ir 11 xs)))
+         (test-reg (lambda ((r i64)) -> i64 (find-idx-ins ip 0 (lambda ((i dec/DecInsn)) -> bool
+                     (and (fx= (dec/decinsn-op i) (dec/OP-TEST)) (fx= (dec/decinsn-dst i) r) (fx= (dec/decinsn-src1 i) r))))))
+         ;; `mov [rbx + disp], eax`
+         (st (lambda ((disp i64)) -> (list i64) (append (list 137 131) (str-to-bytes (le32 disp) 0 4 nil))))
+         (no-prod (poke bs obj ir (slab-store-idx ir 128) (list 144)))
+         (imax (op-idx ip 18 (dec/OP-CMP) 14 128))
+         ;; Byte `b`, `delta` bytes into instruction `k` of `_process`; the epilogue is `ins[n-10..n-1]`
+         (at1 (lambda ((k i64) (delta i64) (b i64)) -> str (patch-text bs obj (fx+ (dec/decinsn-off (nth k ip)) delta) (byte-str b 1))))
+         (n (len ip)) (exits "ret missing vzeroupper / MXCSR / callee-save restore")
+         (ist (find-idx-ins io 0 (lambda ((i dec/DecInsn)) -> bool (and (dec/decinsn-mem-write i) (fx= (dec/decinsn-mem-base i) 6))))))
+    (and (fx> (len ip) 40) (fx> (len ii) 40) (fx> (len ir) 40) (fx> (len ie) 12) (fx> (len io) 12) (fx> imax 0)
+      (must-accept p (pr (list 144)))
+      (bool-cases (lambda ((mut str) (why str)) -> bool (neg-elf p mut why))
+        ((patch-text bs obj (fx+ (dec/decinsn-off (nth 2 ip)) 3) (le32 4096)) "frame size 4096 invalid (>4080 or unaligned)")
+        ;; A multiple of 8 but not of 16
+        ((patch-text bs obj (fx+ (dec/decinsn-off (nth 2 ip)) 3) (le32 248)) "frame size 248 invalid (>4080 or unaligned)")
+        ((patch-text bs obj (fx+ (dec/decinsn-off (nth 7 ip)) 2) (byte-str 116 1)) "missing callee-save stores in prologue")
+        ;; 32-bit save and restore of r12, and the other epilogue parts one at a time
+        ((at1 4 0 68) "missing callee-save stores in prologue") ((at1 (fx- n 7) 0 68) exits) ((at1 (fx- n 4) 2 116) exits)
+        ((at1 (fx- n 9) 5 48) exits) ((at1 (fx- n 3) 3 16) exits) ((at1 (fx- n 2) 0 89) exits)
+        ((at1 10 2 193) "invalid dominating MXCSR setup sequence") ((at1 11 2 129) "invalid dominating MXCSR setup sequence")
+        ((poke bs obj ip 14 (list 49 255 72 137 251)) "forbidden mid-body rbx modification")
+        ((pr (list 80)) "forbidden mid-body push") ((pr (list 88)) "forbidden mid-body pop")
+        ((pr (list 137 68 140 64)) "forbidden SIB-indexed [rsp+idx*s] stack access")
+        ((pr (list 137 69 248)) "forbidden [rbp+k]/[rbp-k] stack access")
+        ((pr (list 197 248 174 84 36 40)) "forbidden mid-body vldmxcsr")
+        ((poke bs obj ie 8 (list 197 248 119)) "forbidden FP/VEX instruction in non-FP entry adsp_w1_gain_mix_prefault")
+        ;; `jmp +1` into the middle of the `test rbx, rbx` that follows it
+        ((pr (list 233 1 0 0 0 72 133 219)) "branch target off-boundary or cross-function")
+        ((pr (list 15 138 0 0 0 0)) "vucomis* parity branch EFLAGS clobbered")
+        ;; Loops without: any body, an exit, an advancing step, a compare
+        ((pr (list 233 251 255 255 255)) "unguarded or non-advancing loop back-edge")
+        ((pr (list 131 193 1 131 249 2 233 245 255 255 255)) "unguarded or non-advancing loop back-edge")
+        ((pr (list 131 249 2 15 130 247 255 255 255)) "unguarded or non-advancing loop back-edge")
+        ((pr (list 131 193 1 15 130 247 255 255 255)) "unguarded or non-advancing loop back-edge")
+        ((poke bs obj ie 8 (list 137 7)) "forbidden non-stack store in _prefault")
+        ((poke bs obj io 8 (list 137 70 4)) "illegal/OOB store in _position")
+        ((poke bs obj io ist (list 144)) "_position must perform exactly one 4-byte store to [rsi+0]")
+        ((patch-text bs obj (fx+ (dec/decinsn-off (nth imax ip)) 3) (le32 129)) "missing frames <= max_frames bound check")
+        ((poke bs obj ip (test-reg 12) (list 72 133 219)) "missing host in NULL guard")
+        ((poke bs obj ip (test-reg 13) (list 72 133 219)) "missing host out NULL guard")
+        ((poke bs obj ii 18 (list 73 139 4 36)) "_process_interleaved must not dereference planar pointer array")
+        ((rg (st 16777216)) "out-of-slab [rbx] store")
+        (no-prod "_ring_push_n missing prod @ 128 publication")
+        ;; An 8-byte `prod` store also writes the word after it
+        ((patch-text bs obj (dec/decinsn-off (nth (slab-store-idx ir 128) ir)) (byte-str 76 1)) "_ring_push_n missing prod @ 128 publication")
+        ((rg (st 128)) "_ring_push_n duplicate/early prod @ 128 store")
+        ((if (equal no-prod "") "" (poke no-prod obj ir 11 (st 128))) "_ring_push_n publishes prod @ 128 before payload copy")
+        ((pr (st 256)) "duplicate/early cons @ 256 store") ((pr (st 256)) "cons @ 256 published before event_stage writes")
+        ((poke bs obj ip (slab-store-idx ip 260) (list 144)) "missing pos @ 260 publication")
+        ((pr (st 260)) "duplicate/early pos @ 260 store") ((pr (st 260)) "pos @ 260 published before host output writes")
+        ((pr (st 0)) "forbidden slab write [rbx+0] into read-only/header/OOB")
+        ((pr (st 16777216)) "forbidden slab write [rbx+16777216] into read-only/header/OOB")
+        ((pr (list 137 68 139 16)) "unvalidated SIB slab store [rbx+idx*s+16]")))))
+
+;; Point every `.rela.text` relocation against `want` at symbol `sidx`; entries start at file offset `p`.
+(def- retarget-rels ((bs str) (p i64) (rels (list od/DecReloc)) (want str) (sidx i64)) -> str
+  (if (null rels) bs
+    (retarget-rels (if (equal (od/decreloc-sym-name (car rels)) want) (patch-u32-le bs (fx+ p 12) sidx) bs) (fx+ p 24) (cdr rels) want sidx)))
+
+;; 17. Section, symbol, relocation, probe and per-entry rules of the C11 auditor on dispatcher and wrapper objects.
+(def- t-rules-c11 ((p sc/Program) (bs str) (obj od/DecObj)) -> bool
+  (let* ((f (lambda ((sfx str)) -> str (cat "adsp_w1_gain_mix" sfx))) (pos (f "_position")) (st "adsp_x64_isa_state")
+         (pi (fn-insns obj "__adsp_w1_gain_mix_x64_probe_isa" (dec/MODE-DISP))) (ie (fn-insns obj pos (dec/MODE-DISP)))
+         (s-pos (sym-of obj pos)) (bss (sec-of obj ".bss"))
+         (gnu (cat ".note.GNU-stack" (byte-str 0 1)))
+         (eh (swap-text bs gnu (cat ".eh_frame" (byte-str 0 7))))
+         ;; Immediate field `delta` bytes into the first probe instruction `op dst, imm`
+         (imm (lambda ((op i64) (dst i64) (v i64) (delta i64) (rep str)) -> str
+                (let ((k (op-idx pi 0 op dst v))) (if (fx< k 0) "" (patch-text bs obj (fx+ (dec/decinsn-off (nth k pi)) delta) rep)))))
+         ;; Redirect the `from` relocation of `_position` to symbol `to`
+         (edge (lambda ((from str) (to str)) -> str
+                 (if (null s-pos) ""
+                   (mutate-reloc-sym-in bs obj (od/decsym-val s-pos) (fx+ (od/decsym-val s-pos) (od/decsym-size s-pos)) (f from) (sym-idx obj (f to))))))
+         (seq "probe predicate sequence or branch polarity invalid") (flow "does not depend directly on loaded isa_state == 2"))
+    (if (or (null pi) (null ie) (null s-pos) (null bss)) nil
+      (and
+        (neg-c11 p (au/C11-MODE-WRAP) bs "writable .bss section forbidden in this mode")
+        (neg-c11 p (au/C11-MODE-COMBINED) (mutate-combined-leak bs obj (f "")) "combined object leaks STB_GLOBAL backend symbol")
+        (bool-cases (lambda ((mut str) (why str)) -> bool (neg-c11 p (au/C11-MODE-DISP) mut why))
+          ((patch-shdr bs obj ".text" 8 7) "writable+executable section: .text")
+          (eh "unwind/exception section forbidden: .eh_frame") (eh "missing non-executable .note.GNU-stack")
+          ((swap-text bs gnu (cat ".init_array" (byte-str 0 5))) "startup/teardown constructor section forbidden: .init_array")
+          ((patch-shdr bs obj ".note.GNU-stack" 8 1) ".note.GNU-stack must be non-executable")
+          ((patch-shdr bs obj ".rodata" 8 3) "writable non-NOBITS section forbidden (pre-initialized data): .rodata")
+          ((patch-shdr bs obj ".bss" 32 8) ".bss probe cache must be strictly 4 bytes")
+          ((swap-text bs (f "_x64_position") (f "_y64_position")) (cat "forbidden UND symbol: " (f "_y64_position")))
+          ((patch-sym bs obj pos 5 (byte-str 0 1)) (cat "global symbol must be STV_HIDDEN: " pos))
+          ((patch-sym bs obj st 16 (le32 8)) "adsp_x64_isa_state must be 4 bytes at offset 0")
+          ((patch-sym bs obj "Lx64_mxcsr_1f80" 6 (bytes-of (list (od/decsec-idx bss) 0))) "unexpected .bss symbol: Lx64_mxcsr_1f80")
+          ((patch-text bs obj (fx+ (od/decsym-val s-pos) (od/decsym-size s-pos)) (byte-str 1 1)) "unaudited non-NOP gap bytes before")
+          ((patch-sym bs obj pos 8 (le32 (fx- (od/decsym-val s-pos) 16))) "overlapping .text symbol span")
+          ((mutate-reloc-field bs obj 0 -1 (f "_c11_position") 8 (le32 9)) "call/jmp reloc must be PC32/PLT32 addend -4")
+          ;; `mov eax, [state]` at the head of an entry becomes `mov [state], eax`
+          ((patch-text bs obj (od/decsym-val s-pos) (byte-str 137 1)) "store to adsp_x64_isa_state outside probe")
+          ((mutate-probe-fail-store2 bs obj) "failing probe branch can reach store-2") ((mutate-probe-fail-store2 bs obj) "must have exactly one store-2")
+          ((patch-text bs obj (dec/decinsn-off (nth (fx- (len pi) 1) pi)) (nops 1)) "probe missing terminal ret/jmp")
+          ;; Global state word that no relocation names, so only the symbol-table rule can refuse its binding
+          ((retarget-rels (patch-shdr (patch-sym (patch-sym bs obj st 4 (byte-str 17 1)) obj "__adsp_w1_gain_mix_x64_probe_isa" 4 (byte-str 18 1))
+                                      obj ".symtab" 44 (sym-idx obj st))
+                          (if-some (rl (sec-of obj ".rela.text")) (od/decsec-off rl) 0) (od/decobj-relocs obj) st (sym-idx obj "Lx64_mxcsr_1f80"))
+           "adsp_x64_isa_state must be STB_LOCAL")
+          ((imm (dec/OP-MOV) 0 2 1 (byte-str 3 1)) "unverified adsp_x64_isa_state store value")
+          ((imm (dec/OP-CMP) 0 7 2 (byte-str 1 1)) seq) ((imm (dec/OP-ALU) 1 402657280 2 (le32 134221824)) seq)
+          ((imm (dec/OP-ALU) 0 6 2 (byte-str 2 1)) seq) ((imm (dec/OP-TEST) 3 32 2 (byte-str 16 1)) seq)
+          ((edge "_c11_position" "_c11_process") (cat "entry " (cat pos " illegally targets adsp_w1_gain_mix_c11_process")))
+          ((edge "_c11_position" "_x64_position") (cat "missing edge to " (f "_c11_position")))
+          ((edge "_x64_position" "_c11_position") (cat "missing edge to " (f "_x64_position")))
+          ;; `test ecx, ecx`, `je` past the probe call, and `add rsp, 16` after `sub rsp, 8`
+          ((patch-text bs obj (fx+ (dec/decinsn-off (nth 1 ie)) 1) (byte-str 201 1)) flow)
+          ((patch-text bs obj (fx+ (dec/decinsn-off (nth 2 ie)) 1) (byte-str 132 1)) flow)
+          ((patch-text bs obj (fx+ (dec/decinsn-off (nth 5 ie)) 3) (byte-str 16 1)) flow)
+          ((patch-text bs obj (fx+ (dec/decinsn-off (nth 6 ie)) 2) (byte-str 1 1)) flow)
+          ((patch-text bs obj (fx+ (dec/decinsn-off (nth 7 ie)) 1) (byte-str 132 1)) flow))))))
+
+;; Set the storage class of every external symbol of COFF `bs` to static.
+(def- all-static ((bs str) (syms (list cd/CoffDecSym))) -> str
+  (if (null syms) bs
+    (let ((s (car syms)))
+      (all-static (if (fx= (cd/coffdecsym-sclass s) 2) (patch-bytes bs (fx+ (u32-at bs 8) (fx+ (fx* (cd/coffdecsym-idx s) 18) 16)) (byte-str 3 1)) bs)
+                  (cdr syms)))))
+
+;; Find COFF symbol `nm`, or nil.
+(def- coff-sym ((syms (list cd/CoffDecSym)) (nm str)) -> (? cd/CoffDecSym)
+  (cond ((null syms) nil) ((equal (cd/coffdecsym-name (car syms)) nm) (car syms)) (t (coff-sym (cdr syms) nm))))
+
+;; Unwind-table record of the function that starts at `st`, or nil.
+(def- pdata-at ((rs (list cd/CoffPdataRec)) (st i64)) -> (? cd/CoffPdataRec)
+  (cond ((null rs) nil) ((fx= (cd/coffpdatarec-begin (car rs)) st) (car rs)) (t (pdata-at (cdr rs) st))))
+
+;; Insert a fifth, empty section header after the four of COFF `bs`, moving every file pointer past it.
+(def- five-secs ((bs str)) -> str
+  (let* ((up (lambda ((b str) (at i64)) -> str (let ((v (u32-at b at))) (if (fx= v 0) b (patch-u32-le b at (fx+ v 40))))))
+         (b1 (up (up (up (up (up bs 8) 40) 80) 120) 160)) (b2 (up (up (up (up b1 44) 84) 124) 164)))
+    (cat (sub (patch-bytes b2 2 (byte-str 5 1)) 0 180) (cat ".xtra" (byte-str 0 31)) (le32 1076887616) (sub b2 180 (len b2)))))
+
+;; File offset of the relocation record at section offset `va` among the `n` 10-byte records from `p`, or -1.
+(def- coff-rel-off ((bs str) (p i64) (n i64) (va i64)) -> i64
+  (cond ((fx<= n 0) -1) ((fx= (u32-at bs p) va) p) (t (coff-rel-off bs (fx+ p 10) (fx- n 1) va))))
+
+;; First `.text` relocation of COFF `rs` against `nm`, or nil.
+(def- coff-rel ((rs (list cd/CoffDecRel)) (nm str)) -> (? cd/CoffDecRel)
+  (cond ((null rs) nil) ((equal (cd/coffdecrel-sym-name (car rs)) nm) (car rs)) (t (coff-rel (cdr rs) nm))))
+
+;; 18. Section, symbol, relocation and unwind rules of the Windows object auditor.
+(def- t-rules-coff-object ((p sc/Program) (bs str) (obj cd/CoffDecObj)) -> bool
+  (let* ((syms (cd/coffdecobj-syms obj))
+         (secs (cd/coffdecobj-secs obj))
+         (pos "adsp_w1_gain_mix_position")
+         (tx (coff-raw secs ".text"))
+         ;; Section header `i` (1-based) starts at byte `20 + 40 * (i - 1)`: relocation pointer at +24, count at +32, flags at +36
+         (sec (lambda ((i i64) (delta i64) (v i64)) -> str (patch-u32-le bs (fx+ (fx* i 40) (fx- delta 20)) v)))
+         ;; Symbol records are 18 bytes: value at +8, section at +12, type at +14, class at +16
+         (sym
+           (lambda ((nm str) (delta i64) (rep str)) -> str
+             (if-some (s (coff-sym syms nm))
+               (patch-bytes bs (fx+ (u32-at bs 8) (fx+ (fx* (cd/coffdecsym-idx s) 18) delta)) rep)
+               "")))
+         (s-pos (coff-sym syms pos))
+         (s-pr (coff-sym syms "adsp_w1_gain_mix_process"))
+         (rl (coff-rel (cd/coffdecobj-text-rels obj) "Lparam_meta"))
+         (pr (if (null s-pr) nil (pdata-at (cd/coffdecobj-pdata-recs obj) (cd/coffdecsym-val s-pr))))
+         (pq (if (null s-pos) nil (pdata-at (cd/coffdecobj-pdata-recs obj) (cd/coffdecsym-val s-pos)))))
+    (if (or (null pr) (null pq) (null rl))
+      nil
+      (let* ((xd (lambda ((off i64) (b i64)) -> str
+                   (patch-bytes bs (fx+ (coff-raw secs ".xdata") (fx+ (cd/coffpdatarec-unwind-off pr) off)) (byte-str (fxand b 255) 1))))
+             (va (cd/coffdecrel-vaddr rl))
+             (psz (byte bs (fx+ (coff-raw secs ".xdata") (fx+ (cd/coffpdatarec-unwind-off pr) 1))))
+             ;; First `.text` relocation record: type at +8
+             (r0 (u32-at bs 44))
+             (rp (coff-rel-off bs r0 (u16-at bs 52) va))
+             (pd (coff-raw secs ".pdata"))
+             (idx-of
+               (lambda ((nm str)) -> str
+                 (if-some (s (coff-sym syms nm))
+                   (le32 (cd/coffdecsym-idx s))
+                   ""))))
+        (and (null (au/audit-x64-coff p bs)) (fx> rp 0)
+          (bool-cases (lambda ((mut str) (why str)) -> bool (neg-coff p mut why))
+            ((sec 1 36 3763339296) "writable+executable COFF section: .text")
+            ((sec 2 36 3227516992) "forbidden writable COFF section: .rdata")
+            ((sec 2 36 1616904256) ".rdata index, flags, or alignment invalid")
+            ((five-secs bs) "expected exactly 4 sections, got 5")
+            ((sym pos 12 (byte-str 2 1)) (cat "external symbol not in .text: " pos))
+            ((sym "Lparam_meta" 16 (byte-str 2 1)) ".rdata symbol must be STATIC: Lparam_meta")
+            ((patch-bytes bs (fx+ rp 4) (idx-of "Lx64_mxcsr_1f80")) "Lx64_mxcsr_1f80 must bind only vldmxcsr")
+            ;; The first unwind record starts in `.rdata`, and one starts a byte into its function
+            ((patch-bytes bs (fx+ (u32-at bs 124) 4) (idx-of ".rdata")) "malformed .pdata ADDR32NB relocs")
+            ((patch-u32-le bs (fx+ pd (cd/coffpdatarec-off pr)) (fx+ (cd/coffpdatarec-begin pr) 1)) "missing .pdata RUNTIME_FUNCTION for adsp_w1_gain_mix_process")
+            ((sym pos 12 (byte-str 0 2)) (cat "forbidden UND/special symbol: " pos))
+            ((sym pos 14 (byte-str 0 2)) (cat "external symbol missing DTYPE_FUNCTION: " pos))
+            ((sym pos 16 (byte-str 6 1)) (cat "unsupported storage class for " pos))
+            ((sym ".pdata" 8 (le32 4)) "section symbol wrong section or non-zero value: .pdata")
+            ((sym "Lparam_meta" 8 (le32 432)) ".rdata offset mismatch: Lparam_meta")
+            ((patch-bytes bs (fx+ (coff-raw secs ".rdata") 456) (byte-str 255 1)) ".rdata bytes do not match certified constant pool")
+            ((all-static bs syms) "non-NOP/INT3 trailing bytes in .text")
+            ((patch-bytes bs (fx+ tx (cd/coffpdatarec-end pq)) (byte-str 1 1)) (cat "non-NOP/INT3 gap after " pos))
+            ((patch-bytes bs (fx+ r0 8) (byte-str 3 1)) "forbidden .text reloc type 3")
+            ((patch-bytes bs (fx+ r0 8) (byte-str 5 1)) "COFF reloc type 5 mismatches RIP tail delta 4")
+            ((patch-u32-le bs (fx+ tx va) 4294967292) "non-zero COFF in-section disp=-4")
+            ((patch-bytes bs (fx+ tx (fx- va 2)) (byte-str 137 1)) "forbidden RIP-relative write to .rdata symbol Lparam_meta")
+            ((patch-bytes bs (fx+ tx (fx- va 2)) (byte-str 139 1)) "table symbol Lparam_meta must bind only lea")
+            ((patch-bytes bs (fx+ (u32-at bs 124) 8) (byte-str 2 1)) "forbidden .pdata reloc type 2")
+            ((patch-bytes (patch-u32-le bs 84 (u32-at bs 44)) 92 (bytes-of (list 1 0))) "forbidden relocations in .rdata or .xdata")
+            ((patch-bytes (patch-u32-le bs 116 96) 132 (byte-str 24 1)) "expected 9 .pdata records, got 8")
+            ((xd 0 2) "UNWIND_INFO version != 1") ((xd 0 9) "UNWIND_INFO flags != UNW_FLAG_NHANDLER")
+            ((xd 3 5) "UNWIND_INFO FrameRegister/Offset must be 0") ((xd 1 (fx+ psz 1)) "UNWIND_INFO SizeOfProlog mismatch")
+            ((xd 45 240) "UNWIND_INFO opcodes mismatch decoded Win64 prologue")))))))
+
+;; `n` copies of `jmp self`.
+(def- self-jumps ((n i64) (acc (list i64))) -> (list i64)
+  (if (fx<= n 0) acc (self-jumps (fx- n 1) (append (list 233 251 255 255 255) acc))))
+
+;; 19. Frame, stack, control-flow, argument and slab rules of the Windows object auditor.
+(def- t-rules-coff-bodies ((p sc/Program) (bs str) (obj cd/CoffDecObj)) -> bool
+  (let* ((tx (coff-raw (cd/coffdecobj-secs obj) ".text"))
+         (fi (lambda ((sfx str)) -> (list dec/DecInsn)
+               (if-some (s (coff-sym (cd/coffdecobj-syms obj) (cat "adsp_w1_gain_mix" sfx)))
+                 (if-some (r (pdata-at (cd/coffdecobj-pdata-recs obj) (cd/coffdecsym-val s)))
+                   (span-insns (cd/coffdecobj-text obj) (cd/coffpdatarec-begin r) (cd/coffpdatarec-end r) (dec/MODE-DIRECT)) nil) nil)))
+         (ip (fi "_process")) (ii (fi "_process_interleaved")) (ir (fi "_ring_push_n")) (ie (fi "_prefault")) (io (fi "_position")) (is (fi "_param_set"))
+         (put (lambda ((ins (list dec/DecInsn)) (lo i64) (xs (list i64))) -> str
+                (let ((w (over-insns ins lo xs))) (if (fx< (car w) 0) "" (patch-bytes bs (fx+ tx (car w)) (cdr w))))))
+         ;; One byte `delta` bytes into instruction `k`
+         (at1 (lambda ((ins (list dec/DecInsn)) (k i64) (delta i64) (b i64)) -> str
+                (if (or (fx< k 0) (fx>= k (len ins))) "" (patch-bytes bs (fx+ tx (fx+ (dec/decinsn-off (nth k ins)) delta)) (byte-str b 1)))))
+         (pr (lambda ((xs (list i64))) -> str (put ip 29 xs))) (rg (lambda ((xs (list i64))) -> str (put ir 12 xs)))
+         (test-reg (lambda ((r i64)) -> i64 (find-idx-ins ip 0 (lambda ((i dec/DecInsn)) -> bool
+                     (and (fx= (dec/decinsn-op i) (dec/OP-TEST)) (fx= (dec/decinsn-dst i) r) (fx= (dec/decinsn-src1 i) r))))))
+         (rt (find-idx-ins ip 0 (op-pred (dec/OP-RET)))) (exits "Win64 FP exit missing xmm6..15/vzeroupper/MXCSR/GPR restore"))
+    (and (fx> (len ip) 60) (fx> (len ii) 60) (fx> (len ir) 40) (fx> (len ie) 14) (fx> (len io) 14) (fx> (len is) 30) (fx> rt 21)
+      (null (au/audit-x64-coff p (pr (list 144))))
+      (bool-cases (lambda ((mut str) (why str)) -> bool (neg-coff p mut why))
+        ((patch-u32-le bs (fx+ tx (fx+ (dec/decinsn-off (nth 1 ip)) 3)) 4096) "invalid Win64 frame size 4096")
+        ;; The largest aligned frame below the 224 bytes that the saves of an FP entry fill
+        ((patch-u32-le bs (fx+ tx (fx+ (dec/decinsn-off (nth 1 ip)) 3)) 208) "invalid Win64 frame size 208")
+        ((at1 ip 3 2 68) "missing Win64 GPR callee-save") ((at1 ip 9 3 124) "missing Win64 128-bit xmm6..15 save")
+        ((at1 ip (fx- rt 21) 3 124) exits) ((put ip (fx- rt 11) (list 72 133 219)) exits)
+        ((at1 ip (fx- rt 10) 5 48) exits) ((at1 ip (fx- rt 3) 2 116) exits) ((at1 ip (fx- rt 2) 3 16) exits)
+        ((at1 ip 23 1 133) "invalid Win64 MXCSR setup") ((at1 ip 21 2 193) "invalid Win64 MXCSR setup")
+        ((pr (list 197 248 174 84 36 56)) "forbidden mid-body vldmxcsr")
+        ((put ie 9 (list 197 248 119)) "forbidden FP/VEX in non-FP entry")
+        ((pr (list 72 141 4 36)) "forbidden lea [rsp]") ((pr (list 137 132 36 0 16 0 0)) "OOB stack access")
+        ((pr (list 137 68 36 56)) "write into protected Win64 save slot [rsp+56]")
+        ((pr (list 72 137 195)) "forbidden mid-body rbx modification") ((pr (list 80)) "mid-body push")
+        ((pr (list 88)) "mid-body pop") ((pr (list 72 137 196)) "forbidden mid-body rsp modification") ((pr (list 72 137 224)) "forbidden rsp/rbp register leak")
+        ((pr (list 137 69 248)) "forbidden [rbp] stack access") ((pr (list 137 68 140 64)) "forbidden SIB [rsp]")
+        ((at1 is 27 3 192) "Win64 _param_set must read arg2 from xmm2")
+        ((put io 9 (list 137 2)) "exactly one 4-byte store to [rdx+0]") ((put io 9 (list 137 66 4)) "illegal/OOB store in Win64 _position")
+        ((put io 9 (list 72 137 194)) "Win64 _position overwrites arg rdx")
+        ((put ie 9 (list 137 1)) "forbidden non-stack store in _prefault")
+        ((at1 ir 9 2 211) "bad Win64 arg binding in _ring_push_n")
+        ((at1 ip 26 2 204) "missing Win64 ABI arg bind rbx/r12/r13/r14")
+        ((pr (list 73 137 196)) "mid-body write to ABI base reg 12")
+        ((at1 ip (op-idx ip 29 (dec/OP-CMP) 14 128) 3 129) "missing frames <= max_frames guard before I/O")
+        ((put ip (test-reg 12) (list 72 133 219)) "missing host in NULL guard before I/O")
+        ((put ip (test-reg 13) (list 72 133 219)) "missing host out NULL guard before I/O")
+        ((pr (list 233 1 0 0 0 72 133 219)) "branch target off-boundary")
+        ((pr (append (list 233) (str-to-bytes (le32 (fx- (dec/decinsn-off (nth 9 ip)) (fx+ (dec/decinsn-off (nth 29 ip)) 5))) 0 4 nil)))
+         "branch target enters Win64 prologue/MXCSR setup")
+        ((put ii 29 (list 73 139 4 36)) "_process_interleaved must not load planar ptrs")
+        ((pr (list 247 249)) "idiv missing dominating forward zero/INT32_MIN guards")
+        ((pr (list 15 138 0 0 0 0)) "vucomis* parity branch EFLAGS clobbered")
+        ((pr (list 131 193 1 15 135 0 0 0 0)) "comparison branch EFLAGS clobbered")
+        ((pr (list 233 251 255 255 255)) "non-advancing loop back-edge") ((pr (self-jumps 48 nil)) "exceeds IR loop bound")
+        ((rg (list 137 3)) "forbidden header store") ((rg (list 137 132 139 8 1 0 0)) "forbidden indexed SIB [rbx] store")
+        ((rg (list 137 131 0 0 0 1)) "out-of-slab [rbx] store")
+        ((rg (list 72 141 139 8 1 0 0 137 129 0 0 16 0)) "out-of-bounds slab-pointer store")
+        ;; `lea rcx, [rbx+264]; L: mov [rcx], eax; mov rcx, rax; add edx, 1; cmp edx, 2; jb L`
+        ((rg (list 72 141 139 8 1 0 0 137 1 72 137 193 131 194 1 131 250 2 15 130 239 255 255 255)) "loop back-edge clobbers slab-pointer provenance")
+        ((rg (list 72 141 3)) "forbidden header/oob lea [rbx]") ((rg (list 137 0)) "unauthorized base-reg store")))))
+
+;; Run the per-rule tables over one emitted object of each kind.
+(def- t-auditor-rules () -> bool
+  (let ((p (kw1/w1-gain-mix t)))
+    (and (with-elf (ex64/emit-x64-elf p) (lambda ((bs str) (obj od/DecObj)) -> bool
+           (and (t-rules-elf-object p bs obj) (t-rules-elf-bodies p bs obj))))
+         (t-rules-elf-constants)
+         (with-elf (ex64/emit-x64-dispatcher-elf p) (lambda ((bs str) (obj od/DecObj)) -> bool (t-rules-c11 p bs obj)))
+         (must-ok (ex64/emit-x64-coff p) (lambda ((bs str)) -> bool
+           (must-ok (cd/decode-x64-coff bs) (lambda ((obj cd/CoffDecObj)) -> bool
+             (and (t-rules-coff-object p bs obj) (t-rules-coff-bodies p bs obj)))))))))
+
 ;; Entry point: returns 0 on full pass, or bitmask of failed suites.
 (def main () -> i64
   (let ((r0 (if (t-positive-audits) 0 1))
@@ -1230,5 +1646,6 @@
         (r14 (if (t-x64-obj-dec-bomb-guards) 0 16384))
         (r15 (if (t-x64-audit-linear-guards) 0 32768))
         (r16 (if (t-x64-nonproc-be-cap) 0 65536))
-        (r17 (if (t-coff-syms-past-text) 0 131072)))
-    (fxor r0 (fxor r1 (fxor r2 (fxor r3 (fxor r4 (fxor r5 (fxor r6 (fxor r7 (fxor r8 (fxor r9 (fxor r10 (fxor r11 (fxor r12 (fxor r13 (fxor r14 (fxor r15 (fxor r16 r17)))))))))))))))))))
+        (r17 (if (t-coff-syms-past-text) 0 131072))
+        (r18 (if (t-auditor-rules) 0 262144)))
+    (fxor r0 (fxor r1 (fxor r2 (fxor r3 (fxor r4 (fxor r5 (fxor r6 (fxor r7 (fxor r8 (fxor r9 (fxor r10 (fxor r11 (fxor r12 (fxor r13 (fxor r14 (fxor r15 (fxor r16 (fxor r17 r18))))))))))))))))))))
