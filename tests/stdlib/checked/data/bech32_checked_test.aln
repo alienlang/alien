@@ -1,0 +1,870 @@
+;;; Tests for lib/checked_data_mods/bech32_checked.aln (--caps none --strict-types --fail-on-opt-fallback):
+;;; - the BIP-173 and BIP-350 test vectors, valid and invalid, for plain text and for SegWit addresses
+;;; - every error code with its exact absolute offset, at zero and nonzero `start`, over a dirty meta buffer
+;;; - a declarative reference (smallest offset over separate rules, checksum and bit conversion from lib/bech32.aln)
+;;;   against the scanner: every byte value at every position of two addresses, and 6,000 random and mutated texts
+;;; - bad caller arguments up to the i64 limits, unusable flags, short meta buffers, and a negative size or position
+;;;   reported before any other error
+;;; - exact fit, one byte short, canaries and untouched output for the decoders and the encoders
+;;; - encoder parity with lib/bech32.aln, round trips, bytes written for long texts, every message, and an
+;;;   allocation probe that also passes the i64 limits to the size functions and checks
+(import bech32_checked :as k)
+(import bech32 :as b32)
+(import crypto :as c)
+(import result :as res)
+
+;; ============================================================================
+;; Helpers
+;; ============================================================================
+
+;; Fail loudly unless `got` equals `want`.
+(def- eq! ((name str) (got i64) (want i64)) -> i64
+  (if (= got want) 0 (error (cat "FAIL " name ": got=" (str got) " want=" (str want)))))
+
+;; Fail loudly unless `ok` holds.
+(def- ok! ((name str) (ok bool)) -> i64
+  (if ok 0 (error (cat "FAIL " name))))
+
+;; Fail loudly unless the strings are equal.
+(def- str! ((name str) (got str) (want str)) -> i64
+  (if (equal got want) 0 (error (cat "FAIL " name ": got=" (c/hex-encode got) " want=" (c/hex-encode want)))))
+
+;; Copy the bytes of `s` from index `i` to `out`.
+(def- put-str ((out !u8-vec) (s str) (i i64)) -> !u8-vec
+  (if (fx>= i (len s)) out (put-str (u8-vec-set out i (byte s i)) s (fx+ i 1))))
+
+;; Bytes of `s` as a fresh vector.
+(def- vec-of ((s str)) -> !u8-vec
+  (put-str (u8-vec-make (len s) 0) s 0))
+
+;; `v[i..n)` as a string.
+(def- str-loop ((v &u8-vec) (i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str sb) (str-loop v (fx+ i 1) n (strbuf-push-byte! sb (u8-vec-ref v i)))))
+
+;; The whole vector as a string.
+(def- str-of ((v &u8-vec)) -> str
+  (str-loop v 0 (u8-vec-len v) (strbuf-new (u8-vec-len v))))
+
+;; Append `n` copies of byte `b`.
+(def- fill-loop ((n i64) (b i64) (sb !strbuf)) -> str
+  (if (fx<= n 0) (strbuf-to-str sb) (fill-loop (fx- n 1) b (strbuf-push-byte! sb b))))
+
+;; `n` copies of byte `b`.
+(def- rep ((n i64) (b i64)) -> str
+  (fill-loop n b (strbuf-new n)))
+
+;; `n` canary bytes (170).
+(def- pad ((n i64)) -> str
+  (rep n 170))
+
+;; Byte `b` as a one-byte string.
+(def- chr ((b i64)) -> str
+  (rep 1 b))
+
+;; Bytes of the hex text `s`.
+(def- unhex ((s str)) -> str
+  (res/result-unwrap-or (c/hex-decode s) "bad hex in test"))
+
+;; A meta buffer full of junk, so a slot that is not rewritten shows up.
+(def- dirty () -> !i64-vec
+  (i64-vec-make 10 7777))
+
+;; Check slots `i..` of `m` against `want`.
+(def- slots-loop ((name str) (m &i64-vec) (i i64) (want (list i64))) -> i64
+  (if (null want) (eq! (cat name " slot count") i 10)
+    (progn (eq! (cat name " slot " (str i)) (i64-vec-ref m i) (car want)) (slots-loop name m (fx+ i 1) (cdr want)))))
+
+;; Check that `m` reports `rc` at `off` and that slots 0..7 all hold -1.
+(def- failed! ((name str) (m &i64-vec) (rc i64) (off i64)) -> i64
+  (progn (eq! (cat name " rc") (i64-vec-ref m 8) rc)
+         (slots-loop name m 0 (list -1 -1 -1 -1 -1 -1 -1 -1 rc off))
+         (eq! (cat name " meta-rc") (k/bech32-meta-rc m) rc)))
+
+;; Expect error `rc` at text offset `off` through every entry point, and no output. Around the text there are a `1`
+;; per byte of `pre` and a valid data character with another `1`, so a scan outside the span gives another answer.
+(def- bad-at ((name str) (text str) (flags i64) (cap i64) (rc i64) (off i64) (pre i64)) -> i64
+  (let* ((v (vec-of (cat (rep pre 49) text "q1"))) (end (fx+ pre (len text)))
+         ((m !i64-vec) (k/bech32-validate-into v pre end flags cap (dirty))))
+    (progn
+      (failed! name m rc (fx+ pre off))
+      (eq! (cat name " validate") (k/bech32-validate v pre end flags cap) rc)
+      (ok! (cat name " valid?") (not (k/bech32-valid? v pre end flags cap)))
+      (eq! (cat name " size") (k/bech32-decode-bytes-size v pre end flags cap) rc)
+      ;; The text error is reported even when nothing would fit.
+      (eq! (cat name " bytes check") (k/bech32-decode-bytes-check 0 1 v pre end flags cap) rc)
+      (eq! (cat name " 5bit check") (k/bech32-decode-5bit-check 0 1 v pre end flags cap) rc)
+      (str! (cat name " bytes") (str-of (k/bech32-decode-bytes-into (vec-of (pad 99)) 2 v pre end flags cap)) (pad 99))
+      (str! (cat name " 5bit") (str-of (k/bech32-decode-5bit-into (vec-of (pad 99)) 2 v pre end flags cap)) (pad 99)))))
+
+;; `bad-at` at three start offsets.
+(def- bad! ((name str) (text str) (flags i64) (cap i64) (rc i64) (off i64)) -> i64
+  (progn (bad-at name text flags cap rc off 0) (bad-at (cat name " +1") text flags cap rc off 1)
+         (bad-at (cat name " +6") text flags cap rc off 6)))
+
+;; Decoded text according to lib/bech32.aln, whose checksum and conversion code is separate.
+(def- lib-decode ((s str)) -> (res/Result b32/Bech32Decoded str)
+  (b32/bech32-decode-any-limit s 4096))
+
+;; Payload symbols of a valid text.
+(def- lib-data ((s str)) -> str
+  (match (lib-decode s) ((res/Ok d) (b32/bech32decoded-data d)) ((res/Err e) (error (cat "FAIL lib-data " s ": " e)))))
+
+;; Expect valid `text` with `pre` ones before it: every slot, both decoders with an exact fit, with room to spare and
+;; one byte short. `hl` is the HRP length, `ver` slot 6, `raw` the held bytes, or "no bytes" when the padding is not strict.
+(def- good-at ((name str) (text str) (flags i64) (cap i64) (hl i64) (variant i64) (upper i64) (ver i64)
+               (raw str) (pre i64)) -> i64
+  (let* ((v (vec-of (cat (rep pre 49) text "q1"))) (end (fx+ pre (len text))) (d (fx+ (fx+ pre hl) 1))
+         (n5 (fx- (fx- (len text) hl) 7)) (strict (not (equal raw "no bytes"))) (n (if strict (len raw) -1)) (syms (lib-data text))
+         ((m !i64-vec) (k/bech32-validate-into v pre end flags cap (dirty))))
+    (progn
+      (eq! (cat name " rc") (i64-vec-ref m 8) 0)
+      (slots-loop name m 0 (list pre (fx- d 1) d n5 variant upper ver n 0 -1))
+      (eq! (cat name " meta-rc") (k/bech32-meta-rc m) 0)
+      (eq! (cat name " validate") (k/bech32-validate v pre end flags cap) 0)
+      (ok! (cat name " valid?") (k/bech32-valid? v pre end flags cap))
+      (eq! (cat name " 5bit check") (k/bech32-decode-5bit-check (fx+ pre n5) pre v pre end flags cap) n5)
+      (eq! (cat name " 5bit check short") (k/bech32-decode-5bit-check (fx+ pre n5) (fx+ pre 1) v pre end flags cap) -17)
+      (str! (cat name " 5bit exact") (str-of (k/bech32-decode-5bit-into (vec-of (pad (fx+ pre n5))) pre v pre end flags cap))
+            (cat (pad pre) syms))
+      (str! (cat name " 5bit roomy") (str-of (k/bech32-decode-5bit-into (vec-of (pad (fx+ (fx+ pre n5) 3))) pre v pre end flags cap))
+            (cat (pad pre) syms (pad 3)))
+      (str! (cat name " 5bit short") (str-of (k/bech32-decode-5bit-into (vec-of (pad (fx+ pre n5))) (fx+ pre 1) v pre end flags cap))
+            (pad (fx+ pre n5)))
+      (eq! (cat name " size") (k/bech32-decode-bytes-size v pre end flags cap) (if strict n -15))
+      (if strict
+        (progn
+          (eq! (cat name " bytes check") (k/bech32-decode-bytes-check (fx+ pre n) pre v pre end flags cap) n)
+          (eq! (cat name " bytes check short") (k/bech32-decode-bytes-check (fx+ pre n) (fx+ pre 1) v pre end flags cap) -17)
+          (str! (cat name " bytes exact") (str-of (k/bech32-decode-bytes-into (vec-of (pad (fx+ pre n))) pre v pre end flags cap))
+                (cat (pad pre) raw))
+          (str! (cat name " bytes roomy") (str-of (k/bech32-decode-bytes-into (vec-of (pad (fx+ (fx+ pre n) 3))) pre v pre end flags cap))
+                (cat (pad pre) raw (pad 3)))
+          (str! (cat name " bytes short") (str-of (k/bech32-decode-bytes-into (vec-of (pad (fx+ pre n))) (fx+ pre 1) v pre end flags cap))
+                (pad (fx+ pre n))))
+        (str! (cat name " bytes refused") (str-of (k/bech32-decode-bytes-into (vec-of (pad 99)) 0 v pre end flags cap)) (pad 99))))))
+
+;; `good-at` at two start offsets.
+(def- good! ((name str) (text str) (flags i64) (cap i64) (hl i64) (variant i64) (upper i64) (ver i64) (raw str)) -> i64
+  (progn (good-at name text flags cap hl variant upper ver raw 0) (good-at (cat name " +3") text flags cap hl variant upper ver raw 3)))
+
+;; ============================================================================
+;; BIP-173 and BIP-350 vectors
+;; ============================================================================
+
+;; One valid plain vector: accepted by its own flag and by both, refused as the other variant, and written back.
+(def- plain! ((text str) (hl i64) (variant i64) (upper i64) (raw str)) -> i64
+  (let* ((low (bytes-ascii-downcase text)) (hv (vec-of text)) (dv (vec-of (lib-data text))))
+    (progn
+      (good! text text variant 90 hl variant upper -1 raw)
+      (good! (cat text " any") text 3 90 hl variant upper -1 raw)
+      (bad! (cat text " other") text (fx- 3 variant) 90 -11 (fx- (len text) 6))
+      (str! (cat text " encode")
+            (str-of (k/bech32-encode-5bit-into (vec-of (pad (len text))) 0 hv 0 hl dv 0 (u8-vec-len dv) variant 90)) low))))
+
+;; Valid plain vectors of both BIPs. The "no bytes" row has padding that is not strict, so it holds no byte string.
+(def test-plain-vectors () -> i64
+  (progn
+    (plain! "A12UEL5L" 1 1 1 "") (plain! "a12uel5l" 1 1 0 "")
+    (plain! "an83characterlonghumanreadablepartthatcontainsthenumber1andtheexcludedcharactersbio1tt5tgs" 83 1 0 "")
+    (plain! "abcdef1qpzry9x8gf2tvdw0s3jn54khce6mua7lmqqqxw" 6 1 0 (unhex "00443214c74254b635cf84653a56d7c675be77df"))
+    (plain! "11qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqc8247j" 1 1 0 (rep 51 0))
+    (plain! "split1checkupstagehandshakeupstreamerranterredcaperred2y9e3w" 5 1 0
+            (unhex "c5f38b70305f519bf66d85fb6cf03058f3dde463ecd7918f2dc743918f2d"))
+    (plain! "?1ezyfcl" 1 1 0 "")
+    (plain! "A1LQFN3A" 1 2 1 "") (plain! "a1lqfn3a" 1 2 0 "")
+    (plain! "an83characterlonghumanreadablepartthatcontainsthetheexcludedcharactersbioandnumber11sg7hg6" 83 2 0 "")
+    (plain! "abcdef1l7aum6echk45nj3s0wdvt2fg8x9yrzpqzd3ryx" 6 2 0 (unhex "ffbbcdeb38bdab49ca307b9ac5a928398a418820"))
+    (plain! "11llllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllludsr8" 1 2 0 "no bytes")
+    (plain! "split1checkupstagehandshakeupstreamerranterredcaperredlc445v" 5 2 0
+            (unhex "c5f38b70305f519bf66d85fb6cf03058f3dde463ecd7918f2dc743918f2d"))
+    (plain! "?1v759aa" 1 2 0 "")))
+
+;; Invalid plain vectors of both BIPs, each under both variants.
+(def test-plain-invalid () -> i64
+  (progn
+    (bad! "0x20 hrp" " 1nwldj5" 3 90 -6 0) (bad! "0x7f hrp" (cat (chr 127) "1axkwrx") 3 90 -6 0)
+    (bad! "0x80 hrp" (cat (chr 128) "1eym55h") 3 90 -6 0)
+    (bad! "91 chars" "an84characterslonghumanreadablepartthatcontainsthenumber1andtheexcludedcharactersbio1569pvx" 3 90 -2 90)
+    (bad! "no separator" "pzry9x0s0muk" 3 90 -4 12) (bad! "empty hrp" "1pzry9x0s0muk" 3 90 -5 0)
+    (bad! "data b" "x1b4n0q5v" 3 90 -8 2) (bad! "short checksum" "li1dgmt3" 3 90 -7 8)
+    (bad! "checksum 0xff" (cat "de1lg7wt" (chr 255)) 3 90 -8 8) (bad! "uppercase hrp checksum" "A1G7SGD8" 3 90 -10 2)
+    (bad! "10a06t8" "10a06t8" 3 90 -3 7) (bad! "1qzzfhee" "1qzzfhee" 3 90 -5 0)
+    (bad! "m 0x20 hrp" " 1xj0phk" 3 90 -6 0) (bad! "m 0x7f hrp" (cat (chr 127) "1g6xzxy") 3 90 -6 0)
+    (bad! "m 0x80 hrp" (cat (chr 128) "1vctc34") 3 90 -6 0)
+    (bad! "m 91 chars" "an84characterslonghumanreadablepartthatcontainsthetheexcludedcharactersbioandnumber11d6pts4" 3 90 -2 90)
+    (bad! "m no separator" "qyrz8wqd2c9m" 3 90 -4 12) (bad! "m empty hrp" "1qyrz8wqd2c9m" 3 90 -5 0)
+    (bad! "m data b" "y1b0jsk6g" 3 90 -8 2) (bad! "m data i" "lt1igcx5c0" 3 90 -8 3)
+    (bad! "m short checksum" "in1muywd" 3 90 -7 8) (bad! "m checksum i" "mm1crxm3i" 3 90 -8 8)
+    (bad! "m checksum o" "au1s5cgom" 3 90 -8 7) (bad! "m uppercase hrp checksum" "M1VUXWEZ" 3 90 -10 2)
+    (bad! "16plkw9" "16plkw9" 3 90 -3 7) (bad! "1p2gdwpf" "1p2gdwpf" 3 90 -5 0)))
+
+;; One valid address: the program comes back, and version and program encode to the same text in lowercase.
+(def- segwit! ((text str) (ver i64) (prog str)) -> i64
+  (let* ((raw (unhex prog)) (upper (if (equal text (bytes-ascii-downcase text)) 0 1)) (v (vec-of (cat "x" raw "x")))
+         (n (len raw)) (variant (if (fx= ver 0) 1 2)) (exact (fx+ (len text) 2)))
+    (progn
+      (good! text text 19 90 2 variant upper ver raw)
+      (good! (cat text " own flag") text (fx+ 16 variant) 90 2 variant upper ver raw)
+      (bad! (cat text " other flag") text (fx- 19 variant) 90 -11 (fx- (len text) 6))
+      (eq! (cat text " enc check") (k/bech32-encode-segwit-check exact 2 (vec-of text) 0 2 ver v 1 (fx+ n 1) 19 90) (len text))
+      (str! (cat text " enc") (str-of (k/bech32-encode-segwit-into (vec-of (pad exact)) 2 (vec-of text) 0 2 ver v 1 (fx+ n 1) 19 90))
+            (cat (pad 2) (bytes-ascii-downcase text)))
+      (eq! (cat text " enc short") (k/bech32-encode-segwit-check exact 3 (vec-of text) 0 2 ver v 1 (fx+ n 1) 19 90) -17)
+      (str! (cat text " enc short") (str-of (k/bech32-encode-segwit-into (vec-of (pad exact)) 3 (vec-of text) 0 2 ver v 1 (fx+ n 1) 19 90))
+            (pad exact)))))
+
+;; Valid SegWit addresses of BIP-350, which include the version 0 ones of BIP-173.
+(def test-segwit-vectors () -> i64
+  (let ((p20 "751e76e8199196d454941c45d1b3a323f1433bd6") (x "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798"))
+    (progn
+      (segwit! "BC1QW508D6QEJXTDG4Y5R3ZARVARY0C5XW7KV8F3T4" 0 p20) (segwit! "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4" 0 p20)
+      (segwit! "tb1qrp33g0q5c5txsp9arysrx4k6zdkfs4nce4xj0gdcccefvpysxf3q0sl5k7" 0
+               "1863143c14c5166804bd19203356da136c985678cd4d27a1b8c6329604903262")
+      (segwit! "bc1pw508d6qejxtdg4y5r3zarvary0c5xw7kw508d6qejxtdg4y5r3zarvary0c5xw7kt5nd6y" 1 (cat p20 p20))
+      (segwit! "BC1SW50QGDZ25J" 16 "751e") (segwit! "bc1zw508d6qejxtdg4y5r3zarvaryvaxxpcs" 2 "751e76e8199196d454941c45d1b3a323")
+      (segwit! "tb1qqqqqp399et2xygdj5xreqhjjvcmzhxw4aywxecjdzew6hylgvsesrxh6hy" 0
+               "000000c4a5cad46221b2a187905e5266362b99d5e91c6ce24d165dab93e86433")
+      (segwit! "tb1pqqqqp399et2xygdj5xreqhjjvcmzhxw4aywxecjdzew6hylgvsesf3hn0c" 1
+               "000000c4a5cad46221b2a187905e5266362b99d5e91c6ce24d165dab93e86433")
+      (segwit! "bc1p0xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vqzk5jj0" 1 x))))
+
+;; Invalid SegWit addresses of both BIPs, with the versions 1 and up that BIP-173 used to accept as Bech32.
+(def test-segwit-invalid () -> i64
+  (progn
+    ;; BIP-173 and BIP-350 refuse these two for their HRP, which this module leaves to the caller.
+    (good! "tc v0" "tc1qw508d6qejxtdg4y5r3zarvary0c5xw7kg3g4ty" 19 90 2 1 0 0 (unhex "751e76e8199196d454941c45d1b3a323f1433bd6"))
+    (good! "tc v1" "tc1p0xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vq5zuyut" 19 90 2 2 0 1
+           (unhex "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798"))
+    (bad! "wrong checksum" "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t5" 19 90 -10 36)
+    (bad! "v17 bech32" "BC13W508D6QEJXTDG4Y5R3ZARVARY0C5XW7KN40WF2" 19 90 -13 3)
+    (bad! "v17 bech32m" "BC130XLXVLHEMJA6C4DQV22UAPCTQUPFHLXM9H8Z3K2E72Q4K9HCZ7VQ7ZWS8R" 19 90 -13 3)
+    (bad! "empty data" "bc1gmk9yu" 19 90 -13 3)
+    (bad! "v1 bech32" "bc1p0xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vqh2y7hd" 19 90 -14 3)
+    (bad! "v2 bech32" "tb1z0xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vqglt7rf" 19 90 -14 3)
+    (bad! "v16 bech32" "BC1S0XLXVLHEMJA6C4DQV22UAPCTQUPFHLXM9H8Z3K2E72Q4K9HCZ7VQ54WELL" 19 90 -14 3)
+    (bad! "v0 bech32m" "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kemeawh" 19 90 -14 3)
+    (bad! "v0 32 bech32m" "tb1q0xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vq24jc47" 19 90 -14 3)
+    (bad! "old v1" "bc1pw508d6qejxtdg4y5r3zarvary0c5xw7kw508d6qejxtdg4y5r3zarvary0c5xw7k7grplx" 19 90 -14 3)
+    (bad! "old v16" "BC1SW50QA3JX3S" 19 90 -14 3) (bad! "old v2" "bc1zw508d6qejxtdg4y5r3zarvaryvg6kdaj" 19 90 -14 3)
+    (bad! "old v3, 1 byte" "bc1rw5uspcuh" 19 90 -14 3)
+    (bad! "old v2, zero padding" "bc1zw508d6qejxtdg4y5r3zarvaryvqyzf3du" 19 90 -14 3)
+    (bad! "old v15, 41 bytes" "bc10w508d6qejxtdg4y5r3zarvary0c5xw7kw508d6qejxtdg4y5r3zarvary0c5xw7kw5rljs90" 19 90 -14 3)
+    (bad! "checksum o" "bc1p38j9r5y49hruaue7wxjce0updqjuyyx0kh56v8s25huc6995vvpql3jow4" 19 90 -8 59)
+    (bad! "v1, 1 byte" "bc1pw5dgrnzv" 19 90 -16 6)
+    (bad! "v1, 41 bytes" "bc1p0xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7v8n0nx0muaewav253zgeav" 19 90 -16 70)
+    (bad! "v0, 16 bytes" "BC1QR508D6QEJXTDG4Y5R3ZARVARYV98GJ9P" 19 90 -16 30)
+    (bad! "mixed v0" "tb1qrp33g0q5c5txsp9arysrx4k6zdkfs4nce4xj0gdcccefvpysxf3q0sL5k7" 19 90 -9 58)
+    (bad! "mixed v1" "tb1p0xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vq47Zagq" 19 90 -9 58)
+    (bad! "zero padding" "bc1p0xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7v07qwwzcrf" 19 90 -15 57)
+    (bad! "nonzero padding v0" "tb1qrp33g0q5c5txsp9arysrx4k6zdkfs4nce4xj0gdcccefvpysxf3pjxtptv" 19 90 -15 55)
+    (bad! "nonzero padding v1" "tb1p0xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vpggkg4j" 19 90 -15 55)))
+
+;; ============================================================================
+;; Rules, limits and priorities
+;; ============================================================================
+
+;; Text for `hrp` and symbols `data` from lib/bech32.aln.
+(def- lib-text ((hrp str) (data str) (variant i64)) -> str
+  (match (if (fx= variant 1) (b32/bech32-encode-limit hrp data 4096) (b32/bech32m-encode-limit hrp data 4096))
+    ((res/Ok s) s) ((res/Err e) (error (cat "FAIL lib-text " hrp ": " e)))))
+
+;; Length limits, letter case, HRP edges, and which failure wins.
+(def test-rules () -> i64
+  (let* ((q83 (lib-text "a" (rep 83 0) 1)) (q82 (sub q83 0 90)) (h83 (lib-text (rep 83 97) (rep 9 3) 2)) (h84 (cat "a" h83))
+         (n100 (lib-text "abc" (rep 90 9) 2)))
+    (progn
+      (eq! "q83 length" (len q83) 91) (eq! "n100 length" (len n100) 100)
+      ;; -2: any flag but ALLOW-LONG leaves the limit at 90 or below, and `max-len` can only lower it.
+      (bad! "91" q83 1 90 -2 90) (bad! "91, max 91" q83 1 91 -2 90) (bad! "91, max huge" q83 11 1152921504606846975 -2 90)
+      (good! "91 long" q83 5 91 1 1 0 -1 "no bytes") (bad! "91 long, max 90" q83 5 90 -2 90)
+      (bad! "100 long, max 99" n100 6 99 -2 99)
+      (good! "100 long" n100 6 1152921504606846975 3 2 0 -1 "no bytes") (bad! "90, max 89" q82 1 89 -2 89)
+      (bad! "90 cut" q82 1 90 -10 84)
+      (good! "8, max 8" "a12uel5l" 1 8 1 1 0 -1 "") (bad! "9, max 8" "a1qqqqqqq" 1 8 -2 8)
+      (good! "long, max 8" "a12uel5l" 5 8 1 1 0 -1 "")
+      ;; The length is judged before any byte, so nothing else in a long text matters.
+      (bad! "long, bad byte" (cat (chr 0) q83) 1 90 -2 90) (bad! "long, valid" h83 3 90 -2 90)
+      (bad! "long, mixed, refused" (cat "Aa" q83) 9 90 -2 90) (bad! "long, no separator" (rep 91 32) 3 90 -2 90)
+      ;; -3
+      (bad! "empty" "" 3 90 -3 0) (bad! "7" "a1qqqqq" 3 90 -3 7) (bad! "7, bad bytes" (rep 7 0) 3 90 -3 7)
+      ;; -5 at the 84th byte, but an earlier bad byte wins, and without a separator there is no HRP to measure.
+      (good! "hrp 83" h83 6 99 83 2 0 -1 "no bytes") (bad! "hrp 84" h84 7 100 -5 83)
+      (bad! "hrp 84, bad 84th" (cat (rep 83 97) " " (sub h83 83 99)) 7 200 -5 83)
+      (bad! "hrp 84, bad 83rd" (cat (rep 82 97) " a" (sub h83 83 99)) 7 200 -6 82)
+      (bad! "no separator, 100" (rep 100 97) 7 100 -4 100)
+      (bad! "no separator, byte 90 bad" (cat (rep 90 97) " " (rep 9 97)) 7 100 -6 90)
+      ;; -4, -7, -8 and the last separator
+      (bad! "separator last" "abcdefg1" 3 90 -7 8) (bad! "five data" "abc1qqqqq" 3 90 -7 9)
+      (bad! "five data, bad" "abc1qqbqq" 3 90 -8 6)
+      (good! "two separators" (lib-text "a1b1" (rep 8 1) 1) 1 90 4 1 0 -1 (unhex "0842108421"))
+      ;; Text without any letter still has its separator and checksum checked.
+      (bad! "no letter, checksum" "?1000000" 3 90 -10 2) (bad! "no letter, no separator" "00000000" 3 90 -4 8)
+      (bad! "data 0x7f" (cat "a1" (chr 127) "qqqqqqq") 3 90 -8 2)
+      (good! "hrp !~" (lib-text "!~" "" 2) 2 90 2 2 0 -1 "") (bad! "hrp 0" (cat "a" (chr 0) "1qqqqqq") 3 90 -6 1)
+      ;; -9 and -12
+      (bad! "mixed hrp" "Aa12uel5l" 3 90 -9 1) (bad! "hrp upper, data lower" "A12uel5l" 3 90 -9 3)
+      (bad! "hrp lower, data upper" "a12UEL5L" 3 90 -9 3)
+      (bad! "last mixed" "A12UEL5l" 3 90 -9 7) (bad! "digits, then mixed" "2212uEl5l" 3 90 -9 5)
+      (bad! "lowercase only" "A12UEL5L" 9 90 -12 0) (bad! "lowercase only, data" "2212UEL5L" 9 90 -12 4)
+      (good! "lowercase ok" "a12uel5l" 9 90 1 1 0 -1 "")
+      (bad! "lowercase only, mixed" "a12uEl5l" 9 90 -12 4) (bad! "lowercase only, uppercase data" "?1EZYFCL" 9 90 -12 2)
+      (good! "uppercase data" "?1EZYFCL" 1 90 1 1 1 -1 "") (bad! "bad data B before mixed" "a1Bqqqqqq" 11 90 -8 2)
+      ;; Bytes left to right, then the checksum, the variant, and the SegWit rules last.
+      (bad! "bad hrp, then data" (cat (chr 127) "1bqqqqqqq") 3 90 -6 0) (bad! "mixed, then data" "aA1bqqqqqq" 3 90 -9 1)
+      (bad! "data, then mixed" "a1bqqqqqQ" 3 90 -8 2) (bad! "data, then short" "a1b2345" 3 90 -3 7)
+      (bad! "variant before segwit" "bc1gmk9yu" 18 90 -11 3)
+      (bad! "checksum before segwit" "bc1gmk9yq" 19 90 -10 3)
+      (bad! "version before variant" (lib-text "bc" (cat (chr 17) (rep 3 0)) 1) 19 90 -13 3))))
+
+;; Address with version `ver` and `n` symbols after it, the last one `last`, checksummed for `variant`.
+(def- made ((ver i64) (n i64) (last i64) (variant i64)) -> str
+  (lib-text "bc" (cat (chr ver) (rep (fx- n 1) 0) (chr last)) variant))
+
+;; Every witness version, program length and padding edge.
+(def test-segwit-edges () -> i64
+  (progn
+    (bad! "v0 as 2" (made 0 32 0 2) 19 90 -14 3) (good! "v0 20" (made 0 32 1 1) 19 90 2 1 0 0 (cat (rep 19 0) (chr 1)))
+    (bad! "v0 19" (made 0 31 0 1) 19 90 -16 35) (bad! "v0 21" (made 0 34 0 1) 19 90 -16 38) (bad! "v0 2" (made 0 4 0 1) 19 90 -16 8)
+    (bad! "v0 31" (made 0 50 0 1) 19 90 -16 54) (good! "v0 32" (made 0 52 16 1) 19 90 2 1 0 0 (cat (rep 31 0) (chr 1)))
+    (bad! "v0 33" (made 0 53 0 1) 19 90 -16 57) (bad! "v0 40" (made 0 64 0 1) 19 90 -16 68)
+    (good! "v1 2" (made 1 4 16 2) 19 90 2 2 0 1 (cat (chr 0) (chr 1)))
+    (good! "v16 40" (made 16 64 31 2) 19 90 2 2 0 16 (cat (rep 39 0) (chr 31)))
+    (bad! "v16 41" (made 16 66 0 2) 19 90 -16 70) (bad! "v17 40" (made 17 64 0 2) 19 90 -13 3)
+    (bad! "v31 2" (made 31 4 0 1) 19 90 -13 3)
+    (bad! "v1 0" (lib-text "bc" (chr 1) 2) 19 90 -16 4) (bad! "v1 1" (made 1 2 0 2) 19 90 -16 6)
+    ;; 1, 3 and 6 symbols leave 5, 7 and 6 bits; the other counts leave 0..4, all of which must be zero.
+    (bad! "extra 5" (made 1 1 0 2) 19 90 -15 4) (bad! "extra 7" (made 1 3 0 2) 19 90 -15 6)
+    (bad! "extra 6" (made 1 6 0 2) 19 90 -15 9)
+    (bad! "pad 1 of 4" (made 1 4 1 2) 19 90 -15 7) (bad! "pad 8 of 4" (made 1 4 8 2) 19 90 -15 7)
+    (bad! "pad 1 of 1" (made 1 5 1 2) 19 90 -15 8)
+    (good! "pad 0 of 1" (made 1 5 2 2) 19 90 2 2 0 1 (cat (rep 2 0) (chr 1))) (bad! "pad 4 of 3" (made 1 7 4 2) 19 90 -15 10)
+    (good! "pad 0 of 3" (made 1 7 8 2) 19 90 2 2 0 1 (cat (rep 3 0) (chr 1))) (bad! "pad 2 of 2" (made 1 10 2 2) 19 90 -15 13)
+    (good! "pad 0 of 2" (made 1 10 4 2) 19 90 2 2 0 1 (cat (rep 5 0) (chr 1)))
+    (good! "pad 0 of 0" (made 1 8 1 2) 19 90 2 2 0 1 (cat (rep 4 0) (chr 1)))
+    ;; Padding is reported before the program length, and long programs are caught under ALLOW-LONG as well.
+    (bad! "padding, then length" (made 0 4 1 1) 19 90 -15 7) (bad! "long v1" (made 1 160 0 2) 23 1000 -16 164)
+    ;; Without REQUIRE-SEGWIT the same texts are fine and only the byte decoder minds the padding.
+    (good! "plain extra" (made 1 2 0 2) 3 90 2 2 0 -1 "no bytes") (good! "plain, v0 as 2" (made 0 7 0 2) 3 90 2 2 0 -1 (rep 5 0))
+    (good! "plain, one symbol" (lib-text "bc" (chr 0) 1) 3 90 2 1 0 -1 "no bytes")))
+
+;; ============================================================================
+;; Reference
+;; ============================================================================
+
+;; Index of the last `1` in `s`, or -1, by a forward walk.
+(def- ref-sep ((s str) (i i64) (at i64)) -> i64
+  (if (fx>= i (len s)) at (ref-sep s (fx+ i 1) (if (= (byte s i) 49) i at))))
+
+;; Letter case of byte `b`: 1 lowercase, 2 uppercase, 0 neither.
+(def- ref-case ((b i64)) -> i64
+  (cond ((and (>= b 97) (<= b 122)) 1) ((and (>= b 65) (<= b 90)) 2) (t 0)))
+
+;; Letter case of the first letter of `s` from index `i`, or 0.
+(def- first-case ((s str) (i i64)) -> i64
+  (cond ((fx>= i (len s)) 0) ((fx> (ref-case (byte s i)) 0) (ref-case (byte s i))) (t (first-case s (fx+ i 1)))))
+
+;; True iff the byte at `i` breaks rule `rule`: 6 HRP range, 8 data alphabet, 12 LOWERCASE-ONLY, 13 mixed case.
+(def- breaks? ((s str) (i i64) (rule i64) (sep i64) (flags i64) (first i64)) -> bool
+  (let ((b (byte s i)))
+    (case rule
+      (6 (and (or (fx< sep 0) (fx< i sep)) (or (<= b 32) (>= b 127))))
+      (8 (and (fx>= sep 0) (fx> i sep) (fx< (string-find "qpzry9x8gf2tvdw0s3jn54khce6mua7l" (bytes-ascii-downcase (chr b)) 0) 0)))
+      (12 (and (fx>= (fxand flags 8) 8) (fx= (ref-case b) 2)))
+      (else (fx= (fx+ (ref-case b) first) 3)))))
+
+;; `offset * 100 + rule` for the first byte from `i` that breaks `rule`, or a large number.
+(def- first-break ((s str) (i i64) (rule i64) (sep i64) (flags i64) (first i64)) -> i64
+  (cond ((fx>= i (len s)) 1000000)
+        ((breaks? s i rule sep flags first) (fx+ (fx* i 100) rule))
+        (t (first-break s (fx+ i 1) rule sep flags first))))
+
+;; The smaller number.
+(def- least ((a i64) (b i64)) -> i64
+  (if (fx< a b) a b))
+
+;; `offset * 100 + n` for error code `-n` of `s` by the rules on lengths and bytes, or a large number.
+(def- ref-bytes ((s str) (flags i64) (cap i64)) -> i64
+  (let* ((n (len s)) (limit (if (fx>= (fxand flags 4) 4) cap (least cap 90))) (sep (ref-sep s 0 -1)) (first (first-case s 0)))
+    (cond
+      ((fx> n limit) (fx+ (fx* limit 100) 2))
+      ((fx< n 8) (fx+ (fx* n 100) 3))
+      (t
+       (let* ((hrp (cond ((fx= sep 0) 5) ((fx> sep 83) 8305) (t 1000000)))
+              (end (cond ((fx< sep 0) (fx+ (fx* n 100) 4)) ((fx< (fx- n sep) 7) (fx+ (fx* n 100) 7)) (t 1000000)))
+              (bytes (least (first-break s 0 6 sep flags first) (first-break s 0 8 sep flags first)))
+              (cases (least (first-break s 0 12 sep flags first) (first-break s 0 13 sep flags first)))
+              (r (least (least hrp end) (least bytes cases))))
+         (if (fx= (mod r 100) 13) (fx- r 4) r))))))
+
+;; The same for the SegWit rules on the payload `data`, using the bit converter of lib/bech32.aln.
+(def- ref-segwit ((data str) (n i64) (sep i64) (variant i64)) -> i64
+  (let ((d (fx+ (fx* (fx+ sep 1) 100) 13)))
+    (cond
+      ((or (fx= (len data) 0) (fx> (byte data 0) 16)) d)
+      ((not (eq (fx= (byte data 0) 0) (fx= variant 1))) (fx+ d 1))
+      (t
+       (match (b32/bech32-convert-bits (sub data 1 (len data)) 5 8 nil)
+         ((res/Err _e) (fx+ (fx* (fx- n 7) 100) 15))
+         ((res/Ok raw)
+          (if (or (fx= (len raw) 20) (fx= (len raw) 32) (and (fx> (byte data 0) 0) (fx>= (len raw) 2) (fx<= (len raw) 40)))
+            1000000 (fx+ (fx* (fx- n 6) 100) 16))))))))
+
+;; Check a text that the reference accepts: slots, decoders, and encoding what was decoded.
+(def- agree-valid ((s str) (d b32/Bech32Decoded) (flags i64) (cap i64)) -> i64
+  (let* ((hrp (b32/bech32decoded-hrp d)) (data (b32/bech32decoded-data d)) (hl (len hrp)) (sw (fx>= flags 16))
+         (variant (if (eq (b32/bech32decoded-encoding d) 'bech32) 1 2)) (own (fx+ variant (fxand flags 4)))
+         (raw (res/result-unwrap-or (b32/bech32-convert-bits (if sw (sub data 1 (len data)) data) 5 8 nil) "no bytes"))
+         (ver (if sw (byte data 0) -1)) (hv (vec-of s)) (dv (vec-of data)) (rv (vec-of raw)))
+    (progn
+      (good-at s s flags cap hl variant (if (fx= (first-case s 0) 2) 1 0) ver raw 2)
+      (str! (cat s " again") (str-of (k/bech32-encode-5bit-into (vec-of (pad (len s))) 0 hv 0 hl dv 0 (len data) own cap)) (bytes-ascii-downcase s))
+      (cond
+        ((equal raw "no bytes") 0)
+        (sw (str! (cat s " segwit again") (str-of (k/bech32-encode-segwit-into (vec-of (pad (len s))) 0 hv 0 hl ver rv 0 (len raw) flags cap))
+                  (bytes-ascii-downcase s)))
+        (t (str! (cat s " bytes again") (str-of (k/bech32-encode-bytes-into (vec-of (pad (len s))) 0 hv 0 hl rv 0 (len raw) own cap))
+                 (bytes-ascii-downcase s)))))))
+
+;; Compare one text with the reference.
+(def- agree ((s str) (flags i64) (cap i64)) -> i64
+  (let* ((n (len s)) (r (ref-bytes s flags cap)) (name (cat "ref " (c/hex-encode s) " flags " (str flags) " cap " (str cap))))
+    (if (fx< r 1000000)
+      (bad-at name s flags cap (fx- 0 (mod r 100)) (/ r 100) 2)
+      (match (b32/bech32-decode-any-limit s cap)
+        ((res/Err e) (progn (str! (cat name " lib error") e "bech32: invalid checksum") (bad-at name s flags cap -10 (fx- n 6) 2)))
+        ((res/Ok d)
+         (let* ((variant (if (eq (b32/bech32decoded-encoding d) 'bech32) 1 2))
+                (w (if (fx>= flags 16) (ref-segwit (b32/bech32decoded-data d) n (ref-sep s 0 -1) variant) 1000000)))
+           (cond ((fx= (fxand flags variant) 0) (bad-at name s flags cap -11 (fx- n 6) 2))
+                 ((fx< w 1000000) (bad-at name s flags cap (fx- 0 (mod w 100)) (/ w 100) 2))
+                 (t (agree-valid s d flags cap)))))))))
+
+;; `s` with the byte at `i` replaced by `with`.
+(def- swap-at ((s str) (i i64) (with str)) -> str
+  (cat (sub s 0 i) with (sub s (fx+ i 1) (len s))))
+
+;; Every byte value at every position of `s`.
+(def- every-byte ((s str) (i i64) (b i64) (flags i64)) -> i64
+  (cond ((fx>= i (len s)) 0)
+        ((fx>= b 256) (every-byte s (fx+ i 1) 0 flags))
+        (t (progn (agree (swap-at s i (chr b)) flags 90) (every-byte s i (fx+ b 1) flags)))))
+
+;; Next state of a 31-bit linear congruential generator.
+(def- next ((x i64)) -> i64
+  (mod (+ (* x 1103515245) 12345) 2147483648))
+
+;; `x` reduced to `0..n-1` without its weak low bits.
+(def- pick ((x i64) (n i64)) -> i64
+  (mod (/ x 1024) n))
+
+;; `n` random bytes in `lo..lo+span-1`.
+(def- random-bytes ((x i64) (n i64) (lo i64) (span i64) (sb !strbuf)) -> str
+  (if (fx<= n 0) (strbuf-to-str sb) (random-bytes (next x) (fx- n 1) lo span (strbuf-push-byte! sb (fx+ lo (pick x span))))))
+
+;; One random edit of a nonempty `s`: replace, insert, delete, double, flip a letter case, or cut.
+(def- edit ((s str) (x i64)) -> str
+  (let* ((n (len s)) (i (pick x n)) (x1 (next x)) (b (chr (pick x1 256))) (kind (pick (next x1) 8)))
+    (case kind
+      (0 (swap-at s i b)) (1 (cat (sub s 0 i) b (sub s i n))) (2 (swap-at s i "")) (3 (cat (sub s 0 i) "1" (sub s i n)))
+      (4 (swap-at s i (chr (fxxor (byte s i) 32)))) (5 (sub s 0 i)) (6 (swap-at s i "q")) (else (cat s (sub s i n))))))
+
+;; `n` random texts: valid ones, often SegWit-shaped, in either case and with up to two edits, under random flags.
+(def- random-loop ((n i64) (x i64)) -> i64
+  (if (fx<= n 0) 0
+    (let* ((x1 (next x)) (x2 (next x1)) (x3 (next x2)) (x4 (next x3)) (x5 (next x4)) (x6 (next x5))
+           (variant (fx+ 1 (pick x1 2))) (sw (fx< (pick x2 3) 2))
+           (hrp (bytes-ascii-downcase (random-bytes x3 (fx+ 1 (pick x2 (if (fx= (pick x4 9) 0) 83 9))) 33 94 (strbuf-new 83))))
+           (raw (random-bytes x4 (fx+ 1 (pick x5 44)) 0 256 (strbuf-new 50)))
+           (bits (res/result-unwrap-or (b32/bech32-convert-bits (sub raw 0 (if (fx= (pick x6 4) 0) (least 20 (len raw)) (len raw))) 8 5 t) ""))
+           (data (if sw (cat (chr (pick x6 19)) bits) (random-bytes x5 (pick x6 70) 0 32 (strbuf-new 70))))
+           (good (lib-text (if sw "tb" hrp) data (if (and sw (fx> (pick x3 8) 0)) (if (fx= (pick x6 19) 0) 1 2) variant)))
+           (cased (if (fx= (pick x1 5) 0) (bytes-ascii-upcase good) good))
+           (edits (pick x2 4))
+           (s (cond ((fx= edits 0) (edit cased x5)) ((fx= edits 1) (edit (cat (edit cased x5) "q") x6)) (t cased)))
+           (flags (fx+ (fx+ (fx+ 1 (pick x3 3)) (fx* 4 (pick x4 4))) (if (fx< (pick x5 5) 3) 16 0)))
+           (cap (case (pick x6 5) (0 (fx+ 8 (pick x1 100))) (1 200) (else 90))))
+      (progn (agree s flags cap) (random-loop (fx- n 1) (next (+ x6 n)))))))
+
+;; Single-byte changes of a version 0 and an uppercase version 16 address, then random texts.
+(def test-reference () -> i64
+  (progn
+    (every-byte "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4" 0 0 19)
+    (every-byte "BC1SW50QGDZ25J" 0 0 19)
+    (random-loop 6000 20260350)))
+
+;; ============================================================================
+;; Caller arguments and metadata
+;; ============================================================================
+
+;; Expect -1 with offset -1 and no output from every entry point that reads text, for one bad argument.
+(def- args! ((name str) (start i64) (end i64) (flags i64) (cap i64)) -> i64
+  (let* ((v (vec-of "a12uel5l")) (d (vec-of (rep 8 0))) ((m !i64-vec) (k/bech32-validate-into v start end flags cap (dirty))))
+    (progn
+      (failed! name m -1 -1)
+      (eq! (cat name " validate") (k/bech32-validate v start end flags cap) -1)
+      (ok! (cat name " valid?") (not (k/bech32-valid? v start end flags cap)))
+      (eq! (cat name " size") (k/bech32-decode-bytes-size v start end flags cap) -1)
+      (eq! (cat name " 5bit check") (k/bech32-decode-5bit-check 0 0 v start end flags cap) -1)
+      (eq! (cat name " bytes check") (k/bech32-decode-bytes-check 0 0 v start end flags cap) -1)
+      (str! (cat name " 5bit") (str-of (k/bech32-decode-5bit-into (vec-of (pad 40)) 0 v start end flags cap)) (pad 40))
+      (str! (cat name " bytes") (str-of (k/bech32-decode-bytes-into (vec-of (pad 40)) 0 v start end flags cap)) (pad 40))
+      ;; The same span is bad as an HRP and as a payload.
+      (eq! (cat name " enc hrp") (k/bech32-encode-5bit-check 0 0 v start end d 0 8 flags cap) -1)
+      (eq! (cat name " enc payload") (k/bech32-encode-5bit-check 0 0 v 0 1 d start end flags cap) -1)
+      (eq! (cat name " enc bytes hrp") (k/bech32-encode-bytes-check 0 0 v start end d 0 8 flags cap) -1)
+      (eq! (cat name " enc bytes payload") (k/bech32-encode-bytes-check 0 0 v 0 1 d start end flags cap) -1)
+      (eq! (cat name " enc segwit hrp") (k/bech32-encode-segwit-check 0 0 v start end 1 d 0 8 flags cap) -1)
+      (eq! (cat name " enc segwit payload") (k/bech32-encode-segwit-check 0 0 v 0 1 1 d start end flags cap) -1)
+      (str! (cat name " enc") (str-of (k/bech32-encode-5bit-into (vec-of (pad 40)) 0 v 0 1 d start end flags cap)) (pad 40))
+      (str! (cat name " enc bytes") (str-of (k/bech32-encode-bytes-into (vec-of (pad 40)) 0 v 0 1 d start end flags cap)) (pad 40))
+      (str! (cat name " enc segwit") (str-of (k/bech32-encode-segwit-into (vec-of (pad 40)) 0 v 0 1 1 d start end flags cap)) (pad 40)))))
+
+;; Expect `rc` from every check at `wp` in a buffer of `n` bytes, and no output for the `n` that exist.
+(def- room! ((name str) (n i64) (wp i64) (rc i64)) -> i64
+  (let ((v (vec-of "bc1sw50qgdz25j")) (d (vec-of (rep 8 0))) (size (if (and (fx>= n 0) (fx<= n 99)) n 0)))
+    (progn
+      (eq! (cat name " 5bit") (k/bech32-decode-5bit-check n wp v 0 14 2 90) rc)
+      (eq! (cat name " bytes") (k/bech32-decode-bytes-check n wp v 0 14 18 90) rc)
+      (eq! (cat name " enc") (k/bech32-encode-5bit-check n wp v 0 2 d 0 8 2 90) rc)
+      (eq! (cat name " enc bytes") (k/bech32-encode-bytes-check n wp v 0 2 d 0 8 2 90) rc)
+      (eq! (cat name " enc segwit") (k/bech32-encode-segwit-check n wp v 0 2 1 d 0 8 2 90) rc)
+      (str! (cat name " 5bit into") (str-of (k/bech32-decode-5bit-into (vec-of (pad size)) wp v 0 14 2 90)) (pad size))
+      (str! (cat name " bytes into") (str-of (k/bech32-decode-bytes-into (vec-of (pad size)) wp v 0 14 18 90)) (pad size))
+      (str! (cat name " enc into") (str-of (k/bech32-encode-5bit-into (vec-of (pad size)) wp v 0 2 d 0 8 2 90)) (pad size))
+      (str! (cat name " enc bytes into") (str-of (k/bech32-encode-bytes-into (vec-of (pad size)) wp v 0 2 d 0 8 2 90)) (pad size))
+      (str! (cat name " enc segwit into") (str-of (k/bech32-encode-segwit-into (vec-of (pad size)) wp v 0 2 1 d 0 8 2 90)) (pad size)))))
+
+;; Slots `i..` of a short buffer still hold 5.
+(def- short-slots ((m &i64-vec) (i i64)) -> i64
+  (if (fx>= i (i64-vec-len m)) 0 (progn (eq! "short slot" (i64-vec-ref m i) 5) (short-slots m (fx+ i 1)))))
+
+;; Meta buffers of 0..9 slots are refused and left alone, for valid text, bad text and bad arguments.
+(def- short-meta ((n i64)) -> i64
+  (if (fx>= n 10) 0
+    (let* ((v (vec-of "a12uel5lq")) ((m1 !i64-vec) (k/bech32-validate-into v 0 8 1 90 (i64-vec-make n 5)))
+           ((m !i64-vec) (k/bech32-validate-into v 0 99 1 90 (k/bech32-validate-into v 0 9 1 90 m1))))
+      (progn (eq! "short rc" (k/bech32-meta-rc m) -1) (eq! "short len" (i64-vec-len m) n) (short-slots m 0)
+             (eq! "short zero rc" (k/bech32-meta-rc (i64-vec-make n 0)) -1)
+             (short-meta (fx+ n 1))))))
+
+;; Bad bounds, unusable flags and limits, bad write positions and odd meta buffers, including the i64 extremes.
+(def test-arguments () -> i64
+  (let* ((hi 1152921504606846975) (lo -1152921504606846976)
+         ((big !i64-vec) (k/bech32-validate-into (vec-of "a12uel5l") 0 8 1 90 (i64-vec-make 12 7))))
+    (progn
+      (args! "start -1" -1 8 1 90) (args! "start min" lo 8 1 90) (args! "end 9" 0 9 1 90) (args! "end max" 0 hi 1 90)
+      (args! "end max long" 0 hi 5 hi)
+      (args! "start > end" 5 4 1 90) (args! "past end" 9 9 1 90) (args! "both max" hi hi 1 90) (args! "both min" lo lo 1 90)
+      (args! "end -1" 0 -1 1 90)
+      (args! "no variant" 0 8 0 90) (args! "no variant, rest" 0 8 28 90) (args! "flag 32" 0 8 33 90) (args! "flag 64" 0 8 65 90)
+      (args! "flag -1" 0 8 -1 90) (args! "flags min" 0 8 (+ lo 1) 90) (args! "flags max" 0 8 hi 90)
+      (args! "max-len 7" 0 8 1 7) (args! "max-len 7 long" 0 8 5 7) (args! "max-len -1" 0 8 5 -1) (args! "max-len min" 0 8 1 lo)
+      (room! "wp -1" 40 -1 -1) (room! "wp min" 40 lo -1) (room! "wp 39" 40 39 -17) (room! "wp 41" 40 41 -17)
+      (room! "wp max" 40 hi -17)
+      (room! "len -1" -1 0 -1) (room! "len min" lo hi -1) (room! "len 0" 0 0 -17)
+      (eq! "empty fits at end" (k/bech32-decode-bytes-check 4 4 (vec-of "a12uel5l") 0 8 1 90) 0)
+      (eq! "empty past end" (k/bech32-decode-bytes-check 4 5 (vec-of "a12uel5l") 0 8 1 90) -17)
+      (eq! "flags" (+ (+ (k/FLAG-ALLOW-BECH32) (* 10 (k/FLAG-ALLOW-BECH32M))) (+ (* 100 (k/FLAG-ALLOW-LONG))
+                      (+ (* 1000 (k/FLAG-LOWERCASE-ONLY)) (* 10000 (k/FLAG-REQUIRE-SEGWIT))))) 168421)
+      (eq! "constants" (+ (+ (k/VARIANT-BECH32) (* 10 (k/VARIANT-BECH32M))) (+ (* 100 (k/CASE-LOWER)) (+ (* 1000 (k/CASE-UPPER))
+                          (* 10000 (k/BECH32-MAX-LEN))))) 901021)
+      (eq! "long meta rc" (k/bech32-meta-rc big) 0) (eq! "long meta slot 10" (i64-vec-ref big 10) 7)
+      (failed! "fresh meta" (k/bech32-meta-new) -1 -1) (eq! "fresh meta len" (i64-vec-len (k/bech32-meta-new)) 10)
+      (eq! "junk meta" (k/bech32-meta-rc (dirty)) -1) (eq! "junk negative" (k/bech32-meta-rc (i64-vec-make 10 -17)) -1)
+      (eq! "lowest code" (k/bech32-meta-rc (i64-vec-make 10 -16)) -16)
+      ;; Words outside the 61-bit i64 range, and their neighbors inside it.
+      (eq! "meta 2^63-1" (k/bech32-meta-rc (i64-vec-make 10 9223372036854775807)) -1)
+      (eq! "meta -2^63" (k/bech32-meta-rc (i64-vec-make 10 -9223372036854775808)) -1)
+      (eq! "meta 2^60" (k/bech32-meta-rc (i64-vec-make 10 1152921504606846976)) -1)
+      (eq! "meta -2^60-1" (k/bech32-meta-rc (i64-vec-make 10 -1152921504606846977)) -1)
+      (eq! "meta hi" (k/bech32-meta-rc (i64-vec-make 10 hi)) -1) (eq! "meta lo" (k/bech32-meta-rc (i64-vec-make 10 lo)) -1)
+      (short-meta 0))))
+
+;; Expect -1 from every check for a buffer of `n` bytes and `wp`, one of them negative, over input that is also bad.
+(def- first! ((name str) (n i64) (wp i64)) -> i64
+  (let ((v (vec-of "a12uel5m")) (h (vec-of "b ")) (bc (vec-of "bc")) (d (vec-of (rep 8 0))))
+    (progn
+      (eq! (cat name " 5bit") (k/bech32-decode-5bit-check n wp v 0 8 1 90) -1)
+      (eq! (cat name " bytes") (k/bech32-decode-bytes-check n wp v 0 8 1 90) -1)
+      (eq! (cat name " enc") (k/bech32-encode-5bit-check n wp h 0 2 d 0 8 1 90) -1)
+      (eq! (cat name " enc bytes") (k/bech32-encode-bytes-check n wp h 0 2 d 0 8 1 90) -1)
+      (eq! (cat name " enc segwit") (k/bech32-encode-segwit-check n wp bc 0 2 17 d 0 8 19 90) -1)
+      (eq! (cat name " enc segwit hrp") (k/bech32-encode-segwit-check n wp h 0 2 1 d 0 8 19 90) -1))))
+
+;; A negative size or position wins over every other error; the same input with room reports its own error.
+(def test-dest-first () -> i64
+  (let ((lo -1152921504606846976) (v (vec-of "a12uel5m")) (h (vec-of "b ")) (d (vec-of (rep 8 0))))
+    (progn
+      (first! "size -1" -1 0) (first! "size min" lo 0) (first! "wp -1" 40 -1) (first! "wp min" 40 lo) (first! "both -1" -1 -1)
+      (eq! "room 5bit" (k/bech32-decode-5bit-check 40 0 v 0 8 1 90) -10)
+      (eq! "room bytes" (k/bech32-decode-bytes-check 40 0 v 0 8 1 90) -10)
+      (eq! "room enc" (k/bech32-encode-5bit-check 40 0 h 0 2 d 0 8 1 90) -6)
+      (eq! "room enc bytes" (k/bech32-encode-bytes-check 40 0 h 0 2 d 0 8 1 90) -6)
+      (eq! "room enc segwit" (k/bech32-encode-segwit-check 40 0 (vec-of "bc") 0 2 17 d 0 8 19 90) -13))))
+
+;; Single calls at the edges of a buffer or limit: extra meta slots, long texts, an HRP inside its buffer.
+(def test-single-calls () -> i64
+  (let* ((lo -1152921504606846976) (a (vec-of "a12uel5l")) (long (cat "a1" (rep 193 113) "a0404c")) (two (vec-of (rep 2 0)))
+         (addr (lib-text "bc" (cat (chr 1) (rep 4 0)) 2))
+         ((m1 !i64-vec) (k/bech32-validate-into (vec-of "a12uel5m") 0 8 1 90 (i64-vec-make 11 7)))
+         ((m2 !i64-vec) (k/bech32-validate-into a lo 8 1 90 (i64-vec-make 11 7))))
+    (progn
+      (eq! "11 slots rc" (k/bech32-meta-rc m1) -10) (eq! "11 slots, slot 10" (i64-vec-ref m1 10) 7)
+      (eq! "11 slots bad start" (k/bech32-meta-rc m2) -1) (eq! "11 slots bad start, slot 10" (i64-vec-ref m2 10) 7)
+      (eq! "positive meta" (k/bech32-meta-rc (i64-vec-make 10 1)) -1)
+      ;; The address encoder does not need REQUIRE-SEGWIT.
+      (eq! "address length" (len addr) 14)
+      (str! "address, flags 2" (str-of (k/bech32-encode-segwit-into (vec-of (pad 16)) 1 (vec-of "bc") 0 2 1 two 0 2 2 90))
+            (cat (pad 1) addr (pad 1)))
+      (str! "address, sliced hrp" (str-of (k/bech32-encode-segwit-into (vec-of (pad 14)) 0 (vec-of "xbcx") 1 3 1 two 0 2 2 90)) addr)
+      (str! "address prefix" (sub addr 0 3) "bc1")
+      (eq! "201 long check" (k/bech32-decode-5bit-check 195 1 (vec-of long) 0 201 6 201) 193)
+      (str! "201 long" (str-of (k/bech32-decode-5bit-into (vec-of (pad 195)) 1 (vec-of long) 0 201 6 201)) (cat (pad 1) (rep 193 0) (pad 1)))
+      (eq! "nothing to write, past end" (k/bech32-decode-bytes-check 4 6 a 0 8 1 90) -17))))
+
+;; One buffer across success, late refusal, success with other values, a SegWit refusal, and an argument error.
+(def test-reuse () -> i64
+  (let* ((v (vec-of "xBC1SW50QGDZ25Ja1lqfn3abc1gmk9yu"))
+         ((m1 !i64-vec) (k/bech32-validate-into v 1 15 19 90 (dirty)))
+         (_1 (slots-loop "reuse 1" m1 0 (list 1 3 4 5 2 1 16 2 0 -1)))
+         ((m2 !i64-vec) (k/bech32-validate-into v 1 16 3 90 m1))
+         (_2 (failed! "reuse 2" m2 -9 15))
+         ((m3 !i64-vec) (k/bech32-validate-into v 15 23 2 90 m2))
+         (_3 (slots-loop "reuse 3" m3 0 (list 15 16 17 0 2 0 -1 0 0 -1)))
+         ((m4 !i64-vec) (k/bech32-validate-into v 23 32 19 90 m3))
+         (_4 (failed! "reuse 4" m4 -13 26))
+         ((m5 !i64-vec) (k/bech32-validate-into v 23 32 3 90 m4))
+         (_5 (slots-loop "reuse 5" m5 0 (list 23 25 26 0 1 0 -1 0 0 -1)))
+         ((m6 !i64-vec) (k/bech32-validate-into v 23 33 3 90 m5)))
+    (failed! "reuse 6" m6 -1 -1)))
+
+;; ============================================================================
+;; Encoders
+;; ============================================================================
+
+;; Expect `rc` and no output from the encoder for symbols, bytes or an address (`ver` -9 symbols, -8 bytes).
+(def- enc-bad ((name str) (hrp str) (ver i64) (data str) (flags i64) (cap i64) (rc i64)) -> i64
+  (let* ((h (vec-of (cat "q" hrp "Q"))) (he (fx+ 1 (len hrp))) (d (vec-of (cat (chr 99) data (chr 99)))) (de (fx+ 1 (len data))))
+    (cond
+      ((fx= ver -9)
+       (progn (eq! name (k/bech32-encode-5bit-check 0 1 h 1 he d 1 de flags cap) rc)
+              (str! name (str-of (k/bech32-encode-5bit-into (vec-of (pad 300)) 1 h 1 he d 1 de flags cap)) (pad 300))))
+      ((fx= ver -8)
+       (progn (eq! name (k/bech32-encode-bytes-check 0 1 h 1 he d 1 de flags cap) rc)
+              (str! name (str-of (k/bech32-encode-bytes-into (vec-of (pad 300)) 1 h 1 he d 1 de flags cap)) (pad 300))))
+      (t
+       (progn (eq! name (k/bech32-encode-segwit-check 0 1 h 1 he ver d 1 de flags cap) rc)
+              (str! name (str-of (k/bech32-encode-segwit-into (vec-of (pad 300)) 1 h 1 he ver d 1 de flags cap)) (pad 300)))))))
+
+;; Refusals of the symbol and byte encoders alike.
+(def- enc-both ((name str) (hrp str) (data str) (flags i64) (cap i64) (rc i64)) -> i64
+  (progn (enc-bad (cat name " 5bit") hrp -9 data flags cap rc) (enc-bad (cat name " bytes") hrp -8 data flags cap rc)))
+
+;; Sizes, refusals and the order in which they are reported.
+(def test-encoder-errors () -> i64
+  (let ((hi 1152921504606846975) (lo -1152921504606846976) (z (rep 20 0)))
+    (progn
+      (eq! "count 0" (k/bech32-5bit-count 0) 0) (eq! "count 1" (k/bech32-5bit-count 1) 2) (eq! "count 5" (k/bech32-5bit-count 5) 8)
+      (eq! "count 6" (k/bech32-5bit-count 6) 10) (eq! "count 32" (k/bech32-5bit-count 32) 52)
+      (eq! "count -1" (k/bech32-5bit-count -1) -1)
+      (eq! "count min" (k/bech32-5bit-count lo) -1) (eq! "count limit" (k/bech32-5bit-count 144115188075855871) 230584300921369394)
+      (eq! "count over" (k/bech32-5bit-count 144115188075855872) -1) (eq! "count max" (k/bech32-5bit-count hi) -1)
+      (eq! "size" (k/bech32-encoded-size 2 33 1 90) 42) (eq! "size least" (k/bech32-encoded-size 1 0 2 8) 8)
+      (eq! "size 90" (k/bech32-encoded-size 83 0 1 90) 90) (eq! "size 91" (k/bech32-encoded-size 83 1 1 91) -2)
+      (eq! "size 91 long" (k/bech32-encoded-size 83 1 5 91) 91)
+      (eq! "size low cap" (k/bech32-encoded-size 2 33 3 41) -2) (eq! "size no hrp" (k/bech32-encoded-size 0 3 3 90) -5)
+      (eq! "size hrp 84" (k/bech32-encoded-size 84 0 3 90) -2) (eq! "size hrp 84 long" (k/bech32-encoded-size 84 0 7 91) -5)
+      (eq! "size hrp -1" (k/bech32-encoded-size -1 0 3 90) -1) (eq! "size n -1" (k/bech32-encoded-size 1 -1 3 90) -1)
+      (eq! "size n max" (k/bech32-encoded-size 1 hi 7 hi) -2) (eq! "size both max" (k/bech32-encoded-size hi hi 7 hi) -2)
+      (eq! "size at max" (k/bech32-encoded-size 1 (- hi 8) 7 hi) hi) (eq! "size no variant" (k/bech32-encoded-size 1 1 4 90) -1)
+      (eq! "size max-len 7" (k/bech32-encoded-size 1 0 1 7) -1)
+      ;; One variant only, and no SegWit rules, outside the address encoder.
+      (enc-both "both variants" "a" "" 3 90 -1) (enc-both "segwit flag" "a" "" 17 90 -1) (enc-both "no variant" "a" "" 8 90 -1)
+      (enc-both "empty hrp" "" "" 1 90 -5) (enc-both "hrp 84" (rep 84 97) "" 5 200 -5)
+      (enc-both "hrp 84 short" (rep 84 97) "" 1 90 -2)
+      (enc-both "hrp space" "a " "" 1 90 -6) (enc-both "hrp 0x7f" (cat (chr 127) "a") "" 1 90 -6)
+      (enc-both "hrp 0xff" (chr 255) "" 2 90 -6)
+      (enc-both "hrp mixed" "aB" "" 1 90 -9) (enc-both "hrp mixed, lowercase" "Ab" "" 9 90 -9)
+      (enc-both "hrp first fault" "aB " "" 1 90 -9)
+      (enc-both "length first" "" (rep 90 99) 1 90 -2) (enc-both "low cap" "ab" (rep 8 1) 1 16 -2)
+      (enc-bad "symbol 32" "a" -9 (cat (chr 31) (chr 32)) 1 90 -8) (enc-bad "symbol 255" "a" -9 (cat (chr 255) (chr 0)) 1 90 -8)
+      (enc-bad "hrp, then symbol" "a " -9 (chr 32) 1 90 -6)
+      (enc-bad "50 bytes" "ab" -8 (rep 51 0) 1 90 -2) (enc-bad "bytes, exact cap" "ab" -8 (rep 5 0) 1 16 -2)
+      ;; Addresses
+      (enc-bad "v -1" "bc" -1 z 19 90 -13) (enc-bad "v 17" "bc" 17 z 19 90 -13) (enc-bad "v min" "bc" lo z 19 90 -13)
+      (enc-bad "v max" "bc" hi z 19 90 -13)
+      (enc-bad "v0 as 2" "bc" 0 z 18 90 -11) (enc-bad "v1 as 1" "bc" 1 z 17 90 -11) (enc-bad "v0 19" "bc" 0 (rep 19 0) 19 90 -16)
+      (enc-bad "v0 33" "bc" 0 (rep 33 0) 19 90 -16) (enc-bad "v0 40" "bc" 0 (rep 40 0) 19 90 -16)
+      (enc-bad "v1 1" "bc" 1 "a" 19 90 -16) (enc-bad "v1 0" "bc" 1 "" 19 90 -16)
+      (enc-bad "v16 41" "bc" 16 (rep 41 0) 19 90 -16) (enc-bad "v0 empty hrp" "" 0 z 19 90 -5)
+      (enc-bad "v0 mixed hrp" "bC" 0 z 19 90 -9)
+      (enc-bad "v0 hrp byte, bad version" "b " 17 z 19 90 -6) (enc-bad "v0 length" "bc" 0 z 19 41 -2)
+      (enc-bad "v1 long" (rep 20 97) 1 (rep 40 0) 19 90 -2)
+      (enc-bad "version, then variant" "bc" 17 z 17 90 -13) (enc-bad "variant, then program" "bc" 1 "a" 17 90 -11)
+      (enc-bad "v1 no variant" "bc" 1 z 16 90 -1))))
+
+;; Symbols and bytes for `hrp` against lib/bech32.aln at `wp` 5, with canaries, an exact fit and one byte short.
+(def- enc-parity ((hrp str) (data str) (raw str) (variant i64) (x i64)) -> i64
+  (let* ((text (lib-text hrp data variant)) (n (len text)) (exact (fx+ n 5)) (hl (len hrp)) (flags (fx+ variant (fx* 4 (fx+ 1 (pick x 2)))))
+         (cap (if (fx= (fxand flags 4) 4) n 90)) (long (if (fx> n 90) (fxor flags 4) flags)) (lim (if (fx> n 90) n cap))
+         (upper (fx= (pick x 7) 0)) (h (vec-of (cat "~" (if upper (bytes-ascii-upcase hrp) hrp) "~")))
+         (d (vec-of (cat "z" data "z"))) (de (fx+ 1 (len data)))
+         (r (vec-of (cat "z" raw))) (re (fx+ 1 (len raw)))
+         (rtext (match (if (fx= variant 1) (b32/bech32-encode-bytes hrp raw) (b32/bech32m-encode-bytes hrp raw)) ((res/Ok s) s) ((res/Err _e) "")))
+         (rn (len rtext)))
+    (progn
+      (eq! "parity size" (k/bech32-encoded-size hl (len data) long lim) n)
+      (eq! "parity check" (k/bech32-encode-5bit-check exact 5 h 1 (fx+ hl 1) d 1 de long lim) n)
+      (str! "parity text" (str-of (k/bech32-encode-5bit-into (vec-of (pad (fx+ exact 2))) 5 h 1 (fx+ hl 1) d 1 de long lim)) (cat (pad 5) text (pad 2)))
+      (str! "parity exact" (str-of (k/bech32-encode-5bit-into (vec-of (pad exact)) 5 h 1 (fx+ hl 1) d 1 de long lim)) (cat (pad 5) text))
+      (eq! "parity short" (k/bech32-encode-5bit-check exact 6 h 1 (fx+ hl 1) d 1 de long lim) -17)
+      (str! "parity short" (str-of (k/bech32-encode-5bit-into (vec-of (pad exact)) 6 h 1 (fx+ hl 1) d 1 de long lim)) (pad exact))
+      (if (fx= rn 0) (eq! "bytes too long" (k/bech32-encode-bytes-check 999 5 h 1 (fx+ hl 1) r 1 re variant 90) -2)
+        (progn
+          (eq! "bytes check" (k/bech32-encode-bytes-check (fx+ rn 5) 5 h 1 (fx+ hl 1) r 1 re variant 90) rn)
+          (str! "bytes text" (str-of (k/bech32-encode-bytes-into (vec-of (pad (fx+ rn 7))) 5 h 1 (fx+ hl 1) r 1 re variant 90)) (cat (pad 5) rtext (pad 2)))
+          (eq! "bytes short" (k/bech32-encode-bytes-check (fx+ rn 5) 6 h 1 (fx+ hl 1) r 1 re variant 90) -17)
+          (str! "bytes short" (str-of (k/bech32-encode-bytes-into (vec-of (pad (fx+ rn 5))) 6 h 1 (fx+ hl 1) r 1 re variant 90)) (pad (fx+ rn 5)))))
+      (agree rtext (fx+ 1 (pick x 2)) 90))))
+
+;; `n` random encodings with payloads of 0..99 symbols and 0..59 bytes.
+(def- parity-loop ((n i64) (x i64)) -> i64
+  (if (fx<= n 0) 0
+    (let* ((x1 (next x)) (x2 (next x1)) (x3 (next x2))
+           (hrp (bytes-ascii-downcase (random-bytes x1 (fx+ 1 (mod n 83)) 33 94 (strbuf-new 83)))))
+      (progn (enc-parity hrp (random-bytes x2 (mod n 100) 0 32 (strbuf-new 100)) (random-bytes x3 (mod n 60) 0 256 (strbuf-new 60)) (fx+ 1 (pick x3 2)) x2)
+             (parity-loop (fx- n 1) (next (+ x3 n)))))))
+
+;; Expect a writer to return its canaries around `want`, which has `n` bytes and starts with byte `first`. `exact` is an
+;; output of `n` bytes written at 0, and `roomy` one of `n + 5` written at 2.
+(def- wrote! ((name str) (exact &u8-vec) (roomy &u8-vec) (want str) (n i64) (first i64)) -> i64
+  (progn (eq! (cat name " length") (len want) n) (eq! (cat name " byte 0") (u8-vec-ref exact 0) first)
+         (str! (cat name " exact") (str-of exact) want) (str! (cat name " roomy") (str-of roomy) (cat (pad 2) want (pad 3)))))
+
+;; Bytes written for texts over 90 characters, and for a version 0 address under its own flag alone.
+(def test-written-bytes () -> i64
+  (let* ((a (vec-of "a")) (bc (vec-of "bc")) (a30 (vec-of (rep 30 97))) (z (vec-of (rep 75 0))) (nines (vec-of (rep 75 9)))
+         (enc (k/bech32-encode-bytes-into (vec-of (pad 128)) 0 a 0 1 nines 0 75 5 200)))
+    (progn
+      (eq! "long bytes check" (k/bech32-encode-bytes-check 128 0 a 0 1 z 0 75 5 200) 128)
+      (wrote! "long bytes" (k/bech32-encode-bytes-into (vec-of (pad 128)) 0 a 0 1 z 0 75 5 200)
+        (k/bech32-encode-bytes-into (vec-of (pad 133)) 2 a 0 1 z 0 75 5 200) (lib-text "a" (rep 120 0) 1) 128 97)
+      (eq! "v0 check" (k/bech32-encode-segwit-check 42 0 bc 0 2 0 z 0 20 1 90) 42)
+      (wrote! "v0, flags 1" (k/bech32-encode-segwit-into (vec-of (pad 42)) 0 bc 0 2 0 z 0 20 1 90)
+        (k/bech32-encode-segwit-into (vec-of (pad 47)) 2 bc 0 2 0 z 0 20 1 90) (lib-text "bc" (rep 33 0) 1) 42 98)
+      (eq! "long address check" (k/bech32-encode-segwit-check 120 0 a30 0 30 1 z 0 40 6 120) 102)
+      (wrote! "long address" (k/bech32-encode-segwit-into (vec-of (pad 102)) 0 a30 0 30 1 z 0 40 6 120)
+        (k/bech32-encode-segwit-into (vec-of (pad 107)) 2 a30 0 30 1 z 0 40 6 120)
+        (lib-text (rep 30 97) (cat (chr 1) (rep 64 0)) 2) 102 97)
+      (eq! "long text check" (k/bech32-decode-bytes-check 75 0 enc 0 128 5 200) 75)
+      (wrote! "long text" (k/bech32-decode-bytes-into (vec-of (pad 75)) 0 enc 0 128 5 200)
+        (k/bech32-decode-bytes-into (vec-of (pad 80)) 2 enc 0 128 5 200) (rep 75 9) 75 9))))
+
+;; Random encodings; the alphabet itself is covered by the `abcdef1` vectors.
+(def test-encoder-parity () -> i64
+  (parity-loop 1200 7))
+
+;; Messages for the codes from `rc` down.
+(def- messages ((rc i64) (want (list str))) -> i64
+  (if (null want) rc
+    (progn (str! (cat "message " (str rc)) (k/bech32-err-msg rc) (car want)) (messages (fx- rc 1) (cdr want)))))
+
+;; The whole message table, and what every other code gets.
+(def test-messages () -> i64
+  (progn
+    (eq! "message count"
+      (messages 0
+        (list "ok" "bad bounds, flags, size or metadata buffer" "text too long" "text too short" "no separator" "bad HRP length"
+              "bad HRP byte" "data part shorter than the checksum" "not a data character or 5-bit value" "mixed letter case"
+              "wrong checksum" "checksum variant not allowed" "uppercase letter not allowed" "bad witness version"
+              "wrong checksum variant for the witness version" "bad padding bits" "bad witness program length"
+              "destination too small"))
+      -18)
+    (str! "message -18" (k/bech32-err-msg -18) "unknown bech32_checked error")
+    (str! "message 1" (k/bech32-err-msg 1) "unknown bech32_checked error")))
+
+;; ============================================================================
+;; Allocation
+;; ============================================================================
+
+;; Wrong results among the size functions and checks when a count or a span end is a limit of i64: 0 or 1. The length of
+;; such a span does not fit in an i64, so each call must refuse before it computes one.
+(def- extremes ((good &u8-vec) (raw &u8-vec) (hi i64) (lo i64)) -> i64
+  (if (and (fx= (k/bech32-5bit-count hi) -1) (fx= (k/bech32-5bit-count lo) -1)
+           (fx= (k/bech32-encoded-size hi hi 7 hi) -2) (fx= (k/bech32-encoded-size lo hi 7 hi) -1)
+           (fx= (k/bech32-encoded-size 1 lo 7 hi) -1) (fx= (k/bech32-encoded-size 1 hi 7 lo) -1)
+           (fx= (k/bech32-validate good lo 42 19 90) -1) (fx= (k/bech32-validate good lo hi 23 hi) -1)
+           (not (k/bech32-valid? good 0 lo 19 90))
+           (fx= (k/bech32-decode-bytes-size good lo hi 23 hi) -1)
+           (fx= (k/bech32-decode-5bit-check 33 0 good lo 42 19 90) -1) (fx= (k/bech32-decode-5bit-check hi hi good lo hi 23 hi) -1)
+           (fx= (k/bech32-decode-bytes-check 20 0 good lo 42 19 90) -1) (fx= (k/bech32-decode-bytes-check hi hi good lo hi 23 hi) -1)
+           (fx= (k/bech32-encode-5bit-check 42 0 good 0 2 raw lo 20 1 90) -1)
+           (fx= (k/bech32-encode-5bit-check 42 0 good lo 2 raw 0 20 1 90) -1)
+           (fx= (k/bech32-encode-bytes-check 42 0 good 0 2 raw lo 20 2 90) -1)
+           (fx= (k/bech32-encode-bytes-check 42 0 good lo 2 raw 0 20 2 90) -1)
+           (fx= (k/bech32-encode-segwit-check 42 0 good lo 2 0 raw 0 20 19 90) -1)
+           (fx= (k/bech32-encode-segwit-check 42 0 good 0 2 0 raw lo 20 19 90) -1)
+           ;; Room for 42 bytes at each end of i64.
+           (fx= (k/bech32-encode-segwit-check hi 0 good 0 2 0 raw 0 20 19 90) 42)
+           (fx= (k/bech32-encode-segwit-check 42 hi good 0 2 0 raw 0 20 19 90) -17)
+           (fx= (k/bech32-encode-segwit-check lo hi good 0 2 0 raw 0 20 19 90) -1)
+           (fx= (k/bech32-encode-segwit-check hi lo good 0 2 0 raw 0 20 19 90) -1))
+    0 1))
+
+;; One pass over every entry point with caller-owned buffers, `n` times; returns the number of wrong results. `syms` holds
+;; the 33 payload symbols of `good` after its decoding. `top`, `low` and `over` are foreign meta buffers with 2^63-1,
+;; -2^63 and 2^60 in every slot.
+(def- spin ((n i64) (good &u8-vec) (bad &u8-vec) (raw !u8-vec) (syms !u8-vec) (out !u8-vec) (m !i64-vec)
+            (top &i64-vec) (low &i64-vec) (over &i64-vec) (wrong i64)) -> i64
+  (if (fx<= n 0) wrong
+    (let* (((m1 !i64-vec) (k/bech32-validate-into bad 0 42 19 90 m))
+           (r1 (k/bech32-meta-rc m1))
+           ((m2 !i64-vec) (k/bech32-validate-into good 0 42 19 90 m1))
+           (r2 (k/bech32-meta-rc m2))
+           ((syms1 !u8-vec) (k/bech32-decode-5bit-into syms 0 good 0 42 19 90))
+           (r3 (u8-vec-ref syms1 1))
+           ((raw1 !u8-vec) (k/bech32-decode-bytes-into raw 0 good 0 42 19 90))
+           ((raw2 !u8-vec) (k/bech32-decode-bytes-into raw1 0 bad 0 42 19 90))
+           ((out2 !u8-vec) (k/bech32-encode-segwit-into out 0 good 0 2 0 raw2 0 20 19 90))
+           (r4 (u8-vec-ref out2 41))
+           ((out3 !u8-vec) (k/bech32-encode-bytes-into out2 0 good 0 2 raw2 0 20 2 90))
+           (r5 (u8-vec-ref out3 2))
+           ((out4 !u8-vec) (k/bech32-encode-5bit-into out3 0 good 0 2 raw2 0 0 1 90))
+           (r6 (u8-vec-ref out4 3))
+           ((out5 !u8-vec) (k/bech32-encode-5bit-into out4 0 good 0 2 syms1 0 33 1 90))
+           (ok (and (fx= r1 -10) (fx= r2 0) (fx= r3 14) (fx= r4 52) (fx= r5 49) (fx= r6 103) (fx= (u8-vec-ref out5 41) 52)
+                    (fx= (k/bech32-meta-rc top) -1) (fx= (k/bech32-meta-rc low) -1) (fx= (k/bech32-meta-rc over) -1)
+                    (fx= (k/bech32-5bit-count n) (fx/ (fx+ (fx* n 8) 4) 5)) (fx= (k/bech32-encoded-size 2 n 7 99999) (fx+ n 9))
+                    (fx= (len (k/bech32-err-msg r1)) 14)
+                    (fx= (k/bech32-encode-5bit-check 41 0 good 0 2 raw2 0 0 1 90) 9)
+                    (fx= (k/bech32-validate good 0 42 19 90) 0) (k/bech32-valid? good 0 42 19 90)
+                    (fx= (extremes good raw2 1152921504606846975 -1152921504606846976) 0)
+                    (fx= (k/bech32-encode-5bit-check 42 0 good 0 2 syms1 0 33 1 90) 42)
+                    (fx= (k/bech32-decode-bytes-size good 0 42 19 90) 20)
+                    (fx= (k/bech32-decode-bytes-check 20 0 good 0 42 19 90) 20)
+                    (fx= (k/bech32-decode-5bit-check 33 0 good 0 42 19 90) 33)
+                    (fx= (k/bech32-encode-segwit-check 42 0 good 0 2 0 raw2 0 20 19 90) 42))))
+      (spin (fx- n 1) good bad raw2 syms1 out5 m2 top low over (if ok wrong (fx+ wrong 1))))))
+
+;; Allocation probe over `n` passes.
+(def gc-probe ((n i64)) -> i64
+  (spin n (vec-of "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4") (vec-of "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t5")
+        (u8-vec-make 20 0) (u8-vec-make 33 0) (u8-vec-make 42 0) (k/bech32-meta-new)
+        (i64-vec-make 10 9223372036854775807) (i64-vec-make 10 -9223372036854775808) (i64-vec-make 10 1152921504606846976) 0))
+
+;; Setup cost alone, the baseline for `gc-probe-10000`.
+(def gc-probe-0 () -> str
+  (if (fx= (gc-probe 0) 0) "BECH32_GC_OK" "BECH32_GC_BAD"))
+
+;; The same setup plus 10,000 passes; the runner requires exactly the allocation of `gc-probe-0`.
+(def gc-probe-10000 () -> str
+  (if (fx= (gc-probe 10000) 0) "BECH32_GC_OK" "BECH32_GC_BAD"))
+
+;; Run every suite.
+(def main () -> str
+  (progn
+    (test-plain-vectors) (test-plain-invalid) (test-segwit-vectors) (test-segwit-invalid) (test-rules) (test-segwit-edges)
+    (test-arguments) (test-dest-first) (test-single-calls) (test-reuse) (test-encoder-errors) (test-encoder-parity) (test-written-bytes)
+    (test-messages) (test-reference)
+    (eq! "reuse" (gc-probe 100) 0)
+    "BECH32_CHECKED_OK ALL_TESTS_PASSED"))
