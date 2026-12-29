@@ -1,0 +1,67 @@
+;;; Topic checks for the sync power suite.
+
+(module sync_power_cases.basics
+  (import result :as res)
+  (import db.types :as dbt)
+  (import db_mobile.proto :as pr)
+  (import db_mobile.registers :as rg)
+  (import db_mobile.sync :as sy)
+  (import db_mobile.step_state :as ss)
+  (import db_mobile.step_core :as core)
+  (import admq_device_fixtures :as fx)
+  (import sync_power_device :only (new-dev dev-cs with-cs call rep commit ckpt open load-only load-files inspected must row-vals row-text writer session-id next-id end-args refuses ended now-args publish-open))
+  (import sync_power_world :only (World make-world world-x world-why look stop-code placed write start finish equal-roots power-off again world write-args solo-world))
+  (export reported ids-ok opens-ok refused-ok)
+
+  ;; The reported defect, step by step: x is behind the clock of y, syncs, writes a row and gives it out unflushed. It loses
+  ;; its power, writes the row again, and syncs.
+  (def reported ((tid i64)) -> str
+    (let* ((w (make-world (new-dev 11 t 0) (new-dev 12 nil 600000) nil 0 "" 0 tid 1 (map) (map) ""))
+           (r (fx/try-ok* ((w1 (write w nil tid 2 0)) (w2 (start w1 t)) (w3 (finish w2 60))
+                           (w4 (placed w3 t (ckpt (world-x w3)))) (w5 (write w4 t tid 1 0))
+                           (w6 (start w5 t)) (w7 (finish w6 60)) (w8 (again (power-off w7 nil) 0 0))
+                           (w9 (start w8 t)) (w10 (finish w9 60)))
+                (res/Ok (equal-roots (look w10))))))
+      (match r ((res/Ok w11) (world-why w11)) ((res/Err s) (fx/status-msg (stop-code s))))))
+
+  ;; The id of a session is 60 bits of the SHA-256 of the replica id, the log sequence and the log salt (the two numbers below
+  ;; were computed apart from this code; only the second has its top bit set). It is the same for equal ones, and the register
+  ;; store keeps everything else.
+  (def ids-ok () -> bool
+    (let* ((w (world 0 nil)) (r (rep (world-x w))) (a (session-id 11 2 "SALT0002")) (s (sy/sync-start-session r 9 "SALT0009")))
+      (and (fx= a 482466728206492150) (fx= (session-id 11 2 "SALT0001") 751742657665848680)
+           (fx= a (session-id 11 2 "SALT0002")) (not (fx= a (session-id 11 3 "SALT0002"))) (not (fx= a (session-id 11 2 "SALT0003")))
+           (not (fx= a (session-id 12 2 "SALT0002"))) (fx>= a 1) (fx<= a (dbt/DB-U60-MAX)) (not (fx= (sy/syncreplica-replica-id s) (writer (world-x w))))
+           (equal (sy/syncreplica-schema-fp s) (sy/syncreplica-schema-fp r)) (equal (sy/syncreplica-bind s) (sy/syncreplica-bind r))
+           (fx> (rg/hlc-ms (sy/syncreplica-hlc r)) 0) (equal (sy/syncreplica-hlc s) (sy/syncreplica-hlc r))
+           (eq (sy/syncreplica-tables s) (sy/syncreplica-tables r)) (equal (sy/syncreplica-table-ids s) (sy/syncreplica-table-ids r)))))
+
+  ;; Every open for writing has the id of its own new log, also one that leaves that log to its first change. A checkpoint
+  ;; keeps the id.
+  (def opens-ok () -> bool
+    (let* ((d0 (new-dev 11 nil 0)) (d1 (must (ckpt d0))) (d2 (must (open d1))) (d3 (must (load-only d2)))
+           (e (call d3 (pr/OP-OPEN-END) (end-args d3 (pr/MvBool t)))) (d4 (with-cs d3 (fx/reply-cs e)))
+           (d5 (must (publish-open d4 (call d4 (pr/OP-OPEN-END) (end-args d4 (pr/MvInt (fx/FREE))))))))
+      (and (fx= (fx/reply-code e) 0) (equal (fx/r-str e 4) "") (fx= (writer d4) 11) (fx= (writer d1) (writer d0)) (not (fx= (writer d0) 11))
+           (fx= (writer d2) (next-id d1)) (fx= (writer d5) (next-id d2)) (not (fx= (writer d2) (writer d5))))))
+
+  ;; OP-OPEN-END twice, malformed, too early, with a used sequence or a bad salt, or without room changes nothing: while files
+  ;; are missing, while an open is loaded, deferred or waits for its manifest, and on an open database with a write that is
+  ;; staged but not stored. That write is then stored as usual.
+  (def refused-ok () -> bool
+    (let* ((d0 (must (ckpt (new-dev 11 nil 0)))) (i (must (inspected d0 t))) (l (must (load-files i))) (op (pr/OP-OPEN-END))
+           (bad (list (vec) (vec (pr/MvInt 9)) (vec (pr/MvStr "9") (pr/MvBytes "SALT0009")) (vec (pr/MvInt 9) (pr/MvInt 9))))
+           (low (list (vec (pr/MvInt 1) (pr/MvBytes "SALT0009")) (vec (pr/MvInt 9) (pr/MvBytes "SALT")) (vec (pr/MvInt 9) (pr/MvBytes "SALT00009"))))
+           (fits (list (end-args l (pr/MvBool nil)) (end-args l (pr/MvInt (fx/FREE))) (now-args l))) (all (append bad (append low fits)))
+           (room (list (end-args l (pr/MvInt -1)) (end-args l (pr/MvInt 0)))) (wait (ended l (now-args l))) (late (ended l (end-args l (pr/MvBool t))))
+           (w (match (write (solo-world d0 1) t 1 1 0) ((res/Ok x) x) ((res/Err _) (error "write"))))
+           (d (world-x w)) (r (call d (pr/OP-WRITE) (write-args 1 2 "staged" 7)))
+           (s (with-cs d (fx/reply-cs r))) (again (call s op (car fits)))
+           (z (must (commit s (fx/make-reply (fx/reply-cs again) 0 (vec)) (fx/r-int r 0) (fx/r-str r 1) (fx/r-bool r 2)))))
+      (and (refuses i op 0 all) (refuses l op 0 (append bad low))
+           (fx= (core/corestate-phase (dev-cs wait)) (core/PHASE-OPEN-FINISHING)) (refuses wait op 0 (append all room))
+           (fx= (core/corestate-phase (dev-cs late)) (core/PHASE-READY-DEFERRED)) (refuses late op 0 (append bad (append low room)))
+           (fx= (fx/reply-code r) 0) (not (eq (core/corestate-sync-rep (dev-cs s)) (ss/corestate-staged-sync-rep (dev-cs s)))) (refuses s op 0 all)
+           (equal (row-text 1 (row-vals z 1 2)) "1,2,'staged,7") (has (sy/synctable-cell-rows (get (sy/syncreplica-tables (rep z)) 1)) 2))))
+
+)

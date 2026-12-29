@@ -1,0 +1,14 @@
+;;; tests/db_mobile/c_core_shared/c_core_load_walk_kit.aln -- Topic checks for the adm_s_load_walk differential driver.
+
+(module c_core_shared.c_core_load_walk_kit
+  (import c_core_shared.walk_block :only (look))
+  (export pick tab-slot)
+
+  ;; Random status: 1/16 IO error (-16), 1/16 BAD_ARG-like (-3), 1/16 malformed positive (7), else OK.
+  (def pick ((r i64)) -> i64 (look (vec -16 -3 7) (fxmod r 16) 0))
+
+  ;; Table entry index (slot) of the c-th request of op.
+  (def tab-slot ((op i64) (c i64)) -> i64
+    (fx+ 48 (fx* 4 (if (fx= op 3) c (fx+ 192 (fx+ (fx* 4 (if (fx< op 3) op (fx- op 1))) c))))))
+
+)

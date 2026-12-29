@@ -1,0 +1,64 @@
+;;; Topic checks for the sync power suite.
+
+(module sync_power_cases.quiet_copies
+  (import db_mobile.proto :as pr)
+  (import db_mobile.registers :as rg)
+  (import db_mobile.sync :as sy)
+  (import db_mobile.step_codec :as sc)
+  (import db_mobile.step_core :as core)
+  (import admq_device_fixtures :as fx)
+  (import sync_power_device :only (Dev make-dev dev-fs dev-cs dev-seq dev-ck dev-soft dev-tail dev-ahead with-cs call ckpt open load-only load-files inspected publish-open new-dev must row-vals row-text writer refuses ended now-args end-args rep))
+  (import sync_power_world :only (World make-world write-args solo-world world-x world-y world-wire world-why with-devs write start deliver finish equal-roots))
+  (import sync_power_cases.kit :only (done))
+  (export quiet-ok copies-ok reader-ok)
+
+  ;; True when d neither sends nor stages anything: it refuses to start a pass, to answer or take the message of a peer, to
+  ;; write, and to join a group.
+  (def- quiet ((d Dev) (ask str) (answer str)) -> bool
+    (let ((no (sc/STATUS-NOT-OPEN)))
+      (and (refuses d (pr/OP-SYNC-PASS) no (list (fx/pass-args "peer" 1 1000)))
+           (refuses d (pr/OP-SYNC-STEP) no (list (fx/step-args 0 "peer" ask 200000 2) (fx/step-args 1 "peer" answer 200000 2)))
+           (refuses d (pr/OP-WRITE) no (list (write-args 1 1 "early" 1)))
+           (refuses d (pr/OP-SYNC-JOIN) no (list (fx/join-args 5))))))
+
+  ;; No version of a session may leave before its log and manifest are stored: nothing is sent or staged while an open loads,
+  ;; is deferred or waits for its manifest. After that the device syncs.
+  (def quiet-ok () -> bool
+    (let* ((w (done (write (make-world (new-dev 11 nil 0) (new-dev 12 nil 0) nil 0 "" 0 1 1 (map) (map) "") nil 1 1 0)))
+           (ask (world-wire (done (start w nil)))) (answer (world-wire (done (deliver (done (start w t))))))
+           (l (must (load-only (must (ckpt (world-x w)))))) (e (call l (pr/OP-OPEN-END) (now-args l))) (x (must (publish-open l e)))
+           (w1 (done (start (with-devs w x (world-y w)) t))))
+      (and (not (equal ask "")) (not (equal answer "")) (quiet l ask answer) (quiet (ended l (end-args l (pr/MvBool t))) ask answer)
+           (quiet (with-cs l (fx/reply-cs e)) ask answer) (not (equal (world-wire w1) ""))
+           (let ((w2 (equal-roots (done (finish w1 60))))) (and (equal (world-why w2) "") (equal (row-text 1 (row-vals (world-x w2) 1 1)) "1,1,'w1,1"))))))
+
+  ;; Stored versions of row 1 of table tid: of the row and, with cells, of its title.
+  (def- versions ((d Dev) (tid i64)) -> (list rg/RegVer)
+    (let ((t (get (sy/syncreplica-tables (rep d)) tid)))
+      (if (fx= tid 2) (list (rg/rowgranrow-ver (get (sy/synctable-row-rows t) 1)))
+        (let ((r (get (sy/synctable-cell-rows t) 1))) (list (rg/livereg-ver (rg/cellrow-live r)) (rg/cellreg-ver (get (rg/cellrow-cols r) 2)))))))
+
+  ;; True when the versions have one time, and the writers of as differ from those of bs.
+  (def- apart ((as (list rg/RegVer)) (bs (list rg/RegVer))) -> bool
+    (or (null as)
+        (and (equal (rg/regver-hlc (car as)) (rg/regver-hlc (car bs))) (not (fx= (rg/regver-replica (car as)) (rg/regver-replica (car bs))))
+             (apart (cdr as) (cdr bs)))))
+
+  ;; Versions of row 1 after files d are opened with salt number n and the row is written, always at the same time.
+  (def- branch ((d Dev) (n i64) (tid i64)) -> (list rg/RegVer)
+    (let ((x (must (open (make-dev (dev-fs d) (dev-cs d) n (dev-seq d) (dev-ck d) (dev-soft d) (dev-tail d) (dev-ahead d) 0)))))
+      (versions (world-x (done (write (solo-world x tid) t tid 1 0))) tid)))
+
+  ;; The same files opened twice, as from a restored copy, start logs with one sequence. Only the salt then keeps their writes
+  ;; apart, also when the salts differ in a single byte that is not the last.
+  (def copies-ok ((tid i64)) -> bool
+    (let* ((d (must (ckpt (new-dev 11 nil 0)))) (a (branch d 50 tid)))
+      (and (apart a (branch d 51 tid)) (apart a (branch d 60 tid)) (apart a (branch d 1000050 tid)))))
+
+  ;; An open for reading keeps the replica id, and its device writes nothing.
+  (def reader-ok () -> bool
+    (let* ((l (must (fx/try-ok i (inspected (must (ckpt (new-dev 11 nil 0))) nil) (load-files i)))) (d (ended l (now-args l))))
+      (and (fx= (core/corestate-phase (dev-cs d)) (core/PHASE-READY)) (fx= (writer d) 11)
+           (refuses d (pr/OP-WRITE) 0 (list (write-args 1 1 "no" 1))))))
+
+)
