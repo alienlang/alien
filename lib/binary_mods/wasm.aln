@@ -1,13 +1,10 @@
 ;;; lib/wasm.aln -- Pure WebAssembly binary decoder, validator and fuel-bounded interpreter
-;;;
 ;;; 100% pure (`--caps none --strict-types`). `wasm-decode` parses a binary module (canonical LEB128 widths, section
 ;;; order, UTF-8 names, resource caps), `wasm-validate` type-checks every function and compiles it to a slot-addressed
-;;; code vector, and `wasm-instantiate` / `wasm-invoke-fuel` run it under fuel, call-depth, value-stack and
-;;; linear-memory caps. Values live in 32-bit slots (an i64 or f64 is a lo/hi slot pair, floats are raw IEEE bit
-;;; patterns), so every result is exact without BigInts. Every malformed module, validation failure and trap returns
-;;; `(r/Err "wasm: ...")`. Besides Wasm 1.0 the default config accepts multi-value, sign extension, saturating truncation,
-;;; bulk memory, tail calls, extended constants, legacy exception handling and a subset of SIMD128;
-;;; `wasm-mvp-config` restricts decoding and validation to Wasm 1.0. lib/README.md documents the API and limits.
+;;; code vector, and `wasm-instantiate` / `wasm-invoke-fuel` run it under fuel, call-depth, value-stack and memory caps.
+;;; Values live in 32-bit slots (an i64/f64 is a lo/hi slot pair, floats are raw IEEE bits), so results are exact without
+;;; BigInts; errors return `(r/Err "wasm: ...")`. The default config adds multi-value, sign extension, saturating
+;;; truncation, bulk memory, tail calls, extended constants, legacy exceptions and some SIMD128; `wasm-mvp-config` is Wasm 1.0 only.
 
 (module wasm
   (import result :as r)
@@ -31,8 +28,7 @@
 
   ;; Public types
 
-  ;; A Wasm value: i32 as a signed 32-bit integer, i64 and f64 as unsigned 32-bit lo/hi halves, f32 as its bits,
-  ;; v128 as four little-endian u32 words.
+  ;; A Wasm value: i32 signed, i64/f64 as u32 lo/hi halves, f32 as bits, v128 as four little-endian u32 words.
   (data WasmVal (WI32 (v i64)) (WI64 (lo i64) (hi i64)) (WF32 (bits i64)) (WF64 (lo i64) (hi i64))
     (WV128 (w0 i64) (w1 i64) (w2 i64) (w3 i64)))
 
@@ -50,45 +46,37 @@
   ;; Function type: parameter and result value types (127 i32, 126 i64, 125 f32, 124 f64).
   (struct FType (params (list i64)) (results (list i64)))
 
-  ;; Import: module and field names, kind (0 func, 1 table, 2 memory, 3 global, 4 tag), type index for funcs and
-  ;; tags, limits for tables and memories, value type and mutability for globals.
+  ;; Import: module/field names, kind (0 func, 1 table, 2 memory, 3 global, 4 tag), type index, limits, value type, mutability.
   (struct WImport (module str) (name str) (kind i64) (idx i64) (lim WLimits) (vt i64) (mut bool))
 
-  ;; One constant-expression instruction: a numeric constant (lo/hi bits), global.get, ref.null, ref.func or an
-  ;; extended-constant i32/i64 add, sub or mul.
+  ;; One constant-expression instruction: numeric constant (lo/hi bits), global.get, ref.null/func, or extended-const add/sub/mul.
   (data CI (CNum (vt i64) (lo i64) (hi i64)) (CGet (idx i64)) (CNull) (CFunc (idx i64)) (COp (op i64)))
 
-  ;; Global: value type, mutability, byte offset of its initializer expression in the module bytes (-1 for imports)
-  ;; and whether it is imported.
+  ;; Global: value type, mutability, initializer byte offset in module bytes (-1 for imports), and imported flag.
   (struct WGlobal (vt i64) (mut bool) (init i64) (imported bool))
 
   ;; Export entry.
   (struct WExport (name str) (kind i64) (idx i64))
 
-  ;; Element segment: mode (0 active, 1 passive, 2 declarative), table, byte offset of the offset expression (-1 unless
-  ;; active), and the byte offset and count of its items in the module bytes (u32 function indices, or with exprs
-  ;; one-instruction ref.func / ref.null expressions), so a segment costs O(1) memory however many items it lists.
+  ;; Element segment: mode (0 active, 1 passive, 2 declarative), table, offset-expression byte offset (-1 unless active), item byte offset/count (u32 indices,
+  ;; or 1-instr ref.func/ref.null exprs); O(1) memory.
   (struct WElem (mode i64) (table i64) (offset i64) (start i64) (count i64) (exprs bool))
 
-  ;; Data segment: mode (0 active, 1 passive), memory, byte offset of the offset expression (-1 when passive) and the
-  ;; byte range of its payload.
+  ;; Data segment: mode (0 active, 1 passive), memory, offset-expression byte offset (-1 when passive), payload byte range.
   (struct WData (mode i64) (mem i64) (offset i64) (start i64) (len i64))
 
   ;; Custom section name and payload byte range.
   (struct WCustom (name str) (start i64) (end i64))
 
-  ;; Compiled code: instruction words, entry/param/local/need records, result counts and canonical type ids,
-  ;; exception regions and handlers, global slot offsets, tag payload slots and the hidden catch record size, plus the
-  ;; dispatch indexes: each function's region boundary table (bcount (pc region) pairs from pair bfirst of bnd) and the
-  ;; first handler of each region for each tag (hmap, keyed region * 2^32 + tag).
+  ;; Compiled code: instruction words, entry/param/local/need records, result counts, canonical type ids, exception
+  ;; regions/handlers, global slot offsets, tag payload slots, catch record size, and dispatch indexes (region boundaries, hmap).
   (struct WComp (code i32-vec) (frames i64-vec) (frames32 i32-vec) (fnrs i64-vec)
     (fcanon i64-vec) (rfirst i64-vec) (rcount i64-vec) (rstart i64-vec) (rend i64-vec) (rkind i64-vec)
     (rnext i64-vec) (rheight i64-vec) (hfirst i64-vec) (hcount i64-vec) (htag i64-vec) (hpc i64-vec)
     (gslot i64-vec) (ngslots i64) (tagslots i64-vec) (hid i64) (bfirst i64-vec) (bcount i64-vec) (bnd i64-vec)
     (hmap (? (map i64 i64))))
 
-  ;; Decoded module: binary, config, sections and (after wasm-validate) compiled code. codes holds the byte range of each
-  ;; function body (local declarations included) as interleaved start/end offsets; tags is nil without optional sections.
+  ;; Decoded module: binary, config, sections and (after wasm-validate) compiled code; codes holds interleaved body start/end offsets; tags is nil without optional sections.
   (struct WasmModule (bytes str) (cfg WasmConfig) (types (vec FType)) (canon i64-vec) (imports (vec WImport))
     (ftypes i64-vec) (nfimp i64) (tables (vec WLimits)) (ntimp i64) (mems (vec WLimits)) (nmimp i64)
     (globals (vec WGlobal)) (tags (? i64-vec)) (exports (vec WExport)) (start i64) (elems (vec WElem))
@@ -105,8 +93,7 @@
   ;; Result of an invocation: returned values, the updated instance and the fuel left.
   (struct WasmOutcome (vals (list WasmVal)) (inst WasmInstance) (fuel i64))
 
-  ;; Interpreter exit: status (0 returned, 1 trap), message, final stack, results base and slot count, memory,
-  ;; memory size and fuel left.
+  ;; Interpreter exit: status (0 returned, 1 trap), message, final stack, results base/slot count, memory, memory size, fuel left.
   (struct RunOut (status i64) (msg str) (st i32-vec) (base i64) (nres i64) (mem i32-vec) (msz i64) (fuel i64))
 
   ;; Configuration
@@ -129,8 +116,13 @@
   (def- rd-tabletype ((s str) (p i64) (end i64)) -> (values WLimits i64)
     (bind ((mn i64) (mx i64) (q i64)) (rd-tabletype-raw s p end) (values (make-wlimits mn mx) q)))
 
-  ;; One constant-expression instruction at p and the offset after it (negative on failure, -8 for a non-constant
-  ;; instruction); the end opcode reads as (COp 11), an op no other instruction produces.
+  ;; Fast 1-byte LEB128 u32 reader (handles 99%+ of section headers/counts/indices inline without calling wasm_bin/rd-u32).
+  (def- rd-u32-fast ((s str) (p i64) (end i64)) -> (values i64 i64)
+    (if (fx< p end)
+      (let ((b (byte s p))) (if (fx< b 128) (values b (fx+ p 1)) (rd-u32 s p end)))
+      (values 0 -1)))
+
+  ;; One constant-expression instruction at p and the offset after it (negative on failure, -8 for non-constant); end reads as (COp 11), unique to it.
   (def- rd-ci ((s str) (p i64) (end i64)) -> (values CI i64)
     (if (fx>= p end)
       (values (CNull) -1)
@@ -144,31 +136,35 @@
           (68 (bind ((lo i64) (q2 i64)) (rd-u32le s q end)
                 (bind ((hi i64) (q3 i64)) (rd-u32le s (if (fx< q2 0) end q2) end)
                   (values (CNum 124 lo hi) (if (or (fx< q2 0) (fx< q3 0)) -1 q3)))))
-          (35 (bind ((g i64) (q2 i64)) (rd-u32 s q end) (values (CGet g) q2)))
+          (35 (bind ((g i64) (q2 i64)) (rd-u32-fast s q end) (values (CGet g) q2)))
           (208 (cond
                  ((fx>= q end) (values (CNull) -1))
                  ((fx= (byte s q) 112) (values (CNull) (fx+ q 1)))
                  ((and (fx>= (byte s q) 99) (fx<= (byte s q) 123)) (values (CNull) -7))
                  (t (values (CNull) -5))))
-          (210 (bind ((f i64) (q2 i64)) (rd-u32 s q end) (values (CFunc f) q2)))
+          (210 (bind ((f i64) (q2 i64)) (rd-u32-fast s q end) (values (CFunc f) q2)))
           ((106 107 108 124 125 126) (values (COp op) q))
           (253 (values (CNull) -11))
           (else (values (CNull) -8))))))
 
   ;; True for the (COp 11) end marker of rd-ci.
   (def- ci-end? ((ci CI)) -> bool (match ci ((COp op) (fx= op 11)) (_ nil)))
-  ;; Instruction count and first instruction of the constant expression at p and the offset after its end opcode
-  ;; (negative on a malformed expression, -8 for a non-constant instruction), without building the expression.
+  ;; Instruction count and first instruction of the constant expression at p and offset after its end opcode (negative on malformed, -8 for non-constant), without building it.
   (def- scan-cexpr ((s str) (p i64) (end i64) (n i64) (first CI)) -> (values i64 CI i64)
     (bind ((ci CI) (q i64)) (rd-ci s p end)
       (cond ((fx< q 0) (values 0 first q)) ((ci-end? ci) (values n first q))
             (t (scan-cexpr s q end (fx+ n 1) (if (fx= n 0) ci first))))))
-  ;; Offset after the constant expression at p (negative when malformed); re-read on demand with rd-ci.
+  ;; Bounded 4-step SLEB scan of a lone i32.const immediate: offset after end opcode, or -2 to fall back to scan-cexpr (5th byte / run-off / missing end all take
+  ;; the general path, so diagnostics are unchanged).
+  (def- skip-cexpr-leb ((s str) (q i64) (end i64) (k i64)) -> i64
+    (cond ((or (fx>= k 4) (fx>= q end)) -2) ((fx< (byte s q) 128) (if (and (fx< (fx+ q 1) end) (fx= (byte s (fx+ q 1)) 11)) (fx+ q 2) -2))
+      (t (skip-cexpr-leb s (fx+ q 1) end (fx+ k 1)))))
+  ;; Offset after the constant expression at p (negative when malformed); a lone i32.const with 1..4 byte immediate + end is skipped inline, else scan-cexpr.
   (def- skip-cexpr ((s str) (p i64) (end i64)) -> i64
-    (bind ((_n i64) (_ci CI) (q i64)) (scan-cexpr s p end 0 (CNull)) q))
+    (if (fx>= p end) -1 (let ((q (if (fx= (byte s p) 65) (skip-cexpr-leb s (fx+ p 1) end 0) -2))) (if (fx< q 0) (bind ((_n i64) (_ci CI) (r i64)) (scan-cexpr s p end 0 (CNull)) r) q))))
   ;; Function index (-1 for ref.null) of the element item at p and the offset after it.
   (def- rd-elem-item ((s str) (p i64) (end i64) (exprs bool)) -> (values i64 i64)
-    (if (not exprs) (rd-u32 s p end)
+    (if (not exprs) (rd-u32-fast s p end)
       (bind ((n i64) (ci CI) (q i64)) (scan-cexpr s p end 0 (CNull))
         (cond ((fx< q 0) (values 0 q)) ((not (fx= n 1)) (values 0 -10))
               (t (match ci ((CFunc f) (values f q)) ((CNull) (values -1 q)) (_ (values 0 -10))))))))
@@ -177,26 +173,26 @@
     (if (fx= n 0) p
       (bind ((_f i64) (q i64)) (rd-elem-item s p end exprs)
         (if (fx< q 0) q (skip-elem-items s q end (fx- n 1) exprs)))))
-  ;; Imports of one kind, in order.
-  (def- imports-of ((ims (list WImport)) (kind i64) (acc (list WImport))) -> (list WImport)
-    (cond ((null ims) (reverse acc))
-          ((fx= (wimport-kind (car ims)) kind) (imports-of (cdr ims) kind (cons (car ims) acc)))
-          (t (imports-of (cdr ims) kind acc))))
+  ;; Imports split by kind in a single pass (accumulators newest-first, reversed at the end, preserving order).
+  (def- partition-imports ((ims (list WImport)) (fs (list WImport)) (ts (list WImport)) (ms (list WImport)) (gs (list WImport))
+                             (xs (list WImport)) (tl (list WLimits)) (ml (list WLimits)) (gl (list WGlobal)))
+    -> (values (list WImport) (list WImport) (list WImport) (list WImport) (list WImport) (list WLimits) (list WLimits) (list WGlobal))
+    (if (null ims)
+      (values (reverse fs) (reverse ts) (reverse ms) (reverse gs) (reverse xs) (reverse tl) (reverse ml) (reverse gl))
+      (let ((im (car ims)))
+        (case (wimport-kind im)
+          (0 (partition-imports (cdr ims) (cons im fs) ts ms gs xs tl ml gl))
+          (1 (partition-imports (cdr ims) fs (cons im ts) ms gs xs (cons (wimport-lim im) tl) ml gl))
+          (2 (partition-imports (cdr ims) fs ts (cons im ms) gs xs tl (cons (wimport-lim im) ml) gl))
+          (3 (partition-imports (cdr ims) fs ts ms (cons im gs) xs tl ml
+               (cons (make-wglobal (wimport-vt im) (wimport-mut im) -1 t) gl)))
+          ;; Kind 4 (tag): the decoder rejects every other kind before this runs.
+          (else (partition-imports (cdr ims) fs ts ms gs (cons im xs) tl ml gl))))))
   ;; Type indices of the imported functions or tags ims followed by the defined ones ds (from j), written into dst from i.
   (def- join-idxs ((dst !i64-vec) (i i64) (ims (list WImport)) (ds i64-vec) (j i64)) -> i64-vec
     (cond ((pairp ims) (join-idxs (i64-vec-set dst i (wimport-idx (car ims))) (fx+ i 1) (cdr ims) ds j))
           ((fx< j (len ds)) (join-idxs (i64-vec-set dst i (at ds j)) (fx+ i 1) ims ds (fx+ j 1)))
           (t dst)))
-  ;; Limits of each imported table or memory.
-  (def- import-lims ((ims (list WImport)) (acc (list WLimits))) -> (list WLimits)
-    (if (null ims) (reverse acc) (import-lims (cdr ims) (cons (wimport-lim (car ims)) acc))))
-  ;; Limits of the imported tables or memories ims followed by the defined ones (own, newest first).
-  (def- lims-vec ((ims (list WImport)) (own (list WLimits))) -> (vec WLimits)
-    (apply vec (append (import-lims ims nil) (reverse own))))
-  ;; Global records of the imported globals.
-  (def- import-globals ((ims (list WImport)) (acc (list WGlobal))) -> (list WGlobal)
-    (if (null ims) (reverse acc)
-      (import-globals (cdr ims) (cons (make-wglobal (wimport-vt (car ims)) (wimport-mut (car ims)) -1 t) acc))))
   ;; Pushes valtype list bytes into a strbuf for injective zero-format-sexp function-type canonicalization.
   (def- sb-vts! ((sb !strbuf) (ts (list i64))) -> !strbuf
     (if (null ts) sb (sb-vts! (strbuf-push-byte! sb (car ts)) (cdr ts))))
@@ -228,14 +224,7 @@
   (struct Dm (err str) (imports (list WImport)) (tables (list WLimits)) (mems (list WLimits)) (tags (list i64))
     (globals (list WGlobal)) (start i64) (elems (list WElem)) (datacount i64) (datas (list WData)) (customs (list WCustom)))
 
-  ;; Fast 1-byte LEB128 u32 reader (handles 99%+ of section headers/counts/indices inline without calling wasm_bin/rd-u32).
-  (def- rd-u32-fast ((s str) (p i64) (end i64)) -> (values i64 i64)
-    (if (fx< p end)
-      (let ((b (byte s p))) (if (fx< b 128) (values b (fx+ p 1)) (rd-u32 s p end)))
-      (values 0 -1)))
-
-  ;; Binds a reader's results (the last binder is its next offset) and records the reader diagnostic for what at offset
-  ;; at in dm when that offset is a negative error code, else evaluates body.
+  ;; Binds a reader's results (last binder is its next offset) and records its diagnostic for what at offset at in dm on a negative offset, else evaluates body.
   (defmacro dm-read (dm bnds expr what at body)
     (let ((q (car (car (reverse bnds)))))
       `(bind ,bnds ,expr (if (fx< ,q 0) (dm-fail ,dm (rd-err ,q ,what ,at)) ,body))))
@@ -288,9 +277,9 @@
       ((fx= id 8) (dm-read dm ((f i64) (q i64)) (rd-u32-fast s p end) "start function" p (dm-end (dm-with-start dm f) q end "start")))
       ((fx= id 12) (dm-read dm ((c i64) (q i64)) (rd-u32-fast s p end) "data count" p (dm-end (dm-with-datacount dm c) q end "data count")))
       (t (dm-read dm ((k i64) (q i64)) (sec-count s p end (sec-limit cfg id)) (cat "section " (str id) " count") p
-           (case id (2 (dec-imports s cfg q end k dm)) (4 (dec-tables s q end k nil dm)) (5 (dec-mems s q end k nil dm))
-             (13 (dec-tags s q end k nil dm)) (6 (dec-globals s cfg q end k nil dm)) (9 (dec-elems s cfg q end k dm))
-             (else (dec-datas s cfg q end k dm)))))))
+           (case id (2 (dec-imports s cfg q end k nil dm)) (4 (dec-tables s q end k nil dm)) (5 (dec-mems s q end k nil dm))
+             (13 (dec-tags s q end k nil dm)) (6 (dec-globals s cfg q end k nil dm)) (9 (dec-elems s cfg q end k nil dm))
+             (else (dec-datas s cfg q end k nil dm)))))))
 
   ;; Entry-count limit of an optional vector section (dec-loop holds the limits of sections 1, 3, 7 and 10).
   (def- sec-limit ((cfg WasmConfig) (id i64)) -> i64
@@ -318,50 +307,45 @@
                (if (fx< q2 0) (values nil (rd-err q2 "function type results" q1))
                  (dec-types s cfg q2 end (fx- k 1) (cons (make-ftype ps rs) acc)))))))))
 
-  ;; Prepends an import entry.
-  (def- dm-add-import ((dm Dm) (im WImport)) -> Dm
-    (dm-with-imports dm (cons im (dm-imports dm))))
-
-  ;; Import section entries: module, field and a function, table, memory, global or tag descriptor
-  ;; (strictly self-tail-recursive; O(1) stack on Wasm32 --wasm-no-tail-call).
-  (def- dec-imports ((s str) (cfg WasmConfig) (p i64) (end i64) (k i64) (dm Dm)) -> Dm
+  ;; Import section entries: module, field and descriptor (strictly self-tail-recursive; O(1) stack on Wasm32 --wasm-no-tail-call).
+  ;; Imports accumulate in acc and commit to Dm once at the end, so k imports cost one Dm allocation instead of k.
+  (def- dec-imports ((s str) (cfg WasmConfig) (p i64) (end i64) (k i64) (acc (list WImport)) (dm Dm)) -> Dm
     (if (fx= k 0)
-      (dm-end dm p end "import")
+      (dm-end (dm-with-imports dm acc) p end "import")
       (dm-read dm ((mn str) (q1 i64)) (rd-name s p end) "import module name" p
         (dm-read dm ((fname str) (q2 i64)) (rd-name s q1 end) "import field name" q1
           (cond
             ((fx>= q2 end) (dm-fail dm (rd-err -1 "import kind" q2)))
-            (t (bind ((nq i64) (dm1 Dm)) (dec-import-desc s cfg (fx+ q2 1) end (byte s q2) mn fname dm)
-                 (if (fx< nq 0) dm1 (dec-imports s cfg nq end (fx- k 1) dm1)))))))))
+            (t (bind ((nq i64) (dm1 Dm) (acc1 (list WImport))) (dec-import-desc s cfg (fx+ q2 1) end (byte s q2) mn fname acc dm)
+                 (if (fx< nq 0) dm1 (dec-imports s cfg nq end (fx- k 1) acc1 dm)))))))))
 
-  ;; Decodes one import descriptor of kind for module mn and field fname, returning (next-pos, updated-dm).
-  (def- dec-import-desc ((s str) (cfg WasmConfig) (q i64) (end i64) (kind i64) (mn str) (fname str) (dm Dm))
-    -> (values i64 Dm)
+  ;; Decodes one import descriptor of kind for module mn and field fname, returning (next-pos, dm-on-error, import-or-nil).
+  (def- dec-import-desc ((s str) (cfg WasmConfig) (q i64) (end i64) (kind i64) (mn str) (fname str) (acc (list WImport)) (dm Dm))
+    -> (values i64 Dm (list WImport))
     (let ((nolim (make-wlimits 0 -1)))
       (case kind
-        (0 (bind ((ti i64) (q2 i64)) (rd-u32 s q end)
-             (if (fx< q2 0) (values -1 (dm-fail dm (rd-err q2 "import type index" q)))
-               (values q2 (dm-add-import dm (make-wimport mn fname 0 ti nolim 0 nil))))))
+        (0 (bind ((ti i64) (q2 i64)) (rd-u32-fast s q end)
+             (if (fx< q2 0) (values -1 (dm-fail dm (rd-err q2 "import type index" q)) acc)
+               (values q2 dm (cons (make-wimport mn fname 0 ti nolim 0 nil) acc)))))
         (1 (bind ((lim WLimits) (q2 i64)) (rd-tabletype s q end)
-             (if (fx< q2 0) (values -1 (dm-fail dm (rd-err q2 "import table type" q)))
-               (values q2 (dm-add-import dm (make-wimport mn fname 1 0 lim 0 nil))))))
+             (if (fx< q2 0) (values -1 (dm-fail dm (rd-err q2 "import table type" q)) acc)
+               (values q2 dm (cons (make-wimport mn fname 1 0 lim 0 nil) acc)))))
         (2 (bind ((lim WLimits) (q2 i64)) (rd-limits s q end)
-             (if (fx< q2 0) (values -1 (dm-fail dm (rd-err q2 "import memory type" q)))
-               (values q2 (dm-add-import dm (make-wimport mn fname 2 0 lim 0 nil))))))
+             (if (fx< q2 0) (values -1 (dm-fail dm (rd-err q2 "import memory type" q)) acc)
+               (values q2 dm (cons (make-wimport mn fname 2 0 lim 0 nil) acc)))))
         (3 (bind ((vt i64) (mut bool) (q2 i64)) (rd-globaltype s q end)
-             (if (fx< q2 0) (values -1 (dm-fail dm (gt-err q2 q)))
-               (values q2 (dm-add-import dm (make-wimport mn fname 3 0 nolim vt mut))))))
+             (if (fx< q2 0) (values -1 (dm-fail dm (gt-err q2 q)) acc)
+               (values q2 dm (cons (make-wimport mn fname 3 0 nolim vt mut) acc)))))
         (4 (cond
-             ((wasmconfig-mvp cfg) (values -1 (dm-fail dm (cat "wasm: malformed: malformed import kind 4 at offset " (str q)))))
-             ((fx>= q end) (values -1 (dm-fail dm (rd-err -1 "tag attribute" q))))
-             ((not (fx= (byte s q) 0)) (values -1 (dm-fail dm (cat "wasm: malformed: invalid tag attribute at offset " (str q)))))
-             (t (bind ((ti i64) (q2 i64)) (rd-u32 s (fx+ q 1) end)
-                  (if (fx< q2 0) (values -1 (dm-fail dm (rd-err q2 "tag type index" q)))
-                    (values q2 (dm-add-import dm (make-wimport mn fname 4 ti nolim 0 nil))))))))
-        (else (values -1 (dm-fail dm (cat "wasm: malformed: malformed import kind " (str kind) " at offset " (str (fx- q 1)))))))))
+             ((wasmconfig-mvp cfg) (values -1 (dm-fail dm (cat "wasm: malformed: malformed import kind 4 at offset " (str q))) acc))
+             ((fx>= q end) (values -1 (dm-fail dm (rd-err -1 "tag attribute" q)) acc))
+             ((not (fx= (byte s q) 0)) (values -1 (dm-fail dm (cat "wasm: malformed: invalid tag attribute at offset " (str q))) acc))
+             (t (bind ((ti i64) (q2 i64)) (rd-u32-fast s (fx+ q 1) end)
+                  (if (fx< q2 0) (values -1 (dm-fail dm (rd-err q2 "tag type index" q)) acc)
+                    (values q2 dm (cons (make-wimport mn fname 4 ti nolim 0 nil) acc)))))))
+        (else (values -1 (dm-fail dm (cat "wasm: malformed: malformed import kind " (str kind) " at offset " (str (fx- q 1)))) acc)))))
 
-  ;; Entries to read of the k declared in [p, end). Each takes at least one byte, so one entry more than the bytes left
-  ;; reaches the same end-of-section error as a larger false count, without sizing a vector by that count.
+  ;; Entries to read of the k declared in [p, end); each takes at least one byte, so one extra entry reaches the same end-of-section error without sizing a vector by the count.
   (def- entry-cap ((k i64) (p i64) (end i64)) -> i64
     (let ((n (fx+ (fx- end p) 1))) (if (fx< k n) k n)))
 
@@ -425,48 +409,48 @@
                (if (fx< q2 0) (values nil (rd-err q2 "export index" q))
                  (dec-exports s cfg q2 end (fx- k 1) (cons (make-wexport nm (byte s q) ix) acc)))))))))
 
-  ;; Element section entries (flags 0..7; Wasm 1.0 allows only flag 0), strictly self-tail-recursive.
-  (def- dec-elems ((s str) (cfg WasmConfig) (p i64) (end i64) (k i64) (dm Dm)) -> Dm
+  ;; Element section entries (flags 0..7; Wasm 1.0 allows only flag 0), strictly self-tail-recursive; segments accumulate in acc and commit to Dm once, so k segments cost one Dm allocation.
+  (def- dec-elems ((s str) (cfg WasmConfig) (p i64) (end i64) (k i64) (acc (list WElem)) (dm Dm)) -> Dm
     (if (fx= k 0)
-      (dm-end dm p end "element")
-      (dm-read dm ((fl i64) (q i64)) (rd-u32 s p end) "element segment flags" p
+      (dm-end (dm-with-elems dm acc) p end "element")
+      (dm-read dm ((fl i64) (q i64)) (rd-u32-fast s p end) "element segment flags" p
         (cond
           ((fx> fl 7) (dm-fail dm (cat "wasm: malformed: malformed elements segment kind " (str fl) " at offset " (str p))))
           ((and (wasmconfig-mvp cfg) (not (fx= fl 0)))
            (dm-fail dm (cat "wasm: invalid: unknown table " (str fl) " (element segment at offset " (str p) ")")))
-          (t (bind ((nq i64) (dm1 Dm)) (dec-elem-table s cfg q end fl dm)
-               (if (fx< nq 0) dm1 (dec-elems s cfg nq end (fx- k 1) dm1))))))))
+          (t (bind ((nq i64) (dm1 Dm) (acc1 (list WElem))) (dec-elem-table s cfg q end fl acc dm)
+               (if (fx< nq 0) dm1 (dec-elems s cfg nq end (fx- k 1) acc1 dm))))))))
 
-  ;; Decodes one element segment after its flags, returning (next-pos, updated-dm).
-  (def- dec-elem-table ((s str) (cfg WasmConfig) (p i64) (end i64) (fl i64) (dm Dm)) -> (values i64 Dm)
+  ;; Decodes one element segment after its flags, returning (next-pos, dm-on-error, segments-acc).
+  (def- dec-elem-table ((s str) (cfg WasmConfig) (p i64) (end i64) (fl i64) (acc (list WElem)) (dm Dm)) -> (values i64 Dm (list WElem))
     (let ((active (fx= (fxand fl 1) 0)))
-      (bind ((tab i64) (q i64)) (if (and active (fx= (fxand fl 2) 2)) (rd-u32 s p end) (values 0 p))
+      (bind ((tab i64) (q i64)) (if (and active (fx= (fxand fl 2) 2)) (rd-u32-fast s p end) (values 0 p))
         (if (fx< q 0)
-          (values -1 (dm-fail dm (rd-err q "element table index" p)))
+          (values -1 (dm-fail dm (rd-err q "element table index" p)) acc)
           (bind ((off i64) (q2 i64)) (if active (values q (skip-cexpr s q end)) (values -1 q))
             (cond
-              ((fx< q2 0) (values -1 (dm-fail dm (cx-err q2 q))))
-              ((and (not (fx= (fxand fl 3) 0)) (fx>= q2 end)) (values -1 (dm-fail dm (rd-err -1 "element kind" q2))))
+              ((fx< q2 0) (values -1 (dm-fail dm (cx-err q2 q)) acc))
+              ((and (not (fx= (fxand fl 3) 0)) (fx>= q2 end)) (values -1 (dm-fail dm (rd-err -1 "element kind" q2)) acc))
               ((and (not (fx= (fxand fl 3) 0)) (fx= (fxand fl 4) 0) (not (fx= (byte s q2) 0)))
-               (values -1 (dm-fail dm (cat "wasm: malformed: malformed element kind at offset " (str q2)))))
+               (values -1 (dm-fail dm (cat "wasm: malformed: malformed element kind at offset " (str q2))) acc))
               ((and (not (fx= (fxand fl 3) 0)) (fx= (fxand fl 4) 4) (not (fx= (byte s q2) 112)))
-               (values -1 (dm-fail dm (rd-err (if (and (fx>= (byte s q2) 99) (fx<= (byte s q2) 123)) -7 -5) "element type" q2))))
-              (t (dec-elem-items s cfg (if (fx= (fxand fl 3) 0) q2 (fx+ q2 1)) end fl tab off dm))))))))
+               (values -1 (dm-fail dm (rd-err (if (and (fx>= (byte s q2) 99) (fx<= (byte s q2) 123)) -7 -5) "element type" q2)) acc))
+              (t (dec-elem-items s cfg (if (fx= (fxand fl 3) 0) q2 (fx+ q2 1)) end fl tab off acc dm))))))))
 
-  ;; Decodes one element segment payload, returning (next-pos, updated-dm).
-  (def- dec-elem-items ((s str) (cfg WasmConfig) (p i64) (end i64) (fl i64) (tab i64) (off i64) (dm Dm))
-    -> (values i64 Dm)
+  ;; Decodes one element segment payload, returning (next-pos, dm-on-error, segments-acc).
+  (def- dec-elem-items ((s str) (cfg WasmConfig) (p i64) (end i64) (fl i64) (tab i64) (off i64) (acc (list WElem)) (dm Dm))
+    -> (values i64 Dm (list WElem))
     (bind ((n i64) (q i64)) (sec-count s p end (wasmconfig-max-table cfg))
       (if (fx< q 0)
-        (values -1 (dm-fail dm (rd-err q "element count" p)))
+        (values -1 (dm-fail dm (rd-err q "element count" p)) acc)
         (let* ((exprs (fx= (fxand fl 4) 4))
                (q2 (skip-elem-items s q end n exprs)))
           (if (fx< q2 0)
             (values -1 (dm-fail dm (if (fx= q2 -10)
                                      (cat "wasm: invalid: element expression must be ref.func or ref.null (offset " (str q) ")")
-                                     (cx-err q2 q))))
+                                     (cx-err q2 q))) acc)
             (let ((mode (cond ((fx= (fxand fl 1) 0) 0) ((fx= (fxand fl 2) 0) 1) (t 2))))
-              (values q2 (dm-with-elems dm (cons (make-welem mode tab off q n exprs) (dm-elems dm))))))))))
+              (values q2 dm (cons (make-welem mode tab off q n exprs) acc))))))))
 
   ;; Code section entries from slot j: byte ranges of the size-prefixed bodies filling acc (zero Dm allocation).
   (def- dec-codes ((s str) (p i64) (end i64) (j i64) (acc !i64-vec)) -> (values i64-vec str)
@@ -479,42 +463,41 @@
           (t (let ((e (fx+ q sz)))
                (dec-codes s e end (fx+ j 2) (i64-vec-set (i64-vec-set acc j q) (fx+ j 1) e))))))))
 
-  ;; Diagnostic for the first body range of cs from slot j over max-body bytes, else err, the first error of dec-codes (a
-  ;; slot it left 0 ends the scan, so the earlier entry wins). p is the offset of the size field of the entry at j.
+  ;; Diagnostic for the first body range of cs from slot j over max-body bytes, else err, the first error of dec-codes (a zero slot ends the scan, so the earlier entry wins); p is the size-field offset at j.
   (def- body-cap-err ((cs i64-vec) (max-body i64) (p i64) (j i64) (err str)) -> str
     (cond ((or (fx>= j (i64-vec-len cs)) (fx= (i64-vec-ref cs j) 0)) err)
           ((fx> (fx- (i64-vec-ref cs (fx+ j 1)) (i64-vec-ref cs j)) max-body) (cat "wasm: malformed: function body too large at offset " (str p)))
           (t (body-cap-err cs max-body (i64-vec-ref cs (fx+ j 1)) (fx+ j 2) err))))
 
-  ;; Data section entries (flags 0 active, 1 passive, 2 active with a memory index), strictly self-tail-recursive.
-  (def- dec-datas ((s str) (cfg WasmConfig) (p i64) (end i64) (k i64) (dm Dm)) -> Dm
+  ;; Data section entries (flags 0 active, 1 passive, 2 active with memory index), strictly self-tail-recursive; segments accumulate in acc and commit to Dm once, so k segments cost one Dm allocation.
+  (def- dec-datas ((s str) (cfg WasmConfig) (p i64) (end i64) (k i64) (acc (list WData)) (dm Dm)) -> Dm
     (if (fx= k 0)
-      (dm-end dm p end "data")
-      (dm-read dm ((fl i64) (q i64)) (rd-u32 s p end) "data segment flags" p
+      (dm-end (dm-with-datas dm acc) p end "data")
+      (dm-read dm ((fl i64) (q i64)) (rd-u32-fast s p end) "data segment flags" p
         (cond
           ((fx= fl 0)
-           (bind ((nq i64) (dm1 Dm)) (dec-data-off s q end 0 0 dm) (if (fx< nq 0) dm1 (dec-datas s cfg nq end (fx- k 1) dm1))))
+           (bind ((nq i64) (dm1 Dm) (acc1 (list WData))) (dec-data-off s q end 0 0 acc dm) (if (fx< nq 0) dm1 (dec-datas s cfg nq end (fx- k 1) acc1 dm))))
           ((wasmconfig-mvp cfg)
            (dm-fail dm (cat "wasm: invalid: unknown memory " (str fl) " (data segment at offset " (str p) ")")))
           ((fx= fl 1)
-           (bind ((nq i64) (dm1 Dm)) (dec-data-bytes s q end 1 0 -1 dm) (if (fx< nq 0) dm1 (dec-datas s cfg nq end (fx- k 1) dm1))))
+           (bind ((nq i64) (dm1 Dm) (acc1 (list WData))) (dec-data-bytes s q end 1 0 -1 acc dm) (if (fx< nq 0) dm1 (dec-datas s cfg nq end (fx- k 1) acc1 dm))))
           ((fx= fl 2)
-           (dm-read dm ((mi i64) (q2 i64)) (rd-u32 s q end) "data memory index" q
-             (bind ((nq i64) (dm1 Dm)) (dec-data-off s q2 end 0 mi dm) (if (fx< nq 0) dm1 (dec-datas s cfg nq end (fx- k 1) dm1)))))
+           (dm-read dm ((mi i64) (q2 i64)) (rd-u32-fast s q end) "data memory index" q
+             (bind ((nq i64) (dm1 Dm) (acc1 (list WData))) (dec-data-off s q2 end 0 mi acc dm) (if (fx< nq 0) dm1 (dec-datas s cfg nq end (fx- k 1) acc1 dm)))))
           (t (dm-fail dm (cat "wasm: malformed: malformed data segment kind " (str fl) " at offset " (str p))))))))
 
-  ;; Decodes offset expression and payload of an active data segment, returning (next-pos, updated-dm).
-  (def- dec-data-off ((s str) (p i64) (end i64) (mode i64) (mi i64) (dm Dm)) -> (values i64 Dm)
+  ;; Decodes offset expression and payload of an active data segment, returning (next-pos, dm-on-error, segments-acc).
+  (def- dec-data-off ((s str) (p i64) (end i64) (mode i64) (mi i64) (acc (list WData)) (dm Dm)) -> (values i64 Dm (list WData))
     (let ((q (skip-cexpr s p end)))
-      (if (fx< q 0) (values -1 (dm-fail dm (cx-err q p))) (dec-data-bytes s q end mode mi p dm))))
+      (if (fx< q 0) (values -1 (dm-fail dm (cx-err q p)) acc) (dec-data-bytes s q end mode mi p acc dm))))
 
-  ;; Decodes payload bytes of one data segment, returning (next-pos, updated-dm).
-  (def- dec-data-bytes ((s str) (p i64) (end i64) (mode i64) (mi i64) (off i64) (dm Dm)) -> (values i64 Dm)
-    (bind ((n i64) (q i64)) (rd-u32 s p end)
+  ;; Decodes payload bytes of one data segment, returning (next-pos, dm-on-error, segments-acc).
+  (def- dec-data-bytes ((s str) (p i64) (end i64) (mode i64) (mi i64) (off i64) (acc (list WData)) (dm Dm)) -> (values i64 Dm (list WData))
+    (bind ((n i64) (q i64)) (rd-u32-fast s p end)
       (cond
-        ((fx< q 0) (values -1 (dm-fail dm (rd-err q "data segment size" p))))
-        ((fx> n (fx- end q)) (values -1 (dm-fail dm (rd-err -1 "data segment bytes" q))))
-        (t (values (fx+ q n) (dm-with-datas dm (cons (make-wdata mode mi off q n) (dm-datas dm))))))))
+        ((fx< q 0) (values -1 (dm-fail dm (rd-err q "data segment size" p)) acc))
+        ((fx> n (fx- end q)) (values -1 (dm-fail dm (rd-err -1 "data segment bytes" q)) acc))
+        (t (values (fx+ q n) dm (cons (make-wdata mode mi off q n) acc))))))
 
   ;; Fast macro converting a reversed list to a vec with 0-apply fast paths for empty and 1-element lists.
   (defmacro rev-vec (xs)
@@ -543,13 +526,16 @@
               (exps (rev-vec rexps)))
          (if (null dm)
            (r/Ok (make-wasmmodule s cfg tvec can (vec) fs 0 (vec) 0 (vec) 0 (vec) nil exps -1 (vec) (vec) -1 codes (vec) nil))
-           (let* ((ims (reverse (dm-imports dm))) (fims (imports-of ims 0 nil)) (tims (imports-of ims 1 nil)) (mims (imports-of ims 2 nil))
-                  (gims (imports-of ims 3 nil)) (xims (imports-of ims 4 nil)) (nf (length fims)) (tags (i64-vec-from-list (reverse (dm-tags dm)))))
-             (r/Ok (make-wasmmodule s cfg tvec can (apply vec ims) (if (null fims) fs (join-idxs (i64-vec-make (fx+ nf (len fs)) 0) 0 fims fs 0)) nf
-                     (lims-vec tims (dm-tables dm)) (length tims) (lims-vec mims (dm-mems dm)) (length mims)
-                     (apply vec (append (import-globals gims nil) (reverse (dm-globals dm))))
-                     (join-idxs (i64-vec-make (fx+ (length xims) (len tags)) 0) 0 xims tags 0) exps (dm-start dm) (rev-vec (dm-elems dm))
-                     (rev-vec (dm-datas dm)) (dm-datacount dm) codes (rev-vec (dm-customs dm)) nil)))))))))
+           (let ((ims (reverse (dm-imports dm))) (tags (i64-vec-from-list (reverse (dm-tags dm)))))
+             (bind ((fims (list WImport)) (tims (list WImport)) (mims (list WImport)) (gims (list WImport)) (xims (list WImport))
+                    (tl (list WLimits)) (ml (list WLimits)) (gl (list WGlobal)))
+                   (partition-imports ims nil nil nil nil nil nil nil nil)
+               (let ((nf (length fims)))
+                 (r/Ok (make-wasmmodule s cfg tvec can (apply vec ims) (if (null fims) fs (join-idxs (i64-vec-make (fx+ nf (len fs)) 0) 0 fims fs 0)) nf
+                         (apply vec (append tl (reverse (dm-tables dm)))) (length tims) (apply vec (append ml (reverse (dm-mems dm)))) (length mims)
+                         (apply vec (append gl (reverse (dm-globals dm))))
+                         (join-idxs (i64-vec-make (fx+ (length xims) (len tags)) 0) 0 xims tags 0) exps (dm-start dm) (rev-vec (dm-elems dm))
+                         (rev-vec (dm-datas dm)) (dm-datacount dm) codes (rev-vec (dm-customs dm)) nil)))))))))))
 
   ;; Decodes a binary module with the default limits.
   (def wasm-decode ((bytes str)) -> (r/Result WasmModule str) (wasm-decode-with (wasm-default-config) bytes))
@@ -588,8 +574,7 @@
   (def- nfuncs ((m WasmModule)) -> i64
     (len (wasmmodule-ftypes m)))
 
-  ;; Type-checks the constant expression read from the module bytes at p (-1: empty) over the type stack st; returns a
-  ;; diagnostic, or "=" and the single result type ("=*" for any other final stack).
+  ;; Type-checks the constant expression at p (-1: empty) over stack st; returns a diagnostic, or "=" plus the single result type ("=*" otherwise).
   (def- cexpr-type ((m WasmModule) (p i64) (gmax i64) (st (list i64))) -> str
     (bind ((ci CI) (q i64)) (if (fx< p 0) (values (COp 11) 0) (rd-ci (wasmmodule-bytes m) p (len (wasmmodule-bytes m))))
       (match ci
@@ -616,15 +601,16 @@
   ;; Checks that a constant expression produces exactly one value of type want.
   (def- cexpr-ok ((m WasmModule) (ex i64) (want i64) (gmax i64)) -> str
     (let ((s (wasmmodule-bytes m)))
-      ;; Active segments often start at a single i32.const with a one-byte immediate.
-      (if (and (fx= want 127) (fx>= ex 0) (fx< (fx+ ex 2) (len s))
-               (fx= (byte s ex) 65) (fx< (byte s (fx+ ex 1)) 128) (fx= (byte s (fx+ ex 2)) 11))
-        ""
-        (let ((r (cexpr-type m ex gmax nil)))
+      ;; Active segments often start at a single i32.const with a one- or two-byte immediate.
+      (cond
+        ((and (fx= want 127) (fx>= ex 0) (fx< ex (len s)) (fx= (byte s ex) 65)
+              (or (and (fx< (fx+ ex 2) (len s)) (fx< (byte s (fx+ ex 1)) 128) (fx= (byte s (fx+ ex 2)) 11))
+                  (and (fx< (fx+ ex 3) (len s)) (fx>= (byte s (fx+ ex 1)) 128) (fx< (byte s (fx+ ex 2)) 128) (fx= (byte s (fx+ ex 3)) 11)))) "")
+        (t (let ((r (cexpr-type m ex gmax nil)))
           (cond
             ((not (fx= (byte r 0) 61)) r)
             ((equal r (cat "=" (str want))) "")
-            (t (cat "wasm: invalid: type mismatch in constant expression (expected " (vt-name want) ")")))))))
+            (t (cat "wasm: invalid: type mismatch in constant expression (expected " (vt-name want) ")"))))))))
 
   ;; Validates every type: Wasm 1.0 allows at most one result and no v128.
   (def- check-types ((m WasmModule) (i i64)) -> str
@@ -805,16 +791,15 @@
   (def wasm-compile-with ((cfg WasmConfig) (bytes str)) -> (r/Result WasmModule str)
     (match (wasm-decode-with cfg bytes) ((r/Ok m) (wasm-validate m)) ((r/Err e) (r/Err e))))
 
-  ;; Interpreter (st: globals, data-dropped flags, then frames of locals, return pc, caller fp and operands;
-  ;; mem: linear memory as 32-bit lanes; every value slot holds a u32)
+  ;; Interpreter (st: globals, data-dropped flags, then frames of locals/return pc/caller fp/operands; mem: linear memory as u32 lanes; every slot holds a u32)
 
   ;; Continues the call-free hot dispatch loop at pc with updated stack, sp and fuel (code in %rbx, dmem packed!).
   (defmacro hot-at (pc st sp fuel)
     `(let* ((pc# ,pc) (sp# ,sp) (fl# ,fuel) ((st# !i32-vec) ,st))
        (run-hot st# code frames tab0 pc# sp# fp mem dmem fl#)))
 
-  ;; Cold bounce from run-hot: re-enters its loop head with the live fuel f1+1 negated, where one shared exit hands the
-  ;; instruction at pc to the outer loop (a compact self tail jump instead of an 8-argument exit call per site).
+  ;; Cold bounce from run-hot: re-enters its loop head with live fuel f1+1 negated, where one shared exit hands the instruction at pc to the outer loop
+  ;; (compact self tail jump vs an 8-argument exit call per site).
   (defmacro hot-bounce! ()
     `(hot-at pc st sp (fx- -1 f1)))
 
@@ -1030,9 +1015,7 @@
                     (t (store-at (fx+ pc1 1) (fx- sp1 3) (fill-mem mem d# (fxand s# 255) n#) (fx- f1 cost#))))))))))
 
   ;; Strictly self-tail-recursive hot dispatch loop (preserves run-hot__pwf with st in %rdi and pc>>3 in %rbx).
-  ;; Packing invariant: linear memory is capped at 8,191 pages (536,805,376 B in instantiate-checked / memory.grow),
-  ;; so msz1 = msz + 1 stays in [0, 536,805,377] < 2^30 (never collides with bit 30), and dleft <= 536,870,911 < 2^29.
-  ;; Fuel invariant: 0 traps, and -f asks the loop head to bounce to the outer loop with f > 0 units left.
+  ;; Packing invariant: memory is capped at 8,191 pages, so msz1 = msz + 1 stays < 2^30 (never collides with bit 30) and dleft < 2^29. Fuel invariant: 0 traps, -f bounces with f > 0 left.
   (def- run-hot ((st !i32-vec) (code i32-vec) (frames i32-vec) (tab0 i32-vec) (pc i64) (sp i64) (fp i64)
                  (mem &i32-vec) (dmem i64) (fuel i64)) -> !i32-vec
     (if (fx<= fuel 0)
@@ -1180,8 +1163,8 @@
           ((109 111 184) (hot-ext-ro! st sp op f1 pc hot-at (hot-bounce!)))
           (else (hot-bounce!))))))
 
-  ;; Outer interpreter loop (O(1) Wasm32 stack). pc >= 0 runs one instruction in store-active mode (hot-mem-step!); pc = -1
-  ;; resumes from the exit record in st; pc <= -2 first runs the call-free leaf run-hot from -2 - pc, then the instruction it bounced.
+  ;; Outer interpreter loop (O(1) Wasm32 stack): pc >= 0 runs one instruction store-active (hot-mem-step!), pc = -1 resumes from the exit record in st;
+  ;; pc <= -2 first runs leaf run-hot from -2 - pc, then the bounced instruction.
   (def- run ((st !i32-vec) (px Px) (code i32-vec) (pc i64) (sp i64) (fp i64) (mem !i32-vec) (dmem i64) (fuel i64)) -> RunOut
     (if (fx>= pc 0)
       (if (fx<= fuel 0)
@@ -1449,8 +1432,7 @@
                          ((st2 !i32-vec) (if catch-tag (move-slots st1 (fx+ dst 1) (fx+ dst hid) np) st1)))
                     (st-meta! (sput-s st2 dst tag) 2 (at (wcomp-hpc c) h) end-sp fp (fx- fuel mcost) depth 0)))))))))))
 
-  ;; Apply the scalar IEEE operation independently to both pairs of little-endian words.
-  ;; Read both vectors before replacing the left operand, including on the NaN path.
+  ;; Apply the scalar IEEE operation to both little-endian word pairs, reading both vectors before replacing the left operand, including on the NaN path.
   (def- f64x2-bin! ((st !i32-vec) (op i64) (sp i64)) -> !i32-vec
     (bind ((lo0 i64) (hi0 i64)) (f64-binop op (sref st (fx- sp 8)) (sref st (fx- sp 7))
                                       (sref st (fx- sp 4)) (sref st (fx- sp 3)))
@@ -1525,24 +1507,39 @@
 
   ;; Instantiation and invocation
 
-  ;; Evaluates the validated constant expression read from the module bytes s at p (-1: empty) to its (lo hi) words;
-  ;; vals maps global slots to their words (nil when no globals exist).
+  ;; Evaluates the validated constant expression at p (-1: empty) to its (lo hi) words; vals maps global slots to words (nil when no globals exist).
   (def- cexpr-eval ((s str) (p i64) (gslot i64-vec) (gvt i64-vec) (vals (? (map i64 i64))) (st (list i64))) -> (values i64 i64)
+    (cond
+    ((and (null st) (fx>= p 0) (fx< (fx+ p 2) (len s))
+          (or (fx= (byte s p) 65) (fx= (byte s p) 66)) (fx= (byte s (fx+ p 2)) 11) (fx< (byte s (fx+ p 1)) 128))
+     (let ((b (byte s (fx+ p 1))))
+       (cond
+         ((fx= (byte s p) 65)
+          (values (if (fx< b 64) b (fxand (fx- b 128) 4294967295)) 0))
+         ((fx< b 64) (values b 0))
+         (t (values (fxand (fx- b 128) 4294967295) 4294967295)))))
+    ((and (null st) (fx>= p 0) (fx< (fx+ p 3) (len s)) (fx= (byte s p) 65)
+          (fx>= (byte s (fx+ p 1)) 128) (fx< (byte s (fx+ p 2)) 128) (fx= (byte s (fx+ p 3)) 11))
+     (values (fxand (if (fx= (fxand (byte s (fx+ p 2)) 64) 0)
+                        (fxor (fxand (byte s (fx+ p 1)) 127) (fxshl (fxand (byte s (fx+ p 2)) 127) 7))
+                        (fx- (fxor (fxand (byte s (fx+ p 1)) 127) (fxshl (fxand (byte s (fx+ p 2)) 127) 7)) 16384))
+                  4294967295) 0))
+    (t
     (bind ((ci CI) (q i64)) (if (fx< p 0) (values (COp 11) 0) (rd-ci s p (len s)))
-      (match ci
-        ((CNum _vt lo hi) (cexpr-eval s q gslot gvt vals (cons hi (cons lo st))))
-        ((CGet g)
-         (let ((o (at gslot g)))
-           (cexpr-eval s q gslot gvt vals
-             (cons (if (and (not (null vals)) (fx= (tslots (at gvt g)) 2)) (get-or vals (fx+ o 1) 0) 0)
-               (cons (if (null vals) 0 (get-or vals o 0)) st)))))
-        ((CNull) (cexpr-eval s q gslot gvt vals (cons 0 (cons -1 st))))
-        ((CFunc f) (cexpr-eval s q gslot gvt vals (cons 0 (cons f st))))
-        ((COp op)
-         (if (fx= op 11)
-           (if (and (pairp st) (pairp (cdr st))) (values (car (cdr st)) (car st)) (values 0 0))
-           (bind ((rl i64) (rh i64)) (cexpr-op op (car (cdr (cdr (cdr st)))) (car (cdr (cdr st))) (car (cdr st)) (car st))
-             (cexpr-eval s q gslot gvt vals (cons rh (cons rl (cdr (cdr (cdr (cdr st)))))))))))))
+    (match ci
+      ((CNum _vt lo hi) (cexpr-eval s q gslot gvt vals (cons hi (cons lo st))))
+      ((CGet g)
+       (let ((o (at gslot g)))
+         (cexpr-eval s q gslot gvt vals
+           (cons (if (and (not (null vals)) (fx= (tslots (at gvt g)) 2)) (get-or vals (fx+ o 1) 0) 0)
+             (cons (if (null vals) 0 (get-or vals o 0)) st)))))
+      ((CNull) (cexpr-eval s q gslot gvt vals (cons 0 (cons -1 st))))
+      ((CFunc f) (cexpr-eval s q gslot gvt vals (cons 0 (cons f st))))
+      ((COp op)
+       (if (fx= op 11)
+         (if (and (pairp st) (pairp (cdr st))) (values (car (cdr st)) (car st)) (values 0 0))
+         (bind ((rl i64) (rh i64)) (cexpr-op op (car (cdr (cdr (cdr st)))) (car (cdr (cdr st))) (car (cdr st)) (car st))
+           (cexpr-eval s q gslot gvt vals (cons rh (cons rl (cdr (cdr (cdr (cdr st)))))))))))))))
 
   ;; Initial slot values of the defined globals (imports are rejected before this runs).
   (def- init-globals ((m WasmModule) (c WComp) (gvt i64-vec) (i i64) (vals (map i64 i64))) -> (map i64 i64)
@@ -1906,9 +1903,8 @@
           (_ (r/Err "wasm: argument type mismatch")))
         (wasm-invoke-fuel inst name args fuel))))
 
-  ;; Like wasm-invoke, but also returns the instance that a trap leaves behind: the results as text, or the message, and
-  ;; the instance with the memory and globals of that moment, from one and the same run. A call that never starts, or that
-  ;; a host function answers, leaves inst as it is.
+  ;; Like wasm-invoke, but also returns the instance a trap leaves behind: results as text or the message, plus the instance with that moment's memory/globals, from one run;
+  ;; a never-started or host-answered call leaves inst as is.
   (def wasm-invoke-state ((inst WasmInstance) (name str) (args (list WasmVal))) -> (values str WasmInstance)
     (let* ((px (wasminstance-px inst)) (f (get-or (build-export-map (wasmmodule-exports (px-m px)) 0 (map)) name -1)) (fs (px-frames32 px)) (fi (fxshl f 2))
            (need (if (or (fx< f 0) (fx< (cref fs fi) 0)) -1 (fx+ (len (wasminstance-globals inst)) (cref fs (fx+ fi 3))))))

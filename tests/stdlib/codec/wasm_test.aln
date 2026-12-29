@@ -1848,6 +1848,130 @@
       (ck "code count limit" "wasm: malformed: too many entries (section 10 count at offset 10)" (count-err 10 3)) (ck "code count at the limit" "wasm: malformed: unexpected end (function body size at offset 11)" (count-err 10 2))
       (ck "exported tag past the tags" "wasm: invalid: unknown tag 0" (validity (raw (append ty (sec 7 (vecb (list (ex "t" 4 0)))))) nil)))))
 
+;; Regressions for the decode/validate fast paths: multi-byte signed-LEB128 constant-expression offsets and
+;; initializers (skip-cexpr / cexpr-eval / cexpr-ok), and single-pass import partitioning (dm-finish) preserving
+;; declaration order across interleaved kinds.
+(def- t-fastpaths ((tl Tally)) -> Tally
+  (let* ((ty (list (ft (list 127) (list 127))))
+         (cd (lambda ((code (list i64))) (fbody nil code)))
+         (mem-mod (lambda ((datas (list (list i64))) (code (list i64)))
+                    (wmod (list (ft nil (list 127))) nil (list 0) nil (list (list 0 1)) nil nil (list (ex "f" 0 0)) -1 nil -1 (list (funcall cd code)) datas)))
+         (dseg (lambda ((off i64) (bs (list i64))) (append (append (list 0 65) (sleb off) (list 11)) (uleb (length bs)) bs))))
+    (->> tl
+      (ck "data segment at a 2-byte sleb offset instantiates" "i32:7"
+        (run-case (funcall mem-mod (list (funcall dseg 100 (list 65 66))) (list 65 7)) "f" nil))
+      (ck "data segment at a 3-byte sleb offset instantiates" "i32:7"
+        (run-case (funcall mem-mod (list (funcall dseg 20000 (list 65 66))) (list 65 7)) "f" nil))
+      (ck "data segment past memory traps at instantiate" "wasm: trap: out of bounds memory access"
+        (run-case (funcall mem-mod (list (funcall dseg 100000 (list 65 66))) (list 65 7)) "f" nil))
+      (ck "later data segment wins an overlapping range" "i32:151587081"
+        (run-case (funcall mem-mod (list (funcall dseg 0 (list 1 2 3 4)) (funcall dseg 0 (list 9 9 9 9))) (list 65 0 40 0 0)) "f" nil))
+      (ck "i64 global initializer validates" "ok"
+        (validity (wmod ty nil (list 0) nil (list (list 0 1)) nil (list (append (list 126 0) (i64c 1000) (list 11))) (list (ex "f" 0 0)) -1 nil -1 (list (funcall cd (list 65 7))) nil) nil))
+      (ck "f32 global initializer validates" "ok"
+        (validity (wmod ty nil (list 0) nil (list (list 0 1)) nil (list (append (list 125 0) (f32c 1065353216) (list 11))) (list (ex "f" 0 0)) -1 nil -1 (list (funcall cd (list 65 7))) nil) nil))
+      (ck "f64 global initializer validates" "ok"
+        (validity (wmod ty nil (list 0) nil (list (list 0 1)) nil (list (append (list 124 0) (f64c 1072693248 0) (list 11))) (list (ex "f" 0 0)) -1 nil -1 (list (funcall cd (list 65 7))) nil) nil))
+      (ck "i32 global with a 2-byte sleb initializer validates" "ok"
+        (validity (wmod ty nil (list 0) nil (list (list 0 1)) nil (list (append (list 127 0) (i32c 1000) (list 11))) (list (ex "f" 0 0)) -1 nil -1 (list (funcall cd (list 65 7))) nil) nil))
+      (ck "type with three params and two results validates" "ok"
+        (validity (raw (sec 1 (vecb (list (ft (list 127 126 125) (list 124 127)))))) nil))
+      (ck "type with four params validates" "ok"
+        (validity (raw (sec 1 (vecb (list (ft (list 127 126 125 124) (list 127)))))) nil))
+      (ck "type with a bad value type" "wasm: malformed: malformed value type (function type parameters at offset 11)"
+        (validity (raw (sec 1 (vecb (list (list 96 1 0 0))))) nil))
+      (ck "type with a reference value type" "wasm: unsupported: reference or GC value type (function type parameters at offset 11)"
+        (validity (raw (sec 1 (vecb (list (list 96 1 100 0))))) nil))
+      (ck "interleaved imports keep declaration order" "e.a e.b e.c e.d"
+        (match (w/wasm-compile (raw (append (sec 1 (vecb (list (ft nil (list 127)))))
+                                            (sec 2 (vecb (list (append (append (nm "e") (nm "a")) (list 0 0))
+                                                                (append (append (nm "e") (nm "b")) (list 1 112 0 1))
+                                                                (append (append (nm "e") (nm "c")) (list 0 0))
+                                                                (append (append (nm "e") (nm "d")) (list 2 0 1)))))
+                                            (sec 3 (list 1 0)) (sec 10 (vecb (list (fbody nil (list 65 7))))))))
+          ((r/Ok m) (string-join (w/wasm-import-names m) " ")) ((r/Err e) e)))
+      (ck "interleaved function imports keep their types" "ok"
+        (validity (raw (append (sec 1 (vecb (list (ft (list 127) (list 127)) (ft nil (list 127)))))
+                               (sec 2 (vecb (list (append (append (nm "e") (nm "a")) (list 0 1))
+                                                  (append (append (nm "e") (nm "b")) (list 1 112 0 1))
+                                                  (append (append (nm "e") (nm "c")) (list 0 0)))))
+                               (sec 3 (list 1 1)) (sec 10 (vecb (list (fbody nil (list 65 7))))))) nil)))))
+
+;; Value and error pinning for the fast paths: evaluated constant values (including negative and deep expressions),
+;; wanted-type and terminator diagnostics, and declaration order of every import kind, element segment and variable.
+(def- t-values ((tl Tally)) -> Tally
+  (let* ((gmod (lambda ((vt i64) (expr (list i64)))
+                 (wmod nil nil nil nil nil nil (list (append (list vt 0) expr)) (list (ex "g" 3 0)) -1 nil -1 nil nil)))
+         (gtext (lambda ((bytes str) (name str))
+                  (match (w/wasm-compile bytes)
+                    ((r/Err e) e)
+                    ((r/Ok m) (match (w/wasm-instantiate m (map))
+                      ((r/Err e) e)
+                      ((r/Ok i) (match (w/wasm-global-get i name) ((r/Ok v) (w/wasm-val-str v)) ((r/Err e) e))))))))
+         (tag-mod (raw (append (sec 1 (vecb (list (ft nil nil) (ft (list 127) nil))))
+                               (sec 2 (vecb (list (append (append (nm "e") (nm "x")) (list 4 0 0))
+                                                  (append (append (nm "e") (nm "x")) (list 4 0 1)))))
+                               (sec 3 (list 1 0)) (sec 10 (vecb (list (fbody nil (list 8 0))))))))
+         (elem-mod (wmod (list (ft nil (list 127))) nil (list 0 0 0) (list (list 112 0 2)) nil nil nil
+                         (list (ex "f0" 0 0)) -1
+                         (list (append (list 0 65 0 11) (vecb (list (list 1)))) (append (list 0 65 0 11) (vecb (list (list 2)))))
+                         -1 (list (fbody nil (append (i32c 0) (list 17 0 0))) (fbody nil (i32c 1)) (fbody nil (i32c 2))) nil))
+         (data-mod (wmod nil nil nil nil (list (list 0 1)) nil nil nil -1 nil -1 nil
+                         (list (append (list 0 65 192 0 11) (list 11) (list 0 0 0 0 0 0 0 0 0 0 0))))))
+    (->> tl
+      (ck "i32 -1 global value" "i32:-1" (funcall gtext (funcall gmod 127 (list 65 127 11)) "g"))
+      (ck "i64 -1 global value" "i64:-1" (funcall gtext (funcall gmod 126 (list 66 127 11)) "g"))
+      (ck "i64 padded -1 global value" "i64:-1" (funcall gtext (funcall gmod 126 (list 66 255 127 11)) "g"))
+      (ck "i32 -65 global value" "i32:-65" (funcall gtext (funcall gmod 127 (append (list 65) (sleb -65) (list 11))) "g"))
+      (ck "i32 1048576 global value" "i32:1048576" (funcall gtext (funcall gmod 127 (append (list 65) (sleb 1048576) (list 11))) "g"))
+      (ck "i32 64 global value" "i32:64" (funcall gtext (funcall gmod 127 (append (i32c 64) (list 11))) "g"))
+      (ck "i32 127 global value" "i32:127" (funcall gtext (funcall gmod 127 (append (i32c 127) (list 11))) "g"))
+      (ck "i32 -128 global value" "i32:-128" (funcall gtext (funcall gmod 127 (append (i32c -128) (list 11))) "g"))
+      (ck "i32 1000 global value" "i32:1000" (funcall gtext (funcall gmod 127 (append (i32c 1000) (list 11))) "g"))
+      (ck "i64 -65 global value" "i64:-65" (funcall gtext (funcall gmod 126 (append (i64c -65) (list 11))) "g"))
+      (ck "multi instruction add global value" "i32:12" (funcall gtext (funcall gmod 127 (append (i32c 5) (i32c 7) (list 106 11))) "g"))
+      (ck "two byte prefix add global value" "i32:1001" (funcall gtext (funcall gmod 127 (append (i32c 1000) (i32c 1) (list 106 11))) "g"))
+      (ck "deep constant expression global value" "i32:10000"
+        (funcall gtext (funcall gmod 127 (append (rep-bytes (list 65 1) 10000 nil) (rep-bytes (list 106) 9999 nil) (list 11))) "g"))
+      (ck "i64 global from i32 const" "wasm: invalid: type mismatch in constant expression (expected i64)"
+        (validity (funcall gmod 126 (list 65 64 11)) nil))
+      (ck "i32 global with a bad add operand type" "wasm: invalid: type mismatch in constant expression"
+        (validity (funcall gmod 127 (append (i32c 1000) (list 66 1 106 11))) nil))
+      (ck "mvp two byte constant expression" "wasm: invalid: constant expression required"
+        (validity (funcall gmod 127 (list 65 192 0 65 1 106 11)) t))
+      (ck "multi instruction expr after a three byte constant" "ok"
+        (validity (funcall gmod 127 (list 65 128 128 65 65 1 106 11)) nil))
+      (ck "unknown global in a data offset" "wasm: invalid: unknown global 1 in constant expression"
+        (validity (raw (append (sec 5 (list 1 0 1)) (sec 6 (append (list 1 127 0) (i32c 0) (list 11)))
+                               (sec 11 (append (list 1 0 35 1 11) (vecb (list (list 97))))))) nil))
+      (ck "imported tags keep their types" "ok" (validity tag-mod nil))
+      (ck "imported globals keep their types" "ok"
+        (validity (raw (append (sec 2 (vecb (list (append (append (nm "e") (nm "a")) (list 3 126 0))
+                                             (append (append (nm "e") (nm "b")) (list 3 127 0)))))
+                               (sec 6 (vecb (list (list 126 0 35 0 11)))))) nil))
+      (ck "padded function import type index decodes" "ok"
+        (dec-text (raw (append (sec 1 (vecb (list (ft nil nil) (ft nil nil))))
+                               (sec 2 (vecb (list (append (append (nm "e") (nm "x")) (list 0 128 128 0)))))))))
+      (ck "truncated two byte constant expression" "wasm: malformed: unexpected end (constant expression at offset 17)"
+        (dec-text (raw (list 5 3 1 0 1 11 5 1 0 65 128 65))))
+      (ck "later element segment wins a table slot" "i32:2" (run-case elem-mod "f0" nil))
+      (ck "i32 five byte constant expression is too large" "wasm: malformed: integer too large (constant expression at offset 13)"
+        (validity (funcall gmod 127 (list 65 128 128 128 128 15 11)) nil))
+      (ck "i32 const then add constant expression is a type mismatch" "wasm: invalid: type mismatch in constant expression"
+        (validity (funcall gmod 127 (list 65 11 106 11)) nil))
+      (ck "i32 4096 global value from a padded two byte constant" "i32:4096"
+        (funcall gtext (funcall gmod 127 (list 65 128 32 11)) "g"))
+      (ck "i64 32 global value from a one byte constant" "i64:32"
+        (funcall gtext (funcall gmod 126 (list 66 32 11)) "g"))
+      (ck "i32 padded terminal constant expression validates" "ok"
+        (validity (funcall gmod 127 (list 65 128 11 11)) nil))
+      (ck "data segment with 11 zero bytes decodes and instantiates" "ok"
+        (match (w/wasm-decode data-mod)
+          ((r/Err e) e)
+          ((r/Ok _m) (match (w/wasm-compile data-mod)
+            ((r/Err e) e)
+            ((r/Ok m) (match (w/wasm-instantiate m (map)) ((r/Err e) e) ((r/Ok _i) "ok"))))))))))
+
 ;; ---------------------------------------------------------------------------
 ;; Fixture dump (for replaying the expectations against another engine) and entry points
 ;; ---------------------------------------------------------------------------
@@ -1901,6 +2025,53 @@
                       " " (if (>= (string-find (vcase-needle c) "unsupported" 0) 0) "unsupported" "-"))
                  acc))))))
 
+;; First n bytes of bs.
+(def- take-bs ((bs (list i64)) (n i64) (acc (list i64))) -> (list i64)
+  (if (or (null bs) (<= n 0)) (reverse acc) (take-bs (cdr bs) (- n 1) (cons (car bs) acc))))
+
+;; Decode outcome text of bytes ("ok" or the error).
+(def- dec-text ((bytes str)) -> str
+  (match (w/wasm-decode bytes) ((r/Ok _m) "ok") ((r/Err e) e)))
+
+;; Checks truncation k of the last section (id, body) after prefix returns a wasm: error (a raise fails loudly).
+(def- ck-truncs ((label str) (pre (list i64)) (id i64) (body (list i64)) (k i64) (tl Tally)) -> Tally
+  (if (> k (length body)) tl
+    (let ((nb (take-bs body (- (length body) k) nil)))
+      (ck-truncs label pre id body (+ k 1)
+        (ckb (cat label " trunc " (str k))
+          (match (w/wasm-decode (raw (append pre (append (list id) (append (uleb (length nb)) nb)))))
+            ((r/Err e) (>= (string-find e "wasm: " 0) 0)) ((r/Ok _m) nil))
+          tl)))))
+
+;; EOF in a constant expression and every last-section truncation regression (skip-cexpr returns Err, never raises).
+(def- t-cexpr-trunc ((tl Tally)) -> Tally
+  (let* ((ty (sec 1 (vecb (list (ft nil nil)))))
+         (tab (sec 4 (list 1 112 0 1)))
+         (mem (sec 5 (list 1 0 1))))
+    (->> tl
+      (ck "data segment flag 0 EOF" "wasm: malformed: unexpected end (constant expression at offset 17)"
+        (dec-text (raw (list 5 3 1 0 1 11 2 1 0))))
+      (ck "element segment flag 0 EOF" "wasm: malformed: unexpected end (constant expression at offset 18)"
+        (dec-text (raw (list 4 4 1 112 0 1 9 2 1 0))))
+      (ck "data segment flag 2 EOF" "wasm: malformed: unexpected end (constant expression at offset 18)"
+        (dec-text (raw (list 5 3 1 0 1 11 3 1 2 0))))
+      (ck "i32 global EOF" "wasm: malformed: unexpected end (constant expression at offset 13)"
+        (dec-text (raw (list 6 3 1 127 0))))
+      (ckb "type baseline decodes" (match (w/wasm-decode (raw (sec 1 (vecb (list (ft nil nil)))))) ((r/Ok _m) t) (_ nil)))
+      (ck-truncs "type" nil 1 (vecb (list (ft nil nil))) 1)
+      (ckb "import baseline decodes" (match (w/wasm-decode (raw (sec 2 (vecb (list (append (append (nm "m") (nm "f")) (list 0 0))))))) ((r/Ok _m) t) (_ nil)))
+      (ck-truncs "import" nil 2 (vecb (list (append (append (nm "m") (nm "f")) (list 0 0)))) 1)
+      (ckb "global baseline decodes" (match (w/wasm-decode (raw (append ty (sec 6 (vecb (list (list 127 0 65 0 11))))))) ((r/Ok _m) t) (_ nil)))
+      (ck-truncs "global" ty 6 (vecb (list (list 127 0 65 0 11))) 1)
+      (ckb "element baseline decodes" (match (w/wasm-decode (raw (append (append ty tab) (sec 9 (vecb (list (list 0 65 0 11 1 0))))))) ((r/Ok _m) t) (_ nil)))
+      (ck-truncs "element" (append ty tab) 9 (vecb (list (list 0 65 0 11 1 0))) 1)
+      (ckb "data baseline decodes" (match (w/wasm-decode (raw (append (append ty mem) (sec 11 (vecb (list (append (list 0 65 0 11) (uleb 2) (list 65 66)))))))) ((r/Ok _m) t) (_ nil)))
+      (ck-truncs "data" (append ty mem) 11 (vecb (list (append (list 0 65 0 11) (uleb 2) (list 65 66)))) 1)
+      (ckb "code baseline decodes" (match (w/wasm-decode (raw (append (append ty (sec 3 (list 1 0))) (sec 10 (vecb (list (fbody nil (list 65 7)))))))) ((r/Ok _m) t) (_ nil)))
+      (ck-truncs "code" (append ty (sec 3 (list 1 0))) 10 (vecb (list (fbody nil (list 65 7)))) 1)
+      (ckb "custom baseline decodes" (match (w/wasm-decode (raw (sec 0 (nm "n")))) ((r/Ok _m) t) (_ nil)))
+      (ck-truncs "custom" nil 0 (nm "n") 1))))
+
 ;; Every fixture as one line per case.
 (def fixtures () -> str
   (string-join (append (case-lines (all-cases) nil) (vcase-lines (all-vcases) nil)) "\n"))
@@ -1941,6 +2112,9 @@
               (t-modes)
               (t-work-bounds)
               (t-packed-sections)
+              (t-fastpaths)
+              (t-values)
+              (t-cexpr-trunc)
               (t-wasm-checked-strict))))
     (if (null (tally-fails tl))
       (cat "ALL_TESTS_PASSED " (str (tally-n tl)) " checks")
