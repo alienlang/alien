@@ -290,19 +290,16 @@
       (if (fx> (len path) 0) (run-cmd (list "ln" "-s" path (cat dir "/" (car names)))) nil)
       (link-tools (cdr names) dir))))
 
-;; Build the scratch tree the runner runs in: this tree's bench/otel and toolchain, a real lib, and the
-;; stripped PATH. Hardlinks keep lib cheap where the filesystem allows them.
+;; Build the scratch tree the runner runs in: this tree's bench/otel and toolchain, a copy of lib, and the
+;; stripped PATH. Hard links to lib would move the change times of the real sources, and every alien-run that
+;; compiles meanwhile would fail with "kept changing during compilation".
 (def- scratch-tree ((k Kit)) -> str (!io !fs !exec)
   (let* ((root (let ((c (sh/cwd))) (if (stringp c) c ".")))
          (fake (cat (kit-dir k) "/runner"))
          (_m (run-cmd (list "mkdir" "-p" (cat fake "/bench") (cat fake "/binpath"))))
          (_c (run-cmd (list "cp" "-r" (cat root "/bench/otel") (cat fake "/bench/"))))
          (_b (run-cmd (list "ln" "-s" (cat root "/build") (cat fake "/build"))))
-         (linked (run-cmd (list "cp" "-al" (cat root "/lib") (cat fake "/lib")))))
-    (if (not (fx= (nth 0 linked) 0))
-      (progn (run-cmd (list "rm" "-rf" (cat fake "/lib")))
-             (run-cmd (list "cp" "-r" (cat root "/lib") (cat fake "/lib"))))
-      nil)
+         (_l (run-cmd (list "cp" "-r" (cat root "/lib") (cat fake "/lib")))))
     (link-tools '("sh" "env" "nice" "rm" "grep" "awk" "seq" "sleep" "cat" "mktemp" "nproc" "setsid" "stat")
                 (cat fake "/binpath"))
     fake))
