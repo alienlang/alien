@@ -148,9 +148,13 @@
   (extern-c c-uname "uname" ((buf c-ptr)) -> i32)
   ;; Owning thread bits for entry tokens, compared to reject foreign-thread leaves, and the error-slot thread id.
   (extern-c c-self "pthread_self" () -> i64)
-  ;; Probes the process-global header-pool tag as a path, so a thread that lost the creation race waits
-  ;; instead of reading a mapping nobody has published yet. A failure is an error, never a crash.
+  ;; Probes a process-global tag as a path, so a thread that lost the creation race waits instead of
+  ;; reading a mapping nobody has published yet. A failure is an error, never a crash.
   (extern-c c-access "access" ((path c-ptr) (mode i32)) -> i32)
+  ;; Whether a fixed page is mapped at all, on Linux, Android and Darwin alike. This runs before the
+  ;; access probe, because handing an unmapped address to a syscall is a memory error to Memcheck
+  ;; even though the kernel itself answers EFAULT.
+  (extern-c c-mincore "mincore" ((addr c-ptr) (n u64) (vec c-ptr)) -> i32)
   ;; Per-thread error blocks, allocated only on error. The destructor for the pthread key is dlsym free.
   (extern-c c-malloc "malloc" ((n u64)) -> c-ptr)
   (extern-c c-free "free" ((p c-ptr)) -> void)
@@ -296,7 +300,8 @@
   ;; Header (one OS page, pooled on destroy): +0 magic, +8 lock u32, +16 owning pid, +24 fork state, +32 live
   ;; count, +40 singleton live, +48 next session id, +56 handle salt, +64 table generation, +72 next entry
   ;; token, +88 destroyed flag, +96 epoch page address, +104 page size, +112 payload address, +120 payload
-  ;; bytes, +128 reader count, +136 error sequence counter, +144 pool free-list link. The epoch page is a
+  ;; bytes, +128 reader count, +136 error sequence counter, +144 pool free-list link, +152 error metadata
+  ;; page once this table has found it (0 before then, and kept across pool reuse and fork). The epoch is a
   ;; separate mmap of one OS page, so MADV_WIPEONFORK zeroes just that word and can never alias the header on
   ;; a 16 KiB or 64 KiB page kernel.
   ;; Payload (40960 B of context slots, pooled with the header): context slot i at payload + i*640: +0 state,
@@ -498,19 +503,38 @@
   ;; Bytes of one thread error block: table pointer u64, table generation u64, code i32, len u32, msg[512].
   (def- block-bytes () -> i64 536)
 
+  ;; True when the kernel has a mapping for the page at addr. Every fixed address here is 64 KiB aligned,
+  ;; so one host page is the whole question and the residency byte itself doesn't matter. A page nobody
+  ;; mapped fails here rather than in a syscall that was handed its address, which is what Memcheck
+  ;; rightly reports as an unaddressable syscall parameter on the cold path of every process.
+  (def- page-mapped? ((addr int)) -> bool !ffi
+    (let* ((vec (ffi-alloc-buf 16))
+           (rc (c-mincore addr (c-getpagesize) vec)))
+      (ffi-free-buf vec 16)
+      (fx= rc 0)))
+
+  ;; True when the page at addr carries tag. Mincore only proves a mapping exists, so access still has
+  ;; the last word before any read: a foreign page the kernel won't read for us, or one whose bytes
+  ;; aren't the '/'-led tag, fails there. Direct skips mincore alone, and callers use it only after
+  ;; mmap didn't hand them the address, whatever the reason. A sandbox that refuses mincore therefore
+  ;; can't hide a page another thread already published, while the ordinary probe never hands access an
+  ;; unmapped address.
+  (def- tag-published? ((addr int) (tag i64) (direct bool)) -> bool !ffi
+    (and (or direct (page-mapped? addr))
+         (fx= (c-access (+ addr 64) 0) 0)
+         (= (ffi-atomic-load-acq-i64 addr 64) tag)))
+
   ;; Waits briefly for the thread that mapped the metadata page to tag it, as pool-wait does for the pool.
   ;; A failure is an error, never a crash, and error storage degrades to nothing while unmapped. Both fixed
-  ;; addresses are probed without uname, so a Linux hit still costs one access exactly as before.
-  (def- tls-wait ((tries i64)) -> int !ffi
+  ;; addresses are probed without uname. Direct names the one address a failed mmap just asked for,
+  ;; or 0 on the fast path, where neither address reaches access unless the kernel maps it.
+  (def- tls-wait ((tries i64) (direct int)) -> int !ffi
     (cond
-      ((and (fx= (c-access (+ (tls-addr) 64) 0) 0)
-            (= (ffi-atomic-load-acq-i64 (tls-addr) 64) (tls-tag)))
-       (tls-addr))
-      ((and (fx= (c-access (+ (cabi-tls-addr-for "Darwin") 64) 0) 0)
-            (= (ffi-atomic-load-acq-i64 (cabi-tls-addr-for "Darwin") 64) (tls-tag)))
+      ((tag-published? (tls-addr) (tls-tag) (= direct (tls-addr))) (tls-addr))
+      ((tag-published? (cabi-tls-addr-for "Darwin") (tls-tag) (= direct (cabi-tls-addr-for "Darwin")))
        (cabi-tls-addr-for "Darwin"))
       ((fx= tries 0) 0)
-      (t (c-sched-yield) (tls-wait (fx- tries 1)))))
+      (t (c-sched-yield) (tls-wait (fx- tries 1) direct))))
 
   ;; Maps the metadata page for this process at its fixed address with per-host fixed flags, so exactly one
   ;; thread creates it and no mapping is ever replaced. The fork epoch half is armed with MADV_WIPEONFORK
@@ -530,13 +554,13 @@
                 (ffi-atomic-store-rel-i64! q 64 (tls-tag))
                 target))
         (t (if (or (= q -1) (u64= q 18446744073709551615) (= q 0)) 0 (c-munmap q (tls-bytes)))
-           (tls-wait 100)))))
+           (tls-wait 100 target)))))
 
   ;; The metadata page, creating it on first use. It stays mapped for the life of the process. The fast path
-  ;; probes the tag first, so a mapped page costs one access and one tagged read with no mmap and no uname.
-  ;; A miss falls through to the cold path that maps with per-host flags.
+  ;; probes the tag first, so a mapped page costs a mincore, an access and one tagged read with no mmap
+  ;; and no uname. A miss falls through to the cold path that maps with per-host flags.
   (def- tls-ensure () -> int !ffi
-    (let ((q (tls-wait 0)))
+    (let ((q (tls-wait 0 0)))
       (if (= q 0) (tls-reg!) q)))
 
   ;; Drops one thread block: clears the specific value first, then frees, so thread exit cannot free twice.
@@ -589,18 +613,33 @@
              (progn (ffi-atomic-store-rel-i64! q 8 0) -1))))
         (t (progn (c-sched-yield) (tls-key-inner q))))))
 
-  ;; The pthread key for this process, or -1 when the metadata page cannot be mapped.
-  (def- tls-key () -> i64 !ffi
-    (let ((q (tls-ensure)))
-      (if (= q 0) -1 (progn (tls-fork-reset! q) (tls-key-inner q)))))
+  ;; The metadata page for a table whose lock the caller holds. The first caller probes for it and
+  ;; remembers it in the header, so entering a call after that costs no syscall at all here, where it
+  ;; used to cost an access every time. The lock serializes that one write, the page stays mapped for
+  ;; the life of the process and a fork inherits both mappings, and fork reconciliation still runs on
+  ;; the page itself in tls-key. A page that couldn't be mapped isn't remembered, so a later call
+  ;; tries again instead of degrading for good.
+  (def- tls-page-of ((p int)) -> int !ffi
+    (let ((q (ffi-read-ptr p 152)))
+      (if (not (= q 0))
+        q
+        (let ((found (tls-ensure)))
+          (if (not (= found 0)) (ffi-write-ptr p 152 found) nil)
+          found))))
+
+  ;; The pthread key for this process, or -1 when q is no metadata page. Callers that hold a table
+  ;; lock pass the page their header remembers; a stale entry, which mustn't read table memory at
+  ;; all, probes for the page itself.
+  (def- tls-key ((q int)) -> i64 !ffi
+    (if (= q 0) -1 (progn (tls-fork-reset! q) (tls-key-inner q))))
 
   ;; Stores status and msg as this thread's last error for table tbl-ptr at generation gen, in a standalone
   ;; malloc(536) block owned by this thread alone. The header word is passed by the caller, never read here,
   ;; so a stale entry records here while holding no lock and a live lock holder can never lose its error to
   ;; it. The block tags both identity words; reads and clears require both to match. An allocation failure
   ;; stores nothing; the caller buffer still carries the refusal.
-  (def- tls-store! ((tbl-ptr int) (gen i64) (status i64) (msg str)) -> nil !ffi
-    (let ((key (tls-key)))
+  (def- tls-store! ((q int) (tbl-ptr int) (gen i64) (status i64) (msg str)) -> nil !ffi
+    (let ((key (tls-key q)))
       (if (fx= key -1)
         nil
         (let ((old (c-key-get key)))
@@ -621,8 +660,8 @@
   ;; session-id, which never touches it. A success takes zero slots: when no block exists nothing is
   ;; allocated, and another table at the same generation is left for its own queries. When no key exists
   ;; there is nothing to clear.
-  (def- tls-clear! ((tbl-ptr int) (gen i64)) -> nil !ffi
-    (let ((key (tls-key)))
+  (def- tls-clear! ((q int) (tbl-ptr int) (gen i64)) -> nil !ffi
+    (let ((key (tls-key q)))
       (if (fx= key -1)
         nil
         (let ((blk (c-key-get key)))
@@ -633,8 +672,8 @@
   ;; Copies this thread's stored error for tbl-ptr at gen out and returns its status. A missing block,
   ;; another table, another generation, or no key answers 0 and "". No table memory is read, so teardown of
   ;; that table never frees or disturbs a live thread block.
-  (def- tls-read ((tbl-ptr int) (gen i64) (buf int) (cap i64)) -> i64 !ffi
-    (let ((key (tls-key)))
+  (def- tls-read ((q int) (tbl-ptr int) (gen i64) (buf int) (cap i64)) -> i64 !ffi
+    (let ((key (tls-key q)))
       (if (fx= key -1)
         (cabi-copy-error! 0 "" buf cap)
         (let ((blk (c-key-get key)))
@@ -807,15 +846,15 @@
   ;; path-guard table (core/path_guard.aln): a process-wide fixed-address mapping, a '/'-tagged probe, and
   ;; a lock half the kernel wipes on fork. Exactly one thread creates it, and the pool never splits.
 
-  ;; Wait briefly for the thread that mapped the pool to tag it. access() reads the tag as a path, so
-  ;; memory of someone else that cannot be read is an error and not a crash.
-  (def- pool-wait ((tries i64)) -> int !ffi
+  ;; Wait briefly for the thread that mapped the pool to tag it. The tag probe asks mincore before
+  ;; access reads the tag as a path, so an unmapped pool isn't handed to a syscall and memory of
+  ;; someone else that cannot be read is still an error and not a crash. Direct follows a contended
+  ;; mmap, exactly as it does for the metadata page.
+  (def- pool-wait ((tries i64) (direct bool)) -> int !ffi
     (cond
-      ((and (fx= (c-access (+ (pool-addr) 64) 0) 0)
-            (= (ffi-atomic-load-acq-i64 (pool-addr) 64) (pool-tag)))
-       (pool-addr))
+      ((tag-published? (pool-addr) (pool-tag) direct) (pool-addr))
       ((fx= tries 0) 0)
-      (t (c-sched-yield) (pool-wait (fx- tries 1)))))
+      (t (c-sched-yield) (pool-wait (fx- tries 1) direct))))
 
   ;; The pool page for this process, or 0 when the process cannot have one; then nothing is kept, exactly
   ;; as when the cpu registry cannot be mapped. Alien has no static data that every thread can reach, so
@@ -840,13 +879,13 @@
              0))
           ;; A kernel older than 4.17 takes the address as a hint and maps another page.
           (t (if (cabi-mmap-failed? q) 0 (c-munmap q (pool-bytes)))
-             (pool-wait 100))))))
+             (pool-wait 100 t))))))
 
   ;; The pool page, creating it on first use. A forked child still sees the parent's mapping because
   ;; mmap mappings survive fork; pool-lock! resets it there. The fast path probes the tag first, so a
   ;; mapped pool needs no mmap and no uname.
   (def- pool-ensure () -> int !ffi
-    (let ((q (pool-wait 0)))
+    (let ((q (pool-wait 0 nil)))
       (if (= q 0) (pool-reg!) q)))
 
   ;; Lock the pool. A child forked while another thread held the mutex must not wait for that thread,
@@ -1057,7 +1096,7 @@
 
   ;; Records a creation refusal on this thread, copies it out and unlocks.
   (def- create-fail! ((p int) (status i64) (msg str) (buf int) (cap i64)) -> CabiEntry !ffi
-    (tls-store! p (get p 64) status msg)
+    (tls-store! (tls-page-of p) p (get p 64) status msg)
     (cabi-copy-error! status msg buf cap)
     (unlock! p)
     (entry-fail status))
@@ -1115,7 +1154,7 @@
            (if (not (lock! tbl p))
              (create-refused! tbl -1 "ERR_INVALID_ARG not a live context table" buf cap)
              (progn
-               (tls-clear! p (get p 64))
+               (tls-clear! (tls-page-of p) p (get p 64))
                (let ((i (free-slot p 0)))
                  (cond
                    ((and singleton (not (fx= (get p 40) 0)))
@@ -1153,7 +1192,7 @@
   ;; slot. Errors go to the calling thread, never to a shared slot or table cell. session-id never touches
   ;; the stored error, live or stale, as the C does.
   (def- enter-fail! ((p int) (status i64) (msg str) (op sym) (buf int) (cap i64)) -> CabiEntry !ffi
-    (if (eq op 'session-id) nil (tls-store! p (get p 64) status msg))
+    (if (eq op 'session-id) nil (tls-store! (tls-page-of p) p (get p 64) status msg))
     (cabi-copy-error! status msg buf cap)
     (unlock! p)
     (entry-fail status))
@@ -1184,7 +1223,7 @@
               ((and (not (fx= (sget p i 16) 0)) (not (cabi-op-closed-allowed? op)))
                (enter-fail! p -3 (msg-shut-down) op buf cap))
               (t (progn
-                   (if (eq op 'session-id) nil (tls-clear! p (get p 64)))
+                   (if (eq op 'session-id) nil (tls-clear! (tls-page-of p) p (get p 64)))
                    (cabi-copy-error! 0 "" buf cap)
                    (issue-token! p i op)
                    (slot-entry p i 0)))))))))
@@ -1202,19 +1241,19 @@
           (cabi-copy-error! -3 (msg-not-live) buf cap)
           ;; Stale or destroyed: record to thread-local storage only, with no table memory touched.
           (if (not (eq op 'session-id))
-            (tls-store! (cabitable-ptr tbl) (cabitable-gen tbl) -3 (msg-not-live))
+            (tls-store! (tls-ensure) (cabitable-ptr tbl) (cabitable-gen tbl) -3 (msg-not-live))
             nil)
           -3)
         (let ((p (cabitable-ptr tbl)))
           (cond
             ((not (eq op (cabientry-op entry)))
              (progn
-               (if (eq op 'session-id) nil (tls-store! p (get p 64) -1 (cat "ERR_INVALID_ARG operation mismatch: " (str op))))
+               (if (eq op 'session-id) nil (tls-store! (tls-page-of p) p (get p 64) -1 (cat "ERR_INVALID_ARG operation mismatch: " (str op))))
                (cabi-copy-error! -1 (cat "ERR_INVALID_ARG operation mismatch: " (str op)) buf cap)
                -1))
             ((and (not (fx= (sget p i 24) 0)) (not (cabi-op-poison-allowed? op)))
              (progn
-               (tls-store! p (get p 64) -10 (msg-poisoned))
+               (tls-store! (tls-page-of p) p (get p 64) -10 (msg-poisoned))
                (cabi-copy-error! -10 (msg-poisoned) buf cap)
                -10))
             (t 0))))))
@@ -1354,7 +1393,7 @@
       (if (fx< i 0)
         (cabi-copy-error! -3 (msg-not-live) buf cap)
         (let ((p (cabitable-ptr tbl)))
-          (tls-store! p (get p 64) status msg)
+          (tls-store! (tls-page-of p) p (get p 64) status msg)
           (cabi-copy-error! status msg buf cap)))))
 
   ;; The adapter's CUDA bind failure: records -11 with msg under the entered lock, copies it out and leaves,
@@ -1401,7 +1440,7 @@
                 (cabi-copy-error! -3 (msg-not-live) buf cap)
                 (unlock! p)
                 -3)
-              (let ((status (tls-read (cabitable-ptr tbl) (cabitable-gen tbl) buf cap)))
+              (let ((status (tls-read (tls-page-of p) (cabitable-ptr tbl) (cabitable-gen tbl) buf cap)))
                 (unlock! p)
                 status)))))))
 
@@ -1412,6 +1451,6 @@
       (let ((p (cabitable-ptr tbl)))
         (if (not (lock! tbl p))
           (cabi-copy-error! -1 "ERR_INVALID_ARG not a live context table" buf cap)
-          (let ((status (tls-read (cabitable-ptr tbl) (cabitable-gen tbl) buf cap)))
+          (let ((status (tls-read (tls-page-of p) (cabitable-ptr tbl) (cabitable-gen tbl) buf cap)))
             (unlock! p)
             status))))))

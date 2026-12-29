@@ -116,6 +116,14 @@
   (let ((m (read-file "/proc/self/maps")))
     (if (stringp m) (fx>= (string-find m "qemu" 0) 0) nil)))
 
+;; True when this process runs under Memcheck, whose own heap grows the mappings and virtual size
+;; the table-churn counters read. Those exact counters are native-only there, just as the resident
+;; bound below gives way under qemu. The pool's exact sixteen tables still guard the churn there,
+;; but Memcheck's leak check doesn't follow mmap, so only a native run finds a leaked mapping.
+(def- under-valgrind? () -> bool (!io !fs-ro)
+  (let ((m (read-file "/proc/self/maps")))
+    (if (stringp m) (fx>= (string-find m "vgpreload_memcheck" 0) 0) nil)))
+
 ;; Yields n times, giving a waiter a chance to actually spin on the gate lock.
 (def- yield-n! ((n i64)) -> nil !ffi
   (if (fx<= n 0) nil (progn (c-yield) (yield-n! (fx- n 1)))))
@@ -574,13 +582,17 @@
          (v1 (vm-size-kb))
          (m1 (maps-count))
          (grew (if (or (fx< v0 0) (fx< v1 0)) 0 (fx- v1 v0)))
+         (vg (under-valgrind?))
          (t1 (chk ty (fx= done 2000) "2000 tables create and destroy cleanly through the pool"))
-         (t2 (chk t1 (and (fx< grew 2048) (fx= m0 m1))
+         (t2 (chk t1 (or vg (and (fx< grew 2048) (fx= m0 m1)))
                   "create and destroy cycles keep mappings and virtual size constant"))
          (tbl (table))
          (bad (create! tbl nil 'metal 4243))
-         (te (table-error tbl)))
-    (chk t2 (and (fx= (g/cabientry-status (res-entry bad)) -1) (fx= (car te) -1)
+         (te (table-error tbl))
+         (page (ffi-read-ptr (g/cabitable-ptr tbl) 152))
+         (t3 (chk t2 (= page (if (host-darwin?) 1099520016384 181795028992))
+                  "the reused header remembers the error metadata page")))
+    (chk t3 (and (fx= (g/cabientry-status (res-entry bad)) -1) (fx= (car te) -1)
                  (fx= (g/cabi-table-destroy! tbl) 0))
          "error slots still work after churn, so earlier tables handed their headers back")))
 
