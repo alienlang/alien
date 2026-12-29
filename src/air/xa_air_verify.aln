@@ -726,7 +726,7 @@
 
 ;; Whitelists the supported Linux x86-64 syscall names permitted in l.sys instructions.
 (def- xa-air-v-known-sys-p (sname)
-  (xa-air-v-tok-in-p sname "|read|write|open|close|stat|fstat|lstat|poll|lseek|mmap|mprotect|munmap|madvise|mlock|brk|rt_sigaction|ioctl|pread64|pwrite64|pipe|sched_yield|sched_getaffinity|dup|dup2|nanosleep|getpid|socket|connect|accept|sendto|recvfrom|shutdown|bind|listen|setsockopt|getsockopt|clone|fork|execve|exit|wait4|waitid|kill|setpgid|fcntl|flock|fsync|fdatasync|ftruncate|fallocate|getcwd|chdir|rename|mkdir|rmdir|unlink|readlink|chmod|umask|getrlimit|getuid|getgid|geteuid|getegid|getppid|arch_prctl|gettid|futex|getdents64|clock_gettime|exit_group|openat|mkdirat|newfstatat|unlinkat|readlinkat|renameat|fchmodat|faccessat|faccessat2|ppoll|dup3|pipe2|renameat2|getrandom|statx|prctl|accept4|prlimit64|seccomp|close_range|fchmod|io_uring_setup|io_uring_enter|"))
+  (xa-air-v-tok-in-p sname "|read|write|open|close|stat|fstat|lstat|poll|lseek|mmap|mprotect|munmap|madvise|mlock|brk|rt_sigaction|ioctl|pread64|pwrite64|pipe|sched_yield|sched_getaffinity|dup|dup2|nanosleep|getpid|socket|connect|accept|sendto|recvfrom|shutdown|bind|listen|setsockopt|getsockopt|clone|fork|execve|exit|wait4|waitid|kill|setpgid|fcntl|flock|fsync|fdatasync|ftruncate|fallocate|getcwd|chdir|rename|mkdir|rmdir|unlink|readlink|chmod|umask|getrlimit|getuid|getgid|geteuid|getegid|getppid|arch_prctl|gettid|futex|getdents64|clock_gettime|exit_group|openat|mkdirat|newfstatat|unlinkat|readlinkat|renameat|fchmodat|faccessat|faccessat2|ppoll|dup3|pipe2|renameat2|getrandom|statx|prctl|accept4|prlimit64|seccomp|close_range|fchmod|io_uring_setup|io_uring_enter|tgkill|rt_sigprocmask|"))
 
 ;; Checks whether an operand refers to static imm-data or an immutable SSA value.
 (def- xa-air-v-op-immutable-p (op valtbl blocks)
@@ -1645,11 +1645,11 @@
      (xa-air-v-operands-typed-p (cdr args) ty valtbl data-map))
     (t nil)))
 
-;; Match the 45 canonical __acr_b_* builtin closure symbols emitted by xa-acr-pass.
+;; Match the canonical __acr_b_* builtin closure symbols emitted by xa-acr-pass.
 (def- xa-air-v-acr-clo-target-p (name)
   (and (string-eq-at name 0 "__acr_b_")
     (let ((s (sub name 8 (len name))))
-      (xa-air-v-tok-in-p s "|self|spawn|send|recv|recv_timeout|recv_mbox_raw|monitor|read_file|write_file|append_file|bytes_write_file|fd_flock|fd_fdatasync|fd_fsync_dir|sys_stat|sys_mkdir|sys_rename|sys_unlink|read_line|sys_exec|proc_spawn|proc_spawn_pgrp|proc_kill_pgrp|proc_write|proc_read_line|proc_wait|sys_lstat|sys_readlink|sys_getcwd|sys_readdir|unix_listen|unix_connect|unix_accept|unix_read_line|unix_read_line_bounded|unix_write|unix_write_bounded|unix_close|future|force|pmap|pmap_vec|pfold|par_run|node_listen|node_connect|shm_ring_call|"))))
+      (xa-air-v-tok-in-p s "|self|spawn|send|recv|recv_timeout|recv_mbox_raw|monitor|read_file|write_file|append_file|bytes_write_file|fd_flock|fd_fdatasync|fd_fsync_dir|sys_fd_read_bytes|sys_stat|sys_mkdir|sys_rename|sys_unlink|read_line|sys_exec|proc_spawn|proc_spawn_pgrp|proc_kill_pgrp|proc_write|proc_read_line|proc_wait|sys_lstat|sys_readlink|sys_getcwd|sys_readdir|unix_listen|unix_connect|unix_accept|unix_read_line|unix_read_line_bounded|unix_write|unix_write_bounded|unix_close|future|force|pmap|pmap_vec|pfold|par_run|node_listen|node_connect|shm_ring_call|"))))
 
 ;; Require a known local target, or a capture-free registered builtin, ACR builtin, or XAO sibling.
 (def- xa-air-v-boxed-clo-target-p (args fn-map)

@@ -1,0 +1,163 @@
+;;; tests/acr/dirty_io/t19_acr_fd_read_kill.aln -- A byte written after exit-actor returns never goes to the killed reader
+;;; Runs itself again for each case:
+;;;   --two        two actors kill one reader at the same time, and each writes one byte when its own call returns. Runs
+;;;                with 4 and with 8 scheduler workers, because the two calls must overlap.
+;;;   --hold-read  the worker loses its CPU between its last look at the kill flag and read(2), so that every signal of
+;;;                the first 100 ms comes too early to interrupt the read.
+;;;   --hold-kill  the kill loses its CPU right before it sends the signal, and the read ends meanwhile. The worker must
+;;;                not go on to its next job before the signal was sent.
+;;; The last two need testdata/fd_read_hold.als, which stops a thread with ptrace, and so build/alien, cc and an x86-64
+;;; kernel. The PASS line says when they did not run.
+
+(import acr_supervisor :as sup)
+
+;; Stop with a diagnostic unless ok holds.
+(def- check ((label str) ok) -> bool
+  (if ok t (error (cat "t19_acr_fd_read_kill FAIL: " label))))
+
+;; Milliseconds since t0.
+(def- ms-since ((t0 i64)) -> i64 !io (/ (- (sys-time-ns) t0) 1000000))
+
+;; Read once, up to 77 bytes: the tracer knows the read by that length.
+(def- reader ((parent pid) (fd i64)) (!io !fs-ro !actors)
+  (send parent 'ready)
+  (send parent (list 'read (u8-vec-len (sys-fd-read-bytes fd 77)))))
+
+;; Start a reader of fd and give it ms to block.
+(def- start-reader ((fd i64) (ms i64)) -> pid (!io !fs-ro !actors)
+  (let ((p (spawn reader (list (self) fd))))
+    (check "the reader starts" (recv-match ('ready t) ((:after 5000) nil)))
+    (recv-timeout ms)
+    p))
+
+;; Kill p at time at, then write one byte.
+(def- killer ((parent pid) (p pid) (fd i64) (at-ns i64)) (!io !fs !actors)
+  (spin-until at-ns)
+  (sup/exit-actor p 'kill)
+  (sys-fd-write-bytes fd "x" 0 1)
+  (send parent 'done))
+
+;; Spin until the clock reaches at-ns, so that two actors go on together.
+(def- spin-until ((at-ns i64)) -> i64 !io (if (fx< (sys-time-ns) at-ns) (spin-until at-ns) 0))
+
+;; Bytes that are in the FIFO now. nb is a descriptor of it with O_NONBLOCK.
+(def- bytes-left ((nb i64)) -> i64 (!io !fs-ro !try)
+  (let ((r (xa-try (lambda () (sys-fd-read-bytes nb 16))))) (if (eq (at r 0) 'ok) (u8-vec-len (at r 1)) 0)))
+
+;; Wait for the end of a killed reader.
+(def- await-down ((p pid)) -> bool !actors
+  (check "the killed reader ends" (recv-match ((list 'down who _) :when (equal who p) t) ((:after 5000) nil))))
+
+;; Bytes lost in n rounds with two kills each.
+(def- two-rounds ((n i64) (fd i64) (nb i64) (lost i64)) -> i64 (!io !fs !actors !try)
+  (if (fx= n 0) lost
+    (let* ((p (start-reader fd 2)) (at-ns (fx+ (sys-time-ns) 300000)))
+      (monitor p)
+      (spawn killer (list (self) p fd at-ns))
+      (spawn killer (list (self) p fd at-ns))
+      (check "both kills return" (and (recv-match ('done t) ((:after 5000) nil)) (recv-match ('done t) ((:after 5000) nil))))
+      (await-down p)
+      (two-rounds (fx- n 1) fd nb (fx+ lost (fx- 2 (bytes-left nb)))))))
+
+;; Write one byte after ms.
+(def- late-writer ((fd i64) (ms i64)) (!io !fs !actors)
+  (recv-timeout ms) (sys-fd-write-bytes fd "y" 0 1))
+
+;; Kill a reader whose worker the tracer stops before read(2).
+(def- hold-read ((fd i64) (nb i64)) -> str (!io !fs !actors !try)
+  (let* ((p (start-reader fd 200)) (_m (monitor p)) (t0 (sys-time-ns)))
+    (sup/exit-actor p 'kill)
+    (let ((ms (ms-since t0)))
+      (sys-fd-write-bytes fd "x" 0 1)
+      (await-down p)
+      (let ((k (bytes-left nb)))
+        (check (cat "the kill returned after " (str ms) " ms and the byte written then was lost") (fx= k 1))
+        (check (cat "the kill took " (str ms) " ms") (and (fx>= ms 90) (fx< ms 5000)))
+        (cat "kill=" (str ms) "ms")))))
+
+;; Kill a reader while the tracer stops the kill before its first signal, and end the read with input meanwhile.
+(def- hold-kill ((fd i64) (nb i64)) -> str (!io !fs !actors !try)
+  (let ((p (start-reader fd 200)))
+    (monitor p)
+    (spawn late-writer (list fd 100))
+    (sup/exit-actor p 'kill)
+    (await-down p)
+    (check "the read took the byte" (fx= (bytes-left nb) 0))
+    (sys-fd-write-bytes fd "z" 0 1)
+    (start-reader fd 0)
+    (check "the next read works" (recv-match ((list 'read 1) t) ((:after 5000) nil)))
+    "ok"))
+
+;; Open a FIFO twice, for reading and writing and with O_NONBLOCK, and run one case on it.
+(def- run-mode ((mode str)) -> i64 (!io !fs !exec !actors !try)
+  (let ((path (cat "/tmp/alien-t19-kill-" (str (sys-time-ns)))))
+    (check "mkfifo" (fx= (car (sys-exec (list "mkfifo" path) "")) 0))
+    (let ((fd (fd-open path 2 0)) (nb (fd-open path 128 0)))
+      (sys-unlink path)
+      (print (cat "PASS t19 " mode ": "
+        (cond ((equal mode "--hold-read") (hold-read fd nb))
+              ((equal mode "--hold-kill") (hold-kill fd nb))
+              (t (let ((lost (two-rounds 250 fd nb 0))) (check (cat "two kills: lost " (str lost) " of 500 bytes") (fx= lost 0)) "lost=0")))))
+      0)))
+
+;; True on an x86-64 host, also when this program itself is AArch64 under qemu.
+(def- x64-host-p () -> bool !exec (fx>= (string-find (nth 1 (sys-exec (list "uname" "-m") "")) "x86_64" 0) 0))
+
+;; Run this program again under prefix, with emu in front of it. Returns its status and output.
+(def- rerun ((prefix (list str)) (emu (list str)) (mode str)) -> (list any) (!fs-ro !exec)
+  (sys-exec (append prefix (append emu (list (sys-readlink "/proc/self/exe") "--" mode))) ""))
+
+;; Require the PASS line of a run and pass it on.
+(def- passed ((mode str) (r (list any))) -> bool !io
+  (check (cat mode ": rc=" (str (car r)) " " (nth 1 r) (nth 2 r))
+    (and (fx= (car r) 0) (fx>= (string-find (nth 1 r) (cat "PASS t19 " mode) 0) 0)))
+  (print (sub (nth 1 r) 0 (fx- (len (nth 1 r)) 1)))
+  t)
+
+;; Build the tracer at out. Returns nil when build/alien or cc is missing.
+(def- build-hold ((out str)) -> bool (!io !fs !exec)
+  (if (or (null (sys-stat "build/alien")) (not (fx= (car (sys-exec (list "/bin/sh" "-c" "command -v cc") "")) 0)))
+    nil
+    (let* ((obj (cat out ".o"))
+           (c (sys-exec (list "build/alien" "--alien-s" "--target" "x86-64-linux" "--allow-syscall" "-O2" "--verify-ir"
+                          "--file" "tests/acr/testdata/fd_read_hold.als" "--out-obj" obj) ""))
+           (_c (check (cat "compile fd_read_hold.als: " (nth 2 c)) (fx= (car c) 0)))
+           (l (sys-exec (list "cc" "-no-pie" "-Wl,-z,noexecstack,--defsym,main=fd_read_hold_main" "-o" out obj) "")))
+      (sys-unlink obj)
+      (check (cat "link fd_read_hold.als: " (nth 2 l)) (fx= (car l) 0)))))
+
+;; Run one traced case. Status 120 means that a loaded machine ran the threads too late for the tracer to stop one, so
+;; that nothing was tested: try again, up to n times in all.
+(def- held-run ((out str) (letter str) (mode str) (n i64)) -> (list any) (!fs-ro !exec)
+  (let ((r (rerun (list out letter) nil mode)))
+    (if (and (fx= (car r) 120) (fx> n 1)) (held-run out letter mode (fx- n 1)) r)))
+
+;; Run the two traced cases and name the result.
+(def- run-held ((emu (list str)) (out str)) -> str (!io !fs !exec)
+  (cond
+    ((or emu (not (x64-host-p))) "skipped (needs an x86-64 process)")
+    ((not (build-hold out)) "skipped (needs build/alien and cc)")
+    (t
+     (let ((r (held-run out "r" "--hold-read" 5)))
+       (if (fx= (car r) 77) (progn (sys-unlink out) "skipped (ptrace is not allowed)")
+         (progn (passed "--hold-read" r)
+           (passed "--hold-kill" (held-run out "k" "--hold-kill" 5))
+           (sys-unlink out)
+           "ok"))))))
+
+;; Run every case in a process of its own.
+(def- run-all () -> i64 (!io !fs !exec)
+  (if (null (sys-stat "/proc/self/exe")) (progn (print "PASS t19_acr_fd_read_kill: skipped (not Linux)") 0)
+    (let* ((efd (fd-open (sys-readlink "/proc/self/exe") 0 0)) (elf (u8-vec-ref (sys-fd-read-bytes efd 20) 18)) (_c (fd-close efd))
+           ;; ELF machine 183 is AArch64. On an x86-64 host the program runs under qemu.
+           (emu (if (and (fx= elf 183) (x64-host-p)) (list "qemu-aarch64") nil)))
+      (passed "--two" (rerun (list "/usr/bin/env" "ALIEN_ACR_WORKERS=4") emu "--two"))
+      (passed "--two" (rerun (list "/usr/bin/env" "ALIEN_ACR_WORKERS=8") emu "--two"))
+      (let ((held (run-held emu (cat "/tmp/alien-t19-hold-" (str (sys-time-ns))))))
+        (print (cat "PASS t19_acr_fd_read_kill: two=ok held=" held)))
+      0)))
+
+;; Pick the mode.
+(def xa-cli-main () -> i64 (!io !fs !exec !actors !try)
+  (let ((args (cli-args)))
+    (if (null args) (run-all) (run-mode (car args)))))

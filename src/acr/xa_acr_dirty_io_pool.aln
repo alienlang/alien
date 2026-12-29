@@ -956,6 +956,8 @@ $x45 job 56 rc)))"))
                         (arg3 i64 (load i64 (i64->ptr job) 48))
                         (nofollow i64 (if (== (arch-id) 0) 131072 32768)))
                       ($@ $__0) ($@ $__1) ($@ $__2) ($@ $__3) ($@ $__4)
+                      (impl (acr-no-fd-read (progn))
+                        (portable (if (== op 26) (call-void "rt_acr_dio_exec_fd_read" job arg0 arg1 arg2))))
                       (if (and (>= op 23) (<= op 25)) (call-void "rt_acr_dio_exec_fd" job op arg0 arg1))))) '($__0 $__1 $__2 $__3 $__4) (list (xa-acr-dio-dispatch-read) (xa-acr-dio-dispatch-write) (xa-acr-dio-dispatch-stat) (xa-acr-dio-dispatch-paths-and-proc) (xa-acr-dio-dispatch-ring-and-streams))))
 
 ;; Emit lane selection and OS thread creation.
@@ -1009,6 +1011,7 @@ $x45 job 56 rc)))"))
                   ;; Return 1 for blocking-class job ops capped at 56/64 (slow lane) or 24/32 (fast lane).
                   (routine "rt_acr_dio_job_blocking" ((job i64)) -> (i64) (attrs noguard)
                     (let ((op i64 (load i64 (i64->ptr job) 16)))
+        (impl (acr-no-fd-read (progn)) (portable (if (== op 26) (ret 1))))
         (ret (if (or (== op 14) (and (>= op 18) (<= op 21))) 1 0))))) '($__0 $__1) (xa-acr-dio-maybe-grow-routine "rt_acr_dio_maybe_grow" "acr_dio_" 56 64 64 0) (xa-acr-dio-maybe-grow-routine "rt_acr_dio_fast_maybe_grow" "acr_dio_fast_" 24 25 32 1)))
 
 ;; Emit cancellation and resource cleanup for queued work.

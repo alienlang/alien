@@ -1,5 +1,5 @@
 ;;; tests/multi_target/fixtures/lib_host_util.aln -- Shared parts of the Alien hosts that load or link Alien libraries:
-;;; acr_lib_mobile/{m4,fail,rbuf}_host.aln, android/{lib,dl,acr_lib,worker_detach}_host.aln and
+;;; acr_lib_mobile/{m4,fail,rbuf,fdsig}_host.aln, android/{lib,dl,acr_lib,worker_detach}_host.aln and
 ;;; fixtures/mobile_ml_{sampler,jni}_host.aln. mt_test_helpers.aln builds and links them: each is a `--lib --lib-prefix
 ;;; h_` object whose export h_main is the C main. The lh_* probes of leaf_cabi/cs_{x64,a64}.S carry the calls into the
 ;;; library under test. On x86-64 Linux a host keeps its thread context in the other register than the library (r15 for a

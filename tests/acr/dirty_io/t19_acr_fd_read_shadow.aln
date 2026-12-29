@@ -1,0 +1,20 @@
+;;; tests/acr/dirty_io/t19_acr_fd_read_shadow.aln -- A program's own sys-fd-read-bytes is never sent to the I/O pool
+;;; The ACR pass redirects the builtin only. A definition with the same name must run as written, called or as a value.
+
+;; Shadow the builtin with a function that reads nothing.
+(def sys-fd-read-bytes ((fd i64) (n i64)) -> i64 (fx+ (fx* fd 1000) n))
+
+;; Apply f to a descriptor that does not exist, for which the builtin would raise.
+(def- via (f) !dyn (funcall f -7 5))
+
+;; Call the shadow directly and as a value inside an actor. The capability check goes by name, so it asks for the builtin's.
+(def- worker ((parent pid)) (!io !fs-ro !actors !dyn)
+  (send parent (list (sys-fd-read-bytes -7 5) (via sys-fd-read-bytes) (apply sys-fd-read-bytes (list 2 3)))))
+
+;; Require the shadow's results.
+(def xa-cli-main () -> i64 (!io !fs-ro !actors !dyn)
+  (spawn worker (list (self)))
+  (let ((r (recv-timeout 5000)))
+    (if (and (pairp r) (equal (cdr r) (list -6995 -6995 2003)))
+      (progn (print "PASS t19_acr_fd_read_shadow: direct, funcall and apply run the program's definition") 0)
+      (error (cat "t19_acr_fd_read_shadow FAIL: " (str r))))))

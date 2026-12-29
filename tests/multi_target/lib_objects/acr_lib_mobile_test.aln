@@ -10,7 +10,8 @@
 ;;;   while a green actor is alive, with the library still usable, and returns 0 once it exits; fail_*_lib.aln prove
 ;;;   that init code which spawns an actor and then fails rolls every ACR thread back (init -1, shutdown 0 after the
 ;;;   actor exits, -1 while it lives) without releasing globals a live thread still uses; rbuf_lib.aln proves 8 host
-;;;   threads reading TCP at once never receive another connection's bytes; the linked Alien host runs the same
+;;;   threads reading TCP at once never receive another connection's bytes; fdsig_lib.aln proves that a killed read never
+;;;   signals a handler of the host and leaves none of the library's behind; the linked Alien host runs the same
 ;;;   workload in a native and two static Bionic builds, using an API table compiled from the generated header;
 ;;; - aarch64-linux: builds the host object and audits the library object, then links and runs the 3 glibc
 ;;;   dlopen cycles when the cross toolchain and QEMU are available;
@@ -298,7 +299,7 @@
               (rc (if built (m4t-caller (list cc) "x86-64-linux" dir "x64lin" nil) (list 1 "" "")))
               (s1c (tally3-check s1 n4 (m4t-caller-ok-p rc)))
               (s2a (if (fx= (len cxx) 0) (tally3-skip s1c n3 "c++") (tally3-check s1c n3 (and lk (m4t-cxx-header-ok cxx dir)))))
-              (s2 (m4t-linux-rbuf (m4t-linux-init-fail (m4t-linux-busy s2a dir cc) dir cc) dir cc)))
+              (s2 (m4t-linux-fdsig (m4t-linux-rbuf (m4t-linux-init-fail (m4t-linux-busy s2a dir cc) dir cc) dir cc) dir cc)))
          (if (fx= (len strace) 0)
            (tally3-skip s2 n2 "strace")
            (let* ((log (cat dir "/m4.strace"))
@@ -339,6 +340,26 @@
     (print (cat "  [INFO] " (s/replace-all (s/trim-right (nth 1 r)) "\n" " | ")))
     (tally3-check st "x86-64-linux: 8 host threads reading TCP at once each get only their own connection's bytes (both probe fills)"
       (and b (fx= (nth 0 r) 0) (has-substr-p (nth 1 r) "RB:PASS") (fx= (nth 0 r0) 0) (has-substr-p (nth 1 r0) "RB:PASS")))))
+
+;; x86-64-linux: a kill ends a blocked read promptly with a signal that the host does not own, also after the host took
+;; SIGURG over, and shutdown resets every signal that library workers used. The same holds in a host that blocks the
+;; real-time signals, and the library takes none of those that it does not use.
+(def m4t-linux-fdsig ((st (list i64)) (dir str) (cc str)) -> (list i64) (!io !fs !exec)
+  (let* ((obj (cat dir "/fdsig.o"))
+         (bin (cat dir "/fdsig_host"))
+         (b (and (m4t-ok (list "build/alien" "--acr" "--lib" "--lib-dir" "lib" "--target" "x86-64-linux" "--file"
+                               (m4t-fx "fdsig_lib.aln") "--out-obj" obj))
+                 (m4t-host "x86-64-linux" "fdsig_host" dir "fdsig_host")
+                 (m4t-ok (lib-host-link (list cc) "x86-64-linux" (cat bin ".o") (list obj "-pthread") bin))))
+         (r (if b (m4t-run-for 60 (list bin)) (list 1 "" "")))
+         (r0 (if b (m4t-run-for 60 (lib-host-fill0 (list bin))) (list 1 "" "")))
+         (rb (if b (m4t-run-for 60 (list bin "blocked")) (list 1 "" "")))
+         (s1 (progn (print (cat "  [INFO] " (s/replace-all (s/trim-right (nth 1 r)) "\n" " | ")))
+               (tally3-check st "x86-64-linux: killing a blocked read never signals a SIGURG handler of the host, and shutdown resets SIGURG and signal 64"
+                 (and b (fx= (nth 0 r) 0) (has-substr-p (nth 1 r) "FDSIG:PASS") (fx= (nth 0 r0) 0) (has-substr-p (nth 1 r0) "FDSIG:PASS"))))))
+    (print (cat "  [INFO] " (s/replace-all (s/trim-right (nth 1 rb)) "\n" " | ")))
+    (tally3-check s1 "x86-64-linux: a kill ends a blocked read in a host that blocks signals 40 to 64 and takes SIGURG over, and the host keeps its signals"
+      (and b (fx= (nth 0 rb) 0) (has-substr-p (nth 1 rb) "FDSIG:PASS")))))
 
 ;; Build fail_<mode>_lib.aln into dir/libfail_<mode>.so and run fail_host on it; returns its (status stdout stderr).
 (def m4t-fail-run ((dir str) (cc str) (mode str)) -> (list any) (!io !fs !exec)

@@ -1,0 +1,383 @@
+;;; tests/acr/dirty_io/t19_acr_fd_read_dirtyio.aln -- sys-fd-read-bytes must not block an ACR scheduler worker
+;;; Actors read from an empty FIFO while others have to run. With ALIEN_ACR_WORKERS=1 an inline read(2) starves them.
+;;; Covers direct and first-class calls, both buffer sizes, end of input, errors, actors that share one descriptor,
+;;; forced exits, regular files and native main. On Linux it then runs itself again, once with one dirty worker (--grow)
+;;; and once under testdata/fd_read_fds.als (--fds), which opens sockets, eventfds, terminals and a pipe that a second
+;;; process reads. That part needs build/alien and cc, and the PASS line says when it did not run.
+
+(import acr_supervisor :as sup)
+
+;; Stop with a diagnostic unless ok holds.
+(def- check ((label str) ok) -> bool
+  (if ok t (error (cat "t19_acr_fd_read_dirtyio FAIL: " label))))
+
+;; Milliseconds since t0.
+(def- ms-since ((t0 i64)) -> i64 !io (/ (- (sys-time-ns) t0) 1000000))
+
+;; Open a FIFO that has no other opener, for reading and writing so that the open itself cannot wait.
+(def- open-fifo ((path str)) -> i64 (!fs !exec)
+  (check "mkfifo" (fx= (car (sys-exec (list "mkfifo" path) "")) 0))
+  (let ((fd (fd-open path 2 0))) (check "open FIFO" (fx>= fd 0)) fd))
+
+;; Announce the reader, then report the length and the last byte (-1 when empty) of one read.
+(def- reader (read-fn (parent pid) (fd i64) (n i64)) (!dyn !actors)
+  (send parent (list 'ready (self)))
+  (let* ((b (funcall read-fn fd n)) (k (u8-vec-len b)))
+    (send parent (list 'got k (if (fx> k 0) (u8-vec-ref b (fx- k 1)) -1)))))
+
+;; Pass the builtin as a value: a closure cannot be a spawn argument.
+(def- value-reader ((parent pid) (fd i64) (n i64)) (!dyn !io !fs-ro !actors)
+  (reader sys-fd-read-bytes parent fd n))
+
+;; The same with a direct call of the builtin.
+(def- direct-reader ((parent pid) (fd i64) (n i64)) (!io !fs-ro !actors)
+  (send parent (list 'ready (self)))
+  (let* ((b (sys-fd-read-bytes fd n)) (k (u8-vec-len b)))
+    (send parent (list 'got k (if (fx> k 0) (u8-vec-ref b (fx- k 1)) -1)))))
+
+;; Let ten timers fire, report that, then give the parked reader its bytes.
+(def- ticking-writer ((parent pid) (fd i64) (s str) (left i64)) (!io !fs !actors)
+  (if (fx> left 0)
+    (progn (recv-timeout 1) (ticking-writer parent fd s (fx- left 1)))
+    (progn (send parent (list 'ticked)) (sys-fd-write-bytes fd s 0 (len s)))))
+
+;; Pid of the next reader that announced itself.
+(def- await-ready () !actors
+  (recv-match ((list 'ready p) p) ((:after 5000) (error "t19_acr_fd_read_dirtyio FAIL: reader did not start"))))
+
+;; Length and last byte of the next completed read, or nil after ms.
+(def- await-got ((ms i64)) !actors
+  (recv-match ((list 'got k b) (list k b)) ((:after ms) nil)))
+
+;; Start a reader with spawn-reader, make another actor run and write while it waits, and return the elapsed time.
+(def- progress-case ((label str) (fd i64) (s str) spawn-reader) -> i64 (!dyn !io !fs !actors)
+  (let ((t0 (sys-time-ns)))
+    (funcall spawn-reader)
+    (await-ready)
+    (spawn ticking-writer (list (self) fd s 10))
+    (check (cat label ": other actors run during the read")
+      (recv-match ((list 'ticked) t) ((:after 3000) nil)))
+    (check (cat label ": bytes") (equal (await-got 3000) (list (len s) (byte s (fx- (len s) 1)))))
+    (ms-since t0)))
+
+;; Start n direct readers of fd and return their pids.
+(def- start-readers ((n i64) (fd i64) (acc (list pid))) -> (list pid) (!io !fs-ro !actors)
+  (if (fx= n 0) acc
+    (progn (spawn direct-reader (list (self) fd 1))
+      (start-readers (fx- n 1) fd (cons (await-ready) acc)))))
+
+;; Count completed one-byte reads until none arrives for ms.
+(def- count-got ((want i64) (ms i64) (n i64)) -> i64 !actors
+  (if (fx= n want) n
+    (let ((g (await-got ms))) (if (null g) n (progn (check "one byte each" (equal g (list 1 120))) (count-got want ms (fx+ n 1)))))))
+
+;; Kill actor p and require a prompt abnormal exit.
+(def- kill-reader ((p pid)) -> bool !actors
+  (monitor p)
+  (sup/exit-actor p 'kill)
+  (recv-match ((list 'down who why) :when (equal who p) (check "killed reader exits abnormally" (eq why 'error)))
+    ((:after 2000) (check "kill does not wait for a writer" nil))))
+
+;; Kill every pid in ps that is still alive.
+(def- kill-all ((ps (list pid))) -> bool !actors
+  (if (null ps) t (progn (monitor (car ps)) (sup/exit-actor (car ps) 'kill)
+    (check "kill among readers that share a descriptor"
+      (recv-match ((list 'down who _) :when (equal who (car ps)) t) ((:after 2000) nil)))
+    (kill-all (cdr ps)))))
+
+;; One byte wakes every reader of a shared FIFO, but only one gets it. The others must go on waiting where a kill can
+;; reach them, and bytes for all must reach all, also with more readers than the pool runs at once.
+(def- shared-case ((fd i64)) -> bool (!io !fs !actors)
+  (let ((ps (start-readers 8 fd nil)))
+    (recv-timeout 30)
+    (sys-fd-write-bytes fd "x" 0 1)
+    (check "one byte reaches one reader" (fx= (count-got 8 100 0) 1))
+    (kill-all ps))
+  ;; The pool runs 56 readers at once. A kill must also reach those that still queue.
+  (kill-all (start-readers 64 fd nil))
+  (start-readers 80 fd nil)
+  (sys-fd-write-bytes fd (string-join (list "xxxxxxxxxx" "xxxxxxxxxx" "xxxxxxxxxx" "xxxxxxxxxx" "xxxxxxxxxx" "xxxxxxxxxx" "xxxxxxxxxx" "xxxxxxxxxx") "") 0 80)
+  (check "80 bytes reach 80 readers" (fx= (count-got 80 3000 0) 80)))
+
+;; A reader killed while it waits must consume nothing, with either buffer.
+(def- kill-case ((fd i64) (n i64)) -> bool (!io !fs !actors)
+  (spawn direct-reader (list (self) fd n))
+  (let ((p (await-ready)))
+    (recv-timeout 30)
+    (kill-reader p)
+    (sys-fd-write-bytes fd "after" 0 5)
+    (check "bytes written after the kill stay readable" (fx= (u8-vec-len (sys-fd-read-bytes fd 100)) 5))))
+
+;; Signals queued for this user, from /proc/self/status, or 0 where there is no such line. Every POSIX timer holds one.
+(def- queued-signals () -> i64 !fs-ro
+  (let* ((s (if (null (sys-stat "/proc/self/status")) "" (read-file "/proc/self/status"))) (i (string-find s "\nSigQ:\t" 0)))
+    (if (fx< i 0) 0 (int (sub s (fx+ i 7) (string-find s "/" i))))))
+
+;; Kill n readers one after another, each once it has had time to block.
+(def- kill-many ((fd i64) (n i64)) -> bool (!io !fs !actors)
+  (if (fx= n 0) t
+    (progn (spawn direct-reader (list (self) fd 16))
+      (let ((p (await-ready))) (recv-timeout 2) (kill-reader p))
+      (kill-many fd (fx- n 1)))))
+
+;; Wait up to ms for the count to fall to limit. Other processes of this user add to it for a while.
+(def- settle-queued ((limit i64) (ms i64)) -> i64 (!fs-ro !actors)
+  (let ((q (queued-signals)))
+    (if (or (fx<= q limit) (fx<= ms 0)) q (progn (recv-timeout 10) (settle-queued limit (fx- ms 10))))))
+
+;; A kill must leave nothing behind: no signal in a queue and no timer. qemu gives a process no more than 32 timers.
+(def- timers-case ((fd i64)) -> bool (!io !fs !actors)
+  (let ((q0 (queued-signals)))
+    (kill-many fd 150)
+    (let ((q (settle-queued (fx+ q0 16) 3000)))
+      (check (cat "150 kills leave no timer or signal: queued " (str q0) " -> " (str q)) (fx<= q (fx+ q0 16))))))
+
+;; Closing the last writer ends a parked read with an empty vector.
+(def- eof-case ((path str)) -> bool (!io !fs !exec !actors)
+  (let* ((w (open-fifo path)) (r (fd-open path 0 0)))
+    (sys-unlink path)
+    (spawn direct-reader (list (self) r 16))
+    (await-ready)
+    (check "no end of input while a writer is open" (null (await-got 30)))
+    (fd-close w)
+    (check "end of input" (equal (await-got 3000) (list 0 -1)))
+    (fx= (fd-close r) 0)))
+
+;; In an actor: argument errors stay catchable, zero bytes need no descriptor to be ready, and a file reads in order.
+(def- edge-actor ((parent pid) (fifo i64) (path str)) (!io !fs !actors !try)
+  (let* ((bad (xa-try (lambda () (sys-fd-read-bytes 1000000 4))))
+         (neg (xa-try (lambda () (sys-fd-read-bytes -1 4))))
+         (big (xa-try (lambda () (sys-fd-read-bytes fifo 268435457))))
+         (zero (u8-vec-len (sys-fd-read-bytes fifo 0)))
+         (_w (write-file path "abcdef")) (fd (fd-open path 0 0))
+         (a (sys-fd-read-bytes fd 4)) (b (sys-fd-read-bytes fd 8192)) (c (sys-fd-read-bytes fd 4)))
+    (fd-close fd) (sys-unlink path)
+    (send parent (list 'edge (at bad 0) (at neg 0) (at big 0) zero (u8-vec-len a) (u8-vec-ref a 3) (u8-vec-len b)
+                   (u8-vec-ref b 1) (u8-vec-len c)))))
+
+;; Read up to 16 bytes at a time and report each count, until killed.
+(def- live-reader ((parent pid) (fd i64)) (!io !fs-ro !actors)
+  (send parent (list 'took (u8-vec-len (sys-fd-read-bytes fd 16))))
+  (live-reader parent fd))
+
+;; Start n live readers of fd and return their pids.
+(def- start-live ((n i64) (fd i64) (acc (list pid))) -> (list pid) (!io !fs-ro !actors)
+  (if (fx= n 0) acc (start-live (fx- n 1) fd (cons (spawn live-reader (list (self) fd)) acc))))
+
+;; Add up what the live readers took until it reaches want or nothing comes for ms.
+(def- count-took ((want i64) (ms i64) (n i64)) -> i64 !actors
+  (if (fx>= n want) n
+    (let ((k (recv-match ((list 'took k) k) ((:after ms) -1)))) (if (fx< k 0) n (count-took want ms (fx+ n k))))))
+
+;; Kill every pid without waiting for its exit.
+(def- kill-now ((ps (list pid))) -> bool !actors
+  (if (null ps) t (progn (sup/exit-actor (car ps) 'kill) (kill-now (cdr ps)))))
+
+;; Bytes written right after 40 readers were killed must all reach the 8 live ones.
+(def- no-loss-case ((fd i64) (rounds i64)) -> bool (!io !fs !actors)
+  (if (fx= rounds 0) t
+    (let* ((dead (start-readers 40 fd nil)) (live (start-live 8 fd nil)))
+      (recv-timeout 10)
+      (kill-now dead)
+      (sys-fd-write-bytes fd (u8-vec-make 400 120) 0 400)
+      (let ((n (count-took 400 1000 0)))
+        (check (cat "killed readers take no bytes: live readers got " (str n) " of 400") (fx= n 400)))
+      (kill-all dead) (kill-all live)
+      (no-loss-case fd (fx- rounds 1)))))
+
+;; What one read gives: its length, or the error text.
+(def- outcome ((fd i64) (n i64)) (!io !fs-ro !try)
+  (let ((r (xa-try (lambda () (sys-fd-read-bytes fd n)))))
+    (if (eq (at r 0) 'ok) (list 'ok (u8-vec-len (at r 1))) (list 'err (at r 1)))))
+
+;; Send the outcome of one read.
+(def- outcome-actor ((parent pid) (fd i64) (n i64)) (!io !fs-ro !actors !try)
+  (send parent (list 'outcome (outcome fd n))))
+
+;; An actor's read must give what native main's read gives, and as soon. Every case here returns without input.
+(def- same-case ((label str) (fd i64) (kind sym)) -> bool (!io !fs-ro !actors !try)
+  (let* ((t0 (sys-time-ns)) (want (outcome fd 16)) (ms0 (ms-since t0)) (t1 (sys-time-ns))
+         (_p (spawn outcome-actor (list (self) fd 16)))
+         (got (recv-match ((list 'outcome r) r) ((:after 5000) 'none))) (ms1 (ms-since t1)))
+    (check (cat label ": main gives " (str want)) (eq (car want) kind))
+    (check (cat label ": the actor got " (str got) ", main " (str want)) (equal got want))
+    (check (cat label ": " (str ms1) " ms in an actor, " (str ms0) " ms in main") (fx< ms1 (fx+ ms0 500)))))
+
+;; Report the pid and the length of one read.
+(def- tagged-reader ((parent pid) (fd i64) (n i64)) (!io !fs-ro !actors)
+  (send parent (list 'ready (self)))
+  (send parent (list 'tagged (self) (u8-vec-len (sys-fd-read-bytes fd n)))))
+
+;; Start n tagged readers.
+(def- start-tagged ((n i64) (fd i64) (max-n i64) (acc (list pid))) -> (list pid) (!io !fs-ro !actors)
+  (if (fx= n 0) acc
+    (progn (spawn tagged-reader (list (self) fd max-n)) (start-tagged (fx- n 1) fd max-n (cons (await-ready) acc)))))
+
+;; Milliseconds that a kill of p takes until its exit is seen.
+(def- kill-ms ((label str) (p pid)) -> i64 (!io !actors)
+  (let ((t0 (sys-time-ns)))
+    (monitor p)
+    (sup/exit-actor p 'kill)
+    (check (cat label ": the kill ends the read") (recv-match ((list 'down who _) :when (equal who p) t) ((:after 3000) nil)))
+    (let ((ms (ms-since t0))) (check (cat label ": the kill took " (str ms) " ms") (fx< ms 1000)) ms)))
+
+;; The larger of two times.
+(def- later ((a i64) (b i64)) -> i64 (if (fx> a b) a b))
+
+;; Longest of n rounds: two actors read fd, one unit arrives, and the one that got nothing is killed.
+(def- pair-case ((label str) (fd i64) (max-n i64) (wfd i64) unit (rounds i64) (worst i64)) -> i64 (!io !fs !actors)
+  (if (fx= rounds 0) worst
+    (let ((ps (start-tagged 2 fd max-n nil)))
+      (recv-timeout 10)
+      (sys-fd-write-bytes wfd unit 0 (len unit))
+      (let* ((p (recv-match ((list 'tagged who _) who) ((:after 3000) nil)))
+             (_c (check (cat label ": one reader gets the unit") p))
+             (ms (kill-ms label (if (equal p (car ps)) (nth 1 ps) (car ps)))))
+        (pair-case label fd max-n wfd unit (fx- rounds 1) (later worst ms))))))
+
+;; Write one byte n times. The readers of the pipe and the second process compete for each.
+(def- drip ((wfd i64) (n i64)) -> i64 (!io !fs !actors)
+  (if (fx= n 0) 0 (progn (sys-fd-write-bytes wfd "x" 0 1) (if (fx= (mod n 8) 0) (recv-timeout 1) nil) (drip wfd (fx- n 1)))))
+
+;; Longest kill among ps.
+(def- kill-worst ((label str) (ps (list pid)) (worst i64)) -> i64 (!io !actors)
+  (if (null ps) worst (kill-worst label (cdr ps) (later worst (kill-ms label (car ps))))))
+
+;; A second process takes bytes that woke readers here. That must hold up neither a read of another descriptor nor a kill.
+(def- steal-case ((fifo i64) (rounds i64) (worst i64)) -> i64 (!io !fs !actors)
+  (if (fx= rounds 0) worst
+    (let* ((ps (start-tagged 12 51 1 nil)) (_d (drip 52 40)) (t0 (sys-time-ns)))
+      (spawn direct-reader (list (self) fifo 16))
+      (await-ready)
+      (sys-fd-write-bytes fifo "hello" 0 5)
+      (check "another descriptor is read while the pipe is shared" (equal (await-got 2000) (list 5 111)))
+      (check "that read is prompt" (fx< (ms-since t0) 1000))
+      (steal-case fifo (fx- rounds 1) (kill-worst "pipe shared with a process" ps worst)))))
+
+;; The cases that need the descriptors of testdata/fd_read_fds.als.
+(def- fds-main () -> i64 (!dyn !io !fs !exec !actors !try)
+  (let* ((path (cat "/tmp/alien-t19-fds-" (str (sys-time-ns)))) (fifo (open-fifo path))
+         (virgin (cat path "-virgin")) (_m (sys-exec (list "mkfifo" virgin) "")) (vfd (fd-open virgin 128 0)))
+    (sys-unlink path) (sys-unlink virgin)
+    (same-case "O_NONBLOCK pipe" 40 'err)
+    (same-case "write end of a pipe" 41 'err)
+    (same-case "O_NONBLOCK eventfd" 42 'err)
+    (same-case "listening TCP socket" 43 'err)
+    (same-case "socket with SO_RCVTIMEO" 44 'err)
+    (same-case "terminal with VMIN 0" 46 'ok)
+    (same-case "FIFO that never had a writer" vfd 'ok)
+    (let* ((one (u8-vec-from-list (list 1 0 0 0 0 0 0 0)))
+           (tty (pair-case "terminal" 48 1 49 "x" 10 0))
+           (efd (pair-case "eventfd" 50 8 50 one 10 0))
+           (sock (pair-case "socket with a long SO_RCVTIMEO" 53 1 54 "x" 10 0))
+           (pipe (steal-case fifo 10 0)))
+      (print (cat "PASS t19 --fds: same results as main; slowest kill: terminal=" (str tty) "ms eventfd=" (str efd)
+               "ms socket=" (str sock) "ms shared-pipe=" (str pipe) "ms"))
+      0)))
+
+;; Threads of this process.
+(def- thread-count () -> i64 !fs-ro (len (sys-readdir "/proc/self/task")))
+
+;; Read a whole file and report its length.
+(def- file-reader ((parent pid) (path str) (n i64)) (!io !fs !actors)
+  (let* ((fd (fd-open path 0 0)) (k (u8-vec-len (sys-fd-read-bytes fd n))))
+    (fd-close fd) (send parent (list 'got k 0))))
+
+;; Start k file readers.
+(def- start-files ((k i64) (path str) (n i64)) -> i64 (!io !fs !actors)
+  (if (fx= k 0) 0 (progn (spawn file-reader (list (self) path n)) (start-files (fx- k 1) path n))))
+
+;; Collect k file readers.
+(def- await-files ((k i64) (n i64)) -> bool !actors
+  (if (fx= k 0) t (progn (check "file length" (equal (await-got 20000) (list n 0))) (await-files (fx- k 1) n))))
+
+;; Overlapping reads of a large file must add threads to a pool of one worker. A round can miss the overlap.
+(def- grow-files ((path str) (n i64) (base i64) (rounds i64)) -> i64 (!io !fs !actors)
+  (start-files 6 path n)
+  (await-files 6 n)
+  (let ((k (thread-count)))
+    (if (fx> k base) (fx- k base)
+      (progn (check "file reads count as blocked: the pool did not grow" (fx> rounds 1)) (grow-files path n base (fx- rounds 1))))))
+
+;; With one dirty worker: overlapping file reads add workers, and two waiting reads leave one for a process.
+(def- grow-main () -> i64 (!dyn !io !fs !exec !actors !try)
+  (let* ((path (cat "/tmp/alien-t19-grow-" (str (sys-time-ns)))) (n 33554432) (fd (fd-open path 6 384)))
+    (fd-ftruncate fd n) (fd-close fd)
+    (start-files 1 path 16) (await-files 1 16)
+    (let ((added (grow-files path n (thread-count) 20)) (fifo (open-fifo (cat path "-fifo"))))
+      (sys-unlink path) (sys-unlink (cat path "-fifo"))
+      (let ((ps (start-readers 2 fifo nil)))
+        (spawn (lambda ((p pid)) (send p (list 'ran (car (sys-exec (list "true") ""))))) (list (self)))
+        (check "a process runs while two reads wait" (equal (recv-match ((list 'ran rc) rc) ((:after 5000) nil)) 0))
+        (kill-all ps))
+      (print (cat "PASS t19 --grow: workers added=" (str added)))
+      0)))
+
+;; True on an x86-64 host, also when this program itself is AArch64 under qemu.
+(def- x64-host-p () -> bool !exec (fx>= (string-find (nth 1 (sys-exec (list "uname" "-m") "")) "x86_64" 0) 0))
+
+;; Run this program again under prefix. Require its PASS line and pass it on.
+(def- rerun ((prefix (list str)) (mode str)) -> bool (!io !fs !exec)
+  (let* ((exe (sys-readlink "/proc/self/exe")) (efd (fd-open exe 0 0)) (machine (u8-vec-ref (sys-fd-read-bytes efd 20) 18))
+         (_c (fd-close efd))
+         ;; ELF machine 183 is AArch64. On an x86-64 host the program runs under qemu.
+         (emu (if (and (fx= machine 183) (x64-host-p)) (list "qemu-aarch64") nil))
+         (r (sys-exec (append prefix (append emu (list exe "--" mode))) "")))
+    (check (cat mode ": rc=" (str (car r)) " " (nth 1 r) (nth 2 r))
+      (and (fx= (car r) 0) (fx>= (string-find (nth 1 r) (cat "PASS t19 " mode) 0) 0)))
+    (print (sub (nth 1 r) 0 (fx- (len (nth 1 r)) 1)))
+    t))
+
+;; Build testdata/fd_read_fds.als at out for this host. False when build/alien or cc is missing.
+(def- build-fds ((out str)) -> bool (!io !fs !exec)
+  (let ((arch (if (x64-host-p) "x86-64" "aarch64")))
+    (if (or (null (sys-stat "build/alien")) (not (fx= (car (sys-exec (list "/bin/sh" "-c" "command -v cc") "")) 0)))
+      nil
+      (let ((c (sys-exec (list "build/alien" "--alien-s" "--target" (cat arch "-linux") "--allow-syscall" "-O2" "--verify-ir"
+                           "--file" "tests/acr/testdata/fd_read_fds.als" "--out-obj" (cat out ".o")) "")))
+        (check (cat "compile fd_read_fds.als: " (nth 2 c)) (fx= (car c) 0))
+        (let ((l (sys-exec (list "cc" "-no-pie" (cat "-Wl,-z,noexecstack,--defsym,main=fd_read_fds_"
+                                                  (if (equal arch "x86-64") "x86_64" arch)) "-o" out (cat out ".o")) "")))
+          (sys-unlink (cat out ".o"))
+          (check (cat "link fd_read_fds.als: " (nth 2 l)) (fx= (car l) 0)))))))
+
+;; Run the two extra modes on Linux and name the result.
+(def- rerun-all ((path str)) -> str (!io !fs !exec)
+  (if (null (sys-stat "/proc/self/exe")) "not Linux"
+    (progn
+      (rerun (list "/usr/bin/env" "ALIEN_ACR_DIRTY_WORKERS=1") "--grow")
+      (if (not (build-fds path)) "skipped (needs build/alien and cc)"
+        (progn (rerun (list path "/usr/bin/env") "--fds") (sys-unlink path) "ok")))))
+
+;; Run every case on one FIFO, whose name is gone as soon as it is open.
+(def- base-main () -> i64 (!dyn !io !fs !exec !actors !try)
+  (let* ((path (cat "/tmp/alien-t19-fd-read-" (str (sys-time-ns)))) (fd (open-fifo path)) (_u (sys-unlink path))
+         (me (self))
+         (ms1 (progress-case "direct" fd "hello" (lambda () (spawn direct-reader (list me fd 16)))))
+         (ms2 (progress-case "first-class, mapped buffer" fd "a mapped buffer!"
+                (lambda () (spawn value-reader (list me fd 65536))))))
+    (kill-case fd 16)
+    (kill-case fd 65536)
+    (shared-case fd)
+    (eof-case (cat path "-eof"))
+    (spawn edge-actor (list me fd (cat path "-file")))
+    (check "errors, zero bytes and a regular file"
+      (equal (recv-match ((cons 'edge r) r) ((:after 5000) nil)) (list 'err 'err 'err 0 4 100 2 102 0)))
+    ;; Native main may read inline: the writer needs a scheduler worker, which main does not occupy.
+    (spawn ticking-writer (list me fd "main" 3))
+    (check "native main reads" (fx= (u8-vec-len (sys-fd-read-bytes fd 16)) 4))
+    (no-loss-case fd 5)
+    (timers-case fd)
+    (fd-close fd)
+    (let ((fds (rerun-all (cat path "-fds"))))
+      (print (cat "PASS t19_acr_fd_read_dirtyio: direct=" (str ms1) "ms first-class=" (str ms2)
+               "ms kill=ok shared=ok eof=ok edge=ok main=ok no-loss=ok timers=ok fds=" fds)))
+    0))
+
+;; Pick the mode.
+(def xa-cli-main () -> i64 (!dyn !io !fs !exec !actors !try)
+  (let ((args (cli-args)))
+    (cond
+      ((and (pairp args) (equal (car args) "--fds")) (fds-main))
+      ((and (pairp args) (equal (car args) "--grow")) (grow-main))
+      (t (base-main)))))

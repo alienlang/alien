@@ -2848,7 +2848,7 @@ Batch Linux `io_uring` storage submission, direct raw-fd byte/pointer I/O, and c
 - **`sys-fd-read-bytes`:**
   - **Signature:** `(sys-fd-read-bytes fd max-n)`
   - **Cap:** `!io !fs-ro`
-  - **Description:** Read up to `max-n` bytes from raw `fd` into a fresh `u8-vec` (`0`-length on EOF; Tier-1 requires `!io` for fds `0..2`, `!io !fs-ro` for inherited fds).
+  - **Description:** Read up to `max-n` bytes from raw `fd` into a fresh `u8-vec` (`0`-length on EOF; Tier-1 requires `!io` for fds `0..2`, `!io !fs-ro` for inherited fds). Under `--acr` an actor parks until input arrives.
 - **`sys-fd-write-bytes`:**
   - **Signature:** `(sys-fd-write-bytes fd buf off len)`
   - **Cap:** `!io !fs`

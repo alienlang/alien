@@ -1,0 +1,126 @@
+;;; tests/multi_target/acr_lib_mobile/fdsig_host.aln -- Linked host for fdsig_lib.aln. The library ends the read of a
+;;; killed actor with SIGURG or a free real-time signal. When the host gives SIGURG a handler of its own, before or
+;;; during a read, the library must never send it again, and shutdown must leave no signal that points at the library.
+;;; With the argument "blocked" the host blocks the signals 40 to 64 first, as one that reads them with signalfd does. A
+;;; kill must still end a read when the host takes SIGURG over during it, and the host must still get its own signals.
+
+(import lib_host_util :as u)
+
+(extern-c lib-init "lh_addr_alien_lib_init" () -> c-ptr)
+(extern-c lib-detach "lh_addr_alien_lib_thread_detach" () -> c-ptr)
+(extern-c lib-shutdown "lh_addr_alien_lib_shutdown" () -> c-ptr)
+(extern-c fs-read "lh_addr_fs_read" () -> c-ptr)
+(extern-c fs-start "lh_addr_fs_start" () -> c-ptr)
+(extern-c fs-kill "lh_addr_fs_kill" () -> c-ptr)
+(extern-c fn-addr "lh_fn" ((f (c-fn ((a c-ptr)) -> c-ptr))) -> c-ptr)
+(extern-c c-signal "signal" ((sig i32) (f c-ptr)) -> c-ptr)
+(extern-c c-sigaction "sigaction" ((sig i32) (new c-ptr) (old c-ptr)) -> i32)
+(extern-c c-sigmask "pthread_sigmask" ((how i32) (new c-ptr) (old c-ptr)) -> i32)
+(extern-c c-sigtimedwait "sigtimedwait" ((set c-ptr) (info c-ptr) (ts c-ptr)) -> i32)
+(extern-c c-kill "kill" ((pid i32) (sig i32)) -> i32)
+(extern-c c-getpid "getpid" () -> i32)
+(extern-c c-pipe "pipe2" ((fds c-ptr) (flags i32)) -> i32)
+(extern-c c-dup2 "dup2" ((from i32) (to i32)) -> i32)
+(extern-c c-write "write" ((fd i32) (p c-ptr) (n u64)) -> i64)
+(extern-c c-read "read" ((fd i32) (p c-ptr) (n u64)) -> i64)
+
+;; Require ok, or stop with an error that says what failed.
+(def- need ((ok bool) (what str)) -> bool (if ok t (error what)))
+
+;; The host's SIGURG handler: put one byte into the pipe behind descriptor 91. A handler cannot take a pointer.
+(def on-urg ((_sig int)) -> int !ffi (c-write 91 (u/cstr "u") 1) 0)
+
+;; Open a pipe whose ends are r and r + 1. The read end does not block when flags is O_NONBLOCK.
+(def- open-pipe ((r i64) (flags i64)) -> bool !ffi
+  (let ((b (u/alloc 8)))
+    (need (and (= (c-pipe b flags) 0) (= (c-dup2 (ffi-read-i32 b 0) r) r) (= (c-dup2 (ffi-read-i32 b 4) (fx+ r 1)) (fx+ r 1)))
+      "pipe")))
+
+;; Give SIGURG the host's handler. signal() sets SA_RESTART, so a blocked read goes on after the handler.
+(def- take-urg () -> int !ffi
+  (c-signal 23 (fn-addr (ffi-callback on-urg ((a c-ptr)) -> c-ptr))))
+
+;; Address of the handler that sig has.
+(def- handler ((sig i64)) -> int !ffi
+  (let ((b (u/alloc 256))) (need (= (c-sigaction sig 0 b) 0) "sigaction") (ffi-read-i64 b 0)))
+
+;; True when sig has its default action, with no flags, no mask and no restorer left over: the whole struct is zero.
+(def- plain-p ((sig i64)) -> bool !ffi
+  (let ((b (u/alloc 256)))
+    (and (= (c-sigaction sig 0 b) 0) (= (ffi-read-i64 b 0) 0) (= (ffi-read-i32 b 136) 0) (= (ffi-read-i64 b 144) 0))))
+
+;; Occurrences of sub in s from i on.
+(def- count-sub ((s str) (sub str) (i i64) (n i64)) -> i64
+  (let ((k (string-find s sub i))) (if (fx< k 0) n (count-sub s sub (fx+ k 1) (fx+ n 1)))))
+
+;; POSIX timers of this process. 0 where the kernel does not list them.
+(def- timers () -> i64 !fs-ro
+  (if (null (sys-stat "/proc/self/timers")) 0 (count-sub (read-file "/proc/self/timers") "notify:" 0 0)))
+
+;; Start a reader of the empty pipe and give it time to block.
+(def- start () -> bool !ffi (need (= (u/call1 (fs-start) 80) 1) "start") (u/nap 50000) t)
+
+;; Kill the oldest reader, which must be quick, reach no host handler and leave no timer.
+(def- kill-quick ((label str) (timers0 i64)) -> bool (!io !ffi !fs-ro)
+  (let* ((ms (u/call1 (fs-kill) 0)) (fired (c-read 90 (u/alloc 4096) 4096)) (left (fx- (timers) timers0)))
+    (print (cat "FDSIG:" label " kill_ms=" (str ms) " host_sigurg=" (str (if (< fired 0) 0 fired)) " timers=" (str left)))
+    (and (>= ms 0) (< ms 1000) (< fired 0) (= left 0))))
+
+(def- check () -> bool (!io !ffi !fs-ro)
+  (open-pipe 80 0)
+  (open-pipe 90 2048)
+  (let ((t0 (timers)))
+    (need (= (u/life (lib-init)) 0) "init")
+    (c-write 81 (u/cstr "x") 1)
+    (need (= (u/call1 (fs-read) 80) 1) "read")
+    (need (not (= (handler 23) 0)) "the library uses SIGURG while it is free")
+    (start)
+    (take-urg)
+    (let* ((a (kill-quick "SIGURG taken during the read" t0))
+           (_a (start))
+           (b (kill-quick "SIGURG taken before the read" t0))
+           ;; This reader's worker and the last one's took signal 64. SIGURG is free again before two more workers read, so
+           ;; at least one of them takes it.
+           (_b (start)) (_u (c-signal 23 0)) (_c (start)) (_d (start))
+           (two (and (not (= (handler 23) 0)) (= (handler 23) (handler 64))))
+           (c (kill-quick "signal 64" t0)) (d (kill-quick "SIGURG" t0)) (e (kill-quick "SIGURG or signal 64" t0))
+           (down (and (= (u/life (lib-detach)) 0) (= (u/life (lib-shutdown)) 0)))
+           (clean (and (plain-p 23) (plain-p 64))))
+      (print (cat "FDSIG:two_signals=" (str two) " shutdown=" (str down) " both_default=" (str clean)))
+      (and a b c d e two down clean))))
+
+;; Block the signals 40 to 64 in this thread, whose mask every thread of the library inherits. Returns the set.
+(def- block-rt () -> int !ffi
+  (let ((set (u/alloc 128)))
+    (ffi-write-i64 set 0 (- 0 549755813888))
+    (need (= (c-sigmask 0 set 0) 0) "pthread_sigmask")
+    set))
+
+;; Send sig to this process and take it from its queue. It must wait there: the threads of the library may accept only
+;; signals that have the library's handler.
+(def- own-signal-p ((set int) (sig i64)) -> bool !ffi
+  (need (= (c-kill (c-getpid) sig) 0) "kill")
+  (u/nap 20000)
+  (= (c-sigtimedwait set 0 (u/alloc 16)) sig))
+
+;; The same takeover in a host that blocks every other signal that the library may use.
+(def- check-blocked () -> bool (!io !ffi !fs-ro)
+  (open-pipe 80 0)
+  (open-pipe 90 2048)
+  (let ((t0 (timers)) (set (block-rt)))
+    (need (= (u/life (lib-init)) 0) "init in a host that blocks signals")
+    (start)
+    (take-urg)
+    (let* ((a (kill-quick "SIGURG taken during the read, 40 to 64 blocked" t0))
+           (_a (start))
+           (b (kill-quick "SIGURG taken before the read, 40 to 64 blocked" t0))
+           (own (and (own-signal-p set 40) (own-signal-p set 50)))
+           (down (and (= (u/life (lib-detach)) 0) (= (u/life (lib-shutdown)) 0)))
+           (clean (and (plain-p 64) (plain-p 63) (plain-p 62))))
+      (print (cat "FDSIG:blocked: host_signals=" (str own) " shutdown=" (str down) " all_default=" (str clean)))
+      (and a b own down clean))))
+
+;; Linked as main.
+(def host-main ((argc i64) (argv int)) -> i64 (!io !ffi !fs-ro !try)
+  (u/run "FDSIG" (if (equal (u/arg argc argv 1 "") "blocked") (check-blocked) (check))))
+(export-c "h_main" host-main ((argc i32) (argv c-ptr)) -> i32 :on-error 1)

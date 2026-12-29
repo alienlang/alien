@@ -134,6 +134,13 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 - Parallelized `make test-ml-serve`, `make test-ml-train`, and `make test-ml-vulkan` via the Pure-Alien streaming
   runner `tests/ml/runners/run_ml_domain_tests.aln` (configurable with `ML_DOMAIN_TEST_JOBS=1..16`, default `4`),
   isolating timing-sensitive serve checks solo and preserving process-group cleanup and fail-closed CI coverage checks.
+- **`sys-fd-read-bytes` no longer blocks an ACR scheduler worker (Linux and macOS):** an actor that read from an empty pipe,
+  FIFO, terminal or socket held its worker until input came. With `ALIEN_ACR_WORKERS=1` every other actor stopped, and a
+  forced exit waited for a writer. The read now runs on the dirty I/O pool, called directly or as a value, as it already did
+  for direct calls on Windows. Results, errors, timeouts and capabilities are unchanged, and a program's own
+  `sys-fd-read-bytes` still runs as written. A forced exit interrupts a waiting read with `SIGURG`, for which such a program
+  now installs a handler, or with a free real-time signal when the host program handles `SIGURG` itself. Each exit call
+  returns only after the read has ended, so later input is never lost to a killed actor.
 - TouchKit C11 parity tests find Clang on `PATH` or use an explicit `CLANG` path. The flat-JSON harness is now
   Clang-only; the prior `gcc` fallback was dropped. Invalid overrides fail instead of skipping. The Alien drivers
   link the production iOS parsers without generating C source files, pin all four parser signatures and compare
