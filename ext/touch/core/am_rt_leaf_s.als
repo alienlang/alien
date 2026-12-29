@@ -427,12 +427,22 @@
     (if (>= i (ptr-load-u32 cfg (/ (+ (offsetof AmApp cfg) (offsetof AmSlabConfig bc_max_strs)) 4))) (return (values 0 -7))))
   (let* ((at i64 (+ (call-leaf word slot (/ (offsetof AmCodeSlot strs) (sizeof AmWord))) (shl i 3))) (known i64 (call-leaf peek at)))
     (if (!= known 0) (return (values known 0)))
-    (if (or (> size 65535) (and (!= size 0) (= utf8 0))) (return (values 0 -1)))
-    (if (= (call-leaf utf8-valid utf8 size) 0) (return (values 0 -24)))
-    (set! known (call-leaf literal (+ slot (offsetof AmCodeSlot str_arena)) utf8 size))
-    (if (= known 0) (return (values 0 -7)))
-    (call-leaf poke at known)
-    (return (values known 0))))
+    (if (= (sizeof AmWord) 4)
+      (progn
+        (if (or (> size 65535) (and (!= size 0) (= utf8 0))) (return (values 0 -1)))
+        (if (= (call-leaf utf8-valid utf8 size) 0) (return (values 0 -24)))
+        (set! known (call-leaf literal (+ slot (offsetof AmCodeSlot str_arena)) utf8 size))
+        (if (= known 0) (return (values 0 -7)))
+        (call-leaf poke at known)
+        (return (values known 0))))
+    (let ((st i64 -1))
+      (if (and (<= size 65535) (or (= size 0) (!= utf8 0)))
+        (if (= (call-leaf utf8-valid utf8 size) 0) (set! st -24)
+          (progn
+            (set! known (call-leaf literal (+ slot (offsetof AmCodeSlot str_arena)) utf8 size))
+            (if (= known 0) (set! st -7)
+              (progn (call-leaf poke at known) (set! st 0))))))
+      (return (values known st)))))
 
 ;; A string literal of a module. An AOT slot makes each one once, frozen and in its own arena, and then reuses it.
 (def am_rt_const_str ((c (ptr u64 mut)) (index u32) (utf8 c-ptr) (n u32) (err (ptr u32 mut))) -> u64
@@ -768,6 +778,13 @@
 ;; Length of the identifier ([a-z0-9_.-]) at the start of the n bytes at a.
 (def- id-length ((a i64) (n i64)) -> i64
   (let ((i i64 0))
+    (if (and (= (sizeof AmWord) 8) (> n 0))
+      (let-mv ((p (ptr u8 mut)) (same (ptr u8 mut))) (call-leaf bytes-at a a)
+        (while (< i n)
+          (let ((b i64 (ptr-load-u8 p i)))
+            (if (not (or (u<= (- b 97) 25) (u<= (- b 48) 9) (= b 95) (u<= (- b 45) 1))) (return i)))
+          (set! i (+ i 1)))
+        (return i)))
     (while (< i n)
       (let ((b i64 (call-leaf peek8 (+ a i))))
         (if (not (or (u<= (- b 97) 25) (u<= (- b 48) 9) (= b 95) (u<= (- b 45) 1))) (return i)))
@@ -981,6 +998,26 @@
 ;; Write the field id and that description to words 3 to 7 of a node. What the node does not have is 0.
 (def- put-extra ((o i64) (field i64) (e i64) (n i64)) -> i64
   (let ((list i64 0) (counts i64 0) (spare i64 0) (target i64 0) (seq i64 0))
+    (if (= (sizeof AmWord) 8)
+      (let-mv ((p (ptr u64 mut)) (ep (ptr u32 mut))) (call-leaf views o)
+        (if (!= n 0)
+          (let-mv ((v (ptr u64 mut)) (v2 (ptr u64 mut))) (call-leaf cell e e)
+            (if (= n 7)
+              (progn
+                (set! list (shl (ptr-load-u64 v 1) 29))
+                (set! counts (bit-or (shr (ptr-load-u64 v 2) 3) (shl (ptr-load-u64 v 3) 29)))
+                (set! spare (bit-or (shr (ptr-load-u64 v 4) 3) (shl (ptr-load-u64 v 5) 13)))
+                (set! target (shr (ptr-load-u64 v 6) 3))
+                (set! seq (shr (ptr-load-u64 v 7) 3)))
+              (progn
+                (set! target (shr (ptr-load-u64 v 1) 3))
+                (set! seq (shr (ptr-load-u64 v 2) 3))))))
+        (ptr-put-u64! p 3 (bit-or field list))
+        (ptr-put-u64! p 4 counts)
+        (ptr-put-u64! p 5 spare)
+        (ptr-put-u64! p 6 target)
+        (ptr-put-u64! p 7 seq)
+        (return 0)))
     (if (= n 7)
       (progn
         (set! list (shl (call-leaf extra-int e n 0) 29))
