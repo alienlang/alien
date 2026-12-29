@@ -107,8 +107,8 @@
 ;; Row i of `fresh`.
 (def- fresh_row ((i i64)) -> i64 (return (table-ref fresh i)))
 
-;; Compare a value with row i of `fresh`.
-(def- digest ((what (slice u8)) (i i64) (got i64)) -> i64
+;; Check row i of `fresh` and print the hex/index prefix on mismatch or recording; returns 1 when the label must follow.
+(def- digest_head ((i i64) (got i64)) -> i64
   (if (= (call-leaf get (offsetof Io record)) 0)
     (progn
       (if (= got (call-leaf fresh_row i)) (return 0))
@@ -118,6 +118,11 @@
   (call-leaf say 1 (bytes " ; "))
   (call-leaf say_num 1 i 10 1)
   (call-leaf say 1 (bytes " "))
+  (return 1))
+
+;; Compare a value with row i of `fresh`.
+(def- digest ((what (slice u8)) (i i64) (got i64)) -> i64
+  (if (= (call-leaf digest_head i got) 0) (return 0))
   (call-leaf say 1 what)
   (call-leaf say 1 (bytes "\n"))
   (if (= (call-leaf get (offsetof Io record)) 0) (call-leaf c_exit 1))
