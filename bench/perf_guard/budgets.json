@@ -119,7 +119,7 @@
     "tests/touch/unit/test_ambp_stream.aln": "28fda7caab97dfad7d5ce85175bd29cb876fc69a10d7232c487bd9327fb409e2",
     "tests/touch/unit/test_desktop_host.aln": "773848ef79767188fe60f5ddd67d65616fea72fd34ee188dd1f0f820a8bafef3",
     "tests/touch/unit/test_touch_layout_v2.aln": "15e30b68710b8b1d9ee74d42071e8ab46e22c32b12f0416a8528b12c21e0e50d",
-    "tools/scripts/perf_guard/catalog.aln": "49dbc8a4b005e443ba7a96274be4a707dc09f08459e108ddc164df769569adc4"
+    "tools/scripts/perf_guard/catalog.aln": "beac5898f740490db46387cabc4ca5f873185fbb7847e437629402786687d7db"
   },
   "debts": [],
   "raises": [
@@ -389,6 +389,8 @@
     "ci.workflow.lean_max_shard_cost": 240,
     "ci.workflow.linux_jobs": 71,
     "ci.workflow.max_shard_cost": 60,
+    "ci.workflow.nightly.linux_jobs": 0,
+    "ci.workflow.nightly.total_jobs": 0,
     "ci.workflow.total_jobs": 73,
     "invariant.browser_web_over_1mib": 0,
     "invariant.codec_shake_leaks": 0,

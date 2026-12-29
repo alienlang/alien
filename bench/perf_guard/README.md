@@ -89,7 +89,7 @@ Every cold compile runs with `--no-macro-cache` plus `NO_CACHE=1`, `ALIEN_NO_MAC
   - Enforced startup latency (`quick`): `startup.hello` and `startup.eval`.
   - Leaf C-ABI overhead ([`leaf_call.aln`](leaf_call.aln) + [`leaf_call_host.als`](leaf_call_host.als), which refuses to run when the machine code of its two reference leaves drifts from its pins): `runtime.leaf_cabi.insns`, `.alien_insns`, `.cycles`, `.branches`, `.branch_misses`, `.ps_per_call`, `.add1_ps`, `.mix_ps`.
 - **CI (`ci.*`):**
-  - `ci.workflow.*` (`quick`): job counts and longest time limits, read from the workflow files. Exact, and more than the budget fails.
+  - `ci.workflow.*` (`quick`): job counts and longest time limits, read from the workflow files. Exact, and more than the budget fails. They cover the workflows that run for pushes to main, for pull requests into main or on a schedule. Among these, one without any push or pull request trigger counts in `ci.workflow.nightly.*`, the others in the main numbers.
   - `ci.phase0_quick`, `ci.test_{lib,media,ml_cpu,touch}_sample` and `ci.lean_verify_sample` (`full`): `.insns` and `.secs` of six small parts of the CI work, and their mean `ci.geomean.insns`. A sample without its tool is skipped, which fails `--strict-profile`.
   - `ci.hosted.*`: medians of the newest five green hosted runs in `bench/history/ci_hosted.jsonl`. They only warn, in every mode, and `--score-tradeoff` and `--baseline` leave them out.
   - `--score-tradeoff` leaves out `ci.*` rows without a protected budget and names them.

@@ -14,6 +14,7 @@
 ;; Host of every report here, and the ids used most.
 (def- host () -> str "x86_64 | Test CPU | avx2")
 (def- jobs-id () -> str "ci.workflow.total_jobs")
+(def- night-id () -> str "ci.workflow.nightly.total_jobs")
 (def- ins-id () -> str "ci.phase0_quick.insns")
 (def- slow-id () -> str "ci.hosted.critical_path_secs")
 
@@ -50,6 +51,11 @@
       (chk "raised without approval" (s/starts-with (score pol bj bj2 (map (jobs-id) 77) (map (jobs-id) 78) nil no) "REJECT"))
       (chk "approved raise" (and (equal (score pol bj bj2 (map (jobs-id) 77) (map (jobs-id) 78) nil (map (jobs-id) t)) ok) (equal (score pol bj bj2 (map (jobs-id) 77) (map (jobs-id) 78) t (map (jobs-id) t)) ok)))
       (chk "more jobs than the approved raise" (s/starts-with (score pol bj bj2 (map (jobs-id) 77) (map (jobs-id) 79) nil (map (jobs-id) t)) "REJECT"))
+      (chk "no job at all is a count" (let ((z (map (night-id) 0)) (bz (budgets (map (night-id) 0) no))) (and (equal (score pol bz bz z z nil no) ok) (equal (score pol bz bz z z t no) "PARETO nil"))))
+      (chk "the first job" (let ((z (map (night-id) 0)) (o (map (night-id) 1)) (bz (budgets (map (night-id) 0) no)) (bo (budgets (map (night-id) 1) no)) (yes (map (night-id) t)))
+                             (and (equal (score pol bz bo z o nil yes) ok) (equal (score pol bz bo z o t yes) ok) (s/starts-with (score pol bz bo z o nil no) "REJECT") (s/starts-with (score pol bz bz z o t no) "REJECT")
+                                  (equal (score pol bo bz o z nil no) ok))))
+      (chk "a time limit of 0 stays an error" (let* ((z (map "ci.workflow.max_shard_cost" 0)) (bz (budgets z no))) (s/starts-with (score pol bz bz z z nil no) "ERROR")))
       (chk "raise of another metric" (s/starts-with (score pol bj bj2 (map (jobs-id) 77) (map (jobs-id) 78) nil (map (ins-id) t)) "REJECT"))
       (chk "sample inside its limit per commit" (equal (score pol bi bi (map (ins-id) 10000) (map (ins-id) 10250) nil no) ok))
       (chk "sample over its limit per commit" (s/starts-with (score pol bi bi (map (ins-id) 10000) (map (ins-id) 10251) t no) "REJECT"))
@@ -84,7 +90,10 @@
   (let* ((no (make-map)) (b0 (budgets no no)) (bh (budgets (map (slow-id) 100) no)) (bj (budgets (map (jobs-id) 77) no)) (bj2 (budgets (map (jobs-id) 78) no)) (bm (base-m)) (new (list (ins-id)))
          (r1 (cli d (report bm nil) (report (put bm (ins-id) 7) new) b0 b0 nil)) (r2 (cli d (report (put bm (slow-id) 100) nil) (report bm nil) bh bh nil))
          (r3 (cli d (report (put bm (jobs-id) 77) nil) (report bm nil) bj bj nil)) (a (report (put bm (jobs-id) 77) nil)) (b (report (put bm (jobs-id) 78) nil))
-         (r4 (cli d a b bj bj2 (list "--budget-raise" (cat (jobs-id) " 77->78 one more shard") "--reviewed-by" "gemini-4-neon, claude-opus-5-6, gpt-6.3-astra (0C/0H/0M)"))) (r5 (cli d a b bj bj2 nil)))
+         (r4 (cli d a b bj bj2 (list "--budget-raise" (cat (jobs-id) " 77->78 one more shard") "--reviewed-by" "gemini-4-neon, claude-opus-5-6, gpt-6.3-astra (0C/0H/0M)"))) (r5 (cli d a b bj bj2 nil))
+         (night (lambda ((v i64)) -> any (budgets (map (night-id) v) no))) (z (report (put bm (night-id) 0) nil)) (o (report (put bm (night-id) 1) nil))
+         (r7 (cli d z z (night 0) (night 0) nil)) (r8 (cli d z o (night 0) (night 1) (list "--budget-raise" (cat (night-id) " 0->1 the first job at night") "--reviewed-by" "gemini-4-neon, claude-opus-5-6, gpt-6.3-astra (0C/0H/0M)")))
+         (r9 (cli d z o (night 0) (night 1) nil)))
     (->> f
       (chk "broken hosted rows stop no reader of reports"
            (let* ((x (s/replace-all (report (put bm (slow-id) 100) nil) "\"value\":100," "\"value\":\"slow\",\"workload_sha\":\"x\",")) (y (s/replace-all (report (put bm (slow-id) 100) nil) "\"value\":100,\"budget\":100,\"verdict\":\"PASS\",\"samples\":3" "\"value\":-1,\"budget\":100,\"verdict\":\"FAIL\",\"samples\":0"))
@@ -95,7 +104,10 @@
       (chk (cat "new sample row: " (cdr r1)) (and (fx= (car r1) 0) (s/contains (cdr r1) "NON_TRADEOFF_OK") (s/contains (cdr r1) (cat "budget: " (ins-id)))))
       (chk (cat "hosted row gone: " (cdr r2)) (and (fx= (car r2) 0) (s/contains (cdr r2) "NON_TRADEOFF_OK")))
       (chk (cat "budgeted row gone: " (cdr r3)) (and (fx= (car r3) 2) (s/contains (cdr r3) (cat "missing required cohort metric: " (jobs-id)))))
-      (chk (cat "approved raise: " (cdr r4)) (and (fx= (car r4) 0) (s/contains (cdr r4) "NON_TRADEOFF_OK"))) (chk (cat "raise without approval: " (cdr r5)) (fx= (car r5) 1)))))
+      (chk (cat "approved raise: " (cdr r4)) (and (fx= (car r4) 0) (s/contains (cdr r4) "NON_TRADEOFF_OK"))) (chk (cat "raise without approval: " (cdr r5)) (fx= (car r5) 1))
+      (chk (cat "no job at night on both sides: " (cdr r7)) (and (fx= (car r7) 0) (s/contains (cdr r7) "NON_TRADEOFF_OK")))
+      (chk (cat "the first job at night, approved: " (cdr r8)) (and (fx= (car r8) 0) (s/contains (cdr r8) "NON_TRADEOFF_OK")))
+      (chk (cat "and not approved: " (cdr r9)) (fx= (car r9) 1)))))
 
 ;; Joins failure labels.
 (def- join ((xs (list str)) (acc str)) -> str

@@ -1492,9 +1492,12 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
   [`tools/scripts/check_ci_perf.aln`](../tools/scripts/check_ci_perf.aln).
   It reads the workflow files in under a second. It needs `build/alien-run`,
   but no compiler run and no network:
-  - `ci.workflow.total_jobs` and `ci.workflow.linux_jobs` count the jobs of
-    every workflow that runs by itself: for pushes to main, for pull requests
-    into main or on a schedule. A matrix counts once per entry.
+  - The job counts cover every workflow that runs by itself: for pushes to
+    main, for pull requests into main or on a schedule. A matrix counts once
+    per entry. Among these workflows, those without any `push` or
+    `pull_request` trigger count in `ci.workflow.nightly.total_jobs` and
+    `ci.workflow.nightly.linux_jobs`, the others in `ci.workflow.total_jobs`
+    and `ci.workflow.linux_jobs`. A schedule beside a push changes nothing.
   - `ci.workflow.lean_max_shard_cost` is the longest `timeout-minutes` in
     `lean-verify.yml`, and `ci.workflow.max_shard_cost` the longest in the
     other such workflows. They do not show real run times.
