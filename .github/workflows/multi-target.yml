@@ -81,10 +81,11 @@
 # Full Lean 4.36.0 verification & release gate:
 #   30-shard Lean 4.36.0 verification (`max-parallel: 6`) + independent cold Stage-0 warm == cold SHA-256
 #   provenance across every executable in `build/` runs in `.github/workflows/lean-verify.yml` (mirrored at
-#   `tools/ci/lean-verify.yml`, auto-triggered on `main`, `v*` release tags, proof-touching PRs, 8h schedule,
-#   and `workflow_dispatch`). `.github/workflows/release.yml` enforces fail-closed that BOTH `Multi-Target CI`
-#   and `Lean Verification` (30/30 shards + warm == cold provenance) are green on the exact release SHA before
-#   any release cut.
+#   `tools/ci/lean-verify.yml`) once a day on `main`, on `v*` release tags and by `workflow_dispatch`. Pull requests do not
+#   start it. Of its checks they get what runs here, including `lean-provenance-gate`, `test-tv-x86`, `test-os-vault`, the Git
+#   audit in `test-os-whole-access`, and warm == cold for the three executables above.
+#   `.github/workflows/release.yml` enforces fail-closed that BOTH `Multi-Target CI` and `Lean Verification` (30/30 shards +
+#   warm == cold provenance) are green on the exact release SHA before any release cut.
 
 name: Multi-Target CI
 
