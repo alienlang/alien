@@ -1,0 +1,205 @@
+;;; ICC, EXIF and XMP metadata parity cases for media_meta.
+;;; Every success prints full payload bytes with CRC and FNV digests.
+(import image :as img)
+(import jpeg_enc :as je)
+(import media_meta :as mm)
+(import result :as res)
+(import str :as s)
+(import w :as w)
+
+;; Pixel buffer for the JPEG base image.
+(def- lcg ((x i64)) -> i64 (fxand (fx+ (fx* x 1103515245) 12345) 2147483647))
+
+;; Fill pixel bytes with a gradient, an edge, and generated detail.
+(def- pix-go ((v !u8-vec) (i i64) (n i64) (st i64) (w i64) (ch i64)) -> u8-vec
+  (if (fx>= i n) v
+    (let* ((ns (lcg st)) (px (fx/ i ch)) (c (fxmod i ch)) (x (fxmod px w)) (y (fx/ px w))
+           (edge (if (or (fx= (fxmod x 9) 0) (fx= (fxmod y 7) 0)) 235 0))
+           (val (fxand (fx+ edge (fx+ (fx* x (fx+ 3 c)) (fx+ (fx* y (fx+ 5 (fx* c 2))) (fxand (fxshr ns 13) 63)))) 255)))
+      (pix-go (u8-vec-set v i val) (fx+ i 1) n ns w ch))))
+
+;; Fixed w by h image bytes with ch channels, allocated to the exact capacity.
+(def- pix ((w i64) (h i64) (ch i64) (seed i64)) -> u8-vec
+  (pix-go (u8-vec-make (fx* w (fx* h ch)) 0) 0 (fx* w (fx* h ch)) seed w ch))
+
+;; An 8-bit image of the given shape.
+(def- mk-img ((w i64) (h i64) (ch i64) (seed i64)) -> img/Image
+  (w/must (img/image-make w h ch 8 (pix w h ch seed))))
+
+;; A JPEG bitstream with no metadata, as the inject and extract base.
+(def- jpeg-base () -> str
+  (w/must (je/jpeg-encode (mk-img 8 8 3 22) 75)))
+
+;; Minimal 1x1 RGB PNG with a one-pixel IDAT, packed by Python struct and zlib.
+(def- png-base () -> str
+  (or (s/hex-to-bytes "89504e470d0a1a0a0000000d4948445200000001000000010802000000907753de0000000c4944415478da63f8cfc0000003010100f70341430000000049454e44ae426082") (error "png hex")))
+
+;; Minimal WebP VP8X 1x1 container.
+(def- webp-base () -> str
+  (or (s/hex-to-bytes "524946461600000057454250565038580a00000000000000000000000000") (error "webp hex")))
+
+;; Little-endian TIFF with IFD0 tag 0x0112 equal to 6.
+(def- tiff-le6 () -> str
+  (or (s/hex-to-bytes "49492a0008000000010012010300010000000600000000000000") (error "tiff hex")))
+
+;; Big-endian TIFF with IFD0 tag 0x0112 equal to 6.
+(def- tiff-be6 () -> str
+  (or (s/hex-to-bytes "4d4d002a00000008000101120003000000010006000000000000") (error "tiff hex")))
+
+;; Small ASCII ICC profile.
+(def- icc-small () -> str "ICCpayload123!")
+
+;; 133-byte RGB ICC profile for PNG, whose color signature lies at byte 16.
+(def- icc-png () -> str
+  (or (s/hex-to-bytes "1760a9f23b84cd165fa8f13a83cc155e52474220cb145da6ef3881ca135ca5ee3780c9125ba4ed367fc8115aa3ec357ec71059a2eb347dc60f58a1ea337cc50e57a0e9327bc40d569fe8317ac30c559ee73079c20b549de62f78c10a539ce52e77c009529be42d76bf08519ae32c75be075099e22b74bd064f98e12a73bc054e97e02972bb") (error "icc hex")))
+
+;; XMP packet in plain ASCII, NUL-free and valid UTF-8.
+(def- xmp-small () -> str "<x:xmpmeta>meta-test</x:xmpmeta>")
+
+;; Default and tailored limits printed as integers.
+(def- show-limits ((l mm/MetaLimits)) -> str
+  (cat "icc=" (str (mm/metalimits-max-icc-bytes l)) " exif=" (str (mm/metalimits-max-exif-bytes l))
+       " xmp=" (str (mm/metalimits-max-xmp-bytes l)) " in=" (str (mm/metalimits-max-input-bytes l))
+       " out=" (str (mm/metalimits-max-output-bytes l)) " work-mem=" (str (mm/metalimits-max-working-bytes l))
+       " work=" (str (mm/metalimits-max-work l))))
+
+;; One optional payload: absent, or its full bytes with digests.
+(def- opt-sum ((v (? str))) -> str
+  (if (null v) "absent" (w/summary v)))
+
+;; Extracted metadata as three payload digests.
+(def- show-meta ((m mm/MediaMeta)) -> str
+  (cat "icc=" (opt-sum (mm/mediameta-icc m)) " exif=" (opt-sum (mm/mediameta-exif m)) " xmp=" (opt-sum (mm/mediameta-xmp m))))
+
+;; Inject then extract on the JPEG base with the given payloads and policy.
+(def- jpeg-roundtrip ((icc (? str)) (exif (? str)) (xmp (? str)) (policy sym)) -> (res/Result mm/MediaMeta str)
+  (let* ((meta (mm/make-mediameta icc exif xmp))
+         (inj (mm/media-inject-meta (jpeg-base) meta policy (mm/meta-default-limits))))
+    (match inj
+      ((res/Err e) (res/Err e))
+      ((res/Ok v) (mm/media-extract-meta v (mm/meta-default-limits))))))
+
+;; Limits at each bound: defaults, minimums and maximums.
+(def- limits-cases () -> str
+  (cat
+    (w/accept "meta.limits.default" (res/Ok (mm/meta-default-limits)) show-limits "icc=4194304 exif=1048576 xmp=1048576 in=67108864 out=67108864 work-mem=67108864 work=2147483648")
+    (w/accept "meta.limits.min" (res/Ok (mm/make-metalimits 0 0 0 1 1 0 0)) show-limits "icc=0 exif=0 xmp=0 in=1 out=1 work-mem=0 work=0")
+    (w/accept "meta.limits.max-icc" (res/Ok (mm/make-metalimits 16777216 0 0 1 1 0 0)) show-limits "icc=16777216 exif=0 xmp=0 in=1 out=1 work-mem=0 work=0")
+    (w/accept "meta.limits.max-exif" (res/Ok (mm/make-metalimits 0 16777216 0 1 1 0 0)) show-limits "icc=0 exif=16777216 xmp=0 in=1 out=1 work-mem=0 work=0")
+    (w/accept "meta.limits.max-xmp" (res/Ok (mm/make-metalimits 0 0 16777216 1 1 0 0)) show-limits "icc=0 exif=0 xmp=16777216 in=1 out=1 work-mem=0 work=0")
+    (w/accept "meta.limits.max-in" (res/Ok (mm/make-metalimits 0 0 0 67108864 1 0 0)) show-limits "icc=0 exif=0 xmp=0 in=67108864 out=1 work-mem=0 work=0")
+    (w/accept "meta.limits.max-out" (res/Ok (mm/make-metalimits 0 0 0 1 67108864 0 0)) show-limits "icc=0 exif=0 xmp=0 in=1 out=67108864 work-mem=0 work=0")
+    (w/accept "meta.limits.max-mem" (res/Ok (mm/make-metalimits 0 0 0 1 1 268435456 0)) show-limits "icc=0 exif=0 xmp=0 in=1 out=1 work-mem=268435456 work=0")))
+
+;; JPEG extraction and lossless round trips.
+(def- jpeg-cases () -> str
+  (cat
+    (w/accept "meta.jpeg.empty" (mm/media-extract-meta (jpeg-base) (mm/meta-default-limits)) show-meta "icc=absent exif=absent xmp=absent")
+    (w/accept "meta.jpeg.roundtrip" (jpeg-roundtrip (icc-small) (tiff-le6) (xmp-small) (quote verbatim)) show-meta "icc=len=14 crc=1731460862 fnv=3334473979 hex=4943437061796c6f616431323321 exif=len=26 crc=2978608246 fnv=542944597 hex=49492a0008000000010012010300010000000600000000000000 xmp=len=32 crc=4039700198 fnv=443011064 hex=3c783a786d706d6574613e6d6574612d746573743c2f783a786d706d6574613e")
+    (w/accept "meta.jpeg.normalize" (jpeg-roundtrip nil (tiff-le6) nil (quote normalize-to-1)) show-meta "icc=absent exif=len=26 crc=3142385007 fnv=137924594 hex=49492a0008000000010012010300010000000100000000000000 xmp=absent")
+    (w/accept "meta.jpeg.normalize-be" (jpeg-roundtrip nil (tiff-be6) nil (quote normalize-to-1)) show-meta "icc=absent exif=len=26 crc=352424120 fnv=1230703016 hex=4d4d002a00000008000101120003000000010001000000000000 xmp=absent")
+    (w/accept "meta.jpeg.strip" (jpeg-roundtrip (icc-small) (tiff-le6) (xmp-small) (quote strip-exif)) show-meta "icc=len=14 crc=1731460862 fnv=3334473979 hex=4943437061796c6f616431323321 exif=absent xmp=len=32 crc=4039700198 fnv=443011064 hex=3c783a786d706d6574613e6d6574612d746573743c2f783a786d706d6574613e")
+    (w/accept "meta.jpeg.inject" (mm/media-inject-meta (jpeg-base) (mm/make-mediameta (icc-small) (tiff-le6) (xmp-small)) (quote verbatim) (mm/meta-default-limits)) w/summary "len=461 crc=884546398 fnv=2428786024 hex=ffd8ffe000104a46494600010100000100010000ffe1002245786966000049492a0008000000010012010300010000000600000000000000ffe1003f687474703a2f2f6e732e61646f62652e636f6d2f7861702f312e302f003c783a786d706d6574613e6d6574612d746573743c2f783a786d706d6574613effe2001e4943435f50524f46494c450001014943437061796c6f616431323321ffdb004300080606070605080707070909080a0c140d0c0b0b0c1912130f141d1a1f1e1d1a1c1c20242e2720222c231c1c2837292c30313434341f27393d38323c2e333432ffdb0043010909090c0b0c180d0d1832211c213232323232323232323232323232323232323232323232323232323232323232323232323232323232323232323232323232ffc00011080008000803012200021101031101ffc4001500010100000000000000000000000000000006ffc4001c1000020300030100000000000000000000010200031104214171ffc4001501010100000000000000000000000000000304ffc4001811010101010100000000000000000000000102000311ffda000c03010002110311003f0082e2704595aa90ab5de431566049600e1ccceb4f9e9f911116a4a55d2574a2bc37ffd9")))
+
+;; PNG and WebP containers plus format sniffing.
+(def- png-webp-cases () -> str
+  (cat
+    (w/accept "meta.png.empty" (mm/media-extract-meta (png-base) (mm/meta-default-limits)) show-meta "icc=absent exif=absent xmp=absent")
+    (w/accept "meta.png.roundtrip" (let* ((inj (mm/media-inject-meta (png-base) (mm/make-mediameta (icc-png) (tiff-le6) (xmp-small)) (quote verbatim) (mm/meta-default-limits))))
+      (match inj ((res/Err e) (res/Err e)) ((res/Ok v) (mm/media-extract-meta v (mm/meta-default-limits))))) show-meta "icc=len=133 crc=3945560140 fnv=2670590989 hex=1760a9f23b84cd165fa8f13a83cc155e52474220cb145da6ef3881ca135ca5ee3780c9125ba4ed367fc8115aa3ec357ec71059a2eb347dc60f58a1ea337cc50e57a0e9327bc40d569fe8317ac30c559ee73079c20b549de62f78c10a539ce52e77c009529be42d76bf08519ae32c75be075099e22b74bd064f98e12a73bc054e97e02972bb exif=len=26 crc=2978608246 fnv=542944597 hex=49492a0008000000010012010300010000000600000000000000 xmp=len=32 crc=4039700198 fnv=443011064 hex=3c783a786d706d6574613e6d6574612d746573743c2f783a786d706d6574613e")
+    (w/accept "meta.webp.empty" (mm/media-extract-meta (webp-base) (mm/meta-default-limits)) show-meta "icc=absent exif=absent xmp=absent")
+    (w/accept "meta.webp.iccp" (mm/media-extract-meta (or (s/hex-to-bytes "524946462400000057454250565038580a000000000000000000000000004943435006000000494343313233") (error "webp")) (mm/meta-default-limits)) show-meta "icc=len=6 crc=2020513165 fnv=1779559398 hex=494343313233 exif=absent xmp=absent")
+    (w/accept "meta.webp.exif" (mm/media-extract-meta (or (s/hex-to-bytes "524946463e00000057454250565038580a00000000000000000000000000455849462000000045786966000049492a0008000000010012010300010000000600000000000000") (error "webp")) (mm/meta-default-limits)) show-meta "icc=absent exif=len=26 crc=2978608246 fnv=542944597 hex=49492a0008000000010012010300010000000600000000000000 xmp=absent")
+    (w/accept "meta.webp.xmp" (mm/media-extract-meta (or (s/hex-to-bytes "524946462800000057454250565038580a00000000000000000000000000584d5020090000003c783e68693c2f783e00") (error "webp")) (mm/meta-default-limits)) show-meta "icc=absent exif=absent xmp=len=9 crc=1980449752 fnv=2274548265 hex=3c783e68693c2f783e")
+    (w/refuse "meta.webp.missing-image" (mm/media-inject-meta (webp-base) (mm/make-mediameta (icc-small) nil (xmp-small)) (quote verbatim) (mm/meta-default-limits)) w/summary "meta: WebP missing image chunk")
+    (w/refuse "meta.format.unsupported" (mm/media-extract-meta "junk data not an image" (mm/meta-default-limits)) show-meta "meta: unsupported image format")
+    (w/refuse "meta.format.short" (mm/media-extract-meta "x" (mm/meta-default-limits)) show-meta "meta: unsupported image format")))
+
+;; XMP UTF-8 validity, payload caps, and input/work budgets on the JPEG base.
+(def- extra-cases () -> str
+  (cat
+    (w/refuse "meta.xmp.nul" (mm/media-inject-meta (jpeg-base) (mm/make-mediameta nil nil (cat "ab" (bytes-byte 0) "cd")) (quote verbatim) (mm/meta-default-limits)) w/summary "meta: invalid XMP UTF-8")
+    (w/refuse "meta.xmp.overlong" (mm/media-inject-meta (jpeg-base) (mm/make-mediameta nil nil (cat (bytes-byte 192) (bytes-byte 128))) (quote verbatim) (mm/meta-default-limits)) w/summary "meta: invalid XMP UTF-8")
+    (w/accept "meta.xmp.utf8-2byte" (mm/media-inject-meta (jpeg-base) (mm/make-mediameta nil nil (cat "caf" (bytes-byte 195) (bytes-byte 169))) (quote verbatim) (mm/meta-default-limits)) w/summary "len=366 crc=2909514300 fnv=2990107702 hex=ffd8ffe000104a46494600010100000100010000ffe10024687474703a2f2f6e732e61646f62652e636f6d2f7861702f312e302f00636166c3a9ffdb004300080606070605080707070909080a0c140d0c0b0b0c1912130f141d1a1f1e1d1a1c1c20242e2720222c231c1c2837292c30313434341f27393d38323c2e333432ffdb0043010909090c0b0c180d0d1832211c213232323232323232323232323232323232323232323232323232323232323232323232323232323232323232323232323232ffc00011080008000803012200021101031101ffc4001500010100000000000000000000000000000006ffc4001c1000020300030100000000000000000000010200031104214171ffc4001501010100000000000000000000000000000304ffc4001811010101010100000000000000000000000102000311ffda000c03010002110311003f0082e2704595aa90ab5de431566049600e1ccceb4f9e9f911116a4a55d2574a2bc37ffd9")
+    (w/accept "meta.xmp.utf8-3byte" (mm/media-inject-meta (jpeg-base) (mm/make-mediameta nil nil (cat (bytes-byte 226) (bytes-byte 130) (bytes-byte 172))) (quote verbatim) (mm/meta-default-limits)) w/summary "len=364 crc=74522576 fnv=1248601754 hex=ffd8ffe000104a46494600010100000100010000ffe10022687474703a2f2f6e732e61646f62652e636f6d2f7861702f312e302f00e282acffdb004300080606070605080707070909080a0c140d0c0b0b0c1912130f141d1a1f1e1d1a1c1c20242e2720222c231c1c2837292c30313434341f27393d38323c2e333432ffdb0043010909090c0b0c180d0d1832211c213232323232323232323232323232323232323232323232323232323232323232323232323232323232323232323232323232ffc00011080008000803012200021101031101ffc4001500010100000000000000000000000000000006ffc4001c1000020300030100000000000000000000010200031104214171ffc4001501010100000000000000000000000000000304ffc4001811010101010100000000000000000000000102000311ffda000c03010002110311003f0082e2704595aa90ab5de431566049600e1ccceb4f9e9f911116a4a55d2574a2bc37ffd9")
+    (w/accept "meta.xmp.utf8-4byte" (mm/media-inject-meta (jpeg-base) (mm/make-mediameta nil nil (cat (bytes-byte 240) (bytes-byte 159) (bytes-byte 152) (bytes-byte 128))) (quote verbatim) (mm/meta-default-limits)) w/summary "len=365 crc=4261849719 fnv=882177346 hex=ffd8ffe000104a46494600010100000100010000ffe10023687474703a2f2f6e732e61646f62652e636f6d2f7861702f312e302f00f09f9880ffdb004300080606070605080707070909080a0c140d0c0b0b0c1912130f141d1a1f1e1d1a1c1c20242e2720222c231c1c2837292c30313434341f27393d38323c2e333432ffdb0043010909090c0b0c180d0d1832211c213232323232323232323232323232323232323232323232323232323232323232323232323232323232323232323232323232ffc00011080008000803012200021101031101ffc4001500010100000000000000000000000000000006ffc4001c1000020300030100000000000000000000010200031104214171ffc4001501010100000000000000000000000000000304ffc4001811010101010100000000000000000000000102000311ffda000c03010002110311003f0082e2704595aa90ab5de431566049600e1ccceb4f9e9f911116a4a55d2574a2bc37ffd9")
+    (w/accept "meta.xmp.utf8-edges" (mm/media-inject-meta (jpeg-base) (mm/make-mediameta nil nil (cat (bytes-byte 194) (bytes-byte 128) (bytes-byte 244) (bytes-byte 143) (bytes-byte 191) (bytes-byte 191) (bytes-byte 224) (bytes-byte 160) (bytes-byte 128) (bytes-byte 240) (bytes-byte 144) (bytes-byte 128) (bytes-byte 128) (bytes-byte 237) (bytes-byte 159) (bytes-byte 191))) (quote verbatim) (mm/meta-default-limits)) w/summary "len=377 crc=619687490 fnv=771134107 hex=ffd8ffe000104a46494600010100000100010000ffe1002f687474703a2f2f6e732e61646f62652e636f6d2f7861702f312e302f00c280f48fbfbfe0a080f0908080ed9fbfffdb004300080606070605080707070909080a0c140d0c0b0b0c1912130f141d1a1f1e1d1a1c1c20242e2720222c231c1c2837292c30313434341f27393d38323c2e333432ffdb0043010909090c0b0c180d0d1832211c213232323232323232323232323232323232323232323232323232323232323232323232323232323232323232323232323232ffc00011080008000803012200021101031101ffc4001500010100000000000000000000000000000006ffc4001c1000020300030100000000000000000000010200031104214171ffc4001501010100000000000000000000000000000304ffc4001811010101010100000000000000000000000102000311ffda000c03010002110311003f0082e2704595aa90ab5de431566049600e1ccceb4f9e9f911116a4a55d2574a2bc37ffd9")
+    (w/refuse "meta.xmp.surrogate" (mm/media-inject-meta (jpeg-base) (mm/make-mediameta nil nil (cat (bytes-byte 237) (bytes-byte 160) (bytes-byte 128))) (quote verbatim) (mm/meta-default-limits)) w/summary "meta: invalid XMP UTF-8")
+    (w/refuse "meta.xmp.over-max" (mm/media-inject-meta (jpeg-base) (mm/make-mediameta nil nil (cat (bytes-byte 244) (bytes-byte 144) (bytes-byte 128) (bytes-byte 128))) (quote verbatim) (mm/meta-default-limits)) w/summary "meta: invalid XMP UTF-8")
+    (w/refuse "meta.xmp.truncated" (mm/media-inject-meta (jpeg-base) (mm/make-mediameta nil nil (bytes-byte 195)) (quote verbatim) (mm/meta-default-limits)) w/summary "meta: invalid XMP UTF-8")
+    (w/accept "meta.cap.icc-exact" (mm/media-inject-meta (jpeg-base) (mm/make-mediameta "12345" nil nil) (quote verbatim) (mm/make-metalimits 5 0 0 67108864 67108864 67108864 2147483648)) w/summary "len=351 crc=2938594658 fnv=1207256694 hex=ffd8ffe000104a46494600010100000100010000ffe200154943435f50524f46494c450001013132333435ffdb004300080606070605080707070909080a0c140d0c0b0b0c1912130f141d1a1f1e1d1a1c1c20242e2720222c231c1c2837292c30313434341f27393d38323c2e333432ffdb0043010909090c0b0c180d0d1832211c213232323232323232323232323232323232323232323232323232323232323232323232323232323232323232323232323232ffc00011080008000803012200021101031101ffc4001500010100000000000000000000000000000006ffc4001c1000020300030100000000000000000000010200031104214171ffc4001501010100000000000000000000000000000304ffc4001811010101010100000000000000000000000102000311ffda000c03010002110311003f0082e2704595aa90ab5de431566049600e1ccceb4f9e9f911116a4a55d2574a2bc37ffd9")
+    (w/refuse "meta.cap.icc-over" (mm/media-inject-meta (jpeg-base) (mm/make-mediameta "123456" nil nil) (quote verbatim) (mm/make-metalimits 5 0 0 67108864 67108864 67108864 2147483648)) w/summary "meta: ICC exceeds max-icc-bytes")
+    (w/refuse "meta.cap.input" (mm/media-extract-meta (jpeg-base) (mm/make-metalimits 4194304 1048576 1048576 100 67108864 67108864 2147483648)) show-meta "meta: input exceeds max-input-bytes")
+    (w/refuse "meta.cap.work" (mm/media-extract-meta (jpeg-base) (mm/make-metalimits 4194304 1048576 1048576 67108864 67108864 67108864 10)) show-meta "meta: work budget exceeded")
+    (w/refuse "meta.png.bad-ihdr" (mm/media-extract-meta (sub (png-base) 0 30) (mm/meta-default-limits)) show-meta "meta: truncated PNG chunk payload")
+    (w/refuse "meta.png.bad-sig" (mm/media-extract-meta (or (s/hex-to-bytes "89504e470d0a1a0b0000000d4948445200000001000000010802000000907753de0000000c4944415478da63f8cfc0000003010100f70341430000000049454e44ae426082") (error "png")) (mm/meta-default-limits)) show-meta "meta: unsupported image format")
+    (w/refuse "meta.png.sig-only" (mm/media-extract-meta (or (s/hex-to-bytes "89504e470d0a1a0a") (error "png")) (mm/meta-default-limits)) show-meta "meta: missing PNG IHDR or IEND")
+    (w/refuse "meta.webp.bad-size" (mm/media-extract-meta (or (s/hex-to-bytes "52494646ffffffff57454250") (error "webp")) (mm/meta-default-limits)) show-meta "meta: invalid WebP RIFF size")
+    (w/refuse "meta.limits.icc-over" (mm/media-extract-meta (jpeg-base) (mm/make-metalimits 16777217 0 0 1 1 0 0)) show-meta "meta: invalid MetaLimits")
+    (w/refuse "meta.limits.exif-over" (mm/media-extract-meta (jpeg-base) (mm/make-metalimits 0 16777217 0 1 1 0 0)) show-meta "meta: invalid MetaLimits")
+    (w/refuse "meta.limits.xmp-over" (mm/media-extract-meta (jpeg-base) (mm/make-metalimits 0 0 16777217 1 1 0 0)) show-meta "meta: invalid MetaLimits")
+    (w/refuse "meta.limits.in-over" (mm/media-extract-meta (jpeg-base) (mm/make-metalimits 0 0 0 67108865 1 0 0)) show-meta "meta: invalid MetaLimits")
+    (w/refuse "meta.limits.out-over" (mm/media-extract-meta (jpeg-base) (mm/make-metalimits 0 0 0 1 67108865 0 0)) show-meta "meta: invalid MetaLimits")
+    (w/refuse "meta.limits.mem-over" (mm/media-extract-meta (jpeg-base) (mm/make-metalimits 0 0 0 1 1 268435457 0)) show-meta "meta: invalid MetaLimits")
+    (w/refuse "meta.limits.work-neg" (mm/media-extract-meta (jpeg-base) (mm/make-metalimits 0 0 0 1 1 0 -1)) show-meta "meta: invalid MetaLimits")
+    (w/refuse "meta.xmp.bare-cont" (mm/media-inject-meta (jpeg-base) (mm/make-mediameta nil nil (bytes-byte 128)) (quote verbatim) (mm/meta-default-limits)) w/summary "meta: invalid XMP UTF-8")
+    (w/refuse "meta.xmp.bad-lead" (mm/media-inject-meta (jpeg-base) (mm/make-mediameta nil nil (cat (bytes-byte 245) (bytes-byte 128) (bytes-byte 128) (bytes-byte 128))) (quote verbatim) (mm/meta-default-limits)) w/summary "meta: invalid XMP UTF-8")
+    (w/refuse "meta.xmp.trunc4" (mm/media-inject-meta (jpeg-base) (mm/make-mediameta nil nil (cat (bytes-byte 240) (bytes-byte 159) (bytes-byte 152))) (quote verbatim) (mm/meta-default-limits)) w/summary "meta: invalid XMP UTF-8")
+    (w/refuse "meta.jpeg.icc-incomplete" (mm/media-extract-meta (or (s/hex-to-bytes "ffd8ffe200134943435f50524f46494c45000102414141ffd9") (error "j")) (mm/meta-default-limits)) show-meta "meta: incomplete JPEG ICC_PROFILE segments")
+    (w/accept "meta.jpeg.icc-ooo" (mm/media-extract-meta (or (s/hex-to-bytes "ffd8ffe200134943435f50524f46494c45000202424242ffe200134943435f50524f46494c45000102414141ffd9") (error "j")) (mm/meta-default-limits)) show-meta "icc=len=6 crc=444490334 fnv=4102229356 hex=414141424242 exif=absent xmp=absent")
+    (w/refuse "meta.jpeg.icc-dup" (mm/media-extract-meta (or (s/hex-to-bytes "ffd8ffe200134943435f50524f46494c45000101414141ffe200134943435f50524f46494c45000101424242ffd9") (error "j")) (mm/meta-default-limits)) show-meta "meta: duplicate JPEG ICC segment")
+    (w/refuse "meta.jpeg.icc-badseq" (mm/media-extract-meta (or (s/hex-to-bytes "ffd8ffe200134943435f50524f46494c45000001414141ffd9") (error "j")) (mm/meta-default-limits)) show-meta "meta: invalid JPEG ICC sequence or count")
+    (w/refuse "meta.jpeg.icc-mismatch" (mm/media-extract-meta (or (s/hex-to-bytes "ffd8ffe200134943435f50524f46494c45000102414141ffe200134943435f50524f46494c45000203424242ffd9") (error "j")) (mm/meta-default-limits)) show-meta "meta: mismatched JPEG ICC segment count")
+    (w/refuse "meta.jpeg.icc-trunc" (mm/media-extract-meta (or (s/hex-to-bytes "ffd8ffe2000f4943435f50524f46494c450001ffd9") (error "j")) (mm/meta-default-limits)) show-meta "meta: truncated JPEG ICC_PROFILE segment")
+    (w/accept "meta.jpeg.exif-first" (mm/media-extract-meta (or (s/hex-to-bytes "ffd8ffe1000d4578696600004649525354ffe1000e4578696600005345434f4e44ffd9") (error "j")) (mm/meta-default-limits)) show-meta "icc=absent exif=len=5 crc=1696935143 fnv=4041963937 hex=4649525354 xmp=absent")
+    (w/refuse "meta.jpeg.ff00" (mm/media-extract-meta (or (s/hex-to-bytes "ffd8ff000002ffd9") (error "j")) (mm/meta-default-limits)) show-meta "meta: invalid JPEG 0xFF00 marker in header")
+    (w/refuse "meta.jpeg.truncseg" (mm/media-extract-meta (or (s/hex-to-bytes "ffd8ffe100100102") (error "j")) (mm/meta-default-limits)) show-meta "meta: truncated JPEG segment")
+    (w/accept "meta.jpeg.seg-exact" (mm/media-extract-meta (or (s/hex-to-bytes "ffd8ffe100040102") (error "j")) (mm/meta-default-limits)) show-meta "icc=absent exif=absent xmp=absent")
+    (w/refuse "meta.jpeg.seg-over" (mm/media-extract-meta (or (s/hex-to-bytes "ffd8ffe100050102") (error "j")) (mm/meta-default-limits)) show-meta "meta: truncated JPEG segment")
+    (w/refuse "meta.jpeg.seg-len1" (mm/media-extract-meta (or (s/hex-to-bytes "ffd8ffe10001") (error "j")) (mm/meta-default-limits)) show-meta "meta: truncated JPEG segment")
+    (w/accept "meta.jpeg.seg-len2" (mm/media-extract-meta (or (s/hex-to-bytes "ffd8ffe10002") (error "j")) (mm/meta-default-limits)) show-meta "icc=absent exif=absent xmp=absent")
+    (w/refuse "meta.png.trailing" (mm/media-extract-meta (cat (png-base) "X") (mm/meta-default-limits)) show-meta "meta: trailing bytes after PNG IEND")
+    (w/accept "meta.limits.icc-min-ok" (mm/media-extract-meta (jpeg-base) (mm/make-metalimits 0 1048576 1048576 67108864 67108864 67108864 2147483648)) show-meta "icc=absent exif=absent xmp=absent")
+    (w/refuse "meta.limits.icc-neg" (mm/media-extract-meta (jpeg-base) (mm/make-metalimits -1 1048576 1048576 67108864 67108864 67108864 2147483648)) show-meta "meta: invalid MetaLimits")
+    (w/accept "meta.limits.icc-max-ok" (mm/media-extract-meta (jpeg-base) (mm/make-metalimits 16777216 1048576 1048576 67108864 67108864 67108864 2147483648)) show-meta "icc=absent exif=absent xmp=absent")
+    (w/accept "meta.limits.exif-min-ok" (mm/media-extract-meta (jpeg-base) (mm/make-metalimits 4194304 0 1048576 67108864 67108864 67108864 2147483648)) show-meta "icc=absent exif=absent xmp=absent")
+    (w/refuse "meta.limits.exif-neg" (mm/media-extract-meta (jpeg-base) (mm/make-metalimits 4194304 -1 1048576 67108864 67108864 67108864 2147483648)) show-meta "meta: invalid MetaLimits")
+    (w/accept "meta.limits.exif-max-ok" (mm/media-extract-meta (jpeg-base) (mm/make-metalimits 4194304 16777216 1048576 67108864 67108864 67108864 2147483648)) show-meta "icc=absent exif=absent xmp=absent")
+    (w/accept "meta.limits.xmp-min-ok" (mm/media-extract-meta (jpeg-base) (mm/make-metalimits 4194304 1048576 0 67108864 67108864 67108864 2147483648)) show-meta "icc=absent exif=absent xmp=absent")
+    (w/refuse "meta.limits.xmp-neg" (mm/media-extract-meta (jpeg-base) (mm/make-metalimits 4194304 1048576 -1 67108864 67108864 67108864 2147483648)) show-meta "meta: invalid MetaLimits")
+    (w/accept "meta.limits.xmp-max-ok" (mm/media-extract-meta (jpeg-base) (mm/make-metalimits 4194304 1048576 16777216 67108864 67108864 67108864 2147483648)) show-meta "icc=absent exif=absent xmp=absent")
+    (w/refuse "meta.limits.in-min" (mm/media-extract-meta (jpeg-base) (mm/make-metalimits 4194304 1048576 1048576 1 67108864 67108864 2147483648)) show-meta "meta: input exceeds max-input-bytes")
+    (w/refuse "meta.limits.in-zero" (mm/media-extract-meta (jpeg-base) (mm/make-metalimits 4194304 1048576 1048576 0 67108864 67108864 2147483648)) show-meta "meta: invalid MetaLimits")
+    (w/accept "meta.limits.in-max-ok" (mm/media-extract-meta (jpeg-base) (mm/make-metalimits 4194304 1048576 1048576 67108864 67108864 67108864 2147483648)) show-meta "icc=absent exif=absent xmp=absent")
+    (w/accept "meta.limits.out-min-ok" (mm/media-extract-meta (jpeg-base) (mm/make-metalimits 4194304 1048576 1048576 67108864 1 67108864 2147483648)) show-meta "icc=absent exif=absent xmp=absent")
+    (w/refuse "meta.limits.out-zero" (mm/media-extract-meta (jpeg-base) (mm/make-metalimits 4194304 1048576 1048576 67108864 0 67108864 2147483648)) show-meta "meta: invalid MetaLimits")
+    (w/accept "meta.limits.out-max-ok" (mm/media-extract-meta (jpeg-base) (mm/make-metalimits 4194304 1048576 1048576 67108864 67108864 67108864 2147483648)) show-meta "icc=absent exif=absent xmp=absent")
+    (w/accept "meta.limits.mem-min-ok" (mm/media-extract-meta (jpeg-base) (mm/make-metalimits 4194304 1048576 1048576 67108864 67108864 0 2147483648)) show-meta "icc=absent exif=absent xmp=absent")
+    (w/refuse "meta.limits.mem-neg2" (mm/media-extract-meta (jpeg-base) (mm/make-metalimits 4194304 1048576 1048576 67108864 67108864 -1 2147483648)) show-meta "meta: invalid MetaLimits")
+    (w/accept "meta.limits.mem-max-ok" (mm/media-extract-meta (jpeg-base) (mm/make-metalimits 4194304 1048576 1048576 67108864 67108864 268435456 2147483648)) show-meta "icc=absent exif=absent xmp=absent")
+    (w/refuse "meta.limits.work-zero" (mm/media-extract-meta (jpeg-base) (mm/make-metalimits 4194304 1048576 1048576 67108864 67108864 67108864 0)) show-meta "meta: work budget exceeded")
+    (w/refuse "meta.xmp.overlong3" (mm/media-inject-meta (jpeg-base) (mm/make-mediameta nil nil (cat (bytes-byte 224) (bytes-byte 128) (bytes-byte 128))) (quote verbatim) (mm/meta-default-limits)) w/summary "meta: invalid XMP UTF-8")
+    (w/refuse "meta.xmp.overlong4" (mm/media-inject-meta (jpeg-base) (mm/make-mediameta nil nil (cat (bytes-byte 240) (bytes-byte 128) (bytes-byte 128) (bytes-byte 128))) (quote verbatim) (mm/meta-default-limits)) w/summary "meta: invalid XMP UTF-8")
+    (w/refuse "meta.xmp.bad2" (mm/media-inject-meta (jpeg-base) (mm/make-mediameta nil nil (cat (bytes-byte 195) (bytes-byte 65))) (quote verbatim) (mm/meta-default-limits)) w/summary "meta: invalid XMP UTF-8")
+    (w/refuse "meta.xmp.bad3a" (mm/media-inject-meta (jpeg-base) (mm/make-mediameta nil nil (cat (bytes-byte 226) (bytes-byte 65) (bytes-byte 172))) (quote verbatim) (mm/meta-default-limits)) w/summary "meta: invalid XMP UTF-8")
+    (w/refuse "meta.xmp.bad3b" (mm/media-inject-meta (jpeg-base) (mm/make-mediameta nil nil (cat (bytes-byte 226) (bytes-byte 130) (bytes-byte 65))) (quote verbatim) (mm/meta-default-limits)) w/summary "meta: invalid XMP UTF-8")
+    (w/refuse "meta.xmp.bad4" (mm/media-inject-meta (jpeg-base) (mm/make-mediameta nil nil (cat (bytes-byte 240) (bytes-byte 159) (bytes-byte 152) (bytes-byte 65))) (quote verbatim) (mm/meta-default-limits)) w/summary "meta: invalid XMP UTF-8")
+    (w/refuse "meta.xmp.lead193" (mm/media-inject-meta (jpeg-base) (mm/make-mediameta nil nil (cat (bytes-byte 193) (bytes-byte 128))) (quote verbatim) (mm/meta-default-limits)) w/summary "meta: invalid XMP UTF-8")
+    (w/refuse "meta.xmp.e0-low" (mm/media-inject-meta (jpeg-base) (mm/make-mediameta nil nil (cat (bytes-byte 224) (bytes-byte 159) (bytes-byte 128))) (quote verbatim) (mm/meta-default-limits)) w/summary "meta: invalid XMP UTF-8")
+    (w/refuse "meta.xmp.f0-low" (mm/media-inject-meta (jpeg-base) (mm/make-mediameta nil nil (cat (bytes-byte 240) (bytes-byte 143) (bytes-byte 128) (bytes-byte 128))) (quote verbatim) (mm/meta-default-limits)) w/summary "meta: invalid XMP UTF-8")
+    (w/refuse "meta.xmp.c0-2" (mm/media-inject-meta (jpeg-base) (mm/make-mediameta nil nil (cat (bytes-byte 195) (bytes-byte 192))) (quote verbatim) (mm/meta-default-limits)) w/summary "meta: invalid XMP UTF-8")
+    (w/refuse "meta.xmp.c0-3" (mm/media-inject-meta (jpeg-base) (mm/make-mediameta nil nil (cat (bytes-byte 226) (bytes-byte 130) (bytes-byte 192))) (quote verbatim) (mm/meta-default-limits)) w/summary "meta: invalid XMP UTF-8")
+    (w/refuse "meta.xmp.c0-4" (mm/media-inject-meta (jpeg-base) (mm/make-mediameta nil nil (cat (bytes-byte 240) (bytes-byte 144) (bytes-byte 128) (bytes-byte 192))) (quote verbatim) (mm/meta-default-limits)) w/summary "meta: invalid XMP UTF-8")
+    (w/accept "meta.cap.input-exact" (mm/media-extract-meta (jpeg-base) (mm/make-metalimits 4194304 1048576 1048576 328 67108864 67108864 2147483648)) show-meta "icc=absent exif=absent xmp=absent")
+    (w/refuse "meta.cap.input-under" (mm/media-extract-meta (jpeg-base) (mm/make-metalimits 4194304 1048576 1048576 327 67108864 67108864 2147483648)) show-meta "meta: input exceeds max-input-bytes")
+    (w/accept "meta.cap.work-exact" (mm/media-extract-meta (jpeg-base) (mm/make-metalimits 4194304 1048576 1048576 67108864 67108864 67108864 656)) show-meta "icc=absent exif=absent xmp=absent")
+    (w/refuse "meta.cap.work-under" (mm/media-extract-meta (jpeg-base) (mm/make-metalimits 4194304 1048576 1048576 67108864 67108864 67108864 655)) show-meta "meta: work budget exceeded")
+    (w/refuse "meta.cap.work-1n" (mm/media-extract-meta (jpeg-base) (mm/make-metalimits 4194304 1048576 1048576 67108864 67108864 67108864 329)) show-meta "meta: work budget exceeded")
+    (w/refuse "meta.jpeg.icc-seq-above" (mm/media-extract-meta (or (s/hex-to-bytes "ffd8ffe200134943435f50524f46494c45000201414141ffd9") (error "j")) (mm/meta-default-limits)) show-meta "meta: invalid JPEG ICC sequence or count")
+    (w/accept "meta.webp.riff12" (mm/media-extract-meta (or (s/hex-to-bytes "524946460400000057454250") (error "webp")) (mm/meta-default-limits)) show-meta "icc=absent exif=absent xmp=absent")
+    (w/refuse "meta.webp.riff11" (mm/media-extract-meta (or (s/hex-to-bytes "524946460300000057454250") (error "webp")) (mm/meta-default-limits)) show-meta "meta: invalid WebP RIFF size")
+))
+
+;; Print every metadata parity row and complete.
+(def xa-cli-main () -> i64 !io
+  (w/finish (cat (limits-cases) (jpeg-cases) (png-webp-cases) (extra-cases))))

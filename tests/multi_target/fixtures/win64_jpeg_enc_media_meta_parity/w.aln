@@ -1,0 +1,47 @@
+;;; Shared transcript helper for the JPEG encoder and metadata parity fixtures.
+;;; Every check prints the actual bytes and digests under its label as LABEL=VALUE.
+(module w
+  (import result :as res)
+  (import str :as s)
+  (export must summary accept refuse finish)
+
+  ;; Value of a call that must succeed.
+  (def (must a) ((r (res/Result a str))) -> a (match r ((res/Ok v) v) ((res/Err e) (error e))))
+
+  ;; Every byte of s in lowercase hex.
+  (def- hex ((data str)) -> str (s/bytes-to-hex data))
+
+  ;; FNV-1a 32 of data as signed decimal, matching the Python oracle.
+  ;; A 64-bit FNV state exceeds the 61-bit fixnum range, so the 32-bit form is used.
+  (def- fnv-go ((data str) (i i64) (n i64) (h i64)) -> i64
+    (if (fx>= i n) h
+      (fnv-go data (fx+ i 1) n (fxand (fx* (fxxor h (byte data i)) 16777619) 4294967295))))
+
+  ;; FNV-1a 32 hash starting from the standard offset basis.
+  (def- fnv ((data str)) -> i64 (fnv-go data 0 (len data) 2166136261))
+
+  ;; Length, CRC-32 and FNV digests plus the full hex for small frames.
+  (def summary ((data str)) -> str
+    (cat "len=" (str (len data)) " crc=" (str (crc32-ieee-str 0 data 0 (len data)))
+         " fnv=" (str (fnv data)) " hex=" (hex data)))
+
+  ;; Report the actual value even if the Result has the wrong variant.
+  (def- check-val ((label str) (got str) (want str)) -> str
+    (if (equal got want) (cat label "=" got "\n")
+      (error (cat "assertion " label ": got " got "; want " want))))
+
+  ;; A success must carry its full bytes and digests, never only a status.
+  (def (accept a) ((label str) (result (res/Result a str)) (show (fn (a) str)) (want str)) -> str
+    (match result
+      ((res/Ok value) (check-val label (cat "value:" (show value)) (cat "value:" want)))
+      ((res/Err message) (check-val label (cat "error:" message) (cat "value:" want)))))
+
+  ;; A refusal must carry its rule's full message, not merely be an Err.
+  (def (refuse a) ((label str) (result (res/Result a str)) (show (fn (a) str)) (want str)) -> str
+    (match result
+      ((res/Ok value) (check-val label (cat "value:" (show value)) (cat "error:" want)))
+      ((res/Err message) (check-val label (cat "error:" message) (cat "error:" want)))))
+
+  ;; Only a transcript containing every successful check can complete.
+  (def finish ((checks str)) -> i64 !io
+    (progn (print (cat checks "complete")) 0)))
