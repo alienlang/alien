@@ -8,10 +8,12 @@
 ;;;    SIGTERM and even when the supervisor dies after the last job was dispatched. Inherited shell options and exported
 ;;;    Bash functions do not disturb the pool, and 64 distinct output directories build in one batch.
 ;;; 6. The supervisor starts under any PATH, and its shell text avoids a `kill` form that dash, `/bin/sh` on Ubuntu, rejects.
+;;; 7. That shell text, taken from the source of the CLI, works in dash and in BusyBox ash, whichever this host has.
 ;;; Children that must overlap wait on FIFOs, so no check depends on timing.
 
 (import sh :as sh)
 (import str :as s)
+(import mt_test_helpers :only (no-skip-mode-p))
 
 ;; Prints one check and returns its failure count.
 (def- report ((ok any) (label str) (detail str)) -> i64 !io
@@ -285,7 +287,7 @@ cp \"$s\" \"$o\"; chmod 755 \"$o\"
             (report um-ok "restrictive umask 0200/0400 does not break the supervisor FIFO" (cat (nth 2 ru1) (nth 2 ru2))))
       0)))
 
-;; Case 6: programs are found under any PATH, and signals to a process group use `kill -s SIG -- -PGID`. dash reads the `--`
+;; Case 6: programs are found under any PATH, and no signal to a process group has a `--` after its name. dash reads the `--`
 ;; of `kill -SIG -- -PGID` as a process id and fails. Where `/bin/sh` is Bash only the text check can see that.
 (def- t-shell ((tmp str)) -> i64 (!io !fs !exec)
   (let* ((d (cat tmp "/sh")) (_ (shx (cat "mkdir -p '" d "/out'")))
@@ -294,9 +296,9 @@ cp \"$s\" \"$o\"; chmod 755 \"$o\"
                       "/m' >/dev/null || { echo \"failed with $p\" >&2; exit 1; }; done")))
          (k (shx "grep -v '^ *;' tools/alien_cli/xa_cli_batch.aln | grep -E 'kill +-[^s ][^ ]* +--'")))
     (fx+ (report (and (fx= (nth 0 r) 0) (no-stage d)) "a batch runs with a minimal, wrong, empty or missing PATH" (nth 2 r))
-         (report (and (fx= (nth 0 k) 1) (equal (nth 1 k) "")) "batch shell text signals process groups only with kill -s" (nth 1 k)))))
+         (report (and (fx= (nth 0 k) 1) (equal (nth 1 k) "")) "batch shell text avoids the kill form that dash rejects" (nth 1 k)))))
 
-;; Case 7: a rerun over thousands of existing outputs, whose names together exceed any argument-list limit, still reaches
+;; Case 8: a rerun over thousands of existing outputs, whose names together exceed any argument-list limit, still reaches
 ;; the alias check on its last line.
 (def- mk-rerun ((d str) (pad str) (i i64) (acc (list str))) -> str !fs
   (if (fx<= i 0)
@@ -305,7 +307,7 @@ cp \"$s\" \"$o\"; chmod 755 \"$o\"
       (put-file o "old")
       (mk-rerun d pad (fx- i 1) (cons (cat d "/p0.aln\t" o "\n") acc)))))
 
-;; Runs case 7.
+;; Runs case 8.
 (def- t-rerun ((tmp str)) -> i64 (!io !fs !exec)
   (let* ((a (cat tmp "/big")) (d (cat a "/" (xs 200 nil) "/" (xs 200 nil))) (_ (shx (cat "mkdir -p '" d "'")))
          (_p (put-file (cat d "/p0.aln") (prog 0 0)))
@@ -315,10 +317,88 @@ cp \"$s\" \"$o\"; chmod 755 \"$o\"
     (report (and (fx= (nth 0 r) 1) (has-sub (nth 2 r) (cat "same file as a batch input: " d "/hard")) (no-stage a))
       "preflight handles 4,000 existing outputs (2.4 MB of names) in one process" (nth 2 r))))
 
+;; Names of the shell texts of `alien --batch`, and the function that joins the supervisor's.
+(def- sh-defs () -> (list str) (list "xac-batch-rmd-sh" "xac-batch-zap-sh" "xac-batch-sh" "xac-batch-kill-sh"))
+
+;; The definitions named in `names` among the top-level `forms`, as source text.
+(def- pick-defs ((forms (list any)) (names (list str)) (acc (list str))) -> (list str)
+  (if (null forms) acc
+    (let ((f (car forms)))
+      (pick-defs (cdr forms) names
+        (if (and (pairp f) (pairp (cdr f)) (symbolp (nth 1 f)) (not (null (member (str (nth 1 f)) names)))) (cons (cat (format-sexp f) "\n") acc) acc)))))
+
+;; Writes the shell texts that `alien --batch` runs to `<d>/super` and `<d>/kill`, taken from the source of the CLI.
+(def- dump-sh ((d str)) -> bool (!fs !exec)
+  (let ((defs (pick-defs (parse-lisp (read-file "tools/alien_cli/xa_cli_batch.aln")) (sh-defs) nil)))
+    (put-file (cat d "/dump.aln")
+      (cat (bytes-concat defs) "(def xa-cli-main () -> i64 (!io !fs) (progn (write-file \"" d "/super\" (xac-batch-sh)) (write-file \"" d "/kill\" (xac-batch-kill-sh)) 0))\n"))
+    (and (fx= (len defs) (len (sh-defs))) (fx= (nth 0 (sys-exec (list "build/alien-run" "--lib-dir" "lib" (cat d "/dump.aln")) "")) 0))))
+
+;; Plays the driver of one batch for a supervisor in the shell `$@`, in the directory `$D`. The jobs are a stand-in that
+;; writes its output, one that fails, and one that hangs with a child. The first supervisor loses its driver while a job
+;; hangs, so it has to tell the job to stop, end it and remove the staging directory. The second one is told `DONE`. The
+;; third one gets the script that the driver runs when a supervisor fails. A process that ended counts as gone before its
+;; parent has reaped it, because in some containers nobody reaps orphans. `sup` lists the sessions of the supervisors. The first
+;; answer that is wrong ends the driver with exit code 1.
+(def- drive-sh () -> str
+  "cd \"$D\" || exit 1
+printf '%s\\n' '#!/bin/sh' 'while [ $# -gt 0 ]; do case $1 in --file) s=$2;; --out-elf) o=$2;; esac; shift; done' \\
+  'case $s in bad) exit 3;; hang) trap \"echo told to stop >told; exit 1\" TERM; sleep 300 & echo \"$$ $!\" >pids; wait;; esac; echo \"$s\" >\"$o\"' >cc; chmod 755 cc
+super=$(cat super); kill=$(cat kill); mkfifo in out
+want() { echo \"$1\"; [ \"$1\" = \"$2\" ] || { echo \"wanted: $2\"; exit 1; }; }
+open() { rm -rf st; mkdir st; mkfifo st/pool; setsid \"$@\" -c \"$super\" _ ./cc -O2 <in >out 2>err & echo $! >>sup; exec 3>in 4<out; read -r w pid <&4 || w=none; want \"$w\" READY; }
+ask() { printf \"$1\" >&3; read -r l <&4 || l=none; want \"$(echo \"$l\" | sed \"s/$pid/PID/\")\" \"$2\"; }
+job() { printf 'J %s 1\\nA %s\\nB st/%s\\n' \"$1\" \"$2\" \"$1\" >&3; }
+runs() { IFS= read -r s 2>/dev/null <\"/proc/$1/stat\" || return 1; case ${s##*) } in Z*|X*) return 1;; esac; }
+gone() { for q in \"$@\"; do n=0; while runs \"$q\" && [ $n -lt 100 ]; do sleep 0.1; n=$((n+1)); done; ! runs \"$q\" || { echo \"left $q\"; exit 1; }; done; }
+hang() { rm -f pids; job 2 hang; until [ -s pids ]; do sleep 0.1; done; }
+begin() { open \"$@\"; printf 'S st\\n' >&3; ask 'F st/pool\\n' POOL; }
+begin \"$@\"; job 0 good; ask '' '0 0'; want \"$(cat st/0.bin)\" good; job 1 bad; ask '' '1 3'; ask 'Q\\n' 'ALL_OK PID'; hang; exec 3>&-; wait; gone $(cat pids); want \"$(cat told)\" 'told to stop'; want \"$(ls -d st 2>/dev/null)\" ''; echo lost
+begin \"$@\"; job 0 good; ask '' '0 0'; ask 'Q\\n' 'ALL_OK PID'; ask 'DONE\\n' none; exec 3>&-; wait; want \"$(ls -d st)\" st; echo done
+begin \"$@\"; hang; \"$@\" -c \"$kill\" _ \"$pid\"; want \"kill $?\" 'kill 0'; wait; exec 3>&-; gone $(cat pids); echo killed
+")
+
+;; What drive-sh prints when every step works.
+(def- drive-want () -> str
+  (cat "READY\nPOOL\n0 0\ngood\n1 3\nALL_OK PID\ntold to stop\n\nlost\n" "READY\nPOOL\n0 0\nALL_OK PID\nnone\nst\ndone\n" "READY\nPOOL\nkill 0\nkilled\n"))
+
+;; The strict shells of this host as (name . command).
+(def- strict-shells () -> (list any) (!fs-ro !exec)
+  (let ((da (sh/which "dash")) (bb (sh/which "busybox")))
+    (append (if (stringp da) (list (cons "dash" (list da))) nil) (if (stringp bb) (list (cons "BusyBox ash" (list bb "ash"))) nil))))
+
+;; Ends the sessions listed in `$1`, which are process groups too, and names each group that still has a live process after 5 s.
+;; A process that ended but was not reaped does not count. An exported Bash function must not replace a command here.
+(def- end-sup-sh () -> str
+  "unset -f kill cat sleep echo read set shift 2>/dev/null
+live() { for f in /proc/[0-9]*/stat; do IFS= read -r l 2>/dev/null <\"$f\" || continue; set -- \"$1\" ${l##*) }; case $2 in Z|X) continue;; esac; [ \"$4\" != \"$1\" ] || return 0; done; return 1; }
+for p in $(cat \"$1\"); do kill -KILL \"-$p\" 2>/dev/null; n=0; while live \"$p\" && [ $n -lt 50 ]; do sleep 0.1; n=$((n+1)); done; ! live \"$p\" || echo \"process group $p is still alive\"; done")
+
+;; Runs the shell texts in each of `shells`. The driver has to end with 0 and to print what `drive-want` says. A supervisor has a
+;; session of its own, so the time limit of its driver does not end it. When the driver fails, end the sessions that it started.
+;; Exported shell options stay out: with SHELLOPTS=monitor `setsid` in the background forks, and `$!` is not the session.
+(def- in-shells ((d str) (shells (list any)) (bad i64)) -> i64 (!io !fs !exec)
+  (if (null shells) bad
+    (let* ((x (car shells)) (c (cat d "/" (str (length shells)))) (_ (shx (cat "mkdir '" c "' && cp '" d "/super' '" d "/kill' '" c "/'")))
+           (r (sys-exec (append (list "/usr/bin/env" "-u" "SHELLOPTS" "-u" "BASHOPTS" (cat "D=" c) "timeout" "-k" "2" "60" "/bin/sh" "-c" (drive-sh) "_") (cdr x)) ""))
+           (ok (and (fx= (nth 0 r) 0) (equal (nth 1 r) (drive-want))))
+           (left (if ok "" (nth 1 (sys-exec (list "/usr/bin/env" "-u" "SHELLOPTS" "-u" "BASHOPTS" "/bin/sh" "-c" (end-sup-sh) "_" (cat c "/sup")) "")))))
+      (in-shells d (cdr shells)
+        (fx+ bad (report ok (cat "the pool's shell text works in " (car x))
+                         (cat "rc=" (str (nth 0 r)) " " (nth 1 r) (nth 2 r) (nth 1 (shx (cat "cat '" c "/err'"))) left)))))))
+
+;; Case 7: `alien --batch` starts its shell texts with /bin/sh. Run them in the strictest shells of this host.
+(def- t-shells ((tmp str)) -> i64 (!io !fs !exec)
+  (let ((d (cat tmp "/strict")) (shells (strict-shells)) (l "the pool's shell text works in dash or BusyBox ash"))
+    (cond
+      ((null shells) (if (no-skip-mode-p) (report nil l "neither is installed") (progn (print (cat "[SKIP] " l ": neither found")) 0)))
+      ((not (progn (shx (cat "mkdir '" d "'")) (dump-sh d))) (report nil l "cannot read the text from the CLI source"))
+      (t (in-shells d shells 0)))))
+
 ;; Runs every case in one private temporary directory.
 (def xa-cli-main () -> i64 (!io !fs !exec !try)
   (sh/with-temp-dir "alien-p2f"
     (lambda ((tmp str)) -> i64
-      (let ((bad (sum-list (list (t-identity tmp) (t-reject tmp) (t-pool tmp) (t-shell tmp) (t-rerun tmp)) 0)))
+      (let ((bad (sum-list (list (t-identity tmp) (t-reject tmp) (t-pool tmp) (t-shell tmp) (t-shells tmp) (t-rerun tmp)) 0)))
         (print (if (fx= bad 0) "[PASS] p2f batch frontend" (cat "[FAIL] p2f batch frontend: " (str bad) " failed")))
         (if (fx= bad 0) 0 1)))))
