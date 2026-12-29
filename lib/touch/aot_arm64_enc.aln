@@ -372,7 +372,7 @@
 
   ;; TBNZ Xt, #bit(0..63), #simm14: the top bit of the number is instruction bit 31.
   (def ins-tbnz ((reg i64) (bit i64) (simm14 i64)) -> i64
-    (fxor (fxshl (fxshr (fxand bit 63) 5) 31)
+    (fxor (fxshl (fxand bit 32) 26)
           (fxor 922746880 (fxor (fxshl (fxand bit 31) 19) (fxor (fxshl (fxand simm14 16383) 5) reg)))))
 
   ;; ADR Xd, #(simm19 words). Code addresses are word aligned, so immlo is always 0.
@@ -386,25 +386,25 @@
   (def- emit-movk-tail ((rd i64) (skip i64) (hw i64) (hs (list i64))) -> (list i64)
     (if (null hs)
       nil
-      (let ((rest (emit-movk-tail rd skip (+ hw 1) (cdr hs))))
-        (if (= (car hs) skip) rest (cons (ins-movk rd (car hs) hw) rest)))))
+      (let ((rest (emit-movk-tail rd skip (fx+ hw 1) (cdr hs))))
+        (if (fx= (car hs) skip) rest (cons (ins-movk rd (car hs) hw) rest)))))
 
   ;; Emit optimal MOVZ/MOVN at first non-skip halfword plus trailing MOVKs.
   (def- encode-u64-from ((rd i64) (neg bool) (skip i64) (hw i64) (hs (list i64))) -> (list i64)
     (cond
       ((null hs) (list (if neg (ins-movn rd 0 0) (ins-movz rd 0 0))))
-      ((= (car hs) skip) (encode-u64-from rd neg skip (+ hw 1) (cdr hs)))
+      ((fx= (car hs) skip) (encode-u64-from rd neg skip (fx+ hw 1) (cdr hs)))
       (t
        (let ((w0 (if neg
                    (ins-movn rd (fxxor (car hs) 65535) hw)
                    (ins-movz rd (car hs) hw))))
-         (cons w0 (emit-movk-tail rd skip (+ hw 1) (cdr hs)))))))
+         (cons w0 (emit-movk-tail rd skip (fx+ hw 1) (cdr hs)))))))
 
   ;; Build minimal MOVZ/MOVN + MOVK instruction list for 4 unsigned 16-bit halfwords.
   (def encode-u64-words ((rd i64) (h0 i64) (h1 i64) (h2 i64) (h3 i64)) -> (list i64)
-    (let* ((zcnt (+ (if (= h0 0) 1 0) (+ (if (= h1 0) 1 0) (+ (if (= h2 0) 1 0) (if (= h3 0) 1 0)))))
-           (fcnt (+ (if (= h0 65535) 1 0) (+ (if (= h1 65535) 1 0) (+ (if (= h2 65535) 1 0) (if (= h3 65535) 1 0)))))
-           (neg (> fcnt zcnt))
+    (let* ((zcnt (fx+ (if (fx= h0 0) 1 0) (fx+ (if (fx= h1 0) 1 0) (fx+ (if (fx= h2 0) 1 0) (if (fx= h3 0) 1 0)))))
+           (fcnt (fx+ (if (fx= h0 65535) 1 0) (fx+ (if (fx= h1 65535) 1 0) (fx+ (if (fx= h2 65535) 1 0) (if (fx= h3 65535) 1 0)))))
+           (neg (fx> fcnt zcnt))
            (skip (if neg 65535 0)))
       (encode-u64-from rd neg skip 0 (list h0 h1 h2 h3))))
 
@@ -418,7 +418,7 @@
 
   ;; Materialize tagged I_MOB fixnum (v << 3) into rd without 61-bit overflow.
   (def encode-fixnum-words ((rd i64) (v i64)) -> (list i64)
-    (let* ((h0 (* (fxand v 8191) 8))
+    (let* ((h0 (fxshl (fxand v 8191) 3))
            (v1 (fxshr v 13)))
       (encode-u64-words rd
                         h0
@@ -432,23 +432,24 @@
       sb
       (let* ((hit (get fcm wi))
              (w (if (null hit) (car ws) hit)))
-        (emit-word-list-sb (cdr ws) (+ wi 1) fcm (strbuf-push-u32! sb (fxand w 4294967295))))))
+        (emit-word-list-sb (cdr ws) (fx+ wi 1) fcm (strbuf-push-u32! sb (fxand w 4294967295))))))
 
   (def- pad-zeros-sb ((n i64) (sb !strbuf)) -> str
-    (if (<= n 0)
+    (if (fx<= n 0)
       (strbuf-to-str sb)
-      (pad-zeros-sb (- n 1) (strbuf-push-byte! sb 0))))
+      (pad-zeros-sb (fx- n 1) (strbuf-push-byte! sb 0))))
 
   (def- emit-chunks-sb ((cs (list (list i64))) (wi i64) (fcm (map i64 i64))
                         (pad-n i64) (sb !strbuf)) -> str
     (if (null cs)
       (pad-zeros-sb pad-n sb)
       (let ((chunk (car cs)))
-        (emit-chunks-sb (cdr cs) (+ wi (len chunk)) fcm pad-n
+        (emit-chunks-sb (cdr cs) (fx+ wi (len chunk)) fcm pad-n
                         (emit-word-list-sb chunk wi fcm sb)))))
 
   ;; Serialize patched ARM64 word chunks into a 16-byte-padded little-endian byte string.
   (def emit-chunks-to-bytes ((cs (list (list i64))) (w-end i64) (fcm (map i64 i64))) -> str
-    (let* ((rem16 (fxand (* w-end 4) 15))
-           (pad-n (if (= rem16 0) 0 (- 16 rem16))))
-      (emit-chunks-sb cs 0 fcm pad-n (strbuf-new (+ (* w-end 4) pad-n))))))
+    (let* ((tot (* w-end 4))
+           (rem16 (fxand tot 15))
+           (pad-n (if (fx= rem16 0) 0 (fx- 16 rem16))))
+      (emit-chunks-sb cs 0 fcm pad-n (strbuf-new (+ tot pad-n))))))
