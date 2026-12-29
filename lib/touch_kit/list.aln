@@ -131,18 +131,18 @@
   (def- push-page-items ((pv (pvec FeedItem)) (xs (list FeedItem))) -> (pvec FeedItem)
     (if (null xs) pv (push-page-items (pvec-push pv (car xs)) (cdr xs))))
 
-  ;; Apply a page response via kernel/page-consume-terminal, consuming req-active even on PageOrderViolation.
+  ;; Use the kernel consumption predicate without a temporary result; every accepted reply clears req-active.
   (def list-apply-page ((st FeedState) (req-gen i64) (req-tok i64) (page-items (list FeedItem))
                         (next-cursor str) (has-more bool)) -> (res/Result FeedState FeedPageErr)
-    (let ((cr (k/page-consume-terminal (feedstate-req-active st) (feedstate-gen st) (feedstate-req-tok st)
-                                       req-gen req-tok)))
-      (if (not (k/pageconsumeresult-accepted cr))
+    (let ((accepted (k/page-can-consume? (feedstate-req-active st) (feedstate-gen st) (feedstate-req-tok st)
+                                        req-gen req-tok)))
+      (if (not accepted)
         (res/Err (PageStaleIgnored))
         (let* ((is-refresh (fx= (feedstate-phase st) (FEED-REFRESHING)))
                (has-prev (if is-refresh nil (feedstate-has-last-id st)))
                (prev-id (if is-refresh 0 (feedstate-last-item-id st)))
                (base-items (if is-refresh (pvec-empty) (feedstate-items st)))
-               (next-act (k/pageconsumeresult-next-req-active cr))
+               (next-act nil)
                (room (fx- (p/AM-MAX-LAZY-TOTAL) (pvec-len base-items)))
                (last-id (check-page page-items (fx= (feedstate-sort-dir st) (SORT-DESC)) has-prev prev-id room)))
           (if (null last-id)
@@ -159,14 +159,14 @@
                               last-id (or has-prev (not (null page-items))) ""
                               (feedstate-last-caps-epoch st))))))))
 
-  ;; Apply a terminal error reply via kernel/page-consume-terminal, clearing req-active on match.
+  ;; Apply a terminal error with the same kernel predicate, clearing req-active only on a match.
   (def list-apply-error ((st FeedState) (req-gen i64) (req-tok i64) (msg str)) -> (res/Result FeedState FeedPageErr)
-    (let ((cr (k/page-consume-terminal (feedstate-req-active st) (feedstate-gen st) (feedstate-req-tok st)
-                                       req-gen req-tok)))
-      (if (not (k/pageconsumeresult-accepted cr))
+    (let ((accepted (k/page-can-consume? (feedstate-req-active st) (feedstate-gen st) (feedstate-req-tok st)
+                                        req-gen req-tok)))
+      (if (not accepted)
         (res/Err (PageStaleIgnored))
         (res/Ok
-          (make-feedstate (FEED-ERROR) (k/pageconsumeresult-next-req-active cr)
+          (make-feedstate (FEED-ERROR) nil
                           (feedstate-gen st) (feedstate-req-tok st) (feedstate-sort-dir st)
                           (feedstate-next-cursor st) (feedstate-has-more st) (feedstate-items st)
                           (feedstate-last-item-id st) (feedstate-has-last-id st) msg

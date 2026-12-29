@@ -133,6 +133,20 @@
                   "pure form validators including I_MOB_MIN and neighbor boundaries")))
     (fx+ f1 (fx+ f2 (fx+ f3 (fx+ f4 (fx+ f5 f6)))))))
 
+;; Required fields reject exactly TAB/LF/CR/space, not adjacent non-blank control bytes.
+(def- test-required-bytes () -> i64 !io
+  (let ((ws (cat (byte-str 9) (byte-str 10) (byte-str 13) (byte-str 32))))
+    (chk (and (res/some-p (fm/validate-required (byte-str 9) "req"))
+              (res/some-p (fm/validate-required (byte-str 10) "req"))
+              (res/some-p (fm/validate-required (byte-str 13) "req"))
+              (res/some-p (fm/validate-required (byte-str 32) "req"))
+              (res/none-p (fm/validate-required (byte-str 8) "req"))
+              (res/none-p (fm/validate-required (byte-str 11) "req"))
+              (res/none-p (fm/validate-required (byte-str 12) "req"))
+              (equal (fm/validate-required ws "req") (res/Some "req"))
+              (res/none-p (fm/validate-required (cat ws (byte-str 11) ws) "req")))
+         "validate-required TAB/LF/CR/space vs bytes 8/11/12")))
+
 ;; Helper checking FeedPageErr variant (1=PageStaleIgnored, 2=PageOrderViolation).
 (def- is-page-err? ((r (res/Result lst/FeedState lst/FeedPageErr)) (want i64)) -> bool
   (match r
@@ -230,6 +244,8 @@
          (ds-boot (lst/list-recover-after-reload ds2 1))
          (ds-rel (lst/list-recover-after-reload ds-boot 2))
          (f4 (chk (and (is-page-err? (lst/list-apply-page ds2 1 2 (list (lst/make-feeditem 85 "bad" "")) "c2" nil) 2)
+                       (lst/feedstate-req-active ds2)
+                       (is-page-err? (lst/list-apply-error ds2 1 1 "stale-err") 1)
                        (fx= (lst/feedstate-phase ds-err) (lst/FEED-ERROR))
                        (not (lst/feedstate-req-active ds-err))
                        (is-page-err? (lst/list-apply-error ds-err 1 2 "dup-err") 1)
@@ -237,7 +253,7 @@
                        (not (lst/feedstate-req-active ds-rel))
                        (fx= (lst/feedstate-phase ds-rel) (lst/FEED-IDLE))
                        (is-page-err? (lst/list-apply-page ds-rel 1 2 (list (lst/make-feeditem 70 "stale" "")) "c2" nil) 1))
-                  "DESC order violation, terminal error, and epoch reload recovery"))
+                  "DESC order violation, mismatched error token while active, terminal error, and epoch reload recovery"))
          ;; Many-page O(N) pvec scaling (25 pages = 1,000 items vs 125 pages = 5,000 items)
          (t0 (sys-time-ns))
          (sc1 (load-many-pages (lst/feed-init (lst/SORT-ASC)) 0 25 40))
@@ -475,9 +491,10 @@
 
 ;; Entrypoint executing forms, virtual grid, pagination, Web picker interop, and toast/ticker checks.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
-  (let ((fails (fx+ (test-forms-and-controls)
-                    (fx+ (test-virtual-grid-and-pagination)
-                         (fx+ (test-picker-web-interop-and-mob-list) (test-toasts-and-ticker))))))
+  (let ((fails (fx+ (test-required-bytes)
+                    (fx+ (test-forms-and-controls)
+                         (fx+ (test-virtual-grid-and-pagination)
+                              (fx+ (test-picker-web-interop-and-mob-list) (test-toasts-and-ticker)))))))
     (if (fx= fails 0)
       (progn (print "[PASS] test_forms_list (I_MOB_MIN + picker Web interop + pvec O(N) + PageOrderViolation + toasts)") 0)
       (progn (print-err (cat "[FAIL] test_forms_list: " (str fails) " failures")) 1))))
