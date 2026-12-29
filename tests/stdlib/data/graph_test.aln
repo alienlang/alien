@@ -59,10 +59,246 @@
 ;; Nontrivial cycles must be reported in forward order, not merely as leftover Kahn vertices.
 (def- topology-test () -> bool
   (let* ((dag (ok (g/graph-directed 6 '((0 2 0) (0 2 1) (3 4 0) (1 4 0) (2 5 0)))))
-         (cycle (ok (g/graph-directed 4 '((0 1 0) (1 2 0) (2 0 0) (2 3 0))))))
+         (cycle (ok (g/graph-directed 4 '((0 1 0) (1 2 0) (2 0 0) (2 3 0)))))
+         (two-cycles (ok (g/graph-directed 3 '((0 1 0) (0 2 0) (1 0 0) (2 0 0)))))
+         (chains (ok (g/graph-directed 8 '((5 1 0) (6 2 0) (7 3 0) (1 0 0) (2 4 0)))))
+         (fan-out (ok (g/graph-directed 8 '((5 0 0) (5 1 0) (5 2 0) (5 3 0) (6 5 0) (7 4 0))))))
     (and (check (equal (ok (g/graph-topo-sort dag)) '(0 1 2 3 4 5)) "lexicographic topo with parallel arcs")
          (check (match (g/graph-topo-sort cycle)
-                  ((res/Err msg) (equal msg "graph: cycle (2 0 1 2)")) (_ nil)) "closed cycle witness"))))
+                  ((res/Err msg) (equal msg "graph: cycle (2 0 1 2)")) (_ nil)) "closed cycle witness")
+         (check (match (g/graph-topo-sort-vec two-cycles)
+                  ((res/Err msg) (equal msg "graph: cycle (2 0 2)")) (_ nil)) "cycle uses the last residual predecessor")
+         (check (equal (ok (g/graph-topo-sort chains)) '(5 1 0 6 2 4 7 3)) "three nonmonotone ready chains")
+         (check (equal (ok (g/graph-topo-sort fan-out)) '(6 5 0 1 2 3 7 4)) "scalar ready set promotes within a row"))))
+
+;; Waiting heads must preempt larger successors, and displaced heads stay ordered.
+(def- topo-merge-test () -> bool
+  (let* ((chains (ok (g/graph-directed 9 '((0 8 0) (1 7 0) (2 6 0) (6 3 0) (7 4 0) (8 5 0)))))
+         (cycle (ok (g/graph-directed 6 '((5 0 0) (4 1 0) (2 3 0) (3 2 0)))))
+         (branch (ok (g/graph-directed 5 '((4 0 0) (4 1 0) (3 2 0)))))
+         ;; Emitting the join twice would hide the blocked self loop from the vertex count.
+         (join (ok (g/graph-directed 4 '((0 2 0) (1 2 0) (3 3 0))))))
+    (and (check (equal (ok (g/graph-topo-sort chains)) '(0 1 2 6 3 7 4 8 5)) "three-chain waiting and displaced heads")
+         (check (match (g/graph-topo-sort-vec cycle)
+                  ((res/Err msg) (equal msg "graph: cycle (2 3 2)")) (_ nil)) "chain merge rejects incomplete emission")
+         (check (equal (ok (g/graph-topo-sort branch)) '(3 2 4 0 1)) "branching chain retries the general sorter")
+         (check (match (g/graph-topo-sort-vec join)
+                  ((res/Err msg) (equal msg "graph: cycle (3 3)")) (_ nil)) "chain merge rejects joins"))))
+
+;; Duplicate arcs release two IDs together; empty rows must not reload stale saved state.
+(def- topo-small-ready-test () -> bool
+  (let* ((dag (ok (g/graph-directed 9 '((0 2 0) (7 4 0) (5 3 0) (5 0 0) (1 8 0) (5 2 0)
+                                      (5 3 0) (1 5 0) (0 6 0) (7 5 0) (3 6 0) (8 2 0) (1 6 0)
+                                      (5 2 0) (5 6 0) (5 0 0) (4 3 0) (0 2 0) (4 5 0)))))
+         (empty-row (ok (g/graph-directed 5 '((4 0 0) (4 1 0)))))
+         (self (ok (g/graph-directed 3 '((0 0 0) (0 1 0) (1 2 0))))))
+    (and (check (equal (ok (g/graph-topo-sort dag)) '(1 7 4 5 0 3 6 8 2)) "newly ready pair uses smallest ID first")
+         (check (equal (ok (g/graph-topo-sort empty-row)) '(2 3 4 0 1)) "empty row keeps live ready state")
+         (check (match (g/graph-topo-sort-vec self)
+                  ((res/Err msg) (equal msg "graph: cycle (0 0)")) (_ nil)) "ascending shortcut rejects self loop"))))
+
+;; A single row crosses the heap capacity; the promoted bitmap must retain every waiting ID.
+(def- topo-promotion-edges ((i i64) (es (list (tuple i64 i64 i64)))) -> (list (tuple i64 i64 i64))
+  (if (fx< i 0) es (topo-promotion-edges (fx- i 1) (cons (vec 69 i 0) es))))
+
+;; The root is emitted first, then every destination in ascending order after in-row promotion.
+(def- topo-promotion-order ((out &i64-vec) (i i64)) -> bool
+  (if (fx= i 70) t
+    (and (fx= (i64-vec-ref out i) (if (fx= i 0) 69 (fx- i 1))) (topo-promotion-order out (fx+ i 1)))))
+
+;; Vertices released around an in-row promotion must stay out of the cycle report.
+(def- topo-promotion-cycle ((n i64) (last i64) (v i64) (want str)) -> bool
+  (match (g/graph-topo-sort-vec (ok (g/graph-directed n (topo-promotion-edges last (list (vec v v 0))))))
+    ((res/Err msg) (equal msg want)) (_ nil)))
+
+;; Promotion inside a row is distinct from promotion while seeding many independent roots.
+(def- topo-promotion-test () -> bool
+  (let ((dag (ok (g/graph-directed 70 (topo-promotion-edges 68 nil)))))
+    (and (check (topo-promotion-order (ok (g/graph-topo-sort-vec dag)) 0) "heap promotes inside a branching row")
+         (check (topo-promotion-cycle 70 67 68 "graph: cycle (68 68)") "cycle row before the promoting row")
+         (check (topo-promotion-cycle 71 68 70 "graph: cycle (70 70)") "cycle row after the promoting row"))))
+
+;; 100 isolated vertices keep the bitmap wide when root 0 scans targets 101..140. Targets wait on
+;; vertex 141 except for every step-th one, so releases fall at the row's ends and middle.
+(def- topo-long-edges ((i i64) (step i64) (es (list (tuple i64 i64 i64)))) -> (list (tuple i64 i64 i64))
+  (if (fx< i 0) es
+    (let* ((v (fx+ 101 i)) (es (cons (vec 0 v 0) es)))
+      (topo-long-edges (fx- i 1) step (if (fx= (fxmod i step) 0) es (cons (vec 141 v 0) es))))))
+
+;; Vertices released by 0 precede 141; the others follow it.
+(def- topo-long-want ((i i64) (step i64) (late bool) (acc (list i64))) -> (list i64)
+  (if (fx< i 0) acc
+    (topo-long-want (fx- i 1) step late (if (eq late (fx= (fxmod i step) 0)) acc (cons (fx+ 101 i) acc)))))
+
+;; Prepend 0..i in ascending order.
+(def- topo-prefix ((i i64) (acc (list i64))) -> (list i64) (if (fx< i 0) acc (topo-prefix (fx- i 1) (cons i acc))))
+
+;; Long wide-mode rows must stop at, and resume after, every release.
+(def- topo-long-row-test ((step i64)) -> bool
+  (let ((dag (ok (g/graph-directed 142 (topo-long-edges 39 step nil)))))
+    (check (equal (ok (g/graph-topo-sort dag))
+             (topo-prefix 100 (topo-long-want 39 step nil (cons 141 (topo-long-want 39 step t nil))))) "long wide-mode row")))
+
+;; Check the exact smallest-ID order across ready bitmap word and subtree boundaries.
+(def- topo-boundary-order ((order &i64-vec) (xs (list i64)) (i i64)) -> bool
+  (if (fx= i (i64-vec-len order)) (null xs)
+    (let* ((v (cond ((fx= i 100) 3) ((and (fx>= i 3) (fx< i 100)) (fx+ i 1)) (t i)))
+           (want (case v (32 33) (33 32) (1024 1025) (1025 1024) (32768 32769) (32769 32768) (else v))))
+      (and (pairp xs) (fx= (i64-vec-ref order i) want) (fx= (car xs) want)
+           (topo-boundary-order order (cdr xs) (fx+ i 1))))))
+
+;; Released smaller vertices preempt old ready vertices; an exhausted ready set still reports its residual cycle.
+(def- topo-bitmap-test () -> bool
+  (let* ((n 32802) (src '(0 33 33 100 1025 32769)) (dst '(31 32 32 3 1024 32768))
+         (dag (ok (g/graph-directed-unweighted-packed n (i32-vec-from-list src) (i32-vec-from-list dst))))
+         (cycle (ok (g/graph-directed-unweighted-packed n
+                      (i32-vec-from-list (cons 32768 src)) (i32-vec-from-list (cons 32768 dst))))))
+    (and (check (topo-boundary-order (ok (g/graph-topo-sort-vec dag)) (ok (g/graph-topo-sort dag)) 0)
+           "lexicographic topo across ready-set boundaries")
+         (check (match (g/graph-topo-sort-vec cycle)
+                  ((res/Err msg) (equal msg "graph: cycle (32768 32768)")) (_ nil)) "residual cycle after a wide frontier"))))
+
+;; The last vertex releases 0; every other vertex must come out in ascending order.
+(def- topo-scratch-order ((order &i64-vec) (i i64)) -> bool
+  (let ((next (fx+ i 1)))
+    (if (fx= next (i64-vec-len order)) (fx= (i64-vec-ref order i) 0)
+      (and (fx= (i64-vec-ref order i) next) (topo-scratch-order order next)))))
+
+;; Block the ascending prefix and fill the last bitmap word, including IDs past 1000 and 1092.
+(def- topo-scratch-test ((n i64)) -> bool
+  (let* ((graph (ok (g/graph-directed-unweighted-packed n (i32-vec-make 1 (fx- n 1)) (i32-vec-make 1 0))))
+         (order (ok (g/graph-topo-sort-vec graph))))
+    (check (and (fx= (i64-vec-len order) n) (topo-scratch-order order 0)) "ready bitmap scratch boundaries")))
+
+;; Plain Kahn reference: count input arcs, scan all IDs for the minimum, then scan all arcs to relax.
+;; It shares no heap, bitmap, CSR traversal, shortcut or cycle-witness implementation with the library.
+(def- topo-ref-count ((es (list (tuple i64 i64 i64))) (ds !i64-vec)) -> !i64-vec
+  (if (null es) ds (let ((v (at (car es) 1))) (topo-ref-count (cdr es) (i64-vec-set ds v (fx+ (i64-vec-ref ds v) 1))))))
+
+;; Emitted vertices have count -1; the first zero is the lexicographic minimum.
+(def- topo-ref-first ((ds &i64-vec) (i i64)) -> i64
+  (cond ((fx= i (i64-vec-len ds)) -1) ((fx= (i64-vec-ref ds i) 0) i) (t (topo-ref-first ds (fx+ i 1)))))
+
+;; Relax every outgoing input arc, including duplicates, without consulting library CSR data.
+(def- topo-ref-relax ((es (list (tuple i64 i64 i64))) (ds !i64-vec) (u i64)) -> !i64-vec
+  (if (null es) ds (let* ((e (car es)) (v (at e 1)))
+    (topo-ref-relax (cdr es) (if (fx= (at e 0) u) (i64-vec-set ds v (fx- (i64-vec-ref ds v) 1)) ds) u))))
+
+;; A missing minimum before all vertices are emitted independently proves a cycle.
+(def- topo-ref ((es (list (tuple i64 i64 i64))) (ds !i64-vec) (out !i64-vec) (i i64)) -> (res/Result i64-vec str)
+  (if (fx= i (i64-vec-len out)) (res/Ok out)
+    (let ((u (topo-ref-first ds 0))) (if (fx< u 0) (res/Err "cycle")
+      (topo-ref es (topo-ref-relax es (i64-vec-set ds u -1) u) (i64-vec-set out i u) (fx+ i 1))))))
+
+;; Compare both public APIs, exact packed output and cycle classification with the independent reference.
+(def- topo-compare ((n i64) (es (list (tuple i64 i64 i64))) (label str)) -> bool
+  (let* ((graph (ok (g/graph-directed n es)))
+         (want (topo-ref es (topo-ref-count es (i64-vec-make n 0)) (i64-vec-make n 0) 0)))
+    (check (match want
+      ((res/Ok order) (and (equal (ok (g/graph-topo-sort-vec graph)) order)
+                          (equal (i64-vec-from-list (ok (g/graph-topo-sort graph))) order)))
+      ((res/Err msg) (and (err (g/graph-topo-sort-vec graph)) (err (g/graph-topo-sort graph))))) label)))
+
+;; Fixed 31-bit LCG makes the corpus reproducible on every target and optimization tier.
+(def- topo-rng ((seed i64)) -> i64 (fxand (fx+ (fx* seed 1103515245) 12345) 2147483647))
+
+;; Fisher-Yates shuffles IDs rather than biasing every generated DAG toward ascending order.
+(def- topo-shuffle ((ids !i64-vec) (i i64) (seed i64)) -> !i64-vec
+  (if (fx<= i 0) ids (let* ((seed (topo-rng seed)) (j (fxmod seed (fx+ i 1))) (a (i64-vec-ref ids i)) (b (i64-vec-ref ids j)))
+    (topo-shuffle (i64-vec-set (i64-vec-set ids i b) j a) (fx- i 1) seed))))
+
+;; Construct the identity permutation before shuffling.
+(def- topo-ids ((ids !i64-vec) (i i64)) -> !i64-vec
+  (if (fx= i (i64-vec-len ids)) ids (topo-ids (i64-vec-set ids i i) (fx+ i 1))))
+
+;; Forward permutation ranks guarantee a DAG; repeated random pairs intentionally retain duplicate arcs.
+(def- topo-random-edges ((ids &i64-vec) (left i64) (seed i64) (es (list (tuple i64 i64 i64)))) -> (list (tuple i64 i64 i64))
+  (if (fx= left 0) es
+    (let* ((n (i64-vec-len ids)) (a (topo-rng seed)) (b (topo-rng a)) (i (fxmod (fxshr a 8) n)) (j (fxmod (fxshr b 8) n)))
+      (topo-random-edges ids (fx- left 1) b
+        (if (fx= i j) es (cons (vec (i64-vec-ref ids (if (fx< i j) i j)) (i64-vec-ref ids (if (fx< i j) j i)) 0) es))))))
+
+;; 100 small and 24 larger graphs exercise arbitrary heap layouts and sparse bitmap frontiers.
+(def- topo-random-tests ((case-id i64)) -> bool
+  (if (fx= case-id 124) t
+    (let* ((seed (topo-rng (fx+ case-id 7919)))
+           (n (if (fx< case-id 100) (fx+ 8 (fxmod (fxshr seed 8) 53)) (fx+ 70 (fxmod (fxshr seed 8) 131))))
+           (ids (topo-shuffle (topo-ids (i64-vec-make n 0) 0) (fx- n 1) seed))
+           (m (if (fx= (fxmod case-id 4) 0) (fxshr n 1) (fx* n (fx+ 1 (fxmod case-id 4)))))
+           (es (topo-random-edges ids m (topo-rng seed) nil)))
+      (and (topo-compare n es (cat "random topo " (str case-id)))
+           (topo-compare n (cons (vec (at ids 0) (at ids 0) 0) es) (cat "random cyclic topo " (str case-id)))
+           (topo-random-tests (fx+ case-id 1))))))
+
+;; Add a fan-out or fan-in interval to drive multiple ready-set representation transitions.
+(def- topo-fan ((u i64) (lo i64) (hi i64) (in bool) (es (list (tuple i64 i64 i64)))) -> (list (tuple i64 i64 i64))
+  (if (fx< hi lo) es (let (((e (tuple i64 i64 i64)) (vec (if in hi u) (if in u hi) 0)))
+    (topo-fan u lo (fx- hi 1) in (cons e es)))))
+
+;; Descending chains defeat the ascending shortcut while shrinking the ready set to one.
+(def- topo-descending ((lo i64) (hi i64) (es (list (tuple i64 i64 i64)))) -> (list (tuple i64 i64 i64))
+  (if (fx<= hi lo) es (topo-descending lo (fx- hi 1) (cons (vec hi (fx- hi 1) 0) es))))
+
+;; Start wide, run narrow, fan out, join, fan out again and finish narrow; stale bitmap bits cannot survive.
+(def- topo-hysteresis-test () -> bool
+  (let* ((es (topo-descending 66 128 (list (vec 65 128 0) (vec 280 299 0))))
+         (es (topo-fan 66 129 199 nil (topo-fan 200 129 199 t es)))
+         (es (topo-fan 200 201 279 nil (topo-fan 280 201 279 t es)))
+         (es (topo-descending 281 299 es)))
+    (and (topo-compare 300 es "repeated wide-narrow-wide transitions")
+         (topo-compare 300 (cons (vec 281 281 0) es) "cycle after repeated transitions"))))
+
+;; Each 50-ID block waits on the next block's last ID; 15 high isolates stay ready across all waves.
+(def- topo-waves-edges ((src !i32-vec) (dst !i32-vec) (i i64)) -> (values i32-vec i32-vec)
+  (if (fx= i (i32-vec-len src)) (values src dst)
+    (topo-waves-edges (i32-vec-set src i (fx+ (fx- i (fxmod i 50)) 99)) (i32-vec-set dst i i) (fx+ i 1))))
+
+;; The minimum-scan order is ascending within descending blocks, then the untouched high isolates.
+(def- topo-waves-order ((out &i64-vec) (bulk i64) (i i64)) -> bool
+  (if (fx= i (i64-vec-len out)) t
+    (let ((want (if (fx< i bulk) (fx+ (fx- (fx- bulk 50) (fx- i (fxmod i 50))) (fxmod i 50)) i)))
+      (and (fx= (i64-vec-ref out i) want) (topo-waves-order out bulk (fx+ i 1))))))
+
+;; Ready count cycles 65 -> 16 -> 65. Both APIs must stay stack-safe without Wasm tail calls.
+(def topo-waves-test ((waves i64)) -> bool
+  (let* ((bulk (fx* waves 50)) (arcs (fx- bulk 50)))
+    (bind ((src i32-vec) (dst i32-vec)) (topo-waves-edges (i32-vec-make arcs 0) (i32-vec-make arcs 0) 0)
+      (let* ((graph (ok (g/graph-directed-unweighted-packed (fx+ bulk 15) src dst)))
+             (out (ok (g/graph-topo-sort-vec graph))) (xs (ok (g/graph-topo-sort graph))))
+        (check (and (fx= (i64-vec-len out) (fx+ bulk 15)) (topo-waves-order out bulk 0)
+                    (equal out (i64-vec-from-list xs))) "multi-wave stack-safe heap/bitmap transitions")))))
+
+;; The exact 142-vertex cycle repro also has a held-wide variant: a low root scans before free roots drain.
+(def- topo-skip-cycle-test () -> bool
+  (let* ((es (topo-fan 100 101 140 nil (list (vec 140 141 0) (vec 141 141 0))))
+         (wide (topo-fan 0 101 140 nil (list (vec 140 141 0) (vec 141 141 0)))))
+    (and (check (match (g/graph-topo-sort-vec (ok (g/graph-directed 142 es)))
+                  ((res/Err msg) (equal msg "graph: cycle (141 141)")) (_ nil)) "exact 142-vertex skip cycle")
+         (check (match (g/graph-topo-sort-vec (ok (g/graph-directed 142 wide)))
+                  ((res/Err msg) (equal msg "graph: cycle (141 141)")) (_ nil)) "held-wide 142-vertex skip cycle"))))
+
+;; Parallel improvements enqueue once, and an in-round distance update must not break a later parent tie.
+(def- bellman-ford-frontier-test () -> bool
+  (let* ((u (i32-vec-from-list '(0 0 0 0 1 3 3 2))) (v (i32-vec-from-list '(1 1 3 2 3 4 4 4)))
+         (w (i64-vec-from-list '(20 10 10 1 -5 1 1 5)))
+         (graph (ok (g/graph-directed-packed 6 u v w)))
+         (p (ok (g/graph-bellman-ford graph 0))))
+    (check (and (equal (g/paths-distances p) (i64-vec-from-list (list 0 10 1 5 6 (g/graph-infinity))))
+                (equal (g/paths-parents p) (i64-vec-from-list '(-1 0 0 1 2 -1))))
+      "Bellman-Ford parallel updates, snapshot ties and unreachable sentinel")))
+
+;; Repeated decreases to one vertex would overflow a three-slot frontier without its in-queue stamp.
+(def- bellman-ford-stamp-test () -> bool
+  (let* ((u (i32-vec-from-list '(0 0 0 0 0 0 0 0 0 1)))
+         (v (i32-vec-from-list '(1 1 1 1 1 1 1 1 1 2)))
+         (w (i64-vec-from-list '(8 7 6 5 4 3 2 1 0 -1)))
+         (packed (ok (g/graph-directed-packed 3 u v w)))
+         (wide (ok (g/graph-directed 3 '((0 1 8) (0 1 7) (0 1 6) (0 1 5) (0 1 4)
+                                         (0 1 3) (0 1 2) (0 1 1) (0 1 0) (1 2 -1)))))
+         (p (ok (g/graph-bellman-ford packed 0))) (q (ok (g/graph-bellman-ford wide 0)))
+         (d (i64-vec-from-list '(0 0 -1))) (parents (i64-vec-from-list '(-1 0 1))))
+    (check (and (equal (g/paths-distances p) d) (equal (g/paths-parents p) parents)
+                (equal (g/paths-distances q) d) (equal (g/paths-parents q) parents)) "Bellman-Ford queue deduplication")))
 
 ;; Each inter-component arc must go forward in the condensation ordering.
 (def- condensation ((edges (list (list i64))) (ids i64-vec)) -> bool
@@ -72,13 +308,17 @@
 
 ;; Tests back/cross edges to live and already-popped vertices, plus an isolated vertex.
 (def- scc-test () -> bool
-  (let* ((es '((0 1 0) (1 2 0) (2 0 0) (2 3 0) (3 4 0) (4 3 0) (4 5 0) (1 5 0) (5 5 0)))
-         (scc (ok (g/graph-tarjan-scc (ok (g/graph-directed 7 es))))) (ids (g/scc-component-id scc)))
+  ;; DFS enters the second SCC at 4, but its canonical minimum is 3.
+  (let* ((es '((0 1 0) (1 2 0) (2 0 0) (2 4 0) (3 4 0) (4 3 0) (4 5 0) (1 5 0) (5 5 0)))
+         (graph (ok (g/graph-directed 7 es)))
+         (scc (ok (g/graph-tarjan-scc graph))) (ids (g/scc-component-id scc)))
     (and (check (and (fx= (len (g/scc-components scc)) 4) (fx= (at ids 0) (at ids 1))
                      (fx= (at ids 0) (at ids 2)) (fx= (at ids 3) (at ids 4))
                      (fx< (at ids 2) (at ids 3)) (fx< (at ids 4) (at ids 5))
                      (not (fx= (at ids 5) (at ids 6)))) "SCC partition")
-         (check (condensation es ids) "condensation DAG order"))))
+         (check (condensation es ids) "condensation DAG order")
+         (check (equal (ok (g/graph-tarjan-scc-mins graph)) (i64-vec-from-list '(0 0 0 3 3 5 6)))
+           "minimum vertex ID across each multi-vertex SCC"))))
 
 ;; Remove a selected forest edge to expose its fundamental cut.
 (def- without ((es (list (tuple i64 i64 i64))) (remove (tuple i64 i64 i64))
@@ -353,6 +593,9 @@
          (g-oom (forge-put g 1 100000000))
          (g-oob (forge-put g 3 (i64-vec-from-list '(99))))
          (g-negw (forge-put g 4 (i64-vec-from-list '(-5))))
+         (g-hugew (forge-put g 4 (i64-vec-from-list '(1099511627777))))
+         (compact (ok (g/graph-directed-unweighted-packed 2 (i32-vec-from-list '(0)) (i32-vec-from-list '(1)))))
+         (bad-to (forge-put compact 8 (i32-vec-from-list '(2))))
          (gu-skew (forge-put (forge-put (forge-put gu 2 (i64-vec-from-list '(0 2 2))) 3 (i64-vec-from-list '(1 1))) 4 (i64-vec-from-list '(1 2))))
          (p-oob (forge-put p 3 (i64-vec-from-list '(-1 -1))))
          (p-cyc (forge-put (forge-put (forge-put p 1 2) 2 (i64-vec-from-list '(1 1 0))) 3 (i64-vec-from-list '(1 0 2)))))
@@ -363,6 +606,10 @@
          (check (res/err-p (g/graph-bfs g-oob 0)) "forged Graph OOB to rejected by bfs")
          (check (res/err-p (g/graph-dijkstra g-negw 0)) "forged Graph negative weight rejected by dijkstra")
          (check (res/err-p (g/graph-bellman-ford g-oob 0)) "forged Graph OOB to rejected by bellman-ford")
+         (check (match (g/graph-bellman-ford g-hugew 0)
+                  ((res/Err msg) (equal msg "graph: edge weight out of range")) (_ nil)) "Bellman-Ford rejects forged weights")
+         (check (match (g/graph-topo-sort-vec bad-to)
+                  ((res/Err msg) (equal msg "graph: malformed CSR graph")) (_ nil)) "topo rejects out-of-range forward arcs")
          (check (res/err-p (g/graph-kruskal-mst gu-skew)) "forged Graph asymmetric undirected rejected by kruskal")
          (check (res/err-p (g/graph-reconstruct-path p-oob 1)) "forged Paths OOB parent rejected")
          (check (res/err-p (g/graph-reconstruct-path p-cyc 0)) "forged Paths cyclic parents rejected"))))
@@ -388,7 +635,11 @@
 
 ;; Test gates check this marker only after every certificate and rejection has passed.
 (def main () -> str
-  (if (and (empty-and-single) (paths-test) (negative-test) (topology-test) (scc-test) (mst-test)
+  (if (and (empty-and-single) (paths-test) (negative-test) (bellman-ford-frontier-test) (bellman-ford-stamp-test)
+           (topology-test) (topo-merge-test) (topo-small-ready-test) (topo-promotion-test)
+           (topo-random-tests 0) (topo-hysteresis-test) (topo-waves-test 3999) (topo-skip-cycle-test)
+           (topo-long-row-test 1) (topo-long-row-test 3) (topo-long-row-test 13) (topo-long-row-test 39) (topo-bitmap-test) (topo-scratch-test 1092) (topo-scratch-test 1093) (topo-scratch-test 1094)
+           (scc-test) (mst-test)
            (matching-exhaustive 0) (flow-test) (invalid-test) (seq-trait-test) (wasm-stack-test)
            (packed-api-test) (dijkstra-tie-star-test) (forged-struct-test) (early-stop-test) (scale 10000))
     "ALL_TESTS_PASSED" "FAILED"))
