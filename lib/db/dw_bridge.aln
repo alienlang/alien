@@ -50,9 +50,11 @@
   (def- colseg-valid->dw-bitmap ((v i64-vec) (n i64)) -> (? i64-vec)
     (if (not (colseg-has-null-p v 0 n)) nil (pack-colseg-valid-loop v 0 n 1 0 (i64-vec-make (dwc/dw-valid-words n) 0))))
 
-  ;; Convert packed i64-vec values [i..0] into a reversed f64 list for f64-vec-from-list.
-  (def- i64-vec->f64-list ((src i64-vec) (i i64) (acc (list f64))) -> (list f64)
-    (if (fx< i 0) acc (i64-vec->f64-list src (fx- i 1) (cons (f64 (i64-vec-ref src i)) acc))))
+  ;; Convert packed i64-vec values [i..n) directly into an f64-vec via indexed writes, mirroring
+  ;; dbrows-col-f64-loop: zero cons cells, zero reversals and zero f64-vec-from-list traversal.
+  (def- i64-vec->f64-loop ((src i64-vec) (i i64) (n i64) (out !f64-vec)) -> f64-vec
+    (if (fx>= i n) out
+      (i64-vec->f64-loop src (fx+ i 1) n (f64-vec-set out i (f64 (i64-vec-ref src i))))))
 
   ;; Convert packed i64-vec 0/1 flags into a u8-vec boolean column chunk.
   (def- i64-vec->u8-loop ((src i64-vec) (i i64) (n i64) (out !u8-vec)) -> u8-vec
@@ -64,7 +66,8 @@
       (dws/DwI64 (res/Ok (dwc/ChunkI64 vals bm)))
       (dws/DwTsUs (res/Ok (dwc/ChunkI64 vals bm)))
       ((dws/DwDec64 _) (res/Ok (dwc/ChunkI64 vals bm)))
-      (dws/DwF64 (res/Ok (dwc/ChunkF64 (f64-vec-from-list (i64-vec->f64-list vals (fx- (i64-vec-len vals) 1) nil)) bm)))
+      (dws/DwF64 (let ((n (i64-vec-len vals)))
+                     (res/Ok (dwc/ChunkF64 (i64-vec->f64-loop vals 0 n (f64-vec-make n 0.0)) bm))))
       (dws/DwBool (res/Ok (dwc/ChunkBool (i64-vec->u8-loop vals 0 (i64-vec-len vals) (u8-vec-make (i64-vec-len vals) 0)) bm)))
       (_ (res/Err (dws/DwErrTypeError (cat "ColSegment cannot wrap column type: " (dws/dw-type-name ty)))))))
 
