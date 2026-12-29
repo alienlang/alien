@@ -893,7 +893,11 @@
 ;; T8: Mock-CUDA ml-compile-fast lowering for t-layer-norm fwd & bwd (N1)
 ;; ---------------------------------------------------------------------------
 
-;; Compiles mock_libcuda.so and a launcher binary preloading it for rt-bin.
+;; POSIX single-quote escapes one path for the launcher shell boundary.
+(def- sh-squote ((p str)) -> str
+  (cat "'" (s/replace-all p "'" "'\\''") "'"))
+
+;; Builds mock_libcuda.so and a shell launcher preloading it for rt-bin.
 (def- build-mock-cuda-launcher! ((tmpdir str) (rt-bin str)) -> str (!io !fs !fs-ro !exec !try)
   (let* ((cc-opt (sh/which "cc"))
          (cc (if (stringp cc-opt) cc-opt "cc"))
@@ -905,25 +909,11 @@
                                 "-fPIC" "-shared" "-Iext/ml"
                                 "-o" so "ext/ml/mock_libcuda.c" (sh/path-join tmpdir "mock_libcuda_fs.o")) ""))
          (_ (assert-true (cat "t8-build-mock-so: " (at r1 2)) (fx= 0 (at r1 0))))
-         (c-path (sh/path-join tmpdir "launch_mock_t8.c"))
-         (bin-path (sh/path-join tmpdir "launch_mock_t8"))
-         (src (cat "#define _POSIX_C_SOURCE 200809L\n"
-                   "#include <stdlib.h>\n"
-                   "#include <unistd.h>\n"
-                   "int main(int argc, char **argv) {\n"
-                   "    (void)argc;\n"
-                   "    setenv(\"ALIEN_ML_ALLOW_MOCK\", \"1\", 1);\n"
-                   "    setenv(\"ALIEN_ML_CUDA_LIB\", \"" so "\", 1);\n"
-                   "    setenv(\"ALIEN_ML_PLAN_CGRAPH\", \"0\", 1);\n"
-                   "    argv[0] = \"" rt-bin "\";\n"
-                   "    execv(\"" rt-bin "\", argv);\n"
-                   "    return 127;\n"
-                   "}\n"))
-         (_ (sh/write-atomic c-path src 384))
-         (r2 (sh/exec-cmd (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror"
-                                "-o" bin-path c-path) ""))
-         (_ (assert-true (cat "t8-build-launcher: " (at r2 2)) (fx= 0 (at r2 0)))))
-    bin-path))
+         (sh-path (sh/path-join tmpdir "launch_mock_t8.sh"))
+         (body (cat "#!/bin/sh\n" "export ALIEN_ML_ALLOW_MOCK=1\n" "export ALIEN_ML_CUDA_LIB=" (sh-squote so) "\n" "export ALIEN_ML_PLAN_CGRAPH=0\n" "exec " (sh-squote rt-bin) " \"$@\"\n"))
+         (_w (sh/write-atomic sh-path body 493)))
+    (assert-true "write launcher launch_mock_t8 failed" _w)
+    sh-path))
 
 ;; Verifies t-layer-norm forward (with/without bias) and VJP backward compile and
 ;; execute cleanly through ml-compile-fast on the CUDA plan backend (mock CUDA).

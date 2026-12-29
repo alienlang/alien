@@ -872,35 +872,26 @@
 ;; Gate M6-2: Multi-GPU --device, Mock CUDA + cuBLAS Parity & Async Streams
 ;; ---------------------------------------------------------------------------
 
-;; Compiles a zero-shell C execv wrapper configuring mock CUDA/cuBLAS env vars for rt-start-device.
+;; POSIX single-quote escapes one path or value for the launcher shell boundary.
+(def- squote-tail ((p str) (pos i64) (acc str)) -> str
+  (let ((idx (string-find p "'" pos)))
+    (if (fx< idx 0)
+      (cat acc (sub p pos (len p)))
+      (squote-tail p (fx+ idx 1) (cat acc (sub p pos idx) "'\\''")))))
+
+(def- sh-squote ((p str)) -> str
+  (cat "'" (squote-tail p 0 "") "'"))
+
+;; Writes an executable shell launcher configuring mock CUDA/cuBLAS env vars for rt-start-device.
 (def build-mock-launcher! (tmpdir name rt-bin cuda-so cublas-so cuda-log cublas-log no-cublas-p extra-env) (!fs !fs-ro !exec !try)
-  (let* ((c-path (sh/path-join tmpdir (cat name ".c")))
-         (bin-path (sh/path-join tmpdir name))
+  (let* ((sh-path (sh/path-join tmpdir (cat name ".sh")))
          (cublas-env
            (if no-cublas-p
-             (cat "    setenv(\"ALIEN_ML_NO_CUBLAS\", \"1\", 1);\n"
-                  "    unsetenv(\"ALIEN_ML_CUBLAS_LIB\");\n")
-             (cat "    unsetenv(\"ALIEN_ML_NO_CUBLAS\");\n"
-                  "    setenv(\"ALIEN_ML_CUBLAS_LIB\", \"" cublas-so "\", 1);\n"
-                  "    setenv(\"ALIEN_ML_MOCK_CUBLAS_LOG\", \"" cublas-log "\", 1);\n")))
-         (src (cat "#define _POSIX_C_SOURCE 200809L\n"
-                   "#include <stdlib.h>\n"
-                   "#include <unistd.h>\n"
-                   "int main(int argc, char **argv) {\n"
-                   "    (void)argc;\n"
-                   "    setenv(\"ALIEN_ML_ALLOW_MOCK\", \"1\", 1);\n"
-                   "    setenv(\"ALIEN_ML_CUDA_LIB\", \"" cuda-so "\", 1);\n"
-                   "    setenv(\"ALIEN_ML_MOCK_CUDA_LOG\", \"" cuda-log "\", 1);\n"
-                   cublas-env
-                   extra-env
-                   "    argv[0] = \"" rt-bin "\";\n"
-                   "    execv(\"" rt-bin "\", argv);\n"
-                   "    return 127;\n"
-                   "}\n"))
-         (_wr (sh/write-atomic c-path src 384))
-         (res (sh/exec-cmd (list "cc" "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-o" bin-path c-path) "")))
-    (assert-true (cat "build " name " failed: " (at res 2)) (fx= (at res 0) 0))
-    bin-path))
+             "unset ALIEN_ML_CUBLAS_LIB\nexport ALIEN_ML_NO_CUBLAS=1\n"
+             (cat "unset ALIEN_ML_NO_CUBLAS\n" "export ALIEN_ML_CUBLAS_LIB=" (sh-squote cublas-so) "\n" "export ALIEN_ML_MOCK_CUBLAS_LOG=" (sh-squote cublas-log) "\n")))
+         (body (cat "#!/bin/sh\n" "export ALIEN_ML_ALLOW_MOCK=1\n" "export ALIEN_ML_CUDA_LIB=" (sh-squote cuda-so) "\n" "export ALIEN_ML_MOCK_CUDA_LOG=" (sh-squote cuda-log) "\n" cublas-env extra-env "exec " (sh-squote rt-bin) " \"$@\"\n"))
+         (_w (bytes-write-file body sh-path 493)))
+    sh-path))
 
 ;; Verifies one mock-cuBLAS GEMM (ta, tb) combination against exact cpu-pure reference.
 (def check-mock-gemm-one! (sess dt ta tb) (!io !fs !fs-ro !net !try)
@@ -1003,7 +994,7 @@
 (def test-session-ownership! ((tmpdir str) (rt-bin str) (cuda-so str) (cublas-so str) (sess rt/RtSession)) (!io !fs !fs-ro !net !exec !try !dyn)
   (let* ((log (sh/path-join tmpdir "m6_other_device.log"))
          (launch (build-mock-launcher! tmpdir "m6_other_device" rt-bin cuda-so cublas-so log "" t
-                  "    setenv(\"ALIEN_ML_DEVICE_ID\", \"1\", 1);\n"))
+                  "export ALIEN_ML_DEVICE_ID=1\n"))
          (other (assert-ok "explicit device overrides environment" (rt/rt-start-device launch "auto" 3)))
          (one (assert-ok "first handle on device 3" (rt/rt-fill other "f32" 1 1.0)))
          (two (assert-ok "handle on device 2" (rt/rt-fill sess "f32" 1 2.0)))
@@ -1024,7 +1015,7 @@
 (def mock-fault-launcher! ((tmpdir str) (rt-bin str) (cuda-so str) (cublas-so str) (name str) (env str)) (!fs !fs-ro !exec !try)
   (build-mock-launcher! tmpdir name rt-bin cuda-so cublas-so
     (sh/path-join tmpdir (cat name ".cuda")) (sh/path-join tmpdir (cat name ".cublas")) nil
-    (cat "    setenv(\"" env "\", \"1\", 1);\n")))
+    (cat "export " env "=" (sh-squote "1") "\n")))
 
 ;; Allocates n small f32 buffers on sess and returns their handles.
 (def alloc-small-handles! ((sess rt/RtSession) (n i64) (acc (list i64))) -> (list i64) (!io !net !try)
@@ -1097,8 +1088,8 @@
     (assert-ok "stop pool-full epoch_pop sync-fault CUDA" (rt/rt-stop sess)))
   (let* ((launch (build-mock-launcher! tmpdir "m6_drain_sync_fail" rt-bin cuda-so cublas-so
                    (sh/path-join tmpdir "m6_drain_sync_fail.cuda") (sh/path-join tmpdir "m6_drain_sync_fail.cublas") nil
-                   (cat "    setenv(\"ALIEN_ML_MOCK_CUDA_LIMIT_ALLOC\", \"1\", 1);\n"
-                        "    setenv(\"ALIEN_ML_MOCK_CUDA_FAIL_SYNC\", \"1\", 1);\n")))
+                   (cat "export ALIEN_ML_MOCK_CUDA_LIMIT_ALLOC=1\n"
+                        "export ALIEN_ML_MOCK_CUDA_FAIL_SYNC=1\n")))
          (sess (assert-ok "start pool-drain sync-fault CUDA" (rt/rt-start launch "cuda")))
          (h1 (assert-ok "alloc small pool entry" (rt/rt-fill sess "f32" 1 1.0)))
          (_f1 (assert-ok "park small entry in pool" (rt/rt-free sess h1))))
@@ -1132,9 +1123,9 @@
     (let ((trace (read-file (sh/path-join tmpdir "m6_math_fail.cublas"))))
       (assert-eq "failed math mode destroys handle exactly once" 1 (count-substr trace "cublasDestroy_v2")))))
 
-;; Formats one C setenv line for build-mock-launcher!'s extra-env block.
-(def setenv-line ((k str) (v str)) -> str
-  (cat "    setenv(\"" k "\", \"" v "\", 1);\n"))
+;; Formats one shell export line for build-mock-launcher!'s extra-env block.
+(def env-line ((k str) (v str)) -> str
+  (cat "export " k "=" (sh-squote v) "\n"))
 
 ;; Builds the ascending integer list (lo lo+1 ... hi-1).
 (def int-range-list ((lo i64) (hi i64) (acc (list i64))) -> (list i64)
@@ -1173,27 +1164,27 @@
 ;; ERR_SESSION_POISONED (pool-full FREE / EPOCH_POP / donated frees and pool-drain allocation
 ;; retries used to answer OK or ERR_OOM, and a standalone checked launch ERR_CUDA).
 (def test-mock-cuda-poison-reporting! ((tmpdir str) (rt-bin str) (cuda-so str) (cublas-so str)) (!io !fs !fs-ro !net !exec !try)
-  (let* ((after2 (setenv-line "ALIEN_ML_MOCK_CUDA_FAIL_SYNC_AFTER" "2"))
+  (let* ((after2 (env-line "ALIEN_ML_MOCK_CUDA_FAIL_SYNC_AFTER" "2"))
          (sess (start-mock-env-session! tmpdir rt-bin cuda-so cublas-so "m6_poison_free" after2))
          (h (assert-ok "allocate FREE target" (rt/rt-fill sess "f32" 1 1.0))))
     (fill-cuda-pool! sess)
     (assert-err-substr "pool-full FREE reports its failed sync" (rt/rt-free sess h) "ERR_SESSION_POISONED")
     (assert-poisoned-and-stop! "pool-full FREE" sess))
-  (let* ((after2 (setenv-line "ALIEN_ML_MOCK_CUDA_FAIL_SYNC_AFTER" "2"))
+  (let* ((after2 (env-line "ALIEN_ML_MOCK_CUDA_FAIL_SYNC_AFTER" "2"))
          (sess (start-mock-env-session! tmpdir rt-bin cuda-so cublas-so "m6_poison_pop" after2)))
     (assert-ok "outer epoch push" (rt/rt-epoch-push sess))
     (assert-ok "allocate epoch target" (rt/rt-fill sess "f32" 1 1.0))
     (fill-cuda-pool! sess)
     (assert-err-substr "pool-full EPOCH_POP reports its failed sync" (rt/rt-epoch-pop sess nil) "ERR_SESSION_POISONED")
     (assert-poisoned-and-stop! "pool-full EPOCH_POP" sess))
-  (let* ((after3 (setenv-line "ALIEN_ML_MOCK_CUDA_FAIL_SYNC_AFTER" "3"))
+  (let* ((after3 (env-line "ALIEN_ML_MOCK_CUDA_FAIL_SYNC_AFTER" "3"))
          (sess (start-mock-env-session! tmpdir rt-bin cuda-so cublas-so "m6_poison_donate" after3))
          (keep (assert-ok "allocate donated handle" (rt/rt-fill sess "f32" 1 1.0))))
     (fill-cuda-pool! sess)
     (assert-err-substr "donated free into a full pool reports its failed sync"
       (rt/rt-batch-run sess (list keep) '(0) (list "FILL f32 1 0x40000000")) "ERR_SESSION_POISONED")
     (assert-poisoned-and-stop! "pool-full donate" sess))
-  (let* ((env (cat (setenv-line "ALIEN_ML_MOCK_CUDA_FAIL_SYNC" "1") (setenv-line "ALIEN_ML_MOCK_CUDA_LIMIT_ALLOC" "1")))
+  (let* ((env (cat (env-line "ALIEN_ML_MOCK_CUDA_FAIL_SYNC" "1") (env-line "ALIEN_ML_MOCK_CUDA_LIMIT_ALLOC" "1")))
          (sess (start-mock-env-session! tmpdir rt-bin cuda-so cublas-so "m6_poison_drain" env))
          (h (assert-ok "allocate pooled block" (rt/rt-fill sess "f32" 4 1.0))))
     (assert-ok "free block into the pool" (rt/rt-free sess h))
@@ -1201,7 +1192,7 @@
       (rt/rt-fill sess "f32" 1024 1.0) "ERR_SESSION_POISONED")
     (assert-poisoned-and-stop! "pool-drain FILL" sess))
   (let* ((sess (start-mock-env-session! tmpdir rt-bin cuda-so cublas-so "m6_poison_launch"
-                 (setenv-line "ALIEN_ML_MOCK_CUDA_FAIL_SYNC" "1")))
+                 (env-line "ALIEN_ML_MOCK_CUDA_FAIL_SYNC" "1")))
          (kernel (assert-ok "parse poison add" (fe/parse-kernel (kern/kernel-vec-add-f32))))
          (verified (assert-ok "verify poison add" (gv/verify-kernel kernel)))
          (kid (assert-ok "load poison add" (rt/rt-kernel-load sess verified)))
@@ -1287,8 +1278,7 @@
          (_ok (assert-eq (cat "build mock NCCL: " (at cc 2)) 0 (at cc 0)))
          (log (sh/path-join tmpdir "m6_dist_sync_fail.cuda"))
          (launcher (build-mock-launcher! tmpdir "m6_dist_sync_fail" rt-bin cuda-so "" log "" t
-                     (cat "    setenv(\"ALIEN_ML_NCCL_LIB\", \"" nccl-so "\", 1);\n"
-                          "    setenv(\"ALIEN_ML_MOCK_CUDA_FAIL_SYNC\", \"1\", 1);\n"))))
+                     (cat "export ALIEN_ML_NCCL_LIB=" (sh-squote nccl-so) "\n" "export ALIEN_ML_MOCK_CUDA_FAIL_SYNC=" (sh-squote "1") "\n"))))
     (test-mock-dist-sync-case! launcher "tcp" 'allreduce "before dist read")
     (test-mock-dist-sync-case! launcher "nccl" 'allreduce "during ncclAllReduce")
     (test-mock-dist-sync-case! launcher "nccl" 'allgather "during ncclAllGather")
