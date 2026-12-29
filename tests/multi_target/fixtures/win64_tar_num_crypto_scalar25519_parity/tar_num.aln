@@ -1,0 +1,100 @@
+(import compress.tar_num :as tn)
+(import result :as res)
+(import str :as s)
+
+(def- dec-row ((v i64)) -> i64 !io
+  (print (cat "dec-" (str v) "=" (str (tn/dec-digits v))))
+  0)
+
+(def- dec-rows ((vs (list i64))) -> i64 !io
+  (if (null vs) 0 (progn (dec-row (car vs)) (dec-rows (cdr vs)))))
+
+(def- pax-row ((k i64) (v i64)) -> i64 !io
+  (print (cat "pax-" (str k) "-" (str v) "=" (str (tn/pax-rec-len k v))))
+  0)
+
+(def- dec-str-row ((label str) (text str)) -> i64 !io
+  (match (tn/tar-parse-dec text 0 (len text))
+    ((res/Ok n) (print (cat "dec-str-" label "=OK:" (str n))))
+    ((res/Err _) (print (cat "dec-str-" label "=ERR"))))
+  0)
+
+(def- mtime-row ((label str) (text str)) -> i64 !io
+  (match (tn/parse-pax-mtime text)
+    ((res/Ok n) (print (cat "mtime-" label "=OK:" (str n))))
+    ((res/Err _) (print (cat "mtime-" label "=ERR"))))
+  0)
+
+(def- sum-row ((label str) (data str)) -> i64 !io
+  (print (cat "sum-" label "=" (str (tn/sum-i8-loop data 0 (len data) 0))))
+  0)
+
+(def- oct7-row ((text str)) -> i64 !io
+  (print (cat "oct7-" text "=" (str (tn/octal-word7 (bytes-u56-at text 0)))))
+  0)
+
+(def- oct-row ((label str) (data str)) -> i64 !io
+  (match (tn/tar-parse-octal-strict data 0 (len data))
+    ((res/Ok n) (print (cat "oct-" label "=OK:" (str n))))
+    ((res/Err _) (print (cat "oct-" label "=ERR"))))
+  0)
+
+(def- tnum-row ((label str) (data str) (ae bool) (an bool)) -> i64 !io
+  (match (tn/parse-tar-num data 0 (len data) ae an)
+    ((res/Ok n) (print (cat label "=OK:" (str n))))
+    ((res/Err _) (print (cat label "=ERR"))))
+  0)
+
+(def- ustar-row ((label str) (wp str)) -> i64 !io
+  (match (tn/tar-ustar-split wp)
+    (nil (print (cat "ustar-" label "=none")))
+    ((cons pre name) (print (cat "ustar-" label "=" (str (len pre)) ":" (str (len name))))))
+  0)
+
+(def xa-cli-main () -> i64 !io
+  (dec-rows (list 0 1 9 10 11 99 100 101 999 1000 1001 9999 10000 10001 99999 100000 100001 999999 1000000))
+  (pax-row 0 0) (pax-row 1 1) (pax-row 5 3) (pax-row 100 0) (pax-row 3 100)
+  (pax-row 0 1000) (pax-row 10 10) (pax-row 44 44) (pax-row 90 5) (pax-row 5 90)
+  (dec-str-row "empty" "") (dec-str-row "0" "0") (dec-str-row "9" "9") (dec-str-row "10" "10")
+  (dec-str-row "00" "00") (dec-str-row "01" "01")
+  (dec-str-row "1152921504606846974" "1152921504606846974")
+  (dec-str-row "1152921504606846975" "1152921504606846975")
+  (dec-str-row "1152921504606846976" "1152921504606846976")
+  (dec-str-row "1152921504606846980" "1152921504606846980")
+  (dec-str-row "9999999999999999999" "9999999999999999999")
+  (dec-str-row "12345678901234567890123" "12345678901234567890123")
+  (dec-str-row "12x" "12x") (dec-str-row " 12" " 12") (dec-str-row "007" "007")
+  (mtime-row "0" "0") (mtime-row "-0" "-0") (mtime-row "123" "123") (mtime-row "-123" "-123")
+  (mtime-row "123.456" "123.456") (mtime-row "-123.456" "-123.456")
+  (mtime-row "123." "123.") (mtime-row ".456" ".456") (mtime-row "123.45x" "123.45x")
+  (mtime-row "empty" "") (mtime-row "-" "-")
+  (mtime-row "1152921504606846976" "1152921504606846976")
+  (mtime-row "-1152921504606846976" "-1152921504606846976")
+  (mtime-row "-1152921504606846977" "-1152921504606846977")
+  (sum-row "empty" "") (sum-row "A" "A")
+  (sum-row "7f" (bytes-byte 127)) (sum-row "80" (bytes-byte 128))
+  (sum-row "ff" (bytes-byte 255)) (sum-row "00" (bytes-byte 0))
+  (sum-row "AB" "AB") (sum-row "ff01" (cat (bytes-byte 255) (bytes-byte 1)))
+  (oct7-row "0000000") (oct7-row "0000001") (oct7-row "0000007")
+  (oct7-row "0000010") (oct7-row "0000100") (oct7-row "7777777")
+  (oct-row "zero-nul" (cat "0" (bytes-byte 0)))
+  (oct-row "seven-sp" "7 ")
+  (oct-row "ten-nul" (cat "10" (bytes-byte 0)))
+  (oct-row "max-nul" (cat "7777777" (bytes-byte 0)))
+  (oct-row "sp123" (cat " 123" (bytes-byte 0)))
+  (oct-row "eight" (cat "8" (bytes-byte 0)))
+  (oct-row "trail" "10x")
+  (oct-row "empty" "")
+  (oct-row "seven22" (cat (s/repeat "7" 22) (bytes-byte 0)))
+  (oct-row "one-nul" (cat "0000001" (bytes-byte 0)))
+  (tnum-row "tnum-oct" (cat "0000123" (bytes-byte 0)) nil nil)
+  (tnum-row "tnum-b256pos" (cat (bytes-byte 128) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 123)) nil nil)
+  (tnum-row "tnum-b256neg" (cat (bytes-byte 255) (bytes-byte 255) (bytes-byte 255) (bytes-byte 255) (bytes-byte 255) (bytes-byte 255) (bytes-byte 255) (bytes-byte 133)) nil t)
+  (tnum-row "tnum-b256neg-ref" (cat (bytes-byte 255) (bytes-byte 255) (bytes-byte 255) (bytes-byte 255) (bytes-byte 255) (bytes-byte 255) (bytes-byte 255) (bytes-byte 133)) nil nil)
+  (tnum-row "tnum-bad" (cat (bytes-byte 200) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0)) nil nil)
+  (ustar-row "short" "abc")
+  (ustar-row "slash" "a/b")
+  (ustar-row "long-ok" (cat (s/repeat "a" 50) "/" (s/repeat "b" 60)))
+  (ustar-row "long-noslash" (s/repeat "a" 150))
+  (print "complete")
+  0)

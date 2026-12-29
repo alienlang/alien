@@ -255,6 +255,7 @@
     "win64_gpuir_shapefast_parity_test.aln"
     "win64_diff_myers_markdown_inline_parity_test.aln"
     "win64_hpack_huff_http2_frame_parity_test.aln"
+    "win64_tar_num_crypto_scalar25519_parity_test.aln"
 ))
 
 ;; First name that `xs` has twice, or nil. Such a suite would run twice.
