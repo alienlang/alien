@@ -1,0 +1,84 @@
+;;; Pure tests for lib/db_mobile/verified_view.aln: what the opens refuse, and reads across blocks.
+;;; Pure (--caps none --strict-types). Prints 0 when all pass, else the 1-based failing group.
+
+(import result :as res)
+(import db_mobile.segment :as sg)
+(import db_mobile.verified_view :as vv)
+
+;; Run groups in order; 0 when all pass, else the 1-based index of the first failing group.
+(def- run-groups ((groups (list (fn () bool))) (i i64)) -> i64
+  (cond ((null groups) 0) (((car groups)) (run-groups (cdr groups) (fx+ i 1))) (t i)))
+
+;; Error code of a result, or 0 when it succeeded.
+(def- (err-code a) ((r (res/Result a sg/SegErr))) -> i64
+  (match r ((res/Ok _) 0) ((res/Err e) (sg/seg-err-code e))))
+
+;; A row segment of envelope version ver whose payload is n zero bytes.
+(def- rows-seg ((ver i64) (n i64)) -> str
+  (let* ((pay (bytes-from-tvec (u8-vec-make n 0) 0 n))
+         (fp "0123456789abcdef0123456789abcdef")
+         (hdr (sg/make-segheader (sg/SEG-KIND-ROWS) fp 1 0 0 1 n 1)))
+    (match (if (fx= ver 2) (sg/adms-encode-v2 hdr pay) (sg/adms-encode hdr pay))
+      ((res/Ok s) s)
+      ((res/Err _) ""))))
+
+;; The checksum in the last four bytes of a segment, which its manifest entry records.
+(def- seg-crc ((raw str)) -> i64 (bytes-u32-at raw (fx- (len raw) 4)))
+
+;; Group 1: a lazy open refuses an intact segment whose checksum is not the one in the manifest.
+(def- g-lazy-crc () -> bool
+  (let* ((raw (rows-seg 2 9)) (b (ext-bytes-from-str raw)) (crc (seg-crc raw))
+         (open (lambda ((want i64)) -> i64
+                 (err-code (vv/vv-open-lazy b "s" want (vv/vv-cache-new 1))))))
+    (and (fx= (open crc) 0) (fx= (open (fxxor crc 1)) 4))))
+
+;; True iff eager opens of an intact row segment succeed as rows and fail as search entries.
+(def- rows-only ((raw str)) -> bool
+  (let ((b (ext-bytes-from-str raw)) (crc (seg-crc raw)) (rows (sg/SEG-KIND-ROWS))
+        (other (sg/SEG-KIND-SEARCH)))
+    (and (fx= (err-code (vv/vv-open-eager b crc rows)) 0)
+         (fx= (err-code (vv/vv-open-eager b crc other)) 5)
+         (fx= (err-code (vv/vv-open-eager-any b rows)) 0)
+         (fx= (err-code (vv/vv-open-eager-any b other)) 5))))
+
+;; Group 2: an eager open refuses an intact segment of another kind.
+(def- g-eager-kind () -> bool (and (rows-only (rows-seg 1 9)) (rows-only (rows-seg 2 9))))
+
+;; Whether a read returned the expected value, and the id of the segment it found corrupt.
+(type Got (pair bool (? vv/VerifiedSegId)))
+
+;; True iff, with the second block damaged, a read of width bytes that stops at the block edge still
+;; succeeds and one that crosses it by a byte fails with the view's id. Both succeed on raw itself.
+(def- guards-edge ((raw str) (width i64)
+                   (read (fn (vv/VerifiedView vv/VerifiedCache i64) Got))) -> bool
+  (let* ((n (len raw)) (hurt (fx+ 80 65543))
+         (bad (cat (sub raw 0 hurt) (bytes-byte 1) (sub raw (fx+ hurt 1) n)))
+         (try (lambda ((s str) (off i64)) -> i64
+                (match (vv/vv-open-lazy (ext-bytes-from-str s) "s" (seg-crc raw)
+                         (vv/vv-cache-new 1))
+                  ((res/Err _) -1)
+                  ((res/Ok o)
+                   (let* ((v (car (cdr o))) (r (read v (cdr (cdr o)) off)))
+                     (cond ((car r) 1) ((equal (cdr r) (vv/vv-id v)) 2) (t 3)))))))
+         (edge (fx- 65536 width)))
+    (and (fx= (try raw edge) 1) (fx= (try raw (fx+ edge 1)) 1)
+         (fx= (try bad edge) 1) (fx= (try bad (fx+ edge 1)) 2))))
+
+;; Group 3: a read across a block edge checks both blocks, even when its own bytes are intact.
+(def- g-block-edge () -> bool
+  (let ((raw (rows-seg 2 65544)))
+    (and (guards-edge raw 4
+           (lambda (v vc off)
+             (let ((r (vv/vv-u32-at v vc off)))
+               (cons (equal (vv/vblkresult-val r) (res/Ok 0)) (vv/vblkresult-corrupt-id r)))))
+         (guards-edge raw 8
+           (lambda (v vc off)
+             (let ((r (vv/vv-i61-at v vc off)))
+               (cons (equal (vv/vblkresult-val r) (res/Ok 0)) (vv/vblkresult-corrupt-id r)))))
+         (guards-edge raw 3
+           (lambda (v vc off)
+             (let ((r (vv/vv-eq-str-at v vc off (bytes-from-tvec (u8-vec-make 3 0) 0 3))))
+               (cons (equal (vv/vblkresult-val r) (res/Ok t)) (vv/vblkresult-corrupt-id r))))))))
+
+;; Return 0 when all groups pass, else the 1-based index of the first failing group.
+(def main () -> i64 (run-groups (list g-lazy-crc g-eager-kind g-block-edge) 1))

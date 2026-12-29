@@ -526,9 +526,41 @@
     (and (equal (scan-x top 0 mx -1 nil 10) (ok-clean (len top)))
          (equal (scan-x (cat top "junk") 0 mx -1 nil 10) (ok-tail (len top))))))
 
+;; Group 24: a pause in front of the frame after an unrecorded stop must resume at that frame's LSN.
+(def- g-overlap-resume () -> bool
+  (let* ((raw (log-a 1 (list "a" "b"))) (off (frame-off 1 1)) (rest (sub raw off (len raw)))
+         (chunk (lambda ((s str) (expected i64) (recorded? bool))
+                    -> (res/Result (pair lg/Scan i64) lg/LogErr)
+                  (lg/adml-scan-chunk s 0 1 (salt-a) 1 expected 0 1 1 recorded? 10 nil)))
+         (ends (lambda ((s str) (expected i64) (recorded? bool) (tag i64) (last i64)) -> bool
+                 (ok-with (chunk s expected recorded?)
+                   (lambda (pr) (and (fx= (cdr pr) tag) (fx= (lg/scan-last-lsn (car pr)) last)))))))
+    (and (ends (sub raw 0 off) 0 t -1 1) (ends (sub raw 0 off) 0 nil 0 2)
+         (res/err-p (chunk rest 2 nil)) (ends (flip rest 20) 2 nil -1 1))))
+
+;; Group 25: a streamed log may end just before its first LSN (an empty log), but no earlier.
+(def- g-chunk-end-floor () -> bool
+  (let* ((log (log-a 10 (list "a")))
+         (chunk (lambda ((end i64)) -> (res/Result (pair lg/Scan i64) lg/LogErr)
+                  (lg/adml-scan-chunk log 0 1 (salt-a) 10 0 0 0 end t 10 t))))
+    (and (ok-with (chunk 9)
+           (lambda (pr) (and (fx= (cdr pr) -1) (fx= (lg/scan-last-lsn (car pr)) 9)
+                             (null (lg/scan-frames (car pr))))))
+         (equal (match (chunk 8) ((res/Err e) (lg/log-err-msg e)) (_ ""))
+                "adml: header mismatch"))))
+
+;; Group 26: bytes after the top LSN below the cut are a cut tail only when the end is not recorded.
+(def- g-precut-top-end () -> bool
+  (let* ((mx (dbt/DB-U60-MAX)) (top (cat (header 1 (salt-a) mx) (frame (salt-a) 1 mx "z")))
+         (junk (cat top "junk")))
+    (and (equal (scan-x top mx mx -1 nil 0) (ok-clean (len top)))
+         (equal (scan-x junk mx mx -1 nil 0) (ok-tail (len top)))
+         (equal (scan-x junk mx mx mx t 0) (ok-clean (len top))))))
+
 ;; Run every group; return 0 when all pass, else the 1-based index of the first failing group.
 (def main () -> i64
   (run-groups (list g-header g-frame g-decode g-limit g-scan g-corrupt g-cut g-edges g-skip g-chunk
                     g-precut-overlap-crc g-precut-overlap-stream g-frame-trailer g-gap-payload
                     g-gap-precut g-gap-seed g-gap-lsn g-gap-frame20 g-gap-skip20 g-gap-chunk-end
-                    g-gap-recorded g-gap-chunk36 g-gap-top-tail) 1))
+                    g-gap-recorded g-gap-chunk36 g-gap-top-tail g-overlap-resume
+                    g-chunk-end-floor g-precut-top-end) 1))
