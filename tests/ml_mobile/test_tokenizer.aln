@@ -490,7 +490,7 @@
          (ca (compile-tok-aln tgt al-o))
          (srcs (list "ext/ml_mobile/ampk_tok.c"))
          (ltail (if (fx= (at ca 0) 0)
-                  (append (list al-o (tc/view-obj tgt dir) (tc/wt-obj "tok" tgt dir) (counters tgt dir))
+                  (append (list al-o (tc/wt-obj "tok" tgt dir) (counters tgt dir))
                           (append (tc/host-link-libs) (list "-lm")))
                   nil))
          (f-cl (if (null cl)
@@ -572,7 +572,6 @@
       ((null qemu) (tc/skip "tokenizer aarch64: qemu-aarch64 not found"))
       (t (let* ((bin (cat dir "/tok_a64"))
                 (al-o (cat dir "/rt-tok-a64.o"))
-                (view (tc/view-obj "aarch64-linux" dir))
                 (tok (tc/wt-obj "tok" "aarch64-linux" dir))
                 (ca (compile-tok-aln "aarch64-linux" al-o))
                 (srcs (list "ext/ml_mobile/ampk_tok.c"))
@@ -581,7 +580,7 @@
                                                    (append (list "--target=aarch64-linux-gnu" "-march=armv8-a" "-ffreestanding"
                                                                  "-nostdlibinc" "-fno-stack-protector"
                                                                  "-Os" "-nostdlib" "-static" (cat "--ld-path=" lld))
-                                                           (append srcs (tc/nolibc-objs (input-of "mem") (input-of "io") dir) (list al-o view tok (counters "aarch64-linux" dir) "-o" bin))))) "")
+                                                           (append srcs (tc/nolibc-objs (input-of "mem") (input-of "io") dir) (list al-o tok (counters "aarch64-linux" dir) "-o" bin))))) "")
                      ca)))
            (run-harness "aarch64" c (list qemu "-cpu" "max" bin fix)))))))
 
@@ -635,8 +634,7 @@
                             " --export=ampk_tokenize --export=ampk_token_bytes"))))
                 (l (if (fx= (at ca 0) 0)
                      (sh/exec-cmd (cons ld (append (tc/wasm-ld-no-stack-first-flags ld) lexp
-                                                   (list "-o" wasm (tc/view-obj "wasm32-none" dir)
-                                                         (tc/wt-obj "tok" "wasm32-none" dir))
+                                                   (list "-o" wasm (tc/wt-obj "tok" "wasm32-none" dir))
                                                    (car res))) "")
                      ca)))
            (if (not (fx= (at l 0) 0))

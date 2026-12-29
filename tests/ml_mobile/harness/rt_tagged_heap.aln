@@ -16,7 +16,7 @@
 (extern-c sample "ampk_sample_e10_core"
   ((x c-ptr) (xn u64) (m c-ptr) (mn u64) (h c-ptr) (hn u64) (s c-ptr) (sn u64) (p c-ptr) (pn u64) (pos i64)) -> i64)
 (extern-c token-span "ampk_tok_e9_token_span"
-  ((s c-ptr) (sn u64) (tab i64) (blob i64) (vocab i64) (token i64)) -> i64)
+  ((ctx c-ptr) (cn u64) (s c-ptr) (sn u64) (token i64)) -> i64)
 (extern-c metal-match "ampk_mtl_match" ((a c-ptr) (b c-ptr) (prefix i64) (host i64)) -> i64)
 (extern-c metal-view "ampk_mtl_e3_resolve_buf_view"
   ((v c-ptr) (vn u64) (m c-ptr) (mn u64) (out c-ptr) (on u64)) -> i64)
@@ -87,12 +87,15 @@
     (ffi-write-i64 cfg 32 4616189618054758400)
     (fx= (sample p 3 mask 1 hist 4 (ffi-ptr-add p 80) 37 cfg 48 0) 2)))
 
-;; A one-token table returns the packed byte span (length 1, absolute offset 13).
-(def- tokenizer-ok ((p int)) -> bool !ffi
-  (ffi-write-i32 p 0 1)
-  (ffi-write-i32 p 4 1)
-  (ffi-write-u8 p 13 120)
-  (fx= (token-span p 16 0 12 1 0) 4294967309))
+;; A context with vocab 1, its table at 0 and its bytes at 12 returns the packed span (length 1, absolute offset 13).
+(def- tokenizer-ok ((ctx int)) -> bool !ffi
+  (let ((p (ffi-ptr-add ctx 1136)))
+    (ffi-write-i32 ctx 20 1)
+    (ffi-write-i64 ctx 72 12)
+    (ffi-write-i32 p 0 1)
+    (ffi-write-i32 p 4 1)
+    (ffi-write-u8 p 13 120)
+    (fx= (token-span ctx 1136 p 16 0) 4294967309)))
 
 ;; Metal string equality with differently tagged allocations, plus an exact E3 buffer view resolution.
 (def- metal-ok ((p int) (plain int)) -> bool !ffi
@@ -125,13 +128,13 @@
     ((not (whisper-ok (ffi-ptr-add b 9216))) "Whisper")
     ((not (xxh-ok (ffi-ptr-add b 10368))) "XXH64")
     ((not (sampler-ok (ffi-ptr-add b 10464))) "sampler")
-    ((not (tokenizer-ok (ffi-ptr-add b 10592))) "tokenizer")
+    ((not (tokenizer-ok (ffi-ptr-add b 10880))) "tokenizer")
     ((not (metal-ok (ffi-ptr-add b 10624) plain)) "Metal META/E3")
     ((not (dot-ok (ffi-ptr-add b 10752) plain 0)) "scalar/NEON")
-    (t (let ((bad (mb/check (ffi-ptr-add b 10880)))) (if (equal bad "") "" (cat "Metal bridge: " bad))))))
+    (t (let ((bad (mb/check (ffi-ptr-add b 12032)))) (if (equal bad "") "" (cat "Metal bridge: " bad))))))
 
 ;; The records of the leaves, then the memory of the Metal bridge check.
-(def- block-bytes () -> i64 (fx+ 10880 (mb/memory-bytes)))
+(def- block-bytes () -> i64 (fx+ 12032 (mb/memory-bytes)))
 
 ;; Use untagged addresses for file I/O and allocation release. All tagged accesses are userspace loads or stores.
 (def main () -> i64 (!io !fs !ffi)

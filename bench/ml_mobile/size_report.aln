@@ -38,7 +38,7 @@
 
 ;; A planned AArch64 report (paths and job ids for Phase 2/3/4).
 (struct A64Plan (dir str) (fs-ids (list str)) (fs-outs (list str)) (e10-ids (list str)) (e10-outs (list str))
-                (wt-ids (list str)) (wt-outs (list str)) (piece-id str) (piece-out str)
+                (wt-ids (list str)) (wt-outs (list str))
                 (tail-id str) (tail-out str) (ffi-id str) (ffi-out str)
                 (enc-id str) (enc-out str) (enc-nm-id str) (nm-bin (? str))
                 (open-h-id str) (open-h-outs (list str)) (pool-h-id str) (pool-h-out str)
@@ -47,7 +47,7 @@
 
 ;; A planned Wasm32 report (paths and job ids for Phase 2/3/4).
 (struct WasmPlan (dir str) (e10-ids (list str)) (e10-outs (list str))
-                 (view-id str) (view-out str) (piece-id str) (piece-out str)
+                 (view-id str) (view-out str)
                  (layout-id str) (layout-out str) (proto-id str) (proto-out str)
                  (fp-id str) (fp-out str) (wt-ids (list str)) (wt-outs (list str))
                  (comps (list CompPlan)) (profs (list ProfPlan)))
@@ -413,13 +413,14 @@
 (def- a64-so-cmd ((lld str) (objs (list str)) (out str)) -> (list str)
   (cons lld (append (list "-shared" "--strip-all" "--hash-style=gnu" "-o" out) objs)))
 
-;; Build argv for compiling one integer or Whisper leaf in shipping size mode with IR verification.
-(def- wt-one-cmd ((target str) (minos str) (name str) (out str)) -> (list str)
+;; Build argv for compiling one integer or Whisper leaf in shipping size mode with IR verification. tok is the joined
+;; tokenizer source from tok-src.
+(def- wt-one-cmd ((target str) (minos str) (name str) (tok str) (out str)) -> (list str)
   (let* ((source (cond
                    ((equal name "run") (list "ext/ml_mobile/runtime/ampk_run_s.als"))
                    ((equal name "xxh64") (list "ext/ml_mobile/ampk_xxh64_e11_s.als"))
                    ((equal name "whisper") (list "ext/ml_mobile/ampk_whisper_s.als" "--allow-fp-simd"))
-                   (t (list "ext/ml_mobile/leaves/ampk_tok_e9_s.als"))))
+                   (t (list tok))))
          (args (append (list "build/alien" "--alien-s" "--target" target "--hidden" "-Os" "--verify-ir" "--file")
                        source (list "--out-obj" out))))
     (if (equal minos "") args (append args (list "--minos" minos)))))
@@ -434,11 +435,9 @@
 (def- encoder-share-note () -> str
   "; excludes the shared encoder dispatch and full attention pool adapter in ampk_run.c)")
 
-;; Standalone component links repeat the tokenizer and full attention leaves. Their sizes do not add up.
+;; The speech and vision links both hold the full attention leaf, so their sizes do not add up.
 (def- component-label ((name str)) -> str
   (cond
-    ((equal name "core-validators-state") (cat name " (standalone, overlaps sampler-tok-decode: tokenizer leaf)"))
-    ((equal name "sampler-tok-decode") (cat name " (standalone, overlaps core-validators-state: tokenizer leaf)"))
     ((equal name "speech-ops-whisper")
      (cat name " (standalone, overlaps vision-ops: full attention leaf" (encoder-share-note)))
     ((equal name "vision-ops")
@@ -446,9 +445,9 @@
     (t name)))
 
 ;; Attribute each object to its owning component in isolation, not just the final image.
-(def- component-leaves ((name str) (core (list str)) (piece str) (wt (list str))) -> (list str)
+(def- component-leaves ((name str) (core (list str)) (wt (list str))) -> (list str)
   (cond ((equal name "core-validators-state") (cons (cadr wt) (cons (nth 2 wt) core)))
-        ((equal name "sampler-tok-decode") (list piece (car wt)))
+        ((equal name "sampler-tok-decode") (list (car wt)))
         ((equal name "speech-ops-whisper") (cdr (cddr wt)))
         (t nil)))
 
@@ -500,11 +499,7 @@
          (fs (plan-fs-native-jobs "elf64" "macos" "14.0" adir "a64" nil
                                   (fs-native-specs "elf64" nil vsrc) 0 nil nil nil))
          (e10 (plan-e10-jobs "aarch64-none" adir "a64" (e10-shipping-specs nil) 0 nil nil nil))
-         (wt (plan-wt-jobs adir "a64" "aarch64-none" "" (wt-names) nil nil nil))
-         (piece-out (cat (mk-job-dir adir "a64_piece") "/piece.a64.o"))
-         (piece-job (make-job "a64_piece"
-                              (fs-leaf-cmd "ext/ml_mobile/leaves/ampk_tokenize_view_s.als" ""
-                                           "aarch64-none" "elf64" "macos" "14.0" piece-out)))
+         (wt (plan-wt-jobs adir "a64" "aarch64-none" "" (tok-src adir) (wt-names) nil nil nil))
          (tail-out (cat (mk-job-dir adir "a64_tail") "/view_hosted.o"))
          (tail-job (make-job "a64_tail"
                              (fs-leaf-cmd vsrc (validator-defs t)
@@ -533,12 +528,12 @@
                     nil nil))
          (fs-so-out (cat (mk-job-dir adir "a64_fs_so") "/a64_fs_native.so"))
          (plan (make-a64plan adir (at fs 1) (at fs 2) (at e10 1) (at e10 2) (at wt 1) (at wt 2)
-                             "a64_piece" piece-out "a64_tail" tail-out "a64_ffi" ffi-out
+                             "a64_tail" tail-out "a64_ffi" ffi-out
                              "a64_enc" enc-out "a64_enc_nm" (sh/sys-which "nm")
                              "a64_open_h" (cdr open-h) "a64_pool_h" pool-h-out "a64_pool_hs" pool-hs-out
                              "a64_size_c" "a64_size_a" (sh/sys-which "size") "a64_fs_so" fs-so-out
                              (cdr cp-pair) (cdr pp-pair)))
-         (extra (list piece-job tail-job ffi-job enc-job (car open-h) pool-h-job pool-hs-job))
+         (extra (list tail-job ffi-job enc-job (car open-h) pool-h-job pool-hs-job))
          (jobs (append (at fs 0) (at e10 0) (at wt 0) extra (car cp-pair) (car pp-pair))))
     (cons jobs plan)))
 
@@ -554,7 +549,6 @@
          (sp-objs (append runtime-leaves (a64plan-wt-outs plan)))
          (core-leaves (list (nth 0 landed) (nth 2 landed) (nth 3 landed) (nth 5 landed)))
          (e10 (a64plan-e10-outs plan))
-         (piece (a64plan-piece-out plan))
          (wt (a64plan-wt-outs plan))
          (nm-bin (a64plan-nm-bin plan))
          (enc-job
@@ -581,23 +575,23 @@
          (fs-so-job (if op-ok
                       (list (make-job (a64plan-fs-so-id plan) (a64-so-cmd lld sp-objs (a64plan-fs-so-out plan))))
                       nil))
-         (comp-jobs (if op-ok (plan-a64-comp-links lld cm core-leaves piece wt e10 (a64plan-comps plan) nil) nil))
+         (comp-jobs (if op-ok (plan-a64-comp-links lld cm core-leaves wt e10 (a64plan-comps plan) nil) nil))
          (prof-jobs (if op-ok (plan-a64-prof-links lld cm op-objs sp-objs e10 (a64plan-profs plan) nil) nil)))
     (append enc-job sz-jobs fs-so-job comp-jobs prof-jobs)))
 
 ;; Build component .so link jobs for components whose unit compiles all succeeded.
-(def- plan-a64-comp-links ((lld str) (cm SrMap) (core-leaves (list str)) (piece str) (wt (list str))
+(def- plan-a64-comp-links ((lld str) (cm SrMap) (core-leaves (list str)) (wt (list str))
                            (e10 (list str)) (cps (list CompPlan)) (acc (list SrJob))) -> (list SrJob)
   (if (null cps) (reverse acc)
     (let* ((cp (car cps))
            (ok (units-all-ok-p cm (compplan-units cp)))
            (nacc (if ok
                    (let* ((objs (unit-outs (compplan-units cp) nil))
-                          (link-objs (append (component-leaves (compplan-name cp) core-leaves piece wt)
+                          (link-objs (append (component-leaves (compplan-name cp) core-leaves wt)
                                              objs (e10-comp-objs e10 (compplan-name cp)))))
                      (cons (make-job (compplan-link-id cp) (a64-so-cmd lld link-objs (compplan-out cp))) acc))
                    acc)))
-      (plan-a64-comp-links lld cm core-leaves piece wt e10 (cdr cps) nacc))))
+      (plan-a64-comp-links lld cm core-leaves wt e10 (cdr cps) nacc))))
 
 ;; Build profile .so link jobs for profiles whose unit compiles all succeeded.
 (def- plan-a64-prof-links ((lld str) (cm SrMap) (op-objs (list str)) (sp-objs (list str))
@@ -721,11 +715,8 @@
          (ce10 (if (fx= (at cmtl 0) 0) (first-fail-vec cm (a64plan-e10-ids plan)) cmtl))
          (op-ok (and (fx= (at cmtl 0) 0) (fx= (at ce10 0) 0)))
          (_wt (check-wt-results cm "aarch64-none" tsecs (wt-names) (a64plan-wt-ids plan) (a64plan-wt-outs plan) nil))
-         (cp (res-lookup cm (a64plan-piece-id plan)))
-         (f1 (cond ((not (fx= (at cp 1) 0)) (error (cat "AArch64 tokenizer piece: " (job-fail-reason cp tsecs))))
-                   (op-ok (fx+ (emit-a64-comps cm lm tsecs (a64plan-comps plan))
-                               (emit-encoder-share plan cm lm tsecs)))
-                   (t 1)))
+         (f1 (if op-ok (fx+ (emit-a64-comps cm lm tsecs (a64plan-comps plan))
+                            (emit-encoder-share plan cm lm tsecs)) 1))
          (hm (if op-ok (emit-hosted-open-pool plan cm lm tsecs) (cons nil 0)))
          (f2 (if (car hm) 0 1)) (sk-sz (if (and (car hm) (fx= (cdr hm) 0)) 1 0))
          (hosted-cal (cdr hm))
@@ -790,7 +781,7 @@
           (cond ((equal src "ext/ml_mobile/ampk_ops_vision_s.als")
                  (list "--optimize-size" "--allow-fp-simd"))
                 ((or (s/starts-with src "ext/ml_mobile/open/ampk_open")
-                     (not (equal qdef "")) (equal (sh/basename src) "ampk_tokenize_view_s.als"))
+                     (not (equal qdef "")))
                  (list "--optimize-size"))
                 (t nil))))
 
@@ -919,15 +910,23 @@
            (job (make-job id (e10-leaf-cmd (nth 0 sp) (nth 1 sp) tgt obj))))
       (plan-e10-jobs tgt dir pfx (cdr specs) (fx+ idx 1) (cons job jobs) (cons id ids) (cons obj outs)))))
 
+;; Join the tokenizer leaves into one source (ampk_tok_e9_s.als + ampk_tokenize_view_s.als + ampk_tok_s.als).
+(def- tok-src ((dir str)) -> str (!fs !fs-ro)
+  (let ((out (cat dir "/ampk_tok_s.als")))
+    (write-file out (cat (read-file "ext/ml_mobile/leaves/ampk_tok_e9_s.als")
+                         (read-file "ext/ml_mobile/leaves/ampk_tokenize_view_s.als")
+                         (read-file "ext/ml_mobile/ampk_tok_s.als")))
+    out))
+
 ;; Plan isolated jobs for the four integer/Whisper leaves.
-(def- plan-wt-jobs ((dir str) (pfx str) (target str) (minos str) (names (list str))
+(def- plan-wt-jobs ((dir str) (pfx str) (target str) (minos str) (tok str) (names (list str))
                     (jobs (list SrJob)) (ids (list str)) (outs (list str)))
   -> (tuple (list SrJob) (list str) (list str)) (!fs)
   (if (null names) (vec (reverse jobs) (reverse ids) (reverse outs))
     (let* ((nm (car names)) (id (cat pfx "_wt_" nm))
            (obj (cat (mk-job-dir dir id) "/" nm ".o"))
-           (job (make-job id (wt-one-cmd target minos nm obj))))
-      (plan-wt-jobs dir pfx target minos (cdr names) (cons job jobs) (cons id ids) (cons obj outs)))))
+           (job (make-job id (wt-one-cmd target minos nm tok obj))))
+      (plan-wt-jobs dir pfx target minos tok (cdr names) (cons job jobs) (cons id ids) (cons obj outs)))))
 
 ;; Verify all four wt leaf results in order and return their object paths (error on first failure).
 (def- check-wt-results ((rm SrMap) (target str) (tsecs i64) (names (list str)) (ids (list str))
@@ -990,11 +989,10 @@
   (cons wld (append (list "--no-entry" "--gc-sections" "--strip-all" "--compress-relocations" "-O2")
                     (append exps (append (list "-o" out) objs)))))
 
-;; Build argv for a shipping Wasm validator or tokenizer-only component object.
+;; Build argv for the shipping Wasm validator object.
 (def- wasm-view-cmd ((src str) (root str) (obj str)) -> (list str)
-  (append (list "build/alien" "--alien-s" "--target" "wasm32-none" "--hidden" "-Os"
-                "--verify-ir" "--file" src "--out-obj" obj)
-          (if (equal root "") nil (list "--quoted-def" root))))
+  (list "build/alien" "--alien-s" "--target" "wasm32-none" "--hidden" "-Os"
+        "--verify-ir" "--file" src "--out-obj" obj "--quoted-def" root))
 
 ;; Flatten wasm32 component list.
 (def- flatten-wasm ((cs (list (pair str (list (pair str str)))))) -> (list (pair str str))
@@ -1029,12 +1027,10 @@
   (let* ((wdir (mk-job-dir dir "wasm"))
          (e10 (plan-e10-jobs "wasm32-none" wdir "w32" (e10-shipping-specs t) 0 nil nil nil))
          (view-out (cat (mk-job-dir wdir "w32_view") "/ampk_validate_plan_s.o"))
-         (piece-out (cat (mk-job-dir wdir "w32_piece") "/piece.wasm.o"))
          (layout-out (cat (mk-job-dir wdir "w32_layout") "/layout.o"))
          (proto-out (cat (mk-job-dir wdir "w32_proto") "/ampk_wasm_s.o"))
          (fp-out (cat (mk-job-dir wdir "w32_fp") "/ampk_wasm_fp_s.o"))
          (view-job (make-job "w32_view" (wasm-view-cmd (validator-src wdir) (validator-defs t) view-out)))
-         (piece-job (make-job "w32_piece" (wasm-view-cmd "ext/ml_mobile/leaves/ampk_tokenize_view_s.als" "" piece-out)))
          (layout-job (make-job "w32_layout"
                                (list "build/alien" "--alien-s" "--target" "wasm32-none" "--hidden" "-Os"
                                      "--verify-ir" "--file" "ext/ml_mobile/ampk_open_wasm_s.als" "--out-obj" layout-out)))
@@ -1043,7 +1039,7 @@
                                     "--verify-ir" "--allow-static-mut" "--allow-wasm-grow"
                                     "--file" (mwb/protocol-source) "--out-obj" proto-out)))
          (fp-job (make-job "w32_fp" (e10-leaf-cmd "ext/ml_mobile/wasm/ampk_wasm_fp_s.als" "" "wasm32-none" fp-out)))
-         (wt (plan-wt-jobs wdir "w32" "wasm32-none" "" (wt-names) nil nil nil))
+         (wt (plan-wt-jobs wdir "w32" "wasm32-none" "" (tok-src wdir) (wt-names) nil nil nil))
          (all-comps (append (wasm-components) (list (cons "speech-ops-whisper" nil) (cons "vision-ops" nil))))
          (cp-pair (plan-wasm-comp-jobs cl wdir all-comps 0 nil nil))
          (base-us (flatten-wasm (wasm-components)))
@@ -1058,10 +1054,10 @@
                             (wasm-target-specs profiles "wasi" rel)))
          (pp-pair (plan-wasm-prof-jobs cl wdir all-specs nil nil))
          (plan (make-wasmplan wdir (at e10 1) (at e10 2)
-                              "w32_view" view-out "w32_piece" piece-out "w32_layout" layout-out
+                              "w32_view" view-out "w32_layout" layout-out
                               "w32_proto" proto-out "w32_fp" fp-out
                               (at wt 1) (at wt 2) (cdr cp-pair) (cdr pp-pair)))
-         (jobs (append (at e10 0) (list view-job piece-job layout-job proto-job fp-job)
+         (jobs (append (at e10 0) (list view-job layout-job proto-job fp-job)
                        (at wt 0) (car cp-pair) (car pp-pair))))
     (cons jobs plan)))
 
@@ -1074,31 +1070,30 @@
   (let* ((e10-ok (fx= (at (first-fail-vec cm (wasmplan-e10-ids plan)) 0) 0))
          (wt-ok (fx= (at (first-fail-vec cm (wasmplan-wt-ids plan)) 0) 0))
          (base-ok (and (fx= (at (res-lookup cm (wasmplan-view-id plan)) 1) 0)
-                       (fx= (at (res-lookup cm (wasmplan-piece-id plan)) 1) 0)
                        (fx= (at (res-lookup cm (wasmplan-layout-id plan)) 1) 0)
                        (fx= (at (res-lookup cm (wasmplan-proto-id plan)) 1) 0)
                        (fx= (at (res-lookup cm (wasmplan-fp-id plan)) 1) 0)
                        wt-ok e10-ok))
-         (wleaves (wasm-plan-leaves plan)) (piece (wasmplan-piece-out plan))
+         (wleaves (wasm-plan-leaves plan))
          (fp (wasmplan-fp-out plan)) (wt (wasmplan-wt-outs plan)) (e10 (wasmplan-e10-outs plan)))
     (if (not base-ok) nil
-      (append (plan-wasm-comp-links wld cm wleaves piece fp wt e10 (wasmplan-comps plan) nil)
+      (append (plan-wasm-comp-links wld cm wleaves fp wt e10 (wasmplan-comps plan) nil)
               (plan-wasm-prof-links wld cm wleaves fp wt e10 (wasmplan-profs plan) nil)))))
 
 ;; Build wasm32 component link jobs for components whose compiles all succeeded.
-(def- plan-wasm-comp-links ((wld str) (cm SrMap) (wleaves (list str)) (piece str) (fp str) (wt (list str))
+(def- plan-wasm-comp-links ((wld str) (cm SrMap) (wleaves (list str)) (fp str) (wt (list str))
                             (e10 (list str)) (cps (list CompPlan)) (acc (list SrJob))) -> (list SrJob)
   (if (null cps) (reverse acc)
     (let* ((cp (car cps))
            (ok (units-all-ok-p cm (compplan-units cp)))
            (nacc (if ok
-                   (let* ((leaves (component-leaves (compplan-name cp) wleaves piece wt))
+                   (let* ((leaves (component-leaves (compplan-name cp) wleaves wt))
                           (kernels (if (equal (compplan-name cp) "text-kernels") (cons fp leaves) leaves))
                           (all-o (append (reverse kernels) (unit-outs (compplan-units cp) nil)
                                          (e10-comp-objs e10 (compplan-name cp)))))
                      (cons (make-job (compplan-link-id cp) (wasm-comp-cmd wld all-o (compplan-out cp))) acc))
                    acc)))
-      (plan-wasm-comp-links wld cm wleaves piece fp wt e10 (cdr cps) nacc))))
+      (plan-wasm-comp-links wld cm wleaves fp wt e10 (cdr cps) nacc))))
 
 ;; Build wasm32 shipping profile link jobs for profiles whose compiles all succeeded.
 (def- plan-wasm-prof-links ((wld str) (cm SrMap) (wleaves (list str)) (fp str) (wt (list str))
@@ -1176,13 +1171,11 @@
   (let* ((e10-fail (first-fail-vec cm (wasmplan-e10-ids plan)))
          (e10-ok (fx= (at e10-fail 0) 0))
          (view (res-lookup cm (wasmplan-view-id plan)))
-         (piece (res-lookup cm (wasmplan-piece-id plan)))
          (layout (res-lookup cm (wasmplan-layout-id plan)))
          (proto (res-lookup cm (wasmplan-proto-id plan)))
          (fp (res-lookup cm (wasmplan-fp-id plan)))
          (_wt (check-wt-results cm "wasm32-none" tsecs (wt-names) (wasmplan-wt-ids plan) (wasmplan-wt-outs plan) nil))
          (fc (cond ((not (fx= (at view 1) 0)) (error (cat "Wasm32 validators: " (job-fail-reason view tsecs))))
-                   ((not (fx= (at piece 1) 0)) (error (cat "Wasm32 tokenizer piece: " (job-fail-reason piece tsecs))))
                    ((not (fx= (at layout 1) 0)) (error (cat "Wasm32 slab layout: " (job-fail-reason layout tsecs))))
                    ((not (fx= (at proto 1) 0)) (error (cat "AMPK Wasm32 protocol build: " (job-fail-reason proto tsecs))))
                    ((not (fx= (at fp 1) 0)) (error (cat "Wasm32 binary32 kernels: " (job-fail-reason fp tsecs))))
@@ -1455,7 +1448,7 @@
          (vu (plan-native-units cl "apple" (cat tag "v") sdk-flags (shipping-c-units) nil nil t tdir 0 nil nil))
          (vsrc (validator-src tdir))
          (fs (plan-hosted-jobs "macho64" op-plat op-min tdir tag vsrc))
-         (wt (plan-wt-jobs tdir tag (if (equal tag "ios") "aarch64-apple-ios" "aarch64-apple-none") op-min (wt-names) nil nil nil))
+         (wt (plan-wt-jobs tdir tag (if (equal tag "ios") "aarch64-apple-ios" "aarch64-apple-none") op-min (tok-src tdir) (wt-names) nil nil nil))
          (mtl-nat-out (cat (mk-job-dir tdir (cat tag "_mtl_nat")) "/ampk_metal_s.o"))
          (mtl-nat-r (shader/build-object apple-tgt op-min (cat tdir "/shader.metal") mtl-nat-out))
          (mtl-q-out (if (fx= (at mtl-nat-r 0) 0) (shader/build-linked-scalar apple-tgt op-min tdir) ""))
@@ -1637,7 +1630,7 @@
                                 (list "build/alien" "--alien-s" "--hidden" "--target" "aarch64-linux-android" "-Os"
                                       "--verify-ir" "--file" "examples/ml_mobile/android/ampk_jni_s.als"
                                       "--out-obj" jni-txt-out)))
-         (wt (plan-wt-jobs adir "and" "aarch64-none" "" (wt-names) nil nil nil))
+         (wt (plan-wt-jobs adir "and" "aarch64-none" "" (tok-src adir) (wt-names) nil nil nil))
          (e10 (plan-e10-jobs "aarch64-none" adir "and" (e10-shipping-specs nil) 0 nil nil nil))
          (jni-obj-out (cat (mk-job-dir adir "and_jni_c") "/ampk_jni.o"))
          (jni-obj-job (make-job "and_jni_c"

@@ -126,12 +126,22 @@
 (def- mlm-validator-srcs ((wd str)) -> (list str)
   (list (sh/path-join wd "mlm_ampk_validate_plan_s.o")))
 
-;; That object's module: both leaf files and the C ABI, joined like the Makefile does.
+;; Join leaf files into the module wd/name like the Makefile does.
+(def- mlm-join ((wd str) (name str) (parts (list str))) -> str !exec
+  (let* ((out (sh/path-join wd name))
+         (r (sh/exec-cmd (append (list "sh" "-c" "cat \"$@\" > \"$0\"" out) parts) "")))
+    (if (fx= (at r 0) 0) out (error (cat "ml_mobile sources of " name ": " (at r 2))))))
+
+;; That object's module: both leaf files and the C ABI.
 (def- mlm-join-validators ((wd str)) -> str !exec
-  (let* ((out (sh/path-join wd "mlm_ampk_validate_plan_s.als"))
-         (r (sh/exec-cmd (list "sh" "-c" "cat \"$@\" > \"$0\"" out "ext/ml_mobile/ampk_view_s.aln"
-                               "ext/ml_mobile/ampk_plan_s.aln" "ext/ml_mobile/ampk_validate_plan_s.als") "")))
-    (if (fx= (at r 0) 0) out (error (cat "ml_mobile validator sources: " (at r 2))))))
+  (mlm-join wd "mlm_ampk_validate_plan_s.als"
+            (list "ext/ml_mobile/ampk_view_s.aln" "ext/ml_mobile/ampk_plan_s.aln" "ext/ml_mobile/ampk_validate_plan_s.als")))
+
+;; The tokenizer's module: context and BPE, piece scanner, then the special-token passes.
+(def- mlm-join-tok ((wd str)) -> str !exec
+  (mlm-join wd "mlm_ampk_tok_s.als"
+            (list "ext/ml_mobile/leaves/ampk_tok_e9_s.als" "ext/ml_mobile/leaves/ampk_tokenize_view_s.als"
+                  "ext/ml_mobile/ampk_tok_s.als")))
 (def- mlm-validator-defs () -> str "xa-mlm-view-src,xa-mlm-ops-src,xa-mlm-abi-src")
 
 ;; The ml_mobile text, speech and vision runtime units shared by rt_runtime_alien, rt_speech_e2e and rt_vision_e2e
@@ -158,8 +168,7 @@
 
 ;; The ml_mobile tokenizer sources and allocation counters (Section 7.8 & Section 10.2).
 (def- mlm-tok-srcs ((wd str)) -> (list str)
-  (list "ext/ml_mobile/ampk_tok.c" (sh/path-join wd "mlm_rt_interpose.o") (sh/path-join wd "mlm_ampk_view_s.o")
-        (sh/path-join wd "mlm_tok_native.o")))
+  (list "ext/ml_mobile/ampk_tok.c" (sh/path-join wd "mlm_rt_interpose.o") (sh/path-join wd "mlm_tok_native.o")))
 
 ;; Resolve the Alien --target triple for the current host OS and architecture.
 (def- dbm-host-target () -> str !exec
@@ -213,7 +222,6 @@
                      ((or (equal qdef "xa-mlm-metal-meta-src")
                           (s/starts-with src "ext/ml_mobile/open/ampk_open")
                           (equal qdef (mlm-validator-defs))
-                          (equal src "ext/ml_mobile/leaves/ampk_view_leaf_s.als")
                           (equal src "ext/ml_mobile/ampk_xxh64_e11_s.als")) (list "--optimize-size"))
                      (t nil)))
        nil nil 300))
@@ -1008,11 +1016,8 @@
                                (cons (mlm-fs-leaf-spec wd "ml_mobile host_e3_native.o build"
                                                        "ext/ml_mobile/open/ampk_host_s.als" ""
                                                        "mlm_host_e3_native.o")
-                               (cons (mlm-fs-leaf-spec wd "ml_mobile ampk_view_s.o build"
-                                                       "ext/ml_mobile/leaves/ampk_view_leaf_s.als" ""
-                                                       "mlm_ampk_view_s.o")
                                (cons (mlm-fs-leaf-spec wd "ml_mobile tok_native.o build"
-                                                       "ext/ml_mobile/leaves/ampk_tok_e9_s.als" ""
+                                                       (mlm-join-tok wd) ""
                                                        "mlm_tok_native.o")
                                (cons (mlm-fs-leaf-spec wd "ml_mobile ampk_whisper_s.o build"
                                                        "ext/ml_mobile/ampk_whisper_s.als" ""
@@ -1053,7 +1058,7 @@
                                        (list (touch-str-pool-emit-spec wd))
                                (cons (touch-str-pool-aln-spec wd)
                                (touch-aln-specs wd (touch-harnesses)
-                                     (tier-jobs wd tiers 'compile nil))))))))))))))))))))))))))
+                                     (tier-jobs wd tiers 'compile nil)))))))))))))))))))))))))
     (if (fx> cbad 0)
       cbad
       (let ((lbad (run-phase (tier-jobs wd tiers 'link nil))))

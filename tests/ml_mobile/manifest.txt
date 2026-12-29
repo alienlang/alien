@@ -56,6 +56,7 @@
 # source-checks: ext/ml_mobile/leaves/ampk_ops_full_attn_s.als fmt,size
 # source-checks: ext/ml_mobile/leaves/ampk_plan_leaf_s.als fmt,size
 # source-checks: ext/ml_mobile/leaves/ampk_tok_e9_s.als fmt,size
+# source-checks: ext/ml_mobile/ampk_tok_s.als fmt,size
 # source-checks: ext/ml_mobile/leaves/ampk_tokenize_view_s.als fmt,size
 # source-checks: ext/ml_mobile/leaves/ampk_view_leaf_s.als fmt,size
 # source-checks: ext/ml_mobile/leaves/ampk_vision_e10_s.als fmt,size

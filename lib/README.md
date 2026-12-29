@@ -1439,7 +1439,7 @@ Typed Alien-S `.als` files under `ext/ml_mobile/`:
 - The standalone [view](../ext/ml_mobile/leaves/ampk_view_leaf_s.als) and [PLAN](../ext/ml_mobile/leaves/ampk_plan_leaf_s.als)
   validators ship in the native runtime. The [packed scalar kernels](../ext/ml_mobile/ampk_scalar_s.als)
   implement quantization and dot products. The [tokenizer view subset](../ext/ml_mobile/leaves/ampk_tokenize_view_s.als)
-  measures the tokenizer footprint and checks the shared argument guard against the shipped view leaf.
+  checks tokenizer requests and finds piece boundaries in `tok_native.o`.
 - Floating-point and SIMD leaves (6): [`ampk_sample_s.als`](../ext/ml_mobile/ampk_sample_s.als) selects tokens,
   [`ampk_scalar_s.als`](../ext/ml_mobile/ampk_scalar_s.als) handles scalar-tier kernels,
   [`ampk_ops_vision_s.als`](../ext/ml_mobile/ampk_ops_vision_s.als) processes images and pools embeddings,
@@ -1466,7 +1466,8 @@ Typed Alien-S `.als` files under `ext/ml_mobile/`:
   with the generation-checked handle table and diagnostic key publication in
   [`ampk_ffi_state_s.als`](../ext/ml_mobile/ampk_ffi_state_s.als)),
   [`ampk_xxh64_e11_s.als`](../ext/ml_mobile/ampk_xxh64_e11_s.als) (`xxh64_native.o`: streaming package and KV hashes),
-  [`ampk_tok_e9_s.als`](../ext/ml_mobile/leaves/ampk_tok_e9_s.als) (`tok_native.o`: tokenizer validation, trie and BPE),
+  [`ampk_tok_e9_s.als`](../ext/ml_mobile/leaves/ampk_tok_e9_s.als) (`tok_native.o`: tokenizer validation, trie and BPE, with
+  the special-token passes of [`ampk_tok_s.als`](../ext/ml_mobile/ampk_tok_s.als)),
   and [`ampk_metal_e3_s.als`](../ext/ml_mobile/ampk_metal_e3_s.als) (`metal_e3_native.o`: portable footprint
   check). Apple builds compile [`ampk_metal_s.o`](../ext/ml_mobile/metal/ampk_metal_s.als) with the Metal
   qualification probes, STEP scheduler, SDK call sequence and shader payload emitted from [Metal IR](ml_mobile/metal_kernels_gpu.aln),
