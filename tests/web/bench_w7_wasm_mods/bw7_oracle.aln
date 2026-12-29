@@ -1,0 +1,167 @@
+;;; tests/web/bench_w7_wasm_mods/bw7_oracle.aln -- JavaScript oracle comparison for W7 pure modules.
+
+(module bench_w7_wasm_mods.bw7_oracle
+  (export check-oracle)
+
+  (import crypto :only (sha256-hex))
+  (import w7_wasm_data :as data)
+  (import w7_wasm_report :as rep)
+  (import bench_w7_wasm_mods.bw7_core :only (Ctx StrList pass same-lines work node-eval triples packed copies need))
+
+  ;; Node.js program that calculates everything independently. It writes 4,000 samples of 1 to 40 numbers to sets.bin
+  ;; and the client results of five runs to <run>-<arm>.bin in a directory, and prints the inputs of 40 runs, the
+  ;; statistics of each sample, and the progress lines and report of the five runs. The formulas, the generator and the
+  ;; report text are those of the JavaScript program that bench_w7_wasm.aln replaced.
+  (def- oracle () -> str
+    (string-join
+      (list "const fs = require('fs'), crypto = require('crypto'), dir = process.argv[1], TOTAL = 3200;"
+            "const SAFE_MAX = 384307168202282325n;"
+            "const percentileOfSorted = (sorted, p) =>"
+            "  sorted[Math.min(sorted.length - 1, Math.max(0, Math.ceil((p / 100) * sorted.length) - 1))];"
+            "const medianOf = (values) => {"
+            "  const s = [...values].sort((a, b) => a - b), mid = Math.floor(s.length / 2);"
+            "  return s.length % 2 ? s[mid] : (s[mid - 1] + s[mid]) / 2;"
+            "};"
+            "const fmt = (n, digits = 3) => Number(n).toFixed(digits);"
+            "function inputsForRun(runIndex) {"
+            "  const edges = [0n, 1n, -1n, 42n, -123456n, 384307168202282320n, -384307168202282320n,"
+            "    SAFE_MAX, -SAFE_MAX, 123456789012345678n, -98765432109876543n];"
+            "  let state = (0x9e3779b97f4a7c15n ^ BigInt(runIndex + 1) * 0x100000001b3n) & ((1n << 64n) - 1n);"
+            "  const span = 2n * SAFE_MAX + 1n, out = new Array(TOTAL);"
+            "  for (let i = 0; i < TOTAL; i++) {"
+            "    state = (state * 6364136223846793005n + 1442695040888963407n) & ((1n << 64n) - 1n);"
+            "    out[i] = (state % span) - SAFE_MAX;"
+            "    if (i % 256 === 0) out[i] = edges[(i / 256) % edges.length];"
+            "  }"
+            "  return out;"
+            "}"
+            "function checksumOf(results) {"
+            "  const hash = crypto.createHash('sha256').update(results.join('\\n'), 'utf8').digest('hex');"
+            "  return { hash, sum: results.reduce((a, r) => a + BigInt(r), 0n).toString() };"
+            "}"
+            "const lines = [];"
+            "for (let run = 0; run < 40; run++) {"
+            "  const xs = inputsForRun(run), { hash, sum } = checksumOf(xs.map((x) => (x * 3n).toString()));"
+            "  const bytes = crypto.createHash('sha256').update(BigInt64Array.from(xs)).digest('hex');"
+            "  lines.push(`inputs ${run} ${bytes} ${hash} ${sum}`);"
+            "}"
+            "let seed = 20261225;"
+            "const next = () => (seed = seed * 48271 % 2147483647) / 2147483647;"
+            "const kinds = [() => 100 + 5000 * next() ** 4, () => Math.floor(40 * next()) / 8, () => 0,"
+            "  () => Math.floor(2e6 * next()) / 2000, () => 2 ** (130 * next() - 62) * (1 + next()),"
+            "  () => Math.floor(9e6 * next()) + 0.5, () => 1e20 * next(), () => 2e4 / 3 + next()];"
+            "const sets = Array.from({ length: 4000 }, (_, i) => Array.from({ length: 1 + i % 40 }, kinds[i % 8]));"
+            "fs.writeFileSync(`${dir}/sets.bin`, Float64Array.from(sets.flat()));"
+            "const bits = (x) => new BigUint64Array(Float64Array.of(x).buffer)[0];"
+            "for (const set of sets) {"
+            "  const s = [...set].sort((a, b) => a - b), p = (q) => percentileOfSorted(s, q);"
+            "  lines.push([fmt(p(50), 0), fmt(p(95), 1), fmt(p(99), 0), fmt(medianOf(set), 2), fmt(set[0]),"
+            "    bits(p(50)), bits(p(95)), bits(p(99)), bits(medianOf(set))].join(' '));"
+            "}"
+            "const runs = 5, wasmRuns = [], jsonRuns = [];"
+            "for (let run = 0; run < runs; run++) {"
+            "  for (const [arm, list] of [['wasm', wasmRuns], ['json', jsonRuns]]) {"
+            "    const ms = 40 + 300 * next(), lat = Array.from({ length: TOTAL }, () => 1000 * ms * next() ** 9);"
+            "    const results = inputsForRun(run).map((x) => (x * 3n).toString());"
+            "    const words = [Float64Array.of(ms, ...lat), BigInt64Array.from(results, BigInt)];"
+            "    fs.writeFileSync(`${dir}/${run}-${arm}.bin`, Buffer.concat(words.map((w) => Buffer.from(w.buffer))));"
+            "    const s = [...lat].sort((a, b) => a - b), hwmKiB = arm === 'wasm' ? 5000 + 7 * run : 90000 - 11 * run;"
+            "    const b = { throughput: TOTAL / (ms / 1000), p50: percentileOfSorted(s, 50),"
+            "      p99: percentileOfSorted(s, 99), results, checksum: checksumOf(results), hwmKiB };"
+            "    list.push(b);"
+            "    lines.push(`[run ${run + 1}/${runs}] ${arm} ${fmt(b.throughput, 1)} req/s p50=${fmt(b.p50, 0)}us `"
+            "      + `p99=${fmt(b.p99, 0)}us hwm=${b.hwmKiB}KiB checksum=${b.checksum.hash}`);"
+            "  }"
+            "}"
+            "const summarize = (rs) => Object.fromEntries(['throughput', 'p50', 'p99', 'hwmKiB']"
+            "  .map((key) => [key, medianOf(rs.map((r) => r[key]))]));"
+            "const wasmMed = summarize(wasmRuns), jsonMed = summarize(jsonRuns), verified = runs * TOTAL;"
+            "const perRun = wasmRuns.map((w, i) => [['Wasm ALNR bridge', w], ['Node JSON', jsonRuns[i]]].map(([arm, r]) =>"
+            "  `| ${i + 1} | ${arm} | ${fmt(r.throughput, 1)} | ${fmt(r.p50, 0)} | ${fmt(r.p99, 0)} | ${fmt(r.hwmKiB, 0)}`"
+            "  + ` | ${r.checksum.hash} | ${r.checksum.sum} |`).join('\\n')).join('\\n');"
+            "const median = (arm, m) => `| ${arm} | ${fmt(m.throughput, 1)} | ${fmt(m.p50, 0)} | ${fmt(m.p99, 0)} | `"
+            "  + `${fmt(m.hwmKiB, 0)} | ${verified} |`;"
+            "console.log([...lines, '### W7: wasm32-web Browser RPC (ALNR BigInt) vs Node JSON', '',"
+            "  'Live end-to-end triple RPCs with 16 concurrent calls and one server request worker per arm. '"
+            "  + `${TOTAL} requests per run, median of ${runs} runs. Every answer verified exactly against input * 3 `"
+            "  + `as a decimal string. Inputs are 61-bit BigInts with |input| <= ${SAFE_MAX} so every triple stays in `"
+            "  + 'the signed 61-bit range.', '',"
+            "  '#### Sizes', '', '| Artifact | Bytes |', '| --- | ---: |',"
+            "  '| wasm32-web client .wasm (`lib/web/wasm_rpc.aln`) | 101 |', '| wasm32-web client .wasm.gz | 102 |',"
+            "  '| wasm bridge (`lib/web/wasm_bridge.mjs`) | 103 |',"
+            "  '| Native ACR server ELF (`tests/web/wasm_rpc_srv.aln`, --acr -O2) | 104 |', '',"
+            "  '#### Results (median)', '',"
+            "  '| Arm | Throughput (req/s) | p50 (us) | p99 (us) | Server peak VmHWM (KiB) | Verified |',"
+            "  '| --- | ---: | ---: | ---: | ---: | ---: |',"
+            "  median('Wasm ALNR bridge (HTTP/1.1 keep-alive) + Alien ACR server', wasmMed),"
+            "  median('Node JSON (HTTP/1.1 keep-alive, decimal strings) + local Node HTTP server', jsonMed), '',"
+            "  `Speedup (wasm throughput / JSON throughput): **${fmt(wasmMed.throughput / jsonMed.throughput, 2)}x**`, '',"
+            "  '#### Per-run samples', '',"
+            "  '| Run | Arm | Throughput (req/s) | p50 (us) | p99 (us) | Server peak VmHWM (KiB) '"
+            "  + '| Checksum (SHA-256, input order) | Result sum |',"
+            "  '| ---: | --- | ---: | ---: | ---: | ---: | --- | ---: |', perRun, '',"
+            "  '#### Raw samples (run 1, first 5 inputs, identical for both arms)', '',"
+            "  ...inputsForRun(0).slice(0, 5).map((input, i) => `- ${input} -> ${wasmRuns[0].results[i]}`), '',"
+            "  `[PASS] W7: ${verified} verified requests per arm, ${runs} runs, checksums agree on every run.`,"
+            "].join('\\n'));")
+      "\n"))
+
+  ;; Digest lines of the inputs of run number run and later, up to 39.
+  (def- input-lines ((run i64)) -> StrList
+    (if (fx= run 40)
+      nil
+      (let* ((inputs (data/inputs-for-run run)) (bytes (data/inputs-bytes inputs))
+             (samples (packed (cons 9.0 (copies (data/total) 1.0 nil)) (triples inputs) (strbuf-new 60000)))
+             (arm (rep/arm-of (need (data/parse-samples samples inputs)) 1)))
+        (cons (cat "inputs " (str run) " " (sha256-hex bytes) " " (rep/arm-hash arm) " " (rep/arm-sum arm))
+              (input-lines (fx+ run 1))))))
+
+  ;; The n doubles at pos.
+  (def- doubles ((text str) (pos i64) (n i64)) -> (list f64)
+    (if (fx= n 0) nil (cons (bytes-f64-at text pos) (doubles text (fx+ pos 8) (fx- n 1)))))
+
+  ;; Statistics lines of the samples from number i on, whose numbers start at pos, onto acc.
+  (def- set-lines ((text str) (pos i64) (i i64) (acc StrList)) -> StrList
+    (if (fx= pos (len text))
+      (reverse acc)
+      (let* ((n (fx+ 1 (fxmod i 40))) (xs (doubles text pos n)))
+        (set-lines text (fx+ pos (fx* 8 n)) (fx+ i 1)
+          (cons (string-join (list (rep/fixed-text (rep/percentile xs 50.0) 0) (rep/fixed-text (rep/percentile xs 95.0) 1)
+                                   (rep/fixed-text (rep/percentile xs 99.0) 0) (rep/fixed-text (rep/median xs) 2)
+                                   (rep/fixed-text (car xs) 3) (str (f64->bits (rep/percentile xs 50.0)))
+                                   (str (f64->bits (rep/percentile xs 95.0))) (str (f64->bits (rep/percentile xs 99.0)))
+                                   (str (f64->bits (rep/median xs)))) " ")
+                acc)))))
+
+  ;; Statistics of one of the oracle's client results.
+  (def- arm-from ((c Ctx) (run i64) (kind str) (hwm i64)) -> rep/Arm !fs-ro
+    (rep/arm-of (need (data/parse-samples (read-file (work c (cat "oracle/" (str run) "-" kind ".bin")))
+                                          (data/inputs-for-run run))) hwm))
+
+  ;; The oracle's five runs from number run on.
+  (def- rounds-from ((c Ctx) (run i64)) -> (list rep/Round) !fs-ro
+    (if (fx= run 5)
+      nil
+      (cons (rep/make-round (arm-from c run "wasm" (fx+ 5000 (fx* 7 run))) (arm-from c run "json" (fx- 90000 (fx* 11 run))))
+            (rounds-from c (fx+ run 1)))))
+
+  ;; Progress lines of runs from number run on.
+  (def- progress-lines ((run i64) (rounds (list rep/Round))) -> StrList
+    (if (null rounds)
+      nil
+      (cons (rep/progress-line run 5 "wasm" (rep/round-wasm (car rounds)))
+            (cons (rep/progress-line run 5 "json" (rep/round-json (car rounds))) (progress-lines (fx+ run 1) (cdr rounds))))))
+
+  ;; Inputs, checksums, statistics, number text and the report equal those of JavaScript.
+  (def check-oracle ((c Ctx)) -> bool (!io !fs !fs-ro !exec)
+    (let* ((dir (work c "oracle"))
+           (_d (sys-mkdir dir))
+           (o (node-eval c (oracle) (list dir)))
+           (_o (or (fx= (at o 0) 0) (error (cat "oracle: " (at o 2)))))
+           (sets (read-file (cat dir "/sets.bin")))
+           (rounds (rounds-from c 0))
+           (text (need (rep/report (rep/make-sizes 101 102 103 104) rounds)))
+           (got (append (input-lines 0) (append (set-lines sets 0 0 nil) (append (progress-lines 0 rounds) (list text ""))))))
+      (and (same-lines "JavaScript calculation" (string-join got "\n") (at o 1))
+           (pass "inputs of 40 runs, statistics of 4,000 samples and a report equal JavaScript's"))))
+)

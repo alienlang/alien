@@ -1,0 +1,125 @@
+;;; tests/web/bench_w7_wasm_mods/bw7_faults_data.aln -- Planted fault definitions for kit, script and samples files.
+
+(module bench_w7_wasm_mods.bw7_faults_data
+  (export Fault fault-setup fault-edits fault-want kit-faults script-faults file-faults)
+
+  (import bench_w7_wasm_mods.bw7_core :only (Edits))
+
+  ;; One planted fault: shell commands in the stand-in checkout, edits of its bench_w7_wasm.mjs, and the error text that
+  ;; the run must give.
+  (struct Fault (setup str) (edits Edits) (want str))
+
+  ;; Fault that runs shell commands in the private directory after the client wrote its samples.
+  (def- spoiled ((commands str) (want str)) -> Fault
+    (make-fault ""
+      (list (cons "    console.log('DONE');"
+                  (cat "    (await import('node:child_process')).execFileSync('sh', ['-ec', `" commands "`], { cwd: dir });\n"
+                       "    console.log('DONE');"))) want))
+
+  ;; Shell command that writes a 64-bit word with the given last two bytes and zeros over word number i of the samples.
+  (def- poke ((i i64) (tail str)) -> str
+    (cat "printf '" (string-join (list "" "" "" "" "" "" "") "\\\\000") tail "' | dd of=samples.bin bs=8 seek=" (str i)
+         " conv=notrunc 2>/dev/null"))
+
+  ;; Fault with one edit of the JavaScript.
+  (def- changed ((old str) (new str) (want str)) -> Fault (make-fault "" (list (cons old new)) want))
+
+  ;; Plant an irregular file before the runner launches Node. The native build must still succeed.
+  (def- bad-build ((commands str)) -> Fault
+    (make-fault (cat "printf '#!/bin/sh\\nset -eu\\nwhile [ $# -gt 1 ]; do case $1 in "
+                     "--out-elf) exec cp \"$PWD/build/kit/server\" \"$2\";; --out-obj) " commands
+                     "; exit;; esac; shift; done; exit 9\\n' >build/alien")
+                nil "missing or not a regular file:"))
+
+  ;; Faults of the builds and the Alien server.
+  (def kit-faults () -> (list Fault)
+    (let ((serve (lambda ((commands str)) -> str (cat "printf '#!/bin/sh\\n" commands "\\n' >build/kit/server; chmod 755 build/kit/server"))))
+      (list
+        (make-fault (funcall serve (cat "setsid sh -c \"echo \\$\\$ >detached.pid; exec sleep 300\" & "
+                                       "while [ ! -s detached.pid ]; do sleep .01; done; exit 3"))
+                    nil "FAIL [wasm server]: failed to start")
+        (bad-build "mkfifo \"$2\"") (bad-build "ln -s \"$PWD/build/kit/client.wasm\" \"$2\"")
+        (bad-build "cp \"$PWD/build/kit/client.wasm\" \"$2\"; mkfifo \"$TMPDIR/inputs.bin\"")
+        (bad-build "cp \"$PWD/build/kit/client.wasm\" \"$2\"; ln -s client.wasm \"$TMPDIR/inputs.bin\"")
+        (make-fault "rm build/kit/server" nil "native Alien server compile failed (rc=1):")
+        (make-fault "rm build/kit/client.wasm" nil "wasm32-web client compile failed (rc=1):")
+        (make-fault "echo x >build/kit/client.wasm" nil "alien-web-wasm: invalid WebAssembly module")
+        (make-fault "rm build/alien" nil "preflight: build/alien not found")
+        (make-fault "chmod 644 build/alien" nil "or build/alien not found or not executable")
+        (make-fault "rm tests/web/wasm_rpc_srv.aln" nil "preflight: tests/web/wasm_rpc_srv.aln not found")
+        (make-fault (funcall serve "echo died early >&2; exit 3") nil "died early\n[FAIL] bench_w7_wasm: FAIL [wasm server]: failed to start")
+        (make-fault (funcall serve "echo READY 1; exec sleep 300") nil "wasm server printed a malformed READY line")
+        (make-fault (funcall serve "echo READY 1 abc; exec sleep 300") nil "wasm server printed a malformed READY line")
+        (make-fault (funcall serve "echo READY 0 1; exec sleep 300") nil "FAIL [wasm server]: malformed READY 0 1")
+        (make-fault (funcall serve "echo READY 1 1; exec sleep 300") nil "connect ECONNREFUSED 127.0.0.1:1"))))
+
+  ;; Bypass Node's header normalization, retaining an otherwise correct response and body.
+  (def- bad-head ((first str) (want str)) -> Fault
+    (changed "    res.end(body);"
+      (cat "    res.socket.write(`" first "\\r\\nContent-Type: application/json\\r\\nContent-Length: ${body.length}\\r\\n\\r\\n${body}`);")
+      (cat "JSON baseline " want)))
+
+  ;; Faults of the JSON server and the client.
+  (def script-faults () -> (list Fault)
+    (let ((count "(globalThis.seen = (globalThis.seen ?? 0) + 1)") (ready "`READY ${server.address().port}`")
+          (no-start "the Node.js client did not start") (failed "client failed on the wasm arm"))
+      (list
+        (bad-head "NOTHTTP 200 OK" "HTTP 200: bad status line")
+        (bad-head "HTTP/1.1 200" "HTTP 200: bad status line")
+        (bad-head "HTTP/1.1 200 O\\x7fK" "HTTP 200: bad status line")
+        (bad-head "HTTP/1.1 200 OK\\r\\nX-Bad: abc\\x00hidden" "invalid header")
+        ;; Use just one length field, so a duplicate cannot explain the rejection.
+        (changed "    res.end(body);"
+                 (cat "    res.socket.write(`HTTP/1.1 200 OK\\r\\nContent-Type: application/json\\r\\n"
+                      "Content-Length:\\x0b${body.length}\\r\\n\\r\\n${body}`);") "JSON baseline invalid header")
+        (bad-head "HTTP/1.1 200 OK\\r\\nbroken" "invalid header")
+        (bad-head "HTTP/1.1 200 OK\\r\\nContent-Type: text/plain" "HTTP 200 with content-type duplicate")
+        (bad-head "HTTP/1.1 200 OK\\r\\nContent-Length: 5" "invalid content-length")
+        (bad-head "HTTP/1.1 200 OK\\r\\nTransfer-Encoding: chunked" "unexpected transfer-encoding")
+        (changed "BigInt(raw) * 3n;" "BigInt(raw) * 3n + 1n;" "[FAIL] wrong answer: input=")
+        (changed "const chunks = [];" (cat "if (" count " > 1000) process.exit(0);\n    const chunks = [];")
+                 "client failed on the json arm")
+        (changed "  const refuse =" "  process.exit(3);\n  const refuse =" "FAIL [json server]: failed to start")
+        (changed ready "`READY ${server.address().port} 7`" "json server printed a malformed READY line")
+        (changed ready "'READY x'" "FAIL [json server]: malformed READY x")
+        (make-fault ""
+          (list (cons "    res.end(body);" (cat "    res.end(body, () => { if (" count " === 3456) process.exit(0); });"))
+                (cons "    console.log('DONE');" "    await new Promise((r) => setTimeout(r, 500));\n    console.log('DONE');"))
+          "VmHWM not found for server pid=")
+        (changed "  process.on('SIGINT', shutdown);" "  (await import('node:child_process')).spawn('sleep', ['300']);" " has child processes")
+        (changed "'content-type': 'application/json', 'content-l" "'content-type': 'text/plain', 'content-l"
+                 "HTTP 200 with content-type text/plain")
+        (changed "res.writeHead(status," "res.writeHead(status + 1," "JSON baseline HTTP 201")
+        (changed "{ result: result.toString() }" "{ result: Number(result) }" "result is not a decimal string")
+        (changed "    res.end(body);"
+                 (cat "    res.socket.write(`HTTP/1.1 200 OK\\r\\nContent-Type: application/json\\r\\n"
+                      "Content-Length: ${body.length}\\r\\n\\r\\n${body}x`);") "JSON baseline unsolicited")
+        (changed "'content-length': body.byteLength" "'content-length': 1048577" "JSON baseline invalid content-length 1048577")
+        (changed "`READY ${process.version}" "`READY 24" no-start)
+        (changed "gzipSync(wasm).length" "0" no-start)
+        (changed "  const wasm = readFile" "  process.exit(3);\n  const wasm = readFile" no-start)
+        (changed "console.log('DONE')" "console.log('DONE ')" failed)
+        (changed "console.log('DONE')" "process.exit(0)" failed)
+        (changed "    writeFileSync(" "    if (arm === 'wasm') writeFileSync(" "missing or not a regular file: ")
+        (changed "BigInt64Array.from(answers, BigInt)" "BigInt64Array.from(answers, (x, i) => BigInt(x) + BigInt(i === 3199))"
+                 "wrong answer: input=")
+        (changed "BigInt64Array.from(answers, BigInt)" "BigInt64Array.from(answers, (x, i) => (i === 1 ? 2n ** 62n : BigInt(x)))"
+                 "got=4611686018427387904"))))
+
+  ;; Faults of the samples file.
+  (def file-faults () -> (list Fault)
+    (let ((irregular "missing or not a regular file: ") (time "elapsed time is not a number of milliseconds") (latency " is not a time within the run"))
+      (list
+        (spoiled "rm samples.bin" irregular) (spoiled "rm samples.bin; mkfifo samples.bin" irregular)
+        (spoiled "rm samples.bin; ln -s /dev/zero samples.bin" irregular) (spoiled "rm samples.bin; mkdir samples.bin" irregular)
+        (spoiled "mv samples.bin real; ln -s real samples.bin" irregular)
+        (spoiled ": >samples.bin" "samples.bin has 0 bytes, want 51208")
+        (spoiled "truncate -s 51200 samples.bin" "samples.bin has 51200 bytes, want 51208")
+        (spoiled "truncate -s 4G samples.bin" "samples.bin has 4294967296 bytes, want 51208")
+        (spoiled (poke 0 "\\\\360\\\\177") time) (spoiled (poke 0 "\\\\370\\\\177") time)
+        (spoiled (poke 0 "\\\\000\\\\000") time) (spoiled (poke 0 "\\\\360\\\\277") time)
+        (spoiled (poke 1 "\\\\360\\\\177") (cat "latency 0" latency))
+        (spoiled (poke 7 "\\\\370\\\\177") (cat "latency 6" latency))
+        (spoiled (poke 3200 "\\\\360\\\\277") (cat "latency 3199" latency))
+        (spoiled (poke 9 "\\\\360\\\\103") (cat "latency 8" latency)))))
+)

@@ -1,0 +1,126 @@
+;;; tests/web/bench_w7_wasm_mods/bw7_kills.aln -- Signal handling and replaced scratch directory checks.
+
+(module bench_w7_wasm_mods.bw7_kills
+  (export check-replaced check-kills)
+
+  (import sh :as sh)
+  (import web_bench_common :as wb)
+  (import bench_w7_wasm_mods.bw7_core :only (Ctx Edits chk pass src work shell shell-ok write-script ctx-node ctx-dir ctx-home))
+  (import bench_w7_wasm_mods.bw7_proc :only (fresh members entries clean-p elf pid-of))
+  (import bench_w7_wasm_mods.bw7_faults :only (plant))
+
+  ;; Send a signal to one process.
+  (def- send-signal ((sig str) (pid str)) -> bool !exec
+    (fx= (at (sh/exec-cmd (list "/bin/sh" "-c" "kill -s \"$1\" \"$2\"" "_" sig pid) "") 0) 0))
+
+  ;; First name in dir that begins with prefix, or nil.
+  (def- entry-from ((dir str) (prefix str)) -> (? str) !fs-ro (wb/find-from prefix (entries dir)))
+
+  ;; Wait until the run in tmp has made the file held in its private directory.
+  (def- held-p ((tmp str) (tries i64)) -> bool (!fs-ro !actors)
+    (let ((dir (entry-from tmp "w7.")))
+      (cond
+        ((and (not (null dir)) (not (null (sys-lstat (cat tmp "/" dir "/held"))))) t)
+        ((fx<= tries 0) nil)
+        (t (wb/nap 20) (held-p tmp (fx- tries 1))))))
+
+  ;; Start the planted benchmark, wait until it is held, or for delay-ms if that is not negative, and signal the runner
+  ;; or its launcher, alien-run. Everything must be gone within ten seconds.
+  (def- kill-run ((c Ctx) (tmp str) (label str) (launcher bool) (sig str) (delay-ms i64)) -> bool
+      (!io !fs-ro !exec !try !actors)
+    (let* ((argv (if launcher
+                   (list (src c "build/alien-run") "--lib-dir" (src c "lib") "--lib-dir" (src c "bench/web")
+                         (work c "fault/bench/web/bench_w7_wasm.aln"))
+                   (list (work c "fault/build/bench_w7_wasm"))))
+           (h (proc-spawn (append (list "/usr/bin/env" "-u" "ALIEN_SCRIPT_PATH" (cat "TMPDIR=" tmp) (cat "NODE_BIN=" (ctx-node c))
+                                        "/bin/sh" "-c" "cd \"$0\" && echo $$ && exec \"$@\" >/dev/null 2>&1" (work c "fault"))
+                                  (append argv (list tmp "3")))))
+           (pid (pid-of (proc-read-line h)))
+           (held (if (fx< delay-ms 0) (held-p tmp 3000) (wb/nap delay-ms)))
+           (busy (members (sys-readdir "/proc") tmp 0))
+           (sent (send-signal sig pid))
+           (status (proc-wait h))
+           (clean (clean-p tmp 200)))
+      (chk (and held sent clean (fx> status 128) (or (fx>= delay-ms 0) (fx>= busy 3)))
+           (cat "SIG" sig " to " (if launcher "alien-run" "the runner") " " label ": held " (if held "yes" "no") ", status "
+                (str status) ", " (str busy) " processes, " (if clean "clean" "left files or processes")))))
+
+  ;; Kill a run at 25 moments of its first 120 ms, when it makes its directory and starts its first children.
+  (def- kill-early ((c Ctx) (tmp str) (i i64)) -> bool (!io !fs-ro !exec !try !actors)
+    (or (fx= i 25)
+        (and (kill-run c tmp (cat "after " (str (fx* 5 i)) " ms") nil (if (fx= (fxand i 1) 0) "KILL" "TERM") (fx* 5 i))
+             (kill-early c tmp (fx+ i 1)))))
+
+  ;; True once no process of the run with the temporary directory tmp is left, its watchdog included.
+  (def- quiet-p ((tmp str) (tries i64)) -> bool (!fs-ro !try !actors)
+    (cond
+      ((fx= (members (sys-readdir "/proc") tmp 0) 0) t)
+      ((fx<= tries 0) nil)
+      (t (wb/nap 50) (quiet-p tmp (fx- tries 1)))))
+
+  ;; Wait until a file exists.
+  (def- file-p ((path str) (tries i64)) -> bool (!fs-ro !actors)
+    (cond ((not (null (sys-lstat path))) t) ((fx<= tries 0) nil) (t (wb/nap 20) (file-p path (fx- tries 1)))))
+
+  ;; Pid in a file that a wrapper wrote.
+  (def- pid-in ((path str)) -> str !fs-ro (pid-of (car (wb/tokens (read-file path) " \n"))))
+
+  ;; Replace the scratch directory of a run by commands, which see it as $TMPDIR, and kill the runner. The watchdog must
+  ;; still stop the detached child of the run, but leave the replacement and all it names alone: its server.pid holds a
+  ;; process that does not belong to the run. want holds shell checks of what is left, with the scratch path in $1.
+  (def- kill-replaced ((c Ctx) (label str) (sig str) (commands str) (want str)) -> bool
+      (!io !fs !fs-ro !exec !try !actors)
+    (let* ((tmp (fresh c (cat "replaced " label " " sig))) (wrapper (work c "replacing-node")) (ready (cat wrapper ".ready"))
+           (_w (write-script wrapper
+                 (cat "set -eu\nrm -f \"$0\".*\n"
+                      "(setsid sh -c 'echo $$ >\"$1\"; exec sleep 300' sh \"$0.child\" </dev/null >/dev/null 2>&1 &)\n"
+                      "(env -u TMPDIR -u ALIEN_WEB_BENCH_WORK setsid sh -c 'cut -d \" \" -f 1,22 /proc/$$/stat >\"$1\"; exec sleep 300'"
+                      " sh \"$0.other\" </dev/null >/dev/null 2>&1 &)\n"
+                      "while [ ! -s \"$0.child\" ] || [ ! -s \"$0.other\" ]; do sleep .01; done\n"
+                      "mv \"$TMPDIR\" \"$TMPDIR.old\"\nmkdir -p \"$TMPDIR.new/jobs\"\necho keep >\"$TMPDIR.new/jobs/sentinel\"\n"
+                      "cp \"$0.other\" \"$TMPDIR.new/server.pid\"\n" commands "\n: >\"$0.ready\"\nexec sleep 300")))
+           (_r (shell-ok (ctx-dir c) "rm -f -- \"$1\"" (list ready)))
+           (h (proc-spawn (list "/usr/bin/env" "-u" "ALIEN_SCRIPT_PATH" (cat "TMPDIR=" tmp) (cat "NODE_BIN=" wrapper)
+                                "/bin/sh" "-c" "cd \"$0\" && echo $$ && exec \"$@\" >/dev/null 2>&1" (ctx-home c) (elf c) tmp "3")))
+           (pid (pid-of (proc-read-line h)))
+           (held (file-p ready 1000))
+           (child (if held (pid-in (cat wrapper ".child")) "none")) (other (if held (pid-in (cat wrapper ".other")) "none"))
+           (alive (and held (not (null (wb/proc-get (int child))))))
+           (sent (send-signal sig pid))
+           (status (proc-wait h))
+           (quiet (quiet-p tmp 200))
+           (spared (and held (not (null (wb/proc-get (int other))))))
+           (_k (and held (send-signal "KILL" other)))
+           (left (shell tmp (cat "set -- w7.??????\n" want "\ntest ! -e \"$1/jobs.closed\"\ntest \"$(cat \"$1/jobs/sentinel\")\" = keep\n"
+                                 "test -s \"$1/server.pid\"\ntest -d \"$1.old/jobs\"") nil)))
+      (chk (and alive sent (fx> status 128) quiet (null (wb/proc-get (int child))) spared (fx= (at left 0) 0))
+           (cat "SIG" sig " after the scratch directory became a " label ": child " (if alive "started" "missing") ", status "
+                (str status) ", " (if quiet "no process left" "processes left") ", other process " (if spared "spared" "killed")
+                ", replacement " (if (fx= (at left 0) 0) "kept" "changed")))))
+
+  ;; A fatal signal must not make the watchdog change or remove what replaced the scratch directory.
+  (def check-replaced ((c Ctx)) -> bool (!io !fs !fs-ro !exec !try !actors)
+    (let ((both (lambda ((label str) (commands str) (want str)) -> bool
+                  (and (kill-replaced c label "TERM" commands want) (kill-replaced c label "KILL" commands want)))))
+      (and (both "directory" "mv \"$TMPDIR.new\" \"$TMPDIR\"" "test -d \"$1\"; test ! -L \"$1\"")
+           (both "symlink" "ln -s \"$TMPDIR.new\" \"$TMPDIR\"" "test -L \"$1\"; test -d \"$1.new/jobs\"")
+           (pass "SIGTERM and SIGKILL after a replaced scratch directory stop the run and spare the replacement"))))
+
+  ;; Kill runs in a build, while each arm is connected, and in the first milliseconds.
+  (def check-kills ((c Ctx)) -> bool (!io !fs !fs-ro !exec !try !actors)
+    (let* ((tmp (fresh c "killed"))
+           (kill-all (lambda ((stage str)) -> bool
+                       (and (kill-run c tmp stage nil "KILL" -1) (kill-run c tmp stage nil "TERM" -1)
+                            (kill-run c tmp stage nil "INT" -1) (kill-run c tmp stage t "KILL" -1)
+                            (kill-run c tmp stage t "TERM" -1))))
+           (hold (lambda ((arm str)) -> Edits
+                   (list (cons "    const latencies = "
+                               (cat "    if (arm === '" arm "') {\n      writeFileSync(`${dir}/held`, '');\n"
+                                    "      await new Promise((r) => setTimeout(r, 300000));\n    }\n    const latencies = "))))))
+      (and (progn (plant c "printf '#!/bin/sh\\n: >\"$TMPDIR/held\"\\nsleep 300 &\\nsleep 300\\n' >build/alien" nil)
+                  (kill-all "in a build"))
+           (progn (plant c "" (hold "wasm")) (kill-all "in the wasm arm"))
+           (progn (plant c "" (hold "json")) (kill-all "in the json arm"))
+           (kill-early c tmp 0)
+           (pass "SIGKILL, SIGTERM and SIGINT to the runner or alien-run leave no process and no file"))))
+)

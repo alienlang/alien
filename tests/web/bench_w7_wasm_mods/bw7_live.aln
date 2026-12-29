@@ -1,0 +1,131 @@
+;;; tests/web/bench_w7_wasm_mods/bw7_live.aln -- Stand-in checkout setup, live runs, path validation and /tmp tracing.
+
+(module bench_w7_wasm_mods.bw7_live
+  (export make-home check-paths check-live check-usage bad-lines check-tmp)
+
+  (import sh :as sh)
+  (import bench_w7_wasm_mods.bw7_core :only (Ctx Out StrList chk pass skip has-text edited lines-of src work home shell shell-ok write-script ctx-root ctx-dir ctx-home))
+  (import bench_w7_wasm_mods.bw7_builds :only (compiled))
+  (import bench_w7_wasm_mods.bw7_proc :only (run-env fresh clean-p run-in elf expect-report root-p))
+
+  ;; Make the stand-in checkout: links to the library, copies of the benchmark, and a compiler that copies the programs of
+  ;; build/kit, which come from the real one. kit/wrong answers twice its input.
+  (def make-home ((c Ctx)) -> bool (!io !fs !fs-ro !exec)
+    (let ((server (list "--acr" "--strict-types" "-O2" "--out-elf")))
+      (shell-ok (ctx-dir c)
+        (cat "mkdir -p \"$2/build/kit\" \"$2/bench/web/deep\" \"$2/tests/web\"\nln -s \"$1/lib\" \"$2/lib\"\n"
+             "cp \"$1/tests/web/wasm_rpc_srv.aln\" \"$2/tests/web/\"\n"
+             "cp \"$1/bench/web/bench_w7_wasm.aln\" \"$1/bench/web/bench_w7_wasm.mjs\" \"$2/bench/web/\"")
+        (list (ctx-root c) (ctx-home c)))
+      (write-file (work c "wrong.aln")
+        (edited (read-file (src c "tests/web/wasm_rpc_srv.aln")) (list (cons "(bytes-u64 (fx* v 3))" "(bytes-u64 (fx* v 2))"))))
+      (write-script (home c "build/alien")
+        (cat "kit=${0%/*}/kit\nwhile [ $# -gt 1 ]; do\n  case $1 in\n    --out-elf) cp \"$kit/server\" \"$2\"; exit;;\n"
+             "    --out-obj) cp \"$kit/client.wasm\" \"$2\"; exit;;\n  esac\n  shift\ndone\nexit 9"))
+      (and (compiled c (src c "lib/web/wasm_rpc.aln")
+             (list "--target" "wasm32-web" "--out-obj" (home c "build/kit/client.wasm")))
+           (compiled c (src c "tests/web/wasm_rpc_srv.aln") (append server (list (home c "build/kit/server"))))
+           (compiled c (work c "wrong.aln") (append server (list (home c "build/kit/wrong")))))))
+
+  ;; No invalid path may start a benchmark or leave a watchdog waiting for its caller.
+  (def check-paths ((c Ctx)) -> bool (!io !fs !fs-ro !exec !try !actors)
+    (let* ((prefix (fresh c "prefix")) (bad (fresh c "prefix\nsuffix")) (keep (cat prefix "/keep.me"))
+           (dir (fresh c "empty")) (loop (work c "loop")) (locked (fresh c "locked"))
+           (blocked (cat locked "/tmp")) (readonly (fresh c "readonly"))
+           (short (lambda ((tmp str) (parent str)) -> Out
+                    (sh/exec-timeout 5 (run-env c tmp) (list (elf c) parent "3") ""))))
+      (sys-mkdir (cat prefix "/jobs"))
+      (write-file keep "unchanged")
+      (shell-ok (ctx-dir c) "ln -s loop loop; mkdir locked/tmp; chmod 000 locked" nil)
+      (let* ((arg (short dir bad)) (env (short bad dir))
+             (ext (sh/exec-timeout 5 (run-env c bad) (list (work c "extended")) ""))
+             (wd (sh/exec-timeout 5 (append (run-env c dir) (list (cons "WORK_DIR" bad))) (list (work c "extended")) ""))
+             (ro (if (root-p) nil (progn (sh/chmod 365 readonly) (short dir readonly))))
+             (a (run-in c (elf c) "/" loop nil (list dir "3")))
+             (b (run-in c (elf c) "/" blocked nil (list dir "3"))))
+        (sh/chmod 448 locked)
+        (sh/chmod 448 readonly)
+        (and (chk (and (fx= (at arg 0) 2) (has-text (at arg 2) "newline in <parent-dir>")) (at arg 2))
+             (chk (and (fx= (at env 0) 1) (fx= (at ext 0) 1) (has-text (at env 2) "invalid scratch parent")
+                       (has-text (at ext 2) "invalid scratch parent")) (cat (at env 2) (at ext 2)))
+             (chk (and (fx= (at wd 0) 1) (has-text (at wd 2) "invalid scratch parent") (clean-p dir 0))
+                  (cat "newline in WORK_DIR: " (at wd 2)))
+             (chk (and (sh/dir-p (cat prefix "/jobs")) (equal (read-file keep) "unchanged") (clean-p bad 0))
+                  "newline path damaged its prefix or leaked scratch")
+             (or (null ro)
+                 (chk (and (fx= (at ro 0) 1) (has-text (at ro 2) "cannot create a scratch directory") (clean-p readonly 0))
+                      (cat "unwritable parent: " (at ro 2))))
+             (expect-report "loop in TMPDIR" a 3 dir) (expect-report "inaccessible TMPDIR" b 3 dir)
+             (pass "newline, unwritable parent and broken TMPDIR do not hang, delete siblings or leak")))))
+
+  ;; The benchmark runs with the real compiler, and from any directory, locale and temporary directory.
+  (def check-live ((c Ctx)) -> bool (!io !fs !fs-ro !exec !try !actors)
+    (let* ((live (fresh c "live")) (spaced (fresh c "a b")) (apostrophe (fresh c "it's")) (plain (fresh c "plain"))
+           (other (work c "elsewhere/bench/web/other.aln")) (out (fresh c "outside")) (copy (work c "copy")))
+      (shell-ok (ctx-dir c) "mkdir -p elsewhere/bench/web; : >elsewhere/bench/web/other.aln; cp \"$1\" copy; ln -s live alias" (list (elf c)))
+      (and
+        (let ((r (sh/exec-in-dir (src c "bench")
+                   (append (run-env c plain) (list (cons "NODE_BIN" "node") (cons "LC_ALL" "en_DK.utf8")))
+                   (list "timeout" "-k" "5" "240" "../build/alien-run" "--no-cache" "--lib-dir" "../lib" "web/bench_w7_wasm.aln"
+                         (work c "alias") "3") "")))
+          (and (expect-report "real compiler, NODE_BIN=node, en_DK.utf8 and symlinked parent" r 3 live)
+               (chk (and (has-text (at r 2) (cat " work=" live "/w7.")) (clean-p plain 40)) "runner ignored its parent")))
+        (expect-report "five runs from /" (run-in c (elf c) "/" plain nil (list plain "5")) 5 plain)
+        (expect-report "checkout root, German locale, space in TMPDIR"
+          (run-in c (elf c) (ctx-home c) spaced (list (cons "LC_ALL" "de_DE.UTF-8") (cons "LANGUAGE" "de")) (list spaced "3"))
+          3 spaced)
+        (expect-report "directory below the root, apostrophe in TMPDIR, relative directory"
+          (run-in c (elf c) (home c "bench/web/deep") apostrophe (list (cons "ALIEN_SCRIPT_PATH" other))
+            (list "../../../../it's" "3")) 3 apostrophe)
+        (expect-report "copy outside of a checkout with a script path"
+          (run-in c copy "/" plain (list (cons "ALIEN_SCRIPT_PATH" (home c "bench/web/bench_w7_wasm.aln"))) (list plain "3"))
+          3 plain)
+        (let ((r (run-in c copy (if (fx= (at (shell out "test -e /bench/web" nil) 0) 0) out "/") out nil (list out "3"))))
+          (chk (and (fx= (at r 0) 1) (has-text (at r 2) "no Alien checkout around") (clean-p out 40))
+               (cat "copy outside of a checkout: " (at r 1) (at r 2))))
+        (pass "3 and 5 live runs, from any directory, locale and TMPDIR, print the known checksums and leave nothing"))))
+
+  ;; Command lines that are refused before any work, with the exit status and the error text.
+  (def check-usage ((c Ctx) (cases (list (pair StrList str)))) -> bool (!io !exec)
+    (or (null cases)
+        (let ((r (run-in c (elf c) (ctx-home c) (ctx-dir c) nil (car (car cases)))))
+          (and (chk (and (fx= (at r 0) 2) (equal (at r 1) "") (has-text (at r 2) (cdr (car cases))))
+                    (cat "arguments '" (string-join (car (car cases)) " ") "': exit " (str (at r 0)) " " (at r 1) (at r 2)))
+               (check-usage c (cdr cases))))))
+
+  ;; Wrong command lines and their errors.
+  (def bad-lines ((c Ctx)) -> (list (pair StrList str))
+    (let ((usage "Usage: build/alien-run --lib-dir lib bench/web/bench_w7_wasm.aln <parent-dir> <3|5>")
+          (no-dir "<parent-dir> must be an existing directory: "))
+      (list (cons nil usage) (cons (list "x") usage) (cons (list "x" "4") usage) (cons (list "x" "3" "3") usage)
+            (cons (list "" "3") usage) (cons (list "--watchdog" "x") usage) (cons (list (work c "none") "3") no-dir)
+            (cons (list (work c "wrong.aln") "3") no-dir))))
+
+  ;; mktemp creates work with mkdir; the watchdog uses mkdirat for jobs. Reproduce an exhausted inode quota.
+  (def- check-no-inodes ((c Ctx) (strace str) (tmp str)) -> bool (!io !fs-ro !exec !try !actors)
+    (let* ((trace (work c "mkdir.trace"))
+           (r (sh/exec-timeout 5 (run-env c tmp)
+                (list strace "-f" "-qq" "-s" "4096" "-e" "trace=mkdirat" "-e" "inject=mkdirat:error=ENOSPC" "-o" trace
+                      (elf c) tmp "3") "")))
+      (chk (and (fx= (at r 0) 1) (has-text (at r 2) "cannot create a scratch directory")
+                (has-text (read-file trace) "/jobs\"") (clean-p tmp 0)) (cat "jobs mkdir failure: " (at r 2)))))
+
+  ;; A run writes nothing to /tmp when TMPDIR is elsewhere.
+  (def check-tmp ((c Ctx)) -> bool (!io !fs !fs-ro !exec !try !actors)
+    (let ((strace (sh/which "strace")) (tmp (fresh c "traced")))
+      (cond
+        ((null strace) (skip "writes to /tmp: strace not found"))
+        ((string-eq-at (ctx-dir c) 0 "/tmp/") (skip "writes to /tmp: this suite's own TMPDIR is there"))
+        (t
+         (let* ((r (sh/exec-in-dir "/" (run-env c tmp)
+                     (list "timeout" "-k" "5" "240" strace "-f" "-qq" "-s" "300" "-e" "trace=%file" "-o" (work c "trace") (elf c)
+                           tmp "3") ""))
+                (g (shell (ctx-dir c)
+                     (cat "grep -c 'samples.bin' trace\ngrep -E '\"/(var/)?tmp[/\"]' trace | grep -E 'O_WRONLY|O_RDWR|O_CREAT|"
+                          "^[0-9]+ +(mkdir|rename|unlink|rmdir|link|symlink|mknod|creat|chmod)' || :") nil)))
+           (and (expect-report "traced run" r 3 tmp)
+                (check-no-inodes c strace tmp)
+                (chk (and (fx= (len (lines-of (at g 1) 0)) 2) (not (equal (at g 1) "0\n")))
+                     (cat "writes to /tmp: " (at g 1) (at g 2)))
+                (pass "a run writes nothing to /tmp when TMPDIR is elsewhere")))))))
+)

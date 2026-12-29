@@ -1,0 +1,139 @@
+;;; tests/web/bench_w7_wasm_mods/bw7_script_js.aln -- Node.js probe programs for bench_w7_wasm.mjs standalone tests.
+
+(module bench_w7_wasm_mods.bw7_script_js
+  (export server-check long-head-check split-head-check)
+
+  ;; Node.js program that starts the JSON server given as an argument, sends requests and checks each answer, then
+  ;; requires that SIGTERM ends it with status 0.
+  (def server-check () -> str
+    (string-join
+      (list "const { spawn } = require('child_process');"
+            "const { once } = require('events');"
+            "const child = spawn(process.execPath, [process.argv[1], 'serve'], { timeout: 20000, killSignal: 'SIGKILL' });"
+            "child.stderr.resume();"
+            "const exited = once(child, 'exit');"
+            "const path = '/aln-rpc/alien.demo.v1.Math/triple', big = (2n ** 60n - 1n) / 3n;"
+            "const bad = (code, message) => JSON.stringify({ code, message });"
+            "const text = 'value must be a decimal string', range = 'triple outside signed 61-bit range';"
+            "const cases = [['{\"value\":\"0\"}', 200, '{\"result\":\"0\"}'],"
+            "  ['{\"value\":\"9007199254740993\"}', 200, '{\"result\":\"27021597764222979\"}'],"
+            "  [`{\"value\":\"${big}\"}`, 200, `{\"result\":\"${big * 3n}\"}`],"
+            "  [`{\"value\":\"${-big}\"}`, 200, `{\"result\":\"${-big * 3n}\"}`],"
+            "  [`{\"value\":\"${big + 1n}\"}`, 400, bad(3, range)], [`{\"value\":\"${-big - 1n}\"}`, 400, bad(3, range)],"
+            "  [`{\"value\":\"${2n ** 64n}\"}`, 400, bad(3, range)], ['{\"value\":7}', 400, bad(3, text)],"
+            "  ['{\"value\":\"0x1\"}', 400, bad(3, text)], ['{\"value\":\"\"}', 400, bad(3, text)],"
+            "  ['{\"value\":[\"1\"]}', 400, bad(3, text)], ['null', 400, bad(3, text)], ['[]', 400, bad(3, text)],"
+            "  ['{', 400, bad(3, 'invalid JSON')], ['', 400, bad(3, 'invalid JSON')],"
+            "  [' '.repeat(1048577), 413, bad(8, 'body too large')]];"
+            "async function check() {"
+            "  const [data] = await Promise.race([once(child.stdout, 'data'), exited]);"
+            "  const url = `http://127.0.0.1:${/^READY ([0-9]+)\\n$/.exec(data)[1]}`;"
+            "  for (const [body, status, want] of cases) {"
+            "    const r = await fetch(url + path, { method: 'POST', body }), got = await r.text();"
+            "    if (r.status !== status || got !== want) throw new Error(`${body.slice(0, 60)}: ${r.status} ${got}`);"
+            "  }"
+            "  const statuses = [(await fetch(url + path)).status, (await fetch(url, { method: 'POST' })).status];"
+            "  if (statuses.join() !== '404,404') throw new Error(`other requests: ${statuses}`);"
+            "}"
+            "(async () => {"
+            "  try { await check(); child.kill('SIGTERM'); await exited; }"
+            "  finally { child.kill('SIGKILL'); await exited; }"
+            "  const [code, signal] = await exited;"
+            "  console.log(`${cases.length} answers, exit ${code} ${signal}`);"
+            "})().catch((e) => { console.error(e); process.exitCode = 1; });")
+      "\n"))
+
+  ;; Node.js program that answers the client given as an argument with a valid head just below 64 KiB. Content-Type holds
+  ;; one long run of blanks, which is inside the field and then, after the split at ';', at the end of the type.
+  ;; Content-Length has blanks around it. All 48 requests must be answered quickly: with a quadratic trim one head alone
+  ;; took over two seconds.
+  (def long-head-check () -> str
+    (string-join
+      (list "const { spawn } = require('child_process'), fs = require('fs'), [script, dir] = process.argv.slice(1);"
+            "const reply = (body) => {"
+            "  const first = 'HTTP/1.1 200 OK\\r\\nContent-Type: \\t application/json';"
+            "  const last = `;v=1 \\t\\r\\nContent-Length:\\t ${body.length} \\t`;"
+            "  const head = first + ' \\t'.repeat(40000).slice(0, 65535 - first.length - last.length) + last;"
+            "  if (head.length !== 65535) throw new Error(`head has ${head.length} bytes`);"
+            "  return `${head}\\r\\n\\r\\n${body}`;"
+            "};"
+            "let seen = 0;"
+            "const server = require('net').createServer((sock) => {"
+            "  let text = '';"
+            "  sock.on('error', () => {});"
+            "  sock.on('data', (chunk) => {"
+            "    const call = /\\r\\n\\r\\n\\{\"value\":\"(-?[0-9]+)\"\\}$/.exec(text += chunk);"
+            "    if (!call) return;"
+            "    text = '';"
+            "    seen++;"
+            "    sock.write(reply(JSON.stringify({ result: (BigInt(call[1]) * 3n).toString() })));"
+            "  });"
+            "});"
+            "server.listen(0, '127.0.0.1', () => {"
+            "  const child = spawn(process.execPath, [script, 'drive', dir],"
+            "    { stdio: ['pipe', 'pipe', 'inherit'], timeout: 20000, killSignal: 'SIGKILL' });"
+            "  let out = '';"
+            "  child.stdout.on('data', (chunk) => { out += chunk; });"
+            "  child.stdin.end(JSON.stringify({ arm: 'json', port: server.address().port, schema: '1', warmup: 16 }) + '\\n');"
+            "  child.on('close', (code, signal) => {"
+            "    server.close();"
+            "    const ms = out.endsWith('\\nDONE\\n') ? fs.readFileSync(`${dir}/samples.bin`).readDoubleLE(0) : NaN;"
+            "    console.log(`${seen} answers, exit ${code} ${signal}, ${ms < 2000 ? 'fast' : `slow: ${ms} ms`}`);"
+            "  });"
+            "});")
+      "\n"))
+
+  ;; Node.js program that answers the client given as an argument with heads of 65,535 to 65,537 bytes. The first write ends
+  ;; after 0 to 4 bytes of the blank line that ends the head. The rest follows after a pause, so the client sees the head
+  ;; alone first. Heads up to 64 KiB must be accepted at every split. For a longer head, and for one without any CR, the
+  ;; rest never comes: the client must refuse the first write at once, not wait for more bytes or for its deadline.
+  (def split-head-check () -> str
+    (string-join
+      (list "const { spawn } = require('child_process'), [script, dir] = process.argv.slice(1), LIMIT = 65536;"
+            "const answer = (size, split, body) => {"
+            "  if (split < 0) return ['x'.repeat(size), ''];"
+            "  const fields = `HTTP/1.1 200 OK\\r\\nContent-Type: application/json\\r\\nContent-Length: ${body.length}\\r\\nX-Pad: `;"
+            "  const text = `${fields.padEnd(size, 'a')}\\r\\n\\r\\n${body}`;"
+            "  if (text.indexOf('\\r\\n\\r\\n') !== size) throw new Error('wrong head size');"
+            "  return [text.slice(0, size + split), text.slice(size + split)];"
+            "};"
+            "const run = (size, split) => new Promise((resolve) => {"
+            "  let seen = 0, out = '', err = '';"
+            "  const server = require('net').createServer((sock) => {"
+            "    let text = '';"
+            "    sock.setNoDelay(true);"
+            "    sock.on('error', () => {});"
+            "    sock.on('data', (chunk) => {"
+            "      const call = /\\r\\n\\r\\n\\{\"value\":\"(-?[0-9]+)\"\\}$/.exec(text += chunk);"
+            "      if (!call) return;"
+            "      text = '';"
+            "      seen++;"
+            "      const [first, rest] = answer(size, split, JSON.stringify({ result: (BigInt(call[1]) * 3n).toString() }));"
+            "      sock.write(first);"
+            "      if (size <= LIMIT) setTimeout(() => sock.write(rest), 50);"
+            "    });"
+            "  });"
+            "  server.listen(0, '127.0.0.1', () => {"
+            "    const child = spawn(process.execPath, [script, 'drive', dir], { timeout: 8000, killSignal: 'SIGKILL' });"
+            "    child.stdout.on('data', (chunk) => { out += chunk; });"
+            "    child.stderr.on('data', (chunk) => { err += chunk; });"
+            "    child.stdin.end(JSON.stringify({ arm: 'json', port: server.address().port, schema: '1', warmup: 16 }) + '\\n');"
+            "    child.on('close', (code, signal) => {"
+            "      server.close();"
+            "      const refused = err.includes('[FAIL] JSON baseline response header exceeds 64 KiB');"
+            "      const ok = size <= LIMIT ? code === 0 && seen === 48 && out.endsWith('\\nDONE\\n')"
+            "        : code === 1 && refused && !out.includes('DONE');"
+            "      resolve(ok ? '' : `${size} bytes, split ${split}: ${seen} calls, exit ${code} ${signal}${refused ? ', refused' : ''}`);"
+            "    });"
+            "  });"
+            "});"
+            "(async () => {"
+            "  const bad = [];"
+            "  let cases = 0;"
+            "  for (const size of [LIMIT - 1, LIMIT, LIMIT + 1]) {"
+            "    for (let split = size > LIMIT ? -1 : 0; split <= 4; split++, cases++) bad.push(await run(size, split));"
+            "  }"
+            "  console.log([`${cases} cases`, ...bad.filter(Boolean)].join('; '));"
+            "})();")
+      "\n"))
+)

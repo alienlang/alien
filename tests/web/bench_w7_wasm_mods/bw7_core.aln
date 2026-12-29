@@ -1,0 +1,102 @@
+;;; tests/web/bench_w7_wasm_mods/bw7_core.aln -- Shared types, helpers and binary packers for bench_w7_wasm_test.
+
+(module bench_w7_wasm_mods.bw7_core
+  (export StrList Out EnvPairs Edits Ctx make-ctx ctx-root ctx-node ctx-dir ctx-home chk pass skip has-text edited lines-of same-lines src work home node-eval shell shell-ok write-script triples packed copies need)
+
+  (import result :as res)
+  (import sh :as sh)
+
+  (type StrList (list str))
+
+  ;; Exit status, stdout and stderr.
+  (type Out (tuple i64 str str))
+
+  ;; Environment changes for a child: a value, or nil to unset.
+  (type EnvPairs (list (pair str (? str))))
+
+  ;; Texts to replace in a program: old and new.
+  (type Edits (list (pair str str)))
+
+  ;; Checkout, Node.js program, private work directory and stand-in checkout.
+  (struct Ctx (root str) (node str) (dir str) (home str))
+
+  ;; Report a failed condition and return it.
+  (def chk ((ok bool) (msg str)) -> bool !io
+    (if ok t (progn (print-err (cat "[FAIL] bench_w7_wasm_test: " msg)) nil)))
+
+  ;; Print a passing line.
+  (def pass ((msg str)) -> bool !io (progn (print (cat "[PASS] bench_w7_wasm_test: " msg)) t))
+
+  ;; Print a skipped check.
+  (def skip ((msg str)) -> bool !io (progn (print (cat "[SKIP] bench_w7_wasm_test: " msg)) t))
+
+  ;; True when s contains needle.
+  (def has-text ((s str) (needle str)) -> bool (fx>= (string-find s needle 0) 0))
+
+  ;; Replace the only occurrence of each old text in s.
+  (def edited ((s str) (edits Edits)) -> str
+    (if (null edits)
+      s
+      (let* ((old (car (car edits))) (hit (string-find s old 0)) (after (fx+ hit (len old))))
+        (if (or (fx< hit 0) (fx>= (string-find s old after) 0))
+          (error (cat "program must hold this text once: " old))
+          (edited (cat (sub s 0 hit) (cdr (car edits)) (sub s after (len s))) (cdr edits))))))
+
+  ;; Lines of text, empty ones included.
+  (def lines-of ((text str) (pos i64)) -> StrList
+    (let ((end (string-find text "\n" pos)))
+      (if (fx< end 0) (list (sub text pos (len text))) (cons (sub text pos end) (lines-of text (fx+ end 1))))))
+
+  ;; First line in which two lists differ, numbered from n, or nil.
+  (def- difference ((xs StrList) (ys StrList) (n i64)) -> (? str)
+    (cond
+      ((and (null xs) (null ys)) nil)
+      ((and (not (null xs)) (not (null ys)) (equal (car xs) (car ys))) (difference (cdr xs) (cdr ys) (fx+ n 1)))
+      (t (cat "line " (str n) " is '" (if (null xs) "" (car xs)) "', want '" (if (null ys) "" (car ys)) "'"))))
+
+  ;; Require equal texts. A failure names the first line that differs.
+  (def same-lines ((label str) (got str) (want str)) -> bool !io
+    (let ((wrong (difference (lines-of got 0) (lines-of want 0) 1)))
+      (chk (null wrong) (cat label ": " (or wrong "")))))
+
+  ;; Path of a file in the checkout.
+  (def src ((c Ctx) (name str)) -> str (cat (ctx-root c) "/" name))
+
+  ;; Path of a file in the work directory.
+  (def work ((c Ctx) (name str)) -> str (cat (ctx-dir c) "/" name))
+
+  ;; Path of a file in the stand-in checkout.
+  (def home ((c Ctx) (name str)) -> str (cat (ctx-home c) "/" name))
+
+  ;; Run a Node.js program text for at most a minute.
+  (def node-eval ((c Ctx) (program str) (args StrList)) -> Out (!fs-ro !exec)
+    (sh/exec-timeout 60 nil (append (list (ctx-node c) "-e" program) args) ""))
+
+  ;; Run shell commands in a directory, with $1 and later taken from args.
+  (def shell ((dir str) (script str) (args StrList)) -> Out !exec
+    (sh/exec-in-dir dir nil (append (list "sh" "-ec" script "sh") args) ""))
+
+  ;; Shell commands that must succeed.
+  (def shell-ok ((dir str) (script str) (args StrList)) -> bool !exec
+    (let ((r (shell dir script args))) (or (fx= (at r 0) 0) (error (cat "setup failed: " script "\n" (at r 2))))))
+
+  ;; Write an executable shell script.
+  (def write-script ((path str) (body str)) -> bool (!fs !exec)
+    (progn (write-file path (cat "#!/bin/sh\n" body "\n")) (or (sh/chmod 493 path) (error (cat "chmod " path)))))
+
+  ;; Three times each number.
+  (def triples ((xs (list i64))) -> (list i64) (if (null xs) nil (cons (fx* 3 (car xs)) (triples (cdr xs)))))
+
+  ;; Little-endian words after sb: doubles, then integers.
+  (def packed ((xs (list f64)) (ys (list int)) (sb !strbuf)) -> str
+    (cond
+      ((not (null xs)) (packed (cdr xs) ys (strbuf-push-f64! sb (car xs))))
+      ((not (null ys)) (packed nil (cdr ys) (strbuf-push-u64! sb (car ys))))
+      (t (strbuf-to-str sb))))
+
+  ;; n copies of x before xs.
+  (def copies ((n i64) (x f64) (xs (list f64))) -> (list f64) (if (fx= n 0) xs (copies (fx- n 1) x (cons x xs))))
+
+  ;; Unwrap a checked value or raise its error.
+  (def (need a) ((r (res/Result a str))) -> a (match r ((res/Ok v) v) ((res/Err e) (error e))))
+)
