@@ -4,6 +4,12 @@
 ;;; degraded read-only quarantine, atomic action-30 reserve recomputation, root release before may_unmap,
 ;;; and published point reads before a checkpoint view, after opening it, and after WAL replay.
 ;;; Pure (--caps none --strict-types); runs natively AND on wasm32-wasi. Returns 0 on pass, else failing group #.
+(import db_mobile.validate :as val)
+(import db_mobile.segment :as sg)
+(import db_mobile.admit :as ad)
+(import db_mobile.verified_view :as vv)
+(import db_mobile.row_seg_view :as rsv)
+(import step_cases.adms_v2_kit :only (must-ok open-lazy-row fp32 rep-str mk-table mk-adms-v2-seg))
 (import step_cases.adms_v2_envelope_cases :only (g1-envelope-and-caps g2-verified-view-and-forked-cache
     g3-multiblock-and-schema-and-sweep))
 (import step_cases.adms_v2_pk_order_cases :only (g4-lazy-p5-pivot-bisect g9-swapped-pk-fail-closed

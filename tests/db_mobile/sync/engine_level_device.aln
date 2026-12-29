@@ -18,7 +18,7 @@
   (import sync_fixtures :as f)
   (export Dev make-dev dev-fs dev-cs dev-prof dev-n Reply reply-cs DB ED FREE num with-fs with-cs after bump salt
           log-name file put-file drop-files all-files ok r-int r-str cst eng rep newest man ckpt open commit row
-          put-row del-row join index hits local tables new-dev core-dev local-dev synced indexed local-indexed
+          put-row del-row join index hits table local tables new-dev core-dev local-dev synced indexed local-indexed
           tables-text state-of zeros)
 
   ;; ---------------------------------------------------------------------------
@@ -191,7 +191,7 @@
         (match (vec-ref (reply-xs r) 2) ((pr/MvList v) (vec-len v)) (_ (error "hits"))))))
 
   ;; Table with columns id and one text; synced tables 1 (cells) and 2 (whole rows), and local table 5.
-  (def- table ((tid i64) (gran val/SyncGran)) -> val/MobileTable (f/not-null-table tid gran (list 'str) 256))
+  (def table ((tid i64) (gran val/SyncGran)) -> val/MobileTable (f/not-null-table tid gran (list 'str) 256))
   (def local ((tid i64)) -> val/MobileTable (table tid (val/SyncLocal)))
   (def tables () -> (list val/MobileTable) (list (table 1 (val/SyncCell)) (table 2 (val/SyncRow)) (local 5)))
 
