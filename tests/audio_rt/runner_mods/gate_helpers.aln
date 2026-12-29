@@ -2,7 +2,7 @@
   (import sh :as sh)
   (import str :as s)
   (import audio_rt.cert :as cert)
-  (import runner_mods.gate_common :only (verify-copy-as gate-fail replace-once rejected-file-for lean-exit1-p))
+  (import runner_mods.gate_common :only (verify-copy-as gate-fail replace-once rejected-file-for lean-exit1-p unhex))
   (export gate-helpers-lean extract-voice-alloc gate-helpers-fresh)
 
   ;; Verify bench/verify/audio_rt/AdspHelpers.lean on a private snapshot with negative tests (injected sorry,
@@ -88,8 +88,8 @@
        (let* ((edit-ext (replace-once helpers "def audio_rt_voice_alloc_va_word32_int"
                                       "def audio_rt_voice_alloc_va_word32_int_edit"))
               (weak-uniq (replace-once helpers "UniqueActive notes' := by" "True := by"))
-              (weak-bnd (replace-once helpers "0 ≤ steps ∧ steps ≤ 3 * n) := by" "True) := by"))
-              (redef-ua (replace-once helpers "0 ≤ xs[i]! → xs[i]! = xs[j]! → i = j" "True"))
+              (weak-bnd (replace-once helpers (cat "0 " (unhex "E289A4") " steps " (unhex "E288A7") " steps " (unhex "E289A4") " 3 * n) := by") "True) := by"))
+              (redef-ua (replace-once helpers (cat "0 " (unhex "E289A4") " xs[i]! " (unhex "E28692") " xs[i]! = xs[j]! " (unhex "E28692") " i = j") "True"))
               (decoy (replace-once helpers "theorem voice_alloc_unique "
                                    "-- theorem voice_alloc_unique \ntheorem voice_alloc_unique_renamed "))
               (extra-imp (replace-once helpers "\nnamespace AdspHelpers\n\nopen AlienPrelude"

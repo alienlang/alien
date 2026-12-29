@@ -24,6 +24,7 @@
     (loops/test-cascade-iexpr-simplify)
     (loops/test-hoist-cse-and-safe-opts)
     (loops/test-xf-safe-out-exclusion)
+    (loops/test-tail-refusal)
     (regs/test-a64-linear-passes)
     (regs/test-x64-linear-passes)
     (regs/test-x64-gowners-soundness)

@@ -4,7 +4,11 @@
 ;;;          [--fast | --full] [--lean-only] [--require-lean]
 ;;; Suites: the manifest below lists every *_test.aln under tests/audio_rt/ (an unlisted or missing suite fails the run).
 ;;; A pure suite runs its `main` with --caps none --strict-types -O2 and must print exactly 0; each runs in its own
-;;; temporary directory, in parallel. Child [SKIP] lines are kept, and a run with skips is PASSED-WITH-SKIPS.
+;;; temporary directory, in parallel under a trap wrapper around plain `timeout`, so a hanging suite and any
+;;; grandchild still in its process group get TERM on timeout expiry (sends TERM to the group; KILL follows only
+;;; while the suite itself is still running), and interrupting the runner's process group kills the running suites
+;;; with it instead of orphaning them (only signals sent to the runner process alone do not reach the wrapper).
+;;; Child [SKIP] lines are kept, and a run with skips is PASSED-WITH-SKIPS.
 ;;; Lean gate (section 6.4): the model must follow the source rules, declare every required theorem, and match the
 ;;; frozen statement contract AdspContract.txt, and AdspCertificates.lean must equal its audio_rt.cert rendering byte
 ;;; for byte (weakened, deleted, redefined, and comment-hidden model copies must be rejected); with `lean` (exact 4.36.0;
@@ -53,12 +57,14 @@
         "dsp/vad_parity_test.aln" "dsp/ns_parity_test.aln" "dsp/voice2_parity_test.aln" "dsp/rnn_vad_parity_test.aln"
         "dsp/rnnoise_parity_test.aln" "compiler/fuzz_ir_test.aln"))
 
-;; The slowest suites in CI, longest first: linux_rt_test hit its 300s limit when it ran its steps one at a time, and the
-;; others took about 188s, 136s and 126s on 4-vCPU runners. They launch ahead of every other suite, so the `--jobs` pool
-;; fills with the long jobs first and the tail stays short. Scheduling never drops or repeats a suite; the manifest
-;; checks below still require every *_test.aln to appear exactly here.
+;; The slowest suites first, longest processing time first within the measured head: linux_rt_test hit its 300s limit when
+;; it ran its steps one at a time. The rest lead with the CI figurehead suites (plugin/duplex shims, oracles, shims,
+;; opus, leaf, cert) and follow with the slowest wall times measured in a --jobs 4 run at this base (rnnoise 62s,
+;; bench_wasm 44s, then the parity and studio suites). They launch ahead of every other suite, so the `--jobs` pool
+;; fills with the long jobs first and the tail stays short. Scheduling never drops or repeats a suite (every entry here
+;; is one of the effect suites below); the manifest checks still require every *_test.aln to appear exactly here.
 (def- front-suites () -> (list str)
-  (list "linux_rt_test.aln" "bench_wasm_runner_test.aln" "dsp/rnnoise_test.aln" "compiler/c11_oracle_test.aln"))
+  (list "linux_rt_test.aln" "plugin_shim_test.aln" "duplex_shim_test.aln" "compiler/c11_oracle_test.aln" "native_shim_test.aln" "opus_test.aln" "native_leaf_s_test.aln" "compiler/x64_oracle_test.aln" "platform_cert_test.aln" "dsp/rnnoise_test.aln" "bench_wasm_runner_test.aln" "dsp/voice2_parity_test.aln" "dsp/rnn_vad_parity_test.aln" "studio/spatial_studio_test.aln" "dsp/ns_parity_test.aln" "studio/synth_p3_test.aln" "apple/coreaudio_core_leaf_s_test.aln" "android/aaudio_core_leaf_s_test.aln" "apple/auv3_render_leaf_s_test.aln" "dsp/vad_parity_test.aln" "dsp/opus_parity_test.aln" "studio/studio_test.aln" "studio/cross_pillar_test.aln"))
 
 ;; xs without any of the names in drop, preserving order.
 (def- without ((xs (list str)) (drop (list str))) -> (list str)
@@ -107,8 +113,32 @@
         "apple/coreaudio_duplex_leaf_s_test.aln" "apple/a64_smoke_leaf_s_test.aln"
         "apple/auv3_objc_leaf_s_test.aln"))
 
-;; Build one suite job in its own directory (cwd and TMPDIR), or nil when the directory cannot be made.
-(def- make-job ((root str) (tmp str) (path-env str) (home str) (jobs i64) (idx i64) (name str)) -> (? art-job) (!fs !fs-ro)
+;; Tiny POSIX `sh -c` wrapper around plain `timeout` (positional args: timeout-bin, secs, suite argv). It runs
+;; `timeout -k 2 -- <secs> <suite>` in the background in its own process group and stops `timeout` with `TERM` when a
+;; group `HUP`, `INT`, or `TERM` reaches the wrapper, recording the `128 + signum` status (`HUP -> 129`, `INT -> 130`,
+;; `TERM -> 143`) it reports. Forwarding `TERM` also for `INT` matters because the suite's backgrounded children start
+;; with `SIGINT` ignored, so an `INT` forwarded as-is would not stop them. It guarantees `timeout` sends TERM to the
+;; group on expiry, and KILL follows only while the suite itself is still running; it does not kill a grandchild that
+;; moved into a new process group (for example by calling `setsid`) and it does not see signals sent to the runner
+;; process alone (only signals sent to the runner's process group arrive). The first stop signal wins: `stop` ignores
+;; further `HUP`/`INT`/`TERM`, forwards `TERM` once, and `wait` runs undisturbed until `timeout` has exited. Double
+;; quotes are shell quoting built into the Alien string.
+(def- suite-wrapper () -> str
+  (cat "p=\"\"; sig=\"\"; stop() { trap '' HUP INT TERM; sig=$1; "
+       "if [ -n \"$p\" ]; then kill -TERM \"$p\" 2>/dev/null; fi; }; "
+       "trap 'stop 129' HUP; trap 'stop 130' INT; trap 'stop 143' TERM; "
+       "to=$1; secs=$2; shift 2; \"$to\" -k 2 -- \"$secs\" \"$@\" & p=$!; "
+       "if [ -n \"$sig\" ]; then kill -TERM \"$p\" 2>/dev/null; fi; "
+       "wait \"$p\"; rc=$?; if [ -n \"$sig\" ]; then wait \"$p\" 2>/dev/null || true; exit \"$sig\"; fi; exit \"$rc\""))
+
+;; Build one suite job in its own directory (cwd and TMPDIR), or nil when the directory cannot be made. The suite runs
+;; under a tiny `sh -c` trap wrapper (see suite-wrapper) around plain `timeout -k 2 -- 300` (timeout-secs nil, no second
+;; runner-side timer), so the 300s limit is enforced exactly once and a hang still exits 124. Plain `timeout` puts the
+;; suite in its own process group and sends TERM to the group on expiry, KILL following only while the suite itself is
+;; still running, so an ordinary grandchild still in the group holding stdout cannot keep the runner waiting. The
+;; wrapper runs in the runner's process group and stops `timeout` with `TERM` on group `HUP`, `INT`, or `TERM`; a
+;; grandchild that left that group survives, and a signal sent to the runner process alone never reaches the wrapper.
+(def- make-job ((root str) (tmp str) (path-env str) (home str) (jobs i64) (idx i64) (name str) (tbin str)) -> (? art-job) (!fs !fs-ro)
   (let* ((dir (sh/path-join tmp (str idx)))
          (eff (not (null (member name (effect-suites)))))
          (cli (not (null (member name (cli-suites)))))
@@ -119,18 +149,19 @@
          (base-cmd (if cli
                      (append (list (sh/path-join root "build/alien-run") "--no-cache") (append libs (list fpath)))
                      (append (cons (sh/path-join root "build/alien") libs) (list "--file" fpath "--run" "main" "-O2"))))
-         (cmd (if (or eff cli) base-cmd (append base-cmd (list "--caps" "none" "--strict-types"))))
+         (tcmd (append (list "/bin/sh" "-c" (suite-wrapper) "_" tbin "300")
+                       (if (or eff cli) base-cmd (append base-cmd (list "--caps" "none" "--strict-types")))))
          (env (list (cons "PATH" path-env) (cons "TMPDIR" dir) (cons "HOME" home)
                     (cons "ALIEN_AUDIO_RT_ROOT" root) (cons "ALIEN_AUDIO_RT_JOBS" (str jobs)))))
-    (if (not (sh/mkdir-p dir)) nil (vec name cmd env dir 300))))
+    (if (not (sh/mkdir-p dir)) nil (vec name tcmd env dir nil))))
 
 ;; Build the jobs for the selected suites, or nil when a job directory cannot be made.
-(def- build-jobs ((root str) (tmp str) (path-env str) (home str) (jobs i64) (idx i64) (names (list str)) (acc (list art-job)))
+(def- build-jobs ((root str) (tmp str) (path-env str) (home str) (jobs i64) (idx i64) (names (list str)) (tbin str) (acc (list art-job)))
     -> (? (list art-job)) (!fs !fs-ro)
   (if (null names)
     (reverse acc)
-    (let ((job (make-job root tmp path-env home jobs idx (car names))))
-      (if (null job) nil (build-jobs root tmp path-env home jobs (fx+ idx 1) (cdr names) (cons job acc))))))
+    (let ((job (make-job root tmp path-env home jobs idx (car names) tbin)))
+      (if (null job) nil (build-jobs root tmp path-env home jobs (fx+ idx 1) (cdr names) tbin (cons job acc))))))
 
 ;; Return the last non-empty trimmed line of the lines, or "".
 (def- last-nonempty-line ((lines (list str)) (last str)) -> str
@@ -206,9 +237,11 @@
              (path-env (cat (sh/path-join root "build") ":" (or (sh/getenv "PATH") "/usr/bin:/bin")))
              (home (or (sh/getenv "HOME") ""))
              (names (select (suites) filt fast-only nil))
-             (job-list (if (null names) nil (build-jobs root tmp path-env home jobs 0 names nil))))
+             (tbin (sh/find-timeout))
+             (job-list (if (or (null names) (null tbin)) nil (build-jobs root tmp path-env home jobs 0 names tbin nil))))
         (cond
           ((null names) (progn (print-err "[FAIL] audio_rt: no suite matches the filter (use --lean-only for the gate alone)") (vec 0 1 0)))
+          ((null tbin) (progn (print-err "[FAIL] audio_rt: timeout not found (refusing to run without a time limit)") (vec 0 1 0)))
           ((null job-list) (progn (print-err "[FAIL] audio_rt: cannot create a job directory") (vec 0 1 0)))
           (t (report (sh/run-parallel jobs job-list) 0 0 0)))))))
 

@@ -9,7 +9,7 @@
   (import opt_p21.loop_transforms_nonnan :as nonnan)
   (import opt_p21.loop_transforms_hoist :as hoist)
   (export test-positives test-neg-biased-seed test-neg-intervening-sset test-neg-outer-carry
-          test-neg-sibling-sfor test-neg-overlap test-neg-kstate-promo test-neg-shadowing
+          test-neg-sibling-sfor test-neg-overlap test-neg-kstate-promo test-neg-shadowing test-tail-refusal
           test-a64-sfi-spill-and-large-n test-cascade-positives test-cascade-negatives
           test-exchange-state test-nonnan-and-delay-promo test-cascade-iexpr-simplify
           test-hoist-cse-and-safe-opts test-xf-safe-out-exclusion)
@@ -30,6 +30,8 @@
   (def test-neg-kstate-promo () -> i64 (inter/test-neg-kstate-promo))
   ;; Forwards test-neg-shadowing to the interchange topic.
   (def test-neg-shadowing () -> i64 (inter/test-neg-shadowing))
+  ;; Forwards test-tail-refusal to the interchange topic.
+  (def test-tail-refusal () -> i64 (inter/test-tail-refusal))
   ;; Forwards test-a64-sfi-spill-and-large-n to the AArch64 topic.
   (def test-a64-sfi-spill-and-large-n () -> i64 (a64/test-a64-sfi-spill-and-large-n))
   ;; Forwards test-cascade-positives to the cascade topic.

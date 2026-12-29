@@ -1,7 +1,7 @@
 (module runner_mods.gate_common
   (import sh :as sh)
   (import str :as s)
-  (export exact-lean-4360-p verify-copy-as verify-copy gate-fail replace-once rejected-file-for rejected-for lean-exit1-p gen-check-ok read-opt)
+  (export exact-lean-4360-p verify-copy-as verify-copy gate-fail replace-once rejected-file-for rejected-for lean-exit1-p gen-check-ok read-opt unhex)
 
   ;; True iff Lean --version output declares exactly version 4.36.0.
   (def exact-lean-4360-p ((out str)) -> bool
@@ -33,6 +33,23 @@
   (def replace-once ((text str) (old str) (new str)) -> str
     (let ((i (string-find text old 0)))
       (if (fx< i 0) "" (cat (sub text 0 i) new (sub text (fx+ i (len old)) (len text))))))
+
+  ;; True when every byte of hx[i..n) is an ASCII hex digit (0-9, a-f, A-F).
+  (def- hex-digits-ok-p ((hx str) (i i64) (n i64)) -> bool
+    (or (fx>= i n)
+        (let ((b (byte hx i)))
+          (and (or (and (fx>= b 48) (fx<= b 57))
+                   (and (fx>= b 97) (fx<= b 102))
+                   (and (fx>= b 65) (fx<= b 70)))
+               (hex-digits-ok-p hx (fx+ i 1) n)))))
+
+  ;; Decode ASCII hex (for example "CEB1") to the bytes it spells. Validates even length and every hex digit and
+  ;; fails loudly (error) otherwise, so a damaged anchor aborts the gate instead of silently matching a wrong
+  ;; statement (some damaged anchors would otherwise still be found and still be rejected for other reasons).
+  (def unhex ((hx str)) -> str
+    (if (and (fx= (fxand (len hx) 1) 0) (hex-digits-ok-p hx 0 (len hx)))
+      (or (s/hex-to-bytes hx) "")
+      (error (cat "unhex: damaged hex anchor \"" hx "\" (even length 0-9a-fA-F required)"))))
 
   ;; True when run_verify rejected a copy of fname for the expected reason.
   (def rejected-file-for ((r (list str)) (fname str) (why str)) -> bool

@@ -1,7 +1,7 @@
 (module runner_mods.gate_model
   (import str :as s)
   (import audio_rt.cert :as cert)
-  (import runner_mods.gate_common :only (gate-fail replace-once))
+  (import runner_mods.gate_common :only (gate-fail replace-once unhex))
   (export gate-fresh)
 
   ;; True when a model copy is rejected by the model checks: a source-rule violation, a missing required theorem,
@@ -44,7 +44,7 @@
     (let* ((weak (replace-once model "  congr 2\n  omega\n\n/-- The protocol state"
                                "  congr 2\n  omega theorem ring_protocol : True := trivial\n\n/-- The protocol state"))
            (i (string-find weak "/-- `ring_protocol`:" 0))
-           (j (string-find weak "theorem ring_protocol {α : Type} :" 0))
+           (j (string-find weak (cat "theorem ring_protocol {" (unhex "CEB1") " : Type} :") 0))
            (e (if (fx< j 0) -1 (string-find weak ":= by\n" j)))
            (k (string-find weak "theorem occ_refines " 0)))
       (if (or (equal weak "") (fx< i 0) (fx< j i) (fx< e j) (fx< k e))
@@ -60,7 +60,7 @@
   ;; hiding `sorry`), an Init-only `assert_not_exists` command, and a one-byte edit must each be rejected or seen as
   ;; stale.
   (def- gate-negatives ((model str) (contract str)) -> bool !io
-    (let* ((weak (replace-once model "Valid ((window G P a.start).map rec) a.size ∧" ""))
+    (let* ((weak (replace-once model (cat "Valid ((window G P a.start).map rec) a.size " (unhex "E288A7")) ""))
            (recupd (replace-once model "contents { r with mem := writes r.N r.mem r.P xs } = contents r"
                                  "contents { r with mem := r.mem } = contents r"))
            (gone (replace-once model "theorem drain_exact " "theorem drain_exact_gone "))
@@ -86,7 +86,7 @@
            (initcmd (replace-once model "  exact bmod_of_inR x h\n"
                                   "  exact bmod_of_inR x h assert_not_exists NonExistentFoo\n"))
            (subhide (replace-once model "  exact bmod_of_inR x h\n"
-                                  "  have _hs : Type := { z : Int //-z = 0 }\n  exact bmod_of_inR x h\ninstance hiddenInst : Inhabited Nat := ⟨7⟩\n-- -/\n"))
+                                  (cat "  have _hs : Type := { z : Int //-z = 0 }\n  exact bmod_of_inR x h\ninstance hiddenInst : Inhabited Nat := " (unhex "E29FA8") "7" (unhex "E29FA9") "\n-- -/\n")))
            (bindhide (replace-once model "  exact bmod_of_inR x h\n"
                                    "  exact bmod_of_inR x h <-- sorry\n"))
            (let-a "namespace AdspCertificates\ntheorem t_let : let x := 0; x = 0 := rfl\nend AdspCertificates\n")
