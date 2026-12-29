@@ -458,8 +458,9 @@
          (error (cat "xa-obj-coff-emit: --lib global cannot be written in .drectve: " (str nm))))
         (t (xa-obj-coff-drectve-loop (cdr globals)
              (cons (cat " -export:\"" (cat nm (cat "\"" (if (or (eq sec 'text) (equal sec "text")) "" ",data")))) acc)))))))
-;; Append the `.drectve` section record of a `--lib` bundle after every DWARF and leaf metadata section, so the
-;; section symbol indices those sections use do not move. PE/COFF has no default DLL export rule, so without
+;; Append the `.drectve` section record of a `--lib` bundle after every DWARF section and before the leaf metadata
+;; section, so the DWARF section symbol indices those sections use do not move and `.alienlf` stays the last
+;; section. PE/COFF has no default DLL export rule, so without
 ;; these directives `link.exe /DLL` and `lld-link /DLL` export nothing, while an executable link simply records
 ;; the same symbols as exports of the program. The bundle's globals already hold exactly the library surface:
 ;; the prefixed lifecycle entries, `alien_otel_after_fork` under `--otel`, and each `export-c` symbol, because
@@ -470,9 +471,11 @@
     (let ((s (xa-obj-coff-drectve-loop (xa-obj-b-globals bundle) nil)))
       (if (fx= (len s) 0) dsecs (xa-append-fast dsecs (list (list ".drectve" s (map) nil 1051136)))))))
 ;; Emit a complete PE/COFF AMD64 .obj flat binary string from an already-pruned/split x86-64 ObjBundle, read-only
-;; `.rdata` payload `ro-str`, and optional DWARF 4 section list `dsecs`.
+;; `.rdata` payload `ro-str`, and optional DWARF 4 section list `dsecs0`. The `.drectve` directives of a `--lib`
+;; bundle come after the DWARF sections and the `.alienlf` leaf metadata section is appended last of all, so the
+;; Section 6.3 layout invariant (`.alienlf` is the last COFF section) holds with or without `-g` and `--lib`.
 (def- xa-obj-coff-emit-with-dsecs (bundle ro-str dsecs0)
-  (let* ((dsecs (xa-obj-coff-lib-dsecs bundle dsecs0))
+  (let* ((dsecs (xa-obj-leaf-coff-dsecs bundle (xa-obj-coff-lib-dsecs bundle dsecs0)))
          (text-str (xa-obj-elf-payload-str (xa-obj-b-text bundle)))
          (text-sz (len text-str))
          (ro-sz (len ro-str))
@@ -599,7 +602,7 @@
 ;; Emit a complete PE/COFF AMD64 .obj flat binary string from an x86-64 ObjBundle (with optional 16th unwind field).
 (def xa-obj-coff-emit (bundle0)
   (let ((rsp (xa-obj-split-rodata-bundle (xa-obj-prune-bss-bundle bundle0))))
-    (xa-obj-coff-emit-with-dsecs (cdr rsp) (car rsp) (xa-obj-leaf-coff-dsecs (cdr rsp) nil))))
+    (xa-obj-coff-emit-with-dsecs (cdr rsp) (car rsp) nil)))
 ;;; Win64 COFF Static-Quote DAG (Pure User-Space x64, Win64 SEH-Compliant)
 ;; Win64-safe `xa_qs_chk` / `xa_qs_slow` / `xa_qs_fix` routines (forward IR): pure user-space x86-64 with
 ;; `lock cmpxchg` + `pause` spinwait, zero `gs:` TLS accesses, zero Linux syscalls, preserving RFLAGS and every
@@ -799,7 +802,7 @@
          (dsecs (xa-obj-coff-build-dwarf (xa-obj-coff-as-str (xa-obj-b-text bundle))
                   (xa-obj-coff-as-str (xa-obj-b-data bundle)) ro-str
                   (xa-obj-b-locals bundle) (xa-obj-b-globals bundle) dbg extra)))
-    (xa-obj-coff-emit-with-dsecs bundle ro-str (xa-obj-leaf-coff-dsecs bundle dsecs))))
+    (xa-obj-coff-emit-with-dsecs bundle ro-str dsecs)))
 ;;; Shared AIR-L f64 Leaf Unboxing & Multi-Target x86-64 Leaf Export Helpers
 ;; True when any FFI parameter descriptor in `params` has C type `"f64"`.
 (def xa-be-leaf-has-f64-p (params)

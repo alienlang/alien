@@ -544,8 +544,8 @@
   ;; ---- metadata SECTION contract (Section 6.3; Sol R1 B3) ----
   ;; The section holding the payload must be exactly the read-only, never-loaded metadata section the writers emit: ELF
   ;; `.note.alien.leaf` SHT_NOTE with flags 0 (no SHF_ALLOC), address 0, alignment 4, link / info / entsize 0; COFF
-  ;; `.alienlf` the last or second-last section (last on a program object, second-last before the `--lib`
-  ;; `.drectve`) with Characteristics exactly 0x42300840 (initialized data, LNK_REMOVE, ALIGN_4BYTES,
+  ;; `.alienlf` always the last section (16th on a `-O2 -g --lib` object; `.drectve` is 15th, second-last)
+  ;; with Characteristics exactly 0x42300840 (initialized data, LNK_REMOVE, ALIGN_4BYTES,
   ;; discardable, read), no relocations or line numbers, virtual size / address 0; Mach-O `__ALIEN,__leaf` with flags
   ;; exactly S_REGULAR | S_ATTR_DEBUG (0x02000000), alignment 2^2, no relocations, reserved fields 0. On every format
   ;; the text section is ordinal 1 (the records' text_sec_idx), the section lies inside the file, no symbol other than
@@ -610,18 +610,21 @@
         ((q-coff-rel-targets-p b secs (q-o-syms o) (vec-ref h 6)) "a relocation targets .alienlf")
         ((not (null dh)) (q-coff-drectve-bad b o dh))
         (t nil))))
-  ;; Trailing-section rule for the COFF metadata section: `.alienlf` is the last section or second-last
-  ;; before the `--lib` directive section `.drectve`. `.drectve` is the only allowed trailing section after
-  ;; `.alienlf`; any other trailing section is rejected, as are a second `.alienlf` or `.drectve`.
+  ;; Trailing-section rule for the COFF metadata section: `.alienlf` is ALWAYS the last section (the emitter writes
+  ;; `.drectve` before `.alienlf`, so on a `-O2 -g --lib` object `.alienlf` is 16th and `.drectve` 15th). `.drectve`,
+  ;; when present, is second-last (immediately before `.alienlf`), or last when `.alienlf` is absent. Any trailing
+  ;; section after `.alienlf` is rejected, as are a second `.alienlf` or `.drectve`, and any `.drectve` not
+  ;; immediately before `.alienlf` (or not last when `.alienlf` is absent).
   (def q-coff-trailing-bad (secs n mi di)
     (cond
       ((fx> (q-sec-count secs ".alienlf" 0) 1) "more than one .alienlf section")
       ((fx> (q-sec-count secs ".drectve" 0) 1) "more than one .drectve section")
-      ((fx< di 0) (if (fx= mi (fx- n 1)) nil ".alienlf is not the last section"))
-      ((not (fx= di (fx- n 1))) ".drectve is not the last section")
-      ((not (fx= mi (fx- n 2))) ".alienlf is neither the last section nor second-last before .drectve")
+      ((not (fx= mi (fx- n 1))) ".alienlf is not the last section")
+      ((fx< di 0) nil)
+      ((not (fx= di (fx- n 2))) ".drectve is not second-last (immediately before .alienlf)")
       (t nil)))
-  ;; Directive-section contract of the `--lib` `.drectve` that may follow `.alienlf`: the writer's
+  ;; Directive-section contract of the `--lib` `.drectve` that sits immediately before `.alienlf` (or last when
+  ;; `.alienlf` is absent): the writer's
   ;; IMAGE_SCN_LNK_INFO | IMAGE_SCN_LNK_REMOVE | ALIGN_1BYTES Characteristics (0x100a00), no relocations or line
   ;; numbers, no virtual fields, a nonempty payload inside the file, and exactly one exact STATIC section symbol
   ;; with no relocation targeting it.

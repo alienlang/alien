@@ -523,10 +523,19 @@
       (need (not (has seen name)) start "duplicate .drectve export")
       (directives b (directive-end b (+ q 1) end (get exts name)) end exts (put seen name t)))))
 
+;; True when every DWARF section (`.debug_*`) of secs comes before section number n, the `.drectve` number.
+(def- dwarf-before ((secs (list Section)) (n i64)) -> bool
+  (if (null secs) t
+    (let ((sec (car secs)))
+      (and (if (s/starts-with (Section-name sec) ".debug_") (< (Section-number sec) n) t)
+           (dwarf-before (cdr secs) n)))))
+
 ;; A compiled library always has lifecycle entries to export, and PE/COFF gives link.exe and lld-link no default
-;; export rule, so its object must carry the directives itself. They go last, after the DWARF and leaf metadata
-;; sections, which keeps the section symbol indices those sections use where they were. A program gets none, or the
-;; linker would record exports for the executable.
+;; export rule, so its object must carry the directives itself. They come after the DWARF sections, which keeps
+;; the section symbol indices those sections use where they were. The leaf metadata section, when present, is
+;; appended last of all: the Section 6.3 layout invariant requires `.alienlf` to be the last COFF section, so
+;; `.drectve` sits between the DWARF sections and `.alienlf`, and is last only when no leaf metadata exists.
+;; A program gets none, or the linker would record exports for the executable.
 (def- audit-directives ((b str) (c Coff) (lib bool)) -> bool
   (let* ((secs (Coff-sections c)) (sec (find-section secs ".drectve" nil)))
     (if (not lib)
@@ -534,7 +543,12 @@
       (match sec
         (nil (error "missing section .drectve"))
         (sec
-         (need (= (Section-number sec) (len secs)) (Section-hdr sec) ".drectve is not the last section")
+         (need (dwarf-before secs (Section-number sec)) (Section-hdr sec) ".drectve is not after the DWARF sections")
+         (need (let ((lf (find-section secs ".alienlf" nil)) (n (len secs)) (d (Section-number sec)))
+                 (if (null lf)
+                   (= d n)
+                   (and (= (Section-number lf) n) (= d (fx- n 1)))))
+               (Section-hdr sec) ".drectve is not last (no .alienlf) or second-last (with .alienlf last)")
          (directives b (Section-raw sec) (+ (Section-raw sec) (Section-size sec))
            (Symbols-exts (Coff-symbols c)) (map)))))))
 
@@ -1054,6 +1068,68 @@
         (list next (cat (sub b (+ raw 10) close) "\"") "duplicate .drectve export")
         (list (+ close 1) ",data" ".drectve gives code a directive suffix")))))
 
+;; Patch a little-endian 16-bit unsigned value at byte offset off in b.
+(def- patch-u16 ((b str) (off i64) (v i64)) -> str
+  (cat (sub b 0 off) (bytes-byte (fxand v 255)) (bytes-byte (fxand (fx/ v 256) 255)) (sub b (fx+ off 2) (len b))))
+
+;; Swap 1-based section numbers s1 and s2 across the COFF symbol table (and section-definition aux records).
+(def- swap-sym-secs ((b str) (symoff i64) (nsyms i64) (idx i64) (s1 i64) (s2 i64)) -> str
+  (if (fx>= idx nsyms)
+    b
+    (let* ((pos (fx+ symoff (fx* idx 18)))
+           (sec (word b (fx+ pos 12)))
+           (aux (byte b (fx+ pos 17)))
+           (ns (cond ((fx= sec s1) s2) ((fx= sec s2) s1) (t sec)))
+           (b1 (if (fx= ns sec) b (patch-u16 b (fx+ pos 12) ns)))
+           (b2 (if (and (fx= aux 1) (not (fx= ns sec))) (patch-u16 b1 (fx+ pos 30) ns) b1)))
+      (swap-sym-secs b2 symoff nsyms (fx+ idx (fx+ 1 aux)) s1 s2))))
+
+;; Swap the 40-byte COFF section headers of sections i and j (in either order) and keep symbol section numbers
+;; consistent so read-coff and check-section-symbol accept the object and audit-directives checks placement.
+(def- swap-sec-hdrs ((b str) (i i64) (j i64)) -> str
+  (let* ((lo (if (fx< i j) i j))
+         (hi (if (fx< i j) j i))
+         (opt (word b 16))
+         (base (fx+ 20 opt))
+         (oi (fx+ base (fx* lo 40)))
+         (oj (fx+ base (fx* hi 40)))
+         (hlo (sub b oi (fx+ oi 40)))
+         (hhi (sub b oj (fx+ oj 40)))
+         (b1 (cat (sub b 0 oi) hhi (sub b (fx+ oi 40) oj) hlo (sub b (fx+ oj 40) (len b))))
+         (symoff (dword b1 8))
+         (nsyms (dword b1 12)))
+    (if (fx> symoff 0)
+      (swap-sym-secs b1 symoff nsyms 0 (fx+ lo 1) (fx+ hi 1))
+      b1)))
+
+;; Run the `.drectve` placement negative tests: swap `.drectve` with the section before it (and with `.alienlf`
+;; when present), updating symbol-table section numbers and aux records so audit-directives refuses specifically
+;; for wrong `.drectve` placement rather than failing earlier in read-coff or check-section-symbol.
+(def- check-drectve-placement-negatives ((b str) (c Coff) st) -> (list i64) (!io !try)
+  (let* ((secs (Coff-sections c)) (dsec (require-section secs ".drectve"))
+         (di (fx- (Section-number dsec) 1)) (dj (fx- di 1))
+         (lf (find-section secs ".alienlf" nil))
+         (s1 (if (fx<= dj 0)
+               st
+               (let* ((swapped (swap-sec-hdrs b dj di))
+                      (r (xa-try (lambda () (audit-coff swapped nil t))))
+                      (msg (if (eq (at r 0) 'err) (str (at r 1)) ""))
+                      (ok (and (fx= (len swapped) (len b))
+                               (eq (at r 0) 'err)
+                               (or (fx>= (s/index-of msg ".drectve is not after the DWARF sections") 0)
+                                   (fx>= (s/index-of msg ".drectve is not last") 0)))))
+                 (tally3-check st (cat "reject library object: .drectve one section too early" (if ok "" (cat " (got " msg ")"))) ok)))))
+    (if (null lf)
+      s1
+      (let* ((li (fx- (Section-number lf) 1))
+             (swapped2 (swap-sec-hdrs b di li))
+             (r2 (xa-try (lambda () (audit-coff swapped2 nil t))))
+             (msg2 (if (eq (at r2 0) 'err) (str (at r2 1)) ""))
+             (ok2 (and (fx= (len swapped2) (len b))
+                       (eq (at r2 0) 'err)
+                       (fx>= (s/index-of msg2 ".drectve is not last") 0))))
+        (tally3-check s1 (cat "reject library object: .alienlf before .drectve" (if ok2 "" (cat " (got " msg2 ")"))) ok2)))))
+
 ;; Exercise the directive text a compiled --lib object never produces. Its lifecycle entries and export-c symbols
 ;; are all code, while the emitter also marks a data or bss global with ,data, which the COFF suite covers through a
 ;; direct bundle. The parser has to accept that text and refuse a data export without its suffix, a surface with an
@@ -1205,14 +1281,17 @@
             (counted (tally3-check st ".drectve damage count: 32 bit flips, 11 alignment codes, 22 other rules"
                        (= (len cases) 65))))
        (check-directive-presence b nil "program COFF object carries .drectve"
-         (expect-rejections b (lambda ((x str)) -> any (audit-coff x nil t)) "library object" cases counted))))
+         (check-drectve-placement-negatives b c
+           (expect-rejections b (lambda ((x str)) -> any (audit-coff x nil t)) "library object" cases counted)))))
     ((equal (cat kind opt) "static-O0") (expect-rejections b (lambda ((x str)) -> any (audit-archive x)) "static library" (archive-damage b c) st))
+    ;; lib-debug: both --lib and -g, so DWARF checks apply and .drectve placement negatives (dwarf-before) must run.
+    ((s/starts-with (cat kind opt) "lib-debug") (check-drectve-placement-negatives b c (expect-rejections b (lambda ((x str)) -> any (audit-coff x t t)) "DWARF library object" (dwarf-damage b c) st)))
     (t st)))
 
 ;; Generate each real artifact through the public CLI and audit its bytes.
 (def- check-object ((rig Rig) (src str) (opt str) (kind str) st) -> (list i64) (!io !fs-ro !exec !try)
   (let* ((archive (equal kind "static"))
-         (debug (equal kind "debug"))
+         (debug (or (equal kind "debug") (equal kind "lib-debug")))
          (base (sh/path-join (Rig-dir rig) (cat kind opt)))
          (obj (cat base (if archive ".lib" ".obj")))
          (name (cat kind " " opt (if archive " COFF archive member" " COFF object")))
@@ -1220,6 +1299,7 @@
                   ("actor" '("--acr"))
                   ("debug" '("-g"))
                   (("lib" "static") '("--lib"))
+                  ("lib-debug" '("--lib" "-g"))
                   (else nil)))
          (r (sh/exec-cmd
               (append (list "timeout" "90" "build/alien" "--target" "win64" opt "--file" src
@@ -1230,7 +1310,7 @@
        (tally3-check st (cat name " compile failed: " (s/trim (at r 2))) nil))
       (t
        (let* ((b (read-file obj))
-              (audit (xa-try (lambda () (if archive (audit-archive b) (audit-coff b debug (equal kind "lib"))))))
+              (audit (xa-try (lambda () (if archive (audit-archive b) (audit-coff b debug (or (equal kind "lib") (equal kind "lib-debug")))))))
               (ok (eq (at audit 0) 'ok))
               (next (tally3-check st (cat name (if ok "" (cat ": " (str (at audit 1))))) ok)))
          (if (not ok) next
@@ -1246,6 +1326,7 @@
                    (check-object rig stock opt "stock")
                    (check-object rig stock opt "debug")
                    (check-object rig lib opt "lib")
+                   (check-object rig lib opt "lib-debug")
                    (check-object rig lib opt "static"))))
       (check-profiles
         (if (or (equal opt "-O1") (equal opt "-O2")) (check-object rig actor opt "actor" next) next)
