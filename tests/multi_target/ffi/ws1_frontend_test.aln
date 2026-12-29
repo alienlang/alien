@@ -148,10 +148,13 @@
          (_13 (ws1-assert-err
                 (lambda () (ws1-analyze "(extern-c c-f \"foo\" () -> void) (def f () -> i64 1) (export-c \"foo\" f () -> i64)" nil "x86-64-linux" t t ""))
                 "collides with extern-c" "export/extern collision"))
-         ;; Negative: conflicting extern-c signatures for same C symbol
-         (_14 (ws1-assert-err
-                (lambda () (ws1-analyze "(extern-c f1 \"foo\" ((x i64)) -> i64) (extern-c f2 \"foo\" ((x f64)) -> f64)" nil "x86-64-linux" t t ""))
-                "conflicting extern-c" "conflicting extern-c sigs"))
+         ;; Distinct Alien names may bind the SAME C symbol with different signatures (objc_msgSend aliases).
+         (_14 (ws1-assert (not (null (ws1-analyze "(extern-c f1 \"foo\" ((x i64)) -> i64) (extern-c f2 \"foo\" ((x f64)) -> f64)" nil "x86-64-linux" t t "")))
+                "multi-sig extern-c same C symbol accepted"))
+         ;; Duplicate Alien binding name with a different C symbol still fails closed.
+         (_14b (ws1-assert-err
+                (lambda () (ws1-analyze "(extern-c f1 \"foo\" ((x i64)) -> i64) (extern-c f1 \"bar\" ((x i64)) -> i64)" nil "x86-64-linux" t t ""))
+                "duplicate extern-c binding" "duplicate Alien extern-c name"))
          ;; Negative: invalid --lib-prefix
          (_15 (ws1-assert-err
                 (lambda () (ws1-analyze "(def f () -> i64 1)" nil "x86-64-linux" t t "1bad"))

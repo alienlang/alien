@@ -77,7 +77,7 @@
     (make-bad "ffi-param" "(extern-c foreign-fn \"foreign_fn\" ((x str)) -> i64)\n(def main () 0)\n" "compile_error" 0 0 "FFI error in extern-c foreign-fn: invalid FFI parameter type str")
     (make-bad "ffi-return" "(extern-c foreign-fn \"foreign_fn\" () -> (list i64))\n(def main () 0)\n" "compile_error" 0 0 "FFI error in extern-c foreign-fn: invalid FFI return type (list i64)")
     (make-bad "ffi-untyped" "(extern-c foreign-fn \"foreign_fn\" (x) -> i64)\n(def main () 0)\n" "compile_error" 0 0 "FFI error in extern-c foreign-fn: parameter must be (name type)")
-    (make-bad "ffi-conflicting" "(extern-c call-a \"foreign_fn\" ((x i64)) -> i64)\n(extern-c call-b \"foreign_fn\" ((x f64)) -> i64)\n(def main () 0)\n" "compile_error" 0 0 "FFI error: conflicting extern-c signatures for C symbol foreign_fn")
+    (make-bad "ffi-conflicting" "(extern-c same \"foo\" ((x i64)) -> i64)\n(extern-c same \"bar\" ((x i64)) -> i64)\n(def main () 0)\n" "compile_error" 0 0 "duplicate extern-c binding")
     (make-bad "ffi-shadow" "(extern-c foreign-fn \"foreign_fn\" () -> i64)\n(def foreign-fn () 0)\n(def main () -> i64 !ffi (foreign-fn))\n" "compile_error" 0 0 "FFI error: extern-c binding foreign-fn collides with a defined function")))
 
 ;; Fix one fault at a time. Each partial repair must expose the next diagnostic.

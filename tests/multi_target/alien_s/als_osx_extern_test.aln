@@ -1,0 +1,475 @@
+#!/usr/bin/env alien-run
+;;; tests/multi_target/alien_s/als_osx_extern_test.aln
+;;; `$` in extern-data symbols and multi-signature extern-c aliases for
+;;; one C symbol. Covers x86-64-linux, aarch64-linux and
+;;; aarch64-apple-darwin at -O1, -O2 and -Os. Extern-data needs
+;;; --allow-extern-c, which the compiler rejects together with
+;;; --verify-ir, so its matrix uses --allow-extern-c alone. Hosted
+;;; multi-signature extern-c compiles with --lib --out-obj and proves
+;;; one UND symbol for three bindings.
+
+(import sh :as sh)
+(import str :as s)
+
+;; Prints [PASS] or [FAIL] for one check and returns ok.
+(def- chk ((ok bool) (label str)) -> bool !io
+  (if ok (progn (print (cat "[PASS] " label)) t) (progn (print (cat "[FAIL] " label)) nil)))
+
+;; Runs `argv` and fails loudly on a nonzero exit.
+(def- run-ok ((argv (list str))) -> str (!exec !io)
+  (let ((r (sys-exec argv "")))
+    (if (fx= (at r 0) 0) (at r 1)
+      (error (cat (string-join argv " ") " (exit " (str (at r 0)) ")\n" (at r 1) (at r 2))))))
+
+;; Counts non-overlapping occurrences of `needle` inside `hay`.
+(def- count-occ ((hay str) (needle str) (pos i64) (acc i64)) -> i64
+  (let ((hit (string-find hay needle pos)))
+    (if (fx< hit 0) acc
+      (count-occ hay needle (fx+ hit (len needle)) (fx+ acc 1)))))
+
+;; Returns true when the executed compile result succeeded.
+(def- ok-p ((r any)) -> bool
+  (fx= (at r 0) 0))
+
+;; Little-endian unsigned reads of object bytes `b` at `p`.
+(def- u16-le ((b str) (p i64)) -> i64 (fx+ (byte b p) (fx* 256 (byte b (fx+ p 1)))))
+(def- u32-le ((b str) (p i64)) -> i64 (fx+ (u16-le b p) (fx* 65536 (u16-le b (fx+ p 2)))))
+;; AArch64 instruction word at byte offset `p` of the __text bytes.
+(def- word-at ((code str) (p i64)) -> i64 (u32-le code p))
+;; Mach-O LC_SEGMENT_64 offset of the __text section of object bytes `b`.
+(def- m2-text-sects ((b str) (s i64) (j i64) (n i64)) -> i64
+  (cond
+    ((fx>= j n) -1)
+    ((equal (sub b s (fx+ s 6)) "__text") (u32-le b (fx+ s 48)))
+    (t (m2-text-sects b (fx+ s 80) (fx+ j 1) n))))
+(def- m2-text-cmds ((b str) (p i64) (i i64) (n i64)) -> i64
+  (if (fx>= i n) -1
+    (let* ((sz (u32-le b (fx+ p 4)))
+           (f (if (fx= (u32-le b p) 25) (m2-text-sects b (fx+ p 72) 0 (u32-le b (fx+ p 64))) -1)))
+      (if (fx>= f 0) f (m2-text-cmds b (fx+ p sz) (fx+ i 1) n)))))
+;; Symbol name of Mach-O symbol `idx` from symtab at `symoff`, strings at `stroff`.
+(def- m2-sym ((b str) (symoff i64) (stroff i64) (idx i64)) -> str
+  (let ((n (u32-le b (fx+ symoff (fx* 16 idx)))))
+    (if (fx= n 0) "" (let ((c (fx+ stroff n))) (sub b c (bytes-find-byte-in b c (len b) 0))))))
+;; Relocation call offsets of symbol `want` in the __text section of `b`.
+(def- m2-calls-cts ((b str) (ro i64) (k i64) (nr i64) (so i64) (st i64) (want str) (acc (list i64))) -> (list i64)
+  (if (fx>= k nr) acc
+    (let* ((p (fx+ ro (fx* 8 k)))
+           (info (u32-le b (fx+ p 4)))
+           (fn (if (and (fx> (fxand (fxshr info 27) 1) 0)
+                        (equal (m2-sym b so st (fxand info 16777215)) want))
+                 (cons (u32-le b p) acc) acc)))
+      (m2-calls-cts b ro (fx+ k 1) nr so st want fn))))
+(def- m2-calls-sect ((b str) (s i64) (j i64) (n i64) (so i64) (st i64) (want str) (acc (list i64))) -> (list i64)
+  (if (fx>= j n) acc
+    (m2-calls-sect b (fx+ s 80) (fx+ j 1) n so st want
+      (m2-calls-cts b (u32-le b (fx+ s 56)) 0 (u32-le b (fx+ s 60)) so st want acc))))
+(def- m2-calls-cmd ((b str) (p i64) (i i64) (n i64) (so i64) (st i64) (want str) (acc (list i64))) -> (list i64)
+  (if (fx>= i n) acc
+    (let* ((sz (u32-le b (fx+ p 4)))
+           (fn (if (fx= (u32-le b p) 25)
+                   (m2-calls-sect b (fx+ p 72) 0 (u32-le b (fx+ p 64)) so st want acc) acc)))
+      (m2-calls-cmd b (fx+ p sz) (fx+ i 1) n so st want fn))))
+;; Packed symoff and stroff of the LC_SYMTAB command of `b`, or -1.
+(def- m2-symtab ((b str) (p i64) (i i64) (n i64)) -> i64
+  (if (fx>= i n) -1
+    (let* ((sz (u32-le b (fx+ p 4)))
+           (f (if (fx= (u32-le b p) 2)
+                  (fx+ (u32-le b (fx+ p 8)) (fx* (u32-le b (fx+ p 16)) 4294967296)) -1)))
+      (if (fx>= f 0) f (m2-symtab b (fx+ p sz) (fx+ i 1) n)))))
+;; All external call offsets of symbol `want` in Mach-O object bytes `b`.
+(def- m2-calls ((b str) (want str)) -> (list i64)
+  (let* ((tab (m2-symtab b 32 0 (u32-le b 16)))
+         (so (fxand tab 4294967295))
+         (st (fxshr tab 32)))
+    (if (fx< tab 0) nil (m2-calls-cmd b 32 0 (u32-le b 16) so st want nil))))
+;; True when `w` is a 32-bit store of a stack slot `imm` bytes from [sp].
+;; Bits 23 and 22 (`opc`) are both zero, so `ldursw`, `ldrsw`, and `prfm`
+;; (which set `opc` to `10` or `11`) are not miscounted as stores.
+(def- narrow-store-p ((w i64) (imm i64)) -> bool
+  (and (fx= (fxand (fxshr w 22) 1) 0)
+       (fx= (fxand (fxshr w 23) 1) 0)
+       (fx= (fxand (fxshr w 30) 3) 2)
+       (fx= (fxand (fxshr w 5) 31) 31)
+       (or (and (fx= (fxand (fxshr w 24) 63) 56) (fx= (fxand (fxshr w 12) 511) imm))
+           (and (fx= (fxand (fxshr w 24) 63) 57) (fx= (fxand (fxshr w 10) 4095) (fx/ imm 4))))))
+;; True when `w` is a 64-bit store at [sp, #imm] (a pair covers both
+;; slots). Bits 23 and 22 (`opc`) are both zero, so `ldursw`, `ldrsw`, and
+;; `prfm` are not miscounted as stores.
+(def- wide-store-p ((w i64) (imm i64)) -> bool
+  (and (fx= (fxand (fxshr w 22) 1) 0)
+       (fx= (fxand (fxshr w 23) 1) 0)
+       (fx= (fxand (fxshr w 5) 31) 31)
+       (or (and (fx= (fxand (fxshr w 30) 3) 2)
+                (or (fx= (fxshr w 24) 169) (fx= (fxshr w 24) 168))
+                (fx= (fxand (fxshr w 15) 127) 0))
+           (and (fx= (fxand (fxshr w 30) 3) 3)
+                (fx= (fxand (fxshr w 24) 63) 57)
+                (fx= (fxand (fxshr w 10) 4095) (fx/ imm 8))))))
+;; Number of narrow stores of slot `imm` in the 8 words before the call at `call`.
+(def- count-narrow ((code str) (call i64) (k i64) (imm i64) (acc i64)) -> i64
+  (if (fx> k 8) acc
+    (count-narrow code call (fx+ k 1) imm
+      (if (narrow-store-p (word-at code (fx- call (fx* 4 k))) imm) (fx+ acc 1) acc))))
+;; Number of wide stores at [sp, #imm] in the 8 words before the call at `call`.
+(def- count-wide ((code str) (call i64) (k i64) (imm i64) (acc i64)) -> i64
+  (if (fx> k 8) acc
+    (count-wide code call (fx+ k 1) imm
+      (if (wide-store-p (word-at code (fx- call (fx* 4 k))) imm) (fx+ acc 1) acc))))
+
+;; Compiles a Typed Alien-S source with --alien-s, a target, an opt level and extra flags.
+(def- fs-comp ((alien str) (tgt str) (opt str) (extra (list str)) (src str) (out str)) -> any (!fs-ro !exec !try)
+  (sys-exec (append (list alien "--alien-s" "--target" tgt opt) (append extra (list "--file" src "--out-obj" out))) ""))
+
+;; Compiles a hosted Alien source with a target, an opt level and extra flags.
+(def- hs-comp ((alien str) (tgt str) (opt str) (extra (list str)) (src str) (out str)) -> any (!fs-ro !exec !try)
+  (sys-exec (append (list alien "--target" tgt opt) (append extra (list "--file" src "--out-obj" out))) ""))
+
+;; Typed Alien-S source with Objective-C class symbols in extern-data.
+(def- fs-dollar-src () -> str
+  (cat "(extern-data objc-cls \"OBJC_CLASS_$_NSObject\")\n"
+       "(extern-data objc-meta \"OBJC_METACLASS_$_NSView\")\n"
+       "(extern-data objc-lead \"_OBJC_CLASS_$_NSObject\")\n"
+       "(def get-cls () -> i64 (return (extern-addr objc-cls)))\n"
+       "(def get-meta () -> i64 (return (extern-addr objc-meta)))\n"
+       "(def get-lead () -> i64 (return (extern-addr objc-lead)))\n"))
+
+;; Hosted source with three extern-c aliases of one C symbol.
+(def- hs-multi-src () -> str
+  (cat "(extern-c m0 \"objc_msgSend\" ((obj c-ptr) (sel c-ptr) (a i64)) -> i64)\n"
+       "(extern-c m1 \"objc_msgSend\" ((obj c-ptr) (sel c-ptr) (a i32) (w f64)) -> i64)\n"
+       "(extern-c mv \"objc_msgSend\" ((obj c-ptr) (sel c-ptr) (a i64)) -> void)\n"
+       "(extern-c c-add \"c_add_f64\" ((a f64) (b f64)) -> f64)\n"
+       "(def run ((obj int) (sel int) (a i64) (b i64)) -> i64 !ffi\n"
+       "  (mv obj sel a)\n"
+       "  (let ((r (+ (m0 obj sel a) (m1 obj 999 b 5.0))))\n"
+       "    (if (fx< r 0) (error \"negative extern-c handle\") r)))\n"
+       "(def do-msg ((obj int) (sel int) (a i64)) -> void !ffi\n"
+       "  (mv obj sel a))\n"
+       "(def fsum ((a f64) (b f64)) -> f64 !ffi (c-add a b))\n"
+       "(export-c \"aos_run\" run ((obj c-ptr) (sel c-ptr) (a i64) (b i64)) -> i64)\n"
+       "(export-c \"aos_do\" do-msg ((obj c-ptr) (sel c-ptr) (a i64)) -> void)\n"
+       "(export-c \"aos_fsum\" fsum ((a f64) (b f64)) -> f64)\n"))
+
+;; Feature 1: `$` in extern-data across native targets and opt levels, plus negatives.
+(def- test-dollar ((alien str) (d str)) -> bool (!io !fs !exec !try)
+  (let* ((src (cat d "/dollar.als"))
+         (_w (write-file src (fs-dollar-src)))
+         (tgts (list "x86-64-linux" "aarch64-linux" "aarch64-apple-darwin"))
+         (ok1 (loop-dollar alien tgts (list "-O1" "-O2" "-Os") src d 0))
+         (bad (list "bad name" "" "1abc" "a;b" "a b" "a!b" ".text" ".rdata" "." ".Lfoo" "$" "$x" "$d" "$foo"))
+         (ok2 (loop-dollar-neg alien bad src d))
+         (ok3 (loop-link-neg alien d))
+         (wsrc (cat d "/dollar-wasm.als"))
+         (_w2 (write-file wsrc (fs-dollar-src)))
+         (rw (fs-comp alien "wasm32-none" "-O2" (list "--allow-extern-c") wsrc (cat d "/dollar-wasm.o"))))
+    (and (chk ok1 "extern-data `$` OBJECT_CLASS/METACLASS symbols emit on x86-64-linux, aarch64-linux, aarch64-apple-darwin at -O1, -O2, -Os")
+         (chk ok2 "invalid extern-data symbols are rejected (space, empty, leading digit, semicolon, section, dot, local)")
+         (chk ok3 "link-name with `.` or `$` is rejected for exported leaves")
+         (chk (not (ok-p rw)) "extern-data with --allow-extern-c is rejected on wasm32-none"))))
+
+(def- loop-dollar ((alien str) (tgts (list str)) (opts (list str)) (src str) (d str) (acc i64)) -> bool (!io !fs-ro !exec !try)
+  (if (null tgts) (fx= acc 9)
+    (loop-dollar alien (cdr tgts) opts src d (loop-dollar-opt alien (car tgts) opts src d acc))))
+
+(def- loop-dollar-opt ((alien str) (tgt str) (opts (list str)) (src str) (d str) (acc i64)) -> i64 (!io !fs-ro !exec !try)
+  (if (null opts) acc
+    (loop-dollar-opt alien tgt (cdr opts) src d (fx+ acc (comp-dollar-one-single alien tgt (car opts) src d)))))
+
+(def- comp-dollar-one-single ((alien str) (tgt str) (opt str) (src str) (d str)) -> i64 (!io !fs-ro !exec !try)
+  (let* ((out (cat d "/" tgt opt "-dollar.o"))
+         (r (fs-comp alien tgt opt (list "--allow-extern-c") src out))
+         (obj (if (ok-p r) (read-file out) ""))
+         (ok (and (ok-p r) (s/contains obj "OBJC_CLASS_$_NSObject")
+                  (s/contains obj "OBJC_METACLASS_$_NSView")
+                  (s/contains obj "_OBJC_CLASS_$_NSObject"))))
+    (chk ok (cat "extern-data `$` emits OBJCLASS on " tgt " " opt))
+    (if ok 1 0)))
+
+(def- loop-dollar-neg ((alien str) (bads (list str)) (src str) (d str)) -> bool (!io !fs !exec !try)
+  (if (null bads) t
+    (let* ((sym (car bads))
+           (bsrc (cat d "/bad-dollar.als"))
+           (_w (write-file bsrc (cat "(extern-data d \"" sym "\")\n(def f () -> i64 (return (extern-addr d)))\n")))
+           (r (fs-comp alien "x86-64-linux" "-O2" (list "--allow-extern-c") bsrc (cat d "/bad-dollar.o")))
+           (msg (cat (at r 1) (at r 2)))
+           (ok (and (not (ok-p r)) (s/contains msg "invalid extern-data C symbol"))))
+      (and (chk ok (cat "reject invalid extern-data symbol [" sym "]"))
+           (loop-dollar-neg alien (cdr bads) src d)))))
+
+;; `link-name` on exported leaves keeps the strict rule (`foo.bar` / `foo$bar` rejected).
+(def- loop-link-neg ((alien str) (d str)) -> bool (!io !fs !exec !try)
+  (let* ((bads (list "foo.bar" "foo$bar"))
+         (ok1 (loop-link-one alien (car bads) d))
+         (ok2 (loop-link-one alien (car (cdr bads)) d)))
+    (and ok1 ok2)))
+
+(def- loop-link-one ((alien str) (sym str) (d str)) -> bool (!io !fs !exec !try)
+  (let* ((bsrc (cat d "/bad-link.als"))
+         (_w (write-file bsrc (cat "(def f () -> i64 (attrs (link-name \"" sym "\")) (return 1))\n")))
+         (r (fs-comp alien "x86-64-linux" "-O2" (list "--allow-extern-c") bsrc (cat d "/bad-link.o")))
+         (msg (cat (at r 1) (at r 2)))
+         (ok (and (not (ok-p r)) (s/contains msg "invalid link-name C symbol"))))
+    (chk ok (cat "reject link-name symbol [" sym "]"))))
+
+;; Feature 3: multi-signature extern-c aliases compile to one UND symbol.
+(def- test-multisig ((alien str) (d str)) -> bool (!io !fs !exec !try)
+  (let* ((src (cat d "/multi.aln"))
+         (_w (write-file src (hs-multi-src)))
+         (tgts (list "x86-64-linux" "aarch64-linux" "aarch64-apple-darwin"))
+         (ok1 (loop-multi alien tgts (list "-O1" "-O2" "-Os") src d))
+         (dup (cat d "/dup.aln"))
+         (_w2 (write-file dup (cat "(extern-c same \"foo\" ((x i64)) -> i64)\n(extern-c same \"bar\" ((x i64)) -> i64)\n(def run () -> i64 0)\n")))
+         (rd (hs-comp alien "x86-64-linux" "-O2" (list "--lib") dup (cat d "/dup.o")))
+         (md (and (not (ok-p rd)) (s/contains (cat (at rd 1) (at rd 2)) "duplicate extern-c binding"))))
+    (and (chk ok1 "multi-signature extern-c aliases emit one UND objc_msgSend on x86-64-linux, aarch64-linux, aarch64-apple-darwin at -O1, -O2, -Os")
+         (chk md "duplicate Alien extern-c binding name is rejected"))))
+
+(def- loop-multi ((alien str) (tgts (list str)) (opts (list str)) (src str) (d str)) -> bool (!io !fs-ro !exec !try)
+  (if (null tgts) t
+    (and (loop-multi-tgt alien (car tgts) opts src d)
+         (loop-multi alien (cdr tgts) opts src d))))
+
+(def- loop-multi-tgt ((alien str) (tgt str) (opts (list str)) (src str) (d str)) -> bool (!io !fs-ro !exec !try)
+  (if (null opts) t
+    (let* ((out (cat d "/" tgt (car opts) "-multi.o"))
+           (r (hs-comp alien tgt (car opts) (list "--lib") src out))
+           (obj (if (ok-p r) (read-file out) ""))
+           (ok (and (ok-p r) (fx= (count-occ obj "objc_msgSend" 0 0) 1))))
+      (and (chk ok (cat "three extern-c aliases share one UND objc_msgSend on " tgt " " (car opts)))
+           (loop-multi-tgt alien tgt (cdr opts) src d)))))
+
+;; Live x86-64 execution of hosted multi-signature extern-c.
+(def- test-live-multi ((alien str) (d str)) -> bool (!io !fs !exec !try)
+  (let* ((cc (or (sh/which "gcc") (sh/which "cc")))
+         (host (s/rstrip-nl (run-ok (list "uname" "-m"))))
+         (skip (or (null cc) (not (s/contains host "x86_64")))))
+    (if skip
+      (progn (print "[SKIP] live hosted multi-signature execution: x86-64 host or compiler not found") t)
+      (let* ((src (cat d "/multi-live.aln"))
+             (_w (write-file src (hs-multi-src)))
+             (obj (cat d "/multi-live.o"))
+             (r (hs-comp alien "x86-64-linux" "-O2" (list "--lib") src obj))
+             (cpath (cat d "/run-multi.c"))
+             (_w2 (write-file cpath
+                         (cat "#include <stdint.h>\n"
+                         "#include <stdio.h>\n"
+                         "int32_t alien_lib_init(void);\n"
+                         "int64_t aos_run(void *, void *, int64_t, int64_t);\n"
+                         "void aos_do(void *, void *, int64_t);\n"
+                         "double aos_fsum(double, double);\n"
+                         "static unsigned long g = 0, last_a = 0;\n"
+                         "unsigned long objc_msgSend(unsigned long a, unsigned long b, unsigned long c, double d) {\n"
+                         "  g += b == 999UL ? (unsigned long)(int32_t)c : c;\n"
+                         "  unsigned long r = a + b + c + g;\n"
+                         "  if (b == 999UL) {\n"
+                         "    r = (int32_t)c + (unsigned long)(d * 100);\n"
+                         "    r = (a == 10UL) ? r : 0;\n"
+                         "  }\n"
+                         "  last_a = a;\n"
+                         "  return r;\n"
+                         "}\n"
+                         "double c_add_f64(double a, double b) { return a + b; }\n"
+                         "int main(void) {\n"
+                         "  static const int64_t want[3] = {876, 1192, 1508};\n"
+                         "  if (alien_lib_init() != 0)\n"
+                         "    return 1;\n"
+                         "  for (int i = 0; i < 3; i++)\n"
+                         "    if (aos_run((void *)10UL, (void *)20UL, 30, 256) != want[i])\n"
+                         "      return i + 2;\n"
+                         "  aos_do((void *)0xB456789ABCDEF012ULL, (void *)20UL, 7);\n"
+                         "  if (last_a != 0xB456789ABCDEF012ULL || g != 955UL || aos_fsum(1.5, 2.5) != 4.0)\n"
+                         "    return 4;\n"
+                         "  puts(\"OSX_EXTERN_OK\");\n"
+                         "}\n")))
+             (exe (cat d "/multi-live"))
+             (c (sys-exec (list "gcc" "-std=gnu11" "-O2" "-Wall" "-o" exe cpath obj "-lm" "-pthread") ""))
+             (x (if (fx= (at c 0) 0) (sys-exec (list "timeout" "60" exe) "") (vec 1 "" "link failed"))))
+
+        (chk (and (ok-p r) (fx= (at c 0) 0) (fx= (at x 0) 0)
+                   (s/contains (at x 1) "OSX_EXTERN_OK"))
+              "live x86-64 hosted multi-signature extern-c prints OSX_EXTERN_OK (exact 876/1192/1508, selector-999 i32-masked m1 with b=256, first-arg-checked, tagged c-ptr handle via objc_msgSend aos_do)")))))
+
+;; Hosted sources for C1, C2 and reversed-declaration checks.
+(def- hs-rev-src () -> str
+  (cat "(extern-c mv \"objc_msgSend\" ((obj c-ptr) (sel c-ptr) (a i64)) -> void)\n"
+       "(extern-c m1 \"objc_msgSend\" ((obj c-ptr) (sel c-ptr) (a i32)) -> i64)\n"
+       "(extern-c m0 \"objc_msgSend\" ((obj c-ptr) (sel c-ptr) (a i64)) -> i64)\n"
+       "(def run ((obj int) (sel int) (a i64) (b i64)) -> i64 !ffi\n"
+       "  (mv obj sel a)\n"
+       "  (+ (m0 obj sel a) (m1 obj sel b)))\n"
+       "(export-c \"aos_run\" run ((obj c-ptr) (sel c-ptr) (a i64) (b i64)) -> i64)\n"))
+
+(def- hs-c1-single-src () -> str
+  (cat "(extern-c ten0 \"ten_fn\" ((a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64) (a5 i64) (a6 i64) (a7 i64) (s0 i32) (s1 i32)) -> i64)\n"
+       "(def run ((a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64) (a5 i64) (a6 i64) (a7 i64) (s0 i64) (s1 i64)) -> i64 !ffi (ten0 a0 a1 a2 a3 a4 a5 a6 a7 s0 s1))\n"
+       "(export-c \"ten_run\" run ((a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64) (a5 i64) (a6 i64) (a7 i64) (s0 i32) (s1 i32)) -> i64)\n"))
+
+(def- hs-c1-double-src () -> str
+  (cat "(extern-c ten0 \"ten_fn\" ((a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64) (a5 i64) (a6 i64) (a7 i64) (s0 i32) (s1 i32)) -> i64)\n"
+       "(extern-c ten1 \"ten_fn\" ((a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64) (a5 i64) (a6 i64) (a7 i64) (s0 i32) (s1 i32)) -> i64)\n"
+       "(def run ((a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64) (a5 i64) (a6 i64) (a7 i64) (s0 i64) (s1 i64)) -> i64 !ffi (ten0 a0 a1 a2 a3 a4 a5 a6 a7 s0 s1))\n"
+       "(export-c \"ten_run\" run ((a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64) (a5 i64) (a6 i64) (a7 i64) (s0 i32) (s1 i32)) -> i64)\n"))
+
+(def- hs-c1-wide-src () -> str
+  (cat "(extern-c ten0 \"ten_fn\" ((a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64) (a5 i64) (a6 i64) (a7 i64) (s0 i64) (s1 i64)) -> i64)\n"
+       "(def run ((a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64) (a5 i64) (a6 i64) (a7 i64) (s0 i64) (s1 i64)) -> i64 !ffi (ten0 a0 a1 a2 a3 a4 a5 a6 a7 s0 s1))\n"
+       "(export-c \"ten_run\" run ((a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64) (a5 i64) (a6 i64) (a7 i64) (s0 i64) (s1 i64)) -> i64)\n"))
+
+(def- hs-c2-conflict-src () -> str
+  (cat "(extern-c m0 \"objc_msgSend\" ((obj c-ptr) (sel c-ptr) (a i64)) -> i64)\n"
+       "(extern-c m1 \"objc_msgSend\" ((obj c-ptr) (sel c-ptr) (a i64) (b i64)) -> i64)\n"
+       "(def run ((obj int) (sel int) (a i64) (b i64)) -> i64 !ffi (+ (m0 obj sel a) (m1 obj sel a b)))\n"
+       "(export-c \"aos_run\" run ((obj c-ptr) (sel c-ptr) (a i64) (b i64)) -> i64)\n"))
+
+(def- hs-c2-ident-src () -> str
+  (cat "(extern-c m0 \"objc_msgSend\" ((obj c-ptr) (sel c-ptr) (a i64)) -> i64)\n"
+       "(extern-c m1 \"objc_msgSend\" ((obj c-ptr) (sel c-ptr) (a i64)) -> i64)\n"
+       "(def run ((obj int) (sel int) (a i64)) -> i64 !ffi (+ (m0 obj sel a) (m1 obj sel a)))\n"
+       "(export-c \"aos_run\" run ((obj c-ptr) (sel c-ptr) (a i64)) -> i64)\n"))
+
+;; Multi-signature aliases and reversed declaration order compile with one UND symbol.
+(def- test-aliased ((alien str) (d str)) -> bool (!io !fs !exec !try)
+  (let* ((fsrc (cat d "/aliased-f.aln"))
+         (_w (write-file fsrc (hs-multi-src)))
+         (fo (cat d "/aliased-f.o"))
+         (rf (hs-comp alien "x86-64-linux" "-O2" (list "--lib") fsrc fo))
+         (fobj (if (ok-p rf) (read-file fo) ""))
+         (rsrc (cat d "/aliased-r.aln"))
+         (_w2 (write-file rsrc (hs-rev-src)))
+         (ro (cat d "/aliased-r.o"))
+         (rr (hs-comp alien "x86-64-linux" "-O2" (list "--lib") rsrc ro))
+         (robj (if (ok-p rr) (read-file ro) "")))
+    (and (chk (and (ok-p rf) (fx= (count-occ fobj "objc_msgSend" 0 0) 1))
+              "multi-signature aliases (i64 vs i32 third arg plus f64 fourth arg) share one UND objc_msgSend")
+         (chk (and (ok-p rr) (fx= (count-occ robj "objc_msgSend" 0 0) 1))
+              "reversed declaration order shares one UND objc_msgSend"))))
+
+;; C1: Apple narrow stack args survive duplicate/same-arity declarations.
+(def- test-c1 ((alien str) (d str)) -> bool (!io !fs !exec !try)
+  (let* ((ss (cat d "/c1-single.aln"))
+         (_w (write-file ss (hs-c1-single-src)))
+         (so (cat d "/c1-single.o"))
+         (rs (hs-comp alien "aarch64-apple-darwin" "-O2" (list "--lib") ss so))
+         (ds (cat d "/c1-double.aln"))
+         (_w2 (write-file ds (hs-c1-double-src)))
+         (do (cat d "/c1-double.o"))
+         (rd (hs-comp alien "aarch64-apple-darwin" "-O2" (list "--lib") ds do))
+         (ws (cat d "/c1-wide.aln"))
+         (_w3 (write-file ws (hs-c1-wide-src)))
+         (wo (cat d "/c1-wide.o"))
+         (rw (hs-comp alien "aarch64-apple-darwin" "-O2" (list "--lib") ws wo))
+         (sobj (if (ok-p rs) (read-file so) ""))
+         (dobj (if (ok-p rd) (read-file do) ""))
+         (wobj (if (ok-p rw) (read-file wo) "")))
+    (and (chk (and (ok-p rs) (ok-p rd) (equal sobj dobj))
+              "duplicate identical declarations compile identically on aarch64-apple-darwin")
+         (chk (and (ok-p rw) (not (equal sobj wobj)))
+              "narrow i32 stack args differ from widened i64 args on aarch64-apple-darwin"))))
+
+;; C2: Wasm32 refuses conflicting signatures; native and identical cases pass.
+(def- test-c2 ((alien str) (d str)) -> bool (!io !fs !exec !try)
+  (let* ((cs (cat d "/c2-conf.aln"))
+         (_w (write-file cs (hs-c2-conflict-src)))
+         (is (cat d "/c2-ident.aln"))
+         (_w2 (write-file is (hs-c2-ident-src)))
+         (rwc (hs-comp alien "wasm32-unknown-unknown" "-O2" (list "--lib") cs (cat d "/c2-conf.o")))
+         (rnc (hs-comp alien "x86-64-linux" "-O2" (list "--lib") cs (cat d "/c2-conf-n.o")))
+         (rwi (hs-comp alien "wasm32-unknown-unknown" "-O2" (list "--lib") is (cat d "/c2-ident.o")))
+         (mwc (cat (at rwc 1) (at rwc 2))))
+    (and (chk (and (not (ok-p rwc)) (s/contains mwc "conflicting extern-c signatures") (s/contains mwc "Wasm32"))
+              "Wasm32 refuses conflicting multi-signature extern-c")
+         (chk (ok-p rnc) "native ELF allows conflicting multi-signature extern-c")
+         (chk (ok-p rwi) "Wasm32 allows identical duplicate signatures"))))
+
+;; M2 sources: same C symbol, same argc, different stack widths, both orders, plus 0-param extern-c.
+(def- hs-m2-narrow-first-src () -> str
+  (cat "(extern-c sn \"stack_fn\" ((a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64) (a5 i64) (a6 i64) (a7 i64) (s0 i32) (s1 i32)) -> i64)\n"
+       "(extern-c sw \"stack_fn\" ((a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64) (a5 i64) (a6 i64) (a7 i64) (s0 i64) (s1 i64)) -> i64)\n"
+       "(extern-c zp \"zero_fn\" () -> i64)\n"
+       "(def run ((a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64) (a5 i64) (a6 i64) (a7 i64) (s0 i64) (s1 i64)) -> i64 !ffi (+ (sn a0 a1 a2 a3 a4 a5 a6 a7 s0 s1) (sw a0 a1 a2 a3 a4 a5 a6 a7 s0 s1) (zp)))\n"
+       "(export-c \"m2_run\" run ((a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64) (a5 i64) (a6 i64) (a7 i64) (s0 i32) (s1 i32)) -> i64)\n"))
+
+(def- hs-m2-wide-first-src () -> str
+  (cat "(extern-c sw \"stack_fn\" ((a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64) (a5 i64) (a6 i64) (a7 i64) (s0 i64) (s1 i64)) -> i64)\n"
+       "(extern-c sn \"stack_fn\" ((a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64) (a5 i64) (a6 i64) (a7 i64) (s0 i32) (s1 i32)) -> i64)\n"
+       "(extern-c zp \"zero_fn\" () -> i64)\n"
+       "(def run ((a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64) (a5 i64) (a6 i64) (a7 i64) (s0 i64) (s1 i64)) -> i64 !ffi (+ (sn a0 a1 a2 a3 a4 a5 a6 a7 s0 s1) (sw a0 a1 a2 a3 a4 a5 a6 a7 s0 s1) (zp)))\n"
+       "(export-c \"m2_run\" run ((a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64) (a5 i64) (a6 i64) (a7 i64) (s0 i32) (s1 i32)) -> i64)\n"))
+
+;; M2: same C symbol, same argc, different stack widths, both orders, plus
+;; 0-param extern-c. The narrow call must store its two stack slots
+;; with two 4-byte stores at [sp] and [sp, #4], and the wide call
+;; with two 8-byte stores at [sp] and [sp, #8] (a single pair store
+;; also covers [sp]). The two calls of `run` go in call order, so
+;; the first `stack_fn` call is the narrow one in both objects, and
+;; any first-declaration-wins backend emits one width twice.
+;; The check decodes instruction words straight from the Mach-O
+;; __TEXT,__text bytes, so it needs no external disassembler.
+(def- test-m2 ((alien str) (d str)) -> bool (!io !fs !exec !try)
+  (let* ((ns (cat d "/m2-n.aln")) (_w (write-file ns (hs-m2-narrow-first-src)))
+         (ws (cat d "/m2-w.aln")) (_w2 (write-file ws (hs-m2-wide-first-src)))
+         (no (cat d "/m2-n.o")) (wo (cat d "/m2-w.o"))
+         (rn (hs-comp alien "aarch64-apple-darwin" "-O2" (list "--lib") ns no))
+         (rw (hs-comp alien "aarch64-apple-darwin" "-O2" (list "--lib") ws wo))
+         (nobj (if (ok-p rn) (read-file no) "")) (wobj (if (ok-p rw) (read-file wo) "")))
+    (and (chk (and (ok-p rn) (fx= (count-occ nobj "stack_fn" 0 0) 1) (fx= (count-occ nobj "zero_fn" 0 0) 1))
+              "M2 narrow-first: same-arity different stack widths share one stack_fn, 0-param zero_fn present")
+         (chk (and (ok-p rw) (fx= (count-occ wobj "stack_fn" 0 0) 1) (fx= (count-occ wobj "zero_fn" 0 0) 1))
+              "M2 wide-first: reversed order shares one stack_fn, 0-param zero_fn present")
+         (chk (and (ok-p rn) (m2-bytes nobj "narrow-first"))
+              "M2 narrow-first: 4-byte stores [sp],[sp,#4] before the narrow stack_fn call, 8-byte stores before the wide one")
+         (chk (and (ok-p rw) (m2-bytes wobj "wide-first"))
+              "M2 wide-first: 4-byte stores [sp],[sp,#4] before the narrow stack_fn call, 8-byte stores before the wide one"))))
+
+;; Decodes the __text bytes of Mach-O object `b`: exactly two
+;; external calls to `_stack_fn`, the first preceded by 4-byte
+;; stores at [sp] and [sp, #4] only, the second by 8-byte stores
+;; at both [sp] and [sp, #8] only. Other widths never mix at the same call.
+(def- m2-bytes ((b str) (ord str)) -> bool
+  (let* ((off (m2-text-cmds b 32 0 (u32-le b 16)))
+         (calls (m2-calls b "_stack_fn"))
+         (code (sub b off (len b))))
+    (if (or (fx< off 0) (not (fx= (len calls) 2))) nil
+      (let* ((a (car calls)) (c (car (cdr calls))) (lo (if (fx< a c) a c)) (hi (if (fx< a c) c a)))
+        (and (fx> (count-narrow code lo 1 0 0) 0)
+             (fx> (count-narrow code lo 1 4 0) 0)
+             (fx= (count-wide code lo 1 0 0) 0)
+             (fx= (count-wide code lo 1 8 0) 0)
+             (fx> (count-wide code hi 1 0 0) 0)
+             (fx> (count-wide code hi 1 8 0) 0)
+             (fx= (count-narrow code hi 1 0 0) 0)
+             (fx= (count-narrow code hi 1 4 0) 0))))))
+
+;; $ extern-data on Windows plus L-prefixed valid identifiers.
+(def- test-dollar-win ((alien str) (d str)) -> bool (!io !fs !exec !try)
+  (let* ((src (cat d "/dollar-win.als"))
+         (_w (write-file src (cat "(extern-data objc-cls \"OBJC_CLASS_$_NSObject\")\n"
+                                   "(extern-data lin \"LINUX_VERSION\")\n"
+                                   "(extern-data lock \"Lock\")\n"
+                                   "(def get-cls () -> i64 (return (extern-addr objc-cls)))\n"
+                                   "(def get-lin () -> i64 (return (extern-addr lin)))\n"
+                                   "(def get-lock () -> i64 (return (extern-addr lock)))\n")))
+         (out (cat d "/dollar-win.obj"))
+         (r (fs-comp alien "x86-64-windows" "-O2" (list "--allow-extern-c") src out))
+         (obj (if (ok-p r) (read-file out) "")))
+    (chk (and (ok-p r) (s/contains obj "OBJC_CLASS_$_NSObject") (s/contains obj "LINUX_VERSION") (s/contains obj "Lock"))
+         "extern-data `$` and L-prefixed identifiers emit on x86-64-windows")))
+
+;; Serialize and run every group in isolated scratch storage.
+(def- suite ((d str)) -> i64 (!fs !exec !io)
+  (let* ((alien (sh/getenv-or "ALIEN_BIN" "build/alien"))
+         (ok (and (test-dollar alien d)
+                  (test-dollar-win alien d)
+                  (test-m2 alien d)
+                  (test-multisig alien d)
+                  (test-aliased alien d)
+                  (test-c1 alien d)
+                  (test-c2 alien d)
+                  (test-live-multi alien d))))
+    (print (if ok "[PASSED] Alien-S OSX extern (dollar, multi-sig)" "[FAILED] Alien-S OSX extern"))
+    (if ok 0 1)))
+
+;; Entry for the multi-target test runner.
+(def xa-cli-main () -> i64 (!fs !exec !io !try)
+  (sh/with-temp-dir "als-osx-extern" suite))

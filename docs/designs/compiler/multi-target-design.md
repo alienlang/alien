@@ -125,7 +125,7 @@ Capability `"ffi"` is **bit 9 (`512`)**; every parser, decoder, validator, and s
 
 1. `--lib-prefix` (if non-empty) and every `export-c` / `extern-c` C name match `^[A-Za-z_][A-Za-z0-9_]*$`.
 2. Final linker names apply target `sym-pfx` (`""` on Linux, `"_"` on Darwin) to (a) user `export-c` names (not `--lib-prefix`ed), (b) emitted lifecycle exports (6 core `<pfx>alien_{abi_version,lib_init,lib_thread_detach,lib_thread_trim,lib_shutdown,last_error}` plus 13 `<pfx>alien_ext_bytes_*` on hosted POSIX native targets), (c) user `extern-c` names (not prefixed), and (d) reserved entries (`main`, `_start`); any collision across these sets is rejected.
-3. Two `extern-c` declarations of the same C symbol must have identical C signatures (else compile error).
+3. Multiple distinct Alien names may declare different C signatures for the same C symbol (one UND symbol, each call site keeps its own width); reusing one Alien name twice is allowed only when the C symbol and the signature are identical, and is rejected as `duplicate extern-c binding` when the symbol or the signature differs. Wasm32 requires equal signatures for duplicate C symbols.
 4. Register-only C ABI in v1: at most 6 GPR + 8 FPR params on x86-64, 8 GPR + 8 FPR on AArch64 (stack-spilled C params rejected at compile time).
 5. An `export-c` target is a defined, monomorphic, non-variadic top-level `def`/`def-` with no affine `!T` params, matching arity, and types compatible per Section 3.2.
 6. Macro expansion (`__xam_top_loop`) passes `extern-c`/`export-c` through at top level without evaluating them, and forbids macros emitting `extern-c` when `--caps` disallows `!ffi`.

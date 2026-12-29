@@ -1,0 +1,124 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
+;;; tests/multi_target/ffi/ffi_cstruct_multisig_test.aln -- two bindings of one C symbol,
+;;; one with a C struct by value (S3-1d) and one with scalars only (multi-signature extern-c),
+;;; emit a single shared UND symbol on x86-64-linux, aarch64-linux, aarch64-apple-darwin and
+;;; x86-64-windows, run live on SysV x86-64, and are rejected on Wasm32 where duplicate C
+;;; symbols must keep identical signatures. The embedded C fixture is 13 formatted lines
+;;; (`clang-format --style="{BasedOnStyle: LLVM, ColumnLimit: 100}"`). The 30-line fixture
+;;; lives in `als_osx_extern_test.aln`, not here.
+
+(import str :as s)
+(import sh :as sh)
+
+;; Record one check in `#(pass fail)`.
+(def- chk ((st vec) (ok bool) (msg str)) -> vec !io
+  (progn (print (cat (if ok "[PASS] " "[FAIL] ") msg))
+         (vec (fx+ (at st 0) (if ok 1 0)) (fx+ (at st 1) (if ok 0 1)))))
+
+;; Run a command with no standard input.
+(def- run ((argv (list str))) -> vec !exec (sh/exec-cmd argv ""))
+
+;; True when a command result succeeded.
+(def- ok-p ((r vec)) -> bool (fx= (at r 0) 0))
+
+;; Counts non-overlapping occurrences of `needle` inside `hay`.
+(def- count-occ ((hay str) (needle str) (pos i64) (acc i64)) -> i64
+  (let ((hit (string-find hay needle pos)))
+    (if (fx< hit 0) acc
+      (count-occ hay needle (fx+ hit (len needle)) (fx+ acc 1)))))
+
+;; Resolve a tool on PATH, or return an empty string.
+(def- which ((name str)) -> str !exec
+  (let ((r (run (list "/bin/sh" "-c" (cat "command -v " name " 2>/dev/null")))))
+    (if (and (ok-p r) (fx> (len (at r 1)) 1)) (sub (at r 1) 0 (fx- (len (at r 1)) 1)) "")))
+
+;; One C symbol, two Alien bindings: struct by value plus scalar-only.
+;; SysV/AArch64 pass the 16-byte pair in the same first registers, so the
+;; scalar binding reads the same values as the struct fields.
+(def- alien-src () -> str
+  (cat "(extern-c pst \"pair_add\" ((p (c-struct \"Pair\" (a i64) (b i64))) (k i64)) -> i64)\n"
+       "(extern-c psc \"pair_add\" ((a i64) (b i64) (k i64)) -> i64)\n"
+       "(def mx-run ((p int) (k i64)) -> i64 !ffi (+ (pst p k) (psc 1 2 k)))\n"
+       "(export-c \"mx_run\" mx-run ((p c-ptr) (k i64)) -> i64)\n"))
+
+;; Identical-signature duplicates of one C symbol (accepted on Wasm32).
+(def- alien-ident-src () -> str
+  (cat "(extern-c a1 \"pair_add\" ((x i64) (y i64) (z i64)) -> i64)\n"
+       "(extern-c a2 \"pair_add\" ((x i64) (y i64) (z i64)) -> i64)\n"
+       "(def mx-run ((x i64) (y i64)) -> i64 !ffi (+ (a1 x y 0) (a2 x y 0)))\n"
+       "(export-c \"mx_run\" mx-run ((x i64) (y i64)) -> i64)\n"))
+
+;; Embedded C fixture plus live driver; 13 formatted lines.
+(def- c-src () -> str
+  (cat
+    "#include <stdio.h>\n"
+    "typedef long long i64;\n"
+    "typedef struct { i64 a; i64 b; } Pair;\n"
+    "i64 pair_add(Pair p, i64 k) { return p.a + p.b + k; }\n"
+    "i64 alien_lib_init(void);\n"
+    "i64 mx_run(void *p, i64 k);\n"
+    "int main(void) {\n"
+    "  Pair p = {10, 20};\n"
+    "  if (alien_lib_init() != 0) return 1;\n"
+    "  if (mx_run(&p, 5) != 43) return 2;\n"
+    "  puts(\"CS_MULTI_OK\");\n"
+    "  return 0;\n"
+    "}\n"))
+
+;; Compile one object without linking and check the single shared UND symbol.
+(def- obj-check ((st vec) (alien str) (dir str) (tgt str) (src str)) -> vec (!io !fs !exec !try)
+  (let* ((out (sh/path-join dir (cat tgt ".o")))
+         (r (run (list alien "--target" tgt "-O2" "--lib" "--file" src "--out-obj" out)))
+         (obj (if (ok-p r) (read-file out) "")))
+    (chk st (and (ok-p r) (fx= (count-occ obj "pair_add" 0 0) 1))
+      (cat "struct+scalar bindings share one UND pair_add on " tgt (cat " (" (at r 2) ")")))))
+
+;; Wasm32 needs identical signatures for duplicate C symbols.
+(def- wasm-check ((st vec) (alien str) (dir str) (src str)) -> vec (!io !fs !exec !try)
+  (let* ((out (sh/path-join dir "wasm32.o"))
+         (r (run (list alien "--target" "wasm32" "-O2" "--lib" "--file" src "--out-obj" out)))
+         (msg (cat (at r 1) (at r 2)))
+         (st1 (chk st (and (not (ok-p r)) (s/contains msg "conflicting extern-c signatures") (s/contains msg "Wasm32"))
+              (cat "Wasm32 rejects struct+scalar bindings of pair_add (" msg ")")))
+         (isrc (sh/path-join dir "ident.aln"))
+         (_w (write-file isrc (alien-ident-src)))
+         (ri (run (list alien "--target" "wasm32" "-O2" "--lib" "--file" isrc "--out-obj" (sh/path-join dir "wasm32i.o")))))
+    (chk st1 (ok-p ri) (cat "Wasm32 accepts identical pair_add duplicates (" (at ri 2) ")"))))
+
+;; Loop over the four native targets.
+(def- tgt-loop ((st vec) (alien str) (dir str) (src str) (tgts (list str))) -> vec (!io !fs !exec !try)
+  (if (null tgts) st (tgt-loop (obj-check st alien dir (car tgts) src) alien dir src (cdr tgts))))
+
+;; Live SysV run: struct path 35 plus scalar path 8 equals 43.
+(def- live-check ((st vec) (alien str) (dir str) (src str)) -> vec (!io !fs !exec !try)
+  (let* ((cc (or (which "gcc") (which "cc")))
+         (host-r (run (list "uname" "-m")))
+         (host (s/rstrip-nl (at host-r 1))))
+    (if (or (fx= (len cc) 0) (not (s/contains host "x86_64")))
+      (progn (print "[SKIP] live struct+scalar run (no compiler or host is not x86_64)") st)
+      (let* ((obj (sh/path-join dir "live.o"))
+             (r (run (list alien "--target" "x86-64-linux" "-O2" "--lib" "--file" src "--out-obj" obj)))
+             (cpath (sh/path-join dir "live.c"))
+             (_cw (write-file cpath (c-src)))
+             (exe (sh/path-join dir "live"))
+             (c (run (list "gcc" "-std=gnu11" "-O2" "-Wall" "-o" exe cpath obj "-lm" "-pthread")))
+             (x (if (fx= (at c 0) 0) (run (list "timeout" "60" exe)) (vec 1 "" "link failed"))))
+        (chk st (and (ok-p r) (fx= (at c 0) 0) (fx= (at x 0) 0) (s/contains (at x 1) "CS_MULTI_OK"))
+          "live SysV struct+scalar pair_add prints CS_MULTI_OK (43 = 35 struct + 8 scalar)")))))
+
+;; Serialize and run every group.
+(def- suite ((dir str)) -> i64 (!io !fs !exec !try)
+  (let* ((alien (sh/getenv-or "ALIEN_BIN" "build/alien"))
+         (src (sh/path-join dir "pair.aln"))
+         (_w (write-file src (alien-src)))
+         (st0 (vec 0 0))
+         (st1 (tgt-loop st0 alien dir src
+                 (list "x86-64-linux" "aarch64-linux" "aarch64-apple-darwin" "x86-64-windows")))
+         (st2 (wasm-check st1 alien dir src))
+         (st3 (live-check st2 alien dir src)))
+    (print (cat (str (at st3 0)) " passed, " (str (at st3 1)) " failed"))
+    (at st3 1)))
+
+;; Entry for the multi-target test runner.
+(def xa-cli-main () -> i64 (!io !fs !exec !try)
+  (sh/with-temp-dir "ffi-cstruct-multisig" suite))

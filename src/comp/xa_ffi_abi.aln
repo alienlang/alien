@@ -471,8 +471,9 @@
         (xa-ffi-seed-sym-map (cdr names) sym-pfx tag (xa-sb-put nsym (cons tag (car names)) tbl))))))
 ;; Validate all `(extern-c ...)` declarations for ABI limits, internal runtime namespaces (an rt_/xa_/acr_ import
 ;; would bind to the object's own routine with the C ABI), duplicate or function-shadowing Alien bindings, and linker
-;; symbol collisions.
-(def- xa-ffi-validate-externs-loop (exts sym-pfx funs tbl)
+;; symbol collisions. Distinct Alien names may bind the SAME C symbol with different signatures on ELF/Mach-O/COFF
+;; (each call site keeps its own signature); on Wasm32 the same C symbol must have an identical signature.
+(def- xa-ffi-validate-externs-loop (exts sym-pfx funs tbl wasm-p)
   (if (null exts)
     tbl
     (let* ((d (car exts))
@@ -497,11 +498,11 @@
          (error (cat "FFI error: extern-c binding " (cat anm " collides with a defined function"))))
         ((null hit)
          (xa-ffi-validate-externs-loop (cdr exts) sym-pfx funs
-           (xa-sb-put akey (list csym ps rty) (xa-sb-put nsym (list 'extern-c ps rty anm) tbl))))
+           (xa-sb-put akey (list csym ps rty) (xa-sb-put nsym (list 'extern-c ps rty anm) tbl)) wasm-p))
         ((eq (car hit) 'extern-c)
-         (if (xa-ffi-sigs-equal-p ps rty (nth 1 hit) (nth 2 hit))
-           (xa-ffi-validate-externs-loop (cdr exts) sym-pfx funs (xa-sb-put akey (list csym ps rty) tbl))
-           (error (cat "FFI error: conflicting extern-c signatures for C symbol " csym))))
+         (if (and wasm-p (not (xa-ffi-sigs-equal-p ps rty (nth 1 hit) (nth 2 hit))))
+           (error (cat "FFI error: conflicting extern-c signatures for C symbol " (cat csym " on Wasm32 (one typed import per symbol; use identical signatures or distinct C symbols)")))
+           (xa-ffi-validate-externs-loop (cdr exts) sym-pfx funs (xa-sb-put akey (list csym ps rty) tbl) wasm-p)))
         (t (error (cat "FFI error: extern-c symbol collides with " (cat (str (car hit)) (cat " symbol " nsym)))))))))
 ;; Return true when object-CLI flag `a` consumes a following value argument after `--`.
 (def xa-ffi-cli-obj-val-flag-p (a)
@@ -1128,7 +1129,7 @@
            mod
            (let* ((t0 (xa-ffi-seed-sym-map (list "main" "_start") sym-pfx 'reserved (map)))
                   (t1 (xa-ffi-seed-sym-map (xa-ffi-lifecycle-names lib-pfx) sym-pfx 'lifecycle t0))
-                  (t2 (xa-ffi-validate-externs-loop exts sym-pfx (xa-cmod-xcmfuns mod) t1))
+                  (t2 (xa-ffi-validate-externs-loop exts sym-pfx (xa-cmod-xcmfuns mod) t1 (xa-tgt-wasm-p td)))
                   (tt (xa-cmod-typtbl mod))
                   (ftypes (if (null tt) nil (car tt)))
                   (stypes (if (null tt) nil (car (cdr tt))))
