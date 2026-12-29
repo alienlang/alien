@@ -21,9 +21,12 @@
 ;;; 2. Source: oidc-token-request and grant-body hand the code and the verifier only to checked functions and to len, and
 ;;; oidc-token-request reads the client secret of the provider only in that match.
 ;;; 3. Results: session_auth_sweep.aln, at -O1 and -O2 on both targets, with the shipped comparisons and with opposite ones
-;;; of the same length rule. The x86-64 runs also limit the cost of the longest request that a client can cause. AArch64
-;;; programs run under qemu-aarch64; without it only those runs are left out, with a [SKIP] line and
-;;; MVC_SESSION_AUTH_CT_PASSED-WITH-SKIPS at the end. A missing or unsafe tool of build/ is a failure.
+;;; of the same length rule. AArch64 programs run under qemu-aarch64; without it only those runs are left out, with a
+;;; [SKIP] line and MVC_SESSION_AUTH_CT_PASSED-WITH-SKIPS at the end. A missing or unsafe tool of build/ is a failure.
+;;; 4. Cost of the longest request that a client can cause, counted and not timed: the steps that alien-air-eval takes on the
+;;; code before optimization, and the bytes that the x86-64 programs at -O1 and -O2 allocate. In the first count a call of the
+;;; runtime is one step, however much it copies, which the second one shows. Neither shows a call that reads much and writes
+;;; little, such as a search; the static check refuses those on secret text, but for ct-eq.
 ;;; Not checked: other modules, such as pkce-verifier-valid-p of lib/web/auth.aln, which reads a new verifier at the start
 ;;; of a login, the parsers of requests and of JSON, and the functions between a request and the checked ones. Comparisons
 ;;; that act on a verdict in mvc.session and mvc.auth_flows are in ../mvc_auth_session_ct_test.aln.
@@ -462,8 +465,8 @@
 ;; Build the sweep at an optimization level and run it, under qemu when that is not "".
 (def- sweep-job ((dir str) (kind str) (level str) (qemu str)) -> any
   (let* ((a64 (not (equal qemu ""))) (bin (cat dir "/sweep-" kind level (if a64 "-a64" ""))))
-    (vec (make-want (cat "results with the " kind " comparisons (" (if a64 "aarch64" "x86-64") ", " level ")") 0 (cons (vec (cat "SWEEP_OK " kind " 21892") "" "" "") (if a64 nil (list (vec "SWEEP_COST_OK" "" "" "")))))
-         (append (list "/bin/sh" "-c" "b=$1; q=$2; shift 2; \"$@\" --bin \"$b\" >&2 && if [ -n \"$q\" ]; then \"$q\" \"$b\"; else \"$b\" cost; fi" "sh" bin qemu "build/alien" level)
+    (vec (make-want (cat "results with the " kind " comparisons (" (if a64 "aarch64" "x86-64") ", " level ")") 0 (list (vec (cat "SWEEP_OK " kind " 21892") "" "" "")))
+         (append (list "/bin/sh" "-c" "b=$1; q=$2; shift 2; \"$@\" --bin \"$b\" >&2 && ${q:+\"$q\"} \"$b\"" "sh" bin qemu "build/alien" level)
            (append (if a64 (list "--target" "aarch64-linux") nil)
              (list "--strict-types" "--caps" "io" "--lib-dir" (cat dir "/" kind) "--lib-dir" (cat dir "/shipped") "--lib-dir" "lib"
                    "--file" "tests/mvc/constant_time/session_auth_sweep.aln")))
@@ -472,7 +475,64 @@
 (def- sweep-jobs ((dir str) (qemu str)) -> (list any)
   (list (sweep-job dir "shipped" "-O1" qemu) (sweep-job dir "shipped" "-O2" qemu) (sweep-job dir "opposite" "-O1" qemu) (sweep-job dir "opposite" "-O2" qemu)))
 
-;; == 5. Main ==
+;; == 5. Cost of the longest code ==
+
+;; Program with the size of the body of a token request whose code is n times the character c. A code of 4,096 plain
+;; characters gives 4,301 bytes, and one of escaped characters 12,493.
+(def- cost-program () -> str
+  (cat "(import mvc.auth_oidc :as ao)\n(import web.oidc :as oidc)\n(import result :as res)\n"
+       "(def- (must a) ((r (res/Result a str))) -> a (match r ((res/Ok v) v) ((res/Err e) (error e))))\n"
+       "(def- times ((n i64) (acc str)) -> str (if (fx>= (len acc) n) (sub acc 0 n) (times n (cat acc acc))))\n"
+       "(def- provider () -> ao/OidcProvider\n  (ao/make-oidcprovider \"idp\"\n"
+       "    (must (oidc/oidc-parse-discovery (cat \"{\\\"issuer\\\":\\\"https://idp.example\\\",\\\"authorization_endpoint\\\":\\\"https://idp.example/auth\\\",\"\n"
+       "      \"\\\"token_endpoint\\\":\\\"https://idp.example/token\\\",\\\"jwks_uri\\\":\\\"https://idp.example/jwks\\\"}\") \"https://idp.example\"))\n"
+       "    (must (oidc/oidc-client-cfg-build \"client~1:*\" \"https://app.example/auth/oidc/idp/callback?a=b%20c\" nil)) (ao/ClientPublic) (list \"RS256\") nil))\n"
+       "(def body-size ((c str) (n i64)) -> i64\n"
+       "  (match (ao/oidc-token-request (provider) (times n c) \"verifier-0123456789abcdef0123456789abcdef01234\") ((res/Ok r) (len (cdr r))) ((res/Err _) -1)))\n"
+       "(def main () -> i64 0)\n"))
+
+;; Steps for a request with the plain and the escaped code: 1,655,826 and 9,459,061 with the shipped encoder. One that picks
+;; each byte by a scan of 128 cells takes 39,552,121 for the escaped one. The evaluator stops with an error at the limit.
+(def- step-job ((dir str)) -> any
+  (vec (make-want "steps of the longest requests" 0 (list (vec "4301" "" "" "") (vec "12493" "" "" "")))
+       (list "/bin/sh" "-c" (cat "build/alien --emit-air --lib-dir lib --file \"$1\" --out \"$2\" >&2 && build/alien-air-eval --file \"$2\" --call body-size --args \"$3\" --fuel 3500000"
+                                 " && build/alien-air-eval --file \"$2\" --call body-size --args \"$4\" --fuel 20000000")
+             "sh" (cat dir "/cost.aln") (cat dir "/cost.air") "(\"a\" 4096)" "(\":\" 4096)")
+       nil nil 1200))
+
+;; Bytes that a program allocates for each of these requests, on stdout after the size of the body.
+(def- byte-job ((dir str) (level str)) -> any
+  (vec (cat "bytes of the longest requests (x86-64, " level ")")
+       (list "/bin/sh" "-c" "build/alien \"$1\" --strict-types --lib-dir lib --file \"$2\" --bin \"$3\" >&2 && \"$3\" --gc-stats --call body-size --args \"$4\" 2>&1 && \"$3\" --gc-stats --call body-size --args \"$5\" 2>&1"
+             "sh" level (cat dir "/cost.aln") (cat dir "/cost" level) "(\"a\" 4096)" "(\":\" 4096)")
+       nil nil 1200))
+
+;; The number after ALLOC_BYTES= in the line ln of --gc-stats, or nil.
+(def- allocated ((ln str)) -> (? i64)
+  (let* ((key " ALLOC_BYTES=") (k (string-find ln key 0)) (from (fx+ k (len key))) (end (if (fx< k 0) -1 (string-find ln " " from))))
+    (if (or (not (s/starts-with ln "GC_COLLECTIONS=")) (fx< end 0)) nil (s/parse-uint (sub ln from end)))))
+;; What is wrong with the output of byte-job, or nil. The shipped encoder allocates up to 52,368 and 765,488 bytes.
+(def- byte-fault ((out str)) -> (? str)
+  (let ((xs (lines-of out)))
+    (if (not (and (fx= (length xs) 4) (equal (nth 0 xs) "4301") (equal (nth 2 xs) "12493"))) (cat "not two requests and their counts:\n" out)
+      (let ((a (allocated (nth 1 xs))) (b (allocated (nth 3 xs))))
+        (cond ((or (null a) (null b)) (cat "no count of bytes:\n" out))
+              ((or (fx> a 120000) (fx> b 1200000)) (cat "too many bytes: " (str a) " and " (str b) ", allowed 120000 and 1200000"))
+              (t nil))))))
+
+;; Outputs that byte-fault gets wrong.
+(def- byte-faults () -> (list str)
+  (let* ((g (lambda ((n str)) -> str (cat "GC_COLLECTIONS=0 PEAK_LIVE=0 ALLOC_BYTES=" n " MINOR=0\n")))
+         (one (lambda ((name str) (ok bool) (out str)) -> (list str) (if (eq (null (byte-fault out)) ok) nil (list (cat "bytes: " name))))))
+    (->> (funcall one "at the limits" t (cat "4301\n" (funcall g "120000") "12493\n" (funcall g "1200000")))
+         (append (funcall one "plain over" nil (cat "4301\n" (funcall g "120001") "12493\n" (funcall g "1"))))
+         (append (funcall one "escaped over" nil (cat "4301\n" (funcall g "1") "12493\n" (funcall g "1200001"))))
+         (append (funcall one "no number" nil (cat "4301\n" (funcall g "") "12493\n" (funcall g "1"))))
+         (append (funcall one "no counts" nil "4301\n12493\n")) (append (funcall one "nothing" nil ""))
+         (append (funcall one "a request was refused" nil (cat "-1\n" (funcall g "1") "12493\n" (funcall g "1"))))
+         (append (funcall one "one request" nil (cat "4301\n" (funcall g "1")))))))
+
+;; == 6. Main ==
 
 ;; Print a verdict; 1 when it failed.
 (def- verdict ((ok bool) (what str) (why str)) -> i64 !io (progn (print (cat (if ok "[PASS] " "[FAIL] ") what (if ok "" (cat "\n" why)))) (if ok 0 1)))
@@ -483,6 +543,11 @@
     (let* ((r (car rs)) (w (at r 0)) (fault (report-fault (lines-of (at r 2)) (want-rows w) "" "" "")) (ok (and (fx= (at r 1) (want-code w)) (null fault))))
       (judge (cdr rs) (fx+ bad (verdict ok (want-label w) (cat "exit " (str (at r 1)) ": " (or fault "") "\n" (at r 3))))))))
 
+;; The same for the results of byte-job.
+(def- judge-bytes ((rs (list any)) (bad i64)) -> i64 !io
+  (if (null rs) bad
+    (let* ((r (car rs)) (fault (byte-fault (at r 2)))) (judge-bytes (cdr rs) (fx+ bad (verdict (and (fx= (at r 1) 0) (null fault)) (at r 0) (cat "exit " (str (at r 1)) ": " (or fault "") "\n" (at r 3))))))))
+
 ;; Program of the static check: it imports the checked modules, all of whose functions are then compiled.
 (def- static-program () -> str
   (cat "(import flows_cut :as fc)\n(import mvc.auth_oidc :as ao)\n(import mvc.session :as se)\n(def xa-cli-main () -> i64 !io\n"
@@ -491,25 +556,25 @@
 (def- run-all ((dir str)) -> i64 (!io !exec !fs !fs-ro !actors !try)
   (let* ((qemu (sh/find-qemu-aarch64))
          (_s (write-copy dir "shipped" nil nil)) (_c (write-copy dir "closed" t nil)) (_0 (write-copy dir "leak0" t (leaks0))) (_1 (write-copy dir "leak1" t (leaks1))) (_2 (write-copy dir "leak2" t (leaks2)))
-         (_o (write-opposite dir)) (_p (write-file (cat dir "/static.aln") (static-program)))
-         (jobs (append (append (static-jobs dir "x86-64") (static-jobs dir "aarch64")) (append (sweep-jobs dir "") (if (null qemu) nil (sweep-jobs dir qemu)))))
-         (bad (judge (sh/run-parallel 8 jobs) 0)))
+         (_o (write-opposite dir)) (_p (write-file (cat dir "/static.aln") (static-program))) (_q (write-file (cat dir "/cost.aln") (cost-program)))
+         (jobs (append (append (static-jobs dir "x86-64") (static-jobs dir "aarch64")) (append (cons (step-job dir) (sweep-jobs dir "")) (if (null qemu) nil (sweep-jobs dir qemu)))))
+         (bytes (list (byte-job dir "-O1") (byte-job dir "-O2"))) (bad0 (judge (sh/run-parallel 8 jobs) 0)) (bad (judge-bytes (sh/run-parallel 2 bytes) bad0)))
     (cond
       ((fx> bad 0) 1)
       ((null qemu)
        (print "[SKIP] mvc_session_auth_ct_test: results on aarch64: qemu-aarch64 not found") (print "MVC_SESSION_AUTH_CT_PASSED-WITH-SKIPS") 0)
-      (t (print (cat "jobs=" (str (length jobs)) " failed=0 skipped=0")) (print "MVC_SESSION_AUTH_CT_PASSED") 0))))
+      (t (print (cat "jobs=" (str (fx+ (length jobs) (length bytes))) " failed=0 skipped=0")) (print "MVC_SESSION_AUTH_CT_PASSED") 0))))
 
 ;; True iff the tool f is there and safe to run.
 (def- tool-p ((f str)) -> bool (!exec !fs-ro !try) (let ((p (sh/realpath-existing f))) (and (not (null p)) (sh/safe-exe-p p))))
 
 ;; Test the reader and the sources, then run all jobs in a temporary directory. Fails when a tool of build/ is missing.
 (def xa-cli-main () -> i64 (!io !exec !fs !fs-ro !actors !try)
-  (let* ((reader (append (cut-faults (samples) 0) (reader-faults))) (uses (use-faults (read-file (nth 0 (sources)))))
-         (bad (fx+ (verdict (null reader) "the reader of reports accepts only the expected lines" (string-join reader "\n"))
+  (let* ((reader (append (append (cut-faults (samples) 0) (reader-faults)) (byte-faults))) (uses (use-faults (read-file (nth 0 (sources)))))
+         (bad (fx+ (verdict (null reader) "the readers of reports and counts accept only the right ones" (string-join reader "\n"))
                    (verdict (null uses) "the code, the verifier and the client secret go only to checked functions" (string-join uses "\n")))))
     (cond
       ((fx> bad 0) 1)
-      ((and (tool-p "build/alien") (tool-p "build/alien-compiler") (tool-p "build/alien-ir-verify"))
+      ((and (tool-p "build/alien") (tool-p "build/alien-compiler") (tool-p "build/alien-ir-verify") (tool-p "build/alien-air-eval"))
        (sh/with-temp-dir "mvc-session-auth-ct" (lambda ((dir str)) -> i64 (run-all dir))))
-      (t (print "[FAIL] mvc_session_auth_ct_test: build/alien, build/alien-compiler or build/alien-ir-verify not found, or not safe to run") 1))))
+      (t (print "[FAIL] mvc_session_auth_ct_test: build/alien, build/alien-compiler, build/alien-ir-verify or build/alien-air-eval not found, or not safe to run") 1))))

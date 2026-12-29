@@ -3,8 +3,7 @@
 ;;; lib/mvc/auth_flows.aln, then builds this program with the shipped ct/ct-eq and crypto/ct-eq and again with opposite
 ;;; ones, which hold for two texts of the same length that differ. A caller that only passes its texts on then gives the
 ;;; opposite answer everywhere; one that also looks at the texts itself does not.
-;;; Prints SWEEP_OK, which comparison it found, and the number of checks, or raises at the first difference. With the
-;;; argument cost it also measures the longest token requests and prints SWEEP_COST_OK.
+;;; Prints SWEEP_OK, which comparison it found, and the number of checks, or raises at the first difference.
 
 (import ct :as ct)
 (import crypto :as crypto)
@@ -272,36 +271,10 @@
         ((fx>= k (fxshl 1 n)) (request-patterns (fx+ n 1) 0 c))
         (t (request-patterns n (fx+ k 1) (fx+ c (requests (list (ao/ClientPublic)) (pattern k 0 n (strbuf-new n)) (verifier-text) 0))))))
 
-;; == 5. Cost of the longest code ==
+;; == 5. Main ==
 
-;; A plain loop of n steps, each of which reads a byte of s and needs the result of the one before: the measure of time.
-(def- work ((s str) (i i64) (n i64) (acc i64)) -> i64
-  (if (fx>= i n) acc (work s (fx+ i 1) n (fxand (fx+ (fx* acc 33) (byte s (fxand i 4095))) 1099511627775))))
-
-;; Shortest times of k rounds: (request with code a, request with code b, 262,144 steps of work).
-(def- shortest ((a str) (b str) (k i64) (x i64) (y i64) (z i64)) -> (tuple i64 i64 i64) !io
-  (if (fx= k 0) (vec x y z)
-    (let* ((p (provider (ao/ClientPublic))) (t0 (sys-time-ns)) (r (res/ok-p (ao/oidc-token-request p a (verifier-text)))) (t1 (sys-time-ns))
-           (q (res/ok-p (ao/oidc-token-request p b (verifier-text)))) (t2 (sys-time-ns)) (w (work b 0 262144 k)) (t3 (sys-time-ns))
-           (least (lambda ((u i64) (v i64)) -> i64 (if (fx< u v) u v))))
-      (if (and r q (fx>= w 0)) (shortest a b (fx- k 1) (funcall least x (fx- t1 t0)) (funcall least y (fx- t2 t1)) (funcall least z (fx- t3 t2)))
-        (error "SWEEP_FAIL cost: refused")))))
-
-;; The client picks the code, so the longest one must be cheap whatever it holds. In units of the work loop, a request with a
-;; plain one takes 0.4 to 0.6 at -O1 on two x86-64 machines and 0.2 at -O2 on one of them; with one that is all escaped, 2.3 to
-;; 3.2 and 1.3. With an encoder that scans a block of 128 characters for each byte that it writes, they take 14 to 26 and 41 to
-;; 77 on that machine. A loop in the same process is the measure, not the plain code, because a slow encoder may be slow for
-;; both.
-(def- cost-fault () -> (? str) !io
-  (let ((c (shortest (repeat-to "a" 4096 "") (repeat-to ":" 4096 "") 15 1000000000000 1000000000000 1000000000000)))
-    (if (and (fx< (at c 0) (fx* 3 (at c 2))) (fx< (at c 1) (fx* 10 (at c 2)))) nil
-      (cat "SWEEP_FAIL cost: " (str (at c 0)) " ns for a plain code, " (str (at c 1)) " ns for an escaped one, " (str (at c 2)) " ns of work"))))
-
-;; All checks of results; with the argument "cost" also the check of the cost, which means little in an emulator.
 (def xa-cli-main () -> i64 !io
-  (let* ((n (->> (flow-sites) (fx+ (rotation-site)) (fx+ (csrf-sites t "session-csrf-verify")) (fx+ (csrf-sites nil "session-csrf-check-origin-ok"))
-                 (fx+ (header-bytes t 0 0)) (fx+ (header-bytes nil 0 0)) (fx+ (state-site (provider (ao/ClientPublic))))
-                 (fx+ (request-bytes 0 0)) (fx+ (request-sizes 0 0)) (fx+ (request-limits)) (fx+ (secret-limits)) (fx+ (request-patterns 1 0 0))))
-         (cost (equal (cdr (sys-argv)) (list "cost"))) (fault (if cost (cost-fault) nil)))
-    (if (null fault) (progn (print (cat "SWEEP_OK " (if (opposite-p) "opposite " "shipped ") (str n))) (if cost (progn (print "SWEEP_COST_OK") 0) 0))
-      (progn (print fault) 1))))
+  (let ((n (->> (flow-sites) (fx+ (rotation-site)) (fx+ (csrf-sites t "session-csrf-verify")) (fx+ (csrf-sites nil "session-csrf-check-origin-ok"))
+                (fx+ (header-bytes t 0 0)) (fx+ (header-bytes nil 0 0)) (fx+ (state-site (provider (ao/ClientPublic))))
+                (fx+ (request-bytes 0 0)) (fx+ (request-sizes 0 0)) (fx+ (request-limits)) (fx+ (secret-limits)) (fx+ (request-patterns 1 0 0)))))
+    (progn (print (cat "SWEEP_OK " (if (opposite-p) "opposite " "shipped ") (str n))) 0)))
