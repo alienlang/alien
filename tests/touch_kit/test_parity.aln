@@ -27,6 +27,26 @@
 (def- chk ((ok bool) (msg str)) -> i64 !io
   (if ok 0 (progn (print-err (cat "[FAIL] test_parity: " msg)) 1)))
 
+;; Empty CLANG must not reach the harness's explicit-override check; preserve its normal PATH fallback.
+(def- default-compiler () -> (? str) (!fs-ro !exec)
+  (if (null (sh/getenv "CLANG")) (nh/find-clang)
+    (let ((r (sh/exec-cmd (list "/bin/sh" "-c"
+                   "p=$(command -v clang) && [ -f \"$p\" ] && [ -x \"$p\" ] && printf '%s' \"$p\"") "")))
+      (if (fx= (at r 0) 0) (at r 1) (sh/sys-which "clang")))))
+
+;; Nonempty CLANG fails closed; CC must be a Clang C driver because the parser uses -Xclang and LLVM IR.
+(def- find-compiler () -> (? str) (!fs-ro !exec)
+  (cond
+    ((not (equal (s/trim (sh/getenv-or "CLANG" "")) "")) (nh/find-clang))
+    ((equal (s/trim (sh/getenv-or "CC" "")) "") (default-compiler))
+    (t
+     (let ((r (sh/exec-cmd (list "/bin/sh" "-c"
+                    "p=$1; case $p in /*) ;; */*) exit 1;; *) p=$(command -v -- \"$p\") || exit 1;; esac; case ${p##*/} in clang) ;; clang-*) v=${p##*/clang-}; case $v in ''|*[!0-9]*) exit 1;; esac;; *) exit 1;; esac; [ -f \"$p\" ] && [ -x \"$p\" ] && printf '%s' \"$p\"" "_" (sh/getenv-or "CC" "")) "")))
+       (if (not (fx= (at r 0) 0)) (default-compiler)
+         (let ((probe (sh/exec-cmd (list (at r 1) "-dM" "-E" "-x" "c" "-") "")))
+           (if (and (fx= (at probe 0) 0) (pairp (member "#define __clang__ 1" (s/split-lines (at probe 1)))))
+             (at r 1) (default-compiler))))))))
+
 ;; Load all 8 MIR-Mob kit fragments as (name . source) pairs.
 (def- load-mob-frags () -> (list (pair str str)) !fs-ro
   (list (cons "tk_theme.aln" (read-file "lib/touch_kit/mob/tk_theme.aln"))
@@ -340,7 +360,7 @@
 
 ;; Verify MIR-Mob runtime scalar, VNode, and AM_EFF_NATIVE wire-byte parity against standard lib/touch_kit/*.aln.
 (def- test-std-vs-mob-parity () -> i64 (!io !fs !fs-ro !exec !try)
-  (let ((clang (nh/find-clang)))
+  (let ((clang (find-compiler)))
     (if (null clang)
       (progn (print "[SKIP] C11 std vs MIR-Mob runtime parity: clang not found") 0)
       (sh/with-temp-dir "tk-parity"
@@ -367,8 +387,7 @@
                       (w7 (cat "EFF[7]=3:" (dev-pay (dev/device-haptic caps "medium"))))
                       (_3 (if (fx> (len (at run 2)) 0) (print-err (s/trim (at run 2))) nil)))
                  (fx+ (chk (fx= (at run 0) 0) "std vs MIR-Mob scalar + VNode + URI + route parity in C11 am_vm")
-                      (chk (and (s/contains out w0) (s/contains out w1) (s/contains out w2) (s/contains out w3)
-                                (s/contains out w4) (s/contains out w5) (s/contains out w6) (s/contains out w7))
+                      (chk (equal out (cat w0 "\n" w1 "\n" w2 "\n" w3 "\n" w4 "\n" w5 "\n" w6 "\n" w7 "\n"))
                            "std vs MIR-Mob exact byte-for-byte AM_EFF_NATIVE/HAPTIC wire parity")))))))))))
 
 ;; Verify Swift 6 + Kotlin Compose codegen smoke on the full 8-fragment touch_kit reducer fixture.
@@ -406,12 +425,14 @@
     ((s/ends-with (kt/kotlinfile-path (car fs)) suffix) t)
     (t (has-kt-file? (cdr fs) suffix))))
 
-;; Node ESM harness testing all 21 unified-img-uris against ext/touch_kit/web/touch_kit_web.mjs.
+;; Node ESM harness testing all 24 unified-img-uris against ext/touch_kit/web/touch_kit_web.mjs.
 (def- node-img-uri-parity-src ((repo-root str)) -> str
   (cat "import assert from 'node:assert/strict';\n"
        "import { isSafeImageHttpsUrl, installTouchKitWebAdapter } from '" repo-root "/ext/touch_kit/web/touch_kit_web.mjs';\n"
        "import { AlienWebNativeRegistry } from '" repo-root "/ext/touch/web/am_web_native.mjs';\n"
        "const [wantBits, ...uris] = process.argv.slice(2);\n"
+       "assert.equal(uris.length, 24, 'exact URI corpus count');\n"
+       "assert.equal(wantBits.length, 24, 'exact URI bit count');\n"
        "class El {\n"
        "  constructor(tag) { this.tagName = tag.toUpperCase(); this.dataset = {}; this.attrs = new Map(); this.children = []; this.style = {}; this.isConnected = true; }\n"
        "  setAttribute(k, v) { this.attrs.set(k, String(v)); }\n"
@@ -438,7 +459,8 @@
        "  }\n"
        "  got += ok ? '1' : '0';\n"
        "}\n"
-       "assert.equal(got, wantBits, `Web image-URI parity mismatch: got=${got} want=${wantBits}`);\n"))
+       "assert.equal(got, wantBits, `Web image-URI parity mismatch: got=${got} want=${wantBits}`);\n"
+       "console.log('TK_URI_WEB_OK:24');\n"))
 
 ;; Verify Web touch_kit_web.mjs image-URI admission matches kernel.aln & tk_media.aln on all 24 corpus URIs.
 (def- test-web-image-uri-parity () -> i64 (!io !fs !fs-ro !exec !try)
@@ -453,10 +475,11 @@
                  (_w (write-file mjs-p (node-img-uri-parity-src root)))
                  (argv (cons node (cons mjs-p (cons want (unified-img-uris)))))
                  (r (sh/exec-cmd argv "")))
-            (fx+ (chk (equal want "110000000000000100000001")
+            (fx+ (chk (and (fx= (len (unified-img-uris)) 24) (fx= (len want) 24)
+                            (equal want "110000000000000100000001"))
                       (cat "unexpected unified 24-URI bitstring: " want))
-                 (chk (fx= (at r 0) 0)
-                      (cat "Web touch_kit_web.mjs unified image-URI parity failed: " (at r 2))))))))))
+                 (chk (and (fx= (at r 0) 0) (equal (at r 1) "TK_URI_WEB_OK:24\n"))
+                      (cat "Web touch_kit_web.mjs unified image-URI parity failed: " (at r 1) (at r 2))))))))))
 
 ;; Entrypoint executing std vs MIR-Mob parity, unified 3-validator image-URI corpus, and Swift/Kotlin codegen smoke checks.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)

@@ -26,6 +26,26 @@
 (def- chk ((ok bool) (msg str)) -> i64 !io
   (if ok 0 (progn (print-err (cat "[FAIL] test_forms_list: " msg)) 1)))
 
+;; Empty CLANG must not reach the harness's explicit-override check; preserve its normal PATH fallback.
+(def- default-compiler () -> (? str) (!fs-ro !exec)
+  (if (null (sh/getenv "CLANG")) (nh/find-clang)
+    (let ((r (sh/exec-cmd (list "/bin/sh" "-c"
+                   "p=$(command -v clang) && [ -f \"$p\" ] && [ -x \"$p\" ] && printf '%s' \"$p\"") "")))
+      (if (fx= (at r 0) 0) (at r 1) (sh/sys-which "clang")))))
+
+;; Nonempty CLANG fails closed; CC must be a Clang C driver because the parser uses -Xclang and LLVM IR.
+(def- find-compiler () -> (? str) (!fs-ro !exec)
+  (cond
+    ((not (equal (s/trim (sh/getenv-or "CLANG" "")) "")) (nh/find-clang))
+    ((equal (s/trim (sh/getenv-or "CC" "")) "") (default-compiler))
+    (t
+     (let ((r (sh/exec-cmd (list "/bin/sh" "-c"
+                    "p=$1; case $p in /*) ;; */*) exit 1;; *) p=$(command -v -- \"$p\") || exit 1;; esac; case ${p##*/} in clang) ;; clang-*) v=${p##*/clang-}; case $v in ''|*[!0-9]*) exit 1;; esac;; *) exit 1;; esac; [ -f \"$p\" ] && [ -x \"$p\" ] && printf '%s' \"$p\"" "_" (sh/getenv-or "CC" "")) "")))
+       (if (not (fx= (at r 0) 0)) (default-compiler)
+         (let ((probe (sh/exec-cmd (list (at r 1) "-dM" "-E" "-x" "c" "-") "")))
+           (if (and (fx= (at probe 0) 0) (pairp (member "#define __clang__ 1" (s/split-lines (at probe 1)))))
+             (at r 1) (default-compiler))))))))
+
 ;; Check whether PropI32 list ps contains property ID pid.
 (def- has-prop-i32? ((ps (list ui/PropI32)) (pid i64)) -> bool
   (cond
@@ -332,11 +352,12 @@
        "  assert.equal(inst.el.selectedIndex, 1, label + ': selectedIndex=1');\n"
        "  ac.abort();\n"
        "  inst.destroy();\n"
-       "}\n"))
+       "}\n"
+       "console.log('TK_PICKER_WEB_OK:2');\n"))
 
 ;; Validate real forms.aln + tk_forms.aln generated touch_kit.picker JSON against ext/touch_kit/web/touch_kit_web.mjs.
 (def- test-picker-web-interop-and-mob-list () -> i64 (!io !fs !fs-ro !exec !try)
-  (let ((clang (nh/find-clang))
+  (let ((clang (find-compiler))
         (node (sh/sys-which "node")))
     (cond
       ((null clang) (progn (print "[SKIP] tk_list negative-count + forms/tk_forms picker Web interop: clang not found") 0))
@@ -365,7 +386,9 @@
                              (sh/exec-cmd (list node mjs-p std-cfg mob-cfg) "")
                              (vec 1 "" (at ex 2)))))
                   (fx+ (chk (fx= (at ex 0) 0) (cat "Pure-Alien tk_list negative-count + tk_forms picker extract: " (at ex 2)))
-                       (chk (fx= (at nr 0) 0) (cat "Node touch_kit_web.mjs picker JSON validation: " (at nr 2))))))))))))))
+                       (chk (and (fx= (at nr 0) 0) (equal (at nr 1) "TK_PICKER_WEB_OK:2\n")
+                                 (not (equal std-cfg "")) (equal mob-cfg std-cfg))
+                            (cat "Node touch_kit_web.mjs picker JSON validation: " (at nr 1) (at nr 2))))))))))))))
 
 ;; Step Mode B ToastQueue through ticks start..end, returning the first tick where queue empties (-1 if still live).
 (def- mode-b-expire-tick ((q sheet/ToastQueue) (tick i64) (limit i64)) -> i64

@@ -23,6 +23,45 @@
 (def- chk ((ok bool) (msg str)) -> i64 !io
   (if ok 0 (progn (print-err (cat "[FAIL] test_device_caps: " msg)) 1)))
 
+;; Empty CLANG must not reach the harness's explicit-override check; preserve its normal PATH fallback.
+(def- default-compiler () -> (? str) (!fs-ro !exec)
+  (if (null (sh/getenv "CLANG")) (nh/find-clang)
+    (let ((r (sh/exec-cmd (list "/bin/sh" "-c"
+                   "p=$(command -v clang) && [ -f \"$p\" ] && [ -x \"$p\" ] && printf '%s' \"$p\"") "")))
+      (if (fx= (at r 0) 0) (at r 1) (sh/sys-which "clang")))))
+
+;; Nonempty CLANG fails closed; CC must be a Clang C driver because the parser uses -Xclang and LLVM IR.
+(def- find-compiler () -> (? str) (!fs-ro !exec)
+  (cond
+    ((not (equal (s/trim (sh/getenv-or "CLANG" "")) "")) (nh/find-clang))
+    ((equal (s/trim (sh/getenv-or "CC" "")) "") (default-compiler))
+    (t
+     (let ((r (sh/exec-cmd (list "/bin/sh" "-c"
+                    "p=$1; case $p in /*) ;; */*) exit 1;; *) p=$(command -v -- \"$p\") || exit 1;; esac; case ${p##*/} in clang) ;; clang-*) v=${p##*/clang-}; case $v in ''|*[!0-9]*) exit 1;; esac;; *) exit 1;; esac; [ -f \"$p\" ] && [ -x \"$p\" ] && printf '%s' \"$p\"" "_" (sh/getenv-or "CC" "")) "")))
+       (if (not (fx= (at r 0) 0)) (default-compiler)
+         (let ((probe (sh/exec-cmd (list (at r 1) "-dM" "-E" "-x" "c" "-") "")))
+           (if (and (fx= (at probe 0) 0) (pairp (member "#define __clang__ 1" (s/split-lines (at probe 1)))))
+             (at r 1) (default-compiler))))))))
+
+;; Require all nine stress-turn reports, once each, even when a broken driver exits zero.
+(def- stress-reports? ((out str)) -> bool
+  (let ((lines (stress-lines (s/split-lines out) nil)))
+    (and (fx= (len lines) 9)
+         (stress-labels? lines (list "share-64|-256}+pk32" "SOL-R1-12-RAW-WORST-Z" "SOL-R1-12-LCG-32X20-COMPILE"
+                                    "SOL-R1-12-LCG-32X20-MATCH" "OPUS-LCG-SHARE" "OPUS-LCG-CLIP"
+                                    "OPUS-ZERO-CACHE" "SOL-R1-12-OVER-CAP" "SOL-R1-12-RAW-WORST-QZJ")))))
+
+;; Keep stress reports without hiding their original order or duplicates.
+(def- stress-lines ((lines (list str)) (acc (list str))) -> (list str)
+  (if (null lines) (reverse acc)
+    (stress-lines (cdr lines) (if (s/starts-with (car lines) "AM_SLAB_FEED [") (cons (car lines) acc) acc))))
+
+;; Consume the exact ordered corpus instead of substring membership that accepts duplicate or missing turns.
+(def- stress-labels? ((lines (list str)) (labels (list str))) -> bool
+  (if (null labels) (null lines)
+    (and (pairp lines) (s/starts-with (car lines) (cat "AM_SLAB_FEED [" (car labels) "]: arena="))
+         (stress-labels? (cdr lines) (cdr labels)))))
+
 ;; Build a string from a list of raw bytes (for invalid UTF-8 / control-byte vectors).
 (def- bytes-from-list-loop ((bs (list i64)) (sb !strbuf)) -> str
   (if (null bs) (strbuf-to-str sb)
@@ -549,7 +588,7 @@
 
 ;; Compile and run the Pure-Alien native-service leaf + am_vm -23 + AM_SLAB_FEED stress driver.
 (def- test-c11-runtime-and-stress () -> i64 (!io !fs !fs-ro !exec !try)
-  (let ((clang (nh/find-clang)))
+  (let ((clang (find-compiler)))
     (if (null clang)
       (progn (print "[SKIP] C11 native-service leaf / am_vm -23 / AM_SLAB_FEED stress: clang not found") 0)
       (sh/with-temp-dir "tk-dev-c11"
@@ -579,7 +618,8 @@
                          (run (nh/compile-and-run-driver clang dir (list "device-caps" j-sh j-cb j-ou bc1 bc2))))
                     (if (fx> (len (at run 1)) 0) (print (s/trim (at run 1))) nil)
                     (if (fx> (len (at run 2)) 0) (print-err (s/trim (at run 2))) nil)
-                    (chk (fx= (at run 0) 0) "Pure-Alien native-service leaf + -23 cap denial + AM_SLAB_FEED stress"))))))))))))
+                    (chk (and (fx= (at run 0) 0) (stress-reports? (at run 1)))
+                         "Pure-Alien native-service leaf + -23 cap denial + exactly 9 AM_SLAB_FEED stress turns"))))))))))))
 
 ;; Verify production AMTouchKitAdapter.h flat-JSON/vault/notify helpers via Pure-Alien driver.
 (def- test-ios-adapter-flat-json () -> i64 (!io !fs !fs-ro !exec !try)
@@ -589,7 +629,7 @@
                           (s/contains hdr "am_tk_parse_vault_req")
                           (s/contains hdr "tkJsonDict"))
                      "AMTouchKitAdapter.h delegates flat-JSON to native-service leaf"))
-         (cc (nh/find-clang)))
+         (cc (find-compiler)))
     (if (null cc)
       (progn (print "[SKIP] C11 AMTouchKitAdapter flat-JSON harness: clang not found") f-hdr)
       (fx+ f-hdr

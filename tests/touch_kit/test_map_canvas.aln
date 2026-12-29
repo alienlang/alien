@@ -894,15 +894,44 @@
 ;; How often each tile is listed, by key and copy of the world.
 (def- names ((vs (list mc/VisTile)) (m (map i64 i64))) -> (map i64 i64) (if (null vs) m (names (cdr vs) (let ((k (fx+
   (fx* 8 (mc/vistile-key (car vs))) (fx+ 4 (mc/vistile-copy (car vs)))))) (map-put m k (fx+ 1 (map-get-or m k 0)))))))
-;; Tiles of a level whose square shows more than a sliver must be listed, once, and nothing else but slivers may be.
+;; Cache shared grid vertices by calling the production projection, never reimplementing its math.
+;; These low-zoom coordinates are exact dyadic fractions, identical to shown's x0 + side and y0 + side.
+(def- grid-points ((c mc/MapCam) (z i64) (copy i64) (i i64) (acc (list (pair f64 f64))))
+    -> (vec (pair f64 f64))
+  (let* ((width (fx+ (fxshl 1 z) 1)) (total (fx* width width)) (side (f64/ 1.0 (f64 (fxshl 1 z)))))
+    (if (fx= i total) (apply vec (reverse acc))
+      (grid-points c z copy (fx+ i 1)
+        (cons (corner c (f64+ (f64 copy) (f64* side (f64 (fxmod i width))))
+                       (f64* side (f64 (fx/ i width)))) acc)))))
+
+;; Clip the same four projected corners as shown, in the same order.
+(def- cached-shown ((c mc/MapCam) (z i64) (x i64) (y i64) (points (vec (pair f64 f64)))) -> f64
+  (let* ((width (fx+ (fxshl 1 z) 1)) (i (fx+ x (fx* y width)))
+         (ps (clip-all (list (at points i) (at points (fx+ i 1)) (at points (fx+ i (fx+ width 1)))
+                            (at points (fx+ i width))) 0 (mc/mapcam-w c) (mc/mapcam-h c))))
+    (if (null ps) 0.0 (area ps (car ps) 0.0))))
+
+;; Tiles of a level whose square shows more than a sliver must be listed, once, with no fewer oracle cases.
+(def- brute-tiles ((c mc/MapCam) (z i64) (i i64) (n i64) (copy i64) (m (map i64 i64))
+                  (points (vec (pair f64 f64))) (bad i64) (seen i64)) -> (pair i64 i64)
+  (if (fx>= i n) (cons bad seen)
+    (let* ((x (fxand i (fx- (fxshl 1 z) 1))) (y (fxshr i z)) (a (cached-shown c z x y points))
+           (listed (map-get-or m (fx+ (fx* 8 (mc/tile-key z x y)) (fx+ 4 copy)) 0)))
+      (brute-tiles c z (fx+ i 1) n copy m points
+        (if (or (fx> listed 1) (and (f64> a 0.01) (fx= listed 0))
+                (and (f64= a 0.0) (fx= listed 1) (f64= (shown (grown c) z x y copy) 0.0))) (fx+ bad 1) bad)
+        (fx+ seen 1)))))
+
+;; Each world copy owns its vertex cache; pin its size and compare the two diagonal corner tiles bit for bit.
 (def- brute ((c mc/MapCam) (z i64) (i i64) (n i64) (lo i64) (hi i64) (m (map i64 i64)) (bad i64)) -> i64
-  (cond
-    ((fx> lo hi) bad)
-    ((fx>= i n) (brute c z 0 n (fx+ lo 1) hi m bad))
-    (t (let* ((x (fxand i (fx- (fxshl 1 z) 1))) (y (fxshr i z)) (a (shown c z x y lo))
-      (listed (map-get-or m (fx+ (fx* 8 (mc/tile-key z x y)) (fx+ 4 lo)) 0)))
-         (brute c z (fx+ i 1) n lo hi m (if (or (fx> listed 1) (and (f64> a 0.01) (fx= listed 0))
-           (and (f64= a 0.0) (fx= listed 1) (f64= (shown (grown c) z x y lo) 0.0))) (fx+ bad 1) bad))))))
+  (if (fx> lo hi) bad
+    (let* ((points (grid-points c z lo 0 nil)) (width (fx+ (fxshl 1 z) 1)) (last (fx- width 2))
+           (pinned (and (fx= (len points) (fx* width width))
+                        (f64= (cached-shown c z 0 0 points) (shown c z 0 0 lo))
+                        (f64= (cached-shown c z last last points) (shown c z last last lo))))
+           (checked (brute-tiles c z i n lo m points bad 0)))
+      (brute c z 0 n (fx+ lo 1) hi m
+        (fx+ (car checked) (if (and pinned (fx= (cdr checked) (fx- n i))) 0 1))))))
 ;; The same view, half a point larger on every side.
 (def- grown ((c mc/MapCam)) -> mc/MapCam (mc/make-mapcam (mc/mapcam-x c) (mc/mapcam-y c) (mc/mapcam-zoom c)
   (mc/mapcam-turn c) (f64+ 1.0 (mc/mapcam-w c)) (f64+ 1.0 (mc/mapcam-h c))))
@@ -1206,8 +1235,8 @@
 (def- few ((n i64) (acc (list i64))) -> (list i64)
   (if (fx= n 0) acc (few (fxshr n 2) (if (fx= (fxand n 3) 0) acc (cons (fxand n 3) acc)))))
 ;; All pairs of such lists, one after the other.
-(def- few-wishes ((n i64) (bad i64)) -> i64
-  (if (fx= n 65536) bad
+(def- few-wishes ((n i64) (bad i64)) -> (pair i64 i64)
+  (if (fx= n 65536) (cons bad n)
     (let ((a (few (fxshr n 8) nil)))
       (few-wishes (fx+ n 1) (if (wish? a (few (fxand n 255) nil) (wanting a)) bad (fx+ bad 1))))))
 ;; Sets of 50 to 129 keys that give way to none, to themselves in another order, or to all but one.
@@ -1267,7 +1296,9 @@
   (let ((r (walks 71 6000 0 0)))
     (fx+ (fx+ (verdict "tiles of a full walk" (car r) 6000) (chk (fx> (cdr r) 200) "a full walk of many tiles"))
          (fx+ (fx+ (verdict "visible sets that change little" (wishes 72 4000 (mc/pyr-new) nil 0) 4000)
-                   (fx+ (verdict "small visible sets" (few-wishes 0 0) 65536)
+                   (fx+ (let ((r (few-wishes 0 0)))
+                          (fx+ (verdict "small visible sets" (car r) 65536)
+                               (chk (fx= (cdr r) 65536) "small visible sets: expected 65536 executed cases")))
                         (verdict "large visible sets" (many-wishes 50 0) 240)))
               (fx+ (fx+ (chk (ends?) "stand-ins at the root and at level 24")
                         (verdict "blocks of tiles" (blocks 0 0) 196))
@@ -1367,6 +1398,10 @@
 
 ;; --- Compact Wasm32 ---
 
+(import sh :as sh)
+(import str :as s)
+(import testkit :as tk)
+
 ;; What is above that line builds for Wasm32 too, where a program cannot run others. This runs a module under Node, and
 ;; fails for any error that it reports.
 (def- wasi-js () -> str
@@ -1381,7 +1416,8 @@
        ".catch(e=>{console.error(e&&e.message?e.message:e);process.exit(3);});"))
 ;; Build the part above that line with the worst orders as its program, without tail calls and on a stack of 192 KiB.
 (def- wasm-sh () -> str
-  (cat "command -v node >/dev/null || exit 77; d=$(mktemp -d) || exit 1; trap 'rm -rf \"$d\"' EXIT; "
+  (cat "command -v node >/dev/null || exit 77; d=$(mktemp -d \"${TMPDIR:-/tmp}/tk-map-wasm.XXXXXXXX\") || exit 1; "
+       "trap 'rm -rf -- \"$d\"' EXIT; "
        "sed '/^;; --- Compact Wasm32 ---$/,$d' tests/touch_kit/test_map_canvas.aln > \"$d/w.aln\" && "
        "echo '(def main () -> i64 !io (worst-orders))' >> \"$d/w.aln\" && "
        "build/alien -O2 --target wasm32-wasi --wasm-compact --wasm-no-tail-call --strict-types --lib-dir lib "
@@ -1393,8 +1429,8 @@
       (chk (and (equal rc 0) (equal (at r 1) "[PASS] worst orders\n"))
         (cat "worst orders on compact Wasm32: " (at r 1) (at r 2))))))
 
-;; Run every check and say how it went.
-(def xa-cli-main () -> i64 (!io !exec)
+;; Run every native check; the independent compact Wasm gate runs alongside this work.
+(def- host-checks () -> i64 (!io !exec)
   (let* ((l (live-on (make-life (mc/pyr-new) (mc/make-mapcam 0.4 0.5 5.0 0.0 700.0 500.0) 99 1 (map) (map) 0 0.0) 3000))
          (one (list (mc/make-vistile (mc/tile-key 0 0 0) 0 0.0))) (w (waits (mc/pyr-new) one 0.0 8 ""))
          (cam (fx+ (fx+ (verdict "screen and world" (trips 1 100000 0) 100000)
@@ -1408,7 +1444,7 @@
                            (chk (and (short-way? t 0.0) (short-way? nil 0.5)) "the short way round"))))
          (tiles (fx+ (fx+ (verdict "visible sets" (covers 6 400 0) 400) (chk (deep?) "tiles at zoom 24"))
                      (fx+ (verdict "draw lists" (holes 7 400 0) 24000) (verdict "a long pan" (life-bad l) 3000))))
-         (cuts (fx+ (short-cuts) (fx+ (worst-orders) (on-wasm))))
+         (cuts (fx+ (short-cuts) (worst-orders)))
          (handles (fx+ (chk (keeps?) "a second picture and a small cap") (chk (same-time?) "handle ties")))
          (stops (fx+ (fx+ (quick-back) (quick-limits)) (fx+ (fx+ (pan-rests) (pinch-rests)) (fx+ (tighter) (between)))))
          (stray (fx+ (fx+ (stray-times) (stray-speeds)) (fx+ (fx+ (back-in-time) (stray-flights))
@@ -1417,5 +1453,49 @@
            (fx+ (fx+ stops (fx+ stray (pair-reports))) (fx+ (edges) (orders)))))
          (retry (chk (equal w " 0 1 3 7 15 31 61 91") (cat "pauses after failures:" w)))
          (bad (fx+ (fx+ (fx+ cam acts) (fx+ motion tiles)) (fx+ (fx+ handles cuts) (fx+ rules retry)))))
-    (print (if (fx= bad 0) "[PASS] test_map_canvas" "[FAIL] test_map_canvas"))
+    (print (if (fx= bad 0) "[PASS] test_map_canvas host" "[FAIL] test_map_canvas host"))
     (if (fx= bad 0) 0 1)))
+
+;; Replay child output in host/Wasm order, requiring both status and exact completion markers.
+;; Suppress only our internal markers so the public success transcript stays unchanged.
+(def- shard-results ((rs (list (tuple str i64 str str i64))) (bad i64)) -> i64 !io
+  (if (null rs) bad
+    (let* ((r (car rs)) (marker (cat "[PASS] test_map_canvas " (at r 0)))
+           (text (cat (at r 2) "\n" (at r 3)))
+           (ok (and (fx= (at r 1) 0) (tk/has-output-line (at r 2) marker) (null (tk/fail-lines text)))))
+      (print-shard-lines (s/split-lines (at r 2)) marker)
+      (if (equal (at r 3) "") nil (print-err (s/trim (at r 3))))
+      (if ok nil (print-err (cat "[FAIL] test_map_canvas " (at r 0) ": missing completion or failed child")))
+      (shard-results (cdr rs) (if ok bad (fx+ bad 1))))))
+
+;; Keep every child diagnostic except its exact internal success marker.
+(def- print-shard-lines ((lines (list str)) (marker str)) -> i64 !io
+  (if (null lines) 0
+    (progn (if (or (equal (car lines) marker) (equal (car lines) "")) nil (print (car lines)))
+           (print-shard-lines (cdr lines) marker))))
+
+;; Run two independent processes in private scratch directories, respecting a one-job/one-CPU budget.
+(def- parallel-checks () -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (sh/with-temp-dir "tk-map"
+    (lambda ((tmp str)) -> i64
+      (let* ((host (cat tmp "/host")) (wasm (cat tmp "/wasm"))
+             (_dirs (if (and (sh/mkdir-p host) (sh/mkdir-p wasm)) t (error "[FAIL] map shard scratch creation")))
+             (cmd (list "build/alien-run" "--lib-dir" "lib" "tests/touch_kit/test_map_canvas.aln"))
+             (jobs (list (vec "host" (append cmd (list "--host-checks")) (list (cons "TMPDIR" host)) nil 300)
+                         (vec "wasm" (append cmd (list "--wasm-checks")) (list (cons "TMPDIR" wasm)) nil 300)))
+             (workers (if (or (fx< (sh/nproc) 2) (equal (sh/getenv "JOBS") "1")) 1 2))
+             (results (sh/run-parallel workers jobs))
+             (bad (fx+ (if (and (fx= (len results) 2) (equal (at (car results) 0) "host")
+                               (equal (at (car (cdr results)) 0) "wasm")) 0 1)
+                       (shard-results results 0))))
+        (print (if (fx= bad 0) "[PASS] test_map_canvas" "[FAIL] test_map_canvas"))
+        (if (fx= bad 0) 0 1)))))
+
+;; Partial child modes never claim the whole suite passed, and unknown options fail closed.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (let ((args (cdr (sys-argv))))
+    (cond ((null args) (parallel-checks))
+          ((equal args (list "--host-checks")) (host-checks))
+          ((equal args (list "--wasm-checks"))
+           (let ((bad (on-wasm))) (if (fx= bad 0) (print "[PASS] test_map_canvas wasm") nil) bad))
+          (t (progn (print-err "[FAIL] test_map_canvas: unsupported arguments") 1)))))
