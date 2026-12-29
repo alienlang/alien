@@ -390,7 +390,13 @@
     (xa-air-m4b-write-cstr-fd2 "m4b_msg_bench_pfx")
     (mov-rm 6 5 -72) (mov-ri 7 2) (call "m4b_write_u64")
     (xa-air-m4b-write-cstr-fd2 "m4b_msg_dot")
-    (mov-rm 6 5 -80) (mov-ri 7 2) (call "m4b_write_u64")
+    ;; The remainder is 0..999 microseconds: emit exactly three decimal digits.
+    ;; Reuse the whole-ms slot after printing it; no GC or live value is displaced.
+    (mov-rm 0 5 -80) (mov-ri 1 100) (mov-ri 2 0) (div-r 1)
+    (add-ri 0 48) (mov-mr8 5 -72 0)
+    (mov-rr 0 2) (mov-ri 1 10) (mov-ri 2 0) (div-r 1)
+    (add-ri 0 48) (add-ri 2 48) (mov-mr8 5 -71 0) (mov-mr8 5 -70 2)
+    (mov-ri 7 2) (lea-rm 6 5 -72) (mov-ri 2 3) (call "rt_write_all")
     (xa-air-m4b-write-cstr-fd2 "m4b_msg_nl")
     (label ".Lm4b_rc_out")
     (mov-rm 7 5 -32) (mov-rrip 6 "m4b_opt_fmtprog") (cmp-ri 6 0) (jcc "e" ".Lm4b_rc_raw")
