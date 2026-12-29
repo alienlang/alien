@@ -1,12 +1,12 @@
 ;;; Shared Clang C-driver selection for the Touch benchmark harnesses.
 
 (module abi.toolchain
-  (export find-clang require-clang self-check)
+  (export find-clang require-clang self-check clang-c-driver? resolve-clang select-clang blank?)
 
   (import sh :as sh)
 
   ;; Empty or all-ASCII-whitespace environment values mean no explicit compiler was requested.
-  (def- blank? ((s str) (i i64)) -> bool
+  (def blank? ((s str) (i i64)) -> bool
     (if (fx>= i (len s)) t
       (let ((b (byte s i)))
         (and (or (fx= b 32) (and (fx>= b 9) (fx<= b 13))) (blank? s (fx+ i 1))))))
@@ -18,7 +18,7 @@
 
   ;; Resolve one executable on PATH, including explicit paths, without changing its arguments.
   (def- executable ((name str)) -> str !exec
-    (let ((r (sh/exec-cmd (list "/bin/sh" "-c" "command -v \"$1\"" "_" name) "")))
+    (let ((r (sh/exec-cmd (list "/bin/sh" "-c" "p=$(command -v \"$1\") && [ -f \"$p\" ] && [ -x \"$p\" ] && printf '%s' \"$p\"" "_" name) "")))
       (if (fx= (at r 0) 0) (sub (at r 1) 0 (eol-end (at r 1) (len (at r 1)))) "")))
 
   ;; Match the entire predefined macro line, never a prefix such as __clang__ 10.
@@ -26,24 +26,79 @@
     (and (fx>= (string-find (cat "\n" s) "\n#define __clang__ 1\n" 0) 0)
          (fx< (string-find (cat "\n" s) "\n#define __cplusplus " 0) 0)))
 
-  ;; Forced C input is CWD-independent but overrides clang++, so reject C++ driver names first.
-  (def- clang-c-driver? ((cc str)) -> bool !exec
+  ;; PATH timers are optional: accept only implementations supporting the probe's kill grace.
+  (def- working-timer ((name str)) -> (? str) !exec
+    (let ((p (requested name)))
+      (if (and (not (equal p ""))
+               (fx= (at (sh/exec-cmd (list p "-k" "1" "--" "1" "/bin/sh" "-c" ":") "") 0) 0)) p nil)))
+
+  ;; Probe only a resolved path, rejecting C++ names before forcing C input.
+  ;; Allow slow first answers but never skip or fall through after a 60-second timeout.
+  (def- path-clang? ((cc str)) -> bool (!exec !io)
     (if (or (equal cc "") (fx>= (string-find (sh/basename cc) "++" 0) 0)) nil
-      (let ((r (sh/exec-cmd (list cc "-dM" "-E" "-x" "c" "/dev/null") "")))
-        (and (fx= (at r 0) 0) (clang-macros? (at r 1))))))
+      (let* ((timer (or (let ((p (executable "/usr/bin/timeout"))) (if (equal p "") nil p))
+                       (working-timer "timeout") (working-timer "gtimeout")))
+             (argv (list cc "-dM" "-E" "-x" "c" "/dev/null"))
+             (r (sh/exec-cmd (if (null timer) argv
+                              (append (list timer "-k" "2" "--" "60") argv)) "")))
+        (if (and (not (null timer)) (or (fx= (at r 0) 124) (fx= (at r 0) 137)))
+          (error (cat "Touch benchmark: Clang probe timed out after 60s: '" cc "'"))
+          (and (fx= (at r 0) 0) (clang-macros? (at r 1)))))))
+
+  ;; Resolve a name once and return the exact path used by the successful probe.
+  (def resolve-clang ((name str)) -> (? str) (!exec !io)
+    (let ((cc (requested name))) (if (path-clang? cc) cc nil)))
+
+  ;; Boolean callers use the same resolved-path probe as inspection and selection.
+  (def clang-c-driver? ((cc str)) -> bool (!exec !io)
+    (not (null (resolve-clang cc))))
+
+  ;; Probe every directory separately so a non-Clang PATH fake cannot hide a later real driver.
+  ;; Empty PATH entries are deliberately not searched as the current directory.
+  (def- in-dirs ((name str) (dirs str) (start i64)) -> (? str) (!exec !io)
+    (if (fx>= start (len dirs)) nil
+      (let* ((colon (string-find dirs ":" start))
+             (end (if (fx< colon 0) (len dirs) colon))
+             (cc (if (and (fx< start end) (fx= (byte dirs start) 47))
+                   (executable (cat (sub dirs start end) "/" name)) "")))
+        (if (path-clang? cc) cc (in-dirs name dirs (fx+ end 1))))))
+
+  ;; Match sh/which's system and user-local discovery without its permission policy rejecting shared Clang dirs.
+  (def- search-dirs () -> str !exec
+    (let ((home (sh/getenv-or "HOME" "")))
+      (cat (sh/getenv-or "PATH" "") ":/usr/bin:/bin:/usr/local/bin"
+           (if (equal home "") "" (cat ":" home "/.local/bin")))))
+
+  ;; Explicit names use only absolute search entries and never bypass a bad first executable.
+  (def- first-executable ((name str) (dirs str) (start i64)) -> str !exec
+    (if (fx>= start (len dirs)) ""
+      (let* ((colon (string-find dirs ":" start))
+             (end (if (fx< colon 0) (len dirs) colon))
+             (cc (if (and (fx< start end) (fx= (byte dirs start) 47))
+                   (executable (cat (sub dirs start end) "/" name)) "")))
+        (if (equal cc "") (first-executable name dirs (fx+ end 1)) cc))))
+
+  ;; Preserve explicit paths and whitespace bytes; bare names prefer absolute PATH over system folders.
+  (def- requested ((name str)) -> str !exec
+    (cond
+      ((blank? name 0) "")
+      ((fx>= (string-find name "/" 0) 0) (executable name))
+      (t (first-executable name (search-dirs) 0))))
+
+  ;; Select supplied environment values with one canonical C macro probe and fail-closed CLANG precedence.
+  ;; Compound CC (for example "ccache clang") is not one executable and falls through to discovered Clang.
+  (def select-clang ((explicit str) (cc-env str)) -> (? str) (!exec !io)
+    (if (not (blank? explicit 0))
+      (let ((cc (requested explicit)))
+        (if (path-clang? cc) cc
+          (error (cat "Touch benchmark: CLANG is not an executable Clang C driver: '" explicit "'"))))
+      (let ((cc (requested cc-env)))
+        (if (path-clang? cc) cc
+          (or (in-dirs "clang" (search-dirs) 0) (in-dirs "cc" (search-dirs) 0))))))
 
   ;; Nonblank CLANG fails closed; absence of implicit candidates returns nil for optional arms.
-  ;; Compound CC (for example "ccache clang") is not one executable and falls through to PATH clang.
   (def find-clang () -> (? str) (!exec !io)
-    (let ((explicit (sh/getenv-or "CLANG" "")))
-      (if (not (blank? explicit 0))
-        (let ((cc (executable explicit)))
-          (if (clang-c-driver? cc) cc
-            (error (cat "Touch benchmark: CLANG is not an executable Clang C driver: '" explicit "'"))))
-        (let ((cc (executable (sh/getenv-or "CC" ""))))
-          (if (clang-c-driver? cc) cc
-            (let ((fallback (executable "clang")))
-              (if (clang-c-driver? fallback) fallback nil)))))))
+    (select-clang (sh/getenv-or "CLANG" "") (sh/getenv-or "CC" "")))
 
   ;; Pure regressions run in the Touch self-check even when the optional Clang arm is absent.
   (def self-check () -> bool

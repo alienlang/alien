@@ -6,8 +6,10 @@
 ;;; Builds Typed Alien-S (.als) objects for host slab addresses, OS monotonic clock IDs, and VM-only AOT fallbacks.
 
 (import abi.header_check :as hdr)
+(import abi.toolchain :as tc)
 (import result :as res)
 (import sh :as sh)
+(import str :as s)
 (import valgrind_support :as vgs)
 (import touch.fe_sexpr :as sx)
 (import touch.layout_build :as layout-build)
@@ -308,7 +310,7 @@
        (print-err "[FAIL] Touch bench ABI: app table check failed")
        nil)
       ((equal cc "") nil)
-      (t (and (hdr/check-app cc release)
+      (t (and (hdr/inspect-app cc release)
               (babi-cc-oracle-ok? cc (append (list "-Iext/touch/core") (if release (list "-DALIEN_TOUCH_RELEASE") nil))))))))
 
 ;; Check engine_ffi.aln ABI layouts, clock target, and the checked-in touch_test_abi.c oracle.
@@ -322,7 +324,7 @@
        (print-err "[FAIL] Touch bench ABI: engine table check failed")
        nil)
       ((equal cc "") nil)
-      (t (and (hdr/check-engine cc (babi-clock-id target) release)
+      (t (and (hdr/inspect-engine cc (babi-clock-id target) release)
               (babi-cc-oracle-ok? cc
                 (append (list "-DAM_TEST_WITH_IOS" "-DAM_TEST_WITH_POSIX" "-Iext/touch/core" "-Iext/touch/ios")
                         (if release (list "-DALIEN_TOUCH_RELEASE") nil))))))))
@@ -346,7 +348,7 @@
        (print-err "[FAIL] Touch bench ABI: anim table check failed")
        nil)
       ((equal cc "") nil)
-      (t (and (hdr/check-anim cc (babi-clock-id target))
+      (t (and (hdr/inspect-anim cc (babi-clock-id target))
               (babi-cc-oracle-ok? cc (list "-DAM_TEST_ONLY_ANIM" "-DAM_TEST_WITH_ANIM" "-Iext/touch/core")))))))
 
 ;; Check edit_reload_host.aln ABI layouts, clock target, and the checked-in touch_test_abi.c oracle.
@@ -360,8 +362,12 @@
        (print-err "[FAIL] Touch bench ABI: edit table check failed")
        nil)
       ((equal cc "") nil)
-      (t (and (hdr/check-edit cc (babi-clock-id target))
+      (t (and (hdr/inspect-edit cc (babi-clock-id target))
               (babi-cc-oracle-ok? cc (list "-DAM_TEST_WITH_POSIX" "-Iext/touch/core")))))))
+
+;; Keep imported aliases at the file boundary; the public module delegates to this validator.
+(def- babi-compiler ((cc str)) -> str (!io !exec !fs-ro)
+  (hdr/compiler cc))
 
 (module bench_abi
   (export check-app check-engine check-anim check-edit slab-argv clock-id clock-obj no-aot-obj)
@@ -384,19 +390,19 @@
 
   ;; Check app_host.aln ABI layouts against touch.proto_ids, touch_abi.aln, and touch_test_abi.c.
   (def check-app ((cc str) (release bool)) -> bool (!io !exec !fs-ro)
-    (babi-check-app cc release))
+    (babi-check-app (babi-compiler cc) release))
 
   ;; Check engine_ffi.aln ABI layouts against touch.proto_ids, touch_abi.aln, and touch_test_abi.c.
   (def check-engine ((cc str) (target str) (release bool)) -> bool (!io !exec !fs-ro)
-    (babi-check-engine cc target release))
+    (babi-check-engine (babi-compiler cc) target release))
 
   ;; Check anim_bench.aln ABI layouts against touch_abi.aln and touch_test_abi.c.
   (def check-anim ((cc str) (target str)) -> bool (!io !exec !fs-ro)
-    (babi-check-anim cc target))
+    (babi-check-anim (babi-compiler cc) target))
 
   ;; Check edit_reload_host.aln ABI layouts against touch_abi.aln and touch_test_abi.c.
   (def check-edit ((cc str) (target str)) -> bool (!io !exec !fs-ro)
-    (babi-check-edit cc target)))
+    (babi-check-edit (babi-compiler cc) target)))
 
 ;; ---- End-to-End Verification Suite (`alien-run bench/touch/bench_abi.aln`) ----
 
@@ -422,11 +428,6 @@
       ((and (equal os "Linux") (or (equal arch "arm64") (equal arch "aarch64"))) "aarch64-linux")
       ((and (equal os "Linux") (equal arch "x86_64")) "x86-64-linux")
       (t ""))))
-
-;; Locate host C compiler (`clang` or `cc`) for linking engine C sources.
-(def- babi-find-cc () -> (? str) (!fs-ro !exec)
-  (let ((c1 (sh/which "clang")))
-    (if (not (null c1)) c1 (sh/which "cc"))))
 
 ;; Mutate one struct size in `tb` for negative fail-closed self-checks.
 (def- babi-tamper-sz ((tb BabiTable) (snm str) (bad-sz i64)) -> BabiTable
@@ -515,23 +516,172 @@
     (and (equal (hdr/macros-ok (cat "#define A 24" (car suffixes) "\n") (list "#define A 24") nil) valid)
          (babi-int-suffixes-ok? (cdr suffixes) valid))))
 
-;; Run live header_check.aln negative tests against real Clang dumps and synthetic bad inputs.
-(def- babi-test-hdr-negatives ((dir str) (cc str) (tgt str)) -> i64 (!io !fs !fs-ro !exec)
-  (let ((c (hdr/compiler cc)))
+;; Distinct working wrappers keep precedence checks meaningful, without assuming any Clang install path.
+(def- babi-clang-wrapper ((path str) (cc str)) -> bool (!fs !exec)
+  (write-file path (cat "#!/bin/sh\nPATH='" (s/replace-all (sh/getenv-or "PATH" "") "'" "'\\''")
+                       "' exec '" (s/replace-all cc "'" "'\\''") "' \"$@\"\n"))
+  (sh/chmod "755" path))
+
+;; Run environment-sensitive selection in a child so each case has an isolated CLANG and CC.
+(def- babi-toolchain-case ((prog str) (clang str) (cc str) (caller str)) -> (tuple i64 str str) !exec
+  (sh/exec-env (list (cons "CLANG" clang) (cons "CC" cc))
+    (append (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "--lib-dir" "bench/touch" prog)
+            (if (equal caller "") nil (list caller))) ""))
+
+;; Isolate discovery directories and preserve the same child runner as the precedence tests.
+(def- babi-search-case ((prog str) (env (list (pair str str))) (caller str)) -> (tuple i64 str str) !exec
+  (sh/exec-env env
+    (append (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "--lib-dir" "bench/touch" prog)
+            (if (equal caller "") nil (list caller))) ""))
+
+;; Synthetic exit statuses need a timer even on hosts without coreutils or with a replaced PATH.
+(def- babi-test-timer ((dir str)) -> bool (!fs !exec)
+  (let ((path (cat dir "/timeout")))
+    (write-file path "#!/bin/sh\n[ \"$1\" = -k ] || exit 1\nshift 2\n[ \"$1\" = -- ] || exit 1\nshift 2\nexec \"$@\"\n")
+    (sh/chmod "755" path)))
+
+;; Search past self-contained non-Clang fakes, resolve bare names once, and find user-local drivers outside PATH.
+(def- babi-test-search ((dir str) (cc str) (prog str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((fake-dir (cat dir "/fake-path")) (good-dir (cat dir "/good-path"))
+         (home (cat dir "/home")) (local-dir (cat home "/.local/bin"))
+         (_ (sh/mkdir-p fake-dir)) (_ (sh/mkdir-p good-dir)) (_ (sh/mkdir-p local-dir))
+         (good (cat good-dir "/clang")) (bare (cat good-dir "/cc"))
+         (local (cat local-dir "/clang")) (named-local (cat local-dir "/touch-local-clang"))
+         (ready (and (babi-clang-wrapper good cc) (babi-clang-wrapper bare cc)
+                     (babi-clang-wrapper local cc) (babi-clang-wrapper named-local cc)))
+         (_ (write-file (cat fake-dir "/clang") "#!/bin/sh\nprintf '#define __GNUC__ 14\\n'\nexit 0\n"))
+         (_ (sh/chmod "755" (cat fake-dir "/clang")))
+         (path (cat fake-dir ":" good-dir ":/usr/bin:/bin"))
+         (env (list (cons "CLANG" "") (cons "CC" "") (cons "PATH" path) (cons "HOME" home)))
+         (later (babi-search-case prog env ""))
+         (explicit (babi-search-case prog (append env (list (cons "CLANG" "clang"))) ""))
+         (caller (babi-search-case prog env "cc"))
+         (blank (babi-search-case prog (append env (list (cons "CLANG" " \t\n\r"))) "resolve-blank"))
+         (filtered (babi-search-case prog
+                     (list (cons "CLANG" "clang") (cons "CC" "")
+                           (cons "PATH" (cat ":.:relative:" good-dir)) (cons "HOME" home)) ""))
+         (home-env (list (cons "CLANG" "") (cons "CC" "") (cons "PATH" "/nonexistent") (cons "HOME" home)))
+         (home-only (babi-search-case prog home-env ""))
+         (timeout-dir (cat dir "/timeout-path")) (_ (sh/mkdir-p timeout-dir))
+         (_ (babi-test-timer timeout-dir))
+         (timeout-cc (cat timeout-dir "/clang"))
+         (_ (babi-clang-wrapper timeout-cc (cat dir "/clang-timed-out")))
+         (timeout (babi-search-case prog
+                    (append env (list (cons "PATH" (cat timeout-dir ":" good-dir)))) ""))
+         (killed-dir (cat dir "/killed-path")) (_ (sh/mkdir-p killed-dir))
+         (_ (babi-test-timer killed-dir))
+         (killed-cc (cat killed-dir "/clang"))
+         (_ (babi-clang-wrapper killed-cc (cat dir "/clang-killed")))
+         (killed (babi-search-case prog
+                   (append env (list (cons "PATH" (cat killed-dir ":" good-dir)))) ""))
+         (home-name (babi-search-case prog (append home-env (list (cons "CLANG" "touch-local-clang"))) "")))
+    (+ (babi-expect (and ready (fx= (at later 0) 0) (equal (at later 1) good)
+                         (fx= (at explicit 0) 1)
+                         (babi-has-sub (at explicit 2) "CLANG is not an executable Clang C driver"))
+         "implicit search passes self-contained non-Clang fake while explicit clang fails closed")
+       (babi-expect (and (fx= (at caller 0) 0) (equal (at caller 1) bare))
+         "bare caller cc resolves once for both probing and live header inspection")
+       (babi-expect (and (fx= (at blank 0) 0) (equal (at blank 1) good))
+         "resolve-clang-with ignores whitespace-only CLANG and uses its supplied path")
+       (babi-expect (and (fx= (at filtered 0) 0) (equal (at filtered 1) good))
+         "bare CLANG skips empty and relative PATH entries")
+       (babi-expect (and (fx= (at timeout 0) 1)
+                         (babi-has-sub (at timeout 2)
+                           (cat "Touch benchmark: Clang probe timed out after 60s: '" timeout-cc "'")))
+         "implicit PATH probe status 124 fails closed instead of selecting a later Clang")
+       (babi-expect (and (fx= (at killed 0) 1)
+                         (babi-has-sub (at killed 2)
+                           (cat "Touch benchmark: Clang probe timed out after 60s: '" killed-cc "'")))
+         "implicit PATH probe status 137 fails closed instead of selecting a later Clang")
+       (babi-expect (and (fx= (at home-name 0) 0) (equal (at home-name 1) named-local))
+         "explicit bare compiler found only in HOME/.local/bin outside PATH")
+       (cond
+         ((or (not (fx= (at home-only 0) 0)) (equal (at home-only 1) ""))
+          (babi-expect nil "implicit HOME-only discovery child finds a compiler"))
+         ((equal (at home-only 1) local)
+          (babi-expect t "implicit Clang found only in HOME/.local/bin outside PATH"))
+         (t (print "  [SKIP] implicit HOME-only Clang: system Clang takes precedence") 0)))))
+
+;; Test precedence, fail-closed requests, C++ rejection and partial-output failures in every fast run.
+(def- babi-test-toolchain ((dir str) (cc str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((one (cat dir "/clang-one")) (two (cat dir "/clang-two"))
+         (cxx (cat dir "/clang++")) (bad (cat dir "/clang-bad"))
+         (fail-dump (cat dir "/clang-failed-dump")) (timed-out (cat dir "/clang-timed-out"))
+         (killed (cat dir "/clang-killed"))
+         (prog (cat dir "/select_clang.aln"))
+         (ready (and (babi-clang-wrapper one cc) (babi-clang-wrapper two cc)
+                     (babi-clang-wrapper cxx cc)))
+         (_ (write-file bad "#!/bin/sh\necho '#define OTHER 1'\n"))
+         (_ (write-file fail-dump "#!/bin/sh\necho '#define __clang__ 1'\nexit 1\n"))
+         (_ (sh/chmod "755" bad)) (_ (sh/chmod "755" fail-dump))
+         (_ (write-file timed-out "#!/bin/sh\nexit 124\n")) (_ (sh/chmod "755" timed-out))
+         (_ (write-file killed "#!/bin/sh\nexit 137\n")) (_ (sh/chmod "755" killed))
+         (_ (write-file prog
+              (cat "(import abi.toolchain :as tc)\n(import abi.header_check :as hdr)\n(import sh :as sh)\n"
+                   "(def xa-cli-main () -> i64 (!exec !io !fs-ro)\n"
+                   "  (let* ((caller (if (= (len (sys-argv)) 2) (cadr (sys-argv)) \"\"))\n"
+                   "         (cc (cond ((equal caller \"resolve-blank\")\n"
+                   "                    (hdr/resolve-clang-with \"\" (sh/getenv-or \"CLANG\" \"\")\n"
+                   "                      (cat (sh/dirname (sh/getenv-or \"HOME\" \"\")) \"/good-path/clang\") nil))\n"
+                   "                   ((equal caller \"\") (tc/find-clang)) (t (hdr/compiler caller)))))\n"
+                   "    (if (null cc) nil (write-stdout cc))\n"
+                   "    (if (null cc) 0\n"
+                   "      (if (or (equal caller \"\") (equal caller \"resolve-blank\") (hdr/inspect-app cc nil)) 0 1))))\n")))
+         (precedence (babi-toolchain-case prog one two ""))
+         (caller (babi-toolchain-case prog two one one))
+         (unusable (babi-toolchain-case prog bad one ""))
+         (missing (babi-toolchain-case prog (cat dir "/missing-clang") one ""))
+         (cpp (babi-toolchain-case prog cxx one ""))
+         (_ (babi-test-timer dir))
+         (timer-env (list (cons "CLANG" timed-out) (cons "CC" one)
+                          (cons "PATH" (cat dir ":/usr/bin:/bin"))))
+         (timeout (babi-search-case prog timer-env ""))
+         (kill-timeout (babi-search-case prog (append timer-env (list (cons "CLANG" killed))) "")))
+    (+ (babi-expect (and ready (fx= (at precedence 0) 0) (equal (at precedence 1) one))
+         "CLANG takes precedence over a distinct working Clang CC")
+       (babi-expect (and (fx= (at caller 0) 0) (equal (at caller 1) one))
+         "header inspection preserves a valid caller compiler over environment CLANG")
+       (babi-expect (and (fx= (at unusable 0) 1) (fx= (at missing 0) 1)
+                         (babi-has-sub (at unusable 2) "CLANG is not an executable Clang C driver")
+                         (babi-has-sub (at missing 2) "CLANG is not an executable Clang C driver"))
+         "explicit non-Clang or missing CLANG fails closed despite working CC")
+       (babi-expect (and (not (tc/clang-c-driver? cxx)) (fx= (at cpp 0) 1))
+         "clang++ is not a Clang C driver even with forced C input")
+       (babi-expect (and (fx= (at timeout 0) 1)
+                         (babi-has-sub (at timeout 2)
+                           (cat "Touch benchmark: Clang probe timed out after 60s: '" timed-out "'")))
+         "explicit CLANG probe status 124 fails closed with the exact compiler path and timeout")
+       (babi-expect (and (fx= (at kill-timeout 0) 1)
+                         (babi-has-sub (at kill-timeout 2)
+                           (cat "Touch benchmark: Clang probe timed out after 60s: '" killed "'")))
+         "explicit CLANG probe status 137 fails closed with the exact compiler path and timeout")
+       (babi-test-search dir cc prog)
+       (babi-expect (and (equal (babi-hdr-dump (list "/bin/sh" "-c" "printf 'successful dump'")) "successful dump")
+                         (equal (babi-hdr-dump (list fail-dump)) "")
+                         (not (tc/clang-c-driver? fail-dump)))
+         "babi-hdr-dump preserves successful output and rejects non-zero status with plausible stdout"))))
+
+;; Require zero status as well as output, so a failed compiler cannot supply a plausible partial dump.
+(def- babi-hdr-dump ((argv (list str))) -> str !exec
+  (let ((r (sh/exec-cmd argv ""))) (if (fx= (at r 0) 0) (at r 1) "")))
+
+;; Run live header_check.aln negative tests against the suite's resolved Clang and synthetic bad inputs.
+(def- babi-test-hdr-negatives ((dir str) (c str) (tgt str)) -> i64 (!io !fs !fs-ro !exec)
+  (progn
     (if (equal c "")
       (babi-expect nil "clang available for live header_check negative tests")
       (let* ((flags (list "-std=c11" "-Iext/touch/core" "-Iext/touch/ios" "-DAM_TEST_WITH_POSIX"))
-             (d (at (sh/exec-cmd (append (list c) flags
+             (d (babi-hdr-dump (append (list c) flags
                       (list "-Xclang" "-fdump-record-layouts-complete" "-fsyntax-only"
-                            "tests/touch/touch_test_abi.c")) "") 1))
-             (m (at (sh/exec-cmd (append (list c) flags
-                      (list "-dM" "-E" "tests/touch/touch_test_abi.c")) "") 1))
-             (e (at (sh/exec-cmd (append (list c) flags
+                            "tests/touch/touch_test_abi.c"))))
+             (m (babi-hdr-dump (append (list c) flags
+                      (list "-dM" "-E" "tests/touch/touch_test_abi.c"))))
+             (e (babi-hdr-dump (append (list c) flags
                       (list "-Xclang" "-ast-dump" "-Xclang" "-ast-dump-filter=AM_" "-fsyntax-only"
-                            "tests/touch/touch_test_abi.c")) "") 1))
-             (ast (at (sh/exec-cmd (append (list c) flags
+                            "tests/touch/touch_test_abi.c"))))
+             (ast (babi-hdr-dump (append (list c) flags
                         (list "-Xclang" "-ast-dump" "-fsyntax-only"
-                              "tests/touch/touch_test_abi.c")) "") 1))
+                              "tests/touch/touch_test_abi.c"))))
              (bad-edit-ty (cat dir "/bad_edit_ty.aln"))
              (bad-edit-dup (cat dir "/bad_edit_dup.aln"))
              (bad-edit-codec (cat dir "/bad_edit_codec.aln"))
@@ -559,8 +709,8 @@
              (_ (write-file bad-stdlib "typedef int __size_t; void *malloc(__size_t n);\n"))
              (bad-malloc (sh/exec-cmd (list c "-std=c11" "-include" bad-stdlib "-x" "c"
                                           "-Xclang" "-ast-dump" "-fsyntax-only" "/dev/null") ""))
-             (fake-cc (cat dir "/fake_gcc.sh"))
-             (_ (write-file fake-cc "#!/bin/sh\necho 'gcc (fake) 13.0'\n"))
+             (fake-cc (cat dir "/clang-fake"))
+             (_ (write-file fake-cc "#!/bin/sh\necho 'clang version fake (actually non-Clang)'\necho '#define OTHER 1'\n"))
              (_ (sh/chmod "755" fake-cc)))
         (+ (babi-expect (not (hdr/record-ok d "struct AmLiveReloadReport\n" 16
                                (list "4 | uint32_t mode") "AmLiveReloadReport" nil))
@@ -645,8 +795,9 @@
              "host-prototypes rejects AMMR round u16->u32 codec drift")
            (babi-expect (and (fx>= p-a 0) (null (hdr/host-prototypes bad-anim-arg (hdr/anim-slots) (hdr/anim-leaves) 12 nil)))
              "host-prototypes rejects dropped dt arg in anim_bench.aln")
-           (babi-expect (equal (hdr/resolve-clang-with fake-cc nil nil nil) "")
-             "resolve-clang-with fails closed when no clang exists"))))))
+           (babi-expect (and (not (tc/clang-c-driver? fake-cc))
+                             (equal (hdr/resolve-clang-with fake-cc nil nil nil) ""))
+             "Clang-named version-spoofing non-Clang fails the C macro probe"))))))
 
 ;; Run `argv` under Valgrind Memcheck with `0xb4` malloc poison and strict zero-leak enforcement.
 (def- babi-vg-check ((vg (? str)) (dir str) (argv (list str)) (what str)) -> i64 (!io !fs-ro !exec)
@@ -821,7 +972,7 @@
   (let* ((f-neg (babi-test-negatives dir))
          (f-cross (babi-test-cross-objs dir))
          (tgt (babi-host-target))
-         (cc (babi-find-cc))
+         (cc (tc/find-clang))
          (vg (sh/which "valgrind")))
     (if (null vg) (print "[SKIP] bench_abi Valgrind: valgrind not found") nil)
     (cond
@@ -829,10 +980,10 @@
        (print "[SKIP] bench_abi live link checks: unsupported host target")
        (+ f-neg f-cross 1))
       ((null cc)
-       (print "[SKIP] bench_abi live C-engine link checks: clang/cc not found")
+       (print "[SKIP] bench_abi live C-engine link checks: clang not found")
        (+ f-neg f-cross 1))
       (t
-       (let* ((f-hdr-neg (babi-test-hdr-negatives dir cc tgt))
+       (let* ((f-hdr-neg (+ (babi-test-hdr-negatives dir cc tgt) (babi-test-toolchain dir cc)))
               (f-chk (+ (babi-expect (and (babi-check-app cc nil) (babi-check-app cc t))
                           "check-app (dev + release)")
                         (babi-expect (and (babi-check-engine cc tgt nil) (babi-check-engine cc tgt t))
