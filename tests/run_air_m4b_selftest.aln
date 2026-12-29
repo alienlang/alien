@@ -287,13 +287,46 @@
 (def- bg-exec-timeout-actor (parent secs env-pairs argv) (!fs-ro !exec !actors)
   (send parent (list 'srv-done (sh/exec-timeout secs env-pairs argv ""))))
 
+;; Four uppercase hex digits of port, as /proc/net/tcp writes them.
+(def- port-hex (port)
+  (let ((d (lambda (k) (let ((x (fxmod (fxshr port k) 16))) (sub "0123456789ABCDEF" x (fx+ x 1))))))
+    (cat (d 12) (d 8) (d 4) (d 0))))
+
+;; The table of sockets in file, or "" where the system has none.
+(def- tcp-table (file) !fs-ro (if (sh/file-p file) (read-file file) ""))
+
+;; True when a socket listens on port over IPv4, as node-listen does. Unlike a connection made as a trial, this does not
+;; disturb a server.
+(def- port-listens-p (port) !fs-ro
+  (fx>= (string-find (tcp-table "/proc/net/tcp") (cat ":" (port-hex port) " 00000000:0000 0A ") 0) 0))
+
+;; A random port from base to below base + n that is not in use here over IPv4 or IPv6, nor are the k - 1 ports behind it.
+(def- free-port (base n k) !fs-ro
+  (let ((p (fx+ base (fx* k (mod (rand-u16) (fx/ n k))))))
+    (if (ports-used-p (cat (tcp-table "/proc/net/tcp") (tcp-table "/proc/net/tcp6")) p k) (free-port base n k) p)))
+(def- ports-used-p (table p k)
+  (and (fx> k 0)
+       (or (fx>= (string-find table (cat ":" (port-hex p) " ") 0) 0) (ports-used-p table (fx+ p 1) (fx- k 1)))))
+
 ;; Spawns argv under sh/exec-timeout secs with ALIEN_NODE_COOKIE=cookie in a background actor (which later sends
-;; (srv-done res)) and returns that result if the server already exited within 200 ms, else nil.
-(def- start-bg-server (secs cookie argv) (!fs-ro !exec !actors)
-  (let ((_sp (spawn bg-exec-timeout-actor (list (self) secs (list (cons "ALIEN_NODE_COOKIE" cookie)) argv))))
-    (recv-match
-      ((list 'srv-done r) r)
-      ((:after 200) nil))))
+;; (srv-done res)). Returns that result if the server exits within 200 ms, or later but before it listens on port, else
+;; nil. A server that does not listen within 10 s counts as one that failed. Where the system has no table of IPv4
+;; sockets, only the 200 ms count.
+(def- start-bg-server (secs cookie port argv) (!fs-ro !exec !actors)
+  (spawn bg-exec-timeout-actor (list (self) secs (list (cons "ALIEN_NODE_COOKIE" cookie)) argv))
+  (or (server-exit 200)
+      (if (equal (tcp-table "/proc/net/tcp") "") nil (await-listener port 490))))
+(def- await-listener (port tries) (!fs-ro !actors)
+  (cond
+    ((port-listens-p port) (server-exit 0))
+    ((fx<= tries 0) (vec 124 "" (cat "no listener on port " (str port) " within 10 s")))
+    (t (or (server-exit 20) (await-listener port (fx- tries 1))))))
+
+;; The result of the background server if it exits within ms, else nil.
+(def- server-exit (ms) !actors
+  (recv-match
+    ((list 'srv-done r) r)
+    ((:after ms) nil)))
 
 ;; ============================================================================
 ;; Section 1: Compiler Unit Self-Test, Runtime Keys/Apply, Shared Nested Keys
@@ -629,45 +662,65 @@
     ((TcpOk tag doubled count) (list tag doubled count))
     ((:after 3000) (error \"timeout\"))))
 "))
-                 (c-cli (compile-alien ctx (list "--target" "aarch64-linux") cli-src "tcp_cli_a64")))
+                 (c-cli (compile-alien ctx (list "--target" "aarch64-linux") cli-src "tcp_cli_a64"))
+                 ;; The same server, which waits 30 s for a request instead of 2: a client under qemu can take longer to start.
+                 (example (read-file "examples/tcp_actors.aln"))
+                 (srv-text (s/replace-all example "((:after 2000) (error \"Actor server timed out\"))"
+                                                  "((:after 30000) (error \"Actor server timed out\"))"))
+                 (c-slow (compile-alien ctx nil (write-src ctx "tcp_srv.aln" srv-text) "tcp_srv_x64")))
             (cond
               ((not (car c-cli)) c-cli)
+              ((equal srv-text example) (cons nil "FAIL: examples/tcp_actors.aln: the 2 s wait of run-server is not found"))
+              ((not (car c-slow)) c-slow)
               ((null (ctx-qemu ctx))
                (progn
                  (print "[SKIP] cross-arch TCP actors x64<->a64: qemu-aarch64 not found")
                  (cons t pass1)))
-              (t (check-tcp-cross-arch (ctx-qemu ctx) tcp-x64 (cdr c-cli) cookie rhex want pass1)))))))))
+              (t (check-tcp-cross-arch (ctx-qemu ctx) (cdr c-slow) (cdr c-cli) cookie rhex want pass1)))))))))
 
-;; Cross-arch x64 server <-> qemu a64 client TCP actors round trip, then a wrong-cookie a64 client that the server must
-;; reject cleanly; returns (t . pass + 2) or the first failure.
-(def- check-tcp-cross-arch (qemu tcp-x64 tcp-cli-a64 cookie rhex want pass) (!fs-ro !exec !actors)
-  (let* ((sport (fx+ 24000 (fx* (mod (rand-u16) 4000) 2)))
+;; Cross-arch x64 server <-> qemu a64 client TCP actors round trip, then an a64 client with a wrong cookie that the server
+;; must reject cleanly; returns (t . pass + 2) or the first failure.
+(def- check-tcp-cross-arch (qemu tcp-srv tcp-cli-a64 cookie rhex want pass) (!fs-ro !exec !actors)
+  (let* ((sport (free-port 24000 8000 5))
          (pargs (cat "(" (str sport) " " (str (fx+ sport 1)) ")"))
-         (early1 (start-bg-server 15 cookie (list tcp-x64 "--call" "run-server" "--args" pargs))))
+         (early1 (start-bg-server 20 cookie sport (list tcp-srv "--call" "run-server" "--args" pargs))))
     (if (not (null early1))
       (cons nil (cat "FAIL: cross-arch TCP server exited early: " (fmt-res-diag early1)))
-      (let* ((r-cli (sh/exec-timeout 15 (list (cons "ALIEN_NODE_COOKIE" cookie))
-                                     (list qemu tcp-cli-a64 "--call" "main-cli" "--args" pargs)
-                                     ""))
-             (r-srv (recv-match
-                      ((list 'srv-done r) r)
-                      ((:after 16000) (vec 124 "" "cross-arch TCP server wait timeout"))))
-             (c-out (s/rstrip-nl (at r-cli 1))))
-        (if (or (not (fx= (at r-srv 0) 0)) (not (fx= (at r-cli 0) 0)) (not (equal c-out want)))
+      (let* ((r-cli (run-tcp-client qemu tcp-cli-a64 cookie sport (fx+ sport 1)))
+             (r-srv (or (server-exit 21000) (vec 124 "" "cross-arch TCP server wait timeout"))))
+        (if (not (tcp-exchange-ok-p r-cli r-srv want))
           (cons nil (cat "FAIL: cross-arch TCP x64<->a64 cli=(" (fmt-res-diag r-cli) ") srv=(" (fmt-res-diag r-srv) ")"))
-          (let* ((bad-pargs (cat "(" (str (fx+ sport 2)) " " (str (fx+ sport 3)) ")"))
-                 (early2 (start-bg-server 10 (cat "good-cookie-" rhex) (list tcp-x64 "--call" "run-server" "--args" bad-pargs))))
-            (if (not (null early2))
-              (cons nil (cat "FAIL: bad-cookie TCP server exited early: " (fmt-res-diag early2)))
-              (let* ((r-bad (sh/exec-timeout 10 (list (cons "ALIEN_NODE_COOKIE" (cat "wrong-cookie-" rhex)))
-                                             (list qemu tcp-cli-a64 "--call" "main-cli" "--args" bad-pargs)
-                                             ""))
-                     (_drain (recv-match
-                               ((list 'srv-done _) nil)
-                               ((:after 12000) nil))))
-                (if (or (not (clean-reject-rc-p (at r-bad 0))) (fx= (at r-bad 0) 124))
-                  (cons nil (cat "FAIL: wrong ALIEN_NODE_COOKIE bad rejection: " (fmt-res-diag r-bad)))
-                  (cons t (fx+ pass 2)))))))))))
+          (check-tcp-bad-cookie qemu tcp-srv tcp-cli-a64 rhex (fx+ sport 2) want pass))))))
+
+;; The server on port refuses a client with a wrong cookie because of the cookie: the client says so, which it does only
+;; after it has reached a server, and then the same server serves a client that differs only in its cookie.
+(def- check-tcp-bad-cookie (qemu tcp-srv tcp-cli-a64 rhex port want pass) (!fs-ro !exec !actors)
+  (let* ((good (cat "good-cookie-" rhex))
+         (early (start-bg-server 35 good port
+                  (list tcp-srv "--call" "run-server" "--args" (cat "(" (str port) " " (str (fx+ port 2)) ")")))))
+    (if (not (null early))
+      (cons nil (cat "FAIL: bad-cookie TCP server exited early: " (fmt-res-diag early)))
+      (let* ((r-bad (run-tcp-client qemu tcp-cli-a64 (cat "wrong-cookie-" rhex) port (fx+ port 1)))
+             (r-good (run-tcp-client qemu tcp-cli-a64 good port (fx+ port 2)))
+             (r-srv (or (server-exit 36000) (vec 124 "" "bad-cookie TCP server wait timeout"))))
+        (cond
+          ((or (not (clean-reject-rc-p (at r-bad 0))) (fx= (at r-bad 0) 124)
+               (not (s/contains (at r-bad 2) "peer failed ALIEN_NODE_COOKIE authentication")))
+           (cons nil (cat "FAIL: wrong ALIEN_NODE_COOKIE bad rejection: " (fmt-res-diag r-bad))))
+          ((not (tcp-exchange-ok-p r-good r-srv want))
+           (cons nil (cat "FAIL: right ALIEN_NODE_COOKIE after a wrong one cli=(" (fmt-res-diag r-good) ") srv=("
+                          (fmt-res-diag r-srv) ")")))
+          (t (cons t (fx+ pass 2))))))))
+
+;; Runs the a64 client with cookie against the server on sport; it listens on cport itself.
+(def- run-tcp-client (qemu tcp-cli-a64 cookie sport cport) (!fs-ro !exec)
+  (sh/exec-timeout 15 (list (cons "ALIEN_NODE_COOKIE" cookie))
+                   (list qemu tcp-cli-a64 "--call" "main-cli" "--args" (cat "(" (str sport) " " (str cport) ")"))
+                   ""))
+
+;; True when client and server ended well and the client got want.
+(def- tcp-exchange-ok-p (r-cli r-srv want)
+  (and (fx= (at r-srv 0) 0) (fx= (at r-cli 0) 0) (equal (s/rstrip-nl (at r-cli 1)) want)))
 
 ;; ============================================================================
 ;; Section 5: Static Capability Enforcement & --gc-stats
@@ -916,6 +969,8 @@
 ;; ============================================================================
 
 ;; Sends hostile op 5 cons-bomb and op 7 map-bomb frames over /dev/tcp and asserts clean close + (ok 0).
+;; The server waits for done as long as its 15 s last: refused frames are no messages, so with a limit for each message it
+;; ended in the middle of a slow run.
 (def- sec-8-tcp-wire-bombs (ctx pass) (!io !fs-ro !fs !exec !actors)
   (let ((bash-bin (ctx-bash ctx))
         (tbin (ctx-timeout ctx)))
@@ -929,12 +984,10 @@
       (t
       (let* ((srv-src (write-src ctx "tcp_wire_srv.aln"
 "(def srv-loop (n) (!actors !io)
-  (let ((m (recv-timeout 4000)))
-    (if (null m)
-      (list (quote timeout) n)
-      (if (eq (cdr m) (quote done))
-        (list (quote ok) n)
-        (progn (print (list (quote srv-got) m)) (srv-loop (+ n 1)))))))
+  (let ((m (recv)))
+    (if (eq m (quote done))
+      (list (quote ok) n)
+      (progn (print (list (quote srv-got) m)) (srv-loop (+ n 1))))))
 
 (def main ((port i64)) (!actors !net !io)
   (node-listen 1 port)
@@ -986,10 +1039,10 @@
                      (rg (sh/exec-in-dir w nil (list (cdr c-gen) "--call" "gen-bombs") "")))
                 (if (not (fx= (at rg 0) 0))
                   (cons nil (cat "FAIL: tcp_wire_gen --call gen-bombs failed: " (fmt-res-diag rg)))
-                  (let* ((wport (fx+ 26000 (mod (rand-u16) 4000)))
+                  (let* ((wport (free-port 26000 4000 1))
                          (wcookie (cat "wire-bomb-cookie-" (sh/rand-hex 8)))
                          (_wc (write-src ctx "cookie.txt" wcookie))
-                         (early (start-bg-server 15 wcookie (list (cdr c-srv) "--call" "main" "--args" (cat "(" (str wport) ")")))))
+                         (early (start-bg-server 15 wcookie wport (list (cdr c-srv) "--call" "main" "--args" (cat "(" (str wport) ")")))))
                     (if (not (null early))
                       (cons nil (cat "FAIL: tcp_wire_srv exited early: " (fmt-res-diag early)))
                       (let* ((wire-sh
@@ -1031,7 +1084,7 @@ send_wire_file \"done.bin\" 0
                                    ((:after 16000) (vec 124 "" "tcp_wire_srv wait timeout")))))
                         (cond
                           ((not (fx= (at rb 0) 0))
-                           (cons nil (cat "FAIL: hostile TCP wire bash harness failed: " (fmt-res-diag rb))))
+                           (cons nil (cat "FAIL: hostile TCP wire bash harness failed: " (fmt-res-diag rb) " server: " (fmt-res-diag rs))))
                           ((or (not (fx= (at rs 0) 0)) (not (equal (s/rstrip-nl (at rs 1)) "(ok 0)")))
                            (cons nil (cat "FAIL: tcp_wire_srv expected (ok 0), got: " (fmt-res-diag rs))))
                           (t (cons t (fx+ pass 1)))))))))))))))))
