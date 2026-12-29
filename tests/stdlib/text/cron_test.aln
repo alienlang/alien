@@ -93,7 +93,9 @@
                            (err? (c/cron-parse "* * L-31 * *") "invalid") (err? (c/cron-parse "* * * * 5#6") "invalid")
                            (err? (c/cron-parse "* * * * 5#0") "invalid") (err? (c/cron-parse "* * 5L * *") "invalid")
                            (err? (c/cron-parse "* * * * JUL") "invalid") (err? (c/cron-parse "0001 * * * *") "invalid")
-                           (err? (c/cron-parse "") "invalid") (err? (c/cron-parse "* * * * MON-") "invalid")))
+                           (err? (c/cron-parse "") "invalid") (err? (c/cron-parse "* * * * MON-") "invalid")
+                           (err? (c/cron-parse-6 "60 * * * * *") "invalid") (err? (c/cron-parse-6 "0 * * * 13 *") "invalid")
+                           (err? (c/cron-parse "* * L 13 *") "invalid") (err? (c/cron-parse "* * *") "invalid")))
     (chk "error text is clipped" (err? (c/cron-parse (cat (dbl "x" 7) " * * * *")) "xxxx..."))
     (chk "weekday steps end at Saturday" (and (err? (c/cron-parse "0 0 * * */8") "invalid") (err? (c/cron-parse "0 0 * * 7/2") "invalid")
                                               (is? (c/cron-take (cp "0 0 * * 1/2") 1704067200 4) (list 1704240000 1704412800 1704672000 1704844800))
@@ -410,7 +412,73 @@
                 (err? (c/cron-next (poke e 1 6 4294967296) 0) "CronExpr") (err? (c/cron-next (poke e 2 3 128) 0) "CronExpr")
                 (err? (c/cron-next (poke e 2 4 34359738368) 0) "CronExpr") (err? (c/rrule-next (poke r 4 1 -1) 0) "RRule"))))))
 
+;; Instants lo, lo + step, ..., t that cron-matches? accepts, in ascending order.
+(def- matching ((e c/CronExpr) (t0 i64) (lo i64) (step i64) (acc (list i64))) -> (list i64)
+  (if (fx< t0 lo) acc
+    (matching e (fx- t0 step) lo step (if (is? (c/cron-matches? e t0) t) (cons t0 acc) acc))))
+
+;; True when stepping with cron-next from t0 visits exactly xs and stepping back with cron-prev from t1 undoes it.
+(def- steps? ((e c/CronExpr) (t0 i64) (xs (list i64))) -> bool
+  (or (null xs)
+      (and (is? (c/cron-next e t0) (car xs))
+           (or (null (cdr xs)) (is? (c/cron-prev e (car (cdr xs))) (car xs)))
+           (steps? e (car xs) (cdr xs)))))
+
+;; True when cron-take from t0 returns every prefix of xs, whose reversed first k items are rev.
+(def- prefixes? ((e c/CronExpr) (t0 i64) (xs (list i64)) (k i64) (rev (list i64))) -> bool
+  (and (is? (c/cron-take e t0 k) (reverse rev))
+       (or (null xs) (prefixes? e t0 (cdr xs) (fx+ k 1) (cons (car xs) rev)))))
+
+;; True when listings, prefixes and single steps over [lo, hi] all agree with testing every step-th instant alone.
+;; lo and hi are multiples of step, and every fire time of e must be one too.
+(def- agrees? ((e c/CronExpr) (lo i64) (hi i64) (step i64) (n i64)) -> bool
+  (let ((want (matching e hi lo step nil)) (t0 (fx- lo 1)))
+    (and (fx= (len want) n) (is? (c/cron-between e lo hi) want) (steps? e t0 want) (prefixes? e t0 want 0 nil)
+         (is? (c/cron-prev e (fx+ hi 1)) (car (reverse want)))
+         (match (c/cron-take-vec e t0 n)
+           ((res/Ok v) (equal v (i64-vec-from-list want)))
+           ((res/Err _) nil)))))
+
+;; Listings and searches that walk whole months of day masks, against a day-by-day or second-by-second oracle.
+(def- test-calendar-walk ((fails (list str))) -> (list str)
+  (let ((y24 1704067200) (y25 1735689600) (xmas 1703462400) (leap40 (cpo "0 0 29 2 1" nil t)))
+    (->> fails
+      (chk "weekday listing across a year end" (agrees? (cp "*/25 5,17 * * 1-5") (fx+ xmas 62400) (fx+ xmas 1036800) 300 56))
+      (chk "month days and Vixie OR"
+           (and (agrees? (cp "0 4,20 1,15 * *") xmas y25 14400 48) (agrees? (cp "0 12 13 * 5") xmas y25 43200 63)
+                (agrees? (cpo "0 12 13 * 5" nil t) xmas y25 43200 2) (agrees? (cp "0 14 1 */3 *") xmas y25 7200 4)))
+      (chk "nearest weekday, last day and ordinal weekdays"
+           (and (agrees? (cp "0 12 1W,15W * *") xmas y25 43200 24) (agrees? (cp "0 0 L * *") xmas y25 86400 13)
+                (agrees? (cp "0 0 LW,L-3 * *") xmas y25 86400 26) (agrees? (cp "0 9 * * 5#3") y24 y25 10800 12)
+                (agrees? (cp "0 9 * 2,5 1L") y24 y25 10800 2)))
+      (chk "february 29 around 2100" (and (agrees? (cp "0 0 29 2 *") 4106764800 4233772800 86400 1)
+                                          (agrees? (cp "0 0 28,29 2 *") 3976214400 4233686400 86400 11)))
+      (chk "several seconds inside partial hours and days"
+           (and (agrees? (cpo "*/7 58,59 22,23 31 1,2 *" t nil) 1706741920 1706745600 1 30)
+                (agrees? (cpo "5,50 */30 * * * *" t nil) (fx+ xmas 86345) (fx+ xmas 95405) 5 11)))
+      (chk "calendar ends" (and (agrees? (cp "0 * 1 1 *") 3600 259200 3600 23) (agrees? (cp "0 0 30,31 12 *") 253399622400 253402214400 86400 2)
+                                (is? (c/cron-take (cp "0 0 31 12 *") 253399622400 9) (list 253402214400)) (is? (c/cron-take (cp "0 0 30 12 *") 253402214400 1) nil)
+                                (err? (c/cron-prev (cp "0 0 2 1 *") 86400) "no occurrence") (err? (c/cron-next (cp "0 0 30 12 *") 253402214400) "no occurrence")
+                                (is? (c/cron-between (cp "0 0 1 * *") 1704067201 1704067200) nil)))
+      (chk "ranges that end on a month start or before the seconds offset"
+           (and (is? (c/cron-between (cp "0 0 1 * *") (fx+ y24 1) 1706745600) (list 1706745600))
+                (is? (c/cron-between (cpo "30 0 * * * *" t nil) y24 1704070800) (list 1704067230))))
+      (chk "range starts at the minute's final second"
+           (is? (c/cron-between (cpo "1,59 0 0 1 1 *" t nil) 1704067259 1704067259) (list 1704067259)))
+      (chk "range ends before the minute's final second"
+           (is? (c/cron-between (cpo "0,59 0 0 1 1 *" t nil) 1704067200 1704067258) (list 1704067200)))
+      (chk "search stops at the last supported month"
+           (equal (c/cron-next (cp "0 0 1 1 *") 253402214400) (res/Err "cron: no occurrence in range")))
+      (chk "a flipped schedule kind is rejected"
+           (and (err? (c/cron-next (poke (cp "* * * * *") 1 1 1) 0) "CronExpr") (err? (c/rrule-next (poke (rp "FREQ=DAILY" 0) 1 1 64) 0) "RRule")))
+      (chk "a 40 year gap" (and (is? (c/cron-take leap40 y24 4) (list 2340316800 3223929600 4486147200 5369760000))
+                                (steps? leap40 y24 (list 2340316800 3223929600 4486147200 5369760000))))
+      (chk "result cap is exact" (and (fx= (len-of (c/cron-between (cp "* * * * *") 0 5999940)) 100000)
+                                      (err? (c/cron-between (cp "* * * * *") 0 6000000) "more than 100000 results")
+                                      (fx= (len-of (c/cron-take (cp "* * * * *") 0 100000)) 100000)
+                                      (fx= (len-of (c/cron-between (cp "* * 1-30 * *") 30 5999999)) 98559))))))
+
 ;; Runs every cron conformance group.
 (def main () -> str
-  (let ((fails (->> nil (test-grammar) (test-calendar) (test-rrule) (test-forged) (test-wasm-stack) (test-packed-take) (test-fast-paths))))
+  (let ((fails (->> nil (test-grammar) (test-calendar) (test-rrule) (test-forged) (test-wasm-stack) (test-packed-take) (test-fast-paths) (test-calendar-walk))))
     (if (null fails) "ALL_TESTS_PASSED" (error (cat "cron_test failed: " (string-join (reverse fails) " | "))))))
