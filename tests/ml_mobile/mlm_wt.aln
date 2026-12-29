@@ -547,6 +547,32 @@
     (checked (list "/bin/sh" "-c" "exec \"$1\" cat-file blob \"$2\" > \"$3\"" "_" git oid out))
     out)
 
+  ;; Header set of the pinned pre-port commit whose tree matches the reference blobs.
+  (def- ref-header-names () -> (list str)
+    (list "ampk_fenv.h" "ampk_format.h" "ampk_internal.h" "ampk_kernels.h" "ampk_math.h" "ampk_meta_tail.h"
+          "ampk_metal.h" "ampk_metal_abi.h" "ampk_metal_msl.h" "ampk_neon_f16.h" "ampk_neon_impl.h"
+          "ampk_numerics.h" "ampk_plan.h" "ampk_rt_internal.h" "ampk_speech_abi.h" "ampk_text_gemm.h"
+          "ampk_validate.h" "ampk_vision_abi.h" "ampk_wasm_f16.h" "ampk_wasm_impl.h"))
+
+  ;; Write one header blob from the pinned commit into the scratch include dir, byte-exact via shell.
+  (def- extract-ref-header ((git str) (spec str) (out str)) -> str (!io !exec)
+    (checked (list "/bin/sh" "-c" "exec \"$1\" show \"$2\" > \"$3\"" "_" git spec out))
+    out)
+
+  ;; Write every historical header from the pinned commit into the scratch include dir.
+  (def- extract-headers ((git str) (commit str) (dir str) (hs (list str))) -> str (!io !exec)
+    (if (null hs) dir
+      (progn (extract-ref-header git (cat commit ":ext/ml_mobile/include/" (car hs)) (cat dir "/" (car hs)))
+        (extract-headers git commit dir (cdr hs)))))
+
+  ;; Bridge the later leaf change of the row expdiff to 64-bit length; the live leaf is wider now.
+  (def- bridge-expdiff ((dir str)) -> str (!io !fs-ro !fs)
+    (let* ((hdr (cat dir "/ampk_rt_internal.h")) (body (read-file hdr))
+           (patched (s/replace-all body "void ampk_expdiff_row_f32(float *sc, float m_t, uint32_t tlen);"
+                                  "int64_t ampk_expdiff_row_f32(float *sc, float m_t, int64_t tlen);")))
+      (if (equal body patched) (error "expdiff drift bridge missing")
+        (progn (write-file hdr patched) dir))))
+
   ;; Compile every requested translation unit for a freestanding or hosted link.
   (def- c-objs ((cmd (list str)) (srcs (list str)) (out str) (i i64)) -> (list str) (!io !exec)
     (if (null srcs) nil
@@ -570,17 +596,17 @@
       (checked (list "build/alien-run" "--lib-dir" "lib" "ext/ml_mobile/text/build_text.aln" tgt text))
       (list (math-obj tgt dir) (tc/view-obj tgt dir) text)))
 
-  ;; Constants and math compatibility enabled only when compiling the pinned reference blobs.
+  ;; Reference marker only; speech and tokenizer constants come from the historical headers.
   (def- reference-defs () -> (list str)
-    (list "-DAMPK_WT_REFERENCE=1" "-DAMPK_WHISPER_MAX_SUPPRESS=128u" "-DAMPK_META_K_WHISPER_EOT=5u" "-DAMPK_META_K_WHISPER_PARAMS=16u"
-          "-DAMPK_WPG_START=0u"))
+    (list "-DAMPK_WT_REFERENCE=1"))
 
   ;; Isolate the two implementations so mutable state cannot leak between them.
   (def- arm ((cmd (list str)) (ld str) (node str) (dir str) (mode str) (ref bool)
-             (bridge str) (shared (list str)) (leaves (list str)) (old (list str)))
+             (bridge str) (shared (list str)) (leaves (list str)) (old (list str)) (ref-inc str))
     -> str (!io !exec !fs-ro)
     (let* ((out (cat dir "/" mode (if ref "-base" "-shipping"))) (input (cat dir "/requests"))
-           (legacy (if ref (c-objs (append cmd (reference-defs)) old (cat out "-reference") 0) nil))
+           (ref-cmd (cons (car cmd) (cons (cat "-I" ref-inc) (cdr cmd))))
+           (legacy (if ref (c-objs (append ref-cmd (reference-defs)) old (cat out "-reference") 0) nil))
            (srcs (cons "ext/ml_mobile/ampk_ops_text.c"
                        (if ref nil (list "ext/ml_mobile/ampk_tok.c" "ext/ml_mobile/ampk_run.c"))))
            (objs (append legacy (append shared leaves))))
@@ -601,10 +627,10 @@
   ;; Compare every framed result, including error text and partial writes on failures.
   (def- replay ((cc str) (ld str) (node str) (dir str) (mode str) (flags (list str))
                 (bridge str) (shared (list str)) (leaves (list str)) (ref-leaves (list str))
-                (old (list str)) (ps (list wc/Probe))) -> i64 (!io !exec !fs-ro)
+                (old (list str)) (ps (list wc/Probe)) (ref-inc str)) -> i64 (!io !exec !fs-ro)
     (let* ((cmd (append (list cc "-std=c11" "-Iext/ml_mobile" "-Iext/ml_mobile/include" "-ffp-contract=off" "-ffunction-sections") flags))
-           (a (arm cmd ld node dir mode t bridge shared ref-leaves old))
-           (b (arm cmd ld node dir mode nil bridge shared leaves old))
+           (a (arm cmd ld node dir mode t bridge shared ref-leaves old ref-inc))
+           (b (arm cmd ld node dir mode nil bridge shared leaves old ref-inc))
            (n (wc/compare-replies ps a b 0 0)))
       (if (fx= n (len ps)) (pass (cat "Whisper + tokenizer " mode " DIFF_OK frames=" (str n)))
         (fail (cat mode " differential")))))
@@ -621,7 +647,7 @@
 
   ;; A tokenizer decoder that overwrites the first matching ID must disagree with the pinned oracle.
   (def- check-tokenizer-oracle ((cc str) (dir str) (host str) (bridge str) (shared (list str))
-                                (shipping (list str)) (reference (list str)) (old (list str)))
+                                (shipping (list str)) (reference (list str)) (old (list str)) (ref-inc str))
     -> i64 (!io !fs !fs-ro !exec)
     (let* ((d (cat dir "/tokenizer-canary")) (src (cat d "/tok-last.als"))
            (body (progn (sh/mkdir-p d) (read-file (tc/tok-src src))))
@@ -631,12 +657,12 @@
         (progn
           (write-file src mut)
           (write-file (cat d "/requests") (wc/encode (wc/duplicate-bytes)))
-          (let* ((want (arm cmd "" "" d "native" t bridge shared reference old))
+          (let* ((want (arm cmd "" "" d "native" t bridge shared reference old ref-inc))
                  (leaf (cat d "/tok-last.o"))
                  (built (native/build-direct-leaf src host leaf nil)))
             (if (not (fx= (at built 0) 0))
               (fail (cat "tokenizer canary did not compile: " (at built 2)))
-              (let ((got (arm cmd "" "" d "native" nil bridge shared (cons leaf (cdr shipping)) old)))
+              (let ((got (arm cmd "" "" d "native" nil bridge shared (cons leaf (cdr shipping)) old ref-inc)))
                 (if (and (fx= (wc/duplicate-byte-id want) 65) (fx= (wc/duplicate-byte-id got) 321))
                   (pass "Whisper + tokenizer differential rejected the last-ID mutant for a duplicate byte")
                   (fail "Whisper + tokenizer duplicate-byte oracle canary")))))))))
@@ -646,12 +672,18 @@
     (let* ((git (sh/which "git")) (host (tc/host-alien-target)) (view "ext/ml_mobile/leaves/ampk_tokenize_view_s.als")
            (tok "97461ba857efc55aed08117f30d01187ad12474a") (wh "15507c3c4e914da9229b598b7e7934aa73462fbd")
            (leaf "ac52d3aaeb78077de01a4a00486d20aad2d9e9d5")
-           (tok-leaf "16806fa327da5ea701002887a639b139cb4e0e93"))
+           (tok-leaf "16806fa327da5ea701002887a639b139cb4e0e93")
+           (pre-port "45b2124179acf0bf36f89db8a96ece0bf383c1c5"))
       (if (or (not git) (fx!= 0 (at (sh/exec-cmd (list git "cat-file" "-e" leaf) "") 0)))
         (skip "Whisper + tokenizer differential: pinned pre-port blobs unavailable")
         (let* ((ps (wc/cases (read-file (cat dir "/tok_cases.bin"))))
                (old (list (extract-c-blob git tok (cat dir "/reference-tok.c"))
                           (extract-c-blob git wh (cat dir "/reference-whisper.c"))))
+               (ref-inc (cat dir "/ref_inc"))
+               (_mk (sh/mkdir-p ref-inc))
+               (_rh (extract-headers git pre-port ref-inc (ref-header-names)))
+               (_ah (extract-ref-header git (cat pre-port ":ext/ml_mobile/ampk.h") (cat ref-inc "/ampk.h")))
+               (_bd (bridge-expdiff ref-inc))
                (san (sp/probe-sanitizer-cc 'asan-ubsan nil))
                (wasm "wasm32-none") (wt-ref (cat dir "/reference-whisper.aln"))
                (tok-ref (cat dir "/reference-tok.aln")))
@@ -663,11 +695,11 @@
                  (hnew (if htok (append htok (list (tc/wt-obj "whisper" host dir))) nil))
                  (href (if htok (list (ref-leaf dir host "tok" tok-ref) (ref-leaf dir host "whisper" wt-ref)
                                        (tc/scanner-obj view host (cat dir "/reference-view-" host ".o"))) nil))
-                 (a (if htok (replay cc "" "" dir "native" (list "-O2") host-bridge hsh hnew href old ps)
+                 (a (if htok (replay cc "" "" dir "native" (list "-O2") host-bridge hsh hnew href old ps ref-inc)
                       (skip "native differential: unsupported host")))
                  (b (if (and htok (equal (car san) 'ok))
                       (replay (cdr san) "" "" dir "ASan+UBSan" (cons "-O1" (sp/sanitizer-flags 'asan-ubsan))
-                              host-bridge hsh hnew href old ps)
+                              host-bridge hsh hnew href old ps ref-inc)
                       (skip (cat "sanitized differential: " (cdr san)))))
                  (c (if (and ld node)
                       (let* ((src (car wasm-inputs)) (bridge (cat dir "/abi.wasm"))
@@ -680,9 +712,9 @@
                                 (append mem (shared-objs wasm dir))
                                 (list (tc/wt-obj "tok" wasm dir) (tc/wt-obj "whisper" wasm dir))
                                 (list (ref-leaf dir wasm "tok" tok-ref) (ref-leaf dir wasm "whisper" wt-ref)
-                                      (tc/scanner-obj view wasm (cat dir "/reference-view-" wasm ".o"))) old ps))
+                                      (tc/scanner-obj view wasm (cat dir "/reference-view-" wasm ".o"))) old ps ref-inc))
                       (skip "Wasm32 differential: wasm-ld or node not found"))))
-            (fx+ (if htok (check-tokenizer-oracle cc dir host host-bridge hsh hnew href old) 0)
+            (fx+ (if htok (check-tokenizer-oracle cc dir host host-bridge hsh hnew href old ref-inc) 0)
                  (fx+ a (fx+ b c))))))))
 
   ;; Prefer the requested LLVM toolchain when several mutually incompatible versions are installed.
