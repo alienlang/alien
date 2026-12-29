@@ -33,9 +33,12 @@
              (cond ((and (fx<= (fx+ p1 8) n) (u64= (bytes-u64-at s p1) 2314885530818453536)) (skip-ws s (fx+ p1 8) n))
                ((and (fx<= (fx+ p1 4) n) (fx= (bytes-u32-at s p1) 538976288)) (skip-ws s (fx+ p1 4) n)) (t (skip-ws s p1 n)))))
           ((or (fx= b 9) (fx= b 13)) (skip-ws s (fx+ pos 1) n)) (t pos)))))
-  ;; Return the closing quote offset, or the complemented offset of the first escape, non-ASCII byte, or EOF.
+  ;; SIMD-skip plain ASCII while accepting literal control bytes that the JSON scanner stops at.
+  ;; Return the exact closing quote or complemented first escape, non-ASCII byte, or EOF offset.
   (def- scan-str-ascii-end ((s str) (pos i64) (n i64)) -> i64 (if (fx>= pos n) (fx- -1 pos)
-      (let ((b (byte s pos))) (cond ((fx= b 34) pos) ((or (fx= b 92) (fx>= b 128)) (fx- -1 pos)) (t (scan-str-ascii-end s (fx+ pos 1) n))))))
+      (let ((b (byte s pos))) (cond ((fx= b 34) pos) ((or (fx= b 92) (fx>= b 128)) (fx- -1 pos))
+          ((fx< b 32) (scan-str-ascii-end s (fx+ pos 1) n))
+          (t (scan-str-ascii-end s (bytes-find-json-special s (fx+ pos 1) n) n))))))
   ;; Fast-path scan for unescaped string literals: tracks ASCII bitmask `hi` to skip c/utf8-valid? on pure-ASCII strings.
   (def- scan-str-fast ((s str) (start i64) (pos i64) (n i64) (hi i64)) -> FeStep (if (fx>= pos n)
       (StepErr (p/AM-ERR-INVALID) "unterminated string literal") (let ((b (byte s pos))) (cond ((fx= b 34)
@@ -402,7 +405,7 @@
   ;; Explicit continuation frame for O(1)-stack iterative ->> expansion.
   (data ExpFrame (EFList (rem (list SExpr)) (acc (list SExpr))) (EFVec (rem (list SExpr)) (acc (list SExpr)))
     (EFThreadInit (steps (list SExpr))) (EFThreadStep (val SExpr) (rem (list SExpr))))
-  ;; Direct self-tail-recursive state machine expanding ->> forms in O(1) call stack.
+  ;; Expand ->> with O(1) call stack, avoiding reversal calls for singleton lists and vectors.
   (def- expand-step ((mode i64) (cur SExpr) (stk (list ExpFrame))) -> SExpr (cond ((fx= mode 0) (match cur
          ((SList items) (if (null items) (expand-step 1 (SList nil) stk) (match (car items) ((SSym nm)
                (cond ((equal nm "->>") (if (null (cdr items)) (expand-step 1 (SList items) stk)
@@ -413,9 +416,9 @@
          ((SVec items) (if (null items) (expand-step 1 (SVec nil) stk) (expand-step 0 (car items) (cons (EFVec (cdr items) nil) stk))))
          (_ (expand-step 1 cur stk)))) ((null stk) cur) (t (let ((rest (cdr stk)))
          (match (car stk) ((EFList rem acc) (let ((acc1 (cons cur acc)))
-              (if (null rem) (expand-step 1 (SList (reverse acc1)) rest) (expand-step 0 (car rem) (cons (EFList (cdr rem) acc1) rest)))))
+              (if (null rem) (expand-step 1 (SList (if (null (cdr acc1)) acc1 (reverse acc1))) rest) (expand-step 0 (car rem) (cons (EFList (cdr rem) acc1) rest)))))
            ((EFVec rem acc) (let ((acc1 (cons cur acc)))
-              (if (null rem) (expand-step 1 (SVec (reverse acc1)) rest) (expand-step 0 (car rem) (cons (EFVec (cdr rem) acc1) rest)))))
+              (if (null rem) (expand-step 1 (SVec (if (null (cdr acc1)) acc1 (reverse acc1))) rest) (expand-step 0 (car rem) (cons (EFVec (cdr rem) acc1) rest)))))
            ((EFThreadInit steps)
             (if (null steps) (expand-step 1 cur rest) (expand-step 0 (car steps) (cons (EFThreadStep cur (cdr steps)) rest))))
            ((EFThreadStep val rem) (let ((next-val (match cur ((SList elems) (SList (append elems (list val)))) (_ (SList (list cur val))))))
