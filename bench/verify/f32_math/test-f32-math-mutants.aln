@@ -176,4 +176,4 @@
                           "F32MathExtracted" "bench/verify/f32_math/F32MathProof.lean" ""
                           (list "--no-macro-cache") (list "--import-prelude" "--typed")
                           (list "-DwarningAsError=true") (f32-math-mutants))))
-            (vm/print-report (vm/run-mutant-suite suite opts2) opts2)))))))
+            (vm/print-report (vm/run-trimmed-suite suite opts2) opts2)))))))

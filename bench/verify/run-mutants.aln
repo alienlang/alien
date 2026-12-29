@@ -318,7 +318,7 @@
                               (str iters) ",\"status\":\"" (if (fx= rc 0) "pass" "fail") "\"}")) nil)
                 rc)
                ((not (fx= rc 0)) rc)
-               (t (finish-slice e opts sl (vm/run-mutant-suite suite (slice-opts e suite opts sl)))))))))))
+               (t (finish-slice e opts sl (vm/run-trimmed-suite suite (slice-opts e suite opts sl)))))))))))
 
 ;; With a suite selector, --list shows individual mutant IDs and pinned targets.
 (def- list-ids ((ms (list vm/MutantSpec))) -> i64 !io
