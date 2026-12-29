@@ -277,6 +277,7 @@
          (lt/CUBLASLT_MATMUL_PREF_REDUCTION_SCHEME_MASK) 4294967295) '(ok)))
        (check "out-of-range i32 rejected before dispatch" (code? (lt/cublaslt-matmul-desc-set-i32! api (cdr desc) 3 2147483648) "ERR_INVALID_ARG"))
        (check "i32 descriptor max" (equal (lt/cublaslt-matmul-desc-set-i32! api (cdr desc) 93 2147483647) '(ok)))
+       (check "cublaslt bad arg beats missing" (code? (lt/cublaslt-matmul-desc-set-i32! (lt/cublaslt-null-api) 1 3 2147483648) "ERR_INVALID_ARG"))
        (check "out-of-range u64 rejected before dispatch" (code? (lt/cublaslt-pref-set-u64! api (cdr pref) 1 18446744073709551616) "ERR_INVALID_ARG"))
        (check "preference destroy" (equal (lt/cublaslt-pref-destroy api (cdr pref)) '(ok)))
        (check "layout destroy" (equal (lt/cublaslt-layout-destroy api (cdr layout)) '(ok)))

@@ -442,10 +442,10 @@
     -> (pair sym any) !ffi
     (let ((name "ncclAllToAll"))
       (cond
-        ((not (transfer-p count dtype comm)) (invalid name))
         ((or (fx= (ncclapi-send api) 0) (fx= (ncclapi-recv api) 0)
              (fx= (ncclapi-group-start api) 0) (fx= (ncclapi-group-end api) 0))
          (unavailable "ncclSend/ncclRecv/ncclGroupStart/ncclGroupEnd"))
+        ((not (transfer-p count dtype comm)) (invalid name))
         ((= count 0) (e/rt-ok nil))
         (t (let ((size (nccl-comm-count api comm)))
              (if (not (e/rt-ok? size)) size

@@ -646,6 +646,7 @@
          (pins (append (reverse (table-names syms 1 nil)) (reverse (table-names syms 2 nil))))
          (c (chk c (equal (s/sort-strings pins) (s/sort-strings (table-pins))) (cat "required and older names: " (format-sexp pins))))
          (c (check-args c (bad-args api) 0))
+         (c (chk c (err? (cu/cu-init (cu/cu-null-api) -1) "ERR_NO_CUDA" "not loaded") "cuInit missing symbol beats bad arg"))
          (c (check-paths c))
          (c (check-tensor-map c))
          (c (check-special c api))
