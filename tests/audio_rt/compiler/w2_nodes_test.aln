@@ -77,24 +77,35 @@
 
 ;; 2. Xorshift32 with the unsigned Marsaglia seed, ADSR stages and retrigger, and waveshapers.
 (def- t-noise-adsr-shaper () -> bool
-  (let* ((q (must-lower (node-graph "adsp_nas" 1 4
+  (let* (;; Sustain and drive graph ranges intentionally extend below the nodes' own floors, so only
+         ;; the nodes' clamps can lift the below-floor values set below.
+         (q (must-lower (node-graph "adsp_nas" 1 4
                           (list (par 0 "gate" 0.0 1.0 1.0 0.0) (par 1 "atk" 0.001 1.0 0.25 0.0)
-                                (par 2 "dec" 0.001 1.0 0.2 0.0) (par 3 "sus" 0.0 1.0 0.6 0.0)
-                                (par 4 "rel" 0.001 1.0 0.3 0.0) (par 5 "drv" 0.1 10.0 2.0 0.0))
+                                (par 2 "dec" 0.001 1.0 0.2 0.0) (par 3 "sus" -1.0 1.0 0.6 0.0)
+                                (par 4 "rel" 0.001 1.0 0.3 0.0) (par 5 "drv" -1.0 10.0 2.0 0.0))
                           ;; Seed 2463534242 steps first to 0x2B1F4D63, which is 723471715.
                           (list (nd 0 "rng" (gr/NXorshift 2463534242) nil)
                                 (nd 1 "env" (gr/NAdsr 0 1 2 3 4) nil)
                                 (nd 2 "ws_s" (gr/NWaveshaper 1 5 0) (list (gr/GIn 0)))
                                 (nd 3 "ws_h" (gr/NWaveshaper 1 5 1) (list (gr/GIn 0)))) (node-outs 0 4))))
+         (in12 (list 0.0 0.25 -0.25 (fe/nan-c) (fe/f32-of-bits 2139095040) (fe/f32-of-bits 4286578688)
+                     0.5 -0.5 1.0 0.0 0.0 0.0))
          ;; Gate off at frame 8, then back on at frame 9 while the envelope still releases.
          (st1 (checked-state (sc/sched-ring-push-n q (start-ok q 48000)
                        (list (sc/make-event (sc/EV-PARAM) (sc/EV-FLAG-SINGLE) 0 8 0 0.0)
                              (sc/make-event (sc/EV-PARAM) (sc/EV-FLAG-SINGLE) 0 9 0 1.0)))))
-         (o (mono q st1
-              (list 0.0 0.25 -0.25 (fe/nan-c) (fe/f32-of-bits 2139095040) (fe/f32-of-bits 4286578688)
-                    0.5 -0.5 1.0 0.0 0.0 0.0) 12))
-         (rng (channel o 0)) (env (channel o 1)) (wss (channel o 2)) (wsh (channel o 3)))
+         (o (mono q st1 in12 12))
+         ;; Drive 0.05 and 0.0 sit below the shaper's 0.1 floor; sustain -0.1 sits below the ADSR's 0.0 floor.
+         (o-lo (mono q (setp q (start-ok q 48000) 5 0.05) in12 12))
+         (o-lo0 (mono q (setp q (start-ok q 48000) 5 0.0) in12 12))
+         (o-s0 (mono q (setp q (start-ok q 48000) 3 -0.1) in12 12))
+         (rng (channel o 0)) (env (channel o 1)) (wss (channel o 2)) (wsh (channel o 3))
+         (wss-lo (channel o-lo 2)) (wsh-lo (channel o-lo 3))
+         (wss-lo0 (channel o-lo0 2)) (wsh-lo0 (channel o-lo0 3)) (env-s0 (channel o-s0 1)))
     (and (fx= (sc/schedout-status o) 0)
+         (fx= (sc/schedout-status o-lo) 0)
+         (fx= (sc/schedout-status o-lo0) 0)
+         (fx= (sc/schedout-status o-s0) 0)
          (all-bounded rng 1.0001) (has-variation rng (car rng))
          (at-is rng 0 (f64* 723471715.0 4.656612873077393e-10) 0.0000001)
          ;; Attack, decay to sustain, release to 0.3, then the retrigger climbs from there.
@@ -103,7 +114,15 @@
          ;; Soft and hard shapers agree on odd symmetry, NaN to 0, and infinities to +-1.
          (at-is wss 0 0.0 0.000001)
          (near (f64+ (nth 1 wss) (nth 2 wss)) 0.0 0.000001)
-         (waveshaper-edges wss) (waveshaper-edges wsh))))
+         (waveshaper-edges wss) (waveshaper-edges wsh)
+         ;; Both below-floor drives land on 0.1: the soft shaper still curves (0.025 in -> 0.0249954)
+         ;; and the hard shaper scales 0.25 to exactly 0.025, never 0.0125 or 0.0.
+         (at-is wss-lo 1 0.02499537169933319 0.000001)
+         (at-is wsh-lo 1 0.02500000037252903 0.000001)
+         (at-is wss-lo0 1 0.02499537169933319 0.000001)
+         (at-is wsh-lo0 1 0.02500000037252903 0.000001)
+         ;; Sustain -0.1 lands on 0.0, so the envelope rests at exactly 0.0 past the decay horizon.
+         (at-is env-s0 10 0.0 0.000001))))
 
 ;; Both shapers map NaN and the two infinities to these guarded values.
 (def- waveshaper-edges ((xs (list f64))) -> bool
@@ -122,6 +141,10 @@
          (oc1 (mono pc sc0 (rep-f 12 1.0 nil) 12))
          (oc-byp (mono pc (setp pc sc0 1 1.0) (rep-f 12 0.75 nil) 12))
          (oc-hi (mono pc (setp pc sc0 0 0.001) (cons 1.0e37 (rep-f 11 0.5 nil)) 12))
+         ;; Slow attack (0.9) stretches the envelope rise while release stays 0.0. After the input
+         ;; falls to 0.05 at frame 12, the 4-frame lookahead and 4-frame hold keep the peak high
+         ;; through frame 19; frame 20 is the first true release.
+         (oc-atk (mono pc (setp pc sc0 2 0.9) (append (rep-f 12 1.0 nil) (rep-f 12 0.05 nil)) 24))
          (pl (must-lower (node-graph "adsp_l1" 2 2
                            (list (par 0 "ce" 0.01 1.0 0.95 0.0) (par 1 "rl" 0.0 0.999 0.0 0.0))
                            (list (nd 0 "l" (gr/NLimiter 2 8 4 0 1) (list (gr/GIn 0) (gr/GIn 1))))
@@ -138,6 +161,13 @@
          (om1 (mono pm (start-ok pm 48000) (list 10000.0 0.0 1.0e30) 3)))
     (and (bool-cases at-is
            ((channel oc1 0) 8 0.177828 0.001) ((channel oc-byp 0) 8 0.75 0.000001))
+         (fx= (sc/schedout-status oc-atk) 0)
+         (bool-cases at-is
+           ((channel oc-atk 0) 4 0.3473745584487915 0.0001) ((channel oc-atk 0) 8 0.25681957602500916 0.0001)
+           ;; Release 0.0 drops the envelope straight to the 0.05 peak, below threshold, so the
+           ;; delayed signal passes uncompressed; reusing the 0.9 attack coefficient would crush it.
+           ((channel oc-atk 0) 20 0.05 0.000001) ((channel oc-atk 0) 21 0.05 0.000001)
+           ((channel om1 1) 0 7071.06787109375 0.001) ((channel om1 1) 2 7.071067565216947e+29 1.0e27))
          (all-bounded (channel oc-hi 0) 1.0e38)
          (bool-cases at-is
            ((channel ol 0) 4 0.95 0.00001) ((channel ol 1) 4 0.2375 0.00001)
@@ -192,6 +222,12 @@
   (or (null cases)
       (let* ((row (car cases)) (vs (gr/graph-violations (car row))))
         (and (not (null vs)) (has (car vs) (cdr row)) (rejected-graphs (cdr cases))))))
+;; Every graph in gs validates clean.
+(def- accepted-graphs ((gs (list gr/Graph))) -> bool
+  (or (null gs) (and (null (gr/graph-violations (car gs))) (accepted-graphs (cdr gs)))))
+;; Voice-bank parameters p_i (def 0.5) for ids i up to n.
+(def- mk-ps ((i i64) (n i64)) -> (list gr/GParam)
+  (if (fx>= i n) nil (cons (par i (cat "p" (str i)) 0.0 1.0 0.5 0.0) (mk-ps (fx+ i 1) n))))
 
 ;; A xorshift-only graph, for seed negatives.
 (def- seed-graph ((nm str) (seed i64)) -> gr/Graph
@@ -223,6 +259,19 @@
                    (list l0 (nd 1 "g2" (gr/NGain 2 0) (list (pt 0 0) (gr/GIn 1)))) (list (pt 1 0) (pt 1 1))))
          (g-s0 (seed-graph "adsp_s0" 0))
          (g-s32 (seed-graph "adsp_s32" 4294967296))
+         ;; Valid seed and voice-bank boundaries: extreme seeds, exact base fits, and wave edges.
+         (g-a1 (seed-graph "adsp_a1" 1))
+         (g-amin (seed-graph "adsp_amin" -2147483648))
+         (g-amax (seed-graph "adsp_amax" 4294967295))
+         (g-aneg (seed-graph "adsp_aneg" -1))
+         (ps8 (mk-ps 0 8))
+         (g-vb-a (vb-graph "adsp_vb_a" ps8 0 4))
+         (g-vb-b (vb-graph "adsp_vb_b" ps8 4 0))
+         (g-vb-d5 (vb-graph "adsp_vb_d5" (mk-ps 0 12) 5 0))
+         (g-w3 (node-graph "adsp_w3" 0 1 (list (par 0 "dt" 0.0001 0.45 0.01 0.0))
+                   (list (nd 0 "x" (gr/NPolyBlep 3 0) nil)) (list (pt 0 0))))
+         (g-wm1 (node-graph "adsp_wm1" 0 1 (list (par 0 "dt" 0.0001 0.45 0.01 0.0))
+                    (list (nd 0 "x" (gr/NPolyBlep -1 0) nil)) (list (pt 0 0))))
          ;; A base of 2^60 - 4 with four voices wraps the 61-bit end index.
          (g-vb-dt
                     (vb-graph "adsp_vb_dt" (list (par 0 "p0" 0.0 1.0 0.5 0.0)) 1152921504606846972 0))
@@ -232,12 +281,14 @@
                             (par 2 "p2" 0.0 1.0 0.5 0.0) (par 3 "p3" 0.0 1.0 0.5 0.0))
                       0 1152921504606846972)))
     (and (fields= ((sc/program-latency (must-lower g-par)) 16) ((sc/program-latency (must-lower g-dead)) 0))
+         (accepted-graphs (list g-a1 g-amin g-amax g-aneg g-vb-a g-vb-b))
          (rejected-graphs
            (list (cons g-mixbad "unequal input path latencies")
                  (cons g-outbad "graph outputs have unequal")
                  (cons g-gainbad "unequal input path latencies")
                  (cons g-s0 "NXorshift seed") (cons g-s32 "NXorshift seed")
-                 (cons g-vb-dt "dt_base") (cons g-vb-gt "gate_base"))))))
+                 (cons g-vb-dt "dt_base") (cons g-vb-gt "gate_base")
+                 (cons g-vb-d5 "dt_base") (cons g-w3 "NPolyBlep wave") (cons g-wm1 "NPolyBlep wave"))))))
 
 ;; 6. Certified tables (dt octaves, gate defaults, init phases, comp ratio) and MIDI normalizers (mutation gates).
 (def- t-certified-tables () -> bool
@@ -246,6 +297,9 @@
          (ps3 (gr/graph-params g3))
          (ps6 (gr/graph-params g6))
          (ns (gr/graph-nodes g3))
+         (vb3 (match (gr/gnode-kind (car ns))
+               ((gr/NVoiceBank vs dtb gtb _ _ _ _ _ _ _) (list vs dtb gtb))
+               (_ nil)))
          (ph (match (gr/gnode-kind (car ns))
                ((gr/NVoiceBank _ _ _ _ _ _ _ _ _ phases) phases)
                (_ nil))))
@@ -258,6 +312,20 @@
          (f64= (gr/gparam-def (nth 64 ps3)) 1.0) (f64= (gr/gparam-def (nth 127 ps3)) 1.0)
          (f64= (gr/gparam-def (nth 0 ps3)) 0.001145835)
          (f64= (gr/gparam-def (nth 1 ps6)) 4.0)
+         ;; Contract lock: voice-bank geometry, W3 parameter bounds for ids 0 and 64, selected
+         ;; W3/W6 defaults, and the graph rates and ceilings 524288/131072.
+         (fx= (nth 0 vb3) 64) (fx= (nth 1 vb3) 0) (fx= (nth 2 vb3) 64)
+         (f64= (gr/gparam-lo (nth 0 ps3)) 0.00001) (f64= (gr/gparam-hi (nth 0 ps3)) 0.45)
+         (f64= (gr/gparam-lo (nth 64 ps3)) 0.0) (f64= (gr/gparam-hi (nth 64 ps3)) 1.0)
+         (f64= (gr/gparam-def (nth 0 ps6)) 0.25) (f64= (gr/gparam-def (nth 2 ps6)) 0.9)
+         (f64= (gr/gparam-def (nth 3 ps6)) 0.995) (f64= (gr/gparam-def (nth 4 ps6)) 1.5)
+         (f64= (gr/gparam-def (nth 5 ps6)) 0.95) (f64= (gr/gparam-def (nth 6 ps6)) 0.995)
+         (f64= (gr/gparam-def (nth 128 ps3)) 0.25) (f64= (gr/gparam-def (nth 129 ps3)) 0.8)
+         (f64= (gr/gparam-def (nth 130 ps3)) 0.01) (f64= (gr/gparam-def (nth 131 ps3)) 0.002)
+         (f64= (gr/gparam-def (nth 132 ps3)) 0.7) (f64= (gr/gparam-def (nth 133 ps3)) 0.005)
+         (equal (gr/graph-rates g3) (list 44100 48000 96000))
+         (equal (gr/graph-rates g6) (list 44100 48000 96000))
+         (fx= (gr/graph-ceiling g3) 524288) (fx= (gr/graph-ceiling g6) 131072)
          (f64= (mu/midi2-vel16-norm 65535) 1.0)
          (f64= (mu/midi2-vel16-norm 0) 0.0)
          (f64= (mu/midi2-vel16-norm 32768) (f64/ 32768.0 65535.0))
@@ -286,7 +354,22 @@
          (f64= (mu/midi2-pb32-norm 8589934591) 1.0)
          (f64= (mu/mpe-note-freq-hz 69 0.0 0.0) 440.0)
          (f64= (mu/mpe-note-freq-hz 81 0.0 0.0) 880.0)
-         (near (mu/mpe-note-freq-hz 60 0.0 0.0) 261.6255653005986 1e-09))))
+         (near (mu/mpe-note-freq-hz 60 0.0 0.0) 261.6255653005986 1e-09)
+         ;; Bent notes, plus note and bend/range clamps pinned to numbers, not to the helper itself.
+         ;; Note edges are 440 * 2^((127 - 69) / 12) and 440 * 2^((0 - 69) / 12).
+         (near (mu/mpe-note-freq-hz 69 1.0 2.0) 493.8833012561241 1e-09)
+         (near (mu/mpe-note-freq-hz 127 0.0 0.0) 12543.853951415975 1e-09)
+         (near (mu/mpe-note-freq-hz 200 0.0 0.0) 12543.853951415975 1e-09)
+         (near (mu/mpe-note-freq-hz 0 0.0 0.0) 8.175798915643707 1e-09)
+         (near (mu/mpe-note-freq-hz -5 0.0 0.0) 8.175798915643707 1e-09)
+         ;; Bend -1 and clamped -2 both drop an octave at range 12; clamped bend 2 matches bend 1's number.
+         (f64= (mu/mpe-note-freq-hz 69 -1.0 12.0) 220.0)
+         (f64= (mu/mpe-note-freq-hz 69 -2.0 12.0) 220.0)
+         (near (mu/mpe-note-freq-hz 69 2.0 2.0) 493.8833012561241 1e-09)
+         ;; Range 0 and clamped range -1 leave the note unbent; the high end still caps at 96 semitones.
+         (f64= (mu/mpe-note-freq-hz 69 1.0 0.0) 440.0)
+         (f64= (mu/mpe-note-freq-hz 69 1.0 -1.0) 440.0)
+         (f64= (mu/mpe-note-freq-hz 69 1.0 200.0) 112640.0))))
 
 ;; 7. Voice allocator exact semantics: reuse, free order, oldest steal, wraparound, bounds, assign, steps.
 (def- t-voice-alloc-exact () -> bool

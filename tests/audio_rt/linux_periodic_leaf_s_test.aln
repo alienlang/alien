@@ -125,6 +125,7 @@
    (vec "(if (> ab pk_ab) (set! pk ab))" "(if (< ab pk_ab) (set! pk ab))" "peak bits")
    (vec "(bit-and pk 2147483648)" "(bit-and pk 1073741824)" "peak bits")
    (vec "(!= pk_ab 0)" "(= pk_ab 0)" "peak bits")
+   (vec "(<= pk_ab 2139095040)" "(< pk_ab 2139095040)" "peak bits")
    (vec "(while (< i n)" "(while (<= i n)" "output hash")
    (vec "(ptr-put-u64! hash 0 h)" "(ptr-put-u64! hash 0 0)" "output hash")
    (vec "(ptr-put-u32! peak 0 pk)" "(ptr-put-u32! peak 0 0)" "peak bits")

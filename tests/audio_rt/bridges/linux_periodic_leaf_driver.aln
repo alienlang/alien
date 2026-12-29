@@ -182,7 +182,8 @@
   (and (fx= (fxand w 2139095040) 2139095040) (not (fx= (fxand w 8388607) 0))))
 
 ;; Reference peak after one word: the last NaN word wins, a carried NaN sticks, a carried
-;; negative finite magnitude yields to the next finite word, else the larger magnitude stands.
+;; negative nonzero non-NaN peak (finite or -Inf, with its sign bit set and magnitude 2139095040)
+;; yields to the next word's magnitude, else the larger magnitude stands.
 (def- ref-peak-step ((w i64) (pk i64)) -> i64
   (let* ((ab (fxand w 2147483647)) (pk-ab (fxand pk 2147483647)))
     (cond
@@ -293,6 +294,7 @@
     ((vec 0) 1 (fnv-seed) 2147483648)
     ((vec 1048576000) 1 (fnv-seed) 2147483648)
     ((vec 1065353216) 1 (fnv-seed) 2139095040)
+    ((vec 1048576000) 1 (fnv-seed) 4286578688)
     ((vec 1065353216) 1 1 0)
     ((vec 1065353216 1073741824) 2 0 0)
     ((vec 1065353216 1073741824) 2 (u64-max) 0)))
