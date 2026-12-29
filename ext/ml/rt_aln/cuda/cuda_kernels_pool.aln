@@ -611,7 +611,7 @@
   (def (kernel-load! d !e :where (CudaKernelsPoolDriver d !e))
     ((o (Outcome d)) (ptx str) (name str)) -> (Outcome d) !e
     (then o (ready o)
-      (if (not (and (cstr-p ptx) (cstr-p name) (<= (len name) 128))) (fail o "ERR_INVALID_ARG" 0)
+      (if (not (and (cstr-p ptx) (cstr-p name) (< (len name) 128))) (fail o "ERR_INVALID_ARG" 0)
         (then o (outside! o)
           (let* ((s (Outcome-session o)) (mod (module-for-ptx s ptx)))
             (if (= mod 0) (load-new! o ptx name)
