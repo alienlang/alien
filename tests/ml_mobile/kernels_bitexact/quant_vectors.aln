@@ -7,7 +7,8 @@
   (import kernels_bitexact.quant_golden :as qg)
   (export xs32 hexn hex-bytes hex-floats mkf rand-fs rep-f fs->bits hex-words rand-bits check-hand-dq
           check-plus-zero-start fb check-edges check-zero-rules emit-dq8-file check-ref-hostile all-edges hand-dq hand-dqk concat-all
-          check-layout-roundtrips check-hand-dqk check-late-a256 late-edges quant-records comparison-records)
+          check-layout-roundtrips check-hand-dqk check-late-a256 late-edges quant-records comparison-records
+          nan-dot-lines nan-dot-wrong-lines check-nan-dot)
 
   ;; One xorshift32 step on a 32-bit state.
   (def xs32 ((s i64)) -> i64
@@ -726,19 +727,29 @@
             (append (hand-ablock 15360 1 (list 1))
                     (append (hand-ablock 24576 1 (list 1)) (hand-ablock 15360 1 (list 1))))))
 
+  ;; Empty payload hex (an nb=0 record) encodes as "-" since the text format has no empty token.
+  (def- hex-or-dash ((s str)) -> str (if (equal s "") "-" s))
+
   ;; Layout-1 (R=4, C=Bq) records across nb in {1, 2, 3, 4, 5} plus a 4-block cancellation vector.
   (def- dl1-line ((q4 bool) (nb i64) (raw-rows (list i64)) (a (list i64))) -> str
     (let* ((raw-str (bytes->str raw-rows nil))
            (pk (if q4 (rl/pack-layout1-q4-0 raw-str 4 nb) (rl/pack-layout1-q8-0 raw-str 4 nb)))
            (wants (ref-nrows q4 raw-rows a nb 0 4 nil)))
       (cat (if q4 "DL14 " "DL18 ")
-           (cat (str nb) (cat " " (cat (str->hex (car pk) 0 nil) (cat " " (cat (str->hex (cdr pk) 0 nil)
-                (cat " " (cat (hex-bytes a) (cat " " (string-join wants " "))))))))))))
+           (cat (str nb)
+                (cat " "
+                     (cat (hex-or-dash (str->hex (car pk) 0 nil))
+                          (cat " "
+                               (cat (hex-or-dash (str->hex (cdr pk) 0 nil))
+                                    (cat " "
+                                         (cat (hex-or-dash (hex-bytes a))
+                                              (cat " " (string-join wants " "))))))))))))
 
-  ;; Emit Layout-1 records for a list of block counts plus the cancellation case.
+  ;; Emit Layout-1 records for a list of block counts plus the empty call and the cancellation case.
   (def- dl1-lines ((q4 bool) (nbs (list i64)) (s i64) (acc (list str))) -> (list str)
     (if (null nbs)
-      (reverse (cons (dl1-line q4 4 (rep-list 4 (cancel-wrow q4) nil) (cancel-arow)) acc))
+      (reverse (cons (dl1-line q4 4 (rep-list 4 (cancel-wrow q4) nil) (cancel-arow))
+                     (cons (dl1-line q4 0 nil nil) acc)))
       (let* ((nb (car nbs))
              (w (rand-wblocks (fx* 4 nb) (if q4 18 34) s nil))
              (ar (rand-ablocks nb (cdr w))))
@@ -766,6 +777,85 @@
              (w (rand-wblocks (fx* 8 nb) (if q4 18 34) s nil))
              (ar (rand-a-rows m nb (cdr w) nil)))
         (dl2-lines q4 (cdr ms) (xs32 (cdr ar)) (cons (dl2-line q4 m nb (car w) (car ar)) acc)))))
+
+  ;; f16 scale bits for the NaN-dot records: P widens to 0x7fc00000, Q to 0xffc02000, F is 1.0.
+  (def- nan-P16 () -> i64 32256)
+  (def- nan-Q16 () -> i64 65025)
+  (def- nan-F16 () -> i64 15360)
+
+  ;; Pinned Node-measured NaN-dot wants: P is the correct word, Q the reversed-operand word.
+  (def- nan-P32 () -> i64 2143289344)
+  (def- nan-Q32 () -> i64 4290781184)
+
+  ;; A Q8_0 weight block written out by hand: scale bits h and the quants (padded with zeros).
+  (def- hand-wblock ((h i64) (qs (list i64))) -> (list i64)
+    (append (list (fxand h 255) (fxshr h 8)) (append qs (rep-b (fx- 32 (len qs)) 0 nil))))
+
+  ;; R1 inputs: DQ8 nb=2, block scales (P, Q) against 1.0 activations with all-1 quants.
+  (def- nan-r1-w () -> (list i64)
+    (append (hand-wblock (nan-P16) (rep-b 32 1 nil)) (hand-wblock (nan-Q16) (rep-b 32 1 nil))))
+  (def- nan-r1-a () -> (list i64)
+    (let ((ab (hand-ablock (nan-F16) 32 (rep-b 32 1 nil)))) (append ab ab)))
+
+  ;; R2 inputs: DQ8 nb=1, weight NaN P against activation NaN Q.
+  (def- nan-r2-w () -> (list i64) (hand-wblock (nan-P16) (rep-b 32 1 nil)))
+  (def- nan-r2-a () -> (list i64) (hand-ablock (nan-Q16) 32 (rep-b 32 1 nil)))
+
+  ;; R3 inputs: DL18 nb=3, every row carries block scales (P, F, Q) against 1.0 activations.
+  (def- nan-r3-row () -> (list i64)
+    (append (hand-wblock (nan-P16) (rep-b 32 1 nil))
+            (append (hand-wblock (nan-F16) (rep-b 32 1 nil)) (hand-wblock (nan-Q16) (rep-b 32 1 nil)))))
+  (def- nan-r3-rows () -> (list i64)
+    (let ((row (nan-r3-row))) (append row (append row (append row row)))))
+  (def- nan-r3-a () -> (list i64)
+    (let ((ab (hand-ablock (nan-F16) 32 (rep-b 32 1 nil)))) (append ab (append ab ab))))
+
+  ;; Emit one DQ8 line with a pinned (not reference-computed) want word.
+  (def- nan-dq-line ((nb i64) (w (list i64)) (a (list i64)) (want i64)) -> str
+    (cat "DQ8 "
+         (cat (str nb)
+              (cat " " (cat (hex-bytes w) (cat " " (cat (hex-bytes a) (cat " " (hexn want 8)))))))))
+
+  ;; Emit the R3 DL18 line with pinned wants (inputs packed via ml_mobile.ref_layout).
+  (def- nan-dl-line ((nb i64) (raw-rows (list i64)) (a (list i64)) (want i64)) -> str
+    (let* ((pk (rl/pack-layout1-q8-0 (bytes->str raw-rows nil) 4 nb))
+           (wh (hexn want 8)))
+      (cat "DL18 "
+           (cat (str nb)
+                (cat " "
+                     (cat (str->hex (car pk) 0 nil)
+                          (cat " "
+                               (cat (str->hex (cdr pk) 0 nil)
+                                    (cat " "
+                                         (cat (hex-bytes a)
+                                              (cat " "
+                                                   (cat wh (cat " " (cat wh (cat " " (cat wh (cat " " wh)))))))))))))))))
+
+  ;; The Node-only NaN-dot right file: R1, R2 (DQ8) and R3 (DL18) with pinned Node-measured wants.
+  ;; R1 kills a reversed final partial addition, R2 reversed scale operands, R3 a reversed 4-row
+  ;; accumulation; each mutant produces 0xffc02000 (the wrong file's wants) instead of 0x7fc00000.
+  (def nan-dot-lines () -> (list str)
+    (list (nan-dq-line 2 (nan-r1-w) (nan-r1-a) (nan-P32))
+          (nan-dq-line 1 (nan-r2-w) (nan-r2-a) (nan-P32))
+          (nan-dl-line 3 (nan-r3-rows) (nan-r3-a) (nan-P32))))
+
+  ;; The NaN-dot wrong file: identical inputs with the reversed-operand words (must be refused).
+  (def nan-dot-wrong-lines () -> (list str)
+    (list (nan-dq-line 2 (nan-r1-w) (nan-r1-a) (nan-Q32))
+          (nan-dq-line 1 (nan-r2-w) (nan-r2-a) (nan-Q32))
+          (nan-dl-line 3 (nan-r3-rows) (nan-r3-a) (nan-Q32))))
+
+  ;; Check the f64 reference against the pinned NaN-dot wants; returns the failure count. The
+  ;; reference must agree exactly (first-operand propagation through f64); a host that diverges
+  ;; fails here rather than emitting host-specific wants.
+  (def check-nan-dot () -> i64 !io
+    (let* ((r1 (rn/f32-bits (rn/dot-q8-0-a8-32 (nan-r1-w) (nan-r1-a) 2)))
+           (r2 (rn/f32-bits (rn/dot-q8-0-a8-32 (nan-r2-w) (nan-r2-a) 1)))
+           (r3 (ref-nrows nil (nan-r3-rows) (nan-r3-a) 3 0 4 nil))
+           (ok (and (fx= r1 (nan-P32))
+                    (fx= r2 (nan-P32))
+                    (equal r3 (list "7fc00000" "7fc00000" "7fc00000" "7fc00000")))))
+      (if ok 0 (progn (print-err (cat "[FAIL] nan-dot pinned wants disagree with reference")) 1))))
 
   ;; Check ref_layout roundtrips for Layout 2 (R=8, C=8) and Layout 3 (Q4_K / Q6_K) on odd & even row counts.
   (def check-layout-roundtrips () -> i64 !io

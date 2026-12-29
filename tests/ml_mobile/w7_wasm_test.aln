@@ -190,6 +190,28 @@
     (chk (and (equal (at v 0) 0) (fx= (len (at v 1)) m)) (cat label " shape or rc"))
     (verify-words b p (at v 1) 0 4 nil label))
 
+  ;; Exact NaN word for an edge_nan_scale_* record, keyed by its (weight, activation) f16 scales.
+  ;; Pinned under Node (V8 preserves f32/f64 NaN payloads and propagates first); Bun (JSC) canonicalizes
+  ;; f64 NaNs, so exact words are asserted on Node only and other engines keep the any-NaN check.
+  ;; All four dot variants agree on these single-NaN words under Node; a conversion mutant (dropped
+  ;; sign, quieted payload, lost fixup) changes the word and fails. Unknown scale pairs refuse loudly.
+  (def- nan-want ((ws i64) (as i64)) -> i64
+    (cond ((and (fx= ws 31744) (fx= as 0)) 4290772992)
+          ((and (fx= ws 32256) (fx= as 15360)) 2143289344)
+          ((and (fx= ws 65025) (fx= as 15360)) 4290781184)
+          ((and (fx= ws 32085) (fx= as 48128)) 2146082816)
+          (t (error "w7: unknown NAN record scales"))))
+
+  ;; Check every dot variant against the exact NaN word for this record's scales. Kind-3 records
+  ;; always pack m = 1, nb = 1, so w = stop - 70 and a = stop - 36.
+  (def- verify-nan-words ((b str) (stop i64) (got (vec i64)) (i i64) (label str)) -> i64
+    (if (fx= i (len got)) i
+      (let ((want (nan-want (bytes-u16-at b (fx- stop 70)) (bytes-u16-at b (fx- stop 36))))
+            (u (at got i)))
+        (chk (fx= u want) (cat label " NaN word mismatch at lane " (str i) ": got " (str u)
+                                  (cat " want " (str want))))
+        (verify-nan-words b stop got (fx+ i 1) label))))
+
   ;; Require the pinned max_nb, correct zero/NULL semantics and no growth over the maximum and over-limit calls.
   (def- verify-guard ((v (vec any)) (nb i64) (want i64)) -> i64
     (chk (and (fx= nb 480) (equal (at v 0) 0) (equal (at (at v 1) 0) 0) (equal (at (at v 2) 0) -1))
@@ -198,8 +220,9 @@
          "wasm max_nb_i32=480 guard failed")
     6)
 
-  ;; Count only checks actually performed, including the optional C11 oracle.
-  (def- verify-cases ((b str) (refs (vec any)) (got (vec any)) (c bool) (i i64) (checks i64) (cc i64))
+  ;; Count only checks actually performed, including the optional C11 oracle. Exact NaN words apply
+  ;; under Node only (exact=t); other engines keep the legacy any-NaN check for kind-3 records.
+  (def- verify-cases ((b str) (refs (vec any)) (got (vec any)) (c bool) (exact bool) (i i64) (checks i64) (cc i64))
     -> (pair i64 i64)
     (if (fx= i (len refs)) (cons checks cc)
       (let* ((r (at refs i)) (kind (at r 0)) (m (at r 1)) (p (at r 2)) (v (at got i))
@@ -207,7 +230,9 @@
              (dots-n (if row
                        (progn
                          (chk (fx= (len (at v 1)) (if c 4 3)) (cat lbl " missing dot"))
-                         (verify-words b p (at v 1) 0 0 (fx= kind 3) lbl)) 0))
+                         (if (and (fx= kind 3) exact)
+                           (verify-nan-words b p (at v 1) 0 lbl)
+                           (verify-words b p (at v 1) 0 0 (fx= kind 3) lbl))) 0))
              (other (cond
                       ((fx= kind 5) (verify-guard v (at r 3) (bytes-u32-at b p)))
                       ((or (fx= kind 1) (fx= kind 4))
@@ -215,7 +240,7 @@
                          (fx+ (verify-gemv b p m (at g 0) (cat lbl " gemv"))
                               (verify-gemv b p m (at g 1) (cat lbl " gemv_nocopy")))))
                       (t 0))))
-        (verify-cases b refs got c (fx+ i 1) (fx+ checks (fx+ dots-n other)) (if (and row c) (fx+ cc 1) cc)))))
+        (verify-cases b refs got c exact (fx+ i 1) (fx+ checks (fx+ dots-n other)) (if (and row c) (fx+ cc 1) cc)))))
 
   ;; Compute binary64 reference sums in the original JS iteration order from packed binary32 words.
   (def- sum-rows ((b str) (p i64) (m i64) (i i64) (n i64) (sum f64)) -> f64
@@ -477,7 +502,7 @@
     (or (equal path "-") (equal (audit/wasm-imports-of (read-file path)) (cons t nil))))
 
   ;; Transfer the binary operands once, with a JSON call plan separate from the measured intervals.
-  (def- run ((argv (list str)) (b str) (c bool) (no-init str) (bad-init str)) -> i64 (!io !fs-ro !exec)
+  (def- run ((argv (list str)) (b str) (c bool) (exact bool) (no-init str) (bad-init str)) -> i64 (!io !fs-ro !exec)
     (let* ((caps (vec 139264 17280 256)) (loops (not (equal (nth 5 argv) "-")))
            (pl (plan b 24 0 c (vec-make 378 nil) (vec-make 378 nil) -1))
            (req (map "cases" (at pl 0) "timing" (if loops (timings c caps) (vec)) "tail" (tail-calls) "capacity" caps))
@@ -492,7 +517,7 @@
            "alien_w7.wasm imports/init/max_nb")
       (chk (or (not c) (and (no-imports? (nth 3 argv)) (j/jget-bool doc "hasDot" nil))) "C11 imports/export")
       (chk (fx= (len (get doc "cases")) 378) "missing case results")
-      (let ((counts (verify-cases b (at pl 1) (get doc "cases") c 0 0 0)))
+      (let ((counts (verify-cases b (at pl 1) (get doc "cases") c exact 0 0 0)))
         (verify-tail b (at pl 2) (get doc "tail"))
         (if loops (verify-bench b (at pl 2) (read-file (nth 4 argv)) (get doc "timing") c caps) nil)
         (if c (print (cat "[PASS] w7 wasm32 c11 parity: " (str (cdr counts))
@@ -503,10 +528,10 @@
         0)))
 
   ;; Reject malformed files before running any host code.
-  (def run-w7-wasm ((eng str) (shim str) (al str) (c11 str) (canon str) (extra str) (bench str) (timers str)
+  (def run-w7-wasm ((eng str) (name str) (shim str) (al str) (c11 str) (canon str) (extra str) (bench str) (timers str)
                     (no-init str) (bad-init str)) -> i64 (!io !fs-ro !exec !try)
     (let ((tr (xa-try (lambda ()
                         (chk (fx= (len (read-file bench)) 141568) "malformed bench bin length")
                         (run (list eng shim al c11 bench timers) (fixtures (read-file canon) (read-file extra))
-                             (not (equal c11 "-")) no-init bad-init)))))
+                             (not (equal c11 "-")) (equal name "node") no-init bad-init)))))
       (if (eq (at tr 0) 'ok) (at tr 1) (progn (print-err (str (at tr 1))) 1)))))

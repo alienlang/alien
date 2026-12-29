@@ -510,7 +510,7 @@
                    (progn (print-err (cat "[FAIL] w7 aarch64 qemu run (rc=" (str (at r1 0)) "," (str (at r2 0)) "," (str (at r3 0)) "): " (cat (at r1 2) (cat (at r2 2) (at r3 2)))))
                        1)))))))))))
 
-;; Compile C11 ampk_tier_wasm.c to standalone wasm32 SIMD128 module.
+;; Link C11 ampk_tier_wasm.c with its Alien-S kernels, the Q8_0 row dot among them, as a standalone wasm32 module.
 ;; Returns (path . status): SKIP only when clang/wasm-ld is missing; hard FAIL (status=1) on compile/link error.
 (def- build-c11-wasm ((dir str)) -> (pair str i64) (!io !fs !fs-ro !exec)
   (let ((cl (tc/find-wasm-clang dir))
@@ -526,8 +526,8 @@
                                                      "-c" "ext/ml_mobile/ampk_tier_wasm.c" "-o" obj))) "")))
          (if (not (fx= (at c 0) 0))
            (progn (print-err (cat "[FAIL] w7 wasm32 c11 parity: compile failed: " (at c 2))) (cons "-" 1))
-           (let ((l (sh/exec-cmd (list ld "--no-entry" "--strip-all" "--export=ampk_dot_q8_0_a8_32_wasm" "-o" out obj)
-               "")))
+           (let ((l (sh/exec-cmd (list ld "--no-entry" "--strip-all" "--export=ampk_dot_q8_0_a8_32_wasm" "-o" out obj
+                                       (tc/wasm-fp-obj dir)) "")))
              (if (not (fx= (at l 0) 0))
                (progn (print-err (cat "[FAIL] w7 wasm32 c11 parity: link failed: " (at l 2))) (cons "-" 1))
                (cons out 0)))))))))
@@ -563,7 +563,7 @@
                        (extra-file str) (bench-bin str) (timers str) (no-init str) (bad-init str)) -> i64 (!io !fs-ro !exec !try)
   (if (null eng)
     (tc/skip (cat "w7 wasm32 under " (cat name (cat ": " (cat name " not found")))))
-    (let ((rc (wwt/run-w7-wasm eng (input-of "wasm-driver") al-wasm c11-wasm vec-file extra-file bench-bin
+    (let ((rc (wwt/run-w7-wasm eng name (input-of "wasm-driver") al-wasm c11-wasm vec-file extra-file bench-bin
                                timers no-init bad-init)))
       (if (fx= rc 0)
         (progn (print (cat "[PASS] w7 wasm32 under " name ": canonical + ref_numerics vectors bit-exact ULP=0"

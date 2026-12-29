@@ -192,21 +192,30 @@
             (cons (cdr t-r) (bytes-concat (list (rec-hdr tag 0 nb) wb ab (le32 want)))))))))
 
   ;; Encode DL18 (tag 9, qsz=128) or DL14 (tag 10, qsz=64): nb wq ws a want_0..want_3.
+  ;; An nb=0 empty call writes wq, ws and a as "-" (the text format has no empty token).
   (def- enc-dl1 ((tag i64) (qsz i64) (buf str) (pos i64) (n i64)) -> (pair i64 str)
     (let* ((t-nb (next-tok buf pos n))
            (t-wq (next-tok buf (cdr t-nb) n))
            (t-ws (next-tok buf (cdr t-wq) n))
            (t-a (next-tok buf (cdr t-ws) n))
            (nb (if (fx>= (cdr t-nb) 0) (parse-dec (car t-nb)) -1)))
-      (if (or (fx<= nb 0) (fx> nb 32) (fx< (cdr t-a) 0))
-        (bad-rec)
-        (let* ((wq (hex->bin (car t-wq) (fx* nb qsz)))
-               (ws (if (fx> (len wq) 0) (hex->bin (car t-ws) (fx* nb 8)) ""))
-               (ab (if (fx> (len ws) 0) (hex->bin (car t-a) (fx* nb 36)) ""))
-               (w4 (if (fx> (len ab) 0) (read-u32s buf (cdr t-a) n 4 nil) (bad-rec))))
-          (if (fx< (car w4) 0)
-            (bad-rec)
-            (cons (car w4) (bytes-concat (list (rec-hdr tag 0 nb) wq ws ab (cdr w4)))))))))
+      (cond
+        ((or (fx< nb 0) (fx> nb 32) (fx< (cdr t-a) 0)) (bad-rec))
+        ((fx= nb 0)
+         (if (or (not (equal (car t-wq) "-")) (not (equal (car t-ws) "-")) (not (equal (car t-a) "-")))
+           (bad-rec)
+           (let ((w4 (read-u32s buf (cdr t-a) n 4 nil)))
+             (if (fx< (car w4) 0)
+               (bad-rec)
+               (cons (car w4) (bytes-concat (list (rec-hdr tag 0 0) (cdr w4))))))))
+        (t
+         (let* ((wq (hex->bin (car t-wq) (fx* nb qsz)))
+                (ws (if (fx> (len wq) 0) (hex->bin (car t-ws) (fx* nb 8)) ""))
+                (ab (if (fx> (len ws) 0) (hex->bin (car t-a) (fx* nb 36)) ""))
+                (w4 (if (fx> (len ab) 0) (read-u32s buf (cdr t-a) n 4 nil) (bad-rec))))
+           (if (fx< (car w4) 0)
+             (bad-rec)
+             (cons (car w4) (bytes-concat (list (rec-hdr tag 0 nb) wq ws ab (cdr w4))))))))))
 
   ;; Encode DL28 (tag 11, qsz=256) or DL24 (tag 12, qsz=128): m nb wq ws a_0..a_{m-1} want_0..want_{8*m-1}.
   (def- enc-dl2 ((tag i64) (qsz i64) (buf str) (pos i64) (n i64)) -> (pair i64 str)

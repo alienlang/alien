@@ -1,6 +1,6 @@
 /* WebAssembly SIMD128 and Relaxed-SIMD shared kernels (docs/ALIEN-ML-MOBILE-DESIGN.md, Sections 4.3,
  * 5.3-5.5, 7.9 and 8.1). Each tier defines AMPK_WASM_TIER (and AMPK_WASM_RELAXED for relaxed SIMD),
- * then includes this header once. Baseline A8/Q8_0/f32 kernels are emitted once in ampk_tier_wasm.c. */
+ * then includes this header once. Both tiers share ampk_wasm_fp_s.als and the Q8_0 L2 kernels. */
 #ifndef AMPK_WASM_IMPL_H
 #define AMPK_WASM_IMPL_H
 
@@ -68,14 +68,7 @@ AMPK_WASM_INLINE float w_f16_leaf(const uint8_t *p) {
     if (__builtin_expect(ax - 0x0400u < 0x7800u, 1)) return ampk_bits_f32(sign | (m + 0x38000000u));
     return ampk_bits_f32(sign | (ax < 0x0400u ? ampk_f32_bits(ampk_bits_f32(m) * 0x1p112f) : 0x7F800000u | m));
 }
-/* SIMD128 has two callers, so -Os would share the step and call it for each block. Relaxed SIMD has one caller,
- * which clang inlines by itself; forcing it there only makes the code larger. */
-#if defined(AMPK_WASM_RELAXED)
-static inline
-#else
-AMPK_WASM_INLINE
-#endif
-void w_block_step(float acc[2], size_t b, int32_t isum, const uint8_t *wb, const uint8_t *ab) { acc[b & 1u] += (float)isum * (w_f16_leaf(wb) * w_f16_leaf(ab)); }
+static inline void w_block_step(float acc[2], size_t b, int32_t isum, const uint8_t *wb, const uint8_t *ab) { acc[b & 1u] += (float)isum * (w_f16_leaf(wb) * w_f16_leaf(ab)); }
 static inline v128_t w_f16x4_cold(const uint8_t *p) { return ampk_wasm_f16x4_from_u32x4(wasm_u32x4_extend_low_u16x8(wasm_v128_load64_zero(p))); }
 static inline v128_t w_u16x4_ptrs(const uint8_t *p0, const uint8_t *p1, const uint8_t *p2, const uint8_t *p3) {
     return wasm_u32x4_make(ampk_load_u16(p0), ampk_load_u16(p1), ampk_load_u16(p2), ampk_load_u16(p3));
@@ -101,52 +94,7 @@ AMPK_WASM_INLINE void w_q6k_unpack4(v128_t ql0, v128_t ql1, v128_t qh0, v128_t *
 }
 
 #if !defined(AMPK_WASM_RELAXED)
-static inline v128_t w_dot16_s8(v128_t acc, v128_t a, v128_t b) {
-    return W_IA(acc, W_IA(wasm_i32x4_extadd_pairwise_i16x8(wasm_i16x8_extmul_low_i8x16(a, b)), wasm_i32x4_extadd_pairwise_i16x8(wasm_i16x8_extmul_high_i8x16(a, b))));
-}
-/* A8 quantization and the f32 dot are in ampk_wasm_fp_s.als. */
-AMPK_WASM_MINSIZE float ampk_dot_q8_0_a8_32_wasm(const uint8_t *w, const uint8_t *a, size_t nb) {
-    float acc[2] = {0.0f, 0.0f};
-    for (size_t b = 0u; b < nb; b++) {
-        const uint8_t *wb = w + b * AMPK_Q8_0_BYTES, *ab = a + b * AMPK_A8_32_BYTES;
-        w_block_step(acc, b, w_hsum_i32(w_dot16_s8(w_dot16_s8(W_I32(0), W_LD(wb + 2u), W_LD(ab + 4u)), W_LD(wb + 18u), W_LD(ab + 20u))), wb, ab);
-    }
-    return acc[0] + acc[1];
-}
-void ampk_dot_q8_0_4r_a8_32_wasm(const uint8_t *w, size_t wrs, const uint8_t *a, size_t nb, float out[4]) {
-    v128_t acc0 = W_F32(0.0f), acc1 = acc0;
-    if (nb == 0u) { W_ST(out, acc0); return; }
-    AMPK_WASM_NOUNROLL for (size_t b = 0u; b < nb; b++) {
-        const uint8_t *ab = a + b * AMPK_A8_32_BYTES, *wb = w + b * AMPK_Q8_0_BYTES;
-        ampk_wasm_v16 a0 = w_v16_s8(W_LD(ab + 4u)), a1 = w_v16_s8(W_LD(ab + 20u)); v128_t s[4];
-        for (unsigned r = 0u; r < 4u; r++) { const uint8_t *wr = wb + r * wrs; s[r] = w_dot32(a0, a1, w_v16_s8(W_LD(wr + 2u)), w_v16_s8(W_LD(wr + 18u))); }
-        v128_t vt = w_scale_i32(w_hsum4_sb(s[0], s[1], s[2], s[3]), ampk_wasm_f16x4_inline(w_u16x4_ptrs(wb, wb + wrs, wb + 2u * wrs, wb + 3u * wrs)), W_F32(w_f16(ab)));
-        if (b & 1u) acc1 = W_FA(acc1, vt); else acc0 = W_FA(acc0, vt);
-    }
-    W_ST(out, W_FA(acc0, acc1));
-}
-AMPK_WASM_MINSIZE size_t ampk_dot_q8_0_l1_mt_a8_32_wasm(const uint8_t *wq, const uint8_t *ws, const uint8_t *const *a_ptrs, size_t m, size_t nb, float *out) {
-    if (nb == 0u) { ampk_zero_f32(out, m * 4u); return 0; }
-    for (size_t t0 = 0u; t0 < m; t0 += 4u) {
-        size_t mt = (m - t0 < 4u) ? (m - t0) : 4u; v128_t acc[2][4];
-        AMPK_WASM_NOUNROLL for (size_t tk = 0u; tk < 4u; tk++) acc[0][tk] = acc[1][tk] = W_F32(0.0f);
-        for (size_t b = 0u; b < nb; b++) {
-            const uint8_t *wb = wq + b * 128u; ampk_wasm_v16 w0[4], w1[4];
-            for (unsigned r = 0u; r < 4u; r++) { w0[r] = w_v16_s8(W_LD(wb + r * 32u)); w1[r] = w_v16_s8(W_LD(wb + r * 32u + 16u)); }
-            v128_t dw = w_f16x4_cold(ws + b * 8u), *ac = acc[b & 1u];
-            AMPK_WASM_NOUNROLL for (size_t tk = 0u; tk < mt; tk++) {
-                const uint8_t *ab = a_ptrs[t0 + tk] + b * AMPK_A8_32_BYTES;
-                ampk_wasm_v16 a0 = w_v16_s8(W_LD(ab + 4u)), a1 = w_v16_s8(W_LD(ab + 20u)); v128_t s[4];
-                AMPK_WASM_NOUNROLL for (unsigned r = 0u; r < 4u; r++) s[r] = w_dot32(a0, a1, w0[r], w1[r]);
-                ac[tk] = W_FA(ac[tk], w_scale_i32(w_hsum4_sb(s[0], s[1], s[2], s[3]), dw, W_F32(w_f16(ab))));
-            }
-        }
-        AMPK_WASM_NOUNROLL for (size_t tk = 0u; tk < mt; tk++) W_ST(out + (t0 + tk) * 4u, W_FA(acc[0][tk], acc[1][tk]));
-    }
-    return 0;
-}
-AMPK_WASM_MINSIZE size_t ampk_dot_q8_0_l1_a8_32_wasm(const uint8_t *wq, const uint8_t *ws, const uint8_t *a, size_t nb, float o[4]) { ampk_dot_q8_0_l1_mt_a8_32_wasm(wq, ws, &a, 1u, nb, o); return 0; }
-
+/* A8 quantization, the f32 dot and the Q8_0 row and L1 dots are in ampk_wasm_fp_s.als. */
 static inline void w_q8_l2_load_pair(const uint8_t *wb, unsigned o, v128_t wl[4], v128_t wh[4]) {
     for (unsigned c = 0u; c < 4u; c++) { v128_t cv = W_LD(wb + c * 64u + o); wl[c] = wasm_i16x8_extend_low_i8x16(cv); wh[c] = wasm_i16x8_extend_high_i8x16(cv); }
 }
