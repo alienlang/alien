@@ -118,12 +118,10 @@
            (exp7-b (export-bytes (cdr (cdr r-exp7))))
            (ok-rewrite (and (fx= (car (cdr r-imp7)) 0) (fx= (car (cdr r-exp7)) 0) (not (null exp7-b))
                             (bound-admh-p exp7-b 1 7)))
-           ;; 3d. Native export rejects sid > UINT32_MAX with -1 (ADM_ERR_BAD_ARG), while action 25 falls back to ADMV!
+           ;; 3d. Writable action 26 rejects an ID that the manifest cannot encode.
            (big-sid 4294967297)
            (r-big (import-vector (car r-exp7) big-sid raw))
-           (r-big25 (export-vector (car r-big) big-sid))
-           (ok-big (and (not (null (legacy-admv (cdr r-big25))))
-                        (int-error-p (fstep/full-vec-export-admh (car r-big) big-sid) -1)))
+           (ok-big (fx= (car (cdr r-big)) (sc/STATUS-BAD-REQUEST)))
            ;; At 669 live rows the 384-dim shard is over capacity, even after deleting a row.
            (r-669 (reopen-vector (car r-big) 8 1 67108864 nil "vec-import-2-8"
                     (build-small-admh (vc/MetricCosine) 384 669 nil) t))

@@ -8,11 +8,13 @@
   (import db_mobile.step_core :as core)
   (import db_mobile.step_search :as sstep)
   (import db_mobile.step_full :as fstep)
+  (import db_mobile.vector_seg :as vseg)
+  (import db_mobile.vector :as vc)
   (import step_cases.fixtures :as fx)
   (import step_cases.wire :as wire)
   (import step_cases_profiles.profiles_requests)
   (import step_cases_profiles.profiles_core)
-  (export test-vector-step-clears-meta test-vector-reply-bytes)
+  (export test-vector-step-clears-meta test-vector-reply-bytes test-sidecar-struct-ids)
 
   ;; The core metadata that one step leaves for the layers above it.
   (def- step-meta ((st fstep/FullState)) -> (vec i64)
@@ -110,4 +112,82 @@
            (check-reply "filtered reply" st (vec-search q 3 allow nul) (vec hit1 hit2))
            (check-reply "hybrid reply" st (vec-search q 3 nul keys)
              (vec (hit -7 0.03252247488101534) (hit 40 0.032266458495966696)
-                  (hit big 0.016129032258064516)))))))
+                  (hit big 0.016129032258064516))))))
+
+  ;; Build action 10 with the supplied search definition version and rank flags.
+  (def- register-search ((id i64) (dv i64) (rank pr/Mv)) -> wire/Request
+    (wire/request (pr/OP-MAINTAIN)
+      (pr/MvList (vec (pr/MvInt 10) (pr/MvInt id) (pr/MvInt dv)
+                      (pr/MvList (vec (pr/MvList (vec (pr/MvInt 1) (pr/MvReal 1.0)))))
+                      rank (pr/MvInt 0) rank))))
+
+  ;; Read the live structure list before it is serialized into a checkpoint.
+  (def- active-structs ((st fstep/FullState)) -> (list sg/StructEntry)
+    (core/corestate-active-structs (sstep/searchstate-core (fstep/fullstate-search st))))
+
+  ;; Check the operation status and structures both in memory and in a completed checkpoint.
+  (def- check-struct-result ((r (pair fstep/FullState pr/Msg)) (status i64) (want (list sg/StructEntry))) -> bool
+    (and (wire/status-is (cdr r) status) (equal (active-structs (car r)) want)
+         (let* ((ck (fx/f-call (car r) (wire/checkpoint 1)))
+                (pub (fx/finish-checkpoint fx/f-call (car ck) 2)))
+           (and (wire/ok (cdr ck)) (wire/ok (cdr pub))
+                (match (sg/admn-decode (fx/list-bytes (cdr ck) 4))
+                  ((res/Ok m) (equal (sg/manifest-structs m) want))
+                  ((res/Err _) nil))))))
+
+  ;; Checkpoint after each registration, including refusals, and inspect the encoded structures.
+  (def- sidecar-id-case ((st fstep/FullState) (kind i64) (id i64) (valid bool)) -> str
+    (let* ((req (if (fx= kind (sg/STRUCT-KIND-VECTOR))
+                  (wire/maintain (list 20 id 2 4 4194304 1))
+                  (register-search id 1 (pr/MvBool nil))))
+           (reg (fx/f-call st req))
+           (status (if valid (sc/STATUS-OK) (sc/STATUS-BAD-REQUEST))))
+      (if (check-struct-result reg status (if valid (list (sg/make-structentry id 1 kind t)) nil))
+        ""
+        (cat " kind=" (str kind) " id=" (str id) " register=" (str (pr/msg-code (cdr reg)))))))
+
+  ;; A refused search registration must preserve the previously registered definition.
+  (def- check-search-versions ((st fstep/FullState)) -> bool
+    (let* ((max 4294967295) (over 4294967296) (large 1152921504606846975)
+           (rank (pr/MvBool nil)) (ok (fx/f-call st (register-search 1 max rank)))
+           (want (list (sg/make-structentry 1 max (sg/STRUCT-KIND-SEARCH) t)))
+           (bad (sc/STATUS-BAD-REQUEST)))
+      (and (fx/chk "search version max u32" (check-struct-result ok (sc/STATUS-OK) want))
+           (fx/chk "search version above u32" (check-struct-result (fx/f-call (car ok) (register-search 1 over rank)) bad want))
+           (fx/chk "search version max fixnum" (check-struct-result (fx/f-call (car ok) (register-search 1 large rank)) bad want))
+           (fx/chk "search version above u32 with null rank flags"
+             (check-struct-result (fx/f-call (car ok) (register-search 1 over (pr/MvNull))) bad want)))))
+
+  ;; Exercise both writable reopen entrypoints with the same valid ADMH snapshot.
+  (def- check-vector-reopen-ids ((st fstep/FullState)) -> bool
+    (let* ((max 4294967295) (over 4294967296) (large 1152921504606846975)
+           (raw (match (vseg/admv-index-new 1 1 (vc/MetricL2) 4 16 100)
+                  ((res/Ok ix) (vseg/admv-encode ix)) (_ "")))
+           (ext (ext-bytes-from-str raw))
+           (native (lambda ((from fstep/FullState) (sid i64)) -> (pair fstep/FullState pr/Msg)
+                     (let ((r (fstep/full-vec-reopen-ext from sid 1 4194304 t "reopen-vector" ext nil)))
+                       (cons (fstep/fullstepout-state r) (fx/dec-resp (fstep/fullstepout-resp r))))))
+           (w (fx/f-call st (wire/reopen-vector max raw 1))) (n (native st max))
+           (want (list (sg/make-structentry max 1 (sg/STRUCT-KIND-VECTOR) t)))
+           (bad (sc/STATUS-BAD-REQUEST)))
+      (and (fx/chk "wire reopen max u32" (check-struct-result w (sc/STATUS-OK) want))
+           (fx/chk "native reopen max u32" (check-struct-result n (sc/STATUS-OK) want))
+           (fx/chk "wire reopen above u32" (check-struct-result (fx/f-call (car w) (wire/reopen-vector over raw 1)) bad want))
+           (fx/chk "wire reopen max fixnum" (check-struct-result (fx/f-call (car w) (wire/reopen-vector large raw 1)) bad want))
+           (fx/chk "native reopen above u32" (check-struct-result (native (car w) over) bad want)))))
+
+  ;; Both sidecars accept the positive u32 endpoints and leave the manifest clean after a refusal.
+  (def test-sidecar-struct-ids () -> bool
+    (let* ((created (fx/f-call (fx/full-state)
+                      (wire/create-notes 0 (sg/DUR-MODE-FULL) (sg/DUR-CLASS-TERM) 7 "saltU321" 1)))
+           (st (car created)) (v (sg/STRUCT-KIND-VECTOR)) (s (sg/STRUCT-KIND-SEARCH))
+           (failures (cat (sidecar-id-case st v 1 t) (sidecar-id-case st s 1 t)
+                          (sidecar-id-case st v 2147483648 t) (sidecar-id-case st s 2147483648 t)
+                          (sidecar-id-case st v 4294967295 t) (sidecar-id-case st s 4294967295 t)
+                          (sidecar-id-case st v -1 nil) (sidecar-id-case st s -1 nil)
+                          (sidecar-id-case st v 0 nil) (sidecar-id-case st s 0 nil)
+                          (sidecar-id-case st v 4294967296 nil) (sidecar-id-case st s 4294967296 nil))))
+      (and (fx/check-ok "sidecar ID create" (cdr created))
+           (fx/chk (cat "sidecar structure ID range" failures) (equal failures ""))
+           (check-search-versions st)
+           (check-vector-reopen-ids st)))))

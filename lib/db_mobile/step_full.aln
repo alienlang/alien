@@ -310,7 +310,8 @@
     (let* ((c (sstep/searchstate-core (fullstate-search st))) (eng (ready-eng c)))
       (cond
         ((null eng) (not-ready-out st c "adms: vector reopen requires ready handle"))
-        ((or (fx< sid 1) (fx< req-tid 0) (fx<= mb 0))
+        ((or (fx< sid 1) (fx< req-tid 0) (fx<= mb 0)
+             (and (not (en/engine-read-only eng)) (not (sg/struct-id-valid-p sid))))
          (fail-out st (sc/STATUS-BAD-REQUEST) "adms: invalid vec-reopen args"))
         ((and (not (en/engine-read-only eng)) (not (core/core-state-quiescent-p c)))
          (state-fail st "adms: vec-reopen requires quiescent writable handle"))
@@ -476,7 +477,7 @@
            (cond
              ((not (core/core-state-quiescent-p c))
               (state-fail st "adms: vec-register requires ready, writable, quiescent handle"))
-             ((or (null mt) (null dim) (null mb) (null tid) (fx< sid 1) (fx< tid 1))
+             ((or (null mt) (null dim) (null mb) (null tid) (not (sg/struct-id-valid-p sid)) (fx< tid 1))
               (fail-out st (sc/STATUS-BAD-REQUEST) "adms: invalid vec-register args"))
              (t
               (let ((m0 (metric-from-tag mt)))
@@ -489,10 +490,10 @@
          (let ((mb (sc/mv-int-at xs 2)) (raw (sc/mv-as-bytes (vec-ref xs 3)))
                (tid (if (fx= n 5) (sc/mv-int-at xs 4) 1)))
            (cond
+             ((or (null mb) (null raw) (null tid) (not (sg/struct-id-valid-p sid)) (fx< tid 1))
+              (fail-out st (sc/STATUS-BAD-REQUEST) "adms: invalid vec-reopen args"))
              ((not (core/core-state-quiescent-p c))
               (state-fail st "adms: vec-reopen requires ready, writable, quiescent handle"))
-             ((or (null mb) (null raw) (null tid) (fx< sid 1) (fx< tid 1))
-              (fail-out st (sc/STATUS-BAD-REQUEST) "adms: invalid vec-reopen args"))
              ((and (fx>= (len raw) 4) (string-eq-at raw 0 (vseg/ADMH-MAGIC)))
               ;; Reopen an `ADMH` v1 snapshot with every lane and link certified.
               (match (vsv/admh-open-view-ext (ext-bytes-from-str raw) nil t "")

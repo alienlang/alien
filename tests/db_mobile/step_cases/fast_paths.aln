@@ -5,6 +5,7 @@
   (import db.types :as dbt)
   (import db_mobile.proto :as pr)
   (import db_mobile.codec :as cd)
+  (import db_mobile.segment :as sg)
   (import db_mobile.engine :as en)
   (import db_mobile.vector :as vc)
   (import db_mobile.vector_seg :as vseg)
@@ -169,6 +170,29 @@
   (def- empty-admh ((tid i64) (sid i64)) -> str
     (match (vseg/admv-index-new tid sid (vc/MetricL2) 4 16 100) ((res/Ok ix) (vseg/admv-encode ix)) (_ "")))
 
+  ;; A read-only handle can attach a session-only large ID and export its rows via the ADMV fallback.
+  (def- large-session-vector-export-p ((created pr/Msg)) -> bool
+    (let* ((opened (fx/run-steps fx/f-call (fx/full-state)
+                     (wire/select-manifest (fx/list-bytes created 2) "")
+                     (list (wire/begin-open 1 nil (sg/DUR-CLASS-POWER) 16 2)
+                           (wire/inspect (list "manifest.0" "genesis.adms" "log-1.adml"))
+                           (wire/load 0 "genesis.adms" (fx/list-bytes created 0) nil)
+                           (wire/load 1 "log-1.adml" (fx/list-bytes created 1) t)
+                           (wire/end-open 2 "saltF002"))))
+           (sid 4294967296)
+           (lanes (f32-vec-set (f32-vec-make 4 0.0) 0 1.0))
+           (entry (cons 1 (cons (vc/make-vectoken 1 1) lanes)))
+           (admh (res/result-unwrap-or (vseg/admv-encode-canon-entries 1 1 (vc/MetricL2) 4 (list entry)) ""))
+           (attached (fstep/full-vec-reopen-ext (car opened) sid 1 4194304 t "session-vector"
+                                               (ext-bytes-from-str admh) nil))
+           (st (fstep/fullstepout-state attached))
+           (enc (fx/f-call st (wire/maintain (list 25 sid)))))
+      (and (wire/ok (cdr opened)) (wire/ok (fx/dec-resp (fstep/fullstepout-resp attached))) (wire/ok (cdr enc))
+           (match (fstep/full-vec-export-admh st sid) ((res/Err e) (fx= e -1)) (_ nil))
+           (match (vc/vec-seg-decode (fx/list-bytes (cdr enc) 0))
+             ((res/Ok dec) (equal (cdr (cdr dec)) (list entry)))
+             ((res/Err _) nil)))))
+
   ;; Check incarnation drops, range encoder bounds and ADMH reopen/ADMV fallback.
   (def test-wave-a-audit-regressions () -> bool
     (let* ((cst1 (car (fx/c-call (fx/core-state) (wire/fast-notes "saltC001"))))
@@ -184,27 +208,20 @@
                                (equal (core/corestate-last-dropped-pks cst-f2) (list (cons 1 77)))
                                (equal (core/corestate-last-dropped-pks cst-g2) (list (cons 1 77)))))
            (over-list-ok (null (sc/encode-range-body-checked (mk-many-dbrows 0 65537 nil))))
-           (fst1 (car (fx/f-call (fx/full-state) (wire/fast-notes "saltF001"))))
+           (created (fx/f-call (fx/full-state) (wire/fast-notes "saltF001"))) (fst1 (car created))
            (fr-re (fx/f-call fst1 (wire/reopen-vector 5 (empty-admh 1 1) 1)))
            (re-body (sc/mv-as-list (pr/msg-body (cdr fr-re))))
            (empty-reopen-ok (and (wire/ok (cdr fr-re)) (not (null re-body))
                                  (fx= (vec-len re-body) 2) (equal (sc/mv-as-int (vec-ref re-body 0)) 0)
                                  (equal (sc/mv-as-int (vec-ref re-body 1)) 0)))
-           (big-sid 4294967297)
-           (fst2 (car (fx/f-call (car fr-re) (wire/maintain (list 20 big-sid 0 4 4194304 1)))))
-           (fw1 (fx/f-call fst2 (wire/write-op (wire/note-insert 1 "v" 1)))) (fst3 (fx/flush fx/f-call (car fw1) 1))
-           (fenc (fx/run-steps fx/f-call fst3 (wire/put-vector big-sid 1 (wire/vector4 1.0 0.0 0.0 0.0) 0)
-                   (list (wire/maintain (list 23 big-sid)) (wire/maintain (list 25 big-sid)))))
-           (enc-v (sc/mv-as-list (pr/msg-body (cdr fenc))))
-           (enc-b (if (and (not (null enc-v)) (fx= (vec-len enc-v) 1)) (sc/mv-as-bytes (vec-ref enc-v 0)) nil))
-           (big-sid-ok (and (wire/ok (cdr fenc)) (not (null enc-b)) (fx>= (len enc-b) 4) (equal (sub enc-b 0 4) "ADMV")))
            (admh-t2 (empty-admh 2 7)) (fr-bad-tid (fx/f-call fst1 (wire/reopen-vector 7 admh-t2 1)))
            (fr-hdr-tid (fx/f-call fst1 (wire/reopen-vector 7 admh-t2 nil)))
            (admh-tid-ok (and (wire/status-is (cdr fr-bad-tid) (sc/STATUS-BAD-REQUEST))
                              (wire/ok (cdr fr-hdr-tid)) (fx= (get (fstep/fullstate-vec-tids (car fr-hdr-tid)) 7) 2))))
       (and (fx/chk "core-fast-vs-gen-absent-upsert-drops" core-drops-ok)
            (fx/chk "encode-range-body-checked-max-items" over-list-ok)
-           (fx/chk "full-empty-admh-reopen-0-shards" empty-reopen-ok) (fx/chk "full-big-sid-falls-back-to-admv" big-sid-ok)
+           (fx/chk "full-empty-admh-reopen-0-shards" empty-reopen-ok)
+           (fx/chk "full-big-sid-falls-back-to-admv" (large-session-vector-export-p (cdr created)))
            (fx/chk "full-admh-reopen-tid-match-and-derive" admh-tid-ok))))
   ;; Build one OP-WRITE upsert op for (int, int, str) table 1.
   (def- iit-op-mv ((pk i64) (v i64) (body str)) -> pr/Mv
