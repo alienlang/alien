@@ -242,15 +242,14 @@ racc,f%a+f+gfacc,%agfv,%a]" e)))
             (u/vt-store8 'global nil (gt/g "+w+wdcls,+wLCwuucol,U2")
                          "acc" 0 "q0" "q1" "q2" "q3"))))))
 
-  ;; Emits exact PyTorch AdamW element update on variables pv, gv, mv, vv.
+  ;; Emits exact PyTorch AdamW element update on variables pv, gv, mv, vv (3 FMAs matching alien_xf_adamw).
   (def- adamw-elem-stmts ((pv str) (gv str) (mv str) (vv str)) -> (list any)
     (gt/g4 "[
 S%af+f.f%afdecay,
-S%bf+f+f%b+f.fomb1,+f-f%cf%b
-S%df+f.f%dfb2,
-S%df+f+f%d+f.+f.fomb2,f%cf%c
+S%bfaffomb1,+f-f%cf%bf%b
+S%dfaf+f.fomb2,f%cf%c+f.f%dfb2,
 Lden,f+f++f/Mqf%dfbc2s,feps,
-S%af+f+f%a+f.!fnfstep,+f/f%bfden,]" pv mv gv vv))
+S%afaf!fnfstep,+f/f%bfden,f%a]" pv mv gv vv))
 
   ;; Builds vit_adamw_mt (7 params incl. 1672B VtAdamwList struct param at align 8, .maxntid 256).
   (def k-vit-adamw-mt () -> cg/CabiKernel

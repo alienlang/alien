@@ -248,10 +248,28 @@
                (t (values (cons nil (o/kern-with-dyn k bytes)) (act c 'fn-attr (list (o/kern-fn k) 9 100))))))))))
 
   ;; KERNEL_LOAD: reads the text from its blob and loads it, or finds the kernel that an equal request loaded before.
+  ;; During capture, peeks the blob for an O(1) already-loaded PTX dedup hit needing no driver call; only consumes
+  ;; the blob on a confirmed hit so every refused load preserves its blob and answers ERR_CAPTURE.
   (def- (run-load rt !e :where (CcvDriver rt !e)) ((c (Ctx rt)) (a (vec str))) -> (values any (Ctx rt)) !e
-    (let ((r (o/kernel-load-parse a (env c 'capturing) (and (env c 'is-cuda) (env c 'loaded)))))
+    (let* ((cap (env c 'capturing)) (cuda (and (env c 'is-cuda) (env c 'loaded)))
+           (r (o/kernel-load-parse a cap cuda)))
       (if (eq (car r) 'err)
-        (values r c)
+        (if (and cap (equal (car (cdr r)) "ERR_CAPTURE"))
+          (let ((r2 (o/kernel-load-parse a nil cuda)) (tb (table c)))
+            (if (or (eq (car r2) 'err) (= (nth 0 tb) 0))
+              (values r c)
+              (bind (b c2) (drv c 'peek-blob (list (nth 7 r2)))
+                (if (not (stringp b))
+                  (values r c2)
+                  (let* ((sha (sha256-hex b)) (key (o/kernel-key r2 sha))
+                         (hit (kernel c2 (get-or (nth 2 tb) key nil))) (dyn (nth 8 r2)))
+                    (if (and hit (eq (o/smem-check hit dyn cuda (or (env c2 'smem-base) 0) (or (env c2 'smem-most) 0) t) 'ok))
+                      (bind (b2 c3) (drv c2 'take-blob (list (nth 7 r2)))
+                        (if (and (stringp b2) (equal b2 b))
+                          (values (cons 'ok (str (o/kern-id hit))) c3)
+                          (values r c3)))
+                      (values r c2)))))))
+          (values r c))
         (bind (b c) (drv c 'take-blob (list (nth 7 r)))
           (cond
             ((null b) (values (err "ERR_INVALID_ARG" "unknown code blob_id") c))

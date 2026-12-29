@@ -1276,6 +1276,13 @@
   (ok! ctx "SV_RMSNORM"
        (append (specs! ctx (list (list 8 4096) (list 2 64) (list 8 64) (list 8 4096)))
                (list "2" "64" "0.001")))
+  (check ctx "sv rmsnorm xrows param" (= (nth 1 (nth 6 (nth 10 (last-launch ctx)))) 64))
+  ;; H2: > INT32_MAX rows clamps to 2147483648 (0x80000000), keeping signed INT32_MAX valid.
+  (ok! ctx "SV_RMSNORM"
+       (list (tensor! ctx 8 17179869200) (tensor! ctx 2 8) (tensor! ctx 8 8)
+             (tensor! ctx 8 16) "2" "8" "0.001"))
+  (check ctx "sv rmsnorm >INT32_MAX xrows clamp"
+         (= (nth 1 (nth 6 (nth 10 (last-launch ctx)))) 2147483648))
   (let ((x (specs! ctx (list (list 0 4096) (list 0 4096) (list 2 64) (list 8 4096)
                              (list 8 4096) (list 8 4096) (list 8 4096) (list 8 4096)))))
     (ok! ctx "SV_ROPE_KV"
@@ -1285,13 +1292,60 @@
 
 ;; Serving attention, sampling and acceptance.
 (def- test-sv-attn (ctx) (!io !dyn !ffi !actors)
-  (let ((q (tensor! ctx 8 128)) (k (tensor! ctx 8 4096)) (v (tensor! ctx 8 4096))
+  (let ((q (tensor! ctx 8 384)) (k (tensor! ctx 8 4096)) (v (tensor! ctx 8 4096))
         (bt (tensor! ctx 2 64)) (a (tensor! ctx 2 64)) (b (tensor! ctx 2 64))
-        (ws (tensor! ctx 0 65536)) (n (tensor! ctx 2 64)) (o (tensor! ctx 8 128)))
+        (ws (tensor! ctx 0 65536)) (n (tensor! ctx 2 64)) (o (tensor! ctx 8 384))
+        ;; Paired shifted buffers have IDENTICAL remaining lengths (avail % blk == 0, qa == oa),
+        ;; so only the per-operand alignment check can reject them (length checks pass).
+        (qp1 (tensor! ctx 8 385)) (op1 (tensor! ctx 8 385))
+        (qp2 (tensor! ctx 8 386)) (op2 (tensor! ctx 8 386))
+        (kp4 (tensor! ctx 8 4100)) (vp4 (tensor! ctx 8 4100))
+        (kq4 (tensor! ctx 9 4100)) (vq4 (tensor! ctx 9 4100))
+        (kq8 (tensor! ctx 9 4104)) (vq8 (tensor! ctx 9 4104))
+        (ks (tensor! ctx 7 64)) (vs (tensor! ctx 7 64)))
     (ok! ctx "SV_ATTN"
          (list "bf16" q k v "0" "0" bt "4" a b "2" "1" "64" "0.125" "4" "1" "2"
                ws n o))
     (check ctx "sv attn entry" (equal (launch-name ctx (last-launch ctx)) "sv_attn_bf16_d64"))
+    ;; Distinct bt_rows (64/4 = 16) vs q_toks (384/128 = 3) catch v1/v2 swaps.
+    (check ctx "sv attn bt_rows" (= (nth 1 (nth 18 (nth 10 (last-launch ctx)))) 16))
+    (check ctx "sv attn q_toks" (= (nth 1 (nth 19 (nth 10 (last-launch ctx)))) 3))
+    ;; >INT32_MAX bt_rows and q_toks clamp to 2147483648 (0x80000000).
+    (let ((qbig (tensor! ctx 8 274877907200)) (obig (tensor! ctx 8 274877907200))
+          (btbig (tensor! ctx 2 8589934600)) (tposbig (tensor! ctx 2 2147483650)))
+      (ok! ctx "SV_ATTN"
+           (list "bf16" qbig k v "0" "0" btbig "4" a tposbig "2" "1" "64" "0.125" "4" "1" "2"
+                 ws n obig))
+      (check ctx "sv attn bt_rows >INT32_MAX clamp"
+             (= (nth 1 (nth 18 (nth 10 (last-launch ctx)))) 2147483648))
+      (check ctx "sv attn q_toks >INT32_MAX clamp"
+             (= (nth 1 (nth 19 (nth 10 (last-launch ctx)))) 2147483648)))
+    ;; Per-operand alignment with EQUAL remaining lengths (only the single misaligned operand differs):
+    ;; q/out 4B (separate q-only & out-only 2B checks!), bf16 k/v 16B (separate k-only & v-only 8B checks!), int8 k/v 8B.
+    (err! ctx "SV_ATTN"
+          (list "bf16" (cat qp1 "+1") k v "0" "0" bt "4" a b "2" "1" "64" "0.125" "4" "1" "2"
+                ws n o))
+    (err! ctx "SV_ATTN"
+          (list "bf16" q k v "0" "0" bt "4" a b "2" "1" "64" "0.125" "4" "1" "2"
+                ws n (cat op1 "+1")))
+    (ok! ctx "SV_ATTN"
+         (list "bf16" (cat qp2 "+2") k v "0" "0" bt "4" a b "2" "1" "64" "0.125" "4" "1" "2"
+               ws n (cat op2 "+2")))
+    (err! ctx "SV_ATTN"
+          (list "bf16" q (cat kp4 "+4") v "0" "0" bt "4" a b "2" "1" "64" "0.125" "4" "1" "2"
+                ws n o))
+    (err! ctx "SV_ATTN"
+          (list "bf16" q k (cat vp4 "+4") "0" "0" bt "4" a b "2" "1" "64" "0.125" "4" "1" "2"
+                ws n o))
+    (ok! ctx "SV_ATTN"
+         (list "int8" q (cat kq8 "+8") (cat vq8 "+8") ks vs bt "4" a b "2" "1" "64" "0.125" "4" "1" "2"
+               ws n o))
+    (err! ctx "SV_ATTN"
+          (list "int8" q (cat kq4 "+4") (cat vq8 "+8") ks vs bt "4" a b "2" "1" "64" "0.125" "4" "1" "2"
+                ws n o))
+    (err! ctx "SV_ATTN"
+          (list "int8" q (cat kq8 "+8") (cat vq4 "+4") ks vs bt "4" a b "2" "1" "64" "0.125" "4" "1" "2"
+                ws n o))
     ;; Double times double: 0.001 catches a single scale, 0.1 a single constant
     ;; and 0.01 both together.
     (check-scales ctx "SV_ATTN" (list "bf16" q k v "0" "0" bt "4" a b "2" "1" "64")

@@ -204,23 +204,32 @@ So2,uH+f.+f.ngucache,%efinv,nuw2,+f.+f.ogucache,%efinv,ouw2,
 So3,uH+f.+f.ngucache,%ffinv,nuw3,+f.+f.ogucache,%ffinv,ouw3,
 Zgu4+w+wyr,+wLCwuu%aU4[uo0,uo1,uo2,uo3,]]_]" (list vk (* k 256) b (+ b 1) (+ b 2) (+ b 3)))))
 
+  ;; Zeroes one 8-element bf16 vector chunk of y for an out-of-bounds row index.
+  (def- rmsnorm-zero-k ((k i64)) -> (list any)
+    (let ((vk (cat "vz_" (str k))))
+      (gt/g2 "[
+L%au+u+utid,U%b
+?={uu%aunv,[
+Zgu4+w+wyr,+wLCwuu%aU4[U0U0U0U0]]_]" vk (* k 256))))
+
   ;; Kernel 2: Batch-invariant RMSNorm with optional row gather (BF16, f32 math).
   (def k-sv-rmsnorm () -> any
-    (gt/g1 "Nsv_rmsnorm,[kx,krowidx,kw,ky,jD,ujeps,f]256_[Ysh,4,288]%a"
+    (gt/g1 "Nsv_rmsnorm,[kx,krowidx,kw,ky,jD,ujeps,fjXrows,u]256_[Ysh,4,288]%a"
       (u/flat-stmts
         (gt/gn "[[
 Rcache,u16
 Lr,uxx
 Ltid,uxt
 Lsrc,uur,
-?=#wwrowidx,W0[
-Ssrc,uCuiDig+w+wrowidx,+wLCwuur,U2]_
-Lxr,w%a
 Lnv,u+uRuD,U3
-Lss,fF$0,]%b%c%d%e[
-Ltot,fF$0,]%f[
+Lyr,w%a
+?=#wwrowidx,W0[
+Ssrc,uCuiDig+w+wrowidx,+wLCwuur,U2
+?=]uusrc,uXrows,[*b.]_]_
+Lxr,w%c
+Lss,fF$0,]%d%e%f%g[
+Ltot,fF$0,]%h[
 Linv,f+f/F$1,Mq+f++f/ftot,CfuuD,feps,
-Lyr,w%g
 Lw0,uU0
 Lw1,uU0
 Lw2,uU0
@@ -228,15 +237,16 @@ Lw3,uU0
 Lo0,uU0
 Lo1,uU0
 Lo2,uU0
-Lo3,uU0]%h%i%j%k]"
+Lo3,uU0]%i%j%k%l]"
           (list
+            (u/ptr-off (u/v-u64 "y") (gt/g "+w.Cwuur,CwuuD,") 2)
+            (u/flat-stmts (list (rmsnorm-zero-k 0) (rmsnorm-zero-k 1) (rmsnorm-zero-k 2) (rmsnorm-zero-k 3)))
             (u/ptr-off (u/v-u64 "x") (gt/g "+w.Cwuusrc,CwuuD,") 2)
             (rmsnorm-accum-k 0)
             (rmsnorm-accum-k 1)
             (rmsnorm-accum-k 2)
             (rmsnorm-accum-k 3)
             (u/sv-block-sum-stmts (u/v-f32 "ss") "sh" "tot" "rms")
-            (u/ptr-off (u/v-u64 "y") (gt/g "+w.Cwuur,CwuuD,") 2)
             (rmsnorm-store-k 0)
             (rmsnorm-store-k 1)
             (rmsnorm-store-k 2)

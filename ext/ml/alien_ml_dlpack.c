@@ -1239,13 +1239,15 @@ RT_FFI_API int32_t alien_ml_dlpack_load_ptx(RtFfiState *handle, const char *name
     int32_t rc = dlp_enter_live_zero(handle, &st, NULL, out_kid);
     if (rc != RT_FFI_OK) return rc;
     if (!st->is_cuda || !st->cu.loaded) return ffi_leave(ffi_fail(RT_FFI_E_UNSUPPORTED, "ERR_NO_CUDA load_ptx requires CUDA"));
-    if (st->cu.is_capturing) return ffi_leave(ffi_fail(RT_FFI_E_UNSUPPORTED, "ERR_CAPTURE cannot load PTX during capture"));
     char ec[64] = {0}, eb[256] = {0};
     int kid = rt_kernel_load(st, true, name, bx, by, bz, 0u, smem_bytes, 0, NULL,
                              (const uint8_t *)ptx, (size_t)ptx_len, ec, eb, sizeof(eb));
-    if (kid < 0)
+    if (kid < 0) {
+        if (st->cu.is_capturing)
+            return ffi_leave(ffi_fail(RT_FFI_E_UNSUPPORTED, "ERR_CAPTURE cannot load PTX during capture"));
         return ffi_leave(ffi_fail(ffi_gpu_code_status(ec[0] ? ec : "ERR_CUDA"),
                                   "%s %s", ec[0] ? ec : "ERR_CUDA", eb[0] ? eb : "PTX load failed"));
+    }
     *out_kid = (int32_t)kid;
     return ffi_leave(RT_FFI_OK);
 }

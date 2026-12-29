@@ -1681,27 +1681,25 @@ static int rt_kernel_load(RtState *st, bool is_ptx, const char *name,
     if ((naliases > 0 && !aliases) || (code_len && !code) || code_len > INT64_MAX) {
         return CK_FAIL("ERR_INVALID", "invalid kernel_load args");
     }
-    int64_t kio[7] = {is_ptx ? 1 : 0, bx, by, bz, naliases, dyn_smem_bytes, st->cu.is_capturing ? 1 : 0};
+    int64_t kio[7] = {is_ptx ? 1 : 0, bx, by, bz, naliases, dyn_smem_bytes, 0};
     int64_t vrc = w8b_ck_kload_validate_pick(0, (W8bR)(name ? name : ""), (W8bI)nlen, NULL, 0, NULL, 0, CK_RO(kio));
     if (vrc != 0)
-        return CK_FAIL(vrc == -2 ? "ERR_UNSUPPORTED" : (vrc == -3 ? "ERR_CAPTURE" : "ERR_INVALID"),
-                       vrc == -2 ? "DYN_SMEM opt-in requires a PTX kernel"
-                                 : (vrc == -3 ? "cannot load PTX during capture" : "invalid kernel_load args"));
-
-    RtSha256 code_ctx;
-    rt_sha256_init(&code_ctx);
+        return CK_FAIL(vrc == -2 ? "ERR_UNSUPPORTED" : "ERR_INVALID",
+                       vrc == -2 ? "DYN_SMEM opt-in requires a PTX kernel" : "invalid kernel_load args");
+    RtSha256 code_ctx; rt_sha256_init(&code_ctx);
     if (code_len > 0 && code) rt_sha256_update(&code_ctx, code, code_len);
-    char code_sha[65];
-    rt_sha256_hex(&code_ctx, code_sha);
-
-    /* O(1) amortized dedup lookup via per-session open-addressed hash table */
+    char code_sha[65]; rt_sha256_hex(&code_ctx, code_sha);
+    /* O(1) dedup hit needs no driver load; cold PTX load still fails closed during capture. */
     int hit = rt_kernel_ht_find(st, 0ULL, is_ptx, name, bx, by, bz, smem_bytes, naliases, aliases, code_sha);
     if (hit > 0) {
         if (is_ptx && dyn_smem_bytes > 0u &&
-            !rt_cuda_kernel_prepare_smem(st, &st->kernels[hit], dyn_smem_bytes, errcode, errbuf, errsz))
+            !rt_cuda_kernel_prepare_smem(st, &st->kernels[hit], dyn_smem_bytes, errcode, errbuf, errsz)) {
+            if (st->cu.is_capturing) return CK_FAIL("ERR_CAPTURE", "cannot load PTX during capture");
             return -1;
+        }
         return hit;
     }
+    if (is_ptx && st->cu.is_capturing) return CK_FAIL("ERR_CAPTURE", "cannot load PTX during capture");
 
     /* Pick without committing. Repair stale free metadata at most once. */
     int64_t pk = rt_ck_pick(st);

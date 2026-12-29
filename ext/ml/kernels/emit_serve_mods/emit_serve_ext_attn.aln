@@ -499,7 +499,7 @@ SAA,fafDf$m%bfwv,fAA,]" cp (u/ptr-off cp (gt/g "Cwu+u+umd,U2") 4)))
                     (gt/g1 "[Ysk,16%aYsv,16%aYs_pos,4,64Ys_last,4,4Ys_hdr,8,128]" skv-bytes)
                     (gt/g1 "[Ysk,16%aYsv,16%aYsks,4,128Ysvs,4,128Ys_pos,4,64Ys_last,4,4Ys_hdr,8,128]"
                       skv-bytes))))
-      (gt/g3 "N%a[kq,kkc,kvc,kksc,kvsc,kbt,jmbps,uktiles,ktpos,jHq,ujHkv,ujsl2,fjcb,ujnchunk_max,ujnblk,ukws,ksem,kout,]512_%b%c"
+      (gt/g3 "N%a[kq,kkc,kvc,kksc,kvsc,kbt,jmbps,uktiles,ktpos,jHq,ujHkv,ujsl2,fjcb,ujnchunk_max,ujnblk,ukws,ksem,kout,jbt_rows,ujq_toks,u]512_%b%c"
         name
         smems
         (u/flat-stmts
@@ -514,6 +514,10 @@ Ltok0,iDigwtp,
 Ln,iDig+w+wtp,W4
 Lrow,iDig+w+wtp,W8
 Lmaxpos,iDig+w+wtp,W12
+?+bo=]uCuiirow,ubt_rows,+bo=]uCuiitok0,uq_toks,+bo=[iin,I0=}iin,I16[
+.]_
+?+bo=}uCuiin,+u-uq_toks,Cuiitok0,+bo={iimaxpos,I0=]u+uRCuiimaxpos,U4umbps,[
+.]_
 Lckeys,iCiu+uLucb,U4
 Lkstart,i+i.CiuxZickeys,
 ?=}iikstart,imaxpos,[

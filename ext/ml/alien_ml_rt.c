@@ -3465,57 +3465,67 @@ RT_NOINLINE static bool rt_handle_io_verbs(RtState *st, int fd, uint64_t req_id,
 #undef R_ERR
 }
 
-/* Out-of-line KERNEL_LIST / KERNEL_LOAD / KERNEL_LAUNCH handlers so their kargs/aliases arrays
- * never inflate handle_line's stack frame. */
+/* Out-of-line KERNEL_LIST/LOAD/LAUNCH so kargs/aliases stay off handle_line's stack. */
 RT_NOINLINE static bool rt_handle_kernel_verbs(RtState *st, int fd, uint64_t req_id,
                                                int64_t vid, char **toks, const W7Toks *tk) {
 #define E_BUF errcode, errbuf, sizeof(errbuf)
 #define R_ERR(c, m) rt_ret_err(fd, req_id, (c), (m))
+#define P_KL(stf, eb) w7rt_parse_kernel_load(W7_TOKS(*tk), (stf), (uint8_t *)&kl, \
+    sizeof(kl), (uint8_t *)al, sizeof(al), (uint8_t *)(eb), 96)
     if (vid == 20) {
         if (tk->n != 3) return R_ERR("ERR_PARSE", "KERNEL_LIST takes no args");
         const uint8_t *ks = (const uint8_t *)st->kernels;
-        const int64_t sz = w7rt_fmt_kernel_list(NULL, 0, ks, (int64_t)sizeof(st->kernels)), cap = (uint32_t)sz; /* and used bytes << 32 */
+        const int64_t sz = w7rt_fmt_kernel_list(NULL, 0, ks, sizeof(st->kernels));
+        const int64_t cap = (uint32_t)sz; /* used bytes in high 32 */
         char *buf = cap > 0 ? (char *)malloc((size_t)cap) : NULL;
         if (!buf) return R_ERR("ERR_OOM", "KERNEL_LIST reply buffer");
-        /* Never send a truncated (and possibly misnumbered) entry. */
-        if (w7rt_fmt_kernel_list((uint8_t *)buf, cap, ks, sz >> 32) < 0) (void)R_ERR("ERR_INTERNAL", "KERNEL_LIST overflow");
+        /* Never send a truncated entry. */
+        if (w7rt_fmt_kernel_list((uint8_t *)buf, cap, ks, sz >> 32) < 0)
+            (void)R_ERR("ERR_INTERNAL", "KERNEL_LIST overflow");
         else send_ok(fd, req_id, buf);
         free(buf);
         return true;
     }
     if (vid == 21) {
         W7KernReq kl;
-        RtAlias aliases[RT_MAX_ALIASES];
-        char errcode[64] = {0}, errbuf[256] = {0}, perr[96]; /* perr: the code at 0 and the message at 24 */
-        int64_t state = (st->cu.is_capturing ? 1 : 0) | ((st->is_cuda && st->cu.loaded) ? 2 : 0);
-        if (w7rt_parse_kernel_load(W7_TOKS(*tk), state, (uint8_t *)&kl, (int64_t)sizeof(kl),
-                                   (uint8_t *)aliases, (int64_t)sizeof(aliases), (uint8_t *)perr, (int64_t)sizeof(perr)) != 1)
-            return R_ERR(perr, perr + 24);
+        RtAlias al[RT_MAX_ALIASES];
+        /* pe: code at [0..23], message at [24..95] */
+        char errcode[64] = {0}, errbuf[256] = {0}, pe[96], pe2[96];
+        int64_t s = (st->cu.is_capturing ? 1 : 0) | ((st->is_cuda && st->cu.loaded) ? 2 : 0);
+        bool cap = false;
+        if (P_KL(s, pe) != 1) {
+            if (!(s & 1) || strcmp(pe, "ERR_CAPTURE") != 0 || P_KL(s & ~1, pe2) != 1)
+                return R_ERR(pe, pe + 24);
+            cap = true;
+        }
         RtBlob *b = rt_blob_find(st, kl.blob_id);
-        if (!b) return R_ERR("ERR_INVALID_ARG", "unknown code blob_id");
+        if (!b) return cap ? R_ERR(pe, pe + 24) : R_ERR("ERR_INVALID_ARG", "unknown code blob_id");
         uint8_t *code = NULL;
-        size_t code_len = 0;
-        bool ok = rt_read_file_all(st->dir_fd, b->name, &code, &code_len);
-        rt_blob_unlink(st, b);
-        if (!ok) return R_ERR("ERR_IO", "failed to read code blob");
-        int kid = rt_kernel_load(st, kl.id != 0, toks[4], (uint32_t)kl.bx, (uint32_t)kl.by, (uint32_t)kl.bz,
-                                 (uint32_t)kl.smem, (uint32_t)kl.dyn_smem, (int)kl.n, aliases, code, code_len, E_BUF);
+        size_t clen = 0;
+        bool ok = rt_read_file_all(st->dir_fd, b->name, &code, &clen);
+        if (!cap) rt_blob_unlink(st, b);
+        if (!ok) return cap ? R_ERR(pe, pe + 24) : R_ERR("ERR_IO", "failed to read code blob");
+        int kid = rt_kernel_load(st, kl.id != 0, toks[4], (uint32_t)kl.bx, (uint32_t)kl.by,
+                                 (uint32_t)kl.bz, (uint32_t)kl.smem, (uint32_t)kl.dyn_smem,
+                                 (int)kl.n, al, code, clen, E_BUF);
         free(code);
-        if (kid < 0) return R_ERR(errcode[0] ? errcode : "ERR_COMPILE", errbuf);
+        if (kid < 0) return cap ? R_ERR(pe, pe + 24) : R_ERR(errcode[0] ? errcode : "ERR_COMPILE", errbuf);
+        if (cap) rt_blob_unlink(st, b);
         send_ok_u64(fd, req_id, (uint64_t)kid);
         return true;
     }
     if (vid == 22) {
         uint32_t eflag = 0;
         char errcode[64] = {0}, errbuf[256] = {0};
-        if (!rt_exec_kernel_launch_common(st, toks + 2, tk->meta + 2, (int)tk->n - 2, RT_MAX_KERNEL_ARGS, false, NULL, 0,
-                                          !st->cu.is_capturing, &eflag, NULL, E_BUF)) {
+        if (!rt_exec_kernel_launch_common(st, toks + 2, tk->meta + 2, (int)tk->n - 2,
+                                          RT_MAX_KERNEL_ARGS, false, NULL, 0,
+                                          !st->cu.is_capturing, &eflag, NULL, E_BUF))
             return rt_ret_op_err(st, fd, req_id, errcode, errbuf);
-        }
         send_ok_u64(fd, req_id, (uint64_t)eflag);
         return true;
     }
     return false;
+#undef P_KL
 #undef R_ERR
 #undef E_BUF
 }

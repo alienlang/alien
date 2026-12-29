@@ -143,7 +143,7 @@
                    ((and (not (nth 0 (nth 1 ss))) (< (nth 2 (nth 0 ss)) (* rc dv))) nil)
                    ((not (= (u64-and (u64-or (nth 1 (nth 0 ss))
                                          (u64-or (nth 1 (nth 2 ss)) (nth 1 (nth 3 ss)))) 15) 0)) nil)
-                   (t (put (map) "gx" rc)))))
+                   (t (put (put (map) "gx" rc) "v0" (min 2147483648 (/ (nth 2 (nth 0 ss)) dv)))))))
           ((= op 2) (sv-plan-rope ss p))
           (t (sv-plan-attn ss p))))
 
@@ -191,11 +191,15 @@
                           (not (= (* (nth 2 (nth 4 ss)) dv) (nth 2 (nth 2 ss))))))
                  (not (= (nth 2 (nth 0 ss)) (nth 2 (nth 10 ss))))
                  (< (* (nth 2 (nth 7 ss)) hq dv) (nth 2 (nth 0 ss)))
-                 (sv-ov ss 10 0) (sv-ov ss 8 10) (sv-ov ss 9 8)) nil)
-            (t (put (put (put (put (put (put (map) "gx" maxt) "gy" hkv) "gz" nch)
+                 (sv-ov ss 10 0) (sv-ov ss 8 10) (sv-ov ss 9 8)
+                 (not (= (u64-and (u64-or (nth 1 (nth 0 ss)) (nth 1 (nth 10 ss))) 3) 0))
+                 (not (= (u64-and (u64-or (nth 1 (nth 1 ss)) (nth 1 (nth 2 ss))) (if (= kvm 0) 15 7)) 0))) nil)
+            (t (put (put (put (put (put (put (put (put (map) "gx" maxt) "gy" hkv) "gz" nch)
                           "bx" (* (/ hq hkv) 32))
                           "fn" (+ 3 (* kvm 2) (if (= dv 128) 1 0)))
-                    "v0" (/ (nth 2 (nth 1 ss)) blk))))))
+                    "v0" (/ (nth 2 (nth 1 ss)) blk))
+                    "v1" (min 2147483648 (/ (nth 2 (nth 5 ss)) mbps)))
+                    "v2" (min 2147483648 (/ (nth 2 (nth 0 ss)) (* hq dv))))))))
 
   ;; Sample and speculative accept planners.
   (def- sv-plan-sample (op ss p)
@@ -452,7 +456,8 @@
                                            (sv-launch st 1 (get pl "gx") 1 1 256 0
                                              (append (map-list (lambda (s) (sparg s)) ss)
                                                      (list (c/u32-arg (nth 1 p))
-                                                           (c/f32-arg eps))))))))))))))))
+                                                           (c/f32-arg eps)
+                                                           (c/u32-arg (get pl "v0")))))))))))))))))
 
   ;; SV_ROPE_KV.
   (def- sv-rope-kv (st args) (!io !dyn !ffi !actors)
@@ -496,7 +501,8 @@
                     (c/u32-arg (nth 2 p)) (c/u32-arg (nth 3 p))
                     (c/f32-arg (f64* scale 1.4426950408889634))
                     (c/u32-arg (nth 5 p)) (c/u32-arg (nth 6 p)) (c/u32-arg (get pl "v0")))
-              (map-list (lambda (s) (sparg s)) (c/drop-n ss 8)))))
+              (map-list (lambda (s) (sparg s)) (c/drop-n ss 8))
+              (list (c/u32-arg (get pl "v1")) (c/u32-arg (get pl "v2"))))))
 
   ;; SV_SAMPLE.
   (def- sv-sample (st args) (!io !dyn !ffi !actors)

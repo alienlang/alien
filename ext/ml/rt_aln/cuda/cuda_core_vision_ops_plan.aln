@@ -14,7 +14,7 @@
   (export parse-handle scalar-bits tbe-bwd-parse tbe-bwd-plan tbe-bwd-launches sr-step-key BwdPlan bwdplan-rows-cap
           bwdplan-cap bwdplan-tb bwdplan-grads bwdplan-cnt bwdplan-total bwdplan-gbytes tbe-pack-plan tbe-pack EmbTable
           make-embtable RwadTable make-rwadtable emb-tables-bytes rwad-tables-bytes rwad-blocks copy-steps Kern make-kern
-          kern-id kern-ptx kern-name kern-bx kern-by kern-bz kern-sha kern-mod kern-fn kern-with-dyn kernel-load-parse
+          kern-id kern-ptx kern-name kern-bx kern-by kern-bz kern-smem kern-aliases kern-sha kern-mod kern-fn kern-with-dyn kernel-load-parse
           kernel-key ptx-entry-params kernel-launch-parse kernel-arg-parse smem-check smem-error launch-error kernel-cells
           kernel-list-text SwishFwd make-swishfwd SwishBwd make-swishbwd swishbwd-m swishbwd-d swish-fwd-check
           swish-fwd-tens-check swish-fwd-launch swish-bwd-check swish-bwd-tens-check swish-bwd-launches swish-handles
