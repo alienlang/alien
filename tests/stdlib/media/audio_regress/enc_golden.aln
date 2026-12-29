@@ -1,10 +1,14 @@
-;;; Pinned FLAC encoder golden rows, tiny streams and sample range checks.
+;;; Pinned FLAC encoder golden rows, tiny streams, sample range checks, checksums and analysis windows.
 
 (module audio_regress.enc_golden
-  (export check-flac-enc-golden)
+  (export check-flac-enc-golden check-flac-enc-streams)
   (import audio_regress.enc_golden_mods.checks :as checks)
+  (import audio_regress.enc_golden_mods.streams :as streams)
 
   ;; The encoder's exact output for signals that reach every residual loop, bit writer path, partition tail and block edge
   ;; (digests taken before those loops were rewritten), and the bit depth check at every position of a block and its tail.
   (def check-flac-enc-golden () -> str (checks/check-flac-enc-golden))
+
+  ;; Frame checksums at every chunk length, each channel count and header form, and windows kept between blocks.
+  (def check-flac-enc-streams () -> str (streams/check-flac-enc-streams))
 )

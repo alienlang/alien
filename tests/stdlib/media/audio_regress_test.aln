@@ -23,7 +23,7 @@
 (import audio_regress.rf64_varbs :only (check-rf64-and-varbs check-flac-varbs-scale))
 (import audio_regress.decode_regressions :only (check-flac-rice-min32 check-flac-decode-run-md5-overlap
   check-flac-par-dos-and-mutants))
-(import audio_regress.enc_golden :only (check-flac-enc-golden))
+(import audio_regress.enc_golden :only (check-flac-enc-golden check-flac-enc-streams))
 
 ;; ---------------------------------------------------------------------------
 ;; Driver
@@ -46,12 +46,13 @@
                                          ((equal name "flac-rice-min32") (check-flac-rice-min32))
                                          ((equal name "flac-md5-overlap") (check-flac-decode-run-md5-overlap))
                                          ((equal name "flac-enc-golden") (check-flac-enc-golden))
+                                         ((equal name "flac-enc-streams") (check-flac-enc-streams))
                                          (t "unknown check"))))))
          (if (eq (at r 0) 'ok) (at r 1) (cat "raised: " (str (at r 1))))))))
 
 ;; All check names.
 (def- names () -> (list str)
-  (list "c1" "c2" "c3" "h1" "h2" "h3" "h4" "h5" "m1" "m3" "l1" "w1" "w2" "w3" "w4" "w5" "w6" "cuesheet-clamp" "rf64-and-varbs" "flac-varbs-scale" "flac-rice-min32" "flac-md5-overlap" "flac-par-dos" "flac-enc-golden"))
+  (list "c1" "c2" "c3" "h1" "h2" "h3" "h4" "h5" "m1" "m3" "l1" "w1" "w2" "w3" "w4" "w5" "w6" "cuesheet-clamp" "rf64-and-varbs" "flac-varbs-scale" "flac-rice-min32" "flac-md5-overlap" "flac-par-dos" "flac-enc-golden" "flac-enc-streams"))
 
 ;; Runs the named checks, printing one line each; returns the failing names.
 (def- run-all ((ns (list str)) (bad (list str))) -> (list str) (!io !try)

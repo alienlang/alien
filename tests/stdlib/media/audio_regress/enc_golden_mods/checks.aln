@@ -1,7 +1,7 @@
 ;;; tests/stdlib/media/audio_regress/enc_golden_mods/checks.aln -- FLAC encoder signal generators, digest verifier, tiny ties, and bit-depth checks.
 
 (module audio_regress.enc_golden_mods.checks
-  (export check-flac-enc-golden)
+  (export check-flac-enc-golden enc-fill)
   (import result :as res)
   (import flac_crc :as fc)
   (import audio_pcm :as pcm)
@@ -33,7 +33,7 @@
     (let* ((j (fxmod i p)) (y (fx/ (fx* (fx* 4 h) (fx* j (fx- p j))) (fx* p p)))) (if (fx= (fxand (fx/ i p) 1) 0) y (fx- 0 y))))
 
   ;; Fills v[i .. n) with a signal clamped to bits.
-  (def- enc-fill ((v !i64-vec) (i i64) (n i64) (kind i64) (amp i64) (bits i64) (prev i64)) -> !i64-vec
+  (def enc-fill ((v !i64-vec) (i i64) (n i64) (kind i64) (amp i64) (bits i64) (prev i64)) -> !i64-vec
     (if (fx>= i n) v
       (let* ((hi (fx- (fxshl 1 (fx- bits 1)) 1)) (x (enc-sample kind amp bits i n prev)) (y (cond ((fx> x hi) hi) ((fx< x (fx- -1 hi)) (fx- -1 hi)) (t x))))
         (enc-fill (i64-vec-set v i y) (fx+ i 1) n kind amp bits y))))
