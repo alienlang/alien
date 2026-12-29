@@ -98,9 +98,7 @@
      (let* ((m (car ms))
             (_pv (xa-tr-chk-trait-entry m (cat "in module " mname)))
             (mh (cond
-                  ((xa-mod-trait-def-entry-p m) (nth 1 m))
-                  ((xa-trmp-assoc-entry-p m) (xa-nth-safe 1 m))
-                  ((pairp m) (car m))
+                  ((xa-mod-trait-def-entry-p m) (nth 1 m)) ((xa-trmp-assoc-entry-p m) (xa-nth-safe 1 m)) ((pairp m) (car m))
                   (t nil))))
        (xa-mod-trait-method-names (cdr ms) mname
          (if (and (symbolp mh) (not (null mh)))
@@ -750,8 +748,7 @@
 ;; same name.
 (def xa-mod-rw-type-lex (texpr tpset env lex)
   (cond
-    ((xa-mod-wrap-type-p texpr) (cons (car texpr) (xa-mod-rw-wrap-types (cdr texpr) tpset env lex nil)))
-    ((xa-rec-type-p texpr) (cons (car texpr) (xa-mod-rw-rec-items (cdr texpr) tpset env lex nil)))
+    ((xa-mod-wrap-type-p texpr) (cons (car texpr) (xa-mod-rw-wrap-types (cdr texpr) tpset env lex nil))) ((xa-rec-type-p texpr) (cons (car texpr) (xa-mod-rw-rec-items (cdr texpr) tpset env lex nil)))
     ((xa-mod-ctr-type-p texpr env)
      (cons (xa-mod-rw-type-eval (car texpr) tpset env nil) (xa-mod-rw-wrap-types (cdr texpr) tpset env lex nil)))
     ((xa-mod-rspec-shape-p texpr) (xa-mod-rw-rtype texpr tpset env lex))
@@ -776,8 +773,7 @@
     nil
     (let ((u (car (xa-ref-unwrap-opt (car stk) 0))))
       (cond
-        ((and (xa-mod-rspec-shape-p u) (equal (xa-mod-rspec-kind u tpset env) 2)) t)
-        ((xa-rec-type-p u) (xa-mod-spec-leaf-p (xa-ref-rec-leaves (list u) (cdr stk)) tpset env (+ n 1)))
+        ((and (xa-mod-rspec-shape-p u) (equal (xa-mod-rspec-kind u tpset env) 2)) t) ((xa-rec-type-p u) (xa-mod-spec-leaf-p (xa-ref-rec-leaves (list u) (cdr stk)) tpset env (+ n 1)))
         ((xa-mod-ctr-type-p u env) (xa-mod-spec-leaf-p (xa-append-fast (cdr u) (cdr stk)) tpset env (+ n 1)))
         (t (xa-mod-spec-leaf-p (cdr stk) tpset env (+ n 1)))))))
 
@@ -831,8 +827,7 @@
 ;; Adds each type arity of `src` that the module map `acc` does not already carry.
 (def- xa-mod-merge-arities (ks src acc)
   (cond
-    ((null ks) acc)
-    ((not (null (xa-avl-get (car ks) acc))) (xa-mod-merge-arities (cdr ks) src acc))
+    ((null ks) acc) ((not (null (xa-avl-get (car ks) acc))) (xa-mod-merge-arities (cdr ks) src acc))
     (t (xa-mod-merge-arities (cdr ks) src (xa-avl-put (car ks) (cdr (xa-avl-get (car ks) src)) acc)))))
 
 ;; Lexical scope a field type's refinement predicates see: the field's own name, which the generated constructor,
@@ -930,8 +925,7 @@
 ;; pattern variables (a bare top-level `else` head binds nothing; a nested `else` is a variable).
 (def- xa-mod-pat-eval (pat headp env pvars kstk)
   (cond
-    ((and (null headp) (pairp pat) (xa-mpat-rich-p pat)) (xa-mod-pat-rich pat env pvars kstk))
-    ((or (null pat) (eq pat t) (numberp pat) (stringp pat)) (xa-mod-pat-cont pat pvars env kstk))
+    ((and (null headp) (pairp pat) (xa-mpat-rich-p pat)) (xa-mod-pat-rich pat env pvars kstk)) ((or (null pat) (eq pat t) (numberp pat) (stringp pat)) (xa-mod-pat-cont pat pvars env kstk))
     ((symbolp pat)
      (let ((sn (string-downcase (str pat))))
        (cond
@@ -1076,8 +1070,7 @@
 ;; Tests whether a `let` binding list consists strictly of 2-element `(lhs rhs)` pairs before module rewriting.
 (def xa-mod-bnds-pair-list-p (xs)
   (cond
-    ((null xs) t)
-    ((null (pairp xs)) nil)
+    ((null xs) t) ((null (pairp xs)) nil)
     (t
      (let ((b (car xs)))
        (if (and (pairp b) (pairp (cdr b)) (null (cdr (cdr b))))
@@ -1091,9 +1084,7 @@
 ;; Tests whether `xs` is a proper list whose every element is a non-empty proper list (for cond/case/match clauses).
 (def- xa-mod-all-proper-pairs-p (xs)
   (cond
-    ((null xs) t)
-    ((null (pairp xs)) nil)
-    ((and (pairp (car xs)) (xa-mod-proper-list-p (cdr (car xs)))) (xa-mod-all-proper-pairs-p (cdr xs)))
+    ((null xs) t) ((null (pairp xs)) nil) ((and (pairp (car xs)) (xa-mod-proper-list-p (cdr (car xs)))) (xa-mod-all-proper-pairs-p (cdr xs)))
     (t nil)))
 
 ;;; Module macro hygiene. A module macro's quasiquote TEMPLATE that can reach the macro's result is code that will
@@ -1216,8 +1207,7 @@
     (let ((cl (car cls)))
       (xa-mfl-clauses (cdr cls) fl rvfl lex fv
         (cond
-          ((null (pairp cl)) acc)
-          ((null (pairp (cdr cl))) (xa-mfl-sub (car cl) fl rvfl lex fv acc))
+          ((null (pairp cl)) acc) ((null (pairp (cdr cl))) (xa-mfl-sub (car cl) fl rvfl lex fv acc))
           (t (xa-mfl-list (cdr cl) fl rvfl lex fv (xa-mfl-sub (car cl) nil rvfl lex fv acc))))))))
 
 ;; Propagates macro-hygiene flow across `case` clause bodies while skipping keys.
@@ -1252,9 +1242,7 @@
 ;; Adds parameter names (bare symbols, typed `(name T)` pairs, or dotted rest tails) into `lex`.
 (def xa-mfl-add-params (ps lex)
   (cond
-    ((null ps) lex)
-    ((symbolp ps) (xa-mfl-bind-sym ps lex))
-    ((null (pairp ps)) lex)
+    ((null ps) lex) ((symbolp ps) (xa-mfl-bind-sym ps lex)) ((null (pairp ps)) lex)
     (t (xa-mfl-add-params (cdr ps) (xa-mfl-bind-sym (car ps) lex)))))
 
 ;; Adds `let`/`let*`/`par-let` binding variable names into `lex`.
@@ -1299,9 +1287,7 @@
 ;; Propagates flow into arguments of an immediately-invoked lambda according to which parameters are in `fv`.
 (def- xa-mfl-app-args (ps args fl rvfl lex fv acc)
   (cond
-    ((null (pairp args)) acc)
-    ((symbolp ps) (xa-mfl-list args (and fl (xa-mfl-name-in-p ps fv)) rvfl lex fv acc))
-    ((null (pairp ps)) (xa-mfl-list args fl rvfl lex fv acc))
+    ((null (pairp args)) acc) ((symbolp ps) (xa-mfl-list args (and fl (xa-mfl-name-in-p ps fv)) rvfl lex fv acc)) ((null (pairp ps)) (xa-mfl-list args fl rvfl lex fv acc))
     (t
      (let* ((p (car ps)) (s (if (pairp p) (car p) p)))
        (if (and (symbolp s) (not (null s)) (equal (string-downcase (str s)) "&rest"))
@@ -1313,9 +1299,7 @@
 ;; Pushes every element of a sub-pattern list (including an improper dotted tail, stopping at an unquote hole) onto `stk`.
 (def xa-mfl-push-pat-list (xs stk)
   (cond
-    ((null xs) stk)
-    ((xa-mtp-hole-p xs) stk)
-    ((pairp xs) (xa-mfl-push-pat-list (cdr xs) (cons (car xs) stk)))
+    ((null xs) stk) ((xa-mtp-hole-p xs) stk) ((pairp xs) (xa-mfl-push-pat-list (cdr xs) (cons (car xs) stk)))
     (t (cons xs stk))))
 
 ;; True when any string in `ks` is present in `fv`.
@@ -1329,8 +1313,7 @@
 ;; True when any clause pattern in a `match` binds a variable currently in `fv`.
 (def- xa-mfl-match-in-fv-p (cls fv)
   (cond
-    ((null (pairp cls)) nil)
-    ((and (pairp (car cls)) (xa-mfl-pat-in-fv-p (list (car (car cls))) fv)) t)
+    ((null (pairp cls)) nil) ((and (pairp (car cls)) (xa-mfl-pat-in-fv-p (list (car (car cls))) fv)) t)
     (t (xa-mfl-match-in-fv-p (cdr cls) fv))))
 
 ;; Propagates flow across collected `(pat . dflt)` pairs when `fl` holds and `pat` binds into `fv`.
@@ -1390,9 +1373,7 @@
                    (let ((a0 (cons e (cons hn acc)))) (if rvfl (cons (cat "R" hn) a0) a0)))
                  acc)))
     (cond
-      ((or isloc ismac) (xa-mfl-list tl fl1 rvfl1 lex fv acc1))
-      ((xa-mfl-consume-p hn) (xa-mfl-list tl nil rvfl lex fv acc1))
-      ((xa-mfl-derive-p hn) (xa-mfl-list tl fl1 rvfl lex fv acc1))
+      ((or isloc ismac) (xa-mfl-list tl fl1 rvfl1 lex fv acc1)) ((xa-mfl-consume-p hn) (xa-mfl-list tl nil rvfl lex fv acc1)) ((xa-mfl-derive-p hn) (xa-mfl-list tl fl1 rvfl lex fv acc1))
       ((xa-mfl-lookup-p hn) (xa-mfl-lookup-args tl fl1 rvfl lex fv acc1))
       ((or (equal hn "map-get-or") (equal hn "get-or"))
        (if (and (pairp tl) (pairp (cdr tl)))
@@ -1550,13 +1531,11 @@
                        (bfl2 (or bfl (not (eq acc2 acc1)))))
                   (xa-mfl-sub (car tl) (and bfl2 (xa-mfl-match-in-fv-p (cdr tl) fv)) rvfl lex fv acc2))
                 acc))
-             ((equal hn "recv-match") (xa-mfl-match-clauses tl t fl rvfl lex fv acc))
-             ((equal hn "pack-dyn") (if (pairp tl) (xa-mfl-list (cdr tl) fl rvfl lex fv acc) acc))
+             ((equal hn "recv-match") (xa-mfl-match-clauses tl t fl rvfl lex fv acc)) ((equal hn "pack-dyn") (if (pairp tl) (xa-mfl-list (cdr tl) fl rvfl lex fv acc) acc))
              ((equal hn "call-c-fn") (if (pairp tl) (xa-mfl-list (cdr tl) fl rvfl lex fv acc) acc))
              ((equal hn "->>")
               (if (pairp tl) (xa-mfl-thread (reverse (cdr tl)) (car tl) fl rvfl lex fv acc) acc))
-             ((equal hn "catch-return") (xa-mfl-list tl fl fl lex fv acc))
-             ((equal hn "return-val") (xa-mfl-list tl rvfl rvfl lex fv acc))
+             ((equal hn "catch-return") (xa-mfl-list tl fl fl lex fv acc)) ((equal hn "return-val") (xa-mfl-list tl rvfl rvfl lex fv acc))
              ((xa-set-has hn " and or progn values with-arena future unwind-protect defer ")
               (xa-mfl-list tl fl rvfl lex fv acc))
              (t (xa-mfl-call e hd hn tl fl rvfl lex fv acc)))))))))
@@ -1564,8 +1543,7 @@
 ;; Walks a function/macro body sequence so only the final tail expression inherits return flow `t`.
 (def- xa-mfl-body-loop (xs rvfl lex fv acc)
   (cond
-    ((null (pairp xs)) acc)
-    ((null (pairp (cdr xs))) (xa-mfl-sub (car xs) t rvfl lex fv acc))
+    ((null (pairp xs)) acc) ((null (pairp (cdr xs))) (xa-mfl-sub (car xs) t rvfl lex fv acc))
     (t (xa-mfl-body-loop (cdr xs) rvfl lex fv (xa-mfl-sub (car xs) nil rvfl lex fv acc)))))
 
 ;; the analysable functions of a module: (macro-p name body-forms params); macros always return their body's
@@ -1603,8 +1581,7 @@
 ;; Filters the pass accumulator down to AST pair nodes proven to flow into macro expansions.
 (def- xa-mfl-nodes (acc out)
   (cond
-    ((null acc) out)
-    ((pairp (car acc)) (xa-mfl-nodes (cdr acc) (cons (car acc) out)))
+    ((null acc) out) ((pairp (car acc)) (xa-mfl-nodes (cdr acc) (cons (car acc) out)))
     (t (xa-mfl-nodes (cdr acc) out))))
 
 ;; Maps each helper function name defined in `specs` to the list of its `(body . params)` entries.
@@ -1706,9 +1683,7 @@
 ;; Rewrites a template list element-by-element while preserving improper tails and unquote-tail holes.
 (def- xa-mtp-list-loop (xs sc mlex env tpset acc)
   (cond
-    ((null xs) (reverse acc))
-    ((null (pairp xs)) (xa-obj-wasm-bs acc xs))
-    ((xa-mtp-hole-p xs) (xa-obj-wasm-bs acc (xa-mtp-hole xs mlex env)))
+    ((null xs) (reverse acc)) ((null (pairp xs)) (xa-obj-wasm-bs acc xs)) ((xa-mtp-hole-p xs) (xa-obj-wasm-bs acc (xa-mtp-hole xs mlex env)))
     (t (xa-mtp-list-loop (cdr xs) sc mlex env tpset (cons (xa-mtp-sub (car xs) sc mlex env tpset) acc)))))
 
 ;; Entry point rewriting all elements of a code list inside a macro quasiquote template.
@@ -1718,9 +1693,7 @@
 ;; typed pairs (name type [default]) and unquote holes
 (def- xa-mtp-params-ok (ps)
   (cond
-    ((null ps) t)
-    ((null (pairp ps)) nil)
-    ((xa-mtp-hole-p ps) t)
+    ((null ps) t) ((null (pairp ps)) nil) ((xa-mtp-hole-p ps) t)
     (t
      (let ((p (car ps)))
        (if (or (symbolp p)
@@ -1747,9 +1720,7 @@
 ;; Hole-aware template rewriter for effect and `(= (Assoc) Ty)` items inside a `dyn` spec.
 (def- xa-mtp-dyn-items (xs tpset mlex env acc)
   (cond
-    ((null xs) (reverse acc))
-    ((null (pairp xs)) (xa-obj-wasm-bs acc xs))
-    ((xa-mtp-hole-p xs) (xa-obj-wasm-bs acc (xa-mtp-hole xs mlex env)))
+    ((null xs) (reverse acc)) ((null (pairp xs)) (xa-obj-wasm-bs acc xs)) ((xa-mtp-hole-p xs) (xa-obj-wasm-bs acc (xa-mtp-hole xs mlex env)))
     (t
      (let ((x (car xs)))
        (xa-mtp-dyn-items (cdr xs) tpset mlex env
@@ -1761,8 +1732,7 @@
                    (pairp (nth 1 x)) (null (cdr (nth 1 x))))
               (let* ((a0 (car (nth 1 x)))
                      (na0 (cond
-                            ((xa-mtp-hole-p a0) (xa-mtp-hole a0 mlex env))
-                            ((and (symbolp a0) (not (null a0))) (xa-mtp-sym a0 nil env))
+                            ((xa-mtp-hole-p a0) (xa-mtp-hole a0 mlex env)) ((and (symbolp a0) (not (null a0))) (xa-mtp-sym a0 nil env))
                             (t a0))))
                 (list (car x) (list na0) (xa-mtp-type (nth 2 x) tpset mlex env))))
              (t (xa-mtp-opaque x mlex env)))
@@ -1771,8 +1741,7 @@
 ;; Hole-aware template rewriter for a `dyn` trait spec (`Trait` or `(Trait E ... (= (Assoc) Ty) ...)`).
 (def- xa-mtp-dyn-spec (spec tpset mlex env)
   (cond
-    ((xa-mtp-hole-p spec) (xa-mtp-hole spec mlex env))
-    ((and (symbolp spec) (not (null spec))) (xa-mtp-sym spec nil env))
+    ((xa-mtp-hole-p spec) (xa-mtp-hole spec mlex env)) ((and (symbolp spec) (not (null spec))) (xa-mtp-sym spec nil env))
     ((and (pairp spec) (or (xa-mtp-hole-p (car spec)) (and (symbolp (car spec)) (not (null (car spec))))))
      (let* ((hd (car spec))
             (nhd (if (xa-mtp-hole-p hd) (xa-mtp-hole hd mlex env) (xa-mtp-sym hd nil env))))
@@ -1819,9 +1788,7 @@
 ;; Rewrites parameter type annotations and refinements using the full parameter scope for predicates.
 (def- xa-mtp-params-loop (ps sc mlex env tpset acc)
   (cond
-    ((null ps) (reverse acc))
-    ((null (pairp ps)) (xa-obj-wasm-bs acc ps))
-    ((xa-mtp-hole-p ps) (xa-obj-wasm-bs acc (xa-mtp-hole ps mlex env)))
+    ((null ps) (reverse acc)) ((null (pairp ps)) (xa-obj-wasm-bs acc ps)) ((xa-mtp-hole-p ps) (xa-obj-wasm-bs acc (xa-mtp-hole ps mlex env)))
     (t
      (let ((p (car ps)))
        (xa-mtp-params-loop (cdr ps) sc mlex env tpset
@@ -1855,8 +1822,7 @@
 ;; and whose type parameters are plain symbols.
 (def- xa-mtp-def-hdr-ok (hdr)
   (cond
-    ((symbolp hdr) (not (null hdr)))
-    ((xa-mtp-hole-p hdr) t)
+    ((symbolp hdr) (not (null hdr))) ((xa-mtp-hole-p hdr) t)
     ((and (pairp hdr) (xa-asm-proper-list-p hdr) (pairp (cdr hdr))
           (or (and (symbolp (car hdr)) (not (null (car hdr)))) (xa-mtp-hole-p (car hdr))))
      (xa-mtp-syms-p (cdr hdr)))
@@ -1904,16 +1870,13 @@
          (ment-res (and (null res-is-tp) (xa-mtp-mentions-result-p (list p0)))))
     (cond
       ((and (pairp t0) (null (xa-mtp-hole-p t0))) (xa-ref-ret-pred-form-p p0 (xa-mod-result-tn env) tpset))
-      ((xa-mod-ret-result-p t0 p0 env tpset) t)
-      ((xa-mtp-hole-p p0) nil)
-      ((null (pairp p0)) nil)
+      ((xa-mod-ret-result-p t0 p0 env tpset) t) ((xa-mtp-hole-p p0) nil) ((null (pairp p0)) nil)
       ((xa-mtp-hole-p t0)
        (or (xa-ret-pred-head-ctx-p p0 (list 'env env)) (null (xa-mtp-type-call-p p0 env tpset))))
       ((symbolp t0)
        (let ((ts (string-downcase (str t0))))
          (cond
-           ((xa-str-in ts "values" "fn" "struct" "dyn" "?" "tuple" "record" "!record") nil)
-           ((and (equal (xa-mod-type-arity t0 env) 1) (null ment-res)) nil)
+           ((xa-str-in ts "values" "fn" "struct" "dyn" "?" "tuple" "record" "!record") nil) ((and (equal (xa-mod-type-arity t0 env) 1) (null ment-res)) nil)
            ((and (or (equal ts "list") (equal ts "vec") (equal ts "pvec") (equal ts "!vec") (equal ts "future") (equal ts "pid"))
                  (null ment-res)
                  (null (xa-ret-pred-head-ctx-p p0 (list 'env env))))
@@ -1956,9 +1919,7 @@
 ;; only inside `ensures`), then rewrites the remaining body forms without `result` in scope.
 (def- xa-mtp-contracts-body (xs sc mlex env tpset acc)
   (cond
-    ((null xs) (reverse acc))
-    ((null (pairp xs)) (xa-obj-wasm-bs acc xs))
-    ((xa-mtp-hole-p xs) (xa-obj-wasm-bs acc (xa-mtp-hole xs mlex env)))
+    ((null xs) (reverse acc)) ((null (pairp xs)) (xa-obj-wasm-bs acc xs)) ((xa-mtp-hole-p xs) (xa-obj-wasm-bs acc (xa-mtp-hole xs mlex env)))
     (t
      (let ((f (car xs)))
        (cond
@@ -1996,8 +1957,7 @@
              (pr (xa-mtp-params (nth 2 f) sc mlex env tpset1))
              (bsc (cdr pr))
              (nhdr (cond
-                     ((xa-mtp-hole-p hdr) (xa-mtp-hole hdr mlex env))
-                     ((and genp (xa-mtp-hole-p (car hdr))) (cons (xa-mtp-hole (car hdr) mlex env) (cdr hdr)))
+                     ((xa-mtp-hole-p hdr) (xa-mtp-hole hdr mlex env)) ((and genp (xa-mtp-hole-p (car hdr))) (cons (xa-mtp-hole (car hdr) mlex env) (cdr hdr)))
                      (t hdr)))
              (nret (if (nth 0 sig) (xa-mtp-ret (nth 1 sig) bsc mlex env tpset1) nil))
              (nbody (if isdm
@@ -2011,8 +1971,7 @@
 ;; scope-aware rewriting.
 (def- xa-mtp-bnds-ok (bnds)
   (cond
-    ((null bnds) t)
-    ((null (pairp bnds)) nil)
+    ((null bnds) t) ((null (pairp bnds)) nil)
     (t
      (let ((b (car bnds)))
        (if (or (and (symbolp b) (not (null b)))
@@ -2073,9 +2032,7 @@
 ;; Rewrites all `cond` clauses inside a macro template while preserving unquote-hole clauses and dotted tails.
 (def- xa-mtp-cond-cls (cls sc mlex env tpset acc)
   (cond
-    ((null cls) (reverse acc))
-    ((null (pairp cls)) (xa-obj-wasm-bs acc cls))
-    ((xa-mtp-hole-p cls) (xa-obj-wasm-bs acc (xa-mtp-hole cls mlex env)))
+    ((null cls) (reverse acc)) ((null (pairp cls)) (xa-obj-wasm-bs acc cls)) ((xa-mtp-hole-p cls) (xa-obj-wasm-bs acc (xa-mtp-hole cls mlex env)))
     (t
      (let ((cl (car cls)))
        (xa-mtp-cond-cls (cdr cls) sc mlex env tpset
@@ -2084,9 +2041,7 @@
 ;; Rewrites `case` clause bodies inside a macro template while keeping key datums opaque (only expanding unquote holes).
 (def- xa-mtp-case-cls (cls sc mlex env tpset acc)
   (cond
-    ((null cls) (reverse acc))
-    ((null (pairp cls)) (xa-obj-wasm-bs acc cls))
-    ((xa-mtp-hole-p cls) (xa-obj-wasm-bs acc (xa-mtp-hole cls mlex env)))
+    ((null cls) (reverse acc)) ((null (pairp cls)) (xa-obj-wasm-bs acc cls)) ((xa-mtp-hole-p cls) (xa-obj-wasm-bs acc (xa-mtp-hole cls mlex env)))
     (t
      (let ((cl (car cls)))
        (xa-mtp-case-cls (cdr cls) sc mlex env tpset
@@ -2100,9 +2055,7 @@
 ;; Explicit-stack check detecting whether a template match pattern contains any `,` or `,@` unquote holes.
 (def- xa-mtp-pat-has-hole (stk)
   (cond
-    ((null stk) nil)
-    ((xa-mtp-hole-p (car stk)) t)
-    ((pairp (car stk)) (xa-mtp-pat-has-hole (cons (car (car stk)) (cons (cdr (car stk)) (cdr stk)))))
+    ((null stk) nil) ((xa-mtp-hole-p (car stk)) t) ((pairp (car stk)) (xa-mtp-pat-has-hole (cons (car (car stk)) (cons (cdr (car stk)) (cdr stk)))))
     (t (xa-mtp-pat-has-hole (cdr stk)))))
 
 ;; Variables an opaque (hole-carrying) pattern may bind: every binder symbol (including record pun `(:k)`,
@@ -2120,8 +2073,7 @@
        (if (and (symbolp (car p)) (not (null (car p))))
          (let ((hs (string-downcase (str (car p)))))
            (cond
-             ((or (equal hs "quote") (equal hs "__xa_vec_lit")) (xa-mtp-pat-syms rem sc))
-             ((or (equal hs "unquote") (equal hs "unquote-splicing")) (xa-mtp-pat-syms rem sc))
+             ((or (equal hs "quote") (equal hs "__xa_vec_lit")) (xa-mtp-pat-syms rem sc)) ((or (equal hs "unquote") (equal hs "unquote-splicing")) (xa-mtp-pat-syms rem sc))
              ((and (equal hs ":") (pairp (cdr p))) (xa-mtp-pat-syms (cons (car (cdr p)) rem) sc))
              ((and (> (len hs) 1) (equal (at hs 0) 58))
               (cond
@@ -2144,17 +2096,13 @@
 ;; Rewrites a list of sub-patterns inside a hole-carrying template pattern, preserving improper and hole tails.
 (def- xa-mtp-hole-pat-list (xs sc mlex env tpset acc)
   (cond
-    ((null xs) (reverse acc))
-    ((null (pairp xs)) (xa-obj-wasm-bs acc xs))
-    ((xa-mtp-hole-p xs) (xa-obj-wasm-bs acc (xa-mtp-hole xs mlex env)))
+    ((null xs) (reverse acc)) ((null (pairp xs)) (xa-obj-wasm-bs acc xs)) ((xa-mtp-hole-p xs) (xa-obj-wasm-bs acc (xa-mtp-hole xs mlex env)))
     (t (xa-mtp-hole-pat-list (cdr xs) sc mlex env tpset (cons (xa-mtp-hole-pat (car xs) sc mlex env tpset) acc)))))
 
 ;; Rewrites one field spec inside a hole-carrying template `(record ...)` pattern.
 (def- xa-mtp-hole-pat-rec (xs sc mlex env tpset acc)
   (cond
-    ((null xs) (reverse acc))
-    ((null (pairp xs)) (xa-obj-wasm-bs acc xs))
-    ((xa-mtp-hole-p xs) (xa-obj-wasm-bs acc (xa-mtp-hole xs mlex env)))
+    ((null xs) (reverse acc)) ((null (pairp xs)) (xa-obj-wasm-bs acc xs)) ((xa-mtp-hole-p xs) (xa-obj-wasm-bs acc (xa-mtp-hole xs mlex env)))
     (t
      (let* ((sp (car xs))
             (nsp
@@ -2219,16 +2167,13 @@
 ;; Rewrites `match`/`recv-match` clauses in a macro template with pattern-bound variables shadowing module bindings.
 (def- xa-mtp-match-cls (cls isrecv sc mlex env tpset acc)
   (cond
-    ((null cls) (reverse acc))
-    ((null (pairp cls)) (xa-obj-wasm-bs acc cls))
-    ((xa-mtp-hole-p cls) (xa-obj-wasm-bs acc (xa-mtp-hole cls mlex env)))
+    ((null cls) (reverse acc)) ((null (pairp cls)) (xa-obj-wasm-bs acc cls)) ((xa-mtp-hole-p cls) (xa-obj-wasm-bs acc (xa-mtp-hole cls mlex env)))
     (t
      (let ((cl (car cls)))
        (xa-mtp-match-cls (cdr cls) isrecv sc mlex env tpset
          (cons
            (cond
-             ((xa-mtp-hole-p cl) (xa-mtp-hole cl mlex env))
-             ((null (pairp cl)) cl)
+             ((xa-mtp-hole-p cl) (xa-mtp-hole cl mlex env)) ((null (pairp cl)) cl)
              ((and isrecv (pairp (car cl)) (symbolp (car (car cl)))
                    (equal (string-downcase (str (car (car cl)))) ":after")
                    (pairp (cdr (car cl))))
@@ -2296,17 +2241,14 @@
 ;; type annotations and leaving binders, quotes, and decls intact.
 (def- xa-mtp-expr-tp (f sc mlex env tpset)
   (cond
-    ((null (pairp f)) (if (and (symbolp f) (not (null f))) (xa-mtp-sym f sc env) f))
-    ((xa-mtp-hole-p f) (xa-mtp-hole f mlex env))
-    ((null (xa-asm-proper-list-p f)) (xa-mtp-opaque f mlex env))
+    ((null (pairp f)) (if (and (symbolp f) (not (null f))) (xa-mtp-sym f sc env) f)) ((xa-mtp-hole-p f) (xa-mtp-hole f mlex env)) ((null (xa-asm-proper-list-p f)) (xa-mtp-opaque f mlex env))
     ((null (symbolp (car f))) (xa-mtp-list f sc mlex env tpset))
     (t
      (let ((hn (string-downcase (str (car f)))))
        (cond
          ((xa-set-has hn " quote __xa_vec_lit quasiquote unquote unquote-splicing struct defstruct data type module import export ")
           (xa-mtp-opaque f mlex env))
-         ((or (equal hn "let") (equal hn "let*") (equal hn "par-let")) (xa-mtp-let f sc mlex env tpset))
-         ((equal hn "lambda") (xa-mtp-lambda f sc mlex env tpset))
+         ((or (equal hn "let") (equal hn "let*") (equal hn "par-let")) (xa-mtp-let f sc mlex env tpset)) ((equal hn "lambda") (xa-mtp-lambda f sc mlex env tpset))
          ((or (equal hn "bind") (equal hn "mv-let")) (xa-mtp-bind-form f sc mlex env tpset))
          ((or (equal hn "if-some") (equal hn "when-some")) (xa-mtp-some-form f (equal hn "if-some") sc mlex env tpset))
          ((or (equal hn "if-match") (equal hn "when-match")) (xa-mtp-ifmatch-form f (equal hn "if-match") sc mlex env tpset))
@@ -2348,8 +2290,7 @@
 ;; names a template defines itself (def/defun/defmacro heads at any depth): they belong to the use site
 (def- xa-mtp-def-names (stk sc)
   (cond
-    ((null stk) sc)
-    ((null (pairp (car stk))) (xa-mtp-def-names (cdr stk) sc))
+    ((null stk) sc) ((null (pairp (car stk))) (xa-mtp-def-names (cdr stk) sc))
     (t
      (let* ((x (car stk))
             (hd (car x))
@@ -2398,8 +2339,7 @@
     val
     (let* ((fr (car kstk)) (rem (cdr kstk)) (kind (car fr)))
       (cond
-        ((equal kind 0) (xa-mod-rw-qq-eval (nth 1 fr) (nth 2 fr) lex env (cons (list 1 val) rem)))
-        ((equal kind 1) (xa-mod-rw-qq-cont (cons (nth 1 fr) val) lex env rem))
+        ((equal kind 0) (xa-mod-rw-qq-eval (nth 1 fr) (nth 2 fr) lex env (cons (list 1 val) rem))) ((equal kind 1) (xa-mod-rw-qq-cont (cons (nth 1 fr) val) lex env rem))
         ((equal kind 3) (xa-mod-rw-qq-vec (nth 1 fr) (nth 2 fr) lex env (cons (list 1 val) rem)))
         (t (xa-mod-rw-qq-cont (list (nth 1 fr) val) lex env rem))))))
 
@@ -2422,22 +2362,10 @@
     nil
     (let ((c0 (at hn 0)))
       (cond
-        ((fx= c0 105) (or (fx= ln 2) (fx= (at hn 1) 102) (fx= (at hn 1) 109)))
-        ((fx= c0 108) (or (fx= (at hn 1) 101) (fx= (at hn 1) 97)))
-        ((fx= c0 99) (or (fx= (at hn 1) 97) (fx= (at hn 1) 111)))
-        ((fx= c0 112) (or (fx= (at hn 1) 97) (fx= (at hn 1) 114)))
-        ((fx= c0 109) (or (fx= (at hn 1) 97) (fx= (at hn 1) 111) (fx= (at hn 1) 118)))
-        ((fx= c0 113) (fx= (at hn 1) 117))
-        ((fx= c0 119) (or (fx= (at hn 1) 104) (fx= (at hn 1) 105)))
-        ((fx= c0 97) (fx= ln 3))
-        ((fx= c0 111) (fx= ln 2))
-        ((fx= c0 95) (fx= (at hn 1) 95))
-        ((fx= c0 98) (fx= ln 4))
-        ((fx= c0 114) (fx= (at hn 1) 101))
-        ((fx= c0 100) (fx= ln 5))
-        ((fx= c0 102) (and (fx= ln 6) (fx= (at hn 1) 117)))
-        ((fx= c0 117) (fx= ln 14))
-        ((fx= c0 118) (and (fx= ln 6) (fx= (at hn 1) 97)))
+        ((fx= c0 105) (or (fx= ln 2) (fx= (at hn 1) 102) (fx= (at hn 1) 109))) ((fx= c0 108) (or (fx= (at hn 1) 101) (fx= (at hn 1) 97))) ((fx= c0 99) (or (fx= (at hn 1) 97) (fx= (at hn 1) 111)))
+        ((fx= c0 112) (or (fx= (at hn 1) 97) (fx= (at hn 1) 114))) ((fx= c0 109) (or (fx= (at hn 1) 97) (fx= (at hn 1) 111) (fx= (at hn 1) 118))) ((fx= c0 113) (fx= (at hn 1) 117))
+        ((fx= c0 119) (or (fx= (at hn 1) 104) (fx= (at hn 1) 105))) ((fx= c0 97) (fx= ln 3)) ((fx= c0 111) (fx= ln 2)) ((fx= c0 95) (fx= (at hn 1) 95)) ((fx= c0 98) (fx= ln 4))
+        ((fx= c0 114) (fx= (at hn 1) 101)) ((fx= c0 100) (fx= ln 5)) ((fx= c0 102) (and (fx= ln 6) (fx= (at hn 1) 117))) ((fx= c0 117) (fx= ln 14)) ((fx= c0 118) (and (fx= ln 6) (fx= (at hn 1) 97)))
         ((fx= c0 45) (and (fx= ln 3) (fx= (at hn 1) 62)))
         (t nil)))))
 
@@ -2447,22 +2375,11 @@
     nil
     (let ((c0 (at hn 0)))
       (cond
-        ((fx= c0 105) (equal hn "if"))
-        ((fx= c0 97) (equal hn "and"))
-        ((fx= c0 111) (equal hn "or"))
-        ((fx= c0 108) (or (equal hn "let") (equal hn "let*") (equal hn "lambda")))
-        ((fx= c0 99) (or (equal hn "cond") (equal hn "case") (equal hn "catch-return")))
-        ((fx= c0 112) (or (equal hn "progn") (equal hn "par-let")))
-        ((fx= c0 109) (or (equal hn "match") (equal hn "mv-let")))
-        ((fx= c0 98) (equal hn "bind"))
-        ((fx= c0 95) (equal hn "__xa_while"))
-        ((fx= c0 114) (or (equal hn "return-val") (equal hn "recv-match")))
-        ((fx= c0 119) (equal hn "with-arena"))
-        ((fx= c0 118) (equal hn "values"))
-        ((fx= c0 102) (equal hn "future"))
-        ((fx= c0 117) (equal hn "unwind-protect"))
-        ((fx= c0 100) (equal hn "defer"))
-        ((fx= c0 45) (equal hn "->>"))
+        ((fx= c0 105) (equal hn "if")) ((fx= c0 97) (equal hn "and")) ((fx= c0 111) (equal hn "or")) ((fx= c0 108) (or (equal hn "let") (equal hn "let*") (equal hn "lambda")))
+        ((fx= c0 99) (or (equal hn "cond") (equal hn "case") (equal hn "catch-return"))) ((fx= c0 112) (or (equal hn "progn") (equal hn "par-let")))
+        ((fx= c0 109) (or (equal hn "match") (equal hn "mv-let"))) ((fx= c0 98) (equal hn "bind")) ((fx= c0 95) (equal hn "__xa_while"))
+        ((fx= c0 114) (or (equal hn "return-val") (equal hn "recv-match"))) ((fx= c0 119) (equal hn "with-arena")) ((fx= c0 118) (equal hn "values")) ((fx= c0 102) (equal hn "future"))
+        ((fx= c0 117) (equal hn "unwind-protect")) ((fx= c0 100) (equal hn "defer")) ((fx= c0 45) (equal hn "->>"))
         (t nil)))))
 
 ;; Main explicit-stack module-expression rewriter resolving imports, aliases, local defs, and hygienic
@@ -2671,8 +2588,7 @@
 ;; a bare-symbol or dotted parameter tail is kept verbatim so the post-expansion shape check still reports it.
 (def- xa-mod-rw-params-loop (ps lex env acc)
   (cond
-    ((null ps) (list (reverse acc) lex))
-    ((not (pairp ps)) (list (xa-rev-prepend acc ps) lex))
+    ((null ps) (list (reverse acc) lex)) ((not (pairp ps)) (list (xa-rev-prepend acc ps) lex))
     (t (xa-mod-rw-params-loop (cdr ps) lex env (cons (xa-mod-rw-param-spec (car ps) lex env) acc)))))
 
 ;; Qualifies one `(x T [pred])` parameter's type and refinement predicate, keeping any other shape verbatim (`(x)`,

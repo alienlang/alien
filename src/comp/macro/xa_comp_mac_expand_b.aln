@@ -31,16 +31,13 @@
 ;; Verifies a list is proper and bounded by `lim` elements under sandbox AST resource limits.
 (def- xa-sb-check-proper-list (xs lim)
   (cond
-    ((null xs) t)
-    ((<= lim 0) (error "Sandbox quoted literal too large"))
-    ((pairp xs) (xa-sb-check-proper-list (cdr xs) (- lim 1)))
+    ((null xs) t) ((<= lim 0) (error "Sandbox quoted literal too large")) ((pairp xs) (xa-sb-check-proper-list (cdr xs) (- lim 1)))
     (t (error "Sandbox improper list in code position"))))
 
 ;; Explicit-stack quota checker bounding quoted-datum size (<=4096 conses) and nesting depth (<=128) in sandbox mode.
 (def- xa-sb-check-quoted-loop (qstk qcnt)
   (cond
-    ((> qcnt 4096) (error "Sandbox quoted literal too large"))
-    ((null qstk) qcnt)
+    ((> qcnt 4096) (error "Sandbox quoted literal too large")) ((null qstk) qcnt)
     (t
      (let* ((top (car qstk)) (rem (cdr qstk)) (val (car top)) (d (cdr top)))
        (cond
@@ -59,9 +56,7 @@
 ;; and other elements individually without treating tail sublists as dotted unquote/quasiquote forms.
 (def- xa-sb-check-qq-vec (xs d qqd qstk astk nodes qcnt)
   (cond
-    ((> qcnt 4096) (error "Sandbox quoted literal too large"))
-    ((> nodes 32768) (error "Sandbox AST node limit exceeded"))
-    ((null xs) (xa-sb-check-qq-loop qstk astk nodes qcnt))
+    ((> qcnt 4096) (error "Sandbox quoted literal too large")) ((> nodes 32768) (error "Sandbox AST node limit exceeded")) ((null xs) (xa-sb-check-qq-loop qstk astk nodes qcnt))
     ((null (pairp xs)) (error "Malformed vector literal"))
     (t
      (let ((el (car xs)) (rest (cdr xs)))
@@ -77,14 +72,11 @@
 ;; Sandbox AST quota validator for `quasiquote` templates that bounds literal nodes while queueing depth-0 unquotes.
 (def- xa-sb-check-qq-loop (qstk astk nodes qcnt)
   (cond
-    ((> qcnt 4096) (error "Sandbox quoted literal too large"))
-    ((> nodes 32768) (error "Sandbox AST node limit exceeded"))
-    ((null qstk) (cons astk nodes))
+    ((> qcnt 4096) (error "Sandbox quoted literal too large")) ((> nodes 32768) (error "Sandbox AST node limit exceeded")) ((null qstk) (cons astk nodes))
     (t
      (let* ((top (car qstk)) (rem (cdr qstk)) (val (nth 0 top)) (d (nth 1 top)) (qqd (nth 2 top)))
        (cond
-         ((> d 128) (error "Sandbox AST depth limit exceeded"))
-         ((null (pairp val)) (xa-sb-check-qq-loop rem astk (+ nodes 1) qcnt))
+         ((> d 128) (error "Sandbox AST depth limit exceeded")) ((null (pairp val)) (xa-sb-check-qq-loop rem astk (+ nodes 1) qcnt))
          (t
           (let ((hd (car val)) (tl (cdr val)))
             (cond
@@ -99,8 +91,7 @@
                   (xa-sb-check-qq-loop (cons (list (car tl) (+ d 1) (- qqd 1)) rem) astk (+ nodes 1) (+ qcnt 1)))))
               ((and (symbolp hd) (equal (string-downcase (str hd)) "unquote-splicing"))
                (cond
-                 ((null (xa-qq-one-arg-p tl)) (error "Sandbox improper list in code position"))
-                 ((equal qqd 0) (error "unquote-splicing (,@) only valid inside list quasiquote"))
+                 ((null (xa-qq-one-arg-p tl)) (error "Sandbox improper list in code position")) ((equal qqd 0) (error "unquote-splicing (,@) only valid inside list quasiquote"))
                  (t
                   (xa-sb-check-qq-loop (cons (list (car tl) (+ d 1) (- qqd 1)) rem) astk (+ nodes 1) (+ qcnt 1)))))
               ((and (symbolp hd) (equal (string-downcase (str hd)) "quasiquote"))
@@ -121,21 +112,17 @@
 ;; Pushes a proper list's elements onto the sandbox AST check stack while enforcing the 32,768-node budget.
 (def- xa-sb-push-list-checked (xs depth stk nodes)
   (cond
-    ((> nodes 32768) (error "Sandbox AST node limit exceeded"))
-    ((null xs) (cons stk nodes))
-    ((null (pairp xs)) (error "Sandbox improper list in code position"))
+    ((> nodes 32768) (error "Sandbox AST node limit exceeded")) ((null xs) (cons stk nodes)) ((null (pairp xs)) (error "Sandbox improper list in code position"))
     (t (xa-sb-push-list-checked (cdr xs) depth (cons (cons (car xs) depth) stk) (+ nodes 1)))))
 
 ;; Validates type/struct declaration subtrees against sandbox proper-list, depth (<=128), and total node limits.
 (def- xa-sb-check-decl-loop (dstk nodes)
   (cond
-    ((> nodes 32768) (error "Sandbox AST node limit exceeded"))
-    ((null dstk) nodes)
+    ((> nodes 32768) (error "Sandbox AST node limit exceeded")) ((null dstk) nodes)
     (t
      (let* ((top (car dstk)) (rem (cdr dstk)) (node (car top)) (d (cdr top)))
        (cond
-         ((> d 128) (error "Sandbox AST depth limit exceeded"))
-         ((null (pairp node)) (xa-sb-check-decl-loop rem (+ nodes 1)))
+         ((> d 128) (error "Sandbox AST depth limit exceeded")) ((null (pairp node)) (xa-sb-check-decl-loop rem (+ nodes 1)))
          (t
           (let ((pr (xa-sb-push-list-checked node (+ d 1) rem (+ nodes 1))))
             (xa-sb-check-decl-loop (car pr) (cdr pr)))))))))
@@ -143,9 +130,7 @@
 ;; Validates `let`/`let*` bindings and optional type annotations under sandbox AST depth and node caps.
 (def- xa-sb-check-let-bnds (bnds depth stk nodes)
   (cond
-    ((> nodes 32768) (error "Sandbox AST node limit exceeded"))
-    ((null bnds) (cons stk nodes))
-    ((null (pairp bnds)) (error "Sandbox improper list in code position"))
+    ((> nodes 32768) (error "Sandbox AST node limit exceeded")) ((null bnds) (cons stk nodes)) ((null (pairp bnds)) (error "Sandbox improper list in code position"))
     (t
      (let ((b (car bnds)))
        (if (or (null (pairp b)) (null (pairp (cdr b))) (not (null (cdr (cdr b)))))
@@ -162,9 +147,7 @@
 ;; Validates `cond` clause shapes and charges their subexpressions to the sandbox AST node budget.
 (def- xa-sb-check-cond-cls (cls depth stk nodes)
   (cond
-    ((> nodes 32768) (error "Sandbox AST node limit exceeded"))
-    ((null cls) (cons stk nodes))
-    ((null (pairp cls)) (error "Sandbox improper list in code position"))
+    ((> nodes 32768) (error "Sandbox AST node limit exceeded")) ((null cls) (cons stk nodes)) ((null (pairp cls)) (error "Sandbox improper list in code position"))
     (t
      (let ((cl (car cls)))
        (if (null (pairp cl))
@@ -175,9 +158,7 @@
 ;; Validates `case` key datums as quoted literals and queues clause bodies under sandbox AST caps.
 (def- xa-sb-check-case-cls (cls depth stk nodes)
   (cond
-    ((> nodes 32768) (error "Sandbox AST node limit exceeded"))
-    ((null cls) (cons stk nodes))
-    ((null (pairp cls)) (error "Sandbox improper list in code position"))
+    ((> nodes 32768) (error "Sandbox AST node limit exceeded")) ((null cls) (cons stk nodes)) ((null (pairp cls)) (error "Sandbox improper list in code position"))
     (t
      (let ((cl (car cls)))
        (if (null (pairp cl))
@@ -189,9 +170,7 @@
 ;; Pushes pattern constructor arguments onto the sandbox pattern-complexity stack while counting `or` arity.
 (def- xa-sb-push-pat-args (xs depth ordepth pstk nodes arms)
   (cond
-    ((> nodes 32768) (error "Sandbox AST node limit exceeded"))
-    ((null xs) (list pstk nodes arms))
-    ((null (pairp xs)) (error "Sandbox improper list in code position"))
+    ((> nodes 32768) (error "Sandbox AST node limit exceeded")) ((null xs) (list pstk nodes arms)) ((null (pairp xs)) (error "Sandbox improper list in code position"))
     (t
      (xa-sb-push-pat-args (cdr xs) depth ordepth (cons (list (car xs) depth ordepth) pstk) (+ nodes 1) (+ arms 1)))))
 
@@ -199,13 +178,11 @@
 ;; product <=64.
 (def- xa-sb-check-pat-loop (pstk nodes orprod)
   (cond
-    ((> nodes 32768) (error "Sandbox AST node limit exceeded"))
-    ((null pstk) (cons nodes orprod))
+    ((> nodes 32768) (error "Sandbox AST node limit exceeded")) ((null pstk) (cons nodes orprod))
     (t
      (let* ((top (car pstk)) (rem (cdr pstk)) (pat (nth 0 top)) (d (nth 1 top)) (od (nth 2 top)))
        (cond
-         ((> d 128) (error "Sandbox AST depth limit exceeded"))
-         ((null (pairp pat)) (xa-sb-check-pat-loop rem (+ nodes 1) orprod))
+         ((> d 128) (error "Sandbox AST depth limit exceeded")) ((null (pairp pat)) (xa-sb-check-pat-loop rem (+ nodes 1) orprod))
          (t
           (let ((hd (car pat)))
             (if (symbolp hd)
@@ -238,9 +215,7 @@
 ;; Validates all `match` clauses under sandbox pattern-expansion (total product <=256) and AST node caps.
 (def- xa-sb-check-match-cls (cls depth stk nodes ormult)
   (cond
-    ((> nodes 32768) (error "Sandbox AST node limit exceeded"))
-    ((null cls) (list stk nodes ormult))
-    ((null (pairp cls)) (error "Sandbox improper list in code position"))
+    ((> nodes 32768) (error "Sandbox AST node limit exceeded")) ((null cls) (list stk nodes ormult)) ((null (pairp cls)) (error "Sandbox improper list in code position"))
     (t
      (let ((cl (car cls)))
        (if (null (pairp cl))
@@ -256,9 +231,7 @@
 ;; Validates `recv-match` patterns, `:when` guards, bodies, and `:after` arms under sandbox complexity limits.
 (def- xa-sb-check-recv-cls (cls depth stk nodes ormult)
   (cond
-    ((> nodes 32768) (error "Sandbox AST node limit exceeded"))
-    ((null cls) (list stk nodes ormult))
-    ((null (pairp cls)) (error "Sandbox improper list in code position"))
+    ((> nodes 32768) (error "Sandbox AST node limit exceeded")) ((null cls) (list stk nodes ormult)) ((null (pairp cls)) (error "Sandbox improper list in code position"))
     (t
      (let ((cl (car cls)))
        (if (null (pairp cl))
@@ -286,9 +259,7 @@
 ;; Validates typed `lambda`/`bind`/`mv-let` binders (bare symbols or 2-element `(sym Type)` pairs) under sandbox AST limits.
 (def- xa-sb-check-lam-params (ps depth nodes)
   (cond
-    ((> nodes 32768) (error "Sandbox AST node limit exceeded"))
-    ((null ps) nodes)
-    ((null (pairp ps)) (error "Sandbox improper list in code position"))
+    ((> nodes 32768) (error "Sandbox AST node limit exceeded")) ((null ps) nodes) ((null (pairp ps)) (error "Sandbox improper list in code position"))
     (t
      (let ((p (car ps)))
        (cond
@@ -302,9 +273,7 @@
 ;; sandbox caps.
 (def- xa-sb-check-typed-params (ps depth nodes)
   (cond
-    ((> nodes 32768) (error "Sandbox AST node limit exceeded"))
-    ((null ps) nodes)
-    ((null (pairp ps)) (error "Sandbox improper list in code position"))
+    ((> nodes 32768) (error "Sandbox AST node limit exceeded")) ((null ps) nodes) ((null (pairp ps)) (error "Sandbox improper list in code position"))
     (t
      (let ((p (car ps)))
        (cond
@@ -324,8 +293,7 @@
 ;; Ensures sandboxed `data` declarations do not define ADT variants shadowing `xa-std-*` or `__xa_*` names.
 (def- xa-sb-check-data-vars (vs)
   (cond
-    ((null vs) t)
-    ((null (pairp vs)) (error "Sandbox improper list in code position"))
+    ((null vs) t) ((null (pairp vs)) (error "Sandbox improper list in code position"))
     (t
      (let* ((v (car vs))
             (vn (cond ((symbolp v) (str v)) ((and (pairp v) (symbolp (car v))) (str (car v))) (t ""))))
@@ -435,13 +403,11 @@
 ;; Explicit-stack sandbox AST validation driver enforcing max depth (128), max nodes (32,768), and match expansion caps.
 (def- xa-sb-ast-loop (stk nodes ormult)
   (cond
-    ((> nodes 32768) (error "Sandbox AST node limit exceeded"))
-    ((null stk) nodes)
+    ((> nodes 32768) (error "Sandbox AST node limit exceeded")) ((null stk) nodes)
     (t
      (let* ((top (car stk)) (rem (cdr stk)) (node (car top)) (depth (cdr top)))
        (cond
-         ((> depth 128) (error "Sandbox AST depth limit exceeded"))
-         ((null (pairp node)) (xa-sb-ast-loop rem nodes ormult))
+         ((> depth 128) (error "Sandbox AST depth limit exceeded")) ((null (pairp node)) (xa-sb-ast-loop rem nodes ormult))
          (t
           (let ((hd (car node)))
             (if (symbolp hd)
@@ -572,8 +538,7 @@
                 ((and istop (xa-pure-top-skip-p hn)) (xa-pure-syntax-loop rem))
                 ((equal hn "defvar")
                  (error "Pure error: Alien is strictly pure; defvar is not supported"))
-                ((equal hn "setq") (error "Pure error: Alien is strictly pure; setq is not supported"))
-                ((equal hn "while") (error "Pure error: Alien is strictly pure; while is not supported"))
+                ((equal hn "setq") (error "Pure error: Alien is strictly pure; setq is not supported")) ((equal hn "while") (error "Pure error: Alien is strictly pure; while is not supported"))
                 ((or (equal hn "defun") (equal hn "defun-local") (equal hn "def") (equal hn "def-"))
                  (if (or (null (pairp args)) (null (pairp (cdr args))) (null (pairp (cdr (cdr args)))))
                    (xa-pure-syntax-loop rem)
@@ -636,8 +601,7 @@
 ;; Tail-recursive validator for `lambda`/`bind`/`mv-let` binder lists accepting bare non-nil symbols or 2-elem `(sym Type)` without `!` unique types.
 (def- xa-pure-id-chk-loop (ps)
   (cond
-    ((null ps) t)
-    ((null (pairp ps)) (error "Malformed lambda/bind parameter specification"))
+    ((null ps) t) ((null (pairp ps)) (error "Malformed lambda/bind parameter specification"))
     (t
      (let ((p (car ps)))
        (cond
@@ -713,8 +677,7 @@
     t
     (let* ((it (car stk)) (rem (cdr stk)) (e (car it)) (d (cdr it)))
       (cond
-        ((vecp e) nil)
-        ((not (pairp e)) (xa-fev-qq-ok-p rem))
+        ((vecp e) nil) ((not (pairp e)) (xa-fev-qq-ok-p rem))
         (t
          (let ((hd (car e)) (tl (cdr e)))
            (cond
@@ -772,16 +735,13 @@
 ;; Record a list of `case` datum keys into `seen`, returning updated `seen` or `nil` on duplicate/malformed key.
 (def- xa-fev-case-add-list (ks seen)
   (cond
-    ((null ks) seen)
-    ((not (pairp ks)) nil)
+    ((null ks) seen) ((not (pairp ks)) nil)
     (t (let ((s1 (xa-fev-case-add-atom (car ks) seen))) (if (null s1) nil (xa-fev-case-add-list (cdr ks) s1))))))
 
 ;; Validate one `case` clause key spec (atom, proper key list, or last-only `t`/`else`) and update duplicate-key set `seen`.
 (def- xa-fev-case-key-add (k is-last seen)
   (cond
-    ((null k) seen)
-    ((and (symbolp k) (or (eq k t) (equal (string-downcase (str k)) "else"))) (if is-last seen nil))
-    ((pairp k) (xa-fev-case-add-list k seen))
+    ((null k) seen) ((and (symbolp k) (or (eq k t) (equal (string-downcase (str k)) "else"))) (if is-last seen nil)) ((pairp k) (xa-fev-case-add-list k seen))
     (t (xa-fev-case-add-atom k seen))))
 
 ;; Pre-pass one expression for the direct host macro evaluator, lowering `quasiquote` and `->>`, normalizing variable and
@@ -791,8 +751,7 @@
     ((or (null e) (eq e t) (numberp e) (f64p e) (stringp e)) (xa-fev-prep-co e harity kstk))
     ((symbolp e)
      (let ((nm (string-downcase (str e)))) (if (has lex nm) (xa-fev-prep-co (sym nm) harity kstk) nil)))
-    ((not (pairp e)) nil)
-    ((or (not (symbolp (car e))) (null (car e)) (fx< (xa-fev-plen e 0) 1)) nil)
+    ((not (pairp e)) nil) ((or (not (symbolp (car e))) (null (car e)) (fx< (xa-fev-plen e 0) 1)) nil)
     (t
      (let* ((args (cdr e)) (hn (string-downcase (str (car e)))) (hd (sym hn)))
        (cond
@@ -914,11 +873,9 @@
         ((fx= k 0)
          (let ((nd (cons val (nth 1 fr))) (td (nth 2 fr)))
            (if (null td) (xa-fev-prep-co (reverse nd) harity rem) (xa-fev-prep-ev (car td) (nth 3 fr) harity (cons (list 0 nd (cdr td) (nth 3 fr)) rem)))))
-        ((fx= k 1) (xa-fev-prep-co (cons (nth 1 fr) val) harity rem))
-        ((fx= k 2) (xa-fev-prep-co (cons (nth 1 fr) (cons (nth 2 fr) val)) harity rem))
+        ((fx= k 1) (xa-fev-prep-co (cons (nth 1 fr) val) harity rem)) ((fx= k 2) (xa-fev-prep-co (cons (nth 1 fr) (cons (nth 2 fr) val)) harity rem))
         ((fx= k 3) (xa-fev-prep-bnds (nth 4 fr) (cons (list (nth 2 fr) val) (nth 3 fr)) (nth 5 fr) (nth 1 fr) (nth 6 fr) (nth 7 fr) (nth 8 fr) harity rem))
-        ((fx= k 4) (xa-fev-prep-case (nth 2 fr) nil (nth 1 fr) val (nth 3 fr) harity (map) rem))
-        ((fx= k 5) (xa-fev-prep-cond (nth 3 fr) (cons val (nth 2 fr)) (nth 1 fr) (nth 4 fr) harity rem))
+        ((fx= k 4) (xa-fev-prep-case (nth 2 fr) nil (nth 1 fr) val (nth 3 fr) harity (map) rem)) ((fx= k 5) (xa-fev-prep-cond (nth 3 fr) (cons val (nth 2 fr)) (nth 1 fr) (nth 4 fr) harity rem))
         ((fx= k 6) (xa-fev-prep-case (nth 5 fr) (cons (cons (nth 3 fr) val) (nth 4 fr)) (nth 1 fr) (nth 2 fr) (nth 6 fr) harity (nth 7 fr) rem))
         (t (xa-fev-prep-co (list (nth 1 fr) (nth 2 fr) val (nth 3 fr)) harity rem))))))
 
@@ -971,8 +928,7 @@
 ;; Parse helper parameter specs (bare symbols or 2-elem `(sym ScalarType)`) into `(names . tys)`, else `nil`.
 (def- xa-fev-parse-hparams (ps nacc tacc)
   (cond
-    ((null ps) (cons (reverse nacc) (reverse tacc)))
-    ((not (pairp ps)) nil)
+    ((null ps) (cons (reverse nacc) (reverse tacc))) ((not (pairp ps)) nil)
     (t
      (let ((p (car ps)))
        (cond
@@ -1043,8 +999,7 @@
 ;; Index eligible ready `defmacro` definitions into `mac-map`, rejecting empty names, vector literals, >1,024 params, and >4,096 ready macros per wave.
 (def- xa-fev-index-macros (ready harity mac-map (nmac i64))
   (cond
-    ((fx> nmac 4096) nil)
-    ((null ready) mac-map)
+    ((fx> nmac 4096) nil) ((null ready) mac-map)
     (t
      (let* ((mf (car ready))
             (mname (string-downcase (str (nth 1 mf))))
@@ -1167,20 +1122,14 @@
 ;; Check runtime value `v` against a simple non-compound tag `ty` in O(1).
 (def- xa-fev-simple-val-p (v ty) -> bool
   (cond
-    ((or (null ty) (equal ty "any")) t)
-    ((equal ty "bool") (or (null v) (eq v t)))
-    ((equal ty "i64") (and (numberp v) (not (f64p v)) (xa-fixnum-fits v)))
-    ((equal ty "int") (and (numberp v) (not (f64p v))))
-    ((equal ty "str") (stringp v))
-    ((equal ty "sym") (and (symbolp v) (not (eq v t))))
-    ((equal ty "map") (mapp v))
+    ((or (null ty) (equal ty "any")) t) ((equal ty "bool") (or (null v) (eq v t))) ((equal ty "i64") (and (numberp v) (not (f64p v)) (xa-fixnum-fits v)))
+    ((equal ty "int") (and (numberp v) (not (f64p v)))) ((equal ty "str") (stringp v)) ((equal ty "sym") (and (symbolp v) (not (eq v t)))) ((equal ty "map") (mapp v))
     (t nil)))
 
 ;; Zero-allocation fuel-charged check that proper list `xs` contains only values matching simple tag `elty`.
 (def- xa-fev-val-list-simple (xs elty (fuel i64)) -> i64
   (cond
-    ((fx<= fuel 0) -1)
-    ((null xs) (fx- fuel 1))
+    ((fx<= fuel 0) -1) ((null xs) (fx- fuel 1))
     ((and (pairp xs) (xa-fev-simple-val-p (car xs) elty))
      (xa-fev-val-list-simple (cdr xs) elty (fx- fuel 1)))
     (t -1)))
@@ -1188,18 +1137,14 @@
 ;; Iterative fuel-charged runtime value guard supporting scalar (`int`/`i64`/`bool`/`str`/`sym`), `list`, `map`, `(pair-of A B)`, `(map-of K V)`, and nested `(list-of T)` specs; returns remaining fuel or -1.
 (def- xa-fev-val-ty-stk (stk fuel)
   (cond
-    ((fx<= fuel 0) -1)
-    ((null stk) fuel)
+    ((fx<= fuel 0) -1) ((null stk) fuel)
     (t
      (let* ((it (car stk)) (rem (cdr stk)) (v (car it)) (ty (cdr it)))
        (cond
-         ((or (null ty) (equal ty "any")) (xa-fev-val-ty-stk rem fuel))
-         ((equal ty "bool") (if (or (null v) (eq v t)) (xa-fev-val-ty-stk rem fuel) -1))
+         ((or (null ty) (equal ty "any")) (xa-fev-val-ty-stk rem fuel)) ((equal ty "bool") (if (or (null v) (eq v t)) (xa-fev-val-ty-stk rem fuel) -1))
          ((equal ty "i64") (if (and (numberp v) (not (f64p v)) (xa-fixnum-fits v)) (xa-fev-val-ty-stk rem fuel) -1))
-         ((equal ty "int") (if (and (numberp v) (not (f64p v))) (xa-fev-val-ty-stk rem fuel) -1))
-         ((equal ty "str") (if (stringp v) (xa-fev-val-ty-stk rem fuel) -1))
-         ((equal ty "sym") (if (and (symbolp v) (not (eq v t))) (xa-fev-val-ty-stk rem fuel) -1))
-         ((equal ty "map") (if (mapp v) (xa-fev-val-ty-stk rem fuel) -1))
+         ((equal ty "int") (if (and (numberp v) (not (f64p v))) (xa-fev-val-ty-stk rem fuel) -1)) ((equal ty "str") (if (stringp v) (xa-fev-val-ty-stk rem fuel) -1))
+         ((equal ty "sym") (if (and (symbolp v) (not (eq v t))) (xa-fev-val-ty-stk rem fuel) -1)) ((equal ty "map") (if (mapp v) (xa-fev-val-ty-stk rem fuel) -1))
          ((equal ty "list")
           (let ((pl (xa-fev-plen-lim v 0 fuel)))
             (if (fx>= pl 0) (xa-fev-val-ty-stk rem (fx- fuel (fx+ pl 1))) -1)))
@@ -1239,14 +1184,9 @@
 ;; Check whether runtime value `v` satisfies scalar/`int`/`list`/`map`/`(pair A B)`/`(map K V)`/`(list T)` guard `ty`, charging fuel; returns remaining fuel or -1.
 (def- xa-fev-val-ty-fuel (v ty fuel)
   (cond
-    ((or (null ty) (equal ty "any")) fuel)
-    ((pairp ty) (xa-fev-val-ty-stk (list (cons v ty)) fuel))
-    ((equal ty "bool") (if (or (null v) (eq v t)) fuel -1))
-    ((equal ty "i64") (if (and (numberp v) (not (f64p v)) (xa-fixnum-fits v)) fuel -1))
-    ((equal ty "int") (if (and (numberp v) (not (f64p v))) fuel -1))
-    ((equal ty "str") (if (stringp v) fuel -1))
-    ((equal ty "sym") (if (and (symbolp v) (not (eq v t))) fuel -1))
-    ((equal ty "map") (if (mapp v) fuel -1))
+    ((or (null ty) (equal ty "any")) fuel) ((pairp ty) (xa-fev-val-ty-stk (list (cons v ty)) fuel)) ((equal ty "bool") (if (or (null v) (eq v t)) fuel -1))
+    ((equal ty "i64") (if (and (numberp v) (not (f64p v)) (xa-fixnum-fits v)) fuel -1)) ((equal ty "int") (if (and (numberp v) (not (f64p v))) fuel -1)) ((equal ty "str") (if (stringp v) fuel -1))
+    ((equal ty "sym") (if (and (symbolp v) (not (eq v t))) fuel -1)) ((equal ty "map") (if (mapp v) fuel -1))
     ((equal ty "list") (let ((pl (xa-fev-plen-lim v 0 fuel))) (if (fx>= pl 0) (fx- fuel (fx+ pl 1)) -1)))
     (t -1)))
 
@@ -1257,15 +1197,13 @@
 ;; Look up symbol `sy` in a shallow (`<= 16`-entry) alist `env` and resume `xa-fev-co` in O(1) without allocating.
 (def- xa-fev-env-co (sy env fn-map fuel mem depth kstk)
   (cond
-    ((or (null env) (fx<= fuel 0)) nil)
-    ((eq (car (car env)) sy) (xa-fev-co (cdr (car env)) fn-map fuel mem depth kstk))
+    ((or (null env) (fx<= fuel 0)) nil) ((eq (car (car env)) sy) (xa-fev-co (cdr (car env)) fn-map fuel mem depth kstk))
     (t (xa-fev-env-co sy (cdr env) fn-map fuel mem depth kstk))))
 
 ;; Bind helper arguments `vals` to `pnames` checking scalar/list guards and charging fuel; returns `(cons env rem-fuel)` or `nil`.
 (def- xa-fev-bind-hargs (pnames ptys vals env fuel)
   (cond
-    ((and (null pnames) (null vals)) (cons env fuel))
-    ((or (null pnames) (null vals)) nil)
+    ((and (null pnames) (null vals)) (cons env fuel)) ((or (null pnames) (null vals)) nil)
     (t
      (let ((f1 (xa-fev-val-ty-fuel (car vals) (car ptys) fuel)))
        (if (fx<= f1 0)
@@ -1275,8 +1213,7 @@
 ;; Bind wide helper arguments `vals` to `pnames` into persistent HAMT `m`, checking guards and charging fuel.
 (def- xa-fev-bind-hargs-map (pnames ptys vals m fuel)
   (cond
-    ((and (null pnames) (null vals)) (cons m fuel))
-    ((or (null pnames) (null vals)) nil)
+    ((and (null pnames) (null vals)) (cons m fuel)) ((or (null pnames) (null vals)) nil)
     (t
      (let ((f1 (xa-fev-val-ty-fuel (car vals) (car ptys) fuel)))
        (if (fx<= f1 0)
@@ -1302,9 +1239,7 @@
 ;; Fuel-charged `case` key match: returns `(list t matched-bool rem-fuel)` or `nil` on fuel exhaustion (NEVER silently returns miss!).
 (def- xa-fev-case-match (k v fuel)
   (cond
-    ((fx<= fuel 0) nil)
-    ((null k) (list t nil (fx- fuel 1)))
-    ((and (symbolp k) (or (eq k t) (equal (string-downcase (str k)) "else"))) (list t t (fx- fuel 1)))
+    ((fx<= fuel 0) nil) ((null k) (list t nil (fx- fuel 1))) ((and (symbolp k) (or (eq k t) (equal (string-downcase (str k)) "else"))) (list t t (fx- fuel 1)))
     ((pairp k) (let ((m (xa-fev-safe-member v k fuel))) (if (null m) nil (list t (not (null (nth 1 m))) (nth 2 m)))))
     (t (xa-fev-safe-equal (list (cons k v)) fuel))))
 
@@ -1314,8 +1249,7 @@
     (xa-fev-co nil fn-map fuel mem depth kstk)
     (let* ((cl (car cls)) (mr (xa-fev-case-match (car cl) v fuel)))
       (cond
-        ((null mr) nil)
-        ((nth 1 mr) (xa-fev-eval-seq (cdr cl) env fn-map (nth 2 mr) mem depth kstk))
+        ((null mr) nil) ((nth 1 mr) (xa-fev-eval-seq (cdr cl) env fn-map (nth 2 mr) mem depth kstk))
         (t (xa-fev-case-step v (cdr cls) env fn-map (nth 2 mr) mem depth kstk))))))
 
 ;; Step one `cond` clause list `cls` with O(1) statically-resolved `__xa_fev_else` dispatch and live continuation frame metering.
@@ -1325,17 +1259,14 @@
     (let ((ct (car (car cls)))
           (cb (cdr (car cls))))
       (cond
-        ((eq ct '__xa_fev_else) (xa-fev-eval-seq cb env fn-map fuel mem depth kstk))
-        ((fx<= mem 120) nil)
+        ((eq ct '__xa_fev_else) (xa-fev-eval-seq cb env fn-map fuel mem depth kstk)) ((fx<= mem 120) nil)
         (t
          (xa-fev-eval ct env fn-map fuel (fx- mem 120) depth (cons (list 1 cb (cdr cls) env) kstk)))))))
 
 ;; Evaluate a non-empty sequence of body expressions in tail position (only the last expression is in tail position).
 (def- xa-fev-eval-seq (xs env fn-map fuel mem depth kstk)
   (cond
-    ((null xs) (xa-fev-co nil fn-map fuel mem depth kstk))
-    ((null (cdr xs)) (xa-fev-eval (car xs) env fn-map fuel mem depth kstk))
-    ((fx<= mem 120) nil)
+    ((null xs) (xa-fev-co nil fn-map fuel mem depth kstk)) ((null (cdr xs)) (xa-fev-eval (car xs) env fn-map fuel mem depth kstk)) ((fx<= mem 120) nil)
     (t (xa-fev-eval (car xs) env fn-map fuel (fx- mem 120) depth (cons (list 4 (cdr xs) env) kstk)))))
 
 ;; Tail-recursive fuel- and memory-bounded CESK expression evaluator for pure Stage-0 macro bodies and helpers.
@@ -1375,15 +1306,11 @@
              ((eq hd 'cond) (xa-fev-cond-step args env fn-map f1 mem depth kstk))
              ((eq hd 'and)
               (cond
-                ((null args) (xa-fev-co t fn-map f1 mem depth kstk))
-                ((null (cdr args)) (xa-fev-eval (car args) env fn-map f1 mem depth kstk))
-                ((fx<= mem 120) nil)
+                ((null args) (xa-fev-co t fn-map f1 mem depth kstk)) ((null (cdr args)) (xa-fev-eval (car args) env fn-map f1 mem depth kstk)) ((fx<= mem 120) nil)
                 (t (xa-fev-eval (car args) env fn-map f1 (fx- mem 120) depth (cons (list 2 (cdr args) env) kstk)))))
              ((eq hd 'or)
               (cond
-                ((null args) (xa-fev-co nil fn-map f1 mem depth kstk))
-                ((null (cdr args)) (xa-fev-eval (car args) env fn-map f1 mem depth kstk))
-                ((fx<= mem 120) nil)
+                ((null args) (xa-fev-co nil fn-map f1 mem depth kstk)) ((null (cdr args)) (xa-fev-eval (car args) env fn-map f1 mem depth kstk)) ((fx<= mem 120) nil)
                 (t (xa-fev-eval (car args) env fn-map f1 (fx- mem 120) depth (cons (list 3 (cdr args) env) kstk)))))
              ((eq hd 'progn) (xa-fev-eval-seq args env fn-map f1 mem depth kstk))
              ((or (eq hd 'let) (eq hd 'let*))
@@ -1392,15 +1319,13 @@
                      (is-st (eq hd 'let*))
                      (fm (if is-st 216 240)))
                 (cond
-                  ((null bs) (xa-fev-eval-seq body env fn-map f1 mem depth kstk))
-                  ((fx<= mem fm) nil)
+                  ((null bs) (xa-fev-eval-seq body env fn-map f1 mem depth kstk)) ((fx<= mem fm) nil)
                   (t (xa-fev-eval (nth 1 (car bs)) env fn-map f1 (fx- mem fm) depth
                        (cons (list 5 (car (car bs)) (if is-st nil (cons 0 nil)) (cdr bs) body env env is-st) kstk))))))
              ((eq hd 'case)
               (if (fx<= mem 120) nil
                 (xa-fev-eval (car args) env fn-map f1 (fx- mem 120) depth (cons (list 6 (cdr args) env) kstk))))
-             ((null args) (xa-fev-apply-call hd nil fn-map f1 mem depth kstk))
-             ((fx<= mem 168) nil)
+             ((null args) (xa-fev-apply-call hd nil fn-map f1 mem depth kstk)) ((fx<= mem 168) nil)
              ((null (cdr args))
               (xa-fev-eval (car args) env fn-map f1 (fx- mem 168) depth (cons (cons 10 hd) kstk)))
              ((null (cddr args))
@@ -1417,15 +1342,13 @@
 ;; Bind unannotated lambda parameter list `pnames` to `vals` on captured alist `env`, returning `'bad` on arity mismatch.
 (def- xa-fev-bind-cargs (pnames vals env)
   (cond
-    ((and (null pnames) (null vals)) env)
-    ((or (null pnames) (null vals)) 'bad)
+    ((and (null pnames) (null vals)) env) ((or (null pnames) (null vals)) 'bad)
     (t (xa-fev-bind-cargs (cdr pnames) (cdr vals) (cons (cons (car pnames) (car vals)) env)))))
 
 ;; Bind wide lambda parameter list `pnames` to `vals` in persistent HAMT `m`, returning `'bad` on arity mismatch.
 (def- xa-fev-bind-cargs-map (pnames vals m)
   (cond
-    ((and (null pnames) (null vals)) m)
-    ((or (null pnames) (null vals)) 'bad)
+    ((and (null pnames) (null vals)) m) ((or (null pnames) (null vals)) 'bad)
     (t (xa-fev-bind-cargs-map (cdr pnames) (cdr vals) (put m (car pnames) (car vals))))))
 
 ;; Invoke evaluated closure `clo` on `vals` with tail-call frame reuse, O(1) wide-env HAMT promotion (`> 16` bindings),
@@ -1534,8 +1457,7 @@
 (def- xa-fev-next-arg ((fr vec) val fn-map fuel mem depth rem)
   (let ((hd (at fr 0)) (done (at fr 1)) (td (at fr 2)) (env (at fr 3)) (pb (at fr 4)))
     (cond
-      ((fx<= mem 48) nil)
-      ((null td) (xa-fev-apply-call hd (reverse (cons val done)) fn-map fuel (fx+ mem pb) depth rem))
+      ((fx<= mem 48) nil) ((null td) (xa-fev-apply-call hd (reverse (cons val done)) fn-map fuel (fx+ mem pb) depth rem))
       (t (xa-fev-eval (car td) env fn-map fuel (fx- mem 48) depth
            (cons (cons 7 (vec hd (cons val done) (cdr td) env (fx+ pb 48))) rem))))))
 
@@ -1594,8 +1516,7 @@
                 (will-m (and (not is-st) (or was-m (fx> (fx+ el cnt) 16))))
                 (bc (cond
                       (is-st (cond (was-m 664) (to-m (fx+ 664 (fx* el 256))) (t 72)))
-                      ((not will-m) 96)
-                      ((or (not (null td)) was-m) 712)
+                      ((not will-m) 96) ((or (not (null td)) was-m) 712)
                       (t (fx+ 712 (fx+ (fx* el 256) (fx* (fx- 16 el) 616)))))))
            (if (fx<= mem bc)
              nil
@@ -1620,8 +1541,7 @@
                  (let ((b (car td)))
                    (xa-fev-eval (nth 1 b) (if is-st nenv e5) fn-map fuel m1 depth
                      (cons (list 5 (car b) nd (cdr td) (nth 4 fr) e5 nenv is-st) rem))))))))
-        ((fx= k 6) (xa-fev-case-step val (nth 1 fr) (nth 2 fr) fn-map fuel (fx+ mem 120) depth rem))
-        ((fx= k 9) (xa-fev-co val fn-map fuel (fx+ mem (fx+ 72 (nth 1 fr))) depth rem))
+        ((fx= k 6) (xa-fev-case-step val (nth 1 fr) (nth 2 fr) fn-map fuel (fx+ mem 120) depth rem)) ((fx= k 9) (xa-fev-co val fn-map fuel (fx+ mem (fx+ 72 (nth 1 fr))) depth rem))
         (t
          (let ((f1 (xa-fev-val-ty-fuel val (nth 1 fr) fuel)))
            (if (fx<= f1 0) nil (xa-fev-co val fn-map f1 (fx+ mem (fx+ 120 (nth 3 fr))) (nth 2 fr) rem))))))))
@@ -1648,9 +1568,7 @@
 ;; `(list t val rem-fuel rem-mem)` or `nil`.
 (def- xa-fev-safe-nth (i xs fuel mem)
   (cond
-    ((or (fx<= fuel 0) (fx< i 0) (not (or (null xs) (pairp xs)))) nil)
-    ((null xs) (list t nil (fx- fuel 1) mem))
-    ((fx= i 0) (list t (car xs) (fx- fuel 1) mem))
+    ((or (fx<= fuel 0) (fx< i 0) (not (or (null xs) (pairp xs)))) nil) ((null xs) (list t nil (fx- fuel 1) mem)) ((fx= i 0) (list t (car xs) (fx- fuel 1) mem))
     (t (xa-fev-safe-nth (fx- i 1) (cdr xs) (fx- fuel 1) mem))))
 
 ;; Untyped tail-recursive reverse-list concatenation for `xa-fev-safe-append-loop` so non-list final `acc` values
@@ -1689,17 +1607,14 @@
 ;; Fuel-bounded structural equality over `(a . b)` pairs on `stk` (short-circuiting on `eq` and charging string/BigInt length), returning `(list t bool rem-fuel)` or `nil`.
 (def- xa-fev-safe-equal (stk fuel)
   (cond
-    ((fx<= fuel 0) nil)
-    ((null stk) (list t t fuel))
+    ((fx<= fuel 0) nil) ((null stk) (list t t fuel))
     (t
      (let* ((a (car (car stk)))
             (b (cdr (car stk)))
             (rem (cdr stk))
             (f1 (fx- fuel 1)))
        (cond
-         ((or (xa-fev-clo-p a) (xa-fev-clo-p b)) nil)
-         ((or (mapp a) (mapp b)) (if (and (mapp a) (mapp b)) nil (list t nil f1)))
-         ((eq a b) (xa-fev-safe-equal rem f1))
+         ((or (xa-fev-clo-p a) (xa-fev-clo-p b)) nil) ((or (mapp a) (mapp b)) (if (and (mapp a) (mapp b)) nil (list t nil f1))) ((eq a b) (xa-fev-safe-equal rem f1))
          ((and (pairp a) (pairp b))
           (xa-fev-safe-equal (cons (cons (car a) (car b)) (cons (cons (cdr a) (cdr b)) rem)) f1))
          ((or (pairp a) (pairp b) (vecp a) (vecp b)) (if (and (vecp a) (vecp b)) nil (list t nil f1)))
@@ -1708,8 +1623,7 @@
             (list t nil f1)
             (let ((f2 (fx- f1 (fxshr (len a) 4))))
               (cond
-                ((fx<= f2 0) nil)
-                ((equal a b) (xa-fev-safe-equal rem f2))
+                ((fx<= f2 0) nil) ((equal a b) (xa-fev-safe-equal rem f2))
                 (t (list t nil f2))))))
          ((and (numberp a) (numberp b) (not (f64p a)) (not (f64p b)) (or (not (xa-fev-fixp a)) (not (xa-fev-fixp b))))
           (if (not (and (xa-fev-int1024-p a) (xa-fev-int1024-p b)))
@@ -1718,8 +1632,7 @@
                    (nb (xa-fev-limbs32 b))
                    (f2 (fx- f1 (if (fx>= na nb) na nb))))
               (cond
-                ((fx<= f2 0) nil)
-                ((equal a b) (xa-fev-safe-equal rem f2))
+                ((fx<= f2 0) nil) ((equal a b) (xa-fev-safe-equal rem f2))
                 (t (list t nil f2))))))
          ((equal a b) (xa-fev-safe-equal rem f1))
          (t (list t nil f1)))))))
@@ -1729,14 +1642,12 @@
 ;; before calling `format-sexp`; returns `#(rem-nodes rem-bytes rem-work)` or `nil`.
 (def- xa-fev-tree-ok (stk (lim i64) (brem i64) (frem i64))
   (cond
-    ((or (fx<= lim 0) (fx<= brem 0) (fx<= frem 0)) nil)
-    ((null stk) (vec lim brem frem))
+    ((or (fx<= lim 0) (fx<= brem 0) (fx<= frem 0)) nil) ((null stk) (vec lim brem frem))
     (t
      (let ((x (car stk))
            (rem (cdr stk)))
        (cond
-         ((pairp x) (xa-fev-tree-ok (cons (car x) (cons (cdr x) rem)) (fx- lim 1) (fx- brem 4) (fx- frem 2)))
-         ((or (vecp x) (mapp x)) nil)
+         ((pairp x) (xa-fev-tree-ok (cons (car x) (cons (cdr x) rem)) (fx- lim 1) (fx- brem 4) (fx- frem 2))) ((or (vecp x) (mapp x)) nil)
          ((stringp x)
           (let ((lx (len x)))
             (xa-fev-tree-ok rem (fx- lim 1) (fx- brem (fx+ (fx* lx 4) 4)) (fx- frem (fx+ lx 4)))))
@@ -1786,27 +1697,21 @@
 ;; Safe `member` using fuel-bounded equality over a proper list; returns `(list t sublist-or-nil rem-fuel)` or `nil`.
 (def- xa-fev-safe-member (x xs fuel)
   (cond
-    ((fx<= fuel 0) nil)
-    ((null xs) (list t nil fuel))
-    ((not (pairp xs)) nil)
+    ((fx<= fuel 0) nil) ((null xs) (list t nil fuel)) ((not (pairp xs)) nil)
     (t
      (let ((eqr (xa-fev-safe-equal (list (cons x (car xs))) fuel)))
        (cond
-         ((null eqr) nil)
-         ((nth 1 eqr) (list t xs (nth 2 eqr)))
+         ((null eqr) nil) ((nth 1 eqr) (list t xs (nth 2 eqr)))
          (t (xa-fev-safe-member x (cdr xs) (nth 2 eqr))))))))
 
 ;; Safe `assoc` using fuel-bounded equality over an alist of pairs; returns `(list t pair-or-nil rem-fuel rem-mem)` or `nil`.
 (def- xa-fev-safe-assoc (k xs fuel mem)
   (cond
-    ((fx<= fuel 0) nil)
-    ((null xs) (list t nil fuel mem))
-    ((or (not (pairp xs)) (not (pairp (car xs)))) nil)
+    ((fx<= fuel 0) nil) ((null xs) (list t nil fuel mem)) ((or (not (pairp xs)) (not (pairp (car xs)))) nil)
     (t
      (let ((eqr (xa-fev-safe-equal (list (cons k (car (car xs)))) fuel)))
        (cond
-         ((null eqr) nil)
-         ((nth 1 eqr) (list t (car xs) (nth 2 eqr) mem))
+         ((null eqr) nil) ((nth 1 eqr) (list t (car xs) (nth 2 eqr) mem))
          (t (xa-fev-safe-assoc k (cdr xs) (nth 2 eqr) mem)))))))
 
 ;; Drop `n` leading pairs from `xs` for `__xam_drop`.
@@ -1877,13 +1782,11 @@
 ;; Variadic exact-integer sum loop for `+` with 2+ arguments (bounded 1025-bit BigInt safe); returns `(list t sum fuel mem)` or `nil`.
 (def- xa-fev-sum-loop (xs acc fuel mem)
   (cond
-    ((null xs) (list t acc fuel mem))
-    ((not (xa-fev-int1024-p (car xs))) nil)
+    ((null xs) (list t acc fuel mem)) ((not (xa-fev-int1024-p (car xs))) nil)
     ((and (xa-fev-fixp acc) (xa-fev-fixp (car xs)))
      (let ((r (+ acc (car xs))))
        (cond
-         ((xa-fixnum-fits r) (xa-fev-sum-loop (cdr xs) r fuel mem))
-         ((and (fx> fuel 8) (fx> mem 128)) (xa-fev-sum-loop (cdr xs) r (fx- fuel 8) (fx- mem 128)))
+         ((xa-fixnum-fits r) (xa-fev-sum-loop (cdr xs) r fuel mem)) ((and (fx> fuel 8) (fx> mem 128)) (xa-fev-sum-loop (cdr xs) r (fx- fuel 8) (fx- mem 128)))
          (t nil))))
     (t
      (let ((sr (xa-fev-bi-addsub-big acc (car xs) nil fuel mem)))
@@ -1892,8 +1795,7 @@
 ;; Variadic exact-integer product loop for `*` with 2+ arguments (fast fixnum path + limb-metered BigInt path).
 (def- xa-fev-mul-loop (xs acc fuel mem)
   (cond
-    ((null xs) (list t acc fuel mem))
-    ((not (xa-fev-int1024-p (car xs))) nil)
+    ((null xs) (list t acc fuel mem)) ((not (xa-fev-int1024-p (car xs))) nil)
     (t
      (let ((b (car xs)))
        (cond
@@ -1907,55 +1809,39 @@
 ;; Safe fixnum, bitwise, and limb-metered exact-integer arithmetic & comparisons; returns `(list t val fuel mem)` or `nil`.
 (def- xa-fev-bi-num (hn args fuel mem)
   (cond
-    ((and (equal hn "+") (pairp args) (pairp (cdr args))) (xa-fev-sum-loop args 0 fuel mem))
-    ((and (equal hn "*") (pairp args) (pairp (cdr args))) (xa-fev-mul-loop args 1 fuel mem))
+    ((and (equal hn "+") (pairp args) (pairp (cdr args))) (xa-fev-sum-loop args 0 fuel mem)) ((and (equal hn "*") (pairp args) (pairp (cdr args))) (xa-fev-mul-loop args 1 fuel mem))
     ((and (pairp args) (pairp (cdr args)) (null (cdr (cdr args))))
      (let ((a (car args))
            (b (nth 1 args)))
        (cond
          ((and (xa-fev-fixp a) (xa-fev-fixp b))
           (cond
-            ((equal hn "fx+") (let ((r (+ a b))) (if (xa-fixnum-fits r) (list t r fuel mem) nil)))
-            ((equal hn "fx-") (let ((r (- a b))) (if (xa-fixnum-fits r) (list t r fuel mem) nil)))
+            ((equal hn "fx+") (let ((r (+ a b))) (if (xa-fixnum-fits r) (list t r fuel mem) nil))) ((equal hn "fx-") (let ((r (- a b))) (if (xa-fixnum-fits r) (list t r fuel mem) nil)))
             ((equal hn "-")
              (let ((r (- a b)))
                (cond
-                 ((xa-fixnum-fits r) (list t r fuel mem))
-                 ((and (fx> fuel 8) (fx> mem 128)) (list t r (fx- fuel 8) (fx- mem 128)))
+                 ((xa-fixnum-fits r) (list t r fuel mem)) ((and (fx> fuel 8) (fx> mem 128)) (list t r (fx- fuel 8) (fx- mem 128)))
                  (t nil))))
             ((equal hn "fx*")
              (if (and (fx>= a -100000000) (fx<= a 100000000) (fx>= b -100000000) (fx<= b 100000000))
                (list t (fx* a b) fuel mem) nil))
-            ((equal hn "fxand") (list t (fxand a b) fuel mem))
-            ((equal hn "fxor") (list t (fxor a b) fuel mem))
-            ((equal hn "fxxor") (list t (fxxor a b) fuel mem))
-            ((equal hn "fxshl") (if (and (fx>= b 0) (fx<= b 60)) (list t (fxshl a b) fuel mem) nil))
-            ((equal hn "fxshr") (if (and (fx>= b 0) (fx<= b 60)) (list t (fxshr a b) fuel mem) nil))
-            ((equal hn "fx/") (if (fx= b 0) nil (list t (fx/ a b) fuel mem)))
-            ((equal hn "/") (xa-fev-bi-divmod a b nil fuel mem))
-            ((or (equal hn "fxmod") (equal hn "mod")) (xa-fev-bi-divmod a b t fuel mem))
-            ((or (equal hn "fx=") (equal hn "=")) (list t (fx= a b) fuel mem))
-            ((or (equal hn "fx<") (equal hn "<")) (list t (fx< a b) fuel mem))
-            ((or (equal hn "fx>") (equal hn ">")) (list t (fx> a b) fuel mem))
-            ((or (equal hn "fx<=") (equal hn "<=")) (list t (fx<= a b) fuel mem))
-            ((or (equal hn "fx>=") (equal hn ">=")) (list t (fx>= a b) fuel mem))
+            ((equal hn "fxand") (list t (fxand a b) fuel mem)) ((equal hn "fxor") (list t (fxor a b) fuel mem)) ((equal hn "fxxor") (list t (fxxor a b) fuel mem))
+            ((equal hn "fxshl") (if (and (fx>= b 0) (fx<= b 60)) (list t (fxshl a b) fuel mem) nil)) ((equal hn "fxshr") (if (and (fx>= b 0) (fx<= b 60)) (list t (fxshr a b) fuel mem) nil))
+            ((equal hn "fx/") (if (fx= b 0) nil (list t (fx/ a b) fuel mem))) ((equal hn "/") (xa-fev-bi-divmod a b nil fuel mem))
+            ((or (equal hn "fxmod") (equal hn "mod")) (xa-fev-bi-divmod a b t fuel mem)) ((or (equal hn "fx=") (equal hn "=")) (list t (fx= a b) fuel mem))
+            ((or (equal hn "fx<") (equal hn "<")) (list t (fx< a b) fuel mem)) ((or (equal hn "fx>") (equal hn ">")) (list t (fx> a b) fuel mem))
+            ((or (equal hn "fx<=") (equal hn "<=")) (list t (fx<= a b) fuel mem)) ((or (equal hn "fx>=") (equal hn ">=")) (list t (fx>= a b) fuel mem))
             (t nil)))
          ((and (xa-fev-int1024-p a) (xa-fev-int1024-p b))
           (cond
-            ((equal hn "-") (xa-fev-bi-addsub-big a b t fuel mem))
-            ((equal hn "/") (xa-fev-bi-divmod a b nil fuel mem))
-            ((equal hn "mod") (xa-fev-bi-divmod a b t fuel mem))
+            ((equal hn "-") (xa-fev-bi-addsub-big a b t fuel mem)) ((equal hn "/") (xa-fev-bi-divmod a b nil fuel mem)) ((equal hn "mod") (xa-fev-bi-divmod a b t fuel mem))
             (t
              (let* ((na (xa-fev-limbs32 a))
                     (nb (xa-fev-limbs32 b))
                     (nl (if (fx>= na nb) na nb))
                     (f1 (fx- fuel (fx+ 2 nl))))
                (cond
-                 ((fx<= f1 0) nil)
-                 ((equal hn "=") (list t (= a b) f1 mem))
-                 ((equal hn "<") (list t (< a b) f1 mem))
-                 ((equal hn ">") (list t (> a b) f1 mem))
-                 ((equal hn "<=") (list t (<= a b) f1 mem))
+                 ((fx<= f1 0) nil) ((equal hn "=") (list t (= a b) f1 mem)) ((equal hn "<") (list t (< a b) f1 mem)) ((equal hn ">") (list t (> a b) f1 mem)) ((equal hn "<=") (list t (<= a b) f1 mem))
                  ((equal hn ">=") (list t (>= a b) f1 mem))
                  (t nil))))))
          (t nil))))
@@ -1979,8 +1865,7 @@
 ;; Validate a proper list of strings for `bytes-concat` while charging fuel and summing byte lengths.
 (def- xa-fev-safe-bcat-scan (xs tot fuel mem)
   (cond
-    ((or (fx<= fuel 0) (fx<= mem 0)) nil)
-    ((null xs) (cons tot fuel))
+    ((or (fx<= fuel 0) (fx<= mem 0)) nil) ((null xs) (cons tot fuel))
     ((and (pairp xs) (stringp (car xs)))
      (let ((nt (fx+ tot (len (car xs)))))
        (if (fx<= (fx- mem (fx+ nt 32)) 0) nil (xa-fev-safe-bcat-scan (cdr xs) nt (fx- fuel 1) mem))))
@@ -2118,8 +2003,7 @@
      (if (fx= n 1)
        (let ((a (car args)))
          (cond
-           ((stringp a) (list t (len a) fuel mem))
-           ((and (equal hn "len") (mapp a)) (list t (map-len a) fuel mem))
+           ((stringp a) (list t (len a) fuel mem)) ((and (equal hn "len") (mapp a)) (list t (map-len a) fuel mem))
            ((and (not (equal hn "string-length")) (vecp a) (not (xa-fev-clo-p a))) (list t (vec-len a) fuel mem))
            ((and (not (equal hn "string-length")) (or (null a) (pairp a)))
             (let ((pl (xa-fev-plen-lim a 0 fuel))) (if (fx>= pl 0) (list t pl (fx- fuel (fx+ pl 1)) mem) nil)))
@@ -2185,8 +2069,7 @@
 ;; f64s, closures, vectors, and maps so rehash-on-del or colliding-key workloads fall back to JIT sandbox.
 (def- xa-fev-key-ok (k (fuel i64)) -> i64
   (cond
-    ((fx<= fuel 2) -1)
-    ((or (null k) (symbolp k) (xa-fev-fixp k)) (fx- fuel 1))
+    ((fx<= fuel 2) -1) ((or (null k) (symbolp k) (xa-fev-fixp k)) (fx- fuel 1))
     ((and (stringp k) (fx<= (len k) 256))
      (let ((f1 (fx- fuel (fx+ 1 (fxshr (len k) 4)))))
        (if (fx<= f1 0) -1 f1)))
@@ -2203,8 +2086,7 @@
 ;; `put`/`map-put`, `del`/`map-del`), falling back cleanly on non-map targets, unsafe keys, or budget exhaustion.
 (def- xa-fev-bi-map (hn args n fuel mem)
   (cond
-    ((equal hn "make-map") (if (fx= n 0) (list t (make-map) fuel mem) nil))
-    ((equal hn "mapp") (if (fx= n 1) (list t (mapp (car args)) fuel mem) nil))
+    ((equal hn "make-map") (if (fx= n 0) (list t (make-map) fuel mem) nil)) ((equal hn "mapp") (if (fx= n 1) (list t (mapp (car args)) fuel mem) nil))
     ((equal hn "map-len") (if (and (fx= n 1) (mapp (car args))) (list t (map-len (car args)) fuel mem) nil))
     ((or (equal hn "has") (equal hn "map-has") (equal hn "get") (equal hn "map-get") (equal hn "del") (equal hn "map-del"))
      (if (and (fx= n 2) (mapp (car args)))
@@ -2419,27 +2301,22 @@
           ((equal hn "cadr") (if (and (fx= n 1) (pairp (car args)) (pairp (cdr (car args)))) (list t (car (cdr (car args))) f1 mem) nil))
           ((equal hn "cdar") (if (and (fx= n 1) (pairp (car args)) (pairp (car (car args)))) (list t (cdr (car (car args))) f1 mem) nil))
           ((equal hn "cddr") (if (and (fx= n 1) (pairp (car args)) (pairp (cdr (car args)))) (list t (cdr (cdr (car args))) f1 mem) nil))
-          ((equal hn "list") (let ((m1 (fx- mem (fx* n 32)))) (if (fx<= m1 0) nil (list t args f1 m1))))
-          ((equal hn "append") (xa-fev-safe-append-loop args nil f1 mem))
+          ((equal hn "list") (let ((m1 (fx- mem (fx* n 32)))) (if (fx<= m1 0) nil (list t args f1 m1)))) ((equal hn "append") (xa-fev-safe-append-loop args nil f1 mem))
           ((equal hn "reverse")
            (if (fx= n 1)
              (let ((pl (xa-fev-plen-lim (car args) 0 f1)))
                (if (fx< pl 0) nil (let ((m1 (fx- mem (fx* pl 32)))) (if (fx<= m1 0) nil (list t (reverse (car args)) (fx- f1 (fx+ pl 1)) m1)))))
              nil))
           ((equal hn "nth") (if (and (fx= n 2) (xa-fev-fixp (car args))) (xa-fev-safe-nth (car args) (nth 1 args) f1 mem) nil))
-          ((or (equal hn "null") (equal hn "not")) (if (fx= n 1) (list t (null (car args)) f1 mem) nil))
-          ((equal hn "pairp") (if (fx= n 1) (list t (pairp (car args)) f1 mem) nil))
-          ((equal hn "symbolp") (if (fx= n 1) (list t (symbolp (car args)) f1 mem) nil))
-          ((equal hn "stringp") (if (fx= n 1) (list t (stringp (car args)) f1 mem) nil))
-          ((equal hn "numberp") (if (fx= n 1) (list t (numberp (car args)) f1 mem) nil))
-          ((equal hn "f64p") (if (fx= n 1) (list t (f64p (car args)) f1 mem) nil))
+          ((or (equal hn "null") (equal hn "not")) (if (fx= n 1) (list t (null (car args)) f1 mem) nil)) ((equal hn "pairp") (if (fx= n 1) (list t (pairp (car args)) f1 mem) nil))
+          ((equal hn "symbolp") (if (fx= n 1) (list t (symbolp (car args)) f1 mem) nil)) ((equal hn "stringp") (if (fx= n 1) (list t (stringp (car args)) f1 mem) nil))
+          ((equal hn "numberp") (if (fx= n 1) (list t (numberp (car args)) f1 mem) nil)) ((equal hn "f64p") (if (fx= n 1) (list t (f64p (car args)) f1 mem) nil))
           ((equal hn "vecp") (if (and (fx= n 1) (not (xa-fev-clo-p (car args)))) (list t (vecp (car args)) f1 mem) nil))
           ((equal hn "eq")
            (if (fx= n 2)
              (let ((a (car args)) (b (nth 1 args)))
                (cond
-                 ((or (xa-fev-clo-p a) (xa-fev-clo-p b)) nil)
-                 ((eq a b) (list t t f1 mem))
+                 ((or (xa-fev-clo-p a) (xa-fev-clo-p b)) nil) ((eq a b) (list t t f1 mem))
                  ((or (and (stringp a) (stringp b)) (and (f64p a) (f64p b))
                       (and (mapp a) (mapp b))
                       (and (numberp a) (numberp b) (not (xa-fev-fixp a)) (not (xa-fev-fixp b))))
@@ -2522,8 +2399,7 @@
 (def xa-umac-fw-pat (p lex ctx st kstk)
   (let* ((hd (if (pairp p) (car p) nil)) (hs (if (and (pairp p) (symbolp hd)) (str hd) "")) (hn (string-downcase hs)))
     (cond
-      ((or (null (pairp p)) (equal hn "quote") (equal hs "__xa_vec_lit")) (xa-umac-fw-co p ctx st kstk))
-      ((equal hn "record") (xa-umac-fw-pat-items (cdr p) (list hd) t lex ctx st kstk))
+      ((or (null (pairp p)) (equal hn "quote") (equal hs "__xa_vec_lit")) (xa-umac-fw-co p ctx st kstk)) ((equal hn "record") (xa-umac-fw-pat-items (cdr p) (list hd) t lex ctx st kstk))
       ((and (equal hs ":") (fx= (xa-ffi-list-len-loop p 0) 3))
        (xa-umac-fw-pat (nth 1 p) lex ctx st (xa-cl3 22 (list hd) (cdr (cdr p)) kstk)))
       (t (xa-umac-fw-pat-items p nil nil lex ctx st kstk)))))
@@ -2538,8 +2414,7 @@
       (cond
         ((null rec) (xa-umac-fw-pat it lex ctx st k2))
         ((fx= n 4) (xa-umac-fw-ev (nth 3 it) lex 0 ctx st (xa-cl3 22 (list (nth 2 it) (nth 1 it) (car it)) nil k2)))
-        ((fx= n 3) (xa-umac-fw-pat (nth 2 it) lex ctx st (xa-cl3 22 (list (nth 1 it) (car it)) nil k2)))
-        ((fx= n 2) (xa-umac-fw-pat (nth 1 it) lex ctx st (xa-cl3 22 (list (car it)) nil k2)))
+        ((fx= n 3) (xa-umac-fw-pat (nth 2 it) lex ctx st (xa-cl3 22 (list (nth 1 it) (car it)) nil k2))) ((fx= n 2) (xa-umac-fw-pat (nth 1 it) lex ctx st (xa-cl3 22 (list (car it)) nil k2)))
         (t (xa-umac-fw-pat-items (cdr xs) (cons it acc) rec lex ctx st kstk))))))
 
 ;; Resume continuation `fr` of kind `k` >= 18 with expanded value `val`.

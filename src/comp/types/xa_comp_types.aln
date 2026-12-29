@@ -12,11 +12,7 @@
 ;; Lattice join of two gradual types: ignores unreachable `"__err__"` branches and widens mismatches to `0` (`any`).
 (def- xa-typ-join2 (acc val)
   (cond
-    ((equal val "__err__") acc)
-    ((equal val 0) 0)
-    ((null acc) val)
-    ((equal acc val) acc)
-    ((or (and (equal acc 1) (equal val "i64b")) (and (equal acc "i64b") (equal val 1))) 1)
+    ((equal val "__err__") acc) ((equal val 0) 0) ((null acc) val) ((equal acc val) acc) ((or (and (equal acc 1) (equal val "i64b")) (and (equal acc "i64b") (equal val 1))) 1)
     ((or (and (equal acc "i64b") (equal val "int")) (and (equal acc "int") (equal val "i64b"))) "int")
     (t 0)))
 
@@ -30,9 +26,7 @@
 ;; reaches an `i64`, `int` or `f64` slot unchecked.
 (def- xa-typ-num-res-mono (a b)
   (cond
-    ((and (equal a "f64") (equal b "f64")) "f64")
-    ((null (and (xa-typ-num-base-mono-p a) (xa-typ-num-base-mono-p b))) 0)
-    ((and (null (xa-str-in a "int" "num")) (null (xa-str-in b "int" "num"))) 0)
+    ((and (equal a "f64") (equal b "f64")) "f64") ((null (and (xa-typ-num-base-mono-p a) (xa-typ-num-base-mono-p b))) 0) ((and (null (xa-str-in a "int" "num")) (null (xa-str-in b "int" "num"))) 0)
     ((and (or (equal a 1) (equal a "i64b") (equal a "int")) (or (equal b 1) (equal b "i64b") (equal b "int"))) "int")
     (t "num")))
 ;; Mono descriptor of an integer literal in Pass A: a 61-bit fixnum is `i64` (`1`); a BigInt inside the signed
@@ -40,31 +34,22 @@
 ;; `(? i64)` narrowing, strict-mode non-numeric rejections, and nominal newtype isolation; anything wider is `int`.
 (def- xa-typ-int-lit-type (x)
   (cond
-    ((xa-fixnum-fits x) 1)
-    ((and (>= x -9223372036854775808) (<= x 9223372036854775807)) 0)
+    ((xa-fixnum-fits x) 1) ((and (>= x -9223372036854775808) (<= x 9223372036854775807)) 0)
     (t "int")))
 
 ;; Mono-pass type of a `quote` literal: `nil`/`t`/`f64`/number/string/symbol/vec map to their scalar type, a pair
 ;; literal is `"pair"` (or `"vec"` when it is a `__xa_vec_lit` wrapper), and anything unexpected stays gradual (`0`).
 (def- xa-typ-quote-type (qv)
   (cond
-    ((null qv) 0)
-    ((eq qv t) "bool")
-    ((f64p qv) "f64")
-    ((numberp qv) (xa-typ-int-lit-type qv))
-    ((stringp qv) "str")
-    ((symbolp qv) (xa-sym-mk (str qv)))
-    ((pairp qv) (if (and (symbolp (car qv)) (equal (str (car qv)) "__xa_vec_lit")) "vec" "pair"))
-    ((vecp qv) "vec")
+    ((null qv) 0) ((eq qv t) "bool") ((f64p qv) "f64") ((numberp qv) (xa-typ-int-lit-type qv)) ((stringp qv) "str") ((symbolp qv) (xa-sym-mk (str qv)))
+    ((pairp qv) (if (and (symbolp (car qv)) (equal (str (car qv)) "__xa_vec_lit")) "vec" "pair")) ((vecp qv) "vec")
     (t 0)))
 
 ;; Names the scalar type a 1-argument numeric predicate proves about its argument, or `nil` for every other
 ;; builtin: `f64p` proves `f64`, `integerp` proves the exact `int`, and `fixnump` proves the 61-bit `i64`.
 (def xa-typ-scalar-pred-target (name)
   (cond
-    ((equal name "f64p") "f64")
-    ((equal name "integerp") "int")
-    ((equal name "fixnump") "i64")
+    ((equal name "f64p") "f64") ((equal name "integerp") "int") ((equal name "fixnump") "i64")
     (t nil)))
 
 ;; Collects `(local . proved-scalar-type)` facts from unshadowed `f64p` / `integerp` / `fixnump` calls along a test
@@ -119,8 +104,7 @@
 ;; its erased base (`xa-typ-pred-refine-nt`).
 (def xa-typ-pred-refine-one (tp tgt)
   (cond
-    ((or (xa-sym-lit-p tgt) (and (pairp tgt) (eq (car tgt) 'sym-not))) (xa-sym-mono-refine tp tgt))
-    ((xa-nt-code-p tp) (xa-typ-pred-refine-nt tp tgt))
+    ((or (xa-sym-lit-p tgt) (and (pairp tgt) (eq (car tgt) 'sym-not))) (xa-sym-mono-refine tp tgt)) ((xa-nt-code-p tp) (xa-typ-pred-refine-nt tp tgt))
     ((and (xa-typ-is-opt-p tp) (xa-nt-code-p (xa-typ-opt-inner tp))) (xa-typ-pred-refine-nt (xa-typ-opt-inner tp) tgt))
     ((equal tgt "f64")
      (if (or (equal tp 1)
@@ -129,17 +113,11 @@
        "f64"))
     ((equal tgt "int")
      (cond
-       ((or (equal tp 1) (equal tp "opt:i64")) 1)
-       ((or (null tp) (equal tp 0)) "int")
-       ((null (stringp tp)) "int")
-       ((xa-str-in tp "int" "num" "opt:int" "opt:num" "any" "__err__") "int")
+       ((or (equal tp 1) (equal tp "opt:i64")) 1) ((or (null tp) (equal tp 0)) "int") ((null (stringp tp)) "int") ((xa-str-in tp "int" "num" "opt:int" "opt:num" "any" "__err__") "int")
        (t 'dead)))
     (t
      (cond
-       ((or (equal tp 1) (equal tp "opt:i64")) 1)
-       ((or (null tp) (equal tp 0)) 1)
-       ((null (stringp tp)) 1)
-       ((xa-str-in tp "int" "num" "opt:int" "opt:num" "any" "__err__") 1)
+       ((or (equal tp 1) (equal tp "opt:i64")) 1) ((or (null tp) (equal tp 0)) 1) ((null (stringp tp)) 1) ((xa-str-in tp "int" "num" "opt:int" "opt:num" "any" "__err__") 1)
        (t 'dead)))))
 
 ;; Refined mono descriptor of a newtype local (nominal code `c`, a nullable one without its `opt:`) once a scalar
@@ -150,8 +128,7 @@
 (def- xa-typ-pred-refine-nt (c tgt)
   (let ((cls (xa-nt-code-cls c)))
     (cond
-      ((equal cls "o") c)
-      ((equal tgt "f64") (if (equal cls "f") c 'dead))
+      ((equal cls "o") c) ((equal tgt "f64") (if (equal cls "f") c 'dead))
       (t (if (equal cls "i") c 'dead)))))
 
 ;; Refines immutable locals through `(local . proved-type)` and `'non-nil` facts and returns nil when one of them makes
@@ -216,8 +193,7 @@
 ;; A test without facts keeps the input environment, unlike an impossible branch which returns nil.
 (def- xa-typ-f64-test-env (test truth env state)
   (cond
-    ((not (xa-typ-fact-test-p test truth)) (cons t env))
-    ((and (null truth) (xa-typ-struct-match-always-true-p test env state)) nil)
+    ((not (xa-typ-fact-test-p test truth)) (cons t env)) ((and (null truth) (xa-typ-struct-match-always-true-p test env state)) nil)
     (t (xa-typ-f64-refine (xa-typ-f64-test-vars (list (cons test truth)) env (nth 5 state) (nth 3 state) nil) env))))
 
 ;; Looks up a variable's gradual type in the local type environment, defaulting to `0` (`any`).
@@ -226,8 +202,7 @@
 ;; Binds formal parameters to their declared gradual types in the local type environment (shadowing extras to `0`).
 (def xa-typ-env-bind-params (params ptypes env)
   (cond
-    ((null params) env)
-    ((null ptypes) (xa-typ-env-shadow params env))
+    ((null params) env) ((null ptypes) (xa-typ-env-shadow params env))
     (t
      (xa-typ-env-bind-params
        (cdr params)
@@ -247,8 +222,7 @@
                 ((equal tgt "f64") (xa-gtyp-f64p-kind (xa-sb-get-val vn (car env)) subst))
                 (t 'keep))))
       (cond
-        ((eq k 'dead) nil)
-        ((eq k 'f64) (xa-gtyp-f64-refine (cdr vars) (xa-gtyp-env-put vn "f64" env) subst))
+        ((eq k 'dead) nil) ((eq k 'f64) (xa-gtyp-f64-refine (cdr vars) (xa-gtyp-env-put vn "f64" env) subst))
         (t (xa-gtyp-f64-refine (cdr vars) env subst))))))
 
 ;; Tests whether a `match`-generated boxed or raw struct predicate is statically guaranteed true because `v` already holds non-nullable `struct:<name>`.
@@ -267,8 +241,7 @@
 ;; unreachable `else` branches of `match`-generated struct checks when the scrutinee already has that struct type.
 (def xa-gtyp-f64-test-env (test truth env state subst)
   (cond
-    ((not (xa-typ-fact-test-p test truth)) (cons t env))
-    ((and (null truth) (xa-gtyp-struct-match-always-true-p test env state subst)) nil)
+    ((not (xa-typ-fact-test-p test truth)) (cons t env)) ((and (null truth) (xa-gtyp-struct-match-always-true-p test env state subst)) nil)
     (t (xa-gtyp-f64-refine (xa-typ-f64-test-vars (list (cons test truth)) (car env) (vec-ref state 1) (vec-ref state 4) nil)
          env subst))))
 
@@ -311,8 +284,7 @@
 ;; `else`/`otherwise` unless bound as a local or a module function (the `xa-air-l-kw-free-p` rule).
 (def xa-typ-cond-catch-all-p (test lex funs)
   (cond
-    ((or (null test) (null (symbolp test))) nil)
-    ((equal test 't) (null (xa-avl-get "t" lex)))
+    ((or (null test) (null (symbolp test))) nil) ((equal test 't) (null (xa-avl-get "t" lex)))
     (t
      (let ((nm (str test)))
        (and (or (equal nm "else") (equal nm "otherwise"))
@@ -323,10 +295,7 @@
 ;; vector, `vec`, `pvec`, `map`, `pair`, function, future, tuple or struct/ADT); `any`, `bool`, `list` and `opt:*` may.
 (def- xa-typ-never-nil-p (tp)
   (cond
-    ((equal tp 1) t)
-    ((xa-norm-or-desc-p tp) (xa-typ-never-nil-all-p (cdr tp)))
-    ((null (stringp tp)) nil)
-    ((or (xa-typ-is-struct-p tp) (xa-typ-is-tup-p tp) (xa-typ-is-vecn-p tp) (xa-sym-lit-p tp)) t)
+    ((equal tp 1) t) ((xa-norm-or-desc-p tp) (xa-typ-never-nil-all-p (cdr tp))) ((null (stringp tp)) nil) ((or (xa-typ-is-struct-p tp) (xa-typ-is-tup-p tp) (xa-typ-is-vecn-p tp) (xa-sym-lit-p tp)) t)
     (t
      (xa-str-in tp "f64" "str" "sym" "slice" "strbuf" "ext-bytes" "mut-bytes" "pid" "vec" "pvec" "map" "pair" "fn" "future"
        "i64-vec" "f64-vec" "f32-vec" "i32-vec" "u8-vec"))))
@@ -407,8 +376,7 @@
                     (israwi64 (and (null israwf64) (null isgen) (xa-typ-all-i64-fields-p ftypes)))
                     (repok
                       (cond
-                        ((equal hn "vec") (and (null israwf64) (null israwi64)))
-                        ((equal hn "__xa_raw_f64_struct") israwf64)
+                        ((equal hn "vec") (and (null israwf64) (null israwi64))) ((equal hn "__xa_raw_f64_struct") israwf64)
                         (t israwi64))))
                (if repok (list st ftypes) nil))
              nil)))
@@ -469,8 +437,7 @@
     nil
     (let ((hit (xa-sb-get-val sname stypes)))
       (cond
-        ((not (null hit)) hit)
-        ((and (>= (len sname) 7) (equal (sub sname 0 7) "struct:")) nil)
+        ((not (null hit)) hit) ((and (>= (len sname) 7) (equal (sub sname 0 7) "struct:")) nil)
         (t (xa-sb-get-val (cat "struct:" (string-downcase sname)) stypes))))))
 
 ;; Infers the result type of `vec-set`/`put` on a struct: preserves `"struct:<name>"` only if the updated
@@ -479,8 +446,7 @@
   (let* ((rec (xa-typ-stypes-rec val (nth 2 state)))
          (_seal (if (null rec) t (xa-ref-vecset-seal hn (xa-ref-type-nm val)))))
     (cond
-      ((null rec) (xa-typ-cont val rem state))
-      ((< (car rec) 0) (xa-typ-cont "vec" rem state))
+      ((null rec) (xa-typ-cont val rem state)) ((< (car rec) 0) (xa-typ-cont "vec" rem state))
       (t
        (let* ((nf (car rec))
               (ftypes (cdr rec))
@@ -586,13 +552,11 @@
   (let ((c0 (if (fx> (len hn0) 0) (byte hn0 0) 0)))
     (cond
       ((and (fx= c0 95) (or (equal hn0 "__xa_par_vec") (equal hn0 "__xa_par_run"))) (xa-typ-cont "vec" kstk state))
-      ((and (fx= c0 95) (equal hn0 "__xa_par_ref")) (xa-typ-cont 0 kstk state))
-      ((and (fx= c0 95) (equal hn0 "__xa_future")) (xa-typ-cont "future" kstk state))
+      ((and (fx= c0 95) (equal hn0 "__xa_par_ref")) (xa-typ-cont 0 kstk state)) ((and (fx= c0 95) (equal hn0 "__xa_future")) (xa-typ-cont "future" kstk state))
       ((and (fx= c0 95) (equal hn0 "__xa_ffi_call_ind"))
        (let ((dec (if (pairp args) (xa-ffi-call-ind-decode-sig (car args)) nil)))
          (xa-typ-cont (if (null dec) 0 (xa-ffi-type-to-alien-norm (cdr dec))) kstk state)))
-      ((and (fx= c0 95) (equal hn0 "__xa_defer_new")) (xa-typ-cont "vec" kstk state))
-      ((and (fx= c0 95) (equal hn0 "__xa_defer_push")) (xa-typ-cont 0 kstk state))
+      ((and (fx= c0 95) (equal hn0 "__xa_defer_new")) (xa-typ-cont "vec" kstk state)) ((and (fx= c0 95) (equal hn0 "__xa_defer_push")) (xa-typ-cont 0 kstk state))
       ((and (fx= c0 95) (equal hn0 "__xa_unwind_protect"))
        (if (and (pairp args) (xa-fncap-is-inline-lam-p (car args)))
          (let ((lb (nth 4 (xa-parse-lambda-hdr (cdr (car args))))))
@@ -621,8 +585,7 @@
             (cond
               ((equal hn "__xa_contract_fail") (xa-typ-cont "__err__" kstk state))
               ((or (equal hn "__xa_raw_f64_struct") (equal hn "__xa_raw_i64_struct")) (xa-typ-eval-vec hn args env kstk state))
-              ((equal hn "__xa_raw_f64_ref") (xa-typ-cont "f64" kstk state))
-              ((equal hn "__xa_raw_i64_ref") (xa-typ-cont 0 kstk state))
+              ((equal hn "__xa_raw_f64_ref") (xa-typ-cont "f64" kstk state)) ((equal hn "__xa_raw_i64_ref") (xa-typ-cont 0 kstk state))
               ((or (equal hn "__xa_plain_vec_p") (equal hn "__xa_raw_f64_struct_p") (equal hn "__xa_raw_i64_struct_p"))
                (xa-typ-cont "bool" kstk state))
               (t (let ((bt (xa-typ-builtin-ret hn argc)))
@@ -698,9 +661,7 @@
         (null (cdr (cdr tag))) (symbolp (nth 1 tag)) (not (null (nth 1 tag))))
     (let ((s (string-downcase (str (nth 1 tag)))))
       (cond
-        ((not (null (xa-typ-stypes-rec s (nth 2 state)))) nil)
-        ((equal s "int") "int")
-        ((or (equal s "num") (equal s "number")) "num")
+        ((not (null (xa-typ-stypes-rec s (nth 2 state)))) nil) ((equal s "int") "int") ((or (equal s "num") (equal s "number")) "num")
         (t nil)))
     nil))
 
@@ -766,9 +727,7 @@
 ;; Core explicit-stack gradual type inferencer computing the static type of an expression under `env` and `state`.
 (def xa-typ-eval (expr env kstk state)
   (cond
-    ((null expr) (xa-typ-cont "nil" kstk state))
-    ((f64p expr) (xa-typ-cont "f64" kstk state))
-    ((numberp expr) (xa-typ-cont (xa-typ-int-lit-type expr) kstk state))
+    ((null expr) (xa-typ-cont "nil" kstk state)) ((f64p expr) (xa-typ-cont "f64" kstk state)) ((numberp expr) (xa-typ-cont (xa-typ-int-lit-type expr) kstk state))
     ((stringp expr) (xa-typ-cont "str" kstk state))
     ((symbolp expr)
      (xa-typ-cont (xa-typ-local-type (str expr) env) kstk state))
@@ -834,13 +793,11 @@
                    (if (null args) (xa-typ-cont 0 kstk state) (xa-typ-eval (xa-typ-last-expr args) env kstk state)))
                   ((equal hn "__xa_uniq")
                    (cond
-                     ((xa-mty-marker-spec args) (xa-typ-eval-mty-marker args env kstk state))
-                     ((xa-trdyn-mspec args) (xa-typ-cont 0 kstk state))
+                     ((xa-mty-marker-spec args) (xa-typ-eval-mty-marker args env kstk state)) ((xa-trdyn-mspec args) (xa-typ-cont 0 kstk state))
                      ((xa-gtyp-mfld-spec args)
                       (let ((mr (xa-typ-mfld-ty args env state)))
                         (cond
-                          ((null mr) (xa-typ-eval (nth 1 args) env kstk state))
-                          ((car mr) (xa-typ-cont (cdr mr) kstk state))
+                          ((null mr) (xa-typ-eval (nth 1 args) env kstk state)) ((car mr) (xa-typ-cont (cdr mr) kstk state))
                           (t (xa-typ-eval-fn-ret (cdr mr) kstk state)))))
                      ((and (pairp (cdr args)) (pairp (cdr (cdr args))) (xa-cc-copy-tag-p (nth 2 args)))
                       (xa-typ-eval (nth 1 (nth 2 args)) env kstk state))
@@ -864,8 +821,7 @@
         ((equal kind 0)
          (let* ((nacc (xa-typ-join2 (nth 1 fr) val)) (todo (nth 2 fr)))
            (cond
-             ((equal nacc 0) (xa-typ-cont 0 rem state))
-             ((null todo) (xa-typ-cont (if (null nacc) 0 nacc) rem state))
+             ((equal nacc 0) (xa-typ-cont 0 rem state)) ((null todo) (xa-typ-cont (if (null nacc) 0 nacc) rem state))
              (t
               (xa-typ-eval (car todo) (nth 3 fr) (cons (list 0 nacc (cdr todo) (nth 3 fr)) rem) state)))))
         ((equal kind 11)
@@ -945,13 +901,11 @@
          (if (equal val "__err__")
            (xa-typ-cont "__err__" rem state)
            (xa-typ-cont (if (equal val (nth 2 fr)) (nth 1 fr) "vec") rem state)))
-        ((equal kind 14) (xa-typ-cont (xa-typ-ann-widen (nth 1 fr) val) rem state))
-        ((equal kind 15) (xa-typ-cont (xa-rec-mono-get val (nth 1 fr)) rem state))
+        ((equal kind 14) (xa-typ-cont (xa-typ-ann-widen (nth 1 fr) val) rem state)) ((equal kind 15) (xa-typ-cont (xa-rec-mono-get val (nth 1 fr)) rem state))
         ((equal kind 16)
          (let ((k (xa-vlu-mono-vec-kind val)))
            (cond
-             ((stringp k) (xa-typ-cont k rem state))
-             ((not (null (nth 1 fr))) (xa-typ-eval (nth 1 fr) (nth 2 fr) (cons (list 16 nil nil) rem) state))
+             ((stringp k) (xa-typ-cont k rem state)) ((not (null (nth 1 fr))) (xa-typ-eval (nth 1 fr) (nth 2 fr) (cons (list 16 nil nil) rem) state))
              (t (xa-typ-cont 0 rem state)))))
         (t (xa-typ-cont 0 rem state))))))
 
@@ -1040,8 +994,7 @@
 ;; Infer simple atoms directly, mapping unreachable `"__err__"` bottom results back to `0` (`any`).
 (def xa-typ-infer-val (expr env state)
   (let ((r (cond ((null expr) "nil")
-                 ((symbolp expr) (xa-typ-local-type (str expr) env))
-                 ((numberp expr) (if (f64p expr) "f64" (xa-typ-int-lit-type expr)))
+                 ((symbolp expr) (xa-typ-local-type (str expr) env)) ((numberp expr) (if (f64p expr) "f64" (xa-typ-int-lit-type expr)))
                  (t (xa-typ-eval expr env nil state)))))
     (if (equal r "__err__") 0 r)))
 
@@ -1066,8 +1019,7 @@
      "i32-vec")
     ((or (and (equal argc 2) (equal hn "i32-vec-ref")) (and (equal argc 3) (equal hn "i32-vec-set")))
      (if (equal idx 0) "i32-vec" 1))
-    ((and (equal argc 2) (equal hn "i32-vec-make")) 1)
-    ((and (equal argc 1) (xa-str-in hn "u8-vec-len" "u8-vec-sum")) "u8-vec")
+    ((and (equal argc 2) (equal hn "i32-vec-make")) 1) ((and (equal argc 1) (xa-str-in hn "u8-vec-len" "u8-vec-sum")) "u8-vec")
     ((or (and (equal argc 2) (xa-str-in hn "u8-vec-ref" "u8-vec-u16-at" "u8-vec-u32-at" "u8-vec-u56-at" "u8-vec-u64-at" "u8-vec-msb16-mask"))
          (and (equal argc 3) (xa-str-in hn "u8-vec-set" "u8-vec-set-u16" "u8-vec-set-u32" "u8-vec-set-u56" "u8-vec-find" "u8-vec-eq16-mask"))
          (and (equal argc 4) (equal hn "u8-vec-fill")))
@@ -1110,8 +1062,7 @@
     (case (at hn 0)
       (101
        (cond
-         ((and (equal argc 1) (equal hn "ext-bytes-from-str")) "str")
-         ((and (equal argc 1) (equal hn "ext-bytes-len")) "ext-bytes")
+         ((and (equal argc 1) (equal hn "ext-bytes-from-str")) "str") ((and (equal argc 1) (equal hn "ext-bytes-len")) "ext-bytes")
          ((and (equal argc 2) (xa-str-in hn "ext-bytes-u8-at" "ext-bytes-u16-at" "ext-bytes-u32-at"
                                            "ext-bytes-i64-at" "ext-bytes-u64-at"))
           (if (equal idx 0) "ext-bytes" 1))
@@ -1133,9 +1084,7 @@
          (t 0)))
       (102
        (cond
-         ((and (equal argc 1) (equal hn "ffi-ext-bytes-wrap")) 1)
-         ((and (equal argc 3) (xa-str-in hn "ffi-f64-dot-ptr" "ffi-f64-dot-norm-ptr")) "int")
-         ((xa-word-zc-ffi-argc-ok-p hn argc) "int")
+         ((and (equal argc 1) (equal hn "ffi-ext-bytes-wrap")) 1) ((and (equal argc 3) (xa-str-in hn "ffi-f64-dot-ptr" "ffi-f64-dot-norm-ptr")) "int") ((xa-word-zc-ffi-argc-ok-p hn argc) "int")
          ((or (and (equal hn "fx-") (or (equal argc 1) (equal argc 2)))
               (and (equal argc 2)
                 (xa-str-in hn "fx+" "fx*" "fx/" "fxmod" "fx<" "fx>" "fx<=" "fx>=" "fx="
@@ -1147,17 +1096,13 @@
          ((and (equal argc 2) (equal hn "f64-vec-scale")) (if (equal idx 0) "f64-vec" "f64"))
          ((and (equal argc 3) (equal hn "f64-vec-set"))
           (cond ((equal idx 0) "f64-vec") ((equal idx 1) 1) (t 0)))
-         ((and (equal argc 2) (equal hn "f64-vec-ref")) (if (equal idx 0) "f64-vec" 1))
-         ((and (equal argc 2) (equal hn "f64-vec-make")) (if (equal idx 0) 1 0))
-         ((and (equal argc 1) (equal hn "force")) "future")
-         ((and (equal argc 2) (equal hn "fd-fchmod")) 1)
+         ((and (equal argc 2) (equal hn "f64-vec-ref")) (if (equal idx 0) "f64-vec" 1)) ((and (equal argc 2) (equal hn "f64-vec-make")) (if (equal idx 0) 1 0))
+         ((and (equal argc 1) (equal hn "force")) "future") ((and (equal argc 2) (equal hn "fd-fchmod")) 1)
          (t (let ((ty (xa-typ-builtin-vec3-arg hn argc idx))) (if (null ty) (xa-word-arg-type hn argc idx) ty)))))
       (105
        (cond
-         ((and (equal argc 1) (xa-str-in hn "i64-popcnt" "i64-ctz" "i64-clz")) "int")
-         ((and (equal argc 2) (equal hn "i64-vec-make")) 1)
-         ((and (equal argc 1) (xa-str-in hn "i64-vec-len" "i64-vec-sum")) "i64-vec")
-         ((and (equal argc 2) (equal hn "i64-vec-ref")) (if (equal idx 0) "i64-vec" 1))
+         ((and (equal argc 1) (xa-str-in hn "i64-popcnt" "i64-ctz" "i64-clz")) "int") ((and (equal argc 2) (equal hn "i64-vec-make")) 1)
+         ((and (equal argc 1) (xa-str-in hn "i64-vec-len" "i64-vec-sum")) "i64-vec") ((and (equal argc 2) (equal hn "i64-vec-ref")) (if (equal idx 0) "i64-vec" 1))
          ((and (equal argc 3) (equal hn "i64-vec-set")) (cond ((equal idx 0) "i64-vec") ((equal idx 1) 1) (t "int")))
          (t (let ((ty (xa-typ-builtin-vec3-arg hn argc idx))) (if (null ty) 0 ty)))))
       (117 (let ((ty (xa-typ-builtin-vec3-arg hn argc idx))) (if (null ty) (xa-word-arg-type hn argc idx) ty)))
@@ -1167,13 +1112,10 @@
       (116 (if (and (equal argc 1) (equal hn "try-parse-lisp")) "str" 0))
       ((98 115)
        (cond
-         ((and (equal argc 1) (equal hn "strbuf-new")) 1)
-         ((and (equal argc 1) (xa-str-in hn "strbuf-to-str" "strbuf-len" "strbuf-clear!")) "strbuf")
+         ((and (equal argc 1) (equal hn "strbuf-new")) 1) ((and (equal argc 1) (xa-str-in hn "strbuf-to-str" "strbuf-len" "strbuf-clear!")) "strbuf")
          ((xa-strbuf-update-p hn argc)
           (cond ((equal idx 0) "strbuf")
-                ((equal hn "strbuf-push-i64!") 0)
-                ((and (equal idx 1) (xa-str-in hn "strbuf-push-str!" "strbuf-push-slice!")) "str")
-                ((xa-word-pushf-p hn) "num")
+                ((equal hn "strbuf-push-i64!") 0) ((and (equal idx 1) (xa-str-in hn "strbuf-push-str!" "strbuf-push-slice!")) "str") ((xa-word-pushf-p hn) "num")
                 (t (if (xa-word-push-p hn) "int" 1))))
          ((or (and (equal argc 4) (equal hn "bytes-find-byte-in"))
               (and (equal argc 3) (xa-str-in hn "bytes-find-json-special" "bytes-skip-json-ws"))
@@ -1184,13 +1126,11 @@
               (and (equal argc 1) (xa-str-in hn "string-length" "string-downcase" "string-to-symbol" "sha256"))) "str")
          ((or (and (equal argc 2) (xa-str-in hn "string-ref" "byte"))
               (and (equal argc 3) (xa-str-in hn "substring" "sub"))) (if (equal idx 0) "str" 1))
-         ((and (equal argc 1) (equal hn "symbol-to-string")) "sym")
-         ((and (equal argc 2) (equal idx 0) (equal hn "send")) "pid")
+         ((and (equal argc 1) (equal hn "symbol-to-string")) "sym") ((and (equal argc 2) (equal idx 0) (equal hn "send")) "pid")
          (t (xa-word-arg-type hn argc idx))))
       ((100 103 109)
        (cond
-         ((and (equal argc 1) (equal hn "monitor")) "pid")
-         ((and (equal argc 2) (equal hn "mod")) "int")
+         ((and (equal argc 1) (equal hn "monitor")) "pid") ((and (equal argc 2) (equal hn "mod")) "int")
          ((or (and (equal argc 1) (xa-str-in hn "map-len" "map-keys"))
             (and (equal argc 2)
               (or (equal hn "map-merge")
@@ -1220,8 +1160,7 @@
 ;; final tail expression.
 (def xa-typ-chk-push-seq (exprs env exp stk)
   (cond
-    ((null exprs) stk)
-    ((null (cdr exprs)) (cons (list (car exprs) env exp) stk))
+    ((null exprs) stk) ((null (cdr exprs)) (cons (list (car exprs) env exp) stk))
     (t (xa-typ-chk-push-seq (cdr exprs) env exp (cons (list (car exprs) env 0) stk)))))
 
 ;; Checks `let` initializers in outer scope and extends the type environment with inferred types of unmutated bindings.
@@ -1264,8 +1203,7 @@
     (let* ((tr (if (xa-typ-cond-catch-all-p test env (nth 5 state)) "bool" (xa-typ-eval test env nil state)))
            (vt (if (xa-typ-is-opt-p tr) (xa-typ-opt-inner tr) tr)))
       (cond
-        ((or (equal tr "nil") (equal tr "__err__")) t)
-        ((xa-typ-compat-p vt exp) t)
+        ((or (equal tr "nil") (equal tr "__err__")) t) ((xa-typ-compat-p vt exp) t)
         (t
          (error
            (cat
@@ -1345,8 +1283,7 @@
 (def xa-typ-non-num-p (ta0)
   (let ((ta (if (xa-typ-is-opt-p ta0) (xa-typ-opt-inner ta0) ta0)))
     (cond
-      ((xa-norm-or-desc-p ta) (xa-typ-non-num-all-p (cdr ta)))
-      ((and (pairp ta) (eq (car ta) 'opt)) (xa-typ-non-num-p (cdr ta)))
+      ((xa-norm-or-desc-p ta) (xa-typ-non-num-all-p (cdr ta))) ((and (pairp ta) (eq (car ta) 'opt)) (xa-typ-non-num-p (cdr ta)))
       (t
        (and (not (equal ta 0))
          (not (equal ta 1))
@@ -1361,9 +1298,7 @@
 ;; (`(if (numberp x) (+ x 1) 0)`) is proved by `xa-gtyp-check-mod-lim`, which rejects the un-narrowed call.
 (def- xa-typ-non-num-all-p (ms)
   (cond
-    ((null ms) nil)
-    ((null (xa-typ-non-num-p (car ms))) nil)
-    ((null (cdr ms)) t)
+    ((null ms) nil) ((null (xa-typ-non-num-p (car ms))) nil) ((null (cdr ms)) t)
     (t (xa-typ-non-num-all-p (cdr ms)))))
 
 ;; Tests whether a non-generic gradual type is statically known not to be a pair or list (unwrapping `opt:` for coarse legacy
@@ -1371,8 +1306,7 @@
 (def- xa-typ-non-pair-p (ta0)
   (let ((ta (if (xa-typ-is-opt-p ta0) (xa-typ-opt-inner ta0) ta0)))
     (cond
-      ((xa-norm-or-desc-p ta) (xa-typ-non-pair-all-p (cdr ta)))
-      ((and (pairp ta) (eq (car ta) 'opt)) (xa-typ-non-pair-p (cdr ta)))
+      ((xa-norm-or-desc-p ta) (xa-typ-non-pair-all-p (cdr ta))) ((and (pairp ta) (eq (car ta) 'opt)) (xa-typ-non-pair-p (cdr ta)))
       (t
        (and (not (equal ta 0))
          (not (equal ta "__err__"))
@@ -1385,9 +1319,7 @@
 ;; un-narrowed `car` / `cdr` call and accepts the `pairp`-narrowed one.
 (def- xa-typ-non-pair-all-p (ms)
   (cond
-    ((null ms) nil)
-    ((null (xa-typ-non-pair-p (car ms))) nil)
-    ((null (cdr ms)) t)
+    ((null ms) nil) ((null (xa-typ-non-pair-p (car ms))) nil) ((null (cdr ms)) t)
     (t (xa-typ-non-pair-all-p (cdr ms)))))
 
 ;; Strips one or more leading `"opt:"` prefixes from a mono-pass type string, mapping `"i64"` back to `1`.
@@ -1401,8 +1333,7 @@
 (def- xa-typ-fact-test-p (test truth)
   (if (pairp test)
     (case (car test)
-      ((and not f64p numberp integerp fixnump) t)
-      ((or null) (null truth))
+      ((and not f64p numberp integerp fixnump) t) ((or null) (null truth))
       ((eq equal)
        (let ((a (cdr test)))
          (and (pairp a) (pairp (cdr a))
@@ -1452,8 +1383,7 @@
 ;; `"bool"` for `symbol-to-string` and rejecting known non-numeric / non-pair arguments).
 (def- xa-typ-chk-bi-args (hn argc args idx env state)
   (cond
-    ((and (equal idx 0) (xa-vlu-bi-p hn argc)) (xa-vlu-mono-chk-bi hn argc args env state))
-    ((null args) t)
+    ((and (equal idx 0) (xa-vlu-bi-p hn argc)) (xa-vlu-mono-chk-bi hn argc args env state)) ((null args) t)
     ((and (fx= idx 0) (fx<= (len hn) 2) (xa-str-in hn "+" "-" "*" "/" "<" "<=" ">" ">=" "="))
      (xa-typ-chk-num-ops hn args env state nil nil))
     (t
@@ -1495,9 +1425,7 @@
     t
     (let ((tr (xa-typ-eval expr env nil state)))
       (cond
-        ((equal tr "__err__") t)
-        ((xa-typ-compat-p tr exp) t)
-        ((xa-typ-opt-defer-p tr exp (nth 2 state)) t)
+        ((equal tr "__err__") t) ((xa-typ-compat-p tr exp) t) ((xa-typ-opt-defer-p tr exp (nth 2 state)) t)
         (t
          (error
            (cat
@@ -1674,28 +1602,17 @@
 ;; `"i64"`/`"f64"`/canonical string, or `("?" inner)` for `"opt:..."`).
 (def xa-gtyp-norm-base (t0)
   (cond
-    ((or (null t0) (equal t0 0)) nil)
-    ((equal t0 1) "i64")
+    ((or (null t0) (equal t0 0)) nil) ((equal t0 1) "i64")
     ((stringp t0)
      (cond
-       ((equal t0 "any") nil)
-       ((or (equal t0 "i64") (equal t0 "fixnum")) "i64")
-       ((equal t0 "int") "int")
-       ((or (equal t0 "num") (equal t0 "number")) "num")
-       ((equal t0 "float") "f64")
-       ((equal t0 "boolean") "bool")
-       ((equal t0 "string") "str")
-       ((equal t0 "symbol") "sym")
-       ((equal t0 "vector") "vec")
-       ((equal t0 "pvec") "pvec")
-       ((equal t0 "function") "fn")
+       ((equal t0 "any") nil) ((or (equal t0 "i64") (equal t0 "fixnum")) "i64") ((equal t0 "int") "int") ((or (equal t0 "num") (equal t0 "number")) "num") ((equal t0 "float") "f64")
+       ((equal t0 "boolean") "bool") ((equal t0 "string") "str") ((equal t0 "symbol") "sym") ((equal t0 "vector") "vec") ((equal t0 "pvec") "pvec") ((equal t0 "function") "fn")
        ((xa-typ-is-vecn-p t0)
         (let ((vk (xa-typ-vecn-kind t0)) (vl (xa-typ-vecn-len t0)))
           (if (and (not (null vl)) (not (xa-vlin-desc-suffix-p (xa-vecn-desc-suffix t0))))
             (xa-gtyp-mk-vn vk (if (equal vk "vec") nil (xa-vecn-packed-elem vk)) vl)
             vk)))
-       ((xa-typ-is-tup-p t0) "vec")
-       ((xa-typ-rec-code-p t0) (xa-gtrec-from-code t0))
+       ((xa-typ-is-tup-p t0) "vec") ((xa-typ-rec-code-p t0) (xa-gtrec-from-code t0))
        ((xa-typ-is-opt-p t0)
         (let ((in (xa-typ-opt-inner t0)))
           (xa-gtyp-mk-opt (cond ((equal in 1) "i64") ((xa-typ-rec-code-p in) (xa-gtrec-from-code in)) (t in)))))
@@ -1710,19 +1627,14 @@
 ;; nominal newtypes); anything wider is the exact `int`.
 (def xa-gtyp-int-lit-type (x)
   (cond
-    ((xa-fixnum-fits x) "i64")
-    ((and (>= x -9223372036854775808) (<= x 9223372036854775807)) "i64b")
+    ((xa-fixnum-fits x) "i64") ((and (>= x -9223372036854775808) (<= x 9223372036854775807)) "i64b")
     (t "int")))
 
 ;; Constructs a normalized nullable generic type `("?" t0)` (or `("?" t0 'inf)` when `inf` is non-nil for
 ;; inferred branch-join nullability), collapsing `any`, `bool`, `list`, `(list T)`, heterogeneous lists, `nil`, and nested `(? ...)`.
 (def xa-gtyp-mk-opt-k (t0 inf)
   (cond
-    ((null t0) nil)
-    ((xa-gtyp-ea-p t0) (list "ea"))
-    ((xa-gtyp-ja-p t0) (xa-gtyp-mk-ja (list t0 "nil")))
-    ((equal t0 "__err__") "nil")
-    ((or (equal t0 "bool") (equal t0 "list") (equal t0 "nil")) t0)
+    ((null t0) nil) ((xa-gtyp-ea-p t0) (list "ea")) ((xa-gtyp-ja-p t0) (xa-gtyp-mk-ja (list t0 "nil"))) ((equal t0 "__err__") "nil") ((or (equal t0 "bool") (equal t0 "list") (equal t0 "nil")) t0)
     ((and (pairp t0) (equal (car t0) "?"))
      (if (and inf (not (null (xa-nth-safe 2 t0)))) t0 (list "?" (nth 1 t0))))
     ((and (pairp t0) (or (equal (car t0) "g") (equal (car t0) "h")) (equal (nth 1 t0) "list")) t0)
@@ -1736,17 +1648,9 @@
 ;; and duplicates; explicit `("ea")` yields `'ea`, inferred `nil` yields `'any`, and an overflowing `"ja"` yields `'over`.
 (def- xa-gtyp-or-add (m acc)
   (cond
-    ((eq acc 'ea) acc)
-    ((xa-gtyp-ea-p m) 'ea)
-    ((eq acc 'any) acc)
-    ((null m) 'any)
-    ((eq acc 'over) acc)
-    ((equal m "__err__") acc)
-    ((equal m "nil") (cons (car acc) t))
-    ((xa-gtyp-ja-p m) (if (eq (nth 1 m) 'over) 'over (xa-gtyp-or-add-list (nth 1 m) acc)))
-    ((and (pairp m) (equal (car m) "?")) (xa-gtyp-or-add (nth 1 m) (cons (car acc) t)))
-    ((and (pairp m) (equal (car m) "or")) (xa-gtyp-or-add-list (nth 1 m) acc))
-    ((xa-air-h2l-bce-mem-p m (car acc)) acc)
+    ((eq acc 'ea) acc) ((xa-gtyp-ea-p m) 'ea) ((eq acc 'any) acc) ((null m) 'any) ((eq acc 'over) acc) ((equal m "__err__") acc) ((equal m "nil") (cons (car acc) t))
+    ((xa-gtyp-ja-p m) (if (eq (nth 1 m) 'over) 'over (xa-gtyp-or-add-list (nth 1 m) acc))) ((and (pairp m) (equal (car m) "?")) (xa-gtyp-or-add (nth 1 m) (cons (car acc) t)))
+    ((and (pairp m) (equal (car m) "or")) (xa-gtyp-or-add-list (nth 1 m) acc)) ((xa-air-h2l-bce-mem-p m (car acc)) acc)
     (t (cons (cons m (car acc)) (cdr acc)))))
 
 ;; Folds a member list into a closed-union accumulator.
@@ -1757,8 +1661,7 @@
 ;; or their nullable `("?" ...)` wrapper.
 (def- xa-gtyp-mk-or-fin-k (rs optp inf)
   (cond
-    ((null rs) (if optp "nil" nil))
-    ((null (cdr rs)) (if optp (xa-gtyp-mk-opt (car rs)) (car rs)))
+    ((null rs) (if optp "nil" nil)) ((null (cdr rs)) (if optp (xa-gtyp-mk-opt (car rs)) (car rs)))
     (t (let ((u (if inf (list "or" rs 'inf) (list "or" rs)))) (if optp (xa-gtyp-mk-opt u) u)))))
 
 ;; Maximum member count of one canonical closed union; it bounds the member-by-member search the unifier
@@ -1778,9 +1681,7 @@
 (def- xa-gtyp-mk-or-k-in (ms inf subst)
   (let ((acc (xa-gtyp-or-add-list ms (cons nil nil))))
     (cond
-      ((eq acc 'ea) (list "ea"))
-      ((eq acc 'any) nil)
-      ((eq acc 'over) (xa-gtyp-or-budget-err subst))
+      ((eq acc 'ea) (list "ea")) ((eq acc 'any) nil) ((eq acc 'over) (xa-gtyp-or-budget-err subst))
       (t
        (let ((rs (reverse (car acc))))
          (if (> (xa-list-len rs) (xa-gtyp-or-lim))
@@ -1916,8 +1817,7 @@
 ;; Prepends each effect variable of `xs` not already present in `acc`, keeping substituted effect sets duplicate-free.
 (def- xa-gtyp-eff-add-uniq (xs acc)
   (cond
-    ((null xs) acc)
-    ((xa-air-dual-str-mem-p (car xs) acc) (xa-gtyp-eff-add-uniq (cdr xs) acc))
+    ((null xs) acc) ((xa-air-dual-str-mem-p (car xs) acc) (xa-gtyp-eff-add-uniq (cdr xs) acc))
     (t (xa-gtyp-eff-add-uniq (cdr xs) (cons (car xs) acc)))))
 
 ;; Substitutes effect parameters bound in `tmap` into a parsed `("eff" mask evars)` term, so a field such as
@@ -1981,8 +1881,7 @@
 ;; declares a struct, ADT or alias for resolves to that declaration; every other name keeps `xa-norm-sym-type`.
 (def- xa-gtyp-sym-type (low st0)
   (cond
-    ((not (null (xa-nt-code-of-raw (sym low) st0))) (xa-nt-norm-code (sym low) st0))
-    ((and (xa-num-prim-name-p low) (xa-tdecl-any-p low st0)) (cat "struct:" low))
+    ((not (null (xa-nt-code-of-raw (sym low) st0))) (xa-nt-norm-code (sym low) st0)) ((and (xa-num-prim-name-p low) (xa-tdecl-any-p low st0)) (cat "struct:" low))
     (t (xa-norm-sym-type low))))
 
 ;; Explicit-stack evaluator instantiating a raw surface type expression into a generic-unifier term (`"tp"`,
@@ -1991,8 +1890,7 @@
 ;; a type argument slot its generic type uses as a vector length or row, a shadowed implicit parameter stays itself.
 (def xa-gtyp-raw-eval (rawt tmap st0 kstk)
   (cond
-    ((or (null rawt) (equal rawt 0)) (xa-gtyp-raw-cont nil tmap st0 kstk))
-    ((equal rawt 1) (xa-gtyp-raw-cont "i64" tmap st0 kstk))
+    ((or (null rawt) (equal rawt 0)) (xa-gtyp-raw-cont nil tmap st0 kstk)) ((equal rawt 1) (xa-gtyp-raw-cont "i64" tmap st0 kstk))
     ((not (null (xa-eff-token-name rawt)))
      (let ((_evn (xa-gtyp-chk-eff-var-name (xa-eff-token-name rawt))))
        (xa-gtyp-raw-cont (xa-gtyp-eff-term rawt tmap) tmap st0 kstk)))
@@ -2002,8 +1900,7 @@
        (if (equal vk "vec")
          (xa-gtyp-raw-eval (nth 1 pr) tmap st0 (cons (list 10 vk vn) kstk))
          (xa-gtyp-raw-cont (xa-gtyp-mk-vn vk (xa-vecn-packed-elem vk) vn) tmap st0 kstk))))
-    ((or (xa-nt-ntu-p rawt) (xa-nt-ntb-p rawt)) (xa-gtyp-raw-eval (nth 1 rawt) tmap st0 kstk))
-    ((xa-bor-type-p rawt) (xa-gtyp-raw-eval (xa-bor-erase rawt) tmap st0 kstk))
+    ((or (xa-nt-ntu-p rawt) (xa-nt-ntb-p rawt)) (xa-gtyp-raw-eval (nth 1 rawt) tmap st0 kstk)) ((xa-bor-type-p rawt) (xa-gtyp-raw-eval (xa-bor-erase rawt) tmap st0 kstk))
     ((xa-rec-type-p rawt) (xa-gtrec-raw-start rawt tmap st0 kstk))
     ((xa-type-is-unique-p rawt)
      (let ((ubase (xa-type-unique-base rawt)))
@@ -2016,14 +1913,12 @@
     ((symbolp rawt)
      (let* ((low (string-downcase (str rawt))) (thit (xa-avl-get low tmap)))
        (cond
-         ((not (null thit)) (xa-gtyp-raw-cont (cdr thit) tmap st0 kstk))
-         ((equal low "any") (xa-gtyp-raw-cont (list "ea") tmap st0 kstk))
+         ((not (null thit)) (xa-gtyp-raw-cont (cdr thit) tmap st0 kstk)) ((equal low "any") (xa-gtyp-raw-cont (list "ea") tmap st0 kstk))
          (t
           (let ((alltp (xa-sb-get-val " ?all_tparams" st0)))
             (cond
               ((null (xa-sb-has-p low alltp)) (xa-gtyp-raw-cont (xa-gtyp-norm-base (xa-gtyp-sym-type low st0)) tmap st0 kstk))
-              ((null (xa-tparam-shadowed-p low st0 t)) (xa-gtyp-raw-cont (list "tp" low) tmap st0 kstk))
-              ((xa-gtyp-lr-slot-p kstk st0) (xa-gtyp-raw-cont (xa-gtyp-lr-term low tmap) tmap st0 kstk))
+              ((null (xa-tparam-shadowed-p low st0 t)) (xa-gtyp-raw-cont (list "tp" low) tmap st0 kstk)) ((xa-gtyp-lr-slot-p kstk st0) (xa-gtyp-raw-cont (xa-gtyp-lr-term low tmap) tmap st0 kstk))
               (t (xa-gtyp-raw-cont (xa-gtyp-norm-base (xa-gtyp-sym-type low st0)) tmap st0 kstk))))))))
     ((and (pairp rawt) (symbolp (car rawt)))
      (let* ((hs (string-downcase (str (car rawt)))) (tm (xa-sb-get-val (cat " ?typmeta:" hs) st0)))
@@ -2050,8 +1945,7 @@
          ((equal hs "or")
           (let ((args (xa-or-nil-members-as-type (cdr rawt) nil)))
             (cond
-              ((null args) (xa-gtyp-raw-cont nil tmap st0 kstk))
-              ((null (cdr args)) (xa-gtyp-raw-eval (car args) tmap st0 kstk))
+              ((null args) (xa-gtyp-raw-cont nil tmap st0 kstk)) ((null (cdr args)) (xa-gtyp-raw-eval (car args) tmap st0 kstk))
               (t (xa-gtyp-raw-eval (car args) tmap st0 (cons (list 5 nil (cdr args)) kstk))))))
          ((xa-sym-type-quote-p rawt) (xa-gtyp-raw-cont (xa-sym-type-quote-norm rawt) tmap st0 kstk))
          ((equal hs "?")
@@ -2071,8 +1965,7 @@
          ((equal hs "values")
           (let ((args (cdr rawt)))
             (cond
-              ((null args) (xa-gtyp-raw-cont nil tmap st0 kstk))
-              ((null (cdr args)) (xa-gtyp-raw-eval (car args) tmap st0 kstk))
+              ((null args) (xa-gtyp-raw-cont nil tmap st0 kstk)) ((null (cdr args)) (xa-gtyp-raw-eval (car args) tmap st0 kstk))
               (t (xa-gtyp-raw-eval (car args) tmap st0 (cons (list 3 nil (cdr args)) kstk))))))
          ((and (equal hs "struct") (pairp (cdr rawt)) (symbolp (nth 1 rawt)))
           (xa-gtyp-raw-cont (cat "struct:" (string-downcase (str (nth 1 rawt)))) tmap st0 kstk))
@@ -2110,8 +2003,7 @@
            (if (null todo)
              (xa-gtyp-raw-cont (xa-gtyp-mk-or (reverse ndone)) tmap st0 rem)
              (xa-gtyp-raw-eval (car todo) tmap st0 (cons (list 5 ndone (cdr todo)) rem)))))
-        ((equal kind 10) (xa-gtyp-raw-cont (xa-gtyp-mk-vn (nth 1 fr) val (nth 2 fr)) tmap st0 rem))
-        ((equal kind 11) (xa-gtrec-raw-cont val tmap st0 fr rem))
+        ((equal kind 10) (xa-gtyp-raw-cont (xa-gtyp-mk-vn (nth 1 fr) val (nth 2 fr)) tmap st0 rem)) ((equal kind 11) (xa-gtrec-raw-cont val tmap st0 fr rem))
         (t (xa-gtyp-raw-cont (xa-gtyp-mk-opt val) tmap st0 rem))))))
 
 ;; Builds a rigid skolem substitution map (`tp -> ("tp" tp)`) for checking a generic function's own body.
@@ -2239,8 +2131,7 @@
 ;; the `(type, index)` parameters already opened, so a recursive type ends. A value use settles the role at nil.
 (def- xa-gtyp-trole-loop (frs vis st0 ln rw vl)
   (cond
-    ((or (null frs) vl) (cond (vl nil) (ln t) (rw 'row) (t nil)))
-    ((null (cdr (car frs))) (xa-gtyp-trole-loop (cdr frs) vis st0 ln rw vl))
+    ((or (null frs) vl) (cond (vl nil) (ln t) (rw 'row) (t nil))) ((null (cdr (car frs))) (xa-gtyp-trole-loop (cdr frs) vis st0 ln rw vl))
     (t
      (let* ((p (car (car frs)))
             (it (car (cdr (car frs))))
@@ -2386,8 +2277,7 @@
            (xa-gtyp-size-n (if (pairp lits) (xa-rev-prepend lits rem) rem) subst (+ n 1) lim)))
         ((and (pairp t0) (equal (car t0) "values"))
          (xa-gtyp-size-n (xa-rev-prepend (nth 1 t0) rem) subst (+ n 1) lim))
-        ((xa-gtyp-or-p t0) (xa-gtyp-size-n (xa-rev-prepend (nth 1 t0) rem) subst (+ n 1) lim))
-        ((and (pairp t0) (equal (car t0) "?")) (xa-gtyp-size-n (cons (nth 1 t0) rem) subst (+ n 1) lim))
+        ((xa-gtyp-or-p t0) (xa-gtyp-size-n (xa-rev-prepend (nth 1 t0) rem) subst (+ n 1) lim)) ((and (pairp t0) (equal (car t0) "?")) (xa-gtyp-size-n (cons (nth 1 t0) rem) subst (+ n 1) lim))
         ((and (pairp t0) (equal (car t0) "fn"))
          (xa-gtyp-size-n (cons (nth 2 t0) (xa-rev-prepend (nth 1 t0) rem)) subst (+ n 1) lim))
         ((and (pairp t0) (equal (car t0) "u"))
@@ -2495,8 +2385,7 @@
            (if (null todo)
              (xa-gtyp-resolve-ev (nth 3 fr) subst (cons (list 2 (reverse ndone) (nth 4 fr)) rem) n)
              (xa-gtyp-resolve-ev (car todo) subst (cons (list 1 ndone (cdr todo) (nth 3 fr) (nth 4 fr)) rem) n))))
-        ((equal kind 2) (xa-gtyp-resolve-cont (xa-gtyp-mk-fn (nth 1 fr) val (nth 2 fr)) subst rem n))
-        ((equal kind 3) (xa-gtyp-resolve-ev (nth 1 fr) subst (cons (list 4 val) rem) n))
+        ((equal kind 2) (xa-gtyp-resolve-cont (xa-gtyp-mk-fn (nth 1 fr) val (nth 2 fr)) subst rem n)) ((equal kind 3) (xa-gtyp-resolve-ev (nth 1 fr) subst (cons (list 4 val) rem) n))
         ((equal kind 4) (xa-gtyp-resolve-cont (list "u" (nth 1 fr) val) subst rem n))
         ((equal kind 5)
          (let ((ndone (cons val (nth 1 fr))) (todo (nth 2 fr)) (expl (nth 3 fr)))
@@ -2546,13 +2435,9 @@
     (xa-gtyp-fmt-cont-n "..." subst kstk n)
     (let ((d (xa-gtyp-deref tp subst)) (n1 (fx+ n 1)))
       (cond
-        ((null d) (xa-gtyp-fmt-cont-n "any" subst kstk n1))
-        ((equal d "__unk__") (xa-gtyp-fmt-cont-n "unknown" subst kstk n1))
-        ((equal d "__het__") (xa-gtyp-fmt-cont-n "mixed" subst kstk n1))
-        ((equal d "__err__") (xa-gtyp-fmt-cont-n "?" subst kstk n1))
-        ((equal d "i64b") (xa-gtyp-fmt-cont-n "int" subst kstk n1))
-        ((xa-nt-code-p d) (xa-gtyp-fmt-cont-n (xa-nt-code-name d) subst kstk n1))
-        ((stringp d) (xa-gtyp-fmt-cont-n (if (xa-sym-lit-p d) (xa-sym-disp d) d) subst kstk n1))
+        ((null d) (xa-gtyp-fmt-cont-n "any" subst kstk n1)) ((equal d "__unk__") (xa-gtyp-fmt-cont-n "unknown" subst kstk n1)) ((equal d "__het__") (xa-gtyp-fmt-cont-n "mixed" subst kstk n1))
+        ((equal d "__err__") (xa-gtyp-fmt-cont-n "?" subst kstk n1)) ((equal d "i64b") (xa-gtyp-fmt-cont-n "int" subst kstk n1))
+        ((xa-nt-code-p d) (xa-gtyp-fmt-cont-n (xa-nt-code-name d) subst kstk n1)) ((stringp d) (xa-gtyp-fmt-cont-n (if (xa-sym-lit-p d) (xa-sym-disp d) d) subst kstk n1))
         ((and (pairp d) (equal (car d) "uv")) (xa-gtyp-fmt-cont-n "?" subst kstk n1))
         ((and (pairp d) (equal (car d) "tp"))
          (xa-gtyp-fmt-cont-n (xa-gtyp-tp-fmt-name (nth 1 d)) subst kstk n1))
@@ -2566,8 +2451,7 @@
         ((xa-gtyp-or-p d)
          (let ((ms (nth 1 d)))
            (xa-gtyp-fmt-eval-n (car ms) subst (cons (list 0 "or" "" (cdr ms)) kstk) n1)))
-        ((and (pairp d) (equal (car d) "?")) (xa-gtyp-fmt-eval-n (nth 1 d) subst (cons (list 5) kstk) n1))
-        ((xa-gtrec-term-p d) (xa-gtyp-fmt-cont-n (xa-gtrec-fmt d subst) subst kstk n1))
+        ((and (pairp d) (equal (car d) "?")) (xa-gtyp-fmt-eval-n (nth 1 d) subst (cons (list 5) kstk) n1)) ((xa-gtrec-term-p d) (xa-gtyp-fmt-cont-n (xa-gtrec-fmt d subst) subst kstk n1))
         ((and (pairp d) (equal (car d) "g") (equal (nth 1 d) "vec")
               (pairp (nth 2 d)) (null (xa-gtyp-deref (car (nth 2 d)) subst))
               (not (null (xa-nth-safe 3 d))))
@@ -2636,8 +2520,7 @@
         ((and (pairp t0) (equal (car t0) "uv"))
          (let ((id (nth 1 t0)))
            (cond
-             ((equal id uid) t)
-             ((null subst) (xa-gtyp-occurs-n uid rem subst n1 seen))
+             ((equal id uid) t) ((null subst) (xa-gtyp-occurs-n uid rem subst n1 seen))
              (t
               (let ((key (xa-gtyp-uv-key id)))
                 (if (or (xa-sb-has-p key seen) (null (has subst key)))
@@ -2662,8 +2545,7 @@
          (xa-gtyp-occurs-n uid (cons (nth 2 t0) (xa-rev-prepend (nth 1 t0) rem)) subst n1 seen))
         ((and (pairp t0) (equal (car t0) "u"))
          (xa-gtyp-occurs-n uid (cons (nth 1 t0) (cons (nth 2 t0) rem)) subst n1 seen))
-        ((xa-gtyp-vn-p t0) (xa-gtyp-occurs-n uid (cons (nth 2 t0) (cons (nth 3 t0) rem)) subst n1 seen))
-        ((xa-vlin-p t0) (xa-gtyp-occurs-n uid (xa-ffi-cstr-saved-regs (nth 2 t0) rem) subst n1 seen))
+        ((xa-gtyp-vn-p t0) (xa-gtyp-occurs-n uid (cons (nth 2 t0) (cons (nth 3 t0) rem)) subst n1 seen)) ((xa-vlin-p t0) (xa-gtyp-occurs-n uid (xa-ffi-cstr-saved-regs (nth 2 t0) rem) subst n1 seen))
         (t (xa-gtyp-occurs-n uid rem subst n1 seen))))))
 
 ;; Zips two parallel type-argument lists onto the unification constraint stack.
@@ -2677,14 +2559,8 @@
 (def xa-gtyp-gradual-compat-p (g (s str)) -> bool
   (let ((c (nth 1 g)))
     (cond
-      ((equal c "vec") (equal s "vec"))
-      ((equal c "tuple") (equal s "vec"))
-      ((equal c "list") (or (equal s "list") (equal s "pair")))
-      ((equal c "map") (equal s "map"))
-      ((equal c "pair") (or (equal s "pair") (equal s "list")))
-      ((equal c "pvec") (equal s "pvec"))
-      ((equal c "future") (equal s "future"))
-      ((equal c "pid") (equal s "pid"))
+      ((equal c "vec") (equal s "vec")) ((equal c "tuple") (equal s "vec")) ((equal c "list") (or (equal s "list") (equal s "pair"))) ((equal c "map") (equal s "map"))
+      ((equal c "pair") (or (equal s "pair") (equal s "list"))) ((equal c "pvec") (equal s "pvec")) ((equal c "future") (equal s "future")) ((equal c "pid") (equal s "pid"))
       (t nil))))
 
 ;; Tests gradual compatibility between a statically heterogeneous container `("h" ctor)` and a bare
@@ -2716,8 +2592,7 @@
 ;; `obl` (`xa-gtyp-mk-het-list`), dropping empty trailing slots so a list owing nothing keeps its old shape.
 (def xa-gtyp-mk-h (ctor ds obl)
   (cond
-    ((pairp obl) (list "h" ctor (if (pairp ds) ds nil) obl))
-    ((pairp ds) (list "h" ctor ds))
+    ((pairp obl) (list "h" ctor (if (pairp ds) ds nil) obl)) ((pairp ds) (list "h" ctor ds))
     (t (list "h" ctor))))
 
 ;; Obligation slot (slot 3) of a heterogeneous type: the element types owing a negative effect claim, else nil.
@@ -2741,9 +2616,7 @@
     (reverse acc)
     (let ((d (xa-gtyp-deref (car ts) subst)))
       (cond
-        ((xa-air-h2l-bce-mem-p d acc) (xa-gtyp-het-distinct (cdr ts) subst acc n))
-        ((>= n (xa-gtyp-or-lim)) nil)
-        ((null (xa-gtyp-het-closed-p (list d) subst 0)) nil)
+        ((xa-air-h2l-bce-mem-p d acc) (xa-gtyp-het-distinct (cdr ts) subst acc n)) ((>= n (xa-gtyp-or-lim)) nil) ((null (xa-gtyp-het-closed-p (list d) subst 0)) nil)
         (t (xa-gtyp-het-distinct (cdr ts) subst (cons d acc) (+ n 1)))))))
 
 ;; Explicit-stack test that a type term is closed and first-order within a 64-node budget: no gradual `any`,
@@ -2754,8 +2627,7 @@
     t
     (let ((t0 (xa-gtyp-deref (car stk) subst)) (rem (cdr stk)))
       (cond
-        ((> n 64) nil)
-        ((null t0) nil)
+        ((> n 64) nil) ((null t0) nil)
         ((stringp t0) (if (or (equal t0 "fn") (equal t0 "__het__")) nil (xa-gtyp-het-closed-p rem subst (+ n 1))))
         ((null (pairp t0)) nil)
         ((or (equal (car t0) "g") (equal (car t0) "m"))
@@ -2767,8 +2639,7 @@
            (xa-gtyp-het-closed-p (if (pairp lits) (xa-rev-prepend lits rem) rem) subst (+ n 1))))
         ((or (equal (car t0) "or") (equal (car t0) "values"))
          (xa-gtyp-het-closed-p (xa-rev-prepend (nth 1 t0) rem) subst (+ n 1)))
-        ((equal (car t0) "?") (xa-gtyp-het-closed-p (cons (nth 1 t0) rem) subst (+ n 1)))
-        ((equal (car t0) "u") (xa-gtyp-het-closed-p (cons (nth 1 t0) (cons (nth 2 t0) rem)) subst (+ n 1)))
+        ((equal (car t0) "?") (xa-gtyp-het-closed-p (cons (nth 1 t0) rem) subst (+ n 1))) ((equal (car t0) "u") (xa-gtyp-het-closed-p (cons (nth 1 t0) (cons (nth 2 t0) rem)) subst (+ n 1)))
         (t nil)))))
 
 ;; True when a heterogeneous list type records its element types. Only a literal (`xa-gtyp-mk-het-list`) or a
@@ -2808,14 +2679,11 @@
 ;; Tests whether every rigid effect variable string in `evs1` appears in `evs2`.
 (def xa-gtyp-evars-subset-p (evs1 evs2)
   (cond
-    ((null evs1) t)
-    ((pairp (car evs1)) (xa-gtyp-evars-subset-p (cdr evs1) evs2))
-    ((xa-str-in-list-p (car evs1) evs2) (xa-gtyp-evars-subset-p (cdr evs1) evs2))
+    ((null evs1) t) ((pairp (car evs1)) (xa-gtyp-evars-subset-p (cdr evs1) evs2)) ((xa-str-in-list-p (car evs1) evs2) (xa-gtyp-evars-subset-p (cdr evs1) evs2))
     (t nil)))
 
 ;; Tests whether an effect variable list contains an instantiated call-site effect unification variable `("euv" ...)`.
 (def xa-gtyp-evars-has-euv-p (evs)
   (cond
-    ((null evs) nil)
-    ((and (pairp (car evs)) (equal (car (car evs)) "euv")) t)
+    ((null evs) nil) ((and (pairp (car evs)) (equal (car (car evs)) "euv")) t)
     (t (xa-gtyp-evars-has-euv-p (cdr evs)))))

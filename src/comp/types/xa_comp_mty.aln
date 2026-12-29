@@ -79,22 +79,10 @@
 ;; Classes a base-type string occupies (`"__unk__"` is an opaque unknown value of any runtime class).
 (def- xa-mty-base-classes (m st0)
   (cond
-    ((equal m "__unk__") (list "ANY"))
-    ((xa-nt-code-p m) (xa-mty-nt-classes (xa-nt-code-name m) st0))
-    ((xa-str-in m "i64" "fixnum") (list "FIX"))
-    ((xa-str-in m "int" "integer") (list "FIX" "BIG"))
-    ((xa-str-in m "num" "number") (list "FIX" "BIG" "F64"))
-    ((equal m "f64") (list "F64"))
-    ((equal m "str") (list "STR"))
-    ((equal m "sym") (list "SYM" "T"))
-    ((xa-sym-lit-p m) (list (cat "SYM:" (xa-sym-lit-name m))))
-    ((equal m "bool") (list "T" "NIL"))
-    ((equal m "nil") (list "NIL"))
-    ((equal m "list") (list "NIL" "PAIR"))
-    ((equal m "pair") (list "PAIR"))
-    ((xa-str-in m "vec" "tuple") (list "VEC"))
-    ((equal m "pvec") (list "PVEC"))
-    ((equal m "map") (list "MAP"))
+    ((equal m "__unk__") (list "ANY")) ((xa-nt-code-p m) (xa-mty-nt-classes (xa-nt-code-name m) st0)) ((xa-str-in m "i64" "fixnum") (list "FIX")) ((xa-str-in m "int" "integer") (list "FIX" "BIG"))
+    ((xa-str-in m "num" "number") (list "FIX" "BIG" "F64")) ((equal m "f64") (list "F64")) ((equal m "str") (list "STR")) ((equal m "sym") (list "SYM" "T"))
+    ((xa-sym-lit-p m) (list (cat "SYM:" (xa-sym-lit-name m)))) ((equal m "bool") (list "T" "NIL")) ((equal m "nil") (list "NIL")) ((equal m "list") (list "NIL" "PAIR"))
+    ((equal m "pair") (list "PAIR")) ((xa-str-in m "vec" "tuple") (list "VEC")) ((equal m "pvec") (list "PVEC")) ((equal m "map") (list "MAP"))
     ((xa-typ-is-struct-p m) (xa-mty-nom-classes (sub m 7 (len m)) st0))
     (t (list (cat "K:" m)))))
 
@@ -114,12 +102,7 @@
 ;; parametric, nullable or compound.
 (def xa-mty-nt-base-str (c)
   (cond
-    ((equal c 1) "i64")
-    ((null (stringp c)) nil)
-    ((xa-typ-rec-code-p c) "map")
-    ((xa-typ-is-tup-p c) "tuple")
-    ((xa-typ-is-vecn-p c) (xa-typ-vecn-kind c))
-    ((xa-typ-is-opt-p c) nil)
+    ((equal c 1) "i64") ((null (stringp c)) nil) ((xa-typ-rec-code-p c) "map") ((xa-typ-is-tup-p c) "tuple") ((xa-typ-is-vecn-p c) (xa-typ-vecn-kind c)) ((xa-typ-is-opt-p c) nil)
     (t c)))
 
 ;; Whether newtype pattern member `n` may accept class `cls`: exactly when its erased base's test does. The base test
@@ -128,16 +111,14 @@
 (def- xa-mty-nt-may-p (n m cls cx)
   (let ((c (xa-nte-name-code n (nth 1 cx))) (rm (xa-mty-nt-rt-member m (nth 1 cx))))
     (cond
-      ((xa-mty-nt-test-all-p c) t)
-      ((equal c 1) (xa-mty-str-may-p "i64" rm cls cx))
+      ((xa-mty-nt-test-all-p c) t) ((equal c 1) (xa-mty-str-may-p "i64" rm cls cx))
       (t (xa-mty-str-may-p c rm cls cx)))))
 
 ;; True when the runtime test of a newtype over erased base code `c` (`xa-nt-rep-test`) is `t`: the base has no
 ;; primitive guard and is no struct or ADT (a record, tuple, `bool`, nullable, union or parametric base).
 (def xa-mty-nt-test-all-p (c)
   (cond
-    ((equal c 1) nil)
-    ((stringp c) (and (null (xa-air-l-cmod-prim-guard-expr 'v c)) (null (xa-typ-is-struct-p c))))
+    ((equal c 1) nil) ((stringp c) (and (null (xa-air-l-cmod-prim-guard-expr 'v c)) (null (xa-typ-is-struct-p c))))
     (t t)))
 
 ;; Runtime view of a member for a base test: a newtype member (nominal code or generic term) carries no identity of
@@ -154,8 +135,7 @@
 ;; True when some member code of `cs` denotes the struct or ADT `nm` or is unknown.
 (def- xa-mty-rt-nom-loop (cs nm)
   (cond
-    ((null cs) nil)
-    ((or (equal (car cs) 0) (equal (xa-mty-nom (car cs)) nm)) t)
+    ((null cs) nil) ((or (equal (car cs) 0) (equal (xa-mty-nom (car cs)) nm)) t)
     (t (xa-mty-rt-nom-loop (cdr cs) nm))))
 
 ;; True for a newtype member, a nominal code or a generic newtype term: it is erased to its base, so every test of
@@ -167,19 +147,12 @@
 ;; Runtime classes of one member; unknown and parametric members are `"ANY"`.
 (def- xa-mty-classes (m st0)
   (cond
-    ((null m) (list "ANY"))
-    ((stringp m) (xa-mty-base-classes m st0))
+    ((null m) (list "ANY")) ((stringp m) (xa-mty-base-classes m st0))
     ((and (pairp m) (or (equal (car m) "g") (equal (car m) "m")))
      (let ((nm (nth 1 m)))
        (cond
-         ((not (null (xa-nt-rep nm st0))) (xa-mty-nt-classes nm st0))
-         ((xa-gtrec-name-p nm) (list "R"))
-         ((equal nm "list") (list "NIL" "PAIR"))
-         ((equal nm "pair") (list "PAIR"))
-         ((xa-str-in nm "vec" "tuple") (list "VEC"))
-         ((equal nm "pvec") (list "PVEC"))
-         ((equal nm "map") (list "MAP"))
-         ((xa-str-in nm "pid" "future") (list (cat "K:" nm)))
+         ((not (null (xa-nt-rep nm st0))) (xa-mty-nt-classes nm st0)) ((xa-gtrec-name-p nm) (list "R")) ((equal nm "list") (list "NIL" "PAIR")) ((equal nm "pair") (list "PAIR"))
+         ((xa-str-in nm "vec" "tuple") (list "VEC")) ((equal nm "pvec") (list "PVEC")) ((equal nm "map") (list "MAP")) ((xa-str-in nm "pid" "future") (list (cat "K:" nm)))
          (t (xa-mty-nom-classes nm st0)))))
     ((and (pairp m) (equal (car m) "h")) (if (equal (nth 1 m) "vec") (list "VEC") (list "NIL" "PAIR")))
     ((and (pairp m) (equal (car m) "vn"))
@@ -208,19 +181,14 @@
 ;; True when any raw type on worklist `stk` (outside quotes) contains an inline refinement spec `(Base binder pred ...)`.
 (def- xa-mty-has-inline-ref-p (stk)
   (cond
-    ((null stk) nil)
-    ((null (pairp (car stk))) (xa-mty-has-inline-ref-p (cdr stk)))
-    ((equal (xa-mpat-hn (car stk)) "quote") (xa-mty-has-inline-ref-p (cdr stk)))
-    ((xa-mpat-refine-form-p (car stk)) t)
+    ((null stk) nil) ((null (pairp (car stk))) (xa-mty-has-inline-ref-p (cdr stk))) ((equal (xa-mpat-hn (car stk)) "quote") (xa-mty-has-inline-ref-p (cdr stk))) ((xa-mpat-refine-form-p (car stk)) t)
     ((xa-asm-proper-list-p (car stk)) (xa-mty-has-inline-ref-p (xa-append-fast (cdr (car stk)) (cdr stk))))
     (t (xa-mty-has-inline-ref-p (cdr stk)))))
 
 ;; Explicit-stack stripper replacing inline refinement specs `(Base binder pred ...)` with `Base` (outside quotes).
 (def- xa-mty-strip-iref-eval (rt kstk)
   (cond
-    ((null (pairp rt)) (xa-mty-strip-iref-cont rt kstk))
-    ((equal (xa-mpat-hn rt) "quote") (xa-mty-strip-iref-cont rt kstk))
-    ((xa-mpat-refine-form-p rt) (xa-mty-strip-iref-cont (car rt) kstk))
+    ((null (pairp rt)) (xa-mty-strip-iref-cont rt kstk)) ((equal (xa-mpat-hn rt) "quote") (xa-mty-strip-iref-cont rt kstk)) ((xa-mpat-refine-form-p rt) (xa-mty-strip-iref-cont (car rt) kstk))
     ((and (xa-asm-proper-list-p rt) (pairp (cdr rt)))
      (xa-mty-strip-iref-eval (nth 1 rt) (cons (list (list (car rt)) (cdr (cdr rt))) kstk)))
     (t (xa-mty-strip-iref-cont rt kstk))))
@@ -249,10 +217,7 @@
 ;; it, but the runtime test checks no element, so the pattern would launder `any` into the narrower type.
 (def- xa-mty-sub-p (m tm cx)
   (cond
-    ((or (null tm) (xa-gtyp-ea-p tm)) t)
-    ((or (null m) (xa-gtyp-ea-p m) (equal m "__unk__")) nil)
-    ((equal m tm) t)
-    ((xa-mty-holes-p (list m) (nth 0 cx) 0) nil)
+    ((or (null tm) (xa-gtyp-ea-p tm)) t) ((or (null m) (xa-gtyp-ea-p m) (equal m "__unk__")) nil) ((equal m tm) t) ((xa-mty-holes-p (list m) (nth 0 cx) 0) nil)
     (t (not (null (car (xa-gtyp-unify-one m tm (nth 3 cx))))))))
 
 ;; True when a type term holds an `any` (nil), heterogeneous (`"__het__"`) or unresolved variable slot below its top
@@ -275,8 +240,7 @@
            (xa-mty-holes-p (cons (nth 2 d) rem) subst (+ n 1))))
         ((and (pairp d) (xa-str-in (car d) "?" "or" "u"))
          (xa-mty-holes-p (xa-append-fast (xa-mty-members d subst) rem) subst (+ n 1)))
-        ((and (pairp d) (equal (car d) "uv")) t)
-        ((and (stringp d) (xa-str-in d "vec" "list" "map" "pvec" "pair" "tuple" "fn" "pid" "future")) t)
+        ((and (pairp d) (equal (car d) "uv")) t) ((and (stringp d) (xa-str-in d "vec" "list" "map" "pvec" "pair" "tuple" "fn" "pid" "future")) t)
         (t (xa-mty-holes-p rem subst (+ n 1)))))))
 
 ;; True when a type carries an effect claim of either polarity (what a runtime test cannot check).
@@ -296,8 +260,7 @@
         ((null d) (xa-mty-exact-loop rem cx))
         ((and (pairp d) (xa-str-in (car d) "?" "or" "u"))
          (xa-mty-exact-loop (xa-append-fast (xa-mty-members d (nth 0 cx)) rem) cx))
-        ((xa-nt-code-p d) nil)
-        ((and (pairp d) (equal (car d) "g") (not (null (xa-nt-rep (nth 1 d) (nth 1 cx))))) nil)
+        ((xa-nt-code-p d) nil) ((and (pairp d) (equal (car d) "g") (not (null (xa-nt-rep (nth 1 d) (nth 1 cx))))) nil)
         ((stringp d)
          (if (xa-typ-is-struct-p d)
            (let ((tm (xa-sb-get-val (cat " ?typmeta:" (sub d 7 (len d))) (nth 1 cx))))
@@ -336,8 +299,7 @@
 ;; True when some member of `ms` may hold a header of kind `hk`: a heterogeneous slot, or one whose runtime classes may.
 (def- xa-mty-hdr-mems-p (ms hk st0)
   (cond
-    ((null ms) nil)
-    ((or (equal (car ms) "__het__") (xa-mty-hdr-cls-p (xa-mty-classes (car ms) st0) hk)) t)
+    ((null ms) nil) ((or (equal (car ms) "__het__") (xa-mty-hdr-cls-p (xa-mty-classes (car ms) st0) hk)) t)
     (t (xa-mty-hdr-mems-p (cdr ms) hk st0))))
 
 ;; True when class list `cs` holds a class a header of kind `hk` may occupy: an unknown value, a symbol (`t` and
@@ -366,21 +328,11 @@
 ;; Predicate inclusion for a base-type string member `tm` of a pattern type.
 (def- xa-mty-str-may-p (tm m cls cx)
   (cond
-    ((xa-nt-code-p tm) (xa-mty-nt-may-p (xa-nt-code-name tm) m cls cx))
-    ((xa-str-in tm "i64" "fixnum") (equal cls "FIX"))
-    ((xa-str-in tm "int" "integer") (xa-str-in cls "FIX" "BIG"))
-    ((xa-str-in tm "num" "number") (xa-str-in cls "FIX" "BIG" "F64"))
-    ((equal tm "f64") (equal cls "F64"))
-    ((equal tm "str") (equal cls "STR"))
-    ((equal tm "sym") (or (equal cls "SYM") (equal cls "T") (xa-mty-pfx-p cls "SYM:")))
-    ((xa-sym-lit-p tm) (or (equal cls "SYM") (equal cls (cat "SYM:" (xa-sym-lit-name tm)))))
-    ((equal tm "bool") (xa-str-in cls "T" "NIL"))
-    ((equal tm "nil") (equal cls "NIL"))
-    ((equal tm "list") (xa-str-in cls "NIL" "PAIR"))
-    ((equal tm "pair") (equal cls "PAIR"))
-    ((xa-str-in tm "vec" "tuple") (xa-mty-vecp-cls-p cls))
-    ((equal tm "pvec") (equal cls "PVEC"))
-    ((equal tm "map") (xa-str-in cls "MAP" "R"))
+    ((xa-nt-code-p tm) (xa-mty-nt-may-p (xa-nt-code-name tm) m cls cx)) ((xa-str-in tm "i64" "fixnum") (equal cls "FIX")) ((xa-str-in tm "int" "integer") (xa-str-in cls "FIX" "BIG"))
+    ((xa-str-in tm "num" "number") (xa-str-in cls "FIX" "BIG" "F64")) ((equal tm "f64") (equal cls "F64")) ((equal tm "str") (equal cls "STR"))
+    ((equal tm "sym") (or (equal cls "SYM") (equal cls "T") (xa-mty-pfx-p cls "SYM:"))) ((xa-sym-lit-p tm) (or (equal cls "SYM") (equal cls (cat "SYM:" (xa-sym-lit-name tm)))))
+    ((equal tm "bool") (xa-str-in cls "T" "NIL")) ((equal tm "nil") (equal cls "NIL")) ((equal tm "list") (xa-str-in cls "NIL" "PAIR")) ((equal tm "pair") (equal cls "PAIR"))
+    ((xa-str-in tm "vec" "tuple") (xa-mty-vecp-cls-p cls)) ((equal tm "pvec") (equal cls "PVEC")) ((equal tm "map") (xa-str-in cls "MAP" "R"))
     ((xa-typ-is-struct-p tm) (xa-mty-nom-may-p (sub tm 7 (len tm)) m cls cx))
     (t (equal cls (cat "K:" tm)))))
 
@@ -403,8 +355,7 @@
 ;; True when field map `fm` lacks any key of `fs` (when `req-p` is true, checks required fields only).
 (def- xa-mty-lacks-keys-p (fs fm req-p)
   (cond
-    ((null fs) nil)
-    ((and (or (not req-p) (nth 1 (car fs))) (null (has fm (car (car fs))))) t)
+    ((null fs) nil) ((and (or (not req-p) (nth 1 (car fs))) (null (has fm (car (car fs))))) t)
     (t (xa-mty-lacks-keys-p (cdr fs) fm req-p))))
 
 ;; True when some key of `as` and field map `bm` has two different singleton symbol types.
@@ -421,20 +372,13 @@
 (def- xa-mty-tm-may-p (tm m cls cx)
   (cond
     ((xa-trdyn-mty-opaque-p tm m) (xa-mty-err cx (cat "dyn values are opaque; call a trait method of " (xa-trdyn-mty-trait m))))
-    ((null tm) t)
-    ((equal cls "ANY") t)
-    ((stringp tm) (xa-mty-str-may-p tm m cls cx))
+    ((null tm) t) ((equal cls "ANY") t) ((stringp tm) (xa-mty-str-may-p tm m cls cx))
     ((and (pairp tm) (equal (car tm) "g"))
      (let ((nm (nth 1 tm)))
        (cond
          ((xa-gtrec-name-p nm) (or (equal cls "MAP") (and (equal cls "R") (null (xa-mty-recs-disjoint-p tm m cx)))))
-         ((equal nm "list") (xa-str-in cls "NIL" "PAIR"))
-         ((equal nm "pair") (equal cls "PAIR"))
-         ((xa-str-in nm "vec" "tuple") (xa-mty-vecp-cls-p cls))
-         ((equal nm "pvec") (equal cls "PVEC"))
-         ((equal nm "map") (xa-str-in cls "MAP" "R"))
-         ((xa-str-in nm "pid" "future") (equal cls (cat "K:" nm)))
-         ((not (null (xa-nt-rep nm (nth 1 cx)))) (xa-mty-nt-may-p nm m cls cx))
+         ((equal nm "list") (xa-str-in cls "NIL" "PAIR")) ((equal nm "pair") (equal cls "PAIR")) ((xa-str-in nm "vec" "tuple") (xa-mty-vecp-cls-p cls)) ((equal nm "pvec") (equal cls "PVEC"))
+         ((equal nm "map") (xa-str-in cls "MAP" "R")) ((xa-str-in nm "pid" "future") (equal cls (cat "K:" nm))) ((not (null (xa-nt-rep nm (nth 1 cx)))) (xa-mty-nt-may-p nm m cls cx))
          (t (xa-mty-nom-may-p nm m cls cx)))))
     ((and (pairp tm) (equal (car tm) "vn"))
      (if (equal (nth 1 tm) "vec") (xa-mty-vecp-cls-p cls) (equal cls (cat "K:" (nth 1 tm)))))
@@ -446,28 +390,20 @@
 ;; and a refined pattern whose predicate was erased never covers any atom.
 (def- xa-mty-tm-covers-p (tm m cls ex cx)
   (cond
-    ((eq ex 'ref) nil)
-    ((null tm) t)
-    ((equal cls "ANY") nil)
-    ((null (xa-mty-tm-may-p tm m cls cx)) nil)
-    ((equal cls "R") (xa-mty-sub-p m tm cx))
-    ((and (equal cls "SYM") (xa-sym-lit-p tm)) nil)
-    ((and (equal cls "VEC") (not (null (xa-mty-nom tm)))) nil)
-    ((and (equal cls "MAP") (pairp tm) (equal (car tm) "g") (xa-gtrec-name-p (nth 1 tm))) nil)
+    ((eq ex 'ref) nil) ((null tm) t) ((equal cls "ANY") nil) ((null (xa-mty-tm-may-p tm m cls cx)) nil) ((equal cls "R") (xa-mty-sub-p m tm cx)) ((and (equal cls "SYM") (xa-sym-lit-p tm)) nil)
+    ((and (equal cls "VEC") (not (null (xa-mty-nom tm)))) nil) ((and (equal cls "MAP") (pairp tm) (equal (car tm) "g") (xa-gtrec-name-p (nth 1 tm))) nil)
     (t (or (and (eq ex t) (null (xa-mty-nt-member-p m (nth 1 cx)))) (xa-mty-sub-p m tm cx)))))
 
 ;; True when some member of `tms` satisfies `xa-mty-tm-may-p`.
 (def- xa-mty-tms-may-p (tms m cls cx)
   (cond
-    ((null tms) nil)
-    ((xa-mty-tm-may-p (car tms) m cls cx) t)
+    ((null tms) nil) ((xa-mty-tm-may-p (car tms) m cls cx) t)
     (t (xa-mty-tms-may-p (cdr tms) m cls cx))))
 
 ;; True when some member of `tms` covers the atom.
 (def- xa-mty-tms-covers-p (tms m cls ex cx)
   (cond
-    ((null tms) nil)
-    ((xa-mty-tm-covers-p (car tms) m cls ex cx) t)
+    ((null tms) nil) ((xa-mty-tm-covers-p (car tms) m cls ex cx) t)
     (t (xa-mty-tms-covers-p (cdr tms) m cls ex cx))))
 
 ;; `(members . exactness)` of a raw pattern type (`'ref` when refined, else `t`/`nil`).
@@ -491,8 +427,7 @@
            (sub (nth 2 pf))
            (ft (if (null rf) nil (xa-gtyp-deref (nth 2 rf) (nth 0 cx)))))
       (cond
-        ((and (null rf) (null open-p) (equal (nth 1 pf) "req")) t)
-        ((and (equal (car sub) "sym") (xa-sym-lit-p ft) (not (equal ft (cat "sym:" (nth 1 sub))))) t)
+        ((and (null rf) (null open-p) (equal (nth 1 pf) "req")) t) ((and (equal (car sub) "sym") (xa-sym-lit-p ft) (not (equal ft (cat "sym:" (nth 1 sub))))) t)
         (t (xa-mty-pat-key-clash-m (cdr fs) fm open-p cx))))))
 
 ;;; ---------------------------------------------------------------------------
@@ -514,34 +449,22 @@
 ;; Predicate inclusion for a literal pattern of kind `k`.
 (def- xa-mty-lit-may-p (k cls)
   (cond
-    ((equal k "str") (equal cls "STR"))
-    ((equal k "fix") (equal cls "FIX"))
-    ((equal k "big") (equal cls "BIG"))
-    ((equal k "f64") (equal cls "F64"))
-    ((equal k "vec") (xa-mty-vecp-cls-p cls))
+    ((equal k "str") (equal cls "STR")) ((equal k "fix") (equal cls "FIX")) ((equal k "big") (equal cls "BIG")) ((equal k "f64") (equal cls "F64")) ((equal k "vec") (xa-mty-vecp-cls-p cls))
     (t t)))
 
 ;; True when some summary of `ss` may match the atom.
 (def- xa-mty-sums-may-p (ss m cls cx)
   (cond
-    ((null ss) nil)
-    ((xa-mty-sum-may-p (car ss) m cls cx) t)
+    ((null ss) nil) ((xa-mty-sum-may-p (car ss) m cls cx) t)
     (t (xa-mty-sums-may-p (cdr ss) m cls cx))))
 
 ;; True when a value of atom `(m . cls)` may match an arm with summary `s`.
 (def- xa-mty-sum-may-p (s m cls cx)
   (let ((k (car s)))
     (cond
-      ((equal k "or") (xa-mty-sums-may-p (nth 1 s) m cls cx))
-      ((equal k "w") t)
-      ((equal cls "ANY") t)
-      ((equal k "nil") (equal cls "NIL"))
-      ((equal k "t") (equal cls "T"))
-      ((equal k "sym") (or (equal cls "SYM") (equal cls (cat "SYM:" (nth 1 s)))))
-      ((equal k "lit") (xa-mty-lit-may-p (nth 1 s) cls))
-      ((equal k "pair") (equal cls "PAIR"))
-      ((equal k "vec") (xa-mty-vecp-cls-p cls))
-      ((equal k "ty") (xa-mty-tms-may-p (car (xa-mty-ty-info (nth 1 s) cx)) m cls cx))
+      ((equal k "or") (xa-mty-sums-may-p (nth 1 s) m cls cx)) ((equal k "w") t) ((equal cls "ANY") t) ((equal k "nil") (equal cls "NIL")) ((equal k "t") (equal cls "T"))
+      ((equal k "sym") (or (equal cls "SYM") (equal cls (cat "SYM:" (nth 1 s))))) ((equal k "lit") (xa-mty-lit-may-p (nth 1 s) cls)) ((equal k "pair") (equal cls "PAIR"))
+      ((equal k "vec") (xa-mty-vecp-cls-p cls)) ((equal k "ty") (xa-mty-tms-may-p (car (xa-mty-ty-info (nth 1 s) cx)) m cls cx))
       ((equal k "rec")
        (or (equal cls "MAP") (and (equal cls "R") (null (xa-mty-pat-rec-disjoint-p (nth 1 s) (nth 2 s) m cx)))))
       ((equal k "var")
@@ -555,24 +478,18 @@
 ;; True when some summary of `ss` covers the atom.
 (def- xa-mty-sums-covers-p (ss m cls cx)
   (cond
-    ((null ss) nil)
-    ((xa-mty-sum-covers-p (car ss) m cls cx) t)
+    ((null ss) nil) ((xa-mty-sum-covers-p (car ss) m cls cx) t)
     (t (xa-mty-sums-covers-p (cdr ss) m cls cx))))
 
 ;; True when every value of atom `(m . cls)` matches an (unguarded) arm with summary `s`.
 (def- xa-mty-sum-covers-p (s m cls cx)
   (let ((k (car s)))
     (cond
-      ((equal k "or") (xa-mty-sums-covers-p (nth 1 s) m cls cx))
-      ((equal k "w") t)
-      ((equal k "nil") (equal cls "NIL"))
-      ((equal k "t") (equal cls "T"))
-      ((equal k "sym") (equal cls (cat "SYM:" (nth 1 s))))
-      ((equal k "pair") (and (nth 1 s) (equal cls "PAIR")))
+      ((equal k "or") (xa-mty-sums-covers-p (nth 1 s) m cls cx)) ((equal k "w") t) ((equal k "nil") (equal cls "NIL")) ((equal k "t") (equal cls "T"))
+      ((equal k "sym") (equal cls (cat "SYM:" (nth 1 s)))) ((equal k "pair") (and (nth 1 s) (equal cls "PAIR")))
       ((equal k "ty")
        (and (nth 2 s) (let ((ti (xa-mty-ty-info (nth 1 s) cx))) (xa-mty-tms-covers-p (car ti) m cls (cdr ti) cx))))
-      ((equal k "rec") (xa-mty-rec-covers-p (nth 1 s) (nth 2 s) m cls cx))
-      ((equal k "var") (and (nth 3 s) (equal cls (cat "D:" (nth 2 s))) (equal (xa-mty-nom m) (nth 1 s))))
+      ((equal k "rec") (xa-mty-rec-covers-p (nth 1 s) (nth 2 s) m cls cx)) ((equal k "var") (and (nth 3 s) (equal cls (cat "D:" (nth 2 s))) (equal (xa-mty-nom m) (nth 1 s))))
       ((equal k "struct") (and (nth 2 s) (equal cls "S") (equal (xa-mty-nom m) (nth 1 s))))
       (t nil))))
 
@@ -580,9 +497,7 @@
 (def- xa-mty-sub-ok-p (sub ft cx)
   (let ((d (xa-gtyp-deref ft (nth 0 cx))))
     (cond
-      ((equal (car sub) "w") t)
-      ((equal (car sub) "sym") (equal d (cat "sym:" (nth 1 sub))))
-      ((equal (car sub) "nil") (equal d "nil"))
+      ((equal (car sub) "w") t) ((equal (car sub) "sym") (equal d (cat "sym:" (nth 1 sub)))) ((equal (car sub) "nil") (equal d "nil"))
       ((equal (car sub) "rec") (and (xa-gtrec-term-p d) (xa-mty-rec-covers-p (nth 1 sub) (nth 2 sub) d "R" cx)))
       ((equal (car sub) "ty") (and (nth 2 sub) (xa-mty-ty-covers-all-p (nth 1 sub) d cx)))
       (t nil))))
@@ -611,9 +526,7 @@
                   (or (equal mode "dflt")
                       (and (equal mode "opt")
                            (or (equal (car (nth 2 pf)) "w") (and (equal (car (nth 2 pf)) "nil") (null open-p))))))
-                 ((nth 1 rf) (xa-mty-sub-ok-p (nth 2 pf) (nth 2 rf) cx))
-                 ((equal mode "req") nil)
-                 ((equal mode "dflt") t)
+                 ((nth 1 rf) (xa-mty-sub-ok-p (nth 2 pf) (nth 2 rf) cx)) ((equal mode "req") nil) ((equal mode "dflt") t)
                  (t (and (equal (car (nth 2 pf)) "w") t)))))
       (and ok (xa-mty-rec-fields-ok-m (cdr fs) fm open-p cx)))))
 
@@ -639,23 +552,15 @@
 ;; True when summary `s` may match some atom of `atoms`.
 (def- xa-mty-any-may-p (s atoms ms cx)
   (cond
-    ((null atoms) nil)
-    ((xa-mty-sum-may-p s (nth (car (car atoms)) ms) (cdr (car atoms)) cx) t)
+    ((null atoms) nil) ((xa-mty-sum-may-p s (nth (car (car atoms)) ms) (cdr (car atoms)) cx) t)
     (t (xa-mty-any-may-p s (cdr atoms) ms cx))))
 
 ;; Display of an atom for the exhaustiveness diagnostic.
 (def- xa-mty-atom-disp (a ms cx)
   (let ((cls (cdr a)) (m (nth (car a) ms)))
     (cond
-      ((equal cls "FIX") "i64")
-      ((equal cls "BIG") "int outside i64")
-      ((equal cls "F64") "f64")
-      ((equal cls "STR") "str")
-      ((equal cls "SYM") "sym")
-      ((equal cls "T") "t")
-      ((equal cls "NIL") "nil")
-      ((equal cls "PAIR") "non-empty list")
-      ((xa-mty-pfx-p cls "SYM:") (cat "'" (sub cls 4 (len cls))))
+      ((equal cls "FIX") "i64") ((equal cls "BIG") "int outside i64") ((equal cls "F64") "f64") ((equal cls "STR") "str") ((equal cls "SYM") "sym") ((equal cls "T") "t") ((equal cls "NIL") "nil")
+      ((equal cls "PAIR") "non-empty list") ((xa-mty-pfx-p cls "SYM:") (cat "'" (sub cls 4 (len cls))))
       ((xa-mty-pfx-p cls "D:") (cat "variant " (cat (sub cls 2 (len cls)) (cat " of " (xa-mty-fmt m cx)))))
       (t (xa-mty-fmt m cx)))))
 
@@ -692,17 +597,14 @@
 ;; record member holding such a field (`xa-mty-rec-fld-bad-p`).
 (def- xa-mty-tms-forge-p (tms m cls cx)
   (cond
-    ((null tms) nil)
-    ((xa-mty-tm-forge-p (car tms) m cls cx) t)
+    ((null tms) nil) ((xa-mty-tm-forge-p (car tms) m cls cx) t)
     (t (xa-mty-tms-forge-p (cdr tms) m cls cx))))
 
 ;; `xa-mty-tms-forge-p` for one pattern member `tm` whose test the atom may pass: a nominal (no newtype), or a record.
 (def- xa-mty-tm-forge-p (tm m cls cx)
   (let ((nm (xa-mty-nom tm)))
     (cond
-      ((xa-mty-nt-member-p tm (nth 1 cx)) nil)
-      ((null (xa-mty-tm-may-p tm m cls cx)) nil)
-      ((not (null nm)) (xa-mty-forge-p nm nil m cls cx))
+      ((xa-mty-nt-member-p tm (nth 1 cx)) nil) ((null (xa-mty-tm-may-p tm m cls cx)) nil) ((not (null nm)) (xa-mty-forge-p nm nil m cls cx))
       ((and (pairp tm) (equal (car tm) "g") (xa-gtrec-name-p (nth 1 tm))) (xa-mty-rec-fld-bad-p tm m cx))
       (t nil))))
 
@@ -741,8 +643,7 @@
        (cond ((not (null rf)) (nth 2 rf)) ((xa-gtrec-f-open fv) (list "tp" "__xa_open_key")) (t 'none))))
     ((and (pairp m) (xa-str-in (car m) "g" "m") (equal (nth 1 m) "map") (pairp (cdr (nth 2 m))))
      (if (equal (xa-gtyp-deref (nth 1 (nth 2 m)) (nth 0 cx)) "__het__") nil (nth 1 (nth 2 m))))
-    ((and (pairp m) (equal (car m) "vn")) 'none)
-    ((xa-mty-rigid-p m) m)
+    ((and (pairp m) (equal (car m) "vn")) 'none) ((xa-mty-rigid-p m) m)
     (t nil)))
 
 ;; True when pattern type `tk` is not admissible against some atom of type `kt` (`xa-mty-adm-bad-p`).
@@ -754,8 +655,7 @@
 ;; Worker of `xa-mty-type-adm-bad-p` over the atoms of `ms`.
 (def- xa-mty-atoms-adm-bad-p (atoms ms tms tk ex cx)
   (cond
-    ((null atoms) nil)
-    ((xa-mty-adm-bad-p (nth (car (car atoms)) ms) (cdr (car atoms)) tms tk ex cx) t)
+    ((null atoms) nil) ((xa-mty-adm-bad-p (nth (car (car atoms)) ms) (cdr (car atoms)) tms tk ex cx) t)
     (t (xa-mty-atoms-adm-bad-p (cdr atoms) ms tms tk ex cx))))
 
 ;; Advice closing an admissibility diagnostic for member `m`: a newtype on either side (`nt`) shares its base's
@@ -772,8 +672,7 @@
 ;; True when a newtype member of pattern members `tms` may accept atom `(m . cls)`.
 (def- xa-mty-nt-tms-may-p (tms m cls cx)
   (cond
-    ((null tms) nil)
-    ((and (xa-mty-nt-member-p (car tms) (nth 1 cx)) (xa-mty-tm-may-p (car tms) m cls cx)) t)
+    ((null tms) nil) ((and (xa-mty-nt-member-p (car tms) (nth 1 cx)) (xa-mty-tm-may-p (car tms) m cls cx)) t)
     (t (xa-mty-nt-tms-may-p (cdr tms) m cls cx))))
 
 ;; Admissibility of a struct, variant or record arm (summary `s`, an `or` of them included) against the residual atoms
@@ -861,8 +760,7 @@
 (def- xa-mty-payload-p (nm v cx)
   (let ((tm (xa-sb-get-val (cat " ?typmeta:" nm) (nth 1 cx))))
     (cond
-      ((null (pairp tm)) t)
-      ((nth 3 tm) (xa-mty-vars-payload-p (nth 2 tm) v))
+      ((null (pairp tm)) t) ((nth 3 tm) (xa-mty-vars-payload-p (nth 2 tm) v))
       (t (pairp (nth 2 tm))))))
 
 ;; Worker of `xa-mty-payload-p` over an ADT's raw variants `(name T ...)` (a nullary one lists no type).
@@ -871,8 +769,7 @@
     ((null vs) (not (null v)))
     ((and (not (null v)) (not (equal (string-downcase (str (if (pairp (car vs)) (car (car vs)) (car vs)))) v)))
      (xa-mty-vars-payload-p (cdr vs) v))
-    ((and (pairp (car vs)) (pairp (cdr (car vs)))) t)
-    ((null v) (xa-mty-vars-payload-p (cdr vs) v))
+    ((and (pairp (car vs)) (pairp (cdr (car vs)))) t) ((null v) (xa-mty-vars-payload-p (cdr vs) v))
     (t nil)))
 
 ;; True when struct `nm` has the unboxed raw `f64` or `i64` representation codegen picks (a monomorphic struct of one to
@@ -897,8 +794,7 @@
 (def- xa-mty-vec-forge-bad-p (nm v m cx)
   (let ((tm (xa-sb-get-val (cat " ?typmeta:" nm) (nth 1 cx))))
     (cond
-      ((null (pairp tm)) t)
-      ((nth 3 tm) (xa-mty-vars-bad-p (nth 2 tm) v (nth 1 tm) m cx nil))
+      ((null (pairp tm)) t) ((nth 3 tm) (xa-mty-vars-bad-p (nth 2 tm) v (nth 1 tm) m cx nil))
       (t (xa-mty-flds-bad-p (nth 2 tm) (nth 1 tm) m cx)))))
 
 ;; Worker of `xa-mty-vec-forge-bad-p` over an ADT's raw variants `(name T ...)` (a nullary one lists no type); `hit`
@@ -915,8 +811,7 @@
 (def- xa-mty-flds-bad-p (raws tps m cx)
   (let ((ss (xa-mty-vec-slots m (xa-list-len raws) cx)))
     (cond
-      ((eq ss 'none) nil)
-      ((eq ss 'bad) t)
+      ((eq ss 'none) nil) ((eq ss 'bad) t)
       (t (null (xa-mty-slots-ok-p ss (xa-gtyp-raw-list raws (xa-gtyp-claim-tmap tps nil) (nth 1 cx) nil) cx))))))
 
 ;; Types of slots 1..`n` of a value of vector member `m` with the `n + 1` slots a header test for `n` fields requires:
@@ -947,8 +842,7 @@
 ;; True when slot types `ss` soundly fill field types `fs`, position by position (`xa-mty-slot-ok-p`).
 (def- xa-mty-slots-ok-p (ss fs cx)
   (cond
-    ((or (null ss) (null fs)) t)
-    ((xa-mty-slot-ok-p (car ss) (car fs) cx) (xa-mty-slots-ok-p (cdr ss) (cdr fs) cx))
+    ((or (null ss) (null fs)) t) ((xa-mty-slot-ok-p (car ss) (car fs) cx) (xa-mty-slots-ok-p (cdr ss) (cdr fs) cx))
     (t nil)))
 
 ;; True when every value of slot type `s` is a value of field type `f` (`xa-mty-sub-p`), or, outside `--strict-types`,
@@ -1002,8 +896,7 @@
 ;; Missing variants recorded by the expander's matrix for data type `d`, or `'all` when `d` has no entry.
 (def- xa-mty-info-missing (d info)
   (cond
-    ((null info) 'all)
-    ((equal (car (car info)) d) (nth 2 (car info)))
+    ((null info) 'all) ((equal (car (car info)) d) (nth 2 (car info)))
     (t (xa-mty-info-missing d (cdr info)))))
 
 ;; True when an atom list holds a gradual `any` member (plain `any`, explicit `("ea")`, or an unbound inference
@@ -1021,8 +914,7 @@
 ;; exists outside `--strict-types` (rigid type parameters `("tp" ...)` and opaque `"__unk__"` always require coverage).
 (def- xa-mty-chk-exhaust (res atoms ms st info cx)
   (cond
-    ((and (null (xa-gtyp-subst-strict-p (nth 0 cx))) (xa-mty-gradual-any-p atoms ms)) t)
-    ((null res) t)
+    ((and (null (xa-gtyp-subst-strict-p (nth 0 cx))) (xa-mty-gradual-any-p atoms ms)) t) ((null res) t)
     (t
      (let* ((a (car res))
             (cls (cdr a))
@@ -1068,8 +960,7 @@
 ;; Worker of `xa-mty-nt-over-nom` over the members `ms`.
 (def- xa-mty-nt-over-loop (ms nm cx)
   (cond
-    ((null ms) nil)
-    ((and (xa-mty-nt-member-p (car ms) (nth 1 cx)) (xa-mty-rt-nom-p (car ms) nm (nth 1 cx))) (car ms))
+    ((null ms) nil) ((and (xa-mty-nt-member-p (car ms) (nth 1 cx)) (xa-mty-rt-nom-p (car ms) nm (nth 1 cx))) (car ms))
     (t (xa-mty-nt-over-loop (cdr ms) nm cx))))
 
 ;; Admissibility of a plain variant `match` arm of data type `nm` over a value of static type `t0` (the legacy match a
@@ -1194,9 +1085,7 @@
 ;; the full gradual fold runs without early bailout so a negative-obligation candidate still keeps its obligation.
 (def- xa-mty-join-raw (ts dflt dyn)
   (cond
-    ((null ts) (cons dflt dyn))
-    ((null (cdr ts)) (cons (car ts) dyn))
-    ((xa-gtyp-any-nil-p ts (car dyn)) (xa-mty-join-fold ts dyn nil))
+    ((null ts) (cons dflt dyn)) ((null (cdr ts)) (cons (car ts) dyn)) ((xa-gtyp-any-nil-p ts (car dyn)) (xa-mty-join-fold ts dyn nil))
     (t (let ((r (xa-mty-join-fold ts dyn t)))
          (if (xa-mty-join-lossy-p (car r) ts (car (cdr r))) (cons (xa-gtyp-mk-or ts) dyn) r)))))
 
@@ -1221,16 +1110,13 @@
 ;; `vec` is the inferred `(vec OrderId 2)` the bare member never promised).
 (def- xa-mty-join-lossy-p (r ts subst)
   (cond
-    ((xa-gtyp-any-nil-p ts subst) nil)
-    ((null (xa-gtyp-deref r subst)) t)
-    ((null (xa-mty-loose-p r subst)) nil)
+    ((xa-gtyp-any-nil-p ts subst) nil) ((null (xa-gtyp-deref r subst)) t) ((null (xa-mty-loose-p r subst)) nil)
     (t (not (xa-mty-all-same-p ts (xa-gtyp-resolve-eval r subst nil) subst)))))
 
 ;; True when every candidate of `ts` resolves to the resolved type `rr`.
 (def- xa-mty-all-same-p (ts rr subst)
   (cond
-    ((null ts) t)
-    ((equal (xa-gtyp-resolve-eval (car ts) subst nil) rr) (xa-mty-all-same-p (cdr ts) rr subst))
+    ((null ts) t) ((equal (xa-gtyp-resolve-eval (car ts) subst nil) rr) (xa-mty-all-same-p (cdr ts) rr subst))
     (t nil)))
 
 ;; True when type `t0` is loose: it holds a hole (`xa-mty-holes-p`), an open record or an inferred vector index at any
@@ -1267,8 +1153,7 @@
       (xa-mty-clip (cdr idxs) ms term cx
         (cons
           (cond
-            ((or (xa-mty-sub-p m term cx) (xa-mty-same-adt-p m term cx)) m)
-            ((equal m "__unk__") (xa-mty-clip-unk-eval term (nth 0 cx) nil))
+            ((or (xa-mty-sub-p m term cx) (xa-mty-same-adt-p m term cx)) m) ((equal m "__unk__") (xa-mty-clip-unk-eval term (nth 0 cx) nil))
             (t (xa-mty-chk-widen m term cx)))
           acc)))))
 
@@ -1277,14 +1162,10 @@
 (def- xa-mty-clip-unk-eval (t0 subst kstk)
   (let ((d (xa-gtyp-deref t0 subst)))
     (cond
-      ((null d) (xa-mty-clip-unk-cont "__unk__" subst kstk))
-      ((xa-str-in d "vec" "tuple") (xa-mty-clip-unk-cont (list "g" "vec" (list "__unk__")) subst kstk))
-      ((equal d "pair") (xa-mty-clip-unk-cont (list "g" "pair" (list "__unk__" "__unk__")) subst kstk))
-      ((equal d "list") (xa-mty-clip-unk-cont (list "g" "list" (list "__unk__")) subst kstk))
-      ((equal d "map") (xa-mty-clip-unk-cont (list "g" "map" (list "__unk__" "__unk__")) subst kstk))
-      ((equal d "pvec") (xa-mty-clip-unk-cont (list "g" "pvec" (list "__unk__")) subst kstk))
-      ((equal d "future") (xa-mty-clip-unk-cont (list "g" "future" (list "__unk__")) subst kstk))
-      ((xa-str-in d "fn" "pid") (xa-mty-clip-unk-cont "__unk__" subst kstk))
+      ((null d) (xa-mty-clip-unk-cont "__unk__" subst kstk)) ((xa-str-in d "vec" "tuple") (xa-mty-clip-unk-cont (list "g" "vec" (list "__unk__")) subst kstk))
+      ((equal d "pair") (xa-mty-clip-unk-cont (list "g" "pair" (list "__unk__" "__unk__")) subst kstk)) ((equal d "list") (xa-mty-clip-unk-cont (list "g" "list" (list "__unk__")) subst kstk))
+      ((equal d "map") (xa-mty-clip-unk-cont (list "g" "map" (list "__unk__" "__unk__")) subst kstk)) ((equal d "pvec") (xa-mty-clip-unk-cont (list "g" "pvec" (list "__unk__")) subst kstk))
+      ((equal d "future") (xa-mty-clip-unk-cont (list "g" "future" (list "__unk__")) subst kstk)) ((xa-str-in d "fn" "pid") (xa-mty-clip-unk-cont "__unk__" subst kstk))
       ((and (pairp d) (equal (car d) "?") (pairp (cdr d)))
        (xa-mty-clip-unk-eval (nth 1 d) subst (cons (list 'opt) kstk)))
       ((and (pairp d) (equal (car d) "or") (pairp (cdr d)) (pairp (nth 1 d)))
@@ -1383,8 +1264,7 @@
 ;; True when no declared parameter name carries the effect `!` prefix.
 (def- xa-mty-no-eff-params-p (ps)
   (cond
-    ((null ps) t)
-    ((and (stringp (car ps)) (> (len (car ps)) 0) (equal (at (car ps) 0) 33)) nil)
+    ((null ps) t) ((and (stringp (car ps)) (> (len (car ps)) 0) (equal (at (car ps) 0) 33)) nil)
     (t (xa-mty-no-eff-params-p (cdr ps)))))
 
 ;; A list of `n` gradual (`nil`) type arguments.
@@ -1397,17 +1277,13 @@
 ;; Field type of key `k` contributed by non-record member `m` (record members are dispatched via `xa-mty-member-field-m`).
 (def- xa-mty-member-field (m k mode cx)
   (cond
-    ((null m) nil)
-    ((equal m "__unk__") (if (equal mode "opt") (xa-gtyp-mk-opt "__unk__") "__unk__"))
+    ((null m) nil) ((equal m "__unk__") (if (equal mode "opt") (xa-gtyp-mk-opt "__unk__") "__unk__"))
     ((and (pairp m) (xa-str-in (car m) "g" "m") (equal (nth 1 m) "map") (pairp (cdr (nth 2 m))))
      (let ((v (nth 1 (nth 2 m))))
        (cond
-         ((equal (xa-gtyp-deref v (nth 0 cx)) "__het__") (xa-mty-unk-field m cx))
-         ((equal mode "opt") (xa-gtyp-mk-opt v))
+         ((equal (xa-gtyp-deref v (nth 0 cx)) "__het__") (xa-mty-unk-field m cx)) ((equal mode "opt") (xa-gtyp-mk-opt v))
          (t v))))
-    ((equal m "map") nil)
-    ((xa-mty-nt-member-p m (nth 1 cx)) (xa-mty-nt-field m cx))
-    ((and (pairp m) (equal (car m) "tp")) (xa-mty-tp-field m mode cx))
+    ((equal m "map") nil) ((xa-mty-nt-member-p m (nth 1 cx)) (xa-mty-nt-field m cx)) ((and (pairp m) (equal (car m) "tp")) (xa-mty-tp-field m mode cx))
     ((xa-mty-may-map-p m cx) (xa-mty-unk-field m cx))
     (t 'none)))
 
@@ -1479,8 +1355,7 @@
            (ft (if (not (null rmap))
                  (let ((rf (get (cdr rmap) k)))
                    (cond
-                     ((null rf) (cond ((car rmap) (xa-mty-open-field m k cx)) ((equal mode "opt") "nil") (t 'none)))
-                     ((and (equal mode "opt") (null (nth 1 rf))) (xa-gtyp-mk-opt (nth 2 rf)))
+                     ((null rf) (cond ((car rmap) (xa-mty-open-field m k cx)) ((equal mode "opt") "nil") (t 'none))) ((and (equal mode "opt") (null (nth 1 rf))) (xa-gtyp-mk-opt (nth 2 rf)))
                      (t (nth 2 rf))))
                  (xa-mty-member-field m k mode cx))))
       (xa-mty-field-cands-m (cdr idxs) ms mfmaps k mode cx (if (eq ft 'none) acc (cons ft acc))))))
@@ -1539,8 +1414,7 @@
                 (xa-gtrec-chk-binder-cast (car dr) exp (car (cdr dr)) "record pattern default")))
          (_nt (if (null exp) t (xa-nt-gchk-refined (car dr) exp state (cdr dr)))))
     (cond
-      ((null exp) dr)
-      ((car (xa-gtyp-unify-one (car dr) exp (cdr dr))) (cons exp (cdr dr)))
+      ((null exp) dr) ((car (xa-gtyp-unify-one (car dr) exp (cdr dr))) (cons exp (cdr dr)))
       (t
        (xa-mty-err (xa-mty-cx state (cdr dr))
          (cat "record pattern default for " (cat (str (nth 2 spec)) (cat " expected " (cat (xa-mty-fmt exp (xa-mty-cx state (cdr dr)))
@@ -1565,8 +1439,7 @@
 ;; Prepends each reachable (non-`"__err__"`) binder slot type onto its per-binder candidate list.
 (def- xa-mty-mor-add-cols (slots cols acc)
   (cond
-    ((eq slots 'skip) cols)
-    ((null cols) (reverse acc))
+    ((eq slots 'skip) cols) ((null cols) (reverse acc))
     (t
      (let ((s (car slots)) (c (car cols)))
        (xa-mty-mor-add-cols (cdr slots) (cdr cols) (cons (if (equal s "__err__") c (cons s c)) acc))))))
@@ -1633,8 +1506,7 @@
        (let* ((r (xa-mty-sync e env state dyn))
               (cx (xa-mty-cx state (cdr r)))
               (_adm (cond
-                      ((null (pairp (cdr (cdr (cdr spec))))) (xa-mty-chk-adm-at (car r) spec cx))
-                      ((pairp (cdr (cdr (cdr (cdr spec))))) (xa-mty-chk-var-at (car r) spec cx))
+                      ((null (pairp (cdr (cdr (cdr spec))))) (xa-mty-chk-adm-at (car r) spec cx)) ((pairp (cdr (cdr (cdr (cdr spec))))) (xa-mty-chk-var-at (car r) spec cx))
                       (t t)))
               (bt (xa-mty-binder-type (car r) (nth 1 spec) (nth 2 spec) cx)))
          (xa-gtyp-cont (car bt) env kstk state (cdr bt))))
@@ -1658,8 +1530,7 @@
 ;; O(N + M) sorted-list merge of `fields` and `extra`, rejecting any duplicate row label.
 (def xa-gtrec-merge-sorted (as bs row acc)
   (cond
-    ((null as) (xa-rev-prepend acc bs))
-    ((null bs) (xa-rev-prepend acc as))
+    ((null as) (xa-rev-prepend acc bs)) ((null bs) (xa-rev-prepend acc as))
     ((equal (car (car as)) (car (car bs)))
      (error (cat "Type error: row " (cat (xa-gtrec-row-name row) (cat " already lacks key " (car (car as)))))))
     ((xa-rec-str-lt (car (car as)) (car (car bs)))
@@ -1724,8 +1595,7 @@
 ;; Tail-recursive conservative magnitude bound for a small refill-adjustment term; returns `0..lim` or `-1` if unbounded.
 (def- xa-air-uiv2-small-bound-wl (wl blocks valtbl (tot i64) (lim i64) (fuel i64)) -> i64
   (cond
-    ((null wl) tot)
-    ((fx<= fuel 0) -1)
+    ((null wl) tot) ((fx<= fuel 0) -1)
     (t (let* ((it (car wl)) (op (car it)) (mul (cdr it)) (rest (cdr wl)))
          (cond
            ((eq (xa-air-v-op-tag op) 'imm-i)
@@ -1757,8 +1627,7 @@
 ;; Tail-recursive alignment-chain checker tracking remaining magnitude budget `rem <= 65536`.
 (def- xa-air-uiv2-align-bounded-go (raw blocks valtbl (d i64) (rem i64) pairs) -> bool
   (cond
-    ((xa-air-uiv2-align-root-p raw blocks valtbl pairs) t)
-    ((or (fx<= d 0) (fx< rem 0)) nil)
+    ((xa-air-uiv2-align-root-p raw blocks valtbl pairs) t) ((or (fx<= d 0) (fx< rem 0)) nil)
     (t (let* ((ins (xa-air-uiv2-word-def raw blocks valtbl))
               (op (if (null ins) "" (xa-air-opt-licm-opstr (xa-air-inst-op ins)))) (as (if (null ins) nil (xa-air-inst-args ins))))
          (if (and (or (equal op "l.sub") (equal op "l.add")) (fx= (xa-list-len as) 2) (eq (xa-air-v-op-tag (car as)) 'var))
@@ -1895,8 +1764,7 @@
     (let* ((a (car ops)) (tg (xa-air-v-op-tag a)))
       (cond
         ((eq tg 'var) (let* ((v (xa-air-v-op-arg1 a)) (old (get um v))) (xa-air-sf-m61-rec-bad (cdr ops) (put um v (cons 'bad old)))))
-        ((eq tg 'blk-ref) (xa-air-sf-m61-rec-bad (xa-append-fast (xa-air-v-op-arg2 a) (cdr ops)) um))
-        ((eq tg 'sw-arm) (xa-air-sf-m61-rec-bad (cons (nth 2 a) (cdr ops)) um))
+        ((eq tg 'blk-ref) (xa-air-sf-m61-rec-bad (xa-append-fast (xa-air-v-op-arg2 a) (cdr ops)) um)) ((eq tg 'sw-arm) (xa-air-sf-m61-rec-bad (cons (nth 2 a) (cdr ops)) um))
         (t (xa-air-sf-m61-rec-bad (cdr ops) um))))))
 ;; Records instruction operand uses in `um`, classifying nested `blk-ref`/`sw-arm` args conservatively as `'bad`.
 (def- xa-air-sf-m61-rec-ops (ops item (um !map)) -> !map
@@ -1928,8 +1796,7 @@
 ;; Verify every transitive use of `wl` only observes bits `0..60` (closing over `add/sub/and/or/xor` and `(hnm, pos)`).
 (def- xa-air-sf-m61-closed-wl (wl (seen !map) um hnm (pos i64) (fuel i64)) -> bool
   (cond
-    ((null wl) t)
-    ((fx<= fuel 0) nil)
+    ((null wl) t) ((fx<= fuel 0) nil)
     (t (let ((v (car wl)) (rest (cdr wl)))
          (if (has seen v) (xa-air-sf-m61-closed-wl rest seen um hnm pos fuel)
            (let ((r (xa-air-sf-m61-check-uses (get um v) v um hnm pos rest)))
@@ -2106,9 +1973,7 @@
               (k (if ki (xa-air-v-op-arg1 (cadr as)) 0))
               (ks (if (and ki (xa-air-opt-kb-word-p k)) (xa-air-opt-kb-shcount k) 0)))
          (cond
-           ((and (>= c0 0) (fx>= ks 1)) (xa-air-opt-kb-shr c0 ks))
-           ((>= c0 0) c0)
-           ((fx>= ks 1) (- (xa-air-opt-kb-pow2 (fx- 64 ks)) 1))
+           ((and (>= c0 0) (fx>= ks 1)) (xa-air-opt-kb-shr c0 ks)) ((>= c0 0) c0) ((fx>= ks 1) (- (xa-air-opt-kb-pow2 (fx- 64 ks)) 1))
            (t -1))))
       ((and (equal op "l.sar") (fx= (xa-list-len as) 2))
        (let* ((a0 (car as)) (c0 (xa-air-kra-op-cov a0 cm c-m))
@@ -2154,8 +2019,7 @@
                    (cv (xa-air-kra-inst-cov ins c-m cm vr1 def-m valtbl))
                    (cm1
                      (cond
-                       ((>= cv 0) (put cm dn cv))
-                       ((has cm dn) (del cm dn))
+                       ((>= cv 0) (put cm dn cv)) ((has cm dn) (del cm dn))
                        (t cm))))
               (xa-air-kra-eval-iv iv (fx+ i 1) n c-m cm1 vr1 def-m valtbl))))))))
 ;; Walks one incoming edge `(ps, ea)` in lockstep and joins each `i64` param cover into `acc` (`O(|ps|)`).
@@ -2214,8 +2078,7 @@
 (def- xa-air-kra-fix (rpo (blocks vec) inc-m c-m cm vb-rng def-m valtbl (rem i64))
   (let ((r (xa-air-kra-round rpo blocks inc-m c-m cm vb-rng def-m valtbl nil)))
     (cond
-      ((not (nth 2 r)) (nth 0 r))
-      ((fx<= rem 1) nil)
+      ((not (nth 2 r)) (nth 0 r)) ((fx<= rem 1) nil)
       (t
        (xa-air-kra-fix rpo blocks inc-m c-m (nth 0 r) (nth 1 r) def-m valtbl (fx- rem 1))))))
 ;; Single-pass fused block+inst collector recording redundant `l.and` mask eliminations into `!map`s `sub`/`rw-m`.
@@ -2322,8 +2185,7 @@
 (def- xa-air-sf-sv-arm (a hc-m vb-m valtbl (tid i64) acc)
   (let* ((vn (xa-air-v-op-arg1 a)) (hc (get hc-m vn)) (ex (get vb-m vn)))
     (cond
-      ((not (null hc)) (list (xa-air-iop (xa-air-opt-kb-wrap (* 8 hc))) tid acc))
-      ((not (null ex)) (list (xa-air-vop ex) tid acc))
+      ((not (null hc)) (list (xa-air-iop (xa-air-opt-kb-wrap (* 8 hc))) tid acc)) ((not (null ex)) (list (xa-air-vop ex) tid acc))
       (t (let* ((fr (xa-air-opt-fresh-var "_svb_" tid valtbl)) (tn (car fr)))
            (list (xa-air-vop tn) (cdr fr) (cons (xa-air-mk-u1 tn "i64" "l.val.bits" a) acc)))))))
 ;; Scans all blocks for fixnum `h.const`, proven-`fix` `val` `l.select`, and matching `l.val.bits` uses.
@@ -2558,17 +2420,14 @@
           nil
           (let* ((a0 (car cas)) (a1 (cadr cas))
                  (hit (cond
-                        ((and (equal a0 (xa-air-vop pn)) (equal cop "l.ge")) (cons fb a1))
-                        ((and (equal a0 (xa-air-vop pn)) (equal cop "l.lt")) (cons tb a1))
-                        ((and (equal a1 (xa-air-vop pn)) (equal cop "l.le")) (cons fb a0))
-                        ((and (equal a1 (xa-air-vop pn)) (equal cop "l.gt")) (cons tb a0))
+                        ((and (equal a0 (xa-air-vop pn)) (equal cop "l.ge")) (cons fb a1)) ((and (equal a0 (xa-air-vop pn)) (equal cop "l.lt")) (cons tb a1))
+                        ((and (equal a1 (xa-air-vop pn)) (equal cop "l.le")) (cons fb a0)) ((and (equal a1 (xa-air-vop pn)) (equal cop "l.gt")) (cons tb a0))
                         (t nil))))
             (if (null hit) nil
               (let* ((bb (car hit)) (lim (cdr hit)) (ps (get (vec-ref fx 3) bb))
                      (sp (and (pairp ps) (null (cdr ps)) (fx= (car ps) hbid))))
                 (cond
-                  ((not sp) nil)
-                  ((xa-air-sf-ss3-lim59-p lim blks vt) (cons bb 258))
+                  ((not sp) nil) ((xa-air-sf-ss3-lim59-p lim blks vt) (cons bb 258))
                   ((or (and (eq (xa-air-v-op-tag lim) 'imm-i) (xa-air-sf-ss3-imm61-p (xa-air-v-op-arg1 lim)))
                        (and (eq (xa-air-v-op-tag lim) 'var) (xa-air-sf-ss3-direct-fit61-p (xa-air-v-op-arg1 lim) blks vt)))
                    (cons bb 1))
@@ -2579,12 +2438,10 @@
   (if (null eds) t
     (let* ((ed (car eds)) (sb (car ed)) (a (cdr ed)) (tg (xa-air-v-op-tag a))
            (ok (cond
-                 ((eq tg 'imm-i) (xa-air-sf-ss3-imm61-p (xa-air-v-op-arg1 a)))
-                 ((not (eq tg 'var)) nil)
+                 ((eq tg 'imm-i) (xa-air-sf-ss3-imm61-p (xa-air-v-op-arg1 a))) ((not (eq tg 'var)) nil)
                  (t (let ((av (xa-air-v-op-arg1 a)))
                       (cond
-                        ((equal av pn) t)
-                        ((xa-air-sf-ss3-direct-fit61-p av blks vt) t)
+                        ((equal av pn) t) ((xa-air-sf-ss3-direct-fit61-p av blks vt) t)
                         ((and (pairp guard) (not (null idom)) (xa-air-v-dom-p (car guard) sb idom))
                          (let* ((ins (xa-air-opt-def-inst0 av blks vt))
                                 (op (if (null ins) "" (xa-air-opt-licm-opstr (xa-air-inst-op ins))))
@@ -2628,8 +2485,7 @@
 (def xa-air-sf-ss3-fit61 (vn fn (blks vec) (nb i64) vt fc)
   (let ((memo (nth 0 fc)) (tgts (nth 1 fc)) (pb (nth 2 fc)) (fx (nth 3 fc)))
     (cond
-      ((has memo vn) (cons (get memo vn) fc))
-      ((xa-air-sf-ss3-direct-fit61-p vn blks vt) (cons t (list (put memo vn t) tgts pb fx)))
+      ((has memo vn) (cons (get memo vn) fc)) ((xa-air-sf-ss3-direct-fit61-p vn blks vt) (cons t (list (put memo vn t) tgts pb fx)))
       ((not (equal (str (xa-air-v-val-type vn vt)) "i64")) (cons nil (list (put memo vn nil) tgts pb fx)))
       (t
        (let* ((pb1 (if (eq pb 'uninit)
@@ -2643,8 +2499,7 @@
              (if bad (cons nil (list (put memo vn nil) tgts1 pb1 fx))
                (let ((eds (get (car pb1) vn)))
                  (cond
-                   ((null eds) (cons nil (list (put memo vn nil) tgts1 pb1 fx)))
-                   ((xa-air-sf-ss3-eds-ok-p eds vn nil blks vt nil) (cons t (list (put memo vn t) tgts1 pb1 fx)))
+                   ((null eds) (cons nil (list (put memo vn nil) tgts1 pb1 fx))) ((xa-air-sf-ss3-eds-ok-p eds vn nil blks vt nil) (cons t (list (put memo vn t) tgts1 pb1 fx)))
                    ((xa-air-v-has-attr-p (xa-air-blk-attrs blk) "loop-header")
                     (let* ((fx1 (if (eq fx 'uninit) (xa-air-opt-loop-fcx fn) fx))
                            (g (if (null fx1) nil (xa-air-sf-ss3-hdr-guard vn blk hb blks vt fx1)))
@@ -2679,8 +2534,7 @@
       (let ((alt
               (let ((f (if (null fw-m) nil (get fw-m v))))
                 (cond
-                  ((stringp f) f)
-                  ((null vb-m) nil)
+                  ((stringp f) f) ((null vb-m) nil)
                   (t (get vb-m v))))))
         (if (stringp alt) (xa-air-ipa-ub-raw1 alt ub-m bnd-m) nil)))))
 
@@ -2769,8 +2623,7 @@
 ;; True when every loop value in `us` is defined in loop `lp` and dominates every predecessor in `eps`.
 (def xa-air-opt-loop-all-in-preds-p (us eps lp fx) -> bool
   (cond
-    ((null eps) t)
-    ((xa-air-opt-loop-all-in-p us (car eps) lp fx) (xa-air-opt-loop-all-in-preds-p us (cdr eps) lp fx))
+    ((null eps) t) ((xa-air-opt-loop-all-in-p us (car eps) lp fx) (xa-air-opt-loop-all-in-preds-p us (cdr eps) lp fx))
     (t nil)))
 
 ;; Retarget every unique predecessor in `eps` to pass `vops` on its edge(s) to exit block `en`, updating `rm`.
@@ -2872,8 +2725,7 @@
            (c3 (if (fx< c2 0) -1 (string-find s ":" (fx+ c2 1))))
            (sc (if (fx< c3 0) n (let ((p (string-find s ";" (fx+ c3 1)))) (if (fx< p 0) n p)))))
       (cond
-        ((fx< c3 0) nil)
-        ((not (equal (sub s (fx+ c3 1) sc) "200")) t)
+        ((fx< c3 0) nil) ((not (equal (sub s (fx+ c3 1) sc) "200")) t)
         (t (xa-air-ipa-ub-has-nonlge-p s (fx+ sc 1) n))))))
 
 ;; True when `fn` carries an `"ipa-ub"` attribute with any non-`len-ge` (`sh != 200`) bound (retains legacy `K=0..3` entries, excludes length-only `:200`).

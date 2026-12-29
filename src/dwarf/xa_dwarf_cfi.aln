@@ -69,10 +69,7 @@
         (let* ((sib-p (fx= rm 4))
                (base (if (and sib-p (fx< (fx+ j 1) end)) (fxand (char-code-at s (fx+ j 1)) 7) -1))
                (disp (cond
-                       ((fx= md 1) 1)
-                       ((fx= md 2) 4)
-                       ((fx= rm 5) 4)
-                       ((and sib-p (fx= base 5)) 4)
+                       ((fx= md 1) 1) ((fx= md 2) 4) ((fx= rm 5) 4) ((and sib-p (fx= base 5)) 4)
                        (t 0)))
                (n (fx+ 1 (fx+ (if sib-p 1 0) disp))))
           (if (fx> (fx+ j n) end) -1 n))))))
@@ -81,16 +78,8 @@
 ;; ModRM reg field `reg` (only the `F6`/`F7` group depends on it).
 (def- xa-dwc-imm-size (ik op fl rex reg)
   (cond
-    ((fx= ik 0) 0)
-    ((fx= ik 1) 1)
-    ((fx= ik 2) (if (fx= (fxand fl 1) 0) 4 2))
-    ((fx= ik 3) 2)
-    ((fx= ik 4) (cond ((not (fx= (fxand rex 8) 0)) 8) ((not (fx= (fxand fl 1) 0)) 2) (t 4)))
-    ((fx= ik 5) (if (fx= (fxand fl 2) 0) 8 4))
-    ((fx= ik 6) 3)
-    ((fx>= reg 2) 0)
-    ((fx= op 246) 1)
-    ((fx= (fxand fl 1) 0) 4)
+    ((fx= ik 0) 0) ((fx= ik 1) 1) ((fx= ik 2) (if (fx= (fxand fl 1) 0) 4 2)) ((fx= ik 3) 2) ((fx= ik 4) (cond ((not (fx= (fxand rex 8) 0)) 8) ((not (fx= (fxand fl 1) 0)) 2) (t 4)))
+    ((fx= ik 5) (if (fx= (fxand fl 2) 0) 8 4)) ((fx= ik 6) 3) ((fx>= reg 2) 0) ((fx= op 246) 1) ((fx= (fxand fl 1) 0) 4)
     (t 2)))
 
 ;; ---------------------------------------------------------------------------
@@ -122,9 +111,7 @@
         (is8 (or (fx= op 128) (fx= op 130)))
         (rsp64 (and (fx= (fxshr m 6) 3) (fx= (xa-dwc-mrm m rex) 4) (not (fx= (fxand rex 8) 0)))))
     (cond
-      ((fx= reg 7) (xa-dwc-pk len 0 0))
-      ((and rsp64 (not is8) (fx= reg 5)) (xa-dwc-pk len 3 (xa-dwc-simm s k isz)))
-      ((and rsp64 (not is8) (fx= reg 0)) (xa-dwc-pk len 4 (xa-dwc-simm s k isz)))
+      ((fx= reg 7) (xa-dwc-pk len 0 0)) ((and rsp64 (not is8) (fx= reg 5)) (xa-dwc-pk len 3 (xa-dwc-simm s k isz))) ((and rsp64 (not is8) (fx= reg 0)) (xa-dwc-pk len 4 (xa-dwc-simm s k isz)))
       (t (xa-dwc-clobber len (xa-dwc-rm-dest-mask m rex is8))))))
 
 ;; Classify `89`/`8B` register moves: `mov rbp, rsp` and `mov rsp, rbp` (64-bit) are tracked; any other write to
@@ -178,21 +165,15 @@
 (def- xa-dwc-cls-alu (len op m rex)
   (let ((lo (fxand op 7)))
     (cond
-      ((fx= (fxshr op 3) 7) (xa-dwc-pk len 0 0))
-      ((fx= lo 0) (xa-dwc-clobber len (xa-dwc-rm-dest-mask m rex t)))
-      ((fx= lo 1) (xa-dwc-clobber len (xa-dwc-rm-dest-mask m rex nil)))
-      ((fx= lo 2) (xa-dwc-clobber len (xa-dwc-dest-mask (xa-dwc-mreg m rex) t rex)))
-      ((fx= lo 3) (xa-dwc-clobber len (xa-dwc-dest-mask (xa-dwc-mreg m rex) nil rex)))
+      ((fx= (fxshr op 3) 7) (xa-dwc-pk len 0 0)) ((fx= lo 0) (xa-dwc-clobber len (xa-dwc-rm-dest-mask m rex t))) ((fx= lo 1) (xa-dwc-clobber len (xa-dwc-rm-dest-mask m rex nil)))
+      ((fx= lo 2) (xa-dwc-clobber len (xa-dwc-dest-mask (xa-dwc-mreg m rex) t rex))) ((fx= lo 3) (xa-dwc-clobber len (xa-dwc-dest-mask (xa-dwc-mreg m rex) nil rex)))
       (t (xa-dwc-pk len 0 0)))))
 
 ;; Classify the `FF` group: inc/dec, near/far call, near/far indirect jump and push.
 (def- xa-dwc-cls-ff (len m rex)
   (let ((reg (fxand (fxshr m 3) 7)))
     (cond
-      ((fx<= reg 1) (xa-dwc-clobber len (xa-dwc-rm-dest-mask m rex nil)))
-      ((fx<= reg 3) (xa-dwc-pk len 18 (xa-dwc-no-target)))
-      ((fx<= reg 5) (xa-dwc-pk len 11 0))
-      ((fx= reg 6) (xa-dwc-pk len 1 16))
+      ((fx<= reg 1) (xa-dwc-clobber len (xa-dwc-rm-dest-mask m rex nil))) ((fx<= reg 3) (xa-dwc-pk len 18 (xa-dwc-no-target))) ((fx<= reg 5) (xa-dwc-pk len 11 0)) ((fx= reg 6) (xa-dwc-pk len 1 16))
       (t (xa-dwc-pk len 0 0)))))
 
 ;; Classify one-byte opcodes `40`-`9F` that need special handling (push/pop, jcc, group 1, moves, lea, xchg).
@@ -201,8 +182,7 @@
     ((and (fx>= op 80) (fx<= op 87)) (xa-dwc-pk len 1 (fxor (fxand op 7) (if (fx= (fxand rex 1) 0) 0 8))))
     ((and (fx>= op 88) (fx<= op 95)) (xa-dwc-pk len 2 (fxor (fxand op 7) (if (fx= (fxand rex 1) 0) 0 8))))
     ((or (fx= op 99) (fx= op 105) (fx= op 107)) (xa-dwc-clobber len (xa-dwc-dest-mask (xa-dwc-mreg m rex) nil rex)))
-    ((or (fx= op 104) (fx= op 106)) (xa-dwc-pk len 1 16))
-    ((and (fx>= op 112) (fx<= op 127)) (xa-dwc-pk len 10 (xa-dwc-simm s k isz)))
+    ((or (fx= op 104) (fx= op 106)) (xa-dwc-pk len 1 16)) ((and (fx>= op 112) (fx<= op 127)) (xa-dwc-pk len 10 (xa-dwc-simm s k isz)))
     ((and (fx>= op 128) (fx<= op 131)) (xa-dwc-cls-grp1 s k isz len op m rex))
     ((or (fx= op 134) (fx= op 135))
      (xa-dwc-clobber len (fxor (xa-dwc-dest-mask (xa-dwc-mreg m rex) (fx= op 134) rex) (xa-dwc-rm-dest-mask m rex (fx= op 134)))))
@@ -211,14 +191,11 @@
      (if (fx= (fxshr m 6) 3) (xa-dwc-cls-mov len m rex (xa-dwc-mrm m rex) (xa-dwc-mreg m rex)) (xa-dwc-cls-store s j len m rex)))
     ((fx= op 138) (xa-dwc-clobber len (xa-dwc-dest-mask (xa-dwc-mreg m rex) t rex)))
     ((fx= op 139) (xa-dwc-cls-mov len m rex (xa-dwc-mreg m rex) (if (fx= (fxshr m 6) 3) (xa-dwc-mrm m rex) -1)))
-    ((fx= op 140) (xa-dwc-clobber len (xa-dwc-rm-dest-mask m rex nil)))
-    ((fx= op 141) (xa-dwc-cls-lea s j len m rex))
+    ((fx= op 140) (xa-dwc-clobber len (xa-dwc-rm-dest-mask m rex nil))) ((fx= op 141) (xa-dwc-cls-lea s j len m rex))
     ((fx= op 143) (if (fx= (fxshr m 6) 3) (xa-dwc-pk len 2 (xa-dwc-mrm m rex)) (xa-dwc-pk len 2 16)))
     ((and (fx>= op 145) (fx<= op 151))
      (xa-dwc-clobber len (xa-dwc-dest-mask (fxor (fxand op 7) (if (fx= (fxand rex 1) 0) 0 8)) nil rex)))
-    ((fx= op 144) (xa-dwc-clobber len (if (fx= (fxand rex 1) 0) 0 (xa-dwc-dest-mask 8 nil rex))))
-    ((fx= op 156) (xa-dwc-pk len 1 16))
-    ((fx= op 157) (xa-dwc-pk len 2 16))
+    ((fx= op 144) (xa-dwc-clobber len (if (fx= (fxand rex 1) 0) 0 (xa-dwc-dest-mask 8 nil rex)))) ((fx= op 156) (xa-dwc-pk len 1 16)) ((fx= op 157) (xa-dwc-pk len 2 16))
     (t (xa-dwc-pk len 0 0))))
 
 ;; Classify one-byte opcodes `A0`-`FF`: moves of immediates, shifts, returns, `leave`, traps, relative
@@ -232,12 +209,8 @@
     ((or (fx= op 192) (fx= op 208) (fx= op 210) (fx= op 198)) (xa-dwc-clobber len (xa-dwc-rm-dest-mask m rex t)))
     ((and (fx= op 199) (fx= m 248)) (xa-dwc-pk len 10 (xa-dwc-simm s k isz)))
     ((or (fx= op 193) (fx= op 209) (fx= op 211) (fx= op 199)) (xa-dwc-clobber len (xa-dwc-rm-dest-mask m rex nil)))
-    ((or (fx= op 194) (fx= op 195) (fx= op 202) (fx= op 203)) (xa-dwc-pk len 8 0))
-    ((fx= op 200) (xa-dwc-pk len 15 0))
-    ((fx= op 201) (xa-dwc-pk len 7 0))
-    ((or (fx= op 204) (fx= op 244)) (xa-dwc-pk len 12 0))
-    ((and (fx>= op 224) (fx<= op 227)) (xa-dwc-pk len 10 (xa-dwc-simm s k isz)))
-    ((fx= op 232) (xa-dwc-pk len 18 (xa-dwc-simm s k isz)))
+    ((or (fx= op 194) (fx= op 195) (fx= op 202) (fx= op 203)) (xa-dwc-pk len 8 0)) ((fx= op 200) (xa-dwc-pk len 15 0)) ((fx= op 201) (xa-dwc-pk len 7 0))
+    ((or (fx= op 204) (fx= op 244)) (xa-dwc-pk len 12 0)) ((and (fx>= op 224) (fx<= op 227)) (xa-dwc-pk len 10 (xa-dwc-simm s k isz))) ((fx= op 232) (xa-dwc-pk len 18 (xa-dwc-simm s k isz)))
     ((or (fx= op 233) (fx= op 235)) (xa-dwc-pk len 9 (xa-dwc-simm s k isz)))
     ((or (fx= op 246) (fx= op 247))
      (let ((reg (fxand (fxshr m 3) 7)))
@@ -252,17 +225,14 @@
 (def- xa-dwc-cls-1b (s j k isz len op rex)
   (let ((m (if (fx< j 0) 0 (char-code-at s j))))
     (cond
-      ((fx< op 64) (if (fx< j 0) (xa-dwc-pk len 0 0) (xa-dwc-cls-alu len op m rex)))
-      ((fx< op 160) (xa-dwc-cls-1b-mid s j k isz len op m rex))
+      ((fx< op 64) (if (fx< j 0) (xa-dwc-pk len 0 0) (xa-dwc-cls-alu len op m rex))) ((fx< op 160) (xa-dwc-cls-1b-mid s j k isz len op m rex))
       (t (xa-dwc-cls-1b-hi s k isz len op m rex)))))
 
 ;; Classify a two-byte (`0F xx`) instruction whose immediate (if any) has `isz` bytes at `k`; vector operations never
 ;; write a general-purpose register except the listed move-mask, extract and convert-to-integer forms.
 (def- xa-dwc-cls-0f (s k isz len op m rex fl)
   (cond
-    ((fx= op 11) (xa-dwc-pk len 12 0))
-    ((and (fx>= op 128) (fx<= op 143)) (xa-dwc-pk len 10 (xa-dwc-simm s k isz)))
-    ((or (fx= op 160) (fx= op 168)) (xa-dwc-pk len 1 16))
+    ((fx= op 11) (xa-dwc-pk len 12 0)) ((and (fx>= op 128) (fx<= op 143)) (xa-dwc-pk len 10 (xa-dwc-simm s k isz))) ((or (fx= op 160) (fx= op 168)) (xa-dwc-pk len 1 16))
     ((or (fx= op 161) (fx= op 169)) (xa-dwc-pk len 2 16))
     ((and (fx>= op 200) (fx<= op 207))
      (xa-dwc-clobber len (xa-dwc-dest-mask (fxor (fxand op 7) (if (fx= (fxand rex 1) 0) 0 8)) nil rex)))
@@ -340,9 +310,7 @@
     0
     (let ((op (char-code-at s i)))
       (cond
-        ((fx= op 56) (xa-dwc-dec-0f3 s st (fx+ i 1) end rex 0))
-        ((fx= op 58) (xa-dwc-dec-0f3 s st (fx+ i 1) end rex 1))
-        ((and (or (fx= op 120) (fx= op 121)) (not (fx= (fxand fl 9) 0))) 0)
+        ((fx= op 56) (xa-dwc-dec-0f3 s st (fx+ i 1) end rex 0)) ((fx= op 58) (xa-dwc-dec-0f3 s st (fx+ i 1) end rex 1)) ((and (or (fx= op 120) (fx= op 121)) (not (fx= (fxand fl 9) 0))) 0)
         (t
          (let* ((code (fx- (char-code-at (xa-dwc-op2-tbl) op) 48)) (j (fx+ i 1)))
            (if (fx= (fxand code 1) 0)
@@ -413,8 +381,7 @@
         ((xa-dwc-legacy-pfx-p b)
          (xa-dwc-dec-pfx s st (fx+ i 1) end
            (fxor fl (cond ((fx= b 102) 1) ((fx= b 103) 2) ((fx= b 243) 4) ((fx= b 242) 8) (t 0))) 0))
-        ((and (fx>= b 64) (fx<= b 79)) (xa-dwc-dec-pfx s st (fx+ i 1) end fl b))
-        ((fx= b 15) (xa-dwc-dec-0f s st (fx+ i 1) end fl rex))
+        ((and (fx>= b 64) (fx<= b 79)) (xa-dwc-dec-pfx s st (fx+ i 1) end fl b)) ((fx= b 15) (xa-dwc-dec-0f s st (fx+ i 1) end fl rex))
         ((or (fx= b 196) (fx= b 197) (fx= b 98)) (if (fx= rex 0) (xa-dwc-dec-vex s st i end b) 0))
         (t (xa-dwc-dec-1b s st i end fl rex))))))
 
@@ -442,8 +409,7 @@
                 (let* ((mo (fx+ i 2))
                        (reg (if (fx< mo nxt) (fxand (fxshr (char-code-at s mo) 3) 7) 0))
                        (w (cond
-                            ((or (fx= op 0) (fx= op 1) (fx= op 174) (fx= op 163) (fx= op 171) (fx= op 179) (fx= op 187)) -1)
-                            ((fx= op 199) (if (fx= reg 1) 16 -1))
+                            ((or (fx= op 0) (fx= op 1) (fx= op 174) (fx= op 163) (fx= op 171) (fx= op 179) (fx= op 187)) -1) ((fx= op 199) (if (fx= reg 1) 16 -1))
                             (t 64))))
                   (cons mo w)))
                (t nil)))))
@@ -458,9 +424,7 @@
          (let* ((mo (fx+ i 1))
                 (reg (if (fx< mo nxt) (fxand (fxshr (char-code-at s mo) 3) 7) 0))
                 (w (cond
-                     ((fx= b 141) 1)
-                     ((and (fx>= b 216) (fx<= b 223)) -1)
-                     ((fx= b 255) (if (or (fx= reg 3) (fx= reg 5) (fx= reg 7)) -1 8))
+                     ((fx= b 141) 1) ((and (fx>= b 216) (fx<= b 223)) -1) ((fx= b 255) (if (or (fx= reg 3) (fx= reg 5) (fx= reg 7)) -1 8))
                      (t 8))))
            (cons mo w)))
         (t nil)))))
@@ -539,8 +503,7 @@
 (def- xa-dwc-st-pop (sp fp sv r)
   (let ((sp2 (if (or (fx< sp 8) (fx= r 4)) -1 (fx- sp 8))))
     (cond
-      ((not (fx= r 5)) (xa-dwc-st sp2 fp sv))
-      ((and (fx>= sp 8) (fx= sv sp)) (xa-dwc-st sp2 -1 0))
+      ((not (fx= r 5)) (xa-dwc-st sp2 fp sv)) ((and (fx>= sp 8) (fx= sv sp)) (xa-dwc-st sp2 -1 0))
       (t (xa-dwc-st sp2 -1 (if (fx= sv 0) -1 sv))))))
 
 ;; Transfer one decoded instruction `pk` over a state; a weak state stays weak, so a path that only exists if a call
@@ -576,8 +539,7 @@
          (r (xa-dwc-step-frame st pk a64))
          (cm (xa-dwc-st-csm st)))
     (cond
-      ((fx= k 26) (xa-dwc-st-with-csm r (fxor cm (xa-dwc-cs-bit a))))
-      ((or (fx= k 21) (fx= k 25)) (xa-dwc-st-with-csm r 63))
+      ((fx= k 26) (xa-dwc-st-with-csm r (fxor cm (xa-dwc-cs-bit a)))) ((or (fx= k 21) (fx= k 25)) (xa-dwc-st-with-csm r 63))
       ((or (fx= k 6) (fx= k 7) (fx= k 14) (fx= k 15) (fx= k 20)
            (and (fx= k 22) (fx= (xa-dwc-st-sv r) 0))
            (and (fx= k 2) (fx= a 5)))
@@ -633,9 +595,7 @@
 (def xa-dwc-merge (old new)
   (let ((ow (xa-dwc-st-weak-p old)) (nw (xa-dwc-st-weak-p new)))
     (cond
-      ((fx< old 0) new)
-      ((and nw (not ow)) old)
-      ((and ow (not nw)) new)
+      ((fx< old 0) new) ((and nw (not ow)) old) ((and ow (not nw)) new)
       (ow (xa-dwc-st-weak (xa-dwc-meet (xa-dwc-st-strip old) (xa-dwc-st-strip new))))
       (t (xa-dwc-meet old new)))))
 
@@ -660,10 +620,7 @@
 ;; is caught.
 (def xa-dwc-fn-check-targets (s i end base tgts a64)
   (cond
-    ((null tgts) t)
-    ((fx< (car tgts) (fx- i base)) nil)
-    ((fx= (car tgts) (fx- i base)) (xa-dwc-fn-check-targets s i end base (cdr tgts) a64))
-    ((fx>= i end) nil)
+    ((null tgts) t) ((fx< (car tgts) (fx- i base)) nil) ((fx= (car tgts) (fx- i base)) (xa-dwc-fn-check-targets s i end base (cdr tgts) a64)) ((fx>= i end) nil)
     (t
      (let ((pk (if a64 (xa-dwa-decode s i end) (xa-dwc-decode s i end))))
        (if (fx= pk 0) nil (xa-dwc-fn-check-targets s (fx+ i (xa-dwc-pk-len pk)) end base tgts a64))))))
@@ -691,8 +648,7 @@
 ;; `.debug_loc` follow the real local edge; any external or out-of-function target becomes `xa-dwc-no-target`.
 (def xa-dwc-mark-relocs (evs off fnlen rel-m acc)
   (cond
-    ((null rel-m) evs)
-    ((null evs) (reverse acc))
+    ((null rel-m) evs) ((null evs) (reverse acc))
     (t (let* ((ev (car evs)) (rel (car ev)) (pk (cdr ev)) (k (xa-dwc-pk-kind pk)) (ln (xa-dwc-pk-len pk))
               (fpos (fx+ off (fx+ rel (fx- ln 4))))
               (hit (and (or (fx= k 9) (fx= k 10) (fx= k 18)) (fx>= ln 4)
@@ -721,9 +677,7 @@
 ;; Merge two ascending integer lists onto a reversed accumulator, returning the merged ascending list.
 (def xa-dwc-merge-asc (a b acc)
   (cond
-    ((null a) (xa-dwc-rev-onto acc b))
-    ((null b) (xa-dwc-rev-onto acc a))
-    ((fx< (car b) (car a)) (xa-dwc-merge-asc a (cdr b) (cons (car b) acc)))
+    ((null a) (xa-dwc-rev-onto acc b)) ((null b) (xa-dwc-rev-onto acc a)) ((fx< (car b) (car a)) (xa-dwc-merge-asc a (cdr b) (cons (car b) acc)))
     (t (xa-dwc-merge-asc (cdr a) b (cons (car a) acc)))))
 
 ;; Prepend the reverse of `rev` onto `tail`.
@@ -732,8 +686,7 @@
 ;; One pairwise merge pass over a list of ascending runs.
 (def- xa-dwc-merge-pass (runs acc)
   (cond
-    ((null runs) (reverse acc))
-    ((null (cdr runs)) (reverse (cons (car runs) acc)))
+    ((null runs) (reverse acc)) ((null (cdr runs)) (reverse (cons (car runs) acc)))
     (t (xa-dwc-merge-pass (cddr runs) (cons (xa-dwc-merge-asc (car runs) (cadr runs) nil) acc)))))
 
 ;; Merge passes until one run remains.
@@ -743,8 +696,7 @@
 ;; Split an integer list into ascending runs (one element each when out of order), in order.
 (def- xa-dwc-runs (xs cur acc)
   (cond
-    ((null xs) (reverse (if (null cur) acc (cons (reverse cur) acc))))
-    ((or (null cur) (fx>= (car xs) (car cur))) (xa-dwc-runs (cdr xs) (cons (car xs) cur) acc))
+    ((null xs) (reverse (if (null cur) acc (cons (reverse cur) acc)))) ((or (null cur) (fx>= (car xs) (car cur))) (xa-dwc-runs (cdr xs) (cons (car xs) cur) acc))
     (t (xa-dwc-runs (cdr xs) (list (car xs)) (cons (reverse cur) acc)))))
 
 ;; Ascending merge sort of an integer list (bottom-up over natural runs, tail-recursive throughout).
@@ -754,8 +706,7 @@
 ;; Drop adjacent duplicates of an ascending integer list.
 (def xa-dwc-dedup (xs prev acc)
   (cond
-    ((null xs) (reverse acc))
-    ((fx= (car xs) prev) (xa-dwc-dedup (cdr xs) prev acc))
+    ((null xs) (reverse acc)) ((fx= (car xs) prev) (xa-dwc-dedup (cdr xs) prev acc))
     (t (xa-dwc-dedup (cdr xs) (car xs) (cons (car xs) acc)))))
 
 ;; Join a block's fall-through state `cur` (-1 after a path end) with the state branches recorded for it (`pd`,
@@ -789,9 +740,7 @@
 ;; (-1 none yet, -2 two paths disagree).
 (def- xa-dwc-sp-walk (work all fnlen fuel res rk)
   (cond
-    ((fx= res -2) -1)
-    ((or (null work) (fx<= fuel 0)) (if (fx< res 0) -1 res))
-    ((null (car (car work))) (xa-dwc-sp-walk (cdr work) all fnlen (fx- fuel 1) res rk))
+    ((fx= res -2) -1) ((or (null work) (fx<= fuel 0)) (if (fx< res 0) -1 res)) ((null (car (car work))) (xa-dwc-sp-walk (cdr work) all fnlen (fx- fuel 1) res rk))
     (t
      (let* ((es (car (car work)))
             (d (cdr (car work)))
@@ -803,8 +752,7 @@
             (f (fx- fuel 1)))
        (cond
          ((or (fx= k 1) (fx= k 21) (fx= k 26)) (xa-dwc-sp-walk (cons (cons (cdr es) (fx+ d 8)) rest) all fnlen f res rk))
-         ((fx= k 2) (xa-dwc-sp-walk (cons (cons (cdr es) (fx- d 8)) rest) all fnlen f res rk))
-         ((fx= k 3) (xa-dwc-sp-walk (cons (cons (cdr es) (fx+ d a)) rest) all fnlen f res rk))
+         ((fx= k 2) (xa-dwc-sp-walk (cons (cons (cdr es) (fx- d 8)) rest) all fnlen f res rk)) ((fx= k 3) (xa-dwc-sp-walk (cons (cons (cdr es) (fx+ d a)) rest) all fnlen f res rk))
          ((fx= k 4) (xa-dwc-sp-walk (cons (cons (cdr es) (fx- d a)) rest) all fnlen f res rk))
          ((or (fx= k 18) (fx= k 23) (fx= k 25)) (xa-dwc-sp-walk (cons (cons (cdr es) d) rest) all fnlen f res rk))
          ((or (fx= k 8) (and (fx= k 9) (fx< tg 0)))
@@ -831,8 +779,7 @@
       out
       (let ((v (xa-dwc-sp-lookahead rest all fnlen 0 64 rk)))
         (cond
-          ((fx< v 0) out)
-          ((xa-dwc-st-weak-p out) (xa-dwc-st-weak (xa-dwc-st v (xa-dwc-st-fp out) (xa-dwc-st-sv out))))
+          ((fx< v 0) out) ((xa-dwc-st-weak-p out) (xa-dwc-st-weak (xa-dwc-st v (xa-dwc-st-fp out) (xa-dwc-st-sv out))))
           (t (xa-dwc-st v (xa-dwc-st-fp out) (xa-dwc-st-sv out))))))))
 
 ;; The fallback state for blocks no edge reaches, updated from the state `in` entering a block: the latest strong
@@ -842,10 +789,7 @@
 ;; that has them saved: blocks entered only by an indirect jump (`case` jump-table arms) run inside the frame body.
 (def- xa-dwc-body-next (in body)
   (cond
-    ((fx< (xa-dwc-st-fp in) 0) body)
-    ((and (xa-dwc-st-cs-p body) (not (xa-dwc-st-cs-p in))) body)
-    ((not (xa-dwc-st-weak-p in)) (xa-dwc-st-strip in))
-    ((fx< (xa-dwc-st-fp body) 0) (xa-dwc-st-strip in))
+    ((fx< (xa-dwc-st-fp in) 0) body) ((and (xa-dwc-st-cs-p body) (not (xa-dwc-st-cs-p in))) body) ((not (xa-dwc-st-weak-p in)) (xa-dwc-st-strip in)) ((fx< (xa-dwc-st-fp body) 0) (xa-dwc-st-strip in))
     (t body)))
 
 ;; Prune any x86-64 rsp-frame callee-saved bit whose save slot lies below the current stack pointer (`slot > sp`).
@@ -891,8 +835,7 @@
 (def- xa-dwc-sweep-fix (pts evs pending fnlen seed left a64 cs rk)
   (let ((r (xa-dwc-sweep pts evs evs pending fnlen seed (xa-dwc-rule-entry a64) 0 (xa-dwc-st-strip seed) nil nil a64 cs rk)))
     (cond
-      ((not (at r 2)) (if (null (at r 0)) (list 0) (at r 0)))
-      ((fx<= left 0) nil)
+      ((not (at r 2)) (if (null (at r 0)) (list 0) (at r 0))) ((fx<= left 0) nil)
       (t (xa-dwc-sweep-fix pts evs (at r 1) fnlen seed (fx- left 1) a64 cs rk)))))
 
 ;; Reversed call-frame instructions of the function `[off, off+fnlen)` of `s` from entry state `seed` (and optional
@@ -980,21 +923,17 @@
            (adj (fx= (car ev) end))
            (nend (fx+ (car ev) (xa-dwc-pk-len (cdr ev)))))
       (cond
-        ((and (fx= phase 0) (or (fx= k 10) (fx= k 23))) (xa-dwc-cs-scan-acc (cdr evs) 0 8 -1 nil tgts))
-        ((and (fx= phase 0) (fx= k 1) (fx= a 5)) (xa-dwc-cs-scan-acc (cdr evs) 1 16 nend nil tgts))
+        ((and (fx= phase 0) (or (fx= k 10) (fx= k 23))) (xa-dwc-cs-scan-acc (cdr evs) 0 8 -1 nil tgts)) ((and (fx= phase 0) (fx= k 1) (fx= a 5)) (xa-dwc-cs-scan-acc (cdr evs) 1 16 nend nil tgts))
         ((and (fx= phase 0) (fx= k 1) (xa-dwc-cs-reg-p a)
               (or (fx= (car ev) 0) (not (xa-dwc-cs-target-in-p tgts (car ev))))
               (not (xa-dwc-evs-has-rbp-p (cdr evs))))
          (xa-dwc-cs-scan-acc (cdr evs) 6 16 nend (list (vec a 16 (car ev))) tgts))
-        ((fx= phase 0) nil)
-        ((not adj) (if (null acc) nil (cons (xa-dwc-cs-phase-tag phase) acc)))
+        ((fx= phase 0) nil) ((not adj) (if (null acc) nil (cons (xa-dwc-cs-phase-tag phase) acc)))
         ((xa-dwc-cs-target-in-p tgts (car ev))
          (cond
-           ((and (fx>= phase 4) (fx<= phase 5)) (if (null acc) nil (cons t acc)))
-           ((xa-dwc-cs-consumes-p phase k a sp acc) nil)
+           ((and (fx>= phase 4) (fx<= phase 5)) (if (null acc) nil (cons t acc))) ((xa-dwc-cs-consumes-p phase k a sp acc) nil)
            (t (if (null acc) nil (cons (xa-dwc-cs-phase-tag phase) acc)))))
-        ((and (fx= phase 1) (fx= k 5)) (xa-dwc-cs-scan-acc (cdr evs) 2 sp nend nil tgts))
-        ((and (fx= phase 2) (fx= k 1) (fx= a 16)) (xa-dwc-cs-scan-acc (cdr evs) 3 (fx+ sp 8) nend nil tgts))
+        ((and (fx= phase 1) (fx= k 5)) (xa-dwc-cs-scan-acc (cdr evs) 2 sp nend nil tgts)) ((and (fx= phase 2) (fx= k 1) (fx= a 16)) (xa-dwc-cs-scan-acc (cdr evs) 3 (fx+ sp 8) nend nil tgts))
         ((and (fx>= phase 2) (fx<= phase 3) (fx= k 1) (xa-dwc-cs-reg-p a))
          (xa-dwc-cs-scan-acc (cdr evs) 3 (fx+ sp 8) nend (cons (vec a (fx+ sp 8) (car ev)) acc) tgts))
         ((and (fx>= phase 2) (fx<= phase 3) (fx= k 3) (null acc))
@@ -1012,8 +951,7 @@
 (def- xa-dwc-cs-scan (evs phase sp end acc tgts)
   (let ((r (xa-dwc-cs-scan-acc evs phase sp end acc tgts)))
     (cond
-      ((null r) nil)
-      ((eq (car r) 'rsp) (xa-dwc-cs-result-rsp (cdr r)))
+      ((null r) nil) ((eq (car r) 'rsp) (xa-dwc-cs-result-rsp (cdr r)))
       (t (xa-dwc-cs-result (cdr r))))))
 
 ;; Scan the prologue of `[off, off+fnlen)` and, for raw-frame `mov [rbp-d], reg` saves, drop any trailing candidate
@@ -1021,9 +959,7 @@
 (def- xa-dwc-cs-scan-checked (s off fnlen evs tgts)
   (let ((r (xa-dwc-cs-scan-acc evs 0 0 -1 nil tgts)))
     (cond
-      ((null r) nil)
-      ((eq (car r) 'rsp) (xa-dwc-cs-result-rsp (cdr r)))
-      ((not (car r)) (xa-dwc-cs-result (cdr r)))
+      ((null r) nil) ((eq (car r) 'rsp) (xa-dwc-cs-result-rsp (cdr r))) ((not (car r)) (xa-dwc-cs-result (cdr r)))
       (t
        (let* ((acc (cdr r))
               (last-off (at (car acc) 2))
@@ -1036,8 +972,7 @@
 ;; True when `saves` (`(reg . slot)` list) contains the exact `(r . slot)` pair.
 (def- xa-dwc-cs-match-save-p (saves r slot)
   (cond
-    ((null saves) nil)
-    ((and (fx= (car (car saves)) r) (fx= (cdr (car saves)) slot)) t)
+    ((null saves) nil) ((and (fx= (car (car saves)) r) (fx= (cdr (car saves)) slot)) t)
     (t (xa-dwc-cs-match-save-p (cdr saves) r slot))))
 
 ;; True when a write/lea covering `[disp, disp+w)` relative to `rbp` overlaps CFA slot `slot` (`[rbp-(slot-16), +8)`).
@@ -1047,16 +982,14 @@
 ;; True when any `(disp . w)` entry in `bad` overlaps CFA slot `slot`.
 (def- xa-dwc-cs-slot-clob-p (slot bad)
   (cond
-    ((null bad) nil)
-    ((xa-dwc-cs-slot-hit-p slot (car (car bad)) (cdr (car bad))) t)
+    ((null bad) nil) ((xa-dwc-cs-slot-hit-p slot (car (car bad)) (cdr (car bad))) t)
     (t (xa-dwc-cs-slot-clob-p slot (cdr bad)))))
 
 ;; Keep the longest forward prefix of raw-frame save records `fwd` whose slots are never clobbered in `bad`, returned
 ;; reversed (matching `xa-dwc-cs-result`).
 (def- xa-dwc-cs-keep-clean (fwd bad acc)
   (cond
-    ((null fwd) acc)
-    ((xa-dwc-cs-slot-clob-p (at (car fwd) 1) bad) acc)
+    ((null fwd) acc) ((xa-dwc-cs-slot-clob-p (at (car fwd) 1) bad) acc)
     (t (xa-dwc-cs-keep-clean (cdr fwd) bad (cons (car fwd) acc)))))
 
 ;; True when the ModRM memory operand at `j` is SIB-indexed with base `rbp` (`mod` 1 or 2, `rm=4`, `base=5`, no REX.B).
@@ -1069,20 +1002,16 @@
 ;; indexed `rbp` SIB write, or nil when the operand does not address `rbp`.
 (def- xa-dwc-rbp-wr-modrm (s j rex end w)
   (cond
-    ((or (fx<= w 0) (fx>= j end) (fx= (fxshr (char-code-at s j) 6) 3)) nil)
-    ((xa-dwc-mem-rbp-p s j rex) (cons (xa-dwc-mem-disp s j) w))
-    ((xa-dwc-mem-rbp-sib-p s j rex end) 'all)
+    ((or (fx<= w 0) (fx>= j end) (fx= (fxshr (char-code-at s j) 6) 3)) nil) ((xa-dwc-mem-rbp-p s j rex) (cons (xa-dwc-mem-disp s j) w)) ((xa-dwc-mem-rbp-sib-p s j rex end) 'all)
     (t nil)))
 
 ;; Write width (bytes) of a 1-byte opcode `op` whose ModRM reg field is `reg` when writing to memory (or `lea`), else 0.
 (def- xa-dwc-wr-w-1b (op reg)
   (cond
-    ((and (fx< op 56) (fx<= (fxand op 7) 1)) 8)
-    ((and (fx>= op 128) (fx<= op 131) (not (fx= reg 7))) 8)
+    ((and (fx< op 56) (fx<= (fxand op 7) 1)) 8) ((and (fx>= op 128) (fx<= op 131) (not (fx= reg 7))) 8)
     ((or (fx= op 134) (fx= op 135) (fx= op 136) (fx= op 137) (fx= op 140) (fx= op 141) (fx= op 143)
          (fx= op 192) (fx= op 193) (fx= op 198) (fx= op 199) (and (fx>= op 208) (fx<= op 211))) 8)
-    ((and (or (fx= op 246) (fx= op 247)) (or (fx= reg 2) (fx= reg 3))) 8)
-    ((and (or (fx= op 254) (fx= op 255)) (fx<= reg 1)) 8)
+    ((and (or (fx= op 246) (fx= op 247)) (or (fx= reg 2) (fx= reg 3))) 8) ((and (or (fx= op 254) (fx= op 255)) (fx<= reg 1)) 8)
     (t 0)))
 
 ;; Write width (bytes) of a `0F xx` opcode `op` with prefix flags `fl` and ModRM reg field `reg`, else 0.
@@ -1114,8 +1043,7 @@
         ((xa-dwc-legacy-pfx-p b)
          (xa-dwc-rbp-wr-pfx s st (fx+ i 1) end
            (fxor fl (cond ((fx= b 102) 1) ((fx= b 103) 2) ((fx= b 243) 4) ((fx= b 242) 8) (t 0))) 0))
-        ((and (fx>= b 64) (fx<= b 79)) (xa-dwc-rbp-wr-pfx s st (fx+ i 1) end fl b))
-        ((fx= b 15) (xa-dwc-rbp-wr-0f s (fx+ i 1) end fl rex))
+        ((and (fx>= b 64) (fx<= b 79)) (xa-dwc-rbp-wr-pfx s st (fx+ i 1) end fl b)) ((fx= b 15) (xa-dwc-rbp-wr-0f s (fx+ i 1) end fl rex))
         ((and (fx= rex 0) (or (fx= b 196) (fx= b 197) (fx= b 98))) (xa-dwc-rbp-wr-vex s i end b))
         (t
          (let* ((code (fx- (char-code-at (xa-dwc-op1-tbl) b) 48)) (j (fx+ i 1)))
@@ -1178,17 +1106,13 @@
                               (xa-dwc-cs-match-save-p saves (fxand a 31) (fx+ 16 (fxshr a 5)))))
                (ndup (cond
                        (dup-save 4)
-                       ((and (fx= k 1) (fx= a 5)) 1)
-                       ((and (fx= dup 1) (fx= k 5)) 2)
-                       ((and (fx= dup 2) (fx= k 1) (fx= a 16)) 3)
-                       ((and (or (fx= dup 2) (fx= dup 3)) (fx= k 3)) 4)
+                       ((and (fx= k 1) (fx= a 5)) 1) ((and (fx= dup 1) (fx= k 5)) 2) ((and (fx= dup 2) (fx= k 1) (fx= a 16)) 3) ((and (or (fx= dup 2) (fx= dup 3)) (fx= k 3)) 4)
                        (t 0))))
           (if dup-save
             (xa-dwc-cs-raw-clobbers s ni end saves 4 acc)
             (let ((wr (xa-dwc-rbp-wr-pfx s i i end 0 0)))
               (cond
-                ((eq wr 'all) 'all)
-                ((null wr) (xa-dwc-cs-raw-clobbers s ni end saves ndup acc))
+                ((eq wr 'all) 'all) ((null wr) (xa-dwc-cs-raw-clobbers s ni end saves ndup acc))
                 (t (xa-dwc-cs-raw-clobbers s ni end saves ndup (cons wr acc)))))))))))
 
 ;; True when xa-dwc-cs-scan-acc would take event kind `k` (arg `a`) into the frame setup at `phase` (1..3): a branch
@@ -1238,8 +1162,7 @@
 ;; Events with the push (or raw-frame store) at offset `p` re-kinded 21 (or 25), or each offset in list `p` re-kinded 26.
 (def- xa-dwc-cs-mark (evs p acc)
   (cond
-    ((pairp p) (xa-dwc-cs-mark-rsp evs p acc))
-    ((null evs) (reverse acc))
+    ((pairp p) (xa-dwc-cs-mark-rsp evs p acc)) ((null evs) (reverse acc))
     ((fx= (car (car evs)) p)
      (let* ((pk (cdr (car evs))) (k2 (if (fx= (xa-dwc-pk-kind pk) 23) 25 21)))
        (xa-dwc-rev-onto (cons (cons p (xa-dwc-pk (xa-dwc-pk-len pk) k2 (xa-dwc-pk-arg pk))) acc) (cdr evs))))
@@ -1269,8 +1192,7 @@
          (svr (if (and (fx> sv 0) (not (fx= (fxand sv 7) 0))) -1 sv))
          (csm (fxshl (xa-dwc-st-csm st) 44)))
     (cond
-      ((fx>= fp 0) (fx+ (fx+ (fx+ 6 (fxshl fp 3)) (fxshl (fx+ svr 1) 24)) csm))
-      ((fx>= sp 0) (fx+ (fx+ (fx+ 7 (fxshl sp 3)) (fxshl (fx+ svr 1) 24)) csm))
+      ((fx>= fp 0) (fx+ (fx+ (fx+ 6 (fxshl fp 3)) (fxshl (fx+ svr 1) 24)) csm)) ((fx>= sp 0) (fx+ (fx+ (fx+ 7 (fxshl sp 3)) (fxshl (fx+ svr 1) 24)) csm))
       (t 0))))
 
 ;; 6-bit callee-saved register bitmask of rule `r`.
@@ -1319,8 +1241,7 @@
 ;; Push the AArch64 rule of DWARF register `r` for save slot `slot` (0 = same value, -1 = undefined).
 (def- xa-dwc-emit-a64-reg (r slot acc)
   (cond
-    ((fx> slot 0) (xa-dwc-uleb (fx/ slot 8) (cons (fxor 128 r) acc)))
-    ((fx= slot 0) (cons (fxor 192 r) acc))
+    ((fx> slot 0) (xa-dwc-uleb (fx/ slot 8) (cons (fxor 128 r) acc))) ((fx= slot 0) (cons (fxor 192 r) acc))
     (t (cons r (cons 7 acc)))))
 
 ;; Push the AArch64 rules of the frame record for x29 save slot `svr`: x29 there and x30 eight bytes above it.
@@ -1330,8 +1251,7 @@
 ;; Push the rbp rule `svr` (save slot, 0 = same value, -1 = undefined).
 (def- xa-dwc-emit-rbp (svr acc)
   (cond
-    ((fx> svr 0) (xa-dwc-uleb (fx/ svr 8) (cons 134 acc)))
-    ((fx= svr 0) (cons 198 acc))
+    ((fx> svr 0) (xa-dwc-uleb (fx/ svr 8) (cons 134 acc))) ((fx= svr 0) (cons 198 acc))
     (t (cons 6 (cons 7 acc)))))
 
 ;; Push the call-frame instructions that change rule `prev` into rule `cur` (AArch64 when `a64`: the CFA register is
@@ -1362,10 +1282,7 @@
 ;; instructions on AArch64).
 (def xa-dwc-emit-advance (d acc)
   (cond
-    ((fx<= d 0) acc)
-    ((fx< d 64) (cons (fxor 64 d) acc))
-    ((fx< d 256) (cons d (cons 2 acc)))
-    ((fx< d 65536) (xa-dwc-uint d 2 (cons 3 acc)))
+    ((fx<= d 0) acc) ((fx< d 64) (cons (fxor 64 d) acc)) ((fx< d 256) (cons d (cons 2 acc))) ((fx< d 65536) (xa-dwc-uint d 2 (cons 3 acc)))
     (t (xa-dwc-uint d 4 (cons 4 acc)))))
 
 ;; Reversed call-frame instructions of one function at offset `off` of `s`, or nil when it cannot be described.
@@ -1378,8 +1295,7 @@
     ((vecp seed-kind)
      (xa-dwc-fn-rows-cs-rel s off fnlen (at seed-kind 0) a64 rel-m
        (if (fx> (vec-len seed-kind) 1) (at seed-kind 1) nil)))
-    ((fx= seed-kind 2) (list (if a64 30 16) 7))
-    ((fx= seed-kind 1) (xa-dwc-fn-rows-rel s off fnlen (xa-dwc-st-frame) a64 rel-m))
+    ((fx= seed-kind 2) (list (if a64 30 16) 7)) ((fx= seed-kind 1) (xa-dwc-fn-rows-rel s off fnlen (xa-dwc-st-frame) a64 rel-m))
     (t (xa-dwc-fn-rows-rel s off fnlen (if a64 (xa-dwc-st-entry-a64) (xa-dwc-st-entry)) a64 rel-m))))
 
 (def xa-dwc-fn-ops (s off fnlen seed-kind a64) (xa-dwc-fn-ops-rel s off fnlen seed-kind a64 nil))
@@ -1493,8 +1409,7 @@
 (def- xa-dwa-spcs-fp-to-gpr-p (w)
   (let ((opc (fxand (fxshr w 16) 7)))
     (cond
-      ((fx= (fxand w 1595997184) 505413632) (or (fx< opc 2) (fx= opc 4) (fx= opc 5) (fx= opc 6)))
-      ((fx= (fxand w 1595932672) 503316480) (fx< opc 2))
+      ((fx= (fxand w 1595997184) 505413632) (or (fx< opc 2) (fx= opc 4) (fx= opc 5) (fx= opc 6))) ((fx= (fxand w 1595932672) 503316480) (fx< opc 2))
       (t (or (fx= (fxand w 3219192832) 234892288) (fx= (fxand w 3219192832) 234896384))))))
 
 ;; True when `evs` contains at least one `sub sp` (kind 3) and only SP-leaf events (`sub/add sp`, `ret`, `b`, `b.cond`).
@@ -1503,8 +1418,7 @@
     saw-sub
     (let ((k (xa-dwc-pk-kind (cdr (car evs)))))
       (cond
-        ((fx= k 3) (xa-dwa-spcs-evs-ok-p (cdr evs) t))
-        ((or (fx= k 4) (fx= k 8) (fx= k 9) (fx= k 10)) (xa-dwa-spcs-evs-ok-p (cdr evs) saw-sub))
+        ((fx= k 3) (xa-dwa-spcs-evs-ok-p (cdr evs) t)) ((or (fx= k 4) (fx= k 8) (fx= k 9) (fx= k 10)) (xa-dwa-spcs-evs-ok-p (cdr evs) saw-sub))
         (t nil)))))
 
 ;; Largest branch target offset in `tgts`, or `-1` when empty (`O(|tgts|)`).
@@ -1536,8 +1450,7 @@
 ;; True when any index `j != idx` in `slots` already claims CFA slot `slot`.
 (def- xa-dwa-spcs-slot-taken-p (slots j idx slot)
   (cond
-    ((fx>= j 18) nil)
-    ((and (not (fx= j idx)) (fx= (i64-vec-ref slots j) slot)) t)
+    ((fx>= j 18) nil) ((and (not (fx= j idx)) (fx= (i64-vec-ref slots j) slot)) t)
     (t (xa-dwa-spcs-slot-taken-p slots (fx+ j 1) idx slot))))
 
 ;; Record CFA slot `slot` (`> 0`, 8-aligned) for `idx` in `slots`, returning updated `slots` or `nil` on conflict.
@@ -1546,15 +1459,13 @@
     nil
     (let ((cur (i64-vec-ref slots idx)))
       (cond
-        ((fx= cur slot) slots)
-        ((and (fx= cur 0) (not (xa-dwa-spcs-slot-taken-p slots 0 idx slot))) (i64-vec-set slots idx slot))
+        ((fx= cur slot) slots) ((and (fx= cur 0) (not (xa-dwa-spcs-slot-taken-p slots 0 idx slot))) (i64-vec-set slots idx slot))
         (t nil)))))
 
 ;; True when any active register in `cm` has its CFA save slot strictly below the new stack pointer (`slot > sp`).
 (def- xa-dwa-spcs-slots-above-p (slots cm sp j)
   (cond
-    ((or (fx= cm 0) (fx>= j 18)) nil)
-    ((and (not (fx= (fxand cm (fxshl 1 j)) 0)) (fx> (i64-vec-ref slots j) sp)) t)
+    ((or (fx= cm 0) (fx>= j 18)) nil) ((and (not (fx= (fxand cm (fxshl 1 j)) 0)) (fx> (i64-vec-ref slots j) sp)) t)
     (t (xa-dwa-spcs-slots-above-p slots cm sp (fx+ j 1)))))
 
 ;; True when `[sp + so, sp + so + width)` overlaps any active 8-byte save slot `[sp + (sp - slot), +8)` in `cm`.
@@ -1612,8 +1523,7 @@
         cm
         (let ((bit (fxshl 1 idx)))
           (cond
-            ((fx= (fxand cm bit) 0) -1)
-            ((fx= (fx- sp so) (i64-vec-ref slots idx)) (fxand cm (fxxor bit 262143)))
+            ((fx= (fxand cm bit) 0) -1) ((fx= (fx- sp so) (i64-vec-ref slots idx)) (fxand cm (fxxor bit 262143)))
             (t cm)))))))
 
 ;; Strict fail-closed DP-immediate (`op0 & 14 == 8`) write mask, rejecting MTE `ADDG`/`SUBG`, unallocated opcodes,
@@ -1630,10 +1540,8 @@
                  (and (fx= rn 31) (or (fx= s-bit 0) (fx< rd 31))))
            'bad
            (xa-dwa-spcs-gpr-bit rd))))
-      ((fx= grp 4) (if (and (not (fx= opc 3)) (fx= rd 31)) 'bad (xa-dwa-spcs-gpr-bit rd)))
-      ((fx= grp 5) (if (fx= opc 1) 'bad (xa-dwa-spcs-gpr-bit rd)))
-      ((fx= grp 6) (if (fx= opc 3) 'bad (xa-dwa-spcs-gpr-bit rd)))
-      ((fx= grp 7) (if (not (fx= opc 0)) 'bad (xa-dwa-spcs-gpr-bit rd)))
+      ((fx= grp 4) (if (and (not (fx= opc 3)) (fx= rd 31)) 'bad (xa-dwa-spcs-gpr-bit rd))) ((fx= grp 5) (if (fx= opc 1) 'bad (xa-dwa-spcs-gpr-bit rd)))
+      ((fx= grp 6) (if (fx= opc 3) 'bad (xa-dwa-spcs-gpr-bit rd))) ((fx= grp 7) (if (not (fx= opc 0)) 'bad (xa-dwa-spcs-gpr-bit rd)))
       (t 'bad))))
 
 ;; Strict fail-closed DP-register (`op0 & 7 == 5`) write mask, rejecting `add/sub sp` (`Rd == 31` on extended-reg),
@@ -1647,15 +1555,12 @@
     (cond
       ((fx= b28 0)
        (cond
-         ((fx= b24 0) (xa-dwa-spcs-gpr-bit rd))
-         ((fx= (fxand sub4 1) 0) (if (fx= (fxshr sub4 1) 7) 'bad (xa-dwa-spcs-gpr-bit rd)))
-         ((not (fx= (fxand sub4 6) 0)) 'bad)
+         ((fx= b24 0) (xa-dwa-spcs-gpr-bit rd)) ((fx= (fxand sub4 1) 0) (if (fx= (fxshr sub4 1) 7) 'bad (xa-dwa-spcs-gpr-bit rd))) ((not (fx= (fxand sub4 6) 0)) 'bad)
          ((or (and (fx= s-bit 0) (fx= rd 31))
               (and (fx= rn 31) (or (fx= s-bit 0) (fx< rd 31))))
           'bad)
          (t (xa-dwa-spcs-gpr-bit rd))))
-      ((fx= sub4 0) (if (fx= (fxand (fxshr w 10) 63) 0) (xa-dwa-spcs-gpr-bit rd) 'bad))
-      ((fx= sub4 2) (if (and (fx= s-bit 1) (fx= (fxand w 16) 0)) 0 'bad))
+      ((fx= sub4 0) (if (fx= (fxand (fxshr w 10) 63) 0) (xa-dwa-spcs-gpr-bit rd) 'bad)) ((fx= sub4 2) (if (and (fx= s-bit 1) (fx= (fxand w 16) 0)) 0 'bad))
       ((fx= sub4 4) (if (fx= s-bit 0) (xa-dwa-spcs-gpr-bit rd) 'bad))
       ((fx= sub4 6)
        (if (not (fx= s-bit 0))
@@ -1677,12 +1582,9 @@
   (cond
     (v
      (cond
-       ((or (fx= opc 0) (and (fx= sz 0) (fx= opc 2))) 'st)
-       ((or (fx= opc 1) (and (fx= sz 0) (fx= opc 3))) 'ld)
+       ((or (fx= opc 0) (and (fx= sz 0) (fx= opc 2))) 'st) ((or (fx= opc 1) (and (fx= sz 0) (fx= opc 3))) 'ld)
        (t nil)))
-    ((fx= opc 0) 'st)
-    ((and (fx= sz 3) (fx= opc 2)) 'prfm)
-    ((and (fx>= sz 2) (fx= opc 3)) nil)
+    ((fx= opc 0) 'st) ((and (fx= sz 3) (fx= opc 2)) 'prfm) ((and (fx>= sz 2) (fx= opc 3)) nil)
     (t 'ld)))
 
 ;; Strict fail-closed Load/Store (`op0 & 5 == 4`) write mask: rejects `stnp`/`sttr`/`[sp, xN]`/atomics/unmodeled `[sp]` stores.
@@ -1699,9 +1601,7 @@
               (ok-sz (if v (fx<= sz 2) (or (fx= sz 0) (fx= sz 2) (and ld (fx= sz 1)))))
               (wb (or (fx= idx 1) (fx= idx 3))))
          (cond
-           ((or (not ok-sz) (and (fx= rn 31) (not (fx= idx 2)))) 'bad)
-           ((and wb ld (not v) (or (fx= rn rd) (fx= rn rt2)) (fx< rn 31)) 'bad)
-           ((not ld) (if wb (xa-dwa-spcs-gpr-bit rn) 0))
+           ((or (not ok-sz) (and (fx= rn 31) (not (fx= idx 2)))) 'bad) ((and wb ld (not v) (or (fx= rn rd) (fx= rn rt2)) (fx< rn 31)) 'bad) ((not ld) (if wb (xa-dwa-spcs-gpr-bit rn) 0))
            ((and (fx= rd rt2) (or v (fx< rd 31))) 'bad)
            (t (let ((mb (if wb (xa-dwa-spcs-gpr-bit rn) 0))
                     (m1 (xa-dwa-spcs-reg-bit v rd))
@@ -1715,8 +1615,7 @@
              (b21 (fxand (fxshr w 21) 1))
              (m2 (fxand (fxshr w 10) 3)))
          (cond
-           ((null sk) 'bad)
-           ((and (fx= b21 0) (fx= m2 0)) (if (eq sk 'ld) (xa-dwa-spcs-reg-bit v rd) 0))
+           ((null sk) 'bad) ((and (fx= b21 0) (fx= m2 0)) (if (eq sk 'ld) (xa-dwa-spcs-reg-bit v rd) 0))
            ((and (fx= b21 0) (or (fx= m2 1) (fx= m2 3)))
             (if (or (fx= rn 31) (eq sk 'prfm) (and (eq sk 'ld) (not v) (fx= rn rd) (fx< rd 31)))
               'bad
@@ -1726,9 +1625,7 @@
            ((and (fx= b21 1) (fx= m2 2))
             (let ((opt (fxand (fxshr w 13) 7)))
               (cond
-                ((not (or (fx= opt 2) (fx= opt 3) (fx= opt 6) (fx= opt 7))) 'bad)
-                ((and (eq sk 'st) (fx= rn 31)) 'bad)
-                ((eq sk 'ld) (xa-dwa-spcs-reg-bit v rd))
+                ((not (or (fx= opt 2) (fx= opt 3) (fx= opt 6) (fx= opt 7))) 'bad) ((and (eq sk 'st) (fx= rn 31)) 'bad) ((eq sk 'ld) (xa-dwa-spcs-reg-bit v rd))
                 (t 0))))
            (t 'bad))))
       ((fx= (fxand w 989855744) 402653184)
@@ -1750,12 +1647,10 @@
           0)
          ((fx= (fxand w 4294967264) 3577430528) (xa-dwa-spcs-gpr-bit rd))
          (t 'bad)))
-      ((fx= (fxand op0 14) 8) (xa-dwa-spcs-dp-imm-wmask w rd))
-      ((fx= (fxand op0 7) 5) (xa-dwa-spcs-dp-reg-wmask w rd))
+      ((fx= (fxand op0 14) 8) (xa-dwa-spcs-dp-imm-wmask w rd)) ((fx= (fxand op0 7) 5) (xa-dwa-spcs-dp-reg-wmask w rd))
       ((fx= (fxand op0 7) 7)
        (cond
-         ((xa-dwa-spcs-fp-to-gpr-p w) (xa-dwa-spcs-gpr-bit rd))
-         ((or (fx= (fxand w 4280351751) 505421824) (fx= (fxand w 4280290304) 505414656)) 0)
+         ((xa-dwa-spcs-fp-to-gpr-p w) (xa-dwa-spcs-gpr-bit rd)) ((or (fx= (fxand w 4280351751) 505421824) (fx= (fxand w 4280290304) 505414656)) 0)
          ((and (fx= (fxand (fxshr w 28) 1) 1) (not (fx= (fxand w 536870912) 0))) 'bad)
          (t (xa-dwa-spcs-reg-bit t rd))))
       ((fx= (fxand op0 5) 4) (xa-dwa-spcs-ldst-wmask w rd))
@@ -1775,9 +1670,7 @@
       ((fx= k 4)
        (let ((sp1 (fx- sp a)))
          (if (or (fx< sp1 0) (xa-dwa-spcs-slots-above-p slots cm sp1 0)) nil (cons (fx+ sp1 (fxshl cm 18)) slots))))
-      ((fx= k 8) (if (and (fx= sp 0) (fx= cm 0)) (cons 0 slots) nil))
-      ((or (fx= k 9) (fx= k 10)) (cons st slots))
-      ((not (fx= k 0)) nil)
+      ((fx= k 8) (if (and (fx= sp 0) (fx= cm 0)) (cons 0 slots) nil)) ((or (fx= k 9) (fx= k 10)) (cons st slots)) ((not (fx= k 0)) nil)
       (t
        (let ((hi (fxand w 4290773984))
              (rt (fxand w 31))
@@ -1837,13 +1730,11 @@
 (def- xa-dwa-spcs-edge (pending ev end fnlen p out rk)
   (let ((tg (xa-dwc-ev-target-ex ev fnlen t rk)))
     (cond
-      ((fx< tg 0) (if (fx= out 0) (cons pending nil) 'bad))
-      ((fx>= tg end) 'bad)
+      ((fx< tg 0) (if (fx= out 0) (cons pending nil) 'bad)) ((fx>= tg end) 'bad)
       (t
        (let ((old (get pending tg)))
          (cond
-           ((null old) (cons (put pending tg out) (fx<= tg p)))
-           ((fx= old out) (cons pending nil))
+           ((null old) (cons (put pending tg out) (fx<= tg p))) ((fx= old out) (cons pending nil))
            (t 'bad)))))))
 
 ;; One forward sweep over `[0, end)`: returns `#(ops pending slots changed used-cm saw-ret)` or `nil` on violation.
@@ -1854,9 +1745,7 @@
            (evs1 (if (null ev) evs (cdr evs)))
            (pd (get pending p))
            (in (cond ((and (fx< cur 0) (null pd)) -1)
-                     ((fx< cur 0) pd)
-                     ((null pd) cur)
-                     ((fx= cur pd) cur)
+                     ((fx< cur 0) pd) ((null pd) cur) ((fx= cur pd) cur)
                      (t -2))))
       (cond
         ((fx= in -2) nil)
@@ -1884,9 +1773,7 @@
 (def- xa-dwa-spcs-fix (s off end fnlen evs pending slots left rk)
   (let ((r (xa-dwa-spcs-sweep s off 0 end fnlen evs pending slots 0 0 0 nil 0 nil nil rk)))
     (cond
-      ((null r) nil)
-      ((not (at r 3)) (if (and (not (fx= (at r 4) 0)) (at r 5) (pairp (at r 0))) (at r 0) nil))
-      ((fx<= left 0) nil)
+      ((null r) nil) ((not (at r 3)) (if (and (not (fx= (at r 4) 0)) (at r 5) (pairp (at r 0))) (at r 0) nil)) ((fx<= left 0) nil)
       (t (xa-dwa-spcs-fix s off end fnlen evs (at r 1) (at r 2) (fx- left 1) rk)))))
 
 ;; Reversed CFI instructions for an SP-framed AArch64 leaf `[off, off + fnlen)` saving `x19..x28` and/or `d8..d15`, or `nil`.

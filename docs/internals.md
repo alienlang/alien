@@ -58,7 +58,7 @@ The compiler source is organized into **280 modular `.aln` files** (260 core mod
   - **Responsibility:** Relocatable object & binary emitters: `ELF64` (`xa_obj_elf.aln`, sizing unsized code symbols), Apple `Mach-O 64` (`xa_obj_macho.aln`), Win64 `COFF64` + `.pdata`/`.xdata` (`xa_obj_coff.aln`, which fails closed on unwind entries that are out of order, out of `.text` bounds or exceed the one-byte `UNWIND_INFO` prolog fields), and WebAssembly `.wasm` binary encoder (`xa_obj_wasm.aln`)
 - **Embedded Standard Library:**
   - **Module:** [`src/stdlib/xa_stdlib.aln`](../src/stdlib/xa_stdlib.aln)
-  - **Responsibility:** 100% tail-recursive Lisp parser ([`parse-lisp`](api-reference.md#higher-order-call-parsing-formatting-error-trapping--io-15)), `format-sexp`, 88-column `format-program`, canonical [`map-keys`](api-reference.md#persistent-32-way-hamt-maps-map) sort ([`xa-std-sort-keys`](../src/stdlib/xa_stdlib.aln#L1577)), persistent `pvec-*`
+  - **Responsibility:** 100% tail-recursive Lisp parser ([`parse-lisp`](api-reference.md#higher-order-call-parsing-formatting-error-trapping--io-15)), `format-sexp`, 88-column `format-program`, canonical [`map-keys`](api-reference.md#persistent-32-way-hamt-maps-map) sort ([`xa-std-sort-keys`](../src/stdlib/xa_stdlib.aln#L1485)), persistent `pvec-*`
 - **n/a:**
   - **Module:** [`src/stdlib/xa_stdlib_embed.aln`](../src/stdlib/xa_stdlib_embed.aln)
   - **Responsibility:** Embedded stdlib S-expression AST serialized for standalone ELF64/XAO linking
@@ -446,9 +446,9 @@ Alien's frontend ([`src/comp/macro/xa_comp_mac.aln`](../src/comp/macro/xa_comp_m
     `-with-` updater, and `vec-set` is rejected statically on any value whose static type is a declared
     `struct` or `data` type, or a union containing one, so no path writes such a field around its invariant
     and a raw-struct forgery is impossible by construction.
-  - Lowered once by AIR ([`xa-air-l-emit-one-retguard`](../src/air/xa_air_lower.aln#L2363),
-    [`xa-air-l-emit-tup-retguard`](../src/air/xa_air_lower.aln#L2069),
-    [`xa-air-l-cmod-struct-guard-expr`](../src/air/xa_air_lower_mod.aln#L259) in
+  - Lowered once by AIR ([`xa-air-l-emit-one-retguard`](../src/air/xa_air_lower.aln#L2277),
+    [`xa-air-l-emit-tup-retguard`](../src/air/xa_air_lower.aln#L1994),
+    [`xa-air-l-cmod-struct-guard-expr`](../src/air/xa_air_lower_mod.aln#L235) in
     [`src/air/xa_air_lower.aln`](../src/air/xa_air_lower.aln)), so x86-64 and AArch64 enforce identical
     checks, and mirrored by `alien-eval`
     ([`tools/eval/xa_eval_types.aln`](../tools/eval/xa_eval_types.aln)). Closed-world `def-` functions drop
@@ -456,7 +456,7 @@ Alien's frontend ([`src/comp/macro/xa_comp_mac.aln`](../src/comp/macro/xa_comp_m
 - **`--no-typecheck` (`cflags` slot 6) & `--strict-types` (`cflags` slot 8)**:
   - [`xa-cflags-with-tc`](../src/xa_comp_mod.aln#L95) manages `cflags` slot 6 (`no-tc`) and slot 8 (`strict-tc`) while preserving slots `0..5` and slot 7 (`pend`). Setting both slot 6 and slot 8 raises `CLI error: --strict-types cannot be combined with --no-typecheck`. `--strict-types` is also whitelisted in portable AIR [`rt_cli_is_bool_flag`](../src/xa_air_rt_w1_sys.aln#L450) ([`src/xa_air_rt_w1_sys.aln`](../src/xa_air_rt_w1_sys.aln)).
   - `--no-typecheck` ([`xa-cmod-no-typecheck-p`](../src/xa_comp_mod.aln#L242)) skips offline type-inference
-    rounds ([`xa-typ-infer-round`](../src/comp/types/xa_comp_types.aln#L1019)), `XIF1` type merges, static
+    rounds ([`xa-typ-infer-round`](../src/comp/types/xa_comp_types.aln#L973)), `XIF1` type merges, static
     typechecking ([`xa-typ-chk-defuns`](../src/comp/types/xa_comp_types_chk.aln#L1442), the `xa-gtyp-*` checker,
     and the `-O2` type precheck), and the `-O2` `f64` dual-entry signature table
     ([`xa-o2-attach-f64abi`](../src/comp/xa_comp_o2_rewrite.aln#L1593)); it also turns off closed-world
@@ -2054,5 +2054,5 @@ The runtime is written in two layers that both lower to AIR-L ([AIR §9](air.md#
   - Covered `tools/ir_verify/` tables: `xav-a64-csp-rt-nogc-names`, `xav-rt-strict-noalloc-set`, and `xav-air-builtin-clo-names`.
   - Builtin-table audit ([`irv_regress_test.aln`](../tests/multi_target/toolchain/irv_regress_test.aln), `make test-mt`): builds one program from the table functions of `src/` and the verifier and compares them for every closure target: the closure list (`--otel` closures included), runtime and ACR arities, the AArch64 list of routines that return a `val`, and the evaluator's capability table. After you add a builtin, run it; each missing entry prints one `DRIFT` line.
   - AArch64 `raw-mv`: [`xav-a64-exit-ptr-err`](../tools/ir_verify/xa_irv_a64_frame.aln#L914) rejects call-clobbered dead registers (`cd-m`) on every returned lane including `raw-mv` `x1..x7`, alongside inter-procedural callee live-in argument masks (`xav-a64-arg-masks`) on direct calls and tail branches.
-  - Wasm32 `--verify-ir` (`wasm32-wasi`, `wasm32-web`): runs user AIR checks plus [`xa-be-wasm-verify-ir-mod`](../src/be/wasm/xa_be_wasm_vec_b.aln#L2589) for target-sized shadow-stack frame caps over compacted interference-graph slots and independent binary section/function/code-framing/import/memory/data validation.
+  - Wasm32 `--verify-ir` (`wasm32-wasi`, `wasm32-web`): runs user AIR checks plus [`xa-be-wasm-verify-ir-mod`](../src/be/wasm/xa_be_wasm_vec_b.aln#L2509) for target-sized shadow-stack frame caps over compacted interference-graph slots and independent binary section/function/code-framing/import/memory/data validation.
 - `rt2_symbol_intern_hash_pattern` is skipped on AArch64 (a timing-based self-check under `qemu`), while its deterministic companion `rt2_symbol_intern_hash_safety` runs in every mode.

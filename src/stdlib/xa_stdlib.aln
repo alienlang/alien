@@ -10,8 +10,7 @@
 ;; Merges adjacent string pairs in one pass for O(N log N) balanced-tree string concatenation.
 (def xa-std-join-pass (xs acc)
   (cond
-    ((null xs) (reverse acc))
-    ((null (cdr xs)) (reverse (cons (car xs) acc)))
+    ((null xs) (reverse acc)) ((null (cdr xs)) (reverse (cons (car xs) acc)))
     (t
      (let ((m (cat (car xs) (nth 1 xs))))
        (xa-std-join-pass (cdr (cdr xs)) (cons m acc))))))
@@ -26,8 +25,7 @@
 ;; Builds an indentation string in 8-space chunks then single spaces to minimize conses.
 (def xa-std-spaces-loop (n acc)
   (cond
-    ((<= n 0) (xa-std-join-rev acc))
-    ((>= n 8) (xa-std-spaces-loop (- n 8) (cons "        " acc)))
+    ((<= n 0) (xa-std-join-rev acc)) ((>= n 8) (xa-std-spaces-loop (- n 8) (cons "        " acc)))
     (t (xa-std-spaces-loop (- n 1) (cons " " acc)))))
 
 ;; Returns a string of n ASCII spaces for pretty-printer indentation.
@@ -40,18 +38,13 @@
 ;; Checks whether a value is nil-terminated so dotted pairs are formatted flat instead of as special forms.
 (def xa-std-proper-list-p (v)
   (cond
-    ((null v) t)
-    ((pairp v) (xa-std-proper-list-p (cdr v)))
+    ((null v) t) ((pairp v) (xa-std-proper-list-p (cdr v)))
     (t nil)))
 
 ;; Maps backslash, quote, newline, tab, and CR byte codes to Lisp string escapes; passes others through.
 (def xa-std-esc-char (cc ch)
   (cond
-    ((equal cc 92) "\\\\")
-    ((equal cc 34) "\\\"")
-    ((equal cc 10) "\\n")
-    ((equal cc 9) "\\t")
-    ((equal cc 13) "\\r")
+    ((equal cc 92) "\\\\") ((equal cc 34) "\\\"") ((equal cc 10) "\\n") ((equal cc 9) "\\t") ((equal cc 13) "\\r")
     (t ch)))
 
 ;; Scans ahead to the next byte needing string escaping so plain runs can be sliced verbatim.
@@ -122,8 +115,7 @@
            (item (cdr top))
            (out1 (if (fx= tag 2) (cons " " out) out)))
       (cond
-        ((fx= tag 0) (xa-std-fmt-loop rem (cons item out1) lp rp))
-        ((null item) (xa-std-fmt-loop rem (cons "nil" out1) lp rp))
+        ((fx= tag 0) (xa-std-fmt-loop rem (cons item out1) lp rp)) ((null item) (xa-std-fmt-loop rem (cons "nil" out1) lp rp))
         ((symbolp item)
          (xa-std-fmt-loop rem (cons (xa-std-sym-repr (str item)) out1) lp rp))
         ((numberp item) (xa-std-fmt-loop rem (cons (str item) out1) lp rp))
@@ -345,11 +337,7 @@
 ;; Decodes single-character escape codes (n, t, r, ", \), passing unrecognized escaped chars literally.
 (def xa-std-unesc (ch)
   (cond
-    ((equal ch "n") "\n")
-    ((equal ch "t") "\t")
-    ((equal ch "r") "\r")
-    ((equal ch "\"") "\"")
-    ((equal ch "\\") "\\")
+    ((equal ch "n") "\n") ((equal ch "t") "\t") ((equal ch "r") "\r") ((equal ch "\"") "\"") ((equal ch "\\") "\\")
     (t ch)))
 
 ;; Scans a string or |symbol| body up to its closing delimiter or backslash without allocating slices.
@@ -379,9 +367,7 @@
 (def xa-std-read-delimited ((s str) (idx i64) (n i64) (term i64)) -> (values (? i64) str)
   (let ((end (xa-std-scan-run s idx n term)))
     (cond
-      ((fx>= end n) (xa-std-unclosed-token term))
-      ((fx= (char-code-at s end) term) (values (fx+ end 1) (sub s idx end)))
-      ((fx>= (fx+ end 1) n) (xa-std-unclosed-token term))
+      ((fx>= end n) (xa-std-unclosed-token term)) ((fx= (char-code-at s end) term) (values (fx+ end 1) (sub s idx end))) ((fx>= (fx+ end 1) n) (xa-std-unclosed-token term))
       (t
        (xa-std-scan-str s (fx+ end 2) n
          (cons (xa-std-unesc (string-ref s (fx+ end 1))) (if (fx> end idx) (list (sub s idx end)) nil))
@@ -498,8 +484,7 @@
          (t
           (let ((text (sub s idx end)))
             (cond
-              ((xa-std-is-int-str text) (int text))
-              ((xa-std-fl-lit-p text) (xa-std-f64-parse text))
+              ((xa-std-is-int-str text) (int text)) ((xa-std-fl-lit-p text) (xa-std-f64-parse text))
               (t (sym text)))))))
       ((fx= cc 45)
        (cond
@@ -513,8 +498,7 @@
          (t
           (let ((text (sub s idx end)))
             (cond
-              ((xa-std-is-int-str text) (int text))
-              ((xa-std-fl-lit-p text) (xa-std-f64-parse text))
+              ((xa-std-is-int-str text) (int text)) ((xa-std-fl-lit-p text) (xa-std-f64-parse text))
               (t (sym text)))))))
       ((fx= cc 43)
        (if (fx= n 1)
@@ -566,9 +550,7 @@
 ;; Constructs the active frame's value: dot-free frames use native reverse directly without scanning for sentinels.
 (def xa-std-close-frame ((kind i64) (items list))
   (cond
-    ((fx= kind 1) (reverse items))
-    ((fx= kind 2) (apply vec (reverse items)))
-    ((fx= kind 5) (xa-std-close-list items))
+    ((fx= kind 1) (reverse items)) ((fx= kind 2) (apply vec (reverse items))) ((fx= kind 5) (xa-std-close-list items))
     (t (xa-std-close-vec items))))
 
 ;; Finalizes the top-level frame or reports an unmatched opening delimiter or prefix.
@@ -585,8 +567,7 @@
 ;; Closes the active frame (kept for bootstrap stdlib parity; inlined in xa-std-parse-loop for O(1) Wasm stack).
 (def xa-std-parse-rparen ((s str) (idx i64) (n i64) items pfx (kind i64) parents) -> (tuple sym any)
   (cond
-    ((null parents) (xa-std-tok-loop s idx n "Unexpected ')'"))
-    ((not (null pfx)) (xa-std-tok-loop s idx n "Dangling quote before ')'"))
+    ((null parents) (xa-std-tok-loop s idx n "Unexpected ')'")) ((not (null pfx)) (xa-std-tok-loop s idx n "Dangling quote before ')'"))
     ((and (fx= kind 6) (xa-std-dot-penult-p items))
      (xa-std-tok-loop s idx n "Dotted pair syntax not allowed inside vector literal"))
     (t
@@ -630,8 +611,7 @@
                (cons kind (cons items (cons pfx parents))))))
           ((fx= cc 41)
            (cond
-             ((null parents) (xa-std-tok-loop s next n "Unexpected ')'"))
-             ((not (null pfx)) (xa-std-tok-loop s next n "Dangling quote before ')'"))
+             ((null parents) (xa-std-tok-loop s next n "Unexpected ')'")) ((not (null pfx)) (xa-std-tok-loop s next n "Dangling quote before ')'"))
              ((and (fx= kind 6) (xa-std-dot-penult-p items))
               (xa-std-tok-loop s next n "Dotted pair syntax not allowed inside vector literal"))
              (t
@@ -659,8 +639,7 @@
                (let* ((val (if (fx= cc 124) (sym sv) sv))
                       (v (if (null pfx) val (xa-std-wrap-quotes val pfx))))
                  (xa-std-parse-loop s nidx n (cons v items) nil kind parents)))))
-          ((fx= cc 39) (xa-std-parse-loop s next n items (cons 'quote pfx) kind parents))
-          ((fx= cc 96) (xa-std-parse-loop s next n items (cons 'quasiquote pfx) kind parents))
+          ((fx= cc 39) (xa-std-parse-loop s next n items (cons 'quote pfx) kind parents)) ((fx= cc 96) (xa-std-parse-loop s next n items (cons 'quasiquote pfx) kind parents))
           ((fx= cc 44)
            (if (and (fx< next n) (fx= (char-code-at s next) 64))
              (xa-std-parse-loop s (fx+ next 1) n items (cons 'unquote-splicing pfx) kind parents)
@@ -700,8 +679,7 @@
 ;; Scans a symbol's bytes to detect any character that forces |...| bar-quoting.
 (def xa-std-sym-scan (s i n)
   (cond
-    ((>= i n) nil)
-    ((xa-std-sym-bad-char (char-code-at s i)) t)
+    ((>= i n) nil) ((xa-std-sym-bad-char (char-code-at s i)) t)
     (t (xa-std-sym-scan s (+ i 1) n))))
 
 ;; Decides whether a symbol must print with bars to round-trip as a symbol.
@@ -739,8 +717,7 @@
 ;; Tail-recursive exponentiation by squaring for exact BigInt powers of 2 and 10.
 (def xa-std-pow (b n acc)
   (cond
-    ((<= n 0) acc)
-    ((equal (mod n 2) 1) (xa-std-pow (* b b) (/ n 2) (* acc b)))
+    ((<= n 0) acc) ((equal (mod n 2) 1) (xa-std-pow (* b b) (/ n 2) (* acc b)))
     (t (xa-std-pow (* b b) (/ n 2) acc))))
 
 ;; Returns exact 2^64 as an f64 for 64-bit exponent steps in xa-std-f64-ldexp.
@@ -767,9 +744,7 @@
 ;; Multiplies an f64 by 2^(-k) using exact power-of-two steps (2^64 and 2) without introducing rounding error.
 (def xa-std-f64-ldexp (x k)
   (cond
-    ((>= k 64) (xa-std-f64-ldexp (f64/ x (xa-std-f-two64)) (- k 64)))
-    ((>= k 1) (xa-std-f64-ldexp (f64/ x (f64 2)) (- k 1)))
-    ((<= k -64) (xa-std-f64-ldexp (f64* x (xa-std-f-two64)) (+ k 64)))
+    ((>= k 64) (xa-std-f64-ldexp (f64/ x (xa-std-f-two64)) (- k 64))) ((>= k 1) (xa-std-f64-ldexp (f64/ x (f64 2)) (- k 1))) ((<= k -64) (xa-std-f64-ldexp (f64* x (xa-std-f-two64)) (+ k 64)))
     ((<= k -1) (xa-std-f64-ldexp (f64* x (f64 2)) (+ k 1)))
     (t x)))
 
@@ -785,9 +760,7 @@
            (r2 (* (mod nn dd) 2)))
       (xa-std-f64-build
         (cond
-          ((> r2 dd) (+ q 1))
-          ((< r2 dd) q)
-          ((equal (mod q 2) 1) (+ q 1))
+          ((> r2 dd) (+ q 1)) ((< r2 dd) q) ((equal (mod q 2) 1) (+ q 1))
           (t q))
         k
         neg))))
@@ -803,9 +776,7 @@
 ;; Converts decimal d * 10^e to f64, short-circuiting guaranteed overflow/underflow before exact BigInt scaling.
 (def xa-std-f64-conv (d e l neg)
   (cond
-    ((>= (+ (- l 1) e) 309) (if neg (f64 "-inf") (f64 "inf")))
-    ((<= (+ l e) -326) (if neg (f64* (f64 0) (f64 -1)) (f64 0)))
-    ((>= e 0) (xa-std-f64-from-ratio (* d (xa-std-pow 10 e 1)) 1 neg))
+    ((>= (+ (- l 1) e) 309) (if neg (f64 "-inf") (f64 "inf"))) ((<= (+ l e) -326) (if neg (f64* (f64 0) (f64 -1)) (f64 0))) ((>= e 0) (xa-std-f64-from-ratio (* d (xa-std-pow 10 e 1)) 1 neg))
     (t (xa-std-f64-from-ratio d (xa-std-pow 10 (- 0 e) 1) neg))))
 
 ;; Advances past leading ASCII whitespace before parsing an f64 string.
@@ -838,8 +809,7 @@
   (if (and (< i n) (or (equal (char-code-at s i) 101) (equal (char-code-at s i) 69)))
     (let ((c (if (< (+ i 1) n) (char-code-at s (+ i 1)) 0)))
       (cond
-        ((equal c 45) (- 0 (xa-std-f64-exp-val s (+ i 2) n 0)))
-        ((equal c 43) (xa-std-f64-exp-val s (+ i 2) n 0))
+        ((equal c 45) (- 0 (xa-std-f64-exp-val s (+ i 2) n 0))) ((equal c 43) (xa-std-f64-exp-val s (+ i 2) n 0))
         (t (xa-std-f64-exp-val s (+ i 1) n 0))))
     0))
 
@@ -850,8 +820,7 @@
 ;; Checks whether any truncated trailing digit is nonzero to compute the sticky rounding digit.
 (def xa-std-f64-any-nz (s i n)
   (cond
-    ((>= i n) nil)
-    ((equal (char-code-at s i) 48) (xa-std-f64-any-nz s (+ i 1) n))
+    ((>= i n) nil) ((equal (char-code-at s i) 48) (xa-std-f64-any-nz s (+ i 1) n))
     (t t)))
 
 ;; Normalizes decimal significand digits (preserving -0.0) and truncates past 800 digits with a sticky digit.
@@ -900,8 +869,7 @@
 (def xa-std-jx-seq4 (s i n c)
   (and
     (cond
-      ((fx= c 240) (xa-std-jx-in s (fx+ i 1) n 144 191))
-      ((fx= c 244) (xa-std-jx-in s (fx+ i 1) n 128 143))
+      ((fx= c 240) (xa-std-jx-in s (fx+ i 1) n 144 191)) ((fx= c 244) (xa-std-jx-in s (fx+ i 1) n 128 143))
       (t (xa-std-jx-cont s (fx+ i 1) n)))
     (xa-std-jx-cont s (fx+ i 2) n)
     (xa-std-jx-cont s (fx+ i 3) n)))
@@ -918,20 +886,14 @@
 ;; Returns the byte width (2, 3, or 4) of a valid multi-byte UTF-8 sequence at i, or 0 if invalid.
 (def xa-std-jx-seq (s i n c)
   (cond
-    ((and (fx>= c 194) (fx<= c 223)) (if (xa-std-jx-cont s (fx+ i 1) n) 2 0))
-    ((and (fx>= c 224) (fx<= c 239)) (if (xa-std-jx-seq3 s i n c) 3 0))
+    ((and (fx>= c 194) (fx<= c 223)) (if (xa-std-jx-cont s (fx+ i 1) n) 2 0)) ((and (fx>= c 224) (fx<= c 239)) (if (xa-std-jx-seq3 s i n c) 3 0))
     ((and (fx>= c 240) (fx<= c 244) (xa-std-jx-seq4 s i n c)) 4)
     (t 0)))
 
 ;; Escapes JSON-special ASCII bytes and control characters (< 0x20) while passing printable ASCII raw.
 (def xa-std-jx-ascii (s i c)
   (cond
-    ((fx= c 34) "\\\"")
-    ((fx= c 92) "\\\\")
-    ((fx= c 10) "\\n")
-    ((fx= c 13) "\\r")
-    ((fx= c 9) "\\t")
-    ((fx< c 32) (xa-std-jx-u00 c))
+    ((fx= c 34) "\\\"") ((fx= c 92) "\\\\") ((fx= c 10) "\\n") ((fx= c 13) "\\r") ((fx= c 9) "\\t") ((fx< c 32) (xa-std-jx-u00 c))
     (t (substring s i (fx+ i 1)))))
 
 ;; Scans a run of ordinary ASCII for the compiler's JSON writer, outside the embedded stdlib interface.
@@ -986,9 +948,7 @@
       ((fx= c 34) 8)
       ((fx= c 35)
        (cond
-         ((xa-std-f64v-name-p s) 11)
-         ((and (fx>= n 10) (equal (substring s 0 10) "#<f32-vec:")) 12)
-         ((and (fx>= n 10) (equal (substring s 0 10) "#<i32-vec:")) 13)
+         ((xa-std-f64v-name-p s) 11) ((and (fx>= n 10) (equal (substring s 0 10) "#<f32-vec:")) 12) ((and (fx>= n 10) (equal (substring s 0 10) "#<i32-vec:")) 13)
          ((and (fx>= n 9) (equal (substring s 0 9) "#<u8-vec:")) 14)
          (t 10)))
       (t 1))))
@@ -996,39 +956,28 @@
 ;; Assigns each Alien value its canonical type rank (0..14) for deterministic map-keys ordering.
 (def xa-std-kr (v)
   (cond
-    ((stringp v) 2)
-    ((numberp v) 0)
-    ((symbolp v) 3)
-    ((null v) 4)
-    ((pairp v) 5)
-    ((vecp v) 6)
-    ((mapp v) 7)
-    ((i64-vecp v) 9)
+    ((stringp v) 2) ((numberp v) 0) ((symbolp v) 3) ((null v) 4) ((pairp v) 5) ((vecp v) 6) ((mapp v) 7) ((i64-vecp v) 9)
     (t (xa-std-kr-tail v))))
 
 ;; Three-way numeric comparator (-1, 0, 1) for exact integers (fixnums and BigInts).
 (def xa-std-cmp-num (a b)
   (cond
-    ((< a b) -1)
-    ((> a b) 1)
+    ((< a b) -1) ((> a b) 1)
     (t 0)))
 
 ;; Total three-way f64 order placing -0.0 before +0.0 (via reciprocal sign) and NaN last.
 (def xa-std-cmp-f64 (a b)
   (cond
-    ((< a b) -1)
-    ((> a b) 1)
+    ((< a b) -1) ((> a b) 1)
     ((= a b)
      (if (f64= a (f64 0))
        (let ((ra (f64/ (f64 1) a))
              (rb (f64/ (f64 1) b)))
          (cond
-           ((f64< ra rb) -1)
-           ((f64> ra rb) 1)
+           ((f64< ra rb) -1) ((f64> ra rb) 1)
            (t 0)))
        0))
-    ((= a a) -1)
-    ((= b b) 1)
+    ((= a a) -1) ((= b b) 1)
     (t 0)))
 
 ;; Tail-recursive unsigned bytewise comparison over [i, lim), returning -1, 1, or 0 on tie.
@@ -1037,8 +986,7 @@
     0
     (let ((d (fx- (char-code-at a i) (char-code-at b i))))
       (cond
-        ((fx= d 0) (xa-std-cmp-str-loop a b (fx+ i 1) lim))
-        ((fx< d 0) -1)
+        ((fx= d 0) (xa-std-cmp-str-loop a b (fx+ i 1) lim)) ((fx< d 0) -1)
         (t 1)))))
 
 ;; Stage-0 prefix comparator stub delegating to bytewise xa-std-cmp-str-loop (embedded stdlib uses bytes-u32-at).
@@ -1063,8 +1011,7 @@
                             (xa-std-cmp-str-loop a b 1 lim))))
                   (if (fx= c 0)
                     (cond
-                      ((fx< na nb) -1)
-                      ((fx> na nb) 1)
+                      ((fx< na nb) -1) ((fx> na nb) 1)
                       (t 0))
                     c)))
                ((fx< d0 0) -1)
@@ -1087,17 +1034,13 @@
   (let* ((la (if (fx= r 9) (i64-vec-len a) (len a)))
          (lb (if (fx= r 9) (i64-vec-len b) (len b))))
     (cond
-      ((fx< la lb) -1)
-      ((fx> la lb) 1)
+      ((fx< la lb) -1) ((fx> la lb) 1)
       (t (xa-std-pk-loop r a b 0 la)))))
 
 ;; Dispatches same-rank comparisons for atomic ranks (int, f64, str, symbol name, nil).
 (def xa-std-atom-cmp (r a b)
   (cond
-    ((fx= r 2) (xa-std-cmp-str a b))
-    ((fx= r 0) (xa-std-cmp-num a b))
-    ((fx= r 3) (xa-std-cmp-str (str a) (str b)))
-    ((fx= r 1) (xa-std-cmp-f64 a b))
+    ((fx= r 2) (xa-std-cmp-str a b)) ((fx= r 0) (xa-std-cmp-num a b)) ((fx= r 3) (xa-std-cmp-str (str a) (str b))) ((fx= r 1) (xa-std-cmp-f64 a b))
     (t 0)))
 
 ;; Pushes paired vector elements in reverse index order onto the worklist so index 0 compares first.
@@ -1113,8 +1056,7 @@
 ;; Compares two vectors by length first, then schedules element pairs on the comparison stack.
 (def xa-std-kcmp-vec (a b la lb rest)
   (cond
-    ((fx< la lb) -1)
-    ((fx> la lb) 1)
+    ((fx< la lb) -1) ((fx> la lb) 1)
     (t (xa-std-kcmp-loop (xa-std-push-elems a b (fx- la 1) rest)))))
 
 ;; Compares two maps by size, then by sorted key lists, then by values in that canonical key order.
@@ -1122,8 +1064,7 @@
   (let* ((la (len a))
          (lb (len b)))
     (cond
-      ((fx< la lb) -1)
-      ((fx> la lb) 1)
+      ((fx< la lb) -1) ((fx> la lb) 1)
       (t
        (let* ((ka (map-keys a))
               (kb (map-keys b)))
@@ -1145,16 +1086,14 @@
   (let* ((la (if (fx= r 11) (f64-vec-len a) (len a)))
          (lb (if (fx= r 11) (f64-vec-len b) (len b))))
     (cond
-      ((fx< la lb) -1)
-      ((fx> la lb) 1)
+      ((fx< la lb) -1) ((fx> la lb) 1)
       (t (xa-std-fv-loop r a b 0 la)))))
 
 ;; Compares packed numeric vectors, slices, and opaque handles, continuing the stack on ties.
 (def xa-std-kcmp-raw (r a b rest)
   (let ((c
           (cond
-            ((or (fx= r 9) (fx= r 13) (fx= r 14)) (xa-std-pk-cmp r a b))
-            ((or (fx= r 11) (fx= r 12)) (xa-std-fv-cmp r a b))
+            ((or (fx= r 9) (fx= r 13) (fx= r 14)) (xa-std-pk-cmp r a b)) ((or (fx= r 11) (fx= r 12)) (xa-std-fv-cmp r a b))
             (t (xa-std-cmp-str (str a) (str b))))))
     (if (fx= c 0) (xa-std-kcmp-loop rest) c)))
 
@@ -1163,8 +1102,7 @@
   (cond
     ((fx= r 5)
      (xa-std-kcmp-loop (cons (cons (car a) (car b)) (cons (cons (cdr a) (cdr b)) rest))))
-    ((fx= r 6) (xa-std-kcmp-vec a b (vec-len a) (vec-len b) rest))
-    ((fx= r 7) (xa-std-kcmp-map a b rest))
+    ((fx= r 6) (xa-std-kcmp-vec a b (vec-len a) (vec-len b) rest)) ((fx= r 7) (xa-std-kcmp-map a b rest))
     (t (xa-std-kcmp-raw r a b rest))))
 
 ;; Iterative worklist comparator over (a . b) pairs preventing stack overflow on deeply nested keys.
@@ -1180,8 +1118,7 @@
         (let ((ra (xa-std-kr a))
               (rb (xa-std-kr b)))
           (cond
-            ((fx< ra rb) -1)
-            ((fx> ra rb) 1)
+            ((fx< ra rb) -1) ((fx> ra rb) 1)
             ((fx< ra 5)
              (let ((c (xa-std-atom-cmp ra a b)))
                (if (fx= c 0) (xa-std-kcmp-loop (cdr stk)) c)))
@@ -1194,9 +1131,7 @@
     (cons r
       (cons
         (cond
-          ((fx= r 3) (str k))
-          ((fx= r 8) (str k))
-          ((fx= r 10) (str k))
+          ((fx= r 3) (str k)) ((fx= r 8) (str k)) ((fx= r 10) (str k))
           (t k))
         k))))
 
@@ -1205,10 +1140,7 @@
   (let ((a (car (cdr x)))
         (b (car (cdr y))))
     (cond
-      ((or (fx= r 2) (fx= r 3) (fx= r 8) (fx= r 10)) (xa-std-cmp-str a b))
-      ((fx= r 0) (xa-std-cmp-num a b))
-      ((fx= r 1) (xa-std-cmp-f64 a b))
-      ((fx= r 4) 0)
+      ((or (fx= r 2) (fx= r 3) (fx= r 8) (fx= r 10)) (xa-std-cmp-str a b)) ((fx= r 0) (xa-std-cmp-num a b)) ((fx= r 1) (xa-std-cmp-f64 a b)) ((fx= r 4) 0)
       (t (xa-std-kcmp-step r a b nil)))))
 
 ;; Three-way comparator on (rank aux . key) tuples comparing rank before delegating to xa-std-dcmp-aux.
@@ -1216,8 +1148,7 @@
   (let* ((rx (car x))
          (ry (car y)))
     (cond
-      ((fx< rx ry) -1)
-      ((fx> rx ry) 1)
+      ((fx< rx ry) -1) ((fx> rx ry) 1)
       (t (xa-std-dcmp-aux rx x y)))))
 
 ;; Bottom-up merge sort over runs. Runs alternate direction every pass: merging ascending runs while consing yields
@@ -1229,8 +1160,7 @@
 ;; Merges two sorted runs of direction dir (1 asc / -1 desc) into one reversed-direction run without extra reversing.
 (def xa-std-ms-merge (a b acc dir)
   (cond
-    ((null a) (xa-std-ms-rev-onto b acc))
-    ((null b) (xa-std-ms-rev-onto a acc))
+    ((null a) (xa-std-ms-rev-onto b acc)) ((null b) (xa-std-ms-rev-onto a acc))
     ((let ((c (xa-std-dcmp (car a) (car b))))
        (if (fx= dir 1) (fx<= c 0) (fx>= c 0)))
      (xa-std-ms-merge (cdr a) b (cons (car a) acc) dir))
@@ -1239,8 +1169,7 @@
 ;; Merges adjacent pairs of runs in one bottom-up pass, reversing any odd trailing run to match the flipped direction.
 (def xa-std-ms-pass (runs dir acc)
   (cond
-    ((null runs) acc)
-    ((null (cdr runs)) (cons (reverse (car runs)) acc))
+    ((null runs) acc) ((null (cdr runs)) (cons (reverse (car runs)) acc))
     (t
      (xa-std-ms-pass (cdr (cdr runs)) dir (cons (xa-std-ms-merge (car runs) (car (cdr runs)) nil dir) acc)))))
 
@@ -1278,8 +1207,7 @@
 ;; Tests whether every key in ks is a string so map-keys can use the undecorated string fast path.
 (def xa-std-all-str-p (xs)
   (cond
-    ((null xs) t)
-    ((stringp (car xs)) (xa-std-all-str-p (cdr xs)))
+    ((null xs) t) ((stringp (car xs)) (xa-std-all-str-p (cdr xs)))
     (t nil)))
 
 ;; Sorts a 2-key list directly with zero allocations when already ordered and no decoration overhead.
@@ -1297,11 +1225,9 @@
   (cond
     ((fx<= (xa-std-cmp-str a b) 0)
      (cond
-       ((fx<= (xa-std-cmp-str b c) 0) ks)
-       ((fx<= (xa-std-cmp-str a c) 0) (cons a (cons c (cons b nil))))
+       ((fx<= (xa-std-cmp-str b c) 0) ks) ((fx<= (xa-std-cmp-str a c) 0) (cons a (cons c (cons b nil))))
        (t (cons c (cons a (cons b nil))))))
-    ((fx<= (xa-std-cmp-str a c) 0) (cons b (cons a (cons c nil))))
-    ((fx<= (xa-std-cmp-str b c) 0) (cons b (cons c (cons a nil))))
+    ((fx<= (xa-std-cmp-str a c) 0) (cons b (cons a (cons c nil)))) ((fx<= (xa-std-cmp-str b c) 0) (cons b (cons c (cons a nil))))
     (t (cons c (cons b (cons a nil))))))
 
 ;; Sorts 3 string keys descending into 3 cons cells for zero-reverse merge in the 7-key fast path.
@@ -1309,11 +1235,9 @@
   (cond
     ((fx<= (xa-std-cmp-str a b) 0)
      (cond
-       ((fx<= (xa-std-cmp-str b c) 0) (cons c (cons b (cons a nil))))
-       ((fx<= (xa-std-cmp-str a c) 0) (cons b (cons c (cons a nil))))
+       ((fx<= (xa-std-cmp-str b c) 0) (cons c (cons b (cons a nil)))) ((fx<= (xa-std-cmp-str a c) 0) (cons b (cons c (cons a nil))))
        (t (cons b (cons a (cons c nil))))))
-    ((fx<= (xa-std-cmp-str a c) 0) (cons c (cons a (cons b nil))))
-    ((fx<= (xa-std-cmp-str b c) 0) (cons a (cons c (cons b nil))))
+    ((fx<= (xa-std-cmp-str a c) 0) (cons c (cons a (cons b nil)))) ((fx<= (xa-std-cmp-str b c) 0) (cons a (cons c (cons b nil))))
     (t (cons a (cons b (cons c nil))))))
 
 ;; Sorts 4 string keys ascending with 4-5 comparisons and exactly 4 cons cells.
@@ -1363,8 +1287,7 @@
 ;; Merges two ascending string runs into one descending run onto acc without decoration.
 (def xa-std-sms-merge-asc (a b acc)
   (cond
-    ((null a) (xa-std-ms-rev-onto b acc))
-    ((null b) (xa-std-ms-rev-onto a acc))
+    ((null a) (xa-std-ms-rev-onto b acc)) ((null b) (xa-std-ms-rev-onto a acc))
     ((fx<= (xa-std-cmp-str (car a) (car b)) 0)
      (xa-std-sms-merge-asc (cdr a) b (cons (car a) acc)))
     (t (xa-std-sms-merge-asc a (cdr b) (cons (car b) acc)))))
@@ -1372,8 +1295,7 @@
 ;; Merges two descending string runs into one ascending run onto acc without decoration or final reverse.
 (def xa-std-sms-merge-desc (a b acc)
   (cond
-    ((null a) (xa-std-ms-rev-onto b acc))
-    ((null b) (xa-std-ms-rev-onto a acc))
+    ((null a) (xa-std-ms-rev-onto b acc)) ((null b) (xa-std-ms-rev-onto a acc))
     ((fx>= (xa-std-cmp-str (car a) (car b)) 0)
      (xa-std-sms-merge-desc (cdr a) b (cons (car a) acc)))
     (t (xa-std-sms-merge-desc a (cdr b) (cons (car b) acc)))))
@@ -1381,8 +1303,7 @@
 ;; Merges adjacent pairs of ascending string runs into descending runs in one bottom-up pass.
 (def xa-std-sms-pass-asc (runs acc)
   (cond
-    ((null runs) acc)
-    ((null (cdr runs)) (cons (reverse (car runs)) acc))
+    ((null runs) acc) ((null (cdr runs)) (cons (reverse (car runs)) acc))
     (t
      (xa-std-sms-pass-asc (cdr (cdr runs))
        (cons (xa-std-sms-merge-asc (car runs) (car (cdr runs)) nil) acc)))))
@@ -1390,8 +1311,7 @@
 ;; Merges adjacent pairs of descending string runs into ascending runs in one bottom-up pass.
 (def xa-std-sms-pass-desc (runs acc)
   (cond
-    ((null runs) acc)
-    ((null (cdr runs)) (cons (reverse (car runs)) acc))
+    ((null runs) acc) ((null (cdr runs)) (cons (reverse (car runs)) acc))
     (t
      (xa-std-sms-pass-desc (cdr (cdr runs))
        (cons (xa-std-sms-merge-desc (car runs) (car (cdr runs)) nil) acc)))))
@@ -1458,8 +1378,7 @@
          (let ((ta (cdr a))
                (tb (cdr b)))
            (cond
-             ((eq ta tb) 0)
-             ((and (stringp ta) (stringp tb)) (xa-std-cmp-str ta tb))
+             ((eq ta tb) 0) ((and (stringp ta) (stringp tb)) (xa-std-cmp-str ta tb))
              (t (xa-std-kcmp-loop (cons (cons ta tb) nil))))))
         ((and (stringp ah) (stringp bh))
          (let ((c (xa-std-cmp-str ah bh)))
@@ -1488,19 +1407,15 @@
     (let ((la (vec-len a))
           (lb (vec-len b)))
       (cond
-        ((fx< la lb) -1)
-        ((fx> la lb) 1)
+        ((fx< la lb) -1) ((fx> la lb) 1)
         (t (xa-std-cmp-vec-at a b 0 la))))))
 
 ;; Merges two same-rank undecorated runs of direction dir (1 asc / -1 desc) into a reversed-direction run.
 (def xa-std-rms-merge (r a b acc dir)
   (cond
-    ((null a) (xa-std-ms-rev-onto b acc))
-    ((null b) (xa-std-ms-rev-onto a acc))
+    ((null a) (xa-std-ms-rev-onto b acc)) ((null b) (xa-std-ms-rev-onto a acc))
     ((let ((c (cond
-                ((fx= r 5) (xa-std-cmp-pair (car a) (car b)))
-                ((fx= r 6) (xa-std-cmp-vec (car a) (car b)))
-                ((fx= r 0) (xa-std-cmp-num (car a) (car b)))
+                ((fx= r 5) (xa-std-cmp-pair (car a) (car b))) ((fx= r 6) (xa-std-cmp-vec (car a) (car b))) ((fx= r 0) (xa-std-cmp-num (car a) (car b)))
                 (t (xa-std-cmp-f64 (car a) (car b))))))
        (if (fx= dir 1) (fx<= c 0) (fx>= c 0)))
      (xa-std-rms-merge r (cdr a) b (cons (car a) acc) dir))
@@ -1509,8 +1424,7 @@
 ;; Merges adjacent pairs of undecorated same-rank runs in one bottom-up pass.
 (def xa-std-rms-pass (r runs dir acc)
   (cond
-    ((null runs) acc)
-    ((null (cdr runs)) (cons (reverse (car runs)) acc))
+    ((null runs) acc) ((null (cdr runs)) (cons (reverse (car runs)) acc))
     (t (xa-std-rms-pass r (cdr (cdr runs)) dir
          (cons (xa-std-rms-merge r (car runs) (car (cdr runs)) nil dir) acc)))))
 
@@ -1530,9 +1444,7 @@
         (cons ks acc)
         (let* ((b (car t1))
                (c (cond
-                    ((fx= r 5) (xa-std-cmp-pair a b))
-                    ((fx= r 6) (xa-std-cmp-vec a b))
-                    ((fx= r 0) (xa-std-cmp-num a b))
+                    ((fx= r 5) (xa-std-cmp-pair a b)) ((fx= r 6) (xa-std-cmp-vec a b)) ((fx= r 0) (xa-std-cmp-num a b))
                     (t (xa-std-cmp-f64 a b)))))
           (xa-std-rms-pairs r (cdr t1) (cons (if (fx<= c 0) (list b a) (list a b)) acc)))))))
 
@@ -1545,8 +1457,7 @@
 ;; Concatenates two sorted rank buckets without copying when either side is empty.
 (def xa-std-cat-bucket (a b)
   (cond
-    ((null a) b)
-    ((null b) a)
+    ((null a) b) ((null b) a)
     (t (append a b))))
 
 ;; Partitions mixed keys by canonical type rank in one pass, sorts each non-empty bucket undecorated, and joins them.
@@ -1564,12 +1475,9 @@
     (let ((k (car ks))
           (rest (cdr ks)))
       (cond
-        ((stringp k) (xa-std-bucket-loop rest b0 b1 (cons k b2) b3 b4 b5 b6 b7))
-        ((numberp k) (xa-std-bucket-loop rest (cons k b0) b1 b2 b3 b4 b5 b6 b7))
-        ((symbolp k) (xa-std-bucket-loop rest b0 b1 b2 (cons k b3) b4 b5 b6 b7))
-        ((pairp k) (xa-std-bucket-loop rest b0 b1 b2 b3 b4 (cons k b5) b6 b7))
-        ((vecp k) (xa-std-bucket-loop rest b0 b1 b2 b3 b4 b5 (cons k b6) b7))
-        ((null k) (xa-std-bucket-loop rest b0 b1 b2 b3 (cons k b4) b5 b6 b7))
+        ((stringp k) (xa-std-bucket-loop rest b0 b1 (cons k b2) b3 b4 b5 b6 b7)) ((numberp k) (xa-std-bucket-loop rest (cons k b0) b1 b2 b3 b4 b5 b6 b7))
+        ((symbolp k) (xa-std-bucket-loop rest b0 b1 b2 (cons k b3) b4 b5 b6 b7)) ((pairp k) (xa-std-bucket-loop rest b0 b1 b2 b3 b4 (cons k b5) b6 b7))
+        ((vecp k) (xa-std-bucket-loop rest b0 b1 b2 b3 b4 b5 (cons k b6) b7)) ((null k) (xa-std-bucket-loop rest b0 b1 b2 b3 (cons k b4) b5 b6 b7))
         ((f64p k) (xa-std-bucket-loop rest b0 (cons k b1) b2 b3 b4 b5 b6 b7))
         (t (xa-std-bucket-loop rest b0 b1 b2 b3 b4 b5 b6 (cons k b7)))))))
 

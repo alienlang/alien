@@ -262,10 +262,8 @@
     (cons (reverse syms) (reverse bytes))
     (let ((c (char-code-at s i)))
       (cond
-        ((fx= c 51) (xa-be-wasm-stub-tys s (fx+ i 1) end (cons "i32" syms) (cons 127 bytes)))
-        ((fx= c 54) (xa-be-wasm-stub-tys s (fx+ i 1) end (cons "i64" syms) (cons 126 bytes)))
-        ((fx= c 102) (xa-be-wasm-stub-tys s (fx+ i 1) end (cons "f64" syms) (cons 124 bytes)))
-        ((fx= c 118) (xa-be-wasm-stub-tys s (fx+ i 1) end (cons "val" syms) (cons 126 bytes)))
+        ((fx= c 51) (xa-be-wasm-stub-tys s (fx+ i 1) end (cons "i32" syms) (cons 127 bytes))) ((fx= c 54) (xa-be-wasm-stub-tys s (fx+ i 1) end (cons "i64" syms) (cons 126 bytes)))
+        ((fx= c 102) (xa-be-wasm-stub-tys s (fx+ i 1) end (cons "f64" syms) (cons 124 bytes))) ((fx= c 118) (xa-be-wasm-stub-tys s (fx+ i 1) end (cons "val" syms) (cons 126 bytes)))
         ((fx= c 112) (xa-be-wasm-stub-tys s (fx+ i 1) end (cons "ptr" syms) (cons 126 bytes)))
         (t nil)))))
 
@@ -360,12 +358,9 @@
            (let ((k (car xk)))
              (cond
                ((fx= k 0) (xa-be-wasm-ldx-k-body (nth 1 xk) (nth 2 xk) (nth 3 xk) (nth 4 xk) (nth 5 xk) mc))
-               ((fx= k 1) (xa-be-wasm-stx-k-body (nth 1 xk) (nth 2 xk) (nth 3 xk) (nth 4 xk) (nth 5 xk) mc))
-               ((fx= k 2) (xa-be-wasm-ld-k-body (nth 1 xk) (nth 2 xk) (nth 3 xk) (nth 4 xk) mc))
-               ((fx= k 3) (xa-be-wasm-ld-o-body (nth 1 xk) (nth 2 xk) (nth 3 xk) mc))
-               ((fx= k 4) (xa-be-wasm-st-k-body (nth 1 xk) (nth 2 xk) (nth 3 xk) (nth 4 xk) mc))
-               ((fx= k 5) (xa-be-wasm-st-o-body (nth 1 xk) (nth 2 xk) (nth 3 xk) mc))
-               ((fx= k 6) (xa-be-wasm-ldx-o-body (nth 1 xk) (nth 2 xk) (nth 3 xk) (nth 4 xk) mc))
+               ((fx= k 1) (xa-be-wasm-stx-k-body (nth 1 xk) (nth 2 xk) (nth 3 xk) (nth 4 xk) (nth 5 xk) mc)) ((fx= k 2) (xa-be-wasm-ld-k-body (nth 1 xk) (nth 2 xk) (nth 3 xk) (nth 4 xk) mc))
+               ((fx= k 3) (xa-be-wasm-ld-o-body (nth 1 xk) (nth 2 xk) (nth 3 xk) mc)) ((fx= k 4) (xa-be-wasm-st-k-body (nth 1 xk) (nth 2 xk) (nth 3 xk) (nth 4 xk) mc))
+               ((fx= k 5) (xa-be-wasm-st-o-body (nth 1 xk) (nth 2 xk) (nth 3 xk) mc)) ((fx= k 6) (xa-be-wasm-ldx-o-body (nth 1 xk) (nth 2 xk) (nth 3 xk) (nth 4 xk) mc))
                (t (xa-be-wasm-stx-o-body (nth 1 xk) (nth 2 xk) (nth 3 xk) (nth 4 xk) mc)))))
           (t (xa-be-wasm-str-case nm
                ("rt_wasm_qs_unpack" (xa-be-wasm-qs-unpack-body))
@@ -449,8 +444,7 @@
          (bop (nth 1 args))
          (imm-k0 (if (eq (xa-air-v-op-tag bop) 'imm-i) (xa-air-v-op-arg1 bop) nil))
          (imm-k (cond
-                  ((not (numberp imm-k0)) nil)
-                  ((and unsigned zm) (mod imm-k0 (+ zm 1)))
+                  ((not (numberp imm-k0)) nil) ((and unsigned zm) (mod imm-k0 (+ zm 1)))
                   (unsigned (mod imm-k0 18446744073709551616))
                   (t (xa-be-wasm-pconst-wrap imm-k0 dt))))
          (safe-imm (and (numberp imm-k) (not (= imm-k 0)) (or unsigned (not (= imm-k -1)))))
@@ -524,12 +518,8 @@
       ((xa-set-has pred " eq oeq ne une lt olt gt ogt le ole ge oge ult ule ugt uge ")
        (let* ((r (xa-be-wasm-op2 rem vt fx mc acc))
               (a2 (xa-be-wasm-str-case pred
-                    (("eq" "oeq") (cons (+ 97 o) (car r)))
-                    (("ne" "une") (cons (+ 98 o) (car r)))
-                    (("lt" "olt") (cons (+ 99 o) (car r)))
-                    (("gt" "ogt") (cons (+ 100 o) (car r)))
-                    (("le" "ole") (cons (+ 101 o) (car r)))
-                    (("ge" "oge") (cons (+ 102 o) (car r)))
+                    (("eq" "oeq") (cons (+ 97 o) (car r))) (("ne" "une") (cons (+ 98 o) (car r))) (("lt" "olt") (cons (+ 99 o) (car r))) (("gt" "ogt") (cons (+ 100 o) (car r)))
+                    (("le" "ole") (cons (+ 101 o) (car r))) (("ge" "oge") (cons (+ 102 o) (car r)))
                     ("ult" (cons 69 (cons (+ 102 o) (car r))))
                     ("ule" (cons 69 (cons (+ 100 o) (car r))))
                     ("ugt" (cons 69 (cons (+ 101 o) (car r))))
@@ -605,8 +595,7 @@
          (dty (if (null d0) nil (xa-air-v-param-type d0)))
          (has-w (or (xa-be-a64-v-wide-ty-p dty) (xa-be-a64-v-wide-ops-p (xa-air-inst-args ins) valtbl))))
     (cond
-      ((not has-w) t)
-      ((or (equal op "v.div") (equal op "v.sqrt")) (and (pairp dty) (xa-be-wasm-vfl-p (str (nth 1 dty)))))
+      ((not has-w) t) ((or (equal op "v.div") (equal op "v.sqrt")) (and (pairp dty) (xa-be-wasm-vfl-p (str (nth 1 dty)))))
       ((equal op "v.fma")
        (if (and (pairp dty) (xa-be-wasm-vfl-p (str (nth 1 dty))))
          (not (null (xa-be-wasm-fn-info (xa-be-wasm-fma-helper (equal (str (nth 1 dty)) "f32") nil) mc)))
@@ -795,8 +784,7 @@
 ;; True when every predecessor `p` of loop header `h` is either a forward entry `< h` or the loop body `b`.
 (def- xa-be-wasm-nloop-preds-ok-p (ps h b)
   (cond
-    ((null ps) t)
-    ((or (fx< (car ps) h) (fx= (car ps) b)) (xa-be-wasm-nloop-preds-ok-p (cdr ps) h b))
+    ((null ps) t) ((or (fx< (car ps) h) (fx= (car ps) b)) (xa-be-wasm-nloop-preds-ok-p (cdr ps) h b))
     (t nil)))
 
 ;; Detect consecutive 2-block natural loops `(h, h+1)` eligible for a native reducible Wasm `loop ... br 0 ... end`.
@@ -865,8 +853,7 @@
         ((eq (car x) 'var)
          (let* ((vn (nth 1 x)) (c (get uc vn)))
            (xa-be-wasm-gd-use-ops rem (put uc vn (if (null c) 1 (fx+ c 1))))))
-        ((eq (car x) 'blk-ref) (xa-be-wasm-gd-use-ops (cons (nth 2 x) rem) uc))
-        ((symbolp (car x)) (xa-be-wasm-gd-use-ops (cons (cdr x) rem) uc))
+        ((eq (car x) 'blk-ref) (xa-be-wasm-gd-use-ops (cons (nth 2 x) rem) uc)) ((symbolp (car x)) (xa-be-wasm-gd-use-ops (cons (cdr x) rem) uc))
         (t (xa-be-wasm-gd-use-ops (cons (car x) (cons (cdr x) rem)) uc))))))
 
 ;; Count SSA var uses across instructions `i..n-1` into map `uc`.
@@ -924,8 +911,7 @@
            (if (fx= (xa-list-len ta) 1)
              (let ((k (str (xa-air-v-op-arg1 (car ta)))))
                (cond
-                 ((equal k "match_arity") "rt_d_msg_match_arity")
-                 ((equal k "match_fail") "rt_d_msg_match_fail")
+                 ((equal k "match_arity") "rt_d_msg_match_arity") ((equal k "match_fail") "rt_d_msg_match_fail")
                  (t nil)))
              nil)))
         ((and (fx= ni 1) (not (null tm)) (equal (str (xa-air-term-op tm)) "trap"))
@@ -994,8 +980,7 @@
                               (nth 1 (nth 2 jta)) nil)))
                    (cond
                      (jmp-err ok-nm)
-                     ((null f2) nil)
-                     ((equal svu 2) (if (or (equal f2 err) (xa-be-wasm-gd-jump-only-p (get bmap f2) err)) ok-nm nil))
+                     ((null f2) nil) ((equal svu 2) (if (or (equal f2 err) (xa-be-wasm-gd-jump-only-p (get bmap f2) err)) ok-nm nil))
                      (t (let ((b152 (get bmap f2)))
                           (if (and (not (null b152)) (null (xa-air-blk-params b152))
                                    (not (xa-air-v-has-attr-p (xa-air-blk-attrs b152) "handler"))
@@ -1242,8 +1227,7 @@
 ;; Return runtime helper name for fixed-size plain vector allocation `k` (`1..8`).
 (def- xa-be-wasm-gd-vec-rt-name (k)
   (cond ((fx= k 1) "rt_alloc_vec1_wasm") ((fx= k 2) "rt_alloc_vec2_wasm")
-        ((fx= k 3) "rt_alloc_vec3_wasm") ((fx= k 4) "rt_alloc_vec4_wasm")
-        ((fx= k 5) "rt_alloc_vec5_wasm") ((fx= k 6) "rt_alloc_vec6_wasm")
+        ((fx= k 3) "rt_alloc_vec3_wasm") ((fx= k 4) "rt_alloc_vec4_wasm") ((fx= k 5) "rt_alloc_vec5_wasm") ((fx= k 6) "rt_alloc_vec6_wasm")
         ((fx= k 7) "rt_alloc_vec7_wasm") (t "rt_alloc_vec8_wasm")))
 
 ;; Outline inline `cons` and 1..8-slot `vec` allocations in `insts[i..n-1]` into `rt_b_cons` / `rt_alloc_vec{1..8}_wasm`.
@@ -1456,11 +1440,8 @@
 (def- xa-be-wasm-gd-const-op-key (op)
   (let ((tg (xa-air-v-op-tag op)))
     (cond
-      ((eq tg 'imm-i) (xa-be-wasm-gd-lp-field "i" (xa-air-v-op-arg1 op)))
-      ((eq tg 'imm-data) (xa-be-wasm-gd-lp-field "d" (xa-air-v-op-arg1 op)))
-      ((eq tg 'imm-sym) (xa-be-wasm-gd-lp-field "s" (xa-air-v-op-arg1 op)))
-      ((eq tg 'imm-nil) "nil:0:;")
-      ((eq tg 'imm-t) "t:0:;")
+      ((eq tg 'imm-i) (xa-be-wasm-gd-lp-field "i" (xa-air-v-op-arg1 op))) ((eq tg 'imm-data) (xa-be-wasm-gd-lp-field "d" (xa-air-v-op-arg1 op)))
+      ((eq tg 'imm-sym) (xa-be-wasm-gd-lp-field "s" (xa-air-v-op-arg1 op))) ((eq tg 'imm-nil) "nil:0:;") ((eq tg 'imm-t) "t:0:;")
       (t nil))))
 
 ;; Collect `h.const` keys across `insts[i..end-1]` into map `cm`; return `cm` or nil if any inst is non-const.
@@ -1745,13 +1726,7 @@
 ;; Map Wasm section ID to its canonical Wasm spec order rank (0 for custom, -1 for unknown).
 (def- xa-be-wasm-v-sec-rank (id)
   (cond
-    ((fx= id 0) 0)
-    ((and (fx>= id 1) (fx<= id 5)) id)
-    ((fx= id 13) 6)
-    ((and (fx>= id 6) (fx<= id 9)) (fx+ id 1))
-    ((fx= id 12) 11)
-    ((fx= id 10) 12)
-    ((fx= id 11) 13)
+    ((fx= id 0) 0) ((and (fx>= id 1) (fx<= id 5)) id) ((fx= id 13) 6) ((and (fx>= id 6) (fx<= id 9)) (fx+ id 1)) ((fx= id 12) 11) ((fx= id 10) 12) ((fx= id 11) 13)
     (t -1)))
 
 ;; True when Wasm options map `wo` enables flag `k`.
@@ -1760,20 +1735,17 @@
 ;; Decode an unsigned LEB128 integer (up to 5 bytes, <= 2^32-1) from byte vector `bv[pos..end)`; returns `(val . next-pos)` or error string.
 (def- xa-be-wasm-v-uleb (bv pos end sh acc)
   (cond
-    ((fx>= pos end) "truncated ULEB128")
-    ((fx> sh 28) "overlong ULEB128 (>5 bytes)")
+    ((fx>= pos end) "truncated ULEB128") ((fx> sh 28) "overlong ULEB128 (>5 bytes)")
     (t
      (let* ((b (vec-ref bv pos)) (lo (fxand b 127)) (v (fxor acc (fxshl lo sh))))
        (cond
-         ((and (fx= sh 28) (fx>= lo 16)) "ULEB128 exceeds u32")
-         ((fx= (fxand b 128) 0) (cons v (fx+ pos 1)))
+         ((and (fx= sh 28) (fx>= lo 16)) "ULEB128 exceeds u32") ((fx= (fxand b 128) 0) (cons v (fx+ pos 1)))
          (t (xa-be-wasm-v-uleb bv (fx+ pos 1) end (fx+ sh 7) v)))))))
 
 ;; Decode a signed LEB128 i32 immediate (up to 5 bytes, validating 5th-byte sign bits) from `bv[pos..end)`.
 (def- xa-be-wasm-v-sleb32 (bv pos end sh acc)
   (cond
-    ((fx>= pos end) "truncated SLEB128")
-    ((fx> sh 28) "overlong SLEB128 (>5 bytes)")
+    ((fx>= pos end) "truncated SLEB128") ((fx> sh 28) "overlong SLEB128 (>5 bytes)")
     (t
      (let* ((b (vec-ref bv pos)) (lo (fxand b 127)) (v (fxor acc (fxshl lo sh))))
        (cond
@@ -1794,8 +1766,7 @@
 ;; Skip a signed LEB128 i64 immediate (up to 10 bytes, validating 10th-byte sign bits) from `bv[pos..end)`; returns next offset or error string.
 (def- xa-be-wasm-v-skip-sleb64 (bv pos end k)
   (cond
-    ((fx>= pos end) "truncated SLEB64")
-    ((fx>= k 10) "overlong SLEB64 (>10 bytes)")
+    ((fx>= pos end) "truncated SLEB64") ((fx>= k 10) "overlong SLEB64 (>10 bytes)")
     (t
      (let ((b (vec-ref bv pos)))
        (cond
@@ -1818,8 +1789,7 @@
 ;; Skip `rem` value type bytes in `bv[pos..end)`, validating each against `wo`; returns next offset or error string.
 (def- xa-be-wasm-v-valtypes ((bv vec) pos end rem wo)
   (cond
-    ((fx<= rem 0) pos)
-    ((fx>= pos end) "truncated valtype vector")
+    ((fx<= rem 0) pos) ((fx>= pos end) "truncated valtype vector")
     ((not (xa-be-wasm-v-valtype-ok-p (vec-ref bv pos) wo))
      (cat "invalid or forbidden valtype byte " (str (vec-ref bv pos))))
     (t (xa-be-wasm-v-valtypes bv (fx+ pos 1) end (fx- rem 1) wo))))
@@ -1827,8 +1797,7 @@
 ;; Verify all `rem` function type entries in Wasm Type section (`id == 1`); returns nil or error string.
 (def- xa-be-wasm-v-types ((bv vec) pos end rem wo)
   (cond
-    ((fx<= rem 0) (if (fx= pos end) nil "trailing bytes in Type section"))
-    ((fx>= pos end) "truncated Type section entry")
+    ((fx<= rem 0) (if (fx= pos end) nil "trailing bytes in Type section")) ((fx>= pos end) "truncated Type section entry")
     ((not (fx= (vec-ref bv pos) 96)) (cat "invalid Type section form byte " (str (vec-ref bv pos))))
     (t
      (let ((pr (xa-be-wasm-v-uleb bv (fx+ pos 1) end 0 0)))
@@ -1850,8 +1819,7 @@
         cr
         (let ((p1 (cdr cr)) (ntot (+ tot (car cr))))
           (cond
-            ((> ntot 4294967295) "local count sum exceeds u32 in Code body")
-            ((fx>= p1 end) "truncated local valtype in Code body")
+            ((> ntot 4294967295) "local count sum exceeds u32 in Code body") ((fx>= p1 end) "truncated local valtype in Code body")
             ((not (xa-be-wasm-v-valtype-ok-p (vec-ref bv p1) wo))
              (cat "invalid or forbidden local valtype byte " (str (vec-ref bv p1))))
             (t (xa-be-wasm-v-skip-locals bv (fx+ p1 1) end (fx- rem 1) ntot wo))))))))
@@ -1878,15 +1846,11 @@
         (cat "invalid limits flag " (str fl))
         (let ((rmin (xa-be-wasm-v-uleb bv (fx+ pos 1) end 0 0)))
           (cond
-            ((stringp rmin) (cat "limits min: " rmin))
-            ((> (car rmin) max-lim) (cat "limits min exceeds " (str max-lim)))
-            ((not has-max) (cons (car rmin) (cdr rmin)))
+            ((stringp rmin) (cat "limits min: " rmin)) ((> (car rmin) max-lim) (cat "limits min exceeds " (str max-lim))) ((not has-max) (cons (car rmin) (cdr rmin)))
             (t
              (let ((rmax (xa-be-wasm-v-uleb bv (cdr rmin) end 0 0)))
                (cond
-                 ((stringp rmax) (cat "limits max: " rmax))
-                 ((> (car rmax) max-lim) (cat "limits max exceeds " (str max-lim)))
-                 ((fx> (car rmin) (car rmax)) "limits min exceeds max")
+                 ((stringp rmax) (cat "limits max: " rmax)) ((> (car rmax) max-lim) (cat "limits max exceeds " (str max-lim))) ((fx> (car rmin) (car rmax)) "limits min exceeds max")
                  (t (cons (car rmin) (cdr rmax))))))))))))
 
 ;; Skip a UTF-8 length-prefixed name in `bv[pos..end)`; returns next offset or error string.
@@ -1919,22 +1883,19 @@
         (cat "import module " p1)
         (let ((p2 (xa-be-wasm-v-skip-name bv p1 end)))
           (cond
-            ((stringp p2) (cat "import field " p2))
-            ((fx>= p2 end) "truncated import descriptor")
+            ((stringp p2) (cat "import field " p2)) ((fx>= p2 end) "truncated import descriptor")
             (t
              (let ((kind (vec-ref bv p2)) (p3 (fx+ p2 1)) (ntypes (xa-air-ipa-get-cnt st "ntypes")))
                (cond
                  ((fx= kind 0)
                   (let ((tr (xa-be-wasm-v-uleb bv p3 end 0 0)))
                     (cond
-                      ((stringp tr) tr)
-                      ((fx>= (car tr) ntypes) "function import type index out of bounds")
+                      ((stringp tr) tr) ((fx>= (car tr) ntypes) "function import type index out of bounds")
                       (t (xa-be-wasm-v-imports bv (cdr tr) end (fx- rem 1)
                            (put st "nimp-fn" (fx+ (xa-air-ipa-get-cnt st "nimp-fn") 1)) wo)))))
                  ((fx= kind 1)
                   (cond
-                    ((fx>= p3 end) "truncated table import")
-                    ((not (xa-be-wasm-v-reftype-p (vec-ref bv p3))) "invalid table import reftype")
+                    ((fx>= p3 end) "truncated table import") ((not (xa-be-wasm-v-reftype-p (vec-ref bv p3))) "invalid table import reftype")
                     (t (let ((lr (xa-be-wasm-v-limits bv (fx+ p3 1) end nil 4294967295)))
                          (if (stringp lr) lr
                            (xa-be-wasm-v-imports bv (cdr lr) end (fx- rem 1)
@@ -1948,21 +1909,17 @@
                           (put (put st "nmem" 1) "min-pages" (car lr)) wo)))))
                  ((fx= kind 3)
                   (cond
-                    ((fx> (fx+ p3 2) end) "truncated global import")
-                    ((not (xa-be-wasm-v-valtype-ok-p (vec-ref bv p3) wo)) "invalid or forbidden global import valtype")
+                    ((fx> (fx+ p3 2) end) "truncated global import") ((not (xa-be-wasm-v-valtype-ok-p (vec-ref bv p3) wo)) "invalid or forbidden global import valtype")
                     ((and (not (fx= (vec-ref bv (fx+ p3 1)) 0)) (not (fx= (vec-ref bv (fx+ p3 1)) 1)))
                      "invalid global import mutability flag")
                     (t (xa-be-wasm-v-imports bv (fx+ p3 2) end (fx- rem 1)
                          (put st "nimp-glob" (fx+ (xa-air-ipa-get-cnt st "nimp-glob") 1)) wo))))
                  ((fx= kind 4)
                   (cond
-                    ((xa-be-wasm-v-wo wo "no-eh") "tag import emitted under --wasm-no-eh")
-                    ((fx>= p3 end) "truncated tag import")
-                    ((not (fx= (vec-ref bv p3) 0)) "invalid tag import attribute byte")
+                    ((xa-be-wasm-v-wo wo "no-eh") "tag import emitted under --wasm-no-eh") ((fx>= p3 end) "truncated tag import") ((not (fx= (vec-ref bv p3) 0)) "invalid tag import attribute byte")
                     (t (let ((tr (xa-be-wasm-v-uleb bv (fx+ p3 1) end 0 0)))
                          (cond
-                           ((stringp tr) tr)
-                           ((fx>= (car tr) ntypes) "tag import type index out of bounds")
+                           ((stringp tr) tr) ((fx>= (car tr) ntypes) "tag import type index out of bounds")
                            (t (xa-be-wasm-v-imports bv (cdr tr) end (fx- rem 1)
                                 (put st "ntag" (fx+ (xa-air-ipa-get-cnt st "ntag") 1)) wo)))))))
                  (t (cat "unknown import kind " (str kind))))))))))))
@@ -1970,23 +1927,18 @@
 ;; Verify `rem` Table section (`id == 4`) entries; returns nil or error string.
 (def- xa-be-wasm-v-tables (bv pos end rem)
   (cond
-    ((fx<= rem 0) (if (fx= pos end) nil "trailing bytes in Table section"))
-    ((fx>= pos end) "truncated Table entry")
-    ((not (xa-be-wasm-v-reftype-p (vec-ref bv pos))) "invalid Table reftype byte")
+    ((fx<= rem 0) (if (fx= pos end) nil "trailing bytes in Table section")) ((fx>= pos end) "truncated Table entry") ((not (xa-be-wasm-v-reftype-p (vec-ref bv pos))) "invalid Table reftype byte")
     (t (let ((lr (xa-be-wasm-v-limits bv (fx+ pos 1) end nil 4294967295)))
          (if (stringp lr) (cat "Table limits: " lr) (xa-be-wasm-v-tables bv (cdr lr) end (fx- rem 1)))))))
 
 ;; Verify `rem` Tag section (`id == 13`) entries against `ntypes` and `--wasm-no-eh`; returns nil or error string.
 (def- xa-be-wasm-v-tags (bv pos end rem ntypes wo)
   (cond
-    ((xa-be-wasm-v-wo wo "no-eh") "Tag section emitted under --wasm-no-eh")
-    ((fx<= rem 0) (if (fx= pos end) nil "trailing bytes in Tag section"))
-    ((fx>= pos end) "truncated Tag entry")
+    ((xa-be-wasm-v-wo wo "no-eh") "Tag section emitted under --wasm-no-eh") ((fx<= rem 0) (if (fx= pos end) nil "trailing bytes in Tag section")) ((fx>= pos end) "truncated Tag entry")
     ((not (fx= (vec-ref bv pos) 0)) "invalid Tag attribute byte")
     (t (let ((tr (xa-be-wasm-v-uleb bv (fx+ pos 1) end 0 0)))
          (cond
-           ((stringp tr) (cat "Tag type index: " tr))
-           ((fx>= (car tr) ntypes) "Tag type index out of bounds")
+           ((stringp tr) (cat "Tag type index: " tr)) ((fx>= (car tr) ntypes) "Tag type index out of bounds")
            (t (xa-be-wasm-v-tags bv (cdr tr) end (fx- rem 1) ntypes wo)))))))
 
 ;; Verify one constant expression in `bv[pos..end)` ending in `0x0B`; returns next offset after `0x0B` or error string.
@@ -2018,8 +1970,7 @@
          (let ((r (xa-be-wasm-v-uleb bv p1 end 0 0))
                (nf (fx+ (xa-air-ipa-get-cnt st "nimp-fn") (xa-air-ipa-get-cnt st "nfunc"))))
            (cond
-             ((stringp r) r)
-             ((fx>= (car r) nf) "const expr ref.func index out of bounds")
+             ((stringp r) r) ((fx>= (car r) nf) "const expr ref.func index out of bounds")
              (t (xa-be-wasm-v-const-expr bv (cdr r) end st wo)))))
         ((fx= op 253)
          (cond
@@ -2032,8 +1983,7 @@
 ;; Verify `rem` Global section (`id == 6`) entries; returns nil or error string.
 (def- xa-be-wasm-v-globals ((bv vec) pos end rem st wo)
   (cond
-    ((fx<= rem 0) (if (fx= pos end) nil "trailing bytes in Global section"))
-    ((fx> (fx+ pos 2) end) "truncated Global entry")
+    ((fx<= rem 0) (if (fx= pos end) nil "trailing bytes in Global section")) ((fx> (fx+ pos 2) end) "truncated Global entry")
     ((not (xa-be-wasm-v-valtype-ok-p (vec-ref bv pos) wo)) "invalid or forbidden Global valtype")
     ((and (not (fx= (vec-ref bv (fx+ pos 1)) 0)) (not (fx= (vec-ref bv (fx+ pos 1)) 1)))
      "invalid Global mutability flag")
@@ -2049,27 +1999,22 @@
         (cat "Export name: " lr)
         (let* ((ns (cdr lr)) (ne (fx+ ns (car lr))))
           (cond
-            ((fx> ne end) "Export name overruns section")
-            ((fx>= ne end) "truncated Export descriptor")
+            ((fx> ne end) "Export name overruns section") ((fx>= ne end) "truncated Export descriptor")
             (t
              (let* ((nk (format-sexp (xa-air-w13b-vec-to-list bv ns ne nil)))
                     (kind (vec-ref bv ne))
                     (ir (xa-be-wasm-v-uleb bv (fx+ ne 1) end 0 0)))
                (cond
-                 ((not (null (get seen nk))) "duplicate Export name")
-                 ((stringp ir) (cat "Export index: " ir))
+                 ((not (null (get seen nk))) "duplicate Export name") ((stringp ir) (cat "Export index: " ir))
                  (t
                   (let* ((idx (car ir))
                          (lim (cond
                                 ((fx= kind 0) (fx+ (xa-air-ipa-get-cnt st "nimp-fn") (xa-air-ipa-get-cnt st "nfunc")))
-                                ((fx= kind 1) (fx+ (xa-air-ipa-get-cnt st "nimp-tab") (xa-air-ipa-get-cnt st "ntab")))
-                                ((fx= kind 2) (xa-air-ipa-get-cnt st "nmem"))
-                                ((fx= kind 3) (fx+ (xa-air-ipa-get-cnt st "nimp-glob") (xa-air-ipa-get-cnt st "nglob")))
-                                ((fx= kind 4) (xa-air-ipa-get-cnt st "ntag"))
+                                ((fx= kind 1) (fx+ (xa-air-ipa-get-cnt st "nimp-tab") (xa-air-ipa-get-cnt st "ntab"))) ((fx= kind 2) (xa-air-ipa-get-cnt st "nmem"))
+                                ((fx= kind 3) (fx+ (xa-air-ipa-get-cnt st "nimp-glob") (xa-air-ipa-get-cnt st "nglob"))) ((fx= kind 4) (xa-air-ipa-get-cnt st "ntag"))
                                 (t -1))))
                     (cond
-                      ((fx< lim 0) (cat "unknown Export kind " (str kind)))
-                      ((fx>= idx lim) (cat "Export index " (cat (str idx) (cat " out of bounds for kind " (str kind)))))
+                      ((fx< lim 0) (cat "unknown Export kind " (str kind))) ((fx>= idx lim) (cat "Export index " (cat (str idx) (cat " out of bounds for kind " (str kind)))))
                       (t (xa-be-wasm-v-exports bv (cdr ir) end (fx- rem 1) st (put seen nk t)))))))))))))))
 
 ;; Verify `rem` function indices in an Element segment against total function count `nf`.
@@ -2078,8 +2023,7 @@
     pos
     (let ((fr (xa-be-wasm-v-uleb bv pos end 0 0)))
       (cond
-        ((stringp fr) (cat "Element func index: " fr))
-        ((fx>= (car fr) nf) "Element func index out of bounds")
+        ((stringp fr) (cat "Element func index: " fr)) ((fx>= (car fr) nf) "Element func index out of bounds")
         (t (xa-be-wasm-v-elem-fidxs bv (cdr fr) end (fx- rem 1) nf))))))
 
 ;; Verify `rem` active Element segments (`id == 9`); returns nil or error string.
@@ -2091,8 +2035,7 @@
     (t
      (let ((fr (xa-be-wasm-v-uleb bv pos end 0 0)))
        (cond
-         ((stringp fr) (cat "Element flag: " fr))
-         ((not (fx= (car fr) 0)) "unsupported non-active Element segment flag")
+         ((stringp fr) (cat "Element flag: " fr)) ((not (fx= (car fr) 0)) "unsupported non-active Element segment flag")
          ((or (fx>= (cdr fr) end) (not (fx= (vec-ref bv (cdr fr)) 65)))
           "Element segment expected i32.const offset")
          (t
@@ -2114,23 +2057,19 @@
     pos
     (let ((lr (xa-be-wasm-v-uleb bv pos end 0 0)))
       (cond
-        ((stringp lr) (cat "br_table label: " lr))
-        ((fx>= (car lr) depth) "br_table label exceeds block nesting depth")
+        ((stringp lr) (cat "br_table label: " lr)) ((fx>= (car lr) depth) "br_table label exceeds block nesting depth")
         (t (xa-be-wasm-v-br-tbl bv (cdr lr) end (fx- rem 1) depth))))))
 
 ;; Verify 16 `i8x16.shuffle` lane bytes in `bv[pos..pos+16)` are all `< 32`; returns `pos+16` or error string.
 (def- xa-be-wasm-v-shuf-lanes (bv pos end k)
   (cond
-    ((fx>= k 16) pos)
-    ((fx>= pos end) "truncated i8x16.shuffle lane mask")
-    ((fx>= (vec-ref bv pos) 32) "i8x16.shuffle lane index >= 32")
+    ((fx>= k 16) pos) ((fx>= pos end) "truncated i8x16.shuffle lane mask") ((fx>= (vec-ref bv pos) 32) "i8x16.shuffle lane index >= 32")
     (t (xa-be-wasm-v-shuf-lanes bv (fx+ pos 1) end (fx+ k 1)))))
 
 ;; Maximum valid lane index for a SIMD128 lane extract/replace/load/store sub-opcode, or 0 if not a lane op.
 (def- xa-be-wasm-v-simd-lane-max (sub)
   (cond
-    ((or (and (fx>= sub 21) (fx<= sub 23)) (fx= sub 84) (fx= sub 88)) 16)
-    ((or (and (fx>= sub 24) (fx<= sub 26)) (fx= sub 85) (fx= sub 89)) 8)
+    ((or (and (fx>= sub 21) (fx<= sub 23)) (fx= sub 84) (fx= sub 88)) 16) ((or (and (fx>= sub 24) (fx<= sub 26)) (fx= sub 85) (fx= sub 89)) 8)
     ((or (and (fx>= sub 27) (fx<= sub 28)) (and (fx>= sub 31) (fx<= sub 32)) (fx= sub 86) (fx= sub 90)) 4)
     ((or (and (fx>= sub 29) (fx<= sub 30)) (and (fx>= sub 33) (fx<= sub 34)) (fx= sub 87) (fx= sub 91)) 2)
     (t 0)))
@@ -2149,12 +2088,10 @@
                (let ((r1 (xa-be-wasm-v-uleb bv p end 0 0)))
                  (if (stringp r1) r1
                    (let ((r2 (xa-be-wasm-v-uleb bv (cdr r1) end 0 0))) (if (stringp r2) r2 (cdr r2)))))))
-            ((fx= sub 12) (if (fx> (fx+ p 16) end) "truncated v128.const" (fx+ p 16)))
-            ((fx= sub 13) (xa-be-wasm-v-shuf-lanes bv p end 0))
+            ((fx= sub 12) (if (fx> (fx+ p 16) end) "truncated v128.const" (fx+ p 16))) ((fx= sub 13) (xa-be-wasm-v-shuf-lanes bv p end 0))
             ((and (fx>= sub 21) (fx<= sub 34))
              (cond
-               ((fx>= p end) "truncated SIMD lane immediate")
-               ((fx>= (vec-ref bv p) (xa-be-wasm-v-simd-lane-max sub)) "SIMD lane index out of range")
+               ((fx>= p end) "truncated SIMD lane immediate") ((fx>= (vec-ref bv p) (xa-be-wasm-v-simd-lane-max sub)) "SIMD lane index out of range")
                (t (fx+ p 1))))
             ((and (fx>= sub 84) (fx<= sub 91))
              (if (fx<= nmem 0) "SIMD lane memory op without linear memory"
@@ -2162,9 +2099,7 @@
                  (if (stringp r1) r1
                    (let ((r2 (xa-be-wasm-v-uleb bv (cdr r1) end 0 0)))
                      (cond
-                       ((stringp r2) r2)
-                       ((fx>= (cdr r2) end) "truncated SIMD memory lane byte")
-                       ((fx>= (vec-ref bv (cdr r2)) (xa-be-wasm-v-simd-lane-max sub)) "SIMD memory lane out of range")
+                       ((stringp r2) r2) ((fx>= (cdr r2) end) "truncated SIMD memory lane byte") ((fx>= (vec-ref bv (cdr r2)) (xa-be-wasm-v-simd-lane-max sub)) "SIMD memory lane out of range")
                        (t (fx+ (cdr r2) 1))))))))
             ((fx<= sub 255) p)
             (t (cat "unknown SIMD128 sub-opcode " (str sub)))))))))
@@ -2200,8 +2135,7 @@
     "truncated blocktype"
     (let ((b (vec-ref bv pos)))
       (cond
-        ((or (fx= b 64) (xa-be-wasm-v-valtype-ok-p b wo)) (fx+ pos 1))
-        ((fx= b 123) "v128 blocktype emitted under --wasm-no-simd")
+        ((or (fx= b 64) (xa-be-wasm-v-valtype-ok-p b wo)) (fx+ pos 1)) ((fx= b 123) "v128 blocktype emitted under --wasm-no-simd")
         (t (let ((sr (xa-be-wasm-v-sleb32 bv pos end 0 0)))
              (cond
                ((stringp sr) (cat "blocktype: " sr))
@@ -2240,8 +2174,7 @@
        (if (and (fx= op 19) (xa-be-wasm-v-wo wo "no-tail-call")) "return_call_indirect emitted under --wasm-no-tail-call"
          (let ((r1 (xa-be-wasm-v-uleb bv p1 end 0 0)))
            (cond
-             ((stringp r1) r1)
-             ((fx>= (car r1) ntypes) "call_indirect type index out of bounds")
+             ((stringp r1) r1) ((fx>= (car r1) ntypes) "call_indirect type index out of bounds")
              (t (let ((r2 (xa-be-wasm-v-uleb bv (cdr r1) end 0 0)))
                   (cond ((stringp r2) r2) ((fx>= (car r2) ntab) "call_indirect table index out of bounds") (t (cdr r2)))))))))
       ((and (fx>= op 32) (fx<= op 34))
@@ -2261,13 +2194,10 @@
        (cond ((fx<= (xa-air-ipa-get-cnt st "nmem") 0) "memory.size/grow without linear memory")
              ((or (fx>= p1 end) (not (fx= (vec-ref bv p1) 0))) "invalid memory.size/grow index")
              (t (fx+ p1 1))))
-      ((fx= op 65) (let ((r (xa-be-wasm-v-sleb32 bv p1 end 0 0))) (if (stringp r) r (cdr r))))
-      ((fx= op 66) (xa-be-wasm-v-skip-sleb64 bv p1 end 0))
-      ((fx= op 67) (if (fx> (fx+ p1 4) end) "truncated f32.const" (fx+ p1 4)))
-      ((fx= op 68) (if (fx> (fx+ p1 8) end) "truncated f64.const" (fx+ p1 8)))
+      ((fx= op 65) (let ((r (xa-be-wasm-v-sleb32 bv p1 end 0 0))) (if (stringp r) r (cdr r)))) ((fx= op 66) (xa-be-wasm-v-skip-sleb64 bv p1 end 0))
+      ((fx= op 67) (if (fx> (fx+ p1 4) end) "truncated f32.const" (fx+ p1 4))) ((fx= op 68) (if (fx> (fx+ p1 8) end) "truncated f64.const" (fx+ p1 8)))
       ((fx= op 208) (if (or (fx>= p1 end) (not (xa-be-wasm-v-reftype-p (vec-ref bv p1)))) "invalid ref.null" (fx+ p1 1)))
-      ((fx= op 252) (xa-be-wasm-v-inst-fc bv p1 end st))
-      ((fx= op 253) (xa-be-wasm-v-inst-simd bv p1 end st wo))
+      ((fx= op 252) (xa-be-wasm-v-inst-fc bv p1 end st)) ((fx= op 253) (xa-be-wasm-v-inst-simd bv p1 end st wo))
       (t (cat "unknown Wasm opcode " (str op))))))
 
 ;; Independently walk and verify a function body's instruction stream `bv[pos..end)` checking opcodes, immediates,
@@ -2284,20 +2214,17 @@
              (if (stringp p2) p2 (xa-be-wasm-v-code-insts bv p2 end (fx+ depth 1) st wo)))))
         ((or (fx= op 5) (fx= op 25))
          (cond
-           ((and (fx= op 25) (xa-be-wasm-v-wo wo "no-eh")) "catch_all emitted under --wasm-no-eh")
-           ((fx< depth 2) "else/catch_all outside structured block")
+           ((and (fx= op 25) (xa-be-wasm-v-wo wo "no-eh")) "catch_all emitted under --wasm-no-eh") ((fx< depth 2) "else/catch_all outside structured block")
            (t (xa-be-wasm-v-code-insts bv p1 end depth st wo))))
         ((fx= op 7)
          (cond
-           ((xa-be-wasm-v-wo wo "no-eh") "catch emitted under --wasm-no-eh")
-           ((fx< depth 2) "catch outside try block")
+           ((xa-be-wasm-v-wo wo "no-eh") "catch emitted under --wasm-no-eh") ((fx< depth 2) "catch outside try block")
            (t (let ((r (xa-be-wasm-v-uleb bv p1 end 0 0)))
                 (cond ((stringp r) r) ((fx>= (car r) (xa-air-ipa-get-cnt st "ntag")) "catch tag index out of bounds")
                       (t (xa-be-wasm-v-code-insts bv (cdr r) end depth st wo)))))))
         ((fx= op 24)
          (cond
-           ((xa-be-wasm-v-wo wo "no-eh") "delegate emitted under --wasm-no-eh")
-           ((fx< depth 2) "delegate outside try block")
+           ((xa-be-wasm-v-wo wo "no-eh") "delegate emitted under --wasm-no-eh") ((fx< depth 2) "delegate outside try block")
            (t (let ((r (xa-be-wasm-v-uleb bv p1 end 0 0)))
                 (cond ((stringp r) r) ((fx>= (car r) (fx- depth 1)) "delegate depth out of bounds")
                       (t (xa-be-wasm-v-code-insts bv (cdr r) end (fx- depth 1) st wo)))))))
@@ -2329,8 +2256,7 @@
                  (cat "Code body " (cat (str idx) (cat " locals: " lr)))
                  (let ((pcode (xa-be-wasm-v-skip-locals bv (cdr lr) bend (car lr) 0 wo)))
                    (cond
-                     ((stringp pcode) (cat "Code body " (cat (str idx) (cat ": " pcode))))
-                     ((fx>= pcode bend) (cat "Code body " (cat (str idx) " has empty instruction stream")))
+                     ((stringp pcode) (cat "Code body " (cat (str idx) (cat ": " pcode)))) ((fx>= pcode bend) (cat "Code body " (cat (str idx) " has empty instruction stream")))
                      (t (let ((ierr (xa-be-wasm-v-code-insts bv pcode bend 1 st wo)))
                           (if (not (null ierr))
                             (cat "Code body " (cat (str idx) (cat ": " ierr)))
@@ -2339,17 +2265,14 @@
 ;; Verify Wasm Memory section (`id == 5`) limits and single-memory / `--wasm-import-memory` invariants.
 (def- xa-be-wasm-v-memory (bv pos end st wo)
   (cond
-    ((xa-be-wasm-v-wo wo "import-memory") "Memory section emitted under --wasm-import-memory")
-    ((fx> (xa-air-ipa-get-cnt st "nmem") 0) "Memory section present alongside imported linear memory")
+    ((xa-be-wasm-v-wo wo "import-memory") "Memory section emitted under --wasm-import-memory") ((fx> (xa-air-ipa-get-cnt st "nmem") 0) "Memory section present alongside imported linear memory")
     (t (let ((cr (xa-be-wasm-v-uleb bv pos end 0 0)))
          (cond
-           ((stringp cr) (cat "Memory section: " cr))
-           ((not (fx= (car cr) 1)) "Memory section must declare exactly 1 memory")
+           ((stringp cr) (cat "Memory section: " cr)) ((not (fx= (car cr) 1)) "Memory section must declare exactly 1 memory")
            (t
             (let ((lr (xa-be-wasm-v-limits bv (cdr cr) end t 65536)))
               (cond
-                ((stringp lr) (cat "Memory section: " lr))
-                ((not (fx= (cdr lr) end)) "trailing bytes in Memory section")
+                ((stringp lr) (cat "Memory section: " lr)) ((not (fx= (cdr lr) end)) "trailing bytes in Memory section")
                 (t (put (put st "nmem" 1) "min-pages" (car lr)))))))))))
 
 ;; Verify active Data segments (`id == 11`) stay within initial memory `min-bytes` (`min-pages * 65536`); returns nil or error string.
@@ -2358,8 +2281,7 @@
     (if (fx= pos end) nil "trailing bytes in Data section")
     (let ((fr (xa-be-wasm-v-uleb bv pos end 0 0)))
       (cond
-        ((stringp fr) (cat "Data segment " (cat (str idx) (cat ": " fr))))
-        ((not (fx= (car fr) 0)) (cat "Data segment " (cat (str idx) " unsupported non-active flag")))
+        ((stringp fr) (cat "Data segment " (cat (str idx) (cat ": " fr)))) ((not (fx= (car fr) 0)) (cat "Data segment " (cat (str idx) " unsupported non-active flag")))
         ((fx< min-bytes 0) (cat "Data segment " (cat (str idx) " active segment without declared/imported memory")))
         ((or (fx>= (cdr fr) end) (not (fx= (vec-ref bv (cdr fr)) 65)))
          (cat "Data segment " (cat (str idx) " expected i32.const offset expression")))
@@ -2436,8 +2358,7 @@
     ((fx= id 11)
      (let ((r (xa-be-wasm-v-uleb bv p0 p1 0 0)) (ndcnt (get st "ndcnt")))
        (cond
-         ((stringp r) (cat "Data section: " r))
-         ((and (not (null ndcnt)) (not (fx= (car r) ndcnt))) "DataCount section count != Data section count")
+         ((stringp r) (cat "Data section: " r)) ((and (not (null ndcnt)) (not (fx= (car r) ndcnt))) "DataCount section count != Data section count")
          (t (let* ((nmem (xa-air-ipa-get-cnt st "nmem"))
                    (mb (if (fx> nmem 0) (* (xa-air-ipa-get-cnt st "min-pages") 65536) -1))
                    (e (xa-be-wasm-v-datas bv (cdr r) p1 (car r) mb 0)))
@@ -2494,8 +2415,7 @@
 ;; Independently bound every lowered user AIR-L function's total `val` SSA defs against target shadow-stack `max-slots`.
 (def- xa-be-wasm-v-count-vals (ks vt n)
   (cond
-    ((null ks) n)
-    ((xa-be-wasm-val-p (car ks) vt) (xa-be-wasm-v-count-vals (cdr ks) vt (fx+ n 1)))
+    ((null ks) n) ((xa-be-wasm-val-p (car ks) vt) (xa-be-wasm-v-count-vals (cdr ks) vt (fx+ n 1)))
     (t (xa-be-wasm-v-count-vals (cdr ks) vt n))))
 
 ;; Verify one lowered AIR-L function `f` against `max-slots` and optional target total shadow-frame cap `avail-bytes`.
@@ -2596,8 +2516,7 @@
 ;; Add all peers of `u` in `xs` (except `u` itself) to interference adjacency set `adj[u]`.
 (def- xa-be-wasm-adj-peers (u xs s)
   (cond
-    ((null xs) s)
-    ((equal (car xs) u) (xa-be-wasm-adj-peers u (cdr xs) s))
+    ((null xs) s) ((equal (car xs) u) (xa-be-wasm-adj-peers u (cdr xs) s))
     (t (xa-be-wasm-adj-peers u (cdr xs) (put s (car xs) t)))))
 
 ;; Record pairwise interference among every `val` name in one safepoint `across` set `xs`.
@@ -2621,8 +2540,7 @@
 ;; Greedily color all unassigned `val` names in `names` using interference graph `adj` starting at `base`, preserving pre-assigned entries in `m`.
 (def xa-be-wasm-color-loop (names adj m base k)
   (cond
-    ((null names) (cons m k))
-    ((not (null (get m (car names)))) (xa-be-wasm-color-loop (cdr names) adj m base k))
+    ((null names) (cons m k)) ((not (null (get m (car names)))) (xa-be-wasm-color-loop (cdr names) adj m base k))
     (t
      (let* ((u (car names))
             (v (get adj u))
@@ -2650,9 +2568,7 @@
 ;; Merge two persistent skew min-heaps `a` and `b` in amortized O(log K) (100% tail-recursive).
 (def- xa-be-wasm-fh-merge (a b stk)
   (cond
-    ((null a) (xa-be-wasm-fh-unwind b stk))
-    ((null b) (xa-be-wasm-fh-unwind a stk))
-    ((fx<= (car a) (car b)) (xa-be-wasm-fh-merge (nth 2 a) b (cons (cons (car a) (nth 1 a)) stk)))
+    ((null a) (xa-be-wasm-fh-unwind b stk)) ((null b) (xa-be-wasm-fh-unwind a stk)) ((fx<= (car a) (car b)) (xa-be-wasm-fh-merge (nth 2 a) b (cons (cons (car a) (nth 1 a)) stk)))
     (t (xa-be-wasm-fh-merge a (nth 2 b) (cons (cons (car b) (nth 1 b)) stk)))))
 
 ;; Wrap safepoint keys as `(key . key)` pairs for O(S log S) ascending sort via `xa-air-ra-sort-car`.
@@ -2713,8 +2629,7 @@
 ;; Release ending long intervals: retire as exclusive (`mult == 1`) while `excl > 0`, else push to `fhl`.
 (def- xa-be-wasm-slot-free-long (us m fhl excl)
   (cond
-    ((null us) (cons fhl excl))
-    ((fx> excl 0) (xa-be-wasm-slot-free-long (cdr us) m fhl (fx- excl 1)))
+    ((null us) (cons fhl excl)) ((fx> excl 0) (xa-be-wasm-slot-free-long (cdr us) m fhl (fx- excl 1)))
     (t (xa-be-wasm-slot-free-long (cdr us) m (xa-be-wasm-fh-merge (list (get m (car us)) nil nil) fhl nil) 0))))
 
 ;; Sweep safepoint ordinals `idx..n-1` with disjoint long/short slot pools so long vals keep `mult == 1`.

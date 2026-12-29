@@ -53,8 +53,7 @@
 ;; Take the first N elements of a list, padding missing tail slots with nil.
 (def xa-air-l-take-n ((xs list) (n i64) (acc list)) -> list
   (cond
-    ((fx<= n 0) (reverse acc))
-    ((null xs) (xa-air-l-take-n nil (fx- n 1) (cons nil acc)))
+    ((fx<= n 0) (reverse acc)) ((null xs) (xa-air-l-take-n nil (fx- n 1) (cons nil acc)))
     (t (xa-air-l-take-n (cdr xs) (fx- n 1) (cons (car xs) acc)))))
 
 ;; Wrap SSA variable names into `(var <name>)` AIR instruction operands.
@@ -318,8 +317,7 @@
 ;; Zero-allocation decimal string for small SSA indices 0..127 (binary dispatch into static RO-data), else `number-to-string`.
 (def- xa-air-l-num-str ((vid i64)) -> str
   (cond
-    ((or (fx< vid 0) (fx>= vid 128)) (number-to-string vid))
-    ((fx>= vid 64) (xa-air-l-num-str-hi vid))
+    ((or (fx< vid 0) (fx>= vid 128)) (number-to-string vid)) ((fx>= vid 64) (xa-air-l-num-str-hi vid))
     ((fx< vid 32)
      (cond
        ((fx< vid 16)
@@ -391,13 +389,11 @@
 ;; Tail-recursively check whether an S-expression datum (pairs and vectors) contains at most `rem` nodes.
 (def xa-air-l-small-sexp-p (cur stk rem)
   (cond
-    ((fx<= rem 0) nil)
-    ((pairp cur) (xa-air-l-small-sexp-p (car cur) (cons (cdr cur) stk) (fx- rem 1)))
+    ((fx<= rem 0) nil) ((pairp cur) (xa-air-l-small-sexp-p (car cur) (cons (cdr cur) stk) (fx- rem 1)))
     ((vecp cur)
      (let ((n (vec-len cur)))
        (cond
-         ((fx>= n rem) nil)
-         ((fx= n 0) (if (null stk) t (xa-air-l-small-sexp-p (car stk) (cdr stk) (fx- rem 1))))
+         ((fx>= n rem) nil) ((fx= n 0) (if (null stk) t (xa-air-l-small-sexp-p (car stk) (cdr stk) (fx- rem 1))))
          (t (xa-air-l-small-sexp-p (vec-ref cur 0) (xa-air-l-small-vec-push cur 1 n stk) (fx- rem 1))))))
     ((null stk) t)
     (t (xa-air-l-small-sexp-p (car stk) (cdr stk) (fx- rem 1)))))
@@ -405,8 +401,7 @@
 ;; Encode a capability bitmask into AIR `cap` or `caps` instruction attributes (collapsing mask 6 to `fs`).
 (def xa-air-l-caps-attrs (mask)
   (cond
-    ((fx= mask 0) nil)
-    ((fx= mask 6) (list (list "cap" "fs")))
+    ((fx= mask 0) nil) ((fx= mask 6) (list (list "cap" "fs")))
     (t
      (let ((names (xa-air-cap-names mask)))
        (if (and (pairp names) (null (cdr names)))
@@ -511,9 +506,7 @@
 ;; Push every car of list spine x, then a non-nil improper tail (or embedded `__xa_vec_lit` tail), onto the element worklist.
 (def- xa-air-l-ml-spine-push (x work)
   (cond
-    ((xa-air-l-vec-lit-head-p x) (cons x work))
-    ((pairp x) (xa-air-l-ml-spine-push (cdr x) (cons (car x) work)))
-    ((null x) work)
+    ((xa-air-l-vec-lit-head-p x) (cons x work)) ((pairp x) (xa-air-l-ml-spine-push (cdr x) (cons (car x) work))) ((null x) work)
     (t (cons x work))))
 
 ;; Push the elements of vector v from index i onto acc (the result is the element list reversed).
@@ -526,9 +519,7 @@
     nil
     (let ((x (car work)))
       (cond
-        ((xa-air-l-vec-lit-head-p x) t)
-        ((pairp x) (xa-air-l-has-vec-lit-loop (xa-air-l-ml-spine-push x (cdr work))))
-        ((vecp x) (xa-air-l-has-vec-lit-loop (xa-air-l-ml-vec-rev x 0 (cdr work))))
+        ((xa-air-l-vec-lit-head-p x) t) ((pairp x) (xa-air-l-has-vec-lit-loop (xa-air-l-ml-spine-push x (cdr work)))) ((vecp x) (xa-air-l-has-vec-lit-loop (xa-air-l-ml-vec-rev x 0 (cdr work))))
         (t (xa-air-l-has-vec-lit-loop (cdr work)))))))
 
 ;; Turn reversed elements into `(v e)` conversion items in source order ahead of work.
@@ -629,8 +620,7 @@
 ;; Normalize a list of SSA values to a target arity by truncating or padding trailing slots with `nil`.
 (def xa-air-l-pad-vals-loop (vns target-n st acc)
   (cond
-    ((fx<= target-n 0) (cons (reverse acc) st))
-    ((pairp vns) (xa-air-l-pad-vals-loop (cdr vns) (fx- target-n 1) st (cons (car vns) acc)))
+    ((fx<= target-n 0) (cons (reverse acc) st)) ((pairp vns) (xa-air-l-pad-vals-loop (cdr vns) (fx- target-n 1) st (cons (car vns) acc)))
     (t
      (let ((nr (xa-air-l-emit-nil st)))
        (xa-air-l-pad-vals-loop nil (fx- target-n 1) (cdr nr) (cons (car nr) acc))))))
@@ -661,10 +651,7 @@
     ((and (pairp typ) (xa-air-proper-list-p typ) (symbolp (car typ)))
      (let ((hs (string-downcase (symbol-to-string (car typ)))))
        (cond
-         ((equal hs "pair") "pair")
-         ((equal hs "list") "list")
-         ((or (equal hs "vec") (equal hs "vector") (equal hs "!vec")) "vec")
-         ((or (equal hs "map") (equal hs "!map")) "map")
+         ((equal hs "pair") "pair") ((equal hs "list") "list") ((or (equal hs "vec") (equal hs "vector") (equal hs "!vec")) "vec") ((or (equal hs "map") (equal hs "!map")) "map")
          ((equal hs "future") "future")
          (t nil))))
     (t nil)))
@@ -741,8 +728,7 @@
            (low (string-downcase (sub raw 1 (len raw))))
            (bit (xa-air-cap-bit low)))
       (cond
-        ((equal low "pure") (xa-air-err "air-lower: !pure is removed; functions are pure by default"))
-        ((fx= bit 0) (xa-air-err (cat "air-lower: unknown capability " raw)))
+        ((equal low "pure") (xa-air-err "air-lower: !pure is removed; functions are pure by default")) ((fx= bit 0) (xa-air-err (cat "air-lower: unknown capability " raw)))
         (t (xa-air-ok bit))))))
 
 ;; Combine a list of `!cap` capability symbols into a bitwise-OR capability mask.
@@ -822,8 +808,7 @@
 ;; non-tail forms when inside `catch-return`).
 (def- xa-air-l-push-seq-mode (exprs mode env in-catch stk)
   (cond
-    ((null exprs) stk)
-    ((null (cdr exprs)) (cons (list mode (car exprs) env in-catch) stk))
+    ((null exprs) stk) ((null (cdr exprs)) (cons (list mode (car exprs) env in-catch) stk))
     (in-catch
      (xa-air-l-push-seq-mode (cdr exprs) mode env in-catch (cons (list 'scan-ret (car exprs) env t) stk)))
     (t (xa-air-l-push-seq-mode (cdr exprs) mode env in-catch stk))))
@@ -913,8 +898,7 @@
          (lexical-p (and (not alias-p) (not (null name)) (xa-sb-has-p name env)))
          (rc (if (or alias-p lexical-p (null name)) nil (xa-air-l-retcnt-get name fn-ret-map))))
     (cond
-      ((not (null rc)) rc)
-      ((and (not lexical-p) (equal name "ffi-f64-dot-norm-ptr")) 2)
+      ((not (null rc)) rc) ((and (not lexical-p) (equal name "ffi-f64-dot-norm-ptr")) 2)
       ((or (null name) lexical-p (equal name "funcall") (equal name "apply") (equal name "__xa_unwind_protect")) -1)
       (t 1))))
 
@@ -925,20 +909,17 @@
          (lexical-p (and (not alias-p) (not (null name)) (xa-sb-has-p name env)))
          (rc (if (or alias-p lexical-p (null name)) nil (xa-air-l-retcnt-get name fn-ret-map))))
     (cond
-      ((not (null rc)) rc)
-      ((and (not lexical-p) (equal name "ffi-f64-dot-norm-ptr")) 2)
+      ((not (null rc)) rc) ((and (not lexical-p) (equal name "ffi-f64-dot-norm-ptr")) 2)
       ((and (not lexical-p) (or (equal name "funcall") (equal name "apply")))
        (if (and (pairp args) (symbolp (car args)) (not (null (car args))) (not (eq (car args) t)))
          (let* ((tnm (symbol-to-string (car args)))
                 (t-alias (xa-bi-alias-p tnm))
                 (t-base (if t-alias (xa-bi-name tnm) tnm)))
            (cond
-             ((or (equal t-base "funcall") (equal t-base "apply")) -1)
-             ((and (not t-alias) (xa-sb-has-p t-base env)) -1)
+             ((or (equal t-base "funcall") (equal t-base "apply")) -1) ((and (not t-alias) (xa-sb-has-p t-base env)) -1)
              ((and (not t-alias) (xa-air-l-retcnt-has-p t-base fn-ret-map))
               (xa-air-l-retcnt-get t-base fn-ret-map))
-             ((equal t-base "ffi-f64-dot-norm-ptr") 2)
-             ((xa-air-l-builtin-sym-p t-base) 1)
+             ((equal t-base "ffi-f64-dot-norm-ptr") 2) ((xa-air-l-builtin-sym-p t-base) 1)
              (t -1)))
          -1))
       ((or (null name) lexical-p (equal name "__xa_unwind_protect")) -1)
@@ -981,9 +962,7 @@
       ;; the call occurs before the catch body's final expression.
       ((and in-catch (or (fx< rc 0) (xa-air-l-retcnt-has-p hn fn-ret-map)
                          (equal bn "funcall") (equal bn "apply") (equal bn "__xa_unwind_protect"))) -1)
-      ((not (eq mode 'tail)) (xa-air-l-infer-retcnt-loop s1 fn-ret-map has-mv max-cnt))
-      ((fx< rc 0) -1)
-      ((fx= rc 1) (xa-air-l-infer-retcnt-loop s1 fn-ret-map has-mv (if (fx< max-cnt 1) 1 max-cnt)))
+      ((not (eq mode 'tail)) (xa-air-l-infer-retcnt-loop s1 fn-ret-map has-mv max-cnt)) ((fx< rc 0) -1) ((fx= rc 1) (xa-air-l-infer-retcnt-loop s1 fn-ret-map has-mv (if (fx< max-cnt 1) 1 max-cnt)))
       (t (xa-air-l-infer-retcnt-loop s1 fn-ret-map t (if (fx> rc max-cnt) rc max-cnt))))))
 
 ;; Worklist-driven analyzer inferring a function body's return arity (1, N, or -1 for callee-forwarded
@@ -1344,8 +1323,7 @@
     (xa-air-err "air-lower: malformed def form")
     (let ((fname (xa-air-ident-str (nth 1 form))) (pforms (nth 2 form)) (rest (cdr (cdr (cdr form)))))
       (cond
-        ((null fname) (xa-air-err "air-lower: def name must be non-empty symbol"))
-        ((not (xa-air-proper-list-p pforms)) (xa-air-err "air-lower: def params must be proper list"))
+        ((null fname) (xa-air-err "air-lower: def name must be non-empty symbol")) ((not (xa-air-proper-list-p pforms)) (xa-air-err "air-lower: def params must be proper list"))
         (t
          (let ((pr (xa-air-l-parse-params-full pforms)))
            (if (xa-air-err-p pr)
@@ -1450,8 +1428,7 @@
     t
     (let* ((it (car stk)) (rem (cdr stk)) (e (nth 1 it)) (env (nth 2 it)))
       (cond
-        ((not (pairp e)) (xa-air-l-exact-mv-loop rem n fn-ret-map sigs exact-m))
-        ((or (not (xa-air-proper-list-p e)) (not (symbolp (car e)))) nil)
+        ((not (pairp e)) (xa-air-l-exact-mv-loop rem n fn-ret-map sigs exact-m)) ((or (not (xa-air-proper-list-p e)) (not (symbolp (car e)))) nil)
         (t
          (let ((hn (symbol-to-string (car e))) (args (cdr e)))
            (cond
@@ -1600,13 +1577,8 @@
 ;; Lower a `quote` datum into an `h.const` immediate or interned module data reference.
 (def xa-air-l-quote-eval (qval st)
   (cond
-    ((null qval) (xa-air-l-emit-nil st))
-    ((eq qval t) (xa-air-l-emit-t st))
-    ((numberp qval) (xa-air-l-emit-int qval st))
-    ((f64p qval) (xa-air-l-emit-f64 qval st))
-    ((stringp qval) (xa-air-l-emit-str-const qval st))
-    ((symbolp qval) (xa-air-l-emit-sym (symbol-to-string qval) st))
-    ((vecp qval) (xa-air-l-emit-vec-data-src qval qval st))
+    ((null qval) (xa-air-l-emit-nil st)) ((eq qval t) (xa-air-l-emit-t st)) ((numberp qval) (xa-air-l-emit-int qval st)) ((f64p qval) (xa-air-l-emit-f64 qval st))
+    ((stringp qval) (xa-air-l-emit-str-const qval st)) ((symbolp qval) (xa-air-l-emit-sym (symbol-to-string qval) st)) ((vecp qval) (xa-air-l-emit-vec-data-src qval qval st))
     ((pairp qval)
      (if (and (xa-air-proper-list-p qval) (symbolp (car qval))
               (xa-air-l-sym-eq (car qval) "__xa_vec_lit"))
@@ -1629,79 +1601,38 @@
 ;; tag test, so `fixnump` needs no runtime routine and no x86-64 template entry of its own.
 (def xa-air-l-pred-kind (hn)
   (cond
-    ((equal hn "pairp") "pair")
-    ((equal hn "stringp") "string")
-    ((equal hn "symbolp") "symbol")
-    ((equal hn "vecp") "vec")
-    ((equal hn "f64p") "f64")
-    ((equal hn "mapp") "map")
-    ((equal hn "pidp") "pid")
-    ((equal hn "slicep") "slice")
-    ((equal hn "strbufp") "strbuf")
-    ((equal hn "ext-bytes-p") "ext-bytes")
-    ((equal hn "mut-bytes-p") "mut-bytes")
-    ((equal hn "functionp") "closure")
-    ((equal hn "i64-vecp") "i64-vec")
-    ((equal hn "f64-vecp") "f64-vec")
-    ((equal hn "f32-vecp") "f32-vec")
-    ((equal hn "i32-vecp") "i32-vec")
-    ((equal hn "u8-vecp") "u8-vec")
-    ((equal hn "futurep") "future")
-    ((or (equal hn "fixnump") (equal hn "__xa_fixp")) "fix")
+    ((equal hn "pairp") "pair") ((equal hn "stringp") "string") ((equal hn "symbolp") "symbol") ((equal hn "vecp") "vec") ((equal hn "f64p") "f64") ((equal hn "mapp") "map") ((equal hn "pidp") "pid")
+    ((equal hn "slicep") "slice") ((equal hn "strbufp") "strbuf") ((equal hn "ext-bytes-p") "ext-bytes") ((equal hn "mut-bytes-p") "mut-bytes") ((equal hn "functionp") "closure")
+    ((equal hn "i64-vecp") "i64-vec") ((equal hn "f64-vecp") "f64-vec") ((equal hn "f32-vecp") "f32-vec") ((equal hn "i32-vecp") "i32-vec") ((equal hn "u8-vecp") "u8-vec")
+    ((equal hn "futurep") "future") ((or (equal hn "fixnump") (equal hn "__xa_fixp")) "fix")
     (t nil)))
 
 ;; Map a binary comparison builtin (generic, fixnum, `eq`, `equal`) to its AIR-H `b1`-producing opcode.
 (def xa-air-l-cmp-op ((hn str))
   (cond
-    ((equal hn "<") "h.lt")
-    ((equal hn "<=") "h.le")
-    ((equal hn ">") "h.gt")
-    ((or (equal hn ">=") (equal hn "__xa_contract_nonnegative")) "h.ge")
-    ((equal hn "=") "h.num.eq")
-    ((equal hn "fx<") "h.fx.lt")
-    ((equal hn "fx<=") "h.fx.le")
-    ((equal hn "fx>") "h.fx.gt")
-    ((equal hn "fx>=") "h.fx.ge")
-    ((equal hn "fx=") "h.fx.eq")
-    ((equal hn "eq") "h.eq")
+    ((equal hn "<") "h.lt") ((equal hn "<=") "h.le") ((equal hn ">") "h.gt") ((or (equal hn ">=") (equal hn "__xa_contract_nonnegative")) "h.ge") ((equal hn "=") "h.num.eq")
+    ((equal hn "fx<") "h.fx.lt") ((equal hn "fx<=") "h.fx.le") ((equal hn "fx>") "h.fx.gt") ((equal hn "fx>=") "h.fx.ge") ((equal hn "fx=") "h.fx.eq") ((equal hn "eq") "h.eq")
     ((equal hn "equal") "h.equal")
     (t nil)))
 
 ;; Map a unary structural builtin (`car`, `cdr`, `vec-len`, `string-length`) to its AIR-H opcode.
 (def xa-air-l-unary-h-op ((hn str))
   (cond
-    ((equal hn "car") "h.car")
-    ((equal hn "cdr") "h.cdr")
-    ((equal hn "vec-len") "h.vec.len")
-    ((equal hn "string-length") "h.str.len")
+    ((equal hn "car") "h.car") ((equal hn "cdr") "h.cdr") ((equal hn "vec-len") "h.vec.len") ((equal hn "string-length") "h.str.len")
     (t nil)))
 
 ;; Expand 2-deep cons accessors (`cadr`, `cddr`, `caar`, `cdar`) into ordered pairs of `h.car`/`h.cdr` opcodes.
 (def xa-air-l-compound-pair-ops ((hn str))
   (cond
-    ((equal hn "cadr") (cons "h.cdr" "h.car"))
-    ((equal hn "cddr") (cons "h.cdr" "h.cdr"))
-    ((equal hn "caar") (cons "h.car" "h.car"))
-    ((equal hn "cdar") (cons "h.car" "h.cdr"))
+    ((equal hn "cadr") (cons "h.cdr" "h.car")) ((equal hn "cddr") (cons "h.cdr" "h.cdr")) ((equal hn "caar") (cons "h.car" "h.car")) ((equal hn "cdar") (cons "h.car" "h.cdr"))
     (t nil)))
 
 ;; Map a binary fixnum, pair, vector, string-byte, or map builtin to its AIR-H opcode.
 (def xa-air-l-binary-h-op ((hn str))
   (cond
-    ((equal hn "fx+") "h.fx.add")
-    ((equal hn "fx*") "h.fx.mul")
-    ((equal hn "fx/") "h.fx.div")
-    ((equal hn "fxmod") "h.fx.mod")
-    ((equal hn "fxand") "h.fx.and")
-    ((equal hn "fxor") "h.fx.or")
-    ((equal hn "fxxor") "h.fx.xor")
-    ((equal hn "fxshl") "h.fx.shl")
-    ((equal hn "fxshr") "h.fx.shr")
-    ((equal hn "cons") "h.cons")
-    ((equal hn "mod") "h.mod")
-    ((equal hn "vec-ref") "h.vec.ref")
-    ((or (equal hn "char-code-at") (equal hn "byte")) "h.str.byte")
-    ((or (equal hn "get") (equal hn "map-get")) "h.map.get")
+    ((equal hn "fx+") "h.fx.add") ((equal hn "fx*") "h.fx.mul") ((equal hn "fx/") "h.fx.div") ((equal hn "fxmod") "h.fx.mod") ((equal hn "fxand") "h.fx.and") ((equal hn "fxor") "h.fx.or")
+    ((equal hn "fxxor") "h.fx.xor") ((equal hn "fxshl") "h.fx.shl") ((equal hn "fxshr") "h.fx.shr") ((equal hn "cons") "h.cons") ((equal hn "mod") "h.mod") ((equal hn "vec-ref") "h.vec.ref")
+    ((or (equal hn "char-code-at") (equal hn "byte")) "h.str.byte") ((or (equal hn "get") (equal hn "map-get")) "h.map.get")
     (t nil)))
 
 ;; Map a ternary container update builtin (`vec-set`, `map-put`) to its AIR-H opcode.
@@ -1715,15 +1646,12 @@
       (cond
         ((and (fx= c 45) (fx< (fx+ i 1) n) (fx= (char-code-at s (fx+ i 1)) 62))
          (xa-bi-stem-u s (fx+ i 2) n (cons "_to_" acc)))
-        ((fx= c 45) (xa-bi-stem-u s (fx+ i 1) n (cons "_" acc)))
-        ((fx= c 33) (xa-bi-stem-u s (fx+ i 1) n acc))
-        ((fx= c 63) (xa-bi-stem-u s (fx+ i 1) n (cons "_p" acc)))
+        ((fx= c 45) (xa-bi-stem-u s (fx+ i 1) n (cons "_" acc))) ((fx= c 33) (xa-bi-stem-u s (fx+ i 1) n acc)) ((fx= c 63) (xa-bi-stem-u s (fx+ i 1) n (cons "_p" acc)))
         (t (xa-bi-stem-u s (fx+ i 1) n (cons (sub s i (fx+ i 1)) acc)))))))
 
 (def xa-bi-parse-int ((s str) (i i64) (end i64) (acc i64) (neg i64)) -> i64
   (cond
-    ((fx>= i end) (if (fx= neg 1) (fx- 0 acc) acc))
-    ((fx= (char-code-at s i) 45) (xa-bi-parse-int s (fx+ i 1) end acc 1))
+    ((fx>= i end) (if (fx= neg 1) (fx- 0 acc) acc)) ((fx= (char-code-at s i) 45) (xa-bi-parse-int s (fx+ i 1) end acc 1))
     (t (xa-bi-parse-int s (fx+ i 1) end (fx+ (fx* acc 10) (fx- (char-code-at s i) 48)) neg))))
 
 ;; Zero-allocation flat-table key finder: returns byte offset right after ` k:` in space-padded `tbl`, or -1.
@@ -1791,8 +1719,7 @@
     (101 (cond ((equal hn "elt") (list 2 2 "rt_b_elt" nil))
                ((string-eq-at hn 0 "ext-bytes-") (xa-air-l-rt-builtin-eb hn)) (t nil)))
     (102 (cond
-           ((string-eq-at hn 0 "ffi-") (xa-air-l-rt-builtin-ffi hn))
-           ((string-eq-at hn 0 "fd-") (xa-air-l-rt-builtin-fd hn))
+           ((string-eq-at hn 0 "ffi-") (xa-air-l-rt-builtin-ffi hn)) ((string-eq-at hn 0 "fd-") (xa-air-l-rt-builtin-fd hn))
            (t (xa-air-l-rt-bi-tbl hn " funcall:1:-1::dyn f64:1 f64->int:1 f64->str:1 f64+:2:2:rt_b_f64_add: f64-:2:2:rt_b_f64_sub: f64*:2:2:rt_b_f64_mul: f64/:2:2:rt_b_f64_div: f64sqrt:1:1:rt_b_f64_sqrt: f64-floor:1 f64-ceil:1 f64-trunc:1 f64<:2:2:rt_b_f64_lt: f64>:2:2:rt_b_f64_gt: f64=:2:2:rt_b_f64_eq: format-sexp:1 f64-vec-filter-sel:5 f64-vec-scatter-add:5 f64-vec-mul-add1:3 f64-vec-scatter-add2:6 f64-vec-dot-sel:3 f64-vec-mask-filter:6 f64-vec-mask-dot:4 f64-fma:3 f32-fma:3 f32-round:1 f16-bits->f32:1 f32->f16-bits:1 "))))
     (103 (if (equal hn "gc-trim!") (list 0 0 "rt_b_gc_trim" nil) nil))
     (104 (if (equal hn "has") (list 2 2 "rt_b_map_has" nil) nil))
@@ -1836,8 +1763,7 @@
 (def xa-air-l-rt-builtin (hn)
   (let* ((c0 (if (and (stringp hn) (fx> (len hn) 0)) (byte hn 0) 0))
          (hit (cond
-                ((fx< c0 109) (xa-air-l-rt-builtin-lo hn c0))
-                ((fx< c0 115) (xa-air-l-rt-builtin-mid hn c0))
+                ((fx< c0 109) (xa-air-l-rt-builtin-lo hn c0)) ((fx< c0 115) (xa-air-l-rt-builtin-mid hn c0))
                 (t (xa-air-l-rt-builtin-hi hn c0)))))
     (if (not (null hit))
       hit
@@ -1913,8 +1839,7 @@
         (xa-air-err "air-lower: mv-let/bind target must be symbol")
         (let ((nm (xa-air-l-var-sym-str v)))
           (cond
-            ((null nm) (xa-air-err "air-lower: invalid mv-let/bind variable"))
-            ((xa-sb-has-p nm seen) (xa-air-err (cat "air-lower: duplicate mv-let/bind variable " nm)))
+            ((null nm) (xa-air-err "air-lower: invalid mv-let/bind variable")) ((xa-sb-has-p nm seen) (xa-air-err (cat "air-lower: duplicate mv-let/bind variable " nm)))
             (t (xa-air-l-check-mv-vars (cdr vars) (xa-sb-put nm t seen)))))))))
 
 ;; Resolve an environment entry to its current SSA variable name, dereferencing `(mut key)` slots via state.
@@ -2142,8 +2067,7 @@
 (def xa-air-l-emit-struct-retguard (v gk bok0 bfail st)
   (let* ((is-boxed (eq (car gk) 'struct))
          (kstr (cond
-                 ((eq (car gk) 'raw-f64-struct) "raw-f64-struct")
-                 ((eq (car gk) 'raw-i64-struct) "raw-i64-struct")
+                 ((eq (car gk) 'raw-f64-struct) "raw-f64-struct") ((eq (car gk) 'raw-i64-struct) "raw-i64-struct")
                  (t "vec")))
          (nf (nth 1 gk))
          (tsym-str (nth 2 gk))
@@ -2183,17 +2107,14 @@
 (def xa-air-l-emit-one-retguard-nonopt (v gk0 st)
   (let ((gk (xa-air-l-gk-expand gk0)))
     (cond
-      ((stringp gk) (xa-air-l-e2 "rg" "val" "h.check" (list 'imm-kind gk) (xa-air-vop v) st))
-      ((xa-air-l-gk-or-p gk) (xa-air-l-emit-or-retguard v (cdr gk) st))
+      ((stringp gk) (xa-air-l-e2 "rg" "val" "h.check" (list 'imm-kind gk) (xa-air-vop v) st)) ((xa-air-l-gk-or-p gk) (xa-air-l-emit-or-retguard v (cdr gk) st))
       ((and (pairp gk) (eq (car gk) 'opt)) (xa-air-l-emit-one-retguard v gk st))
       ((and (pairp gk) (eq (car gk) 'adt))
        (xa-air-l-emit-adt-retguard v (nth 1 gk) (nth 2 gk) nil nil st))
       ((and (pairp gk) (or (eq (car gk) 'struct) (eq (car gk) 'raw-f64-struct) (eq (car gk) 'raw-i64-struct)))
        (xa-air-l-emit-struct-retguard v gk nil nil st))
-      ((and (pairp gk) (eq (car gk) 'pvec)) (xa-air-l-emit-pvec-retguard v nil nil st))
-      ((and (pairp gk) (eq (car gk) 'tup)) (xa-air-l-emit-tup-retguard v (nth 1 gk) nil nil st))
-      ((xa-air-l-gk-tvec-p gk) (xa-air-l-emit-tvec-retguard v (nth 1 gk) (nth 2 gk) nil nil st))
-      ((xa-air-l-gk-symlit-p gk) (xa-air-l-emit-symlit-retguard v (nth 1 gk) nil nil st))
+      ((and (pairp gk) (eq (car gk) 'pvec)) (xa-air-l-emit-pvec-retguard v nil nil st)) ((and (pairp gk) (eq (car gk) 'tup)) (xa-air-l-emit-tup-retguard v (nth 1 gk) nil nil st))
+      ((xa-air-l-gk-tvec-p gk) (xa-air-l-emit-tvec-retguard v (nth 1 gk) (nth 2 gk) nil nil st)) ((xa-air-l-gk-symlit-p gk) (xa-air-l-emit-symlit-retguard v (nth 1 gk) nil nil st))
       ((xa-air-l-gk-rec-p gk) (xa-air-l-emit-rec-retguard v (nth 2 gk) nil nil st))
       (t (cons v st)))))
 
@@ -2250,8 +2171,7 @@
 ;; kinds `h.is` already lowers, so x86-64 and AArch64, `-O1` and `-O2` enforce the identical test.
 (def xa-air-l-gk-expand (gk)
   (cond
-    ((xa-air-l-gk-int-p gk) (list 'or "fix" "bigint"))
-    ((and (stringp gk) (equal gk "num")) "number")
+    ((xa-air-l-gk-int-p gk) (list 'or "fix" "bigint")) ((and (stringp gk) (equal gk "num")) "number")
     (t gk)))
 
 ;; True for the kinds the `int` guard accepts: a tagged fixnum, a heap BigInt, or the union `"int"` (never `f64`).
@@ -2296,18 +2216,13 @@
 (def xa-air-l-emit-guard-test-br (v gk0 bok bfail st)
   (let ((gk (xa-air-l-gk-expand gk0)))
     (cond
-      ((equal gk 1) (xa-air-l-emit-kind-test-br v "fix" bok bfail st))
-      ((stringp gk) (xa-air-l-emit-kind-test-br v gk bok bfail st))
-      ((not (pairp gk)) (xa-air-l-emit-guard-jump v bok st))
-      ((eq (car gk) 'or) (xa-air-l-emit-or-members-br v (cdr gk) bok bfail st))
-      ((eq (car gk) 'opt) (xa-air-l-emit-opt-test-br v (xa-air-l-gk-opt-inner gk) bok bfail st))
+      ((equal gk 1) (xa-air-l-emit-kind-test-br v "fix" bok bfail st)) ((stringp gk) (xa-air-l-emit-kind-test-br v gk bok bfail st)) ((not (pairp gk)) (xa-air-l-emit-guard-jump v bok st))
+      ((eq (car gk) 'or) (xa-air-l-emit-or-members-br v (cdr gk) bok bfail st)) ((eq (car gk) 'opt) (xa-air-l-emit-opt-test-br v (xa-air-l-gk-opt-inner gk) bok bfail st))
       ((eq (car gk) 'adt) (xa-air-l-emit-adt-retguard v (nth 1 gk) (nth 2 gk) bok bfail st))
       ((or (eq (car gk) 'struct) (eq (car gk) 'raw-f64-struct) (eq (car gk) 'raw-i64-struct))
        (xa-air-l-emit-struct-retguard v gk bok bfail st))
-      ((eq (car gk) 'pvec) (xa-air-l-emit-pvec-retguard v bok bfail st))
-      ((eq (car gk) 'tup) (xa-air-l-emit-tup-retguard v (nth 1 gk) bok bfail st))
-      ((eq (car gk) 'tvec) (xa-air-l-emit-tvec-retguard v (nth 1 gk) (nth 2 gk) bok bfail st))
-      ((xa-air-l-gk-symlit-p gk) (xa-air-l-emit-symlit-retguard v (nth 1 gk) bok bfail st))
+      ((eq (car gk) 'pvec) (xa-air-l-emit-pvec-retguard v bok bfail st)) ((eq (car gk) 'tup) (xa-air-l-emit-tup-retguard v (nth 1 gk) bok bfail st))
+      ((eq (car gk) 'tvec) (xa-air-l-emit-tvec-retguard v (nth 1 gk) (nth 2 gk) bok bfail st)) ((xa-air-l-gk-symlit-p gk) (xa-air-l-emit-symlit-retguard v (nth 1 gk) bok bfail st))
       ((xa-air-l-gk-rec-p gk) (xa-air-l-emit-rec-retguard v (nth 2 gk) bok bfail st))
       (t (xa-air-l-emit-guard-jump v bok st)))))
 
@@ -2315,8 +2230,7 @@
 ;; the last member's failure falls through to `bfail`. An empty member list carries no check.
 (def- xa-air-l-emit-or-members-br (v ms bok bfail st)
   (cond
-    ((null ms) (xa-air-l-emit-guard-jump v bok st))
-    ((null (cdr ms)) (xa-air-l-emit-guard-test-br v (car ms) bok bfail st))
+    ((null ms) (xa-air-l-emit-guard-jump v bok st)) ((null (cdr ms)) (xa-air-l-emit-guard-test-br v (car ms) bok bfail st))
     (t
      (let* ((bn (xa-air-l-fresh-blk "orn_" st))
             (r (xa-air-l-emit-guard-test-br v (car ms) bok (car bn) (cdr bn))))
@@ -2503,8 +2417,7 @@
               ((equal g0 "strbuf") 'unsupported)
               ;; `int` is a two-kind union with no `rt_tail_guard` descriptor code, so the caller emits the
               ;; explicit member chain instead of folding the guard into the tail-call trampoline.
-              ((xa-air-l-gk-int-p g0) 'unsupported)
-              ((stringp g0) g0)
+              ((xa-air-l-gk-int-p g0) 'unsupported) ((stringp g0) g0)
               (t 'unsupported))))
          (t 'unsupported)))
       (t 'unsupported))))
@@ -2546,8 +2459,7 @@
      (let* ((rcnt (xa-air-l-st-retcnt st))
             (vs (if (eq (car vres) 'ok) (list (nth 1 vres)) (nth 1 vres)))
             (pr (cond
-                  ((fx< rcnt 0) (cons vs st))
-                  ((fx< (xa-list-len vs) rcnt) (xa-air-l-pad-vals-loop vs rcnt st nil))
+                  ((fx< rcnt 0) (cons vs st)) ((fx< (xa-list-len vs) rcnt) (xa-air-l-pad-vals-loop vs rcnt st nil))
                   (t (cons (xa-air-l-take-n vs rcnt nil) st))))
             (rguards (xa-air-l-st-retguards st))
             (gr0 (if (null rguards) pr (xa-air-l-apply-retguards-loop (car pr) rguards (cdr pr) nil)))
@@ -2569,8 +2481,7 @@
 ;; i.e. a tail call may skip the caller's guard because the callee checks its result itself.
 (def xa-air-l-ret-guards-covered-p (caller callee)
   (cond
-    ((null caller) t)
-    ((null callee) nil)
+    ((null caller) t) ((null callee) nil)
     ((or (null (car caller)) (equal (car caller) (car callee)))
      (xa-air-l-ret-guards-covered-p (cdr caller) (cdr callee)))
     (t nil)))
@@ -2692,18 +2603,14 @@
 ;; second newline on uncaught stderr, whereas compiler type guards emit `(trap (sym type))` directly.
 (def xa-air-l-const-trap-kind (s)
   (cond
-    ((equal s "Match error: corrupted ADT arity") "match_arity")
-    ((equal s "Match failure") "match_fail")
+    ((equal s "Match error: corrupted ADT arity") "match_arity") ((equal s "Match failure") "match_fail")
     (t nil)))
 
 ;; Map generic AIR-H arithmetic ops (`h.add`/`h.sub`/`h.mul`/`h.div`) to raw AIR-L `f64` opcodes when both operands
 ;; are proven `f64` (runtime `rt_{add,sub,mul,div}2` and `rt_*2_fold` all dispatch two `f64`s straight to `f64` ops).
 (def xa-air-h2l-gen-f64-lop (op)
   (cond
-    ((equal op "h.add") "l.fadd")
-    ((equal op "h.sub") "l.fsub")
-    ((equal op "h.mul") "l.fmul")
-    ((equal op "h.div") "l.fdiv")
+    ((equal op "h.add") "l.fadd") ((equal op "h.sub") "l.fsub") ((equal op "h.mul") "l.fmul") ((equal op "h.div") "l.fdiv")
     (t nil)))
 
 ;; Map generic AIR-H comparison ops (`h.lt`/`h.gt`/`h.num.eq`) to ordered IEEE-754 `l.fcmp` predicates when both
@@ -2742,17 +2649,13 @@
 ;; Map generic binary arithmetic AIR-H ops (`h.add`/`h.sub`/`h.mul`/`h.div`) to their exact `f64` runtime fallback name.
 (def xa-air-h2l-gen-f64-rt (op)
   (cond
-    ((equal op "h.add") "rt_b_f64_add")
-    ((equal op "h.sub") "rt_b_f64_sub")
-    ((equal op "h.mul") "rt_b_f64_mul")
-    ((equal op "h.div") "rt_b_f64_div")
+    ((equal op "h.add") "rt_b_f64_add") ((equal op "h.sub") "rt_b_f64_sub") ((equal op "h.mul") "rt_b_f64_mul") ((equal op "h.div") "rt_b_f64_div")
     (t "rt_b_f64_add")))
 
 ;; True when any key in `ks` maps to `"f64"` in multi-predecessor inferred map `pk`.
 (def xa-air-h2l-mp-has-f64-p (ks pk)
   (cond
-    ((null ks) nil)
-    ((equal (xa-sb-get-val (car ks) pk) "f64") t)
+    ((null ks) nil) ((equal (xa-sb-get-val (car ks) pk) "f64") t)
     (t (xa-air-h2l-mp-has-f64-p (cdr ks) pk))))
 
 ;; Propagate `"f64"` kinds through generic `h.add`/`h.sub`/`h.mul`/`h.div` after multi-predecessor block-param inference
