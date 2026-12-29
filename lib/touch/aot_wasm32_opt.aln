@@ -5,7 +5,7 @@
   (import touch.proto_ids :as p)
   (import touch.aot_arm64_opt :as opt)
   (export fold-expr immediate-expr? pure-select-arm? fn-shape-mask
-          TAG-ANY TAG-IMM TAG-FX
+          TAG-ANY TAG-IMM TAG-FX TAG-BOOL
           ModTags make-modtags modtags-f-ret modtags-p-off modtags-p-tags modtags-vget-mask
           reachable-mir-fns infer-mod-tags expr-tag-fast note-fx-vars)
 
@@ -320,11 +320,13 @@
     (fold-run t e (map) nil))
 
   ;; Value-tag lattice (on non-trapping completion):
-  ;;   0 = unknown AmVal, 1 = immediate ((v & 7) <= 1: fixnum/bool/nil), 3 = fixnum ((v & 7) == 0).
-  ;; Lattice meet is bitwise fxand (3 & 3 = 3, 3 & 1 = 1, x & 0 = 0).
+  ;;   0 = unknown AmVal, 1 = immediate ((v & 7) <= 1: fixnum/bool/nil),
+  ;;   3 = fixnum ((v & 7) == 0), 5 = canonical bool (AM_FALSE=9 / AM_TRUE=17), 7 = top (METrap).
+  ;; Lattice meet is bitwise fxand (3 & 5 = 1, 7 & x = x, x & 0 = 0).
   (def TAG-ANY () -> i64 0)
   (def TAG-IMM () -> i64 1)
   (def TAG-FX () -> i64 3)
+  (def TAG-BOOL () -> i64 5)
 
   (struct ModTags
     (f-ret i64-vec)
@@ -380,32 +382,44 @@
       ((equal (car (car env)) nm) (fxshr (cdr (car env)) 24))
       (t (lookup-env-tag (cdr env) nm))))
 
+  (def- all-bool-tag? ((es (list fe/MirExpr)) (env (list (pair str i64))) (f-ret i64-vec) (d i64)) -> bool
+    (cond
+      ((null es) t)
+      ((not (= (fxand (expr-tag-d (car es) env f-ret d) 4) 0))
+       (all-bool-tag? (cdr es) env f-ret d))
+      (t nil)))
+
   (def- expr-tag-d ((e fe/MirExpr) (env (list (pair str i64))) (f-ret i64-vec) (d i64)) -> i64
     (match e
       ((fe/MEInt _) 3)
       ((fe/MENil) 1)
-      ((fe/MEBool _) 1)
-      ((fe/MENot _) 1)
-      ((fe/MEStructPred _ _ _) 1)
-      ((fe/METrap _) 3)
+      ((fe/MEBool _) 5)
+      ((fe/MENot _) 5)
+      ((fe/MEStructPred _ _ _) 5)
+      ((fe/METrap _) 7)
       ((fe/MEVar nm) (lookup-env-tag env nm))
       ((fe/MEBinOp op _ _)
-       (if (or (equal op "=") (equal op "<") (equal op "<=") (equal op ">") (equal op ">=")) 1 3))
+       (if (or (equal op "=") (equal op "<") (equal op "<=") (equal op ">") (equal op ">=")) 5 3))
       ((fe/MEStrOp op _)
        (cond ((or (equal op "byte-len") (equal op "codepoints")) 3)
-             ((or (equal op "eq") (equal op "starts-with")) 1)
+             ((or (equal op "eq") (equal op "starts-with")) 5)
              (t 0)))
       ((fe/MEPrim op _)
        (cond ((or (equal op "vec-len") (equal op "mob-min") (equal op "mob-max")
                   (equal op "mob-abs") (equal op "mob-clamp") (equal op "pack-layout-flags")) 3)
              ((or (equal op "nilp") (equal op "pairp") (equal op "vecp")
-                  (equal op "strp") (equal op "intp") (equal op "structp")) 1)
+                  (equal op "strp") (equal op "intp") (equal op "structp")) 5)
              (t 0)))
       ((fe/MECall _ fi _ _ _)
        (if (and (fx>= fi 0) (fx< fi (i64-vec-len f-ret))) (i64-vec-ref f-ret fi) 0))
+      ((fe/MEAnd es)
+       (if (and (> d 0) (all-bool-tag? es env f-ret (fx- d 1))) 5 0))
+      ((fe/MEOr es)
+       (if (and (> d 0) (not (null es)) (all-bool-tag? es env f-ret (fx- d 1))) 5 0))
       ((fe/MEIf c y n)
        (if (<= d 0) 0
-         (fxand (expr-tag-d y env f-ret (fx- d 1)) (expr-tag-d n env f-ret (fx- d 1)))))
+         (let ((env1 (put-fx-names (note-fx-vars c nil) env)))
+           (fxand (expr-tag-d y env1 f-ret (fx- d 1)) (expr-tag-d n env1 f-ret (fx- d 1))))))
       ((fe/MELet bs body)
        (if (<= d 0) 0 (let-tag-d bs body env f-ret (fx- d 1))))
       ((fe/MEProgn es)
@@ -437,11 +451,12 @@
       (progn-tag-d (cdr es) (put-fx-names (note-fx-vars (car es) nil) env) f-ret d)))
 
   (def expr-tag-fast ((e fe/MirExpr) (env (list (pair str i64))) (f-ret i64-vec)) -> i64
-    (expr-tag-d e env f-ret 1))
+    (let ((tg (expr-tag-d e env f-ret 2)))
+      (if (= tg 7) 3 tg)))
 
   ;; Single-pass O(1)-stack interprocedural tag graph:
-  ;; Node IDs: 0 = TAG-ANY(0), 1 = TAG-IMM(1), 2 = TAG-FX(3),
-  ;;           3 .. 3+nf-1 = ret(fi), 3+nf .. 3+nf+np_tot-1 = param(fi, k).
+  ;; Node IDs: 0 = TAG-ANY(0), 1 = TAG-IMM(1), 2 = TAG-FX(3), 3 = TAG-BOOL(5), 4 = TOP(7),
+  ;;           5 .. 5+nf-1 = ret(fi), 5+nf .. 5+nf+np_tot-1 = param(fi, k).
   (def- lookup-node ((env (list (pair str i64))) (nm str)) -> i64
     (cond
       ((null env) 0)
@@ -460,34 +475,46 @@
 
   (def- join-nodes ((na i64) (nb i64)) -> i64
     (cond
+      ((= na 4) nb)
+      ((= nb 4) na)
       ((= na nb) na)
       ((or (= na 0) (= nb 0)) 0)
-      ((and (<= na 2) (<= nb 2)) 1)
+      ((and (<= na 3) (<= nb 3)) 1)
       (t 0)))
+
+  (def- all-bool-nodes? ((es (list fe/MirExpr)) (env (list (pair str i64))) (nf i64) (d i64)) -> bool
+    (cond
+      ((null es) t)
+      ((= (expr-node-d (car es) env nf d) 3) (all-bool-nodes? (cdr es) env nf d))
+      (t nil)))
 
   (def- expr-node-d ((e fe/MirExpr) (env (list (pair str i64))) (nf i64) (d i64)) -> i64
     (match e
       ((fe/MEInt _) 2)
-      ((fe/METrap _) 2)
+      ((fe/METrap _) 4)
       ((fe/MENil) 1)
-      ((fe/MEBool _) 1)
-      ((fe/MENot _) 1)
-      ((fe/MEStructPred _ _ _) 1)
+      ((fe/MEBool _) 3)
+      ((fe/MENot _) 3)
+      ((fe/MEStructPred _ _ _) 3)
       ((fe/MEVar nm) (lookup-node env nm))
       ((fe/MEBinOp op _ _)
-       (if (or (equal op "=") (equal op "<") (equal op "<=") (equal op ">") (equal op ">=")) 1 2))
+       (if (or (equal op "=") (equal op "<") (equal op "<=") (equal op ">") (equal op ">=")) 3 2))
       ((fe/MEStrOp op _)
        (cond ((or (equal op "byte-len") (equal op "codepoints")) 2)
-             ((or (equal op "eq") (equal op "starts-with")) 1)
+             ((or (equal op "eq") (equal op "starts-with")) 3)
              (t 0)))
       ((fe/MEPrim op _)
        (cond ((or (equal op "vec-len") (equal op "mob-min") (equal op "mob-max")
                   (equal op "mob-abs") (equal op "mob-clamp") (equal op "pack-layout-flags")) 2)
              ((or (equal op "nilp") (equal op "pairp") (equal op "vecp")
-                  (equal op "strp") (equal op "intp") (equal op "structp")) 1)
+                  (equal op "strp") (equal op "intp") (equal op "structp")) 3)
              (t 0)))
       ((fe/MECall _ fi _ _ _)
-       (if (and (fx>= fi 0) (fx< fi nf)) (fx+ 3 fi) 0))
+       (if (and (fx>= fi 0) (fx< fi nf)) (fx+ 5 fi) 0))
+      ((fe/MEAnd es)
+       (if (and (> d 0) (all-bool-nodes? es env nf (fx- d 1))) 3 0))
+      ((fe/MEOr es)
+       (if (and (> d 0) (not (null es)) (all-bool-nodes? es env nf (fx- d 1))) 3 0))
       ((fe/MEIf c y n)
        (if (<= d 0) 0
          (let ((env1 (put-fx-nodes (note-fx-vars c nil) env)))
@@ -522,9 +549,9 @@
     (let ((nms (note-fx-vars e nil)))
       (if (null nms) env (put-fx-nodes nms env))))
 
-  ;; Record dependency src -> dst (skipping tautological src=2 TAG-FX and self-edges).
+  ;; Record dependency src -> dst (skipping tautological src=4 TOP and self-edges).
   (def- add-dep ((src i64) (dst i64) (edges (list (pair i64 i64)))) -> (list (pair i64 i64))
-    (if (or (= src 2) (= src dst)) edges (cons (cons src dst) edges)))
+    (if (or (= src 4) (= src dst)) edges (cons (cons src dst) edges)))
 
   (def- push-cg-sub ((e fe/MirExpr) (env (list (pair str i64))) (w (list CgTask))) -> (list CgTask)
     (if (leaf-atom? e) w (cons (CgExpr e nil env) w)))
@@ -577,7 +604,7 @@
         (match (car stk)
           ((CgCall fi args env)
            (if (and (fx>= fi 0) (fx< fi nf))
-             (let ((dst0 (fx+ (fx+ 3 nf) (i64-vec-ref p-off fi))))
+             (let ((dst0 (fx+ (fx+ 5 nf) (i64-vec-ref p-off fi))))
                (scan-fn-cg rest ret-dst nf p-off lim (record-call-deps args env nf dst0 lim edges) vc))
              (scan-fn-cg rest ret-dst nf p-off lim edges vc)))
           ((CgSeq es in-ret env)
@@ -624,7 +651,7 @@
                           ret-dst nf p-off lim edges vc))
              ((fe/MECall _ fi args _ _)
               (let ((e1 (if in-ret
-                          (add-dep (if (and (fx>= fi 0) (fx< fi nf)) (fx+ 3 fi) 0) ret-dst edges)
+                          (add-dep (if (and (fx>= fi 0) (fx< fi nf)) (fx+ 5 fi) 0) ret-dst edges)
                           edges)))
                 (scan-fn-cg (cons (CgCall fi args env) (push-cg-seq args env rest))
                             ret-dst nf p-off lim e1 vc)))
@@ -675,9 +702,9 @@
        (scan-all-cg (cdr fns) (cdr fbodies) (fx+ idx 1) live nf p-off lim edges vc))
       (t
        (let* ((f (car fns))
-              (pbase (fx+ (fx+ 3 nf) (i64-vec-ref p-off idx)))
+              (pbase (fx+ (fx+ 5 nf) (i64-vec-ref p-off idx)))
               (env (param-node-env (fe/mirfn-params f) pbase nil))
-              (sr (scan-fn-cg (list (CgExpr (car fbodies) t env)) (fx+ 3 idx) nf p-off lim edges vc)))
+              (sr (scan-fn-cg (list (CgExpr (car fbodies) t env)) (fx+ 5 idx) nf p-off lim edges vc)))
          (scan-all-cg (cdr fns) (cdr fbodies) (fx+ idx 1) live nf p-off lim (car sr) (cdr sr))))))
 
   (def- apply-const-edges! ((edges (list (pair i64 i64))) (vals !i64-vec)) -> !i64-vec
@@ -688,9 +715,14 @@
              (d (cdr ed)))
         (cond
           ((= s 0) (apply-const-edges! (cdr edges) (i64-vec-set vals d 0)))
-          ((= s 1)
-           (let ((old (i64-vec-ref vals d)))
-             (apply-const-edges! (cdr edges) (i64-vec-set vals d (fxand old 1)))))
+          ((<= s 3)
+           (let ((old (i64-vec-ref vals d))
+                 (m
+                   (cond
+                     ((= s 1) 1)
+                     ((= s 2) 3)
+                     (t 5))))
+             (apply-const-edges! (cdr edges) (i64-vec-set vals d (fxand old m)))))
           (t (apply-const-edges! (cdr edges) vals))))))
 
   (def- fill-adj! ((edges (list (pair i64 i64))) (adj (!vec (list i64)))) -> (vec (list i64))
@@ -699,7 +731,7 @@
       (let* ((ed (car edges))
              (s (car ed))
              (d (cdr ed)))
-        (if (fx< s 3)
+        (if (fx< s 5)
           (fill-adj! (cdr edges) adj)
           (let ((cur (at adj s)))
             (if (and (not (null cur)) (fx= (car cur) d))
@@ -726,13 +758,15 @@
                  (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
     (cond
       ((fx>= i lim) acc)
-      ((fx< (i64-vec-ref vals i) 3) (init-wl (fx+ i 1) lim vals adj (push-dsts-wl i (at adj i) acc)))
+      ((fx< (i64-vec-ref vals i) 7) (init-wl (fx+ i 1) lim vals adj (push-dsts-wl i (at adj i) acc)))
       (t (init-wl (fx+ i 1) lim vals adj acc))))
 
   (def- slice-iv ((src i64-vec) (base i64) (i i64) (n i64) (dst !i64-vec)) -> !i64-vec
     (if (fx>= i n)
       dst
-      (slice-iv src base (fx+ i 1) n (i64-vec-set dst i (i64-vec-ref src (fx+ base i))))))
+      (let* ((v (i64-vec-ref src (fx+ base i)))
+             (vn (if (= v 7) 0 v)))
+        (slice-iv src base (fx+ i 1) n (i64-vec-set dst i vn)))))
 
   (def- slice-iv-ro ((src i64-vec) (base i64) (n i64)) -> i64-vec
     (slice-iv src base 0 n (i64-vec-make n 0)))
@@ -743,8 +777,8 @@
       (let ((np (len (fe/mirfn-params (car fns)))))
         (build-param-offsets (cdr fns) (fx+ i 1) (fx+ cur np) (i64-vec-set po i cur)))))
 
-  (def- clear-node! ((vals !i64-vec) (nd i64) (lim i64)) -> !i64-vec
-    (if (and (fx>= nd 3) (fx< nd lim)) (i64-vec-set vals nd 0) vals))
+  (def- set-node! ((vals !i64-vec) (nd i64) (v i64) (lim i64)) -> !i64-vec
+    (if (and (fx>= nd 5) (fx< nd lim)) (i64-vec-set vals nd v) vals))
 
   ;; Single-pass closed-world parameter/return tag inference across reachable folded functions.
   (def- push-callees-es ((es (list fe/MirExpr)) (w (list fe/MirExpr))) -> (list fe/MirExpr)
@@ -818,7 +852,7 @@
            (sp (build-param-offsets fns 0 0 (i64-vec-make nf 0)))
            (np-tot (car sp))
            (po (cdr sp))
-           (pbase0 (fx+ 3 nf))
+           (pbase0 (fx+ 5 nf))
            (lim (fx+ pbase0 np-tot))
            (u-fi (fe/mirmod-entry-update m))
            (v-fi (fe/mirmod-entry-view m))
@@ -828,15 +862,16 @@
            (r-nd (if (and (fx>= r-fi 0) (fx< r-fi nf)) (fx+ pbase0 (i64-vec-ref po r-fi)) -1))
            (sr (scan-all-cg fns fbodies 0 live nf po lim nil 0))
            (edges (car sr))
-           ((v0 !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-make lim 3) 0 0) 1 1))
-           ((v1 !i64-vec) (clear-node! (clear-node! v0 u-nd lim) (fx+ u-nd 1) lim))
-           ((v2 !i64-vec) (clear-node! (clear-node! v1 v-nd lim) r-nd lim))
-           (v-seeded (apply-const-edges! edges v2))
+           ((v0 !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-make lim 7) 0 0) 1 1) 2 3) 3 5))
+           ((v1 !i64-vec) (set-node! (set-node! v0 u-nd 0 lim) (fx+ u-nd 1) 0 lim))
+           ((v2 !i64-vec) (set-node! (set-node! v1 v-nd 0 lim) r-nd 0 lim))
+           ((v3 !i64-vec) (if (fx>= r-nd 5) (set-node! (set-node! v2 (fx+ r-nd 1) 3 lim) (fx+ r-nd 2) 3 lim) v2))
+           (v-seeded (apply-const-edges! edges v3))
            (adj (fill-adj! edges (vec-make lim nil)))
-           (wl0 (init-wl 3 lim v-seeded adj nil))
+           (wl0 (init-wl 5 lim v-seeded adj nil))
            ((v-mut !i64-vec) (slice-iv v-seeded 0 0 lim (i64-vec-make lim 0)))
            (solved (propagate-wl wl0 adj v-mut))
-           (fr (slice-iv-ro solved 3 nf))
+           (fr (slice-iv-ro solved 5 nf))
            (pt (slice-iv-ro solved pbase0 np-tot)))
       (make-modtags fr po pt (pack-vget-mask (cdr sr)))))
 
