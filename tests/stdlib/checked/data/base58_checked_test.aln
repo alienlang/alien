@@ -1,0 +1,934 @@
+;;; Comprehensive tests for lib/checked_mods/base58_checked.aln (zero-GC strict
+;;; Bitcoin/IPFS/Solana/Flickr Base58 wire validator and canonical codec).
+;;; Covers draft-msporny-base58 vectors, all-zero preservation, 32B/64B crypto keys/sigs,
+;;; 82-byte xpub payloads, 320+ deterministic >70B / >98-char round-trips (Bitcoin & Flickr),
+;;; exact-length APIs (`b58-{decode,encode}-exact-size-into`), reused dirty buffers,
+;;; 12-limb vs in-place switch boundaries (70 vs 71, 98 vs 99),
+;;; `1366`/`733` coefficient pins, divide-before-multiply overflow safety, cut spans,
+;;; nonzero start/wp + sentinels, zeroed large-path tails, 10/11/9-slot meta reuse/reset,
+;;; empty/max-len off-by-1 across every function, planted faults, and zero-alloc gc-probes.
+;;; --caps none --strict-types --fail-on-opt-fallback.
+(import base58_checked :as b58)
+
+;; Assert integer equality `got == want` for test `name`.
+(def- check-eq ((name str) (got i64) (want i64)) -> i64
+  (if (fx= got want)
+    0
+    (error (cat "FAIL " name ": got=" (str got) " want=" (str want)))))
+
+;; Assert boolean predicate `ok` holds for test `name`.
+(def- check-true ((name str) (ok bool)) -> i64
+  (if ok 0 (error (cat "FAIL " name ": expected true"))))
+
+;; Assert string equality `got == want` for test `name`.
+(def- check-str ((name str) (got str) (want str)) -> i64
+  (if (equal got want)
+    0
+    (error (cat "FAIL " name ": got=" got " want=" want))))
+
+;; Copy bytes of string `s` into `!u8-vec` `out` in reverse index order.
+(def- str->u8-loop ((s str) (i i64) (out !u8-vec)) -> !u8-vec
+  (if (fx< i 0) out (str->u8-loop s (fx- i 1) (u8-vec-set out i (byte s i)))))
+
+;; Convert byte string `s` to a fresh unique `!u8-vec`.
+(def- str->u8 ((s str)) -> !u8-vec
+  (let ((n (len s))) (str->u8-loop s (fx- n 1) (u8-vec-make n 0))))
+
+;; Append `v[i..n)` into `!strbuf` `sb` and freeze to a string.
+(def- u8->str-loop ((v &u8-vec) (i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str sb) (u8->str-loop v (fx+ i 1) n (strbuf-push-byte! sb (u8-vec-ref v i)))))
+
+;; Convert `v[p..n)` to an exact byte string.
+(def- u8->str ((v &u8-vec) (p i64) (n i64)) -> str
+  (u8->str-loop v p n (strbuf-new (fx- n p))))
+
+;; Fill `out[i..n)` with byte `b`.
+(def- fill-u8 ((out !u8-vec) (i i64) (n i64) (b i64)) -> !u8-vec
+  (if (fx>= i n) out (fill-u8 (u8-vec-set out i b) (fx+ i 1) n b)))
+
+;; True iff every byte in `v[lo..hi)` equals `b`.
+(def- all-byte? ((v &u8-vec) (lo i64) (hi i64) (b i64)) -> bool
+  (cond
+    ((fx>= lo hi) t)
+    ((fx= (u8-vec-ref v lo) b) (all-byte? v (fx+ lo 1) hi b))
+    (t nil)))
+
+;; True iff `a[ao..ao+n)` equals `b[bo..bo+n)`.
+(def- slices-eq? ((a &u8-vec) (ao i64) (b &u8-vec) (bo i64) (n i64)) -> bool
+  (cond
+    ((fx<= n 0) t)
+    ((fx= (u8-vec-ref a ao) (u8-vec-ref b bo)) (slices-eq? a (fx+ ao 1) b (fx+ bo 1) (fx- n 1)))
+    (t nil)))
+
+;; Copy `n` bytes from `src[so..)` into `dst[do..)` leaving other bytes unchanged.
+(def- copy-slice ((src &u8-vec) (so i64) (dst !u8-vec) (do i64) (n i64)) -> !u8-vec
+  (if (fx<= n 0)
+    dst
+    (copy-slice src (fx+ so 1) (u8-vec-set dst do (u8-vec-ref src so)) (fx+ do 1) (fx- n 1))))
+
+;; Build a vector wrapped with `plen` leading sentinel bytes and `slen` trailing sentinel bytes.
+(def- framed ((v &u8-vec) (plen i64) (slen i64) (sent i64)) -> u8-vec
+  (let* ((n (u8-vec-len v))
+         (tot (fx+ (fx+ plen n) slen))
+         ((out !u8-vec) (fill-u8 (u8-vec-make tot sent) 0 tot sent)))
+    (copy-slice v 0 out plen n)))
+
+;; Build a vector with `plen` leading 0xAA prefix bytes followed by `v`.
+(def- prefixed ((v &u8-vec) (plen i64)) -> u8-vec
+  (framed v plen 0 170))
+
+;; Build a copy of `s` with byte at index `pos` replaced by `b`.
+(def- str-patch ((s str) (pos i64) (b i64)) -> u8-vec
+  (let (((v !u8-vec) (str->u8 s)))
+    (u8-vec-set v pos b)))
+
+;; Build a repeating `n`-byte pattern using `(i * mul + add) mod 256`.
+(def- mk-pattern-loop ((out !u8-vec) (i i64) (n i64) (mul i64) (add i64)) -> !u8-vec
+  (if (fx>= i n)
+    out
+    (mk-pattern-loop (u8-vec-set out i (fxmod (fx+ (fx* i mul) add) 256)) (fx+ i 1) n mul add)))
+
+;; Build an `n`-byte deterministic vector `(i * mul + add) mod 256`.
+(def- mk-pattern ((n i64) (mul i64) (add i64)) -> u8-vec
+  (mk-pattern-loop (u8-vec-make n 0) 0 n mul add))
+
+;; Build an `n`-byte unique vector of repeated `b`.
+(def- mk-rep ((n i64) (b i64)) -> !u8-vec
+  (fill-u8 (u8-vec-make n b) 0 n b))
+
+;; Build the 6-byte draft-msporny vector `0x0000287fb4cd`.
+(def- vec-287fb4cd () -> u8-vec
+  (let* (((v0 !u8-vec) (u8-vec-make 6 0))
+         ((v1 !u8-vec) (u8-vec-set v0 2 40))
+         ((v2 !u8-vec) (u8-vec-set v1 3 127))
+         ((v3 !u8-vec) (u8-vec-set v2 4 180)))
+    (u8-vec-set v3 5 205)))
+
+;; Build an 82-byte BIP32 `xpub`-shaped payload (`0x0488b21e` + 78 pattern bytes).
+(def- mk-xpub82 () -> u8-vec
+  (let* ((tail (mk-pattern 78 37 13))
+         ((v0 !u8-vec) (u8-vec-make 82 0))
+         ((v1 !u8-vec) (u8-vec-set v0 0 4))
+         ((v2 !u8-vec) (u8-vec-set v1 1 136))
+         ((v3 !u8-vec) (u8-vec-set v2 2 178))
+         ((v4 !u8-vec) (u8-vec-set v3 3 30)))
+    (copy-slice tail 0 v4 4 78)))
+
+;; Advance a simple 30-bit LCG state deterministically.
+(def- lcg-next ((st i64)) -> i64
+  (fxmod (fx+ (fx* st 1103515245) 12345) 1073741824))
+
+;; Fill `out[i..n)` with deterministic pseudo-random bytes from LCG `st`.
+(def- fill-rand-loop ((out !u8-vec) (i i64) (n i64) (st i64)) -> !u8-vec
+  (if (fx>= i n)
+    out
+    (let ((ns (lcg-next st)))
+      (fill-rand-loop (u8-vec-set out i (fxmod (fx/ ns 65536) 256)) (fx+ i 1) n ns))))
+
+;; Verify encode -> validate -> decode round-trip (with exact-size checks) against `want-s`.
+(def- check-vector ((name str) (raw &u8-vec) (want-s str) (flags i64) (max-len i64)
+                    (expect-exact bool)) -> i64
+  (let* ((rlen (u8-vec-len raw))
+         (elen (len want-s))
+         (ws (str->u8 want-s))
+         (ecap (b58/b58-encode-check raw 0 rlen flags max-len (fx+ elen 16) 0))
+         ((ebuf !u8-vec) (b58/b58-encode-into raw 0 rlen flags max-len
+                                              (mk-rep (fx+ elen 16) 170) 0))
+         ((ew !i64-vec) (b58/b58-encode-exact-size-into raw 0 rlen flags max-len
+                                                        (i64-vec-make (b58/b58-encode-work-size rlen) -7)))
+         (eexact (i64-vec-ref ew 0))
+         (dcap (b58/b58-decode-check ws 0 elen flags max-len (fx+ rlen 16) 0))
+         ((dbuf !u8-vec) (b58/b58-decode-into ws 0 elen flags max-len
+                                              (mk-rep (fx+ rlen 16) 170) 0))
+         ((dw !i64-vec) (b58/b58-decode-exact-size-into ws 0 elen flags max-len
+                                                        (i64-vec-make (b58/b58-decode-work-size elen) -7)))
+         (dexact (i64-vec-ref dw 0)))
+    (progn
+      (if expect-exact
+        (check-eq (cat name "-enc-check") ecap elen)
+        (check-true (cat name "-enc-check-ge") (fx>= ecap elen)))
+      (check-eq (cat name "-enc-exact-api") eexact elen)
+      (check-str (cat name "-enc-bytes") (u8->str ebuf 0 elen) want-s)
+      (if (fx> ecap elen)
+        (check-true (cat name "-enc-zero-tail") (all-byte? ebuf elen ecap 0))
+        0)
+      (check-true (cat name "-enc-sent-tail") (all-byte? ebuf ecap (fx+ elen 16) 170))
+      (check-eq (cat name "-val") (b58/b58-validate ws 0 elen flags max-len) 0)
+      (check-true (cat name "-valid?") (b58/b58-valid? ws 0 elen flags max-len))
+      (if expect-exact
+        (check-eq (cat name "-dec-check") dcap rlen)
+        (check-true (cat name "-dec-check-ge") (fx>= dcap rlen)))
+      (check-eq (cat name "-dec-exact-api") dexact rlen)
+      (check-true (cat name "-dec-bytes") (slices-eq? dbuf 0 raw 0 rlen))
+      (if (fx> dcap rlen)
+        (check-true (cat name "-dec-zero-tail") (all-byte? dbuf rlen dcap 0))
+        0)
+      (check-true (cat name "-dec-sent-tail") (all-byte? dbuf dcap (fx+ rlen 16) 170))
+      0)))
+
+;; Verify official draft-msporny-base58 vectors, all-zero preservation, and single-byte vectors.
+(def- test-vectors () -> i64
+  (let ((fox-raw (str->u8 "The quick brown fox jumps over the lazy dog."))
+        (fox-b58 "USm3fpXnKG5EUBx2ndxBDMPVciP5hGey2Jh4NDv6gmeo1LkMeiKrLJUUBk6Z")
+        (hw-raw (str->u8 "Hello World!"))
+        (hw-b58 "2NEpo7TZRRrLZSi2U")
+        (empty (u8-vec-make 0 0))
+        (flk (b58/B58-FLAG-FLICKR-ALPHABET))
+        (ae (b58/B58-FLAG-ALLOW-EMPTY))
+        (ml (b58/B58-DEFAULT-MAX-LEN)))
+    (progn
+      (check-eq "const-none" (b58/B58-FLAG-NONE) 0)
+      (check-eq "const-flickr" flk 1)
+      (check-eq "const-allow-empty" ae 2)
+      (check-eq "const-default-max" ml 256)
+      (check-vector "hw" hw-raw hw-b58 0 ml t)
+      (check-vector "fox" fox-raw fox-b58 0 ml t)
+      (check-vector "287fb4cd" (vec-287fb4cd) "11233QC4" 0 ml t)
+      (check-vector "zero1" (mk-rep 1 0) "1" 0 ml t)
+      (check-vector "zero3" (mk-rep 3 0) "111" 0 ml t)
+      (check-vector "zero4" (mk-rep 4 0) "1111" 0 ml t)
+      (check-vector "ff1" (mk-rep 1 255) "5Q" 0 ml t)
+      (check-vector "min-dig" (mk-rep 1 1) "2" 0 ml t)
+      (check-vector "max-dig" (mk-rep 1 57) "z" 0 ml t)
+      (check-vector "empty-ae" empty "" ae ml t)
+      (check-vector "flickr-hw" hw-raw "2nePN7syqqRkyrH2t" flk ml t)
+      (check-vector "flickr-ff1" (mk-rep 1 255) "5p" flk ml t)
+      (check-vector "flickr-ae-empty" empty "" (fx+ flk ae) ml t)
+      (check-vector "flickr-zeros" (mk-rep 3 0) "111" flk ml t)
+      0)))
+
+;; Verify 32B/64B keys/sigs, 82B xpub (exact 111 vs upper bound 113!), 70 vs 71 all-0xFF,
+;; 98 vs 99 all-'z'/'Z', 93*0xFF (1366 vs 1365), and 101*'z' (733 vs 732) under Bitcoin & Flickr.
+(def- test-crypto-and-boundaries () -> i64
+  (let* ((pk32 (mk-pattern 32 1 1))
+         (pk32-max (mk-rep 32 255))
+         (sig64 (mk-pattern 64 7 3))
+         (sig64-max (mk-rep 64 255))
+         (b70-max (mk-rep 70 255))
+         (b71-max (mk-rep 71 255))
+         (b93-max (mk-rep 93 255))
+         (b71 (mk-pattern 71 13 5))
+         (b80 (mk-pattern 80 17 11))
+         (b75 (mk-pattern 75 19 1))
+         ((b77 !u8-vec) (copy-slice b75 0 (mk-rep 77 0) 2 75))
+         (xpub (mk-xpub82))
+         (xpub-btc "xpub6Wqat6DhGfZ5XeSd8ZQNjc2WWYRp2updr7BXgL2Fdh7hdF8CoBBD7CNtGQ73QoWMmmYu17yfpzAAasgiBeKtYgs7xdLYiWu9WXDbuX8qe6h")
+         (xpub-flk "XPUA6vQzT6dGgEy5wDrC8ypnJB2vvxqP2UPCR7bwFk2fCG7GCf8cNbbd7cnTgp73pNvmLLxU17YEPZaazSFHbDjTxFS7XCkxHvU9vwdAUw8QD6G")
+         (z98 (mk-rep 98 122))
+         (z99 (mk-rep 99 122))
+         (cap-z99 (mk-rep 99 90))
+         (z101 (mk-rep 101 122))
+         ((a99 !u8-vec) (u8-vec-set (mk-rep 99 49) 0 50))
+         (flk (b58/B58-FLAG-FLICKR-ALPHABET))
+         (ml (b58/B58-DEFAULT-MAX-LEN)))
+    (progn
+      (check-vector "pk32" pk32 "4wBqpZM9xaSheZzJSMawUKKwhdpChKbZ5eu5ky4Vigw" 0 ml t)
+      (check-vector "pk32-max" pk32-max "JEKNVnkbo3jma5nREBBJCDoXFVeKkD56V3xKrvRmWxFG" 0 ml t)
+      (check-vector "sig64" sig64 "4XR92Zct9ZodXzisJ4kov3upmTvMotYVrg65MHP8aoCjSPJwUa7vjaXK5VhDF7ZiiF16v7cY5BPazCLnVqZ3yzb" 0 ml t)
+      (check-vector "sig64-max" sig64-max "67rpwLCuS5DGA8KGZXKsVQ7dnPb9goRLoKfgGbLfQg9WoLUgNY77E2jT11fem3coV9nAkguBACzrU1iyZM4B8roQ" 0 ml t)
+      ;; Exact switch boundary 70 vs 71 ALL-0xFF (71*0xFF encodes to 97 chars, truly overflows 12 limbs!)
+      (check-vector "b70-max" b70-max "CFUkXf7b7N8VvfGagKp47ixiGvxE3BMpHPdx24KJPFApng9s1Tq5jtCXUWHR2pyQEVJEHoVCtrhSTM3nSWEFXLANdR5TmyvW" 0 ml t)
+      (check-vector "b71-max-btc" b71-max "reuV8KE5Z6G6fqumea2gkgCuBK8kYcishLv5qfdmjBYMvbp7j3RDvGysWQFT54jwYXu3fABVVtMVMHVHZa1V6saNTjGhBYFDQ" 0 ml t)
+      (check-vector "b71-max-flk" b71-max "RDUu8je5y6g6EQULDz2FKFcUbj8KxBHSGkV5QECLJbxmVAP7J3qdVgYSvpfs54JWxwU3EabuuTmumhuhyz1u6SznsJgGbxfdp" flk ml t)
+      ;; 93*0xFF encodes to 128 chars (kills 1366->1365 in large encode!; decode upper bound 94, exact 93)
+      (check-vector "b93-max-btc" b93-max "22UzJUbV3TnAhvzqfW411nkMuSfpgxfYfuuCyNPtrA9EQTViEdsmiBAqEyGP4EGFHb1c7XKWFmjWj9uzBdg8kpCVXAaWVGQmovSTnFjSjEEa9sAZqKUYrvnvgVzUJ7av" 0 ml nil)
+      (check-vector "b93-max-flk" b93-max "22tZitAu3sMaGVZQEv411MKmUrEPFXExEUUcYnoTRa9epsuHeCSLHbaQeYgo4egfhA1B7wjvfLJvJ9UZbCF8KPcuwazvugpLNVrsMfJrJeez9SayQjtxRVMVFuZti7zV" flk ml nil)
+      ;; 82-byte xpub: upper bound is 113, EXACT encoded length is 111! Trailing [111..113) zeroed (not valid Base58)!
+      (check-vector "xpub-btc" xpub xpub-btc 0 ml nil)
+      (check-vector "xpub-flk" xpub xpub-flk flk ml nil)
+      (let* ((eb (b58/b58-encode-into xpub 0 82 0 ml (mk-rep 120 170) 4))
+             (ec (b58/b58-encode-check xpub 0 82 0 ml 120 4))
+             ((ewx !i64-vec) (b58/b58-encode-exact-size-into xpub 0 82 0 ml (i64-vec-make 16 -7))))
+        (progn
+          (check-eq "xpub-wp4-max" ec 113)
+          (check-eq "xpub-wp4-exact" (i64-vec-ref ewx 0) 111)
+          (check-true "xpub-wp4-prefix" (all-byte? eb 0 4 170))
+          (check-true "xpub-wp4-zero-tail" (all-byte? eb 115 117 0))
+          (check-eq "xpub-wp4-tail-invalid" (b58/b58-validate eb 4 117 0 ml) -4)
+          (check-true "xpub-wp4-past-max" (all-byte? eb 117 120 170))
+          ;; Large encode room exact (113) vs room-1 (112) untouched!
+          (let (((er-ok !u8-vec) (b58/b58-encode-into xpub 0 82 0 ml (mk-rep 117 170) 4))
+                ((er-sh !u8-vec) (b58/b58-encode-into xpub 0 82 0 ml (mk-rep 116 170) 4)))
+            (progn
+              (check-eq "xpub-room-113" (b58/b58-encode-check xpub 0 82 0 ml 117 4) 113)
+              (check-eq "xpub-room-112" (b58/b58-encode-check xpub 0 82 0 ml 116 4) -5)
+              (check-str "xpub-room-ok-bytes" (u8->str er-ok 4 115) xpub-btc)
+              (check-true "xpub-room-ok-prefix" (all-byte? er-ok 0 4 170))
+              (check-true "xpub-room-ok-zero-tail" (all-byte? er-ok 115 117 0))
+              (check-true "xpub-room-sh-untouched" (all-byte? er-sh 0 116 170))))))
+      ;; Other large payloads (both Bitcoin & Flickr)
+      (check-vector "b71-fb" b71 "z3aeEF2eFPfdHMuquB6hj1hgD4ooHxeZhfzSLTKdQdNdaEabqQV4o8UqAcqLNAos4TWbQ9nt11gijZfBsRpGrsKr6WtR8aWe" 0 ml nil)
+      (check-vector "b80-fb" b80 "82GT7H9KThP6TarpQMV1dazQrLRWBi1PKYZVZrsNnqfdyAB8FpFwkDbwr5ZjnijnNX5ZCkyuLzhKrd3a2QdKaXWRarHYoBTiXVMyv2sj69JEd" 0 ml nil)
+      (check-vector "b77-lead2-fb" b77 "112NQhxuSSPvN17WHenoQKbKtaZs9V9cMjh28bjoUjPCdZbXuFMZp8NDKat7DLP9mLUQkn6ZWPw2mTBQeCqC636KWmQB8CeUsEj4qjnv" 0 ml nil)
+      ;; Exact switch boundary 98 ('z'*98 -> 72B) vs 99 ('z'*99 / 'Z'*99 -> 73B, truly overflows 12 limbs!)
+      (let* (((m1 !i64-vec) (b58/b58-validate-into z98 0 98 0 ml (b58/b58-meta-new)))
+             ((m2 !i64-vec) (b58/b58-validate-into a99 0 99 0 ml (b58/b58-meta-new)))
+             ((m3 !i64-vec) (b58/b58-validate-into z99 0 99 0 ml (b58/b58-meta-new)))
+             ((m4 !i64-vec) (b58/b58-validate-into z101 0 101 0 ml (b58/b58-meta-new)))
+             ((out98 !u8-vec) (b58/b58-decode-into z98 0 98 0 ml (mk-rep 72 170) 0))
+             ((out99 !u8-vec) (b58/b58-decode-into a99 0 99 0 ml (mk-rep 73 170) 0))
+             ((oz99 !u8-vec) (b58/b58-decode-into z99 0 99 0 ml (mk-rep 80 170) 5))
+             ((oz99-flk !u8-vec) (b58/b58-decode-into cap-z99 0 99 flk ml (mk-rep 80 170) 5))
+             ((oz101 !u8-vec) (b58/b58-decode-into z101 0 101 0 ml (mk-rep 80 170) 3))
+             ((oz99-sh !u8-vec) (b58/b58-decode-into z99 0 99 0 ml (mk-rep 77 170) 5))
+             ((dw99 !i64-vec) (b58/b58-decode-exact-size-into z99 0 99 0 ml (i64-vec-make 16 -7)))
+             ((dw99f !i64-vec) (b58/b58-decode-exact-size-into cap-z99 0 99 flk ml (i64-vec-make 16 -7)))
+             ((dw101 !i64-vec) (b58/b58-decode-exact-size-into z101 0 101 0 ml (i64-vec-make 16 -7)))
+             ((dwa99 !i64-vec) (b58/b58-decode-exact-size-into a99 0 99 0 ml (i64-vec-make 16 -7))))
+        (progn
+          (check-eq "z98-rc" (b58/b58-meta-rc m1) 0)
+          (check-eq "z98-max-dec" (i64-vec-ref m1 3) 72)
+          (check-eq "z98-exact-dec" (i64-vec-ref m1 4) 72)
+          (check-eq "z98-room-72" (b58/b58-decode-check z98 0 98 0 ml 72 0) 72)
+          (check-eq "z98-room-71" (b58/b58-decode-check z98 0 98 0 ml 71 0) -5)
+          (check-eq "z98-first" (u8-vec-ref out98 0) 67)
+          (check-eq "z98-last" (u8-vec-ref out98 71) 255)
+          (check-eq "a99-rc" (b58/b58-meta-rc m2) 0)
+          (check-eq "a99-max-dec" (i64-vec-ref m2 3) 73)
+          (check-eq "a99-exact-dec" (i64-vec-ref m2 4) -1)
+          (check-eq "a99-exact-api" (i64-vec-ref dwa99 0) 72)
+          (check-eq "a99-room-73" (b58/b58-decode-check a99 0 99 0 ml 73 0) 73)
+          (check-eq "a99-room-72" (b58/b58-decode-check a99 0 99 0 ml 72 0) -5)
+          (check-eq "a99-first" (u8-vec-ref out99 0) 67)
+          (check-eq "a99-b1" (u8-vec-ref out99 1) 191)
+          (check-eq "a99-zero-tail" (u8-vec-ref out99 72) 0)
+          ;; 99*'z' BTC and 99*'Z' FLK -> exact 73 bytes [15, 89, ..., 255] with wp=5
+          (check-eq "z99-rc" (b58/b58-meta-rc m3) 0)
+          (check-eq "z99-max-dec" (i64-vec-ref m3 3) 73)
+          (check-eq "z99-exact-api" (i64-vec-ref dw99 0) 73)
+          (check-eq "z99f-exact-api" (i64-vec-ref dw99f 0) 73)
+          (check-true "z99-prefix" (all-byte? oz99 0 5 170))
+          (check-eq "z99-b0" (u8-vec-ref oz99 5) 15)
+          (check-eq "z99-b1" (u8-vec-ref oz99 6) 89)
+          (check-eq "z99-last" (u8-vec-ref oz99 77) 255)
+          (check-true "z99-past-max" (all-byte? oz99 78 80 170))
+          (check-true "z99f-match" (slices-eq? oz99 5 oz99-flk 5 73))
+          (check-true "z99-short-untouched" (all-byte? oz99-sh 0 77 170))
+          ;; 101*'z' -> max_dec = 75 (kills 733->732), exact = 74 [201, 179, ..., 255], tail [77] zeroed!
+          (check-eq "z101-max-dec" (i64-vec-ref m4 3) 75)
+          (check-eq "z101-exact-api" (i64-vec-ref dw101 0) 74)
+          (check-eq "z101-b0" (u8-vec-ref oz101 3) 201)
+          (check-eq "z101-b1" (u8-vec-ref oz101 4) 179)
+          (check-eq "z101-last" (u8-vec-ref oz101 76) 255)
+          (check-eq "z101-zero-tail" (u8-vec-ref oz101 77) 0)
+          (check-true "z101-past-max" (all-byte? oz101 78 80 170))
+          0)))))
+
+;; Check one pseudo-random large payload (`raw[0..rlen)`) under alphabet `flags` with `start > 0` and `wp > 0`.
+(def- check-rand-one ((idx i64) (raw &u8-vec) (rlen i64) (flags i64)
+                      (ebuf !u8-vec) (dbuf !u8-vec)
+                      (ework !i64-vec) (dwork !i64-vec)) -> i64
+  (let* ((ml 256)
+         (elen-buf (u8-vec-len ebuf))
+         (dlen-buf (u8-vec-len dbuf))
+         (src-f (framed raw 3 3 255))
+         (ecap (b58/b58-encode-check src-f 3 (fx+ 3 rlen) flags ml elen-buf 5))
+         ((ew !i64-vec) (b58/b58-encode-exact-size-into src-f 3 (fx+ 3 rlen) flags ml ework))
+         (eexact (i64-vec-ref ew 0))
+         ((e1 !u8-vec) (fill-u8 ebuf 0 elen-buf 170))
+         ((e2 !u8-vec) (b58/b58-encode-into src-f 3 (fx+ 3 rlen) flags ml e1 5))
+         (dcap (b58/b58-decode-check e2 5 (fx+ 5 eexact) flags ml dlen-buf 7))
+         ((dw !i64-vec) (b58/b58-decode-exact-size-into e2 5 (fx+ 5 eexact) flags ml dwork))
+         (dexact (i64-vec-ref dw 0))
+         ((d1 !u8-vec) (fill-u8 dbuf 0 dlen-buf 170))
+         ((d2 !u8-vec) (b58/b58-decode-into e2 5 (fx+ 5 eexact) flags ml d1 7)))
+    (progn
+      (check-true (cat "rnd-ecap-" (str idx)) (fx>= ecap eexact))
+      (check-true (cat "rnd-eprefix-" (str idx)) (all-byte? e2 0 5 170))
+      (if (fx> ecap eexact)
+        (check-true (cat "rnd-ezero-" (str idx)) (all-byte? e2 (fx+ 5 eexact) (fx+ 5 ecap) 0))
+        0)
+      (check-eq (cat "rnd-epast-" (str idx)) (u8-vec-ref e2 (fx+ 5 ecap)) 170)
+      (check-true (cat "rnd-dcap-" (str idx)) (fx>= dcap rlen))
+      (check-eq (cat "rnd-dexact-" (str idx)) dexact rlen)
+      (check-true (cat "rnd-dprefix-" (str idx)) (all-byte? d2 0 7 170))
+      (check-true (cat "rnd-rt-" (str idx)) (slices-eq? d2 7 raw 0 rlen))
+      (if (fx> dcap rlen)
+        (check-true (cat "rnd-dzero-" (str idx)) (all-byte? d2 (fx+ 7 rlen) (fx+ 7 dcap) 0))
+        0)
+      (check-eq (cat "rnd-dpast-" (str idx)) (u8-vec-ref d2 (fx+ 7 dcap)) 170)
+      0)))
+
+;; Loop over 320 deterministic >70B / >98-char payloads testing both Bitcoin and Flickr alphabets.
+(def- rand-large-loop ((i i64) (total i64) (st i64)) -> i64
+  (if (fx>= i total)
+    0
+    (let* ((st1 (lcg-next st))
+           (rlen (fx+ 71 (fxmod (fx/ st1 4096) 116)))
+           (st2 (lcg-next st1))
+           (lead (fxmod (fx/ st2 4096) 4))
+           ((raw0 !u8-vec) (fill-rand-loop (u8-vec-make rlen 0) 0 rlen st2))
+           ((raw !u8-vec) (if (fx> lead 0) (fill-u8 raw0 0 lead 0) raw0))
+           (flags (fxmod i 2)))
+      (progn
+        (check-rand-one i raw rlen flags
+                        (u8-vec-make 380 170)
+                        (u8-vec-make 270 170)
+                        (i64-vec-make (b58/b58-encode-work-size 256) 0)
+                        (i64-vec-make (b58/b58-decode-work-size 256) 0))
+        (rand-large-loop (fx+ i 1) total st2)))))
+
+;; Exercise 320 deterministic large payloads (71..186B raw -> 96..255B Base58) under both alphabets.
+(def- test-random-large-roundtrips () -> i64
+  (rand-large-loop 0 320 135791113))
+
+;; Check whether byte `b` belongs to the strict Base58 alphabet (identical member set for Bitcoin and Flickr).
+(def- is-b58-byte? ((b i64)) -> bool
+  (or (and (fx>= b 49) (fx<= b 57))
+      (and (fx>= b 65) (fx<= b 72))
+      (and (fx>= b 74) (fx<= b 78))
+      (and (fx>= b 80) (fx<= b 90))
+      (and (fx>= b 97) (fx<= b 107))
+      (and (fx>= b 109) (fx<= b 122))))
+
+;; Exhaustively verify every byte value `0..255` under both Bitcoin and Flickr alphabets.
+(def- sweep-bytes ((b i64) (buf !u8-vec) (meta !i64-vec)) -> i64
+  (if (fx> b 255)
+    0
+    (let* (((v !u8-vec) (u8-vec-set buf 0 b))
+           (want (if (is-b58-byte? b) 0 -4))
+           ((m0 !i64-vec) (b58/b58-validate-into v 0 1 0 16 meta))
+           (rc0 (b58/b58-meta-rc m0))
+           (off0 (i64-vec-ref m0 9))
+           ((m1 !i64-vec) (b58/b58-validate-into v 0 1 1 16 m0))
+           (rc1 (b58/b58-meta-rc m1))
+           (off1 (i64-vec-ref m1 9)))
+      (progn
+        (check-eq (cat "btc-b-" (str b)) rc0 want)
+        (check-eq (cat "flk-b-" (str b)) rc1 want)
+        (cond
+          ((fx= want -4)
+           (progn
+             (check-eq (cat "btc-off-" (str b)) off0 0)
+             (check-eq (cat "flk-off-" (str b)) off1 0)))
+          ((is-b58-byte? b)
+           (let* (((d0 !u8-vec) (b58/b58-decode-into v 0 1 0 16 (u8-vec-make 1 170) 0))
+                  ((e0 !u8-vec) (b58/b58-encode-into d0 0 1 0 16 (u8-vec-make 2 170) 0))
+                  ((d1 !u8-vec) (b58/b58-decode-into v 0 1 1 16 (u8-vec-make 1 170) 0))
+                  ((e1 !u8-vec) (b58/b58-encode-into d1 0 1 1 16 (u8-vec-make 2 170) 0)))
+             (progn
+               (check-eq (cat "btc-rt-" (str b)) (u8-vec-ref e0 0) b)
+               (check-eq (cat "flk-rt-" (str b)) (u8-vec-ref e1 0) b))))
+          (t 0))
+        (sweep-bytes (fx+ b 1) v m1)))))
+
+;; Test every byte `0..255` and explicit excluded ambiguous characters `0`, `O`, `I`, `l`.
+(def- test-alphabet () -> i64
+  (progn
+    (sweep-bytes 0 (u8-vec-make 1 0) (b58/b58-meta-new))
+    (let* ((s0 (prefixed (str-patch "11abc" 2 48) 5))
+           (sO (prefixed (str-patch "11abc" 3 79) 5))
+           (sI (prefixed (str-patch "11abc" 4 73) 5))
+           (sl (prefixed (str-patch "11abc" 2 108) 5))
+           ((m !i64-vec) (b58/b58-meta-new))
+           ((m0 !i64-vec) (b58/b58-validate-into s0 5 10 0 256 m))
+           (r0 (b58/b58-meta-rc m0)) (l0 (i64-vec-ref m0 1)) (o0 (i64-vec-ref m0 9))
+           ((mO !i64-vec) (b58/b58-validate-into sO 5 10 0 256 m0))
+           (rO (b58/b58-meta-rc mO)) (lO (i64-vec-ref mO 1)) (oO (i64-vec-ref mO 9))
+           ((mI !i64-vec) (b58/b58-validate-into sI 5 10 0 256 mO))
+           (rI (b58/b58-meta-rc mI)) (lI (i64-vec-ref mI 1)) (oI (i64-vec-ref mI 9))
+           ((ml !i64-vec) (b58/b58-validate-into sl 5 10 0 256 mI))
+           (rl (b58/b58-meta-rc ml)) (ll (i64-vec-ref ml 1)) (ol (i64-vec-ref ml 9)))
+      (progn
+        (check-eq "excl-0-rc" r0 -4)
+        (check-eq "excl-0-lead" l0 2)
+        (check-eq "excl-0-off" o0 7)
+        (check-eq "excl-O-rc" rO -4)
+        (check-eq "excl-O-lead" lO 2)
+        (check-eq "excl-O-off" oO 8)
+        (check-eq "excl-I-rc" rI -4)
+        (check-eq "excl-I-lead" lI 2)
+        (check-eq "excl-I-off" oI 9)
+        (check-eq "excl-l-rc" rl -4)
+        (check-eq "excl-l-lead" ll 2)
+        (check-eq "excl-l-off" ol 7)
+        (let* ((raw (mk-rep 1 10))
+               ((eb !u8-vec) (b58/b58-encode-into raw 0 1 0 16 (u8-vec-make 2 0) 0))
+               ((ef !u8-vec) (b58/b58-encode-into raw 0 1 1 16 (u8-vec-make 2 0) 0)))
+          (progn
+            (check-eq "btc-10" (u8-vec-ref eb 0) 66)
+            (check-eq "flk-10" (u8-vec-ref ef 0) 98)
+            0))))))
+
+;; Verify exact 10-slot meta layout, leading-'1' slots [3]/[4], -3 slot [3]=-1, reuse, and <10 safety.
+(def- test-meta-layout-and-reuse () -> i64
+  (let* ((hw (prefixed (str->u8 "2NEpo7TZRRrLZSi2U") 4))
+         (bad (prefixed (str-patch "11abc" 3 48) 4))
+         (l1s (framed (str->u8 "1111") 3 3 48))
+         (l1mix (framed (str->u8 "11233QC4") 3 3 48))
+         (l1big (str->u8 (cat "XX" "111" "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz" "YY")))
+         ((meta11 !i64-vec) (i64-vec-set (i64-vec-make 11 -99) 10 4242))
+         ((s1 !i64-vec) (b58/b58-validate-into hw 4 21 0 256 meta11)))
+    (progn
+      (check-eq "m-ok-0-len" (i64-vec-ref s1 0) 17)
+      (check-eq "m-ok-1-lead" (i64-vec-ref s1 1) 0)
+      (check-eq "m-ok-2-rem" (i64-vec-ref s1 2) 17)
+      (check-eq "m-ok-3-max" (i64-vec-ref s1 3) 13)
+      (check-eq "m-ok-4-exact" (i64-vec-ref s1 4) 12)
+      (check-eq "m-ok-5-alpha" (i64-vec-ref s1 5) 0)
+      (check-eq "m-ok-6-flags" (i64-vec-ref s1 6) 0)
+      (check-eq "m-ok-7-res" (i64-vec-ref s1 7) 0)
+      (check-eq "m-ok-8-rc" (i64-vec-ref s1 8) 0)
+      (check-eq "m-ok-9-off" (i64-vec-ref s1 9) 21)
+      (check-eq "m-ok-10-tail" (i64-vec-ref s1 10) 4242)
+      ;; Leading '1's slots [3] and [4]
+      (let* (((sl1 !i64-vec) (b58/b58-validate-into l1s 3 7 0 256 (b58/b58-meta-new)))
+             ((sl2 !i64-vec) (b58/b58-validate-into l1mix 3 11 0 256 (b58/b58-meta-new)))
+             ((sl3 !i64-vec) (b58/b58-validate-into l1big 2 104 0 256 (b58/b58-meta-new)))
+             ((dw-l1big !i64-vec) (b58/b58-decode-exact-size-into l1big 2 104 0 256 (i64-vec-make 16 -7))))
+        (progn
+          (check-eq "l1-all-rc" (b58/b58-meta-rc sl1) 0)
+          (check-eq "l1-all-lead" (i64-vec-ref sl1 1) 4)
+          (check-eq "l1-all-rem" (i64-vec-ref sl1 2) 0)
+          (check-eq "l1-all-s3" (i64-vec-ref sl1 3) 4)
+          (check-eq "l1-all-s4" (i64-vec-ref sl1 4) 4)
+          (check-eq "l1-mix-rc" (b58/b58-meta-rc sl2) 0)
+          (check-eq "l1-mix-lead" (i64-vec-ref sl2 1) 2)
+          (check-eq "l1-mix-rem" (i64-vec-ref sl2 2) 6)
+          (check-eq "l1-mix-s3" (i64-vec-ref sl2 3) 7)
+          (check-eq "l1-mix-s4" (i64-vec-ref sl2 4) 6)
+          (check-eq "l1-big-rc" (b58/b58-meta-rc sl3) 0)
+          (check-eq "l1-big-lead" (i64-vec-ref sl3 1) 3)
+          (check-eq "l1-big-rem" (i64-vec-ref sl3 2) 99)
+          (check-eq "l1-big-s3" (i64-vec-ref sl3 3) 76)
+          (check-eq "l1-big-s4" (i64-vec-ref sl3 4) -1)
+          (check-eq "l1-big-exact" (i64-vec-ref dw-l1big 0) 76)))
+      ;; Reuse with invalid char after 2 leading '1's: ALL slots 0..9 reset, slot 10 untouched!
+      (let (((s2 !i64-vec) (b58/b58-validate-into bad 4 9 1 256 s1)))
+        (progn
+          (check-eq "m-err-0-len" (i64-vec-ref s2 0) 5)
+          (check-eq "m-err-1-lead" (i64-vec-ref s2 1) 2)
+          (check-eq "m-err-2-rem" (i64-vec-ref s2 2) 0)
+          (check-eq "m-err-3-max" (i64-vec-ref s2 3) -1)
+          (check-eq "m-err-4-exact" (i64-vec-ref s2 4) -1)
+          (check-eq "m-err-5-alpha" (i64-vec-ref s2 5) 1)
+          (check-eq "m-err-6-flags" (i64-vec-ref s2 6) 1)
+          (check-eq "m-err-7-res" (i64-vec-ref s2 7) 0)
+          (check-eq "m-err-8-rc" (i64-vec-ref s2 8) -4)
+          (check-eq "m-err-9-off" (i64-vec-ref s2 9) 7)
+          (check-eq "m-err-10-tail" (i64-vec-ref s2 10) 4242)
+          (let (((s3 !i64-vec) (b58/b58-validate-into bad 4 9 0 3 s2)))
+            (progn
+              (check-eq "m-len-0" (i64-vec-ref s3 0) 5)
+              (check-eq "m-len-3" (i64-vec-ref s3 3) -1)
+              (check-eq "m-len-8-rc" (i64-vec-ref s3 8) -2)
+              (check-eq "m-len-9-off" (i64-vec-ref s3 9) 7)
+              (check-eq "m-len-10-tail" (i64-vec-ref s3 10) 4242)
+              (let (((s4 !i64-vec) (b58/b58-validate-into hw 4 21 4 256 s3)))
+                (progn
+                  (check-eq "m-bad-0" (i64-vec-ref s4 0) -1)
+                  (check-eq "m-bad-3" (i64-vec-ref s4 3) -1)
+                  (check-eq "m-bad-5" (i64-vec-ref s4 5) -1)
+                  (check-eq "m-bad-6" (i64-vec-ref s4 6) -1)
+                  (check-eq "m-bad-8" (i64-vec-ref s4 8) -1)
+                  (check-eq "m-bad-9" (i64-vec-ref s4 9) -1)
+                  (check-eq "m-bad-10" (i64-vec-ref s4 10) 4242)
+                  ;; Empty disallowed (-3): slots [0..9] exact incl. [5]/[6] for BTC & Flickr!
+                  (let (((s5 !i64-vec) (b58/b58-validate-into hw 4 4 0 256 s4)))
+                    (progn
+                      (check-eq "m-empty-len" (i64-vec-ref s5 0) 0)
+                      (check-eq "m-empty-lead" (i64-vec-ref s5 1) 0)
+                      (check-eq "m-empty-rem" (i64-vec-ref s5 2) 0)
+                      (check-eq "m-empty-s3" (i64-vec-ref s5 3) -1)
+                      (check-eq "m-empty-s4" (i64-vec-ref s5 4) -1)
+                      (check-eq "m-empty-s5" (i64-vec-ref s5 5) 0)
+                      (check-eq "m-empty-s6" (i64-vec-ref s5 6) 0)
+                      (check-eq "m-empty-s7" (i64-vec-ref s5 7) 0)
+                      (check-eq "m-empty-rc" (i64-vec-ref s5 8) -3)
+                      (check-eq "m-empty-off" (i64-vec-ref s5 9) 4)
+                      (check-eq "m-empty-10" (i64-vec-ref s5 10) 4242)
+                      (let (((s5f !i64-vec) (b58/b58-validate-into hw 4 4 1 256 s5)))
+                        (progn
+                          (check-eq "m-empty-f-s5" (i64-vec-ref s5f 5) 1)
+                          (check-eq "m-empty-f-s6" (i64-vec-ref s5f 6) 1)
+                          (check-eq "m-empty-f-rc" (i64-vec-ref s5f 8) -3)
+                          (check-eq "m-empty-f-off" (i64-vec-ref s5f 9) 4)
+                          (let (((s6 !i64-vec) (b58/b58-validate-into hw 4 4 2 256 s5f)))
+                            (progn
+                              (check-eq "m-ae-len" (i64-vec-ref s6 0) 0)
+                              (check-eq "m-ae-lead" (i64-vec-ref s6 1) 0)
+                              (check-eq "m-ae-rem" (i64-vec-ref s6 2) 0)
+                              (check-eq "m-ae-s3" (i64-vec-ref s6 3) 0)
+                              (check-eq "m-ae-exact" (i64-vec-ref s6 4) 0)
+                              (check-eq "m-ae-s5" (i64-vec-ref s6 5) 0)
+                              (check-eq "m-ae-s6" (i64-vec-ref s6 6) 2)
+                              (check-eq "m-ae-s7" (i64-vec-ref s6 7) 0)
+                              (check-eq "m-ae-rc" (i64-vec-ref s6 8) 0)
+                              (check-eq "m-ae-off" (i64-vec-ref s6 9) 4)
+                              (check-eq "m-ae-10" (i64-vec-ref s6 10) 4242)
+                              (let (((m9 !i64-vec) (b58/b58-validate-into hw 4 21 0 256 (i64-vec-make 9 77))))
+                                (progn
+                                  (check-eq "m9-rc" (b58/b58-meta-rc m9) -1)
+                                  (check-eq "m9-slot0" (i64-vec-ref m9 0) 77)
+                                  (check-eq "m9-slot8" (i64-vec-ref m9 8) 77)
+                                  0)))))))))))))))))
+
+;; Verify size helpers, divide-before-multiply overflow safety, cut spans, max-len off-by-1, and work sizing.
+(def- test-sizes-and-cut-spans () -> i64
+  (let ((hw (str->u8 "Hello World!"))
+        (hwb (str->u8 "2NEpo7TZRRrLZSi2U"))
+        (hw-cut (framed (str->u8 "Hello World!") 4 4 255))
+        (hwb-cut-bad (framed (str->u8 "2NEpo7TZRRrLZSi2U") 4 4 48))
+        (hwb-cut-ok (framed (str->u8 "2NEpo7TZRRrLZSi2U") 4 4 122))
+        (maxfx 1152921504606846975))
+    (progn
+      ;; Size helpers and divide-before-multiply overflow limits
+      (check-eq "dmax-neg" (b58/b58-decoded-max-size -1) -1)
+      (check-eq "dmax-0" (b58/b58-decoded-max-size 0) 0)
+      (check-eq "dmax-4" (b58/b58-decoded-max-size 4) 4)
+      (check-eq "dmax-256" (b58/b58-decoded-max-size 256) 256)
+      (check-eq "dmax-maxfx" (b58/b58-decoded-max-size maxfx) maxfx)
+      (check-eq "emax-neg" (b58/b58-encoded-max-size -1) -1)
+      (check-eq "emax-0" (b58/b58-encoded-max-size 0) 0)
+      (check-eq "emax-1" (b58/b58-encoded-max-size 1) 2)
+      (check-eq "emax-32" (b58/b58-encoded-max-size 32) 44)
+      (check-eq "emax-41" (b58/b58-encoded-max-size 41) 57)
+      (check-eq "emax-64" (b58/b58-encoded-max-size 64) 88)
+      (check-eq "emax-82" (b58/b58-encoded-max-size 82) 113)
+      (check-eq "emax-93" (b58/b58-encoded-max-size 93) 128)
+      (check-eq "emax-500" (b58/b58-encoded-max-size 500) 683)
+      (check-eq "emax-1000" (b58/b58-encoded-max-size 1000) 1366)
+      (check-eq "emax-m2-844012814499887" (b58/b58-encoded-max-size 844012814499887) 1152921504606846)
+      (check-eq "emax-m2-844012814499888" (b58/b58-encoded-max-size 844012814499888) 1152921504606848)
+      (check-eq "emax-m2-max-ok" (b58/b58-encoded-max-size 844012814499887975) 1152921504606846974)
+      (check-eq "emax-m2-max-ovf" (b58/b58-encoded-max-size 844012814499887976) -1)
+      ;; Work-size helpers
+      (check-eq "dwork-neg" (b58/b58-decode-work-size -1) -1)
+      (check-eq "dwork-0" (b58/b58-decode-work-size 0) 1)
+      (check-eq "dwork-98" (b58/b58-decode-work-size 98) 1)
+      (check-eq "dwork-99" (b58/b58-decode-work-size 99) 14)
+      (check-eq "dwork-256" (b58/b58-decode-work-size 256) 33)
+      (check-eq "ework-neg" (b58/b58-encode-work-size -1) -1)
+      (check-eq "ework-0" (b58/b58-encode-work-size 0) 1)
+      (check-eq "ework-70" (b58/b58-encode-work-size 70) 1)
+      (check-eq "ework-71" (b58/b58-encode-work-size 71) 14)
+      (check-eq "ework-82" (b58/b58-encode-work-size 82) 16)
+      (check-eq "ework-256" (b58/b58-encode-work-size 256) 45)
+      (check-eq "ework-ovf" (b58/b58-encode-work-size 844012814499887976) -1)
+      ;; Cut spans (non-NUL invalid & valid bytes immediately before start and after end!) in ALL functions
+      (let* (((mc !i64-vec) (b58/b58-validate-into hwb-cut-bad 4 21 0 17 (b58/b58-meta-new)))
+             ((dc-cut !u8-vec) (b58/b58-decode-into hwb-cut-ok 4 21 0 17 (mk-rep 16 170) 2))
+             ((ec-cut !u8-vec) (b58/b58-encode-into hw-cut 4 16 0 12 (mk-rep 21 170) 2))
+             ((dw-cut !i64-vec) (b58/b58-decode-exact-size-into hwb-cut-bad 4 21 0 17 (i64-vec-make 4 -7)))
+             ((ew-cut !i64-vec) (b58/b58-encode-exact-size-into hw-cut 4 16 0 12 (i64-vec-make 4 -7))))
+        (progn
+          (check-eq "cut-vi-rc" (b58/b58-meta-rc mc) 0)
+          (check-eq "cut-vi-len" (i64-vec-ref mc 0) 17)
+          (check-eq "cut-v" (b58/b58-validate hwb-cut-bad 4 21 0 17) 0)
+          (check-true "cut-vp" (b58/b58-valid? hwb-cut-bad 4 21 0 17))
+          (check-eq "cut-dc" (b58/b58-decode-check hwb-cut-ok 4 21 0 17 16 2) 12)
+          (check-str "cut-di" (u8->str dc-cut 2 14) "Hello World!")
+          (check-true "cut-di-tail" (all-byte? dc-cut 14 16 170))
+          (check-eq "cut-ec" (b58/b58-encode-check hw-cut 4 16 0 12 21 2) 17)
+          (check-str "cut-ei" (u8->str ec-cut 2 19) "2NEpo7TZRRrLZSi2U")
+          (check-true "cut-ei-tail" (all-byte? ec-cut 19 21 170))
+          (check-eq "cut-dw" (i64-vec-ref dw-cut 0) 12)
+          (check-eq "cut-dw-tail" (i64-vec-ref dw-cut 1) -7)
+          (check-eq "cut-ew" (i64-vec-ref ew-cut 0) 17)
+          (check-eq "cut-ew-tail" (i64-vec-ref ew-cut 1) -7)))
+      ;; Exact max-len off-by-1 in EVERY function
+      (let (((m-off !i64-vec) (b58/b58-validate-into hwb 0 17 0 16 (b58/b58-meta-new)))
+            ((dw-off !i64-vec) (b58/b58-decode-exact-size-into hwb 0 17 0 16 (i64-vec-make 2 -7)))
+            ((ew-off !i64-vec) (b58/b58-encode-exact-size-into hw 0 12 0 11 (i64-vec-make 2 -7))))
+        (progn
+          (check-eq "ml-vi-off" (b58/b58-meta-rc m-off) -2)
+          (check-eq "ml-v-eq" (b58/b58-validate hwb 0 17 0 17) 0)
+          (check-eq "ml-v-off" (b58/b58-validate hwb 0 17 0 16) -2)
+          (check-true "ml-vp-eq" (b58/b58-valid? hwb 0 17 0 17))
+          (check-true "ml-vp-off" (not (b58/b58-valid? hwb 0 17 0 16)))
+          (check-eq "ml-dc-eq" (b58/b58-decode-check hwb 0 17 0 17 32 0) 12)
+          (check-eq "ml-dc-off" (b58/b58-decode-check hwb 0 17 0 16 32 0) -2)
+          (check-eq "ml-ec-eq" (b58/b58-encode-check hw 0 12 0 12 32 0) 17)
+          (check-eq "ml-ec-off" (b58/b58-encode-check hw 0 12 0 11 32 0) -2)
+          (check-eq "ml-dw-off" (i64-vec-ref dw-off 0) -2)
+          (check-eq "ml-ew-off" (i64-vec-ref ew-off 0) -2)))
+      0)))
+
+;; True iff every slot in `v[lo..hi)` equals `val`.
+(def- all-i64-eq? ((v &i64-vec) (lo i64) (hi i64) (val i64)) -> bool
+  (cond
+    ((fx>= lo hi) t)
+    ((fx= (i64-vec-ref v lo) val) (all-i64-eq? v (fx+ lo 1) hi val))
+    (t nil)))
+
+;; Verify empty/arg errors, 733/1366 bounds, exact-fit vs short canaries, all-zero room, and error strings.
+(def- test-errors-canaries-and-rooms () -> i64
+  (let ((hw (str->u8 "Hello World!"))
+        (hwb (str->u8 "2NEpo7TZRRrLZSi2U"))
+        (bad-mid (str-patch "2NEpo7TZRRrLZSi2U" 8 48)))
+    (progn
+      ;; Empty input without ALLOW-EMPTY (-3) in EVERY function
+      (let (((dw-em !i64-vec) (b58/b58-decode-exact-size-into hwb 2 2 0 16 (i64-vec-make 2 -7)))
+            ((ew-em !i64-vec) (b58/b58-encode-exact-size-into hw 2 2 0 16 (i64-vec-make 2 -7)))
+            ((dw-0 !i64-vec) (b58/b58-decode-exact-size-into hwb 0 17 0 256 (i64-vec-make 0 0)))
+            ((ew-0 !i64-vec) (b58/b58-encode-exact-size-into hw 0 12 0 256 (i64-vec-make 0 0)))
+            ((dw-sh !i64-vec) (b58/b58-decode-exact-size-into (mk-rep 99 122) 0 99 0 256 (i64-vec-make 13 -7)))
+            ((ew-sh !i64-vec) (b58/b58-encode-exact-size-into (mk-rep 71 255) 0 71 0 256 (i64-vec-make 13 -7)))
+            ((dw-ae !i64-vec) (b58/b58-decode-exact-size-into hwb 2 2 2 16 (i64-vec-make 2 -7)))
+            ((ew-ae !i64-vec) (b58/b58-encode-exact-size-into hw 2 2 2 16 (i64-vec-make 2 -7)))
+            ((dw-bad !i64-vec) (b58/b58-decode-exact-size-into bad-mid 0 17 0 256 (i64-vec-make 2 -7)))
+            ((dw-arg !i64-vec) (b58/b58-decode-exact-size-into hwb 0 17 4 256 (i64-vec-make 2 -7)))
+            ((ew-arg !i64-vec) (b58/b58-encode-exact-size-into hw 0 12 4 256 (i64-vec-make 2 -7))))
+        (progn
+          (check-eq "em-v" (b58/b58-validate hwb 2 2 0 16) -3)
+          (check-true "em-vp" (not (b58/b58-valid? hwb 2 2 0 16)))
+          (check-eq "em-dc" (b58/b58-decode-check hwb 2 2 0 16 16 0) -3)
+          (check-eq "em-ec" (b58/b58-encode-check hw 2 2 0 16 16 0) -3)
+          (check-eq "em-dw" (i64-vec-ref dw-em 0) -3)
+          (check-eq "em-ew" (i64-vec-ref ew-em 0) -3)
+          (check-eq "ae-dw" (i64-vec-ref dw-ae 0) 0)
+          (check-eq "ae-ew" (i64-vec-ref ew-ae 0) 0)
+          (check-eq "dw-0-len" (i64-vec-len dw-0) 0)
+          (check-eq "ew-0-len" (i64-vec-len ew-0) 0)
+          (check-eq "dw-sh-rc" (i64-vec-ref dw-sh 0) -5)
+          (check-true "dw-sh-untouched" (all-i64-eq? dw-sh 1 13 -7))
+          (check-eq "ew-sh-rc" (i64-vec-ref ew-sh 0) -5)
+          (check-true "ew-sh-untouched" (all-i64-eq? ew-sh 1 13 -7))
+          (check-eq "dw-bad-rc" (i64-vec-ref dw-bad 0) -4)
+          (check-eq "dw-arg-rc" (i64-vec-ref dw-arg 0) -1)
+          (check-eq "ew-arg-rc" (i64-vec-ref ew-arg 0) -1)))
+      ;; rem == 56 (733 vs 732) and rem == 191 (+999/+1 check)
+      (let* ((z56 (mk-rep 56 122))
+             ((m56 !i64-vec) (b58/b58-validate-into z56 0 56 0 256 (b58/b58-meta-new)))
+             (z191 (mk-rep 191 122))
+             ((m191 !i64-vec) (b58/b58-validate-into z191 0 191 0 256 (b58/b58-meta-new)))
+             (z1 (mk-rep 1 122))
+             ((m1 !i64-vec) (b58/b58-validate-into z1 0 1 0 256 (b58/b58-meta-new))))
+        (progn
+          (check-eq "z56-max-dec" (i64-vec-ref m56 3) 42)
+          (check-eq "z191-rc" (b58/b58-meta-rc m191) 0)
+          (check-eq "z191-max-dec" (i64-vec-ref m191 3) 141)
+          (check-eq "z1-max-dec" (i64-vec-ref m1 3) 1)))
+      ;; Bad args (-1) and max-len priority (-2 before -4)
+      (check-eq "v-neg-start" (b58/b58-validate hwb -1 5 0 256) -1)
+      (check-eq "v-end-oob" (b58/b58-validate hwb 0 18 0 256) -1)
+      (check-eq "v-start-gt-end" (b58/b58-validate hwb 5 4 0 256) -1)
+      (check-eq "v-bad-flag4" (b58/b58-validate hwb 0 17 4 256) -1)
+      (check-eq "v-bad-flag-neg" (b58/b58-validate hwb 0 17 -1 256) -1)
+      (check-eq "v-neg-max" (b58/b58-validate hwb 0 17 0 -1) -1)
+      (check-eq "d-neg-wp" (b58/b58-decode-check hwb 0 17 0 256 32 -1) -1)
+      (check-eq "d-wp-gt-len" (b58/b58-decode-check hwb 0 17 0 256 16 17) -1)
+      (check-eq "e-neg-wp" (b58/b58-encode-check hw 0 12 0 256 32 -1) -1)
+      (check-eq "e-wp-gt-len" (b58/b58-encode-check hw 0 12 0 256 16 17) -1)
+      (check-eq "v-maxlen-invalid" (b58/b58-validate bad-mid 0 17 0 5) -2)
+      (check-eq "d-maxlen-invalid" (b58/b58-decode-check bad-mid 0 17 0 5 64 0) -2)
+      ;; Exact-fit vs 1-byte-short with nonzero wp=3 and canary 0xAA
+      (let* (((d-ok !u8-vec) (b58/b58-decode-into hwb 0 17 0 256 (mk-rep 15 170) 3))
+             ((d-sh !u8-vec) (b58/b58-decode-into hwb 0 17 0 256 (mk-rep 14 170) 3))
+             ((d-bad !u8-vec) (b58/b58-decode-into bad-mid 0 17 0 256 (mk-rep 20 170) 3))
+             ((e-ok !u8-vec) (b58/b58-encode-into hw 0 12 0 256 (mk-rep 20 170) 3))
+             ((e-sh !u8-vec) (b58/b58-encode-into hw 0 12 0 256 (mk-rep 19 170) 3))
+             ((e-ml !u8-vec) (b58/b58-encode-into hw 0 12 0 5 (mk-rep 20 170) 3))
+             ((e-ba !u8-vec) (b58/b58-encode-into hw 0 12 8 256 (mk-rep 20 170) 3))
+             ((e-em !u8-vec) (b58/b58-encode-into hw 0 0 0 256 (mk-rep 8 170) 2)))
+        (progn
+          (check-str "d-ok-bytes" (u8->str d-ok 3 15) "Hello World!")
+          (check-true "d-ok-prefix" (all-byte? d-ok 0 3 170))
+          (check-true "d-short-untouched" (all-byte? d-sh 0 14 170))
+          (check-true "d-badmid-untouched" (all-byte? d-bad 0 20 170))
+          (check-str "e-ok-bytes" (u8->str e-ok 3 20) "2NEpo7TZRRrLZSi2U")
+          (check-true "e-ok-prefix" (all-byte? e-ok 0 3 170))
+          (check-true "e-short-untouched" (all-byte? e-sh 0 19 170))
+          (check-true "e-maxlen-untouched" (all-byte? e-ml 0 20 170))
+          (check-true "e-badarg-untouched" (all-byte? e-ba 0 20 170))
+          (check-true "e-empty-untouched" (all-byte? e-em 0 8 170))
+          (let* ((zs (mk-rep 6 49))
+                 ((dz-sh !u8-vec) (b58/b58-decode-into zs 2 5 0 256 (mk-rep 4 170) 2))
+                 ((dz-ok !u8-vec) (b58/b58-decode-into zs 2 5 0 256 (mk-rep 5 170) 2))
+                 (z0s (mk-rep 6 0))
+                 ((ez-sh !u8-vec) (b58/b58-encode-into z0s 2 5 0 256 (mk-rep 4 170) 2))
+                 ((ez-ok !u8-vec) (b58/b58-encode-into z0s 2 5 0 256 (mk-rep 5 170) 2)))
+            (progn
+              (check-eq "dz-short-rc" (b58/b58-decode-check zs 2 5 0 256 4 2) -5)
+              (check-true "dz-short-untouched" (all-byte? dz-sh 0 4 170))
+              (check-eq "dz-ok-rc" (b58/b58-decode-check zs 2 5 0 256 5 2) 3)
+              (check-true "dz-ok-prefix" (all-byte? dz-ok 0 2 170))
+              (check-true "dz-ok-zeros" (all-byte? dz-ok 2 5 0))
+              (check-eq "ez-short-rc" (b58/b58-encode-check z0s 2 5 0 256 4 2) -5)
+              (check-true "ez-short-untouched" (all-byte? ez-sh 0 4 170))
+              (check-eq "ez-ok-rc" (b58/b58-encode-check z0s 2 5 0 256 5 2) 3)
+              (check-true "ez-ok-prefix" (all-byte? ez-ok 0 2 170))
+              (check-true "ez-ok-ones" (all-byte? ez-ok 2 5 49))
+              (check-str "msg-0" (b58/b58-err-msg 0) "ok")
+              (check-true "msg-1" (fx> (len (b58/b58-err-msg -1)) 0))
+              (check-true "msg-2" (fx> (len (b58/b58-err-msg -2)) 0))
+              (check-true "msg-3" (fx> (len (b58/b58-err-msg -3)) 0))
+              (check-true "msg-4" (fx> (len (b58/b58-err-msg -4)) 0))
+              (check-true "msg-5" (fx> (len (b58/b58-err-msg -5)) 0))
+              (check-true "msg-6" (fx> (len (b58/b58-err-msg -6)) 0))
+              (check-str "msg-unk" (b58/b58-err-msg -99) "unknown error")
+              0)))))))
+
+;; Verify reused dirty buffer (32x 0xFF -> byte 5 + 31x 9), same-byte-past-end slices,
+;; exact work-vector sentinels, and exact 70-byte / 98-char switch boundaries.
+(def- test-reused-dirty-and-m2-faults () -> i64
+  (let* ((ff32 (mk-rep 32 255))
+         (sh32 (u8-vec-set (mk-rep 32 9) 0 5))
+         ((eb0 !u8-vec) (b58/b58-encode-into ff32 0 32 0 256 (u8-vec-make 44 0) 0))
+         ((ew-ff !i64-vec) (b58/b58-encode-exact-size-into ff32 0 32 0 256 (i64-vec-make 1 -7)))
+         ((eb1 !u8-vec) (b58/b58-encode-into sh32 0 32 0 256 eb0 0))
+         ((ew-sh !i64-vec) (b58/b58-encode-exact-size-into sh32 0 32 0 256 (i64-vec-make 1 -7)))
+         (lsh (i64-vec-ref ew-sh 0))
+         ((dec-sh !u8-vec) (b58/b58-decode-into eb1 0 lsh 0 256 (mk-rep 32 170) 0))
+         ;; Group 1: all-'1' and all-0x00 slice 0..3 with identical byte at index 3
+         (ones4 (mk-rep 4 49))
+         (zeros4 (mk-rep 4 0))
+         ((m-o3 !i64-vec) (b58/b58-validate-into ones4 0 3 0 3 (b58/b58-meta-new)))
+         ((dw-o3 !i64-vec) (b58/b58-decode-exact-size-into ones4 0 3 0 3 (i64-vec-make 2 -7)))
+         ((do-o3 !u8-vec) (b58/b58-decode-into ones4 0 3 0 3 (mk-rep 4 170) 0))
+         ((ew-z3 !i64-vec) (b58/b58-encode-exact-size-into zeros4 0 3 0 3 (i64-vec-make 2 -7)))
+         ((eo-z3 !u8-vec) (b58/b58-encode-into zeros4 0 3 0 3 (mk-rep 4 170) 0))
+         ;; Group 2: exact work-vector length (14) with dirty scratch slots and sentinel at slot 14
+         (z99 (mk-rep 99 122))
+         (b71 (mk-rep 71 255))
+         ((dw-sent !i64-vec) (i64-vec-set (i64-vec-make 15 999999) 14 987654))
+         ((ew-sent !i64-vec) (i64-vec-set (i64-vec-make 15 888888) 14 876543))
+         ((dw-99s !i64-vec) (b58/b58-decode-exact-size-into z99 0 99 0 256 dw-sent))
+         ((ew-71s !i64-vec) (b58/b58-encode-exact-size-into b71 0 71 0 256 ew-sent))
+         ((dw-99e !i64-vec) (b58/b58-decode-exact-size-into z99 0 99 0 256 (i64-vec-make 14 -7)))
+         ((ew-71e !i64-vec) (b58/b58-encode-exact-size-into b71 0 71 0 256 (i64-vec-make 14 -7)))
+         ;; Group 3: 70-byte exact buffer (95 < 96) and 98-'z' with 1-slot work vector
+         (b70-01 (mk-rep 70 1))
+         (z98 (mk-rep 98 122))
+         ((ew-70 !i64-vec) (b58/b58-encode-exact-size-into b70-01 0 70 0 256 (i64-vec-make 1 -7)))
+         ((eb-70 !u8-vec) (b58/b58-encode-into b70-01 0 70 0 256 (mk-rep 95 170) 0))
+         ((dw-98 !i64-vec) (b58/b58-decode-exact-size-into z98 0 98 0 256 (i64-vec-make 1 -7)))
+         ((dw-98b !i64-vec) (b58/b58-decode-exact-size-into z98 0 98 0 256 (i64-vec-make 2 -7))))
+    (progn
+      ;; Reused dirty buffer: exact length 43 excludes stale 44th byte (left untouched on <=70B limb path)
+      (check-eq "dirty-ff-len" (i64-vec-ref ew-ff 0) 44)
+      (check-eq "dirty-sh-len" lsh 43)
+      (check-eq "dirty-sh-check" (b58/b58-encode-check sh32 0 32 0 256 44 0) 43)
+      (check-true "dirty-sh-rt" (slices-eq? dec-sh 0 sh32 0 32))
+      (check-eq "dirty-sh-stale44" (u8-vec-ref eb1 43) 71)
+      ;; Group 1 checks
+      (check-eq "g1-val-rc" (b58/b58-meta-rc m-o3) 0)
+      (check-eq "g1-val-lead" (i64-vec-ref m-o3 1) 3)
+      (check-eq "g1-val-rem" (i64-vec-ref m-o3 2) 0)
+      (check-eq "g1-val-s3" (i64-vec-ref m-o3 3) 3)
+      (check-eq "g1-val-s4" (i64-vec-ref m-o3 4) 3)
+      (check-eq "g1-val-off" (i64-vec-ref m-o3 9) 3)
+      (check-eq "g1-v" (b58/b58-validate ones4 0 3 0 3) 0)
+      (check-true "g1-vp" (b58/b58-valid? ones4 0 3 0 3))
+      (check-eq "g1-dw" (i64-vec-ref dw-o3 0) 3)
+      (check-eq "g1-dw-tail" (i64-vec-ref dw-o3 1) -7)
+      (check-eq "g1-dc" (b58/b58-decode-check ones4 0 3 0 3 3 0) 3)
+      (check-true "g1-do-zeros" (all-byte? do-o3 0 3 0))
+      (check-eq "g1-do-past" (u8-vec-ref do-o3 3) 170)
+      (check-eq "g1-ew" (i64-vec-ref ew-z3 0) 3)
+      (check-eq "g1-ew-tail" (i64-vec-ref ew-z3 1) -7)
+      (check-eq "g1-ec" (b58/b58-encode-check zeros4 0 3 0 3 3 0) 3)
+      (check-true "g1-eo-ones" (all-byte? eo-z3 0 3 49))
+      (check-eq "g1-eo-past" (u8-vec-ref eo-z3 3) 170)
+      ;; Group 2 checks
+      (check-eq "g2-dw-sent-res" (i64-vec-ref dw-99s 0) 73)
+      (check-eq "g2-dw-sent-14" (i64-vec-ref dw-99s 14) 987654)
+      (check-eq "g2-ew-sent-res" (i64-vec-ref ew-71s 0) 97)
+      (check-eq "g2-ew-sent-14" (i64-vec-ref ew-71s 14) 876543)
+      (check-eq "g2-dw-exact" (i64-vec-ref dw-99e 0) 73)
+      (check-eq "g2-ew-exact" (i64-vec-ref ew-71e 0) 97)
+      ;; Group 3 checks
+      (check-eq "g3-ew-70-1slot" (i64-vec-ref ew-70 0) 95)
+      (check-eq "g3-ec-70-95" (b58/b58-encode-check b70-01 0 70 0 256 95 0) 95)
+      (check-eq "g3-ec-70-94" (b58/b58-encode-check b70-01 0 70 0 256 94 0) -5)
+      (check-eq "g3-eb-70-valid" (b58/b58-validate eb-70 0 95 0 256) 0)
+      (check-eq "g3-dw-98-1slot" (i64-vec-ref dw-98 0) 72)
+      (check-eq "g3-dw-98-2slot" (i64-vec-ref dw-98b 0) 72)
+      (check-eq "g3-dw-98-tail" (i64-vec-ref dw-98b 1) -7)
+      0)))
+
+;; Mutate every position of a valid vector with excluded chars and verify exact offset rejection.
+(def- fault-pos-loop ((base str) (p i64) (n i64) (bad-b i64) (meta !i64-vec)) -> !i64-vec
+  (if (fx>= p n)
+    meta
+    (let* ((mut (str-patch base p bad-b))
+           ((m !i64-vec) (b58/b58-validate-into mut 0 n 0 256 meta))
+           (rc (b58/b58-meta-rc m))
+           (off (i64-vec-ref m 9)))
+      (progn
+        (check-eq (cat "fp-rc-" (str p) "-" (str bad-b)) rc -4)
+        (check-eq (cat "fp-off-" (str p) "-" (str bad-b)) off p)
+        (fault-pos-loop base (fx+ p 1) n bad-b m)))))
+
+;; Run planted single-byte faults across the full length of `"11233QC4"`.
+(def- test-planted-faults () -> i64
+  (let* ((base "11233QC4")
+         ((m0 !i64-vec) (b58/b58-meta-new))
+         ((m1 !i64-vec) (fault-pos-loop base 0 8 48 m0))
+         ((m2 !i64-vec) (fault-pos-loop base 0 8 79 m1))
+         ((m3 !i64-vec) (fault-pos-loop base 0 8 73 m2))
+         ((m4 !i64-vec) (fault-pos-loop base 0 8 108 m3))
+         ((m5 !i64-vec) (fault-pos-loop base 0 8 32 m4))
+         ((m6 !i64-vec) (fault-pos-loop base 0 8 255 m5)))
+    (b58/b58-meta-rc m6)))
+
+;; Zero-alloc reuse loop exercising every public zero-GC function in base58_checked (small path).
+(def- gc-probe-loop ((n i64) (raw &u8-vec) (enc &u8-vec)
+                     (meta !i64-vec) (dbuf !u8-vec) (ebuf !u8-vec)
+                     (dwork !i64-vec) (ework !i64-vec) (acc i64)) -> i64
+  (if (fx<= n 0)
+    acc
+    (let* (((m !i64-vec) (b58/b58-validate-into enc 0 17 0 256 meta))
+           (rc0 (b58/b58-meta-rc m))
+           (rc1 (b58/b58-validate enc 0 17 0 256))
+           (ok (if (b58/b58-valid? enc 0 17 0 256) 1 0))
+           (dc (b58/b58-decode-check enc 0 17 0 256 32 0))
+           ((d2 !u8-vec) (b58/b58-decode-into enc 0 17 0 256 dbuf 0))
+           (ec (b58/b58-encode-check raw 0 12 0 256 32 0))
+           ((e2 !u8-vec) (b58/b58-encode-into raw 0 12 0 256 ebuf 0))
+           ((dw2 !i64-vec) (b58/b58-decode-exact-size-into enc 0 17 0 256 dwork))
+           (dex (i64-vec-ref dw2 0))
+           ((ew2 !i64-vec) (b58/b58-encode-exact-size-into raw 0 12 0 256 ework))
+           (eex (i64-vec-ref ew2 0))
+           (dm (b58/b58-decoded-max-size 17))
+           (em (b58/b58-encoded-max-size 12)))
+      (gc-probe-loop (fx- n 1) raw enc m d2 e2 dw2 ew2
+                     (fx+ acc (fx+ (fx+ rc0 rc1)
+                                   (fx+ ok (fx+ (fx+ dc ec)
+                                                (fx+ (fx+ dex eex)
+                                                     (fx+ dm em))))))))))
+
+;; Public GC probe entry point (`gc-probe 10000` allocates 0 B across all steady-state calls).
+(def gc-probe ((n i64)) -> i64
+  (gc-probe-loop n (str->u8 "Hello World!") (str->u8 "2NEpo7TZRRrLZSi2U")
+                 (b58/b58-meta-new) (u8-vec-make 32 0) (u8-vec-make 32 0)
+                 (i64-vec-make 4 0) (i64-vec-make 4 0) 0))
+
+;; Zero-alloc reuse loop exercising the large (>70B / >98-char) 82-byte xpub path.
+(def- gc-probe-large-loop ((n i64) (raw &u8-vec) (enc &u8-vec)
+                           (dbuf !u8-vec) (ebuf !u8-vec)
+                           (dwork !i64-vec) (ework !i64-vec) (acc i64)) -> i64
+  (if (fx<= n 0)
+    acc
+    (let* ((ec (b58/b58-encode-check raw 0 82 0 256 128 0))
+           ((e2 !u8-vec) (b58/b58-encode-into raw 0 82 0 256 ebuf 0))
+           ((ew2 !i64-vec) (b58/b58-encode-exact-size-into raw 0 82 0 256 ework))
+           (eex (i64-vec-ref ew2 0))
+           (dc (b58/b58-decode-check enc 0 111 0 256 96 0))
+           ((d2 !u8-vec) (b58/b58-decode-into enc 0 111 0 256 dbuf 0))
+           ((dw2 !i64-vec) (b58/b58-decode-exact-size-into enc 0 111 0 256 dwork))
+           (dex (i64-vec-ref dw2 0)))
+      (gc-probe-large-loop (fx- n 1) raw enc d2 e2 dw2 ew2
+                           (fx+ acc (fx+ eex (fx+ (fx+ dc dex) ec)))))))
+
+;; Public large-path GC probe (`gc-probe-large 1000` allocates 0 B in steady state).
+(def gc-probe-large ((n i64)) -> i64
+  (gc-probe-large-loop n (mk-xpub82)
+                       (str->u8 "xpub6Wqat6DhGfZ5XeSd8ZQNjc2WWYRp2updr7BXgL2Fdh7hdF8CoBBD7CNtGQ73QoWMmmYu17yfpzAAasgiBeKtYgs7xdLYiWu9WXDbuX8qe6h")
+                       (u8-vec-make 96 0) (u8-vec-make 128 0)
+                       (i64-vec-make 33 0) (i64-vec-make 45 0) 0))
+
+;; Run every base58_checked conformance, boundary, large random, canary, fault, and zero-alloc suite.
+(def main () -> str
+  (progn (test-vectors)
+         (test-crypto-and-boundaries)
+         (test-random-large-roundtrips)
+         (test-alphabet)
+         (test-meta-layout-and-reuse)
+         (test-sizes-and-cut-spans)
+         (test-errors-canaries-and-rooms)
+         (test-reused-dirty-and-m2-faults)
+         (test-planted-faults)
+         (check-eq "gc-probe-10000" (gc-probe 10000) (fx* 10000 93))
+         (check-eq "gc-probe-large-500" (gc-probe-large 500) (fx* 500 388))
+         "BASE58_CHECKED_OK ALL_TESTS_PASSED"))
