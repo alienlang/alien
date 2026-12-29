@@ -132,7 +132,7 @@
      (cat "(import os.vfs_cap :as vfs)\n"
           (digest-mix-src)
           "(def- run-state () -> vfs/VfsState\n"
-          "  (let* ((pol (vfs/make-vfsauthpolicy nil nil 1 1 \"app.notes\" nil))\n"
+          "  (let* ((pol (vfs/vfs-make-auth-policy nil nil nil nil nil 1 1 \"app.notes\" nil))\n"
           "         (cap (vfs/vfs-mint-app-cap \"c1\" \"app.notes\" \"/apps/notes\" t 65536 32 pol))\n"
           "         (st0 (vfs/vfs-provision-app-root (vfs/vfs-init) \"app.notes\")))\n"
           "    (vfs/vfsresult-state (vfs/vfs-write st0 pol cap \"/apps/notes/w.txt\" \"wasm-ok\"))))\n"

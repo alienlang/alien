@@ -2,6 +2,14 @@
 ;;; Enforces strict canonical path bounds (<= 512B, seg <= 64B, depth <= 16), revocable
 ;;; epoch/foreground-bound VfsCap tokens, per-app /apps/<slug> isolation, reusable and single-use
 ;;; /shared grants, RO /system policy, saturating quotas, atomic rename, and scoped SHA-256 hashes.
+;;; Hand-built VfsState snapshots may be unsorted or hold several entries at one path: every lookup
+;;; still finds the first copy, an overwrite leaves exactly one entry, and other changes treat a
+;;; repeated source, destination parent, parent, or descendant as read-only. Storage also refuses
+;;; every operation while its policy reports a lock, a pending revocation, a quarantined storage
+;;; service, or a locked or quarantined display, single-use consent included (the grant is kept).
+;;; VfsState and VfsAuthPolicy are genuine public structs with match and predicate narrowing, but
+;;; only vfs-make-state and vfs-make-auth-policy build them: the sorted flag is always computed
+;;; from the nodes themselves, so identical node vectors yield an identical derived sorted flag
 ;;; 100% pure (--caps none): zero I/O, filesystem, network, exec, or FFI effects.
 
 (module os.vfs_cap
@@ -22,7 +30,7 @@
     vfscap-cap-id vfscap-app-id vfscap-root-prefix vfscap-writable
     vfscap-max-quota-bytes vfscap-max-nodes vfscap-grant-id
     vfscap-session-epoch vfscap-focus-epoch
-    VfsState make-vfsstate vfsstate-p
+    VfsState vfs-make-state vfsstate-p vfs-nodes-sorted?
     vfsstate-nodes vfsstate-tree-digest vfsstate-next-mtime-ms
     VfsResult make-vfsresult vfsresult-p
     vfsresult-ok vfsresult-err-code vfsresult-err-msg vfsresult-state
@@ -30,8 +38,10 @@
     VfsGrant make-vfsgrant vfsgrant-p
     vfsgrant-grant-id vfsgrant-app-id vfsgrant-reusable
     vfsgrant-session-epoch vfsgrant-focus-epoch vfsgrant-active
-    VfsAuthPolicy make-vfsauthpolicy vfsauthpolicy-p
+    VfsAuthPolicy vfs-make-auth-policy vfsauthpolicy-p
     vfsauthpolicy-locked vfsauthpolicy-revocation-pending
+    vfsauthpolicy-storage-quarantined vfsauthpolicy-display-locked
+    vfsauthpolicy-display-quarantined vfs-storage-fenced?
     vfsauthpolicy-session-epoch vfsauthpolicy-focus-epoch
     vfsauthpolicy-foreground-app vfsauthpolicy-grants
     VfsOnceResult make-vfsonceresult vfsonceresult-p
@@ -86,23 +96,37 @@
   (def VFS-SYSTEM-ROOT () -> str "/system")
   (def VFS-FILES-ROOT () -> str "/apps/files")
 
-  ;; Node, unforgeable VfsCap (make-VfsCap unexported), snapshot state, results, and auth policy records.
+  ;; Node, unforgeable VfsCap (raw maker unexported), genuine public VfsState and VfsAuthPolicy
+  ;; (type, predicate, and accessors exported for match and narrowing), results, and grants. Only
+  ;; vfs-make-state and vfs-make-auth-policy construct the two public records, so no caller can
+  ;; forge the sorted flag or bypass the fence-first policy order.
   (struct VfsNode
     (path str) (name str) (kind i64) (read-only bool)
     (content str) (size i64) (digest str) (mtime-ms i64))
   (struct VfsCap
     (cap-id str) (app-id str) (root-prefix str) (writable bool) (max-quota-bytes i64)
     (max-nodes i64) (grant-id i64) (session-epoch i64) (focus-epoch i64))
-  (struct VfsState (nodes (vec VfsNode)) (tree-digest str) (next-mtime-ms i64))
+  ;; Nodes carry their snapshot order, which may be unsorted or repeat a path when a caller built the
+  ;; snapshot by hand via vfs-make-state. The sorted flag is canonical: vfs-make-state always computes
+  ;; it strictly from the nodes it is given (the raw maker stays unexported), derivations recompute
+  ;; from their own result or keep true only when the operation provably preserves order, a sorted
+  ;; rename merges sorted runs while an unsorted one retags in place, so identical node vectors
+  ;; always yield an identical derived flag, and one app's excluded nodes never leak into another.
+  (struct VfsState (nodes (vec VfsNode)) (tree-digest str) (next-mtime-ms i64) (sorted bool))
   (struct VfsResult
     (ok bool) (err-code i64) (err-msg str) (state VfsState)
     (node (? VfsNode)) (entries (vec VfsNode)) (text str))
   (struct VfsGrant
     (grant-id i64) (app-id str) (reusable bool)
     (session-epoch i64) (focus-epoch i64) (active bool))
+  ;; Live authority as the broker sees it. Locked, revocation-pending, storage-quarantined,
+  ;; display-locked, and display-quarantined are five separate fences, and any one of them refuses
+  ;; minting, every storage operation, and single-use consent. The three quarantine/display fences
+  ;; extend the original six fields at the end, so the original prefix keeps its order.
   (struct VfsAuthPolicy
     (locked bool) (revocation-pending bool) (session-epoch i64)
-    (focus-epoch i64) (foreground-app str) (grants (list VfsGrant)))
+    (focus-epoch i64) (foreground-app str) (grants (list VfsGrant))
+    (storage-quarantined bool) (display-locked bool) (display-quarantined bool))
   (struct VfsOnceResult (result VfsResult) (policy VfsAuthPolicy) (consumed-grant-id i64))
 
   ;; 56-bit FNV-1a digest (4-byte unrolled loop + scalar tail), error labels, saturating math, and byte utils.
@@ -193,6 +217,37 @@
   (def- scan-app-slug-bytes ((raw str) (i i64) (n i64)) -> bool
     (scan-app-slug-lut raw i n
       "100111111111100000001111111111111111111111111100001011111111111111111111111111"))
+
+  ;; True when nodes[i-1..] keep their paths in nondecreasing order, so copies of one path sit together.
+  (def- nodes-sorted-loop ((nodes (vec VfsNode)) (i i64) (n i64)) -> bool
+    (or (fx>= i n)
+        (and (fx<= (str-cmp (vfsnode-path (at nodes (fx- i 1))) (vfsnode-path (at nodes i))) 0)
+             (nodes-sorted-loop nodes (fx+ i 1) n))))
+  ;; Check a node vector once, in O(n): true when paths are in nondecreasing order, so copies of one
+  ;; path sit together. vfs-make-state calls this itself, so callers never state the flag and
+  ;; identical node vectors always yield an identical derived flag.
+  (def vfs-nodes-sorted? ((nodes (vec VfsNode))) -> bool
+    (nodes-sorted-loop nodes 1 (len nodes)))
+  ;; Build a hand-built snapshot from nodes, digest, and mtime. The sorted flag is always computed
+  ;; from THESE nodes, never taken from the caller, so no forged flag escapes the module.
+  (def vfs-make-state ((nodes (vec VfsNode)) (tree-digest str) (next-mtime-ms i64)) -> VfsState
+    (make-vfsstate nodes tree-digest next-mtime-ms (vfs-nodes-sorted? nodes)))
+  ;; Build a policy with every fence stated out loud. This is the only public policy constructor
+  ;; (the raw maker stays unexported, so there is exactly one 9-arg order): a broker that tracks
+  ;; quarantine or display state must state each fence here, because a fence it leaves out is a
+  ;; fence storage cannot honor.
+  (def vfs-make-auth-policy ((locked bool) (revocation-pending bool) (storage-quarantined bool)
+                             (display-locked bool) (display-quarantined bool) (session-epoch i64)
+                             (focus-epoch i64) (foreground-app str)
+                             (grants (list VfsGrant))) -> VfsAuthPolicy
+    (make-vfsauthpolicy locked revocation-pending session-epoch focus-epoch foreground-app grants
+                           storage-quarantined display-locked display-quarantined))
+  ;; True when no app may use storage: locked, revoking, storage quarantined, or display locked or
+  ;; quarantined. Minting, checking, every operation, and single-use consent all go through this rule.
+  (def vfs-storage-fenced? ((auth-st VfsAuthPolicy)) -> bool
+    (or (vfsauthpolicy-locked auth-st) (vfsauthpolicy-revocation-pending auth-st)
+        (vfsauthpolicy-storage-quarantined auth-st) (vfsauthpolicy-display-locked auth-st)
+        (vfsauthpolicy-display-quarantined auth-st)))
 
   ;; Strict fail-closed path canonicalization, namespace predicates, and path manipulation.
   (def vfs-app-id-valid? ((app-id str)) -> bool
@@ -292,8 +347,10 @@
     (let ((cand (make-VfsCap cap-id app-id root-prefix writable max-quota-bytes
                              max-nodes grant-id session-epoch focus-epoch)))
       (if (vfs-cap-valid? cand) cand (invalid-cap-sentinel))))
+  ;; A fenced policy fences the foreground app too, which is how the quarantine and display fences
+  ;; reach the minters, the capability checks, every operation, and both single-use entrypoints.
   (def- auth-fg-ok? ((auth-st VfsAuthPolicy) (app-id str)) -> bool
-    (and (not (vfsauthpolicy-locked auth-st)) (not (vfsauthpolicy-revocation-pending auth-st))
+    (and (not (vfs-storage-fenced? auth-st))
          (equal app-id (vfsauthpolicy-foreground-app auth-st))))
   (def- auth-grant-active-loop ((gs (list VfsGrant)) (app-id str) (grant-id i64)
                                 (sep i64) (fep i64)) -> bool
@@ -403,8 +460,12 @@
         (manifest-loop nodes (fx+ i 1) n s6))))
   (def- compute-tree-digest ((nodes (vec VfsNode))) -> str
     (cr/sha256-hex (manifest-loop nodes 0 (len nodes) (strbuf-new 512))))
+  ;; The caller states whether it kept the paths in order, so building a state this module produced
+  ;; never pays for the O(n) order check that a hand-built snapshot needs.
+  (def- make-state-ordered ((nodes (vec VfsNode)) (mtime i64) (sorted bool)) -> VfsState
+    (make-vfsstate nodes (compute-tree-digest nodes) mtime sorted))
   (def- make-state-sorted ((nodes (vec VfsNode)) (mtime i64)) -> VfsState
-    (make-VfsState nodes (compute-tree-digest nodes) mtime))
+    (make-state-ordered nodes mtime t))
   (def- make-dir-node ((p str) (ro bool) (mtime i64)) -> VfsNode
     (make-VfsNode p (vfs-base-name p) (NODE-DIR) ro "" 0
                   (cr/sha256-hex (strbuf-to-str (push-lp! (strbuf-push-str! (strbuf-new 64) "dir:") p))) mtime))
@@ -425,40 +486,122 @@
     (if (fx>= lo hi) lo
       (let* ((mid (fx+ lo (fxshr (fx- hi lo) 1))) (c (str-cmp (vfsnode-path (at nodes mid)) p)))
         (if (fx< c 0) (bsearch-lb nodes p (fx+ mid 1) hi) (bsearch-lb nodes p lo mid)))))
-  (def- find-node ((st VfsState) (p str)) -> (? VfsNode)
-    (let* ((nodes (vfsstate-nodes st)) (idx (bsearch-node-idx nodes p 0 (fx- (len nodes) 1))))
+  ;; Upper-bound binary search returning the first index in [lo..hi] whose path is past p, which is
+  ;; where the copies of p end in a sorted snapshot.
+  (def- bsearch-ub ((nodes (vec VfsNode)) (p str) (lo i64) (hi i64)) -> i64
+    (if (fx>= lo hi) lo
+      (let* ((mid (fx+ lo (fxshr (fx- hi lo) 1))) (c (str-cmp (vfsnode-path (at nodes mid)) p)))
+        (if (fx<= c 0) (bsearch-ub nodes p (fx+ mid 1) hi) (bsearch-ub nodes p lo mid)))))
+  ;; First entry at path p in a snapshot whose order proves nothing, in O(n).
+  (def- find-node-idx-loop ((nodes (vec VfsNode)) (p str) (i i64) (n i64)) -> i64
+    (cond ((fx>= i n) -1)
+          ((equal (vfsnode-path (at nodes i)) p) i)
+          (t (find-node-idx-loop nodes p (fx+ i 1) n))))
+  ;; Step back from a binary-search hit to the first copy of p. The O(1) immediate-predecessor check
+  ;; returns at once when the hit is already first; only a preceding duplicate falls back to the
+  ;; O(log n) binary lower bound, never to a linear walk over the copies.
+  (def- step-back-to-first ((nodes (vec VfsNode)) (p str) (idx i64)) -> i64
+    (if (or (fx= idx 0) (not (equal (vfsnode-path (at nodes (fx- idx 1))) p)))
+      idx
+      (bsearch-lb nodes p 0 idx)))
+  ;; Index of the first entry at p, or -1. A sorted snapshot takes the early-exiting O(log n)
+  ;; binary search, then the O(1) predecessor check plus an O(log n) lower bound only after hitting
+  ;; an equal path with a preceding duplicate; every other snapshot takes the O(n) scan, because a
+  ;; binary search there would miss entries and could pick a later copy.
+  (def- find-node-idx-in ((nodes (vec VfsNode)) (sorted bool) (p str)) -> i64
+    (let ((n (len nodes)))
+      (if sorted
+        (let ((hit (bsearch-node-idx nodes p 0 (fx- n 1))))
+          (if (fx< hit 0) -1 (step-back-to-first nodes p hit)))
+        (find-node-idx-loop nodes p 0 n))))
+  ;; Index of the first entry at p in st, or -1 when the snapshot holds none.
+  (def- find-node-idx ((st VfsState) (p str)) -> i64
+    (find-node-idx-in (vfsstate-nodes st) (vfsstate-sorted st) p))
+  ;; First entry at p in nodes, or nil. Reads return this copy even when the path repeats.
+  (def- find-node-in ((nodes (vec VfsNode)) (sorted bool) (p str)) -> (? VfsNode)
+    (let ((idx (find-node-idx-in nodes sorted p)))
       (if (fx< idx 0) nil (at nodes idx))))
-  ;; O(log n) binary search + block-copy upsert into sorted node vector (zero cons cells, zero vec-set).
-  (def- upsert-node ((nodes (vec VfsNode)) (nd VfsNode)) -> (vec VfsNode)
+  ;; First entry at p in st, or nil.
+  (def- find-node ((st VfsState) (p str)) -> (? VfsNode)
+    (find-node-in (vfsstate-nodes st) (vfsstate-sorted st) p))
+  ;; True when nodes[i..] holds an entry at p after one was already seen, or two such entries.
+  (def- path-repeated-loop ((nodes (vec VfsNode)) (p str) (i i64) (n i64) (seen bool)) -> bool
+    (cond ((fx>= i n) nil)
+          ((not (equal (vfsnode-path (at nodes i)) p))
+           (path-repeated-loop nodes p (fx+ i 1) n seen))
+          (seen t)
+          (t (path-repeated-loop nodes p (fx+ i 1) n t))))
+  ;; True when more than one entry sits at p. Sorted snapshots answer in O(log n), since the copies
+  ;; sit together; the rest scan once and stop at the second copy.
+  (def- path-repeated-in? ((nodes (vec VfsNode)) (sorted bool) (p str)) -> bool
+    (let ((n (len nodes)))
+      (if sorted
+        (let ((pos (bsearch-lb nodes p 0 n)))
+          (and (fx< (fx+ pos 1) n) (equal (vfsnode-path (at nodes pos)) p)
+               (equal (vfsnode-path (at nodes (fx+ pos 1))) p)))
+        (path-repeated-loop nodes p 0 n nil))))
+  ;; True when st holds more than one entry at p. Every change treats a repeated source, destination
+  ;; parent, or parent as read-only, so a change cannot remove a protected entry, orphan files, or
+  ;; add another repeated path. Overwriting a file is the one exception for its own path, and it
+  ;; checks every copy before it leaves a single entry behind.
+  (def- path-repeated? ((st VfsState) (p str)) -> bool
+    (path-repeated-in? (vfsstate-nodes st) (vfsstate-sorted st) p))
+  ;; Walk the copies of p in nodes[i..n), keeping the first copy, the first read-only or non-file
+  ;; copy, and what the copies cost together.
+  (def- overwrite-scan-loop ((nodes (vec VfsNode)) (p str) (i i64) (n i64) (first (? VfsNode))
+                             (guarded (? VfsNode)) (cost i64)) -> (values (? VfsNode) i64)
+    (if (fx>= i n) (values (if (null guarded) first guarded) cost)
+      (let ((nd (at nodes i)))
+        (if (not (equal (vfsnode-path nd) p))
+          (overwrite-scan-loop nodes p (fx+ i 1) n first guarded cost)
+          (overwrite-scan-loop nodes p (fx+ i 1) n (if (null first) nd first)
+                               (if (and (null guarded)
+                                        (or (vfsnode-read-only nd)
+                                            (not (fx= (vfsnode-kind nd) (NODE-FILE)))))
+                                 nd guarded)
+                               (sat-add-nonneg cost (vfs-node-cost nd)))))))
+  ;; What an overwrite of p must respect and what it releases: the first read-only or non-file copy,
+  ;; else the first copy, else nil, paired with the cost of every copy. A protected copy that is not
+  ;; the first match still refuses the write, and the quota gets each old copy back exactly once.
+  ;; A sorted snapshot confines the walk to the copies themselves; an unsorted one scans in O(n).
+  (def- overwrite-scan ((st VfsState) (p str)) -> (values (? VfsNode) i64)
+    (let* ((nodes (vfsstate-nodes st)) (n (len nodes)))
+      (if (vfsstate-sorted st)
+        (overwrite-scan-loop nodes p (bsearch-lb nodes p 0 n) (bsearch-ub nodes p 0 n) nil nil 0)
+        (overwrite-scan-loop nodes p 0 n nil nil 0))))
+  ;; O(log n) binary search plus block copies into a sorted vector (zero cons cells, zero vec-set).
+  ;; The tail starts past the last copy, so the result holds one entry at the path and stays sorted.
+  (def- upsert-node-sorted ((nodes (vec VfsNode)) (nd VfsNode)) -> (vec VfsNode)
     (let* ((n (len nodes)) (p (vfsnode-path nd)) (pos (bsearch-lb nodes p 0 n))
-           (rep (and (fx< pos n) (equal (vfsnode-path (at nodes pos)) p)))
-           (tail-start (if rep (fx+ pos 1) pos))
+           (tail-start (bsearch-ub nodes p pos n))
            (head (if (fx= pos 0) (vec nd) (vec-push (vec-sub nodes 0 pos) nd))))
       (if (fx>= tail-start n) head (vec-append head (vec-sub nodes tail-start n)))))
-  ;; Remove node at known index idx via two block copies (zero cons cells, zero vec-set).
+  ;; Place nd once, before the first greater path or over its first old copy, and drop every other
+  ;; old copy of its path. An unsorted snapshot can hold an old copy after the insertion point, so
+  ;; the scan keeps checking paths after it has placed nd.
+  (def- upsert-node-loop ((nodes (vec VfsNode)) (nd VfsNode) (i i64) (n i64)
+                          (placed bool) (acc (list VfsNode))) -> (list VfsNode)
+    (if (fx>= i n) (if placed acc (cons nd acc))
+      (let* ((cur (at nodes i)) (c (str-cmp (vfsnode-path nd) (vfsnode-path cur))))
+        (cond ((fx= c 0)
+               (upsert-node-loop nodes nd (fx+ i 1) n t (if placed acc (cons nd acc))))
+              ((and (not placed) (fx< c 0))
+               (upsert-node-loop nodes nd (fx+ i 1) n t (cons cur (cons nd acc))))
+              (t (upsert-node-loop nodes nd (fx+ i 1) n placed (cons cur acc)))))))
+  ;; Insert or replace nd, leaving exactly one entry at its path in any snapshot order. Copying the
+  ;; vector costs O(n) either way; the sorted form finds the place in O(log n) and keeps the order,
+  ;; while the unsorted form makes one O(n) pass and leaves the rest of the snapshot as it found it.
+  (def- upsert-node ((nodes (vec VfsNode)) (sorted bool) (nd VfsNode)) -> (vec VfsNode)
+    (if sorted (upsert-node-sorted nodes nd)
+      (rev-list-to-node-vec (upsert-node-loop nodes nd 0 (len nodes) nil nil))))
+  ;; Remove node at known index idx via two block copies (zero cons cells, zero vec-set). Delete has
+  ;; already refused a repeated path, so the one index it found is the only entry there.
   (def- remove-node-at ((nodes (vec VfsNode)) (idx i64)) -> (vec VfsNode)
     (let ((n (len nodes)))
       (cond ((or (fx< idx 0) (fx>= idx n)) nodes)
             ((fx= idx 0) (vec-sub nodes 1 n))
             ((fx= (fx+ idx 1) n) (vec-sub nodes 0 idx))
             (t (vec-append (vec-sub nodes 0 idx) (vec-sub nodes (fx+ idx 1) n))))))
-  ;; True when any index other than skip-idx holds path p (handles duplicate hand-built VfsState).
-  (def- has-other-path-match? ((nodes (vec VfsNode)) (p str) (skip-idx i64) (i i64) (n i64)) -> bool
-    (cond ((fx>= i n) nil)
-          ((and (not (fx= i skip-idx)) (equal (vfsnode-path (at nodes i)) p)) t)
-          (t (has-other-path-match? nodes p skip-idx (fx+ i 1) n))))
-  ;; Fallback filter dropping every node with path p (exact parity on duplicate VfsState).
-  (def- remove-node-loop ((nodes (vec VfsNode)) (p str) (i i64) (n i64)
-                          (acc (list VfsNode))) -> (list VfsNode)
-    (cond ((fx>= i n) acc)
-          ((equal (vfsnode-path (at nodes i)) p) (remove-node-loop nodes p (fx+ i 1) n acc))
-          (t (remove-node-loop nodes p (fx+ i 1) n (cons (at nodes i) acc)))))
-  ;; Fast block-copy remove on unique paths; drops all matching entries on duplicate states.
-  (def- remove-node ((nodes (vec VfsNode)) (p str) (idx i64)) -> (vec VfsNode)
-    (let ((n (len nodes)))
-      (if (has-other-path-match? nodes p idx 0 n)
-        (rev-list-to-node-vec (remove-node-loop nodes p 0 n nil))
-        (remove-node-at nodes idx))))
   (def- has-children-loop ((nodes (vec VfsNode)) (dir str) (dn i64) (i i64) (n i64)) -> bool
     (cond ((fx>= i n) nil)
           ((starts-with-dir-slash? (vfsnode-path (at nodes i)) dir dn) t)
@@ -509,10 +652,16 @@
       (let ((nd (at nodes i)))
         (collect-scoped-nodes-loop nodes cap (fx+ i 1) n
           (if (fx= (cap-allows-checked? cap (vfsnode-path nd)) (VFS-OK)) (cons nd acc) acc)))))
+  ;; Keep only the nodes cap permits, in snapshot order, so error results never expose another app.
+  ;; This projection takes no policy and checks no fence, so a caller must check live authority first.
+  ;; The flag is canonicalized strictly from the scoped nodes of THIS state: a sorted input keeps true
+  ;; without a recheck (a subsequence of sorted nodes stays sorted), while any other input checks the
+  ;; scoped vector itself, so another app's excluded-node order never leaks into the flag.
   (def vfs-scoped-state ((st VfsState) (cap VfsCap)) -> VfsState
     (if (not (vfs-cap-valid? cap)) (vfs-redacted-empty)
-      (let ((nodes (vfsstate-nodes st)))
-        (make-state-sorted (rev-list-to-node-vec (collect-scoped-nodes-loop nodes cap 0 (len nodes) nil)) 0))))
+      (let* ((nodes (vfsstate-nodes st))
+             (scoped (rev-list-to-node-vec (collect-scoped-nodes-loop nodes cap 0 (len nodes) nil))))
+        (make-state-ordered scoped 0 (if (vfsstate-sorted st) t (vfs-nodes-sorted? scoped))))))
   (def vfs-scoped-tree-digest ((st VfsState) (cap VfsCap)) -> str
     (if (not (vfs-cap-valid? cap)) (cr/sha256-hex "invalid-cap")
       (vfsstate-tree-digest (vfs-scoped-state st cap))))
@@ -546,6 +695,7 @@
              ((s4 !strbuf) (strbuf-push-str! (strbuf-push-i64! s3 (vfsgrant-session-epoch g))
                                              (if (vfsgrant-active g) ",A1;" ",A0;"))))
         (serialize-grants-loop (cdr gs) s4))))
+  ;; Digest the cap, every fence, the epochs, the foreground app, the check result, and the grants.
   (def vfs-auth-digest ((auth-st VfsAuthPolicy) (cap VfsCap)) -> str
     (let* ((chk (cond ((not (vfs-cap-valid? cap)) (VFS-ERR-INVALID-CAP))
                       ((cap-auth-policy-ok? auth-st cap) (VFS-OK))
@@ -562,7 +712,10 @@
            ((s9 !strbuf) (strbuf-push-str! (strbuf-push-i64! s8 (vfscap-focus-epoch cap))
                                            (if (vfsauthpolicy-locked auth-st) "|L1|" "|L0|")))
            ((s10 !strbuf) (strbuf-push-str! s9 (if (vfsauthpolicy-revocation-pending auth-st) "P1|" "P0|")))
-           ((s11 !strbuf) (strbuf-push-byte! (strbuf-push-i64! s10 (vfsauthpolicy-session-epoch auth-st)) 124))
+           ((s10a !strbuf) (strbuf-push-str! s10 (if (vfsauthpolicy-storage-quarantined auth-st) "Q1|" "Q0|")))
+           ((s10b !strbuf) (strbuf-push-str! s10a (if (vfsauthpolicy-display-locked auth-st) "DL1|" "DL0|")))
+           ((s10c !strbuf) (strbuf-push-str! s10b (if (vfsauthpolicy-display-quarantined auth-st) "DQ1|" "DQ0|")))
+           ((s11 !strbuf) (strbuf-push-byte! (strbuf-push-i64! s10c (vfsauthpolicy-session-epoch auth-st)) 124))
            ((s12 !strbuf) (strbuf-push-byte! (strbuf-push-i64! s11 (vfsauthpolicy-focus-epoch auth-st)) 124))
            ((s13 !strbuf) (strbuf-push-byte! (push-lp! s12 (vfsauthpolicy-foreground-app auth-st)) 124))
            ((s14 !strbuf) (strbuf-push-byte! (strbuf-push-i64! s13 chk) 124)))
@@ -631,11 +784,13 @@
   ;; Constructors: empty VFS, canonical roots, app root provisioning, and sample fixture.
   (def vfs-empty () -> VfsState (make-state-sorted (vec (make-dir-node "/" nil 1000)) 1001))
   (def- seed-dir ((st VfsState) (p str) (ro bool)) -> VfsState
-    (let ((mt (vfsstate-next-mtime-ms st)))
-      (make-state-sorted (upsert-node (vfsstate-nodes st) (make-dir-node p ro mt)) (fx+ mt 1))))
+    (let* ((mt (vfsstate-next-mtime-ms st)) (sorted (vfsstate-sorted st))
+           (next (upsert-node (vfsstate-nodes st) sorted (make-dir-node p ro mt))))
+      (make-state-ordered next (fx+ mt 1) (if sorted t (vfs-nodes-sorted? next)))))
   (def- seed-file ((st VfsState) (p str) (ro bool) (content str)) -> VfsState
-    (let ((mt (vfsstate-next-mtime-ms st)))
-      (make-state-sorted (upsert-node (vfsstate-nodes st) (make-file-node p ro content mt)) (fx+ mt 1))))
+    (let* ((mt (vfsstate-next-mtime-ms st)) (sorted (vfsstate-sorted st))
+           (next (upsert-node (vfsstate-nodes st) sorted (make-file-node p ro content mt))))
+      (make-state-ordered next (fx+ mt 1) (if sorted t (vfs-nodes-sorted? next)))))
   (def vfs-init () -> VfsState
     (seed-dir (seed-dir (seed-dir (vfs-empty) (VFS-APPS-ROOT) t) (VFS-SHARED-ROOT) nil) (VFS-SYSTEM-ROOT) t))
   (def vfs-provision-app-root ((st VfsState) (app-id str)) -> VfsState
@@ -675,7 +830,7 @@
     (let ((chk (vfs-cap-auth-check auth-st cap dir-path)))
       (if (not (fx= chk (VFS-OK))) (res-err-scoped st auth-st cap chk)
         (let* ((nodes (vfsstate-nodes st)) (n (len nodes))
-               (idx (bsearch-node-idx nodes dir-path 0 (fx- n 1))))
+               (idx (find-node-idx st dir-path)))
           (cond ((fx< idx 0) (res-err-scoped st auth-st cap (VFS-ERR-NOT-FOUND)))
                 ((not (fx= (vfsnode-kind (at nodes idx)) (NODE-DIR)))
                  (res-err-scoped st auth-st cap (VFS-ERR-NOT-A-DIR)))
@@ -694,6 +849,8 @@
       (if (not (fx= chk (VFS-OK))) (res-err-scoped st auth-st cap chk)
         (let ((r (read-node-checked st path)))
           (if (vfsresult-ok r) r (res-err-scoped st auth-st cap (vfsresult-err-code r)))))))
+  ;; Write body after authorization. The overwrite scan judges every copy of the path at once, which
+  ;; is what makes a protected later copy refuse the write and releases the cost of each old copy.
   (def- write-body-checked ((st VfsState) (root-prefix str) (max-quota i64) (max-nodes i64)
                             (path str) (content str) (exclusive bool)) -> VfsResult
     (cond
@@ -701,40 +858,46 @@
       ((equal path "/") (res-err-empty (VFS-ERR-NOT-A-FILE)))
       ((fx> (len content) (VFS-MAX-FILE-BYTES)) (res-err-empty (VFS-ERR-QUOTA-EXCEEDED)))
       (t (let* ((parent-p (vfs-parent-path path)) (parent (find-node st parent-p))
-                (existing (find-node st path)))
-           (cond
-             ((and (null existing) (not (under-canon? root-prefix parent-p)))
-              (res-err-empty (VFS-ERR-CAP-DENIED)))
-             ((null parent) (res-err-empty (VFS-ERR-NOT-FOUND)))
-             ((not (fx= (vfsnode-kind parent) (NODE-DIR))) (res-err-empty (VFS-ERR-NOT-A-DIR)))
-             ((vfsnode-read-only parent) (res-err-empty (VFS-ERR-READ-ONLY)))
-             ((and exclusive (not (null existing))) (res-err-empty (VFS-ERR-ALREADY-EXISTS)))
-             ((and (not (null existing)) (not (fx= (vfsnode-kind existing) (NODE-FILE))))
-              (res-err-empty (VFS-ERR-NOT-A-FILE)))
-             ((and (not (null existing)) (vfsnode-read-only existing)) (res-err-empty (VFS-ERR-READ-ONLY)))
-             ((and (null existing) (fx>= (len (vfsstate-nodes st)) (VFS-MAX-NODES)))
-              (res-err-empty (VFS-ERR-NODE-LIMIT)))
-             (t (let* ((old-cost (if (null existing) 0 (vfs-node-cost existing)))
-                       (new-cost (raw-node-cost path (len content)))
-                       (non-inc? (and (not (null existing)) (fx<= new-cost old-cost)))
-                       (delta (if non-inc? 0 (fx- new-cost old-cost))))
-                  (if (and non-inc? (not (null existing)))
-                    (let* ((mt (vfsstate-next-mtime-ms st)) (nd (make-file-node path nil content mt)))
-                      (res-ok (make-state-sorted (upsert-node (vfsstate-nodes st) nd) (fx+ mt 1))
-                              nd (vec) content))
-                    (let ((nodes (vfsstate-nodes st)))
-                      (bind (cap-cnt cap-used glob-used)
-                        (cap-quota-stats-loop nodes root-prefix 0 (len nodes) 0 0 0)
-                        (cond
-                          ((and (null existing) (fx>= cap-cnt max-nodes))
-                           (res-err-empty (VFS-ERR-NODE-LIMIT)))
-                          ((and (not non-inc?)
-                                (or (fx> (sat-add-nonneg cap-used delta) max-quota)
-                                    (fx> (sat-add-nonneg glob-used delta) (VFS-MAX-GLOBAL-BYTES))))
-                           (res-err-empty (VFS-ERR-QUOTA-EXCEEDED)))
-                          (t (let* ((mt (vfsstate-next-mtime-ms st)) (nd (make-file-node path nil content mt)))
-                               (res-ok (make-state-sorted (upsert-node nodes nd) (fx+ mt 1))
-                                       nd (vec) content))))))))))))))
+                (sorted (vfsstate-sorted st)))
+           (bind (existing old-cost) (overwrite-scan st path)
+             (cond
+               ((and (null existing) (not (under-canon? root-prefix parent-p)))
+                (res-err-empty (VFS-ERR-CAP-DENIED)))
+               ((null parent) (res-err-empty (VFS-ERR-NOT-FOUND)))
+               ((not (fx= (vfsnode-kind parent) (NODE-DIR))) (res-err-empty (VFS-ERR-NOT-A-DIR)))
+               ((or (vfsnode-read-only parent) (path-repeated? st parent-p))
+                (res-err-empty (VFS-ERR-READ-ONLY)))
+               ((and exclusive (not (null existing))) (res-err-empty (VFS-ERR-ALREADY-EXISTS)))
+               ((and (not (null existing)) (not (fx= (vfsnode-kind existing) (NODE-FILE))))
+                (res-err-empty (VFS-ERR-NOT-A-FILE)))
+               ((and (not (null existing)) (vfsnode-read-only existing))
+                (res-err-empty (VFS-ERR-READ-ONLY)))
+               ((and (null existing) (fx>= (len (vfsstate-nodes st)) (VFS-MAX-NODES)))
+                (res-err-empty (VFS-ERR-NODE-LIMIT)))
+               (t (let* ((new-cost (raw-node-cost path (len content)))
+                         (non-inc? (and (not (null existing)) (fx<= new-cost old-cost)))
+                         (delta (if non-inc? 0 (fx- new-cost old-cost))))
+                    (if non-inc?
+                      (let* ((mt (vfsstate-next-mtime-ms st)) (nd (make-file-node path nil content mt))
+                             (next (upsert-node (vfsstate-nodes st) sorted nd)))
+                        (res-ok (make-state-ordered next (fx+ mt 1)
+                                                    (if sorted t (vfs-nodes-sorted? next)))
+                                nd (vec) content))
+                      (let ((nodes (vfsstate-nodes st)))
+                        (bind (cap-cnt cap-used glob-used)
+                          (cap-quota-stats-loop nodes root-prefix 0 (len nodes) 0 0 0)
+                          (cond
+                            ((and (null existing) (fx>= cap-cnt max-nodes))
+                             (res-err-empty (VFS-ERR-NODE-LIMIT)))
+                            ((or (fx> (sat-add-nonneg cap-used delta) max-quota)
+                                 (fx> (sat-add-nonneg glob-used delta) (VFS-MAX-GLOBAL-BYTES)))
+                             (res-err-empty (VFS-ERR-QUOTA-EXCEEDED)))
+                            (t (let* ((mt (vfsstate-next-mtime-ms st))
+                                      (nd (make-file-node path nil content mt))
+                                      (next (upsert-node nodes sorted nd)))
+                                 (res-ok (make-state-ordered next (fx+ mt 1)
+                                                             (if sorted t (vfs-nodes-sorted? next)))
+                                         nd (vec) content)))))))))))))))
   (def- write-impl ((st VfsState) (auth-st VfsAuthPolicy) (cap VfsCap)
                     (path str) (content str) (exclusive bool)) -> VfsResult
     (let ((chk (write-cap-check auth-st cap path)))
@@ -747,6 +910,8 @@
   (def vfs-write-exclusive ((st VfsState) (auth-st VfsAuthPolicy) (cap VfsCap)
                             (path str) (content str)) -> VfsResult
     (write-impl st auth-st cap path content t))
+  ;; Single-use consent takes the same fence as every other operation, and the check comes before
+  ;; the grant is looked at, so a quarantined service never burns the consent it refused.
   ;; Caller contract: brokers MUST commit the returned VfsAuthPolicy (grant consumption) before acting on a single-use result.
   (def vfs-shared-once-read ((st VfsState) (auth-st VfsAuthPolicy) (app-id str) (path str)) -> VfsOnceResult
     (cond
@@ -761,6 +926,7 @@
            (if (fx<= gid 0) (make-VfsOnceResult (res-err-empty (VFS-ERR-AUTH-DENIED)) auth-st 0)
              (make-VfsOnceResult (read-node-checked st path)
                                  (vfsauthpolicy-with-grants auth-st (cdr cr)) gid))))))
+  ;; The fence check precedes consumption here too, so a refused write leaves the grant live.
   ;; Caller contract: brokers MUST commit the returned VfsAuthPolicy (grant consumption) before acting on a single-use result.
   (def vfs-shared-once-write ((st VfsState) (auth-st VfsAuthPolicy) (app-id str) (path str) (content str)
                               (max-quota-bytes i64) (max-nodes i64)) -> VfsOnceResult
@@ -792,7 +958,8 @@
                ((not (under-canon? root parent-p)) (res-err-scoped st auth-st cap (VFS-ERR-CAP-DENIED)))
                ((null parent) (res-err-scoped st auth-st cap (VFS-ERR-NOT-FOUND)))
                ((not (fx= (vfsnode-kind parent) (NODE-DIR))) (res-err-scoped st auth-st cap (VFS-ERR-NOT-A-DIR)))
-               ((vfsnode-read-only parent) (res-err-scoped st auth-st cap (VFS-ERR-READ-ONLY)))
+               ((or (vfsnode-read-only parent) (path-repeated? st parent-p))
+                (res-err-scoped st auth-st cap (VFS-ERR-READ-ONLY)))
                ((fx>= (len (vfsstate-nodes st)) (VFS-MAX-NODES))
                 (res-err-scoped st auth-st cap (VFS-ERR-NODE-LIMIT)))
                (t (let ((nodes (vfsstate-nodes st)) (add-cost (raw-node-cost path 0)))
@@ -804,8 +971,11 @@
                         ((or (fx> (sat-add-nonneg cap-used add-cost) (vfscap-max-quota-bytes cap))
                              (fx> (sat-add-nonneg glob-used add-cost) (VFS-MAX-GLOBAL-BYTES)))
                          (res-err-scoped st auth-st cap (VFS-ERR-QUOTA-EXCEEDED)))
-                        (t (let* ((mt (vfsstate-next-mtime-ms st)) (nd (make-dir-node path nil mt)))
-                             (res-ok (make-state-sorted (upsert-node nodes nd) (fx+ mt 1))
+                        (t (let* ((mt (vfsstate-next-mtime-ms st)) (nd (make-dir-node path nil mt))
+                                  (sorted (vfsstate-sorted st))
+                                  (next (upsert-node nodes sorted nd)))
+                             (res-ok (make-state-ordered next (fx+ mt 1)
+                                                         (if sorted t (vfs-nodes-sorted? next)))
                                      nd (vec) "")))))))))))))
   (def vfs-delete ((st VfsState) (auth-st VfsAuthPolicy) (cap VfsCap) (path str)) -> VfsResult
     (let ((chk (write-cap-check auth-st cap path)))
@@ -813,27 +983,40 @@
         ((not (fx= chk (VFS-OK))) (res-err-scoped st auth-st cap chk))
         ((equal path "/") (res-err-scoped st auth-st cap (VFS-ERR-READ-ONLY)))
         ((equal path (vfscap-root-prefix cap)) (res-err-scoped st auth-st cap (VFS-ERR-CAP-DENIED)))
-        (t (let* ((nodes (vfsstate-nodes st)) (idx (bsearch-node-idx nodes path 0 (fx- (len nodes) 1))))
+        (t (let* ((nodes (vfsstate-nodes st)) (idx (find-node-idx st path))
+                  (parent-p (vfs-parent-path path)))
              (if (fx< idx 0) (res-err-scoped st auth-st cap (VFS-ERR-NOT-FOUND))
-               (let ((nd (at nodes idx)) (parent (find-node st (vfs-parent-path path))))
+               (let ((nd (at nodes idx)) (parent (find-node st parent-p)))
                  (cond
-                   ((or (vfsnode-read-only nd) (and (not (null parent)) (vfsnode-read-only parent)))
+                   ;; A repeated path or parent is read-only here, because deleting one copy would
+                   ;; leave the others, and deleting them all could remove a protected entry.
+                   ((or (vfsnode-read-only nd) (path-repeated? st path) (path-repeated? st parent-p)
+                        (and (not (null parent)) (vfsnode-read-only parent)))
                     (res-err-scoped st auth-st cap (VFS-ERR-READ-ONLY)))
                    ((and (fx= (vfsnode-kind nd) (NODE-DIR)) (dir-has-children? st path))
                     (res-err-scoped st auth-st cap (VFS-ERR-DIR-NOT-EMPTY)))
-                   (t (let ((mt (vfsstate-next-mtime-ms st)))
-                        (res-ok (make-state-sorted (remove-node nodes path idx) (fx+ mt 1))
+                   (t (let* ((mt (vfsstate-next-mtime-ms st))
+                            (next (remove-node-at nodes idx))
+                            (sorted (vfsstate-sorted st)))
+                        (res-ok (make-state-ordered next (fx+ mt 1)
+                                                    (if sorted t (vfs-nodes-sorted? next)))
                                 nd (vec) "")))))))))))
 
   ;; Atomic descendant-validated O(n log n + g) rename helpers and vfs-rename entrypoint.
-  ;; Single pass checking subtree RO, validating moved descendant paths, and accumulating byte delta.
-  (def- rename-scan-loop ((sorted (vec VfsNode)) (cap VfsCap) (src str) (sn i64) (dst str)
-                          (i i64) (n i64) (delta i64) (first-err i64)) -> (values i64 i64)
+  ;; Validation walks the snapshot in its own order, so path and read-only errors keep original
+  ;; precedence and untouched entries keep their exact positions. Repeated-descendant and
+  ;; destination-collision checks use the path-sorted view for O(log n) lookups. A read-only
+  ;; descendant still beats an earlier path error, while a repeated descendant joins the first-error
+  ;; chain after the path checks for that descendant.
+  (def- rename-scan-loop ((nodes (vec VfsNode)) (sorted-nodes (vec VfsNode)) (cap VfsCap)
+                          (src str) (sn i64) (dst str) (i i64) (n i64)
+                          (delta i64) (first-err i64)) -> (values i64 i64)
     (if (fx>= i n) (values first-err delta)
-      (let* ((nd (at sorted i)) (p (vfsnode-path nd)))
+      (let* ((nd (at nodes i)) (p (vfsnode-path nd)))
         (cond
           ((equal p src)
-           (rename-scan-loop sorted cap src sn dst (fx+ i 1) n (fx+ delta (fx- (len dst) sn)) first-err))
+           (rename-scan-loop nodes sorted-nodes cap src sn dst (fx+ i 1) n
+                             (fx+ delta (fx- (len dst) sn)) first-err))
           ((starts-with-dir-slash? p src sn)
            (if (vfsnode-read-only nd) (values (VFS-ERR-READ-ONLY) 0)
              (let* ((np (cat dst (sub p sn (len p))))
@@ -841,12 +1024,13 @@
                             (let ((chk (cap-allows-checked? cap np)))
                               (cond ((not (fx= chk (VFS-OK))) chk)
                                     ((path-is-system-canon? np) (VFS-ERR-READ-ONLY))
-                                    ((fx>= (bsearch-node-idx sorted np 0 (fx- n 1)) 0)
+                                    ((path-repeated-in? sorted-nodes t p) (VFS-ERR-READ-ONLY))
+                                    ((fx>= (bsearch-node-idx sorted-nodes np 0 (fx- n 1)) 0)
                                      (VFS-ERR-ALREADY-EXISTS))
                                     (t (VFS-OK)))))))
-               (rename-scan-loop sorted cap src sn dst (fx+ i 1) n
+               (rename-scan-loop nodes sorted-nodes cap src sn dst (fx+ i 1) n
                                  (fx+ delta (fx- (len dst) sn)) err1))))
-          (t (rename-scan-loop sorted cap src sn dst (fx+ i 1) n delta first-err))))))
+          (t (rename-scan-loop nodes sorted-nodes cap src sn dst (fx+ i 1) n delta first-err))))))
   (def- retag-node ((nd VfsNode) (np str) (mtime i64)) -> VfsNode
     (if (fx= (vfsnode-kind nd) (NODE-DIR))
       (make-dir-node np (vfsnode-read-only nd) mtime)
@@ -864,6 +1048,21 @@
            (rewrite-split-nodes nodes src sn dst mtime (fx- i 1) kept
                                 (cons (retag-node nd (cat dst (sub p sn (len p))) mtime) moved)))
           (t (rewrite-split-nodes nodes src sn dst mtime (fx- i 1) (cons nd kept) moved))))))
+  ;; Retag moved nodes in place over the snapshot's own order, so untouched entries keep their
+  ;; exact relative positions and every untouched app's scoped order, hash, and digest stay put.
+  (def- rewrite-retag-in-place-loop ((nodes (vec VfsNode)) (src str) (sn i64) (dst str)
+                                     (mtime i64) (i i64) (n i64) (acc (list VfsNode)))
+                                     -> (list VfsNode)
+    (if (fx>= i n) acc
+      (let* ((nd (at nodes i)) (p (vfsnode-path nd)))
+        (cond
+          ((equal p src)
+           (rewrite-retag-in-place-loop nodes src sn dst mtime (fx+ i 1) n
+                                          (cons (retag-node nd dst mtime) acc)))
+          ((starts-with-dir-slash? p src sn)
+           (rewrite-retag-in-place-loop nodes src sn dst mtime (fx+ i 1) n
+                                          (cons (retag-node nd (cat dst (sub p sn (len p))) mtime) acc)))
+          (t (rewrite-retag-in-place-loop nodes src sn dst mtime (fx+ i 1) n (cons nd acc)))))))
   (def vfs-rename ((st VfsState) (auth-st VfsAuthPolicy) (cap VfsCap)
                    (src-path str) (dst-path str)) -> VfsResult
     (let* ((cap-ok (vfs-cap-valid? cap))
@@ -886,8 +1085,9 @@
          (res-err-scoped-authed st cap auth-ok (VFS-ERR-INVALID-PATH)))
         (t (let* ((nodes (vfsstate-nodes st)) (n (len nodes)) (sn (len src-path))
                   (src-nd (find-node st src-path)) (dst-nd (find-node st dst-path))
-                  (src-par (find-node st (vfs-parent-path src-path)))
-                  (dst-par (find-node st (vfs-parent-path dst-path))))
+                  (src-par-p (vfs-parent-path src-path)) (dst-par-p (vfs-parent-path dst-path))
+                  (src-par (find-node st src-par-p))
+                  (dst-par (find-node st dst-par-p)))
              (cond
                ((null src-nd) (res-err-scoped-authed st cap auth-ok (VFS-ERR-NOT-FOUND)))
                ((not (null dst-nd)) (res-err-scoped-authed st cap auth-ok (VFS-ERR-ALREADY-EXISTS)))
@@ -895,9 +1095,17 @@
                ((not (fx= (vfsnode-kind dst-par) (NODE-DIR)))
                 (res-err-scoped-authed st cap auth-ok (VFS-ERR-NOT-A-DIR)))
                ((or (vfsnode-read-only src-nd) (and (not (null src-par)) (vfsnode-read-only src-par))
-                    (vfsnode-read-only dst-par))
+                    (vfsnode-read-only dst-par) (path-repeated? st src-path)
+                    (path-repeated? st src-par-p) (path-repeated? st dst-par-p))
                 (res-err-scoped-authed st cap auth-ok (VFS-ERR-READ-ONLY)))
-               (t (bind (dchk delta) (rename-scan-loop nodes cap src-path sn dst-path 0 n 0 (VFS-OK))
+               ;; Sort once for O(log n) repeated and collision lookups when the order proves
+               ;; nothing. A sorted snapshot keeps its fast sorted-split and sorted-merge rebuild
+               ;; in O(n); an unsorted one retags moved nodes in place, so untouched entries keep
+               ;; their exact order and the flag is recomputed from the result.
+               (t (let* ((is-sorted (vfsstate-sorted st))
+                         (sorted-nodes (if is-sorted nodes (sort-node-vec nodes -1))))
+                    (bind (dchk delta)
+                      (rename-scan-loop nodes sorted-nodes cap src-path sn dst-path 0 n 0 (VFS-OK))
                     (if (not (fx= dchk (VFS-OK))) (res-err-scoped-authed st cap auth-ok dchk)
                       (let ((quota-err
                               (if (fx<= delta 0) nil
@@ -907,9 +1115,17 @@
                                       (fx> (sat-add-nonneg glob-used delta) (VFS-MAX-GLOBAL-BYTES)))))))
                         (if quota-err
                           (res-err-scoped-authed st cap auth-ok (VFS-ERR-QUOTA-EXCEEDED))
-                          (let* ((mt (vfsstate-next-mtime-ms st))
-                                 (sp (rewrite-split-nodes nodes src-path sn dst-path mt (fx- n 1) nil nil))
-                                 (st1 (make-state-sorted
-                                        (list-to-node-vec (merge-two-lists (car sp) (cdr sp) -1 nil))
-                                        (fx+ mt 1))))
-                            (res-ok st1 (find-node st1 dst-path) (vec) ""))))))))))))))
+                          (let ((mt (vfsstate-next-mtime-ms st)))
+                            (if is-sorted
+                              (let* ((sp (rewrite-split-nodes sorted-nodes src-path sn dst-path mt
+                                                              (fx- n 1) nil nil))
+                                     (st1 (make-state-sorted
+                                            (list-to-node-vec (merge-two-lists (car sp) (cdr sp) -1 nil))
+                                            (fx+ mt 1))))
+                                (res-ok st1 (find-node st1 dst-path) (vec) ""))
+                              (let* ((next (rev-list-to-node-vec
+                                             (rewrite-retag-in-place-loop nodes src-path sn dst-path
+                                                                          mt 0 n nil)))
+                                     (st1 (make-state-ordered next (fx+ mt 1)
+                                                              (vfs-nodes-sorted? next))))
+                                (res-ok st1 (find-node st1 dst-path) (vec) "")))))))))))))))))
