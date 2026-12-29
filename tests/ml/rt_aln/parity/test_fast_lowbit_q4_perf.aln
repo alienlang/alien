@@ -329,7 +329,7 @@
       (check (f64< e (bound k s)) (cat label ": error " (f64->str e) " is above the bound " (f64->str (bound k s))))
       (if (on-leaves? w)
         (check (not (f64< e (f64* (f64* s 0.000000059) (f64 (if (fx< adds 127) adds 127))))) (cat label ": error " (f64->str e) " is below that of an f32 lane"))
-        (check (not (f64> e (f64* s 0.00000006))) (cat label ": the portable path rounds more than once"))))
+        (check (let ((b (f64* s 0.00000006))) (or (f64< e b) (f64= e b))) (cat label ": the portable path rounds more than once"))))
     (free-all! st (list a q y want))))
 
 ;; Two terms of 2 * FLT_MAX that cancel. The sum of absolute terms is beyond the bound's range, so a GEMM on the leaves gives

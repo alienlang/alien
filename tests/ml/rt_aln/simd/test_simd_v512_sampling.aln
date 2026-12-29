@@ -1469,7 +1469,7 @@
 
 ;; Prints a PASS line with the measured error, or stops if it is above the limit.
 (def- pass! ((label str) (err f64) (limit f64)) -> i64 !io
-  (must! (not (f64> err limit)) (cat label " error " (str err) " is above " (str limit)))
+  (must! (or (f64< err limit) (f64= err limit)) (cat label " error " (str err) " is above " (str limit)))
   (print (cat "[PASS] " label ": worst error " (str err) " (limit " (str limit) ")"))
   0)
 
