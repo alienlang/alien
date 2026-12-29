@@ -408,7 +408,9 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   since:** `pager-open` used to report no error, find only the keys below the old root (252 of 900 in the regression test)
   and write a checkpoint with that root. It now fails with `PG-ERR-CRC` and changes neither file. Databases that can be
   repaired from the WAL or the data pages still open, now also with the right height of the tree: after a bulk load into an
-  emptied table it could stay wrong for good, and batch updates and vacuum failed ([details](db.md#damaged-meta-pages-dbpager)).
+  emptied table it could stay wrong for good, and batch updates and vacuum failed. If a page of the tree can't be read
+  either, the open is refused as well. It used to write a wrong row count, and once the page could be read again, a bulk
+  load removed all rows of a table that counted as empty ([details](db.md#damaged-meta-pages-dbpager)).
 - **ML test drivers in Alien:** The ALDW stream, Hopper Batch 2 and embedding cache suites build their mock CUDA
   drivers, C ABI shims, host ABI callers and white-box probes from Alien and Typed Alien-S sources instead of C text. The
   stream suite also checks that a stream ends with a CUDA error when a batch can't be acquired.

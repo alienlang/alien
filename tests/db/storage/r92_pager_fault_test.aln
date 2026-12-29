@@ -685,16 +685,23 @@
     (and ok (r94-saw-io "fallback-stale" m3) (r94-saw-io "fallback-grow" m4))))
 
 ;; Case 19: every pread64 of an open whose newest meta slot is damaged while the older one names a root that was split
-;; since, fails with EIO or comes up short in turn. Such an open is refused without a fault (PG-ERR-CRC) and must stay
-;; refused with one (or PG-ERR-IO), with pager.db and pager.wal as they were: it never opens under the old root.
+;; since, fails with EIO or comes up short in turn. Such an open is refused without a fault (PG-ERR-CRC). With one, that
+;; error says that a read failed (PG-ERR-IO), before anything is written: pager.db and pager.wal are as they were. The same
+;; for a file whose older meta slot is damaged, with a log, and a leaf that is damaged and not in that log.
 (def- stale-root-reads ((self str) (root str)) -> bool (!io !fs !fs-ro !try !exec)
   (let* ((t (cat root "/t5")) ((s0 !i64-vec) (pg/pager-checkpoint (r96-put (pg/pager-open t 64 0) 0 200 0)))
          ((s1 !i64-vec) (pg/pager-checkpoint (r96-put s0 200 3000 0))) (newest (i64-vec-ref s1 25))
          (e (pg/pager-crash-close s1)) (f (r94-flip (cat t "/pager.db") (fx+ (fx* newest 4096) 200) 1))
          (n (cdr (r96-preads self t (cat root "/x5") "64")))
          (ok (r92-chk (cat "stale root: setup, " (str n) " reads") (and (fx= e 0) (fx= f 1) (fx>= n 4))))
-         (m (if ok (stale-root-points self t (r96-injs (r96-range 1 n nil) nil) 0) 1048576)))
-    (and ok (r94-saw-io "stale-root" m))))
+         (m (if ok (stale-root-points self t (r96-injs (r96-range 1 n nil) nil) 0) 1048576))
+         (u (cat root "/t7")) ((u0 !i64-vec) (pg/pager-checkpoint (r96-put (pg/pager-open u 64 0) 0 900 0))) (older (fx- 1 (i64-vec-ref u0 25)))
+         (e1 (pg/pager-crash-close (pg/pager-commit (r96-put u0 0 3 0)))) (last (fx- (fx/ (r92-size (cat u "/pager.db")) 4096) 1))
+         (f1 (r94-flip (cat u "/pager.db") (fx+ (fx* older 4096) 200) 1)) (f2 (r94-flip (cat u "/pager.db") (fx+ (fx* last 4096) 2000) 1))
+         (n1 (cdr (r96-preads self u (cat root "/x7") "64")))
+         (ok1 (r92-chk (cat "damaged leaf and a log: setup, " (str n1) " reads") (and (fx= e1 0) (fx= f1 1) (fx= f2 1) (fx> (r92-size (cat u "/pager.wal")) 0) (fx>= n1 8))))
+         (m1 (if ok1 (stale-root-points self u (r96-injs (r96-range 1 n1 nil) nil) 0) 1048576)))
+    (and ok ok1 (r94-saw-io "stale-root" m) (r94-saw-io "damaged-leaf" m1))))
 
 ;; Runs one child per injection of injs on t itself, which no open may change: the bitmask of their error codes, plus
 ;; 2^20 when one opened the file or a file changed.
@@ -705,7 +712,7 @@
            (r (sys-exec (list "/usr/bin/strace" "-f" "-qq" "-o" "/dev/null" "-e" (car injs) self "--r96-open" t "64") ""))
            (e (r94-child-code (cat (nth 1 r) (nth 2 r)) 0)) (same (and (equal b0 (file "/pager.db")) (equal w0 (file "/pager.wal"))))
            (ok (r92-chk (cat "stale root, " (car injs) ": child error " (str e) (if same "" ", a file changed"))
-                        (and same (or (fx= e (pg/PG-ERR-IO)) (fx= e (pg/PG-ERR-CRC)))))))
+                        (and same (fx= e (pg/PG-ERR-IO))))))
       (stale-root-points self t (cdr injs) (fxor mask (if ok (fxshl 1 e) 1048576))))))
 
 ;; Case 20: the same reads of an open whose older meta slot has the right root, but height 1 for a tree of height 2 (a bulk

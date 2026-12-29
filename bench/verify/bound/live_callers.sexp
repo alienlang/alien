@@ -66,6 +66,10 @@
       (and (fx= (bytes-u32-at s o) (PG-MAGIC)) (= (bytes-i64-at s (fx+ o 8)) (fx+ pid0 i)) _ (wb/layout-ok-p n w4) (wb/words-fix-p s o 7) _ (chunk-ok-p s pid0 (fx+ i 1) k)))
     (call "lib/db/pager_vacuum.aln" page-at
       (and (wb/page-valid-p s pid) (wb/layout-ok-p (bytes-i64-at s 24) (bytes-i64-at s 32))))
+    (call "lib/db/pager.aln" image-recs
+      (if (and img _ (wb/layout-ok-p n (bytes-i64-at b (fx+ p 32)))) _ _))
+    (call "lib/db/pager_wb.aln" live-pages
+      ((not (and (page-valid-p s pid) (layout-ok-p (bytes-i64-at s 24) (bytes-i64-at s 32)))) 0))
     (call "lib/db/pager_wb.aln" chain-rows
       (and (page-valid-p s pid) (layout-ok-p (bytes-i64-at s 24) (bytes-i64-at s 32))))))
 

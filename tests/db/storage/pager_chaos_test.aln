@@ -373,7 +373,7 @@
 
 ;; Every reader of a page checks the slot range for itself (wb/layout-ok-p). A CRC-valid first leaf whose slots end past
 ;; the page, or whose key count is above 252, must be refused by the sweep before a mapping, by a read through a mapping
-;; made while the page was sound (after other leaves warmed it up, so that it serves), by the vacuum walk and by the row recount after an unreadable meta slot.
+;; made while the page was sound (after other leaves warmed it up, so that it serves), by the vacuum walk and by an open after an unreadable meta slot.
 (def- layout-suite ((work str)) -> bool (!io !fs !fs-ro !try)
   (let* ((dir (lambda ((nm str)) -> str (cat work "/" nm))) (db-of (lambda ((nm str)) -> str (cat work "/" nm "/pager.db")))
          (made (and (fx= (make-db (funcall dir "s1") 3000) 0) (fx= (make-db (funcall dir "s2") 3000) 0) (fx= (make-db (funcall dir "s3") 3000) 0)))
@@ -385,8 +385,8 @@
          ((a0 !i64-vec) (pmm/pager-mmap-open (funcall dir "s1") 64 0)) (handle (i64-vec-ref a0 (pmm/pager-ix-mmap-handle))) (_a (pmm/pager-mmap-crash-close a0))
          ((v0 !i64-vec) (pv/pager-vacuum-stats (pg/pager-open (funcall dir "s1") 64 0)))
          (found (i64-vec-ref v0 (pg/pager-ix-found))) (why (i64-vec-ref v0 (pg/pager-ix-val))) (_v (pg/pager-crash-close v0))
-         ;; One more checkpoint, so that the older meta slot knows the present root too: with a root from before the first
-         ;; split the open is refused (pager_meta_test).
+         ;; One more checkpoint, so that the older meta slot knows the present root too: only the forged page is a reason to
+         ;; refuse the open. The rows of the other leaves would be written down as the count of the table.
          (again (pg/pager-close (pg/pager-open (funcall dir "s3") 64 0)))
          (_f (file-flip d3 (fx+ (fx* (newest-slot d3) 4096) 24) 1))
          ((r0 !i64-vec) (pg/pager-open (funcall dir "s3") 64 0)) (rows (i64-vec-ref r0 (pg/pager-ix-rows))) (rerr (err-of r0)) (_r (pg/pager-crash-close r0)))
@@ -394,7 +394,7 @@
          (chk "forged-layout-not-mapped" (fx= handle 0))
          (chk (cat "forged-layout-under-a-mapping-corrupt garbage=" (str garbage) " err=" (str merr)) (and (fx= garbage 0) (fx= merr (pg/PG-ERR-CORRUPT))))
          (chk "forged-layout-not-vacuumed" (and (fx= found 0) (fx= why (pv/PV-ERR-READ))))
-         (chk (cat "forged-key-count-not-recounted rows=" (str rows) " err=" (str rerr)) (and (fx= rerr 0) (fx= rows (fx- 3000 n))))
+         (chk (cat "forged-key-count-not-recounted rows=" (str rows) " err=" (str rerr)) (fx= rerr (pg/PG-ERR-CRC)))
          (forged-range-read work 0) (forged-range-read work 1) (forged-range-read work 2))))
 
 ;; ---------------------------------------------------------------------------
