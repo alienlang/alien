@@ -2016,7 +2016,7 @@
                          (cons 'err (cat "git read-tree failed for " head-sha ": " (s/trim (at r1 2)))))
                   (let ((r2 (sh/exec-in-dir root env
                               (list "git" "-c" "core.autocrlf=false" "-c" "core.eol=lf"
-                                    "-c" "core.attributesFile=/dev/null"
+                                    "-c" "core.attributesFile=/dev/null" "-c" "checkout.workers=16"
                                     "checkout-index" "--all" "--force" (cat "--prefix=" snap "/")) "")))
                     (progn
                       (sh/rm-rf tgit)

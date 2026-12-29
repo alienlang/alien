@@ -1734,7 +1734,7 @@
                               (print "[TRUST-DEFER] tools/lean/** / tools/xa_lean.aln extractor-source edit requires rebuilding candidate build/alien-lean (verified in linux-x64 and lean-verify CI)") nil)))
            (if (and (not need-docs) (not need-budget) (not need-gpu) (not eff-lean-ext)) (let ((_rm (sh/rm-rf td))) errs)
              (let* ((full-co (or need-docs eff-lean-ext))
-                    (rw (if full-co (clean-git-cmd env-pfx (list "-c" "core.sparseCheckout=false" "worktree" "add" "--detach" "--quiet" wt head-sha))
+                    (rw (if full-co (clean-git-cmd env-pfx (list "-c" "core.sparseCheckout=false" "-c" "checkout.workers=16" "worktree" "add" "--detach" "--quiet" wt head-sha))
                           (clean-git-cmd env-pfx (list "worktree" "add" "--detach" "--no-checkout" "--quiet" wt head-sha)))))
                (if (not (fx= (at rw 0) 0)) (let ((_rm (sh/rm-rf td)))
                    (cons (cat "failed to materialize detached worktree at " head-sha ": " (s/trim (at rw 2))) errs))
