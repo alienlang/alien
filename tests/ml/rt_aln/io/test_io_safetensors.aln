@@ -637,6 +637,14 @@
     (print "[PASS] full-width headers: 2^60 and 2^63-1 lengths and offsets rejected; no loadable id")
     (test-wide-sparse! e path)))
 
+;; Uncovered: rank 8 accepted; object as metadata value refused (direct parser).
+(def- test-uncovered! ((e Env)) -> bool (!io !ffi !dyn !fs !fs-ro !try)
+  (let ((r (io/parse-st-header "{\"w\":{\"dtype\":\"F32\",\"shape\":[1,1,1,1,1,1,1,1],\"data_offsets\":[0,4]}}" 4)))
+    (check! (eq (car r) 'ok) "rank 8 accepted"))
+  (let ((r (io/parse-st-header "{\"__metadata__\":{\"x\":{\"a\":1}},\"w\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[0,4]}}" 4)))
+    (check! (eq (car r) 'err) "object as metadata value refused"))
+  t)
+
 ;; Run the file tests in a private directory under /tmp, which the guard allows.
 (def- suite! ((dir str)) -> i64 (!io !ffi !dyn !fs !fs-ro)
   (let* ((cr (io/register-safetensors-context! (rt/verb-registry-new)))
@@ -644,6 +652,7 @@
          (fd0 (fd-count)))
     (check-eq! (length (rt/verb-names (env-reg e))) 14 "registered verbs")
     (test-round-trip! e)
+    (test-uncovered! e)
     (test-save-batches! e)
     (test-slices! e)
     (test-hostile! e)

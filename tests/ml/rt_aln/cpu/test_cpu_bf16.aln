@@ -307,6 +307,16 @@
       (check-attention full 0 35 37 11 nil)
       (check-attention causal 0 35 37 11 t))))
 
+;; Attention with zero query rows: ok + output shape (not a refusal).
+(def- test-attention-zero-query ((reg rt/VerbRegistry) (st rt/RtState)) -> i64 (!ffi !dyn)
+  (let* ((q0 (alloc st (rt/DT-BF16) (list 0 4))) (k (alloc st (rt/DT-BF16) (list 37 4))) (v (alloc st (rt/DT-BF16) (list 37 3)))
+         (res (rt/verb-dispatch reg st "CPU_BF16_ATTN" (list (handle q0) (handle k) (handle v)))))
+    (check-eq "zero query rows ok" 'ok (car res))
+    (let ((slot (cdr (rt/rt-tensor-get st (cdr res)))))
+      (check-eq "zero query rows output shape" (list 0 3) (rt/tensorslot-shape slot))
+      (check-eq "zero query rows numel" 0 (rt/tensorslot-numel slot)))
+    0))
+
 ;; Test empty keys, zero-width QK, and masked non-finite values in both K and V.
 (def- test-attention-boundaries ((reg rt/VerbRegistry) (st rt/RtState)) -> i64 (!ffi !dyn)
   (let* ((q (alloc st (rt/DT-BF16) (list 1 1))) (k (alloc st (rt/DT-BF16) (list 2 1)))
@@ -448,6 +458,7 @@
     (test-transpose reg st 0 7)
     (test-attention reg st)
     (test-attention-wide reg st)
+    (test-attention-zero-query reg st)
     (test-attention-boundaries reg st)
     (test-errors reg st)
     (test-output-overflow reg st)

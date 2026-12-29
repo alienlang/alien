@@ -412,6 +412,18 @@
     (expect-err "ERR_TOKENIZER_FORMAT" (cdr (tcall (tok/tokenizer-io-new) r st "TOK_LOAD_BPE" (list vp mp))))
     0))
 
+;; Uncovered: the same handle saved twice in one call writes both slots.
+(def- test-uncovered ((r rt/VerbRegistry) (st rt/RtState) (dir str)) -> i64 (!ffi !dyn !fs !fs-ro !try)
+  (let* ((path (sh/path-join dir "uncovered.ckpt"))
+         (h (str (rt/tensorslot-handle (cdr (rt/rt-tensor-alloc! st (rt/DT-F32) (list 1) nil))))))
+    (check "repeated handles save twice"
+           (= (value "repeated handles" (ck/run-checkpoint! st (bulk/make-iocommand "CKPT_SAVE" (list path "1" "0" "" h h)))) 2))
+    (progn
+      (value "verify repeated handles" (ck/run-checkpoint! st (bulk/make-iocommand "CKPT_VERIFY" (list path))))
+      (check "repeat tensor count is 2"
+        (= (length (get (value "repeated manifest" (ck/run-checkpoint! st (bulk/make-iocommand "CKPT_MANIFEST" (list path)))) "tensors")) 2))))
+  0)
+
 ;; One registry and one runtime for the complete isolated integration test.
 (def- suite ((dir str)) -> i64 (!ffi !dyn !fs !fs-ro !io !try)
   (let* ((r (tok/register-tokenizer-io-verbs! (ck/register-checkpoint-verbs! (bulk/register-bulk-io-verbs! (rt/verb-registry-new)))))
@@ -432,6 +444,7 @@
         (test-vocab-bounds r st dir)
         (test-ranked (test-bpe r st dir) r st dir)
         (test-rank-bounds r st dir)
+        (test-uncovered r st dir)
         (test-poisoned r st dir))
       (rt/rt-state-destroy! st))))
 

@@ -31,6 +31,10 @@
 (def- slot ((st rt/RtState) (h i64)) -> rt/TensorSlot !ffi
   (must (rt/rt-tensor-get st h)))
 
+;; Number of live tensor slots, for refusal-leak checks.
+(def- live-count ((st rt/RtState)) -> i64 !ffi
+  (ffi-read-i64-fx (rt/rtstate-raw st) 8))
+
 ;; Allocate a zero-initialized test tensor.
 (def- alloc ((st rt/RtState) (dt i64) (sh (list i64))) -> i64 !ffi
   (rt/tensorslot-handle (must (rt/rt-tensor-alloc! st dt sh nil))))
@@ -441,6 +445,61 @@
            (rejects (rt/verb-dispatch reg st "PAGED_ATTN_DECODE" args) "ERR_INVALID_ARG" "aliases"))
     (check-f st pool (list 3) (list 1.0 2.0 3.0) 0.0 "decode overlap does not write")))
 
+;; Refusals of gate/scatter/combine/SwiGLU with slot check (first state for OOB, second for the rest).
+(def- test-moe-refusals ((reg rt/VerbRegistry)) -> bool (!ffi !dyn)
+  (let* ((fst (rt/rt-state-new 1)) (x (ft fst (rt/DT-F64) (list 1 1) (list 0.0)))
+         (oob (it fst (list 1 1) (list 1))) (neg (it fst (list 1 1) (list -1))))
+    (check "OOB map entry fresh state"
+           (rejects (rt/verb-dispatch reg fst "MOE_SCATTER_TOKENS" (tokens (list x oob))) "ERR_INVALID_ARG" "permutation"))
+    (check "map entry -1 refused"
+           (rejects (rt/verb-dispatch reg fst "MOE_SCATTER_TOKENS" (tokens (list x neg))) "ERR_INVALID_ARG" "permutation"))
+    (rt/rt-state-destroy! fst))
+  (let* ((st (rt/rt-state-new 1))
+         (x (ft st (rt/DT-F64) (list 1 3) (list 0.0 0.0 0.0))))
+    (check "gate renorm=2 refused"
+           (rejects (rt/verb-dispatch reg st "MOE_TOPK_GATE" (list (str x) "1" "softmax" "2")) "ERR_INVALID_ARG" "gate"))
+    (let ((empty (alloc st (rt/DT-F64) (list 0 3))))
+      (check "gate k > E with 0 tokens refused"
+             (rejects (rt/verb-dispatch reg st "MOE_TOPK_GATE" (list (str empty) "4" "softmax" "0")) "ERR_SHAPE" "top-k")))
+    (let* ((x0 (alloc st (rt/DT-F64) (list 1 0)))
+           (m0 (alloc st (rt/DT-I32) (list 1 1)))
+           (slots (live-count st)))
+      (check "scatter D=0 refused"
+             (rejects (rt/verb-dispatch reg st "MOE_SCATTER_TOKENS" (tokens (list x0 m0))) "ERR_SHAPE" "expected"))
+      (check "slot count unchanged after D=0 refusal" (fx= (live-count st) slots)))
+    (let* ((slots (live-count st)))
+      (check "scatter slot check unknown handle"
+             (rejects (rt/verb-dispatch reg st "MOE_SCATTER_TOKENS" (list (str x) "999999")) "ERR_NOT_FOUND" "handle"))
+      (check "slot count unchanged after scatter refusal" (fx= (live-count st) slots)))
+    (let* ((sorted (alloc st (rt/DT-F64) (list 2 2))) (m (alloc st (rt/DT-I32) (list 1 2))) (w (alloc st (rt/DT-F64) (list 1 2)))
+           (off0 (it st (list 1) (list 0))))
+      (let* ((slots (live-count st)))
+        (check "combine slot check duplicate map"
+               (rejects (rt/verb-dispatch reg st "MOE_COMBINE_EXPERTS" (list (str sorted) (str m) (str w))) "ERR_INVALID_ARG" "map"))
+        (check "slot count unchanged after duplicate-map refusal" (fx= (live-count st) slots)))
+      (let* ((zs (alloc st (rt/DT-F64) (list 0 1))) (off (it st (list 3) (list 0 0 0)))
+             (m0 (alloc st (rt/DT-I32) (list 0 1))) (w0 (alloc st (rt/DT-F64) (list 0 1)))
+             (gu (alloc st (rt/DT-F64) (list 2 2 1))) (dn (alloc st (rt/DT-F64) (list 2 1 1)))
+             (out (rt/verb-dispatch reg st "MOE_SWIGLU_EXPERTS" (list (str zs) (str off) (str gu) (str dn) (str m0) (str w0)))))
+        (check "SwiGLU with 0 tokens succeeds with empty output"
+               (and (eq (car out) 'ok) (fx= (rt/tensorslot-numel (slot st (cdr out))) 0)))))
+    (let* ((s4 (ft st (rt/DT-F64) (list 4 1) (list 0.0 0.0 0.0 0.0)))
+           (m4 (it st (list 4 1) (list 0 1 2 3))) (w4 (alloc st (rt/DT-F64) (list 4 1)))
+           (off1 (it st (list 3) (list 1 2 4))) (off2 (it st (list 3) (list 0 2 4)))
+           (gu (alloc st (rt/DT-F64) (list 2 4 1))) (dn-good (alloc st (rt/DT-F64) (list 2 1 2))) (dn-bad (alloc st (rt/DT-F64) (list 1 1 2))))
+      (check "SwiGLU offsets (1 2 4) refused"
+             (rejects (rt/verb-dispatch reg st "MOE_SWIGLU_EXPERTS" (tokens (list s4 off1 gu dn-good m4 w4))) "ERR_INVALID_ARG" "offsets"))
+      (let ((off02 (it st (list 3) (list 0 2 3))))
+        (check "SwiGLU offsets (0 2 3) refused"
+               (rejects (rt/verb-dispatch reg st "MOE_SWIGLU_EXPERTS" (tokens (list s4 off02 gu dn-good m4 w4))) "ERR_INVALID_ARG" "offsets")))
+      (check "down shape (1 1 2) cross-checked"
+             (rejects (rt/verb-dispatch reg st "MOE_SWIGLU_EXPERTS" (tokens (list s4 off2 gu dn-bad m4 w4))) "ERR_SHAPE" "grouped"))
+      (let ((dn2 (alloc st (rt/DT-F64) (list 2 2 2))))
+        (check "down shape (2 2 2) cross-checked"
+               (rejects (rt/verb-dispatch reg st "MOE_SWIGLU_EXPERTS" (tokens (list s4 off2 gu dn2 m4 w4))) "ERR_SHAPE" "grouped"))))
+    (rt/rt-state-destroy! st))
+  t)
+
 ;; One invocation per shared error category and one per invalid recurrence shape.
 (def- test-errors ((reg rt/VerbRegistry) (st rt/RtState)) -> bool (!ffi !dyn)
   (let* ((i (it st (list 1 1) (list 0))) (x (ft st (rt/DT-F64) (list 1 1) (list 0.0)))
@@ -500,6 +559,7 @@
     (test-paged-bf16 reg st)
     (test-paged-overlap reg st)
     (test-errors reg st)
+    (test-moe-refusals reg)
     (rt/rt-state-destroy! st)
     (test-gate-rollback reg)
     (print "CPU MoE/SSM: all tests passed")
