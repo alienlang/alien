@@ -1047,6 +1047,17 @@
 (impl (g/CudaStreamsDriver Poison)
   (def cuda-streams-call! ((m Poison) (op sym) (a int) (b int) (c int)) -> (pair Poison g/DriverReply)
     (error "unexpected driver call in a refusal")))
+;; Drain syncs every user slot, including slot 15.
+(def- drain-slot-checks () -> i64
+  (let* ((full (fill (start) 1 16 'streams))
+         (h15 (g/stream-handle (session full) 15))
+         (r (g/stream-free! full 15)) (q (ok r))
+         (full2 (fill (start) 1 16 'streams))
+         (h15b (g/stream-handle (session full2) 15))
+         (closed (g/session-close! full2)))
+    (+ (ck "drain syncs last user slot" (and (equal (g/Outcome-code r) "") (member h15 (called r 'stream-sync))))
+      (ck "close destroys last user slot" (and (equal (g/Outcome-code closed) "") (member h15b (called closed 'stream-destroy)))))))
+
 ;; Gap rows: pre-call refusals reach no driver call.
 (def- gap-checks () -> i64
   (let* ((s0 (session (start)))
@@ -1069,7 +1080,7 @@
      (pointer-checks) (index-checks) (buffer-scale-checks)
      (fatal-checks '(3 4 46 201 214 700 702 709 710 714 715 716 717 718 719 803 810 911) 0)
      (recoverable-checks) (drain-checks) (external-checks) (pin-checks) (stuck-checks) (driver-contract-checks)
-     (close-capture-checks) (fork-cleanup-checks) (forgotten-fork-checks) (quarantine-checks) (stream-ownership-checks) (reference-checks) (tree-checks) (gap-checks)))
+     (close-capture-checks) (fork-cleanup-checks) (forgotten-fork-checks) (quarantine-checks) (stream-ownership-checks) (reference-checks) (tree-checks) (gap-checks) (drain-slot-checks)))
 
 ;; Emit the actual executed check count and fail via the test assertion itself.
 (def xa-cli-main () (!io !try)
