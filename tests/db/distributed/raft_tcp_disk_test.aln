@@ -3,10 +3,13 @@
 ;;;   build/alien --acr -O2 --lib-dir lib --file tests/db/distributed/raft_tcp_disk_test.aln --run main
 ;;; raft_tcp_disk_helpers says how the faults are made. One case, for syncs, needs strace, and says [SKIP] without it.
 ;;; Most cases drive one node with crafted peer requests, or play its two peers, so they don't depend on timing.
-;;; To run single cases: build with --out-elf <file>, then <file> --call main -- <case> <case>.
+;;; To run single cases: build with --out-elf <file>, then <file> --call main -- --case <case> (or <case> <case>).
 
 (import result :as res)
 (import acr_net :as net)
+(import sh :as sh)
+(import str :as s)
+(import testkit :as tk)
 (import db.storage :as stor)
 (import db.types :as dbt)
 (import db.acr_raft_tcp :as rtcp)
@@ -15,8 +18,8 @@
                                      status seen row-bytes put-rec recs ask ae ae-after fd-size-of doubled zeros
                                      ended-p end-of stopped-p refuses-p ends-under-p limit replace-by replace-tmp
                                      put-back term-of rows-p read-row long-wal frame meta-bytes leader-of put-once
-                                     put-any puts all-rows others three seen3 lin-read dec peer peers take-to
-                                     end-peers acked new-row leads replace-damaged run-case kill-left child-p finish))
+                                     put-any puts all-rows others three seen3 lin-read dec take-to
+                                     end-peers acked new-row leads replace-damaged kill-left child-p finish))
 
 ;; Ask for a vote as candidate 2 in term tm whose log ends with entry lidx of term 100: `yes`, `no` or `silent`.
 (def- ask-vote ((p i64) (tm i64) (lidx i64)) -> sym !io
@@ -330,10 +333,52 @@
              (let* ((n (start-with c 0 "" (list "--test-lose" what))) (ok (and (not (null n)) (stopped-p c 0 n (cat "the " what " has ended"))))) (chk (cat "the " what " ends: the node says so and stops") (or ok (let ((_ (kill9 n))) nil)))))))
     (and (f "listener") (f "ticker"))))
 
+;; Bind port p in the caller actor before spawning a peer loop so any bind race raises "tcp listen failed" for whole-case retry.
+(def- listen-peer ((p i64) (tries i64)) -> i64 (!io !actors)
+  (let ((l (net/acr-tcp-listen-opt p)))
+    (cond
+      ((not (null l)) (car l))
+      ((fx<= tries 0) (error "tcp listen failed"))
+      (t (progn (nap 2) (listen-peer p (fx- tries 1)))))))
+
+;; Serve one peer connection after the other on already-bound listener l, compatible with take-to and end-peers.
+(def- bound-peer-loop ((l i64) (times bool) (to (pid i64)) (upto i64)) -> bool (!io !actors)
+  (let* ((m (recv-timeout 0))
+         (u (if (null m) upto (cdr m))))
+    (if (and (not (null m)) (fx< u 0))
+      (progn (net/acr-tcp-close l) (send to -1) t)
+      (let ((h (net/acr-tcp-accept-opt l 50)))
+        (if (null h)
+          t
+          (let* ((_a (match (rtcp/raft-tcp-read-frame h 400)
+                       ((res/Ok (rtcp/RVReq tm _ _ _))
+                        (progn
+                          (if times (send to (fx/ (net/acr-monotonic-ns) 1000000)) t)
+                          (rtcp/raft-tcp-write-frame h (rtcp/RVResp tm t 1) 400)))
+                       ((res/Ok (rtcp/AEReq tm _ prev _ _ rnd es))
+                        (let ((last (fx+ prev (length es))))
+                          (if (fx< u 0)
+                            nil
+                            (rtcp/raft-tcp-write-frame h (rtcp/AEResp tm t (if (fx< last u) last u) 1 rnd) 400))))
+                       (_ nil))))
+            (net/acr-tcp-close h)))
+        (bound-peer-loop l times to u)))))
+
+;; Actor entry for a synchronously bound peer listener.
+(def- bound-peer ((l i64) (times bool) (to (pid i64))) -> bool (!io !actors)
+  (bound-peer-loop l times to -1))
+
+;; Bind both peer ports synchronously in the caller actor before spawning their peer loops.
+(def- bound-peers ((c Ctx) (times bool)) -> (list (pid i64)) (!io !actors)
+  (let ((l1 (listen-peer (at (ctx-ports c) 1) 25))
+        (l2 (listen-peer (at (ctx-ports c) 2) 25)))
+    (list (spawn bound-peer (list l1 times (self)))
+          (spawn bound-peer (list l2 times (self))))))
+
 ;; The first request of a leader to each peer is lost, before its sender could report. The peers don't campaign, so the
 ;; leader has to notice by itself: it sends another one, and commits in its first term.
 (def- case-lost-sender ((c Ctx)) -> bool (!io !fs !fs-ro !exec !try !actors)
-  (let* ((ps (peers c nil)) (n (start-with c 0 "" (list "--test-lose" "sender"))) (_t (take-to ps 1000000)) (_l (leads c)) (a (acked (at (ctx-ports c) 0) (new-row 1))) (tm (term-of (at (ctx-ports c) 0)))
+  (let* ((ps (bound-peers c nil)) (n (start-with c 0 "" (list "--test-lose" "sender"))) (_t (take-to ps 1000000)) (_l (leads c)) (a (acked (at (ctx-ports c) 0) (new-row 1))) (tm (term-of (at (ctx-ports c) 0)))
          (c1 (chk (cat "lost requests: the leader sends others and commits (" (str a) "), in term " (str tm)) (and (eq a 'done) (fx= tm 1)))) (_k (kill9 n)) (_e (end-peers ps)))
     c1))
 
@@ -524,7 +569,7 @@
 
 ;; A node that wins and can't write its log waits before it campaigns again, although both peers would elect it at once.
 (def- case-stand-back ((c Ctx)) -> bool (!io !fs !fs-ro !exec !try !actors)
-  (let* ((n (must-start c 0)) (a (ae (at (ctx-ports c) 0) 1000 0 0 (recs 1 3 "x"))) (_k (kill9 n)) (ps (peers c t)) (n0 (start-limited c 0 (str (fd-size-of (cat (node-dir c 0) "/raft_log.bin")))))
+  (let* ((n (must-start c 0)) (a (ae (at (ctx-ports c) 0) 1000 0 0 (recs 1 3 "x"))) (_k (kill9 n)) (ps (bound-peers c t)) (n0 (start-limited c 0 (str (fd-size-of (cat (node-dir c 0) "/raft_log.bin")))))
          (t1 (recv-timeout 10000)) (_2 (recv-timeout 10000)) (t3 (next-after (cdr t1) 10000)) (gap (fx- t3 (cdr t1)))
          (c1 (chk (cat "leader that can't write: it campaigns again after " (str gap) " ms, and not before 2 s") (and (eq a 'yes) (not (null n0)) (fx>= gap 1900) (fx< gap 5000)))) (_k0 (kill9 n0)) (_e (end-peers ps)))
     c1))
@@ -557,37 +602,472 @@
          (c7 (chk "a row WAL that is cut back is synced" (and (eq f 'yes) (eq g 'silent) (not (null n3)) (fx> (end-of n3 160) 0) (cut-then-sync-p (cat d "/trace"))))))
     (and c1 c2 c3 c4 c5 c6 c7)))
 
-;; Every case, in order.
-(def- cases ((base str)) -> (list bool) (!io !fs !fs-ro !exec !try !actors)
-  (let ((sh (lambda ((name str) (extra i64)) -> bool (run-case base (cat "short-" (str extra)) (lambda ((c Ctx)) -> bool (short-append c name extra))))))
-    (list (sh "short write" 10) (sh "short write of two entries" 90)
-                   (run-case base "log-sync" case-log-sync)
-                   (run-case base "meta-sync" (lambda ((c Ctx)) -> bool (meta-fault c "failed fdatasync of the metadata" "raft_meta.bin.tmp" "/dev/null" "fdatasync of raft_meta.bin.tmp failed")))
-                   (run-case base "meta-rename" (lambda ((c Ctx)) -> bool (meta-fault c "failed rename of the metadata" "raft_meta.bin" "" "rename to raft_meta.bin failed")))
-                   (run-case base "log-rename" case-log-rename) (run-case base "applied-index" case-applied-index) (run-case base "row-wal" case-row-wal)
-                   (run-case base "all-short" case-all-short) (run-case base "lost-row" case-lost-row) (run-case base "leader-sync" case-leader-sync)
-                   (run-case base "full-leader" case-full-leader) (run-case base "best-log-full" case-best-log-full)
-                   (run-case base "damaged" case-damaged) (run-case base "tails" case-tails) (run-case base "writes-all" case-writes-all) (run-case base "missing" case-missing) (run-case base "first-start" case-first-start)
-                   (run-case base "copy-leader" case-copy-leader)
-                   (run-case base "doubtful" case-doubtful) (run-case base "vote-kept" case-vote-kept) (run-case base "rows-ahead" case-rows-ahead)
-                   (run-case base "wal-cut" (lambda ((c Ctx)) -> bool (wal-end-lost c "row WAL without its last 10 bytes" "truncate -s -10 \"$1\"")))
-                   (run-case base "wal-zero" (lambda ((c Ctx)) -> bool (wal-end-lost c "row WAL with 60 zeros at the end" "n=$(stat -c %s \"$1\"); truncate -s -60 \"$1\"; truncate -s $n \"$1\"")))
-                   (run-case base "wal-short" (lambda ((c Ctx)) -> bool (wal-end-lost c "row WAL that ends after three rows" "truncate -s -350 \"$1\"")))
-                   (run-case base "snap" (lambda ((c Ctx)) -> bool (snap-case c "snapshot of another history" 2000 nil)))
-                   (run-case base "snap-same" (lambda ((c Ctx)) -> bool (snap-case c "snapshot of the same history" 100 nil)))
-                   (run-case base "snap-crash" (lambda ((c Ctx)) -> bool (snap-case c "snapshot of another history, cut short" 2000 t)))
-                   (run-case base "snap-same-crash" (lambda ((c Ctx)) -> bool (snap-case c "snapshot of the same history, cut short" 100 t)))
-                   (run-case base "snap-ckpt" (lambda ((c Ctx)) -> bool (snap-fault c "snapshot whose rows get no checkpoint" "wal.2.adbw" "the rows of a snapshot can't be checkpointed")))
-                   (run-case base "snap-fenced" (lambda ((c Ctx)) -> bool (snap-fault c "snapshot with a checkpoint of unknown outcome" "MANIFEST" "the checkpoint of a snapshot failed")))
-                   (run-case base "snap-meta" (lambda ((c Ctx)) -> bool (snap-fault c "snapshot without its metadata" "raft_meta.bin.tmp" "raft_meta.bin can't be written after a snapshot")))
-                   (run-case base "snap-refused" case-snap-refused) (run-case base "snap-checks" case-snap-checks) (run-case base "snap-vote" case-snap-vote) (run-case base "snap-kill" case-snap-kill) (run-case base "snap-file" case-snap-file) (run-case base "listener" case-listener) (run-case base "no-memory" case-no-memory) (run-case base "lost-helper" case-lost-helper) (run-case base "lost-sender" case-lost-sender) (run-case base "own-monitor" case-own-monitor) (run-case base "unknown-word" case-unknown-word) (run-case base "clean-[up]" case-clean-up) (run-case base "wal-any" case-wal-any) (run-case base "junk-entry" case-junk-entry) (run-case base "odd-delete" case-odd-delete) (run-case base "stand-back" case-stand-back)
-                   (if (strace-p) (run-case base "syncs" case-syncs) (progn (print "[SKIP] raft_tcp_disk_test, syncs that fail or are missing: strace not found or cannot trace") t)))))
+;; Case body function signature and streaming worker pool records.
+(type CaseFn (fn (Ctx) bool (!io !fs !fs-ro !exec !try !actors)))
+(type SlotRes (pair str bool))
+(type CaseDone (tuple str i64 str str))
+(type WorkerPid (pid (? str)))
+(type WorkerMsg (tuple sym WorkerPid CaseDone))
+(type CoordPid (pid WorkerMsg))
+(type ActiveMap (map WorkerPid str))
+(type LiveMap (map WorkerPid bool))
+(type NameSet (map str bool))
+
+;; Longest-running cases first so the 3-worker streaming pool starts the 12.4 s critical path immediately.
+(def- priority-cases () -> (list str)
+  (list "no-memory" "stand-back" "all-short" "lost-row" "full-leader" "own-monitor"
+        "leader-sync" "wal-any" "tails" "copy-leader" "best-log-full" "lost-sender"
+        "damaged" "syncs" "writes-all" "missing" "log-sync" "snap-checks" "snap-refused"))
+
+;; Resolve `/proc/self/exe` (falling back to `sys-argv`) so child jobs execute this exact binary.
+(def- self-exe () -> str (!io !fs-ro)
+  (let ((exe (sys-readlink "/proc/self/exe")))
+    (if (not (null exe))
+      exe
+      (let ((av (sys-argv)))
+        (if (or (null av) (equal (car av) "")) (error "no /proc/self/exe") (car av))))))
+
+;; Construct a helper Ctx record carrying the reserved cluster port triple.
+(def- make-guarded-ctx ((exe str) (dir str) (ports (vec i64))) -> Ctx
+  (get (map 0 (vec '__struct_raft_tcp_disk_helpers/ctx exe dir ports)) 0))
+
+;; Parse unsigned decimal integers out of s (for /proc/sys/net/ipv4/ip_local_port_range).
+(def- parse-uints ((s str) (i i64) (cur i64) (acc (list i64))) -> (list i64)
+  (if (fx>= i (len s))
+    (reverse (if (fx>= cur 0) (cons cur acc) acc))
+    (let ((b (at s i)))
+      (if (and (fx>= b 48) (fx<= b 57))
+        (parse-uints s (fx+ i 1) (fx+ (fx* (if (fx< cur 0) 0 cur) 10) (fx- b 48)) acc)
+        (parse-uints s (fx+ i 1) -1 (if (fx>= cur 0) (cons cur acc) acc))))))
+
+;; Read the kernel ephemeral port range so cluster node ports never collide with outgoing connect() source ports across node restarts.
+(def- non-ephemeral-window () -> (pair i64 i64) (!fs-ro !try)
+  (let* ((rd (xa-try (lambda () -> str (read-file "/proc/sys/net/ipv4/ip_local_port_range"))))
+         (ns (if (eq (at rd 0) 'ok) (parse-uints (at rd 1) 0 -1 nil) nil))
+         (eph (if (and (fx= (len ns) 2) (fx> (car ns) 0) (fx<= (car ns) (cadr ns)) (fx<= (cadr ns) 65535))
+                (cons (car ns) (cadr ns))
+                (cons 32768 60999))))
+    (cond
+      ((fx<= (fx+ (cdr eph) 400) 65531) (cons (fx+ (cdr eph) 1) 65531))
+      ((fx>= (fx- (car eph) 4) 10400) (cons 10000 (fx- (car eph) 4)))
+      (t (cons 10000 30000)))))
+
+;; Check that port p can bind a listener right now, closing the probe fd immediately.
+(def- port-free-p ((p i64)) -> bool !io
+  (let ((lp (net/acr-tcp-listen-opt p)))
+    (if (null lp) nil (progn (net/acr-tcp-close (car lp)) t))))
+
+;; Reserve an aligned 4-port block (keeping guard listener fd on base b open for the whole case so concurrent workers never touch b+1..b+3).
+(def- reserve-port-block ((lo i64) (nblocks i64) (idx i64) (tries i64)) -> (pair i64 (vec i64)) !io
+  (if (fx<= tries 0)
+    (error "tcp listen failed")
+    (let* ((b (fx+ lo (fx* 4 (fxmod idx nblocks))))
+           (g (net/acr-tcp-listen-opt b)))
+      (cond
+        ((null g) (reserve-port-block lo nblocks (fx+ idx 97) (fx- tries 1)))
+        ((and (port-free-p (fx+ b 1)) (port-free-p (fx+ b 2)) (port-free-p (fx+ b 3)))
+         (cons (car g) (vec (fx+ b 1) (fx+ b 2) (fx+ b 3))))
+        (t
+         (progn
+           (net/acr-tcp-close (car g))
+           (reserve-port-block lo nblocks (fx+ idx 97) (fx- tries 1))))))))
+
+;; Draw a random starting block index and reserve a kernel-guarded 3-port cluster triple outside the ephemeral range.
+(def- alloc-guarded-triple () -> (pair i64 (vec i64)) (!io !fs-ro !try)
+  (let* ((win (non-ephemeral-window))
+         (nblocks (fx/ (fx+ (fx- (cdr win) (car win)) 1) 4))
+         (rb (sys-random-bytes 4))
+         (seed (fx+ (fxshl (at rb 0) 16) (fx+ (fxshl (at rb 1) 8) (at rb 2)))))
+    (reserve-port-block (car win) (if (fx> nblocks 0) nblocks 1) seed nblocks)))
+
+;; Count non-empty lines in text (used to count recorded PIDs in dir/pids).
+(def- count-nonempty-lines ((lines (list str)) (acc i64)) -> i64
+  (cond
+    ((null lines) acc)
+    ((equal (car lines) "") (count-nonempty-lines (cdr lines) acc))
+    (t (count-nonempty-lines (cdr lines) (fx+ acc 1)))))
+
+;; Count how many distinct node stderr files (err.0..err.2) exist in dir.
+(def- count-node-errs ((dir str)) -> i64 !fs-ro
+  (fx+ (if (sh/exists-p (cat dir "/err.0")) 1 0)
+       (fx+ (if (sh/exists-p (cat dir "/err.1")) 1 0)
+            (if (sh/exists-p (cat dir "/err.2")) 1 0))))
+
+;; True iff error e is a "tcp listen failed" clash during initial startup before any node was started a second time.
+(def- initial-startup-clash-p ((dir str) (e str)) -> bool (!fs-ro !try)
+  (and (fx>= (string-find e "tcp listen failed" 0) 0)
+       (let ((npids (count-nonempty-lines (s/split-lines (sh/read-file-or (cat dir "/pids") "")) 0))
+             (nerrs (count-node-errs dir)))
+         (if (fx= nerrs 0) (fx= npids 0) (fx< npids (fx* 2 nerrs))))))
+
+;; Run one case in a private subdirectory while holding its kernel guard socket open across all node starts, restarts, and cleanup.
+(def- run-guarded-case ((base str) (name str) (f CaseFn))
+    -> bool (!io !fs !fs-ro !exec !try !actors)
+  (let* ((exe (self-exe))
+         (dir (cat base "/" name))
+         (_m (must-sh "mkdir -p \"$1\"" dir))
+         (r (res/from-try
+              (xa-try
+                (lambda () -> bool
+                  (let* ((blk (alloc-guarded-triple))
+                         (gfd (car blk))
+                         (tr (xa-try (lambda () -> bool (f (make-guarded-ctx exe dir (cdr blk))))))
+                         (_k (kill-left dir))
+                         (_cg (net/acr-tcp-close gfd)))
+                    (if (eq (at tr 0) 'ok) (at tr 1) (error (str (at tr 1)))))))))
+         (retryable (match r ((res/Ok _) nil) ((res/Err e) (initial-startup-clash-p dir e))))
+         (_k2 (kill-left dir))
+         (_rm (must-sh "chmod -R u+w \"$1\"; rm -rf -- \"$1\"" dir)))
+    (match r
+      ((res/Ok ok) ok)
+      ((res/Err e)
+       (if retryable
+         (progn (print-err (cat "[RETRY-CASE] " e)) (error (cat "[RETRY-CASE] " e)))
+         (chk (cat name " raised: " e) nil))))))
+
+;; Enumerate (when run-p is nil) or conditionally execute one named case, preflighting strace only when syncs runs.
+(def- case-slot ((run-p bool) (base str) (sel NameSet) (name str) (f CaseFn))
+    -> SlotRes (!io !fs !fs-ro !exec !try !actors)
+  (cons name
+        (cond
+          ((not (and run-p (has sel name))) t)
+          ((and (equal name "syncs") (not (strace-p)))
+           (progn (print "[SKIP] raft_tcp_disk_test, syncs that fail or are missing: strace not found or cannot trace") t))
+          (t (run-guarded-case base name f)))))
+
+;; Every case in suite definition order (single source of truth for case-name discovery and leaf --case execution).
+(def- cases ((run-p bool) (base str) (sel NameSet)) -> (list SlotRes) (!io !fs !fs-ro !exec !try !actors)
+  (list (case-slot run-p base sel "short-10" (lambda ((c Ctx)) -> bool (short-append c "short write" 10)))
+        (case-slot run-p base sel "short-90" (lambda ((c Ctx)) -> bool (short-append c "short write of two entries" 90)))
+        (case-slot run-p base sel "log-sync" case-log-sync)
+        (case-slot run-p base sel "meta-sync" (lambda ((c Ctx)) -> bool (meta-fault c "failed fdatasync of the metadata" "raft_meta.bin.tmp" "/dev/null" "fdatasync of raft_meta.bin.tmp failed")))
+        (case-slot run-p base sel "meta-rename" (lambda ((c Ctx)) -> bool (meta-fault c "failed rename of the metadata" "raft_meta.bin" "" "rename to raft_meta.bin failed")))
+        (case-slot run-p base sel "log-rename" case-log-rename)
+        (case-slot run-p base sel "applied-index" case-applied-index)
+        (case-slot run-p base sel "row-wal" case-row-wal)
+        (case-slot run-p base sel "all-short" case-all-short)
+        (case-slot run-p base sel "lost-row" case-lost-row)
+        (case-slot run-p base sel "leader-sync" case-leader-sync)
+        (case-slot run-p base sel "full-leader" case-full-leader)
+        (case-slot run-p base sel "best-log-full" case-best-log-full)
+        (case-slot run-p base sel "damaged" case-damaged)
+        (case-slot run-p base sel "tails" case-tails)
+        (case-slot run-p base sel "writes-all" case-writes-all)
+        (case-slot run-p base sel "missing" case-missing)
+        (case-slot run-p base sel "first-start" case-first-start)
+        (case-slot run-p base sel "copy-leader" case-copy-leader)
+        (case-slot run-p base sel "doubtful" case-doubtful)
+        (case-slot run-p base sel "vote-kept" case-vote-kept)
+        (case-slot run-p base sel "rows-ahead" case-rows-ahead)
+        (case-slot run-p base sel "wal-cut" (lambda ((c Ctx)) -> bool (wal-end-lost c "row WAL without its last 10 bytes" "truncate -s -10 \"$1\"")))
+        (case-slot run-p base sel "wal-zero" (lambda ((c Ctx)) -> bool (wal-end-lost c "row WAL with 60 zeros at the end" "n=$(stat -c %s \"$1\"); truncate -s -60 \"$1\"; truncate -s $n \"$1\"")))
+        (case-slot run-p base sel "wal-short" (lambda ((c Ctx)) -> bool (wal-end-lost c "row WAL that ends after three rows" "truncate -s -350 \"$1\"")))
+        (case-slot run-p base sel "snap" (lambda ((c Ctx)) -> bool (snap-case c "snapshot of another history" 2000 nil)))
+        (case-slot run-p base sel "snap-same" (lambda ((c Ctx)) -> bool (snap-case c "snapshot of the same history" 100 nil)))
+        (case-slot run-p base sel "snap-crash" (lambda ((c Ctx)) -> bool (snap-case c "snapshot of another history, cut short" 2000 t)))
+        (case-slot run-p base sel "snap-same-crash" (lambda ((c Ctx)) -> bool (snap-case c "snapshot of the same history, cut short" 100 t)))
+        (case-slot run-p base sel "snap-ckpt" (lambda ((c Ctx)) -> bool (snap-fault c "snapshot whose rows get no checkpoint" "wal.2.adbw" "the rows of a snapshot can't be checkpointed")))
+        (case-slot run-p base sel "snap-fenced" (lambda ((c Ctx)) -> bool (snap-fault c "snapshot with a checkpoint of unknown outcome" "MANIFEST" "the checkpoint of a snapshot failed")))
+        (case-slot run-p base sel "snap-meta" (lambda ((c Ctx)) -> bool (snap-fault c "snapshot without its metadata" "raft_meta.bin.tmp" "raft_meta.bin can't be written after a snapshot")))
+        (case-slot run-p base sel "snap-refused" case-snap-refused)
+        (case-slot run-p base sel "snap-checks" case-snap-checks)
+        (case-slot run-p base sel "snap-vote" case-snap-vote)
+        (case-slot run-p base sel "snap-kill" case-snap-kill)
+        (case-slot run-p base sel "snap-file" case-snap-file)
+        (case-slot run-p base sel "listener" case-listener)
+        (case-slot run-p base sel "no-memory" case-no-memory)
+        (case-slot run-p base sel "lost-helper" case-lost-helper)
+        (case-slot run-p base sel "lost-sender" case-lost-sender)
+        (case-slot run-p base sel "own-monitor" case-own-monitor)
+        (case-slot run-p base sel "unknown-word" case-unknown-word)
+        (case-slot run-p base sel "clean-[up]" case-clean-up)
+        (case-slot run-p base sel "wal-any" case-wal-any)
+        (case-slot run-p base sel "junk-entry" case-junk-entry)
+        (case-slot run-p base sel "odd-delete" case-odd-delete)
+        (case-slot run-p base sel "stand-back" case-stand-back)
+        (case-slot run-p base sel "syncs" case-syncs)))
+
+;; Build a membership set from a list of case names.
+(def- name-set ((xs (list str)) (acc NameSet)) -> NameSet
+  (if (null xs) acc (name-set (cdr xs) (put acc (car xs) t))))
+
+;; Extract the ordered list of case names from slot pairs.
+(def- slot-names ((xs (list SlotRes)) (acc (list str))) -> (list str)
+  (if (null xs) (reverse acc) (slot-names (cdr xs) (cons (car (car xs)) acc))))
+
+;; Extract the ordered list of boolean outcomes from slot pairs.
+(def- slot-oks ((xs (list SlotRes)) (acc (list bool))) -> (list bool)
+  (if (null xs) (reverse acc) (slot-oks (cdr xs) (cons (cdr (car xs)) acc))))
+
+;; Keep names from xs whose membership in s matches want.
+(def- filter-by-set ((xs (list str)) (s NameSet) (want bool) (acc (list str))) -> (list str)
+  (if (null xs)
+    (reverse acc)
+    (filter-by-set (cdr xs) s want (if (eq (has s (car xs)) want) (cons (car xs) acc) acc))))
+
+;; Order all known cases with priority long-poles first and every remaining case once.
+(def- schedule-cases ((all (list str)) (prio (list str))) -> (list str)
+  (let ((known (name-set all (map)))
+        (pset (name-set prio (map))))
+    (append (filter-by-set prio known t nil)
+            (filter-by-set all pset nil nil))))
+
+;; Parse `--case <name>` or positional `<name>` tokens, failing closed on unknown names or missing values.
+(def- parse-case-args ((args (list str)) (known NameSet) (acc NameSet)) -> NameSet !io
+  (cond
+    ((null args) acc)
+    ((equal (car args) "--case")
+     (if (or (null (cdr args)) (not (has known (cadr args))))
+       (tk/fail! (cat "raft_tcp_disk_test: unknown or missing --case argument: " (if (null (cdr args)) "<none>" (cadr args))))
+       (parse-case-args (cddr args) known (put acc (cadr args) t))))
+    ((not (has known (car args)))
+     (tk/fail! (cat "raft_tcp_disk_test: unknown case or option: " (car args))))
+    (t (parse-case-args (cdr args) known (put acc (car args) t)))))
+
+;; Foreground supervisor shell script with parent-death signal, 90 s timeout, and strict $TMPDIR tree cleanup on SIGTERM or EXIT.
+(def- worker-sh () -> str
+  (cat "set -eu\n"
+       "SCRIPT=\"$1\"; EXE=\"$2\"; CASE_NAME=\"$3\"\n"
+       "if [ -z \"${ALIEN_SUP_PD:-}\" ] && command -v setpriv >/dev/null 2>&1 && setpriv --pdeathsig TERM /bin/true 2>/dev/null; then\n"
+       "  export ALIEN_SUP_PD=1\n"
+       "  exec setpriv --pdeathsig TERM /bin/sh -c \"$SCRIPT\" sh \"$@\"\n"
+       "fi\n"
+       "WDIR=\"\"; CPID=\"\"; DEAD_PIDS=\"\"\n"
+       "collect_tree() {\n"
+       "  for _c in $(ps -o pid= --ppid \"$1\" 2>/dev/null || true); do collect_tree \"$_c\"; done\n"
+       "  DEAD_PIDS=\"$DEAD_PIDS $1\"\n"
+       "}\n"
+       "cleanup() {\n"
+       "  trap '' PIPE TERM INT HUP EXIT\n"
+       "  if [ -n \"$CPID\" ]; then collect_tree \"$CPID\"; fi\n"
+       "  if [ -n \"$WDIR\" ]; then\n"
+       "    for _pf in \"$WDIR\"/*/pids \"$WDIR\"/*/*/pids; do\n"
+       "      [ -f \"$_pf\" ] || continue\n"
+       "      DEAD_PIDS=\"$DEAD_PIDS $(cat \"$_pf\" 2>/dev/null || true)\"\n"
+       "    done\n"
+       "  fi\n"
+       "  for _p in $DEAD_PIDS; do kill -9 \"$_p\" 2>/dev/null || true; done\n"
+       "  for _p in $DEAD_PIDS; do\n"
+       "    _n=0; while kill -0 \"$_p\" 2>/dev/null && [ \"$_n\" -lt 50 ]; do sleep 0.01; _n=$((_n + 1)); done\n"
+       "  done\n"
+       "  if [ -n \"$WDIR\" ] && [ -d \"$WDIR\" ]; then\n"
+       "    chmod -R u+rwx -- \"$WDIR\" 2>/dev/null || true; rm -rf -- \"$WDIR\" 2>/dev/null || true\n"
+       "  fi\n"
+       "}\n"
+       "trap 'cleanup; exit 143' TERM INT HUP\n"
+       "trap 'cleanup' EXIT\n"
+       "WDIR=$(mktemp -d -t raft-worker.XXXXXXXX)\n"
+       "chmod 700 \"$WDIR\"\n"
+       "export TMPDIR=\"$WDIR\" ALIEN_RAFT_WORKER=1\n"
+       "if command -v timeout >/dev/null 2>&1; then\n"
+       "  timeout --foreground -k 2 90 \"$EXE\" --call main -- --case \"$CASE_NAME\" &\n"
+       "else\n"
+       "  \"$EXE\" --call main -- --case \"$CASE_NAME\" &\n"
+       "fi\n"
+       "CPID=$!\n"
+       "set +e\n"
+       "wait \"$CPID\"\n"
+       "exit $?\n"))
+
+;; True iff a failed child emitted zero check lines ([FAIL]/[PASS]/[SKIP]) and flagged an initial-startup clash.
+(def- retryable-child-p ((rc i64) (out str) (err str) (attempt i64) (max-tries i64)) -> bool
+  (and (not (fx= rc 0))
+       (fx< attempt max-tries)
+       (fx>= (string-find err "[RETRY-CASE]" 0) 0)
+       (fx< (string-find out "[FAIL]" 0) 0)
+       (fx< (string-find out "[PASS]" 0) 0)
+       (fx< (string-find out "[SKIP]" 0) 0)
+       (null (tk/fail-lines out))))
+
+;; Execute one isolated child process for case name, retrying only pre-check initial-bind clashes with a visible [RETRY] line.
+(def- run-child-case ((exe str) (name str) (attempt i64) (max-tries i64) (notes str)) -> CaseDone (!exec !try)
+  (let* ((sc (worker-sh))
+         (tr (xa-try (lambda () -> (tuple i64 str str)
+                       (sh/exec-cmd (list "/bin/sh" "-c" sc "sh" sc exe name) "")))))
+    (if (not (eq (at tr 0) 'ok))
+      (vec name 1 notes (str (at tr 1)))
+      (let* ((res (at tr 1))
+             (rc (at res 0))
+             (out (at res 1))
+             (err (at res 2)))
+        (if (retryable-child-p rc out err attempt max-tries)
+          (let ((note (cat notes "[RETRY] case " name ": initial bind clash on attempt " (str attempt) ", retrying\n")))
+            (run-child-case exe name (fx+ attempt 1) max-tries note))
+          (vec name rc (cat notes out) err))))))
+
+;; Worker OS-thread actor loop executing single-case child processes and streaming each completion immediately to parent.
+(def- case-worker-loop ((parent CoordPid) (exe str)) -> bool (!io !exec !actors !try)
+  (let ((msg (recv)))
+    (if (null msg)
+      t
+      (let ((done (run-child-case exe msg 1 4 "")))
+        (send parent (vec 'case-done (self) done))
+        (case-worker-loop parent exe)))))
+
+;; Spawn and monitor n bounded worker actors reporting to parent.
+(def- spawn-case-workers ((parent CoordPid) (exe str) (n i64) (acc (list WorkerPid)))
+    -> (list WorkerPid) (!io !exec !actors !try)
+  (if (fx<= n 0)
+    acc
+    (let ((wpid (spawn case-worker-loop (list parent exe))))
+      (monitor wpid)
+      (spawn-case-workers parent exe (fx- n 1) (cons wpid acc)))))
+
+;; Track all spawned worker PIDs whose DOWN monitor notices are still outstanding.
+(def- init-live-map ((pids (list WorkerPid)) (acc LiveMap)) -> LiveMap
+  (if (null pids) acc (init-live-map (cdr pids) (put acc (car pids) t))))
+
+;; Dispatch one initial case to each spawned worker, returning #(remaining-names pending-count active-map).
+(def- seed-workers ((pids (list WorkerPid)) (names (list str)) (pending i64) (active ActiveMap))
+    -> (tuple (list str) i64 ActiveMap) !actors
+  (if (or (null pids) (null names))
+    (vec names pending active)
+    (let ((wpid (car pids))
+          (name (car names)))
+      (send wpid name)
+      (seed-workers (cdr pids) (cdr names) (fx+ pending 1) (put active wpid name)))))
+
+;; Print non-banner check lines of a passing child's stdout.
+(def- print-body-lines ((lines (list str)) (banner str)) -> bool !io
+  (if (null lines)
+    t
+    (let ((ln (car lines)))
+      (if (or (equal ln "") (equal ln banner) (equal ln "0"))
+        (print-body-lines (cdr lines) banner)
+        (progn (print ln) (print-body-lines (cdr lines) banner))))))
+
+;; Check that a child exited 0, emitted at least one [PASS]/[SKIP] check and its pass banner, and produced zero failure lines.
+(def- child-ok-p ((rc i64) (out str) (err str) (banner str)) -> bool
+  (and (fx= rc 0)
+       (or (fx>= (string-find out "[PASS]" 0) 0)
+           (fx>= (string-find out "[SKIP]" 0) 0))
+       (fx< (string-find out "[FAIL]" 0) 0)
+       (fx< (string-find err "[FAIL]" 0) 0)
+       (null (tk/fail-lines (cat out "\n" err)))
+       (tk/has-output-line out banner)))
+
+;; Stream a completed child's output immediately upon completion (always naming the failing case and rc on failure).
+(def- forward-one ((name str) (r CaseDone) (banner str)) -> bool !io
+  (let* ((rc (at r 1))
+         (out (at r 2))
+         (err (at r 3))
+         (ok (child-ok-p rc out err banner))
+         (clean-out (s/rstrip-nl out))
+         (clean-err (s/rstrip-nl err)))
+    (if ok
+      (progn
+        (print-body-lines (s/split-lines out) banner)
+        (if (equal clean-err "") nil (print-err clean-err))
+        t)
+      (progn
+        (if (equal clean-out "") nil (print clean-out))
+        (if (equal clean-err "") nil (print-err clean-err))
+        (print (cat "[FAIL] case " name " failed (rc=" (str rc) ")"))
+        nil))))
+
+;; Report synthetic failures for any queued cases if all workers die unexpectedly.
+(def- fail-remaining ((names (list str)) (reason str) (banner str)) -> bool !io
+  (if (null names)
+    nil
+    (let ((_ (forward-one (car names) (vec (car names) 1 "" reason) banner)))
+      (fail-remaining (cdr names) reason banner))))
+
+;; Receive worker completions, stream each finished case immediately in completion order, and dispatch remaining cases.
+(def- coord-stream-loop ((rem (list str)) (pending i64) (active ActiveMap) (live LiveMap) (banner str) (ok bool))
+    -> bool (!io !actors)
+  (if (and (fx<= pending 0) (fx<= (map-len live) 0))
+    ok
+    (let ((ev (recv-match
+                ((vec 'case-done wpid done) :when (has live wpid) (vec 'done wpid done ""))
+                ((list 'down wpid reason) :when (has live wpid) (vec 'down wpid (vec "" 1 "" "") (str reason))))))
+      (if (eq (at ev 0) 'done)
+        (let* ((wpid (at ev 1))
+               (done (at ev 2))
+               (one-ok (forward-one (at done 0) done banner))
+               (active1 (if (has active wpid) (del active wpid) active)))
+          (if (null rem)
+            (progn
+              (send wpid nil)
+              (coord-stream-loop nil (fx- pending 1) active1 live banner (and ok one-ok)))
+            (let ((nxt (car rem)))
+              (send wpid nxt)
+              (coord-stream-loop (cdr rem) pending (put active1 wpid nxt) live banner (and ok one-ok)))))
+        (let* ((wpid (at ev 1))
+               (why (at ev 3))
+               (live1 (del live wpid)))
+          (if (not (has active wpid))
+            (coord-stream-loop rem pending active live1 banner ok)
+            (let* ((cname (get active wpid))
+                   (_f (forward-one cname (vec cname 1 "" (cat "worker crashed: " why)) banner))
+                   (active1 (del active wpid))
+                   (pending1 (fx- pending 1)))
+              (if (and (fx<= pending1 0) (pairp rem))
+                (let ((_r (fail-remaining rem (cat "worker crashed: " why) banner)))
+                  (coord-stream-loop nil 0 active1 live1 banner nil))
+                (coord-stream-loop rem pending1 active1 live1 banner nil)))))))))
+
+;; Watch a transient `build/alien --run` parent so single-PID SIGTERM on `build/alien` terminates this runner and cleans its build scratch dir.
+(def- start-runner-watch ((exe str)) -> (? (pair i64 str)) (!fs-ro !exec)
+  (let ((edir (sh/dirname exe))
+        (my-pid (or (sys-readlink "/proc/self") "")))
+    (if (or (equal my-pid "") (not (s/starts-with (sh/basename edir) "xa_cli_bin.")))
+      nil
+      (let* ((sc (cat "SPID=\"$1\"; EDIR=\"$2\"\n"
+                      "APID=$(sed 's/^.*) //' \"/proc/$SPID/stat\" 2>/dev/null | cut -d' ' -f2 || true)\n"
+                      "echo $$\n"
+                      "[ -n \"$APID\" ] && [ \"$APID\" -gt 1 ] || exit 0\n"
+                      "while kill -0 \"$SPID\" 2>/dev/null; do\n"
+                      "  if ! kill -0 \"$APID\" 2>/dev/null; then\n"
+                      "    kill -TERM \"$SPID\" 2>/dev/null || true\n"
+                      "    _n=0; while kill -0 \"$SPID\" 2>/dev/null && [ \"$_n\" -lt 50 ]; do sleep 0.02; _n=$((_n + 1)); done\n"
+                      "    sleep 0.1\n"
+                      "    rm -rf -- \"$EDIR\" 2>/dev/null || true\n"
+                      "    exit 0\n"
+                      "  fi\n"
+                      "  sleep 0.05\n"
+                      "done\n"))
+             (h (proc-spawn (list "/bin/sh" "-c" sc "sh" my-pid edir)))
+             (wpid (proc-read-line h)))
+        (if (or (null wpid) (equal wpid "")) nil (cons h wpid))))))
+
+;; Stop and reap the `build/alien --run` parent watcher on normal suite exit.
+(def- stop-runner-watch ((w (? (pair i64 str)))) -> bool (!exec !try)
+  (if (null w)
+    t
+    (let* ((_k (sys-exec (list "kill" "-9" (cdr w)) ""))
+           (_w (xa-try (lambda () -> i64 (proc-wait (car w))))))
+      t)))
+
+;; Stream scheduled cases across a bounded (max-w) pool of foreground process-isolated child workers.
+(def- run-streaming-pool ((scheduled (list str)) (max-w i64) (banner str)) -> bool (!io !fs !fs-ro !exec !try !actors)
+  (let* ((exe (self-exe))
+         (watch (start-runner-watch exe))
+         (nw (if (fx< max-w (len scheduled)) max-w (len scheduled)))
+         (pids (spawn-case-workers (self) exe nw nil))
+         (live0 (init-live-map pids (map)))
+         (seeded (seed-workers pids scheduled 0 (map)))
+         (ok (coord-stream-loop (at seeded 0) (at seeded 1) (at seeded 2) live0 banner t))
+         (_sw (stop-runner-watch watch)))
+    ok))
 
 ;; True when a child node wants a monitor of its own (case-own-monitor).
 (def- own-monitor-p ((xs (list str))) -> bool (cond ((null xs) nil) ((equal (car xs) "--own-monitor") t) (t (own-monitor-p (cdr xs)))))
 
-;; Entry point: a child node with --node-id, else the cases.
+;; Entry point: Raft node child with --node-id, leaf worker case when ALIEN_RAFT_WORKER=1, serial 1-worker pool for --case, else 3-wide streaming pool.
 (def main () -> i64 (!io !fs !fs-ro !exec !try !actors)
   (if (child-p)
     (let ((_ (if (own-monitor-p (cli-args)) (monitor (spawn (lambda () -> bool (let ((_ (recv-timeout 300))) t)) nil)) nil))) (rtcp/raft-tcp-node-main (cli-args)))
-    (let ((base (must-sh "mktemp -d -t raft-disk.XXXXXXXX" ""))) (finish base (cases base) "ALL RAFT DISK CASES PASSED" "raft_tcp_disk_test: a case failed"))))
+    (let* ((names (slot-names (cases nil "" (map)) nil))
+           (banner "ALL RAFT DISK CASES PASSED")
+           (fail-msg "raft_tcp_disk_test: a case failed")
+           (args (cli-args)))
+      (cond
+        ((null args)
+         (tk/finish! (run-streaming-pool (schedule-cases names (priority-cases)) 3 banner) banner fail-msg))
+        ((equal (sh/getenv "ALIEN_RAFT_WORKER") "1")
+         (let* ((sel (parse-case-args args (name-set names (map)) (map)))
+                (base (must-sh "mktemp -d -t raft-disk.XXXXXXXX" "")))
+           (finish base (slot-oks (cases t base sel) nil) banner fail-msg)))
+        (t
+         (let ((sel (parse-case-args args (name-set names (map)) (map))))
+           (tk/finish! (run-streaming-pool (filter-by-set names sel t nil) 1 banner) banner fail-msg)))))))
