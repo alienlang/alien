@@ -211,6 +211,77 @@
             nil))))))
 ;; State after the first block.
 (def- warm ((prog sc/Program)) -> sc/SchedState (sc/schedout-state (voice-block prog (start prog 48000) 0)))
+;; Integer tables read back as floats equal the published pitch.c lists.
+(def- ivec-ok ((got f64-vec) (want (list f64)) (i i64)) -> bool
+  (cond ((null want) (fx= i (f64-vec-len got)))
+        ((or (fx>= i (f64-vec-len got)) (not (f64= (f64-vec-ref got i) (car want)))) nil)
+        (t (ivec-ok got (cdr want) (fx+ i 1)))))
+;; Sub-harmonic multipliers and continuity thresholds live in rn_sh_m/rn_sh_t
+;; (pitch.c:422 second_check and pitch.c:484 5*k^2); the voice blocks never
+;; consult every entry, so a single-entry swap survives the network checks.
+(def- t-sh-tables ((st sc/SchedState)) -> bool
+  (and (ivec-ok (region st "rn_sh_m")
+                (list 3.0 2.0 3.0 2.0 5.0 2.0 3.0 2.0 3.0 2.0 5.0 2.0 3.0 2.0) 0)
+       (ivec-ok (region st "rn_sh_t")
+                (list 20.0 45.0 80.0 125.0 180.0 245.0 320.0 405.0 500.0 605.0 720.0 845.0 980.0 1125.0) 0)))
+;; A list of n zeros.
+(def- zeros ((n i64) (acc (list f64))) -> (list f64)
+  (if (fx<= n 0) acc (zeros (fx- n 1) (cons 0.0 acc))))
+;; Scale every sample, so a voice block can sit at a chosen energy.
+(def- scale-samples ((xs (list f64)) (sc1 f64)) -> (list f64)
+  (if (null xs) nil (cons (f64* sc1 (car xs)) (scale-samples (cdr xs) sc1))))
+;; Silence gate at E < 0.04. Unscaled k=0 isn't quiet at all, because the
+;; library works in FloatS16 and that block reaches E near 55960. Scaling
+;; k=0 by 0.0008 and 0.0009 puts real nonzero signals at E near 0.036 and
+;; 0.045, so the two rows bracket the threshold instead of just crossing it.
+;; State regions are read directly to avoid the one-block output lag.
+(def- t-silence-gate () -> bool
+  (let* ((prog (nrn/rnnoise-trace-program t))
+         (sz (sc/schedout-state (mono prog (start prog 48000) (zeros 480 nil) 480)))
+         (slo (sc/schedout-state (mono prog (start prog 48000) (scale-samples (voice 0 0 3 nil) 0.0008) 480)))
+         (shi (sc/schedout-state (mono prog (start prog 48000) (scale-samples (voice 0 0 3 nil) 0.0009) 480)))
+         (sv (sc/schedout-state (voice-block prog (start prog 48000) 1))))
+    (and (f64= (f64-vec-ref (region sz "rn_i") 2) 1.0)
+         (f64< 0.03 (f64-vec-ref (region slo "rn_f") 3))
+         (f64< (f64-vec-ref (region slo "rn_f") 3) 0.04)
+         (f64= (f64-vec-ref (region slo "rn_i") 2) 1.0)
+         (f64< 0.04 (f64-vec-ref (region shi "rn_f") 3))
+         (f64< (f64-vec-ref (region shi "rn_f") 3) 0.05)
+         (f64= (f64-vec-ref (region shi "rn_i") 2) 0.0)
+         (f64= (f64-vec-ref (region sv "rn_i") 2) 0.0))))
+;; Smoothed VAD follows 0.7 * prev + 0.3 * prob across two loud voice blocks
+;; (seed k=1, amplitude 0.17, so both VADs are nonzero and the 0.7 term matters).
+;; State regions are compared directly to avoid the one-block output lag:
+;; trace rn_f[1] is the raw VAD, w10c rn_f[2] the smoothed VAD.
+(def- t-smoothing () -> bool
+  (let* ((pt (nrn/rnnoise-trace-program t)) (pw (nrn/w10c-neural-voice-program t))
+         (in0 (voice 1 0 4 nil)) (in1 (voice 1 0 4 nil))
+         (st0 (sc/schedout-state (mono pt (start pt 48000) in0 480)))
+         (sw0 (sc/schedout-state (mono pw (start pw 48000) in0 480)))
+         (vad0 (f64-vec-ref (region st0 "rn_f") 1))
+         (sm0 (f64-vec-ref (region sw0 "rn_f") 2))
+         (st1 (sc/schedout-state (mono pt st0 in1 480)))
+         (sw1 (sc/schedout-state (mono pw sw0 in1 480)))
+         (vad1 (f64-vec-ref (region st1 "rn_f") 1))
+         (sm1 (f64-vec-ref (region sw1 "rn_f") 2)))
+    (and (near-abs sm0 (f64* 0.3 vad0) 0.00001)
+         (near-abs sm1 (f64+ (f64* 0.7 sm0) (f64* 0.3 vad1)) 0.00001))))
+;; Trace slots 88/89/90 repeat memid, last_period and E from library state,
+;; which the network checks never read back from the trace. Two active
+;; blocks matter here, because after one block memid is 1 and a fixed 1.0
+;; or the unpack guard rn_i[0] would look just as right.
+(def- t-trace-idx () -> bool
+  (let* ((prog (nrn/rnnoise-trace-program t))
+         (st1 (sc/schedout-state (voice-block prog (start prog 48000) 1)))
+         (st2 (sc/schedout-state (voice-block prog st1 2)))
+         (tr (region st2 "rn_tr")))
+    (and (f64= (f64-vec-ref (region st1 "rn_i") 2) 0.0)
+         (f64= (f64-vec-ref (region st2 "rn_i") 2) 0.0)
+         (f64= (f64-vec-ref (region st1 "rn_tr") 88) 1.0)
+         (f64= (f64-vec-ref tr 88) 2.0)
+         (f64= (f64-vec-ref tr 88) (f64-vec-ref (region st2 "rn_i") 1))
+         (f64= (f64-vec-ref tr 89) (f64-vec-ref (region st2 "rn_i") 3))
+         (near-abs (f64-vec-ref tr 90) (f64-vec-ref (region st2 "rn_f") 3) 0.0000001))))
 (def- t-run ((fused bool) (n i64) (dct f64-vec)) -> bool
   (let ((prog (nrn/rnnoise-trace-program fused))) (run prog (start prog 48000) (region (warm prog) "rn_w") dct 0 n (blank-mem) (f64-vec-make 484 0.0) 0)))
 ;; Entry point: 0 when every group passes.
@@ -220,4 +291,5 @@
       (list (and (dct22-table-ok (region st "rn_dct22") dct 0)
                  (fx= (weights-ok (rnw/rnnoise-packed-weights-vals) (region st "rn_w") 0) 87508) (slices-ok (rnw/RNNOISE-TENSOR-SLICES) 0) (fx= (digest (rnw/rnnoise-packed-weights-vals) 2166136261) 632639788))
             (bands-ok (edges) 0 0 (region st "rn_eb_b") (region st "rn_eb_w")) (t-run t 9 dct) (t-run nil 4 dct)
-            (and (t-band-energy t) (t-band-energy nil))) 1)))
+            (and (t-band-energy t) (t-band-energy nil))
+            (t-sh-tables st) (t-silence-gate) (t-smoothing) (t-trace-idx)) 1)))
