@@ -1,0 +1,102 @@
+;;; tests/web/fuzz/fuzz_proto_huff_gzip.aln -- fuzz_proto_huff_gzip helper for fuzz_proto_huff_test.
+
+(module fuzz_proto_huff_gzip
+  (export test-gzip-ae test-gzip-breach test-gzip-semantics)
+  (import result :as res)
+  (import deflate :as deflate)
+  (import web.types :as wt)
+  (import web.mw :as mw)
+  (import fuzz_proto_huff_core :only (chk rep-str find-hdr mkreq env0))
+
+
+  ;; Compressible text body (>= 256 B) used by the gzip negotiation fuzz.
+  (def- gz-body () -> str
+    (rep-str "hello-world-repeated-repeated-repeated-payload-" 12 (strbuf-new 600)))
+
+  ;; Run mw-gzip(1) over a text handler with extra response headers and the given request headers/env.
+  (def- gz-run ((req-hs (list (pair str str))) (resp-hs (list (pair str str))) (env wt/ReqEnv)) -> wt/WebResp
+    (let ((h (lambda ((req wt/WebReq) (e wt/ReqEnv)) -> wt/WebResp
+               (wt/make-webresp 200 (cons (cons "content-type" "text/plain") resp-hs) nil (wt/RespBytes (gz-body)) nil))))
+      (funcall (funcall (mw/mw-gzip 1) h) (mkreq "GET" req-hs) env)))
+
+  ;; True iff the response was gzip-encoded AND decompresses back to the exact original body.
+  (def- gz-applied-p ((r wt/WebResp)) -> bool
+    (and (equal (find-hdr (wt/webresp-headers r) "content-encoding") "gzip")
+         (match (wt/webresp-body r)
+           ((wt/RespBytes b) (match (deflate/gzip-decompress b) ((res/Ok d) (equal d (gz-body))) ((res/Err _) nil)))
+           (_ nil))))
+
+  ;; Check every (Accept-Encoding, expected-gzip) pair in the RFC 9110 qvalue corpus.
+  (def- ae-corpus-loop ((cases (list (pair str bool)))) -> bool
+    (if (null cases)
+      t
+      (let* ((ae (car (car cases)))
+             (want (cdr (car cases)))
+             (got (gz-applied-p (gz-run (list (cons "accept-encoding" ae)) nil (env0)))))
+        (and (chk (cat "gzip-ae[" ae "]") (equal got want))
+             (ae-corpus-loop (cdr cases))))))
+
+  ;; Accept-Encoding qvalue corpus (RFC 9110 Section 12.4.2 / 12.5.3): q=0 in any spelling or a malformed weight never compresses.
+  (def test-gzip-ae () -> bool
+    (ae-corpus-loop
+      (list (cons "gzip" t) (cons "GZIP" t) (cons "gzip;q=1" t) (cons "gzip;q=1.000" t) (cons "gzip;q=0.001" t)
+            (cons "gzip; q=0.5" t) (cons " gzip ; q=0.5 " t) (cons "br, gzip" t) (cons "deflate, gzip;q=1.0" t)
+            (cons "gzip;Q=0.5" t) (cons "gzip;q=1." t)
+            (cons "gzip;q=0" nil) (cons "GZIP; q=0.000" nil) (cons "gzip;q=0." nil) (cons "gzip;Q=0" nil)
+            (cons "gzip;q=0.0" nil) (cons "br, gzip;q=0" nil) (cons "x-gzip" nil) (cons "identity" nil) (cons "*" nil)
+            (cons "" nil) (cons "gzip;q=-1" nil) (cons "gzip;q=0.0000" nil) (cons "gzip;q=1.5" nil) (cons "gzip;q=2" nil)
+            (cons "gzip;q=abc" nil) (cons "gzip;q=" nil) (cons "gzip;q" nil) (cons "gzip;level=9;q=0" nil)
+            (cons "gzip;q=0;x=1" nil) (cons "gzip;q=0, gzip" nil) (cons "gzip, gzip;q=0" nil) (cons "gzipx" nil)
+            (cons "gzip;q=99999999999999999999" nil) (cons "gzip;q= 0.5" nil) (cons "gzip;q=.5" nil))))
+
+  ;; BREACH guard matrix: any credential/secret-bearing request or response is never compressed.
+  (def test-gzip-breach () -> bool
+    (let* ((ae (cons "accept-encoding" "gzip"))
+           (pub (gz-run (list ae) nil (env0)))
+           (pre (gz-run (list ae) (list (cons "Content-Encoding" "br")) (env0)))
+           (r204 (funcall (funcall (mw/mw-gzip 1)
+                            (lambda ((req wt/WebReq) (e wt/ReqEnv)) -> wt/WebResp
+                              (wt/make-webresp 204 (list (cons "content-type" "text/plain")) nil (wt/RespBytes (gz-body)) nil)))
+                   (mkreq "GET" (list ae)) (env0)))
+           (small (funcall (funcall (mw/mw-gzip 100000)
+                             (lambda ((req wt/WebReq) (e wt/ReqEnv)) -> wt/WebResp (wt/resp-text 200 (gz-body))))
+                    (mkreq "GET" (list ae)) (env0)))
+           (peer (funcall (funcall (mw/mw-gzip 1)
+                            (lambda ((req wt/WebReq) (e wt/ReqEnv)) -> wt/WebResp (wt/resp-text 200 (gz-body))))
+                   (wt/make-webreq (wt/ProtoH1) "GET" "/" "" "" (list ae) #() (wt/ReqEmpty) "" "CERT" 0 "") (env0))))
+      (and (chk "gzip-public-compressed-roundtrip" (gz-applied-p pub))
+           (chk "gzip-public-vary" (equal (find-hdr (wt/webresp-headers pub) "vary") "Accept-Encoding"))
+           (chk "breach-cookie-req" (not (gz-applied-p (gz-run (list ae (cons "Cookie" "a=1")) nil (env0)))))
+           (chk "breach-authorization-req" (not (gz-applied-p (gz-run (list ae (cons "AUTHORIZATION" "x")) nil (env0)))))
+           (chk "breach-proxy-auth-req" (not (gz-applied-p (gz-run (list ae (cons "proxy-authorization" "x")) nil (env0)))))
+           (chk "breach-env-authenticated" (not (gz-applied-p (gz-run (list ae) nil (wt/make-reqenv 1 1 "" t "" "")))))
+           (chk "breach-env-principal" (not (gz-applied-p (gz-run (list ae) nil (wt/make-reqenv 1 1 "" nil "bob" "")))))
+           (chk "breach-peer-cert" (not (equal (find-hdr (wt/webresp-headers peer) "content-encoding") "gzip")))
+           (chk "breach-set-cookie-resp" (not (gz-applied-p (gz-run (list ae) (list (cons "Set-Cookie" "a=1")) (env0)))))
+           (chk "breach-www-auth-resp" (not (gz-applied-p (gz-run (list ae) (list (cons "WWW-Authenticate" "x")) (env0)))))
+           (chk "breach-csrf-resp" (not (gz-applied-p (gz-run (list ae) (list (cons "X-CSRF-Token" "x")) (env0)))))
+           (chk "breach-grant-resp" (not (gz-applied-p (gz-run (list ae) (list (cons "x-aw-grant" "x")) (env0)))))
+           (chk "gzip-preencoded-untouched" (equal (find-hdr (wt/webresp-headers pre) "content-encoding") "br"))
+           (chk "gzip-204-untouched" (null (find-hdr (wt/webresp-headers r204) "content-encoding")))
+           (chk "gzip-below-min-untouched" (and (null (find-hdr (wt/webresp-headers small) "content-encoding"))
+                                                (null (find-hdr (wt/webresp-headers small) "vary")))))))
+
+  ;; Representation semantics: partial responses are never compressed and strong ETags are weakened on the gzip variant.
+  (def test-gzip-semantics () -> bool
+    (let* ((ae (cons "accept-encoding" "gzip"))
+           (run-st (lambda ((st i64) (hs (list (pair str str)))) -> wt/WebResp
+                     (funcall (funcall (mw/mw-gzip 1)
+                                (lambda ((req wt/WebReq) (e wt/ReqEnv)) -> wt/WebResp
+                                  (wt/make-webresp st (cons (cons "content-type" "text/plain") hs) nil (wt/RespBytes (gz-body)) nil)))
+                       (mkreq "GET" (list ae)) (env0))))
+           (strong (gz-run (list ae) (list (cons "ETag" "\"v1\"")) (env0)))
+           (weak (gz-run (list ae) (list (cons "etag" "W/\"v1\"")) (env0)))
+           (ident (gz-run (list (cons "accept-encoding" "identity")) (list (cons "ETag" "\"v1\"")) (env0)))
+           (r206 (funcall run-st 206 (list (cons "Content-Range" "bytes 0-9/100"))))
+           (r200cr (funcall run-st 200 (list (cons "content-range" "bytes 0-9/100")))))
+      (and (chk "gzip-strong-etag-weakened" (and (gz-applied-p strong) (equal (find-hdr (wt/webresp-headers strong) "etag") "W/\"v1\"")))
+           (chk "gzip-weak-etag-kept" (and (gz-applied-p weak) (equal (find-hdr (wt/webresp-headers weak) "etag") "W/\"v1\"")))
+           (chk "gzip-identity-etag-strong" (equal (find-hdr (wt/webresp-headers ident) "etag") "\"v1\""))
+           (chk "gzip-206-never-compressed" (null (find-hdr (wt/webresp-headers r206) "content-encoding")))
+           (chk "gzip-content-range-never-compressed" (null (find-hdr (wt/webresp-headers r200cr) "content-encoding"))))))
+)

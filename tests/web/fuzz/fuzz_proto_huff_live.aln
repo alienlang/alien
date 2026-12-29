@@ -1,0 +1,130 @@
+;;; tests/web/fuzz/fuzz_proto_huff_live.aln -- fuzz_proto_huff_live helper for fuzz_proto_huff_test.
+
+(module fuzz_proto_huff_live
+  (export test-live-attr-injection live-tid-loop test-live-misc)
+  (import result :as res)
+  (import json :as json)
+  (import web.html :as wh)
+  (import web.live :as live)
+  (import fuzz_proto_huff_core :only (chk rnd gen-bytes rep-byte err-p))
+  (import fuzz_proto_huff_hpack :only (rep-pairs rep-pairs-big))
+
+
+  ;; ---------------------------------------------------------------------------
+  ;; 7. Live DOM patch, attach-grant, and event fuzzers (web.live)
+  ;; ---------------------------------------------------------------------------
+
+  ;; True iff a single PatchSetAttr op is accepted by live-patch-op-safe-p.
+  (def- attr-ok-p ((tag sym) (attr str) (val str)) -> bool
+    (live/live-patch-op-safe-p (live/PatchSetAttr "u-t1" tag attr val)))
+
+  ;; Attribute-injection corpus: event handlers, javascript:/data: URLs, reserved ids, forbidden tags.
+  (def test-live-attr-injection () -> bool
+    (and (chk "live-onclick" (not (attr-ok-p 'div "onclick" "alert(1)")))
+         (chk "live-onclick-upper" (not (attr-ok-p 'div "ONCLICK" "alert(1)")))
+         (chk "live-onmouseover" (not (attr-ok-p 'a "onmouseover" "x")))
+         (chk "live-style" (not (attr-ok-p 'div "style" "background:url(javascript:1)")))
+         (chk "live-srcdoc" (not (attr-ok-p 'div "srcdoc" "<script>")))
+         (chk "live-srcset" (not (attr-ok-p 'img "srcset" "javascript:1 1x")))
+         (chk "live-href-js" (not (attr-ok-p 'a "href" "javascript:alert(1)")))
+         (chk "live-href-js-upper" (not (attr-ok-p 'a "HREF" "JaVaScRiPt:alert(1)")))
+         (chk "live-href-js-ws" (not (attr-ok-p 'a "href" " javascript:alert(1)")))
+         (chk "live-href-js-tab" (not (attr-ok-p 'a "href" "java\tscript:alert(1)")))
+         (chk "live-href-data" (not (attr-ok-p 'a "href" "data:text/html,<script>")))
+         (chk "live-href-proto-rel" (not (attr-ok-p 'a "href" "//evil.com")))
+         (chk "live-href-backslash" (not (attr-ok-p 'a "href" "/\\evil.com")))
+         (chk "live-formaction-js" (not (attr-ok-p 'button "formaction" "javascript:1")))
+         (chk "live-id-aw" (not (attr-ok-p 'div "id" "aw-live-root")))
+         (chk "live-id-unprefixed" (not (attr-ok-p 'div "id" "location")))
+         (chk "live-name-unprefixed" (not (attr-ok-p 'input "name" "submit")))
+         (chk "live-id-ctl" (not (attr-ok-p 'div "id" (cat "u-a" (bytes-byte 10)))))
+         (chk "live-id-meta" (not (attr-ok-p 'meta "id" "u-x")))
+         (chk "live-script-tag" (not (attr-ok-p 'script "class" "x")))
+         (chk "live-svg-tag" (not (attr-ok-p 'svg "class" "x")))
+         (chk "live-iframe-tag" (not (attr-ok-p 'iframe "class" "x")))
+         (chk "live-link-href-remote" (not (attr-ok-p 'link "href" "https://evil.com/x.css")))
+         (chk "live-data-bad-suffix" (not (attr-ok-p 'div "data-x onclick" "1")))
+         (chk "live-data-empty-suffix" (not (attr-ok-p 'div "data-" "1")))
+         (chk "live-http-equiv" (not (attr-ok-p 'meta "http-equiv" "refresh")))
+         (chk "live-xmlns" (not (attr-ok-p 'div "xmlns" "x")))
+         (chk "live-ok-class" (attr-ok-p 'div "class" "a b"))
+         (chk "live-ok-u-id" (attr-ok-p 'div "id" "u-row-1"))
+         (chk "live-ok-data" (attr-ok-p 'div "data-row-id" "7"))
+         (chk "live-ok-href" (attr-ok-p 'a "href" "https://example.com/x"))
+         (chk "live-ok-bool" (attr-ok-p 'input "disabled" ""))))
+
+  ;; Independent reference for safe live patch target ids: ^[A-Za-z0-9_-]{1,64}$.
+  (def- ref-tid-p ((s str)) -> bool
+    (and (fx> (len s) 0) (fx<= (len s) 64)
+         (ref-all-tid s 0 (len s))))
+
+  ;; True iff every byte of s[i..n) is [A-Za-z0-9_-].
+  (def- ref-all-tid ((s str) (i i64) (n i64)) -> bool
+    (if (fx>= i n)
+      t
+      (let ((b (byte s i)))
+        (and (or (and (fx>= b 48) (fx<= b 57)) (and (fx>= b 65) (fx<= b 90)) (and (fx>= b 97) (fx<= b 122))
+                 (fx= b 45) (fx= b 95))
+             (ref-all-tid s (fx+ i 1) n)))))
+
+  ;; Differential target-id fuzz across all 4 targeted op kinds, plus JSON encodability of accepted patches.
+  (def live-tid-loop ((i i64) (iters i64) (s i64)) -> bool
+    (if (fx>= i iters)
+      t
+      (let* ((s1 (rnd s))
+             (n (if (fx= (fxmod i 50) 0) 65 (fxmod (fxshr s1 3) 12)))
+             (g (gen-bytes s1 n (if (fx= (fxand i 1) 0) 2 0) (strbuf-new n)))
+             (tid (car g))
+             (want (ref-tid-p tid))
+             (ops (list (live/PatchSetText tid "</script><img src=x onerror=alert(1)>")
+                        (live/PatchRemoveNode tid)
+                        (live/PatchSetAttr tid 'div "class" "c")
+                        (live/PatchReplaceHtml tid (wh/h-el 'p nil (list (wh/h-text "<b>")))))))
+        (and (chk "live-tid-text" (equal (live/live-patch-op-safe-p (car ops)) want))
+             (chk "live-tid-rm" (equal (live/live-patch-op-safe-p (car (cdr ops))) want))
+             (chk "live-tid-attr" (equal (live/live-patch-op-safe-p (car (cdr (cdr ops)))) want))
+             (chk "live-tid-html" (equal (live/live-patch-op-safe-p (car (cdr (cdr (cdr ops))))) want))
+             (chk "live-tid-encode"
+               (match (live/live-patch-encode-json (live/make-livepatch 1 2 ops))
+                 ((res/Ok js) (and want (car (json/parse-unique js))))
+                 ((res/Err _) (not want))))
+             (live-tid-loop (fx+ i 1) iters (rnd (cdr g)))))))
+
+  ;; Revision monotonicity, encoder escaping, grant binding/TTL, and event allowlist/sequence/bounds.
+  (def test-live-misc () -> bool
+    (let* ((g (live/make-attachgrant "g1" "alice" "s1" "v1" "https://app" 100))
+           (gv (lambda ((p str) (s str) (v str) (o str) (now i64)) -> bool (live/live-grant-valid-p g p s v o now)))
+           (enc (live/live-patch-encode-json
+                  (live/make-livepatch 4 5 (list (live/PatchSetText "u-a" "\"</script>\u2028")
+                                                 (live/PatchReplaceHtml "u-b" (wh/h-el 'script nil (list (wh/h-text "alert(1)"))))))))
+           (p33 (rep-pairs 33 nil))
+           (p32 (rep-pairs 32 nil))
+           (ev (lambda ((seq i64) (nm str) (ps (list (pair str str))) (last i64)) -> bool
+                 (live/live-event-valid-p (live/make-liveevent seq nm ps) (list "inc" "dec") last))))
+      (and (chk "live-rev-equal-rejected" (err-p (live/live-patch-validate (live/make-livepatch 5 5 nil))))
+           (chk "live-rev-backwards-rejected" (err-p (live/live-patch-validate (live/make-livepatch 5 4 nil))))
+           (chk "live-encode-json-valid" (match enc ((res/Ok js) (car (json/parse-unique js))) ((res/Err _) nil)))
+           (chk "live-encode-drops-script-node" (match enc ((res/Ok js) (fx< (string-find js "alert(1)" 0) 0)) ((res/Err _) nil)))
+           (chk "live-grant-ok" (funcall gv "alice" "s1" "v1" "https://app" 100))
+           (chk "live-grant-expired" (not (funcall gv "alice" "s1" "v1" "https://app" 101)))
+           (chk "live-grant-wrong-principal" (not (funcall gv "mallory" "s1" "v1" "https://app" 50)))
+           (chk "live-grant-wrong-session" (not (funcall gv "alice" "s2" "v1" "https://app" 50)))
+           (chk "live-grant-wrong-view" (not (funcall gv "alice" "s1" "v2" "https://app" 50)))
+           (chk "live-grant-wrong-origin" (not (funcall gv "alice" "s1" "v1" "https://evil" 50)))
+           (chk "live-grant-empty-id" (not (live/live-grant-valid-p (live/make-attachgrant "" "" "" "" "" 100) "" "" "" "" 50)))
+           (chk "live-grant-zero-clock" (not (funcall gv "alice" "s1" "v1" "https://app" 0)))
+           (chk "live-grant-neg-clock" (not (funcall gv "alice" "s1" "v1" "https://app" -5)))
+           (chk "live-grant-null-origin" (not (live/live-grant-valid-p (live/make-attachgrant "g2" "alice" "s1" "v1" "null" 100) "alice" "s1" "v1" "null" 50)))
+           (chk "live-grant-empty-sess" (not (live/live-grant-valid-p (live/make-attachgrant "g3" "alice" "" "v1" "https://app" 100) "alice" "" "v1" "https://app" 50)))
+           (chk "live-event-ok" (funcall ev 2 "inc" nil 1))
+           (chk "live-event-replay" (not (funcall ev 1 "inc" nil 1)))
+           (chk "live-event-not-allowed" (not (funcall ev 2 "__proto__" nil 1)))
+           (chk "live-event-32-params-ok" (funcall ev 2 "inc" p32 1))
+           (chk "live-event-33-params" (not (funcall ev 2 "inc" p33 1)))
+           (chk "live-event-empty-key" (not (funcall ev 2 "inc" (list (cons "" "v")) 1)))
+           (chk "live-event-long-key" (not (funcall ev 2 "inc" (list (cons (rep-byte 107 65 (strbuf-new 65)) "v")) 1)))
+           (chk "live-event-long-val" (not (funcall ev 2 "inc" (list (cons "k" (rep-byte 118 1025 (strbuf-new 1025)))) 1)))
+           (chk "live-event-total-cap"
+             (not (funcall ev 2 "inc" (rep-pairs-big 20 nil) 1)))
+           (chk "live-bootstrap-scoped" (fx>= (string-find (live/live-client-bootstrap-js) "root.contains(t)" 0) 0)))))
+)

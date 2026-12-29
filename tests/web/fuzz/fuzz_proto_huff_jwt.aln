@@ -1,0 +1,118 @@
+;;; tests/web/fuzz/fuzz_proto_huff_jwt.aln -- fuzz_proto_huff_jwt helper for fuzz_proto_huff_test.
+
+(module fuzz_proto_huff_jwt
+  (export test-jwt-claims test-jwt-mw)
+  (import result :as res)
+  (import crypto :as crypto)
+  (import webauth :as webauth)
+  (import web.types :as wt)
+  (import web.mw :as mw)
+  (import fuzz_proto_huff_core :only (chk rnd rep-byte set-byte err-p mkreq))
+
+
+  ;; ---------------------------------------------------------------------------
+  ;; 2. JWT pinned-profile fuzzer (mw/jwt-profile-verify + mw-jwt-auth)
+  ;; ---------------------------------------------------------------------------
+
+  ;; HS256 signing key shared by the JWT fuzz cases.
+  (def- jwt-key () -> str "my-32-byte-jwt-signing-key-12345")
+
+  ;; Sign payload JSON with HS256, or "" on failure.
+  (def- jwt-sign ((payload str)) -> str
+    (match (webauth/jwt-sign-hs256 (jwt-key) payload) ((res/Ok tk) tk) ((res/Err _) "")))
+
+  ;; True iff the HS256 profile accepts token at now and yields subject want.
+  (def- jwt-accepts-p ((prof mw/JwtProfile) (tok str) (now i64) (want str)) -> bool
+    (match (mw/jwt-profile-verify prof tok now) ((res/Ok s) (equal s want)) ((res/Err _) nil)))
+
+  ;; Mutate one random position of tok per iteration; any changed token must never verify.
+  (def- jwt-mutation-loop ((prof mw/JwtProfile) (tok str) (i i64) (iters i64) (s i64)) -> bool
+    (if (fx>= i iters)
+      t
+      (let* ((s1 (rnd s))
+             (s2 (rnd s1))
+             (pos (fxmod (fxshr s1 3) (len tok)))
+             (alpha "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_.=+/ ")
+             (nb (if (fx= (fxand s2 3) 0) (fxand (fxshr s2 5) 255) (byte alpha (fxmod (fxshr s2 5) (len alpha)))))
+             (m (set-byte tok pos nb)))
+        (and (chk (cat "jwt-mutation-rejected@" (str pos))
+               (or (equal m tok) (err-p (mw/jwt-profile-verify prof m 1500))))
+             (jwt-mutation-loop prof tok (fx+ i 1) iters s2)))))
+
+  ;; Claim, structure, algorithm-confusion, clock and padding attacks against the pinned HS256 profile.
+  (def test-jwt-claims () -> bool
+    (let* ((prof (mw/make-jwtprofile (mw/PinHs256) (jwt-key) "alien" "web" 3600))
+           (base "\"iss\":\"alien\",\"aud\":\"web\",\"iat\":1400")
+           (ok (jwt-sign (cat "{" base ",\"sub\":\"alice\",\"exp\":2000}")))
+           (no-exp (jwt-sign (cat "{" base ",\"sub\":\"alice\"}")))
+           (no-sub (jwt-sign (cat "{" base ",\"exp\":2000}")))
+           (empty-sub (jwt-sign (cat "{" base ",\"sub\":\"\",\"exp\":2000}")))
+           (str-exp (jwt-sign (cat "{" base ",\"sub\":\"alice\",\"exp\":\"2000\"}")))
+           (nbf-fut (jwt-sign (cat "{" base ",\"sub\":\"alice\",\"exp\":9000,\"nbf\":1800}")))
+           (bad-iss (jwt-sign "{\"iss\":\"evil\",\"aud\":\"web\",\"iat\":1400,\"sub\":\"alice\",\"exp\":2000}"))
+           (bad-aud (jwt-sign "{\"iss\":\"alien\",\"aud\":\"other\",\"iat\":1400,\"sub\":\"alice\",\"exp\":2000}"))
+           (hs512 (match (webauth/jwt-sign-hs512 (jwt-key) (cat "{" base ",\"sub\":\"alice\",\"exp\":2000}"))
+                    ((res/Ok tk) tk) ((res/Err _) "")))
+           (d1 (bytes-find-byte ok 0 46))
+           (d2 (bytes-find-byte ok (fx+ d1 1) 46))
+           (pl-seg (sub ok (fx+ d1 1) d2))
+           (none-hdr (crypto/base64url-nopad-encode "{\"alg\":\"none\",\"typ\":\"JWT\"}"))
+           (none-tok (cat none-hdr "." pl-seg "."))
+           (none-sig (cat none-hdr "." pl-seg (sub ok d2 (len ok))))
+           (padded (cat (sub ok 0 d2) "=" (sub ok d2 (len ok))))
+           (sig-pad (cat ok "=")))
+      (and (chk "jwt-valid-ok" (jwt-accepts-p prof ok 1500 "alice"))
+           (chk "jwt-exp-equals-now-ok" (jwt-accepts-p prof ok 2000 "alice"))
+           (chk "jwt-expired-beyond-leeway" (err-p (mw/jwt-profile-verify prof ok 2100)))
+           (chk "jwt-now-zero-fail-closed" (err-p (mw/jwt-profile-verify prof ok 0)))
+           (chk "jwt-now-negative-fail-closed" (err-p (mw/jwt-profile-verify prof ok -5)))
+           (chk "jwt-missing-exp" (err-p (mw/jwt-profile-verify prof no-exp 1500)))
+           (chk "jwt-missing-sub" (err-p (mw/jwt-profile-verify prof no-sub 1500)))
+           (chk "jwt-empty-sub" (err-p (mw/jwt-profile-verify prof empty-sub 1500)))
+           (chk "jwt-string-exp" (err-p (mw/jwt-profile-verify prof str-exp 1500)))
+           (chk "jwt-future-nbf" (err-p (mw/jwt-profile-verify prof nbf-fut 1500)))
+           (chk "jwt-wrong-iss" (err-p (mw/jwt-profile-verify prof bad-iss 1500)))
+           (chk "jwt-wrong-aud" (err-p (mw/jwt-profile-verify prof bad-aud 1500)))
+           (chk "jwt-alg-confusion-hs512" (err-p (mw/jwt-profile-verify prof hs512 1500)))
+           (chk "jwt-alg-none-unsigned" (err-p (mw/jwt-profile-verify prof none-tok 1500)))
+           (chk "jwt-alg-none-with-sig" (err-p (mw/jwt-profile-verify prof none-sig 1500)))
+           (chk "jwt-padded-payload" (err-p (mw/jwt-profile-verify prof padded 1500)))
+           (chk "jwt-padded-sig" (err-p (mw/jwt-profile-verify prof sig-pad 1500)))
+           (chk "jwt-two-segments" (err-p (mw/jwt-profile-verify prof (sub ok 0 d2) 1500)))
+           (chk "jwt-four-segments" (err-p (mw/jwt-profile-verify prof (cat ok ".x") 1500)))
+           (chk "jwt-empty" (err-p (mw/jwt-profile-verify prof "" 1500)))
+           (chk "jwt-dots-only" (err-p (mw/jwt-profile-verify prof ".." 1500)))
+           (chk "jwt-huge-token" (err-p (mw/jwt-profile-verify prof (cat ok (rep-byte 65 10000 (strbuf-new 10000))) 1500)))
+           (jwt-mutation-loop prof ok 0 1500 99991))))
+
+  ;; mw-jwt-auth Bearer extraction, authz predicate, and principal stamping.
+  (def test-jwt-mw () -> bool
+    (let* ((prof (mw/make-jwtprofile (mw/PinHs256) (jwt-key) "alien" "web" 3600))
+           (ok (jwt-sign "{\"iss\":\"alien\",\"aud\":\"web\",\"iat\":1400,\"sub\":\"alice\",\"exp\":2000}"))
+           (h (lambda ((req wt/WebReq) (env wt/ReqEnv)) -> wt/WebResp
+                (wt/resp-text 200 (cat "p=" (wt/reqenv-principal env) (if (wt/reqenv-authenticated env) ":auth" ":anon")))))
+           (wrapped (funcall (mw/mw-jwt-auth prof (lambda ((sub str) (r wt/WebReq)) -> bool (equal sub "alice"))) h))
+           (deny (funcall (mw/mw-jwt-auth prof (lambda ((sub str) (r wt/WebReq)) -> bool nil)) h))
+           (e1 (wt/make-reqenv 1500 0 "" nil "" ""))
+           (r-ok (funcall wrapped (mkreq "GET" (list (cons "authorization" (cat "Bearer " ok)))) e1))
+           (r-lc (funcall wrapped (mkreq "GET" (list (cons "Authorization" (cat "bEaReR " ok)))) e1))
+           (r-2sp (funcall wrapped (mkreq "GET" (list (cons "authorization" (cat "Bearer  " ok)))) e1))
+           (r-basic (funcall wrapped (mkreq "GET" (list (cons "authorization" (cat "Basic " ok)))) e1))
+           (r-bare (funcall wrapped (mkreq "GET" (list (cons "authorization" "Bearer"))) e1))
+           (r-none (funcall wrapped (mkreq "GET" nil) e1))
+           (r-dup (funcall wrapped (mkreq "GET" (list (cons "authorization" "Bearer x.y.z")
+                                                      (cons "authorization" (cat "Bearer " ok)))) e1))
+           (r-clock (funcall wrapped (mkreq "GET" (list (cons "authorization" (cat "Bearer " ok)))) (wt/make-reqenv 0 0 "" nil "" "")))
+           (r-deny (funcall deny (mkreq "GET" (list (cons "authorization" (cat "Bearer " ok)))) e1)))
+      (and (chk "jwt-mw-ok-stamps-principal"
+             (and (fx= (wt/webresp-status r-ok) 200)
+                  (match (wt/webresp-body r-ok) ((wt/RespBytes b) (equal b "p=alice:auth")) (_ nil))))
+           (chk "jwt-mw-scheme-case-insensitive" (fx= (wt/webresp-status r-lc) 200))
+           (chk "jwt-mw-double-space-401" (fx= (wt/webresp-status r-2sp) 401))
+           (chk "jwt-mw-basic-401" (fx= (wt/webresp-status r-basic) 401))
+           (chk "jwt-mw-bare-bearer-401" (fx= (wt/webresp-status r-bare) 401))
+           (chk "jwt-mw-missing-401" (fx= (wt/webresp-status r-none) 401))
+           (chk "jwt-mw-dup-auth-first-wins-401" (fx= (wt/webresp-status r-dup) 401))
+           (chk "jwt-mw-no-clock-401" (fx= (wt/webresp-status r-clock) 401))
+           (chk "jwt-mw-authz-deny-403" (fx= (wt/webresp-status r-deny) 403)))))
+)

@@ -1,0 +1,149 @@
+;;; tests/web/fuzz/fuzz_proto_huff_rpc.aln -- fuzz_proto_huff_rpc helper for fuzz_proto_huff_test.
+
+(module fuzz_proto_huff_rpc
+  (export fuzz-svc test-rpc-http test-jsonrpc jsonrpc-mutation-loop test-grpc-frames grpc-fuzz-loop)
+  (import result :as res)
+  (import acr_proto :as pb)
+  (import json :as json)
+  (import web.types :as wt)
+  (import web.rpc_dsl :as rpc)
+  (import fuzz_proto_huff_core :only (chk rnd gen-bytes rep-str set-byte find-hdr env0))
+
+
+  ;; ---------------------------------------------------------------------------
+  ;; 5. RPC DSL projection fuzzers (ALNR-over-HTTP, JSON-HTTP, JSON-RPC 2.0, gRPC frames, GraphQL)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Test service: "echo" returns params, "zero" fails with OK=0, "wild" fails with code 99, "bad" returns non-JSON.
+  (def fuzz-svc () -> (rpc/RpcService !pure)
+    (match (rpc/rpc-service-build "alien.fuzz.v1" "Fz"
+             (list (rpc/make-rpcmethod 1 "echo" (rpc/RpcUnary) (rpc/AuthRead) 1000 t
+                     (lambda ((p str) (e wt/ReqEnv)) -> (res/Result str rpc/RpcErr) (res/Ok (if (fx= (len p) 0) "{}" p))))
+                   (rpc/make-rpcmethod 2 "zero" (rpc/RpcUnary) (rpc/AuthRead) 1000 t
+                     (lambda ((p str) (e wt/ReqEnv)) -> (res/Result str rpc/RpcErr) (res/Err (rpc/make-rpcerr 0 "boom" ""))))
+                   (rpc/make-rpcmethod 3 "wild" (rpc/RpcUnary) (rpc/AuthRead) 1000 t
+                     (lambda ((p str) (e wt/ReqEnv)) -> (res/Result str rpc/RpcErr) (res/Err (rpc/make-rpcerr 99 "w" ""))))
+                   (rpc/make-rpcmethod 4 "bad" (rpc/RpcUnary) (rpc/AuthRead) 1000 t
+                     (lambda ((p str) (e wt/ReqEnv)) -> (res/Result str rpc/RpcErr) (res/Ok "{not json")))
+                   (rpc/make-rpcmethod 5 "sstream" (rpc/RpcServerStream) (rpc/AuthRead) 1000 t
+                     (lambda ((p str) (e wt/ReqEnv)) -> (res/Result str rpc/RpcErr) (res/Ok "{}")))))
+      ((res/Ok s) s)
+      ((res/Err e) (error e))))
+
+  ;; Build an HTTP POST with headers and body for the HTTP projections.
+  (def- mkpost ((hs (list (pair str str))) (body str)) -> wt/WebReq
+    (wt/make-webreq (wt/ProtoH1) "POST" "/rpc" "" "" hs #() (wt/ReqBytes body) "" "" 0 ""))
+
+  ;; True iff a JSON-RPC response string parses as JSON and contains needle.
+  (def- jrpc-has-p ((out str) (needle str)) -> bool
+    (and (car (json/parse-unique out)) (fx>= (string-find out needle 0) 0)))
+
+  ;; ALNR-over-HTTP & JSON-HTTP: schema hash, Content-Type essence, and error-code masquerade (Err with code 0/99).
+  (def test-rpc-http () -> bool
+    (let* ((svc (fuzz-svc))
+           (sh (str (rpc/rpcservice-schema-hash svc)))
+           (ct (cons "content-type" "application/x-alien-rpc"))
+           (hh (cons "x-alien-schema-hash" sh))
+           (a (lambda ((m str) (hs (list (pair str str)))) -> wt/WebResp (rpc/rpc-dispatch-alnr-http svc m (mkpost hs "x") (env0))))
+           (j (lambda ((m str) (c str)) -> wt/WebResp (rpc/rpc-dispatch-json-http svc m (mkpost (list (cons "content-type" c)) "{}") (env0))))
+           (rs (lambda ((r wt/WebResp)) -> str (let ((v (find-hdr (wt/webresp-headers r) "x-alien-rpc-status"))) (if (null v) "" v))))
+           (zero (funcall a "zero" (list ct hh)))
+           (wild (funcall a "wild" (list ct hh)))
+           (jzero (funcall j "zero" "application/json")))
+      (and (chk "alnr-http-ok" (and (fx= (wt/webresp-status (funcall a "echo" (list ct hh))) 200)
+                                    (equal (funcall rs (funcall a "echo" (list ct hh))) "0")))
+           (chk "alnr-http-missing-hash-412" (and (fx= (wt/webresp-status (funcall a "echo" (list ct))) 412)
+                                                  (equal (funcall rs (funcall a "echo" (list ct))) "17")))
+           (chk "alnr-http-wrong-hash-412" (fx= (wt/webresp-status (funcall a "echo" (list ct (cons "x-alien-schema-hash" (cat sh "0"))))) 412))
+           (chk "alnr-http-hash-ows-412" (fx= (wt/webresp-status (funcall a "echo" (list ct (cons "x-alien-schema-hash" (cat " " sh))))) 412))
+           (chk "alnr-http-ct-case-params-ok"
+             (fx= (wt/webresp-status (funcall a "echo" (list (cons "Content-Type" "Application/X-Alien-RPC ; v=1") hh))) 200))
+           (chk "alnr-http-ct-suffix-415" (fx= (wt/webresp-status (funcall a "echo" (list (cons "content-type" "application/x-alien-rpcx") hh))) 415))
+           (chk "alnr-http-ct-list-415"
+             (fx= (wt/webresp-status (funcall a "echo" (list (cons "content-type" "application/x-alien-rpc, text/html") hh))) 415))
+           (chk "alnr-http-no-ct-415" (fx= (wt/webresp-status (funcall a "echo" (list hh))) 415))
+           (chk "alnr-http-unknown-501" (fx= (wt/webresp-status (funcall a "nope" (list ct hh))) 501))
+           (chk "alnr-http-stream-kind-501" (fx= (wt/webresp-status (funcall a "sstream" (list ct hh))) 501))
+           (chk "alnr-http-err-code0-not-success" (and (not (fx= (wt/webresp-status zero) 200)) (equal (funcall rs zero) "13")))
+           (chk "alnr-http-err-code99-internal" (and (fx= (wt/webresp-status wild) 500) (equal (funcall rs wild) "13")))
+           (chk "json-http-ok" (fx= (wt/webresp-status (funcall j "echo" "application/json; charset=utf-8")) 200))
+           (chk "json-http-text-plain-415" (fx= (wt/webresp-status (funcall j "echo" "text/plain")) 415))
+           (chk "json-http-form-415" (fx= (wt/webresp-status (funcall j "echo" "application/x-www-form-urlencoded")) 415))
+           (chk "json-http-suffix-415" (fx= (wt/webresp-status (funcall j "echo" "application/jsonp")) 415))
+           (chk "json-http-err-code0-not-success"
+             (and (not (fx= (wt/webresp-status jzero) 200))
+                  (match (wt/webresp-body jzero) ((wt/RespBytes b) (jrpc-has-p b "\"code\":13")) (_ nil)))))))
+
+  ;; JSON-RPC 2.0 envelope matrix: ids, methods, params shapes, batch, nesting bombs, invalid handler output.
+  (def test-jsonrpc () -> bool
+    (let* ((svc (fuzz-svc))
+           (d (lambda ((raw str)) -> str (rpc/rpc-dispatch-jsonrpc svc raw (env0))))
+           (deep (cat (rep-str "[" 100000 (strbuf-new 100000)) (rep-str "]" 100000 (strbuf-new 100000))))
+           (deep-p (cat "{\"jsonrpc\":\"2.0\",\"method\":\"echo\",\"id\":1,\"params\":" (rep-str "{\"a\":" 200 (strbuf-new 1200))
+                        "1" (rep-str "}" 201 (strbuf-new 201)))))
+      (and (chk "jrpc-ok-object-params" (jrpc-has-p (funcall d "{\"jsonrpc\":\"2.0\",\"method\":\"echo\",\"params\":{\"a\":1},\"id\":7}") "\"result\":{\"a\":1}"))
+           (chk "jrpc-ok-array-params" (jrpc-has-p (funcall d "{\"jsonrpc\":\"2.0\",\"method\":\"echo\",\"params\":[1,2],\"id\":7}") "\"result\":[1,2]"))
+           (chk "jrpc-ok-omitted-params" (jrpc-has-p (funcall d "{\"jsonrpc\":\"2.0\",\"method\":\"echo\",\"id\":\"q\"}") "\"id\":\"q\""))
+           (chk "jrpc-id-null" (jrpc-has-p (funcall d "{\"jsonrpc\":\"2.0\",\"method\":\"echo\",\"id\":null}") "-32600"))
+           (chk "jrpc-id-missing" (jrpc-has-p (funcall d "{\"jsonrpc\":\"2.0\",\"method\":\"echo\"}") "-32600"))
+           (chk "jrpc-id-bool" (jrpc-has-p (funcall d "{\"jsonrpc\":\"2.0\",\"method\":\"echo\",\"id\":true}") "-32600"))
+           (chk "jrpc-id-object" (jrpc-has-p (funcall d "{\"jsonrpc\":\"2.0\",\"method\":\"echo\",\"id\":{}}") "-32600"))
+           (chk "jrpc-id-escaped" (jrpc-has-p (funcall d "{\"jsonrpc\":\"2.0\",\"method\":\"echo\",\"id\":\"\\\"}</script>\"}") "\"id\":\"\\\"}"))
+           (chk "jrpc-missing-method" (jrpc-has-p (funcall d "{\"jsonrpc\":\"2.0\",\"id\":1}") "-32600"))
+           (chk "jrpc-method-number" (jrpc-has-p (funcall d "{\"jsonrpc\":\"2.0\",\"method\":5,\"id\":1}") "-32600"))
+           (chk "jrpc-version-1" (jrpc-has-p (funcall d "{\"jsonrpc\":\"1.0\",\"method\":\"echo\",\"id\":1}") "-32600"))
+           (chk "jrpc-version-number" (jrpc-has-p (funcall d "{\"jsonrpc\":2.0,\"method\":\"echo\",\"id\":1}") "-32600"))
+           (chk "jrpc-unknown-method" (jrpc-has-p (funcall d "{\"jsonrpc\":\"2.0\",\"method\":\"nope\",\"id\":1}") "-32601"))
+           (chk "jrpc-stream-method" (jrpc-has-p (funcall d "{\"jsonrpc\":\"2.0\",\"method\":\"sstream\",\"id\":1}") "-32601"))
+           (chk "jrpc-params-string" (jrpc-has-p (funcall d "{\"jsonrpc\":\"2.0\",\"method\":\"echo\",\"params\":\"x\",\"id\":1}") "-32602"))
+           (chk "jrpc-params-number" (jrpc-has-p (funcall d "{\"jsonrpc\":\"2.0\",\"method\":\"echo\",\"params\":5,\"id\":1}") "-32602"))
+           (chk "jrpc-params-null" (jrpc-has-p (funcall d "{\"jsonrpc\":\"2.0\",\"method\":\"echo\",\"params\":null,\"id\":1}") "-32602"))
+           (chk "jrpc-batch-invalid-request" (jrpc-has-p (funcall d "[{\"jsonrpc\":\"2.0\",\"method\":\"echo\",\"id\":1}]") "-32600"))
+           (chk "jrpc-scalar-invalid-request" (jrpc-has-p (funcall d "42") "-32600"))
+           (chk "jrpc-malformed-parse-error" (jrpc-has-p (funcall d "{\"jsonrpc\":") "-32700"))
+           (chk "jrpc-empty-parse-error" (jrpc-has-p (funcall d "") "-32700"))
+           (chk "jrpc-dup-key-parse-error" (jrpc-has-p (funcall d "{\"id\":1,\"id\":2,\"jsonrpc\":\"2.0\",\"method\":\"echo\"}") "-32700"))
+           (chk "jrpc-nesting-bomb" (jrpc-has-p (funcall d deep) "-32700"))
+           (chk "jrpc-deep-params-bomb" (jrpc-has-p (funcall d deep-p) "-32700"))
+           (chk "jrpc-handler-err-code0" (jrpc-has-p (funcall d "{\"jsonrpc\":\"2.0\",\"method\":\"zero\",\"id\":1}") "-32603"))
+           (chk "jrpc-handler-bad-json" (jrpc-has-p (funcall d "{\"jsonrpc\":\"2.0\",\"method\":\"bad\",\"id\":1}") "-32603")))))
+
+  ;; Random single-byte mutations of a valid JSON-RPC request must always yield a well-formed JSON-RPC 2.0 envelope.
+  (def jsonrpc-mutation-loop ((svc (rpc/RpcService !pure)) (base str) (i i64) (iters i64) (s i64)) -> bool
+    (if (fx>= i iters)
+      t
+      (let* ((s1 (rnd s))
+             (pos (fxmod (fxshr s1 3) (len base)))
+             (m (set-byte base pos (fxand (fxshr s1 11) 255)))
+             (out (rpc/rpc-dispatch-jsonrpc svc m (env0))))
+        (and (chk (cat "jrpc-mutation-envelope@" (str pos)) (jrpc-has-p out "\"jsonrpc\":\"2.0\""))
+             (jsonrpc-mutation-loop svc base (fx+ i 1) iters s1)))))
+
+  ;; gRPC frame projection: valid, compressed, truncated, trailing-garbage, oversize-length, and error-code masquerade.
+  (def test-grpc-frames () -> bool
+    (let* ((svc (fuzz-svc))
+           (fr (match (pb/grpc-encode-frame nil "hi") ((res/Ok f) f) ((res/Err _) "")))
+           (g (lambda ((m str) (raw str)) -> i64 (car (rpc/rpc-dispatch-grpc-frame svc m raw (env0)))))
+           (cfr (cat (bytes-byte 1) (sub fr 1 (len fr))))
+           (huge (cat (bytes-byte 0) (bytes-byte 127) (bytes-byte 255) (bytes-byte 255) (bytes-byte 255) "x")))
+      (and (chk "grpc-ok" (fx= (funcall g "echo" fr) 0))
+           (chk "grpc-compressed-unimpl" (fx= (funcall g "echo" cfr) 12))
+           (chk "grpc-truncated-header" (fx= (funcall g "echo" (sub fr 0 3)) 3))
+           (chk "grpc-truncated-payload" (fx= (funcall g "echo" (sub fr 0 6)) 3))
+           (chk "grpc-trailing-garbage" (fx= (funcall g "echo" (cat fr "!")) 3))
+           (chk "grpc-oversize-length" (fx= (funcall g "echo" huge) 3))
+           (chk "grpc-bad-flag-byte" (fx= (funcall g "echo" (cat (bytes-byte 7) (sub fr 1 (len fr)))) 3))
+           (chk "grpc-unknown-method" (fx= (funcall g "nope" fr) 12))
+           (chk "grpc-err-code0-not-ok" (fx= (funcall g "zero" fr) 13))
+           (chk "grpc-err-code99-internal" (fx= (funcall g "wild" fr) 13)))))
+
+  ;; Random gRPC byte frames must never crash and always map to a canonical 0..17 status.
+  (def grpc-fuzz-loop ((svc (rpc/RpcService !pure)) (i i64) (iters i64) (s i64)) -> bool
+    (if (fx>= i iters)
+      t
+      (let* ((s1 (rnd s))
+             (g (gen-bytes s1 (fxmod (fxshr s1 5) 12) 0 (strbuf-new 12)))
+             (st (car (rpc/rpc-dispatch-grpc-frame svc "echo" (car g) (env0)))))
+        (and (chk "grpc-fuzz-status-canonical" (wt/rpc-code-valid-p st))
+             (grpc-fuzz-loop svc (fx+ i 1) iters (rnd (cdr g)))))))
+)

@@ -1,0 +1,144 @@
+;;; tests/web/pure/pure_web_alnr_view.aln -- pure_web_alnr_view helper for pure_web_test.
+
+(module pure_web_alnr_view
+  (export test-alnr-and-cors-hardening test-h2-hpack-frame-settings-hardening test-web-view-and-builder)
+  (import result :as res)
+  (import acr_h2_hpack :as h2hp)
+  (import web.html :as wh)
+  (import web.view :as wv)
+  (import web.mw :as mw)
+  (import web.aln_rpc :as alnr)
+  (import web_unit_helpers :only (chk))
+
+
+  ;; Test struct for db.rowpack/defrowpack compiled decoder and streaming JSON serializer.
+  (struct RpItem (id i64) (title str) (secret str) (active bool))
+  ;; Compile-time web.view templates for pure regression coverage.
+  (wv/defhtml-layout-plan test-lay-plan test-lay ((t1 str))
+    (:doctype)
+    (:html :lang "en" (:head (:title t1)) (:body (:yield))))
+
+  (wv/defhtml-plan test-list-plan test-list ((xs (list RpItem)))
+    (:ul :class "items"
+      (:for (it RpItem) xs
+        (:li :id (cat "it-" (str (rpitem-id it)))
+          (:a :href (cat "/item/" (str (rpitem-id it))) (rpitem-title it))
+          " #" (:int (rpitem-id it))))))
+
+  (wv/defhtml-plan test-alt-plan test-alt ((s str))
+    (:p :class "alt" s))
+
+  (wv/defhtml test-bad-url ((u str))
+    (:a :href u "go"))
+
+
+  ;; Verify ABV1 DecodeBudget bounds, S->C credit 61-bit wraparound, negative max-frame, and CORS header injection checks.
+  (def test-alnr-and-cors-hardening () -> bool
+    (let* ((bad-oob (alnr/make-decodebudget 0 100 64 100 1000))
+           (bad-neg (alnr/make-decodebudget -1 2 64 100 1000))
+           (bad-min (alnr/make-decodebudget -1152921504606846976 1 64 100 1000))
+           (st-neg (alnr/alnr-stream-new 1 nil 10 1000 10 -100))
+           (srv-wrap (alnr/alnr-stream-on-server-frame st-neg 4 0 1152921504606846975))
+           (grant-neg (alnr/alnr-stream-grant-credit st-neg t 0 10))
+           (bad-decom (alnr/abv-decompress-bounded "" -1))
+           (ro-dl-bytes (match (alnr/alnr-encode-req-open (alnr/make-alnrreqopen 1 1 0 500 1 4096 nil "") t)
+                          ((res/Ok b) b) ((res/Err _) "")))
+           (ro-nodl-bytes (match (alnr/alnr-encode-req-open (alnr/make-alnrreqopen 1 1 0 0 1 4096 nil "") nil)
+                            ((res/Ok b) b) ((res/Err _) "")))
+           (ro-neg-dl (alnr/alnr-decode-req-open ro-dl-bytes 2 -5))
+           (ro-zero-dl (alnr/alnr-decode-req-open ro-dl-bytes 2 0))
+           (ro-clamp-dl (alnr/alnr-decode-req-open ro-dl-bytes 2 100))
+           (ro-nodl-neg (alnr/alnr-decode-req-open ro-nodl-bytes 0 -5))
+           (ro-nodl-zero (alnr/alnr-decode-req-open ro-nodl-bytes 0 0))
+           (crlf-orig (mw/cors-cfg-build (list "https://a.com\r\nX-Injected: 1") "GET" "content-type" nil 60))
+           (empty-orig (mw/cors-cfg-build (list "") "GET" "content-type" nil 60))
+           (crlf-meth (mw/cors-cfg-build (list "https://a.com") "GET\r\nX-M: 1" "content-type" nil 60))
+           (crlf-hdr (mw/cors-cfg-build (list "https://a.com") "GET" "content-type\r\nX-H: 1" nil 60))
+           (nul-orig (mw/cors-cfg-build (list (cat "https://a.com" (bytes-byte 0))) "GET" "content-type" nil 60)))
+      (and (chk "abv-dec-u16-oob-reject" (res/err-p (alnr/abv-dec-u16 "a" bad-oob)))
+           (chk "abv-dec-u32-neg-off-reject" (res/err-p (alnr/abv-dec-u32 "abcd" bad-neg)))
+           (chk "abv-dec-u60-i61min-off-reject" (res/err-p (alnr/abv-dec-u60 "abcdefgh" bad-min)))
+           (chk "abv-dec-i61-oob-reject" (res/err-p (alnr/abv-dec-i61 "abcd" bad-oob)))
+           (chk "abv-dec-bool-oob-reject" (res/err-p (alnr/abv-dec-bool "" bad-oob)))
+           (chk "alnr-srv-credit-i61-wrap-reject" (res/err-p srv-wrap))
+           (chk "alnr-grant-neg-credit-reject" (res/err-p grant-neg))
+           (chk "abv-decompress-neg-limit-reject" (res/err-p bad-decom))
+           (chk "alnr-req-open-neg-srv-max-dl-reject" (res/err-p ro-neg-dl))
+           (chk "alnr-req-open-zero-srv-max-dl-reject" (res/err-p ro-zero-dl))
+           (chk "alnr-req-open-clamp-dl-ok"
+                (match ro-clamp-dl ((res/Ok ro) (fx= (alnr/alnrreqopen-deadline-ms ro) 100)) (_ nil)))
+           (chk "alnr-req-open-nodl-neg-srv-max-dl-reject" (res/err-p ro-nodl-neg))
+           (chk "alnr-req-open-nodl-zero-srv-max-dl-ok"
+                (match ro-nodl-zero ((res/Ok ro) (fx= (alnr/alnrreqopen-deadline-ms ro) 0)) (_ nil)))
+           (chk "cors-crlf-origin-reject" (res/err-p crlf-orig))
+           (chk "cors-empty-origin-reject" (res/err-p empty-orig))
+           (chk "cors-crlf-methods-reject" (res/err-p crlf-meth))
+           (chk "cors-crlf-headers-reject" (res/err-p crlf-hdr))
+           (chk "cors-nul-origin-reject" (res/err-p nul-orig)))))
+
+  ;; Verify RFC 9113 Section 5.3.1 self-dependency rejection, fail-closed padding/envelope stripping,
+  ;; server SETTINGS_ENABLE_PUSH=1 rejection, and duplicate SETTINGS min/peak tracking in acr_h2_hpack.
+  (def test-h2-hpack-frame-settings-hardening () -> bool
+    (let* ((dep1 (cat (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 1) (bytes-byte 16)))
+           (dep1-e (cat (bytes-byte 128) (bytes-byte 0) (bytes-byte 0) (bytes-byte 1) (bytes-byte 16)))
+           (dep3 (cat (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 3) (bytes-byte 16)))
+           (e-prio (h2hp/validate-h2-frame (h2hp/make-h2frame 2 0 1 dep1)))
+           (e-prio-e (h2hp/validate-h2-frame (h2hp/make-h2frame 2 0 1 dep1-e)))
+           (ok-prio (h2hp/validate-h2-frame (h2hp/make-h2frame 2 0 1 dep3)))
+           (e-hdr (h2hp/validate-h2-frame (h2hp/make-h2frame 1 36 1 (cat dep1-e (bytes-byte 130)))))
+           (e-hdr-p (h2hp/validate-h2-frame (h2hp/make-h2frame 1 44 1 (cat (bytes-byte 0) dep1 (bytes-byte 130)))))
+           (pay-ep (cat (bytes-byte 0) (bytes-byte 2) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 1)))
+           (sv-ep-srv (h2hp/parse-settings-for-role pay-ep 0 6
+                        (h2hp/make-h2settingsvals t 0 4096 65535 16384 100 4096 65535) t))
+           (sv-ep-cli (h2hp/parse-settings-for-role pay-ep 0 6
+                        (h2hp/make-h2settingsvals t 0 4096 65535 16384 100 4096 65535) nil))
+           (pay-dup (cat (bytes-byte 0) (bytes-byte 1) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0)
+                         (bytes-byte 0) (bytes-byte 1) (bytes-byte 0) (bytes-byte 0) (bytes-byte 16) (bytes-byte 0)
+                         (bytes-byte 0) (bytes-byte 4) (bytes-byte 127) (bytes-byte 255) (bytes-byte 255) (bytes-byte 255)
+                         (bytes-byte 0) (bytes-byte 4) (bytes-byte 0) (bytes-byte 0) (bytes-byte 255) (bytes-byte 255)))
+           (sv-dup (h2hp/parse-settings-for-role pay-dup 0 24
+                     (h2hp/make-h2settingsvals t 0 4096 65535 16384 100 4096 65535) t)))
+      (and (chk "h2hp-prio-self-dep" (and (not (null e-prio)) (fx= (car e-prio) 1)))
+           (chk "h2hp-prio-excl-self-dep" (and (not (null e-prio-e)) (fx= (car e-prio-e) 1)))
+           (chk "h2hp-prio-other-dep-ok" (null ok-prio))
+           (chk "h2hp-hdr-self-dep" (and (not (null e-hdr)) (fx= (car e-hdr) 1)))
+           (chk "h2hp-hdr-pad-self-dep" (and (not (null e-hdr-p)) (fx= (car e-hdr-p) 1)))
+           (chk "h2hp-strip-data-empty" (equal (h2hp/strip-data-padding 8 "") ""))
+           (chk "h2hp-strip-data-badpad" (equal (h2hp/strip-data-padding 8 (cat (bytes-byte 9) "ab")) ""))
+           (chk "h2hp-strip-hdr-empty" (equal (h2hp/strip-headers-envelope 8 "") ""))
+           (chk "h2hp-strip-hdr-shortprio" (equal (h2hp/strip-headers-envelope 32 "abc") ""))
+           (chk "h2hp-srv-enable-push-1-reject" (and (not (h2hp/h2settingsvals-ok sv-ep-srv)) (fx= (h2hp/h2settingsvals-err-code sv-ep-srv) 1)))
+           (chk "h2hp-cli-enable-push-1-ok" (h2hp/h2settingsvals-ok sv-ep-cli))
+           (chk "h2hp-dup-settings-min-ht" (fx= (h2hp/h2settingsvals-min-hdr-tbl sv-dup) 0))
+           (chk "h2hp-dup-settings-final-ht" (fx= (h2hp/h2settingsvals-hdr-tbl sv-dup) 4096))
+           (chk "h2hp-dup-settings-peak-iw" (fx= (h2hp/h2settingsvals-peak-init-win sv-dup) 2147483647))
+           (chk "h2hp-dup-settings-final-iw" (fx= (h2hp/h2settingsvals-init-win sv-dup) 65535)))))
+  ;; Verify web.view compile-time DSL (defhtml, defhtml-plan, defhtml-layout-plan, html-doc) and fused SafeHtmlBuilder.
+  (def test-web-view-and-builder () -> bool
+    (let* ((items (list (make-rpitem 1 "Hi <script>x</script>" "sec1" t) (make-rpitem 2 "A & \"B\"" "sec2" nil)))
+           (doc (test-lay (test-lay-plan) "T<&>" (test-list (test-list-plan) items)))
+           (bs (wh/safehtml-bytes doc))
+           (bad (wh/safehtml-bytes (test-bad-url "javascript:alert(1)")))
+           (inl (wh/safehtml-bytes (wv/html-doc (:div :id "box" (:p "ok")))))
+           ;; Swapping another view's DxPlan must NOT render the wrong template (falls back to own template).
+           (swapped (wh/safehtml-bytes (test-alt (test-list-plan) "mine")))
+           ;; Exercise fused-seal SafeHtmlBuilder across void tag, text, int, attr, attr-url, dropped subtree, and exact cap.
+           (sb0 (wh/html-sb-open (wh/html-builder-new) 'div))
+           (sb1 (wh/html-sb-open (wh/html-sb-open sb0 'br) 'p))
+           (sb2 (wh/html-sb-close (wh/html-sb-int (wh/html-sb-text (wh/html-sb-attr sb1 'class "c<1>") "v=") 42)))
+           (sb-out (wh/safehtml-bytes (wh/html-sb-finish (wh/html-sb-close sb2))))
+           (sb-drop (wh/safehtml-bytes (wh/html-sb-finish (wh/html-sb-close (wh/html-sb-text (wh/html-sb-open (wh/html-builder-new) 'script) "evil<x>")))))
+           (ov (wh/safehtml-bytes (wh/html-sb-finish (wh/html-sb-close (wh/html-sb-text (wh/html-sb-open (wh/html-builder-new-with-limit 10) 'p) "0123456789"))))))
+      (and (chk "web-view-plan-escapes-xss"
+             (and (fx>= (string-find bs "&lt;script&gt;x&lt;/script&gt;" 0) 0)
+                  (fx< (string-find bs "<script>" 0) 0)
+                  (fx>= (string-find bs "id=\"u-it-1\"" 0) 0)
+                  (fx>= (string-find bs "href=\"/item/2\"" 0) 0)
+                  (fx>= (string-find bs "#2" 0) 0)))
+           (chk "web-view-plan-identity-guard" (equal swapped "<p class=\"alt\">mine</p>"))
+           (chk "web-view-blocks-js-url" (fx>= (string-find bad "#blocked-url" 0) 0))
+           (chk "web-view-html-doc" (equal inl "<div id=\"u-box\"><p>ok</p></div>"))
+           (chk "html-sb-fused-seal-void-and-int" (equal sb-out "<div><br><p class=\"c&lt;1&gt;\">v=42</p></div>"))
+           (chk "html-sb-dropped-subtree-suppressed" (equal sb-drop ""))
+           (chk "html-sb-exact-cap-overflow-seals-empty" (equal ov "")))))
+)

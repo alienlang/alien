@@ -1,0 +1,116 @@
+;;; tests/web/pure/pure_web_html.aln -- pure_web_html helper for pure_web_test.
+
+(module pure_web_html
+  (export test-html-xss)
+  (import result :as res)
+  (import web.types :as wt)
+  (import web.html :as wh)
+  (import web_unit_helpers :only (chk))
+
+
+  ;; 3. Closed HtmlNode XSS corpus, URL validator, DOM clobbering, RCDATA, void, JSON script, manifest bootstrap & RespBody sink.
+  (def test-html-xss () -> bool
+    (let* ((mf (wh/make-scriptmanifest (put (map) 'app "/static/app.js")))
+           (nonce "AbCdEfGhIjKlMnOpQrStUvWx")
+           ;; Forbidden tags dropped completely
+           (r-script (wh/html-render (wh/h-el 'script nil (list (wh/h-text "alert(1)")))))
+           (r-svg (wh/html-render (wh/h-el 'svg nil (list (wh/h-text "x")))))
+           (r-iframe (wh/html-render (wh/h-el 'iframe (list (wh/AAttr 'srcdoc "<script>")) nil)))
+           ;; Forbidden attrs & DOM clobbering on both id and name
+           (r-attrs (wh/html-render (wh/h-el 'input
+                                      (list (wh/AAttr 'onclick "alert(1)")
+                                            (wh/AAttr 'style "background:url(x)")
+                                            (wh/AAttr 'id "aw-live-cfg")
+                                            (wh/AAttr 'name "location"))
+                                      (list (wh/h-text "should-be-dropped-void")))))
+           ;; RCDATA <title> drops nested element nodes and escapes text
+           (r-title (wh/html-render (wh/h-el 'title nil (list (wh/h-el 'b nil (list (wh/h-text "x")))
+                                                              (wh/h-text "</title><script>")))))
+           ;; HJsonScript: rejects non-JSON, escapes < > & on valid JSON, NO nonce
+           (r-bad-json (wh/html-render-with (wh/h-json-script "aw-cfg" "{not json") mf nonce))
+           (r-bad-jid (wh/html-render-with (wh/h-json-script "user-id" "{\"a\":1}") mf nonce))
+           (r-good-json (wh/html-render-with (wh/h-json-script "aw-cfg" "{\"x\":\"</script><!--&\"}") mf nonce))
+           ;; HScriptBootstrap: manifest-only asset-id + validated nonce
+           (r-boot (wh/html-render-with (wh/h-bootstrap 'app) mf nonce))
+           (r-boot-bad (wh/html-render-with (wh/h-bootstrap 'unknown) mf nonce))
+           ;; Active HTML sink enforcement across RespBody variants
+           (bad-html-bytes (wt/validate-resp-headers (wt/resp-bytes 200 "text/html; charset=utf-8" "<script>")))
+           (bad-svg-bytes (wt/validate-resp-headers (wt/resp-bytes 200 "image/svg+xml" "<svg/>")))
+           (bad-xml-bytes (wt/validate-resp-headers (wt/resp-bytes 200 "application/xml" "<x/>")))
+           (bad-rss-bytes (wt/validate-resp-headers (wt/resp-bytes 200 "application/rss+xml" "<r/>")))
+           (bad-no-ct (wt/validate-resp-headers (wt/make-webresp 200 nil nil (wt/RespBytes "hi") nil)))
+           (bad-xhtml-bytes (wt/validate-resp-headers (wt/resp-bytes 200 "application/xhtml+xml" "<html/>")))
+           (ok-html-resp (wt/validate-resp-headers
+                           (wt/resp-html 200 nil (wh/h-el 'p nil (list (wh/h-text "hi"))) mf
+                             (wt/make-reqenv 0 0 nonce nil "" ""))))
+           (ok-unsafe-optin (wt/validate-resp-headers (wt/resp-raw-html-unsafe 200 "<p>ok</p>")))
+           (bad-asset-html (wt/verified-asset-create "/tmp" "/a.html" "text/html" 10 "e" nil))
+           (bad-asset-trav (wt/verified-asset-create "/tmp" "/../etc/passwd" "text/plain" 10 "e" nil))
+           (ok-asset-html (wt/verified-asset-create "/tmp" "/a.html" "text/html" 10 "e" t))
+           (ok-asset-id (wt/validate-resp-headers (wt/resp-asset-id 200 "logo.png")))
+           (meta-vp (wh/html-render (wh/h-el 'meta (list (wh/AAttr 'name "viewport") (wh/AAttr 'content "width=device-width")) nil)))
+           (ctl-id (wh/html-sanitize-user-id (cat "a" (bytes-byte 1) "w-cfg")))
+           (dom-fn-id (wh/html-sanitize-user-id "getElementById")))
+      (and (chk "xss-drop-script" (equal r-script ""))
+           (chk "xss-drop-svg" (equal r-svg ""))
+           (chk "xss-drop-iframe" (equal r-iframe ""))
+           (chk "xss-void-and-clobber" (equal r-attrs "<input id=\"u-aw-live-cfg\" name=\"u-location\">"))
+           (chk "html-meta-viewport-preserved" (equal meta-vp "<meta name=\"viewport\" content=\"width=device-width\">"))
+           (chk "xss-ctl-stripped-before-prefix" (equal ctl-id "u-aw-cfg"))
+           (chk "xss-dom-method-prefixed" (equal dom-fn-id "u-getElementById"))
+           (chk "xss-rcdata-title" (equal r-title "<title>&lt;/title&gt;&lt;script&gt;</title>"))
+           (chk "xss-url-javascript" (equal (wh/html-safe-url "javascript:alert(1)") "#blocked-url"))
+           (chk "xss-url-tab-bypass" (equal (wh/html-safe-url "java\tscript:alert(1)") "#blocked-url"))
+           (chk "xss-url-lf-bypass" (equal (wh/html-safe-url "java\nscript:alert(1)") "#blocked-url"))
+           (chk "xss-url-proto-rel" (equal (wh/html-safe-url "//evil.com/x.js") "#blocked-url"))
+           (chk "xss-url-backslash" (equal (wh/html-safe-url "/\\evil.com") "#blocked-url"))
+           (chk "xss-url-data" (equal (wh/html-safe-url "data:text/html,<script>") "#blocked-url"))
+           (chk "xss-url-https-ok" (equal (wh/html-safe-url "https://example.com/u/1") "https://example.com/u/1"))
+           (chk "xss-url-local-ok" (equal (wh/html-safe-url "/posts/1") "/posts/1"))
+           (chk "xss-json-bad-rejected" (equal r-bad-json ""))
+           (chk "xss-json-bad-id-rejected" (equal r-bad-jid ""))
+           (chk "xss-json-escaped-no-nonce"
+             (and (fx>= (string-find r-good-json "\\u003c/script\\u003e\\u003c!--\\u0026" 0) 0)
+                  (fx< (string-find r-good-json "nonce=" 0) 0)))
+           (chk "xss-bootstrap-ok"
+             (equal r-boot (cat "<script src=\"/static/app.js\" nonce=\"" nonce "\" defer></script>")))
+           (chk "xss-bootstrap-unknown-dropped" (equal r-boot-bad ""))
+           (chk "sink-reject-respbytes-html" (match bad-html-bytes ((res/Err _) t) (_ nil)))
+           (chk "sink-reject-respbytes-svg" (match bad-svg-bytes ((res/Err _) t) (_ nil)))
+           (chk "sink-reject-respbytes-xml" (match bad-xml-bytes ((res/Err _) t) (_ nil)))
+           (chk "sink-reject-respbytes-rss-xml" (match bad-rss-bytes ((res/Err _) t) (_ nil)))
+           (chk "sink-reject-missing-ct" (match bad-no-ct ((res/Err _) t) (_ nil)))
+           (chk "sink-reject-respbytes-xhtml" (match bad-xhtml-bytes ((res/Err _) t) (_ nil)))
+           (chk "sink-allow-resp-html" (match ok-html-resp ((res/Ok _) t) (_ nil)))
+           (chk "sink-allow-raw-unsafe-optin" (match ok-unsafe-optin ((res/Ok _) t) (_ nil)))
+           (chk "sink-reject-unflagged-asset-html" (match bad-asset-html ((res/Err _) t) (_ nil)))
+           (chk "sink-reject-asset-dotdot-traversal" (match bad-asset-trav ((res/Err _) t) (_ nil)))
+           (chk "sink-allow-flagged-asset-html" (match ok-asset-html ((res/Ok _) t) (_ nil)))
+           (chk "sink-allow-manifest-asset-id" (match ok-asset-id ((res/Ok _) t) (_ nil)))
+           (chk "patch-reject-onclick" (not (wh/html-patch-attr-ok-p 'a "onclick" "1")))
+           (chk "patch-reject-id-aw" (not (wh/html-patch-attr-ok-p 'div "id" "aw-cfg")))
+           (chk "patch-reject-unprefixed-name" (not (wh/html-patch-attr-ok-p 'input "name" "submit")))
+           (chk "patch-allow-prefixed-id" (wh/html-patch-attr-ok-p 'div "id" "u-item1"))
+           (chk "patch-reject-bad-url" (not (wh/html-patch-attr-ok-p 'a "href" "java\tscript:1")))
+           (chk "patch-allow-safe-url" (wh/html-patch-attr-ok-p 'a "href" "https://example.com"))
+           (chk "patch-reject-meta-data" (not (wh/html-patch-attr-ok-p 'meta "data-x" "1")))
+           (chk "patch-reject-link-aria" (not (wh/html-patch-attr-ok-p 'link "aria-label" "1")))
+           (chk "patch-reject-long-attr" (not (wh/html-patch-attr-ok-p 'div "this-attr-name-is-over-16-bytes" "1")))
+           (chk "rcdata-hfrag-depth-cap"
+             (equal (wh/html-render (wh/HElem 'textarea nil (list (nest-hfrag 200 (wh/HText "boom")))))
+                    "<textarea></textarea>"))
+           (chk "dx-litend-16mib-cap"
+             (let* ((f0 (wh/html-dx-frame (vec) (vec)))
+                    (inner (wh/html-dx-frame (vec) (vec (wh/DxRep (rep-dx-frames f0 1000 nil)))))
+                    (outer (wh/html-dx-frame (vec) (vec (wh/DxRep (rep-dx-frames inner 2000 nil)))))
+                    (doc (wh/html-dx-render "[#[#o#c]]" outer 256)))
+               (fx= (wh/safehtml-byte-len doc) 0))))))
+
+  ;; Wraps nd in k nested HFrag nodes for RCDATA depth-cap tests.
+  (def- nest-hfrag ((k i64) (nd wh/HtmlNode)) -> wh/HtmlNode
+    (if (fx<= k 0) nd (nest-hfrag (fx- k 1) (wh/HFrag (list nd)))))
+
+  ;; Builds a list of k copies of DxFrame f.
+  (def- rep-dx-frames ((f wh/DxFrame) (k i64) (acc (list wh/DxFrame))) -> (list wh/DxFrame)
+    (if (fx<= k 0) acc (rep-dx-frames f (fx- k 1) (cons f acc))))
+)

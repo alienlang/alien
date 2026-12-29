@@ -1,0 +1,89 @@
+;;; tests/web/pure/pure_web_mw_rowpack.aln -- pure_web_mw_rowpack helper for pure_web_test.
+
+(module pure_web_mw_rowpack
+  (export test-mw-session-form-entropy rpitem-fixture-schema)
+  (import result :as res)
+  (import crypto :as crypto)
+  (import db.types :as dt)
+  (import web.types :as wt)
+  (import web.mw :as mw)
+  (import web_unit_helpers :only (chk))
+
+
+  ;; Verify lifted web.mw helpers: SWAR csrf-verify-token, unique cookies, Origin, compact sessions, SWAR form, entropy.
+  (def test-mw-session-form-entropy () -> bool
+    (let* ((key "0123456789abcdef0123456789abcdef")
+           (nonce12 "123456789012")
+           (mask32 "abcdefghijklmnopqrstuvwxyz012345")
+           (mask32b "543210zyxwvutsrqponmlkjihgfedcba")
+           (sid (crypto/base64url-nopad-encode "0123456789abcdef"))
+           (ccfg (mw/make-cookiecfg "sid" "k1" (put (map) "k1" key) "127.0.0.1:8080" nil 3600 "Lax"))
+           (sp (mw/make-sessionpayload sid 7 1 2000000000))
+           (sealed (mw/cookie-seal-session ccfg nonce12 sp 1700000000))
+           (tok-val (match sealed ((res/Ok hdr) (sub hdr 4 (bytes-find-byte hdr 0 59))) ((res/Err _) "")))
+           (opened (mw/cookie-open-session ccfg tok-val 1700000100))
+           (expired (mw/cookie-open-session ccfg tok-val 2000000001))
+           (req-ok (wt/make-webreq (wt/ProtoH1) "POST" "/p" "" "127.0.0.1:8080"
+                     (list (cons "cookie" (cat "a=1; sid=" tok-val)) (cons "origin" "http://127.0.0.1:8080")
+                           (cons "sec-fetch-site" "same-origin")) #() (wt/ReqEmpty) "" "" 0 ""))
+           (req-dup (wt/make-webreq (wt/ProtoH1) "POST" "/p" "" "127.0.0.1:8080"
+                      (list (cons "cookie" "sid=one; sid=two") (cons "origin" "null")) #() (wt/ReqEmpty) "" "" 0 ""))
+           (csrf-tok (match (mw/csrf-make-token key sid mask32) ((res/Ok t1) t1) ((res/Err _) "")))
+           (remasked (mw/csrf-verify-and-remask key sid csrf-tok mask32b))
+           (fm-ok (mw/web-parse-form "u-title=Hello+World&body=a%20%3Cb%3E&_csrf=abc" t))
+           (fm-conflict (mw/web-parse-form "title=a&u-title=b" t))
+           (fm-dup-csrf (mw/web-parse-form "_csrf=a&_csrf=b" t))
+           (fm-bad-pct (mw/web-parse-form "a=%ZZ" t))
+           (fm-bad-utf8 (mw/web-parse-form "a=%ff" t))
+           (sh (mw/static-security-headers "text/html; charset=utf-8" t nil))
+           (ent (mw/entropy-expand-chacha20 key 128))
+           (req-ct-ok (wt/make-webreq (wt/ProtoH1) "POST" "/posts" "" "127.0.0.1:8080"
+                        (list (cons "content-type" "application/x-www-form-urlencoded; charset=utf-8")
+                              (cons "x-csrf-token" "tok1"))
+                        #() (wt/ReqEmpty) "" "" 0 ""))
+           (req-ct-dup (wt/make-webreq (wt/ProtoH1) "POST" "/posts" "" "127.0.0.1:8080"
+                         (list (cons "content-type" "application/json")
+                               (cons "x-csrf-token" "a") (cons "X-CSRF-Token" "b"))
+                         #() (wt/ReqEmpty) "" "" 0 "")))
+      (and (chk "mw-session-compact-roundtrip"
+             (match opened
+               ((res/Ok s) (and (equal (mw/sessionpayload-sid s) sid) (fx= (mw/sessionpayload-uid s) 7)))
+               (_ nil)))
+           (chk "mw-session-compact-expired-rejected" (res/err-p expired))
+           (chk "mw-cookie-unique-hit" (match (mw/req-cookie-get-unique req-ok "sid") ((res/Ok v) (equal v tok-val)) (_ nil)))
+           (chk "mw-cookie-unique-dup-rejected" (res/err-p (mw/req-cookie-get-unique req-dup "sid")))
+           (chk "mw-header-unique-and-form-ct"
+             (and (match (mw/req-header-unique req-ct-ok "x-csrf-token") ((res/Ok v) (equal v "tok1")) (_ nil))
+                  (match (mw/req-header-unique req-ct-ok "X-CSRF-Token") ((res/Ok v) (equal v "tok1")) (_ nil))
+                  (res/err-p (mw/req-header-unique req-ct-dup "x-csrf-token"))
+                  (res/err-p (mw/req-header-unique req-ct-dup "X-CSRF-Token"))
+                  (mw/req-form-content-type-p req-ct-ok)
+                  (not (mw/req-form-content-type-p req-ct-dup))))
+           (chk "mw-origin-same-ok" (mw/req-origin-same-p req-ok "http://127.0.0.1:8080"))
+           (chk "mw-origin-null-rejected" (not (mw/req-origin-same-p req-dup "http://127.0.0.1:8080")))
+           (chk "mw-csrf-swar-verify-and-remask"
+             (and (mw/csrf-verify-token key sid csrf-tok)
+                  (not (mw/csrf-verify-token key sid (cat csrf-tok "x")))
+                  (not (null remasked))
+                  (not (equal remasked csrf-tok))
+                  (mw/csrf-verify-token key sid remasked)))
+           (chk "mw-web-parse-form-ok"
+             (match fm-ok
+               ((res/Ok m) (and (equal (get-or m "title" "") "Hello World") (equal (get-or m "body" "") "a <b>")))
+               (_ nil)))
+           (chk "mw-web-parse-form-security-rejects"
+             (and (res/err-p fm-conflict) (res/err-p fm-dup-csrf) (res/err-p fm-bad-pct) (res/err-p fm-bad-utf8)))
+           (chk "mw-static-sec-headers" (fx= (len sh) 6))
+           (chk "mw-entropy-expand-chacha20"
+             (match ent
+               ((res/Ok bs) (and (fx= (len bs) 128) (not (equal (sub bs 0 32) (sub bs 32 64)))))
+               (_ nil))))))
+
+  ;; Build the same four-column schema in either of the tested public/private orders.
+  (def- rpitem-fixture-schema ((id i64) (pk str) (first-text str) (second-text str)) -> dt/TableSchema
+    (dt/make-tableschema id "RpItem" 1 pk
+      (list (dt/make-coldef "id" 'i64 nil "") (dt/make-coldef first-text 'text nil "")
+            (dt/make-coldef second-text 'text nil "") (dt/make-coldef "active" 'bool nil "")) nil 'off))
+
+
+)

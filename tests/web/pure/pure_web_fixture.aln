@@ -1,0 +1,14 @@
+;;; tests/web/pure/pure_web_fixture.aln -- pure_web_fixture helper for pure_web_test.
+
+(module pure_web_fixture
+  (export make-all-bytes make-rep-byte)
+
+
+  ;; Build string of all 256 byte values 0x00..0xff to test RFC 7541 Huffman long codewords (bl=25..30!).
+  (def make-all-bytes ((i i64) (sb !strbuf)) -> str
+    (if (fx>= i 256) (strbuf-to-str sb) (make-all-bytes (fx+ i 1) (strbuf-push-byte! sb i))))
+
+  ;; Build n copies of byte b.
+  (def make-rep-byte ((b i64) (n i64) (sb !strbuf)) -> str
+    (if (fx<= n 0) (strbuf-to-str sb) (make-rep-byte b (fx- n 1) (strbuf-push-byte! sb b))))
+)
