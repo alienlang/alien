@@ -171,10 +171,9 @@
     (if (fx>= i n)
       acc
       (let ((b (at s i)))
-        ;; Unsigned subtraction rejects bytes below the start of each ASCII range.
-        (if (or (u64<= (u64- b 97) 25)
-                (u64<= (u64- b 65) 25)
-                (u64<= (u64- b 48) 9)
+        ;; Clear the case bit for letters and wrap below-range bytes out of the ASCII intervals.
+        (if (or (fx< (fxand (fx- (fxand b 223) 65) 255) 26)
+                (fx< (fxand (fx- b 48) 255) 10)
                 (fx= b 95)
                 (fx= b 45))
           (name-sum s (fx+ i 1) n (fx+ acc b))

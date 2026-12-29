@@ -182,7 +182,7 @@
   ;; Encode a list of i64 values as an MvList of MvInt.
   (def i64-list-to-mv ((xs (list i64))) -> pr/Mv
     (let ((n (len xs)))
-      (if (fx= n 0) (mv-list-0) (pr/MvList (i64-list-mv-loop xs 0 (vec-make n (pr/MvNull)))))))
+      (pr/MvList (i64-list-mv-loop xs 0 (vec-make n (pr/MvNull))))))
 
   ;; Fill an Mv vector from a list of UTF-8 strings.
   (def- str-list-mv-loop ((xs (list str)) (i i64) (out (!vec pr/Mv))) -> (vec pr/Mv)
@@ -191,7 +191,7 @@
   ;; Encode a list of strings as an MvList of MvStr.
   (def str-list-to-mv ((xs (list str))) -> pr/Mv
     (let ((n (len xs)))
-      (if (fx= n 0) (mv-list-0) (pr/MvList (str-list-mv-loop xs 0 (vec-make n (pr/MvNull)))))))
+      (pr/MvList (str-list-mv-loop xs 0 (vec-make n (pr/MvNull))))))
 
   ;; Convert an optional decoded value into Result with STATUS-BAD-REQUEST on nil.
   (def- (opt-req a) ((v (? a))) -> (res/Result a i64)
@@ -277,13 +277,13 @@
     (if (null rs)
       out
       (let* ((r (car rs)) (vs (dbt/dbrow-vals r)) (n (vec-len vs))
-             (mvs (if (fx= n 0) (mv-list-0) (pr/MvList (dbvals-mv-loop vs 0 n (vec-make n (pr/MvNull)))))))
+             (mvs (pr/MvList (dbvals-mv-loop vs 0 n (vec-make n (pr/MvNull))))))
         (dbrows-mv-loop (cdr rs) (fx+ i 1) (vec-set out i (pr/MvList (vec (pr/MvInt (dbt/dbrow-pk r)) mvs)))))))
 
   ;; Encode a list of DbRows as an MvList.
   (def dbrows-to-mv ((rs (list dbt/DbRow))) -> pr/Mv
     (let ((n (len rs)))
-      (if (fx= n 0) (mv-list-0) (pr/MvList (dbrows-mv-loop rs 0 (vec-make n (pr/MvNull)))))))
+      (pr/MvList (dbrows-mv-loop rs 0 (vec-make n (pr/MvNull))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Schema / MobileTable Decoder
@@ -520,7 +520,7 @@
   ;; Encode a list of StructEntry items as MvList.
   (def structs-to-mv ((xs (list sg/StructEntry))) -> pr/Mv
     (let ((n (len xs)))
-      (if (fx= n 0) (mv-list-0) (pr/MvList (structs-mv-loop xs 0 (vec-make n (pr/MvNull)))))))
+      (pr/MvList (structs-mv-loop xs 0 (vec-make n (pr/MvNull))))))
 
   ;; Encode each SegEntry of xs as [kind, name, length, crc32c, cut-lsn, owner-id, def-version] into out from index i.
   (def- segs-mv-loop ((xs (list sg/SegEntry)) (i i64) (out (!vec pr/Mv))) -> (vec pr/Mv)
@@ -537,7 +537,7 @@
   ;; Encode a list of SegEntry items as MvList.
   (def segs-to-mv ((xs (list sg/SegEntry))) -> pr/Mv
     (let ((n (len xs)))
-      (if (fx= n 0) (mv-list-0) (pr/MvList (segs-mv-loop xs 0 (vec-make n (pr/MvNull)))))))
+      (pr/MvList (segs-mv-loop xs 0 (vec-make n (pr/MvNull))))))
 
   ;; Encode each LogEntry of xs as [seq, name, salt-bytes, first-lsn, replay-end-lsn] into out from index i.
   (def- logs-mv-loop ((xs (list sg/LogEntry)) (i i64) (out (!vec pr/Mv))) -> (vec pr/Mv)
@@ -553,7 +553,7 @@
   ;; Encode a list of LogEntry items as MvList.
   (def logs-to-mv ((xs (list sg/LogEntry))) -> pr/Mv
     (let ((n (len xs)))
-      (if (fx= n 0) (mv-list-0) (pr/MvList (logs-mv-loop xs 0 (vec-make n (pr/MvNull)))))))
+      (pr/MvList (logs-mv-loop xs 0 (vec-make n (pr/MvNull))))))
 
   ;; Decode a list of StructEntry values from an MvList (nil on bad request).
   (def- dec-structs-loop ((xs (vec pr/Mv)) (i i64) (acc (list sg/StructEntry))) -> (res/Result (list sg/StructEntry) i64)
@@ -910,13 +910,11 @@
     (let ((p (fx+ off 23)))
       (if (and chk
                (or (fx> (fx+ off 43) end)
-                   (not (fx= (char-code-at raw off) 7))
-                   (not (fx= (bytes-u32-at raw (fx+ off 1)) 3))
-                   (not (fx= (char-code-at raw (fx+ off 5)) 3))
+                   ;; List tag, count 3, integer tag. Mask out the first byte of kind.
+                   (not (fx= (fxand (bytes-u56-at raw off) 281474976710655) 3298534884103))
                    (not (fx= (char-code-at raw (fx+ off 14)) 3))
-                   (not (fx= (char-code-at raw p) 7))
-                   (not (fx= (bytes-u32-at raw (fx+ p 1)) 2))
-                   (not (fx= (char-code-at raw (fx+ p 5)) 3))
+                   ;; List tag, count 2, integer tag. Mask out the first byte of the primary key.
+                   (not (fx= (fxand (bytes-u56-at raw p) 281474976710655) 3298534883847))
                    (not (fx= (char-code-at raw (fx+ p 14)) 7))))
         (values 0 0 0 rem nil)
         (let* ((kind-hi (char-code-at raw (fx+ off 13)))
@@ -1025,25 +1023,25 @@
            (bind (vs p2 rem2) (fast-dec-row-vals raw (fx+ off 42) end nc rem1 is-1p)
              (if (null vs)
                (values nil nil -1 vc dirty nil)
-               (let ((put-op (cd/OpPut tid (dbt/make-dbrow pk vs))))
-                 (if (null (en/tablesnap-seg-view ts))
-                   (let ((cur (cd/delta-lookup (en/tablesnap-delta-rows ts) (en/tablesnap-delta-chunks ts) pk)))
-                     (if (and (fx= kind 1) (not (null cur)))
-                       (values nil nil (STATUS-DUPLICATE-KEY) vc dirty nil)
-                       (let ((nd (if (and (fx= kind 2) (not (null cur))) (cons (cons tid pk) drops) drops)))
-                         (fast-dec-wops-u ts raw p2 end (fx+ i 1) n tid pk rem2 is-1p (cons put-op ops) nd vc dirty))))
-                   (let* ((rg (en/tablesnap-get-row-vcache ts pk vc))
-                          (vc1 (vv/vblkresult-vcache rg))
-                          (d1 (or dirty (vv/vblkresult-dirty rg))))
-                     (match (vv/vblkresult-val rg)
-                       ((res/Err ee)
-                        (values nil nil (status-from-eng ee) vc1 d1 (vv/vblkresult-corrupt-id rg)))
-                       ((res/Ok cur)
-                        (if (and (fx= kind 1) (not (null cur)))
-                          (values nil nil (STATUS-DUPLICATE-KEY) vc1 d1 nil)
-                          (let ((nd (if (and (fx= kind 2) (not (null cur))) (cons (cons tid pk) drops) drops)))
-                            (fast-dec-wops-u ts raw p2 end (fx+ i 1) n tid pk rem2 is-1p
-                                             (cons put-op ops) nd vc1 d1)))))))))))))))
+               (bind (cur vc1 dirty1 status corrupt-id)
+                   (if (null (en/tablesnap-seg-view ts))
+                     (values (cd/delta-lookup (en/tablesnap-delta-rows ts) (en/tablesnap-delta-chunks ts) pk)
+                             vc dirty 0 nil)
+                     (let* ((rg (en/tablesnap-get-row-vcache ts pk vc))
+                            (vc1 (vv/vblkresult-vcache rg))
+                            (d1 (or dirty (vv/vblkresult-dirty rg))))
+                       (match (vv/vblkresult-val rg)
+                         ((res/Err ee)
+                          (values nil vc1 d1 (status-from-eng ee) (vv/vblkresult-corrupt-id rg)))
+                         ((res/Ok row) (values row vc1 d1 0 nil)))))
+                 (cond
+                   ((not (fx= status 0)) (values nil nil status vc1 dirty1 corrupt-id))
+                   ((and (fx= kind 1) (not (null cur))) (values nil nil (STATUS-DUPLICATE-KEY) vc1 dirty1 nil))
+                   (t
+                    (let* ((put-op (cd/OpPut tid (dbt/make-dbrow pk vs)))
+                           (nd (if (and (fx= kind 2) (not (null cur))) (cons (cons tid pk) drops) drops)))
+                      (fast-dec-wops-u ts raw p2 end (fx+ i 1) n tid pk rem2 is-1p
+                                       (cons put-op ops) nd vc1 dirty1))))))))))))
 
   ;; Zero-Mv-allocation fast decode of a local ADMQ OP-WRITE threading VerifiedCache (7 return values; vr holds vcache/dirty/cid).
   (def fast-decode-write-req-vcache ((eng en/Engine) (raw str) (budget i64) (vc vv/VerifiedCache))
