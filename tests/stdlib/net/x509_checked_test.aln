@@ -6,6 +6,7 @@
 
 (import result :as res)
 (import x509_checked :as x509)
+(import checked_tables.rows :only (wrong-row wrong-check all-texts from shifted rep same-bytes?))
 
 (def- u8-list-loop ((out !u8-vec) (xs (list i64)) (i i64)) -> !u8-vec
   (if (null xs) out (u8-list-loop (u8-vec-set out i (car xs)) (cdr xs) (fx+ i 1))))
@@ -210,6 +211,152 @@
     meta
     (spin-into (fx+ i 1) buf (x509/x509-validate-into buf 0 (u8-vec-len buf) 1 4096 32 meta))))
 
+;; Limits and edges. The answers come from RFC 5280 and X.690 and, where a row says so, from the module's own rules.
+
+;; True when slot 0 is rc and every other slot of a result buffer is -1.
+(def- cleared? ((m &i64-vec) (rc i64)) -> bool
+  (and (fx= (i64-vec-len m) 16) (fx= (i64-vec-ref m 0) rc) (cleared-from? m 1)))
+
+;; True when every slot from i on is -1.
+(def- cleared-from? ((m &i64-vec) (i i64)) -> bool
+  (or (fx>= i (i64-vec-len m)) (and (fx= (i64-vec-ref m i) -1) (cleared-from? m (fx+ i 1)))))
+
+;; DER length.
+(def- edge-der-length () -> str
+  (wrong-row
+    (list
+      (vec "DER has no indefinite length" (list 128 5 1 0 0) -3)
+      (vec "the module refuses a length of 2 GiB or more" (list 132 255 0 0 0) -3)
+      (vec "the module refuses a length of exactly 2 GiB" (list 132 128 0 0 0) -3)
+      (vec "the module reads a length below 2 GiB, but the value is cut off" (list 132 127 255 255 255) -2)
+      (vec "127 has the short form" (append (list 129 127) (rep 0 127 nil)) -3)
+      (vec "128 has the long form" (append (list 129 128) (rep 0 128 nil)) 2))
+    (lambda ((b u8-vec) (s i64)) -> i64 (from s (x509/x509-der-read-len b s (u8-vec-len b))))))
+
+;; GeneralNames.
+(def- edge-generalnames () -> str
+  (wrong-row
+    (list
+      (vec "a DNS name is not empty" (list 48 2 130 0) -15)
+      (vec "a DNS name of one byte" (list 48 3 130 1 97) 0)
+      (vec "an IP address has 4 or 16 bytes" (append (list 48 10 135 8) (rep 0 8 nil)) -15)
+      (vec "an IP address is primitive" (list 48 6 167 4 192 0 2 1) -15)
+      (vec "otherName needs its value" (list 48 6 160 4 6 2 42 3) -15)
+      (vec "otherName with type and value" (list 48 11 160 9 6 2 42 3 160 3 12 1 97) 0)
+      (vec "ediPartyName needs partyName" (list 48 8 165 6 160 4 12 2 97 98) -15)
+      (vec "ediPartyName with partyName" (list 48 7 165 5 161 3 12 1 97) 0)
+      (vec "the module takes no NUL in a BMPString name" (list 48 10 165 8 161 6 30 4 0 17 0 0) -15))
+    (lambda ((b u8-vec) (s i64)) -> i64 (x509/x509-validate-san b s (u8-vec-len b)))))
+
+;; KeyUsage.
+(def- edge-keyusage () -> str
+  (wrong-row
+    (list
+      (vec "at least one usage bit is set" (list 3 2 7 0) -13)
+      (vec "keyCertSign and cRLSign" (list 3 2 1 6) 1536)
+      (vec "the module takes encipherOnly alone, which RFC 5280 leaves undefined" (list 3 2 0 1) 256))
+    (lambda ((b u8-vec) (s i64)) -> i64 (x509/x509-validate-key-usage b s (u8-vec-len b)))))
+
+;; BasicConstraints.
+(def- edge-basicconstraints () -> str
+  (wrong-row
+    (list
+      (vec "DER omits the default cA FALSE" (list 48 3 1 1 0) -12)
+      (vec "the longest path length that the module takes is 64" (list 48 6 1 1 255 2 1 64) 65))
+    (lambda ((b u8-vec) (s i64)) -> i64 (x509/x509-validate-basic-constraints b s (u8-vec-len b)))))
+
+;; Other DER values: 0, or the error that the caller asks for, here -5.
+(def- edge-other-der-values () -> str
+  (wrong-row
+    (list
+      (vec "an INTEGER and a NULL" (list 2 1 1 5 0) 0)
+      (vec "tag 0x20 is no type" (list 32 0) -5))
+    (lambda ((b u8-vec) (s i64)) -> i64 (x509/x509-der-validate-seq-tlvs b s (u8-vec-len b) -5))))
+
+;; The remaining edges, one check each.
+(def- edge-checks () -> str
+  (wrong-check
+    (list
+      (cons "extensions need version 3"
+        (fx=
+          (run-val (cert-of nil (list 2 1 1) (alg-sha256) (std-val) (exts-wrap (bc-leaf)) (alg-sha256) (std-sig)) 0)
+          -8))
+      (cons "two OIDs that share a prefix are no duplicates"
+        (let ((c
+                (v3-ext
+                  (append (ext-tlv (list 85 29 119) nil (list 5 0)) (ext-tlv (list 85 29 119 1) nil (list 5 0))))))
+          (fx= (run-val c 0) (u8-vec-len c))))
+      (cons "a year has 12 months"
+        (and (fx= (x509/x509-days-in-month 2024 12) 31) (fx= (x509/x509-days-in-month 2024 13) 0)
+             (fx= (x509/x509-days-in-month 2024 0) 0)))
+      (cons "the module writes no validity that ends before it starts"
+        (fx= (x509/x509-encode-validity-size 20500101000001 20500101000000) -10))
+      (cons "only a CA has a path length"
+        (and (fx= (x509/x509-encode-basic-constraints-size nil 0) -12)
+             (fx= (x509/x509-encode-basic-constraints-size nil -1) 2)))
+      (cons "a path length is not negative; the module writes up to 64"
+        (and (fx= (x509/x509-encode-basic-constraints-size t 64) 8)
+             (fx= (x509/x509-encode-basic-constraints-size t -2) -12)))
+      (cons "KeyUsage without a bit is refused" (fx= (x509/x509-encode-key-usage-size 0) -13))
+      (cons "KeyUsage has nine bits"
+        (and (fx= (x509/x509-encode-key-usage-size 129) -13) (fx= (x509/x509-encode-key-usage-size 128) 5)
+             (fx= (x509/x509-encode-key-usage-size 65408) 5)))
+      (cons "a DNS name has no space, DEL or NUL"
+        (and (fx= (x509/x509-encode-san-dns-check (u8-of (list 32)) 0 1 64 0) -15)
+             (fx= (x509/x509-encode-san-dns-check (u8-of (list 127)) 0 1 64 0) -15)
+             (fx= (x509/x509-encode-san-dns-check (u8-of (list 0)) 0 1 64 0) -15)))
+      (cons "the module writes every printable character from 33 to 126 into a DNS name, more than RFC 5280 allows"
+        (and (fx= (x509/x509-encode-san-dns-check (u8-of (list 33)) 0 1 64 0) 5)
+             (fx= (x509/x509-encode-san-dns-check (u8-of (list 126)) 0 1 64 0) 5)))
+      (cons "unknown flags are not valid" (not (x509/x509-valid? (u8-of nil) 0 0 8 4096 32)))
+      (cons "TRUE is encoded as 255"
+        (same-bytes? (x509/x509-encode-basic-constraints-into t -1 (u8-vec-make 5 9) 0) (list 48 3 1 1 255) 0))
+      (cons "dates before 2050 are UTCTime, later ones GeneralizedTime"
+        (same-bytes? (x509/x509-encode-validity-into 20240229000000 20500101000000 (u8-vec-make 34 9) 0) (std-val)
+          0))
+      (cons "a new result buffer is cleared" (let (((m !i64-vec) (x509/x509-meta-new))) (cleared? m -1)))
+      (cons "bad arguments clear the result buffer"
+        (let (((m !i64-vec) (x509/x509-validate-into (u8-of nil) 0 0 8 4096 32 (i64-vec-make 16 7))))
+          (cleared? m -1)))
+      (cons "an empty input clears the result buffer"
+        (let (((m !i64-vec) (x509/x509-validate-into (u8-of nil) 0 0 0 4096 32 (i64-vec-make 16 7))))
+          (cleared? m -2))))))
+
+;; Offsets above 0. The certificate stands behind ten other bytes, an extension is written behind two.
+(def- edge-offsets () -> str
+  (let* ((c (cert-of nil (list 2 1 1) (alg-sha256) (std-val) nil (alg-sha256) (std-sig)))
+         (n (u8-vec-len c)) (b (shifted 10 c))
+         ((m !i64-vec) (x509/x509-validate-into b 10 n 0 4096 32 (x509/x509-meta-new))))
+    (wrong-check
+      (list
+        (cons "a certificate starts at its offset"
+          (and (fx= (x509/x509-validate b 10 n 0 4096 32) (fx+ n 10)) (fx= (x509/x509-meta-rc m) (fx+ n 10))
+               (x509/x509-valid? b 10 n 0 4096 32) (res/ok-p (x509/x509-validate-checked b 10 n 0 4096 32))))
+        (cons "a validity is written at its offset"
+          (same-bytes? (x509/x509-encode-validity-into 20240229000000 20500101000000 (u8-vec-make 36 170) 2)
+            (append (list 170 170) (std-val)) 0))
+        (cons "BasicConstraints are written at their offset"
+          (same-bytes? (x509/x509-encode-basic-constraints-into t -1 (u8-vec-make 7 170) 2)
+            (list 170 170 48 3 1 1 255) 0))
+        (cons "KeyUsage is written at its offset"
+          (same-bytes? (x509/x509-encode-key-usage-into 128 (u8-vec-make 7 170) 2) (list 170 170 3 3 7 0 128) 0))
+        (cons "a DNS name is read and written at its offset"
+          (same-bytes? (x509/x509-encode-san-dns-into (u8-of (list 32 97 98)) 1 2 (u8-vec-make 8 170) 2)
+            (list 170 170 48 4 130 2 97 98) 0))
+        (cons "only the DNS name itself is checked"
+          (fx= (x509/x509-encode-san-dns-check (u8-of (list 32 97 98)) 1 2 8 2) 6))
+        (cons "what is written has to fit behind the offset"
+          (and (fx= (x509/x509-encode-validity-check 20240229000000 20500101000000 35 2) -1)
+               (fx= (x509/x509-encode-basic-constraints-check t -1 6 2) -1)
+               (fx= (x509/x509-encode-key-usage-check 128 6 2) -1)
+               (fx= (x509/x509-encode-san-dns-check (u8-of (list 97 98)) 0 2 7 2) -1)))))))
+
+;; The first wrong edge, or "".
+(def- wrong-edge () -> str
+  (all-texts
+    (list (edge-der-length) (edge-generalnames) (edge-keyusage) (edge-basicconstraints) (edge-other-der-values)
+          (edge-checks) (edge-offsets))))
+
 (def- test-into-and-encoders () -> bool
   (let* ((ca-c (cert-of (v3-hdr) (list 2 1 42) (alg-sha256) (std-val)
                         (exts-wrap (append (bc-ca (list 2 1 2)) (ku-ext (list 1 6))))
@@ -248,4 +395,5 @@
     ((not (test-valid-and-framing)) (error "x509_checked_test: valid/framing failed"))
     ((not (test-anti-cve-rules)) (error "x509_checked_test: anti-cve failed"))
     ((not (test-into-and-encoders)) (error "x509_checked_test: into/encoders failed"))
+    ((not (equal (wrong-edge) "")) (error (cat "x509_checked_test: " (wrong-edge))))
     (t "X509_CHECKED_OK ALL_TESTS_PASSED")))
