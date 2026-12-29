@@ -1,0 +1,46 @@
+;;; tests/web/proxy_unified_test_mods/pu_loopback.aln -- Shared raw HTTP/1.1 client and loopback backend helpers.
+;;; Topic module of tests/web/server/proxy_unified_test.aln.
+
+(module proxy_unified_test_mods.pu_loopback
+  (export raw-http-get-all start-backend)
+
+  (import result :as res)
+  (import acr_net :as net)
+  (import web.types :as wt)
+  (import web.server :as srv)
+
+  ;; Send a raw HTTP/1.1 request to 127.0.0.1:port and read the response bytes until EOF or timeout.
+  (def raw-http-get-all ((port i64) (wire str)) -> str !io
+    (let ((fd (net/acr-tcp-connect-opt "127.0.0.1" port 3000)))
+      (if (null fd)
+        ""
+        (let* ((_w (net/acr-tcp-write-opt fd wire 3000))
+               (resp (raw-read-eof fd nil 0 3000)))
+          (net/acr-tcp-close fd)
+          resp))))
+
+  ;; Read TCP chunks until EOF or timeout.
+  (def- raw-read-eof ((fd i64) (acc (list str)) (tot i64) (tmo i64)) -> str !io
+    (if (fx>= tot 65536)
+      (bytes-concat (reverse acc))
+      (let ((c (net/acr-tcp-read-opt fd 4096 tmo)))
+        (if (or (null c) (fx= (len c) 0))
+          (if (null acc) "" (bytes-concat (reverse acc)))
+          (raw-read-eof fd (cons c acc) (fx+ tot (len c)) tmo)))))
+
+  ;; Start a loopback AlienWeb backend identifying itself with tag and echoing X-Forwarded-For / Via / hop check.
+  (def start-backend ((tag str)) -> srv/WebServer (!io !fs-ro !actors)
+    (let ((opts (srv/make-webserveropts 1 100 5000 5000 5000 (wt/WEB-DEFAULT-BODY-BYTES) (wt/default-socket-budget) (map))))
+      (match (srv/web-server-start-opts 0
+               (lambda ((req wt/WebReq) (_env wt/ReqEnv)) -> wt/WebResp
+                 (let ((xff (wt/req-header-get req "x-forwarded-for"))
+                       (via (wt/req-header-get req "via"))
+                       (hop (wt/req-header-get req "x-custom-hop")))
+                   (wt/resp-text 200
+                     (cat "backend=" tag "|path=" (wt/webreq-path req)
+                          "|xff=" (if (null xff) "" xff)
+                          "|via=" (if (null via) "" via)
+                          "|hop=" (if (null hop) "none" hop)))))
+               opts)
+        ((res/Ok s) s)
+        ((res/Err e) (error (cat "start-backend failed: " e)))))))

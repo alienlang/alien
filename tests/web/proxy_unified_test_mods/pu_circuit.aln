@@ -1,0 +1,184 @@
+;;; tests/web/proxy_unified_test_mods/pu_circuit.aln -- Circuit breaker hardening and pool lease monitor checks.
+;;; Topic module of tests/web/server/proxy_unified_test.aln.
+
+(module proxy_unified_test_mods.pu_circuit
+  (export test-circuit-breaker-hardening test-pool-lease-monitor)
+
+  (import result :as res)
+  (import acr_net :as net)
+  (import web.types :as wt)
+  (import web.server :as srv)
+  (import web.proxy :as proxy)
+  (import proxy_unified_test_mods.pu_common :only (chk need mk-req hdr-val))
+  (import proxy_unified_test_mods.pu_loopback :only (start-backend))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 6. Regression Tests: Review Hardening (Circuit, Leases, Host, Shutdown)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Verify proxy target parity: q-tail 8B boundary, %4z, >7B end %4, obs-text, and tail %20.
+  (def- check-proxy-target-parity ((pool proxy/ProxyPool) (tcfg proxy/TrustedProxyCfg)
+                                   (ccfg proxy/CircuitCfg)) -> bool (!io !actors)
+    (let* ((mk (lambda ((p str) (q str)) -> wt/WebReq
+                 (wt/make-webreq (wt/ProtoH1) "GET" p q "api.test" nil #()
+                   (wt/ReqEmpty) "127.0.0.1" "" 0 "")))
+           (r-ok (proxy/proxy-pool-forward pool
+                   (funcall mk "/ok12345%20" "") tcfg ccfg "gw"))
+           (r-v5h (proxy/proxy-pool-forward pool
+                    (funcall mk "/123" "56#abcdefg") tcfg ccfg "gw"))
+           (r-v5o (proxy/proxy-pool-forward pool
+                    (funcall mk "/123" (cat "56" (bytes-byte 128) "abcdefg")) tcfg ccfg "gw"))
+           (r-vl2 (proxy/proxy-pool-forward pool
+                    (funcall mk "/123" "56abcdefgh%4") tcfg ccfg "gw"))
+           (r-vl3 (proxy/proxy-pool-forward pool (funcall mk "/a%4z" "") tcfg ccfg "gw"))
+           (r-obs (proxy/proxy-pool-forward pool
+                    (funcall mk (cat "/caf" (bytes-byte 195) (bytes-byte 169)) "")
+                    tcfg ccfg "gw")))
+      (and (chk "proxy-tail-pct20-ok" (fx= (wt/webresp-status r-ok) 200))
+           (chk "proxy-vt05-hash-400" (fx= (wt/webresp-status r-v5h) 400))
+           (chk "proxy-vt05-obs-400" (fx= (wt/webresp-status r-v5o) 400))
+           (chk "proxy-vl02-end-pct4-400" (fx= (wt/webresp-status r-vl2) 400))
+           (chk "proxy-vl03-pct4z-400" (fx= (wt/webresp-status r-vl3) 400))
+           (chk "proxy-obs-text-400" (fx= (wt/webresp-status r-obs) 400)))))
+
+  ;; HIGH-2 regressions: TRACE/CONNECT/bad-path never reset or close circuit, Expect:100-continue stripped,
+  ;; and oversize response bodies never trip a healthy backend's circuit breaker.
+  (def test-circuit-breaker-hardening () -> i64 (!io !fs-ro !actors)
+    (let* ((tcfg (proxy/trusted-proxy-private-cfg 4))
+           ;; 1. Expect header is stripped by proxy-prepare-upstream-headers.
+           (req-exp (mk-req (wt/ProtoH1) "127.0.0.1" "api.test"
+                      (list (cons "Expect" "100-continue") (cons "X-Keep" "yes"))))
+           (up-exp (proxy/proxy-prepare-upstream-headers req-exp tcfg "gw"))
+           ;; 2. Live backend with Expect: 100-continue AND oversize response body (> max-body=8).
+           (b-ok (start-backend "OK"))
+           (p-ok (srv/web-server-port b-ok))
+           (ccfg-small (proxy/make-circuitcfg 2 200 1000 2000 8))
+           (ccfg-norm (proxy/make-circuitcfg 2 150 1000 2000 4096))
+           (pool (match (proxy/proxy-pool-start (list (proxy/upstream-target-new "127.0.0.1" p-ok 1))
+                          (proxy/LbRoundRobin) ccfg-norm)
+                   ((res/Ok pl) pl)
+                   ((res/Err e) (error e))))
+           ;; Live Expect: 100-continue with POST body -> stripped before upstream, gets 200 OK, circuit stays healthy!
+           (req-post-exp (wt/make-webreq (wt/ProtoH1) "POST" "/echo" "" "api.test"
+                           (list (cons "Expect" "100-continue")) #() (wt/ReqBytes "hi") "127.0.0.1" "" 0 ""))
+           (r-exp (proxy/proxy-pool-forward pool req-post-exp tcfg ccfg-norm "gw"))
+           ;; Oversize response body (backend replies > 8 bytes) repeated 4x (> threshold=2) MUST NOT trip circuit!
+           (req-ok (mk-req (wt/ProtoH1) "127.0.0.1" "api.test" nil))
+           (r-big1 (proxy/proxy-pool-forward pool req-ok tcfg ccfg-small "gw"))
+           (r-big2 (proxy/proxy-pool-forward pool req-ok tcfg ccfg-small "gw"))
+           (r-big3 (proxy/proxy-pool-forward pool req-ok tcfg ccfg-small "gw"))
+           (snap-big (need "snap after oversize" (proxy/proxy-pool-snapshot pool)))
+           (tgt-big (pvec-ref snap-big 0))
+           ;; 3. Trip circuit against a closed port (threshold=2, cooldown=150ms), then send TRACE/CONNECT/bad-path
+           ;;    both during AND after cooldown -> circuit MUST stay open and failures MUST NOT reset!
+           (lp-dead (need "dead listen" (net/acr-tcp-listen-opt 0)))
+           (p-dead (cdr lp-dead))
+           (_cl (net/acr-tcp-close (car lp-dead)))
+           (pool2 (match (proxy/proxy-pool-start (list (proxy/upstream-target-new "127.0.0.1" p-dead 1))
+                           (proxy/LbRoundRobin) ccfg-norm)
+                    ((res/Ok pl) pl)
+                    ((res/Err e) (error e))))
+           (_f1 (proxy/proxy-pool-forward pool2 req-ok tcfg ccfg-norm "gw"))
+           ;; Interleave TRACE after 1 failure: MUST NOT reset failures back to 0!
+           (req-tr (wt/make-webreq (wt/ProtoH1) "TRACE" "/" "" "api.test" nil #() (wt/ReqEmpty) "127.0.0.1" "" 0 ""))
+           (req-cn (wt/make-webreq (wt/ProtoH1) "CONNECT" "/" "" "api.test" nil #() (wt/ReqEmpty) "127.0.0.1" "" 0 ""))
+           (req-bp (wt/make-webreq (wt/ProtoH1) "GET" "no-slash" "" "api.test" nil #() (wt/ReqEmpty) "127.0.0.1" "" 0 ""))
+           (req-hp (wt/make-webreq (wt/ProtoH1) "GET" "/a#b" ""
+                     "api.test" nil #() (wt/ReqEmpty) "127.0.0.1" "" 0 ""))
+           (req-hq (wt/make-webreq (wt/ProtoH1) "GET" "/a" "k=1#frag"
+                     "api.test" nil #() (wt/ReqEmpty) "127.0.0.1" "" 0 ""))
+           (req-pe (wt/make-webreq (wt/ProtoH1) "GET" "/%zz" ""
+                     "api.test" nil #() (wt/ReqEmpty) "127.0.0.1" "" 0 ""))
+           (r-tr1 (proxy/proxy-pool-forward pool2 req-tr tcfg ccfg-norm "gw"))
+           (snap-mid (need "snap after trace mid" (proxy/proxy-pool-snapshot pool2)))
+           ;; Second real failure MUST now trip circuit (proving TRACE did not reset failures!).
+           (_f2 (proxy/proxy-pool-forward pool2 req-ok tcfg ccfg-norm "gw"))
+           ;; Wait past 150ms cooldown so target is half-open, then send TRACE, CONNECT, bad-path:
+           ;; MUST return 405/501/400 and NEVER close the open circuit!
+           (_wait (recv-match ((:after 200) t)))
+           (r-tr2 (proxy/proxy-pool-forward pool2 req-tr tcfg ccfg-norm "gw"))
+           (r-cn (proxy/proxy-pool-forward pool2 req-cn tcfg ccfg-norm "gw"))
+           (r-bp (proxy/proxy-pool-forward pool2 req-bp tcfg ccfg-norm "gw"))
+           (r-hp (proxy/proxy-pool-forward pool2 req-hp tcfg ccfg-norm "gw"))
+           (r-hq (proxy/proxy-pool-forward pool2 req-hq tcfg ccfg-norm "gw"))
+           (r-pe (proxy/proxy-pool-forward pool2 req-pe tcfg ccfg-norm "gw"))
+           (snap-open (need "snap still open" (proxy/proxy-pool-snapshot pool2)))
+           (tgt-open (pvec-ref snap-open 0))
+           (_tp (check-proxy-target-parity pool tcfg ccfg-norm)))
+      (srv/web-server-stop b-ok)
+      (proxy/proxy-pool-stop pool)
+      (proxy/proxy-pool-stop pool2)
+      (chk "expect-header-stripped" (and (equal (hdr-val up-exp "expect") "")
+                                         (equal (hdr-val up-exp "x-keep") "yes")))
+      (chk "live-expect-100-returns-200" (fx= (wt/webresp-status r-exp) 200))
+      (chk "oversize-returns-502" (and (fx= (wt/webresp-status r-big1) 502)
+                                       (fx= (wt/webresp-status r-big2) 502)
+                                       (fx= (wt/webresp-status r-big3) 502)))
+      (chk "oversize-does-not-trip-circuit" (and (proxy/upstreamtarget-healthy tgt-big)
+                                                 (fx= (proxy/upstreamtarget-failures tgt-big) 0)
+                                                 (fx= (proxy/upstreamtarget-conns tgt-big) 0)))
+      (chk "trace-mid-405-keeps-failure-count" (and (fx= (wt/webresp-status r-tr1) 405)
+                                                    (fx= (proxy/upstreamtarget-failures (pvec-ref snap-mid 0)) 1)))
+      (chk "trace-connect-badpath-statuses" (and (fx= (wt/webresp-status r-tr2) 405)
+                                                 (fx= (wt/webresp-status r-cn) 501)
+                                                 (fx= (wt/webresp-status r-bp) 400)
+                                                 (fx= (wt/webresp-status r-hp) 400)
+                                                 (fx= (wt/webresp-status r-hq) 400)
+                                                 (fx= (wt/webresp-status r-pe) 400)))
+      (chk "local-rejects-never-close-circuit" (and (not (proxy/upstreamtarget-healthy tgt-open))
+                                                    (fx= (proxy/upstreamtarget-failures tgt-open) 2)
+                                                    (fx= (proxy/upstreamtarget-conns tgt-open) 0)))
+      7))
+
+  ;; Poll pool snapshot until target 0 conns equals want (max tries x 20ms).
+  (def- await-pool-conns ((pool proxy/ProxyPool) (want i64) (tries i64)) -> bool (!io !actors)
+    (let ((sn (proxy/proxy-pool-snapshot pool)))
+      (cond
+        ((and (not (null sn)) (fx= (proxy/upstreamtarget-conns (pvec-ref sn 0)) want)) t)
+        ((fx<= tries 0) nil)
+        (t (recv-match ((:after 20) (await-pool-conns pool want (fx- tries 1))))))))
+
+  ;; Signal sent by the simulated crashing pool caller once its lease is acquired.
+  (data PoolCrashMsg
+    (PcAcquired (ok bool)))
+
+  ;; MEDIUM-1 regressions: crashed pool caller releases conns automatically on DOWN, and duplicate/stale
+  ;; lease reports cannot decrement another active caller's slot.
+  (def test-pool-lease-monitor () -> i64 (!io !actors)
+    (let* ((ccfg (proxy/make-circuitcfg 2 10000 1000 2000 4096))
+           (pool (match (proxy/proxy-pool-start (list (proxy/upstream-target-new "127.0.0.1" 9999 1))
+                          (proxy/LbRoundRobin) ccfg)
+                   ((res/Ok pl) pl)
+                   ((res/Err e) (error e))))
+           ((main-pid (pid PoolCrashMsg)) (self))
+           ;; 1. Spawn a caller that acquires a lease and exits WITHOUT reporting -> DOWN must drop conns back to 0!
+           (_dead-caller (spawn (lambda ()
+                                  (let ((l (proxy/proxy-pool-acquire pool)))
+                                    (send main-pid (PcAcquired (not (null l))))
+                                    (error "simulated-caller-crash")))
+                                nil))
+           (got-lease (recv-match ((PcAcquired ok) ok) ((:after 2000) nil)))
+           (reclaimed (await-pool-conns pool 0 50))
+           ;; 2. Acquire lease A and lease B concurrently; report A TWICE -> conns MUST stay 1 (B's slot intact)!
+           (la (need "lease A" (proxy/proxy-pool-acquire pool)))
+           (lb (need "lease B" (proxy/proxy-pool-acquire pool)))
+           (_ra1 (proxy/proxy-pool-report pool la t))
+           (_ra2 (proxy/proxy-pool-report pool la t))
+           (_ra3 (proxy/proxy-pool-release pool la))
+           (sn-mid (need "snap mid" (proxy/proxy-pool-snapshot pool)))
+           (conns-mid (proxy/upstreamtarget-conns (pvec-ref sn-mid 0)))
+           (_rb (proxy/proxy-pool-report pool lb t))
+           (sn-end (need "snap end" (proxy/proxy-pool-snapshot pool)))
+           (conns-end (proxy/upstreamtarget-conns (pvec-ref sn-end 0)))
+           ;; 3. Stopping pool makes subsequent acquire return nil immediately (< 500ms, zero 5s stall!).
+           (_stop (proxy/proxy-pool-stop pool))
+           (t0 (net/acr-monotonic-ns))
+           (after-stop (proxy/proxy-pool-acquire pool))
+           (el-ms (fx/ (fx- (net/acr-monotonic-ns) t0) 1000000)))
+      (chk "pool-crashed-caller-got-lease" got-lease)
+      (chk "pool-down-reclaimed-conns" reclaimed)
+      (chk "pool-lease-ids-distinct" (not (fx= (proxy/poollease-id la) (proxy/poollease-id lb))))
+      (chk "pool-duplicate-report-preserves-other-slot" (fx= conns-mid 1))
+      (chk "pool-second-report-drops-to-0" (fx= conns-end 0))
+      (chk "pool-stopped-acquire-fast-nil" (and (null after-stop) (fx< el-ms 500)))
+      6)))

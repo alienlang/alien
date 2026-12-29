@@ -1,0 +1,31 @@
+;;; tests/web/proxy_unified_test_mods/pu_common.aln -- Shared assertion, nullable unwrap, WebReq builder and header lookup helpers.
+;;; Topic module of tests/web/server/proxy_unified_test.aln.
+
+(module proxy_unified_test_mods.pu_common
+  (export chk need mk-req hdr-val)
+
+  (import web.types :as wt)
+
+  ;; Fail immediately with a clear diagnostic when an assertion does not hold.
+  (def chk ((label str) (ok bool)) -> bool
+    (if ok t (error (cat "proxy_unified_test FAIL: " label))))
+
+  ;; Unwrap a nullable resource or abort with label.
+  (def (need v) ((label str) (val (? v))) -> v
+    (if (null val) (error (cat "proxy_unified_test FAIL: " label)) val))
+
+  ;; Build a synthetic WebReq for pure proxy header extraction and sanitization tests.
+  (def mk-req ((proto wt/WebProto) (peer str) (auth str) (hdrs (list (pair str str)))) -> wt/WebReq
+    (wt/make-webreq proto "GET" "/test" "" auth hdrs #() (wt/ReqEmpty) peer "" 0 ""))
+
+  ;; Lookup a header case-insensitively in a raw header pair list, or "" if absent.
+  (def hdr-val ((hs (list (pair str str))) (k str)) -> str
+    (let ((lk (wt/ascii-lower k)))
+      (hdr-val-loop hs lk)))
+
+  ;; Tail-recursive header list search helper.
+  (def- hdr-val-loop ((hs (list (pair str str))) (lk str)) -> str
+    (cond
+      ((null hs) "")
+      ((equal (wt/ascii-lower (car (car hs))) lk) (cdr (car hs)))
+      (t (hdr-val-loop (cdr hs) lk)))))
