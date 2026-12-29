@@ -3709,6 +3709,9 @@
          (cur-fast (equal (or (sh/getenv "ALIEN_ML_FAST") "") "1"))
          (want-fast (cond ((eq fmode 'fast) t) ((eq fmode 'full) nil) (t cur-fast))))
     (cond
+      ;; A part of a CI run ends with 0 only after its suites, whatever ML_TEST_ARGS holds.
+      ((and (eq kind 'help) (or tailed (equal (sh/getenv-or "CI" "") "true")))
+       (print-err "Error: --help starts no suite, so it is refused behind --tail and when CI=true") 2)
       ((eq kind 'help) (print-help))
       ((eq kind 'err) (print-err (usage-str)) 2)
       ((not (equal (tail-problem section tail) "")) (print-err (cat "Error: " (tail-problem section tail))) 2)

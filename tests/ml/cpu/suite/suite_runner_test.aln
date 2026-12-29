@@ -300,7 +300,7 @@
 
 ;; `make test-ml-cpu` tells the runner whether it takes the part for the last one, and the runner compares that with its own number
 ;; of parts. A wrong ML_TEST_TAIL ends the run before any suite starts, also when only the runner has got one part more. A run by
-;; hand without ML_TEST_TAIL, the whole suite and other sections are free.
+;; hand without ML_TEST_TAIL, the whole suite and other sections are free. Only such a run may ask for help, which ends with 0.
 (def- tail-checks ((dir str) (runner str)) -> bool (!io !fs !fs-ro !exec !try)
   (let* ((src (read-file "tests/ml/run_ml_tests.aln")) (i (parts-at src)) (n (s/parse-uint (sub src i (digits-end src i)))) (last (cat "cpu_" (sub "abcdefghijklmnopqrstuvwxyz" (fx- n 1) n)))
          (copy (sh/path-join dir "run_ml_tests.aln")) (_w (write-file copy (one-part-more src)))
@@ -310,6 +310,9 @@
              (check (cat what ": exit status, suites started and message with '" words "'")
                (list (str (car r)) (sh/read-file-or (sh/path-join dir "log") "") (if (s/contains (cdr r) words) "yes" (cdr r))) (list "2" "" "yes")))))
          (starts (lambda ((what str) (run str) (args (list str))) -> bool (check (cat what ": the run starts") (s/contains (cdr (run-out dir run args)) "=== Running ") t)))
+         (help (lambda ((ci str) (args (list str))) -> str
+           (let ((r (sh/exec-in-dir (sh/path-join dir "repo") (append (stub-env dir "") (list (cons "CI" ci))) (cons runner args) "")))
+             (cat (str (at r 0)) (if (s/contains (at r 1) "--fast / --full") " with the text" "")))))
          (of (lambda ((parts i64)) -> str (cat " of the " (str parts) " parts of cpu in this runner, so it needs ML_TEST_TAIL="))))
     (check (cat "a runner with one part more does not compile: " (at b 2)) (at b 0) 0)
     (refused "the first part with 1" runner "1" "cpu_a" (cat "cpu_a is part 1" (of n) "0, not 1"))
@@ -321,6 +324,9 @@
     (starts "one part more, with 0 for the last but one" more (list "--tail" "0" "--fast" "--jobs" "2" last))
     (starts "the last part by hand" runner (list "--fast" "--jobs" "2" last))
     (starts "another section with 0" runner (list "--tail" "0" "--fast" "rt_aln_a"))
+    (check "help for a part" (help "" (list "--tail" "0" "--fast" "--jobs" "2" "--help" "cpu_a")) "2")
+    (check "help in CI" (help "true" (list "--fast" "--jobs" "2" "--help" "cpu_a")) "2")
+    (check "help by hand" (help "" (list "--help")) "0 with the text")
     (check "make with ML_TEST_TAIL=0" (make-line (list "ML_TEST_TAIL=0") nil) "./tests/ml/run_ml_tests.aln --tail 0 --fast ")
     (check "make with ML_TEST_TAIL=1" (make-line (list "ML_TEST_TAIL=1") nil) "./tests/ml/run_ml_tests.aln --tail 1 --fast ")
     (check "make with ML_TEST_TAIL in the environment" (make-line nil "0") "./tests/ml/run_ml_tests.aln --tail 0 --fast ")
