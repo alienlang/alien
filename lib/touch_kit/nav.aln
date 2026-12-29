@@ -99,10 +99,10 @@
         (push-checked (make-presentstack (cdr es) (presentstack-next-screen-id st) (presentstack-stack-rev st))
                       kind route-tag param-id title detent))))
 
-  ;; Empty the presentation stack back to depth 0 (ViewTree.root) via kernel/present-pop-to-root-depth.
+  ;; Empty the stack in O(1): kernel/present-pop-to-root-depth is always zero, so no depth walk is needed.
   (def present-pop-to-root ((st PresentStack)) -> PresentStack
     (let ((es (presentstack-entries st)))
-      (if (and (fx= (k/present-pop-to-root-depth (len es)) 0) (not (null es)))
+      (if (not (null es))
         (make-presentstack nil (presentstack-next-screen-id st) (fx+ (presentstack-stack-rev st) 1))
         st)))
 

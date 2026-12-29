@@ -160,6 +160,22 @@
       ((res/Ok st1) (push-n-navs st1 (fx- n 1)))
       ((res/Err _) st))))
 
+;; Check that root pops preserve the allocator and increment only a nonempty stack's revision, including fixnum wrap.
+(def- test-root-metadata ((es (list nav/NavPresentEntry)) (rows (list (vec i64)))) -> i64 !io
+  (if (null rows) 0
+    (let* ((sid (at (car rows) 0)) (rev (at (car rows) 1))
+           (st (nav/make-presentstack es sid rev)) (got (nav/present-pop-to-root st))
+           (want (nav/make-presentstack nil sid (if (null es) rev (fx+ rev 1)))))
+      (fx+ (chk (equal got want) (cat "pop-to-root metadata at depth " (str (len es)) ": " (str (car rows))))
+           (test-root-metadata es (cdr rows))))))
+
+;; Cover empty, legal, and caller-constructed over-capacity stacks without relying on push admission.
+(def- test-root-depths ((depth i64) (es (list nav/NavPresentEntry))) -> i64 !io
+  (if (fx> depth 16) 0
+    (fx+ (test-root-metadata es (list (vec 1 0) (vec 4294967295 99) (vec 4294967296 -1)
+                                    (vec -1 -1152921504606846976) (vec 0 1152921504606846975)))
+         (test-root-depths (fx+ depth 1) (cons (nav/make-navpresententry (fx+ depth 1) 1 "route" depth "Title" 0) es)))))
+
 ;; Test PresentStack z-order, SHEET->ALERT replace, pop-to-root, stale pop, and allocator exhaustion.
 (def- test-present-stack () -> i64 !io
   (let* ((s0 (nav/present-init))
@@ -375,7 +391,7 @@
   (let* ((rows (collapse-edge-rows))
          (fails (fx+ (chk (fx= (len rows) 8) "exact 8 one-unit collapse cases")
                      (fx+ (fx+ (test-collapse-kernel) (test-collapse-edges rows))
-                          (fx+ (test-screen-id-range) (fx+ (test-present-stack) (test-deep-link)))))))
+                          (fx+ (test-screen-id-range) (fx+ (test-root-depths 0 nil) (fx+ (test-present-stack) (test-deep-link))))))))
     (if (fx= fails 0)
       (progn (print "[PASS] test_nav_collapse (I_MOB_MIN + 2^40 + one-unit steps + screen ids + PresentStack + deep-link)")
              0)
