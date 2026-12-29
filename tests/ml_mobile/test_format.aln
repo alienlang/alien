@@ -13,6 +13,8 @@
 ;;; ext/ml_mobile/ampk_view_s.aln, must change some verdict; and leading/trailing guard canaries must fault.
 ;;; Usage: test_format.aln [--fast|--full] SCRATCH_DIR
 ;;;        test_format.aln --emit DIR   (writes DIR/format_fixtures.bin and DIR/format_expected.txt)
+;;; The compiler, target and mutation arms run as bounded parallel legs (mlm_leg_pool.aln, MLM_LEG_JOBS),
+;;; each in its own scratch subdirectory; output and counts keep the serial order. --leg is the parent's re-entry.
 
 (import sh :as sh)
 (import str :as s)
@@ -22,13 +24,15 @@
 (import ml_mobile.ampk_check :as ac)
 (import mlm_abi_check :as abi)
 (import mlm_test_common :as tc)
+(import mlm_leg_pool :as pool)
 (import mlm_xxh64 :as xh)
 (import mlm_fixture_lib :as fx)
 
 ;; The test files this suite executes, by group. The manifest audit (tools/scripts/check-test-hygiene.aln)
 ;; reads only this table, and the builds below take every tests/ml_mobile path from it through inputs-of.
 (def- suite-inputs () -> (list (pair str (list str)))
-  (list (cons "xxh-probe" (list "tests/ml_mobile/harness/rt_xxh64_probe.aln"))
+  (list (cons "self" (list "tests/ml_mobile/test_format.aln"))
+        (cons "xxh-probe" (list "tests/ml_mobile/harness/rt_xxh64_probe.aln"))
         (cons "format-hosted" (list "tests/ml_mobile/harness/rt_format_harness.aln"))
         (cons "mem" (list "tests/ml_mobile/harness/rt_freestanding_mem.aln"))
         (cons "io" (list "tests/ml_mobile/harness/rt_nolibc.aln"))
@@ -512,22 +516,22 @@
       (progn (print-err (cat "[FAIL] format unreadable input " label ": rc=" (str (at r1 0)) "," (str (at r2 0)))) 1))))
 
 ;; The guard canaries: leading and trailing guard pages must fault natively and on AArch64 under qemu.
-(def- run-canaries ((dir str)) -> i64 (!io !fs-ro !exec)
+;; a64 is the harness the AArch64 leg built; this leg builds only its own native canary binary.
+(def- run-canaries ((dir str) (a64 str)) -> i64 (!io !fs-ro !exec)
   (let ((cl (sh/sys-which "clang")) (lld (tc/find-lld)) (qemu (sh/find-qemu-aarch64)))
     (if (null cl)
       (tc/skip "format guard canaries: clang not found")
       (let* ((bin (cat dir "/format-canary")) (c (fx/build-hosted cl (list "-O2") (inputs-of "format-hosted") bin))
-             (a64 (cat dir "/format-a64"))
-             (native (if (fx= (at c 0) 0) (+ (tc/canary-run "format" "native lead" dir (list bin "--canary" "lead"))
-                                               (tc/canary-run "format" "native trail" dir (list bin "--canary" "trail"))
-                                               (run-unreadable "native" dir (list bin)))
+             (native (if (fx= (at c 0) 0) (pool/add-counts (tc/canary-run "format" "native lead" dir (list bin "--canary" "lead"))
+                                               (pool/add-counts (tc/canary-run "format" "native trail" dir (list bin "--canary" "trail"))
+                                                               (run-unreadable "native" dir (list bin))))
                        (progn (print-err (cat "[FAIL] format guard canaries build: " (at c 2))) 1))))
-        (fx+ native
+        (pool/add-counts native
              (if (or (null lld) (null qemu) (not (sh/file-p a64)))
                (tc/skip "format guard canaries AArch64: ld.lld, qemu-aarch64 or the AArch64 harness missing")
-               (+ (tc/canary-run "format" "aarch64 lead" dir (list qemu "-cpu" "max" a64 "--canary" "lead"))
-                    (tc/canary-run "format" "aarch64 trail" dir (list qemu "-cpu" "max" a64 "--canary" "trail"))
-                    (run-unreadable "aarch64" dir (list qemu "-cpu" "max" a64)))))))))
+               (pool/add-counts (tc/canary-run "format" "aarch64 lead" dir (list qemu "-cpu" "max" a64 "--canary" "lead"))
+                    (pool/add-counts (tc/canary-run "format" "aarch64 trail" dir (list qemu "-cpu" "max" a64 "--canary" "trail"))
+                                      (run-unreadable "aarch64" dir (list qemu "-cpu" "max" a64))))))))))
 
 ;; Source mutations of the prefix and TENSORS entry points in ext/ml_mobile/ampk_validate_plan_s.als.
 (def- mutations () -> (list (pair str str))
@@ -650,22 +654,27 @@
         (cons "0 262144)" "0 262145)") (cons "0x2b800000" "0x2b7fffff") (cons "0x14000000" "0x14000001")
         (cons "(!= (ptr-load-u32 a (shr off 2)) 0)" "(< off 0)") (cons "44 43) (* 256 off)" "44 43) off")))
 
-;; Build and run every container mutation; returns failures.
-(def- run-mutations ((fix str) (expected str) (dir str)) -> i64 (!io !fs !fs-ro !exec)
-  (let* ((gc (sh/sys-which "gcc")) (cc (if (null gc) (sh/sys-which "clang") gc)))
-    (if (null cc)
-      (tc/skip "format mutation self-check: no gcc or clang")
-      (let* ((objs (fx/companions cc (inputs-of "format-hosted") dir))
-             (leaves (append (fixed-header-mutations) (prefix-mutations) (tensor-mutations)
-                             (count-mutations) (meta-mutations)))
-             (bad (fx+ (fx/run-mutants "format" cc objs 0 leaves fix expected dir)
-                       (fx/run-mutants "format" cc objs 2 (mutations) fix expected dir))))
-        (if (fx= bad 0)
-          (print (cat "[PASS] format mutation self-check: every one of "
-                      (cat (str (+ (len (mutations)) (len leaves)))
-                      " container validator mutations changes a verdict")))
-          nil)
-        bad))))
+;; The compiler mutation legs use, when the host has one.
+(def- mutation-cc () -> (? str) !exec
+  (let ((gc (sh/sys-which "gcc"))) (if (null gc) (sh/sys-which "clang") gc)))
+
+;; The mutation compiler inside a leg; the parent only submits mutation legs when one exists.
+(def- need-mutation-cc () -> str !exec
+  (let ((cc (mutation-cc))) (if (null cc) (error "format mutation leg without gcc or clang") cc)))
+
+;; Every container leaf mutant, in table order. The parent cuts this list into contiguous shards, so
+;; the shards together still visit each mutant exactly once.
+(def- leaf-mutations () -> (list (pair str str))
+  (append (fixed-header-mutations) (prefix-mutations) (tensor-mutations) (count-mutations) (meta-mutations)))
+
+;; How many mutants the self-check covers, for the parent's summary line.
+(def- mutation-total () -> i64
+  (+ (len (mutations)) (len (leaf-mutations))))
+
+;; One shard [lo, hi) of one validator part, with its own companions in its own directory.
+(def- run-mut-shard ((cc str) (fix str) (expected str) (dir str) (part i64) (ms (list (pair str str))))
+  -> i64 (!io !fs !fs-ro !exec)
+  (fx/run-mutants "format" cc (fx/companions cc (inputs-of "format-hosted") dir) part ms fix expected dir))
 
 ;;; ---- Entry ----
 
@@ -680,9 +689,83 @@
   (let ((rd (sh/resolve-scratch-dir base "run")))
     (if (null rd) (error (cat "[FAIL] could not create a fresh per-invocation scratch dir under " base)) (car rd))))
 
+;; One parallel leg, re-entered by the parent as --leg ID DIR TIER FIX EXPECTED [ARGS...]. The leg reads
+;; the parent's fixtures and expected verdicts and builds only inside its own directory.
+(def- run-leg ((args (list str))) -> i64 (!io !exec !fs !fs-ro)
+  (let* ((id (car args)) (dir (cadr args)) (opts (if (equal (at args 2) "--full") (list "-O0" "-O2" "-O3" "-Os") (list "-O2")))
+         (fix (at args 3)) (expected (at args 4)) (want (s/split-lines (read-file expected)))
+         (hosted (inputs-of "format-hosted"))
+         (r (cond
+              ((equal id "xxh") (xh/native dir (input-of "xxh-probe")))
+              ((equal id "pure") (pool/add-counts (check-constants)
+                                                  (pool/add-counts (pool/add-counts (check-golden) (check-layout-rules))
+                                                                 (check-refusals (refusals) 0))))
+              ((or (equal id "clang") (equal id "gcc")) (fx/run-native "format" id opts hosted fix want dir))
+              ((equal id "ubsan") (fx/run-ubsan "format" hosted fix want dir))
+              ((equal id "asan") (fx/run-asan "format" hosted fix want dir))
+              ((equal id "aarch64") (fx/run-aarch64 "format" (input-of "format-hosted") (input-of "mem") (input-of "io") fix want dir))
+              ((equal id "canaries") (run-canaries dir (at args 5)))
+              ((equal id "wasm") (fx/run-wasm "format" (input-of "format-wasm") (input-of "mem") (input-of "wasm-region") (input-of "wasm-driver") fix want dir))
+              ((equal id "archive") (fx/run-archive "format" hosted fix want dir))
+              ((s/starts-with id "mut-a")
+               (run-mut-shard (need-mutation-cc) fix expected dir 0
+                              (pool/slice-of (leaf-mutations) (s/parse-int-strict (at args 5)) (s/parse-int-strict (at args 6)))))
+              ((s/starts-with id "mut-b")
+               (run-mut-shard (need-mutation-cc) fix expected dir 2
+                              (pool/slice-of (mutations) (s/parse-int-strict (at args 5)) (s/parse-int-strict (at args 6)))))
+              (t (error (cat "unknown format leg " id))))))
+    (pool/finish-leg (cons r 0))))
+
+;; Contiguous mutant shards, one per pool worker, under PREFIX.
+(def- mutation-specs ((prefix str) (shared (list str)) (k i64) (n i64) (total i64)) -> (list (pair str (list str)))
+  (if (fx>= k n)
+    nil
+    (cons (cons (cat prefix (str k))
+                (append shared (list (str (fx/ (fx* k total) n)) (str (fx/ (fx* (fx+ k 1) total) n)))))
+          (mutation-specs prefix shared (fx+ k 1) n total))))
+
+;; Shard results with ids PREFIX0..PREFIX(n-1), in that order.
+(def- numbered-results ((rs (list (vec any))) (prefix str) (k i64) (n i64)) -> (list (vec any))
+  (if (fx>= k n) nil (cons (pool/leg-of rs (cat prefix (str k))) (numbered-results rs prefix (fx+ k 1) n))))
+
+;; Every arm over the parent's fixtures. The mutation shards and the slow target arms go into the pool
+;; first; the guard canaries reuse the AArch64 harness, so they run after that barrier, and the parent
+;; prints every leg where the serial walk printed it.
+(def- run-arms ((full bool) (dir str) (fix str) (expected str)) -> i64 (!io !exec !fs !fs-ro !try !actors)
+  (let* ((script (input-of "self"))
+         (shared (list (if full "--full" "--fast") fix expected))
+         (cc (mutation-cc))
+         (nshards (if (null cc) 0 (pool/leg-jobs)))
+         (mut-specs (if (null cc) nil (append (mutation-specs "mut-a" shared 0 nshards (len (leaf-mutations)))
+                                              (mutation-specs "mut-b" shared 0 nshards (len (mutations))))))
+         (stage1 (pool/run-legs script dir full
+                                (append mut-specs
+                                        (list (cons "aarch64" shared) (cons "wasm" shared) (cons "archive" shared)
+                                              (cons "asan" shared) (cons "clang" shared) (cons "gcc" shared)
+                                              (cons "ubsan" shared) (cons "xxh" shared) (cons "pure" shared)))))
+         (stage2 (pool/run-legs script dir full
+                                (list (cons "canaries" (append shared (list (cat (pool/leg-dir dir "aarch64") "/format-a64")))))))
+         (head (pool/fold-legs (list (pool/leg-of stage1 "xxh") (pool/leg-of stage1 "pure")
+                                     (pool/leg-of stage1 "clang") (pool/leg-of stage1 "gcc")
+                                     (pool/leg-of stage1 "ubsan") (pool/leg-of stage1 "asan")
+                                     (pool/leg-of stage1 "aarch64") (car stage2) (pool/leg-of stage1 "wasm"))))
+         (mut (if (null cc)
+                (tc/skip "format mutation self-check: no gcc or clang")
+                (let ((bad (pool/fold-legs (append (numbered-results stage1 "mut-a" 0 nshards)
+                                                   (numbered-results stage1 "mut-b" 0 nshards)))))
+                  (if (fx= bad 0)
+                    (print (cat "[PASS] format mutation self-check: every one of "
+                                (cat (str (mutation-total)) " container validator mutations changes a verdict")))
+                    nil)
+                  bad))))
+    (pool/add-counts (pool/add-counts head mut) (pool/fold-leg (pool/leg-of stage1 "archive")))))
+
 ;; Entry: --emit DIR writes the container fixtures for tests/tooling/run_sanitizers_test.aln; otherwise run the full suite.
-(def- run-cli () -> i64 (!io !exec !fs !fs-ro)
-  (let* ((args (cdr (sys-argv)))
+(def- run-cli () -> i64 (!io !exec !fs !fs-ro !try !actors)
+  (let ((args0 (cdr (sys-argv))))
+    (if (and (pairp args0) (equal (car args0) "--leg"))
+      (run-leg (cdr args0))
+      (let* ((args args0)
          (emit (and (pairp args) (equal (car args) "--emit")))
          (full (and (pairp args) (equal (car args) "--full")))
          (rest (if (and (pairp args) (or emit full (equal (car args) "--fast"))) (cdr args) args))
@@ -697,29 +780,22 @@
          (expected (cat dir "/format_expected.txt"))
          (want (fx/write-fixtures fxs fix expected)))
     (if emit
-      (let ((bad (fx+ (fx/check-valid "format" (fx/valid-packages) 0) (fx/check-cases "format" cases))))
+      (let ((bad (pool/add-counts (fx/check-valid "format" (fx/valid-packages) 0) (fx/check-cases "format" cases))))
         (if (fx= bad 0)
           (progn (print (cat "[PASS] format fixtures written: " (cat (str (len want)) (cat " records in " dir)))) 0)
           (progn (print-err (cat "[FAIL] format fixtures: " (cat (str bad) " expectation(s) failed, so the verdicts were not confirmed"))) 1)))
       (let* ((_i (print (cat "[INFO] " (cat (str (len (fx/valid-packages))) (cat " valid packages, " (cat (str (len cases)) (cat " targeted container cases, "
                                      (cat (str nrand) " random container mutants"))))))))
-             (expect-fails (fx+ (fx/check-valid "format" (fx/valid-packages) 0) (fx/check-cases "format" cases)))
+             (expect-fails (pool/add-counts (fx/check-valid "format" (fx/valid-packages) 0) (fx/check-cases "format" cases)))
              (_e (if (fx= expect-fails 0) (print "[PASS] format expectations: every valid package accepted, every container case gives its written rule (Alien checker)") nil))
-             (hosted (inputs-of "format-hosted"))
-             (opts (if full (list "-O0" "-O2" "-O3" "-Os") (list "-O2")))
-             (total (fx+ (fx+ (fx+ expect-fails (fx+ (xh/native dir (input-of "xxh-probe")) (check-constants))) (fx+ (fx+ (check-golden) (check-layout-rules)) (check-refusals (refusals) 0)))
-                         (fx+ (fx+ (fx/run-native "format" "clang" opts hosted fix want dir) (fx/run-native "format" "gcc" opts hosted fix want dir))
-                              (fx+ (fx+ (fx/run-ubsan "format" hosted fix want dir) (fx/run-asan "format" hosted fix want dir))
-                                   (fx+ (fx+ (fx/run-aarch64 "format" (input-of "format-hosted") (input-of "mem") (input-of "io") fix want dir)
-                                             (fx+ (run-canaries dir) (fx/run-wasm "format" (input-of "format-wasm") (input-of "mem") (input-of "wasm-region") (input-of "wasm-driver") fix want dir)))
-                                        (fx+ (run-mutations fix expected dir) (fx/run-archive "format" hosted fix want dir)))))))
+             (total (pool/add-counts expect-fails (run-arms full dir fix expected)))
              (fails (tc/fails-of total))
              (skips (tc/skips-of total)))
         (cond
           ((not (fx= fails 0)) (print-err (cat "[FAIL] format: " (cat (str fails) " check(s) failed"))) 1)
           ((fx> skips 0) (print (cat "[PASS-WITH-SKIPS] format: " (cat (str skips) " skipped checks above are NOT verified"))) 0)
-          (t (print "[PASS] format: both checkers agree on every fixture, 0 skipped") 0))))))
+          (t (print "[PASS] format: both checkers agree on every fixture, 0 skipped") 0))))))))
 
 ;; Refuse to run with a harness literal that differs from the headers.
-(def xa-cli-main () -> i64 (!io !exec !fs !fs-ro)
+(def xa-cli-main () -> i64 (!io !exec !fs !fs-ro !try !actors)
   (if (abi/layouts-ok-p "") (run-cli) 1))

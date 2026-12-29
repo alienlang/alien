@@ -5,12 +5,15 @@
 ;;; (docs/ALIEN-ML-MOBILE-DESIGN.md, Sections 5 and 10.2). Fixed edge blocks carry expectations written
 ;;; out independently of the reference, and malformed vector files must be rejected.
 ;;; Usage: test_kernels_bitexact.aln [--fast|--full] SCRATCH_DIR (--fast builds -O2 only)
+;;; The compiler and target arms run as bounded parallel legs (mlm_leg_pool.aln, MLM_LEG_JOBS), each in its
+;;; own scratch subdirectory; output and counts keep the serial order. --leg is the parent's re-entry.
 
 (import sh :as sh)
 (import str :as s)
 (import kernels_pack :as kp)
 (import mlm_abi_check :as abi)
 (import mlm_test_common :as tc)
+(import mlm_leg_pool :as pool)
 (import kernels_bitexact.quant_vectors :as qv)
 (import kernels_bitexact.math_vectors :as mv)
 (import kernels_bitexact.harness :as kh)
@@ -35,7 +38,9 @@
 ;; The test files this suite executes, by group. The manifest audit (tools/scripts/check-test-hygiene.aln)
 ;; reads only this table, and the builds below take every tests/ml_mobile path from it through input-of.
 (def- suite-inputs () -> (list (pair str (list str)))
-  (list (cons "tier-facts" (list "tests/ml_mobile/harness/rt_tier_facts.aln"))
+  (list (cons "self" (list "tests/ml_mobile/test_kernels_bitexact.aln"))
+        (cons "pool-self-test" (list "tests/ml_mobile/test_leg_pool.aln"))
+        (cons "tier-facts" (list "tests/ml_mobile/harness/rt_tier_facts.aln"))
         (cons "mem" (list "tests/ml_mobile/harness/rt_freestanding_mem.aln"))
         (cons "io" (list "tests/ml_mobile/harness/rt_nolibc.aln"))
         (cons "wasm-region" (list "tests/ml_mobile/harness/rt_wasm_region.aln"))
@@ -53,12 +58,68 @@
 (def- opt-levels ((full bool)) -> (list str)
   (if full (list "-O0" "-O2" "-O3" "-Os") (list "-O2")))
 
+;; One parallel leg, re-entered by the parent as --leg ID DIR TIER VFILE NRECORDS [NATIVE-DIR]. Each leg
+;; builds only inside its own directory and reads the parent's vector file; the native canary and hostile
+;; legs also read the -O2 harness a compiler leg built, which is why the parent runs them after a barrier.
+(def- run-leg ((args (list str))) -> i64 (!io !exec !fs !fs-ro !try)
+  (let* ((id (car args)) (dir (cadr args)) (full (equal (at args 2) "--full")) (opts (opt-levels full))
+         (inputs (harness-inputs))
+         (vec-path (cons (at args 3) (cat "[PASS] " (cat (at args 4) " kernel records bit-exact"))))
+         (native-dir (if (fx> (len args) 5) (at args 5) dir))
+         (bad (if (or (equal id "negatives") (equal id "wasm") (equal id "aarch64")) (kp/emit-bad-khv1 dir) nil))
+         (nan-on (or (equal id "negatives") (equal id "ubsan") (equal id "aarch64") (equal id "wasm")))
+         (nan (if nan-on (kh/write-nan-records dir) 0))
+         (r (cond
+              ((or (equal id "clang") (equal id "gcc")) (kh/run-matrix inputs id opts dir vec-path))
+              ((equal id "negatives")
+               (let ((cc (or (sh/sys-which "clang") (sh/sys-which "gcc"))))
+                 (if (null cc)
+                   (tc/skip "harness negative cases: no C compiler (clang, gcc) found")
+                   (let ((hb (cat native-dir (cat "/harness-" (cat (sh/basename cc) "-O2")))))
+                     (pool/add-counts (kh/run-khv1-negatives (list hb) nil "native harness" bad)
+                          (kh/run-nan-records (list hb) nil "native harness" dir))))))
+              ((equal id "hostile") (kh/run-hostile-native native-dir vec-path))
+              ((equal id "asan") (kh/run-sanitized inputs dir vec-path))
+              ((equal id "archive") (kh/run-archive-vectors inputs dir vec-path))
+              ((equal id "wasm") (kh/run-wasm inputs opts dir vec-path bad))
+              ((equal id "ubsan") (kh/run-ubsan-trap inputs dir vec-path))
+              ((equal id "aarch64") (kh/run-aarch64 inputs opts dir vec-path bad))
+              (t (error (cat "unknown bit-exact kernels leg " id))))))
+    (pool/finish-leg (cons (pool/add-counts nan r) 0))))
+
+;; Every build arm over the parent's vectors. Stage one runs the independent arms side by side; the native
+;; canaries and the hostile rerun reuse the preferred compiler's -O2 harness, so they wait for that barrier
+;; and the parent still prints every leg where the serial walk printed it.
+(def- run-arms ((full bool) (dir str) (vfile str) (n i64)) -> i64 (!io !exec !fs !fs-ro !try !actors)
+  (let* ((script (input-of "self"))
+         (shared (list (if full "--full" "--fast") vfile (str n)))
+         (stage1 (pool/run-legs script dir full
+                                (list (cons "clang" shared) (cons "gcc" shared) (cons "asan" shared)
+                                      (cons "archive" shared) (cons "wasm" shared) (cons "ubsan" shared)
+                                      (cons "aarch64" shared))))
+         (native-dir (pool/leg-dir dir (if (sh/sys-which "clang") "clang" "gcc")))
+         (stage2 (pool/run-legs script dir full
+                                (list (cons "negatives" (append shared (list native-dir)))
+                                      (cons "hostile" (append shared (list native-dir)))))))
+    (pool/fold-legs (list (at stage1 0) (at stage1 1) (at stage2 0) (at stage2 1) (at stage1 2)
+                          (at stage1 3) (at stage1 4) (at stage1 5) (at stage1 6)))))
+
+;; Exercise the leg result protocol before trusting it for the kernel builds.
+(def- run-pool-self-test ((dir str)) -> i64 (!io !exec)
+  (let* ((script (input-of "pool-self-test"))
+         (r (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" script "--self-test" script
+                               (pool/leg-dir dir "pool-test")) "")))
+    (if (equal (at r 1) "") nil (print (s/rstrip-nl (at r 1))))
+    (if (equal (at r 2) "") nil (print-err (s/rstrip-nl (at r 2))))
+    (if (fx= (at r 0) 0) 0 1)))
+
 ;; Write the vectors, check the reference's independent expectations, then run every build.
 ;; With `--emit-dq8 PATH`, writes only the canonical DQ8 subset and exits (shared with Wave 7); with
 ;; `--valgrind VG DIR`, runs only the Memcheck tier.
-(def- run-cli () -> i64 (!io !exec !fs !fs-ro !try)
+(def- run-cli () -> i64 (!io !exec !fs !fs-ro !try !actors)
   (let ((args (cdr (sys-argv))))
     (cond
+      ((and (pairp args) (equal (car args) "--leg")) (run-leg (cdr args)))
       ((and (pairp args) (equal (car args) "--emit-dq8") (pairp (cdr args)))
        (qv/emit-dq8-file (car (cdr args))))
       ((and (pairp args) (equal (car args) "--valgrind") (pairp (cdr args)) (pairp (cdr (cdr args))))
@@ -68,38 +129,19 @@
              (rest (if (and (pairp args) (or (equal (car args) "--full") (equal (car args) "--fast"))) (cdr args) args))
              (dir0 (if (null rest) "/tmp/ampk-kernels" (car rest)))
              (dir1 (if (s/starts-with dir0 "/") dir0 (sh/path-join (sh/cwd) dir0)))
-             (opts (opt-levels full))
-             (inputs (harness-inputs))
              (_ (sh/mkdir-p dir1))
              (dir (kh/fresh-run-dir dir1))
              (vfile (cat dir "/kernel_vectors.bin"))
              (edges (qv/all-edges))
-             (ref-fails (fx+ (fx+ (fx+ (qv/check-edges edges 0) (qv/check-hand-dq (qv/hand-dq)))
-                                  (fx+ (qv/check-hand-dqk (qv/hand-dqk)) (qv/check-layout-roundtrips)))
-                             (fx+ (fx+ (qv/check-ref-hostile) (kp/self-test-kernels-pack dir))
-                                  (fx+ (qv/check-zero-rules) (qv/check-plus-zero-start)))))
+             (ref-fails (pool/add-counts (pool/add-counts (pool/add-counts (qv/check-edges edges 0) (qv/check-hand-dq (qv/hand-dq)))
+                                  (pool/add-counts (qv/check-hand-dqk (qv/hand-dqk)) (qv/check-layout-roundtrips)))
+                             (pool/add-counts (pool/add-counts (qv/check-ref-hostile) (kp/self-test-kernels-pack dir))
+                                  (pool/add-counts (qv/check-zero-rules) (qv/check-plus-zero-start)))))
              (lines (all-lines))
-             (p-rc (fx+ (kp/pack-kernel-lines lines vfile) (kh/write-nan-records dir)))
-             (_ (if (fx= p-rc 0) (print (cat "[INFO] wrote " (cat (str (len lines)) (cat " KHV1 vector records to "
-                 vfile)))) nil))
-             (bad-cases (if (fx= p-rc 0) (kp/emit-bad-khv1 dir) nil))
-             (vec-path (cons vfile (cat "[PASS] " (cat (str (len lines)) " kernel records bit-exact"))))
-             (native (if (fx= p-rc 0) (fx+ (kh/run-matrix inputs "clang" opts dir vec-path) (kh/run-matrix inputs "gcc" opts dir vec-path))
-                 0))
-             (cc (or (sh/sys-which "clang") (sh/sys-which "gcc")))
-             (neg (cond
-                    ((not (fx= p-rc 0)) 0)
-                    ((null cc) (tc/skip "harness negative cases: no C compiler (clang, gcc) found"))
-                    (t (let ((hb (cat dir (cat "/harness-" (cat (sh/basename cc) "-O2")))))
-                         (fx+ (kh/run-khv1-negatives (list hb) nil "native harness" bad-cases)
-                              (kh/run-nan-records (list hb) nil "native harness" dir))))))
-             (fails (fx+ (fx+ (fx+ ref-fails p-rc) native)
-                         (if (not (fx= p-rc 0))
-                           0
-                           (fx+ (fx+ neg (kh/run-hostile-native dir vec-path))
-                                (fx+ (fx+ (fx+ (kh/run-sanitized inputs dir vec-path) (kh/run-archive-vectors inputs dir vec-path))
-                                          (kh/run-wasm inputs opts dir vec-path bad-cases))
-                                     (fx+ (kh/run-ubsan-trap inputs dir vec-path) (kh/run-aarch64 inputs opts dir vec-path bad-cases))))))))
+             (p-rc (pool/add-counts (kp/pack-kernel-lines lines vfile) (kh/write-nan-records dir)))
+             (_ (if (fx= p-rc 0) (print (cat "[INFO] wrote " (cat (str (len lines)) " KHV1 vector records"))) nil))
+             (fails (pool/add-counts (pool/add-counts ref-fails p-rc)
+                        (pool/add-counts (run-pool-self-test dir) (if (fx= p-rc 0) (run-arms full dir vfile (len lines)) 0)))))
         (cond
           ((not (fx= (tc/fails-of fails) 0))
            (print-err (cat "[FAIL] bit-exact kernels: " (cat (str (tc/fails-of fails)) " check(s) failed")))
@@ -111,5 +153,5 @@
           (t (print "[PASS] bit-exact kernels: every build matches the Alien reference, 0 skipped") 0)))))))
 
 ;; Refuse to run with a harness literal that differs from the headers.
-(def xa-cli-main () -> i64 (!io !exec !fs !fs-ro !try)
+(def xa-cli-main () -> i64 (!io !exec !fs !fs-ro !try !actors)
   (if (abi/layouts-ok-p "") (run-cli) 1))

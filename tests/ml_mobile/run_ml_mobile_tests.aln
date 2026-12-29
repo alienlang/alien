@@ -44,9 +44,11 @@
            (list "abi pins wasm32 clang, ampk.h first:") (list "abi pins wasm32 clang, ampk_numerics.h first:")
            (list "abi pins host clang++, ampk.h first:") (list "abi pins host g++, ampk.h first:") (list "abi pins:")))
     ((equal id "kernels")
-     (list (list "harness rejects" "harness negative cases") (list "tier clang-o2" "bit-exact kernels clang")
+     (list (list "leg pool self-test") (list "harness rejects" "harness negative cases") (list "tier clang-o2" "bit-exact kernels clang")
            (list "tier gcc-o2" "bit-exact kernels gcc") (list "asan+ubsan") (list "trapping ubsan")
-           (list "hostile caller environment") (list "aarch64") (list "wasm32") (list "libampk.a") (list "bit-exact kernels:")))
+           (list "hostile caller environment")
+           (list "native harness keeps signaling nan words" "harness negative cases")
+           (list "aarch64") (list "wasm32") (list "libampk.a") (list "bit-exact kernels:")))
     ((equal id "builds")
      (list (list "unit lists") (list "shipped-object audit") (list "isa audit") (list "x86-64 fma audit") (list "wasm32")
            (list "footprint") (list "full attention stack") (list "fp environment") (list "dispatch") (list "guard") (list "decoded")
@@ -849,7 +851,7 @@
       (if err (print-err ln) (print ln))
       (echo-lines (cdr lines) err (if (s/starts-with (s/trim ln) "[SKIP]") (put seen (s/trim ln) t) seen)))))
 
-;; Report every result #(id rc out err ms) in order: (failed suites . distinct skip lines).
+;; Report results in submission order, omitting elapsed time so worker count does not change stdout.
 (def- report ((results (list (vec any))) (fails i64) (seen (map str bool))) -> (pair i64 (map str bool)) !io
   (if (null results)
     (cons fails seen)
@@ -857,7 +859,7 @@
            (rc (at r 1))
            (out (at r 2))
            (err (at r 3))
-           (_ (print (cat "=== suite " (cat (at r 0) (cat " (rc=" (cat (str rc) (cat ", " (cat (str (at r 4)) " ms)"))))))))
+           (_ (print (cat "=== suite " (at r 0) " (rc=" (str rc) ")")))
            (seen2 (echo-lines (s/split-lines err) t (echo-lines (s/split-lines out) nil seen)))
            (missing (missing-families (at r 0) (cat out (cat "\n" err))))
            (bad (or (not (fx= rc 0)) (s/contains out "[FAIL]") (s/contains err "[FAIL]") (pairp missing))))
