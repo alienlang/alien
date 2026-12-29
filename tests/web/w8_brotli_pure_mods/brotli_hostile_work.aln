@@ -1,0 +1,98 @@
+;;; tests/web/w8_brotli_pure_mods/brotli_hostile_work.aln -- hostile table-init, repeat-expansion and inverse-MTF streams against the work budget.
+
+(module w8_brotli_pure_mods.brotli_hostile_work
+  (export test-hostile-work-streams)
+  (import brotli :as br)
+  (import w8_brotli_pure_mods.brotli_fixtures :only (chk))
+  (import w8_brotli_pure_mods.brotli_bit_writer :only (Bw bw-new bw-put bw-put-rep bw-finish bw-simple1 bw-complex-2sym))
+
+  ;; Write a valid complex prefix code using code-17 zero repeats expanding 249 zero entries + 2 symbols of len 1.
+  (def- bw-complex-rep17 ((w Bw)) -> Bw
+    (let* ((w1 (bw-put w 0 2))                   ;; hskip=0
+           (w2 (bw-put w1 7 4))                 ;; cl[1]=1 (0111)
+           (w3 (bw-put-rep w2 0 2 5))           ;; cl[2,3,4,0,5]=0
+           (w4 (bw-put w3 7 4))                 ;; cl[17]=1 (0111); Kraft=0 -> sym 1=bit0, sym 17=bit1
+           (w5 (bw-put (bw-put w4 1 1) 2 3))    ;; rep17 extra=2 -> r=5 (5 zeros)
+           (w6 (bw-put (bw-put w5 1 1) 5 3))    ;; rep17 extra=5 -> r=32 (+27 zeros)
+           (w7 (bw-put (bw-put w6 1 1) 6 3)))   ;; rep17 extra=6 -> r=249 (+217 zeros)
+      (bw-put (bw-put w7 0 1) 0 1)))            ;; lens[249]=1, lens[250]=1; Kraft=0
+
+  ;; Repeat emitting a complex tree writer k times.
+  (def- bw-rep-complex ((w Bw) (k i64) (rep17 bool)) -> Bw
+    (if (fx<= k 0) w
+      (bw-rep-complex (if rep17 (bw-complex-rep17 w) (bw-complex-2sym w)) (fx- k 1) rep17)))
+
+  ;; Build a valid 1-byte compressed meta-block with 1 or 256 literal trees (complex 2sym or rep17) to test work budget.
+  (def- build-hostile-trees-stream ((ntrees i64) (rep17 bool)) -> str
+    (let* ((w0 (bw-put (bw-put (bw-put (bw-put (bw-put (bw-new) 0 1) 1 1) 0 1) 0 2) 0 16)) ;; WBITS=16, ISLAST=1, MLEN=1
+           (w1 (bw-put (bw-put (bw-put w0 0 1) 0 1) 0 1))                                  ;; NBLTYPES L=1, I=1, D=1
+           (w2 (bw-put (bw-put (bw-put w1 0 2) 0 4) 0 2))                                  ;; NPOSTFIX=0, NDIRECT=0, cmode=0
+           (w3 (if (fx= ntrees 1)
+                 (bw-put w2 0 1)
+                 (let* ((wa (bw-put (bw-put (bw-put w2 1 1) 7 3) 127 7))                   ;; NTREESL=256
+                        (wb (bw-put wa 0 1))                                               ;; RLEMAX=0
+                        (wc (bw-simple1 wb 0 8)))                                          ;; cmap-l all 0
+                   (bw-put wc 0 1))))                                                      ;; IMTF=0
+           (w4 (bw-put w3 0 1))                                                            ;; NTREESD=1
+           (w5 (bw-rep-complex w4 ntrees rep17))                                           ;; literal trees
+           (w6 (bw-simple1 w5 8 10))                                                       ;; cmd tree: sym 8 (ins=1, cpy=2)
+           (w7 (bw-simple1 w6 0 6))                                                        ;; dist tree: sym 0
+           (w8 (bw-put w7 0 1)))                                                           ;; 1 literal bit (sym 0 or 249)
+      (bw-finish w8)))
+
+  ;; Build a 1-byte compressed meta-block with NBLTYPESL=256, NTREESL=256, cmap=all-255, and configurable IMTF bit.
+  (def- build-hostile-imtf-stream ((use-imtf bool)) -> str
+    (let* ((w0 (bw-put (bw-put (bw-put (bw-put (bw-put (bw-new) 0 1) 1 1) 0 1) 0 2) 0 16)) ;; WBITS=16, ISLAST=1, MLEN=1
+           (w1 (bw-put (bw-put (bw-put w0 1 1) 7 3) 127 7))                                ;; NBLTYPESL=256
+           (w2 (bw-put (bw-simple1 (bw-simple1 w1 0 9) 0 5) 0 2))                          ;; bt-l, bc-l, init-blen=1
+           (w3 (bw-put (bw-put w2 0 1) 0 1))                                               ;; NBLTYPES I=1, D=1
+           (w4 (bw-put-rep (bw-put (bw-put w3 0 2) 0 4) 0 2 256))                          ;; NPF=0, NDIR=0, 256 cmodes
+           (w5 (bw-put (bw-put (bw-put w4 1 1) 7 3) 127 7))                                ;; NTREESL=256
+           (w6 (bw-put (bw-simple1 (bw-put w5 0 1) 255 8) (if use-imtf 1 0) 1))            ;; cmap all 255, IMTF=use-imtf
+           (w7 (bw-put w6 0 1))                                                            ;; NTREESD=1
+           (w8 (bw-simple-n w7 256 65 8))                                                  ;; 256 1-sym lit trees ('A')
+           (w9 (bw-simple1 w8 8 10))                                                       ;; cmd tree: sym 8 (ins=1)
+           (w10 (bw-simple1 w9 0 6)))                                                      ;; dist tree: sym 0
+      (bw-finish w10)))
+
+  ;; Build a 1-byte-output mega-tree bomb with 256 lit + 256 cmd (alpha=704) + 256 dist complex trees.
+  (def- build-mega-tree-bomb () -> str
+    (let* ((w0 (bw-put (bw-put (bw-put (bw-put (bw-put (bw-new) 0 1) 1 1) 0 1) 0 2) 0 16)) ;; WBITS=16, ISLAST=1, MLEN=1
+           (w1 (bw-put (bw-put (bw-put (bw-put w0 0 1) 1 1) 7 3) 127 7))                    ;; NBLTYPESL=1, NBLTYPESI=256
+           (w2 (bw-put (bw-simple1 (bw-simple1 w1 0 9) 0 5) 0 2))                          ;; bt-i, bc-i, init-blen=1
+           (w3 (bw-put (bw-put (bw-put (bw-put w2 0 1) 0 2) 0 4) 0 2))                     ;; NBLTYPESD=1, NPF=0, NDIR=0, cmode=0
+           (w4 (bw-put (bw-simple1 (bw-put (bw-put (bw-put (bw-put w3 1 1) 7 3) 127 7) 0 1) 0 8) 0 1)) ;; NTREESL=256
+           (w5 (bw-put (bw-simple1 (bw-put (bw-put (bw-put (bw-put w4 1 1) 7 3) 127 7) 0 1) 0 8) 0 1)) ;; NTREESD=256
+           (w6 (bw-rep-complex (bw-rep-complex (bw-rep-complex w5 256 nil) 256 nil) 256 nil)))
+      (bw-finish (bw-put w6 0 1))))
+
+  ;; Emit k identical 1-symbol simple prefix codes.
+  (def- bw-simple-n ((w Bw) (k i64) (sym i64) (albits i64)) -> Bw
+    (if (fx<= k 0) w (bw-simple-n (bw-simple1 w sym albits) (fx- k 1) sym albits)))
+
+  ;; Verify hostile table-init, repeat-expansion, and inverse-MTF streams trip BrotliWorkBudget cleanly.
+  (def test-hostile-work-streams ((d br/BrotliDict)) -> bool
+    (let ((ok-2sym (build-hostile-trees-stream 1 nil))
+          (bomb-2sym (build-hostile-trees-stream 256 nil))
+          (bomb-768 (build-mega-tree-bomb))
+          (ok-rep17 (build-hostile-trees-stream 1 t))
+          (bomb-rep17 (build-hostile-trees-stream 256 t))
+          (ok-noimtf (build-hostile-imtf-stream nil))
+          (bomb-imtf (build-hostile-imtf-stream t)))
+      (and (chk "1 complex 2-sym tree decodes cleanly"
+                (equal (br/brotli-decompress-limits d ok-2sym 16 65536) (br/BrotliOk (bytes-byte 0))))
+           (chk "256 complex 2-sym trees trip BrotliWorkBudget (alphabet + table-init charge)"
+                (equal (br/brotli-decompress-limits d bomb-2sym 16 65536) (br/BrotliWorkBudget)))
+           (chk "768 complex lit+cmd+dist mega-tree bomb trips BrotliWorkBudget"
+                (equal (br/brotli-decompress-limits d bomb-768 1 16777216) (br/BrotliWorkBudget)))
+           (chk "1 complex rep-17 tree decodes cleanly"
+                (equal (br/brotli-decompress-limits d ok-rep17 16 65536) (br/BrotliOk (bytes-byte 249))))
+           (chk "256 complex rep-17 trees trip BrotliWorkBudget (repeat-expansion charge)"
+                (equal (br/brotli-decompress-limits d bomb-rep17 16 65536) (br/BrotliWorkBudget)))
+           (chk "16384-entry cmap without IMTF decodes cleanly"
+                (equal (br/brotli-decompress-limits d ok-noimtf 16 65536) (br/BrotliOk "A")))
+           (chk "16384-entry cmap with IMTF=1 v=255 trips BrotliWorkBudget (1+v IMTF charge)"
+                (equal (br/brotli-decompress-limits d bomb-imtf 16 65536) (br/BrotliWorkBudget)))
+           (chk "256 complex trees rejected by aux-cap when capped below finished tables"
+                (equal (br/brotli-decompress-aux-cap d bomb-2sym 16 65536 8 4096)
+                       (br/BrotliUnsupported "aux-tables")))))))

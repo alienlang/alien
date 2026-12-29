@@ -1,0 +1,70 @@
+;;; tests/web/w8_brotli_pure_mods/brotli_huff_bounds.aln -- forged counts, tables and indices at the brotli_huff entrypoints.
+
+(module w8_brotli_pure_mods.brotli_huff_bounds
+  (export test-huff-forged-bounds)
+  (import result :as res)
+  (import brotli_huff :as bh)
+  (import w8_brotli_pure_mods.brotli_fixtures :only (chk))
+
+  ;; Verify hostile brotli_huff entrypoints (negative/oversized counts and forged cmap indices) fail closed.
+  (def test-huff-forged-bounds () -> bool
+    (let* ((st (bh/br-bits-new "a" 100 100))
+           (st-huge (bh/br-bits-new "a" 100 200000000)))
+      (and (chk "br-read-cmodes rejects negative count"
+                (match (bh/br-read-cmodes st -1) ((res/Err (bh/HuffCorrupt _)) t) (_ nil)))
+           (chk "br-read-cmodes rejects > 256 count"
+                (match (bh/br-read-cmodes st 257) ((res/Err (bh/HuffCorrupt _)) t) (_ nil)))
+           (chk "br-read-prefix-trees-flat rejects huge count without OOM"
+                (match (bh/br-read-prefix-trees-flat st 200000000 256) ((res/Err (bh/HuffAux)) t) (_ nil)))
+           (chk "br-read-prefix-trees-flat rejects zero and negative count and accepts count=1"
+                (let ((st-s1 (bh/br-bits-new (cat (bytes-byte 17) (bytes-byte 4) (bytes-byte 0) (bytes-byte 0)) 100 1000)))
+                  (and (match (bh/br-read-prefix-trees-flat st-s1 0 256) ((res/Err (bh/HuffCorrupt _)) t) (_ nil))
+                       (match (bh/br-read-prefix-trees-flat st -5 256) ((res/Err (bh/HuffCorrupt _)) t) (_ nil))
+                       (match (bh/br-read-prefix-trees-flat st-s1 1 256) ((res/Ok _) t) (_ nil)))))
+           (chk "aux-fits? exact Stage (a) boundary, negative aux/cap, and 61-bit wraparound"
+                (let* ((bs-c (cat (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0)))
+                       (bs-s (cat (bytes-byte 17) (bytes-byte 4) (bytes-byte 0) (bytes-byte 0)))
+                       (st-cw (bh/make-brbits bs-c 5 0 0 0 1000 1152921504606846970 1152921504606846975))
+                       (st-sw (bh/make-brbits bs-s 4 0 0 0 1000 1152921504606846973 1152921504606846975))
+                       (st-s-fit (bh/make-brbits bs-s 4 0 0 0 1000 0 9))
+                       (st-s-short (bh/make-brbits bs-s 4 0 0 0 1000 0 8))
+                       (st-c-fit (bh/make-brbits bs-c 5 0 0 0 1000 0 576))
+                       (st-c-short (bh/make-brbits bs-c 5 0 0 0 1000 0 575))
+                       (st-c-neg-cur (bh/make-brbits bs-c 5 0 0 0 1000 -10 1000))
+                       (st-c-wrap-cap (bh/make-brbits bs-c 5 0 0 0 1000 1000 -1152921504606846976)))
+                  (and (equal (bh/br-read-prefix-code st-cw 256) (res/Err (bh/HuffAux)))
+                       (equal (bh/br-read-prefix-code st-sw 256) (res/Err (bh/HuffAux)))
+                       (match (bh/br-read-prefix-code st-s-fit 256) ((res/Ok _) t) (_ nil))
+                       (equal (bh/br-read-prefix-code st-s-short 256) (res/Err (bh/HuffAux)))
+                       (equal (bh/br-read-prefix-code st-c-fit 256) (res/Err (bh/HuffCorrupt "cl-empty")))
+                       (equal (bh/br-read-prefix-code st-c-short 256) (res/Err (bh/HuffAux)))
+                       (equal (bh/br-read-prefix-code st-c-neg-cur 256) (res/Err (bh/HuffAux)))
+                       (equal (bh/br-read-prefix-code st-c-wrap-cap 256) (res/Err (bh/HuffAux))))))
+           (chk "br-read-context-map rejects > 16M map-size even with huge max-aux"
+                (match (bh/br-read-context-map st-huge 200000000 2) ((res/Err (bh/HuffAux)) t) (_ nil)))
+           (chk "br-read-context-map rejects num-trees > 256 (prevents MTF OOB)"
+                (match (bh/br-read-context-map st-huge 16 257) ((res/Err (bh/HuffCorrupt _)) t) (_ nil)))
+           (chk "br-read-prefix-code rejects alpha <= 0 and > 16M"
+                (and (match (bh/br-read-prefix-code st 0) ((res/Err (bh/HuffCorrupt _)) t) (_ nil))
+                     (match (bh/br-read-prefix-code st -5) ((res/Err (bh/HuffCorrupt _)) t) (_ nil))
+                     (match (bh/br-read-prefix-code st 20000000) ((res/Err (bh/HuffCorrupt _)) t) (_ nil))))
+           (chk "br-huff-decode rejects forged empty/short/subtable-OOB HuffTable"
+                (let ((st4 (bh/br-bits-new (cat (bytes-byte 255) (bytes-byte 255) (bytes-byte 255) (bytes-byte 255)) 100 1000))
+                      (ht-empty (bh/make-hufftable (i32-vec-make 0 0) 0 0))
+                      (ht-short (bh/make-hufftable (i32-vec-make 4 0) 8 4))
+                      (ht-sub (bh/make-hufftable (i32-vec-make 2 (fxor (fxshl 10 5) 17)) 1 2)))
+                  (and (match (bh/br-huff-decode st4 ht-empty) ((res/Err (bh/HuffCorrupt _)) t) (_ nil))
+                       (match (bh/br-huff-decode st4 ht-short) ((res/Err (bh/HuffCorrupt _)) t) (_ nil))
+                       (match (bh/br-huff-decode st4 ht-sub) ((res/Err (bh/HuffCorrupt _)) t) (_ nil)))))
+           (chk "br-charge-aux rejects forged negative aux without 61-bit wrap"
+                (let ((st-neg (bh/make-brbits "a" 1 0 0 0 100 -10 1152921504606846975)))
+                  (equal (bh/br-charge-aux st-neg 1 0) (res/Err (bh/HuffAux)))))
+           (chk "br-copy-backref-4 ignores OOB or non-positive distance without crashing"
+                (let* (((b0 !u8-vec) (u8-vec-make 4 7))
+                       ((b1 !u8-vec) (bh/br-copy-backref-4 b0 3 1 4))
+                       ((b2 !u8-vec) (bh/br-copy-backref-4 b1 -1 1 2))
+                       ((b3 !u8-vec) (bh/br-copy-backref-4 b2 0 2 5)))
+                  (and (fx= (u8-vec-len b3) 4) (fx= (u8-vec-ref b3 0) 7))))
+           (chk "br-pack-cmap handles forged out-of-range tree index without OOB"
+                (let ((packed (bh/br-pack-cmap (i32-vec-make 1 999) (i32-vec-make 1 42) t)))
+                  (and (fx= (i32-vec-len packed) 1) (fx= (i32-vec-ref packed 0) 0))))))))

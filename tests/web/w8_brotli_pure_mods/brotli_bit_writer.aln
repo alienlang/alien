@@ -1,0 +1,45 @@
+;;; tests/web/w8_brotli_pure_mods/brotli_bit_writer.aln -- LSB bit-writer and the prefix codes shared by the constructed streams.
+
+(module w8_brotli_pure_mods.brotli_bit_writer
+  (export Bw bw-bc bw-new bw-put bw-put-rep bw-finish bw-simple1 bw-complex-2sym)
+
+  ;; Pure LSB bit-writer for constructing exact RFC 7932 hostile and boundary Brotli bitstreams.
+  (struct Bw (bb i64) (bc i64) (bytes (list i64)))
+
+  ;; Empty bit-writer.
+  (def bw-new () -> Bw (make-bw 0 0 nil))
+
+  ;; Flush complete bytes from bb/bc into bytes list.
+  (def- bw-flush ((bb i64) (bc i64) (acc (list i64))) -> Bw
+    (if (fx< bc 8)
+      (make-bw bb bc acc)
+      (bw-flush (fxshr bb 8) (fx- bc 8) (cons (fxand bb 255) acc))))
+
+  ;; Write n bits (0 <= n <= 24) little-endian into bw.
+  (def bw-put ((w Bw) (val i64) (n i64)) -> Bw
+    (let* ((mask (fx- (fxshl 1 n) 1))
+           (bb (fxor (bw-bb w) (fxshl (fxand val mask) (bw-bc w))))
+           (bc (fx+ (bw-bc w) n)))
+      (bw-flush bb bc (bw-bytes w))))
+
+  ;; Repeat writing val (n bits) count times into bw.
+  (def bw-put-rep ((w Bw) (val i64) (n i64) (k i64)) -> Bw
+    (if (fx<= k 0) w (bw-put-rep (bw-put w val n) val n (fx- k 1))))
+
+  ;; Convert reversed byte list to string.
+  (def- bytes-list->str ((xs (list i64)) (sb !strbuf)) -> str
+    (if (null xs) (strbuf-to-str sb) (bytes-list->str (cdr xs) (strbuf-push-byte! sb (car xs)))))
+
+  ;; Finalize bit-writer with zero padding to byte boundary.
+  (def bw-finish ((w Bw)) -> str
+    (let* ((w1 (if (fx> (bw-bc w) 0) (bw-put w 0 (fx- 8 (bw-bc w))) w))
+           (xs (reverse (bw-bytes w1))))
+      (bytes-list->str xs (strbuf-new (len xs)))))
+
+  ;; Write a 1-symbol simple prefix code for symbol sym with alphabet bit width albits.
+  (def bw-simple1 ((w Bw) (sym i64) (albits i64)) -> Bw
+    (bw-put (bw-put (bw-put w 1 2) 0 2) sym albits))
+
+  ;; Write a minimal valid 2-symbol complex prefix code (cl[1]=1, cl[2]=1; lens[0]=1, lens[1]=1; 12 bits).
+  (def bw-complex-2sym ((w Bw)) -> Bw
+    (bw-put (bw-put (bw-put (bw-put w 0 2) 7 4) 7 4) 0 2)))

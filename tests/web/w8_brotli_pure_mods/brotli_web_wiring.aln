@@ -1,0 +1,58 @@
+;;; tests/web/w8_brotli_pure_mods/brotli_web_wiring.aln -- br in static bundles and in request decoding.
+
+(module w8_brotli_pure_mods.brotli_web_wiring
+  (export test-br-wiring)
+  (import result :as res)
+  (import brotli :as br)
+  (import web.types :as wt)
+  (import web.http_cond :as hc)
+  (import web.static_bundle :as sb)
+  (import web.compress_static :as cstat)
+  (import web.compress_req :as creq)
+  (import w8_brotli_pure_mods.brotli_fixtures :only (chk hx sample-plain sample-br))
+
+  ;; Verify web.compress_static verified br registration and web.compress_req opt-in br decoding (§6.4).
+  (def test-br-wiring ((d br/BrotliDict)) -> bool
+    (let* ((plain (sample-plain))
+           (br-ok (sample-br))
+           (b0 (match (sb/static-bundle-add-asset (sb/static-bundle-empty) "/assets" "/static/app.txt" plain "\"id1\"" nil)
+                 ((res/Ok b) b) ((res/Err m) (error m))))
+           (b1 (match (cstat/static-bundle-add-precompressed-br b0 "/static/app.txt" br-ok d)
+                 ((res/Ok b) b) ((res/Err m) (error m))))
+           (bad-mismatch (cstat/static-bundle-add-precompressed-br b0 "/static/app.txt" (hx "40001048656c6c6f03") d))
+           (bad-corrupt (cstat/static-bundle-add-precompressed-br b0 "/static/app.txt" (hx "ff00ff") d))
+           ;; Default req-decode-cfg MUST NOT accept br (415).
+           (def-plan (match (creq/req-decode-cfg-validate (creq/req-decode-cfg-default))
+                       ((res/Ok p) p) ((res/Err m) (error m))))
+           (br-req (wt/make-webreq (wt/ProtoH1) "POST" "/api" "" "localhost"
+                     (list (cons "content-encoding" "br")) #() (wt/ReqBytes br-ok) "127.0.0.1" "" 0 ""))
+           (def-res (creq/req-decode def-plan br-req))
+           ;; Opt-in plan with br enabled decodes valid br and maps errors structurally.
+           (opt-cfg (creq/make-reqdecodecfg 262144 4096 100 8 (list (hc/CodingGzip) (hc/CodingBr)) 8388608))
+           (opt-plan (match (creq/req-decode-cfg-validate opt-cfg) ((res/Ok p) p) ((res/Err m) (error m))))
+           (dec-ok (creq/req-decode opt-plan br-req))
+           (br-trail-req (wt/make-webreq (wt/ProtoH1) "POST" "/api" "" "localhost"
+                           (list (cons "content-encoding" "br")) #() (wt/ReqBytes (cat br-ok "X")) "127.0.0.1" "" 0 ""))
+           (br-win24-req (wt/make-webreq (wt/ProtoH1) "POST" "/api" "" "localhost"
+                           (list (cons "content-encoding" "br")) #() (wt/ReqBytes (hx "3f")) "127.0.0.1" "" 0 ""))
+           (small-cfg (creq/make-reqdecodecfg 262144 100 100 8 (list (hc/CodingBr)) 8388608))
+           (small-plan (match (creq/req-decode-cfg-validate small-cfg) ((res/Ok p) p) ((res/Err m) (error m)))))
+      (and (chk "static br registered" (has (get-or (sb/staticbundle-encoded b1) "/static/app.txt" (map)) "br"))
+           (chk "static br mismatch rejected" (match bad-mismatch ((res/Err _) t) (_ nil)))
+           (chk "static br corrupt rejected" (match bad-corrupt ((res/Err _) t) (_ nil)))
+           (chk "default req plan rejects br with 415"
+                (match def-res ((creq/ReqDecodeReject 415 _ _) t) (_ nil)))
+           (chk "opt-in req plan decodes br"
+                (match dec-ok
+                  ((creq/ReqDecoded r2)
+                   (match (wt/webreq-body r2) ((wt/ReqBytes s) (equal s plain)) (_ nil)))
+                  (_ nil)))
+           (chk "opt-in req br trailing -> 400 DecodeTrailing"
+                (match (creq/req-decode opt-plan br-trail-req)
+                  ((creq/ReqDecodeReject 400 (creq/DecodeTrailing) _) t) (_ nil)))
+           (chk "opt-in req br WBITS=24 (>8MiB) -> 400 DecodeUnsupported"
+                (match (creq/req-decode opt-plan br-win24-req)
+                  ((creq/ReqDecodeReject 400 (creq/DecodeUnsupported _) _) t) (_ nil)))
+           (chk "opt-in req br output limit -> 413 DecodeOutputLimit"
+                (match (creq/req-decode small-plan br-req)
+                  ((creq/ReqDecodeReject 413 (creq/DecodeOutputLimit) _) t) (_ nil)))))))

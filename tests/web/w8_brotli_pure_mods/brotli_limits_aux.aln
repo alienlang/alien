@@ -1,0 +1,50 @@
+;;; tests/web/w8_brotli_pure_mods/brotli_limits_aux.aln -- outcome precedence, work budgets and auxiliary-table caps.
+
+(module w8_brotli_pure_mods.brotli_limits_aux
+  (export test-precedence-and-aux-caps)
+  (import brotli :as br)
+  (import w8_brotli_pure_mods.brotli_fixtures :only (chk hx sample-br))
+
+  ;; Verify strict Wave 8 §6.3 outcome precedence, work budgets, and lowered-cap Stage (a)/(b) aux checks.
+  (def test-precedence-and-aux-caps ((d br/BrotliDict)) -> bool
+    (let ((sub15 (hx "020000005055445555482c6a1e593d7bff81480000"))
+          (corrupt-cl (hx "0200000050554455554808"))
+          (sub15-then-corrupt (hx "020000005055445555482c6a1e593d7bff850822"))
+          (ten-meta (hx "0c06060606060606060603"))
+          (win24 (hx "3f")))
+      (and (chk "limits checked before corrupt"
+                (equal (br/brotli-decompress-budget d "" -1 65536 8) (br/BrotliUnsupported "limits")))
+           (chk "limits checked before window"
+                (equal (br/brotli-decompress-budget d win24 1024 512 8) (br/BrotliUnsupported "limits")))
+           (chk "limits max-out > 64MiB"
+                (equal (br/brotli-decompress-budget d (hx "06") 67108865 65536 8) (br/BrotliUnsupported "limits")))
+           (chk "limits max-empty > 64"
+                (equal (br/brotli-decompress-budget d (hx "06") 1024 65536 65) (br/BrotliUnsupported "limits")))
+           (chk "limits max-aux > cap"
+                (equal (br/brotli-decompress-aux-cap d (hx "06") 1024 65536 8 1048577) (br/BrotliUnsupported "limits")))
+           (chk "window limit checked before body"
+                (equal (br/brotli-decompress-limits d win24 1024 65536) (br/BrotliWindowLimit)))
+           (chk "output limit on sample"
+                (equal (br/brotli-decompress-limits d (sample-br) 100 16777216) (br/BrotliOutputLimit)))
+           (chk "max-empty=8 rejects 10 metadata + empty"
+                (equal (br/brotli-decompress-budget d ten-meta 1024 65536 8) (br/BrotliWorkBudget)))
+           (chk "max-empty=11 accepts 10 metadata + empty"
+                (equal (br/brotli-decompress-budget d ten-meta 1024 65536 11) (br/BrotliOk "")))
+           (chk "max-empty=0 rejects empty stream"
+                (equal (br/brotli-decompress-budget d (hx "06") 1024 65536 0) (br/BrotliWorkBudget)))
+           ;; Lowered-cap Stage (a) and Stage (b) auxiliary-table + scratch tests:
+           ;; sub15 has alpha=256, Stage (a) peak = 256 + 64 + 256 = 576, Stage (b) peak = 288 + 384 = 672, finished = 386.
+           (chk "sub15 ok at exact Stage (b) peak 672"
+                (equal (br/brotli-decompress-aux-cap d sub15 64 65536 8 672) (br/BrotliOk (bytes-byte 0))))
+           (chk "Stage (b) fires at 671 (finished 386 + root 576 fit, exact + scratch 672 does not)"
+                (equal (br/brotli-decompress-aux-cap d sub15 64 65536 8 671) (br/BrotliUnsupported "aux-tables")))
+           (chk "Stage (b) fires at 600 (root+scratch 576 fits, second-level 128 does not)"
+                (equal (br/brotli-decompress-aux-cap d sub15 64 65536 8 600) (br/BrotliUnsupported "aux-tables")))
+           (chk "Stage (a) fires at 575 before reading code lengths"
+                (equal (br/brotli-decompress-aux-cap d corrupt-cl 64 65536 8 575) (br/BrotliUnsupported "aux-tables")))
+           (chk "Corrupt code-length sequence wins over Stage (b) at 600"
+                (match (br/brotli-decompress-aux-cap d corrupt-cl 64 65536 8 600)
+                  ((br/BrotliCorrupt _) t) (_ nil)))
+           (chk "aux-tables at Stage (b) wins over later Corrupt cmd tree at 600"
+                (equal (br/brotli-decompress-aux-cap d sub15-then-corrupt 64 65536 8 600)
+                       (br/BrotliUnsupported "aux-tables")))))))

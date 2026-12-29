@@ -1,0 +1,65 @@
+;;; tests/web/w8_brotli_pure_mods/brotli_small_window.aln -- 300 KiB streams of 300 meta-blocks in the smallest windows.
+
+(module w8_brotli_pure_mods.brotli_small_window
+  (export test-small-window-300k)
+  (import result :as res)
+  (import brotli :as br)
+  (import web.static_bundle :as sb)
+  (import web.compress_static :as cstat)
+  (import w8_brotli_pure_mods.brotli_fixtures :only (chk rep-str))
+  (import w8_brotli_pure_mods.brotli_bit_writer :only (Bw bw-new bw-put bw-put-rep bw-finish bw-simple1 bw-complex-2sym))
+
+  ;; Emit a 4-symbol simple prefix code (tree shape 1: sym0=0 has 1-bit code 0) for alphabet width albits.
+  (def- bw-simple4-t1 ((w Bw) (albits i64)) -> Bw
+    (let* ((w0 (bw-put (bw-put w 1 2) 3 2)) ;; hskip=1 (simple), nsym-1=3 (4 symbols)
+           (w1 (bw-put (bw-put (bw-put (bw-put w0 0 albits) 1 albits) 2 albits) 3 albits)))
+      (bw-put w1 1 1)))
+
+  ;; Append one 1,024-byte compressed meta-block using either 3 complex trees or 4-sym simple trees.
+  (def- bw-append-1k-meta ((w Bw) (is-last bool) (use-complex bool)) -> Bw
+    (let* ((w0 (bw-put w (if is-last 1 0) 1))
+           (w1 (if is-last (bw-put w0 0 1) w0))                                  ;; ISLASTEMPTY=0
+           (w2 (bw-put (bw-put w1 0 2) 1023 16))                                 ;; MNIBBLES=4, MLEN=1024
+           (w3 (if is-last w2 (bw-put w2 0 1)))                                  ;; ISUNCOMPRESSED=0
+           (w4 (bw-put (bw-put (bw-put (bw-put (bw-put (bw-put w3 0 1) 0 1) 0 1) 0 2) 0 4) 0 2))
+           (w5 (bw-put (bw-put w4 0 1) 0 1))                                     ;; NTREESL=1, NTREESD=1
+           (w6 (if use-complex
+                 (bw-complex-2sym (bw-complex-2sym (bw-complex-2sym w5)))
+                 (bw-simple1 (bw-simple4-t1 (bw-simple1 w5 65 8) 10) 0 6))))
+      ;; 512 x cmd sym 0 (1-bit code 0 -> ins=0, cpy=2, imp0 using r0=4) = 1,024 bytes
+      (bw-put-rep w6 0 16 32)))
+
+  ;; Append count 1,024-byte compressed meta-blocks, setting ISLAST on the final block.
+  (def- bw-append-1k-loop ((w Bw) (rem i64) (use-complex bool)) -> Bw
+    (if (fx<= rem 0)
+      w
+      (bw-append-1k-loop (bw-append-1k-meta w (fx= rem 1) use-complex) (fx- rem 1) use-complex)))
+
+  ;; Build a 307,204-byte small-window (lgwin 10 or 11) stream with 300 1 KiB compressed meta-blocks.
+  (def- build-small-win-300k ((lgwin i64) (use-complex bool)) -> str
+    (let* ((w0 (bw-put (bw-put (bw-put (bw-new) 1 1) 0 3) (fx- lgwin 8) 3))      ;; WBITS=10 or 11 (7 bits)
+           (w1 (bw-put (bw-put (bw-put (bw-put w0 0 1) 0 2) 3 16) 1 1))          ;; 4B uncompressed meta-block (27 bits)
+           (w2 (bw-put w1 0 5))                                                  ;; zero-pad to byte boundary (32 bits)
+           (w3 (bw-put (bw-put (bw-put (bw-put w2 65 8) 66 8) 67 8) 68 8)))      ;; "ABCD"
+      (bw-finish (bw-append-1k-loop w3 300 use-complex))))
+
+  ;; Verify 300 KiB small-window (lgwin 10/11) 300-meta-block streams decode cleanly under exact limits and static br.
+  (def test-small-window-300k ((d br/BrotliDict)) -> bool
+    (let* ((plain (rep-str "ABCD" 76801))
+           (br-w10-cpx (build-small-win-300k 10 t))
+           (br-w11-smp (build-small-win-300k 11 nil))
+           (b0 (match (sb/static-bundle-add-asset (sb/static-bundle-empty) "/assets" "/static/big.html" plain "\"big\"" t)
+                 ((res/Ok b) b) ((res/Err m) (error m))))
+           (b1 (cstat/static-bundle-add-precompressed-br b0 "/static/big.html" br-w10-cpx d)))
+      (and (chk "300 KiB lgwin=10 300-meta-block complex trees decode under exact max-out"
+                (match (br/brotli-decompress-limits d br-w10-cpx (len plain) 16777216)
+                  ((br/BrotliOk o) (equal o plain))
+                  (_ nil)))
+           (chk "300 KiB lgwin=11 300-meta-block simple-4 trees decode under exact max-out"
+                (match (br/brotli-decompress-limits d br-w11-smp (len plain) 16777216)
+                  ((br/BrotliOk o) (equal o plain))
+                  (_ nil)))
+           (chk "300 KiB lgwin=10 stream registers via static-bundle-add-precompressed-br"
+                (match b1
+                  ((res/Ok b) (has (get-or (sb/staticbundle-encoded b) "/static/big.html" (map)) "br"))
+                  (_ nil)))))))
