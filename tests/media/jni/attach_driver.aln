@@ -8,12 +8,27 @@
 ;;; The program then shows that the refused nativeShutdown stopped nothing, and that a real one lasts when the library is
 ;;; closed and loaded again.
 
-(import attach_mods.layout :only (o-calls o-table block-bytes must))
+(import attach_mods.layout :only (o-calls o-data o-table block-bytes must))
 (import attach_mods.jni :only (jni-other jni-find-class jni-array-length jni-throw-new jni-copy-in fill-table slot! fill-arrays changed))
 (import attach_mods.load :only (load call exif-error start call-capped show))
 
 (extern-c c-calloc "calloc" ((n u64) (sz u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
 (extern-c c-dlclose "dlclose" ((h c-ptr)) -> i32)
+
+;; A scratch sentinel with one changed word proves the detector is not an always-zero stub.
+;; Use the last word so a scan that stops early also fails, without touching the live JNI arrays.
+(def- check-changed () -> i64 !ffi
+  (let ((probe (c-calloc 1 (block-bytes))) (last (fx+ (o-data) 124)))
+    (must (not (= probe 0)) "word-change probe allocation")
+    (fill-arrays probe 0)
+    (must (fx= (changed probe 0 0) 0) "clean probe: expected changed words=0")
+    (ffi-write-i32 probe last 78)
+    (must (fx= (changed probe 0 0) 1) "positive control: expected changed words=1")
+    (ffi-write-i32 probe last 77)
+    (must (fx= (changed probe 0 0) 0) "restored probe: expected changed words=0")
+    (c-free probe)
+    0))
 
 ;; Entry point.
 (def main () -> i64 (!io !ffi)
@@ -29,6 +44,7 @@
     (let ((calls (call-capped b)))
       (show b 0)
       (print (cat "no memory: JNI calls=" (str calls) ", changed words=" (str (changed b 0 0)))))
+    (check-changed)
     (print (cat "memory back: AbiVersion=" (str (call b 0))))
     (ffi-write-i64 b (o-calls) 0)
     (print (cat "not shut down: " (exif-error b)))

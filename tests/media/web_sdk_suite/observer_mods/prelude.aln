@@ -38,5 +38,7 @@
          "const eWll = fullSdk.encode(rgbaPx, 8, 4, M.AMM_PIX_RGBA8, M.AMM_FMT_WEBP_LL, 75);\n"
          "const eVp8 = fullSdk.encode(rgbPx, 8, 4, M.AMM_PIX_RGB8, M.AMM_FMT_WEBP_VP8, 75);\n"
          "const eJpg = fullSdk.encode(rgbPx, 8, 4, M.AMM_PIX_RGB8, M.AMM_FMT_JPEG, 85);\n"
-         "const encFx = { pngLen: ePng.length, pngM0: ePng[0], pngM1: ePng[1], wllLen: eWll.length, vp8Len: eVp8.length, jpgLen: eJpg.length, jpgM0: eJpg[0], jpgM1: eJpg[1] };\n"))
+         "const encFx = { pngLen: ePng.length, wllLen: eWll.length, vp8Len: eVp8.length, jpgLen: eJpg.length, jpgM0: eJpg[0], jpgM1: eJpg[1],\n"
+         "  pngMagic: Array.from(ePng.subarray(0, 8)), wllMagic: [...eWll.subarray(0, 4), ...eWll.subarray(8, 16)],\n"
+         "  vp8Magic: [...eVp8.subarray(0, 4), ...eVp8.subarray(8, 16)], jpgTail: Array.from(eJpg.subarray(-2)) };\n"))
 )
