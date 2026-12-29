@@ -1,0 +1,74 @@
+;;; lib/jsonschema_plan.aln -- Internal to jsonschema: specialized validation plans and uniqueItems key passes
+;;;
+;;; 100% pure (`--caps none --strict-types`). The schema compiler (jsonschema_compile) builds FPlan trees and the two
+;;; validators (jsonschema, jsonschema_fast) run them. They share this small module, so the bounded validator does not
+;;; import the whole schema compiler.
+
+(module jsonschema_plan
+  (export FPlan make-fplan fplan-tag fplan-id fplan-mask fplan-a fplan-b fplan-c fplan-d fplan-e
+          fplan-fvec fplan-ivec fplan-s0 fplan-pat fplan-smap fplan-names fplan-kids fplan-props
+          keys-unique-strs)
+  (import jtools.jsonpath :as jp)
+  (import jtools.jsonpatch :as jpt)
+  (import jsonschema_dfa :as pd)
+  (import jsonschema_format :as fmt)
+
+  ;; Compiled specialized validation plan for one node (tag selects the direct kernel in jsonschema):
+  ;; 0=false, 1=true, 2=type-only, 3=str-leaf, 4=const-str, 5=enum-str, 6=num-leaf, 7=obj-fast, 8=arr-fast,
+  ;; 9=oneOf, 10=allOf, 11=anyOf, 12=acyclic-ref, 13=generic, 14=disc-oneOf/anyOf, 15=swar2, 16=swar3, 17=strlen.
+  (struct FPlan (tag i64) (id i64) (mask i64) (a i64) (b i64) (c i64) (d i64) (e i64)
+    (fvec f64-vec) (ivec i64-vec) (s0 str) (pat (? pd/Pat)) (smap (map str bool))
+    (names (vec str)) (kids (vec FPlan)) (props (map str i64)))
+
+  ;; Fast all-string uniqueItems pass using one affine (!map str bool) with zero strbuf/canonical-key allocations;
+  ;; hands off to keys-unique-mixed on the first non-string item.
+  (def keys-unique-strs ((xs (vec jp/JVal)) (i i64) (n i64) (seen (!map str bool)) (steps i64)) -> (values i64 i64)
+    (if (fx>= i n)
+      (values 1 steps)
+      (match (at xs i)
+        ((jp/JStr s)
+         (let ((sn (len s)))
+           (if (fx> (fx+ sn 24) (fmt/ck-cap steps))
+             (values -1 0)
+             (let* ((klen (fx+ 2 (fx+ (fmt/udec-len sn) sn)))
+                    (s1 (fx- steps (fx+ 1 (fxshr klen 6))))
+                    ((m2 (!map str bool)) (put seen s t)))
+               (if (fx= (len m2) i)
+                 (values 0 s1)
+                 (keys-unique-strs xs (fx+ i 1) n m2 s1))))))
+        (_
+         (let (((so (!map str bool)) (make-map)))
+           (keys-unique-mixed xs i n seen i so 0 steps))))))
+
+  ;; Mixed-type uniqueItems pass: direct string set for JStr (disjoint from all other JSON types), affine canonical-key
+  ;; map for all other values (preserving exact 1 == 1.0 equality and step/byte limits).
+  (def- keys-unique-mixed ((xs (vec jp/JVal)) (i i64) (n i64) (ss (!map str bool)) (ns i64)
+                           (so (!map str bool)) (no i64) (steps i64)) -> (values i64 i64)
+    (if (fx>= i n)
+      (values 1 steps)
+      (let ((v (at xs i)) (cap (fmt/ck-cap steps)))
+        (match v
+          ((jp/JStr s)
+           (let ((sn (len s)))
+             (if (fx> (fx+ sn 24) cap)
+               (values -1 0)
+               (let* ((klen (fx+ 2 (fx+ (fmt/udec-len sn) sn)))
+                      (s1 (fx- steps (fx+ 1 (fxshr klen 6))))
+                      ((ss2 (!map str bool)) (put ss s t)))
+                 (if (fx= (len ss2) ns)
+                   (values 0 s1)
+                   (keys-unique-mixed xs (fx+ i 1) n ss2 (fx+ ns 1) so no s1))))))
+          (_
+           (if (match v ((jp/JFloat x) (not (f64= x x))) (_ nil))
+             (let ((s1 (fx- steps 1)))
+               (if (fx<= s1 0)
+                 (values -1 0)
+                 (keys-unique-mixed xs (fx+ i 1) n ss ns so no s1)))
+             (let ((k (jpt/json-canonical-key v cap)))
+               (if (null k)
+                 (values -1 0)
+                 (let* ((s1 (fx- steps (fx+ 1 (fxshr (len k) 6))))
+                        ((so2 (!map str bool)) (put so k t)))
+                   (if (fx= (len so2) no)
+                     (values 0 s1)
+                     (keys-unique-mixed xs (fx+ i 1) n ss ns so2 (fx+ no 1) s1))))))))))))

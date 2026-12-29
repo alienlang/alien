@@ -14,11 +14,9 @@
           PatProp patprop-src patprop-re patprop-id
           Node node-kind node-any node-nums node-strs node-arrs node-objs node-post node-loc node-via node-base
           FNode fnode-kind fnode-nul fnode-bool fnode-num fnode-big fnode-strs fnode-arr fnode-obj
-          FPlan fplan-tag fplan-id fplan-mask fplan-a fplan-b fplan-c fplan-d fplan-e
-          fplan-fvec fplan-ivec fplan-s0 fplan-pat fplan-smap fplan-names fplan-kids fplan-props
           CSchema cschema-nodes cschema-root cschema-dyn cschema-has-dyn cschema-draft cschema-root-base
           compile-schema dec-of fast-ok? build-vcx-pids build-fnodes build-fplans index-fplans gen-plan
-          mult-dec keys-unique-strs false-kw type-msg show qname ip-text
+          mult-dec false-kw type-msg show qname ip-text
           eq-budget enum-check num-ok? num-kw mult-ok?
           count-of count-ok? find-pat-match ones fv-req fv-depreq draft-want clamp)
   (import result :as res)
@@ -28,6 +26,7 @@
   (import uri :as uri)
   (import jsonschema_format :as fmt)
   (import jsonschema_dfa :as pd)
+  (import jsonschema_plan :as pl)
 
   ;; ---------------------------------------------------------------------------
   ;; Compiled representation
@@ -165,12 +164,12 @@
       (if (fx< h 0) u (sub u 0 h))))
 
   ;; Resolves ref against base (RFC 3986), keeping the fragment.
-  (def- resolve-uri ((base str) (ref str)) -> (res/Result str str)
+  (def- resolve-uri ((base str) (ref str)) -> (values str (? str))
     (if (and (fx> (len ref) 0) (fx= (byte ref 0) 35))
-      (res/Ok (cat base ref))
+      (values (cat base ref) nil)
       (match (uri/uri-resolve base ref)
-        ((res/Ok s) (res/Ok s))
-        ((res/Err e) (res/Err (cat "jsonschema: cannot resolve " (clip ref) ": " e))))))
+        ((res/Ok s) (values s nil))
+        ((res/Err e) (values "" (cat "jsonschema: cannot resolve " (clip ref) ": " e))))))
 
   ;; At most 128 bytes of s on a UTF-8 boundary for error messages.
   (def- clip ((s str)) -> str
@@ -184,49 +183,47 @@
     (if (null acc) tail (rev-onto-list (cdr acc) (cons (car acc) tail))))
 
   ;; Indexes all queued subschemas iteratively in DFS pre-order (self-tail-recursive for O(1) Wasm32 stack).
-  (def- ix-loop ((ix Idx) (tasks (list IxTask))) -> (res/Result Idx str)
+  (def- ix-loop ((ix Idx) (tasks (list IxTask))) -> (values Idx (? str))
     (if (null tasks)
-      (res/Ok ix)
+      (values ix nil)
       (let* ((t0 (car tasks))
              (rest (cdr tasks))
              (depth (ixtask-depth t0))
              (loc (ixtask-loc t0))
              (base (ixtask-base t0)))
         (if (fx> depth 512)
-          (res/Err "jsonschema: schema nesting exceeds 512 levels")
+          (values ix "jsonschema: schema nesting exceeds 512 levels")
           (match (ixtask-v t0)
             ((jp/JObj m)
-             (match (ix-obj ix m loc base depth rest)
-               ((res/Err e) (res/Err e))
-               ((res/Ok r) (ix-loop (car r) (cdr r)))))
+             (bind ((ix1 Idx) (more (list IxTask)) (e (? str))) (ix-obj ix m loc base depth rest)
+               (if (null e) (ix-loop ix1 more) (values ix1 e))))
             (_ (ix-loop (idx-with-bases ix (put (idx-bases ix) loc base)) rest)))))))
 
-  ;; Indexes one object schema: $id (ignored beside a Draft-07 $ref), anchors, and returns updated (ix . tasks).
+  ;; Indexes one object schema: $id (ignored beside a Draft-07 $ref), anchors, and returns (values ix tasks error).
   (def- ix-obj ((ix Idx) (m (map str jp/JVal)) (loc str) (base str) (depth i64) (rest (list IxTask)))
-               -> (res/Result (pair Idx (list IxTask)) str)
+               -> (values Idx (list IxTask) (? str))
     (let* ((d7 (fx= (idx-draft ix) 7))
            (idv (if (and d7 (has m "$ref")) nil (str-mem m "$id"))))
       (cond
-        ((null idv) (res/Ok (ix-anchors ix m loc base depth rest)))
+        ((null idv) (ix-anchors ix m loc base depth rest))
         ((and (fx> (len idv) 0) (fx= (byte idv 0) 35))
-         (if (and d7 (fx> (len idv) 1))
-           (res/Ok (ix-anchors (idx-with-anch ix (put (idx-anch ix) (cat base idv) loc)) m loc base depth rest))
-           (res/Ok (ix-anchors ix m loc base depth rest))))
+         (ix-anchors (if (and d7 (fx> (len idv) 1)) (idx-with-anch ix (put (idx-anch ix) (cat base idv) loc)) ix)
+                     m loc base depth rest))
         (t
-         (match (resolve-uri base idv)
-           ((res/Err e) (res/Err e))
-           ((res/Ok full)
-            (let* ((nb (strip-frag full))
-                   (frag (sub full (len nb) (len full)))
-                   (ix1 (idx-with-res ix (put (idx-res ix) nb loc)))
-                   (ix2 (if (and d7 (fx> (len frag) 1) (not (fx= (byte frag 1) 47)))
-                          (idx-with-anch ix1 (put (idx-anch ix1) (cat nb frag) loc))
-                          ix1)))
-              (res/Ok (ix-anchors ix2 m loc nb depth rest)))))))))
+         (bind ((full str) (e (? str))) (resolve-uri base idv)
+           (if (not (null e))
+             (values ix nil e)
+             (let* ((nb (strip-frag full))
+                    (frag (sub full (len nb) (len full)))
+                    (ix1 (idx-with-res ix (put (idx-res ix) nb loc)))
+                    (ix2 (if (and d7 (fx> (len frag) 1) (not (fx= (byte frag 1) 47)))
+                           (idx-with-anch ix1 (put (idx-anch ix1) (cat nb frag) loc))
+                           ix1)))
+               (ix-anchors ix2 m loc nb depth rest))))))))
 
-  ;; Records the base of loc, its 2020-12 $anchor and $dynamicAnchor, and returns updated (ix . tasks) in DFS order.
+  ;; Records the base of loc, its 2020-12 $anchor and $dynamicAnchor, and returns (values ix tasks nil) in DFS order.
   (def- ix-anchors ((ix Idx) (m (map str jp/JVal)) (loc str) (base str) (depth i64) (rest (list IxTask)))
-                   -> (pair Idx (list IxTask))
+                   -> (values Idx (list IxTask) (? str))
     (let* ((ix1 (idx-with-bases ix (put (idx-bases ix) loc base)))
            (d20 (fx= (idx-draft ix) 2020))
            (a (if d20 (str-mem m "$anchor") nil))
@@ -238,7 +235,7 @@
                     (idx-with-dyn (idx-with-anch ix2 (put (idx-anch ix2) key loc)) (put (idx-dyn ix2) key loc)))))
            (ixm (if (fx<= (len m) 12) (map-fold ix-mask 0 m) 2097151))
            (kids (if (fx= ixm 0) nil (ix-kids-mask m ixm 0 loc base depth nil))))
-      (cons ix3 (rev-onto-list kids rest))))
+      (values ix3 (rev-onto-list kids rest) nil)))
 
   ;; 128-slot (256-byte) .rodata keyword dispatch LUT indexed by (2*len + 25*k[0] + 9*k[1] + k[len-1]) & 127:
   ;; even byte = subschema-keyword index 0..20 ('A'..'U') or none ('@'), odd byte = compiler step bit 0..19 ('A'..'T') or none ('@').
@@ -298,20 +295,20 @@
       (ix-arr xs (fx+ i 1) loc base depth (cons (make-ixtask (at xs i) (loc-index loc i) base (fx+ depth 1)) acc))))
 
   ;; Indexes document d (retrieval URI base), registering its root as a resource under that URI.
-  (def- ix-doc ((ix Idx) (doc jp/JVal) (d i64) (base str)) -> (res/Result Idx str)
+  (def- ix-doc ((ix Idx) (doc jp/JVal) (d i64) (base str)) -> (values Idx (? str))
     (let ((root (root-loc d)))
       (ix-loop (idx-with-res ix (put (idx-res ix) base root)) (list (make-ixtask doc root base 0)))))
 
   ;; Indexes the extra documents (index 1 on).
-  (def- ix-extra ((ix Idx) (rs (list (pair str jp/JVal))) (d i64)) -> (res/Result Idx str)
+  (def- ix-extra ((ix Idx) (rs (list (pair str jp/JVal))) (d i64)) -> (values Idx (? str))
     (if (null rs)
-      (res/Ok ix)
-      (match (ix-doc ix (cdr (car rs)) d (strip-frag (car (car rs))))
-        ((res/Err e) (res/Err e))
-        ((res/Ok ix2) (ix-extra ix2 (cdr rs) (fx+ d 1))))))
+      (values ix nil)
+      (bind ((ix2 Idx) (e (? str))) (ix-doc ix (cdr (car rs)) d (strip-frag (car (car rs))))
+        (if (null e) (ix-extra ix2 (cdr rs) (fx+ d 1)) (values ix2 e)))))
 
   ;; ---------------------------------------------------------------------------
-  ;; Compile state
+  ;; Compile state. Each step returns its new state and an error (nil when there is none) as plain values, so a keyword
+  ;; allocates no Result and compile-schema alone builds the one its caller sees.
   ;; ---------------------------------------------------------------------------
 
   ;; Worklist item for iterative DFS subschema compilation so deep schemas up to 512 levels use O(1) call stack.
@@ -338,77 +335,75 @@
       (if (fx= d 0) (loc-ptr loc) (cat (at (ccfg-names (cst-cfg st)) d) "#" (loc-ptr loc)))))
 
   ;; Compile error naming the keyword location.
-  (def- (fail a) ((cx Cx) (kw str) (msg str)) -> (res/Result a str)
-    (res/Err (cat "jsonschema: " (loc-ptr (cx-loc cx)) "/" kw ": " msg)))
+  (def- fail ((cx Cx) (a Acc) (kw str) (msg str)) -> (values Acc (? str))
+    (values a (cat "jsonschema: " (loc-ptr (cx-loc cx)) "/" kw ": " msg)))
 
   ;; Allocates (or finds) the node id of loc, updating ids and next in one state copy.
-  (def- alloc ((st CSt) (loc str)) -> (res/Result (pair i64 CSt) str)
+  (def- alloc ((st CSt) (loc str)) -> (values i64 CSt (? str))
     (let* ((id (get (cst-ids st) loc)) (next (cst-next st)) (cfg (cst-cfg st)) (maxn (ccfg-maxn cfg)))
       (cond
-        ((not (null id)) (res/Ok (cons id st)))
-        ((fx>= next maxn) (res/Err (cat "jsonschema: schema exceeds max-nodes (" (str maxn) ")")))
+        ((not (null id)) (values id st nil))
+        ((fx>= next maxn) (values -1 st (cat "jsonschema: schema exceeds max-nodes (" (str maxn) ")")))
         (t (let ((ids (put (cst-ids st) loc next)))
-             (res/Ok (cons next (make-cst cfg ids (cst-nodes st) (cst-sub st) (cst-pend st) (fx+ next 1)
-                                         (cst-draft st) (cst-fmt st) (cst-rxc st) (cst-dynref st) (cst-dfab st)))))))))
+             (values next (make-cst cfg ids (cst-nodes st) (cst-sub st) (cst-pend st) (fx+ next 1)
+                                    (cst-draft st) (cst-fmt st) (cst-rxc st) (cst-dynref st) (cst-dfab st)) nil))))))
 
   ;; Installs a node and queues its inline children in one state copy.
-  (def- install-node ((st CSt) (id i64) (nd Node) (kids (list CompTask))) -> (res/Result CSt str)
+  (def- install-node ((st CSt) (id i64) (nd Node) (kids (list CompTask))) -> CSt
     (let ((nodes (put (cst-nodes st) id nd)) (sub (rev-onto-list kids (cst-sub st))))
-      (res/Ok (make-cst (cst-cfg st) (cst-ids st) nodes sub (cst-pend st) (cst-next st)
-                       (cst-draft st) (cst-fmt st) (cst-rxc st) (cst-dynref st) (cst-dfab st)))))
+      (make-cst (cst-cfg st) (cst-ids st) nodes sub (cst-pend st) (cst-next st)
+                (cst-draft st) (cst-fmt st) (cst-rxc st) (cst-dynref st) (cst-dfab st))))
 
-  ;; Value at a location of its document, or Err.
-  (def- loc-value ((st CSt) (loc str)) -> (res/Result jp/JVal str)
+  ;; Value at a location of its document, or an error.
+  (def- loc-value ((st CSt) (loc str)) -> (values jp/JVal (? str))
     (let ((d (loc-doc loc)) (docs (ccfg-docs (cst-cfg st))))
       (if (fx>= d (len docs))
-        (res/Err "jsonschema: bad document index")
+        (values (jp/JNull) "jsonschema: bad document index")
         (match (jp/jptr-get (at docs d) (loc-ptr loc))
-          ((res/Ok v) (res/Ok v))
-          ((res/Err _) (res/Err (cat "jsonschema: reference target " (clip (display st loc)) " does not exist")))))))
+          ((res/Ok v) (values v nil))
+          ((res/Err _) (values (jp/JNull) (cat "jsonschema: reference target " (clip (display st loc)) " does not exist")))))))
 
   ;; Compiles one subschema node without recursing into children, prepending its child tasks onto cst-sub.
-  (def- cnode-one ((st CSt) (v jp/JVal) (loc str) (base0 str) (via str) (depth i64)) -> (res/Result CSt str)
-    (match (alloc st loc)
-      ((res/Err e) (res/Err e))
-      ((res/Ok r)
-       (let ((id (car r))
-             (s1 (cdr r)))
-         (cond
-           ((has (cst-nodes s1) id) (res/Ok s1))
-           ((fx> depth 512) (res/Err "jsonschema: schema nesting exceeds 512 levels"))
-           (t
-            (let* ((indexed (get (idx-bases (ccfg-ix (cst-cfg s1))) loc))
-                   (base (if (null indexed) base0 indexed)))
-              (match v
-                ((jp/JBool b)
-                 (let* (((empty (vec Check)) (vec))
-                        (nd (make-node (if b 1 0) empty empty empty empty empty empty (display s1 loc) via base)))
-                   (install-node s1 id nd nil)))
-                ((jp/JObj m)
-                 (let ((cx (make-cx m loc base depth)) (a0 (make-acc nil nil nil nil nil nil nil s1)))
-                   (match (if (and (fx= (cst-draft s1) 7) (has m "$ref"))
-                            (kw-ref cx a0)
-                            (run-kw-mask (if (fx<= (len m) 14) (map-fold comp-mask 0 m) 1048575) 0 cx a0))
-                     ((res/Err e) (res/Err e))
-                     ((res/Ok a)
-                      (let ((nd (make-node 2 (rvec (acc-any a)) (rvec (acc-nums a)) (rvec (acc-strs a)) (rvec (acc-arrs a))
-                                           (rvec (acc-objs a)) (rvec (acc-post a)) (display s1 loc) via base)))
-                        (install-node (acc-st a) id nd (acc-kids a)))))))
-                (_ (res/Err (cat "jsonschema: " (clip (display s1 loc)) ": a schema must be an object or a boolean")))))))))))
+  (def- cnode-one ((st CSt) (v jp/JVal) (loc str) (base0 str) (via str) (depth i64)) -> (values CSt (? str))
+    (bind ((id i64) (s1 CSt) (e0 (? str))) (alloc st loc)
+      (cond
+        ((not (null e0)) (values s1 e0))
+        ((has (cst-nodes s1) id) (values s1 nil))
+        ((fx> depth 512) (values s1 "jsonschema: schema nesting exceeds 512 levels"))
+        (t
+         (let* ((indexed (get (idx-bases (ccfg-ix (cst-cfg s1))) loc))
+                (base (if (null indexed) base0 indexed)))
+           (match v
+             ((jp/JBool b)
+              (let* (((empty (vec Check)) (vec))
+                     (nd (make-node (if b 1 0) empty empty empty empty empty empty (display s1 loc) via base)))
+                (values (install-node s1 id nd nil) nil)))
+             ((jp/JObj m)
+              (let ((cx (make-cx m loc base depth)) (a0 (make-acc nil nil nil nil nil nil nil s1)))
+                (bind ((a Acc) (e (? str)))
+                      (if (and (fx= (cst-draft s1) 7) (has m "$ref"))
+                        (kw-ref cx a0)
+                        (run-kw-mask (if (fx<= (len m) 14) (map-fold comp-mask 0 m) 1048575) 0 cx a0))
+                  (if (not (null e))
+                    (values s1 e)
+                    (let ((nd (make-node 2 (rvec (acc-any a)) (rvec (acc-nums a)) (rvec (acc-strs a)) (rvec (acc-arrs a))
+                                         (rvec (acc-objs a)) (rvec (acc-post a)) (display s1 loc) via base)))
+                      (values (install-node (acc-st a) id nd (acc-kids a)) nil))))))
+             (_ (values s1 (cat "jsonschema: " (clip (display s1 loc)) ": a schema must be an object or a boolean")))))))))
 
   ;; Iteratively drains queued inline child subschemas in DFS pre-order using O(1) call stack.
-  (def- drain-sub ((st CSt)) -> (res/Result CSt str)
+  (def- drain-sub ((st CSt)) -> (values CSt (? str))
     (let ((qs (cst-sub st)))
       (if (null qs)
-        (res/Ok st)
+        (values st nil)
         (let ((t0 (car qs))
               (s1 (cst-with-sub st (cdr qs))))
-          (match (cnode-one s1 (comptask-v t0) (comptask-loc t0) (comptask-base t0) (comptask-via t0) (comptask-depth t0))
-            ((res/Err e) (res/Err e))
-            ((res/Ok s2) (drain-sub s2)))))))
+          (bind ((s2 CSt) (e (? str)))
+                (cnode-one s1 (comptask-v t0) (comptask-loc t0) (comptask-base t0) (comptask-via t0) (comptask-depth t0))
+            (if (null e) (drain-sub s2) (values s2 e)))))))
 
   ;; Queues a document root or reference target in front of the inline DFS worklist.
-  (def- cnode ((st CSt) (v jp/JVal) (loc str) (base str) (via str)) -> (res/Result CSt str)
+  (def- cnode ((st CSt) (v jp/JVal) (loc str) (base str) (via str)) -> (values CSt (? str))
     (drain-sub (cst-with-sub st (cons (make-comptask v loc base via 0) (cst-sub st)))))
 
   ;; Vector of a newest-first list, in original order (avoids apply vec allocation for empty or single-item lists).
@@ -419,25 +414,26 @@
       (t (apply vec (reverse xs)))))
 
   ;; Dispatches keyword compiler step idx (0..19) directly without allocating a closure list per subschema.
-  (def- call-kw-step ((idx i64) (cx Cx) (a Acc)) -> (res/Result Acc str)
+  (def- call-kw-step ((idx i64) (cx Cx) (a Acc)) -> (values Acc (? str))
     (case idx
       ((0) (kw-ref cx a)) ((1) (kw-type cx a)) ((2) (kw-enum cx a))
-      ((3) (let ((v (mem (cx-m cx) "const"))) (if (null v) (res/Ok a) (res/Ok (add a 0 (KConst v))))))
+      ((3) (let ((v (mem (cx-m cx) "const"))) (values (if (null v) a (add a 0 (KConst v))) nil)))
       ((4) (kw-bounds cx a 0)) ((5) (kw-mult cx a))
       ((6) (kw-counts cx a 4 6))
       ((7) (kw-pattern cx a))
       ((8) (let ((name (str-mem (cx-m cx) "format")))
-             (if (and (not (null name)) (cst-fmt (acc-st a)) (fmt/format-known? name)) (res/Ok (add a 2 (KFormat name))) (res/Ok a))))
+             (values (if (and (not (null name)) (cst-fmt (acc-st a)) (fmt/format-known? name)) (add a 2 (KFormat name)) a) nil)))
       ((9) (kw-counts cx a 0 4)) ((10) (kw-unique cx a)) ((11) (kw-arr cx a)) ((12) (kw-contains cx a))
       ((13) (kw-obj cx a)) ((14) (kw-required cx a)) ((15) (kw-propnames cx a)) ((16) (kw-deps cx a))
-      ((17) (kw-logic cx a)) ((18) (kw-if cx a)) (else (kw-uneval cx a))))
+      ((17) (logic-kws cx a 0)) ((18) (kw-if cx a)) (else (kw-uneval cx a))))
 
-  ;; Runs active keyword compiler steps in strictly ascending order 0..19, stopping at the first Err.
-  (def- run-kw-mask ((kwm i64) (idx i64) (cx Cx) (a Acc)) -> (res/Result Acc str)
+  ;; Runs active keyword compiler steps in strictly ascending order 0..19, stopping at the first error.
+  (def- run-kw-mask ((kwm i64) (idx i64) (cx Cx) (a Acc)) -> (values Acc (? str))
     (cond
-      ((fx= kwm 0) (res/Ok a))
+      ((fx= kwm 0) (values a nil))
       ((fx= (fxand kwm 1) 0) (run-kw-mask (fxshr kwm 1) (fx+ idx 1) cx a))
-      (t (match (call-kw-step idx cx a) ((res/Err e) (res/Err e)) ((res/Ok a2) (run-kw-mask (fxshr kwm 1) (fx+ idx 1) cx a2))))))
+      (t (bind ((a2 Acc) (e (? str))) (call-kw-step idx cx a)
+           (if (null e) (run-kw-mask (fxshr kwm 1) (fx+ idx 1) cx a2) (values a2 e))))))
 
   ;; Adds a check to a group: 0 any, 1 numbers, 2 strings, 3 arrays, 4 objects, 5 post.
   (def- add ((a Acc) (g i64) (c Check)) -> Acc
@@ -450,43 +446,38 @@
       (else (acc-with-post a (cons c (acc-post a))))))
 
   ;; Allocates an id for child subschema v at loc and queues it for iterative DFS compilation without recursing.
-  (def- child ((a Acc) (cx Cx) (v jp/JVal) (loc str) (via str)) -> (res/Result (pair i64 Acc) str)
-    (match (alloc (acc-st a) loc)
-      ((res/Err e) (res/Err e))
-      ((res/Ok r)
-       (let ((id (car r))
-             (s1 (cdr r))
-             (d1 (fx+ (cx-depth cx) 1)))
-         (cond
-           ((has (cst-nodes s1) id) (res/Ok (cons id (acc-with-st a s1))))
-           ((fx> d1 512) (res/Err "jsonschema: schema nesting exceeds 512 levels"))
-           (t
-            (let ((kids (cons (make-comptask v loc (cx-base cx) via d1) (acc-kids a))))
-              (res/Ok (cons id (make-acc (acc-any a) (acc-nums a) (acc-strs a) (acc-arrs a) (acc-objs a)
-                                       (acc-post a) kids s1))))))))))
+  (def- child ((a Acc) (cx Cx) (v jp/JVal) (loc str) (via str)) -> (values i64 Acc (? str))
+    (bind ((id i64) (s1 CSt) (e (? str))) (alloc (acc-st a) loc)
+      (let ((d1 (fx+ (cx-depth cx) 1)))
+        (cond
+          ((not (null e)) (values -1 a e))
+          ((has (cst-nodes s1) id) (values id (acc-with-st a s1) nil))
+          ((fx> d1 512) (values -1 a "jsonschema: schema nesting exceeds 512 levels"))
+          (t
+           (let ((kids (cons (make-comptask v loc (cx-base cx) via d1) (acc-kids a))))
+             (values id (make-acc (acc-any a) (acc-nums a) (acc-strs a) (acc-arrs a) (acc-objs a)
+                                  (acc-post a) kids s1) nil)))))))
 
   ;; Compiles member k of the schema object as one subschema, or returns id -1 when absent.
-  (def- child-kw ((a Acc) (cx Cx) (k str)) -> (res/Result (pair i64 Acc) str)
+  (def- child-kw ((a Acc) (cx Cx) (k str)) -> (values i64 Acc (? str))
     (let ((v (mem (cx-m cx) k)))
-      (if (null v) (res/Ok (cons -1 a)) (child a cx v (loc-child (cx-loc cx) k) k))))
+      (if (null v) (values -1 a nil) (child a cx v (loc-child (cx-loc cx) k) k))))
 
   ;; Compiles an array of subschemas xs held by keyword kw.
-  (def- child-arr ((a Acc) (cx Cx) (xs (vec jp/JVal)) (i i64) (kw str) (acc (list i64))) -> (res/Result (pair (vec i64) Acc) str)
+  (def- child-arr ((a Acc) (cx Cx) (xs (vec jp/JVal)) (i i64) (kw str) (acc (list i64))) -> (values (vec i64) Acc (? str))
     (if (fx>= i (len xs))
-      (res/Ok (cons (apply vec (reverse acc)) a))
-      (match (child a cx (at xs i) (loc-index (loc-child (cx-loc cx) kw) i) kw)
-        ((res/Err e) (res/Err e))
-        ((res/Ok r) (child-arr (cdr r) cx xs (fx+ i 1) kw (cons (car r) acc))))))
+      (values (apply vec (reverse acc)) a nil)
+      (bind ((id i64) (a1 Acc) (e (? str))) (child a cx (at xs i) (loc-index (loc-child (cx-loc cx) kw) i) kw)
+        (if (null e) (child-arr a1 cx xs (fx+ i 1) kw (cons id acc)) (values (vec) a1 e)))))
 
   ;; Compiles an object of subschemas held by keyword kw into a fresh name-to-id map.
   (def- child-map ((a Acc) (cx Cx) (mm (map str jp/JVal)) (ks (list str)) (kw str) (loc str) (acc (!map str i64)))
-    -> (res/Result (pair (map str i64) Acc) str)
+    -> (values (map str i64) Acc (? str))
     (if (null ks)
-      (let ((done acc)) (res/Ok (cons done a)))
+      (let ((done acc)) (values done a nil))
       (let ((k (car ks)))
-        (match (child a cx (get mm k) (loc-child loc k) kw)
-          ((res/Err e) (res/Err e))
-          ((res/Ok r) (child-map (cdr r) cx mm (cdr ks) kw loc (put acc k (car r))))))))
+        (bind ((id i64) (a1 Acc) (e (? str))) (child a cx (get mm k) (loc-child loc k) kw)
+          (if (null e) (child-map a1 cx mm (cdr ks) kw loc (put acc k id)) (values (map) a1 e))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Value keywords
@@ -513,22 +504,21 @@
         (if (or (fx< b 0) (not (fx= (fxand acc b) 0))) -1 (type-mask-arr xs (fx+ i 1) (fxor acc b))))))
 
   ;; type: one name or an array of names.
-  (def- kw-type ((cx Cx) (a Acc)) -> (res/Result Acc str)
+  (def- kw-type ((cx Cx) (a Acc)) -> (values Acc (? str))
     (let ((v (mem (cx-m cx) "type")))
       (if (null v)
-        (res/Ok a)
+        (values a nil)
         (let ((mask (type-mask v)))
-          (if (fx< mask 0) (fail cx "type" "must be a type name or an array of type names") (res/Ok (add a 0 (KType mask))))))))
+          (if (fx< mask 0) (fail cx a "type" "must be a type name or an array of type names") (values (add a 0 (KType mask)) nil))))))
 
   ;; enum: an array of values; more than 8 values are also keyed by canonical text for O(1) lookups.
-  (def- kw-enum ((cx Cx) (a Acc)) -> (res/Result Acc str)
+  (def- kw-enum ((cx Cx) (a Acc)) -> (values Acc (? str))
     (let ((v (mem (cx-m cx) "enum")))
-      (cond
-        ((null v) (res/Ok a))
-        (t
-         (match v
-           ((jp/JArr xs) (res/Ok (add a 0 (KEnum xs (if (fx> (len xs) 8) (enum-keys xs 0 (map)) (map)) (enum-strs xs 0 (map))))))
-           (_ (fail cx "enum" "must be an array")))))))
+      (if (null v)
+        (values a nil)
+        (match v
+          ((jp/JArr xs) (values (add a 0 (KEnum xs (if (fx> (len xs) 8) (enum-keys xs 0 (map)) (map)) (enum-strs xs 0 (map)))) nil))
+          (_ (fail cx a "enum" "must be an array"))))))
 
   ;; Canonical keys of the enum values; a value too large to key empties the map (linear search is then used).
   (def- enum-keys ((xs (vec jp/JVal)) (i i64) (acc (map str bool))) -> (map str bool)
@@ -546,23 +536,23 @@
         (_ (enum-strs xs (fx+ i 1) acc)))))
 
   ;; Compiles the four numeric bounds in keyword order, stopping at the first malformed value.
-  (def- kw-bounds ((cx Cx) (a Acc) (op i64)) -> (res/Result Acc str)
+  (def- kw-bounds ((cx Cx) (a Acc) (op i64)) -> (values Acc (? str))
     (if (fx>= op 4)
-      (res/Ok a)
+      (values a nil)
       (let* ((k (num-kw op)) (v (mem (cx-m cx) k)))
         (cond
           ((null v) (kw-bounds cx a (fx+ op 1)))
           ((jpt/json-valid-number? v) (kw-bounds cx (add a 1 (KNum op v)) (fx+ op 1)))
-          (t (fail cx k "must be a number"))))))
+          (t (fail cx a k "must be a number"))))))
 
   ;; multipleOf: a number above zero, kept as an exact decimal.
-  (def- kw-mult ((cx Cx) (a Acc)) -> (res/Result Acc str)
+  (def- kw-mult ((cx Cx) (a Acc)) -> (values Acc (? str))
     (let ((v (mem (cx-m cx) "multipleOf")))
       (cond
-        ((null v) (res/Ok a))
+        ((null v) (values a nil))
         ((or (not (jpt/json-valid-number? v)) (not (fx= (jpt/json-compare v (jp/JInt 0)) 1)))
-         (fail cx "multipleOf" "must be a number greater than 0"))
-        (t (let ((d (dec-of v))) (res/Ok (add a 1 (KMult v (car d) (cdr d)))))))))
+         (fail cx a "multipleOf" "must be a number greater than 0"))
+        (t (let ((d (dec-of v))) (values (add a 1 (KMult v (car d) (cdr d))) nil))))))
 
   ;; Exact decimal form (mant . ex) of a JSON number, mant * 10^ex with trailing zeros of mant removed; doubles use
   ;; their shortest round-trip text (so 0.0075 is 75 * 10^-4). Only for json-valid-number? values: anything else
@@ -620,9 +610,9 @@
       (_ -1)))
 
   ;; Compiles count keywords in order: items and properties at [0,4), string lengths at [4,6).
-  (def- kw-counts ((cx Cx) (a Acc) (op i64) (end i64)) -> (res/Result Acc str)
+  (def- kw-counts ((cx Cx) (a Acc) (op i64) (end i64)) -> (values Acc (? str))
     (if (fx>= op end)
-      (res/Ok a)
+      (values a nil)
       (let* ((k (case op ((0) "minItems") ((1) "maxItems") ((2) "minProperties") ((3) "maxProperties")
                       ((4) "minLength") (else "maxLength")))
              (v (mem (cx-m cx) k)))
@@ -630,43 +620,42 @@
           (kw-counts cx a (fx+ op 1) end)
           (let ((n (nonneg v)))
             (if (fx< n 0)
-              (fail cx k "must be a non-negative integer")
+              (fail cx a k "must be a non-negative integer")
               (kw-counts cx (if (fx>= op 4) (add a 2 (KLen (fx- op 4) n))
                                (add a (if (fx< op 2) 3 4) (KCount op n)))
                          (fx+ op 1) end)))))))
 
   ;; Compiles (or reuses) the ECMA-262 regex src.
-  (def- regex-of ((a Acc) (src str)) -> (res/Result (pair pd/Pat Acc) str)
-    (let ((cache (cst-rxc (acc-st a))))
+  (def- regex-of ((a Acc) (src str)) -> (values (? pd/Pat) Acc (? str))
+    (let* ((st (acc-st a)) (cache (cst-rxc st)))
       (if (has cache src)
-        (res/Ok (cons (get cache src) a))
-        (match (pd/pattern-compile src (cst-dfab (acc-st a)))
-          ((res/Err e) (res/Err e))
+        (values (get cache src) a nil)
+        (match (pd/pattern-compile src (cst-dfab st))
+          ((res/Err e) (values nil a e))
           ((res/Ok r)
-           (let ((st (acc-st a)))
-             (res/Ok (cons (car r) (acc-with-st a (cst-with-dfab (cst-with-rxc st (put cache src (car r))) (fx- (cst-dfab st) (cdr r))))))))))))
+           (values (car r) (acc-with-st a (cst-with-dfab (cst-with-rxc st (put cache src (car r))) (fx- (cst-dfab st) (cdr r)))) nil))))))
 
   ;; pattern: an ECMA-262 regular expression, matched unanchored.
-  (def- kw-pattern ((cx Cx) (a Acc)) -> (res/Result Acc str)
+  (def- kw-pattern ((cx Cx) (a Acc)) -> (values Acc (? str))
     (let ((v (mem (cx-m cx) "pattern")))
-      (cond
-        ((null v) (res/Ok a))
-        (t
-         (match v
-           ((jp/JStr src)
-            (match (regex-of a src)
-              ((res/Err e) (fail cx "pattern" (cat "invalid regex: " e)))
-              ((res/Ok r) (res/Ok (add (cdr r) 2 (KPattern src (car r)))))))
-           (_ (fail cx "pattern" "must be a string")))))))
+      (if (null v)
+        (values a nil)
+        (match v
+          ((jp/JStr src)
+           (bind ((re (? pd/Pat)) (a1 Acc) (e (? str))) (regex-of a src)
+             (if (null re)
+               (fail cx a "pattern" (cat "invalid regex: " (or e "")))
+               (values (add a1 2 (KPattern src re)) nil))))
+          (_ (fail cx a "pattern" "must be a string"))))))
 
   ;; uniqueItems: a boolean.
-  (def- kw-unique ((cx Cx) (a Acc)) -> (res/Result Acc str)
+  (def- kw-unique ((cx Cx) (a Acc)) -> (values Acc (? str))
     (let ((v (mem (cx-m cx) "uniqueItems")))
       (if (null v)
-        (res/Ok a)
+        (values a nil)
         (match v
-          ((jp/JBool b) (res/Ok (if b (add a 3 (KUnique)) a)))
-          (_ (fail cx "uniqueItems" "must be a boolean"))))))
+          ((jp/JBool b) (values (if b (add a 3 (KUnique)) a) nil))
+          (_ (fail cx a "uniqueItems" "must be a boolean"))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Applicators
@@ -674,7 +663,7 @@
 
   ;; prefixItems/items (2020-12; an array-valued items is read as the 2019-09 tuple form) or items/additionalItems
   ;; (Draft-07).
-  (def- kw-arr ((cx Cx) (a Acc)) -> (res/Result Acc str)
+  (def- kw-arr ((cx Cx) (a Acc)) -> (values Acc (? str))
     (let* ((m (cx-m cx))
            (d7 (fx= (cst-draft (acc-st a)) 7))
            (iv (mem m "items"))
@@ -683,73 +672,73 @@
                        ((and (not (null iv)) (match iv ((jp/JArr _) t) (_ nil))) "items")
                        (t ""))))
       (if (fx= (len tuple-kw) 0)
-        (if (null iv) (res/Ok a) (arr-rest cx a (vec) "" "items"))
+        (if (null iv) (values a nil) (arr-rest cx a (vec) "" "items"))
         (match (get m tuple-kw)
           ((jp/JArr xs)
-           (match (child-arr a cx xs 0 tuple-kw nil)
-             ((res/Err e) (res/Err e))
-             ((res/Ok r) (arr-rest cx (cdr r) (car r) tuple-kw (if (equal tuple-kw "items") "additionalItems" "items")))))
-          (_ (fail cx tuple-kw "must be an array of schemas"))))))
+           (bind ((ids (vec i64)) (a1 Acc) (e (? str))) (child-arr a cx xs 0 tuple-kw nil)
+             (if (null e)
+               (arr-rest cx a1 ids tuple-kw (if (equal tuple-kw "items") "additionalItems" "items"))
+               (values a1 e))))
+          (_ (fail cx a tuple-kw "must be an array of schemas"))))))
 
   ;; Adds the array check with the schema of keyword rkw (if present) for the items after the tuple.
-  (def- arr-rest ((cx Cx) (a Acc) (prefix (vec i64)) (pkw str) (rkw str)) -> (res/Result Acc str)
-    (match (child-kw a cx rkw)
-      ((res/Err e) (res/Err e))
-      ((res/Ok r) (res/Ok (add (cdr r) 3 (KArr prefix (car r) pkw rkw))))))
+  (def- arr-rest ((cx Cx) (a Acc) (prefix (vec i64)) (pkw str) (rkw str)) -> (values Acc (? str))
+    (bind ((id i64) (a1 Acc) (e (? str))) (child-kw a cx rkw)
+      (if (null e) (values (add a1 3 (KArr prefix id pkw rkw)) nil) (values a1 e))))
 
   ;; contains with minContains and maxContains (2020-12).
-  (def- kw-contains ((cx Cx) (a Acc)) -> (res/Result Acc str)
+  (def- kw-contains ((cx Cx) (a Acc)) -> (values Acc (? str))
     (let ((m (cx-m cx)))
       (if (not (has m "contains"))
-        (res/Ok a)
+        (values a nil)
         (let* ((d20 (fx= (cst-draft (acc-st a)) 2020))
                (lo (if (and d20 (has m "minContains")) (nonneg (get m "minContains")) 1))
                (hi (if (and d20 (has m "maxContains")) (nonneg (get m "maxContains")) -2)))
           (cond
-            ((fx< lo 0) (fail cx "minContains" "must be a non-negative integer"))
-            ((fx= hi -1) (fail cx "maxContains" "must be a non-negative integer"))
+            ((fx< lo 0) (fail cx a "minContains" "must be a non-negative integer"))
+            ((fx= hi -1) (fail cx a "maxContains" "must be a non-negative integer"))
             (t
-             (match (child-kw a cx "contains")
-               ((res/Err e) (res/Err e))
-               ((res/Ok r) (res/Ok (add (cdr r) 3 (KContains (car r) lo (if (fx< hi 0) -1 hi))))))))))))
+             (bind ((id i64) (a1 Acc) (e (? str))) (child-kw a cx "contains")
+               (if (null e) (values (add a1 3 (KContains id lo (if (fx< hi 0) -1 hi))) nil) (values a1 e)))))))))
 
   ;; properties, patternProperties and additionalProperties as one object check.
-  (def- kw-obj ((cx Cx) (a Acc)) -> (res/Result Acc str)
+  (def- kw-obj ((cx Cx) (a Acc)) -> (values Acc (? str))
     (let ((m (cx-m cx)))
       (if (not (or (has m "properties") (has m "patternProperties") (has m "additionalProperties")))
-        (res/Ok a)
-        (match (obj-map cx a "properties")
-          ((res/Err e) (res/Err e))
-          ((res/Ok r1)
-           (match (match (obj-map cx (cdr (cdr r1)) "patternProperties")
-                    ((res/Err e) (res/Err e))
-                    ((res/Ok rp) (pat-list cx (cdr (cdr rp)) (car rp) (car (cdr rp)) nil)))
-             ((res/Err e) (res/Err e))
-             ((res/Ok r2)
-              (match (child-kw (cdr r2) cx "additionalProperties")
-                ((res/Err e) (res/Err e))
-                ((res/Ok r3) (res/Ok (add (cdr r3) 4 (KObj (car r1) (apply vec (car (cdr r1))) (car r2) (car r3)))))))))))))
+        (values a nil)
+        (bind ((props (map str i64)) (names (list str)) (a1 Acc) (e1 (? str))) (obj-map cx a "properties")
+          (if (not (null e1))
+            (values a1 e1)
+            (bind ((pids (map str i64)) (pks (list str)) (a2 Acc) (e2 (? str))) (obj-map cx a1 "patternProperties")
+              (if (not (null e2))
+                (values a2 e2)
+                (bind ((pats (vec PatProp)) (a3 Acc) (e3 (? str))) (pat-list cx a2 pids pks nil)
+                  (if (not (null e3))
+                    (values a3 e3)
+                    (bind ((addl i64) (a4 Acc) (e4 (? str))) (child-kw a3 cx "additionalProperties")
+                      (if (null e4) (values (add a4 4 (KObj props (apply vec names) pats addl)) nil) (values a4 e4))))))))))))
 
   ;; Compiles keyword kw as an object of subschemas, keeping its canonical keys for callers to reuse.
-  (def- obj-map ((cx Cx) (a Acc) (kw str)) -> (res/Result (pair (map str i64) (pair (list str) Acc)) str)
+  (def- obj-map ((cx Cx) (a Acc) (kw str)) -> (values (map str i64) (list str) Acc (? str))
     (let ((v (mem (cx-m cx) kw)))
       (if (null v)
-        (res/Ok (cons (map) (cons nil a)))
+        (values (map) nil a nil)
         (match v
           ((jp/JObj mm)
            (let ((ks (map-keys mm)) ((ids (!map str i64)) (make-map)))
-             (match (child-map a cx mm ks kw (loc-child (cx-loc cx) kw) ids)
-               ((res/Err e) (res/Err e))
-               ((res/Ok r) (res/Ok (cons (car r) (cons ks (cdr r))))))))
-          (_ (fail cx kw "must be an object of schemas"))))))
+             (bind ((done (map str i64)) (a1 Acc) (e (? str))) (child-map a cx mm ks kw (loc-child (cx-loc cx) kw) ids)
+               (values done ks a1 e))))
+          (_ (bind ((a1 Acc) (e (? str))) (fail cx a kw "must be an object of schemas") (values (map) nil a1 e)))))))
 
   ;; Builds PatProps for the names ks.
-  (def- pat-list ((cx Cx) (a Acc) (ids (map str i64)) (ks (list str)) (acc (list PatProp))) -> (res/Result (pair (vec PatProp) Acc) str)
+  (def- pat-list ((cx Cx) (a Acc) (ids (map str i64)) (ks (list str)) (acc (list PatProp))) -> (values (vec PatProp) Acc (? str))
     (if (null ks)
-      (res/Ok (cons (apply vec (reverse acc)) a))
-      (match (regex-of a (car ks))
-        ((res/Err e) (fail cx "patternProperties" (cat "invalid regex " (clip (car ks)) ": " e)))
-        ((res/Ok r) (pat-list cx (cdr r) ids (cdr ks) (cons (make-patprop (car ks) (car r) (get ids (car ks))) acc))))))
+      (values (apply vec (reverse acc)) a nil)
+      (bind ((re (? pd/Pat)) (a1 Acc) (e (? str))) (regex-of a (car ks))
+        (if (null re)
+          (bind ((a2 Acc) (e2 (? str))) (fail cx a1 "patternProperties" (cat "invalid regex " (clip (car ks)) ": " (or e "")))
+            (values (vec) a2 e2))
+          (pat-list cx a1 ids (cdr ks) (cons (make-patprop (car ks) re (get ids (car ks))) acc))))))
 
   ;; Strings of an array value, or nil when an element is not a string.
   (def- str-vec ((xs (vec jp/JVal)) (i i64) (acc (list str))) -> (? (vec str))
@@ -760,209 +749,187 @@
         (_ nil))))
 
   ;; required: an array of strings.
-  (def- kw-required ((cx Cx) (a Acc)) -> (res/Result Acc str)
+  (def- kw-required ((cx Cx) (a Acc)) -> (values Acc (? str))
     (let ((v (mem (cx-m cx) "required")))
       (if (null v)
-        (res/Ok a)
+        (values a nil)
         (let ((names (match v ((jp/JArr xs) (str-vec xs 0 nil)) (_ nil))))
-          (if (null names) (fail cx "required" "must be an array of strings") (res/Ok (add a 4 (KRequired names))))))))
+          (if (null names) (fail cx a "required" "must be an array of strings") (values (add a 4 (KRequired names)) nil))))))
 
   ;; propertyNames: a schema applied to every member name.
-  (def- kw-propnames ((cx Cx) (a Acc)) -> (res/Result Acc str)
+  (def- kw-propnames ((cx Cx) (a Acc)) -> (values Acc (? str))
     (if (has (cx-m cx) "propertyNames")
-      (match (child-kw a cx "propertyNames")
-        ((res/Err e) (res/Err e))
-        ((res/Ok r) (res/Ok (add (cdr r) 4 (KPropNames (car r))))))
-      (res/Ok a)))
+      (bind ((id i64) (a1 Acc) (e (? str))) (child-kw a cx "propertyNames")
+        (if (null e) (values (add a1 4 (KPropNames id)) nil) (values a1 e)))
+      (values a nil)))
 
   ;; dependentRequired and dependentSchemas (2020-12), and dependencies (Draft-07, also accepted in 2020-12 for
   ;; compatibility: arrays require names, schemas apply).
-  (def- kw-deps ((cx Cx) (a Acc)) -> (res/Result Acc str)
+  (def- kw-deps ((cx Cx) (a Acc)) -> (values Acc (? str))
     (if (fx= (cst-draft (acc-st a)) 7)
       (deps-of cx a "dependencies" t t)
-      (match (deps-of cx a "dependentRequired" t nil)
-        ((res/Err e) (res/Err e))
-        ((res/Ok a2)
-         (match (deps-of cx a2 "dependentSchemas" nil t)
-           ((res/Err e) (res/Err e))
-           ((res/Ok a3) (deps-of cx a3 "dependencies" t t)))))))
+      (bind ((a2 Acc) (e2 (? str))) (deps-of cx a "dependentRequired" t nil)
+        (if (not (null e2))
+          (values a2 e2)
+          (bind ((a3 Acc) (e3 (? str))) (deps-of cx a2 "dependentSchemas" nil t)
+            (if (null e3) (deps-of cx a3 "dependencies" t t) (values a3 e3)))))))
 
   ;; Compiles keyword kw: array members (when arr?) to KDepReq and schema members (when sch?) to KDepSch.
-  (def- deps-of ((cx Cx) (a Acc) (kw str) (arr? bool) (sch? bool)) -> (res/Result Acc str)
+  (def- deps-of ((cx Cx) (a Acc) (kw str) (arr? bool) (sch? bool)) -> (values Acc (? str))
     (let ((v (mem (cx-m cx) kw)))
       (if (null v)
-        (res/Ok a)
+        (values a nil)
         (match v
           ((jp/JObj mm) (deps-loop cx a kw mm (map-keys mm) arr? sch? nil nil nil nil))
-          (_ (fail cx kw "must be an object"))))))
+          (_ (fail cx a kw "must be an object"))))))
 
   ;; Splits the members of a dependencies object into required lists and subschemas.
   (def- deps-loop ((cx Cx) (a Acc) (kw str) (mm (map str jp/JVal)) (ks (list str)) (arr? bool) (sch? bool)
-                   (rk (list str)) (rv (list (vec str))) (sk (list str)) (sv (list i64))) -> (res/Result Acc str)
+                   (rk (list str)) (rv (list (vec str))) (sk (list str)) (sv (list i64))) -> (values Acc (? str))
     (if (null ks)
       (let ((a1 (if (null rk) a (add a 4 (KDepReq (apply vec (reverse rk)) (apply vec (reverse rv)) kw)))))
-        (res/Ok (if (null sk) a1 (add a1 4 (KDepSch (apply vec (reverse sk)) (apply vec (reverse sv)))))))
+        (values (if (null sk) a1 (add a1 4 (KDepSch (apply vec (reverse sk)) (apply vec (reverse sv))))) nil))
       (let* ((k (car ks))
              (v (get mm k)))
         (match v
           ((jp/JArr xs)
            (let ((names (str-vec xs 0 nil)))
              (if (or (not arr?) (null names))
-               (fail cx kw "dependency lists must be arrays of strings")
+               (fail cx a kw "dependency lists must be arrays of strings")
                (deps-loop cx a kw mm (cdr ks) arr? sch? (cons k rk) (cons names rv) sk sv))))
           (_
            (if (not sch?)
-             (fail cx kw "members must be arrays of strings")
-             (match (child a cx v (loc-child (loc-child (cx-loc cx) kw) k) kw)
-               ((res/Err e) (res/Err e))
-               ((res/Ok r) (deps-loop cx (cdr r) kw mm (cdr ks) arr? sch? rk rv (cons k sk) (cons (car r) sv))))))))))
+             (fail cx a kw "members must be arrays of strings")
+             (bind ((id i64) (a1 Acc) (e (? str))) (child a cx v (loc-child (loc-child (cx-loc cx) kw) k) kw)
+               (if (null e) (deps-loop cx a1 kw mm (cdr ks) arr? sch? rk rv (cons k sk) (cons id sv)) (values a1 e)))))))))
 
-  ;; allOf, anyOf and oneOf (non-empty arrays of schemas) and not.
-  (def- kw-logic ((cx Cx) (a Acc)) -> (res/Result Acc str)
-    (match (logic-kw cx a "allOf" 0)
-      ((res/Err e) (res/Err e))
-      ((res/Ok a1)
-       (match (logic-kw cx a1 "anyOf" 1)
-         ((res/Err e) (res/Err e))
-         ((res/Ok a2)
-          (match (logic-kw cx a2 "oneOf" 2)
-            ((res/Err e) (res/Err e))
-            ((res/Ok a3)
-             (if (has (cx-m cx) "not")
-               (match (child-kw a3 cx "not")
-                 ((res/Err e) (res/Err e))
-                 ((res/Ok r) (res/Ok (add (cdr r) 0 (KNot (car r))))))
-               (res/Ok a3)))))))))
-
-  ;; Compiles one array applicator (which 0 allOf, 1 anyOf, 2 oneOf).
-  (def- logic-kw ((cx Cx) (a Acc) (kw str) (which i64)) -> (res/Result Acc str)
-    (let ((v (mem (cx-m cx) kw)))
-      (if (null v)
-        (res/Ok a)
-        (match v
-          ((jp/JArr xs)
-           (if (fx= (len xs) 0)
-             (fail cx kw "must be a non-empty array of schemas")
-             (match (child-arr a cx xs 0 kw nil)
-               ((res/Err e) (res/Err e))
-               ((res/Ok r)
-                (res/Ok (add (cdr r) 0 (case which ((0) (KAll (car r))) ((1) (KAny (car r))) (else (KOne (car r))))))))))
-          (_ (fail cx kw "must be a non-empty array of schemas"))))))
+  ;; Compiles the applicators from which on, in order: 0 allOf, 1 anyOf, 2 oneOf (non-empty arrays of schemas), 3 not.
+  (def- logic-kws ((cx Cx) (a Acc) (which i64)) -> (values Acc (? str))
+    (let* ((kw (case which ((0) "allOf") ((1) "anyOf") ((2) "oneOf") (else "not")))
+           (v (mem (cx-m cx) kw)))
+      (cond
+        ((fx= which 3)
+         (bind ((id i64) (a1 Acc) (e (? str))) (child-kw a cx kw)
+           (values (if (or (null v) (not (null e))) a1 (add a1 0 (KNot id))) e)))
+        ((null v) (logic-kws cx a (fx+ which 1)))
+        (t
+         (match v
+           ((jp/JArr xs)
+            (if (fx= (len xs) 0)
+              (fail cx a kw "must be a non-empty array of schemas")
+              (bind ((ids (vec i64)) (a1 Acc) (e (? str))) (child-arr a cx xs 0 kw nil)
+                (if (null e)
+                  (logic-kws cx (add a1 0 (case which ((0) (KAll ids)) ((1) (KAny ids)) (else (KOne ids)))) (fx+ which 1))
+                  (values a1 e)))))
+           (_ (fail cx a kw "must be a non-empty array of schemas")))))))
 
   ;; if with optional then and else (both ignored without if).
-  (def- kw-if ((cx Cx) (a Acc)) -> (res/Result Acc str)
+  (def- kw-if ((cx Cx) (a Acc)) -> (values Acc (? str))
     (if (not (has (cx-m cx) "if"))
-      (res/Ok a)
-      (match (child-kw a cx "if")
-        ((res/Err e) (res/Err e))
-        ((res/Ok r1)
-         (match (child-kw (cdr r1) cx "then")
-           ((res/Err e) (res/Err e))
-           ((res/Ok r2)
-            (match (child-kw (cdr r2) cx "else")
-              ((res/Err e) (res/Err e))
-              ((res/Ok r3) (res/Ok (add (cdr r3) 0 (KIf (car r1) (car r2) (car r3))))))))))))
+      (values a nil)
+      (bind ((c i64) (a1 Acc) (e1 (? str))) (child-kw a cx "if")
+        (if (not (null e1))
+          (values a1 e1)
+          (bind ((th i64) (a2 Acc) (e2 (? str))) (child-kw a1 cx "then")
+            (if (not (null e2))
+              (values a2 e2)
+              (bind ((el i64) (a3 Acc) (e3 (? str))) (child-kw a2 cx "else")
+                (if (null e3) (values (add a3 0 (KIf c th el)) nil) (values a3 e3)))))))))
 
   ;; unevaluatedProperties and unevaluatedItems (2020-12), evaluated after every other keyword.
-  (def- kw-uneval ((cx Cx) (a Acc)) -> (res/Result Acc str)
+  (def- kw-uneval ((cx Cx) (a Acc)) -> (values Acc (? str))
     (if (fx= (cst-draft (acc-st a)) 7)
-      (res/Ok a)
-      (match (child-kw a cx "unevaluatedProperties")
-        ((res/Err e) (res/Err e))
-        ((res/Ok r1)
-         (let ((a1 (if (fx< (car r1) 0) (cdr r1) (add (cdr r1) 5 (KUnevalP (car r1))))))
-           (match (child-kw a1 cx "unevaluatedItems")
-             ((res/Err e) (res/Err e))
-             ((res/Ok r2) (res/Ok (if (fx< (car r2) 0) (cdr r2) (add (cdr r2) 5 (KUnevalI (car r2))))))))))))
+      (values a nil)
+      (bind ((pid i64) (a1 Acc) (e1 (? str))) (child-kw a cx "unevaluatedProperties")
+        (if (not (null e1))
+          (values a1 e1)
+          (bind ((iid i64) (a2 Acc) (e2 (? str)))
+                (child-kw (if (fx< pid 0) a1 (add a1 5 (KUnevalP pid))) cx "unevaluatedItems")
+            (values (if (fx< iid 0) a2 (add a2 5 (KUnevalI iid))) e2))))))
 
   ;; ---------------------------------------------------------------------------
   ;; References
   ;; ---------------------------------------------------------------------------
 
-  ;; $ref, and in 2020-12 $dynamicRef (dynamic only when its static target declares the same $dynamicAnchor).
-  (def- kw-ref ((cx Cx) (a Acc)) -> (res/Result Acc str)
+  ;; $ref, then $dynamicRef.
+  (def- kw-ref ((cx Cx) (a Acc)) -> (values Acc (? str))
     (let ((r (str-mem (cx-m cx) "$ref")))
-      (match (if (null r)
-               (res/Ok a)
-               (match (resolve (acc-st a) r (cx-base cx))
-                 ((res/Err e) (fail cx "$ref" e))
-                 ((res/Ok t1) (res/Ok (add (acc-with-st a (cdr (cdr t1))) 0 (KRef (car t1)))))))
-        ((res/Err e) (res/Err e))
-        ((res/Ok a1)
-         (let ((dr (if (fx= (cst-draft (acc-st a1)) 2020) (str-mem (cx-m cx) "$dynamicRef") nil)))
-           (if (null dr)
-             (res/Ok a1)
-             (match (resolve (acc-st a1) dr (cx-base cx))
-               ((res/Err e) (fail cx "$dynamicRef" e))
-               ((res/Ok t2)
-                (let* ((st2 (cdr (cdr t2)))
-                       (anchor (car (cdr t2))))
-                  (res/Ok (add (acc-with-st a1 (cst-with-dynref st2 t)) 0
-                               (if (fx> (len anchor) 0) (KDyn (car t2) anchor) (KRef (car t2))))))))))))))
+      (if (null r)
+        (kw-dynref cx a)
+        (bind ((id i64) (_anchor str) (st CSt) (e (? str))) (resolve (acc-st a) r (cx-base cx))
+          (if (null e)
+            (kw-dynref cx (add (acc-with-st a st) 0 (KRef id)))
+            (fail cx a "$ref" e))))))
 
-  ;; Resolves reference text against base to a node id (queued for compilation when new); returns (id anchor . st)
-  ;; where anchor is the fragment name when it names a $dynamicAnchor, else "".
-  (def- resolve ((st CSt) (ref str) (base str)) -> (res/Result (pair i64 (pair str CSt)) str)
-    (match (resolve-uri base ref)
-      ((res/Err e) (res/Err e))
-      ((res/Ok full)
-       (let* ((h (bytes-find-byte full 0 35))
-              (u (if (fx< h 0) full (sub full 0 h)))
-              (raw (if (fx< h 0) "" (sub full (fx+ h 1) (len full)))))
-         (match (uri/uri-decode-component raw)
-           ((res/Err _) (res/Err (cat "bad fragment in " (clip ref))))
-           ((res/Ok frag) (resolve-at st u frag ref)))))))
+  ;; $dynamicRef (2020-12), dynamic only when its static target declares the same $dynamicAnchor.
+  (def- kw-dynref ((cx Cx) (a Acc)) -> (values Acc (? str))
+    (let ((dr (if (fx= (cst-draft (acc-st a)) 2020) (str-mem (cx-m cx) "$dynamicRef") nil)))
+      (if (null dr)
+        (values a nil)
+        (bind ((id i64) (anchor str) (st CSt) (e (? str))) (resolve (acc-st a) dr (cx-base cx))
+          (if (null e)
+            (values (add (acc-with-st a (cst-with-dynref st t)) 0 (if (fx> (len anchor) 0) (KDyn id anchor) (KRef id))) nil)
+            (fail cx a "$dynamicRef" e))))))
+
+  ;; Resolves reference text against base to a node id (queued for compilation when new); returns (values id anchor st
+  ;; error) where anchor is the fragment name when it names a $dynamicAnchor, else "".
+  (def- resolve ((st CSt) (ref str) (base str)) -> (values i64 str CSt (? str))
+    (bind ((full str) (e (? str))) (resolve-uri base ref)
+      (if (not (null e))
+        (values -1 "" st e)
+        (let* ((h (bytes-find-byte full 0 35))
+               (u (if (fx< h 0) full (sub full 0 h)))
+               (raw (if (fx< h 0) "" (sub full (fx+ h 1) (len full)))))
+          (match (uri/uri-decode-component raw)
+            ((res/Err _) (values -1 "" st (cat "bad fragment in " (clip ref))))
+            ((res/Ok frag) (resolve-at st u frag ref)))))))
 
   ;; Finds the target location of resource u and fragment frag (a JSON Pointer or an anchor name).
-  (def- resolve-at ((st CSt) (u str) (frag str) (ref str)) -> (res/Result (pair i64 (pair str CSt)) str)
+  (def- resolve-at ((st CSt) (u str) (frag str) (ref str)) -> (values i64 str CSt (? str))
     (let ((ix (ccfg-ix (cst-cfg st))))
       (if (or (fx= (len frag) 0) (fx= (byte frag 0) 47))
         (if (not (has (idx-res ix) u))
-          (res/Err (cat "unresolvable reference " (clip ref)))
+          (values -1 "" st (cat "unresolvable reference " (clip ref)))
           (let ((tloc (cat (get (idx-res ix) u) frag)))
-            (match (loc-value st tloc)
-              ((res/Err e) (res/Err e))
-              ((res/Ok _) (target st tloc (if (has (idx-bases ix) tloc) (get (idx-bases ix) tloc) u) "")))))
+            (bind ((_v jp/JVal) (e (? str))) (loc-value st tloc)
+              (if (null e)
+                (target st tloc (if (has (idx-bases ix) tloc) (get (idx-bases ix) tloc) u) "")
+                (values -1 "" st e)))))
         (let ((key (cat u "#" frag)))
           (if (not (has (idx-anch ix) key))
-            (res/Err (cat "unresolvable anchor " (clip ref)))
+            (values -1 "" st (cat "unresolvable anchor " (clip ref)))
             (let ((tloc (get (idx-anch ix) key)))
               (target st tloc (get (idx-bases ix) tloc) (if (has (idx-dyn ix) key) frag ""))))))))
 
   ;; Allocates the target's id and queues it for compilation when it has not been compiled.
-  (def- target ((st CSt) (tloc str) (tbase str) (anchor str)) -> (res/Result (pair i64 (pair str CSt)) str)
-    (match (alloc st tloc)
-      ((res/Err e) (res/Err e))
-      ((res/Ok r)
-       (let* ((id (car r))
-              (s1 (cdr r))
-              (s2 (if (has (cst-nodes s1) id) s1 (cst-with-pend s1 (cons (cons tloc tbase) (cst-pend s1))))))
-         (res/Ok (cons id (cons anchor s2)))))))
+  (def- target ((st CSt) (tloc str) (tbase str) (anchor str)) -> (values i64 str CSt (? str))
+    (bind ((id i64) (s1 CSt) (e (? str))) (alloc st tloc)
+      (values id anchor
+              (if (or (not (null e)) (has (cst-nodes s1) id)) s1 (cst-with-pend s1 (cons (cons tloc tbase) (cst-pend s1))))
+              e)))
 
   ;; Compiles queued reference targets until none remain.
-  (def- drain ((st CSt)) -> (res/Result CSt str)
+  (def- drain ((st CSt)) -> (values CSt (? str))
     (let ((p (cst-pend st)))
       (if (null p)
-        (res/Ok st)
+        (values st nil)
         (let* ((loc (car (car p)))
                (s1 (cst-with-pend st (cdr p))))
           (if (and (has (cst-ids s1) loc) (has (cst-nodes s1) (get (cst-ids s1) loc)))
             (drain s1)
-            (match (loc-value s1 loc)
-              ((res/Err e) (res/Err e))
-              ((res/Ok v)
-               (match (cnode s1 v loc (cdr (car p)) "$ref")
-                 ((res/Err e) (res/Err e))
-                 ((res/Ok s2) (drain s2))))))))))
+            (bind ((v jp/JVal) (e (? str))) (loc-value s1 loc)
+              (if (not (null e))
+                (values s1 e)
+                (bind ((s2 CSt) (e2 (? str))) (cnode s1 v loc (cdr (car p)) "$ref")
+                  (if (null e2) (drain s2) (values s2 e2))))))))))
 
   ;; Queues every $dynamicAnchor location, returning the name-to-id map.
-  (def- dyn-ids ((st CSt) (ks (list str)) (acc (map str i64))) -> (res/Result (pair (map str i64) CSt) str)
+  (def- dyn-ids ((st CSt) (ks (list str)) (acc (map str i64))) -> (values (map str i64) CSt (? str))
     (if (null ks)
-      (res/Ok (cons acc st))
+      (values acc st nil)
       (let* ((ix (ccfg-ix (cst-cfg st))) (loc (get (idx-dyn ix) (car ks))))
-        (match (target st loc (get (idx-bases ix) loc) "")
-          ((res/Err e) (res/Err e))
-          ((res/Ok r) (dyn-ids (cdr (cdr r)) (cdr ks) (put acc (car ks) (car r))))))))
+        (bind ((id i64) (_anchor str) (s1 CSt) (e (? str))) (target st loc (get (idx-bases ix) loc) "")
+          (if (null e) (dyn-ids s1 (cdr ks) (put acc (car ks) id)) (values acc s1 e))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Entry point
@@ -989,36 +956,29 @@
     (let* ((draft (draft-of root want))
            (base (strip-frag base-uri))
            (ix0 (make-idx (map) (map) (map) (map) draft)))
-      (match (ix-doc ix0 root 0 base)
-        ((res/Err e) (res/Err e))
-        ((res/Ok ix1)
-         (match (ix-extra ix1 rs 1)
-           ((res/Err e) (res/Err e))
-           ((res/Ok ix)
+      (bind ((ix1 Idx) (e1 (? str))) (ix-doc ix0 root 0 base)
+        (bind ((ix Idx) (e (? str))) (if (null e1) (ix-extra ix1 rs 1) (values ix1 e1))
+          (if (not (null e))
+            (res/Err e)
             (let* ((cfg (make-ccfg (apply vec (cons root (map-cdrs rs nil))) (apply vec (cons base (map-cars rs nil))) ix
                                    (if (fx< max-nodes 1) 1 max-nodes)))
                    (st (make-cst cfg (map) (map) nil nil 0 draft fmt-assert (map) nil 4194304)))
-              (compile-root st root base draft))))))))
+              (compile-root st root base draft)))))))
 
   ;; Compiles the root document, the reference targets and the dynamic anchors, then freezes the node table.
   (def- compile-root ((st CSt) (root jp/JVal) (base str) (draft i64)) -> (res/Result CSchema str)
-    (match (cnode st root "0#" base "")
-      ((res/Err e) (res/Err e))
-      ((res/Ok root-state)
-       (match (drain root-state)
-         ((res/Err e) (res/Err e))
-         ((res/Ok s1)
-          (match (dyn-ids s1 (map-keys (idx-dyn (ccfg-ix (cst-cfg s1)))) (map))
-            ((res/Err e) (res/Err e))
-            ((res/Ok r2)
-             (match (drain (cdr r2))
-               ((res/Err e) (res/Err e))
-               ((res/Ok s2)
-                (let* ((rb (get (idx-bases (ccfg-ix (cst-cfg s2))) "0#"))
-                       (nt (cst-next s2))
-                       (ns (cst-nodes s2))
-                       (nv (if (fx<= nt 0) (vec) (fill-nodes ns 1 nt (vec-make nt (get ns 0))))))
-                  (res/Ok (make-cschema nv 0 (car r2) (cst-dynref s2) draft rb))))))))))))
+    (bind ((s0 CSt) (e0 (? str))) (cnode st root "0#" base "")
+      (bind ((s1 CSt) (e1 (? str))) (if (null e0) (drain s0) (values s0 e0))
+        (bind ((dyn (map str i64)) (s2 CSt) (e2 (? str)))
+              (if (null e1) (dyn-ids s1 (map-keys (idx-dyn (ccfg-ix (cst-cfg s1)))) (map)) (values (map) s1 e1))
+          (bind ((s3 CSt) (e3 (? str))) (if (null e2) (drain s2) (values s2 e2))
+            (if (not (null e3))
+              (res/Err e3)
+              (let* ((rb (get (idx-bases (ccfg-ix (cst-cfg s3))) "0#"))
+                     (nt (cst-next s3))
+                     (ns (cst-nodes s3))
+                     (nv (if (fx<= nt 0) (vec) (fill-nodes ns 1 nt (vec-make nt (get ns 0))))))
+                (res/Ok (make-cschema nv 0 dyn (cst-dynref s3) draft rb)))))))))
 
   ;; Fills nodes[i..n) directly into an exact-sized unique vector without apply vec.
   (def- fill-nodes ((nodes (map i64 Node)) (i i64) (n i64) (dst (!vec Node))) -> (vec Node)
@@ -1041,13 +1001,6 @@
   (struct FNode (kind i64) (nul (vec Check)) (bool (vec Check)) (num (vec Check)) (big (vec Check))
     (strs (vec Check)) (arr (vec Check)) (obj (vec Check)))
 
-  ;; Compiled specialized validation plan for one node (tag selects the direct kernel in jsonschema):
-  ;; 0=false, 1=true, 2=type-only, 3=str-leaf, 4=const-str, 5=enum-str, 6=num-leaf, 7=obj-fast, 8=arr-fast,
-  ;; 9=oneOf, 10=allOf, 11=anyOf, 12=acyclic-ref, 13=generic, 14=disc-oneOf/anyOf, 15=swar2, 16=swar3, 17=strlen.
-  (struct FPlan (tag i64) (id i64) (mask i64) (a i64) (b i64) (c i64) (d i64) (e i64)
-    (fvec f64-vec) (ivec i64-vec) (s0 str) (pat (? pd/Pat)) (smap (map str bool))
-    (names (vec str)) (kids (vec FPlan)) (props (map str i64)))
-
   ;; Empty f64-vec placeholder for non-numeric FPlan nodes.
   (def- efv () -> f64-vec (f64-vec-make 0 0.0))
 
@@ -1055,14 +1008,14 @@
   (def- eiv () -> i64-vec (i64-vec-make 0 0))
 
   ;; Simple plan with an optional type mask, child plans and reference target.
-  (def- branch-plan ((tag i64) (id i64) (mask i64) (target i64) (kids (vec FPlan))) -> FPlan
-    (make-fplan tag id mask target 0 0 0 0 (efv) (eiv) "" nil (map) (vec) kids (map)))
+  (def- branch-plan ((tag i64) (id i64) (mask i64) (target i64) (kids (vec pl/FPlan))) -> pl/FPlan
+    (pl/make-fplan tag id mask target 0 0 0 0 (efv) (eiv) "" nil (map) (vec) kids (map)))
 
   ;; A plan with no keyword payload.
   (defmacro type-plan (tag id mask) `(branch-plan ,tag ,id ,mask 0 (vec)))
 
   ;; Default generic fallback plan referencing schema node id.
-  (def gen-plan ((id i64)) -> FPlan
+  (def gen-plan ((id i64)) -> pl/FPlan
     (type-plan 13 id 0))
 
   ;; True when no node uses unevaluated* or $dynamicRef (the fast validator then applies).
@@ -1285,7 +1238,7 @@
       (copy-enum-strs vals (fx+ i 1) n (put dst i (match (at vals i) ((jp/JStr s) s) (_ ""))))))
 
   ;; Compiles string-only checks (KLen, at most one KPattern, and at most one KFormat) into tag 15/16/17/18/3.
-  (def- try-str-plan ((id i64) (mask i64) (strs (vec Check)) (i i64) (minl i64) (maxl i64) (pat (? pd/Pat)) (fcode i64)) -> (? FPlan)
+  (def- try-str-plan ((id i64) (mask i64) (strs (vec Check)) (i i64) (minl i64) (maxl i64) (pat (? pd/Pat)) (fcode i64)) -> (? pl/FPlan)
     (if (fx>= i (len strs))
       (let ((ok-s (or (fx= mask 0) (not (fx= (fxand mask 16) 0)))))
         (cond
@@ -1293,14 +1246,14 @@
           ((and (fx< fcode 0) (not (null pat)) (fx< minl 0) (fx< maxl 0) ok-s)
            (match pat
              ((pd/PFSwar2 flen w o1 l0 c0 l1 c1)
-              (make-fplan 15 id mask (fxor flen (fxor (fxshl w 8) (fxshl o1 16))) l0 c0 l1 c1 (efv) (eiv) "" nil (map) (vec) (vec) (map)))
+              (pl/make-fplan 15 id mask (fxor flen (fxor (fxshl w 8) (fxshl o1 16))) l0 c0 l1 c1 (efv) (eiv) "" nil (map) (vec) (vec) (map)))
              ((pd/PFSwar3 flen o2 l0 c0 l1 c1 l2 c2)
               (let ((iv (i64-vec-set (i64-vec-set (i64-vec-make 2 0) 0 l2) 1 c2)))
-                (make-fplan 16 id mask (fxor flen (fxshl o2 8)) l0 c0 l1 c1 (efv) iv "" nil (map) (vec) (vec) (map))))
-             (_ (make-fplan 3 id mask minl maxl 0 0 0 (efv) (eiv) "" pat (map) (vec) (vec) (map)))))
+                (pl/make-fplan 16 id mask (fxor flen (fxshl o2 8)) l0 c0 l1 c1 (efv) iv "" nil (map) (vec) (vec) (map))))
+             (_ (pl/make-fplan 3 id mask minl maxl 0 0 0 (efv) (eiv) "" pat (map) (vec) (vec) (map)))))
           (t
            (let ((tg (cond ((fx>= fcode 0) 18) ((and (null pat) ok-s) 17) (t 3))))
-             (make-fplan tg id mask minl maxl (if (fx>= fcode 0) fcode 0) 0 0 (efv) (eiv) "" pat (map) (vec) (vec) (map))))))
+             (pl/make-fplan tg id mask minl maxl (if (fx>= fcode 0) fcode 0) 0 0 (efv) (eiv) "" pat (map) (vec) (vec) (map))))))
       (match (at strs i)
         ((KLen op n)
          (cond
@@ -1379,10 +1332,10 @@
 
   ;; Compiles numeric checks (KNum + optional KMult within safe bounds) into tag 6 FPNum, or nil.
   (def- try-num-plan ((id i64) (mask i64) (nums (vec Check)) (i i64) (flags i64) (lo f64) (hi f64)
-                      (lo-i i64) (hi-i i64) (mkind i64) (mmant i64) (mscale f64) (msafe f64)) -> (? FPlan)
+                      (lo-i i64) (hi-i i64) (mkind i64) (mmant i64) (mscale f64) (msafe f64)) -> (? pl/FPlan)
     (if (fx>= i (len nums))
       (let ((fv (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-make 4 0.0) 0 lo) 1 hi) 2 mscale) 3 msafe)))
-        (make-fplan 6 id mask flags mkind mmant lo-i hi-i fv (eiv) "" nil (map) (vec) (vec) (map)))
+        (pl/make-fplan 6 id mask flags mkind mmant lo-i hi-i fv (eiv) "" nil (map) (vec) (vec) (map)))
       (match (at nums i)
         ((KNum op lim)
           (bind ((ok bool) (fv f64)) (safe-bound-f64 lim)
@@ -1409,47 +1362,47 @@
         (_ nil))))
 
   ;; Compiles a vector of child node ids into a vector of FPlans.
-  (def- compile-plan-ids ((nodes (vec Node)) (ids (vec i64)) (i i64) (n i64) (depth i64) (dst (!vec FPlan))) -> (vec FPlan)
+  (def- compile-plan-ids ((nodes (vec Node)) (ids (vec i64)) (i i64) (n i64) (depth i64) (dst (!vec pl/FPlan))) -> (vec pl/FPlan)
     (if (fx>= i n)
       (let ((done dst)) done)
       (compile-plan-ids nodes ids (fx+ i 1) n depth (put dst i (compile-plan-at nodes (at ids i) depth)))))
 
   ;; Compiles property subschemas aligned with names[i..n) into a vector of FPlans.
   (def- compile-prop-plans ((nodes (vec Node)) (props (map str i64)) (names (vec str)) (i i64) (n i64)
-                            (depth i64) (dst (!vec FPlan))) -> (vec FPlan)
+                            (depth i64) (dst (!vec pl/FPlan))) -> (vec pl/FPlan)
     (if (fx>= i n)
       (let ((done dst)) done)
       (compile-prop-plans nodes props names (fx+ i 1) n depth
                           (put dst i (compile-plan-at nodes (get props (at names i)) depth)))))
 
   ;; True when plan p and all its descendants contain no generic tag-13 fallback or complex additionalProperties.
-  (def- plan-acyclic? ((p FPlan)) -> bool
-    (let ((tg (fplan-tag p)))
+  (def- plan-acyclic? ((p pl/FPlan)) -> bool
+    (let ((tg (pl/fplan-tag p)))
       (cond
         ((fx= tg 13) nil)
-        ((and (fx= tg 7) (fx= (fplan-b p) 2)) nil)
-        (t (plans-acyclic? (fplan-kids p) 0 (len (fplan-kids p)))))))
+        ((and (fx= tg 7) (fx= (pl/fplan-b p) 2)) nil)
+        (t (plans-acyclic? (pl/fplan-kids p) 0 (len (pl/fplan-kids p)))))))
 
   ;; True when every plan in ks[i..n) is acyclic.
-  (def- plans-acyclic? ((ks (vec FPlan)) (i i64) (n i64)) -> bool
+  (def- plans-acyclic? ((ks (vec pl/FPlan)) (i i64) (n i64)) -> bool
     (cond
       ((fx>= i n) t)
       ((not (plan-acyclic? (at ks i))) nil)
       (t (plans-acyclic? ks (fx+ i 1) n))))
 
   ;; Classifies properties 0..nn-1 into bucket 0..3 (required by cost rank) or 4 (optional), returning (values buckets counts-packed).
-  (def- classify-props ((names (vec str)) (kids (vec FPlan)) (rs (map str bool)) (i i64) (nn i64)
+  (def- classify-props ((names (vec str)) (kids (vec pl/FPlan)) (rs (map str bool)) (i i64) (nn i64)
                         (bk (!vec i64)) (cnts i64)) -> (values (vec i64) i64)
     (if (fx>= i nn)
       (let ((done bk)) (values done cnts))
       (let ((b (if (has rs (at names i))
-                 (case (fplan-tag (at kids i)) ((0 1 2 4) 0) ((5 6 15) 1) ((3 16 17 18) 2) (else 3))
+                 (case (pl/fplan-tag (at kids i)) ((0 1 2 4) 0) ((5 6 15) 1) ((3 16 17 18) 2) (else 3))
                  4)))
         (classify-props names kids rs (fx+ i 1) nn (put bk i b) (fx+ cnts (fxshl 1 (fx* b 8)))))))
 
   ;; Scatters names and kids into bucket-ordered dst vectors in one pass using packed 8-bit offsets.
-  (def- scatter-props ((names (vec str)) (kids (vec FPlan)) (bk (vec i64)) (i i64) (nn i64) (offs i64)
-                       (dn (!vec str)) (dk (!vec FPlan))) -> (values (vec str) (vec FPlan))
+  (def- scatter-props ((names (vec str)) (kids (vec pl/FPlan)) (bk (vec i64)) (i i64) (nn i64) (offs i64)
+                       (dn (!vec str)) (dk (!vec pl/FPlan))) -> (values (vec str) (vec pl/FPlan))
     (if (fx>= i nn)
       (let ((n1 dn) (k1 dk)) (values n1 k1))
       (let* ((sh (fx* (at bk i) 8)) (oi (fxand (fxshr offs sh) 255)))
@@ -1457,7 +1410,7 @@
 
   ;; Compiles object checks (KObj + optional KRequired with <= 60 declared props) into tag 7 FPObj, or nil.
   ;; Required properties are placed at indices 0..rcnt-1 so validation needs no bitmask; c = 1 when subtree is acyclic.
-  (def- try-obj-plan ((nodes (vec Node)) (id i64) (mask i64) (objs (vec Check)) (depth i64)) -> (? FPlan)
+  (def- try-obj-plan ((nodes (vec Node)) (id i64) (mask i64) (objs (vec Check)) (depth i64)) -> (? pl/FPlan)
     (let ((no (len objs)))
       (if (or (fx= no 0) (fx> no 2))
         nil
@@ -1476,27 +1429,27 @@
                         (kids0 (if (fx= nn 0)
                                  (vec)
                                  (compile-prop-plans nodes props names 0 nn (fx+ depth 1) (vec-make nn (gen-plan 0))))))
-                   (bind ((names1 (vec str)) (kids1 (vec FPlan)) (rcnt i64))
+                   (bind ((names1 (vec str)) (kids1 (vec pl/FPlan)) (rcnt i64))
                          (if (fx= nn 0)
                            (values names kids0 0)
                            (bind ((bk (vec i64)) (cnts i64)) (classify-props names kids0 rs 0 nn (vec-make nn 0) 0)
                              (let* ((c0 (fxand cnts 255)) (c1 (fx+ c0 (fxand (fxshr cnts 8) 255)))
                                     (c2 (fx+ c1 (fxand (fxshr cnts 16) 255))) (rc (fx+ c2 (fxand (fxshr cnts 24) 255)))
                                     (offs (fxor (fxshl c0 8) (fxor (fxshl c1 16) (fxor (fxshl c2 24) (fxshl rc 32))))))
-                               (bind ((n1 (vec str)) (k1 (vec FPlan)))
+                               (bind ((n1 (vec str)) (k1 (vec pl/FPlan)))
                                      (scatter-props names kids0 bk 0 nn offs (vec-make nn "") (vec-make nn (gen-plan 0)))
                                  (values n1 k1 rc)))))
                      (let ((acyc (if (and (fx< akind 2) (plans-acyclic? kids1 0 nn)) 1 0)))
-                       (make-fplan 7 id mask (len req) akind acyc (fxor rcnt (fxshl nn 8)) addl (efv) (eiv)
+                       (pl/make-fplan 7 id mask (len req) akind acyc (fxor rcnt (fxshl nn 8)) addl (efv) (eiv)
                                    "" nil (map) names1 kids1 props))))))))
           (_ nil)))))
 
   ;; Compiles array checks (minItems/maxItems/uniqueItems/homogeneous items) into tag 8 FPArr, or nil.
   (def- try-arr-plan ((nodes (vec Node)) (id i64) (mask i64) (arrs (vec Check)) (i i64)
-                      (minit i64) (maxit i64) (uniq i64) (item-id i64) (depth i64)) -> (? FPlan)
+                      (minit i64) (maxit i64) (uniq i64) (item-id i64) (depth i64)) -> (? pl/FPlan)
     (if (fx>= i (len arrs))
       (let ((kids (if (fx< item-id 0) (vec) (vec (compile-plan-at nodes item-id (fx+ depth 1))))))
-        (make-fplan 8 id mask minit maxit uniq item-id 0 (efv) (eiv) "" nil (map) (vec) kids (map)))
+        (pl/make-fplan 8 id mask minit maxit uniq item-id 0 (efv) (eiv) "" nil (map) (vec) kids (map)))
       (match (at arrs i)
         ((KCount op n)
          (if (fx= op 0)
@@ -1510,22 +1463,22 @@
         (_ nil))))
 
   ;; True when every branch in kids[i..n) is an acyclic type:object tag-7 FPlan.
-  (def- all-disc-objs? ((kids (vec FPlan)) (i i64) (n i64)) -> bool
+  (def- all-disc-objs? ((kids (vec pl/FPlan)) (i i64) (n i64)) -> bool
     (if (fx>= i n)
       t
       (let ((b (at kids i)))
-        (if (and (fx= (fplan-tag b) 7) (fx= (fplan-mask b) 64) (fx= (fplan-c b) 1))
+        (if (and (fx= (pl/fplan-tag b) 7) (fx= (pl/fplan-mask b) 64) (fx= (pl/fplan-c b) 1))
           (all-disc-objs? kids (fx+ i 1) n)
           nil))))
 
   ;; Finds required const-str property dk in branch b's required slice [0..rcnt), returning (idx . const-str) or nil.
-  (def- find-const-prop ((names (vec str)) (kids (vec FPlan)) (rcnt i64) (dk str) (i i64)) -> (? (pair i64 str))
+  (def- find-const-prop ((names (vec str)) (kids (vec pl/FPlan)) (rcnt i64) (dk str) (i i64)) -> (? (pair i64 str))
     (cond
       ((fx>= i rcnt) nil)
       ((equal (at names i) dk)
        (let ((kp (at kids i)))
-         (if (and (fx= (fplan-tag kp) 4) (or (fx= (fplan-mask kp) 0) (not (fx= (fxand (fplan-mask kp) 16) 0))))
-           (cons i (fplan-s0 kp))
+         (if (and (fx= (pl/fplan-tag kp) 4) (or (fx= (pl/fplan-mask kp) 0) (not (fx= (fxand (pl/fplan-mask kp) 16) 0))))
+           (cons i (pl/fplan-s0 kp))
            nil)))
       (t (find-const-prop names kids rcnt dk (fx+ i 1)))))
 
@@ -1537,25 +1490,25 @@
       (t (drop-at src rm (fx+ i 1) n (fx+ oi 1) (put dst oi (at src i))))))
 
   ;; Builds a tag-7 branch plan with required discriminator property index rm removed from names/kids (props kept).
-  (def- strip-disc-branch ((b FPlan) (rm i64)) -> FPlan
-    (let* ((pd (fplan-d b))
+  (def- strip-disc-branch ((b pl/FPlan) (rm i64)) -> pl/FPlan
+    (let* ((pd (pl/fplan-d b))
            (rcnt (fxand pd 255))
            (nn (fxshr pd 8))
            (n1 (fx- nn 1))
            (r1 (fx- rcnt 1))
-           (ns (if (fx= n1 0) (vec) (drop-at (fplan-names b) rm 0 nn 0 (vec-make n1 ""))))
-           (ks (if (fx= n1 0) (vec) (drop-at (fplan-kids b) rm 0 nn 0 (vec-make n1 (gen-plan 0))))))
-      (make-fplan 7 (fplan-id b) 64 (fplan-a b) (fplan-b b) 1 (fxor r1 (fxshl n1 8)) (fplan-e b)
-                  (efv) (eiv) "" nil (map) ns ks (fplan-props b))))
+           (ns (if (fx= n1 0) (vec) (drop-at (pl/fplan-names b) rm 0 nn 0 (vec-make n1 ""))))
+           (ks (if (fx= n1 0) (vec) (drop-at (pl/fplan-kids b) rm 0 nn 0 (vec-make n1 (gen-plan 0))))))
+      (pl/make-fplan 7 (pl/fplan-id b) 64 (pl/fplan-a b) (pl/fplan-b b) 1 (fxor r1 (fxshl n1 8)) (pl/fplan-e b)
+                  (efv) (eiv) "" nil (map) ns ks (pl/fplan-props b))))
 
   ;; Collects pairwise-distinct const-str values and stripped branches for candidate discriminator key dk, or nil.
-  (def- collect-disc ((kids (vec FPlan)) (dk str) (i i64) (nb i64) (seen (!map str bool))
-                      (vals (!vec str)) (skids (!vec FPlan))) -> (? (pair (vec str) (vec FPlan)))
+  (def- collect-disc ((kids (vec pl/FPlan)) (dk str) (i i64) (nb i64) (seen (!map str bool))
+                      (vals (!vec str)) (skids (!vec pl/FPlan))) -> (? (pair (vec str) (vec pl/FPlan)))
     (if (fx>= i nb)
       (let ((vf vals) (kf skids)) (cons vf kf))
       (let* ((b (at kids i))
-             (rcnt (fxand (fplan-d b) 255))
-             (hit (find-const-prop (fplan-names b) (fplan-kids b) rcnt dk 0)))
+             (rcnt (fxand (pl/fplan-d b) 255))
+             (hit (find-const-prop (pl/fplan-names b) (pl/fplan-kids b) rcnt dk 0)))
         (if (null hit)
           nil
           (let ((sv (cdr hit)))
@@ -1565,31 +1518,31 @@
                             (put skids i (strip-disc-branch b (car hit))))))))))
 
   ;; Searches branch 0's required const-str properties [j..rcnt0) for a pairwise-disjoint discriminator across all branches.
-  (def- search-disc-key ((kids (vec FPlan)) (nb i64) (n0 (vec str)) (k0 (vec FPlan)) (j i64) (rcnt0 i64)
-                         (id i64) (mask i64) (lim i64)) -> (? FPlan)
+  (def- search-disc-key ((kids (vec pl/FPlan)) (nb i64) (n0 (vec str)) (k0 (vec pl/FPlan)) (j i64) (rcnt0 i64)
+                         (id i64) (mask i64) (lim i64)) -> (? pl/FPlan)
     (if (fx>= j rcnt0)
       nil
       (let ((kp (at k0 j)))
-        (if (and (fx= (fplan-tag kp) 4) (or (fx= (fplan-mask kp) 0) (not (fx= (fxand (fplan-mask kp) 16) 0))))
+        (if (and (fx= (pl/fplan-tag kp) 4) (or (fx= (pl/fplan-mask kp) 0) (not (fx= (fxand (pl/fplan-mask kp) 16) 0))))
           (let* ((dk (at n0 j))
                  ((s0 (!map str bool)) (make-map))
                  (res (collect-disc kids dk 0 nb s0 (vec-make nb "") (vec-make nb (gen-plan 0)))))
             (if (not (null res))
-              (make-fplan 14 id mask lim nb 0 0 0 (efv) (eiv) dk nil (map) (car res) (cdr res) (map))
+              (pl/make-fplan 14 id mask lim nb 0 0 0 (efv) (eiv) dk nil (map) (car res) (cdr res) (map))
               (search-disc-key kids nb n0 k0 (fx+ j 1) rcnt0 id mask lim)))
           (search-disc-key kids nb n0 k0 (fx+ j 1) rcnt0 id mask lim)))))
 
   ;; Specializes a oneOf (lim 2) or anyOf (lim 1) over 2..32 disjoint const-discriminated object branches into tag 14.
-  (def- try-disc-plan ((id i64) (mask i64) (lim i64) (kids (vec FPlan))) -> (? FPlan)
+  (def- try-disc-plan ((id i64) (mask i64) (lim i64) (kids (vec pl/FPlan))) -> (? pl/FPlan)
     (let ((nb (len kids)))
       (if (or (fx< nb 2) (fx> nb 32) (not (all-disc-objs? kids 0 nb)))
         nil
         (let* ((b0 (at kids 0))
-               (rcnt0 (fxand (fplan-d b0) 255)))
-          (search-disc-key kids nb (fplan-names b0) (fplan-kids b0) 0 rcnt0 id mask lim)))))
+               (rcnt0 (fxand (pl/fplan-d b0) 255)))
+          (search-disc-key kids nb (pl/fplan-names b0) (pl/fplan-kids b0) 0 rcnt0 id mask lim)))))
 
   ;; Builds oneOf/anyOf child plans together, using discriminator dispatch when the branches permit it.
-  (def- choice-plan ((nodes (vec Node)) (id i64) (mask i64) (ids (vec i64)) (depth i64) (lim i64)) -> (? FPlan)
+  (def- choice-plan ((nodes (vec Node)) (id i64) (mask i64) (ids (vec i64)) (depth i64) (lim i64)) -> (? pl/FPlan)
     (let ((n (len ids)))
       (if (fx>= n 65536)
         nil
@@ -1598,7 +1551,7 @@
           (if (null dp) (branch-plan (if (fx= lim 1) 11 9) id mask 0 ks) dp)))))
 
   ;; Compiles any-only schemas (const-str, enum-str, oneOf, allOf, anyOf, acyclic $ref) into an FPlan, or nil.
-  (def- try-any-plan ((nodes (vec Node)) (id i64) (any (vec Check)) (depth i64)) -> (? FPlan)
+  (def- try-any-plan ((nodes (vec Node)) (id i64) (any (vec Check)) (depth i64)) -> (? pl/FPlan)
     (let* ((n (len any))
            (has-t (and (fx> n 0) (match (at any 0) ((KType _) t) (_ nil))))
            (mask (if has-t (match (at any 0) ((KType m) m) (_ 0)) 0))
@@ -1611,14 +1564,14 @@
          (match (at any idx)
            ((KConst v)
             (match v
-              ((jp/JStr s) (make-fplan 4 id mask 0 0 0 0 0 (efv) (eiv) s nil (map) (vec) (vec) (map)))
+              ((jp/JStr s) (pl/make-fplan 4 id mask 0 0 0 0 0 (efv) (eiv) s nil (map) (vec) (vec) (map)))
               (_ nil)))
            ((KEnum vals _ strs)
             (let ((nv (len vals)))
               (if (and (all-enum-strs? vals 0 nv) (or (fx= mask 0) (not (fx= (fxand mask 16) 0))))
                 (let* ((small (if (and (fx> nv 0) (fx<= nv 16)) (copy-enum-strs vals 0 nv (vec-make nv "")) (vec)))
                        (ph (pd/build-prop-ph small (len small))))
-                  (make-fplan 5 id mask nv 0 0 0 0 (efv) ph "" nil strs small (vec) (map)))
+                  (pl/make-fplan 5 id mask nv 0 0 0 0 (efv) ph "" nil strs small (vec) (map)))
                 nil)))
            ((KOne ids) (choice-plan nodes id mask ids depth 2))
            ((KAll ids)
@@ -1631,7 +1584,7 @@
            (_ nil))))))
 
   ;; Compiles one schema node id at recursion depth into a specialized FPlan (bounded depth <= 16 for Wasm32 compact stack).
-  (def- compile-plan-at ((nodes (vec Node)) (id i64) (depth i64)) -> FPlan
+  (def- compile-plan-at ((nodes (vec Node)) (id i64) (depth i64)) -> pl/FPlan
     (if (fx> depth 16)
       (gen-plan id)
       (let* ((nd (at nodes id))
@@ -1668,7 +1621,7 @@
                       (if (null p) (gen-plan id) p))))))))))))
 
   ;; Compiles the root specialized FPlan for a fast-mode schema.
-  (def build-fplans ((nodes (vec Node)) (root i64)) -> FPlan
+  (def build-fplans ((nodes (vec Node)) (root i64)) -> pl/FPlan
     (if (fx= (len nodes) 0) (gen-plan 0) (compile-plan-at nodes root 0)))
 
   ;; True when FPlan tag tg is a pure scalar leaf (non-recursive, non-combinator, exact fd-plan step parity).
@@ -1676,30 +1629,30 @@
     `(or (and (fx>= ,tg 1) (fx<= ,tg 6)) (and (fx>= ,tg 15) (fx<= ,tg 18))))
 
   ;; True when every child plan in ks[i..n) is a pure scalar leaf.
-  (def- all-leaf-plans? ((ks (vec FPlan)) (i i64) (n i64)) -> bool
+  (def- all-leaf-plans? ((ks (vec pl/FPlan)) (i i64) (n i64)) -> bool
     (cond
       ((fx>= i n) t)
-      ((let ((tg (fplan-tag (at ks i)))) (leaf-plan-tag? tg)) (all-leaf-plans? ks (fx+ i 1) n))
+      ((let ((tg (pl/fplan-tag (at ks i)))) (leaf-plan-tag? tg)) (all-leaf-plans? ks (fx+ i 1) n))
       (t nil)))
 
   ;; Populates flat node-id -> FPlan table dst with ONLY shallow O(1)-height exact-step plans (scalar leaves and
   ;; flat leaf-only acyclic tag-7 objects; excludes combinators anyOf/oneOf/allOf/disc, $ref, arrays, nested objects).
-  (def- index-fplan-go ((p FPlan) (dst (!vec (? FPlan)))) -> (!vec (? FPlan))
-    (let ((tg (fplan-tag p)) (id (fplan-id p)) (ks (fplan-kids p)))
+  (def- index-fplan-go ((p pl/FPlan) (dst (!vec (? pl/FPlan)))) -> (!vec (? pl/FPlan))
+    (let ((tg (pl/fplan-tag p)) (id (pl/fplan-id p)) (ks (pl/fplan-kids p)))
       (if (or (fx= tg 13) (fx= tg 14))
         dst
         (let* ((ok-skip (and (fx>= id 0) (fx< id (len dst))
                              (or (leaf-plan-tag? tg)
-                                 (and (fx= tg 7) (fx= (fplan-c p) 1) (all-leaf-plans? ks 0 (len ks))))))
-               ((d1 (!vec (? FPlan))) (if ok-skip (put dst id p) dst)))
+                                 (and (fx= tg 7) (fx= (pl/fplan-c p) 1) (all-leaf-plans? ks 0 (len ks))))))
+               ((d1 (!vec (? pl/FPlan))) (if ok-skip (put dst id p) dst)))
           (index-fplan-kids ks 0 (len ks) d1)))))
 
   ;; Indexes child FPlans ks[i..n) into dst.
-  (def- index-fplan-kids ((ks (vec FPlan)) (i i64) (n i64) (dst (!vec (? FPlan)))) -> (!vec (? FPlan))
+  (def- index-fplan-kids ((ks (vec pl/FPlan)) (i i64) (n i64) (dst (!vec (? pl/FPlan)))) -> (!vec (? pl/FPlan))
     (if (fx>= i n) dst (index-fplan-kids ks (fx+ i 1) n (index-fplan-go (at ks i) dst))))
 
   ;; Builds a flat node-id -> (? FPlan) lookup table from root FPlan p for O(1) shallow child fast-skip during collect.
-  (def index-fplans ((p FPlan) (n i64)) -> (vec (? FPlan))
+  (def index-fplans ((p pl/FPlan) (n i64)) -> (vec (? pl/FPlan))
     (if (fx<= n 0) (vec) (let ((done (index-fplan-go p (vec-make n nil)))) done)))
 
   ;; ---------------------------------------------------------------------------
@@ -1717,59 +1670,6 @@
         ((not (= (mod xm 10) 0)) nil)
         ((fx> (fx- 0 k) 4400) nil)
         (t (= (mod xm (* mant (fmt/pow10 (fx- 0 k) 1))) 0)))))
-
-  ;; Fast all-string uniqueItems pass using one affine (!map str bool) with zero strbuf/canonical-key allocations;
-  ;; hands off to keys-unique-mixed on the first non-string item.
-  (def keys-unique-strs ((xs (vec jp/JVal)) (i i64) (n i64) (seen (!map str bool)) (steps i64)) -> (values i64 i64)
-    (if (fx>= i n)
-      (values 1 steps)
-      (match (at xs i)
-        ((jp/JStr s)
-         (let ((sn (len s)))
-           (if (fx> (fx+ sn 24) (fmt/ck-cap steps))
-             (values -1 0)
-             (let* ((klen (fx+ 2 (fx+ (fmt/udec-len sn) sn)))
-                    (s1 (fx- steps (fx+ 1 (fxshr klen 6))))
-                    ((m2 (!map str bool)) (put seen s t)))
-               (if (fx= (len m2) i)
-                 (values 0 s1)
-                 (keys-unique-strs xs (fx+ i 1) n m2 s1))))))
-        (_
-         (let (((so (!map str bool)) (make-map)))
-           (keys-unique-mixed xs i n seen i so 0 steps))))))
-
-  ;; Mixed-type uniqueItems pass: direct string set for JStr (disjoint from all other JSON types), affine canonical-key
-  ;; map for all other values (preserving exact 1 == 1.0 equality and step/byte limits).
-  (def- keys-unique-mixed ((xs (vec jp/JVal)) (i i64) (n i64) (ss (!map str bool)) (ns i64)
-                           (so (!map str bool)) (no i64) (steps i64)) -> (values i64 i64)
-    (if (fx>= i n)
-      (values 1 steps)
-      (let ((v (at xs i)) (cap (fmt/ck-cap steps)))
-        (match v
-          ((jp/JStr s)
-           (let ((sn (len s)))
-             (if (fx> (fx+ sn 24) cap)
-               (values -1 0)
-               (let* ((klen (fx+ 2 (fx+ (fmt/udec-len sn) sn)))
-                      (s1 (fx- steps (fx+ 1 (fxshr klen 6))))
-                      ((ss2 (!map str bool)) (put ss s t)))
-                 (if (fx= (len ss2) ns)
-                   (values 0 s1)
-                   (keys-unique-mixed xs (fx+ i 1) n ss2 (fx+ ns 1) so no s1))))))
-          (_
-           (if (match v ((jp/JFloat x) (not (f64= x x))) (_ nil))
-             (let ((s1 (fx- steps 1)))
-               (if (fx<= s1 0)
-                 (values -1 0)
-                 (keys-unique-mixed xs (fx+ i 1) n ss ns so no s1)))
-             (let ((k (jpt/json-canonical-key v cap)))
-               (if (null k)
-                 (values -1 0)
-                 (let* ((s1 (fx- steps (fx+ 1 (fxshr (len k) 6))))
-                        ((so2 (!map str bool)) (put so k t)))
-                   (if (fx= (len so2) no)
-                     (values 0 s1)
-                     (keys-unique-mixed xs (fx+ i 1) n ss ns so2 (fx+ no 1) s1)))))))))))
 
   ;; Appends RFC 6901-escaped tokens xs (in order) separated by '/' directly into sb.
   (def- push-ip-toks ((xs (list str)) (sb !strbuf)) -> !strbuf

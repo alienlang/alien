@@ -10,9 +10,9 @@
   (export bv-plan-ok? bv-root bv-str-leaf bv-swar3 uniq-strs-fast str-find-vec type-ok?)
   (import jtools.jsonpath :as jp)
   (import jtools.jsonpatch :as jpt)
-  (import jsonschema_compile :as sc)
   (import jsonschema_dfa :as pd)
   (import jsonschema_format :as fmt)
+  (import jsonschema_plan :as pl)
 
   ;; Inline 1-level HAMT probe. Generic because a jp/JVal result adds an ADT check that every caller's match repeats.
   (def- (smg v) ((m (map str v)) (k str)) -> (? v) (get m k))
@@ -34,12 +34,12 @@
     (if (or (fx< d 0) (fx> d 255) (fx< s 0) (fx> s 1000000000)) -1 (fxor d (fxshl s 8))))
 
   ;; Combines bounds across child plans ks[i..n); st packs i:16|n:16|d:8|disc:1, acc packs maxd:8|sums:30.
-  (def- bv-kids-bounds ((ns (vec str)) (ks (vec sc/FPlan)) (st i64) (acc i64)) -> i64
+  (def- bv-kids-bounds ((ns (vec str)) (ks (vec pl/FPlan)) (st i64) (acc i64)) -> i64
     (let ((i (fxand st 65535)) (n (fxand (fxshr st 16) 65535)))
       (if (fx>= i n)
         acc
         (let ((d (fxand (fxshr st 32) 255)) (disc (not (fx= (fxshr st 40) 0))) (kp (at ks i)))
-          (if (and disc (not (and (fx<= (string-length (at ns i)) 4095) (fx= (sc/fplan-d kp) 257) (fx< (sc/fplan-b kp) 0))))
+          (if (and disc (not (and (fx<= (string-length (at ns i)) 4095) (fx= (pl/fplan-d kp) 257) (fx< (pl/fplan-b kp) 0))))
             -1
             (let ((kb (bv-plan-bounds kp d)))
               (if (fx< kb 0)
@@ -52,48 +52,48 @@
                     (bv-kids-bounds ns ks (fx+ st 1) (pk-b (if (fx> kd maxd) kd maxd) s2)))))))))))
 
   ;; Computes packed upper bound (depth:8 | steps:30) for FPlan p at nesting depth d, or -1 if unbounded/bail-prone.
-  (def- bv-plan-bounds ((p sc/FPlan) (d i64)) -> i64
+  (def- bv-plan-bounds ((p pl/FPlan) (d i64)) -> i64
     (if (fx> d 18)
       -1
-      (case (sc/fplan-tag p)
+      (case (pl/fplan-tag p)
         ((0 1 2 15 16) (pk-b 1 4))
-        ((6) (let ((mk (sc/fplan-b p))) (if (or (fx= mk 0) (fx= mk 4)) (pk-b 1 4) -1)))
+        ((6) (let ((mk (pl/fplan-b p))) (if (or (fx= mk 0) (fx= mk 4)) (pk-b 1 4) -1)))
         ((4)
-         (let ((m (sc/fplan-mask p)))
-           (if (or (fx> (string-length (sc/fplan-s0 p)) 4095) (and (not (fx= m 0)) (fx= (fxand m 16) 0)))
+         (let ((m (pl/fplan-mask p)))
+           (if (or (fx> (string-length (pl/fplan-s0 p)) 4095) (and (not (fx= m 0)) (fx= (fxand m 16) 0)))
              -1
              (pk-b 1 68))))
         ((5)
-         (let ((pa (sc/fplan-a p)))
-           (if (or (fx= (i64-vec-len (sc/fplan-ivec p)) 0) (fx> pa 1000000)) -1 (pk-b 1 (fx+ 68 pa)))))
+         (let ((pa (pl/fplan-a p)))
+           (if (or (fx= (i64-vec-len (pl/fplan-ivec p)) 0) (fx> pa 1000000)) -1 (pk-b 1 (fx+ 68 pa)))))
         ((17) (pk-b 1 520))
-        ((18) (pk-b 1 (if (null (sc/fplan-pat p)) 520 1550)))
+        ((18) (pk-b 1 (if (null (pl/fplan-pat p)) 520 1550)))
         ((3) (pk-b 1 1550))
         ((12)
-         (let ((kb (bv-plan-bounds (at (sc/fplan-kids p) 0) (fx+ d 1))))
+         (let ((kb (bv-plan-bounds (at (pl/fplan-kids p) 0) (fx+ d 1))))
            (if (fx< kb 0) -1 (pk-b (fx+ (fxand kb 255) 1) (fx+ (fxshr kb 8) 1)))))
         ((7)
-         (let* ((pd (sc/fplan-d p)) (rcnt (fxand pd 255)) (nn (fxshr pd 8)) (ak (sc/fplan-b p)))
+         (let* ((pd (pl/fplan-d p)) (rcnt (fxand pd 255)) (nn (fxshr pd 8)) (ak (pl/fplan-b p)))
            ;; nn <= 32 and <= 8 optional props guarantee nn <= 2*ml + 8 (no sparse bailouts) and keep wide objects on fd-obj-loop.
-           (if (or (fx= (sc/fplan-c p) 0) (fx> ak 0) (fx> nn 32) (fx> (fx- nn rcnt) 8))
+           (if (or (fx= (pl/fplan-c p) 0) (fx> ak 0) (fx> nn 32) (fx> (fx- nn rcnt) 8))
              -1
-             (let ((kb (bv-kids-bounds (sc/fplan-names p) (sc/fplan-kids p) (fxor (fxshl nn 16) (fxshl (fx+ d 1) 32)) 0)))
-               (if (fx< kb 0) -1 (pk-b (fx+ (fxand kb 255) 1) (fx+ (fx+ 4 (fx+ nn (sc/fplan-a p))) (fxshr kb 8))))))))
+             (let ((kb (bv-kids-bounds (pl/fplan-names p) (pl/fplan-kids p) (fxor (fxshl nn 16) (fxshl (fx+ d 1) 32)) 0)))
+               (if (fx< kb 0) -1 (pk-b (fx+ (fxand kb 255) 1) (fx+ (fx+ 4 (fx+ nn (pl/fplan-a p))) (fxshr kb 8))))))))
         ((8)
-         (let ((mx (sc/fplan-b p)) (iid (sc/fplan-d p)) (uniq (sc/fplan-c p)))
+         (let ((mx (pl/fplan-b p)) (iid (pl/fplan-d p)) (uniq (pl/fplan-c p)))
            (if (or (fx< mx 0) (fx> mx 64))
              -1
              (let* ((uc (cond ((or (fx= uniq 0) (fx<= mx 1)) 0) ((fx<= mx 31) 2048) (t (fx* mx 66))))
-                    (kb (if (fx< iid 0) 0 (bv-plan-bounds (at (sc/fplan-kids p) 0) (fx+ d 1)))))
+                    (kb (if (fx< iid 0) 0 (bv-plan-bounds (at (pl/fplan-kids p) 0) (fx+ d 1)))))
                (if (fx< kb 0)
                  -1
                  (let ((per (if (fx< iid 0) 1 (fx+ (fxshr kb 8) 2))))
                    (pk-b (fx+ (fxand kb 255) 1) (fx+ 4 (fx+ (fx* mx per) uc)))))))))
         ((14)
-         (let ((nb (sc/fplan-b p)) (m (sc/fplan-mask p)))
+         (let ((nb (pl/fplan-b p)) (m (pl/fplan-mask p)))
            (if (or (fx< nb 1) (fx> nb 32) (and (not (fx= m 0)) (fx= (fxand m 64) 0)))
              -1
-             (let ((kb (bv-kids-bounds (sc/fplan-names p) (sc/fplan-kids p)
+             (let ((kb (bv-kids-bounds (pl/fplan-names p) (pl/fplan-kids p)
                                        (fxor (fxshl nb 16) (fxor (fxshl (fx+ d 2) 32) (fxshl 1 40))) 0)))
                (if (fx< kb 0) -1 (pk-b (fx+ (fxand kb 255) 2) (fx+ (fx+ 4100 (fx* nb 8)) (fxshr kb 8))))))))
         (else -1))))
@@ -101,7 +101,7 @@
   ;; True when root plan p is acyclic and statically guaranteed to fit strictly within (max-depth, max-steps)
   ;; with >= 4096 step headroom so neither fd-plan-obj nor fd-plan-disc can ever hit a limit fallback.
   ;; Routes root through bv-kids-bounds so bv-plan-bounds sees uniform call-site facts (no duplicate __air_u twin).
-  (def bv-plan-ok? ((p sc/FPlan) (md i64) (ms i64)) -> bool
+  (def bv-plan-ok? ((p pl/FPlan) (md i64) (ms i64)) -> bool
     (let ((b (bv-kids-bounds (vec) (vec p) (fxshl 1 16) 0)))
       (and (fx>= b 0) (fx>= md 40) (fx>= ms 4096) (fx< ms 1000000000000000)
            (fx<= (fx+ (fxshr b 8) 4096) ms))))
@@ -112,28 +112,28 @@
 
   ;; @opt-hot Zero-frame JInt validator for tag 6 (numeric) and tag 2 (type-only): returns 1/0/-1, or 2 for other tags.
   ;; Caller guarantees tag-6 fplan-d/fplan-e are pre-clamped to [-2^60, 2^60-1] when min/max are absent.
-  (def- bv-int-leaf ((p sc/FPlan) (x i64)) -> i64
-    (let ((tg (sc/fplan-tag p)) (mask (sc/fplan-mask p)))
+  (def- bv-int-leaf ((p pl/FPlan) (x i64)) -> i64
+    (let ((tg (pl/fplan-tag p)) (mask (pl/fplan-mask p)))
       (cond
         ((fx= tg 2) (if (not (fx= (fxand mask 12) 0)) 1 0))
         ((not (fx= tg 6)) 2)
         ((and (not (fx= mask 0)) (fx= (fxand mask 12) 0)) 0)
-        ((or (fx< x (sc/fplan-d p)) (fx> x (sc/fplan-e p))) 0)
-        ((fx= (sc/fplan-b p) 0) 1)
-        ((not (fx= (fxand (sc/fplan-a p) 32) 0)) 1)
-        ((or (fx= (sc/fplan-b p) 2) (fx= (sc/fplan-b p) 5)) (if (fx= (fxmod x (sc/fplan-c p)) 0) 1 0))
+        ((or (fx< x (pl/fplan-d p)) (fx> x (pl/fplan-e p))) 0)
+        ((fx= (pl/fplan-b p) 0) 1)
+        ((not (fx= (fxand (pl/fplan-a p) 32) 0)) 1)
+        ((or (fx= (pl/fplan-b p) 2) (fx= (pl/fplan-b p) 5)) (if (fx= (fxmod x (pl/fplan-c p)) 0) 1 0))
         (t -1))))
 
   ;; Slow JInt fallback for bv-chk (handles tag != 6, mk != 0, mask == 0, and non-numeric tags in one compact call).
-  (def- bv-int-slow ((p sc/FPlan) (v jp/JVal) (x i64)) -> i64
+  (def- bv-int-slow ((p pl/FPlan) (v jp/JVal) (x i64)) -> i64
     (let ((r (bv-int-leaf p x))) (if (fx= r 2) (bv-compound p v) r)))
 
   ;; @opt-hot Zero-frame JFloat validator for tag 6 (unboxed XMM; bounds, finite integral f64, and dyadic multipleOf mk==0/4).
   ;; Uses (fx+ 1000000000000000 (fxand mask 1)) to keep the 10^15 bound out of Wasm32 .data (+0 B .data).
-  (def- bv-f64-leaf ((p sc/FPlan) (x f64)) -> i64
-    (if (not (fx= (sc/fplan-tag p) 6))
+  (def- bv-f64-leaf ((p pl/FPlan) (x f64)) -> i64
+    (if (not (fx= (pl/fplan-tag p) 6))
       2
-      (let* ((mask (sc/fplan-mask p))
+      (let* ((mask (pl/fplan-mask p))
              (ok-t
                (cond
                  ((or (fx= mask 0) (not (fx= (fxand mask 8) 0))) 1)
@@ -146,7 +146,7 @@
                  (t 0))))
         (if (not (fx= ok-t 1))
           ok-t
-          (let ((flags (sc/fplan-a p)) (fv (sc/fplan-fvec p)) (mk (sc/fplan-b p)))
+          (let ((flags (pl/fplan-a p)) (fv (pl/fplan-fvec p)) (mk (pl/fplan-b p)))
             (cond
               ((and (not (fx= (fxand flags 1) 0))
                     (let ((lo (f64-vec-ref fv 0)))
@@ -165,52 +165,52 @@
               (t -1)))))))
 
   ;; @opt-hot Zero-frame typed-string validator for tags 15 (SWAR2), 17 (strlen), and 2 (type-only): returns 1/0/-1/2.
-  (def bv-str-leaf ((p sc/FPlan) (x str)) -> i64
-    (let ((tg (sc/fplan-tag p)))
+  (def bv-str-leaf ((p pl/FPlan) (x str)) -> i64
+    (let ((tg (pl/fplan-tag p)))
       (cond
         ((fx= tg 15)
-         (let* ((pa (sc/fplan-a p)) (flen (fxand pa 255)))
+         (let* ((pa (pl/fplan-a p)) (flen (fxand pa 255)))
            (if (not (fx= (string-length x) flen))
              0
              (let ((w (fxand (fxshr pa 8) 255)) (o1 (fxshr pa 16)))
                (cond
                  ((fx= w 7)
-                  (if (and (sw-ok-m (bytes-u56-at x 0) (sc/fplan-b p) (sc/fplan-c p) 36170086419038336)
-                           (or (fx= o1 0) (sw-ok-m (bytes-u56-at x o1) (sc/fplan-d p) (sc/fplan-e p) 36170086419038336)))
+                  (if (and (sw-ok-m (bytes-u56-at x 0) (pl/fplan-b p) (pl/fplan-c p) 36170086419038336)
+                           (or (fx= o1 0) (sw-ok-m (bytes-u56-at x o1) (pl/fplan-d p) (pl/fplan-e p) 36170086419038336)))
                     1 0))
                  ((fx= w 1)
-                  (let ((b (byte x 0))) (if (and (fx>= b (sc/fplan-b p)) (fx<= b (sc/fplan-c p))) 1 0)))
+                  (let ((b (byte x 0))) (if (and (fx>= b (pl/fplan-b p)) (fx<= b (pl/fplan-c p))) 1 0)))
                  (t
                   (let ((w0 (if (fx= w 4) (bytes-u32-at x 0) (bytes-u16-at x 0)))
                         (m (if (fx= w 4) 2155905152 32896)))
-                    (if (and (sw-ok-m w0 (sc/fplan-b p) (sc/fplan-c p) m)
+                    (if (and (sw-ok-m w0 (pl/fplan-b p) (pl/fplan-c p) m)
                              (or (fx= o1 0)
-                                 (sw-ok-m (if (fx= w 4) (bytes-u32-at x o1) (bytes-u16-at x o1)) (sc/fplan-d p) (sc/fplan-e p) m)))
+                                 (sw-ok-m (if (fx= w 4) (bytes-u32-at x o1) (bytes-u16-at x o1)) (pl/fplan-d p) (pl/fplan-e p) m)))
                       1 0))))))))
         ((fx= tg 17)
-         (let ((xn (string-length x)) (minl (sc/fplan-a p)) (maxl (sc/fplan-b p)))
+         (let ((xn (string-length x)) (minl (pl/fplan-a p)) (maxl (pl/fplan-b p)))
            (cond
              ((fx> xn 16383) -1)
              ((and (fx> minl 0) (fx< xn minl)) 0)
              ((or (fx> minl 1) (and (fx= minl 1) (fx>= (byte x 0) 128)) (and (fx>= maxl 0) (fx> xn maxl))) 2)
              (t 1))))
-        ((fx= tg 2) (if (not (fx= (fxand (sc/fplan-mask p) 16) 0)) 1 0))
+        ((fx= tg 2) (if (not (fx= (fxand (pl/fplan-mask p) 16) 0)) 1 0))
         (t 2))))
 
   ;; @opt-hot Zero-frame SWAR3 fixed-length regex string validator (tag 16, shared with fd-plan): returns 1 valid, 0 invalid.
-  (def bv-swar3 ((p sc/FPlan) (x str)) -> i64
-    (let* ((pa (sc/fplan-a p)) (flen (fxand pa 255)))
+  (def bv-swar3 ((p pl/FPlan) (x str)) -> i64
+    (let* ((pa (pl/fplan-a p)) (flen (fxand pa 255)))
       (if (not (fx= (string-length x) flen))
         0
-        (let ((o2 (fxshr pa 8)) (iv (sc/fplan-ivec p)))
-          (if (and (sw-ok-m (bytes-u56-at x 0) (sc/fplan-b p) (sc/fplan-c p) 36170086419038336)
-                   (sw-ok-m (bytes-u56-at x 7) (sc/fplan-d p) (sc/fplan-e p) 36170086419038336)
+        (let ((o2 (fxshr pa 8)) (iv (pl/fplan-ivec p)))
+          (if (and (sw-ok-m (bytes-u56-at x 0) (pl/fplan-b p) (pl/fplan-c p) 36170086419038336)
+                   (sw-ok-m (bytes-u56-at x 7) (pl/fplan-d p) (pl/fplan-e p) 36170086419038336)
                    (sw-ok-m (bytes-u56-at x o2) (i64-vec-ref iv 0) (i64-vec-ref iv 1) 36170086419038336))
             1 0)))))
 
   ;; @opt-hot Perfect-hash string-enum lookup (tag 5): returns 1 valid, 0 invalid, or -1 if no perfect-hash table.
-  (def- bv-enum-ph ((p sc/FPlan) (x str) (xn i64)) -> i64
-    (let ((ph (sc/fplan-ivec p)))
+  (def- bv-enum-ph ((p pl/FPlan) (x str) (xn i64)) -> i64
+    (let ((ph (pl/fplan-ivec p)))
       (cond
         ((fx= (i64-vec-len ph) 0) -1)
         ((fx= xn 0) 0)
@@ -219,7 +219,7 @@
                 (idx (i64-vec-ref ph (fx+ 1 (fxand (fxxor (fx* xn (fxand (fxshr cfg 8) 255))
                                                      (fxxor (byte x 0) (fxshl (byte x (fx- xn 1)) (fxshr cfg 16))))
                                                    (fxand cfg 255))))))
-           (if (and (fx>= idx 0) (str-same? x (at (sc/fplan-names p) idx))) 1 0))))))
+           (if (and (fx>= idx 0) (str-same? x (at (pl/fplan-names p) idx))) 1 0))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Bounded zero-step tree validator
@@ -238,8 +238,8 @@
       ((jp/JObj _) (fx> (fxand mask 64) 0))))
 
   ;; Checks whether non-matched instance v satisfies plan p's type mask (bails on >4095B JBig).
-  (def- bv-mask-ok ((p sc/FPlan) (v jp/JVal)) -> i64
-    (let ((mask (sc/fplan-mask p)))
+  (def- bv-mask-ok ((p pl/FPlan) (v jp/JVal)) -> i64
+    (let ((mask (pl/fplan-mask p)))
       (cond
         ((fx= mask 0) 1)
         ((match v ((jp/JBig d) (fx> (string-length d) 4095)) (_ nil)) -1)
@@ -247,17 +247,17 @@
         (t 0))))
 
   ;; Typed-string validator for non-zero-frame tags (18 format, 16 SWAR3, 5 enum, 3 regex/str, 17 ASCII/UTF-8 len, 4 const, 2/0/1/12).
-  (def- bv-str-slow ((p sc/FPlan) (x str)) -> i64
-    (let ((mask (sc/fplan-mask p)))
+  (def- bv-str-slow ((p pl/FPlan) (x str)) -> i64
+    (let ((mask (pl/fplan-mask p)))
       (if (and (not (fx= mask 0)) (fx= (fxand mask 16) 0))
         0
-        (let ((xn (string-length x)) (tg (sc/fplan-tag p)))
+        (let ((xn (string-length x)) (tg (pl/fplan-tag p)))
           (case tg
             ((16) (bv-swar3 p x))
             ((3 17 18)
               (if (fx> xn (if (fx= tg 18) 4095 16383))
                 -1
-                (let* ((minl (sc/fplan-a p)) (maxl (sc/fplan-b p))
+                (let* ((minl (pl/fplan-a p)) (maxl (pl/fplan-b p))
                        (lok (cond
                               ((and (fx< minl 0) (fx< maxl 0)) t)
                               ((and (fx> minl 0) (fx< xn minl)) nil)
@@ -267,14 +267,14 @@
                                    (and (or (fx< minl 0) (fx>= cp minl)) (or (fx< maxl 0) (fx<= cp maxl))))))))
                   (if (not lok)
                     0
-                    (let ((pat (sc/fplan-pat p)))
+                    (let ((pat (pl/fplan-pat p)))
                       (if (and (or (null pat) (pd/pat-search-n pat x xn))
-                               (or (not (fx= tg 18)) (fmt/format-check-code (sc/fplan-c p) x)))
+                               (or (not (fx= tg 18)) (fmt/format-check-code (pl/fplan-c p) x)))
                         1 0))))))
             ((5)
              (if (fx> xn 4095)
                -1
-               (let ((ph (sc/fplan-ivec p)))
+               (let ((ph (pl/fplan-ivec p)))
                  (cond
                    ((fx= (i64-vec-len ph) 0) -1)
                    ((fx= xn 0) 0)
@@ -283,11 +283,11 @@
                            (idx (i64-vec-ref ph (fx+ 1 (fxand (fxxor (fx* xn (fxand (fxshr cfg 8) 255))
                                                                 (fxxor (byte x 0) (fxshl (byte x (fx- xn 1)) (fxshr cfg 16))))
                                                               (fxand cfg 255))))))
-                      (if (and (fx>= idx 0) (str-same? x (at (sc/fplan-names p) idx))) 1 0)))))))
-            ((4) (cond ((fx> xn 4095) -1) ((str-same? x (sc/fplan-s0 p)) 1) (t 0)))
+                      (if (and (fx>= idx 0) (str-same? x (at (pl/fplan-names p) idx))) 1 0)))))))
+            ((4) (cond ((fx> xn 4095) -1) ((str-same? x (pl/fplan-s0 p)) 1) (t 0)))
             ((1) 1)
             ((0 14) 0)
-            ((12) (let* ((tp (at (sc/fplan-kids p) 0)) (r (bv-str-leaf tp x))) (if (fx= r 2) (bv-str-slow tp x) r)))
+            ((12) (let* ((tp (at (pl/fplan-kids p) 0)) (r (bv-str-leaf tp x))) (if (fx= r 2) (bv-str-slow tp x) r)))
             (else 1))))))
 
   ;; Compact single-match inline dispatch with direct tag-16 SWAR3, zero-frame bv-str-leaf, and 2-cmp Tag-6 JInt fast paths.
@@ -296,20 +296,20 @@
     `(let ((kp# ,kp) (x# ,x))
        (match x#
          ((jp/JStr xs#)
-          (let ((tg# (sc/fplan-tag kp#)))
+          (let ((tg# (pl/fplan-tag kp#)))
             (cond
               ((fx= tg# 16) (bv-swar3 kp# xs#))
               ((fx< tg# 15) (bv-str-slow kp# xs#))
               (t (let ((r# (bv-str-leaf kp# xs#))) (if (fx= r# 2) (bv-str-slow kp# xs#) r#))))))
          ((jp/JInt xi#)
-          (if (and (fx= (sc/fplan-tag kp#) 6) (fx= (sc/fplan-b kp#) 0) (not (fx= (fxand (sc/fplan-mask kp#) 12) 0)))
-            (if (or (fx< xi# (sc/fplan-d kp#)) (fx> xi# (sc/fplan-e kp#))) 0 1)
+          (if (and (fx= (pl/fplan-tag kp#) 6) (fx= (pl/fplan-b kp#) 0) (not (fx= (fxand (pl/fplan-mask kp#) 12) 0)))
+            (if (or (fx< xi# (pl/fplan-d kp#)) (fx> xi# (pl/fplan-e kp#))) 0 1)
             (bv-int-slow kp# x# xi#)))
          ((jp/JFloat xf#) (let ((r# (bv-f64-leaf kp# xf#))) (if (fx= r# 2) (bv-compound kp# x#) r#)))
          (_ (bv-compound kp# x#)))))
 
   ;; @opt-hot Compact 2-arg value dispatcher for generic slots.
-  (def- bv-val ((p sc/FPlan) (v jp/JVal)) -> i64
+  (def- bv-val ((p pl/FPlan) (v jp/JVal)) -> i64
     (match v
       ((jp/JStr xs) (let ((r (bv-str-leaf p xs))) (if (fx= r 2) (bv-str-slow p xs) r)))
       ((jp/JInt xi) (bv-int-slow p v xi))
@@ -317,45 +317,45 @@
       (_ (bv-compound p v))))
 
   ;; Shared tag-7 JObj entry (used by both bv-root and bv-compound): checks mask/len/huge bailout and dispatches.
-  (def- bv-obj ((p sc/FPlan) (m (map str jp/JVal))) -> i64
-    (let ((mask (sc/fplan-mask p)))
+  (def- bv-obj ((p pl/FPlan) (m (map str jp/JVal))) -> i64
+    (let ((mask (pl/fplan-mask p)))
       (if (and (not (fx= mask 0)) (fx= (fxand mask 64) 0))
         0
-        (let* ((ml (map-len m)) (pd (sc/fplan-d p)) (rcnt (fxand pd 255)) (nn (fxshr pd 8)))
+        (let* ((ml (map-len m)) (pd (pl/fplan-d p)) (rcnt (fxand pd 255)) (nn (fxshr pd 8)))
           (cond
             ((fx< ml rcnt) 0)
             ((fx>= ml 65535) -1)
             (t
-             (let ((meta (fxor nn (fxor (fxshl ml 8) (fxor (fxshl (if (fx< (sc/fplan-b p) 0) 0 1) 24) (fxshl rcnt 25))))))
+             (let ((meta (fxor nn (fxor (fxshl ml 8) (fxor (fxshl (if (fx< (pl/fplan-b p) 0) 0 1) 24) (fxshl rcnt 25))))))
                (if (fx< rcnt 4)
-                 (bv-obj-loop (sc/fplan-names p) (sc/fplan-kids p) m 0 0 meta)
-                 (bv-obj-req (sc/fplan-names p) (sc/fplan-kids p) m 0 rcnt meta)))))))))
+                 (bv-obj-loop (pl/fplan-names p) (pl/fplan-kids p) m 0 0 meta)
+                 (bv-obj-req (pl/fplan-names p) (pl/fplan-kids p) m 0 rcnt meta)))))))))
 
   ;; Compound and non-scalar dispatcher (tags 7, 8, 14, 12, 2, 1, 0, plus zero-JFloat-alloc JBig and non-matching types).
-  (def- bv-compound ((p sc/FPlan) (v jp/JVal)) -> i64
-    (case (sc/fplan-tag p)
+  (def- bv-compound ((p pl/FPlan) (v jp/JVal)) -> i64
+    (case (pl/fplan-tag p)
       ((7) (match v ((jp/JObj m) (bv-obj p m)) (_ (bv-mask-ok p v))))
       ((8) (match v ((jp/JArr xs) (bv-arr p xs)) (_ (bv-mask-ok p v))))
       ((14) (match v ((jp/JObj m) (if (fx>= (map-len m) 65535) -1 (bv-disc p m))) (_ 0)))
-      ((12) (bv-val (at (sc/fplan-kids p) 0) v))
+      ((12) (bv-val (at (pl/fplan-kids p) 0) v))
       ((2 3 15 16 17 18) (bv-mask-ok p v))
       ((1) 1)
       ((0 4 5) 0)
       ((6)
        (match v
          ((jp/JBig d)
-          (let ((mask (sc/fplan-mask p)))
+          (let ((mask (pl/fplan-mask p)))
             (cond
-              ((or (fx> (string-length d) 4095) (not (fx= (sc/fplan-b p) 0))) -1)
+              ((or (fx> (string-length d) 4095) (not (fx= (pl/fplan-b p) 0))) -1)
               ((and (not (fx= mask 0)) (fx= (fxand mask 12) 0)) 0)
               ((not (jpt/json-valid-number? v)) 0)
               (t
-               (let ((flags (sc/fplan-a p)))
+               (let ((flags (pl/fplan-a p)))
                  (if (fx= (fxand flags 5) 0)
                    1
                    (let ((x (int d)))
-                     (if (and (or (fx= (fxand flags 1) 0) (>= x (sc/fplan-d p)))
-                              (or (fx= (fxand flags 4) 0) (<= x (sc/fplan-e p))))
+                     (if (and (or (fx= (fxand flags 1) 0) (>= x (pl/fplan-d p)))
+                              (or (fx= (fxand flags 4) 0) (<= x (pl/fplan-e p))))
                        1 0))))))))
          (_ (bv-mask-ok p v))))
       (else -1)))
@@ -384,14 +384,14 @@
     (uniq-strs-go xs 0 1 n steps))
 
   ;; @opt-hot General loop for bounded homogeneous arrays.
-  (def- bv-arr-gen ((ip sc/FPlan) (xs (vec jp/JVal)) (i i64) (n i64)) -> i64
+  (def- bv-arr-gen ((ip pl/FPlan) (xs (vec jp/JVal)) (i i64) (n i64)) -> i64
     (if (fx>= i n)
       1
       (let ((r (bv-val ip (at xs i))))
         (if (not (fx= r 1)) r (bv-arr-gen ip xs (fx+ i 1) n)))))
 
   ;; @opt-hot Hoisted loop for bounded arrays of tag-5 perfect-hash enums or tag-16 SWAR3 strings.
-  (def- bv-arr-enum ((ip sc/FPlan) (xs (vec jp/JVal)) (i i64) (n i64) (is16 bool)) -> i64
+  (def- bv-arr-enum ((ip pl/FPlan) (xs (vec jp/JVal)) (i i64) (n i64) (is16 bool)) -> i64
     (if (fx>= i n)
       1
       (match (at xs i)
@@ -407,7 +407,7 @@
 
   ;; @opt-hot Six-register loop for arrays of >= 3-required objects hoisting n0/n1/n2 hashes once per array (3-way MLP);
   ;; pigeonhole-breaks when ml==rcnt==3 and delegates any remaining required/optional fields to bv-obj-req/bv-obj-opt.
-  (def- bv-arr-obj3 ((ip sc/FPlan) (xs (vec jp/JVal)) (n0 str) (n1 str) (n2 str) (in i64)) -> i64
+  (def- bv-arr-obj3 ((ip pl/FPlan) (xs (vec jp/JVal)) (n0 str) (n1 str) (n2 str) (in i64)) -> i64
     (let ((i (fxand in 65535))
           (n (fxshr in 16)))
       (if (fx>= i n)
@@ -415,7 +415,7 @@
         (match (at xs i)
           ((jp/JObj m)
             (let* ((ml (map-len m))
-                   (ipd (sc/fplan-d ip))
+                   (ipd (pl/fplan-d ip))
                    (rcnt (fxand ipd 255)))
               (cond
                 ((fx< ml rcnt) 0)
@@ -424,7 +424,7 @@
                  (let ((x0 (smg m n0))
                        (x1 (smg m n1))
                        (x2 (smg m n2))
-                       (ks (sc/fplan-kids ip)))
+                       (ks (pl/fplan-kids ip)))
                    (if (or (null x0) (null x1) (null x2))
                      0
                      (let ((r0 (bv-chk (at ks 0) x0)))
@@ -438,15 +438,15 @@
                                  ((not (fx= r2 1)) r2)
                                  ((and (fx= rcnt 3) (fx= ml 3)) (bv-arr-obj3 ip xs n0 n1 n2 (fx+ in 1)))
                                  (t
-                                  (let* ((nn (fxshr ipd 8)) (ak (sc/fplan-b ip))
+                                  (let* ((nn (fxshr ipd 8)) (ak (pl/fplan-b ip))
                                          (meta (fxor nn (fxor (fxshl ml 8) (fxor (fxshl (if (fx< ak 0) 0 1) 24) (fxshl rcnt 25)))))
-                                         (rt (bv-obj-loop (sc/fplan-names ip) ks m 3 3 meta)))
+                                         (rt (bv-obj-loop (pl/fplan-names ip) ks m 3 3 meta)))
                                     (if (not (fx= rt 1)) rt (bv-arr-obj3 ip xs n0 n1 n2 (fx+ in 1)))))))))))))))))
           (_ 0)))))
 
   ;; @opt-hot Hoisted loop for bounded arrays of 0..2-required objects (avoids bv-val -> bv-compound per item).
   ;; info packs i:8 | n:8 | nn:8 | rcnt:8 | ak:1.
-  (def- bv-arr-obj ((ns (vec str)) (ks (vec sc/FPlan)) (xs (vec jp/JVal)) (info i64)) -> i64
+  (def- bv-arr-obj ((ns (vec str)) (ks (vec pl/FPlan)) (xs (vec jp/JVal)) (info i64)) -> i64
     (let ((i (fxand info 255)) (n (fxand (fxshr info 8) 255)))
       (if (fx>= i n)
         1
@@ -464,35 +464,35 @@
           (_ 0)))))
 
   ;; Executes bounded tag-8 array plan on JArr xs (pairwise uniqueItems for n <= 8, O(n) hash uniqueItems for 9..64).
-  (def- bv-arr ((p sc/FPlan) (xs (vec jp/JVal))) -> i64
-    (let ((mask (sc/fplan-mask p)))
+  (def- bv-arr ((p pl/FPlan) (xs (vec jp/JVal))) -> i64
+    (let ((mask (pl/fplan-mask p)))
       (if (and (not (fx= mask 0)) (fx= (fxand mask 32) 0))
         0
-        (let ((n (vec-len xs)) (mn (sc/fplan-a p)) (mx (sc/fplan-b p)))
+        (let ((n (vec-len xs)) (mn (pl/fplan-a p)) (mx (pl/fplan-b p)))
           (if (or (and (fx>= mn 0) (fx< n mn)) (and (fx>= mx 0) (fx> n mx)))
             0
             (let ((u (cond
-                       ((or (fx= (sc/fplan-c p) 0) (fx<= n 1)) 1)
+                       ((or (fx= (pl/fplan-c p) 0) (fx<= n 1)) 1)
                        ((fx<= n 8)
                         (let ((ru (uniq-strs-go xs 0 1 n 1000)))
                           (if (fx< ru 0) -1 (fx- 1 (fxand ru 3)))))
                        (t
                         (let (((s0 (!map str bool)) (make-map)))
-                          (bind ((r i64) (_s i64)) (sc/keys-unique-strs xs 0 n s0 (fx* mx 66))
+                          (bind ((r i64) (_s i64)) (pl/keys-unique-strs xs 0 n s0 (fx* mx 66))
                             (if (fx< r 0) -1 r)))))))
               (cond
                 ((not (fx= u 1)) u)
-                ((fx< (sc/fplan-d p) 0) 1)
+                ((fx< (pl/fplan-d p) 0) 1)
                 (t
-                 (let ((ip (at (sc/fplan-kids p) 0)) (itg (sc/fplan-tag (at (sc/fplan-kids p) 0))))
+                 (let ((ip (at (pl/fplan-kids p) 0)) (itg (pl/fplan-tag (at (pl/fplan-kids p) 0))))
                    (cond
-                     ((and (fx= itg 7) (fx= (sc/fplan-mask ip) 64))
-                      (let* ((ns (sc/fplan-names ip)) (ipd (sc/fplan-d ip)) (rcnt (fxand ipd 255)))
+                     ((and (fx= itg 7) (fx= (pl/fplan-mask ip) 64))
+                      (let* ((ns (pl/fplan-names ip)) (ipd (pl/fplan-d ip)) (rcnt (fxand ipd 255)))
                         (if (fx>= rcnt 3)
                           (bv-arr-obj3 ip xs (at ns 0) (at ns 1) (at ns 2) (fxshl n 16))
                           (let ((info (fxor (fxshl n 8) (fxor (fxshl (fxshr ipd 8) 16)
-                                        (fxor (fxshl rcnt 24) (fxshl (if (fx< (sc/fplan-b ip) 0) 0 1) 32))))))
-                            (bv-arr-obj ns (sc/fplan-kids ip) xs info)))))
+                                        (fxor (fxshl rcnt 24) (fxshl (if (fx< (pl/fplan-b ip) 0) 0 1) 32))))))
+                            (bv-arr-obj ns (pl/fplan-kids ip) xs info)))))
                      ((fx= itg 5) (bv-arr-enum ip xs 0 n nil))
                      ((fx= itg 16) (bv-arr-enum ip xs 0 n t))
                      (t (bv-arr-gen ip xs 0 n))))))))))))
@@ -510,27 +510,27 @@
 
   ;; @opt-hot Executes bounded tag-14 discriminated oneOf/anyOf plan on JObj m (all branch keys are proven <= 4095B).
   ;; Unwraps acyclic tag-12 $ref directly to avoid extra bv-val -> bv-compound bounces on ref targets.
-  (def- bv-disc ((p sc/FPlan) (m (map str jp/JVal))) -> i64
-    (let ((mv (smg m (sc/fplan-s0 p))))
+  (def- bv-disc ((p pl/FPlan) (m (map str jp/JVal))) -> i64
+    (let ((mv (smg m (pl/fplan-s0 p))))
       (if (null mv)
         0
         (match mv
           ((jp/JStr ms)
-           (let ((idx (find-vec-go (sc/fplan-names p) 0 (sc/fplan-b p) ms)))
+           (let ((idx (find-vec-go (pl/fplan-names p) 0 (pl/fplan-b p) ms)))
              (if (fx< idx 0)
                0
-               (let* ((bp (at (sc/fplan-kids p) idx))
-                      (pv (smg m (at (sc/fplan-names bp) 0))))
+               (let* ((bp (at (pl/fplan-kids p) idx))
+                      (pv (smg m (at (pl/fplan-names bp) 0))))
                  (if (null pv)
                    0
-                   (let* ((kp0 (at (sc/fplan-kids bp) 0))
-                          (kp (if (fx= (sc/fplan-tag kp0) 12) (at (sc/fplan-kids kp0) 0) kp0)))
+                   (let* ((kp0 (at (pl/fplan-kids bp) 0))
+                          (kp (if (fx= (pl/fplan-tag kp0) 12) (at (pl/fplan-kids kp0) 0) kp0)))
                      (bv-val kp pv)))))))
           (_ 0)))))
 
   ;; @opt-hot Compact spill-free required+optional 1-way loop (used for rcnt < 4 and odd/optional tails).
   ;; meta packs nn:8 | ml:16 | ak:1 | rcnt:8 (ak=1 means additionalProperties: false).
-  (def- bv-obj-loop ((ns (vec str)) (ks (vec sc/FPlan)) (m (map str jp/JVal)) (i i64) (found i64) (meta i64)) -> i64
+  (def- bv-obj-loop ((ns (vec str)) (ks (vec pl/FPlan)) (m (map str jp/JVal)) (i i64) (found i64) (meta i64)) -> i64
     (let ((nn (fxand meta 255)) (ml (fxand (fxshr meta 8) 65535)) (rcnt (fxshr meta 25)))
       (cond
         ((and (fx>= i rcnt) (fx= found ml)) 1)
@@ -543,7 +543,7 @@
                (if (not (fx= r0 1)) r0 (bv-obj-loop ns ks m (fx+ i 1) (fx+ found 1) meta)))))))))
 
   ;; @opt-hot Two-way MLP required-property loop for wider objects (rcnt >= 4, e.g. order headers; odd/optional -> bv-obj-loop).
-  (def- bv-obj-req ((ns (vec str)) (ks (vec sc/FPlan)) (m (map str jp/JVal)) (i i64) (rcnt i64) (meta i64)) -> i64
+  (def- bv-obj-req ((ns (vec str)) (ks (vec pl/FPlan)) (m (map str jp/JVal)) (i i64) (rcnt i64) (meta i64)) -> i64
     (cond
       ((fx< (fx+ i 1) rcnt)
        (let ((x0 (smg m (at ns i)))
@@ -561,8 +561,8 @@
       (t (bv-obj-loop ns ks m i i meta))))
 
   ;; Root entry point for bounded zero-step validation: returns 1 valid, 0 invalid, -1 bail to fd-plan.
-  (def bv-root ((p sc/FPlan) (v jp/JVal)) -> i64
-    (case (sc/fplan-tag p)
-      ((7) (match v ((jp/JObj m) (bv-obj p m)) (_ (if (fx= (sc/fplan-mask p) 64) 0 (bv-mask-ok p v)))))
-      ((8) (match v ((jp/JArr xs) (bv-arr p xs)) (_ (if (fx= (sc/fplan-mask p) 32) 0 (bv-mask-ok p v)))))
+  (def bv-root ((p pl/FPlan) (v jp/JVal)) -> i64
+    (case (pl/fplan-tag p)
+      ((7) (match v ((jp/JObj m) (bv-obj p m)) (_ (if (fx= (pl/fplan-mask p) 64) 0 (bv-mask-ok p v)))))
+      ((8) (match v ((jp/JArr xs) (bv-arr p xs)) (_ (if (fx= (pl/fplan-mask p) 32) 0 (bv-mask-ok p v)))))
       (else (bv-val p v)))))

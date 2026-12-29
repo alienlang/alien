@@ -647,9 +647,8 @@
   (def ecma-to-regex ((p str)) -> (res/Result rx/Regex str)
     (if (fx> (len p) 65536)
       (res/Err "regex: pattern exceeds 65536 bytes")
-      (match (ecma-loop p 0 (len p) (cls-lut) (strbuf-new (fx+ (len p) 32)))
-        ((res/Err e) (res/Err e))
-        ((res/Ok q) (rx/regex-compile q)))))
+      (bind ((ok bool) (q str)) (ecma-loop p 0 (len p) (cls-lut) (strbuf-new (fx+ (len p) 32)))
+        (if ok (rx/regex-compile q) (res/Err q)))))
 
   ;; Advances past plain ECMA-262 literal bytes via 256B LUT.
   (def- ecma-plain-end ((p str) (i i64) (n i64) (lut str)) -> i64
@@ -657,59 +656,55 @@
       (ecma-plain-end p (fx+ i 1) n lut)
       i))
 
-  ;; Translates p from i outside character classes, aborting once the output passes regex's 8192-byte pattern cap.
-  (def- ecma-loop ((p str) (i i64) (n i64) (lut str) (out !strbuf)) -> (res/Result str str)
+  ;; Translates p from i outside character classes, aborting once the output passes regex's 8192-byte pattern cap:
+  ;; (values t regex-text) or (values nil error).
+  (def- ecma-loop ((p str) (i i64) (n i64) (lut str) (out !strbuf)) -> (values bool str)
     (cond
-      ((fx> (strbuf-len out) 8192) (res/Err "regex: pattern exceeds 8192 bytes"))
-      ((fx>= i n) (res/Ok (strbuf-to-str out)))
+      ((fx> (strbuf-len out) 8192) (values nil "regex: pattern exceeds 8192 bytes"))
+      ((fx>= i n) (values t (strbuf-to-str out)))
       (t
        (let ((j (ecma-plain-end p i n lut)))
          (if (fx> j i)
            (if (fx> (fx+ (strbuf-len out) (fx- j i)) 8192)
-             (res/Err "regex: pattern exceeds 8192 bytes")
+             (values nil "regex: pattern exceeds 8192 bytes")
              (ecma-loop p j n lut (strbuf-push-slice! out p i j)))
            (let ((b (byte p i)))
              (cond
                ((fx= b 36) (ecma-loop p (fx+ i 1) n lut (strbuf-push-u16! out 31324)))
                ((fx= b 46) (ecma-loop p (fx+ i 1) n lut (strbuf-push-str! out (emit (complement (list (cons 10 10) (cons 13 13) (cons 8232 8233)))))))
-               ((fx= b 92)
-                (match (ecma-escape p i n)
-                  ((res/Err e) (res/Err e))
-                  ((res/Ok r) (ecma-loop p (car r) n lut (strbuf-push-str! out (cdr r))))))
-               ((fx= b 91)
-                (match (ecma-class p (fx+ i 1) n)
-                  ((res/Err e) (res/Err e))
-                  ((res/Ok r) (ecma-loop p (car r) n lut (strbuf-push-str! out (cdr r))))))
+               ((or (fx= b 92) (fx= b 91))
+                (bind ((ni i64) (txt str)) (if (fx= b 92) (ecma-escape p i n) (ecma-class p (fx+ i 1) n))
+                  (if (fx< ni 0) (values nil txt) (ecma-loop p ni n lut (strbuf-push-str! out txt)))))
                ((and (fx= b 40) (string-eq-at p (fx+ i 1) "?<") (fx< (fx+ i 3) n)
                      (not (fx= (byte p (fx+ i 3)) 61)) (not (fx= (byte p (fx+ i 3)) 33)))
                 (let ((close (group-name-end p (fx+ i 3) n t)))
-                  (if (fx< close 0) (res/Err "regex: invalid capture group name")
+                  (if (fx< close 0) (values nil "regex: invalid capture group name")
                     (ecma-loop p (fx+ close 1) n lut (strbuf-push-byte! out 40)))))
                ((and (fx= b 40) (fx< (fx+ i 2) n) (fx= (byte p (fx+ i 1)) 63)
                      (not (let ((c (byte p (fx+ i 2)))) (or (fx= c 58) (fx= c 61) (fx= c 33) (fx= c 60)))))
-                (res/Err "regex: inline flag groups are not ECMA-262"))
+                (values nil "regex: inline flag groups are not ECMA-262"))
                ((fx= b 40) (ecma-loop p (fx+ i 1) n lut (strbuf-push-byte! out 40)))
                (t (bind ((ni i64) (_cp i64)) (utf8-decode-raw p i n)
                     (if (fx< ni 0)
-                      (res/Err "regex: invalid UTF-8 in the pattern")
+                      (values nil "regex: invalid UTF-8 in the pattern")
                       (ecma-loop p ni n lut (strbuf-push-byte! (strbuf-push-slice! (strbuf-push-str! out "(?:") p i ni) 41))))))))))))
 
-  ;; Translates the escape at p[i] (a backslash) outside classes into (end . translated-fragment).
-  (def- ecma-escape ((p str) (i i64) (n i64)) -> (res/Result (pair i64 str) str)
+  ;; Translates the escape at p[i] (a backslash) outside classes: (values end translated-fragment) or (values -1 error).
+  (def- ecma-escape ((p str) (i i64) (n i64)) -> (values i64 str)
     (if (fx>= (fx+ i 1) n)
-      (res/Err "regex: trailing backslash")
+      (values -1 "regex: trailing backslash")
       (let ((c (byte p (fx+ i 1))))
         (cond
-          ((class-escape? c) (res/Ok (cons (fx+ i 2) (emit (escape-set c)))))
+          ((class-escape? c) (values (fx+ i 2) (emit (escape-set c))))
           ((or (fx= c 98) (fx= c 66) (and (_cu/digit? c) (not (fx= c 48))))
-           (res/Ok (cons (fx+ i 2) (cat "\\" (bytes-byte c)))))
-          ((fx= c 107) (res/Err "regex: named back references are not supported"))
+           (values (fx+ i 2) (cat "\\" (bytes-byte c))))
+          ((fx= c 107) (values -1 "regex: named back references are not supported"))
           (t (bind ((ni i64) (cp i64) (err str)) (point-escape p (fx+ i 1) n nil)
                (if (fx< ni 0)
-                 (res/Err err)
+                 (values -1 err)
                  (let (((o0 !strbuf) (strbuf-push-str! (strbuf-new 24) "(?:")))
-                   (res/Ok (cons ni (strbuf-to-str (strbuf-push-byte!
-                                      (if (fx< cp 128) (push-hex-esc! o0 cp) (push-utf8-k! o0 cp (utf8-len cp) 0)) 41))))))))))))
+                   (values ni (strbuf-to-str (strbuf-push-byte!
+                                (if (fx< cp 128) (push-hex-esc! o0 cp) (push-utf8-k! o0 cp (utf8-len cp) 0)) 41)))))))))))
 
   ;; Index of the ">" ending the capture group name that starts at j, or -1 unless the name is an identifier.
   (def- group-name-end ((p str) (j i64) (n i64) (first bool)) -> i64
@@ -850,69 +845,52 @@
   ;; A code point set: inclusive (lo . hi) ranges; a normalized set is sorted, disjoint and non-adjacent.
   (type Ranges (list (pair i64 i64)))
 
-  ;; A class member: one code point, or the set of a class escape.
-  (data CAtom
-    (APoint (c i64))
-    (ASet (rs Ranges)))
-
-  ;; Translates the character class whose body starts at p[i] into (end . translated-fragment).
-  (def- ecma-class ((p str) (i i64) (n i64)) -> (res/Result (pair i64 str) str)
+  ;; Translates the character class whose body starts at p[i]: (values end translated-fragment) or (values -1 error).
+  (def- ecma-class ((p str) (i i64) (n i64)) -> (values i64 str)
     (let* ((neg (and (fx< i n) (fx= (byte p i) 94)))
            (s0 (if neg (fx+ i 1) i)))
       (if (and (fx< s0 n) (fx= (byte p s0) 93))
-        (res/Ok (cons (fx+ s0 1) (emit (if neg (list (cons 0 55295) (cons 57344 1114111)) nil))))
-        (match (class-ranges p s0 n nil 4096)
-          ((res/Err e) (res/Err e))
-          ((res/Ok r) (let ((rs (norm (cdr r)))) (res/Ok (cons (car r) (emit (if neg (negate rs 0 nil) rs))))))))))
+        (values (fx+ s0 1) (emit (if neg (list (cons 0 55295) (cons 57344 1114111)) nil)))
+        (bind ((ni i64) (rs0 Ranges) (err str)) (class-ranges p s0 n nil 4096)
+          (if (fx< ni 0)
+            (values -1 err)
+            (let ((rs (norm rs0))) (values ni (emit (if neg (negate rs 0 nil) rs)))))))))
 
-  ;; Parses class members from i to the closing "]": (end . ranges), unsorted, bounded by rem ranges to prevent DoS.
-  (def- class-ranges ((p str) (i i64) (n i64) (acc Ranges) (rem i64)) -> (res/Result (pair i64 Ranges) str)
+  ;; Parses class members from i to the closing "]": (values end ranges ""), unsorted, bounded by rem ranges to prevent
+  ;; DoS, or (values -1 nil error).
+  (def- class-ranges ((p str) (i i64) (n i64) (acc Ranges) (rem i64)) -> (values i64 Ranges str)
     (cond
-      ((fx<= rem 0) (res/Err "regex: character class exceeds range budget"))
-      ((fx>= i n) (res/Err "regex: unterminated character class"))
-      ((fx= (byte p i) 93) (res/Ok (cons (fx+ i 1) acc)))
+      ((fx<= rem 0) (values -1 nil "regex: character class exceeds range budget"))
+      ((fx>= i n) (values -1 nil "regex: unterminated character class"))
+      ((fx= (byte p i) 93) (values (fx+ i 1) acc ""))
       (t
-       (match (class-atom p i n)
-         ((res/Err e) (res/Err e))
-         ((res/Ok r)
-          (let ((j (car r)) (a (cdr r)))
-            (if (and (fx< (fx+ j 1) n) (fx= (byte p j) 45) (not (fx= (byte p (fx+ j 1)) 93)))
-              (match (class-atom p (fx+ j 1) n)
-                ((res/Err e) (res/Err e))
-                ((res/Ok r2)
-                 (match a
-                   ((APoint lo)
-                    (match (cdr r2)
-                      ((APoint hi)
-                       (if (fx> lo hi)
-                         (res/Err "regex: character class range out of order")
-                         (class-ranges p (car r2) n (cons (cons lo hi) acc) (fx- rem 1))))
-                      ((ASet rs) (class-ranges p (car r2) n (append rs (cons (cons 45 45) (cons (cons lo lo) acc))) (fx- rem (fx+ (len rs) 2))))))
-                   ((ASet rs)
-                    (let ((bs (atom-ranges (cdr r2))))
-                      (class-ranges p (car r2) n (append bs (cons (cons 45 45) (append rs acc))) (fx- rem (fx+ (fx+ (len rs) (len bs)) 1))))))))
-              (let ((as (atom-ranges a)))
-                (class-ranges p j n (append as acc) (fx- rem (len as)))))))))))
+       (bind ((j i64) (lo i64) (rs Ranges) (err str)) (class-atom p i n)
+         (cond
+           ((fx< j 0) (values -1 nil err))
+           ((and (fx< (fx+ j 1) n) (fx= (byte p j) 45) (not (fx= (byte p (fx+ j 1)) 93)))
+            (bind ((j2 i64) (hi i64) (rs2 Ranges) (err2 str)) (class-atom p (fx+ j 1) n)
+              (cond
+                ((fx< j2 0) (values -1 nil err2))
+                ((or (fx< lo 0) (fx< hi 0))
+                 (class-ranges p j2 n (append rs2 (cons (cons 45 45) (append rs acc))) (fx- rem (fx+ (fx+ (len rs) (len rs2)) 1))))
+                ((fx> lo hi) (values -1 nil "regex: character class range out of order"))
+                (t (class-ranges p j2 n (cons (cons lo hi) acc) (fx- rem 1))))))
+           (t (class-ranges p j n (append rs acc) (fx- rem (len rs)))))))))
 
-  ;; The ranges of a member.
-  (def- atom-ranges ((a CAtom)) -> Ranges
-    (match a
-      ((APoint c) (list (cons c c)))
-      ((ASet rs) rs)))
-
-  ;; Parses one class member at p[i]: (end . member).
-  (def- class-atom ((p str) (i i64) (n i64)) -> (res/Result (pair i64 CAtom) str)
+  ;; Parses one class member at p[i]: (values end code-point its-range "") for one code point, (values end -1 set "") for
+  ;; a class escape, or (values -1 -1 nil error).
+  (def- class-atom ((p str) (i i64) (n i64)) -> (values i64 i64 Ranges str)
     (let ((b (byte p i)))
       (cond
-        ((fx= b 92)
-         (cond
-           ((fx>= (fx+ i 1) n) (res/Err "regex: trailing backslash"))
-           ((class-escape? (byte p (fx+ i 1))) (res/Ok (cons (fx+ i 2) (ASet (escape-set (byte p (fx+ i 1)))))))
-           (t (bind ((ni i64) (cp i64) (err str)) (point-escape p (fx+ i 1) n t)
-                (if (fx< ni 0) (res/Err err) (res/Ok (cons ni (APoint cp))))))))
-        ((fx< b 128) (res/Ok (cons (fx+ i 1) (APoint b))))
-        (t (bind ((ni i64) (cp i64)) (utf8-decode-raw p i n)
-             (if (fx< ni 0) (res/Err "regex: invalid UTF-8 in the pattern") (res/Ok (cons ni (APoint cp)))))))))
+        ((and (fx= b 92) (fx>= (fx+ i 1) n)) (values -1 -1 nil "regex: trailing backslash"))
+        ((and (fx= b 92) (class-escape? (byte p (fx+ i 1)))) (values (fx+ i 2) -1 (escape-set (byte p (fx+ i 1))) ""))
+        (t (bind ((ni i64) (cp i64) (err str))
+                 (cond
+                   ((fx= b 92) (point-escape p (fx+ i 1) n t))
+                   ((fx< b 128) (values (fx+ i 1) b ""))
+                   (t (bind ((ni i64) (cp i64)) (utf8-decode-raw p i n)
+                        (values ni cp (if (fx< ni 0) "regex: invalid UTF-8 in the pattern" "")))))
+             (if (fx< ni 0) (values -1 -1 nil err) (values ni cp (list (cons cp cp)) "")))))))
 
   ;; Sorts and merges ranges into a normalized set via O(1)-stack bottom-up merge sort.
   (def- norm ((rs Ranges)) -> Ranges
