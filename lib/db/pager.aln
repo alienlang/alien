@@ -8,12 +8,12 @@
 ;;; pager-open-wb adds a bounded write buffer, pager-nowal adds crash-atomic no-WAL ingest, and db.pager_{gap,mmap} layer gap/mmap reads.
 
 (module db.pager
-  (export pager-open pager-get pager-put pager-del pager-scan-range pager-commit pager-checkpoint pager-close
+  (export pager-open pager-open-dep pager-get pager-put pager-del pager-scan-range pager-commit pager-checkpoint pager-close
     pager-crash-close pager-ix-val pager-ix-found pager-ix-err pager-ix-scan-n pager-ix-scan-key pager-ix-scan-val
     pager-ix-rows pager-ix-reads pager-ix-writes pager-ix-evicts pager-ix-wal-bytes pager-ix-height pager-ix-npages
     pager-ix-flushes pager-scan-max pager-page-bytes PG-ERR-IO PG-ERR-CRC PG-ERR-FULL PG-ERR-WAL PG-ERR-CORRUPT
     PG-ERR-LOCKED pager-bulk-load PG-BULK-UNSORTED PG-BULK-LENGTH PG-BULK-NOT-EMPTY PG-BULK-RANGE pager-put-batch pager-update-batch
-    pager-ix-user pager-ix-root pager-ix-dbfd pager-ix-mmap pager-ix-probe pager-ix-wblen pager-resident pager-res-base pager-res-base-d
+    pager-ix-user pager-ix-dep pager-ix-root pager-ix-dbfd pager-ix-mmap pager-ix-probe pager-ix-wblen pager-resident pager-res-base pager-res-base-d
     pager-open-wb pager-wb-flush pager-wb-count pager-wb-active-p pager-wb-probe pager-nowal)
   (import db.pager_wb :as wb)
   (import db.pager_gap :as gp)
@@ -26,7 +26,7 @@
                            (mslot 25) (reads 26) (writes 27) (evicts 28) (walbytes 29) (scann 30) (dirlen 31)
                            (flushes 32) (oplsn 33) (fmb 34) (dirb 35) (pdb 36) (recov 37) (wbad 38)
                            (walthr 39) (r3 40) (mseq 41) (r4 42) (mfall 43) (rnext 44) (blo 45) (bhi 46) (bf 47) (bpid 48)
-                           (ppid 49) (plo 50) (phi 51) (clo 52) (chi 53) (pfr 54) (seq 55) (wbupd 304) (upddir 305)
+                           (ppid 49) (plo 50) (phi 51) (clo 52) (chi 53) (pfr 54) (seq 55) (wbupd 304) (upddir 305) (dep 318)
                            (gen 310) (dflsn 311) (nowal 312) (cknp 313) (ndo 314) (wbs 315) (wbk 316) (wbon 317)
                            (wbby 319)))))
       (if (null e) (error (cat "hx: unknown header field " (str name))) (car (cdr e)))))
@@ -109,6 +109,11 @@
   (def pager-ix-npages () -> i64 5)
   ;; Layered-module register i (0 <= i < 64): header words 64..127 are never read, written or persisted by the pager.
   (def pager-ix-user ((i i64)) -> i64 (fx+ 64 i))
+  ;; Register for a file that log records point into (heap.dat of db.pager_schema): its fd plus 1 while it has bytes that are
+  ;; not synced, else 0. The layered module sets it after each write to that file, before it stages records that name the new
+  ;; bytes. The pager syncs the file and resets the register before such records, or pages with them, can be durable: a log
+  ;; that is ahead of the file would replace old values by pointers to nothing after a power failure.
+  (def pager-ix-dep () -> i64 318)
   ;; Root page id register (read-only for layered readers such as db.pager_mmap).
   (def pager-ix-root () -> i64 6)
   ;; Register holding the pager.db file descriptor (read-only for layered modules).
@@ -236,6 +241,10 @@
   (def- wal-fill-u8 ((uv !u8-vec) (st &i64-vec) (b i64) (i i64) (n i64)) -> !u8-vec
     (let* ((rem (fxand n 3)) (mid (fx- n rem)) ((u1 !u8-vec) (if (fx>= n 4) (wal-fill-4 uv st b i (fx- mid 4)) uv)))
       (if (fx= rem 0) u1 (wal-fill-1 u1 st b mid n))))
+  ;; Sync the file that records point into (see pager-ix-dep), if it is behind.
+  (def- dep-sync ((st !i64-vec)) -> !i64-vec (!fs)
+    (let ((d (rd st (hx dep))))
+      (cond ((or (fx= d 0) (errp st)) st) ((fx= (fd-fdatasync (fx- d 1)) 0) (wr st (hx dep) 0)) (t (set-err st (PG-ERR-IO))))))
   ;; Seal and write WAL block u8-vec uv (blen bytes for n staged words) in place with CRC32C and one fd-pwrite-u8.
   (def- wal-block-write ((st !i64-vec) (n i64) (uv !u8-vec) (blen i64)) -> !i64-vec (!fs)
     (let* ((wb (rx wb)) (crc (crc32c-u8-vec (crc32c-u8-vec 0 uv 0 24) uv 32 (fx- blen 32)))
@@ -254,6 +263,7 @@
            ((st !i64-vec) (if (fx> wl hwm) (wr st0 309 wl) st0)) (l (rd st (hx lsn))))
       (cond ((or (fx<= n 0) (not (fx= (rd st (hx err)) 0))) st)
         ((fx= (rd st (hx nowal)) 1) (wr (wr (wr st (hx wblen) 0) (hx opstart) 0) (hx flsn) l))
+        ((and (not (fx= (rd st (hx dep)) 0)) (not (fx= (rd st (hx sync)) 0))) (wal-flush-n (dep-sync st) n))
         (t (let* ((wb (rx wb)) (blen (fx+ 32 (fxshl n 3))) (w0 (fxor (WAL-MAGIC) (fxshl (rd st (hx gen)) 32)))
                   ((u0 !u8-vec) (u8-vec-set-u64 (u8-vec-set-u64 (u8-vec-set-u64 (u8-vec-make blen 0) 0 w0)
                                                                 8 (rd st (fx+ wb 1))) 16 n))
@@ -263,6 +273,7 @@
   ;; Ensure WAL records up to plsn are fdatasynced before any in-place page write to pager.db (even in sync=0 mode).
   (def- wal-ensure-durable ((st !i64-vec) (plsn i64)) -> !i64-vec (!fs)
     (cond ((or (errp st) (fx<= (rd st (hx woff)) 0) (fx<= plsn (rd st (hx dflsn)))) st)
+      ((not (fx= (rd st (hx dep)) 0)) (wal-ensure-durable (dep-sync st) plsn))
       ((fx= (fd-fdatasync (rd st (hx walfd))) 0) (wr st (hx dflsn) (rd st (hx flsn)))) (t (set-err st (PG-ERR-IO)))))
   ;; Non-inlined slow path of op-begin (no-WAL pre-checkpoint flush or WAL buffer flush; keeps hot op-begin pure & tiny!).
   (def- op-begin-slow ((st !i64-vec) (ndo i64)) -> !i64-vec (!fs !fs-ro !try)
@@ -1227,7 +1238,7 @@
   ;; pager-checkpoint without the write-buffer flush; it also records the page count (cknp) that no-WAL mode treats as pre-checkpoint and clears the no-WAL dirty count.
   (def- ckpt-core ((st !i64-vec)) -> !i64-vec (!fs !fs-ro !try)
     (if (or (errp st) (fx>= (rd st (hx mseq)) (PG-FIXMAX))) (if (errp st) st (set-err st (PG-ERR-CORRUPT)))
-      (let* (((s00 !i64-vec) (wal-flush-all (if (and (fx= (rd st (hx nowal)) 1) (fx> (rd st (hx ndo)) 0)) (nowal-group st) st)))
+      (let* (((sd !i64-vec) (dep-sync st)) ((s00 !i64-vec) (wal-flush-all (if (and (not (errp sd)) (fx= (rd sd (hx nowal)) 1) (fx> (rd sd (hx ndo)) 0)) (nowal-group sd) sd)))
              (lsn0 (rd s00 (hx lsn))) ((s0 !i64-vec) (wal-ensure-durable s00 lsn0))
              ((s1 !i64-vec) (if (errp s0) s0 (flush-dirty s0 0 0 (map)))) (dbfd (rd s1 (hx dbfd)))
              (slot (fx- 1 (rd s1 (hx mslot)))) (seq (fx+ (rd s1 (hx mseq)) 1))
@@ -1375,23 +1386,32 @@
       (pager-checkpoint (pager-checkpoint s2))))
   ;; == 12. Open and close ==
   ;; Open/create pager in dir with cap 4 KiB frames (>= 8) under exclusive flock (sync 1 fdatasyncs WAL; recovers existing DB).
-  (def pager-open ((dir str) (cap i64) (sync i64)) -> !i64-vec (!fs !fs-ro !try) (open-in dir (st-new (if (fx< cap 8) 8 cap)) sync))
+  (def pager-open ((dir str) (cap i64) (sync i64)) -> !i64-vec (!fs !fs-ro !try) (open-in dir (st-new (if (fx< cap 8) 8 cap)) sync ""))
+  ;; pager-open for a module whose log records point into the file dep of dir (see pager-ix-dep). Recovery makes the records
+  ;; durable, so with a log it syncs that file first, under the lock: a killed process with sync 0 can leave both unsynced. A log
+  ;; without that file is PG-ERR-CORRUPT, before anything is replayed.
+  (def pager-open-dep ((dir str) (cap i64) (sync i64) (dep str)) -> !i64-vec (!fs !fs-ro !try) (open-in dir (st-new (if (fx< cap 8) 8 cap)) sync dep))
   ;; pager-open with bounded write buffer inside cap frames (<= cap/8 borrowed frames; pools < 64 frames run unbuffered).
   (def pager-open-wb ((dir str) (cap i64) (sync i64) (rows i64)) -> !i64-vec (!fs !fs-ro !try)
     (let* ((c (if (fx< cap 8) 8 cap)) (s (wb/stage-size c rows)) (k (fx/ (fx+ (gp/stage-words s) 511) 512)))
-      (open-in dir (wr* (st-new c) (hx wbs) s (hx wbk) (if (fx> s 0) k 0)) sync)))
+      (open-in dir (wr* (st-new c) (hx wbs) s (hx wbk) (if (fx> s 0) k 0)) sync "")))
   ;; Open the files of dir for the fresh state s0, then format or recover.
-  (def- open-in ((dir str) (s0 !i64-vec) (sync i64)) -> !i64-vec (!fs !fs-ro !try)
+  (def- open-in ((dir str) (s0 !i64-vec) (sync i64) (dep str)) -> !i64-vec (!fs !fs-ro !try)
     (let* ((_d (wb/ensure-dir dir)) (dbfd (fd-open (cat dir "/pager.db") 6 420)) (wfd (fd-open (cat dir "/pager.wal") 6 420))
            (lk (if (fx>= dbfd 0) (fd-flock dbfd 6) -1)) (lk-ok (or (fx>= lk 0) (fx= lk -38)))
            (ring (if (and (fx>= dbfd 0) (fx>= wfd 0) lk-ok) (uring-open 64) -1)) (dl (if (fx<= (len dir) 3584) (len dir) 0))
            ((s1 !i64-vec) (wr* (wb/dir-store s0 (sub dir 0 dl) 0 (rx dpath)) (hx dirlen) dl (hx dbfd) dbfd (hx walfd) wfd
                                (hx ring) (if (fx> ring 0) ring -1) (hx sync) (if (fx= sync 0) 0 1))))
-      (open-finish (open-files s1 dbfd wfd lk lk-ok))))
+      (open-finish (open-files s1 dbfd wfd lk lk-ok (if (equal dep "") "" (cat dir "/" dep))))))
   ;; Validate opened fds and flock (EAGAIN -> PG-ERR-LOCKED, other error -> PG-ERR-IO), then dispatch on file sizes.
-  (def- open-files ((st !i64-vec) (dbfd i64) (wfd i64) (lk i64) (lk-ok bool)) -> !i64-vec (!fs !fs-ro !try)
+  (def- open-files ((st !i64-vec) (dbfd i64) (wfd i64) (lk i64) (lk-ok bool) (dep str)) -> !i64-vec (!fs !fs-ro !try)
     (cond ((or (fx< dbfd 0) (fx< wfd 0)) (set-err st (PG-ERR-IO))) ((fx= lk -11) (set-err st (PG-ERR-LOCKED)))
-          ((not lk-ok) (set-err st (PG-ERR-IO))) (t (open-sized st dbfd (fd-size dbfd) (fd-size wfd)))))
+          ((not lk-ok) (set-err st (PG-ERR-IO)))
+          (t (let* ((walsz (fd-size wfd)) (e (if (or (equal dep "") (fx<= walsz 0)) 0 (dep-ready dep)))) (if (fx= e 0) (open-sized st dbfd (fd-size dbfd) walsz) (set-err st e))))))
+  ;; Sync the file at path: 0 or an error code.
+  (def- dep-ready ((path str)) -> i64 !fs
+    (let ((fd (fd-open path 2 0)))
+      (cond ((fx= fd -2) (PG-ERR-CORRUPT)) ((fx< fd 0) (PG-ERR-IO)) (t (let* ((rc (fd-fdatasync fd)) (_ (fd-close fd))) (if (fx= rc 0) 0 (PG-ERR-IO)))))))
   ;; Bring database up from file sizes: empty or unformatted formats afresh, truncated fails PG-ERR-CORRUPT, else recover.
   (def- open-sized ((st !i64-vec) (dbfd i64) (dbsz i64) (walsz i64)) -> !i64-vec (!fs !fs-ro !try)
     (let* ((cand (and (fx= dbsz 12288) (fx= walsz 0))) (r (if cand (wb/pread-or-nil dbfd 12288 0) "")) (s (if (null r) "" r)))

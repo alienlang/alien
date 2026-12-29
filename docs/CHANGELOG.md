@@ -226,9 +226,6 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   audit takes its blocks back.
 - `--verify-ir` accepts a leaf that reads the CPU flags (`x64-rdflags`) and passes them on while a caller keeps a static address in its
   frame. It took the flags for that address and refused the K4 density guest. A static address that is read back is still refused.
-- The AlienDB guide has a known problem of `db.pager_schema`: a power failure in the middle of a transaction can destroy
-  rows that older transactions have committed, and a kill can leave a part of one. No use is clear of it yet
-  ([details](db.md#known-problem-a-power-failure-can-destroy-older-rows-dbpager_schema)).
 - **Hot loops keep their in-place writes in large programs:** At `-O2`, the compiler looks for read-only helpers that a loop
   can call without losing its proof that it owns a vector. That search stopped at 256 helpers per program, so new
   code in one module could slow down a loop in another: ten new helpers in the CSS selector cost the HTML5 parser its
@@ -270,10 +267,17 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 - **A TCP Raft node with a log of more than 64 MiB:** `db.acr_raft_tcp` joined the whole log into one string to replace
   `raft_log.bin`, and a string can't be longer than 64 MiB. A node with a torn tail never started again, and a running
   node whose last entries were in conflict with a new leader stopped answering. The log is now written in pieces.
+- **`db.pager_schema`: no sync of the log goes ahead of `heap.dat` any more.** A full pool or WAL buffer made the pager sync
+  index changes before the commit and before `heap.dat`. A power failure then destroyed rows of older, committed
+  transactions that the open one wrote over; a single row could be enough when the pool was small or had just become full.
+  `heap.dat` is now synced first there, at a checkpoint in no-WAL mode, and when an open recovers the log of a killed
+  process. An open refuses a table that has a log but no `heap.dat`. Not covered: without sync mode older rows can
+  still be lost, because the kernel may write `pager.wal` before `heap.dat`, and a part of a transaction that never
+  committed can still be there after a kill or a power failure
+  ([details](db.md#known-problem-older-rows-without-sync-mode-and-parts-of-an-open-transaction-dbpager_schema)).
 - **`pschema-close` writes nothing staged after an error:** if `heap.dat` could not be synced, it still committed the index,
   and a power failure then lost rows of older commits. Now it closes with the last commit, also after a rejected row or a
-  failed query, and answers with the error as before. One case is still open: with a covering index and a full log buffer,
-  the marker that close stages can push records out before `heap.dat` is synced.
+  failed query, and answers with the error as before.
 - The AlienDB guide has more known problems. A promotion and rejoining a replica that isn't outdated can lose
   acknowledged writes in the `ALNR` cluster. An archive of `db.pitr` can mix two histories when the old
   archive and the old cursor are used again after a restore. For most of these there is no safe way yet, and the guide

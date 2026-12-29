@@ -1,0 +1,281 @@
+#!/usr/bin/env alien-run
+;;; tests/db/storage/heap_first_test.aln -- db.pager_schema: heap.dat is synced before anything that names its rows.
+;;; Run with: build/alien-run --lib-dir lib tests/db/storage/heap_first_test.aln
+;;;
+;;; The index of a row can reach the disk ahead of the commit: when the pool is full, when the log buffer is full, at a
+;;; checkpoint in the middle of a no-WAL load, and when an open recovers the log of a killed process. If heap.dat were behind
+;;; then, a power failure would leave an index that names nothing, and the older version of an overwritten row would be lost
+;;; too. Each case runs under strace, and the order of its calls is checked: while heap.dat has bytes that are not synced,
+;;; pager.wal is not written (sync 1) and neither pager.wal nor pager.db is synced. Each case also has to do what it is for:
+;;; sync the log more often than it commits. Then such a sync ahead of the commit fails: the caller gets an error, and
+;;; nothing goes to pager.wal or pager.db any more. It needs strace and fails without it.
+
+(import db.types :as dbt)
+(import db.pager :as pg)
+(import db.pager_schema :as ps)
+(import db.pager_schema_jsonb :as pj)
+(import db.pager_vacuum :as pv)
+(import sh :as sh)
+(import str :as s)
+
+(def- open-at ((dir str) (frames i64) (sync i64)) -> !i64-vec (!fs !fs-ro !try)
+  (ps/pschema-open dir (list (ps/make-pcol "v" 'i64) (ps/make-pcol "s" 'str)) frames sync))
+(def- row ((k i64) (v i64)) -> dbt/DbRow (dbt/make-dbrow k (vec (dbt/DbInt v) (dbt/DbText "forty bytes of text in each of the rows."))))
+;; k rows from key a on, step apart, each with the value v.
+(def- rows ((a i64) (step i64) (k i64) (v i64) (acc (list dbt/DbRow))) -> (vec dbt/DbRow)
+  (if (fx= k 0) (apply vec acc) (rows a step (fx- k 1) v (cons (row (fx+ a (fx* step (fx- k 1))) v) acc))))
+(def- singles ((st !i64-vec) (rs (vec dbt/DbRow)) (i i64)) -> !i64-vec (!fs !fs-ro !try) (if (fx>= i (len rs)) st (singles (ps/pschema-put st (at rs i)) rs (fx+ i 1))))
+
+;; Cases: the pool in frames, sync, and what is done after 3,000 rows (30,000 for no-wal) were loaded and checkpointed.
+(def- CASES () -> (list str) (list "pool-batch" "pool-singles" "buffer-batch" "buffer-singles" "small-commits" "sync-0" "no-wal" "killed" "close" "close-covering" "index-create" "covering-create"
+        "no-wal-on" "mapped" "checkpoint" "deletes" "vacuum" "jsonb" "inline-large" "no-wal-pager"))
+(def- frames-of ((c str)) -> i64 (cond ((or (s/starts-with c "pool") (not (null (member c (list "mapped" "close-covering" "checkpoint" "deletes" "vacuum" "jsonb" "inline-large" "index-create" "covering-create"))))) 8) ((or (equal c "no-wal-on") (equal c "no-wal-pager")) 512) ((equal c "sync-0") 8) ((equal c "no-wal") 512) (t 256)))
+(def- sync-of ((c str)) -> i64
+  (cond
+    ((s/starts-with c "fresh") (part c 4))
+    ((or (equal c "sync-0") (equal c "killed")) 0)
+    (t 1)))
+(def- act ((st !i64-vec) (c str)) -> !i64-vec (!fs !fs-ro !try)
+  (cond ((or (equal c "pool-batch") (equal c "sync-0")) (ps/pschema-commit (ps/pschema-put-batch st (rows 1 20 150 7 nil))))
+        ((equal c "pool-singles") (ps/pschema-commit (singles st (rows 1 20 150 7 nil) 0)))
+        ((equal c "buffer-batch") (ps/pschema-commit (ps/pschema-put-batch st (rows 0 1 8000 7 nil))))
+        ((equal c "buffer-singles") (ps/pschema-commit (singles st (rows 0 1 7000 7 nil) 0)))
+        ((equal c "small-commits") (ps/pschema-commit (ps/pschema-put (ps/pschema-commit (ps/pschema-put st (row 5 7))) (row 6 7))))
+        ((equal c "no-wal") (ps/pschema-nowal (singles (ps/pschema-nowal st 1) (rows 0 7 4000 7 nil) 0) 0))
+        ((equal c "close-covering") (ps/pschema-put-batch (ps/pschema-add-covering-index st 0) (rows 1 20 150 7 nil)))
+        ((equal c "index-create") (ps/pschema-idx-create (ps/pschema-put-batch st (rows 1 20 150 7 nil)) 0))
+        ((equal c "covering-create") (ps/pschema-add-covering-index (ps/pschema-put-batch st (rows 1 20 150 7 nil)) 0))
+        ((equal c "no-wal-on") (ps/pschema-nowal (ps/pschema-put-batch st (rows 1 20 150 7 nil)) 1))
+        ;; The checkpoint of the pager itself, as its own full log starts it: it finds out that heap.dat can't be synced.
+        ((equal c "no-wal-pager") (pg/pager-checkpoint (ps/pschema-put-batch (ps/pschema-nowal st 1) (rows 5000 1 4000 7 nil))))
+        ((equal c "checkpoint") (ps/pschema-checkpoint (ps/pschema-put-batch st (rows 1 20 150 7 nil))))
+        ((equal c "deletes") (ps/pschema-commit (deletes (ps/pschema-commit st) 0)))
+        ((equal c "vacuum") (pv/pschema-vacuum (ps/pschema-put-batch st (rows 1 20 150 7 nil))))
+        ((equal c "jsonb") (ps/pschema-commit (pj/pschema-put-batch-jsonb st (rows 1 20 150 7 nil))))
+        ((equal c "inline-large") (ps/pschema-commit (ps/pschema-put-batch st (long-rows 1 150 nil))))
+        ((equal c "mapped") (ps/pschema-commit (singles st (rows 1 20 150 7 nil) 0)))
+        ((equal c "killed") (ps/pschema-commit (ps/pschema-put-batch st (rows 1 20 150 7 nil))))
+        (t (ps/pschema-put-batch st (rows 1 20 150 7 nil)))))
+(def- deletes ((st !i64-vec) (i i64)) -> !i64-vec (!fs !fs-ro !try) (if (fx= i 400) st (deletes (ps/pschema-del st (fx* i 7)) (fx+ i 1))))
+;; Rows of an inline table that are too long for the index.
+(def- long-rows ((a i64) (k i64) (acc (list dbt/DbRow))) -> (vec dbt/DbRow)
+  (if (fx= k 0) (apply vec acc)
+    (long-rows a (fx- k 1) (cons (dbt/make-dbrow (fx+ a (fx* 20 (fx- k 1))) (vec (dbt/DbInt k) (dbt/DbText "a text of more than sixty-four bytes, so that this row goes to heap.dat and not into a leaf"))) acc))))
+(def- load ((st !i64-vec) (i i64) (n i64)) -> !i64-vec (!fs !fs-ro !try)
+  (if (fx>= i n) (ps/pschema-checkpoint st) (load (ps/pschema-commit (ps/pschema-put-batch st (rows i 1 500 1 nil))) (fx+ i 500) n)))
+
+;; "fresh-F-I-K-S": a table with I indexes and 60,000 rows is opened again with a pool of F frames and sync S, and 60 transactions
+;; write over K scattered rows each. A pool that has just become full is where a single record gets ahead, and later none.
+(def- FRESH () -> (list str)
+  (list "fresh-8-0-1-1" "fresh-8-1-10-1" "fresh-64-1-10-1" "fresh-64-7-2-1" "fresh-256-1-9-1" "fresh-256-1-10-1" "fresh-256-7-2-1" "fresh-8-1-1-0" "fresh-64-1-1-0" "fresh-256-1-10-0"))
+;; Number i of the case, 0 being the word in front.
+(def- part ((c str) (i i64)) -> i64
+  (let ((p (string-find c "-" 0)))
+    (cond ((fx> i 1) (part (sub c (fx+ p 1) (len c)) (fx- i 1)))
+          (t (let* ((x (sub c (fx+ p 1) (len c))) (q (string-find x "-" 0)) (v (s/parse-int-strict (if (fx< q 0) x (sub x 0 q))))) (if (null v) (error (cat "case " c)) v))))))
+(def- wide-open ((dir str) (frames i64) (sync i64)) -> !i64-vec (!fs !fs-ro !try)
+  (ps/pschema-open dir (list (ps/make-pcol "a" 'i64) (ps/make-pcol "b" 'i64) (ps/make-pcol "c" 'i64) (ps/make-pcol "d" 'i64) (ps/make-pcol "e" 'i64) (ps/make-pcol "f" 'i64) (ps/make-pcol "s" 'str)) frames sync))
+(def- wide-rows ((i i64) (k i64) (v i64) (scattered bool) (acc (list dbt/DbRow))) -> (vec dbt/DbRow)
+  (if (fx= i k) (apply vec acc)
+    (let* ((n (fx+ (fx* v k) i)) (key (if scattered (fxmod (fx* n 7919) 60000) n)) (x (fx+ (fx* v 1000003) i)))
+      (wide-rows (fx+ i 1) k v scattered
+        (cons (dbt/make-dbrow key (vec (dbt/DbInt x) (dbt/DbInt (fxmod (fx* x 31) 1009)) (dbt/DbInt (fxmod (fx* x 17) 65537)) (dbt/DbInt (fx* x 3)) (dbt/DbInt (fxmod x 97)) (dbt/DbInt (fxmod (fx* x 7919) 1000003)) (dbt/DbText "forty bytes of text in each of the rows."))) acc)))))
+(def- with-indexes ((st !i64-vec) (n i64)) -> !i64-vec (!fs !fs-ro !try) (if (fx= n 0) st (with-indexes (ps/pschema-idx-create st (fx- n 1)) (fx- n 1))))
+(def- wide-load ((st !i64-vec) (v i64)) -> !i64-vec (!fs !fs-ro !try) (if (fx= v 60) st (wide-load (let (((s1 !i64-vec) (ps/pschema-put-batch st (wide-rows 0 1000 v nil nil)))) (if (fx= (fxmod v 5) 4) (ps/pschema-checkpoint s1) (ps/pschema-commit s1))) (fx+ v 1))))
+(def- transactions ((st !i64-vec) (k i64) (v i64)) -> !i64-vec (!fs !fs-ro !try)
+  (if (fx= v 60) st (transactions (ps/pschema-commit (if (fx= (fxand v 1) 0) (singles st (wide-rows 0 k v t nil) 0) (ps/pschema-put-batch st (wide-rows 0 k v t nil)))) k (fx+ v 1))))
+(def- fresh-child ((c str) (dir str)) -> i64 (!io !fs !fs-ro !try)
+  (let* ((e0 (ps/pschema-close (wide-load (with-indexes (wide-open dir 1024 0) (part c 2)) 0))) ((s0 !i64-vec) (wide-open dir (part c 1) (part c 4))) (_ (write-stdout "loaded\n"))
+         ((s1 !i64-vec) (transactions s0 (part c 3) 0)) (e (i64-vec-ref s1 (ps/pschema-ix-err))))
+    (fx+ e0 (fx+ e (ps/pschema-close s1)))))
+
+;; The work of a case in dir. Its first line says that the load is over.
+(def- child ((c str) (dir str)) -> i64 (!io !fs !fs-ro !try)
+  (let* (((s0 !i64-vec)
+           (load
+             (cond
+               ((equal c "inline-large")
+                (ps/pschema-open-inline dir (list (ps/make-pcol "v" 'i64) (ps/make-pcol "s" 'str)) 8 1 nil))
+               ((equal c "mapped")
+                (ps/pschema-open-mmap dir (list (ps/make-pcol "v" 'i64) (ps/make-pcol "s" 'str)) 8 1))
+               (t (open-at dir (frames-of c) (sync-of c))))
+             0
+             (if (equal c "no-wal") 30000 3000)))
+         (_ (write-stdout "loaded\n"))
+         ((s1 !i64-vec) (act s0 c))
+         (e (i64-vec-ref s1 (ps/pschema-ix-err)))
+         (_f (if (and (fx= (i64-vec-ref s1 (pg/pager-ix-dep)) 0) (or (not (fx= e 0)) (not (fx= (i64-vec-ref s1 (pg/pager-ix-err)) 0)))) (write-stdout "forgotten\n") 0)))
+    (if (equal c "killed")
+      ;; What a killed process leaves, then the open that recovers it.
+      (let* ((_c (ps/pschema-crash-close s1)) ((s2 !i64-vec) (open-at dir 256 0)) (e2 (i64-vec-ref s2 (ps/pschema-ix-err))) (_c2 (ps/pschema-crash-close s2))) (fx+ e e2))
+      (fx+ e (ps/pschema-close s1)))))
+
+;; The first line behind "loaded" that breaks the rule, or "". A sync of heap.dat without new bytes in it is a wasted one. behind: heap.dat has bytes that are not synced. syncs counts the
+;; syncs of the log and of pager.db.
+(def- broken ((lines (list str)) (on bool) (behind bool) (sync i64) (syncs i64)) -> (pair str i64)
+  (if (null lines) (cons "" syncs)
+    (let* ((l (car lines)) (heap (s/contains l "/heap.dat>")) (wal (s/contains l "/pager.wal>")) (db (s/contains l "/pager.db>")) (w (s/contains l "pwrite64(")) (f (s/contains l "fdatasync(")))
+      (cond ((not on) (broken (cdr lines) (s/contains l "\"loaded\\n\"") nil sync syncs))
+            ((and heap w) (broken (cdr lines) t t sync syncs)) ((and heap f (not behind)) (cons (cat "synced again without a new byte: " l) syncs)) ((and heap f) (broken (cdr lines) t nil sync syncs))
+            ((and behind (or (and wal w (fx= sync 1)) (and f (or wal db)))) (cons l syncs))
+            (t (broken (cdr lines) t behind sync (if (and f (or wal db)) (fx+ syncs 1) syncs)))))))
+;; Syncs of the log and of pager.db that a case needs at least to be worth something. Without a full pool or buffer it has one
+;; less, and no-wal has 11.
+(def- least ((c str)) -> i64 (cond ((equal c "no-wal") 15) ((or (equal c "sync-0") (equal c "close") (equal c "killed")) 4) (t 5)))
+
+(def- traced ((c str) (dir str) (log str) (inject (list str))) -> (list any) (!fs-ro !exec)
+  (let ((_ (sys-exec (list "rm" "-rf" "--" dir) "")) (_m (sys-exec (list "mkdir" "--" dir) "")))
+    (sys-exec (append (list "strace" "-f" "-y" "-qq" "-s" "16" "-o" log "-e" "trace=write,pwrite64,fdatasync,fsync,openat,io_uring_setup" "-e" "inject=io_uring_setup:error=ENOSYS")
+                      (append inject (list (or (sys-readlink "/proc/self/exe") "") "child" c dir))) "")))
+(def- fail ((why str)) -> bool !io (progn (print (cat "[FAIL] " why)) nil))
+(def- run-case ((c str) (root str)) -> bool (!io !fs !fs-ro !exec)
+  (let* ((dir (cat root "/" c)) (log (cat root "/" c ".log")) (r (traced c dir log nil)))
+    (if (not (fx= (car r) 0)) (fail (cat c " ends with status " (str (car r)) ": " (nth 1 r) (nth 2 r)))
+      (let* ((lines (s/split-lines (read-file log))) (b (broken lines nil nil (sync-of c) 0)))
+        (cond ((not (equal (car b) "")) (fail (cat c ": heap.dat is behind at: " (car b))))
+              ((fx< (cdr b) (least c)) (fail (cat c ": only " (str (cdr b)) " syncs, so the case shows nothing")))
+              ;; Deletes write no row, so nothing syncs heap.dat, and there is no sync that could fail.
+              ((equal c "deletes") (if (fx= (first-new-sync lines nil 0) 0) (print "[PASS] deletes") (fail "deletes: heap.dat is synced without a new row")) (fx= (first-new-sync lines nil 0) 0))
+              ;; In no-wal the first one belongs to switching the mode, and the next one to the checkpoint in the middle.
+              (t (failed-sync c dir log (fx+ (first-new-sync lines nil 0) (if (equal c "no-wal") 1 0)))))))))
+;; The number of the first sync of heap.dat behind "loaded", or behind another word of the program.
+(def- first-new-sync ((lines (list str)) (on bool) (n i64)) -> i64 (first-sync-behind "loaded" lines on n))
+(def- first-sync-behind ((word str) (lines (list str)) (on bool) (n i64)) -> i64
+  (cond ((null lines) 0) ((s/contains (car lines) (cat "\"" word "\\n\"")) (first-sync-behind word (cdr lines) t n))
+        ((and (s/contains (car lines) "fdatasync(") (s/contains (car lines) "/heap.dat>")) (if on (fx+ n 1) (first-sync-behind word (cdr lines) on (fx+ n 1)))) (t (first-sync-behind word (cdr lines) on n))))
+;; That sync fails: the program ends with an error, and the log and pager.db are not touched any more.
+(def- failed-sync ((c str) (dir str) (log str) (k i64)) -> bool (!io !fs !fs-ro !exec)
+  (let* ((r (traced c dir log (list "-e" (cat "inject=fdatasync:error=EIO:when=" (str (nth-sync (s/split-lines (read-file log)) k 0)))))) (after (behind-failure (s/split-lines (read-file log)) nil)))
+    (cond ((equal after "no failure") (fail (cat c ": the sync did not fail"))) ((fx= (car r) 0) (fail (cat c ": a failed sync of heap.dat is not reported")))
+          ;; Here nothing goes to the log ahead of the call that syncs heap.dat itself, so the error is its own, PS-ERR-IO: from the
+          ;; close, or from the commit and once more from the close.
+          ((not (fx= (car r) (cond ((equal c "small-commits") (fx* 2 (ps/PS-ERR-IO))) ((or (equal c "close") (equal c "full")) (ps/PS-ERR-IO)) (t (car r))))) (fail (cat c ": the error is " (str (car r)))))
+          ((s/contains (nth 1 r) "forgotten") (fail (cat c ": heap.dat counts as synced after a sync that failed")))
+          ((not (equal after "")) (fail (cat c ": after a failed sync of heap.dat: " after))) (t (progn (print (cat "[PASS] " c)) t)))))
+;; The number among all fdatasync calls of sync k of heap.dat.
+(def- nth-sync ((lines (list str)) (k i64) (n i64)) -> i64
+  (cond ((null lines) 0) ((not (s/contains (car lines) "fdatasync(")) (nth-sync (cdr lines) k n))
+        ((s/contains (car lines) "/heap.dat>") (if (fx= k 1) (fx+ n 1) (nth-sync (cdr lines) (fx- k 1) (fx+ n 1)))) (t (nth-sync (cdr lines) k (fx+ n 1)))))
+(def- behind-failure ((lines (list str)) (on bool)) -> str
+  (cond ((null lines) (if on "" "no failure")) ((s/contains (car lines) "(INJECTED)") (if (s/contains (car lines) "fdatasync(") (behind-failure (cdr lines) t) (behind-failure (cdr lines) on)))
+        ((and on (or (s/contains (car lines) "/pager.wal>") (s/contains (car lines) "/pager.db>")) (or (s/contains (car lines) "pwrite64(") (s/contains (car lines) "fdatasync("))) (car lines))
+        (t (behind-failure (cdr lines) on))))
+;; A second open of a table that is in use is refused for the lock, before it syncs anything of the owner's file.
+(def- locked-child ((dir str)) -> i64 (!io !fs !fs-ro !try)
+  (let* (((a !i64-vec) (ps/pschema-put-batch (ps/pschema-commit (ps/pschema-put-batch (open-at dir 64 1) (rows 0 1 50 1 nil))) (rows 50 1 50 1 nil)))
+         (_ (write-stdout "second\n")) ((b !i64-vec) (open-at dir 64 1)) (_2 (write-stdout "over\n")) (e (i64-vec-ref b (ps/pschema-ix-err))) (p (i64-vec-ref b (pg/pager-ix-err))) (_c (ps/pschema-close b)) (rc (ps/pschema-close a)))
+    (if (and (fx= e (ps/PS-ERR-PAGER)) (fx= p (pg/PG-ERR-LOCKED)) (fx= rc 0)) 0 1)))
+(def- syncs-between ((lines (list str)) (on bool) (n i64)) -> i64
+  (cond ((null lines) n) ((s/contains (car lines) "\"second\\n\"") (syncs-between (cdr lines) t n)) ((s/contains (car lines) "\"over\\n\"") n)
+        (t (syncs-between (cdr lines) on (if (and on (s/contains (car lines) "fdatasync(")) (fx+ n 1) n)))))
+(def- locked-case ((root str)) -> bool (!io !fs !fs-ro !exec)
+  (let* ((log (cat root "/locked.log")) (r (traced "locked" (cat root "/locked") log nil)) (n (syncs-between (s/split-lines (read-file log)) nil 0)))
+    (cond ((not (fx= (car r) 0)) (fail (cat "locked: not refused for the lock: " (nth 1 r) (nth 2 r)))) ((fx> n 0) (fail (cat "locked: the refused open makes " (str n) " syncs"))) (t (print "[PASS] locked") t))))
+
+;; A covering index and a log buffer that is just short of full: the marker that pschema-close stages pushes the records out. The
+;; sync of heap.dat fails then. The close has to say so, and the next open has the last commit: row 0 is 42, not 99. With this
+;; one column the same row, written over and over, leaves the buffer full behind a put and not in the middle of one.
+(def- narrow-open ((dir str)) -> !i64-vec (!fs !fs-ro !try) (ps/pschema-open dir (list (ps/make-pcol "v" 'i64)) 64 1))
+(def- narrow-row ((v i64)) -> dbt/DbRow (dbt/make-dbrow 0 (vec (dbt/DbInt v))))
+(def- fill-buffer ((st !i64-vec) (i i64)) -> !i64-vec (!fs !fs-ro !try) (if (or (fx> (i64-vec-ref st (pg/pager-ix-wblen)) 30720) (fx> i 10000)) st (fill-buffer (ps/pschema-put st (narrow-row 99)) (fx+ i 1))))
+(def- full-child ((dir str)) -> i64 (!io !fs !fs-ro !try)
+  (let* (((s0 !i64-vec) (ps/pschema-checkpoint (ps/pschema-add-covering-index (ps/pschema-put (narrow-open dir) (narrow-row 42)) 0))) (_ (write-stdout "loaded\n"))
+         ((s1 !i64-vec) (fill-buffer s0 0)) (_2 (write-stdout "closing\n")))
+    (ps/pschema-close s1)))
+(def- value-of ((dir str)) -> i64 (!fs !fs-ro !try)
+  (let* (((st !i64-vec) (ps/pschema-get (narrow-open dir) 0)) (r (if (fx= (i64-vec-ref st (ps/pschema-ix-found)) 1) (ps/pschema-cur-row st 0) nil))
+         (v (if (null r) -1 (match (at (dbt/dbrow-vals r) 0) ((dbt/DbInt n) n) (_ -2)))) (_c (ps/pschema-close st))) v))
+(def- full-case ((root str)) -> bool (!io !fs !fs-ro !try !exec)
+  (let* ((dir (cat root "/full")) (log (cat root "/full.log")) (r (traced "full" dir log nil)) (lines (s/split-lines (read-file log))) (b (broken lines nil nil 1 0)))
+    (cond ((not (fx= (first-sync-behind "closing" lines nil 0) (first-new-sync lines nil 0))) (fail "full: heap.dat is synced before the close, so the marker is not what pushes the records out")) ((not (fx= (car r) 0)) (fail (cat "full: ends with status " (str (car r))))) ((not (equal (car b) "")) (fail (cat "full: heap.dat is behind at: " (car b))))
+          ((fx< (cdr b) 5) (fail (cat "full: only " (str (cdr b)) " syncs, so the marker pushed nothing out")))
+          ((not (failed-sync "full" dir log (first-sync-behind "closing" lines nil 0))) nil)
+          (t (let ((v (value-of dir))) (if (fx= v 42) t (fail (cat "full: row 0 is " (str v) " after a close that failed, not 42"))))))))
+
+;; Without heap.dat a table with a log is refused and not changed.
+(def- missing-case ((root str)) -> bool (!io !fs !fs-ro !try)
+  (let* ((dir (cat root "/missing")) (_c0 (ps/pschema-crash-close (ps/pschema-commit (ps/pschema-put-batch (open-at dir 64 1) (rows 0 1 50 1 nil))))) (heap (read-file (cat dir "/heap.dat"))) (_u (sys-unlink (cat dir "/heap.dat")))
+         (wal (read-file (cat dir "/pager.wal"))) (db (read-file (cat dir "/pager.db"))) ((a !i64-vec) (open-at dir 64 1)) (e (i64-vec-ref a (ps/pschema-ix-err))) (p (i64-vec-ref a (pg/pager-ix-err))) (_c1 (ps/pschema-close a))
+         (same (and (equal (read-file (cat dir "/pager.wal")) wal) (equal (read-file (cat dir "/pager.db")) db)))
+         ;; With the file back everything is there.
+         (_w (bytes-write-file heap (cat dir "/heap.dat") 420)) ((b !i64-vec) (ps/pschema-get (open-at dir 64 1) 49)) (found (i64-vec-ref b (ps/pschema-ix-found))) (rc (ps/pschema-close b)))
+    (cond ((not (and (fx= e (ps/PS-ERR-PAGER)) (fx= p (pg/PG-ERR-CORRUPT)) same)) (fail (cat "missing: a log without heap.dat: error " (str e) ", pager " (str p) (if same "" ", and the files changed"))))
+          ((not (and (fx= found 1) (fx= rc 0))) (fail "missing: heap.dat is back, but the row is not"))
+          (t (print "[PASS] missing") t))))
+
+;; Healthy tables with few rows or none: random histories of puts, deletes (also of keys that were never there), commits, checkpoints,
+;; indexes, vacuum, no-WAL mode, refused calls, closes and kills. Every open must succeed, and after a close without an error the
+;; four keys must have the values they had. A history with an even number never writes a row, so its heap.dat stays empty.
+(def- rnd ((x i64)) -> i64 (fxmod (fx+ (fx* x 1103515) 12345) 2147483647))
+(def- few-open ((dir str) (seed i64) (x i64)) -> !i64-vec (!fs !fs-ro !try)
+  (let ((cols (list (ps/make-pcol "v" 'i64) (ps/make-pcol "s" 'str))) (frames (if (fx= (fxmod (fx/ seed 8) 3) 0) 512 16)) (sync (fxmod (fx/ x 64) 2)))
+    (cond ((fx= (fxmod (fx/ seed 2) 4) 3) (ps/pschema-open-inline dir cols frames sync (fx= (fxmod (fx/ x 16) 2) 0)))
+          ((fx= (fxmod (fx/ x 16) 3) 0) (ps/pschema-open-mmap dir cols frames sync)) (t (ps/pschema-open dir cols frames sync)))))
+;; What the last pschema-get of key k has found: the first value, or -1.
+(def- got-value ((st &i64-vec) (k i64)) -> i64 (!fs-ro !try)
+  (if (not (fx= (i64-vec-ref st (ps/pschema-ix-found)) 1)) -1 (let ((r (ps/pschema-cur-row st k))) (if (null r) -2 (match (at (dbt/dbrow-vals r) 0) ((dbt/DbInt n) n) (_ -3))))))
+(def- with-value ((m (list i64)) (k i64) (v i64)) -> (list i64) (if (fx= k 0) (cons v (cdr m)) (cons (car m) (with-value (cdr m) (fx- k 1) v))))
+(def- few-op ((st !i64-vec) (op i64) (x i64) (i i64)) -> !i64-vec (!fs !fs-ro !try)
+  (let ((k (fxmod (fx/ x 128) 4)))
+    (cond ((fx= op 0) (ps/pschema-put st (row k i))) ((fx= op 1) (ps/pschema-del st k)) ((fx= op 2) (ps/pschema-commit st)) ((fx= op 3) (ps/pschema-checkpoint st))
+          ((fx= op 4) (ps/pschema-idx-create st (fxmod k 2))) ((fx= op 5) (ps/pschema-add-covering-index st (fxmod k 2))) ((fx= op 6) (pv/pschema-vacuum st))
+          ((fx= op 7) (ps/pschema-nowal st (fxmod k 2))) ((fx= op 8) (ps/pschema-put-batch st (vec))) (t (ps/pschema-del st 1000)))))
+;; The word for what is wrong, or "". Operations 10 and 11 are a close, 12 a kill, 13 a refused row; a second index on a column is refused too.
+(def- few-steps ((st !i64-vec) (dir str) (seed i64) (x i64) (i i64) (m (list i64))) -> str (!fs !fs-ro !try)
+  (let ((e (i64-vec-ref st (ps/pschema-ix-err))))
+    (cond ((not (fx= e 0)) (let* ((p (i64-vec-ref st (pg/pager-ix-err))) (_c (ps/pschema-crash-close st))) (cat "step " (str i) ": the open is refused with " (str e) ", pager " (str p))))
+          ((fx= i 24) (let ((rc (ps/pschema-close st))) (if (fx= rc 0) "" (cat "the last close ends with " (str rc)))))
+          (t (let* ((o (fxmod (fx/ x 1024) 14)) (op (if (and (fx= o 0) (fx= (fxmod seed 2) 0)) 1 o)) (k (fxmod (fx/ x 128) 4)) (y (rnd x)))
+               (cond ((fx< op 10)
+                      (let* (((s1 !i64-vec) (few-op st op x i)) (e1 (i64-vec-ref s1 (ps/pschema-ix-err))))
+                        (cond ((fx= e1 0) (few-steps s1 dir seed y (fx+ i 1) (cond ((fx= op 0) (with-value m k i)) ((fx= op 1) (with-value m k -1)) (t m))))
+                              ((and (or (fx= op 4) (fx= op 5)) (fx= e1 (ps/PS-ERR-IDX))) (few-again (ps/pschema-close s1) dir seed y i nil))
+                              (t (let ((_c (ps/pschema-crash-close s1))) (cat "step " (str i) ": operation " (str op) " ends with " (str e1)))))))
+                     ((fx< op 12) (let ((rc (ps/pschema-close st))) (if (fx= rc 0) (few-again 0 dir seed y i m) (cat "step " (str i) ": the close ends with " (str rc)))))
+                     ((fx= op 12) (few-again (ps/pschema-crash-close st) dir seed y i nil))
+                     (t (few-again (ps/pschema-close (ps/pschema-put st (dbt/make-dbrow -1 (vec (dbt/DbInt 1) (dbt/DbText "x"))))) dir seed y i nil))))))))
+;; Open again. m is what has to be there, or nil after a kill or an error, where a part of the last transaction may be there or not.
+(def- few-again ((rc i64) (dir str) (seed i64) (x i64) (i i64) (m (list i64))) -> str (!fs !fs-ro !try)
+  (let* (((s0 !i64-vec) (few-open dir seed x)) (e (i64-vec-ref s0 (ps/pschema-ix-err))))
+    (if (not (fx= e 0)) (let* ((p (i64-vec-ref s0 (pg/pager-ix-err))) (_c (ps/pschema-crash-close s0))) (cat "step " (str i) ": the open is refused with " (str e) ", pager " (str p)))
+      (let* (((a !i64-vec) (ps/pschema-get s0 0)) (v0 (got-value a 0)) ((b !i64-vec) (ps/pschema-get a 1)) (v1 (got-value b 1)) ((c !i64-vec) (ps/pschema-get b 2)) (v2 (got-value c 2))
+             ((s1 !i64-vec) (ps/pschema-get c 3)) (got (list v0 v1 v2 (got-value s1 3))))
+        (if (or (not (null (member -2 got))) (and (not (null m)) (not (equal m got)))) (let ((_c (ps/pschema-crash-close s1))) (cat "step " (str i) ": the values are " (str got) ", not " (str m)))
+          (few-steps s1 dir seed (rnd x) (fx+ i 1) got))))))
+(def- healthy ((root str) (seed i64) (n i64) (empty i64)) -> bool (!io !fs !fs-ro !try !exec)
+  (if (fx= seed n) (if (fx= empty 0) (fail "healthy: no table with an empty heap.dat and rows of its own was opened") (progn (print "[PASS] healthy") t))
+    (let* ((dir (cat root "/few")) (_m (sys-mkdir dir)) (x (rnd (rnd (fx+ (fx* seed 7919) 17)))) (why (few-steps (few-open dir seed x) dir seed x 0 (list -1 -1 -1 -1)))
+           (n0 (len (read-file (cat dir "/heap.dat")))) (_r (sys-exec (list "rm" "-rf" "--" dir) "")))
+      (if (equal why "") (healthy root (fx+ seed 1) n (if (fx= n0 0) (fx+ empty 1) empty)) (fail (cat "healthy: history " (str seed) ", " why))))))
+;; The shortest one: a covering index, no row, and a delete of a key that isn't there.
+(def- marker-case ((root str)) -> bool (!io !fs !fs-ro !try)
+  (let* ((dir (cat root "/marker")) (rc (ps/pschema-close (ps/pschema-del (ps/pschema-add-covering-index (open-at dir 64 1) 0) 0))) ((a !i64-vec) (open-at dir 64 1)) (e (i64-vec-ref a (ps/pschema-ix-err))) (_c (ps/pschema-close a)))
+    (if (and (fx= rc 0) (fx= e 0)) (progn (print "[PASS] marker") t) (fail (cat "marker: a table without rows: close " (str rc) ", open " (str e))))))
+
+;; heap.dat is gone, the log is empty and schema.aps is there: the open creates the file, and its name is in the directory before a
+;; commit syncs the log.
+(def- again-child ((dir str)) -> i64 (!io !fs !fs-ro !try)
+  (let* ((e0 (ps/pschema-close (open-at dir 64 1))) (_u (sys-unlink (cat dir "/heap.dat"))) (_ (write-stdout "loaded\n")) (rc (ps/pschema-close (ps/pschema-commit (ps/pschema-put (open-at dir 64 1) (row 1 1)))))) (fx+ e0 rc)))
+;; stage 0: before "loaded"; 1: until heap.dat is created; 2: the next line that counts has to be the sync of the directory.
+(def- named-first ((lines (list str)) (stage i64)) -> bool
+  (if (null lines) nil
+    (let ((l (car lines)))
+      (cond ((fx= stage 0) (named-first (cdr lines) (if (s/contains l "\"loaded\\n\"") 1 0))) ((fx= stage 1) (named-first (cdr lines) (if (and (s/contains l "O_CREAT") (s/contains l "/heap.dat>")) 2 1)))
+            ((s/contains l "openat(") (named-first (cdr lines) 2)) (t (and (s/contains l "fsync(") (s/contains l "/again>")))))))
+(def- again-case ((root str)) -> bool (!io !fs !fs-ro !exec)
+  (let* ((log (cat root "/again.log")) (r (traced "again" (cat root "/again") log nil)))
+    (cond ((not (fx= (car r) 0)) (fail (cat "again: ends with status " (str (car r))))) ((not (named-first (s/split-lines (read-file log)) 0)) (fail "again: heap.dat was created and its directory is not synced before the log")) (t (print "[PASS] again") t))))
+
+(def- run-all ((cs (list str)) (root str) (ok bool)) -> bool (!io !fs !fs-ro !exec) (if (null cs) ok (let* ((x (run-case (car cs) root)) (_ (sys-exec (list "rm" "-rf" "--" (cat root "/" (car cs)) (cat root "/" (car cs) ".log")) ""))) (run-all (cdr cs) root (and ok x)))))
+
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !try !exec)
+  (let ((a (cdr (sys-argv))))
+    (cond
+      ((and (fx= (len a) 3) (equal (car a) "child"))
+       (cond
+         ((equal (nth 1 a) "locked") (locked-child (nth 2 a))) ((equal (nth 1 a) "full") (full-child (nth 2 a))) ((equal (nth 1 a) "again") (again-child (nth 2 a)))
+         ((s/starts-with (nth 1 a) "fresh") (fresh-child (nth 1 a) (nth 2 a)))
+         (t (child (nth 1 a) (nth 2 a)))))
+      ((and (fx= (len a) 2) (equal (car a) "healthy")) (if (sh/with-temp-dir-in (if (sh/getenv "TMPDIR") "" "/dev/shm") "alien_heap_first" (lambda ((root str)) -> bool (healthy root 0 (s/parse-int-strict (nth 1 a)) 0))) 0 1))
+      ((not (fx= 0 (car (sys-exec (list "strace" "-qq" "-o" "/dev/null" "/bin/true") "")))) (print "[FAIL] heap_first_test needs strace, and strace is missing or may not trace a child here. Install it (apt-get install strace).") 1)
+      (t (if (sh/with-temp-dir-in (if (or (sh/getenv "TMPDIR") (null (sys-stat "/dev/shm"))) "" "/dev/shm") "alien_heap_first" (lambda ((root str)) -> bool (run-all (if (fx= (len a) 0) (append (CASES) (FRESH)) a) root (if (fx= (len a) 0) (let* ((l (locked-case root)) (m (missing-case root)) (f (full-case root)) (k (and (marker-case root) (again-case root))) (h (healthy root 0 60 0))) (and l (and m (and f (and k h))))) t)))) 0 1)))))
