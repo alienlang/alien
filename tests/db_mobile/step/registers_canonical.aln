@@ -1,10 +1,10 @@
 ;;; Canonical value bytes, equal-version tie order, and exact version, key and cell limits.
 (module step.registers_canonical
-  (export g-canonical-bytes g-canonical-order g-exact-limits)
+  (export g-canonical-bytes g-canonical-order g-exact-limits g-mutation-gaps)
   (import db.types :as dbt)
   (import db_mobile.validate :as val)
   (import db_mobile.registers :as rg)
-  (import step.registers_fixtures :only (all-of err= cell-of text-cell col-map alive-cells mk-tbl4))
+  (import step.registers_fixtures :only (all-of err= cell-of text-cell col-map alive-cells deleted-cells mk-tbl4))
   (import step.registers_cells :only (wide-row-code))
   (import step.registers_rows :only (alive-row rowgran-eq-p))
 
@@ -179,4 +179,41 @@
                 (cons 4 (cons (dbt/DbBytes "12345") 5)) (cons 3 (cons (dbt/DbBytes "1234") 5)))
           (lambda (row)
             (let ((cols (col-map (list (cons (car row) (cell-of v (car (cdr row))))))))
-              (err= (rg/cell-row-validate typed (alive-cells 5 v cols)) (cdr (cdr row))))))))))
+              (err= (rg/cell-row-validate typed (alive-cells 5 v cols)) (cdr (cdr row)))))))))
+
+  ;; True iff a register has version ver and holds the text s, or is erased when s is nil.
+  (def- reg-is ((cr rg/CellReg) (ver rg/RegVer) (s (? str))) -> bool
+    (and (fx= (rg/regver-cmp (rg/cellreg-ver cr) ver) 0)
+         (match (rg/cellreg-val cr)
+           ((rg/CellValErased) (null s))
+           ((rg/CellValVal (dbt/DbText x)) (equal x s))
+           (_ nil))))
+
+  ;; Group 17: mutation gaps. Each check pairs a control with a damaged edge; exact text or code.
+  (def g-mutation-gaps () -> bool
+    (let* ((tbl (mk-tbl4 (val/SyncCell) 'cell))
+           (ver (rg/make-regver 100 1))
+           (cids (vec 1 2 3))
+           (vals (vec (dbt/DbText "a") (dbt/DbInt 10) (dbt/DbText "b")))
+           ;; The key is the middle column, so a skip of a fixed first or last index fails too.
+           (built (rg/build-cell-cols cids vals 1 0 3 ver nil (map)))
+           (built-er (rg/build-cell-cols cids vals 1 0 3 ver t (map)))
+           (h-last (fxshl (fx- (rg/HLC-CEILING-MS) 1) 16))
+           (h-ceil (fxshl (rg/HLC-CEILING-MS) 16))
+           (row-last (deleted-cells 10 (rg/make-regver h-last 1) (map)))
+           (row-ceil (deleted-cells 10 (rg/make-regver h-ceil 1) (map))))
+      (and (equal (rg/reg-err-msg (rg/RegBadArg)) "admr: invalid register or HLC argument")
+           (equal (rg/reg-err-msg (rg/RegBadStamp))
+                  "admr: HLC stamp at or above ceiling C or out of range")
+           (equal (rg/reg-err-msg (rg/RegClockExhausted))
+                  "admr: clock-exhausted (HLC reached ceiling C)")
+           (equal (rg/reg-err-msg (rg/RegSchemaErr)) "admr: invalid table schema or sync granularity")
+           (equal (rg/reg-err-msg (rg/RegInvalidRow)) "admr: invalid synced row register state")
+           (err= (rg/hlc-pack (rg/make-hlc 1000 65535)) 0)
+           (err= (rg/hlc-pack (rg/make-hlc 1000 65536)) 2)
+           (fx= (map-len built) 2) (null (get built 2))
+           (reg-is (get built 1) ver "a") (reg-is (get built 3) ver "b")
+           (fx= (map-len built-er) 2) (null (get built-er 2))
+           (reg-is (get built-er 1) ver nil) (reg-is (get built-er 3) ver nil)
+           (err= (rg/cell-row-validate tbl row-last) 0)
+           (err= (rg/cell-row-validate tbl row-ceil) 5)))))
