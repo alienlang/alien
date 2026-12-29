@@ -578,6 +578,45 @@
     (ck "IS NOT DISTINCT FROM" "1, 0, 1, 0" (q "SELECT NULL IS NOT DISTINCT FROM NULL, NULL IS DISTINCT FROM NULL, 1 IS DISTINCT FROM NULL, 2 IS DISTINCT FROM 2"))
     (ck "IS TRUE tests truth" "1, 0, 1" (q "SELECT 5 IS TRUE, NULL IS TRUE, 0 IS NOT TRUE"))))
 
+;; quote() doubling via the shared replacer: literal shapes, 4096 B chunk edges and the exact text cap. The cap rows pin
+;; 16777216-byte results against 16777217-byte results with quotes present and with plain text, so a one-byte-higher limit fails.
+(def- t-quote-sweep ((tl Tally)) -> Tally
+  (let* ((s2000 (th/rep "a'" 1000 ""))
+         (s4096 (th/rep "a'" 2048 ""))
+         (sdense (th/rep "'a" 10000 ""))
+         (edge4096 (cat (th/rep "a'" 1094 "") (th/rep "x" 812 "")))
+         (edge4097 (cat (th/rep "a'" 1094 "") (th/rep "x" 813 "")))
+         (q8 (th/double-str "'" 23))
+         (at-cap (sub q8 0 8388607))
+         (one-over (cat at-cap "a"))
+         (x16 (th/double-str "x" 24))
+         (plain-at-cap (sub x16 0 16777214))
+         (plain-one-over (sub x16 0 16777215))
+         (nulq (cat "a" (bytes-byte 0) "b'c"))
+         (hiq (cat (bytes-byte 255) "'")))
+    (->> tl
+      (ck "quote empty" "''''" (q "SELECT quote('')"))
+      (ck "quote one quote" "''''''" (q "SELECT quote('''')"))
+      (ck "quote embedded quote" "''a''b''" (q "SELECT quote('a''b')"))
+      (ck "quote leading and trailing quotes" "''''ab''''" (q "SELECT quote('''ab''')"))
+      (ck "quote doubled pair inside" "''a''''b''" (q "SELECT quote('a''''b')"))
+      (ck "quote nested length" "12" (q "SELECT length(quote(quote('a''b')))"))
+      (ck "triple quote literal length" "3" (q "SELECT length('''''''')"))
+      (ck "adjacent doubled pairs" "'a''b', 4" (q "SELECT 'a''''b', length('a''''b')"))
+      (ck "quote single-chunk length" "3002" (qp "SELECT length(quote(?1))" (vec (sql/sql-text s2000))))
+      (ck "quote multi-chunk length" "6146" (qp "SELECT length(quote(?1))" (vec (sql/sql-text s4096))))
+      (ck "quote exactly 4096 output bytes" "4096" (qp "SELECT length(quote(?1))" (vec (sql/sql-text edge4096))))
+      (ck "quote 4097 output bytes" "4097" (qp "SELECT length(quote(?1))" (vec (sql/sql-text edge4097))))
+      (ck "quote dense 20000 text" "30002" (qp "SELECT length(quote(?1))" (vec (sql/sql-text sdense))))
+      (ck "quote NUL and quote" "'2761006227276327'" (qp "SELECT hex(quote(?1))" (vec (sql/sql-text nulq))))
+      (ck "quote high byte and quote" "5" (qp "SELECT length(quote(?1))" (vec (sql/sql-text hiq))))
+      (ck "quote exactly at the text cap" "16777216" (qp "SELECT length(quote(?1))" (vec (sql/sql-text at-cap))))
+      (ck "quote one byte over the text cap" "ERR: sql: string length limit exceeded" (qp "SELECT length(quote(?1))" (vec (sql/sql-text one-over))))
+      (ck "quote two bytes over the text cap" "ERR: sql: string length limit exceeded" (qp "SELECT length(quote(?1))" (vec (sql/sql-text q8))))
+      (ck "quote plain text exactly at the text cap" "16777216" (qp "SELECT length(quote(?1))" (vec (sql/sql-text plain-at-cap))))
+      (ck "quote plain text one byte over the text cap" "ERR: sql: string length limit exceeded" (qp "SELECT length(quote(?1))" (vec (sql/sql-text plain-one-over))))
+      (ck "quote plain text two bytes over the text cap" "ERR: sql: string length limit exceeded" (qp "SELECT length(quote(?1))" (vec (sql/sql-text x16)))))))
+
 ;; Hash join scale: an equi-join of two 3000-row tables runs in O(N + M) and returns the right counts.
 (def- t-hashjoin ((tl Tally)) -> Tally
   (let ((db (run (sql/sql-open) (cat "CREATE TABLE a (x INTEGER, m INTEGER); CREATE TABLE b (y INTEGER, m INTEGER); "
@@ -1984,6 +2023,7 @@
               (t-bool)
               (t-int64)
               (t-lexer)
+              (t-quote-sweep)
               (t-nesting)
               (t-outer-aggs)
               (t-bare-columns)
