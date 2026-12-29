@@ -83,7 +83,7 @@
       "         (ar1 (dr/blit-area-rgba-crop! (u8-vec-make 3 0) 1 1 src4 4 4 (dr/area-plan-make 0 0 4 4 1 1) 0 0))"
       "         (ok-area (and (fx= (px-at ar2 2 0 0) 16711680) (fx= (px-at ar2 2 1 0) 255)"
       "                       (fx>= (u8-vec-ref ar1 0) 127) (fx<= (u8-vec-ref ar1 0) 128)"
-      "                       (fx= (u8-vec-ref ar1 1) 0) (fx>= (u8-vec-ref ar1 2) 127)))"
+      "                       (fx= (u8-vec-ref ar1 1) 0) (fx>= (u8-vec-ref ar1 2) 127) (fx<= (u8-vec-ref ar1 2) 128)))"
       "         (s2 (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-make 12 0) 3 255) 7 255) 9 255) 10 255))"
       "         (bl (dr/blit-resized-bilinear! (u8-vec-make 75 0) 5 5 s2 2 2 0 0 5 5))"
       "         (co (fx* (fx+ (fx* 2 5) 2) 3))"
