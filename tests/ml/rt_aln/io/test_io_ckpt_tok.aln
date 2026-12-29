@@ -20,6 +20,11 @@
   (check (cat "expected " code ", got " (str r))
          (and (eq (car r) 'err) (equal (rt/rterr-code (cdr r)) code))))
 
+;; Assert an exact error code under a fault-specific label.
+(def- expect-label ((label str) (code str) (r (pair sym any))) -> i64
+  (check (cat label ": expected " code ", got " (str r))
+         (and (eq (car r) 'err) (equal (rt/rterr-code (cdr r)) code))))
+
 ;; The message shows which limit refused the call.
 (def- expect-limit ((code str) (msg str) (r (pair sym any))) -> i64
   (expect-err code r)
@@ -490,7 +495,22 @@
         (progn
           (patch-manifest fd 49 (bytes-u64 0))
           (patch-manifest fd 65 (bytes-u64 576460752303423488))
-          (expect-err "ERR_CKPT_FORMAT" (ccall r st "CKPT_MANIFEST" (list path))))
+          (expect-label "huge checkpoint dimension" "ERR_CKPT_FORMAT" (ccall r st "CKPT_MANIFEST" (list path)))
+          (patch-manifest fd 65 (bytes-u64 0))
+          (patch-manifest fd 61 (bytes-u32 1))
+          (expect-label "reserved descriptor word" "ERR_CKPT_FORMAT" (ccall r st "CKPT_MANIFEST" (list path)))
+          (patch-manifest fd 61 (bytes-u32 0))
+          (patch-manifest fd 73 (bytes-u64 1))
+          (expect-label "nonzero dimension padding" "ERR_CKPT_FORMAT" (ccall r st "CKPT_MANIFEST" (list path)))
+          (patch-manifest fd 73 (bytes-u64 0))
+          (fd-pwrite fd "x" 129)
+          (expect-label "trailing payload byte" "ERR_CKPT_FORMAT" (ccall r st "CKPT_MANIFEST" (list path)))
+          (fd-ftruncate fd 129)
+          (fd-pwrite fd (bytes-u32 2) 8)
+          (expect-label "unsupported checkpoint version" "ERR_CKPT_FORMAT" (ccall r st "CKPT_MANIFEST" (list path)))
+          (fd-pwrite fd (bytes-u32 1) 8)
+          (fd-pwrite fd "B" 0)
+          (expect-label "corrupted checkpoint magic" "ERR_CKPT_FORMAT" (ccall r st "CKPT_MANIFEST" (list path))))
         (fd-close fd)))
     0))
 
@@ -520,9 +540,14 @@
   (let ((vp (cat dir "/bounds.json")) (mp (cat dir "/bounds.txt")))
     (write-file mp "")
     (write-file vp "{}")
-    (expect-err "ERR_TOKENIZER_FORMAT" (cdr (tcall (tok/tokenizer-io-new) r st "TOK_LOAD_BPE" (list vp mp))))
+    (expect-label "empty tokenizer vocabulary" "ERR_TOKENIZER_FORMAT" (cdr (tcall (tok/tokenizer-io-new) r st "TOK_LOAD_BPE" (list vp mp))))
     (write-file vp "{\"a\":0,\"aa\":2147483648}")
-    (expect-err "ERR_TOKENIZER_FORMAT" (cdr (tcall (tok/tokenizer-io-new) r st "TOK_LOAD_BPE" (list vp mp))))
+    (expect-label "tokenizer id above INT32_MAX" "ERR_TOKENIZER_FORMAT" (cdr (tcall (tok/tokenizer-io-new) r st "TOK_LOAD_BPE" (list vp mp))))
+    (write-file vp "{\"a\":0,\"b\":1,\"ab\":2}")
+    (write-file mp "a b\na b\n")
+    (expect-label "duplicate BPE merge pair" "ERR_TOKENIZER_FORMAT" (cdr (tcall (tok/tokenizer-io-new) r st "TOK_LOAD_BPE" (list vp mp))))
+    (write-file mp "\n   \n")
+    (expect-label "whitespace-only tiktoken file" "ERR_TOKENIZER_FORMAT" (cdr (tcall (tok/tokenizer-io-new) r st "TOK_LOAD_TIKTOKEN" (list mp))))
     0))
 
 ;; Pad an otherwise valid row by one byte, without changing either field.
