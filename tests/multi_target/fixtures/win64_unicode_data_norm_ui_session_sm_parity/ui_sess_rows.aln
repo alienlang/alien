@@ -1,0 +1,147 @@
+;;; Exercise the session, boot, clock, handoff, overlay and teardown functions over small grids and at their numeric limits.
+(import observe :as o)
+(import os.ui_session_sm :as ui)
+
+;; Largest admitted identifier and time, written out so that the fixture does not trust the module for it.
+(def- top () -> i64 4503599627370495)
+
+;; Integers around the lower and upper ends of the identifier and time ranges.
+(def- ends () -> (list i64) (list -1 0 1 2 4503599627370494 4503599627370495 4503599627370496))
+
+;; Print a row of f over the integers in ends.
+(def- end-row ((name str) (f (fn (i64) i64))) -> any !io (o/row name nil (o/pick (ends) f)))
+
+;; Print a row of f over each integer from lo to hi, under a grid label.
+(def- span-row ((name str) (ixs (list i64)) (lo i64) (hi i64) (f (fn (i64) i64))) -> any !io (o/row name ixs (o/span lo hi f)))
+
+;; Limits and state codes in module order.
+(def- constant-rows () -> any !io
+  (progn
+    (o/row "limits" nil (list (ui/SSM-MAX-ID) (ui/SSM-NONCE-MIN-LEN) (ui/SSM-EXPOSURE-DELAY-MS) (ui/SSM-WATCHDOG-GAP-MS)))
+    (o/row "locks" nil (list (ui/SSM-LOCK-UNLOCKED) (ui/SSM-LOCK-LOCKED) (ui/SSM-LOCK-LOCKING) (ui/SSM-LOCK-UNLOCKING)))
+    (o/row "handoffs" nil (list (ui/SSM-HANDOFF-NONE) (ui/SSM-HANDOFF-LOCK) (ui/SSM-HANDOFF-NEUTRAL)))
+    (o/row "ops" nil (list (ui/SSM-OP-VISIBILITY) (ui/SSM-OP-PRESENT) (ui/SSM-OP-SAK) (ui/SSM-OP-INPUT) (ui/SSM-OP-AUTHORITY)))))
+
+;; Identifier, time, flag, digit and handle checks.
+(def- scalar-rows () -> any !io
+  (progn
+    (end-row "id-ends" ui/os-ui-ssm-id-ok)
+    (end-row "time-ends" ui/os-ui-ssm-ts-ok)
+    (span-row "flag" nil -3 4 ui/os-ui-ssm-flag-p)
+    (o/each -1 16 (lambda ((k i64)) -> any (span-row "hex-digit" (list k) (fx* k 16) (fx+ (fx* k 16) 15) ui/os-ui-ssm-hex-lower-p)))
+    (end-row "handle-ends" ui/os-ui-ssm-host-handle-ok)
+    (span-row "handle" nil -3 12 ui/os-ui-ssm-host-handle-ok)))
+
+;; Nonce lengths at both limits, then the two content flags.
+(def- nonce-rows () -> any !io
+  (progn
+    (o/row "nonce-length" nil
+      (o/pick (list -1 0 1 63 64 65 524287 524288 524289) (lambda ((n i64)) -> i64 (ui/os-ui-ssm-boot-nonce-ok n 1 1))))
+    (o/each -1 2 (lambda ((hex i64)) -> any
+      (span-row "nonce-flags" (list hex) -1 2 (lambda ((two i64)) -> i64 (ui/os-ui-ssm-boot-nonce-ok 64 hex two)))))))
+
+;; Boot gate over its flags, with a lower, equal and higher boot number.
+(def- boot-grid () -> any !io
+  (o/each -1 2 (lambda ((already i64)) -> any
+    (o/each -1 2 (lambda ((nonce i64)) -> any
+      (o/each 6 8 (lambda ((id i64)) -> any
+        (o/row "boot" (list already nonce id)
+          (o/grid -1 2 -1 2 (lambda ((tok i64) (live i64)) -> i64 (ui/os-ui-ssm-boot-ok already id 7 50 40 nonce tok live)))))))))))
+
+;; Boot gate at the ends of each number, for a first boot and for later boots in both modes.
+(def- boot-limits () -> any !io
+  (o/each 0 1 (lambda ((already i64)) -> any
+    (o/each 0 1 (lambda ((live i64)) -> any
+      (let ((ixs (list already live)))
+        (progn
+          (span-row "boot-clock" ixs 38 42 (lambda ((now i64)) -> i64 (ui/os-ui-ssm-boot-ok already 8 7 now 40 1 1 live)))
+          (o/row "boot-id" ixs (o/pick (ends) (lambda ((n i64)) -> i64 (ui/os-ui-ssm-boot-ok already n 1 50 40 1 1 live))))
+          (o/row "boot-last-id" ixs (o/pick (ends) (lambda ((n i64)) -> i64 (ui/os-ui-ssm-boot-ok already (top) n 50 40 1 1 live))))
+          (o/row "boot-now" ixs (o/pick (ends) (lambda ((n i64)) -> i64 (ui/os-ui-ssm-boot-ok already 8 7 n 0 1 1 live))))
+          (o/row "boot-last-now" ixs (o/pick (ends) (lambda ((n i64)) -> i64 (ui/os-ui-ssm-boot-ok already 8 7 (top) n 1 1 live)))))))))))
+
+;; What a boot keeps: the read-only mode, the pending handoff and the device indicators.
+(def- latch-rows () -> any !io
+  (progn
+    (o/each -1 2 (lambda ((already i64)) -> any
+      (o/each -1 2 (lambda ((prev i64)) -> any
+        (progn
+          (span-row "read-only" (list already prev) -1 2 (lambda ((req i64)) -> i64 (ui/os-ui-ssm-next-framed-ro already prev req)))
+          (span-row "indicator" (list already prev) -1 2 (lambda ((now i64)) -> i64 (ui/os-ui-ssm-boot-preserve-ind already prev now))))))))
+    (span-row "first-handoff" nil -1 3 ui/os-ui-ssm-boot-next-handoff)))
+
+;; Clock updates by token, by order and at the ends of each time.
+(def- clock-rows () -> any !io
+  (progn
+    (o/each -1 2 (lambda ((tok i64)) -> any
+      (progn
+        (span-row "clock" (list tok) 38 42 (lambda ((now i64)) -> i64 (ui/os-ui-ssm-clock-ok tok 40 now 5)))
+        (span-row "clock-next" (list tok) 38 42 (lambda ((now i64)) -> i64 (ui/os-ui-ssm-clock-next-now tok 40 now))))))
+    (end-row "clock-current" (lambda ((n i64)) -> i64 (ui/os-ui-ssm-clock-ok 1 n (top) 5)))
+    (end-row "clock-request" (lambda ((n i64)) -> i64 (ui/os-ui-ssm-clock-ok 1 0 n 5)))
+    (end-row "clock-wall" (lambda ((n i64)) -> i64 (ui/os-ui-ssm-clock-ok 1 40 40 n)))
+    (end-row "clock-next-current" (lambda ((n i64)) -> i64 (ui/os-ui-ssm-clock-next-now 1 n (top))))
+    (end-row "clock-next-request" (lambda ((n i64)) -> i64 (ui/os-ui-ssm-clock-next-now 1 0 n)))))
+
+;; Fence, live session, unlock and host operation gates.
+(def- fence-rows () -> any !io
+  (o/each -1 2 (lambda ((framed i64)) -> any
+    (progn
+      (span-row "host-op" (list framed) -1 7 (lambda ((op i64)) -> i64 (ui/os-ui-ssm-host-op-allowed framed op)))
+      (o/each -1 2 (lambda ((quar i64)) -> any
+        (progn
+          (span-row "fenced" (list framed quar) -1 5 (lambda ((lock i64)) -> i64 (ui/os-ui-ssm-fenced-p framed lock quar)))
+          (o/row "live" (list framed quar)
+            (o/grid -1 2 -1 5 (lambda ((pending i64) (lock i64)) -> i64 (ui/os-ui-ssm-unlocked-live-p framed lock quar pending))))
+          (o/row "unlock" (list framed quar)
+            (o/grid -1 2 -1 5 (lambda ((ready i64) (lock i64)) -> i64 (ui/os-ui-ssm-unlock-begin-ok framed quar lock ready)))))))))))
+
+;; Presentation reports against the pending numbers, then the handoff that they complete.
+(def- present-rows () -> any !io
+  (progn
+    (o/each -1 2 (lambda ((seen i64)) -> any
+      (o/each 6 8 (lambda ((sub i64)) -> any
+        (span-row "present" (list seen sub) 8 10 (lambda ((gen i64)) -> i64 (ui/os-ui-ssm-present-match-p seen sub 7 gen 9)))))))
+    (end-row "present-submission" (lambda ((n i64)) -> i64 (ui/os-ui-ssm-present-match-p 1 n n 9 9)))
+    (end-row "present-generation" (lambda ((n i64)) -> i64 (ui/os-ui-ssm-present-match-p 1 7 7 n n)))
+    (o/each 0 1 (lambda ((seen i64)) -> any
+      (o/each -1 3 (lambda ((class i64)) -> any
+        (span-row "latch" (list seen class) -1 3
+          (lambda ((pending i64)) -> i64 (ui/os-ui-ssm-handoff-latch-kind seen 7 7 9 9 class pending)))))))
+    (o/each -1 5 (lambda ((state i64)) -> any
+      (progn
+        (span-row "next-lock" (list state) -1 3 (lambda ((kind i64)) -> i64 (ui/os-ui-ssm-handoff-next-lock state kind)))
+        (span-row "next-pending" (list state) -1 3 (lambda ((kind i64)) -> i64 (ui/os-ui-ssm-handoff-next-pending state kind)))
+        (span-row "recompose" (list state) -1 2 (lambda ((req i64)) -> i64 (ui/os-ui-ssm-recompose-lock-handoff-ok state req))))))))
+
+;; Overlay actions by flags, by idle and exposure time, by generation and view, and at the ends of each number.
+(def- overlay-rows () -> any !io
+  (progn
+    (o/each -1 2 (lambda ((active i64)) -> any
+      (span-row "overlay" (list active) -1 2
+        (lambda ((cancel i64)) -> i64 (ui/os-ui-ssm-overlay-action-ok active cancel 2000 1900 1000 5 5 3 3)))))
+    (span-row "overlay-idle" nil 998 1002 (lambda ((gap i64)) -> i64 (ui/os-ui-ssm-overlay-action-ok 1 0 5000 (fx- 5000 gap) 1000 5 5 3 3)))
+    (span-row "overlay-exposed" nil 398 402 (lambda ((ms i64)) -> i64 (ui/os-ui-ssm-overlay-action-ok 1 0 5000 4900 (fx- 5000 ms) 5 5 3 3)))
+    (span-row "overlay-alive" nil -2 2 (lambda ((gap i64)) -> i64 (ui/os-ui-ssm-overlay-action-ok 1 0 5000 (fx- 5000 gap) 1000 5 5 3 3)))
+    (span-row "overlay-generation" nil 4 6 (lambda ((gen i64)) -> i64 (ui/os-ui-ssm-overlay-action-ok 1 0 2000 1900 1000 gen 5 3 3)))
+    (span-row "overlay-view" nil 2 4 (lambda ((view i64)) -> i64 (ui/os-ui-ssm-overlay-action-ok 1 0 2000 1900 1000 5 5 view 3)))
+    (end-row "overlay-now-ends" (lambda ((n i64)) -> i64 (ui/os-ui-ssm-overlay-action-ok 1 0 n n (fx- n 400) 5 5 3 3)))
+    (end-row "overlay-cancel-ends" (lambda ((n i64)) -> i64 (ui/os-ui-ssm-overlay-action-ok 1 1 n 0 0 0 0 0 0)))
+    (o/row "overlay-alive-ends" nil
+      (o/pick (list -1 0 1 2) (lambda ((n i64)) -> i64 (ui/os-ui-ssm-overlay-action-ok 1 0 900 n 100 5 5 3 3))))
+    (o/row "overlay-shown-ends" nil
+      (o/pick (list -1 0 1 2) (lambda ((n i64)) -> i64 (ui/os-ui-ssm-overlay-action-ok 1 0 900 800 n 5 5 3 3))))
+    (end-row "overlay-generation-ends" (lambda ((n i64)) -> i64 (ui/os-ui-ssm-overlay-action-ok 1 0 2000 1900 1000 n n 3 3)))
+    (end-row "overlay-view-ends" (lambda ((n i64)) -> i64 (ui/os-ui-ssm-overlay-action-ok 1 0 2000 1900 1000 5 5 n n)))))
+
+;; Teardown after the attention key, for each state before it.
+(def- teardown-rows () -> any !io
+  (o/each -1 6 (lambda ((prev i64)) -> any
+    (progn
+      (span-row "barrier" (list prev) -1 5 (lambda ((now i64)) -> i64 (ui/os-ui-ssm-sak-barrier-needed prev now)))
+      (span-row "teardown" (list prev) -1 2 (lambda ((framed i64)) -> i64 (ui/os-ui-ssm-sak-next-lock prev framed)))))))
+
+;; Print each family in module order and an explicit last line.
+(def xa-cli-main () -> i64 !io
+  (progn (constant-rows) (scalar-rows) (nonce-rows) (boot-grid) (boot-limits) (latch-rows) (clock-rows) (fence-rows)
+         (present-rows) (overlay-rows) (teardown-rows) (print "complete") 0))

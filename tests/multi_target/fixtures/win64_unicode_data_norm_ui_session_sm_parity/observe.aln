@@ -1,0 +1,32 @@
+(module observe
+  (export tag row text-row each span grid pick)
+
+  ;; Join a row name and its indices so that each grid cell has its own label.
+  (def tag ((name str) (ixs (list i64))) -> str
+    (if (null ixs) name (tag (cat name ":" (str (car ixs))) (cdr ixs))))
+
+  ;; Render the values of one row in evaluation order.
+  (def- joined ((xs (list i64)) (acc (list str))) -> str
+    (if (null xs) (string-join (reverse acc) ",") (joined (cdr xs) (cons (str (car xs)) acc))))
+
+  ;; Print one labelled row of integers.
+  (def row ((name str) (ixs (list i64)) (xs (list i64))) -> any !io (print (cat (tag name ixs) "=" (joined xs nil))))
+
+  ;; Print one labelled row of text.
+  (def text-row ((name str) (ixs (list i64)) (text str)) -> any !io (print (cat (tag name ixs) "=" text)))
+
+  ;; Call an emitter once for each integer from lo to hi, both included.
+  (def each ((lo i64) (hi i64) (f (fn (i64) any !io))) -> any !io
+    (if (fx> lo hi) nil (progn (funcall f lo) (each (fx+ lo 1) hi f))))
+
+  ;; Results of f for each integer from lo to hi, both included.
+  (def span ((lo i64) (hi i64) (f (fn (i64) i64))) -> (list i64)
+    (if (fx> lo hi) nil (cons (funcall f lo) (span (fx+ lo 1) hi f))))
+
+  ;; Results of f for each pair of integers in two ranges, both ends included. The second integer changes faster.
+  (def grid ((lo i64) (hi i64) (lo2 i64) (hi2 i64) (f (fn (i64 i64) i64))) -> (list i64)
+    (if (fx> lo hi) nil (append (span lo2 hi2 (lambda ((b i64)) -> i64 (funcall f lo b))) (grid (fx+ lo 1) hi lo2 hi2 f))))
+
+  ;; Results of f for each listed integer.
+  (def pick ((xs (list i64)) (f (fn (i64) i64))) -> (list i64)
+    (if (null xs) nil (cons (funcall f (car xs)) (pick (cdr xs) f)))))
