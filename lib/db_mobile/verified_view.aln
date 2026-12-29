@@ -183,7 +183,7 @@
   ;; and sp. Verification only ever adds bits to a copy, so an unchanged bitmap means a clean read (0 alloc).
   (def- commit-bm ((vcache VerifiedCache) (raw ext-bytes) (sp LazySpec) (bm0 u8-vec) (bm u8-vec))
       -> (values VerifiedCache bool)
-    (if (or (eq bm bm0) (equal bm bm0))
+    (if (eq bm bm0)
       (values vcache nil)
       (match vcache
         ((PrivCache _ coid cgen cents)
@@ -216,16 +216,15 @@
   ;; Eagerly verify a full ADMS v1 or v2 segment against exp-kind and optional exp-crc (>= 0), minting an eager view.
   (def- open-eager-impl ((raw ext-bytes) (check-crc bool) (exp-crc i64) (exp-kind i64))
       -> (res/Result (pair sg/SegHeader VerifiedView) sg/SegErr)
-    (match (sg/adms-decode-ext raw)
+    (match (sg/adms-validate-ext raw)
       ((res/Err e) (res/Err e))
-      ((res/Ok seg)
-       (let* ((hdr (sg/segmentext-header seg))
-              (n (ext-bytes-len raw))
-              (trailer (ext-bytes-u32-at raw (fx- n (sg/ADMS-TRAILER-BYTES)))))
-         (cond
-           ((not (fx= (sg/segheader-kind hdr) exp-kind)) (res/Err (sg/SegBadHeader)))
-           ((and check-crc (not (fx= trailer exp-crc))) (res/Err (sg/SegBadCrc)))
-           (t (res/Ok (cons hdr (PrivView vv-brand-fn raw (sg/segheader-payload-len hdr) nil)))))))))
+      ((res/Ok hdr)
+       (cond
+         ((not (fx= (sg/segheader-kind hdr) exp-kind)) (res/Err (sg/SegBadHeader)))
+         ((and check-crc
+               (not (fx= (ext-bytes-u32-at raw (fx- (ext-bytes-len raw) (sg/ADMS-TRAILER-BYTES))) exp-crc)))
+          (res/Err (sg/SegBadCrc)))
+         (t (res/Ok (cons hdr (PrivView vv-brand-fn raw (sg/segheader-payload-len hdr) nil))))))))
 
   ;; Verify full ADMS v1/v2 segment against expected manifest CRC and kind, minting an eager VerifiedView.
   (def vv-open-eager ((raw ext-bytes) (exp-crc i64) (exp-kind i64))
@@ -462,7 +461,7 @@
       (if exact?
         (values -1 t bm)
         (sess-neighbors raw plen bcrcs pk-off nr lo target nil lo lo-pk hi hi-pk bm))
-      (let* ((mid (fx+ lo (fx/ (fx- (if exact? (fx- hi 1) hi) lo) 2)))
+      (let* ((mid (fx+ lo (fxshr (fx- (if exact? (fx- hi 1) hi) lo) 1)))
              (off (fx+ pk-off (fx* mid 8)))
              (b0 (fxshr off 16)))
         (bind (mpk bm1)
@@ -476,18 +475,18 @@
              (sess-neighbors raw plen bcrcs pk-off nr mid mpk t lo lo-pk hi hi-pk bm1))
             (t (sess-bsearch raw plen bcrcs pk-off nr target exact? lo mid lo-pk mpk bm1)))))))
 
-  ;; Unified zero-alloc eager exact (`exact?=t`) or lower-bound (`exact?=nil`) search of [lo, hi).
+  ;; Eager search of [lo, hi): bias 1 selects the lower midpoint for exact search, 0 keeps the upper midpoint.
   ;; Returns >= 0 on hit/lower-bound, -1 on exact miss, or -2 on non-i61 corruption (single i64 return: zero _rmv!).
-  (def- eager-bsearch ((raw ext-bytes) (base-off i64) (target i64) (lo i64) (hi i64) (exact? bool)) -> i64
+  (def- eager-bsearch ((raw ext-bytes) (base-off i64) (target i64) (lo i64) (hi i64) (bias i64)) -> i64
     (if (fx>= lo hi)
-      (if exact? -1 lo)
-      (let* ((mid (fx+ lo (fx/ (fx- (if exact? (fx- hi 1) hi) lo) 2)))
+      (if (fx= bias 1) -1 lo)
+      (let* ((mid (fxshr (fx- (fx+ lo hi) bias) 1))
              (mpk (raw-i61-at raw (fx+ base-off (fx* mid 8)))))
         (cond
           ((null mpk) -2)
-          ((fx< mpk target) (eager-bsearch raw base-off target (fx+ mid 1) hi exact?))
-          ((and exact? (fx= mpk target)) mid)
-          (t (eager-bsearch raw base-off target lo mid exact?))))))
+          ((fx< mpk target) (eager-bsearch raw base-off target (fx+ mid 1) hi bias))
+          ((and (fx= mpk target) (fx= bias 1)) mid)
+          (t (eager-bsearch raw base-off target lo mid bias))))))
 
   ;; Shared brand-checked exact (exact?=t) or lower-bound (exact?=nil) PK binary search over VerifiedView.
   (def- vv-bsearch-i61-core ((vv VerifiedView) (vcache VerifiedCache) (pk-off i64) (nrows i64) (target i64)
@@ -500,7 +499,7 @@
           (values -1 nil vcache nil nil))
          ((fx= nrows 0) (values (if exact? -1 0) t vcache nil nil))
          ((null sp)
-          (let ((idx (eager-bsearch raw (fx+ (sg/ADMS-HEADER-BYTES) pk-off) target 0 nrows exact?)))
+          (let ((idx (eager-bsearch raw (fx+ (sg/ADMS-HEADER-BYTES) pk-off) target 0 nrows (if exact? 1 0))))
             (if (fx= idx -2) (values -1 nil vcache nil nil) (values idx t vcache nil nil))))
          (t
           (let ((bm (lazy-bm raw sp vcache)))
@@ -555,7 +554,7 @@
           (values -1 0 0 nil vcache nil nil))
          ((fx= nrows 0) (values -1 0 0 t vcache nil nil))
          ((null sp)
-          (let ((idx (eager-bsearch raw (fx+ (sg/ADMS-HEADER-BYTES) pk-off) target 0 nrows t)))
+          (let ((idx (eager-bsearch raw (fx+ (sg/ADMS-HEADER-BYTES) pk-off) target 0 nrows 1)))
             (if (fx< idx 0)
               (values -1 0 0 (fx= idx -1) vcache nil nil)
               (let* ((op (fx+ (sg/ADMS-HEADER-BYTES) (fx+ offs-off (fx* idx 4))))
