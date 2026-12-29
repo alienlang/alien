@@ -1,0 +1,89 @@
+;;; Tables of limits and edges, shared by the tests of the checked formats in the directory above. An import is searched
+;;; for from the directory of the test, so each directory with such tests has this file, always the same.
+
+(module checked_tables.rows
+  (export wrong-row wrong-bytes wrong-buffer wrong-check all-texts from bytes-of around behind shifted rep same-bytes?
+          same-vec? slots? yes)
+
+  ;; The rule and the wrong answer of every row that f gets wrong, or "". A row holds rule, bytes and answer. f gets a
+  ;; buffer and the offset at which the bytes start. It is asked twice: with the bytes alone, and with ten other bytes
+  ;; in front of them. A table without rows is an error, here and below: it would test nothing.
+  (def wrong-row ((rows (list (tuple str (list i64) i64))) (f (fn (u8-vec i64) i64))) -> str
+    (if (null rows) (no-rows) (wrong-rows rows f nil)))
+  (def- wrong-rows ((rows (list (tuple str (list i64) i64))) (f (fn (u8-vec i64) i64)) (acc (list str))) -> str
+    (if (null rows) (joined acc)
+      (let ((r (car rows)))
+        (wrong-rows (cdr rows) f (cons (wrong-bytes (at r 0) (bytes-of (at r 1)) (at r 2) f) acc)))))
+
+  ;; The same for one row whose bytes are a buffer already, for large ones.
+  (def wrong-bytes ((rule str) (b u8-vec) (want i64) (f (fn (u8-vec i64) i64))) -> str
+    (let ((alone (row-text rule (f b 0) want "")))
+      (if (equal alone "") (row-text rule (f (shifted 10 b) 10) want " at offset 10") alone)))
+
+  ;; The same for a function that takes a whole buffer and no offset.
+  (def wrong-buffer ((rows (list (tuple str (list i64) i64))) (f (fn (u8-vec) i64))) -> str
+    (if (null rows) (no-rows) (wrong-buffers rows f nil)))
+  (def- wrong-buffers ((rows (list (tuple str (list i64) i64))) (f (fn (u8-vec) i64)) (acc (list str))) -> str
+    (if (null rows) (joined acc)
+      (let ((r (car rows)))
+        (wrong-buffers (cdr rows) f (cons (row-text (at r 0) (f (bytes-of (at r 1))) (at r 2) "") acc)))))
+
+  ;; What is wrong with the answer got, or "".
+  (def- row-text ((rule str) (got i64) (want i64) (where str)) -> str
+    (if (fx= got want) "" (cat rule ": got " (str got) ", want " (str want) where "; ")))
+
+  ;; The rule of every check that fails, or "".
+  (def wrong-check ((rows (list (pair str bool)))) -> str (if (null rows) (no-rows) (wrong-checks rows nil)))
+  (def- wrong-checks ((rows (list (pair str bool))) (acc (list str))) -> str
+    (if (null rows) (joined acc)
+      (wrong-checks (cdr rows) (if (cdr (car rows)) acc (cons (cat (car (car rows)) "; ") acc)))))
+
+  ;; All texts in one.
+  (def all-texts ((xs (list str))) -> str (if (null xs) (no-rows) (string-join xs "")))
+
+  (def- joined ((acc (list str))) -> str (string-join (reverse acc) ""))
+  (def- no-rows () -> str "a table without rows; ")
+
+  ;; A position counted from start. An error, below 0, stays as it is. A position in front of start is wrong for every
+  ;; row. Counted from start it would look like an error that a row may want, so it becomes a number below every error.
+  (def from ((start i64) (answer i64)) -> i64
+    (cond ((fx< answer 0) answer)
+          ((fx< answer start) (fx- -1000000 answer))
+          (t (fx- answer start))))
+
+  ;; Yes and no as numbers, for the tables.
+  (def yes ((b bool)) -> i64 (if b 1 0))
+
+  ;; The bytes of a list, and the same behind n bytes of 170.
+  (def bytes-of ((xs (list i64))) -> u8-vec (fill-bytes (u8-vec-make (length xs) 0) xs 0))
+  (def behind ((n i64) (xs (list i64))) -> u8-vec (fill-bytes (u8-vec-make (fx+ n (length xs)) 170) xs n))
+  (def- fill-bytes ((out !u8-vec) (xs (list i64)) (i i64)) -> !u8-vec
+    (if (null xs) out (fill-bytes (u8-vec-set out i (car xs)) (cdr xs) (fx+ i 1))))
+
+  ;; The bytes of head, then n times the byte b, then the bytes of tail, without a list of n bytes.
+  (def around ((head (list i64)) (b i64) (n i64) (tail (list i64))) -> u8-vec
+    (let ((h (length head)))
+      (fill-bytes (fill-bytes (u8-vec-make (fx+ (fx+ h n) (length tail)) b) head 0) tail (fx+ h n))))
+
+  ;; The bytes of b behind n bytes of 170.
+  (def shifted ((n i64) (b u8-vec)) -> u8-vec (copy-bytes (u8-vec-make (fx+ n (u8-vec-len b)) 170) n b 0))
+  (def- copy-bytes ((out !u8-vec) (n i64) (b u8-vec) (i i64)) -> !u8-vec
+    (if (fx>= i (u8-vec-len b)) out (copy-bytes (u8-vec-set out (fx+ n i) (u8-vec-ref b i)) n b (fx+ i 1))))
+
+  ;; n times the byte b before tail.
+  (def rep ((b i64) (n i64) (tail (list i64))) -> (list i64)
+    (if (fx<= n 0) tail (rep b (fx- n 1) (cons b tail))))
+
+  ;; True when buf holds exactly the bytes of want from i on.
+  (def same-bytes? ((buf u8-vec) (want (list i64)) (i i64)) -> bool
+    (if (null want) (fx= i (u8-vec-len buf))
+      (and (fx< i (u8-vec-len buf)) (fx= (u8-vec-ref buf i) (car want)) (same-bytes? buf (cdr want) (fx+ i 1)))))
+
+  ;; True when a and b hold the same bytes.
+  (def same-vec? ((a u8-vec) (b u8-vec)) -> bool (and (fx= (u8-vec-len a) (u8-vec-len b)) (same-from? a b 0)))
+  (def- same-from? ((a u8-vec) (b u8-vec) (i i64)) -> bool
+    (or (fx>= i (u8-vec-len a)) (and (fx= (u8-vec-ref a i) (u8-vec-ref b i)) (same-from? a b (fx+ i 1)))))
+
+  ;; True when every slot of m from i on is x.
+  (def slots? ((m &i64-vec) (i i64) (x i64)) -> bool
+    (or (fx>= i (i64-vec-len m)) (and (fx= (i64-vec-ref m i) x) (slots? m (fx+ i 1) x)))))

@@ -7,6 +7,7 @@
 ;;; (https://github.com/anthropics/rattle, Anthropic PBC, Apache-2.0).
 
 (import tar_checked :as tar)
+(import checked_tables.rows :only (wrong-row wrong-bytes wrong-check all-texts bytes-of shifted rep slots?))
 
 (def- put-str-loop ((b !u8-vec) (o i64) (s str) (i i64)) -> !u8-vec
   (if (fx>= i (len s)) b (put-str-loop (u8-vec-set b (fx+ o i) (byte s i)) o s (fx+ i 1))))
@@ -338,6 +339,411 @@
 (def- hdr-text ((b u8-vec) (o i64) (s str)) -> !u8-vec
   (rechk (put-str-loop (zero-span (clone b) o 32) o s 0) 0))
 
+;; Limits and edges. The answers come from POSIX ustar and pax and, where a row says so, from the module's own rules in the
+;; header of tar_checked.aln. The flags for links and pax headers are set.
+
+;; Hard links.
+(def- edge-links () -> str
+  (wrong-archive
+    (list
+      (vec "the module takes a hard link and does not look for its target, which is missing here"
+        (append (list 97)
+          (rep 0 99
+            (append (list 48 48 48 48 54 52 52 0 48 48 48 48 48 48 48 0 48 48 48 48 48 48 48 0)
+              (rep 48 11
+                (append (list 0)
+                  (rep 48 11
+                    (append (list 0 48 48 54 50 52 49 0 32 49 98)
+                      (rep 0 99 (append (list 117 115 116 97 114 0 48 48) (rep 0 1271 nil))))))))))
+        1536)
+      (vec "the module refuses a hard link with only the sticky bit"
+        (append (list 97)
+          (rep 0 99
+            (append (list 48 48 48 49 48 48 48 0 48 48 48 48 48 48 48 0 48 48 48 48 48 48 48 0)
+              (rep 48 11
+                (append (list 0)
+                  (rep 48 11
+                    (append (list 0 48 48 54 50 50 52 0 32 49 98)
+                      (rep 0 99 (append (list 117 115 116 97 114 0 48 48) (rep 0 1271 nil))))))))))
+        -13)
+      (vec "a hard link with all permissions, again without its target"
+        (append (list 97)
+          (rep 0 99
+            (append (list 48 48 48 48 55 55 55 0 48 48 48 48 48 48 48 0 48 48 48 48 48 48 48 0)
+              (rep 48 11
+                (append (list 0)
+                  (rep 48 11
+                    (append (list 0 48 48 54 50 53 48 0 32 49 98)
+                      (rep 0 99 (append (list 117 115 116 97 114 0 48 48) (rep 0 1271 nil))))))))))
+        1536)
+      (vec "the module refuses a hard link with the setgid bit"
+        (append (list 97)
+          (rep 0 99
+            (append (list 48 48 48 50 54 52 52 0 48 48 48 48 48 48 48 0 48 48 48 48 48 48 48 0)
+              (rep 48 11
+                (append (list 0)
+                  (rep 48 11
+                    (append (list 0 48 48 54 50 52 51 0 32 49 98)
+                      (rep 0 99 (append (list 117 115 116 97 114 0 48 48) (rep 0 1271 nil))))))))))
+        -13)
+      (vec "the module refuses a hard link with the sticky bit"
+        (append (list 97)
+          (rep 0 99
+            (append (list 48 48 48 49 54 52 52 0 48 48 48 48 48 48 48 0 48 48 48 48 48 48 48 0)
+              (rep 48 11
+                (append (list 0)
+                  (rep 48 11
+                    (append (list 0 48 48 54 50 52 50 0 32 49 98)
+                      (rep 0 99 (append (list 117 115 116 97 114 0 48 48) (rep 0 1271 nil))))))))))
+        -13)
+      (vec "a file that is cut off"
+        (append (list 97)
+          (rep 0 99
+            (append
+              (list 48 48 48 48 54 52 52 0 48 48 48 48 48 48 48 0 48 48 48 48 48 48 48 0 48 48 48 48 48 48 48 49 49
+                    51 48 0)
+              (rep 48 11
+                (append (list 0 48 48 54 49 48 51 0 32 48)
+                  (rep 0 100 (append (list 117 115 116 97 114 0 48 48) (rep 0 759 nil))))))))
+        -2))))
+
+;; Permissions of pax headers.
+(def- edge-pax-permissions () -> str
+  (wrong-archive
+    (list
+      (vec "a pax header with a path"
+        (append (list 112)
+          (rep 0 99
+            (append (list 48 48 48 48 54 52 52 0 48 48 48 48 48 48 48 0 48 48 48 48 48 48 48 0)
+              (rep 48 9
+                (append (list 49 49 0)
+                  (rep 48 11
+                    (append (list 0 48 48 54 50 50 55 0 32 120)
+                      (rep 0 100
+                        (append (list 117 115 116 97 114 0 48 48)
+                          (rep 0 247
+                            (append (list 57 32 112 97 116 104 61 98 10)
+                              (rep 0 503
+                                (append (list 97)
+                                  (rep 0 99
+                                    (append
+                                      (list 48 48 48 48 54 52 52 0 48 48 48 48 48 48 48 0 48 48 48 48 48 48 48 0)
+                                      (rep 48 11
+                                        (append (list 0)
+                                          (rep 48 11
+                                            (append (list 0 48 48 54 48 55 54 0 32 48)
+                                              (rep 0 100
+                                                (append (list 117 115 116 97 114 0 48 48)
+                                                  (rep 0 1271 nil))))))))))))))))))))))
+        2560)
+      (vec "the module refuses a pax header with only the sticky bit"
+        (append (list 112)
+          (rep 0 99
+            (append (list 48 48 48 49 48 48 48 0 48 48 48 48 48 48 48 0 48 48 48 48 48 48 48 0)
+              (rep 48 9
+                (append (list 49 49 0)
+                  (rep 48 11
+                    (append (list 0 48 48 54 50 49 50 0 32 120)
+                      (rep 0 100
+                        (append (list 117 115 116 97 114 0 48 48)
+                          (rep 0 247
+                            (append (list 57 32 112 97 116 104 61 98 10)
+                              (rep 0 503
+                                (append (list 97)
+                                  (rep 0 99
+                                    (append
+                                      (list 48 48 48 48 54 52 52 0 48 48 48 48 48 48 48 0 48 48 48 48 48 48 48 0)
+                                      (rep 48 11
+                                        (append (list 0)
+                                          (rep 48 11
+                                            (append (list 0 48 48 54 48 55 54 0 32 48)
+                                              (rep 0 100
+                                                (append (list 117 115 116 97 114 0 48 48)
+                                                  (rep 0 1271 nil))))))))))))))))))))))
+        -13)
+      (vec "a pax header with all permissions"
+        (append (list 112)
+          (rep 0 99
+            (append (list 48 48 48 48 55 55 55 0 48 48 48 48 48 48 48 0 48 48 48 48 48 48 48 0)
+              (rep 48 9
+                (append (list 49 49 0)
+                  (rep 48 11
+                    (append (list 0 48 48 54 50 51 54 0 32 120)
+                      (rep 0 100
+                        (append (list 117 115 116 97 114 0 48 48)
+                          (rep 0 247
+                            (append (list 57 32 112 97 116 104 61 98 10)
+                              (rep 0 503
+                                (append (list 97)
+                                  (rep 0 99
+                                    (append
+                                      (list 48 48 48 48 54 52 52 0 48 48 48 48 48 48 48 0 48 48 48 48 48 48 48 0)
+                                      (rep 48 11
+                                        (append (list 0)
+                                          (rep 48 11
+                                            (append (list 0 48 48 54 48 55 54 0 32 48)
+                                              (rep 0 100
+                                                (append (list 117 115 116 97 114 0 48 48)
+                                                  (rep 0 1271 nil))))))))))))))))))))))
+        2560)
+      (vec "the module refuses a pax header with the sticky bit"
+        (append (list 112)
+          (rep 0 99
+            (append (list 48 48 48 49 54 52 52 0 48 48 48 48 48 48 48 0 48 48 48 48 48 48 48 0)
+              (rep 48 9
+                (append (list 49 49 0)
+                  (rep 48 11
+                    (append (list 0 48 48 54 50 51 48 0 32 120)
+                      (rep 0 100
+                        (append (list 117 115 116 97 114 0 48 48)
+                          (rep 0 247
+                            (append (list 57 32 112 97 116 104 61 98 10)
+                              (rep 0 503
+                                (append (list 97)
+                                  (rep 0 99
+                                    (append
+                                      (list 48 48 48 48 54 52 52 0 48 48 48 48 48 48 48 0 48 48 48 48 48 48 48 0)
+                                      (rep 48 11
+                                        (append (list 0)
+                                          (rep 48 11
+                                            (append (list 0 48 48 54 48 55 54 0 32 48)
+                                              (rep 0 100
+                                                (append (list 117 115 116 97 114 0 48 48)
+                                                  (rep 0 1271 nil))))))))))))))))))))))
+        -13))))
+
+;; Pax records.
+(def- edge-pax-records () -> str
+  (wrong-archive
+    (list
+      (vec "a pax size of 0"
+        (append (list 112)
+          (rep 0 99
+            (append (list 48 48 48 48 54 52 52 0 48 48 48 48 48 48 48 0 48 48 48 48 48 48 48 0)
+              (rep 48 9
+                (append (list 49 49 0)
+                  (rep 48 11
+                    (append (list 0 48 48 54 50 50 55 0 32 120)
+                      (rep 0 100
+                        (append (list 117 115 116 97 114 0 48 48)
+                          (rep 0 247
+                            (append (list 57 32 115 105 122 101 61 48 10)
+                              (rep 0 503
+                                (append (list 97)
+                                  (rep 0 99
+                                    (append
+                                      (list 48 48 48 48 54 52 52 0 48 48 48 48 48 48 48 0 48 48 48 48 48 48 48 0)
+                                      (rep 48 11
+                                        (append (list 0)
+                                          (rep 48 11
+                                            (append (list 0 48 48 54 48 55 54 0 32 48)
+                                              (rep 0 100
+                                                (append (list 117 115 116 97 114 0 48 48)
+                                                  (rep 0 1271 nil))))))))))))))))))))))
+        2560)
+      (vec "a pax size that is no number"
+        (append (list 112)
+          (rep 0 99
+            (append (list 48 48 48 48 54 52 52 0 48 48 48 48 48 48 48 0 48 48 48 48 48 48 48 0)
+              (rep 48 9
+                (append (list 49 49 0)
+                  (rep 48 11
+                    (append (list 0 48 48 54 50 50 55 0 32 120)
+                      (rep 0 100
+                        (append (list 117 115 116 97 114 0 48 48)
+                          (rep 0 247
+                            (append (list 57 32 115 105 122 101 61 120 10)
+                              (rep 0 503
+                                (append (list 97)
+                                  (rep 0 99
+                                    (append
+                                      (list 48 48 48 48 54 52 52 0 48 48 48 48 48 48 48 0 48 48 48 48 48 48 48 0)
+                                      (rep 48 11
+                                        (append (list 0)
+                                          (rep 48 11
+                                            (append (list 0 48 48 54 48 55 54 0 32 48)
+                                              (rep 0 100
+                                                (append (list 117 115 116 97 114 0 48 48)
+                                                  (rep 0 1271 nil))))))))))))))))))))))
+        -9)
+      (vec "the module refuses a pax path that leaves the archive"
+        (append (list 112)
+          (rep 0 99
+            (append (list 48 48 48 48 54 52 52 0 48 48 48 48 48 48 48 0 48 48 48 48 48 48 48 0)
+              (rep 48 9
+                (append (list 49 53 0)
+                  (rep 48 11
+                    (append (list 0 48 48 54 50 51 51 0 32 120)
+                      (rep 0 100
+                        (append (list 117 115 116 97 114 0 48 48)
+                          (rep 0 247
+                            (append (list 49 51 32 112 97 116 104 61 46 46 47 98 10)
+                              (rep 0 499
+                                (append (list 97)
+                                  (rep 0 99
+                                    (append
+                                      (list 48 48 48 48 54 52 52 0 48 48 48 48 48 48 48 0 48 48 48 48 48 48 48 0)
+                                      (rep 48 11
+                                        (append (list 0)
+                                          (rep 48 11
+                                            (append (list 0 48 48 54 48 55 54 0 32 48)
+                                              (rep 0 100
+                                                (append (list 117 115 116 97 114 0 48 48)
+                                                  (rep 0 1271 nil))))))))))))))))))))))
+        -9)
+      (vec "the module refuses a bad pax path before it sees a wrong checksum"
+        (append (list 112)
+          (rep 0 99
+            (append (list 48 48 48 48 54 52 52 0 48 48 48 48 48 48 48 0 48 48 48 48 48 48 48 0)
+              (rep 48 9
+                (append (list 49 53 0)
+                  (rep 48 11
+                    (append (list 0 48 48 54 50 51 51 0 32 120)
+                      (rep 0 100
+                        (append (list 117 115 116 97 114 0 48 48)
+                          (rep 0 247
+                            (append (list 49 51 32 112 97 116 104 61 46 46 47 98 10)
+                              (rep 0 499
+                                (append (list 98)
+                                  (rep 0 99
+                                    (append
+                                      (list 48 48 48 48 54 52 52 0 48 48 48 48 48 48 48 0 48 48 48 48 48 48 48 0)
+                                      (rep 48 11
+                                        (append (list 0)
+                                          (rep 48 11
+                                            (append (list 0 48 48 54 48 55 54 0 32 48)
+                                              (rep 0 100
+                                                (append (list 117 115 116 97 114 0 48 48)
+                                                  (rep 0 1271 nil))))))))))))))))))))))
+        -9)
+      (vec "the module refuses a pax size that ustar cannot hold, before it sees a wrong checksum"
+        (append (list 112)
+          (rep 0 99
+            (append (list 48 48 48 48 54 52 52 0 48 48 48 48 48 48 48 0 48 48 48 48 48 48 48 0)
+              (rep 48 9
+                (append (list 50 51 0)
+                  (rep 48 11
+                    (append (list 0 48 48 54 50 51 50 0 32 120)
+                      (rep 0 100
+                        (append (list 117 115 116 97 114 0 48 48)
+                          (rep 0 247
+                            (append (list 49 57 32 115 105 122 101 61 56 53 56 57 57 51 52 53 57 50 10)
+                              (rep 0 493
+                                (append (list 98)
+                                  (rep 0 99
+                                    (append
+                                      (list 48 48 48 48 54 52 52 0 48 48 48 48 48 48 48 0 48 48 48 48 48 48 48 0)
+                                      (rep 48 11
+                                        (append (list 0)
+                                          (rep 48 11
+                                            (append (list 0 48 48 54 48 55 54 0 32 48)
+                                              (rep 0 100
+                                                (append (list 117 115 116 97 114 0 48 48)
+                                                  (rep 0 1271 nil))))))))))))))))))))))
+        -9))))
+
+;; Two files, each behind its own pax header.
+(def- edge-two-files-with-pax-headers () -> str
+  (let ((b (mk-pax-tar "9 path=b\n" "a" 48 "" 0 "")))
+    (wrong-bytes "every file may have its own pax header" (clone-loop b (clone (shifted 1536 b)) 0 1536) 4096
+      archive-end)))
+
+;; Two pax headers in a row.
+(def- edge-pax-headers-in-a-row () -> str
+  (wrong-archive
+    (list
+      (vec "the module refuses a pax header after a pax header"
+        (append (list 112)
+          (rep 0 99
+            (append (list 48 48 48 48 54 52 52 0 48 48 48 48 48 48 48 0 48 48 48 48 48 48 48 0)
+              (rep 48 9
+                (append (list 49 49 0)
+                  (rep 48 11
+                    (append (list 0 48 48 54 50 50 55 0 32 120)
+                      (rep 0 100
+                        (append (list 117 115 116 97 114 0 48 48)
+                          (rep 0 247
+                            (append (list 57 32 112 97 116 104 61 98 10)
+                              (rep 0 503
+                                (append (list 112)
+                                  (rep 0 99
+                                    (append
+                                      (list 48 48 48 48 54 52 52 0 48 48 48 48 48 48 48 0 48 48 48 48 48 48 48 0)
+                                      (rep 48 9
+                                        (append (list 49 49 0)
+                                          (rep 48 11
+                                            (append (list 0 48 48 54 50 50 55 0 32 120)
+                                              (rep 0 100
+                                                (append (list 117 115 116 97 114 0 48 48)
+                                                  (rep 0 247
+                                                    (append (list 57 32 112 97 116 104 61 98 10)
+                                                      (rep 0 503
+                                                        (append (list 97)
+                                                          (rep 0 99
+                                                            (append
+                                                              (list 48 48 48 48 54 52 52 0 48 48 48 48 48 48 48 0 48
+                                                                    48 48 48 48 48 48 0)
+                                                              (rep 48 11
+                                                                (append (list 0)
+                                                                  (rep 48 11
+                                                                    (append (list 0 48 48 54 48 55 54 0 32 48)
+                                                                      (rep 0 100
+                                                                        (append (list 117 115 116 97 114 0 48 48)
+                                                                          (rep 0 1271
+                                                                            nil))))))))))))))))))))))))))))))))))
+        -9))))
+
+;; Archives, with the flags for links and pax headers.
+(def- wrong-archive ((rows (list (tuple str (list i64) i64)))) -> str
+  (wrong-row rows archive-end))
+(def- archive-end ((b u8-vec) (s i64)) -> i64 (tar/tar-validate b s (u8-vec-len b) 3 64 1048576 1048576))
+
+;; The remaining edges, one check each.
+(def- edge-checks () -> str
+  (wrong-check
+    (list
+      (cons "a span ends inside the buffer" (fx= (tar/tar-validate (bytes-of nil) 1 1 0 64 1024 1024) -1))
+      (cons "a header takes 512 bytes"
+        (let ((e (u8s "")))
+          (and (fx= (tar/tar-encode-hdr-check (u8s "a") 0 1 e 0 0 e 0 0 420 0 0 0 0 48 512 0) 512)
+               (fx= (tar/tar-encode-hdr-check (u8s "a") 0 1 e 0 0 e 0 0 420 0 0 0 0 48 512 1) -14))))
+      (cons "the module refuses a pax path of a file that ends in a slash, but not of a directory"
+        (and (fx= (val (mk-pax-tar "11 path=a/\n" "f" 48 "" 0 "") 2) -9)
+             (fx= (val (mk-pax-tar "11 path=a/\n" "f" 53 "" 0 "") 2) 2560)))
+      (cons "the module refuses a bad pax path that ends in a slash before it sees a wrong checksum"
+        (and (fx= (val (u8-vec-set (clone (mk-pax-tar "12 path=../\n" "d" 53 "" 0 "")) 1024 101) 2) -9)
+             (fx= (val (u8-vec-set (clone (mk-pax-tar "11 path=a/\n" "d" 53 "" 0 "")) 1024 101) 2) -4)))
+      (cons "the module calls data of a directory a bad path"
+        (let ((b (mk-pax-tar "9 path=a\n" "d" 48 "" 1 "x")))
+          (fx= (val (rechk (u8-vec-set (clone b) 1180 53) 1024) 2) -7)))
+      (cons "an error clears every entry"
+        (let (((m !i64-vec) (tar/tar-parse-into (bytes-of nil) 0 0 16 3 1024 1024 (i64-vec-make 26 7))))
+          (slots? m 0 -1))))))
+
+;; Offsets above 0 in functions that no table asks.
+(def- edge-offsets () -> str
+  (wrong-check
+    (list
+      (cons "an archive starts at its offset"
+        (let* ((b (shifted 10 (mk-file-tar "a.txt" "" 420 "z")))
+               ((m !i64-vec) (tar/tar-parse-into b 10 2058 0 1 1024 1024 (i64-vec-make 14 7)))
+               ((e !i64-vec) (tar/tar-index-entries-into b 10 2058 0 1 1024 1024 (tar/tar-entries-new 1))))
+          (and (tar/tar-valid? b 10 2058 0 1 1024 1024) (fx= (tar/tar-meta-rc m) 2048) (fx= (i64-vec-ref m 8) 10)
+               (fx= (i64-vec-ref m 9) 522) (fx= (i64-vec-ref e 0) 10) (fx= (i64-vec-ref e 1) 522))))
+      (cons "name, prefix and link are read at their offsets"
+        (let ((a (u8s "/a")) (p (u8s "//p")) (b (u8s "///b")))
+          (and (fx= (tar/tar-encode-hdr-check a 1 1 p 2 1 b 3 1 420 0 0 0 0 50 512 0) 512)
+               (u8-eq? (tar/tar-encode-hdr-into a 1 1 p 2 1 b 3 1 420 0 0 0 0 50 (u8-vec-make 512 170) 0)
+                 (tar/tar-encode-hdr-into (u8s "a") 0 1 (u8s "p") 0 1 (u8s "b") 0 1 420 0 0 0 0 50
+                   (u8-vec-make 512 170) 0)))))
+      (cons "the end of an archive has to fit behind the offset"
+        (and (fx= (tar/tar-encode-eof-check 1034 10) 1024) (fx< (tar/tar-encode-eof-check 1033 10) 0))))))
+
+;; The first wrong edge, or "".
+(def- wrong-edge () -> str
+  (all-texts (list (edge-links) (edge-pax-permissions) (edge-pax-records) (edge-two-files-with-pax-headers)
+                   (edge-pax-headers-in-a-row) (edge-checks) (edge-offsets))))
+
 ;; Test Windows device names in member names, ustar prefixes, PAX records, link targets and the encoder, with near misses.
 (def- test-windows-devices () -> bool
   (let* ((eb (u8-vec-make 0 0)) (ok (mk-file-tar "a.txt" "pkg" 420 "hi"))
@@ -394,4 +800,5 @@
     ((not (test-errors-8-to-14)) (error "tar_checked_test: errors -8..-14 failed"))
     ((not (test-index-and-reuse)) (error "tar_checked_test: index/reuse failed"))
     ((not (test-windows-devices)) (error "tar_checked_test: Windows device names failed"))
+    ((not (equal (wrong-edge) "")) (error (cat "tar_checked_test: " (wrong-edge))))
     (t "TAR_CHECKED_OK ALL_TESTS_PASSED")))

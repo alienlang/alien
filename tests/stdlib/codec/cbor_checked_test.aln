@@ -7,6 +7,7 @@
 (import result :as res)
 (import cbor_checked :as cc)
 (import data.cbor :as cb)
+(import checked_tables.rows :only (wrong-row wrong-check all-texts from bytes-of behind same-bytes?))
 
 (def- hex-nib ((c i64)) -> i64
   (cond ((and (fx>= c 48) (fx<= c 57)) (fx- c 48))
@@ -303,6 +304,77 @@
 (def- copy-pat ((out !u8-vec) (wp i64) (pat u8-vec) (i i64) (n i64)) -> !u8-vec
   (if (fx>= i n) out (copy-pat (u8-vec-set out (fx+ wp i) (u8-vec-ref pat i)) wp pat (fx+ i 1) n)))
 
+;; Limits and edges. The answers come from RFC 8949 and, where a row says so, from the module's own rules.
+
+;; n maps, each with the keys 1.0 and 2.0, one inside the other under the key 1.0.
+(def- nested-maps ((n i64) (inner (list i64))) -> (list i64)
+  (if (fx<= n 0) inner (nested-maps (fx- n 1) (append (list 162 249 60 0) (append inner (list 249 64 0 0))))))
+
+;; Item heads: -3 is a reserved value, -4 a misplaced 31.
+(def- edge-item-heads () -> str
+  (wrong-row
+    (list
+      (vec "30 is a reserved length" (list 126) -3)
+      (vec "an integer has no indefinite length" (list 31) -4)
+      (vec "a negative integer has no indefinite length" (list 63) -4)
+      (vec "a tag has no indefinite length" (list 223) -4)
+      (vec "bytes may have an indefinite length" (list 95) 1)
+      (vec "ff is a break" (list 255) 1)
+      (vec "text may have an indefinite length" (list 127) 1))
+    (lambda ((b u8-vec) (s i64)) -> i64 (from s (cc/cborheadres-next (cc/cbor-decode-head b s (u8-vec-len b) nil))))))
+
+;; The remaining edges, one check each.
+(def- edge-checks () -> str
+  (wrong-check
+    (list
+      (cons "24 takes a second byte" (and (fx= (cc/cbor-head-size-u64 23) 1) (fx= (cc/cbor-head-size-u64 24) 2)))
+      (cons "text outside the buffer is not valid"
+        (and (not (cc/cbor-utf8-valid? (bytes-of nil) 5 0)) (not (cc/cbor-utf8-valid? (bytes-of (list 65)) -1 1))
+             (cc/cbor-utf8-valid? (bytes-of nil) 0 0)))
+      (cons "the module gives 0 as the value of a reserved length"
+        (let ((r (cc/cbor-decode-head (bytes-of (list 126)) 0 1 nil)))
+          (and (fx= (cc/cborheadres-hi r) 0) (fx= (cc/cborheadres-lo r) 0))))
+      (cons "ranges that start at the first byte"
+        (let ((up (bytes-of (list 1 2)))
+              (down (bytes-of (list 2 1))))
+          (and (cc/cbor-bytes-lt? up 0 1 1 2) (cc/cbor-bytes-lt? down 1 2 0 1))))
+      (cons "no range starts before the buffer"
+        (let ((up (bytes-of (list 1 2))))
+          (and (not (cc/cbor-bytes-lt? up -1 1 1 2)) (not (cc/cbor-bytes-lt? up 0 0 -1 1)))))
+      (cons "nothing outside the buffer is less" (not (cc/cbor-bytes-lt? (bytes-of nil) 0 256 4 254)))
+      (cons "the module says that a map is cut off before it looks at the budget"
+        (fx= (cc/cbor-validate (bytes-of (list 162 0 0)) 0 3 8 1 nil t) -1))
+      (cons "sixty nested maps with float keys stay within the module's work limit"
+        (let ((b (bytes-of (nested-maps 60 (list 0)))))
+          (fx= (cc/cbor-validate b 0 (u8-vec-len b) 128 4096 t t) (u8-vec-len b)))))))
+
+;; Offsets above 0 in functions that no table asks.
+(def- edge-offsets () -> str
+  (wrong-check
+    (list
+      (cons "an item starts at its offset"
+        (let ((b (behind 10 (list 1))))
+          (and (cc/cbor-valid? b 10 1 8 10 t) (res/ok-p (cc/cbor-validate-checked b 10 1 8 10 t t)))))
+      (cons "bytes and text are read at their offset"
+        (let ((src (bytes-of (list 9 9 97 98))))
+          (and (same-bytes? (cc/cbor-encode-bytes (u8-vec-make 3 170) 0 src 2 2) (list 66 97 98) 0)
+               (same-bytes? (cc/cbor-encode-text (u8-vec-make 3 170) 0 src 2 2) (list 98 97 98) 0)
+               (match (cc/cbor-encode-text-checked (u8-vec-make 4 170) 1 src 2 2)
+                 ((res/Ok p) (and (fx= (cdr p) 4) (same-bytes? (car p) (list 170 98 97 98) 0)))
+                 ((res/Err _) nil)))))
+      (cons "heads are written at their offset"
+        (and (same-bytes? (cc/cbor-encode-map-hdr (u8-vec-make 2 170) 1 3) (list 170 163) 0)
+             (match (cc/cbor-encode-head-checked (u8-vec-make 2 170) 1 0 0 5)
+                 ((res/Ok p) (and (fx= (cdr p) 2) (same-bytes? (car p) (list 170 5) 0)))
+                 ((res/Err _) nil))
+             (match (cc/cbor-encode-simple-checked (u8-vec-make 2 170) 1 20)
+                 ((res/Ok p) (and (fx= (cdr p) 2) (same-bytes? (car p) (list 170 244) 0)))
+                 ((res/Err _) nil)))))))
+
+;; The first wrong edge, or "".
+(def- wrong-edge () -> str
+  (all-texts (list (edge-item-heads) (edge-checks) (edge-offsets))))
+
 ;; Wave 2 hostile-input CVE suite: all-MT non-minimal heads, IEEE-754 subnormal narrowing,
 ;; 64-bit OOM bombs, split-UTF8 indef chunks, >=256B fast-entry parity, and 450+ deterministic mutations.
 (def- test-hostile-cve-and-mutations () -> bool
@@ -358,8 +430,11 @@
       (diff-lcg-loop 400 1337 nondet-opts 0 0))))
 
 (def main () -> str
-  (if (and (test-rfc8949-appendix-a) (test-nondet-and-negatives) (test-budgets-and-prefix)
-           (test-encoders-and-reuse-stack) (test-sz-stack-and-scaling)
-           (test-hostile-cve-and-mutations))
-    "CBOR_CHECKED_OK rfc8949+det+diff ALL_TESTS_PASSED"
-    "CBOR_CHECKED_FAIL"))
+  (cond
+    ((not (equal (wrong-edge) ""))
+     (error (cat "cbor_checked_test: " (wrong-edge))))
+    ((and (test-rfc8949-appendix-a) (test-nondet-and-negatives) (test-budgets-and-prefix)
+          (test-encoders-and-reuse-stack) (test-sz-stack-and-scaling)
+          (test-hostile-cve-and-mutations))
+     "CBOR_CHECKED_OK rfc8949+det+diff ALL_TESTS_PASSED")
+    (t "CBOR_CHECKED_FAIL")))

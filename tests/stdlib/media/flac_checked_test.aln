@@ -9,6 +9,119 @@
 (import flac_checked_mods.crc_and_errors :only (test-crc-flags-and-errors-1-to-6))
 (import flac_checked_mods.metadata_and_frames :only (test-metadata-blocks-7-8-9-11 test-first-frame-header-10))
 (import flac_checked_mods.encoder :only (test-encoder-canary-and-interop spin-zero-alloc))
+(import checked_tables.rows :only (wrong-row wrong-check all-texts from bytes-of behind rep same-bytes? slots?))
+
+;; Limits and edges. The answers come from RFC 9639 and, where a row says so, from the module's own rules. The limits are
+;; arguments. The module reads the metadata and the header of the first frame, so the streams here end after that header.
+
+;; A track of a cue sheet at sample 0, with n index points, numbered from 0 or 1 (RFC 9639, 8.7.1). Here n is 0 or 1.
+(def- cue-track ((number i64) (n i64)) -> (list i64)
+  (rep 0 8 (cons number (rep 0 26 (cons n (if (fx= n 0) nil (rep 0 8 (list 1 0 0 0))))))))
+
+;; Streams, with limits of 44100 Hz, 256 samples a block, 1000 samples and 1000 picture bytes. The pictures have an
+;; empty media type, which the module takes: their rows test the lengths in the block only.
+(def- edge-streams-with-limits-of-44100-hz-256-samples-a-block-1000-samples-and-1000-picture-bytes () -> str
+  (wrong-row
+    (list
+      (vec "a stream at every limit"
+        (append (list 102 76 97 67 128 0 0 34 1 0 1 0 0 0 0 0 0 0 10 196 64 240 0 0 3 232)
+          (rep 0 16 (list 255 248 128 0 0 129)))
+        48)
+      (vec "one hertz more"
+        (append (list 102 76 97 67 128 0 0 34 1 0 1 0 0 0 0 0 0 0 10 196 80 240)
+          (rep 0 20 (list 255 248 128 0 0 129)))
+        -4)
+      (vec "a block of 257 samples"
+        (append (list 102 76 97 67 128 0 0 34 1 0 1 1 0 0 0 0 0 0 10 196 64 240)
+          (rep 0 20 (list 255 248 128 0 0 129)))
+        -4)
+      (vec "1001 samples"
+        (append (list 102 76 97 67 128 0 0 34 1 0 1 0 0 0 0 0 0 0 10 196 64 240 0 0 3 233)
+          (rep 0 16 (list 255 248 128 0 0 129)))
+        -4)
+      (vec "the lengths of a picture with 1000 bytes of data"
+        (append (list 102 76 97 67 0 0 0 34 1 0 1 0 0 0 0 0 0 0 10 196 64 240)
+          (rep 0 20
+            (append (list 134 0 4 8) (rep 0 30 (append (list 3 232) (rep 0 1000 (list 255 248 128 0 0 129)))))))
+        1084)
+      (vec "the lengths of a picture without data"
+        (append (list 102 76 97 67 0 0 0 34 1 0 1 0 0 0 0 0 0 0 10 196 64 240)
+          (rep 0 20 (append (list 134 0 0 32) (rep 0 32 (list 255 248 128 0 0 129)))))
+        84)
+      (vec "a cue sheet with two tracks and a lead-out track"
+        (append (list 102 76 97 67 0 0 0 34 1 0 1 0 0 0 0 0 0 0 10 196 64 240)
+          (rep 0 20
+            (append (list 133 0 2 16)
+              (rep 0 395
+                (append (list 3)
+                  (append (cue-track 1 1) (append (cue-track 2 1) (append (cue-track 255 0) (list 255 248 128 0 0 129)))))))))
+        580)
+      (vec "picture data of 1001 bytes is over the limit"
+        (append (list 102 76 97 67 0 0 0 34 1 0 1 0 0 0 0 0 0 0 10 196 64 240)
+          (rep 0 20
+            (append (list 134 0 4 9) (rep 0 30 (append (list 3 233) (rep 0 1001 (list 255 248 128 0 0 129)))))))
+        -9)
+      (vec "a picture whose description is cut off"
+        (append (list 102 76 97 67 0 0 0 34 1 0 1 0 0 0 0 0 0 0 10 196 64 240)
+          (rep 0 20
+            (append (list 134 0 0 36) (rep 0 11 (append (list 100) (rep 0 24 (list 255 248 128 0 0 129)))))))
+        -9)
+      (vec "a cue sheet with only a lead-out track, which has no index"
+        (append (list 102 76 97 67 0 0 0 34 1 0 1 0 0 0 0 0 0 0 10 196 64 240)
+          (rep 0 20
+            (append (list 133 0 1 176) (rep 0 395 (append (list 1) (append (cue-track 255 0) (list 255 248 128 0 0 129)))))))
+        484)
+      (vec "a cue sheet with one track and a lead-out track"
+        (append (list 102 76 97 67 0 0 0 34 1 0 1 0 0 0 0 0 0 0 10 196 64 240)
+          (rep 0 20
+            (append (list 133 0 1 224)
+              (rep 0 395 (append (list 2) (append (cue-track 1 1) (append (cue-track 255 0) (list 255 248 128 0 0 129))))))))
+        532)
+      (vec "a cue sheet that is cut off before the index of its track"
+        (append (list 102 76 97 67 0 0 0 34 1 0 1 0 0 0 0 0 0 0 10 196 64 240)
+          (rep 0 20
+            (append (list 133 0 1 176) (rep 0 395 (append (list 1) (rep 0 8 (cons 1 (rep 0 26 (list 1 255 248 128 0 0 129)))))))))
+        -11)
+      (vec "a frame with variable block size"
+        (append (list 102 76 97 67 128 0 0 34 1 0 1 0 0 0 0 0 0 0 10 196 64 240)
+          (rep 0 20 (list 255 249 128 0 0 151)))
+        48)
+      (vec "the last bit of the 15-bit sync code is 0"
+        (append (list 102 76 97 67 128 0 0 34 1 0 1 0 0 0 0 0 0 0 10 196 64 240)
+          (rep 0 20 (list 255 250 128 0 0 173)))
+        -10))
+    (lambda ((b u8-vec) (s i64)) -> i64 (from s (flc/flac-validate b s (u8-vec-len b) 0 16 44100 8 256 1000 64 1000)))))
+
+;; The remaining edges, one check each.
+(def- edge-checks () -> str
+  (wrong-check
+    (list
+      (cons "a new result buffer is cleared"
+        (let (((m !i64-vec) (flc/flac-meta-new))) (and (fx= (i64-vec-len m) 10) (slots? m 0 -1))))
+      (cons "a short result buffer has no result"
+        (let (((m !i64-vec) (i64-vec-make 9 7))) (fx= (flc/flac-meta-rc m) -1)))
+      (cons "three bytes are no fLaC marker"
+        (let ((b (bytes-of (list 102 76 97 67))))
+          (and (flc/flac-has-magic? b 0 4) (not (flc/flac-has-magic? b 0 3)))))
+      (cons "bad arguments are not valid"
+        (not (flc/flac-valid? (bytes-of nil) 32 0 0 16 44100 8 256 1000 64 1000)))
+      (cons "a negative position writes nothing"
+        (same-bytes? (flc/flac-encode-silent-into 44100 2 16 256 (u8-vec-make 64 170) -1) (rep 170 64 nil) 0)))))
+
+;; Offsets above 0 in functions that no table asks.
+(def- edge-offsets () -> str
+  (wrong-check
+    (list
+      (cons "a stream starts at its offset"
+        (flc/flac-valid?
+          (behind 10 (append (list 102 76 97 67 128 0 0 34 1 0 1 0 0 0 0 0 0 0 10 196 64 240) (rep 0 20 (list 255 248 128 0 0 129)))) 10 58 0 16 44100 8 256 1000 64
+          1000)))))
+
+;; The first wrong edge, or "".
+(def- wrong-edge () -> str
+  (all-texts
+    (list (edge-streams-with-limits-of-44100-hz-256-samples-a-block-1000-samples-and-1000-picture-bytes)
+          (edge-checks) (edge-offsets))))
 
 ;; Zero-alloc GC-stats probe entrypoint (`n` iterations of FLAC encode + validate reuse).
 (def gc-probe ((n i64)) -> i64
@@ -24,4 +137,5 @@
     ((not (test-first-frame-header-10)) (error "flac_checked_test: first frame header -10 failed"))
     ((not (test-encoder-canary-and-interop)) (error "flac_checked_test: encoder / canary / interop failed"))
     ((not (fx= (gc-probe 500) 25000)) (error "flac_checked_test: zero-alloc spin failed"))
+    ((not (equal (wrong-edge) "")) (error (cat "flac_checked_test: " (wrong-edge))))
     (t "FLAC_CHECKED_OK ALL_TESTS_PASSED")))
