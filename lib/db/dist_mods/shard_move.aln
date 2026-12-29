@@ -5,10 +5,10 @@
 ;;; db.acr_dist_alnr_node plans its writes with it, and db.acr_dist_alnr asks it what an answer allows.
 
 (module db.shard_move
-  (export MoveJob make-movejob movejob-id movejob-src movejob-dst movejob-lo movejob-hi movejob-with-id move-job-bytes move-job-at
+  (export MoveJob make-movejob movejob-id movejob-src movejob-dst movejob-lo movejob-hi movejob-with-id move-job-bytes move-job-at move-abort-bytes move-abort-proved-p
     ShardMove make-shardmove shardmove-id shardmove-role shardmove-lo shardmove-hi shardmove-peer
     MOVE-SOURCE MOVE-DEST MOVE-LEGACY
-    MOVE-USED move-new-id move-id-p move-open move-decision move-open-row move-decision-row move-is-p move-rest move-union
+    MOVE-USED MOVE-FROZEN move-new-id move-id-p move-open move-decision move-open-row move-decision-row move-is-p move-rest move-union
     move-settle-next)
 
   (import result :as res)
@@ -35,6 +35,8 @@
   (def move-id-p ((id i64)) -> bool (and (fx>= id 1) (fx<= id (move-id-max))))
   ;; Answer to a request to abort a move whose id another move has here: nothing of it is here, and nothing can come any more.
   (def MOVE-USED () -> i64 5)
+  ;; Answer of a source that is frozen for a move to a request to abort it that brings no proof.
+  (def MOVE-FROZEN () -> i64 7)
   ;; Move id of a session: 32 mixed bits of seed, then 23 bits of the clock. Two of a million moves share one with a chance of 1
   ;; in 70,000. Then a shard refuses the second, and its coordinator takes another id.
   (def move-new-id ((seed str) (ns i64)) -> i64
@@ -63,6 +65,12 @@
   (def move-job-at ((b str) (off i64)) -> MoveJob
     (let ((j (make-movejob (rd b off) (rd b (fx+ off 24)) (rd b (fx+ off 32)) (rd b (fx+ off 8)) (rd b (fx+ off 16)))))
       (if (and (move-id-p (movejob-id j)) (not (fx= (movejob-src j) (movejob-dst j)))) j (error "shard move: bad move"))))
+
+  ;; Body of a request to abort move j. A frozen source thaws only with proved: a majority of the destination has recorded the abort,
+  ;; or that another move has the id, so no commit of j exists or can come. That the sender never sent MIG_COMMIT is no proof:
+  ;; another coordinator can have the same move, and a message can arrive late.
+  (def move-abort-bytes ((j MoveJob) (proved bool)) -> str (cat (move-job-bytes j) (bytes-byte (if proved 1 0))))
+  (def move-abort-proved-p ((b str)) -> bool (and (fx= (len b) 41) (fx= (byte b 40) 1)))
 
   ;; Integer column 1 of a row.
   (def- num-at ((r dbt/DbRow)) -> i64 (match (vec-get-or (dbt/dbrow-vals r) 1 (dbt/DbNull)) ((dbt/DbInt n) n) (_ -1)))
@@ -99,10 +107,8 @@
   (def move-union ((olo i64) (ohi i64) (lo i64) (hi i64)) -> (pair i64 i64)
     (if (fx> olo ohi) (cons lo hi) (cons (if (fx< lo olo) lo olo) (if (fx> hi ohi) hi ohi))))
 
-  ;; What a coordinator may do after the destination answered its request to abort: 0 thaw the source, 1 finish the move
-  ;; once the destination confirmed the commit, 2 thaw the source, and the destination has nothing to forget: the id belongs to
-  ;; another move there (MOVE-USED, or committed although this coordinator never sent MIG_COMMIT), -1 leave the source frozen. No
-  ;; answer is never taken for "not committed": without a recorded abort (0) the source is thawed only if this coordinator
-  ;; never sent MIG_COMMIT (sent nil).
-  (def move-settle-next ((status i64) (sent bool)) -> i64
-    (cond ((fx= status 0) 0) ((fx= status (MOVE-USED)) 2) ((fx= status 3) (if sent 1 2)) (sent -1) (t 0))))
+  ;; What the answer of the destination to a request to abort says: 0 aborted, 2 its id belongs to another move there (MOVE-USED),
+  ;; both held by a majority, and only these two prove that no commit exists or can come. 1 this very move has committed, whoever
+  ;; sent that; a majority has to confirm it. -1 nothing: no answer, or a refusal.
+  (def move-settle-next ((status i64)) -> i64
+    (cond ((fx= status 0) 0) ((fx= status (MOVE-USED)) 2) ((fx= status 3) 1) (t -1))))

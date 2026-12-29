@@ -57,6 +57,8 @@
 ;; Body of DROP, MIG_ABORT and MIG_CLOSE for the move of [lo, hi] from group a to group b, and for that of the moved part from 0 to 1.
 (def- job ((id i64) (lo i64) (hi i64) (a i64) (b i64)) -> str (mv/move-job-bytes (mv/make-movejob id a b lo hi)))
 (def- named ((id i64)) -> str (job id (MID) (dbt/DB-I61-MAX) 0 1))
+;; name in a MIG_ABORT that brings the proof a frozen source asks for.
+(def- proved ((name str)) -> str (cat name (bytes-byte 1)))
 ;; What a shard answers to MIG_ABORT when another move has the id there.
 (def- USED () -> str (cat (bytes-byte 0) (bytes-byte (mv/MOVE-USED))))
 ;; Body of FREEZE, and the head of IMPORT_PAGE.
@@ -107,8 +109,9 @@
 ;; dist-alnr-move-recover through a session of its own.
 (def- recover ((ports (list i64))) -> (tuple i64 i64 i64) (!io !actors)
   (let* ((s (da/dist-alnr-session ports nil 80)) (r (da/dist-alnr-move-recover s)) (_ (da/dist-alnr-close (car r)))) (cdr r)))
-(def- report ((ports (list i64))) -> (tuple i64 i64 (list str)) (!io !actors)
-  (let* ((s (da/dist-alnr-session ports nil 80)) (r (da/dist-alnr-move-report s)) (_ (da/dist-alnr-close (car r)))) (cdr r)))
+(def- report ((ports (list i64))) -> (tuple i64 i64 (list str)) (!io !actors) (report-by ports nil))
+(def- report-by ((ports (list i64)) (hash bool)) -> (tuple i64 i64 (list str)) (!io !actors)
+  (let* ((s (da/dist-alnr-session ports hash 80)) (r (da/dist-alnr-move-report s)) (_ (da/dist-alnr-close (car r)))) (cdr r)))
 ;; A public split of [MID, end] from group src into group dst: "ok" or its error.
 (def- split ((ports (list i64)) (src i64) (dst i64)) -> str (!io !actors)
   (let* ((s (da/dist-alnr-session ports nil 81)) (r (da/dist-alnr-split s src dst (MID))) (_ (da/dist-alnr-close (car r)))) (why (cdr r))))
@@ -124,10 +127,10 @@
 ;; First phase: rules without a process, so that a broken rule is named here and not by a move that fails later.
 (def- rules-phase () -> bool !io
   (let* ((pk (lambda ((id i64)) -> i64 (dbt/dbrow-pk (mv/move-decision-row (mv/make-movejob id 0 1 0 9) t)))) (top 36028797018963966))
-    (and (check "only a recorded abort, or a commit that was never sent, thaws the source, and only a move that was sent can have committed"
-           (and (fx= (mv/move-settle-next 0 t) 0) (fx= (mv/move-settle-next 0 nil) 0) (fx= (mv/move-settle-next 3 t) 1) (fx= (mv/move-settle-next 3 nil) 2)
-                (fx= (mv/move-settle-next 1 t) -1) (fx= (mv/move-settle-next 2 t) -1) (fx= (mv/move-settle-next 4 t) -1) (fx= (mv/move-settle-next 8 t) -1)
-                (fx= (mv/move-settle-next 254 t) -1) (fx= (mv/move-settle-next 255 t) -1) (fx= (mv/move-settle-next 255 nil) 0) (fx= (mv/move-settle-next (mv/MOVE-USED) t) 2) (fx= (mv/move-settle-next (mv/MOVE-USED) nil) 2)))
+    (and (check "only a recorded abort and a used id prove that no commit can come; committed is committed, whoever sent it; anything else says nothing"
+           (and (fx= (mv/move-settle-next 0) 0) (fx= (mv/move-settle-next (mv/MOVE-USED)) 2) (fx= (mv/move-settle-next 3) 1)
+                (fx= (mv/move-settle-next 1) -1) (fx= (mv/move-settle-next 2) -1) (fx= (mv/move-settle-next 4) -1) (fx= (mv/move-settle-next (mv/MOVE-FROZEN)) -1) (fx= (mv/move-settle-next 8) -1)
+                (fx= (mv/move-settle-next 254) -1) (fx= (mv/move-settle-next 255) -1)))
          (check "decision keys lie above every abort fence and leave room for a page cursor"
            (and (fx> (funcall pk 1) (fx+ (fx+ 36028797018963968 (fx* (dn/dan-txid-max) 30)) 29)) (fx< (funcall pk top) (dbt/DB-I61-MAX))
                 (mv/move-id-p 1) (mv/move-id-p top) (not (mv/move-id-p 0)) (not (mv/move-id-p (fx+ top 1))) (not (mv/move-id-p -1))
@@ -297,9 +300,12 @@
          (check "MIG_ABORT of the open move with another interval is refused, not recorded"
            (and (fx= (st-of src 55 (cat (dn/dan-i61 601) (dn/dan-i61 0) (dn/dan-i61 5))) 2) (fx= (st-of dst 55 (cat (dn/dan-i61 601) (dn/dan-i61 0) (dn/dan-i61 5))) 2)
                 (fx= (role-at src) 1) (fx= (role-at dst) 2)))
+         (check "a frozen source thaws only on proof"
+           (and (fx= (st-of src 55 (named 601)) (mv/MOVE-FROZEN)) (fx= (st-of src 55 (cat (named 601) (bytes-byte 0))) (mv/MOVE-FROZEN)) (fx= (st-of src 55 (cat (named 601) (bytes-byte 1) (bytes-byte 1))) (mv/MOVE-FROZEN))
+                (fx= (role-at src) 1) (fx= (get-at src (K)) 7) (fx= (put-at src (K) 5) 7)))
          (check "an aborted move stays aborted"
            (and (fx= (st-of dst 55 (named 601)) 0) (fx= (st-of dst 54 (deciding 601 1 10)) 1) (fx= (st-of dst 54 (deciding 601 -1 0)) 1)
-                (fx= (st-of dst 52 (cat (opened 601 0) (bytes-u32 0))) 1) (fx= (st-of src 55 (named 601)) 0) (fx= (st-of src 53 (opened 601 1)) 1)
+                (fx= (st-of dst 52 (cat (opened 601 0) (bytes-u32 0))) 1) (fx= (st-of src 55 (proved (named 601))) 0) (fx= (st-of src 55 (named 601)) 0) (fx= (st-of src 53 (opened 601 1)) 1)
                 (fx= (st-of src 50 (named 601)) 1) (fx= (st-of dst 55 (named 601)) 0) (fx= (get-at src (K)) 0) (fx= (val ps (K)) 10)))
          (check "an undecided move can't be closed; the aborted one can, and before that no other one begins"
            (and (fx= (st-of dst 74 (named 604)) 2) (fx= (st-of dst 52 (cat (opened 604 0) (bytes-u32 0))) 3) (fx= (role-at dst) 2) (fx= (st-of dst 74 (named 601)) 0) (fx= (st-of dst 74 (named 601)) 0) (fx= (role-at dst) 0))) (steps src dst 604 7 -1)
@@ -412,7 +418,7 @@
 (def- silent-phase ((exe str) (base str)) -> bool (!io !actors !try !exec)
   (let* ((one (must (da/dist-alnr-launch exe (cat base "/si") 1 1 1 0 nil 1048575))) (ps (da/dancluster-seeds one)) (_a (check "two shards answer: nothing is left" (is3 (recover ps) 0 0 0))) (o1 (car (da/dist-alnr-kill9 one 1 0))) (_b (check "a shard on the list that is down is left" (stuck (recover ps)))) (_c (da/dist-alnr-shutdown o1))
          (cl (must (da/dist-alnr-launch exe (cat base "/sj") 1 1 3 0 nil 1048575))) (qs (da/dancluster-seeds cl)) (c1 (car (da/dist-alnr-kill9 cl 0 2))) (_d (check "a dead replica of a group with a majority is not" (is3 (recover qs) 0 0 0)))
-         (c2 (car (da/dist-alnr-kill9 c1 0 1))) (p (port-of c2 0 0)) (_e (check "a primary without a majority answers no question about open moves, and is left" (and (fx= (put-at p (STAY) 1) 4) (fx= (st-of p 73 "") 4) (stuck (recover qs)))))
+         (c2 (car (da/dist-alnr-kill9 c1 0 1))) (p (port-of c2 0 0)) (_e (check "a primary without a majority answers no question about open moves, and is left" (and (fx= (st-of p 73 "") 4) (fx= (put-at p (STAY) 1) 4) (fx= (st-of p 73 "") 4) (stuck (recover qs)))))
          (c3 (car (da/dist-alnr-kill9 c2 1 0))) (r0 (must (da/dist-alnr-restart c3 (must-proc (da/dist-alnr-proc cl 0 1))))) (c4 (car (da/dist-alnr-kill9 r0 0 0))) (c5 (car (must (da/dist-alnr-promote c4 0)))) (c6 (must (da/dist-alnr-rejoin c5 (must-proc (da/dist-alnr-proc cl 0 2))))) (_j (attached c6 0 1)))
     (and (check "a group whose replicas answer but of which none leads is left" (stuck (recover (list (port-of c6 0 1) (port-of c6 0 2) (port-of c6 1 1) (port-of c6 1 2)))))
          (check "with a primary again nothing is" (let ((c7 (car (must (da/dist-alnr-promote c6 1))))) (is3 (recover (da/dancluster-seeds c7)) 0 0 0)))
@@ -485,14 +491,22 @@
 ;; Phase 6f: keys that no group of the list has, or that two have. mix: group 0 of a cluster that has all keys with group 1 of another one.
 (def- keys-phase ((exe str) (base str) (hash bool)) -> bool (!io !actors !try !exec)
   (let* ((cl (must (da/dist-alnr-launch exe (cat base (if hash "/kh" "/kr")) 3 1 1 0 hash 1048575))) (p (lambda ((g i64)) -> i64 (port-of cl g 0))) (h1 (some (da/dist-alnr-health (funcall p 1)))) (h2 (some (da/dist-alnr-health (funcall p 2))))
-         (all (report (da/dancluster-seeds cl))) (r0 (report (list (funcall p 1) (funcall p 2)))) (r1 (report (list (funcall p 2) (funcall p 0)))) (r2 (report (list (funcall p 0) (funcall p 1))))
-         (one (must (da/dist-alnr-launch exe (cat base (if hash "/lh" "/lr")) 1 0 1 0 hash 1048575))) (r3 (report (list (port-of one 0 0) (funcall p 1)))) (_o (da/dist-alnr-shutdown one)) (tag (if hash "by hash, " "")))
+         (all (report-by (da/dancluster-seeds cl) hash)) (r0 (report-by (list (funcall p 1) (funcall p 2)) hash)) (r1 (report-by (list (funcall p 2) (funcall p 0)) hash)) (r2 (report-by (list (funcall p 0) (funcall p 1)) hash))
+         (one (must (da/dist-alnr-launch exe (cat base (if hash "/lh" "/lr")) 1 0 1 0 hash 1048575))) (r3 (report-by (list (port-of one 0 0) (funcall p 1)) hash)) (_o (da/dist-alnr-shutdown one)) (tag (if hash "by hash, " "")))
     (and (check (cat tag "every group on the list: " (str all)) (says all nil))
          (check (cat tag "the first group is on no list: " (texts r0)) (says r0 (list (cat "keys 0 to " (str (fx- (da/danhealth-lo h1) 1)) ": no group that answered has them"))))
          (check (cat tag "one in the middle: " (texts r1)) (says r1 (list (cat "keys " (str (da/danhealth-lo h1)) " to " (str (da/danhealth-hi h1)) ": no group that answered has them"))))
          (check (cat tag "the last one: " (texts r2)) (says r2 (list (cat "keys from " (str (da/danhealth-lo h2)) " on: no group that answered has them"))))
          (check (cat tag "two groups have the same keys: " (texts r3)) (says r3 (list (cat "keys from " (str (da/danhealth-lo h1)) " on: group 1 and another one both have them"))))
          (check (cat tag "keys cluster clean shutdown") (fx= (da/dist-alnr-shutdown cl) 4)))))
+
+;; Two groups by range, of which the upper one begins where the hash space would end.
+(def- half-phase ((exe str) (base str)) -> bool (!io !actors !try !exec)
+  (let* ((cl (must (da/dist-alnr-launch exe (cat base "/ha") 2 1 1 0 nil 2147483647))) (h (some (da/dist-alnr-health (port-of cl 0 0)))) (r (report (list (port-of cl 0 0)))) (r2 (report (list (port-of cl 0 0) (port-of cl 1 0)))) (r3 (report-by (list (port-of cl 0 0) (port-of cl 1 0)) t)))
+    (and (check (cat "by range, the lower group ends at " (str (da/danhealth-hi h)) ", and the upper one is on no list: " (texts r))
+           (and (fx= (da/danhealth-hi h) (fx- (dn/dan-hash-max) 1)) (says r (list (cat "keys from " (str (dn/dan-hash-max)) " on: no group that answered has them"))) (says r2 nil)))
+         (check (cat "a session by hash gets no 0 from it: " (texts r3)) (says r3 (list "the session routes by hash, but the groups have ranges of keys")))
+         (check "half cluster clean shutdown" (fx= (da/dist-alnr-shutdown cl) 3)))))
 
 ;; Phase 6g: one id, two moves. Between other groups (a): both are settled. From one source to two destinations (b): the first has committed at
 ;; group 2, where 77 is acknowledged, and its coordinator is gone; the second one is refused and must not thaw the source.
@@ -517,15 +531,49 @@
 ;; Two copies from the shard at src (group 3) with one id, to groups 1 and 2: the second takes the tracker, so the first gets no delta, which
 ;; would lack what was written before. A copy can't begin twice, and the end of another move doesn't end it.
 (def- trackers ((src i64) (dst i64)) -> bool !io
-  (let* ((a (byte (page-to src 705 1 nil) 0)) (b (byte (page-to src 705 2 nil) 0)) (fz (ask src 53 (opened 705 1))) (d1 (byte (page-to src 705 1 t) 0)) (_u (st-of src 55 (job 705 (MID) (dbt/DB-I61-MAX) 3 1)))
+  (let* ((a (byte (page-to src 705 1 nil) 0)) (b (byte (page-to src 705 2 nil) 0)) (fz (ask src 53 (opened 705 1))) (d1 (byte (page-to src 705 1 t) 0)) (_u (st-of src 55 (proved (job 705 (MID) (dbt/DB-I61-MAX) 3 1))))
          (c (byte (page-to src 706 1 nil) 0)) (c2 (byte (page-to src 706 1 nil) 0)) (_v (st-of src 55 (job 706 (MID) (dbt/DB-I61-MAX) 3 1))) (self (st-of src 53 (opened 707 3))) (gone (st-of dst 55 (job 708 (MID) (dbt/DB-I61-MAX) 3 3)))
          (e (byte (page-to src 709 1 nil) 0)) (_w (st-of src 55 (job 709 (MID) (dbt/DB-I61-MAX) 3 2))) (_x (st-of src 55 (job 710 (MID) (dbt/DB-I61-MAX) 3 1))) (f (byte (page-to src 709 1 nil) 0)))
     (check (cat "one id, two copies: " (str (list a b (byte fz 0) d1 c c2 self gone e f))) (and (equal (list a b (byte fz 0) d1 c c2 self gone e f) (list 0 0 0 3 0 3 2 2 0 3)) (fx= (get-at src (K)) 0)))))
 
+(def- twin ((src i64) (dst i64) (id i64)) -> str (!io !actors) (move-as (list (aliased src id) (aliased dst id)) 0 1))
+;; Phase 6h: two coordinators make exactly the same move with the same id. The first is played by hand. The second fails, because the source is frozen or
+;; the copy has begun, and it has never sent MIG_COMMIT. That must not count as proof that nobody did. 1. Both sides answer: it undoes the move for both.
+;; 2. The destination doesn't answer it: the source stays frozen, and the first one still commits. 3. The first one commits while the second one
+;; is under way: the second one finishes the move.
+(def- same-phase ((exe str) (base str)) -> bool (!io !actors !try !exec)
+  (let* ((cl (must (da/dist-alnr-launch exe (cat base "/sm") 1 1 1 0 nil 1048575))) (src (port-of cl 0 0)) (dst (port-of cl 1 0)) (ps (list src dst)) (_a (put! ps (K) 10)) (ok? (lambda ((e str)) -> bool (if (equal e "ok") t (error e))))
+         (_s (steps src dst 712 4 -1)) (e1 (twin src dst 712)) (r1 (report ps))
+         (_1 (check (cat "the second one undoes the move for both: " e1) (and (equal e1 "page export failed: 3") (fx= (st-of dst 54 (deciding 712 1 10)) 1) (says r1 nil) (fx= (get-at src (K)) 0) (fx= (role-at dst) 0))))
+         (_t (steps src dst 713 4 -1)) (e2 (twin src (losing dst 55 nil) 713)) (g2 (get-at src (K))) (c2 (st-of dst 54 (deciding 713 1 10))) (p2 (put-at dst (K) 77)) (q2 (put-at src (K) 55)) (r2 (report ps))
+         (_2 (check (cat "the destination gives the second one no answer: " e2) (and (starts e2 "in doubt: page export failed: 3; run") (fx= g2 7) (fx= c2 0) (fx= p2 0) (fx= q2 7))))
+         (_3 (check (cat "and recovery finishes the move: " (str r2)) (and (fx= (at r2 0) 1) (says r2 nil) (fx= (get-at src (K)) 6) (fx= (val ps (K)) 77))))
+         (_b (funcall ok? (split ps 1 0))) (_u (st-of dst 52 (cat (opened 714 0) (bytes-u32 0)))) (_v (stage dst 714 0 (page src 714 nil)))
+         (e3 (twin (overtaken src dst 714) dst 714)) (q3 (put-at src (K) 55)) (r3 (report ps)))
+    (and (check (cat "the first one commits meanwhile, and the second one finishes the move: " e3) (and (equal e3 "another coordinator has made this move: page export failed: 3") (fx= q3 6) (fx= (val ps (K)) 78)))
+         (check (cat "nothing is left: " (str r3)) (and (fx= (at r3 0) 0) (fx= (at r3 1) 0) (says r3 nil) (equal (total ps) (cons 78 1))))
+         (check "same-move cluster clean shutdown" (fx= (da/dist-alnr-shutdown cl) 2)))))
+;; Port of a proxy to the source src. When the first page is asked for, the first coordinator of move id freezes, ships the delta, commits,
+;; and a client writes 78 at the destination; then the source gets the question.
+(def- overtaken ((src i64) (dst i64) (id i64)) -> i64 (!io !actors)
+  (let ((lp (net/acr-tcp-listen-opt 0))) (if (null lp) (error "listen") (let ((_ (spawn (lambda ((l i64) (a i64) (b i64) (x i64)) -> i64 (over-loop l a b x t)) (list (car lp) src dst id)))) (cdr lp)))))
+(def- over-loop ((l i64) (src i64) (dst i64) (id i64) (fresh bool)) -> i64 !io
+  (let ((c (net/acr-tcp-accept-opt l 5000)))
+    (if (null c) (progn (net/acr-tcp-close l) 0)
+      (let ((d (net/acr-tcp-connect-opt "127.0.0.1" src 2000))) (if (null d) (progn (net/acr-tcp-close c) (net/acr-tcp-close l) 1) (let ((f (over-relay c d src dst id fresh))) (net/acr-tcp-close c) (net/acr-tcp-close d) (over-loop l src dst id f)))))))
+(def- over-relay ((c i64) (d i64) (src i64) (dst i64) (id i64) (fresh bool)) -> bool !io
+  (let ((q (rpc/alnr-read-frame c 60000)))
+    (if (null q) fresh
+      (let* ((hit (and fresh (fx= (byte q 8) 51))) (_h (if hit (commit-now src dst id) t)) (_w (net/acr-tcp-write-opt d q 5000)) (r (rpc/alnr-read-frame d 30000)))
+        (if (null r) (and fresh (not hit)) (progn (net/acr-tcp-write-opt c r 5000) (over-relay c d src dst id (and fresh (not hit)))))))))
+(def- commit-now ((src i64) (dst i64) (id i64)) -> bool !io
+  (let* ((fz (ask src 53 (opened id 1))) (a (stage dst id 0 (page src id t))) (b (st-of dst 54 (cat (named id) (dn/dan-i61 (dn/dan-rd-i61 fz 1)) (dn/dan-i61 (dn/dan-rd-i61 fz 9))))) (c (put-at dst (K) 78)))
+    (if (equal (list (byte fz 0) a b c) (list 0 0 0 0)) t (error "the first coordinator failed"))))
+
 ;; A move whose id an earlier one has used, and a destination that is out of reach from the start.
 (def- fresh-phase ((exe str) (base str)) -> bool (!io !actors !try !exec)
   (let* ((cl (must (da/dist-alnr-launch exe (cat base "/i") 1 1 1 0 nil 1048575))) (src (port-of cl 0 0)) (dst (port-of cl 1 0)) (ps (list src dst)) (_a (put! ps (K) 10)) (_s (steps src dst 991 7 -1)) (_b (must (match (split ps 1 0) ("ok" (res/Ok t)) (e (res/Err e)))))
-         (e (split (list (aliased src 991) (aliased dst 991)) 0 1)) (o (get-at dst (K))) (seq0 (da/danhealth-seq (some (da/dist-alnr-health src)))))
+         (e (split (list src (aliased dst 991)) 0 1)) (o (get-at dst (K))) (seq0 (da/danhealth-seq (some (da/dist-alnr-health src)))))
     (and (check (cat "a move whose id was used before says ok only if it has moved the interval (\"" e "\", destination " (str o) ")") (eq (equal e "ok") (fx= o 0))) (check "and it finds a free id" (equal e "ok"))
          (let* ((_c (must (match (split ps 1 0) ("ok" (res/Ok t)) (x (res/Err x))))) (seq1 (da/danhealth-seq (some (da/dist-alnr-health src)))) (f (split (list src (proxied dst ps (make-trick 52 nil -1 nil t))) 0 1)) (seq2 (da/danhealth-seq (some (da/dist-alnr-health src)))))
            (and (check (cat "a destination out of reach costs the source " (str (fx- seq2 seq1)) " log entries, at most one") (and (fx> seq1 seq0) (fx<= (fx- seq2 seq1) 1)))
@@ -806,7 +854,7 @@
 (def- run-all ((exe str) (base str)) -> bool (!io !fs !fs-ro !actors !try !exec)
   (and (rules-phase) (stop-phase exe base 1) (lost-phase exe base) (early-phase exe base) (late-phase exe base) (beside-phase exe base)
        (majority-phase exe base) (left-case exe base 3) (left-case exe base 5) (left-case exe base 6) (down-case exe base 0 3 nil) (down-case exe base 0 3 t) (down-case exe base 0 5 t) (down-case exe base 1 3 nil) (down-case exe base 1 5 nil)
-       (down-case exe base 1 5 t) (mute-phase exe base) (unclosed-case exe base 2) (unclosed-case exe base 6) (silent-phase exe base) (ports-phase exe base) (old-primary-phase exe base) (minority-phase exe base) (keys-phase exe base nil) (keys-phase exe base t) (twins-phase exe base) (fresh-phase exe base) (legacy-phase exe base) (delta-phase exe base) (frozen-phase exe base) (guard-phase exe base) (pages-phase exe base) (index-phase exe base) (several-phase exe base) (snapshot-phase exe base)
+       (down-case exe base 1 5 t) (mute-phase exe base) (unclosed-case exe base 2) (unclosed-case exe base 6) (silent-phase exe base) (ports-phase exe base) (old-primary-phase exe base) (minority-phase exe base) (keys-phase exe base nil) (keys-phase exe base t) (half-phase exe base) (twins-phase exe base) (same-phase exe base) (fresh-phase exe base) (legacy-phase exe base) (delta-phase exe base) (frozen-phase exe base) (guard-phase exe base) (pages-phase exe base) (index-phase exe base) (several-phase exe base) (snapshot-phase exe base)
        (outside-phase exe base nil) (outside-phase exe base t) (outside-stop-phase exe base)))
 
 ;; Own the scratch root and remove it, and every node process, even when a phase fails.

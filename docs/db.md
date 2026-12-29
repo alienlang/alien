@@ -860,23 +860,24 @@ Every shard replica is an independent OS process (the same binary started with `
 - **Search**: `da/dist-alnr-vec-search`, `da/dist-alnr-fts-search` (a statistics round, then globally normalized BM25 scoring) and `da/dist-alnr-hybrid` (RRF) fan out in parallel and merge at the coordinator; `dist-alnr-oracle-*` give single-node reference answers for tests.
 - **Elasticity and faults**: `da/dist-alnr-split` / `da/dist-alnr-merge` copy the moved interval, freeze it, ship the rest and hand it over; `da/dist-alnr-kill9`, `-restart` and `-promote` drive failover.
 - **Interrupted moves**: a move is a transaction that its destination decides. Both shards keep a durable record of the open move and, for good, its decision (one table-4 row per move). A record and a decision count for one move only: its id, its source, its destination and its interval.
-  - `MIG_COMMIT` commits only if the destination holds the row count and KV sum of the frozen source. A move that fails before it was sent is undone.
-  - If the destination may have committed (no reply, or status `4`), the source stays frozen until the destination has recorded an abort or confirmed the commit with a majority. The coordinator asks for about 2 s, then returns an error.
+  - `MIG_COMMIT` commits only if the destination holds the row count and KV sum of the frozen source. When a step fails, the destination is asked: it records an abort or confirms a commit, each with a majority.
+  - A frozen source thaws only after that, for whoever asks. `MIG_ABORT` has to say that the abort is recorded at the destination, or that another move has the id there; without it the source answers `7` and stays frozen. That a coordinator never sent `MIG_COMMIT` is no proof, because another one can have made the same move. So a destination that is lost between the freeze and the commit keeps the interval out of service until it, or a replica that took over, answers. The coordinator asks for about 2 s, then returns an error.
     - `in doubt: ...`: nobody could tell yet, and the source is frozen.
     - `committed, but the source still holds the interval: ...`: the destination has it, and the source has not dropped its copy.
     - `undone, but the destination could not be told ...`: the source serves as before.
     - `undone, but the destination still has a record of it: ...`: the same, and the destination refuses other moves until recovery.
-    - An error without `run dist-alnr-move-recover` means that the move is undone everywhere.
+    - `another coordinator has made this move: ...`: the destination has the interval, and nothing is left to do.
+    - Any other error without `run dist-alnr-move-recover` means that the move is undone everywhere.
   - A move can also return `Ok` while the destination still has its record, when only `MIG_CLOSE` got lost. Then the destination refuses the next move with status `3` until recovery.
   - **Ids of moves**: the library draws them from 2^55 numbers, so two of a million moves share one with a chance of about 1 in 70,000. No call takes an id. A shard refuses an id that another move has used there (status `1`, also for a program that sends the messages itself), and the library then takes another one, three times at most: `reserve failed: 1, another move has used its id`.
   - Meanwhile the interval has at most one shard that serves it. If the destination owns it, clients find it there after a routing refresh. If not, or if it is down, point writes return status `7` and `da/dist-alnr-get` returns `nil`.
   - `RANGE`, aggregates and searches over all shards fail while the source of an open move is frozen, or while a destination that has an interval of its own holds a reservation. A reservation at an empty destination doesn't stop them.
   - `da/dist-alnr-move-recover` is the way out, also after a coordinator died: it settles every open move and returns `(finished, undone, left)`.
     - `left` is 0 only when all of this holds; else run it again later. `da/dist-alnr-move-report` does the same and returns a text for each thing that is left, with the number of the group, port or move.
-      - Each group has answered through its primary, with a majority of its replicas that acknowledged this very question. The question is a write that changes nothing, so a replica that is down at that moment has to rejoin afterwards.
+      - Each group has answered through its primary, with a majority of its replicas that acknowledged this very question. The question is a write that changes nothing, so a replica that is down at that moment has to rejoin afterwards. It takes a number in the log of 4,096 entries, so a recovery that runs again and again can make the cursor of an old change stream too old.
       - No port of the list is unexplained. A port that doesn't answer is explained when a group that answered has it as a replica. After a promotion, a group that never changed its members doesn't know the port of the dead primary: take it off the list, or let that replica rejoin.
       - No move is open.
-      - The groups that answered have every key exactly once. Else a group is missing on the list, or keys have no owner or two.
+      - The groups that answered have every key exactly once. Else a group is missing on the list, or keys have no owner or two. Open the session for the mode of the cluster (by hash or by range), which says where the keys end.
     - Give the session the ports of all replicas of all shards. A shard without keys that is on no list, and that no open move of another shard names, can't be missed.
     - Recovery is safe beside a running move, which it may undo.
   - The destination remembers a move until the source has dropped or thawed the interval (`MIG_CLOSE`), so a source that is down is not forgotten.

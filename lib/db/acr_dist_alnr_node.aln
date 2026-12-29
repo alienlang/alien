@@ -568,10 +568,10 @@
             (t (let* ((r (mv/move-rest (own-lo m) (own-hi m) (mv/movejob-lo j) (mv/movejob-hi j))) (ms (drop-both snap hash (car r) (cdr r))))
                  (PlanTxn (append (close-muts j t) ms) (own-with m (car r) (cdr r) 1 0) (dan-i61 (len ms)) t))))))
 
-  ;; MIG_ABORT: record that move j is aborted, so that late messages of it are refused. The source thaws. The destination, which
-  ;; never served the interval, deletes the staged rows, also those of an older version without a record, and waits for MIG_CLOSE.
-  ;; When another move has the id here, nothing of j is here or can come, and nothing changes: 0 with the byte MOVE-USED, in a
-  ;; write of its own, so that a majority says it.
+  ;; MIG_ABORT: record that move j is aborted, so that late messages of it are refused. A frozen source thaws only on proof that no
+  ;; commit exists or can come (move-abort-proved-p), else MOVE-FROZEN; this is the only place that thaws one. The destination deletes
+  ;; the staged rows, also those of an older version without a record, and waits for MIG_CLOSE. When another move has the id
+  ;; here, nothing of j is here or can come: 0 with the byte MOVE-USED, in a write of its own, so that a majority says it.
   (def- plan-mig-abort ((snap st/DbSnap) (gid i64) (hash bool) (b str)) -> Plan
     (let* ((j (mv/move-job-at b 0)) (lo (mv/movejob-lo j)) (hi (mv/movejob-hi j)) (m (own-of snap)) (d (mv/move-decision snap j)) (o (mv/move-open snap))
            (dst (or (mv/move-is-p o j (mv/MOVE-DEST) gid) (and (fx= (mv/movejob-dst j) gid) (null o) (freeze-p m) (fx= (own-flo m) lo) (fx= (own-fhi m) hi) (not (edge-p m lo hi)))))
@@ -579,7 +579,7 @@
       (cond ((not (or (fx= (mv/movejob-src j) gid) (fx= (mv/movejob-dst j) gid))) (PlanReply 2 ""))
             ((fx= d 1) (PlanReply 3 "")) ((fx= d 0) (plan-again "")) ((fx= d 2) (plan-again (bytes-byte (mv/MOVE-USED))))
             (dst (PlanTxn (cons no (drop-both snap hash (own-lo m) (own-hi m))) thaw "" t))
-            ((mv/move-is-p o j (mv/MOVE-SOURCE) gid) (PlanTxn (close-muts j nil) thaw "" t))
+            ((mv/move-is-p o j (mv/MOVE-SOURCE) gid) (if (mv/move-abort-proved-p b) (PlanTxn (close-muts j nil) thaw "" t) (PlanReply (mv/MOVE-FROZEN) "")))
             ((and (not (null o)) (fx= (mv/shardmove-id o) (mv/movejob-id j))) (plan-again (bytes-byte (mv/MOVE-USED))))
             (t (PlanTxn (list no) nil "" nil)))))
 
