@@ -604,12 +604,34 @@
   (let ((frame (cat "10000\r\n" (pace-chunk) "\r\n")))
     (cat (bytes-concat (repeat-str frame 96)) "0\r\n\r\n")))
 
+;; Send the accepted socket cfd to the connection reaper of srv as soon as its mailbox has room.
+(def- hand-over ((srv http/HttpServerHandle) (cfd i64)) -> bool (!actors !try)
+  (if (eq (at (xa-try (lambda () (send (get srv ':reaper) (list 'accept-fd cfd)))) 0) 'ok)
+    t
+    (progn (sleep-ms 1) (hand-over srv cfd))))
+
+;; Accept one connection for srv on a port of its own, which this returns. The acceptor of srv tells the reaper that it
+;; has started and then hands sockets over without waiting. With a cap of 1, a client that connects before the reaper
+;; has read that notice loses its socket, and nobody answers it.
+(def- open-door ((srv http/HttpServerHandle)) -> i64 (!io !actors !try)
+  (let ((lp (net/acr-tcp-listen-opt 0)))
+    (check "TIGHT port of its own" (not (null lp)))
+    (if (null lp)
+      0
+      (progn
+        (spawn (lambda ()
+                 (let ((cfd (net/acr-tcp-accept-opt (car lp) 10000)))
+                   (net/acr-tcp-close (car lp))
+                   (if (null cfd) nil (hand-over srv cfd))))
+               nil)
+        (cdr lp)))))
+
 ;; Under a mailbox cap of 1 a non-starter producer streams 6 MiB to a client that reads after 300 ms, so its
 ;; waits outlast many slices: the runtime liveness check sends no message, so the gate's replies are never
 ;; crowded out (a reply to a full mailbox would kill the gate) and no write stalls. A fresh connection then
 ;; repeats the drain reproducer with 0 reused nonces.
-(def- test-tight ((port i64) (pin str)) -> bool (!io !fs-ro !actors)
-  (let* ((resp0 (slow-fetch port pin "/producer-pace" 300 1))
+(def- test-tight ((srv http/HttpServerHandle) (pin str)) -> bool (!io !fs-ro !actors !try)
+  (let* ((resp0 (slow-fetch (open-door srv) pin "/producer-pace" 300 1))
          (resp (if (null resp0) "" resp0))
          (hdr-end (string-find resp "\r\n\r\n" 0))
          (body (if (fx< hdr-end 0) "" (sub resp (fx+ hdr-end 4) (len resp)))))
@@ -622,7 +644,7 @@
       (_ (check "TIGHT producer report" nil)))
     ;; Let the reaper drain the first connection's notices: under a cap of 1 its accept hand-off has no slack.
     (sleep-ms 200)
-    (check-drain-path port pin "/recv-twice" "aes128gcm" 1)))
+    (check-drain-path (http/acr-http-port srv) pin "/recv-twice" "aes128gcm" 1)))
 
 ;; An executable qemu-aarch64 (QEMU_AARCH64, then PATH), or nil.
 (def- find-qemu () -> (? str) (!io !fs-ro !exec)
@@ -658,7 +680,7 @@
 ;; Entry point. The full suite runs against one HTTPS server and then re-executes this fixture under
 ;; ALIEN_ACR_MAX_MBOX=1; that child (argument "tight"), or any run under a cap below 4 where the full suite's own
 ;; fan-in cannot fit, runs only the tight-cap phase and leaves the server running (process exit tears it down).
-(def xa-cli-main () -> i64 (!io !fs-ro !actors !dyn !exec)
+(def xa-cli-main () -> i64 (!io !fs-ro !actors !dyn !exec !try)
   (let* (((main (pid T56Report)) (self))
          (args (cli-args))
          (child (and (not (null args)) (equal (car args) "tight")))
@@ -673,9 +695,10 @@
                      ':accept-poll-ms 50))))
     (check "https server started" (and (mapp srv) (not (null pin))))
     (cond
+      ((null srv) 1)
       ((null pin) 1)
       ((or child (fx< cap 4))
-       (test-tight (http/acr-http-port srv) pin)
+       (test-tight srv pin)
        (print (cat (if child "TIGHT-OK" "PASS t56_acr_https_security") ": mailbox_cap=" (str cap)
                    " producer_pace=96/96 drain_reuse=0"))
        0)
