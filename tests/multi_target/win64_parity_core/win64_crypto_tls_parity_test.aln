@@ -103,9 +103,11 @@
 (def- step ((os str) (opt str) (name str)) -> str (cat os " " opt " " name))
 (def- out-path ((e Ctx) (opt str) (p Prog) (ext str)) -> str (cat (dir-of e) "/" (prog-name p) opt ext))
 
-;; Compiler jobs for one program at one level.
+;; Compiler jobs for one program at one level. Generated suite sources in scratch
+;; need the tests directory to resolve imports that were relative to their originals.
 (def- build-jobs ((e Ctx) (opt str) (p Prog)) -> (list Job)
-  (let* ((base (append (list "./build/alien") (append (if (prog-acr p) (list "--acr") nil) (list "--lib-dir" "lib" opt "--file" (prog-src p)))))
+  (let* ((base (append (list "./build/alien") (append (if (prog-acr p) (list "--acr") nil)
+                  (list "--lib-dir" "lib" "--lib-dir" "tests" opt "--file" (prog-src p)))))
          (win (vec (step "build win64" opt (prog-name p))
                 (append base (list "--target" "x86-64-pc-windows-msvc" "--out-obj" (out-path e opt p ".obj"))) (no-wine) 300)))
     (if (prog-linux p)
