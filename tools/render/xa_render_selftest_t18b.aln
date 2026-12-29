@@ -10,21 +10,7 @@
 
 ;; Compile and run a rendered Rust view with a custom `main` tail via `rustc` (`[SKIP]` when absent).
 (def- xar-t18b-test-run-rust (td (stem str) (rs str) (tail str) (want str)) -> bool (!io !fs !exec)
-  (let ((rc (xar-which-cached "rustc" td)))
-    (if (equal rc "")
-      (progn (xar-skip "rustc" (cat stem " rust run") (cat td "/x")) t)
-      (let* ((src (xar-path-join td (cat stem ".rs")))
-             (exe (xar-path-join td (cat stem "_bin")))
-             (_w (write-file src (cat rs "\n" tail "\n")))
-             (cr (sys-exec (list rc "--edition=2021" "-o" exe src) "")))
-        (xar-safe-unlink src)
-        (if (not (fx= (car cr) 0))
-          (progn (print (cat "  " stem " rustc: " (xar-trim (nth 2 cr)))) nil)
-          (let ((rr (sys-exec (list exe) "")))
-            (xar-safe-unlink exe)
-            (if (and (fx= (car rr) 0) (equal (xar-trim (cadr rr)) want))
-              t
-              (progn (print (cat "  " stem " rust run: got=" (xar-trim (cadr rr)) " want=" want)) nil))))))))
+  (xar-st-run-rust-src td stem (cat rs "\n" tail "\n") want t))
 
 ;; Run optional `tsc --noEmit --strict` on rendered TypeScript, emitting `[SKIP]` when `tsc` is absent.
 (def- xar-t18b-test-check-tsc (td (stem str) (ts str)) -> bool (!io !fs !exec)

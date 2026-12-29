@@ -841,14 +841,14 @@
          (ok-mod (xar-st-t9c-mod-traits td)))
     (and ok-t10 ok-mod)))
 
-;; Validate and execute a rendered Go program with `go build` (printing `goCheck(7, 2)`), reporting `[SKIP]` if `go` is absent.
-(def xar-st-run-go-ex (td (tag str) (src str) (tail str) (want str)) (!io !fs !exec)
+;; Build and run one Go source file with a caller-chosen main body and optional extra declarations.
+(def xar-st-run-go-driver (td (tag str) (src str) (driver str) (tail str) (want str)) -> bool (!io !fs !exec)
   (let ((gob (xar-which-cached "go" (cat td "/x"))))
     (if (equal gob "")
       (progn (xar-skip "go" (cat tag " go build") (cat td "/x")) t)
       (let* ((pkg-line "package alien\n")
              (pos (string-find src pkg-line 0))
-             (main-hdr "package main\nimport \"fmt\"\nfunc main() { fmt.Println(goCheck(7, 2)) }\n")
+             (main-hdr (cat "package main\nimport \"fmt\"\nfunc main() { " driver " }\n"))
              (full0 (if (fx>= pos 0)
                       (cat (sub src 0 pos) main-hdr (sub src (fx+ pos (len pkg-line)) (len src)))
                       src))
@@ -863,6 +863,10 @@
             (let ((rres (sys-exec (list bin) "")))
               (xar-safe-unlink bin)
               (and (fx= (car rres) 0) (equal (xar-trim (cadr rres)) want)))))))))
+
+;; Validate and execute a rendered Go program with `go build` (printing `goCheck(7, 2)`), reporting `[SKIP]` if `go` is absent.
+(def xar-st-run-go-ex (td (tag str) (src str) (tail str) (want str)) (!io !fs !exec)
+  (xar-st-run-go-driver td tag src "fmt.Println(goCheck(7, 2))" tail want))
 
 ;; Validate and execute a rendered Go program without extra helper shims.
 (def xar-st-run-go (td (tag str) (src str) (want str)) (!io !fs !exec)
@@ -1231,19 +1235,7 @@
 ;; Compile a rendered Rust program plus `tail` into a binary with `rustc` and compare its stdout with
 ;; `want` (reporting `[SKIP]` when `rustc` is absent).
 (def xar-st-run-rust (td stem rs tail want) (!io !fs !exec)
-  (let ((rc (xar-which-cached "rustc" td)))
-    (if (equal rc "")
-      (progn (xar-skip "rustc" (cat stem " rust run") (cat td "/x")) t)
-      (let* ((src (xar-path-join td (cat stem ".rs")))
-             (exe (xar-path-join td (cat stem "_bin")))
-             (_w (write-file src (cat rs "\n" tail)))
-             (cr (sys-exec (list rc "--edition=2021" "-o" exe src) "")))
-        (xar-safe-unlink src)
-        (if (not (fx= (car cr) 0))
-          (progn (print (cat "  " stem " rustc: " (xar-trim (nth 2 cr)))) nil)
-          (let ((rr (sys-exec (list exe) "")))
-            (xar-safe-unlink exe)
-            (and (fx= (car rr) 0) (equal (xar-trim (cadr rr)) want))))))))
+  (xar-st-run-rust-src td stem (cat rs "\n" tail) want nil))
 
 ;; Type-check a rendered Go file as a real module with `go build` and `go vet` (offline, local
 ;; toolchain), reporting `[SKIP]` when `go` is absent.
