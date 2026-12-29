@@ -8,6 +8,7 @@
 ;;;   C. Figure 2: AppendEntries commits and acknowledges only through prev-idx + entry count.
 ;;;   D. AppendEntries with gapped entry indices, or whose prev entry is absent (prev_term -1), is rejected.
 ;;;   E. A node that cannot persist raft_meta.bin never adopts a higher term or campaigns.
+;;;   H. raft_log.bin and raft_meta.bin recover from a torn end, refuse damage, and keep their CRC32C format.
 ;;; Each phase runs on its own probed port triple outside the ephemeral range and retries on new ports
 ;;; when a bind races another process.
 
@@ -271,10 +272,22 @@
 ;; rejected without advancing commit_idx.
 (def- run-empty-follower-phase ((p0 i64)) -> bool (!io !actors)
   (let* ((far (call p0 (rtcp/AEReq 100 1 999 -1 999 0 nil)))
-         (s0 (status p0)))
-    (chk (cat "D1 empty follower rejects AppendEntries(prev=999, prev_term=-1, leader_commit=999) ("
-              (status-text s0) ")")
-         (and (ae-resp-p far nil -1) (status-at-p s0 0 0)))))
+         (s0 (status p0))
+         (d1 (chk (cat "D1 empty follower rejects AppendEntries(prev=999, prev_term=-1, leader_commit=999) ("
+                       (status-text s0) ")")
+                  (and (ae-resp-p far nil -1) (status-at-p s0 0 0))))
+         (fr (match (rtcp/raft-tcp-encode-frame (rtcp/raft-tcp-encode-rpc (rtcp/RVReq 9000 2 0 0))) ((res/Ok b) b) ((res/Err _) "")))
+         (bad (call-raw p0 (flip-at fr (fx- (len fr) 1)))) (t-bad (term-of (status p0))) (good (call-raw p0 fr))
+         (d3 (chk "D3 a vote request whose frame has a wrong CRC32C gets no reply and adopts no term, the right one does"
+                  (and (null bad) (fx>= t-bad 0) (fx< t-bad 9000) (not (null good)) (fx>= (term-of (status p0)) 9000)))))
+    (and d1 d3)))
+
+;; Send raw frame bytes to node port p and return the decoded reply, or nil.
+(def- call-raw ((p i64) (fr str)) -> (? rtcp/RaftTcpRpc) !io
+  (let ((fd (net/acr-tcp-connect-opt "127.0.0.1" p 2000)))
+    (if (null fd) nil
+      (let* ((_w (net/acr-tcp-write-opt fd fr 2000)) (r (rtcp/raft-tcp-read-frame fd 2000)) (_c (net/acr-tcp-close fd)))
+        (match r ((res/Ok x) x) ((res/Err _) nil))))))
 
 ;; Return the term reported by node status s, or -1.
 (def- term-of ((s (? rtcp/RaftTcpNodeStatus))) -> i64
@@ -368,6 +381,47 @@
     (match (rtcp/raft-tcp-encode-frame (bytes-concat (list (i61 tm) (i61 idx) (bytes-byte 0) (i61 0) (i61 0) (dbt/enc-u32 0))))
       ((res/Ok b) b) ((res/Err _) ""))))
 
+;; Big-endian u32 at offset i of s.
+(def- be32-at ((s str) (i i64)) -> i64
+  (fxor (fxshl (at s i) 24) (fxor (fxshl (at s (fx+ i 1)) 16) (fxor (fxshl (at s (fx+ i 2)) 8) (at s (fx+ i 3))))))
+
+;; Number of log frames in s from offset i, each with the CRC32C of the table-driven dbt/crc32c, or -1 when one is damaged.
+(def- count-frames ((s str) (i i64) (k i64)) -> i64
+  (let ((left (fx- (len s) i)))
+    (cond
+      ((fx= left 0) k)
+      ((fx< left 8) -1)
+      (t (let ((n (be32-at s i)))
+           (if (or (fx> n (fx- left 8)) (not (fx= (bytes-u32-at s (fx+ i (fx+ n 4))) (dbt/crc32c (sub s (fx+ i 4) (fx+ i (fx+ n 4)))))))
+             -1
+             (count-frames s (fx+ i (fx+ n 8)) (fx+ k 1))))))))
+
+;; s with bit 0 of byte i flipped.
+(def- flip-at ((s str) (i i64)) -> str (cat (sub s 0 i) (bytes-byte (fxxor (at s i) 1)) (sub s (fx+ i 1) (len s))))
+
+;; Restart a stopped node whose log holds entries 1 and 2: both files must carry the CRC32C of the table-driven dbt/crc32c.
+;; With a whole entry 3 whose CRC32C is wrong, or with one changed bit in its metadata, the node must not start and must
+;; leave the files alone. Leaves them as they were.
+(def- check-crc-recovery ((exe str) (p0 i64) (pstr str) (dir str)) -> bool (!io !fs !fs-ro !exec !try !actors)
+  (let* ((lp (cat dir "/node_0/raft_log.bin")) (mp (cat dir "/node_0/raft_meta.bin")) (lg (read-file lp)) (mt (read-file mp))
+         (h4 (chk "H4 raft_log.bin holds 2 frames and raft_meta.bin 44 bytes under their CRC32C"
+                  (and (fx= (count-frames lg 0 0) 2) (fx= (len mt) 48) (fx= (bytes-u32-at mt 44) (dbt/crc32c (sub mt 0 44))))))
+         ;; Entry 3 is entry 2 with another index, so nothing but its CRC32C is wrong.
+         (n1 (fx+ (be32-at lg 0) 8)) (f2 (sub lg n1 (len lg))) (pay3 (cat (sub f2 4 12) (bytes-u64 3) (sub f2 20 (fx- (len f2) 4))))
+         (good3 (cat (sub f2 0 4) pay3 (bytes-u32 (dbt/crc32c pay3))))
+         (_w (overwrite-raw lp (cat lg (flip-at good3 (fx- (len good3) 1)))))
+         (bad-log (read-file lp)) (cp (spawn-refused exe 0 pstr dir)) (_k (kill-node cp))
+         (h5 (chk "H5 whole entry with a wrong CRC32C fails closed on restart, the file is unchanged"
+                  (and (null cp) (fx> (len bad-log) (len lg)) (equal (read-file lp) bad-log))))
+         (_w2 (overwrite-raw lp (cat lg good3)))
+         (cp2 (spawn-node exe 0 pstr dir)) (_k2 (kill-node cp2))
+         (h6 (chk "H6 the same entry with the right CRC32C stays in the log" (and (not (null cp2)) (equal (read-file lp) (cat lg good3)))))
+         (_w3 (overwrite-raw lp lg)) (_w4 (overwrite-raw mp (flip-at mt 4)))
+         (cp3 (spawn-refused exe 0 pstr dir)) (_k3 (kill-node cp3))
+         (m7 (chk "M7 one changed bit in raft_meta.bin fails closed (node refuses to start)" (and (null cp3) (equal (read-file mp) (flip-at mt 4)))))
+         (_w5 (overwrite-raw mp mt)))
+    (and h4 h5 h6 m7)))
+
 ;; Phase 5 (H2 + M6): torn-tail truncation survives 2 restarts with O_APPEND writes, and corrupt raft_meta.bin fails closed.
 (def- run-recovery-hardening-phase ((exe str) (p0 i64) (pstr str) (dir str) (cp0 ChildProc)) -> bool (!io !fs !fs-ro !exec !try !actors)
   (let* ((ndir (cat dir "/node_0"))
@@ -390,6 +444,7 @@
                           (not (null cp1)) (status-at-p s2 1 1)
                           (ae-resp-p r2 t 2) (status-at-p s3 2 2)
                           (not (null cp2)) (status-at-p s4 2 2))))
+         (crc-ok (check-crc-recovery exe p0 pstr dir))
          ;; An entry behind a gap (index 10^9) with a good checksum can't come from a torn write: the node refuses to start
          ;; without hanging, and leaves the log as it is.
          (gap-app (append-raw (cat ndir "/raft_log.bin") (cat (log-frame 1000 1000000000) "X")))
@@ -409,7 +464,7 @@
          (_k3 (kill-node cp3))
          (m6-ok (chk "M6 corrupt raft_meta.bin fails closed (node refuses to start)"
                      (and corrupt (null cp3)))))
-    (and h2-ok gap-ok trunc-ok m6-ok)))
+    (and h2-ok crc-ok gap-ok trunc-ok m6-ok)))
 
 ;; Non-linearizable local read of pk on port p returning status code (-1 on transport error).
 (def- local-get-status ((p i64) (pk i64)) -> i64 !io

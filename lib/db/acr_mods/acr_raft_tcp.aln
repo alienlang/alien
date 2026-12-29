@@ -152,6 +152,10 @@
 
   ;; == 1. Default Schema, Checksum & Binary Framing (u32 BE len + payload + CRC32C) ==
 
+  ;; CRC32C of n bytes of s from off, by the native builtin that db.storage links already. dbt/crc32c gives the same value,
+  ;; but fills a 1,024-entry table on every call, which costs more than all other work on a short frame.
+  (def- crc-at ((s str) (off i64) (n i64)) -> i64 (crc32c-str 0 s off n))
+
   ;; Return the canonical default table schema (table 1 "items": id, name, val).
   (def raft-tcp-default-schema () -> dbt/TableSchema
     (dbt/make-tableschema 1 "items" 1 "id"
@@ -187,14 +191,15 @@
 
   ;; Decode a big-endian unsigned 32-bit integer at byte offset off of s.
   (def- dec-be-u32 ((s str) (off i64)) -> i64
-    (if (or (fx< off 0) (fx> 4 (fx- (len s) off)))
-      -1
-      (fxor (fxshl (at s off) 24)
-            (fxor (fxshl (at s (fx+ off 1)) 16) (fxor (fxshl (at s (fx+ off 2)) 8) (at s (fx+ off 3)))))))
+    (if (or (fx< off 0) (fx> 4 (fx- (len s) off))) -1 (bytes-u32be-at s off)))
 
   ;; Encode signed 61-bit integer to 8 LE bytes (defaults to zero bytes on out-of-range).
   (def- enc-i61-raw ((n i64)) -> str
     (match (dbt/enc-i61 n) ((res/Ok bs) bs) ((res/Err _) (cat (dbt/enc-u32 0) (dbt/enc-u32 0)))))
+
+  ;; Frame of a payload of the RPC stream or of raft_log.bin: u32 BE length, payload, CRC32C.
+  (def- frame-of ((pay str)) -> str
+    (let ((n (len pay))) (bytes-concat (list (enc-be-u32 n) pay (dbt/enc-u32 (crc-at pay 0 n))))))
 
   ;; Wrap a raw RPC payload into a u32 BE length-prefixed frame with CRC32C trailer.
   (def raft-tcp-encode-frame ((payload str)) -> (res/Result str str) (encode-frame-to payload (RAFT-TCP-MAX-FRAME)))
@@ -205,7 +210,7 @@
       (cond
         ((fx<= n 0) (res/Err "empty rpc frame"))
         ((fx> n cap) (res/Err "rpc frame exceeds 4 MiB cap"))
-        (t (res/Ok (bytes-concat (list (enc-be-u32 n) payload (dbt/enc-u32 (dbt/crc32c payload)))))))))
+        (t (res/Ok (frame-of payload))))))
 
   ;; Validate length and CRC32C of a complete framed buffer, returning raw payload bytes.
   (def raft-tcp-decode-frame ((frame str)) -> (res/Result str str)
@@ -217,8 +222,9 @@
             ((or (fx<= plen 0) (fx> plen (RAFT-TCP-MAX-FRAME))) (res/Err "rpc frame length out of bounds"))
             ((not (fx= flen (fx+ plen 8))) (res/Err "rpc frame length mismatch"))
             (t
-             (let ((pay (sub frame 4 (fx+ 4 plen))) (crc (bytes-u32-at frame (fx+ 4 plen))))
-               (if (fx= crc (dbt/crc32c pay)) (res/Ok pay) (res/Err "rpc frame crc32c mismatch")))))))))
+             (if (fx= (bytes-u32-at frame (fx+ 4 plen)) (crc-at frame 4 plen))
+               (res/Ok (sub frame 4 (fx+ 4 plen)))
+               (res/Err "rpc frame crc32c mismatch"))))))))
 
   ;; == 2. Tagged Binary RPC Codec ==
 
@@ -288,7 +294,8 @@
         ((res/Ok pr) (dec-bytes-list s (cdr pr) (fx- rem 1) (cons (car pr) acc))))))
 
   ;; Compute Castagnoli CRC32C over the length-prefixed serialized snapshot rows.
-  (def raft-tcp-snap-rows-crc ((rows (list str))) -> i64 (dbt/crc32c (enc-bytes-list rows nil)))
+  (def raft-tcp-snap-rows-crc ((rows (list str))) -> i64
+    (let ((bs (enc-bytes-list rows nil))) (crc-at bs 0 (len bs))))
 
   ;; Encode any RaftTcpRpc variant into its tagged binary payload.
   (def raft-tcp-encode-rpc ((rpc RaftTcpRpc)) -> str
@@ -491,12 +498,11 @@
           (if (or (fx<= plen 0) (fx> plen cap))
             (res/Err "frame length out of bounds")
             (let ((rest (read-exact h (fx+ plen 4) tmo-ms)))
-              (if (null rest)
-                (res/Err "read body timeout/eof")
-                (let ((pay (sub rest 0 plen)) (crc (bytes-u32-at rest plen)))
-                  (if (not (fx= crc (dbt/crc32c pay)))
-                    (res/Err "frame crc32c mismatch")
-                    (raft-tcp-decode-rpc pay))))))))))
+              (cond
+                ((null rest) (res/Err "read body timeout/eof"))
+                ((not (fx= (bytes-u32-at rest plen) (crc-at rest 0 plen)))
+                 (res/Err "frame crc32c mismatch"))
+                (t (raft-tcp-decode-rpc (sub rest 0 plen))))))))))
 
   ;; Encode and write one framed RaftTcpRpc to socket h within timeout-ms.
   (def raft-tcp-write-frame ((h i64) (rpc RaftTcpRpc) (tmo-ms i64)) -> bool !io
@@ -540,7 +546,7 @@
   (def- save-raft-meta ((dir str) (tm i64) (vf i64) (sidx i64) (stm i64) (aidx i64)) -> bool (!fs !try)
     (let ((body (bytes-concat (list "RMET" (enc-i61-raw tm) (enc-i61-raw vf)
                                     (enc-i61-raw sidx) (enc-i61-raw stm) (enc-i61-raw aidx)))))
-      (replace-file dir "raft_meta.bin" (list (cat body (dbt/enc-u32 (dbt/crc32c body)))))))
+      (replace-file dir "raft_meta.bin" (list (cat body (dbt/enc-u32 (crc-at body 0 (len body))))))))
 
   ;; Load <dir>/raft_meta.bin returning #(term voted-for snap-idx snap-term applied-idx); initializes defaults only when
   ;; the file is absent and fails closed on truncated, unreadable or CRC-corrupt metadata.
@@ -554,7 +560,7 @@
             (let ((s (vec-ref rd 1)))
               (if (and (fx= (len s) 48)
                        (string-eq-at s 0 "RMET")
-                       (fx= (bytes-u32-at s 44) (dbt/crc32c (sub s 0 44))))
+                       (fx= (bytes-u32-at s 44) (crc-at s 0 44)))
                 (match (dec-i61s-loop s (list 4 12 20 28 36) nil)
                   ((res/Err _) (res/Err "raft_meta.bin i61 out of range"))
                   ((res/Ok vs) (res/Ok vs)))
@@ -583,7 +589,7 @@
 
   ;; Encode one RaftLogRec as its raft_log.bin frame: length, payload, CRC32C.
   (def- encode-log-frame ((r RaftLogRec)) -> str
-    (let ((pay (enc-log-rec r))) (bytes-concat (list (enc-be-u32 (len pay)) pay (dbt/enc-u32 (dbt/crc32c pay))))))
+    (frame-of (enc-log-rec r)))
 
   ;; Encode a list of RaftLogRec entries as concatenated frames.
   (def- encode-log-frames ((es (list RaftLogRec)) (acc (list str))) -> str
@@ -631,16 +637,18 @@
   (def- log-frame-at ((s str) (off i64) (n i64)) -> (? (pair RaftLogRec i64))
     (if (fx< (fx- n off) (fx+ (LOG-REC-BYTES) (LOG-FRAME-BYTES)))
       nil
-      (let* ((plen (dec-be-u32 s off)) (end (fx+ off (fx+ plen (LOG-FRAME-BYTES)))))
-        (if (or (fx< plen (LOG-REC-BYTES)) (fx> end n)
-                (not (fx= (bytes-u32-at s (fx+ off (LOG-REC-BYTES))) (fx- plen (LOG-REC-BYTES)))))
-          nil
-          (let ((pay (sub s (fx+ off 4) (fx- end 4))))
-            (if (not (fx= (bytes-u32-at s (fx- end 4)) (dbt/crc32c pay)))
-              nil
-              (match (dec-log-rec pay 0)
-                ((res/Ok pr) (if (fx= (cdr pr) plen) (cons (car pr) end) nil))
-                ((res/Err _) nil))))))))
+      (let* ((plen (dec-be-u32 s off))
+             (end (fx+ off (fx+ plen (LOG-FRAME-BYTES)))))
+        (cond
+          ((or (fx< plen (LOG-REC-BYTES)) (fx> end n)
+               (not (fx= (bytes-u32-at s (fx+ off (LOG-REC-BYTES))) (fx- plen (LOG-REC-BYTES)))))
+           nil)
+          ((not (fx= (bytes-u32-at s (fx- end 4)) (crc-at s (fx+ off 4) plen)))
+           nil)
+          (t
+           (match (dec-log-rec (sub s (fx+ off 4) (fx- end 4)) 0)
+             ((res/Ok pr) (if (fx= (cdr pr) plen) (cons (car pr) end) nil))
+             ((res/Err _) nil)))))))
 
   ;; Read the frames of s from off on up to the first that isn't a good next entry, returning #(log last-idx last-term off).
   ;; An entry that is there a second time with the same content is skipped: versions before the cut-back in
