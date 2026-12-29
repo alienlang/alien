@@ -11210,7 +11210,7 @@
              (bv (xa-air-fn-blocks fn0)) (nb (vec-len bv))
              (cln (xa-air-opt-licm-vec-to-list bv (fx- nb 1) nil))
              (u63 (xa-be-x64-bmi2-u63-blks-mx bv 0 nb (xa-be-x64-u63-seed-blks bv 0 nb (map))))
-             (bv1 (xa-air-list-to-vec (xa-be-x64-bzhi-fuse-bv cln bv nb u63 (map) t))))
+             (bv1 (xa-air-list-to-vec (xa-be-x64-bzhi-fuse-bv cln bv nb u63 (map)))))
         (list (not (null (car v0))) m0 bv1)))))
 
 ;; A clone suffix preserves the prefix, but removing a mask must not redirect its peer to a reserved BMI2 result.

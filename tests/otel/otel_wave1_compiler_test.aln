@@ -456,6 +456,18 @@
                    "(((0 \"xfn_t\") (9 \"rt_prim_oob\") (75) (51) (0 \".L1\") (191)))" nil))
          (rshort (comp-call "xa-be-x64-host-strip"
                    "(((0 \"xfn_t\") (6 \"e\" \".L1\") (51) (191) (0 \".L1\") (9 \"rt_prim_oob\") (75) (21)))" nil))
+         ;; Host squeeze: two cells share one bump across the cold allocation return, and logical rax is restored for `ret`.
+         (rsq-run (comp-call "xa-be-x64-host-strip"
+                    "(((0 \"xfn_t\") (14 11 12 48) (22 11 13) (5 \"a\" \".LS\") (1 0 12) (11 12 24) (0 \".LD\") (142 0 0 6152) (3 0 8 7) (3 0 16 6) (14 2 0 1) (1 0 12) (11 12 24) (142 0 0 6152) (3 0 8 2) (3 0 16 6) (11 0 1) (21) (0 \".LS\") (4 7 48) (9 \"rt_alloc\") (14 12 0 24) (7 \".LD\")))" nil))
+         ;; A second kind of jump to the return label blocks sharing across it; a store of `rax` and the disp8 limit rebase.
+         (rsq-lbl (comp-call "xa-be-x64-host-strip"
+                    "(((0 \"xfn_t\") (5 \"e\" \".LD\") (1 0 12) (11 12 24) (0 \".LD\") (3 0 8 7) (1 0 12) (11 12 24) (3 0 8 7) (21) (14 12 0 24) (7 \".LD\")))" nil))
+         (rsq-base (comp-call "xa-be-x64-host-strip"
+                     "(((0 \"xfn_t\") (1 0 12) (11 12 24) (1 0 12) (11 12 24) (3 5 -16 0) (1 0 12) (11 12 112) (3 0 8 7) (9 \"xfn_g\") (21)))" nil))
+         (rsq-r12 (comp-call "xa-be-x64-host-strip"
+                    "(((0 \"xfn_t\") (1 0 12) (11 12 24) (3 0 8 12) (1 0 12) (11 12 24) (3 0 8 7) (4 0 7) (21)))" nil))
+         (rsq-enc (comp-call "xa-be-x64-host-strip"
+                    "(((0 \"xfn_t\") (2 1 14 -5) (31 1 248) (10 1 104) (5 \"ne\" \".LS\") (2 9 7 -5) (31 9 248) (10 9 136) (142 5 -16 7) (21) (0 \".LS\") (9 \"rt_alloc\") (2 2 5 -16) (142 5 -16 7) (142 5 -136 7) (7 \".LD\") (9 \"xfn_g\") (142 5 -16 7) (0 \".LD\") (142 5 -16 7) (7 \".LS\")))" nil))
          (m2-r (if (fx= (nth 0 m1-r) 0) (comp-call "xa-cmod-set-o2" (cat "(" (nth 1 m1-r) " t)") nil) m1-r))
          (bt-src (cat "(def main () (caller (vec 1 2 3) 2))\n"
                       "(def caller (v i) (+ (last-trap v i) 1))\n"
@@ -464,6 +476,18 @@
          (_btw (write-file bt-p bt-src))
          (rbt-c (run-cmd-timeout 60 (list "build/alien-compiler" "--call" "xa-compile-air-m4b-elf-packed"
                                           "--aln-file-arg" bt-p "--out-elf" bt-bin "--" "--compiler-host")))
+         ;; Live check: allocation runs, header tests and cold slot clears give the ordinary compile's result under a 64 KiB GC.
+         (gc-src (cat "(def cell (i a b) (list i (cons a b) (vec b a i) (list a (+ i 1) b (vec i) i a b)))\n"
+                      "(def build (i n acc) (if (= i n) acc (build (+ i 1) n (cons (cell i (cons i acc) (cat \"k\" (str i))) (if (= (mod i 50) 0) nil acc)))))\n"
+                      "(def sum (xs s) (if (null xs) s (let* ((c (car xs)) (v (nth 2 c)) (w (nth 3 c))) (sum (cdr xs) (+ s (car c) (at v 2) (at (nth 3 w) 0) (len (at v 0)) (len (nth 2 w)) (car (car (nth 1 c))))))))\n"
+                      "(def loop (k s) (if (= k 0) s (loop (- k 1) (+ s (sum (build 0 1040 nil) 0)))))\n(def main () (loop 60 0))\n"))
+         (gc-p (cat dir "/host_gc.aln")) (gc-h (cat dir "/host_gc_h.bin")) (gc-u (cat dir "/host_gc_u.bin"))
+         (_gcw (write-file gc-p gc-src))
+         (rgc-c (run-cmd-timeout 60 (list "build/alien-compiler" "--call" "xa-compile-air-m4b-elf-packed"
+                                          "--aln-file-arg" gc-p "--out-elf" gc-h "--" "--compiler-host")))
+         (rgc-d (run-cmd-timeout 60 (list "build/alien-compiler" "--call" "xa-compile-air-m4b-elf-packed" "--aln-file-arg" gc-p "--out-elf" gc-u)))
+         (rgc-h (if (fx= (nth 0 rgc-c) 0) (run-cmd (list gc-h "--gc-size" "65536" "--call" "main")) '(-1 "" "" "")))
+         (rgc-u (if (fx= (nth 0 rgc-d) 0) (run-cmd (list gc-u "--gc-size" "65536" "--call" "main")) '(-2 "" "" "")))
          (rbt-1 (if (fx= (nth 0 rbt-c) 0) (run-cmd (list bt-bin "--call" "caller" "--args" "(1 1)")) '(-1 "" "" "")))
          (rbt-2 (if (fx= (nth 0 rbt-c) 0) (run-cmd (list bt-bin "--call" "last-trap" "--args" "(1 1)")) '(-1 "" "" ""))))
     (->> fails
@@ -506,6 +530,33 @@
              (equal (nth 1 rshort)
                "((0 \"xfn_t\") (6 \"e\" \".L1\") (51) (191) (0 \".L1\") (9 \"rt_prim_oob\") (75) (21))\n"))
         (nth 1 rshort))
+      (check "x64-host-squeeze-shares-bump-across-cold-return"
+        (equal (nth 1 rsq-run)
+          "((0 \"xfn_t\") (14 11 12 48) (22 11 13) (5 \"a\" \".LS\") (1 0 12) (11 12 48) (0 \".LD\") (142 0 0 6152) (3 0 8 7) (3 0 16 6) (14 2 0 1) (142 0 24 6152) (3 0 32 2) (3 0 40 6) (11 0 25) (21) (0 \".LS\") (4 7 48) (9 \"rt_alloc\") (14 12 0 48) (7 \".LD\"))\n")
+        (nth 1 rsq-run))
+      (check "x64-host-squeeze-stops-at-shared-label"
+        (equal (nth 1 rsq-lbl)
+          "((0 \"xfn_t\") (5 \"e\" \".LD\") (1 0 12) (11 12 24) (0 \".LD\") (3 0 8 7) (1 0 12) (11 12 24) (3 0 8 7) (21) (14 12 0 24) (7 \".LD\"))\n")
+        (nth 1 rsq-lbl))
+      (check "x64-host-squeeze-rebases-stored-rax-and-disp8-limit"
+        (equal (nth 1 rsq-base)
+          "((0 \"xfn_t\") (1 0 12) (11 12 160) (14 0 0 24) (3 5 -16 0) (14 0 0 24) (3 0 8 7) (9 \"xfn_g\") (21))\n")
+        (nth 1 rsq-base))
+      (check "x64-host-squeeze-stops-at-frontier-read"
+        (equal (nth 1 rsq-r12)
+          "((0 \"xfn_t\") (1 0 12) (11 12 24) (3 0 8 12) (1 0 12) (11 12 24) (3 0 8 7) (4 0 7) (21))\n")
+        (nth 1 rsq-r12))
+      (check "x64-host-squeeze-live-gc64k-matches-user-compile"
+        (and (fx= (nth 0 rgc-h) 0) (fx= (nth 0 rgc-u) 0) (fx> (len (nth 1 rgc-h)) 4) (equal (nth 1 rgc-h) (nth 1 rgc-u)))
+        (cat "h=" (nth 1 rgc-h) (nth 3 rgc-h) " u=" (nth 1 rgc-u) (nth 3 rgc-u) " c=" (nth 3 rgc-c)))
+      (check "x64-host-squeeze-short-encodings"
+        (equal (nth 1 rsq-enc)
+          (cat "((0 \"xfn_t\") (38 1 14 -5) (48 \"" (bytes-byte 131) (bytes-byte 225) (bytes-byte 248)
+               "\") (48 \"" (bytes-byte 131) (bytes-byte 249) "h\") (5 \"ne\" \".LS\") (38 9 7 -5) (48 \"A" (bytes-byte 131) (bytes-byte 225) (bytes-byte 248)
+               "\") (48 \"A" (bytes-byte 129) (bytes-byte 249) (bytes-u32 136) "\") (142 5 -16 7) (21) (0 \".LS\") (9 \"rt_alloc\") (2 2 5 -16) (20 7) (48 \""
+               (bytes-byte 143) "E" (bytes-byte 240) "\") (20 7) (48 \"" (bytes-byte 143) (bytes-byte 133) (bytes-u32 4294967160)
+               "\") (7 \".LD\") (9 \"xfn_g\") (142 5 -16 7) (0 \".LD\") (142 5 -16 7) (7 \".LS\"))\n"))
+        (nth 1 rsq-enc))
       (host-check "x64-host-strip-p-host" (host-call m1-r "xa-be-x64-host-strip-p" " nil nil nil nil") "t\n")
       (host-check "x64-host-strip-p-user" (host-call m0-r "xa-be-x64-host-strip-p" " nil nil nil nil") "nil\n")
       (host-check "x64-host-strip-p-o2" (host-call m2-r "xa-be-x64-host-strip-p" " nil nil nil nil") "nil\n")
@@ -522,6 +573,57 @@
         (host-call m1-r "xa-be-a64-post-diet-p" (cat " " osf)) "t\n")
       (host-check "a64-post-diet-p-compiler-host-loop-opt"
         (host-call m1-r "xa-be-a64-post-diet-p" (cat " " lpf)) "t\n"))))
+
+;; Pin `xa-be-x64-host-strip` on one function: MIR `body` after the entry label must come out as `exp`.
+(def- squeeze-check ((name str) (body str) (exp str) (fails i64)) -> i64 (!io !exec)
+  (let ((r (comp-call "xa-be-x64-host-strip" (cat "(((0 \"xfn_t\") " body "))") nil)))
+    (check name (and (fx= (nth 0 r) 0) (equal (nth 1 r) (cat "((0 \"xfn_t\") " exp ")\n"))) (cat (nth 1 r) (nth 3 r)) fails)))
+
+;; A bump whose `add r12` flags reach reader `rd` must not join a run: the MIR stays whole for each reader in `rds`.
+(def- squeeze-flag-readers (rds (fails i64)) -> i64 (!io !exec)
+  (if (null rds) fails
+    (let ((ir (cat "(1 0 12) (11 12 24) (3 0 8 7) (1 0 12) (11 12 24) (3 0 8 6) " (car rds) " (21) (0 \".L1\") (21)")))
+      (squeeze-flag-readers (cdr rds) (squeeze-check (cat "x64-host-squeeze-keeps-flags-for " (car rds)) ir ir fails)))))
+
+;; Host-squeeze guards: RFLAGS readers, signed 32-bit limits, the two-sided disp8 `pop` range, and op 47's base label.
+(def- test-host-squeeze-guards ((fails i64)) -> i64 (!io !exec)
+  (->> fails
+    ;; jcc, cmovcc, setcc, adc, sbb, raw bytes, a jump to a reader, and a call to a local label.
+    (squeeze-flag-readers (list "(5 \"b\" \".L1\")" "(6 \"b\" \".L1\")" "(76 \"b\" 1 2)" "(140 \"b\" 1)" "(29 1 2)" "(30 1 2)" "(48 \"r\")"
+                            "(7 \".L2\") (0 \".L2\") (5 \"b\" \".L1\")" "(9 \".L1\")"))
+    ;; `add rax, -8` sets carry and `add rax, 16` does not, so a carry reader keeps the original immediate on logical rax.
+    (squeeze-check "x64-host-squeeze-keeps-add-rax-flags"
+      "(1 0 12) (11 12 24) (3 0 8 7) (1 0 12) (11 12 24) (3 0 8 6) (11 0 -8) (5 \"b\" \".L1\") (21) (0 \".L1\") (21)"
+      "(1 0 12) (11 12 48) (3 0 8 7) (3 0 32 6) (14 0 0 24) (11 0 -8) (5 \"b\" \".L1\") (21) (0 \".L1\") (21)")
+    ;; Flags that die behind a jump still let both cells share one bump.
+    (squeeze-check "x64-host-squeeze-shares-when-flags-die-behind-jump"
+      "(1 0 12) (11 12 24) (3 0 8 7) (1 0 12) (11 12 24) (3 0 8 6) (11 0 1) (7 \".L1\") (0 \".L1\") (22 1 2) (5 \"b\" \".L1\") (21)"
+      "(1 0 12) (11 12 48) (3 0 8 7) (3 0 32 6) (11 0 25) (7 \".L1\") (0 \".L1\") (22 1 2) (5 \"b\" \".L1\") (21)")
+    ;; A shifted displacement or immediate reaches 2147483647 and no further; past it the run ends on logical rax.
+    (squeeze-check "x64-host-squeeze-shift-i32-max"
+      "(1 0 12) (11 12 24) (1 0 12) (11 12 24) (14 1 0 2147483623) (4 0 7) (21)"
+      "(1 0 12) (11 12 48) (14 1 0 2147483647) (4 0 7) (21)")
+    (squeeze-check "x64-host-squeeze-shift-i32-overflow-lea"
+      "(1 0 12) (11 12 24) (1 0 12) (11 12 24) (14 1 0 2147483640) (3 0 8 7) (4 0 7) (21)"
+      "(1 0 12) (11 12 48) (14 0 0 24) (14 1 0 2147483640) (3 0 8 7) (4 0 7) (21)")
+    (squeeze-check "x64-host-squeeze-shift-i32-overflow-store"
+      "(1 0 12) (11 12 24) (1 0 12) (11 12 24) (3 0 2147483640 7) (4 0 7) (21)"
+      "(1 0 12) (11 12 48) (14 0 0 24) (3 0 2147483640 7) (4 0 7) (21)")
+    (squeeze-check "x64-host-squeeze-shift-i32-overflow-add"
+      "(1 0 12) (11 12 24) (1 0 12) (11 12 24) (3 0 8 7) (11 0 2147483640) (21)"
+      "(1 0 12) (11 12 48) (3 0 32 7) (14 0 0 24) (11 0 2147483640) (21)")
+    (squeeze-check "x64-host-squeeze-total-i32-overflow"
+      "(1 0 12) (11 12 2147483640) (3 0 8 7) (1 0 12) (11 12 24) (3 0 8 6) (4 0 7) (21)"
+      "(1 0 12) (11 12 2147483640) (3 0 8 7) (1 0 12) (11 12 24) (3 0 8 6) (4 0 7) (21)")
+    ;; `[rbp + 128]` needs a disp32 `pop`: a disp8 of 128 would clear `[rbp - 128]`.
+    (squeeze-check "x64-host-squeeze-pop-disp8-limit"
+      "(9 \"rt_alloc\") (142 5 127 7) (142 5 128 7) (142 5 -128 7) (7 \".L1\") (0 \".L1\") (21)"
+      (cat "(9 \"rt_alloc\") (20 7) (48 \"" (bytes-byte 143) "E" (bytes-byte 127) "\") (20 7) (48 \"" (bytes-byte 143) (bytes-byte 133) (bytes-u32 128)
+           "\") (20 7) (48 \"" (bytes-byte 143) "E" (bytes-byte 128) "\") (7 \".L1\") (0 \".L1\") (21)"))
+    ;; `(47 L base)` also names `base`, so a return label used as a table base is no private cold return.
+    (squeeze-check "x64-host-squeeze-counts-table-base-label"
+      "(5 \"a\" \".L2\") (1 0 12) (11 12 24) (0 \".L1\") (3 0 8 7) (1 0 12) (11 12 24) (3 0 8 6) (21) (0 \".L2\") (9 \"rt_alloc\") (14 12 0 24) (7 \".L1\") (47 \".L2\" \".L1\")"
+      "(5 \"a\" \".L2\") (1 0 12) (11 12 24) (0 \".L1\") (3 0 8 7) (1 0 12) (11 12 24) (3 0 8 6) (21) (0 \".L2\") (9 \"rt_alloc\") (14 12 0 24) (7 \".L1\") (47 \".L2\" \".L1\")")))
 
 ;; ---------------------------------------------------------------------------
 ;; 7. AIR Verifier Unit Tests (4-Mode CFG, Loop, Catch Checkpoint & Negatives)
@@ -2556,7 +2658,7 @@
          (f3 (test-meta-purity-and-vchk dir f2))
          (f4 (test-sync-op-tok dir f3))
          (f5 (test-forms-12-30-operands dir f4))
-         (f6 (test-compiler-host-diet-modes dir (test-kv-and-cflags dir f5)))
+         (f6 (test-host-squeeze-guards (test-compiler-host-diet-modes dir (test-kv-and-cflags dir f5))))
          (f7 (test-air-verifier f6))
          (f8 (test-xao-cap-source-dep dir f7))
          (f9 (test-shared-rt-abi-guard dir f8))

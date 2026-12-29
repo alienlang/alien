@@ -798,7 +798,7 @@
         ((equal op "trap")
          (if (pairp args)
            (let ((kind (str (xa-air-v-op-arg1 (car args)))))
-             (cons (if (equal kind "user") "rt_b_error" (xa-be-a64-trap-label kind)) acc))
+             (cons (if (equal kind "user") "rt_b_error" (xa-air-rt-trap-label kind)) acc))
            acc))
         ((equal op "unreachable") (cons "rt_err_type" acc))
         (t acc)))))

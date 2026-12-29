@@ -4,6 +4,7 @@
 ;;;   3. Multi-word `raw-mv` `call.rt` lowering hook (zero TC gs:[224] access)
 ;;;   4. Wave-4R-C/D exact-liveness folds: cmp-rm (388), 3-addr lea, prod/rmw/cmov/setcc-mov coalescing,
 ;;;      logic/unsigned test elision, upgraded cmp-mi32 (390)/or32-rm (391) fusion, post-FSL cleanup, NHR traps
+;;;   5. Compiler-host text squeeze: shared allocation bumps, short header kind tests, cold push/pop slot clears
 ;;; Pure vanilla Stage-0 ALIEN Lisp (100% tail-recursive, xa-be-x64-p3- namespace).
 ;;; Zero defvar/setq/while/lambda/macros, zero non-tail direct self-recursion.
 
@@ -2348,3 +2349,173 @@
          (nb (if (vecp blks) (vec-len blks) 0))
          (sp-m (if (fx= nb 0) nil (xa-be-x64-sch-scan-blks blks 0 nb vmap loc-map nil))))
     (if (null sp-m) nil (xa-air-opt-rebuild-fn fn (xa-be-x64-sch-rw-blks blks 0 nb sp-m (xa-air-fn-valtbl fn) 0 nil)))))
+
+;; ---- Compiler-host text squeeze (`--compiler-host` only, last MIR pass; see `xa-be-x64-host-strip`) ----
+
+;; True when `xs` starts with a bump step `(1 0 12)(11 12 n)`: `rax` = frontier, then `r12` += `n`.
+(def- xa-be-x64-host-bump-p (xs) -> bool
+  (and (pairp (cdr xs)) (fx= (car (car xs)) 1) (equal (car xs) '(1 0 12))
+       (fx= (car (cadr xs)) 11) (fx= (nth 1 (cadr xs)) 12) (fx> (nth 2 (cadr xs)) 0)))
+
+;; Classify `ins` for a bump run on base `rax`: `'kill` when it redefines `rax`, `'keep` when it leaves `rax` and `r12`
+;; alone, or nil when it ends the run (control flow, `r12` operands, frame teardown, and every opcode not listed).
+(def- xa-be-x64-host-bump-kind (ins)
+  (let ((a (if (pairp (cdr ins)) (nth 1 ins) nil)))
+    (case (car ins)
+      ((1 2 14) (cond ((or (fx= a 12) (fx= a 4) (fx= (nth 2 ins) 12)) nil) ((fx= a 0) 'kill) (t 'keep)))
+      ((4 15 16) (cond ((fx= a 12) nil) ((fx= a 0) 'kill) (t 'keep)))
+      (3 (if (or (fx= a 12) (fx= (nth 3 ins) 12)) nil 'keep))
+      (142 (if (fx= a 12) nil 'keep))
+      (11 (if (fx= a 0) 'kill nil))
+      (else nil))))
+
+;; Rewrite `ins` for a physical `rax` that sits `d` bytes below its logical value; nil when `ins` stores `rax` itself
+;; or when its displacement or immediate plus `d` leaves the signed 32-bit range.
+(def- xa-be-x64-host-bump-shift (ins (d i64))
+  (if (not (xa-be-x64-i32-fits (case (car ins) ((2 14) (fx+ (nth 3 ins) d)) ((3 142 11) (fx+ (nth 2 ins) d)) (else d)))) nil
+    (case (car ins)
+      (1 (if (fx= (nth 2 ins) 0) (list 14 (nth 1 ins) 0 d) ins))
+      ((2 14) (if (fx= (nth 2 ins) 0) (list (car ins) (nth 1 ins) 0 (fx+ (nth 3 ins) d)) ins))
+      (3 (cond ((fx= (nth 3 ins) 0) nil) ((fx= (nth 1 ins) 0) (list 3 0 (fx+ (nth 2 ins) d) (nth 3 ins))) (t ins)))
+      (142 (if (fx= (nth 1 ins) 0) (list 142 0 (fx+ (nth 2 ins) d) (nth 3 ins)) ins))
+      (11 (list 11 0 (fx+ (nth 2 ins) d)))
+      (else ins))))
+
+;; True when RFLAGS is overwritten before any instruction reads it on the path from `xs`, within `k` instructions; `tm`
+;; maps labels to their tails. Calls and returns pass no flags, and `imul` (37 77 283 284) writes CF and OF and leaves the
+;; rest undefined. Any opcode not known to keep or overwrite RFLAGS fails, so `jcc`, `setcc`, `cmov`, `adc`, `sbb` and raw
+;; bytes all count as reads.
+(def- xa-be-x64-host-flags-dead-p (xs tm (k i64)) -> bool
+  (if (or (null xs) (fx<= k 0)) nil
+    (let* ((ins (car xs)) (op (car ins)))
+      (cond
+        ((or (case op ((0 19 287 288) t) (else nil)) (xa-be-x64-p3-flag-transp-p ins)) (xa-be-x64-host-flags-dead-p (cdr xs) tm (fx- k 1)))
+        ((or (fx= op 7) (fx= op 8))
+         (or (not (xa-be-x64-peep-local-lbl-p (nth 1 ins))) (xa-be-x64-host-flags-dead-p (get tm (nth 1 ins)) tm (fx- k 1))))
+        ((fx= op 9) (not (xa-be-x64-peep-local-lbl-p (nth 1 ins))))
+        (t (case op ((37 77 283 284) t) (else (xa-be-x64-pp-r2-flags-dead-lt-p xs nil 1))))))))
+
+;; True when `xs` starts with a bump that can join a run of `tot` bytes: the new total stays a signed 32-bit immediate, and
+;; nothing reads the flags of the dropped `add`.
+(def- xa-be-x64-host-bump-join-p (xs (tot i64) tm) -> bool
+  (and (pairp xs) (xa-be-x64-host-bump-p xs) (xa-be-x64-i32-fits (fx+ tot (nth 2 (cadr xs)))) (xa-be-x64-host-flags-dead-p (cddr xs) tm 1024)))
+
+;; True when straight-line code from `xs` overwrites `rax` before reading it, within `k` instructions. Alien functions
+;; (`xfn_*`) take no input in `rax`, so a call or tail jump to one also ends its life.
+(def- xa-be-x64-host-rax-dead-p (xs (k i64)) -> bool
+  (if (or (null xs) (fx<= k 0)) nil
+    (let* ((ins (car xs)) (a (if (pairp (cdr ins)) (nth 1 ins) nil)))
+      (case (car ins)
+        ((7 9) (and (stringp a) (fx>= (len a) 4) (string-eq-at a 0 "xfn_")))
+        ((1 2 14) (cond ((fx= (nth 2 ins) 0) nil) ((fx= a 0) t) (t (xa-be-x64-host-rax-dead-p (cdr xs) (fx- k 1)))))
+        ((4 15 16 19) (if (fx= a 0) t (xa-be-x64-host-rax-dead-p (cdr xs) (fx- k 1))))
+        (3 (if (or (fx= a 0) (fx= (nth 3 ins) 0)) nil (xa-be-x64-host-rax-dead-p (cdr xs) (fx- k 1))))
+        ((11 12 142) (if (fx= a 0) nil (xa-be-x64-host-rax-dead-p (cdr xs) (fx- k 1))))
+        (0 (xa-be-x64-host-rax-dead-p (cdr xs) (fx- k 1)))
+        (else nil)))))
+
+;; Walk one straight-line bump run after its head. `d` = logical minus physical `rax`, `fr` = frontier minus physical
+;; `rax`, `tot` = bytes bumped so far. Later cells address off the first cell's `rax` (disp8 range, else rebase), so
+;; each saves its frontier copy and `r12` update. An `add rax` whose flags are read ends the run first. Returns
+;; `(list rev-out tot rest)`, restoring logical `rax` unless dead.
+(def- xa-be-x64-host-bump-run (xs (d i64) (fr i64) (tot i64) tm acc)
+  (if (xa-be-x64-host-bump-join-p xs tot tm)
+    (let ((n (nth 2 (cadr xs))))
+      (if (fx> (fx+ fr n) 128)
+        (xa-be-x64-host-bump-run (cddr xs) 0 n (fx+ tot n) tm (cons (list 14 0 0 fr) acc))
+        (xa-be-x64-host-bump-run (cddr xs) fr (fx+ fr n) (fx+ tot n) tm acc)))
+    (let ((k (if (null xs) nil (xa-be-x64-host-bump-kind (car xs)))))
+      (if (or (null k) (and (fx= (car (car xs)) 11) (not (fx= d 0)) (not (xa-be-x64-host-flags-dead-p (cdr xs) tm 1024))))
+        (list (if (or (fx= d 0) (xa-be-x64-host-rax-dead-p xs 16)) acc (cons (list 14 0 0 d) acc)) tot xs)
+        (let ((x (if (fx= d 0) (car xs) (xa-be-x64-host-bump-shift (car xs) d))))
+          (cond ((null x) (xa-be-x64-host-bump-run xs 0 (fx- fr d) tot tm (cons (list 14 0 0 d) acc)))
+                ((eq k 'kill) (list (cons x acc) tot (cdr xs)))
+                (t (xa-be-x64-host-bump-run (cdr xs) d fr tot tm (cons x acc)))))))))
+
+;; Map each label whose every reference is a cold allocation return `(14 12 0 n)(7 L)` to `n`; other labels map to -1,
+;; including the base label of `(47 L base)`.
+(def- xa-be-x64-host-bump-lbls (xs (n i64) (m !map)) -> !map
+  (if (null xs) m
+    (let* ((ins (car xs)) (op (car ins))
+           (l (case op ((7 8 9 17 47) (nth 1 ins)) ((5 6 15 16 180 420) (nth 2 ins)) (else nil)))
+           ((m1 !map) (if (and (fx= op 47) (pairp (cddr ins))) (put m (nth 2 ins) -1) m))
+           (v (if (or (fx= op 7) (fx= op 8)) n -1)) (old (if (null l) nil (get m1 l))))
+      (xa-be-x64-host-bump-lbls (cdr xs) (if (and (fx= op 14) (fx= (nth 1 ins) 12) (fx= (nth 2 ins) 0)) (nth 3 ins) -1)
+        (if (null l) m1 (put m1 l (if (or (null old) (fx= old v)) v -1)))))))
+
+;; Coalesce every bump run in `xs`; `lm` maps cold return labels to their bump, `tm` labels to their tails, and `pm`
+;; collects the new totals.
+(def- xa-be-x64-host-bump-loop (xs lm tm (pm !map) acc)
+  (cond
+    ((null xs) (cons (reverse acc) pm))
+    ((not (xa-be-x64-host-bump-p xs)) (xa-be-x64-host-bump-loop (cdr xs) lm tm pm (cons (car xs) acc)))
+    (t
+     (let* ((n (nth 2 (cadr xs))) (r0 (cddr xs)) (lbl (if (and (pairp r0) (fx= (car (car r0)) 0)) (nth 1 (car r0)) nil)))
+       (if (and (not (null lbl)) (not (equal (get lm lbl) n)))
+         (xa-be-x64-host-bump-loop r0 lm tm pm (cons (cadr xs) (cons (car xs) acc)))
+         (let* ((run (xa-be-x64-host-bump-run (if (null lbl) r0 (cdr r0)) 0 n n tm nil)) (tot (nth 1 run))
+                (a1 (cons (list 11 12 tot) (cons (car xs) acc))))
+           (xa-be-x64-host-bump-loop (nth 2 run) lm tm (if (null lbl) pm (put pm lbl tot))
+             (append (car run) (if (null lbl) a1 (cons (car r0) a1))))))))))
+
+;; Raw `pop qword [rbp + off]` (3 or 6 bytes); after `push 7` it clears a frame slot in 5 or 8 bytes instead of 8 or 11.
+(def- xa-be-x64-host-pop-slot ((off i64))
+  (list 48 (if (and (fx>= off -128) (fx<= off 127)) (cat (bytes-byte 143) (bytes-byte 69) (bytes-byte (fxand off 255)))
+             (cat (bytes-byte 143) (bytes-byte 133) (bytes-u32 (fxand off 4294967295))))))
+
+;; Raw 32-bit `and r, -8` or `cmp r, imm` (`ext` 4 or 7) for a zero-extended byte in `r`.
+(def- xa-be-x64-host-alu32 ((ext i64) (r i64) (imm i64))
+  (let ((rex (if (fx>= r 8) (bytes-byte 65) "")) (rm (bytes-byte (fxor 192 (fxor (fxshl ext 3) (fxand r 7))))))
+    (list 48 (if (fx<= imm 127) (cat rex (bytes-byte 131) rm (bytes-byte (fxand imm 255)))
+               (cat rex (bytes-byte 129) rm (bytes-u32 imm))))))
+
+;; True when `xs` starts with a header kind test `(2 r b d)(31 r 248)(10 r imm)` with `imm` in 0..255.
+(def- xa-be-x64-host-kind-test-p (xs) -> bool
+  (and (fx= (car (car xs)) 2) (pairp (cdr xs)) (pairp (cddr xs)) (fx= (car (cadr xs)) 31) (equal (nth 2 (cadr xs)) 248)
+       (fx= (nth 1 (cadr xs)) (nth 1 (car xs))) (fx= (car (car (cddr xs))) 10) (fx= (nth 1 (car (cddr xs))) (nth 1 (car xs)))
+       (fx>= (nth 2 (car (cddr xs))) 0) (fx<= (nth 2 (car (cddr xs))) 255)))
+
+;; Skip a run of frame-slot nil stores `(142 5 off 7)`; true when a jump or a cold allocation return follows it.
+(def- xa-be-x64-host-cold-nils-p (xs) -> bool
+  (cond ((null xs) nil)
+        ((and (fx= (car (car xs)) 142) (fx= (nth 1 (car xs)) 5) (equal (nth 3 (car xs)) 7)) (xa-be-x64-host-cold-nils-p (cdr xs)))
+        (t (or (fx= (car (car xs)) 7) (fx= (car (car xs)) 8) (and (fx= (car (car xs)) 14) (fx= (nth 1 (car xs)) 12))))))
+
+;; Next slot-clear state after `ins`: `'call` while only register loads and slot clears follow a call, else nil. That call
+;; already wrote the word below `rsp`, so a push there touches no live slot.
+(def- xa-be-x64-host-call-state (st ins)
+  (case (car ins)
+    ((9 59) 'call)
+    (142 st)
+    ((1 2) (if (or (fx= (nth 1 ins) 4) (fx= (nth 1 ins) 5)) nil st))
+    (else nil)))
+
+;; New bump total when `xs` starts with a cold allocation return `(14 12 0 n)(7 L)` whose label `L` is in `pm`, else nil.
+(def- xa-be-x64-host-ret-tot (xs pm)
+  (let ((ins (car xs)))
+    (if (and (fx= (car ins) 14) (fx= (nth 1 ins) 12) (fx= (nth 2 ins) 0) (pairp (cdr xs))
+             (or (fx= (car (cadr xs)) 7) (fx= (car (cadr xs)) 8)))
+      (get pm (nth 1 (cadr xs))) nil)))
+
+;; One pass over coalesced MIR: give cold allocation returns their run total from `pm`, shrink header kind tests to byte
+;; loads with 32-bit ALU forms, and clear cold-path slots with push/pop. `st` is `xa-be-x64-host-call-state`, or `'cold`
+;; inside a slot-clear run already proven cold.
+(def- xa-be-x64-host-squeeze-loop (xs pm st acc)
+  (if (null xs) (reverse acc)
+    (let* ((ins (car xs)) (nil-p (and (not (null st)) (fx= (car ins) 142) (fx= (nth 1 ins) 5) (equal (nth 3 ins) 7)))
+           (tot (xa-be-x64-host-ret-tot xs pm)))
+      (cond
+        ((and nil-p (or (eq st 'cold) (xa-be-x64-host-cold-nils-p (cdr xs))))
+         (xa-be-x64-host-squeeze-loop (cdr xs) pm 'cold (cons (xa-be-x64-host-pop-slot (nth 2 ins)) (cons '(20 7) acc))))
+        ((not (null tot)) (xa-be-x64-host-squeeze-loop (cdr xs) pm nil (cons (list 14 12 0 tot) acc)))
+        ((xa-be-x64-host-kind-test-p xs)
+         (let ((r (nth 1 ins)))
+           (xa-be-x64-host-squeeze-loop (cdr (cddr xs)) pm nil
+             (cons (xa-be-x64-host-alu32 7 r (nth 2 (car (cddr xs))))
+               (cons (xa-be-x64-host-alu32 4 r -8) (cons (list 38 r (nth 2 ins) (nth 3 ins)) acc))))))
+        (t (xa-be-x64-host-squeeze-loop (cdr xs) pm (xa-be-x64-host-call-state st ins) (cons ins acc)))))))
+
+;; Compiler-host text squeeze over final MIR `ir`: coalesced allocation bumps, then short encodings.
+(def xa-be-x64-host-squeeze (ir)
+  (let ((r (xa-be-x64-host-bump-loop ir (xa-be-x64-host-bump-lbls ir -1 (map)) (xa-be-x64-pp-lbl-tails ir (map)) (map) nil)))
+    (xa-be-x64-host-squeeze-loop (car r) (cdr r) nil nil)))

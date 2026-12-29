@@ -2938,13 +2938,6 @@
            (xa-air-hls-blks blks b nb nil 0 0 len-m idom seen hm sm nil nil (cons nb1 bacc) (or chg ichg))))
         ((fx< b nb) (let ((nv (xa-air-blk-insts (vec-ref blks b)))) (xa-air-hls-blks blks (fx+ b 1) nb nv 0 (vec-len nv) len-m idom seen hm sm nil nil bacc chg)))
         (t (list (xa-air-list-to-vec (reverse bacc)) hm sm chg))))
-;; Append hoisted `(l.sub L (i K))` instructions to their defining length blocks.
-(def- xa-air-hls-ins ((blks vec) (b i64) (nb i64) hm acc)
-  (if (fx>= b nb) (xa-air-list-to-vec (reverse acc))
-    (let* ((blk (vec-ref blks b)) (hi (get hm b)) (iv (xa-air-blk-insts blk)))
-      (xa-air-hls-ins blks (fx+ b 1) nb hm
-        (cons (if (null hi) blk (xa-air-mk-blk b (xa-air-blk-name blk) (xa-air-blk-params blk) (xa-air-opt-licm-vec-append iv 0 (vec-len iv) (reverse hi) nil) (xa-air-blk-term blk) (xa-air-blk-attrs blk))) acc)))))
-
 ;; True when `bnd` proves `av <s lv` strictly dominates the defining block of `use-v`.
 (def- xa-air-ple-bnd-dom-p (av use-v bnd db-m idom (nb i64)) -> bool
   (let ((fb (if (stringp av) (get bnd av) nil)) (ub (if (stringp use-v) (get db-m use-v) nil)))
@@ -2992,4 +2985,4 @@
               (let* ((idv (nth 2 (xa-air-opt-blks-pri-v blks (xa-air-fn-blkidx fn))))
                      (idom (if (fx> nb 4) (cons (xa-air-v-dom-euler idv nb) idv) idv))
                      (r (xa-air-hls-blks blks 0 nb nil 0 0 len-m idom (map) (map) (map) nil nil nil nil)))
-                (if (not (nth 3 r)) fn (let ((nfn (xa-air-opt-rebuild-fn fn (xa-air-opt-apply-subst-blks (xa-air-hls-ins (nth 0 r) 0 nb (nth 1 r) nil) 0 nb (nth 2 r) nil)))) (if (xa-air-opt-loop-fn-ok-p nfn) nfn fn)))))))))))
+                (if (not (nth 3 r)) fn (let ((nfn (xa-air-opt-rebuild-fn fn (xa-air-opt-apply-subst-blks (xa-air-r3hl-ins (nth 0 r) 0 nb (nth 1 r) nil) 0 nb (nth 2 r) nil)))) (if (xa-air-opt-loop-fn-ok-p nfn) nfn fn)))))))))))

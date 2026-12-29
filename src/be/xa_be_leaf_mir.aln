@@ -2451,22 +2451,13 @@
       (xa-fsc-tw-cand-ps (cdr ps) (fx+ i 1)
         (if (and (equal ty "val") (xa-air-opt-loop-kind-p fs "f64")) (put m (xa-air-v-param-name p) i) m)))))
 
-;; Mark any candidate var in `ops` (including `blk-ref`/`sw-arm`) as disallowed in `bad`.
-(def- xa-fsc-tw-ban-ops (ops cand bad)
-  (cond ((null ops) bad) ((not (pairp (car ops))) (xa-fsc-tw-ban-ops (cdr ops) cand bad))
-        ((eq (car (car ops)) 'var)
-         (let ((v (nth 1 (car ops)))) (xa-fsc-tw-ban-ops (cdr ops) cand (if (has cand v) (put bad v t) bad))))
-        ((eq (car (car ops)) 'blk-ref) (xa-fsc-tw-ban-ops (xa-append-fast (nth 2 (car ops)) (cdr ops)) cand bad))
-        ((eq (car (car ops)) 'sw-arm) (xa-fsc-tw-ban-ops (cons (nth 2 (car ops)) (cdr ops)) cand bad))
-        (t (xa-fsc-tw-ban-ops (cdr ops) cand bad))))
-
 ;; Verify all uses of `cand` vars in `blks[b..nb)` are strictly `(l.load f64 v 3)`, returning map `bad`.
 (def- xa-fsc-tw-check-uses ((blks vec) (b i64) (i i64) (nb i64) cand bad)
   (if (fx>= b nb) bad
     (let* ((blk (vec-ref blks b)) (iv (xa-air-blk-insts blk)) (ni (vec-len iv)))
       (if (fx>= i ni)
         (let* ((tm (xa-air-blk-term blk))
-               (b1 (if (null tm) bad (xa-fsc-tw-ban-ops (xa-air-term-args tm) cand bad))))
+               (b1 (if (null tm) bad (xa-lrt-ubp-mark-bad-ops (xa-air-term-args tm) cand bad))))
           (xa-fsc-tw-check-uses blks (fx+ b 1) 0 nb cand b1))
         (let* ((ins (vec-ref iv i)) (as (xa-air-inst-args ins))
                (ok-ld (and (equal (str (xa-air-inst-op ins)) "l.load") (fx= (xa-list-len as) 3)
@@ -2475,7 +2466,7 @@
                            (equal (xa-air-sroa-imm-int (nth 2 as)) 3)
                            (stringp (xa-air-sroa-dst1 ins))
                            (let ((v1 (xa-fsc-vnm (nth 1 as)))) (and (stringp v1) (has cand v1))))))
-          (xa-fsc-tw-check-uses blks b (fx+ i 1) nb cand (if ok-ld bad (xa-fsc-tw-ban-ops as cand bad))))))))
+          (xa-fsc-tw-check-uses blks b (fx+ i 1) nb cand (if ok-ld bad (xa-lrt-ubp-mark-bad-ops as cand bad))))))))
 
 ;; Substitute `(l.load f64 pnm 3)` with `(var pnm)` across `blks[b..nb)` for params in `ok-pns`.
 (def- xa-fsc-tw-rw-w-blks ((blks vec) (b i64) (nb i64) ok-pns nps sm acc)

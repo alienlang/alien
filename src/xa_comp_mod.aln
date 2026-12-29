@@ -1534,20 +1534,12 @@
     (let ((nm (get fmap i)))
       (xa-emit-scan-fid-map fmap (fx- i 1) lo (if (null nm) acc (cons (cons i nm) acc))))))
 
-;; Merge two ascending-`fid` `(fid . fname)` lists stably in O(|a| + |b|).
-(def- xa-emit-fid-merge (a b acc)
-  (cond
-    ((null a) (xa-rev-prepend acc b))
-    ((null b) (xa-rev-prepend acc a))
-    ((fx<= (car (car a)) (car (car b))) (xa-emit-fid-merge (cdr a) b (cons (car a) acc)))
-    (t (xa-emit-fid-merge a (cdr b) (cons (car b) acc)))))
-
 ;; Merge adjacent pairs of ascending `(fid . fname)` runs in one O(M) bottom-up pass.
 (def- xa-emit-fid-mpass (runs acc)
   (cond
     ((null runs) (reverse acc))
     ((null (cdr runs)) (reverse (cons (car runs) acc)))
-    (t (xa-emit-fid-mpass (cdr (cdr runs)) (cons (xa-emit-fid-merge (car runs) (nth 1 runs) nil) acc)))))
+    (t (xa-emit-fid-mpass (cdr (cdr runs)) (cons (xa-qs-pair-merge-asc (car runs) (nth 1 runs) nil) acc)))))
 
 ;; Bottom-up O(M log M) merge sort of singleton `(fid . fname)` runs for sparse `fid` tables.
 (def- xa-emit-fid-msort (runs)
