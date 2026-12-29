@@ -2337,6 +2337,8 @@
   (def strip-lean-comments ((txt str)) -> any
     (strip-lean-comments-loop txt 0 (len txt) 0 nil nil nil nil))
 
+  ;; True when `cert-txt` has no forbidden word and `tv_cert_main` states one of the pinned goals. It does not look at the
+  ;; import list: `run_verify.aln --audit-lean-file` does, for a file named `TvCert.lean` (see `verify-cert-with-lean`).
   (def check-cert-goal-pinned ((cert-txt str)) -> bool
     (let ((br (blank-lean-for-cert-pin cert-txt 0 (len cert-txt) 0 nil nil 0 nil)))
       (if (not (car br)) nil

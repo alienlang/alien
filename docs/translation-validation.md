@@ -45,8 +45,8 @@ build/alien --verify-compile -O2 --caps none --strict-types \
 ```bash
 # Re-check the emitted Lean 4.36.0 certificate directly via the proof gate.
 # Inside the repository the gate accepts resource limits only in registered
-# files, so check a copy outside it.
-d=$(mktemp -d) && cp build/my_lib.cert/TvCert.lean "$d/"
+# files, so check a copy outside it (/tmp by name: TMPDIR may point inside).
+d=$(mktemp -d /tmp/tv-cert.XXXXXX) && cp build/my_lib.cert/TvCert.lean "$d/"
 PATH="$PWD/build:$PATH" ./bench/verify/run_verify.aln \
   --lean "$(command -v lean)" --verify-acr-file "$d/TvCert.lean"
 ```
