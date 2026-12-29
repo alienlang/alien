@@ -23,7 +23,7 @@
            (obj (cat dir "/driver.o")) (leaf-o (cat dir "/shape.o")) (exe (cat dir "/driver")))
       (must-run "leaf object" (list "./build/alien" "--alien-s" "--file" leaf "--out-obj" leaf-o))
       (must-run (cat "driver " opt)
-        (list "./build/alien" opt "--lib-dir" "lib" "--lib-dir" "ext/ml/kernels" "--lib-dir" "ext/ml/rt_aln/submods"
+        (list "./build/alien" opt "--lib-dir" "lib" "--lib-dir" "ext/ml/kernels" "--lib-dir" "ext/ml/rt_aln" "--lib-dir" "ext/ml/rt_aln/submods"
               "--lib-dir" "tests/ml/fixtures" "--file" src "--out-obj" obj))
       (must-run "link" (list cc obj leaf-o "-o" exe "-lm" "-ldl"))
       (let ((out (must-run (cat "native driver " opt) (list exe))))

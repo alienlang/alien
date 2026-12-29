@@ -13,6 +13,7 @@
 ;;; succeeds.
 
 (module engine_diffusion
+  (import core.alloc_family :only (alloc-family))
   (import engine_diffusion_plan)
   (import engine_diffusion_gpu)
   (import engine_diffusion_weights)
@@ -935,23 +936,8 @@
 
   ;;; ---- Allocation audit ----
 
-  ;; Family of an audited allocator: host families 0..6, CUDA families 10..19, or -1.
-  (def diffusion-alloc-family ((name str)) -> i64
-    (let ((async (or (s/contains name "Async") (s/contains name "FromPool")))
-          (starts (lambda ((p str)) -> bool (s/starts-with name p))))
-      (cond ((equal name "malloc") 0) ((equal name "calloc") 1) ((equal name "realloc") 2)
-            ((equal name "posix_memalign") 3) ((equal name "aligned_alloc") 4) ((equal name "mmap") 5)
-            ((equal name "sbrk") 6) ((or (starts "cudaHostAlloc") (starts "cudaMallocHost")) 12)
-            ((starts "cudaFreeHost") 13) ((starts "cudaMalloc") (if async 14 10))
-            ((starts "cudaFree") (if async 15 11))
-            ((or (starts "cuMemAlloc") (starts "cuMemHostAlloc") (starts "cuArrayCreate") (starts "cuArray3DCreate")
-                 (starts "cuMipmappedArrayCreate"))
-             (if async 18 16))
-            ((or (starts "cuMemFree") (starts "cuArrayDestroy") (starts "cuMipmappedArrayDestroy")) (if async 18 17))
-            ((or (starts "cuMemCreate") (starts "cuMemMap") (starts "cuMemUnmap") (starts "cuMemRelease")
-                 (starts "cuMemAddress"))
-             19)
-            (t -1))))
+  ;; Family of an audited allocator: host families 0..6, CUDA families 10..19, or -1. Exact shared table.
+  (def diffusion-alloc-family ((name str)) -> i64 (alloc-family name))
   (def- bump ((v (pvec i64)) (i i64)) -> (pvec i64) (pvec-set v i (fx+ (pvec-ref v i) 1)))
   ;; Counts one allocation when its side of the audit is armed.
   (def (diffusion-gate-record d) ((ss (Sess d)) (name str)) -> (Sess d)
