@@ -1027,7 +1027,7 @@
     (check ctx "kvq split reduce"
            (equal (launch-name ctx (last-launch ctx)) "alien_kvq_reduce_f32")))
   (let ((r (ok! ctx "PAGED_KV_QUANT_PLAN" (list "fp8" "bf16" "2" "8" "2" "128" "64"))))
-    (check ctx "kvq plan reply" (stringp (cdr r))))
+    (check ctx "kvq plan reply" (and (stringp (cdr r)) (equal (cdr r) "8 1 4 16 133120 64"))))
   (err! ctx "PAGED_KV_QUANT_PLAN" (list "fp8" "bf16" "0" "8" "2" "128" "64"))
   (err! ctx "PAGED_KV_WRITE_INT8" nil))
 

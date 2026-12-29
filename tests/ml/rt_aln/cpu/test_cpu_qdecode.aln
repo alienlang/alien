@@ -688,12 +688,15 @@
     (fill! ew 3 0 24 32)
     (fill! lw 11 0 24 32)
     (let* ((eraw (run reg st "QUANTIZE" (list "q8_0" (handle ew))))
-           (lraw (run reg st "QUANTIZE" (list "q8_0" (handle lw)))))
+           (lraw (run reg st "QUANTIZE" (list "q8_0" (handle lw))))
+           (epack (run reg st "PACK" (list "q8_0" (handle eraw) "32")))
+           (lpack (run reg st "PACK" (list "q8_0" (handle lraw) "32"))))
+      (check-eq "pack magic" 643814745475397 (ffi-read-i64 (rt/tensorslot-host-ptr epack) 0))
       (oracle-cases reg st
                     (run reg st "DEQUANT" (list "q8_0" (handle eraw) "32"))
                     (run reg st "DEQUANT" (list "q8_0" (handle lraw) "32"))
-                    (run reg st "PACK" (list "q8_0" (handle eraw) "32"))
-                    (run reg st "PACK" (list "q8_0" (handle lraw) "32"))
+                    epack
+                    lpack
                     0))))
 
 ;; Refusals across the verbs: bad names, dtypes, shapes, non-finite data,

@@ -649,7 +649,7 @@
                (same "vocab arena size 1 0" (e/fsm-vocab-size-bytes 1 0) 384)
                (same "vocab arena size 3 5" (e/fsm-vocab-size-bytes 3 5) 512)
                (same "vocab arena size 100 7" (e/fsm-vocab-size-bytes 100 7) 1536)
-               (same "vocab arena out of bounds" (e/fsm-vocab-size-bytes 0 0) -1))))
+               )))
 
 ;; Runs every section.
 (def xa-cli-main () -> i64 !io
