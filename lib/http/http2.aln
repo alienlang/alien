@@ -940,13 +940,12 @@
            (t (headers-route c1 sid es dep fs ev out)))))
       (t (values (h2conn-with-hb c (make-h2block sid kind es promised dep (list frag) (len frag) 0)) ev out))))
 
-  ;; CONTINUATION: same stream as the open block, within the octet and frame-count caps.
+  ;; CONTINUATION after feed-loop checked adjacency and stream ID: enforce octet and frame-count caps.
   (def- on-continuation ((c H2Conn) (sid i64) (eh bool) (frag str) (ev (list H2Event)) (out (list str))) -> Step
     (let* ((b (h2conn-hb c))
            (nb (fx+ (h2block-bytes b) (len frag)))
            (lim (h2conn-limits c)))
       (cond
-        ((not (fx= sid (h2block-stream b))) (fail c 1 "http2: CONTINUATION on a different stream" ev out))
         ((fx> nb (h2limits-max-header-block lim)) (fail c 11 "http2: header block exceeds max-header-block" ev out))
         ((fx>= (h2block-count b) (h2limits-max-continuations lim)) (fail c 11 "http2: too many CONTINUATION frames" ev out))
         (t (let ((parts2 (cons frag (h2block-parts b))))
@@ -1124,21 +1123,10 @@
                           (values c (cons (EvPing d) ev) (cons (fr/h2-encode-ping d t) out))))
       ((fr/FGoaway last code debug) (on-goaway c last code debug ev out))
       ((fr/FWindowUpdate sid inc) (on-window c sid inc ev out))
-      ((fr/FContinuation _ _ _) (fail c 1 "http2: CONTINUATION without a preceding HEADERS or PUSH_PROMISE" ev out))
+      ((fr/FContinuation sid eh frag)
+       (if (fx> (h2block-stream (h2conn-hb c)) 0) (on-continuation c sid eh frag ev out)
+         (fail c 1 "http2: CONTINUATION without a preceding HEADERS or PUSH_PROMISE" ev out)))
       ((fr/FUnknown _ _ _ _) (values c ev out))))
-
-  ;; Dispatches one parsed frame, enforcing CONTINUATION adjacency and SETTINGS-first.
-  (def- on-frame ((c H2Conn) (f fr/H2Frame) (ev (list H2Event)) (out (list str))) -> Step
-    (cond
-      ((fx> (h2block-stream (h2conn-hb c)) 0)
-       (match f
-         ((fr/FContinuation sid eh frag) (on-continuation c sid eh frag ev out))
-         (_ (fail c 1 "http2: expected CONTINUATION" ev out))))
-      ((fx= (h2conn-phase c) 1)
-       (match f
-         ((fr/FSettings ack ps) (if ack (fail c 1 "http2: first frame must be SETTINGS" ev out) (on-settings c ps ev out)))
-         (_ (fail c 1 "http2: first frame must be SETTINGS" ev out))))
-      (t (on-frame-open c f ev out))))
 
   ;; Unconsumed tail of buf from off.
   (def- tail-of ((buf str) (off i64)) -> str
@@ -1200,16 +1188,14 @@
                   "http2: too many consecutive frames without progress"
                   "")))))
 
-  ;; A frame the codec rejected for one stream (PRIORITY of the wrong length or depending on itself, WINDOW_UPDATE
-  ;; with a zero increment), typed by its header octet ty: inside a header block or before SETTINGS it is a
-  ;; connection error; on an idle stream WINDOW_UPDATE is a connection PROTOCOL_ERROR while PRIORITY is dropped (no
+  ;; A frame the codec rejected for one stream, after feed-loop checked SETTINGS-first and header-block adjacency.
+  ;; On an idle stream WINDOW_UPDATE is a connection PROTOCOL_ERROR while PRIORITY is dropped (no
   ;; RST_STREAM on an idle stream, and the stream stays idle); on a closed stream or a peer stream above the
   ;; last-stream id of our GOAWAY it is ignored; WINDOW_UPDATE on a reserved (remote) stream is a connection
   ;; PROTOCOL_ERROR whatever its increment (RFC 9113 Section 5.1); otherwise the stream is reset.
   (def- on-frame-error ((c H2Conn) (ty i64) (sid i64) (code i64) (msg str) (ev (list H2Event)) (out (list str))) -> Step
     (let ((st (get (h2conn-streams c) sid)))
       (cond
-        ((or (fx> (h2block-stream (h2conn-hb c)) 0) (fx= (h2conn-phase c) 1)) (fail c 1 "http2: unexpected frame" ev out))
         ((and (null st) (above-goaway c sid)) (values c ev out))
         ((and (null st) (idle-id c sid))
          (if (fx= ty 8) (fail c 1 "http2: WINDOW_UPDATE on an idle stream" ev out) (values c ev out)))
@@ -1233,7 +1219,7 @@
     (let* ((k (frame-kind f))
            (empty-ok (and (not (fx= k 1)) (fx= (h2ids-empty (h2conn-ids c)) 0))))
       (bind ((c1 H2Conn) (why str)) (if empty-ok (values c "") (empty-gate c k))
-        (bind ((c2 H2Conn) (ev2 (list H2Event)) (out2 (list str))) (if (fx= (len why) 0) (on-frame c1 f ev out) (fail c1 11 why ev out))
+        (bind ((c2 H2Conn) (ev2 (list H2Event)) (out2 (list str))) (if (fx= (len why) 0) (on-frame-open c1 f ev out) (fail c1 11 why ev out))
           (let* ((prog (and (not (eq ev2 ev)) (progress-in ev2 ev)))
                  (idle-ok (or (fx= (h2conn-phase c2) 3) (and prog (fx= (h2ids-idle (h2conn-ids c2)) 0)))))
             (bind ((c3 H2Conn) (why2 str)) (if idle-ok (values c2 "") (idle-gate c2 k prog))
@@ -1253,8 +1239,8 @@
           (bind ((c4 H2Conn) (ev4 (list H2Event)) (out4 (list str))) (fail c3 11 why2 ev2 out2)
             (values c4 ev4 out4 (new-bytes out4 out ob)))))))
 
-  ;; Parses and handles frames from off until more input is needed or the connection closes; after every frame the
-  ;; reply octets of this feed (ob) are checked against max-reply-bytes, so a flood stops at the cap.
+  ;; Checks SETTINGS-first and CONTINUATION adjacency from nine header octets before buffering or dispatching.
+  ;; Exact EOF avoids parser/buffer allocations; every frame still checks this feed's automatic reply cap.
   (def- feed-loop ((c H2Conn) (buf str) (off i64) (ev (list H2Event)) (out (list str)) (ob i64))
     -> (values H2Conn (list H2Event) (list str) i64)
     (cond
@@ -1268,6 +1254,18 @@
            ((fx= pr 0) (values (h2conn-with-buf c (make-h2in (tail-of buf off) nil 0 24)) ev out ob))
            (t (bind ((c2 H2Conn) (ev2 (list H2Event)) (out2 (list str))) (fail c 1 "http2: invalid connection preface" ev out)
                 (values c2 ev2 out2 (new-bytes out2 out ob)))))))
+      ((fx= off (len buf)) (values c ev out ob))
+      ((and (fx>= (fx- (len buf) off) 9)
+            (or (and (fx= (h2conn-phase c) 1)
+                     (or (not (fx= (byte buf (fx+ off 3)) 4)) (not (fx= (fxand (byte buf (fx+ off 4)) 1) 0))))
+                (and (fx> (h2block-stream (h2conn-hb c)) 0)
+                     (or (not (fx= (byte buf (fx+ off 3)) 9))
+                         (not (fx= (fxand (bytes-u32be-at buf (fx+ off 5)) 2147483647) (h2block-stream (h2conn-hb c))))))))
+       (bind ((c2 H2Conn) (ev2 (list H2Event)) (out2 (list str)))
+           (fail c 1 (cond ((fx= (h2conn-phase c) 1) "http2: first frame must be SETTINGS")
+                           ((not (fx= (byte buf (fx+ off 3)) 9)) "http2: expected CONTINUATION")
+                           (t "http2: CONTINUATION on a different stream")) ev out)
+         (values c2 ev2 out2 (new-bytes out2 out ob))))
       (t (match (fr/h2-frame-parse buf off (h2settings-max-frame-size (h2conn-local c)))
            ((fr/H2NeedMore k) (values (h2conn-with-buf c (make-h2in (tail-of buf off) nil 0 k)) ev out ob))
            ((fr/H2ConnErr code msg) (bind ((c2 H2Conn) (ev2 (list H2Event)) (out2 (list str))) (fail c code msg ev out)

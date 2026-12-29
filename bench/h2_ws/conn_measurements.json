@@ -1,0 +1,230 @@
+{
+  "base_revision": "07db94c8b40acad0bc4be50dc04e3b2b514405f7",
+  "faults_detected": [
+    "server-push-zero-refused",
+    "server-push-zero-not-applied",
+    "server-push-one-accepted",
+    "server-push-two-accepted",
+    "continuation-lockout",
+    "continuation-wrong-id",
+    "settings-first",
+    "settings-first-ack",
+    "eof-drops-input",
+    "continuation-without-block",
+    "continuation-count",
+    "initial-settings-error-text",
+    "continuation-error-text",
+    "continuation-id-error-text"
+  ],
+  "size": {
+    "native_definition": "Sum of PT_LOAD p_filesz; executable PT_LOAD p_filesz reported separately as code.",
+    "native_flags": "--strict-types --caps io",
+    "outputs": [
+      {
+        "binary": "base-O2-aarch64-linux",
+        "code_bytes": 374624,
+        "file_bytes": 424104,
+        "loadable_bytes": 424104
+      },
+      {
+        "binary": "base-O2-wasm32-wasi",
+        "code_bytes": 143318,
+        "file_bytes": 160555,
+        "loadable_bytes": 160555
+      },
+      {
+        "binary": "base-O2-x86-64-linux",
+        "code_bytes": 494942,
+        "file_bytes": 540544,
+        "loadable_bytes": 539870
+      },
+      {
+        "binary": "base-Os-aarch64-linux",
+        "code_bytes": 237696,
+        "file_bytes": 284472,
+        "loadable_bytes": 284472
+      },
+      {
+        "binary": "base-Os-wasm32-wasi",
+        "code_bytes": 140491,
+        "file_bytes": 157730,
+        "loadable_bytes": 157730
+      },
+      {
+        "binary": "base-Os-x86-64-linux",
+        "code_bytes": 314270,
+        "file_bytes": 357136,
+        "loadable_bytes": 356014
+      },
+      {
+        "binary": "head-O2-aarch64-linux",
+        "code_bytes": 374176,
+        "file_bytes": 423576,
+        "loadable_bytes": 423576
+      },
+      {
+        "binary": "head-O2-wasm32-wasi",
+        "code_bytes": 143353,
+        "file_bytes": 160549,
+        "loadable_bytes": 160549
+      },
+      {
+        "binary": "head-O2-x86-64-linux",
+        "code_bytes": 494430,
+        "file_bytes": 540320,
+        "loadable_bytes": 539134
+      },
+      {
+        "binary": "head-Os-aarch64-linux",
+        "code_bytes": 237504,
+        "file_bytes": 284272,
+        "loadable_bytes": 284208
+      },
+      {
+        "binary": "head-Os-wasm32-wasi",
+        "code_bytes": 140526,
+        "file_bytes": 157724,
+        "loadable_bytes": 157724
+      },
+      {
+        "binary": "head-Os-x86-64-linux",
+        "code_bytes": 314206,
+        "file_bytes": 357040,
+        "loadable_bytes": 355854
+      }
+    ],
+    "wasm_definition": "Eight-byte module header plus all non-custom sections including section headers; code is section 10 payload length.",
+    "wasm_flags": "--strict-types --caps io --wasm-compact --wasm-no-tail-call --wasm-no-eh --wasm-strip"
+  },
+  "source": "bench/h2_ws/conn_driver.aln",
+  "timing": {
+    "affinity": "unpinned",
+    "host": "shared",
+    "optimization": "-O2",
+    "order": "base/head in odd rounds, head/base in even rounds",
+    "rounds": 12,
+    "scope": "Codec-only wall time; fixture setup excluded. Immutable prebuilt server state reused for each feed; not end-to-end network throughput.",
+    "target": "x86-64-linux",
+    "warmup_iterations": 10000,
+    "warmups_per_arm_per_workload": 3,
+    "workloads": [
+      {
+        "base_median_ns": 162070403.0,
+        "base_ns": [
+          173643747,
+          174959526,
+          159633665,
+          166082805,
+          163820564,
+          156084507,
+          163530896,
+          159232958,
+          155199620,
+          168712581,
+          158225465,
+          160609910
+        ],
+        "checksum": 18000000,
+        "frames_per_feed": 1,
+        "head_median_ns": 127907909.5,
+        "head_ns": [
+          134335493,
+          126310921,
+          164168892,
+          133746053,
+          123942189,
+          126972901,
+          128978274,
+          125011285,
+          122355770,
+          122339476,
+          128842918,
+          136885980
+        ],
+        "iterations": 1000000,
+        "median_reduction_percent": 21.0787983910918,
+        "median_speedup": 1.2670866378282886,
+        "paired_median_reduction_percent": 21.145717874631096,
+        "workload": "ping"
+      },
+      {
+        "base_median_ns": 193029173.0,
+        "base_ns": [
+          194272558,
+          253401119,
+          193081066,
+          187867122,
+          190477951,
+          190984677,
+          192977280,
+          193782547,
+          191157358,
+          211010555,
+          198622675,
+          190616981
+        ],
+        "checksum": 10000000,
+        "frames_per_feed": 1,
+        "head_median_ns": 158452928.5,
+        "head_ns": [
+          156161885,
+          162198532,
+          160093589,
+          156377260,
+          160953549,
+          154234140,
+          157056367,
+          162247015,
+          159849490,
+          155924836,
+          160434495,
+          154640905
+        ],
+        "iterations": 1000000,
+        "median_reduction_percent": 17.912445027156597,
+        "median_speedup": 1.218211457669588,
+        "paired_median_reduction_percent": 18.743776413794155,
+        "workload": "settings"
+      },
+      {
+        "base_median_ns": 166103971.5,
+        "base_ns": [
+          171918709,
+          159943623,
+          177430212,
+          160341284,
+          165299480,
+          160482788,
+          156432724,
+          180387964,
+          180697292,
+          166908463,
+          158911572,
+          171841052
+        ],
+        "checksum": 28800000,
+        "frames_per_feed": 16,
+        "head_median_ns": 157105461.5,
+        "head_ns": [
+          154477327,
+          155144476,
+          150063414,
+          158785612,
+          155226059,
+          156351051,
+          163559089,
+          162342700,
+          156417381,
+          163889018,
+          163496745,
+          157793542
+        ],
+        "iterations": 100000,
+        "median_reduction_percent": 5.4173960554579565,
+        "median_speedup": 1.0572768757628455,
+        "paired_median_reduction_percent": 4.547283446254396,
+        "workload": "batch"
+      }
+    ]
+  }
+}

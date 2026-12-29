@@ -1,0 +1,29 @@
+;;; Sans-I/O HTTP/2 feed benchmark and cross-target footprint entry point.
+;;; Run the compiled binary with --call main -- [ping|batch|settings] [iterations].
+;;; Each timed feed reuses immutable, prebuilt connection state; fixture setup is excluded.
+
+(import http.http2 :as h2)
+(import http.http2_frame :as fr)
+
+;; Ready server outside the timed frame-processing loop.
+(def- server () -> h2/H2Conn
+  (bind ((c h2/H2Conn) (_hello str)) (h2/h2-conn-new t (h2/h2-settings-default) (h2/h2-limits-default))
+    (bind ((next h2/H2Conn) (_ev (list h2/H2Event)) (_out str))
+        (h2/h2-conn-feed c (cat (fr/h2-preface) (fr/h2-encode-settings nil) (fr/h2-encode-settings-ack))) next)))
+
+;; Each iteration processes the same valid feed on immutable connection state.
+(def- run ((c h2/H2Conn) (wire str) (n i64) (sum i64)) -> i64
+  (if (fx<= n 0) sum
+    (bind ((next h2/H2Conn) (ev (list h2/H2Event)) (out str)) (h2/h2-conn-feed c wire)
+      (if (h2/h2-conn-closed next) (error "unexpected connection closure")
+        (run c wire (fx- n 1) (fx+ sum (fx+ (fx+ (len ev) (len out)) (h2/h2-conn-buffered next))))))))
+
+;; Timed single-frame and batch workloads exclude fixture construction and input generation.
+(def main () -> str !io
+  (let* ((args (cli-args)) (mode (if (null args) "ping" (car args)))
+         (n (if (null (cdr args)) 200000 (int (cadr args))))
+         (c (server)) (ping (fr/h2-encode-ping "12345678" nil))
+         (wire (cond ((equal mode "batch") (cat ping ping ping ping ping ping ping ping ping ping ping ping ping ping ping ping))
+                     ((equal mode "settings") (fr/h2-encode-settings nil)) (t ping)))
+         (start (sys-time-ns)) (sum (run c wire n 0)) (ns (fx- (sys-time-ns) start)))
+    (cat mode " n=" (str n) " checksum=" (str sum) " ns=" (str ns))))
