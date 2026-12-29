@@ -23,7 +23,8 @@
 ;;;         lib/result.aln passed with --file-arg), the str hex/replace-all heap bound
 ;;;         (tests/core/str_mem_test.aln: each case in its own process under --gc-stats, PEAK_LIVE <= 96 MiB, -O1/-O2),
 ;;;         and the prof JSON decoder heap bound (tests/core/prof_mem_test.aln: 16 MB escape-heavy strings through
-;;;         json-decode and parse-profile-json, each case in its own process, PEAK_LIVE <= 96 MiB, -O1/-O2)
+;;;         json-decode and parse-profile-json, each case in its own process, PEAK_LIVE <= 96 MiB, -O1/-O2), with its
+;;;         100,000 distinct folded stacks in a 29 MiB heap (-O1/-O2/-Os)
 ;;;   os    sh/bench/testkit live suite (built ELF run with --call main; GC64K via --gc-size 65536)
 ;;;   fastpaths  cross-library regressions (tests/core/lib_fastpaths_test.aln), plus atomic writes with a 255-byte
 ;;;         basename and the fs_safe contract when CWD has been removed (-O1 and -O1 GC64K binaries).
@@ -6653,7 +6654,7 @@
     (sec "fs" '((ra run-modes "fs_safe" "tests/core/fs_safe_test.aln" nil "ALL_TESTS_PASSED" all)
       (ra run-modes "r18_audit" "tests/core/r18_audit_test.aln" nil "ALL_TESTS_PASSED" all)))
     ;; Section pure: str/sjson/cli, prof and stdlib regression tests, in every mode, plus the str and
-    ;; prof heap bounds (each case in its own process, PEAK_LIVE <= 96 MiB).
+    ;; prof heap bounds (each case in its own process, PEAK_LIVE <= 96 MiB, folded stacks in a 29 MiB heap).
     (sec "pure" '((ra run-modes "script_pure --caps none" "tests/core/script_pure_test.aln" ("--caps" "none") "wave1-cli-ok)" all)
       (ra run-opt-fallback-dual "db.embed_wasm_accounts (9 @opt-hot)" "lib/db/embed_wasm_accounts.aln")
       (ra run-modes "script_pure --caps none --check-contracts" "tests/core/script_pure_test.aln" ("--caps" "none" "--check-contracts") "wave1-cli-ok)"
@@ -6706,6 +6707,15 @@
         ("str-bytes-to-hex" "str-hex-to-bytes" "str-replace-bytes" "str-replace-words") "STR_MEM_OK" (mem 100663296 1073741824 0) (o1 o2))
       (rat run-peak-live-cases "prof_mem" "tests/core/prof_mem_test.aln" strict ("json-escapes" "json-unicode" "json-surrogates" "profile-json")
         "PROF_MEM_OK" (mem 100663296 1073741824 0) (o1 o2))
+      (r run-marker-check "prof 100,000 distinct folded stacks in a 29 MiB heap -O1"
+        (alien "-O1" "--gc-size" "65536" "--gc-max-heap" "30408704" "--strict-types" "--caps" "none" "--lib-dir" "lib"
+          "--file" "tests/core/prof_mem_test.aln" "--run" "folded-distinct") nil "PROF_MEM_OK")
+      (r run-marker-check "prof 100,000 distinct folded stacks in a 29 MiB heap -O2"
+        (alien "-O2" "--gc-size" "65536" "--gc-max-heap" "30408704" "--strict-types" "--caps" "none" "--lib-dir" "lib"
+          "--file" "tests/core/prof_mem_test.aln" "--run" "folded-distinct") nil "PROF_MEM_OK")
+      (r run-marker-check "prof 100,000 distinct folded stacks in a 29 MiB heap -Os"
+        (alien "-Os" "--gc-size" "65536" "--gc-max-heap" "30408704" "--strict-types" "--caps" "none" "--lib-dir" "lib"
+          "--file" "tests/core/prof_mem_test.aln" "--run" "folded-distinct") nil "PROF_MEM_OK")
       (rat run-peak-live-cases "lsp_mem" "tests/stdlib/text/lsp_mem_test.aln" ("--strict-types" "--caps" "fs-ro") ("lsp-pct-decode" "lsp-uri-to-path")
         "LSP_MEM_OK" (mem 67108864 201326592 163840) (o1 o2))
       (ra run-modes "wire_checked --strict-types --caps none" "tests/core/wire_checked_test.aln" strict "WIRE_CHECKED_OK wasm+hpack+h2 ALL_TESTS_PASSED"

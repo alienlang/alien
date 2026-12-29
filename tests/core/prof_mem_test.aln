@@ -7,7 +7,9 @@
 ;;; once per mode and runs every case in its own process with --gc-stats, requiring PEAK_LIVE <= 96 MiB: the decoder
 ;;; kept a list cell per escape (plus a one-character string) and per unescaped run until the closing quote, so the
 ;;; cases peaked at 152-784 MB live (now 16-17 MB, writing into one buffer). main runs all cases in one process as a
-;;; plain functional check. Compile with `--strict-types --caps none`.
+;;; plain functional check. folded-distinct parses 100,000 distinct folded stacks; tests/run_pkg_test.aln runs it in
+;;; a 29 MiB heap (--gc-max-heap), which fails when the tables behind the rows stay alive while the rows are sorted.
+;;; Compile with `--strict-types --caps none`.
 
 (import devtools.prof :as prof)
 (import result :as r)
@@ -66,6 +68,39 @@
         (_ nil))
       "parse-profile-json 8M \\n escapes in a frame name")))
 
+;; Folded lines "root;f<i> 1" for i in i..n.
+(def- distinct-lines ((i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str sb)
+    (distinct-lines (fx+ i 1) n (strbuf-push-str! (strbuf-push-i64! (strbuf-push-str! sb "root;f") i) " 1\n"))))
+
+;; Bytewise a < b from byte i on.
+(def- name-lt ((a str) (b str) (i i64)) -> bool
+  (cond
+    ((fx>= i (len b)) nil)
+    ((fx>= i (len a)) t)
+    ((fx= (byte a i) (byte b i)) (name-lt a b (fx+ i 1)))
+    (t (fx< (byte a i) (byte b i)))))
+
+;; True when rows holds k functions of self and inclusive weight 1 in rising name order, then root with inclusive weight k.
+(def- distinct-rows? ((rows (list prof/Row)) (k i64) (left i64) (prev str)) -> bool
+  (if (null rows)
+    nil
+    (let* ((x (car rows))
+           (nm (prof/row-name x)))
+      (if (fx= left 0)
+        (and (null (cdr rows)) (equal nm "root") (fx= (prof/row-self x) 0) (fx= (prof/row-total x) k))
+        (and (fx= (prof/row-self x) 1) (fx= (prof/row-total x) 1) (name-lt prev nm 0)
+             (distinct-rows? (cdr rows) k (fx- left 1) nm))))))
+
+;; parse-folded reads 100,000 distinct stacks into one row per function.
+(def folded-distinct () -> str
+  (verdict
+    (match (prof/parse-folded (distinct-lines 0 100000 (strbuf-new 2000000)))
+      ((r/Ok p) (and (fx= (prof/profile-total p) 100000) (distinct-rows? (prof/profile-rows p) 100000 100000 "")))
+      (_ nil))
+    "parse-folded 100,000 distinct stacks"))
+
 ;; The first failing case's message, or PROF_MEM_OK when every case passes.
 (def- run-all ((cases (list (fn () str)))) -> str
   (if (null cases)
@@ -75,4 +110,4 @@
 
 ;; Runs every case in one process (heap bounds are checked per case by tests/run_pkg_test.aln).
 (def main () -> str
-  (run-all (list json-escapes json-unicode json-surrogates profile-json)))
+  (run-all (list json-escapes json-unicode json-surrogates profile-json folded-distinct)))
