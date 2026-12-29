@@ -222,6 +222,16 @@
 (def xav-s-fwd-seed ((z map) ec v) -> map
   (if (mapp ec) (map-fold (lambda ((m map) (k str) _v) -> map (put m k v)) z ec) z))
 
+;; Only an explicit zero in a write-safety vector proves a register argument read-only.
+(def xav-s-param-written-p (pw (r i64) (x64 bool)) -> bool
+  (let* ((bit (if x64 (xav-amir-sysv-pbit r) 0)) (k (if x64 (if (fx= bit 0) -1 (xav-first-bit-loop bit 0)) r)))
+    (or (not (vecp pw)) (fx< k 0) (fx>= k (vec-len pw)) (not (fx= (at pw k) 0)))))
+
+;; Physical register mask of AArch64 argument lanes that are not proved read-only.
+(def xav-a64-s-written-mask (pw (r i64) (m i64)) -> i64
+  (if (fx>= r 8) m
+    (xav-a64-s-written-mask pw (fx+ r 1) (if (xav-s-param-written-p pw r nil) (fxor m (xav-bit r)) m))))
+
 ;;; ---- Register 0 (`rax`/`x0`) after a call ----
 ;;; Calls, tail branches and wrapper summaries share one description of what a callee leaves in register 0, a mask of effects:
 ;;;   0  a fresh value that is no tracked address (a trusted scalar result, or a result that the callee's own checks cover);
@@ -293,14 +303,20 @@
   (let* ((f1 (if (has f 53) (put f 53 (xav-s-sf-clear-own (get f 53))) f)) (f2 (if (has f1 62) (put f1 62 (xav-s-ub-del-slots (get f1 62))) f1)))
     (xav-list-fold (lambda ((m xai-fp-map) (k i64)) -> xai-fp-map (if (has m k) (del m k) m)) f2 '(54 59 63 64 66 79 86))))
 
-;; "" or why the `w` bytes of stack arguments that `tgt` owns don't fit: they may not reach the frame header, the saved frame pointer or the
-;; return address, which C could then overwrite. (For an `extern-leaf` the Tier-2 call record names a store to each word, and none may go there.)
+;; The state records the lowest possible SP after realignment. Compare the exclusive end of the callee-owned
+;; byte interval at the highest possible SP against the frame header, which is fixed relative to entry SP.
+(def- xav-own-args-err ((w i64) (sp i64) (pad i64) (limit i64) (tgt str) (fn-name str) (idx i64)) -> str
+  (if (or (fx<= w 0) (fx<= (fx+ (fx+ sp pad) w) limit)) ""
+    (cat fn-name "@" (str idx) ": stack arguments of the call to " tgt " reach the saved frame pointer or return address")))
+
+;; x86-64 byte window, ending below the frame header (or the return address in an unframed leaf).
 (def xav-x64-own-args-err ((w i64) (st xai-amir-st) (tgt str) (fn-name str) (idx i64)) -> str
-  (if (or (fx<= w 0) (fx<= (fx+ (at st 0) w) (cond ((not (xav-flag-pm (at st 2) 1)) 0) ((xav-flag-pm (at st 2) 2) -16) (t -8)))) ""
-    (cat fn-name "@" (str idx) ": stack arguments of the call to " tgt " reach the saved frame pointer or return address")))
-(def xav-a64-own-args-err ((n i64) (st vec) (tgt str) (fn-name str) (idx i64)) -> str
-  (if (or (fx<= n 0) (fx<= (fx+ (at st 0) (fx* 8 n)) -24)) ""
-    (cat fn-name "@" (str idx) ": stack arguments of the call to " tgt " reach the saved frame pointer or return address")))
+  (let ((limit (cond ((not (xav-flag-pm (at st 2) 1)) 0) ((xav-flag-pm (at st 2) 2) -16) (t -8))))
+    (xav-own-args-err w (at st 0) (get-or (at st 10) 68 0) limit tgt fn-name idx)))
+
+;; AArch64 byte window, ending below the frame header. Direct calls and callbacks use the same units.
+(def xav-a64-own-args-err ((w i64) (st vec) (tgt str) (fn-name str) (idx i64)) -> str
+  (xav-own-args-err w (at st 0) (get-or (at st 13) 29990 0) -24 tgt fn-name idx))
 
 ;; AArch64 unwritten stack bytes (`st[32]`) after `ins`, with the words that a callee owns.
 (def xav-a64-step-us-own ((ins list) (st vec) (nsp i64) (ctx vec) (fn-name str) (idx i64)) -> any

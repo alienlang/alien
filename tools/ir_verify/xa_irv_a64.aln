@@ -2123,8 +2123,9 @@
     (else nil)))
 
 ;; Build `(imap bmap l2b local-lbls)` for one AArch64 function's instruction list.
-(def xav-a64-index-loop ((insts list) (idx i64) (cur-s i64) (nb i64) (prev-term bool)
-                          (blks-rev list) (l2b xai-str-int-map) (llbls xai-str-set)) -> list
+(def xav-a64-index-loop ((insts list) (idx i64) (cur-s i64) (nb i64) (prev-term bool) (blks-rev list) (l2b xai-str-int-map) (llbls xai-str-set)) -> list
+  (xav-a64-index-impl insts idx cur-s nb prev-term blks-rev l2b llbls nil))
+(def- xav-a64-index-impl ((insts list) (idx i64) (cur-s i64) (nb i64) (prev-term bool) (blks-rev list) (l2b xai-str-int-map) (llbls xai-str-set) (far bool)) -> list
   (if (null insts)
     (let ((b2 (if (fx> idx cur-s) (cons (cons cur-s idx) blks-rev) blks-rev)))
       (list (reverse b2) l2b llbls))
@@ -2138,7 +2139,7 @@
            (lk (if is-lbl (xav-lbl-key (xav-i1 ins)) nil))
            (l2b1 (if is-lbl (put l2b lk nb1) l2b))
            (ll1 (if is-lbl (put llbls lk t) llbls)))
-      (xav-a64-index-loop (cdr insts) (fx+ idx 1) ns nb1 (xav-a64-term-op-p op) blks1 l2b1 ll1))))
+      (xav-a64-index-impl (cdr insts) (fx+ idx 1) ns nb1 (xav-a64-term-op-p (if far (xav-sd-a64-short-branch op) op)) blks1 l2b1 ll1 far))))
 
 ;; Clone an AArch64 35-slot abstract state vector for an edge refinement.
 (def xav-a64-st-clone ((st vec)) -> vec

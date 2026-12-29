@@ -2420,15 +2420,12 @@
            (mc-m (if (fx> (vec-len sm) 9) (at sm 9) nil))
            (ext-m (if (and (fx> (vec-len ctx) 21) (mapp (at ctx 21))) (at ctx 21) nil))
            (is-ext (and (mapp ext-m) (has ext-m tgt)))
-           (cpe
-             (cond
-               ((and (mapp pem) (has pem tgt)) (get pem tgt))
-               (is-ext 268435455)
-               (t 0)))
+           (cpe (if (mapp pem) (get-or pem tgt 268435455) 268435455))
+           (writes (if (or is-ext (fx<= (vec-len sm) 2)) 0 (xav-a64-s-written-mask (get-or (at sm 2) tgt nil) 0 0)))
            (sa-raw (at st 25))
            (sa-all (fxor (fxand sa-raw 1073741823) (fxshr sa-raw 30)))
            (rdm (if (and (not is-ext) (mapp (at ctx 0))) (fxor (get-or (at ctx 0) tgt 255) (xav-a64-s-opaque-regs tgt sm)) 255))
-           (hit-g (fxand (fxand sa-all rdm) (fxand cpe 255)))
+           (hit-g (fxand (fxand sa-all rdm) (fxor (fxand cpe 255) writes)))
            (hit-f (if (fx= (fxand (at st 28) (fxor (if (fx= (fxand cpe 1024) 0) 0 255) (if (fx= (fxand cpe 2048) 0) 0 4294967040))) 0) 0 256))
            (mc0 (if (mapp mc-m) (get-or mc-m tgt 0) 0)) (mc (if (fx< mc0 0) 8 mc0))
            (smask (fxand (fxor (fxshr cpe 12) (fxshr cpe 20)) 255)))

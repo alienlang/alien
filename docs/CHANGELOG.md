@@ -6,6 +6,12 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- The Typed Alien-S verifier checks the full outgoing C stack argument window at the highest possible stack pointer
+  after frame realignment. The x86-64 and AArch64 checks use byte counts for both direct calls and callbacks.
+- On x86-64 and AArch64, a leaf's transitive write summary must prove an argument read-only before it can take a
+  constant-data address. For AArch64 summaries, long branches use the same control flow as short branches, and an
+  indirect jump is not evidence that a leaf keeps its arguments from escaping.
+
 - **`--verify-ir` is fast again for Typed Alien-S on x86-64.** The proofs behind callbacks, pointer tables and computed buffer
   addresses had made every leaf two to three times slower to verify, even a leaf that uses none of them. Such a leaf now passes
   without these proofs, and any other is verified in full as before. What is accepted and what each error says stay the same.

@@ -817,10 +817,65 @@
         (funcall two "register-left" x0 (cat "(15 7 'xsd_b') (9 'c1') (9 'xfn:w') (4 7 0) " xe) a0 (cat "(adr-lbl 0 'xsd_b') (bl 'c1') (bl 'w') " ae) "")
         (funcall two "register-read" "(9 'c1') " (cat "(15 7 'xsd_b') (9 'c1') (9 'xfn:w') (4 7 0) " xe) "(bl 'c1') " (cat "(adr-lbl 0 'xsd_b') (bl 'c1') (bl 'w') " ae) row)))))
 
+;; A counted argument window may end exactly at the header, but not a word later, even when SP varies by 48 bytes.
+(def- xav-own-window-err () -> any
+  (let* ((z (map)) (x (xav-amir-mk-st -80 0 3 0 0 0 z nil 0 0 (put z 68 48) z 0 0))
+         (a (put (put (xav-a64-entry-st) 0 -88) 13 (put z 29990 48)))
+         (xerr (lambda ((w i64)) -> str (xav-x64-own-args-err w x "callee" "caller" 0)))
+         (aerr (lambda ((w i64)) -> str (xav-a64-own-args-err w a "callee" "caller" 0))))
+    (cond
+      ((not (and (equal (funcall xerr 16) "") (equal (funcall aerr 16) ""))) "owned argument window rejected at boundary")
+      ((or (equal (funcall xerr 24) "") (equal (funcall aerr 24) "")) "owned argument window accepted above boundary")
+      ((not (and (equal (xav-x64-own-args-err 24 (put x 10 z) "callee" "caller" 0) "")
+                 (equal (xav-a64-own-args-err 24 (put a 13 z) "callee" "caller" 0) ""))) "unrealigned argument window rejected")
+      (t nil))))
+
+;; Test the call boundary with independent abstract write, store and escape summaries.
+(def- xav-ro-write-summary-err () -> any
+  (let* ((z (map)) (safe (put (map) "helper" 0))
+         (xs (xav-amir-mk-st -80 0 3 0 0 0 (map) nil 0 0 (put (map) 47 128) (map) 0 0))
+         (as (put (xav-a64-entry-st) 25 1))
+         (xc (lambda ((pw map)) -> str (xav-amir-s-call-param-err 9 128 0 xs "helper" (vec safe safe z pw) nil "caller" 0)))
+         (ac (lambda ((pe map) (pw map)) -> str
+               (xav-a64-ext-ro-err "helper" as
+                 (vec z nil nil nil nil nil nil nil nil nil nil nil nil nil (vec pe z pw)) "caller" 0)))
+         (rx (vec 0 0 0 0 0 0 0)) (ra (vec 0 0 0 0 0 0 0 0 0)))
+    (cond
+      ((not (and (equal (funcall xc (put (map) "helper" (put rx 1 8))) "")
+                 (equal (funcall ac safe (put (map) "helper" (put ra 1 8))) ""))) "write to another lane rejected")
+      ((or (equal (funcall xc (put (map) "helper" (put rx 0 8))) "")
+           (equal (funcall ac safe (put (map) "helper" (put ra 0 8))) "")) "writing summary accepted for read-only argument")
+      ((or (equal (funcall xc z) "") (equal (funcall ac safe z) "")) "absent write summary accepted for read-only argument")
+      ((equal (funcall ac (map) (put (map) "helper" ra)) "") "absent escape summary accepted for read-only argument")
+      (t nil))))
+
+;; Branch relaxation must not change abstract successors or callee-first order.
+(def- xav-far-summary-err () -> any
+  (let* ((z (map))
+         (insts '((b-far 7) (bcond-far e 7) (cbz-far 0 7) (cbnz-far 0 7) (tbz-far 0 1 7) (tbnz-far 0 1 7) (lbl 7) (ret)))
+         (short '((b 7) (bcond e 7) (cbz 0 7) (cbnz 0 7) (tbz 0 1 7) (tbnz 0 1 7) (lbl 7) (ret)))
+         (orig (xav-sd-index short nil 0 z z))
+         (fs '(("inner" 0 0 nil ((ret))) ("outer" 0 0 nil ((b-far "middle"))) ("middle" 0 0 nil ((b-far "inner"))))))
+    (cond
+      ((not (equal orig (xav-sd-index insts nil 0 z z))) "relaxed branches lost in static CFG")
+      ((not (equal (xav-a64-index-loop short 0 0 0 nil nil (map) (map))
+                   (xav-a64-index-impl insts 0 0 0 nil nil (map) (map) t))) "relaxed branches lost in write-summary CFG")
+      ((not (equal (xav-sd-call-order-pub fs nil) '("inner" "middle" "outer"))) "relaxed tail calls absent from summary order")
+      ((not (equal (xav-sd-call-tgt '(cbz-far 0 "helper") nil) "helper")) "relaxed conditional tail target lost")
+      (t nil))))
+
+;; An unknown control-flow successor must not produce a no-escape or clean-return guarantee.
+(def- xav-indirect-summary-err () -> any
+  (let ((z (map)))
+    (bind (pe pr) (xav-a64-s-esc-wl '(("leaf")) (put (map) "leaf" '((br 9))) z (map) (map) (map) (map) '("leaf") (map) 8 0)
+      (if (and (fx= (get-or pe "leaf" 0) 268435455) (not (fx= (fxand (get-or pr "leaf" 0) (xav-r0-lost)) 0)))
+        nil "computed successor gave an escape or return guarantee"))))
+
 ;; Every row of this file for `xav-extc-run-cases`.
 (def xav-extc-r0-rows () -> list
-  (let ((e (or (xav-cb-claim-sweep) (xav-cp-parse-err) (xav-cp-params-err) (xav-cp-step-err) (xav-cp-call-err) (xav-cp-origin-err))))
-    (if (stringp e) (list (list (cat "cb-claim-sweep " e) "x64" nil (xav-make-rt-tables-opts t) t ""))
+  (let ((e (or (xav-own-window-err) (xav-ro-write-summary-err) (xav-far-summary-err) (xav-indirect-summary-err)
+              (xav-cb-claim-sweep) (xav-cp-parse-err) (xav-cp-params-err) (xav-cp-step-err) (xav-cp-call-err) (xav-cp-origin-err))))
+    (if (stringp e) (list (list (cat "ffi-unit " e) "x64" nil (xav-make-rt-tables-opts t) t ""))
       (append (append (append (xav-cb-claim-rows) (xav-cb-param-rows)) (append (xav-own-rows) (xav-own-alias-rows))) (append (xav-sw-flow-rows) (append (xav-may-write-rows) (append (xav-no-arg-rows) (append (xav-r0-argument-rows)
         (append (append (xav-ext-arity-rows) (xav-r0-leaf-rows))
           (xav-list-fold (lambda ((acc list) k) -> list (append (xav-r0-direct-rows k) (append (xav-r0-wrapper-rows k) acc))) nil (xav-r0-no-result)))))))))))
