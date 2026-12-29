@@ -18,6 +18,7 @@
 #include <vector>
 
 // Alien C++20 lightweight runtime declarations
+static_assert(sizeof(std::size_t) >= 8, "Alien C++20 render prelude requires a 64-bit target");
 struct AlVal {
   enum class Kind : uint8_t { Nil, Bool, Int, F64, Str, Sym, Other } kind = Kind::Nil;
   int64_t iv = 0;

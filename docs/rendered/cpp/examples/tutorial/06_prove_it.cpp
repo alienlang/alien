@@ -1,5 +1,6 @@
 // [Alien pure view (cpp) | 4 fns, 0 structs | 0 effectful]
 
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -13,6 +14,7 @@
 #include <vector>
 
 // Alien C++20 lightweight runtime declarations
+static_assert(sizeof(std::size_t) >= 8, "Alien C++20 render prelude requires a 64-bit target");
 inline void al_assert(bool ok, const char* kind) { if (!ok) throw std::runtime_error(kind); }
 
 /// Clamps an expense spend into [0, cap] with a machine-checked postcondition.

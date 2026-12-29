@@ -492,6 +492,7 @@
     ((or (null stbl) (not (and (pairp e) (symbolp (car e))))) nil)
     ((and (equal (str (car e)) "__xar_t15_call") (pairp (cdr e)) (pairp (cadr e)))
      (xar-ty-opt-p (nth 5 (cadr e))))
+    ((and (eq (car e) 'unwind-protect) (pairp (cdr e))) (xar-cpp-expr-is-opt-call-p (cadr e) env stbl))
     (t
      (let ((ofns (get stbl "__cpp_fn_opt")))
        (if (null ofns)
