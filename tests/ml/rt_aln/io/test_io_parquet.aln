@@ -1,0 +1,1780 @@
+;;; tests/ml/rt_aln/io/test_io_parquet.aln -- Pure-Alien Parquet verbs, end to end
+;;;
+;;; The test writes real files through PARQUET_WRITE, then reads them back
+;;; through the other verbs and compares tensor bytes exactly, because bit
+;;; patterns are what a columnar codec either preserves or does not. Plain
+;;; and dictionary pages both run, under both codecs, across three row
+;;; groups holding all six physical types in required and optional form.
+;;; Snappy and the RLE hybrid also get hand-built unit cases, since a
+;;; literal-only compressor would otherwise never exercise a copy tag. The
+;;; live client protocol from lib/ml/train_mods/parquet_rt.aln runs exactly
+;;; as a plan would send it, hand-built Thrift files cover page indexes,
+;;; encryption and out-of-range dictionary and Snappy references, and the
+;;; path guard, the readers table and failed-batch cleanup each get a
+;;; dedicated regression. Fixtures live in a directory
+;;; mkdtemp picks for this run, so parallel suites never share a file name.
+;;;
+;;; Most handlers run through pq/parquet-dispatch!, the direct name dispatch
+;;; in io.parquet. A closing check also registers all seven verbs in a real
+;;; cpu.rt_iface registry and dispatches through rt/verb-dispatch, which
+;;; supports this because verb-dispatch declares !dyn.
+
+(import cpu.rt_iface :as rt)
+
+(import io.parquet :as pq)
+
+(import io.register :as ioreg)
+
+(import str :as s)
+
+(import ml.featprep :as fp)
+
+;; Fixture plumbing only: a unique directory, special files the guard must
+;; refuse, and descriptor writes for a sparse file past the string limit.
+(extern-c c-mkdtemp "mkdtemp" ((t c-ptr)) -> c-ptr)
+(extern-c c-mkfifo "mkfifo" ((path c-str) (mode u32)) -> i32)
+(extern-c c-symlink "symlink" ((to c-str) (path c-str)) -> i32)
+(extern-c c-rmdir "rmdir" ((path c-str)) -> i32)
+(extern-c c-open "open" ((path c-str) (flags i32) (mode u32)) -> i32)
+(extern-c c-write "write" ((fd i32) (buf c-ptr) (n u64)) -> i64)
+(extern-c c-lseek "lseek" ((fd i32) (off i64) (whence i32)) -> i64)
+(extern-c c-close "close" ((fd i32)) -> i32)
+
+;; Make the fixture directory nobody else in this run can pick. The
+;; alien_ml_ prefix matters: the configured path guard admits a private,
+;; euid-owned /tmp/alien_ml_* directory, and it does not admit /tmp at large.
+(def- temp-dir! () -> str !ffi
+  (let* ((tmpl "/tmp/alien_ml_pq_XXXXXX") (buf (ffi-alloc-buf 64)))
+    (progn
+      (ffi-write-bytes buf (len tmpl) tmpl)
+      (ffi-write-u8 buf (len tmpl) 0)
+      (let* ((made (c-mkdtemp buf))
+             (path (if (= made 0) (error "FAIL: mkdtemp") (ffi-read-cstr buf 64))))
+        (progn (ffi-free-buf buf 64) (if (null path) (error "FAIL: mkdtemp path") path))))))
+
+;; Fail the suite with a named check, or contribute one to the count.
+(def- check ((ok bool) (what str)) -> i64
+  (if ok 1 (error (cat "FAIL: " what))))
+
+;; Unwrap an ok pair, naming the verb and the error when it is not one.
+(def- must-ok ((r any) (what str)) -> any
+  (if (eq (car r) 'ok)
+    (cdr r)
+    (error (bytes-concat (list "FAIL: " what " -> " (rt/rterr-code (cdr r))
+                               ": " (rt/rterr-msg (cdr r)))))))
+
+;; Require an error pair carrying exactly the expected code.
+(def- must-err ((r any) (code str) (what str)) -> i64
+  (check (and (eq (car r) 'err) (equal (rt/rterr-code (cdr r)) code)) what))
+
+;; Encode exact integers as little-endian u32 records, low bits and all.
+(def- bytes32 ((xs (list int)) (acc (list str))) -> str
+  (if (null xs) (bytes-concat (reverse acc)) (bytes32 (cdr xs) (cons (bytes-u32 (car xs)) acc))))
+
+;; Encode exact integers as little-endian u64 records, low bits and all.
+(def- bytes64 ((xs (list int)) (acc (list str))) -> str
+  (if (null xs) (bytes-concat (reverse acc)) (bytes64 (cdr xs) (cons (bytes-u64 (car xs)) acc))))
+
+;; Encode small integers a byte each, for boolean tensors and corrupt files.
+(def- bytes8 ((xs (list i64)) (acc (list str))) -> str
+  (if (null xs) (bytes-concat (reverse acc)) (bytes8 (cdr xs) (cons (bytes-byte (car xs)) acc))))
+
+;; The ten INT32 values, with repeats so dictionary pages have work to do.
+(def- exp-id () -> str
+  (bytes32 (list 1 -2 3 3 5 -6 7 7 9 2147483647) (list)))
+
+;; The INT64 values, spanning signs and magnitudes a fixnum covers.
+(def- exp-big () -> str
+  (bytes64 (list 0 -1 1234567890123 1234567890123 -987654321 42 42 42 7 -8) (list)))
+
+;; FLOAT bit patterns directly, including a NaN payload nobody may round off.
+(def- exp-ratio () -> str
+  (bytes32 (list 0 1065353216 1077936128 1065353216 2143289344 3217031168
+                 1065353216 0 1088421888 1077936128) (list)))
+
+;; DOUBLE bit patterns directly, including negative zero and a NaN.
+(def- exp-score () -> str
+  (bytes64 (list 0 4607182418800017408 4611686018427387904 4607182418800017408
+                 9221120237041090560 -9223372036854775808 4607182418800017408 0
+                 4621819117588971520 4611686018427387904) (list)))
+
+;; Boolean values a byte each, as the runtime tensor holds them.
+(def- exp-flag () -> str
+  (bytes8 (list 1 0 1 1 0 0 1 0 1 1) (list)))
+
+;; Byte array records with repeats, an empty value, and an embedded NUL.
+(def- labels () -> (list str)
+  (list "alpha" "beta" "" "alpha" "gamma" "beta"
+        (cat "a" (cat (bytes-byte 0) "b")) "delta" "alpha" "epsilon"))
+
+;; Cumulative CSR offsets for records, starting at zero.
+(def- offsets ((xs (list str)) (at i64) (acc (list int))) -> (list int)
+  (if (null xs)
+    (reverse (cons at acc))
+    (offsets (cdr xs) (fx+ at (len (car xs))) (cons at acc))))
+
+;; Skip the first n records, for expected groups and batches.
+(def- dropn ((xs (list str)) (n i64)) -> (list str)
+  (if (fx= n 0) xs (dropn (cdr xs) (fx- n 1))))
+
+;; Keep the first n records, for expected groups and batches.
+(def- taken ((xs (list str)) (n i64) (acc (list str))) -> (list str)
+  (if (fx= n 0) (reverse acc) (taken (cdr xs) (fx- n 1) (cons (car xs) acc))))
+
+;; Allocate a tensor from exact bytes and return its handle.
+(def- tensor! ((st rt/RtState) (dtype i64) (n i64) (data str)) -> i64 !ffi
+  (let ((r (rt/rt-tensor-alloc-from-bytes! st dtype (list n) data)))
+    (if (eq (car r) 'err) (error "FAIL: tensor allocation") (rt/tensorslot-handle (cdr r)))))
+
+;; Read a tensor's bytes back out, with empty tensors as the empty string.
+(def- tensor-bytes ((st rt/RtState) (h i64)) -> str !ffi
+  (let* ((r (rt/rt-tensor-get st h))
+         (slot (if (eq (car r) 'err) (error "FAIL: unknown tensor") (cdr r))))
+    (if (fx= (rt/tensorslot-nbytes slot) 0)
+      ""
+      (ffi-read-str (rt/tensorslot-host-ptr slot) (rt/tensorslot-nbytes slot)))))
+
+;; Ask a tensor for its dtype, so reads cannot land in the wrong kind of slot.
+(def- tensor-dtype ((st rt/RtState) (h i64)) -> i64 !ffi
+  (rt/tensorslot-dtype (cdr (rt/rt-tensor-get st h))))
+
+;; Build the six input columns and the specifications PARQUET_WRITE takes.
+(def- inputs! ((st rt/RtState)) -> (list str) !ffi
+  (let* ((id (tensor! st (rt/DT-I32) 10 (exp-id)))
+         (big (tensor! st (rt/DT-I64) 10 (exp-big)))
+         (ratio (tensor! st (rt/DT-F32) 10 (exp-ratio)))
+         (score (tensor! st (rt/DT-F64) 10 (exp-score)))
+         (flag (tensor! st (rt/DT-BOOL) 10 (exp-flag)))
+         (offs (tensor! st (rt/DT-I64) 11 (bytes64 (offsets (labels) 0 (list)) (list))))
+         (blob (bytes-concat (labels)))
+         (bytes (tensor! st (rt/DT-U8) (len blob) blob)))
+    (list (cat "id:INT32:" (str id))
+          (bytes-concat (list "big:INT64:" (str big) ":optional"))
+          (cat "ratio:FLOAT:" (str ratio))
+          (bytes-concat (list "score:DOUBLE:" (str score) ":optional"))
+          (bytes-concat (list "flag:BOOLEAN:" (str flag) ":optional"))
+          (bytes-concat (list "label:BYTE_ARRAY:" (str offs) ":" (str bytes) ":optional")))))
+
+;; Dispatch one verb by name, which is the path every check below uses.
+(def- verb ((st rt/RtState) (name str) (args (list str))) -> (pair sym any) (!ffi !fs !try)
+  (pq/parquet-dispatch! st name args))
+
+;; Check one scalar column read against expected bytes and dtype.
+(def- check-col ((st rt/RtState) (reader i64) (name str) (want str) (dtype i64)) -> i64 (!ffi !fs !try)
+  (let ((h (must-ok (verb st "PARQUET_READ_COL" (list (str reader) name)) name)))
+    (fx+ (check (equal (tensor-bytes st h) want) (cat name " bytes"))
+         (check (fx= (tensor-dtype st h) dtype) (cat name " dtype")))))
+
+;; Check CSR handles against the records they should be holding.
+(def- check-csr ((st rt/RtState) (hs any) (records (list str)) (what str)) -> i64 !ffi
+  (fx+ (check (equal (tensor-bytes st (car hs))
+                     (bytes64 (offsets records 0 (list)) (list)))
+              (cat what " offsets"))
+       (check (equal (tensor-bytes st (car (cdr hs))) (bytes-concat records))
+              (cat what " bytes"))))
+
+;; Write one fixture file in the chosen codec and encoding.
+(def- write-file! ((st rt/RtState) (path str) (codec str) (enc str) (specs (list str))) -> i64 (!ffi !fs !try)
+  (must-ok (verb st "PARQUET_WRITE" (append (list path "4" codec enc) specs)) "PARQUET_WRITE"))
+
+;; Open a fixture and return its reader id.
+(def- open! ((st rt/RtState) (path str)) -> i64 (!ffi !fs !try)
+  (must-ok (verb st "PARQUET_OPEN" (list path)) "PARQUET_OPEN"))
+
+;; Run schema, groups and every whole-column read against one fixture.
+(def- roundtrip ((st rt/RtState) (path str)) -> any (!ffi !fs !try)
+  (let* ((reader (open! st path))
+         (schema (must-ok (verb st "PARQUET_SCHEMA" (list (str reader))) "PARQUET_SCHEMA"))
+         (groups (must-ok (verb st "PARQUET_ROW_GROUPS" (list (str reader))) "PARQUET_ROW_GROUPS"))
+         (label (must-ok (verb st "PARQUET_READ_COL" (list (str reader) "label")) "label")))
+    (cons reader
+          (fx+ (check (equal schema
+                             (bytes-concat
+                               (list "10 6 6964 i32 0 626967 i64 0 726174696f f32 0 "
+                                     "73636f7265 f64 0 666c6167 unsupported 0 6c6162656c bytes 0")))
+                      "schema reply")
+               (fx+ (check (and (equal (sub groups 0 18) "groups=3 0:rows=4,")
+                                (fx> (len groups) 40))
+                           "row groups reply")
+                    (fx+ (check-col st reader "id" (exp-id) (rt/DT-I32))
+                         (fx+ (check-col st reader "big" (exp-big) (rt/DT-I64))
+                              (fx+ (check-col st reader "ratio" (exp-ratio) (rt/DT-F32))
+                                   (fx+ (check-col st reader "score" (exp-score) (rt/DT-F64))
+                                        (fx+ (check-col st reader "flag" (exp-flag) (rt/DT-BOOL))
+                                             (check-csr st label (labels) "label")))))))))))
+
+;; Group-scoped reads, index addressing, and batches that cross boundaries.
+(def- windows ((st rt/RtState) (reader i64)) -> i64 (!ffi !fs !try)
+  (let* ((by-index (must-ok (verb st "PARQUET_READ_COL" (list (str reader) "0")) "id by index"))
+         (group1 (must-ok (verb st "PARQUET_READ_COL" (list (str reader) "id" "1")) "id group 1"))
+         (labels2 (must-ok (verb st "PARQUET_READ_COL" (list (str reader) "label" "2")) "label group 2"))
+         (batch (must-ok (verb st "PARQUET_READ_BATCH"
+                               (list (str reader) "3" "5" "id" "label" "flag")) "batch"))
+         (tail (must-ok (verb st "PARQUET_READ_BATCH" (list (str reader) "9" "99")) "tail batch"))
+         (empty (must-ok (verb st "PARQUET_READ_BATCH" (list (str reader) "10" "4" "id")) "empty batch")))
+    (fx+ (check (equal (tensor-bytes st by-index) (exp-id)) "column by index")
+         (fx+ (check (equal (tensor-bytes st group1) (sub (exp-id) 16 32)) "middle group rows")
+              (fx+ (check-csr st labels2 (dropn (labels) 8) "last group label")
+                   (fx+ (check (fx= (car batch) 5) "batch row count")
+                        (fx+ (check (equal (tensor-bytes st (car (cdr batch))) (sub (exp-id) 12 32))
+                                    "batch id window")
+                             (fx+ (check-csr st (car (cdr (cdr batch)))
+                                             (taken (dropn (labels) 3) 5 (list)) "batch label")
+                                  (fx+ (check (equal (tensor-bytes st (car (cdr (cdr (cdr batch)))))
+                                                     (sub (exp-flag) 3 8))
+                                              "batch flag window")
+                                       (fx+ (check (and (fx= (car tail) 1)
+                                                        (fx= (length tail) 7))
+                                                   "clamped tail batch, all columns")
+                                            (check (fx= (car empty) 0) "batch at end of file")))))))))))
+
+;; Argument and handle failures should be pairs with stable codes.
+(def- misuse ((st rt/RtState) (reader i64) (dir str)) -> i64 (!ffi !fs !try)
+  (fx+ (must-err (verb st "PARQUET_READ_COL" (list (str reader) "nope")) "ERR_INVALID_ARG" "unknown column")
+       (fx+ (must-err (verb st "PARQUET_READ_COL" (list (str reader) "id" "3")) "ERR_INVALID_ARG" "unknown group")
+            (fx+ (must-err (verb st "PARQUET_READ_BATCH" (list (str reader) "11" "1")) "ERR_INVALID_ARG" "batch outside file")
+                 (fx+ (must-err (verb st "PARQUET_OPEN" (list (cat dir "/missing.parquet"))) "ERR_IO" "missing file")
+                      (must-err (verb st "PARQUET_NOPE" (list)) "ERR_UNKNOWN_VERB" "unknown verb"))))))
+
+;; An empty file still has a schema, and its reads come back empty.
+(def- empty-file ((st rt/RtState) (path str)) -> i64 (!ffi !fs !try)
+  (let* ((id (tensor! st (rt/DT-I32) 0 ""))
+         (offs (tensor! st (rt/DT-I64) 1 (bytes64 (list 0) (list))))
+         (bytes (tensor! st (rt/DT-U8) 0 "")))
+    (progn
+      (must-ok (verb st "PARQUET_WRITE"
+                     (list path "4" "snappy" "dict" (cat "id:INT32:" (str id))
+                           (bytes-concat (list "label:BYTE_ARRAY:" (str offs) ":" (str bytes)))))
+               "empty write")
+      (let* ((reader (open! st path))
+             (schema (must-ok (verb st "PARQUET_SCHEMA" (list (str reader))) "empty schema"))
+             (col (must-ok (verb st "PARQUET_READ_COL" (list (str reader) "id")) "empty column"))
+             (label (must-ok (verb st "PARQUET_READ_COL" (list (str reader) "label")) "empty label"))
+             (n (fx+ (check (equal schema "0 2 6964 i32 0 6c6162656c bytes 0")
+                            "empty schema reply")
+                     (fx+ (check (equal (tensor-bytes st col) "") "empty scalar column")
+                          (check-csr st label (list) "empty label")))))
+        (progn
+          (must-ok (verb st "PARQUET_CLOSE" (list (str reader))) "empty close")
+          n)))))
+
+;; Repeat a chunk, for Snappy blocks longer than one literal can hold.
+(def- repeated ((s str) (n i64) (acc (list str))) -> str
+  (if (fx= n 0) (bytes-concat (reverse acc)) (repeated s (fx- n 1) (cons s acc))))
+
+;; Hand-built Snappy copies in all three forms, plus corrupt blocks.
+(def- snappy-checks () -> i64 !try
+  (let* ((copy1 (bytes-concat (list (bytes8 (list 12 12) (list)) "abcd" (bytes8 (list 17 4) (list)))))
+         (copy2 (bytes-concat (list (bytes8 (list 16 28) (list)) "abcdefgh" (bytes8 (list 30 8 0) (list)))))
+         (copy4 (bytes-concat (list (bytes8 (list 16 28) (list)) "abcdefgh"
+                                    (bytes8 (list 31 8 0 0 0) (list)))))
+         (big (repeated "0123456789abcdef" 5000 (list))))
+    (fx+ (check (equal (must-ok (pq/parquet-snappy-decompress copy1) "copy1")
+                       "abcdabcdabcd")
+                "snappy overlapping copy with one-byte offset")
+         (fx+ (check (equal (must-ok (pq/parquet-snappy-decompress copy2) "copy2")
+                            "abcdefghabcdefgh")
+                     "snappy copy with two-byte offset")
+              (fx+ (check (equal (must-ok (pq/parquet-snappy-decompress copy4) "copy4")
+                                 "abcdefghabcdefgh")
+                          "snappy copy with four-byte offset")
+                   (fx+ (check (equal (must-ok (pq/parquet-snappy-decompress
+                                                (pq/parquet-snappy-compress big)) "big")
+                                      big)
+                               "snappy literal chunks past 64 KiB")
+                        (fx+ (must-err (pq/parquet-snappy-decompress
+                                        (bytes-concat (list (bytes8 (list 12 12) (list)) "abcd"
+                                                            (bytes8 (list 17 9) (list)))))
+                                       "ERR_INVALID_ARG" "snappy offset past output")
+                             (fx+ (must-err (pq/parquet-snappy-decompress (cat copy1 "x"))
+                                            "ERR_INVALID_ARG" "snappy trailing byte")
+                                  (must-err (pq/parquet-snappy-decompress (sub copy1 0 5))
+                                            "ERR_INVALID_ARG" "snappy truncated copy")))))))))
+
+;; Round-trip one hybrid sequence at a stated width.
+(def- rle-roundtrip ((xs (list i64)) (width i64) (what str)) -> i64 !try
+  (check (equal (must-ok (pq/parquet-rle-decode (pq/parquet-rle-encode xs width)
+                                                width (length xs)) what)
+                xs)
+         what))
+
+;; Repeated runs, packed groups, a mixed stream, and corrupt runs.
+(def- rle-checks () -> i64 !try
+  (let* ((packed (pq/parquet-rle-encode (list 0 1 2 3 4 5 6 7) 3)))
+    (fx+ (rle-roundtrip (list 1 1 1 1 1 1 1 1 1 1) 1 "definition levels as one run")
+         (fx+ (rle-roundtrip (list 0 1 2 3 4 5 6 7 7 0) 3 "packed groups with padding")
+              (fx+ (rle-roundtrip (list 131071 0 65535 1 99999) 17 "seventeen-bit indices")
+                   (fx+ (rle-roundtrip (list 0 0 0 0) 0 "zero-width dictionary")
+                        (fx+ (rle-roundtrip (list 0 4294967295 1) 32 "thirty-two-bit indices")
+                             (fx+ (check (equal (must-ok (pq/parquet-rle-decode
+                                                          (bytes-concat
+                                                            (list (bytes8 (list 6 5 3) (list))
+                                                                  (sub packed 1 (len packed))))
+                                                          3 11) "mixed")
+                                                (list 5 5 5 0 1 2 3 4 5 6 7))
+                                         "mixed run and packed group")
+                                  (fx+ (must-err (pq/parquet-rle-decode
+                                                  (bytes8 (list 20 5) (list)) 3 4)
+                                                 "ERR_INVALID_ARG" "run longer than the count")
+                                       (must-err (pq/parquet-rle-decode
+                                                  (cat (pq/parquet-rle-encode (list 1 1) 1) "x") 1 2)
+                                                 "ERR_INVALID_ARG" "trailing hybrid bytes"))))))))))
+
+;; Write raw bytes to a fixture path, for files nobody should accept.
+(def- put! ((path str) (data str)) -> i64 !fs
+  (progn (bytes-write-file data path 420) 0))
+
+;; Read one unsigned varint as (value . next), for patching a page header.
+(def- varint-at ((s str) (pos i64) (acc i64) (mult i64)) -> any
+  (let ((b (byte s pos)))
+    (if (fx< b 128)
+      (cons (fx+ acc (fx* b mult)) (fx+ pos 1))
+      (varint-at s (fx+ pos 1) (fx+ acc (fx* (fxand b 127) mult)) (fx* mult 128)))))
+
+;; Encode one unsigned varint, for putting a worse value back.
+(def- varint-out ((n i64)) -> str
+  (if (fx< n 128)
+    (bytes-byte n)
+    (cat (bytes-byte (fxor (fxand n 127) 128)) (varint-out (fxshr n 7)))))
+
+;; Find the compressed-size value in the first page header and inflate it.
+;; The writer emits long-form Thrift fields in id order, so the first three
+;; fields at offset four are plain i32s and field three is easy to reach.
+(def- patch-page-size ((data str) (pos i64) (fields i64)) -> str
+  (let* ((id-r (varint-at data (fx+ pos 1) 0 1))
+         (id (fx/ (car id-r) 2))
+         (val-r (varint-at data (cdr id-r) 0 1)))
+    (if (fx= id 3)
+      (bytes-concat (list (sub data 0 (cdr id-r)) (varint-out 2000000)
+                          (sub data (cdr val-r) (len data))))
+      (patch-page-size data (cdr val-r) (fx+ fields 1)))))
+
+;; Corrupt files the reader must refuse, each at the layer that owns it.
+(def- hardening ((st rt/RtState) (good str) (path str)) -> i64 (!ffi !fs !try)
+  (let ((data (read-file good)))
+    (fx+ (progn
+           (put! path (cat "X" (sub data 1 (len data))))
+           (must-err (verb st "PARQUET_OPEN" (list path)) "ERR_INVALID_ARG" "bad leading PAR1"))
+         (fx+ (progn
+                (put! path (cat (sub data 0 (fx- (len data) 1)) "X"))
+                (must-err (verb st "PARQUET_OPEN" (list path)) "ERR_INVALID_ARG" "bad trailing PAR1"))
+              (fx+ (progn
+                     (put! path (bytes-concat (list (sub data 0 (fx- (len data) 8))
+                                                    (bytes-u32 999999) "PAR1")))
+                     (must-err (verb st "PARQUET_OPEN" (list path)) "ERR_INVALID_ARG" "truncated footer"))
+                   (fx+ (progn
+                          (put! path (sub data 0 20))
+                          (must-err (verb st "PARQUET_OPEN" (list path)) "ERR_INVALID_ARG" "truncated file"))
+                        (fx+ (let ((meta (bytes8 (list 5 2 255 255 255 255 255 255
+                                                       255 255 255 255 255) (list))))
+                               (progn
+                                 (put! path (bytes-concat (list "PAR1" meta
+                                                                (bytes-u32 (len meta)) "PAR1")))
+                                 (must-err (verb st "PARQUET_OPEN" (list path))
+                                           "ERR_INVALID_ARG" "unterminated Thrift varint")))
+                             (progn
+                               (put! path (patch-page-size data 4 0))
+                               (let* ((reader (open! st path))
+                                      (n (must-err (verb st "PARQUET_READ_COL"
+                                                         (list (str reader) "id"))
+                                                   "ERR_INVALID_ARG" "page length past its chunk")))
+                                 (progn
+                                   (must-ok (verb st "PARQUET_CLOSE" (list (str reader)))
+                                            "hardening close")
+                                   n))))))))))
+
+;; Sum check counts without nesting additions by hand.
+(def- sum-checks ((xs (list i64)) (acc i64)) -> i64
+  (if (null xs) acc (sum-checks (cdr xs) (fx+ acc (car xs)))))
+
+;; One integer word of a wire reply, parsed by the contract parser.
+(def- word-int ((words (list str)) (i i64)) -> i64
+  (cdr (rt/arg-i64 words i "reply word")))
+
+;; How many tensor slots a state holds, read from its own header. A failed
+;; batch has to leave this exactly where it found it.
+(def- slot-count ((st rt/RtState)) -> i64 !ffi
+  (ffi-read-i64-fx (rt/rtstate-raw st) 8))
+
+;; Expected xxHash64 buckets for byte records, from the pure reference.
+(def- hash-buckets ((xs (list str)) (acc (list int))) -> (list int)
+  (if (null xs)
+    (reverse acc)
+    (hash-buckets (cdr xs)
+                  (cons (fp/hash-bucket-ref (fp/hash-bytes-ref 'xxh64 (car xs) (cons 0 0)) 100) acc))))
+
+;; Expected hash buckets for widened signed ids under one algorithm and seed.
+(def- id-buckets ((xs (list int)) (alg sym) (seed any) (buckets i64) (acc (list int))) -> (list int)
+  (if (null xs)
+    (reverse acc)
+    (id-buckets (cdr xs) alg seed buckets
+                (cons (fp/hash-bucket-ref (fp/hash-bytes-ref alg (bytes-u64 (car xs)) seed) buckets)
+                      acc))))
+
+;; The prep token a columnar plan sends: eight f64 bit patterns, here a
+;; zero fill, a [-10, 10] clip, no log, no normalization and a real epsilon.
+(def- prep-token () -> str
+  (cat "3,prep,"
+       (string-join (list (str (f64->bits 0.0)) (str (f64->bits -10.0)) (str (f64->bits 10.0))
+                          (str (f64->bits 0.0)) (str (f64->bits 0.0)) (str (f64->bits 0.0))
+                          (str (f64->bits 1.0)) (str (f64->bits 0.001)))
+                    ",")))
+
+;; The live client protocol end to end, in the words parquet_rt.aln sends:
+;; a hex path, a schema of hex triples, and a batch whose first group stops
+;; it at four rows however many were requested. Every projection mode the
+;; client can plan for a flat file runs in that one batch.
+(def- client ((st rt/RtState) (path str)) -> i64 (!ffi !fs !try)
+  (let* ((reader (must-ok (verb st "PARQUET_OPEN" (list (s/bytes-to-hex path))) "hex open"))
+         (schema (must-ok (verb st "PARQUET_SCHEMA" (list (str reader))) "client schema"))
+         (reply (must-ok (verb st "PARQUET_READ_BATCH"
+                               (list (str reader) "0" "10" "0,raw" "0,dense" "2,dense" "1,ids"
+                                     "0,mod,7" "5,xxh64,0,100" (prep-token)))
+                         "client batch"))
+         (w (s/split-ws reply))
+         (tail (must-ok (verb st "PARQUET_READ_BATCH" (list (str reader) "4" "10" "0,raw"))
+                        "client second group"))
+         (eof (must-ok (verb st "PARQUET_READ_BATCH" (list (str reader) "10" "5" "0,raw"))
+                       "client end of file"))
+         (hashed (s/split-ws
+                   (must-ok (verb st "PARQUET_READ_BATCH"
+                                  (list (str reader) "0" "4" "0,murmur32,7,50"
+                                        "1,xxh64,18446744073709551615,1000"))
+                            "integer hash batch"))))
+    (sum-checks
+      (list (check (equal (sub schema 0 12) "10 6 6964 i3") "client schema header")
+            (check (fx= (length w) 15) "client reply has a header and four triples")
+            (check (and (fx= (word-int w 0) 4) (fx> (word-int w 1) 0) (fx= (word-int w 2) 3))
+                   "batch stops at the group boundary with three dense columns")
+            (check (equal (tensor-bytes st (word-int w 1))
+                          (bytes32 (list 1065353216 0 0 3221225472 1065353216 1065353216
+                                         1077936128 1077936128 1073741824 1077936128
+                                         1065353216 1065353216)
+                                   (list)))
+                   "dense and prep columns pack in projection order")
+            (check (and (fx= (word-int w 4) 4) (fx= (word-int w 5) 0)) "raw triple count and no offsets")
+            (check (equal (tensor-bytes st (word-int w 3)) (sub (exp-id) 0 16)) "raw id rows")
+            (check (and (fx= (word-int w 7) 4) (fx> (word-int w 8) 0)) "ids triple")
+            (check (equal (tensor-bytes st (word-int w 6)) (sub (exp-big) 0 32)) "ids keep i64 values")
+            (check (equal (tensor-bytes st (word-int w 8)) (bytes64 (list 0 1 2 3 4) (list)))
+                   "one id per row in CSR offsets")
+            (check (equal (tensor-bytes st (word-int w 9)) (bytes64 (list 1 5 3 3) (list)))
+                   "signed modulo lands in range")
+            (check (equal (tensor-bytes st (word-int w 12))
+                          (bytes64 (hash-buckets (taken (labels) 4 (list)) (list)) (list)))
+                   "byte records hash into their buckets")
+            (check (fx= (word-int (s/split-ws tail) 0) 4) "the next cursor reads the next group")
+            (check (equal eof "0 0 0") "the end of the file is unambiguous")
+            (check (equal (tensor-bytes st (word-int hashed 3))
+                          (bytes64 (id-buckets (list 1 -2 3 3) 'murmur32 (cons 7 0) 50 (list)) (list)))
+                   "i32 ids widen before Murmur hashing")
+            (check (equal (tensor-bytes st (word-int hashed 6))
+                          (bytes64 (id-buckets (list 0 -1 1234567890123 1234567890123) 'xxh64
+                                               (cons 4294967295 4294967295) 1000 (list))
+                                   (list)))
+                   "a full-width xxHash64 seed survives the wire")
+            (must-err (verb st "PARQUET_READ_BATCH" (list (str reader) "0" "4" "4,raw"))
+                      "ERR_UNSUPPORTED" "a boolean has no client projection")
+            (must-err (verb st "PARQUET_READ_BATCH" (list (str reader) "0" "0" "0,raw"))
+                      "ERR_INVALID_ARG" "a batch requests at least one row")
+            (must-err (verb st "PARQUET_READ_BATCH" (list (str reader) "0" "4" "0,raw" "id"))
+                      "ERR_INVALID_ARG" "the two batch dialects do not mix")
+            (progn
+              (must-ok (verb st "PARQUET_CLOSE" (list (str reader))) "client close")
+              (check t "client close answers"))
+            (must-err (verb st "PARQUET_CLOSE" (list (str reader)))
+                      "ERR_STALE_HANDLE" "a second close is stale, not a double close"))
+      0)))
+
+;; Both path-bearing verbs refuse the same things through io.path_guard.
+(def- guard ((st rt/RtState) (dir str) (plain str)) -> i64 (!ffi !fs !try)
+  (let* ((fifo (cat dir "/fifo"))
+         (link (cat dir "/link.parquet"))
+         (escape (cat dir "/../pq-escape.parquet"))
+         (control (bytes-concat (list dir "/bad" (bytes-byte 127) ".parquet")))
+         (write-args (lambda ((path str)) -> (list str)
+                       (list path "4" "uncompressed" "plain" "id:INT32:1"))))
+    (progn
+      (check (fx= (c-mkfifo fifo 420) 0) "mkfifo fixture")
+      (check (fx= (c-symlink plain link) 0) "symlink fixture")
+      (sum-checks
+        (list (must-err (verb st "PARQUET_OPEN" (list "/etc/passwd"))
+                        "ERR_INVALID_ARG" "open outside the allowed roots")
+              (must-err (verb st "PARQUET_OPEN" (list (s/bytes-to-hex "/etc/passwd")))
+                        "ERR_INVALID_ARG" "hex does not smuggle an outside path")
+              (must-err (verb st "PARQUET_WRITE" (write-args "/etc/pq-out.parquet"))
+                        "ERR_INVALID_ARG" "write outside the allowed roots")
+              (must-err (verb st "PARQUET_OPEN" (list escape))
+                        "ERR_INVALID_ARG" "open with a dot-dot component")
+              (must-err (verb st "PARQUET_WRITE" (write-args escape))
+                        "ERR_INVALID_ARG" "write with a dot-dot component")
+              (must-err (verb st "PARQUET_OPEN" (list control))
+                        "ERR_INVALID_ARG" "open with byte 127 in the name")
+              (must-err (verb st "PARQUET_OPEN" (list (s/bytes-to-hex control)))
+                        "ERR_INVALID_ARG" "hex open with byte 127 in the name")
+              (must-err (verb st "PARQUET_WRITE" (write-args control))
+                        "ERR_INVALID_ARG" "write with byte 127 in the name")
+              (must-err (verb st "PARQUET_OPEN" (list fifo))
+                        "ERR_IO" "a FIFO is not a regular file to open")
+              (must-err (verb st "PARQUET_WRITE" (write-args fifo))
+                        "ERR_IO" "a FIFO is not a regular file to write")
+              (must-err (verb st "PARQUET_OPEN" (list link))
+                        "ERR_IO" "a symlinked leaf is not followed")
+              (must-err (verb st "PARQUET_WRITE" (write-args link))
+                        "ERR_IO" "a symlinked leaf is not written through")
+              (must-err (verb st "PARQUET_OPEN" (list "relative.parquet"))
+                        "ERR_INVALID_ARG" "a relative path has no session root here")
+              (must-err (verb st "PARQUET_OPEN" (list (s/bytes-to-hex "relative.parquet")))
+                        "ERR_INVALID_ARG" "hex does not smuggle a relative path")
+              (must-err (verb st "PARQUET_WRITE" (write-args (s/bytes-to-hex "relative.parquet")))
+                        "ERR_INVALID_ARG" "hex does not smuggle a relative write"))
+        0))))
+
+;; --- Hand-built Thrift files, for shapes the writer will not produce ---
+
+;; Zigzag one small integer for a hand-built Thrift field.
+(def- zz ((n i64)) -> str
+  (varint-out (if (fx>= n 0) (fx* n 2) (fx- (fx* (fx- 0 n) 2) 1))))
+
+;; A long-form Thrift field header: compact type, then the field id.
+(def- tf ((type i64) (id i64)) -> str
+  (cat (bytes-byte type) (zz id)))
+
+;; One i32 field.
+(def- tf-i32 ((id i64) (v i64)) -> str (cat (tf 5 id) (zz v)))
+;; One i64 field.
+(def- tf-i64 ((id i64) (v i64)) -> str (cat (tf 6 id) (zz v)))
+;; One binary field.
+(def- tf-bin ((id i64) (v str)) -> str
+  (bytes-concat (list (tf 8 id) (varint-out (len v)) v)))
+;; Finish a struct from its fields.
+(def- st-out ((fields (list str))) -> str
+  (bytes-concat (append fields (list (bytes-byte 0)))))
+;; One nested struct field.
+(def- tf-st ((id i64) (v str)) -> str (cat (tf 12 id) v))
+;; One short list field from its element type and encoded items.
+(def- tf-list ((id i64) (etype i64) (items (list str))) -> str
+  (bytes-concat (append (list (tf 9 id) (bytes-byte (fxor (fxshl (length items) 4) etype))) items)))
+
+;; One page: header fields, then the body exactly as given.
+(def- page ((kind i64) (detail i64) (header str) (body str) (uncomp i64)) -> str
+  (cat (st-out (list (tf-i32 1 kind) (tf-i32 2 uncomp) (tf-i32 3 (len body)) (tf-st detail header)))
+       body))
+
+;; A data page header for n values in one encoding.
+(def- data-head ((n i64) (enc i64)) -> str
+  (st-out (list (tf-i32 1 n) (tf-i32 2 enc) (tf-i32 3 3) (tf-i32 4 3))))
+
+;; One INT32 column of three rows around the pages and chunk fields given.
+;; meta? can drop ColumnMetaData entirely, which is how an encrypted chunk
+;; actually arrives.
+(def- tiny ((pages str) (codec i64) (data-off i64) (dict-off i64) (uncomp i64)
+            (extra (list str)) (meta? bool)) -> str
+  (let* ((meta (st-out (append (list (tf-i32 1 1)
+                                     (tf-list 2 5 (list (zz 0) (zz 8)))
+                                     (tf-list 3 8 (list (cat (varint-out 2) "id")))
+                                     (tf-i32 4 codec) (tf-i64 5 3) (tf-i64 6 uncomp)
+                                     (tf-i64 7 (len pages)) (tf-i64 9 data-off))
+                               (if (fx> dict-off 0) (list (tf-i64 11 dict-off)) (list)))))
+         (chunk (st-out (append (append (list (tf-i64 2 4))
+                                        (if meta? (list (tf-st 3 meta)) (list)))
+                                extra)))
+         (group (st-out (list (tf-list 1 12 (list chunk)) (tf-i64 2 uncomp) (tf-i64 3 3))))
+         (schema (list (st-out (list (tf-bin 4 "schema") (tf-i32 5 1)))
+                       (st-out (list (tf-i32 1 1) (tf-i32 3 0) (tf-bin 4 "id")))))
+         (footer (st-out (list (tf-i32 1 1) (tf-list 2 12 schema) (tf-i64 3 3)
+                               (tf-list 4 12 (list group))))))
+    (bytes-concat (list "PAR1" pages footer (bytes-u32 (len footer)) "PAR1"))))
+
+;; Page indexes succeed, encryption and bad references fail cleanly.
+(def- handbuilt ((st rt/RtState) (path str)) -> i64 (!ffi !fs !try)
+  (let* ((plain (page 0 5 (data-head 3 0) (bytes32 (list 10 20 30) (list)) 12))
+         (dict-page (page 2 7 (st-out (list (tf-i32 1 2) (tf-i32 2 0)))
+                          (bytes32 (list 10 20) (list)) 8))
+         (bad-index (cat dict-page
+                         (page 0 5 (data-head 3 8)
+                               (cat (bytes-byte 2) (pq/parquet-rle-encode (list 0 1 3) 2))
+                               (fx+ 1 (len (pq/parquet-rle-encode (list 0 1 3) 2))))))
+         (bad-snappy (bytes-concat (list (bytes8 (list 12 12) (list)) "abcd"
+                                         (bytes8 (list 17 9) (list)))))
+         (snappy-page (page 0 5 (data-head 3 0) bad-snappy 12)))
+    (sum-checks
+      (list
+        (progn
+          (put! path (tiny plain 0 4 0 12
+                           (list (tf-i64 4 (fx+ 4 (len plain))) (tf-i32 5 16)
+                                 (tf-i64 6 (fx+ 20 (len plain))) (tf-i32 7 16))
+                           t))
+          (let* ((reader (open! st path))
+                 (col (must-ok (verb st "PARQUET_READ_COL" (list (str reader) "id"))
+                               "indexed column")))
+            (progn
+              (must-ok (verb st "PARQUET_CLOSE" (list (str reader))) "indexed close")
+              (check (equal (tensor-bytes st col) (bytes32 (list 10 20 30) (list)))
+                     "a file with offset and column indexes reads normally"))))
+        (progn
+          (put! path (tiny plain 0 4 0 12 (list (tf-bin 8 "sealed")) nil))
+          (must-err (verb st "PARQUET_OPEN" (list path)) "ERR_UNSUPPORTED"
+                    "encrypted_column_metadata without plaintext metadata"))
+        (progn
+          (put! path (tiny plain 0 4 0 12
+                           (list (tf-st 9 (st-out (list (tf-i32 1 0))))) t))
+          (must-err (verb st "PARQUET_OPEN" (list path)) "ERR_UNSUPPORTED"
+                    "crypto_metadata beside plaintext metadata"))
+        (progn
+          (put! path (tiny bad-index 0 (fx+ 4 (len dict-page)) 4 64 (list) t))
+          (let* ((reader (open! st path))
+                 (n (must-err (verb st "PARQUET_READ_COL" (list (str reader) "id"))
+                              "ERR_INVALID_ARG" "a dictionary index past the dictionary")))
+            (progn
+              (must-ok (verb st "PARQUET_CLOSE" (list (str reader))) "bad index close")
+              n)))
+        (progn
+          (put! path (tiny snappy-page 1 4 0 64 (list) t))
+          (let* ((reader (open! st path))
+                 (n (must-err (verb st "PARQUET_READ_COL" (list (str reader) "id"))
+                              "ERR_INVALID_ARG" "a Snappy copy offset past the output")))
+            (progn
+              (must-ok (verb st "PARQUET_CLOSE" (list (str reader))) "bad snappy close")
+              n))))
+      0)))
+
+;; A failed batch in either dialect leaves the tensor table as it found it,
+;; dense matrix, finished outputs and decoded columns all freed.
+(def- failed-batch ((st rt/RtState) (good str) (path str)) -> i64 (!ffi !fs !try)
+  (let* ((data (read-file good))
+         (at (string-find data "alpha" 0)))
+    (progn
+      (check (fx> at 4) "label fixture located")
+      (put! path (bytes-concat (list (sub data 0 (fx- at 4)) (bytes8 (list 255 255 0 0) (list))
+                                     (sub data at (len data)))))
+      (let* ((reader (open! st path))
+             (before (slot-count st))
+             (client-err (verb st "PARQUET_READ_BATCH"
+                               (list (str reader) "0" "4" "0,dense" "0,raw" "1,ids"
+                                     "5,xxh64,0,100")))
+             (after-client (slot-count st))
+             (legacy-err (verb st "PARQUET_READ_BATCH" (list (str reader) "0" "4" "id" "big" "label"))))
+        (progn
+          (must-ok (verb st "PARQUET_CLOSE" (list (str reader))) "failed batch close")
+          (sum-checks
+            (list (must-err client-err "ERR_INVALID_ARG" "the client batch hits the bad label")
+                  (check (fx= after-client before) "a failed client batch leaks no tensor slots")
+                  (must-err legacy-err "ERR_INVALID_ARG" "the named batch hits the bad label")
+                  (check (fx= (slot-count st) before) "a failed named batch leaks no tensor slots"))
+            0))))))
+
+;; Only ids PARQUET_OPEN minted in this session resolve. A raw tensor that
+;; starts with PAR1 keeps its bytes through a close attempt, another
+;; session's reader does not resolve, and eight readers is the ceiling.
+(def- open-many ((st rt/RtState) (path str) (n i64) (acc (list i64))) -> (list i64) (!ffi !fs !try)
+  (if (fx= n 0)
+    (reverse acc)
+    (open-many st path (fx- n 1) (cons (open! st path) acc))))
+
+;; Close every reader still open, so the ceiling case leaves no descriptor
+;; or reader budget behind for Valgrind to find.
+(def- close-many ((st rt/RtState) (ids (list i64))) -> i64 (!ffi !fs !try)
+  (if (null ids)
+    0
+    (progn
+      (must-ok (verb st "PARQUET_CLOSE" (list (str (car ids)))) "close-many")
+      (close-many st (cdr ids)))))
+
+;; The readers table regressions, on fresh states so ids are predictable.
+(def- table ((path str)) -> i64 (!ffi !fs !try)
+  (let* ((st (rt/rt-state-new 1))
+         (raw (tensor! st (rt/DT-U8) 16 (cat "PAR1" "0123456789ab")))
+         (other (rt/rt-state-new 1))
+         (capped (rt/rt-state-new 1))
+         (ids (open-many capped path 8 (list)))
+         (n (sum-checks
+      (list (must-err (verb st "PARQUET_CLOSE" (list (str raw)))
+                      "ERR_STALE_HANDLE" "a PAR1 tensor is not an open reader")
+            (check (equal (tensor-bytes st raw) (cat "PAR1" "0123456789ab"))
+                   "the refused close did not free the tensor")
+            (must-err (verb other "PARQUET_SCHEMA" (list "1"))
+                      "ERR_STALE_HANDLE" "another session's reader does not resolve")
+            (must-err (verb capped "PARQUET_OPEN" (list path))
+                      "ERR_ALLOC" "the ninth open reader is refused")
+            (progn
+              (must-ok (verb capped "PARQUET_CLOSE" (list (str (car ids)))) "cap close")
+              (check (fx= (open! capped path) 9) "reader ids only move forward")))
+      0)))
+    (progn
+      (close-many capped (cons 9 (cdr ids)))
+      (rt/rt-state-destroy! st)
+      (rt/rt-state-destroy! other)
+      (rt/rt-state-destroy! capped)
+      n)))
+
+;; Write one string through a fixture descriptor.
+(def- fd-write! ((fd i64) (data str)) -> i64 !ffi
+  (let ((buf (ffi-alloc-buf (len data))))
+    (progn
+      (ffi-write-bytes buf (len data) data)
+      (let ((n (c-write fd buf (len data))))
+        (progn (ffi-free-buf buf (len data)) n)))))
+
+;; A sparse gap pushes the same chunks and footer past 64 MiB, which is
+;; where the old whole-file string gave up. Reads reuse the cached footer
+;; and pread only the pages each request needs.
+(def- big-file ((st rt/RtState) (good str) (path str)) -> i64 (!ffi !fs !try)
+  (let* ((data (read-file good))
+         (start (fx- (fx- (len data) 8) (bytes-u32-at data (fx- (len data) 8))))
+         (fd (c-open path 577 420)))
+    (progn
+      (check (fx>= fd 0) "sparse fixture opens")
+      (fd-write! fd (sub data 0 start))
+      (c-lseek fd (fx+ start 73400320) 0)
+      (fd-write! fd (sub data start (len data)))
+      (c-close fd)
+      (let* ((reader (open! st path))
+             (schema (must-ok (verb st "PARQUET_SCHEMA" (list (str reader))) "big schema"))
+             (col (must-ok (verb st "PARQUET_READ_COL" (list (str reader) "id")) "big column"))
+             (again (must-ok (verb st "PARQUET_SCHEMA" (list (str reader))) "big schema again")))
+        (progn
+          (must-ok (verb st "PARQUET_CLOSE" (list (str reader))) "big close")
+          (sum-checks
+            (list (check (equal (tensor-bytes st col) (exp-id)) "a file past 64 MiB reads cleanly")
+                  (check (equal schema again) "repeated schema calls agree from cache"))
+            0))))))
+
+;; A group bigger than a client batch, written twice over the same path.
+;; The batch ceiling is 65,536 rows, and publishing replaces a regular file
+;; the guard confined instead of refusing to touch it.
+(def- ceiling ((path str)) -> i64 (!ffi !fs !try)
+  (let* ((st (rt/rt-state-new 1))
+         (id (tensor! st (rt/DT-I32) 70000 (repeated (bytes32 (list 7) (list)) 70000 (list))))
+         (args (list path "100000" "uncompressed" "plain" (cat "id:INT32:" (str id)))))
+    (progn
+      (must-ok (verb st "PARQUET_WRITE" args) "ceiling write")
+      (must-ok (verb st "PARQUET_WRITE" args) "ceiling rewrite")
+      (let* ((reader (open! st path))
+             (w (s/split-ws (must-ok (verb st "PARQUET_READ_BATCH"
+                                           (list (str reader) "0" "70000" "0,raw"))
+                                     "ceiling batch"))))
+        (progn
+          (must-ok (verb st "PARQUET_CLOSE" (list (str reader))) "ceiling close")
+          (let ((n (sum-checks
+                     (list (check (fx= (word-int w 0) 65536)
+                                  "a client batch returns at most 65,536 rows")
+                           (check (fx= (len (tensor-bytes st (word-int w 3))) 262144)
+                                  "the raw tensor holds exactly those rows"))
+                     0)))
+            (progn (rt/rt-state-destroy! st) n)))))))
+
+;; Register into a fresh registry and drive open, schema and close through
+;; rt/verb-dispatch itself, so registration is exercised rather than pinned.
+(def- registry-check ((path str)) -> i64 (!ffi !fs !try !dyn)
+  (let* ((reg (pq/register-parquet-verbs! (rt/verb-registry-new)))
+         (st (rt/rt-state-new 1))
+         (reader (must-ok (rt/verb-dispatch reg st "PARQUET_OPEN" (list path)) "registry open"))
+         (schema (must-ok (rt/verb-dispatch reg st "PARQUET_SCHEMA" (list (str reader)))
+                          "registry schema")))
+    (progn
+      (must-ok (rt/verb-dispatch reg st "PARQUET_CLOSE" (list (str reader))) "registry close")
+      (let ((n (sum-checks
+                 (list (check (fx= (length (rt/verb-names reg)) 7) "registry holds seven verbs")
+                       (check (equal (sub schema 0 5) "10 6 ") "registry schema reply")
+                       (must-err (rt/verb-dispatch reg st "PARQUET_NOPE" (list))
+                                 "ERR_UNKNOWN_VERB" "registry rejects an unknown verb"))
+                 0)))
+        (progn (rt/rt-state-destroy! st) n)))))
+
+;; --- Round-one regressions: hostile files, scale, and a foreign writer ---
+
+;; One column of the given shape around the pages given, with room for a
+;; schema annotation, extra chunk fields and extra footer fields. The
+;; version field arrives ready-made so a test can give it the wrong width.
+(def- file1 ((pages str) (codec i64) (data-off i64) (dict-off i64) (rows i64)
+             (ptype i64) (rep i64) (version str) (schema-extra (list str))
+             (footer-extra (list str))) -> str
+  (let* ((meta (st-out (append (list (tf-i32 1 ptype)
+                                     (tf-list 2 5 (list (zz 0) (zz 3) (zz 8)))
+                                     (tf-list 3 8 (list (cat (varint-out 2) "id")))
+                                     (tf-i32 4 codec) (tf-i64 5 rows)
+                                     (tf-i64 6 (len pages)) (tf-i64 7 (len pages))
+                                     (tf-i64 9 data-off))
+                               (if (fx> dict-off 0) (list (tf-i64 11 dict-off)) (list)))))
+         (chunk (st-out (list (tf-i64 2 4) (tf-st 3 meta))))
+         (group (st-out (list (tf-list 1 12 (list chunk)) (tf-i64 2 (len pages)) (tf-i64 3 rows))))
+         (schema (list (st-out (list (tf-bin 4 "schema") (tf-i32 5 1)))
+                       (st-out (append (list (tf-i32 1 ptype) (tf-i32 3 rep) (tf-bin 4 "id"))
+                                       schema-extra))))
+         (footer (st-out (append (list version (tf-list 2 12 schema) (tf-i64 3 rows)
+                                       (tf-list 4 12 (list group)))
+                                 footer-extra))))
+    (bytes-concat (list "PAR1" pages footer (bytes-u32 (len footer)) "PAR1"))))
+
+;; A page whose header declares the CRC32 of its body, as a writer with
+;; checksums turned on would leave it.
+(def- page-crc ((kind i64) (detail i64) (header str) (body str)) -> str
+  (let ((crc (crc32-ieee-str 0 body 0 (len body))))
+    (cat (st-out (list (tf-i32 1 kind) (tf-i32 2 (len body)) (tf-i32 3 (len body))
+                       (tf-i32 4 (if (fx>= crc 2147483648) (fx- crc 4294967296) crc))
+                       (tf-st detail header)))
+         body)))
+
+;; Open a fixture, run one check against its reader, and close it either way.
+(def- with-reader ((st rt/RtState) (path str) (what str)) -> i64 (!ffi !fs !try)
+  (let* ((reader (open! st path))
+         (n (cond
+              ((equal what "crc-ok")
+               (check (equal (tensor-bytes st (must-ok (verb st "PARQUET_READ_COL"
+                                                             (list (str reader) "id")) what))
+                             (bytes32 (list 10 20 30) (list))) what))
+              ((equal what "null-window")
+               (let ((b (must-ok (verb st "PARQUET_READ_BATCH" (list (str reader) "2" "1" "id")) what)))
+                 (check (equal (tensor-bytes st (car (cdr b))) (bytes32 (list 30) (list))) what)))
+              ((equal what "pages")
+               (let ((b (must-ok (verb st "PARQUET_READ_BATCH" (list (str reader) "1" "4" "id")) what)))
+                 (fx+ (check (equal (tensor-bytes st (must-ok (verb st "PARQUET_READ_COL"
+                                                                    (list (str reader) "id")) what))
+                                    (bytes32 (list 1 2 3 4 5 6) (list))) "three pages read whole")
+                      (check (equal (tensor-bytes st (car (cdr b))) (bytes32 (list 2 3 4 5) (list)))
+                             "a window crosses every page boundary"))))
+              (t 0))))
+    (progn (must-ok (verb st "PARQUET_CLOSE" (list (str reader))) what) n)))
+
+;; Read a fixture that's expected to refuse, at open or at read as named.
+(def- refused ((st rt/RtState) (path str) (code str) (at-open bool) (what str)) -> i64 (!ffi !fs !try)
+  (if at-open
+    (must-err (verb st "PARQUET_OPEN" (list path)) code what)
+    (let* ((reader (open! st path))
+           (n (must-err (verb st "PARQUET_READ_COL" (list (str reader) "id")) code what)))
+      (progn (must-ok (verb st "PARQUET_CLOSE" (list (str reader))) what) n))))
+
+;; Many unknown footer fields, each carrying a small binary, for a footer
+;; past a megabyte that no quadratic field walk could open quickly.
+(def- footer-fields ((i i64) (n i64) (acc (list str))) -> (list str)
+  (if (fx= i n)
+    (reverse acc)
+    (footer-fields (fx+ i 1) n
+                   (cons (tf-bin (fx+ 1000 i) (repeated "0123456789abcdef" 16 (list))) acc))))
+
+;; Hostile and merely unusual files. Every one of these did something
+;; wrong in round one: a flipped value passed its checksum, unsigned data
+;; came back signed, tiny files declared their way to gigabytes, and a
+;; BYTE stood in for an I32 without complaint.
+(def- regressions ((st rt/RtState) (path str)) -> i64 (!ffi !fs !try)
+  (let* ((plain (page 0 5 (data-head 3 0) (bytes32 (list 10 20 30) (list)) 12))
+         (checked (page-crc 0 5 (data-head 3 0) (bytes32 (list 10 20 30) (list))))
+         (flipped (bytes-concat (list (sub checked 0 (fx- (len checked) 12))
+                                      (bytes32 (list 11 20 30) (list)))))
+         (dict-page (page 2 7 (st-out (list (tf-i32 1 2) (tf-i32 2 0)))
+                          (bytes32 (list 10 20) (list)) 8))
+         (dict-data (page 0 5 (data-head 3 8)
+                          (cat (bytes-byte 1) (pq/parquet-rle-encode (list 0 1 0) 1))
+                          (fx+ 1 (len (pq/parquet-rle-encode (list 0 1 0) 1)))))
+         (levels (pq/parquet-rle-encode (list 1 0 1) 1))
+         (nullable (page 0 5 (data-head 3 0)
+                         (bytes-concat (list (bytes-u32 (len levels)) levels
+                                             (bytes32 (list 10 30) (list))))
+                         (fx+ (fx+ 4 (len levels)) 8)))
+         (three (bytes-concat (list (page 0 5 (data-head 2 0) (bytes32 (list 1 2) (list)) 8)
+                                    (page 0 5 (data-head 2 0) (bytes32 (list 3 4) (list)) 8)
+                                    (page 0 5 (data-head 2 0) (bytes32 (list 5 6) (list)) 8))))
+         (bool-run (cat (varint-out 16777216) (bytes-byte 1)))
+         (bool-page (page 0 5 (data-head 8388608 3)
+                          (cat (bytes-u32 (len bool-run)) bool-run)
+                          (fx+ 4 (len bool-run))))
+         (big-record (repeated "0123456789abcdef" 6250 (list)))
+         (blob-dict (page 2 7 (st-out (list (tf-i32 1 1) (tf-i32 2 0)))
+                          (cat (bytes-u32 (len big-record)) big-record)
+                          (fx+ 4 (len big-record))))
+         (blob-data (page 0 5 (data-head 5000 8) (cat (bytes-byte 0) (varint-out 10000)) 3))
+         (v1 (tf-i32 1 1)))
+    (sum-checks
+      (list
+        (progn (put! path (file1 checked 0 4 0 3 1 0 v1 (list) (list)))
+               (with-reader st path "crc-ok"))
+        (progn (put! path (file1 flipped 0 4 0 3 1 0 v1 (list) (list)))
+               (refused st path "ERR_INVALID_ARG" nil "a flipped value fails its page CRC"))
+        (progn (put! path (file1 (cat dict-page dict-data) 0 (fx+ 5 (len dict-page)) 4 3 1 0 v1
+                                 (list) (list)))
+               (refused st path "ERR_INVALID_ARG" nil "data_page_offset one byte off"))
+        (progn (put! path (file1 (cat dict-page dict-data) 0 4 4 3 1 0 v1 (list) (list)))
+               (refused st path "ERR_INVALID_ARG" nil "data_page_offset naming the dictionary"))
+        (progn (put! path (file1 plain 0 4 0 3 1 0 (cat (tf 3 1) (bytes-byte 1)) (list) (list)))
+               (refused st path "ERR_INVALID_ARG" t "a BYTE version where the schema wants I32"))
+        (progn (put! path (file1 plain 0 4 0 3 1 0 v1 (list (tf-i32 6 13)) (list)))
+               (refused st path "ERR_UNSUPPORTED" nil "UINT_32 doesn't come back signed"))
+        (progn (put! path (file1 plain 0 4 0 3 1 0 v1
+                                 (list (tf-st 10 (st-out (list (tf-st 10 (st-out (list (cat (tf 3 1) (bytes-byte 32)) (tf 2 2))))))))
+                                 (list)))
+               (refused st path "ERR_UNSUPPORTED" nil "an unsigned LogicalType refuses too"))
+        (progn (put! path (file1 nullable 0 4 0 3 1 1 v1 (list) (list)))
+               (fx+ (refused st path "ERR_UNSUPPORTED" nil "a null in the column is ERR_UNSUPPORTED")
+                    (with-reader st path "null-window")))
+        (progn (put! path (file1 three 0 4 0 6 1 0 v1 (list) (list)))
+               (with-reader st path "pages"))
+        (progn (put! path (file1 plain 0 4 0 3 1 0 v1 (list)
+                                 (list (bytes-concat (list (tf 9 100) (bytes-byte 245)
+                                                           (varint-out 1000000000))))))
+               (refused st path "ERR_INVALID_ARG" t "an unknown field declaring a billion items"))
+        (progn (put! path (file1 (cat bool-page bool-page) 0 4 0 16777216 0 0 v1 (list) (list)))
+               (refused st path "ERR_ALLOC" nil "tiny boolean pages declaring 16M rows"))
+        (progn (put! path (file1 (cat blob-dict blob-data) 0 (fx+ 4 (len blob-dict)) 4 5000 6 0 v1
+                                 (list) (list)))
+               (refused st path "ERR_ALLOC" nil "a small dictionary expanding past the output budget"))
+        (progn (put! path (file1 plain 0 4 0 3 1 0 v1 (list) (footer-fields 0 4000 (list))))
+               (with-reader st path "crc-ok"))
+        (check (eq (vec-ref (xa-try (lambda () (pq/parquet-rle-encode (list 4294967296) 32))) 0) 'err)
+               "4294967296 at bit width 32 refuses instead of packing zero")
+        (check (eq (vec-ref (xa-try (lambda () (pq/parquet-rle-encode (list 8) 3))) 0) 'err)
+               "8 at bit width 3 refuses"))
+      0)))
+
+;; A prep token whose finite parameters still divide an ordinary input
+;; into an infinity, which used to come back with a success status.
+(def- prep-overflow ((st rt/RtState) (path str)) -> i64 (!ffi !fs !try)
+  (let* ((plain (page 0 5 (data-head 3 0) (bytes32 (list 10 20 30) (list)) 12))
+         (token (cat "0,prep,"
+                     (string-join (list (str (f64->bits 0.0)) (str (f64->bits -1.0e308))
+                                        (str (f64->bits 1.0e308)) (str (f64->bits 0.0))
+                                        (str (f64->bits 1.0)) (str (f64->bits 0.0))
+                                        (str (f64->bits 0.0)) (str (f64->bits 1.0e-300)))
+                                  ","))))
+    (progn
+      (put! path (file1 plain 0 4 0 3 1 0 (tf-i32 1 1) (list) (list)))
+      (let* ((reader (open! st path))
+             (before (slot-count st))
+             (n (must-err (verb st "PARQUET_READ_BATCH" (list (str reader) "0" "3" token))
+                          "ERR_INVALID_ARG" "non-finite prep output refuses")))
+        (progn
+          (must-ok (verb st "PARQUET_CLOSE" (list (str reader))) "prep close")
+          (fx+ n (check (fx= (slot-count st) before)
+                        "the refused prep batch leaks no tensor slots")))))))
+
+;; An INTEGER LogicalType whose isSigned is an integer on the wire is
+;; malformed, even when the value would read as signed (M3). The valid
+;; unsigned form with a BOOL false stays ERR_UNSUPPORTED at read time, so
+;; the malformed Thrift form must fail earlier as ERR_INVALID_ARG at open.
+(def- issigned-bad ((st rt/RtState) (path str)) -> i64 (!ffi !fs !try)
+  (let* ((plain (page 0 5 (data-head 3 0) (bytes32 (list 10 20 30) (list)) 12))
+         (valid (file1 plain 0 4 0 3 1 0 (tf-i32 1 1)
+                       (list (tf-st 10 (st-out
+                                 (list (tf-st 10 (st-out
+                                           (list (cat (tf 3 1) (bytes-byte 32)) (tf 2 2))))))))
+                       (list)))
+         (malformed (file1 plain 0 4 0 3 1 0 (tf-i32 1 1)
+                           (list (tf-st 10 (st-out
+                                     (list (tf-st 10 (st-out
+                                               (list (cat (tf 3 1) (bytes-byte 32)) (tf-i32 2 1))))))))
+                           (list))))
+    (sum-checks
+      (list (progn (put! path valid)
+                   (refused st path "ERR_UNSUPPORTED" nil
+                            "valid BOOL unsigned stays unsupported at read"))
+            (progn (put! path malformed)
+                   (must-err (verb st "PARQUET_OPEN" (list path)) "ERR_INVALID_ARG"
+                             "non-BOOL isSigned is malformed Thrift")))
+      0)))
+
+;; Unsupported encodings and codecs, plus data page v2, must refuse with
+;; ERR_UNSUPPORTED rather than decoding a guess (M4 edges).
+(def- unsupported-edges ((st rt/RtState) (path str)) -> i64 (!ffi !fs !try)
+  (let* ((plain (page 0 5 (data-head 3 0) (bytes32 (list 10 20 30) (list)) 12))
+         (v1 (tf-i32 1 1))
+         (v3 (tf-i32 1 3))
+         (delta (page 0 5 (data-head 3 5) (bytes32 (list 10 20 30) (list)) 12))
+         (v2page (page 3 5 (data-head 3 0) (bytes32 (list 10 20 30) (list)) 12)))
+    (sum-checks
+      (list (progn (put! path (file1 delta 0 4 0 3 1 0 v1 (list) (list)))
+                   (refused st path "ERR_UNSUPPORTED" nil "DELTA encoding refuses"))
+            (progn (put! path (file1 v2page 0 4 0 3 1 0 v1 (list) (list)))
+                   (refused st path "ERR_UNSUPPORTED" nil "data page v2 refuses"))
+            (progn (put! path (file1 plain 4 4 0 3 1 0 v1 (list) (list)))
+                   (refused st path "ERR_UNSUPPORTED" t "ZSTD codec refuses"))
+            (progn (put! path (file1 plain 0 4 0 3 1 0 v3 (list) (list)))
+                   (refused st path "ERR_UNSUPPORTED" t "version 3 refuses"))
+            (progn (put! path (file1 plain 0 4 0 3 1 0 v1 (list (tf-i32 6 11)) (list)))
+                   (refused st path "ERR_UNSUPPORTED" nil "converted UINT_8 refuses"))
+            (progn (put! path (file1 plain 0 4 0 3 1 0 v1 (list (tf-i32 6 13)) (list)))
+                   (refused st path "ERR_UNSUPPORTED" nil "converted UINT_32 refuses")))
+      0)))
+
+;; A size change while a file is open must refuse reads, and a
+;; failed PARQUET_OPEN must leave no descriptor behind (M6).
+(def- size-change ((st rt/RtState) (good str) (path str)) -> i64 (!ffi !fs !try)
+  (let* ((data (read-file good))
+         (before (fd-count)))
+    (progn
+      (put! path data)
+      (let* ((reader (open! st path)))
+        (progn
+          (put! path (cat data "X"))
+          (let ((n (must-err (verb st "PARQUET_READ_COL" (list (str reader) "id"))
+                             "ERR_IO" "size change refuses")))
+            (progn
+              (put! path data)
+              (must-ok (verb st "PARQUET_CLOSE" (list (str reader))) "size close")
+              (sys-unlink path)
+              (fx+ n (check (fx= (fd-count) before) "size path keeps fd count")))))))))
+
+(def- fd-leak ((st rt/RtState) (good str) (path str)) -> i64 (!ffi !fs !try)
+  (let* ((data (read-file good))
+         (base (fd-count)))
+    (progn
+      (put! path (cat "X" (sub data 1 (len data))))
+      (let ((n (must-err (verb st "PARQUET_OPEN" (list path)) "ERR_INVALID_ARG"
+                         "bad magic refuses")))
+        (progn
+          (sys-unlink path)
+          (fx+ n (check (fx= (fd-count) base) "failed open leaves no fd")))))))
+
+;; Four one-million-row dictionary columns cost more together
+;; than the 128 MiB combined cache, so the fourth evicts only
+;; the oldest decoded run. A same-size payload flip then
+;; distinguishes hits (old bytes) from misses (new bytes),
+;; proving the total stays within budget and eviction is
+;; oldest-first rather than dropping the whole cache (M5).
+(def- cache-budget ((dir str)) -> i64 (!ffi !fs !try)
+  (let* ((st (rt/rt-state-new 1))
+         (path (cat dir "/budget.parquet"))
+         (h0 (alloc! st (rt/DT-I64) 1000000))
+         (h1 (alloc! st (rt/DT-I64) 1000000))
+         (h2 (alloc! st (rt/DT-I64) 1000000))
+         (h3 (alloc! st (rt/DT-I64) 1000000)))
+    (progn
+      (fill-mix! (tensor-ptr st h0) 0 1000000)
+      (fill-mix! (tensor-ptr st h1) 0 1000000)
+      (fill-mix! (tensor-ptr st h2) 0 1000000)
+      (fill-mix! (tensor-ptr st h3) 0 1000000)
+      (must-ok (verb st "PARQUET_WRITE"
+                     (list path "1000000" "uncompressed" "dict"
+                           (bytes-concat (list "c0:INT64:" (str h0) ":optional"))
+                           (bytes-concat (list "c1:INT64:" (str h1) ":optional"))
+                           (bytes-concat (list "c2:INT64:" (str h2) ":optional"))
+                           (bytes-concat (list "c3:INT64:" (str h3) ":optional"))))
+               "budget write")
+      (let* ((reader (open! st path))
+             (a0 (must-ok (verb st "PARQUET_READ_COL" (list (str reader) "c0")) "budget c0"))
+             (f0 (tensor-bytes st a0))
+             (a1 (must-ok (verb st "PARQUET_READ_COL" (list (str reader) "c1")) "budget c1"))
+             (f1 (tensor-bytes st a1)))
+        (progn
+          (must-ok (verb st "PARQUET_READ_COL" (list (str reader) "c2")) "budget c2")
+          (must-ok (verb st "PARQUET_READ_COL" (list (str reader) "c3")) "budget c3")
+          (let ((data (read-file path)))
+            (progn
+              ;; Flip one byte in the first chunk, which the fourth read
+              ;; evicted, and one byte in the second chunk, which stays
+              ;; cached. The four columns are equal sized, so a quarter
+              ;; of the file lands inside the second chunk and flipping
+              ;; there genuinely distinguishes a hit from a miss.
+              (let ((c1 (fx+ (fx/ (len data) 4) 1000)))
+                (put! path (bytes-concat (list (sub data 0 100) (bytes-byte (fxor (byte data 100) 255))
+                                               (sub data 101 c1) (bytes-byte (fxor (byte data c1) 255))
+                                               (sub data (fx+ c1 1) (len data))))))
+              ;; Read the cached column before the evicted one, since the
+              ;; evicted column return evicts the cached one in turn.
+              (let* ((s1 (must-ok (verb st "PARQUET_READ_COL" (list (str reader) "c1")) "budget s1"))
+                     (s0 (must-ok (verb st "PARQUET_READ_COL" (list (str reader) "c0")) "budget s0"))
+                     (n (sum-checks
+                          (list (check (not (equal (tensor-bytes st s0) f0)) "oldest evicted")
+                                (check (equal (tensor-bytes st s1) f1) "second still cached"))
+                          0)))
+                (progn
+                  (must-ok (verb st "PARQUET_CLOSE" (list (str reader))) "budget close")
+                  (sys-unlink path)
+                  (rt/rt-state-destroy! st)
+                  n)))))))))
+
+;; Seventy groups fill the 64-entry caches. The oldest indexes
+;; must be evicted first, keeping later ones (M5/M6). Corrupting
+;; the first header after fill proves it: evicted walks fail,
+;; cached walks succeed.
+(def- read-groups ((st rt/RtState) (reader i64) (gi i64) (n i64)) -> i64 (!ffi !fs !try)
+  (if (fx= gi n)
+    0
+    (let ((r (must-ok (verb st "PARQUET_READ_COL" (list (str reader) "id" (str gi)))
+                     "read group")))
+      (fx+ 1 (read-groups st reader (fx+ gi 1) n)))))
+
+(def- index-limit ((dir str)) -> i64 (!ffi !fs !try)
+  (let* ((st (rt/rt-state-new 1))
+         (path (cat dir "/idx.parquet"))
+         (id (alloc! st (rt/DT-I32) 700)))
+    (progn
+      (fill-i32! (tensor-ptr st id) 0 700)
+      (must-ok (verb st "PARQUET_WRITE"
+                     (list path "10" "uncompressed" "plain" (bytes-concat (list "id:INT32:" (str id)))))
+               "idx write")
+      (let* ((reader (open! st path))
+             (filled (read-groups st reader 0 70))
+             (data (read-file path)))
+        (progn
+          (put! path (bytes-concat (list (sub data 0 4) (bytes-byte (fxor (byte data 4) 255))
+                                         (sub data 5 (len data)))))
+          (let* ((e0 (verb st "PARQUET_READ_COL" (list (str reader) "id" "0")))
+                 (h10 (must-ok (verb st "PARQUET_READ_COL" (list (str reader) "id" "10"))
+                               "still cached"))
+                 (h69 (must-ok (verb st "PARQUET_READ_COL" (list (str reader) "id" "69"))
+                               "newest cached"))
+                 (n (sum-checks
+                      (list (check (fx= filled 70) "all groups read")
+                            (must-err e0 "ERR_INVALID_ARG" "oldest index evicted")
+                            (check (fx= (len (tensor-bytes st h10)) 40) "middle still cached")
+                            (check (fx= (len (tensor-bytes st h69)) 40) "newest still cached"))
+                      0)))
+            (progn
+              (must-ok (verb st "PARQUET_CLOSE" (list (str reader))) "idx close")
+              (sys-unlink path)
+              (rt/rt-state-destroy! st)
+              n)))))))
+
+;; Writer and reader limits agree (M1). A writer file must open
+;; and read cleanly; these two shapes used to return OK from the
+;; writer and then fail PARQUET_OPEN or release with ERR_ALLOC,
+;; so the writer now refuses them up front.
+(def- mix-i64 ((i i64)) -> i64
+  (let* ((a (fx* (fx+ i 1) 2654435761))
+         (b (fxxor a (fxshr a 29)))
+         (c (fx* b 1140071481932319848)))
+    (fxxor c (fxshr c 32))))
+
+(def- fill-mix! ((ptr i64) (i i64) (n i64)) -> i64 !ffi
+  (if (fx= i n)
+    0
+    (progn (ffi-write-i64 ptr (fx* i 8) (mix-i64 i))
+           (fill-mix! ptr (fx+ i 1) n))))
+
+(def- writer-m1 ((dir str)) -> i64 (!ffi !fs !try)
+  (let* ((st (rt/rt-state-new 1))
+         (p1 (cat dir "/m1a.parquet"))
+         (p2 (cat dir "/m1b.parquet"))
+         (a1 (alloc! st (rt/DT-I32) 50000))
+         (a2 (alloc! st (rt/DT-I32) 50000))
+         (a3 (alloc! st (rt/DT-I32) 50000))
+         (big (alloc! st (rt/DT-I64) 5200000)))
+    (progn
+      (fill-i32! (tensor-ptr st a1) 0 50000)
+      (fill-i32! (tensor-ptr st a2) 0 50000)
+      (fill-i32! (tensor-ptr st a3) 0 50000)
+      (fill-mix! (tensor-ptr st big) 0 5200000)
+      (let ((n (sum-checks
+                 (list (must-err (verb st "PARQUET_WRITE"
+                                       (list p1 "1" "uncompressed" "plain"
+                                             (bytes-concat (list "c0:INT32:" (str a1)))
+                                             (bytes-concat (list "c1:INT32:" (str a2)))
+                                             (bytes-concat (list "c2:INT32:" (str a3)))))
+                                      "ERR_INVALID_ARG" "50k groups refuse in writer")
+                       (must-err (verb st "PARQUET_WRITE"
+                                       (list p2 "5200000" "snappy" "dict"
+                                             (bytes-concat (list "c0:INT64:" (str big) ":optional"))))
+                                      "ERR_INVALID_ARG" "5.2M dict refuse in writer"))
+                 0)))
+        (progn
+          (sys-unlink p1)
+          (sys-unlink p2)
+          (rt/rt-state-destroy! st)
+          n)))))
+
+;; Two-column file with created_by and slack after the second
+;; chunk. parquet-mr 1.2.8 and older omit the dictionary header
+;; from total_compressed_size, so up to 100 bytes of trailing
+;; slack are allowed when all values are already read (M2).
+(def- file2-mr ((pages1 str) (pages2 str) (slack str) (created str)) -> str
+  (let* ((off1 4)
+         (off2 (fx+ 4 (len pages1)))
+         (meta1 (st-out (append (list (tf-i32 1 1)
+                                      (tf-list 2 5 (list (zz 0) (zz 3) (zz 8)))
+                                      (tf-list 3 8 (list (cat (varint-out 2) "id")))
+                                      (tf-i32 4 0) (tf-i64 5 3)
+                                      (tf-i64 6 (len pages1)) (tf-i64 7 (len pages1))
+                                      (tf-i64 9 off1))
+                                (list))))
+         (meta2 (st-out (append (list (tf-i32 1 1)
+                                      (tf-list 2 5 (list (zz 0) (zz 3) (zz 8)))
+                                      (tf-list 3 8 (list (cat (varint-out 1) "b")))
+                                      (tf-i32 4 0) (tf-i64 5 3)
+                                      (tf-i64 6 (len pages2)) (tf-i64 7 (fx+ (len pages2) (len slack)))
+                                      (tf-i64 9 off2))
+                                (list))))
+         (chunk1 (st-out (list (tf-i64 2 4) (tf-st 3 meta1))))
+         (chunk2 (st-out (list (tf-i64 2 off2) (tf-st 3 meta2))))
+         (group (st-out (list (tf-list 1 12 (list chunk1 chunk2))
+                              (tf-i64 2 (fx+ (len pages1) (len pages2)))
+                              (tf-i64 3 3))))
+         (schema (list (st-out (list (tf-bin 4 "schema") (tf-i32 5 2)))
+                       (st-out (list (tf-i32 1 1) (tf-i32 3 0) (tf-bin 4 "id")))
+                       (st-out (list (tf-i32 1 1) (tf-i32 3 0) (tf-bin 4 "b")))))
+         (footer (st-out (list (tf-i32 1 1) (tf-list 2 12 schema)
+                               (tf-i64 3 3) (tf-list 4 12 (list group))
+                               (tf-bin 6 created)))))
+    (bytes-concat (list "PAR1" pages1 pages2 slack footer (bytes-u32 (len footer)) "PAR1"))))
+
+(def- mr-slack ((st rt/RtState) (path str)) -> i64 (!ffi !fs !try)
+  (let* ((p1 (page 0 5 (data-head 3 0) (bytes32 (list 10 20 30) (list)) 12))
+         (p2 (page 0 5 (data-head 3 0) (bytes32 (list 40 50 60) (list)) 12))
+         (slack (repeated (bytes-byte 255) 50 (list)))
+         (old1 "parquet-mr version 1.2.8 (build abc)")
+         (old2 "parquet-mr"))
+    (sum-checks
+      (list (progn (put! path (file2-mr p1 p2 slack old1))
+                   (let* ((reader (open! st path))
+                          (a (must-ok (verb st "PARQUET_READ_COL" (list (str reader) "id"))
+                                      "mr1 id"))
+                          (b (must-ok (verb st "PARQUET_READ_COL" (list (str reader) "b"))
+                                      "mr1 b"))
+                          (n (fx+ (check (equal (tensor-bytes st a)
+                                                (bytes32 (list 10 20 30) (list)))
+                                       "mr1 id bytes")
+                                   (check (equal (tensor-bytes st b)
+                                                (bytes32 (list 40 50 60) (list)))
+                                       "mr1 b bytes"))))
+                     (progn (must-ok (verb st "PARQUET_CLOSE" (list (str reader))) "mr1 close") n)))
+            (progn (put! path (file2-mr p1 p2 slack old2))
+                   (let* ((reader (open! st path))
+                          (a (must-ok (verb st "PARQUET_READ_COL" (list (str reader) "id"))
+                                      "mr2 id"))
+                          (b (must-ok (verb st "PARQUET_READ_COL" (list (str reader) "b"))
+                                      "mr2 b"))
+                          (n (fx+ (check (equal (tensor-bytes st a)
+                                                (bytes32 (list 10 20 30) (list)))
+                                       "mr2 id bytes")
+                                   (check (equal (tensor-bytes st b)
+                                                (bytes32 (list 40 50 60) (list)))
+                                       "mr2 b bytes"))))
+                     (progn (must-ok (verb st "PARQUET_CLOSE" (list (str reader))) "mr2 close") n)))
+            (progn (put! path (file2-mr p1 p2 slack "parquet-mr version 1.13.0"))
+                   (let* ((reader (open! st path))
+                          (n (must-err (verb st "PARQUET_READ_COL" (list (str reader) "b"))
+                                      "ERR_INVALID_ARG" "new parquet-mr with slack refuses")))
+                     (progn (must-ok (verb st "PARQUET_CLOSE" (list (str reader))) "mr-new close") n))))
+      0)))
+
+;; INTEGER LogicalType with no isSigned, or a DATE plus INTEGER
+;; union, must fail PARQUET_OPEN as ERR_INVALID_ARG (M3). Without the
+;; strict check, 4000000000 came back as a negative signed value.
+(def- issigned-strict ((st rt/RtState) (path str)) -> i64 (!ffi !fs !try)
+  (let* ((plain (page 0 5 (data-head 3 0)
+                    (bytes32 (list 4000000000 10 20) (list)) 12))
+         (missing (file1 plain 0 4 0 3 1 0 (tf-i32 1 1)
+                         (list (tf-st 10 (st-out
+                                   (list (tf-st 10 (st-out
+                                             (list (cat (tf 3 1) (bytes-byte 32)))))))))
+                         (list)))
+         (union (file1 plain 0 4 0 3 1 0 (tf-i32 1 1)
+                       (list (tf-st 10 (st-out
+                                 (list (tf-st 6 (st-out (list)))
+                                       (tf-st 10 (st-out
+                                           (list (cat (tf 3 1) (bytes-byte 32))
+                                                 (tf 1 2))))))))
+                       (list))))
+    (sum-checks
+      (list (progn (put! path missing)
+                   (must-err (verb st "PARQUET_OPEN" (list path)) "ERR_INVALID_ARG"
+                             "INTEGER without isSigned refuses at open"))
+            (progn (put! path union)
+                   (must-err (verb st "PARQUET_OPEN" (list path)) "ERR_INVALID_ARG"
+                             "DATE plus unsigned INTEGER union refuses at open")))
+      0)))
+
+;; Column names with spaces and punctuation open and read, matching
+;; the C rule that refuses only empty, over-long, or NUL names (M4).
+(def- col-names ((path str)) -> i64 (!ffi !fs !try)
+  (let* ((st (rt/rt-state-new 1))
+         (a (alloc! st (rt/DT-I32) 4))
+         (b (alloc! st (rt/DT-I32) 4)))
+    (progn
+      (ffi-write-i32 (tensor-ptr st a) 0 11)
+      (ffi-write-i32 (tensor-ptr st a) 4 22)
+      (ffi-write-i32 (tensor-ptr st a) 8 33)
+      (ffi-write-i32 (tensor-ptr st a) 12 44)
+      (ffi-write-i32 (tensor-ptr st b) 0 55)
+      (ffi-write-i32 (tensor-ptr st b) 4 66)
+      (ffi-write-i32 (tensor-ptr st b) 8 77)
+      (ffi-write-i32 (tensor-ptr st b) 12 88)
+      (must-ok (verb st "PARQUET_WRITE"
+                     (list path "4" "uncompressed" "plain"
+                           (bytes-concat (list "user id:INT32:" (str a)))
+                           (bytes-concat (list "b:INT32:" (str b)))))
+               "space-name write")
+      (let* ((reader (open! st path))
+             (n2 (check (equal (tensor-bytes st (must-ok (verb st "PARQUET_READ_COL"
+                                                               (list (str reader) "user id"))
+                                                             "space read"))
+                                (bytes32 (list 11 22 33 44) (list)))
+                          "user id reads back"))
+             (n3 (check (equal (tensor-bytes st (must-ok (verb st "PARQUET_READ_COL"
+                                                               (list (str reader) "b"))
+                                                             "b read"))
+                                (bytes32 (list 55 66 77 88) (list)))
+                          "b reads back")))
+        (progn
+          (must-ok (verb st "PARQUET_CLOSE" (list (str reader))) "space close")
+          (sys-unlink path)
+          (rt/rt-state-destroy! st)
+          (fx+ n2 n3))))))
+
+;; Allocate a tensor without a byte string behind it, for scale fixtures.
+(def- alloc! ((st rt/RtState) (dtype i64) (n i64)) -> i64 !ffi
+  (let ((r (rt/rt-tensor-alloc! st dtype (list n) nil)))
+    (if (eq (car r) 'err) (error "FAIL: scale tensor") (rt/tensorslot-handle (cdr r)))))
+
+;; The host pointer of a tensor the test owns.
+(def- tensor-ptr ((st rt/RtState) (h i64)) -> i64 !ffi
+  (rt/tensorslot-host-ptr (cdr (rt/rt-tensor-get st h))))
+
+;; Fill an i32 tensor with its own indexes, so every value is distinct.
+(def- fill-i32! ((ptr i64) (i i64) (n i64)) -> i64 !ffi
+  (if (fx= i n)
+    0
+    (progn (ffi-write-i32 ptr (fx* i 4) i) (fill-i32! ptr (fx+ i 1) n))))
+
+;; Walk batches across one large page, which the cache should decode once.
+(def- walk-batches ((st rt/RtState) (reader i64) (at i64) (n i64)) -> i64 (!ffi !fs !try)
+  (if (fx= at n)
+    0
+    (let ((b (must-ok (verb st "PARQUET_READ_BATCH" (list (str reader) (str at) "1000" "id"))
+                      "walk batch")))
+      (fx+ (check (and (fx= (car b) 1000)
+                       (fx= (ffi-read-i32 (tensor-ptr st (car (cdr b))) 0) at))
+                  "each batch starts where it should")
+           (walk-batches st reader (fx+ at 1000) n)))))
+
+;; Scale the old code handled badly: 80,000 distinct dictionary values,
+;; 50,000 rows walked in batches, a file past 64 MiB on both sides, and a
+;; write that would outrun the reader's row-group ceiling.
+(def- scale ((dir str)) -> i64 (!ffi !fs !try)
+  (let* ((st (rt/rt-state-new 1))
+         (dict-path (cat dir "/scale-dict.parquet"))
+         (big-path (cat dir "/scale-big.parquet"))
+         (id (alloc! st (rt/DT-I32) 80000)))
+    (progn
+      (fill-i32! (tensor-ptr st id) 0 80000)
+      (must-ok (verb st "PARQUET_WRITE"
+                     (list dict-path "50000" "uncompressed" "dict" (cat "id:INT32:" (str id))))
+               "80,000 distinct dictionary values")
+      (let* ((reader (open! st dict-path))
+             (col (must-ok (verb st "PARQUET_READ_COL" (list (str reader) "id" "1")) "scale group"))
+             (n1 (fx+ (check (and (fx= (ffi-read-i32 (tensor-ptr st col) 0) 50000)
+                                  (fx= (ffi-read-i32 (tensor-ptr st col) (fx* 29999 4)) 79999))
+                             "the dictionary round-trips its extremes")
+                      (walk-batches st reader 0 50000))))
+        (progn
+          (must-ok (verb st "PARQUET_CLOSE" (list (str reader))) "scale close")
+          (let* ((big (alloc! st (rt/DT-I64) 9000000))
+                 (many (alloc! st (rt/DT-I32) 65537)))
+            (progn
+              (ffi-write-i64 (tensor-ptr st big) (fx* 8999999 8) 424242)
+              (let* ((written (must-ok (verb st "PARQUET_WRITE"
+                                             (list big-path "3000000" "uncompressed" "plain"
+                                                   (cat "id:INT64:" (str big))))
+                                       "a file past 64 MiB writes"))
+                     (r2 (open! st big-path))
+                     (tail (must-ok (verb st "PARQUET_READ_BATCH"
+                                          (list (str r2) "8999999" "1" "id")) "big tail"))
+                     (n (fx+ n1
+                             (fx+ (check (fx> written 67108864)
+                                         "the written file really passes 64 MiB")
+                                  (fx+ (check (fx= (ffi-read-i64-fx
+                                                    (tensor-ptr st (car (cdr tail))) 0) 424242)
+                                              "its last row reads back")
+                                       (must-err
+                                         (verb st "PARQUET_WRITE"
+                                               (list (cat dir "/scale-many.parquet") "1"
+                                                     "uncompressed" "plain"
+                                                     (cat "id:INT32:" (str many))))
+                                         "ERR_INVALID_ARG"
+                                         "65,537 row groups refuse in the writer"))))))
+                (progn
+                  (must-ok (verb st "PARQUET_CLOSE" (list (str r2))) "big close")
+                  (sys-unlink dict-path)
+                  (sys-unlink big-path)
+                  (rt/rt-state-destroy! st)
+                  n)))))))))
+
+;; Teardown closes what a session forgot, twice over if asked, and the
+;; state can open files again afterwards.
+(def- teardown ((path str)) -> i64 (!ffi !fs !try)
+  (let* ((st (rt/rt-state-new 1))
+         (a (open! st path))
+         (b (open! st path))
+         (n (sum-checks
+              (list (check (eq (car (pq/parquet-teardown! st)) 'ok) "teardown answers")
+                    (must-err (verb st "PARQUET_SCHEMA" (list (str a))) "ERR_STALE_HANDLE"
+                              "a reader doesn't survive teardown")
+                    (must-err (verb st "PARQUET_CLOSE" (list (str b))) "ERR_STALE_HANDLE"
+                              "nor does the other one")
+                    (check (eq (car (pq/parquet-teardown! st)) 'ok)
+                           "a second teardown is quiet")
+                    (let ((c (open! st path)))
+                      (check (fx> (len (must-ok (verb st "PARQUET_SCHEMA" (list (str c)))
+                                                "reopen schema")) 0)
+                             "the state opens files again")))
+              0)))
+    (progn (pq/parquet-teardown! st) (rt/rt-state-destroy! st) n)))
+
+;; Descriptors of this process, counting the one that lists them.
+(def- fd-count () -> i64 !fs-ro (length (sys-readdir "/proc/self/fd")))
+
+;; Unified teardown closes Parquet descriptors, with no descriptor or
+;; handle left behind (H1). Opens three readers, proves the descriptor
+;; count rose by three, tears down through io.register (not the Parquet
+;; module directly), and proves it returns to baseline with every reader
+;; stale and the state reusable.
+(def- teardown-fds ((path str)) -> i64 (!ffi !fs !try !fs-ro)
+  (let* ((st (rt/rt-state-new 1))
+         (base (fd-count))
+         (a (open! st path))
+         (b (open! st path))
+         (c (open! st path)))
+    (progn
+      (check (fx= (fd-count) (fx+ base 3)) "three Parquet files open")
+      (must-ok (ioreg/io-teardown-all! st) "unified teardown")
+      (let ((n (sum-checks
+                 (list (check (fx= (fd-count) base)
+                              "unified teardown returns every descriptor")
+                       (must-err (verb st "PARQUET_SCHEMA" (list (str a))) "ERR_STALE_HANDLE"
+                                 "teardown-fds reader a stale")
+                       (must-err (verb st "PARQUET_SCHEMA" (list (str b))) "ERR_STALE_HANDLE"
+                                 "teardown-fds reader b stale")
+                       (must-err (verb st "PARQUET_SCHEMA" (list (str c))) "ERR_STALE_HANDLE"
+                                 "teardown-fds reader c stale")
+                       (check (eq (car (ioreg/io-teardown-all! st)) 'ok)
+                              "repeated unified teardown quiet"))
+                 0)))
+        (progn (rt/rt-state-destroy! st) n)))))
+
+;; Sixteen INT64 columns of one million rows (128 MiB raw) read in one
+;; batch. Single-charged decode stays inside the 256 MiB budget, while
+;; counting the same value bytes as payload and as slots would not (M1).
+(def- multi-col ((path str)) -> i64 (!ffi !fs !try)
+  (let* ((st (rt/rt-state-new 1))
+         (handles (alloc-many st (rt/DT-I64) 1000000 16 (list)))
+         (specs (multi-specs handles 0 (list)))
+         (written (must-ok (verb st "PARQUET_WRITE"
+                                (append (list path "1000000" "uncompressed" "plain") specs))
+                           "sixteen-column write"))
+         (reader (open! st path))
+         (batch (must-ok (verb st "PARQUET_READ_BATCH"
+                              (append (list (str reader) "0" "1000000") (multi-names 16 0 (list))))
+                         "sixteen-column batch"))
+         (n (sum-checks
+              (list (check (fx= (car batch) 1000000) "sixteen-column row count")
+                    (check (fx= (length batch) 17) "sixteen-column batch shape")
+                    (check (fx= (ffi-read-i64-fx (tensor-ptr st (car (cdr batch))) (fx* 999999 8)) 0)
+                           "first column marker reads back"))
+              0)))
+    (progn
+      (must-ok (verb st "PARQUET_CLOSE" (list (str reader))) "sixteen-column close")
+      (sys-unlink path)
+      (rt/rt-state-destroy! st)
+      n)))
+
+;; Allocate m tensors of n cells without byte strings, for scale fixtures.
+(def- alloc-many ((st rt/RtState) (dtype i64) (n i64) (m i64) (acc (list i64))) -> (list i64) !ffi
+  (if (fx= m 0)
+    (reverse acc)
+    (let ((h (alloc! st dtype n)))
+      (ffi-write-i64 (tensor-ptr st h) (fx* (fx- n 1) 8) (fx- (length acc) 0))
+      (alloc-many st dtype n (fx- m 1) (cons h acc)))))
+
+;; Names c0 .. for the multi-column fixtures.
+(def- multi-names ((n i64) (i i64) (acc (list str))) -> (list str)
+  (if (fx= i n)
+    (reverse acc)
+    (multi-names n (fx+ i 1) (cons (cat "c" (str i)) acc))))
+
+;; Column specifications for the multi-column fixtures, in handle order.
+(def- multi-specs ((handles (list i64)) (i i64) (acc (list str))) -> (list str)
+  (if (null handles)
+    (reverse acc)
+    (multi-specs (cdr handles) (fx+ i 1)
+                 (cons (cat (cat "c" (str i)) ":INT64:" (str (car handles))) acc))))
+
+;; Eight columns walked twice with a same-size file mutation between
+;; walks. The second walk must hit the per-reader cache and return the
+;; first walk's bytes, not the mutated file's (M2). A cache that evicts
+;; every column on every read would miss and return mutated bytes.
+(def- cache-hit ((path str)) -> i64 (!ffi !fs !try)
+  (let* ((st (rt/rt-state-new 1))
+         (handles (alloc-many st (rt/DT-I64) 2000 8 (list)))
+         (specs (multi-specs handles 0 (list)))
+         (written (must-ok (verb st "PARQUET_WRITE"
+                                (append (list path "2000" "uncompressed" "plain") specs))
+                           "eight-column write"))
+         (reader (open! st path))
+         (names (multi-names 8 0 (list)))
+         (first (must-ok (verb st "PARQUET_READ_BATCH"
+                              (append (list (str reader) "0" "2000") names))
+                         "cache first walk"))
+         (first-col (tensor-bytes st (car (cdr first))))
+         (data (read-file path)))
+    (progn
+      (put! path (bytes-concat (list (sub data 0 100) (bytes-byte (fxor (byte data 100) 255))
+                                     (sub data 101 (len data)))))
+      (let* ((second (must-ok (verb st "PARQUET_READ_BATCH"
+                                   (append (list (str reader) "0" "2000") names))
+                              "cache second walk"))
+             (second-col (tensor-bytes st (car (cdr second))))
+             (n (sum-checks
+                  (list (check (fx= (car first) 2000) "first walk rows")
+                        (check (fx= (car second) 2000) "second walk rows")
+                        (check (equal first-col second-col)
+                               "second walk hits the per-reader cache"))
+                  0)))
+        (progn
+          (must-ok (verb st "PARQUET_CLOSE" (list (str reader))) "cache close")
+          (sys-unlink path)
+          (rt/rt-state-destroy! st)
+          n)))))
+
+;; A file pyarrow wrote, copied into the guarded directory because the
+;; guard quite rightly won't open the repository. Its 256-byte pages,
+;; null patterns, logical annotations and statistics are all somebody
+;; else's choices, which is what makes it worth reading here.
+(def- external ((st rt/RtState) (path str)) -> i64 (!ffi !fs !try)
+  (progn
+    (put! path (read-file "tests/data/parquet/flat_plain_v1.parquet"))
+    (let* ((reader (open! st path))
+           (schema (must-ok (verb st "PARQUET_SCHEMA" (list (str reader))) "pyarrow schema"))
+           (head (must-ok (verb st "PARQUET_READ_BATCH" (list (str reader) "0" "3" "i64"))
+                          "pyarrow i64"))
+           (text (must-ok (verb st "PARQUET_READ_BATCH" (list (str reader) "30" "4" "s"))
+                          "pyarrow strings"))
+           (n (sum-checks
+                (list (check (equal (sub schema 0 6) "48 26 ") "48 rows and 26 columns")
+                      (check (equal (tensor-bytes st (car (cdr head)))
+                                    (bytes64 (list -9223372036854775808 9223372036854775807 0)
+                                             (list)))
+                             "i64 extremes survive a foreign writer")
+                      (check-csr st (car (cdr text)) (list "s43" "s39" "s24" "s27")
+                                 "strings from the second row group")
+                      (must-err (verb st "PARQUET_READ_COL" (list (str reader) "u32"))
+                                "ERR_UNSUPPORTED" "pyarrow's u32 doesn't come back signed")
+                      (must-err (verb st "PARQUET_READ_COL" (list (str reader) "i32"))
+                                "ERR_UNSUPPORTED" "pyarrow's null pattern is unsupported")
+                      (must-err (verb st "PARQUET_READ_COL" (list (str reader) "dec38"))
+                                "ERR_UNSUPPORTED" "a decimal column refuses")
+                      (must-err (verb st "PARQUET_READ_BATCH"
+                                      (list (str reader) "0" "3" "8,raw"))
+                                "ERR_UNSUPPORTED" "a projection can't smuggle u32 either"))
+                0)))
+      (progn (must-ok (verb st "PARQUET_CLOSE" (list (str reader))) "pyarrow close") n))))
+
+;; --- Round-five hardening: offsets, widths and schema shapes ---
+
+;; A file1-shaped image with independent schema and chunk names and types.
+(def- file1-names ((pages str) (rows i64) (sp i64) (cp i64) (sn str) (cn str)) -> str
+  (let* ((meta (st-out (list (tf-i32 1 cp)
+                             (tf-list 2 5 (list (zz 0) (zz 3) (zz 8)))
+                             (tf-list 3 8 (list (cat (varint-out (len cn)) cn)))
+                             (tf-i32 4 0) (tf-i64 5 rows)
+                             (tf-i64 6 (len pages)) (tf-i64 7 (len pages))
+                             (tf-i64 9 4))))
+         (chunk (st-out (list (tf-i64 2 4) (tf-st 3 meta))))
+         (group (st-out (list (tf-list 1 12 (list chunk)) (tf-i64 2 (len pages)) (tf-i64 3 rows))))
+         (schema (list (st-out (list (tf-bin 4 "schema") (tf-i32 5 1)))
+                       (st-out (list (tf-i32 1 sp) (tf-i32 3 0) (tf-bin 4 sn)))))
+         (footer (st-out (list (tf-i32 1 1) (tf-list 2 12 schema) (tf-i64 3 rows)
+                               (tf-list 4 12 (list group))))))
+    (bytes-concat (list "PAR1" pages footer (bytes-u32 (len footer)) "PAR1"))))
+
+;; A file1-shaped image for one required BYTE_ARRAY column named "s" with a
+;; dictionary page at dict-off and its data page at data-off.
+(def- file1b ((pages str) (rows i64) (data-off i64) (dict-off i64)) -> str
+  (let* ((meta (st-out (append (list (tf-i32 1 6)
+                                     (tf-list 2 5 (list (zz 0) (zz 8)))
+                                     (tf-list 3 8 (list (cat (varint-out 1) "s")))
+                                     (tf-i32 4 0) (tf-i64 5 rows)
+                                     (tf-i64 6 (len pages)) (tf-i64 7 (len pages))
+                                     (tf-i64 9 data-off))
+                               (if (fx> dict-off 0) (list (tf-i64 11 dict-off)) (list)))))
+         (chunk (st-out (list (tf-i64 2 4) (tf-st 3 meta))))
+         (group (st-out (list (tf-list 1 12 (list chunk)) (tf-i64 2 (len pages)) (tf-i64 3 rows))))
+         (schema (list (st-out (list (tf-bin 4 "schema") (tf-i32 5 1)))
+                       (st-out (list (tf-i32 1 6) (tf-i32 3 0) (tf-bin 4 "s")))))
+         (footer (st-out (list (tf-i32 1 1) (tf-list 2 12 schema) (tf-i64 3 rows)
+                               (tf-list 4 12 (list group))))))
+    (bytes-concat (list "PAR1" pages footer (bytes-u32 (len footer)) "PAR1"))))
+
+;; A data page whose compressed size field is negative.
+(def- page-negcomp ((body str)) -> str
+  (cat (st-out (list (tf-i32 1 0) (tf-i32 2 (len body)) (tf-i32 3 -1)
+                     (tf-st 5 (data-head 3 0))))
+       body))
+
+;; A data page whose CRC field arrives in the width given.
+(def- page-badcrc ((body str) (crc-field str)) -> str
+  (cat (st-out (list (tf-i32 1 0) (tf-i32 2 (len body)) (tf-i32 3 (len body))
+                     crc-field (tf-st 5 (data-head 3 0))))
+       body))
+
+;; Huge footers, out-of-range offsets, bad dictionary widths and runs,
+;; schema mismatches, a negative page size, a CRC in the wrong width,
+;; an overlong varint, an INT96 column, a chunk with no pages, and a
+;; refused footer that keeps no descriptor.
+(def- r5-hardening ((st rt/RtState) (good str) (path str)) -> i64 (!ffi !fs !try)
+  (let* ((data (read-file good))
+         (plain (page 0 5 (data-head 3 0) (bytes32 (list 10 20 30) (list)) 12))
+         (v1 (tf-i32 1 1))
+         (dict-page (page 2 7 (st-out (list (tf-i32 1 2) (tf-i32 2 0)))
+                          (bytes32 (list 10 20) (list)) 8))
+         (enc1 (pq/parquet-rle-encode (list 0 1 0) 1))
+         (w33 (page 0 5 (data-head 3 8) (bytes-byte 33) 1))
+         (trunc (page 0 5 (data-head 3 8)
+                      (bytes-concat (list (bytes-byte 1) (sub enc1 0 1))) 2))
+         (p96 (page 0 5 (data-head 3 0)
+                    (repeated (bytes-concat (list (bytes-u64 1) (bytes32 (list 2) (list))))
+                              3 (list))
+                    36))
+         (bdict (page 2 7 (st-out (list (tf-i32 1 2) (tf-i32 2 0)))
+                          (bytes-concat (list (bytes-u32 5) "alpha" (bytes-u32 4) "beta"))
+                          17))
+         (enc0 (pq/parquet-rle-encode (list 0 1 0) 1))
+         (enc2 (pq/parquet-rle-encode (list 0 1 2) 2))
+         (bgood (page 0 5 (data-head 3 8)
+                      (bytes-concat (list (bytes-byte 1) enc0)) (fx+ 1 (len enc0))))
+         (bbad (page 0 5 (data-head 3 8)
+                     (bytes-concat (list (bytes-byte 2) enc2)) (fx+ 1 (len enc2)))))
+    (sum-checks
+      (list
+        (progn (put! path (bytes-concat (list (sub data 0 (fx- (len data) 8))
+                                              (bytes-u32 4294967295) "PAR1")))
+               (must-err (verb st "PARQUET_OPEN" (list path)) "ERR_UNSUPPORTED"
+                         "footer length 4294967295 refuses"))
+        (progn (put! path (bytes-concat (list (sub data 0 (fx- (len data) 8))
+                                              (bytes-u32 (fx- (len data) 11)) "PAR1")))
+               (must-err (verb st "PARQUET_OPEN" (list path)) "ERR_INVALID_ARG"
+                         "footer reaching before PAR1 refuses"))
+        (progn (put! path (tiny plain 0 999999999 0 12 (list) t))
+               (must-err (verb st "PARQUET_OPEN" (list path)) "ERR_INVALID_ARG"
+                         "data page offset past the footer refuses"))
+        (progn (put! path (tiny plain 0 (fx+ 4 (len plain)) 0 12 (list) t))
+               (must-err (verb st "PARQUET_OPEN" (list path)) "ERR_INVALID_ARG"
+                         "page span running into the footer refuses"))
+        (progn (put! path (tiny (bytes-concat (list dict-page w33))
+                                0 (fx+ 4 (len dict-page)) 4 64 (list) t))
+               (refused st path "ERR_INVALID_ARG" nil "dictionary bit width 33 refuses"))
+        (progn (put! path (tiny (bytes-concat (list dict-page trunc))
+                                0 (fx+ 4 (len dict-page)) 4 64 (list) t))
+               (refused st path "ERR_INVALID_ARG" nil "truncated dictionary run refuses"))
+        (progn (put! path (file1-names plain 3 1 1 "id" "xx"))
+               (must-err (verb st "PARQUET_OPEN" (list path)) "ERR_INVALID_ARG"
+                         "chunk path mismatch refuses at open"))
+        (progn (put! path (file1-names plain 3 1 2 "id" "id"))
+               (must-err (verb st "PARQUET_OPEN" (list path)) "ERR_INVALID_ARG"
+                         "chunk type mismatch refuses at open"))
+        (progn (put! path (file1 p96 0 4 0 3 3 0 v1 (list) (list)))
+               (refused st path "ERR_UNSUPPORTED" nil "INT96 refuses at read"))
+        (progn (put! path (file1 "" 0 4 0 3 1 0 v1 (list) (list)))
+               (refused st path "ERR_INVALID_ARG" nil "chunk with no pages and rows refuses"))
+        (progn (put! path (file1 (page-negcomp (bytes32 (list 10 20 30) (list)))
+                                 0 4 0 3 1 0 v1 (list) (list)))
+               (refused st path "ERR_INVALID_ARG" nil "negative page size refuses"))
+        (progn (put! path (file1 (page-badcrc (bytes32 (list 10 20 30) (list))
+                                               (tf-bin 4 "bad"))
+                                 0 4 0 3 1 0 v1 (list) (list)))
+               (refused st path "ERR_INVALID_ARG" nil "CRC in binary width refuses"))
+        (progn (put! path (file1 (page-badcrc (bytes32 (list 10 20 30) (list))
+                                               (tf-i64 4 0))
+                                 0 4 0 3 1 0 v1 (list) (list)))
+               (refused st path "ERR_INVALID_ARG" nil "CRC in i64 width refuses"))
+        (must-err (pq/parquet-rle-decode (bytes8 (list 5 0 0) (list)) 1 4)
+                  "ERR_INVALID_ARG" "packed run past the count refuses")
+        (must-err (pq/parquet-rle-decode (pq/parquet-rle-encode (list 0) 1) 1 8388609)
+                  "ERR_INVALID_ARG" "RLE count past the page ceiling refuses")
+        (must-err (pq/parquet-rle-decode (repeated (bytes-byte 255) 11 (list)) 1 1)
+                  "ERR_INVALID_ARG" "overlong RLE varint refuses")
+        (check (eq (vec-ref (xa-try (lambda () (pq/parquet-rle-encode (list 0) 33))) 0)
+                   'err)
+               "RLE encode width 33 refuses")
+        (progn (put! path (bytes-concat (list (sub data 0 (fx- (len data) 8))
+                                              (bytes-u32 4294967295) "PAR1")))
+               (let ((before (fd-count)))
+                 (fx+ (must-err (verb st "PARQUET_OPEN" (list path)) "ERR_UNSUPPORTED"
+                                "refused footer keeps no descriptor")
+                      (check (fx= (fd-count) before)
+                             "refused footer keeps the fd count"))))
+        (progn (put! path (file1b (bytes-concat (list bdict bbad))
+                                   3 (fx+ 4 (len bdict)) 4))
+               (let* ((reader (open! st path))
+                      (n (must-err (verb st "PARQUET_READ_COL" (list (str reader) "s"))
+                                     "ERR_INVALID_ARG"
+                                     "byte array index past the dictionary refuses")))
+                 (progn (must-ok (verb st "PARQUET_CLOSE" (list (str reader)))
+                                 "byte array dict close")
+                        n)))
+        (progn (put! path (file1b (bytes-concat (list bdict bgood))
+                                   3 (fx+ 4 (len bdict)) 4))
+               (let* ((reader (open! st path))
+                      (h (must-ok (verb st "PARQUET_READ_COL" (list (str reader) "s"))
+                                   "byte array dict control")))
+                 (progn (must-ok (verb st "PARQUET_CLOSE" (list (str reader)))
+                                 "byte array dict close")
+                        (check-csr st h (list "alpha" "beta" "alpha")
+                                   "byte array dict control"))))
+        (progn (put! path (file1-names plain 3 1 1 "id" "id"))
+               (with-reader st path "crc-ok")))
+      0)))
+
+;; The suite, in a fixture directory mkdtemp picked for this run alone.
+
+(def main () -> i64 (!io !ffi !fs !try !dyn)
+  (let* ((st (rt/rt-state-new 2))
+         (specs (inputs! st))
+         (dir (temp-dir!))
+         (plain (cat dir "/plain.parquet"))
+         (dict (cat dir "/dict.parquet"))
+         (empty (cat dir "/empty.parquet"))
+         (bad (cat dir "/bad.parquet"))
+         (tiny-path (cat dir "/tiny.parquet"))
+         (corrupt (cat dir "/corrupt.parquet"))
+         (big (cat dir "/big.parquet"))
+         (ceiling-path (cat dir "/ceiling.parquet"))
+         (regress-path (cat dir "/regress.parquet"))
+         (external-path (cat dir "/external.parquet")))
+    (progn
+      (write-file! st plain "uncompressed" "plain" specs)
+      (write-file! st dict "snappy" "dict" specs)
+      (let* ((a (roundtrip st plain))
+             (b (roundtrip st dict))
+             (n (sum-checks
+                  (list (cdr a) (cdr b) (windows st (car a)) (windows st (car b))
+                        (misuse st (car a) dir) (empty-file st empty) (snappy-checks)
+                        (rle-checks) (hardening st plain bad) (client st plain)
+                        (guard st dir plain) (handbuilt st tiny-path)
+                        (failed-batch st plain corrupt) (table plain)
+                        (big-file st plain big) (ceiling ceiling-path)
+                        (registry-check plain) (regressions st regress-path)
+                        (prep-overflow st regress-path) (external st external-path)
+                        (teardown plain) (scale dir)
+                        (teardown-fds plain) (multi-col (cat dir "/multi.parquet"))
+                        (cache-hit (cat dir "/cache.parquet")) (col-names (cat dir "/space.parquet"))
+                        (writer-m1 dir) (index-limit dir) (cache-budget dir) (size-change st plain (cat dir "/size.parquet"))
+                        (fd-leak st plain (cat dir "/leak.parquet"))
+                        (issigned-bad st regress-path) (issigned-strict st regress-path) (mr-slack st regress-path) (unsupported-edges st regress-path)
+                        (r5-hardening st plain corrupt)
+                        (check (equal (pq/parquet-verb-names)
+                                      (list "PARQUET_OPEN" "PARQUET_CLOSE" "PARQUET_SCHEMA"
+                                            "PARQUET_ROW_GROUPS" "PARQUET_READ_COL"
+                                            "PARQUET_READ_BATCH" "PARQUET_WRITE"))
+                               "registered verb names"))
+                  0)))
+        (progn
+          (must-ok (verb st "PARQUET_CLOSE" (list (str (car a)))) "close plain")
+          (must-ok (verb st "PARQUET_CLOSE" (list (str (car b)))) "close dict")
+          (let ((total (fx+ n (must-err (verb st "PARQUET_SCHEMA" (list (str (car a))))
+                                        "ERR_STALE_HANDLE" "schema after close"))))
+            (progn
+              (sys-unlink plain)
+              (sys-unlink dict)
+              (sys-unlink empty)
+              (sys-unlink bad)
+              (sys-unlink tiny-path)
+              (sys-unlink corrupt)
+              (sys-unlink big)
+              (sys-unlink ceiling-path)
+              (sys-unlink regress-path)
+              (sys-unlink external-path)
+              (sys-unlink (cat dir "/fifo"))
+              (sys-unlink (cat dir "/link.parquet"))
+              (c-rmdir dir)
+              (rt/rt-state-destroy! st)
+              (print (bytes-concat (list "test_io_parquet: " (str total) " checks passed")))
+              0)))))))

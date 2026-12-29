@@ -4,7 +4,7 @@
 ;;; is already taken stops registration with an error, just as in cpu.register.
 ;;;
 ;;; The verbs come in two kinds, and callers must treat their results differently:
-;;;   Direct: ST_* and SAFETENSORS_*, GGUF_*, NPY_*, NPZ_*, DLPACK_*, SHM_*, WIRE_*. The handler returns its result.
+;;;   Direct: ST_* and SAFETENSORS_*, GGUF_*, NPY_*, NPZ_*, DLPACK_*, SHM_*, WIRE_*, PARQUET_*. The handler returns its result.
 ;;;   Planned: BULK_*, CKPT_*, TOK_*. The handler is pure and returns (ok . IoCommand) without checking arguments
 ;;;            or touching anything. The caller then runs the command with the capabilities it holds:
 ;;;              BULK_*  io.bulk_io/run-bulk-io!          (!ffi !fs !fs-ro)
@@ -34,6 +34,7 @@
   (import io.tokenizer_io :as tok)
   (import io.bulk_io :as bulk)
   (import io.ledger :as ledger)
+  (import io.parquet :as pq)
   (export register-io-verbs! register-io-context! io-teardown-all!)
 
   ;; A contract result, ('ok . value) or ('err . RtErr).
@@ -103,15 +104,23 @@
            (r5 (bulk/register-bulk-io-verbs! r4))
            (r6 (npy/register-npy-verbs! r5))
            (ready (wire/register-wire-codec-verbs! r6))
+           (r7 (pq/register-parquet-verbs! ready))
            (names (st/safetensors-verb-names)))
-      (w4/register-safetensors-w4-verbs! (check-st-names! ready names))
+      (w4/register-safetensors-w4-verbs! (check-st-names! r7 names))
       (let* ((own (st/register-safetensors-context! none))
-             (shared (adopt-st! ready (cdr own) (car own) names)))
+             (shared (adopt-st! r7 (cdr own) (car own) names)))
         (cons (car own) (w4/register-safetensors-w4-verbs! shared)))))
 
   ;; Registers IO verbs for a registry that lives until the calling thread exits.
   (def register-io-verbs! ((reg rt/VerbRegistry)) -> rt/VerbRegistry (!ffi !dyn !try)
     (cdr (register-io-context! reg)))
 
-  ;; Closes everything a state holds open, poisoned or not. See io.ledger for what stays and when to retry.
-  (def io-teardown-all! ((state rt/RtState)) -> Res !ffi (ledger/io-teardown-all! state)))
+  ;; Closes everything a state holds open, poisoned or not. The Parquet readers live in their own ledger word, so
+  ;; they close after the safetensors ledger, and they close even when the
+  ;; safetensors ledger fails so no descriptor survives a partial teardown.
+  ;; See io.ledger for what stays and when to retry.
+  (def io-teardown-all! ((state rt/RtState)) -> Res !ffi
+    (let ((files (ledger/io-teardown-all! state))
+          (pq (pq/parquet-teardown! state)))
+      (if (eq (car files) 'err) files pq)))
+)

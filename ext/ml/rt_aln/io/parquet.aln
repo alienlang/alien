@@ -1,0 +1,3186 @@
+;;; ext/ml/rt_aln/io/parquet.aln -- Pure-Alien Apache Parquet reader and writer
+;;;
+;;; This module puts the CPU runtime's verb contract on top of the library's
+;;; Parquet modules instead of carrying a second copy of the format. The
+;;; library's data.parquet_meta parses and validates the footer through
+;;; data.thrift_compact, which keeps wire types intact and bounds every
+;;; collection by the bytes and the node budget it was given. Levels,
+;;; indices and booleans decode and encode through data.parquet_bits,
+;;; byte arrays stay in data.parquet_bytes segments, and page Snappy runs
+;;; through compress.snappy on both sides.
+;;;
+;;; The library's whole-column decoder, data.parquet, can't join this
+;;; program yet, and that's a compiler fact rather than a preference.
+;;; Its page layer pulls in Zstd, whose block driver calls a callback
+;;; stored in a struct, while this module registers effectful verb
+;;; handlers that escape into a registry. The compiler refuses that
+;;; combination outright ("dynamic closure call requires !dyn when module
+;;; has escaping effectful closures"), and splitting modules doesn't
+;;; help, since the rule covers the whole program. So page framing stays
+;;; here, deliberately small: headers through data.thrift_compact, an
+;;; explicit CRC32 check on the compressed bytes, a budget charged from
+;;; the headers before any payload is read, and library codecs under it.
+;;; When Zstd's callback gets a pure claim the checker trusts, swapping
+;;; this framing for decode-chunk is a local change. The rest is the
+;;; runtime's own work anyway: the confined descriptor, the open-readers
+;;; ledger, the page index and cache, columnar projections through
+;;; ml.featprep, tensor materialization, and a streaming writer.
+;;;
+;;; Scope -- flat schemas (one root whose children are leaves), the six
+;;; physical types BOOLEAN, INT32, INT64, FLOAT, DOUBLE and BYTE_ARRAY,
+;;; required or optional leaves, data page v1, PLAIN / RLE (boolean values
+;;; and definition levels) / PLAIN_DICTIONARY / RLE_DICTIONARY, and
+;;; UNCOMPRESSED or SNAPPY pages. A column the runtime cannot materialize
+;;; honestly -- INT96, FIXED_LEN_BYTE_ARRAY, an unsigned or decimal or
+;;; otherwise unsupported logical or converted annotation -- reads as
+;;; "unsupported" in the schema and refuses to read with ERR_UNSUPPORTED,
+;;; rather than returning signed numbers for unsigned data or blocking the
+;;; columns beside it. Page indexes stay welcome and skipped, so a
+;;; ColumnChunk offset_index_offset never blocks a read; encryption, nested
+;;; or repeated schemas, data page v2, the DELTA encodings, other codecs
+;;; and external chunks return ERR_UNSUPPORTED rather than a guess. A null
+;;; inside the rows being materialized is ERR_UNSUPPORTED, matching the C
+;;; reader, which has no validity mask either. Column names are at most
+;;; 128 bytes and may not hold NUL.
+;;;
+;;; An explicit ledger in the RtState header holds at most eight readers
+;;; per session, with monotonic ids that a close never recycles. Only ids
+;;; PARQUET_OPEN minted resolve, so a tensor whose bytes happen to start
+;;; with PAR1 is not a reader and PARQUET_CLOSE can never free it.
+;;; parquet-teardown! closes every reader a state still holds and frees
+;;; the ledger, so a session that ends without closing its files leaks no
+;;; descriptor. Each reader keeps the file descriptor the path guard
+;;; opened, the file size seen at open, and the footer parsed exactly once.
+;;; A read first walks the chunk's page headers through the descriptor,
+;;; proving the declared dictionary and data page offsets name the pages
+;;; that are really there and that the chunk ends exactly where its
+;;; metadata says. It then preads only the dictionary and the data pages
+;;; overlapping the requested rows, splitting long runs so no string
+;;; nears the 64 MiB
+;;; ceiling. Files far past that ceiling therefore work on both sides,
+;;; since the writer streams chunks and the footer through the guard's
+;;; staged file too. Decoded page runs and page indexes stay in a bounded
+;;; per-reader cache, so batches walking one large page decode it once
+;;; rather than once per batch. A size change while a file is open is an
+;;; error.
+;;;
+;;; Memory follows the live client contract in lib/ml/train_mods/parquet_rt.aln.
+;;; Pages stay within 64 MiB compressed and uncompressed and 8,388,608
+;;; cells, each operation spends at most 256 MiB of input and decode memory
+;;; including metadata, and output tensors get a separate cumulative 256 MiB
+;;; budget per column read or batch. The footer spends first, and each
+;;; page index then spends its header bytes plus span overhead before its
+;;; index is cached and before any page payload is read, while each page
+;;; run spends its whole cost from its headers -- compressed and inflated
+;;; bytes plus eight bytes for every level, value, index, offset and
+;;; dictionary slot -- before the descriptor read. A tiny file that declares
+;;; enormous counts therefore fails on arithmetic before it can allocate
+;;; decoded runs or cache entries. Byte-array output is summed from segment
+;;; offsets before any record gets copied, so a small dictionary cannot
+;;; expand into an unbounded allocation either. Every size multiplication
+;;; here goes through a checked helper that rejects overflow before it
+;;; multiplies. A batch that fails partway frees every tensor it allocated,
+;;; dense matrix and decoded columns included, before the error leaves.
+;;;
+;;; Paths for PARQUET_OPEN and PARQUET_WRITE both pass through the
+;;; configured io.path_guard entry points. The guard confines paths to its
+;;; configured root, $ALIEN_ML_PATH_ROOTS, or a private /tmp/alien_ml_*
+;;; directory; it walks parents without following symlinks and opens only
+;;; pinned regular files, so "..", FIFOs, symlinks, dot files and
+;;; outside-root paths all fail before a byte moves. This module still
+;;; rejects relative paths, including hex-encoded ones, rather than letting
+;;; a columnar plan resolve them under the configured root.
+;;; Writes stage through the guard's exclusive temporary file, and the
+;;; guard publishes it through the pinned parent descriptor.
+;;;
+;;; Verb arguments and results follow lib/ml/train_mods/parquet_rt.aln, with
+;;; the older write and read-column surface kept beside it:
+;;;   PARQUET_OPEN hex-path        (a plain absolute path also works)
+;;;     -> reader id (i64)
+;;;   PARQUET_CLOSE id
+;;;     -> 0
+;;;   PARQUET_SCHEMA id
+;;;     -> "<rows> <n_cols> <hex_name> <i32|i64|f32|f64|bytes|unsupported> <is_list> ..."
+;;;   PARQUET_READ_BATCH id row want projection ...
+;;;     a projection is the columnar-plan token <idx>,<args>: raw, dense,
+;;;     ids, mod,<buckets>, prep,<eight f64 bit patterns>, or
+;;;     murmur32|murmur128|xxh64,<seed>,<buckets>. At most 65,536 rows come
+;;;     back, never across a row-group boundary, and the caller advances by
+;;;     the returned count. -> "<rows> <dense_handle> <dense_width>" plus
+;;;     one "<handle> <count> <offsets_handle>" triple per non-dense
+;;;     projection, or "0 0 0" at the end of the file
+;;;   PARQUET_ROW_GROUPS id
+;;;     -> "groups=<n> <i>:rows=<n>,bytes=<n> ..."
+;;;   PARQUET_READ_COL id column [row-group]
+;;;     column is a name or an index, and omitting the group (or writing
+;;;     -1) concatenates every group. -> tensor handle, or the list
+;;;     (offsets-handle bytes-handle) for BYTE_ARRAY
+;;;   PARQUET_READ_BATCH id start count [column ...]
+;;;     without projection tokens this keeps its older meaning: no columns
+;;;     means all of them, batches may cross group boundaries, and count
+;;;     clamps at the end of the file. -> (rows-returned column-result ...)
+;;;   PARQUET_WRITE path rows-per-group codec encoding column ...
+;;;     rows-per-group 0 chooses 1048576, codec is uncompressed or snappy,
+;;;     and encoding is plain or dict. A column is
+;;;     name:TYPE:handle[:optional] for scalar types and
+;;;     name:BYTE_ARRAY:offsets-handle:bytes-handle[:optional] for bytes.
+;;;     -> bytes written
+;;;
+;;; File bytes move through descriptors the path guard opened, which is the
+;;; (!ffi !try) boundary the guard itself uses, and the open and write handlers
+;;; still declare !fs-ro or !fs because that is what they do. Turning a
+;;; corrupt file into an error pair happens at one coarse
+;;; !try boundary per verb. Everything between those boundaries signals a
+;;; typed failure, which keeps the codecs free of result
+;;; plumbing while callers only ever see (ok . v) or (err . RtErr).
+;;; register-parquet-verbs! installs all seven handlers in a cpu.rt_iface
+;;; registry for dynamic dispatch.
+
+(module io.parquet
+  (export register-parquet-verbs! parquet-dispatch! parquet-verb-names parquet-teardown!
+          parquet-verb-open parquet-verb-close parquet-verb-schema
+          parquet-verb-row-groups parquet-verb-read-col parquet-verb-read-batch
+          parquet-verb-write parquet-snappy-compress parquet-snappy-decompress
+          parquet-rle-encode parquet-rle-decode parquet-bits-needed)
+
+  (import cpu.rt_iface :as rt)
+  (import io.path_guard :as pg)
+  (import ml.featprep :as fp)
+  (import result :as r)
+  (import data.parquet_meta :as pm)
+  (import data.parquet_bits :as bits)
+  (import data.parquet_bytes :as pb)
+  (import compress.snappy :as snappy)
+  (import data.thrift_compact :as tc)
+
+  ;; The only foreign surface is descriptor IO on files the path guard has
+  ;; already confined. The guard owns roots, staging, sync and publication.
+  (extern-c pq-c-pread "pread" ((fd i32) (buf c-ptr) (n u64) (off i64)) -> i64)
+  (extern-c pq-c-lseek "lseek" ((fd i32) (off i64) (whence i32)) -> i64)
+  (extern-c pq-c-write "write" ((fd i32) (buf c-ptr) (n u64)) -> i64)
+  (extern-c pq-c-close "close" ((fd i32)) -> i32)
+  (extern-c pq-c-errno "__errno_location" () -> c-ptr)
+
+  ;; Client limits from lib/ml/train_mods/parquet_rt.aln, kept in one place.
+  (def- PQ-OPEN-MAX () -> i64 8)
+  ;; Columns and projections share the client's ceiling of 64.
+  (def- PQ-COLS-MAX () -> i64 64)
+  ;; Physical row groups per file.
+  (def- PQ-GROUPS-MAX () -> i64 65536)
+  ;; Rows one client batch may request.
+  (def- PQ-WANT-MAX () -> i64 1048576)
+  ;; Rows one client batch may return, however many were requested.
+  (def- PQ-BATCH-ROWS () -> i64 65536)
+  ;; Compressed and uncompressed page ceiling, 64 MiB.
+  (def- PQ-PAGE-MAX () -> i64 67108864)
+  ;; Cumulative decode ceiling per operation, metadata included, 256 MiB.
+  (def- PQ-DECODE-MAX () -> i64 268435456)
+  ;; Cumulative output tensor ceiling per read or batch, 256 MiB.
+  (def- PQ-OUTPUT-MAX () -> i64 268435456)
+  ;; File offsets and sizes stay far below the fixnum range, at 1 TiB.
+  (def- PQ-FILE-MAX () -> i64 1099511627776)
+
+  ;; Thrift nodes one footer may hold. A node costs at least one footer byte
+  ;; as well, so the footer length and this cap bound the tree together.
+  (def- PQ-FOOTER-NODES () -> i64 2097152)
+  ;; Compressed bytes one page run carries. Runs split below this,
+  ;; and a lone page with its dictionary may still use the string ceiling.
+  (def- PQ-RUN-MAX () -> i64 33554432)
+  ;; Decoded bytes and page indexes a reader keeps between operations.
+  (def- PQ-CACHE-MAX () -> i64 134217728)
+  ;; Cached chunks in either cache before it starts over, which keeps the
+  ;; linear lookups cheap however many row groups a file has.
+  (def- PQ-CACHE-ENTRIES () -> i64 64)
+
+  ;; ------------------------------------------------------------------
+  ;; Records this module keeps around the library's validated metadata,
+  ;; and small shared helpers.
+  ;; ------------------------------------------------------------------
+
+  ;; One flat leaf column. The library Leaf carries the physical type, the
+  ;; levels and the logical annotation; unsupported marks a column whose
+  ;; type or annotation this runtime will not materialize.
+  (struct PqCol
+    (name str)
+    (ptype i64)
+    (optional bool)
+    (unsupported bool)
+    (leaf pm/Leaf))
+
+  ;; One page in a chunk index: where its header starts, how many bytes the
+  ;; header and body take together, its value count and encoding, and the
+  ;; group row a data page starts at. Payloads stay on the descriptor.
+  (struct PqSpan
+    (kind i64)
+    (pos i64)
+    (total i64)
+    (head i64)
+    (uncomp i64)
+    (crc any)
+    (n i64)
+    (enc i64)
+    (base i64))
+
+  ;; The page index of one chunk, with its dictionary span or nil. Cost counts
+  ;; header bytes plus per-span overhead, charged against the decode budget
+  ;; and held in the shared cache below.
+  (struct PqIndex
+    (gi i64)
+    (ci i64)
+    (dict any)
+    (pages (list PqSpan))
+    (cost i64))
+
+  ;; One decoded run's values. Fixed-width columns keep their exact
+  ;; tensor bytes, nulls included as zeroes, while byte arrays keep
+  ;; library segments and dictionary indices so a repeated record stays
+  ;; an index. Definitions are empty only for a required column.
+  (struct PqVals
+    (defs str)
+    (data str)
+    (parts any))
+
+  ;; One decoded run of pages, keyed by the group rows it covers exactly.
+  ;; Cost is what the decode spent, so a cache hit spends the same again.
+  (struct PqDecoded
+    (gi i64)
+    (ci i64)
+    (start i64)
+    (end i64)
+    (cost i64)
+    (col PqVals))
+
+  ;; What one reader remembers between operations.
+  (struct PqCache
+    (indexes (list PqIndex))
+    (cols (list PqDecoded))
+    (used i64))
+
+  ;; One open reader: a confined descriptor, the size seen at open, the
+  ;; library's validated file, the flat columns derived from it, the footer
+  ;; length for the decode budget, a foreign budget cell the reads of one
+  ;; operation share, and the handle holding its cache. The daemon runs
+  ;; verbs on one thread, so nothing here needs a lock.
+  (struct PqReader
+    (id i64)
+    (fd i64)
+    (size i64)
+    (file pm/File)
+    (cols (list PqCol))
+    (meta-len i64)
+    (budget i64)
+    (cache i64))
+
+  ;; The readers of one RtState session. next-id only moves forward, and the
+  ;; entry outlives its last reader so ids never come back into circulation.
+  (struct PqSession
+    (next-id i64)
+    (readers (list PqReader)))
+
+  ;; One row window inside one group, which is the unit column decoding wants.
+  (struct PqSeg
+    (gi i64)
+    (start i64)
+    (end i64))
+
+  ;; One validated client projection; params holds the prep f64 vector and
+  ;; seed the hash seed, each nil for the modes that do not take them.
+  (struct PqProj
+    (ci i64)
+    (mode str)
+    (buckets i64)
+    (seed any)
+    (params any))
+
+  ;; One writer input column; aux holds the offsets slot for BYTE_ARRAY.
+  (struct PqIn
+    (name str)
+    (ptype i64)
+    (optional bool)
+    (slot rt/TensorSlot)
+    (aux rt/TensorSlot))
+
+  ;; One encoded writer chunk and everything ColumnMetaData must say about
+  ;; it. The data leaves as soon as the chunk reaches the staged file, so
+  ;; metadata for a large file never holds the file itself.
+  (struct PqWChunk
+    (data str)
+    (data-off i64)
+    (dict-off i64)
+    (total-comp i64)
+    (total-uncomp i64)
+    (num-values i64)
+    (encodings (list i64))
+    (cost i64))
+
+  ;; Run an expression behind a typed-failure boundary, as the #(ok value)
+  ;; or #(err message) vector xa-try already returns. One macro keeps every
+  ;; cleanup boundary spelled the same way, and a genuine runtime trap
+  ;; becomes an error pair here rather than taking the daemon down.
+  (defmacro pq-try (expr) `(xa-try (lambda () -> any ,expr)))
+
+  ;; Signal a typed failure that the nearest boundary turns into an RtErr.
+  (def- pq-bad ((code str) (msg str)) -> any
+    (error (cat code (cat "|" msg))))
+
+  ;; Signal the common corrupt-input failure without repeating the code.
+  ;; The C reader maps invalid files to ERR_INVALID_ARG, so this does too.
+  (def- pq-invalid ((msg str)) -> any
+    (pq-bad "ERR_INVALID_ARG" msg))
+
+  ;; Signal a well-formed feature outside this module's scope.
+  (def- pq-unsupported ((msg str)) -> any
+    (pq-bad "ERR_UNSUPPORTED" msg))
+
+  ;; The smaller of two fixnums, for clamping batches and group sizes.
+  (def- pq-min ((a i64) (b i64)) -> i64
+    (if (fx< a b) a b))
+
+  ;; Multiply two sizes only after proving the product fits a fixnum. Every
+  ;; size multiplication in this module comes here, and the division test
+  ;; runs first, so corrupt counts cannot wrap a 61-bit fixnum into a small
+  ;; allocation that a later copy would happily overrun.
+  (def- pq-mul ((a i64) (b i64)) -> i64
+    (cond
+      ((or (fx< a 0) (fx< b 0)) (pq-invalid "negative size in a multiplication"))
+      ((and (fx> a 0) (fx> b (fx/ 1152921504606846975 a)))
+       (pq-invalid "size multiplication exceeds the fixnum range"))
+      (t (fx* a b))))
+
+  ;; Add a non-negative amount to a reader budget cell, refusing the moment
+  ;; the cumulative total would pass its ceiling. Slot 0 is decode memory
+  ;; and slot 8 is output tensors; subtraction keeps the test itself exact
+  ;; for any amount the checks above let through.
+  (def- pq-spend! ((reader PqReader) (slot i64) (n i64) (ceiling i64) (what str)) -> i64 (!ffi !try)
+    (let ((used (ffi-read-i64-fx (pqreader-budget reader) slot)))
+      (if (or (fx< n 0) (fx> n (fx- ceiling used)))
+        (pq-bad "ERR_ALLOC" (cat what " would exceed the 256 MiB budget"))
+        (progn
+          (ffi-write-i64 (pqreader-budget reader) slot (fx+ used n))
+          0))))
+
+  ;; Reset both budgets for one operation. Metadata stays resident while a
+  ;; file is open, so decode starts each time with the footer already spent.
+  (def- pq-budget-reset! ((reader PqReader)) -> i64 (!ffi !try)
+    (progn
+      (ffi-write-i64 (pqreader-budget reader) 0 (pqreader-meta-len reader))
+      (ffi-write-i64 (pqreader-budget reader) 8 0)
+      0))
+
+  ;; Index a short list, because columns and arguments never justify vectors.
+  (def- pq-nth ((xs any) (i i64)) -> any
+    (cond
+      ((null xs) (pq-invalid "list index out of range"))
+      ((fx= i 0) (car xs))
+      (t (pq-nth (cdr xs) (fx- i 1)))))
+
+  ;; Walk a string once, collecting the pieces between separator bytes.
+  (def- pq-split-loop ((s str) (sep i64) (i i64) (start i64) (n i64) (acc (list str))) -> (list str)
+    (cond
+      ((fx> i n) (reverse acc))
+      ((or (fx= i n) (fx= (byte s i) sep))
+       (pq-split-loop s sep (fx+ i 1) (fx+ i 1) n (cons (sub s start i) acc)))
+      (t (pq-split-loop s sep (fx+ i 1) start n acc))))
+
+  ;; Split on one separator byte, keeping empty pieces so arity checks work.
+  (def- pq-split ((s str) (sep i64)) -> (list str)
+    (if (fx= (len s) 0) (list "") (pq-split-loop s sep 0 0 (len s) (list))))
+
+  ;; Join pieces with a separator in one concat, separators interleaved first.
+  (def- pq-join-loop ((xs (list str)) (sep str) (acc (list str))) -> (list str)
+    (cond
+      ((null xs) (reverse acc))
+      ((null acc) (pq-join-loop (cdr xs) sep (list (car xs))))
+      (t (pq-join-loop (cdr xs) sep (cons (car xs) (cons sep acc))))))
+
+  ;; Join strings with a separator, for schema replies and error messages.
+  (def- pq-join ((xs (list str)) (sep str)) -> str
+    (bytes-concat (pq-join-loop xs sep (list))))
+
+  ;; Ask whether a string already appears in a short list of names.
+  (def- pq-member? ((xs (list str)) (x str)) -> bool
+    (cond
+      ((null xs) nil)
+      ((equal (car xs) x) t)
+      (t (pq-member? (cdr xs) x))))
+
+  ;; Parse one decimal argument through the frozen contract's own parser.
+  (def- pq-parse-int ((s str) (what str)) -> i64
+    (let ((r (rt/arg-i64 (list s) 0 what)))
+      (if (eq (car r) 'err)
+        (pq-bad "ERR_INVALID_ARG" (cat "invalid integer for " what))
+        (cdr r))))
+
+  ;; Narrow an exact integer from the wire to a fixnum inside a stated range.
+  (def- pq-int-in ((v any) (lo i64) (hi i64) (what str)) -> i64
+    (if (and (fixnump v) (fx<= lo v) (fx<= v hi))
+      v
+      (pq-invalid (cat what " is missing or out of range"))))
+
+  ;; ------------------------------------------------------------------
+  ;; The public RLE and Snappy codecs, plus Thrift encoding for the writer.
+  ;;
+  ;; data.thrift_compact owns decoding now, so the only varint reader left
+  ;; is the one the RLE hybrid needs for its run headers. The writer still
+  ;; spells its own Thrift fields, always in the long header form, because
+  ;; composing byte strings beats building a generic tree for metadata
+  ;; whose shape is fixed. Hybrid encoding itself comes from
+  ;; data.parquet_bits once every value has been checked against the bit
+  ;; width, width 32 included, where 4294967296 used to pack as zero.
+  ;; ------------------------------------------------------------------
+
+  ;; Read LEB128 bytes exactly, rejecting unterminated or wider-than-u64 runs.
+  (def- pq-varint-loop ((s str) (pos i64) (end i64) (acc int) (mult int) (count i64)) -> any
+    (if (fx>= pos end)
+      (pq-invalid "truncated Thrift varint")
+      (let* ((b (byte s pos))
+             (low (fxand b 127))
+             (acc1 (+ acc (* low mult))))
+        (cond
+          ((and (fx= count 10) (fx> low 1)) (pq-invalid "Thrift varint exceeds 64 bits"))
+          ((fx< b 128) (cons acc1 (fx+ pos 1)))
+          ((fx>= count 10) (pq-invalid "Thrift varint is too long"))
+          (t (pq-varint-loop s (fx+ pos 1) end acc1 (* mult 128) (fx+ count 1)))))))
+
+  ;; Decode one unsigned Thrift varint as (value . next-pos).
+  (def- pq-varint ((s str) (pos i64) (end i64)) -> any
+    (pq-varint-loop s pos end 0 1 1))
+
+  ;; Emit LEB128 bytes for a non-negative fixnum, low group first.
+  (def- pq-varint-loop-out ((n i64) (acc (list str))) -> str
+    (if (fx< n 128)
+      (bytes-concat (reverse (cons (bytes-byte n) acc)))
+      (pq-varint-loop-out (fxshr n 7) (cons (bytes-byte (fxor (fxand n 127) 128)) acc))))
+
+  ;; Encode an unsigned varint, rejecting the negatives callers must not pass.
+  (def- pq-varint-out ((n i64)) -> str
+    (if (fx< n 0) (pq-invalid "negative unsigned varint") (pq-varint-loop-out n (list))))
+
+  ;; Zigzag a bounded fixnum, which covers every offset and count we write.
+  (def- pq-zigzag-out ((n i64)) -> str
+    (pq-varint-out (if (fx>= n 0) (pq-mul n 2) (fx- (pq-mul (fx- 0 n) 2) 1))))
+
+  ;; Write a long-form field header: compact type, then the field id.
+  (def- pq-tf-head ((type i64) (id i64)) -> str
+    (cat (bytes-byte type) (pq-zigzag-out id)))
+
+  ;; Encode an i32 or enum field.
+  (def- pq-tf-i32 ((id i64) (v i64)) -> str
+    (cat (pq-tf-head 5 id) (pq-zigzag-out v)))
+
+  ;; Encode an i64 field.
+  (def- pq-tf-i64 ((id i64) (v i64)) -> str
+    (cat (pq-tf-head 6 id) (pq-zigzag-out v)))
+
+  ;; Encode a binary value as a varint length and its bytes.
+  (def- pq-binary-out ((s str)) -> str
+    (cat (pq-varint-out (len s)) s))
+
+  ;; Encode a binary field.
+  (def- pq-tf-binary ((id i64) (s str)) -> str
+    (cat (pq-tf-head 8 id) (pq-binary-out s)))
+
+  ;; Encode a nested struct field from its already-encoded fields and STOP.
+  (def- pq-tf-struct ((id i64) (payload str)) -> str
+    (cat (pq-tf-head 12 id) payload))
+
+  ;; Encode a collection header, inlining counts that fit in four bits.
+  (def- pq-list-head ((etype i64) (n i64)) -> str
+    (if (fx< n 15)
+      (bytes-byte (fxor (fxshl n 4) etype))
+      (cat (bytes-byte (fxor 240 etype)) (pq-varint-out n))))
+
+  ;; Encode a list field from its element type and encoded elements.
+  (def- pq-tf-list ((id i64) (etype i64) (items (list str))) -> str
+    (bytes-concat (append (list (pq-tf-head 9 id) (pq-list-head etype (length items))) items)))
+
+  ;; Finish a struct from its encoded fields by appending STOP.
+  (def- pq-struct-out ((fields (list str))) -> str
+    (bytes-concat (append fields (list (bytes-byte 0)))))
+
+  ;; ------------------------------------------------------------------
+  ;; RLE and bit-packed hybrid values.
+  ;;
+  ;; A run header is an unsigned varint whose low bit picks the form: even
+  ;; means a repeated value in ceil(width/8) little-endian bytes, odd means
+  ;; groups of eight values packed least-significant-bit first, which is
+  ;; the hybrid's own packing and not the deprecated BIT_PACKED order.
+  ;; Definition levels, boolean values and dictionary indices all arrive
+  ;; here, and the caller's count is what keeps padding bits out of results.
+  ;; ------------------------------------------------------------------
+
+  ;; Count the bits an unsigned maximum needs, with zero needing none.
+  (def parquet-bits-needed ((maxv i64)) -> i64
+    (bits/width maxv))
+
+  ;; A decoded vector as the list the public codec has always returned.
+  (def- pq-vec-list ((v i64-vec) (i i64) (acc (list i64))) -> (list i64)
+    (if (fx< i 0) acc (pq-vec-list v (fx- i 1) (cons (i64-vec-ref v i) acc))))
+
+  ;; Decode a whole hybrid buffer through data.parquet_bits, refusing
+  ;; trailing bytes and overlong runs the count would otherwise hide.
+  (def- pq-rle-exact ((s str) (width i64) (count i64) (what str)) -> (list i64)
+    (if (or (fx< width 0) (fx> width 32) (fx< count 0) (fx> count 8388608))
+      (pq-invalid "bad RLE span, bit width or value count")
+      (let ((v (pq-hybrid s 0 (len s) width
+                          (if (fx= width 32) 4294967295 (fx- (fxshl 1 width) 1)) count what)))
+        (pq-vec-list v (fx- count 1) (list)))))
+
+  ;; Check that every value fits the stated width. Width 32 gets its own
+  ;; bound here, since skipping it is exactly how an out-of-range value
+  ;; became zero.
+  (def- pq-rle-check ((xs (list i64)) (width i64)) -> i64
+    (cond
+      ((null xs) 0)
+      ((or (fx< (car xs) 0)
+           (fx> (car xs) (if (fx= width 32) 4294967295 (fx- (fxshl 1 width) 1))))
+       (pq-bad "ERR_INVALID_ARG" "RLE value does not fit its bit width"))
+      (t (pq-rle-check (cdr xs) width))))
+
+  ;; Move checked values into the vector the library encoder wants.
+  (def- pq-rle-vec ((xs (list i64)) (i i64) (out !i64-vec)) -> !i64-vec
+    (if (null xs) out (pq-rle-vec (cdr xs) (fx+ i 1) (i64-vec-set out i (car xs)))))
+
+  ;; Encode hybrid values through data.parquet_bits, refusing any value
+  ;; the width cannot hold instead of packing its low bits.
+  (def parquet-rle-encode ((xs (list i64)) (width i64)) -> str
+    (if (or (fx< width 0) (fx> width 32))
+      (pq-bad "ERR_INVALID_ARG" "RLE bit width is out of range")
+      (progn (pq-rle-check xs width) (bits/hybrid-encode (pq-rle-vec xs 0 (i64-vec-make (length xs) 0)) width))))
+
+  ;; ------------------------------------------------------------------
+  ;; Error boundary shared by the public codecs and every verb.
+  ;; ------------------------------------------------------------------
+
+  ;; Turn a caught typed error back into the frozen contract's error pair.
+  ;; A bare runtime trap is corrupt input, so it lands as ERR_INVALID_ARG
+  ;; like the C reader's PQ_INVALID.
+  (def- pq-caught ((msg str)) -> (pair sym any)
+    (let ((parts (pq-split msg 124)))
+      (if (and (fx>= (length parts) 2) (fx>= (len (car parts)) 4)
+               (equal (sub (car parts) 0 4) "ERR_"))
+        (rt/err-val (car parts) (pq-join (cdr parts) "|"))
+        (rt/err-val "ERR_INVALID_ARG" msg))))
+
+  ;; Map one boundary vector onto an ok or error pair, unchanged on success.
+  (def- pq-try-result ((r any)) -> (pair sym any)
+    (if (eq (vec-ref r 0) 'ok) (vec-ref r 1) (pq-caught (vec-ref r 1))))
+
+  ;; Compress one raw Snappy block through compress.snappy, which finds
+  ;; real matches where the old literal-only encoder only framed bytes.
+  (def parquet-snappy-compress ((s str)) -> str
+    (match (snappy/compress s)
+      ((r/Ok out) out)
+      ((r/Err e) (pq-bad "ERR_ALLOC" e))))
+
+  ;; Decompress a Snappy block as a result pair rather than a trap. The
+  ;; library decoder validates every tag against the declared size and
+  ;; the 64 MiB cap before it writes anything.
+  (def parquet-snappy-decompress ((s str)) -> (pair sym any) !try
+    (match (snappy/decompress-limit s 67108864)
+      ((r/Ok out) (rt/ok-val out))
+      ((r/Err e) (rt/err-val "ERR_INVALID_ARG" e))))
+
+  ;; Decode a whole hybrid buffer as a result pair rather than a trap.
+  (def parquet-rle-decode ((s str) (width i64) (count i64)) -> (pair sym any) !try
+    (pq-try-result (pq-try (rt/ok-val (pq-rle-exact s width count "RLE buffer")))))
+
+  ;; Library errors arrive as plain strings, so they get their contract
+  ;; code here: a spent budget is an allocation refusal, a feature the
+  ;; library names as unsupported stays unsupported, and the rest of what
+  ;; a footer or a page can do wrong is corrupt input.
+  (def- pq-lib-bad ((e str)) -> any
+    (cond
+      ((fx>= (string-find e "budget exceeded" 0) 0) (pq-bad "ERR_ALLOC" e))
+      ((or (fx>= (string-find e "not supported" 0) 0)
+           (fx>= (string-find e "unsupported" 0) 0)
+           (fx>= (string-find e "encrypted files" 0) 0)
+           (fx>= (string-find e "encrypted footers" 0) 0))
+       (pq-unsupported e))
+      (t (pq-invalid e))))
+
+  ;; ------------------------------------------------------------------
+  ;; Footer validation, mostly the library's.
+  ;;
+  ;; data.parquet_meta already proves the schema tree, the chunk extents,
+  ;; the paths and the row accounting, and data.thrift_compact keeps a BYTE
+  ;; where the schema wants an I32 from passing as one. This layer adds
+  ;; only the runtime's scope: a flat schema of at most 64 columns, at most
+  ;; 65,536 row groups, the two codecs the contract names, and a mark on
+  ;; any column whose type or annotation the runtime won't materialize.
+  ;; ------------------------------------------------------------------
+
+  ;; Validate a column name: present, bounded, and free of NUL.
+  (def- pq-name-check ((name str) (i i64)) -> str
+    (cond
+      ((or (fx= (len name) 0) (fx> (len name) 128))
+       (pq-invalid "column name is empty or too long"))
+      ((fx= i (len name)) name)
+      ((fx= (byte name i) 0)
+       (pq-invalid "column name holds a NUL byte"))
+      (t (pq-name-check name (fx+ i 1)))))
+
+  ;; Whether a legacy ConvertedType is one this runtime reads on a physical
+  ;; type. The unsigned codes 11 to 14 are the important absence, along
+  ;; with decimal, interval and the nested markers.
+  (def- pq-converted-ok? ((ptype i64) (c i64)) -> bool
+    (cond
+      ((fx= c -1) t)
+      ((fx= ptype 6) (or (fx= c 0) (fx= c 4) (fx= c 19) (fx= c 20)))
+      ((fx= ptype 1) (or (fx= c 6) (fx= c 7) (fx= c 15) (fx= c 16) (fx= c 17)))
+      ((fx= ptype 2)
+       (or (fx= c 8) (fx= c 9) (fx= c 10) (fx= c 15) (fx= c 16) (fx= c 17) (fx= c 18)))
+      (t nil)))
+
+  ;; Whether a LogicalType is one this runtime reads. Signed integers no
+  ;; wider than their physical type, dates, times and the byte annotations
+  ;; keep their raw values; unsigned integers, decimals, UUIDs, float16,
+  ;; intervals, variants and anything unknown don't have an honest tensor
+  ;; here, so the column refuses instead of returning wrong numbers.
+  (def- pq-logical-ok? ((ptype i64) (logical pm/Logical)) -> bool
+    (match logical
+      ((pm/NoLogical) t)
+      ((pm/Utf8) (fx= ptype 6))
+      ((pm/EnumType) (fx= ptype 6))
+      ((pm/Json) (fx= ptype 6))
+      ((pm/Bson) (fx= ptype 6))
+      ((pm/Date) (fx= ptype 1))
+      ((pm/Time _unit _utc) (or (fx= ptype 1) (fx= ptype 2)))
+      ((pm/Timestamp _unit _utc) (fx= ptype 2))
+      ((pm/Integer bits signed)
+       (and signed
+            (or (fx= bits 8) (fx= bits 16) (fx= bits 32) (fx= bits 64))
+            (or (and (fx= ptype 1) (fx<= bits 32)) (fx= ptype 2))))
+      (_ nil)))
+
+  ;; One library leaf as a runtime column, refusing nesting outright and
+  ;; marking the rest of what the runtime can't read.
+  (def- pq-col-of ((leaf pm/Leaf)) -> PqCol
+    (let ((ptype (pm/leaf-type leaf)) (path (pm/leaf-path leaf)))
+      (cond
+        ((or (not (fx= (length path) 1)) (fx> (pm/leaf-rep leaf) 0) (fx> (pm/leaf-def leaf) 1))
+         (pq-unsupported "nested or repeated schemas are not supported"))
+        (t (make-pqcol (pq-name-check (car path) 0) ptype (fx= (pm/leaf-def leaf) 1)
+                       (not (and (or (fx= ptype 0) (fx= ptype 1) (fx= ptype 2)
+                                     (fx= ptype 4) (fx= ptype 5) (fx= ptype 6))
+                                 (pq-converted-ok? ptype (pm/leaf-converted leaf))
+                                 (pq-logical-ok? ptype (pm/leaf-logical leaf))))
+                       leaf)))))
+
+  ;; Every column of a file, in physical order.
+  (def- pq-cols ((ls (vec pm/Leaf)) (i i64) (acc (list PqCol))) -> (list PqCol)
+    (if (fx= i (len ls))
+      (reverse acc)
+      (pq-cols ls (fx+ i 1) (cons (pq-col-of (at ls i)) acc))))
+
+  ;; Check the chunks of one group for the codecs the contract names.
+  (def- pq-chunks-check ((cs (vec pm/Chunk)) (i i64)) -> i64
+    (cond
+      ((fx= i (len cs)) 0)
+      ((not (or (fx= (pm/chunk-codec (at cs i)) 0) (fx= (pm/chunk-codec (at cs i)) 1)))
+       (pq-unsupported "only UNCOMPRESSED and SNAPPY Parquet codecs are supported"))
+      (t (pq-chunks-check cs (fx+ i 1)))))
+
+  ;; Check every group, whose chunk extents the library has already proved
+  ;; sit inside the data region with the rows their group declares.
+  (def- pq-groups-check ((gs (vec pm/Group)) (i i64)) -> i64
+    (if (fx= i (len gs))
+      0
+      (progn
+        (if (fx< (pm/group-raw-size (at gs i)) 0)
+          (pq-invalid "row group byte size is missing or has the wrong type")
+          0)
+        (pq-chunks-check (pm/group-chunks (at gs i)) 0)
+        (pq-groups-check gs (fx+ i 1)))))
+
+  ;; A one-character mark for a present Thrift field, empty when absent.
+  (def- pq-compact-tag ((v tc/Compact) (id i64)) -> str
+    (match (tc/field v id) ((tc/Missing) "") (_ "x")))
+
+  ;; Scan raw row groups for a chunk the contract calls unsupported.
+  (def- pq-groups-refused? ((xs (list tc/Compact))) -> bool
+    (and (not (null xs))
+         (or (match (tc/field (car xs) 1)
+               ((tc/Seq _k _t cs) (pq-raw-chunks-refused? cs))
+               (_ nil))
+             (pq-groups-refused? (cdr xs)))))
+
+  ;; Encrypted metadata (8), crypto metadata (9), or a nonempty external
+  ;; file path (1) in any chunk of one group.
+  (def- pq-raw-chunks-refused? ((cs (list tc/Compact))) -> bool
+    (and (not (null cs))
+         (or (fx> (len (pq-compact-tag (car cs) 8)) 0)
+             (fx> (len (pq-compact-tag (car cs) 9)) 0)
+             (match (tc/field (car cs) 1)
+               ((tc/Binary path) (fx> (len path) 0))
+               ((tc/Missing) nil)
+               (_ t))
+             (pq-raw-chunks-refused? (cdr cs)))))
+
+  ;; Classify a footer the library refused. Decoding it again costs nothing
+  ;; on the path that matters, since only a refusal reaches this, and it
+  ;; keeps encryption and external chunks at ERR_UNSUPPORTED while a wrong
+  ;; offset or a wrong field type stays ERR_INVALID_ARG.
+  (def- pq-footer-bad ((data str) (e str)) -> any
+    (match (tc/decode-prefix data 0 (len data) (PQ-FOOTER-NODES))
+      ((r/Ok v)
+       (if (or (fx> (len (pq-compact-tag (cdr v) 8)) 0)
+               (fx> (len (pq-compact-tag (cdr v) 9)) 0)
+               (match (tc/field (cdr v) 4)
+                 ((tc/Seq _k _t gs) (pq-groups-refused? gs))
+                 (_ nil)))
+         (pq-unsupported "encrypted or external Parquet chunks are not supported")
+         (pq-lib-bad e)))
+      ((r/Err _e2) (pq-lib-bad e))))
+
+  ;; One IntType: isSigned must be explicitly present as a Thrift
+  ;; BOOL. A missing field used to default to signed, so an unsigned
+  ;; column sent without the field came back signed.
+  (def- pq-inttype-bad? ((v tc/Compact)) -> bool
+    (match (tc/field v 2)
+      ((tc/Missing) t)
+      ((tc/Flag _b) nil)
+      (_ t)))
+
+  ;; One LogicalType union: at most one member, and an INTEGER member
+  ;; must carry an explicit BOOL isSigned. A DATE plus INTEGER union
+  ;; used to read through the first member and return signed numbers
+  ;; for unsigned data.
+  (def- pq-logical-bad? ((lt tc/Compact)) -> bool
+    (match lt
+      ((tc/Fields m)
+       (cond
+         ((fx> (map-len m) 1) t)
+         ((fx= (map-len m) 0) nil)
+         (t (match (tc/field lt 10)
+              ((tc/Missing) nil)
+              (_ (pq-inttype-bad? (tc/field lt 10)))))))
+      (_ nil)))
+
+  ;; One schema element's annotation, when it carries a LogicalType.
+  (def- pq-schema-el-bad? ((el tc/Compact)) -> bool
+    (pq-logical-bad? (tc/field el 10)))
+
+  ;; Every schema element in one FileMetaData, for the isSigned raw check.
+  (def- pq-schema-bad? ((xs (list tc/Compact))) -> bool
+    (and (not (null xs))
+         (or (pq-schema-el-bad? (car xs)) (pq-schema-bad? (cdr xs)))))
+
+  ;; Reject a footer whose INTEGER isSigned is missing, not a BOOL,
+  ;; or whose LogicalType union holds more than one member. The
+  ;; library's flag reader defaults a missing field to signed, so
+  ;; without this an unsigned column arrived as signed numbers.
+  (def- pq-issigned-check! ((data str)) -> i64
+    (match (tc/decode-prefix data 0 (len data) (PQ-FOOTER-NODES))
+      ((r/Ok v)
+       (if (match (tc/field (cdr v) 2)
+             ((tc/Seq _k _t xs) (pq-schema-bad? xs))
+             (_ nil))
+         (pq-invalid "IntType isSigned is missing, not a BOOL, or LogicalType holds more than one member")
+         0))
+      ((r/Err _e) 0)))
+
+  ;; Parse footer bytes read through the descriptor, then apply the
+  ;; runtime's scope to what the library validated. Files past the
+  ;; runtime's limits are ERR_UNSUPPORTED, matching the C reader.
+  (def- pq-parse-meta ((data str) (data-end i64)) -> any
+    (match (pm/open-footer-bytes data data-end (PQ-FOOTER-NODES))
+      ((r/Err e) (pq-footer-bad data e))
+      ((r/Ok file)
+       (let ((ls (pm/file-leaves file)) (gs (pm/file-groups file)))
+         (cond
+           ((or (fx< (pm/file-version file) 1) (fx> (pm/file-version file) 2))
+            (pq-unsupported "Parquet format version is missing or out of range"))
+           ((or (fx= (len ls) 0) (fx> (len ls) (PQ-COLS-MAX)))
+            (pq-unsupported "schema column count is missing or out of range"))
+           ((fx> (len gs) (PQ-GROUPS-MAX))
+            (pq-unsupported "Parquet file has too many row groups"))
+           (t (progn
+                (pq-issigned-check! data)
+                (pq-groups-check gs 0)
+                (cons file (pq-cols ls 0 (list))))))))))
+
+  ;; Rows in one group of an open file.
+  (def- pq-group-rows-at ((reader PqReader) (gi i64)) -> i64
+    (pm/group-count (at (pm/file-groups (pqreader-file reader)) gi)))
+
+  ;; The chunk one group and column name together.
+  (def- pq-chunk-at ((reader PqReader) (gi i64) (ci i64)) -> pm/Chunk
+    (at (pm/group-chunks (at (pm/file-groups (pqreader-file reader)) gi)) ci))
+
+  ;; ------------------------------------------------------------------
+  ;; Page indexes, cached page runs, and column decoding.
+  ;;
+  ;; The descriptor walk is this module's, because offsets only mean
+  ;; something against a file and the library decodes byte strings. The
+  ;; walk reads headers and nothing else, so proving that the dictionary
+  ;; and data page offsets name real pages costs no payload. Decoding
+  ;; then runs one budgeted run of overlapping pages at a time, and the cache
+  ;; keeps those runs for the batches that come back to the same page.
+  ;; ------------------------------------------------------------------
+
+  ;; Fill a foreign buffer at an absolute offset, retrying short reads and
+  ;; interruptions. A zero read before the range ends means the file shrank
+  ;; under us, which the contract makes an error rather than a short page.
+  (def- pq-pread-loop! ((fd i64) (buf i64) (done i64) (n i64) (off i64)) -> i64 (!ffi !try)
+    (if (fx= done n)
+      0
+      (let ((got (pq-c-pread fd (ffi-ptr-add buf done) (fx- n done) (fx+ off done))))
+        (cond
+          ((fx> got 0) (pq-pread-loop! fd buf (fx+ done got) n off))
+          ((and (fx< got 0) (fx= (ffi-read-u32 (pq-c-errno) 0) 4))
+           (pq-pread-loop! fd buf done n off))
+          (t (pq-bad "ERR_IO" "short read on a Parquet file that changed while open"))))))
+
+  ;; Read exactly one byte range through a raw foreign buffer. This is the
+  ;; only way file bytes enter the module, and every caller names a footer,
+  ;; a page header or one run of pages, never the file.
+  (def- pq-pread ((fd i64) (off i64) (n i64)) -> str (!ffi !try)
+    (if (fx= n 0)
+      ""
+      (let* ((buf (ffi-alloc-buf n))
+             (r (if (= buf 0)
+                  (vec 'err "ERR_ALLOC|foreign read buffer allocation failed")
+                  (pq-try (progn (pq-pread-loop! fd buf 0 n off) (ffi-read-str buf n))))))
+        (progn
+          (if (= buf 0) 0 (ffi-free-buf buf n))
+          (if (eq (vec-ref r 0) 'err) (error (vec-ref r 1)) (vec-ref r 1))))))
+
+  ;; Ask the descriptor for the current file size.
+  (def- pq-fd-size ((fd i64)) -> i64 (!ffi !try)
+    (let ((n (pq-c-lseek fd 0 2)))
+      (if (or (fx< n 0) (fx> n (PQ-FILE-MAX)))
+        (pq-bad "ERR_IO" "cannot size the Parquet file, or it is past 1 TiB")
+        n)))
+
+  ;; Refuse a file whose size moved since open, before any cached offset is
+  ;; trusted again. Content edits of the same size stay the caller's promise
+  ;; to keep the input immutable, exactly as the client contract states it.
+  (def- pq-check-size! ((reader PqReader)) -> i64 (!ffi !try)
+    (if (fx= (pq-fd-size (pqreader-fd reader)) (pqreader-size reader))
+      0
+      (pq-bad "ERR_IO" "Parquet file changed size while open")))
+
+  ;; The larger of two rows, for clipping a page to a window.
+  (def- pq-max ((a i64) (b i64)) -> i64
+    (if (fx> a b) a b))
+
+  ;; Read one page header without knowing its length first. Statistics can
+  ;; make a header long, so a window that ends early grows and retries, up
+  ;; to a ceiling a sane header cannot reach. data.thrift_compact bounds
+  ;; the tree by nodes either way, and a wrong field type stays wrong.
+  (def- pq-page-header ((reader PqReader) (pos i64) (end i64) (window i64)) -> any (!ffi !try)
+    (let* ((n (pq-min window (fx- end pos)))
+           (data (pq-pread (pqreader-fd reader) pos n)))
+      (match (tc/decode-prefix data 0 n 65536)
+        ((r/Ok v) v)
+        ((r/Err e)
+         (if (and (fx< n (fx- end pos)) (fx< window 16777216))
+           (pq-page-header reader pos end (pq-mul window 4))
+           (pq-invalid e))))))
+
+  ;; One required i32 header field inside a range, with the library's -1
+  ;; sentinel covering both absence and the wrong Thrift width. A present
+  ;; page size past 64 MiB or a present value count past 8,388,608 is a
+  ;; runtime limit, so it is ERR_UNSUPPORTED like the C reader, while a
+  ;; missing field or a wrong width stays ERR_INVALID_ARG.
+  (def- pq-head-int ((h tc/Compact) (id i64) (lo i64) (hi i64) (what str)) -> i64
+    (let ((v (pm/i32-field h id)))
+      (cond
+        ((and (fixnump v) (fx<= lo v) (fx<= v hi)) v)
+        ((and (fixnump v) (fx> v hi)
+              (or (fx= hi (PQ-PAGE-MAX)) (fx= hi 8388608)))
+         (pq-unsupported (cat what " exceeds the runtime limit")))
+        (t (pq-invalid (cat what " is missing or out of range"))))))
+
+  ;; The nested header struct a page kind declares.
+  (def- pq-head-detail ((h tc/Compact) (id i64) (what str)) -> tc/Compact
+    (match (tc/field h id)
+      ((tc/Fields _m) (tc/field h id))
+      (_ (pq-invalid (cat what " is missing or is not a struct")))))
+
+  ;; Refuse a data page encoding outside the contract, keeping a plausible
+  ;; enum this runtime doesn't read apart from a corrupt one.
+  (def- pq-encoding-check ((enc i64) (col PqCol) (defenc i64)) -> i64
+    (cond
+      ((not (or (fx= enc 0) (fx= enc 2) (fx= enc 3) (fx= enc 8)))
+       (pq-unsupported "unsupported Parquet page encoding"))
+      ((and (fx= enc 3) (not (fx= (pqcol-ptype col) 0)))
+       (pq-invalid "RLE values are only valid for booleans here"))
+      ((and (pqcol-optional col) (not (fx= defenc 3)))
+       (pq-unsupported "only RLE definition levels are supported"))
+      (t 0)))
+
+  ;; The CRC32 a page header declares, or nil when it declares none. A
+  ;; checksum in the wrong Thrift width is corrupt, not absent, so it
+  ;; doesn't get to skip verification by looking unfamiliar.
+  (def- pq-head-crc ((h tc/Compact)) -> any
+    (match (tc/field h 4)
+      ((tc/Missing) (list))
+      ((tc/Number tag n)
+       (if (and (fx= tag 5) (fixnump n)) (fxand n 4294967295)
+         (pq-invalid "page CRC has the wrong Thrift type")))
+      (_ (pq-invalid "page CRC has the wrong Thrift type"))))
+
+  ;; Scales an accumulated major[.minor[.patch]] value by missing parts.
+  (def- pq-scale-version ((acc i64) (cur i64) (part i64)) -> i64
+    (fx* (fx+ (fx* acc 1000) cur)
+         (cond
+           ((fx= part 0) 1000000)
+           ((fx= part 1) 1000)
+           (t 1))))
+
+  ;; Parses "major.minor.patch" prefixes into a comparable number.
+  (def- pq-version-number ((s str) (i i64) (part i64) (acc i64) (cur i64)) -> i64
+    (cond
+      ((fx= part 3) acc)
+      ((fx= i (len s)) (pq-scale-version acc cur part))
+      ((fx= (byte s i) 46) (pq-version-number s (fx+ i 1) (fx+ part 1) (fx+ (fx* acc 1000) cur) 0))
+      ((and (fx>= (byte s i) 48) (fx<= (byte s i) 57) (fx< cur 100000))
+       (pq-version-number s (fx+ i 1) part acc (fx+ (fx* cur 10) (fx- (byte s i) 48))))
+      (t (pq-scale-version acc cur part))))
+
+  ;; parquet-mr 1.2.8 and older left the dictionary page header out of
+  ;; total_compressed_size, so chunks of such files get up to 100 bytes
+  ;; of slack at the chunk end (PARQUET-816).
+  (def- pq-mr-pad ((created any)) -> i64
+    (if (or (null created) (not (string-eq-at created 0 "parquet-mr"))) 0
+      (let ((at (string-find created "version " 0)))
+        (if (or (fx< at 0) (fx< (pq-version-number created (fx+ at 8) 0 0 0) 1002009)) 100 0))))
+
+  ;; Finish a chunk index once the walk reaches the chunk end. The rows
+  ;; have to add up, the first data page has to sit exactly at
+  ;; data_page_offset, and a declared dictionary offset has to name the
+  ;; dictionary page, since offsets nobody checks are offsets a corrupt
+  ;; or hostile writer can point anywhere.
+  (def- pq-index-finish ((chunk pm/Chunk) (row i64) (rows i64) (dict any) (first i64) (acc (list PqSpan)))
+    -> any
+    (cond
+      ((not (fx= row rows)) (pq-invalid "data pages do not add up to the row group"))
+      ((not (fx= first (pm/chunk-data chunk)))
+       (pq-invalid "data_page_offset does not name the first data page"))
+      ((and (fx>= (pm/chunk-dict chunk) 0)
+            (or (null dict) (not (fx= (pqspan-pos dict) (pm/chunk-dict chunk)))))
+       (pq-invalid "dictionary_page_offset does not name a dictionary page"))
+      (t (cons dict (reverse acc)))))
+
+  ;; Walk a chunk span header by header, so its end and its row count have
+  ;; to land exactly right while no payload gets read at all. The whole
+  ;; index then spends from the decode budget in pq-index before any page
+  ;; payload is read, so a chunk declaring many pages refuses before its
+  ;; decoded runs can allocate.
+  (def- pq-index-loop ((reader PqReader) (chunk pm/Chunk) (col PqCol) (pos i64) (end i64) (row i64)
+                       (rows i64) (dict any) (first i64) (acc (list PqSpan)) (npages i64) (pad i64))
+    -> any (!ffi !try)
+    (cond
+      ((fx> npages 1048576)
+       (pq-bad "ERR_ALLOC" "Parquet column chunk has too many pages"))
+      ((and (fx= row rows) (fx< pos end) (fx<= (fx- end pos) pad))
+       (pq-index-finish chunk row rows dict first acc))
+      ((fx= pos end) (pq-index-finish chunk row rows dict first acc))
+      (t
+       (let* ((v (pq-page-header reader pos end 16384))
+              (h (cdr v))
+              (kind (pq-head-int h 1 0 3 "page type"))
+              (uncomp (pq-head-int h 2 0 (PQ-PAGE-MAX) "uncompressed page size"))
+              (comp (pq-head-int h 3 0 (PQ-PAGE-MAX) "compressed page size"))
+              (start (fx+ pos (car v))))
+         (cond
+           ((fx> comp (fx- end start))
+            (pq-invalid "page length runs past its column chunk"))
+           ((fx= kind 3) (pq-unsupported "data page v2 is not supported"))
+           ((fx= kind 2)
+            (if (or (not (null dict)) (fx> row 0) (not (fx= pos (pm/chunk-start chunk))))
+              (pq-invalid "dictionary page is repeated or out of order")
+              (let* ((d (pq-head-detail h 7 "dictionary page header"))
+                     (enc (pq-head-int d 2 0 10 "dictionary encoding")))
+                (if (not (or (fx= enc 0) (fx= enc 2)))
+                  (pq-unsupported "only PLAIN dictionary pages are supported")
+                  (pq-index-loop reader chunk col (fx+ start comp) end row rows
+                                 (make-pqspan 2 pos (fx+ (car v) comp) (car v) uncomp (pq-head-crc h)
+                                              (pq-head-int d 1 0 8388608 "dictionary values") enc 0)
+                                 first acc (fx+ npages 1) pad)))))
+           ((not (fx= kind 0))
+            (pq-invalid "unexpected page type inside a column chunk"))
+           (t
+            (let* ((d (pq-head-detail h 5 "data page header"))
+                   (n (pq-head-int d 1 0 8388608 "data page values"))
+                   (enc (pq-head-int d 2 0 10 "data page encoding"))
+                   (defenc (pq-head-int d 3 0 10 "definition level encoding")))
+              (progn
+                (pq-head-int d 4 0 10 "repetition level encoding")
+                (pq-encoding-check enc col defenc)
+                (if (fx> n (fx- rows row))
+                  (pq-invalid "data pages hold more values than the row group")
+                  (pq-index-loop reader chunk col (fx+ start comp) end (fx+ row n) rows dict
+                                 (if (fx< first 0) pos first)
+                                 (cons (make-pqspan 0 pos (fx+ (car v) comp) (car v) uncomp
+                                                    (pq-head-crc h) n enc row) acc) (fx+ npages 1) pad))))))))))
+
+  ;; The reader's cache, which lives in a handle because the reader itself
+  ;; stays immutable inside its session ledger.
+  (def- pq-cache ((reader PqReader)) -> PqCache (!ffi !try)
+    (let (((c PqCache) (ffi-handle-get (pqreader-cache reader)))) c))
+
+  ;; Publish a cache back to its reader.
+  (def- pq-cache-put! ((reader PqReader) (c PqCache)) -> i64 (!ffi !try)
+    (ffi-handle-set (pqreader-cache reader) c))
+
+  ;; A cached chunk index, or nil.
+  (def- pq-index-find ((xs (list PqIndex)) (gi i64) (ci i64)) -> any
+    (cond
+      ((null xs) (list))
+      ((and (fx= (pqindex-gi (car xs)) gi) (fx= (pqindex-ci (car xs)) ci)) (car xs))
+      (t (pq-index-find (cdr xs) gi ci))))
+
+  ;; Header bytes held by a page list, for cache accounting.
+  (def- pq-heads-bytes ((xs (list PqSpan)) (acc i64)) -> i64
+    (if (null xs) acc (pq-heads-bytes (cdr xs) (fx+ acc (pqspan-head (car xs))))))
+
+  ;; What one cached index costs: header bytes plus per-span overhead,
+  ;; spent from the operation budget and held in the shared cache below.
+  (def- pq-index-cost ((pages (list PqSpan)) (dict any)) -> i64
+    (fx+ (pq-heads-bytes pages 0)
+         (fx+ (pq-mul (length pages) 96)
+              (if (null dict) 0 (fx+ (pqspan-head dict) 96)))))
+
+  ;; A list without its tail, which is the oldest entry when newest is head.
+  (def- pq-drop-last ((xs any)) -> any
+    (if (null (cdr xs)) (list) (cons (car xs) (pq-drop-last (cdr xs)))))
+
+  ;; Unified oldest-first eviction across both lists for the 128 MiB
+  ;; combined budget. Oldest decoded runs go first, then oldest
+  ;; indexes, one at a time, so total never exceeds the budget and
+  ;; unrelated entries survive. Returns (ix cols used).
+  (def- pq-cache-make-room ((ix (list PqIndex)) (cols (list PqDecoded)) (used i64) (cost i64)) -> any
+    (cond
+      ((fx<= (fx+ used cost) (PQ-CACHE-MAX)) (list ix cols used))
+      ((not (null cols))
+       (let ((last (pq-nth cols (fx- (length cols) 1))))
+         (pq-cache-make-room ix (pq-drop-last cols)
+                             (fx- used (pqdecoded-cost last)) cost)))
+      ((not (null ix))
+       (let ((last (pq-nth ix (fx- (length ix) 1))))
+         (pq-cache-make-room (pq-drop-last ix) cols
+                             (fx- used (pq-index-cost (pqindex-pages last)
+                                                      (pqindex-dict last)))
+                             cost)))
+      (t (list ix cols used))))
+
+  ;; Trim oldest decoded tails until the list holds fewer than the entry cap.
+  (def- pq-cols-trim ((xs (list PqDecoded)) (used i64)) -> any
+    (if (or (null xs) (fx< (length xs) (PQ-CACHE-ENTRIES)))
+      (cons xs used)
+      (let ((last (pq-nth xs (fx- (length xs) 1))))
+        (pq-cols-trim (pq-drop-last xs) (fx- used (pqdecoded-cost last))))))
+
+  ;; Trim oldest indexes until the list holds fewer than the entry cap.
+  (def- pq-indexes-trim ((xs (list PqIndex)) (used i64)) -> any
+    (if (or (null xs) (fx< (length xs) (PQ-CACHE-ENTRIES)))
+      (cons xs used)
+      (let ((last (pq-nth xs (fx- (length xs) 1))))
+        (pq-indexes-trim (pq-drop-last xs)
+                         (fx- used (pq-index-cost (pqindex-pages last)
+                                                  (pqindex-dict last)))))))
+
+  ;; One chunk's page index, walked once and then remembered. An empty
+  ;; group holds no pages, whatever its chunk extent claims. Its cost spends
+  ;; from the operation budget after the walk and is held in the shared
+  ;; cache with the decoded runs.
+  (def- pq-index ((reader PqReader) (gi i64) (ci i64) (col PqCol)) -> PqIndex (!ffi !try)
+    (let ((rows (pq-group-rows-at reader gi))
+          (found (pq-index-find (pqcache-indexes (pq-cache reader)) gi ci)))
+      (cond
+        ((fx= rows 0) (make-pqindex gi ci (list) (list) 0))
+        ((not (null found)) found)
+        (t (let* ((chunk (pq-chunk-at reader gi ci))
+                  (pad (pq-mr-pad (pm/file-created-by (pqreader-file reader))))
+                  (walked (pq-index-loop reader chunk col (pm/chunk-start chunk)
+                                         (pm/chunk-end chunk) 0 rows (list) -1 (list) 0 pad))
+                  (pages (cdr walked))
+                  (dict (car walked))
+                  (cost (pq-index-cost pages dict))
+                  (index (make-pqindex gi ci dict pages cost))
+                  (c (pq-cache reader)))
+             (progn
+               (pq-spend! reader 0 cost (PQ-DECODE-MAX)
+                          "expanded Parquet pages plus metadata")
+               (if (fx> cost (PQ-CACHE-MAX))
+                 index
+                 (let* ((room (pq-cache-make-room (pqcache-indexes c)
+                                                 (pqcache-cols c)
+                                                 (pqcache-used c) cost))
+                        (trimmed (pq-indexes-trim (car room)
+                                                  (car (cdr (cdr room))))))
+                   (progn
+                     (pq-cache-put! reader
+                                    (make-pqcache (cons index (car trimmed))
+                                                  (car (cdr room))
+                                                  (fx+ (cdr trimmed) cost)))
+                     index)))))))))
+
+  ;; A cached decoded run covering exactly these group rows, or nil.
+  (def- pq-decoded-find ((xs (list PqDecoded)) (gi i64) (ci i64) (start i64) (end i64)) -> any
+    (cond
+      ((null xs) (list))
+      ((and (fx= (pqdecoded-gi (car xs)) gi) (fx= (pqdecoded-ci (car xs)) ci)
+            (fx= (pqdecoded-start (car xs)) start) (fx= (pqdecoded-end (car xs)) end))
+       (car xs))
+      (t (pq-decoded-find (cdr xs) gi ci start end))))
+
+  ;; Remember a decoded run within the cache budget. A run too large to
+  ;; keep simply isn't kept. A full cache evicts the oldest runs first
+  ;; rather than starting over, so one new column never throws away the
+  ;; runs the next batch still needs. If indexes alone fill the cache, they
+  ;; go instead, so the run still fits.
+  (def- pq-decoded-put! ((reader PqReader) (entry PqDecoded)) -> i64 (!ffi !try)
+    (let ((c (pq-cache reader)) (cost (pqdecoded-cost entry)))
+      (if (fx> cost (PQ-CACHE-MAX))
+        0
+        (let* ((room (pq-cache-make-room (pqcache-indexes c)
+                                         (pqcache-cols c)
+                                         (pqcache-used c) cost))
+               (trimmed (pq-cols-trim (car (cdr room))
+                                      (car (cdr (cdr room))))))
+          (pq-cache-put! reader
+                         (make-pqcache (car room)
+                                       (cons entry (car trimmed))
+                                       (fx+ (cdr trimmed) cost)))))))
+
+  ;; Total bytes of one page run, for the descriptor read it needs.
+  (def- pq-spans-bytes ((xs (list PqSpan)) (acc i64)) -> i64
+    (if (null xs) acc (pq-spans-bytes (cdr xs) (fx+ acc (pqspan-total (car xs))))))
+
+  ;; Exact hybrid stream shape: runs cover the count with no overlong run
+  ;; and no trailing byte. data.parquet_bits decodes the values, but its
+  ;; decoder truncates an overlong run the way other Parquet readers do,
+  ;; so the strictness this contract has always had gets proved here first.
+  (def- pq-hybrid-exact ((s str) (pos i64) (end i64) (width i64) (left i64)) -> i64
+    (if (fx= left 0)
+      (if (fx= pos end) 0 (pq-invalid "RLE stream has trailing bytes"))
+      (let* ((h (pq-varint s pos end))
+             (header (pq-int-in (car h) 1 67108864 "RLE run header"))
+             (at (cdr h))
+             (runs (fxshr header 1)))
+        (if (fx= (fxand header 1) 0)
+          (let ((nbytes (fx/ (fx+ width 7) 8)))
+            (if (or (fx= runs 0) (fx> runs left) (fx> nbytes (fx- end at)))
+              (pq-invalid "RLE run is empty, overlong or truncated")
+              (pq-hybrid-exact s (fx+ at nbytes) end width (fx- left runs))))
+          (let* ((nbytes (pq-mul runs width)) (capacity (pq-mul runs 8)))
+            (if (or (fx= runs 0) (fx> nbytes (fx- end at)) (fx>= (fx- capacity left) 8))
+              (pq-invalid "bit-packed groups are empty, overlong or truncated")
+              (pq-hybrid-exact s (fx+ at nbytes) end width
+                               (fx- left (pq-min capacity left)))))))))
+
+  ;; Decode hybrid values into a fresh vector through data.parquet_bits,
+  ;; with every value bounded by the maximum its stream allows.
+  (def- pq-hybrid ((s str) (pos i64) (end i64) (width i64) (mx i64) (count i64) (what str)) -> i64-vec
+    (progn
+      (pq-hybrid-exact s pos end width count)
+      (if (fx= count 0)
+        (i64-vec-make 0 0)
+        (let ((v (bits/hybrid-into s pos end width mx count (i64-vec-make count 0) 0)))
+          (if (fx< (i64-vec-ref v 0) 0)
+            (pq-invalid (cat what " holds a value out of range"))
+            v)))))
+
+  ;; One page payload out of a run's bytes, checksum first. The CRC32
+  ;; covers the compressed bytes exactly as they sit in the file, so a
+  ;; single flipped value fails here whether or not Snappy would notice.
+  (def- pq-payload ((bytes str) (at i64) (span PqSpan) (codec i64)) -> str
+    (let* ((start (fx+ at (pqspan-head span)))
+           (comp (fx- (pqspan-total span) (pqspan-head span))))
+      (progn
+        (if (and (not (null (pqspan-crc span)))
+                 (not (fx= (crc32-ieee-str 0 bytes start comp) (pqspan-crc span))))
+          (pq-invalid "Parquet page CRC mismatch")
+          0)
+        (if (fx= codec 0)
+          (if (fx= comp (pqspan-uncomp span))
+            (sub bytes start (fx+ start comp))
+            (pq-invalid "uncompressed page size disagrees with its header"))
+          (match (snappy/decompress-limit (sub bytes start (fx+ start comp)) (pqspan-uncomp span))
+            ((r/Ok out)
+             (if (fx= (len out) (pqspan-uncomp span))
+               out
+               (pq-invalid "Snappy page size disagrees with its header")))
+            ((r/Err e) (pq-invalid e)))))))
+
+  ;; Present values in a definition level span.
+  (def- pq-present ((defs i64-vec) (i i64) (end i64) (acc i64)) -> i64
+    (cond
+      ((fx= i end) acc)
+      ((fx= (i64-vec-ref defs i) 1) (pq-present defs (fx+ i 1) end (fx+ acc 1)))
+      (t (pq-present defs (fx+ i 1) end acc))))
+
+  ;; Where a page's values start, proving its level section fits first. A
+  ;; required column has no level section at all.
+  (def- pq-values-at ((payload str) (col PqCol) (n i64)) -> i64
+    (cond
+      ((not (pqcol-optional col)) 0)
+      ((fx< (len payload) 4)
+       (pq-invalid "data page has no definition levels"))
+      (t
+       (let ((k (bytes-u32-at payload 0)))
+         (if (fx> k (fx- (len payload) 4))
+           (pq-invalid "definition levels run past their page")
+           (progn (pq-hybrid-exact payload 4 (fx+ 4 k) 1 n) (fx+ 4 k)))))))
+
+  ;; Decode one page's levels through data.parquet_bits, which bounds
+  ;; every level by one as it decodes. A required page gets an empty
+  ;; vector, since nobody should have to ask it anything.
+  (def- pq-levels ((payload str) (col PqCol) (n i64) (at i64)) -> i64-vec
+    (if (or (not (pqcol-optional col)) (fx= n 0))
+      (i64-vec-make 0 0)
+      (let ((v (bits/hybrid-into payload 4 at 1 1 n (i64-vec-make n 0) 0)))
+        (if (fx< (i64-vec-ref v 0) 0)
+          (pq-invalid "definition level out of range")
+          v))))
+
+  ;; Append a page's levels a byte each to the run's level bytes.
+  (def- pq-defs-out! ((defs i64-vec) (i i64) (n i64) (out !strbuf)) -> !strbuf
+    (if (fx= i n) out
+      (pq-defs-out! defs (fx+ i 1) n (strbuf-push-byte! out (i64-vec-ref defs i)))))
+
+  ;; Expand packed boolean values a byte each, with a zero where a level
+  ;; says null. Present values advance on their own cursor.
+  (def- pq-bools-plain! ((s str) (at i64) (defs i64-vec) (dense bool) (base i64) (i i64) (n i64)
+                         (p i64) (out !strbuf)) -> !strbuf
+    (cond
+      ((fx= i n) out)
+      ((and (not dense) (fx= (i64-vec-ref defs (fx+ base i)) 0))
+       (pq-bools-plain! s at defs dense base (fx+ i 1) n p (strbuf-push-byte! out 0)))
+      (t (pq-bools-plain! s at defs dense base (fx+ i 1) n (fx+ p 1)
+                          (strbuf-push-byte! out
+                                             (fxand (fxshr (byte s (fx+ at (fx/ p 8)))
+                                                           (fxmod p 8)) 1))))))
+
+  ;; Expand boolean values a hybrid stream already decoded.
+  (def- pq-bools-vec! ((vs i64-vec) (defs i64-vec) (dense bool) (base i64) (i i64) (n i64)
+                       (p i64) (out !strbuf)) -> !strbuf
+    (cond
+      ((fx= i n) out)
+      ((and (not dense) (fx= (i64-vec-ref defs (fx+ base i)) 0))
+       (pq-bools-vec! vs defs dense base (fx+ i 1) n p (strbuf-push-byte! out 0)))
+      (t (pq-bools-vec! vs defs dense base (fx+ i 1) n (fx+ p 1)
+                        (strbuf-push-byte! out (i64-vec-ref vs p))))))
+
+  ;; Zero bytes for one null fixed-width value, at any width here.
+  (def- pq-zeroes ((width i64)) -> str
+    (sub (bytes-u64 0) 0 width))
+
+  ;; Copy fixed-width records into tensor bytes, taking each present
+  ;; record from where its index says. A plain page passes a nil index
+  ;; vector and reads its records in order.
+  (def- pq-fixed-records! ((src str) (at i64) (width i64) (ix any) (defs i64-vec) (dense bool)
+                           (base i64) (i i64) (n i64) (p i64) (out !strbuf)) -> !strbuf
+    (cond
+      ((fx= i n) out)
+      ((and (not dense) (fx= (i64-vec-ref defs (fx+ base i)) 0))
+       (pq-fixed-records! src at width ix defs dense base (fx+ i 1) n p
+                          (strbuf-push-str! out (pq-zeroes width))))
+      (t (let ((k (if (null ix) p (i64-vec-ref ix p))))
+           (pq-fixed-records! src at width ix defs dense base (fx+ i 1) n (fx+ p 1)
+                              (strbuf-push-slice! out src (fx+ at (pq-mul k width))
+                                                  (fx+ at (pq-mul (fx+ k 1) width))))))))
+
+  ;; Dictionary indices for the present values of one page. The width byte
+  ;; comes first, and data.parquet_bits bounds every index by the
+  ;; dictionary, so an index past the end fails rather than reading on.
+  ;; A page with no present values reads as empty even when it carries no
+  ;; width byte at all (an empty dictionary or all nulls), matching the
+  ;; stdlib reader and the C reader, which decode zero indices without
+  ;; touching the value bytes.
+  (def- pq-indices ((s str) (at i64) (present i64) (dict-n i64)) -> i64-vec
+    (cond
+      ((fx= present 0) (i64-vec-make 0 0))
+      ((fx< (fx- (len s) at) 1) (pq-invalid "dictionary page has no bit width"))
+      ((fx= dict-n 0)
+       (pq-invalid "dictionary index is out of range"))
+      ((fx> (byte s at) 32) (pq-invalid "dictionary bit width is out of range"))
+      (t (pq-hybrid s (fx+ at 1) (len s) (byte s at)
+                    (fx- dict-n 1) present "dictionary indices"))))
+
+  ;; Spread present dictionary indices over every entry, with -1 where a
+  ;; level says null, so later windows don't have to recount levels.
+  (def- pq-spread-ix ((ix i64-vec) (defs i64-vec) (dense bool) (base i64) (i i64) (n i64)
+                      (p i64) (out !i64-vec)) -> !i64-vec
+    (cond
+      ((fx= i n) out)
+      ((and (not dense) (fx= (i64-vec-ref defs (fx+ base i)) 0))
+       (pq-spread-ix ix defs dense base (fx+ i 1) n p out))
+      (t (pq-spread-ix ix defs dense base (fx+ i 1) n (fx+ p 1)
+                       (i64-vec-set out i (i64-vec-ref ix p))))))
+
+  ;; One dictionary page, as (payload . byte segment or nil). Fixed-width
+  ;; records stay in their plain bytes, which keeps float bit patterns
+  ;; exact by construction; byte arrays get a library segment.
+  (def- pq-dict-of ((payload str) (span PqSpan) (col PqCol)) -> any
+    (cond
+      ((fx= (pqcol-ptype col) 0) (pq-invalid "boolean columns do not use dictionaries"))
+      ((fx= (pqcol-ptype col) 6)
+       (match (pb/dict-seg payload 0 (len payload) (pqspan-n span) 0)
+         ((r/Err e) (pq-invalid e))
+         ((r/Ok g)
+          (if (fx= (i64-vec-ref (pb/seg-offsets g) (pqspan-n span)) (len payload))
+            (cons payload g)
+            (pq-invalid "dictionary page has trailing bytes")))))
+      ((not (fx= (len payload) (pq-mul (pqspan-n span) (pq-width (pqcol-ptype col)))))
+       (pq-invalid "dictionary page has the wrong length"))
+      (t (cons payload (list)))))
+
+  ;; Prove a fixed-width page holds exactly the values it declares,
+  ;; before the fill that can't carry an error in its unique buffer.
+  (def- pq-fixed-page-check ((payload str) (at i64) (span PqSpan) (col PqCol) (dict any)
+                             (present i64)) -> i64
+    (let ((ptype (pqcol-ptype col))
+          (left (fx- (len payload) at)))
+      (cond
+        ((fx= (pqspan-enc span) 0)
+         (cond
+           ((fx= ptype 0)
+            (if (fx= left (fx/ (fx+ present 7) 8)) 0
+              (pq-invalid "PLAIN boolean page has the wrong length")))
+           ((fx= left (pq-mul present (pq-width ptype))) 0)
+           (t (pq-invalid "PLAIN page has the wrong length"))))
+        ((fx= (pqspan-enc span) 3)
+         (if (and (fx>= left 4) (fx= (fx+ 4 (bytes-u32-at payload at)) left)) 0
+           (pq-invalid "RLE boolean page has the wrong length")))
+        ((null dict) (pq-invalid "dictionary-encoded page has no dictionary"))
+        (t 0))))
+
+  ;; Decode one fixed-width data page into the run's tensor bytes.
+  (def- pq-fixed-page! ((payload str) (at i64) (span PqSpan) (col PqCol) (dict any) (dict-n i64)
+                        (defs i64-vec) (base i64) (present i64) (out !strbuf)) -> !strbuf
+    (let* ((ptype (pqcol-ptype col)) (n (pqspan-n span)) (dense (not (pqcol-optional col)))
+           (checked (pq-fixed-page-check payload at span col dict present)))
+      (cond
+        ((fx= (pqspan-enc span) 0)
+         (cond
+           ((fx= ptype 0) (pq-bools-plain! payload at defs dense base 0 n 0 out))
+           (dense (strbuf-push-slice! out payload at (len payload)))
+           (t (pq-fixed-records! payload at (pq-width ptype) (list) defs nil base 0 n 0 out))))
+        ((fx= (pqspan-enc span) 3)
+         (pq-bools-vec! (pq-hybrid payload (fx+ at 4) (len payload) 1 1 present "boolean values")
+                        defs dense base 0 n 0 out))
+        (t (pq-fixed-records! (car dict) 0 (pq-width ptype)
+                              (pq-indices payload at present dict-n)
+                              defs dense base 0 n 0 out)))))
+
+  ;; Decode one byte-array data page as a part: a library segment for a
+  ;; plain page, or indices into the dictionary segment. Neither copies a
+  ;; record, which is the point.
+  (def- pq-bytes-page ((payload str) (at i64) (span PqSpan) (col PqCol) (dict any) (dict-n i64)
+                       (defs i64-vec) (base i64) (present i64)) -> any
+    (let ((n (pqspan-n span))
+          (dense (not (pqcol-optional col))))
+      (cond
+        ((fx= (pqspan-enc span) 0)
+         (match (pb/plain-seg payload at (len payload) 0 n defs 1 dense)
+           ((r/Err e) (pq-invalid e))
+           ((r/Ok g)
+            (if (fx= (i64-vec-ref (pb/seg-offsets g) n) (len payload))
+              (list 0 base (fx+ base n) g (list))
+              (pq-invalid "PLAIN byte array page has trailing bytes")))))
+        ((null dict) (pq-invalid "dictionary-encoded page has no dictionary"))
+        (t
+         (list 1 base (fx+ base n) (cdr dict)
+               (pq-spread-ix (pq-indices payload at present dict-n) defs dense 0 0 n 0
+                             (i64-vec-make n -1)))))))
+
+  ;; Decode a run's pages in order, keeping levels a byte per entry and
+  ;; values in whichever form their type wants.
+  (def- pq-pages-decode! ((bytes str) (pages (list PqSpan)) (at i64) (codec i64) (col PqCol)
+                          (dict any) (dict-n i64) (defbuf !strbuf) (base i64) (out !strbuf)
+                          (parts any)) -> any
+    (if (null pages)
+      (list defbuf out (reverse parts))
+      (let* ((span (car pages))
+             (payload (pq-payload bytes at span codec))
+             (lv (pq-values-at payload col (pqspan-n span)))
+             (defs (pq-levels payload col (pqspan-n span) lv))
+             (present (if (pqcol-optional col)
+                        (pq-present defs 0 (pqspan-n span) 0)
+                        (pqspan-n span)))
+             ((defbuf1 !strbuf) (pq-defs-out! defs 0 (len defs) defbuf)))
+        (if (fx= (pqcol-ptype col) 6)
+          (pq-pages-decode! bytes (cdr pages) (fx+ at (pqspan-total span)) codec col dict dict-n
+                            defbuf1 (fx+ base (pqspan-n span)) out
+                            (cons (pq-bytes-page payload lv span col dict dict-n defs
+                                                 base present)
+                                  parts))
+          (pq-pages-decode! bytes (cdr pages) (fx+ at (pqspan-total span)) codec col dict dict-n
+                            defbuf1 (fx+ base (pqspan-n span))
+                            (pq-fixed-page! payload lv span col dict dict-n defs 0 present out)
+                            parts)))))
+
+  ;; What one run will cost, worked out from its headers before a byte of
+  ;; it is read: the compressed bytes, inflated pages, and eight bytes for
+  ;; every level, value, index, offset and dictionary slot the decoder
+  ;; will hold. A tiny file declaring enormous counts fails on this
+  ;; arithmetic, which is the only place it can fail cheaply. Uncompressed
+  ;; PLAIN fixed-width values are already counted once inside the payload
+  ;; byte total, so their value slot is not charged again; every other
+  ;; encoding holds its values separately from the payload and charges them.
+  (def- pq-run-cost ((pages (list PqSpan)) (codec i64) (col PqCol) (acc i64)) -> i64
+    (if (null pages)
+      acc
+      (let* ((span (car pages)) (n (pqspan-n span)) (enc (pqspan-enc span)))
+        (pq-run-cost (cdr pages) codec col
+                     (fx+ acc
+                          (fx+ (if (fx= codec 0) 0 (pqspan-uncomp span))
+                               (fx+ (if (or (not (and (fx= codec 0) (fx= enc 0)))
+                                             (fx= (pqcol-ptype col) 0))
+                                       (pq-mul n 8)
+                                       0)
+                                    (fx+ (if (pqcol-optional col) (pq-mul n 8) 0)
+                                         (if (or (fx= enc 2) (fx= enc 3) (fx= enc 8))
+                                           (pq-mul n 8)
+                                           0)))))))))
+
+  ;; Decode one run of pages, or answer from cache. The whole cost spends
+  ;; from the operation's budget before the descriptor read, so there's no
+  ;; point in the decode where a hostile count has allocated first and
+  ;; asked second. A cache hit spends the same cost again, since the run
+  ;; is just as resident either way.
+  (def- pq-decode-run! ((reader PqReader) (gi i64) (ci i64) (col PqCol) (dict any)
+                        (pages (list PqSpan))) -> PqDecoded (!ffi !try)
+    (let* ((chunk (pm/chunk-codec (pq-chunk-at reader gi ci)))
+           (first (car pages))
+           (last (pq-nth pages (fx- (length pages) 1)))
+           (start (pqspan-base first))
+           (end (fx+ (pqspan-base last) (pqspan-n last)))
+           (found (pq-decoded-find (pqcache-cols (pq-cache reader)) gi ci start end)))
+      (if (not (null found))
+        (progn
+          (pq-spend! reader 0 (pqdecoded-cost found) (PQ-DECODE-MAX)
+                     "expanded Parquet pages plus metadata")
+          found)
+        (let* ((dict-len (if (null dict) 0 (pqspan-total dict)))
+               (data-len (pq-spans-bytes pages 0))
+               (total (fx+ dict-len data-len))
+               (cost (fx+ total
+                          (fx+ (pq-run-cost pages chunk col 0)
+                               (if (null dict) 0
+                                 (fx+ (if (fx= chunk 0) 0 (pqspan-uncomp dict))
+                                      (pq-mul (pqspan-n dict) 8)))))))
+          (if (fx> total (PQ-PAGE-MAX))
+            (pq-bad "ERR_ALLOC" "one Parquet page and its dictionary exceed 64 MiB together")
+            (progn
+              (pq-spend! reader 0 cost (PQ-DECODE-MAX) "expanded Parquet pages plus metadata")
+              (let* ((fd (pqreader-fd reader))
+                     (bytes (cond
+                              ((null dict) (pq-pread fd (pqspan-pos first) data-len))
+                              ((fx= (fx+ (pqspan-pos dict) dict-len) (pqspan-pos first))
+                               (pq-pread fd (pqspan-pos dict) total))
+                              (t (cat (pq-pread fd (pqspan-pos dict) dict-len)
+                                      (pq-pread fd (pqspan-pos first) data-len)))))
+                     (dict-of (if (null dict) (list)
+                                (pq-dict-of (pq-payload bytes 0 dict chunk) dict col)))
+                     (decoded (pq-pages-decode!
+                                bytes pages dict-len chunk col dict-of
+                                (if (null dict) 0 (pqspan-n dict))
+                                (strbuf-new 0) 0 (strbuf-new 0) (list)))
+                     (entry (make-pqdecoded
+                              gi ci start end cost
+                              (make-pqvals (strbuf-to-str (car decoded))
+                                           (strbuf-to-str (car (cdr decoded)))
+                                           (car (cdr (cdr decoded)))))))
+                (progn
+                  (pq-decoded-put! reader entry)
+                  entry))))))))
+
+  ;; Split overlapping pages into runs no string or budget call has to
+  ;; swallow whole, keeping a lone large page in a run of its own.
+  (def- pq-runs ((pages (list PqSpan)) (dict-len i64) (cur (list PqSpan)) (bytes i64) (rows i64)
+                 (acc (list (list PqSpan)))) -> (list (list PqSpan))
+    (cond
+      ((null pages) (reverse (if (null cur) acc (cons (reverse cur) acc))))
+      ((and (not (null cur))
+            (or (fx> (fx+ bytes (pqspan-total (car pages))) (PQ-RUN-MAX))
+                (fx> (fx+ rows (pqspan-n (car pages))) 8388608)))
+       (pq-runs pages dict-len (list) dict-len 0 (cons (reverse cur) acc)))
+      (t (pq-runs (cdr pages) dict-len (cons (car pages) cur)
+                  (fx+ bytes (pqspan-total (car pages))) (fx+ rows (pqspan-n (car pages))) acc))))
+
+  ;; The data pages a row window overlaps, in file order.
+  (def- pq-overlapping ((pages (list PqSpan)) (ws i64) (we i64) (acc (list PqSpan))) -> (list PqSpan)
+    (cond
+      ((null pages) (reverse acc))
+      ((and (fx< (pqspan-base (car pages)) we)
+            (fx> (fx+ (pqspan-base (car pages)) (pqspan-n (car pages))) ws))
+       (pq-overlapping (cdr pages) ws we (cons (car pages) acc)))
+      (t (pq-overlapping (cdr pages) ws we acc))))
+
+  ;; Decode every run a segment needs, as (decoded lo hi) triples whose lo
+  ;; and hi are rows inside the decoded run. Nulls inside the window refuse
+  ;; here, while a null elsewhere in the page doesn't block the rows asked
+  ;; for.
+  (def- pq-runs-decoded! ((reader PqReader) (seg PqSeg) (ci i64) (col PqCol) (runs (list (list PqSpan)))
+                          (dict any) (acc any)) -> any (!ffi !try)
+    (if (null runs)
+      (reverse acc)
+      (let* ((entry (pq-decode-run! reader (pqseg-gi seg) ci col dict (car runs)))
+             (lo (fx- (pq-max (pqseg-start seg) (pqdecoded-start entry)) (pqdecoded-start entry)))
+             (hi (fx- (pq-min (pqseg-end seg) (pqdecoded-end entry)) (pqdecoded-start entry))))
+        (progn
+          (pq-null-check (pqdecoded-col entry) lo hi)
+          (pq-runs-decoded! reader seg ci col (cdr runs) dict
+                            (cons (list entry lo hi) acc))))))
+
+  ;; Refuse a null inside the rows being materialized. The C reader
+  ;; reports these as ERR_UNSUPPORTED, so this does too.
+  (def- pq-null-check ((c PqVals) (i i64) (end i64)) -> i64
+    (cond
+      ((or (fx= i end) (fx= (len (pqvals-defs c)) 0)) 0)
+      ((fx= (byte (pqvals-defs c) i) 0)
+       (pq-bad "ERR_UNSUPPORTED" "null value in a projected column"))
+      (t (pq-null-check c (fx+ i 1) end))))
+
+  ;; Every decoded run one segment needs, from cache where a batch has
+  ;; been here before.
+  (def- pq-segment-runs! ((reader PqReader) (seg PqSeg) (ci i64) (col PqCol)) -> any (!ffi !try)
+    (if (fx= (pqseg-start seg) (pqseg-end seg))
+      (list)
+      (let* ((index (pq-index reader (pqseg-gi seg) ci col))
+             (dict (pqindex-dict index))
+             (dict-len (if (null dict) 0 (pqspan-total dict))))
+        (pq-runs-decoded! reader seg ci col
+                          (pq-runs (pq-overlapping (pqindex-pages index)
+                                                    (pqseg-start seg) (pqseg-end seg) (list))
+                                   dict-len (list) dict-len 0 (list))
+                          dict (list)))))
+
+  ;; Output element width by physical type, with boolean stored a byte wide.
+  (def- pq-width ((ptype i64)) -> i64
+    (cond
+      ((fx= ptype 0) 1)
+      ((or (fx= ptype 1) (fx= ptype 4)) 4)
+      (t 8)))
+
+  ;; The RtState dtype a physical type materializes as.
+  (def- pq-dtype ((ptype i64)) -> i64
+    (cond
+      ((fx= ptype 0) (rt/DT-BOOL))
+      ((fx= ptype 1) (rt/DT-I32))
+      ((fx= ptype 2) (rt/DT-I64))
+      ((fx= ptype 4) (rt/DT-F32))
+      (t (rt/DT-F64))))
+
+  ;; ------------------------------------------------------------------
+  ;; Tensor allocation and column reads over row segments.
+  ;; ------------------------------------------------------------------
+
+  ;; Allocate a one-dimensional host tensor inside the operation's cumulative
+  ;; output budget, checking the byte size before the tensor table sees it.
+  (def- pq-alloc! ((st rt/RtState) (reader PqReader) (dtype i64) (n i64)) -> rt/TensorSlot (!ffi !try)
+    (progn
+      (pq-spend! reader 8 (pq-mul n (rt/dtype-size dtype)) (PQ-OUTPUT-MAX) "Parquet output tensors")
+      (let ((r (rt/rt-tensor-alloc! st dtype (list n) nil)))
+        (if (eq (car r) 'err)
+          (pq-bad (rt/rterr-code (cdr r)) (rt/rterr-msg (cdr r)))
+          (cdr r)))))
+
+  ;; Look up a tensor handle the caller named, or say the handle is stale.
+  (def- pq-slot ((st rt/RtState) (handle i64) (what str)) -> rt/TensorSlot (!ffi !try)
+    (let ((r (rt/rt-tensor-get st handle)))
+      (if (eq (car r) 'err)
+        (pq-bad "ERR_STALE_HANDLE" (cat "unknown " what))
+        (cdr r))))
+
+  ;; Free handles after a failure, ignoring ones already gone.
+  (def- pq-free-handles! ((st rt/RtState) (hs (list i64))) -> i64 (!ffi !try)
+    (if (null hs)
+      0
+      (progn
+        (rt/rt-tensor-free! st (car hs))
+        (pq-free-handles! st (cdr hs)))))
+
+  ;; The groups a read covers, as indexes: one named group, or all of them.
+  (def- pq-chosen-groups ((reader PqReader) (group i64) (i i64) (acc (list i64))) -> (list i64)
+    (let ((n (len (pm/file-groups (pqreader-file reader)))))
+      (cond
+        ((fx>= group 0)
+         (if (fx< group n) (list group)
+           (pq-bad "ERR_INVALID_ARG" "row group index is out of range")))
+        ((not (fx= group -1)) (pq-bad "ERR_INVALID_ARG" "row group index is out of range"))
+        ((fx= i n) (reverse acc))
+        (t (pq-chosen-groups reader group (fx+ i 1) (cons i acc))))))
+
+  ;; Whole groups as segments, for read-column.
+  (def- pq-full-segs ((reader PqReader) (gs (list i64)) (acc (list PqSeg))) -> (list PqSeg)
+    (if (null gs)
+      (reverse acc)
+      (pq-full-segs reader (cdr gs)
+                    (cons (make-pqseg (car gs) 0 (pq-group-rows-at reader (car gs))) acc))))
+
+  ;; The segment of each group that a file row window overlaps. A small
+  ;; window near the end of a large file pays for no page before it.
+  (def- pq-window-segs ((reader PqReader) (gi i64) (at i64) (start i64) (end i64) (acc (list PqSeg)))
+    -> (list PqSeg)
+    (if (fx= gi (len (pm/file-groups (pqreader-file reader))))
+      (reverse acc)
+      (let ((rows (pq-group-rows-at reader gi)))
+        (if (or (fx<= (fx+ at rows) start) (fx>= at end))
+          (pq-window-segs reader (fx+ gi 1) (fx+ at rows) start end acc)
+          (pq-window-segs reader (fx+ gi 1) (fx+ at rows) start end
+                          (cons (make-pqseg gi (fx- (pq-max start at) at)
+                                            (fx- (pq-min end (fx+ at rows)) at))
+                                acc))))))
+
+  ;; The group holding one file row, as (group-index . rows before it), for
+  ;; client batches that stop at the boundary instead of crossing it.
+  (def- pq-group-at ((reader PqReader) (gi i64) (at i64) (row i64)) -> any
+    (if (fx= gi (len (pm/file-groups (pqreader-file reader))))
+      (pq-invalid "row is outside the row groups")
+      (let ((rows (pq-group-rows-at reader gi)))
+        (if (fx< row (fx+ at rows))
+          (cons gi at)
+          (pq-group-at reader (fx+ gi 1) (fx+ at rows) row)))))
+
+  ;; Rows a segment list holds, with file row counts already bounded.
+  (def- pq-seg-rows ((segs (list PqSeg)) (acc i64)) -> i64
+    (if (null segs)
+      acc
+      (pq-seg-rows (cdr segs) (fx+ acc (fx- (pqseg-end (car segs)) (pqseg-start (car segs)))))))
+
+  ;; Copy decoded fixed-width rows into the output slot. The decoder kept
+  ;; exact tensor bytes all along, so integers keep their full width and a
+  ;; NaN payload can't be rounded off on the way through.
+  (def- pq-fill-fixed! ((c PqVals) (ptype i64) (ptr i64) (out i64) (i i64) (end i64)) -> i64 (!ffi !try)
+    (let ((width (pq-width ptype)) (n (fx- end i)))
+      (progn
+        (if (fx> n 0)
+          (ffi-write-bytes (ffi-ptr-add ptr (pq-mul out width)) (pq-mul n width)
+                           (sub (pqvals-data c) (pq-mul i width) (pq-mul end width)))
+          0)
+        (fx+ out n))))
+
+  ;; Fill one segment's runs into the slot, back to back.
+  (def- pq-fill-runs! ((runs any) (ptype i64) (ptr i64) (out i64)) -> i64 (!ffi !try)
+    (if (null runs)
+      out
+      (pq-fill-runs! (cdr runs) ptype ptr
+                     (pq-fill-fixed! (pqdecoded-col (car (car runs))) ptype ptr out
+                                     (car (cdr (car runs))) (car (cdr (cdr (car runs))))))))
+
+  ;; Decode fixed-width segments straight into the output slot.
+  (def- pq-fixed-segs! ((reader PqReader) (segs (list PqSeg)) (col PqCol) (ci i64) (ptr i64) (row i64))
+    -> i64 (!ffi !try)
+    (if (null segs)
+      row
+      (pq-fixed-segs! reader (cdr segs) col ci ptr
+                      (pq-fill-runs! (pq-segment-runs! reader (car segs) ci col)
+                                     (pqcol-ptype col) ptr row))))
+
+  ;; One CSR record from a library segment. Counting passes a null offset
+  ;; pointer, so the length sum that guards the output budget walks the
+  ;; same offsets the copy will, without copying a single record first. A
+  ;; dictionary record repeated a million times therefore costs a million
+  ;; offset lookups in the counting pass and a refusal, not a million copies.
+  (def- pq-csr-one! ((g pb/Seg) (j i64) (offs i64) (bytes i64) (row i64) (at i64)) -> i64 (!ffi !try)
+    (let ((n (pb/seg-length g j)))
+      (if (fx> n (fx- (PQ-OUTPUT-MAX) at))
+        (pq-bad "ERR_ALLOC" "Parquet output tensors would exceed the 256 MiB budget")
+        (progn
+          (if (fx> offs 0)
+            (progn
+              (ffi-write-i64 offs (pq-mul row 8) at)
+              (if (fx> n 0)
+                (ffi-write-bytes (ffi-ptr-add bytes at) n (pb/seg-value g j))
+                0))
+            0)
+          (fx+ at n)))))
+
+  ;; Walk rows of one part inside a window. A plain part indexes its
+  ;; segment by entry, while a dictionary part goes through its indices,
+  ;; which is where a null's -1 would show if the window held one.
+  (def- pq-csr-part-rows! ((part any) (i i64) (hi i64) (offs i64) (bytes i64) (row i64) (at i64))
+    -> any (!ffi !try)
+    (if (fx= i hi)
+      (cons row at)
+      (let* ((g (car (cdr (cdr (cdr part)))))
+             (j (if (fx= (car part) 0)
+                  (fx- i (car (cdr part)))
+                  (i64-vec-ref (car (cdr (cdr (cdr (cdr part))))) (fx- i (car (cdr part)))))))
+        (pq-csr-part-rows! part (fx+ i 1) hi offs bytes (fx+ row 1)
+                           (pq-csr-one! g j offs bytes row at)))))
+
+  ;; Walk the parts of one decoded run that overlap a window.
+  (def- pq-csr-parts! ((parts any) (lo i64) (hi i64) (offs i64) (bytes i64) (state any)) -> any (!ffi !try)
+    (if (null parts)
+      state
+      (let* ((part (car parts))
+             (a (pq-max lo (car (cdr part))))
+             (b (pq-min hi (car (cdr (cdr part))))))
+        (pq-csr-parts! (cdr parts) lo hi offs bytes
+                       (if (fx< a b)
+                         (pq-csr-part-rows! part a b offs bytes (car state) (cdr state))
+                         state)))))
+
+  ;; Walk every decoded run of a byte-array read, counting or copying.
+  (def- pq-csr-runs! ((runs any) (offs i64) (bytes i64) (state any)) -> any (!ffi !try)
+    (if (null runs)
+      state
+      (pq-csr-runs! (cdr runs) offs bytes
+                    (pq-csr-parts! (pqvals-parts (pqdecoded-col (car (car runs))))
+                                   (car (cdr (car runs))) (car (cdr (cdr (car runs))))
+                                   offs bytes state))))
+
+  ;; Every decoded run a byte-array read needs, across its segments. The
+  ;; runs stay alive for the counting and copying passes, and the decode
+  ;; budget is what bounds how much that can be.
+  (def- pq-bytes-runs! ((reader PqReader) (segs (list PqSeg)) (ci i64) (col PqCol) (acc any))
+    -> any (!ffi !try)
+    (if (null segs)
+      (reverse acc)
+      (pq-bytes-runs! reader (cdr segs) ci col
+                      (append (reverse (pq-segment-runs! reader (car segs) ci col)) acc))))
+
+  ;; Materialize a BYTE_ARRAY column as CSR offsets plus one bytes tensor,
+  ;; freeing the offsets again if the bytes allocation fails. The total
+  ;; comes from segment offsets before anything is allocated or copied.
+  (def- pq-read-bytes! ((st rt/RtState) (reader PqReader) (runs any) (rows i64)) -> (list i64) (!ffi !try)
+    (let* ((total (cdr (pq-csr-runs! runs 0 0 (cons 0 0))))
+           (offs (pq-alloc! st reader (rt/DT-I64) (fx+ rows 1)))
+           (r (pq-try (let ((bytes (pq-alloc! st reader (rt/DT-U8) total)))
+                          (progn
+                            (pq-csr-runs! runs (rt/tensorslot-host-ptr offs)
+                                          (rt/tensorslot-host-ptr bytes) (cons 0 0))
+                            (ffi-write-i64 (rt/tensorslot-host-ptr offs) (pq-mul rows 8) total)
+                            (rt/tensorslot-handle bytes))))))
+      (if (eq (vec-ref r 0) 'err)
+        (progn
+          (rt/rt-tensor-free! st (rt/tensorslot-handle offs))
+          (error (vec-ref r 1)))
+        (list (rt/tensorslot-handle offs) (vec-ref r 1)))))
+
+  ;; Read one column over segments, freeing the slot again if any page
+  ;; fails, so a caller never has to guess whether a failed read left a
+  ;; tensor. A column marked unsupported refuses before anything exists.
+  (def- pq-read-segs! ((st rt/RtState) (reader PqReader) (ci i64) (segs (list PqSeg))) -> (list i64) (!ffi !try)
+    (let ((col (pq-nth (pqreader-cols reader) ci)))
+      (cond
+        ((pqcol-unsupported col)
+         (pq-unsupported
+           (cat "column " (cat (pqcol-name col)
+                               " has a physical or logical type this runtime does not read"))))
+        ((fx= (pqcol-ptype col) 6)
+         (pq-read-bytes! st reader (pq-bytes-runs! reader segs ci col (list)) (pq-seg-rows segs 0)))
+        (t
+         (let* ((slot (pq-alloc! st reader (pq-dtype (pqcol-ptype col)) (pq-seg-rows segs 0)))
+                (r (pq-try (pq-fixed-segs! reader segs col ci (rt/tensorslot-host-ptr slot) 0))))
+           (if (eq (vec-ref r 0) 'err)
+             (progn
+               (rt/rt-tensor-free! st (rt/tensorslot-handle slot))
+               (error (vec-ref r 1)))
+             (list (rt/tensorslot-handle slot))))))))
+
+  ;; Read one column for a named group, or for the whole file at -1.
+  (def- pq-read-col! ((st rt/RtState) (reader PqReader) (ci i64) (group i64)) -> (list i64) (!ffi !try)
+    (pq-read-segs! st reader ci
+                   (pq-full-segs reader (pq-chosen-groups reader group 0 (list)) (list))))
+  ;; ------------------------------------------------------------------
+  ;; Writer.
+  ;; ------------------------------------------------------------------
+
+  ;; Validate CSR offsets once, so group encoders can trust every span.
+  (def- pq-offsets-check ((ptr i64) (i i64) (rows i64) (total i64) (prev i64)) -> i64 (!ffi !try)
+    (let ((v (ffi-read-i64-fx ptr (pq-mul i 8))))
+      (cond
+        ((or (fx< v prev) (fx> v total))
+         (pq-bad "ERR_INVALID_ARG" "BYTE_ARRAY offsets are not monotonic spans of the bytes tensor"))
+        ((fx= i rows)
+         (if (fx= v total) 0 (pq-bad "ERR_INVALID_ARG" "BYTE_ARRAY offsets do not end at the bytes length")))
+        (t (pq-offsets-check ptr (fx+ i 1) rows total v)))))
+
+  ;; Check boolean tensors hold only zeros and ones before packing bits.
+  (def- pq-bools-check ((ptr i64) (i i64) (n i64)) -> i64 (!ffi !try)
+    (cond
+      ((fx= i n) 0)
+      ((fx> (ffi-read-u8 ptr i) 1)
+       (pq-bad "ERR_INVALID_ARG" "BOOLEAN tensor holds a value other than 0 or 1"))
+      (t (pq-bools-check ptr (fx+ i 1) n))))
+
+  ;; Require a one-dimensional tensor of the dtype a column type promises.
+  (def- pq-input-slot ((st rt/RtState) (handle i64) (dtype i64) (what str)) -> rt/TensorSlot (!ffi !try)
+    (let ((slot (pq-slot st handle what)))
+      (if (and (fx= (rt/tensorslot-dtype slot) dtype)
+               (fx= (length (rt/tensorslot-shape slot)) 1)
+               (not (rt/tensorslot-is-cuda slot)))
+        slot
+        (pq-bad "ERR_INVALID_ARG" (cat what " has the wrong dtype or shape")))))
+
+  ;; Parse the physical type in a column specification.
+  (def- pq-type-from-name ((s str)) -> i64
+    (cond
+      ((equal s "BOOLEAN") 0)
+      ((equal s "INT32") 1)
+      ((equal s "INT64") 2)
+      ((equal s "FLOAT") 4)
+      ((equal s "DOUBLE") 5)
+      ((equal s "BYTE_ARRAY") 6)
+      (t (pq-bad "ERR_INVALID_ARG" (cat "unsupported column type: " s)))))
+
+  ;; Read the optional trailing repetition word of a column specification.
+  (def- pq-optional-word ((parts (list str)) (i i64)) -> bool
+    (cond
+      ((fx= (length parts) i) nil)
+      ((and (fx= (length parts) (fx+ i 1))
+            (or (equal (pq-nth parts i) "optional") (equal (pq-nth parts i) "opt"))) t)
+      ((and (fx= (length parts) (fx+ i 1))
+            (or (equal (pq-nth parts i) "required") (equal (pq-nth parts i) "req"))) nil)
+      (t (pq-bad "ERR_INVALID_ARG" "malformed column specification"))))
+
+  ;; Resolve one column specification to validated input tensors.
+  (def- pq-input ((st rt/RtState) (spec str)) -> PqIn (!ffi !try)
+    (let ((parts (pq-split spec 58)))
+      (if (fx< (length parts) 3)
+        (pq-bad "ERR_INVALID_ARG" (cat "malformed column specification: " spec))
+        (let* ((name (pq-name-check (car parts) 0))
+               (ptype (pq-type-from-name (pq-nth parts 1))))
+          (if (fx= ptype 6)
+            (if (fx< (length parts) 4)
+              (pq-bad "ERR_INVALID_ARG" "BYTE_ARRAY columns need offsets and bytes handles")
+              (let* ((offs (pq-input-slot st (pq-parse-int (pq-nth parts 2) "offsets handle")
+                                          (rt/DT-I64) "offsets tensor"))
+                     (bytes (pq-input-slot st (pq-parse-int (pq-nth parts 3) "bytes handle")
+                                           (rt/DT-U8) "bytes tensor")))
+                (if (fx< (rt/tensorslot-numel offs) 1)
+                  (pq-bad "ERR_INVALID_ARG" "BYTE_ARRAY offsets need at least one entry")
+                  (progn
+                    (pq-offsets-check (rt/tensorslot-host-ptr offs) 0
+                                      (fx- (rt/tensorslot-numel offs) 1)
+                                      (rt/tensorslot-numel bytes) 0)
+                    (make-pqin name ptype (pq-optional-word parts 4) bytes offs)))))
+            (let ((slot (pq-input-slot st (pq-parse-int (pq-nth parts 2) "column handle")
+                                       (pq-dtype ptype) "column tensor")))
+              (progn
+                (if (fx= ptype 0)
+                  (pq-bools-check (rt/tensorslot-host-ptr slot) 0 (rt/tensorslot-numel slot))
+                  0)
+                (make-pqin name ptype (pq-optional-word parts 3) slot slot))))))))
+
+  ;; Rows one input column holds, with CSR offsets carrying one extra entry.
+  (def- pq-input-rows ((in PqIn)) -> i64
+    (if (fx= (pqin-ptype in) 6)
+      (fx- (rt/tensorslot-numel (pqin-aux in)) 1)
+      (rt/tensorslot-numel (pqin-slot in))))
+
+  ;; Resolve every column specification, watching for duplicate names.
+  (def- pq-inputs ((st rt/RtState) (specs (list str)) (names (list str)) (acc (list PqIn))) -> (list PqIn) (!ffi !try)
+    (if (null specs)
+      (reverse acc)
+      (let ((in (pq-input st (car specs))))
+        (if (pq-member? names (pqin-name in))
+          (pq-bad "ERR_INVALID_ARG" "writer columns repeat a name")
+          (pq-inputs st (cdr specs) (cons (pqin-name in) names) (cons in acc))))))
+
+  ;; Check every writer column agrees on the row count.
+  (def- pq-rows-check ((ins (list PqIn)) (rows i64)) -> i64
+    (cond
+      ((null ins) rows)
+      ((not (fx= (pq-input-rows (car ins)) rows))
+       (pq-bad "ERR_INVALID_ARG" "writer columns disagree on the row count"))
+      (t (pq-rows-check (cdr ins) rows))))
+
+  ;; Build one PLAIN boolean byte from up to eight tensor values.
+  (def- pq-bool-byte ((ptr i64) (at i64) (k i64) (n i64) (acc i64)) -> i64 (!ffi !try)
+    (if (or (fx= k 8) (fx= (fx+ at k) n))
+      acc
+      (pq-bool-byte ptr at (fx+ k 1) n
+                    (fxor acc (fxshl (ffi-read-u8 ptr (fx+ at k)) k)))))
+
+  ;; Pack a group of booleans into PLAIN bytes, low bit first.
+  (def- pq-bools-out ((ptr i64) (i i64) (n i64) (acc (list str))) -> str (!ffi !try)
+    (if (fx>= i n)
+      (bytes-concat (reverse acc))
+      (pq-bools-out ptr (fx+ i 8) n
+                    (cons (bytes-byte (pq-bool-byte ptr i 0 n 0)) acc))))
+
+  ;; Gather one group's BYTE_ARRAY records from CSR offsets and bytes.
+  (def- pq-records ((in PqIn) (i i64) (end i64) (acc (list str))) -> (list str) (!ffi !try)
+    (if (fx= i end)
+      (reverse acc)
+      (let* ((offs (rt/tensorslot-host-ptr (pqin-aux in)))
+             (a (ffi-read-i64-fx offs (pq-mul i 8)))
+             (b (ffi-read-i64-fx offs (pq-mul (fx+ i 1) 8))))
+        (pq-records in (fx+ i 1) end
+                    (cons (if (fx= a b)
+                            ""
+                            (ffi-read-str (ffi-ptr-add (rt/tensorslot-host-ptr (pqin-slot in)) a)
+                                          (fx- b a)))
+                          acc)))))
+
+  ;; Split fixed-width PLAIN bytes into records for dictionary building.
+  (def- pq-fixed-records ((s str) (width i64) (i i64) (acc (list str))) -> (list str)
+    (if (fx>= i (len s))
+      (reverse acc)
+      (pq-fixed-records s width (fx+ i width) (cons (sub s i (fx+ i width)) acc))))
+
+  ;; Encode records as PLAIN byte arrays: a u32 length before each one.
+  (def- pq-plain-bytes-out ((xs (list str)) (acc (list str))) -> str
+    (if (null xs)
+      (bytes-concat (reverse acc))
+      (pq-plain-bytes-out (cdr xs)
+                          (cons (cat (bytes-u32 (len (car xs))) (car xs)) acc))))
+
+  ;; One group's PLAIN payload for scalar types, straight out of the slot.
+  (def- pq-plain-out ((in PqIn) (start i64) (n i64)) -> str (!ffi !try)
+    (let ((ptype (pqin-ptype in)))
+      (cond
+        ((fx= n 0) "")
+        ((fx= ptype 0)
+         (pq-bools-out (ffi-ptr-add (rt/tensorslot-host-ptr (pqin-slot in)) start) 0 n (list)))
+        ((fx= ptype 6)
+         (pq-plain-bytes-out (pq-records in start (fx+ start n) (list)) (list)))
+        (t
+         (ffi-read-str (ffi-ptr-add (rt/tensorslot-host-ptr (pqin-slot in))
+                                    (pq-mul start (pq-width ptype)))
+                       (pq-mul n (pq-width ptype)))))))
+
+  ;; Deduplicate records in first-seen order, remembering every index. The
+  ;; hash map answers membership and the count travels along, because
+  ;; asking a growing list for its length on every new record is what made
+  ;; 80,000 distinct values take most of a minute.
+  (def- pq-dedup ((xs (list str)) (m (map str i64)) (dict (list str)) (idx (list i64)) (n i64)) -> any
+    (if (null xs)
+      (cons (reverse dict) (reverse idx))
+      (let ((seen (map-get-or m (car xs) -1)))
+        (if (fx>= seen 0)
+          (pq-dedup (cdr xs) m dict (cons seen idx) n)
+          (pq-dedup (cdr xs) (map-put m (car xs) n)
+                    (cons (car xs) dict) (cons n idx) (fx+ n 1))))))
+
+  ;; Frame one page: header fields, then the payload in the chosen codec.
+  (def- pq-page-out ((kind i64) (detail i64) (header str) (payload str) (codec i64)) -> any
+    (let* ((body (if (fx= codec 1) (parquet-snappy-compress payload) payload))
+           (head (pq-struct-out (list (pq-tf-i32 1 kind)
+                                      (pq-tf-i32 2 (len payload))
+                                      (pq-tf-i32 3 (len body))
+                                      (pq-tf-struct detail header)))))
+      (cons (cat head body) (fx+ (len head) (len payload)))))
+
+  ;; Definition levels for an optional column whose tensor has no nulls.
+  (def- pq-levels-out ((optional bool) (n i64)) -> str
+    (if (not optional)
+      ""
+      (let ((rle (bits/hybrid-encode (i64-vec-make n 1) 1)))
+        (cat (bytes-u32 (len rle)) rle))))
+
+  ;; Encode a data page payload, choosing dictionary form when asked to.
+  ;; Returns (dict-page enc data-page dict-n): the encoded pages, the data
+  ;; encoding, and the true dictionary entry count. The count travels with
+  ;; the pages because byte-array dictionaries cannot be sized from their
+  ;; plain bytes alone (a 4-byte length prefix hides the entry width).
+  (def- pq-data-page ((in PqIn) (start i64) (n i64) (codec i64) (dict? bool)) -> any (!ffi !try)
+    (let ((levels (pq-levels-out (pqin-optional in) n)))
+      (if (or (not dict?) (fx= (pqin-ptype in) 0))
+        (cons (list)
+              (cons 0 (cons (pq-page-out 0 5
+                                   (pq-struct-out (list (pq-tf-i32 1 n) (pq-tf-i32 2 0)
+                                                        (pq-tf-i32 3 3) (pq-tf-i32 4 3)))
+                                   (cat levels (pq-plain-out in start n)) codec)
+                            (list 0))))
+        (let* ((records (if (fx= (pqin-ptype in) 6)
+                          (pq-records in start (fx+ start n) (list))
+                          (pq-fixed-records (pq-plain-out in start n)
+                                            (pq-width (pqin-ptype in)) 0 (list))))
+               (dedup (pq-dedup records (map) (list) (list) 0))
+               (dict (car dedup))
+               (width (parquet-bits-needed (fx- (length dict) 1)))
+               (dict-page (pq-page-out 2 7
+                                       (pq-struct-out (list (pq-tf-i32 1 (length dict))
+                                                            (pq-tf-i32 2 0)))
+                                       (if (fx= (pqin-ptype in) 6)
+                                         (pq-plain-bytes-out dict (list))
+                                         (bytes-concat dict))
+                                       codec))
+               (data-page (pq-page-out 0 5
+                                       (pq-struct-out (list (pq-tf-i32 1 n) (pq-tf-i32 2 8)
+                                                            (pq-tf-i32 3 3) (pq-tf-i32 4 3)))
+                                       (bytes-concat (list levels (bytes-byte width)
+                                                           (parquet-rle-encode (cdr dedup) width)))
+                                       codec)))
+          (cons dict-page (cons 8 (cons data-page (list (length dict)))))))))
+
+  ;; Plain bytes one group of a column holds, known before any of it gets
+  ;; copied into a string. Byte arrays answer from their CSR offsets.
+  (def- pq-plain-size ((in PqIn) (start i64) (n i64)) -> i64 (!ffi !try)
+    (let ((ptype (pqin-ptype in)))
+      (cond
+        ((fx= ptype 0) (fx/ (fx+ n 7) 8))
+        ((fx= ptype 6)
+         (let ((offs (rt/tensorslot-host-ptr (pqin-aux in))))
+           (fx- (ffi-read-i64-fx offs (pq-mul (fx+ start n) 8))
+                (ffi-read-i64-fx offs (pq-mul start 8)))))
+        (t (pq-mul n (pq-width ptype))))))
+
+  ;; Reader-equivalent decode cost of one writer chunk. The reader
+  ;; charges the compressed bytes, the inflated pages and eight bytes
+  ;; for every level, value, index, offset and dictionary slot. A
+  ;; writer that emits a chunk costing more than the decode ceiling
+  ;; would leave a file its own reader refuses with ERR_ALLOC.
+  ;; dict-n is the true dictionary entry count from pq-data-page; byte
+  ;; dictionaries are never sized by guessing a fixed entry width from
+  ;; their plain bytes, which overcharged 36-byte entries tenfold.
+  (def- pq-wchunk-cost ((in PqIn) (n i64) (codec i64) (enc i64) (dict any)
+                        (dict-n i64) (data-uncomp i64) (total i64)) -> i64
+    (let* ((ptype (pqin-ptype in))
+           (dict-uncomp (if (null dict) 0 (cdr dict)))
+           (run-cost (fx+ (if (fx= codec 0) 0 data-uncomp)
+                          (fx+ (if (or (not (and (fx= codec 0) (fx= enc 0)))
+                                        (fx= ptype 0))
+                                  (pq-mul n 8) 0)
+                               (fx+ (if (pqin-optional in) (pq-mul n 8) 0)
+                                    (if (or (fx= enc 2) (fx= enc 3) (fx= enc 8))
+                                      (pq-mul n 8) 0)))))
+           (dict-extra (if (null dict) 0
+                         (fx+ (if (fx= codec 0) 0 dict-uncomp)
+                              (pq-mul dict-n 8))))
+           (heads (if (null dict) 32 64)))
+      (fx+ total
+           (fx+ run-cost
+                (fx+ dict-extra (fx+ heads (pq-mul (if (null dict) 1 2) 96)))))))
+
+  ;; Encode one column of one group, recording offsets from the file cursor.
+  (def- pq-wchunk ((in PqIn) (start i64) (n i64) (codec i64) (dict? bool) (offset i64)) -> PqWChunk (!ffi !try)
+    (progn
+      (if (fx> (fx+ (pq-plain-size in start n) (pq-mul n 4)) 62914560)
+        (pq-bad "ERR_INVALID_ARG" "one page would exceed 60 MiB; choose a smaller row group")
+        0)
+      (let* ((pages (pq-data-page in start n codec dict?))
+           (dict-page (car pages))
+           (enc (car (cdr pages)))
+           (data-page (car (cdr (cdr pages))))
+           (dict-n (car (cdr (cdr (cdr pages)))))
+           (data (if (null dict-page) (car data-page) (cat (car dict-page) (car data-page))))
+           (uncomp (fx+ (if (null dict-page) 0 (cdr dict-page)) (cdr data-page))))
+      (if (or (fx> uncomp 62914560)
+              (fx> (len data) (PQ-PAGE-MAX))
+              (fx> (pq-wchunk-cost in n codec enc dict-page dict-n (cdr data-page) (len data))
+                   (PQ-DECODE-MAX)))
+        (pq-bad "ERR_INVALID_ARG" "one page would exceed reader page or decode limits; choose a smaller row group")
+        (make-pqwchunk data
+                       (fx+ offset (if (null dict-page) 0 (len (car dict-page))))
+                       (if (null dict-page) 0 offset)
+                       (len data) uncomp n
+                       (cond
+                         ((and (fx= enc 8) (pqin-optional in)) (list 0 3 8))
+                         ((fx= enc 8) (list 0 8))
+                         ((pqin-optional in) (list 0 3))
+                         (t (list 0)))
+                       (pq-wchunk-cost in n codec enc dict-page dict-n (cdr data-page) (len data)))))))
+
+  ;; Write a foreign buffer out, retrying short writes and interruptions.
+  (def- pq-write-loop! ((fd i64) (buf i64) (done i64) (n i64)) -> i64 (!ffi !try)
+    (if (fx= done n)
+      0
+      (let ((got (pq-c-write fd (ffi-ptr-add buf done) (fx- n done))))
+        (cond
+          ((fx> got 0) (pq-write-loop! fd buf (fx+ done got) n))
+          ((and (fx< got 0) (fx= (ffi-read-u32 (pq-c-errno) 0) 4))
+           (pq-write-loop! fd buf done n))
+          (t (pq-bad "ERR_IO" "cannot write the Parquet file"))))))
+
+  ;; Write one encoded piece through a foreign buffer, freeing it on every
+  ;; outcome. Pieces are chunks and the footer, never the whole file.
+  (def- pq-write-str! ((fd i64) (data str)) -> i64 (!ffi !try)
+    (let* ((n (len data)) (buf (ffi-alloc-buf (if (fx= n 0) 1 n))))
+      (if (= buf 0)
+        (pq-bad "ERR_ALLOC" "foreign write buffer allocation failed")
+        (let ((r (pq-try (progn
+                             (ffi-write-bytes buf n data)
+                             (pq-write-loop! fd buf 0 n)))))
+          (progn
+            (ffi-free-buf buf (if (fx= n 0) 1 n))
+            (if (eq (vec-ref r 0) 'err) (error (vec-ref r 1)) n))))))
+
+  ;; Encode the columns of one group in order, streaming each chunk to the
+  ;; staged file and keeping only its metadata. The file ceiling gets
+  ;; checked as the cursor moves, so a write past it stops early.
+  (def- pq-wgroup! ((fd i64) (ins (list PqIn)) (start i64) (n i64) (codec i64) (dict? bool)
+                    (offset i64) (acc (list PqWChunk))) -> any (!ffi !try)
+    (if (null ins)
+      (cons (reverse acc) offset)
+      (let* ((c (pq-wchunk (car ins) start n codec dict? offset))
+             (next (fx+ offset (len (pqwchunk-data c)))))
+        (if (fx> next (PQ-OUTPUT-MAX))
+          (pq-bad "ERR_INVALID_ARG" "Parquet file would exceed 256 MiB")
+          (progn
+            (pq-write-str! fd (pqwchunk-data c))
+            (pq-wgroup! fd (cdr ins) start n codec dict? next
+                        (cons (make-pqwchunk "" (pqwchunk-data-off c) (pqwchunk-dict-off c)
+                                             (pqwchunk-total-comp c) (pqwchunk-total-uncomp c)
+                                             (pqwchunk-num-values c) (pqwchunk-encodings c)
+                                             (pqwchunk-cost c))
+                              acc)))))))
+
+  ;; Encode every group onto the staged file, with row counts kept beside
+  ;; their chunk metadata for the footer.
+  (def- pq-wgroups! ((fd i64) (ins (list PqIn)) (start i64) (rows i64) (per i64) (codec i64)
+                     (dict? bool) (offset i64) (acc any)) -> any (!ffi !try)
+    (if (fx>= start rows)
+      (cons (reverse acc) offset)
+      (let* ((n (pq-min per (fx- rows start)))
+             (g (pq-wgroup! fd ins start n codec dict? offset (list))))
+        (pq-wgroups! fd ins (fx+ start n) rows per codec dict? (cdr g)
+                     (cons (cons n (car g)) acc)))))
+
+  ;; Encode the encoding enum list a column's metadata declares.
+  (def- pq-encoding-items ((xs (list i64)) (acc (list str))) -> (list str)
+    (if (null xs)
+      (reverse acc)
+      (pq-encoding-items (cdr xs) (cons (pq-zigzag-out (car xs)) acc))))
+
+  ;; Encode ColumnMetaData inside its ColumnChunk, dictionary offset and all.
+  (def- pq-chunk-out ((in PqIn) (c PqWChunk) (codec i64)) -> str
+    (pq-struct-out
+      (list (pq-tf-i64 2 (if (fx> (pqwchunk-dict-off c) 0) (pqwchunk-dict-off c) (pqwchunk-data-off c)))
+            (pq-tf-struct 3
+                          (pq-struct-out
+                            (append (list (pq-tf-i32 1 (pqin-ptype in))
+                                          (pq-tf-list 2 5 (pq-encoding-items (pqwchunk-encodings c) (list)))
+                                          (pq-tf-list 3 8 (list (pq-binary-out (pqin-name in))))
+                                          (pq-tf-i32 4 codec)
+                                          (pq-tf-i64 5 (pqwchunk-num-values c))
+                                          (pq-tf-i64 6 (pqwchunk-total-uncomp c))
+                                          (pq-tf-i64 7 (pqwchunk-total-comp c))
+                                          (pq-tf-i64 9 (pqwchunk-data-off c)))
+                                    (if (fx> (pqwchunk-dict-off c) 0)
+                                      (list (pq-tf-i64 11 (pqwchunk-dict-off c)))
+                                      (list))))))))
+
+  ;; Pair input columns with encoded chunks for metadata encoding.
+  (def- pq-chunks-out ((ins (list PqIn)) (cs (list PqWChunk)) (codec i64) (acc (list str))) -> (list str)
+    (if (null ins)
+      (reverse acc)
+      (pq-chunks-out (cdr ins) (cdr cs) codec (cons (pq-chunk-out (car ins) (car cs) codec) acc))))
+
+  ;; Sum a chunk size field across a group, picked by a small selector.
+  (def- pq-chunk-sum ((cs (list PqWChunk)) (comp bool) (acc i64)) -> i64
+    (if (null cs)
+      acc
+      (pq-chunk-sum (cdr cs) comp
+                    (fx+ acc (if comp (pqwchunk-total-comp (car cs))
+                               (pqwchunk-total-uncomp (car cs)))))))
+
+  ;; Encode one RowGroup struct from its rows and chunks.
+  (def- pq-group-out ((ins (list PqIn)) (g any) (codec i64) (ordinal i64)) -> str
+    (pq-struct-out (list (pq-tf-list 1 12 (pq-chunks-out ins (cdr g) codec (list)))
+                         (pq-tf-i64 2 (pq-chunk-sum (cdr g) nil 0))
+                         (pq-tf-i64 3 (car g))
+                         (pq-tf-i64 6 (pq-chunk-sum (cdr g) t 0))
+                         (pq-tf-i32 7 ordinal))))
+
+  ;; Encode all RowGroup structs with their ordinals.
+  (def- pq-groups-out ((ins (list PqIn)) (gs any) (codec i64) (i i64) (acc (list str))) -> (list str)
+    (if (null gs)
+      (reverse acc)
+      (pq-groups-out ins (cdr gs) codec (fx+ i 1) (cons (pq-group-out ins (car gs) codec i) acc))))
+
+  ;; Encode leaf SchemaElements: physical type, repetition, then name.
+  (def- pq-schema-out ((ins (list PqIn)) (acc (list str))) -> (list str)
+    (if (null ins)
+      (reverse acc)
+      (pq-schema-out (cdr ins)
+                     (cons (pq-struct-out (list (pq-tf-i32 1 (pqin-ptype (car ins)))
+                                                (pq-tf-i32 3 (if (pqin-optional (car ins)) 1 0))
+                                                (pq-tf-binary 4 (pqin-name (car ins)))))
+                           acc))))
+
+  ;; Assemble the whole file image: magic, chunks, metadata, footer, magic.
+
+  ;; The footer metadata alone, since the chunks are already on disk by
+  ;; the time anyone can describe them.
+  (def- pq-meta-out ((ins (list PqIn)) (rows i64) (gs any) (codec i64)) -> str
+    (let ((schema (append (list (pq-struct-out (list (pq-tf-binary 4 "schema")
+                                                     (pq-tf-i32 5 (length ins)))))
+                          (pq-schema-out ins (list)))))
+      (pq-struct-out (list (pq-tf-i32 1 1)
+                           (pq-tf-list 2 12 schema)
+                           (pq-tf-i64 3 rows)
+                           (pq-tf-list 4 12 (pq-groups-out ins gs codec 0 (list)))
+                           (pq-tf-binary 6 "alien-parquet")))))
+  ;; ------------------------------------------------------------------
+  ;; Verb implementations. Each public handler is a thin failure boundary in
+  ;; front of one of these, so corrupt input becomes a pair, never a trap.
+  ;; ------------------------------------------------------------------
+
+  ;; Fetch a positional argument or name the one that is missing.
+  (def- pq-arg ((args (list str)) (i i64) (what str)) -> str
+    (if (fx< i (length args))
+      (pq-nth args i)
+      (pq-bad "ERR_INVALID_ARG" (cat "missing argument: " what))))
+
+  ;; Insist on an exact argument count for the simple verbs.
+  (def- pq-arity ((args (list str)) (n i64) (verb str)) -> i64
+    (if (fx= (length args) n)
+      0
+      (pq-bad "ERR_INVALID_ARG" (cat verb " takes " (cat (str n) " arguments")))))
+
+  ;; ------------------------------------------------------------------
+  ;; Paths, hex wire text and the open-readers table.
+  ;;
+  ;; The ledger hangs off word 376 of the RtState header, inside the
+  ;; region reserved for IO session anchors and clear of every word a
+  ;; sibling rt_aln module owns. The canonical word map lives in cpu.rt_iface
+  ;; above RtState; the words either side of 376 are the hybrid
+  ;; accumulator root at 368, owned by cpu.compat_hybrid_optim, and the
+  ;; unassigned words 384 to 496. One ffi-handle per state means
+  ;; a state's Parquet verbs and its teardown must run on one thread, just
+  ;; as io.register asks of its own ledger. A reader from another session
+  ;; therefore doesn't resolve here, and neither does any id this module
+  ;; didn't mint, which is the whole safety story for PARQUET_CLOSE.
+  ;; parquet-teardown! is the state-destroy hook the contract didn't give
+  ;; modules: call it before destroying a state and no descriptor survives.
+  ;; ------------------------------------------------------------------
+
+  ;; One hex digit as a nibble, or -1 for anything else.
+  (def- pq-hex-val ((b i64)) -> i64
+    (cond
+      ((and (fx>= b 48) (fx<= b 57)) (fx- b 48))
+      ((and (fx>= b 97) (fx<= b 102)) (fx- b 87))
+      ((and (fx>= b 65) (fx<= b 70)) (fx- b 55))
+      (t -1)))
+
+  ;; Decode hex pairs in order, refusing a bad digit wherever it sits.
+  (def- pq-hex-loop ((s str) (i i64) (acc (list str))) -> str
+    (if (fx= i (len s))
+      (bytes-concat (reverse acc))
+      (let ((hi (pq-hex-val (byte s i))) (lo (pq-hex-val (byte s (fx+ i 1)))))
+        (if (or (fx< hi 0) (fx< lo 0))
+          (pq-bad "ERR_INVALID_ARG" "path is not valid hex")
+          (pq-hex-loop s (fx+ i 2) (cons (bytes-byte (fxor (pq-mul hi 16) lo)) acc))))))
+
+  ;; The path PARQUET_OPEN was given. The live client hex-encodes paths so
+  ;; spaces and UTF-8 survive the wire, while a plain absolute path keeps
+  ;; older callers working; the leading slash tells the two apart.
+  (def- pq-open-path ((token str)) -> str
+    (cond
+      ((fx= (len token) 0) (pq-bad "ERR_INVALID_ARG" "empty Parquet path"))
+      ((fx= (byte token 0) 47) token)
+      ((or (fx> (len token) 8190) (fx= (fxmod (len token) 2) 1))
+       (pq-bad "ERR_INVALID_ARG" "hex Parquet path has a bad length"))
+      (t (pq-hex-loop token 0 (list)))))
+
+  ;; Hex-encode bytes for schema replies, low nibble second.
+  (def- pq-hex-out ((s str) (i i64) (acc (list str))) -> str
+    (if (fx= i (len s))
+      (bytes-concat (reverse acc))
+      (let ((b (byte s i)) (digits "0123456789abcdef"))
+        (pq-hex-out s (fx+ i 1)
+                    (cons (bytes-concat (list (sub digits (fxshr b 4) (fx+ (fxshr b 4) 1))
+                                              (sub digits (fxand b 15) (fx+ (fxand b 15) 1))))
+                          acc)))))
+
+  ;; Reject control bytes, DEL included, before the guard sees a path. The
+  ;; guard checks them too; failing here keeps a Parquet-specific message
+  ;; for a name nobody meant to send, hex-encoded or not.
+  (def- pq-control-check ((path str) (i i64)) -> i64
+    (cond
+      ((fx= i (len path)) 0)
+      ((or (fx< (byte path i) 32) (fx= (byte path i) 127))
+       (pq-bad "ERR_INVALID_ARG" "Parquet path holds a control byte"))
+      (t (pq-control-check path (fx+ i 1)))))
+
+  ;; Decode one caller path and keep PARQUET on absolute paths only. The
+  ;; guard repeats the byte checks, but it would resolve a relative path
+  ;; under its configured root, which this verb surface has never allowed.
+  (def- pq-absolute-path ((token str)) -> str
+    (let ((path (pq-open-path token)))
+      (progn
+        (pq-control-check path 0)
+        (if (and (fx> (len path) 0) (fx= (byte path 0) 47))
+          path
+          (pq-bad "ERR_INVALID_ARG" "Parquet path must be absolute")))))
+
+  ;; Unwrap a path-guard result, preserving the guard's own code and message
+  ;; (ERR_DURABILITY from publication included) at this module's boundary.
+  (def- pq-guard-ok ((r (pair sym any))) -> any
+    (if (eq (car r) 'err)
+      (pq-bad (rt/rterr-code (cdr r)) (rt/rterr-msg (cdr r)))
+      (cdr r)))
+
+  ;; Every session the table knows, with an untouched root as no sessions.
+
+  ;; The state's Parquet ledger anchor in the reserved IO region.
+  ;; Word 376 stays clear of the hybrid accumulator root at 368 and of
+  ;; every other anchor in the canonical map in cpu.rt_iface.
+  (def- pq-ledger-word () -> i64 376)
+
+  ;; The state's session, creating the ledger on first use when asked to.
+  ;; A state nobody opened a file on has no ledger at all.
+  (def- pq-session! ((st rt/RtState) (create bool)) -> any (!ffi !try)
+    (let* ((raw (rt/rtstate-raw st)) (h (ffi-read-i64-fx raw (pq-ledger-word))))
+      (cond
+        ((fx= h 0)
+         (if (not create)
+           (list)
+           (let* ((fresh (make-pqsession 1 (list))) (new (ffi-handle-new fresh)))
+             (if (fx= new 0)
+               (pq-bad "ERR_ALLOC" "no free handle for the Parquet ledger")
+               (progn (ffi-write-i64 raw (pq-ledger-word) new) fresh)))))
+        (t (let ((sess (ffi-handle-get h)))
+             (if (pqsession-p sess)
+               sess
+               (pq-bad "ERR_UNSUPPORTED"
+                       "Parquet verbs of one state must run on one thread")))))))
+
+  ;; Replace the state's session, whose ledger must exist.
+  (def- pq-session-put! ((st rt/RtState) (sess PqSession)) -> i64 (!ffi !try)
+    (ffi-handle-set (ffi-read-i64-fx (rt/rtstate-raw st) (pq-ledger-word)) sess))
+
+  ;; One reader by id inside its session, or nil.
+  (def- pq-reader-find ((rs (list PqReader)) (id i64)) -> any
+    (cond
+      ((null rs) (list))
+      ((fx= (pqreader-id (car rs)) id) (car rs))
+      (t (pq-reader-find (cdr rs) id))))
+
+  ;; The reader an id names in this session. Tensor handles and ids from
+  ;; other sessions land here too, and they simply aren't in the ledger.
+  (def- pq-reader ((st rt/RtState) (id i64)) -> PqReader (!ffi !try)
+    (let* ((sess (pq-session! st nil))
+           (reader (if (null sess) (list) (pq-reader-find (pqsession-readers sess) id))))
+      (if (null reader)
+        (pq-bad "ERR_STALE_HANDLE" "unknown Parquet reader")
+        reader)))
+
+  ;; The reader one verb call named, parsed from its first argument.
+  (def- pq-reader-arg ((st rt/RtState) (args (list str))) -> PqReader (!ffi !try)
+    (pq-reader st (pq-parse-int (pq-arg args 0 "reader id") "reader id")))
+
+  ;; Release everything one reader owns: its descriptor, its budget cell
+  ;; and its cache handle.
+  (def- pq-reader-release! ((reader PqReader)) -> i64 (!ffi !try)
+    (progn
+      (pq-c-close (pqreader-fd reader))
+      (ffi-free-buf (pqreader-budget reader) 16)
+      (ffi-handle-free (pqreader-cache reader))
+      0))
+
+  ;; Read the magic and footer from a confined descriptor and parse the
+  ;; metadata once. The descriptor closes again on any failure, so a corrupt
+  ;; file cannot accumulate open files against the eight-reader ceiling.
+  (def- pq-open-fd! ((st rt/RtState) (fd i64) (sess PqSession)) -> i64 (!ffi !try)
+    (let ((r (pq-try (let* ((size (pq-fd-size fd))
+                        (head (if (fx< size 12)
+                                (pq-invalid "file is too short to be Parquet")
+                                (pq-pread fd 0 4)))
+                        (tail (pq-pread fd (fx- size 8) 8))
+                        (meta-len (bytes-u32-at tail 0))
+                        (start (fx- (fx- size 8) meta-len)))
+                   (cond
+                     ((not (and (equal head "PAR1") (equal (sub tail 4 8) "PAR1")))
+                      (pq-invalid "bad PAR1 magic"))
+                     ((fx> meta-len (PQ-PAGE-MAX))
+                      (pq-unsupported "Parquet footer exceeds the runtime limit"))
+                     ((or (fx= meta-len 0) (fx< start 4))
+                      (pq-invalid "Parquet footer length is truncated or too large"))
+                     (t
+                      (let* ((parsed (pq-parse-meta (pq-pread fd start meta-len) start))
+                             (budget (ffi-alloc-buf 16))
+                             (cache (ffi-handle-new (make-pqcache (list) (list) 0)))
+                             (id (pqsession-next-id sess)))
+                        (if (or (= budget 0) (fx= cache 0))
+                          (progn
+                            (if (= budget 0) 0 (ffi-free-buf budget 16))
+                            (if (fx= cache 0) 0 (ffi-handle-free cache))
+                            (pq-bad "ERR_ALLOC" "reader state allocation failed"))
+                          (progn
+                            (ffi-write-i64 budget 0 meta-len)
+                            (ffi-write-i64 budget 8 0)
+                            (pq-session-put!
+                              st (make-pqsession
+                                   (fx+ id 1)
+                                   (cons (make-pqreader id fd size (car parsed) (cdr parsed)
+                                                        meta-len budget cache)
+                                         (pqsession-readers sess))))
+                            id)))))))))
+      (if (eq (vec-ref r 0) 'err)
+        (progn (pq-c-close fd) (error (vec-ref r 1)))
+        (vec-ref r 1))))
+
+  ;; Open a guarded regular file and mint its reader id. The ledger loads
+  ;; before any descriptor exists, and a file the eight-reader ceiling
+  ;; refuses closes immediately rather than leaking its descriptor.
+  (def- pq-open-guarded! ((st rt/RtState) (path str)) -> i64 (!ffi !try)
+    (let* ((sess (pq-session! st t))
+           (fd (pq-guard-ok (pg/path-guard-open-read path))))
+      (if (fx>= (length (pqsession-readers sess)) (PQ-OPEN-MAX))
+        (progn (pq-c-close fd) (pq-bad "ERR_ALLOC" "too many open Parquet readers"))
+        (pq-open-fd! st fd sess))))
+
+  ;; Refuse CUDA sessions before any file or state is touched. The C
+  ;; reader refuses every Parquet verb on CUDA, so every verb here does
+  ;; the same, guarding before an argument, a path or a staged write
+  ;; can create or change anything.
+  (def- pq-cpu-only! ((st rt/RtState)) -> i64 !ffi
+    (if (rt/rt-is-cuda st)
+      (pq-bad "ERR_UNSUPPORTED" "Parquet verbs require a CPU session")
+      0))
+
+  ;; Open a file through the guard, then read only its footer. The C
+  ;; reader refuses every Parquet verb on a CUDA session, so the open
+  ;; does too, before any path is even looked at.
+  (def- pq-open-impl ((st rt/RtState) (args (list str))) -> (pair sym any) (!ffi !try)
+    (progn
+      (pq-cpu-only! st)
+      (pq-arity args 1 "PARQUET_OPEN")
+      (rt/ok-val (pq-open-guarded! st (pq-absolute-path (car args))))))
+
+  ;; The readers of a session with one id removed.
+  (def- pq-reader-drop ((rs (list PqReader)) (id i64) (acc (list PqReader))) -> (list PqReader)
+    (cond
+      ((null rs) (reverse acc))
+      ((fx= (pqreader-id (car rs)) id) (pq-reader-drop (cdr rs) id acc))
+      (t (pq-reader-drop (cdr rs) id (cons (car rs) acc)))))
+
+  ;; Close a reader the ledger actually holds. The entry leaves the ledger
+  ;; before the descriptor closes, so a second close is stale rather than a
+  ;; double close of a descriptor number the process may have recycled.
+  (def- pq-close-impl ((st rt/RtState) (args (list str))) -> (pair sym any) (!ffi !try)
+    (progn
+      (pq-cpu-only! st)
+      (pq-arity args 1 "PARQUET_CLOSE")
+      (let* ((id (pq-parse-int (car args) "reader id"))
+             (reader (pq-reader st id))
+             (sess (pq-session! st nil)))
+        (progn
+          (pq-session-put! st (make-pqsession (pqsession-next-id sess)
+                                              (pq-reader-drop (pqsession-readers sess) id (list))))
+          (pq-reader-release! reader)
+          (rt/ok-val 0)))))
+
+  ;; Release every reader a session still holds.
+  (def- pq-readers-release! ((rs (list PqReader))) -> i64 (!ffi !try)
+    (if (null rs)
+      0
+      (progn (pq-reader-release! (car rs)) (pq-readers-release! (cdr rs)))))
+
+  ;; Close every Parquet reader a state holds and free its ledger, so a
+  ;; session can end without leaking a descriptor, a budget cell or a
+  ;; cache. A state that never opened a file has no ledger and answers at
+  ;; once, and calling this twice is just as quiet. Tensors a read already
+  ;; returned stay live, since they belong to the caller. io.register calls
+  ;; this from io-teardown-all! beside the other file ledgers, so unified
+  ;; teardown closes Parquet descriptors too.
+  (def parquet-teardown! ((st rt/RtState)) -> (pair sym any) !ffi
+    (let* ((raw (rt/rtstate-raw st)) (h (ffi-read-i64-fx raw (pq-ledger-word))))
+      (if (fx= h 0)
+        (rt/ok-val 0)
+        (let ((sess (ffi-handle-get h)))
+          (progn
+            (ffi-write-i64 raw (pq-ledger-word) 0)
+            (ffi-handle-free h)
+            (if (pqsession-p sess) (pq-readers-release! (pqsession-readers sess)) 0)
+            (rt/ok-val 0))))))
+
+  ;; The dtype word the live client expects. Boolean leaves have no
+  ;; columnar projection, and a column marked unsupported has no honest
+  ;; kind at all, so the schema says so and plans refuse both.
+  (def- pq-client-kind ((col PqCol)) -> str
+    (cond
+      ((pqcol-unsupported col) "unsupported")
+      ((fx= (pqcol-ptype col) 1) "i32")
+      ((fx= (pqcol-ptype col) 2) "i64")
+      ((fx= (pqcol-ptype col) 4) "f32")
+      ((fx= (pqcol-ptype col) 5) "f64")
+      ((fx= (pqcol-ptype col) 6) "bytes")
+      (t "unsupported")))
+
+  ;; Describe columns as client triples, names in hex so nothing needs quoting.
+  (def- pq-schema-words ((cs (list PqCol)) (acc (list str))) -> (list str)
+    (if (null cs)
+      (reverse acc)
+      (pq-schema-words (cdr cs)
+                       (cons "0" (cons (pq-client-kind (car cs))
+                                       (cons (pq-hex-out (pqcol-name (car cs)) 0 (list)) acc))))))
+
+  ;; Answer PARQUET_SCHEMA from the metadata cached at open.
+  (def- pq-schema-impl ((st rt/RtState) (args (list str))) -> (pair sym any) (!ffi !try)
+    (progn
+      (pq-cpu-only! st)
+      (pq-arity args 1 "PARQUET_SCHEMA")
+      (let ((reader (pq-reader-arg st args)))
+        (rt/ok-val (pq-join (append (list (str (pm/file-count (pqreader-file reader)))
+                                          (str (length (pqreader-cols reader))))
+                                    (pq-schema-words (pqreader-cols reader) (list)))
+                            " ")))))
+
+  ;; Describe groups as reply words, with the index a read would name.
+  (def- pq-group-words ((reader PqReader) (i i64) (acc (list str))) -> (list str)
+    (if (fx= i (len (pm/file-groups (pqreader-file reader))))
+      (reverse acc)
+      (let ((g (at (pm/file-groups (pqreader-file reader)) i)))
+        (pq-group-words reader (fx+ i 1)
+                        (cons (bytes-concat (list (str i) ":rows=" (str (pm/group-count g))
+                                                  ",bytes=" (str (pm/group-raw-size g))))
+                              acc)))))
+
+  ;; Answer PARQUET_ROW_GROUPS from the metadata cached at open.
+  (def- pq-row-groups-impl ((st rt/RtState) (args (list str))) -> (pair sym any) (!ffi !try)
+    (progn
+      (pq-cpu-only! st)
+      (pq-arity args 1 "PARQUET_ROW_GROUPS")
+      (let ((reader (pq-reader-arg st args)))
+        (rt/ok-val (pq-join (append (list (cat "groups="
+                                               (str (len (pm/file-groups (pqreader-file reader))))))
+                                    (pq-group-words reader 0 (list)))
+                            " ")))))
+
+  ;; Find a column by exact name, returning -1 when the name is absent.
+  (def- pq-col-by-name ((cs (list PqCol)) (name str) (i i64)) -> i64
+    (cond
+      ((null cs) -1)
+      ((equal (pqcol-name (car cs)) name) i)
+      (t (pq-col-by-name (cdr cs) name (fx+ i 1)))))
+
+  ;; Resolve a column argument, preferring names over numeric indices.
+  (def- pq-col-arg ((reader PqReader) (s str)) -> i64
+    (let ((named (pq-col-by-name (pqreader-cols reader) s 0)))
+      (if (fx>= named 0)
+        named
+        (let ((i (pq-parse-int s "column")))
+          (if (and (fx>= i 0) (fx< i (length (pqreader-cols reader))))
+            i
+            (pq-bad "ERR_INVALID_ARG" (cat "unknown column: " s)))))))
+
+  ;; Shape one column result: a bare handle, or CSR handles as a list.
+  (def- pq-col-result ((col PqCol) (hs (list i64))) -> any
+    (if (fx= (pqcol-ptype col) 6) hs (car hs)))
+
+  ;; Answer PARQUET_READ_COL for one group or the whole file.
+  (def- pq-read-col-impl ((st rt/RtState) (args (list str))) -> (pair sym any) (!ffi !try)
+    (progn
+      (pq-cpu-only! st)
+      (if (or (fx< (length args) 2) (fx> (length args) 3))
+      (pq-bad "ERR_INVALID_ARG" "PARQUET_READ_COL takes a reader, a column and an optional group")
+      (let* ((reader (pq-reader-arg st args))
+             (ci (pq-col-arg reader (pq-arg args 1 "column")))
+             (group (if (fx= (length args) 3)
+                      (pq-parse-int (pq-arg args 2 "row group") "row group")
+                      -1)))
+        (progn
+          (pq-check-size! reader)
+          (pq-budget-reset! reader)
+          (rt/ok-val (pq-col-result (pq-nth (pqreader-cols reader) ci)
+                                    (pq-read-col! st reader ci group))))))))
+  ;; ------------------------------------------------------------------
+  ;; Client projections and batches, then the older named-column batch.
+  ;;
+  ;; A client batch decodes each projected column of one row group once,
+  ;; however many projections name it, and transforms the decoded tensors
+  ;; into the dense matrix and the handle triples the client wraps. The
+  ;; decoded columns count against the output budget beside the real
+  ;; outputs; that is stricter than the contract's letter and it keeps one
+  ;; ceiling honest for everything a batch holds at once.
+  ;; ------------------------------------------------------------------
+
+  ;; Parse an unsigned decimal exactly, for seeds and f64 bit patterns that
+  ;; legitimately run past the fixnum range.
+  (def- pq-uint-loop ((s str) (i i64) (acc int) (what str)) -> int
+    (if (fx= i (len s))
+      acc
+      (let ((c (byte s i)))
+        (if (or (fx< c 48) (fx> c 57))
+          (pq-bad "ERR_INVALID_ARG" (cat "invalid unsigned integer for " what))
+          (pq-uint-loop s (fx+ i 1) (+ (* acc 10) (fx- c 48)) what)))))
+
+  ;; One exact u64 token, empty and oversized forms included.
+  (def- pq-parse-u64 ((s str) (what str)) -> int
+    (if (or (fx= (len s) 0) (fx> (len s) 20))
+      (pq-bad "ERR_INVALID_ARG" (cat "invalid unsigned integer for " what))
+      (let ((v (pq-uint-loop s 0 0 what)))
+        (if (> v 18446744073709551615)
+          (pq-bad "ERR_INVALID_ARG" (cat "unsigned integer past 64 bits for " what))
+          v))))
+
+  ;; Split an exact u64 into the (low32 . high32) pair ml.featprep uses.
+  (def- pq-u64-pair ((v int)) -> any
+    (cons (mod v 4294967296) (/ v 4294967296)))
+
+  ;; Fill the eight prep parameters from their IEEE-754 bit patterns. The
+  ;; client sends bits rather than decimals, so nothing rounds on the way.
+  (def- pq-params-loop ((parts (list str)) (i i64) (out !f64-vec)) -> !f64-vec
+    (if (fx= i 8)
+      out
+      (pq-params-loop parts (fx+ i 1)
+                      (f64-vec-set out i (bits->f64 (pq-parse-u64 (pq-nth parts i) "prep parameter"))))))
+
+  ;; A validated prep parameter vector, checked by ml.featprep itself.
+  (def- pq-params ((parts (list str))) -> any
+    (let* (((out !f64-vec) (f64-vec-make 8 0.0))
+           (v (pq-params-loop parts 0 out)))
+      (if (fp/dense-params-valid-p v)
+        v
+        (pq-bad "ERR_INVALID_ARG" "invalid prep parameters"))))
+
+  ;; Whether a physical type is a numeric scalar a projection can widen.
+  (def- pq-numeric? ((ptype i64)) -> bool
+    (or (fx= ptype 1) (fx= ptype 2) (fx= ptype 4) (fx= ptype 5)))
+
+  ;; Parse one columnar-plan token against the schema. Compatibility mirrors
+  ;; columnar-plan in lib/ml/train_mods/parquet.aln, because a server that
+  ;; accepts more than its client can plan is a second protocol nobody asked
+  ;; for: raw, dense and prep take numeric scalars, ids and mod take signed
+  ;; integers, and the hashes take signed integers or bytes.
+  (def- pq-proj ((reader PqReader) (token str)) -> PqProj
+    (let ((parts (pq-split token 44)))
+      (if (fx< (length parts) 2)
+        (pq-bad "ERR_INVALID_ARG" (cat "invalid columnar projection: " token))
+        (let* ((ci (pq-parse-int (car parts) "projection column"))
+               (mode (pq-nth parts 1))
+               (n (length parts)))
+          (if (or (fx< ci 0) (fx>= ci (length (pqreader-cols reader))))
+            (pq-bad "ERR_INVALID_ARG" "projection column is out of range")
+            (let* ((col (pq-nth (pqreader-cols reader) ci))
+                   (ptype (pqcol-ptype col))
+                  (int? (or (fx= ptype 1) (fx= ptype 2))))
+              (cond
+                ((fx= ptype 0)
+                 (pq-unsupported "a boolean column has no client projection"))
+                ((pqcol-unsupported col)
+                 (pq-unsupported "a projection names a column this runtime does not read"))
+                ((and (or (equal mode "raw") (equal mode "dense")) (fx= n 2) (pq-numeric? ptype))
+                 (make-pqproj ci mode 0 (list) (list)))
+                ((and (equal mode "ids") (fx= n 2) int?)
+                 (make-pqproj ci mode 0 (list) (list)))
+                ((and (equal mode "mod") (fx= n 3) int?)
+                 (let ((buckets (pq-parse-int (pq-nth parts 2) "mod buckets")))
+                   (if (fx> buckets 0)
+                     (make-pqproj ci mode buckets (list) (list))
+                     (pq-bad "ERR_INVALID_ARG" "mod buckets must be positive"))))
+                ((and (equal mode "prep") (fx= n 10) (pq-numeric? ptype))
+                 (make-pqproj ci mode 0 (list) (pq-params (cdr (cdr parts)))))
+                ((and (or (equal mode "murmur32") (equal mode "murmur128") (equal mode "xxh64"))
+                      (fx= n 4) (or int? (fx= ptype 6)))
+                 (let* ((seed (pq-u64-pair (pq-parse-u64 (pq-nth parts 2) "hash seed")))
+                        (buckets (pq-parse-int (pq-nth parts 3) "hash buckets")))
+                   (if (and (fx> buckets 0) (fp/hash-seed-valid-p (sym mode) seed))
+                     (make-pqproj ci mode buckets seed (list))
+                     (pq-bad "ERR_INVALID_ARG" "invalid hash seed or bucket count"))))
+                (t (pq-bad "ERR_INVALID_ARG" (cat "invalid columnar projection: " token))))))))))
+
+  ;; Parse every projection token before a page is read or a tensor exists.
+  (def- pq-projs ((reader PqReader) (tokens (list str)) (acc (list PqProj))) -> (list PqProj)
+    (if (null tokens)
+      (reverse acc)
+      (pq-projs reader (cdr tokens) (cons (pq-proj reader (car tokens)) acc))))
+
+  ;; How many dense matrix columns the projections pack together.
+  (def- pq-dense-width ((ps (list PqProj)) (acc i64)) -> i64
+    (cond
+      ((null ps) acc)
+      ((or (equal (pqproj-mode (car ps)) "dense") (equal (pqproj-mode (car ps)) "prep"))
+       (pq-dense-width (cdr ps) (fx+ acc 1)))
+      (t (pq-dense-width (cdr ps) acc))))
+
+  ;; One signed integer cell, exact either way, because i64 values run past
+  ;; the fixnum range and ids, modulo and hashing all need the real value.
+  (def- pq-int-at ((ptr i64) (ptype i64) (i i64)) -> int (!ffi !try)
+    (if (fx= ptype 1) (ffi-read-i32 ptr (pq-mul i 4)) (ffi-read-i64 ptr (pq-mul i 8))))
+
+  ;; One numeric cell as f64, widening floats by their stored bits.
+  (def- pq-num-at ((ptr i64) (ptype i64) (i i64)) -> f64 (!ffi !try)
+    (cond
+      ((fx= ptype 4) (f32-bits->f64 (ffi-read-u32 ptr (pq-mul i 4))))
+      ((fx= ptype 5) (ffi-read-f64 ptr (pq-mul i 8)))
+      (t (f64 (pq-int-at ptr ptype i)))))
+
+  ;; A finite f64 past the f32 range is bad data, not an infinity the caller
+  ;; asked for; stored infinities and NaNs still pass through dense as-is.
+
+  ;; One dense value, with the prep transform checked on its way out. The
+  ;; parameters themselves are all finite and still divide a modest input
+  ;; into an infinity, which the C reader refused as bad data; returning
+  ;; that infinity with a success status would poison a training batch
+  ;; quietly. A finite dense value past the f32 range is bad data too,
+  ;; while stored infinities and NaNs still pass through dense as-is.
+  (def- pq-dense-value ((proj PqProj) (x f64)) -> f64
+    (cond
+      ((equal (pqproj-mode proj) "prep")
+       (let ((y (fp/dense-transform-ref x (pqproj-params proj))))
+         (if (and (f64= y y) (f64< y 1.8e308) (f64> y -1.8e308))
+           y
+           (pq-invalid "feature preparation produced a non-finite value"))))
+      ((and (f64= x x) (f64< x 1.8e308) (f64> x -1.8e308)
+            (or (f64> x 3.4028234663852886e38) (f64< x -3.4028234663852886e38)))
+       (pq-invalid "dense value is outside the f32 range"))
+      (t x)))
+  ;; Write one projection into its dense matrix column, row-major.
+  (def- pq-dense-rows! ((src i64) (ptype i64) (proj PqProj) (out i64) (stride i64) (j i64) (i i64) (n i64))
+    -> i64 (!ffi !try)
+    (if (fx= i n)
+      0
+      (progn
+        (ffi-write-f32 out (pq-mul (fx+ (pq-mul i stride) j) 4)
+                       (pq-dense-value proj (pq-num-at src ptype i)))
+        (pq-dense-rows! src ptype proj out stride j (fx+ i 1) n))))
+
+  ;; One CSR value from a decoded scalar or bytes column. Signed modulo
+  ;; lands in [0, buckets), ids keep their sign, and hashes run over the
+  ;; eight little-endian bytes of the widened id or the raw record bytes,
+  ;; through the same pure reference the client's FeatPrep uses. Pointers
+  ;; arrive resolved, because a tensor-table scan per row would be silly.
+  (def- pq-csr-value ((proj PqProj) (ptype i64) (main i64) (bytes i64) (i i64)) -> int (!ffi !try)
+    (let ((mode (pqproj-mode proj)))
+      (if (fx= ptype 6)
+        (let* ((a (ffi-read-i64-fx main (pq-mul i 8)))
+               (b (ffi-read-i64-fx main (pq-mul (fx+ i 1) 8)))
+               (record (if (fx= a b) "" (ffi-read-str (ffi-ptr-add bytes a) (fx- b a)))))
+          (fp/hash-bucket-ref (fp/hash-bytes-ref (sym mode) record (pqproj-seed proj))
+                              (pqproj-buckets proj)))
+        (let ((x (pq-int-at main ptype i)))
+          (cond
+            ((equal mode "ids") x)
+            ((equal mode "mod")
+             (let ((r (mod x (pqproj-buckets proj))))
+               (if (< r 0) (+ r (pqproj-buckets proj)) r)))
+            (t (fp/hash-bucket-ref (fp/hash-bytes-ref (sym mode) (bytes-u64 x) (pqproj-seed proj))
+                                   (pqproj-buckets proj))))))))
+
+  ;; Fill one-id-per-row CSR values and offsets together. Flat schemas have
+  ;; no lists, so every row contributes exactly one value.
+  (def- pq-csr-rows! ((proj PqProj) (ptype i64) (main i64) (bytes i64)
+                      (vals i64) (offs i64) (i i64) (n i64)) -> i64 (!ffi !try)
+    (progn
+      (ffi-write-i64 offs (pq-mul i 8) i)
+      (if (fx= i n)
+        0
+        (progn
+          (ffi-write-i64 vals (pq-mul i 8) (pq-csr-value proj ptype main bytes i))
+          (pq-csr-rows! proj ptype main bytes vals offs (fx+ i 1) n)))))
+
+  ;; Emit one non-dense projection as ((output handles) . triple words),
+  ;; freeing its own first tensor again if the second allocation fails.
+  (def- pq-emit! ((st rt/RtState) (reader PqReader) (proj PqProj) (ptype i64) (hs (list i64)) (n i64))
+    -> any (!ffi !try)
+    (if (equal (pqproj-mode proj) "raw")
+      (let* ((slot (pq-alloc! st reader (pq-dtype ptype) n))
+             (src (pq-slot st (car hs) "column tensor")))
+        (progn
+          (rt/rt-memcpy (rt/tensorslot-host-ptr slot) (rt/tensorslot-host-ptr src)
+                        (pq-mul n (pq-width ptype)))
+          (cons (list (rt/tensorslot-handle slot))
+                (bytes-concat (list (str (rt/tensorslot-handle slot)) " " (str n) " 0")))))
+      (let* ((vals (pq-alloc! st reader (rt/DT-I64) n))
+             (r (pq-try (let ((offs (pq-alloc! st reader (rt/DT-I64) (fx+ n 1))))
+                            (progn
+                              (pq-csr-rows! proj ptype
+                                            (rt/tensorslot-host-ptr (pq-slot st (car hs) "column tensor"))
+                                            (if (fx= ptype 6)
+                                              (rt/tensorslot-host-ptr
+                                                (pq-slot st (car (cdr hs)) "bytes tensor"))
+                                              0)
+                                            (rt/tensorslot-host-ptr vals)
+                                            (rt/tensorslot-host-ptr offs) 0 n)
+                              (rt/tensorslot-handle offs))))))
+        (if (eq (vec-ref r 0) 'err)
+          (progn
+            (rt/rt-tensor-free! st (rt/tensorslot-handle vals))
+            (error (vec-ref r 1)))
+          (cons (list (rt/tensorslot-handle vals) (vec-ref r 1))
+                (bytes-concat (list (str (rt/tensorslot-handle vals)) " " (str n) " "
+                                    (str (vec-ref r 1)))))))))
+
+  ;; The decoded handles cached for one column, or nil.
+  (def- pq-cache-find ((cache any) (ci i64)) -> any
+    (cond
+      ((null cache) (list))
+      ((fx= (car (car cache)) ci) (cdr (car cache)))
+      (t (pq-cache-find (cdr cache) ci))))
+
+  ;; Free every handle in a list of entries whose car holds the handles.
+  (def- pq-free-entries! ((st rt/RtState) (xs any)) -> i64 (!ffi !try)
+    (if (null xs)
+      0
+      (progn
+        (pq-free-handles! st (car (car xs)))
+        (pq-free-entries! st (cdr xs)))))
+
+  ;; Free every decoded column the cache holds.
+  (def- pq-free-cache! ((st rt/RtState) (cache any)) -> i64 (!ffi !try)
+    (if (null cache)
+      0
+      (progn
+        (pq-free-handles! st (cdr (car cache)))
+        (pq-free-cache! st (cdr cache)))))
+
+  ;; Run one projection, decoding its column first when nobody has. A column
+  ;; decoded for a projection that then fails goes back with the failure, so
+  ;; the batch loop only ever owns what its own lists name. The result is
+  ;; (cache dense-index entry), with entry nil for dense modes.
+  (def- pq-client-one! ((st rt/RtState) (reader PqReader) (seg PqSeg) (n i64) (proj PqProj)
+                        (dense i64) (width i64) (j i64) (cache any)) -> any (!ffi !try)
+    (let* ((ci (pqproj-ci proj))
+           (ptype (pqcol-ptype (pq-nth (pqreader-cols reader) ci)))
+           (cached (pq-cache-find cache ci))
+           (hs (if (null cached) (pq-read-segs! st reader ci (list seg)) cached))
+           (cache1 (if (null cached) (cons (cons ci hs) cache) cache))
+           (r (pq-try (if (or (equal (pqproj-mode proj) "dense") (equal (pqproj-mode proj) "prep"))
+                    (progn
+                      (pq-dense-rows! (rt/tensorslot-host-ptr (pq-slot st (car hs) "column tensor"))
+                                      ptype proj dense width j 0 n)
+                      (list cache1 (fx+ j 1) (list)))
+                    (list cache1 j (pq-emit! st reader proj ptype hs n))))))
+      (if (eq (vec-ref r 0) 'err)
+        (progn
+          (if (null cached) (pq-free-handles! st hs) 0)
+          (error (vec-ref r 1)))
+        (vec-ref r 1))))
+
+  ;; Run projections in plan order. Any failure frees the decoded columns,
+  ;; every finished output and the dense matrix before it propagates, which
+  ;; is what leaves a failed batch holding exactly zero tensor slots.
+  (def- pq-client-loop! ((st rt/RtState) (reader PqReader) (seg PqSeg) (n i64) (projs (list PqProj))
+                         (dense-h i64) (dense i64) (width i64) (j i64) (cache any) (outs any))
+    -> any (!ffi !try)
+    (if (null projs)
+      (progn (pq-free-cache! st cache) (reverse outs))
+      (let ((r (pq-try (pq-client-one! st reader seg n (car projs) dense width j cache))))
+        (if (eq (vec-ref r 0) 'err)
+          (progn
+            (pq-free-cache! st cache)
+            (pq-free-entries! st outs)
+            (if (fx> dense-h 0) (rt/rt-tensor-free! st dense-h) 0)
+            (error (vec-ref r 1)))
+          (let ((step (vec-ref r 1)))
+            (pq-client-loop! st reader seg n (cdr projs) dense-h dense width (car (cdr step))
+                             (car step)
+                             (if (null (car (cdr (cdr step)))) outs (cons (car (cdr (cdr step))) outs))))))))
+
+  ;; Join output triples after the batch header, in projection order.
+  (def- pq-triples ((outs any) (acc (list str))) -> (list str)
+    (if (null outs) (reverse acc) (pq-triples (cdr outs) (cons (cdr (car outs)) acc))))
+
+  ;; Answer a client batch: one row group, at most 65,536 rows, the exact
+  ;; header and triples parse-batch in parquet_rt.aln validates, and
+  ;; "0 0 0" when the cursor is already at the end.
+  (def- pq-client-batch! ((st rt/RtState) (reader PqReader) (row i64) (want i64) (tokens (list str)))
+    -> (pair sym any) (!ffi !try)
+    (let ((rows (pm/file-count (pqreader-file reader))))
+      (if (or (fx< row 0) (fx> row rows) (fx<= want 0) (fx> want (PQ-WANT-MAX))
+              (fx= (length tokens) 0) (fx> (length tokens) (PQ-COLS-MAX)))
+        (pq-bad "ERR_INVALID_ARG" "invalid columnar batch range or projection count")
+        (let ((projs (pq-projs reader tokens (list))))
+          (progn
+            (pq-check-size! reader)
+            (if (fx= row rows)
+              (rt/ok-val "0 0 0")
+              (let* ((at (pq-group-at reader 0 0 row))
+                     (g (car at))
+                     (ws (fx- row (cdr at)))
+                     (n (pq-min (PQ-BATCH-ROWS) (pq-min want (fx- (pq-group-rows-at reader g) ws))))
+                     (width (pq-dense-width projs 0)))
+                (progn
+                  (pq-budget-reset! reader)
+                  (let* ((dense (if (fx= width 0)
+                                    (list)
+                                    (pq-alloc! st reader (rt/DT-F32) (pq-mul n width))))
+                         (dense-h (if (null dense) 0 (rt/tensorslot-handle dense)))
+                         (outs (pq-client-loop! st reader (make-pqseg g ws (fx+ ws n)) n projs dense-h
+                                                (if (null dense) 0 (rt/tensorslot-host-ptr dense))
+                                                width 0 (list) (list))))
+                    (rt/ok-val (pq-join (append (list (bytes-concat (list (str n) " " (str dense-h) " "
+                                                                          (str width))))
+                                                (pq-triples outs (list)))
+                                        " ")))))))))))
+
+  ;; Read one older batch column, catching failures so earlier outputs can go back.
+  (def- pq-batch-col! ((st rt/RtState) (reader PqReader) (ci i64) (segs (list PqSeg))) -> any (!ffi !try)
+    (let ((r (pq-try (cons (pq-nth (pqreader-cols reader) ci)
+                             (pq-read-segs! st reader ci segs)))))
+      (if (eq (vec-ref r 0) 'err) (cons 'pq-err (vec-ref r 1)) (vec-ref r 1))))
+
+  ;; Free every older batch output gathered so far, in whatever shape it took.
+  (def- pq-free-outputs! ((st rt/RtState) (outs any)) -> i64 (!ffi !try)
+    (if (null outs)
+      0
+      (progn
+        (pq-free-handles! st (cdr (car outs)))
+        (pq-free-outputs! st (cdr outs)))))
+
+  ;; Read older batch columns left to right, unwinding outputs on any failure.
+  (def- pq-batch-cols! ((st rt/RtState) (reader PqReader) (cis (list i64)) (segs (list PqSeg)) (acc any))
+    -> any (!ffi !try)
+    (if (null cis)
+      (reverse acc)
+      (let ((out (pq-batch-col! st reader (car cis) segs)))
+        (if (eq (car out) 'pq-err)
+          (progn
+            (pq-free-outputs! st acc)
+            (error (cdr out)))
+          (pq-batch-cols! st reader (cdr cis) segs (cons out acc))))))
+
+  ;; Resolve named batch columns, or enumerate the schema when none were.
+  (def- pq-batch-indices ((reader PqReader) (names (list str)) (acc (list i64))) -> (list i64)
+    (if (null names)
+      (reverse acc)
+      (pq-batch-indices reader (cdr names) (cons (pq-col-arg reader (car names)) acc))))
+
+  ;; Every column index in schema order, for batches that name none.
+  (def- pq-all-indices ((i i64) (n i64) (acc (list i64))) -> (list i64)
+    (if (fx= i n) (reverse acc) (pq-all-indices (fx+ i 1) n (cons i acc))))
+
+  ;; Shape batch outputs after the row count the batch actually returned.
+  (def- pq-batch-result ((outs any) (acc any)) -> any
+    (if (null outs)
+      (reverse acc)
+      (pq-batch-result (cdr outs)
+                       (cons (pq-col-result (car (car outs)) (cdr (car outs))) acc))))
+
+  ;; Whether any token carries a projection comma. Column names may
+  ;; themselves hold commas (only NUL and over-long names are refused), so a
+  ;; comma alone never decides the dialect; the caller checks exact column
+  ;; names first, and only a comma token that names no column is a
+  ;; client projection.
+  (def- pq-projection-tokens? ((tokens (list str))) -> bool
+    (cond
+      ((null tokens) nil)
+      ((fx>= (bytes-find-byte (car tokens) 0 44) 0) t)
+      (t (pq-projection-tokens? (cdr tokens)))))
+
+  ;; Whether every token names a column exactly, so the older named batch
+  ;; keeps its say over a token like "0,raw" when the schema really holds a
+  ;; column with that name. A token that matches no name falls through to
+  ;; the client projection dialect when it carries a comma.
+  (def- pq-all-names? ((reader PqReader) (tokens (list str))) -> bool
+    (cond
+      ((null tokens) t)
+      ((fx< (pq-col-by-name (pqreader-cols reader) (car tokens) 0) 0) nil)
+      (t (pq-all-names? reader (cdr tokens)))))
+
+  ;; Whether one token parses as a client projection, without surfacing
+  ;; the refusal as an error. A token is ambiguous exactly when it is both
+  ;; an existing column name and a valid projection, so the caller can
+  ;; refuse it instead of silently picking one dialect.
+  (def- pq-proj-valid? ((reader PqReader) (token str)) -> bool (!ffi !try)
+    (eq (vec-ref (pq-try (pq-proj reader token)) 0) 'ok))
+
+  ;; Whether any token is both a column name and a valid projection.
+  (def- pq-ambiguous? ((reader PqReader) (tokens (list str))) -> bool (!ffi !try)
+    (cond
+      ((null tokens) nil)
+      ((and (fx>= (pq-col-by-name (pqreader-cols reader) (car tokens) 0) 0)
+            (pq-proj-valid? reader (car tokens))) t)
+      (t (pq-ambiguous? reader (cdr tokens)))))
+
+  ;; Answer PARQUET_READ_BATCH in whichever dialect the tokens speak. A
+  ;; token list that names columns exactly is the older named batch, even
+  ;; when every name happens to hold a comma. Anything else with a comma
+  ;; is a client projection, and anything without one names columns. A
+  ;; token that is both an existing column name and a valid projection is
+  ;; refused as ambiguous before either dialect can claim it.
+  (def- pq-read-batch-impl ((st rt/RtState) (args (list str))) -> (pair sym any) (!ffi !try)
+    (progn
+      (pq-cpu-only! st)
+      (if (fx< (length args) 3)
+      (pq-bad "ERR_INVALID_ARG" "PARQUET_READ_BATCH takes a reader, a start, a count and optional columns")
+      (let* ((reader (pq-reader-arg st args))
+             (rows (pm/file-count (pqreader-file reader)))
+             (start (pq-parse-int (pq-arg args 1 "start row") "start row"))
+             (count (pq-parse-int (pq-arg args 2 "row count") "row count"))
+             (tokens (cdr (cdr (cdr args)))))
+        (cond
+          ((pq-ambiguous? reader tokens)
+           (pq-bad "ERR_INVALID_ARG" "ambiguous batch token names both a column and a projection"))
+          ((and (not (null tokens)) (pq-all-names? reader tokens))
+           (if (or (fx< start 0) (fx> start rows) (fx< count 0))
+             (pq-bad "ERR_INVALID_ARG" "batch window is outside the file")
+             (let* ((n (pq-min count (fx- rows start)))
+                    (cis (pq-batch-indices reader tokens (list))))
+               (progn
+                 (pq-check-size! reader)
+                 (pq-budget-reset! reader)
+                 (rt/ok-val (cons n (pq-batch-result
+                                      (pq-batch-cols! st reader cis
+                                                      (pq-window-segs reader 0 0 start
+                                                                      (fx+ start n) (list))
+                                                      (list))
+                                      (list))))))))
+          ((pq-projection-tokens? tokens)
+           (pq-client-batch! st reader start count tokens))
+          ((or (fx< start 0) (fx> start rows) (fx< count 0))
+           (pq-bad "ERR_INVALID_ARG" "batch window is outside the file"))
+          (t
+           (let* ((n (pq-min count (fx- rows start)))
+                  (cis (if (null tokens)
+                         (pq-all-indices 0 (length (pqreader-cols reader)) (list))
+                         (pq-batch-indices reader tokens (list)))))
+             (progn
+               (pq-check-size! reader)
+               (pq-budget-reset! reader)
+               (rt/ok-val (cons n (pq-batch-result
+                                    (pq-batch-cols! st reader cis
+                                                    (pq-window-segs reader 0 0 start
+                                                                    (fx+ start n) (list))
+                                                    (list))
+                                    (list))))))))))))
+
+  ;; ------------------------------------------------------------------
+  ;; Writing through the path guard.
+  ;;
+  ;; The destination is checked before a byte gets encoded, then the guard
+  ;; stages an exclusive temporary in the confined parent and publishes it
+  ;; through that pinned descriptor. Chunks stream onto the staged file as
+  ;; they're encoded and the footer follows them, so the 64 MiB string
+  ;; ceiling no longer decides which files the 256 MiB contract admits.
+  ;; Nothing here names the staged file or reopens a path string either, so
+  ;; the parent-swap race a rename-by-name publish would leave open stays
+  ;; closed, and the guard rechecks the destination at staging and
+  ;; publication in case it changed while we encoded.
+  ;; ------------------------------------------------------------------
+
+  ;; Reader decode cost of one column across every group, as a whole
+  ;; column read would spend it together with the footer against one
+  ;; 256 MiB decode budget. A batch reads at most 65,536 rows, so its
+  ;; cost never beats a whole column, and a file whose largest column
+  ;; plus footer fits always reads back column by column.
+  (def- pq-column-cost ((gs any) (ci i64) (acc i64)) -> i64
+    (if (null gs)
+      acc
+      (pq-column-cost (cdr gs) ci
+                      (fx+ acc (pqwchunk-cost (pq-nth (cdr (car gs)) ci))))))
+
+  ;; The largest whole column cost in the file, for the writer check.
+  (def- pq-max-column-cost ((gs any) (n i64) (ci i64) (best i64)) -> i64
+    (if (fx= ci n)
+      best
+      (pq-max-column-cost gs n (fx+ ci 1)
+                          (pq-max (pq-column-cost gs ci 0) best))))
+
+  ;; Stream one file onto a staged descriptor: magic, chunks, footer, its
+  ;; length and the magic again. The row-group ceiling is the reader's,
+  ;; checked before a byte moves, because a writer that emits files its
+  ;; own reader refuses has just moved the failure somewhere worse. The
+  ;; largest single column cost plus the footer is counted against the
+  ;; reader's per operation decode budget, so a successfully written file
+  ;; always reads back column by column even when all columns together
+  ;; would exceed it.
+  (def- pq-stream-file! ((fd i64) (ins (list PqIn)) (rows i64) (per i64) (codec i64) (dict? bool)) -> i64 (!ffi !try)
+    (progn
+      (pq-write-str! fd "PAR1")
+      (let* ((written (pq-wgroups! fd ins 0 rows per codec dict? 4 (list)))
+             (meta (pq-meta-out ins rows (car written) codec))
+             (total (fx+ (cdr written) (fx+ (len meta) 8))))
+        (cond
+          ((fx> total (PQ-OUTPUT-MAX))
+           (pq-bad "ERR_INVALID_ARG" "Parquet file would exceed 256 MiB"))
+          ((fx> (fx+ (pq-max-column-cost (car written) (length ins) 0 0) (len meta)) (PQ-DECODE-MAX))
+           (pq-bad "ERR_INVALID_ARG" "write would exceed reader decode limits; choose a smaller row group"))
+          ((or (fx> (len meta) (PQ-PAGE-MAX))
+               (match (tc/decode-prefix meta 0 (len meta) (PQ-FOOTER-NODES))
+                 ((r/Err _e) t)
+                 (_ nil)))
+           (pq-bad "ERR_INVALID_ARG" "write would exceed reader footer limits; choose fewer row groups or columns"))
+          (t
+           (progn
+             (pq-write-str! fd meta)
+             (pq-write-str! fd (cat (bytes-u32 (len meta)) "PAR1"))
+             total))))))
+
+  ;; Encode and publish one write, with the destination already checked.
+  ;; The guard discards the temporary on any failure, and publication
+  ;; always consumes the stage, so no outcome leaves staging files or
+  ;; descriptors behind.
+  (def- pq-write-path! ((st rt/RtState) (args (list str)) (path str)) -> i64 (!ffi !try)
+    (let* ((per-arg (pq-parse-int (pq-arg args 1 "rows per group") "rows per group"))
+           (codec (cond
+                    ((equal (pq-arg args 2 "codec") "uncompressed") 0)
+                    ((equal (pq-arg args 2 "codec") "snappy") 1)
+                    (t (pq-bad "ERR_INVALID_ARG" "codec must be uncompressed or snappy"))))
+           (dict? (cond
+                    ((equal (pq-arg args 3 "encoding") "plain") nil)
+                    ((equal (pq-arg args 3 "encoding") "dict") t)
+                    (t (pq-bad "ERR_INVALID_ARG" "encoding must be plain or dict"))))
+           (ins (pq-inputs st (cdr (cdr (cdr (cdr args)))) (list) (list)))
+           (rows (pq-rows-check ins (pq-input-rows (car ins))))
+           (per (if (fx= per-arg 0) 1048576 per-arg)))
+      (cond
+        ((or (fx> (length ins) (PQ-COLS-MAX)) (fx< per 1) (fx> per 8388608) (fx> rows 268435456))
+         (pq-bad "ERR_INVALID_ARG" "too many columns, rows, or rows per group"))
+        ((fx> (fx/ (fx+ rows (fx- per 1)) per) (PQ-GROUPS-MAX))
+         (pq-bad "ERR_INVALID_ARG"
+                 "write would exceed 65,536 row groups; choose a larger row group"))
+        (t
+         (let* ((temp (pq-guard-ok (pg/path-guard-open-write-tmp path)))
+                (r (pq-try (pq-stream-file! (pg/pathtemp-fd temp) ins rows per codec dict?))))
+           (if (eq (vec-ref r 0) 'err)
+             (progn (pg/path-discard-temp! temp) (error (vec-ref r 1)))
+             (progn (pq-guard-ok (pg/path-guard-publish-tmp! temp)) (vec-ref r 1))))))))
+  ;; Answer PARQUET_WRITE, checking the destination through the guard
+  ;; before a byte gets encoded.
+  (def- pq-write-impl ((st rt/RtState) (args (list str))) -> (pair sym any) (!ffi !try)
+    (progn
+      (pq-cpu-only! st)
+      (if (fx< (length args) 5)
+      (pq-bad "ERR_INVALID_ARG" "PARQUET_WRITE takes a path, rows per group, a codec, an encoding and columns")
+      (let ((path (pq-absolute-path (car args))))
+        (progn
+          (pq-guard-ok (pg/path-guard-check-write path))
+          (rt/ok-val (pq-write-path! st args path)))))))
+
+  ;; ------------------------------------------------------------------
+  ;; Public handlers in Frozen Contract v1 shape, plus direct dispatch.
+  ;; ------------------------------------------------------------------
+
+  ;; PARQUET_OPEN handler, with the file read inside the error boundary.
+  (def parquet-verb-open ((st rt/RtState) (args (list str))) -> (pair sym any) (!ffi !fs-ro !try)
+    (pq-try-result (pq-try (pq-open-impl st args))))
+
+  ;; PARQUET_CLOSE handler.
+  (def parquet-verb-close ((st rt/RtState) (args (list str))) -> (pair sym any) (!ffi !try)
+    (pq-try-result (pq-try (pq-close-impl st args))))
+
+  ;; PARQUET_SCHEMA handler.
+  (def parquet-verb-schema ((st rt/RtState) (args (list str))) -> (pair sym any) (!ffi !try)
+    (pq-try-result (pq-try (pq-schema-impl st args))))
+
+  ;; PARQUET_ROW_GROUPS handler.
+  (def parquet-verb-row-groups ((st rt/RtState) (args (list str))) -> (pair sym any) (!ffi !try)
+    (pq-try-result (pq-try (pq-row-groups-impl st args))))
+
+  ;; PARQUET_READ_COL handler.
+  (def parquet-verb-read-col ((st rt/RtState) (args (list str))) -> (pair sym any) (!ffi !try)
+    (pq-try-result (pq-try (pq-read-col-impl st args))))
+
+  ;; PARQUET_READ_BATCH handler.
+  (def parquet-verb-read-batch ((st rt/RtState) (args (list str))) -> (pair sym any) (!ffi !try)
+    (pq-try-result (pq-try (pq-read-batch-impl st args))))
+
+  ;; PARQUET_WRITE handler, with the file write inside the error boundary.
+  (def parquet-verb-write ((st rt/RtState) (args (list str))) -> (pair sym any) (!ffi !fs !try)
+    (pq-try-result (pq-try (pq-write-impl st args))))
+
+  ;; The seven verb names registration installs, for callers that check first.
+  (def parquet-verb-names () -> (list str)
+    (list "PARQUET_OPEN" "PARQUET_CLOSE" "PARQUET_SCHEMA" "PARQUET_ROW_GROUPS"
+          "PARQUET_READ_COL" "PARQUET_READ_BATCH" "PARQUET_WRITE"))
+
+  ;; Dispatch by name directly, which needs no dynamic call at all.
+  (def parquet-dispatch! ((st rt/RtState) (verb str) (args (list str))) -> (pair sym any) (!ffi !fs !try)
+    (cond
+      ((equal verb "PARQUET_OPEN") (parquet-verb-open st args))
+      ((equal verb "PARQUET_CLOSE") (parquet-verb-close st args))
+      ((equal verb "PARQUET_SCHEMA") (parquet-verb-schema st args))
+      ((equal verb "PARQUET_ROW_GROUPS") (parquet-verb-row-groups st args))
+      ((equal verb "PARQUET_READ_COL") (parquet-verb-read-col st args))
+      ((equal verb "PARQUET_READ_BATCH") (parquet-verb-read-batch st args))
+      ((equal verb "PARQUET_WRITE") (parquet-verb-write st args))
+      (t (rt/err-val "ERR_UNKNOWN_VERB" verb))))
+
+  ;; Install the seven exact verbs without taking ownership of the caller's
+  ;; registry. A macro, so only a program that registers verbs stores the
+  ;; effectful handlers and needs !dyn. Direct calls from io.static_dispatch
+  ;; link with code that calls untyped closures.
+  (defmacro register-parquet-verbs! (reg)
+    `(let* ((r1# (rt/verb-register! ,reg "PARQUET_OPEN" parquet-verb-open))
+            (r2# (rt/verb-register! r1# "PARQUET_CLOSE" parquet-verb-close))
+            (r3# (rt/verb-register! r2# "PARQUET_SCHEMA" parquet-verb-schema))
+            (r4# (rt/verb-register! r3# "PARQUET_ROW_GROUPS" parquet-verb-row-groups))
+            (r5# (rt/verb-register! r4# "PARQUET_READ_COL" parquet-verb-read-col))
+            (r6# (rt/verb-register! r5# "PARQUET_READ_BATCH" parquet-verb-read-batch)))
+       (rt/verb-register! r6# "PARQUET_WRITE" parquet-verb-write))))

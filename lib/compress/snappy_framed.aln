@@ -5,9 +5,11 @@
   (import data.columnar_wire :as w)
 
   ;; Chunk range encoder (source, start, end, output offset), frame range decoder (source, start, end, most
-  ;; output bytes), and one wave's results in stream order.
-  (type Enc (fn (str i64 i64 i64) (r/Result str str)))
-  (type Dec (fn (str i64 i64 i64) (r/Result str str)))
+  ;; output bytes), and one wave's results in stream order. Both callbacks are declared pure, because they are:
+  ;; without that claim the parallel workers make untracked dynamic calls, and the compiler then refuses to
+  ;; compose Snappy with any program that registers an effectful handler or traps an error.
+  (type Enc (fn (str i64 i64 i64) (r/Result str str) ()))
+  (type Dec (fn (str i64 i64 i64) (r/Result str str) ()))
   (type Parts (vec (r/Result str str)))
 
   ;; Masks a CRC-32C as (((crc >> 15) | (crc << 17)) + 0xA282EAD8) & 0xFFFFFFFF.
