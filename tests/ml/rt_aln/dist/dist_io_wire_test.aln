@@ -394,7 +394,26 @@
     (same "eight shape dimensions" (d/arg-shape "1x2x3x4x5x6x7x8") (cons 'ok (list 1 2 3 4 5 6 7 8)))
     (same "shape tokens" (list (d/arg-shape "s") (d/arg-shape "2x3") (d/arg-shape "2x") (d/arg-shape ""))
       (list (cons 'ok nil) (cons 'ok (list 2 3)) nil nil))
-    (same "escapes" (list (d/arg-str "a%23b") (d/arg-str "a%2") (d/arg-str "%00") (d/arg-str "%zz")) (list "a#b" nil nil nil))))
+    (same "escapes" (list (d/arg-str "a%23b") (d/arg-str "a%2") (d/arg-str "%00") (d/arg-str "%zz")) (list "a#b" nil nil nil))
+    (same "a u64 token of 63 characters, and one of 64"
+      (list (d/arg-u64 (cat (fill 62 48) "1")) (d/arg-u64 (cat (fill 63 48) "1"))) (list 1 nil))
+    (check "a leaf name of 255 bytes, and one of 256"
+      (let ((past (w/path-plan (fill 256 97) "" nil t)))
+        (and (w/ok-p (w/path-plan (fill 255 97) "" nil t))
+          (not (w/ok-p past)) (equal (d/rterr-code (cdr past)) "ERR_INVALID_ARG"))))
+    (check "a path of 4095 bytes, and one of 4096"
+      (let ((past (w/path-plan (cat "/" (fill 4093 97) "/x") "" nil t)))
+        (and (w/ok-p (w/path-plan (cat "/" (fill 4092 97) "/x") "" nil t))
+          (not (w/ok-p past)) (equal (d/rterr-code (cdr past)) "ERR_INVALID_ARG"))))
+    (check "a session directory with a ten digit uid, and one with eleven"
+      (and (w/path-deny-dir "alien-ml-1234567890-x" 'other nil)
+        (not (w/path-deny-dir "alien-ml-12345678901-x" 'other nil))))
+    (same "a ring frame that fills its lane, and one a byte past it"
+      (list (w/ring-tail 262144 262280) (w/ring-tail 262145 262281)) (list 128 -1))
+    (check "a frame of 256 tensors, and one of 257"
+      (let ((past (w/mlb1-table (cat "MLB1" (bytes-u32 257)) 8232)))
+        (and (equal (w/mlb1-table (cat "MLB1" (bytes-u32 256)) 8200) (cons 'ok 8200))
+          (not (w/ok-p past)) (equal (d/rterr-code (cdr past)) "ERR_PARSE"))))))
 
 ;; Rounding, special values and the finite test at the edges of each format.
 (def- numerics ()

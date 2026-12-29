@@ -589,10 +589,32 @@
       (check "b poison bad word" (= (s/poisoned) (s/step-rc poison-bad)))
       (check "b poison bad tokens" (= (s/poisoned) (s/step-rc poison-bad2))))))
 
+;; Limits the earlier cases do not reach, each with its neighbour.
+(def- limit-checks () -> i64 !io
+  (count-checks
+    (check "a two-shot slot of 1 GiB, and one a byte past it"
+      (and (p/plan-twoshot 1 1 -1 16 4 1073741824 1 1)
+        (null (p/plan-twoshot 1 1 -1 16 4 1073741825 1 1))))
+    (check "host blocks just below and at 8192 bytes"
+      (and (= 1 (p/plan-blocks 1 8191)) (= 2 (p/plan-blocks 1 8192))))
+    (check "two-shot blocks just below and at 32768 bytes"
+      (and (= 1 (p/plan-ts-blocks 32767 0)) (= 2 (p/plan-ts-blocks 32768 0))))
+    (check "two-shot takes three ranks, and refuses two"
+      (and (p/plan-twoshot 1 1 1048576 24576 3 16384 1 16384)
+        (null (p/plan-twoshot 1 1 1048576 24576 2 16384 1 16384))))
+    (check "a timeout of one millisecond, and an unset one"
+      (and (= 1001000000 (p/plan-tmo-ns 1 5000)) (= 6000000000 (p/plan-tmo-ns 0 5000))))
+    (check "the one-shot group id at the top of i32, and one past it"
+      (and (equal (w/wire-config "DIST_ONESHOT" (vec "2147483647" "1")) (vec 'dist_oneshot (vec 2147483647 1)))
+        (null (w/wire-config "DIST_ONESHOT" (vec "2147483648" "1")))))
+    (check "the two-shot override stops one byte past the limit"
+      (and (= 1048577 (p/plan-req-two 65536 1 1 3 1 1048577 0 0))
+        (= 1048577 (p/plan-req-two 65536 1 1 3 1 1048578 0 0))))))
+
 ;; Standalone discovery and direct ELF builds share the same check entry.
 (def xa-cli-main () !io
   (let ((n (count-checks (parse-checks) (mm-checks) (cfg-checks) (two-checks)
              (blocks-checks) (eligible-checks) (wire-checks) (engine-checks)
              (token-checks) (mask-checks) (unsigned-checks) (coherence-checks)
-             (wire-engine-checks) (boundary-checks))))
+             (wire-engine-checks) (boundary-checks) (limit-checks))))
     (print (cat "[PASS] dist_oneshot_plan_wire: " (str n) " checks"))))
