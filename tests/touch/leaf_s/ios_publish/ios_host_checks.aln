@@ -47,12 +47,27 @@
       (vec "am_ios_host" "wide event" "71" "(mod ev0 256)" "(mod ev0 512)")
       (vec "am_ios_host" "wide length" "72" "(ptr-put-i64! f 107 (call-leaf as-u16 n))" "(ptr-put-i64! f 107 n)")
       (vec "am_ios_host" "wide scale" "73" "(kb i32) (sc i32)" "(kb i32) (sc i64)")
+      (vec "am_ios_host" "remove and destroy slots" "80"
+           "((= k 4) (set! slot (field-get Ops remove_child o)))\n        ((= k 5) (set! slot (field-get Ops destroy_view o)))"
+           "((= k 4) (set! slot (field-get Ops destroy_view o)))\n        ((= k 5) (set! slot (field-get Ops remove_child o)))")
+      (vec "am_ios_host" "unset slot" "80" "(field-get Ops unset_prop o)" "(field-get Ops set_prop_i32 o)")
+      (vec "am_ios_host" "narrow depth" "81" "(bit-and a1 255)" "a1")
+      (vec "am_ios_host" "narrow prop" "81" "(field-get Ops set_prop_i32 o)) (set! a1 (bit-and a1 65535))" "(field-get Ops set_prop_i32 o)) (set! a1 a1)")
+      (vec "am_ios_host" "narrow string prop" "81" "(field-get Ops set_prop_str o)) (set! a1 (bit-and a1 65535))" "(field-get Ops set_prop_str o)) (set! a1 a1)")
+      (vec "am_ios_host" "narrow string length" "81" "(set! a3 (bit-and a3 65535))" "(set! a3 a3)")
+      (vec "am_ios_host" "narrow unset prop" "81" "(field-get Ops unset_prop o)) (set! a1 (bit-and a1 65535))" "(field-get Ops unset_prop o)) (set! a1 a1)")
       (vec "am_ios_host_dev" "replayed tape" "59" "(tape-replay app x b" "(tape-replay app b b")
       (vec "am_ios_host_dev" "reload by diff" "58" "(app-reload-diff app b" "(app-reload app b")
       (vec "am_ios_host_dev" "authentication" "58" "(app-reload-auth app x b" "(app-reload-auth app b b")
       (vec "am_ios_host_dev" "live flags" "53" "(app-reload-live app b n vp vn fl" "(app-reload-live app b n vp vn 0")
       (vec "am_ios_host_dev" "failed checkpoint" "54" "(if (!= rc 0) (tape-init tape))" "")
       (vec "am_ios_host_dev" "tape stop" "66" "(ptr-put-u32! w 90 0)" "")))
+
+  ;; Compile host source `text` with its engine import renamed, so the driver can script one run of requests and
+  ;; hand every other run to the real leaf. Mutants of the host go through here too, or the scripted checks would
+  ;; never see them.
+  (def- cases-host ((root str) (stem str) (text str)) -> str (!fs !exec)
+    (host-variant root stem (s/replace-all text "\"am_ios_s_run\"" "\"touch_host_cases_run\"")))
 
   ;; Link the case driver to `hosts` and run it.
   (def- run-cases ((cc str) (exe str) (objs (list str)) (hosts (list str))) -> (list any) !exec
@@ -64,7 +79,8 @@
       (let* ((m (car xs)) (dev (equal (at m 0) "am_ios_host_dev")) (stem (sh/path-join wd (cat "ios_host_mut_" (str i))))
              (text (read-file (sh/path-join root (cat "ext/touch/ios/" (at m 0) ".als")))) (old (at m 3)) (a (s/index-of text old))
              (once (and (>= a 0) (= a (s/last-index-of text old))))
-             (obj (if once (host-variant root stem (s/replace-all text old (at m 4))) ""))
+             (changed (s/replace-all text old (at m 4)))
+             (obj (if once (if dev (host-variant root stem changed) (cases-host root stem changed)) ""))
              (r (if once (run-cases cc stem objs (if dev (list (car hosts) obj) (list obj (cadr hosts)))) (list 0 "" "no single site")))
              (ok (and (equal (str (at r 0)) (at m 2)) (s/starts-with (at r 2) (cat "IOS LEAF FAIL " (at m 2) " ")))))
         (if ok (print (cat "[OK] test_ios_leaf_s host mutant killed: " (at m 1) " (IOS LEAF FAIL " (at m 2) ")"))
@@ -80,7 +96,9 @@
                (co (sh/exec-cmd (list (sh/path-join root "build/alien") "--no-macro-cache" "--target" target "--lib-dir" (sh/path-join root "lib")
                                       "--strict-types" "--caps" "ffi,io" "-O2"
                                       "--file" (sh/path-join root "tests/touch/leaf_s/ios_publish/ios_host_cases.aln") "--out-obj" drv) ""))
-               (objs (list drv (sh/path-join wd (cat "am_ios_leaf_s_" target ".o")))) (hosts (host-objs root wd t))
+               (objs (list drv (sh/path-join wd (cat "am_ios_leaf_s_" target ".o")))) (built (host-objs root wd t))
+               (hosts (list (cases-host root (sh/path-join wd "ios_host_cases_host")
+                              (read-file (sh/path-join root "ext/touch/ios/am_ios_host.als"))) (cadr built)))
                (r (if (= (at co 0) 0) (run-cases cc exe objs hosts) (list (at co 0) (at co 1) (at co 2))))
                (v (if (or (null vg) (not (= (at r 0) 0))) r
                     (run-raw (vgs/valgrind-argv vg wd (list "--error-exitcode=99" "--leak-check=full" "-q" exe))))))
