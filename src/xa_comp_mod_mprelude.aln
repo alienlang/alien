@@ -1335,7 +1335,7 @@
          (hasm (xa-mod-has-forms-p uforms))
          (other-mods (if (and hasm (not (null outer-mods))) (xa-xao-other-mod-metas uforms outer-mods nil) nil))
          (seed-mods (if (null other-mods) nil (xa-mod-ifm-mods other-mods nil)))
-         (mres (if hasm (xa-expand-modules-with-mods-ext uforms outer-types seed-mods nil nil) (cons uforms nil)))
+         (mres (if hasm (xa-expand-modules-with-mods-ext (xa-mod-xao-public uforms other-mods) outer-types seed-mods nil nil) (cons uforms nil)))
          (umforms (car mres))
          (top-unqual (cdr mres))
          (imp-names (if (null top-unqual) nil (xa-avl-keys-stk (list top-unqual) nil)))

@@ -102,7 +102,7 @@
            (bm (if (fx> (len ent) 5) (at ent 5) 0))
            (is-exp (or (has mexp raw) (has mexp "*") (has mexp ":all"))))
       (xal-t18c-mod-bor cur-mod mexp (cdr mdefs)
-        (if (and (fx= (at ent 0) 1) is-exp (fx> bm 0)) (put bmap (cat cur-mod "/" raw) bm) bmap)))))
+        (if (and is-exp (fx> bm 0)) (put bmap (cat cur-mod "/" raw) bm) bmap)))))
 
 ;; Two definers of one COMDAT symbol must publish the same borrow mask for its function `fn`.
 (def xal-t18c-comdat-bor-agree-p ((fn str) (a vec) (b vec)) -> bool

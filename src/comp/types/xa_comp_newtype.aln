@@ -295,7 +295,7 @@
 ;; A unit's `(forms . privmap)` for the XAO compile paths (`.xme` privacy restored first), newtypes desugared.
 (def xa-nt-unit (forms0 xme-p)
   (let ((u (if xme-p (xa-mod-xao-privmeta forms0) (cons forms0 nil))))
-    (cons (xa-nt-desugar-forms (car u)) (cdr u))))
+    (cons (xa-mod-xao-public (xa-nt-desugar-forms (car u)) nil) (cdr u))))
 
 ;; Raises message 9 for a newtype declaration reached in expression position.
 (def- xa-nt-nested-err ()
