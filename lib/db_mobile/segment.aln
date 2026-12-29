@@ -27,7 +27,7 @@
     SegErr SegBadLength SegBadMagic SegBadVersion SegBadCrc SegBadHeader SegBadDurability SegBadCounts
     SegBadPadding SegBadStruct SegBadSeg SegBadLog SegNoGenesis SegActiveLogMissing SegDupEntry SegNoValidSlot
     SegSlotConflict SegPayloadTooLarge seg-err-msg seg-err-code
-    durability-valid-p seg-filename-valid-p log-filename-valid-p
+    durability-valid-p struct-id-valid-p seg-filename-valid-p log-filename-valid-p
     admn-structurally-valid-p admn-slot-header admn-encode admn-decode admn-decode-at admn-decode-prefix admn-select
     adms-v2-block-count adms-v2-file-len adms-v2-extra-bytes adms-envelope-version-ext
     compute-feat-flags seg-vers-update-for-segs
@@ -339,6 +339,10 @@
           (res/Ok (make-slotheader gen (at slot 16) (at slot 17) (read-u60 slot 20)))
           (res/Err err)))))
 
+  ;; A manifest structure ID is a nonzero unsigned 32-bit integer.
+  (def struct-id-valid-p ((id i64)) -> bool
+    (and (fx>= id 1) (fx<= id 4294967295)))
+
   ;; Validate local structure entries for encoding or decoding (unique positive IDs, def-version >= 1, kind 1..3).
   (def check-structs ((xs (list StructEntry)) (seen (!map i64 bool))) -> (? SegErr)
     (if (null xs)
@@ -348,7 +352,7 @@
              (dv (structentry-def-version e))
              (k (structentry-kind e)))
         (cond
-          ((or (fx< id 1) (fx> id 4294967295) (fx< dv 1) (fx> dv 4294967295) (fx< k 1) (fx> k 3)) (SegBadStruct))
+          ((or (not (struct-id-valid-p id)) (fx< dv 1) (fx> dv 4294967295) (fx< k 1) (fx> k 3)) (SegBadStruct))
           ((has seen id) (SegDupEntry))
           (t (check-structs (cdr xs) (put seen id t)))))))
 
