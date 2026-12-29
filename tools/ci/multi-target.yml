@@ -1770,6 +1770,11 @@ jobs:
               echo "::group::make test-os-hal"
               if ! make test-os-hal; then FAILED+=("test-os-hal"); fi
               echo "::endgroup::"
+              # The ML targets of this shard build the runtime one step at a time. This line does it first with four jobs. It is a
+              # make of its own, because `make -j4 test-...` would hand its job slots to every make inside the suites.
+              echo "::group::make ml-runtime"
+              if ! make -j4 ml-runtime; then FAILED+=("ml-runtime"); fi
+              echo "::endgroup::"
               echo "::group::make test-ml-cpu (cpu_b)"
               if ! make test-ml-cpu ML_TEST_JOBS=2 ML_TEST_SUITE=cpu_b ML_TEST_TAIL=0; then FAILED+=("test-ml-cpu-b"); fi
               echo "::endgroup::"
@@ -1864,6 +1869,9 @@ jobs:
               echo "::group::make test-os-unified-a64"
               if ! make test-os-unified-a64; then FAILED+=("test-os-unified-a64"); fi
               echo "::endgroup::"
+              echo "::group::make ml-runtime"
+              if ! make -j4 ml-runtime; then FAILED+=("ml-runtime"); fi
+              echo "::endgroup::"
               echo "::group::make test-ml-cpu (cpu_e + tail)"
               if ! make test-ml-cpu ML_TEST_JOBS=2 ML_TEST_SUITE=cpu_e ML_TEST_TAIL=1; then FAILED+=("test-ml-cpu-e"); fi
               echo "::endgroup::"
@@ -1875,6 +1883,9 @@ jobs:
               echo "::group::make test-pgo"
               if ! make test-pgo; then FAILED+=("test-pgo"); fi
               echo "::endgroup::"
+              echo "::group::make ml-runtime"
+              if ! make -j4 ml-runtime; then FAILED+=("ml-runtime"); fi
+              echo "::endgroup::"
               echo "::group::make test-ml-cpu (cpu_d)"
               if ! make test-ml-cpu ML_TEST_JOBS=2 ML_TEST_SUITE=cpu_d ML_TEST_TAIL=0; then FAILED+=("test-ml-cpu-d"); fi
               echo "::endgroup::"
@@ -1885,6 +1896,9 @@ jobs:
             10)
               echo "::group::make test-ml-mobile"
               if ! make test-ml-mobile MLM_TEST_JOBS=4; then FAILED+=("test-ml-mobile"); fi
+              echo "::endgroup::"
+              echo "::group::make ml-runtime"
+              if ! make -j4 ml-runtime; then FAILED+=("ml-runtime"); fi
               echo "::endgroup::"
               echo "::group::make test-ml-cpu (cpu_a)"
               if ! make test-ml-cpu ML_TEST_JOBS=2 ML_TEST_SUITE=cpu_a ML_TEST_TAIL=0; then FAILED+=("test-ml-cpu-a"); fi
@@ -1957,6 +1971,9 @@ jobs:
               echo "::endgroup::"
               echo "::group::make test-game"
               if ! make test-game; then FAILED+=("test-game"); fi
+              echo "::endgroup::"
+              echo "::group::make ml-runtime"
+              if ! make -j4 ml-runtime; then FAILED+=("ml-runtime"); fi
               echo "::endgroup::"
               echo "::group::make test-ml-cpu (cpu_c)"
               if ! make test-ml-cpu ML_TEST_JOBS=2 ML_TEST_SUITE=cpu_c ML_TEST_TAIL=0; then FAILED+=("test-ml-cpu-c"); fi
