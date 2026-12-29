@@ -1,0 +1,61 @@
+;;; tests/ml/w31_pure_drivers/c_prototypes.aln
+;;; Compares the extern-c declarations of an Alien driver with the C functions that it calls. A linker does not look at types, so a
+;;; C function with a new parameter would otherwise read whatever the driver left in the register.
+;;; Usage: alien-run --lib-dir lib --lib-dir tests/ml/w31_pure_drivers tests/ml/w31_pure_drivers/c_prototypes.aln <image> <driver>
+;;;        <C type> <prefix> <C prefix>
+;;; The image has the DWARF 4 of the unit that defines the functions and the C type. Function prefixNAME of the driver is
+;;; C-prefixNAME there. The output is the number of declarations, and one that differs or has no C function is an error.
+
+(import str :as s)
+(import dwarf_reader :as d)
+
+;; FFI type that carries the C type at i. A C integer or enumeration below 32 bits travels as 32 bits, and a float, whose bits an
+;; f32 would convert, as the low half of an f64.
+(def- ffi-type ((u d/Unit) (i i64)) -> str
+  (let* ((j (d/bare u i)) (e (if (fx= j 0) nil (d/die-at u j))) (tag (if (null e) 0 (d/die-tag e))) (size (if (null e) 0 (d/num e 11))))
+    (cond ((null e) "void")
+          ((fx= tag 15) "c-ptr")
+          ((fx= tag 4) (if (fx= (d/ref e 73) 0) "u32" (ffi-type u (d/ref e 73))))
+          ((not (fx= tag 36)) (error (cat "C type with DWARF tag " (str tag))))
+          (t (case (d/num e 62)
+               ((2) "bool")
+               ((4) "f64")
+               ((5 6) (if (equal size 8) "i64" "i32"))
+               ((7 8) (if (equal size 8) "u64" "u32"))
+               (else (error "C type of an unknown encoding")))))))
+
+;; FFI types of the parameters among the entries from i on.
+(def- parameters ((u d/Unit) (i i64)) -> (list str)
+  (let ((e (d/die-at u i)))
+    (cond ((fx= (d/die-tag e) 0) nil)
+          ((fx= (d/die-tag e) 5) (cons (ffi-type u (d/ref e 73)) (parameters u (d/past-kids u e))))
+          (t (parameters u (d/past-kids u e))))))
+
+;; Parameters and result of C function name, among the entries from i on.
+(def- prototype ((u d/Unit) (i i64) (name str)) -> (list str)
+  (let ((e (d/die-at u i)))
+    (cond ((fx= (d/die-tag e) 0) (error (cat "no C function " name)))
+          ((and (fx= (d/die-tag e) 46) (d/with? e 3) (equal (d/die-name u e) name))
+           (append (if (d/die-kids e) (parameters u (d/die-next e)) nil) (list (ffi-type u (d/ref e 73)))))
+          (t (prototype u (d/past-kids u e) name)))))
+
+;; Parameters and result of an extern-c form (extern-c f "symbol" ((name type) ...) -> type).
+(def- declared ((params (list any)) (result any)) -> (list str)
+  (if (null params) (list (str result)) (cons (str (cadr (car params))) (declared (cdr params) result))))
+
+;; Counts the declarations in forms whose symbol starts with prefix, and compares each with its C function.
+(def- compare ((u d/Unit) (forms (list any)) (prefix str) (c-prefix str)) -> i64
+  (if (null forms) 0
+    (let* ((f (car forms)) (rest (compare u (cdr forms) prefix c-prefix)) (sym (if (and (pairp f) (eq (car f) 'extern-c)) (str (nth 2 f)) "")))
+      (if (not (s/starts-with sym prefix)) rest
+        (let* ((name (cat c-prefix (sub sym (len prefix) (len sym)))) (got (declared (nth 3 f) (nth 5 f)))
+               (want (prototype u (d/die-next (d/die-at u (fx+ (d/unit-base u) 11))) name)))
+          (if (equal got want) (fx+ rest 1)
+            (error (cat name " has the parameters and result " (string-join want " ") ", but the driver declares " (string-join got " ")))))))))
+
+(def xa-cli-main () -> i64 (!io !fs-ro)
+  (let* ((av (cdr (sys-argv))) (root (d/root-type (d/dwarf-new (d/load-image (nth 0 av))) (nth 2 av)))
+         (n (if (null root) (error (cat "no C type " (nth 2 av))) (compare (car root) (parse-lisp (read-file (nth 1 av))) (nth 3 av) (nth 4 av)))))
+    (if (fx= n 0) (error (cat "no declaration starts with " (nth 3 av))) nil)
+    (print (str n))
+    0))

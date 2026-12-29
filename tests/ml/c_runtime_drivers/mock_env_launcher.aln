@@ -1,0 +1,46 @@
+;;; tests/ml/gpu/mock_env_launcher.aln -- Runs another program in its place with a changed environment and no shell.
+;;;
+;;; m6_cuda_cert_test.aln gives the runtime client a copy of this program as its daemon. The file next to that copy, with ".env"
+;;; after its name, says what to do. Its first line is the program. Each later line is "+NAME=VALUE" to set a variable or "-NAME"
+;;; to remove one. The program gets the arguments of this one, and its own path as argument zero.
+
+(import str :as s)
+
+(extern-c c-setenv "setenv" ((name c-str) (value c-str) (overwrite i32)) -> i32)
+(extern-c c-unsetenv "unsetenv" ((name c-str)) -> i32)
+(extern-c c-execv "execv" ((path c-str) (argv c-ptr)) -> i32)
+(extern-c c-malloc "malloc" ((n u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
+
+;; Applies the lines that change the environment.
+(def- change-env! ((lines (list str))) -> bool !ffi
+  (or (null lines)
+      (let* ((line (car lines)) (n (len line)) (eq-at (string-find line "=" 0)))
+        (if (fx= 0 (cond ((s/starts-with line "-") (c-unsetenv (sub line 1 n)))
+                         ((and (s/starts-with line "+") (fx> eq-at 1)) (c-setenv (sub line 1 eq-at) (sub line (fx+ eq-at 1) n) 1))
+                         (t -1)))
+          (change-env! (cdr lines))
+          (error (cat "launcher: bad environment line: " line))))))
+
+;; Copies args to C strings and stores their addresses at argv from entry i on, with a null after the last.
+(def- store-args! ((argv int) (i i64) (args (list str))) -> int !ffi
+  (if (null args) (progn (ffi-write-ptr argv (fx* 8 i) 0) argv)
+    (let* ((n (len (car args))) (p (c-malloc (fx+ n 1))))
+      (if (= p 0) (error "launcher: out of memory") nil)
+      (ffi-write-bytes p n (car args))
+      (ffi-write-u8 p n 0)
+      (ffi-write-ptr argv (fx* 8 i) p)
+      (store-args! argv (fx+ i 1) (cdr args)))))
+
+;; Frees n arguments and argv.
+(def- free-args! ((argv int) (n i64)) -> i64 !ffi
+  (if (fx= n 0) (progn (c-free argv) 0) (progn (c-free (ffi-read-ptr argv (fx* 8 (fx- n 1)))) (free-args! argv (fx- n 1)))))
+
+;; Returns 127, like a shell, when the program cannot run.
+(def main () -> i64 (!io !fs-ro !ffi)
+  (let* ((av (sys-argv)) (lines (s/split-lines (s/rstrip-nl (read-file (cat (car av) ".env"))))) (n (len av)))
+    (change-env! (cdr lines))
+    (let ((argv (store-args! (c-malloc (fx* 8 (fx+ n 1))) 0 (cons (car lines) (cdr av)))))
+      (c-execv (car lines) argv)
+      (free-args! argv n)
+      127)))

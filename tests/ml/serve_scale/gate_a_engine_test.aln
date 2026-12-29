@@ -15,6 +15,7 @@
 (import result_io :as rio)
 (import sh :as sh)
 (import str :as s)
+(import ml.cabi_harness :as ch)
 
 (def- require ((ok bool) (label str)) -> bool
   (if ok t (error (cat "gate_a_engine_test: " label))))
@@ -233,42 +234,47 @@
         (check-faults dir (cdr xs)))))
 
 ;; ---- Layout, loading and the driver ----
-;; The layout the program claims, against offsetof on the real header.
-(def- check-layout ((dir str)) -> bool (!fs !exec)
-  (write-file (cat dir "/layout.c")
-              (cat "#include <stdio.h>\n#include <stddef.h>\n#include \"alien_serve_cuda.h\"\n"
-                   "#define P(s,f) printf(\"%zu \",offsetof(s,f))\n"
-                   "int main(){printf(\"%zu %zu %zu %zu %zu \",sizeof(AsModelInfo),sizeof(AsStepDesc),"
-                   "sizeof(AsStepResult),sizeof(AsTpConfig),sizeof(AsTpInfo));\n"
-                   "P(AsModelInfo,arch);P(AsModelInfo,quant_mode);P(AsModelInfo,num_hidden_layers);"
-                   "P(AsModelInfo,vocab_size);P(AsModelInfo,num_kv_blocks);P(AsModelInfo,kv_capacity_tokens);"
-                   "P(AsModelInfo,weight_bytes);P(AsModelInfo,kv_cache_bytes);P(AsModelInfo,load_time_ms);"
-                   "P(AsModelInfo,graph_capture_ms);\n"
-                   "P(AsStepDesc,slot);P(AsStepDesc,is_pure_decode);P(AsStepDesc,num_tokens);"
-                   "P(AsStepDesc,num_decode_rows);P(AsStepDesc,num_prefill_seqs);P(AsStepDesc,num_logits_rows);"
-                   "P(AsStepDesc,num_block_deltas);P(AsStepDesc,max_kv_len);P(AsStepDesc,token_ids);"
-                   "P(AsStepDesc,token_pos);P(AsStepDesc,token_seq_slot);P(AsStepDesc,token_prev_out);"
-                   "P(AsStepDesc,decode_seq_slot);P(AsStepDesc,decode_kv_len);P(AsStepDesc,prefill_seq_slot);"
-                   "P(AsStepDesc,prefill_tok_off);P(AsStepDesc,prefill_tok_len);P(AsStepDesc,prefill_kv_len);"
-                   "P(AsStepDesc,logits_tok_idx);P(AsStepDesc,sample_temp);P(AsStepDesc,sample_top_p);"
-                   "P(AsStepDesc,sample_top_k);P(AsStepDesc,sample_seed);P(AsStepDesc,sample_abs_pos);"
-                   "P(AsStepDesc,block_deltas);\n"
-                   "P(AsStepResult,num_outputs);P(AsStepResult,sampled_tokens);"
-                   "P(AsTpConfig,struct_size);P(AsTpConfig,device_ids);P(AsTpConfig,ar_cutoff_bytes);"
-                   "P(AsTpConfig,timeout_ms);P(AsTpInfo,tp_size);P(AsTpInfo,mb_overlap_enabled);"
-                   "P(AsTpInfo,p2p_all_pairs);P(AsTpInfo,poisoned);P(AsTpInfo,last_step_transport);"
-                   "P(AsTpInfo,last_step_schedule);P(AsTpInfo,total_gpu_mem_bytes);printf(\"\\n\");return 0;}\n"))
-  (run! (list "cc" "-Iext/ml/serve" (cat dir "/layout.c") "-o" (cat dir "/layout")) "compiling the layout check")
-  (let ((want (s/trim (at (run! (list (cat dir "/layout")) "the layout check") 1)))
-        (got (s/trim (at (run! (list (cat dir "/engine") "layout") "the program's layout") 1))))
+;; The C types and members that the program's layout command lists, in its order.
+(def- layout-names () -> (list str)
+  (append
+    (list "AsModelInfo" "AsStepDesc" "AsStepResult" "AsTpConfig" "AsTpInfo")
+    (members-of "AsModelInfo" (list "arch" "quant_mode" "num_hidden_layers" "vocab_size" "num_kv_blocks" "kv_capacity_tokens" "weight_bytes"
+                                    "kv_cache_bytes" "load_time_ms" "graph_capture_ms"))
+    (members-of "AsStepDesc" (list "slot" "is_pure_decode" "num_tokens" "num_decode_rows" "num_prefill_seqs" "num_logits_rows"
+                                   "num_block_deltas" "max_kv_len" "token_ids" "token_pos" "token_seq_slot" "token_prev_out"
+                                   "decode_seq_slot" "decode_kv_len" "prefill_seq_slot" "prefill_tok_off" "prefill_tok_len" "prefill_kv_len"
+                                   "logits_tok_idx" "sample_temp" "sample_top_p" "sample_top_k" "sample_seed" "sample_abs_pos" "block_deltas"))
+    (members-of "AsStepResult" (list "num_outputs" "sampled_tokens"))
+    (members-of "AsTpConfig" (list "struct_size" "device_ids" "ar_cutoff_bytes" "timeout_ms"))
+    (members-of "AsTpInfo" (list "tp_size" "mb_overlap_enabled" "p2p_all_pairs" "poisoned" "last_step_transport" "last_step_schedule"
+                                 "total_gpu_mem_bytes"))))
+;; "TYPE.MEMBER" for each member.
+(def- members-of ((type str) (members (list str))) -> (list str)
+  (if (null members) nil (cons (cat type "." (car members)) (members-of type (cdr members)))))
+;; c_layout.aln prints 16 times the offset of a member plus its width, and 16 times the size of a type.
+(def- without-widths ((numbers (list str))) -> (list str)
+  (if (null numbers) nil
+    (let ((n (or (s/parse-uint (car numbers)) (error (cat "gate_a_engine_test: layout number " (car numbers))))))
+      (cons (str (fx/ n 16)) (without-widths (cdr numbers))))))
+;; The layout the program claims, against the debug information of the real header.
+(def- check-layout ((dir str)) -> bool (!fs-ro !exec !try)
+  (let* ((readers "tests/ml/w31_pure_drivers")
+         (c (run! (append (list "build/alien-run" "--lib-dir" "lib" "--lib-dir" readers (cat readers "/c_layout.aln")
+                                (cat dir "/layout.so") (string-join (layout-names) ","))
+                          (ch/cc-command) (list "-Iext/ml/serve" "-include" "alien_serve_cuda.h" "-x" "c" "/dev/null")) "the layout of the header"))
+         (want (string-join (without-widths (s/split-ws (at c 1))) " "))
+         (got (s/trim (at (run! (list (cat dir "/engine") "layout") "the program's layout") 1))))
+    (require (fx= (len (s/split-ws got)) 53) (cat "the program's layout has a missing number: " got))
     (require (equal want got) (cat "C-ABI layout:\nheader " want "\nprogram " got))))
 ;; A preloaded copy of one function supplies nothing, and a library missing a symbol or
 ;; missing altogether fails at load rather than certifying something else.
-(def- check-loading ((dir str)) -> bool (!fs !exec)
-  (write-file (cat dir "/stub.c")
-              "int as_engine_verify_tp_parity(void*e,int a,int b,int*m,int*n){*m=0;*n=0;return 0;}\n")
-  (run! (list "cc" "-shared" "-fPIC" (cat dir "/stub.c") "-o" (cat dir "/stub.so")) "the preload stub")
-  (run! (list "cc" "-shared" "-fPIC" "-x" "c" "/dev/null" "-o" (cat dir "/empty.so")) "the empty library")
+(def- check-loading ((dir str)) -> bool (!fs !fs-ro !exec !try)
+  (run! (list "build/alien" "--target" (ch/host-target) "-O2" "--verify-ir" "--file" "tests/ml/serve_scale/gate_a_preload_stub.als"
+              "--out-obj" (cat dir "/stub.o")) "the preload stub")
+  (run! (append (ch/cc-command) (list "-shared" (cat dir "/stub.o") "-o" (cat dir "/stub.so"))) "linking the preload stub")
+  (require (holds-p (at (run! (list "nm" "-D" "--defined-only" (cat dir "/stub.so")) "the stub's symbols") 1)
+                    " T as_engine_verify_tp_parity\n") "the preload stub exports no verifier")
+  (run! (append (ch/cc-command) (list "-shared" "-fPIC" "-x" "c" "/dev/null" "-o" (cat dir "/empty.so"))) "the empty library")
   (let* ((smoke (case-of "smoke" (cases)))
          (pre (at (run-case dir smoke (list (cons "AS_GATE_FAULT" "parity-mismatch")
                                             (cons "LD_PRELOAD" (cat dir "/stub.so")))) 0)))
@@ -430,7 +436,7 @@
                    (cat "a standalone subtest:\n" (at r 1) (at r 2))))))))
 
 ;; Build the mock and both programs, then run everything.
-(def- check-program ((dir str)) -> bool (!io !fs !exec !try)
+(def- check-program ((dir str)) -> bool (!io !fs !fs-ro !exec !try)
   (each-model dir (list "Qwen3-8B" "Qwen3-32B" "Qwen3-32B-AWQ" "Llama-3.1-70B-Instruct-AWQ"))
   (sh/mkdir-p (cat dir "/patched"))
   (write-file (cat dir "/patched/config.json") "{\"rope_theta\": 1e-38}")
@@ -438,10 +444,10 @@
               "--file" "tests/ml/serve_scale/gate_a_engine_mock.aln"
               "--link-shared" (cat dir "/libalien_serve_cuda.so")
               "--link-lib" "m") "building the mock")
-  (run! (list "build/alien" "-O2" "--lib-dir" "lib" "--lib-dir" "bench/ml/serve"
+  (run! (list "build/alien" "-O2" "--lib-dir" "lib" "--lib-dir" "bench/ml/serve" "--target" (ch/host-target)
               "--file" "bench/ml/serve_scale/gate_a_engine.aln"
               "--out-obj" (cat dir "/engine.o")) "building the engine program")
-  (run! (list "cc" "-O2" (cat dir "/engine.o") "-ldl" "-lpthread" "-lm" "-o" (cat dir "/engine"))
+  (run! (append (ch/cc-command) (list "-O2" (cat dir "/engine.o") "-ldl" "-lpthread" "-lm" "-o" (cat dir "/engine")))
         "linking the engine program")
   (run! (list "build/alien" "--acr" "-O2" "--lib-dir" "lib" "--lib-dir" "bench/ml/serve"
               "--file" "bench/ml/serve_scale/gate_a_http_process.aln"
@@ -456,14 +462,12 @@
       (progn (sh/mkdir-p (cat dir "/models/" (car xs)))
              (write-file (cat dir "/models/" (car xs) "/config.json") "{\"rope_theta\": 1000000.0}")
              (each-model dir (cdr xs)))))
-;; True when cc can really link a program and a shared object here.
-(def- cc-works-p ((dir str)) -> bool (!fs !exec)
-  (progn
-    (write-file (cat dir "/probe.c") "int gate_probe(void){return 1;} int main(void){return 0;}\n")
-    (and (fx= (at (sh/exec-cmd (list "cc" "-shared" "-fPIC" (cat dir "/probe.c")
-                                     "-o" (cat dir "/probe.so")) "") 0) 0)
-         (fx= (at (sh/exec-cmd (list "cc" (cat dir "/probe.c") "-ldl" "-lpthread" "-lm"
-                                     "-o" (cat dir "/probe")) "") 0) 0))))
+;; True when cc can really link a program and a shared object here. The program is empty: its main is address 0.
+(def- cc-works-p ((dir str)) -> bool (!fs-ro !exec !try)
+  (let* ((cc (ch/cc-command))
+         (links (lambda ((flags (list str)) (out str)) -> bool
+                  (fx= (at (sh/exec-cmd (append cc (list "-fPIC" "-x" "c" "/dev/null" "-o" (cat dir out)) flags) "") 0) 0))))
+    (and (not (null cc)) (links (list "-shared") "/probe.so") (links (list "-Wl,--defsym=main=0" "-ldl" "-lpthread" "-lm") "/probe"))))
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((tmp (or (sh/mktemp-dir "as_gate_engine_test") (error "cannot create a test directory")))
          (r (rio/try-result

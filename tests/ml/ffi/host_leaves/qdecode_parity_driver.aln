@@ -1,0 +1,194 @@
+;;; tests/ml/ffi/host_leaves/qdecode_parity_driver.aln -- Runs the functions of ext/ml/rt_qdecode.h that a batch goes through.
+;;;
+;;; m18_w2b_qdecode_fs_test.aln links this driver with an object of the header. The checks are fp16 conversion against a reference
+;;; for every fp16 value and 20,000 random floats, packing and products in the scalar and the widest SIMD tier, which must agree
+;;; bit for bit, and signaling NaNs, which must be refused before the FPU sees them.
+;;;
+;;; Arguments: an image with the debug information of the header, and its macros as `cc -E -dM` lists them.
+
+(import c_macros :as m)
+(import dwarf_reader :as d)
+(import str :as s)
+(import w18_pure_drivers.driver_kit :as k)
+
+;; C passes a float in the low half of the register that holds a double. Declaring it f64 moves its bits without a conversion,
+;; which would quiet a signaling NaN. A uint16_t result has no defined bits above its own.
+(extern-c c-f16->f32 "hdr_f16_to_f32" ((h u32)) -> f64)
+(extern-c c-f32->f16 "hdr_f32_to_f16" ((x f64)) -> u32)
+(extern-c c-raw-bytes "hdr_raw_block_bytes" ((fmt u32)) -> i64)
+(extern-c c-panel-bytes "hdr_panel_block_bytes" ((fmt u32)) -> i64)
+(extern-c c-bias "hdr_weight_bias" ((fmt u32)) -> i32)
+(extern-c c-quantize "hdr_quantize_row_ref" ((fmt u32) (x c-ptr) (nb i64) (raw c-ptr)) -> bool)
+(extern-c c-pack-w "hdr_pack_w_range" ((fmt u32) (raw c-ptr) (n i64) (nb i64) (heads i64) (w c-ptr) (p0 i64) (p1 i64)) -> void)
+(extern-c c-pack-s "hdr_pack_s_range" ((fmt u32) (raw c-ptr) (n i64) (nb i64) (heads i64) (s c-ptr) (p0 i64) (p1 i64)) -> bool)
+(extern-c c-pack-ws "hdr_pack_ws_range"
+  ((fmt u32) (raw c-ptr) (n i64) (nb i64) (heads i64) (w c-ptr) (s c-ptr) (p0 i64) (p1 i64)) -> bool)
+(extern-c c-dequant "hdr_dequant_row" ((fmt u32) (w c-ptr) (s c-ptr) (nb i64) (row i64) (out c-ptr)) -> void)
+(extern-c c-quant-row "hdr_quant_row" ((x c-ptr) (nb i64) (bias i32) (q c-ptr) (d c-ptr) (corr c-ptr) (tier u32)) -> bool)
+(extern-c c-tile "hdr_tile"
+  ((tier u32) (fmt u32) (q c-ptr) (k i64) (d c-ptr) (corr c-ptr) (w c-ptr) (s c-ptr) (nb i64) (p i64) (mr i64) (out c-ptr)) -> void)
+(extern-c c-quant-worker "hdr_quant_worker" ((task c-ptr) (tid i32) (nt i32)) -> void)
+(extern-c c-gemm-worker "hdr_gemm_worker" ((task c-ptr) (tid i32) (nt i32)) -> void)
+(extern-c c-rne "qd_as_rne" ((bits i64)) -> i64)
+(extern-c c-dlopen "dlopen" ((path c-str) (flags i32)) -> c-ptr)
+(extern-c c-dlsym "dlsym" ((lib c-ptr) (name c-str)) -> c-ptr)
+
+;; What the C compiler makes of the header.
+(struct Header (types d/Dwarf) (macros (map str str)))
+
+;; An integer macro or an enumerator.
+(def- const ((h Header) (name str)) -> i64
+  (let ((v (m/macro-int (header-macros h) (lambda ((n str)) -> (? int) (d/const-of (header-types h) n)) name)))
+    (if (null v) (error (cat "rt_qdecode.h: no constant " name)) (k/signed32 v))))
+
+;; Value of the hexadecimal digits, for bit patterns.
+(defmacro hex (digits) (hex-value digits 0 0))
+(def- hex-value ((x str) (i i64) (acc i64)) -> i64
+  (if (fx>= i (len x)) acc
+    (let ((c (byte x i))) (hex-value x (fx+ i 1) (fx+ (fx* acc 16) (fx- c (if (fx< c 58) 48 87)))))))
+
+;; ---- fp16 ----
+
+;; Bits of the float that equals fp16 h.
+(def- ref-f16->f32 ((h i64)) -> i64
+  (let ((sign (fxshl (fxand h (hex "8000")) 16)) (e (fxand (fxshr h 10) 31)) (frac (fxand h (hex "3ff"))))
+    (fx+ sign
+      (cond
+        ((fx= e 0) (f64->f32-bits (f64/ (f64 frac) 16777216.0)))
+        ((fx= e 31) (fx+ (hex "7f800000") (fxshl frac 13)))
+        (t (fx+ (fxshl (fx+ e 112) 23) (fxshl frac 13)))))))
+
+;; x rounded to an integer, ties to even.
+(def- round-even ((x f64)) -> i64
+  (let* ((n (f64->int x)) (rest (f64- x (f64 n))))
+    (if (or (f64> rest 0.5) (and (f64= rest 0.5) (fx= (fxand n 1) 1))) (fx+ n 1) n)))
+
+;; fp16 nearest to the float with bits x, ties to even. A NaN becomes 0x7e00 with its sign.
+(def- ref-f32->f16 ((x i64)) -> i64
+  (let ((sign (fxand (fxshr x 16) (hex "8000"))) (ax (fxand x (hex "7fffffff"))))
+    (fx+ sign
+      (cond
+        ((fx> ax (hex "7f800000")) (hex "7e00"))
+        ((fx>= ax (hex "477ff000")) (hex "7c00"))
+        ((fx< ax (hex "38800000")) (round-even (f64* (f32-bits->f64 ax) 16777216.0)))
+        (t (let ((h (fx- (fxshr ax 13) (fxshl 112 10))) (rest (fxand ax (hex "1fff"))))
+             (if (or (fx> rest (hex "1000")) (and (fx= rest (hex "1000")) (fx= (fxand h 1) 1))) (fx+ h 1) h)))))))
+
+;; Next number of the xorshift32 generator.
+(def- xorshift32 ((x i64)) -> i64
+  (let* ((a (k/low32 (fxxor x (fxshl x 13)))) (b (fxxor a (fxshr a 17)))) (k/low32 (fxxor b (fxshl b 5)))))
+
+;; Compares n random floats, starting after seed.
+(def- check-random-floats! ((seed i64) (n i64)) -> bool !ffi
+  (if (fx= n 0) t
+    (let ((x (xorshift32 seed)))
+      (k/chk! "f32 -> fp16" (fx= (fxand (c-f32->f16 (bits->f64 x)) (hex "ffff")) (ref-f32->f16 x)))
+      (check-random-floats! x (fx- n 1)))))
+
+(def- check-fp16! () -> bool !ffi
+  (k/times (h 0 65536) (k/chk! "fp16 -> f32" (fx= (k/low32 (f64->bits (c-f16->f32 h))) (ref-f16->f32 h))))
+  (check-random-floats! (hex "12345678") 20000))
+
+;; ---- Quantized products ----
+
+;; Two blocks start with different bytes, so they agree only once both were written.
+(def- first-out ((n i64)) -> int !ffi (k/dirty n (hex "a5")))
+(def- second-out ((n i64)) -> int !ffi (k/dirty n (hex "da")))
+
+;; n floats, (i * mul + add) mod m - half times scale.
+(def- wave ((n i64) (mul i64) (add i64) (m i64) (half i64) (scale f64)) -> int !ffi
+  (let ((p (k/buf (fx* 4 n))) (step (f32-bits->f64 (f64->f32-bits scale))))
+    (k/times (i 0 n) (k/f32! p i (f64* (f64 (fx- (fxmod (fx+ (fx* i mul) add) m) half)) step)))
+    p))
+
+;; Whether floats i to n - 1 at p and q differ by less than tol. A NaN never does.
+(def- near? ((p int) (q int) (i i64) (n i64) (tol f64)) -> bool !ffi
+  (or (fx= i n)
+      (and (f64< (k/magnitude (f64- (ffi-read-f32 p (fx* 4 i)) (ffi-read-f32 q (fx* 4 i)))) tol) (near? p q (fx+ i 1) n tol))))
+
+;; Stores name value pairs in the members of the C struct ty at p. Members are 1, 4 or 8 bytes wide.
+(def- fill! ((h Header) (ty str) (p int) (xs (list any))) -> int !ffi
+  (if (null xs) p
+    (let* ((name (str (car xs))) (v (cadr xs)) (at (or (d/scalar-of (header-types h) ty name) (error (cat ty " has no member " name)))))
+      (case (cdr at)
+        ((1) (ffi-write-u8 p (car at) v))
+        ((4) (ffi-write-i32 p (car at) v))
+        ((8) (ffi-write-u64 p (car at) v))
+        (else (error (cat ty "." name " has " (str (cdr at)) " bytes"))))
+      (fill! h ty p (cddr xs)))))
+;; A C struct ty with these members.
+(def- record ((h Header) (ty str) (xs (list any))) -> int !ffi
+  (fill! h ty (k/dirty (or (d/size-of (header-types h) ty) (error (cat "no struct " ty))) (hex "da")) xs))
+
+;; Widest tier that the header was compiled for.
+(def- best-tier ((h Header)) -> i64
+  (cond ((fx= (const h "RT_QD_HAVE_VNNI512") 1) (const h "RT_QD_TIER_VNNI512"))
+        ((fx= (const h "RT_QD_HAVE_AVX2") 1) (const h "RT_QD_TIER_AVX2"))
+        (t (const h "RT_QD_TIER_SCALAR"))))
+
+;; Quantizes and packs 32 rows of 96 weights, and multiplies them with one activation row in both tiers.
+(def- check-format! ((h Header) (fmt i64)) -> bool !ffi
+  (k/scope
+    (let* ((n 32) (nb 3) (kk 96) (w (wave (fx* n kk) 73 17 199 99 0.03125)) (a (wave kk 41 5 127 63 0.07))
+           (raw-row (fx* nb (c-raw-bytes fmt))) (raw (k/buf (fx* n raw-row))) (bias (c-bias fmt))
+           (w-bytes (fx* (fx* 2 nb) (c-panel-bytes fmt))) (s-bytes (fx* (fx* 2 nb) 32))
+           (pw (first-out w-bytes)) (ps (first-out s-bytes)) (pw2 (second-out w-bytes)) (ps2 (second-out s-bytes))
+           (row (k/buf (fx* 4 kk))) (scalar (const h "RT_QD_TIER_SCALAR")) (best (best-tier h))
+           (qa (first-out kk)) (da (first-out (fx* 4 nb))) (corr (first-out (fx* 4 nb))) (y (first-out (fx* 4 n)))
+           (qa2 (second-out kk)) (da2 (second-out (fx* 4 nb))) (corr2 (second-out (fx* 4 nb))) (y2 (second-out (fx* 4 n))))
+      (k/times (r 0 n)
+        (k/chk! "weight row quantized" (c-quantize fmt (+ w (fx* 4 (fx* r kk))) nb (+ raw (fx* r raw-row)))))
+      (c-pack-w fmt raw n nb 4 pw 0 2)
+      (k/chk! "scales packed" (c-pack-s fmt raw n nb 4 ps 0 2))
+      (k/chk! "weights and scales packed together" (c-pack-ws fmt raw n nb 4 pw2 ps2 0 2))
+      (k/chk! "packed weights agree" (k/same-bytes? pw pw2 w-bytes))
+      (k/chk! "packed scales agree" (k/same-bytes? ps ps2 s-bytes))
+      (c-dequant fmt pw ps nb 7 row)
+      (k/chk! "unpacked row 7 is within one quantization step" (near? row (+ w (fx* 4 (fx* 7 kk))) 0 kk (if (fx= bias 128) 0.0245 0.39)))
+      (k/chk! "activation row quantized" (c-quant-row a nb bias qa da corr scalar))
+      (c-tile scalar fmt qa kk da corr pw ps nb 0 1 y)
+      (let ((task (record h "RtQdQuantTask"
+                    (list "x" a "m" 1 "k" kk "nb" nb "bias" bias "tier" best "qa" qa2 "da" da2 "corr" corr2 "bad" 0))))
+        (c-quant-worker task 0 1)
+        (k/chk! "activation worker succeeded" (fx= (ffi-read-u8 task (car (d/scalar-of (header-types h) "RtQdQuantTask" "bad"))) 0)))
+      (k/chk! "quantized activations agree" (k/same-bytes? qa qa2 kk))
+      (k/chk! "activation scales agree" (k/same-bytes? da da2 (fx* 4 nb)))
+      (k/chk! "activation corrections agree" (k/same-bytes? corr corr2 (fx* 4 nb)))
+      (c-gemm-worker
+        (record h "RtQdGemmTask"
+          (list "f" fmt "tier" best "qa" qa2 "da" da2 "corr" corr2 "qw" pw "sc" ps "out" y2 "m" 1 "n" n "k" kk "nb" nb
+                "pairs" 1 "rtiles" 1 "chunk" 1 "next" 0))
+        0 1)
+      (k/chk! "scalar and SIMD products agree" (k/same-bytes? y y2 (fx* 4 n))))))
+
+;; ---- Signaling NaNs ----
+
+;; Calls the libm function name, which only glibc has, on the exception mask.
+(def- trap-switch ((name str) (mask i64)) -> i64 !ffi
+  (let ((f (c-dlsym (c-dlopen "libm.so.6" 2) name)))
+    (if (= f 0) (error (cat "libm.so.6 has no " name)) (call-c-fn (c-fn (i32) -> i32) f mask))))
+
+;; With floating-point traps on, using a signaling NaN in arithmetic would kill the process.
+(def- check-signaling-nan! ((h Header)) -> bool !ffi
+  (k/scope
+    (let* ((block (k/zbuf 128)) (q (k/buf 32)) (dd (k/buf 4)) (corr (k/buf 4)) (raw (k/buf 34)) (nan (hex "7fa00001"))
+           (mask (fxor (const h "FE_INVALID") (fxor (const h "FE_OVERFLOW") (const h "FE_DIVBYZERO")))))
+      (k/w32! block 7 nan)
+      (trap-switch "feenableexcept" mask)
+      (let* ((row (c-quant-row block 1 128 q dd corr (const h "RT_QD_TIER_SCALAR")))
+             (ref (c-quantize (const h "RT_QD_Q8_0") block 1 raw)) (rounded (c-rne nan)))
+        (trap-switch "fedisableexcept" mask)
+        (k/chk! "activation row with a signaling NaN refused" (not row))
+        (k/chk! "weight row with a signaling NaN refused" (not ref))
+        (k/chk! "signaling NaN rounds to INT32_MAX" (fx= rounded (hex "7fffffff")))))))
+
+(def main () -> i64 (!io !fs-ro !ffi)
+  (let* ((av (sys-argv)) (macros (m/read-macros (s/split-lines (read-file (nth 2 av))) (map)))
+         (h (make-header (d/dwarf-new (d/load-image (nth 1 av))) macros)))
+    (check-fp16!)
+    (check-format! h (const h "RT_QD_Q8_0"))
+    (check-format! h (const h "RT_QD_Q4_0"))
+    (if (has macros "__linux__") (check-signaling-nan! h)
+      (print "[SKIP] signaling NaNs under floating-point traps: feenableexcept not found"))
+    (print (cat "QDECODE_PARITY_OK tier=" (str (best-tier h)) " checks=" (str (k/checks))))
+    0))

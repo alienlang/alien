@@ -9,7 +9,7 @@
 ;;;   3. TBE_BWD_ADAGRAD updates a row whose nonzero gradients square to zero in f32 (g = 1e-30): w -= g * lr / eps.
 ;;;      The tests/ml/recsys/embedding_tables/m10_tbe_parallel_audit_test.aln reference skipped those rows and now models this update.
 ;;;   4. tests/ml/recsys_perf/embedding_tables/m13_cr5_tbe_fast_cache_test.aln called rt_tbe_fast_select with the pre-CR8-W3 6-argument
-;;;      signature and failed to compile its harness; the call must match the header prototype.
+;;;      signature and failed to compile its harness; the declaration in its driver must match the header prototype.
 ;;; ALIEN_M12_RT_BIN overrides the alien-ml-rt daemon (e.g. a sanitizer build).
 ;;;
 ;;; Run from the repo root:
@@ -150,15 +150,22 @@
          (p (s/index-of rest (cat name "("))))
     (if (fx< p 0) -1 (count-args rest (fx+ p (fx+ (len name) 1)) 0 0))))
 
-;; Gate 4: the CR5 TBE fast-cache harness calls rt_tbe_fast_select with the header's arity.
+;; Parameter count of the extern-c form for C symbol sym among forms (-1 when absent).
+(def- extern-arity ((forms (list any)) (sym str)) -> i64
+  (cond
+    ((null forms) -1)
+    ((and (pairp (car forms)) (eq (car (car forms)) 'extern-c) (equal (nth 2 (car forms)) sym)) (len (nth 3 (car forms))))
+    (t (extern-arity (cdr forms) sym))))
+
+;; Gate 4: the CR5 TBE fast-cache driver declares rt_tbe_fast_select with the header's arity.
 (def- gate-fast-select-arity! () -> bool (!io !fs-ro !try)
   (let* ((hdr (sh/read-file-or "ext/ml/rt_cuda_tbe_fast.h" ""))
-         (tst (sh/read-file-or "tests/ml/recsys_perf/embedding_tables/m13_cr5_tbe_fast_cache_test.aln" ""))
+         (drv (sh/read-file-or "tests/ml/recsys_perf/embedding_tables/pure_drivers/tbe_fast_cache_driver.aln" ""))
          (want (arity-after hdr "static int rt_tbe_fast_select" "rt_tbe_fast_select"))
-         (got (arity-after tst "static int select_fast" "rt_tbe_fast_select")))
-    (check (cat "rt_tbe_fast_select prototype arity " (str want) " vs harness call " (str got))
+         (got (extern-arity (parse-lisp drv) "tfc_tbe_fast_select")))
+    (check (cat "rt_tbe_fast_select prototype arity " (str want) " vs driver declaration " (str got))
            (and (fx> want 0) (fx= want got)))
-    (print (cat "[PASS] Gate 4: m13_cr5_tbe_fast_cache harness calls rt_tbe_fast_select with " (str got) " args"))
+    (print (cat "[PASS] Gate 4: m13_cr5_tbe_fast_cache driver calls rt_tbe_fast_select with " (str got) " args"))
     t))
 
 ;; Daemon under test: ALIEN_M12_RT_BIN or a build of this tree.
