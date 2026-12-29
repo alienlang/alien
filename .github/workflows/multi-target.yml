@@ -864,6 +864,7 @@ jobs:
           # NAME@SECS: each gate has its own limit. NEON has 1,500 s because its Valgrind part alone may take 1,200 s, and the policy
           # self-test can have as much beside it at no cost. The runner refuses limits that could take more than the budget, which
           # leaves 1,100 s of the job for setup and the later steps.
+          # quick-checks are 21 fast checks of the test runner that no other job runs. Their own limits add up to 360 s.
           build/alien-run --lib-dir lib tools/ci/run_gates.aln --jobs 4 --budget 1600 \
             'pre-push-self-test@1500: build/alien-run --lib-dir lib tools/scripts/check_pre_push.aln --self-test' \
             'neon-sdot@1500: QEMU_CPU=max build/alien-run --lib-dir lib tests/ml/m13_aarch64_neon_metal_test.aln | tee m13-linux.txt; grep -F "[PASS] qemu-aarch64 live execution" m13-linux.txt; grep -Fx M13_AARCH64_NEON_METAL_PASSED m13-linux.txt; echo "$GITHUB_RUN_ID $GITHUB_RUN_ATTEMPT" > m13-linux.ok' \
@@ -875,6 +876,7 @@ jobs:
             'test-hygiene@120: make check-test-hygiene' \
             'ci-coverage@120: make check-ci-coverage' \
             'bench-docs@120: build/alien-run --lib-dir lib tools/scripts/update-bench-docs.aln --check' \
+            'quick-checks@400: build/alien-runner -j 4 quick' \
             'release-install@300: build/alien-run --lib-dir lib tools/scripts/release/test_release_install.aln'
 
       # A plain line, because the coverage check reads `make test-*` targets only there. It takes a few seconds.

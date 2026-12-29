@@ -1,6 +1,6 @@
 #!/usr/bin/env alien-run
 ;;; tools/xa_run_tests.aln -- Zero-libc Alien test, examples and verify runner with OS-thread parallel waves
-;;; Run via: build/alien-run tools/xa_run_tests.aln [-j N|--jobs N] [deps|test|web|examples|verify|all|fuzz|summary-selftest]
+;;; Run via: build/alien-run tools/xa_run_tests.aln [-j N|--jobs N] [deps|test|quick|web|examples|verify|all|fuzz|summary-selftest]
 ;;; Or compile standalone: build/alien --lib-dir lib --file tools/xa_run_tests.aln --bin build/alien-runner
 (import str :as s)
 (import cli :as cli)
@@ -253,12 +253,13 @@
         (list "gc-size" 'str nil nil "Runtime GC nursery size in bytes (ELF _start flag)")
         (list "gc-thresh" 'str nil nil "Runtime GC threshold in bytes (ELF _start flag)")
         (list "fast" 'flag nil nil "Run the default AlienWeb suite (web only)")
-        (list "full" 'flag nil nil "Include long fuzz and DST suites (web only)")))
+        (list "full" 'flag nil nil "Include long fuzz and DST suites (web only)")
+        (list "only" 'str nil nil "Run the one job with this name (test only)")))
 
 ;; Format the concise usage string plus cli option details.
 (def xrt-usage-text (prog)
   (let ((p (if (and (stringp prog) (fx> (len prog) 0)) prog "alien-runner")))
-    (cat "usage: " p " [-j N|--jobs N] [deps|test|web|surface|examples|verify|all|fuzz|summary-selftest]\n\n"
+    (cat "usage: " p " [-j N|--jobs N] [deps|test|quick|web|surface|examples|verify|all|fuzz|summary-selftest]\n\n"
          (cli/format-usage p "Native Alien test, examples, and verification runner." (xrt-cli-specs)))))
 
 ;; Scan past leading '0' bytes in an all-digit string, returning the index of the first non-zero digit.
@@ -348,6 +349,7 @@
 (def xrt-valid-cmd-p (cmd)
   (or (equal cmd "deps")
       (equal cmd "test")
+      (equal cmd "quick")
       (equal cmd "web")
       (equal cmd "surface")
       (equal cmd "examples")
@@ -2175,12 +2177,16 @@
         (xrt-cmd-job "update-bench-docs --check" ""
           (xrt-aln-script repo "tools/scripts/update-bench-docs.aln" (list "--check")) envp wd nil)))))
 
+;; Jobs of the first wave of `test`.
+(def- xrt-first-wave (cfg irv-log) (!io !fs-ro !exec !try)
+  (append (xrt-wave1-jobs cfg irv-log) (append (xrt-compression-jobs cfg) (xrt-mt-ml-jobs cfg))))
+
 ;; Run Wave 1 and Wave 2 test suites with CPU partitioning (3-way Wave 2 concurrency when jobs >= 6), returning updated runner state.
 (def xrt-do-linux-test-body (st cfg jobs lean-log irv-log) (!io !fs !exec !actors !try)
   (let ((test-config (sh/mktemp-dir "alien-tcfg")))
     (if (null test-config)
       (xrt-record-step st "test-config" "failed to create temp XDG_CONFIG_HOME dir\n" 1 "" "")
-      (let* ((w1 (append (xrt-wave1-jobs cfg irv-log) (append (xrt-compression-jobs cfg) (xrt-mt-ml-jobs cfg))))
+      (let* ((w1 (xrt-first-wave cfg irv-log))
              (st1 (if (> jobs 1)
                     (xrt-run-wave st jobs w1)
                     (xrt-run-serial-list st w1)))
@@ -2413,6 +2419,37 @@
       (let ((st (xrt-do-test-body (xrt-new-state nil) cfg jobs "" "")))
         (car (xrt-summary st))))))
 
+;; Run the one job of js called label. No such job, or more than one, is a failure, and so is a quick check with a failure or a
+;; skip in its output that xrt-quick-gap does not accept.
+(def- xrt-only-run ((st xrt-state) js (label str)) -> xrt-state (!io !fs !exec !try)
+  (if (not (fx= (length js) 1)) (xrt-record-step st label (cat (str (length js)) " jobs of `test` have this name, want 1\n") 1 "" "")
+    (let* ((r (xrt-exec-job-safe (car js))) (comb (xrt-combine-output (at r 1) (at r 2)))
+           (gap (if (fx= (at r 0) 0) (exp-manifest/xrt-quick-gap label comb) nil)))
+      (if (null gap) (xrt-record-step st label comb (at r 0) "" (at (car js) 2))
+        (xrt-record-step st label (cat comb "\n[FAIL] " label ": " gap) 1 "" (at (car js) 2))))))
+
+;; Run the one job of `test` called label.
+(def- xrt-cmd-only (cfg (label str)) (!io !fs !exec !try)
+  (let ((tc (sh/mktemp-dir "alien-tcfg")))
+    (if (null tc)
+      (progn (print-err "alien-runner: failed to create temp XDG_CONFIG_HOME dir") 1)
+      (let* ((js (exp-manifest/xrt-jobs-named (append (xrt-first-wave cfg "") (xrt-wave2-jobs cfg tc 1 1 1 "")) label nil))
+             (rc (car (xrt-summary (xrt-only-run (xrt-new-state nil) js label)))))
+        (progn (sh/rm-rf tc) rc)))))
+
+;; Run the quick checks, each with `--only` in a process of self, so that one that hangs is named and hides no other.
+(def- xrt-quick-run ((st xrt-state) (self str) (repo str) jobs (limit i64)) -> xrt-state (!io !fs !exec !actors !try)
+  (xrt-run-wave st jobs (exp-manifest/xrt-quick-jobs self repo (exp-manifest/xrt-quick-checks) limit nil)))
+
+;; The `quick` command. A check with a time limit of its own can leave a grandchild behind when it hangs, because the kill reaches
+;; only the group of the check. In CI run_gates.aln ends what the gate leaves, unless it dropped CI_GATE from its environment. cfg
+;; has "quiet" only in the self-test.
+(def- xrt-cmd-quick (cfg jobs) (!io !fs !exec !actors !try)
+  (let ((why (exp-manifest/xrt-quick-problem (exp-manifest/xrt-quick-checks))))
+    (cond ((not (equal why "")) (progn (print-err (cat "[FAIL] quick: " why)) 1))
+          ((not (fx= (xrt-ensure-deps cfg) 0)) 1)
+          (t (car (xrt-summary (xrt-quick-run (xrt-new-state (get-or cfg "quiet" nil)) (get cfg "self-exe") (get cfg "repo") jobs (exp-manifest/xrt-quick-limit))))))))
+
 ;; Delegate the opt-in web gate without requiring the compiler self-test or proof tools.
 (def- xrt-cmd-web (cfg jobs opts) (!io !fs-ro !exec)
   (let* ((repo (get cfg "repo"))
@@ -2581,13 +2618,14 @@
       (fx+ fail 1))))
 
 ;; Run all invalid CLI flag tests against self-exe, verifying exit code 2 and zero arithmetic noise.
-(def xrt-st-bad-cli-loop (self-exe cases fail) (!io !exec)
+(def xrt-st-bad-cli-loop (self-exe cases fail) (!io !fs !exec !try)
   (if (null cases)
     fail
     (let* ((c (car cases))
            (desc (car c))
            (argv (cons self-exe (cdr c)))
-           (res (sh/exec-cmd argv ""))
+           ;; A refusal is immediate. The limit stops a command that starts to run instead.
+           (res (xrt-exec-job-safe (xrt-cmd-job desc "" argv nil nil 20)))
            (rc (at res 0))
            (comb (xrt-combine-output (at res 1) (at res 2))))
       (->> fail
@@ -2791,7 +2829,11 @@
                           (cons "--gc-size abc" (list "--gc-size" "abc" "deps"))
                           (cons "--gc-thresh -1" (list "--gc-thresh" "-1" "deps"))
                           (cons "--gc-size=65536" (list "--gc-size=65536" "deps"))))
-         (f35 (xrt-st-bad-cli-loop self-exe bad-cases f))
+         ;; Only `test` runs one job by name; other commands must not ignore the name and run everything. No case for `quick`,
+         ;; `all` or `summary-selftest`: if they were not refused, they would start this self-test again.
+         (only-cases (list (cons "--only x deps" (list "--only" "x" "deps")) (cons "--only x surface" (list "--only" "x" "surface"))
+                       (cons "--only x web" (list "--only" "x" "web"))))
+         (f35 (xrt-st-bad-cli-loop self-exe (append bad-cases only-cases) f))
          (r7-env (sh/exec-env (list (cons "ALIEN_TEST_JOBS" "")) (list self-exe "deps") ""))
          (f36 (xrt-st-check (fx= (at r7-env 0) 2)
                             (cat "case7 empty ALIEN_TEST_JOBS must exit 2 (got " (str (at r7-env 0)) ")")
@@ -2810,6 +2852,50 @@
            (fx= (car (xrt-summary (xrt-record-sh-results probe-state nil probe-results))) 1))
       "case8 missing, mismatched, or extra results must fail" f37)))
 
+;; Exit code of `--only label` when the job prints text to stream fd and exits with rc.
+(def- xrt-st-only ((label str) (text str) (fd str) (rc i64)) -> i64 (!io !fs !exec !try)
+  (let ((job (xrt-cmd-job label "" (list "/bin/sh" "-c" "printf '%s\\n' \"$1\" >&$2; exit $3" "_" text fd (str rc)) nil nil nil)))
+    (car (xrt-summary (xrt-only-run (xrt-new-state t) (list job) label)))))
+
+;; Exit code of the `quick` command with the script exe in place of the runner.
+(def- xrt-st-quick ((exe str) (dir str)) -> i64 (!io !fs !exec !actors !try)
+  (xrt-cmd-quick (map "deps-done" t "quiet" t "self-exe" exe "repo" dir) 4))
+
+;; What the runner self-exe does with args in the checkout dir.
+(def- xrt-st-in-repo ((self-exe str) (dir str) (args xrt-str-list)) -> xrt-cmd-res !exec
+  (sh/exec-env (list (cons "ALIEN_REPO_ROOT" dir) (cons "ALIEN_DEPS_DONE" "")) (cons self-exe (cons "-j" (cons "4" args))) ""))
+
+;; Why the real command `quick` is not what it should be, or nil: without a toolchain it fails, and with one but without sources
+;; it names all quick checks as failed. `deps` passes there and `test` names none. Before each call another one must fail,
+;; which shows that no job can start: the job summary-selftest would run this again, without end.
+(def- xrt-st-quick-real ((self-exe str) (dir str)) -> (? str) (!io !fs !exec)
+  (let ((bare (exp-manifest/xrt-quick-empty-repo (sh/path-join dir "bare") nil)) (tools (exp-manifest/xrt-quick-empty-repo (sh/path-join dir "tools-only") (xrt-required-bins))))
+    (cond ((fx= (at (xrt-st-in-repo self-exe bare (list "deps")) 0) 0) "deps passes without a toolchain")
+          ((fx= (at (xrt-st-in-repo self-exe bare (list "quick")) 0) 0) "quick passes without a toolchain")
+          ((not (s/contains (at (xrt-st-in-repo self-exe tools (list "--only" "no such job" "test")) 2) "cannot lstat entry")) "a checkout without sources has jobs")
+          (t (let ((r (xrt-st-in-repo self-exe tools (list "quick"))))
+               (if (and (fx= (at r 0) 1) (equal (exp-manifest/xrt-quick-failed (at r 1)) (s/sort-strings (exp-manifest/xrt-quick-checks)))) nil
+                 (cat "quick does not run the quick checks: exit code " (str (at r 0)) ", failed: " (str (exp-manifest/xrt-quick-failed (at r 1))))))))))
+
+;; Run summary-selftest Case 9: the rules of `quick`, then `--only` and `quick` with stand-ins for the checks. The stand-in for
+;; the runner notes its arguments and its limit. The first check fails, then one fails and one hangs. The real command comes last.
+(def- xrt-st-quick-cases ((tdir str) (self-exe str) f) (!io !fs !exec !actors !try)
+  (let* ((why (exp-manifest/xrt-quick-self-test)) (f1 (xrt-st-check (null why) (cat "case9 quick checks: " (str why)) f))
+         (opt "alien-opt --self-test") (esc (bytes-byte 27)) (lean "[SKIP] opt-e2e-lean-kernel: lean not found") (none (xrt-only-run (xrt-new-state t) nil "x")) (twin (xrt-cmd-job "x" "" (list "true") nil nil nil))
+         (got (list (xrt-st-only opt "ok" "1" 0) (xrt-st-only opt lean "1" 0) (xrt-st-only "other" "[FAIL] x" "1" 0) (xrt-st-only opt "ok" "1" 3)
+                (xrt-st-only opt "[FAIL] x" "1" 0) (xrt-st-only opt "[FAIL] x" "2" 0) (xrt-st-only opt (cat esc "[33m[SKIP]" esc "[0m x") "1" 0) (car (xrt-summary none)) (car (xrt-summary (xrt-only-run (xrt-new-state t) (list twin twin) "x")))
+                (at (sh/exec-cmd (list self-exe "-j" "1" "--only" "no such job" "test") "") 0)))
+         (f2 (xrt-st-check (equal got '(0 0 0 1 1 1 1 1 1 1)) (cat "case9 --only: exit codes " (str got)) f1))
+         (log (sh/path-join tdir "quick.log")) (names (exp-manifest/xrt-quick-checks))
+         (rc1 (xrt-st-quick (exp-manifest/xrt-quick-stand-in tdir "good" (exp-manifest/xrt-quick-meet names tdir)) tdir))
+         (f3 (xrt-st-check (and (fx= rc1 0) (equal (s/sort-strings (s/split-lines (s/trim (read-file log)))) (exp-manifest/xrt-quick-log names nil)))
+                           (cat "case9 quick does not start every check once, four at a time, with these arguments and this limit: exit code " (str rc1)) f2))
+         (rc2 (xrt-st-quick (exp-manifest/xrt-quick-stand-in tdir "first" (cat "'" (car names) "') exit 3;;")) tdir))
+         (real (xrt-st-quick-real self-exe tdir))
+         (f4 (xrt-st-check (and (fx= rc2 1) (null real)) (cat "case9 quick: exit code " (str rc2) " for a failed check; " (if (null real) "" real)) f3))
+         (r2 (xrt-quick-run (xrt-new-state t) (exp-manifest/xrt-quick-stand-in tdir "bad" "pkg-selection) exit 3;; loc_hygiene_test) exec sleep 20;;") tdir 4 5)))
+    (xrt-st-check (equal (s/sort-strings (at r2 0)) '("loc_hygiene_test" "pkg-selection")) (cat "case9 quick names the wrong failures: " (str (at r2 0))) f4)))
+
 ;; Comprehensive regression test of serial/parallel accounting, dup_defs, SIGKILL, LOG_SAVE_PATH, and CLI exit 2.
 (def xrt-cmd-summary-selftest (cfg) (!io !fs !exec !actors !try)
   (let ((tdir (sh/mktemp-dir "alien-sst")))
@@ -2825,7 +2911,8 @@
              (f2 (xrt-st-dup-defs-cases dd-root dd-tools dd-src f1))
              (f2a (xrt-st-check (null (exp-manifest/xrt-fmt-self-test (sh/path-join dd-root "fmt"))) "formatter job, see above" (xrt-st-tool-files dd-root dd-tools f2)))
              (f3 (xrt-st-wave-cases tdir dd-root dd-src f2a))
-             (f4 (xrt-st-cli-and-accounting-cases self-exe f3)))
+             (f3a (xrt-st-quick-cases tdir self-exe f3))
+             (f4 (xrt-st-cli-and-accounting-cases self-exe f3a)))
         (progn
           (sh/rm-rf tdir)
           (if (fx= f4 0)
@@ -2884,13 +2971,16 @@
                                (progn (print-err (cdr jobs-res)) 2)
                                (let ((jobs (cdr jobs-res)))
                                  (cond
+                                   ((and (not (null (get opts "only"))) (not (equal cmd "test")))
+                                    (progn (print-err "ERROR: --only is only supported by test") 2))
                                    ((equal cmd "web") (xrt-cmd-web cfg jobs opts))
                                    ((equal cmd "surface") (xrt-cmd-surface cfg))
                                    ((or (get opts "fast") (get opts "full"))
                                     (progn (print-err "ERROR: --fast and --full are only supported by web") 2))
                                    ((equal cmd "deps") (xrt-run-deps (get cfg "repo") (get cfg "aug-path")))
                                    ((equal cmd "summary-selftest") (xrt-cmd-summary-selftest cfg))
-                                   ((equal cmd "test") (xrt-cmd-test cfg jobs))
+                                   ((equal cmd "test") (if (null (get opts "only")) (xrt-cmd-test cfg jobs) (xrt-cmd-only cfg (get opts "only"))))
+                                   ((equal cmd "quick") (xrt-cmd-quick cfg jobs))
                                    ((equal cmd "examples") (xrt-cmd-examples cfg jobs))
                                    ((equal cmd "verify") (xrt-cmd-verify cfg))
                                    ((equal cmd "all") (xrt-cmd-all cfg jobs))

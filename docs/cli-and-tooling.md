@@ -1732,10 +1732,12 @@ The CLI builds `build/alien-runner` from [`tools/xa_run_tests.aln`](../tools/xa_
 build/alien --lib-dir lib --file tools/xa_run_tests.aln --bin build/alien-runner
 
 # Run gates without make (pure Alien, zero Python)
-build/alien-runner [-j N|--jobs N] [--fast|--full] [deps|test|web|examples|verify|all|fuzz|summary-selftest]
+build/alien-runner [-j N|--jobs N] [--fast|--full] [deps|test|quick|web|examples|verify|all|fuzz|summary-selftest]
 # Or run the source script directly via alien-run:
-PATH="$PWD/build:$PATH" ./tools/xa_run_tests.aln [-j N|--jobs N] [--fast|--full] [deps|test|web|examples|verify|all|fuzz|summary-selftest]
+PATH="$PWD/build:$PATH" ./tools/xa_run_tests.aln [-j N|--jobs N] [--fast|--full] [deps|test|quick|web|examples|verify|all|fuzz|summary-selftest]
 ```
+
+`quick` runs 21 fast checks of `test` that no other CI job runs; CI starts it as a gate of `core-and-mt`. The names stand in `xrt-quick-checks` in [`tools/xa_run_tests_lib.aln`](../tools/xa_run_tests_lib.aln). Each check may take 60 seconds. It also fails if it exits with 0 but prints a failure or a skip; only four parts that need Lean may skip. `build/alien-runner --only NAME test` runs one job of `test` by its full name.
 
 ### Regression Corpus & `alien-test`
 
