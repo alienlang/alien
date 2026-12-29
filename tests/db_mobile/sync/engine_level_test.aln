@@ -273,7 +273,28 @@
            ((res/Err code) (fx= code (sc/status-from-eng (en/EngBadPayload))))
            (_ nil)))))
 
+;; Group 9: mutation gap in the engine header lower bound, with a valid control beside the refusal.
+;; Group 0 is structurally invalid, so sync-respond stays silent (nil). More than DB-U60-MAX cannot be
+;; built as a fixnum because (fx+ u60 1) wraps, so the upper bound is proved on the wire instead.
+(def- g-sync-hdr-gap () -> bool
+  (let* ((u60 (dbt/DB-U60-MAX))
+         (rep0 (f/must "new replica" (sy/sync-replica-new 11 (tables) nil nil 1000)))
+         (pend (f/must "join" (sy/sync-join-group rep0 u60)))
+         (rep (f/must "confirm" (sy/sync-confirm-group pend)))
+         (fp (sy/syncreplica-schema-fp rep))
+         (h-ok (sy/make-syncmsghdr 1 u60 fp 1 1))
+         (h-bad (sy/make-syncmsghdr 1 0 fp 1 1))
+         (q-ok (sy/make-syncreq h-ok (list (sy/ReqRoots))))
+         (q-bad (sy/make-syncreq h-bad (list (sy/ReqRoots))))
+         (r-ok (sy/respondresult-resp (sy/sync-respond rep q-ok 1000 10000)))
+         (r-bad (sy/respondresult-resp (sy/sync-respond rep q-bad 1000 10000)))
+         (c-ok (if (null r-ok) -1 (sy/sync-resp-status-code (sy/syncresp-status r-ok)))))
+    (and (f/chk "u60 group max answers" (not (null r-ok)))
+         (f/want "u60 group max ok" 0 c-ok)
+         (f/chk "group 0 silent" (null r-bad)))))
+
 ;; Run every group.
 (def main () -> i64
   (cond ((not (sync-cases)) 1) ((not (index-cases)) 2) ((not (free-cases)) 3) ((not (migrate-cases)) 4) ((not (direct-cases)) 5)
-        ((not (healthy-cases)) 6) ((not (g-recovered-binding)) 7) ((not (g-sync-envelope-boundary)) 8) (t 0)))
+        ((not (healthy-cases)) 6) ((not (g-recovered-binding)) 7) ((not (g-sync-envelope-boundary)) 8)
+        ((not (g-sync-hdr-gap)) 9) (t 0)))
