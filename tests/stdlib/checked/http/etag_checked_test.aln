@@ -1,0 +1,766 @@
+;;; Tests for lib/checked_mods/etag_checked.aln (--caps none --strict-types --fail-on-opt-fallback):
+;;; - valid tags and lists in all ten slots, with exact budgets and with each budget one short
+;;; - every error code with its exact absolute offset at zero and nonzero `start`, in a span cut out of a longer
+;;;   buffer whose neighbors are `"`, `/`, `,`, `W`, `*`, a space or `a`
+;;; - the comparison table of RFC 9110 section 8.8.3.2, and list matching by both comparisons
+;;; - bad caller arguments up to the integer limits, short and reused meta buffers, 20,000 tags
+;;; - the emitter at zero and nonzero write offsets: exact fit, one byte short, canaries, every byte value
+;;; - a second parser that works on strings and builds lists of tags, against slots, codes, offsets, both comparisons
+;;;   and both list matches for enumerated texts, random lists, one-byte edits of them and every byte value
+;;; - an allocation probe that calls every public function except `etag-meta-new`
+;;; Texts are written with `'` for `"`.
+(import etag_checked :as e)
+
+;; ============================================================================
+;; Helpers
+;; ============================================================================
+
+;; Fail loudly unless `got` equals `want`.
+(def- eq! ((name str) (got i64) (want i64)) -> i64
+  (if (= got want) 0 (error (cat "FAIL " name ": got=" (str got) " want=" (str want)))))
+
+;; Fail loudly unless `ok` holds.
+(def- ok! ((name str) (ok bool)) -> i64
+  (if ok 0 (error (cat "FAIL " name))))
+
+;; Fail loudly unless `got` and `want` are the same truth value.
+(def- same! ((name str) (got bool) (want bool)) -> i64
+  (eq! name (if got 1 0) (if want 1 0)))
+
+;; Fail loudly unless the strings are equal.
+(def- str! ((name str) (got str) (want str)) -> i64
+  (if (equal got want) 0 (error (cat "FAIL " name ": got=" got " want=" want))))
+
+;; `s[i..)` appended to `sb` with every `'` turned into `"`.
+(def- quote-loop ((s str) (i i64) (sb !strbuf)) -> str
+  (if (fx>= i (len s)) (strbuf-to-str sb)
+    (quote-loop s (fx+ i 1) (strbuf-push-byte! sb (if (fx= (byte s i) 39) 34 (byte s i))))))
+
+;; `s` with every `'` turned into `"`.
+(def- tx ((s str)) -> str
+  (quote-loop s 0 (strbuf-new (len s))))
+
+;; Copy the bytes of `s` from index `i` to `out`.
+(def- put-str ((out !u8-vec) (s str) (i i64)) -> !u8-vec
+  (if (fx>= i (len s)) out (put-str (u8-vec-set out i (byte s i)) s (fx+ i 1))))
+
+;; Bytes of `s` as a fresh vector.
+(def- vec-of ((s str)) -> !u8-vec
+  (put-str (u8-vec-make (len s) 0) s 0))
+
+;; `v[i..n)` as a string.
+(def- str-loop ((v &u8-vec) (i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str sb) (str-loop v (fx+ i 1) n (strbuf-push-byte! sb (u8-vec-ref v i)))))
+
+;; The whole vector as a string.
+(def- str-of ((v &u8-vec)) -> str
+  (str-loop v 0 (u8-vec-len v) (strbuf-new (u8-vec-len v))))
+
+;; `n` copies of `s` appended to `sb`.
+(def- rep-loop ((n i64) (s str) (sb !strbuf)) -> str
+  (if (fx<= n 0) (strbuf-to-str sb) (rep-loop (fx- n 1) s (strbuf-push-str! sb s))))
+
+;; `n` copies of `s`.
+(def- rep ((n i64) (s str)) -> str
+  (rep-loop n s (strbuf-new (fx+ 1 (fx* n (len s))))))
+
+;; One-byte string.
+(def- chr ((b i64)) -> str
+  (strbuf-to-str (strbuf-push-byte! (strbuf-new 1) b)))
+
+;; `n` canary bytes (170).
+(def- pad ((n i64)) -> str
+  (rep n (chr 170)))
+
+;; Neighbor byte `i` as a string: each one could start, continue or end a token of the text beside it.
+(def- neighbor ((i i64)) -> str
+  (let ((j (mod i 7))) (sub "\"/,W* a" j (fx+ j 1))))
+
+;; Meta buffer with three spare slots, full of junk, so a slot that is not rewritten shows up.
+(def- dirty () -> !i64-vec
+  (i64-vec-make 13 7777))
+
+;; Check slots `i..` of `w` against `want`.
+(def- slots! ((name str) (w &i64-vec) (i i64) (want (list i64))) -> i64
+  (if (null want) 0
+    (progn (eq! (cat name " slot " (str i)) (i64-vec-ref w i) (car want)) (slots! name w (fx+ i 1) (cdr want)))))
+
+;; Check that `w` reports error `rc` at `off`, nothing else, and still has its junk in the spare slots.
+(def- failed! ((name str) (w &i64-vec) (rc i64) (off i64)) -> i64
+  (progn (slots! name w 0 (list -1 -1 -1 -1 -1 -1 -1 -1 rc off 7777 7777 7777))
+         (eq! (cat name " meta-rc") (e/etag-meta-rc w) rc)
+         (ok! (cat name " matched?") (not (e/etag-meta-matched? w)))))
+
+;; Check that `w` reports success with the slots `want` (0..7) and still has its junk in the spare slots.
+(def- filled! ((name str) (w &i64-vec) (want (list i64)) (hit bool)) -> i64
+  (progn (slots! name w 0 (append want (list 0 -1 7777 7777 7777)))
+         (eq! (cat name " meta-rc") (e/etag-meta-rc w) 0)
+         (same! (cat name " matched?") (e/etag-meta-matched? w) hit)))
+
+;; ============================================================================
+;; Expectations for one tag
+;; ============================================================================
+
+;; Expect error `rc` at absolute offset `off` for one tag from every entry point; `v` ends with the valid tag `"a"`.
+(def- bad-tag ((name str) (v &u8-vec) (start i64) (end i64) (max-len i64) (flags i64) (rc i64) (off i64)) -> i64
+  (let* ((n (u8-vec-len v)) (g (fx- n 3)) ((w !i64-vec) (e/etag-validate-into v start end max-len flags (dirty))))
+    (progn
+      (failed! name w rc off)
+      (eq! (cat name " validate") (e/etag-validate v start end max-len flags) rc)
+      (ok! (cat name " valid?") (not (e/etag-valid? v start end max-len flags)))
+      (ok! (cat name " strong left") (not (e/etag-strong-match? v start end v g n max-len flags)))
+      (ok! (cat name " strong right") (not (e/etag-strong-match? v g n v start end max-len flags)))
+      (ok! (cat name " strong self") (not (e/etag-strong-match? v start end v start end max-len flags)))
+      (ok! (cat name " weak left") (not (e/etag-weak-match? v start end v g n max-len flags)))
+      (ok! (cat name " weak right") (not (e/etag-weak-match? v g n v start end max-len flags)))
+      (ok! (cat name " weak self") (not (e/etag-weak-match? v start end v start end max-len flags)))
+      ;; As a target it is a bad argument, even where the list is fine and matches everything.
+      (let* (((w2 !i64-vec) (e/etag-list-matches-into v g n v start end t max-len 9 flags w)) (_ (failed! (cat name " target") w2 -1 -1))
+             ((w3 !i64-vec) (e/etag-list-matches-into (vec-of "*") 0 1 v start end nil max-len 9 flags w2)))
+        (failed! (cat name " target of *") w3 -1 -1)))))
+
+;; Expect error `rc` at list offset `off` for a list from every entry point; `v` ends with the valid tag `"a"`.
+(def- bad-list ((name str) (v &u8-vec) (start i64) (end i64) (max-len i64) (tags i64) (flags i64) (rc i64) (off i64)) -> i64
+  (let* ((n (u8-vec-len v)) (g (fx- n 3)) ((w !i64-vec) (e/etag-list-validate-into v start end max-len tags flags (dirty))))
+    (progn
+      (failed! (cat name " list") w rc off)
+      (if (fx< max-len 3) 0
+        (let* (((w2 !i64-vec) (e/etag-list-matches-into v start end v g n t max-len tags flags w)) (_ (failed! (cat name " strong list") w2 rc off))
+               ((w3 !i64-vec) (e/etag-list-matches-into v start end v g n nil max-len tags flags w2)))
+          (failed! (cat name " weak list") w3 rc off))))))
+
+;; Expect error `rc` at text offset `off` with `pre` before the text and `post` after it. `kind` is 1 for one tag, 2
+;; for a list and 3 for both.
+(def- bad-at ((name str) (pre str) (text str) (post str) (kind i64) (max-len i64) (tags i64) (flags i64) (rc i64) (off i64)) -> i64
+  (let* ((v (vec-of (cat pre text post (tx "'a'")))) (start (len pre)) (end (fx+ start (len text))))
+    (progn
+      (if (fx= kind 2) 0 (bad-tag name v start end max-len flags rc (fx+ start off)))
+      (if (fx= kind 1) 0 (bad-list name v start end max-len tags flags rc (fx+ start off))))))
+
+;; `bad-at` at starts 0, 1 and 6 beside each neighbor from `i` on, then inside text that would complete a tag or list.
+(def- bad-with ((name str) (text str) (kind i64) (max-len i64) (tags i64) (flags i64) (rc i64) (off i64) (i i64)) -> i64
+  (if (fx>= i 7)
+    (progn (bad-at (cat name " in list") (tx "'q', ") text (tx "'x', 'z'") kind max-len tags flags rc off)
+           (bad-at (cat name " in tag") (tx "W/'") text (tx "a'") kind max-len tags flags rc off))
+    (let* ((c (neighbor i)) (nm (cat name " beside " c)))
+      (progn (bad-at nm "" text (rep 3 c) kind max-len tags flags rc off)
+             (bad-at (cat nm " +1") c text c kind max-len tags flags rc off)
+             (bad-at (cat nm " +6") (rep 6 c) text (rep 2 c) kind max-len tags flags rc off)
+             (bad-with name text kind max-len tags flags rc off (fx+ i 1))))))
+
+;; `bad-with` under roomy budgets.
+(def- bad! ((s str) (kind i64) (flags i64) (rc i64) (off i64)) -> i64
+  (bad-with (cat "[" s "] flags " (str flags)) (tx s) kind 99 9 flags rc off 0))
+
+;; Expect the emitter to report `rc` and to leave a buffer of `n` canaries as it is, writing at `wp`.
+(def- unwritten! ((name str) (weak i64) (v &u8-vec) (sp i64) (ep i64) (flags i64) (n i64) (wp i64) (rc i64)) -> i64
+  (progn
+    (eq! (cat name " emit-check") (e/etag-emit-check weak v sp ep flags n wp) rc)
+    (str! (cat name " emit") (str-of (e/etag-emit-into weak v sp ep flags (vec-of (pad n)) wp)) (pad n))))
+
+;; Expect the tag with the bytes `v[sp..ep)` to be written as `want` at `wp`: exact fit, roomy, one byte short.
+(def- emit-at ((name str) (weak i64) (v &u8-vec) (sp i64) (ep i64) (flags i64) (want str) (wp i64)) -> i64
+  (let* ((k (len want)) (exact (fx+ wp k)) (nm (cat name " wp " (str wp))))
+    (progn
+      (eq! (cat nm " wire-size") (e/etag-wire-size weak v sp ep flags) k)
+      (eq! (cat nm " emit-check") (e/etag-emit-check weak v sp ep flags exact wp) k)
+      (str! (cat nm " exact") (str-of (e/etag-emit-into weak v sp ep flags (vec-of (pad exact)) wp)) (cat (pad wp) want))
+      (str! (cat nm " roomy") (str-of (e/etag-emit-into weak v sp ep flags (vec-of (pad (fx+ exact 4))) wp)) (cat (pad wp) want (pad 4)))
+      (unwritten! (cat nm " short") weak v sp ep flags (fx- exact 1) wp -15))))
+
+;; Expect `text` between `pre` and `post` to be one valid tag, with `lead` trimmed bytes before the tag `want`.
+(def- good-at ((name str) (pre str) (text str) (post str) (flags i64) (lead i64) (want str)) -> i64
+  (let* ((v (vec-of (cat pre text post))) (start (len pre)) (n (len text)) (end (fx+ start n)) (p (fx+ start lead)) (size (len want))
+         (weak (if (fx= (byte want 0) 87) 1 0)) (o (fx+ p (fx+ 1 (fx* 2 weak)))) (k (fx- size (fx+ 2 (fx* 2 weak)))) (body (fx- (fx- size k) 1))
+         (obs (if (any-high? (sub want body (fx+ body k)) 0) 1 0)) (slots (list weak o k size obs 1 0 flags))
+         ((w !i64-vec) (e/etag-validate-into v start end n flags (dirty))))
+    (progn
+      (filled! name w slots nil)
+      (eq! (cat name " validate") (e/etag-validate v start end n flags) 0)
+      (ok! (cat name " valid?") (e/etag-valid? v start end n flags))
+      (same! (cat name " strong self") (e/etag-strong-match? v start end v start end n flags) (fx= weak 0))
+      (ok! (cat name " weak self") (e/etag-weak-match? v start end v start end n flags))
+      (emit-at name weak v o (fx+ o k) flags want 0)
+      (emit-at name weak v o (fx+ o k) flags want 5)
+      ;; One tag is also a list of one tag, with the same ten slots.
+      (let* (((w2 !i64-vec) (e/etag-list-validate-into v start end n 1 flags w)) (_ (filled! (cat name " as list") w2 slots nil))
+             ((w3 !i64-vec) (e/etag-list-validate-into v start end n 0 flags w2)) (_ (failed! (cat name " no tags") w3 -14 p))
+             ((w4 !i64-vec) (e/etag-list-validate-into v start end (fx- n 1) 1 flags w3)) (_ (failed! (cat name " short list") w4 -2 (fx- end 1)))
+             ((w5 !i64-vec) (e/etag-validate-into v start end (fx- n 1) flags w4)))
+        (failed! (cat name " short tag") w5 -2 (fx- end 1))))))
+
+;; True iff `s[i..)` has a byte above 0x7F.
+(def- any-high? ((s str) (i i64)) -> bool
+  (and (fx< i (len s)) (or (fx> (byte s i) 127) (any-high? s (fx+ i 1)))))
+
+;; `good-at` at starts 0 and 3 beside each neighbor from `i` on.
+(def- good-with ((name str) (text str) (flags i64) (lead i64) (want str) (i i64)) -> i64
+  (if (fx>= i 7) 0
+    (let ((c (neighbor i)))
+      (progn (good-at name "" text (rep 2 c) flags lead want) (good-at (cat name " +3") (rep 3 c) text c flags lead want)
+             (good-with name text flags lead want (fx+ i 1))))))
+
+;; Expect `s` to be one valid tag, `want` after trimming `lead` bytes at its start.
+(def- good! ((s str) (flags i64) (lead i64) (want str)) -> i64
+  (good-with (cat "[" s "] flags " (str flags)) (tx s) flags lead (tx want) 0))
+
+;; Expect a valid list with exactly the budgets it needs. `counts` lists slots 0..6 relative to the text: weak, first
+;; tag, its size, trimmed size, high byte, tags, `*`.
+(def- list-at ((name str) (pre str) (text str) (post str) (flags i64) (counts (list i64))) -> i64
+  (let* ((v (vec-of (cat pre text post))) (start (len pre)) (n (len text)) (end (fx+ start n)) (o (nth 1 counts)) (tags (nth 5 counts))
+         (slots (append (list (car counts) (if (fx< o 0) -1 (fx+ start o))) (append (cdr (cdr counts)) (list flags))))
+         ((w !i64-vec) (e/etag-list-validate-into v start end n tags flags (dirty))) (_ (filled! name w slots nil))
+         ((w2 !i64-vec) (e/etag-list-validate-into v start end (fx- n 1) tags flags w)))
+    (failed! (cat name " max-len-1") w2 -2 (fx- end 1))))
+
+;; `list-at` at starts 0 and 3 beside each neighbor from `i` on.
+(def- list-with ((name str) (text str) (flags i64) (counts (list i64)) (i i64)) -> i64
+  (if (fx>= i 7) 0
+    (let ((c (neighbor i)))
+      (progn (list-at name "" text (rep 2 c) flags counts) (list-at (cat name " +3") (rep 3 c) text c flags counts)
+             (list-with name text flags counts (fx+ i 1))))))
+
+;; Expect `s` to be a valid list.
+(def- list! ((s str) (flags i64) (counts (list i64))) -> i64
+  (list-with (cat "list [" s "] flags " (str flags)) (tx s) flags counts 0))
+
+;; ============================================================================
+;; Fixed cases
+;; ============================================================================
+
+;; Valid tags, among them the examples of RFC 9110 section 8.8.3.
+(def test-valid () -> i64
+  (let ((high (cat "'" (chr 128) "x" (chr 255) "'")))
+    (progn
+      (good! "'xyzzy'" 0 0 "'xyzzy'") (good! "W/'xyzzy'" 1 0 "W/'xyzzy'") (good! "''" 0 0 "''") (good! "W/''" 1 0 "W/''")
+      (good! "'a'" 31 0 "'a'") (good! "W/'a'" 31 0 "W/'a'") (good! "'W/'" 0 0 "'W/'") (good! "'w'" 4 0 "'w'") (good! "W/'W/'" 5 0 "W/'W/'")
+      (good! "'!#$%&()*+,-./0:;<=>?@A[]^_`a{|}~'" 0 0 "'!#$%&()*+,-./0:;<=>?@A[]^_`a{|}~'")
+      ;; A backslash escapes nothing, and `,` and `*` are ordinary bytes inside a tag.
+      (good! "'a\\'" 0 0 "'a\\'") (good! "'\\'" 4 0 "'\\'") (good! "'a,b*'" 0 0 "'a,b*'")
+      (good! high 8 0 high) (good! (cat "W/" high) 9 0 (cat "W/" high)) (good! (cat "'" (chr 200) "'") 12 0 (cat "'" (chr 200) "'"))
+      (good! "  'a'" 2 2 "'a'") (good! "'a'\t " 2 0 "'a'") (good! "\t W/'' \t" 3 2 "W/''") (good! " 'W/' " 6 1 "'W/'"))))
+
+;; Every code of a single tag. The same texts are lists too, except where `kind` is 1.
+(def test-tag-errors () -> i64
+  (progn
+    (bad! "" 3 0 -3 0) (bad! "" 3 31 -3 0) (bad! " " 3 2 -3 1) (bad! "\t \t" 3 2 -3 3)
+    (bad! "w/'a'" 3 1 -4 0) (bad! "w/'a'" 3 0 -4 0) (bad! "w/'a'" 3 31 -4 0) (bad! " w/'a'" 3 3 -4 1) (bad! "w'a'" 3 1 -4 0) (bad! "w" 3 1 -4 0)
+    (bad! "W" 3 1 -4 0) (bad! "W" 3 0 -4 0) (bad! "W'a'" 3 1 -4 0) (bad! "W /'a'" 3 1 -4 0) (bad! "WW/'a'" 3 1 -4 0) (bad! "W\\'a'" 3 1 -4 0)
+    (bad! "a" 3 0 -5 0) (bad! "abc" 3 31 -5 0) (bad! "/'a'" 3 1 -5 0) (bad! " 'a'" 3 0 -5 0) (bad! "\t'a'" 3 0 -5 0) (bad! " " 3 0 -5 0) (bad! " W/'a'" 3 1 -5 0)
+    (bad! "W/" 3 1 -5 2) (bad! "W/a'" 3 1 -5 2) (bad! "W/ 'a'" 3 3 -5 2) (bad! "W/W/'a'" 3 1 -5 2) (bad! "W/*" 3 1 -5 2) (bad! "W/," 3 1 -5 2)
+    (bad! "*" 1 31 -5 0) (bad! "," 1 31 -5 0) (bad! (chr 200) 3 8 -5 0) (bad! (chr 0) 3 2 -5 0) (bad! "\n'a'" 3 2 -5 0) (bad! "\r'a'" 3 2 -5 0)
+    (bad! "' '" 3 31 -6 1) (bad! "'a b'" 3 0 -6 2) (bad! "'a\tb'" 3 2 -6 2) (bad! "'a\r\n'" 3 31 -6 2) (bad! "'a\n'" 3 31 -6 2) (bad! "W/'a b'" 3 1 -6 4)
+    (bad! (cat "'" (chr 0) "'") 3 0 -6 1) (bad! (cat "'a" (chr 31) "'") 3 0 -6 2) (bad! (cat "'a" (chr 127) "'") 3 31 -6 2) (bad! "'a " 3 2 -6 2) (bad! " ' " 3 2 -6 2)
+    (bad! (cat "'" (chr 128) "'") 3 0 -7 1) (bad! (cat "'ab" (chr 255) "'") 3 23 -7 3) (bad! (cat "W/'" (chr 195) (chr 169) "'") 3 1 -7 3)
+    (bad! "'" 3 0 -8 1) (bad! "'a" 3 0 -8 2) (bad! "W/'" 3 1 -8 3) (bad! "W/'abc" 3 1 -8 6) (bad! "'" 3 4 -8 1) (bad! " 'a" 3 2 -8 3) (bad! "'a\\" 3 0 -8 3)
+    (bad! "''" 3 4 -9 1) (bad! "W/''" 3 5 -9 3) (bad! " ''" 3 6 -9 2) (bad! "''a" 3 31 -9 1)
+    (bad! "W/'a'" 3 0 -10 0) (bad! "W/'a'" 3 30 -10 0) (bad! " W/'a'" 3 2 -10 1) (bad! "W/" 3 0 -10 0) (bad! "W/x" 3 0 -10 0)
+    (bad! "'a' " 3 0 -11 3) (bad! "'a'\t" 3 29 -11 3) (bad! "'a'b" 3 0 -11 3) (bad! "'a'b'" 3 31 -11 3) (bad! "'a''b'" 3 31 -11 3) (bad! "'''" 3 0 -11 2)
+    (bad! "'a'\n" 3 31 -11 3) (bad! "'a'  x" 3 2 -11 5) (bad! "'a'  x" 1 0 -11 3) (bad! "'a'  x" 2 0 -11 5) (bad! "W/'a'/" 3 1 -11 5) (bad! "'a' 'b'" 2 0 -11 4)
+    (bad! "'a','b'" 1 31 -11 3) (bad! "'a'," 1 31 -11 3) (bad! "'a\\'b'" 3 0 -11 4) (bad! (cat "'a'" (chr 0)) 3 31 -11 3) (bad! "'a'*" 3 31 -11 3)))
+
+;; Valid lists. Counts: weak, first tag, its size, trimmed size, high byte, tags, `*`.
+(def test-lists () -> i64
+  (progn
+    (list! "*" 0 (list 0 -1 -1 1 0 0 1)) (list! "*" 31 (list 0 -1 -1 1 0 0 1)) (list! " * " 2 (list 0 -1 -1 1 0 0 1)) (list! "\t*" 2 (list 0 -1 -1 1 0 0 1))
+    (list! "*  " 2 (list 0 -1 -1 1 0 0 1))
+    (list! "'xyzzy', 'r2d2xxxx', 'c3piozzzz'" 0 (list 0 1 5 32 0 3 0))
+    (list! "W/'xyzzy', W/'r2d2xxxx', W/'c3piozzzz'" 1 (list 1 3 5 38 0 3 0))
+    (list! "'a','b'" 0 (list 0 1 1 7 0 2 0)) (list! "'a',''" 0 (list 0 1 1 6 0 2 0)) (list! "'',W/'bc'" 1 (list 0 1 0 9 0 2 0))
+    (list! "'a' \t, \t'b'" 0 (list 0 1 1 11 0 2 0)) (list! "'a,b', 'c'" 0 (list 0 1 3 10 0 2 0))
+    (list! "  W/'ab' ,'c' " 3 (list 1 5 2 11 0 2 0)) (list! "'*', '*'" 0 (list 0 1 1 8 0 2 0))
+    (list! (cat "'a', '" (chr 200) "', 'b'") 8 (list 0 1 1 13 1 3 0)) (list! (cat "'" (chr 200) "', 'b'") 8 (list 0 1 1 8 1 2 0))
+    (list! ",'a'" 16 (list 0 2 1 4 0 1 0)) (list! "'a'," 16 (list 0 1 1 4 0 1 0)) (list! ", ,,'a' ,, 'b',\t," 16 (list 0 5 1 17 0 2 0))
+    (list! " , 'a', " 18 (list 0 4 1 6 0 1 0)) (list! "'a',,'b'" 31 (list 0 1 1 8 0 2 0))))
+
+;; Codes that only lists have, and the tag codes at a later element.
+(def test-list-errors () -> i64
+  (progn
+    (bad! "'a'," 2 0 -3 4) (bad! "'a', " 2 0 -3 5) (bad! "'a', " 2 2 -3 5) (bad! "," 2 16 -3 1) (bad! ", ,\t" 2 16 -3 4) (bad! ", " 2 18 -3 2)
+    (bad! "'a', w/'b'" 2 1 -4 5) (bad! "'a',W" 2 1 -4 4) (bad! "'a',x" 2 31 -5 4) (bad! "'a';'b'" 2 31 -11 3) (bad! "'a', W/" 2 1 -5 7)
+    (bad! "'a', 'b c'" 2 0 -6 7) (bad! "'a', 'b" 2 0 -8 7) (bad! "'a', '" 2 0 -8 6) (bad! "'a',''" 2 4 -9 5) (bad! "'a', W/'b'" 2 0 -10 5)
+    (bad! (cat "'a', '" (chr 128) "'") 2 0 -7 6)
+    (bad! "'a',\r\n'b'" 2 31 -5 4) (bad! "'a', 'b'\n" 2 31 -11 8) (bad! "'a','b' " 2 0 -11 7) (bad! "'a'  " 2 16 -11 3) (bad! "'a',  " 2 16 -11 4) (bad! "'a',b" 2 0 -5 4)
+    (bad! "* " 2 0 -11 1) (bad! "**" 2 31 -11 1) (bad! "*'a'" 2 31 -11 1) (bad! "* x" 2 0 -11 2) (bad! " *" 2 0 -5 0) (bad! " , 'a'" 2 16 -5 0) (bad! "\t," 2 16 -5 0)
+    (bad! "*, 'a'" 2 0 -12 1) (bad! "*, 'a'" 2 31 -12 1) (bad! "* ,'a'" 2 0 -12 2) (bad! "*," 2 16 -12 1) (bad! "*,*" 2 31 -12 1) (bad! " *,'a'" 2 2 -12 2)
+    (bad! "'a', *" 2 0 -12 5) (bad! "'a',*" 2 31 -12 4) (bad! ",*" 2 16 -12 1)
+    (bad! "," 2 0 -13 0) (bad! ",'a'" 2 15 -13 0) (bad! "'a',,'b'" 2 0 -13 4) (bad! "'a', ,'b'" 2 15 -13 5) (bad! " ,'a'" 2 2 -13 1) (bad! ",*" 2 0 -13 0) (bad! ",," 2 0 -13 0)))
+
+;; Budgets, and which error wins when several apply. The length comes first, even for a valid text.
+(def test-budgets () -> i64
+  (progn
+    (bad-with "max-len 0" (tx "'a'") 3 0 9 0 -2 0 0) (bad-with "max-len 4" (tx "'abc'") 3 4 9 0 -2 4 0) (bad-with "max-len 3, junk" "xxxxx" 3 3 9 0 -2 3 0)
+    (bad-with "max-len 3, trimmed" (tx "'a'    ") 3 3 9 2 -2 3 0) (bad-with "max-len 3, blank" "    " 3 3 9 2 -2 3 0) (bad-with "max-len 3, open" (tx "'a c") 3 3 9 0 -2 3 0)
+    (bad-with "max-len 7, list" (tx "'a', 'b'") 2 7 9 0 -2 7 0) (bad-with "max-len before tags" (tx "'a', 'b'") 2 7 0 0 -2 7 0) (bad-with "max-len 5, star" "*     " 2 5 9 2 -2 5 0)
+    (bad-with "max-len 0, empty" "" 3 0 0 0 -3 0 0)
+    (bad-with "tags 0" (tx "'a'") 2 9 0 0 -14 0 0) (bad-with "tags 1" (tx "'a', 'b'") 2 9 1 0 -14 5 0) (bad-with "tags 2" (tx "'a','b' , W/'c'") 2 15 2 1 -14 10 0)
+    (bad-with "tags before text" (tx "'a',x") 2 9 1 0 -14 4 0) (bad-with "tags before weak flag" "W/" 2 9 0 0 -14 0 0) (bad-with "star before tags" (tx "'a',*") 2 9 1 0 -12 4 0)
+    (bad-with "empty element before tags" (tx "'a',,") 2 9 1 0 -13 4 0) (bad-with "blank before tags" "" 2 9 0 0 -3 0 0) (bad-with "junk before tags" (tx "'a'x,") 2 9 1 0 -11 3 0)
+    (list! "'a',,,,,'b'" 16 (list 0 1 1 11 0 2 0))
+    (eq! "spare budget" (e/etag-validate (vec-of (tx "'a'")) 0 3 1152921504606846975 0) 0)
+    (filled! "spare budgets" (e/etag-list-validate-into (vec-of (tx "'a'")) 0 3 1152921504606846975 1152921504606846975 0 (dirty)) (list 0 1 1 3 0 1 0 0) nil)))
+
+;; Both comparisons of `a` and `b`, in both orders, each text cut out beside the neighbor `i` and then the next ones.
+(def- pair-with ((a str) (b str) (flags i64) (strong bool) (weak bool) (i i64)) -> i64
+  (if (fx>= i 7) 0
+    (let* ((c (neighbor i)) (v (vec-of (cat c c c a c))) (w (vec-of (cat b c b))) (x (fx+ 3 (len a))) (y (fx+ (len b) 1)) (z (fx+ y (len b))) (n (cat a " and " b)))
+      (progn
+        (same! (cat n " strong") (e/etag-strong-match? v 3 x w y z 99 flags) strong) (same! (cat n " strong 0") (e/etag-strong-match? v 3 x w 0 (len b) 99 flags) strong)
+        (same! (cat n " strong swapped") (e/etag-strong-match? w y z v 3 x 99 flags) strong) (same! (cat n " weak") (e/etag-weak-match? v 3 x w y z 99 flags) weak)
+        (same! (cat n " weak 0") (e/etag-weak-match? v 3 x w 0 (len b) 99 flags) weak) (same! (cat n " weak swapped") (e/etag-weak-match? w y z v 3 x 99 flags) weak)
+        (pair-with a b flags strong weak (fx+ i 1))))))
+
+;; `pair-with` for texts written with `'`.
+(def- pair! ((a str) (b str) (flags i64) (strong bool) (weak bool)) -> i64
+  (pair-with (tx a) (tx b) flags strong weak 0))
+
+;; The table of RFC 9110 section 8.8.3.2, then near misses, trimming and invalid texts.
+(def test-pairs () -> i64
+  (progn
+    (pair! "W/'1'" "W/'1'" 1 nil t) (pair! "W/'1'" "W/'2'" 1 nil nil) (pair! "W/'1'" "'1'" 1 nil t) (pair! "'1'" "'1'" 0 t t)
+    (pair! "'1'" "'2'" 0 nil nil) (pair! "''" "''" 0 t t) (pair! "''" "W/''" 1 nil t) (pair! "''" "'a'" 0 nil nil) (pair! "'abc'" "'abC'" 0 nil nil)
+    (pair! "'abc'" "'xbc'" 0 nil nil) (pair! "'abc'" "'ab'" 0 nil nil) (pair! "'abc'" "'bc'" 0 nil nil) (pair! "'W/'" "W/'W/'" 1 nil t) (pair! "'a'" "'A'" 0 nil nil)
+    (pair! " 'ab'" "'ab'\t" 2 t t) (pair! "  W/'ab' " "'ab'" 3 nil t) (pair! "W/'1'" "'1'" 0 nil nil) (pair! "W/'1'" "W/'1'" 0 nil nil) (pair! "'a'" "'a' " 0 nil nil)
+    (pair! "''" "''" 4 nil nil) (pair! "*" "*" 31 nil nil) (pair! "'a'" "*" 31 nil nil) (pair! "a" "a" 31 nil nil) (pair! "" "" 31 nil nil) (pair! "'a','a'" "'a','a'" 31 nil nil)
+    (pair! (cat "'" (chr 200) "'") (cat "'" (chr 200) "'") 8 t t) (pair! (cat "'" (chr 200) "'") (cat "'" (chr 201) "'") 8 nil nil) (pair! (cat "'" (chr 200) "'") (cat "'" (chr 200) "'") 0 nil nil)
+    ;; White space before a tag far into one buffer, with the other tag at the start of its own.
+    (let ((far (vec-of (cat (rep 40 "*") (tx "\t 'a'")))) (near (vec-of (tx "'a'"))))
+      (progn (ok! "far left" (e/etag-strong-match? far 40 45 near 0 3 9 2)) (ok! "far right" (e/etag-strong-match? near 0 3 far 40 45 9 2))
+             (ok! "far target" (e/etag-meta-matched? (e/etag-list-matches-into near 0 3 far 40 45 t 9 1 2 (dirty))))))
+    ;; The length budget holds for each text on its own.
+    (let ((v (vec-of (tx "'abc'   'abc'"))))
+      (progn (ok! "budget 5" (e/etag-strong-match? v 0 5 v 8 13 5 0)) (ok! "budget 4" (not (e/etag-weak-match? v 0 5 v 8 13 4 0)))
+             (ok! "budget left" (not (e/etag-strong-match? v 0 6 v 8 13 5 2))) (ok! "budget right" (not (e/etag-strong-match? v 8 13 v 0 6 5 2)))))))
+
+;; Match the target `b` against the list `a` by both comparisons, beside the neighbor `i` and then the next ones.
+(def- match-with ((name str) (a str) (b str) (flags i64) (strong bool) (weak bool) (i i64)) -> i64
+  (if (fx>= i 7) 0
+    (let* ((c (neighbor i)) (v (vec-of (cat c a c c))) (w (vec-of (cat c c b c))) (x (fx+ 1 (len a))) (y (fx+ 2 (len b))) (off (e/etag-list-validate-into v 1 x 99 9 flags (dirty)))
+           ((m1 !i64-vec) (e/etag-list-matches-into v 1 x w 2 y t 99 9 flags (dirty))) (_ (match-slots! (cat name " strong") m1 off strong 0))
+           ((m2 !i64-vec) (e/etag-list-matches-into v 1 x w 2 y nil 99 9 flags m1)))
+      (progn (match-slots! (cat name " weak") m2 off weak 0) (match-with name a b flags strong weak (fx+ i 1))))))
+
+;; Expect `w` to equal the validator's result `v`, with 32 added to slot 7 on a match.
+(def- match-slots! ((name str) (w &i64-vec) (v &i64-vec) (hit bool) (i i64)) -> i64
+  (if (fx>= i 13) (same! (cat name " matched?") (e/etag-meta-matched? w) hit)
+    (progn (eq! (cat name " slot " (str i)) (i64-vec-ref w i) (fx+ (i64-vec-ref v i) (if (and hit (fx= i 7)) 32 0))) (match-slots! name w v hit (fx+ i 1)))))
+
+;; `match-with` for texts written with `'`.
+(def- match! ((a str) (b str) (flags i64) (strong bool) (weak bool)) -> i64
+  (match-with (cat "match " b " in " a) (tx a) (tx b) flags strong weak 0))
+
+;; Lists against a target: position, weakness, `*`, and errors after a match.
+(def test-matches () -> i64
+  (progn
+    (match! "'a'" "'a'" 0 t t) (match! "'a', 'b', 'c'" "'a'" 0 t t) (match! "'a', 'b', 'c'" "'b'" 0 t t) (match! "'a', 'b', 'c'" "'c'" 0 t t) (match! "'a', 'b', 'c'" "'d'" 0 nil nil)
+    (match! "'a', 'b'" "''" 0 nil nil) (match! "'a', '', 'b'" "''" 0 t t) (match! "'abc', 'abd'" "'ab'" 0 nil nil) (match! "'ab', 'bc'" "'abc'" 0 nil nil)
+    (match! "W/'a', 'b'" "'a'" 1 nil t) (match! "W/'a', 'a'" "'a'" 1 t t) (match! "'a', W/'a'" "'a'" 1 t t) (match! "'a'" "W/'a'" 1 nil t) (match! "W/'a'" "W/'a'" 1 nil t) (match! "'a'" "\t W/'a'" 3 nil t)
+    (match! "W/'a', W/'b'" "W/'c'" 1 nil nil) (match! "*" "'a'" 0 t t) (match! "*" "W/'a'" 1 t t) (match! " * " "W/''" 3 t t) (match! "'*'" "'a'" 0 nil nil)
+    (match! "  'a' , 'b'" " 'b'\t" 2 t t) (match! ",,'a',, 'b'," "'b'" 16 t t) (match! "'a,b'" "'b'" 0 nil nil) (match! "'a,b'" "'a,b'" 0 t t)
+    ;; An error after the match, or after `*`, still refuses the list.
+    (bad! "'a', x" 2 0 -5 5) (bad! "'a', 'b" 2 0 -8 7) (bad! "'a','a'x" 2 0 -11 7) (bad! "'a','b'," 2 0 -3 8) (bad! "'a','b'," 2 6 -3 8)
+    (bad-with "match, then too many" (tx "'a','b'") 2 9 1 0 -14 4 0)))
+
+;; ============================================================================
+;; Caller arguments, buffers and size
+;; ============================================================================
+
+;; Expect -1 with offset -1 from every entry point for these arguments over `W*'a' "`, whose tag is at 2.
+(def- args! ((name str) (start i64) (end i64) (max-len i64) (flags i64)) -> i64
+  (let ((v (vec-of (tx "W*'a' 'a'")))) (progn (bad-tag name v start end max-len flags -1 -1) (bad-list name v start end max-len 9 flags -1 -1))))
+
+;; Expect a meta buffer of `n` slots, too short to use, to come back as it was, after valid and invalid calls.
+(def- short-metas ((n i64)) -> i64
+  (if (fx>= n 10) 0
+    (let* ((v (vec-of (tx "'a'"))) ((w1 !i64-vec) (e/etag-validate-into v 0 3 3 0 (i64-vec-make n 5))) ((w2 !i64-vec) (e/etag-validate-into v 0 2 3 0 w1))
+           ((w3 !i64-vec) (e/etag-list-validate-into v 0 3 3 1 0 w2)) ((w4 !i64-vec) (e/etag-list-validate-into v 0 9 3 1 0 w3))
+           ((w5 !i64-vec) (e/etag-list-matches-into v 0 3 v 0 3 t 3 1 0 w4)) ((w6 !i64-vec) (e/etag-list-matches-into v 0 3 v 0 1 t 3 1 0 w5)))
+      (progn (eq! "short meta length" (i64-vec-len w6) n) (all-five w6 0) (eq! "short meta rc" (e/etag-meta-rc w6) -1)
+             (ok! "short meta matched?" (not (e/etag-meta-matched? w6))) (eq! "short zero rc" (e/etag-meta-rc (i64-vec-make n 0)) -1)
+             (ok! "short 32 matched?" (not (e/etag-meta-matched? (i64-vec-make n 32)))) (short-metas (fx+ n 1))))))
+
+;; Expect 5 in every slot of `w` from `i` on.
+(def- all-five ((w &i64-vec) (i i64)) -> i64
+  (if (fx>= i (i64-vec-len w)) 0 (progn (eq! "short meta slot" (i64-vec-ref w i) 5) (all-five w (fx+ i 1)))))
+
+;; `etag-meta-rc` of a buffer whose code slot holds `v`, which may exceed 61 bits.
+(def- rc-with ((v int)) -> i64
+  (e/etag-meta-rc (i64-vec-set (i64-vec-make 10 0) 8 v)))
+
+;; `etag-meta-matched?` of a buffer with result code `rc` and flags `v`, which may exceed 61 bits.
+(def- hit-with ((rc int) (v int)) -> bool
+  (e/etag-meta-matched? (i64-vec-set (i64-vec-set (i64-vec-make 10 0) 8 rc) 7 v)))
+
+;; The readers on foreign buffers, with every code and with words outside 61 bits.
+(def test-readers () -> i64
+  (progn
+    (eq! "rc 0" (rc-with 0) 0) (eq! "rc -1" (rc-with -1) -1) (eq! "rc -7" (rc-with -7) -7) (eq! "rc -14" (rc-with -14) -14) (eq! "rc -15" (rc-with -15) -1) (eq! "rc 1" (rc-with 1) -1)
+    (eq! "rc 2^63-1" (rc-with 9223372036854775807) -1) (eq! "rc -2^63" (rc-with -9223372036854775808) -1) (eq! "rc 2^60" (rc-with 1152921504606846976) -1)
+    (eq! "rc -2^60-1" (rc-with -1152921504606846977) -1)
+    (ok! "hit 32" (hit-with 0 32)) (ok! "hit 63" (hit-with 0 63)) (ok! "hit 31" (not (hit-with 0 31))) (ok! "hit 64" (not (hit-with 0 64))) (ok! "hit 0" (not (hit-with 0 0)))
+    (ok! "hit -1" (not (hit-with 0 -1))) (ok! "hit after error" (not (hit-with -11 32))) (ok! "hit after junk" (not (hit-with 9223372036854775807 32)))
+    (ok! "hit 2^63-1" (not (hit-with 0 9223372036854775807))) (ok! "hit -2^63" (not (hit-with 0 -9223372036854775808)))
+    (let ((m (e/etag-meta-new)))
+      (progn (eq! "new length" (i64-vec-len m) 10) (slots! "new" m 0 (list -1 -1 -1 -1 -1 -1 -1 -1 -1 -1)) (eq! "new rc" (e/etag-meta-rc m) -1)
+             (ok! "new matched?" (not (e/etag-meta-matched? m)))))))
+
+;; Bad spans, budgets, flags and meta buffers, up to the limits of i64.
+(def test-arguments () -> i64
+  (let ((imax 1152921504606846975) (imin -1152921504606846976))
+    (progn
+      (args! "start -1" -1 5 9 0) (args! "start imin" imin 5 9 0) (args! "end 10" 2 10 99 2) (args! "end 10 at 0" 0 10 99 2) (args! "end imax" 2 imax imax 0) (args! "start > end" 5 2 9 0)
+      (args! "start = end + 1" 3 2 9 0) (args! "start > len" 10 10 9 0) (args! "start imax" imax 5 9 0) (args! "end -1" 0 -1 9 0) (args! "end -1 at 2" 2 -1 9 0)
+      (args! "imin..imax" imin imax imax 0) (args! "imax..imin" imax imin 9 0) (args! "both -1" -1 -1 9 0) (args! "max-len -1" 2 5 -1 0) (args! "max-len -1 at 0" 0 0 -1 0)
+      (args! "max-len imin" 2 5 imin 0) (args! "flags -1" 2 5 9 -1) (args! "flags 32" 2 5 9 32) (args! "flags 33 at 0" 0 0 9 33) (args! "flags 64" 2 5 9 64) (args! "flags imax" 2 5 9 imax)
+      (args! "flags imin" 2 5 9 imin) (args! "arguments before max-len" 2 5 0 32)
+      (let ((v (vec-of (tx "W*'a' 'a'"))))
+        (progn (bad-list "tags -1" v 2 5 9 -1 0 -1 -1) (bad-list "tags -1 at 0" v 0 0 9 -1 0 -1 -1) (bad-list "tags imin" v 2 5 9 imin 0 -1 -1) (bad-list "tags before max-len" v 2 5 0 -1 0 -1 -1)
+               (bad-list "tags -1 before star" v 1 2 9 -1 0 -1 -1)
+               ;; The target comes before the list, and its length budget is the same.
+               (failed! "target before list" (e/etag-list-matches-into v 0 9 v 2 4 t 4 9 0 (dirty)) -1 -1)
+               (failed! "target too long" (e/etag-list-matches-into v 1 2 v 2 5 t 2 9 0 (dirty)) -1 -1)
+               (failed! "weak target refused" (e/etag-list-matches-into v 1 2 (vec-of (tx "W/'a'")) 0 5 nil 9 9 0 (dirty)) -1 -1)))
+      (eq! "flag 1" (e/FLAG_ALLOW_WEAK) 1) (eq! "flag 2" (e/FLAG_ALLOW_WS_TRIM) 2) (eq! "flag 4" (e/FLAG_FORBID_EMPTY_TAG) 4) (eq! "flag 8" (e/FLAG_ALLOW_OBS_TEXT) 8)
+      (eq! "flag 16" (e/FLAG_ALLOW_EMPTY_ELEMENTS) 16)
+      (short-metas 0)
+      ;; The exact ten slots suffice.
+      (let* ((v (vec-of (tx "'a'"))) ((w1 !i64-vec) (e/etag-validate-into v 0 3 3 0 (i64-vec-make 10 9))) (_ (slots! "ten slots" w1 0 (list 0 1 1 3 0 1 0 0 0 -1)))
+             ((w2 !i64-vec) (e/etag-list-matches-into v 0 3 v 0 3 t 3 1 0 w1)))
+        (slots! "ten slots, match" w2 0 (list 0 1 1 3 0 1 0 32 0 -1))))))
+
+;; One buffer through success and failure of every filler; each call rewrites all ten slots.
+(def test-reuse () -> i64
+  (let* ((v (vec-of (cat (tx " W/'xyz', 'a") (chr 200) (tx "' ,*")))) (one (vec-of (tx "'a'")))
+         ((w1 !i64-vec) (e/etag-list-validate-into v 0 15 15 2 11 (dirty))) (_ (filled! "reuse 1" w1 (list 1 4 3 13 1 2 0 11) nil))
+         ((w2 !i64-vec) (e/etag-list-validate-into v 0 15 15 1 11 w1)) (_ (failed! "reuse 2" w2 -14 10))
+         ((w3 !i64-vec) (e/etag-validate-into v 1 8 7 1 w2)) (_ (filled! "reuse 3" w3 (list 1 4 3 7 0 1 0 1) nil))
+         ((w4 !i64-vec) (e/etag-list-validate-into v 16 17 1 0 0 w3)) (_ (filled! "reuse 4" w4 (list 0 -1 -1 1 0 0 1 0) nil))
+         ((w5 !i64-vec) (e/etag-list-matches-into v 16 17 one 0 3 t 3 0 0 w4)) (_ (filled! "reuse 5" w5 (list 0 -1 -1 1 0 0 1 32) t))
+         ((w6 !i64-vec) (e/etag-list-validate-into one 0 3 3 1 0 w5)) (_ (filled! "reuse 6" w6 (list 0 1 1 3 0 1 0 0) nil))
+         ((w7 !i64-vec) (e/etag-list-matches-into v 1 8 one 0 3 nil 9 1 1 w6)) (_ (filled! "reuse 7" w7 (list 1 4 3 7 0 1 0 1) nil))
+         ((w8 !i64-vec) (e/etag-validate-into v 1 7 7 1 w7)))
+    (failed! "reuse 8" w8 -8 7)))
+
+;; Emitter arguments: a bad write offset is reported before the bytes are read, a full buffer only after them.
+(def test-emitter () -> i64
+  (let ((v (vec-of (cat (tx "'ab'c d") (chr 200) (chr 127)))) (imax 1152921504606846975) (imin -1152921504606846976))
+    (progn
+      (emit-at "strong" 0 v 1 3 0 (tx "'ab'") 0) (emit-at "strong" 0 v 1 3 0 (tx "'ab'") 7) (emit-at "weak" 1 v 1 3 1 (tx "W/'ab'") 0) (emit-at "weak" 1 v 1 3 31 (tx "W/'ab'") 7)
+      (emit-at "empty" 0 v 0 0 0 (tx "''") 0) (emit-at "empty weak" 1 v 9 9 1 (tx "W/''") 3) (emit-at "high" 0 v 7 8 8 (cat (tx "'") (chr 200) (tx "'")) 2) (emit-at "one" 0 v 6 7 4 (tx "'d'") 1)
+      (unwritten! "quote at sp" 0 v 0 3 31 20 0 -6) (unwritten! "quote inside" 0 v 1 5 31 20 5 -6) (unwritten! "quote last" 0 v 1 4 31 20 5 -6) (unwritten! "space" 1 v 4 7 31 20 5 -6)
+      (unwritten! "DEL" 0 v 8 9 31 20 5 -6) (unwritten! "high, no flag" 0 v 6 8 23 20 5 -7) (unwritten! "high before DEL" 0 v 6 9 0 20 0 -7) (unwritten! "high, then DEL" 0 v 6 9 8 20 0 -6)
+      (unwritten! "empty refused" 0 v 2 2 4 20 5 -9) (unwritten! "empty weak refused" 1 v 0 0 5 20 0 -9) (unwritten! "weak refused" 1 v 1 3 30 20 5 -10) (unwritten! "weak refused, bad bytes" 1 v 0 9 0 20 0 -10)
+      (unwritten! "weak refused before empty" 1 v 2 2 4 20 0 -10) (unwritten! "bad span before weak" 1 v -1 2 0 20 0 -1) (unwritten! "bad span before empty" 0 v 10 10 4 20 0 -1)
+      (unwritten! "is-weak 2" 2 v 1 3 31 20 0 -1) (unwritten! "is-weak -1" -1 v 1 3 31 20 0 -1) (unwritten! "is-weak imax" imax v 1 3 31 20 0 -1) (unwritten! "is-weak imin" imin v 1 3 31 20 0 -1)
+      (unwritten! "sp -1" 0 v -1 3 0 20 0 -1) (unwritten! "sp > ep" 0 v 3 2 0 20 0 -1) (unwritten! "ep 10" 0 v 1 10 0 20 0 -1) (unwritten! "ep imax" 0 v 1 imax 0 20 0 -1) (unwritten! "sp imin" 0 v imin 3 0 20 0 -1)
+      (unwritten! "sp > len" 0 v 10 10 0 20 0 -1) (unwritten! "flags 32" 0 v 1 3 32 20 0 -1) (unwritten! "flags -1" 0 v 1 3 -1 20 0 -1)
+      (unwritten! "wp -1" 0 v 1 3 0 20 -1 -1) (unwritten! "wp -1, bad bytes" 0 v 0 3 0 20 -1 -1) (unwritten! "wp imin" 0 v 0 3 0 20 imin -1) (unwritten! "wp 21, bad bytes" 0 v 0 3 0 20 21 -1)
+      (unwritten! "wp imax" 0 v 1 3 0 20 imax -1) (unwritten! "wp 20" 0 v 1 3 0 20 20 -15) (unwritten! "wp 20, bad bytes" 0 v 0 3 0 20 20 -6) (unwritten! "wp 17" 0 v 1 3 0 20 17 -15)
+      (unwritten! "wp 15, weak" 1 v 1 3 1 20 15 -15) (unwritten! "no room" 0 v 0 0 0 0 0 -15) (unwritten! "one byte" 0 v 0 0 0 1 0 -15)
+      (eq! "negative output" (e/etag-emit-check 0 v 1 3 0 -5 0) -1) (eq! "wire-size quote" (e/etag-wire-size 0 v 0 3 31) -6) (eq! "wire-size high" (e/etag-wire-size 0 v 7 8 0) -7)
+      (eq! "wire-size weak" (e/etag-wire-size 1 v 1 3 0) -10) (eq! "wire-size empty" (e/etag-wire-size 0 v 1 1 4) -9) (eq! "wire-size is-weak" (e/etag-wire-size 2 v 1 3 31) -1) (eq! "wire-size sp" (e/etag-wire-size 0 v -1 3 31) -1))))
+
+;; Expect a tag and a list of 20,000 elements to pass with exact budgets and to fail one below them.
+(def test-large () -> i64
+  (let* ((n 20000) (tag (vec-of (cat (tx "'") (rep n "x") (tx "'")))) (size (fx+ n 2)) (many (vec-of (cat (rep n (tx "'a', ")) (tx "'b'")))) (chars (fx+ 3 (fx* 5 n)))
+         (blank (vec-of (cat (rep n " ") (tx "'a'") (rep n "\t")))) (commas (vec-of (cat (rep n ",") (tx "'a'")))))
+    (progn
+      (filled! "long tag" (e/etag-validate-into tag 0 size size 0 (dirty)) (list 0 1 n size 0 1 0 0) nil)
+      (ok! "long pair" (e/etag-strong-match? tag 0 size tag 0 size size 0))
+      (filled! "many tags" (e/etag-list-matches-into many 0 chars (vec-of (tx "'b'")) 0 3 t chars (fx+ n 1) 0 (dirty)) (list 0 1 1 chars 0 (fx+ n 1) 0 32) t)
+      (failed! "one tag too many" (e/etag-list-validate-into many 0 chars chars n 0 (dirty)) -14 (fx* 5 n))
+      (filled! "long blank" (e/etag-validate-into blank 0 (fx+ 3 (fx* 2 n)) 99999 2 (dirty)) (list 0 (fx+ n 1) 1 3 0 1 0 2) nil)
+      (filled! "many commas" (e/etag-list-validate-into commas 0 (fx+ n 3) 99999 1 16 (dirty)) (list 0 (fx+ n 1) 1 (fx+ n 3) 0 1 0 16) nil))))
+
+;; Expect `etag-err-msg` to give `want` for the codes `-i`, `-i-1` and so on, and one common text past the last code.
+(def- messages! ((i i64) (want (list str))) -> i64
+  (if (null want)
+    (progn (str! "message past the end" (e/etag-err-msg (fx- i)) "unknown etag_checked error") (str! "message 1" (e/etag-err-msg 1) "unknown etag_checked error"))
+    (progn (str! (cat "message " (str i)) (e/etag-err-msg (fx- i)) (car want)) (messages! (fx+ i 1) (cdr want)))))
+
+;; Text of every result code.
+(def test-messages () -> i64
+  (messages! 0
+    (list "ok" "bad bounds, budgets, flags, target, weak marker, write offset or meta buffer" "longer than max-len" "text ends where a tag is due" "malformed weak prefix"
+          "no quote where a tag must open" "byte not allowed inside a tag" "byte above 0x7F refused by flags" "tag never closed" "empty tag refused by flags" "weak tag refused by flags"
+          "unexpected byte after a tag or *" "* mixed with other elements" "empty list element" "more than max-tags tags" "tag does not fit")))
+
+;; ============================================================================
+;; Reference: works on strings, with one function per grammar rule, and keeps every tag. It shares no code or method
+;; with the scanner.
+;; ============================================================================
+
+;; A tag: the bytes between its quotes, whether it is weak, and where the first of them is.
+(struct Tag (text str) (weak bool) (off i64))
+
+;; The tag at an offset and the offset after it, or an error.
+(data One
+  (Good (tag Tag) (next i64))
+  (Bad (code i64) (off i64)))
+
+;; The tags of a list (none for `*`) and the offset after its last token, or an error.
+(data Many
+  (Tags (tags (list Tag)) (stop i64))
+  (Star (stop i64))
+  (Wrong (code i64) (off i64)))
+
+;; Flags and `max-tags`.
+(type Cfg (tuple i64 i64))
+
+;; True iff the flag word `flags`, 0..31, holds the flag that is worth `bit`.
+(def- has? ((flags i64) (bit i64)) -> bool
+  (fx= (mod (/ flags bit) 2) 1))
+
+;; `s[i]` as a string, or "" past the end.
+(def- ch ((s str) (i i64)) -> str
+  (if (fx>= i (len s)) "" (sub s i (fx+ i 1))))
+
+;; First index from `i` on that is no white space.
+(def- blank-end ((s str) (i i64)) -> i64
+  (if (or (equal (ch s i) " ") (equal (ch s i) "\t")) (blank-end s (fx+ i 1)) i))
+
+;; Code for the byte `c` inside a tag, or 0. Every ASCII etagc is spelled out.
+(def- inner-code ((c str) (flags i64)) -> i64
+  (cond
+    ((fx>= (string-find "!#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~" c 0) 0) 0)
+    ((fx< (byte c 0) 128) -6)
+    ((has? flags 8) 0)
+    (t -7)))
+
+;; First index in `i..stop` whose byte may not be inside a tag, or -1.
+(def- first-bad ((s str) (i i64) (stop i64) (flags i64)) -> i64
+  (cond ((fx>= i stop) -1) ((fx< (inner-code (ch s i) flags) 0) i) (t (first-bad s (fx+ i 1) stop flags))))
+
+;; The rest of a tag whose bytes start at `i`: find the closing quote first, then look at the bytes before it.
+(def- ref-body ((s str) (i i64) (weak bool) (flags i64)) -> One
+  (let* ((close (string-find s "\"" i)) (stop (if (fx< close 0) (len s) close)) (b (first-bad s i stop flags)))
+    (cond
+      ((fx>= b 0) (Bad (inner-code (ch s b) flags) b))
+      ((fx< close 0) (Bad -8 (len s)))
+      ((and (fx= close i) (has? flags 4)) (Bad -9 i))
+      (t (Good (make-tag (sub s i close) weak i) (fx+ close 1))))))
+
+;; The tag at `i`.
+(def- ref-tag ((s str) (i i64) (flags i64)) -> One
+  (let ((c (ch s i)))
+    (cond
+      ((equal c "") (Bad -3 i))
+      ((equal c "\"") (ref-body s (fx+ i 1) nil flags))
+      ((equal c "w") (Bad -4 i))
+      ((not (equal c "W")) (Bad -5 i))
+      ((not (equal (ch s (fx+ i 1)) "/")) (Bad -4 i))
+      ((not (has? flags 1)) (Bad -10 i))
+      ((not (equal (ch s (fx+ i 2)) "\"")) (Bad -5 (fx+ i 2)))
+      (t (ref-body s (fx+ i 3) t flags)))))
+
+;; Start of the text proper.
+(def- ref-start ((s str) (flags i64)) -> i64
+  (if (has? flags 2) (blank-end s 0) 0))
+
+;; The whole text as one tag.
+(def- ref-one ((s str) (max-len i64) (flags i64)) -> One
+  (if (fx> (len s) max-len) (Bad -2 max-len)
+    (match (ref-tag s (ref-start s flags) flags)
+      ((Bad c o) (Bad c o))
+      ((Good g next)
+       (let ((z (if (has? flags 2) (blank-end s next) next)))
+         (if (fx< z (len s)) (Bad -11 z) (Good g next)))))))
+
+;; The tags `xs` of a text whose last token stops at `i`.
+(def- ref-end ((s str) (i i64) (flags i64) (xs (list Tag))) -> Many
+  (if (and (fx< i (len s)) (not (has? flags 2))) (Wrong -11 i) (Tags xs i)))
+
+;; What follows a tag that stops at `i`; `xs` are the tags so far, the last one first.
+(def- ref-after ((s str) (i i64) (cfg Cfg) (xs (list Tag))) -> Many
+  (let* ((q (blank-end s i)) (c (ch s q)))
+    (cond ((equal c "") (ref-end s i (at cfg 0) xs)) ((equal c ",") (ref-element s (fx+ q 1) cfg xs)) (t (Wrong -11 q)))))
+
+;; The element after the comma before `i`, or the first one.
+(def- ref-element ((s str) (i i64) (cfg Cfg) (xs (list Tag))) -> Many
+  (let* ((q (blank-end s i)) (c (ch s q)) (empty (has? (at cfg 0) 16)))
+    (cond
+      ((equal c "") (if (and empty (not (null xs))) (ref-end s i (at cfg 0) xs) (Wrong -3 q)))
+      ((equal c ",") (if empty (ref-element s (fx+ q 1) cfg xs) (Wrong -13 q)))
+      ((equal c "*") (Wrong -12 q))
+      ((fx= (len xs) (at cfg 1)) (Wrong -14 q))
+      (t (match (ref-tag s q (at cfg 0))
+           ((Bad code o) (Wrong code o))
+           ((Good g next) (ref-after s next cfg (cons g xs))))))))
+
+;; The whole text as a list.
+(def- ref-list ((s str) (max-len i64) (cfg Cfg)) -> Many
+  (let* ((flags (at cfg 0)) (i (ref-start s flags)) (c (ch s i)))
+    (cond
+      ((fx> (len s) max-len) (Wrong -2 max-len))
+      ((or (equal c " ") (equal c "\t")) (Wrong -5 i))
+      ((equal c "*")
+       (let* ((j (fx+ i 1)) (q (blank-end s j)) (d (ch s q)))
+         (cond ((equal d ",") (Wrong -12 q)) ((not (equal d "")) (Wrong -11 q)) ((and (fx< j q) (not (has? flags 2))) (Wrong -11 j)) (t (Star j)))))
+      (t (ref-element s i cfg nil)))))
+
+;; True iff the tags compare equal, strongly when `strong`.
+(def- ref-equal? ((a Tag) (b Tag) (strong bool)) -> bool
+  (and (equal (tag-text a) (tag-text b)) (not (and strong (or (tag-weak a) (tag-weak b))))))
+
+;; True iff some tag of `xs` compares equal to `g`.
+(def- ref-any? ((xs (list Tag)) (g Tag) (strong bool)) -> bool
+  (and (not (null xs)) (or (ref-equal? (car xs) g strong) (ref-any? (cdr xs) g strong))))
+
+;; True iff some tag of `xs` has a byte above 0x7F.
+(def- ref-high? ((xs (list Tag))) -> bool
+  (and (not (null xs)) (or (any-high? (tag-text (car xs)) 0) (ref-high? (cdr xs)))))
+
+;; Slots 0..7 for the tags `xs`, the last one first, of a list from `from` to `stop` in a text placed at `start`.
+(def- ref-slots ((xs (list Tag)) (start i64) (from i64) (stop i64) (last i64)) -> (list i64)
+  (let ((g (nth (fx- (len xs) 1) xs)))
+    (list (if (tag-weak g) 1 0) (fx+ start (tag-off g)) (len (tag-text g)) (fx- stop from) (if (ref-high? xs) 1 0) (len xs) 0 last)))
+
+;; Expect `w` to hold the list result `m` of a text placed at `start`; `g` is the target, if there is one.
+(def- many! ((name str) (w &i64-vec) (m Many) (start i64) (from i64) (flags i64) (g (? Tag)) (strong bool)) -> i64
+  (match m
+    ((Wrong c o) (failed! name w c (fx+ start o)))
+    ((Star stop) (let ((hit (not (null g)))) (filled! name w (list 0 -1 -1 (fx- stop from) 0 0 1 (if hit (fx+ flags 32) flags)) hit)))
+    ((Tags xs stop)
+     (let ((hit (if (null g) nil (ref-any? xs g strong)))) (filled! name w (ref-slots xs start from stop (if hit (fx+ flags 32) flags)) hit)))))
+
+;; Expect `w` to hold the single tag result `r`.
+(def- one! ((name str) (w &i64-vec) (r One) (start i64) (from i64) (flags i64)) -> i64
+  (match r ((Bad c o) (failed! name w c (fx+ start o))) ((Good g next) (filled! name w (ref-slots (list g) start from next flags) nil))))
+
+;; Target text `i`. Some are weak, empty, padded, high or no tag at all.
+(def- target ((i i64)) -> str
+  (tx (nth (mod i 13) (list " W/'a'" "'a'" "W/'a'" "'b'" "''" "'aa'" "W/''" " 'a'" (cat "'" (chr 200) "'") "'a" "'xyz'" "W/'b'\t" "w/'a'"))))
+
+;; Compare every entry point with the reference for `s`, placed beside neighbors that depend on `i`, with a target, a
+;; length budget and a tag budget that depend on `i` too.
+(def- compare! ((s str) (flags i64) (i i64) (w !i64-vec)) -> !i64-vec
+  (let* ((c (neighbor i)) (start (mod i 4)) (n (len s)) (end (fx+ start n)) (max-len (if (and (fx> n 0) (fx= (mod i 19) 7)) (fx- n 1) (fx+ n (mod i 3)))) (tags (mod (/ i 3) 9)) (u (target i)) (tn (fx+ 1 (len u)))
+         (v (vec-of (cat (rep start c) s (neighbor (/ i 7)) c))) (tv (vec-of (cat (neighbor (/ i 5)) u c))) (name (cat "reference [" s "] flags " (str flags) " target " u))
+         (from (ref-start s flags)) (one (ref-one s max-len flags)) (goal (ref-one u max-len flags)) (many (ref-list s max-len (vec flags tags)))
+         ((w1 !i64-vec) (e/etag-validate-into v start end max-len flags w)) (_ (one! (cat name " tag") w1 one start from flags))
+         ((w2 !i64-vec) (e/etag-list-validate-into v start end max-len tags flags w1)) (_ (many! (cat name " list") w2 many start from flags nil t))
+         ((w3 !i64-vec) (e/etag-list-matches-into v start end tv 1 tn t max-len tags flags w2)) (_ (goal! (cat name " strong list") w3 many goal start from flags t))
+         ((w4 !i64-vec) (e/etag-list-matches-into v start end tv 1 tn nil max-len tags flags w3)) (_ (goal! (cat name " weak list") w4 many goal start from flags nil)))
+    (progn
+      (same! (cat name " strong") (e/etag-strong-match? v start end tv 1 tn max-len flags) (ref-pair? one goal t))
+      (same! (cat name " weak") (e/etag-weak-match? tv 1 tn v start end max-len flags) (ref-pair? one goal nil))
+      w4)))
+
+;; `many!` when the target `goal` is valid, else a bad argument.
+(def- goal! ((name str) (w &i64-vec) (m Many) (goal One) (start i64) (from i64) (flags i64) (strong bool)) -> i64
+  (match goal ((Bad _ _) (failed! name w -1 -1)) ((Good g _) (many! name w m start from flags g strong))))
+
+;; True iff both results are tags that compare equal.
+(def- ref-pair? ((a One) (b One) (strong bool)) -> bool
+  (match a ((Bad _ _) nil) ((Good x _) (match b ((Bad _ _) nil) ((Good y _) (ref-equal? x y strong))))))
+
+;; Compare every text of up to `depth` more pieces after `s`.
+(def- every-text ((s str) (pieces (list str)) (all (list str)) (depth i64) (i i64) (w !i64-vec)) -> !i64-vec
+  (if (or (null pieces) (fx= depth 0)) w
+    (let* ((y (cat s (car pieces))) ((w1 !i64-vec) (compare! y (mod (/ i 2) 32) i w))
+           ((w2 !i64-vec) (every-text y all all (fx- depth 1) (mod (fx+ (fx* i 37) 11) 1000003) w1)))
+      (every-text s (cdr pieces) all depth (fx+ i 1) w2))))
+
+;; Next state of a 31-bit linear congruential generator.
+(def- next ((x i64)) -> i64
+  (mod (+ (* x 1103515245) 12345) 2147483648))
+
+;; Number in `0..n-1` from the high bits of state `x`.
+(def- pick ((x i64) (n i64)) -> i64
+  (mod (/ x 4096) n))
+
+;; Member of `xs` chosen by state `x`.
+(def- choose ((x i64) (xs (list str))) -> str
+  (nth (pick x (len xs)) xs))
+
+;; Random list of up to `n` further elements after `s`.
+(def- random-list ((s str) (x i64) (n i64)) -> str
+  (let* ((y (next x)) (z (next (fx+ y 977)))
+         (g (choose x (list "'a'" "'b'" "'a'" "W/'a'" "W/'b'" "'aa'" "''" "W/''" "'xyz'" "'a,b'" "'xyz'" (cat "'" (chr 200) "'") "'b'" "" "'a'" "*" "'a b'" "W/'xyz'" "w/'a'")))
+         (s1 (cat s g)))
+    (if (fx<= n 0) s1 (random-list (cat s1 (choose y (list "," ", " " , " "," ", " "\t,\t" ",," ", " "," " "))) z (fx- n 1)))))
+
+;; `s` with `x` in place of byte `i`.
+(def- replace ((s str) (i i64) (x str)) -> str
+  (cat (sub s 0 i) x (sub s (fx+ i 1) (len s))))
+
+;; `n` random lists under random flags, each also with one byte replaced and with one removed.
+(def- random-loop ((n i64) (x i64) (w !i64-vec)) -> !i64-vec
+  (if (fx<= n 0) w
+    (let* ((y (next (fx+ x n))) (z (next y)) (s (tx (cat (choose y (list "" "" "" " " "\t ")) (random-list "" x (pick z 5)) (choose z (list "" "" "" " " " \t")))))
+           (flags (if (fx= (pick (next y) 2) 0) 27 (pick (next z) 32))) (k (fx+ 1 (len s))) (t1 (cat s "x")) (c (if (fx= (mod n 2) 0) (choose y (list "\"" "," " " "*" "W" "/" "w" "\t" "a" "")) (chr (pick z 256))))
+           ((w1 !i64-vec) (compare! s flags (fx+ n x) w)) ((w2 !i64-vec) (compare! (replace t1 (pick (fx+ y 13) k) c) flags (fx+ n y) w1)))
+      (random-loop (fx- n 1) (next z) (compare! (if (equal s "") s (replace s (pick (next (fx+ y 5)) (len s)) "")) flags (fx+ n z) w2)))))
+
+;; `f` with byte `b` at the place marked `_`.
+(def- fill ((f str) (b i64)) -> str
+  (let ((i (string-find f "_" 0))) (cat (tx (sub f 0 i)) (chr b) (tx (sub f (fx+ i 1) (len f))))))
+
+;; Every byte value from `b` on in each frame of `fs`, under two flag words.
+(def- every-byte ((fs (list str)) (b i64) (w !i64-vec)) -> !i64-vec
+  (cond
+    ((null fs) w)
+    ((fx>= b 256) (every-byte (cdr fs) 0 w))
+    (t (let ((s (fill (car fs) b))) (every-byte fs (fx+ b 1) (compare! s 1 (fx+ 12 (fx* 5 b)) (compare! s 27 (fx+ 9 (fx* 7 b)) w)))))))
+
+;; Expect the emitter to accept each byte from `b` on exactly when the reference does, and to write a tag that
+;; validates back to the same byte.
+(def- emit-bytes ((b i64) (flags i64)) -> i64
+  (if (fx>= b 256) 0
+    (let* ((c (chr b)) (v (vec-of (cat "a" c "b"))) (code (inner-code c flags)))
+      (progn
+        (if (fx< code 0) (unwritten! (cat "emit byte " (str b)) 0 v 0 3 flags 9 2 code) (emit-at (cat "emit byte " (str b)) 1 v 1 3 flags (cat (tx "W/'") c "b" (tx "'")) 2))
+        (emit-bytes (fx+ b 1) flags)))))
+
+;; All reference comparisons, through one reused meta buffer.
+(def test-reference () -> i64
+  (let* ((q (chr 34)) (all (list q "W/" "a" "," "*" " " (chr 200) (cat q "a" q))) (few (list q "," "a" "W/" " "))
+         ((w1 !i64-vec) (every-text "" all all 5 0 (compare! "" 0 0 (dirty))))
+         ((w2 !i64-vec) (every-text "" few few 6 3 w1))
+         ((w3 !i64-vec) (every-byte (list "_'a'" "'a'_" "'_'" "'a_a'" "W_'a'" "_/'a'" "W/_a'" "'a',_" "'a'_'b'" "'a' _ 'a'" "*_" "_*" "W/'a_" "_") 0 w2))
+         ((w4 !i64-vec) (random-loop 50000 20240507 w3)))
+    (progn (emit-bytes 0 1) (emit-bytes 0 9) (eq! "reference" (i64-vec-ref w4 10) 7777))))
+
+;; ============================================================================
+;; Allocation probe and entry point
+;; ============================================================================
+
+;; One round over every public function that must not allocate, `n` times; returns how many rounds went wrong. The
+;; readers also see a full 64-bit word in the code slot (`wide-rc`) and in the flags slot (`wide-flags`).
+(def- spin ((n i64) (v &u8-vec) (end i64) (out !u8-vec) (w !i64-vec) (wide-rc &i64-vec) (wide-flags &i64-vec) (wrong i64)) -> i64
+  (if (fx<= n 0) wrong
+    (let* ((flags (fx+ (fx+ (e/FLAG_ALLOW_WEAK) (e/FLAG_ALLOW_WS_TRIM)) (fx+ (e/FLAG_FORBID_EMPTY_TAG) (fx+ (e/FLAG_ALLOW_OBS_TEXT) (e/FLAG_ALLOW_EMPTY_ELEMENTS)))))
+           ((w0 !i64-vec) (e/etag-list-validate-into v 0 1 99 9 flags w)) (r0 (e/etag-meta-rc w0))
+           ((w1 !i64-vec) (e/etag-list-validate-into v 2 (fx- end 1) 99 9 flags w0)) (r1 (e/etag-meta-rc w1))
+           ((w2 !i64-vec) (e/etag-list-validate-into v 2 end 99 9 flags w1)) (r2 (e/etag-meta-rc w2))
+           ((w3 !i64-vec) (e/etag-validate-into v 2 10 99 flags w2)) (r3 (e/etag-meta-rc w3))
+           ((w4 !i64-vec) (e/etag-validate-into v 2 9 99 flags w3)) (r4 (e/etag-meta-rc w4))
+           ((w5 !i64-vec) (e/etag-list-matches-into v 2 end v 2 10 t 99 9 flags w4)) (m1 (e/etag-meta-matched? w5))
+           ((w6 !i64-vec) (e/etag-list-matches-into v 2 end v 2 10 nil 99 9 flags w5)) (m2 (e/etag-meta-matched? w6))
+           (r5 (e/etag-validate v 2 end 99 flags)) (ok1 (e/etag-valid? v 2 10 99 flags))
+           (m3 (e/etag-strong-match? v 2 10 v 2 10 99 flags)) (m4 (e/etag-weak-match? v 2 10 v 2 10 99 flags))
+           (size (e/etag-wire-size 1 v 6 9 flags)) (r6 (e/etag-emit-check 1 v 6 9 flags 64 1))
+           ((o0 !u8-vec) (e/etag-emit-into 1 v 5 9 flags out 60)) ((o1 !u8-vec) (e/etag-emit-into 1 v 6 9 flags o0 3)) ((o2 !u8-vec) (e/etag-emit-into 0 v 6 9 flags o1 0)) (msg (e/etag-err-msg r1))
+           (ok2 (and (fx= r0 0) (fx= r1 -8) (fx= r2 0) (fx= r3 0) (fx= r4 -8) (fx= r5 -11) (fx= r6 7) (fx= size 7) (not m1) m2 ok1 (not m3) m4 (fx= (u8-vec-ref o2 3) 200) (fx= (u8-vec-ref o2 60) 0) (fx= (byte msg 0) 116)
+                     (fx= (e/etag-meta-rc wide-rc) -1) (not (e/etag-meta-matched? wide-rc)) (fx= (e/etag-meta-rc wide-flags) 0) (not (e/etag-meta-matched? wide-flags)))))
+      (spin (fx- n 1) v end o2 w6 wide-rc wide-flags (if ok2 wrong (fx+ wrong 1))))))
+
+;; `n` rounds over a list that uses every token kind; the bytes before it make `start` 0 invalid.
+(def- probe-rounds ((n i64)) -> i64
+  (let ((s (cat (tx "*, W/'ab") (chr 200) (tx "' ,,'a',\t'xyz'")))) (spin n (vec-of s) (len s) (u8-vec-make 64 0) (e/etag-meta-new)
+      (i64-vec-set (i64-vec-make 10 0) 8 9223372036854775807) (i64-vec-set (i64-vec-make 10 0) 7 9223372036854775807) 0)))
+
+;; Setup alone, the baseline for `gc-probe-10000`.
+(def gc-probe-0 () -> str
+  (if (fx= (probe-rounds 0) 0) "ETAG_CHECKED_ALLOC_OK" "ETAG_CHECKED_ALLOC_BAD"))
+
+;; The same setup plus 10,000 rounds; the runner requires exactly the same allocation.
+(def gc-probe-10000 () -> str
+  (if (fx= (probe-rounds 10000) 0) "ETAG_CHECKED_ALLOC_OK" "ETAG_CHECKED_ALLOC_BAD"))
+
+;; Run every suite.
+(def main () -> str
+  (progn
+    (test-valid) (test-tag-errors) (test-lists) (test-list-errors) (test-budgets) (test-pairs) (test-matches) (test-readers) (test-arguments) (test-reuse) (test-emitter) (test-large)
+    (test-messages) (test-reference) (eq! "reuse probe" (probe-rounds 100) 0)
+    "ETAG_CHECKED_OK ALL_TESTS_PASSED"))
