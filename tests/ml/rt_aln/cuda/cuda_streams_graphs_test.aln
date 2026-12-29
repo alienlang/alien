@@ -1042,6 +1042,26 @@
           (equal (called closed 'mem-free) (list (slot-base 2) (slot-base 4) (slot-base 6)))))
        (ck "257 mixed insertions and removals keep every index invariant" (let* ((mixed (walk-slots s 0 79 nil)) (empty (walk-slots mixed 0 83 t))) (and (= (len (Mock-mem (driver mixed))) 257) (fx<= (index-height mixed) 10) (null (g/Session-buffers (session empty)))))))))
 
+;; Poison driver: every call aborts, so any pre-refusal driver call fails loudly.
+(struct Poison)
+(impl (g/CudaStreamsDriver Poison)
+  (def cuda-streams-call! ((m Poison) (op sym) (a int) (b int) (c int)) -> (pair Poison g/DriverReply)
+    (error "unexpected driver call in a refusal")))
+;; Gap rows: pre-call refusals reach no driver call.
+(def- gap-checks () -> i64
+  (let* ((s0 (session (start)))
+         (zero (g/buffer-alloc! (g/outcome-new s0 (make-Poison)) 0))
+         (pg (g/graph-begin! (g/outcome-new s0 (make-Poison)) -2))
+         (base (start))
+         (raw (g/buffer-alloc! base 64))
+         (ptr (g/Outcome-value raw))
+         (alloc (ok raw))
+         (first (ok (g/buffer-free! alloc ptr)))
+         (stale (g/buffer-free! (g/outcome-new (session first) (make-Poison)) ptr)))
+    (+ (ck "gap alloc 0 refused before driver" (equal (g/Outcome-code zero) "ERR_INVALID_ARG"))
+       (ck "gap pg -2 refused before driver" (equal (g/Outcome-code pg) "ERR_INVALID_ARG"))
+       (ck "gap stale free refused before driver" (equal (g/Outcome-code stale) "ERR_STALE_HANDLE")))))
+
 ;; Standalone ELF and alien-run use the same assertions and count.
 (def main () -> i64 (!io !try)
   (+ (stream-checks) (borrowed-checks) (limit-checks) (event-checks) (graph-checks)
@@ -1049,7 +1069,7 @@
      (pointer-checks) (index-checks) (buffer-scale-checks)
      (fatal-checks '(3 4 46 201 214 700 702 709 710 714 715 716 717 718 719 803 810 911) 0)
      (recoverable-checks) (drain-checks) (external-checks) (pin-checks) (stuck-checks) (driver-contract-checks)
-     (close-capture-checks) (fork-cleanup-checks) (forgotten-fork-checks) (quarantine-checks) (stream-ownership-checks) (reference-checks) (tree-checks)))
+     (close-capture-checks) (fork-cleanup-checks) (forgotten-fork-checks) (quarantine-checks) (stream-ownership-checks) (reference-checks) (tree-checks) (gap-checks)))
 
 ;; Emit the actual executed check count and fail via the test assertion itself.
 (def xa-cli-main () (!io !try)

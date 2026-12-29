@@ -549,6 +549,32 @@
     (check "half tmap" (hb/hopper-blackwell-fa4-cg2-half-tmap
                           (mock-ctx cell) 1048576 2 8 512 0 64 2))))
 
+;; Gap rows: each invalid request is declined ((ok 0) or nil for work) with no launch.
+(def- test-fa4-gap-rows () -> any (!actors !dyn)
+  (let* ((cell (new-cell)) (ctx (mock-ctx cell)))
+    (check-eq "gap head_dim 64" (cons 'ok 0)
+              (hb/hopper-blackwell-fa4-try-bf16-fwd
+                ctx (fa4-ptrs 6) (list 1 8 4 128 128 64) 0.1 0 0))
+    (check-eq "gap queries 64" (cons 'ok 0)
+              (hb/hopper-blackwell-fa4-try-bf16-fwd
+                ctx (fa4-ptrs 6) (list 1 8 4 64 128 128) 0.1 0 0))
+    (check-eq "gap NaN scale" (cons 'ok 0)
+              (hb/hopper-blackwell-fa4-try-bf16-fwd
+                ctx (fa4-ptrs 6) (list 1 8 4 128 128 128) (bits->f64 9221120237041090560) 0 0))
+    (check-eq "gap planner head_dim 64" nil
+              (hb/hopper-blackwell-fa4-plan-launch (map 'mode 0 'd 64 'b 1 'hq 8 'hkv 4 'sq 128 'sk 128 'flags 8 'scale-bits 1040187392 'vscale-bits 1073741824 'num-sms 152 'ptr-req-nz 1 'ptr-or16 0 'ptr-or4 0)))
+    (check-eq "gap planner queries 64" nil
+              (hb/hopper-blackwell-fa4-plan-launch (map 'mode 0 'd 128 'b 1 'hq 8 'hkv 4 'sq 64 'sk 128 'flags 8 'scale-bits 1040187392 'vscale-bits 1073741824 'num-sms 152 'ptr-req-nz 1 'ptr-or16 0 'ptr-or4 0)))
+    (check-eq "gap work overflow" nil
+              (hb/hopper-blackwell-fa4-plan-launch (map 'mode 0 'd 128 'b 1073741824 'hq 1 'hkv 1 'sq 128 'sk 128 'flags 8 'scale-bits 1040187392 'vscale-bits 1073741824 'num-sms 152 'ptr-req-nz 1 'ptr-or16 0 'ptr-or4 0)))
+    (check-eq "gap Inf vscale" (cons 'ok 0)
+              (hb/hopper-blackwell-fa4-try-fp8-fwd
+                ctx (fa4-ptrs 5) (list 1 8 4 128 128 128) 0.1 (bits->f64 9218868437227405312) 0))
+    (check-eq "gap tiny scale 1e-40" (cons 'ok 0)
+              (hb/hopper-blackwell-fa4-try-bf16-fwd
+                ctx (fa4-ptrs 6) (list 1 8 4 128 128 128) 1.0e-40 0 0))
+    (check-eq "gap no launches" 0 (len (logs cell 'launch)))))
+
 ;; All six cast pairs launch, with vector and scalar-tail geometry.
 (def- test-cast () -> any (!actors !dyn)
   (let* ((cell (new-cell)) (ctx (mock-ctx cell))
@@ -1139,7 +1165,7 @@
 (def xa-cli-main () -> i64 (!actors !dyn !io)
   (test-ownership)
   (test-fa4-base) (test-fa4-cg2) (test-fa4-b256) (test-fa4-bwd)
-  (test-fa4-gates) (test-fa4-errors)
+  (test-fa4-gates) (test-fa4-errors) (test-fa4-gap-rows)
   (test-cast) (test-scale8) (test-scale8-errors)
   (test-p2p) (test-p2p-errors) (test-ring)
   (test-moe-single) (test-moe-forward) (test-moe-sync)
