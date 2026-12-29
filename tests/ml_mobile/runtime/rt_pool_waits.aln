@@ -11,11 +11,21 @@
   ((pool c-ptr) (threads u32) (stack u64) (unpinned i32) (used c-ptr)) -> i32)
 (extern-c c-pool-run "ampk_pool_run" ((pool c-ptr) (total u32) (fn c-ptr) (ctx c-ptr)) -> i32)
 (extern-c c-pool-destroy "ampk_pool_destroy" ((pool c-ptr)) -> void)
+(extern-c c-read-metric "mlm_real_pool_host"
+  ((base i64) (op i64) (path c-str) (text c-ptr) (out c-ptr) (pad i64)) -> i64)
 (extern-c c-callback "mlm_pool_audit_cb" ((kind u32)) -> c-ptr)
 (extern-c c-probe-init "mlm_pool_probe_init" ((p c-ptr)) -> i64)
 (extern-c c-reset "mlm_pool_probe_reset" ((mode i64)) -> i64)
 (extern-c c-read "mlm_pool_probe_read" ((slot i64)) -> i64)
 (extern-c c-arm "mlm_pool_probe_arm" () -> i64)
+
+;; Exercise the real libc sysfs path, not the host-operation interposer used for topology.
+(def- check-read-metric ((base str) (text int) (out int)) -> bool (!ffi !io)
+  (let* ((rc (c-read-metric 0 20 base text out 0)) (value (ffi-read-u64 out 0)))
+    (if (and (= rc 1) (= value 4242) (= (c-read-metric 0 20 (cat base "-bad") text out 0) 0)
+             (= (c-read-metric 0 20 (cat base "-missing") text out 0) 0))
+      (progn (print "[PASS] pool sysfs: real open/read/close accepts a value and rejects overflow and a missing file") t)
+      (progn (print-err (cat "[FAIL] pool sysfs read: rc=" (str rc) ", value=" (str value))) nil))))
 
 ;; Initialize with six synthetic CPUs and confirm the observed opens and all three worker masks.
 (def- check-paths ((pool int) (mode i64) (paths i64) (metric str)) -> bool (!ffi !io)
@@ -93,13 +103,14 @@
                  (ffi-read-ptr out 0)
                  0))
          (_ (c-alarm 10))
-         (posix (fx> (len (sys-argv)) 1))
+         (posix (equal (at (sys-argv) 1) "--posix-condvar"))
          (ok (and (not (= items 0)) (not (= pool 0)) (not (= probe 0))
                   (fx= (c-probe-init probe) 0)
                   (if posix
                     (and (check-waits pool items 5 "POSIX condvar, four threads, six CPUs")
                          (check-waits pool items 6 "POSIX condvar, four threads, one CPU"))
-                    (and (check-paths pool 1 6 "/cpufreq/cpuinfo_max_freq")
+                    (and (check-read-metric (at (sys-argv) 1) probe items)
+                         (check-paths pool 1 6 "/cpufreq/cpuinfo_max_freq")
                          (check-paths pool 2 12 "/cpufreq/scaling_max_freq")
                          (check-waits pool items 4 "futex, four threads, six CPUs")
                          (check-waits pool items 3 "futex, four threads, one CPU"))))))

@@ -12,8 +12,8 @@
   ;; Host-sysroot-stubbed Apple/Android glue reserve (Section 7.11, 4,000 B).
   (def- kernel-unlanded-reserve () -> i64 4000)
 
-  ;; Fixed hosted POSIX open+pool+ffi reserve. It covers ampk_pool.c, the five Alien-S objects of the native open
-  ;; and the FFI state; gate-hosted measures all seven against it.
+  ;; Fixed hosted POSIX open+pool+ffi reserve. It covers ampk_pool.c, the five Alien-S objects of the native open,
+  ;; the FFI state and the pool bridge; gate-hosted measures all eight against it.
   (def- core-unlanded-reserve () -> i64 25500)
 
   ;; Combined unlanded host-sysroot component reserves charged to every profile budget.
@@ -65,7 +65,7 @@
   ;; Add up the rows of several objects.
   (def- size-rows ((rows (list str))) -> i64 (if (null rows) 0 (fx+ (size-row (car rows)) (size-rows (cdr rows)))))
 
-  ;; Charge all hosted code and data, including the six Alien-S objects, to the existing hosted reserve.
+  ;; Charge all hosted code and data, including the seven Alien-S objects, to the existing hosted reserve.
   (def- gate-hosted ((cl str) (fdir str) (dir str)) -> i64 (!io !fs-ro !exec)
     (let* ((sz (sh/sys-which "size")) (obj (cat dir "/hosted.o"))
            (cc (sh/exec-cmd (cons cl (append (base-flags) (list "-Os" "-r" "-nostdlib" "ext/ml_mobile/ampk_pool.c" "-o" obj))) ""))
@@ -73,14 +73,19 @@
            (hr (tc/build-open-host "aarch64-linux" api))
            (ffi (cat dir "/hosted_ffi.o"))
            (fr (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" "ext/ml_mobile/build_ffi_state.aln" "aarch64-none" ffi) ""))
-           (r (if (or (null sz) (not (fx= (at fr 0) 0)) (not (fx= (at hr 0) 0))) (vec 1 "" (cat (at fr 2) (at hr 2)))
-                (sh/exec-cmd (append (list (str sz) obj (cat fdir "/ampk_open_s.o") (cat fdir "/open_native_proc.o") ffi) api) "")))
+           (host (cat dir "/hosted_pool_bridge.o"))
+           (br (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" "ext/ml_mobile/runtime/build_pool_host.aln"
+                                  "aarch64-none" host) ""))
+           (r (cond ((not (fx= (at fr 0) 0)) fr) ((not (fx= (at hr 0) 0)) hr) ((not (fx= (at br 0) 0)) br)
+                    ((null sz) (vec 1 "" ""))
+                    (t (sh/exec-cmd (append (list (str sz) obj (cat fdir "/ampk_open_s.o")
+                                                  (cat fdir "/open_native_proc.o") ffi host) api) ""))))
            (rows (s/split-lines (at r 1)))
            (c (if (fx= (at r 0) 0) (size-row (nth 1 rows)) 0))
            (a (if (fx= (at r 0) 0) (size-rows (cddr rows)) 0))
            (need (fx+ (fx/ (fx* c 110) 100) a))
            (line (cat "footprint hosted reserve: 1.10 x " (str c) " B pool C + " (str a)
-                      " B open, headroom and FFI state leaves = " (str need) " B of " (str (core-unlanded-reserve)))))
+                      " B open, headroom, FFI state and pool bridge = " (str need) " B of " (str (core-unlanded-reserve)))))
       (cond ((null sz) (skip "footprint hosted reserve: 'size' tool not found"))
             ((and (fx= (at cc 0) 0) (fx> c 0) (fx> a 0) (fx<= need (core-unlanded-reserve))) (print (cat "[PASS] " line)) 0)
             (t (print-err (cat "[FAIL] " line ": " (at cc 2) (at r 2))) 1))))
@@ -166,7 +171,7 @@
 
   ;; Footprint gate for Linux AArch64 and wasm32 (Apple/Android skipped without SDKs); returns failure count.
   (def run-footprint ((dir str) (open-src str) (metal-src str)) -> i64 (!io !fs !fs-ro !exec)
-    (let ((cl (sh/sys-which "clang")) (lld (tc/find-lld)) (wld (tc/find-wasm-ld)) (wcl (tc/find-wasm-clang dir)))
+    (let ((cl (tc/find-clang)) (lld (tc/find-lld)) (wld (tc/find-wasm-ld)) (wcl (tc/find-wasm-clang dir)))
       (fx+ (fx+ (skip
           (cat "footprint apple and android: Section 7.11 Apple -dead_strip & Android NDK"
                " .so metrics run in bench/ml_mobile/size_report.aln when their SDKs are"

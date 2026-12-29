@@ -379,6 +379,8 @@
            (args (cond
                    ((equal src "ext/ml_mobile/ampk_pool_s.als")
                     (list "build/alien-run" "--lib-dir" "lib" "ext/ml_mobile/runtime/build_pool.aln" tgt out))
+                   ((equal src "ext/ml_mobile/runtime/ampk_pool_host_s.als")
+                    (list "build/alien-run" "--lib-dir" "lib" "ext/ml_mobile/runtime/build_pool_host.aln" tgt out))
                    ((equal src "ext/ml_mobile/ampk_scalar_s.als")
                    (list "build/alien-run" "--lib-dir" "lib" "ext/ml_mobile/build_scalar.aln" tgt out))
                    ((equal src "ext/ml_mobile/text/ampk_ops_text_s.als")
@@ -545,7 +547,7 @@
              (op-h3 (cat dir "/mlm_host_e3_native.o")) (ffi-state (cat dir "/ampk_ffi_state_s.o"))
              (view (cat dir "/ampk_validate_plan_s.o"))
              (packed (cat dir "/ampk_scalar_s.o"))
-             (cpu (cat dir "/cpu-tiers.o")) (pool (cat dir "/pool.o"))
+             (cpu (cat dir "/cpu-tiers.o")) (pool (cat dir "/pool.o")) (pool-host (cat dir "/pool_host.o"))
              (e10-ma (cat dir "/mlm_e10_math.o"))
              (e10-sm (cat dir "/mlm_e10_sample.o")) (e10-tx (cat dir "/ampk_ops_text_s.o")) (fenv (cat dir "/ampk_fenv_s.o")) (tok (cat dir "/tok_native.o"))
              (xxh (cat dir "/xxh64_native.o")) (state (cat dir "/ampk_run_s.o"))
@@ -568,6 +570,7 @@
                             (list (list "ampk_scalar_s.o" "ext/ml_mobile/ampk_scalar_s.als" "" packed)
                                   (list "cpu-tiers.o" "ext/ml_mobile/runtime/ampk_cpu_tiers_s.als" "xa-mlm-cpu-tiers-src" cpu)
                                   (list "pool.o" "ext/ml_mobile/ampk_pool_s.als" "" pool)
+                                  (list "pool_host.o" "ext/ml_mobile/runtime/ampk_pool_host_s.als" "" pool-host)
                                   (list "math.o" "ext/ml_mobile/ampk_math_e10_s.als" "" e10-ma)
                                   (list "sample.o" "ext/ml_mobile/ampk_sample_s.als" "" e10-sm)
                                   (list "ampk_ops_text_s.o" "ext/ml_mobile/text/ampk_ops_text_s.als" "" e10-tx)
@@ -589,7 +592,7 @@
                                          "ext/ml_mobile/ampk_tok.c"
                                          "ext/ml_mobile/ampk_pool.c"
                                          op-f op-p op-r op-api op-host op-os op-m op-m3 op-h3 ffi-state view tok xxh state
-                                         packed e10-ma e10-sm e10-tx fenv cpu pool
+                                         packed e10-ma e10-sm e10-tx fenv cpu pool pool-host
                                          aud-c lim-c bq-c dfb-c agc2-c
                                          (cat dir "/studio_ml_host.o")))))
              (cpp (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2"

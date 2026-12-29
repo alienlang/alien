@@ -914,6 +914,7 @@
                                                      (sh/path-join wd "mlm_ampk_ffi_state_s.o")
                                                      (sh/path-join wd "mlm_cpu_tiers.o")
                                                      (sh/path-join wd "mlm_pool.o")
+                                                     (sh/path-join wd "mlm_pool_host.o")
                                                      (sh/path-join wd "mlm_tok_native.o")
                                                      (sh/path-join wd "mlm_ampk_whisper_s.o")
                                                      (sh/path-join wd "mlm_xxh64_native.o")
@@ -1045,6 +1046,10 @@
                                              (vec "ml_mobile pool build"
                                                   (list "build/alien-run" "--lib-dir" "lib" "ext/ml_mobile/runtime/build_pool.aln"
                                                         (dbm-host-target) (sh/path-join wd "mlm_pool.o"))
+                                                  nil nil 300)
+                                             (vec "ml_mobile pool host bridge build"
+                                                  (list "build/alien-run" "--lib-dir" "lib" "ext/ml_mobile/runtime/build_pool_host.aln"
+                                                        (dbm-host-target) (sh/path-join wd "mlm_pool_host.o"))
                                                   nil nil 300)
                                              (alien-s-leaf-job "ml_mobile rt_pool_callbacks.o build"
                                                "tests/ml_mobile/runtime/rt_pool_callbacks.aln"

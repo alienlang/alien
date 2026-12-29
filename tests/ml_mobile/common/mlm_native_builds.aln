@@ -197,11 +197,17 @@
       ((or (equal tgt "wasm32") (equal tgt "wasm32-none")) "wasm32-none")
       (t "")))
 
-  ;; Only the members that call each other or ampk_pool.c carry cross-module Typed Alien-S signature companions.
+  ;; Only the native pool and open members carry cross-module Typed Alien-S signature companions.
   (def- pool-signature-p ((stem str) (member-path str)) -> bool
     (cond
-      ((or (equal stem "xa_leafsig_ampk_pool_host_975a923d94cd522e") (equal stem "xa_leafsig_ampk_open_run_975a923d94cd522e"))
-       (s/ends-with member-path ":ampk_pool.o"))
+      ((s/ends-with member-path ":ampk_pool.o")
+       (member stem '("xa_leafsig_ampk_pool_call_ed7b9ff70cba5a21" "xa_leafsig_ampk_pool_call_buf_0fa1fafc1280040d"
+                      "xa_leafsig_ampk_pool_task_aeaab8f9a13e30e6" "xa_leafsig_ampk_open_run_975a923d94cd522e")))
+      ((s/ends-with member-path ":pool_host.o")
+       (member stem '("xa_leafsig_ampk_pool_host_975a923d94cd522e" "xa_leafsig_ampk_pool_destroy_c6f6ee9bf84c171c"
+                      "xa_leafsig_ampk_pool_init_206685c529c992e2" "xa_leafsig_ampk_pool_max_stack_used_d00f867d929803c1"
+                      "xa_leafsig_ampk_pool_record_sp_afcf71fd22a5f8d2" "xa_leafsig_ampk_pool_run_56ba6ae526d88b96"
+                      "xa_leafsig_ampk_pool_run_dyn_56ba6ae526d88b96" "xa_leafsig_ampk_pool_struct_bytes_0f746e98e1b1d37b")))
       ((s/ends-with member-path ":pool.o")
        (member stem '("xa_leafsig_ampk_pool_destroy_s_9fd382f40bb27037" "xa_leafsig_ampk_pool_init_s_31b62097997658e1"
                       "xa_leafsig_ampk_pool_record_s_fe5485aedde84d87" "xa_leafsig_ampk_pool_run_s_19e4b272d77e949b"
@@ -237,7 +243,7 @@
     (append (list "open_native_fits.o" "open_native_proc.o" "metal_meta_native.o"
                   "metal_e3_native.o" "host_e3_native.o" "ampk_validate_plan_s.o" "ampk_run_s.o" "ampk_open_s.o"
                   "ampk_open_api_s.o" "ampk_open_host_s.o" "ampk_open_os_s.o"
-                  "tok_native.o" "ampk_whisper_s.o" "xxh64_native.o" "pool.o")
+                  "tok_native.o" "ampk_whisper_s.o" "xxh64_native.o" "pool.o" "pool_host.o")
             (e10-member-names)))
 
   ;; Use the link list itself for both the member and binding audits.
@@ -398,7 +404,7 @@
 
   ;; Hosted integration tests link all the same native objects as the archive.
   (def open-native-objs ((dir str)) -> (list str)
-    (append (fs-core-objs dir) (list (cat dir "/ampk_ffi_state_s.o") (cat dir "/pool.o"))
+    (append (fs-core-objs dir) (list (cat dir "/ampk_ffi_state_s.o") (cat dir "/pool.o") (cat dir "/pool_host.o"))
       (open-host-objs dir)
       (e10-paths dir (append (e10-specs-for "all") (fenv-specs "x86-64-none")))))
 
@@ -458,11 +464,15 @@
                     (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" "ext/ml_mobile/build_ffi_state.aln"
                                       tgt (cat dir "/ampk_ffi_state_s.o")) "")
                     r))
-           (host (if (fx= (at ffi 0) 0) (build-open-host tgt (open-host-objs dir)) ffi))
-           (pool (if (fx= (at host 0) 0)
-                   (let ((sp (open-leaf-spec tgt)))
-                     (sh/exec-cmd (append (list "build/alien-run" "--lib-dir" "lib" "ext/ml_mobile/runtime/build_pool.aln"
-                                                (if (equal (nth 1 sp) "elf64") (car sp) tgt) (cat dir "/pool.o"))
-                                          (if (equal (nth 1 sp) "macho64") (list "--minos" (nth 3 sp)) nil)) ""))
-                   host)))
-      (if (fx= (at pool 0) 0) (car (build-e10-leaves tgt "all" dir)) pool))))
+           (open (if (fx= (at ffi 0) 0) (build-open-host tgt (open-host-objs dir)) ffi))
+           (sp (open-leaf-spec tgt))
+           (target (if (equal (nth 1 sp) "elf64") (car sp) tgt))
+           (flags (if (equal (nth 1 sp) "macho64") (list "--minos" (nth 3 sp)) nil))
+           (pool (if (fx= (at open 0) 0)
+                   (sh/exec-cmd (append (list "build/alien-run" "--lib-dir" "lib" "ext/ml_mobile/runtime/build_pool.aln"
+                                             target (cat dir "/pool.o")) flags) "") open))
+           (host (if (fx= (at pool 0) 0)
+                   (sh/exec-cmd (append (list "build/alien-run" "--lib-dir" "lib"
+                                             "ext/ml_mobile/runtime/build_pool_host.aln" target (cat dir "/pool_host.o"))
+                                        flags) "") pool)))
+      (if (fx= (at host 0) 0) (car (build-e10-leaves tgt "all" dir)) host))))

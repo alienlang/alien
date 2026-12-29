@@ -7,7 +7,8 @@
 (module mlm_abi_pins
   (import str :as s)
   (import ml_mobile.ampk_defs :as ad)
-  (export Probe make-probe probe-target probe-lang probe-order probe-jni probe-text row-count step-probe-text shader-records)
+  (export Probe make-probe probe-target probe-lang probe-order probe-jni probe-text row-count step-probe-text shader-records
+          pool-probe-text)
 
   ;; One compiled probe. target is "host", "a64", "ios", "macos", "armv7" or "wasm32" and lang "c" or "c++". Two headers
   ;; define the status codes and the first one included wins, so order names it: "ampk.h" states every row,
@@ -34,10 +35,83 @@
     (PointerBits (bits i64))
     (Capacity (bytes i64) (header i64) (tables (list (pair i64 str)))))
 
-  ;; POSIX storage that the lane leaves in msl/msl_lane.als reserve or pass as one word.
+  ;; POSIX storage reserved by the pool and Metal emulator, including the pool's clock scratch record.
   (def- posix-rows () -> (list Row)
-    (list (MaxSize "pthread_mutex_t" 64) (MaxAlign "pthread_mutex_t" 8) (MaxSize "pthread_cond_t" 64)
-          (MaxAlign "pthread_cond_t" 8) (Size "pthread_t" 8)))
+    (list (MaxSize "pthread_mutex_t" 64) (MaxAlign "pthread_mutex_t" 8) (MaxSize "pthread_cond_t" 48)
+          (MaxAlign "pthread_cond_t" 8) (Size "pthread_t" 8) (MaxSize "pthread_attr_t" 64) (MaxAlign "pthread_attr_t" 16)
+          (Size "struct timespec" 16) (Field "struct timespec" "tv_sec" 0 8) (Field "struct timespec" "tv_nsec" 8 8)))
+
+  ;; Read a named quoted family from the shipping source, never a copied ABI table.
+  (def- pool-group ((forms (list any)) (name str)) -> (list any)
+    (cond ((null forms) (error (cat "pool ABI: missing family " name)))
+          ((and (pairp (car forms)) (equal (caar forms) 'def) (equal (str (cadr (car forms))) name))
+           (cadr (nth 3 (car forms))))
+          (t (pool-group (cdr forms) name))))
+
+  ;; A literal-returning leaf is also what native dispatch calls. Reject any nonliteral replacement.
+  (def- pool-value ((ds (list any)) (name str)) -> i64
+    (cond ((null ds) (error (cat "pool ABI: missing leaf " name)))
+          ((and (equal (caar ds) 'def-) (equal (str (cadr (car ds))) name))
+           (let ((body (nth 5 (car ds))))
+             (if (and (equal (car body) 'return) (fx= (len body) 2) (fixnump (cadr body)))
+               (cadr body) (error (cat "pool ABI: nonliteral " name)))))
+          (t (pool-value (cdr ds) name))))
+
+  ;; Select the family before looking up a leaf shared by several platform implementations.
+  (def- pool-literal ((forms (list any)) (group str) (name str)) -> i64
+    (pool-value (pool-group forms (cat "xa-mlm-pool-host-" group)) name))
+
+  ;; The Linux/Android errno symbol must come from the shipping extern-data declaration.
+  (def- pool-errno-name ((defs (list any))) -> str
+    (cond ((null defs) (error "pool ABI: missing errno extern-data"))
+          ((and (equal (caar defs) 'extern-data) (equal (cadr (car defs)) 'c-errno)) (nth 2 (car defs)))
+          (t (pool-errno-name (cdr defs)))))
+
+  ;; The clock, errno, futex and pthread storage values actually used by the host object.
+  (def- pool-os-rows ((os str)) -> (list Row) !fs-ro
+    (let* ((src (parse-lisp (read-file "ext/ml_mobile/runtime/ampk_pool_host_s.als")))
+           (linux (or (equal os "Linux") (equal os "Android"))) (family (if linux "linux" "darwin"))
+           (v (lambda ((g str) (n str)) -> i64 (pool-literal src g n))))
+      (append (posix-rows)
+        (list (Const "EINTR" (v "common" "interrupted")) (Const "CLOCK_MONOTONIC" (v family "monotonic")))
+        (if (equal os "Android") nil (list (Const "_SC_NPROCESSORS_ONLN" (v family "online-cpus"))))
+        (if linux
+          (list (CallType (cat (pool-errno-name (pool-group src (cat "xa-mlm-pool-host-" (if (equal os "Android") "bionic" "glibc")))) "()") "int *")
+                (Const "O_CLOEXEC" (v "common" "close-on-exec"))
+                (Const "FUTEX_WAIT_PRIVATE" (v "common" "futex-wait")) (Const "FUTEX_WAKE_PRIVATE" (v "common" "futex-wake"))
+                (Const (cat "(SYS_futex == (MLM_ABI_AARCH64 ? " (str (v "futex-a64" "futex-number")) " : "
+                            (str (v "futex-x64" "futex-number")) "))") 1))
+          (list (Size "pthread_mutex_t" (v "darwin" "mutex-bytes")))))))
+
+  ;; Pin nonnative family literals on every host, then compare native pthread storage with the source and compiled Pool.
+  (def pool-probe-text ((target str) (header str)) -> str !fs-ro
+    (let* ((src (parse-lisp (read-file "ext/ml_mobile/runtime/ampk_pool_host_s.als")))
+           (apple (or (equal target "ios") (equal target "macos")))
+           (v (lambda ((g str) (n str)) -> str (str (pool-literal src g n))))
+           (check (lambda ((expr str) (g str) (n str)) -> str
+                    (cat "_Static_assert(" expr " == " (v g n) ", \"pool source " n "\");\n"))))
+      (cat "#include <stdint.h>\n#include <stddef.h>\n#include <pthread.h>\n#include \"" header "\"\n"
+           "typedef struct { uint32_t threads,created,flags,fast; uint64_t spin_ns; uint32_t max_stack,pinned; } config;\n"
+           "typedef struct { uint32_t generation,reserved; uint64_t fn,ctx,plan; uint32_t total,chunk; } cjob;\n"
+           "typedef struct { _Alignas(64) uint64_t generation; uint64_t result,anchor,reserved,fenv[2]; } cslot;\n"
+           "typedef struct { void *pool; int64_t tid; } arg;\n"
+           "typedef union { cslot slots[64]; struct { uint8_t mask[128]; uint32_t cpus[256]; uint64_t freqs[256]; char path[80],text[32]; } affinity; } slots;\n"
+           "typedef struct { _Alignas(64) config cfg; _Alignas(64) cjob task; _Alignas(64) uint64_t claim; "
+           "_Alignas(64) uint32_t waiters; _Alignas(64) uint32_t done; uint32_t waiting; slots work; arg args[63]; _Alignas(64) uint8_t mask[128]; } state;\n"
+           "typedef struct { state slab; pthread_t threads[63]; } futex_pool;\n"
+           "typedef struct { state slab; pthread_t threads[63]; pthread_mutex_t mutex; pthread_cond_t work,done; } posix_pool;\n"
+           "_Static_assert(sizeof(pool) == sizeof(config) && sizeof(cjob) == job_SIZEOF, \"compiled pool records\");\n"
+           (check "6272" "posix-a64" "pool-bytes") (check "48" "posix-a64" "mutex-bytes")
+           (check "6272" "darwin" "pool-bytes") (check "64" "darwin" "mutex-bytes")
+           (check "6" "darwin" "monotonic") (check "98" "futex-a64" "futex-number")
+           (check "sizeof(state)" "common" "slab-bytes") (check "offsetof(futex_pool, threads)" "common" "slab-bytes")
+           (check "offsetof(state, work.affinity.cpus)" "common" "cpu-offset")
+           (check "offsetof(state, work.affinity.freqs)" "common" "freq-offset") (check "offsetof(state, mask)" "common" "mask-offset")
+           (check "offsetof(posix_pool, mutex)" "common" "mutex-offset")
+           (check "sizeof(futex_pool)" "futex" "pool-bytes")
+           (check "sizeof(posix_pool)" (if apple "darwin" (if (equal target "a64") "posix-a64" "posix-x64")) "pool-bytes")
+           (check "sizeof(pthread_mutex_t)" (if apple "darwin" (if (equal target "a64") "posix-a64" "posix-x64")) "mutex-bytes")
+           (check "sizeof(pthread_cond_t)" "common" "cond-bytes"))))
 
   ;; Status codes, defined by both ampk.h and ampk_numerics.h.
   (def- status-consts () -> (list str)
@@ -286,13 +360,15 @@
           (FnTypes (list "ampk_metal_active_profile") "uint32_t (*)(const ampk_model *)")
           (FnTypes (list "ampk_close") "void (*)(ampk_model *)")))
 
-  ;; The four step functions of the native open, in ampk_open_{s,proc_s,layout_s}.als.
+  ;; The four step functions of the native open, in ampk_open_{s,proc_s,layout_s}.als, and the parser of
+  ;; ampk_open_proc_s.als that ampk_pool_host_s.als calls with plain words.
   (def- step-rows () -> (list Row)
     (list (FnTypes (list "ampk_open_next") "int64_t (*)(uint8_t *, int64_t, const uint8_t *, int64_t, uint8_t *, int64_t, int64_t)")
           (FnTypes (list "ampk_open_probe") "int64_t (*)(uint8_t *, int64_t, uint8_t *, int64_t, uint8_t *, int64_t, int64_t)")
           (FnTypes (list "ampk_open_admit")
                    "int64_t (*)(uint8_t *, int64_t, const uint8_t *, int64_t, const uint8_t *, int64_t, int64_t, int64_t, int64_t)")
-          (FnTypes (list "ampk_open_ledger_set") "int64_t (*)(uint8_t *, int64_t, int64_t, int64_t, int64_t, int64_t)")))
+          (FnTypes (list "ampk_open_ledger_set") "int64_t (*)(uint8_t *, int64_t, int64_t, int64_t, int64_t, int64_t)")
+          (FnTypes (list "ampk_open_parse_u64") "int64_t (*)(const uint8_t *, int64_t, int64_t, int64_t, uint8_t *, int64_t)")))
 
   ;; Exact types of the header functions that ampk_open_host_s.als names for calls as plain words, and of the public ones
   ;; that ampk_open_api_s.als defines with plain words. Nothing else would notice a change. adapter-rows has the other two
@@ -317,15 +393,17 @@
           (FieldTypes "ampk_reader" (list "read_seq") "int (*)(void *, uint8_t *, size_t, size_t *)")
           (FieldTypes "ampk_reader" (list "size") "int (*)(void *, uint64_t *)")))
 
-  ;; The same for those that ampk_pool.c defines without a header. ampk_apple.m has one more.
+  ;; The same for those that ampk_pool.c defines without a header in a freestanding build. ampk_apple.m has one more. In a
+  ;; hosted build ampk_pool_host_s.als defines them, and mlm_native_builds.aln pins those types by their signature symbols.
   (def- file-rows ((target str)) -> (list Row)
     (append
       (if (equal target "a64") (list (FnTypes (list "ampk_apple_is_ios_on_mac") "int (*)(void)")) nil)
-      (list (FnTypes (list "ampk_pool_struct_bytes") "size_t (*)(uint32_t)")
-          (FnTypes (list "ampk_pool_init") "int (*)(void *, uint32_t, size_t, int, uint32_t *)")
-          (FnTypes (list "ampk_pool_run" "ampk_pool_run_dyn") "int (*)(void *, uint32_t, ampk_par_task_fn, void *)")
-          (FnTypes (list "ampk_pool_record_sp") "void (*)(void *, uint32_t, uintptr_t)")
-          (FnTypes (list "ampk_pool_destroy") "void (*)(void *)"))))
+      (if (equal target "host") nil
+        (list (FnTypes (list "ampk_pool_struct_bytes") "size_t (*)(uint32_t)")
+              (FnTypes (list "ampk_pool_init") "int (*)(void *, uint32_t, size_t, int, uint32_t *)")
+              (FnTypes (list "ampk_pool_run" "ampk_pool_run_dyn") "int (*)(void *, uint32_t, ampk_par_task_fn, void *)")
+              (FnTypes (list "ampk_pool_record_sp") "void (*)(void *, uint32_t, uintptr_t)")
+              (FnTypes (list "ampk_pool_destroy") "void (*)(void *)")))))
 
   ;; The section validators that ampk_wasm.c calls.
   (def- wasm-rows () -> (list Row)
@@ -411,11 +489,24 @@
           (FnTypes (list "calloc") "void *(*)(unsigned long, unsigned long)") (FnTypes (list "free") "void (*)(void *)")
           (FnTypes (list "memset") "void *(*)(void *, int, unsigned long)") (CallType (cat errno-fn "()") "int *")))
 
+  ;; Every pthread and clock address used by the pool bridge, including its forced-condvar Linux variant.
+  ;; pthread_t is a word but differs in C type on Darwin; keep callback and attribute pointer types exact.
+  (def- pool-service-rows () -> (list Row)
+    (list (FnTypes (list "pthread_attr_init" "pthread_attr_destroy") "int (*)(pthread_attr_t *)")
+          (FnTypes (list "pthread_attr_setstacksize") "int (*)(pthread_attr_t *, unsigned long)")
+          (FnTypes (list "pthread_create") "int (*)(pthread_t *, const pthread_attr_t *, void *(*)(void *), void *)")
+          (FnTypes (list "pthread_join") "int (*)(pthread_t, void **)")
+          (FnTypes (list "pthread_mutex_init") "int (*)(pthread_mutex_t *, const pthread_mutexattr_t *)")
+          (FnTypes (list "pthread_mutex_destroy" "pthread_mutex_lock" "pthread_mutex_unlock") "int (*)(pthread_mutex_t *)")
+          (FnTypes (list "pthread_cond_init") "int (*)(pthread_cond_t *, const pthread_condattr_t *)")
+          (FnTypes (list "pthread_cond_destroy" "pthread_cond_signal" "pthread_cond_broadcast") "int (*)(pthread_cond_t *)")
+          (FnTypes (list "pthread_cond_wait") "int (*)(pthread_cond_t *, pthread_mutex_t *)")
+          (FnTypes (list "clock_gettime") "int (*)(clockid_t, struct timespec *)") (Size "clockid_t" 4)
+          (FnTypes (list "sysconf") "long (*)(int)")))
+
   ;; The functions of ampk_open_linux_s.als, or of the two Apple siblings. Only iOS has the process allowance.
   (def- service-rows ((os str)) -> (list Row)
-    (if (equal os "Linux")
-      (list (FnTypes (list "pthread_mutex_lock" "pthread_mutex_unlock") "int (*)(pthread_mutex_t *)")
-            (FnTypes (list "sysconf") "long (*)(int)"))
+    (if (or (equal os "Linux") (equal os "Android")) nil
       (append
         (list (FnTypes (list "os_unfair_lock_lock" "os_unfair_lock_unlock") "void (*)(os_unfair_lock *)")
               (FnTypes (list "mach_host_self") "unsigned int (*)(void)")
@@ -425,20 +516,33 @@
 
   ;; The operating system values in ampk_open_linux_s.als, its Apple siblings and ampk_open_host_s.als. The two Linux
   ;; layouts of struct stat differ in size, by which ampk_open_file_size tells them apart.
-  (def- os-rows ((os str)) -> (list Row)
-    (append
+  (def- os-rows ((os str)) -> (list Row) !fs-ro
+    (append (pool-os-rows os)
       (const-rows (s/split-ws "EINTR 4 F_SETFL 4 PROT_READ 1 PROT_WRITE 2 MAP_PRIVATE 2") nil)
-      (if (equal os "Linux") (libc-rows "long" "__errno_location") (libc-rows "long long" "__error"))
+      (cond ((equal os "Linux") (libc-rows "long" "__errno_location"))
+            ((equal os "Android") (libc-rows "long" "__errno"))
+            (t (libc-rows "long long" "__error")))
       (service-rows os)
-      (if (not (equal os "Linux"))
-        (list (Const "(O_RDONLY | O_CLOEXEC | O_NONBLOCK)" 16777220) (Const "F_DUPFD_CLOEXEC" 67) (Const "(MAP_PRIVATE | MAP_ANON)" 4098)
-              (Field "struct stat" "st_mode" 4 2) (Field "struct stat" "st_size" 96 8) (MaxSize "struct stat" 160)
-              (MaxSize "os_unfair_lock" 64) (Const "HOST_VM_INFO64" 4) (Const "(HOST_VM_INFO64_COUNT >= 38)" 1)
-              (Field "vm_statistics64_data_t" "free_count" 0 4) (Field "vm_statistics64_data_t" "inactive_count" 8 4))
-        (list (Const "(O_RDONLY | O_CLOEXEC | O_NONBLOCK)" 526336) (Const "F_DUPFD_CLOEXEC" 1030) (Const "(MAP_PRIVATE | MAP_ANONYMOUS)" 34)
-              (Const "_SC_THREAD_STACK_MIN" 75) (MaxSize "pthread_mutex_t" 64) (MaxAlign "pthread_mutex_t" 16)
-              (Field "struct stat" "st_size" 48 8) (Const "(sizeof(struct stat) == 144 || sizeof(struct stat) == 128)" 1)
-              (Const "(offsetof(struct stat, st_mode) - (sizeof(struct stat) == 144 ? 8 : 0))" 16)))))
+      (pool-service-rows)
+      (if (or (equal os "Linux") (equal os "Android"))
+        (list (FnTypes (list "syscall") "long (*)(long, ...)")
+              (FnTypes (list "sched_getaffinity") "int (*)(int, unsigned long, cpu_set_t *)")
+              (FnTypes (list "sched_setaffinity") "int (*)(int, unsigned long, const cpu_set_t *)")
+              (Size "cpu_set_t" 128))
+        (list (FnTypes (list "pthread_set_qos_class_self_np") "int (*)(qos_class_t, int)")
+              (Const "QOS_CLASS_USER_INTERACTIVE" 33)))
+      (cond
+        ((equal os "Android") nil)
+        ((not (equal os "Linux"))
+         (list (Const "(O_RDONLY | O_CLOEXEC | O_NONBLOCK)" 16777220) (Const "F_DUPFD_CLOEXEC" 67) (Const "(MAP_PRIVATE | MAP_ANON)" 4098)
+               (Field "struct stat" "st_mode" 4 2) (Field "struct stat" "st_size" 96 8) (MaxSize "struct stat" 160)
+               (MaxSize "os_unfair_lock" 64) (Const "HOST_VM_INFO64" 4) (Const "(HOST_VM_INFO64_COUNT >= 38)" 1)
+               (Field "vm_statistics64_data_t" "free_count" 0 4) (Field "vm_statistics64_data_t" "inactive_count" 8 4)))
+        (t
+         (list (Const "(O_RDONLY | O_CLOEXEC | O_NONBLOCK)" 526336) (Const "F_DUPFD_CLOEXEC" 1030) (Const "(MAP_PRIVATE | MAP_ANONYMOUS)" 34)
+               (Const "_SC_THREAD_STACK_MIN" 75) (MaxSize "pthread_mutex_t" 64) (MaxAlign "pthread_mutex_t" 16)
+               (Field "struct stat" "st_size" 48 8) (Const "(sizeof(struct stat) == 144 || sizeof(struct stat) == 128)" 1)
+               (Const "(offsetof(struct stat, st_mode) - (sizeof(struct stat) == 144 ? 8 : 0))" 16))))))
 
   ;; Exact types of functions with a float, a size_t or a struct among their arguments and results that Alien imports,
   ;; spelling them by register class, or that a probe of mlm_c_probes.aln calls for it. Only ampk_run.c declares the F32 tiles.
@@ -499,7 +603,7 @@
       (tier-rows (cdr ws) (fx+ i 1) w (cons (Field "ampk_tier" (car ws) (fx* i w) w) acc))))
 
   ;; Every row of a probe. "armv7" and "wasm32" are ILP32 and every other target is LP64.
-  (def- rows ((p Probe)) -> (list Row)
+  (def- rows ((p Probe)) -> (list Row) !fs-ro
     (let* ((wasm (equal (probe-target p) "wasm32")) (w (if (or wasm (equal (probe-target p) "armv7")) 4 8))
            (status (const-rows (s/split-ws (string-join (status-consts) " ")) nil)))
       (cond
@@ -521,7 +625,7 @@
           (if (probe-jni p) (struct-rows (jni-structs) (cons (Const "FE_INVALID" 1) wide)) wide))))))
 
   ;; How many rows a probe states.
-  (def row-count ((p Probe)) -> i64 (len (rows p)))
+  (def row-count ((p Probe)) -> i64 !fs-ro (len (rows p)))
 
   ;; The table sizes as C expressions, with counts from Alien or the runtime headers.
   (def- table-terms ((ts (list (pair i64 str)))) -> str
@@ -575,9 +679,12 @@
       ((equal (probe-order p) "ampk_numerics.h") (includes (list "ampk_numerics.h")))
       ((equal (probe-order p) "sdk") (includes (list "Foundation/Foundation.h" "Metal/Metal.h" "objc/runtime.h")))
       ((equal (probe-order p) "os")
-       (includes (append (list "errno.h" "fcntl.h" "pthread.h" "stdlib.h" "string.h" "sys/mman.h" "sys/stat.h" "unistd.h")
-                         (if (equal (probe-target p) "Linux") nil (list "mach/mach.h" "os/lock.h"))
-                         (if (equal (probe-target p) "iOS") (list "os/proc.h") nil))))
+       (let ((linux (or (equal (probe-target p) "Linux") (equal (probe-target p) "Android"))))
+         (append (includes (append (list "errno.h" "fcntl.h" "pthread.h" "stdlib.h" "time.h" "string.h" "sys/mman.h" "sys/stat.h" "unistd.h")
+                                   (if linux (list "linux/futex.h" "sched.h" "sys/syscall.h")
+                                       (list "mach/mach.h" "os/lock.h" "pthread/qos.h"))
+                                   (if (equal (probe-target p) "iOS") (list "os/proc.h") nil)))
+                 (if linux (list "#ifdef __aarch64__\n#define MLM_ABI_AARCH64 1\n#else\n#define MLM_ABI_AARCH64 0\n#endif\n") nil))))
       (t
       (let ((hs (includes (list "ampk.h" "ampk_kernels.h" "ampk_numerics.h" "ampk_math.h" "ampk_fenv.h" "ampk_rt_internal.h"))))
         (if (equal (probe-lang p) "c++")
@@ -623,8 +730,7 @@
       (cat "#include \"" (car abis) "\"\n" (step-probe-text (cdr abis)))))
 
   ;; The source text of a probe. records is the text of shader-records.
-  (def probe-text ((p Probe) (records str) (negate bool)) -> str
+  (def probe-text ((p Probe) (records str) (negate bool)) -> str !fs-ro
     (bytes-concat
-      (append (if (equal (probe-lang p) "c") (list "#define _GNU_SOURCE 1\n") nil) ; for ampk_pool.c
-              (includes (append (if (probe-jni p) (list "fenv.h" "jni.h") nil) (if (equal (probe-target p) "host") (list "pthread.h") nil) (append (list "stddef.h" "stdint.h") (if (equal (probe-lang p) "c++") (list "type_traits") nil))))
+      (append (includes (append (if (probe-jni p) (list "fenv.h" "jni.h") nil) (if (equal (probe-target p) "host") (list "pthread.h" "time.h") nil) (append (list "stddef.h" "stdint.h") (if (equal (probe-lang p) "c++") (list "type_traits") nil))))
               (append (if (equal (probe-order p) "ampk.h") (cons records nil) nil) (headers p) (render (rows p) (probe-lang p) negate nil))))))

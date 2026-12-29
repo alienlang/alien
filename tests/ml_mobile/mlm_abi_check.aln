@@ -19,6 +19,12 @@
     (let ((cc (sh/which name)))
       (if (or (null cc) (s/contains (at (sh/exec-cmd (list cc "--version") "") 1) "clang")) nil cc)))
 
+  ;; Use the NDK's real platform headers, never Linux headers or handwritten Android substitutes.
+  (def- android-clang ((arch str)) -> (? str) (!fs-ro !exec)
+    (let* ((root (or (sh/getenv "ANDROID_NDK_HOME") (sh/getenv "ANDROID_NDK_ROOT") (sh/getenv "ANDROID_NDK") ""))
+           (cc (cat root "/toolchains/llvm/prebuilt/linux-x86_64/bin/" arch "-linux-android29-clang")))
+      (if (and (not (equal root "")) (sh/exec-p cc)) cc nil)))
+
   ;; Every compiler run. Each C target compiles all rows with ampk.h first, then the status rows with ampk_numerics.h
   ;; first. Apps include the headers from C++ too, so with cxx both C++ compilers state the host rows.
   (def- jobs ((dir str) (jni bool) (cxx bool)) -> (list Job) (!io !fs !fs-ro !exec)
@@ -34,9 +40,11 @@
               (c "clang" cl "macos" "ampk.h" nil) (c "clang" cl "macos" "ampk_numerics.h" nil)
               (c "clang" cl "armv7" "ampk.h" nil)
               (c "clang" wcl "wasm32" "ampk.h" nil) (c "clang" wcl "wasm32" "ampk_numerics.h" nil))
-        (if (equal (car (tc/host-os-arch)) "Darwin") (let ((ios (if (equal (ios-sdk) "") nil cl)))
-                                                      (list (c "clang" ios "iOS" "os" nil) (c "clang" ios "iOS" "sdk" nil)
-                                                            (c "clang" cl "Darwin" "sdk" nil))) nil)
+        (list (c "clang" (if (equal (ios-sdk) "") nil cl) "iOS" "os" nil)
+              (c "clang-android-a64" (android-clang "aarch64") "Android" "os" nil)
+              (c "clang-android-x64" (android-clang "x86_64") "Android" "os" nil))
+        (if (equal (car (tc/host-os-arch)) "Darwin")
+          (list (c "clang" (if (equal (ios-sdk) "") nil cl) "iOS" "sdk" nil) (c "clang" cl "Darwin" "sdk" nil)) nil)
         (if cxx
           (list (make-job "clang++" (sh/which "clang++") (ap/make-probe "host" "c++" "ampk.h" nil))
                 (make-job "g++" (real-gnu "g++") (ap/make-probe "host" "c++" "ampk.h" nil)))
@@ -87,7 +95,7 @@
          (append (list "-x" "objective-c" "-fno-objc-arc")
                  (if (equal (ap/probe-target p) "iOS") (list "--target=arm64-apple-ios18.0" "-isysroot" (ios-sdk)) (list "--target=arm64-apple-macos15.0"))))
         ((equal (ap/probe-target p) "iOS") (list "--target=arm64-apple-ios15.0" "-isysroot" (ios-sdk)))
-        ((equal (ap/probe-order p) "os") (list "-D_DEFAULT_SOURCE"))
+        ((equal (ap/probe-order p) "os") (list "-D_GNU_SOURCE"))
         ((equal (ap/probe-target p) "a64")
          (list "--target=aarch64-linux-gnu" "-march=armv8-a" "-ffreestanding" "-nostdlibinc"))
         ((apple-triple (ap/probe-target p)) (apple-flags (or (apple-triple (ap/probe-target p)) "")))
@@ -454,7 +462,7 @@
         (if (fx= (at r 0) 0) (cons (cat stem ".h") (write-prototypes (cdr names) dir))
           (progn (print-err (cat (at r 1) (at r 2))) nil)))))
 
-  ;; Compare the step functions of the native open with their pins. No C file
+  ;; Compare the step functions of the native open, and the parser that the pool host calls, with their pins. No C file
   ;; calls them, so this reads the prototypes that the compiler derives from the sources.
   (def- check-open-steps ((dir str) (cc (? str))) -> i64 (!io !fs !fs-ro !exec)
     (let ((label "abi pins native open steps"))
@@ -466,6 +474,28 @@
           (if (fx= (at r 0) 0)
             (progn (print (cat "[PASS] " label ": the Alien-S definitions have the pinned types")) 0)
             (progn (print-err (cat "[FAIL] " label ": " (at r 2))) 1))))))
+
+  ;; Compare source-derived pool literals with native pthread storage and the compiled scheduling layouts.
+  (def- check-pool-host ((dir str) (cc (? str))) -> i64 (!io !fs !fs-ro !exec)
+    (let* ((label "abi pins pool host source")
+           (header (cat dir "/pool.h"))
+           (host (tc/host-os-arch))
+           (arm (or (equal (cdr host) "aarch64") (equal (cdr host) "arm64")))
+           (family
+             (cond
+               ((equal (car host) "Darwin") "macos")
+               (arm "a64")
+               (t "host")))
+           (target (if arm "aarch64-none" "x86-64-none")))
+      (if (null cc) (tc/skip (cat label ": clang not found"))
+        (let* ((b (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" "ext/ml_mobile/runtime/build_pool.aln"
+                                   target (cat dir "/pool.o") "--emit-header" header "--emit-struct-defs") ""))
+               (r (if (fx= (at b 0) 0)
+                    (sh/exec-cmd (append (list cc) (tc/base-flags) (list "-x" "c" "-fsyntax-only" "-"))
+                                 (ap/pool-probe-text family header)) b)))
+          (if (fx= (at r 0) 0)
+            (progn (print (cat "[PASS] " label ": native " family " slab, affinity offsets, pthread tails and compiled Pool/Job match; arm64 Linux and Darwin literals pinned")) 0)
+            (progn (print-err (cat "[FAIL] " label ": " (at r 1) (at r 2))) 1))))))
 
   ;; The source text of the top-level form that starts at i.
   (def- form-text ((src str) (i i64) (j i64) (depth i64)) -> str
@@ -615,6 +645,7 @@
               (h/worker-job exe root "tok-host" (list (or cl "") "x86-64-none" "host") 1 1 "abi pins tokenizer leaf host:")
               (h/worker-job exe root "tok-wasm32" (list (or wcl "") "wasm32-none" "wasm32") 1 1 "abi pins tokenizer leaf wasm32:")
               (h/worker-job exe root "open-steps" (list (or cl "")) 1 1 "abi pins native open steps:")
+              (h/worker-job exe root "pool-host" (list (or cl "")) 1 1 "abi pins pool host source:")
               (h/worker-job exe root "harness-jobs" (list jni-dir) 1 1 "abi pins: only this suite"))
         (append (bridge-specs exe root) (probe-specs (jobs root t t) exe root jni-dir 0)))))
 
@@ -631,6 +662,8 @@
                 (check-tok-leaf dir (if (equal (car args) "") nil (car args)) (cadr args) (nth 2 args)))
                ((and (equal id "open-steps") (fx= (len args) 1))
                 (check-open-steps dir (if (equal (car args) "") nil (car args))))
+               ((and (equal id "pool-host") (fx= (len args) 1))
+                (check-pool-host (absolute dir) (if (equal (car args) "") nil (car args))))
                ((and (equal id "sdkroot") (fx= (len args) 1))
                 (check-sdkroot (absolute dir) (if (equal (car args) "") nil (car args))))
                ((and (member id (list "bridge-host" "bridge-ios" "bridge-macos")) (fx= (len args) 3))

@@ -130,7 +130,8 @@
            (list "[PASS] XXH64 leaf aarch64:" "[SKIP] XXH64 leaf AArch64:")))
     ((equal id "pool")
      (checks-of "[PASS] "
-       (list "pool sysfs: /cpufreq/cpuinfo_max_freq," "pool sysfs: /cpufreq/scaling_max_freq,"
+       (list "pool sysfs: real open/read/close accepts a value and rejects overflow and a missing file"
+             "pool sysfs: /cpufreq/cpuinfo_max_freq," "pool sysfs: /cpufreq/scaling_max_freq,"
              "pool waits: futex, four threads, six CPUs," "pool waits: futex, four threads, one CPU,"
              "pool host probe: sysfs," "pool waits: POSIX condvar, four threads, six CPUs,"
              "pool waits: POSIX condvar, four threads, one CPU," "pool host probe: POSIX condvar sleep and wake")))
