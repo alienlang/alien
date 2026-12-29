@@ -884,9 +884,9 @@
   ;; Atomically creates a tensor slot backed by an externally-owned host pointer (e.g.,
   ;; DLPack import or mmap view) with the borrowed flag set in the same commit step so no
   ;; window exists where rt-tensor-free! or rt-state-destroy! could free foreign memory.
-  ;; A negative pointer is refused before anything changes, also for an empty tensor. One of 2^60
-  ;; or more is no i64 and raises on entry.
-  (def rt-tensor-alloc-borrowed! ((st RtState) (dtype i64) (shape (list int)) (host-ptr i64))
+  ;; A negative pointer is refused before anything changes, also for an empty tensor. Pointers
+  ;; above MAX-I64 (>= 2^60) are refused with ERR_OOM instead of trapping on entry.
+  (def rt-tensor-alloc-borrowed! ((st RtState) (dtype i64) (shape (list int)) (host-ptr int))
       -> (pair sym any) !ffi
     (let* ((raw (rtstate-raw st))
            (esz (dtype-size dtype))
@@ -899,8 +899,10 @@
          (err-val "ERR_OOM" "tensor exceeds 64 GiB limit"))
         ((and (> ne 0) (= host-ptr 0))
          (err-val "ERR_INVALID_ARG" "null pointer for non-empty borrowed tensor"))
-        ((fx< host-ptr 0)
+        ((< host-ptr 0)
          (err-val "ERR_INVALID_ARG" "negative borrowed pointer"))
+        ((> host-ptr (MAX-I64))
+         (err-val "ERR_OOM" "borrowed tensor address exceeds 60 bits"))
         (t
          ;; The handle comes first, so running out of handles leaves nothing to undo.
          (let* ((h (alloc-handle! raw))
