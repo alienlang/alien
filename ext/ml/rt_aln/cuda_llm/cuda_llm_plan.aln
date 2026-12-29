@@ -146,6 +146,8 @@
     (or (fx>= i z)
         (let ((c (byte s i)))
           (and (or (and (fx>= c 48) (fx<= c 57)) (and (fx>= c 97) (fx<= c 122)) (fx= c 95)) (nan-tag-p s (fx+ i 1) z)))))
+  ;; nan and nan(...) both give the canonical quiet NaN. glibc keeps the payload of nan(7); it is dropped here because
+  ;; no verb shows it. A leading minus flips the sign bit, which works for NaN and raises no FP exception.
   ;; strtod of a whole token: the f64, or nil when text is left over. An empty token is nil, as every caller rejects it.
   (def c-strtod ((tok any)) -> any
     (if (or (not (stringp tok)) (equal tok ""))
@@ -158,7 +160,7 @@
                        (f64 "nan"))
                       ((string-eq-at rest 0 "0x") (hex-float s (fx+ i 2)))
                       (t (dec-float s i)))))
-        (if (and v (fx= sg 45)) (f64* v -1.0) v))))
+        (if (and v (fx= sg 45)) (bits->f64 (+ (f64->bits v) 9223372036854775808)) v))))
   ;; True when f32 bits encode a finite value.
   (def f32-finite-p ((bits i64)) -> bool (fx< (fxand bits 2147483647) 2139095040))
   ;; True when f32 bits encode a finite value >= 0 (-0 included).

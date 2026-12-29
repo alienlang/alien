@@ -1,0 +1,496 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir ext/ml/rt_aln/cuda_llm
+;;; tests/ml/rt_aln/cuda_llm_oracle/cuda_llm_oracle_test.aln -- Differential parity audit.
+;;; Row classes: [C] exact shipped C truth from a real compiled leaf or libc call with that
+;;; exact input, [A] deliberate Alien contract where Alien is stricter or canonical, [H] C
+;;; header or static transcription.
+;;; Runner: alien-run
+;;; Run from the repo root: alien-run --lib-dir lib --lib-dir ext/ml/rt_aln/cuda_llm <this file>
+;;; [C] leaves called: cmn_as_parse_u64, cmn_as_parse_i64, cmn_as_parse_scalar_int,
+;;; w4b_smp_plan_op, w4b_smp_ws_pick, w4b_smp_tpz_plan, rcf_as_topk_plan,
+;;; rcf_as_parse_mode, sk_as_plan_argmax, sk_as_plan_gemm, sk_as_plan_gemm_f32,
+;;; sk_as_plan_rope_qkv, sk_as_plan_swiglu, sk_as_plan_lt_desc,
+;;; sk_as_parse_f32_mode, w4e_as_lora_scratch_policy, w4d_rl_parse_tok,
+;;; w4d_rl_w4_chunk, plus libc strtod and printf. f32 results are
+;;; (float)strtod, as in the shipped code. Host C harness built at -O2
+;;; -ffp-contract=off.
+;;; [H] rows transcribe rt_sym_gemm_plan from rt_cuda_gemm_sym.h, verb tables
+;;; and error strings. glibc keeps the payload of nan(7), Alien drops it;
+;;; those rows are [A].
+
+(import cuda_llm :as l)
+(import cuda_llm_plan :as p)
+
+;; ------------------------------------------------------------------ helpers
+
+;; f64 bits as unsigned for exact comparison.
+(def- f64-u ((x f64)) -> int
+  (let ((b (f64->bits x))) (if (< b 0) (+ b 18446744073709551616) b)))
+;; f64 bits of a token, or -1 when refused.
+(def- tok64 ((s str)) -> int
+  (let ((v (p/c-strtod s))) (if v (f64-u v) -1)))
+;; f32 bits of a token, or -1 when refused.
+(def- tok32 ((s str)) -> int
+  (let ((v (p/parse-f32 s))) (if v v -1)))
+;; One exact check as 0 ok 1 bad.
+(def- eq0 ((got any) (want any)) -> i64
+  (if (equal got want) 0 1))
+;; Slot fixture.
+(def- slot ((dt i64) (n int) (ptr int)) -> any
+  (p/mk-slot dt n ptr))
+;; Sum of check rows.
+(def- sum-list ((xs (list i64))) -> i64
+  (if (null xs) 0 (+ (car xs) (sum-list (cdr xs)))))
+
+;; ------------------------------------------------------------------ [C] integers
+
+;; Protocol integers from cmn_as_parse_u64 and cmn_as_parse_i64.
+(def- int-c-rows () -> (list i64)
+  (list
+    (eq0 (p/parse-u64 "") nil)
+    (eq0 (p/parse-u64 "0") 0)
+    (eq0 (p/parse-u64 "+1") nil)
+    (eq0 (p/parse-u64 "-1") nil)
+    (eq0 (p/parse-u64 "18446744073709551615") 18446744073709551615)
+    (eq0 (p/parse-u64 "18446744073709551616") nil)
+    (eq0 (p/parse-u64 "9223372036854775808") 9223372036854775808)
+    (eq0 (p/parse-u64 "0001") 1)
+    (eq0 (p/parse-u64 "1 ") nil)
+    (eq0 (p/parse-u64 " 1") nil)
+    (eq0 (p/parse-u64 "99999999999999999999") nil)
+    (eq0 (p/parse-i64 "") nil)
+    (eq0 (p/parse-i64 "0") 0)
+    (eq0 (p/parse-i64 "+5") nil)
+    (eq0 (p/parse-i64 "-0") 0)
+    (eq0 (p/parse-i64 "9223372036854775807") 9223372036854775807)
+    (eq0 (p/parse-i64 "9223372036854775808") nil)
+    (eq0 (p/parse-i64 "-9223372036854775808") -9223372036854775808)
+    (eq0 (p/parse-i64 "-9223372036854775809") nil)
+    (eq0 (p/parse-u64 "00018446744073709551615") 18446744073709551615)
+    (eq0 (p/parse-u64 "00018446744073709551616") nil)))
+
+;; ------------------------------------------------------------------ [C] 32-bit integers
+
+;; Protocol i32 range, from cmn_as_parse_scalar_int with dtype 2 (i32).
+(def- i32-c-rows () -> (list i64)
+  (list
+    (eq0 (p/parse-i32 "2147483647") 2147483647)
+    (eq0 (p/parse-i32 "2147483648") nil)
+    (eq0 (p/parse-i32 "-2147483648") -2147483648)
+    (eq0 (p/parse-i32 "-2147483649") nil)
+    (eq0 (p/parse-i32 " +1") nil)))
+
+;; ------------------------------------------------------------------ [C] floats
+
+;; strtod f64 bits and (float)strtod f32 bits from libc. Each row is the token.
+(def- f64-c-rows () -> (list i64)
+  (list
+    (eq0 (tok64 "0") 0)
+    (eq0 (tok32 "0") 0)
+    (eq0 (tok64 "-0") 9223372036854775808)
+    (eq0 (tok32 "-0") 2147483648)
+    (eq0 (tok64 "1") 4607182418800017408)
+    (eq0 (tok32 "1") 1065353216)
+    (eq0 (tok64 "-1") 13830554455654793216)
+    (eq0 (tok32 "-1") 3212836864)
+    (eq0 (tok64 "1.5") 4609434218613702656)
+    (eq0 (tok32 "1.5") 1069547520)
+    (eq0 (tok64 "inf") 9218868437227405312)
+    (eq0 (tok32 "inf") 2139095040)
+    (eq0 (tok64 "-inf") 18442240474082181120)
+    (eq0 (tok32 "-inf") 4286578688)
+    (eq0 (tok64 "INF") 9218868437227405312)
+    (eq0 (tok64 "Infinity") 9218868437227405312)
+    (eq0 (tok64 "nan") 9221120237041090560)
+    (eq0 (tok32 "nan") 2143289344)
+    (eq0 (tok64 "-nan") 18444492273895866368)
+    (eq0 (tok32 "-nan") 4290772992)
+    (eq0 (tok64 "+nan") 9221120237041090560)
+    (eq0 (tok32 "nan(7)") 2143289344)
+    (eq0 (tok64 "nan(a)") 9221120237041090560)
+    (eq0 (tok64 "nan(0)") 9221120237041090560)
+    (eq0 (tok32 "-nan(7)") 4290772992)
+    (eq0 (tok64 "0x1p3") 4620693217682128896)
+    (eq0 (tok32 "0x1p3") 1090519040)
+    (eq0 (tok64 " 1") 4607182418800017408)
+    (eq0 (tok64 "  -1.5") 13832806255468478464)
+    (eq0 (tok64 "1 ") -1)
+    (eq0 (tok64 "1e309") 9218868437227405312)
+    (eq0 (tok32 "1e309") 2139095040)
+    (eq0 (tok64 "1e308") 9214871658872686752)
+    (eq0 (tok64 "0e9999") 0)
+    (eq0 (tok64 "0x1.8p1") 4613937818241073152)
+    (eq0 (tok64 "0x1p-1074") 1)
+    (eq0 (tok64 "0x1p-1075") 0)
+    (eq0 (tok64 "1.7976931348623157e308") 9218868437227405311)
+    (eq0 (tok64 "5e-324") 1)
+    (eq0 (tok32 "5e-324") 0)
+    (eq0 (tok64 "1_0") -1)
+    (eq0 (tok64 "0x") -1)
+    (eq0 (tok64 "0x1.8p") -1)
+    (eq0 (tok64 "1e+") -1)
+    (eq0 (tok64 "-.5") 13826050856027422720)
+    (eq0 (tok32 "-.5") 3204448256)
+    (eq0 (tok64 "+1") 4607182418800017408)
+    (eq0 (tok64 "3.4028235e38") 5183643170655547384)
+    (eq0 (tok32 "3.4028235e38") 2139095039)
+    (eq0 (tok64 "3.4028236e38") 5183643170920245180)
+    (eq0 (tok32 "3.4028236e38") 2139095040)
+    (eq0 (tok64 "1e-46") 3918770277926589793)
+    (eq0 (tok32 "1e-46") 0)
+    (eq0 (tok64 "2.5e-1") 4598175219545276416)
+    (eq0 (tok64 "99999999999999999999999999999999999999e-10") 5026061058026967681)
+    (eq0 (tok32 "99999999999999999999999999999999999999e-10") 1845575481)
+    (eq0 (tok64 "1.000000059604644830901776231257827021181583404541015625") 4607182419068452864)
+    (eq0 (tok32 "1.000000059604644830901776231257827021181583404541015625") 1065353216)
+    (eq0 (tok64 " 0.125") 4593671619917905920)
+    (eq0 (tok32 " 0.125") 1040187392)))
+
+;; ------------------------------------------------------------------ [A] floats
+
+;; Alien drops the NaN payload that libc keeps; the finite filter has no C leaf.
+(def- f64-a-rows () -> (list i64)
+  (list
+    (eq0 (tok64 "nan(7)") 9221120237041090560)
+    (eq0 (tok64 "nan(0x7)") 9221120237041090560)
+    (eq0 (tok64 "nan(07)") 9221120237041090560)
+    (eq0 (tok64 "nan(0x10000000000000000)") 9221120237041090560)
+    (eq0 (tok32 "nan(0x10000000000000000)") 2143289344)
+    (eq0 (tok64 "-nan(7)") 18444492273895866368)
+    (eq0 (p/parse-finite-f32 "inf") nil)
+    (eq0 (p/parse-finite-f32 "nan") nil)
+    (eq0 (p/parse-finite-f32 "-nan") nil)
+    (eq0 (p/parse-finite-f32 "1.5") 1069547520)
+    (eq0 (p/parse-finite-f32 "3.4028236e38") nil)
+    (eq0 (p/f32-finite-p 2139095039) t)
+    (eq0 (p/f32-finite-p 2139095040) nil)))
+
+;; printf %.0f and %.1f parity.
+(def- fmt-c-rows () -> (list i64)
+  (list
+    (eq0 (p/fmt-fixed 0.5 0) "0")
+    (eq0 (p/fmt-fixed 1.5 0) "2")
+    (eq0 (p/fmt-fixed 2.5 0) "2")
+    (eq0 (p/fmt-fixed 3.5 0) "4")
+    (eq0 (p/fmt-fixed -0.5 0) "-0")
+    (eq0 (p/fmt-fixed -1.5 0) "-2")
+    (eq0 (p/fmt-fixed -2.5 0) "-2")
+    (eq0 (p/fmt-fixed 0.4 0) "0")
+    (eq0 (p/fmt-fixed 0.6 0) "1")
+    (eq0 (p/fmt-fixed -0.4 0) "-0")
+    (eq0 (p/fmt-fixed -0.6 0) "-1")
+    (eq0 (p/fmt-fixed 1.05 1) "1.1")
+    (eq0 (p/fmt-fixed 1.15 1) "1.1")
+    (eq0 (p/fmt-fixed 2.45 1) "2.5")
+    (eq0 (p/fmt-fixed 2.55 1) "2.5")
+    (eq0 (p/fmt-fixed -1.05 1) "-1.1")
+    (eq0 (p/fmt-fixed (f64 "inf") 0) "inf")
+    (eq0 (p/fmt-fixed (f64 "-inf") 0) "-inf")
+    (eq0 (p/fmt-fixed (f64 "nan") 0) "nan")
+    (eq0 (p/fmt-fixed (p/c-strtod "-nan") 0) "-nan")
+    (eq0 (p/fmt-fixed 0.0 0) "0")
+    (eq0 (p/fmt-fixed -0.0 0) "-0")))
+
+;; ------------------------------------------------------------------ [A] printf helpers
+
+;; Round and ceil helpers: no printf leaf with that exact input, so Alien contract.
+(def- fmt-a-rows () -> (list i64)
+  (list
+    (eq0 (p/round-half-even 1 2) 0)
+    (eq0 (p/round-half-even 3 2) 2)
+    (eq0 (p/round-half-even 5 4) 1)
+    (eq0 (p/round-half-even -1 2) 0)
+    (eq0 (p/round-half-even -3 2) -2)
+    (eq0 (p/round-half-even -5 4) -1)
+    (eq0 (p/ceil-div 0 8) 0)
+    (eq0 (p/ceil-div 9 8) 2)))
+
+;; ------------------------------------------------------------------ [C] sampling
+
+(def- smp-c-rows () -> (list i64)
+  (let ((a1 (p/smp-plan-argmax (slot 0 64 1048576) (slot 2 1 2097152) 1 64))
+        (a32 (p/smp-plan-argmax (slot 0 262144 1048576) (slot 2 32 2097152) 32 8192))
+        (t1 (p/smp-plan-topk (slot 0 128 1048576) (slot 2 1 2097152) (slot 4 1 3145728)
+             1 128 1 1065353216 nil nil nil))
+        (t129 (p/smp-plan-topk (slot 0 4096 1048576) (slot 2 1 2097152) (slot 4 1 3145728)
+               1 4096 129 1065353216 nil nil nil))
+        (t8 (p/smp-plan-topk (slot 0 4096 1048576) (slot 2 1 2097152) (slot 4 1 3145728)
+             1 4096 8 1065353216 nil nil nil)))
+    (list
+      (eq0 (get a1 'dti) 0)
+      (eq0 (get a1 'c) 1)
+      (eq0 (get a1 'l) 2048)
+      (eq0 (get a32 'dti) 0)
+      (eq0 (get a32 'c) 1)
+      (eq0 (get a32 'l) 8192)
+      (eq0 (p/smp-plan-argmax (slot 0 64 1048576) (slot 2 1 2097152) 65536 100) -3)
+      (eq0 (p/smp-plan-argmax (slot 0 64 1048576) (slot 2 1 2097152) 1 2139095041) -3)
+      (eq0 (get t1 'mode) 0)
+      (eq0 (get t1 'k) 1)
+      (eq0 (get t1 'c) 1)
+      (eq0 (get t1 'l) 128)
+      (eq0 (get t1 'dyn) 72)
+      (eq0 (get t1 'segsh) 9)
+      (eq0 (get t129 'mode) -1)
+      (eq0 (get t129 'k) 0)
+      (eq0 (get t129 'c) 1)
+      (eq0 (get t129 'l) 4096)
+      (eq0 (get t129 'dyn) 64)
+      (eq0 (get t8 'mode) 0)
+      (eq0 (p/smp-plan-rep (slot 0 128 1048576) nil 1 128 0 1065353216 1065353216 1065353216) 1)
+      (eq0 (p/smp-plan-rep (slot 0 128 1048576) nil 1 128 1 0 1065353216 1065353216) -14))))
+
+;; ------------------------------------------------------------------ [H] sampling errors
+
+;; Error strings transcribed from the shipped header, not leaf returns.
+(def- smp-h-rows () -> (list i64)
+  (list
+    (eq0 (p/smp-err-msg -1) "temperature must be finite (<= 0 means greedy)")
+    (eq0 (p/smp-err-msg -12) "SAMPLE_ARGMAX: output must not overlap logits")))
+
+;; ------------------------------------------------------------------ [A] sampling helpers
+
+;; Greedy and cexp helpers: derived contracts, not plan_op output.
+(def- smp-a-rows () -> (list i64)
+  (list
+    (eq0 (p/smp-greedy-p 0) t)
+    (eq0 (p/smp-greedy-p 2139095040) nil)
+    (eq0 (p/smp-greedy-p 1065353216) nil)
+    (eq0 (p/smp-cexp-bits 1065353216) 1069066811)))
+
+;; Workspace payload values from w4b_smp_tpz_plan and w4b_smp_ws_pick.
+(def- ws-pick1 ((cap bool)) -> (tuple i64 i64 int (list i64))
+  (p/smp-ws-pick
+    (list (map 'used nil 'stream 0 'stream-live nil 'captured nil 'graph-live nil 'ws 0 'bytes 0))
+    1 cap 100))
+(def- ws-c-rows () -> (list i64)
+  (list
+    (eq0 (p/smp-tpz-plan t 100 50 nil) 0)
+    (eq0 (p/smp-tpz-plan nil 0 10 t) -1)
+    (eq0 (car (p/smp-tpz-plan nil 0 50 nil)) 50)
+    (eq0 (p/smp-tpz-plan nil 0 50 nil) (cons 50 1048576))
+    (eq0 (ws-pick1 nil) (vec 2 0 1048576 nil))
+    (eq0 (ws-pick1 t) (vec -1 -1 0 nil))))
+
+;; ------------------------------------------------------------------ [A] workspace constants
+
+;; Engine constants: no leaf with that exact input, so Alien contract.
+(def- ws-a-rows () -> (list i64)
+  (list
+    (eq0 (p/smp-slots) 18)
+    (eq0 (p/smp-ws-dyn) 1572864)))
+
+;; ------------------------------------------------------------------ [C] top-k and skinny
+
+(def- topk-c-rows () -> (list i64)
+  (let ((f1 (p/topk-fast-plan nil 1 4096 8 t))
+        (f64 (p/topk-fast-plan nil 64 8192 8 t)))
+    (list
+      (eq0 (get f1 'parts) 8)
+      (eq0 (get f1 'chunk) 512)
+      (eq0 (get f1 'out) 8)
+      (eq0 (get f1 'tail) 8)
+      (eq0 (get f1 'alloc) 136)
+      (eq0 (get f1 'm) 64)
+      (eq0 (get f64 'parts) 4)
+      (eq0 (get f64 'chunk) 2048)
+      (eq0 (p/topk-fast-plan t 1 4096 8 t) nil)
+      (eq0 (p/topk-fast-plan nil 1 4095 8 t) nil)
+      (eq0 (p/topk-fast-mode "") 1)
+      (eq0 (p/topk-fast-mode "0") 0)
+      (eq0 (p/topk-fast-mode "2") 2)
+      (eq0 (p/topk-fast-mode "x") 1))))
+
+(def- skinny-c-rows () -> (list i64)
+  (let ((g (p/sk-plan-gemm 8 8 1048576 2097152 2 1024 1024))
+        (f (p/sk-plan-f32 1 nil 1048576 2097152 (list 1 1024 1024) nil (list 1024 1024 1024) 1065353216 0))
+        (a (p/sk-plan-argmax 32 1048576 nil 1048576))
+        (s (p/sk-plan-swiglu t t 1048576 2097152 3145728 32 64 64))
+        (lt (p/sk-lt-desc 0 nil t 256 256 256)))
+    (list
+      (eq0 (get g 'fn) 3)
+      (eq0 (get g 'tiles) 64)
+      (eq0 (get g 'bx) 256)
+      (eq0 (get g 'splits) 4)
+      (eq0 (get g 'bf) t)
+      (eq0 (get f 'fn) 1)
+      (eq0 (get f 'tiles) 128)
+      (eq0 (get f 'bx) 128)
+      (eq0 (get f 'flags) 3)
+      (eq0 (get f 'gemv) t)
+      (eq0 (get a 'c) 64)
+      (eq0 (get a 'l) 16384)
+      (eq0 (get a 'dt) 2)
+      (eq0 (get a 'pv) 65536)
+      (eq0 (get a 'pi) 73728)
+      (eq0 (get a 'gx) 64)
+      (eq0 (get a 'gy) 32)
+      (eq0 (get a 'gx2) 8)
+      (eq0 (get s 'm32) t)
+      (eq0 (get s 'grid) 1)
+      (eq0 (get s 'smem) 0)
+      (eq0 (get lt 'ta) 0)
+      (eq0 (get lt 'tb) 0)
+      (eq0 (p/sk-plan-rope 1 32 4 64) 10)
+      (eq0 (p/sk-plan-rope 1 262144 262144 64) nil)
+      (eq0 (p/sk-plan-rope 1 8 8 3) nil)
+      (eq0 (p/sk-f32-mode "") 1)
+      (eq0 (p/sk-f32-mode "0") 0)
+      (eq0 (p/sk-f32-mode "2") 2))))
+
+;; ------------------------------------------------------------------ [H] sym
+
+;; Transcribed from rt_sym_gemm_plan in rt_cuda_gemm_sym.h, a static function without a leaf to call.
+(def- sym-h-rows () -> (list i64)
+  (let ((s (p/sym-plan 8 64 128 256 t nil 256 256 128 1)))
+    (list
+      (eq0 (get s 'fn) 0)
+      (eq0 (get s 'gx) 2)
+      (eq0 (get s 'gy) 1)
+      (eq0 (get s 'block) 128)
+      (eq0 (get s 'sam) 1)
+      (eq0 (get s 'sak) 256)
+      (eq0 (p/sym-plan 8 0 128 256 t nil 256 256 128 0) nil)
+      (eq0 (p/sym-plan 8 64 128 256 t nil 256 256 128 6) nil)
+      (eq0 (p/sym-plan 9 64 128 256 t nil 256 256 128 0) nil)
+      (eq0 (p/sym-mode "1") 1)
+      (eq0 (p/sym-mode "auto") 2)
+      (eq0 (p/sym-mode "0") 0))))
+
+(def- lora-c-rows () -> (list i64)
+  (list
+    (eq0 (p/lora-scratch-policy t nil 100 200) 1)
+    (eq0 (p/lora-scratch-policy t nil 300 200) 2)
+    (eq0 (p/lora-scratch-policy t t 300 200) 0)
+    (eq0 (p/lora-scratch-policy nil nil 100 200) 0)
+    (eq0 (p/lora-scratch-policy t nil 123731969 0) 0)))
+
+;; ------------------------------------------------------------------ [H] LoRA verb table
+
+;; Verb ids transcribed from the shipped header, not the scratch leaf.
+(def- lora-h-rows () -> (list i64)
+  (list
+    (eq0 (p/lora-verb-id "QLORA_LINEAR_FWD") 1)
+    (eq0 (p/lora-verb-id "LORA_SGMV_SHRINK") 3)
+    (eq0 (p/lora-verb-id "LORA_WARMUP") 5)
+    (eq0 (p/lora-verb-id "NOPE") 0)))
+
+(def- rl-c-rows () -> (list i64)
+  (list
+    (eq0 (p/rl-parse-tok "0") 'absent)
+    (eq0 (p/rl-parse-tok "123") (cons 123 0))
+    (eq0 (p/rl-parse-tok "123+45") (cons 123 45))
+    (eq0 (p/rl-parse-tok "0+1") nil)
+    (eq0 (p/rl-parse-tok "") nil)
+    (eq0 (p/rl-w4-chunk 1) (cons 3 1))
+    (eq0 (p/rl-w4-chunk 8) (cons 4 8))
+    (eq0 (p/rl-w4-chunk 16) (cons 5 16))))
+
+;; ------------------------------------------------------------------ [H] RL verb table
+
+;; Verb signatures and kernel names from the shipped header, not the tok or chunk leaves.
+(def- rl-h-rows () -> (list i64)
+  (list
+    (eq0 (p/rl-verb "RL_LOGPROB_FWD") (cons 0 "sssiix"))
+    (eq0 (p/rl-verb "RL_W4_DECODE_GEMM") (cons 3 "ssssssiiiiif"))
+    (eq0 (car (p/rl-fn-names)) "rl_logprob_fwd")
+    (eq0 (length (p/rl-fn-names)) 16)))
+
+;; ------------------------------------------------------------------ [A] contracts
+
+;; Alien-contract rows: engine agreement, layouts and splits the leaf does not pin.
+(def- a-rows () -> (list i64)
+  (list
+    (eq0 (length (l/cuda-llm-verb-names)) 46)
+    (eq0 (l/cuda-llm-verb-tag) 101)
+    (eq0 (l/cuda-llm-verb-p "SAMPLE_ARGMAX") t)
+    (eq0 (l/cuda-llm-verb-p "SAMPLE_ARGMA") nil)
+    (eq0 (p/l3-verb-id "LLAMA3_INIT") 1)
+    (eq0 (p/l3-verb-id "LLAMA3_INFO") 13)
+    (eq0 (p/l3-verb-id "LLAMA3_NOPE") -1)
+    (eq0 (p/l3-verb-id "SAMPLE_ARGMAX") 0)
+    (eq0 (p/l3-shape "scaled") (list 4 1024 16 4 2816 1024 64))
+    (eq0 (get (p/smp-plan-swiglu nil (slot 8 65536 1048576) nil (slot 8 32768 2097152) 64 64 0) 'gx) 1)
+    (eq0 (p/kp 5) (cons 'p 5))
+    (eq0 (p/ku 4294967297) (cons 'u 1))
+    (eq0 (p/ki -1) (cons 'i -1))))
+
+;; ------------------------------------------------------------------ minimal driver
+
+(struct W (st (map sym any)) (tens (map int any)) (log (list str)) (next int))
+(def- mk-w ((st (map sym any)) (tens (map int any))) -> W
+  (make-w st tens nil 1))
+(def- bump-n ((w W)) -> int
+  (+ (w-next w) 16))
+(impl (l/LlmDriver W !io)
+  (def llm-op ((x W) (op sym) (a list)) -> (pair any W) !io
+    (case op
+      (get (cons (get (w-st x) (car a)) x))
+      (set (cons (cons 0 0) (mk-w (put (w-st x) (car a) (cadr a)) (w-tens x))))
+      (tensor (cons (get (w-tens x) (car a)) x))
+      (env (cons nil x))
+      (sym-p (cons t x))
+      (cuModuleLoadDataEx (cons (cons 0 (bump-n x)) (mk-w (w-st x) (w-tens x))))
+      (cuModuleGetFunction (cons (cons 0 (bump-n x)) (mk-w (w-st x) (w-tens x))))
+      (cuLaunchKernel (cons (cons 0 0) (mk-w (w-st x) (w-tens x))))
+      (bump (cons (cons 0 0) x))
+      (else (cons (cons 0 0) x))))
+  (def llm-ptx-text ((x W) (k sym)) -> str "ptx"))
+(def- ctx ((w W)) -> (l/LlmCtx W) !io
+  (l/make-cuda-llm-ctx w))
+(def- w-with-st ((w W) (k sym) (v any)) -> W
+  (make-w (put (w-st w) k v) (w-tens w) nil 1))
+(def- with-poison ((w W) (v any)) -> W
+  (w-with-st w 'poisoned v))
+(def- base-st () -> (map sym any)
+  (map 'cuda t 'loaded t 'mock nil 'stream 1 'default-stream 1 'comm-stream 3 'poisoned nil 'capturing nil
+       'capture-stuck nil 'sm-arch "sm_80" 'sms 108 'graphs nil 'cublas t))
+
+;; Dispatch precedence rows. A call while capturing is refused with the warmup message.
+;; Error code of a dispatch reply, nil for ok.
+(def- disp-code ((r any)) -> any (if (and (pairp r) (eq (car (car r)) 'err)) (car (cdr (car r))) nil))
+;; Error message of a dispatch reply, nil for ok.
+(def- disp-msg ((r any)) -> any (if (and (pairp r) (eq (car (car r)) 'err)) (cdr (cdr (car r))) nil))
+
+(def- disp-rows () -> (list i64)
+  (let* ((w0 (mk-w (base-st) (map)))
+        (c0 (ctx w0))
+        (poisoned (ctx (with-poison w0 t)))
+        (r-poison (l/cuda-llm-try-dispatch poisoned "SAMPLE_ARGMAX" (list "x" "y" "z" "w")))
+        (r-bad (l/cuda-llm-try-dispatch c0 "SAMPLE_ARGMAX" (list "x" "y" "z")))
+        (cap-w (w-with-st (mk-w (put (base-st) 'capturing t) (map)) 'loaded t))
+        (r-cap (l/cuda-llm-try-dispatch (ctx cap-w) "SAMPLE_ARGMAX" (list "1" "2" "1" "64")))
+        (r-cap-rl (l/cuda-llm-try-dispatch (ctx (w-with-st (mk-w (put (base-st) 'capturing t) (map)) 'loaded t)) "RL_WARMUP" nil))
+        (r-cap-lora (l/cuda-llm-try-dispatch (ctx (w-with-st (mk-w (put (base-st) 'capturing t) (map)) 'loaded t)) "LORA_WARMUP" nil))
+        (guard-run (l/cuda-llm-graph-guard c0 "CGRAPH_RUN" (list "999"))))
+    (list
+      (eq0 (car (car r-poison)) 'err)
+      (eq0 (disp-code r-poison) "ERR_SESSION_POISONED")
+      (eq0 (car (car r-bad)) 'err)
+      (eq0 (disp-code r-bad) "ERR_PARSE")
+      (eq0 (disp-code r-cap) "ERR_INVALID_ARG")
+      (eq0 (disp-msg r-cap) "sampling module must be warmed up by one eager call before CUDA Graph capture")
+      (eq0 (disp-code r-cap-rl) "ERR_CAPTURE")
+      (eq0 (disp-msg r-cap-rl) "RL_WARMUP must run before CUDA Graph capture")
+      (eq0 (disp-code r-cap-lora) "ERR_INVALID_ARG")
+      (eq0 (disp-msg r-cap-lora) "run LORA_WARMUP before CUDA Graph capture")
+      (eq0 guard-run nil)
+      (eq0 (l/cuda-llm-verb-p "SAMPLE_TOPK_TOPP") t)
+      (eq0 (l/cuda-llm-verb-p "LLAMA3_RUN") t)
+      (eq0 (l/cuda-llm-verb-p "RL_WARMUP") t))))
+
+;; ------------------------------------------------------------------ entry point
+
+(def xa-cli-main () -> i64 (!io)
+  (let* ((rows (list (int-c-rows) (i32-c-rows) (f64-c-rows) (f64-a-rows) (fmt-c-rows) (fmt-a-rows)
+                     (smp-c-rows) (smp-h-rows) (smp-a-rows) (ws-c-rows) (ws-a-rows) (topk-c-rows)
+                     (skinny-c-rows) (sym-h-rows) (lora-c-rows) (lora-h-rows) (rl-c-rows) (rl-h-rows)
+                     (a-rows) (disp-rows)))
+         (flat (flat-rows rows)) (bad (sum-list flat)) (n (length flat)))
+    (print (cat "cuda_llm_oracle_test: "
+                (if (= bad 0) (cat "all " (str n) " checks passed")
+                     (cat (str bad) " of " (str n) " checks failed"))))
+    (if (= bad 0) 0 1)))
+
+;; Flattens the row groups into one list of checks.
+(def- flat-rows ((xs (list any))) -> (list i64)
+  (if (null xs) nil (append (car xs) (flat-rows (cdr xs)))))
