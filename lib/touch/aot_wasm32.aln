@@ -145,18 +145,20 @@
     (cstr-lens-rev (list i64))
     (cstr-bytes-len i64)
     (cstr-arena-bytes i64)
+    (cstr-max-len i64)
     (kvec-map (map str i64)) ; raw AmVal bytes -> 8B-aligned ro-off
     (need-lo i64) (need-hi i64)
     (f-ret i64-vec)
     (gmask i64))
 
   (def- wpool-new ((schema-desc str)) -> WPool
-    (make-wpool (list schema-desc) (len schema-desc) (map) 0 nil nil 0 0 (map) 0 0 (i64-vec-make 0 0) 0))
+    (make-wpool (list schema-desc) (len schema-desc) (map) 0 nil nil 0 0 0 (map) 0 0 (i64-vec-make 0 0) 0))
 
   (def- wpool-with-plan ((wp WPool) (fr i64-vec) (gm i64)) -> WPool
     (make-wpool (wpool-ro-chunks-rev wp) (wpool-ro-off wp) (wpool-cstr-map wp) (wpool-cstr-n wp)
                 (wpool-cstr-chunks-rev wp) (wpool-cstr-lens-rev wp) (wpool-cstr-bytes-len wp)
-                (wpool-cstr-arena-bytes wp) (wpool-kvec-map wp) (wpool-need-lo wp) (wpool-need-hi wp) fr gm))
+                (wpool-cstr-arena-bytes wp) (wpool-cstr-max-len wp) (wpool-kvec-map wp)
+                (wpool-need-lo wp) (wpool-need-hi wp) fr gm))
 
   (def- wpool-intern-cstr ((wp WPool) (s str)) -> (pair WPool (pair i64 i64))
     (let ((hit (get (wpool-cstr-map wp) s)))
@@ -165,6 +167,7 @@
         (let* ((idx (wpool-cstr-n wp))
                (rel (wpool-cstr-bytes-len wp))
                (n (len s))
+               (ml (if (fx> n (wpool-cstr-max-len wp)) n (wpool-cstr-max-len wp)))
                (ab (fx+ (fx+ (wpool-cstr-arena-bytes wp) 8) (fx* 8 (fx/ (fx+ n 7) 8))))
                (info (cons idx rel)))
           (cons (make-wpool (wpool-ro-chunks-rev wp)
@@ -175,6 +178,7 @@
                             (cons n (wpool-cstr-lens-rev wp))
                             (fx+ rel n)
                             ab
+                            ml
                             (wpool-kvec-map wp) (wpool-need-lo wp) (wpool-need-hi wp)
                             (wpool-f-ret wp) (wpool-gmask wp))
                 info)))))
@@ -196,21 +200,41 @@
                             (wpool-cstr-map wp) (wpool-cstr-n wp)
                             (wpool-cstr-chunks-rev wp) (wpool-cstr-lens-rev wp)
                             (wpool-cstr-bytes-len wp) (wpool-cstr-arena-bytes wp)
+                            (wpool-cstr-max-len wp)
                             (put (wpool-kvec-map wp) bs off) (wpool-need-lo wp) (wpool-need-hi wp)
                             (wpool-f-ret wp) (wpool-gmask wp))
                 off)))))
 
-  ;; Build the compact 2-byte-per-entry u16 offset table off[0..N] for contiguous cstr bytes.
+  ;; Full u16 offset table fallback for modules containing a string literal > 255 bytes.
   (def- build-cstr-offs ((lens (list i64)) (cur i64) (sb !strbuf)) -> str
     (let (((s1 !strbuf) (strbuf-push-u16! sb cur)))
-      (if (null lens)
-        (strbuf-to-str s1)
-        (build-cstr-offs (cdr lens) (fx+ cur (car lens)) s1))))
+      (if (null lens) (strbuf-to-str s1) (build-cstr-offs (cdr lens) (fx+ cur (car lens)) s1))))
 
-  ;; Total bytes occupied by rodata (schema + kvecs + contiguous cstrs + u16 offset table).
-  (def- wpool-total-rodata ((wp WPool)) -> i64
+  ;; Build SoA-transposed offset planes (`lo_u8[0..N]` followed by `hi_u8[0..N-1]`) when all
+  ;; string lengths <= 255; `len[i] = (lo[i+1] - lo[i]) & 255` avoids storing `hi[N]`.
+  (def- build-cstr-lo! ((lens (list i64)) (cur i64) (sb !strbuf)) -> !strbuf
+    (let (((s1 !strbuf) (strbuf-push-byte! sb (fxand cur 255))))
+      (if (null lens) s1 (build-cstr-lo! (cdr lens) (fx+ cur (car lens)) s1))))
+
+  (def- build-cstr-hi! ((lens (list i64)) (cur i64) (sb !strbuf)) -> str
+    (if (null lens)
+      (strbuf-to-str sb)
+      (build-cstr-hi! (cdr lens) (fx+ cur (car lens))
+                      (strbuf-push-byte! sb (fxand (fxshr cur 8) 255)))))
+
+  (def- build-cstr-soa ((lens (list i64)) (ro-off i64) (cap i64)) -> str
+    (build-cstr-hi! lens ro-off (build-cstr-lo! lens ro-off (strbuf-new cap))))
+
+  (def- wpool-soa-cstr? ((wp WPool)) -> bool
+    (and (> (wpool-cstr-n wp) 0) (<= (wpool-cstr-max-len wp) 255)))
+
+  (def- wpool-desc-bytes ((wp WPool)) -> i64
     (let ((n (wpool-cstr-n wp)))
-      (fx+ (fx+ (wpool-ro-off wp) (wpool-cstr-bytes-len wp)) (if (= n 0) 0 (fx* 2 (fx+ n 1))))))
+      (cond ((= n 0) 0) ((wpool-soa-cstr? wp) (fx+ (fx* 2 n) 1)) (t (fx* 2 (fx+ n 1))))))
+
+  ;; Total bytes occupied by rodata (schema + kvecs + contiguous cstrs + offset descriptor table).
+  (def- wpool-total-rodata ((wp WPool)) -> i64
+    (fx+ (fx+ (wpool-ro-off wp) (wpool-cstr-bytes-len wp)) (wpool-desc-bytes wp)))
 
   ;; Per-function bytecode emitter state.
   ;; Current ctx/err pointers live in module-internal mutable globals 3 (cur_ctx) & 4 (cur_err),
@@ -348,7 +372,7 @@
         (if (not (fx= (fxand (if lo? (wpool-need-lo wp) (wpool-need-hi wp)) b) 0)) st
           (with-pool st (make-wpool (wpool-ro-chunks-rev wp) (wpool-ro-off wp) (wpool-cstr-map wp) (wpool-cstr-n wp)
                                     (wpool-cstr-chunks-rev wp) (wpool-cstr-lens-rev wp) (wpool-cstr-bytes-len wp)
-                                    (wpool-cstr-arena-bytes wp) (wpool-kvec-map wp)
+                                    (wpool-cstr-arena-bytes wp) (wpool-cstr-max-len wp) (wpool-kvec-map wp)
                                     (if lo? (fxor (wpool-need-lo wp) b) (wpool-need-lo wp))
                                     (if lo? (wpool-need-hi wp) (fxor (wpool-need-hi wp) b)) (wpool-f-ret wp) (wpool-gmask wp)))))))
   ;; Add the local helpers one helper calls. Builders only call ids local-specs passes them,
@@ -1434,7 +1458,7 @@
                         (r6 (emit-op-u (emit-op-u r5 (we/OP-LOCAL-GET) l-err) (we/OP-GLOBAL-SET) 1))
                         (r7 (emit-b1 (emit-op-u r6 (we/OP-LOCAL-GET) l-rc) (we/OP-RETURN)))
                         (r8 (emit-b1 r7 (we/OP-END))))
-                   (if (< cache-off 0) r8 (emit-cache-reset r8 l-rc cache-off n-strs)))
+                   (if (< cache-off 0) r8 (emit-cache-reset r8 l-rc l-old-ctx cache-off n-strs)))
                  s2))
              ;; Save & install cur_ctx (global 3) and cur_err (global 4) around user call
              (s4a (emit-op-u (emit-op-u s3 (we/OP-GLOBAL-GET) 3) (we/OP-LOCAL-SET) l-old-ctx))
@@ -1462,21 +1486,31 @@
              (s11 (emit-b1 (emit-op-u (emit-b1 s10 (we/OP-END)) (we/OP-LOCAL-GET) l-rc) (we/OP-END))))
         (wrap-code-body locs (wfnst-code-bytes s11)))))
 
-  ;; Registration is the lifetime boundary for a code slot. Clear all cached
-  ;; AmVals before init, even when a new app reuses the same arena address.
-  (def- emit-cache-reset ((st WFnSt) (tmp i64) (off i64) (n i64)) -> WFnSt
-    (let* ((s1 (emit-op-u (emit-ro-addr st off) (we/OP-LOCAL-SET) tmp))
+  ;; Emit `k` consecutive zero `i64.store`s at `ptr-tmp + off + 8*{0..k-1}`.
+  (def- emit-zero-stores ((st WFnSt) (ptr-tmp i64) (off i64) (i i64) (k i64)) -> WFnSt
+    (if (fx>= i k)
+      st
+      (let ((s1 (if (fx= i 0) st (emit-op-u st (we/OP-LOCAL-GET) ptr-tmp))))
+        (emit-zero-stores (emit-mem (emit-i64 s1 0) (we/OP-I64-STORE) 3 (fx+ off (fx* i 8)))
+                          ptr-tmp off (fx+ i 1) k))))
+
+  ;; Registration is the lifetime boundary for a code slot. Clear cached AmVals
+  ;; 8 slots (64B) per iteration before init, reusing dead `ptr-tmp` (`l-old-ctx`).
+  (def- emit-cache-reset ((st WFnSt) (tmp i64) (ptr-tmp i64) (off i64) (n i64)) -> WFnSt
+    (let* ((nb (fx* 64 (fx/ (fx+ n 7) 8)))
+           (s1 (emit-op-u (emit-op-s st (we/OP-I32-CONST) nb) (we/OP-LOCAL-SET) tmp))
            (s2 (emit-op-u s1 (we/OP-LOOP) 64))
-           (s3 (emit-mem (emit-i64 (emit-op-u s2 (we/OP-LOCAL-GET) tmp) 0) (we/OP-I64-STORE) 3 0))
-           (s4 (emit-op-u (emit-b1 (emit-op-s (emit-op-u s3 (we/OP-LOCAL-GET) tmp) (we/OP-I32-CONST) 8)
-                                  (we/OP-I32-ADD)) (we/OP-LOCAL-TEE) tmp))
-           (s5 (emit-op-u (emit-b1 (emit-ro-addr s4 (fx+ off (fx* 8 n))) (we/OP-I32-NE)) (we/OP-BR-IF) 0))
-           (s6 (emit-mem (emit-op-u (emit-b1 s5 (we/OP-END)) (we/OP-LOCAL-GET) 0) (we/OP-I32-LOAD) 2 0))
-           (s7 (emit-op-u (emit-op-u (emit-op-u (emit-op-s s6 (we/OP-I32-CONST) 0) (we/OP-GLOBAL-SET) 2)
+           (s3 (emit-op-u (emit-b1 (emit-op-s (emit-op-u s2 (we/OP-LOCAL-GET) tmp) (we/OP-I32-CONST) 64)
+                                   (we/OP-I32-SUB)) (we/OP-LOCAL-TEE) tmp))
+           (s4 (emit-op-u (emit-b1 (emit-ro-addr s3 off) (we/OP-I32-ADD)) (we/OP-LOCAL-TEE) ptr-tmp))
+           (s8 (emit-zero-stores s4 ptr-tmp 0 0 8))
+           (s9 (emit-op-u (emit-op-u s8 (we/OP-LOCAL-GET) tmp) (we/OP-BR-IF) 0))
+           (s10 (emit-mem (emit-op-u (emit-b1 s9 (we/OP-END)) (we/OP-LOCAL-GET) 0) (we/OP-I32-LOAD) 2 0))
+           (s11 (emit-op-u (emit-op-u (emit-op-u (emit-op-s s10 (we/OP-I32-CONST) 1) (we/OP-GLOBAL-SET) 2)
                                       (we/OP-IF) 64) (we/OP-LOCAL-GET) 0))
-           (s8 (emit-b1 (emit-op-s (emit-mem s7 (we/OP-I32-LOAD) 2 40) (we/OP-I32-CONST) 4) (we/OP-I32-EQ)))
-           (s9 (emit-mem (emit-op-u (emit-op-u s8 (we/OP-IF) 64) (we/OP-LOCAL-GET) 0) (we/OP-I32-LOAD) 2 20)))
-      (emit-b1 (emit-b1 (emit-op-u s9 (we/OP-GLOBAL-SET) 2) (we/OP-END)) (we/OP-END))))
+           (s12 (emit-b1 (emit-op-s (emit-mem s11 (we/OP-I32-LOAD) 2 40) (we/OP-I32-CONST) 4) (we/OP-I32-EQ)))
+           (s13 (emit-mem (emit-op-u (emit-op-u s12 (we/OP-IF) 64) (we/OP-LOCAL-GET) 0) (we/OP-I32-LOAD) 2 20)))
+      (emit-b1 (emit-b1 (emit-op-u s13 (we/OP-GLOBAL-SET) 2) (we/OP-END)) (we/OP-END))))
 
   ;; Open one meta arm: if which == k, with an i64 result.
   (def- meta-if ((st WFnSt) (k i64)) -> WFnSt
@@ -1628,7 +1662,7 @@
   ;; Runtime-local helpers in function-index order, paired with their signatures.
   ;; All local helpers read cur_ctx (global 3) and cur_err (global 4) directly. Only helpers in
   ;; the closed needed set m get a body; signatures stay, as their order is byte-visible.
-  (def- local-specs ((desc-off i64) (cache-off i64) (m (pair i64 i64))) -> (list (pair str str))
+  (def- local-specs ((desc-off i64) (hi-off i64) (cache-off i64) (m (pair i64 i64))) -> (list (pair str str))
     (let* ((I (we/VAL-I32)) (J (we/VAL-I64)) (obj (FN-LOCAL-OBJ-PTR)) (trap (FN-LOCAL-TRAP))
            (un-j (enc-sig (list J) (list J))) (bin-j (enc-sig (list J J) (list J)))
            (tri-j (enc-sig (list J J J) (list J))) (vecsig (enc-sig (list I I) (list J)))
@@ -1654,7 +1688,7 @@
               (cons pred-jj (if (need? m (FN-LOCAL-STR-EQ)) (ws/build-local-str-eq-fn obj (FN-STR-EQ)) ""))
               (cons bin-j (if (need? m (FN-LOCAL-STR-CAT)) (ws/build-local-str-cat-fn obj (FN-STR-CAT)) ""))
               (cons un-j (if (need? m (FN-LOCAL-STR-FROM-INT)) (ws/build-local-str-from-int-fn (FN-STR-FROM-INT) trap) ""))
-              (cons un-i (if (need? m (FN-LOCAL-CONST-STR)) (ws/build-local-const-str-fn (FN-CONST-STR) desc-off cache-off) ""))
+              (cons un-i (if (need? m (FN-LOCAL-CONST-STR)) (ws/build-local-const-str-fn2 (FN-CONST-STR) desc-off hi-off cache-off) ""))
               (cons enter-g (if (need? m (FN-LOCAL-ENTER)) (ws/build-local-enter-fn trap (FN-LOCAL-TAIL-FUEL) nil) ""))
               (cons enter-g (if (need? m (FN-LOCAL-ENTER-LEAF)) (ws/build-local-enter-fn trap (FN-LOCAL-TAIL-FUEL) t) ""))
               (cons (enc-sig (list J J I) (list J)) (if (need? m (FN-LOCAL-EQ)) (eqw/build-eq trap obj (FN-LOCAL-STR-EQ) (FN-LOCAL-EQ)) ""))
@@ -1728,16 +1762,19 @@
   ;; region only if all slots fit. No zero bytes need to ship in the data section.
   (def- literal-cache-off ((wp WPool)) -> i64
     (let* ((n (wpool-cstr-n wp))
+           (n8 (fx* 8 (fx/ (fx+ n 7) 8)))
            (off (fxand (fx+ (wpool-total-rodata wp) 7) -8)))
-      (if (and (> n 0) (<= (fx+ off (fx* 8 n)) 65536)) off -1)))
+      (if (and (> n 0) (<= (fx+ off (fx* 8 n8)) 65536)) off -1)))
 
   ;; Module-internal mutable i32 globals:
-  ;;   global 2 = cache_arena (for optional literal cache),
+  ;;   global 2 = cache_arena (1 = uninitialized odd sentinel; AmArena* is >= 4B aligned),
   ;;   global 3 = cur_ctx, global 4 = cur_err (saved/restored by exported wrappers).
   (def- module-globals () -> str
-    (let ((g (cat (bytes-byte (we/VAL-I32)) (bytes-byte 1)
-                  (bytes-byte (we/OP-I32-CONST)) (bytes-byte 0) (bytes-byte (we/OP-END)))))
-      (we/wasm-sec (we/SEC-GLOBAL) (we/wasm-vec (list g g g)))))
+    (let ((g1 (cat (bytes-byte (we/VAL-I32)) (bytes-byte 1)
+                   (bytes-byte (we/OP-I32-CONST)) (bytes-byte 1) (bytes-byte (we/OP-END))))
+          (g0 (cat (bytes-byte (we/VAL-I32)) (bytes-byte 1)
+                   (bytes-byte (we/OP-I32-CONST)) (bytes-byte 0) (bytes-byte (we/OP-END)))))
+      (we/wasm-sec (we/SEC-GLOBAL) (we/wasm-vec (list g1 g0 g0)))))
 
   ;; Decode an unsigned LEB128 integer at offset i in s, returning (val . next-off).
   (def- read-u32-leb ((s str) (i i64) (shift i64) (acc i64)) -> (pair i64 i64)
@@ -1798,9 +1835,12 @@
   ;; Entry targets join the needed set too, in case a hand-built module points one at a helper.
   (def- assemble-wasm ((m fe/MirMod) (bodies (list str)) (wp WPool)) -> str
     (let* ((fns (fe/mirmod-fns m))
+           (n-cstr (wpool-cstr-n wp))
+           (soa? (wpool-soa-cstr? wp))
            (desc-off (fx+ (wpool-ro-off wp) (wpool-cstr-bytes-len wp)))
+           (hi-off (if soa? (fx+ desc-off (fx+ n-cstr 1)) -1))
            (cache-off (literal-cache-off wp))
-           (lspec (local-specs desc-off cache-off
+           (lspec (local-specs desc-off hi-off cache-off
                                (expand-need (need-maybe (need-maybe (need-maybe (need-maybe
                                  (cons (wpool-need-lo wp) (wpool-need-hi wp))
                                  (fx+ (USER-FN-BASE) (fe/mirmod-entry-init m)))
@@ -1821,9 +1861,12 @@
            (live-imps (remap-imp-types (wl/wasmlink-imports linked) (cdr tcomp) nil))
            (live-ftypes (remap-fn-types (wl/wasmlink-types linked) (cdr tcomp) nil))
            (ex (export-entries (list "init" "update" "view" "render_row" "meta") (wl/wasmlink-exports linked) nil))
-           (desc-tbl (if (= (wpool-cstr-n wp) 0) ""
-                       (build-cstr-offs (reverse (wpool-cstr-lens-rev wp)) (wpool-ro-off wp)
-                                        (strbuf-new (fx* 2 (fx+ (wpool-cstr-n wp) 1))))))
+           (desc-tbl (cond
+                       ((= n-cstr 0) "")
+                       (soa? (build-cstr-soa (reverse (wpool-cstr-lens-rev wp)) (wpool-ro-off wp)
+                                             (wpool-desc-bytes wp)))
+                       (t (build-cstr-offs (reverse (wpool-cstr-lens-rev wp)) (wpool-ro-off wp)
+                                           (strbuf-new (wpool-desc-bytes wp))))))
            (rodata (concat-list (append (reverse (wpool-ro-chunks-rev wp))
                                         (append (reverse (wpool-cstr-chunks-rev wp)) (list desc-tbl)))))
            (data-seg (cat (bytes-byte 0) (bytes-byte (we/OP-GLOBAL-GET)) (we/u32-leb 0)
