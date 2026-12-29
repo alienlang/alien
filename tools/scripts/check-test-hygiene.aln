@@ -955,13 +955,14 @@
     ((has ys (car xs)) (mlm-missing-set (cdr xs) ys label))
     (t (fx+ (mlm-fail (cat label (car xs))) (mlm-missing-set (cdr xs) ys label)))))
 
-;; Whether file `path` may carry suite `id`: script suites must use it; pure takes lib modules, fmt .aln
-;; files, size sources, and manifest only the manifest and the runner.
+;; Whether file `path` may carry suite `id`: script suites must use it; pure takes lib modules plus the
+;; pure boundary driver, fmt .aln files, size sources, and manifest only the manifest and the runner.
 (def- mlm-id-fits ((suites (map str any)) (path str) (id str) (scripts (list (pair str str)))) -> bool
   (let ((sc (mlm-lookup id scripts)))
     (cond
       ((not (null sc)) (and (has suites sc) (has (cdr (get suites sc)) path)))
-      ((equal id "pure") (and (s/starts-with path "lib/ml_mobile/") (s/ends-with path ".aln")))
+      ((equal id "pure") (or (and (s/starts-with path "lib/ml_mobile/") (s/ends-with path ".aln"))
+                             (equal path "tests/ml_mobile/test_pure_boundary.aln")))
       ((equal id "fmt") (s/ends-with path ".aln"))
       ((equal id "size") (or (s/ends-with path ".aln") (s/ends-with path ".c") (s/ends-with path ".h") (s/ends-with path ".m")))
       ((equal id "manifest") (or (equal path "tests/ml_mobile/manifest.txt") (equal path "tests/ml_mobile/run_ml_mobile_tests.aln")))

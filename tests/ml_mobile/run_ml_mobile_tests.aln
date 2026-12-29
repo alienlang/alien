@@ -23,7 +23,8 @@
   (cond
     ((equal id "manifest") (list (list "ml_mobile manifest")))
     ((equal id "pure")
-     (list (list "proc leaf const-bytes audit")
+     (list (list "pure boundary table")
+           (list "proc leaf const-bytes audit")
            (list "shipped const-bytes audit")
            (list "aarch64 binary16 tiles")
            (list "strict build (none) bench/verify/ml_mobile/verify_quant.aln")
@@ -311,12 +312,19 @@
        (progn (print "[SKIP] shipped const-bytes audit: make not found on PATH") 0))
       (t (check-view-table dir)))))
 
+;; Run the pure boundary table driver; its [PASS] marker satisfies the pure suite markers.
+(def- check-pure-boundary () -> i64 (!io !fs-ro !exec)
+  (let ((r (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" "tests/ml_mobile/test_pure_boundary.aln") "")))
+    (if (and (fx= (at r 0) 0) (s/contains (at r 1) "[PASS] pure boundary table"))
+      (progn (print (s/trim (at r 1))) 0)
+      (progn (print-err (cat "[FAIL] pure boundary table: " (if (equal (s/trim (at r 2)) "") (s/trim (at r 1)) (s/trim (at r 2))))) 1))))
+
 ;; Build the verification-only contracts just as strictly as the runtime and benchmark modules.
 (def- run-pure ((dir str)) -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((lib-mods (append (with-suffix (walk-dirs (list "lib/ml_mobile")) ".aln")
                            (metal-gpu-modules)))
          (bench-mods (keep-bench-pure (with-suffix (walk-dirs (list "bench/ml_mobile")) ".aln"))))
-    (fx+ (fx+ (fx+ (check-shipping-audit dir) (check-proc-leaf-audit dir)) (check-text-units dir))
+    (fx+ (fx+ (check-pure-boundary) (fx+ (fx+ (check-shipping-audit dir) (check-proc-leaf-audit dir)) (check-text-units dir)))
       (fx+ (verify-typed-leaves dir)
       (pure-loop (append lib-mods (append (list "bench/verify/ml_mobile/verify_quant.aln"
                                               "bench/verify/ml_mobile/verify_layout.aln"

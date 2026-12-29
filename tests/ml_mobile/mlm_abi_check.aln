@@ -26,7 +26,9 @@
       (if (and (not (equal root "")) (sh/exec-p cc)) cc nil)))
 
   ;; Every compiler run. Each C target compiles all rows with ampk.h first, then the status rows with ampk_numerics.h
-  ;; first. Apps include the headers from C++ too, so with cxx both C++ compilers state the host rows.
+  ;; first. ampk_numerics.h includes ../ampk.h and the status codes are defined only in ampk.h;
+  ;; the ampk.h probe includes ampk_numerics.h directly as well as via ampk_kernels.h, while the ampk_numerics.h probe
+  ;; includes only ampk_numerics.h. Apps include the headers from C++ too, so with cxx both C++ compilers state the host rows.
   (def- jobs ((dir str) (jni bool) (cxx bool)) -> (list Job) (!io !fs !fs-ro !exec)
     (let ((cl (tc/find-clang)) (gc (real-gnu "gcc")) (wcl (tc/find-wasm-clang dir))
           (c (lambda ((name str) (cc (? str)) (target str) (order str) (j bool)) -> Job
