@@ -1,0 +1,261 @@
+;;; Parity fixture for zstd_fse. Prints one LABEL=VALUE row per case, then `complete`.
+(import zstd_fse :as f)
+(import bz_fse_show :as p)
+
+;; Table headers, each encoded by the Python program from a count list.
+(def- wire ((name str)) -> str
+  (p/unhex
+    (cond
+      ((equal name "ll") "5110638c31c618630c21c4186366668646920400")
+      ((equal name "of") "2084104266464444444424490200")
+      ((equal name "ml") "2114c418638c2184104208218410420821444444444444444424090000")
+      ((equal name "zeros") "a0028b2aa4cce479")
+      ((equal name "ll9") "24a32222001780005636581464269496470004050b801a24642481980e")
+      ((equal name "of8") "d370080008508109d070183293808de42045514588b256e810")
+      ((equal name "ml9") "d4002042c4054600023b0901b810b80838bc0438081c0a04471060c210046109480a24201902800021206104968216")
+      ((equal name "ll7") "d2200c2540419a00248041816504a22993825401")
+      ((equal name "of7") "026018cec32cc9014860990091512215248731")
+      ((equal name "ml8") "231080400005140100120623c0802150282e01048548c5182641109821428d3025249888c8503d")
+      ((equal name "wt5") "e00284a503")
+      ((equal name "wt12") "a124081850c8997d")
+      ((equal name "wt13") "a124081850c899f501")
+      ((equal name "wt7") "d2abee07")
+      ((equal name "single") "f003")
+      ((equal name "two") "007e")
+      ((equal name "zero-one") "10f801")
+      ((equal name "one-more") "207e")
+      ((equal name "log15") "1ae20400ff3f")
+      ((equal name "ten") "95fe07")
+      (t ""))))
+
+;; Vector with a value in each cell that no builder writes, and one with the counts at coff.
+(def- blank () -> (!i64-vec 1280) (i64-vec-make 1280 123457))
+(def- put-cells ((c i32-vec) (i i64) (at0 i64) (v (!i32-vec 320))) -> (!i32-vec 320)
+  (if (fx>= i (i32-vec-len c)) v (put-cells c (fx+ i 1) at0 (i32-vec-set v (fx+ at0 i) (i32-vec-ref c i)))))
+(def- scratch ((c i32-vec) (coff i64)) -> (!i32-vec 320) (put-cells c 0 coff (i32-vec-set (i32-vec-make 320 77) 0 0)))
+
+;; A table of at most 64 cells in full, or the digest of a larger one.
+(def- cells ((v &i64-vec) (i i64) (end i64)) -> str (if (fx> (fx- end i) 64) (p/mix64 v i end) (p/ints64 v i end)))
+(def- fse-text ((x f/Fse)) -> str
+  (cat (str (f/fse-log x)) ":" (cells (f/fse-tab x) 0 (i64-vec-len (f/fse-tab x)))))
+
+;; Bits at each word shape: inside a word, across it, near the end, and each refused argument.
+(def- bits ((label str) (end i64) (bit i64) (n i64)) -> i64 !io
+  (p/row (cat "bits." label) (str (f/bits-at (p/unhex "f1e2d3c4b5a69788796a5b4c") end bit n))))
+(def- bits-rows () -> i64 !io
+  (progn
+    (bits "one" 12 4 1) (bits "zero-width" 12 4 0) (bits "neg-width" 12 4 -1) (bits "32" 12 8 32) (bits "33" 12 8 33)
+    (bits "32-shifted" 12 13 32) (bits "31-shifted" 12 9 31) (bits "25-at-7" 12 7 25) (bits "26-at-7" 12 7 26) (bits "bit-neg" 12 -1 5)
+    (bits "bit-0" 12 0 5) (bits "end-len" 12 88 8) (bits "end-over" 13 88 8) (bits "last-byte" 9 64 8) (bits "past-end" 9 65 8)
+    (bits "two-left" 10 65 12) (bits "three-left" 9 50 22) (bits "word-left" 9 40 30) (bits "word-over" 9 40 32) (bits "over-by-bit" 9 41 32)))
+
+;; Position of the end marker, and refusals.
+(def- mark ((label str) (s str) (a i64) (end i64)) -> i64 !io (p/row (cat "marker." label) (str (f/reverse-end s a end))))
+(def- mark-rows () -> i64 !io
+  (let ((s (p/unhex "a50080ff01034c")))
+    (mark "high" s 0 3) (mark "eight-bits" s 1 4) (mark "low" s 2 5) (mark "two" s 5 6) (mark "len" s 0 7) (mark "len+1" s 0 8)
+    (mark "zero" s 0 2) (mark "neg" s -1 3) (mark "empty-span" s 3 3) (mark "one-byte" s 3 4)))
+
+;; Counts of a header as (log, next, counts), from the allocating and from the scratch reader.
+(def- counts-text ((s str) (a i64) (end i64) (syms i64) (lim i64) (kind i64)) -> str
+  (bind ((lg i64) (next i64) (c i32-vec)) (f/read-fse-counts s a end syms lim kind)
+    (cat (str lg) ":" (str next) ":" (p/ints32 c 0 (i32-vec-len c)))))
+(def- scratch-text ((s str) (a i64) (end i64) (syms i64) (lim i64) (kind i64) (coff i64)) -> str
+  (let* ((v (f/read-fse-counts-sc s a end syms lim kind coff (i32-vec-make 320 77))) (lg (i32-vec-ref v 256)))
+    (if (fx< lg 0) (cat (str lg) ":" (str (i32-vec-ref v 257)))
+      (cat (str lg) ":" (str (i32-vec-ref v 257)) ":" (str (i32-vec-ref v 258)) ":"
+           (p/ints32 v coff (fx+ coff (fxand (i32-vec-ref v 258) 255)))))))
+(def- coded-text ((s str) (a i64) (end i64) (syms i64) (lim i64) (kind i64)) -> str
+  (bind ((x f/Fse) (next i64)) (f/read-coded-fse s a end syms lim kind) (cat (str next) ":" (fse-text x))))
+(def- plain-text ((s str) (a i64) (end i64) (syms i64) (lim i64)) -> str
+  (bind ((x f/Fse) (next i64)) (f/read-fse s a end syms lim) (cat (str next) ":" (fse-text x))))
+
+;; Rows of one header through each reader.
+(def- header ((label str) (s str) (a i64) (end i64) (syms i64) (lim i64) (kind i64)) -> i64 !io
+  (progn
+    (p/row (cat "counts." label) (counts-text s a end syms lim kind))
+    (p/row (cat "scratch." label) (scratch-text s a end syms lim kind 64))
+    (p/row (cat "coded." label) (coded-text s a end syms lim kind))
+    (if (fx= kind -1) (p/row (cat "plain." label) (plain-text s a end syms lim)) 0)))
+
+;; A header alone, with exactly its symbols and its log as the limits.
+(def- whole ((name str) (syms i64) (lim i64) (kind i64)) -> i64 !io
+  (let ((s (wire name))) (header name s 0 (len s) syms lim kind)))
+(def- header-rows () -> i64 !io
+  (progn
+    (whole "ll" 36 6 0) (whole "of" 29 5 1) (whole "ml" 53 6 2) (whole "zeros" 23 5 0) (whole "ll9" 36 9 0) (whole "of8" 32 8 1)
+    (whole "ml9" 53 9 2) (whole "ll7" 30 7 0) (whole "of7" 30 7 1) (whole "ml8" 50 8 2) (whole "wt5" 8 5 -1) (whole "wt12" 12 6 -1)
+    (whole "wt7" 4 7 -1) (whole "single" 1 5 -1) (whole "two" 2 5 -1) (whole "zero-one" 2 5 -1) (whole "one-more" 2 5 -1) (whole "log15" 3 15 -1)))
+
+;; Each row changes one argument of an accepted read. The first rows move the header inside a longer text.
+(def- limit-rows () -> i64 !io
+  (let* ((z (wire "zeros")) (s (cat "ab" z (p/unhex "5a5a5a5a5a"))) (l (wire "ll9")) (o (wire "of8")) (w (wire "wt5")) (q (cat z "abc")))
+    (header "inside" s 2 15 23 5 0) (header "inside-end" s 2 10 23 5 0) (header "cut" s 2 9 23 5 0) (header "span-empty" s 2 2 23 5 0)
+    (header "p-neg" z -1 8 23 5 0) (header "end-len+1" z 0 9 23 5 0) (header "end-len" q 0 11 23 5 0)
+    (header "syms-22" z 0 8 22 5 0) (header "syms-24" z 0 8 24 5 0)
+    (header "syms-36" z 0 8 36 5 0) (header "syms-37" z 0 8 37 5 0) (header "of-32" z 0 8 32 5 1) (header "of-33" z 0 8 33 5 1)
+    (header "ml-53" z 0 8 53 5 2) (header "ml-54" z 0 8 54 5 2) (header "wt-192" w 0 5 192 5 -1) (header "wt-193" w 0 5 193 5 -1)
+    (header "wt-256" w 0 5 256 5 -1) (header "wt-257" w 0 5 257 5 -1)
+    (header "lim-8" l 0 (len l) 36 8 0) (header "ll-lim-10" l 0 (len l) 36 10 0)
+    (header "of-lim-7" o 0 (len o) 32 7 1) (header "of-lim-9" o 0 (len o) 32 9 1) (header "wt-lim-16" w 0 5 8 16 -1)
+    (header "kind-3" z 0 8 23 5 3) (header "kind-neg-2" z 0 8 23 5 -2) (header "one-live-ll" (wire "single") 0 2 1 5 0) (header "one-live-of" (wire "single") 0 2 1 5 1) (header "one-live-ml" (wire "single") 0 2 1 5 2)
+    (header "wt-inside" (cat "ab" w "cdefg") 2 12 8 5 -1) (header "of-28" (wire "of") 0 14 28 5 1) (header "of-28-more" (cat (wire "of") "abcdefg") 0 21 28 5 1)
+    (p/row "scratch.coff-63" (scratch-text z 0 8 23 5 0 63)) (p/row "scratch.coff-65" (scratch-text z 0 8 23 5 0 65))
+    (p/row "scratch.coff-233" (scratch-text z 0 8 23 5 0 233)) (p/row "scratch.coff-234" (scratch-text z 0 8 23 5 0 234))))
+
+;; Huffman-weight tables in scratch: log, bytes read and table, or the refusal mark.
+(def- weight ((label str) (s str) (a i64) (end i64)) -> i64 !io
+  (let* ((v (f/read-weight-fse-wksp s a end (i32-vec-make 320 0))) (lg (i32-vec-ref v 62)))
+    (p/row (cat "weight." label)
+      (if (fx< lg 0) (str lg) (cat (str lg) ":" (str (i32-vec-ref v 63)) ":" (p/ints32 v 256 (fx+ 256 (fxshl 1 lg))))))))
+(def- weight-rows () -> i64 !io
+  (let ((w (wire "wt5")) (u (wire "wt12")))
+    (weight "5" w 0 5) (weight "12" u 0 (len u)) (weight "13" (wire "wt13") 0 9) (weight "log-7" (wire "wt7") 0 4)
+    (weight "inside" (cat "x" u "tail") 1 13) (weight "cut" w 0 4) (weight "two" (wire "two") 0 2) (weight "single" (wire "single") 0 2) (weight "zero-one" (wire "zero-one") 0 3) (weight "one-more" (wire "one-more") 0 2)
+    (weight "p-neg" w -1 5) (weight "span-empty" w 5 5) (weight "end-over" w 0 6)))
+
+;; Counts for each small log, and refusals below.
+(def- few ((lg i64)) -> i32-vec
+  (p/ivec (cond ((fx= lg 0) (list 0 1)) ((fx= lg 1) (list 1 1)) ((fx= lg 2) (list 2 -1 1)) ((fx= lg 3) (list 3 3 2))
+                ((fx= lg 4) (list 7 0 -1 5 3)) (t (list 11 -1 0 9 6 5)))))
+
+;; Counts of a named header.
+(def- of-wire ((name str) (syms i64) (kind i64)) -> i32-vec
+  (let ((s (wire name)))
+    (bind ((lg i64) (next i64) (c i32-vec)) (f/read-fse-counts s 0 (len s) syms (if (fx= kind 1) 8 9) kind)
+      (if (fx< (fx+ lg next) 0) (i32-vec-make 1 0) c))))
+
+;; Low-probability symbols in a count list.
+(def- rares ((c i32-vec) (i i64) (acc i64)) -> i64
+  (if (fx>= i (i32-vec-len c)) acc (rares c (fx+ i 1) (if (fx= (i32-vec-ref c i) -1) (fx+ acc 1) acc))))
+
+;; Place in the shared vector where the frame decoder keeps a table of this kind.
+(def- home ((kind i64)) -> i64 (cond ((fx= kind 0) 0) ((fx= kind 1) 512) (t 768)))
+(def- meta-of ((c i32-vec)) -> i64 (fx+ (i32-vec-len c) (fxshl (rares c 0 0) 8)))
+
+;; Table from the plain builder in full, then the digest of the whole vector from each of the three builders.
+(def- build ((label str) (c i32-vec) (lg i64) (kind i64)) -> i64 !io
+  (let* ((off (home kind)) (end (fx+ off (fxshl 1 lg))) (a (f/build-into-1280 c lg kind off (blank)))
+         (b (f/build-into-1280-sc (scratch c 70) 70 (meta-of c) lg kind off (blank)))
+         (d (f/build-into-1280-wksp (scratch c 90) 90 (meta-of c) lg kind off (blank))))
+    (p/row (cat "build." label) (cat (cells a off end) "|" (p/mix64 a 0 1280) "|" (p/mix64 b 0 1280) "|" (p/mix64 d 0 1280)))))
+(def- build-rows () -> i64 !io
+  (progn
+    (build "ll-0" (few 0) 0 0) (build "of-0" (few 0) 0 1) (build "ml-0" (few 0) 0 2) (build "ll-1" (few 1) 1 0) (build "ll-2" (few 2) 2 0)
+    (build "of-2" (few 2) 2 1) (build "ml-3" (few 3) 3 2) (build "of-4" (few 4) 4 1) (build "ml-4" (few 4) 4 2) (build "ml-5" (few 5) 5 2)
+    (build "ll" (of-wire "ll" 36 0) 6 0) (build "of" (of-wire "of" 29 1) 5 1) (build "ml" (of-wire "ml" 53 2) 6 2)
+    (build "zeros" (of-wire "zeros" 23 0) 5 0) (build "ll7" (of-wire "ll7" 30 0) 7 0) (build "of7" (of-wire "of7" 30 1) 7 1)
+    (build "ml8" (of-wire "ml8" 50 2) 8 2) (build "ll9" (of-wire "ll9" 36 0) 9 0) (build "of8" (of-wire "of8" 32 1) 8 1)
+    (build "ml9" (of-wire "ml9" 53 2) 9 2)))
+
+;; The plain builder at another place, and refusals, which leave the vector as it was. Each changes one argument.
+(def- place ((label str) (c i32-vec) (lg i64) (kind i64) (off i64)) -> i64 !io
+  (p/row (cat "place." label) (p/mix64 (f/build-into-1280 c lg kind off (blank)) 0 1280)))
+(def- place-rows () -> i64 !io
+  (let ((c (of-wire "zeros" 23 0)) (r (list 7 0 -1 5 3)))
+    (place "ll-100" c 5 0 100) (place "of-100" c 5 1 100) (place "ml-100" c 5 2 100) (place "ll9-700" (of-wire "ll9" 36 0) 9 0 700)
+    (place "ml9-768" (of-wire "ml9" 53 2) 9 2 768) (place "ml9-769" (of-wire "ml9" 53 2) 9 2 769)
+    (place "one-count" (p/ivec (list 1)) 0 0 0) (place "off-neg" c 5 0 -1) (place "off-1248" c 5 0 1248) (place "off-1249" c 5 0 1249)
+    (place "kind-3" c 5 3 100) (place "kind-neg-1" c 5 -1 100)
+    (place "ll-10" (p/ivec (list 1000 24)) 10 0 0) (place "of-9" (p/ivec (list 500 12)) 9 1 512)
+    (place "sum-15" (p/ivec (list 6 0 -1 5 3)) 4 0 0) (place "sum-16" (p/ivec r) 4 0 0) (place "sum-17" (p/ivec (list 8 0 -1 5 3)) 4 0 0)
+    (place "neg-2" (p/ivec (list -2 10 8)) 4 0 0)
+    (place "ll-36" (wide-counts 36) 4 0 0) (place "ll-37" (wide-counts 37) 4 0 0)
+    (place "of-32" (wide-counts 32) 4 1 512) (place "of-33" (wide-counts 33) 4 1 512)
+    (place "ml-53" (wide-counts 53) 4 2 768) (place "ml-54" (wide-counts 54) 4 2 768)))
+
+;; n counts with the sum 16 whose last one is zero.
+(def- wide-counts ((n i64)) -> i32-vec (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-make n 0) 1 9) 5 4) 27 3))
+
+;; Both scratch builders with free arguments. The second one also takes a cursor bank above bit 12.
+(def- pair ((label str) (c i32-vec) (coff i64) (meta i64) (lg i64) (kind i64) (off i64)) -> i64 !io
+  (p/row (cat "pair." label)
+    (cat (p/mix64 (f/build-into-1280-sc (scratch c coff) coff meta lg kind off (blank)) 0 1280) "|"
+         (p/mix64 (f/build-into-1280-wksp (scratch c coff) coff meta lg kind off (blank)) 0 1280))))
+(def- pair-rows () -> i64 !io
+  (let* ((c (of-wire "zeros" 23 0)) (r (p/ivec (list 6 -1 -1 5 3))) (n (i32-vec-len c)))
+    (pair "coff-63" c 63 n 5 0 0) (pair "coff-64" c 64 n 5 0 0) (pair "coff-233" c 233 n 5 0 0) (pair "coff-234" c 234 n 5 0 0)
+    (pair "wrap-227" (wide-counts 29) 227 29 4 0 0) (pair "wrap-228" (wide-counts 29) 228 29 4 0 0)
+    (pair "one-count" (p/ivec (list 1)) 80 1 0 0 0) (pair "one-rare" (p/ivec (list -1)) 80 257 0 0 0)
+    (pair "rare-1" r 80 261 4 0 0) (pair "rare-2" r 80 517 4 0 0) (pair "rare-3" r 80 773 4 0 0)
+    (pair "rare-over-size" (p/ivec (list 2 -1 1)) 80 1283 2 0 0)
+    (pair "home-ll" c 80 n 5 0 1) (pair "home-of" c 80 n 5 1 0) (pair "home-ml" c 80 n 5 2 512) (pair "kind-3" c 80 n 5 3 0) (pair "kind-neg-1" c 80 n 5 -1 0)
+    (pair "log-10" (p/ivec (list 511 511 2)) 80 3 10 0 0) (pair "of-9" (p/ivec (list 500 12)) 80 2 9 1 512)
+    (pair "sum-15" (p/ivec (list 6 0 -1 5 3)) 80 261 4 0 0) (pair "sum-17" (p/ivec (list 8 0 -1 5 3)) 80 261 4 0 0)
+    (pair "neg-2" (p/ivec (list -2 10 8)) 80 3 4 0 0)
+    (pair "ll-36" (wide-counts 36) 80 36 4 0 0) (pair "ll-37" (wide-counts 37) 80 37 4 0 0)
+    (pair "of-32" (wide-counts 32) 80 32 4 1 512) (pair "of-33" (wide-counts 33) 80 33 4 1 512)
+    (pair "ml-53" (wide-counts 53) 80 53 4 2 768) (pair "ml-54" (wide-counts 54) 80 54 4 2 768)))
+
+;; Cursor banks: 1 is cell 0, 3 is cell 704, 4 is cell 1216. A bank that meets the table is refused.
+(def- bank ((label str) (name str) (syms i64) (lg i64) (kind i64) (b i64)) -> i64 !io
+  (let ((c (of-wire name syms kind)))
+    (p/row (cat "bank." label)
+      (p/mix64 (f/build-into-1280-wksp (scratch c 100) 100 (meta-of c) lg kind (fx+ (home kind) (fxshl b 12)) (blank)) 0 1280))))
+(def- bank-rows () -> i64 !io
+  (progn
+    (bank "ll-1" "ll" 36 6 0 1) (bank "ll-3" "ll" 36 6 0 3) (bank "ll-4" "ll" 36 6 0 4) (bank "ll9-3" "ll9" 36 9 0 3)
+    (bank "of-3" "of" 29 5 1 3) (bank "of-4" "of" 29 5 1 4) (bank "of-1" "of" 29 5 1 1) (bank "of8-3" "of8" 32 8 1 3) (bank "of8-4" "of8" 32 8 1 4)
+    (bank "ml-1" "ml" 53 6 2 1) (bank "ml-3" "ml" 53 6 2 3) (bank "ml9-1" "ml9" 53 9 2 1) (bank "ml9-4" "ml9" 53 9 2 4) (bank "ml8-2" "ml8" 50 8 2 2)))
+
+;; Little-endian number of eight bytes, which fits a fixnum in this table.
+(def- code-of ((slot i64)) -> i64
+  (let ((s (f/fse-sym-code-1280-tab)))
+    (fxor (bytes-u32-at s (fxshl slot 3)) (fxshl (bytes-u32-at s (fx+ 4 (fxshl slot 3))) 32))))
+
+;; Symbols in spread order with their code words, and a cursor cell for each symbol, then the shared transition pass.
+(def- seed ((xs (list i64)) (i i64) (off i64) (lut i64) (v (!i64-vec 1280))) -> (!i64-vec 1280)
+  (if (null xs) v (seed (cdr xs) (fx+ i 1) off lut (i64-vec-set v (fx+ off i) (code-of (fx+ lut (car xs)))))))
+(def- cursors ((xs (list i64)) (i i64) (size i64) (at0 i64) (v (!i64-vec 1280))) -> (!i64-vec 1280)
+  (if (null xs) v
+    (cursors (cdr xs) (fx+ i 1) size at0 (if (fx= (car xs) 0) v (i64-vec-set v (fx+ at0 i) (f/fse-wbt-off size (car xs)))))))
+(def- step-row ((label str) (spread (list i64)) (counts (list i64)) (size i64) (off i64) (lut i64)) -> i64 !io
+  (let ((v (f/transitions-len-1280-disj (cursors counts 0 size (fx+ off 448) (seed spread 0 off lut (blank))) 0 size off)))
+    (p/row (cat "steps." label) (cat (cells v off (fx+ off size)) "|" (p/ints64 v (fx+ off 448) (fx+ off 453)) "|" (p/mix64 v 0 1280)))))
+(def- step-rows () -> i64 !io
+  (progn
+    (step-row "ll" (list 0 0 2 0 0 2 3 0 3 0 2 3 0 3 2 4) (list 7 0 4 4 1) 16 0 0)
+    (step-row "ml" (list 0 0 2 0 0 2 3 0 3 0 2 3 0 3 2 4) (list 7 0 4 4 1) 16 768 64)
+    (step-row "ll-4" (list 0 2 0 1) (list 2 1 1) 4 0 0) (step-row "ml-2" (list 1 0) (list 1 1) 2 768 64)))
+
+;; Entries of default tables, with each symbol limit.
+(def- deco ((kind i64) (top i64)) -> i64 !io
+  (let ((e 1947905))
+    (p/row (cat "entry." (str kind))
+      (cat (str (f/decorate-entry e -1 kind)) "," (str (f/decorate-entry e 0 kind)) "," (str (f/decorate-entry e 17 kind)) ","
+           (str (f/decorate-entry e (fx- top 1) kind)) "," (str (f/decorate-entry e top kind)) "|"
+           (str (f/decorate-entry-1280 -1 kind)) "," (str (f/decorate-entry-1280 0 kind)) "," (str (f/decorate-entry-1280 17 kind)) ","
+           (str (f/decorate-entry-1280 (fx- top 1) kind)) "," (str (f/decorate-entry-1280 top kind))))))
+(def- copy ((label str) (kind i64) (off i64)) -> i64 !io
+  (p/row (cat "copy." label) (p/mix64 (f/copy-default-into-1280 kind off (blank)) 0 1280)))
+(def- default-rows () -> i64 !io
+  (progn
+    (p/row "field.symbol" (str (f/fse-symbol 197633))) (p/row "field.width" (str (f/fse-width 200961))) (p/row "field.base" (str (f/fse-base 200961)))
+    (p/row "none" (fse-text (f/no-fse))) (p/row "rle" (fse-text (f/rle-fse 29)))
+    (p/row "default.0" (fse-text (f/default-fse 0))) (p/row "default.1" (fse-text (f/default-fse 1))) (p/row "default.2" (fse-text (f/default-fse 2)))
+    (p/row "default-coded.0" (fse-text (f/default-coded-fse 0))) (p/row "default-coded.1" (fse-text (f/default-coded-fse 1)))
+    (p/row "default-coded.2" (fse-text (f/default-coded-fse 2)))
+    (deco 0 36) (deco 1 32) (deco 2 53) (deco 3 9) (deco -1 9)
+    (p/row "copy.ll" (p/ints64 (f/copy-default-into-1280 0 3 (blank)) 2 68)) (p/row "copy.of" (p/ints64 (f/copy-default-into-1280 1 512 (blank)) 511 545))
+    (p/row "copy.ml" (p/ints64 (f/copy-default-into-1280 2 768 (blank)) 767 833))
+    (copy "off-0" 0 0) (copy "off-neg" 0 -1) (copy "off-1216" 0 1216) (copy "off-1217" 0 1217) (copy "of-1248" 1 1248) (copy "of-1249" 1 1249)
+    (copy "kind-neg" -1 100) (copy "kind-3" 3 100)))
+
+;; Lookup texts and the shared bit macros.
+(def- code-row ((label str) (from i64) (end i64)) -> i64 !io
+  (p/row (cat "codes." label) (codes-loop from end "")))
+(def- codes-loop ((i i64) (end i64) (acc str)) -> str
+  (if (fx>= i end) acc (codes-loop (fx+ i 1) end (cat acc (if (equal acc "") "" ",") (str (code-of i))))))
+(def- lookup-rows () -> i64 !io
+  (let ((x 1152921504606846975))
+    (code-row "ll" 0 37) (code-row "ml" 63 118) (code-row "of" 127 136)
+    (p/row "codes" (p/mix-str (f/fse-sym-code-1280-tab))) (p/row "steps-len" (p/mix-str (f/fse-wb-len-tab))) (p/row "steps-off" (p/mix-str (f/fse-wb-off-tab)))
+    (p/row "macro.offsets" (cat (str (f/fse-wbt-base 96)) "," (str (f/fse-wbt-off 128 37))))
+    (p/row "macro.marks" (cat (str (f/fse-hi-sentinel)) "," (str (f/fse-hi-clear-mask)) "," (str (f/fse-hi-stamp-m 4660)) "," (str (f/fse-hi-clear-m x))))
+    (p/row "macro.test" (cat (if (f/fse-hi-test-m 549755813888) "1" "0") (if (f/fse-hi-test-m 549755813887) "1" "0") (if (f/fse-hi-test-m 1099511627776) "1" "0")))
+    (p/row "macro.short" (str (f/fse-prob-short 32 41)))))
+
+;; Print the groups in a fixed order.
+(def xa-cli-main () -> i64 !io
+  (progn (bits-rows) (mark-rows) (header-rows) (limit-rows) (weight-rows) (build-rows) (place-rows) (pair-rows) (bank-rows)
+         (step-rows) (default-rows) (lookup-rows) (print "complete") 0))
