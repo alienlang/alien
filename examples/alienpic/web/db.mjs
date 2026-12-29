@@ -2,7 +2,6 @@
 
 const TE = new TextEncoder();
 const TD = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
-const KEY = "alienpic:adml:v1";
 const SPAN_MAX = 1 << 24;
 const FNS = ["alien_lib_init", "alien_wasm_alloc", "alien_wasm_free", "alienpic_db_call"];
 const fail = (m) => { throw new Error("alienpic_db: " + m); };
@@ -68,7 +67,6 @@ function callCore(h, input, need) {
   return out ?? callCore(h, input, -1 - n);
 }
 
-/** Compile alienpic_db.wasm. */
 export async function instantiateAlienPicDb(wasmBytes) {
   const h = { mod: await WebAssembly.compile(wasmBytes), core: null };
   const call = (op, env, ok) => {
@@ -97,7 +95,7 @@ export async function instantiateAlienPicDb(wasmBytes) {
 
 /** Attach AlienDB. A WAL is replaced only if corrupt, never after a trap. */
 export async function attachAlienPicDb(opts = {}) {
-  const { host, storage = globalThis.localStorage, key = KEY } = opts;
+  const { host, storage = globalThis.localStorage, key = "alienpic:adml:v1" } = opts;
   const res = opts.db || opts.wasmBytes ? null : await fetch(new URL("./alienpic_db.wasm", import.meta.url));
   if (res && !res.ok) fail("fetch " + res.status);
   const db = opts.db || await instantiateAlienPicDb(opts.wasmBytes || await res.arrayBuffer());
@@ -165,4 +163,3 @@ export async function attachAlienPicDb(opts = {}) {
   updateEl();
   return sess;
 }
-export function a(host, win) { return attachAlienPicDb({ host, storage: win?.localStorage }); }

@@ -39,7 +39,6 @@ destroy() { r.replaceChildren(); },
 };
 } };
 }
-const SAFE = /^[\w-]{1,64}$/;
 export function createAlienPicHost(o = {}) {
 const { mount, win = window, doc = document, navigator: nav = win.navigator, history = win.history, assetBase = "./assets/", timers } = o;
 if (mount) mount.amHook = (n, r) => {
@@ -54,7 +53,7 @@ reg.registerView("alienpic.world_card", createWorldCardFactory(doc));
 const pt = new Set(), clr = timers?.clearTimeout || clearTimeout;
 const host = new AlienWebHost({
 ...o, win, doc, navigator: nav, history, profile: 2, policy: 37, tier: 2, registry: reg,
-assetUrl: (id) => SAFE.test(id) ? assetBase + id + ".jpg" : "",
+assetUrl: (id) => /^[\w-]{1,64}$/.test(id) ? assetBase + id + ".jpg" : "",
 effects: {
 1(p, c) { const t = (timers?.setTimeout || setTimeout)(() => { pt.delete(t); host.state === "READY" && host.enqueue({ kind: 8, arg1: c.id, arg3: c.codeEpoch }); }, Math.max(0, Math.min(6e4, +p | 0))); pt.add(t); },
 3() { try { nav?.vibrate?.(12); } catch {} },
@@ -63,12 +62,11 @@ effects: {
 const od = host.destroy.bind(host); host.destroy = () => { pt.forEach(clr); pt.clear(); od(); };
 return host;
 }
-const FB = (u) => fetch(u).then((r) => { if (!r.ok) throw r.status; return r.arrayBuffer(); });
 export function installDeviceShell({ doc: d = document, win: w = window, mount: m, onSwitch } = {}) {
 if (!m || !d.body || d.getElementById("ap-stage")) return null;
 const [st, bar, dev, sb, scr, hm] = "s bar dev sb scr hm".split(" ").map((c) => E(d, "div", "ap-" + c));
 st.id = "ap-stage"; sb.append(E(d, "span", "", "9:41"), E(d, "span", "ap-cut"), E(d, "span", "", "5G")); hm.append(E(d, "span", "ap-ind"));
-(m.parentNode || d.body).append(st); scr.append(m); dev.append(sb, scr, hm); st.append(bar, dev);
+dev.append(sb, scr, hm); st.append(bar, dev);
 const bs = [], setMode = (x) => {
 const k = x === "android" || x === "full" ? x : "ios";
 st.className = "ap-s ap-" + k.slice(0, 2); st.dataset.amPlatform = k; m.dataset.amPlatform = k === "full" ? "ios" : k;
@@ -79,6 +77,7 @@ for (const [k, l] of [["ios", "iOS 26"], ["android", "Android 15"], ["full", "Fu
 const b = E(d, "button", "ap-sw", l); b.dataset.os = k; b.addEventListener("click", () => setMode(k)); bar.append(b); bs.push(b);
 }
 setMode(Q(w.location?.search).get("os") || ((w.innerWidth || 900) < 520 ? "full" : "ios"));
+(m.parentNode || d.body).append(st); scr.append(m); // last, so that the first mode starts no transition
 return { stage: st, dev, setMode };
 }
 export async function instantiateAlienPicAot(cb, ab) {
@@ -91,17 +90,18 @@ return { ...ex, am_wasm_buf_cap: (k) => k ? ex.am_wasm_buf_cap(k) : 1, am_wasm_l
 export async function bootAlienPic() {
 const d = document, w = window, cw = M("alienpic-core-wasm"), aw = M("alienpic-app-wasm");
 if (!cw || !aw) return null;
-const [b0, b1] = await Promise.all([cw, aw].map(FB)), wasm = await instantiateAlienPicAot(b0, b1);
+const [b0, b1] = await Promise.all([cw, aw].map((u) => fetch(u).then((r) => { if (!r.ok) throw r.status; return r.arrayBuffer(); }))), wasm = await instantiateAlienPicAot(b0, b1);
 const m = d.getElementById("app"), ac = new AbortController(), o = { signal: ac.signal }, on = (t, f, x = w) => x?.addEventListener(t, f, o);
-let h = null; const vp = () => h?.viewport(), off = createOfflineStore(w.localStorage);
-installDeviceShell({ doc: d, win: w, mount: m, onSwitch: vp });
+let h; const vp = () => h?.viewport(), off = createOfflineStore(w.localStorage);
+installDeviceShell({ mount: m, onSwitch: vp });
 h = createAlienPicHost({ wasm, mount: m, assetBase: M("alienpic-assets") }); h.offline = off;
 for (const t of [w, w.visualViewport]) on("resize", vp, t); on("scroll", vp, w.visualViewport);
 on("popstate", (e) => h.modal?.pop(e)); on("pageshow", (e) => e.persisted && h.modal?.resume()); on("online", () => off.replay(() => 1));
-const ro = w.ResizeObserver && m && new w.ResizeObserver(vp); ro?.observe(m);
+const sz = () => m.clientWidth + "x" + m.clientHeight; let z = sz(); // the observer reports it too
+const ro = w.ResizeObserver && new w.ResizeObserver(() => { if (z !== (z = sz())) vp(); }); ro?.observe(m);
 const od = h.destroy.bind(h); h.destroy = () => { ro?.disconnect(); ac.abort(); od(); };
 h.start(new Uint8Array());
-import("./db.mjs").then((x) => x.a(h, w), console.error);
+import("./db.mjs").then((x) => x.attachAlienPicDb({ host: h }), console.error);
 if (d.getElementById("aw-dev-cfg")) Q(location.search).get("dev") === "1" && (await import("./am_web_dev_client.mjs")).connectDevClient({ host: h, win: w });
 else if (navigator.serviceWorker) {
 const sw = navigator.serviceWorker, r = await sw.register("./sw.js");

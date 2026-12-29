@@ -3,7 +3,7 @@
 ;;; start needs. A page that finds these files only by running the module before them cannot pass.
 
 (module page_start_mods.browser_start
-  (export find-browser check-start)
+  (export find-browser check-start check-one-layout)
   (import sh :as sh)
   (import str :as s)
   (import sjson :as j)
@@ -16,10 +16,10 @@
   (def find-browser () -> (? str) (!fs-ro !exec)
     (first-browser (list "chromium" "chromium-browser" "google-chrome" "google-chrome-stable" "headless_shell")))
 
-  ;; Serve dir. Keep the request for gate in held until log has all of files, or for 10 s; missing is what log lacks then.
-  (def- server-steps ((dir str) (gate str) (files (list str))) -> (list any)
+  ;; Serve dir, and routes in place of its files. Keep the request for gate in held until log has all of files, or for 10 s; missing is what log lacks then.
+  (def- server-steps ((dir str) (routes (map str any)) (gate str) (files (list str))) -> (list any)
     (list
-      (b/s-mk "srv" "static_server" (b/jmap (list (cons "rootDir" dir))))
+      (b/s-mk "srv" "static_server" (b/jmap (list (cons "rootDir" dir) (cons "routes" routes))))
       (b/s-call "serve" (list "srv" "server" "listeners") (list "request"))
       (b/s-let "serve" (b/rp (list "serve" 0)))
       (b/s-call0 (list "srv" "server" "removeAllListeners") (list "request"))
@@ -48,7 +48,7 @@
       (b/s-defer "ran")
       (b/s-call0 (list "cp" "execFile")
         (list browser
-              (b/jlist (list "--headless" "--disable-gpu" "--no-sandbox" (cat "--user-data-dir=" prof) "--virtual-time-budget=10000"
+              (b/jlist (list "--headless" "--disable-gpu" "--no-sandbox" "--window-size=500,900" (cat "--user-data-dir=" prof) "--virtual-time-budget=10000"
                              "--dump-dom" (b/jcat (list (b/rp (list "srv" "baseUrl")) "/"))))
               (b/jmap (list (cons "timeout" 60000) (cons "maxBuffer" 67108864)))
               (b/jfn (list "e" "o") (list (b/s-resolve "ran" (b/jlist (list (b/sstr (b/r "e")) (b/r "o"))))) (b/jundef))))
@@ -64,11 +64,39 @@
       -> bool (!io !fs !fs-ro !exec !try)
     (sh/with-temp-dir "page-start"
       (lambda ((prof str)) -> bool
-        (let* ((r (b/run-steps (list node) root (append (server-steps dir gate files) (visit-steps browser prof)) label))
+        (let* ((r (b/run-steps (list node) root (append (server-steps dir (map) gate files) (visit-steps browser prof)) label))
                (missing (j/jget-vec r "missing" (vec "no request for the entry module"))) (twice (j/jget-vec r "twice" (vec))))
           (h/chk-eq-s (j/jget-str r "err" "") "null" (cat label ": browser"))
           (h/chk (fx= (len missing) 0) (cat label ": not requested before the entry module ran: " (j/encode missing)))
           (h/chk (fx= (len twice) 0) (cat label ": not requested exactly once: " (j/encode twice)))
           (h/chk (s/contains (j/jget-str r "dom" "") want) (cat label ": the page did not start"))
           (print (cat "[PASS] " label ": all " (str (len files)) " files of the start are requested at once and used"))
+          t))))
+
+  ;; Runs before the page's modules. Notes on the root element the width in the first event of every turn that starts with a
+  ;; viewport (kind 1, width at 24 of the record after the header).
+  ;; A shell that moves to its width is a word between them: the app would be laid out for a width on the way.
+  ;; A phone lays the page out when a script reads innerWidth; here the probe sees to that.
+  (def- probe-js () -> str
+    (cat "const I=WebAssembly.instantiate,D=document.documentElement.dataset;D.sizes='';"
+         "const w=innerWidth;Object.defineProperty(window,'innerWidth',{get:()=>document.body.offsetWidth&&w});"
+         "addEventListener('transitionrun',e=>{if(e.propertyName==='width')D.sizes+='moves ';});"
+         "WebAssembly.instantiate=async(b,i)=>{const r=await I(b,i),x=r.instance.exports;if(!x.am_wasm_step)return r;"
+         "D.wide=innerWidth*16+' ';"
+         "return{instance:{exports:{...x,am_wasm_step:(n)=>{const v=new DataView(x.memory.buffer,x.am_wasm_buf_ptr(1),n);"
+         "if(v.getUint8(20)===1)D.sizes+=v.getUint32(44,true)+' ';return x.am_wasm_step(n);}}}};};"))
+
+  ;; AlienPic in dir lays the app out once at its start, for the full width of a phone.
+  (def check-one-layout ((node str) (root str) (browser str) (dir str)) -> bool (!io !fs !fs-ro !exec !try)
+    (sh/with-temp-dir "page-start"
+      (lambda ((prof str)) -> bool
+        (let* ((html (s/replace-all (read-file (sh/path-join dir "index.html")) "<title>" "<script src=\"/probe.js\"></script><title>"))
+               (route (lambda ((ct str) (body str)) -> any (b/jmap (list (cons "ct" ct) (cons "body" body)))))
+               (routes (b/jmap (list (cons "/" (funcall route "text/html" html)) (cons "/probe.js" (funcall route "text/javascript" (probe-js))))))
+               (r (b/run-steps (list node) root (append (server-steps dir routes "" nil) (visit-steps browser prof)) "one layout"))
+               (dom (j/jget-str r "dom" "")) (wide (h/extract-between dom "data-wide=\"" "\"")))
+          (h/chk-eq-s (j/jget-str r "err" "") "null" "one layout: browser")
+          (h/chk (fx> (len wide) 0) "one layout: the core did not start")
+          (h/chk-eq-s (h/extract-between dom "data-sizes=\"" "\"") wide "one layout: widths of the viewport turns")
+          (print "[PASS] AlienPic page start: the app is laid out once")
           t)))))
