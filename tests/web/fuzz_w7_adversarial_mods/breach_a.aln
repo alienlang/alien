@@ -1,0 +1,136 @@
+;;; tests/web/fuzz_w7_adversarial_mods/breach_a.aln -- fuzz_w7_adversarial BREACH payload and SafeHtml chunk checks plus obfuscated CSRF matrix (Section 2a) helper for tests/web/fuzz/fuzz_w7_adversarial_test.aln.
+
+(module fuzz_w7_adversarial_mods.breach_a
+  (export check-breach-payloads check-breach-safehtml-chunks obfuscated-csrf-cases)
+
+  (import compress_bytes :as cb)
+  (import web.types :as wt)
+  (import web.html :as html)
+  (import web.compress_core :as cmpc)
+  (import fuzz_w7_adversarial_mods.common :only (acc-chk))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 2. BREACH Safety & Hostile Accept-Encoding Fuzzing
+  ;; ---------------------------------------------------------------------------
+
+  ;; Verify a list of hostile CSRF payloads are ALL refused at Tier 1 SkipFloor even under ExplicitOptInNoSecrets.
+  (def check-breach-payloads ((p cmpc/CompressPlan) (req wt/WebReq) (env wt/ReqEnv)
+                               (xs (list (pair str str))) (cnt i64)) -> i64
+    (if (null xs)
+      cnt
+      (let* ((item (car xs))
+             (lbl (car item))
+             (body (cat (cb/repeat-byte 65 128) (cdr item) (cb/repeat-byte 66 128)))
+             (resp (wt/resp-text 200 body))
+             (ok (and (cmpc/compress-secret-signal-p resp)
+                      (cmpc/compress-floor-blocked-p req env resp)
+                      (match (cmpc/compress-decide p (cmpc/CompressExplicitOptInNoSecrets "audit") req env resp)
+                        ((cmpc/CompressSkip (cmpc/SkipFloor) nil) t)
+                        (_ nil)))))
+        (check-breach-payloads p req env (cdr xs) (acc-chk cnt (cat "breach:" lbl) ok)))))
+
+  ;; Build single- and genuine multi-chunk SafeHtml documents (plus deferred TablePage) and verify BREACH Tier 1 floor.
+  (def check-breach-safehtml-chunks ((p cmpc/CompressPlan) (req wt/WebReq) (env wt/ReqEnv) (cnt i64)) -> i64
+    (let* ((d1 (html/html-render-safe (html/h-el 'input (list (html/AAttr 'type "hidden") (html/AAttr 'name "_csrf") (html/AAttr 'value "tok")) nil)))
+           (d1-lit (html/html-render-safe (html/h-el 'p nil (list (html/h-text " name=_csrf")))))
+           (d2 (html/html-render-safe (html/h-el 'input (list (html/AAttr 'type "hidden") (html/AAttr 'name "csrf_token") (html/AAttr 'value "tok")) nil)))
+           (d3 (html/html-render-safe (html/h-el 'input (list (html/AAttr 'type "hidden") (html/AAttr 'name "csrf-token") (html/AAttr 'value "tok")) nil)))
+           ;; Genuine multi-chunk SafeHtml documents via html-dx-render-flat where obfuscated markers span chunk boundaries
+           ;; (> 20 bytes before the split so reverting marker-chunks-p's 96-byte overlap genuinely fails!)
+           (div-c (html/html-prog-char (html/html-prog-tag-code 'div)))
+           (h0 (html/html-prog-char 0))
+           (h1 (html/html-prog-char 1))
+           (dx-prog (cat "o" div-c "t" h0 "t" h1 "c"))
+           (d-mc1 (html/html-dx-render-flat dx-prog
+                    (list (cat (cb/repeat-byte 65 3560) " name" (cb/repeat-byte 32 24) "=") "u-csrf-token")
+                    nil nil 512))
+           (d-mc2 (html/html-dx-render-flat dx-prog
+                    (list (cat (cb/repeat-byte 66 3560) " name" (cb/repeat-byte 32 20) "=" (cb/repeat-byte 32 10)) "u-_csrf")
+                    nil nil 512))
+           (d-mc-clean (html/html-dx-render-flat dx-prog
+                         (list (cat (cb/repeat-byte 67 3590) " name=") "other-field")
+                         nil nil 512))
+           (d-def (html/html-render-table-page-safe "Items" 0 12
+                    (lambda ((i i64)) -> str (cat "row-" (str i)))
+                    (lambda ((i i64)) -> str (cat "/items/" (str i)))
+                    "view"))
+           (r1 (wt/resp-html-safe 200 nil d1))
+           (r1-lit (wt/resp-html-safe 200 nil d1-lit))
+           (r2 (wt/resp-html-safe 200 nil d2))
+           (r3 (wt/resp-html-safe 200 nil d3))
+           (r-mc1 (wt/resp-html-safe 200 nil d-mc1))
+           (r-mc2 (wt/resp-html-safe 200 nil d-mc2))
+           (r-mc-clean (wt/resp-html-safe 200 nil d-mc-clean))
+           (r-def (wt/resp-html-safe 200 nil d-def))
+           (c1 (acc-chk cnt "safehtml rendered u-_csrf blocked"
+                 (and (fx>= (string-find (html/safehtml-bytes d1) "name=\"u-_csrf\"" 0) 0)
+                      (cmpc/compress-secret-signal-p r1))))
+           (c2 (acc-chk c1 "safehtml literal _csrf blocked"
+                 (and (fx>= (string-find (html/safehtml-bytes d1-lit) "name=_csrf" 0) 0)
+                      (cmpc/compress-secret-signal-p r1-lit))))
+           (c3 (acc-chk c2 "safehtml rendered u-csrf_token blocked" (cmpc/compress-secret-signal-p r2)))
+           (c4 (acc-chk c3 "safehtml rendered u-csrf-token blocked" (cmpc/compress-secret-signal-p r3)))
+           (c5 (acc-chk c4 "multi-chunk SafeHtml spans u-csrf-token boundary (>= 2 chunks, > 20B overlap)"
+                 (and (fx>= (len (html/safehtml-chunks-list d-mc1)) 2)
+                      (cmpc/compress-secret-signal-p r-mc1)
+                      (cmpc/compress-floor-blocked-p req env r-mc1))))
+           (c6 (acc-chk c5 "multi-chunk SafeHtml spans u-_csrf boundary (>= 2 chunks, > 20B overlap)"
+                 (and (fx>= (len (html/safehtml-chunks-list d-mc2)) 2)
+                      (cmpc/compress-secret-signal-p r-mc2)
+                      (cmpc/compress-floor-blocked-p req env r-mc2))))
+           (c7 (acc-chk c6 "multi-chunk SafeHtml without CSRF marker not falsely flagged"
+                 (and (fx>= (len (html/safehtml-chunks-list d-mc-clean)) 2)
+                      (not (cmpc/compress-secret-signal-p r-mc-clean)))))
+           (c8 (acc-chk c7 "deferred SafeHtml TablePage blocked at Tier 1 floor" (cmpc/compress-floor-blocked-p req env r-def))))
+      c8))
+
+  ;; Build the matrix of obfuscated CSRF markers across all 7 marker names (including leading-zero and named entities).
+  (def obfuscated-csrf-cases () -> (list (pair str str))
+    (list
+      ;; Exact & mixed case for all 7 markers
+      (cons "exact-u-_csrf" "<input name=\"u-_csrf\" value=\"1\">")
+      (cons "exact-_csrf" "<input name=\"_csrf\" value=\"1\">")
+      (cons "exact-u-csrf_token" "<input name=\"u-csrf_token\" value=\"1\">")
+      (cons "exact-csrf_token" "<input name=\"csrf_token\" value=\"1\">")
+      (cons "exact-u-csrf-token" "<input name=\"u-csrf-token\" value=\"1\">")
+      (cons "exact-csrf-token" "<input name=\"csrf-token\" value=\"1\">")
+      (cons "exact-aw-csrf" "<meta id=\"aw-csrf\" content=\"1\">")
+      (cons "case-u-_csrf" "<input NaMe='U-_CsRf'>")
+      (cons "case-csrf-token" "<input NAME=\"CSRF-TOKEN\">")
+      (cons "case-aw-csrf" "<div ID='AW-CSRF'>")
+      ;; Whitespace around '=' obfuscation (Bug 1 regression)
+      (cons "ws-u-_csrf" "<input name = \"u-_csrf\">")
+      (cons "ws-_csrf" "<input name\t=\n'_csrf'>")
+      (cons "ws-u-csrf_token" "<input name  =  \"u-csrf_token\">")
+      (cons "ws-csrf_token" "<input name\r\n= \"csrf_token\">")
+      (cons "ws-u-csrf-token" "<input name = 'u-csrf-token'>")
+      (cons "ws-csrf-token" "<input name = \"csrf-token\">")
+      (cons "ws-aw-csrf" "<div id = \"aw-csrf\">")
+      ;; Unquoted HTML5 attributes & terminators (Bug 1 regression)
+      (cons "unq-u-_csrf" "<input name=u-_csrf value=x>")
+      (cons "unq-_csrf" "<input name=_csrf>")
+      (cons "unq-u-csrf_token" "<input name=u-csrf_token/>")
+      (cons "unq-csrf_token" "<input name = csrf_token >")
+      (cons "unq-u-csrf-token" "<input name=u-csrf-token>")
+      (cons "unq-csrf-token" "<input name=csrf-token>")
+      (cons "unq-aw-csrf" "<span id=aw-csrf>")
+      (cons "unq-lt-term" "<input name=u-_csrf<div")
+      (cons "unq-eq-term" "<input name=u-_csrf=1>")
+      (cons "unq-bt-term" "<input name=u-_csrf`>")
+      ;; HTML numeric decimal & hex character entities (including leading zeros) + named underscore entities (L1)
+      (cons "ent-dec-_csrf" "<input name=\"&#95;csrf\">")
+      (cons "ent-hex-_csrf" "<input name=\"&#x5f;csrf\">")
+      (cons "ent-lead0-dec-_csrf" "<input name=\"&#00000095;csrf\">")
+      (cons "ent-lead0-hex-_csrf" "<input name=\"&#x0000005f;csrf\">")
+      (cons "ent-lowbar-_csrf" "<input name=\"&lowbar;csrf\">")
+      (cons "ent-underbar-_csrf" "<input name=\"&UnderBar;csrf\">")
+      (cons "ent-lowbar-mid" "<input name=\"u-csrf&lowbar;token\">")
+      (cons "ent-underbar-mid" "<input name='u-csrf&UnderBar;token'>")
+      (cons "ent-hex-up-u-_csrf" "<input name=\"&#x55;&#45;&#x5F;csrf\">")
+      (cons "ent-u-csrf_token" "<input name='u&#45;csrf&#95;token'>")
+      (cons "ent-csrf_token" "<input name=\"&#99;srf&#95;token\">")
+      (cons "ent-u-csrf-token" "<input name=\"u&#x2d;csrf&#x2d;token\">")
+      (cons "ent-csrf-token" "<input name=csrf&#45;token>")
+      (cons "ent-aw-csrf" "<div id=\"aw&#45;csrf\">")))
+
+)

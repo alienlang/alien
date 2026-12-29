@@ -1,0 +1,130 @@
+;;; tests/web/fuzz_w7_adversarial_mods/cache_core.aln -- fuzz_w7_adversarial stateful S3-FIFO plus TTL property fuzzing of web.cache_core (Section 4) helper for tests/web/fuzz/fuzz_w7_adversarial_test.aln.
+
+(module fuzz_w7_adversarial_mods.cache_core
+  (export run-section-4)
+
+  (import result :as res)
+  (import compress_bytes :as cb)
+  (import web.cache_core :as cc)
+  (import fuzz_w7_adversarial_mods.common :only (acc-chk rng-next))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 4. 25,000-Step Property Fuzzing of web.cache_core (S3-FIFO + TTL)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Verify every accounting and capacity invariant on CacheCore c.
+  (def- cache-invariants-p ((c cc/CacheCore) (cfg cc/CacheCfg)) -> bool
+    (let* ((st (cc/cache-stats c))
+           (en (cc/cachestats-entries st))
+           (lb (cc/cachestats-live-bytes st))
+           (sb (cc/cachestats-small-bytes st))
+           (ge (cc/cachestats-ghost-entries st))
+           (gb (cc/cachestats-ghost-bytes st))
+           (ss (cc/cachestats-stale-slots st))
+           (stb (cc/cachestats-stale-bytes st))
+           (nr (cc/cachestats-ns-records st))
+           (nb (cc/cachestats-ns-bytes st))
+           (rb (cc/cachestats-retained-bytes st))
+           (gres (cc/cache-ghost-reserve (cc/cachecfg-max-bytes cfg))))
+      (and (fx>= en 0) (fx<= en (cc/cachecfg-max-entries cfg))
+           (fx>= lb 0) (fx>= sb 0) (fx<= sb lb)
+           (fx>= ge 0) (fx<= ge (cc/cachecfg-ghost-entries cfg))
+           (fx>= gb 0) (fx<= gb gres)
+           (fx>= ss 0) (fx>= stb 0)
+           (fx>= nr 0) (fx>= nb 0)
+           (fx= rb (fx+ (fx+ lb gb) (fx+ stb nb)))
+           (fx<= rb (cc/cachecfg-max-bytes cfg)))))
+
+  ;; Build a deterministic CacheKey from seed x spanning multiple tenants, namespaces, and special delimiters.
+  (def- pick-cache-key ((x i64)) -> cc/CacheKey
+    (let* ((tens (vec "" "t1" "t:2" (cat "t" (bytes-byte 0) "3")))
+           (nss (vec "nsA" "ns:B" "0:1:2"))
+           (ks (vec "k0" "k1" "k2" "k3" "k4" "k5" "k6" "k7" "k8" "k9" "k10" "k11"
+                    "k12" "k13" "k14" "k15" "k16" "k17" "k18" "k19" "k:colon" (cat "k" (bytes-byte 0) "nul"))))
+      (cc/make-cachekey
+        (at tens (fxand x 3))
+        (at nss (fxmod (fxshr x 2) 3))
+        (at ks (fxmod (fxshr x 5) (len ks))))))
+
+  ;; Drive 25,000 randomized operations on CacheCore verifying all invariants + monotonic TTL expiry on every step.
+  (def- fuzz-cache-core-loop ((c cc/CacheCore) (cfg cc/CacheCfg) (i i64) (x i64) (now-ns i64)
+                              (exp-map (map str i64)) (cnt i64)) -> i64
+    (if (fx>= i 25000)
+      cnt
+      (let* ((x1 (rng-next x))
+             (dt-ms (fxmod (fxshr x1 10) 40))
+             (now1 (fx+ now-ns (fx* dt-ms 1000000)))
+             (op (fxmod (fxshr x1 2) 10))
+             (k (pick-cache-key (rng-next x1)))
+             (ek (cc/cache-key-encode k)))
+        (cond
+          ;; Put (50% of steps, varying value size 0..256 B and TTL 1..200 ms)
+          ((fx< op 5)
+           (let* ((x2 (rng-next x1))
+                  (vlen (fxmod (fxshr x2 4) 257))
+                  (val (cb/repeat-byte (fx+ 65 (fxmod i 26)) vlen))
+                  (ttl (fx+ 1 (fxmod (fxshr x2 13) 200)))
+                  (pr (cc/cache-put c k val ttl now1))
+                  (c1 (cdr pr))
+                  (ok (and (cache-invariants-p c1 cfg)
+                           (match (car pr) ((cc/CachePutOk) t) ((cc/CachePutBusy) t) (_ nil))))
+                  (em1 (match (car pr)
+                         ((cc/CachePutOk) (put exp-map ek (fx+ now1 (fx* ttl 1000000))))
+                         (_ (del exp-map ek)))))
+             (fuzz-cache-core-loop c1 cfg (fx+ i 1) x2 now1 em1 (acc-chk cnt "cache-put-inv" ok))))
+          ;; Get (25% of steps, verifying expired keys NEVER resurrect!)
+          ((fx< op 7)
+           (let* ((pr (cc/cache-get c k now1))
+                  (c1 (cdr pr))
+                  (recorded-exp (get exp-map ek))
+                  (must-be-expired (and (not (null recorded-exp)) (fx<= recorded-exp now1)))
+                  (ttl-ok (or (not must-be-expired) (match (car pr) ((cc/CacheMiss) t) (_ nil))))
+                  (ok (and (cache-invariants-p c1 cfg) ttl-ok)))
+             (fuzz-cache-core-loop c1 cfg (fx+ i 1) x1 now1 exp-map (acc-chk cnt "cache-get-inv" ok))))
+          ;; Del (10%)
+          ((fx= op 7)
+           (let* ((c1 (cc/cache-del c k))
+                  (ok (cache-invariants-p c1 cfg)))
+             (fuzz-cache-core-loop c1 cfg (fx+ i 1) x1 now1 (del exp-map ek) (acc-chk cnt "cache-del-inv" ok))))
+          ;; Purge namespace (5%)
+          ((fx= op 8)
+           (let* ((c1 (cc/cache-purge-ns c (cc/cachekey-tenant k) (cc/cachekey-ns k)))
+                  (pr (cc/cache-get c1 k now1))
+                  (ok (and (cache-invariants-p (cdr pr) cfg) (match (car pr) ((cc/CacheMiss) t) (_ nil)))))
+             (fuzz-cache-core-loop (cdr pr) cfg (fx+ i 1) x1 now1 exp-map (acc-chk cnt "cache-purge-inv" ok))))
+          ;; Reclaim or Sweep (10%)
+          (t
+           (let* ((c1 (if (fx= (fxand x1 1) 0) (cc/cache-reclaim c 16) (cc/cache-sweep c now1 16)))
+                  (ok (cache-invariants-p c1 cfg)))
+             (fuzz-cache-core-loop c1 cfg (fx+ i 1) x1 now1 exp-map (acc-chk cnt "cache-sweep-inv" ok))))))))
+
+  ;; Test cache_core edge boundaries (bad clocks, bad TTLs, max sizes, key-decode injectivity).
+  (def- test-cache-core-edges ((cnt i64)) -> i64
+    (let* ((cfg (match (cc/cache-cfg-validate (cc/make-cachecfg 64 8192 256 128 20 32 1000 60000 64))
+                  ((res/Ok x) x) ((res/Err e) (error e))))
+           (c0 (cc/cache-new cfg))
+           (k (cc/make-cachekey (cat "a:1" (bytes-byte 0)) "0:0:" (cat "99:z" (bytes-byte 0))))
+           (ek (cc/cache-key-encode k))
+           (dec (cc/cache-key-decode ek))
+           (c1 (acc-chk cnt "key round-trip with NUL and colons" (and (not (null dec)) (equal dec k))))
+           (c2 (acc-chk c1 "key-decode rejects leading zero" (null (cc/cache-key-decode "01:a0:0:"))))
+           (c3 (acc-chk c2 "key-decode rejects trailing bytes" (null (cc/cache-key-decode (cat ek "x")))))
+           (c4 (acc-chk c3 "key-decode rejects huge len" (null (cc/cache-key-decode "9999999999999999999999:a0:0:"))))
+           (c5 (acc-chk c4 "cache-get negative clock" (match (car (cc/cache-get c0 k -1)) ((cc/CacheBadClock) t) (_ nil))))
+           (c6 (acc-chk c5 "cache-get >= MAX-NOW-NS" (match (car (cc/cache-get c0 k (cc/CACHE-MAX-NOW-NS))) ((cc/CacheBadClock) t) (_ nil))))
+           (c7 (acc-chk c6 "cache-put negative clock" (match (car (cc/cache-put c0 k "v" 10 -1)) ((cc/CachePutBadClock) t) (_ nil))))
+           (c8 (acc-chk c7 "cache-put ttl=0" (match (car (cc/cache-put c0 k "v" 0 1000)) ((cc/CachePutBadTtl) t) (_ nil))))
+           (c9 (acc-chk c8 "cache-put oversized val" (match (car (cc/cache-put c0 k (cb/repeat-byte 65 257) 10 1000)) ((cc/CachePutTooLarge) t) (_ nil))))
+           (c10 (acc-chk c9 "cache-put oversized key"
+                  (match (car (cc/cache-put c0 (cc/make-cachekey "t" "n" (cb/repeat-byte 65 130)) "v" 10 1000))
+                    ((cc/CachePutBadKey) t) (_ nil)))))
+      c10))
+
+  ;; Run Section 4: 25,000-step cache_core fuzzing.
+  (def run-section-4 () -> i64
+    (let* ((c1 (test-cache-core-edges 0))
+           (cfg (match (cc/cache-cfg-validate (cc/make-cachecfg 48 6144 256 128 20 24 1000 60000 128))
+                  ((res/Ok x) x) ((res/Err e) (error e)))))
+      (fuzz-cache-core-loop (cc/cache-new cfg) cfg 0 1357924680 1000000000 (map) c1)))
+
+)

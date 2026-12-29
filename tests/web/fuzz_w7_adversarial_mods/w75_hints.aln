@@ -1,0 +1,189 @@
+;;; tests/web/fuzz_w7_adversarial_mods/w75_hints.aln -- fuzz_w7_adversarial Wave 7.5 RFC 8297 103 Early Hints and H1 HEAD framing fuzzing plus Section 8 driver (Section 8b) helper for tests/web/fuzz/fuzz_w7_adversarial_test.aln.
+
+(module fuzz_w7_adversarial_mods.w75_hints
+  (export run-section-8)
+
+  (import result :as res)
+  (import acr_net :as net)
+  (import compress_bytes :as cb)
+  (import web.types :as wt)
+  (import web.server :as srv)
+  (import fuzz_w7_adversarial_mods.common :only (acc-chk rng-next rng-pick mutate-bytes))
+  (import fuzz_w7_adversarial_mods.w75_range :only (test-w75-range-fuzz))
+
+  ;; True iff every byte of s is in [32..126] and s does not end with trailing SP (32).
+  (def- hint-safe-bytes-p ((s str) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) (and (fx> n 2) (fx<= n 2048) (fx= (byte s 0) 60) (not (fx= (byte s (fx- n 1)) 32))))
+      (t (let ((b (byte s i))) (and (fx>= b 32) (fx<= b 126) (hint-safe-bytes-p s (fx+ i 1) n))))))
+
+  ;; Build a deterministic hostile 103 Early Hints Link string from PRNG state x.
+  (def- w75-hostile-hint ((x i64)) -> str
+    (let* ((pool (vec "</a.css>\r\nx-inj: 1" "</a.css>\nset-cookie: a=1" "</a.css>\rx: 1"
+                      (cat "</a.css>" (bytes-byte 0)) "</a.css>;\trel=preload"
+                      (cat "</a.css>" (bytes-byte 127)) (cat "</a.css>" (bytes-byte 128))
+                      (cat "</a.css>" (bytes-byte 255)) "</app.js>; rel=preload " "</app.js> "
+                      "<> ; rel=preload" "<>" "</no-close; rel=preload" "rel=preload" "" "<"
+                      "</app.css>; rel=preload; as=style" "</app.js>; rel=preload; as=script"
+                      (cat "</" (cb/repeat-byte 97 2047) ">") (cat "</" (cb/repeat-byte 97 2046) ">")))
+           (x1 (rng-next x))
+           (mode (fxmod (fxshr x1 3) 4)))
+      (cond
+        ((fx= mode 0) (at pool (rng-pick x1 (len pool))))
+        ((fx= mode 1)
+         (let ((bad-b (at (vec 0 1 7 8 9 10 11 12 13 27 31 127 128 200 255) (rng-pick x1 15))))
+           (cat "</x.css>; " (bytes-byte bad-b) "rel=preload")))
+        ((fx= mode 2) (cat "</x" (str (rng-pick x1 999)) ".js>; rel=preload" (if (fx= (fxand x1 1) 0) " " "")))
+        (t (mutate-bytes "</app.css>; rel=preload; as=style" x1)))))
+
+  ;; Run n seeded hostile 103 Early Hints parser vectors asserting injection/trailing-SP freedom.
+  (def- w75-hint-fuzz-loop ((i i64) (n i64) (x i64) (cnt i64)) -> i64
+    (if (fx>= i n)
+      cnt
+      (let* ((x1 (rng-next x))
+             (v (w75-hostile-hint x1))
+             (r (wt/early-hint-link v))
+             (ok (match r
+                   ((res/Ok h)
+                    (let ((lnk (wt/earlyhint-link h)))
+                      (and (equal lnk v) (hint-safe-bytes-p lnk 0 (len lnk))
+                           (fx< (bytes-find-byte lnk 0 13) 0) (fx< (bytes-find-byte lnk 0 10) 0)
+                           (fx< (bytes-find-byte lnk 0 0) 0) (fx< (bytes-find-byte lnk 0 9) 0))))
+                   ((res/Err _) t))))
+        (w75-hint-fuzz-loop (fx+ i 1) n x1 (acc-chk cnt "w75-early-hint-fuzz" ok)))))
+
+  ;; Build a list of n copies of s for hint-cap testing.
+  (def- repeat-list ((s str) (n i64) (acc (list str))) -> (list str)
+    (if (fx<= n 0) acc (repeat-list s (fx- n 1) (cons s acc))))
+
+  ;; Read TCP response bytes until EOF (bounded to 131072 bytes).
+  (def- w75-read-eof ((fd i64) (acc str)) -> str !io
+    (if (fx> (len acc) 131072) acc
+      (let ((chunk (net/acr-tcp-read-opt fd 4096 2000)))
+        (if (or (null chunk) (equal chunk "")) acc (w75-read-eof fd (cat acc chunk))))))
+
+  ;; Send raw HTTP wire bytes to loopback port and read all reply bytes until close.
+  (def- w75-raw-h1 ((port i64) (wire str)) -> str !io
+    (let ((fd (net/acr-tcp-connect-opt "127.0.0.1" port 2000)))
+      (if (null fd) (error "FAIL: w75-raw-h1 connect")
+        (progn (net/acr-tcp-write-opt fd wire 2000) (let ((out (w75-read-eof fd ""))) (net/acr-tcp-close fd) out)))))
+
+  ;; Fixture H1 handler exercising 103 Early Hints, suppression, injection rejection, and RespHeadLen framing.
+  (def- w75-h1-handler ((req wt/WebReq) (_env wt/ReqEnv)) -> wt/WebResp
+    (let ((p (wt/webreq-path req))
+          (hs (match (wt/early-hints-validate (list "</s.css>; rel=preload; as=style" "</s.js>; rel=preload; as=script"))
+                ((res/Ok xs) xs) ((res/Err e) (error e)))))
+      (cond
+        ((equal p "/hints") (wt/resp-with-early-hints (wt/resp-text 200 "hint-body") hs))
+        ((equal p "/hints-304") (wt/resp-with-early-hints (wt/resp-empty 304) hs))
+        ((equal p "/hints-404") (wt/resp-with-early-hints (wt/resp-text 404 "nope") hs))
+        ((equal p "/hints-500") (wt/resp-with-early-hints (wt/resp-text 500 "boom") hs))
+        ((equal p "/hints-bad-crlf") (wt/resp-add-header (wt/resp-text 200 "x") ":early-hint" "</a.css>\r\nEvil: 1"))
+        ((equal p "/hints-bad-sp") (wt/resp-add-header (wt/resp-text 200 "x") ":early-hint" "</a.css>; rel=preload "))
+        ((equal p "/head-len") (wt/make-webresp 200 (list (cons "content-type" "text/plain")) nil (wt/RespHeadLen 4321) nil))
+        ((equal p "/head-omit") (wt/make-webresp 200 (list (cons "content-type" "text/plain")) nil (wt/RespHeadLen -1) nil))
+        ((equal p "/head-204") (wt/make-webresp 204 nil nil (wt/RespHeadLen 99) nil))
+        ((equal p "/plain") (wt/resp-text 200 "ok-plain"))
+        (t (wt/resp-text 404 "missing")))))
+
+  ;; Exercise 550 seeded hostile 103 Early Hints vectors + live H1 HTTP/1.0 vs HTTP/1.1 keep-alive & RespHeadLen fuzzing.
+  (def- test-w75-hints-and-head-live ((cnt i64)) -> i64 (!io !actors !fs-ro !try)
+    (let* ((c0 (acc-chk cnt "w75-hints: 16 allowed, 17 rejected, 2048 allowed, 2049 rejected"
+                 (and (res/ok-p (wt/early-hints-validate (repeat-list "</a.css>" 16 nil)))
+                      (res/err-p (wt/early-hints-validate (repeat-list "</a.css>" 17 nil)))
+                      (res/ok-p (wt/early-hint-link (cat "</" (cb/repeat-byte 97 2045) ">")))
+                      (res/err-p (wt/early-hint-link (cat "</" (cb/repeat-byte 97 2046) ">"))))))
+           (c1 (w75-hint-fuzz-loop 0 550 829711223344 c0))
+           (c2 (w75-head-pure-fuzz 0 75 91108654321 c1))
+           (opts (srv/make-webserveropts 1 64 2000 2000 2000 65536 (wt/default-socket-budget) (map)))
+           (ws (match (srv/web-server-start-opts 0 w75-h1-handler opts)
+                 ((res/Ok s) s) ((res/Err e) (error e))))
+           (port (srv/web-server-port ws))
+           (h11-pipe (w75-raw-h1 port
+                       (cat "GET /hints HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
+                            "GET /plain HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")))
+           (h10-resp (w75-raw-h1 port "GET /hints HTTP/1.0\r\nHost: 127.0.0.1\r\n\r\n"))
+           (r-304 (w75-raw-h1 port "GET /hints-304 HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"))
+           (r-404 (w75-raw-h1 port "GET /hints-404 HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"))
+           (r-500 (w75-raw-h1 port "GET /hints-500 HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"))
+           (r-crlf (w75-raw-h1 port "GET /hints-bad-crlf HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"))
+           (r-sp (w75-raw-h1 port "GET /hints-bad-sp HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"))
+           (r-get-hl (w75-raw-h1 port "GET /head-len HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"))
+           (r-post-hl (w75-raw-h1 port "POST /head-omit HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"))
+           (r-head-pipe (w75-raw-h1 port
+                          (cat "HEAD /head-len HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
+                               "HEAD /head-omit HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
+                               "HEAD /head-204 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
+                               "GET /plain HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")))
+           (_stop (srv/web-server-stop ws))
+           (c3 (acc-chk c2 "w75-live-h1: HTTP/1.1 103 Early Hints + pipelined GET keep-alive"
+                 (and (string-eq-at h11-pipe 0 "HTTP/1.1 103 Early Hints\r\n")
+                      (fx>= (string-find h11-pipe "link: </s.css>; rel=preload; as=style\r\n" 0) 0)
+                      (fx>= (string-find h11-pipe "hint-bodyHTTP/1.1 200 OK\r\n" 0) 0)
+                      (fx>= (string-find h11-pipe "ok-plain" 0) 0))))
+           (c4 (acc-chk c3 "w75-live-h1: HTTP/1.0 suppresses 103 Early Hints"
+                 (and (string-eq-at h10-resp 0 "HTTP/1.1 200 OK\r\n")
+                      (fx< (string-find h10-resp "103 Early Hints" 0) 0)
+                      (fx>= (string-find h10-resp "hint-body" 0) 0))))
+           (c5 (acc-chk c4 "w75-live-h1: 304/404/500 suppress 103 Early Hints"
+                 (and (string-eq-at r-304 0 "HTTP/1.1 304 ") (fx< (string-find r-304 "103 Early Hints" 0) 0)
+                      (string-eq-at r-404 0 "HTTP/1.1 404 ") (fx< (string-find r-404 "103 Early Hints" 0) 0)
+                      (string-eq-at r-500 0 "HTTP/1.1 500 ") (fx< (string-find r-500 "103 Early Hints" 0) 0))))
+           (c6 (acc-chk c5 "w75-live-h1: hostile CRLF & trailing-SP :early-hint fail closed 500"
+                 (and (string-eq-at r-crlf 0 "HTTP/1.1 500 ") (fx< (string-find r-crlf "Evil:" 0) 0)
+                      (fx< (string-find r-crlf "103 Early Hints" 0) 0)
+                      (string-eq-at r-sp 0 "HTTP/1.1 500 ") (fx< (string-find r-sp "103 Early Hints" 0) 0))))
+           (c7 (acc-chk c6 "w75-live-h1: RespHeadLen on GET/POST fails closed 500"
+                 (and (string-eq-at r-get-hl 0 "HTTP/1.1 500 ") (string-eq-at r-post-hl 0 "HTTP/1.1 500 "))))
+           (c8 (acc-chk c7 "w75-live-h1: pipelined HEAD exact/omit/204 + GET exact framing & zero smuggling"
+                 (let* ((e1 (string-find r-head-pipe "\r\n\r\n" 0))
+                        (p1 (if (fx> e1 0) (sub r-head-pipe 0 (fx+ e1 4)) ""))
+                        (s2 (if (fx> e1 0) (fx+ e1 4) -1))
+                        (e2 (if (fx>= s2 0) (string-find r-head-pipe "\r\n\r\n" s2) -1))
+                        (p2 (if (fx> e2 s2) (sub r-head-pipe s2 (fx+ e2 4)) ""))
+                        (s3 (if (fx> e2 s2) (fx+ e2 4) -1))
+                        (e3 (if (fx>= s3 0) (string-find r-head-pipe "\r\n\r\n" s3) -1))
+                        (p3 (if (fx> e3 s3) (sub r-head-pipe s3 (fx+ e3 4)) ""))
+                        (s4 (if (fx> e3 s3) (fx+ e3 4) -1))
+                        (e4 (if (fx>= s4 0) (string-find r-head-pipe "\r\n\r\n" s4) -1))
+                        (p4-hdr (if (fx> e4 s4) (sub r-head-pipe s4 (fx+ e4 4)) ""))
+                        (p4-body (if (fx> e4 s4) (sub r-head-pipe (fx+ e4 4) (len r-head-pipe)) "")))
+                   (and (string-eq-at p1 0 "HTTP/1.1 200 OK\r\n")
+                        (fx>= (string-find p1 "content-length: 4321\r\n" 0) 0)
+                        (string-eq-at p2 0 "HTTP/1.1 200 OK\r\n")
+                        (fx< (string-find p2 "content-length:" 0) 0)
+                        (string-eq-at p3 0 "HTTP/1.1 204 No Content\r\n")
+                        (fx< (string-find p3 "content-length:" 0) 0)
+                        (string-eq-at p4-hdr 0 "HTTP/1.1 200 OK\r\n")
+                        (fx>= (string-find p4-hdr "content-length: 8\r\n" 0) 0)
+                        (equal p4-body "ok-plain")
+                        (equal (cat p1 (cat p2 (cat p3 (cat p4-hdr p4-body)))) r-head-pipe))))))
+      c8))
+
+  ;; Fuzz RespHeadLen serialization across all decoupled (length-mode, status) pairs (5x5 cartesian coverage).
+  (def- w75-head-pure-fuzz ((i i64) (n i64) (x i64) (cnt i64)) -> i64
+    (if (fx>= i n)
+      cnt
+      (let* ((x1 (rng-next x))
+             (hl (cond ((fx= (fxmod i 5) 0) (fx- 0 (fx+ 1 (rng-pick x1 1000))))
+                       ((fx= (fxmod i 5) 1) 0)
+                       (t (rng-pick x1 1000000))))
+             (st (at (vec 200 201 204 304 404) (fxmod (fx/ i 5) 5)))
+             (resp (wt/make-webresp st (list (cons "content-type" "text/plain")) nil (wt/RespHeadLen hl) nil))
+             (non-head-err (and (res/err-p (srv/web-serialize-h1-response resp nil t))
+                                (res/err-p (srv/web-serialize-h1-parts resp nil t))))
+             (head-ok (match (srv/web-serialize-h1-response resp t t)
+                        ((res/Ok wire)
+                         (let* ((has-cl (fx>= (string-find wire "content-length:" 0) 0))
+                                (want-cl (and (fx>= hl 0) (not (fx= st 204)) (not (fx= st 304))))
+                                (ends-hdr (string-eq-at wire (fx- (len wire) 4) "\r\n\r\n")))
+                           (and ends-hdr (eq has-cl want-cl)
+                                (or (not want-cl) (fx>= (string-find wire (cat "content-length: " (str hl) "\r\n") 0) 0)))))
+                        ((res/Err _) nil))))
+        (w75-head-pure-fuzz (fx+ i 1) n x1 (acc-chk cnt "w75-head-pure-fuzz" (and non-head-err head-ok))))))
+
+  ;; Run Section 8: Wave 7.5 Range, Content-Range, If-Range, 103 Early Hints & RespHeadLen fuzzing.
+  (def run-section-8 () -> i64 (!io !actors !fs-ro !try)
+    (test-w75-hints-and-head-live (test-w75-range-fuzz 0)))
+
+)

@@ -1,0 +1,170 @@
+;;; tests/web/fuzz_w7_adversarial_mods/compress.aln -- fuzz_w7_adversarial hostile compression and zip-bomb fuzzing (Section 1) helper for tests/web/fuzz/fuzz_w7_adversarial_test.aln.
+
+(module fuzz_w7_adversarial_mods.compress
+  (export run-section-1)
+
+  (import compress_bytes :as cb)
+  (import deflate :as df)
+  (import web.types :as wt)
+  (import web.http_cond :as hc)
+  (import web.compress_req :as cmpr)
+  (import fuzz_w7_adversarial_mods.common :only (acc-chk rng-next mk-req must-dec-plan dec-reject-p zstd-rle-frame zstd-huge-fcs-frame mutate-bytes))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 1. Hostile Compression & Zip-Bomb Fuzzing
+  ;; ---------------------------------------------------------------------------
+
+  ;; Test gzip smuggling, header flag truncations, CRC/ISIZE tampering, and 1000:1 zip-bombs.
+  (def- test-gzip-hostile () -> i64
+    (let* ((p (must-dec-plan (cmpr/make-reqdecodecfg 131072 8192 1024 8
+                               (list (hc/CodingGzip) (hc/CodingDeflate) (hc/CodingZstd)) 8388608)))
+           (m1 (df/gzip-compress "hello"))
+           (m2 (df/gzip-compress "world"))
+           (dec (lambda ((enc str) (raw str)) -> cmpr/ReqDecodeOutcome
+                  (cmpr/req-decode p (mk-req "POST" "/u" (list (cons "Content-Encoding" enc)) (wt/ReqBytes raw)))))
+           ;; Valid 8192-byte all-zero gzip (1000:1 ratio) and 8193-byte bomb (exact max-out + 1)
+           (z8192 (df/gzip-compress (cb/repeat-byte 0 8192)))
+           (z8193 (df/gzip-compress (cb/repeat-byte 0 8193)))
+           ;; Corrupted CRC32 and huge ISIZE (0xFFFFFFFF)
+           (n1 (len m1))
+           (bad-crc (cat (sub m1 0 (fx- n1 8)) (bytes-u32 (fxxor (bytes-u32-at m1 (fx- n1 8)) 1))
+                         (sub m1 (fx- n1 4) n1)))
+           (bad-isize (cat (sub m1 0 (fx- n1 4)) (bytes-u32 4294967295)))
+           ;; Optional gzip header flag attacks (magic 1f 8b, CM=8, FLG=...)
+           (gz-pfx (cat (bytes-byte 31) (bytes-byte 139) (bytes-byte 8)))
+           (gz-tail6 (cb/repeat-byte 0 6))
+           (fextra-trunc1 (cat gz-pfx (bytes-byte 4) gz-tail6 (bytes-byte 1)))
+           (fextra-trunc2 (cat gz-pfx (bytes-byte 4) gz-tail6 (bytes-byte 50) (bytes-byte 0) "short"))
+           (fname-unterm (cat gz-pfx (bytes-byte 8) gz-tail6 "unterminated_filename"))
+           (fcomment-unterm (cat gz-pfx (bytes-byte 16) gz-tail6 "unterminated_comment"))
+           (fhcrc-trunc (cat gz-pfx (bytes-byte 2) gz-tail6 (bytes-byte 1)))
+           (fhcrc-bad (cat gz-pfx (bytes-byte 2) gz-tail6 (bytes-byte 255) (bytes-byte 255) (sub m1 10 n1)))
+           (res-flg1 (cat gz-pfx (bytes-byte 32) gz-tail6 (sub m1 10 n1)))
+           (res-flg2 (cat gz-pfx (bytes-byte 128) gz-tail6 (sub m1 10 n1)))
+           (res-flg3 (cat gz-pfx (bytes-byte 224) gz-tail6 (sub m1 10 n1)))
+           ;; Tight ratio cap plan (max-ratio = 2)
+           (p-rat (must-dec-plan (cmpr/make-reqdecodecfg 131072 8192 2 8 (list (hc/CodingGzip)) 8388608)))
+           (rat-res (cmpr/req-decode p-rat (mk-req "POST" "/u" (list (cons "Content-Encoding" "gzip")) (wt/ReqBytes z8192))))
+           (c0 0)
+           (c1 (acc-chk c0 "gzip 2-member smuggling rejected" (dec-reject-p (funcall dec "gzip" (cat m1 m2)) 400 'trailing)))
+           (c2 (acc-chk c1 "gzip 3-member smuggling rejected" (dec-reject-p (funcall dec "gzip" (cat m1 m2 m1)) 400 'trailing)))
+           (c3 (acc-chk c2 "gzip trailing junk rejected" (dec-reject-p (funcall dec "gzip" (cat m1 "JUNK")) 400 'trailing)))
+           (c4 (acc-chk c3 "gzip trailing NUL rejected" (dec-reject-p (funcall dec "gzip" (cat m1 (bytes-byte 0))) 400 'trailing)))
+           (c5 (acc-chk c4 "gzip corrupted CRC32 rejected" (dec-reject-p (funcall dec "gzip" bad-crc) 400 'corrupt)))
+           (c6 (acc-chk c5 "gzip huge ISIZE rejected" (dec-reject-p (funcall dec "gzip" bad-isize) 400 'corrupt)))
+           (c7 (acc-chk c6 "gzip truncated trailer 1B" (dec-reject-p (funcall dec "gzip" (sub m1 0 (fx- n1 1))) 400 'corrupt)))
+           (c8 (acc-chk c7 "gzip truncated trailer 7B" (dec-reject-p (funcall dec "gzip" (sub m1 0 (fx- n1 7))) 400 'corrupt)))
+           (c9 (acc-chk c8 "gzip FEXTRA truncated len" (dec-reject-p (funcall dec "gzip" fextra-trunc1) 400 'corrupt)))
+           (c10 (acc-chk c9 "gzip FEXTRA truncated payload" (dec-reject-p (funcall dec "gzip" fextra-trunc2) 400 'corrupt)))
+           (c11 (acc-chk c10 "gzip FNAME unterminated" (dec-reject-p (funcall dec "gzip" fname-unterm) 400 'corrupt)))
+           (c12 (acc-chk c11 "gzip FCOMMENT unterminated" (dec-reject-p (funcall dec "gzip" fcomment-unterm) 400 'corrupt)))
+           (c13 (acc-chk c12 "gzip FHCRC truncated" (dec-reject-p (funcall dec "gzip" fhcrc-trunc) 400 'corrupt)))
+           (c14 (acc-chk c13 "gzip FHCRC mismatch" (dec-reject-p (funcall dec "gzip" fhcrc-bad) 400 'corrupt)))
+           (c15 (acc-chk c14 "gzip reserved FLG 0x20" (dec-reject-p (funcall dec "gzip" res-flg1) 400 'corrupt)))
+           (c16 (acc-chk c15 "gzip reserved FLG 0x80" (dec-reject-p (funcall dec "gzip" res-flg2) 400 'corrupt)))
+           (c17 (acc-chk c16 "gzip reserved FLG 0xE0" (dec-reject-p (funcall dec "gzip" res-flg3) 400 'corrupt)))
+           (c18 (acc-chk c17 "gzip 1000:1 exact max-out accepted"
+                  (match (funcall dec "gzip" z8192)
+                    ((cmpr/ReqDecoded r)
+                     (match (wt/webreq-body r) ((wt/ReqBytes s) (fx= (len s) 8192)) (_ nil)))
+                    (_ nil))))
+           (c19 (acc-chk c18 "gzip 1000:1 max-out+1 rejected 413" (dec-reject-p (funcall dec "gzip" z8193) 413 'output)))
+           (c20 (acc-chk c19 "gzip ratio cap rejected 413" (dec-reject-p rat-res 413 'output))))
+      c20))
+
+  ;; Test zstd zip-bombs, exact boundaries, oversized window refusal (400 per §8 steps 8-9), and frame errors.
+  (def- test-zstd-hostile () -> i64
+    (let* ((p (must-dec-plan (cmpr/make-reqdecodecfg 131072 8192 1024 8
+                               (list (hc/CodingGzip) (hc/CodingDeflate) (hc/CodingZstd)) 8388608)))
+           (dec (lambda ((raw str)) -> cmpr/ReqDecodeOutcome
+                  (cmpr/req-decode p (mk-req "POST" "/z" (list (cons "Content-Encoding" "zstd")) (wt/ReqBytes raw)))))
+           ;; Exact 8192-byte RLE zstd frame (fits!) vs 8193-byte RLE zstd frame (413 OutputLimit!)
+           (z-exact (zstd-rle-frame 0 8192 nil))
+           (z-over (zstd-rle-frame 0 8193 nil))
+           (z-ss-exact (zstd-rle-frame 65 8192 t))
+           (z-ss-over (zstd-rle-frame 65 8193 t))
+           ;; Within-window single-segment zip-bomb (1 MiB FCS <= 8 MiB window-cap, > 8 KiB output cap) -> 413 OutputLimit
+           (z-fcs-1m (zstd-huge-fcs-frame 1048576 0))
+           ;; Oversized window single-segment frames (> 8 MiB window-cap) -> 400 Unsupported per Wave 7 §8 steps 8-9
+           (z-fcs-100m (zstd-huge-fcs-frame 104857600 0))
+           (z-fcs-u64max (zstd-huge-fcs-frame 4294967295 4294967295))
+           ;; Multi-frame zstd smuggling & skippable frame
+           (z1 (zstd-rle-frame 65 4 nil))
+           (z-two (cat z1 z1))
+           (z-skip (cat (bytes-u32 407710288) (bytes-u32 4) "ABCD"))
+           ;; Reserved block type (kind=3 -> bits 1..2 = 3, last=1 -> byte 7)
+           (z-res-blk (cat (bytes-u32 4247762216) (bytes-byte 0) (bytes-byte 0) (bytes-byte 7) (bytes-byte 0) (bytes-byte 0)))
+           ;; Explicit non-single-segment huge Window_Descriptor (window > 8 MiB, no FCS) -> 400 Unsupported
+           (z-win-big (cat (bytes-u32 4247762216) (bytes-byte 0) (bytes-byte 112) (sub (bytes-u32 9) 0 3) "A"))
+           ;; Valid zlib 8192 vs 8193 bomb + trailing byte
+           (zl-exact (df/zlib-compress (cb/repeat-byte 0 8192)))
+           (zl-over (df/zlib-compress (cb/repeat-byte 0 8193)))
+           (dec-zl (lambda ((raw str)) -> cmpr/ReqDecodeOutcome
+                     (cmpr/req-decode p (mk-req "POST" "/z" (list (cons "Content-Encoding" "deflate")) (wt/ReqBytes raw)))))
+           (c0 0)
+           (c1 (acc-chk c0 "zstd RLE exact 8192 accepted"
+                 (match (funcall dec z-exact)
+                   ((cmpr/ReqDecoded r)
+                    (match (wt/webreq-body r) ((wt/ReqBytes s) (fx= (len s) 8192)) (_ nil)))
+                   (_ nil))))
+           (c2 (acc-chk c1 "zstd RLE 8193 rejected 413" (dec-reject-p (funcall dec z-over) 413 'output)))
+           (c3 (acc-chk c2 "zstd single-seg exact 8192 accepted"
+                 (match (funcall dec z-ss-exact)
+                   ((cmpr/ReqDecoded r)
+                    (match (wt/webreq-body r) ((wt/ReqBytes s) (fx= (len s) 8192)) (_ nil)))
+                   (_ nil))))
+           (c4 (acc-chk c3 "zstd single-seg 8193 rejected 413" (dec-reject-p (funcall dec z-ss-over) 413 'output)))
+           (c5 (acc-chk c4 "zstd single-seg 1MiB within-window FCS bomb -> 413 output"
+                 (dec-reject-p (funcall dec z-fcs-1m) 413 'output)))
+           ;; Single-segment FCS exceeding output cap (> 8 KiB) classifies as 413 OutputLimit (even above window cap).
+           (c6 (acc-chk c5 "zstd single-seg 100MiB oversized FCS -> 413 output"
+                 (dec-reject-p (funcall dec z-fcs-100m) 413 'output)))
+           (c7 (acc-chk c6 "zstd single-seg u64max oversized FCS -> 413 output"
+                 (dec-reject-p (funcall dec z-fcs-u64max) 413 'output)))
+           (c8 (acc-chk c7 "zstd explicit huge Window_Descriptor -> 400 unsupported"
+                 (dec-reject-p (funcall dec z-win-big) 400 'unsupported)))
+           (c9 (acc-chk c8 "zstd 2-frame smuggling rejected 400 trailing" (dec-reject-p (funcall dec z-two) 400 'trailing)))
+           (c10 (acc-chk c9 "zstd skippable frame rejected 400 corrupt" (dec-reject-p (funcall dec z-skip) 400 'corrupt)))
+           (c11 (acc-chk c10 "zstd reserved block type rejected 400 corrupt" (dec-reject-p (funcall dec z-res-blk) 400 'corrupt)))
+           (c12 (acc-chk c11 "zlib 1000:1 exact 8192 accepted"
+                  (match (funcall dec-zl zl-exact)
+                    ((cmpr/ReqDecoded r)
+                     (match (wt/webreq-body r) ((wt/ReqBytes s) (fx= (len s) 8192)) (_ nil)))
+                    (_ nil))))
+           (c13 (acc-chk c12 "zlib 1000:1 8193 rejected 413" (dec-reject-p (funcall dec-zl zl-over) 413 'output)))
+           (c14 (acc-chk c13 "zlib trailing byte rejected 400 trailing"
+                  (dec-reject-p (funcall dec-zl (cat zl-exact "X")) 400 'trailing))))
+      c14))
+
+  ;; Run 600 seeded bit-flip/truncation mutations across gzip, deflate, and zstd verifying zero crashes and bounded output.
+  (def- fuzz-codec-mutations-loop ((p cmpr/ReqDecodePlan) (fixtures (vec str)) (codings (vec str))
+                                   (i i64) (x i64) (cnt i64)) -> i64
+    (if (fx>= i 600)
+      cnt
+      (let* ((x1 (rng-next x))
+             (k (fxmod i 3))
+             (mut (mutate-bytes (at fixtures k) x1))
+             (req (mk-req "POST" "/mut" (list (cons "Content-Encoding" (at codings k))) (wt/ReqBytes mut)))
+             (out (cmpr/req-decode p req))
+             (ok (match out
+                   ((cmpr/ReqDecoded r)
+                    (match (wt/webreq-body r)
+                      ((wt/ReqBytes s) (and (fx<= (len s) 512) (null (wt/req-header-get r "content-encoding"))))
+                      (_ nil)))
+                   ((cmpr/ReqDecodeReject st _ _) (or (fx= st 400) (fx= st 413)))
+                   (_ nil))))
+        (fuzz-codec-mutations-loop p fixtures codings (fx+ i 1) x1 (acc-chk cnt (cat "codec-mut-" (str i)) ok)))))
+
+  ;; Run Section 1: compression & zip-bomb fuzzing.
+  (def run-section-1 () -> i64
+    (let* ((c1 (test-gzip-hostile))
+           (c2 (test-zstd-hostile))
+           (p (must-dec-plan (cmpr/make-reqdecodecfg 4096 512 100 8
+                               (list (hc/CodingGzip) (hc/CodingDeflate) (hc/CodingZstd)) 8388608)))
+           (body (cb/repeat-pattern "AlienWeb-W7-fuzz-payload-0123456789!" 256))
+           (fixtures (vec (df/gzip-compress body) (df/zlib-compress body) (zstd-rle-frame 90 256 t)))
+           (codings (vec "gzip" "deflate" "zstd"))
+           (c3 (fuzz-codec-mutations-loop p fixtures codings 0 2026120701 0)))
+      (fx+ (fx+ c1 c2) c3)))
+
+)

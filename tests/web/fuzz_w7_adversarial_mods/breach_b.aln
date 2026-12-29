@@ -1,0 +1,109 @@
+;;; tests/web/fuzz_w7_adversarial_mods/breach_b.aln -- fuzz_w7_adversarial BREACH DoS timing, header floor and hostile Accept-Encoding fuzzing (Section 2b) helper for tests/web/fuzz/fuzz_w7_adversarial_test.aln.
+
+(module fuzz_w7_adversarial_mods.breach_b
+  (export run-section-2)
+
+  (import acr_net :as net)
+  (import compress_bytes :as cb)
+  (import web.types :as wt)
+  (import web.http_cond :as hc)
+  (import web.compress_core :as cmpc)
+  (import fuzz_w7_adversarial_mods.common :only (acc-chk rng-next rng-pick mk-req must-cmp-plan))
+  (import fuzz_w7_adversarial_mods.breach_a :only (check-breach-payloads check-breach-safehtml-chunks obfuscated-csrf-cases))
+
+  ;; Verify adversarial 512 KiB repeated <id= / <name= bodies scan in well under 50 ms (M1 CPU DoS regression).
+  (def- check-breach-dos-timing ((cnt i64)) -> i64 !io
+    (let* ((r-id (wt/resp-text 200 (cb/repeat-pattern "<id=" 524288)))
+           (r-name (wt/resp-text 200 (cb/repeat-pattern "<name=" 524288)))
+           (r-over (wt/resp-text 200 "<input name=\"u-csrf-token-longer\">"))
+           (r-wrap (wt/resp-text 200 "<input name=\"&#x1000000005f;csrf\">"))
+           (t0 (net/acr-monotonic-ns))
+           (s-id (cmpc/compress-secret-signal-p r-id))
+           (t1 (net/acr-monotonic-ns))
+           (s-name (cmpc/compress-secret-signal-p r-name))
+           (t2 (net/acr-monotonic-ns))
+           (ms-id (fx/ (fx- t1 t0) 1000000))
+           (ms-name (fx/ (fx- t2 t1) 1000000))
+           (c1 (acc-chk cnt (cat "512KiB <id= scan < 50ms (got " (str ms-id) "ms)") (and (not s-id) (fx< ms-id 50))))
+           (c2 (acc-chk c1 (cat "512KiB <name= scan < 50ms (got " (str ms-name) "ms)") (and (not s-name) (fx< ms-name 50))))
+           (c3 (acc-chk c2 "longer attr value not falsely flagged" (not (cmpc/compress-secret-signal-p r-over))))
+           (c4 (acc-chk c3 "overflowing numeric entity not falsely flagged" (not (cmpc/compress-secret-signal-p r-wrap)))))
+      c4))
+
+  ;; Verify header-based BREACH floor triggers (Set-Cookie, Proxy-Authenticate, no-transform, etc.).
+  (def- check-breach-headers ((p cmpc/CompressPlan) (req wt/WebReq) (env wt/ReqEnv) (cnt i64)) -> i64
+    (let* ((base (wt/resp-text 200 (cb/repeat-byte 88 2048)))
+           (r-sc (wt/resp-with-header base "Set-Cookie" "sid=secret"))
+           (r-sc-tr (wt/make-webresp 200 (wt/webresp-headers base) (list (cons "Set-Cookie" "sid=tr")) (wt/webresp-body base) nil))
+           (r-pa (wt/resp-with-header base "Proxy-Authenticate" "Basic"))
+           (r-wa (wt/resp-with-header base "WWW-Authenticate" "Bearer"))
+           (r-xc (wt/resp-with-header base "X-CSRF-Token" "tok"))
+           (r-xg (wt/resp-with-header base "X-AW-Grant" "grant"))
+           (r-nt (wt/resp-with-header base "Cache-Control" "public, max-age=60, No-Transform"))
+           (r-nt-tr (wt/make-webresp 200 (wt/webresp-headers base) (list (cons "Cache-Control" "no-transform")) (wt/webresp-body base) nil))
+           (r-clean (wt/resp-with-header base "Cache-Control" "public, max-age=60"))
+           (c1 (acc-chk cnt "Set-Cookie header blocked" (cmpc/compress-floor-blocked-p req env r-sc)))
+           (c2 (acc-chk c1 "Set-Cookie trailer blocked" (cmpc/compress-floor-blocked-p req env r-sc-tr)))
+           (c3 (acc-chk c2 "Proxy-Authenticate blocked" (cmpc/compress-floor-blocked-p req env r-pa)))
+           (c4 (acc-chk c3 "WWW-Authenticate blocked" (cmpc/compress-floor-blocked-p req env r-wa)))
+           (c5 (acc-chk c4 "X-CSRF-Token blocked" (cmpc/compress-floor-blocked-p req env r-xc)))
+           (c6 (acc-chk c5 "X-AW-Grant blocked" (cmpc/compress-floor-blocked-p req env r-xg)))
+           (c7 (acc-chk c6 "Cache-Control no-transform header blocked" (cmpc/compress-floor-blocked-p req env r-nt)))
+           (c8 (acc-chk c7 "Cache-Control no-transform trailer blocked" (cmpc/compress-floor-blocked-p req env r-nt-tr)))
+           (c9 (acc-chk c8 "clean public response NOT blocked" (not (cmpc/compress-floor-blocked-p req env r-clean))))
+           (c10 (acc-chk c9 "clean public response applies gzip"
+                  (match (cmpc/compress-decide p (cmpc/CompressPublic "ok") req env r-clean)
+                    ((cmpc/CompressApply (hc/CodingGzip)) t) (_ nil)))))
+      c10))
+
+  ;; Verify hostile Accept-Encoding edge cases and 400 seeded randomized vectors.
+  (def- test-hostile-accept-encoding ((cnt i64)) -> i64
+    (let* ((offer (list (hc/CodingGzip) (hc/CodingDeflate)))
+           (neg (lambda ((ls (list str))) -> str (hc/coding-token (hc/ae-negotiate (hc/ae-parse ls) offer))))
+           (m16 "a1,a2,a3,a4,a5,a6,a7,a8,a9,a10,a11,a12,a13,a14,a15,gzip")
+           (m17 "a1,a2,a3,a4,a5,a6,a7,a8,a9,a10,a11,a12,a13,a14,a15,a16,gzip")
+           (b1024 (cat (cb/repeat-byte 32 1020) "gzip"))
+           (b1025 (cat (cb/repeat-byte 32 1021) "gzip"))
+           (c1 (acc-chk cnt "AE 16 members accepted" (equal (funcall neg (list m16)) "gzip")))
+           (c2 (acc-chk c1 "AE 17 members oversize -> identity" (equal (funcall neg (list m17)) "identity")))
+           (c3 (acc-chk c2 "AE 1024B accepted" (equal (funcall neg (list b1024)) "gzip")))
+           (c4 (acc-chk c3 "AE 1025B oversize -> identity" (equal (funcall neg (list b1025)) "identity")))
+           (c5 (acc-chk c4 "AE dup conflicting q takes min" (equal (funcall neg (list "gzip;q=0.9, deflate;q=0.5, gzip;q=0.2")) "deflate")))
+           (c6 (acc-chk c5 "AE x-gzip dup with gzip takes min" (equal (funcall neg (list "x-gzip;q=0.9, deflate;q=0.5, gzip;q=0")) "deflate")))
+           (c7 (acc-chk c6 "AE identity;q=0 policy fallback" (equal (funcall neg (list "identity;q=0")) "identity")))
+           (c8 (acc-chk c7 "AE x-gzip alias selects gzip" (equal (funcall neg (list "x-gzip")) "gzip")))
+           (c9 (acc-chk c8 "AE malformed q=1.001 refuses gzip (selects deflate via *)" (equal (funcall neg (list "gzip;q=1.001, *")) "deflate")))
+           (c10 (acc-chk c9 "AE malformed q=0.1234 refuses gzip (selects deflate via *)" (equal (funcall neg (list "gzip;q=0.1234, *")) "deflate")))
+           (c11 (acc-chk c10 "AE malformed q=-0.5 refuses gzip" (equal (funcall neg (list "gzip;q=-0.5")) "identity")))
+           (c12 (acc-chk c11 "AE NUL injection ignored" (equal (funcall neg (list (cat "gzip" (bytes-byte 0) ";q=1"))) "identity")))
+           (c13 (acc-chk c12 "AE CRLF injection refused" (equal (funcall neg (list "gzip;q=1\r\n")) "identity"))))
+      (fuzz-ae-loop 0 987654321 offer c13)))
+
+  ;; Build random hostile Accept-Encoding strings and check coalescing & offered-subset invariants.
+  (def- fuzz-ae-loop ((i i64) (x i64) (offer (list hc/Coding)) (cnt i64)) -> i64
+    (if (fx>= i 400)
+      cnt
+      (let* ((toks (vec "gzip" "x-gzip" "deflate" "br" "zstd" "identity" "*" "bogus"
+                        "gzip;q=0" "gzip;q=1.000" "gzip;q=1.001" "deflate;q=0.5" "deflate;q=0.1234"
+                        "identity;q=0" "gzip;q=bad" (cat "gzip" (bytes-byte 0)) "gzip;q=1\r\n" ""))
+             (x1 (rng-next x)) (x2 (rng-next x1)) (x3 (rng-next x2)) (x4 (rng-next x3))
+             (s1 (cat (at toks (rng-pick x1 (len toks))) ", " (at toks (rng-pick x2 (len toks)))))
+             (s2 (cat (at toks (rng-pick x3 (len toks))) "," (at toks (rng-pick x4 (len toks)))))
+             (c-split (hc/coding-token (hc/ae-negotiate (hc/ae-parse (list s1 s2)) offer)))
+             (c-join (hc/coding-token (hc/ae-negotiate (hc/ae-parse (list (cat s1 "," s2))) offer)))
+             (ok (and (equal c-split c-join)
+                      (not (null (member c-split (list "gzip" "deflate" "identity")))))))
+        (fuzz-ae-loop (fx+ i 1) x4 offer (acc-chk cnt (cat "ae-fuzz-" (str i)) ok)))))
+
+  ;; Run Section 2: BREACH safety, DoS throughput, & hostile Accept-Encoding fuzzing.
+  (def run-section-2 () -> i64 !io
+    (let* ((p (must-cmp-plan (cmpc/make-compresscfg 1 16 16384 (list (hc/CodingGzip)) (cmpc/EtagWeaken) nil)))
+           (req (mk-req "GET" "/page" (list (cons "Accept-Encoding" "gzip")) (wt/ReqEmpty)))
+           (env (wt/make-reqenv 1700000000 1700000000000 "" nil "" "")))
+      (->> (check-breach-payloads p req env (obfuscated-csrf-cases) 0)
+        (check-breach-safehtml-chunks p req env)
+        check-breach-dos-timing
+        (check-breach-headers p req env)
+        test-hostile-accept-encoding)))
+
+)
