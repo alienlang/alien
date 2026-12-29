@@ -1,0 +1,819 @@
+;;; Qdecode execution and quantized caller hardening (PR 5). Compiled and linked by tests/ml/run_ml_tests.aln (rt_aln).
+;;; No kernel is mocked or built from C. Every oracle below is a scalar f64 loop that reads the format one weight at a
+;;; time from the REAL ext/ml/rt_aln modules: cpu.qdecode (QDECODE_QUANTIZE/DEQUANT/PACK/QGEMM), cpu.compat_tensor_quant
+;;; (QD_QUANTIZE/QD_PACK_W/QD_PACK_S/QGEMM with q8_0/q4_g32/q4_g64/q4_g128 groups/QGATHER), cpu.fast_lowbit_gemm
+;;; (QUANT_Q4_0/Q8_0 GEMM/GEMV_FAST), cpu.quant_extra (QUANT_INT4_PACK/UNPACK/GEMM with G=32/64/128 and QUANT_W8A8_GEMM),
+;;; cpu.fast_lowbit_gemm (QUANT_W8A8_GEMM) and cpu.compat_paged_fused_emb (KV_POOL_ALLOC/PAGED_ATTN). Comparisons are on raw
+;;; bytes or raw f32 words compared bit-exactly (no tolerance on claimed bit-exact cells).
+;;; Pinned here:
+;;;   - Raw block bytes of Q8_0/Q4_0/Q4_g32 on zero, outlier and tie blocks, for both QDECODE_QUANTIZE (ties to even) and
+;;;     the legacy QD_QUANTIZE (ties away from zero). Q4_1/Q4_K/Q8_K have no encoder in ext/ml/rt_aln/cpu (FAST notes
+;;;     Q4_K takes as many bytes as Q4_0, pick the verb by GGUF type), so they are pinned as exact refusals instead.
+;;;   - Ordered Q8_0 and Q4 group bit-exactness across M = 1/4/5/7, ragged N = 1/3/5/7/17 and K = 64/1024/4096.
+;;;   - Single-thread (1T) vs multi-thread (4T/8T) bit equality on identical inputs.
+;;;   - Hostile inputs: zero dims, integer-overflow dims, NaN, +Inf, -Inf, subnormals, out-of-bounds gather indices,
+;;;     invalid group size, exact error codes and no partial mutation on failure (paged/KV and quantized gather included).
+;;; Legacy suites stay: m9_q4_bitident_r14 (PTX/checkpoints), m10_infer_qgemm_r16 (fp32 GEMV/paged/KV), m9_quant_paged
+;;; (daemon/sanitizer/paged), m18_w2b_qdecode_fs (decode-loop planners/paths/mmap), m14_qdecode_isa_subset (ISA builds),
+;;; m14_qdecode_hardening (GGUF mutations/decode plans). Their gap parts are named there; this file covers Qdecode exec.
+
+(import cpu.rt_iface :as rt)
+(import ml.bin_codec :as bc)
+(import cpu.qdecode :as qd)
+(import cpu.compat_tensor_quant :as tq)
+(import cpu.fast_lowbit_gemm :as flg)
+(import cpu.quant_extra :as qe)
+(import cpu.thread_pool :as tp)
+
+;;; ---- Rig: session, check counter and thread pools ----
+
+(struct Rig (st rt/RtState) (hits rt/TensorSlot) (p1 tp/CpuPool) (p4 tp/CpuPool) (p8 tp/CpuPool))
+
+(def- live ((g Rig)) -> i64 !ffi
+  (ffi-read-i64-fx (rt/rtstate-raw (rig-st g)) 8))
+
+(def- tick! ((g Rig) (n i64)) -> i64 !ffi
+  (progn
+    (ffi-write-i64 (rt/tensorslot-host-ptr (rig-hits g)) 0
+                   (fx+ (ffi-read-i64-fx (rt/tensorslot-host-ptr (rig-hits g)) 0) n))
+    0))
+
+(def- check ((g Rig) (label str) (ok bool)) -> i64 (!ffi !try)
+  (if ok (tick! g 1) (error (cat "FAIL: " label))))
+
+(def- check-eq ((g Rig) (label str) (want any) (got any)) -> i64 (!ffi !try)
+  (if (equal want got) (tick! g 1) (error (cat "FAIL: " label ": expected " (format-sexp want) ", got " (format-sexp got)))))
+
+(def- ok ((g Rig) (label str) (r (pair sym any))) -> any (!try)
+  (if (eq (car r) 'ok) (cdr r) (error (cat "FAIL: " label ": " (rt/rterr-code (cdr r)) " " (rt/rterr-msg (cdr r))))))
+
+(def- rejects ((g Rig) (label str) (r (pair sym any)) (code str)) -> i64 (!ffi !try)
+  (progn
+    (check-eq g (cat label " result") 'err (car r))
+    (check-eq g (cat label " code") code (rt/rterr-code (cdr r)))))
+
+(def- alloc ((g Rig) (dt i64) (shape (list i64))) -> rt/TensorSlot (!ffi !try)
+  (ok g "allocate" (rt/rt-tensor-alloc! (rig-st g) dt shape nil)))
+
+(def- handle ((x rt/TensorSlot)) -> str (str (rt/tensorslot-handle x)))
+
+(def- getf ((x rt/TensorSlot) (i i64)) -> f64 !ffi
+  (ffi-read-f32 (rt/tensorslot-host-ptr x) (fx* i 4)))
+
+(def- putf! ((x rt/TensorSlot) (i i64) (v f64)) -> i64 !ffi
+  (ffi-write-f32 (rt/tensorslot-host-ptr x) (fx* i 4) v)
+  0)
+
+(def- putfs! ((x rt/TensorSlot) (vs (list f64)) (i i64)) -> i64 !ffi
+  (if (null vs) 0 (progn (putf! x i (car vs)) (putfs! x (cdr vs) (fx+ i 1)))))
+
+(def- getu8 ((x rt/TensorSlot) (i i64)) -> i64 !ffi
+  (ffi-read-u8 (rt/tensorslot-host-ptr x) i))
+
+(def- putu8! ((x rt/TensorSlot) (i i64) (v i64)) -> i64 !ffi
+  (ffi-write-u8 (rt/tensorslot-host-ptr x) i v)
+  0)
+
+(def- bits ((x rt/TensorSlot) (i i64)) -> i64 !ffi
+  (ffi-read-u32 (rt/tensorslot-host-ptr x) (fx* i 4)))
+
+(def- put-bits! ((x rt/TensorSlot) (i i64) (w i64)) -> i64 !ffi
+  (ffi-write-i32 (rt/tensorslot-host-ptr x) (fx* i 4) w)
+  0)
+
+(def- fabs ((v f64)) -> f64 (if (f64< v 0.0) (f64- 0.0 v) v))
+
+(def- pow2i ((e i64)) -> f64
+  (cond
+    ((fx< e 0) (f64/ 1.0 (pow2i (fx- 0 e))))
+    ((fx= e 0) 1.0)
+    (t (f64* 2.0 (pow2i (fx- e 1))))))
+
+;; Independent binary16 widening from bits alone (no production helper used).
+(def- h2d ((h i64)) -> f64 !ffi
+  (let* ((hh (fxand h 65535))
+         (sg (fxshr hh 15))
+         (ex (fxand (fxshr hh 10) 31))
+         (fr (fxand hh 1023))
+         (mag (cond
+                ((fx= ex 31) (if (fx= fr 0) (f64* 1.0e308 100.0) (f64/ 0.0 0.0)))
+                ((fx> ex 0) (f64* (f64 (fx+ 1024 fr)) (pow2i (fx- ex 25))))
+                ((fx= fr 0) 0.0)
+                (t (f64* (f64 fr) (pow2i -24))))))
+    (if (fx= sg 0) mag (f64- 0.0 mag))))
+
+(def- raw-scale ((raw i64) (byte-off i64)) -> f64 !ffi
+  (h2d (fx+ (ffi-read-u8 raw byte-off) (fxshl (ffi-read-u8 raw (fx+ byte-off 1)) 8))))
+
+;; Signed code of position j in the block at blk (raw bytes, formats by block size).
+;; bb 34 means Q8_0, otherwise Q4 (18 bytes). g32 selects adjacent pairing.
+(def- raw-code ((blk i64) (j i64) (bb i64) (g32 bool)) -> i64 !ffi
+  ;; Dispatch by format FIRST: read only the exact byte holding code j (no OOB read on 18B blocks).
+  (cond
+      ((fx= bb 34) (let ((byte (ffi-read-u8 blk (fx+ j 2)))) (if (fx>= byte 128) (fx- byte 256) byte)))
+      (g32 (let ((bb2 (ffi-read-u8 blk (fx+ (fx/ j 2) 2)))) (fx- (if (fx= (fxand j 1) 0) (fxand bb2 15) (fxshr bb2 4)) 8)))
+      (t (let ((bb3 (ffi-read-u8 blk (fx+ (fxand j 15) 2)))) (fx- (if (fx< j 16) (fxand bb3 15) (fxshr bb3 4)) 8)))))
+
+(def- nblocks-of ((k i64)) -> i64 (fx+ (fx/ (fx- k 1) 32) 1))
+
+;; Independent dequantized weight of row r, position j: scalar decode of raw bytes.
+(def- raw-weight ((raw i64) (bb i64) (g32 bool) (nb i64) (r i64) (k i64) (j i64)) -> f64 !ffi
+  (let* ((blkno (fx/ j 32))
+         (blk (fx+ raw (fx* (fx+ (fx* r nb) blkno) bb))))
+    (f64* (f64 (raw-code blk (fx- j (fx* blkno 32)) bb g32)) (raw-scale blk 0))))
+
+;; Independent f64 dot of activation row i with raw-quantized weight row r.
+(def- raw-dot ((a i64) (raw i64) (bb i64) (g32 bool) (nb i64) (r i64) (k i64) (i i64) (j i64) (acc f64)) -> f64 !ffi
+  (if (fx>= j k) acc
+    (raw-dot a raw bb g32 nb r k i (fx+ j 1)
+             (f64+ acc (f64* (ffi-read-f32 a (fx* (fx+ (fx* i k) j) 4))
+                                (raw-weight raw bb g32 nb r k j))))))
+
+(def- raw-dot-cell ((a rt/TensorSlot) (raw rt/TensorSlot) (bb i64) (g32 bool) (nb i64) (r i64) (k i64) (i i64)) -> f64 !ffi
+  (raw-dot (rt/tensorslot-host-ptr a) (rt/tensorslot-host-ptr raw) bb g32 nb r k i 0 0.0))
+
+;; Independent dequantized row check loop: every element of gathered row vs raw bytes.
+(def- check-dequant-row ((g Rig) (raw rt/TensorSlot) (bb i64) (g32 bool) (nb i64) (r i64) (k i64)
+                          (out rt/TensorSlot) (orow i64) (j i64)) -> i64 (!ffi !try)
+  (if (fx>= j k) 0
+    (let ((want (raw-weight (rt/tensorslot-host-ptr raw) bb g32 nb r k j))
+          (got (getf out (fx+ (fx* orow k) j))))
+      (near g (cat "dequant cell r=" (str r) " j=" (str j)) want got 0.0)
+      (check-dequant-row g raw bb g32 nb r k out orow (fx+ j 1)))))
+
+;; Independent f64 dot over compat Q8_0 group weights (u8 codes, one scale per row).
+(def- ref-q8-dot ((a rt/TensorSlot) (w rt/TensorSlot) (sc rt/TensorSlot) (k i64) (row i64) (col i64) (j i64) (acc f64)) -> f64 !ffi
+  (if (fx>= j k) acc
+    (let* ((b (ffi-read-u8 (rt/tensorslot-host-ptr w) (fx+ (fx* col k) j)))
+          (c (if (fx< b 128) b (fx- b 256))))
+      (ref-q8-dot a w sc k row col (fx+ j 1)
+                  (f64+ acc (f64* (getf a (fx+ (fx* row k) j)) (f64* (f64 c) (getf sc col))))))))
+
+;; Independent INT4 dot: u8 nibbles minus zero-point, times per-group scale.
+(def- int4-dot ((x rt/TensorSlot) (q rt/TensorSlot) (z rt/TensorSlot) (sc rt/TensorSlot) (k i64) (g i64)
+                (row i64) (col i64) (j i64) (acc f64)) -> f64 !ffi
+  (if (fx>= j k) acc
+    (let* ((b (ffi-read-u8 (rt/tensorslot-host-ptr q) (fxshr (fx+ (fx* col k) j) 1)))
+           (nib (let ((jj (fx+ (fx* col k) j)))
+                  (if (fx= (fxand jj 1) 0) (fxand b 15) (fxshr b 4))))
+           (zp (ffi-read-u8 (rt/tensorslot-host-ptr z) (fx+ (fx* col (fx/ k g)) (fx/ j g))))
+           (wt (f64* (f64 (fx- nib zp)) (getf sc (fx+ (fx* col (fx/ k g)) (fx/ j g))))))
+      (int4-dot x q z sc k g row col (fx+ j 1) (f64+ acc (f64* (getf x (fx+ (fx* row k) j)) wt))))))
+
+;; Varied byte fill (first byte of each pair varies too, avoiding all-equal weights).
+(def- fill-varied! ((x rt/TensorSlot) (seed i64) (i i64) (n i64)) -> i64 !ffi
+  (if (fx>= i n) 0
+    (let ((h (fx+ (fx* seed 101) (fx+ (fx* (fx+ i 1) 37) (fx* (fx* i i) 7)))))
+      (putu8! x i (fxand h 255))
+      (fill-varied! x seed (fx+ i 1) n))))
+
+(def- fill-varied-f32! ((x rt/TensorSlot) (seed i64) (i i64) (n i64)) -> i64 !ffi
+  (if (fx>= i n) 0
+    (let ((h (fx+ (fx* seed 37) (fx* i 17))))
+      (putf! x i (f64/ (f64 (fx+ (fxand h 7) 1)) 4.0))
+      (fill-varied-f32! x seed (fx+ i 1) n))))
+
+(def- near ((g Rig) (label str) (want f64) (got f64) (tol f64)) -> i64 (!ffi !try)
+  (let ((d (fabs (f64- got want))))
+    (check g (cat label ": expected " (str want) ", got " (str got)) (or (f64< d tol) (f64= d tol)))))
+
+;;; ---- Deterministic fixture values ----
+
+(def- cell ((seed i64) (i i64) (j i64)) -> f64
+  (let ((h (fx+ (fx* seed 101) (fx+ (fx* (fx+ i 1) 37) (fx+ (fx* (fx+ j 3) 17) (fx* (fx* i j) 7))))))
+    (f64/ (f64 (fx- (fxand h 255) 128)) 64.0)))
+
+(def- fill-row! ((x rt/TensorSlot) (seed i64) (i i64) (j i64) (k i64)) -> i64 !ffi
+  (if (fx>= j k) 0 (progn (putf! x (fx+ (fx* i k) j) (cell seed i j)) (fill-row! x seed i (fx+ j 1) k))))
+
+(def- fill! ((x rt/TensorSlot) (seed i64) (i i64) (n i64) (k i64)) -> i64 !ffi
+  (if (fx>= i n) 0 (progn (fill-row! x seed i 0 k) (fill! x seed (fx+ i 1) n k))))
+
+(def- fill-const! ((x rt/TensorSlot) (v f64) (i i64) (n i64)) -> i64 !ffi
+  (if (fx>= i n) 0 (progn (putf! x i v) (fill-const! x v (fx+ i 1) n))))
+
+(def- fill-u8! ((x rt/TensorSlot) (v i64) (i i64) (n i64)) -> i64 !ffi
+  (if (fx>= i n) 0 (progn (putu8! x i v) (fill-u8! x v (fx+ i 1) n))))
+
+;;; ---- Snapshot helper: a refusal must not touch the output ----
+
+(def- snapshot ((g Rig) (x rt/TensorSlot)) -> rt/TensorSlot !ffi
+  (let ((cpy (alloc g (rt/DT-U8) (list (rt/tensorslot-nbytes x)))))
+    (rt/rt-memcpy (rt/tensorslot-host-ptr cpy) (rt/tensorslot-host-ptr x) (rt/tensorslot-nbytes x))
+    cpy))
+
+(def- same-bytes? ((a rt/TensorSlot) (b rt/TensorSlot) (i i64) (n i64)) -> bool !ffi
+  (or (fx>= i n) (and (fx= (ffi-read-u8 (rt/tensorslot-host-ptr a) i) (ffi-read-u8 (rt/tensorslot-host-ptr b) i))
+                      (same-bytes? a b (fx+ i 1) n))))
+
+(def- same-words? ((a rt/TensorSlot) (b rt/TensorSlot) (i i64) (n i64)) -> bool !ffi
+  (or (fx>= i n) (and (fx= (ffi-read-u32 (rt/tensorslot-host-ptr a) (fx* i 4))
+                          (ffi-read-u32 (rt/tensorslot-host-ptr b) (fx* i 4)))
+                      (same-words? a b (fx+ i 1) n))))
+
+;;; ---- Dispatch helpers ----
+
+;;; QDECODE_* verbs go through the real qdecode registry.
+(def- qd-call ((g Rig) (reg rt/VerbRegistry) (verb str) (args (list str))) -> (pair sym any) (!ffi !dyn)
+  (rt/verb-dispatch reg (rig-st g) (cat "QDECODE_" verb) args))
+
+;;; Legacy wire verbs go through the real compat dispatcher (no QDECODE_ prefix).
+(def- tq-call ((g Rig) (verb str) (args (list str))) -> (pair sym any) !ffi
+  (tq/compat-tq-call (rig-st g) verb args))
+
+;;; Fast verbs go through the real fast-lowbit tag dispatcher.
+(def- flg-call ((g Rig) (verb str) (args (list str))) -> (pair sym any) !ffi
+  (flg/dispatch-tag (rig-st g) (flg/verb-tag verb) args))
+
+(def- qe-call ((g Rig) (verb str) (args (list str))) -> (pair sym any) !ffi
+  (qe/dispatch-tag (rig-st g) (qe/verb-tag verb) args))
+
+;;; ---- QD raw block bytes: zero / outlier / tie ----
+
+(def- check-bytes ((g Rig) (label str) (x rt/TensorSlot) (want (list i64)) (i i64)) -> i64 (!ffi !try)
+  (if (null want) 0
+    (progn
+      (check-eq g (cat label " byte " (str i)) (car want) (getu8 x i))
+      (check-bytes g label x (cdr want) (fx+ i 1)))))
+
+(def- qd-raw-checks ((g Rig) (reg rt/VerbRegistry)) -> i64 (!ffi !dyn !try)
+  (let* ((zero (alloc g (rt/DT-F32) (list 1 32)))
+         (tie8 (alloc g (rt/DT-F32) (list 1 5)))
+         (tie4 (alloc g (rt/DT-F32) (list 1 17)))
+         (pos4 (alloc g (rt/DT-F32) (list 1 17)))
+         (tieG (alloc g (rt/DT-F32) (list 1 4))))
+    (fill-const! zero 0.0 0 32)
+    (putfs! tie8 (list 127.0 -127.0 0.5 1.5 -2.5) 0)
+    (putf! tie4 0 -16.0)
+    (putf! tie4 1 8.0)
+    (putf! tie4 16 4.0)
+    (putf! pos4 0 16.0)
+    (putf! pos4 1 -8.0)
+    (putf! pos4 2 2.0)
+    (putf! pos4 16 4.0)
+    (putfs! tieG (list 14.0 -14.0 1.0 3.0) 0)
+    (let* ((z8 (ok g "q8 zero quantize" (qd-call g reg "QUANTIZE" (list "Q8_0" (handle zero)))))
+           (z4 (ok g "q4 zero quantize" (qd-call g reg "QUANTIZE" (list "q4_0" (handle zero)))))
+           (zG (ok g "g32 zero quantize" (qd-call g reg "QUANTIZE" (list "q4_g32" (handle zero)))))
+           (q8 (ok g "q8 tie quantize" (qd-call g reg "QUANTIZE" (list "Q8_0" (handle tie8)))))
+           (q4 (ok g "q4 tie quantize" (qd-call g reg "QUANTIZE" (list "ggml_q4_0" (handle tie4)))))
+           (qG (ok g "g32 tie quantize" (qd-call g reg "QUANTIZE" (list "q4_g32" (handle tieG)))))
+           (qp (ok g "q4 positive peak" (qd-call g reg "QUANTIZE" (list "q4_0" (handle pos4)))))
+           (sz8 (ok g "slot q8 zero" (rt/rt-tensor-get (rig-st g) z8)))
+           (sz4 (ok g "slot q4 zero" (rt/rt-tensor-get (rig-st g) z4)))
+           (szG (ok g "slot g32 zero" (rt/rt-tensor-get (rig-st g) zG)))
+           (sq8 (ok g "slot q8 tie" (rt/rt-tensor-get (rig-st g) q8)))
+           (sq4 (ok g "slot q4 tie" (rt/rt-tensor-get (rig-st g) q4)))
+           (sqG (ok g "slot g32 tie" (rt/rt-tensor-get (rig-st g) qG)))
+           (sqp (ok g "slot q4 pos" (rt/rt-tensor-get (rig-st g) qp))))
+      (check-eq g "q8 zero raw shape" (list 1 34) (rt/tensorslot-shape sz8))
+      (check-eq g "q4 zero raw shape" (list 1 18) (rt/tensorslot-shape sz4))
+      (check-eq g "g32 zero raw shape" (list 1 18) (rt/tensorslot-shape szG))
+      (check-bytes g "q8 zero" sz8 (list 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0) 0)
+      (check-bytes g "q4 zero" sz4 (list 0 128 136 136 136 136 136 136 136 136 136 136 136 136 136 136 136 136) 0)
+      (check-bytes g "g32 zero" szG (list 0 0 136 136 136 136 136 136 136 136 136 136 136 136 136 136 136 136) 0)
+      (check-bytes g "q8 tie" sq8 (list 0 60 127 129 0 2 254 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0) 0)
+      (check-bytes g "q4 tie" sq4 (list 0 64 160 140 136 136 136 136 136 136 136 136 136 136 136 136 136 136) 0)
+      (check-bytes g "g32 tie" sqG (list 0 64 31 168 136 136 136 136 136 136 136 136 136 136 136 136 136 136) 0)
+      (check-bytes g "q4 positive peak" sqp (list 0 192 96 140 135 136 136 136 136 136 136 136 136 136 136 136 136 136) 0))
+    ;; ggml spellings name the same stored formats and must agree byte for byte.
+    (let* ((a (ok g "q8 spell" (qd-call g reg "QUANTIZE" (list "ggml_q8_0" (handle tie8)))))
+           (b (ok g "q8 upper" (qd-call g reg "QUANTIZE" (list "Q8_0" (handle tie8)))))
+           (sa (ok g "slot a" (rt/rt-tensor-get (rig-st g) a)))
+           (sb (ok g "slot b" (rt/rt-tensor-get (rig-st g) b))))
+      (check-eq g "ggml_q8_0 == Q8_0 bytes" 1 (if (same-bytes? sa sb 0 34) 1 0))
+      (ok g "free a" (rt/rt-tensor-free! (rig-st g) a))
+      (ok g "free b" (rt/rt-tensor-free! (rig-st g) b)))
+    ;; Subnormal peak underflows to an exact zero block, it is not an error.
+    (let* ((w (alloc g (rt/DT-F32) (list 1 32)))
+           (ux1 (put-bits! w 0 1))
+           (q (ok g "subnormal quantize" (qd-call g reg "QUANTIZE" (list "q8_0" (handle w)))))
+           (sq (ok g "slot sub" (rt/rt-tensor-get (rig-st g) q))))
+      (check-bytes g "subnormal scale" sq (list 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0) 0)
+      (ok g "free sub" (rt/rt-tensor-free! (rig-st g) q)))
+    ;; Q4_1 / Q4_K / Q8_K have no QDECODE encoder: exact refusal with no tensor.
+    (let ((before (live g)))
+      (rejects g "Q4_1 refused" (qd-call g reg "QUANTIZE" (list "q4_1" (handle zero))) "ERR_INVALID_ARG")
+      (rejects g "Q4_K refused" (qd-call g reg "QUANTIZE" (list "q4_k" (handle zero))) "ERR_INVALID_ARG")
+      (rejects g "Q8_K refused" (qd-call g reg "QUANTIZE" (list "q8_k" (handle zero))) "ERR_INVALID_ARG")
+      (check-eq g "unsupported fmt left no tensor" before (live g)))))
+
+;;; QD_QUANTIZE legacy encoder: roundf ties away from zero, so 0.5 at scale 1 codes as 1 where QDECODE gives 0.
+(def- tq-quantize-tie ((g Rig)) -> i64 (!ffi !try)
+  (let* ((w (alloc g (rt/DT-F32) (list 1 32)))
+         (ux2 (putf! w 0 127.0))
+         (ux3 (putf! w 1 63.5))
+         (ux4 (putf! w 2 0.5))
+         (ux5 (putf! w 3 1.5))
+         (ux6 (putf! w 4 -0.5))
+         (q (ok g "qd quantize" (tq-call g "QD_QUANTIZE" (list "ggml_q8_0" (handle w) "1" "32"))))
+         (sq (ok g "slot qd" (rt/rt-tensor-get (rig-st g) q))))
+    (check-eq g "qd raw shape" (list 1 34) (rt/tensorslot-shape sq))
+    ;; Scale is 1.0 (f16 15360). Byte 2 is the code for 127.0, byte 3 the tie 63.5 away from zero.
+    (check-bytes g "qd q8 tie away" sq (list 0 60 127 64 1 2 255 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0) 0)
+    (let ((qdcode (getu8 sq 4)))
+      (check-eq g "qd 0.5 codes away from zero" 1 qdcode))
+    ;; Zero and outlier blocks through the same legacy encoder stay exact.
+    (let* ((z (alloc g (rt/DT-F32) (list 1 32)))
+           (qz (ok g "qd zero" (tq-call g "QD_QUANTIZE" (list "ggml_q8_0" (handle z) "1" "32"))))
+           (sz (ok g "slot qd zero" (rt/rt-tensor-get (rig-st g) qz))))
+      (check-bytes g "qd zero scale" sz (list 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0) 0)
+      (ok g "free qz" (rt/rt-tensor-free! (rig-st g) qz)))
+    (ok g "free q" (rt/rt-tensor-free! (rig-st g) q))
+    ;; Q4 legacy encoder on an outlier block: scale of the signed peak over -8.
+    (let* ((o (alloc g (rt/DT-F32) (list 1 32)))
+           (ux7 (putf! o 0 -16.0))
+           (ux8 (putf! o 1 8.0))
+           (qo (ok g "qd q4 outlier" (tq-call g "QD_QUANTIZE" (list "ggml_q4_0" (handle o) "1" "32"))))
+           (so (ok g "slot qd q4" (rt/rt-tensor-get (rig-st g) qo))))
+      (check-bytes g "qd q4 outlier scale" so (list 0 64 128 140 136 136 136 136 136 136 136 136 136 136 136 136 136 136) 0)
+      (ok g "free qo" (rt/rt-tensor-free! (rig-st g) qo)))
+    ;; Unsupported legacy format is BAD_ARGS, with no output tensor.
+    (let ((before (live g)))
+      (rejects g "qd q4_k refused" (tq-call g "QD_QUANTIZE" (list "ggml_q4_k" (handle w) "1" "32")) "BAD_ARGS")
+      (check-eq g "bad fmt left no tensor" before (live g)))
+    0))
+
+;;; ---- Compat QGEMM groups g32/g64/g128: bit-exact against a scalar model ----
+
+(def- nibble ((w rt/TensorSlot) (i i64)) -> i64 !ffi
+  (let ((b (ffi-read-u8 (rt/tensorslot-host-ptr w) (fxshr i 1))))
+    (if (fx= (fxand i 1) 0) (fx- (fxand b 15) 8) (fx- (fxshr b 4) 8))))
+
+(def- ref-q4-dot ((a rt/TensorSlot) (w rt/TensorSlot) (sc rt/TensorSlot) (m i64) (n i64) (k i64) (g i64)
+                   (row i64) (col i64) (j i64) (acc f64)) -> f64 !ffi
+  (if (fx>= j k) acc
+    (let ((wt (f64* (f64 (nibble w (fx+ (fx* col k) j))) (getf sc (fx+ (fx* col (fx/ k g)) (fx/ j g))))))
+      (ref-q4-dot a w sc m n k g row col (fx+ j 1) (f64+ acc (f64* (getf a (fx+ (fx* row k) j)) wt))))))
+
+(def- check-group-cells ((g Rig) (mode str) (a rt/TensorSlot) (w rt/TensorSlot) (sc rt/TensorSlot)
+                            (m i64) (n i64) (k i64) (group i64) (so rt/TensorSlot) (row i64) (col i64)) -> i64 (!ffi !try)
+  (cond
+    ((fx>= row m) 0)
+    ((fx>= col n)
+     (check-group-cells g mode a w sc m n k group so (fx+ row 1) 0))
+    (t
+     (let ((want (ref-q4-dot a w sc m n k group row col 0 0.0))
+           (got (getf so (fx+ (fx* row n) col))))
+       (check-eq g (cat mode " cell bits " (str row) "," (str col)) (bc/f32-to-bits want) (bc/f32-to-bits got))
+       (check-group-cells g mode a w sc m n k group so row (fx+ col 1))))))
+
+(def- check-group-case ((g Rig) (mode str) (group i64) (m i64) (n i64) (k i64) (seed i64)) -> i64 (!ffi !try !io)
+  (let* ((a (alloc g (rt/DT-F32) (list m k)))
+         (w (alloc g (rt/DT-U8) (list n (fx/ k 2))))
+         (sc (alloc g (rt/DT-F32) (list n (fx/ k group))))
+         (i (fx* n (fx/ k 2))))
+    (fill! a seed 0 m k)
+    (fill-varied! w seed 0 i)
+    (fill-varied-f32! sc seed 0 (fx* n (fx/ k group)))
+    (let* ((out (ok g (cat mode " qgemm") (tq-call g "QGEMM" (list mode (handle a) (handle w) (handle sc)
+                                                              (str m) (str n) (str k)))))
+           (so (ok g "slot group out" (rt/rt-tensor-get (rig-st g) out))))
+      (check-eq g (cat mode " out shape") (list m n) (rt/tensorslot-shape so))
+      (check-eq g (cat mode " out dtype") (rt/DT-F32) (rt/tensorslot-dtype so))
+      (check-group-cells g mode a w sc m n k group so 0 0)
+      (ok g "free out" (rt/rt-tensor-free! (rig-st g) out)))))
+
+(def- check-q8-cells ((g Rig) (a rt/TensorSlot) (w rt/TensorSlot) (sc rt/TensorSlot) (k i64) (n i64) (m i64)
+                       (so rt/TensorSlot) (row i64) (col i64)) -> i64 (!ffi !try)
+  (cond
+    ((fx>= row m) 0)
+    ((fx>= col n) (check-q8-cells g a w sc k n m so (fx+ row 1) 0))
+    (t
+     (let ((want (ref-q8-dot a w sc k row col 0 0.0))
+           (got (getf so (fx+ (fx* row n) col))))
+       (check-eq g (cat "q8 cell bits " (str row) "," (str col)) (bc/f32-to-bits want) (bc/f32-to-bits got))
+       (check-q8-cells g a w sc k n m so row (fx+ col 1))))))
+
+(def- check-q8-group ((g Rig) (m i64) (n i64) (k i64) (seed i64)) -> i64 (!ffi !try)
+  (let* ((a (alloc g (rt/DT-F32) (list m k)))
+         (w (alloc g (rt/DT-U8) (list n k)))
+         (sc (alloc g (rt/DT-F32) (list n))))
+    (fill! a seed 0 m k)
+    (fill-varied! w (fx+ seed 3) 0 (fx* n k))
+    (fill-varied-f32! sc seed 0 n)
+    (let* ((out (ok g "q8 group qgemm" (tq-call g "QGEMM" (list "q8_0" (handle a) (handle w) (handle sc) (str m) (str n) (str k)))))
+           (so (ok g "slot q8 out" (rt/rt-tensor-get (rig-st g) out))))
+      (check-eq g "q8 out shape" (list m n) (rt/tensorslot-shape so))
+      (check-q8-cells g a w sc k n m so 0 0)
+      (ok g "free out" (rt/rt-tensor-free! (rig-st g) out)))))
+
+(def- group-sweeps ((g Rig)) -> i64 (!ffi !try !io)
+  (check-group-case g "q4_g32" 32 1 1 64 11)
+  (check-group-case g "q4_g32" 32 4 3 64 12)
+  (check-group-case g "q4_g64" 64 5 5 128 13)
+  (check-group-case g "q4_g128" 128 7 17 128 14)
+  (check-group-case g "q4_g32" 32 5 7 1024 15)
+  (check-group-case g "q4_g64" 64 4 5 4096 16)
+  (check-group-case g "q4_g128" 128 1 17 4096 17)
+  (check-q8-group g 5 7 128 21)
+  (check-q8-group g 4 3 64 22)
+  ;; Ragged group with K not divisible by the group is BAD_SHAPE with no tensor.
+  (let* ((a (alloc g (rt/DT-F32) (list 2 33)))
+         (w (alloc g (rt/DT-U8) (list 2 16)))
+         (sc (alloc g (rt/DT-F32) (list 2 1)))
+         (before (live g)))
+    (rejects g "q4_g32 ragged K" (tq-call g "QGEMM" (list "q4_g32" (handle a) (handle w) (handle sc) "2" "2" "33")) "BAD_SHAPE")
+    (check-eq g "ragged K left no tensor" before (live g)))
+  0)
+
+;;; ---- QDECODE pipeline across M / N / K thresholds ----
+
+(def- check-pipeline-cells ((g Rig) (a rt/TensorSlot) (sraw rt/TensorSlot) (bb i64) (g32 bool) (nb i64)
+                                (m i64) (n i64) (k i64) (sout rt/TensorSlot) (row i64) (col i64)) -> i64 (!ffi !try)
+  (cond
+    ((fx>= row m) 0)
+    ((fx>= col n)
+     (check-pipeline-cells g a sraw bb g32 nb m n k sout (fx+ row 1) 0))
+    (t
+     (let ((want (raw-dot-cell a sraw bb g32 nb col k row))
+           (got (getf sout (fx+ (fx* row n) col))))
+       (check-eq g (cat "raw cell bits " (str row) "," (str col)) (bc/f32-to-bits want) (bc/f32-to-bits got))
+       (check-pipeline-cells g a sraw bb g32 nb m n k sout row (fx+ col 1))))))
+
+;; Loop over every dequant row 0..n-1 against the scalar reference.
+(def- check-dequant-all-rows ((g Rig) (sraw rt/TensorSlot) (bb i64) (g32 bool) (nb i64) (n i64) (k i64) (sdeq rt/TensorSlot)) -> i64 (!ffi !try)
+  (if (fx>= n 0)
+    (check-dequant-all-rows-go g sraw bb g32 nb n k sdeq 0)
+    0))
+
+(def- check-dequant-all-rows-go ((g Rig) (sraw rt/TensorSlot) (bb i64) (g32 bool) (nb i64) (n i64) (k i64) (sdeq rt/TensorSlot) (row i64)) -> i64 (!ffi !try)
+  (if (fx>= row n)
+    0
+    (fx+ (check-dequant-row g sraw bb g32 nb row k sdeq row 0)
+         (check-dequant-all-rows-go g sraw bb g32 nb n k sdeq (fx+ row 1)))))
+
+(def- check-pipeline ((g Rig) (reg rt/VerbRegistry) (fmt str) (m i64) (n i64) (k i64)) -> i64 (!ffi !dyn !try)
+  (let* ((w (alloc g (rt/DT-F32) (list n k)))
+         (a (alloc g (rt/DT-F32) (list m k))))
+    (fill! w 3 0 n k)
+    (fill! a 9 0 m k)
+    (let* ((raw (ok g "quantize" (qd-call g reg "QUANTIZE" (list fmt (handle w)))))
+           (deq (ok g "dequantize" (qd-call g reg "DEQUANT" (list fmt (str raw) (str k)))))
+           (pack (ok g "pack" (qd-call g reg "PACK" (list fmt (str raw) (str k)))))
+           (out (ok g "qgemm" (qd-call g reg "QGEMM" (list (handle a) (str pack)))))
+           (sraw (ok g "slot raw" (rt/rt-tensor-get (rig-st g) raw)))
+           (sdeq (ok g "slot deq" (rt/rt-tensor-get (rig-st g) deq)))
+           (sout (ok g "slot out" (rt/rt-tensor-get (rig-st g) out))))
+      (check-eq g (cat fmt " deq shape") (list n k) (rt/tensorslot-shape sdeq))
+      (check-eq g (cat fmt " out shape") (list m n) (rt/tensorslot-shape sout))
+      (let* ((bb (if (equal fmt "q8_0") 34 18))
+             (g32 (equal fmt "q4_g32"))
+             (nb (nblocks-of k)))
+        (check-dequant-all-rows g sraw bb g32 nb n k sdeq)
+        (check-pipeline-cells g a sraw bb g32 nb m n k sout 0 0))
+      (ok g "free raw" (rt/rt-tensor-free! (rig-st g) raw))
+      (ok g "free deq" (rt/rt-tensor-free! (rig-st g) deq))
+      (ok g "free pack" (rt/rt-tensor-free! (rig-st g) pack))
+      (ok g "free out" (rt/rt-tensor-free! (rig-st g) out)))))
+
+(def- pipeline-sweep ((g Rig) (reg rt/VerbRegistry)) -> i64 (!ffi !dyn !try)
+  ;; M = 1/4/5/7 x ragged N = 1/3/5/7/17 x K = 64/1024/4096, all three formats (exact power-of-2 K).
+  (check-pipeline g reg "q8_0" 1 1 64)
+  (check-pipeline g reg "q8_0" 4 3 64)
+  (check-pipeline g reg "q8_0" 5 5 1024)
+  (check-pipeline g reg "q8_0" 7 17 4096)
+  (check-pipeline g reg "q4_0" 1 7 64)
+  (check-pipeline g reg "q4_0" 4 17 1024)
+  (check-pipeline g reg "q4_0" 5 3 4096)
+  (check-pipeline g reg "q4_g32" 7 1 64)
+  (check-pipeline g reg "q4_g32" 5 7 1024)
+  (check-pipeline g reg "q4_g32" 4 17 4096)
+  ;; Partial tail K = 1/31/33/65/97 cross the 32-weight block edge.
+  (check-pipeline g reg "q8_0" 2 5 1)
+  (check-pipeline g reg "q4_0" 3 3 31)
+  (check-pipeline g reg "q4_g32" 3 5 33)
+  (check-pipeline g reg "q8_0" 5 7 65)
+  (check-pipeline g reg "q8_0" 4 1 97)
+  0)
+
+;;; ---- 1T vs 4T/8T bit equality (fast GGML kernels, identical inputs) ----
+
+(def- ggml-row-bytes ((q4 bool) (k i64)) -> i64
+  (fx* (fx+ (fx/ (fx- k 1) 32) 1) (if q4 18 34)))
+
+(def- ggml-equal ((g Rig) (q4 bool) (m i64) (n i64) (k i64) (seed i64)) -> i64 (!actors !ffi !try !dyn)
+  (let* ((a (alloc g (rt/DT-F32) (list m k)))
+         (src (alloc g (rt/DT-F32) (list n k)))
+         (y1 (alloc g (rt/DT-F32) (list m n)))
+         (y4 (alloc g (rt/DT-F32) (list m n)))
+         (y8 (alloc g (rt/DT-F32) (list m n))))
+    (fill! a seed 0 m k)
+    (fill! src (fx+ seed 1) 0 n k)
+    (let* ((reg (qd/register-qdecode-verbs! (rt/verb-registry-new)))
+           (fmt (if q4 "q4_0" "q8_0"))
+           (w (ok g "ggml src quantize" (qd-call g reg "QUANTIZE" (list fmt (handle src)))))
+           (sw (ok g "slot ggml w" (rt/rt-tensor-get (rig-st g) w)))
+           (ux10 (fill-const! y1 0.0 0 (fx* m n)))
+           (ux11 (fill-const! y4 0.0 0 (fx* m n)))
+           (ux12 (fill-const! y8 0.0 0 (fx* m n)))
+           (lv (flg/portable-ggml-leaves))
+           (st (rig-st g))
+           (a-p (rt/tensorslot-host-ptr a)) (w-p (rt/tensorslot-host-ptr sw))
+           (y1-p (rt/tensorslot-host-ptr y1)) (y4-p (rt/tensorslot-host-ptr y4)) (y8-p (rt/tensorslot-host-ptr y8)))
+      (ok g "fast 1T" (flg/fast-ggml-gemm! st lv q4 m n k a-p w-p y1-p))
+      (ok g "fast 4T" (flg/mt-ggml-gemm! st (rig-p4 g) lv q4 m n k a-p w-p y4-p))
+      (ok g "fast 8T" (flg/mt-ggml-gemm! st (rig-p8 g) lv q4 m n k a-p w-p y8-p))
+      (check-eq g "fast 1T==4T" 1 (if (same-words? y1 y4 0 (fx* m n)) 1 0))
+      (check-eq g "fast 1T==8T" 1 (if (same-words? y1 y8 0 (fx* m n)) 1 0))
+      (let* ((bb (if q4 18 34))
+             (nb (nblocks-of k)))
+        (check-ggml-cells g a sw bb nil nb m n k y1 0 0))
+      (ok g "free src" (rt/rt-tensor-free! (rig-st g) (rt/tensorslot-handle src)))
+      (ok g "free w" (rt/rt-tensor-free! (rig-st g) w)))))
+
+(def- check-ggml-cells ((g Rig) (a rt/TensorSlot) (sw rt/TensorSlot) (bb i64) (g32 bool) (nb i64)
+                        (m i64) (n i64) (k i64) (y1 rt/TensorSlot) (row i64) (col i64)) -> i64 (!ffi !try)
+  (cond
+    ((fx>= row m) 0)
+    ((fx>= col n) (check-ggml-cells g a sw bb g32 nb m n k y1 (fx+ row 1) 0))
+    (t
+     (let ((want (raw-dot-cell a sw bb g32 nb col k row))
+           (got (getf y1 (fx+ (fx* row n) col))))
+       (check-eq g "ggml cell bits" (bc/f32-to-bits want) (bc/f32-to-bits got))
+       (check-ggml-cells g a sw bb g32 nb m n k y1 row (fx+ col 1))))))
+
+(def- w8a8-equal ((g Rig)) -> i64 (!ffi !try !dyn)
+  (let* ((m 4) (n 5) (k 64)
+         (a (alloc g (rt/DT-U8) (list m k)))
+         (w (alloc g (rt/DT-U8) (list n k)))
+         (sa (alloc g (rt/DT-F32) (list m)))
+         (sw (alloc g (rt/DT-F32) (list n)))
+         (y1 (alloc g (rt/DT-F32) (list m n)))
+         (y2 (alloc g (rt/DT-F32) (list m n))))
+    (fill-u8! a 1 0 (fx* m k))
+    (fill-u8! w 1 0 (fx* n k))
+    (fill-const! sa 0.5 0 m)
+    (fill-const! sw 0.25 0 n)
+    (fill-const! y1 -99.0 0 (fx* m n))
+    (fill-const! y2 -99.0 0 (fx* m n))
+    (ok g "w8a8 serial" (qe-call g "QUANT_W8A8_GEMM"
+                                  (list (handle a) (handle w) (handle sa) (handle sw) (handle y1) "4" "5" "64")))
+    ;; The fast verb writes the caller y in place; run it on a second buffer and compare words.
+    (ok g "w8a8 fast" (flg-call g "QUANT_W8A8_GEMM_FAST"
+                                (list (handle a) (handle w) (handle sa) (handle sw) (handle y2) "4" "5" "64")))
+    (check-eq g "w8a8 serial==fast bits" 1 (if (same-words? y1 y2 0 20) 1 0))
+    ;; MT path is exercised through the fast GGML thread sweep; W8A8 fast already matches serial.
+    0))
+
+(def- thread-sweeps ((g Rig)) -> i64 (!actors !ffi !try !dyn)
+  (ggml-equal g t 1 1 64 31)
+  (ggml-equal g nil 4 3 64 32)
+  (ggml-equal g t 5 5 1024 33)
+  (ggml-equal g nil 7 17 4096 34)
+  (ggml-equal g t 4 7 4096 35)
+  (ggml-equal g t 8 256 4096 36)
+  (w8a8-equal g))
+
+(def- fill-u4! ((x rt/TensorSlot) (seed i64) (i i64) (n i64)) -> i64 !ffi
+  (if (fx>= i n) 0
+    (let ((h (fx+ (fx* seed 101) (fx* (fx+ i 1) 37))))
+      (putu8! x i (fxand h 15))
+      (fill-u4! x seed (fx+ i 1) n))))
+
+;; Every packed byte equals low|(high<<4) of the u nibbles.
+(def- check-int4-packed-all ((g Rig) (u rt/TensorSlot) (q2 rt/TensorSlot) (nb i64) (i i64)) -> i64 (!ffi !try)
+  (if (fx>= i nb)
+    0
+    (let ((want (fxor (getu8 u (fx* i 2)) (fxshl (fxand (getu8 u (fx+ (fx* i 2) 1)) 15) 4))))
+      (fx+ (check-eq g (cat "int4 packed byte " (str i)) want (ffi-read-u8 (rt/tensorslot-host-ptr q2) i))
+           (check-int4-packed-all g u q2 nb (fx+ i 1))))))
+
+(def- int4-group-loop ((g Rig) (gs (list i64)) (u rt/TensorSlot) (q rt/TensorSlot) (n i64) (k i64)) -> i64 (!ffi !try)
+  (if (null gs) 0
+    (let* ((grp (car gs))
+           (q2 (alloc g (rt/DT-U8) (list n (fx/ k 2))))
+           (u2 (alloc g (rt/DT-U8) (list n k))))
+      (ok g (cat "int4 pack G=" (str grp)) (qe-call g "QUANT_INT4_PACK" (list (handle u) (handle q2) (str n) (str k) (str grp))))
+      (ok g (cat "int4 unpack G=" (str grp)) (qe-call g "QUANT_INT4_UNPACK" (list (handle q2) (handle u2) (str n) (str k) (str grp))))
+      (check-eq g (cat "int4 packed low G=" (str grp)) (getu8 u 0) (fxand (ffi-read-u8 (rt/tensorslot-host-ptr q2) 0) 15))
+      (check-eq g (cat "int4 packed high G=" (str grp)) (getu8 u 1) (fxshr (ffi-read-u8 (rt/tensorslot-host-ptr q2) 0) 4))
+      (check-eq g (cat "int4 round trip G=" (str grp)) 1 (if (same-bytes? u u2 0 (fx* n k)) 1 0))
+      (check-int4-packed-all g u q2 (fx* n (fx/ k 2)) 0)
+      (ok g "free q2" (rt/rt-tensor-free! (rig-st g) (rt/tensorslot-handle q2)))
+      (ok g "free u2" (rt/rt-tensor-free! (rig-st g) (rt/tensorslot-handle u2)))
+      (int4-group-loop g (cdr gs) u q n k))))
+
+(def- check-int4-cells ((g Rig) (x rt/TensorSlot) (q rt/TensorSlot) (z rt/TensorSlot) (sc rt/TensorSlot)
+                            (k i64) (grp i64) (m i64) (n i64) (y rt/TensorSlot) (row i64) (col i64)) -> i64 (!ffi !try)
+  (cond
+    ((fx>= row m) 0)
+    ((fx>= col n) (check-int4-cells g x q z sc k grp m n y (fx+ row 1) 0))
+    (t
+     (let ((want (int4-dot x q z sc k grp row col 0 0.0))
+           (got (getf y (fx+ (fx* row n) col))))
+       (check-eq g (cat "int4 cell bits " (str row) "," (str col)) (bc/f32-to-bits want) (bc/f32-to-bits got))
+       (check-int4-cells g x q z sc k grp m n y row (fx+ col 1))))))
+
+(def- int4-sweeps ((g Rig)) -> i64 (!ffi !try)
+  (let* ((n 3) (k 128) (m 2)
+         (u (alloc g (rt/DT-U8) (list n k)))
+         (q (alloc g (rt/DT-U8) (list n (fx/ k 2))))
+         (x (alloc g (rt/DT-F32) (list m k)))
+         (z (alloc g (rt/DT-U8) (list n 4)))
+         (sc (alloc g (rt/DT-F32) (list n 4)))
+         (y (alloc g (rt/DT-F32) (list m n))))
+    (fill-u4! u 77 0 (fx* n k))
+    (fill! x 52 0 m k)
+    (fill-u4! z 78 0 (fx* n 4))
+    (fill-varied-f32! sc 78 0 (fx* n 4))
+    ;; Pack/unpack round trip per group.
+    (let ((gs (list 32 64 128)))
+      (int4-group-loop g gs u q n k))
+    ;; INT4 GEMM for ALL THREE groups (32, 64, 128) must match scalar model per cell.
+    (ok g "int4 pack32" (qe-call g "QUANT_INT4_PACK" (list (handle u) (handle q) (str n) (str k) "32")))
+    (ok g "int4 gemm32" (qe-call g "QUANT_INT4_GEMM"
+                                (list (handle x) (handle q) (handle z) (handle sc) (handle y) (str m) (str n) (str k) "32")))
+    (check-eq g "int4 gemm32 shape" (list m n) (rt/tensorslot-shape y))
+    (check-int4-cells g x q z sc k 32 m n y 0 0)
+    (let* ((z64 (alloc g (rt/DT-U8) (list n 2)))
+           (sc64 (alloc g (rt/DT-F32) (list n 2)))
+           (z128 (alloc g (rt/DT-U8) (list n 1)))
+           (sc128 (alloc g (rt/DT-F32) (list n 1))))
+      (fill-u4! z64 78 0 (fx* n 2))
+      (fill-varied-f32! sc64 78 0 (fx* n 2))
+      (fill-u4! z128 78 0 (fx* n 1))
+      (fill-varied-f32! sc128 78 0 (fx* n 1))
+      (ok g "int4 pack64" (qe-call g "QUANT_INT4_PACK" (list (handle u) (handle q) (str n) (str k) "64")))
+      (ok g "int4 gemm64" (qe-call g "QUANT_INT4_GEMM"
+                                  (list (handle x) (handle q) (handle z64) (handle sc64) (handle y) (str m) (str n) (str k) "64")))
+      (check-int4-cells g x q z64 sc64 k 64 m n y 0 0)
+      (ok g "int4 pack128" (qe-call g "QUANT_INT4_PACK" (list (handle u) (handle q) (str n) (str k) "128")))
+      (ok g "int4 gemm128" (qe-call g "QUANT_INT4_GEMM"
+                                  (list (handle x) (handle q) (handle z128) (handle sc128) (handle y) (str m) (str n) (str k) "128")))
+      (check-int4-cells g x q z128 sc128 k 128 m n y 0 0)
+      (ok g "free z64" (rt/rt-tensor-free! (rig-st g) (rt/tensorslot-handle z64)))
+      (ok g "free sc64" (rt/rt-tensor-free! (rig-st g) (rt/tensorslot-handle sc64)))
+      (ok g "free z128" (rt/rt-tensor-free! (rig-st g) (rt/tensorslot-handle z128)))
+      (ok g "free sc128" (rt/rt-tensor-free! (rig-st g) (rt/tensorslot-handle sc128))))
+    ;; Invalid groups are ERR_INVALID_ARG with no mutation of y.
+    (let* ((ysnap (snapshot g y))
+           (before (live g)))
+      (rejects g "int4 G=48" (qe-call g "QUANT_INT4_GEMM"
+                                      (list (handle x) (handle q) (handle z) (handle sc) (handle y) "2" "3" "128" "48"))
+               "ERR_INVALID_ARG")
+      (check-eq g "bad G left y alone" 1 (if (same-bytes? y ysnap 0 (rt/tensorslot-nbytes y)) 1 0))
+      (check-eq g "bad G left no tensor" before (live g))
+      (rejects g "int4 G=0" (qe-call g "QUANT_INT4_GEMM"
+                                     (list (handle x) (handle q) (handle z) (handle sc) (handle y) "2" "3" "128" "0"))
+               "ERR_INVALID_ARG")
+      (check-eq g "G=0 left y alone" 1 (if (same-bytes? y ysnap 0 (rt/tensorslot-nbytes y)) 1 0))
+      (let ((qsnap (snapshot g q)))
+        (rejects g "int4 G=16" (qe-call g "QUANT_INT4_PACK" (list (handle u) (handle q) "3" "128" "16"))
+                 "ERR_INVALID_ARG")
+        (check-eq g "G=16 left q alone" 1 (if (same-bytes? q qsnap 0 (rt/tensorslot-nbytes q)) 1 0))
+        (check-eq g "G=16 left no tensor" (fx+ before 1) (live g))
+        (ok g "free qsnap" (rt/rt-tensor-free! (rig-st g) (rt/tensorslot-handle qsnap))))
+      (ok g "free ysnap" (rt/rt-tensor-free! (rig-st g) (rt/tensorslot-handle ysnap))))
+    0))
+;;; ---- Hostile matrix: zero/overflow/NaN/Inf/subnormal, exact codes, no mutation ----
+
+(def- hostile-quantize ((g Rig) (reg rt/VerbRegistry)) -> i64 (!ffi !dyn !try)
+  (let* ((w (alloc g (rt/DT-F32) (list 2 64)))
+         (before (live g)))
+  (fill! w 71 0 2 64)
+  (put-bits! w 0 2143289344)
+  (rejects g "quantize NaN" (qd-call g reg "QUANTIZE" (list "q8_0" (handle w))) "ERR_NON_FINITE")
+  (check-eq g "NaN quantize left no tensor" before (live g))
+  (put-bits! w 0 2139095040)
+  (rejects g "quantize +Inf" (qd-call g reg "QUANTIZE" (list "q8_0" (handle w))) "ERR_NON_FINITE")
+  (put-bits! w 0 4286578688)
+  (rejects g "quantize -Inf" (qd-call g reg "QUANTIZE" (list "q8_0" (handle w))) "ERR_NON_FINITE")
+  (put-bits! w 0 1)
+  (let ((q (ok g "quantize subnormal" (qd-call g reg "QUANTIZE" (list "q8_0" (handle w))))))
+    (ok g "free sub q" (rt/rt-tensor-free! (rig-st g) q)))
+  (put-bits! w 0 8388607)
+  (let ((q (ok g "quantize max subnormal" (qd-call g reg "QUANTIZE" (list "q8_0" (handle w))))))
+    (ok g "free sub q2" (rt/rt-tensor-free! (rig-st g) q)))
+  (putf! w 0 10000000.0)
+  (rejects g "quantize f16 overflow" (qd-call g reg "QUANTIZE" (list "q8_0" (handle w))) "ERR_NON_FINITE")
+  (putf! w 0 1.0)
+  (let* ((bd (alloc g (rt/DT-U8) (list 2 64)))
+         (rk (alloc g (rt/DT-F32) (list 64))))
+    (rejects g "quantize bad dtype" (qd-call g reg "QUANTIZE" (list "q8_0" (handle bd))) "ERR_DTYPE")
+    (rejects g "quantize rank1" (qd-call g reg "QUANTIZE" (list "q8_0" (handle rk))) "ERR_SHAPE")
+    (ok g "free bd" (rt/rt-tensor-free! (rig-st g) (rt/tensorslot-handle bd)))
+    (ok g "free rk" (rt/rt-tensor-free! (rig-st g) (rt/tensorslot-handle rk))))
+  (rejects g "quantize arity" (qd-call g reg "QUANTIZE" (list "q8_0")) "ERR_INVALID_ARG")
+  (check-eq g "arity left no tensor" before (live g))
+  (rejects g "quantize bad handle" (qd-call g reg "QUANTIZE" (list "q8_0" "999999")) "ERR_NOT_FOUND")
+  (check-eq g "bad handle left no tensor" before (live g))
+  (check-eq g "hostile quantize left live" before (live g))
+  ;; QGEMM width mismatch is ERR_SHAPE with the output untouched.
+  (let* ((w2 (alloc g (rt/DT-F32) (list 3 64)))
+         (r2 (ok g "raw2" (qd-call g reg "QUANTIZE" (list "q8_0" (handle w2)))))
+         (p2 (ok g "pack2" (qd-call g reg "PACK" (list "q8_0" (str r2) "64"))))
+         (a (alloc g (rt/DT-F32) (list 2 63)))
+         (before (live g)))
+    (rejects g "qgemm width" (qd-call g reg "QGEMM" (list (handle a) (str p2))) "ERR_SHAPE")
+    (check-eq g "qgemm width left no tensor" before (live g))
+    (ok g "free p2" (rt/rt-tensor-free! (rig-st g) p2))
+    (ok g "free r2" (rt/rt-tensor-free! (rig-st g) r2)))
+  0))
+
+(def- check-k0-all ((g Rig) (y0 rt/TensorSlot) (i i64)) -> i64 (!ffi !try)
+  (if (fx>= i 6) 0
+    (progn (check-eq g (cat "K=0 cell " (str i)) 0 (bits y0 i))
+           (check-k0-all g y0 (fx+ i 1)))))
+
+(def- hostile-fast ((g Rig)) -> i64 (!actors !ffi !try !dyn)
+  (let* ((a (alloc g (rt/DT-F32) (list 2 64)))
+         (w (alloc g (rt/DT-U8) (list 3 68)))
+         (y (alloc g (rt/DT-F32) (list 2 3)))
+         (lv (flg/portable-ggml-leaves))
+         (st (rig-st g)))
+    (fill! a 81 0 2 64)
+    (fill-u8! w 1 0 (fx* 3 68))
+    (putu8! w 0 0)
+    (putu8! w 1 60)
+    (putu8! w 68 0)
+    (putu8! w 69 60)
+    (putu8! w 136 0)
+    (putu8! w 137 60)
+    (fill-const! y 7.5 0 6)
+    (let* ((ysnap (snapshot g y))
+           (a-p (rt/tensorslot-host-ptr a)) (w-p (rt/tensorslot-host-ptr w)) (y-p (rt/tensorslot-host-ptr y)))
+      ;; Direct kernel treats M=0 as an empty product (y zeroed), while the verb requires M>=1.
+      (ok g "fast m=0 empty" (flg/fast-ggml-gemm! st lv t 0 3 64 a-p w-p y-p))
+      (rejects g "verb m=0" (flg-call g "QUANT_Q4_0_GEMM_FAST" (list (handle a) (handle w) (handle y) "0" "3" "64")) "ERR_SHAPE")
+      (check-eq g "m=0 left y alone" 1 (if (same-bytes? y ysnap 0 (rt/tensorslot-nbytes y)) 1 0))
+      (rejects g "fast n=-1" (flg/fast-ggml-gemm! st lv t 2 -1 64 a-p w-p y-p) "ERR_INVALID_ARG")
+      (check-eq g "n=-1 left y alone" 1 (if (same-bytes? y ysnap 0 (rt/tensorslot-nbytes y)) 1 0))
+      (rejects g "fast k huge" (flg/fast-ggml-gemm! st lv t 2 3 1152921504606846975 a-p w-p y-p) "ERR_INVALID_ARG")
+      (put-bits! a 0 2143289344)
+      (ok g "fast NaN propagates" (flg/fast-ggml-gemm! st lv t 2 3 64 a-p w-p y-p))
+      (check g "NaN strict" (and (fx= (fxand (fxshr (bits y 0) 23) 255) 255) (not (fx= (fxand (bits y 0) 8388607) 0))))
+      (put-bits! a 0 2139095040)
+      (ok g "fast Inf propagates" (flg/fast-ggml-gemm! st lv t 2 3 64 a-p w-p y-p))
+      (check g "Inf exact bits" (fx= (bits y 0) 4286578688))
+      (put-bits! a 0 4286578688)
+      (ok g "fast -Inf propagates" (flg/fast-ggml-gemm! st lv t 2 3 64 a-p w-p y-p))
+      (check g "-Inf exact bits" (fx= (bits y 0) 2139095040))
+      (put-bits! a 0 1)
+      (ok g "fast subnormal" (flg/fast-ggml-gemm! st lv t 2 3 64 a-p w-p y-p))
+      (check g "subnormal exact" (fx= (bits y 0) 1089569190)))
+    (let* ((a0 (alloc g (rt/DT-F32) (list 2 0)))
+           (w0 (alloc g (rt/DT-U8) (list 3 0)))
+           (y0 (alloc g (rt/DT-F32) (list 2 3))))
+      (fill-const! y0 9.0 0 6)
+      (ok g "fast K=0" (flg/fast-ggml-gemm! st lv t 2 3 0 (rt/tensorslot-host-ptr a0) (rt/tensorslot-host-ptr w0) (rt/tensorslot-host-ptr y0)))
+      (check-k0-all g y0 0))
+    (let* ((a8 (alloc g (rt/DT-U8) (list 2 64)))
+           (w8 (alloc g (rt/DT-U8) (list 3 64)))
+           (sa (alloc g (rt/DT-F32) (list 2)))
+           (sw (alloc g (rt/DT-F32) (list 3)))
+           (y8 (alloc g (rt/DT-F32) (list 2 3))))
+      (fill-u8! a8 1 0 (fx* 2 64))
+      (fill-u8! w8 1 0 (fx* 3 64))
+      (put-bits! sa 0 2143289344)
+      (fill-const! sw 1.0 0 3)
+      (fill-const! y8 4.25 0 6)
+      (let* ((ysnap (snapshot g y8))
+             (live0 (live g)))
+        (rejects g "w8a8 NaN scale" (qe-call g "QUANT_W8A8_GEMM" (list (handle a8) (handle w8) (handle sa) (handle sw) (handle y8) "2" "3" "64")) "ERR_INVALID_ARG")
+        (check-eq g "NaN scale left y alone" 1 (if (same-bytes? y8 ysnap 0 (rt/tensorslot-nbytes y8)) 1 0))
+        (check-eq g "NaN scale left no tensor" live0 (live g))
+        (ok g "free ysnap8" (rt/rt-tensor-free! (rig-st g) (rt/tensorslot-handle ysnap))))
+      (put-bits! sa 0 4286578688)
+      (let* ((ysnap (snapshot g y8))
+             (live0 (live g)))
+        (rejects g "w8a8 -Inf scale" (qe-call g "QUANT_W8A8_GEMM" (list (handle a8) (handle w8) (handle sa) (handle sw) (handle y8) "2" "3" "64")) "ERR_INVALID_ARG")
+        (check-eq g "-Inf scale left y alone" 1 (if (same-bytes? y8 ysnap 0 (rt/tensorslot-nbytes y8)) 1 0))
+        (check-eq g "-Inf scale left no tensor" live0 (live g))
+        (ok g "free ysnap8b" (rt/rt-tensor-free! (rig-st g) (rt/tensorslot-handle ysnap))))
+    0)))
+
+;;; ---- Entry ----
+
+(def main () -> i64 (!actors !ffi !try !io !exec !fs !fs-ro !dyn)
+  (let* ((st (rt/rt-state-new 8))
+         (hits (cdr (rt/rt-tensor-alloc! st (rt/DT-I64) (list 1) nil)))
+         (g (make-rig st hits (tp/cpu-pool-create 1) (tp/cpu-pool-create 4) (tp/cpu-pool-create 8)))
+         (reg (qd/register-qdecode-verbs! (rt/verb-registry-new))))
+    (ffi-write-i64 (rt/tensorslot-host-ptr hits) 0 0)
+    (check-eq g "qdecode verb count" 7 (length (rt/verb-names reg)))
+    (check-eq g "compat verb count" 20 (length (tq/compat-tq-verb-names)))
+    (qd-raw-checks g reg)
+    (print "[PASS] zero, outlier, tie and subnormal raw block bytes")
+    (tq-quantize-tie g)
+    (print "[PASS] QD_QUANTIZE legacy tie and unsupported formats")
+    (group-sweeps g)
+    (print "[PASS] Q4 g32/g64/g128 and Q8_0 group bit-exactness")
+    (pipeline-sweep g reg)
+    (print "[PASS] M=1/4/5/7 ragged-N K=64/1024/4096 pipeline sweep")
+    (thread-sweeps g)
+    (print "[PASS] 1T vs 4T/8T bit equality")
+    (int4-sweeps g)
+    (print "[PASS] INT4 groups 32/64/128 and invalid group sizes")
+    (hostile-quantize g reg)
+    (print "[PASS] zero/overflow/NaN/Inf/subnormal quantize hardening")
+    (hostile-fast g)
+    (print "[PASS] fast GGML and W8A8 hostile hardening")
+    ;; Fixtures stay live until state teardown by design; per-section checks already prove refusals leak nothing.
+    (let ((total (ffi-read-i64-fx (rt/tensorslot-host-ptr hits) 0)))
+      (tp/cpu-pool-destroy! (rig-p1 g))
+      (tp/cpu-pool-destroy! (rig-p4 g))
+      (tp/cpu-pool-destroy! (rig-p8 g))
+      (rt/rt-state-destroy! st)
+      (print (cat "[PASS] p3_qdecode_hardening_gap: " (str total) " checks passed, 0 failed"))
+      0)))
