@@ -1,5 +1,5 @@
-;;; Parts of test_vm_leaf_s that its value cases share: reports, build steps, and the audits of am_rt_leaf_s.als, whose
-;;; structs and constants must be those of the C headers.
+;;; Parts of test_vm_leaf_s that its value cases share: reports, build steps, and the audits of am_rt_leaf_s.als.
+;;; The Alien sources own the values and layouts; these pins deliberately mutate the remaining C mirror.
 
 (module helpers.vm_support
   (import sh :as sh)
@@ -90,7 +90,7 @@
                                            "--emit-struct-defs" "--file" bad "--emit-header" h "--out-obj" (cat bad ".o")))))
         (pins root cc triple h (offset-count h)) -1)))
 
-  ;; Each protocol constant, range or admission edit in `ms` must fail AM_VM_PINS compilation.
+  ;; This header parity test stays while C callers remain: each constant, range or admission edit must fail AM_VM_PINS.
   (def- proto-pins-refused ((dir str) (proto str) (cc str) (hdr str) (n i64) (ms (list (pair str str)))) -> bool (!exec !fs)
     (if (null ms) t
       (let ((old (car (car ms))) (new (cdr (car ms))))

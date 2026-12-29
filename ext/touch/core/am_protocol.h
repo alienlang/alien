@@ -324,7 +324,6 @@ typedef enum {
 
 #define AM_MAX_PATCH_OPS        65536U
 #define AM_MAX_EVENTS_PER_BATCH 1024U
-#define AM_MAX_EFFECTS_LIVE     256U
 #define AM_MAX_MEASURE_BATCH    512U
 #define AM_MAX_MEASURE_FRAME    4096U
 #define AM_MAX_FUEL_INSTR       500000LL
@@ -354,7 +353,6 @@ typedef enum {
 #define AM_AMEF_HDR_SIZE        16U
 #define AM_AMMQ_HDR_SIZE        24U
 #define AM_AMMR_HDR_SIZE        24U
-#define AM_AMST_HDR_SIZE        16U
 #define AM_AMBC_HDR_SIZE        48U
 
 /* AMBP flags */
@@ -407,18 +405,6 @@ typedef enum {
     AM_JUSTIFY_AROUND  = 4,
     AM_JUSTIFY_EVENLY  = 5
 } AmJustify;
-
-/* AMST v1 tagged value kinds */
-typedef enum {
-    AMST_TAG_NIL    = 0,
-    AMST_TAG_BOOL   = 1,
-    AMST_TAG_I59    = 2,
-    AMST_TAG_UTF8   = 3,
-    AMST_TAG_LIST   = 4,
-    AMST_TAG_VEC    = 5,
-    AMST_TAG_STRUCT = 6,
-    AMST_TAG_ADT    = 7
-} AmstTag;
 
 /* ========================================================================= */
 /* Normative Property Defaults and Validation Helpers                        */
