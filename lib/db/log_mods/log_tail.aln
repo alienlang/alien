@@ -1,0 +1,120 @@
+;;; lib/db/log_mods/log_tail.aln -- The end of a log that an open cuts off: kept in a file beside it, and said in words
+;;; When no whole commit can be read at the end of a log, an acknowledged one may have been there. So nothing is cut before its
+;;; bytes are safe in a file, and the caller gets a text that says what was cut and where it is.
+;;;
+;;; THE CONTRACT. This module is for the stores of this library. It can't see any of this, so each caller says at its call why it holds:
+;;; 1. The caller took the exclusive lock of its store before it read the log, and holds it until this call has returned.
+;;; 2. fd is the open file through which it read the log. No other thread or process uses it, or writes the log, meanwhile.
+;;; 3. path names that file, and is no link: the copy goes into the folder of path.
+;;; 4. off is the end of the last whole commit that it read, and end the length of the log at that time.
+;;; 5. After an error it only reads: it doesn't write or remove the log, starts no new one, makes no other one current, and shows no
+;;;    more than it has read. After an error of tail-cut it doesn't read the log again either: the cut may be done.
+;;;
+;;; THE FILE of the bytes from off on of the log wal.1.adbw is wal.1.adbw.cut-<off>, or with -2, -3 .. behind that when the name is taken. Its
+;;; first line is "ADBX1 <log> <off> <bytes> <crc32c>" and blanks, with the checksum of the bytes in decimal; blanks, control characters
+;;; and "%" in the name of the log are %20 and so on. The bytes follow, to the end of the file. The line is written last, once the bytes
+;;; and the name of the file are on the disk: a file that begins with a blank is from an open that was killed, and is not whole.
+;;; The file is new each time, with mode 0600 whatever the log has: only the user of this process may read it. A file that is there is
+;;; never read, used, changed or removed here. So an open that is killed in the middle, or whose cut or new log fails after the copy, leaves
+;;; one more each time. There can be 1,000 for one place of a log. Then there is an error, and the caller only reads, until somebody
+;;; removes some.
+;;;
+;;; On macOS and iOS fsync leaves data in the cache of the drive, which may write the cut before the copy. There a synced copy is
+;;; safe when the process or the system ends, not when the power fails. TailPowerSafe is refused unless the system is known to be Linux.
+
+(module db.log_tail
+  (export TailSafety TailUnsynced TailSynced TailPowerSafe tail-keep tail-cut tail-note tail-left-note tail-stuck-note)
+  (import result :as res)
+
+  ;; What the copy has to survive. TailUnsynced: the end of the process, for a log that is never synced. TailSynced: also the end of
+  ;; the system, and a power failure except on macOS and iOS. TailPowerSafe: a power failure for certain, or nothing is done.
+  (data TailSafety (TailUnsynced) (TailSynced) (TailPowerSafe))
+
+  ;; Bind each name to what its step gives, up to the first error, which is the result then.
+  (defmacro steps (bs body)
+    (if (null bs) body `(match ,(car (cdr (car bs))) ((res/Err e#) (res/Err e#)) ((res/Ok ,(car (car bs))) (steps ,(cdr bs) ,body)))))
+
+  ;; Position of the last "/" of path before i, or -1.
+  (def- slash ((path str) (i i64)) -> i64 (cond ((fx< i 0) -1) ((fx= (byte path i) 47) i) (t (slash path (fx- i 1)))))
+  (def- dir-of ((path str)) -> str (let ((i (slash path (fx- (len path) 1)))) (cond ((fx< i 0) ".") ((fx= i 0) "/") (t (sub path 0 i)))))
+  ;; Name of the file path as one word on one line, from byte i on.
+  (def- name-of ((path str)) -> str (word path (fx+ (slash path (fx- (len path) 1)) 1) nil))
+  (def- word ((s str) (i i64) (acc (list str))) -> str
+    (if (fx>= i (len s)) (bytes-concat (reverse acc))
+      (let ((c (byte s i)) (hex "0123456789ABCDEF"))
+        (word s (fx+ i 1)
+          (cons (if (or (fx<= c 32) (fx= c 37) (fx= c 127)) (cat "%" (sub hex (fxshr c 4) (fx+ (fxshr c 4) 1)) (sub hex (fxand c 15) (fx+ (fxand c 15) 1))) (sub s i (fx+ i 1))) acc)))))
+
+  ;; The result rc of a system call, or what failed.
+  (def- done ((what str) (rc i64)) -> (res/Result i64 str) (if (fx< rc 0) (res/Err (cat what ": errno=" (str (fx* rc -1)))) (res/Ok rc)))
+  (def- need ((ok bool) (why str)) -> (res/Result i64 str) (if ok (res/Ok 0) (res/Err why)))
+
+  ;; Copy the bytes off..end of fd to out, from to on, 1 MiB at a time. Their CRC32C continued from crc.
+  (def- copy ((fd i64) (off i64) (end i64) (out i64) (to i64) (crc i64) (name str)) -> (res/Result i64 str) (!fs !fs-ro !try)
+    (if (fx>= off end)
+      (res/Ok crc)
+      (let ((n (if (fx< (fx- end off) 1048576) (fx- end off) 1048576)))
+        (match (res/from-try (xa-try (lambda () -> str (fd-pread fd n off))))
+          ((res/Err _) (res/Err "can't read the end of it"))
+          ((res/Ok s)
+            (cond
+              ((not (fx= (len s) n)) (res/Err "can't read the end of it"))
+              ((fx= (fd-pwrite out s to) n)
+               (copy fd (fx+ off n) end out (fx+ to n) (crc32c-str crc s 0 n) name))
+              (t (res/Err (cat "can't write " name)))))))))
+
+  ;; The first line without its end.
+  (def- line ((path str) (off i64) (end i64) (crc i64)) -> str (cat "ADBX1 " (name-of path) " " (str off) " " (str (fx- end off)) " " (str crc)))
+  (def- blanks ((n i64)) -> str (bytes-from-tvec (u8-vec-make n 32) 0 n))
+
+  ;; Fill the new file out: room for the first line, the bytes, both syncs, the first line, and its sync.
+  (def- fill ((fd i64) (path str) (off i64) (end i64) (out i64) (name str) (sync bool)) -> (res/Result i64 str) (!fs !fs-ro !try)
+    (let* ((k (fx+ 1 (len (line path off end 4294967295)))) (cant (cat "can't write " name)) (unsynced (cat "can't sync " name)))
+      (steps ((_ (need (fx= (fd-pwrite out (cat (blanks (fx- k 1)) "\n") 0) k) cant)) (crc (copy fd off end out k 0 name)) (_ (done unsynced (if sync (fd-fsync out) 0)))
+              (_ (done "can't sync the folder" (if sync (fd-fsync-dir (dir-of path)) 0))) (h (res/Ok (line path off end crc))) (_ (need (fx= (fd-pwrite out h 0) (len h)) cant)))
+        (done unsynced (if sync (fd-fsync out) 0)))))
+
+  ;; The first free name for the copy, with the new file: (path . descriptor), or below 0 why there is none.
+  (def- new-file ((path str) (off i64) (i i64)) -> (pair str i64) !fs
+    (let* ((p (cat path ".cut-" (str off) (if (fx= i 1) "" (cat "-" (str i))))) (fd (fd-open p 78 384)))
+      (if (and (fx= fd -17) (fx< i 1000)) (new-file path off (fx+ i 1)) (cons p fd))))
+
+  ;; True where fsync also empties the cache of the drive. A program can't ask for its system, so this has to see that it is Linux, by
+  ;; /proc/self, and that nothing of macOS or iOS is there. Whenever it can't tell, it is false.
+  (def- fsync-reaches-disk? () -> bool !fs-ro (and (vecp (fd-fstatat -100 "/proc/self" 0)) (absent? "/System/Library") (absent? "/private/var")))
+  (def- absent? ((path str)) -> bool !fs-ro (let ((x (fd-fstatat -100 path 0))) (and (not (vecp x)) (equal x -2))))
+  (def- regular? ((fd i64)) -> bool !fs-ro (let ((x (fd-fstat fd))) (and (vecp x) (fx= (fxand (at x 3) 61440) 32768))))
+
+  ;; Keep the bytes off..end of the log in a new file beside it: its path, or why they are not safe there. The log is not changed. For an
+  ;; open that starts a new log afterwards; one that goes on with this log calls tail-cut.
+  (def tail-keep ((fd i64) (path str) (off i64) (end i64) (safety TailSafety)) -> (res/Result str str) (!fs !fs-ro !try)
+    (steps ((_ (need (regular? fd) "it is no regular file")) (_ (need (and (fx>= off 0) (fx> end off)) "this is no place in it")) (_ (need (match safety (TailPowerSafe (fsync-reaches-disk?)) (_ t)) "this system can't make them safe from a power failure, or can't be recognized")))
+      (let* ((new (new-file path off 1)) (p (car new)) (out (cdr new)))
+        (if (fx< out 0) (if (fx= out -17) (res/Err "there are 1000 copies for this place, remove old ones") (steps ((_ (done (cat "can't create " (name-of p)) out))) (res/Ok p)))
+          ;; The last look at the length comes after everything that takes time: a longer log has bytes that the copy lacks.
+          (let* ((r (fill fd path off end out (name-of p) (match safety (TailUnsynced nil) (_ t)))) (_c (fd-close out)))
+            (match (steps ((_ r)) (same-length fd end)) ((res/Ok _) (res/Ok p)) ((res/Err e) (let ((_u (xa-try (lambda () (sys-unlink p))))) (res/Err e)))))))))
+  (def- same-length ((fd i64) (end i64)) -> (res/Result i64 str) !fs-ro (let ((n (fd-size fd))) (need (fx= n end) (cat "it has " (str n) " bytes now, not " (str end)))))
+
+  ;; Keep the bytes off..end of the log, then cut it at off and sync it. fd is open for writing too. Ok: that is done, with the text for the
+  ;; caller of the open. Err: the open may only read, and refuses writes with this text. It says that nothing was cut, or that the cut is
+  ;; uncertain, and where the bytes are.
+  (def tail-cut ((fd i64) (path str) (off i64) (end i64) (safety TailSafety)) -> (res/Result str str) (!fs !fs-ro !try)
+    (match (match safety (TailUnsynced (res/Err "a cut has to be synced")) (_ (tail-keep fd path off end safety)))
+      ((res/Err e) (res/Err (tail-stuck-note path off end e)))
+      ((res/Ok kept)
+       (let* ((rc (fd-ftruncate fd off)) (whole (and (fx< rc 0) (fx= (fd-size fd) end))))
+         (match (steps ((_ (done "can't cut" rc))) (done "can't sync" (fd-fsync fd)))
+           ((res/Ok _) (res/Ok (tail-note path off end kept)))
+           ((res/Err e) (res/Err (cat (if whole "did not cut " "may have cut ") (place path off end) ": " e ". " (SEEN) ". The bytes are in " (name-of kept)))))))))
+
+  ;; What the caller of an open is told: the bytes off..end of log were cut and are in the file kept.
+  (def tail-note ((log str) (off i64) (end i64) (kept str)) -> str
+    (cat "cut " (place log off end) ". " (SEEN) ". The bytes are in " (name-of kept)))
+  ;; The same when an open leaves them out and changes no file.
+  (def tail-left-note ((log str) (off i64) (end i64)) -> str (cat "left out " (place log off end) ". " (SEEN) ". The file is unchanged"))
+  ;; The same when they could not be kept, for the reason why, so that they are not cut and nothing can be written.
+  (def tail-stuck-note ((log str) (off i64) (end i64) (why str)) -> str
+    (cat "could not keep, and so did not cut, " (place log off end) ": " why ". " (SEEN)))
+  (def- place ((log str) (off i64) (end i64)) -> str (cat (if (fx> off end) "nothing" (cat (str (fx- end off)) " bytes")) " at " (str off) " of " (name-of log)))
+  (def- SEEN () -> str "No whole commit could be read at that place, so an acknowledged one may be missing"))

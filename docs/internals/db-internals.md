@@ -8,20 +8,20 @@ This appendix covers the module inventory, Lean 4 and ChaosDisk verification, an
 
 ## 2. Module Map
 
-The main AlienDB library under `lib/db/` has **64 modules** (50 at the top level, 14 in `embed_mods/` and `acr_mods/` topic folders) and two distributed helpers, [`protocol_guard`](../../lib/db/dist_mods/protocol_guard.aln) and [`shard_move`](../../lib/db/dist_mods/shard_move.aln) (`42,137 LOC` in total; the largest files are `acr_dist_alnr_node.aln` at `2,000 LOC` and `vector.aln` at `1,858 LOC`, both within the `2,000 LOC` cap), split cleanly between a pure `--caps none --strict-types` core and thin host/ACR shells.
+The main AlienDB library under `lib/db/` has **65 modules** (50 at the top level, 15 in the topic folders `embed_mods/`, `acr_mods/` and `log_mods/`) and two distributed helpers, [`protocol_guard`](../../lib/db/dist_mods/protocol_guard.aln) and [`shard_move`](../../lib/db/dist_mods/shard_move.aln) (`43,755 LOC` in total; the largest files are `acr_dist_alnr_node.aln` at `2,000 LOC` and `vector.aln` at `1,858 LOC`, both within the `2,000 LOC` cap), split cleanly between a pure `--caps none --strict-types` core and thin host/ACR shells.
 
-- **Strict build and format gate:** targets all 64 modules with `--strict-types -O2` and `alien-fmt --check`. The distributed helpers are built as imported dependencies:
+- **Strict build and format gate:** targets all 65 modules with `--strict-types -O2` and `alien-fmt --check`. The distributed helpers are built as imported dependencies:
   - ACR modules build with `--acr` (with `acr_dist_alnr`, `acr_dist_aql_alnr`, `acr_dist_aql_join`, and `acr_dist_stream` built as `--acr` ELFs for `!exec`).
   - C-ABI and Wasm `--lib` modules (`embed_c`, `embed_reactive`, `embed_wasm`, `embed_lite_wasm`, `embed_lite_c`) build as stock `--strict-types -O2 --lib` objects and as `--acr -O2 --lib` objects (`embed_reactive_core` and `embed_lite_core` are export-free cores for `--acr` and `--out-elf` programs).
 - **Unified architecture:** the distributed stack runs over the multi-process TCP / mTLS `ALNR` engine (`acr_dist_alnr*`, `acr_raft_tcp`, `acr_dist_aql_{alnr,push,join}`, `acr_dist_stream`, `acr_mtls`), graph workloads use pure `graph` / `graph_sql`, release Wasm stripping uses native `--wasm-strip`, and the `ChaosDisk` simulator lives in `tests/db/fixtures/chaos_disk.aln`.
 
 ### Pay-For-What-You-Use Core vs Opt-In Modules
 
-AlienDB splits its 64 modules into two strict profiles so nothing outside the core is linked unless your program imports it:
+AlienDB splits its 65 modules into two strict profiles so nothing outside the core is linked unless your program imports it:
 
-- **Core / lite** (27 modules, 17,732 LOC)
+- **Core / lite** (28 modules, 18,026 LOC)
   - **Engine & AQL:** `types`, `btree`, `cidx`, `store`, `dense`, `dsl`, `ssi`, `aql`, `aql_opt`
-  - **Storage & pager:** `wal`, `wal_fast`, `storage`, `pager`, `pager_wb`, `pager_gap`, `pager_inline`, `pager_mmap`, `pager_schema`, `pitr`
+  - **Storage & pager:** `wal`, `wal_fast`, `log_tail`, `storage`, `pager`, `pager_wb`, `pager_gap`, `pager_inline`, `pager_mmap`, `pager_schema`, `pitr`
   - **Embedding & network:** `embed_c`, `embed_reactive`, `embed_reactive_core`, `embed_wasm_accounts`, `embed_lite_core`, `embed_lite_wasm`, `embed_lite_c`, `acr_alnr_srv`
   - **Use it for:** Typed tables, MVCC, SI and SSI, composite indexes, AQL with the cost-based optimizer, WALs, the larger-than-RAM pager, PITR, lite embedding, and the `ALNR` v1 server
 - **Opt-in** (37 modules, plus two distributed helpers)
@@ -29,7 +29,7 @@ AlienDB splits its 64 modules into two strict profiles so nothing outside the co
   - **Multimodal & SQL export:** `aql_multi`, `branch`, `sql_render`, `graph`, `graph_sql`, `vector`, `vector_quant`, `vector_1m`, `vector_1m_io`, `fts`, `fts_codec`, `jsonb`, `jsonb_gin`, `ai_memory`, `pitr_multi`, `pager_schema_jsonb`
   - **Cluster (11 ACR modules):** `acr_raft_tcp`, `acr_mtls`, `acr_dist_alnr_node`, `acr_dist_alnr_side`, `acr_dist_alnr`, `acr_dist_aql_push`, `acr_dist_aql_alnr`, `acr_dist_aql_join`, `acr_dist_stream`, `acr_alnr_client`, `vector_acr`
   - **Use it for:** Multimodal search, JSONB, graph, branching, SQL export, online vacuum, encrypted backups, agent memory, single/multi-shard HTAP, full-featured Wasm, and multi-process `ALNR` clusters with distributed AQL, joins, and change streams
-- **Import-graph gate:** `tests/db/w12_lite_import_gate_test.aln` computes each core module's transitive closure and fails on any disallowed import (currently **27/27** core modules with `0` violations, modeled in Lean section 33), and builds/runs both lite profiles on Node, Bun, and C11 (`[SKIP]` when absent).
+- **Import-graph gate:** `tests/db/w12_lite_import_gate_test.aln` computes each core module's transitive closure and fails on any disallowed import (currently **28/28** core modules with `0` violations, modeled in Lean section 33), and builds/runs both lite profiles on Node, Bun, and C11 (`[SKIP]` when absent).
 - **Measured profile footprints** (`gzip -9 -n`, [`results_lite_sizes_w12.json`](../../bench/db/results/results_lite_sizes_w12.json), via `bench/db/bench_lite_sizes_w12.aln`):
   - **`wasm32` (`--wasm-strip --wasm-compact --wasm-no-eh --wasm-min-pages 16`):** `embed_lite_wasm` **32.6 KiB** (`33,387 B` gzip / `84,732 B` raw, `16`-page `1.0 MiB` startup), **60.38%** smaller than `embed_wasm` (`82.3 KiB` gz / `219,118 B` raw) and **10.08x** smaller than `sql.js` (`328.5 KiB`).
   - **Standalone ELF:** `aql` core **319.2 KiB** vs `aql_multi` `588.3 KiB` on x86-64 (**45.74%** smaller) and **253.1 KiB** vs `459.4 KiB` on AArch64 Linux (**44.90%** smaller).
@@ -47,6 +47,12 @@ AlienDB splits its 64 modules into two strict profiles so nothing outside the co
 - **`lib/db/wal.aln`** (`Pure codec + fd writer`)
   - 64B `ADBM v1` manifest, `ADBC v1` checkpoint, 36B `ADBW v1` WAL header, 32B header-CRC32C `ADBF` frames (both `WAL-F-SINGLE-OP` compact atomic frames and multi-op `BEGIN`/`OP`/`COMMIT` frames).
   - Strict replay FSM (`wal-replay`), offline prefix recovery (`wal-salvage`), 3-tier positional `WalWriter` (`WalSyncUnbuffered`, opt-in 32 KiB `WalSyncBuffered`, `WalSyncAlways`) with generation-tagged fencing, and the `WalDb` handle (`wal-db-*`).
+- **[`db.log_tail`](../../lib/db/log_mods/log_tail.aln)** (`!fs !fs-ro !try`)
+  - Keeps the bytes that an open cuts off a log in a synced file beside it (`<log>.cut-<offset>`), cuts only after that, and builds the text for the caller. It knows nothing of the format of a log, so any open of a log can use it. No open calls it yet.
+  - The first line of the file is `ADBX1 <log> <offset> <bytes> <crc32c>`, filled up with blanks; the bytes follow. That line is written last, when the bytes and the name of the file are on the disk. A file that begins with a blank is from an open that was killed, and is not whole.
+  - Each call writes a new file with mode 0600 under the next free name. Nothing here reads, uses or removes a file that is there. After 1,000 of them for one place the open only reads, until somebody removes some.
+  - It is for the stores of this library: the header of the module lists what a caller has to hold, first of all the exclusive lock of its store from before it read the log.
+  - On macOS and iOS `fsync` leaves data in the cache of the drive. There a copy that the caller asked for with `TailSynced` is safe when the process or the system ends, not when the power fails, and `TailPowerSafe` is refused.
 - **[`db.wal_fast`](../../lib/db/wal_fast.aln)** (`!fs !fs-ro !try`)
   - Opt-in fixed-width integer KV WAL, not a replacement for relational `WalDb`. One writer owns a preallocated affine buffer combining reusable frame scratch with a dense index. Its file format is separate from the relational WAL.
 - **`tests/db/fixtures/chaos_disk.aln`** (test fixture, `Pure (--caps none)`)
@@ -234,7 +240,7 @@ AlienDB splits its 64 modules into two strict profiles so nothing outside the co
   - **Artifacts**: `tests/db/fuzz_db_test.aln`, `tests/db/storage/fuzz_storage_wire_test.aln`
   - **Scope & Guarantee**: **3,150+ seeded fuzz cases** testing packed B+Tree bulk delete/reinsert, 500 corrupt mutations + every-offset truncation across Manifest/Ckpt/WAL codecs (`xa-try` 0 traps), multi-table SI schedules, and SQL rendering quoting.
   - Also verifies AQL SIMD/index/scalar aggregate parity, 256-slot `fd-mmap-*` ABA exhaustion, and 1..128-entry `io_uring` batch boundaries under `--gc-size 65536`.
-- **Durability & Security Hardening Invariants (covered by `make test-db`, which selects `68` suites):**
+- **Durability & Security Hardening Invariants (covered by `make test-db`, which selects `75` suites):**
   - **Pager & `pager_schema`:** `sync=0` WAL `fdatasync` barrier before checkpoint publication, single-`pwrite` WAL block writes, per-file vacuum generation word to fence stale readers across online compaction, and `O_CREAT|O_EXCL|O_NOFOLLOW` temp staging for `schema.aps.tmp`.
   - **WAL & `wal_fast`:** 32 KiB batched checkpoint writes in `wal_fast`, streaming chunked WAL replay to bound recovery memory, and sticky `last-ckpt-err` latching so failed checkpoints never silently advance.
   - **Distributed 2PC & Raft:** 2PC payload digest verification and durable primary epoch fencing across `acr_dist_alnr*`, plus Raft torn-tail atomic truncation and corrupt-metadata fail-closed startup in `acr_raft_tcp`. See the [known problems](../db.md#known-problems-acknowledged-writes-can-be-lost).
@@ -276,7 +282,7 @@ All comparisons use identical datasets, schemas, and strictly asserted bit-exact
 **`PROOFS & RELIABILITY`**
 
 - **Machine-checked proofs:** `434` public proofs (`356` model + `68` extracted-code across `11` modules + `10` `--verify`, `0 sorry`)
-- **Strict build gate:** checks the 64 `lib/db` modules under `--strict-types -O2`. The default `make test-db` target selects `68` suites.
+- **Strict build gate:** checks the 65 `lib/db` modules under `--strict-types -O2`. The default `make test-db` target selects `75` suites.
 - **Chaos testing:** `12,100+` chaos-swarm trials (`0` lingering processes)
 
 </blockquote>
