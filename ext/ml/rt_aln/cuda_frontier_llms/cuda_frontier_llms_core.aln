@@ -185,6 +185,12 @@
   (def- sign-width ((s str) (i i64)) -> i64
     (if (and (fx< i (len s)) (or (fx= (byte s i) 43) (fx= (byte s i) 45))) 1 0))
 
+  ;; Count of leading C isspace bytes at i (space, tab, newline, vertical tab, form feed, carriage return).
+  (def- ws-width ((s str) (i i64)) -> i64
+    (if (and (fx< i (len s)) (or (fx= (byte s i) 32) (and (fx>= (byte s i) 9) (fx<= (byte s i) 13))))
+      (ws-width s (fx+ i 1))
+      i))
+
   ;; A decimal token as digits * 10^ex. digits starts with a nonzero digit, and is empty for a zero.
   (struct FlDec (neg bool) (digits str) (ex i64))
 
@@ -226,13 +232,16 @@
                 (lead (fx+ (fx- point first) (if (fx< first point) 0 1))))
            (if (null e)
              nil
-             (make-fldec (and (fx> start 0) (fx= (byte s 0) 45)) (strbuf-to-str sb)
+             (make-fldec (and (fx> start 0) (fx= (byte s (fx- start 1)) 45)) (strbuf-to-str sb)
                          (if (fx< first 0) 0 (fx- (fx+ e lead) kept)))))))))
 
-  ;; Reads a decimal C float in linear time, or gives nil when any byte is left over. Names such as inf and nan and
-  ;; hexadecimal floats are refused.
+  ;; Reads a decimal C float in linear time, or gives nil when a byte after the number is left over. Leading C isspace
+  ;; bytes are skipped as strtod skips them, but a trailing byte is refused. Names such as inf and nan and hexadecimal
+  ;; floats are refused; that is the documented refusal-more difference from the C helpers below.
   (def- parse-dec ((s str)) -> (? FlDec)
-    (let ((i (sign-width s 0))) (mantissa-go s i i -1 -1 0 (strbuf-new 32))))
+    (let* ((w (ws-width s 0))
+           (i (fx+ w (sign-width s w))))
+      (mantissa-go s i i -1 -1 0 (strbuf-new 32))))
 
   ;; True for a finite f64.
   (def- finite-p ((x f64)) -> bool (u64< (u64-and (f64->bits x) 9223372036854775807) 9218868437227405312))
@@ -389,11 +398,17 @@
          (or (fx< align 17) (>= (tensorslot-nbytes s) (* (tensorslot-numel s) (dtype-size dt))))))
 
   ;; Checks rows of (position dtype elements). A row with a fourth item is for an optional slot, which may be absent.
+  ;; A row that is not 3 or 4 items long is a failed check and never a crash; the fourth item is never ignored.
   (def fits-all ((ss (list any)) (align i64) (rows (list (list any)))) -> bool
     (or (null rows)
-        (let* ((r (car rows)) (s (nth (nth 0 r) ss)))
-          (and (or (and (null s) (not (null (cdr (cdr (cdr r)))))) (fits s (nth 1 r) (nth 2 r) align))
-               (fits-all ss align (cdr rows))))))
+        (let* ((r (car rows)) (n (length r)))
+          (if (or (= n 3) (= n 4))
+            (if (or (< (nth 0 r) 0) (>= (nth 0 r) (length ss)))
+              nil
+              (let ((s (nth (nth 0 r) ss)))
+                (and (or (and (null s) (= n 4)) (fits s (nth 1 r) (nth 2 r) align))
+                     (fits-all ss align (cdr rows)))))
+            nil))))
 
   ;; True when two slots share device bytes.
   (def overlaps ((a any) (b any)) -> bool
@@ -623,12 +638,15 @@
 
   ;; ---- Launches and temporaries ----
 
-  ;; Launches a kernel of a loaded module with a block of (bx by bz). Every extent must be a positive C int.
+  ;; Launches a kernel of a loaded module with a block of (bx by bz). Every extent must be in CUDA hardware limits.
+  ;; These are defensive safety guards ahead of rt_l3_launch and rt_ds_launch, which pass extents straight to
+  ;; cuLaunchKernel, and rt_mla_launch, which checks the grid only; Alien refuses an out-of-range launch here as
+  ;; ERR_INTERNAL instead of letting cuLaunchKernel fail.
   (def (launch-in !e) ((drv (FlDrv !e)) (s FlSession) (m FlMod) (name str) (grid (list int)) (block (list int))
                        (smem i64)
                        (args (list any))) -> (pair sym any) !e
     (let ((f (map-get-or (flmod-fns m) name 0)))
-      (if (or (<= f 0) (not (extents-ok grid)) (not (extents-ok block)))
+      (if (or (<= f 0) (not (grid-ok grid)) (not (block-ok block)))
         (err "ERR_INTERNAL" (cat name ": no function handle, or a launch extent is out of range"))
         (let ((rc (cu drv 'cu-launch
                       (list f (nth 0 grid) (nth 1 grid) (nth 2 grid) (nth 0 block) (nth 1 block) (nth 2 block) smem
@@ -637,9 +655,21 @@
             (progn (op drv 'launches++! nil) (ok ""))
             (err-now drv "ERR_CUDA" (cat name " launch failed: " (str rc))))))))
 
-  ;; True when every extent is in 1..2^31-1.
-  (def- extents-ok ((xs (list int))) -> bool
-    (or (null xs) (and (>= (car xs) 1) (<= (car xs) 2147483647) (extents-ok (cdr xs)))))
+  ;; True when a three-extent grid is in range: gx up to 2^31 - 1, gy and gz up to 65535, as CUDA requires. A list
+  ;; that is not exactly 3 long is out of range and never a crash; a fourth item is never ignored.
+  (def- grid-ok ((xs (list int))) -> bool
+    (if (= (length xs) 3)
+      (and (>= (nth 0 xs) 1) (<= (nth 0 xs) 2147483647) (>= (nth 1 xs) 1) (<= (nth 1 xs) 65535) (>= (nth 2 xs) 1)
+           (<= (nth 2 xs) 65535))
+      nil))
+
+  ;; True when a three-extent block is in range: bx and by up to 1024, bz up to 64, with at most 1024 threads in
+  ;; total, as CUDA requires. A list that is not exactly 3 long is out of range and never a crash.
+  (def- block-ok ((xs (list int))) -> bool
+    (if (= (length xs) 3)
+      (and (>= (nth 0 xs) 1) (<= (nth 0 xs) 1024) (>= (nth 1 xs) 1) (<= (nth 1 xs) 1024) (>= (nth 2 xs) 1)
+           (<= (nth 2 xs) 64) (<= (* (* (nth 0 xs) (nth 1 xs)) (nth 2 xs)) 1024))
+      nil))
 
   ;; Launches a kernel of a module by key, with one row of threads and no dynamic shared memory.
   (def (launch !e) ((drv (FlDrv !e)) (s FlSession) (key str) (name str) (gx int) (gy int) (bx i64) (args (list any)))
