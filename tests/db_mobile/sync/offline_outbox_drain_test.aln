@@ -1,8 +1,10 @@
 ;;; Full-log drain, restart and checkpoint regressions, discovered by run_db_mobile_tests.aln on native and Wasm.
 ;;; Separate from the other outbox suites so its 16 MiB generations get their own wasm32 heap.
 (import db_mobile.log :as adml)
+(import db_mobile.registers :as reg)
 (import offline_outbox :as mo)
 (import offline_outbox_fixtures :as f)
+(import result :as res)
 ;; A live operation with a fixed-width ID derived from its index.
 (def- enq ((st f/St) (i i64) (p str)) -> f/St (f/enq st (str (fx+ 1000 i)) "k" "g" 1 p))
 ;; Few large operations get one checkpoint frame each, leaving FIFO slots free for byte rejection.
@@ -35,5 +37,106 @@
 ;; User writes stop at the reserve; acknowledgements, watermarks and checkpoints still drain a full log.
 ;; Build a fresh fixture per check so the 16 MiB WAL is never held live across all three checks on Wasm32.
 (def- reserve () -> bool (and (reserve-refuses (live-full)) (reserve-acks (live-full)) (reserve-compacts (live-full))))
+;; Exact error text so a changed code fails instead of passing as a refusal.
+(def- err-is ((e mo/MoErr) (want str)) -> bool (equal (mo/mo-err-msg e) want))
+;; Exact refusal for an init result.
+(def- init-is ((want str) (r (res/Result f/St mo/MoErr))) -> bool
+  (match r ((res/Ok _) nil) ((res/Err e) (err-is e want))))
+;; Exact refusal for a remote LWW result.
+(def- merge-is ((want str) (r (res/Result (pair f/St bool) mo/MoErr))) -> bool
+  (match r ((res/Ok _) nil) ((res/Err e) (err-is e want))))
+;; Exact refusal for a recovery result.
+(def- recover-is ((want str) (r (res/Result f/St mo/MoErr))) -> bool
+  (match r ((res/Ok _) nil) ((res/Err e) (err-is e want))))
+;; Exact corruption text for recovering one WAL image.
+(def- corrupt-is ((wal str) (want str)) -> bool
+  (match (mo/mo-recover-from-wal "d" 1 "ADML0001" wal)
+    ((res/Ok _) nil) ((res/Err e) (err-is e want))))
+;; Version with a custom replica at a fixed clock.
+(def- ver ((ms i64) (rep i64)) -> reg/RegVer
+  (reg/make-regver (f/ok (reg/hlc-pack (reg/make-hlc ms 0))) rep))
+;; Seal cardinalities: each damaged field pairs with the exact valid control.
+(def- card () -> bool
+  (let* ((fw (f/wal (f/fresh)))
+         (ctr "{\"t\":\"ctr\",\"k\":\"k\",\"v\":5}")
+         (pre (cat ctr "\n"))
+         (good (cat pre "{\"t\":\"seal\",\"lh\":0,\"s\":1,"
+               "\"q\":0,\"m\":0,\"a\":0,\"p\":0,\"l\":0,\"c\":1}"))
+         (ba (cat pre "{\"t\":\"seal\",\"lh\":0,\"s\":1,"
+             "\"q\":0,\"m\":0,\"a\":-1,\"p\":0,\"l\":0,\"c\":1}"))
+         (bp (cat pre "{\"t\":\"seal\",\"lh\":0,\"s\":1,"
+             "\"q\":0,\"m\":0,\"a\":0,\"p\":-1,\"l\":0,\"c\":1}"))
+         (bl (cat pre "{\"t\":\"seal\",\"lh\":0,\"s\":1,"
+             "\"q\":0,\"m\":0,\"a\":0,\"p\":0,\"l\":-1,\"c\":1}"))
+         (bc (cat pre "{\"t\":\"seal\",\"lh\":0,\"s\":1,"
+             "\"q\":0,\"m\":0,\"a\":0,\"p\":0,\"l\":0,\"c\":2}"))
+         (blh (cat pre "{\"t\":\"seal\",\"lh\":-1,\"s\":1,"
+             "\"q\":0,\"m\":0,\"a\":0,\"p\":0,\"l\":0,\"c\":1}")))
+    (and (f/ok? (mo/mo-recover-from-wal "d" 1 "ADML0001"
+             (cat fw (f/ok (adml/adml-frame-encode "ADML0001" 5 1 good)))))
+         (corrupt-is (cat fw (f/ok (adml/adml-frame-encode "ADML0001" 5 1 ba)))
+           "offline-outbox: corrupt frame: inconsistent checkpoint")
+         (corrupt-is (cat fw (f/ok (adml/adml-frame-encode "ADML0001" 5 1 bp)))
+           "offline-outbox: corrupt frame: inconsistent checkpoint")
+         (corrupt-is (cat fw (f/ok (adml/adml-frame-encode "ADML0001" 5 1 bl)))
+           "offline-outbox: corrupt frame: inconsistent checkpoint")
+         (corrupt-is (cat fw (f/ok (adml/adml-frame-encode "ADML0001" 5 1 bc)))
+           "offline-outbox: corrupt frame: inconsistent checkpoint")
+         (corrupt-is (cat fw (f/ok (adml/adml-frame-encode "ADML0001" 5 1 blh)))
+           "offline-outbox: corrupt frame: invalid checkpoint clock"))))
+;; Seen validation: an empty id pairs with a valid seen control.
+(def- seen () -> bool
+  (let* ((fw (f/wal (f/fresh)))
+         (good (cat "{\"t\":\"seen\",\"id\":\"one\"}\n"
+               "{\"t\":\"seal\",\"lh\":0,\"s\":1,\"q\":0,\"m\":0,"
+               "\"a\":1,\"p\":0,\"l\":0,\"c\":0}"))
+         (bad (cat "{\"t\":\"seen\",\"id\":\"\"}\n"
+              "{\"t\":\"seal\",\"lh\":0,\"s\":1,\"q\":0,\"m\":0,"
+              "\"a\":1,\"p\":0,\"l\":0,\"c\":0}")))
+    (and (f/ok? (mo/mo-recover-from-wal "d" 1 "ADML0001"
+             (cat fw (f/ok (adml/adml-frame-encode "ADML0001" 5 1 good)))))
+         (corrupt-is (cat fw (f/ok (adml/adml-frame-encode "ADML0001" 5 1 bad)))
+           "offline-outbox: corrupt frame: invalid retry history"))))
+;; Init replica: negative pairs with valid 1 and 2.
+(def- replica () -> bool
+  (and (f/ok? (mo/mo-init "d" 1 "ADML0001"))
+       (f/ok? (mo/mo-init "d" 2 "ADML0001"))
+       (init-is "offline-outbox: bad arg: replica-id must be positive"
+         (mo/mo-init "d" -1 "ADML0001"))))
+;; Remote replica: negative pairs with replica 1 control.
+(def- remote () -> bool
+  (let ((st (f/fresh)))
+    (and (f/ok? (mo/mo-merge-remote-lww st "k" (ver 1 1) "v" 1 1))
+         (merge-is "offline-outbox: bad arg: invalid remote register"
+                   (mo/mo-merge-remote-lww st "k" (ver 1 -1) "v" 1 1)))))
+;; Recovery frontier: negative pairs with 1 control.
+(def- frontier () -> bool
+  (let ((fw (f/wal (f/fresh))))
+    (and (f/ok? (mo/mo-recover-from-wal-at "d" 1 "ADML0001" fw 0 1))
+         (recover-is "offline-outbox: bad arg: invalid recovery frontier"
+                     (mo/mo-recover-from-wal-at "d" 1 "ADML0001" fw 0 -1)))))
+;; Replayed ack: a pending id must leave the queue under replay.
+(def- replay () -> bool
+  (let* ((st (f/push (f/fresh) "one"))
+         (r (f/ok (mo/mo-apply-push-ack st nil (list "one") 1))))
+    (and (fx= (mo/mo-pending-count r) 0)
+         (mo/mo-is-acked? r "one")
+         (not (mo/mo-has-pending? r "one")))))
+;; The log holds one frame with this opcode and payload.
+(def- frame-is ((st f/St) (op i64) (want str)) -> bool
+  (let* ((raw (f/wal st))
+         (fs (adml/scan-frames (f/ok (adml/adml-scan raw 1 "ADML0001" 1 0 1 -1 nil 2)))))
+    (and (fx= (len fs) 1) (fx= (adml/frame-opcode (car fs)) op)
+         (equal (adml/adml-frame-payload raw (car fs)) want))))
+;; Remote max opcode and tag pair with local max control. Both logs replay.
+(def- max-tag () -> bool
+  (let* ((loc (f/bump (f/fresh) "k" 5))
+         (rem (car (f/ok (mo/mo-merge-remote-max (f/fresh) "k" 5)))))
+    (and (frame-is loc (adml/ADML-OP-WRITE) "{\"t\":\"max\",\"k\":\"k\",\"v\":5}")
+         (frame-is rem (adml/ADML-OP-SYNC-MERGE) "{\"t\":\"mmax\",\"k\":\"k\",\"v\":5}")
+         (fx= (mo/mo-get-max (f/again loc) "k" 0) 5)
+         (fx= (mo/mo-get-max (f/again rem) "k" 0) 5))))
 ;; The runner checks the printed result, not just the process exit code.
-(def main () -> i64 (if (reserve) 0 1))
+(def main () -> i64
+  (if (and (reserve) (card) (seen) (replica) (remote) (frontier)
+           (replay) (max-tag)) 0 1))
