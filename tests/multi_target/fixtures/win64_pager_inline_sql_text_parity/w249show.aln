@@ -1,0 +1,28 @@
+;;; Printed-case helpers for the pager-inline and sql-text parity fixtures.
+;;; Every LABEL line carries the library-computed value; a wrong case prints WRONG and the program still finishes.
+(module w249show
+  (import str :as s)
+  (export check hex sum flip cut octets flag finish)
+  ;; One case: computed text beside its name when it equals the independent answer, else a line starting with WRONG.
+  (def check ((name str) (got str) (want str)) -> str
+    (if (equal got want) (cat name "=" got "\n") (cat "WRONG " name ": got " got ", want " want "\n")))
+  ;; Lowercase hex of bytes, or empty, which is how several functions refuse their input.
+  (def hex ((b str)) -> str (if (equal b "") "empty" (s/bytes-to-hex b)))
+  ;; Print length and hash (not hex) of bytes too long to print verbatim.
+  (def sum ((b str)) -> str (cat (str (len b)) ":" (hex (sha256 b))))
+  ;; b with the lowest bit of byte i changed, for single-byte corruption negatives.
+  (def flip ((b str) (i i64)) -> str (cat (sub b 0 i) (bytes-byte (fxxor (byte b i) 1)) (sub b (fx+ i 1) (len b))))
+  ;; b without its last n bytes.
+  (def cut ((b str) (n i64)) -> str (sub b 0 (fx- (len b) n)))
+  ;; Copy bytes i and later into a byte vector.
+  (def- octets-from ((b str) (i i64) (out !u8-vec)) -> !u8-vec
+    (if (fx>= i (len b)) out (octets-from b (fx+ i 1) (u8-vec-set out i (byte b i)))))
+  ;; Byte vector of a string.
+  (def octets ((b str)) -> !u8-vec (octets-from b 0 (u8-vec-make (len b) 0)))
+  ;; Text of a verdict.
+  (def flag ((b bool)) -> str (if b "yes" "no"))
+  ;; Print every case and the completion marker; exit 1 when any case is wrong.
+  (def finish ((cases str)) -> i64 (!io !exec)
+    (progn (write-stdout cases)
+      (if (fx>= (string-find (cat "\n" cases) "\nWRONG " 0) 0) (progn (print-err "a case is wrong") 1)
+        (progn (write-stdout "complete\n") 0)))))
