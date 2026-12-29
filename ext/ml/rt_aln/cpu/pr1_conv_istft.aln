@@ -45,10 +45,13 @@
 ;;; bottom-right causal, which means query i sees
 ;;; clamp(i + 1 + Sk - Sq, 0, Sk) keys.
 ;;;
-;;; Convolution cost follows the taps that land on real input. Each output
-;;; position first clamps its tap interval to the active range, and a
-;;; transposed axis also solves the stride congruence, so a huge kernel over
-;;; one sample does not turn into a kernel-squared scan. One scan of each
+;;; Convolution cost follows the taps that land on real input. A sparse or
+;;; strided output position first clamps its tap interval to the active
+;;; range, a transposed axis also solves the stride congruence, and a
+;;; sparse 2D row fills the columns outside its live span in bulk, so a
+;;; huge kernel over one sample does not turn into a kernel-squared scan.
+;;; The plain dense transposed plane needs no interval at all, because
+;;; every one of its outputs lands a tap on each axis. One scan of each
 ;;; output channel's weights keeps the other half of that contract: a padded
 ;;; tap is 0.0 * w in C, so a non-finite weight anywhere outside the active
 ;;; rectangle still makes the element NaN. An empty output returns before
@@ -74,9 +77,13 @@
 ;;; or cache tiling like C. A dense tap walk visits the full kernel like C
 ;;; (padded taps as 0.0 * w), and the planner only selects dense when live
 ;;; work is within a factor of the full work, so dense cost still follows
-;;; live work up to that factor. Values and error codes are bit-exact for
-;;; convolutions, padding, and RoPE; NaN sign and payload may be quietened
-;;; to a canonical QNaN by the hardware and differ from C, so only NaN-ness
+;;; live work up to that factor. The scalar constant stays small because a
+;;; transposed channel solves its weight base and bias once, then its input
+;;; and output bases once per batch. A plain tap walk therefore divides
+;;; nothing at all, while a strided walk still divides by both strides at
+;;; every tap to find the input its congruence landed on. Values and error
+;;; codes are bit-exact for convolutions, padding, and RoPE; NaN sign and payload may be
+;;; quietened to a canonical QNaN by the hardware and differ from C, so only NaN-ness
 ;;; matches. Attention and iSTFT round within about 2e-7 relative
 ;;; of C on non-cancelled rows and about 2e-5 on cancelled rows (where the
 ;;; max subtraction and the softmax denominator cancel), so wall time per
@@ -338,6 +345,9 @@
   ;; One addition in the storage dtype, for biases and dot-product trees.
   (def- add-dt ((dt i64) (a f64) (b f64)) -> f64 (round-dt dt (f64+ a b)))
 
+  ;; One f32 addition, for the handlers that accept f32 alone.
+  (def- f32-add ((a f64) (b f64)) -> f64 (f32-bits->f64 (f64->f32-bits (f64+ a b))))
+
   ;; A quiet NaN, for a padded tap that met a non-finite weight.
   (def- a-nan () -> f64 (bits->f64 9221120237041090560))
 
@@ -416,8 +426,10 @@
   ;; kernel of 16384 over one padded sample leaves one active tap per
   ;; output instead of 16384 visits that mostly read padding.
   (def- forward-taps ((n i64) (k i64) (base i64) (dil i64)) -> Taps
-    (let* ((lo (clamp-i (ceil-div (fx- 0 base) dil) 0 k))
-           (hi (clamp-i (ceil-div (fx- n base) dil) lo k)))
+    ;; Dilation one is the ordinary case, and its ceilings are the values
+    ;; themselves, so it needs no division at all.
+    (let* ((lo (clamp-i (if (fx= dil 1) (fx- 0 base) (ceil-div (fx- 0 base) dil)) 0 k))
+           (hi (clamp-i (if (fx= dil 1) (fx- n base) (ceil-div (fx- n base) dil)) lo k)))
       (make-taps lo hi 1)))
 
   ;; Widens a fixnum to the exact int tower, for mode predicates whose
@@ -905,48 +917,133 @@
   ;; +0.0, and the sparse path adds a bias even when the call supplied
   ;; none. A grouped call equals G single calls bit for bit, so it follows
   ;; the same dense or sparse pick and walk as one single call would.
-  (def- conv2-elem ((c Conv2) (box NfBox) (b i64) (co i64) (oh i64) (ow i64)) -> f64 !ffi
-    (let* ((th (forward-taps (conv2-hin c) (conv2-kh c)
-                             (fx- (fx* oh (conv2-sh c)) (conv2-ph c)) (conv2-dh c)))
-           (tw (forward-taps (conv2-win c) (conv2-kw c)
-                             (fx- (fx* ow (conv2-sw c)) (conv2-pw c)) (conv2-dw c)))
-           (th-empty (fx<= (taps-hi th) (taps-lo th)))
-           (tw-empty (fx<= (taps-hi tw) (taps-lo tw))))
+  (def- conv2-elem ((c Conv2) (box NfBox) (b i64) (co i64) (oh i64) (ow i64)
+                    (th Taps) (tw Taps) (bias f64)) -> f64 !ffi
+    (let ((th-empty (fx<= (taps-hi th) (taps-lo th)))
+          (tw-empty (fx<= (taps-hi tw) (taps-lo tw))))
       (cond
         ((nf-outside? box th tw) (a-nan))
         ;; Row empty (no vertical taps) keeps the bias verbatim, so -0.0
         ;; stays -0.0. Only the sparse kernel fills such a row that way; a
         ;; dense call adds up the row's padded zeros in the dense arm below.
-        ((and (fx= (conv2-sep c) 1) th-empty)
-         (channel-bias c co))
+        ((and (fx= (conv2-sep c) 1) th-empty) bias)
         ;; Column empty (vertical taps present, no horizontal taps)
         ;; computes +0.0 + bias, so -0.0 becomes +0.0, exactly as C does.
-        ((and (fx= (conv2-sep c) 1) tw-empty)
-         (add-dt (conv2-dt c) 0.0 (channel-bias c co)))
+        ((and (fx= (conv2-sep c) 1) tw-empty) (add-dt (conv2-dt c) 0.0 bias))
         ((fx= (conv2-sep c) 0)
          (let ((sum (conv2-taps-dense c b co oh ow 0 0 0 0.0)))
-           (if (fx= (conv2-bias c) 0) sum
-               (add-dt (conv2-dt c) sum (channel-bias c co)))))
+           (if (fx= (conv2-bias c) 0) sum (add-dt (conv2-dt c) sum bias))))
         (t (add-dt (conv2-dt c)
                    (conv2-taps c b co oh ow th tw 0 (taps-lo th) (taps-lo tw) t 0.0)
-                   (channel-bias c co))))))
+                   bias)))))
+
+  ;; Writes output columns [ow, end) one element at a time, under the
+  ;; height taps and bias the whole row shares. The output index steps
+  ;; by ystep, which is one for a channel-major plane and Cout for
+  ;; token-major patch tokens, so neither layout forms a
+  ;; four-dimensional index per element.
+  (def- conv2-row-elems! ((c Conv2) (box NfBox) (b i64) (co i64) (oh i64) (th Taps)
+                          (bias f64) (ow i64) (end i64) (yi i64) (ystep i64)) -> i64 !ffi
+    (if (fx>= ow end)
+      0
+      (progn
+        (st! (conv2-dt c) (conv2-y c) yi
+             (conv2-elem c box b co oh ow th
+                         (forward-taps (conv2-win c) (conv2-kw c)
+                                       (fx- (fx* ow (conv2-sw c)) (conv2-pw c))
+                                       (conv2-dw c))
+                         bias))
+        (conv2-row-elems! c box b co oh th bias (fx+ ow 1) end (fx+ yi ystep) ystep))))
+
+  ;; Fills n output elements with one value, stepping by ystep.
+  (def- conv2-fill! ((c Conv2) (yi i64) (ystep i64) (n i64) (v f64)) -> i64 !ffi
+    (if (fx<= n 0)
+      0
+      (progn (st! (conv2-dt c) (conv2-y c) yi v)
+             (conv2-fill! c (fx+ yi ystep) ystep (fx- n 1) v))))
+
+  ;; Writes one output row. A sparse row whose channel holds no
+  ;; non-finite weight fills its empty columns in bulk: a column can
+  ;; only land a tap while its input interval meets [0, Win), which
+  ;; bounds the live columns to one interval, and dilation gaps inside
+  ;; that interval still go through the element walk. An empty row
+  ;; takes the bias verbatim and an empty column takes +0.0 + bias,
+  ;; exactly as the element walk writes them. Every other row, dense
+  ;; or holding a non-finite weight, writes each element on its own.
+  (def- conv2-row! ((c Conv2) (box NfBox) (b i64) (co i64) (oh i64) (th Taps)
+                    (bias f64) (ow i64) (yi i64) (ystep i64)) -> i64 !ffi
+    (cond
+      ((not (and (fx= (conv2-sep c) 1) (fx< (nfbox-whi box) 0)))
+       (conv2-row-elems! c box b co oh th bias ow (conv2-wout c) yi ystep))
+      ((fx<= (taps-hi th) (taps-lo th))
+       (conv2-fill! c yi ystep (fx- (conv2-wout c) ow) bias))
+      (t
+       (let* ((lo (clamp-i (ceil-div (fx- (conv2-pw c)
+                                          (fx* (fx- (conv2-kw c) 1) (conv2-dw c)))
+                                     (conv2-sw c))
+                           ow (conv2-wout c)))
+              (hi (clamp-i (fx+ (fx/ (fx- (fx+ (conv2-win c) (conv2-pw c)) 1)
+                                     (conv2-sw c)) 1)
+                           lo (conv2-wout c)))
+              (empty (add-dt (conv2-dt c) 0.0 bias)))
+         (progn
+           (conv2-fill! c yi ystep (fx- lo ow) empty)
+           (conv2-row-elems! c box b co oh th bias lo hi
+                             (fx+ yi (fx* (fx- lo ow) ystep)) ystep)
+           (conv2-fill! c (fx+ yi (fx* (fx- hi ow) ystep)) ystep
+                        (fx- (conv2-wout c) hi) empty))))))
+
+  ;; The height taps of output row oh, solved once for the row.
+  (def- conv2-th ((c Conv2) (oh i64)) -> Taps
+    (forward-taps (conv2-hin c) (conv2-kh c)
+                  (fx- (fx* oh (conv2-sh c)) (conv2-ph c)) (conv2-dh c)))
+
+  ;; The width taps of output column zero, the only column a one-wide
+  ;; plane has.
+  (def- conv2-tw0 ((c Conv2)) -> Taps
+    (forward-taps (conv2-win c) (conv2-kw c) (fx- 0 (conv2-pw c)) (conv2-dw c)))
+
+  ;; Writes a plane one output column wide, one recursion per element.
+  ;; The row walk above earns its keep by sharing a row's height taps,
+  ;; bias, and live span across columns, and a single column has no
+  ;; second column to share them with, so this walk goes straight to the
+  ;; element instead, under the one width interval its column has. The
+  ;; output index steps by ystep, which is one for a channel-major plane
+  ;; and Cout for token-major patch tokens.
+  (def- conv2-column! ((c Conv2) (box NfBox) (b i64) (co i64) (tw Taps) (bias f64)
+                       (oh i64) (yi i64) (ystep i64)) -> i64 !ffi
+    (if (fx>= oh (conv2-hout c))
+      0
+      (progn
+        (st! (conv2-dt c) (conv2-y c) yi
+             (conv2-elem c box b co oh 0
+                         (forward-taps (conv2-hin c) (conv2-kh c)
+                                       (fx- (fx* oh (conv2-sh c)) (conv2-ph c))
+                                       (conv2-dh c))
+                         tw bias))
+        (conv2-column! c box b co tw bias (fx+ oh 1) (fx+ yi ystep) ystep))))
 
   ;; Writes one convolution plane in channel-major order.
-  (def- conv2-plane! ((c Conv2) (box NfBox) (b i64) (co i64) (oh i64) (ow i64)) -> i64 !ffi
-    (cond ((fx>= oh (conv2-hout c)) 0)
-          ((fx>= ow (conv2-wout c)) (conv2-plane! c box b co (fx+ oh 1) 0))
-          (t (progn
-               (st! (conv2-dt c) (conv2-y c)
-                    (fx+ (fx* (fx+ (fx* (fx+ (fx* b (conv2-cout c)) co) (conv2-hout c)) oh)
-                                   (conv2-wout c)) ow)
-                    (conv2-elem c box b co oh ow))
-               (conv2-plane! c box b co oh (fx+ ow 1))))))
+  (def- conv2-plane! ((c Conv2) (box NfBox) (b i64) (co i64) (bias f64)
+                      (oh i64) (yi i64)) -> i64 !ffi
+    (if (fx>= oh (conv2-hout c))
+      0
+      (progn
+        (conv2-row! c box b co oh (conv2-th c oh) bias 0 yi 1)
+        (conv2-plane! c box b co bias (fx+ oh 1) (fx+ yi (conv2-wout c))))))
 
   ;; Writes every batch plane of one channel, under its one weight scan.
   (def- conv2-chan! ((c Conv2) (box NfBox) (co i64) (b i64)) -> i64 !ffi
     (if (fx>= b (conv2-b c))
       0
-      (progn (conv2-plane! c box b co 0 0) (conv2-chan! c box co (fx+ b 1)))))
+      (let ((bias (channel-bias c co))
+            (yi (fx* (fx+ (fx* b (conv2-cout c)) co)
+                     (fx* (conv2-hout c) (conv2-wout c)))))
+        (progn
+          (if (fx= (conv2-wout c) 1)
+            (conv2-column! c box b co (conv2-tw0 c) bias 0 yi 1)
+            (conv2-plane! c box b co bias 0 yi))
+          (conv2-chan! c box co (fx+ b 1))))))
 
   ;; Walks the output channels of a 2D convolution. An empty batch returns
   ;; before any weight scan.
@@ -958,21 +1055,26 @@
   ;; Writes one channel of the patch tokens. The tokens stay token-major in
   ;; memory, which is what a ViT block consumes, even though the loop runs
   ;; channel by channel so each channel scans its weights only once.
-  (def- patch-chan! ((c Conv2) (box NfBox) (co i64) (b i64) (oh i64) (ow i64)) -> i64 !ffi
+  (def- patch-chan! ((c Conv2) (box NfBox) (co i64) (bias f64) (b i64) (oh i64)) -> i64 !ffi
     (cond ((fx>= b (conv2-b c)) 0)
-          ((fx>= oh (conv2-hout c)) (patch-chan! c box co (fx+ b 1) 0 0))
-          ((fx>= ow (conv2-wout c)) (patch-chan! c box co b (fx+ oh 1) 0))
+          ((fx>= oh (conv2-hout c)) (patch-chan! c box co bias (fx+ b 1) 0))
+          ((fx= (conv2-wout c) 1)
+           (progn
+             (conv2-column! c box b co (conv2-tw0 c) bias oh
+                            (fx+ (fx* (fx+ (fx* b (conv2-hout c)) oh) (conv2-cout c)) co)
+                            (conv2-cout c))
+             (patch-chan! c box co bias (fx+ b 1) 0)))
           (t (progn
-               (st! (conv2-dt c) (conv2-y c)
-                    (fx+ (fx* (fx+ (fx* (fx+ (fx* b (conv2-hout c)) oh) (conv2-wout c)) ow)
-                                   (conv2-cout c)) co)
-                    (conv2-elem c box b co oh ow))
-               (patch-chan! c box co b oh (fx+ ow 1))))))
+               (conv2-row! c box b co oh (conv2-th c oh) bias 0
+                           (fx+ (fx* (fx* (fx+ (fx* b (conv2-hout c)) oh) (conv2-wout c))
+                                     (conv2-cout c)) co)
+                           (conv2-cout c))
+               (patch-chan! c box co bias b (fx+ oh 1))))))
 
   ;; Walks the patch channels, with the same empty-batch return.
   (def- patch-all! ((c Conv2) (co i64)) -> i64 !ffi
     (cond ((or (fx= (conv2-b c) 0) (fx>= co (conv2-cout c))) 0)
-          (t (progn (patch-chan! c (conv2-nf c co 0 0 0 0 -1) co 0 0 0)
+          (t (progn (patch-chan! c (conv2-nf c co 0 0 0 0 -1) co (channel-bias c co) 0 0)
                     (patch-all! c (fx+ co 1))))))
 
   ;; Allocates the output and runs a validated 2D geometry as convolution or tokens.
@@ -1083,35 +1185,30 @@
   ;; group so the fallback happens there). esep rounds each product first
   ;; when C runs a sparse flipped convolution or the scatter; the scatter
   ;; rounds products too, while the dense flip fuses them.
-  (def- conv-t-taps ((c Conv2) (b i64) (co i64) (oh i64) (ow i64) (th Taps) (tw Taps)
+  (def- conv-t-taps ((c Conv2) (xbase i64) (wbase i64) (xstep i64) (wstep i64)
+                     (oh i64) (ow i64) (th Taps) (tw Taps)
                      (ci i64) (kh i64) (kw i64) (has bool) (acc f64) (esep i64)) -> f64 !ffi
     (cond
       ((fx>= ci (conv2-cin-g c)) (if has acc 0.0))
-      ((or (fx>= kh (taps-hi th)) (fx>= kw (taps-hi tw)))
-       (conv-t-taps c b co oh ow th tw (fx+ ci 1) (taps-last th) (taps-last tw) has acc esep))
-      ((fx< kh (taps-lo th))
-       (conv-t-taps c b co oh ow th tw (fx+ ci 1) (taps-last th) (taps-last tw) has acc esep))
+      ((or (fx>= kh (taps-hi th)) (fx>= kw (taps-hi tw)) (fx< kh (taps-lo th)))
+       (conv-t-taps c xbase wbase xstep wstep oh ow th tw (fx+ ci 1)
+                    (taps-last th) (taps-last tw) has acc esep))
       ((fx< kw (taps-lo tw))
-       (conv-t-taps c b co oh ow th tw ci (fx- kh (taps-step th)) (taps-last tw) has acc esep))
+       (conv-t-taps c xbase wbase xstep wstep oh ow th tw ci (fx- kh (taps-step th))
+                    (taps-last tw) has acc esep))
       (t
-       (let* ((a (ld (conv2-dt c) (conv2-x c)
-                     (fx+ (fx* (fx+ (fx* (fx+ (fx* b (conv2-cin c))
-                                             (fx+ (fx* (fx/ co (fx/ (conv2-cout c) (conv2-groups c)))
-                                                       (conv2-cin-g c)) ci))
-                                         (conv2-hin c))
-                                     (fx/ (fx- (fx+ oh (conv2-ph c)) (fx* kh (conv2-dh c)))
-                                          (conv2-sh c)))
-                               (conv2-win c))
-                     (fx/ (fx- (fx+ ow (conv2-pw c)) (fx* kw (conv2-dw c))) (conv2-sw c)))))
-              (v (ld (conv2-dt c) (conv2-w c)
-                     (fx+ (fx* (fx+ (fx* (fx+ (fx* (fx+ (fx* (fx/ co (fx/ (conv2-cout c) (conv2-groups c)))
-                                                         (conv2-cin-g c)) ci)
-                                                     (fx/ (conv2-cout c) (conv2-groups c)))
-                                         (fx- co (fx* (fx/ co (fx/ (conv2-cout c) (conv2-groups c)))
-                                                     (fx/ (conv2-cout c) (conv2-groups c)))))
-                                     (conv2-kh c)) kh)
-                               (conv2-kw c)) kw))))
-         (conv-t-taps c b co oh ow th tw ci kh (fx- kw (taps-step tw)) t
+       (let* ((a (ffi-read-f32
+                  (conv2-x c)
+                  (fx* (fx+ (fx+ (fx+ xbase (fx* ci xstep))
+                                 (fx* (fx/ (fx- (fx+ oh (conv2-ph c)) (fx* kh (conv2-dh c)))
+                                           (conv2-sh c))
+                                      (conv2-win c)))
+                            (fx/ (fx- (fx+ ow (conv2-pw c)) (fx* kw (conv2-dw c)))
+                                 (conv2-sw c))) 4)))
+              (v (ffi-read-f32 (conv2-w c)
+                               (fx* (fx+ (fx+ (fx+ wbase (fx* ci wstep))
+                                              (fx* kh (conv2-kw c))) kw) 4))))
+         (conv-t-taps c xbase wbase xstep wstep oh ow th tw ci kh (fx- kw (taps-step tw)) t
                       (if has (mac-step (conv2-dt c) (fx> esep 0) acc a v)
                         (mac-first (conv2-dt c) a v)) esep)))))
 
@@ -1124,37 +1221,32 @@
   ;; cannot make the element NaN. It starts from +0.0 and fuses every
   ;; product, like the dense kernel, keeping a tiny negative product that
   ;; underflows to -0.0 followed by a padded +0.0 at +0.0.
-  (def- conv-t-taps-dense ((c Conv2) (b i64) (co i64) (oh i64) (ow i64)
+  (def- conv-t-taps-dense ((c Conv2) (xbase i64) (wbase i64) (xstep i64) (wstep i64)
+                           (oh i64) (ow i64)
                            (th Taps) (tw Taps) (ci i64) (kh i64) (kw i64)
                            (acc f64)) -> f64 !ffi
     (cond
       ((fx>= ci (conv2-cin-g c)) acc)
-      ((or (fx>= kh (taps-hi th)) (fx>= kw (taps-hi tw)))
-       (conv-t-taps-dense c b co oh ow th tw (fx+ ci 1) (taps-last th) (taps-last tw) acc))
-      ((fx< kh (taps-lo th))
-       (conv-t-taps-dense c b co oh ow th tw (fx+ ci 1) (taps-last th) (taps-last tw) acc))
+      ((or (fx>= kh (taps-hi th)) (fx>= kw (taps-hi tw)) (fx< kh (taps-lo th)))
+       (conv-t-taps-dense c xbase wbase xstep wstep oh ow th tw (fx+ ci 1)
+                          (taps-last th) (taps-last tw) acc))
       ((fx< kw (taps-lo tw))
-       (conv-t-taps-dense c b co oh ow th tw ci (fx- kh (taps-step th)) (taps-last tw) acc))
+       (conv-t-taps-dense c xbase wbase xstep wstep oh ow th tw ci (fx- kh (taps-step th))
+                          (taps-last tw) acc))
       (t
-       (let* ((a (ld (conv2-dt c) (conv2-x c)
-                     (fx+ (fx* (fx+ (fx* (fx+ (fx* b (conv2-cin c))
-                                             (fx+ (fx* (fx/ co (fx/ (conv2-cout c) (conv2-groups c)))
-                                                       (conv2-cin-g c)) ci))
-                                         (conv2-hin c))
-                                     (fx/ (fx- (fx+ oh (conv2-ph c)) (fx* kh (conv2-dh c)))
-                                          (conv2-sh c)))
-                           (conv2-win c))
-                     (fx/ (fx- (fx+ ow (conv2-pw c)) (fx* kw (conv2-dw c))) (conv2-sw c)))))
-              (v (ld (conv2-dt c) (conv2-w c)
-                     (fx+ (fx* (fx+ (fx* (fx+ (fx* (fx+ (fx* (fx/ co (fx/ (conv2-cout c) (conv2-groups c)))
-                                                         (conv2-cin-g c)) ci)
-                                                     (fx/ (conv2-cout c) (conv2-groups c)))
-                                         (fx- co (fx* (fx/ co (fx/ (conv2-cout c) (conv2-groups c)))
-                                                     (fx/ (conv2-cout c) (conv2-groups c)))))
-                                     (conv2-kh c)) kh)
-                               (conv2-kw c)) kw))))
-         (conv-t-taps-dense c b co oh ow th tw ci kh (fx- kw (taps-step tw))
-                            (mul-add (conv2-dt c) acc a v))))))
+       (let* ((a (ffi-read-f32
+                  (conv2-x c)
+                  (fx* (fx+ (fx+ (fx+ xbase (fx* ci xstep))
+                                 (fx* (fx/ (fx- (fx+ oh (conv2-ph c)) (fx* kh (conv2-dh c)))
+                                           (conv2-sh c))
+                                      (conv2-win c)))
+                            (fx/ (fx- (fx+ ow (conv2-pw c)) (fx* kw (conv2-dw c)))
+                                 (conv2-sw c))) 4)))
+              (v (ffi-read-f32 (conv2-w c)
+                               (fx* (fx+ (fx+ (fx+ wbase (fx* ci wstep))
+                                              (fx* kh (conv2-kw c))) kw) 4))))
+         (conv-t-taps-dense c xbase wbase xstep wstep oh ow th tw ci kh (fx- kw (taps-step tw))
+                            (f32-fma a v acc))))))
 
   ;; True for a plain transposed call (stride and dilation one on both
   ;; axes), which adds padded taps. A strided or dilated call visits only
@@ -1163,108 +1255,172 @@
     (and (fx= (conv2-sh c) 1) (fx= (conv2-sw c) 1)
          (fx= (conv2-dh c) 1) (fx= (conv2-dw c) 1)))
 
-  ;; Sums one plain dense transposed element over the full kernel in
-  ;; descending order, padded taps included as 0.0 * w. Only a plain call
-  ;; takes this walk, because C dense flipped convolution adds padding
-  ;; that way and a tiny negative product that underflows to -0.0 folds
-  ;; to +0.0 against a padded +0.0. A strided call uses the landing walk.
-  (def- conv-t-taps-dense-full ((c Conv2) (b i64) (co i64) (oh i64) (ow i64)
-                                (ci i64) (kh i64) (kw i64)
-                                (acc f64)) -> f64 !ffi
-    (cond
-      ((fx>= ci (conv2-cin-g c)) acc)
-      ((fx< kh 0) (conv-t-taps-dense-full c b co oh ow (fx+ ci 1) (fx- (conv2-kh c) 1) (fx- (conv2-kw c) 1) acc))
-      ((fx< kw 0) (conv-t-taps-dense-full c b co oh ow ci (fx- kh 1) (fx- (conv2-kw c) 1) acc))
-      (t
-       (let* ((ih (fx/ (fx- (fx+ oh (conv2-ph c)) (fx* kh (conv2-dh c)))
-                      (conv2-sh c)))
-              (iw (fx/ (fx- (fx+ ow (conv2-pw c)) (fx* kw (conv2-dw c)))
-                      (conv2-sw c)))
-              (a (if (and (fx>= ih 0) (fx< ih (conv2-hin c))
-                          (fx>= iw 0) (fx< iw (conv2-win c)))
-                     (ld (conv2-dt c) (conv2-x c)
-                         (fx+ (fx* (fx+ (fx* (fx+ (fx* b (conv2-cin c))
-                                                 (fx+ (fx* (fx/ co (fx/ (conv2-cout c) (conv2-groups c)))
-                                                           (conv2-cin-g c)) ci))
-                                             (conv2-hin c)) ih)
-                                   (conv2-win c)) iw))
-                     0.0))
-              (v (ld (conv2-dt c) (conv2-w c)
-                     (fx+ (fx* (fx+ (fx* (fx+ (fx* (fx+ (fx* (fx/ co (fx/ (conv2-cout c) (conv2-groups c)))
-                                                         (conv2-cin-g c)) ci)
-                                                     (fx/ (conv2-cout c) (conv2-groups c)))
-                                         (fx- co (fx* (fx/ co (fx/ (conv2-cout c) (conv2-groups c)))
-                                                     (fx/ (conv2-cout c) (conv2-groups c)))))
-                                     (conv2-kh c)) kh)
-                               (conv2-kw c)) kw))))
-         (conv-t-taps-dense-full c b co oh ow ci kh (fx- kw 1)
-                            (mul-add (conv2-dt c) acc a v))))))
+  ;; One kernel row of a plain dense transposed element, taps descending.
+  ;; The input column rises as the tap falls, and a row outside the input
+  ;; arrives with win 0, so every tap of such a row fuses a padded 0.0 * w
+  ;; without forming an input index the geometry never validated. Plain
+  ;; means stride and dilation one and the handler accepts f32 alone, so
+  ;; no division or dtype test belongs in this walk.
+  (def- conv-t-full-taps ((x i64) (w i64) (xrow i64) (wrow i64) (iw i64)
+                         (win i64) (kw i64) (acc f64)) -> f64 !ffi
+    (if (fx< kw 0)
+      acc
+      (conv-t-full-taps x w xrow wrow (fx+ iw 1) win (fx- kw 1)
+                       (f32-fma (if (and (fx>= iw 0) (fx< iw win))
+                                  (ffi-read-f32 x (fx* (fx+ xrow iw) 4))
+                                  0.0)
+                                (ffi-read-f32 w (fx* (fx+ wrow kw) 4)) acc))))
+
+  ;; The kernel rows of one input channel, descending, under the input and
+  ;; weight bases its channel walk already solved.
+  (def- conv-t-full-rows ((c Conv2) (xbase i64) (wbase i64) (oh i64) (ow i64)
+                          (kh i64) (acc f64)) -> f64 !ffi
+    (if (fx< kh 0)
+      acc
+      (let* ((ih (fx- (fx+ oh (conv2-ph c)) kh))
+             (live (and (fx>= ih 0) (fx< ih (conv2-hin c)))))
+        (conv-t-full-rows c xbase wbase oh ow (fx- kh 1)
+                          (conv-t-full-taps
+                           (conv2-x c) (conv2-w c)
+                           (if live (fx+ xbase (fx* ih (conv2-win c))) 0)
+                           (fx+ wbase (fx* kh (conv2-kw c)))
+                           (fx- (fx+ ow (conv2-pw c)) (fx- (conv2-kw c) 1))
+                           (if live (conv2-win c) 0) (fx- (conv2-kw c) 1) acc)))))
+
+  ;; The input channels of one plain dense transposed element, ascending.
+  ;; Each channel steps the two bases by a plane and by one output-channel
+  ;; block of kernels, so the group a channel sits in never needs
+  ;; solving inside the tap walk.
+  (def- conv-t-full-chans ((c Conv2) (xbase i64) (wbase i64) (xstep i64) (wstep i64)
+                           (oh i64) (ow i64) (ci i64) (acc f64)) -> f64 !ffi
+    (if (fx>= ci (conv2-cin-g c))
+      acc
+      (conv-t-full-chans c xbase wbase xstep wstep oh ow (fx+ ci 1)
+                         (conv-t-full-rows c (fx+ xbase (fx* ci xstep))
+                                           (fx+ wbase (fx* ci wstep)) oh ow
+                                           (fx- (conv2-kh c) 1) acc))))
+
+  ;; Writes one plain dense output plane, each element summing the full
+  ;; kernel in descending order with padded taps as 0.0 * w. Only a plain
+  ;; call takes this plane, because C dense flipped convolution adds
+  ;; padding that way and a tiny negative product that underflows to -0.0
+  ;; folds to +0.0 against a padded +0.0, while a strided call uses the
+  ;; landing walk. Plain also forces output padding to zero, which leaves
+  ;; a landing tap on each axis of every output (the input interval of an
+  ;; output always meets [0, n)), so no tap progression needs solving
+  ;; here. The bias joins last when the call supplied one, and a call
+  ;; without one leaves even a -0.0 sum untouched.
+  (def- conv-t-full-plane! ((c Conv2) (xbase i64) (wbase i64) (xstep i64) (wstep i64)
+                            (has-bias bool) (bias f64) (oh i64) (ow i64) (yi i64))
+      -> i64 !ffi
+    (cond ((fx>= oh (conv2-hout c)) 0)
+          ((fx>= ow (conv2-wout c))
+           (conv-t-full-plane! c xbase wbase xstep wstep has-bias bias (fx+ oh 1) 0 yi))
+          (t (let ((sum (conv-t-full-chans c xbase wbase xstep wstep oh ow 0 0.0)))
+               (ffi-write-f32 (conv2-y c) (fx* yi 4)
+                              (if has-bias
+                                (f32-add sum bias)
+                                sum))
+               (conv-t-full-plane! c xbase wbase xstep wstep has-bias bias
+                                   oh (fx+ ow 1) (fx+ yi 1))))))
 
   ;; Writes one transposed output row, solving the width progression for
   ;; each column under the height progression the row already shares. A
   ;; 1x1 input under a 128x128 kernel now costs one tap per output, where
   ;; gathering every tap of every output cost the kernel to the fourth.
-  (def- conv-t-row! ((c Conv2) (cw Cong) (b i64) (co i64) (esep i64) (oh i64) (th Taps) (ow i64))
+  ;; A plain dense group never reaches this walk, because its plane above
+  ;; needs no progression at all.
+  (def- conv-t-row! ((c Conv2) (cw Cong) (xbase i64) (wbase i64) (xstep i64) (wstep i64)
+                     (has-bias bool) (bias f64) (esep i64) (oh i64) (th Taps)
+                     (ow i64) (yi i64))
       -> i64 !ffi
     (if (fx>= ow (conv2-wout c))
       0
       (let ((tw (transposed-taps (conv2-win c) (conv2-kw c) ow (conv2-pw c)
                                  (conv2-dw c) (conv2-sw c) cw)))
-        (st! (conv2-dt c) (conv2-y c)
-             (fx+ (fx* (fx+ (fx* (fx+ (fx* b (conv2-cout c)) co) (conv2-hout c)) oh)
-                            (conv2-wout c)) ow)
-             (cond ((or (fx<= (taps-hi th) (taps-lo th))
-                        (fx<= (taps-hi tw) (taps-lo tw)))
-                    ;; No landing tap, so skip the Cin loop. The dense
-                    ;; padded sum is +0.0, so this matches C and keeps a
-                    ;; strided call linear in Cin.
-                    (if (fx= (conv2-bias c) 0) 0.0
-                        (add-dt (conv2-dt c) 0.0 (channel-bias c co))))
-                   ((fx= esep 0)
-                    (let ((sum (if (plain-t? c)
-                                 (conv-t-taps-dense-full c b co oh ow 0 (fx- (conv2-kh c) 1) (fx- (conv2-kw c) 1) 0.0)
-                                 (conv-t-taps-dense c b co oh ow th tw 0 (taps-last th) (taps-last tw) 0.0))))
-                      (if (fx= (conv2-bias c) 0) sum
-                          (add-dt (conv2-dt c) sum (channel-bias c co)))))
-                   (t (let ((sum (conv-t-taps c b co oh ow th tw 0 (taps-last th) (taps-last tw) t 0.0 esep)))
-                      (cond ((fx= esep 2)
-                             (add-dt (conv2-dt c) sum (channel-bias c co)))
-                            ((fx= (conv2-bias c) 0) sum)
-                            (t (add-dt (conv2-dt c) sum (channel-bias c co))))))))
-        (conv-t-row! c cw b co esep oh th (fx+ ow 1)))))
+        (ffi-write-f32
+         (conv2-y c) (fx* yi 4)
+         (cond ((or (fx<= (taps-hi th) (taps-lo th))
+                    (fx<= (taps-hi tw) (taps-lo tw)))
+                ;; No landing tap, so skip the Cin loop. The dense
+                ;; padded sum is +0.0, so this matches C and keeps a
+                ;; strided call linear in Cin.
+                (if has-bias (f32-add 0.0 bias) 0.0))
+               ((fx= esep 0)
+                (let ((sum (conv-t-taps-dense c xbase wbase xstep wstep oh ow th tw 0
+                                              (taps-last th) (taps-last tw) 0.0)))
+                  (if has-bias (f32-add sum bias) sum)))
+               (t (let ((sum (conv-t-taps c xbase wbase xstep wstep oh ow th tw 0
+                                          (taps-last th) (taps-last tw) t 0.0 esep)))
+                    ;; The sparse flip adds a bias even when the call
+                    ;; supplied none, so its +0.0 folds a -0.0 sum.
+                    (if (or (fx= esep 2) has-bias) (f32-add sum bias) sum)))))
+        (conv-t-row! c cw xbase wbase xstep wstep has-bias bias esep oh th
+                     (fx+ ow 1) (fx+ yi 1)))))
 
   ;; Writes one transposed output plane in channel-major order.
-  (def- conv-t-plane! ((c Conv2) (ch Cong) (cw Cong) (b i64) (co i64) (esep i64) (oh i64)) -> i64 !ffi
+  (def- conv-t-plane! ((c Conv2) (ch Cong) (cw Cong) (xbase i64) (wbase i64)
+                       (xstep i64) (wstep i64) (has-bias bool) (bias f64)
+                       (esep i64) (oh i64) (yi i64)) -> i64 !ffi
     (if (fx>= oh (conv2-hout c))
       0
       (progn
-        (conv-t-row! c cw b co esep oh
+        (conv-t-row! c cw xbase wbase xstep wstep has-bias bias esep oh
                      (transposed-taps (conv2-hin c) (conv2-kh c) oh (conv2-ph c)
                                       (conv2-dh c) (conv2-sh c) ch)
-                     0)
-        (conv-t-plane! c ch cw b co esep (fx+ oh 1)))))
+                     0 yi)
+        (conv-t-plane! c ch cw xbase wbase xstep wstep has-bias bias esep
+                       (fx+ oh 1) (fx+ yi (conv2-wout c))))))
 
-  ;; Walks every group, output channel and batch, under the one pair of stride
-  ;; congruences the call solved up front. The transposed pick is read once
-  ;; per group, because a grouped call equals G single calls and
-  ;; the non-finite fallback keys on the channel's own group.
-  (def- conv-t-batches! ((c Conv2) (ch Cong) (cw Cong) (b i64) (co i64) (esep i64)) -> i64 !ffi
-    (cond ((fx>= b (conv2-b c)) 0)
-          (t (progn (conv-t-plane! c ch cw b co esep 0)
-                    (conv-t-batches! c ch cw (fx+ b 1) co esep)))))
+  ;; Every batch plane of one output channel, under the one pair of
+  ;; stride congruences the call solved up front. The input base holds
+  ;; this batch and group, and it stays inside a tensor size the handler
+  ;; already checked.
+  (def- conv-t-batches! ((c Conv2) (ch Cong) (cw Cong) (g i64) (co i64) (wbase i64)
+                         (xstep i64) (wstep i64) (has-bias bool) (bias f64)
+                         (esep i64) (b i64)) -> i64 !ffi
+    (if (fx>= b (conv2-b c))
+      0
+      (let ((xbase (fx* (fx+ (fx* b (conv2-cin c)) (fx* g (conv2-cin-g c))) xstep))
+            (yi (fx* (fx+ (fx* b (conv2-cout c)) co)
+                     (fx* (conv2-hout c) (conv2-wout c)))))
+        (progn
+          (if (and (fx= esep 0) (plain-t? c))
+            (conv-t-full-plane! c xbase wbase xstep wstep has-bias bias 0 0 yi)
+            (conv-t-plane! c ch cw xbase wbase xstep wstep has-bias bias esep 0 yi))
+          (conv-t-batches! c ch cw g co wbase xstep wstep has-bias bias esep (fx+ b 1))))))
 
-  ;; Walks one group's output channels, running every batch under the group's one pick.
-  (def- conv-t-group-cos! ((c Conv2) (ch Cong) (cw Cong) (co i64) (end i64) (esep i64)) -> i64 !ffi
-    (cond ((fx>= co end) 0)
-          (t (progn (conv-t-batches! c ch cw 0 co esep)
-                    (conv-t-group-cos! c ch cw (fx+ co 1) end esep)))))
+  ;; One group's output channels, running every batch under the group's
+  ;; one pick and solving each channel's weight base and bias once for
+  ;; all of them. The transposed pick is read once per group, because a
+  ;; grouped call equals G single calls and the non-finite fallback keys
+  ;; on the channel's own group. The weight base starts at this group's
+  ;; first kernel for the channel, and each input channel then steps it
+  ;; by one output-channel block of kernels while the input base steps
+  ;; by a plane. Both stay inside tensor sizes the handler already
+  ;; checked, so no tap walk forms a four-dimensional index or divides
+  ;; a channel into its group again.
+  (def- conv-t-group-cos! ((c Conv2) (ch Cong) (cw Cong) (g i64) (cout-g i64)
+                           (co i64) (end i64) (esep i64)) -> i64 !ffi
+    (if (fx>= co end)
+      0
+      (let ((k2 (fx* (conv2-kh c) (conv2-kw c))))
+        (progn
+          (conv-t-batches!
+           c ch cw g co
+           (fx* (fx+ (fx* (fx* g (conv2-cin-g c)) cout-g) (fx- co (fx* g cout-g))) k2)
+           (fx* (conv2-hin c) (conv2-win c)) (fx* cout-g k2)
+           (not (fx= (conv2-bias c) 0))
+           (if (fx= (conv2-bias c) 0) 0.0 (ffi-read-f32 (conv2-bias c) (fx* co 4)))
+           esep 0)
+          (conv-t-group-cos! c ch cw g cout-g (fx+ co 1) end esep)))))
 
   ;; Walks every group outside the channels and batches, scanning each group's
   ;; weight slice once. An empty batch returns before any weight scan.
   (def- conv-t-all! ((c Conv2) (ch Cong) (cw Cong) (g i64)) -> i64 !ffi
     (cond ((or (fx= (conv2-b c) 0) (fx>= g (conv2-groups c))) 0)
           (t (let ((cout-g (fx/ (conv2-cout c) (conv2-groups c))))
-               (progn (conv-t-group-cos! c ch cw (fx* g cout-g)
+               (progn (conv-t-group-cos! c ch cw g cout-g (fx* g cout-g)
                                          (fx+ (fx* g cout-g) cout-g) (conv-t-sep c g))
                       (conv-t-all! c ch cw (fx+ g 1)))))))
 

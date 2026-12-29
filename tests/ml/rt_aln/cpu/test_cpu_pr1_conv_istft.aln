@@ -34,6 +34,11 @@
 (def- vof ((seed i64) (i i64)) -> f64
   (f64/ (f64- (f64 (fxmod (fx+ (fx+ (fx* i 37) (fx* (fx* i i) 3)) (fx* seed 101)) 31)) 15.0) 9.0))
 
+;; The same seeded pattern in eighths, so a short f32 sum and the f64
+;; oracle both hold every product and partial sum exactly.
+(def- eof ((seed i64) (i i64)) -> f64
+  (f64/ (f64- (f64 (fxmod (fx+ (fx+ (fx* i 37) (fx* (fx* i i) 3)) (fx* seed 101)) 31)) 15.0) 8.0))
+
 ;; Returns geometry entry i, defaulting an absent tail to zero.
 (def- nth-i ((xs (list i64)) (i i64)) -> i64
   (cond ((null xs) 0) ((fx<= i 0) (car xs)) (t (nth-i (cdr xs) (fx- i 1)))))
@@ -91,6 +96,11 @@
   (let ((slot (alloc! c dt shape)))
     (fill-list! dt (rt/tensorslot-host-ptr slot) vals 0)
     (rt/tensorslot-handle slot)))
+
+;; Makes a tensor of exact seeded eighths and returns its handle.
+(def- mk-exact ((c Ctx) (shape (list i64)) (seed i64)) -> i64 !ffi
+  (mk-list c (rt/DT-F32) shape
+           (list-of (rt/shape-numel shape) (lambda (i) (eof seed i)))))
 
 ;; Dispatches one wire call and requires success.
 (def- call! ((c Ctx) (verb str) (args (list str))) -> i64 (!io !ffi !dyn)
@@ -245,50 +255,69 @@
                     (conv1-expected g2 14 15 0 0 0 0 (list)) 2.0e-6)))
     (fx+ a b)))
 
-;; One grouped 2D output value; patch embedding reuses this definition.
-(def- conv2-elem ((g (list i64)) (sx i64) (sw i64)
-                  (b i64) (co i64) (oh i64) (ow i64)
-                  (ci i64) (kh i64) (kw i64) (acc f64)) -> f64
+;; One grouped 2D output value under a seeded value function; patch
+;; embedding reuses this definition.
+(def- conv2-elem-with ((f (fn (i64 i64) f64 !pure)) (g (list i64)) (sx i64) (sw i64)
+                       (b i64) (co i64) (oh i64) (ow i64)
+                       (ci i64) (kh i64) (kw i64) (acc f64)) -> f64
   (let* ((cin (nth-i g 1)) (hin (nth-i g 2)) (win (nth-i g 3)) (cout (nth-i g 4))
          (cin-g (fx/ cin (nth-i g 13))))
     (cond ((fx>= ci cin-g) acc)
-          ((fx>= kh (nth-i g 5)) (conv2-elem g sx sw b co oh ow (fx+ ci 1) 0 0 acc))
-          ((fx>= kw (nth-i g 6)) (conv2-elem g sx sw b co oh ow ci (fx+ kh 1) 0 acc))
+          ((fx>= kh (nth-i g 5)) (conv2-elem-with f g sx sw b co oh ow (fx+ ci 1) 0 0 acc))
+          ((fx>= kw (nth-i g 6)) (conv2-elem-with f g sx sw b co oh ow ci (fx+ kh 1) 0 acc))
           (t (let* ((chan (fx+ (fx* (fx/ co (fx/ cout (nth-i g 13))) cin-g) ci))
                     (ih (fx+ (fx- (fx* oh (nth-i g 7)) (nth-i g 9)) (fx* kh (nth-i g 11))))
                     (iw (fx+ (fx- (fx* ow (nth-i g 8)) (nth-i g 10)) (fx* kw (nth-i g 12)))))
-               (conv2-elem g sx sw b co oh ow ci kh (fx+ kw 1)
-                           (if (or (fx< ih 0) (fx>= ih hin) (fx< iw 0) (fx>= iw win))
-                             acc
-                             (f64+ acc
-                                   (f64* (vof sx (fx+ (fx* (fx+ (fx* (fx+ (fx* b cin) chan) hin)
-                                                                ih) win) iw))
-                                         (vof sw (fx+ (fx* (fx+ (fx* (fx+ (fx* co cin-g) ci)
-                                                                      (nth-i g 5)) kh)
-                                                                (nth-i g 6)) kw)))))))))))
+               (conv2-elem-with f g sx sw b co oh ow ci kh (fx+ kw 1)
+                                (if (or (fx< ih 0) (fx>= ih hin) (fx< iw 0) (fx>= iw win))
+                                  acc
+                                  (f64+ acc
+                                        (f64* (f sx (fx+ (fx* (fx+ (fx* (fx+ (fx* b cin) chan) hin)
+                                                                   ih) win) iw))
+                                              (f sw (fx+ (fx* (fx+ (fx* (fx+ (fx* co cin-g) ci)
+                                                                         (nth-i g 5)) kh)
+                                                                   (nth-i g 6)) kw)))))))))))
 
 ;; Bias seed value for an oracle channel, or zero for a bias-free call.
 (def- bias-of ((sb i64) (co i64)) -> f64 (if (fx= sb 0) 0.0 (vof sb co)))
 
+;; Bias under a seeded value function, or zero for a bias-free call.
+(def- bias-of-with ((f (fn (i64 i64) f64 !pure)) (sb i64) (co i64)) -> f64
+  (if (fx= sb 0) 0.0 (f sb co)))
+
+;; Every 2D convolution value in channel-major order, under f.
+(def- conv2-expected-with ((f (fn (i64 i64) f64 !pure)) (g (list i64))
+                           (sx i64) (sw i64) (sb i64)
+                           (b i64) (co i64) (oh i64) (ow i64) (acc (list f64))) -> (list f64)
+  (cond ((fx>= b (nth-i g 0)) (reverse acc))
+        ((fx>= co (nth-i g 4)) (conv2-expected-with f g sx sw sb (fx+ b 1) 0 0 0 acc))
+        ((fx>= oh (nth-i g 14)) (conv2-expected-with f g sx sw sb b (fx+ co 1) 0 0 acc))
+        ((fx>= ow (nth-i g 15)) (conv2-expected-with f g sx sw sb b co (fx+ oh 1) 0 acc))
+        (t (conv2-expected-with f g sx sw sb b co oh (fx+ ow 1)
+                                (cons (conv2-elem-with f g sx sw b co oh ow 0 0 0
+                                                       (bias-of-with f sb co)) acc)))))
+
 ;; Every 2D convolution value in channel-major order.
 (def- conv2-expected ((g (list i64)) (sx i64) (sw i64) (sb i64)
                       (b i64) (co i64) (oh i64) (ow i64) (acc (list f64))) -> (list f64)
+  (conv2-expected-with (lambda (seed i) (vof seed i)) g sx sw sb b co oh ow acc))
+
+;; Every patch token in token-major order, under f.
+(def- patch-expected-with ((f (fn (i64 i64) f64 !pure)) (g (list i64))
+                           (sx i64) (sw i64) (sb i64)
+                           (b i64) (oh i64) (ow i64) (co i64) (acc (list f64))) -> (list f64)
   (cond ((fx>= b (nth-i g 0)) (reverse acc))
-        ((fx>= co (nth-i g 4)) (conv2-expected g sx sw sb (fx+ b 1) 0 0 0 acc))
-        ((fx>= oh (nth-i g 14)) (conv2-expected g sx sw sb b (fx+ co 1) 0 0 acc))
-        ((fx>= ow (nth-i g 15)) (conv2-expected g sx sw sb b co (fx+ oh 1) 0 acc))
-        (t (conv2-expected g sx sw sb b co oh (fx+ ow 1)
-                           (cons (conv2-elem g sx sw b co oh ow 0 0 0 (bias-of sb co)) acc)))))
+        ((fx>= oh (nth-i g 14)) (patch-expected-with f g sx sw sb (fx+ b 1) 0 0 0 acc))
+        ((fx>= ow (nth-i g 15)) (patch-expected-with f g sx sw sb b (fx+ oh 1) 0 0 acc))
+        ((fx>= co (nth-i g 4)) (patch-expected-with f g sx sw sb b oh (fx+ ow 1) 0 acc))
+        (t (patch-expected-with f g sx sw sb b oh ow (fx+ co 1)
+                                (cons (conv2-elem-with f g sx sw b co oh ow 0 0 0
+                                                       (bias-of-with f sb co)) acc)))))
 
 ;; Every patch token in token-major order.
 (def- patch-expected ((g (list i64)) (sx i64) (sw i64) (sb i64)
                       (b i64) (oh i64) (ow i64) (co i64) (acc (list f64))) -> (list f64)
-  (cond ((fx>= b (nth-i g 0)) (reverse acc))
-        ((fx>= oh (nth-i g 14)) (patch-expected g sx sw sb (fx+ b 1) 0 0 0 acc))
-        ((fx>= ow (nth-i g 15)) (patch-expected g sx sw sb b (fx+ oh 1) 0 0 acc))
-        ((fx>= co (nth-i g 4)) (patch-expected g sx sw sb b oh (fx+ ow 1) 0 acc))
-        (t (patch-expected g sx sw sb b oh ow (fx+ co 1)
-                           (cons (conv2-elem g sx sw b co oh ow 0 0 0 (bias-of sb co)) acc)))))
+  (patch-expected-with (lambda (seed i) (vof seed i)) g sx sw sb b oh ow co acc))
 
 ;; Grouped dilated 2D convolution, a depthwise case, and the legacy dense form.
 (def- test-conv2d! ((c Ctx)) -> i64 (!io !ffi !dyn)
@@ -793,6 +822,34 @@
     (if (fx= got want)
       (progn (print (cat "  [PASS] " name " (bits=" (str got) ")")) 1)
       (error (cat name ": bits " (str got) ", not " (str want))))))
+
+;; Compares f32 elements with expected values by their raw bits, so a
+;; wrong geometry cannot hide inside a tolerance and -0.0 is not +0.0.
+(def- exact-bits-loop! ((name str) (p i64) (expected (list f64)) (i i64)) -> i64 !ffi
+  (if (null expected)
+    0
+    (let ((got (f64->f32-bits (ffi-read-f32 p (fx* i 4))))
+          (want (f64->f32-bits (car expected))))
+      (if (fx= got want)
+        (exact-bits-loop! name p (cdr expected) (fx+ i 1))
+        (error (cat name ": index " (str i) " bits " (str got) ", not " (str want)))))))
+
+;; Checks the shape of one f32 output and every element's raw bits.
+(def- check-exact! ((c Ctx) (name str) (handle i64) (shape (list i64))
+                    (expected (list f64))) -> i64 (!io !ffi !dyn)
+  (let ((slot (out-slot c name handle)))
+    (cond ((not (fx= (rt/tensorslot-dtype slot) (rt/DT-F32)))
+           (error (cat name ": output is not f32")))
+          ((not (equal (rt/tensorslot-shape slot) shape))
+           (error (cat name ": shape " (format-sexp (rt/tensorslot-shape slot))
+                       " is not " (format-sexp shape))))
+          ((not (fx= (rt/tensorslot-numel slot) (length expected)))
+           (error (cat name ": wrong element count")))
+          (t (progn
+               (exact-bits-loop! name (rt/tensorslot-host-ptr slot) expected 0)
+               (print (cat "  [PASS] " name " (n=" (str (length expected))
+                           ", exact f32 bits)"))
+               1)))))
 
 ;; Requires every token to refuse as a pad constant, with the exact parse code.
 (def- bad-scalars! ((c Ctx) (x i64) (tokens (list str))) -> i64 (!io !ffi !dyn)
@@ -2601,6 +2658,111 @@
                                small-ns large-ns 10000000 7 50000)))
     (+ a nan bits fast)))
 
+;; The grouped plain dense transposed plane and the sparse dilated row,
+;; at the values their definitions give. Two groups of three channels
+;; with a bias pin the per-channel weight and input bases across batches.
+;; The sparse row holds one sample under a two-tap kernel dilated by
+;; three and padded by twenty, so live columns 17 and 20 sit between
+;; dilation gaps at 18 and 19 and empty columns on either side. Every
+;; empty column computes +0.0 plus a -0.0 bias, while a non-finite weight
+;; in the channel turns those same columns back into NaN.
+(def- test-plain-dense-and-sparse-row! ((c Ctx)) -> i64 (!io !ffi !dyn)
+  (let* ((g (list 2 4 3 4 6 3 2 1 1 1 1 1 1 2 3 3))
+         (x (mk c (rt/DT-F32) (list 2 4 3 4) 601))
+         (w (mk c (rt/DT-F32) (list 4 3 3 2) 602))
+         (bias (mk c (rt/DT-F32) (list 6) 603))
+         (a (check! c "grouped plain dense transposed with bias"
+                    (call! c "CPU_CONV_TRANSPOSE2D_FWD"
+                           (strs (list x w bias 2 4 3 4 6 3 2 1 1 1 1 0 0 1 1 2)))
+                    (list 2 6 3 3) (conv-t-expected g 601 602 603 0 0 0 0 (list))
+                    3.0e-6))
+         (one (mk-list c (rt/DT-F32) (list 1 1 1 1) (list 2.0)))
+         (taps (mk-list c (rt/DT-F32) (list 1 1 1 2) (list 3.0 5.0)))
+         (negz (mk-list c (rt/DT-F32) (list 1) (list (neg-zero))))
+         (y (call! c "CPU_CONV2D" (strs (list one taps negz 1 1 1 1 1 1 2 1 1 0 20 1 3 1))))
+         (b (check-elem! c "sparse dilated row first live column" y 17 10.0 0.0))
+         (d (check-elem! c "sparse dilated row second live column" y 20 6.0 0.0))
+         (e (check-bits! c "sparse dilated empty column before the live span is +0" y 0 0))
+         (f (check-bits! c "sparse dilated gap inside the live span is +0" y 18 0))
+         (h (check-bits! c "sparse dilated empty column after the live span is +0" y 37 0))
+         (nanw (mk-list c (rt/DT-F32) (list 1 1 1 2) (list (a-nan) 5.0)))
+         (yn (call! c "CPU_CONV2D"
+                    (strs (list one nanw negz 1 1 1 1 1 1 2 1 1 0 20 1 3 1))))
+         (i (check-nan! c "non-finite weight keeps the sparse empty column NaN" yn 0))
+         (j (check-nan! c "non-finite weight keeps the sparse dilation gap NaN" yn 18)))
+    (+ a b d e f h i j)))
+
+;; The plain dense plane's accumulation order and signed zeros, at the
+;; exact bits C gives. Input channels [1e8, -1e8, 1] under unit weights
+;; keep the 1, because the channels run ascending and the large pair
+;; cancels before the small one arrives; walking them backwards would
+;; absorb the 1 into -1e8 and answer 0.0. A tiny negative product that
+;; underflows keeps its sign when no bias and no padding follow it, while
+;; a kernel row that falls outside the input fuses a padded 0.0 * w onto
+;; that -0.0 and turns it into +0.0.
+(def- test-plain-dense-order-and-zeros! ((c Ctx)) -> i64 (!io !ffi !dyn)
+  (let* ((chans (mk-list c (rt/DT-F32) (list 1 3 1 1) (list 1.0e8 -1.0e8 1.0)))
+         (unit (mk-list c (rt/DT-F32) (list 3 1 1 1) (list 1.0 1.0 1.0)))
+         (a (check-elem! c "plain dense channels [1e8, -1e8, 1] keep the 1"
+                         (call! c "CPU_CONV_TRANSPOSE2D_FWD"
+                                (strs (list chans unit 0 1 3 1 1 1 1 1 0 0)))
+                         0 1.0 0.0))
+         (tiny (mk-list c (rt/DT-F32) (list 1 1 1 1) (list 1.0e-30)))
+         (negw (mk-list c (rt/DT-F32) (list 1 1 1 1) (list -1.0e-30)))
+         (b (check-bits! c "plain dense -0.0 underflow keeps its sign without a bias"
+                         (call! c "CPU_CONV_TRANSPOSE2D_FWD"
+                                (strs (list tiny negw 0 1 1 1 1 1 1 1 0 0)))
+                         0 2147483648))
+         ;; Two kernel rows over one input row and no padding. At output
+         ;; row 1 the descending walk reaches the live row first, where
+         ;; the product underflows to -0.0, and then a row past the end
+         ;; of the input, whose padded 0.0 * 1.0 folds it to +0.0.
+         (rows (mk-list c (rt/DT-F32) (list 1 1 2 1) (list 1.0 -1.0e-30)))
+         (d (check-bits! c "plain dense kernel row outside the input folds -0.0 to +0.0"
+                         (call! c "CPU_CONV_TRANSPOSE2D_FWD"
+                                (strs (list tiny rows 0 1 1 1 1 1 2 1 0 0)))
+                         1 0)))
+    (+ a b d)))
+
+;; A plane one output column wide, as patch tokens and as a dilated
+;; convolution. Both calls are sparse, so the tap intervals decide the
+;; result rather than a dense walk over the full kernel, and exact
+;; eighths let both outputs match the oracle bit for bit. The patch call
+;; has three batches and two output channels, so each channel must start
+;; in its own batch and step by Cout between tokens. Its width padding
+;; of two puts width tap kw=2 squarely on the single input column while
+;; keeping output width one, and Kh=48 with ph=26 keeps the call on the
+;; sparse path (624 < 864) with live height taps, so every batch reads
+;; its own input and weights through the sparse one-column branch. The
+;; convolution keeps one output column while padding both axes, dilating
+;; both axes by two, and striding the height by two. Each output then
+;; sums two live height taps and two live width taps per input channel,
+;; and either width padding, width dilation, or height stride moves
+;; that rectangle.
+(def- test-one-column-geometry! ((c Ctx)) -> i64 (!io !ffi !dyn)
+  (let* ((g (list 3 3 7 1 2 48 3 2 8 26 2 1 1 1 6 1))
+         (x (mk-exact c (list 3 3 7 1) 611))
+         (w (mk-exact c (list 2 3 48 3) 612))
+         (bias (mk-exact c (list 2) 614))
+         (a (check-exact! c "one-column patch tokens keep their batch and channel"
+                          (call! c "CPU_PATCH_EMBED"
+                                 (strs (list x w bias 3 3 7 1 2 48 3 2 8 26 2)))
+                          (list 3 6 2)
+                          (patch-expected-with (lambda (seed i) (eof seed i))
+                                               g 611 612 614 0 0 0 0 (list))))
+         (g2 (list 2 3 5 4 3 25 6 2 8 27 4 2 2 1 6 1))
+         (x2 (mk-exact c (list 2 3 5 4) 621))
+         (w2 (mk-exact c (list 3 3 25 6) 622))
+         (bias2 (mk-exact c (list 3) 623))
+         (b (check-exact! c "one-column dilated convolution keeps its tap rectangle"
+                          (call! c "CPU_CONV2D"
+                                 (strs (list x2 w2 bias2
+                                             2 3 5 4 3 25 6 2 8 27 4 2 2 1)))
+                          (list 2 3 6 1)
+                          (conv2-expected-with (lambda (seed i) (eof seed i))
+                                               g2 621 622 623 0 0 0 0 (list)))))
+    (fx+ a b)))
+
 ;; A grouped transposed call pulls apart per group, never globally. The
 ;; call is plain (stride and dilation one, no output padding) with a
 ;; positive flipped pad, so the fallback keys on each group's weights.
@@ -2732,7 +2894,9 @@
                     (test-m1-attn-exp-cutoff! c) (test-m1-split-order! c)
                     (test-m1-tagged-ptr! c) (test-m1-nola-reviewer! c)
                     (test-h3-grouped1d-cost! c) (test-m2-strided-trans-scaling! c)
-                    (test-c-matrix! c) (test-patch-sparse! c)
+                    (test-c-matrix! c) (test-patch-sparse! c) (test-plain-dense-and-sparse-row! c)
+                    (test-plain-dense-order-and-zeros! c)
+                    (test-one-column-geometry! c)
                     (test-grouped-transpose-groups! c)
                     (test-split-periodic-accepts! c)
                     (test-verb-ownership!) (test-poison!))))
