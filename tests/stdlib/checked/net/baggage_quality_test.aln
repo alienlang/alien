@@ -1,0 +1,379 @@
+;;; Host-side evidence gates for baggage_checked: actual allocations, external
+;;; Python ABNF differential oracle, scratch-library source mutants and loadable sizes.
+(import sh :as sh)
+(import str :as s)
+
+;; Require both successful execution and a genuine expected output token.
+(def- run ((repo str) (argv (list str)) (marker str)) -> str !exec
+  (let* ((r (sh/exec-in-dir repo nil (append (list "timeout" "120") argv) "")) (out (cat (at r 1) (at r 2))))
+    (if (and (fx= (at r 0) 0) (s/contains out marker)) out
+      (error (cat "FAIL baggage quality command " (format-sexp argv) "\n" out)))))
+;; Parse a mandatory decimal runtime counter, failing closed if it is absent.
+(def- counter ((out str) (key str)) -> i64
+  (let ((p (s/index-of out key)))
+    (if (null p) (error (cat "FAIL missing counter " key))
+      (let* ((tail (sub out (fx+ p (len key)) (len out))) (v (s/parse-uint (car (s/split-str tail " ")))))
+        (if (null v) (error (cat "FAIL malformed counter " key)) v)))))
+;; Check O1/O2/Os against identical setup, and prove the gate detects planted allocation.
+(def- allocations ((repo str) (alien str) (tmp str) (modes (list str))) -> i64 (!io !exec)
+  (if (null modes) 0
+    (let* ((mode (car modes)) (bin (sh/path-join tmp (cat "baggage_gc_" mode)))
+           (_build (run repo (list alien mode "--strict-types" "--caps" "none" "--lib-dir" "lib" "--file"
+                          "tests/stdlib/checked/net/baggage_checked_test.aln" "--bin" bin) "Built"))
+           (_main (run repo (list bin "--call" "main") "BAGGAGE_CHECKED_OK ALL_TESTS_PASSED"))
+           (zero (run repo (list bin "--gc-stats" "--gc-size" "65536" "--call" "gc-probe" "--args" "(0)") "ALLOC_BYTES="))
+           (many (run repo (list bin "--gc-stats" "--gc-size" "65536" "--call" "gc-probe" "--args" "(2000)") "ALLOC_BYTES="))
+           (planted (run repo (list bin "--gc-stats" "--gc-size" "65536" "--call" "gc-planted" "--args" "(2000)") "ALLOC_BYTES="))
+           (a0 (counter zero "ALLOC_BYTES=")) (an (counter many "ALLOC_BYTES=")) (ap (counter planted "ALLOC_BYTES=")))
+      (if (and (fx> a0 0) (fx= a0 an) (fx> ap an) (fx= (counter many "GC_COLLECTIONS=") 0))
+        (progn (print (cat "BAGGAGE_ALLOC_OK " mode " alloc0=" (str a0) " alloc2000=" (str an)
+                          " delta=0 planted_delta=" (str (fx- ap a0))))
+          (allocations repo alien tmp (cdr modes)))
+        (error (cat "FAIL allocation " mode "\n" zero many planted))))))
+;; Each accepted byte gets an independent exclusion fault in the production classifier.
+(def- token? ((c i64)) -> bool
+  (or (and (fx>= c 48) (fx<= c 57)) (and (fx>= c 65) (fx<= c 90)) (and (fx>= c 97) (fx<= c 122))
+      (fx= c 33) (fx= c 35) (fx= c 36) (fx= c 37) (fx= c 38) (fx= c 39) (fx= c 42)
+      (fx= c 43) (fx= c 45) (fx= c 46) (fx= c 94) (fx= c 95) (fx= c 96) (fx= c 124) (fx= c 126)))
+;; Independent W3C octet ranges for selecting non-equivalent mutants.
+(def- octet? ((c i64)) -> bool
+  (or (fx= c 33) (and (fx>= c 35) (fx<= c 43)) (and (fx>= c 45) (fx<= c 58))
+      (and (fx>= c 60) (fx<= c 91)) (and (fx>= c 93) (fx<= c 126))))
+;; Compile a real mutated module via a scratch --lib-dir. Compile failure is NOT a kill.
+(def- kill ((repo str) (alien str) (tmp str) (source str) (from str) (to str)) -> i64 (!fs !exec)
+  (let* ((dir (sh/path-join tmp "baggage_mut_lib")) (path (sh/path-join dir "baggage_checked.aln"))
+         (bin (sh/path-join tmp "baggage_mutant"))
+         (_unique (if (fx= (len (s/split-str source from)) 2) 0 (error (cat "FAIL nonunique mutant anchor " from))))
+         (_write (write-file path (s/replace-all source from to)))
+         (_build (run repo (list alien "-O2" "--strict-types" "--caps" "none" "--no-cache" "--lib-dir" dir "--lib-dir" "lib"
+                         "--file" "tests/stdlib/checked/net/baggage_checked_test.aln" "--bin" bin) "Built"))
+         (r (sh/exec-in-dir repo nil (list "timeout" "30" bin "--call" "main") ""))
+         (out (cat (at r 1) (at r 2))))
+    (if (and (not (fx= (at r 0) 0)) (or (s/contains out "FAIL") (s/contains out "LispError:"))) 1
+      (error (cat "FAIL surviving or unrelated mutant " from " => " to "\n" out)))))
+;; Walk independent per-byte classifier mutants, each justified by the exhaustive suite.
+(def- byte-mutants ((repo str) (alien str) (tmp str) (source str) (c i64) (prop bool) (n i64)) -> i64 (!fs !exec)
+  (if (fx= c 127) n
+    (let ((ok (if prop (octet? c) (token? c))) (fn (if prop "baggage-octet?" "baggage-tchar?")))
+      (byte-mutants repo alien tmp source (fx+ c 1) prop
+        (if ok (fx+ n (kill repo alien tmp source
+          (cat "(def " fn " ((b i64)) -> bool\n    (and (fixnump b)")
+          (cat "(def " fn " ((b i64)) -> bool\n    (and (not (fx= b " (str c) ")) (fixnump b)"))) n)))))
+;; Target policy, offset/counter reset, every metadata accessor, and emission faults.
+(def- targeted () -> (list (pair str str))
+  (list (cons "(i64-vec-set m 0 rc)" "(i64-vec-set m 0 -1)") (cons " 1 off)" " 1 -1)")
+    (cons " 2 mc)" " 2 0)") (cons " 3 pc)" " 3 0)") (cons " 4 pct)" " 4 0)")
+    (cons " 5 ec)" " 5 0)") (cons " 6 mx)" " 6 0)") (cons " 7 cn)" " 7 0)")
+    (cons " 8 ko)" " 8 -1)") (cons " 9 kl)" " 9 0)") (cons " 10 seen)" " 10 0)")
+    (cons " 11 (fx- 0 rc))" " 11 0)")
+    (cons "(get-i64 m 1)" "-1") (cons "(get-i64 m 2)" "-1") (cons "(get-i64 m 3)" "-1")
+    (cons "(get-i64 m 4)" "-1") (cons "(get-i64 m 5)" "-1") (cons "(get-i64 m 6)" "-1")
+    (cons "(get-i64 m 7)" "-1") (cons "(get-i64 m 8)" "-1") (cons "(get-i64 m 9)" "-1")
+    (cons "(get-i64 m 10)" "-1") (cons "(get-i64 m 11)" "-1")
+    (cons "(bounded? flags) (fx<= flags 15) (bounded? ml)" "(bounded? flags) (fx<= flags 16) (bounded? ml)")
+    (cons "((fx>= mc mm) (fail m -3 p))" "((fx> mc mm) (fail m -3 p))")
+    (cons "((fx= kl 0) (values ko 0 -1 0 ko err 0 0))" "(nil (values ko 0 -1 0 ko err 0 0))")
+    (cons "(values ko kl -1 0 eqp (if prop -10 -6) 0 0)" "(values ko kl -1 0 eqp (if prop -10 -5) 0 0)")
+    (cons "(fx= (fxand flags 2) 0)" "nil")
+    (cons "(and (fx= vl 0) (not (fx= (fxand flags 8) 0)))" "nil")
+    (cons "((not (fx= (fxand flags 4) 0)) (values pos -9 pc pct ec cn trim))" "(nil (values pos -9 pc pct ec cn trim))")
+    (cons "(u8-vec-set d p b)" "(u8-vec-set d p 0)")
+    (cons "(not (fx= need canonical-len))" "nil")))
+;; Replant all 22 review survivors: property/member iterators, lookup, spans and seen bits.
+(def- review-targeted () -> (list (pair str str))
+  (list
+    (cons "((fx= p end) (item-fail m end 1))" "((fx= p end) (item-fail m (fx+ end 1) 1))")
+    (cons "(item-fail m nxt -10)" "(item-fail m -1 -10)")
+    (cons "((not (fx= (u8-vec-ref buf p) 59)) (item-fail m p -10))"
+          "((not (fx= (u8-vec-ref buf p) 59)) (item-fail m -1 -10))")
+    (cons "((not (fx= (fxand flags 4) 0)) (item-fail m p -9))"
+          "((not (fx= (fxand flags 4) 0)) (item-fail m -1 -9))")
+    (cons "(let ((p (skip buf pos end)))\n         (cond\n           ((fx= p end) (item-fail m end 1))"
+          "(let ((p pos))\n         (cond\n           ((fx= p end) (item-fail m end 1))")
+    (cons "(item-fail m (skip buf (fx+ nxt 1) end) -4)" "(item-fail m -1 -4)")
+    (cons "(or (fx= q end) (fx= (u8-vec-ref buf q) 44))" "(fx= q end)")
+    (cons "((fx< rc 0) (item-fail m nxt rc))\n                ((and (fx< nxt end) (fx= (fxand flags 1) 0)"
+          "((fx< rc 0) (item-fail m -1 rc))\n                ((and (fx< nxt end) (fx= (fxand flags 1) 0)")
+    (cons "(item-fail m pos 1)" "(item-fail m end 1)")
+    (cons "(item-fail m p (if (fx= (fxand flags 1) 0) -4 1))" "(item-fail m p 1)")
+    (cons "(and (fx= kl (u8-vec-len key)) (same-key? buf ko key 0 kl))"
+          "(and (fx>= kl (u8-vec-len key)) (same-key? buf ko key 0 (u8-vec-len key)))")
+    (cons "(same-key? buf ko key 0 kl)" "(same-key? buf ko key 0 1)")
+    (cons "((fx>= mc mm) (item-fail m p -3))" "((fx> mc mm) (item-fail m p -3))")
+    (cons "(item-fail m (fx+ start ml) -2)" "(item-fail m (fx+ start ml) -3)")
+    (cons "(if (fx= (fxand flags 1) 0) (item-fail m p -4) m)" "m")
+    (cons "(if (fx< rc 0) (item-fail m nxt rc)" "(if (fx< rc 0) (item-fail m -1 rc)")
+    (cons "(or (fx= (u8-vec-len key) 0) (not (fx= (key-end key 0 (u8-vec-len key)) (u8-vec-len key))))"
+          "(or nil (not (fx= (key-end key 0 (u8-vec-len key)) (u8-vec-len key))))")
+    (cons "(fx- trim p)" "(fx- nxt p)")
+    (cons "(if (fx= vl 0) (fx+ eqp 1) vo)" "vo")
+    (cons "first flen (fxor seen 1) m)" "first flen seen m)")
+    (cons "first flen (fxor seen 1)))" "first flen seen))")
+    (cons "(fx+ pct np)" "pct")))
+;; Replant all seven final-review source lines, with three independent emitter-policy faults.
+(def- final-targeted () -> (list (pair str str))
+  (list
+    (cons "((fx> end (fx+ start (if (fx> ml (fx- 1152921504606846975 start))\n                             (fx- 1152921504606846975 start) ml))) -2)"
+          "((fx>= end (fx+ start (if (fx> ml (fx- 1152921504606846975 start))\n                             (fx- 1152921504606846975 start) ml))) -2)")
+    (cons "(let ((q (skip buf (fx+ nxt 1) end)))" "(let ((q (fx+ nxt 1)))")
+    (cons "(item-fail m (skip buf (fx+ nxt 1) end) -4)" "(item-fail m (fx+ nxt 1) -4)")
+    (cons "(let ((p (element buf pos end flags)))\n      (cond\n        ((fx= p end) (if (fx= (fxand flags 1) 0) (item-fail m p -4) m))"
+          "(let ((p pos))\n      (cond\n        ((fx= p end) (if (fx= (fxand flags 1) 0) (item-fail m p -4) m))")
+    (cons "(let ((p (element buf pos end flags)))\n      (cond\n        ((fx= p end) (if (fx= (fxand flags 1) 0) -4 cn))"
+          "(let ((p (element buf pos end 1)))\n      (cond\n        ((fx= p end) (if (fx= (fxand flags 1) 0) -4 cn))")
+    (cons "((fx> end (fx+ start (if (fx> ml (fx- 1152921504606846975 start))\n                             (fx- 1152921504606846975 start) ml))) dst)"
+          "((fx>= end (fx+ start (if (fx> ml (fx- 1152921504606846975 start))\n                             (fx- 1152921504606846975 start) ml))) dst)")
+    (cons "(let ((need (size-loop buf start end flags mm 0 0)))" "(let ((need (size-loop buf start end flags 1152921504606846975 0 0)))")
+    (cons "(let ((need (size-loop buf start end flags mm 0 0)))" "(let ((need (size-loop buf start end (fxand flags 11) mm 0 0)))")
+    (cons "(let ((need (size-loop buf start end flags mm 0 0)))" "(let ((need (size-loop buf start end (fxand flags 13) mm 0 0)))")))
+;; Boundary faults are not inversions: real bytes after end, huge-limit overflow and shifted OWS.
+;; Isolate each of the four clamp sites rather than letting one caller mask another.
+(def- boundary-targeted () -> (list (pair str str))
+  (list
+    (cons "(fx>= (fx- end i) 3)" "(fx>= (fx- end i) 2)")
+    (cons "(fx>= (fx- end i) 3)" "(fx>= (fx- end i) 1)")
+    (cons "((or (fx= eqp end) (not (fx= (u8-vec-ref buf eqp) 61)))"
+          "((or nil (not (fx= (u8-vec-ref buf eqp) 61)))")
+    (cons "(fx+ start (if (fx> max-len (fx- 1152921504606846975 start))\n                             (fx- 1152921504606846975 start) max-len))" "(fx+ start max-len)")
+    (cons "((fx> end (fx+ start (if (fx> ml (fx- 1152921504606846975 start))\n                             (fx- 1152921504606846975 start) ml))) -2)"
+          "((fx> end (fx+ start ml)) -2)")
+    (cons "((fx> end (fx+ start (if (fx> ml (fx- 1152921504606846975 start))\n                             (fx- 1152921504606846975 start) ml))) (item-fail m (fx+ start ml) -2))"
+          "((fx> end (fx+ start ml)) (item-fail m (fx+ start ml) -2))")
+    (cons "((fx> end (fx+ start (if (fx> ml (fx- 1152921504606846975 start))\n                             (fx- 1152921504606846975 start) ml))) dst)"
+          "((fx> end (fx+ start ml)) dst)")
+    (cons "(fx<= end (u8-vec-len buf))\n         (bounded? flags)"
+          "(fx<= end (fx+ (u8-vec-len buf) 1))\n         (bounded? flags)")
+    (cons "((and (bounded? end) (fx<= end (u8-vec-len buf)) (bounded? pos) (fx= pos (fx+ end 1))"
+          "((and (bounded? end) (bounded? pos) (fx= pos (fx+ end 1))")
+    (cons "(let ((q (skip buf (fx+ nxt 1) end)))" "(let ((q (fx+ nxt 2)))")))
+;; Every targeted fault must compile and fail a genuine exact conformance assertion or safety guard.
+(def- target-mutants ((repo str) (alien str) (tmp str) (source str) (xs (list (pair str str))) (n i64)) -> i64 (!fs !exec)
+  (if (null xs) n (target-mutants repo alien tmp source (cdr xs)
+    (fx+ n (kill repo alien tmp source (car (car xs)) (cdr (car xs)))))))
+;; Find a production expression boundary; comments contain no executable conditions.
+(def- expression-end ((src str) (i i64) (depth i64)) -> i64
+  (if (fx= i (len src)) i
+    (let ((c (byte src i)))
+      (cond ((fx= c 40) (expression-end src (fx+ i 1) (fx+ depth 1)))
+        ((fx= c 41) (if (fx= depth 1) (fx+ i 1) (expression-end src (fx+ i 1) (fx- depth 1))))
+        (t (expression-end src (fx+ i 1) depth))))))
+;; Scan to the next token, or past a source comment, without rebuilding strings.
+(def- whitespace-end ((src str) (i i64)) -> i64
+  (if (and (fx< i (len src)) (or (fx= (byte src i) 32) (fx= (byte src i) 10) (fx= (byte src i) 9)))
+    (whitespace-end src (fx+ i 1)) i))
+;; Atom boundaries suffice for this string-free production module.
+(def- atom-end ((src str) (i i64)) -> i64
+  (if (and (fx< i (len src)) (not (or (fx= (byte src i) 32) (fx= (byte src i) 10)
+    (fx= (byte src i) 9) (fx= (byte src i) 40) (fx= (byte src i) 41))))
+    (atom-end src (fx+ i 1)) i))
+;; Ignore header/doc comments and contract declarations, not executable predicates.
+(def- comment-end ((src str) (i i64)) -> i64
+  (if (and (fx< i (len src)) (not (fx= (byte src i) 10))) (comment-end src (fx+ i 1)) i))
+;; Every Boolean expression is independently negated, including compound conditions.
+(def- predicate? ((name str)) -> bool
+  (or (equal name "and") (equal name "or") (equal name "not") (equal name "fixnump")
+    (equal name "fx=") (equal name "fx<") (equal name "fx>") (equal name "fx<=") (equal name "fx>=")
+    (equal name "u64<=") (s/ends-with name "?")))
+;; Add unique spans; an if test can also be discovered as a Boolean expression.
+(def- add-span ((src str) (p i64) (spans (map i64 i64))) -> (map i64 i64)
+  (put spans p (if (fx= (byte src p) 40) (expression-end src p 0) (atom-end src p))))
+;; Include Boolean operands that are atoms or let expressions, not just predicate calls.
+(def- operand-spans ((src str) (i i64) (spans (map i64 i64))) -> (map i64 i64)
+  (let ((p (whitespace-end src i)))
+    (if (fx= (byte src p) 41) spans
+      (let ((end (if (fx= (byte src p) 40) (expression-end src p 0) (atom-end src p))))
+        (operand-spans src end (put spans p end))))))
+;; Enumerate every executable condition, skipping only unconditional cond defaults.
+(def- conditions ((src str) (i i64) (spans (map i64 i64))) -> (map i64 i64)
+  (cond ((fx= i (len src)) spans)
+    ((fx= (byte src i) 59) (conditions src (comment-end src i) spans))
+    ((fx= (byte src i) 40)
+     (let* ((p (whitespace-end src (fx+ i 1))) (end (atom-end src p)) (name (sub src p end)))
+       (cond ((or (equal name "requires") (equal name "ensures") (equal name "decreases"))
+              (conditions src (expression-end src i 0) spans))
+         ((predicate? name)
+          (conditions src (fx+ i 1)
+            (if (or (equal name "and") (equal name "or") (equal name "not"))
+              (operand-spans src end (add-span src i spans)) (add-span src i spans))))
+         ((equal name "if") (conditions src (fx+ i 1) (add-span src (whitespace-end src end) spans)))
+         (t (conditions src (fx+ i 1) spans)))))
+    (t (conditions src (fx+ i 1) spans))))
+;; One-based production line labels make each planted condition auditable.
+(def- line-at ((src str) (i i64) (end i64) (n i64)) -> i64
+  (if (fx= i end) n (line-at src (fx+ i 1) end (if (fx= (byte src i) 10) (fx+ n 1) n))))
+;; These two initial empty counters are unobservable: member discards ec, and size-loop
+;; discards ec too. Neither affects props' rc, next, trim or canonical length.
+(def- equivalent-condition? ((src str) (p i64) (test str)) -> bool
+  (and (equal test "(fx= vl 0)")
+    (or (equal (sub src (fx- p 33) p) "(props buf p end flags 0 pct (if ")
+        (equal (sub src (fx- p 32) p) "(props buf q end flags 0 kt (if "))))
+;; Run a compiled condition mutant with static narrowing disabled so even inverted
+;; fixnump tests compile; runtime type/memory/capability guards remain enabled.
+;; Compile errors are never kills; equivalent counters must actually survive.
+(def- condition-kill ((repo str) (alien str) (tmp str) (src str) (p i64) (end i64)) -> i64 (!io !fs !exec)
+  (let* ((dir (sh/path-join tmp "baggage_mut_lib"))
+         (path (sh/path-join dir "baggage_checked.aln"))
+         (bin (sh/path-join tmp "baggage_condition"))
+         (test (sub src p end))
+         (_write (write-file path (cat (sub src 0 p) "(not " test ")" (sub src end (len src)))))
+         (_build (run repo (list alien "-O2" "--no-typecheck" "--caps" "none" "--no-cache" "--lib-dir" dir "--lib-dir" "lib"
+                         "--file" "tests/stdlib/checked/net/baggage_checked_test.aln" "--bin" bin) "Built"))
+         (r (sh/exec-in-dir repo nil (list "timeout" "1" bin "--call" "main") ""))
+         (out (cat (at r 1) (at r 2)))
+         (line (line-at src 0 p 1))
+         (killed (and (not (fx= (at r 0) 0))
+                       (or (s/contains out "FAIL") (s/contains out "LispError:") (fx= (at r 0) 124)))))
+    (cond
+      ((and (equivalent-condition? src p test) (not killed) (fx= (at r 0) 0)
+            (s/contains out "BAGGAGE_CHECKED_OK ALL_TESTS_PASSED"))
+       (progn (print (cat "BAGGAGE_CONDITION_EQUIVALENT line=" (str line) " offset=" (str p) " dead_ec_counter")) 2))
+      (killed (progn (print (cat "BAGGAGE_CONDITION_KILLED line=" (str line) " offset=" (str p)
+                        " exit=" (str (at r 0)))) 1))
+      (t (progn (print (cat "BAGGAGE_CONDITION_SURVIVOR line=" (str line) " offset=" (str p) " test=" test)) 0)))))
+;; Sweep all spans in source order and report survivors without stopping at the first.
+(def- condition-loop ((repo str) (alien str) (tmp str) (src str) (spans (map i64 i64)) (xs (list i64))
+                     (k i64) (e i64)) -> (pair i64 i64) (!io !fs !exec)
+  (if (null xs) (cons k e)
+    (let ((r (condition-kill repo alien tmp src (car xs) (get spans (car xs)))))
+      (condition-loop repo alien tmp src spans (cdr xs) (fx+ k (if (fx= r 1) 1 0)) (fx+ e (if (fx= r 2) 1 0))))))
+;; Full condition inventory is generated from the unchanged shipped source, not a hand-picked subset.
+(def condition-sweep ((repo str) (alien str) (tmp str)) -> str (!io !fs !exec)
+  (let* ((src (read-file (sh/path-join repo "lib/checked_net_mods/baggage_checked.aln")))
+         (_mkdir (sh/mkdir-p (sh/path-join tmp "baggage_mut_lib")))
+         (_baseline-write (write-file (sh/path-join tmp "baggage_mut_lib/baggage_checked.aln") src))
+         (baseline (sh/path-join tmp "baggage_condition_baseline"))
+         (_baseline-build (run repo (list alien "-O2" "--no-typecheck" "--caps" "none" "--no-cache"
+           "--lib-dir" (sh/path-join tmp "baggage_mut_lib") "--lib-dir" "lib" "--file"
+           "tests/stdlib/checked/net/baggage_checked_test.aln" "--bin" baseline) "Built"))
+         (_baseline-run (run repo (list baseline "--call" "main") "BAGGAGE_CHECKED_OK ALL_TESTS_PASSED"))
+         (spans (conditions src 0 (map))) (xs (map-keys spans))
+         (r (condition-loop repo alien tmp src spans xs 0 0)) (k (car r)) (e (cdr r)))
+    (if (and (fx= (len xs) 252) (fx= e 2) (fx= k 250))
+      (cat "BAGGAGE_CONDITIONS total=252 compiled=252 equivalent=2 non_equivalent=250 killed=250 survivors=0")
+      (error (cat "FAIL condition coverage total=" (str (len xs)) " killed=" (str k)
+        " equivalent=" (str e) " survivors=" (str (fx- (fx- (len xs) k) e)))))))
+;; Run all classifier faults; no equivalent mutants or compile-error kills are counted.
+(def- mutants ((repo str) (alien str) (tmp str)) -> i64 (!io !fs !exec)
+  (let* ((source (read-file (sh/path-join repo "lib/checked_net_mods/baggage_checked.aln")))
+         (_mkdir (sh/mkdir-p (sh/path-join tmp "baggage_mut_lib")))
+         (final (target-mutants repo alien tmp source (final-targeted) 0))
+         (_final (if (fx= final 9)
+           (print "BAGGAGE_R3_FAULTS_OK planted=9 killed=9 survivors=0 line263=1/1 line299=1/1 line301=1/1 line334=1/1 line360=1/1 line390=1/1 line393=3/3")
+           (error "FAIL expected nine final-review faults")))
+         (_conditions (print (condition-sweep repo alien tmp)))
+         (r (target-mutants repo alien tmp source (review-targeted) 0))
+         (_review (if (fx= r 22) (print "BAGGAGE_REVIEW_FAULTS_OK planted=22 killed=22 survivors=0 of_the_22_planted_faults")
+                    (error "FAIL expected 22 review faults")))
+         (a (byte-mutants repo alien tmp source 33 nil r)) (b (byte-mutants repo alien tmp source 33 t a))
+         (n (target-mutants repo alien tmp source (targeted) b)))
+    (if (fx= n 221) (progn (print (cat "BAGGAGE_MUTANTS_OK non_equivalent=" (str n) " killed=" (str n)
+      " survivors=0 of_the_" (str n) "_planted_faults")) n) (error "FAIL expected 221 planted faults"))))
+;; Print a separate compiled assertion/safety kill for every isolated boundary fault.
+(def- boundary-mutants ((repo str) (alien str) (tmp str) (source str) (xs (list (pair str str)))
+                       (labels (list str)) (n i64)) -> i64 (!io !fs !exec)
+  (if (null xs) n
+    (let ((k (kill repo alien tmp source (car (car xs)) (cdr (car xs)))))
+      (progn (print (cat "BAGGAGE_BOUNDARY_KILLED " (car labels) " compiled=1 killed=" (str k)))
+        (boundary-mutants repo alien tmp source (cdr xs) (cdr labels) (fx+ n k))))))
+;; CI certifies the boundary faults and all prior policy survivors, plus distinct metadata/emitter faults.
+;; The expensive per-byte/condition inventory remains executable through main-exhaustive.
+(def- focused-mutants ((repo str) (alien str) (tmp str)) -> i64 (!io !fs !exec)
+  (let* ((source (read-file (sh/path-join repo "lib/checked_net_mods/baggage_checked.aln")))
+         (_mkdir (sh/mkdir-p (sh/path-join tmp "baggage_mut_lib")))
+         (boundary (boundary-mutants repo alien tmp source (boundary-targeted)
+           (list "line164_pct_need2" "line164_pct_need1" "line177_past_end_equal"
+             "line248_validate_clamp" "line263_size_clamp" "line348_lookup_clamp" "line390_emit_clamp"
+             "line79_end_len_plus1" "line286_pos_past_buffer" "line299_two_blanks") 0))
+         (_boundary (if (fx= boundary 10)
+           (print "BAGGAGE_BOUNDARY_FAULTS_OK planted=10 killed=10 past_end=3/3 clamp_sites=4/4 bounds=2/2 shifted_ows=1/1")
+           (error "FAIL expected ten isolated boundary faults")))
+         (policy (target-mutants repo alien tmp source (final-targeted) 0))
+         (distinct (target-mutants repo alien tmp source
+           (list (cons " 3 pc)" " 3 0)") (cons " 5 ec)" " 5 0)") (cons " 9 kl)" " 9 0)")
+             (cons "(u8-vec-set d p b)" "(u8-vec-set d p 0)") (cons "(not (fx= need canonical-len))" "nil")) 0)))
+    (if (and (fx= policy 9) (fx= distinct 5))
+      (progn (print "BAGGAGE_CI_MUTANTS_OK planted=24 compiled=24 killed=24 survivors=0 boundary=10 policy=9 distinct=5") 24)
+      (error "FAIL focused mutant counts"))))
+;; Decode a bounded ELF integer without losing fixnum-only accounting.
+(def- word ((s str) (p i64)) -> i64
+  (let ((v (bytes-u64-at s p))) (if (fixnump v) v (error "FAIL oversized ELF field"))))
+;; Sum actual PT_LOAD file bytes, excluding nonloadable ELF section/debug metadata.
+(def- loads ((s str) (p i64) (stride i64) (n i64) (acc i64)) -> i64
+  (if (fx= n 0) acc
+    (loads s (fx+ p stride) stride (fx- n 1)
+      (if (fx= (bytes-u32-at s p) 1) (fx+ acc (word s (fx+ p 32))) acc))))
+;; Decode an unsigned LEB128 section length, with bounded Wasm32 arithmetic.
+(def- leb ((s str) (p i64) (factor i64) (acc i64)) -> (values i64 i64)
+  (let ((b (byte s p)))
+    (if (fx< b 128) (values (fx+ acc (fx* b factor)) (fx+ p 1))
+      (leb s (fx+ p 1) (fx* factor 128) (fx+ acc (fx* (fxand b 127) factor))))))
+;; Count all standard Wasm sections and header, excluding custom/name sections.
+(def- wasm-loads ((s str) (p i64) (acc i64)) -> i64
+  (if (fx= p (len s)) acc
+    (bind (n q) (leb s (fx+ p 1) 1 0)
+      (wasm-loads s (fx+ q n) (if (fx= (byte s p) 0) acc (fx+ acc (fx- (fx+ q n) p)))))))
+;; Measure real full-API caller artifacts, never an unreferenced module shell.
+(def- size-one ((repo str) (alien str) (tmp str) (mode str) (target str)) -> i64 (!io !fs-ro !exec)
+  (let* ((wasm (equal target "wasm32-wasip1")) (bin (sh/path-join tmp (cat "baggage_size_" mode "_" target)))
+         (_build (run repo (append (list alien mode "--target" target "--strict-types" "--caps" "none")
+            (append (if wasm (list "--wasm-compact" "--wasm-no-tail-call") nil)
+              (list "--lib-dir" "lib" "--file" "tests/stdlib/checked/net/baggage_checked_test.aln"
+                    (if wasm "--out-obj" "--bin") bin))) "Built"))
+         (s (read-file bin))
+         (load (if wasm (wasm-loads s 8 8) (loads s (word s 32) (bytes-u16-at s 54) (bytes-u16-at s 56) 0))))
+    (progn (print (cat "BAGGAGE_SIZE " mode " " target " full_api_conformance_loadable=" (str load) " file=" (str (len s)))) load)))
+;; Exhaust both optimization levels on all three supported target families.
+(def- sizes ((repo str) (alien str) (tmp str) (modes (list str))) -> i64 (!io !fs-ro !exec)
+  (if (null modes) 0
+    (progn (size-one repo alien tmp (car modes) "x86-64-linux") (size-one repo alien tmp (car modes) "aarch64-linux")
+      (size-one repo alien tmp (car modes) "wasm32-wasip1") (sizes repo alien tmp (cdr modes)))))
+;; Python is exclusively an independent external ABNF reference, never a production codec.
+(def- python-oracle ((trials i64)) -> str
+  (cat "import os, random, re, struct, subprocess, sys, tempfile\ntrials = " (str trials) "\nrng = random.Random(135)\ntchar = re.compile(rb\"[!#$%&'*+.^_`|~0-9A-Za-z-]+\")\noctets = re.compile(rb'[\\x21\\x23-\\x2b\\x2d-\\x3a\\x3c-\\x5b\\x5d-\\x7e]*')\nws = re.compile(rb'[ \\t]*')\nhexes = set(b'0123456789abcdefABCDEF')\nclass Bad(Exception):\n    def __init__(self, code, off): self.code, self.off = code, off\n\ndef failure(rc, off): return (-1, 0, -1, 0, -1, 0, off, rc)\ndef skip(w, p, end): return ws.match(w, p, end).end()\ndef part(w, p, end, flags, prop):\n    ko = skip(w, p, end)\n    match = tchar.match(w, ko, end)\n    if match is None: raise Bad(-10 if prop else -5, ko)\n    ke = match.end()\n    eq = skip(w, ke, end)\n    if eq == end or w[eq] != 61:\n        if prop and (eq == end or w[eq] in b';,'): return (ko, ke-ko, -1, 0, eq, ke, ke-ko)\n        raise Bad(-10 if prop else -6, eq)\n    vo = skip(w, eq + 1, end)\n    ve = octets.match(w, vo, end).end()\n    if flags & 2:\n        q = w.find(b'%', vo, ve)\n        while q >= 0:\n            if q + 2 >= ve or w[q+1] not in hexes or w[q+2] not in hexes: raise Bad(-8, q)\n            q = w.find(b'%', q + 3, ve)\n    if ve < end and w[ve] not in b' \\t;,': raise Bad(-11 if prop else -7, ve)\n    if ve == vo and flags & 8: raise Bad(-12, vo)\n    after = skip(w, ve, end)\n    if after < end and w[after] not in b';,': raise Bad(-11 if prop else -7, after)\n    vl = ve - vo\n    return (ko, ke-ko, vo if vl else eq+1, vl, after, ve if vl else eq+1, ke-ko+1+vl)\ndef member(w, p, end, flags):\n    ko, kl, vo, vl, q, trim, cn = part(w, p, end, flags, False)\n    po, pl = -1, 0\n    while q < end and w[q] != 44:\n        if flags & 4: raise Bad(-9, q)\n        if po == -1: po = q\n        pk, nk, pv, nv, q, trim, nc = part(w, q+1, end, flags, True)\n        pl = trim - po\n        cn += 1 + nc\n    return (ko, kl, vo, vl, po, pl, q+1, 0), cn\ndef reference(w, flags, ml, mm):\n    if flags > 15: return -1, -1, 0, []\n    if len(w) > ml: return -2, ml, 0, []\n    result, cn, cursor = [], 0, 0\n    # Commas cannot occur in a key or value; split independently of iteration.\n    for chunk in w.split(b','):\n        end = cursor + len(chunk)\n        p = skip(w, cursor, end)\n        if p == end:\n            if not flags & 1: return -4, p, 0, []\n        else:\n            if len(result) >= mm: return -3, p, 0, []\n            try: item, nc = member(w, p, end, flags)\n            except Bad as e: return e.code, e.off, 0, []\n            cn += nc + bool(result)\n            result.append(item)\n        cursor = end + 1\n    return 0, len(w), cn, result\ndef member_iterator(w, pos, end, flags):\n    if flags > 15 or pos < 0 or pos > end+1 or end > len(w): return failure(-1, -1)\n    if pos == end+1: return failure(1, pos)\n    p = skip(w, pos, end)\n    if flags & 1:\n        while p < end and w[p] == 44: p = skip(w, p+1, end)\n    if p == end: return failure(1 if flags & 1 else -4, p)\n    if w[p] == 44: return failure(-4, p)\n    try: item, _ = member(w, p, end, flags)\n    except Bad as e: return failure(e.code, e.off)\n    q = item[6]\n    if q <= end and not flags & 1:\n        after = skip(w, q, end)\n        if after == end or w[after] == 44: return failure(-4, after)\n    return item\ndef property_iterator(w, pos, end, flags):\n    if flags > 15 or pos < 0 or pos > end or end > len(w): return failure(-1, -1)\n    p = skip(w, pos, end)\n    if p == end: return failure(1, end)\n    if w[p] != 59: return failure(-10, p)\n    if flags & 4: return failure(-9, p)\n    try: ko, kl, vo, vl, q, _, _ = part(w, p+1, end, flags, True)\n    except Bad as e: return failure(e.code, e.off)\n    if q < end and w[q] == 44: return failure(-10, q)\n    return (ko, kl, vo, vl, -1, 0, q, 0)\ndef lookup(w, flags, ml, mm, key):\n    if flags > 15: return failure(-1, -1)\n    if len(w) > ml: return failure(-2, ml)\n    if not key or tchar.fullmatch(key) is None: return failure(-1, -1)\n    rc, off, _, members = reference(w, flags, ml, mm)\n    if rc: return failure(rc, off)\n    matches = [m for m in members if w[m[0]:m[0]+m[1]] == key]\n    return matches[-1] if matches else failure(1, len(w))\n\ndef meta_reference(w, flags, rc, off, cn, members):\n    if rc: return (rc, off, 0, 0, 0, 0, 0, 0, -1, 0, 0, -rc)\n    pc, pct, ec, mx = 0, 0, 0, 0\n    for ko, kl, vo, vl, po, pl, nxt, _ in members:\n        ec += vl == 0\n        pct += w[vo:vo+vl].count(b'%')\n        trim = po+pl if po >= 0 else vo+vl\n        mx = max(mx, trim-ko)\n        if po >= 0:\n            pe = po+pl\n            for match in re.finditer(rb';', w[po:pe]):\n                pk, nk, pv, nv, _, _, _ = part(w, po+match.start()+1, pe, flags, True)\n                pc += 1\n                if pv >= 0:\n                    ec += nv == 0\n                    pct += w[pv:pv+nv].count(b'%')\n    empty = any(not chunk.strip(b' \\t') for chunk in w.split(b','))\n    seen = int(empty) | (2 if pct else 0) | (4 if pc else 0) | (8 if ec else 0)\n    return (0, len(w), len(members), pc, pct, ec, mx, cn, members[0][0] if members else -1, members[0][1] if members else 0, seen, 0)\n\nows = [b'', b' ', b'\\t', b' \\t  ']\nkeys = [b'k', b'k2', b'a', b'ab', b'ac', b'K', b'key-1', b'!#$%&*+.^_`|~', b'z012']\nvals = [b'', b'v', b'%20', b'%2G', b'%', b'abc', b'=:/[]{}?@', b'%ff%00', b'%2']\ndef validish():\n    out = []\n    for _ in range(rng.randrange(1, 7)):\n        m = rng.choice(ows) + rng.choice(keys) + rng.choice(ows) + b'=' + rng.choice(ows) + rng.choice(vals)\n        for __ in range(rng.randrange(4)):\n            m += rng.choice(ows) + b';' + rng.choice(ows) + rng.choice(keys)\n            if rng.randrange(2): m += rng.choice(ows) + b'=' + rng.choice(ows) + rng.choice(vals)\n        out.append(m + rng.choice(ows))\n    return b','.join(out)\ncorpus = bytearray()\ncounts, probes = {}, [0, 0, 0]\nfixtures = [b'', b',,', b'a=1,', b'a=1, ', b'a=1, ,b=2', b'a=1,  ,b=2', b'a=1,,b=2', b'a=1,b=2', b'a=1;p', b'a=%', b'a=1; p=2', b'a=1;  p=2', b'ab=1,ac=2', b'a=1,ab=2', b'ab=1,a=2', b'k=1,k2=2', b'k=;p=1', b'k=1,k=2', b'a', b'a=%', b'a=%A', b'a=1;p']\nguards = b'=,; \\t0123456789ABCDEFk%'\nassert len(guards) == 23\ndef record(w, flags, ml, mm):\n    rc, off, cn, members = reference(w, flags, ml, mm)\n    counts[rc] = counts.get(rc, 0) + 1\n    canonical = b','.join(re.sub(rb'[ \\t]', b'', c) for c in w.split(b',') if c.strip(b' \\t')) if rc == 0 else b''\n    assert len(canonical) == cn\n    corpus.extend(struct.pack('<BHHHBHH', flags, len(w), ml, mm, -rc, off + 1, cn))\n    corpus.extend(struct.pack('<12h', *meta_reference(w, flags, rc, off, cn, members)))\n    corpus.extend(w)\n    # Rotate every grammar byte immediately behind the excluded end.\n    # Truncated strict escapes get valid hex, and a missing '=' gets '='.\n    g = rng.randrange(len(guards))\n    guard = guards[g:] + guards[:g]\n    if w.endswith(b'%A'): guard = b'F' + guard[1:]\n    elif w.endswith(b'%'): guard = b'AF' + guard[2:]\n    elif w in (b'a', b'a=1;p'): guard = b'=' + guard[1:]\n    corpus.extend(guard)\n    corpus.extend(canonical)\n    checks = []\n    pos = 0\n    while True:\n        item = member_iterator(w, pos, len(w), flags)\n        checks.append((0, pos, len(w), b'', item))\n        if item[7]: break\n        if item[4] >= 0:\n            pp, pe = item[4], item[4]+item[5]\n            while True:\n                prop = property_iterator(w, pp, pe, flags)\n                checks.append((1, pp, pe, b'', prop))\n                if prop[7]: break\n                assert prop[6] > pp\n                pp = prop[6]\n        assert item[6] > pos\n        pos = item[6]\n    # Probe property errors even when member iteration fails first.\n    semicolon = w.find(b';')\n    pp = semicolon if semicolon >= 0 else 0\n    checks.append((1, pp, len(w), b'', property_iterator(w, pp, len(w), flags)))\n    checks.append((0, len(w)+1, len(w), b'', member_iterator(w, len(w)+1, len(w), flags)))\n    for key in (rng.choice(keys), b'a', b'ab', b'ac', b'k', b'missing'):\n        checks.append((2, 0, len(w), key, lookup(w, flags, ml, mm, key)))\n    corpus.extend(struct.pack('<H', len(checks)))\n    for kind, pos, end, key, item in checks:\n        corpus.extend(struct.pack('<BHHH', kind, pos, end, len(key)))\n        corpus.extend(key)\n        corpus.extend(struct.pack('<8h', *item))\n        probes[kind] += 1\nfor i in range(trials//4):\n    flags = rng.randrange(20)\n    w = validish() if i % 5 else bytes(rng.randrange(256) for _ in range(rng.randrange(80)))\n    if i % 5 in (1, 2):\n        data = bytearray(w)\n        for _ in range(rng.randrange(1, 5)):\n            if data: data[rng.randrange(len(data))] = rng.randrange(256)\n        w = bytes(data)\n    if i < len(fixtures)*20:\n        w, flags = fixtures[i//20], i % 20\n    elif i % 17 == 0: w = fixtures[(i//17) % len(fixtures)]\n    mm = sum(bool(c.strip(b' \\t')) for c in w.split(b','))\n    # Every generated wire/policy gets the same four exact/limit-1 configurations.\n    for ml, cap in ((len(w), mm), (max(0,len(w)-1), mm), (len(w), max(0,mm-1)), (max(0,len(w)-1), max(0,mm-1))):\n        record(w, flags, ml, cap)\nassert all(code in counts for code in range(-12,1)), counts\nwith tempfile.TemporaryDirectory(prefix='baggage-oracle-') as td:\n    path = os.path.join(td, 'corpus')\n    with open(path, 'wb') as f: f.write(corpus)\n    r = subprocess.run([sys.argv[1], '--call', 'oracle', '--file-arg', path], capture_output=True, timeout=90)\n    if r.returncode or ('BAGGAGE_ORACLE_OK trials=%d' % trials).encode() not in r.stdout:\n        sys.stdout.buffer.write(r.stdout); sys.stderr.buffer.write(r.stderr); raise SystemExit(1)\nprint('BAGGAGE_PYTHON_OK trials=%d full_api_records=%d full_meta_records=%d limit_configurations=4 full_2x2_limit_matrix grammar_after_end=23 member_probes=%d property_probes=%d lookup_probes=%d exact_codes_offsets_all_8_slots codes=' % (trials, trials, trials, *probes) + ','.join(str(c) + ':' + str(counts[c]) for c in sorted(counts)))\n"))
+;; Actual timing source is appended to the pure suite in scratch, keeping its io cap separate.
+(def- timing-source () -> str
+  "\n;; Deterministic 2x count checks plus equal-count, same-input early/full timing ratio.\n(def timing () -> str !io\n  (let* ((v (stress-fill (u8-vec-make 40000 0) 0 5000)) ((m !i64-vec) (b/baggage-meta-new))\n         ((warm !i64-vec) (timed-loop v 100 39999 40000 5000 m))\n         (start (sys-time-ns)) ((done !i64-vec) (timed-loop v 1000 39999 40000 5000 warm))\n         (ns (fx- (sys-time-ns) start)) (rc (b/baggage-meta-rc done))\n         (huge (u8-vec-set (u8-vec-set (u8-vec-make 1048576 118) 0 107) 1 61)) ((h !i64-vec) (b/baggage-meta-new))\n         (hs (sys-time-ns)) ((hd !i64-vec) (timed-loop huge 100 1048576 8192 64 h))\n         (hn (fx- (sys-time-ns) hs)) (hr (b/baggage-meta-rc hd)) (ho (b/baggage-meta-err-off hd))\n         (fs (sys-time-ns)) ((fd !i64-vec) (timed-loop huge 100 1048576 1048576 64 hd))\n         (fn (fx- (sys-time-ns) fs)) (fr (b/baggage-meta-rc fd))\n         ((guard !u8-vec) (u8-vec-make 8 170)) (es (sys-time-ns))\n         ((ed !u8-vec) (emitter-timed-loop huge 10000 guard))\n         (en (fx- (sys-time-ns) es)))\n    (progn (eqn \"timing rc\" rc 0) (eqn \"early rc\" hr -2)\n      (eqn \"early offset\" ho 8192) (canary ed 0 8)\n      (eqn \"full scan rc\" fr 0) (eqn \"full scan length\" (b/baggage-meta-canon-len fd) 1048576)\n      (yes \"early refusal 5x faster than full scan\" (and (fx> hn 0) (fx> fn (fx* hn 5))))\n      (let* (((small !i64-vec) (b/baggage-validate-into v 0 19999 0 40000 5000 (b/baggage-meta-new))))\n        (progn (eqn \"scaling small rc\" (b/baggage-meta-rc small) 0)\n          (eqn \"scaling members 2x\" (b/baggage-meta-member-count done) (fx* 2 (b/baggage-meta-member-count small)))\n          (eqn \"scaling properties 2x\" (b/baggage-meta-prop-count done) (fx* 2 (b/baggage-meta-prop-count small)))\n          (eqn \"scaling canonical bytes 2x\" (fx+ 1 (b/baggage-meta-canon-len done))\n            (fx* 2 (fx+ 1 (b/baggage-meta-canon-len small))))))\n      (cat \"BAGGAGE_TIMING ns=\" (str ns) \" bytes=39999000 early_ns=\" (str hn) \" full_scan_ns=\" (str fn) \" same_input_equal_count_ratio_gt=5 refusals=100 full_scans=100 emitter_room_ns=\" (str en) \" emitter_refusals=10000 deterministic_scaling=2x\"))))\n")
+;; The fast tier keeps core and O2 allocations; the default tier adds focused evidence.
+(def main-fast ((repo str) (alien str) (tmp str) (bin str)) -> str (!io !exec)
+  (progn (allocations repo alien tmp (list "-O2"))
+    (print "[INFO] baggage focused oracle, mutants, size matrix and scaling: default tier")
+    "BAGGAGE_QUALITY_OK ALL_TESTS_PASSED"))
+;; Missing Python skips only its independent oracle, never mutations/sizes/checks.
+(def- oracle-check ((repo str) (bin str) (trials i64)) -> i64 (!io !exec)
+  (let ((python (sh/which "python3")))
+    (if (null python) (progn (print "[SKIP] baggage Python oracle: python3 not found") 0)
+      (progn (print (s/trim (run repo (list python "-c" (python-oracle trials) bin) (cat "BAGGAGE_PYTHON_OK trials=" (str trials))))) 0))))
+;; A scan inserted before byte-limit refusal must fail the relative timing assertion.
+(def- timing-control ((repo str) (alien str) (tmp str) (tsrc str)) -> i64 (!io !fs !exec)
+  (let* ((src (read-file (sh/path-join repo "lib/checked_net_mods/baggage_checked.aln")))
+         (anchor "(fail m -2 (fx+ start max-len))")
+         (fault "(let (((scanned !i64-vec) (validate-loop buf start end flags max-members 0 0 0 0 0 0 -1 0 0 m))) (fail scanned -2 (fx+ start max-len)))")
+         (dir (sh/path-join tmp "baggage_mut_lib")) (bin (sh/path-join tmp "baggage_timing_control"))
+         (_unique (if (fx= (len (s/split-str src anchor)) 2) 0 (error "FAIL timing fault anchor")))
+         (_write (write-file (sh/path-join dir "baggage_checked.aln") (s/replace-all src anchor fault)))
+         (_build (run repo (list alien "-O2" "--strict-types" "--caps" "io" "--no-cache" "--lib-dir" dir "--lib-dir" "lib"
+                           "--file" tsrc "--bin" bin) "Built"))
+         (r (sh/exec-in-dir repo nil (list "timeout" "30" bin "--call" "timing") "")))
+    (if (and (not (fx= (at r 0) 0)) (s/contains (cat (at r 1) (at r 2)) "FAIL early refusal 5x faster than full scan"))
+      (progn (print "BAGGAGE_TIMING_CONTROL_OK scan_before_refusal_fault_killed=1") 0)
+      (error (cat "FAIL timing control " (at r 1) (at r 2))))))
+;; Default CI is bounded; the complete historical mutation inventory is an explicit local certification.
+(def- main-evidence ((repo str) (alien str) (tmp str) (bin str) (exhaustive bool)) -> str (!io !fs !exec)
+  (let* ((_alloc (allocations repo alien tmp (list "-O1" "-O2" "-Os")))
+         (_oracle (oracle-check repo bin (if exhaustive 60000 4000)))
+         (_mutants (if exhaustive (progn (focused-mutants repo alien tmp) (mutants repo alien tmp))
+                      (focused-mutants repo alien tmp)))
+         (_sizes (sizes repo alien tmp (list "-O2" "-Os")))
+         (tsrc (sh/path-join tmp "baggage_timing.aln")) (tbin (sh/path-join tmp "baggage_timing"))
+         (_write (write-file tsrc (cat (read-file (sh/path-join repo "tests/stdlib/checked/net/baggage_checked_test.aln")) (timing-source))))
+         (_build (run repo (list alien "-O2" "--strict-types" "--caps" "io" "--lib-dir" "lib" "--file" tsrc "--bin" tbin) "Built"))
+         (timed (run repo (list tbin "--call" "timing") "deterministic_scaling=2x"))
+         (_control (timing-control repo alien tmp tsrc)))
+    (progn (print (s/trim timed)) "BAGGAGE_QUALITY_OK ALL_TESTS_PASSED")))
+;; Run all CI gates with a representative full-API oracle and all named boundary/policy faults.
+(def main ((repo str) (alien str) (tmp str) (bin str)) -> str (!io !fs !exec)
+  (main-evidence repo alien tmp bin nil))
+;; Retain every per-byte and condition mutant and the 60000-record oracle outside the CI deadline.
+;; Run built binaries: "$quality" --call main-exhaustive --args "(\"$PWD\" \"$PWD/build/alien\" \"$tmp\" \"$caller\")"
+(def main-exhaustive ((repo str) (alien str) (tmp str) (bin str)) -> str (!io !fs !exec)
+  (main-evidence repo alien tmp bin t))

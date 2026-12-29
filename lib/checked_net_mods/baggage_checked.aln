@@ -1,0 +1,395 @@
+;;; W3C Baggage Candidate Recommendation Section 3.2 ASCII wire grammar.
+;;; W3C grammar covers tokens, octets, OWS, properties and empty values. This
+;;; codec's strict policy rejects empty elements by default and refuses the 65th
+;;; member instead of truncating at the W3C minimum processing capacity of 64.
+;;; Last-key-wins is this lookup API's rule, not a W3C duplicate-key mandate.
+;;; Unlike lib/otel/context.aln, default flags refuse "", accept "k=%" verbatim,
+;;; and preserve doubled keys during emission; otel accepts "", requires %XX,
+;;; and normalizes doubled keys to the last occurrence.
+;;; Zero imports, fixnum arithmetic, O(N) forward-only scanners, O(1) stack.
+;;; Every recursive loop calls only itself, including compact Wasm without tail calls.
+;;; Flags: 0 default, 1 allow empty list elements, 2 strict percent escapes,
+;;; 4 forbid properties, 8 forbid empty values; unknown bits fail closed.
+;;; Duplicate keys are allowed. Lookup returns the last exact, case-sensitive key.
+;;; Limits are caller-configurable; default helpers return 8192 bytes and 64 members.
+;;; Errors: -1 bounds/config/short output, -2 byte limit, -3 member limit,
+;;; -4 empty list element, -5 member key, -6 missing member '=', -7 member value,
+;;; -8 invalid percent escape, -9 forbidden property, -10 property key/syntax,
+;;; -11 property value, -12 forbidden empty value (including explicit property '=').
+;;; Config checks precede subtraction/scanning; otherwise first left-to-right error wins.
+;;; Percent errors point at '%', missing tokens at the expected byte (end at EOF).
+;;; -2 offset=start+max-len (first over-budget byte); -3 offset=first key byte
+;;; of the first over-budget member after OWS; -12 offset=first byte after '='
+;;; and following OWS, or end at EOF (the empty value's expected position).
+;;; Meta[0..11]: rc (0 success), absolute error offset (end on success, -1 config),
+;;; members, properties, percent signs in values, explicit empty values, maximum
+;;; trimmed member wire bytes, canonical length, first key offset/length,
+;;; seen bits (1 empty element, 2 percent, 4 property, 8 empty value), error kind (-rc).
+;;; Errors reset counters to zero, first key offset to -1; short meta is untouched,
+;;; as are slots >=12. Accessors reject raw non-fixnum slot contents without boxing.
+;;; Member iterator[0..7]: key offset/length, value offset/length, properties offset/
+;;; length (includes leading ';', excludes trailing OWS), next position, rc.
+;;; Property iterator uses the same layout with props offset=-1, props length=0;
+;;; absent property value has offset=-1, length=0. Iterator rc: 0 item, 1 exhausted,
+;;; negative error; next is the absolute error offset on error. A trailing comma is
+;;; refused on the call returning the preceding member, exactly like validation.
+;;; Lookup uses the member layout, rc=1 absent; any malformed suffix clears a match.
+;;; Canonical emission preserves key/value/property bytes, order and duplicates,
+;;; drops empty elements and all OWS, and inserts ',' and ';' without spaces.
+;;; Emitter takes the exact length from baggage-canonical-size. It checks destination
+;;; bounds and that room in O(1) BEFORE scanning, then verifies the supplied length
+;;; against the complete source before writing. Errors leave dst untouched.
+;;; All -into, -check, -size, iterators, lookup and accessors allocate zero bytes at
+;;; -O1/-O2/-Os. Convenience validate/valid? allocate one 12-slot metadata vector.
+(module baggage_checked
+  (export baggage-flag-none baggage-flag-allow-empty-elements baggage-flag-strict-pct-encode
+          baggage-flag-forbid-properties baggage-flag-forbid-empty-value
+          baggage-default-max-len baggage-default-max-members baggage-meta-len baggage-meta-new
+          baggage-meta-rc baggage-meta-err-off baggage-meta-member-count baggage-meta-prop-count
+          baggage-meta-pct-count baggage-meta-empty-val-count baggage-meta-max-member-bytes
+          baggage-meta-canon-len baggage-meta-first-key-off baggage-meta-first-key-len
+          baggage-meta-flags-seen baggage-meta-err-kind baggage-tchar? baggage-octet?
+          baggage-validate-into baggage-check baggage-validate baggage-valid? baggage-canonical-size
+          baggage-next-member-into baggage-next-prop-into baggage-find-last-into baggage-emit-canonical-into)
+
+  ;; Default W3C policy allows duplicates, properties and empty values.
+  (def baggage-flag-none () -> i64 0)
+  ;; Permit empty comma-delimited elements, which do not count as members.
+  (def baggage-flag-allow-empty-elements () -> i64 1)
+  ;; Validate every value percent sign as an exact two-hex-digit escape.
+  (def baggage-flag-strict-pct-encode () -> i64 2)
+  ;; Refuse the first property separator.
+  (def baggage-flag-forbid-properties () -> i64 4)
+  ;; Refuse explicit empty member and property values.
+  (def baggage-flag-forbid-empty-value () -> i64 8)
+  ;; Default maximum total header bytes.
+  (def baggage-default-max-len () -> i64 8192)
+  ;; Default maximum nonempty members.
+  (def baggage-default-max-members () -> i64 64)
+  ;; Required reusable metadata length.
+  (def baggage-meta-len () -> i64 12)
+  ;; Allocate one metadata vector; hot callers allocate this only once.
+  (def baggage-meta-new () -> !i64-vec (i64-vec-make 12 0))
+
+  ;; Only nonnegative bounded fixnums can reach arithmetic or buffer indexing.
+  (def- bounded? ((x i64)) -> bool
+    (and (fixnump x) (fx>= x 0)))
+  ;; Validate arguments in O(1), before end-start or buffer scanning.
+  (def- args? ((buf &u8-vec) (start i64) (end i64) (flags i64) (ml i64) (mm i64)) -> bool
+    (and (bounded? start) (bounded? end) (fx<= start end) (fx<= end (u8-vec-len buf))
+         (bounded? flags) (fx<= flags 15) (bounded? ml) (bounded? mm)))
+  ;; Safe metadata read: range-check the RAW u64 before conversion can allocate.
+  (def- get-i64 ((m &i64-vec) (i i64)) -> i64
+    (if (and (fixnump i) (fx>= i 0) (fx< i (i64-vec-len m)))
+      (let ((raw (u64+ (i64-vec-ref m i) 1152921504606846976)))
+        (if (u64<= raw 2305843009213693951)
+          (let ((v (u64->i64 (u64- raw 1152921504606846976)))) (if (fixnump v) v -1)) -1)) -1))
+  ;; Status also guards raw contents locally, not after an allocating i64 return.
+  (def baggage-meta-rc ((m &i64-vec)) -> i64
+    (if (fx< (i64-vec-len m) 12) -1
+      (let ((raw (u64+ (i64-vec-ref m 0) 1152921504606846976)))
+        (if (u64<= raw 2305843009213693951)
+          (let ((v (u64->i64 (u64- raw 1152921504606846976)))) (if (fixnump v) v -1)) -1))))
+  ;; Absolute error offset, or end on success.
+  (def baggage-meta-err-off ((m &i64-vec)) -> i64 (if (fx< (i64-vec-len m) 12) -1 (get-i64 m 1)))
+  ;; Count nonempty list members.
+  (def baggage-meta-member-count ((m &i64-vec)) -> i64 (if (fx< (i64-vec-len m) 12) -1 (get-i64 m 2)))
+  ;; Count properties, with or without values.
+  (def baggage-meta-prop-count ((m &i64-vec)) -> i64 (if (fx< (i64-vec-len m) 12) -1 (get-i64 m 3)))
+  ;; Count percent signs in member and property values.
+  (def baggage-meta-pct-count ((m &i64-vec)) -> i64 (if (fx< (i64-vec-len m) 12) -1 (get-i64 m 4)))
+  ;; Count explicit empty values, not valueless properties.
+  (def baggage-meta-empty-val-count ((m &i64-vec)) -> i64 (if (fx< (i64-vec-len m) 12) -1 (get-i64 m 5)))
+  ;; Maximum trimmed member wire length, including internal OWS.
+  (def baggage-meta-max-member-bytes ((m &i64-vec)) -> i64 (if (fx< (i64-vec-len m) 12) -1 (get-i64 m 6)))
+  ;; Exact emitted canonical byte count.
+  (def baggage-meta-canon-len ((m &i64-vec)) -> i64 (if (fx< (i64-vec-len m) 12) -1 (get-i64 m 7)))
+  ;; Absolute first key offset, or -1 for an empty accepted list.
+  (def baggage-meta-first-key-off ((m &i64-vec)) -> i64 (if (fx< (i64-vec-len m) 12) -1 (get-i64 m 8)))
+  ;; First key length, or zero for an empty accepted list.
+  (def baggage-meta-first-key-len ((m &i64-vec)) -> i64 (if (fx< (i64-vec-len m) 12) -1 (get-i64 m 9)))
+  ;; Observed empty-element, percent, property and empty-value bits.
+  (def baggage-meta-flags-seen ((m &i64-vec)) -> i64 (if (fx< (i64-vec-len m) 12) -1 (get-i64 m 10)))
+  ;; Positive error number, zero on success.
+  (def baggage-meta-err-kind ((m &i64-vec)) -> i64 (if (fx< (i64-vec-len m) 12) -1 (get-i64 m 11)))
+  ;; Reset all twelve slots, preserving every tail slot and all short vectors.
+  (def- meta-write ((m !i64-vec) (rc i64) (off i64) (mc i64) (pc i64) (pct i64) (ec i64)
+                    (mx i64) (cn i64) (ko i64) (kl i64) (seen i64)) -> !i64-vec
+    (if (fx< (i64-vec-len m) 12) m
+      (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set
+        (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set
+          (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set m 0 rc) 1 off) 2 mc) 3 pc)
+          4 pct) 5 ec) 6 mx) 7 cn) 8 ko) 9 kl) 10 seen) 11 (fx- 0 rc))))
+  ;; Fail closed, dropping all counters and prior key spans.
+  (def- fail ((m !i64-vec) (rc i64) (off i64)) -> !i64-vec
+    (meta-write m rc off 0 0 0 0 0 0 -1 0 0))
+  ;; RFC 9110 token byte, excluding all separators.
+  (def baggage-tchar? ((b i64)) -> bool
+    (and (fixnump b) (fx>= b 33) (fx<= b 126)
+      (not (or (fx= b 34) (fx= b 40) (fx= b 41) (fx= b 44) (fx= b 47)
+               (and (fx>= b 58) (fx<= b 64)) (and (fx>= b 91) (fx<= b 93))
+               (fx= b 123) (fx= b 125)))))
+  ;; W3C baggage-octet: visible ASCII excluding quote, comma, semicolon, backslash.
+  (def baggage-octet? ((b i64)) -> bool
+    (and (fixnump b) (fx>= b 33) (fx<= b 126)
+      (not (or (fx= b 34) (fx= b 44) (fx= b 59) (fx= b 92)))))
+  ;; HTTP OWS is SP or HTAB only.
+  (def- ows? ((b i64)) -> bool (or (fx= b 32) (fx= b 9)))
+  ;; ASCII hexadecimal digit predicate.
+  (def- hex? ((b i64)) -> bool
+    (or (and (fx>= b 48) (fx<= b 57)) (and (fx>= b 65) (fx<= b 70))
+        (and (fx>= b 97) (fx<= b 102))))
+  ;; Forward OWS scan, never recursing into another scanner.
+  (def- skip ((buf &u8-vec) (i i64) (end i64)) -> i64
+    (requires (fx<= i end)) (decreases (fx- end i))
+    (if (and (fx< i end) (ows? (u8-vec-ref buf i))) (skip buf (fx+ i 1) end) i))
+  ;; Forward key scan, stopping at its first non-token byte.
+  (def- key-end ((buf &u8-vec) (i i64) (end i64)) -> i64
+    (requires (fx<= i end)) (decreases (fx- end i))
+    (if (and (fx< i end) (baggage-tchar? (u8-vec-ref buf i))) (key-end buf (fx+ i 1) end) i))
+  ;; Scan value once; returns end, rc, percent count. Delimiters and OWS stop it.
+  (def- value-end ((buf &u8-vec) (i i64) (end i64) (flags i64) (pct i64) (err i64)) -> (values i64 i64 i64)
+    (requires (fx<= i end))
+    (decreases (fx- end i))
+    (if (fx= i end)
+      (values i 0 pct)
+      (let ((b (u8-vec-ref buf i)))
+        (cond
+          ((or (ows? b) (fx= b 44) (fx= b 59)) (values i 0 pct))
+          ((not (baggage-octet? b)) (values i err pct))
+          ((fx= b 37)
+           (cond
+             ((fx= (fxand flags 2) 0)
+              (value-end buf (fx+ i 1) end flags (fx+ pct 1) err))
+             ((and (fx>= (fx- end i) 3) (hex? (u8-vec-ref buf (fx+ i 1)))
+                   (hex? (u8-vec-ref buf (fx+ i 2))))
+              (value-end buf (fx+ i 3) end flags (fx+ pct 1) err))
+             (t (values i -8 pct))))
+          (t (value-end buf (fx+ i 1) end flags pct err))))))
+  ;; Parse one member or property key/value. Returns key/value spans, stop, rc, pct,
+  ;; canonical bytes; stop points at the error on failure. It never calls a driver.
+  (def- part ((buf &u8-vec) (pos i64) (end i64) (flags i64) (prop bool))
+             -> (values i64 i64 i64 i64 i64 i64 i64 i64)
+    (let* ((ko (skip buf pos end)) (ke (key-end buf ko end)) (kl (fx- ke ko))
+           (eqp (skip buf ke end)) (err (if prop -10 -5)))
+      (cond
+        ((fx= kl 0) (values ko 0 -1 0 ko err 0 0))
+        ((or (fx= eqp end) (not (fx= (u8-vec-ref buf eqp) 61)))
+         (if (and prop (or (fx= eqp end) (fx= (u8-vec-ref buf eqp) 59) (fx= (u8-vec-ref buf eqp) 44)))
+           (values ko kl -1 0 eqp 0 0 kl)
+           (values ko kl -1 0 eqp (if prop -10 -6) 0 0)))
+        (t
+         (let ((vo (skip buf (fx+ eqp 1) end)))
+           (bind (ve rc pct) (value-end buf vo end flags 0 (if prop -11 -7))
+             (let* ((vl (fx- ve vo)) (nxt (skip buf ve end)))
+               (cond
+                 ((fx< rc 0) (values ko kl vo vl ve rc pct 0))
+                 ((and (fx= vl 0) (not (fx= (fxand flags 8) 0)))
+                  (values ko kl vo vl vo -12 pct 0))
+                 ((and (fx< nxt end) (not (or (fx= (u8-vec-ref buf nxt) 59) (fx= (u8-vec-ref buf nxt) 44))))
+                  (values ko kl vo vl nxt (if prop -11 -7) pct 0))
+                 (t (values ko kl (if (fx= vl 0) (fx+ eqp 1) vo) vl nxt 0 pct (fx+ (fx+ kl vl) 1)))))))))))
+  ;; Consume properties iteratively; retain the last non-OWS end for trimmed bytes.
+  (def- props ((buf &u8-vec) (pos i64) (end i64) (flags i64) (pc i64) (pct i64)
+               (ec i64) (cn i64) (trim i64)) -> (values i64 i64 i64 i64 i64 i64 i64)
+    (requires (fx<= pos end))
+    (decreases (fx- end pos))
+    (cond
+      ((or (fx= pos end) (fx= (u8-vec-ref buf pos) 44))
+       (values pos 0 pc pct ec cn trim))
+      ((not (fx= (fxand flags 4) 0)) (values pos -9 pc pct ec cn trim))
+      (t
+       (bind (ko kl vo vl nxt rc np nc) (part buf (fx+ pos 1) end flags t)
+         (if (fx< rc 0) (values nxt rc pc pct ec cn trim)
+           (props buf nxt end flags (fx+ pc 1) (fx+ pct np)
+             (fx+ ec (if (and (fx>= vo 0) (fx= vl 0)) 1 0)) (fx+ cn (fx+ nc 1))
+             (if (fx>= vo 0) (fx+ vo vl) (fx+ ko kl))))))))
+  ;; Parse exactly one nonempty member, using only forward DAG scanners.
+  (def- member ((buf &u8-vec) (pos i64) (end i64) (flags i64))
+               -> (values i64 i64 i64 i64 i64 i64 i64 i64)
+    (bind (ko kl vo vl p rc pct cn) (part buf pos end flags nil)
+      (if (fx< rc 0) (values ko kl vo vl -1 0 p rc)
+        (bind (nxt pr pc np ec nc trim) (props buf p end flags 0 pct (if (fx= vl 0) 1 0) cn (fx+ vo vl))
+          (values ko kl vo vl (if (fx> pc 0) p -1) (if (fx> pc 0) (fx- trim p) 0) nxt pr)))))
+  ;; Fold all members once. Limits count only nonempty elements, never properties.
+  (def- validate-loop ((buf &u8-vec) (pos i64) (end i64) (flags i64) (mm i64)
+                       (mc i64) (pc i64) (pct i64) (ec i64) (mx i64) (cn i64)
+                       (first i64) (flen i64) (seen i64) (m !i64-vec)) -> !i64-vec
+    (requires (fx<= pos end))
+    (decreases (fx- end pos))
+    (let ((p (skip buf pos end)))
+      (cond
+        ((or (fx= p end) (fx= (u8-vec-ref buf p) 44))
+         (cond
+           ((fx= (fxand flags 1) 0) (fail m -4 p))
+           ((fx= p end)
+            (meta-write m 0 end mc pc pct ec mx cn first flen (fxor seen 1)))
+           (t
+            (validate-loop buf (fx+ p 1) end flags mm mc pc pct ec mx cn first flen (fxor seen 1) m))))
+        ((fx>= mc mm) (fail m -3 p))
+        (t
+         (bind (ko kl vo vl q kr kt kc) (part buf p end flags nil)
+           (if (fx< kr 0) (fail m kr q)
+             (bind (nxt rc np nt ne nc trim) (props buf q end flags 0 kt (if (fx= vl 0) 1 0) kc (fx+ vo vl))
+               (if (fx< rc 0) (fail m rc nxt)
+             (let* ((sz (fx- trim ko))
+                    (nmc (fx+ mc 1)) (npc (fx+ pc np)) (npct (fx+ pct nt)) (nec (fx+ ec ne))
+                    (nmx (if (fx> sz mx) sz mx)) (ncn (fx+ cn (fx+ nc (if (fx> mc 0) 1 0))))
+                    (fk (if (fx= mc 0) ko first)) (fl (if (fx= mc 0) kl flen))
+                    (ns (fxor seen (fxor (if (fx> nt 0) 2 0) (fxor (if (fx> np 0) 4 0) (if (fx> ne 0) 8 0))))))
+               (if (fx= nxt end) (meta-write m 0 end nmc npc npct nec nmx ncn fk fl ns)
+                 (validate-loop buf (fx+ nxt 1) end flags mm nmc npc npct nec nmx ncn fk fl ns m)))))))))))
+  ;; Zero-allocation validation with O(1) argument/length refusal before subtraction.
+  (def baggage-validate-into ((buf &u8-vec) (start i64) (end i64) (flags i64)
+                             (max-len i64) (max-members i64) (m !i64-vec)) -> !i64-vec
+    (cond
+      ((fx< (i64-vec-len m) 12) m)
+      ((not (args? buf start end flags max-len max-members)) (fail m -1 -1))
+      ((fx> end (fx+ start (if (fx> max-len (fx- 1152921504606846975 start))
+                             (fx- 1152921504606846975 start) max-len))) (fail m -2 (fx+ start max-len)))
+      (t (validate-loop buf start end flags max-members 0 0 0 0 0 0 -1 0 0 m))))
+  ;; Scalar zero-allocation check; unlike convenience wrappers, needs no metadata.
+  (def baggage-check ((buf &u8-vec) (start i64) (end i64) (flags i64) (ml i64) (mm i64)) -> i64
+    (let ((rc (baggage-canonical-size buf start end flags ml mm))) (if (fx< rc 0) rc 0)))
+  ;; Convenience wrapper allocates exactly one metadata vector.
+  (def baggage-validate ((buf &u8-vec) (start i64) (end i64) (flags i64) (ml i64) (mm i64)) -> i64
+    (baggage-meta-rc (baggage-validate-into buf start end flags ml mm (baggage-meta-new))))
+  ;; Convenience predicate allocates exactly one metadata vector.
+  (def baggage-valid? ((buf &u8-vec) (start i64) (end i64) (flags i64) (ml i64) (mm i64)) -> bool
+    (fx= (baggage-validate buf start end flags ml mm) 0))
+  ;; Exact canonical length or validator error, with no scratch metadata required.
+  (def baggage-canonical-size ((buf &u8-vec) (start i64) (end i64) (flags i64) (ml i64) (mm i64)) -> i64
+    (cond ((not (args? buf start end flags ml mm)) -1)
+      ((fx> end (fx+ start (if (fx> ml (fx- 1152921504606846975 start))
+                             (fx- 1152921504606846975 start) ml))) -2)
+      (t (size-loop buf start end flags mm 0 0))))
+
+  ;; Write an iterator result, touching only eight slots. Errors expose no stale spans.
+  (def- item-write ((m !i64-vec) (ko i64) (kl i64) (vo i64) (vl i64) (po i64) (pl i64) (nxt i64) (rc i64)) -> !i64-vec
+    (if (fx< (i64-vec-len m) 8) m
+      (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set
+        (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set m 0 ko) 1 kl) 2 vo) 3 vl)
+        4 po) 5 pl) 6 nxt) 7 rc)))
+  ;; Clear spans on any iterator failure or exhaustion.
+  (def- item-fail ((m !i64-vec) (nxt i64) (rc i64)) -> !i64-vec (item-write m -1 0 -1 0 -1 0 nxt rc))
+  ;; Skip permitted empty elements in a single forward pass.
+  (def- element ((buf &u8-vec) (pos i64) (end i64) (flags i64)) -> i64
+    (requires (fx<= pos end)) (decreases (fx- end pos))
+    (let ((p (skip buf pos end)))
+      (if (and (fx< p end) (fx= (u8-vec-ref buf p) 44) (not (fx= (fxand flags 1) 0)))
+        (element buf (fx+ p 1) end flags) p)))
+  ;; Member iterator validates its item and the mandatory nonempty next element.
+  ;; Pass end+1 after an item ending at end to obtain rc=1 without ambiguity.
+  (def baggage-next-member-into ((buf &u8-vec) (pos i64) (end i64) (flags i64) (m !i64-vec)) -> !i64-vec
+    (cond
+      ((fx< (i64-vec-len m) 8) m)
+      ((and (bounded? end) (fx<= end (u8-vec-len buf)) (bounded? pos) (fx= pos (fx+ end 1))
+            (bounded? flags) (fx<= flags 15)) (item-fail m pos 1))
+      ((not (args? buf pos end flags 0 0)) (item-fail m -1 -1))
+      (t
+       (let ((p (element buf pos end flags)))
+         (cond
+           ((fx= p end) (item-fail m p (if (fx= (fxand flags 1) 0) -4 1)))
+           ((fx= (u8-vec-ref buf p) 44) (item-fail m p -4))
+           (t
+            (bind (ko kl vo vl po pl nxt rc) (member buf p end flags)
+              (cond
+                ((fx< rc 0) (item-fail m nxt rc))
+                ((and (fx< nxt end) (fx= (fxand flags 1) 0)
+                       (let ((q (skip buf (fx+ nxt 1) end)))
+                         (or (fx= q end) (fx= (u8-vec-ref buf q) 44))))
+                 (item-fail m (skip buf (fx+ nxt 1) end) -4))
+                (t (item-write m ko kl vo vl po pl (fx+ nxt 1) 0))))))))))
+  ;; Property iterator takes a property-list span beginning with ';'. Exhaustion
+  ;; uses next=end; empty property lists are valid, empty properties are not.
+  (def baggage-next-prop-into ((buf &u8-vec) (pos i64) (end i64) (flags i64) (m !i64-vec)) -> !i64-vec
+    (cond
+      ((fx< (i64-vec-len m) 8) m)
+      ((not (args? buf pos end flags 0 0)) (item-fail m -1 -1))
+      (t
+       (let ((p (skip buf pos end)))
+         (cond
+           ((fx= p end) (item-fail m end 1))
+           ((not (fx= (u8-vec-ref buf p) 59)) (item-fail m p -10))
+           ((not (fx= (fxand flags 4) 0)) (item-fail m p -9))
+           (t
+            (bind (ko kl vo vl nxt rc pct cn) (part buf (fx+ p 1) end flags t)
+              (cond
+                ((fx< rc 0) (item-fail m nxt rc))
+                ((and (fx< nxt end) (fx= (u8-vec-ref buf nxt) 44))
+                 (item-fail m nxt -10))
+                (t (item-write m ko kl vo vl -1 0 nxt 0))))))))))
+  ;; Compare an already scanned key with a needle. Total comparison work <= N.
+  (def- same-key? ((buf &u8-vec) (ko i64) (key &u8-vec) (i i64) (n i64)) -> bool
+    (requires (fx<= i n)) (decreases (fx- n i))
+    (cond ((fx= i n) t) ((not (fx= (u8-vec-ref buf (fx+ ko i)) (u8-vec-ref key i))) nil)
+      (t (same-key? buf ko key (fx+ i 1) n))))
+  ;; Last-wins streaming lookup. No validator pre-pass or rescan of previous keys.
+  (def- find-loop ((buf &u8-vec) (pos i64) (end i64) (flags i64) (mm i64) (mc i64)
+                   (key &u8-vec) (m !i64-vec)) -> !i64-vec
+    (requires (fx<= pos end)) (decreases (fx- end pos))
+    (let ((p (element buf pos end flags)))
+      (cond
+        ((fx= p end) (if (fx= (fxand flags 1) 0) (item-fail m p -4) m))
+        ((fx= (u8-vec-ref buf p) 44) (item-fail m p -4))
+        ((fx>= mc mm) (item-fail m p -3))
+        (t
+         (bind (ko kl vo vl po pl nxt rc) (member buf p end flags)
+           (if (fx< rc 0) (item-fail m nxt rc)
+             (let (((v !i64-vec) (if (and (fx= kl (u8-vec-len key)) (same-key? buf ko key 0 kl))
+                                  (item-write m ko kl vo vl po pl (fx+ nxt 1) 0) m)))
+               (if (fx= nxt end) v (find-loop buf (fx+ nxt 1) end flags mm (fx+ mc 1) key v)))))))))
+  ;; Lookup validates the complete span and discards earlier matches on any error.
+  (def baggage-find-last-into ((buf &u8-vec) (start i64) (end i64) (flags i64) (ml i64) (mm i64)
+                              (key &u8-vec) (m !i64-vec)) -> !i64-vec
+    (cond
+      ((fx< (i64-vec-len m) 8) m)
+      ((not (args? buf start end flags ml mm)) (item-fail m -1 -1))
+      ((fx> end (fx+ start (if (fx> ml (fx- 1152921504606846975 start))
+                             (fx- 1152921504606846975 start) ml))) (item-fail m (fx+ start ml) -2))
+      ((or (fx= (u8-vec-len key) 0) (not (fx= (key-end key 0 (u8-vec-len key)) (u8-vec-len key))))
+       (item-fail m -1 -1))
+      (t (find-loop buf start end flags mm 0 key (item-fail m end 1)))))
+
+  ;; Exact canonical size in constant stack without metadata or allocations.
+  (def- size-loop ((buf &u8-vec) (pos i64) (end i64) (flags i64) (mm i64) (mc i64) (cn i64)) -> i64
+    (requires (fx<= pos end)) (decreases (fx- end pos))
+    (let ((p (element buf pos end flags)))
+      (cond
+        ((fx= p end) (if (fx= (fxand flags 1) 0) -4 cn))
+        ((fx= (u8-vec-ref buf p) 44) -4)
+        ((fx>= mc mm) -3)
+        (t
+         (bind (ko kl vo vl q kr kt kc) (part buf p end flags nil)
+           (if (fx< kr 0) kr
+             (bind (nxt rc pc pct ec nc trim) (props buf q end flags 0 kt (if (fx= vl 0) 1 0) kc (fx+ vo vl))
+               (if (fx< rc 0) rc
+                 (let ((ncn (fx+ cn (fx+ nc (if (fx> mc 0) 1 0)))))
+                   (if (fx= nxt end) ncn (size-loop buf (fx+ nxt 1) end flags mm (fx+ mc 1) ncn)))))))))))
+  ;; Copy valid canonical bytes, removing OWS and redundant commas. Validation
+  ;; and room checks have already completed, so this write phase cannot fail.
+  (def- emit-loop ((buf &u8-vec) (i i64) (end i64) (dst !u8-vec) (wp i64) (pending bool) (written bool)) -> !u8-vec
+    (requires (fx<= i end)) (decreases (fx- end i))
+    (if (fx= i end) dst
+      (let ((b (u8-vec-ref buf i)))
+        (cond
+          ((ows? b) (emit-loop buf (fx+ i 1) end dst wp pending written))
+          ((fx= b 44) (emit-loop buf (fx+ i 1) end dst wp written written))
+          (t
+           (let* (((d !u8-vec) (if pending (u8-vec-set dst wp 44) dst)) (p (if pending (fx+ wp 1) wp)))
+             (emit-loop buf (fx+ i 1) end (u8-vec-set d p b) (fx+ p 1) nil t)))))))
+  ;; Checked emitter takes the caller's exact canonical size, enabling O(1) room
+  ;; refusal before parsing even when stripping OWS makes the raw span larger.
+  ;; A forged size never permits writing: validation checks it again before writes.
+  (def baggage-emit-canonical-into ((buf &u8-vec) (start i64) (end i64) (flags i64) (ml i64) (mm i64)
+                                   (canonical-len i64) (dst !u8-vec) (wp i64)) -> !u8-vec
+    (cond
+      ((not (and (bounded? wp) (fx<= wp (u8-vec-len dst)) (bounded? canonical-len)
+                  (fx<= canonical-len (fx- (u8-vec-len dst) wp)))) dst)
+      ((not (args? buf start end flags ml mm)) dst)
+      ((fx> end (fx+ start (if (fx> ml (fx- 1152921504606846975 start))
+                             (fx- 1152921504606846975 start) ml))) dst)
+      (t
+       (let ((need (size-loop buf start end flags mm 0 0)))
+         (if (or (fx< need 0) (not (fx= need canonical-len))) dst
+           (emit-loop buf start end dst wp nil nil)))))))
