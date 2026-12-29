@@ -24,7 +24,8 @@
           build-local-str-byte-len-fn build-local-str-eq-fn build-local-str-cat-fn
           build-local-str-from-int-fn build-local-const-str-fn
           build-local-mk-effect-fn build-local-mk-effect-ic-fn build-local-freeze-fn build-local-enter-fn
-          build-local-tail-fuel-fn build-local-chk-fx2-fn build-local-eq-i32-fn build-local-add-i-fn build-local-arith-fn build-local-arith-fn2)
+          build-local-tail-fuel-fn build-local-chk-fx2-fn build-local-eq-i32-fn build-local-add-i-fn build-local-arith-fn build-local-arith-fn2
+          build-local-str-slice-fn build-local-str-codepoints-fn build-local-vec-get-k-fn)
 
   ;; Byte-stream builder helpers using !strbuf directly (zero intermediate lists).
   (def- op! ((sb !strbuf) (code i64)) -> !strbuf (strbuf-push-byte! sb code))
@@ -548,4 +549,26 @@
       (else (build-arith-minmax fn-trap fn-chk2 t))))
 
   ;; Backwards-compatible standalone arithmetic helper builder (inline fixnum check).
-  (def build-local-arith-fn ((fn-trap i64) (kind i64)) -> str (build-local-arith-fn2 fn-trap -1 kind)))
+  (def build-local-arith-fn ((fn-trap i64) (kind i64)) -> str (build-local-arith-fn2 fn-trap -1 kind))
+
+  ;; Out-of-line string byte-slice helper: __w_str_slice(s:i64, lo:i64, hi:i64) -> i64.
+  (def build-local-str-slice-fn ((fn-chk2 i64) (fn-str-slice i64)) -> str
+    (let* (((s0 !strbuf) (emit-if-ret-i64! (opu! (opu! (opu! (strbuf-new 48) (we/OP-LOCAL-GET) 1)
+                                                       (we/OP-LOCAL-GET) 2) (we/OP-CALL) fn-chk2) 1))
+           ((s1 !strbuf) (emit-unbox-i64! (emit-unbox-i64! (opu! (opu! s0 (we/OP-GLOBAL-GET) 3)
+                                                                 (we/OP-LOCAL-GET) 0) 1) 2)))
+      (wrap-fn (bytes-byte 0)
+        (strbuf-to-str (op! (opu! (opu! s1 (we/OP-GLOBAL-GET) 4) (we/OP-CALL) fn-str-slice) (we/OP-END))))))
+
+  ;; Out-of-line string codepoints helper: __w_str_codepoints(s:i64) -> tagged fixnum i64.
+  (def build-local-str-codepoints-fn ((fn-codepoints i64)) -> str
+    (let* (((s0 !strbuf) (opu! (opu! (opu! (opu! (strbuf-new 24) (we/OP-GLOBAL-GET) 3) (we/OP-LOCAL-GET) 0)
+                                     (we/OP-GLOBAL-GET) 4) (we/OP-CALL) fn-codepoints))
+           ((s1 !strbuf) (op! (opi64! s0 3) (we/OP-I64-SHL))))
+      (wrap-fn (bytes-byte 0) (strbuf-to-str (op! s1 (we/OP-END))))))
+
+  ;; Zero-index-arg vector element getter: __w_vec_get_k(v:i64) -> env.am_rt_vec_get(cur_ctx, v, k:i64, cur_err).
+  (def build-local-vec-get-k-fn ((fn-vec-get i64) (k i64)) -> str
+    (let (((s0 !strbuf) (opu! (opi64! (opu! (opu! (strbuf-new 24) (we/OP-GLOBAL-GET) 3) (we/OP-LOCAL-GET) 0) k)
+                              (we/OP-GLOBAL-GET) 4)))
+      (wrap-fn (bytes-byte 0) (strbuf-to-str (op! (opu! s0 (we/OP-CALL) fn-vec-get) (we/OP-END)))))))
