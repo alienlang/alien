@@ -1,0 +1,23 @@
+;;; What c9e_runtime.aln uses of ext/ml/alien_ml_rt.c by name: structs, each with those inside it, enumerators and integer
+;;; macros, static functions, and static variables, which it finds by their public names.
+
+(module cuda_leaves.c9e_drivers.c9e_names
+  (export c9e-structs c9e-constants c9e-functions c9e-variables)
+
+  (def c9e-structs () -> (list str)
+    '("RtState" "RtSlot" "struct RtCublasLt" "RtLtHeuristic" "RtLtTokSpan" "RtPrHstuGeo" "RtHstuFastArgs" "RtDistGroup"
+      "RtDmaCap" "RtDmaCapCtl"))
+
+  (def c9e-constants () -> (list str)
+    '("CUBLAS_OP_N" "DT_BF16" "DT_F32" "DT_I64" "RT_CUBLAS_WORKSPACE_BYTES" "RT_DMA_CAP_FAULT" "RT_DMA_READY"
+      "RT_LT_NONE" "RT_LT_WORKSPACE_BYTES"))
+
+  (def c9e-functions () -> (list str)
+    '("rt_alloc_slot" "rt_cu_pool_drain" "rt_cu_pool_reclaimable" "rt_cublaslt_try_dispatch" "rt_cuda_op_lt_gemm"
+      "rt_cuda_vec_copy_row_strided_into" "rt_dist_all_to_all_v_quant" "rt_dma_cap_prep" "rt_dma_cap_record_order"
+      "rt_dma_try_dispatch"
+      "rt_free_slot_idx" "rt_handle_slot" "rt_host_pool_drain" "rt_lookup_handle" "rt_lt_algo_fits"
+      "rt_lt_pack_tok_spans" "rt_op_topk_f32"
+      "rt_pr_hstu_launch_ref" "rt_revoke_captures"))
+
+  (def c9e-variables () -> (list str) '("g_dist_close_gen" "g_dist_groups" "g_dma_cap" "g_rt_reg_owner")))

@@ -1,0 +1,38 @@
+;;; Small words that dw_driver.aln and train_driver.aln share.
+
+(module engine_abi_drivers.driver_words
+  (import w18_pure_drivers.driver_kit :as k)
+  (import cuda_leaves.w50_pure_drivers.c_struct :as c)
+  (export hx is unset word spec address-base! retag)
+
+  ;; Value of the hexadecimal digits in s from byte i on.
+  (def- hex-value ((s str) (i i64) (acc int)) -> int
+    (if (fx= i (len s)) acc
+      (let* ((b (byte s i)) (d (cond ((and (fx>= b 48) (fx<= b 57)) (fx- b 48))
+                                 ((and (fx>= b 97) (fx<= b 102)) (fx- b 87)) (t -1))))
+        (if (fx< d 0) (error (cat "hx: no hexadecimal number: " s)) (hex-value s (fx+ i 1) (+ (* 16 acc) d))))))
+  ;; (hx "ff"): a hexadecimal number, computed while the driver compiles.
+  (defmacro hx (digits) (hex-value digits 0 0))
+
+  ;; (is call "NAME"): whether a call returned the status or type called NAME in the C header.
+  (defmacro is (call name) `(fx= ,call (c/enum ,name)))
+
+  ;; A block of n bytes for a result. It starts as 0xa5 bytes, which no result here has.
+  (def unset ((n i64)) -> int !ffi (k/dirty n 165))
+  ;; The unsigned word, handle or address in cell p.
+  (def word ((p int)) -> int !ffi (ffi-read-u64 p 0))
+
+  ;; Has the stand-in give out the device addresses and handles called kind, "ordinary" or "tagged", and returns the number
+  ;; that its handles start from.
+  (extern-c ordinary! "cu_ordinary" () -> i64)
+  (def address-base! ((kind str)) -> int !ffi
+    (cond ((equal kind "ordinary") (ordinary!) (hx "400000000000"))
+          ((equal kind "tagged") (hx "b400000000000000"))
+          (t (error (cat "the first argument must be ordinary or tagged, not " kind)))))
+  ;; The address or handle p without its top byte 0xb4, or with one if it has none.
+  (def retag ((p int)) -> int
+    (if (>= p (hx "b400000000000000")) (- p (hx "b400000000000000")) (+ p (hx "b400000000000000"))))
+
+  ;; (spec "Type" "member" value ...): a versioned record of the C header, with zeros in all other members.
+  (defmacro spec (type version &rest members)
+    `(c/new ,type "abi_version" ,version "struct_size" (c/size ,type) ,@members)))

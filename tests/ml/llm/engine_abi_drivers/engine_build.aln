@@ -1,0 +1,146 @@
+;;; Builds the CUDA stand-ins, bindings and ABI drivers of the DW and training engines. The C compiler links them and reads
+;;; the engines' public headers; no C is written for it.
+
+(module engine_abi_drivers.engine_build
+  (import sh :as sh)
+  (import str :as s)
+  (import valgrind_support :as vgs)
+  (import ml.cabi_harness :as ch)
+  (export must-run! build-leaf! build-mock! bind-engine! inline-function! build-driver! run-driver! memcheck-driver!)
+
+  ;; Path of file name in this directory.
+  (def- here ((name str)) -> str (sh/path-join "tests/ml/llm/engine_abi_drivers" name))
+
+  ;; Runs argv and returns its output. Any status but 0 is an error, so a signal is one too.
+  (def must-run! ((what str) (argv (list str))) -> str (!fs-ro !exec)
+    (let ((r (sh/exec-timeout 300 nil argv "")))
+      (if (fx= (at r 0) 0) (at r 1) (error (cat what " failed (rc=" (str (at r 0)) "): " (at r 1) (at r 2))))))
+
+  ;; Compiles the Typed Alien-S file src with its machine code verified. It may call the functions imports. Returns the object.
+  (def build-leaf! ((alien str) (dir str) (src str) (imports str)) -> str (!fs-ro !exec)
+    (let ((obj (sh/path-join dir (cat (sh/basename src) ".o"))))
+      (must-run! (cat "compile " src)
+        (append (list alien "--target" (ch/host-target) "-O2" "--allow-static-mut" "--emit-leaf-sigs" "--verify-ir"
+                      "--file" src "--out-obj" obj)
+                (if (equal imports "") nil (list "--allow-extern-leaf" imports))))
+      obj))
+
+  ;; The undefined symbols of the object obj.
+  (def- undefined ((nm str) (obj str)) -> (list str) (!fs-ro !exec)
+    (first-words (s/split-lines (must-run! "nm" (list nm "--format=posix" "--undefined-only" obj)))))
+  (def- first-words ((lines (list str))) -> (list str)
+    (if (null lines) nil (let ((ws (s/split-ws (car lines))))
+                           (if (null ws) (first-words (cdr lines)) (cons (car ws) (first-words (cdr lines)))))))
+
+  ;; Linker script lines that give the signature symbols of leaf object obj an address. A C function has none. Those of
+  ;; cuda_handles.als, whose names start with cu_, come from its own object, so the linker compares them.
+  (def- signatures ((nm str) (obj str)) -> str (!fs-ro !exec) (signature-lines (undefined nm obj)))
+  (def- signature-lines ((syms (list str))) -> str
+    (cond ((null syms) "")
+          ((and (s/starts-with (car syms) "xa_leafsig_") (not (s/starts-with (car syms) "xa_leafsig_cu_")))
+           (cat (car syms) " = 0;\n" (signature-lines (cdr syms))))
+          (t (signature-lines (cdr syms)))))
+
+  ;; Linker script lines for the CUDA and cuBLASLt functions that syms name. Alien lowers the case of a leaf's name, so each
+  ;; stands for the leaf called like it.
+  (def- cuda-names ((syms (list str))) -> str
+    (cond ((null syms) "")
+          ((and (s/starts-with (car syms) "cu") (not (equal (car syms) (string-downcase (car syms)))))
+           (cat (car syms) " = " (string-downcase (car syms)) ";\n" (cuda-names (cdr syms))))
+          (t (cuda-names (cdr syms)))))
+
+  ;; Links the stand-in src with the handle table and the registry to the library so, for the engine object engine. libc are
+  ;; the C functions that src calls, as --allow-extern-leaf takes them, and names is more linker script.
+  (def build-mock! ((alien str) (cc (list str)) (nm str) (dir str) (src str) (libc str) (names str) (engine str) (so str))
+      -> str (!fs !fs-ro !exec)
+    (let* ((table (build-leaf! alien dir (here "cuda_handles.als") "calloc:2,free:1"))
+           (host (build-leaf! alien dir (here "driver_host.als") "pthread_setcancelstate:3:gpr:0:b2"))
+           (calls "cu_open:5,cu_check:2,cu_close:2,cu_close_owned:2,cu_word:3,cu_alloc:4,cu_free:2,cu_span:2,cu_note:3")
+           (mock (build-leaf! alien dir src (cat libc "," calls))) (script (cat mock ".ld")))
+      (write-file script
+        (cat (signatures nm table) (signatures nm host) (signatures nm mock) (cuda-names (undefined nm engine)) names))
+      (must-run! (cat "link " so)
+        (append cc (list "-shared" "-Wl,-z,defs" "-Wl,-z,noexecstack" mock table host script "-lpthread" "-o" so)))
+      so))
+
+  ;; Writes the modules engine_api and w50_c to dir, for the functions of the C header that start with prefix and the structs
+  ;; and constants by name. include is the header's directory.
+  (def bind-engine! ((ar str) (cc (list str)) (dir str) (include str) (header str) (prefix str) (structs (list str))
+                     (constants (list str))) -> str (!fs-ro !exec)
+    (let* ((read (append cc (list "-std=c11" (cat "-I" include) "-include" header "-x" "c" "/dev/null")))
+           (out (lambda ((name str)) -> str (sh/path-join dir (cat prefix name))))
+           (image (out "header.linked")) (macros (out "macros.h")) (text (out "header.i")))
+      ;; dwarf_reader.aln reads DWARF 4 with final offsets.
+      (must-run! (cat "compile " header)
+        (append read (list "-gdwarf-4" "-fno-eliminate-unused-debug-types" "-fPIC" "-shared" "-nostdlib" "-o" image)))
+      (must-run! (cat "list the macros of " header) (append read (list "-E" "-dM" "-o" macros)))
+      (must-run! (cat "preprocess " header) (append read (list "-E" "-P" "-o" text)))
+      (must-run! (cat "bind " header)
+        (list ar "--lib-dir" "lib" "--lib-dir" "tests/ml/llm" "--lib-dir" "tests/ml/ffi" "--lib-dir"
+              "tests/ml/w31_pure_drivers"
+              (here "bind_engine.aln") image macros text (ch/host-target) prefix (string-join structs ",")
+              (string-join constants ",") dir))))
+
+  ;; An object where the static inline function nm of the C header is a public one. args are the compiler flags that the header
+  ;; needs. The compiler keeps functions that nobody calls, and objcopy publishes this one.
+  (def inline-function! ((cc (list str)) (dir str) (args (list str)) (header str) (nm str)) -> str (!fs-ro !exec !try)
+    (let* ((obj (sh/path-join dir (cat nm ".o"))) (tool (ch/compiler-command "OBJCOPY" (list "objcopy" "llvm-objcopy")))
+           (keep (if (s/contains (must-run! "compiler version" (append cc (list "--version"))) "clang")
+                   (ch/clang-emit-all-decls-flags cc args)
+                     (list "-O2" "-fkeep-inline-functions"))))
+      (if (null tool) (error "objcopy and llvm-objcopy not found") nil)
+      (must-run! (cat "compile " header)
+        (append cc (append (list "-std=c11")
+                           (append args (append keep (list "-include" header "-c" "-x" "c" "/dev/null" "-o" obj))))))
+      (must-run! (cat "publish " nm) (append tool (list (cat "--globalize-symbol=" nm) obj)))
+      obj))
+
+  ;; Compiles driver name with the thread bodies in the Typed Alien-S file threads, which call the functions imports, and
+  ;; links them with the objects and flags link. The driver's modules are here and in dir. Returns the program.
+  (def build-driver! ((alien str) (cc (list str)) (nm str) (dir str) (name str) (threads str) (imports str)
+                      (link (list str))) -> str (!fs !fs-ro !exec)
+    (let* ((exe (sh/path-join dir (cat name ".run"))) (obj (cat exe ".o")) (script (cat exe ".ld"))
+           (leaves (build-leaf! alien dir (here threads) imports))
+           (state (build-leaf! alien dir "tests/ml/runtime_leaves/w18_pure_drivers/driver_state.als" "")))
+      (write-file script (signatures nm leaves))
+      (must-run! (cat "compile " name)
+        (list alien "--target" (ch/host-target) "-O2" "--lib-dir" "lib" "--lib-dir" "tests/ml/runtime_leaves"
+              "--lib-dir" "tests/ml/ffi"
+              "--lib-dir" "tests/ml/llm" "--lib-dir" dir "--file" (here name) "--out-obj" obj))
+      (must-run! (cat "link " name)
+        (append cc (append (list obj state leaves script)
+                           (append link (list (cat "-L" dir) (cat "-Wl,-rpath," dir) "-lpthread" "-ldl" "-lm" "-o" exe)))))
+      exe))
+
+  ;; Fails unless the run r ended with status 0 and printed exactly want.
+  (def- expect! ((what str) (r (vec any)) (want str)) -> bool
+    (if (and (fx= (at r 0) 0) (equal (s/trim (at r 1)) want)) t
+      (error (cat what " failed (rc=" (str (at r 0)) "), want " want ": " (at r 1) (at r 2)))))
+
+  ;; Runs a driver with the variables env, with ordinary device addresses and with tagged ones. It must print exactly want
+  ;; and the kind of addresses.
+  (def run-driver! ((env (list (pair str (? str)))) (exe str) (want str)) -> bool (!fs-ro !exec)
+    (run-kind! env exe want "ordinary")
+    (run-kind! env exe want "tagged"))
+  (def- run-kind! ((env (list (pair str (? str)))) (exe str) (want str) (kind str)) -> bool (!fs-ro !exec)
+    (expect! (cat exe " " kind) (sh/exec-timeout 120 env (list exe kind) "") (cat want " " kind)))
+
+  ;; Runs a driver under Memcheck with --memcheck, also with both kinds of addresses: no error, and no block of any kind
+  ;; left. Returns false when this host has no Valgrind.
+  (def memcheck-driver! ((dir str) (env (list (pair str (? str)))) (exe str) (want str)) -> bool (!fs-ro !exec)
+    (let ((vg (sh/which "valgrind")))
+      (if (null vg) nil
+        (progn
+          (memcheck-kind! (str vg) dir env exe want "ordinary")
+          (memcheck-kind! (str vg) dir env exe want "tagged")))))
+  (def- memcheck-kind! ((vg str) (dir str) (env (list (pair str (? str)))) (exe str) (want str)
+                        (kind str)) -> bool (!fs-ro !exec)
+    ;; The Gate-Z interposer must keep its own malloc, which Valgrind would replace.
+    (let ((r (sh/exec-timeout 600 env
+               (vgs/valgrind-argv vg dir
+                 (list "--soname-synonyms=somalloc=nouserintercepts" "--fair-sched=yes" "--error-exitcode=99"
+                       "--leak-check=full"
+                       "--show-leak-kinds=all" "--errors-for-leak-kinds=all" exe kind "--memcheck")) "")))
+      (expect! (cat "Valgrind " exe " " kind) r (cat want " " kind))
+      (if (and (s/contains (at r 2) "ERROR SUMMARY: 0 errors") (s/contains (at r 2) "no leaks are possible")) t
+        (error (cat "Valgrind " exe " " kind ": " (at r 2)))))))

@@ -5,7 +5,8 @@
 ;;;   * ln-pk-warp-ok-p and plan_recsys_wire routing (w32 warp-per-row for cols in {128, 256, 384, 512},
 ;;;     16-lane fallback for other cols % 8 == 0 <= 1024, refused otherwise);
 ;;;   * 0 bra.uni, 64-bit mul.wide, all launch-guard & 2-byte alignment fallback markers preserved;
-;;;   * ptxas -v 0-stack / 0-spill / 0-warnings across sm_80/86/90/100 (native sm_90 target emit for sm_90/100).
+;;;   * ptxas -v 0-stack / 0-spill / 0-warnings across sm_80/86/90/100 (native sm_90 target emit for sm_90/100);
+;;;   * the CUDA driver probe of Gate 2c on a stand-in driver, with planted faults and under Memcheck (Linux).
 ;;; Gate 2 (live CUDA; [SKIP] without CUDA daemon unless ALIEN_ML_REQUIRE_CUDA=1):
 ;;;   * FP64-reference parity across cols in {1, 7, 13, 64, 128, 384, 512, 1024, 2048} (bf16 & f16) on all 5 ops;
 ;;;   * live 719 fail-closed trap tests + OK controls for ln-pk-warp-module and colsum u=8;
@@ -24,6 +25,9 @@
 (import ml.math_pure :as mp)
 (import sh :as sh)
 (import str :as s)
+(import valgrind_support :as vgs)
+(import ml.cabi_harness :as ch)
+(import sequence_probes.sequence_probe_build :as pb)
 (import ml_common_helpers :only (count-sub))
 (import ml_recsys_perf_ops_tensor_pure_helpers :only (chain-ams chain-ln mk-ams mk-bar mk-colsum mk-ln-fwd))
 (import ml_recsys_perf_pure_helpers :only (f2 f64-row-sq f64-row-sum fabs fmax hdata))
@@ -432,125 +436,74 @@
          (_st (rt/rt-stop s)))
     res))
 
-;; C CUDA driver-API probe source: tests 2-byte-misaligned scalar fallback (ln-pk-scalar-n) parity + odd-byte 719 traps.
-(def- cu-probe-src () -> str
-  (cat "#include <dlfcn.h>\n#include <math.h>\n#include <stdint.h>\n#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n"
-       "typedef int (*F_init)(unsigned); typedef int (*F_dev)(int*,int); typedef int (*F_ctx)(void**,unsigned,int);\n"
-       "typedef int (*F_mod)(void**,const char*); typedef int (*F_fn)(void**,void*,const char*);\n"
-       "typedef int (*F_alloc)(uint64_t*,size_t); typedef int (*F_free)(uint64_t);\n"
-       "typedef int (*F_h2d)(uint64_t,const void*,size_t); typedef int (*F_d2h)(void*,uint64_t,size_t);\n"
-       "typedef int (*F_launch)(void*,unsigned,unsigned,unsigned,unsigned,unsigned,unsigned,unsigned,void*,void**,void**);\n"
-       "typedef int (*F_sync)(void*);\n"
-       "static uint16_t f2bf(float f){uint32_t u;memcpy(&u,&f,4);return (uint16_t)(u>>16);}\n"
-       "static float bf2f(uint16_t h){uint32_t u=((uint32_t)h)<<16;float f;memcpy(&f,&u,4);return f;}\n"
-       "static uint16_t f2h(float f){uint32_t u;memcpy(&u,&f,4);uint32_t s=(u>>16)&0x8000u;int e=(int)((u>>23)&0xFF)-127+15;\n"
-       "  uint32_t m=(u>>13)&0x3FFu;\n"
-       "  if(e<=0){return (uint16_t)s;}\n"
-       "  return (uint16_t)(s|((uint32_t)e<<10)|m);}\n"
-       "static float h2f(uint16_t h){uint32_t s=(uint32_t)(h&0x8000u)<<16,e=(h>>10)&31u,m=h&1023u;\n"
-       "  uint32_t u=(e==0)?s:(s|((e+112u)<<23)|(m<<13));float f;memcpy(&f,&u,4);return f;}\n"
-       "static char* rdfile(const char* p){FILE* f=fopen(p,\"rb\");\n"
-       "  if(!f){return NULL;}\n"
-       "  fseek(f,0,SEEK_END); long n=ftell(f); fseek(f,0,SEEK_SET);\n"
-       "  char* b=malloc((size_t)n+1);\n"
-       "  if(!b){fclose(f);return NULL;}\n"
-       "  if(fread(b,1,(size_t)n,f)!=(size_t)n){free(b);fclose(f);return NULL;}\n"
-       "  b[n]=0; fclose(f); return b;}\n"
-       "static int run_misaligned(void* cu, const char* ptxp, const char* kname, int is_f16){\n"
-       "  F_mod mload=(F_mod)dlsym(cu,\"cuModuleLoadData\"); F_fn mfn=(F_fn)dlsym(cu,\"cuModuleGetFunction\");\n"
-       "  F_alloc mal=(F_alloc)dlsym(cu,\"cuMemAlloc_v2\"); F_free mfr=(F_free)dlsym(cu,\"cuMemFree_v2\");\n"
-       "  F_h2d h2d=(F_h2d)dlsym(cu,\"cuMemcpyHtoD_v2\"); F_d2h d2h=(F_d2h)dlsym(cu,\"cuMemcpyDtoH_v2\");\n"
-       "  F_launch lch=(F_launch)dlsym(cu,\"cuLaunchKernel\"); F_sync sy=(F_sync)dlsym(cu,\"cuStreamSynchronize\");\n"
-       "  char* ptx=rdfile(ptxp); void* mod=NULL; void* fn=NULL;\n"
-       "  if(!ptx||mload(&mod,ptx)!=0||mfn(&fn,mod,kname)!=0){fprintf(stderr,\"load fail %s\\n\",kname);return 1;}\n"
-       "  uint32_t rows=16,cols=384; size_t n=(size_t)rows*cols; float eps=1e-5f;\n"
-       "  uint16_t *hx=calloc(n+4,2),*hw=calloc(cols+4,2),*hb=calloc(cols+4,2),*hy=calloc(n+4,2);\n"
-       "  for(size_t i=0;i<n;++i){float v=0.125f*(float)(((int)(i*37+11)%17)-8);hx[1+i]=is_f16?f2h(v):f2bf(v);}\n"
-       "  for(size_t c=0;c<cols;++c){float w=0.5f+0.125f*(float)((int)(c%7)-3),b=0.125f*(float)((int)(c%5)-2);\n"
-       "    hw[1+c]=is_f16?f2h(w):f2bf(w); hb[1+c]=is_f16?f2h(b):f2bf(b);}\n"
-       "  hy[0]=0x5A5Au; hy[1+n]=0xA5A5u;\n"
-       "  uint64_t dx=0,dw=0,db=0,dy=0; mal(&dx,(n+4)*2); mal(&dw,(cols+4)*2); mal(&db,(cols+4)*2); mal(&dy,(n+4)*2);\n"
-       "  h2d(dx,hx,(n+4)*2); h2d(dw,hw,(cols+4)*2); h2d(db,hb,(cols+4)*2); h2d(dy,hy,(n+4)*2);\n"
-       "  uint64_t px=dx+2,pw=dw+2,pb=db+2,py=dy+2; int64_t nx=(int64_t)n,nw=(int64_t)cols,nb=(int64_t)cols,ny=(int64_t)n;\n"
-       "  void* args[]={&px,&nx,&pw,&nw,&pb,&nb,&py,&ny,&rows,&cols,&eps};\n"
-       "  int rc=lch(fn,2,1,1,256,1,1,0,NULL,args,NULL);\n"
-       "  if(rc==0) rc=sy(NULL);\n"
-       "  if(rc!=0){fprintf(stderr,\"misaligned launch rc=%d\\n\",rc);return 1;}\n"
-       "  d2h(hy,dy,(n+4)*2);\n"
-       "  if(hy[0]!=0x5A5Au||hy[1+n]!=0xA5A5u){fprintf(stderr,\"canary clobbered\\n\");return 1;}\n"
-       "  double me=0.0,tol=is_f16?0.01:0.05;\n"
-       "  for(uint32_t r=0;r<rows;++r){\n"
-       "    double s=0,ss=0; for(uint32_t c=0;c<cols;++c){double v=is_f16?h2f(hx[1+r*cols+c]):bf2f(hx[1+r*cols+c]);s+=v;}\n"
-       "    double mu=s/cols; for(uint32_t c=0;c<cols;++c){double d=(is_f16?h2f(hx[1+r*cols+c]):bf2f(hx[1+r*cols+c]))-mu;ss+=d*d;}\n"
-       "    double rs=1.0/sqrt(ss/cols+1e-5);\n"
-       "    for(uint32_t c=0;c<cols;++c){\n"
-       "      double xv=is_f16?h2f(hx[1+r*cols+c]):bf2f(hx[1+r*cols+c]), wv=is_f16?h2f(hw[1+c]):bf2f(hw[1+c]);\n"
-       "      double bv=is_f16?h2f(hb[1+c]):bf2f(hb[1+c]), yv=is_f16?h2f(hy[1+r*cols+c]):bf2f(hy[1+r*cols+c]);\n"
-       "      double e=fabs(yv-((xv-mu)*rs*wv+bv));\n"
-       "      if(e>me) me=e;\n"
-       "    }\n"
-       "  }\n"
-       "  mfr(dx); mfr(dw); mfr(db); mfr(dy); free(hx); free(hw); free(hb); free(hy); free(ptx);\n"
-       "  if(!(me<tol)){fprintf(stderr,\"misaligned %s err=%g >= %g\\n\",kname,me,tol);return 1;}\n"
-       "  return 0;\n}\n"
-       "static int run_odd_trap(void* cu, const char* ptxp, const char* kname, int is_cs){\n"
-       "  F_mod mload=(F_mod)dlsym(cu,\"cuModuleLoadData\"); F_fn mfn=(F_fn)dlsym(cu,\"cuModuleGetFunction\");\n"
-       "  F_alloc mal=(F_alloc)dlsym(cu,\"cuMemAlloc_v2\"); F_launch lch=(F_launch)dlsym(cu,\"cuLaunchKernel\");\n"
-       "  F_sync sy=(F_sync)dlsym(cu,\"cuStreamSynchronize\");\n"
-       "  char* ptx=rdfile(ptxp); void* mod=NULL; void* fn=NULL;\n"
-       "  if(!ptx||mload(&mod,ptx)!=0||mfn(&fn,mod,kname)!=0){fprintf(stderr,\"load fail %s\\n\",kname);return 1;}\n"
-       "  uint64_t dx=0,dw=0,db=0,dy=0; mal(&dx,32*384*2+64); mal(&dw,384*2+64); mal(&db,384*2+64); mal(&dy,32*384*4+64);\n"
-       "  uint64_t px=dx+1; int rc=0;\n"
-       "  if(!is_cs){\n"
-       "    int64_t nx=16*384,nw=384,nb=384,ny=16*384; uint32_t rows=16,cols=384; float eps=1e-5f;\n"
-       "    void* args[]={&px,&nx,&dw,&nw,&db,&nb,&dy,&ny,&rows,&cols,&eps};\n"
-       "    rc=lch(fn,2,1,1,256,1,1,0,NULL,args,NULL);\n"
-       "    if(rc==0) rc=sy(NULL);\n"
-       "  } else {\n"
-       "    int64_t nx=32*384,np=2*384; uint32_t rows=32,cols=384,splits=16,tile=16;\n"
-       "    void* args[]={&px,&nx,&dy,&np,&rows,&cols,&splits,&tile};\n"
-       "    rc=lch(fn,3,2,1,256,1,1,0,NULL,args,NULL);\n"
-       "    if(rc==0) rc=sy(NULL);\n"
-       "  }\n"
-       "  if(rc!=719){fprintf(stderr,\"expected 719 for %s odd-byte, got %d\\n\",kname,rc);return 1;}\n"
-       "  return 0;\n}\n"
-       "int main(int argc,char** argv){\n"
-       "  if(argc<4){return 2;}\n"
-       "  void* cu=dlopen(\"libcuda.so.1\",RTLD_NOW|RTLD_LOCAL);\n"
-       "  if(!cu){return 3;}\n"
-       "  int dev=0; void* ctx=NULL;\n"
-       "  if(((F_init)dlsym(cu,\"cuInit\"))(0)!=0){return 4;}\n"
-       "  if(((F_dev)dlsym(cu,\"cuDeviceGet\"))(&dev,0)!=0){return 5;}\n"
-       "  if(((F_ctx)dlsym(cu,\"cuCtxCreate_v2\"))(&ctx,0,dev)!=0){return 6;}\n"
-       "  if(strcmp(argv[1],\"misaligned\")==0){return run_misaligned(cu,argv[2],argv[3],argc>4&&atoi(argv[4])!=0);}\n"
-       "  if(strcmp(argv[1],\"odd-lnw\")==0){return run_odd_trap(cu,argv[2],argv[3],0);}\n"
-       "  if(strcmp(argv[1],\"odd-cs\")==0){return run_odd_trap(cu,argv[2],argv[3],1);}\n"
-       "  return 7;\n}\n"))
+;; Builds vec8_probe.aln and writes the three modules that it loads. Returns the program and the arguments of its four runs:
+;; the LayerNorm on addresses that are 2 modulo 4 in BF16 and F16, and an odd address in it and in the column sum.
+(def- build-probe! ((dir str) (cc (list str))) -> (pair str (list (list str))) (!fs !exec !try)
+  (let ((bf16 (sh/path-join dir "lnw_bf16_384.ptx")) (f16 (sh/path-join dir "lnw_f16_384.ptx"))
+        (cs (sh/path-join dir "cs_s1_bf16.ptx")))
+    (check "write lnw_bf16" (sh/write-atomic bf16 (lw/ln-pk-warp-module 'bf16 384) 384))
+    (check "write lnw_f16" (sh/write-atomic f16 (lw/ln-pk-warp-module 'f16 384) 384))
+    (check "write cs_s1" (sh/write-atomic cs (v8/pk-sr-s1-module 'colsum 'bf16) 384))
+    (cons (pb/build-checked! dir cc "vec8_probe")
+          (list (list "misaligned" bf16 (lw/ln-pk-warp-name 'bf16 384) "0")
+                (list "misaligned" f16 (lw/ln-pk-warp-name 'f16 384) "1")
+                (list "odd-lnw" bf16 (lw/ln-pk-warp-name 'bf16 384)) (list "odd-cs" cs (v8/pk-sr-s1-name 'colsum 'bf16))))))
+
+;; Runs the probe with the variables env. The last line must start with want, which says whether a GPU or the stand-in ran.
+(def- probe-ok! ((env (list (pair str (? str)))) (argv (list str)) (args (list str)) (want str)) -> bool (!exec !try)
+  (let ((r (sh/exec-env env (append argv args) "")))
+    (check (cat (string-join args " ") ": " (at r 1) (at r 2))
+           (and (fx= 0 (at r 0)) (s/starts-with (s/trim (at r 1)) want)))))
+(def- probe-all! ((env (list (pair str (? str)))) (argv (list str)) (runs (list (list str))) (want str)) -> bool
+  (!exec !try)
+  (or (null runs) (progn (probe-ok! env argv (car runs) want) (probe-all! env argv (cdr runs) want))))
+
+;; Plants each fault of vec8_libcuda.als and requires the probe to stop with its message.
+(def- probe-faults! ((dir str) (exe str) (runs (list (list str))) (faults (list (list any)))) -> bool (!exec !try)
+  (or (null faults)
+      (let* ((f (car faults))
+             (r (sh/exec-env (list (cons "LD_LIBRARY_PATH" dir) (cons "VEC8_STAND_IN_FAULT" (str (nth 0 f))))
+                             (cons exe (nth (nth 1 f) runs)) "")))
+        (check (cat "stand-in fault " (str (nth 0 f)) " in run " (str (nth 1 f)) " not caught: " (at r 1) (at r 2))
+               (and (not (fx= 0 (at r 0))) (s/contains (at r 2) (nth 2 f))))
+        (probe-faults! dir exe runs (cdr faults)))))
+
+;; Checks the probe itself on a stand-in for the CUDA driver, also under Memcheck, on hosts without a GPU too. This says
+;; nothing about the kernels, which only Gate 2c runs.
+(def- gate1-probe-stand-in! ((dir str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let ((cc (ch/cc-command)) (sub (sh/path-join dir "stand_in")) (vg (sh/which "valgrind")))
+    (cond
+      ((null cc) (print "[SKIP] Gate 1d: CUDA driver probe on a stand-in: cc not found") t)
+      ((not (sh/file-p "/proc/self/maps")) (print "[SKIP] Gate 1d: CUDA driver probe on a stand-in: needs Linux") t)
+      (t
+       (check "mkdir stand_in" (sh/mkdir-p sub))
+       (pb/build-stand-in! sub cc)
+       (let* ((built (build-probe! sub cc)) (exe (car built)) (runs (cdr built))
+              (env (list (cons "LD_LIBRARY_PATH" sub) (cons "VEC8_STAND_IN_FAULT" "0")))
+              (want "VEC8_PROBE_STAND_IN_OK digest="))
+         (probe-all! env (list exe) runs want)
+         (probe-faults! sub exe runs
+           '((1 0 "misaligned alien_pk_ln_fwd_w32_bf16_c384 err=") (1 1 "misaligned alien_pk_ln_fwd_w32_f16_c384 err=")
+             (2 0 "err=") (2 1 "err=")
+             (3 0 "canary clobbered") (4 1 "canary clobbered") (5 2 "expected 719") (5 3 "expected 719")
+             (6 0 "misaligned launch rc=700")
+             (6 2 "expected 719")))
+         (if (null vg) (print "[SKIP] Gate 1d: Memcheck: valgrind not found")
+           (probe-all! env
+             (vgs/valgrind-argv (str vg) sub
+               (list "--quiet" "--error-exitcode=99" "--leak-check=full" "--show-leak-kinds=all"
+                     "--errors-for-leak-kinds=all" exe))
+             runs want))
+         (print "[PASS] Gate 1d: CUDA driver probe checks on a stand-in, no GPU kernel ran: 4 runs, 10 planted faults caught, Memcheck clean")
+         t)))))
 
 ;; Runs CUDA driver-API checks for 2-byte-misaligned scalar fallback (ln-pk-scalar-n) parity and odd-byte 719 traps.
 (def- test-cu-driver-probe! ((dir str)) -> bool (!io !fs !fs-ro !exec !try)
-  (let ((cc (sh/which "cc")))
+  (let ((cc (ch/cc-command)))
     (if (null cc)
       (progn (print "[SKIP] Gate 2c: cc not found (odd-byte trap & 2-byte-misaligned scalar fallback)") t)
-      (let* ((cpath (sh/path-join dir "cu_probe.c"))
-             (bpath (sh/path-join dir "cu_probe"))
-             (p-bf (sh/path-join dir "lnw_bf16_384.ptx"))
-             (p-f16 (sh/path-join dir "lnw_f16_384.ptx"))
-             (p-cs (sh/path-join dir "cs_s1_bf16.ptx"))
-             (_w1 (check "write cu_probe.c" (sh/write-atomic cpath (cu-probe-src) 384)))
-             (_w2 (check "write lnw_bf16" (sh/write-atomic p-bf (lw/ln-pk-warp-module 'bf16 384) 384)))
-             (_w3 (check "write lnw_f16" (sh/write-atomic p-f16 (lw/ln-pk-warp-module 'f16 384) 384)))
-             (_w4 (check "write cs_s1" (sh/write-atomic p-cs (v8/pk-sr-s1-module 'colsum 'bf16) 384)))
-             (rc (sh/exec-cmd (list cc "-O2" "-Wall" "-Wextra" "-Werror" cpath "-o" bpath "-ldl" "-lm") ""))
-             (_c0 (check (cat "compile cu_probe: " (at rc 2)) (fx= 0 (at rc 0))))
-             (r1 (sh/exec-cmd (list bpath "misaligned" p-bf (lw/ln-pk-warp-name 'bf16 384) "0") ""))
-             (r2 (sh/exec-cmd (list bpath "misaligned" p-f16 (lw/ln-pk-warp-name 'f16 384) "1") ""))
-             (r3 (sh/exec-cmd (list bpath "odd-lnw" p-bf (lw/ln-pk-warp-name 'bf16 384)) ""))
-             (r4 (sh/exec-cmd (list bpath "odd-cs" p-cs (v8/pk-sr-s1-name 'colsum 'bf16)) "")))
-        (check (cat "misaligned bf16 scalar fallback: " (at r1 2)) (fx= 0 (at r1 0)))
-        (check (cat "misaligned f16 scalar fallback: " (at r2 2)) (fx= 0 (at r2 0)))
-        (check (cat "odd-byte lnw 719 trap: " (at r3 2)) (fx= 0 (at r3 0)))
-        (check (cat "odd-byte colsum 719 trap: " (at r4 2)) (fx= 0 (at r4 0)))
+      (let ((built (build-probe! dir cc)))
+        (probe-all! nil (list (car built)) (cdr built) "VEC8_PROBE_GPU_OK")
         (print "[PASS] Gate 2c: 2-byte-misaligned ln-pk-scalar-n parity (bf16/f16) + odd-byte 719 traps verified")
         t))))
 
@@ -733,6 +686,7 @@
     (gate1-caps! dir)
     (gate1-routing-and-guards!)
     (gate1-ptxas! dir)
+    (gate1-probe-stand-in! dir)
     (gate2-cuda! dir bin)
     (gate3-sanitize! dir bin)
     (sh/rm-rf dir)

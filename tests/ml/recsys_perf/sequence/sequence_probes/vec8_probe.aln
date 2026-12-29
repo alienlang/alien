@@ -1,0 +1,197 @@
+;;; CUDA driver calls that the runtime never makes, for m13_cr16_seq_vec8_sweep_test.aln: a warp-per-row LayerNorm on
+;;; addresses that are 2 modulo 4, which takes its scalar path and must match a reference in doubles, and launches with an odd
+;;; address, which must trap with status 719.
+;;;
+;;; Usage: vec8_probe misaligned <ptx> <kernel> 0|1, where 1 stands for F16 and 0 for BF16, or odd-lnw|odd-cs <ptx> <kernel>.
+;;; The last line is VEC8_PROBE_GPU_OK on a GPU. On the stand-in vec8_libcuda.als it is VEC8_PROBE_STAND_IN_OK with the digest
+;;; of its calls, because no kernel ran then.
+
+(import ml_test_native :as host)
+(import ml.bin_codec :as bc)
+(import seq_sweep_oracle :only (sample-x sample-w sample-b))
+
+(extern-c c-dlopen "dlopen" ((path c-str) (flags i32)) -> c-ptr)
+(extern-c c-dlsym "dlsym" ((lib c-ptr) (name c-str)) -> c-ptr)
+(extern-c c-dlclose "dlclose" ((lib c-ptr)) -> i32)
+
+;; Rows and columns of the LayerNorm.
+(def- ROW-COUNT () -> i64 16)
+(def- COL-COUNT () -> i64 384)
+(def- CELL-COUNT () -> i64 (fx* (ROW-COUNT) (COL-COUNT)))
+
+;; ---- Driver ----
+
+;; Function name of the driver library.
+(def- entry ((lib int) (name str)) -> int !ffi
+  (let ((p (c-dlsym lib name))) (host/assert! (not (= p 0)) (cat "libcuda.so.1 has no " name)) p))
+
+;; The unsigned word that call stored in the cell it got. The cell starts as 0x5a bytes.
+(def- stored! ((what str) (call (fn (int) i64 !ffi))) -> int !ffi
+  (let* ((cell (host/malloc! 8)) (_f (host/fill! cell 90 8)) (_s (host/status! (call cell) what)) (v (ffi-read-u64 cell 0)))
+    (host/free! cell)
+    v))
+
+;; Opens the driver and makes a context on device 0. Returns both.
+(def- open! () -> (pair int int) !ffi
+  (let ((lib (c-dlopen "libcuda.so.1" 2)) (dev (host/exact-i32s '(-1))))
+    (host/assert! (not (= lib 0)) "dlopen libcuda.so.1")
+    (host/status! (call-c-fn (c-fn (u32) -> i32) (entry lib "cuInit") 0) "cuInit")
+    (host/status! (call-c-fn (c-fn (c-ptr i32) -> i32) (entry lib "cuDeviceGet") dev 0) "cuDeviceGet")
+    (let* ((d (ffi-read-i32 dev 0))
+           (ctx (stored! "cuCtxCreate_v2"
+                         (lambda ((p int)) -> i64 (call-c-fn (c-fn (c-ptr u32 i32) -> i32) (entry lib "cuCtxCreate_v2")
+                                                             p 0 d)))))
+      (host/free! dev)
+      (cons lib ctx))))
+
+;; Kernel name of the PTX in file path.
+(def- kernel! ((lib int) (path str) (name str)) -> int (!ffi !fs-ro)
+  (let* ((ptx (read-file path))
+         (m (stored! (cat "load " path)
+                     (lambda ((p int)) -> i64 (call-c-fn (c-fn (c-ptr c-str) -> i32) (entry lib "cuModuleLoadData") p
+                                                         ptx)))))
+    (stored! (cat "kernel " name)
+             (lambda ((p int)) -> i64 (call-c-fn (c-fn (c-ptr c-ptr c-str) -> i32) (entry lib "cuModuleGetFunction") p
+                                                 m name)))))
+
+;; n bytes of device memory.
+(def- alloc! ((lib int) (n i64)) -> int !ffi
+  (stored! "cuMemAlloc_v2" (lambda ((p int)) -> i64 (call-c-fn (c-fn (c-ptr u64) -> i32) (entry lib "cuMemAlloc_v2") p n))))
+(def- free-device! ((lib int) (d int)) -> bool !ffi
+  (host/status! (call-c-fn (c-fn (u64) -> i32) (entry lib "cuMemFree_v2") d) "cuMemFree_v2"))
+(def- upload! ((lib int) (d int) (p int) (n i64)) -> bool !ffi
+  (host/status! (call-c-fn (c-fn (u64 c-ptr u64) -> i32) (entry lib "cuMemcpyHtoD_v2") d p n) "cuMemcpyHtoD_v2"))
+(def- download! ((lib int) (p int) (d int) (n i64)) -> bool !ffi
+  (host/status! (call-c-fn (c-fn (c-ptr u64 u64) -> i32) (entry lib "cuMemcpyDtoH_v2") p d n) "cuMemcpyDtoH_v2"))
+
+;; Cells with the parameters: each is (width . value) and gets a block of exactly that width.
+(def- cells ((params (list (pair i64 int)))) -> (list int) !ffi
+  (if (null params) nil
+    (let ((v (cdr (car params))))
+      (cons (if (fx= (car (car params)) 8) (host/exact-u64s (list v)) (host/exact-i32s (list (host/small v))))
+            (cells (cdr params))))))
+
+;; Status of launching gx by gy blocks of 256 threads and waiting for them. A trap can show in either call.
+(def- run! ((lib int) (f int) (gx i64) (gy i64) (params (list (pair i64 int)))) -> i64 !ffi
+  (let* ((ps (cells params)) (table (host/exact-ptrs ps))
+         (rc (call-c-fn (c-fn (c-ptr u32 u32 u32 u32 u32 u32 u32 c-ptr c-ptr c-ptr) -> i32) (entry lib "cuLaunchKernel")
+               f gx gy 1 256 1 1 0 0 table 0)))
+    (host/free-all! (cons table ps))
+    (if (fx= rc 0) (call-c-fn (c-fn (c-ptr) -> i32) (entry lib "cuStreamSynchronize") 0) rc)))
+
+;; Parameters of the LayerNorm for x, w, b and y: each address with its number of values, rows, columns and epsilon.
+(def- norm-params ((x int) (w int) (b int) (y int)) -> (list (pair i64 int))
+  (list (cons 8 x) (cons 8 (CELL-COUNT)) (cons 8 w) (cons 8 (COL-COUNT)) (cons 8 b) (cons 8 (COL-COUNT)) (cons 8 y)
+        (cons 8 (CELL-COUNT)) (cons 4 (ROW-COUNT)) (cons 4 (COL-COUNT))
+        (cons 4 (host/f32-bits 0.00001))))
+
+;; ---- Values ----
+
+;; The bits of v as F16, without its subnormals, or as BF16. Both cut off what does not fit; the samples are exact.
+(def- half-bits ((v f64) (half bool)) -> i64
+  (let* ((u (host/f32-bits v)) (sign (fxand (fxshr u 16) 32768)) (e (fx- (fxand (fxshr u 23) 255) 112)))
+    (cond ((not half) (fxshr u 16)) ((fx<= e 0) sign) (t (fxor (fxor sign (fxshl e 10)) (fxand (fxshr u 13) 1023))))))
+;; Value i of the F16 or BF16 array at p.
+(def- value ((p int) (i i64) (half bool)) -> f64 !ffi
+  (let* ((h (ffi-read-u16 p (fx* 2 i))) (sign (fxshl (fxand h 32768) 16)) (e (fxand (fxshr h 10) 31)))
+    (bc/bits-to-f32 (cond ((not half) (fxshl h 16)) ((fx= e 0) sign)
+                      (t (fxor sign (fxor (fxshl (fx+ e 112) 23) (fxshl (fxand h 1023) 13))))))))
+
+;; Host copy of a device array: a halfword in front, n values, and three halfwords behind.
+(def- bytes-of ((n i64)) -> i64 (fx* 2 (fx+ n 4)))
+(def- fill-from! ((p int) (i i64) (n i64) (half bool) (sample (fn (i64) f64))) -> int !ffi
+  (if (fx= i n) p (progn (ffi-write-u16 p (fx* 2 (fx+ i 1)) (half-bits (sample i) half))
+                    (fill-from! p (fx+ i 1) n half sample))))
+(def- samples ((n i64) (half bool) (sample (fn (i64) f64))) -> int !ffi
+  (let ((p (host/malloc! (bytes-of n)))) (host/fill! p 0 (bytes-of n)) (fill-from! p 0 n half sample)))
+;; An output array: 0x5a5a in front, 0xa5a5 behind, and 0x5a5a for values that nobody wrote.
+(def- output ((n i64)) -> int !ffi
+  (let ((p (host/malloc! (bytes-of n)))) (host/fill! p 90 (bytes-of n)) (ffi-write-u16 p (fx* 2 (fx+ n 1)) 42405) p))
+
+;; Sum over columns c to COL-COUNT - 1 of x or, when mean is given, of (x - mean)^2. at is the array of the row's first value.
+(def- row-sum ((at int) (c i64) (half bool) (mean (? f64)) (acc f64)) -> f64 !ffi
+  (if (fx= c (COL-COUNT)) acc
+    (let* ((v (value at c half)) (d (if (null mean) v (f64- v mean))))
+      (row-sum at (fx+ c 1) half mean (f64+ acc (if (null mean) d (f64* d d)))))))
+
+;; The larger of two errors. A NaN counts as infinite, so it stays the largest.
+(def- worse ((e f64) (most f64)) -> f64 (cond ((not (f64= e e)) (f64/ 1.0 0.0)) ((f64> e most) e) (t most)))
+;; Largest error of a row's output y against ((x - mean) * scale) * w + b.
+(def- row-error ((x int) (w int) (b int) (y int) (c i64) (half bool) (mean f64) (scale f64) (most f64)) -> f64 !ffi
+  (if (fx= c (COL-COUNT)) most
+    (let* ((want (f64+ (f64* (f64* (f64- (value x c half) mean) scale) (value w c half)) (value b c half)))
+           (d (f64- (value y c half) want)))
+      (row-error x w b y (fx+ c 1) half mean scale (worse (if (f64< d 0.0) (f64- 0.0 d) d) most)))))
+;; Largest error of rows r to ROW-COUNT - 1, for arrays without the halfword in front.
+(def- error-from ((x int) (w int) (b int) (y int) (r i64) (half bool) (most f64)) -> f64 !ffi
+  (if (fx= r (ROW-COUNT)) most
+    (let* ((off (fx* 2 (fx* r (COL-COUNT)))) (at (+ x off)) (n (f64 (COL-COUNT)))
+           (mean (f64/ (row-sum at 0 half nil 0.0) n))
+           (scale (f64/ 1.0 (f64sqrt (f64+ (f64/ (row-sum at 0 half mean 0.0) n) 0.00001)))))
+      (error-from x w b y (fx+ r 1) half (row-error at w b (+ y off) 0 half mean scale most)))))
+
+;; ---- Checks ----
+
+;; The LayerNorm with all four arrays one halfword past an aligned address: values within tolerance, guards intact.
+(def- check-misaligned! ((lib int) (f int) (name str) (half bool)) -> bool !ffi
+  (let* ((n (CELL-COUNT)) (hosts
+                            (list (samples n half sample-x) (samples (COL-COUNT) half sample-w)
+                                  (samples (COL-COUNT) half sample-b) (output n)))
+         (sizes (list (bytes-of n) (bytes-of (COL-COUNT)) (bytes-of (COL-COUNT)) (bytes-of n)))
+         (devices (alloc-all! lib sizes)) (y (nth 3 hosts)))
+    (upload-all! lib devices hosts sizes)
+    (host/assert! (= (mod (nth 0 devices) 4) 0) "device memory is aligned")
+    (let ((rc (run! lib f 2 1 (norm-params (+ (nth 0 devices) 2) (+ (nth 1 devices) 2) (+ (nth 2 devices) 2)
+                                           (+ (nth 3 devices) 2)))))
+      (host/assert! (fx= rc 0) (cat "misaligned launch rc=" (str rc))))
+    (host/fill! y 0 (bytes-of n))
+    (download! lib y (nth 3 devices) (bytes-of n))
+    (host/assert! (and (fx= (ffi-read-u16 y 0) 23130) (fx= (ffi-read-u16 y (fx* 2 (fx+ n 1))) 42405)) "canary clobbered")
+    (let ((most (error-from (+ (nth 0 hosts) 2) (+ (nth 1 hosts) 2) (+ (nth 2 hosts) 2) (+ y 2) 0 half 0.0))
+          (tol (if half 0.01 0.05)))
+      (free-devices! lib devices)
+      (host/free-all! hosts)
+      (host/assert! (f64< most tol) (cat "misaligned " name " err=" (str most) " >= " (str tol))))))
+(def- alloc-all! ((lib int) (sizes (list i64))) -> (list int) !ffi
+  (if (null sizes) nil (let ((d (alloc! lib (car sizes)))) (cons d (alloc-all! lib (cdr sizes))))))
+(def- upload-all! ((lib int) (ds (list int)) (ps (list int)) (sizes (list i64))) -> bool !ffi
+  (if (null ds) t (progn (upload! lib (car ds) (car ps) (car sizes)) (upload-all! lib (cdr ds) (cdr ps) (cdr sizes)))))
+(def- free-devices! ((lib int) (ds (list int))) -> bool !ffi
+  (if (null ds) t (progn (free-device! lib (car ds)) (free-devices! lib (cdr ds)))))
+
+;; An input address that is 1 modulo 2 must trap in the LayerNorm, and in the column sum of 32 rows in 16 splits.
+(def- check-odd! ((lib int) (f int) (name str) (column-sum bool)) -> bool !ffi
+  (let* ((cols (COL-COUNT)) (ds
+                              (alloc-all! lib (list (fx+ (fx* 64 cols) 64) (fx+ (fx* 2 cols) 64) (fx+ (fx* 2 cols) 64)
+                                                    (fx+ (fx* 128 cols) 64)))) (x (+ (nth 0 ds) 1)) (y (nth 3 ds))
+         (rc (if column-sum
+               (run! lib f 3 2 (list (cons 8 x) (cons 8 (fx* 32 cols)) (cons 8 y) (cons 8 (fx* 2 cols)) (cons 4 32)
+                                     (cons 4 cols) (cons 4 16) (cons 4 16)))
+               (run! lib f 2 1 (norm-params x (nth 1 ds) (nth 2 ds) y)))))
+    (host/assert! (fx= rc 719) (cat "expected 719 for " name " odd-byte, got " (str rc)))))
+
+;; Which driver ran, for the last line. On the stand-in, no call may have been refused.
+(def- marker ((lib int)) -> str !ffi
+  (if (= (c-dlsym lib "cuda_stand_in") 0) "VEC8_PROBE_GPU_OK"
+    (progn
+      (host/assert! (= (call-c-fn (c-fn () -> u64) (entry lib "cu_refused")) 0) "the stand-in refused a call")
+      (cat "VEC8_PROBE_STAND_IN_OK digest=" (str (call-c-fn (c-fn () -> u64) (entry lib "cu_digest")))))))
+
+;; Ends the context and closes the driver. After a trap on a GPU, the context ends with this process instead.
+(def- finish! ((lib int) (ctx int) (trapped bool)) -> str !ffi
+  (let ((line (marker lib)))
+    (if (and trapped (equal line "VEC8_PROBE_GPU_OK")) nil
+      (progn (host/status! (call-c-fn (c-fn (c-ptr) -> i32) (entry lib "cuCtxDestroy_v2") ctx) "cuCtxDestroy_v2")
+             (host/status! (c-dlclose lib) "dlclose")))
+    line))
+
+;; Entry point.
+(def main () -> i64 (!io !ffi !fs-ro)
+  (let ((av (sys-argv)))
+    (host/assert! (fx>= (len av) 4) "usage: vec8_probe misaligned|odd-lnw|odd-cs <ptx> <kernel> [0|1]")
+    (let* ((mode (nth 1 av)) (name (nth 3 av)) (api (open!)) (lib (car api)) (trapped (not (equal mode "misaligned"))))
+      (host/assert! (not (null (member mode '("misaligned" "odd-lnw" "odd-cs")))) (cat "unknown mode " mode))
+      (let ((f (kernel! lib (nth 2 av) name)))
+        (if trapped (check-odd! lib f name (equal mode "odd-cs")) (check-misaligned! lib f name (equal (nth 4 av) "1"))))
+      (print (finish! lib (cdr api) trapped))
+      0)))

@@ -1,21 +1,23 @@
 #!/usr/bin/env alien-run
-;;; tests/ml/llm/m37_train_cuda_pure_aln_test.aln -- GPU-free Pure-Alien AlienTrain-GPU PTX + C11 ABI Test Suite.
+;;; tests/ml/llm/m37_train_cuda_pure_aln_test.aln -- GPU-free Pure-Alien AlienTrain-GPU PTX + C ABI Test Suite.
 ;;;
 ;;; Verifies:
 ;;; 1. Zero .cu/.cuh files remain in ext/ml/train/, zero nvcc/libcudart in Makefile.
 ;;; 2. All 8 PTX emitter modules in lib/ptx_models_mods/train_ptx_*.aln are --caps none pure, zero bra.uni/.local/%pm0/%pm1.
 ;;; 3. All 57 kernels compile with 0 bytes stack frame & 0 spills across 96 ptxas -O3 compilations (when ptxas exists).
 ;;; 4. Pure-Alien libalien_train_cuda.so links cleanly with exact 32 at_* exports, DF_1_NODELETE, zero libcudart.
-;;; 5. Live C11 ABI + mock CUDA Driver + mock cuBLASLt test exercises all 32 exports:
+;;; 5. Live C ABI + mock CUDA Driver + mock cuBLASLt test, called from Alien (engine_abi_drivers/train_driver.aln) and also
+;;;    under Memcheck, exercises all 32 exports:
 ;;;    Pretrain (K=1/K=2, CUDA Graphs, deterministic), LoRA SFT, GRPO, probe FSM (fwd_bwd_only/apply_optim_only/
 ;;;    discard_grads), weight load/dump round-trip, empty-window skip, non-Hopper FP8 AT_ERR_UNSUPPORTED,
 ;;;    forged/stale FFI handles, negative -1e-50 lr, 64-bit sync_after=(1LL<<32), concurrent destroy BUSY,
 ;;;    64-slot handle boundary, poisoned-engine quarantine on destroy, and pre-queued pending pthread_cancel.
 
 (import sh :as sh)
-(import str :as sx)
 (import train_ptx_all :as tptx)
 (import ml.cabi_harness :as ch)
+(import engine_abi_drivers.engine_build :as eb)
+(import engine_abi_drivers.train_names :as tn)
 (import ml_llm_test_helpers :only (count-sub has?))
 
 ;; A required tool from its environment name, a local path, or PATH.
@@ -81,372 +83,67 @@
             (check-ptxas-log? log want))
     0))
 
-;; The compiler folds identifiers to lowercase. Keep the CUDA spelling at the ELF boundary.
-(def- cuda-symbols () -> (list str)
-  (list "cuInit" "cuDeviceGet" "cuDeviceGetAttribute" "cuDevicePrimaryCtxRetain"
-        "cuDevicePrimaryCtxRelease_v2" "cuCtxGetCurrent" "cuCtxPushCurrent_v2" "cuCtxPopCurrent_v2"
-        "cuMemGetInfo_v2" "cuMemAlloc_v2" "cuMemFree_v2" "cuMemAllocHost_v2"
-        "cuMemFreeHost" "cuMemsetD8_v2" "cuMemsetD8Async" "cuMemcpyHtoDAsync_v2"
-        "cuMemcpyDtoH_v2" "cuMemcpyDtoHAsync_v2" "cuStreamCreate" "cuStreamDestroy_v2"
-        "cuStreamSynchronize" "cuStreamWaitEvent" "cuStreamIsCapturing" "cuEventCreate"
-        "cuEventDestroy_v2" "cuEventRecord" "cuEventSynchronize" "cuEventElapsedTime"
-        "cuStreamBeginCapture_v2" "cuStreamEndCapture" "cuGraphDestroy" "cuGraphInstantiateWithFlags"
-        "cuGraphUpload" "cuGraphLaunch" "cuGraphExecDestroy" "cublasLtCreate"
-        "cublasLtDestroy" "cublasLtMatmulDescCreate" "cublasLtMatmulDescSetAttribute" "cublasLtMatmulDescDestroy"
-        "cublasLtMatrixLayoutCreate" "cublasLtMatrixLayoutDestroy" "cublasLtMatmulPreferenceCreate" "cublasLtMatmulPreferenceSetAttribute"
-        "cublasLtMatmulPreferenceDestroy" "cublasLtMatmulAlgoGetHeuristic" "cublasLtMatmul"))
+;; Requires exactly 32 exported at_* functions, NODELETE and no CUDA runtime library.
+(def- check-exports ((so-p str)) -> i64 (!io !fs-ro !exec)
+  (let ((n-exp (count-sub (eb/must-run! "nm (binutils required)" (list "nm" "-D" "--defined-only" so-p)) " T at_" 0 0))
+        (re-out (eb/must-run! "readelf (binutils required)" (list "readelf" "-d" so-p))))
+    (check! (cat "expected exact 32 exported at_* symbols, got " (str n-exp)) (fx= n-exp 32))
+    (check! "DF_1_NODELETE required on libalien_train_cuda.so" (has? re-out "NODELETE"))
+    (check! "zero libcudart on libalien_train_cuda.so" (not (has? re-out "libcudart")))))
 
-;; Define just the signature companions for the four libc imports authorized by this fixture.
-(def- libc-signatures ((rows (list str)) (acc (list str))) -> (list str)
-  (if (null rows) (reverse acc)
-    (let ((name (car (sx/split-ws (car rows)))))
-      (libc-signatures (cdr rows)
-        (if (and name (or (string-eq-at name 0 "xa_leafsig_calloc_") (string-eq-at name 0 "xa_leafsig_free_")
-                             (string-eq-at name 0 "xa_leafsig_memcpy_") (string-eq-at name 0 "xa_leafsig_memset_")))
-          (cons (cat name " = 0;\n") acc) acc)))))
-
-;; Spell the driver exports and the engine's free wrapper as the native caller sees them.
-(def- cuda-aliases ((names (list str)) (acc str)) -> str
-  (if (null names) acc
-    (let ((name (car names)))
-      (cuda-aliases (cdr names) (cat acc name " = " (bytes-ascii-downcase name) ";\n")))))
-
-;; Compile the mock as verified native leaves and bind its C symbols when linking the DSO.
-(def- build-mock! ((alien str) (cc (list str)) (dir str) (so str)) -> i64 (!io !fs-ro !fs-rw !exec)
-  (let* ((obj (sh/path-join dir "train_mock_cuda.o")) (script (sh/path-join dir "train_mock_cuda.ld"))
-         (src "tests/ml/w16_pure_drivers/train_mock_cuda.als") (shim (sh/path-join dir "cancel.c"))
-         (cr (sh/exec-timeout 60 nil
-               (list alien "-O2" "--allow-static-mut" "--verify-ir" "--allow-extern-leaf"
-                     "calloc:2,free:1,memcpy:3,memset:3" "--out-obj" obj "--file" src) "")))
-    (check! (cat "build train_mock_cuda.o: " (at cr 2)) (fx= (at cr 0) 0))
-    (let* ((nr (sh/exec-timeout 30 nil (list "nm" "--format=posix" "--undefined-only" obj) ""))
-           (sigs (libc-signatures (sx/split-lines (at nr 1)) nil)))
-      (check! (cat "read mock libc imports: " (at nr 2)) (and (fx= (at nr 0) 0) (fx= (len sigs) 4)))
-      (write-file script
-        (cat (string-join sigs "") (cuda-aliases (cuda-symbols) "__wrap_free = train_wrap_free;\n"))))
-    ;; Keep the pthread ABI call on the native stack; Alien-S cannot pass a borrowed local buffer here.
-    (write-file shim
-      (cat "#include <stdint.h>\n#include <pthread.h>\n"
-           "int32_t h100_cu_cancel_off(void){int o=0;pthread_setcancelstate(PTHREAD_CANCEL_DISABLE,&o);return (int32_t)o;}\n"
-           "void h100_cu_cancel_on(int32_t o){int t=0;pthread_setcancelstate((int)o,&t);}\n"))
-    (let ((lk (sh/exec-timeout 60 nil
-                (append cc (list "-std=c11" "-O2" "-fPIC" "-shared" "-Wl,-z,defs" "-Wl,-z,noexecstack"
-                                 "-Wall" "-Wextra" "-Werror" shim obj script "-lpthread" "-o" so)) "")))
-      (check! (cat "build libat_mock_drv.so: " (at lk 2)) (fx= (at lk 0) 0)))))
-
-(def- abi-test-c-head () -> str
-  (cat
-    "#define _GNU_SOURCE\n"
-    "#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n#include <math.h>\n#include <pthread.h>\n"
-    "#include \"alien_train_cuda.h\"\n"
-    "extern void at_mock_set_sm(int); extern void at_mock_fail_sync(int); extern void at_mock_fail_dtoh(int);\n"
-    "extern void at_mock_pin4_rc(int); extern void at_mock_probe_lrc(int); extern void at_mock_sync_after_dtoh(int);\n"
-    "extern void at_mock_set_virt_huge(int); extern uint64_t at_mock_pend_dev(void); extern void *at_mock_pend_host(void);\n"
-    "extern int at_mock_pend_active(void); extern int at_mock_pend_dev_freed(void); extern int at_mock_pend_host_freed(void);\n"
-    "extern void at_mock_sync_after_htod(int); extern void at_mock_htod_watch(const void*,size_t);\n"
-    "extern int at_mock_htod_caller_hits(void); extern int at_mock_htod_pend_active(void);\n"
-    "extern const void *at_mock_htod_pend_host(void); extern int at_mock_htod_pend_host_freed(void);\n"
-    "extern int at_mock_alloc_calls(void);\n"
-    "extern int at_mock_lay_saw_256(void); extern int at_mock_lay_saw_big(void);\n"
-    "extern int at_mock_mm_saw_256(void); extern int at_mock_mm_saw_big(void);\n"
-    "extern int cuStreamSynchronize(void*);\n"
-    "extern uint64_t at_mock_reg_canary(void); extern void at_mock_seed_slot0_gen(uint32_t);\n"
-    "extern void *h100_cu_reg_buf(void);\n"
-    "extern int at_mock_live_slab(void); extern int at_mock_live_host(void);\n"
-    "extern int at_mock_launches(void); extern int at_mock_graphs(void); extern int at_mock_mm(void);\n"
-    "#define C(cond,msg) do{if(!(cond)){fprintf(stderr,\"ABI_FAIL: %s (line %d)\\n\",msg,__LINE__);return 1;}}while(0)\n"
-    "typedef struct { int64_t h; int64_t rc; } BusyArg;\n"
-    "static void *busy_destroy_worker(void *vp){BusyArg *a=(BusyArg*)vp; a->rc=at_ffi_destroy(a->h); return NULL;}\n"
-    "static void fill_cfg(AtConfig *c,int mode,int K,int r,int ckpt,int g,int det,int fp8){\n"
-    "  memset(c,0,sizeof(*c)); c->abi_version=AT_ABI_VERSION; c->struct_size=sizeof(AtConfig);\n"
-    "  c->mode=mode; c->device_id=0; c->num_layers=2; c->hidden_size=128; c->intermediate_size=256;\n"
-    "  c->num_heads=2; c->num_kv_heads=1; c->head_dim=64; c->vocab_size=256; c->ignore_index=-100;\n"
-    "  c->tie_word_embeddings=1; c->batch_size=2; c->seq_len=32; c->grad_accum_steps=K; c->chunk_rows=32;\n"
-    "  if(mode==AT_MODE_GRPO){c->grpo_prompts=1;c->grpo_group_size=2;}\n"
-    "  c->lora_rank=r; c->lora_alpha=(r>0)?16.0f:0.0f; c->ckpt_mode=ckpt; c->use_cuda_graph=g;\n"
-    "  c->deterministic=det; c->use_fp8=fp8; c->rope_orig_max_pos=8192; c->rms_eps=1e-5f; c->rope_theta=500000.0f;\n"
-    "  c->rope_factor=8.0f; c->rope_low_freq_fac=1.0f; c->rope_high_freq_fac=4.0f;\n"
-    "  c->grpo_clip_eps=0.2f; c->grpo_beta_kl=0.04f; c->weight_decay=0.1f;\n"
-    "  c->adam_beta1=0.9f; c->adam_beta2=0.95f; c->adam_eps=1e-8f; c->max_grad_norm=1.0f;\n}\n"
-    "typedef struct { int64_t h; int ok; } PCArg;\n"
-    "static void *pc_worker(void *vp){\n"
-    "  PCArg *a=(PCArg*)vp; pthread_cancel(pthread_self());\n"
-    "  int64_t cap=at_ffi_window_buf_cap(a->h,AT_FFI_BUF_INPUT_IDS);\n"
-    "  int64_t vs=at_ffi_vram_stat(a->h,AT_FFI_VRAM_STATIC_SLAB);\n"
-    "  int64_t sy=at_ffi_sync(a->h);\n"
-    "  a->ok=(cap>0 && vs>0 && sy==AT_OK);\n"
-    "  pthread_testcancel(); return NULL;\n}\n"
-    "int main(void){\n"
-    "  C(at_mock_reg_canary()==0xCAFEBABE12345678ULL,\"canary before first registry access\");\n"
-    "  { unsigned char *guard=(unsigned char*)h100_cu_reg_buf()+8192;\n"
-    "    const uint64_t intact=0xCAFEBABE12345678ULL; memset(guard,0,sizeof(intact));\n"
-    "    (void)h100_cu_reg_buf(); C(at_mock_reg_canary()==0,\"registry access must not hide canary corruption\");\n"
-    "    memcpy(guard,&intact,sizeof(intact)); }\n"
-    "  /* 1. Core Pretrain K=1 graph + weight load/dump round-trip + probe FSM */\n"
-    "  AtConfig cfg; AtArenaPlan plan; AtEngine *eng=NULL;\n"
-    "  fill_cfg(&cfg,AT_MODE_PRETRAIN,1,0,AT_CKPT_NONE,1,1,0);\n"
-    "  C(at_compute_plan(NULL,&plan)==AT_ERR_INVALID_ARG && at_compute_plan(&cfg,NULL)==AT_ERR_INVALID_ARG,\"compute_plan null args\");\n"
-    "  C(at_compute_plan(&cfg,&plan)==AT_OK,\"compute_plan\");\n"
-    "  AtArenaPlan badp=plan; badp.off_grad=badp.off_w_bf16;\n"
-    "  C(at_engine_create(&cfg,&badp,&eng)==AT_ERR_PLAN_INVALID,\"reject mutated plan\");\n"
-
-    "  C(at_engine_create(&cfg,&plan,&eng)==AT_OK && eng!=NULL,\"create pretrain\");\n"
-    "  C(at_mock_graphs()>=2 && at_mock_launches()>0 && at_mock_mm()>0,\"graphs+kernels+gemms ran\");\n"
-    "  C(at_engine_init_weights(eng,42)==AT_OK,\"init_weights\");\n"
-    "  size_t n_log = 256*128 + 2*(256*128 + 128*128 + 512*128 + 128*256) + 2*(128+128) + 128;\n"
-    "  float *w=(float*)calloc(n_log,4), *w2=(float*)calloc(n_log,4), *g=(float*)calloc(n_log,4);\n"
-    "  for(size_t i=0;i<n_log;i++) w[i]=0.01f*(float)((int)(i%17)-8);\n"
-    "  /* Pin Split-FP32 100% 32-bit exactness across even/odd midpoint ties, -0.0, subnormals, and +-BF16_MAX */\n"
-    "  { static const uint32_t edges[10]={0x00000000u,0x80000000u,0x00000001u,0x00008000u,0x3F808000u,\n"
-    "                                     0xBF808000u,0x3F818000u,0x3F008000u,0x7F7F0000u,0xFF7F0000u};\n"
-    "    memcpy(w, edges, sizeof(edges)); }\n"
-    "  C(at_engine_load_weights_f32(eng,w,n_log)==AT_OK && at_engine_dump_weights_f32(eng,w2,n_log)==AT_OK,\"load/dump f32\");\n"
-    "  C(memcmp(w,w2,n_log*4)==0,\"load/dump bit-exact\");\n"
-    "  int32_t ids[64], tgts[64]; for(int i=0;i<64;i++){ids[i]=i%256;tgts[i]=(i+1)%256;}\n"
-    "  AtStepMetrics met={0}; AtVramStats vs={0};\n"
-    "  C(at_engine_step_pretrain(eng,ids,tgts,64,1e-3f,1,&met)==AT_OK,\"step_pretrain\");\n"
-    "  C(at_engine_step_pretrain(eng,ids,tgts,64,10.0f,1,&met)==AT_OK,\"f32 lr=10.0f wd=0.1f boundary accepted\");\n"
-    "  C(at_engine_step_pretrain(eng,ids,tgts,64,10.0001f,1,&met)==AT_ERR_INVALID_ARG,\"f32 lr*wd>1 rejected\");\n"
-    "  C(at_engine_get_vram_stats(eng,&vs)==AT_OK && vs.static_slab_bytes==plan.total_slab_bytes,\"vram_stats\");\n"
-    "  C(at_engine_get_last_metrics(eng,&met)==AT_OK,\"last_metrics\");\n"
-    "  C(at_engine_step_fwd_bwd_only(eng,ids,tgts,NULL,NULL,64,&met)==AT_OK,\"fwd_bwd_only\");\n"
-    "  C(at_engine_dump_grads_f32(eng,g,n_log)==AT_OK,\"dump_grads\");\n"
-    "  C(at_engine_step_pretrain(eng,ids,tgts,64,1e-3f,1,&met)==AT_ERR_INVALID_ARG,\"step blocked while probe pending\");\n"
-    "  C(at_engine_apply_optim_only(eng,1e-3f,&met)==AT_OK,\"apply_optim_only\");\n"
-    "  C(at_engine_step_fwd_bwd_only(eng,ids,tgts,NULL,NULL,64,&met)==AT_OK && at_engine_discard_grads(eng)==AT_OK,\"discard_grads\");\n"
-    "  for(int i=0;i<64;i++) tgts[i]=-100;\n"
-    "  C(at_engine_step_pretrain(eng,ids,tgts,64,1e-3f,1,&met)==AT_OK && met.step_skipped==1,\"empty window skip\");\n"
-    "  C(at_engine_sync(eng)==AT_OK && at_engine_destroy(eng)==AT_OK,\"sync+destroy\");\n"
-    "  free(w); free(w2); free(g);\n"))
-
-(def- abi-test-c-tail () -> str
-  (cat
-    "  /* 2. LoRA SFT + GRPO + non-Hopper FP8 fail-closed + Hopper SM90 FP8 create */\n"
-    "  fill_cfg(&cfg,AT_MODE_LORA_SFT,2,8,AT_CKPT_FULL_LAYER,1,0,0);\n"
-    "  C(at_compute_plan(&cfg,&plan)==AT_OK && at_engine_create(&cfg,&plan,&eng)==AT_OK,\"create lora K=2\");\n"
-    "  uint16_t *bf=(uint16_t*)calloc(n_log,2); size_t nl=2*(24*128+128*8+64*8+64*8+8*128+128*8+16*128+256*8+256*8+8*256+128*8);\n"
-    "  float *lp=(float*)calloc(nl,4), *lp2=(float*)calloc(nl,4);\n"
-    "  C(at_engine_load_base_bf16(eng,bf,n_log)==AT_OK && at_engine_load_lora_f32(eng,lp,nl)==AT_OK && at_engine_dump_lora_f32(eng,lp2,nl)==AT_OK,\"lora load/dump\");\n"
-    "  int32_t ids2[128], tgts2[128]; for(int i=0;i<128;i++){ids2[i]=i%256;tgts2[i]=(i+1)%256;}\n"
-    "  C(at_engine_step_lora_sft(eng,ids2,tgts2,128,1e-3f,1,&met)==AT_OK && at_engine_destroy(eng)==AT_OK,\"step_lora+destroy\");\n"
-    "  free(bf); free(lp); free(lp2);\n"
-    "  fill_cfg(&cfg,AT_MODE_GRPO,1,8,AT_CKPT_NONE,0,1,0);\n"
-    "  C(at_compute_plan(&cfg,&plan)==AT_OK && at_engine_create(&cfg,&plan,&eng)==AT_OK,\"create grpo\");\n"
-    "  float lpo[64], adv[64]; for(int i=0;i<64;i++){lpo[i]=-5.0f;adv[i]=0.5f;}\n"
-    "  C(at_engine_step_grpo(eng,ids,tgts2,lpo,adv,64,1e-3f,1,&met)==AT_OK && at_engine_destroy(eng)==AT_OK,\"step_grpo+destroy\");\n"
-    "  fill_cfg(&cfg,AT_MODE_PRETRAIN,1,0,AT_CKPT_NONE,0,0,1);\n"
-    "  C(at_compute_plan(&cfg,&plan)==AT_OK && at_engine_create(&cfg,&plan,&eng)==AT_ERR_UNSUPPORTED,\"fp8 sm80 unsupported\");\n"
-    "  at_mock_set_sm(9); C(at_engine_create(&cfg,&plan,&eng)==AT_OK && at_engine_destroy(eng)==AT_OK,\"fp8 sm90 create+destroy\");\n"
-    "  /* 2b. Deep 140-layer Hopper FP8 model (>1024 plans) step + u64 vram_budget >= 2^61 + FA3 probe classification & quarantine */\n"
-    "  AtConfig cfg140; fill_cfg(&cfg140,AT_MODE_PRETRAIN,1,0,AT_CKPT_FULL_LAYER,0,0,1);\n"
-    "  cfg140.num_layers=140; cfg140.hidden_size=64; cfg140.intermediate_size=64; cfg140.num_heads=1; cfg140.num_kv_heads=1;\n"
-    "  cfg140.batch_size=1; cfg140.seq_len=16; cfg140.chunk_rows=16; cfg140.vocab_size=128; cfg140.vram_budget_bytes=(1ULL<<61);\n"
-    "  C(at_compute_plan(&cfg140,&plan)==AT_OK && at_engine_create(&cfg140,&plan,&eng)==AT_OK,\"140-layer fp8 + 2^61 budget\");\n"
-    "  int32_t ids16[16], tgts16[16]; for(int i=0;i<16;i++){ids16[i]=i;tgts16[i]=(i+1)%128;}\n"
-    "  C(at_engine_step_pretrain(eng,ids16,tgts16,16,1e-3f,1,&met)==AT_OK,\"140-layer fp8 step\");\n"
-    "  C(at_engine_destroy(eng)==AT_OK,\"destroy 140-layer fp8\");\n"
-    "  C(at_compute_plan(&cfg,&plan)==AT_OK,\"replan fp8\");\n"
-    "  at_mock_pin4_rc(-2); setenv(\"ALIEN_TRAIN_SM90_FA3\",\"0\",1);\n"
-    "  C(at_engine_create(&cfg,&plan,&eng)==AT_OK && at_engine_destroy(eng)==AT_OK,\"FA3 env 0 disables probe\");\n"
-    "  setenv(\"ALIEN_TRAIN_SM90_FA3\",\"+0\",1);\n"
-    "  C(at_engine_create(&cfg,&plan,&eng)==AT_OK && at_engine_destroy(eng)==AT_OK,\"FA3 env +0 disables probe\");\n"
-    "  setenv(\"ALIEN_TRAIN_SM90_FA3\",\"\\v+0\",1);\n"
-    "  C(at_engine_create(&cfg,&plan,&eng)==AT_OK && at_engine_destroy(eng)==AT_OK,\"FA3 env \\\\v+0 disables probe\");\n"
-    "  setenv(\"ALIEN_TRAIN_SM90_FA3\",\"\\f-0\",1);\n"
-    "  C(at_engine_create(&cfg,&plan,&eng)==AT_OK && at_engine_destroy(eng)==AT_OK,\"FA3 env \\\\f-0 disables probe\");\n"
-    "  setenv(\"ALIEN_TRAIN_SM90_FA3\",\"-1\",1);\n"
-    "  C(at_engine_create(&cfg,&plan,&eng)==AT_ERR_CUDA,\"FA3 env -1 falls back to probe\");\n"
-    "  unsetenv(\"ALIEN_TRAIN_SM90_FA3\"); at_mock_pin4_rc(0);\n"
-    "  at_mock_fail_dtoh(1); C(at_engine_create(&cfg,&plan,&eng)==AT_ERR_CUDA,\"fa3 probe dtoh fail-closed\"); at_mock_fail_dtoh(0);\n"
-    "  at_mock_pin4_rc(-2); C(at_engine_create(&cfg,&plan,&eng)==AT_ERR_CUDA,\"fa3 pin OOM fail-closed\");\n"
-    "  at_mock_pin4_rc(-222); C(at_engine_create(&cfg,&plan,&eng)==AT_OK && at_engine_destroy(eng)==AT_OK,\"fa3 pin unsupported fallback\"); at_mock_pin4_rc(0);\n"
-    "  at_mock_probe_lrc(-2); C(at_engine_create(&cfg,&plan,&eng)==AT_ERR_CUDA,\"fa3 launch OOM fail-closed\");\n"
-    "  at_mock_probe_lrc(-209); C(at_engine_create(&cfg,&plan,&eng)==AT_OK && at_engine_destroy(eng)==AT_OK,\"fa3 launch unsupported fallback\"); at_mock_probe_lrc(0);\n"
-    "  at_mock_sync_after_dtoh(1);\n"
-    "  C(at_engine_create(&cfg,&plan,&eng)==AT_ERR_CUDA,\"fa3 probe drain fail-closed\");\n"
-    "  C(at_mock_pend_active()==1 && at_mock_pend_dev()!=0 && at_mock_pend_dev_freed()==0,\"fa3 probe exact dev quarantined\");\n"
-    "  void *ph=at_mock_pend_host(); C(ph!=NULL && at_mock_pend_host_freed()==0,\"fa3 probe exact host never passed to free\");\n"
-    "  at_mock_fail_sync(0); C(cuStreamSynchronize(NULL)==0 && at_mock_pend_active()==0 && *(int32_t*)ph==1,\"deferred probe DMA lands safely in quarantined host buf\");\n"
-    "  at_mock_sync_after_dtoh(0); at_mock_set_sm(8);\n"
-    "  /* 2c. Full-width 32-bit BF16 GEMM cache key non-collision: V=2^28+256 vs QKV=256 (zero 28-bit truncation) */\n"
-    "  AtConfig cfgv; fill_cfg(&cfgv,AT_MODE_LORA_SFT,1,8,AT_CKPT_NONE,0,0,0);\n"
-    "  cfgv.num_layers=1; cfgv.hidden_size=64; cfgv.intermediate_size=64; cfgv.num_heads=2; cfgv.num_kv_heads=1;\n"
-    "  cfgv.head_dim=64; cfgv.vocab_size=(1<<28)+256; cfgv.batch_size=1; cfgv.seq_len=1; cfgv.chunk_rows=1; cfgv.tie_word_embeddings=1;\n"
-    "  at_mock_set_virt_huge(1);\n"
-    "  C(at_compute_plan(&cfgv,&plan)==AT_OK && at_engine_create(&cfgv,&plan,&eng)==AT_OK,\"create V=2^28+256 tied LoRA\");\n"
-    "  int32_t id1[1]={0}, tg1[1]={1};\n"
-    "  C(at_engine_step_lora_sft(eng,id1,tg1,1,1e-3f,1,&met)==AT_OK,\"step V=2^28+256\");\n"
-    "  C(at_mock_lay_saw_256()>0 && at_mock_lay_saw_big()>0,\"distinct BF16 descriptors for 256 and 2^28+256\");\n"
-    "  C(at_mock_mm_saw_256()>0 && at_mock_mm_saw_big()>0,\"distinct BF16 matmul calls with 256 and 2^28+256 outputs\");\n"
-    "  C(at_engine_destroy(eng)==AT_OK,\"destroy V=2^28+256\");\n"
-    "  at_mock_set_virt_huge(0);\n"
-    "  /* 2d. Short-batch LoRA FP8: zero unbudgeted cuMemAlloc + engine-owned H2D staging on failed sync */\n"
-    "  at_mock_set_sm(9);\n"
-    "  AtConfig cfgs; fill_cfg(&cfgs,AT_MODE_LORA_SFT,1,8,AT_CKPT_FULL_LAYER,0,0,1);\n"
-    "  cfgs.num_layers=1; cfgs.hidden_size=512; cfgs.intermediate_size=1024; cfgs.num_heads=8; cfgs.num_kv_heads=2;\n"
-    "  cfgs.head_dim=64; cfgs.vocab_size=256; cfgs.batch_size=1;\n"
-    "  cfgs.seq_len=16; cfgs.chunk_rows=16; cfgs.tie_word_embeddings=1;\n"
-    "  C(at_compute_plan(&cfgs,&plan)==AT_OK && plan.sz_work>=2097152ULL,\n"
-    "    \"short-batch LoRA FP8 budgets 2 MiB staging in A_work\");\n"
-    "  C(at_engine_create(&cfgs,&plan,&eng)==AT_OK,\"create short-batch LoRA FP8\");\n"
-    "  int ac0=at_mock_alloc_calls();\n"
-    "  C(at_engine_init_weights(eng,99)==AT_OK && at_mock_alloc_calls()==ac0,\n"
-    "    \"init_weights LoRA FP8 zero unbudgeted alloc\");\n"
-    "  size_t n_short=256*512 + (768*512 + 512*512 + 2048*512 + 512*1024) + (512+512) + 512;\n"
-    "  uint16_t *cbf=(uint16_t*)calloc(n_short,2); for(size_t i=0;i<n_short;i++) cbf[i]=0x3F80u;\n"
-    "  at_mock_htod_watch(cbf,n_short*2);\n"
-    "  C(at_engine_load_base_bf16(eng,cbf,n_short)==AT_OK && at_mock_alloc_calls()==ac0,\n"
-    "    \"load_base_bf16 LoRA FP8 zero unbudgeted alloc\");\n"
-    "  C(at_mock_htod_caller_hits()==0,\"load_base_bf16 LoRA FP8 never passes caller src to async H2D\");\n"
-    "  at_mock_sync_after_htod(1);\n"
-    "  C(at_engine_load_base_bf16(eng,cbf,n_short)==AT_ERR_CUDA,\n"
-    "    \"load_base_bf16 LoRA FP8 fail-closed on failed sync\");\n"
-    "  C(at_mock_htod_caller_hits()==0,\"failed-sync load_base_bf16 never leaves caller src in async H2D\");\n"
-    "  const void *hp=at_mock_htod_pend_host();\n"
-    "  C(at_mock_htod_pend_active()==1 && hp!=NULL && at_mock_htod_pend_host_freed()==0,\n"
-    "    \"engine-owned hproj quarantined on failed sync\");\n"
-    "  C((uintptr_t)hp+2<=(uintptr_t)cbf || (uintptr_t)hp>=(uintptr_t)cbf+n_short*2,\n"
-    "    \"pending async H2D src disjoint from caller buf\");\n"
-    "  memset(cbf,0xA5,n_short*2); free(cbf);\n"
-    "  at_mock_fail_sync(0);\n"
-    "  C(cuStreamSynchronize(NULL)==0 && at_mock_htod_pend_active()==0,\n"
-    "    \"deferred H2D completes safely from quarantined engine buf\");\n"
-    "  C(at_engine_destroy(eng)==AT_OK,\"destroy poisoned short-batch LoRA FP8\");\n"
-    "  at_mock_htod_watch(NULL,0); at_mock_sync_after_htod(0); at_mock_set_sm(8);\n"
-    "  /* 3. Poisoned/sync-fail quarantine on destroy */\n"
-    "  fill_cfg(&cfg,AT_MODE_PRETRAIN,1,0,AT_CKPT_NONE,0,0,0);\n"
-    "  C(at_compute_plan(&cfg,&plan)==AT_OK && at_engine_create(&cfg,&plan,&eng)==AT_OK,\"create poison test\");\n"
-    "  int sl_before=at_mock_live_slab(), hs_before=at_mock_live_host();\n"
-    "  at_mock_fail_sync(1); C(at_engine_destroy(eng)==AT_OK,\"destroy poisoned ok\");\n"
-    "  C(at_mock_live_slab()==sl_before && at_mock_live_host()==hs_before,\"quarantined allocations not freed on sync fail\");\n"
-    "  at_mock_fail_sync(0);\n"
-    "  /* 4. FFI lease-registry, forged/stale handles, neg lr, 64-bit sync, pending cancel, 64-slot boundary */\n"
-    "  int64_t h=at_ffi_create_preset(AT_PRESET_TINY_TEST,AT_MODE_PRETRAIN,1,32,1,0,AT_CKPT_NONE,0,1);\n"
-    "  C(h>0 && at_ffi_init_weights(h,7)==AT_OK,\"ffi create+init\");\n"
-    "  int64_t fh=h|((int64_t)1<<48);\n"
-    "  C(at_ffi_window_acquire(fh)==AT_ERR_HANDLE && at_ffi_destroy(fh)==AT_ERR_HANDLE,\"forged handle rejected\");\n"
-    "  C(at_ffi_step_synthetic(h,0,-1e-50,1)==AT_ERR_INVALID_ARG,\"tiny neg lr rejected\");\n"
-    "  C(at_ffi_step_synthetic(h,0,10.0,1)==AT_OK,\"ffi f32 lr=10.0 wd=0.1 boundary accepted\");\n"
-    "  C(at_ffi_step_synthetic(h,0,1e-3,1)==AT_OK,\"step_synthetic ok\");\n"
-    "  int64_t tok=at_ffi_window_acquire(h);\n"
-    "  C(tok>0 && at_ffi_window_acquire(h)<0,\"lease busy acquire guard\");\n"
-    "  BusyArg ba={h,0}; pthread_t bth; C(pthread_create(&bth,NULL,busy_destroy_worker,&ba)==0 && pthread_join(bth,NULL)==0 && ba.rc==AT_ERR_BUSY,\"concurrent destroy BUSY\");\n"
-    "  C(at_ffi_window_buf_ptr(h,tok,0)!=NULL && at_ffi_window_buf_ptr(h,tok+1,0)==NULL,\"buf ptr token guard\");\n"
-    "  C(at_ffi_window_abort(h,tok)==AT_OK,\"window_abort\");\n"
-    "  tok=at_ffi_window_acquire(h); C(tok>0 && at_ffi_commit_window(h,tok,32,10.0,((int64_t)1<<32))==AT_OK,\"commit 64b sync + f32 lr=10.0\");\n"
-    "  C(isfinite(at_ffi_last_metric(h,AT_FFI_METRIC_LOSS)),\"last_metric finite\");\n"
-    "  PCArg pca={h,0}; pthread_t pth; void *pres=NULL;\n"
-    "  C(pthread_create(&pth,NULL,pc_worker,&pca)==0 && pthread_join(pth,&pres)==0,\"pending cancel join\");\n"
-    "  C(pca.ok==1 && pres==PTHREAD_CANCELED,\"pending cancel masked then delivered\");\n"
-    "  C(at_ffi_destroy(h)==AT_OK && at_ffi_window_acquire(h)==AT_ERR_HANDLE,\"destroy+stale gen rejected\");\n"
-    "  int64_t hs[64]; for(int i=0;i<64;i++){hs[i]=at_ffi_create_preset(AT_PRESET_TINY_TEST,AT_MODE_PRETRAIN,1,16,1,0,AT_CKPT_NONE,0,0); C(hs[i]>0,\"slot 0..63\");}\n"
-    "  C(at_ffi_create_preset(AT_PRESET_TINY_TEST,AT_MODE_PRETRAIN,1,16,1,0,AT_CKPT_NONE,0,0)==AT_ERR_HANDLE,\"65th slot full\");\n"
-    "  for(int i=0;i<64;i++) C(at_ffi_destroy(hs[i])==AT_OK,\"destroy 0..63\");\n"
-    "  /* 4b. Direct at_ffi_create_preset_fp8 export (32/32 ABI coverage) & unsigned 0x80000000 generation rollover */\n"
-    "  at_mock_set_sm(9);\n"
-    "  int64_t hfp8=at_ffi_create_preset_fp8(AT_PRESET_TINY_TEST,AT_MODE_PRETRAIN,1,16,1,0,AT_CKPT_NONE,0,0,1);\n"
-    "  C(hfp8>0 && at_ffi_destroy(hfp8)==AT_OK,\"direct at_ffi_create_preset_fp8 export\");\n"
-    "  at_mock_set_sm(8);\n"
-    "  at_mock_seed_slot0_gen(0x7FFFFFFFu);\n"
-    "  int64_t hg1=at_ffi_create_preset(AT_PRESET_TINY_TEST,AT_MODE_PRETRAIN,1,16,1,0,AT_CKPT_NONE,0,0);\n"
-    "  C(hg1>0 && at_ffi_destroy(hg1)==AT_OK,\"gen 0x7FFFFFFF cycle\");\n"
-    "  int64_t hg2=at_ffi_create_preset(AT_PRESET_TINY_TEST,AT_MODE_PRETRAIN,1,16,1,0,AT_CKPT_NONE,0,0);\n"
-    "  C(hg2>0 && ((uint64_t)hg2>>16)==0x80000000ULL,\"gen rolled over to unsigned 0x80000000\");\n"
-    "  int64_t t2=at_ffi_window_acquire(hg2);\n"
-    "  C(t2>0 && at_ffi_window_buf_ptr(hg2,t2,0)!=NULL && at_ffi_window_abort(hg2,t2)==AT_OK && at_ffi_sync(hg2)==AT_OK,\"0x80000000 lease+sync\");\n"
-    "  C(at_ffi_destroy(hg2)==AT_OK,\"0x80000000 destroy\");\n"
-    "  C(at_mock_reg_canary()==0xCAFEBABE12345678ULL,\"8192B reg_buf canary intact after 64 slots\");\n"
-    "  return 0;\n}\n"))
-
-(def- abi-test-c-src () -> str (cat (abi-test-c-head) (abi-test-c-tail)))
-
+;; Builds the engine library on the CUDA stand-in, checks its ELF exports, and runs the ABI driver and the matmul cache check.
 (def- verify-dso ((alien str) (cc (list str)) (dir str)) -> i64 (!io !fs-ro !fs-rw !exec !try)
-  (let* ((eng-o (sh/path-join dir "at_engine.o"))
-         (arena-o (sh/path-join dir "at_arena.o"))
-         (drv-prod-o (sh/path-join dir "at_cu_drv_prod.o"))
-         (mock-so (sh/path-join dir "libat_mock_drv.so"))
+  (let* ((eng-o (sh/path-join dir "at_engine.o")) (arena-o (sh/path-join dir "at_arena.o"))
          (so-p (sh/path-join dir "libalien_train_cuda.so"))
-         (c-src (sh/path-join dir "test_abi.c"))
-         (c-bin (sh/path-join dir "test_abi"))
-         (ver-abs (tool! "ALIEN_IR_VERIFY" "build/alien-ir-verify" "alien-ir-verify"))
-         (r1 (sh/exec-timeout 180 nil
-               (list alien "--lib" "-O2" "--strict-c-abi" "--lib-prefix" "at_"
-                     "--lib-dir" "ext/ml/train" "--lib-dir" "lib"
-                     "--out-obj" eng-o "--file" "ext/ml/train/at_engine.aln") ""))
-         (r1b (sh/exec-timeout 120 nil
-                (list alien "-O2" "--verify-ir" "--ir-verify-bin" ver-abs
-                      "--file" "ext/ml/rt_aln/engines/engine_train_arena.als" "--out-obj" arena-o) ""))
-         (r1c (sh/exec-timeout 60 nil
-                (append cc (list "-std=c11" "-O2" "-pthread" "-fPIC" "-fvisibility=hidden" "-Wall" "-Wextra" "-Werror"
-                      "-DALIEN_H100_DRV_ONLY" "-c" "ext/ml/hopper/h100_cu_driver.c" "-o" drv-prod-o)) "")))
-    (check! (cat "build at_engine.o: " (at r1 2)) (fx= (at r1 0) 0))
-    (check! (cat "build at_arena.o: " (at r1b 2)) (fx= (at r1b 0) 0))
-    (check! (cat "build prod h100_cu_driver.c: " (at r1c 2)) (fx= (at r1c 0) 0))
-    (build-mock! alien cc dir mock-so)
-    (let* ((r-so (sh/exec-timeout 60 nil
-                   (append cc (list "-shared" "-Wl,-z,nodelete" "-Wl,-soname,libalien_train_cuda.so"
-                         "-Wl,--version-script=ext/ml/train/at_exports.map" "-Wl,--wrap=free"
-                         eng-o arena-o (cat "-L" dir) (cat "-Wl,-rpath," dir)
-                         "-lat_mock_drv" "-lpthread" "-ldl" "-lm" "-o" so-p)) "")))
-      (check! (cat "link libalien_train_cuda.so: " (at r-so 2)) (fx= (at r-so 0) 0))
-      (let* ((r-nm (sh/exec-timeout 30 nil (list "nm" "-D" "--defined-only" so-p) ""))
-             (_ (check! (cat "nm failed (binutils required): rc=" (str (at r-nm 0)) " " (at r-nm 2)) (fx= (at r-nm 0) 0)))
-             (r-re (sh/exec-timeout 30 nil (list "readelf" "-d" so-p) ""))
-             (_ (check! (cat "readelf failed (binutils required): rc=" (str (at r-re 0)) " " (at r-re 2)) (fx= (at r-re 0) 0)))
-             (nm-out (at r-nm 1)) (re-out (at r-re 1))
-             (n-exp (count-sub nm-out " T at_" 0 0)))
-        (check! (cat "expected exact 32 exported at_* symbols, got " (str n-exp)) (fx= n-exp 32))
-        (check! "DF_1_NODELETE required on libalien_train_cuda.so" (has? re-out "NODELETE"))
-        (check! "zero libcudart on libalien_train_cuda.so" (not (has? re-out "libcudart"))))
-      (write-file c-src (abi-test-c-src))
-      (let* ((r-bn (sh/exec-timeout 60 nil
-                     (append cc (list "-std=c11" "-O1" "-g" "-Wall" "-Wextra" "-Iext/ml/train"
-                           c-src (cat "-L" dir) (cat "-Wl,-rpath," dir)
-                           "-lalien_train_cuda" "-lat_mock_drv" "-lpthread" "-ldl" "-lm" "-o" c-bin)) ""))
-             (_ (check! (cat "build test_abi: " (at r-bn 2)) (fx= (at r-bn 0) 0)))
-             (rr (sh/exec-timeout 60 nil (list c-bin) "")))
-        (check! (cat "dynamic DSO ABI run failed rc=" (str (at rr 0)) " err=" (at rr 2)) (fx= (at rr 0) 0)))
-      ;; Direct identical-key-fields FP8 & BF16 cache-key non-collision test (holding M, K, sc_a, sc_b, ptrs, flags identical)
-      (let* ((gc-aln (sh/path-join dir "test_gemm_cache.aln"))
-             (gc-o (sh/path-join dir "test_gemm_cache.o"))
-             (gc-bin (sh/path-join dir "test_gemm_cache"))
-             (_ (write-file gc-aln
-                  (cat "(import at_cuda_ffi :as cu)\n(import at_state :as st)\n(import at_gemm :as gm)\n"
-                       "(extern-c mk-reset \"at_mock_set_virt_huge\" ((v i32)) -> i32)\n"
-                       "(extern-c mk-fl256 \"at_mock_fp8_lay_256\" () -> i32)\n"
-                       "(extern-c mk-flbig \"at_mock_fp8_lay_big\" () -> i32)\n"
-                       "(extern-c mk-fm256 \"at_mock_fp8_mm_256\" () -> i32)\n"
-                       "(extern-c mk-fmbig \"at_mock_fp8_mm_big\" () -> i32)\n"
-                       "(extern-c mk-bl256 \"at_mock_lay_saw_256\" () -> i32)\n"
-                       "(extern-c mk-blbig \"at_mock_lay_saw_big\" () -> i32)\n"
-                       "(extern-c mk-bm256 \"at_mock_mm_saw_256\" () -> i32)\n"
-                       "(extern-c mk-bmbig \"at_mock_mm_saw_big\" () -> i32)\n"
-                       "(def main () -> i64 !ffi\n"
-                       "  (let ((eng (cu/c-calloc 1 (st/ENG_BYTES))))\n"
-                       "    (mk-reset 0) (gm/at-lt-init eng 0 0)\n"
-                       "    (let* ((r1 (gm/at-lt-run-fp8-tn eng 16 256 64 0 4096 8192 12288 16384 20480 0 1.0 0.0 1 1))\n"
-                       "           (r2 (gm/at-lt-run-fp8-tn eng 16 268435712 64 0 4096 8192 12288 16384 20480 0 1.0 0.0 1 1))\n"
-                       "           (r3 (gm/at-lt-run-fp8-tn eng 16 256 64 0 4096 8192 12288 16384 20480 0 1.0 0.0 1 1))\n"
-                       "           (ok-f (and (fx= r1 0) (fx= r2 0) (fx= r3 0)\n"
-                       "                      (fx= (mk-fl256) 1) (fx= (mk-flbig) 1) (fx= (mk-fm256) 2) (fx= (mk-fmbig) 1)))\n"
-                       "           (_ (mk-reset 0))\n"
-                       "           (b1 (gm/at-lt-run-rowmajor eng 1 256 64 0 4096 64 1 12288 64 20480 268435712 0 1.0 0.0 1))\n"
-                       "           (b2 (gm/at-lt-run-rowmajor eng 1 268435712 64 0 4096 64 1 12288 64 20480 268435712 0 1.0 0.0 1))\n"
-                       "           (b3 (gm/at-lt-run-rowmajor eng 1 256 64 0 4096 64 1 12288 64 20480 268435712 0 1.0 0.0 1))\n"
-                       "           (ok-b (and (fx= b1 0) (fx= b2 0) (fx= b3 0)\n"
-                       "                      (fx= (mk-bl256) 2) (fx= (mk-blbig) 2) (fx= (mk-bm256) 2) (fx= (mk-bmbig) 1))))\n"
-                       "      (gm/at-lt-destroy eng) (cu/c-free eng) (if (and ok-f ok-b) 0 1))))\n")))
-             (rg1 (sh/exec-timeout 120 nil
-                    (list alien "-O2" "--lib-dir" "ext/ml/train"
-                          "--out-obj" gc-o "--file" gc-aln) ""))
-             (_ (check! (cat "build test_gemm_cache.o: " (at rg1 2)) (fx= (at rg1 0) 0)))
-             (rg2 (sh/exec-timeout 60 nil
-                    (append cc (list "-O1" gc-o (cat "-L" dir) (cat "-Wl,-rpath," dir)
-                          "-lat_mock_drv" "-lpthread" "-ldl" "-lm" "-o" gc-bin)) ""))
-             (_ (check! (cat "link test_gemm_cache: " (at rg2 2)) (fx= (at rg2 0) 0)))
-             (rg3 (sh/exec-timeout 60 nil (list gc-bin) "")))
-        (check! (cat "identical-key-fields FP8/BF16 cache collision test failed rc=" (str (at rg3 0))) (fx= (at rg3 0) 0))
-        0))))
+         (ver-abs (tool! "ALIEN_IR_VERIFY" "build/alien-ir-verify" "alien-ir-verify")))
+    (eb/must-run! "build at_engine.o"
+      (list alien "--target" (ch/host-target) "--lib" "-O2" "--strict-c-abi" "--lib-prefix" "at_" "--lib-dir"
+            "ext/ml/train" "--lib-dir" "lib"
+            "--out-obj" eng-o "--file" "ext/ml/train/at_engine.aln"))
+    (eb/must-run! "build at_arena.o"
+      (list alien "--target" (ch/host-target) "-O2" "--verify-ir" "--ir-verify-bin" ver-abs
+            "--file" "ext/ml/rt_aln/engines/engine_train_arena.als" "--out-obj" arena-o))
+    (eb/must-run! "build prod h100_cu_driver.c"
+      (append cc (list "-std=c11" "-O2" "-pthread" "-fPIC" "-fvisibility=hidden" "-Wall" "-Wextra" "-Werror"
+                       "-DALIEN_H100_DRV_ONLY" "-c"
+                       "ext/ml/hopper/h100_cu_driver.c" "-o" (sh/path-join dir "at_cu_drv_prod.o"))))
+    ;; The stand-in sees every free of the engine, so it knows when the engine frees memory of an unfinished transfer.
+    (eb/build-mock! alien cc "nm" dir "tests/ml/w16_pure_drivers/train_mock_cuda.als" "free:1,memcpy:3,memset:3"
+      "__wrap_free = train_wrap_free;\n" eng-o (sh/path-join dir "libat_mock_drv.so"))
+    (eb/must-run! "link libalien_train_cuda.so"
+      (append cc (list "-shared" "-Wl,-z,nodelete" "-Wl,-soname,libalien_train_cuda.so"
+                       "-Wl,--version-script=ext/ml/train/at_exports.map"
+                       "-Wl,--wrap=free" eng-o arena-o (cat "-L" dir) (cat "-Wl,-rpath," dir)
+                       "-lat_mock_drv" "-lpthread" "-ldl" "-lm" "-o" so-p)))
+    (check-exports so-p)
+    (run-abi-driver alien cc dir)
+    (run-cache-check alien cc dir)))
+
+;; Runs train_driver.aln with bindings from the public header, plain and under Memcheck.
+(def- run-abi-driver ((alien str) (cc (list str)) (dir str)) -> i64 (!io !fs-ro !fs-rw !exec !try)
+  (let* ((want "TRAIN_ABI_OK checks=234")
+         (_b (eb/bind-engine! (tool! "ALIEN_RUN" "build/alien-run" "alien-run") cc dir "ext/ml/train"
+                              "alien_train_cuda.h" "at_"
+               (tn/train-structs) (tn/train-constants)))
+         (exe (eb/build-driver! alien cc "nm" dir "train_driver.aln" "train_threads.als"
+                (cat "pthread_self:0,pthread_cancel:1,pthread_testcancel:0,at_ffi_destroy:1,at_ffi_window_buf_cap:2,"
+                     "at_ffi_vram_stat:2,at_ffi_sync:1")
+                (list "-lalien_train_cuda" "-lat_mock_drv"))))
+    (eb/run-driver! nil exe want)
+    (print (if (eb/memcheck-driver! dir nil exe want) "[PASS] m37 ABI driver under Memcheck: 0 errors, 0 leaks"
+             "[SKIP] m37 ABI driver under Memcheck: valgrind not found"))
+    0))
+
+;; Runs gemm_cache.aln, which calls the matmul cache of the engine's own modules.
+(def- run-cache-check ((alien str) (cc (list str)) (dir str)) -> i64 (!fs-ro !exec)
+  (let ((obj (sh/path-join dir "gemm_cache.o")) (exe (sh/path-join dir "gemm_cache")))
+    (eb/must-run! "build gemm_cache.o"
+      (list alien "--target" (ch/host-target) "-O2" "--lib-dir" "ext/ml/train" "--out-obj" obj
+            "--file" "tests/ml/llm/engine_abi_drivers/gemm_cache.aln"))
+    (eb/must-run! "link gemm_cache"
+      (append cc (list "-O1" obj (cat "-L" dir) (cat "-Wl,-rpath," dir) "-lat_mock_drv" "-lpthread" "-ldl" "-lm" "-o" exe)))
+    (eb/must-run! "identical-key-fields FP8/BF16 cache collision test" (list exe))
+    0))
 
 (let* ((alien (tool! "ALIEN" "build/alien" "alien"))
        (cc (compiler!))

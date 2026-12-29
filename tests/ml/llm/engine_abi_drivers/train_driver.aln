@@ -1,0 +1,470 @@
+;;; Calls all 32 exports of libalien_train_cuda.so on the CUDA and cuBLASLt stand-in train_mock_cuda.als: pretraining, LoRA and
+;;; GRPO steps, weights that come back bit by bit, FP8 with its FA3 probe, transfers that fail or never end and the memory
+;;; they keep, and engine handles with their leases, threads and 64 slots.
+;;; m37_train_cuda_pure_aln_test.aln builds it, runs it plain and under Memcheck, and pins the number of checks. Its first
+;;; argument is ordinary or tagged, the kind of device addresses that the stand-in gives out.
+
+(import w18_pure_drivers.driver_kit :as k)
+(import cuda_leaves.w50_pure_drivers.c_struct :as c)
+(import engine_abi_drivers.driver_words :only (hx is unset word spec address-base! retag))
+(import engine_api :as at)
+
+;; Controls and counters of the stand-in and the registry.
+(extern-c set-sm! "at_mock_set_sm" ((major i32)) -> i64)
+(extern-c fail-sync! "at_mock_fail_sync" ((on i32)) -> i64)
+(extern-c fail-download! "at_mock_fail_dtoh" ((on i32)) -> i64)
+(extern-c pin-status! "at_mock_pin4_rc" ((status i32)) -> i64)
+(extern-c probe-status! "at_mock_probe_lrc" ((status i32)) -> i64)
+(extern-c defer-download! "at_mock_sync_after_dtoh" ((on i32)) -> i64)
+(extern-c defer-upload! "at_mock_sync_after_htod" ((on i32)) -> i64)
+(extern-c virtual-memory! "at_mock_set_virt_huge" ((on i32)) -> i64)
+(extern-c download-pending "at_mock_pend_active" () -> i64)
+(extern-c download-from "at_mock_pend_dev" () -> u64)
+(extern-c download-to "at_mock_pend_host" () -> c-ptr)
+(extern-c download-from-frees "at_mock_pend_dev_freed" () -> i64)
+(extern-c download-to-frees "at_mock_pend_host_freed" () -> i64)
+(extern-c watch-uploads! "at_mock_htod_watch" ((p c-ptr) (n u64)) -> i64)
+(extern-c watched-uploads "at_mock_htod_caller_hits" () -> i64)
+(extern-c upload-pending "at_mock_htod_pend_active" () -> i64)
+(extern-c upload-from "at_mock_htod_pend_host" () -> c-ptr)
+(extern-c upload-from-frees "at_mock_htod_pend_host_freed" () -> i64)
+(extern-c slab-allocs "at_mock_alloc_calls" () -> i64)
+(extern-c layouts-256 "at_mock_lay_saw_256" () -> i64)
+(extern-c layouts-big "at_mock_lay_saw_big" () -> i64)
+(extern-c products-256 "at_mock_mm_saw_256" () -> i64)
+(extern-c products-big "at_mock_mm_saw_big" () -> i64)
+(extern-c live-slabs "at_mock_live_slab" () -> i64)
+(extern-c live-pinned "at_mock_live_host" () -> i64)
+(extern-c launches "at_mock_launches" () -> i64)
+(extern-c graphs "at_mock_graphs" () -> i64)
+(extern-c products "at_mock_mm" () -> i64)
+(extern-c pushed "at_mock_pushed" () -> i64)
+(extern-c registry "h100_cu_reg_buf" () -> c-ptr)
+(extern-c guard-word "registry_guard" () -> u64)
+(extern-c seed-generation! "registry_seed_generation" ((generation u32)) -> i64)
+(extern-c refused "cu_refused" () -> i64)
+(extern-c forgive! "cu_forgive" () -> i64)
+(extern-c live-blocks "cu_live_blocks" ((kind i64)) -> i64)
+(extern-c reclaim! "cu_reclaim" () -> i64)
+
+(extern-c cu-stream-sync "cuStreamSynchronize" ((s c-ptr)) -> i32)
+(extern-c cu-event "cuEventCreate" ((out c-ptr) (flags u32)) -> i32)
+(extern-c cu-event-end "cuEventDestroy_v2" ((e c-ptr)) -> i32)
+(extern-c cu-event-sync "cuEventSynchronize" ((e c-ptr)) -> i32)
+
+;; train_threads.als.
+(extern-c thread-body "train_thread_body" ((i i64)) -> c-ptr)
+(extern-c c-thread "pthread_create" ((t c-ptr) (attr c-ptr) (body c-ptr) (arg c-ptr)) -> i32)
+(extern-c c-join "pthread_join" ((t u64) (result c-ptr)) -> i32)
+(extern-c c-setenv "setenv" ((name c-str) (v c-str) (replace i32)) -> i32)
+(extern-c c-unsetenv "unsetenv" ((name c-str)) -> i32)
+
+;; The word that guards the registry.
+(def- intact () -> int (hx "cafebabe12345678"))
+
+;; ---- Stand-in and registry ----
+
+;; The stand-in counts its handles up from base, and refuses one that ended.
+(def- check-stand-in ((base int)) -> bool !ffi
+  (k/scope
+    (let* ((p (unset 8)) (_e (cu-event p 0)) (event (word p)))
+      (k/chk! "first handle" (= event (+ base (hx "10000"))))
+      (k/chk! "live event" (fx= (cu-event-sync event) 0))
+      (k/chk! "event with the other top byte is refused" (fx= (cu-event-sync (retag event)) 400))
+      (k/chk! "end of an event" (fx= (cu-event-end event) 0))
+      (k/chk! "ended event is refused" (and (fx= (cu-event-sync event) 400) (fx= (cu-event-end event) 400)))
+      (k/chk! "refusals counted" (fx= (refused) 3))
+      (forgive!)
+      t)))
+
+;; Reading the registry never repairs its guard word.
+(def- check-registry-guard () -> bool !ffi
+  (k/chk! "canary before first registry access" (= (guard-word) (intact)))
+  (let ((p (registry)))
+    (ffi-write-u64 p 8192 0)
+    (registry)
+    (k/chk! "registry access must not hide canary corruption" (= (guard-word) 0))
+    (ffi-write-u64 p 8192 (intact))
+    t))
+
+;; ---- Engines ----
+
+;; Writes the test model to cfg: two layers of 128 with 2 heads and 256 tokens, batches of 2 x 32, for a mode, steps of
+;; gradient accumulation, LoRA rank, checkpointing, and switches for CUDA graphs, determinism and FP8.
+(def- model! ((cfg int) (mode i64) (steps i64) (rank i64) (ckpt i64) (graph i64) (det i64) (fp8 i64)) -> int !ffi
+  (k/fill-byte! cfg 0 (c/size "AtConfig"))
+  (c/fill! cfg "AtConfig" "abi_version" (c/enum "AT_ABI_VERSION") "struct_size" (c/size "AtConfig") "mode" mode
+           "device_id" 0 "num_layers" 2
+           "hidden_size" 128 "intermediate_size" 256 "num_heads" 2 "num_kv_heads" 1 "head_dim" 64 "vocab_size" 256
+           "ignore_index" -100
+           "tie_word_embeddings" 1 "batch_size" 2 "seq_len" 32 "grad_accum_steps" steps "chunk_rows" 32 "lora_rank"
+           rank "lora_alpha"
+           (if (fx> rank 0) 16.0 0.0) "ckpt_mode" ckpt "use_cuda_graph" graph "deterministic" det "use_fp8" fp8
+           "rope_orig_max_pos" 8192
+           "rms_eps" 0.00001 "rope_theta" 500000.0 "rope_factor" 8.0 "rope_low_freq_fac" 1.0 "rope_high_freq_fac" 4.0
+           "grpo_clip_eps" 0.2
+           "grpo_beta_kl" 0.04 "weight_decay" 0.1 "adam_beta1" 0.9 "adam_beta2" 0.95 "adam_eps" 0.00000001
+           "max_grad_norm" 1.0)
+  (if (fx= mode (c/enum "AT_MODE_GRPO")) (c/fill! cfg "AtConfig" "grpo_prompts" 1 "grpo_group_size" 2) cfg))
+(def- pretrain () -> i64 (c/enum "AT_MODE_PRETRAIN"))
+(def- lora () -> i64 (c/enum "AT_MODE_LORA_SFT"))
+(def- no-ckpt () -> i64 (c/enum "AT_CKPT_NONE"))
+(def- full-ckpt () -> i64 (c/enum "AT_CKPT_FULL_LAYER"))
+
+;; What every group works with: a config, its plan, the cell of an engine and the metrics of a step.
+(struct Rig (cfg int) (plan int) (cell int) (metrics int))
+(def- rig () -> Rig !ffi
+  (make-Rig (k/buf (c/size "AtConfig")) (k/buf (c/size "AtArenaPlan")) (unset 8) (unset (c/size "AtStepMetrics"))))
+
+;; Statuses of planning cfg, and of creating and destroying an engine with it.
+(def- planned ((r Rig) (cfg int)) -> i64 !ffi (at/at_compute_plan cfg (Rig-plan r)))
+(def- created ((r Rig) (cfg int)) -> i64 !ffi (at/at_engine_create cfg (Rig-plan r) (Rig-cell r)))
+(def- destroyed ((r Rig)) -> i64 !ffi (at/at_engine_destroy (word (Rig-cell r))))
+
+;; Plans cfg and creates its engine, which must work. Returns the engine.
+(def- engine! ((what str) (r Rig) (cfg int)) -> int !ffi
+  (k/chk! what (and (is (planned r cfg) "AT_OK") (is (created r cfg) "AT_OK")))
+  (word (Rig-cell r)))
+;; An engine with the plan at hand can be created and destroyed.
+(def- cycles! ((what str) (r Rig)) -> bool !ffi
+  (k/chk! what (and (is (created r (Rig-cfg r)) "AT_OK") (is (destroyed r) "AT_OK"))))
+;; Creating one fails with AT_ERR_CUDA.
+(def- cuda-error! ((what str) (r Rig)) -> bool !ffi (k/chk! what (is (created r (Rig-cfg r)) "AT_ERR_CUDA")))
+
+;; n tokens that count up from first modulo m.
+(def- tokens ((n i64) (first i64) (m i64)) -> int !ffi
+  (k/i32s (k/listing (lambda ((i i64)) -> any (fxmod (fx+ i first) m)) n)))
+;; n floats v.
+(def- floats ((n i64) (v f64)) -> int !ffi (k/f32s (k/listing (lambda ((_i i64)) -> any v) n)))
+;; Elements of matrices with the given rows and columns.
+(def- elements ((shapes (list (list i64)))) -> i64
+  (if (null shapes) 0 (fx+ (fx* (nth 0 (car shapes)) (nth 1 (car shapes))) (elements (cdr shapes)))))
+;; Elements of the test model: embeddings and the last norm, and per layer QKV, projection, gated MLP and its projection, and
+;; two norms.
+(def- parameters () -> i64
+  (fx+ (elements '((256 128) (1 128))) (fx* 2 (elements '((256 128) (128 128) (512 128) (128 256) (2 128))))))
+
+;; ---- Pretraining ----
+
+;; Weights that a split into BF16 and remainder could damage: signed zeros, subnormals, ties between even and odd BF16
+;; values, and the largest BF16 value with both signs.
+(def- edges () -> (list i64)
+  (list (hx "00000000") (hx "80000000") (hx "00000001") (hx "00008000") (hx "3f808000") (hx "bf808000") (hx "3f818000")
+        (hx "3f008000")
+        (hx "7f7f0000") (hx "ff7f0000")))
+
+;; Weights come back bit by bit.
+(def- check-weights ((e int)) -> bool !ffi
+  (k/scope
+    (let* ((n (parameters)) (w (k/buf (fx* 4 n))) (back (unset (fx* 4 n))) (step (f32-bits->f64 (f64->f32-bits 0.01))))
+      (k/times (i 0 n) (k/f32! w i (f64* step (f64 (fx- (fxmod i 17) 8)))))
+      (k/copy! w (k/u32s (edges)) 40)
+      (k/chk! "load/dump f32" (and (is (at/at_engine_load_weights_f32 e w n) "AT_OK")
+                                   (is (at/at_engine_dump_weights_f32 e back n) "AT_OK")))
+      (k/chk! "load/dump bit-exact" (k/same-bytes? w back (fx* 4 n))))))
+
+;; Status of a pretraining step on 64 tokens with learning rate lr.
+(def- step ((e int) (ids int) (targets int) (lr f64) (m int)) -> i64 !ffi
+  (at/at_engine_step_pretrain e ids targets 64 lr 1 m))
+
+;; Forward and backward pass, optimizer step and discarded gradients one by one. Until one of the last two, no other step can
+;; run.
+(def- check-probe ((e int) (ids int) (targets int) (m int)) -> bool !ffi
+  (k/scope
+    (let* ((n (parameters)) (g (unset (fx* 4 n))))
+      (k/chk! "fwd_bwd_only" (is (at/at_engine_step_fwd_bwd_only e ids targets 0 0 64 m) "AT_OK"))
+      (k/chk! "dump_grads" (is (at/at_engine_dump_grads_f32 e g n) "AT_OK"))
+      (k/chk! "dump_grads writes every element" (k/filled? g 0 0 (fx* 4 n)))))
+  (k/chk! "step blocked while probe pending" (is (step e ids targets 0.001 m) "AT_ERR_INVALID_ARG"))
+  (k/chk! "apply_optim_only" (is (at/at_engine_apply_optim_only e 0.001 m) "AT_OK"))
+  (k/chk! "discard_grads"
+    (and (is (at/at_engine_step_fwd_bwd_only e ids targets 0 0 64 m) "AT_OK") (is (at/at_engine_discard_grads e) "AT_OK"))))
+
+;; One engine with CUDA graphs: plans, weights, steps with learning rates around the limit lr * decay = 1, and a window
+;; without any target.
+(def- check-pretraining ((r Rig)) -> bool !ffi
+  (let* ((cfg (model! (Rig-cfg r) (pretrain) 1 0 (no-ckpt) 1 1 0)) (plan (Rig-plan r)) (m (Rig-metrics r))
+         (bad (k/buf (c/size "AtArenaPlan"))) (ids (tokens 64 0 256)) (targets (tokens 64 1 256))
+         (stats (unset (c/size "AtVramStats"))))
+    (k/chk! "compute_plan null args"
+            (and (is (at/at_compute_plan 0 plan) "AT_ERR_INVALID_ARG")
+                 (is (at/at_compute_plan cfg 0) "AT_ERR_INVALID_ARG")))
+    (k/chk! "compute_plan" (is (planned r cfg) "AT_OK"))
+    (k/copy! bad plan (c/size "AtArenaPlan"))
+    (c/put! bad "AtArenaPlan.off_grad" (c/get bad "AtArenaPlan.off_w_bf16"))
+    (k/chk! "reject mutated plan" (is (at/at_engine_create cfg bad (Rig-cell r)) "AT_ERR_PLAN_INVALID"))
+    (k/chk! "create pretrain" (and (is (created r cfg) "AT_OK") (not (= (word (Rig-cell r)) 0))))
+    (k/chk! "graphs+kernels+gemms ran" (and (fx>= (graphs) 2) (fx> (launches) 0) (fx> (products) 0)))
+    (let ((e (word (Rig-cell r))))
+      (k/chk! "init_weights" (is (at/at_engine_init_weights e 42) "AT_OK"))
+      (check-weights e)
+      (k/chk! "step_pretrain" (is (step e ids targets 0.001 m) "AT_OK"))
+      (k/chk! "f32 lr=10.0f wd=0.1f boundary accepted" (is (step e ids targets 10.0 m) "AT_OK"))
+      (k/chk! "f32 lr*wd>1 rejected" (is (step e ids targets 10.0001 m) "AT_ERR_INVALID_ARG"))
+      (k/chk! "vram_stats"
+        (and (is (at/at_engine_get_vram_stats e stats) "AT_OK")
+             (= (c/get stats "AtVramStats.static_slab_bytes") (c/get plan "AtArenaPlan.total_slab_bytes"))))
+      (k/chk! "last_metrics" (is (at/at_engine_get_last_metrics e m) "AT_OK"))
+      (check-probe e ids targets m)
+      (k/chk! "empty window skip"
+        (and (is (step e ids (k/i32s (k/listing (lambda ((_i i64)) -> any -100) 64)) 0.001 m) "AT_OK")
+             (fx= (c/get m "AtStepMetrics.step_skipped") 1)))
+      (k/chk! "sync+destroy" (and (is (at/at_engine_sync e) "AT_OK") (is (at/at_engine_destroy e) "AT_OK"))))))
+
+;; ---- LoRA and GRPO ----
+
+;; Elements of the LoRA matrices of rank 8 of both layers.
+(def- lora-parameters () -> i64
+  (fx* 2 (elements '((24 128) (128 8) (64 8) (64 8) (8 128) (128 8) (16 128) (256 8) (256 8) (8 256) (128 8)))))
+
+;; A LoRA engine that accumulates two steps, and a GRPO engine.
+(def- check-lora-and-grpo ((r Rig)) -> bool !ffi
+  (let* ((m (Rig-metrics r)) (e (engine! "create lora K=2" r (model! (Rig-cfg r) (lora) 2 8 (full-ckpt) 1 0 0)))
+         (n (lora-parameters)))
+    (k/scope
+      (let ((weights (k/zbuf (fx* 4 n))) (back (unset (fx* 4 n))))
+        (k/chk! "lora load/dump"
+          (and (is (at/at_engine_load_base_bf16 e (k/zbuf (fx* 2 (parameters))) (parameters)) "AT_OK")
+               (is (at/at_engine_load_lora_f32 e weights n) "AT_OK") (is (at/at_engine_dump_lora_f32 e back n) "AT_OK")))
+        (k/chk! "lora load/dump bit-exact" (k/same-bytes? weights back (fx* 4 n)))
+        (k/chk! "step_lora+destroy"
+          (and (is (at/at_engine_step_lora_sft e (tokens 128 0 256) (tokens 128 1 256) 128 0.001 1 m) "AT_OK")
+               (is (destroyed r) "AT_OK"))))))
+  (let ((e (engine! "create grpo" r (model! (Rig-cfg r) (c/enum "AT_MODE_GRPO") 1 8 (no-ckpt) 0 1 0))))
+    (k/chk! "step_grpo+destroy"
+      (and (is (at/at_engine_step_grpo e (tokens 64 0 256) (tokens 128 1 256) (floats 64 -5.0) (floats 64 0.5) 64 0.001
+                                       1 (Rig-metrics r)) "AT_OK")
+           (is (destroyed r) "AT_OK")))))
+
+;; ---- FP8 on Hopper ----
+
+;; FP8 needs sm_90. A model with 140 layers has more than 1024 matmul plans, and its budget of 2^61 bytes needs all 64 bits.
+(def- check-fp8 ((r Rig)) -> bool !ffi
+  (let ((cfg (model! (Rig-cfg r) (pretrain) 1 0 (no-ckpt) 0 0 1))
+        (deep (model! (k/buf (c/size "AtConfig")) (pretrain) 1 0 (full-ckpt) 0 0 1)))
+    (k/chk! "fp8 sm80 unsupported" (and (is (planned r cfg) "AT_OK") (is (created r cfg) "AT_ERR_UNSUPPORTED")))
+    (set-sm! 9)
+    (cycles! "fp8 sm90 create+destroy" r)
+    (c/fill! deep "AtConfig" "num_layers" 140 "hidden_size" 64 "intermediate_size" 64 "num_heads" 1 "num_kv_heads" 1
+             "batch_size" 1 "seq_len" 16
+             "chunk_rows" 16 "vocab_size" 128 "vram_budget_bytes" (hx "2000000000000000"))
+    (let ((e (engine! "140-layer fp8 + 2^61 budget" r deep)))
+      (k/chk! "140-layer fp8 step"
+        (is (at/at_engine_step_pretrain e (tokens 16 0 128) (tokens 16 1 128) 16 0.001 1 (Rig-metrics r)) "AT_OK"))
+      (k/chk! "destroy 140-layer fp8" (is (at/at_engine_destroy e) "AT_OK")))
+    (k/chk! "replan fp8" (is (planned r cfg) "AT_OK"))))
+
+;; Any zero that strtol reads in ALIEN_TRAIN_SM90_FA3 turns the FA3 probe off, so its failing module is never loaded.
+(def- check-probe-switch ((r Rig)) -> bool !ffi
+  (pin-status! -2)
+  (k/each (v (list "0" "+0" (cat (bytes-byte 11) "+0") (cat (bytes-byte 12) "-0") "-1"))
+    (k/chk! "set ALIEN_TRAIN_SM90_FA3" (fx= (c-setenv "ALIEN_TRAIN_SM90_FA3" v 1) 0))
+    (if (equal v "-1") (cuda-error! "FA3 env -1 falls back to probe" r) (cycles! (cat "FA3 env " v " disables probe") r)))
+  (k/chk! "unset ALIEN_TRAIN_SM90_FA3" (fx= (c-unsetenv "ALIEN_TRAIN_SM90_FA3") 0))
+  (pin-status! 0)
+  t)
+
+;; The probe tells an unsupported kernel (-222, -209), which falls back, from a failure, which does not. When its download
+;; never ends, the engine keeps both ends of it. Returns the host end, which the caller frees.
+(def- check-probe-failures ((r Rig)) -> int !ffi
+  (fail-download! 1)
+  (cuda-error! "fa3 probe dtoh fail-closed" r)
+  (fail-download! 0)
+  (pin-status! -2)
+  (cuda-error! "fa3 pin OOM fail-closed" r)
+  (pin-status! -222)
+  (cycles! "fa3 pin unsupported fallback" r)
+  (pin-status! 0)
+  (probe-status! -2)
+  (cuda-error! "fa3 launch OOM fail-closed" r)
+  (probe-status! -209)
+  (cycles! "fa3 launch unsupported fallback" r)
+  (probe-status! 0)
+  (defer-download! 1)
+  (cuda-error! "fa3 probe drain fail-closed" r)
+  (k/chk! "fa3 probe exact dev quarantined"
+    (and (fx= (download-pending) 1) (not (= (download-from) 0)) (fx= (download-from-frees) 0)))
+  (let ((host (download-to)))
+    (k/chk! "fa3 probe exact host never passed to free" (and (not (= host 0)) (fx= (download-to-frees) 0)))
+    (fail-sync! 0)
+    (k/chk! "deferred probe DMA lands safely in quarantined host buf"
+      (and (fx= (cu-stream-sync 0) 0) (fx= (download-pending) 0) (fx= (ffi-read-i32 host 0) 1)))
+    (defer-download! 0)
+    (set-sm! 8)
+    host))
+
+;; ---- Large and short LoRA models ----
+
+;; A vocabulary of 2^28 + 256 differs from the 256 of QKV only above bit 27, and the matmul cache must keep them apart. The
+;; slab is too large for this host, so it has an address but no memory.
+(def- check-huge-vocabulary ((r Rig)) -> bool !ffi
+  (let ((cfg (model! (k/buf (c/size "AtConfig")) (lora) 1 8 (no-ckpt) 0 0 0)))
+    (c/fill! cfg "AtConfig" "num_layers" 1 "hidden_size" 64 "intermediate_size" 64 "num_heads" 2 "num_kv_heads" 1
+             "head_dim" 64 "vocab_size"
+             (fx+ (fxshl 1 28) 256) "batch_size" 1 "seq_len" 1 "chunk_rows" 1 "tie_word_embeddings" 1)
+    (virtual-memory! 1)
+    (let ((e (engine! "create V=2^28+256 tied LoRA" r cfg)))
+      (k/chk! "step V=2^28+256" (is
+                                  (at/at_engine_step_lora_sft e (k/i32s '(0)) (k/i32s '(1)) 1 0.001 1 (Rig-metrics r))
+                                  "AT_OK"))
+      (k/chk! "distinct BF16 descriptors for 256 and 2^28+256" (and (fx> (layouts-256) 0) (fx> (layouts-big) 0)))
+      (k/chk! "distinct BF16 matmul calls with 256 and 2^28+256 outputs"
+              (and (fx> (products-256) 0) (fx> (products-big) 0)))
+      (k/chk! "destroy V=2^28+256" (is (at/at_engine_destroy e) "AT_OK")))
+    (virtual-memory! 0)
+    t))
+
+;; Loads n BF16 weights into an engine whose drain then fails. The transfer that is left reads the engine's own memory, so
+;; the caller can overwrite and free its weights. Returns that memory, which the caller of this frees.
+(def- check-upload-staging ((e int) (n i64) (allocs i64)) -> int !ffi
+  (let ((weights (k/given (fx* 2 n))))
+    (k/times (i 0 n) (ffi-write-u16 weights (fx* 2 i) (hx "3f80")))
+    (watch-uploads! weights (fx* 2 n))
+    (k/chk! "load_base_bf16 LoRA FP8 zero unbudgeted alloc"
+      (and (is (at/at_engine_load_base_bf16 e weights n) "AT_OK") (fx= (slab-allocs) allocs)))
+    (k/chk! "load_base_bf16 LoRA FP8 never passes caller src to async H2D" (fx= (watched-uploads) 0))
+    (defer-upload! 1)
+    (k/chk! "load_base_bf16 LoRA FP8 fail-closed on failed sync"
+            (is (at/at_engine_load_base_bf16 e weights n) "AT_ERR_CUDA"))
+    (k/chk! "failed-sync load_base_bf16 never leaves caller src in async H2D" (fx= (watched-uploads) 0))
+    (let ((host (upload-from)))
+      (k/chk! "engine-owned hproj quarantined on failed sync"
+              (and (fx= (upload-pending) 1) (not (= host 0)) (fx= (upload-from-frees) 0)))
+      (k/chk! "pending async H2D src disjoint from caller buf" (or (<= (+ host 2) weights) (>= host (+ weights (fx* 2 n)))))
+      (k/fill-byte! weights 165 (fx* 2 n))
+      (k/take-back! weights)
+      (fail-sync! 0)
+      (k/chk! "deferred H2D completes safely from quarantined engine buf"
+              (and (fx= (cu-stream-sync 0) 0) (fx= (upload-pending) 0)))
+      host)))
+
+;; A short batch of a wide model: its plan has 2 MiB for staging, so loading weights allocates nothing more. Returns what
+;; check-upload-staging does.
+(def- check-short-batch ((r Rig)) -> int !ffi
+  (set-sm! 9)
+  (let ((cfg (model! (k/buf (c/size "AtConfig")) (lora) 1 8 (full-ckpt) 0 0 1)))
+    (c/fill! cfg "AtConfig" "num_layers" 1 "hidden_size" 512 "intermediate_size" 1024 "num_heads" 8 "num_kv_heads" 2
+             "head_dim" 64 "vocab_size" 256
+             "batch_size" 1 "seq_len" 16 "chunk_rows" 16 "tie_word_embeddings" 1)
+    (k/chk! "short-batch LoRA FP8 budgets 2 MiB staging in A_work"
+      (and (is (planned r cfg) "AT_OK") (>= (c/get (Rig-plan r) "AtArenaPlan.sz_work") (hx "200000"))))
+    (k/chk! "create short-batch LoRA FP8" (is (created r cfg) "AT_OK"))
+    (let ((e (word (Rig-cell r))) (allocs (slab-allocs)))
+      (k/chk! "init_weights LoRA FP8 zero unbudgeted alloc"
+              (and (is (at/at_engine_init_weights e 99) "AT_OK") (fx= (slab-allocs) allocs)))
+      (let ((host (check-upload-staging e (elements '((256 512) (768 512) (512 512) (2048 512) (512 1024) (3 512)))
+                                        allocs)))
+        (k/chk! "destroy poisoned short-batch LoRA FP8" (is (at/at_engine_destroy e) "AT_OK"))
+        (watch-uploads! 0 0)
+        (defer-upload! 0)
+        (set-sm! 8)
+        host))))
+
+;; An engine that cannot drain its stream keeps all its memory.
+(def- check-quarantine ((r Rig)) -> bool !ffi
+  (let* ((e (engine! "create poison test" r (model! (Rig-cfg r) (pretrain) 1 0 (no-ckpt) 0 0 0))) (slabs (live-slabs))
+         (pinned (live-pinned)))
+    (fail-sync! 1)
+    (k/chk! "destroy poisoned ok" (is (at/at_engine_destroy e) "AT_OK"))
+    (k/chk! "quarantined allocations not freed on sync fail" (and (fx= (live-slabs) slabs) (fx= (live-pinned) pinned)))
+    (fail-sync! 0)
+    t))
+
+;; ---- Engine handles ----
+
+;; A handle for the tiny preset with a sequence length and determinism, or a status.
+(def- tiny ((seq i64) (det i64)) -> i64 !ffi
+  (at/at_ffi_create_preset (c/enum "AT_PRESET_TINY_TEST") (pretrain) 1 seq 1 0 (no-ckpt) 0 det))
+
+;; Runs thread body i of train_threads.als on block and waits for it. Its result goes to cell result.
+(def- thread! ((i i64) (block int) (result int)) -> bool !ffi
+  (k/scope
+    (let ((t (unset 8))) (and (fx= (c-thread t 0 (thread-body i) block) 0) (fx= (c-join (word t) result) 0)))))
+
+;; One window lease at a time. While it is out, a second one and destroy from another thread are refused.
+(def- check-lease ((h i64)) -> bool !ffi
+  (let ((token (at/at_ffi_window_acquire h)) (r (k/i64s (list h 0))))
+    (k/chk! "lease busy acquire guard" (and (fx> token 0) (fx< (at/at_ffi_window_acquire h) 0)))
+    (k/chk! "concurrent destroy BUSY" (and (thread! 0 r 0) (= (k/w r 1) (c/enum "AT_ERR_BUSY"))))
+    (k/chk! "buf ptr token guard"
+      (and (not (= (at/at_ffi_window_buf_ptr h token 0) 0)) (= (at/at_ffi_window_buf_ptr h (fx+ token 1) 0) 0)))
+    (k/chk! "window_abort" (is (at/at_ffi_window_abort h token) "AT_OK")))
+  (let ((token (at/at_ffi_window_acquire h)))
+    (k/chk! "commit 64b sync + f32 lr=10.0"
+            (and (fx> token 0) (is (at/at_ffi_commit_window h token 32 10.0 (fxshl 1 32)) "AT_OK")))
+    (k/chk! "last_metric finite" (k/finite? (at/at_ffi_last_metric h (c/enum "AT_FFI_METRIC_LOSS"))))))
+
+;; A pending cancellation waits until the library returns, and then ends the thread. PTHREAD_CANCELED is -1.
+(def- check-pending-cancel ((h i64)) -> bool !ffi
+  (let ((result (k/zbuf 8)) (r (k/i64s (list h 0 (c/enum "AT_FFI_BUF_INPUT_IDS") (c/enum "AT_FFI_VRAM_STATIC_SLAB")))))
+    (k/chk! "pending cancel join" (thread! 1 r result))
+    (k/chk! "pending cancel masked then delivered" (and (= (k/w r 1) 1) (= (word result) (k/u64max))))))
+
+;; One handle: a forged generation, learning rates at both limits, leases, threads, and its end.
+(def- check-handle () -> bool !ffi
+  (let ((h (tiny 32 1)))
+    (k/chk! "ffi create+init" (and (fx> h 0) (is (at/at_ffi_init_weights h 7) "AT_OK")))
+    (let ((forged (fx+ h (fxshl 1 48))))
+      (k/chk! "forged handle rejected"
+              (and (is (at/at_ffi_window_acquire forged) "AT_ERR_HANDLE") (is (at/at_ffi_destroy forged) "AT_ERR_HANDLE"))))
+    (k/chk! "tiny neg lr rejected" (is (at/at_ffi_step_synthetic h 0 -1.0e-50 1) "AT_ERR_INVALID_ARG"))
+    (k/chk! "ffi f32 lr=10.0 wd=0.1 boundary accepted" (is (at/at_ffi_step_synthetic h 0 10.0 1) "AT_OK"))
+    (k/chk! "step_synthetic ok" (is (at/at_ffi_step_synthetic h 0 0.001 1) "AT_OK"))
+    (check-lease h)
+    (check-pending-cancel h)
+    (k/chk! "destroy+stale gen rejected"
+            (and (is (at/at_ffi_destroy h) "AT_OK") (is (at/at_ffi_window_acquire h) "AT_ERR_HANDLE")))))
+
+;; The registry has 64 slots. The FP8 preset has an export of its own.
+(def- check-slots () -> bool !ffi
+  (let ((hs (k/listing (lambda ((_i i64)) -> any (let ((h (tiny 16 0))) (k/chk! "slot 0..63" (fx> h 0)) h)) 64)))
+    (k/chk! "65th slot full" (is (tiny 16 0) "AT_ERR_HANDLE"))
+    (k/each (h hs) (k/chk! "destroy 0..63" (is (at/at_ffi_destroy h) "AT_OK"))))
+  (set-sm! 9)
+  (let ((h (at/at_ffi_create_preset_fp8 (c/enum "AT_PRESET_TINY_TEST") (pretrain) 1 16 1 0 (no-ckpt) 0 0 1)))
+    (k/chk! "direct at_ffi_create_preset_fp8 export" (and (fx> h 0) (is (at/at_ffi_destroy h) "AT_OK"))))
+  (set-sm! 8)
+  t)
+
+;; The generation of a slot is unsigned: after 0x7fffffff comes 0x80000000, and its handle works like any other.
+(def- check-generations () -> bool !ffi
+  (seed-generation! (hx "7fffffff"))
+  (let ((h (tiny 16 0))) (k/chk! "gen 0x7FFFFFFF cycle" (and (fx> h 0) (is (at/at_ffi_destroy h) "AT_OK"))))
+  (let ((h (tiny 16 0)))
+    (k/chk! "gen rolled over to unsigned 0x80000000" (and (fx> h 0) (= (fxshr h 16) (hx "80000000"))))
+    (let ((token (at/at_ffi_window_acquire h)))
+      (k/chk! "0x80000000 lease+sync"
+        (and (fx> token 0) (not (= (at/at_ffi_window_buf_ptr h token 0) 0)) (is (at/at_ffi_window_abort h token) "AT_OK")
+             (is (at/at_ffi_sync h) "AT_OK"))))
+    (k/chk! "0x80000000 destroy" (is (at/at_ffi_destroy h) "AT_OK")))
+  (k/chk! "8192B reg_buf canary intact after 64 slots" (= (guard-word) (intact))))
+
+;; Every group in turn. The suite pins the count in the last line.
+(def main () -> i64 (!io !ffi)
+  (k/chk! "the header declares every export" (fx= (at/api-count) 32))
+  (check-stand-in (address-base! (nth 1 (sys-argv))))
+  (check-registry-guard)
+  (k/scope
+    (let ((r (rig)))
+      (check-pretraining r)
+      (check-lora-and-grpo r)
+      (check-fp8 r)
+      (check-probe-switch r)
+      (let ((download (check-probe-failures r)))
+        (check-huge-vocabulary r)
+        (let ((upload (check-short-batch r)))
+          (check-quarantine r)
+          (check-handle)
+          (check-slots)
+          (check-generations)
+          (k/chk! "the stand-in refused no call" (fx= (refused) 0))
+          (k/chk! "every pushed context was popped" (fx= (pushed) 0))
+          ;; Three engines could not drain: each keeps its slab and workspace, the first also the probe's word. The other two
+          ;; had six pinned buffers each by then.
+          (k/chk! "only failed drains left device memory" (fx= (live-blocks 1) 7))
+          (k/chk! "only failed drains left pinned buffers" (fx= (live-blocks 2) 12))
+          (k/take-back! download)
+          (k/take-back! upload)))))
+  (reclaim!)
+  (print (cat "TRAIN_ABI_OK checks=" (str (k/checks)) " " (nth 1 (sys-argv))))
+  0)

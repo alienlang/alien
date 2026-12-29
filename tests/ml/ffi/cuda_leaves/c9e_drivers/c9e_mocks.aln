@@ -1,0 +1,135 @@
+;;; The CUDA, cuBLAS and cuBLASLt calls of c9e_runtime.aln as Alien callbacks. Each checks every argument when it runs and
+;;; ends the driver with status 97 if one is wrong; no kernel runs. Device addresses, kernels, events and library handles
+;;; have the ARM64 tag 0xb4 in their top byte, so code that reads one as signed or as a host pointer fails.
+
+(module cuda_leaves.c9e_drivers.c9e_mocks
+  (import w18_pure_drivers.driver_kit :as k)
+  (import cuda_leaves.w50_pure_drivers.c_struct :as c)
+  (export dev kernel calls! calls fault! clears hstu-kernels products epilogues workspaces
+          on-launch on-record on-wait on-free on-copy on-check-algo on-clear on-sgemm on-workspace)
+
+  ;; Device address or handle number n.
+  (def dev ((n i64)) -> int (+ (* 180 72057594037927936) n))
+  ;; Kernel number i: 1 and 2 copy strided rows, 3 to 5 are HSTU forward, dQ and dKV, and 6 adds an accumulator.
+  (def kernel ((i i64)) -> int (dev (fx* 65536 i)))
+
+  ;; Counters that the callbacks keep, in the tallies of driver_state.als: calls of the event, copy and free functions, the
+  ;; status that they return, launches of strided copies, HSTU kernels as a bit set, and the rest by name.
+  (def calls () -> int !ffi (k/tally 0))
+  (def calls! ((n i64)) -> int !ffi (k/tally! 0 n))
+  (def fault! ((status i64)) -> int !ffi (k/tally! 1 status))
+  (def hstu-kernels () -> int !ffi (k/tally 3))
+  (def clears () -> int !ffi (k/tally 4))
+  (def products () -> int !ffi (k/tally 5))
+  (def epilogues () -> int !ffi (k/tally 6))
+  (def workspaces () -> int !ffi (k/tally 7))
+  (def- count! ((i i64)) -> int !ffi (k/tally! i (+ (k/tally i) 1)))
+
+  ;; Kernel parameter i, which params points to, as a 64-bit word, a 32-bit integer and a float.
+  (def- word ((params int) (i i64)) -> int !ffi (ffi-read-u64 (ffi-read-ptr params (fx* 8 i)) 0))
+  (def- int32 ((params int) (i i64)) -> i64 !ffi (ffi-read-i32 (ffi-read-ptr params (fx* 8 i)) 0))
+  (def- float ((params int) (i i64)) -> f64 !ffi (ffi-read-f32 (ffi-read-ptr params (fx* 8 i)) 0))
+  ;; Whether the parameters from i on are the 64-bit words, or the 32-bit integers, in xs.
+  (def- words? ((params int) (i i64) (xs (list int))) -> bool !ffi
+    (or (null xs) (and (= (word params i) (car xs)) (words? params (fx+ i 1) (cdr xs)))))
+  (def- int32s? ((params int) (i i64) (xs (list i64))) -> bool !ffi
+    (or (null xs) (and (fx= (int32 params i) (car xs)) (int32s? params (fx+ i 1) (cdr xs)))))
+
+  ;; HSTU kernel i, with grid and block size. Both backward kernels get the bias gradient at out + 12 floats.
+  (def- check-hstu ((i i64) (grid (list i64)) (smem i64) (p int)) -> i64 !ffi
+    (let ((bwd (fx> i 3)))
+      (k/hook-chk! "HSTU grid" (equal grid '(3 4 2 64 1 1)))
+      (k/hook-chk! "HSTU shared memory" (fx= smem (nth (fx- i 3) '(4608 768 5120))))
+      (k/hook-chk! "HSTU addresses"
+        (words? p 0 (list (dev 128) (dev 256) (dev 384) (dev 512) (dev 640) (dev 1024) (dev 768) (if bwd (dev 1072) 0) 5)))
+      (k/hook-chk! "HSTU sizes and flags" (int32s? p 9 (list 4 16 3 2 1 2 4 1 1 1 1 1 (if bwd 9 0))))
+      (k/hook-chk! "HSTU scale" (f64= (float p 22) 0.5))
+      (k/tally! 3 (fxor (k/low32 (k/tally 3)) (fxshl 1 (fx- i 3))))
+      0))
+
+  ;; The kernel that adds the accumulator at 1024 to the product at 768.
+  (def- check-epilogue ((grid (list i64)) (smem i64) (p int)) -> i64 !ffi
+    (k/hook-chk! "epilogue grid" (and (equal grid '(1 1 1 256 1 1)) (fx= smem 0)))
+    (k/hook-chk! "epilogue parameters" (and (words? p 0 (list (dev 768) 0 (dev 1024) 2 2)) (fx= (int32 p 5) 0)))
+    (count! 6)
+    0)
+
+  ;; Launch step of the strided copies: a U32 row copy with a gap, one row of 2^61 elements that all lie at one address, and
+  ;; two rows whose first size needs 33 bits. The planner folds sizes and strides that belong together.
+  (def- check-strided ((i i64) (grid (list i64)) (smem i64) (p int) (step i64)) -> i64 !ffi
+    (k/hook-chk! "strided grid"
+      (and (fx= smem 0) (equal grid (if (fx= step 1) '(1 1 1 32 8 1) '(131072 1 1 32 8 1)))
+           (fx= i (if (fx= step 1) 1 2)) (fx<= step 3)))
+    (k/hook-chk! "strided addresses" (words? p 0 (list (dev 256) (dev 512))))
+    (if (fx= step 1)
+      (k/hook-chk! "u32 row copy"
+        (and (fx= (int32 p 2) 2) (= (word p 3) 2) (fx= (int32 p 6) 1) (fx= (int32 p 7) 2) (= (word p 10) 3)
+             (= (word p 11) 2)))
+      (let ((dims (ffi-read-ptr p 56)) (from (ffi-read-ptr p 64)) (to (ffi-read-ptr p 72)))
+        (if (fx= step 2)
+          (k/hook-chk! "row of 2^61 elements"
+            (and (words? p 2 (list 2305843009213693952 1 0 0)) (fx= (int32 p 6) 1) (= (k/w dims 0) 2305843009213693952)
+                 (= (k/w from 0) 0)
+                 (= (k/w to 0) 0)))
+          (k/hook-chk! "rows of 2^32 + 1 elements"
+            (and (words? p 2 '(8589934594 3 1 2)) (fx= (int32 p 6) 2) (k/same-words? dims '(4294967297 2))
+                 (k/same-words? from '(0 5))
+                 (k/same-words? to '(0 4)))))))
+    0)
+
+  ;; cuLaunchKernel, on the default stream.
+  (def on-launch ((f int) (gx i64) (gy i64) (gz i64) (bx i64) (by i64) (bz i64) (smem i64) (s int) (p int) (extra int))
+    -> i64 !ffi
+    (let* ((n (- f (dev 0))) (i (if (and (>= n 65536) (<= n 393216) (= (mod n 65536) 0)) (k/low32 (/ n 65536)) 0))
+           (grid (list gx gy gz bx by bz)))
+      (k/hook-chk! "launched kernel and stream" (and (fx> i 0) (= s 0) (= extra 0)))
+      (cond ((fx= i 6) (check-epilogue grid smem p)) ((fx>= i 3) (check-hstu i grid smem p))
+            (t (check-strided i grid smem p (k/low32 (count! 2)))))))
+
+  ;; cuEventRecord and cuStreamWaitEvent, on the default stream. Both return the fault.
+  (def on-record ((event int) (s int)) -> i64 !ffi
+    (k/hook-chk! "event and stream" (and (or (= event (dev 1)) (= event (dev 2))) (= s 0)))
+    (count! 0)
+    (k/low32 (k/tally 1)))
+  (def on-wait ((s int) (event int) (flags i64)) -> i64 !ffi
+    (progn (k/hook-chk! "wait flags" (fx= flags 0)) (on-record event s)))
+
+  ;; cuMemFree_v2 of the pooled block, and cuMemcpyDtoDAsync_v2 of four floats.
+  (def on-free ((p int)) -> i64 !ffi (progn (k/hook-chk! "freed address" (= p (dev 256))) (count! 0) 0))
+  (def on-copy ((to int) (from int) (n int) (s int)) -> i64 !ffi
+    (k/hook-chk! "copy" (and (= to (dev 512)) (= from (dev 256)) (= n 16) (= s 0)))
+    (count! 0)
+    0)
+
+  ;; Reports the workspace that an algorithm needs: the limit, plus the fault.
+  (def on-check-algo ((h int) (op int) (a int) (b int) (cc int) (d int) (algo int) (out int)) -> i64 !ffi
+    (k/hook-chk! "checked algorithm" (and (= h 0) (= op 0) (= a 0) (= b 0) (= cc 0) (= d 0) (not (= algo 0))))
+    (c/put! out "RtLtHeuristic.workspace_size" (+ (c/enum "RT_LT_WORKSPACE_BYTES") (k/tally 1)))
+    0)
+
+  ;; cuMemsetD32Async of the four output floats of HSTU.
+  (def on-clear ((p int) (v i64) (n int) (s int)) -> i64 !ffi
+    (k/hook-chk! "cleared output" (and (= p (dev 1024)) (fx= v 0) (= n 4) (= s 0)))
+    (count! 4)
+    0)
+
+  ;; cublasSgemm_v2 for a row-major product of 2 by 2: cuBLAS gets the second operand first.
+  (def on-sgemm ((h int) (ob i64) (oa i64) (n i64) (m i64) (kk i64) (alpha int) (b int) (ldb i64) (a int) (lda i64)
+                 (beta int) (out int) (ldc i64))
+      -> i64 !ffi
+    (let ((plain (c/enum "CUBLAS_OP_N")))
+      (k/hook-chk! "sgemm handle and transposition" (and (= h 0) (fx= ob plain) (fx= oa plain)))
+      (k/hook-chk! "sgemm sizes" (equal (list n m kk ldb lda ldc) '(2 2 2 2 2 2)))
+      (k/hook-chk! "sgemm factors"
+                   (and (not (= alpha 0)) (f64= (ffi-read-f32 alpha 0) 1.0) (not (= beta 0))
+                        (f64= (ffi-read-f32 beta 0) 0.0)))
+      (k/hook-chk! "sgemm operands" (and (= a (dev 256)) (= b (dev 512)) (= out (dev 768))))
+      (count! 5)
+      0))
+
+  ;; cublasSetWorkspace_v2: a capture borrows the plan's workspace at 4096 and then gives back the one at 8192.
+  (def on-workspace ((h int) (p int) (n int)) -> i64 !ffi
+    (k/hook-chk! "workspace"
+      (and (= h 0) (= n (c/enum "RT_CUBLAS_WORKSPACE_BYTES")) (= p (dev (if (= (mod (k/tally 7) 2) 1) 8192 4096)))))
+    (count! 7)
+    0))

@@ -1,9 +1,10 @@
 ;; Build the isolated raw-ABI probes even on CPU-only hosts.
 (module sequence_probes.sequence_probe_build
-  (export build! run-host-checks!)
+  (export build! build-checked! build-stand-in! run-host-checks!)
   (import sh :as sh)
   (import str :as s)
   (import valgrind_support :as vgs)
+  (import ml.cabi_harness :as ch)
 
   ;; Keep the target explicit for the driver object and independent verifier.
   (def- host-target () -> str (!exec !try)
@@ -32,22 +33,59 @@
          (print (cat "[SKIP] " src ": standalone IR dump requires object mode for call-c-fn")) 0)
         (t (error (cat "verify CUDA probe: " log))))))
 
-  ;; Link against libc/libdl, loading the actual CUDA driver only in the child.
+  ;; Path of a probe's source.
+  (def- source ((name str)) -> str (cat "tests/ml/recsys_perf/sequence/sequence_probes/" name ".aln"))
+
+  ;; Compiles a probe with the machine code of its object verified. Links against libc/libdl, loading the actual CUDA driver
+  ;; only in the child.
+  (def build-checked! ((dir str) (cc (list str)) (name str)) -> str (!exec !try)
+    (let ((target (host-target)) (obj (sh/path-join dir (cat name ".o"))) (exe (sh/path-join dir name)))
+      (checked! "compile CUDA probe" (list "build/alien" "--target" target "-O2" "--verify-ir" "--lib-dir" "lib"
+                                         "--lib-dir" "tests/ml/recsys_perf" "--file" (source name) "--out-obj" obj))
+      (checked! "link CUDA probe"
+        (append cc (append (list obj "-o" exe "-lm" "-pthread") (if (s/ends-with target "darwin") nil (list "-ldl")))))
+      exe))
+
+  ;; Also runs the standalone verifier on the source. Returns "" without a C compiler.
   (def build! ((dir str) (name str)) -> str (!io !fs-ro !exec !try)
-    (let ((cc (or (sh/which "cc") (sh/which "gcc"))))
+    (let ((cc (ch/cc-command)))
       (if (null cc)
         (progn (print (cat "[SKIP] " name ": cc not found")) "")
-        (let* ((target (host-target))
-               (src (cat "tests/ml/recsys_perf/sequence/sequence_probes/" name ".aln"))
-               (obj (sh/path-join dir (cat name ".o")))
-               (exe (sh/path-join dir name)))
-          (checked! "compile CUDA probe" (list "build/alien" "--target" target "-O2" "--verify-ir"
-                                             "--lib-dir" "lib" "--file" src "--out-obj" obj))
-          (verify-dump! target src)
-          (checked! "link CUDA probe"
-            (append (list cc obj "-o" exe "-lm" "-pthread")
-                    (if (s/ends-with target "darwin") nil (list "-ldl"))))
-          exe))))
+        (let ((exe (build-checked! dir cc name))) (verify-dump! (host-target) (source name)) exe))))
+
+  ;; Object file of the Typed Alien-S file src, which may call the functions imports, with its machine code verified.
+  (def- leaf! ((dir str) (target str) (src str) (imports str)) -> str (!exec !try)
+    (let ((obj (sh/path-join dir (cat (sh/basename src) ".o"))))
+      (checked! (cat "compile " src)
+        (list "build/alien" "--target" target "-O2" "--allow-static-mut" "--allow-fp-simd" "--emit-leaf-sigs" "--verify-ir"
+              "--allow-extern-leaf" imports "--file" src "--out-obj" obj))
+      obj))
+
+  ;; Linker script lines for the undefined symbols that nm lists: an address for the signature of each C function that a leaf
+  ;; calls, and the C name for each CUDA function that the driver looks up. Alien lowers the case of a leaf's name.
+  (def- signature-lines ((lines (list str))) -> str
+    (if (null lines) ""
+      (let ((nm (car (s/split-ws (cat (car lines) " -")))))
+        (cat (if (and (s/starts-with nm "xa_leafsig_") (not (s/starts-with nm "xa_leafsig_cu_"))) (cat nm " = 0;\n")
+               "") (signature-lines (cdr lines))))))
+  (def- cuda-lines ((names (list str))) -> str
+    (if (null names) "" (cat (car names) " = " (string-downcase (car names)) ";\n" (cuda-lines (cdr names)))))
+
+  ;; Builds the driver stand-in vec8_libcuda.als as dir/libcuda.so.1. ELF only.
+  (def build-stand-in! ((dir str) (cc (list str))) -> str (!io !fs !fs-ro !exec !try)
+    (let* ((target (host-target)) (so (sh/path-join dir "libcuda.so.1")) (script (sh/path-join dir "libcuda.ld"))
+           (table (leaf! dir target "tests/ml/llm/engine_abi_drivers/cuda_handles.als" "calloc:2,free:1"))
+           (driver (leaf! dir target "tests/ml/recsys_perf/sequence/sequence_probes/vec8_libcuda.als"
+                     (cat "getenv:2:gpr:0:b1,strstr:3:gpr:0:b2,strcmp:3:gpr:0:b2,memcpy:3,cu_open:5,cu_check:2,cu_close:2,cu_word:3,"
+                          "cu_alloc:4,cu_free:2,cu_span:2,cu_note:3,cu_reclaim:0")))
+           (undefined (lambda ((obj str)) -> (list str) (s/split-lines (checked! "nm" (list "nm" "--format=posix" "--undefined-only" obj))))))
+      (write-file script
+        (cat (signature-lines (undefined table)) (signature-lines (undefined driver))
+             (cuda-lines (list "cuInit" "cuDeviceGet" "cuCtxCreate_v2" "cuCtxDestroy_v2" "cuModuleLoadData" "cuModuleGetFunction" "cuMemAlloc_v2"
+                               "cuMemFree_v2" "cuMemcpyHtoD_v2" "cuMemcpyDtoH_v2" "cuLaunchKernel" "cuStreamSynchronize"))))
+      (checked! "link the CUDA stand-in"
+        (append cc (list "-shared" "-Wl,-z,defs" "-Wl,-z,noexecstack" "-Wl,-soname,libcuda.so.1" driver table script "-o" so)))
+      so))
 
   ;; Run the host-side oracles and ABI packing without requiring a CUDA driver.
   (def run-host-checks! ((dir str) (exe str)) -> bool (!io !fs-ro !exec !try)
