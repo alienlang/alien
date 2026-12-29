@@ -1,0 +1,195 @@
+;;; Direct AArch64 leaf calls for boundaries not represented by KHV1: four rows
+;;; with independent strides, multi-token K tails, raw NaNs and odd byte output.
+
+(import rt_out :only (x-puts))
+(import rt_f32_abi :as f32)
+
+(extern-c dot8 "ampk_dot_q8_0_4r_a8_32_dotprod" ((w c-ptr) (rs u64) (a c-ptr) (nb u64) (out c-ptr)) -> void)
+(extern-c dot4k "ampk_dot_q4_k_4r_a8_256_dotprod"
+          ((h c-ptr) (hs u64) (hr u64) (q c-ptr) (qs u64) (qr u64) (groups u64) (ap c-ptr) (m u64) (nb u64) (out c-ptr)) -> void)
+(extern-c dot6k "ampk_dot_q6_k_4r_a8_256_dotprod"
+          ((h c-ptr) (hs u64) (hr u64) (q c-ptr) (qs u64) (qr u64) (groups u64) (ap c-ptr) (m u64) (nb u64) (out c-ptr)) -> void)
+(extern-c dot4-l2 "ampk_dot_q4_0_l2_a8_32_neon"
+          ((q c-ptr) (h c-ptr) (ap c-ptr) (m u64) (nb u64) (out c-ptr)) -> u64)
+(extern-c dot-f32 "ampk_dot_f32_neon" ((x c-ptr) (y c-ptr) (n u64)) -> f64)
+(extern-c quant-a8 "ampk_quant_a8_32_neon" ((x c-ptr) (n u64) (out c-ptr)) -> u64)
+(extern-c alloc "calloc" ((count u64) (size u64)) -> c-ptr)
+(extern-c release "free" ((p c-ptr)) -> void)
+
+;; The output has one word before the result and at least one after it.
+(def- poison ((buf int)) -> int !ffi
+  (ffi-memset buf 165 256)
+  (ffi-ptr-add buf 4))
+
+;; Report the first bad slot with its raw binary32 word (or its canary).
+(def- expect ((label str) (slot i64) (got i64) (want i64)) -> bool !ffi
+  (or (fx= got want)
+      (progn (x-puts 2 (cat "[FAIL] " label " slot " (str slot) ": got " (str got) " want " (str want) "\n")) nil)))
+
+;; Compare raw words in order, including when the base address is odd.
+(def- expect-words ((label str) (out int) (i i64) (words (list i64))) -> bool !ffi
+  (or (null words)
+      (and (expect label i (ffi-read-u32 out (fx* i 4)) (car words))
+           (expect-words label out (fx+ i 1) (cdr words)))))
+
+;; Check the leading canary, result and whole writable suffix. For m=0 every slot is a canary.
+(def- check-words ((label str) (buf int) (words (list i64))) -> bool !ffi
+  (let ((out (ffi-ptr-add buf 4)) (sentinel 2779096485))
+    (and (expect label -1 (ffi-read-u32 buf 0) sentinel)
+         (expect-words label out 0 words)
+         (check-canaries label out (len words) sentinel))))
+
+;; The 256-byte buffer has 63 words after its leading canary.
+(def- check-canaries ((label str) (out int) (i i64) (sentinel i64)) -> bool !ffi
+  (or (fx= i 63)
+      (and (expect label i (ffi-read-u32 out (fx* i 4)) sentinel)
+           (check-canaries label out (fx+ i 1) sentinel))))
+
+;; One Q8_0 weight block has one nonzero quant, in its last lane.
+(def- fill-w8 ((w int) (off i64) (scale i64) (q i64)) -> i64 !ffi
+  (ffi-write-u16 w off scale)
+  (ffi-write-u8 w (fx+ off 33) (fxand q 255))
+  0)
+
+;; Fill the selected block of four strided rows with independent scales and quants.
+(def- fill-w8-rows ((w int) (off i64) (rs i64) (sc (list i64)) (qs (list i64))) -> i64 !ffi
+  (if (null sc) 0
+    (progn (fill-w8 w off (car sc) (car qs))
+           (fill-w8-rows w (fx+ off rs) rs (cdr sc) (cdr qs)))))
+
+;; Match the weight lane with +1 in the last lane of an A8_32 block.
+(def- fill-a8 ((a int) (off i64) (scale i64)) -> i64 !ffi
+  (ffi-write-u16 a off scale)
+  (ffi-write-u16 a (fx+ off 2) 1)
+  (ffi-write-u8 a (fx+ off 35) 1)
+  0)
+
+;; Only the third block contributes. The three-byte row gap detects a rounded stride.
+(def- q8-tail ((w int) (a int) (buf int)) -> bool !ffi
+  (fill-w8-rows w 68 105 (list 15360 15360 15360 15360) (list 1 -2 3 -4))
+  (fill-a8 a 72 15360)
+  (dot8 w 105 a 3 (poison buf))
+  (check-words "dotprod Q8_0 4r odd stride and third block" buf
+               (list 1065353216 3221225472 1077936128 3229614080)))
+
+;; The products 2^24, 1, -2^24 leave 1 only with separate even and odd sums.
+(def- q8-order ((w int) (a int) (buf int)) -> bool !ffi
+  (ffi-memset w 0 420)
+  (ffi-memset a 0 108)
+  (let ((big (list 30720 30720 30720 30720)) (unit (list 15360 15360 15360 15360)) (one (list 1 1 1 1)))
+    (fill-w8-rows w 0 102 big one)
+    (fill-w8-rows w 34 102 unit one)
+    (fill-w8-rows w 68 102 big (list -1 -1 -1 -1))
+    (fill-a8 a 0 24576)
+    (fill-a8 a 36 15360)
+    (fill-a8 a 72 24576)
+    (dot8 w 102 a 3 (poison buf))
+    (check-words "dotprod Q8_0 4r even/odd rounding" buf (list 1065353216 1065353216 1065353216 1065353216))))
+
+;; Input halves: -2^-24, +Inf, -Inf and a negative quiet NaN with payload 0x215.
+;; One NaN operand per lane makes its precise binary32 payload unambiguous with FPCR=0.
+(def- q8-scales ((w int) (a int) (buf int)) -> bool !ffi
+  (ffi-memset w 0 420)
+  (ffi-memset a 0 108)
+  (fill-w8-rows w 0 34 (list 32769 31744 64512 65045) (list 1 1 1 1))
+  (fill-a8 a 0 15360)
+  (dot8 w 34 a 1 (poison buf))
+  (check-words "dotprod Q8_0 4r binary16 scale bits" buf (list 3011510272 2139095040 4286578688 4290945024)))
+
+;; Only block 1 contributes. Q4_K encodes d=dmin=1, scale=2, min=1 and a nibble r.
+;; Q6_K encodes d=1, signed scale -(r+1) and decoded quant 1 (low=1, high=2, bias=32).
+(def- fill-k-rows ((h int) (hs i64) (hr i64) (q int) (qs i64) (qr i64) (six bool) (r i64)) -> i64 !ffi
+  (if (fx= r 8) 0
+    (let ((hi (fx+ hs (fx* r hr))) (qi (fx+ qs (fx* r qr))))
+      (if six
+        (progn (ffi-write-u8 h hi (fx- 255 r)) (ffi-write-u16 h (fx+ hi 16) 15360)
+               (ffi-write-u8 q qi 1) (ffi-write-u8 q (fx+ qi 128) 2))
+        (progn (ffi-write-u16 h hi 15360) (ffi-write-u16 h (fx+ hi 2) 15360)
+               (ffi-write-u8 h (fx+ hi 4) 2) (ffi-write-u8 h (fx+ hi 8) 1) (ffi-write-u8 q qi r)))
+      (fill-k-rows h hs hr q qs qr six (fx+ r 1)))))
+
+;; Each token uses a different signed quant, in the first lane of its second block.
+(def- fill-k-activations ((ap int) (a int) (i i64) (qs (list i64))) -> i64 !ffi
+  (if (null qs) 0
+    (let ((b (ffi-ptr-add a (fx* i 552))) (v (car qs)))
+      (ffi-write-ptr ap (fx* i 8) b)
+      (ffi-write-i32 b 276 1065353216)
+      (ffi-write-u16 b 280 (fxand v 65535))
+      (ffi-write-u8 b 296 (fxand v 255))
+      (fill-k-activations ap a (fx+ i 1) (cdr qs)))))
+
+;; Both terms fit exactly in binary32. Output order is group, token, then row.
+(def- k-want ((six bool) (row i64) (tok i64)) -> i64
+  (f64->f32-bits (f64 (fx* tok (if six (fx- -1 row) (fx- (fx* 2 row) 1))))))
+
+;; Four consecutive rows for each token within one group.
+(def- k-wants ((six bool) (r i64) (qs (list i64))) -> (list i64)
+  (if (null qs) nil
+    (let ((x (car qs)))
+      (cons (k-want six r x) (cons (k-want six (fx+ r 1) x) (cons (k-want six (fx+ r 2) x)
+        (cons (k-want six (fx+ r 3) x) (k-wants six r (cdr qs)))))))))
+
+;; Two four-row groups, two blocks per row, and odd byte strides both across rows and between blocks.
+(def- k-case ((six bool) (m i64) (h int) (q int) (a int) (ap int) (buf int)) -> bool !ffi
+  (let* ((hs (if six 21 19)) (qs (if six 197 133)) (hr (fx+ (fx* hs 2) 1)) (qr (fx+ (fx* qs 2) 1))
+         (tokens (if (fx= m 5) (list 1 -1 2 -2 3) (list 1 -1 2 -2 3 -3)))
+         (label (cat "dotprod " (if six "Q6_K" "Q4_K") " 4r signed dots, odd strides, m=" (str m)))
+         (out (poison buf)))
+    (ffi-memset h 0 352)
+    (ffi-memset q 0 3200)
+    (ffi-memset a 0 3312)
+    (fill-k-rows h hs hr q qs qr six 0)
+    (fill-k-activations ap a 0 tokens)
+    (if six (dot6k h hs hr q qs qr 2 ap m 2 out) (dot4k h hs hr q qs qr 2 ap m 2 out))
+    (check-words label buf (append (k-wants six 0 tokens) (k-wants six 4 tokens)))))
+
+;; With no tokens there is nothing to write, even with one block and valid pointers.
+(def- zero-tokens ((q int) (h int) (a int) (ap int) (buf int)) -> bool !ffi
+  (ffi-write-ptr ap 0 a)
+  (let ((rc (dot4-l2 q h ap 0 1 (poison buf))) (label "neon Q4_0 layout 2 m=0 no store"))
+    (and (expect label -2 rc 0) (check-words label buf nil))))
+
+;; At n=14 the NaNs are outside the input. At n=15 both are in the last
+;; scalar lane after the vector prefix, and the first multiplicand wins.
+(def- f32-nan-tail ((x int) (y int)) -> bool !ffi
+  (ffi-memset x 0 60)
+  (ffi-memset y 0 60)
+  (ffi-write-i32 x 56 4290777652)  ;; 0xffc01234
+  (ffi-write-i32 y 56 2143311480)  ;; 0x7fc05678
+  (let ((label "neon F32 tail NaN payload"))
+    (and (expect label 14 (f32/word (dot-f32 x y 14)) 0)
+         (expect label 15 (f32/word (dot-f32 x y 15)) 4290777652))))
+
+;; Peak 127 gives scale 1; the last two lanes (1.5 and -2.5) round to +2 and -2.
+;; The 36-byte record starts at an odd address: half-scale and sum are not aligned.
+(def- quant-odd-output ((x int) (buf int)) -> bool !ffi
+  (ffi-memset x 0 128)
+  (ffi-write-f32 x 0 127.0)
+  (ffi-write-f32 x 120 1.5)
+  (ffi-write-f32 x 124 -2.5)
+  (poison buf)
+  (let* ((label "neon A8_32 odd output and ties-to-even") (out (ffi-ptr-add buf 1)) (rc (quant-a8 x 32 out)))
+    (and (expect label -2 rc 0)
+         (expect label -1 (ffi-read-u8 buf 0) 165)
+         (expect-words label out 0 (list 8338432 127 0 0 0 0 0 0 4261543936))
+         (expect label 9 (ffi-read-u8 out 36) 165))))
+
+;; Run all witnesses even if an earlier check failed, so each failure is named.
+(def- run-cases ((mem int)) -> bool !ffi
+  (let* ((q mem) (h (ffi-ptr-add mem 3200)) (a (ffi-ptr-add mem 3552)) (ap (ffi-ptr-add mem 6864))
+         (out (ffi-ptr-add mem 6912))
+         (tail (q8-tail q a out)) (order (q8-order q a out)) (scales (q8-scales q a out))
+         (k4-5 (k-case nil 5 h q a ap out)) (k4-6 (k-case nil 6 h q a ap out))
+         (k6-5 (k-case t 5 h q a ap out)) (k6-6 (k-case t 6 h q a ap out))
+         (empty (zero-tokens q h a ap out))
+         (nan-tail (f32-nan-tail q a)) (ties (quant-odd-output a out)))
+    (and tail order scales k4-5 k4-6 k6-5 k6-6 empty nan-tail ties)))
+
+;; QEMU starts with the default FPCR. A raw-word mismatch is a test failure, not a tool skip.
+(def xa-cli-main () -> i64 !ffi
+  (let ((mem (alloc 1 7168)))
+    (if (= mem 0)
+      (progn (x-puts 2 "[FAIL] NEON/DotProd leaf boundaries: allocation\n") 1)
+      (let ((ok (run-cases mem)))
+        (release mem)
+        (if ok (progn (x-puts 1 "[PASS] NEON/DotProd leaf boundaries\n") 0) 1)))))
