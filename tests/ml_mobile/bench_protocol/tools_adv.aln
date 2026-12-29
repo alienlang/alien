@@ -1,0 +1,401 @@
+;;; Adversarial boundary and malformed-input suite for bench/ml_mobile/* CLI tools and helpers
+;;; (size_report.aln, ampk_bench_driver.aln, ampk_bench_os.aln, ampk_bench_mem.aln,
+;;; gen_unicode_table.aln, and bench_svg.aln). Compiles live production slices and modules
+;;; and exercises real CLI binaries in isolated suite-owned scratch directories.
+
+(module bench_protocol.tools_adv
+  (import sh :as sh)
+  (import str :as s)
+  (export check-tools-adv)
+
+  ;; Extract exact source region [start, end) from live production source, failing closed if fences drift.
+  (def- source-region ((label str) (source str) (start str) (end str)) -> str
+    (let* ((a (string-find source start 0))
+           (b (if (fx< a 0) -1 (string-find source end (fx+ a (len start))))))
+      (if (or (fx< a 0) (fx< b 0))
+        (error (cat "tools_adv missing live source fence in " label ": " start))
+        (sub source a b))))
+
+  ;; Extract exact source region [start, EOF) from live production source, failing closed if missing.
+  (def- source-tail ((label str) (source str) (start str)) -> str
+    (let ((a (string-find source start 0)))
+      (if (fx< a 0)
+        (error (cat "tools_adv missing live source tail fence in " label ": " start))
+        (sub source a (len source)))))
+
+  ;; Report a named failure to stderr and return 1 when ok is nil.
+  (def- tcheck ((name str) (ok bool) (detail str)) -> i64 !io
+    (if ok 0 (progn (print-err (cat "[FAIL] tools-adv-" name ": " detail)) 1)))
+
+  ;; Build size_report.aln parser probe assertions appended to live size_report.aln slices.
+  (def- sr-probe-tail () -> str
+    (cat
+      "\n(def- pchk ((name str) (ok bool)) -> i64 !io\n"
+      "  (if ok 0 (progn (print-err (cat \"[FAIL] tools-adv-\" name)) 1)))\n\n"
+      "(def- mk-bytes ((xs (list i64)) (sb !strbuf)) -> str\n"
+      "  (if (null xs) (strbuf-to-str sb) (mk-bytes (cdr xs) (strbuf-push-byte! sb (car xs)))))\n\n"
+      "(def- raw-b ((xs (list i64))) -> str (mk-bytes xs (strbuf-new (len xs))))\n\n"
+      "(def- check-sr-wasm () -> i64 !io\n"
+      "  (let* ((hdr (raw-b (list 0 97 115 109 1 0 0 0)))\n"
+      "         (imp5 (cat hdr (raw-b (list 2 11 129 128 128 128 0 3 101 110 118 1 102 0 0))))\n"
+      "         (empty0 hdr)\n"
+      "         (bad-v2 (raw-b (list 0 97 115 109 2 0 0 0)))\n"
+      "         (bad-vhi (raw-b (list 0 97 115 109 1 1 0 0)))\n"
+      "         (bad-5th (cat hdr (raw-b (list 2 5 128 128 128 128 16))))\n"
+      "         (bad-6th (cat hdr (raw-b (list 2 6 128 128 128 128 128 0))))\n"
+      "         (bad-trunc (cat hdr (raw-b (list 2 9 1 3 101)))))\n"
+      "    (pchk \"sr-wasm-uleb-bounds\"\n"
+      "      (and (fx= (wasm-import-count imp5) 1)\n"
+      "           (fx= (wasm-import-count empty0) 0)\n"
+      "           (fx= (wasm-import-count bad-v2) -1)\n"
+      "           (fx= (wasm-import-count bad-vhi) -1)\n"
+      "           (fx= (wasm-import-count bad-5th) -1)\n"
+      "           (fx= (wasm-import-count bad-6th) -1)\n"
+      "           (fx= (wasm-import-count bad-trunc) -1)))))\n\n"
+      "(def- check-sr-apple () -> i64 !io\n"
+      "  (let* ((good-sz (list \"Segment __TEXT: 16384\" \"  Section __text: 4120\"\n"
+      "                        \"  Section __unwind_info: 72\" \"  Section __bss: 0\" \"  total 4192\"))\n"
+      "         (empty-sz (list \"Segment __TEXT: 16384\" \"  total 0\"))\n"
+      "         (bad-val (list \"  Section __data: 64\" \"  Section __text: NaN\"))\n"
+      "         (bad-col (list \"  Section __data: 64\" \"  Section __text\"))\n"
+      "         (good-ot (list \"segname __TEXT\" \"  filesize 16384\" \"segname __DATA\" \"  filesize 4096\"\n"
+      "                        \"segname __LINKEDIT\" \"  vmsize 8192\" \"  filesize 2048\"))\n"
+      "         (no-le (list \"segname __TEXT\" \"  filesize 16384\"))\n"
+      "         (bad-le (list \"segname __LINKEDIT\" \"  filesize bad\")))\n"
+      "    (fx+ (pchk \"sr-apple-size-m\"\n"
+      "           (and (fx= (parse-apple-size-m good-sz 0 0) 4192)\n"
+      "                (fx= (parse-apple-size-m empty-sz 0 0) -1)\n"
+      "                (fx= (parse-apple-size-m nil 0 0) -1)\n"
+      "                (fx= (parse-apple-size-m bad-val 0 0) -1)\n"
+      "                (fx= (parse-apple-size-m bad-col 0 0) -1)))\n"
+      "         (pchk \"sr-apple-linkedit\"\n"
+      "           (and (fx= (parse-apple-linkedit good-ot nil) 2048)\n"
+      "                (fx= (parse-apple-linkedit no-le nil) -1)\n"
+      "                (fx= (parse-apple-linkedit bad-le nil) -1))))))\n\n"
+      "(def- check-sr-elf-and-nm () -> i64 !io\n"
+      "  (let* ((nms (list \"ampk_exec_encoder_common_op\" \"ampk_full_attn\" \"fa_worker\"))\n"
+      "         (nm-ok (list \"other T 0 16\" \"ampk_exec_encoder_common_op T 0 120\"\n"
+      "                      \"ampk_full_attn t 120 340\" \"fa_worker t 460 80\"))\n"
+      "         (nm-z (list \"ampk_exec_encoder_common_op T 0 120\" \"ampk_full_attn t 120 340\" \"fa_worker t 460 0\"))\n"
+      "         (nm-short (list \"fa_worker T 0\"))\n"
+      "         (nm-miss1 (list \"ampk_exec_encoder_common_op T 0 120\" \"ampk_full_attn t 120 340\"))\n"
+      "         (nm-dup3 (list \"fa_worker T 0 80\" \"fa_worker T 0 80\" \"fa_worker T 0 80\"))\n"
+      "         (nm-dup4 (append nm-ok (list \"fa_worker t 540 80\")))\n"
+      "         (ld-ok (list \"  LOAD 0x0 0x0 0x0 0x100 0x100 R_E 0x4000\"\n"
+      "                      \"  LOAD 0x4000 0x4000 0x4000 0x100 0x100 RW 0X8000\"))\n"
+      "         (ld-trunc (list \"  LOAD 0x0 0x0 0x0 0x100 0x100 R_E 0x4000\" \"  LOAD 0x4000 0x4000\"))\n"
+      "         (ld-npow2 (list \"  LOAD 0x0 0x0 0x0 0x100 0x100 R_E 0x4001\"))\n"
+      "         (ld-6000 (list \"  LOAD 0x0 0x0 0x0 0x100 0x100 R_E 0x6000\"))\n"
+      "         (bsd-hdr (list \"   text    data     bss     dec     hex filename\"))\n"
+      "         (bsd-ok (append bsd-hdr (list \"  100  24  8  132  84 a.o\" \"  300  0  0  300  12c b.o\"))))\n"
+      "    (fx+ (pchk \"sr-hex-and-load\"\n"
+      "           (and (fx= (parse-hex-u64 \"0x0\") 0) (fx= (parse-hex-u64 \"0x9\") 9)\n"
+      "                (fx= (parse-hex-u64 \"0xa\") 10) (fx= (parse-hex-u64 \"0xf\") 15)\n"
+      "                (fx= (parse-hex-u64 \"0xA\") 10) (fx= (parse-hex-u64 \"0xF\") 15)\n"
+      "                (fx= (parse-hex-u64 \"0X1a2B3f\") 1715007)\n"
+      "                (fx= (parse-hex-u64 \"0x\") -1) (fx= (parse-hex-u64 \"0xg\") -1)\n"
+      "                (fx= (parse-hex-u64 \"0xG\") -1) (fx= (parse-hex-u64 \"0x10000000000000000\") -1)\n"
+      "                (check-load-lines ld-ok 0)\n"
+      "                (not (check-load-lines ld-trunc 0))\n"
+      "                (not (check-load-lines ld-npow2 0))\n"
+      "                (not (check-load-lines ld-6000 0))))\n"
+      "         (fx+ (pchk \"sr-encoder-nm\"\n"
+      "                (and (fx= (encoder-symbol-bytes nm-ok nms 0 0) 540)\n"
+      "                     (fx= (encoder-symbol-bytes nm-z nms 0 0) -1)\n"
+      "                     (fx= (encoder-symbol-bytes nm-short nms 0 0) -1)\n"
+      "                     (fx= (encoder-symbol-bytes nm-miss1 nms 0 0) -1)\n"
+      "                     (fx= (encoder-symbol-bytes nm-dup3 nms 0 0) -1)\n"
+      "                     (fx= (encoder-symbol-bytes nm-dup4 nms 0 0) -1)))\n"
+      "              (pchk \"sr-bsd-size-sum\"\n"
+      "                (and (fx= (parse-size-sum bsd-hdr 0 0) -1)\n"
+      "                     (fx= (parse-size-sum bsd-ok 0 0) 424)))))))\n\n"
+      "(def xa-cli-main () -> i64 !io\n"
+      "  (let ((f (fx+ (check-sr-wasm) (fx+ (check-sr-apple) (check-sr-elf-and-nm)))))\n"
+      "    (if (fx= f 0) (progn (print \"[PASS] tools_adv sr probe\") 0) 1)))\n"))
+
+  ;; Build strict-types bench_svg probe exercising rendering, NaN/Inf safety, clamping, and validator edges.
+  (def- svg-probe-source () -> str
+    (cat
+      "(import result :as res)\n"
+      "(import bench_jcs :as bj)\n"
+      "(import bench_svg :as svg)\n\n"
+      "(def- schk ((name str) (ok bool)) -> i64 !io\n"
+      "  (if ok 0 (progn (print-err (cat \"[FAIL] tools-adv-\" name)) 1)))\n\n"
+      "(def- svg-ok? ((s str)) -> bool (res/ok-p (svg/validate-svg-card s)))\n\n"
+      "(def- check-svg-edges () -> i64 !io\n"
+      "  (let* ((nan (f64/ 0.0 0.0)) (inf (f64/ 1.0 0.0)) (ninf (f64/ -1.0 0.0))\n"
+      "         (r-nf (svg/make-svgrow \"decode\" \"AMPK\" (res/Some nan) \"Ref\" (res/Some inf)\n"
+      "                                 \"ms\" (res/Some nan) (res/Some ninf) (res/Some inf) \"insufficient\"))\n"
+      "         (r-big (svg/make-svgrow \"mem\" \"AMPK\" (res/Some 1.0e17) \"Ref\" (res/Some 2.0e17)\n"
+      "                                  \"B\" (res/Some 2.0) (res/Some 1.9) (res/Some 2.1) \"win\"))\n"
+      "         (r-tiny (svg/make-svgrow \"lat\" \"AMPK\" (res/Some 2.0) \"Ref\" (res/Some 100.0)\n"
+      "                                   \"ms\" (res/Some 50.0) (res/Some 48.0) (res/Some 52.0) \"win\"))\n"
+      "         (c-nf (svg/render-platform-card nil \"T\" \"S\" \"src\" (list r-nf r-big)))\n"
+      "         (c-tiny (svg/render-platform-card nil \"T\" \"S\" \"src\" (list r-tiny)))\n"
+      "         (base \"<svg viewBox=\\\"0 0 386 100\\\">\")\n"
+      "         (trl \"<text data-role=\\\"note\\\" font-size=\\\"13.5\\\">order-statistic band</text></svg>\")\n"
+      "         (lbl-bad (cat base \"<text data-role=\\\"label\\\" font-size=\\\"14.0\\\">x</text>\" trl))\n"
+      "         (lbl-ok (cat base \"<text data-role=\\\"label\\\" font-size=\\\"14.1\\\">x</text>\" trl))\n"
+      "         (bdg-bad (cat base \"<text data-role=\\\"badge\\\" font-size=\\\"12.9\\\">x</text>\" trl))\n"
+      "         (bdg-ok (cat base \"<text data-role=\\\"badge\\\" font-size=\\\"13.0\\\">x</text>\" trl))\n"
+      "         (xfs-bad (cat base \"<text x-font-size=\\\"20.0\\\" font-size=\\\"5.0\\\" data-role=\\\"heading\\\">x</text>\" trl))\n"
+      "         (dot-bad (cat base \"<text data-role=\\\"note\\\" font-size=\\\".\\\">x</text>\" trl))\n"
+      "         (vb-neg (cat \"<svg viewBox=\\\"0 0 386 -5\\\">\" trl))\n"
+      "         (vb-zero (cat \"<svg viewBox=\\\"0 0 386 0\\\">\" trl))\n"
+      "         (fit-ok (cat base \"<rect width=\\\"96\\\" data-role=\\\"badge\\\"/><text data-role=\\\"badge\\\" font-size=\\\"13.5\\\">1.25x win!</text>\" trl))\n"
+      "         (fit-bad (cat base \"<rect width=\\\"95.9\\\" data-role=\\\"badge\\\"/><text data-role=\\\"badge\\\" font-size=\\\"13.5\\\">1.25x win!</text>\" trl))\n"
+      "         (sw-spoof (cat base \"<rect stroke-width=\\\"300\\\" width=\\\"10\\\" data-role=\\\"badge\\\"/><text data-role=\\\"badge\\\" font-size=\\\"13.5\\\">1.20x insufficient</text>\" trl))\n"
+      "         (no-btxt (cat base \"<rect width=\\\"196\\\" data-role=\\\"badge\\\"/>\" trl))\n"
+      "         (hi-ascii (cat base \"<text data-role=\\\"note\\\" font-size=\\\"13.5\\\">~\" (bytes-byte 127) \"</text>\" trl))\n"
+      "         (non-ascii (cat base \"<text data-role=\\\"note\\\" font-size=\\\"13.5\\\">\" (bytes-byte 128) \"</text>\" trl)))\n"
+      "    (fx+ (schk \"svg-nonfinite-render\"\n"
+      "           (and (svg-ok? c-nf)\n"
+      "                (bj/str-contains c-nf \"AMPK: n/a\")\n"
+      "                (bj/str-contains c-nf \">insufficient</text>\")\n"
+      "                (bj/str-contains c-nf \"order-statistic band: n/a\")))\n"
+      "         (fx+ (schk \"svg-bar-clamp\"\n"
+      "                (and (svg-ok? c-tiny)\n"
+      "                     (bj/str-contains c-tiny \"width=\\\"10\\\" height=\\\"18\\\"\")))\n"
+      "              (fx+ (schk \"svg-role-floors\"\n"
+      "                     (and (not (svg-ok? lbl-bad)) (svg-ok? lbl-ok)\n"
+      "                          (not (svg-ok? bdg-bad)) (svg-ok? bdg-ok)\n"
+      "                          (not (svg-ok? xfs-bad)) (not (svg-ok? dot-bad))\n"
+      "                          (not (svg-ok? vb-neg)) (not (svg-ok? vb-zero))))\n"
+      "                   (fx+ (schk \"svg-badge-fit\"\n"
+      "                          (and (svg-ok? fit-ok) (not (svg-ok? fit-bad))\n"
+      "                               (not (svg-ok? sw-spoof)) (not (svg-ok? no-btxt))))\n"
+      "                        (schk \"svg-ascii-bound\"\n"
+      "                          (and (svg-ok? hi-ascii) (not (svg-ok? non-ascii))))))))))\n\n"
+      "(def xa-cli-main () -> i64 !io\n"
+      "  (let ((f (check-svg-edges)))\n"
+      "    (if (fx= f 0) (progn (print \"[PASS] tools_adv svg probe\") 0) 1)))\n"))
+
+  ;; Build FFI probe assertions appended to live ampk_bench_{os,mem,driver}.aln slices (using built-in ffi-alloc-buf).
+  (def- ffi-probe-tail () -> str
+    (cat
+      "\n(def- fchk ((name str) (ok bool)) -> i64 !io\n"
+      "  (if ok 0 (progn (print-err (cat \"[FAIL] tools-adv-\" name)) 1)))\n\n"
+      "(def- check-drv-eos-and-sampler ((buf int)) -> i64 (!io !ffi)\n"
+      "  (let ((rec buf) (ms (ffi-ptr-add buf 256)))\n"
+      "    (ffi-memset rec 0 128)\n"
+      "    (ffi-write-i32 rec 0 7)\n"
+      "    (ffi-write-i32 rec 32 42)\n"
+      "    (ffi-write-i32 rec 64 0)\n"
+      "    (ffi-write-i32 rec 96 42)\n"
+      "    (ffi-memset ms 0 80)\n"
+      "    (ffi-write-u64 ms 8 1)\n"
+      "    (ffi-write-u64 ms 48 4000)\n"
+      "    (let* ((s0 (apply-sampler-peak ms 0 9000))\n"
+      "           (v0 (ffi-read-u64 ms 48))\n"
+      "           (s1 (apply-sampler-peak ms 1 9000))\n"
+      "           (v1 (ffi-read-u64 ms 48))\n"
+      "           (s2 (apply-sampler-peak ms 1 2000))\n"
+      "           (v2 (ffi-read-u64 ms 48))\n"
+      "           (_z (ffi-memset ms 0 80))\n"
+      "           (s3 (apply-sampler-peak ms 1 3333))\n"
+      "           (ok3 (ffi-read-u64 ms 8))\n"
+      "           (v3 (ffi-read-u64 ms 48)))\n"
+      "      (fx+ (fchk \"drv-find-eos\"\n"
+      "             (and (fx= (find-eos-rec rec 0 4 -1) -1)\n"
+      "                  (fx= (find-eos-rec rec 0 4 0) 2)\n"
+      "                  (fx= (find-eos-rec rec 0 4 42) 1)\n"
+      "                  (fx= (find-eos-rec rec 0 4 99) -1)))\n"
+      "           (fchk \"drv-sampler-peak\"\n"
+      "             (and (equal s0 \"\\\"point_sample_end\\\"\") (= v0 4000)\n"
+      "                  (equal s1 \"\\\"sampled_10ms\\\"\") (= v1 9000)\n"
+      "                  (equal s2 \"\\\"sampled_10ms\\\"\") (= v2 9000)\n"
+      "                  (equal s3 \"\\\"sampled_10ms\\\"\") (= ok3 1) (= v3 3333)))))))\n\n"
+      "(def- check-drv-pg-and-prof ((buf int)) -> i64 (!io !ffi)\n"
+      "  (let ((a (ffi-ptr-add buf 512)) (b (ffi-ptr-add buf 600)))\n"
+      "    (ffi-memset a 0 72)\n"
+      "    (ffi-memset b 0 72)\n"
+      "    (let ((j-null (interval-pg-json \"prefill\" a b nil)))\n"
+      "      (ffi-write-i64 a 0 1) (ffi-write-i64 b 0 1)\n"
+      "      (ffi-write-i64 a 8 10) (ffi-write-i64 b 8 25)\n"
+      "      (ffi-write-i64 a 16 2) (ffi-write-i64 b 16 5)\n"
+      "      (ffi-write-i64 a 24 4) (ffi-write-i64 b 24 4)\n"
+      "      (let ((j-lnx (interval-pg-json \"decode\" a b t)))\n"
+      "        (ffi-write-u64 a 32 1) (ffi-write-u64 b 32 1)\n"
+      "        (ffi-write-u64 a 40 18446744073709551614) (ffi-write-u64 b 40 3)\n"
+      "        (ffi-write-u64 a 48 100) (ffi-write-u64 b 48 140)\n"
+      "        (ffi-write-u64 a 56 7) (ffi-write-u64 b 56 9)\n"
+      "        (ffi-write-u64 a 64 2500) (ffi-write-u64 b 64 1000)\n"
+      "        (let ((j-apl (interval-pg-json \"ttft\" a b nil))\n"
+      "              (c-ao (parse-args (list \"--adapter-only\")))\n"
+      "              (c-bad (parse-args (list \"--adapter-only\" \"--gen\" \"4\" \"--fixed\" \"1,2\"))))\n"
+      "          (fx+ (fchk \"drv-metal-profile\"\n"
+      "                 (and (equal (metal-profile-json 0) \"null\")\n"
+      "                      (equal (metal-profile-json 1) \"\\\"metal-strict-v1\\\"\")\n"
+      "                      (equal (metal-profile-json 2) \"\\\"metal-ftz-v1\\\"\")\n"
+      "                      (equal (metal-profile-json 3) \"null\")))\n"
+      "               (fx+ (fchk \"drv-paging-json\"\n"
+      "                      (and (equal j-null \"\\\"prefill\\\":null\")\n"
+      "                           (equal j-lnx \",\\\"decode\\\":{\\\"minflt\\\":15,\\\"majflt\\\":3,\\\"inblock\\\":0,\\\"apple_pageins\\\":null,\\\"apple_faults\\\":null,\\\"apple_decomp\\\":null,\\\"apple_comp_delta\\\":null}\")\n"
+      "                           (equal j-apl \"\\\"ttft\\\":{\\\"minflt\\\":15,\\\"majflt\\\":3,\\\"inblock\\\":0,\\\"apple_pageins\\\":5,\\\"apple_faults\\\":40,\\\"apple_decomp\\\":2,\\\"apple_comp_delta\\\":-1500}\")))\n"
+      "                    (fchk \"drv-adapter-fixed-crossflag\"\n"
+      "                      (and (BenchCfg-ok c-ao) (not (BenchCfg-ok c-bad)))))))))))\n\n"
+      "(def- parse-status-str ((scratch int) (txt str) (key str)) -> int !ffi\n"
+      "  (let ((n (len txt)))\n"
+      "    (ffi-memset scratch 0 (fx+ n 8))\n"
+      "    (if (fx> n 0) (ffi-write-bytes scratch n txt) 0)\n"
+      "    (status-bytes scratch n key)))\n\n"
+      "(def- check-os-and-mem ((buf int)) -> i64 (!io !ffi)\n"
+      "  (let* ((sc (ffi-ptr-add buf 1024))\n"
+      "         (ms (ffi-ptr-add buf 1536))\n"
+      "         (v-max (parse-status-str sc \"RssFile:\\t 18014398509481983 kB\\n\" \"RssFile:\"))\n"
+      "         (v-ovf (parse-status-str sc \"RssFile:\\t 18014398509481984 kB\\n\" \"RssFile:\"))\n"
+      "         (v-sub (parse-status-str sc \"FakeRssAnon:\\t 999 kB\\nRssAnon:\\t  12 kB\\n\" \"RssAnon:\"))\n"
+      "         (v-tr1 (parse-status-str sc \"RssAnon:\\t  12\" \"RssAnon:\"))\n"
+      "         (v-tr2 (parse-status-str sc \"RssAnon:\\t  12 k\" \"RssAnon:\"))\n"
+      "         (v-mb (parse-status-str sc \"RssAnon:\\t  12 MB\\n\" \"RssAnon:\"))\n"
+      "         (v-dec (parse-status-str sc \"RssAnon:\\t  12.5 kB\\n\" \"RssAnon:\")))\n"
+      "    (ffi-memset ms 0 80)\n"
+      "    (ffi-write-u64 ms 8 1)\n"
+      "    (ffi-write-u64 ms 48 8192)\n"
+      "    (let ((mj-empty (mem-json-str ms \"\"))\n"
+      "          (mj-src (mem-json-str ms \"\\\"sampled_10ms\\\"\")))\n"
+      "      (fx+ (fchk \"os-status-kib\"\n"
+      "             (and (= v-max 18446744073709550592)\n"
+      "                  (= v-ovf -1)\n"
+      "                  (= v-sub 12288)\n"
+      "                  (= v-tr1 -1)\n"
+      "                  (= v-tr2 -1)\n"
+      "                  (= v-mb -1)\n"
+      "                  (= v-dec -1)))\n"
+      "           (fchk \"mem-json-str\"\n"
+      "             (and (equal mj-empty \"{\\\"vm_hwm\\\":null,\\\"vm_hwm_source\\\":null,\\\"rss_anon_swap\\\":8192,\\\"rss_anon_swap_peak_source\\\":null,\\\"rss_file\\\":null,\\\"phys_cur\\\":null,\\\"phys_peak\\\":null,\\\"phys_peak_source\\\":null}\")\n"
+      "                  (equal mj-src \"{\\\"vm_hwm\\\":null,\\\"vm_hwm_source\\\":null,\\\"rss_anon_swap\\\":8192,\\\"rss_anon_swap_peak_source\\\":\\\"sampled_10ms\\\",\\\"rss_file\\\":null,\\\"phys_cur\\\":null,\\\"phys_peak\\\":null,\\\"phys_peak_source\\\":null}\")))))))\n\n"
+      "(def xa-cli-main () -> i64 (!io !ffi)\n"
+      "  (let ((buf (ffi-alloc-buf 4096)))\n"
+      "    (if (= buf 0)\n"
+      "      (progn (print-err \"[FAIL] tools-adv-ffi-alloc\") 1)\n"
+      "      (let ((f (fx+ (check-drv-eos-and-sampler buf)\n"
+      "                    (fx+ (check-drv-pg-and-prof buf) (check-os-and-mem buf)))))\n"
+      "        (ffi-free-buf buf 4096)\n"
+      "        (if (fx= f 0) (progn (print \"[PASS] tools_adv ffi probe\") 0) 1)))))\n"))
+
+  ;; Compile and run one probe binary, echoing any failure lines.
+  (def- run-probe ((label str) (src-path str) (bin-path str) (extra-flags (list str)) (caps str) (want str))
+    -> i64 (!io !exec)
+    (let* ((bargs (append (list "build/alien" "--lib-dir" "lib") extra-flags
+                          (list "--caps" caps "--file" src-path "--bin" bin-path)))
+           (bld (sh/exec-timeout 60 nil bargs ""))
+           (run (if (fx= (at bld 0) 0) (sh/exec-timeout 15 nil (list bin-path) "") bld)))
+      (if (equal (at run 2) "") nil (print-err (s/trim (at run 2))))
+      (if (and (fx= (at bld 0) 0) (fx= (at run 0) 0) (equal (at run 1) want) (equal (at run 2) ""))
+        0
+        (tcheck label nil (cat "probe build/run failed (rc=" (str (at run 0)) ")")))))
+
+  ;; Assemble and execute the size_report parser probe and strict-types bench_svg probe.
+  (def- check-pure-tools-probe ((dir str) (sr-src str)) -> i64 (!io !fs !fs-ro !exec)
+    (let* ((sr (read-file sr-src))
+           (sr-p (sh/path-join dir "tools_sr_probe.aln"))
+           (sr-b (sh/path-join dir "tools_sr_probe"))
+           (svg-p (sh/path-join dir "tools_svg_probe.aln"))
+           (svg-b (sh/path-join dir "tools_svg_probe"))
+           (r-enc (let ((i0 (string-find sr "(def- sym-name-idx" 0)))
+                    (if (fx>= i0 0)
+                      (source-region "size_report" sr "(def- sym-name-idx" ";; Emit the shared encoder dispatch")
+                      (source-region "size_report" sr "(def- encoder-symbol-bytes" ";; Emit the shared encoder dispatch"))))
+           (r-bsd (source-region "size_report" sr "(def- parse-size-sum" ";; Build argv for one freestanding"))
+           (r-wsm (source-region "size_report" sr "(def- wasm-uleb" ";; Finish and report Wasm32 results"))
+           (r-apl (source-region "size_report" sr "(def- parse-apple-size-m" ";; Measure one Apple"))
+           (r-hex (source-region "size_report" sr "(def- parse-hex-u64" ";; Locate Android NDK binary"))
+           (_w1 (write-file sr-p (bytes-concat (list "(import str :as s)\n\n" r-enc r-bsd r-wsm r-apl r-hex (sr-probe-tail)))))
+           (_w2 (write-file svg-p (svg-probe-source))))
+      (fx+ (run-probe "sr-probe" sr-p sr-b nil "io" "[PASS] tools_adv sr probe\n")
+           (run-probe "svg-probe" svg-p svg-b (list "--lib-dir" "bench/ml_mobile" "--strict-types")
+                      "io" "[PASS] tools_adv svg probe\n"))))
+
+  ;; Assemble and execute the strict-types FFI ampk_bench_{driver,os,mem} probe.
+  (def- check-ffi-tools-probe ((dir str) (drv-src str) (os-src str) (mem-src str)) -> i64 (!io !fs !fs-ro !exec)
+    (let* ((drv (read-file drv-src))
+           (oss (read-file os-src))
+           (mem (read-file mem-src))
+           (src-p (sh/path-join dir "tools_ffi_probe.aln"))
+           (bin-p (sh/path-join dir "tools_ffi_probe"))
+           (d1 (source-region "ampk_bench_driver" drv "(struct BenchCfg" ";; Write a list of i64 tokens"))
+           (d2 (source-region "ampk_bench_driver" drv "(def- ns-diff" ";; Capture a paging snapshot in-place"))
+           (d3 (source-region "ampk_bench_driver" drv "(def- interval-pg-json" ";; Verify empty-cache reset(0)"))
+           (d4 (source-region "ampk_bench_driver" drv "(def- find-eos-rec" ";; Emit the complete Section 11.2"))
+           (d5 (source-region "ampk_bench_driver" drv "(def- apply-sampler-peak" ";; Allocate and pre-touch"))
+           (o1 (source-region "ampk_bench_os" oss "(def- key-at-p" ";; Read up to 8191 bytes"))
+           (m0 (source-tail "ampk_bench_mem" mem "(def- u64-opt"))
+           (m1 (s/trim-right m0))
+           (m2 (sub m1 0 (fx- (len m1) 1)))
+           (_w (write-file src-p (bytes-concat (list d1 d2 d3 d4 d5 o1 m2 (ffi-probe-tail))))))
+      (run-probe "ffi-probe" src-p bin-p (list "--strict-types") "io,ffi" "[PASS] tools_adv ffi probe\n")))
+
+  ;; Verify CLI usage rejections, --write/--check round-trip, drift detection, and I/O errors on gen_unicode_table.aln.
+  (def- check-unicode-gen-cli ((dir str) (ug-src str)) -> i64 (!io !fs !fs-ro !exec)
+    (let* ((ubin (sh/path-join dir "gen_unicode_table_bin"))
+           (bld (sh/exec-timeout 60 nil (list "build/alien" "--lib-dir" "lib" "--file" ug-src "--bin" ubin) "")))
+      (if (not (fx= (at bld 0) 0))
+        (tcheck "unigen-build" nil (at bld 2))
+        (let* ((out-f (sh/path-join dir "tok_out.aln"))
+               (u0 (sh/exec-in-dir dir nil (list ubin) ""))
+               (u1 (sh/exec-in-dir dir nil (list ubin "--check") ""))
+               (u2 (sh/exec-in-dir dir nil (list ubin "--bogus" out-f) ""))
+               (u3 (sh/exec-in-dir dir nil (list ubin "--check" out-f out-f) ""))
+               (u4 (sh/exec-in-dir dir nil (list ubin "--check" "") ""))
+               (u5 (sh/exec-in-dir dir nil (list ubin "--write" "--check") ""))
+               (usage-ok (lambda ((r (vec any))) -> bool
+                           (and (fx= (at r 0) 2) (equal (at r 1) "")
+                                (s/contains (at r 2) "usage: gen_unicode_table.aln"))))
+               (f-cli (tcheck "unigen-cli-usage"
+                        (and (usage-ok u0) (usage-ok u1) (usage-ok u2) (usage-ok u3)
+                             (usage-ok u4) (usage-ok u5)
+                             (not (sh/file-p (sh/path-join dir "--check"))))
+                        "invalid CLI invocation was not rejected with rc=2"))
+               (rw (sh/exec-cmd (list ubin "--write" out-f) ""))
+               (rc0 (sh/exec-cmd (list ubin "--check" out-f) ""))
+               (_t (if (sh/file-p out-f) (write-file out-f (cat (read-file out-f) "\n;; tampered\n")) nil))
+               (rc-bad (sh/exec-cmd (list ubin "--check" out-f) ""))
+               (f-drift (tcheck "unigen-drift-reject"
+                          (and (fx= (at rw 0) 0) (s/contains (at rw 1) "[OK] wrote ")
+                               (fx= (at rc0 0) 0) (s/contains (at rc0 1) "[PASS] ")
+                               (fx= (at rc-bad 0) 1) (s/contains (at rc-bad 2) "differs from fresh Unicode"))
+                          "write/check round-trip or tampered table rejection failed"))
+               (r-miss (sh/exec-cmd (list ubin "--check" (sh/path-join dir "missing.aln")) ""))
+               (r-nowr (sh/exec-cmd (list ubin "--write" (sh/path-join (sh/path-join dir "no_such_dir") "x.aln")) ""))
+               (f-io (tcheck "unigen-io-errors"
+                       (and (fx= (at r-miss 0) 1) (s/contains (at r-miss 2) "cannot read")
+                            (fx= (at r-nowr 0) 1) (s/contains (at r-nowr 2) "cannot write"))
+                       "missing input or unwritable path did not fail with rc=1")))
+          (fx+ f-cli (fx+ f-drift f-io))))))
+
+  ;; Verify size_report.aln CLI/env boundary rejections and --print-jobs directly inside bench_protocol.
+  (def- check-size-report-cli ((dir str) (sr-src str)) -> i64 (!io !exec)
+    (let* ((sbin (sh/path-join dir "size_report_bin"))
+           (bld (sh/exec-timeout 60 nil (list "build/alien" "--lib-dir" "lib" "--file" sr-src "--bin" sbin) "")))
+      (if (not (fx= (at bld 0) 0))
+        (tcheck "sr-cli-build" nil (at bld 2))
+        (let* ((clr (list (cons "MLM_TEST_JOBS" nil) (cons "MLM_SIZE_JOB_TIMEOUT_SECS" nil)))
+               (r-ok16 (sh/exec-env clr (list sbin "--print-jobs" "--jobs=16") ""))
+               (r-bad17 (sh/exec-env clr (list sbin "--print-jobs" "--jobs=17") ""))
+               (r-bad0 (sh/exec-env clr (list sbin "--print-jobs" "--jobs=0") ""))
+               (r-tmo0 (sh/exec-env (list (cons "MLM_TEST_JOBS" nil) (cons "MLM_SIZE_JOB_TIMEOUT_SECS" "0"))
+                                    (list sbin "--print-jobs" "--jobs" "1") ""))
+               (r-tmo-hi (sh/exec-env (list (cons "MLM_TEST_JOBS" nil) (cons "MLM_SIZE_JOB_TIMEOUT_SECS" "3601"))
+                                      (list sbin "--print-jobs" "--jobs" "1") "")))
+          (tcheck "sr-cli-bounds"
+            (and (fx= (at r-ok16 0) 0) (equal (s/trim (at r-ok16 1)) "16")
+                 (fx= (at r-bad17 0) 2) (s/contains (at r-bad17 2) "usage: size_report.aln")
+                 (fx= (at r-bad0 0) 2) (s/contains (at r-bad0 2) "usage: size_report.aln")
+                 (fx= (at r-tmo0 0) 2) (s/contains (at r-tmo0 2) "invalid MLM_SIZE_JOB_TIMEOUT_SECS")
+                 (fx= (at r-tmo-hi 0) 2) (s/contains (at r-tmo-hi 2) "invalid MLM_SIZE_JOB_TIMEOUT_SECS"))
+            "size_report CLI/env boundary check failed")))))
+
+  ;; Entry point invoked by test_bench_protocol.aln worker "tools".
+  (def check-tools-adv ((scratch str) (sr-src str) (drv-src str) (os-src str) (mem-src str) (ug-src str))
+    -> i64 (!io !fs !fs-ro !exec)
+    (let* ((dir (sh/path-join scratch "tools_adv"))
+           (_ (sh/mkdir-p dir))
+           (fails (fx+ (check-pure-tools-probe dir sr-src)
+                       (fx+ (check-ffi-tools-probe dir drv-src os-src mem-src)
+                            (fx+ (check-unicode-gen-cli dir ug-src)
+                                 (check-size-report-cli dir sr-src))))))
+      (if (fx= fails 0)
+        (print "[PASS] bench_protocol tools adversarial: size_report, driver/os/mem, unicode_gen, and bench_svg boundaries")
+        nil)
+      fails)))
