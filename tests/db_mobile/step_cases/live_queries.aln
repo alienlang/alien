@@ -95,10 +95,34 @@
                 (and (wire/ok (cdr good)) (not (null xs)) (fx= (vec-len xs) 3)
                      (equal (vec-ref xs 0) (pr/MvBool nil)) (equal (vec-ref xs 2) (lq-query st2 q)))))))
 
+  ;; Merging or rebuilding a vector index can change what a search finds, so it marks the queries
+  ;; that watch that index as changed, and no others.
+  (def- lq-index-change () -> bool
+    (let* ((v (wire/vector4 1.0 0.0 0.0 0.0))
+           (watch (lambda ((sid i64)) -> wire/Request
+                    (wire/request (pr/OP-SUBSCRIBE)
+                      (pr/MvList (vec (wire/one-int 1) (wire/one-int sid) (wire/all-rows))))))
+           (made (car (fx/f-call (fx/full-state) (wire/fast-notes "saltLQ02"))))
+           (ready (fx/run-steps fx/f-call made (wire/write (note 1 "a" 1))
+                    (list (wire/persisted 1) (wire/flushed 1)
+                          (wire/maintain (list 20 2 2 4 4194304)) (wire/put-vector 2 1 v 0)
+                          (watch 2) (watch 3))))
+           (marks (lambda ((name str) (reqs (list wire/Request)) (want pr/Mv)) -> bool
+                    (let* ((r (cdr (fx/run-steps fx/f-call (car ready) (wire/get-note 1)
+                                     (append reqs (list (wire/request (pr/OP-POLL) (pr/MvNull)))))))
+                           (xs (sc/mv-as-list (pr/msg-body r))))
+                      (fx/chk name (and (wire/ok r) (not (null xs))
+                                        (equal (or (sc/mv-at xs 0) (pr/MvNull)) want)))))))
+      (and (fx/check-int "live second index query" (cdr ready) 0 2)
+           (marks "live index untouched" nil (sc/mv-list-0))
+           (marks "live index merged" (list (wire/maintain (list 23 2))) (wire/one-int 1))
+           (marks "live index rebuilt" (list (wire/maintain (list 24 2))) (wire/one-int 1)))))
+
   ;; Verify change flags for every result form, and that the stored hash holds the visible part alone.
   (def test-live-visible-change () -> bool
     (let ((same (note 1 "a" 42)) (changed (note 1 "a" 43)))
       (and (fx/chk "live rows same/new/same" (equal (lq-full-scan (list (list same) (list changed) (list changed))) (list 0 1 0)))
+           (lq-index-change)
            (fx/chk "live change undone" (equal (lq-full-scan (list (list changed same))) (list 0)))
            (fx/chk "live has-more only" (equal (lq-case-has-more) (list 1 0 0 1)))
            (fx/chk "live row order" (equal (lq-case-order) (list 1 0 1)))

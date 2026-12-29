@@ -29,6 +29,53 @@
   (def- decode-write ((raw str) (label str)) -> pr/Msg
     (match (pr/admq-decode raw (pr/ADMP-MAX-HEAP-BYTES)) ((res/Ok m) m) ((res/Err _) (error label))))
 
+  ;; Smallest budget with which the full decoder accepts raw, above lo and at most hi. The search
+  ;; halves the range, so it takes few decodes.
+  (def- least-budget ((raw str) (lo i64) (hi i64)) -> i64
+    (if (fx<= (fx- hi lo) 1) hi
+      (let ((mid (fx+ lo (fxshr (fx- hi lo) 1))))
+        (match (pr/admq-decode raw mid)
+          ((res/Ok _) (least-budget raw lo mid))
+          ((res/Err _) (least-budget raw mid hi))))))
+
+  ;; Number of ops kept with the staged write of LSN 1, or -1 when nothing is staged. It shows which
+  ;; path took the write: the full decoder keeps the ops until they are published, the fast path
+  ;; keeps none.
+  (def- kept-ops ((out loc/LocalStepOut)) -> i64
+    (let ((w (get-or (ss/corestate-staged-tids (loc/local-stepout-state out)) 1 nil)))
+      (if (null w) -1 (len (ss/stagedwriteinfo-ops w)))))
+
+  ;; The fast write path takes one table, increasing keys and the exact decode budget. Every other
+  ;; batch gets the answer of the full decoder.
+  (def- fast-write-limits () -> bool
+    (let* ((st (car (fx/l-call (fx/local-state) (wire/fast-notes "saltW002"))))
+           (one (wire/note-insert 10 "abcdefgh" 1))
+           ;; Insert key 10 into table 1, then write one more row.
+           (batch (lambda ((kind i64) (tid i64) (pk i64)) -> loc/LocalStepOut
+                    (loc/local-step-raw st
+                      (fx/encode
+                        (wire/write
+                          (vec one (pr/MvList (vec (pr/MvInt kind) (pr/MvInt tid)
+                                                   (wire/note-row-mv pk "b" 2)))))))))
+           (reply (lambda ((out loc/LocalStepOut)) -> pr/Msg
+                    (fx/dec-resp (loc/local-stepout-resp out))))
+           (fast (lambda ((name str) (out loc/LocalStepOut)) -> bool
+                   (and (fx/check-ok name (reply out))
+                        (fx/chk (cat name ": on the fast path") (fx= (kept-ops out) 0)))))
+           (raw (fx/encode (wire/write-op one))) (least (least-budget raw 0 4096))
+           (none (sc/status-from-eng (en/EngNotFound))))
+      (and (fx/chk "the full decoder keeps the ops"
+                   (fx= (kept-ops (loc/local-step-msg st (decode-write raw "one insert"))) 1))
+           (fast "fast batch of two keys" (batch 1 1 11))
+           (fx/check-status "fast batch repeats a key" (reply (batch 1 1 10))
+                            (sc/STATUS-DUPLICATE-KEY))
+           (fx/check-status "fast batch inserts into a missing table" (reply (batch 1 2 11)) none)
+           (fx/check-status "fast batch upserts into a missing table" (reply (batch 2 2 11)) none)
+           (fast "fast write at the exact budget" (loc/local-step-raw-budget st raw least))
+           (fx/check-status "fast write below it"
+                            (reply (loc/local-step-raw-budget st raw (fx- least 1)))
+                            (sc/status-from-proto (pr/ProtoOverBudget))))))
+
   ;; Check raw write parity, overflow-safe ranges and typed preflight errors.
   (def test-wave-a-fast-path-parity () -> bool
     (let* ((r-cr (fx/l-call (fx/local-state) (wire/fast-notes "saltW001"))) (st1 (car r-cr))
@@ -367,6 +414,8 @@
     (let* ((s0 (car (fx/l-call (fx/local-state) (wire/fast-notes "saltL001")))) (put-op (lambda ((pk i64)) -> pr/Mv (wire/note-upsert pk "t" pk)))
            (seed (fx/flush fx/l-call (stage-local s0 (vec (put-op 1) (put-op 2) (put-op 3))) 1))
            (one (stage-local seed (vec (put-op 1) (put-op 2)))) (st (fx/flush fx/l-call one 2))
+           (patched (fx/flush fx/l-call
+                      (stage-local seed (vec (wire/note-score 1 9) (put-op 2))) 2))
            (three (stage-local (stage-local one (vec (wire/note-delete 3))) (vec (put-op 4) (put-op 1))))
            (queued (car (fx/run-steps fx/l-call three (wire/persisted 2) (list (wire/persisted 3) (wire/persisted 4)))))
            (to (lambda ((s loc/LocalState) (lsn i64)) -> loc/LocalState (car (fx/l-call s (wire/flushed lsn)))))
@@ -377,7 +426,9 @@
            (dup (loc/local-step-raw st (raw (wire/note-insert 1 "c" 1) 67108864))) (full (loc/local-step-raw st (raw (put-op 1) 0)))
            (good (loc/local-step-raw st (raw (put-op 1) 67108864))) (good-st (loc/local-stepout-state good)))
       (bind (direct code total spec) (loc/local-fast-stage-write st (raw (put-op 1) 67108864))
-        (and (check-published "the only staged write" st nil (list 1 2) (list 1 2))
+        (and (fast-write-limits)
+             (check-published "the only staged write" st nil (list 1 2) (list 1 2))
+             (check-published "a column update replaces no row" patched nil (list 1 2) (list 2))
              (fx/chk "it marks a live query of its table as changed" (equal (lv/live-dirty-ids (ss/corestate-live seen)) (list 1)))
              (check-published "the first of three" (to queued 2) (list 3 4) (list 1 2) (list 1 2))
              (check-published "two of three" (to queued 3) (list 4) (list 1 2 3) (list 1 2 3))

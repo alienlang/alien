@@ -18,6 +18,7 @@
   (import db_mobile.step_codec :as sc)
   (import db_mobile.step_state :as ss)
   (import db_mobile.step_core :as core)
+  (import db_mobile.step_full :as fstep)
   (import step_cases.fixtures :as fx)
   (import step_cases.wire :as wire)
   (export test-changed-rows test-merged-rows test-write-item-status test-write-step-metadata test-partial-publish test-quarantine-gates)
@@ -34,12 +35,15 @@
   (def- table-mv ((tid i64) (gran i64)) -> pr/Mv
     (mvl (vec (pr/MvInt tid) (pr/MvStr (at (vec "t_a" "t_b" "t_c") (fx- tid 1))) (pr/MvInt 1) (pr/MvStr "id") (pr/MvInt gran) (pr/MvInt 0)
               (mvl (vec (col-mv 1 "id" 0 nil 0) (col-mv 2 "title" 3 nil 256) (col-mv 3 "score" 0 t 0))))))
-  ;; Database with a cell table 1, a local table 2 and a row table 3, listed out of id order.
+  ;; Create a cell table 1, a local table 2 and a row table 3, listed out of id order.
+  (def- create-three ((rid i64)) -> wire/Request
+    (wire/request (pr/OP-CREATE)
+      (mvl (vec (mvl (vec (table-mv 3 2) (table-mv 1 1) (table-mv 2 0))) (pr/MvInt 1)
+                (pr/MvInt (sg/DUR-MODE-FULL)) (pr/MvInt (sg/DUR-CLASS-POWER)) (pr/MvInt 16777216)
+                (pr/MvInt 1048576) (pr/MvInt rid) (pr/MvBytes "saltC001") (pr/MvInt rid)))))
+  ;; Core database with those three tables.
   (def- three-tables ((rid i64)) -> core/CoreState
-    (let ((r (fx/c-call (core/core-state-new (sc/PROFILE-CORE) (pr/ADMP-MAX-HEAP-BYTES)) (wire/request (pr/OP-CREATE)
-                        (mvl (vec (mvl (vec (table-mv 3 2) (table-mv 1 1) (table-mv 2 0))) (pr/MvInt 1)
-                                  (pr/MvInt (sg/DUR-MODE-FULL)) (pr/MvInt (sg/DUR-CLASS-POWER)) (pr/MvInt 16777216)
-                                  (pr/MvInt 1048576) (pr/MvInt rid) (pr/MvBytes "saltC001") (pr/MvInt rid)))))))
+    (let ((r (fx/c-call (fx/core-state) (create-three rid))))
       (fx/chk "create three tables" (fx= (pr/msg-code (cdr r)) (sc/STATUS-OK)))
       (car r)))
 
@@ -226,6 +230,40 @@
                          (and (not (null n3)) (not (null s3)) (fx= c3 0) (fx= t3 (len (core/stepout-resp good)))
                               (equal (sc/emit-write-ok-spec s3) (core/stepout-resp good)) (fx= (core/corestate-last-staged-lsn n3) 3)))))))))
 
+  ;; Deleting a row drops the vector with its key from every sidecar of its own table and from no
+  ;; other. Sidecars 9 and 10 both belong to table 2.
+  (def- vector-drops-by-table () -> bool
+    (let* ((v (wire/vector4 1.0 0.0 0.0 0.0))
+           (rows (wire/timed-write
+                   (vec (put-mv 2 1 4 "a") (put-mv 2 2 4 "b") (put-mv 2 3 4 "c")) 1000))
+           (made (car (fx/f-call (fx/full-state) (create-three 7))))
+           (st (car (fx/run-steps fx/f-call made rows
+                      (list (wire/persisted 1) (wire/flushed 1)
+                            (wire/maintain (list 20 9 2 4 4194304 2))
+                            (wire/maintain (list 20 10 2 4 4194304 2))
+                            (wire/put-vector 9 4 v 0) (wire/put-vector 10 4 v 0)))))
+           (drop-key (lambda ((s fstep/FullState) (sid i64) (pk i64))
+                         -> (pair fstep/FullState pr/Msg)
+                       (fx/f-call s (wire/maintain (list 22 sid pk)))))
+           ;; Dropping key 99, which has no vector, only reports how many vectors are left.
+           (left (lambda ((name str) (s fstep/FullState) (n9 i64) (n10 i64)) -> bool
+                   (and (fx/check-int (cat name ": sidecar 9") (cdr (drop-key s 9 99)) 0 n9)
+                        (fx/check-int (cat name ": sidecar 10") (cdr (drop-key s 10 99)) 0 n10))))
+           (delete (lambda ((tid i64) (pk i64)) -> (pair fstep/FullState pr/Msg)
+                     (fx/f-call st (wire/timed-write-op (del-mv tid pk) 1000))))
+           (deleted (lambda ((name str) (tid i64) (n i64)) -> bool
+                      (let ((r (delete tid 4)))
+                        (and (fx/check-int name (cdr r) 0 2)
+                             (left name (fx/flush fx/f-call (car r) 2) n n)))))
+           (absent (delete 2 5)) (dropped (drop-key st 9 4)))
+      (and (left "vectors of table 2" st 1 1)
+           (deleted "delete in table 1" 1 1) (deleted "delete in table 3" 3 1)
+           (deleted "delete in table 2" 2 0)
+           (fx/check-status "delete of an absent row" (cdr absent) (sc/STATUS-NOT-FOUND))
+           (left "after the delete of an absent row" (car absent) 1 1)
+           (fx/check-int "drop of one vector" (cdr dropped) 0 0)
+           (left "after the drop of one vector" (car dropped) 0 1))))
+
   ;; Publishing one of three staged writes takes only its own tables, ops and drops, and every sync byte is released once.
   (def test-partial-publish () -> bool
     (let* ((s0 (wrote (three-tables 7) (list (put-mv 2 1 1 "a") (put-mv 2 3 1 "a"))))
@@ -233,7 +271,8 @@
            (sync-bytes (lambda ((s core/CoreState)) -> i64
                          (let ((e (core/corestate-eng s))) (if (null e) -1 (ad/heapledger-sync-bytes (en/engine-heap-ledger e))))))
            (p1 (settle s3 2)) (p3 (settle (car (fx/c-call p1 (wire/persisted 3))) 4)))
-      (and (fx/chk "first publish drains one write" (and (equal (map-keys (core/corestate-staged-tids p1)) (list 3 4)) (equal (core/corestate-last-dropped-pks p1) (list (cons 1 1)))
+      (and (vector-drops-by-table)
+           (fx/chk "first publish drains one write" (and (equal (map-keys (core/corestate-staged-tids p1)) (list 3 4)) (equal (core/corestate-last-dropped-pks p1) (list (cons 1 1)))
                                                          (fx= (len (core/corestate-last-published-ops p1)) 1)))
            (fx/chk "its replica is published, the staged one kept" (and (equal (staged p1) (staged s3)) (equal (core/corestate-sync-rep p1) (ss/corestate-staged-sync-rep s1))))
            (fx/chk "second publish drains the rest in order" (and (null (map-keys (core/corestate-staged-tids p3))) (equal (core/corestate-last-dropped-pks p3) (list (cons 3 1)))
@@ -259,6 +298,7 @@
   (def test-quarantine-gates () -> bool
     (let* ((s0 (wrote (bound 7) (list (put-mv 2 1 1 "a"))))
            (st (ss/core-state-commit-vcache s0 (vv/vv-cache-new 1) nil (segment-id)))
+           (rotate (mvl (vec (pr/MvInt 2) (pr/MvInt 2) (pr/MvBytes "saltC002"))))
            (refused (lambda ((op i64) (body pr/Mv)) -> bool (fx= (pr/msg-code (cdr (fx/c-call st (wire/request op body)))) (sc/STATUS-CORRUPT))))
            (closed (lambda ((op i64)) -> bool
                      (fx= (sc/STATUS-NOT-OPEN) (pr/msg-code (cdr (fx/c-call (core/core-state-new (sc/PROFILE-CORE) (pr/ADMP-MAX-HEAP-BYTES)) (wire/request op (pr/MvNull)))))))))
@@ -266,6 +306,9 @@
            (fx/chk "writes and sync ops" (and (refused (pr/OP-WRITE) (pr/MvNull)) (refused (pr/OP-SYNC-PASS) (mvl (vec (pr/MvStr "peer") (pr/MvInt 5) (pr/MvInt 9))))
                                               (refused (pr/OP-SYNC-STEP) (pr/MvNull)) (refused (pr/OP-SYNC-JOIN) (mvl (vec (pr/MvInt 77) (pr/MvInt (FREE)))))
                                               (refused (pr/OP-SYNC-CREATE-GROUP) (pr/MvNull))))
+           (fx/chk "log rotation, which the healthy handle accepts"
+                   (and (refused (pr/OP-MAINTAIN) rotate)
+                        (wire/ok (cdr (fx/c-call s0 (wire/request (pr/OP-MAINTAIN) rotate))))))
            (fx/chk "abort and reads" (and (fx= 0 (pr/msg-code (cdr (fx/c-call st (wire/request (pr/OP-SYNC-ABORT) (mvl (vec (pr/MvStr "peer"))))))))
                                           (fx= 0 (pr/msg-code (cdr (fx/c-call st (wire/get-note 1)))))))
            (fx/chk "a closed handle comes first" (and (closed (pr/OP-WRITE)) (closed (pr/OP-SYNC-PASS)) (closed (pr/OP-SYNC-STEP)) (closed (pr/OP-SYNC-JOIN))))))))
