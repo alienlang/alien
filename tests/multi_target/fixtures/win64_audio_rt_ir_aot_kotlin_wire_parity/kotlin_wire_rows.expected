@@ -1,0 +1,67 @@
+digest=pre len=39664 fnv=62f64c37 djb=b9e3c45b crc=0e5bcf9e
+digest=post len=58266 fnv=f47420ea djb=6f0edfb4 crc=6410b517
+pre_chunk=0 off=0 len=4096 fnv=82b92437 crc=bf370c3c
+pre_chunk=1 off=4096 len=4096 fnv=ba68de45 crc=241b568c
+pre_chunk=2 off=8192 len=4096 fnv=94ceb1f7 crc=159f3970
+pre_chunk=3 off=12288 len=4096 fnv=6db71621 crc=64e12202
+pre_chunk=4 off=16384 len=4096 fnv=152cb42a crc=007c4f56
+pre_chunk=5 off=20480 len=4096 fnv=5cdec406 crc=8906d55b
+pre_chunk=6 off=24576 len=4096 fnv=e7fecf2c crc=e3279026
+pre_chunk=7 off=28672 len=4096 fnv=71ee2637 crc=ef3d757a
+pre_chunk=8 off=32768 len=4096 fnv=68cba256 crc=619be94d
+pre_chunk=9 off=36864 len=2800 fnv=080689ef crc=f83f282a
+post_chunk=0 off=0 len=4096 fnv=dfe9c90f crc=e549775e
+post_chunk=1 off=4096 len=4096 fnv=2698db2f crc=9b3bbe48
+post_chunk=2 off=8192 len=4096 fnv=00a6993f crc=52c0a170
+post_chunk=3 off=12288 len=4096 fnv=2093891d crc=b067087f
+post_chunk=4 off=16384 len=4096 fnv=a5c9670b crc=770b1dc2
+post_chunk=5 off=20480 len=4096 fnv=8be6eaf5 crc=77ae6765
+post_chunk=6 off=24576 len=4096 fnv=f7c95e77 crc=64644591
+post_chunk=7 off=28672 len=4096 fnv=b776d9bf crc=92914ac1
+post_chunk=8 off=32768 len=4096 fnv=42351c9b crc=4516f22a
+post_chunk=9 off=36864 len=4096 fnv=d924f077 crc=ff1ec403
+post_chunk=10 off=40960 len=4096 fnv=5a0468ba crc=de4d7820
+post_chunk=11 off=45056 len=4096 fnv=9071b1fd crc=c1687219
+post_chunk=12 off=49152 len=4096 fnv=f354fc98 crc=c29064fb
+post_chunk=13 off=53248 len=4096 fnv=723ce1ca crc=fc001785
+post_chunk=14 off=57344 len=922 fnv=3be7819b crc=ebb7c845
+marker=pre_sha256_k off=3
+marker=pre_sha256 off=1102
+marker=pre_bytebuf off=4309
+marker=pre_schema_check off=7477
+marker=pre_conforms off=9135
+marker=pre_amst_enc off=12473
+marker=pre_amst_dec_dir off=21036
+marker=pre_amst_dec_val off=24924
+marker=pre_deeplink off=29258
+marker=pre_asset_id off=29746
+marker=pre_image_uri off=30022
+marker=pre_amev_dec off=32039
+marker=pre_validate_dir off=37875
+marker=pre_runner_head off=39613
+marker=post_turn_job off=37
+marker=post_lazy_win off=3201
+marker=post_layout_root off=24295
+marker=post_wire_builder off=25840
+marker=post_headless off=35354
+marker=post_step_amev off=42526
+marker=post_migrate off=49771
+marker=post_atob off=51949
+marker=post_atsc off=56649
+edge=pre_head hex=0a2020707269766174652076616c205348413235365f4b3a20496e7441727261
+edge=pre_tail hex=75726e52756e6e6572287468726561644e616d653a20537472696e67203d2022
+edge=post_head hex=2d7475726e2d776f726b65722229203a204175746f436c6f736561626c65207b
+edge=post_tail hex=73657269616c697a655472616365287475726e73290a202020207d0a20207d0a
+app=empty plen=3 p0=1 p1=1 p2=1 eq=1 len=97930 fnv=cea4c5d4 crc=78ca8985 seam=4e616d653a20537472696e67203d20222d7475726e2d776f726b65722229203a
+app=single plen=3 p0=1 p1=1 p2=1 eq=1 len=97931 fnv=a9283615 crc=8ad41b09 seam=4e616d653a20537472696e67203d2022612d7475726e2d776f726b65722229203a
+app=demo plen=3 p0=1 p1=1 p2=1 eq=1 len=97937 fnv=1758a84c crc=508754ca seam=4e616d653a20537472696e67203d202244656d6f4170702d7475726e2d776f726b65722229203a
+app=hyphen plen=3 p0=1 p1=1 p2=1 eq=1 len=97938 fnv=37235b91 crc=76f28141 seam=4e616d653a20537472696e67203d20226d795f6170702d322d7475726e2d776f726b65722229203a
+app=punct plen=3 p0=1 p1=1 p2=1 eq=1 len=97939 fnv=7be1732e crc=f3932a0c seam=4e616d653a20537472696e67203d2022412f423a433f783d312d7475726e2d776f726b65722229203a
+app=quotes plen=3 p0=1 p1=1 p2=1 eq=1 len=97935 fnv=b1c56331 crc=ddb047b8 seam=4e616d653a20537472696e67203d20227822795c7a2d7475726e2d776f726b65722229203a
+app=newline plen=3 p0=1 p1=1 p2=1 eq=1 len=97941 fnv=fc035c69 crc=72ca241a seam=4e616d653a20537472696e67203d20226c696e65310a6c696e65322d7475726e2d776f726b65722229203a
+app=nul plen=3 p0=1 p1=1 p2=1 eq=1 len=97933 fnv=08cdfcb7 crc=67166cde seam=4e616d653a20537472696e67203d20226100622d7475726e2d776f726b65722229203a
+app=utf8 plen=3 p0=1 p1=1 p2=1 eq=1 len=97935 fnv=0b9ff4a8 crc=8deacd6b seam=4e616d653a20537472696e67203d2022636166c3a92d7475726e2d776f726b65722229203a
+app=suffix plen=3 p0=1 p1=1 p2=1 eq=1 len=97942 fnv=4fd01159 crc=2d488372 seam=4e616d653a20537472696e67203d20222d7475726e2d776f726b65722d7475726e2d776f726b65722229203a
+app=len64 plen=3 p0=1 p1=1 p2=1 eq=1 len=97994 fnv=a9417714 crc=edbd0a42 seam=4e616d653a20537472696e67203d20226b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b2d7475726e2d776f726b65722229203a
+app=len256 plen=3 p0=1 p1=1 p2=1 eq=1 len=98186 fnv=0b16c5d4 crc=26e81874 seam=4e616d653a20537472696e67203d20227a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a7a2d7475726e2d776f726b65722229203a
+complete
