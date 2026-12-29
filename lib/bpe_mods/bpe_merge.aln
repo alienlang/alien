@@ -47,7 +47,24 @@
           (priority model s (fx+ off ci) (fx+ off (i32-vec-ref nodes (fx+ rl 1)))
             (i32-vec-ref nodes (fx+ li 2)) (i32-vec-ref nodes (fx+ rl 2)))))))
 
-  ;; Seeds the heap with every mergeable adjacent pair of the fresh nodes.
+  ;; Finds the first byte of s[i .. last] that merges with the next one, or returns last when none does.
+  ;; @opt-hot
+  (def- first-pair ((model m/BpeModel) (s str) (initial i32-vec) (i i64) (last i64) (mode i64)) -> i64
+    (cond
+      ((fx>= i last) last)
+      ((fx< (if (fx= mode 0) (m/rank-at-fast model s (string-length s) i (fx+ i 2))
+              (m/rule-at model (i32-vec-ref initial (byte s i)) (i32-vec-ref initial (byte s (fx+ i 1))))) 0)
+       (first-pair model s initial (fx+ i 1) last mode))
+      (t i)))
+
+  ;; Packs the initial IDs of piece, which has no mergeable pair, from byte i up.
+  (def- pack-bytes ((out !strbuf) (initial i32-vec) (piece str) (i i64)) -> (res/Result str str)
+    (if (fx= i (len piece)) (res/Ok (strbuf-to-str out))
+      (let ((id (i32-vec-ref initial (byte piece i))))
+        (if (fx< id 0) (res/Err "bpe: byte is absent from the vocabulary")
+          (pack-bytes (strbuf-push-u32! out id) initial piece (fx+ i 1))))))
+
+  ;; Seeds the heap with every mergeable adjacent pair of the fresh nodes from i up.
   (def- seed ((model m/BpeModel) (s str) (nodes &i32-vec) (off i64) (i i64) (h !i64-vec)) -> !i64-vec
     (let ((lane (fx* 3 i)))
       (if (fx>= (fx+ lane 3) (i32-vec-len nodes)) h
@@ -55,17 +72,18 @@
                (p (priority model s pos (fx+ pos 2) (i32-vec-ref nodes (fx+ lane 2)) (i32-vec-ref nodes (fx+ lane 5)))))
           (seed model s nodes off (fx+ i 1) (enqueue h p i))))))
 
-  ;; Fills lanes (prev, next, token-id) of bytes i down to 0, then seeds and merges. The last next link is n, and -1 marks a
-  ;; removed node. The base case recovers n from the 3n lanes with a multiply-shift that is exact for n < 2^28.
-  (def- make-nodes ((nodes !i32-vec) (model m/BpeModel) (s str) (initial i32-vec) (off i64) (i i64)) -> i32-vec
+  ;; Fills lanes (prev, next, token-id) of bytes i down to 0, then seeds from byte first and merges. The last next link
+  ;; is n, and -1 marks a removed node. The base case recovers n from the 3n lanes with a multiply-shift that is exact
+  ;; for n < 2^28.
+  (def- make-nodes ((nodes !i32-vec) (model m/BpeModel) (s str) (initial i32-vec) (off i64) (i i64) (first i64)) -> i32-vec
     (if (fx< i 0)
       (let* ((n (fxshr (fx* (i32-vec-len nodes) 1431655766) 32))
-             ((h !i64-vec) (seed model s nodes off 0 (i64-vec-make (fx+ 1 (fxshl n 1)) 0))))
+             ((h !i64-vec) (seed model s nodes off first (i64-vec-make (fx+ 1 (fxshl n 1)) 0))))
         (if (fx= (i64-vec-ref h 0) 0) nodes (merge-loop model s off n nodes h)))
       (let* ((lane (fx* 3 i))
              ((a !i32-vec) (i32-vec-set nodes lane (fx- i 1)))
              ((b !i32-vec) (i32-vec-set a (fx+ lane 1) (fx+ i 1))))
-        (make-nodes (i32-vec-set b (fx+ lane 2) (i32-vec-ref initial (byte s (fx+ off i)))) model s initial off (fx- i 1)))))
+        (make-nodes (i32-vec-set b (fx+ lane 2) (i32-vec-ref initial (byte s (fx+ off i)))) model s initial off (fx- i 1) first))))
 
   ;; Pops candidates lazily; only merges whose priority still describes the same pair remain live. Each merge consumes one entry and creates at most two, so peak heap size is below 2*n.
   ;; @opt-hot
@@ -390,12 +408,15 @@
         ((fx= n 3) (res/Ok (finish-rule3 model a b c (rule-key model a b) (rule-key model b c))))
         (t (res/Ok (finish-rule4 model a b c d))))))
 
-  ;; Heap-based merge path for pieces of any length, meant for those over the 48 bytes of the flat solvers. Its
-  ;; allocations stay out of encode-piece, whose short path would otherwise pay for a rooted frame on every call.
+  ;; Heap-based merge path for pieces of any length, meant for those over the 48 bytes of the flat solvers. A piece
+  ;; without a mergeable pair needs neither the nodes nor the heap. The allocations stay out of encode-piece, whose
+  ;; short path would otherwise pay for a rooted frame on every call.
   (def encode-long-piece ((model m/BpeModel) (s str) (off i64) (end i64)) -> (res/Result str str)
-    (let ((n (fx- end off)))
-      (emit (make-nodes (i32-vec-make (fx* 3 n) 0) model s (m/bpemodel-initial model) off (fx- n 1)) 0
-        (strbuf-new (if (fx< n 32) (fxshl n 2) 128)))))
+    (let* ((n (fx- end off)) (initial (m/bpemodel-initial model))
+           (first (first-pair model s initial off (fx- end 1) (m/bpemodel-mode model))))
+      (if (fx>= first (fx- end 1)) (pack-bytes (strbuf-new (fxshl n 2)) initial (sub s off end) 0)
+        (emit (make-nodes (i32-vec-make (fx* 3 n) 0) model s initial off (fx- n 1) (fx- first off)) 0
+          (strbuf-new (if (fx< n 32) (fxshl n 2) 128))))))
 
   ;; Solves one 2..48-byte piece of either mode, reusing caller-owned scratch
   ;; when it already has 196 lanes. Only explicit rules can leave a missing-byte

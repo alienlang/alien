@@ -50,8 +50,8 @@
 
   ;; Encodes one pre-token at a time, keeping the solver scratch and the piece cache across special boundaries.
   ;; Every model that encode-cl100k-fast does not cover comes here, as does any text with a special match.
-  ;; split is nil for cl100k, whose piece ends come from this module's own ASCII scanner.
-  (def- encode-range ((b BpeModel) (split (? pre/Pattern)) (max-piece i64)
+  ;; split is the pattern-code. Piece ends for cl100k, code 1, come from this module's own ASCII scanner.
+  (def- encode-range ((b BpeModel) (split i64) (max-piece i64)
                       (s str) (i i64) (end i64) (n i64) (code i64)
                       (matches i32-vec) (out !strbuf) (scr !i32-vec) (pc !i64-vec)) -> (res/Result str str)
     (cond
@@ -61,7 +61,7 @@
            (encode-range b split max-piece s ni j n (if (fx= j n) 0 (i32-vec-ref matches j))
              matches (strbuf-push-u32! out (special/code-id code)) scr pc))))
       (t
-       (let* ((j (if (null split) (cl-end s end i) (pre/next-piece split s i end))) (width (fx- j i))
+       (let* ((j (if (fx= split 1) (cl-end s end i) (pre/piece-end split s i end))) (width (fx- j i))
               (one (if (fx= width 1) (i32-vec-ref (m/bpemodel-initial b) (byte s i)) -1)))
          (if (fx>= one 0)
            (encode-range b split max-piece s j end n code matches (strbuf-push-u32! out one) scr pc)
@@ -384,10 +384,10 @@
 
   ;; Fast path that does not inspect special literals at all.
   (def- ordinary-packed ((b BpeModel) (s str)) -> (res/Result str str)
-    (let* ((n (len s)) (pat (m/bpemodel-pattern b)) (split (match pat ((pre/Cl100k) nil) (_ pat))) (mode (m/bpemodel-mode b))
+    (let* ((n (len s)) (split (pre/pattern-code (m/bpemodel-pattern b))) (mode (m/bpemodel-mode b))
            (max-piece (m/bpelimits-piece (m/bpemodel-limits b)))
            (cap (out-cap n)))
-      (if (and (fx= mode 0) (fx>= max-piece 2) (null split))
+      (if (and (fx= mode 0) (fx>= max-piece 2) (fx= split 1))
         (let* ((s35 (m/bpemodel-hot35 b))
                (m35 (fx- (i64-vec-len s35) 1))
                (ctx (make-encctx b (m/bpemodel-initial b) (m/bpemodel-pair2 b) s35 m35)))
@@ -400,8 +400,8 @@
       ((res/Err e) (res/Err e))
       ((res/Ok hits)
        (if (fx= (i32-vec-len hits) 0) (ordinary-packed b s)
-         (let* ((n (len s)) (j (first-match hits 0 n)) (pat (m/bpemodel-pattern b)))
-           (encode-range b (match pat ((pre/Cl100k) nil) (_ pat)) (m/bpelimits-piece (m/bpemodel-limits b))
+         (let* ((n (len s)) (j (first-match hits 0 n)))
+           (encode-range b (pre/pattern-code (m/bpemodel-pattern b)) (m/bpelimits-piece (m/bpemodel-limits b))
              s 0 j n (if (fx= j n) 0 (i32-vec-ref hits j)) hits
              (strbuf-new (out-cap n)) (i32-vec-make 0 0) (i64-vec-make 0 0)))))))
 

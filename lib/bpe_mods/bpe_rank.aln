@@ -1,6 +1,6 @@
 ;;; Bounded lookup for rank keys too long to pack into one fixnum.
 (module bpe_rank
-  (export long-index long-rank)
+  (export long-index long-rank same-bytes?)
 
   ;; Counts multiword keys only; the existing packed index handles shorter keys.
   (def- long-count ((xs (list (pair str i64))) (n i64)) -> i64
@@ -38,7 +38,7 @@
       (load xs (fx- n 1) (i64-vec-make n -1))))
 
   ;; Confirms an exact byte match without materializing either span (7-byte words first since long keys have len >= 8).
-  (def- same-bytes? ((a str) (i i64) (b str) (j i64) (n i64)) -> bool
+  (def same-bytes? ((a str) (i i64) (b str) (j i64) (n i64)) -> bool
     (cond ((fx>= n 7)
            (and (fx= (bytes-u56-at a i) (bytes-u56-at b j)) (same-bytes? a (fx+ i 7) b (fx+ j 7) (fx- n 7))))
           ((fx>= n 4)
