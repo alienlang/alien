@@ -1,0 +1,61 @@
+;;; tests/audio_rt/a64_smoke_driver_mods/common.aln -- shared buffers, checks and words.
+
+(module a64_smoke_driver_mods.common
+  (export each each-word with-buf chk put-u32 rnd hex put-words)
+
+  (extern-c c-calloc "calloc" ((n u64) (size u64)) -> c-ptr)
+  (extern-c c-free "free" ((p c-ptr)) -> void)
+
+  ;; Run `f` for each index in [i, n).
+  (def each ((i i64) (n i64) (f (fn (i64) i64 (!ffi !io)))) -> i64 (!ffi !io)
+    (if (fx>= i n) 0 (progn (funcall f i) (each (fx+ i 1) n f))))
+
+  ;; Run `f` on each word of `xs`.
+  (def each-word ((xs (list int)) (f (fn (int) i64 (!ffi !io)))) -> i64 (!ffi !io)
+    (if (null xs) 0 (progn (funcall f (car xs)) (each-word (cdr xs) f))))
+
+  ;; Lend a zeroed `n`-byte buffer to `f`.
+  (def with-buf ((n i64) (f (fn (int) i64 (!ffi !io)))) -> i64 (!ffi !io)
+    (let ((p (c-calloc 1 n)))
+      (if (= p 0) (error "smoke driver allocation")
+        (let ((r (funcall f p))) (c-free p) r))))
+
+  ;; The context `c` holds the case count, the failure count, the generator's low and high words, the fault handler
+  ;; (24), this host's SIGBUS (32), eight argument words (40), the leaf addresses (104), and the probe's address (216).
+  ;; Count one case, and name the first three that fail.
+  (def chk ((c int) (ok bool) (what str)) -> i64 (!ffi !io)
+    (ffi-write-i64 c 0 (+ (ffi-read-i64 c 0) 1))
+    (if ok 0
+      (let ((fails (+ (ffi-read-i64 c 8) 1)))
+        (ffi-write-i64 c 8 fails)
+        (if (<= fails 3) (print (cat "FAIL " what)) nil)
+        0)))
+
+  ;; Store the unsigned 32-bit word `u` at byte `off`.
+  (def put-u32 ((p int) (off i64) (u i64)) -> i64 !ffi
+    (progn (ffi-write-i32 p off (if (>= u 2147483648) (- u 4294967296) u)) 0))
+
+  ;; Step xorshift64 (13, 7, 17) on two 32-bit halves and return the high half.
+  (def rnd ((c int)) -> i64 !ffi
+    (let* ((m 4294967295)
+           (lo (ffi-read-u32 c 16)) (hi (ffi-read-u32 c 20))
+           (hi1 (fxxor hi (fxand (fxxor (fxshl hi 13) (fxshr lo 19)) m)))
+           (lo1 (fxxor lo (fxand (fxshl lo 13) m)))
+           (lo2 (fxxor lo1 (fxxor (fxshr lo1 7) (fxand (fxshl hi1 25) m))))
+           (hi2 (fxxor hi1 (fxshr hi1 7)))
+           (hi3 (fxxor hi2 (fxand (fxxor (fxshl hi2 17) (fxshr lo2 15)) m)))
+           (lo3 (fxxor lo2 (fxand (fxshl lo2 17) m))))
+      (put-u32 c 16 lo3)
+      (put-u32 c 20 hi3)
+      hi3))
+
+  ;; Value of the hexadecimal digits of `s` from `i` on.
+  (def hex ((s str) (i i64) (acc int)) -> int
+    (if (fx>= i (len s)) acc
+      (let ((b (byte s i))) (hex s (fx+ i 1) (+ (* acc 16) (if (fx< b 58) (fx- b 48) (fx- b 55)))))))
+
+  ;; Store `xs` as 64-bit words from byte `off` on. Negative values keep their two's complement bits.
+  (def put-words ((p int) (off i64) (xs (list int))) -> i64 !ffi
+    (if (null xs) 0
+      (progn (ffi-write-u64 p off (u64+ (car xs) 0)) (put-words p (fx+ off 8) (cdr xs)))))
+)

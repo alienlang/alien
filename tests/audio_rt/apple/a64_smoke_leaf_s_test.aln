@@ -124,7 +124,7 @@
 
 ;; Compile the hosted differential driver once. Every leaf object under test links to it.
 (def- compile-driver ((root str) (dir str) (target str)) -> bool (!exec !io)
-  (run-ok (append (driver-cmd root (list "--strict-types" "-O2" "--verify-ir" "--caps" "ffi,io") target
+  (run-ok (append (driver-cmd root (list "--lib-dir" (sh/path-join root "tests/audio_rt") "--strict-types" "-O2" "--verify-ir" "--caps" "ffi,io") target
                               (sh/path-join root "tests/audio_rt/bridges/a64_smoke_leaf_driver.aln")
                               (sh/path-join dir "driver.o")) (minos target))))
 

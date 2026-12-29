@@ -1,0 +1,95 @@
+;;; tests/audio_rt/a64_smoke_driver_mods/leaf_calls.aln -- probed leaf calls and wrappers.
+
+(module a64_smoke_driver_mods.leaf_calls
+  (export probed-names put-addresses smoke-fill plan-fill hostile-fpcr hostile-fpsr regs-arm verdict dump energy1 energy2 w3-arg bt-arm bt-sample bt-more bt-ok)
+  (import a64_smoke_driver_mods.common :only (put-words))
+
+  (extern-c c-dlsym "dlsym" ((h c-ptr) (name c-str)) -> c-ptr)
+  ;; The probed call with `n` argument words, and the probe's count of calls that have not returned.
+  (extern-c c-call-n "lh_call_n" ((f c-ptr) (args c-ptr) (n i64)) -> i64)
+
+  ;; Leaf symbols in the order of the context's address words, then the register probe.
+  (def probed-names () -> (list str)
+    (list "adsp_s_smoke_fill" "adsp_s_smoke_plan" "adsp_s_smoke_hostile_fpcr" "adsp_s_smoke_hostile_fpsr"
+          "adsp_s_smoke_regs_arm" "adsp_s_smoke_verdict" "adsp_s_smoke_dump" "adsp_s_smoke_energy1"
+          "adsp_s_smoke_energy2" "adsp_s_smoke_w3_arg" "adsp_s_smoke_bt_arm" "adsp_s_smoke_bt_sample"
+          "adsp_s_smoke_bt_more" "adsp_s_smoke_bt_ok" "lh_call_n"))
+
+  ;; Store the address of each function in `names`, looked up in this executable, from byte `off` of the context on.
+  (def put-addresses ((c int) (self int) (off i64) (names (list str))) -> i64 !ffi
+    (if (null names) 0
+      (let ((f (c-dlsym self (car names))))
+        (if (= f 0) (error (cat "smoke driver: no symbol " (car names)))
+          (progn (ffi-write-u64 c off f) (put-addresses c self (fx+ off 8) (cdr names)))))))
+
+  ;; Set up the eight argument words of a probed call. The unused ones hold junk that a leaf must not read.
+  (def- put-args ((c int) (args (list int))) -> int !ffi
+    (ffi-memset (+ c 40) 90 64)
+    (put-words (+ c 40) 0 args)
+    (+ c 40))
+
+  ;; Call leaf `k` through the register probe. The probe always takes at least the eight words that fit in registers.
+  (def- call-leaf-i64 ((c int) (k i64) (args (list int))) -> int !ffi
+    (c-call-n (ffi-read-ptr c (fx+ 104 (fx* k 8))) (put-args c args) 8))
+
+  ;; Call leaf `k`, which returns a binary32 value. An extern has one signature, so this enters the same probe by address.
+  (def- call-leaf-f32 ((c int) (k i64) (args (list int))) -> f64 !ffi
+    (call-c-fn (c-fn (c-ptr c-ptr i64) -> f32) (ffi-read-ptr c 216)
+               (ffi-read-ptr c (fx+ 104 (fx* k 8))) (put-args c args) 8))
+
+  ;; Fill the two input channels at `p`.
+  (def smoke-fill ((c int) (p int) (n int)) -> int !ffi
+    (call-leaf-i64 c 0 (list p n)))
+
+  ;; Write the parity plan at `p`.
+  (def plan-fill ((c int) (p int) (n int)) -> int !ffi
+    (call-leaf-i64 c 1 (list p n)))
+
+  ;; Hostile FPCR for `v`, as an unsigned word.
+  (def hostile-fpcr ((c int) (v int)) -> int !ffi
+    (u64+ (call-leaf-i64 c 2 (list v)) 0))
+
+  ;; Hostile FPSR for `v`, as an unsigned word.
+  (def hostile-fpsr ((c int) (v int)) -> int !ffi
+    (u64+ (call-leaf-i64 c 3 (list v)) 0))
+
+  ;; Arm the register records at `p`.
+  (def regs-arm ((c int) (p int) (n int)) -> int !ffi
+    (call-leaf-i64 c 4 (list p n)))
+
+  ;; Verdict on plan entry `e` of `p`, with the register records at `r`.
+  (def verdict ((c int) (p int) (np int) (r int) (nr int) (e int) (rc int) (native int)) -> int !ffi
+    (call-leaf-i64 c 5 (list p np r nr e rc native)))
+
+  ;; Format dump slot `i` of `p` into `out`.
+  (def dump ((c int) (p int) (np int) (i int) (out int) (n int)) -> int !ffi
+    (call-leaf-i64 c 6 (list p np i out n)))
+
+  ;; Energy of `n` frames of one channel.
+  (def energy1 ((c int) (a int) (na int) (n int)) -> f64 !ffi
+    (call-leaf-f32 c 7 (list a na n)))
+
+  ;; Energy of `n` frames of two channels.
+  (def energy2 ((c int) (a int) (na int) (b int) (nb int) (n int)) -> f64 !ffi
+    (call-leaf-f32 c 8 (list a na b nb n)))
+
+  ;; Value of a `--w3-size N` pair.
+  (def w3-arg ((c int) (flag int) (nf int) (val int) (nv int)) -> int !ffi
+    (call-leaf-i64 c 9 (list flag nf val nv)))
+
+  ;; Reset the backtrace state at `st` for the `size`-byte body at `lo`.
+  (def bt-arm ((c int) (st int) (n int) (lo int) (size int)) -> int !ffi
+    (call-leaf-i64 c 10 (list st n lo size)))
+
+  ;; Record one sample, with the frame record at `rec`.
+  (def bt-sample ((c int) (st int) (n int) (pc int) (fp int) (rec int) (nr int)) -> int !ffi
+    (call-leaf-i64 c 11 (list st n pc fp rec nr)))
+
+  ;; Whether to sample again after `tries` tries.
+  (def bt-more ((c int) (st int) (n int) (tries int)) -> int !ffi
+    (call-leaf-i64 c 12 (list st n tries)))
+
+  ;; Whether every sample at `st` chained.
+  (def bt-ok ((c int) (st int) (n int)) -> int !ffi
+    (call-leaf-i64 c 13 (list st n)))
+)
